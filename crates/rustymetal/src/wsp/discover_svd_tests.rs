@@ -370,3 +370,160 @@ fn array_path_64row_permutation_cancellation_batch65_refusal_and_b3_r4_s2_bound(
         tr3.peak
     );
 }
+
+#[test]
+fn preflight_and_full_width_2x128tok_bf16_f32_28layer_accumulator_path_stay_under_25_mib() {
+    use crate::wsp::discover_format::DiscoverRegion;
+    use crate::wsp::discover_pass::{
+        AccumBudget, accumulate_or_finalize_target, preflight_discover_accum_budget,
+    };
+    use crate::wsp::edit_bundle::EditModule;
+
+    // Full GLM-5.4 geometry: 28 looped layers, o_proj [6144, 32768] + shared_down [6144, 2048].
+    let mut loop_dims = Vec::new();
+    for _ in 0..28 {
+        loop_dims.push((6144usize, 32_768usize));
+        loop_dims.push((6144usize, 2_048usize));
+    }
+    let worst_tr = gram_transient_peak_bytes(32_768, 6144, 4, 64, 64, 128).unwrap();
+    assert!(
+        worst_tr < 5 * 1024 * 1024,
+        "GLM-5.4 worst-case TSQR+256KiB-banded transient {worst_tr} must stay < 5 MiB"
+    );
+    let min_carry_r4 = preflight_discover_accum_budget(&loop_dims, &loop_dims, 4, 64, 64, 128).unwrap();
+    assert!(min_carry_r4 + worst_tr < MAX_DISCOVER_ACCUM_BYTES);
+
+    // Rank=16 on 28 layers x 34,816 width requires ~59.5 MiB > 25 MiB -> refused pre-ring!
+    let err_r16 = preflight_discover_accum_budget(&loop_dims, &loop_dims, 16, 64, 64, 128).unwrap_err();
+    assert!(matches!(err_r16, Error::InvalidArgument(ref m) if m.contains("25 MiB")));
+
+    // Two 128-token, 32,768-wide rows on BOTH BF16 & F32 (CPU) AND GPU BF16,
+    // with BF16 [16, 32768] weight (band_rows = 2 -> 8 bands of 256 KiB) and 28-layer carry residency.
+    let headroom = gram_transient_peak_bytes(32_768, 6144, 4, 64, 64, 128).unwrap();
+    let (out_d, in_d, s, rank) = (16usize, 32_768usize, 128usize, 4usize);
+    let mut h_vals = vec![0.0_f32; 2 * s * in_d];
+    let mut b_vals = vec![0.0_f32; 2 * s * in_d];
+    for row in 0..2usize {
+        for t in 0..s {
+            let off = (row * s + t) * in_d;
+            h_vals[off + ((t + row) % 4)] = 1.5_f32 + (t as f32) * 0.01;
+            h_vals[off + 32_760 + ((t + row) % 4)] = -0.75_f32;
+            b_vals[off + 16_384 + ((t + row) % 4)] = 0.25_f32;
+        }
+    }
+    let mut w_vals = vec![0.0_f32; out_d * in_d];
+    for r in 0..out_d {
+        w_vals[r * in_d + (r % 4)] = 1.0_f32 + (r as f32) * 0.125;
+        w_vals[r * in_d + 32_760 + (r % 4)] = 2.0_f32 - (r as f32) * 0.0625;
+    }
+
+    let mut pq_by_dev: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+    for (dev, act_dt) in [
+        (Device::Cpu, Dtype::BF16),
+        (Device::Gpu, Dtype::BF16),
+        (Device::Cpu, Dtype::F32),
+    ] {
+        let mut act_h = Array::from_slice(&h_vals, &[2, s, in_d], dev).unwrap();
+        let mut act_b = Array::from_slice(&b_vals, &[2, s, in_d], dev).unwrap();
+        if act_dt != Dtype::F32 {
+            act_h = act_h.try_astype(act_dt).unwrap();
+            act_b = act_b.try_astype(act_dt).unwrap();
+        }
+        let w_bf16 = Array::from_slice(&w_vals, &[out_d, in_d], dev)
+            .unwrap()
+            .try_astype(Dtype::BF16)
+            .unwrap();
+        crate::eval(&[&act_h, &act_b, &w_bf16]).unwrap();
+
+        // Must-fix #1: verify per-token `[1, 1, 256]` strip slice is strictly row-major with
+        // backing span == 256 (never 31.876 MiB) and read_f32_with_scratch allocates 0 Storage bytes.
+        let probe_slice = act_h
+            .try_slice(0, 1, 2)
+            .unwrap()
+            .try_slice(1, 127, 128)
+            .unwrap()
+            .try_slice(2, 0, STRIP_WIDTH)
+            .unwrap();
+        assert!(probe_slice.is_row_major(), "{dev:?}/{act_dt:?}: [1,1,256] slice must be row-major");
+        let (mut span_lo, mut span_hi) = (probe_slice.offset() as isize, probe_slice.offset() as isize);
+        for (&dim, &st) in probe_slice.shape().iter().zip(probe_slice.strides()) {
+            let ext = (dim as isize - 1) * st;
+            if ext < 0 {
+                span_lo += ext;
+            } else {
+                span_hi += ext;
+            }
+        }
+        assert_eq!(
+            (span_hi - span_lo + 1) as usize,
+            STRIP_WIDTH,
+            "{dev:?}/{act_dt:?}: backing span must equal strip width 256"
+        );
+        let live_pre_read = crate::alloc::live_bytes();
+        let mut scratch_f32 = vec![0.0_f32; STRIP_WIDTH];
+        let mut scratch_u16 = Vec::with_capacity(STRIP_WIDTH);
+        probe_slice.read_f32_with_scratch(&mut scratch_f32, &mut scratch_u16).unwrap();
+        assert_eq!(
+            crate::alloc::live_bytes(),
+            live_pre_read,
+            "{dev:?}/{act_dt:?}: read_f32_with_scratch must allocate 0 Storage bytes"
+        );
+
+        let mut run_budget = AccumBudget::new();
+        for l in 26..54usize {
+            run_budget
+                .insert_carry((l, EditModule::AttnOut), vec![vec![0.05_f64; 32_768]; 4], headroom, false)
+                .unwrap();
+            run_budget
+                .insert_carry((l, EditModule::SharedExpert), vec![vec![0.05_f64; 2_048]; 4], headroom, false)
+                .unwrap();
+        }
+        let min_f32_carry = 28 * (32_768 + 2_048) * 4 * 4;
+        assert!(run_budget.carry_bytes >= min_f32_carry);
+        assert!(run_budget.carry_bytes + headroom < MAX_DISCOVER_ACCUM_BYTES);
+
+        let live_before = crate::alloc::live_bytes();
+        let lin = Linear::Dense { w: w_bf16.clone(), bias: None };
+        let mut results = Vec::new();
+        accumulate_or_finalize_target(
+            &mut run_budget, &mut results, 53, EditModule::AttnOut, DiscoverRegion::Loop, true,
+            &lin, &act_h, &[128, 128], &act_b, &[128, 128], rank, dev,
+        )
+        .unwrap();
+        let live_after = crate::alloc::live_bytes();
+        assert_eq!(results.len(), 1);
+        assert_eq!(run_budget.transient_bytes, 0, "transient bytes must return to 0 after finalize");
+        assert_eq!(run_budget.active_carry_bytes, 0, "active carry must drop after finalize");
+        assert!(
+            live_after <= live_before + 64 * 1024,
+            "{dev:?}/{act_dt:?}: live_bytes must not leak after finalize ({live_before} -> {live_after})"
+        );
+        assert!(
+            run_budget.peak_bytes < MAX_DISCOVER_ACCUM_BYTES,
+            "{dev:?}/{act_dt:?}: 2x128-tok x 32,768-wide BF16 banded + 28-layer carry peak {} must stay < 25 MiB",
+            run_budget.peak_bytes
+        );
+        assert!(
+            results[0].q_f32.iter().any(|&v| v.abs() > 1e-3),
+            "{dev:?}/{act_dt:?}: discovered Q must be non-trivial on full-width fixture"
+        );
+        // Must-fix #2: verify 0-ULP parity of banded BF16 projection against unbanded F32 Exact matmul.
+        let w_ref = w_bf16.try_astype(Dtype::F32).unwrap();
+        let q_arr = Array::from_slice(&results[0].q_f32, &[in_d, rank], dev).unwrap();
+        let p_ref = MatmulImpl::Exact.matmul(&w_ref, &q_arr).unwrap();
+        crate::eval(&[&p_ref]).unwrap();
+        let ref_bits: Vec<u32> = p_ref
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .map(|v| (if v == 0.0 { 0.0_f32 } else { -v }).to_bits())
+            .collect();
+        let p_bits: Vec<u32> = results[0].p_f32.iter().map(|v| v.to_bits()).collect();
+        let q_bits: Vec<u32> = results[0].q_f32.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(p_bits, ref_bits, "{dev:?}/{act_dt:?}: banded BF16 P must match unbanded F32 Exact 0-ULP");
+        if act_dt == Dtype::BF16 {
+            pq_by_dev.push((p_bits, q_bits));
+        }
+    }
+    assert_eq!(pq_by_dev[0], pq_by_dev[1], "full-width BF16 banded P & Q must be 0-ULP GPU == CPU");
+}

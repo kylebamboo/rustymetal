@@ -65,9 +65,9 @@ pub(super) fn preflight_discover_accum_budget(
 /// borrowed by the current target, conversion scratch, and every live transient solver allocation.
 pub(super) struct AccumBudget {
     carry: BTreeMap<(usize, EditModule), CarrySketch>,
-    carry_bytes: usize,
-    active_carry_bytes: usize,
-    transient_bytes: usize,
+    pub(super) carry_bytes: usize,
+    pub(super) active_carry_bytes: usize,
+    pub(super) transient_bytes: usize,
     pub(super) peak_bytes: usize,
 }
 
@@ -622,100 +622,4 @@ pub(super) fn build_layer_plan(
     }
     let plan = catalog.plan_layer(phys_layer, &names)?;
     Ok((names, plan))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preflight_and_full_width_128tok_28layer_accumulator_path_stay_under_25_mib() {
-        // Full GLM-5.4 geometry: 28 looped layers, o_proj [6144, 32768] + shared_down [6144, 2048].
-        let mut loop_dims = Vec::new();
-        for _ in 0..28 {
-            loop_dims.push((6144usize, 32_768usize));
-            loop_dims.push((6144usize, 2_048usize));
-        }
-
-        // Default rank=4 at full 64+64 batch, 128 tokens fits strictly under 25 MiB (incl. 1 MiB W band).
-        let worst_tr = gram_transient_peak_bytes(32_768, 6144, 4, 64, 64, 128).unwrap();
-        assert!(
-            worst_tr < 5 * 1024 * 1024,
-            "GLM-5.4 worst-case TSQR+banded transient {worst_tr} must stay < 5 MiB"
-        );
-        let min_carry_r4 = preflight_discover_accum_budget(&loop_dims, &loop_dims, 4, 64, 64, 128).unwrap();
-        assert!(min_carry_r4 + worst_tr < MAX_DISCOVER_ACCUM_BYTES);
-
-        // Rank=16 on 28 layers x 34,816 width requires ~59.5 MiB > 25 MiB -> refused pre-ring!
-        let err_r16 = preflight_discover_accum_budget(&loop_dims, &loop_dims, 16, 64, 64, 128).unwrap_err();
-        assert!(matches!(err_r16, Error::InvalidArgument(ref m) if m.contains("25 MiB")));
-
-        // Actual accumulator-path fixture (Must-fix #2): 128 valid tokens/prompt, in_dim=32,768,
-        // BF16 weight with out_dim=16 > band_rows=8 (2 bands of 1 MiB), and full 28-layer carry residency.
-        let mut budget = AccumBudget::new();
-        let headroom = gram_transient_peak_bytes(32_768, 6144, 4, 64, 64, 128).unwrap();
-        for l in 26..54usize {
-            budget
-                .insert_carry((l, EditModule::AttnOut), vec![vec![0.05_f64; 32_768]; 4], headroom, false)
-                .unwrap();
-            budget
-                .insert_carry((l, EditModule::SharedExpert), vec![vec![0.05_f64; 2_048]; 4], headroom, false)
-                .unwrap();
-        }
-        let min_f32_carry = 28 * (32_768 + 2_048) * 4 * 4;
-        assert!(
-            budget.carry_bytes >= min_f32_carry && budget.carry_bytes + headroom < MAX_DISCOVER_ACCUM_BYTES,
-            "28-layer carry bytes {} must stay >= {min_f32_carry} and leave transient headroom {headroom}",
-            budget.carry_bytes
-        );
-
-        let (out_d, in_d, s, rank) = (16usize, 32_768usize, 128usize, 4usize);
-        let mut h_vals = vec![0.0_f32; s * in_d];
-        let mut b_vals = vec![0.0_f32; s * in_d];
-        for t in 0..s {
-            h_vals[t * in_d + (t % 4)] = 1.5_f32 + (t as f32) * 0.01;
-            h_vals[t * in_d + 32_760 + (t % 4)] = -0.75_f32;
-            b_vals[t * in_d + 16_384 + (t % 4)] = 0.25_f32;
-        }
-        let act_h = Array::from_slice(&h_vals, &[1, s, in_d], Device::Cpu).unwrap();
-        let act_b = Array::from_slice(&b_vals, &[1, s, in_d], Device::Cpu).unwrap();
-        let mut w_vals = vec![0.0_f32; out_d * in_d];
-        for r in 0..out_d {
-            w_vals[r * in_d + (r % 4)] = 1.0_f32 + (r as f32) * 0.125;
-            w_vals[r * in_d + 32_760 + (r % 4)] = 2.0_f32 - (r as f32) * 0.0625;
-        }
-        let w_bf16 = Array::from_slice(&w_vals, &[out_d, in_d], Device::Cpu)
-            .unwrap()
-            .try_astype(crate::Dtype::BF16)
-            .unwrap();
-        crate::eval(&[&w_bf16]).unwrap();
-        let lin = Linear::Dense { w: w_bf16.clone(), bias: None };
-        let mut results = Vec::new();
-        accumulate_or_finalize_target(
-            &mut budget, &mut results, 53, EditModule::AttnOut, DiscoverRegion::Loop, true,
-            &lin, &act_h, &[128], &act_b, &[128], rank, Device::Cpu,
-        )
-        .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(budget.transient_bytes, 0, "transient bytes must return to 0 after finalize");
-        assert_eq!(budget.active_carry_bytes, 0, "active carry must drop after finalize");
-        assert!(
-            budget.peak_bytes < MAX_DISCOVER_ACCUM_BYTES,
-            "real 128-tok x 32,768-wide BF16 banded + 28-layer carry peak {} must stay < 25 MiB",
-            budget.peak_bytes
-        );
-        // Verify 0-ULP parity of banded BF16 projection against unbanded F32 Exact matmul.
-        let w_ref = w_bf16.try_astype(crate::Dtype::F32).unwrap();
-        let q_arr = Array::from_slice(&results[0].q_f32, &[in_d, rank], Device::Cpu).unwrap();
-        let p_ref = MatmulImpl::Exact.matmul(&w_ref, &q_arr).unwrap();
-        crate::eval(&[&p_ref]).unwrap();
-        let ref_bits: Vec<u32> = p_ref
-            .to_vec()
-            .unwrap()
-            .into_iter()
-            .map(|v| (if v == 0.0 { 0.0_f32 } else { -v }).to_bits())
-            .collect();
-        let got_bits: Vec<u32> = results[0].p_f32.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(got_bits, ref_bits, "banded BF16 projection must match unbanded F32 Exact 0-ULP");
-    }
 }

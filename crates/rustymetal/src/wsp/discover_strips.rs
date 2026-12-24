@@ -2,8 +2,7 @@
 //! (`batch_size <= 64`), and strip-wise linear combination reconstruction for `wsp discover`.
 
 use super::{
-    CarrySketch, HostBudgetTracker, MAX_CONTRASTIVE_SAMPLES, MAX_READBACK_ELEMS, STRIP_WIDTH,
-    try_vec_f64,
+    CarrySketch, HostBudgetTracker, MAX_CONTRASTIVE_SAMPLES, STRIP_WIDTH, try_vec_f32, try_vec_f64,
 };
 use crate::{Array, Dtype, Error, Result};
 
@@ -124,14 +123,25 @@ fn accumulate_cohort_strip(
         return Ok(());
     }
     let mut sample_cursor = 0usize;
-    for_each_strip_chunk(act, seq_lens, active_b, seq_len, c0, c1, tracker, |r, t0, t1, vals| {
+    for_each_strip_token(act, seq_lens, active_b, seq_len, c0, c1, tracker, |r, t, row| {
         while sample_cursor < samples.len() && samples[sample_cursor].0 < r {
             sample_cursor += 1;
         }
-        for t in t0..t1 {
-            let row = &vals[(t - t0) * w..(t - t0 + 1) * w];
-            if let Some((mu_dst, _)) = mu_b_out.as_mut() {
-                for (dst, &v) in mu_dst.iter_mut().zip(row) {
+        if let Some((mu_dst, _)) = mu_b_out.as_mut() {
+            for (dst, &v) in mu_dst.iter_mut().zip(row) {
+                let vf = f64::from(v);
+                if !vf.is_finite() {
+                    return Err(Error::Format(format!("wsp discover: non-finite {label} activation")));
+                }
+                *dst += vf;
+            }
+        }
+        let mut s_idx = sample_cursor;
+        while s_idx < samples.len() && samples[s_idx].0 == r {
+            let (_, st0, st1) = samples[s_idx];
+            if t >= st0 && t < st1 {
+                let dst_row = &mut strip_x[(dst_offset + s_idx) * w..(dst_offset + s_idx + 1) * w];
+                for (dst, &v) in dst_row.iter_mut().zip(row) {
                     let vf = f64::from(v);
                     if !vf.is_finite() {
                         return Err(Error::Format(format!("wsp discover: non-finite {label} activation")));
@@ -139,21 +149,7 @@ fn accumulate_cohort_strip(
                     *dst += vf;
                 }
             }
-            let mut s_idx = sample_cursor;
-            while s_idx < samples.len() && samples[s_idx].0 == r {
-                let (_, st0, st1) = samples[s_idx];
-                if t >= st0 && t < st1 {
-                    let dst_row = &mut strip_x[(dst_offset + s_idx) * w..(dst_offset + s_idx + 1) * w];
-                    for (dst, &v) in dst_row.iter_mut().zip(row) {
-                        let vf = f64::from(v);
-                        if !vf.is_finite() {
-                            return Err(Error::Format(format!("wsp discover: non-finite {label} activation")));
-                        }
-                        *dst += vf;
-                    }
-                }
-                s_idx += 1;
-            }
+            s_idx += 1;
         }
         Ok(())
     })?;
@@ -318,10 +314,11 @@ impl<'a> StripBatch<'a> {
     }
 }
 
-/// Read `act[0..active_b, 0..valid, c0..c1]` in bounded `<= 256 KiB` (`MAX_READBACK_ELEMS`)
-/// host chunks, tracking every readback buffer against `tracker`.
+/// Read `act[r, t, c0..c1]` one contiguous `[1, 1, w]` row-major token view at a time via
+/// [`Array::read_f32_with_scratch`], reusing caller-owned `row_f32` (`w * 4`) + `raw_u16` (`w * 2`)
+/// scratch (`<= 1.5 KiB` total, zero `try_astype` and zero strided backing-span copies).
 #[allow(clippy::too_many_arguments)]
-fn for_each_strip_chunk(
+fn for_each_strip_token(
     act: &Array,
     seq_lens: &[u32],
     active_b: usize,
@@ -329,71 +326,47 @@ fn for_each_strip_chunk(
     c0: usize,
     c1: usize,
     tracker: &mut dyn HostBudgetTracker,
-    mut f: impl FnMut(usize, usize, usize, &[f32]) -> Result<()>,
+    mut f: impl FnMut(usize, usize, &[f32]) -> Result<()>,
 ) -> Result<()> {
+    act.eval()?;
+    if !act.is_row_major() {
+        return Err(Error::Format(
+            "wsp discover: non-row-major activation tensor is unsupported for contiguous strip readback".into(),
+        ));
+    }
+    if act.dtype() == Dtype::U32 {
+        return Err(Error::Format("wsp discover: U32 activation tensor is unsupported".into()));
+    }
     let w = c1 - c0;
-    if seq_len.saturating_mul(w) <= MAX_READBACK_ELEMS {
-        let b_chunk = (MAX_READBACK_ELEMS / (seq_len.max(1) * w)).max(1).min(active_b);
-        let mut r0 = 0usize;
-        while r0 < active_b {
-            let r1 = (r0 + b_chunk).min(active_b);
-            let max_valid = (r0..r1).map(|r| (seq_lens[r] as usize).min(seq_len)).max().unwrap_or(0);
-            if max_valid > 0 {
-                let read_bytes = (r1 - r0) * max_valid * w * 4;
-                tracker.reserve_transient(read_bytes)?;
-                let res = (|| -> Result<()> {
-                    let slice = act
-                        .try_slice(0, r0, r1)?
-                        .try_slice(1, 0, max_valid)?
-                        .try_slice(2, c0, c1)?
-                        .try_astype(Dtype::F32)?;
-                    crate::eval(&[&slice])?;
-                    let vals = slice.to_vec()?;
-                    for (r, &sl) in seq_lens.iter().enumerate().take(r1).skip(r0) {
-                        let valid = (sl as usize).min(seq_len);
-                        if valid == 0 {
-                            continue;
-                        }
-                        let off = (r - r0) * max_valid * w;
-                        f(r, 0, valid, &vals[off..off + valid * w])?;
-                    }
-                    Ok(())
-                })();
-                tracker.release_transient(read_bytes);
-                res?;
-            }
-            r0 = r1;
-        }
-    } else {
-        let t_chunk = (MAX_READBACK_ELEMS / w).max(1);
+    let scratch_bytes = w * 6;
+    tracker.reserve_transient(scratch_bytes)?;
+    let res = (|| -> Result<()> {
+        let mut row_f32 = try_vec_f32(w, "strip_row_f32")?;
+        let mut raw_u16: Vec<u16> = Vec::new();
+        raw_u16
+            .try_reserve_exact(w)
+            .map_err(|e| Error::Format(format!("wsp discover: cannot reserve {w} u16s for strip scratch: {e}")))?;
         for (r, &sl) in seq_lens.iter().enumerate().take(active_b) {
             let valid = (sl as usize).min(seq_len);
             if valid == 0 {
                 continue;
             }
-            let mut t0 = 0usize;
-            while t0 < valid {
-                let t1 = (t0 + t_chunk).min(valid);
-                let read_bytes = (t1 - t0) * w * 4;
-                tracker.reserve_transient(read_bytes)?;
-                let res = (|| -> Result<()> {
-                    let slice = act
-                        .try_slice(0, r, r + 1)?
-                        .try_slice(1, t0, t1)?
-                        .try_slice(2, c0, c1)?
-                        .try_astype(Dtype::F32)?;
-                    crate::eval(&[&slice])?;
-                    let vals = slice.to_vec()?;
-                    f(r, t0, t1, &vals)?;
-                    Ok(())
-                })();
-                tracker.release_transient(read_bytes);
-                res?;
-                t0 = t1;
+            for t in 0..valid {
+                let slice = act
+                    .try_slice(0, r, r + 1)?
+                    .try_slice(1, t, t + 1)?
+                    .try_slice(2, c0, c1)?;
+                if !slice.is_row_major() {
+                    return Err(Error::Internal("wsp discover: [1, 1, w] strip slice is not row-major".into()));
+                }
+                slice.read_f32_with_scratch(&mut row_f32, &mut raw_u16)?;
+                f(r, t, &row_f32[..w])?;
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    tracker.release_transient(scratch_bytes);
+    res
 }
 
 /// Reconstruct `K` vectors `out[col] = X * coeffs[col]` in ONE feature-strip pass over `batch`.
@@ -412,11 +385,11 @@ pub(super) fn reconstruct_f64_cols(
         return Ok(());
     }
     let strip_w = in_dim.clamp(1, STRIP_WIDTH);
-    let strip_bytes = n * strip_w * 8;
+    let strip_bytes = n * strip_w * 8 + strip_w * 8;
     tracker.reserve_transient(strip_bytes)?;
     let res = (|| -> Result<()> {
         let mut strip_x = try_vec_f64(n * strip_w, "reconstruct_strip")?;
-        let mut mu_dummy = vec![0.0_f64; strip_w];
+        let mut mu_dummy = try_vec_f64(strip_w, "reconstruct_mu_dummy")?;
         let mut c0 = 0usize;
         while c0 < in_dim {
             let c1 = (c0 + STRIP_WIDTH).min(in_dim);
