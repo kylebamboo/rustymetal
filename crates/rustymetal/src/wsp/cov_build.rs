@@ -486,15 +486,34 @@ fn plan_cov_layers(model: &LlamaModel, mode: CovTargetMode, layers: Option<&[usi
     Ok(plans)
 }
 
+const COV_MUTATED_ERR: &str =
+    "wsp cov-build: WSP-mutated weights or active PLE damping overlay are unsupported for base-W0 covariance cache";
+
+fn capture_clean_ple_overlay_gens(model: &LlamaModel) -> Result<(Option<u64>, Option<u64>)> {
+    if model.wsp_mutated || model.wsp_patch_digest.is_some() {
+        return Err(Error::Unsupported(COV_MUTATED_ERR.into()));
+    }
+    let check = |tbl: &crate::ple::PleTable| -> Result<u64> {
+        let (len, ver) = tbl.overlay_state();
+        if len > 0 { Err(Error::Unsupported(COV_MUTATED_ERR.into())) } else { Ok(ver) }
+    };
+    let g4 = model.gemma4.as_ref().and_then(|g| g.ple.as_ref()).map(|p| check(&p.table)).transpose()?;
+    let q4 = model.qwen4.as_ref().and_then(|q| q.ple_table.as_ref()).map(check).transpose()?;
+    Ok((g4, q4))
+}
+
 /// Build a `.cov` (`RMXWCOV\0` v1) covariance cache from `tokens` for `model` and atomically write
 /// it to `save_cov_path`.
 pub fn build_cov_cache(
-    model: &LlamaModel,
-    tokens: &[u32],
-    model_path: Option<&Path>,
-    save_cov_path: &Path,
-    active_inputs: &[&Path],
-    cfg: &CovBuildConfig,
+    model: &LlamaModel, tokens: &[u32], model_path: Option<&Path>, save_cov_path: &Path, active_inputs: &[&Path], cfg: &CovBuildConfig,
+) -> Result<CovBuildReport> {
+    build_cov_cache_with_hook(model, tokens, model_path, save_cov_path, active_inputs, cfg, None)
+}
+
+#[doc(hidden)]
+pub fn build_cov_cache_with_hook(
+    model: &LlamaModel, tokens: &[u32], model_path: Option<&Path>, save_cov_path: &Path, active_inputs: &[&Path], cfg: &CovBuildConfig,
+    mut on_after_batch: Option<&mut dyn FnMut(usize)>,
 ) -> Result<CovBuildReport> {
     check_wsp_supported(model)?;
     if model.active_adapter().is_some() {
@@ -502,21 +521,7 @@ pub fn build_cov_cache(
             "wsp cov-build: active LoRA/IA³ adapter override is unsupported for base-W0 covariance cache".into(),
         ));
     }
-    let has_ple_overlay = model
-        .gemma4
-        .as_ref()
-        .and_then(|g4| g4.ple.as_ref())
-        .is_some_and(|p| p.table.overlay_len() > 0)
-        || model
-            .qwen4
-            .as_ref()
-            .and_then(|q4| q4.ple_table.as_ref())
-            .is_some_and(|p| p.overlay_len() > 0);
-    if model.wsp_mutated || model.wsp_patch_digest.is_some() || has_ple_overlay {
-        return Err(Error::Unsupported(
-            "wsp cov-build: WSP-mutated weights or active PLE damping overlay are unsupported for base-W0 covariance cache".into(),
-        ));
-    }
+    let start_ple_gens = capture_clean_ple_overlay_gens(model)?;
     if tokens.is_empty() {
         return Err(Error::InvalidArgument("wsp build-cov: corpus produced 0 tokens".into()));
     }
@@ -614,7 +619,7 @@ pub fn build_cov_cache(
             }
         }
 
-        for batch in eff_tokens.chunks(step_len) {
+        for (batch_idx, batch) in eff_tokens.chunks(step_len).enumerate() {
             if model.inkling2.is_some() {
                 let slot_taps = crate::inkling2::wsp_probe::probe_inkling2_moe_cov_taps(
                     model,
@@ -652,49 +657,52 @@ pub fn build_cov_cache(
                         *layer,
                     )?;
                 }
-                continue;
-            }
-            let taps = model.mlp_activations_at(batch, &chunk_layers, None, eff_chunk)?;
-            for ((plan, acc), tap) in chunk.iter().zip(accs.iter_mut()).zip(taps.iter()) {
-                match (plan, acc, &tap.kind) {
-                    (
-                        LayerPlan::Dense { layer, .. },
-                        ChunkAcc::Dense(gram),
-                        MlpActivationKind::Dense { act }
-                        | MlpActivationKind::Gemma4Parallel { dense_act: act, .. },
-                    ) => {
-                        accumulate_dense_gram_strip_t2(gram, act, strip_rows, *layer, "dense_mlp")?;
-                    }
-                    (
-                        LayerPlan::Moe { layer, d_ff_exp, sigmoid_pre_input, .. },
-                        ChunkAcc::Moe(grams),
-                        MlpActivationKind::Moe { idx, weights, expert_act, .. }
-                        | MlpActivationKind::Gemma4Parallel { idx, weights, expert_act, .. },
-                    ) => {
-                        let &[b_tok, top_k] = weights.shape() else {
-                            return Err(Error::Internal("expected 2-D MoE router weights".into()));
-                        };
-                        let idx_u32 = idx.to_bits()?;
-                        let w_f32 = weights.try_astype(Dtype::F32)?.to_vec()?;
-                        let act_f32 = expert_act.try_astype(Dtype::F32)?.to_vec()?;
-                        accumulate_moe_gram_t0(
-                            grams,
-                            &idx_u32,
-                            &w_f32,
-                            &act_f32,
-                            b_tok,
-                            top_k,
-                            *d_ff_exp,
-                            *sigmoid_pre_input,
-                            *layer,
-                        )?;
-                    }
-                    _ => {
-                        return Err(Error::Internal(
-                            "wsp build-cov: tap kind mismatch against layer plan".into(),
-                        ));
+            } else {
+                let taps = model.mlp_activations_at(batch, &chunk_layers, None, eff_chunk)?;
+                for ((plan, acc), tap) in chunk.iter().zip(accs.iter_mut()).zip(taps.iter()) {
+                    match (plan, acc, &tap.kind) {
+                        (
+                            LayerPlan::Dense { layer, .. },
+                            ChunkAcc::Dense(gram),
+                            MlpActivationKind::Dense { act }
+                            | MlpActivationKind::Gemma4Parallel { dense_act: act, .. },
+                        ) => {
+                            accumulate_dense_gram_strip_t2(gram, act, strip_rows, *layer, "dense_mlp")?;
+                        }
+                        (
+                            LayerPlan::Moe { layer, d_ff_exp, sigmoid_pre_input, .. },
+                            ChunkAcc::Moe(grams),
+                            MlpActivationKind::Moe { idx, weights, expert_act, .. }
+                            | MlpActivationKind::Gemma4Parallel { idx, weights, expert_act, .. },
+                        ) => {
+                            let &[b_tok, top_k] = weights.shape() else {
+                                return Err(Error::Internal("expected 2-D MoE router weights".into()));
+                            };
+                            let idx_u32 = idx.to_bits()?;
+                            let w_f32 = weights.try_astype(Dtype::F32)?.to_vec()?;
+                            let act_f32 = expert_act.try_astype(Dtype::F32)?.to_vec()?;
+                            accumulate_moe_gram_t0(
+                                grams,
+                                &idx_u32,
+                                &w_f32,
+                                &act_f32,
+                                b_tok,
+                                top_k,
+                                *d_ff_exp,
+                                *sigmoid_pre_input,
+                                *layer,
+                            )?;
+                        }
+                        _ => {
+                            return Err(Error::Internal(
+                                "wsp build-cov: tap kind mismatch against layer plan".into(),
+                            ));
+                        }
                     }
                 }
+            }
+            if let Some(hook) = on_after_batch.as_deref_mut() {
+                hook(batch_idx);
             }
         }
 
@@ -714,6 +722,9 @@ pub fn build_cov_cache(
         crate::alloc::clear_cache();
     }
 
+    if capture_clean_ple_overlay_gens(model)? != start_ple_gens {
+        return Err(Error::Unsupported(COV_MUTATED_ERR.into()));
+    }
     let corpus_sha = cov_corpus_sha256(eff_tokens, cfg.ctx, cfg.max_tokens);
     let header = writer.finish(
         save_cov_path,

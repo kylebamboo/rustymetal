@@ -662,6 +662,29 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
     assert!(!cov_alias_refused.exists(), "refused cov_build on direct PleTable alias overlay must not write file");
     alias_tbl.restore_row_overlay(&prev_ov);
 
+    // Mid-build apply-and-restore via cloned PleTable alias (overlay_len returns to 0 before finish)
+    // still trips overlay generation check pre-publish, preserving prior sentinel and absent targets.
+    let two_batch_cfg = CovBuildConfig { ctx: 2, ..cov_cfg.clone() };
+    let (cov_prior, cov_absent) = (work.join("e2b_cov_prior.cov"), work.join("e2b_cov_absent.cov"));
+    std::fs::write(&cov_prior, b"prior-cov-sentinel").unwrap();
+    for dst in [&cov_prior, &cov_absent] {
+        let mut saved = None;
+        let mut hook = |bi: usize| {
+            if bi == 0 {
+                saved = Some(alias_tbl.apply_row_damping(0, &[9, 13], 0.25).unwrap());
+            } else if let Some(p) = saved.take() {
+                alias_tbl.restore_row_overlay(&p);
+            }
+        };
+        let err = rustymetal::wsp::cov_build::build_cov_cache_with_hook(
+            &mg, &toks, Some(&st_dir), dst, &[], &two_batch_cfg, Some(&mut hook),
+        ).unwrap_err();
+        assert_eq!(err_msg(err), cov_mut_err);
+        assert_eq!(alias_tbl.overlay_len(), 0);
+    }
+    assert_eq!(std::fs::read(&cov_prior).unwrap(), b"prior-cov-sentinel");
+    assert!(!cov_absent.exists());
+
     // Persisted session.json preserves committed_keys (low-rank) while refusing nonempty directional basis maps on PLE.
     let mut sess_ple = WeightEditSession::new(&mg).unwrap();
     sess_ple.apply(&mut mg, &damp_op).unwrap();

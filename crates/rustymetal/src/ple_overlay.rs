@@ -41,9 +41,22 @@ impl PleTable {
     }
 
     pub fn overlay_len(&self) -> usize {
+        self.overlay_state().0
+    }
+
+    /// Atomically capture `(overlay_len, overlay_gen)` under the overlay lock so callers can
+    /// detect any concurrent apply-and-restore cycle (even when `overlay_len` returns to `0`).
+    pub(crate) fn overlay_state(&self) -> (usize, u64) {
         match &self.backing {
-            PleBacking::Streamed(m) => m.lock().unwrap_or_else(PoisonError::into_inner).overlay_len(),
-            _ => self.overlay.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            PleBacking::Streamed(m) => {
+                let st = m.lock().unwrap_or_else(PoisonError::into_inner);
+                let ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
+                (st.overlay_len(), ov.0)
+            }
+            _ => {
+                let ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
+                (ov.1.len(), ov.0)
+            }
         }
     }
 
@@ -67,44 +80,57 @@ impl PleTable {
         scale: f32,
     ) -> Result<Vec<(RowKey, Option<f32>)>> {
         if let PleBacking::Streamed(m) = &self.backing {
-            return m
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .apply_overlay(table_id, rows, scale);
+            let mut st = m.lock().unwrap_or_else(PoisonError::into_inner);
+            let undo = st.apply_overlay(table_id, rows, scale)?;
+            if !undo.is_empty() {
+                let mut ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
+                ov.0 = ov.0.wrapping_add(1);
+            }
+            return Ok(undo);
         }
         let mut ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
         let fmt_name = self.format_ggml_name();
-        apply_overlay_entries(
-            &mut ov,
+        let undo = apply_overlay_entries(
+            &mut ov.1,
             table_id,
             self.rows,
             rows,
             scale,
             self.is_dense_float(),
             &fmt_name,
-        )
+        )?;
+        if !undo.is_empty() {
+            ov.0 = ov.0.wrapping_add(1);
+        }
+        Ok(undo)
     }
 
     /// Restore prior Copy-on-Read overlay entries in LIFO order and evict touched rows from 2Q.
     pub fn restore_row_overlay(&self, prev: &[(RowKey, Option<f32>)]) {
         if let PleBacking::Streamed(m) = &self.backing {
-            m.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .restore_overlay(prev);
+            let mut st = m.lock().unwrap_or_else(PoisonError::into_inner);
+            st.restore_overlay(prev);
+            if !prev.is_empty() {
+                let mut ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
+                ov.0 = ov.0.wrapping_add(1);
+            }
             return;
         }
         let mut ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
-        restore_overlay_entries(&mut ov, prev);
+        restore_overlay_entries(&mut ov.1, prev);
+        if !prev.is_empty() {
+            ov.0 = ov.0.wrapping_add(1);
+        }
     }
 
     pub(super) fn apply_host_overlay_to_rows(&self, row_ids: &[usize], vals: &mut [f32]) {
         let ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
-        if ov.is_empty() {
+        if ov.1.is_empty() {
             return;
         }
         let cols = self.cols;
         for (ri, &r) in row_ids.iter().enumerate() {
-            if let Some(&damp) = ov.get(&RowKey { table_id: 0, row_idx: r as u64 }) {
+            if let Some(&damp) = ov.1.get(&RowKey { table_id: 0, row_idx: r as u64 }) {
                 let seg = &mut vals[ri * cols..(ri + 1) * cols];
                 if damp == 0.0 {
                     seg.fill(0.0_f32);
@@ -119,7 +145,7 @@ impl PleTable {
 
     pub(super) fn apply_host_overlay_to_tokens(&self, tokens: &[u32], vals: &mut [f32]) {
         let ov = self.overlay.lock().unwrap_or_else(PoisonError::into_inner);
-        if ov.is_empty() {
+        if ov.1.is_empty() {
             return;
         }
         let cols = self.cols;
@@ -128,7 +154,7 @@ impl PleTable {
             if (tok as i32) >= 0
                 && !crate::vision::media::is_media(tok)
                 && (tok as usize) < rows
-                && let Some(&damp) = ov.get(&RowKey { table_id: 0, row_idx: u64::from(tok) })
+                && let Some(&damp) = ov.1.get(&RowKey { table_id: 0, row_idx: u64::from(tok) })
             {
                 let seg = &mut vals[ri * cols..(ri + 1) * cols];
                 if damp == 0.0 {
