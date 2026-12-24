@@ -6,14 +6,15 @@
 //! - Written atomically via `O_CREAT | O_EXCL` sibling temp file + `sync_all` + `rename`
 //! - Refuses symlinks and enforces `0o700` dir / `0o600` file permissions and the `4 MiB` cap.
 
+use kernels::metal::sys::{O_NOFOLLOW, O_NONBLOCK};
 use rustymetal::T1Thresholds;
 use rustymetal::json::{self, Json};
 use rustymetal::preflight::autotune::{
     TUNE_PROFILE_MAX_BYTES, TUNE_PROFILE_SCHEMA_VERSION, TuneProfileKey,
 };
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -157,11 +158,14 @@ pub fn default_ledger_path(profile_path: &Path) -> PathBuf {
     profile_path.parent().unwrap_or_else(|| Path::new(".")).join("ledger.jsonl")
 }
 
-fn reject_symlink(path: &Path) -> Result<(), String> {
+fn reject_non_regular_target(path: &Path) -> Result<(), String> {
     if let Ok(md) = fs::symlink_metadata(path)
-        && md.file_type().is_symlink()
+        && (md.file_type().is_symlink() || !md.file_type().is_file())
     {
-        return Err(format!("tune: refusing to write symlink path {}", path.display()));
+        return Err(format!(
+            "tune: refusing symlink or non-regular target path {}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -171,11 +175,19 @@ fn ensure_private_parent(path: &Path) -> Result<&Path, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    reject_symlink(parent)?;
-    if !parent.exists() {
-        fs::create_dir_all(parent)
+    if let Ok(md) = fs::symlink_metadata(parent) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(format!(
+                "tune: unsafe non-directory or symlink parent {}",
+                parent.display()
+            ));
+        }
+    } else {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .map_err(|e| format!("tune: failed creating {}: {e}", parent.display()))?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     Ok(parent)
 }
@@ -188,30 +200,65 @@ fn entry_matches_key(existing: &Json, key: &TuneProfileKey) -> bool {
         && existing.get("model_arch").and_then(Json::as_str) == Some(key.model_arch.as_str())
 }
 
-/// Atomically upsert `entry` into `tune_profile.json` (`schema_version: 1`).
-///
-/// Validates `entry.t1_thresholds` before touching disk, preserves other valid entries in an
-/// existing `schema_version: 1` file, and writes via exclusive temp file + `sync_all` + `rename`.
-pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Result<(), String> {
-    entry.t1_thresholds.validate().map_err(|e| e.to_string())?;
-    reject_symlink(path)?;
-    let parent = ensure_private_parent(path)?;
-
-    let mut entries: Vec<Json> = Vec::new();
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_file()
-        && meta.len() <= TUNE_PROFILE_MAX_BYTES as u64
-        && let Ok(bytes) = fs::read(path)
-        && let Ok(root) = json::parse_bytes(&bytes)
+fn read_existing_profile_entries(path: &Path, key: &TuneProfileKey) -> Result<Vec<Json>, String> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "tune: refusing unreadable/symlink profile {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("tune: stat existing profile {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("tune: refusing non-regular profile path {}", path.display()));
+    }
+    if meta.len() > TUNE_PROFILE_MAX_BYTES as u64 {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(TUNE_PROFILE_MAX_BYTES));
+    if file
+        .take((TUNE_PROFILE_MAX_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > TUNE_PROFILE_MAX_BYTES
+    {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    if let Ok(root) = json::parse_bytes(&bytes)
         && root.get("schema_version").and_then(Json::as_u64) == Some(TUNE_PROFILE_SCHEMA_VERSION)
         && let Some(arr) = root.get("entries").and_then(Json::as_array)
     {
         for item in arr {
-            if !entry_matches_key(item, &entry.key) {
+            if !entry_matches_key(item, key) {
                 entries.push(item.clone());
             }
         }
     }
+    Ok(entries)
+}
+
+/// Atomically upsert `entry` into `tune_profile.json` (`schema_version: 1`).
+///
+/// Validates `entry.t1_thresholds` before touching disk, refuses symlinks and non-regular targets
+/// (including FIFOs), preserves other valid entries in an existing `schema_version: 1` file via
+/// bounded `O_NOFOLLOW | O_NONBLOCK` read, and writes via exclusive `O_NOFOLLOW` temp file +
+/// `sync_all` + `rename`.
+pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Result<(), String> {
+    entry.t1_thresholds.validate().map_err(|e| e.to_string())?;
+    reject_non_regular_target(path)?;
+    let parent = ensure_private_parent(path)?;
+
+    let mut entries = read_existing_profile_entries(path, &entry.key)?;
     entries.push(entry.to_json());
 
     let doc = Json::Object(vec![
@@ -229,18 +276,22 @@ pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Resul
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!("tune_profile.json.tmp.{}.{seq}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| format!("tune: create temp {}: {e}", tmp.display()))?;
     let write_res = (|| -> Result<(), String> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("tune: create temp {}: {e}", tmp.display()))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("tune: chmod temp {}: {e}", tmp.display()))?;
         f.write_all(payload.as_bytes())
             .map_err(|e| format!("tune: write temp {}: {e}", tmp.display()))?;
         f.sync_all()
             .map_err(|e| format!("tune: sync temp {}: {e}", tmp.display()))?;
         drop(f);
+        reject_non_regular_target(path)?;
         fs::rename(&tmp, path)
             .map_err(|e| format!("tune: rename {} -> {}: {e}", tmp.display(), path.display()))?;
         Ok(())
@@ -251,16 +302,25 @@ pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Resul
     write_res
 }
 
-/// Append one structured JSONL record to `ledger.jsonl`.
+/// Append one structured JSONL record to `ledger.jsonl`, refusing symlinks and non-regular files
+/// (including FIFOs) via `O_NOFOLLOW | O_NONBLOCK` + post-open `fstat` regular-file check.
 pub fn append_ledger_entry(path: &Path, entry: &LedgerEntry) -> Result<(), String> {
-    reject_symlink(path)?;
+    reject_non_regular_target(path)?;
     let _ = ensure_private_parent(path)?;
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
         .map_err(|e| format!("tune: open ledger {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("tune: stat ledger {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("tune: refusing non-regular ledger path {}", path.display()));
+    }
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
     let mut line = entry.to_json_line();
     line.push('\n');
     f.write_all(line.as_bytes())

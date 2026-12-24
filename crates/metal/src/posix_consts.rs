@@ -21,6 +21,14 @@ pub const O_NOFOLLOW: i32 = 0x8000;
 )))]
 compile_error!("O_NOFOLLOW is only defined for macOS and Linux x86_64/aarch64");
 
+/// `<fcntl.h>` `O_NONBLOCK` flag for non-blocking `open` (prevents hanging on readerless FIFOs).
+#[cfg(target_os = "macos")]
+pub const O_NONBLOCK: i32 = 0x0004;
+
+/// `<fcntl.h>` `O_NONBLOCK` on Linux `x86_64` and `aarch64` (`0o4000`).
+#[cfg(target_os = "linux")]
+pub const O_NONBLOCK: i32 = 0x0800;
+
 /// `ELOOP` returned when opening a symlink with `O_NOFOLLOW`.
 #[cfg(target_os = "macos")]
 pub const ERRNO_ELOOP: i32 = 62;

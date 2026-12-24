@@ -9,7 +9,12 @@ use super::gates::{
     build_passkey_prompt, check_greedy_divergence, check_passkey_3depth, check_shingle_loop,
     check_watchdog_sample, format_rejection,
 };
-use super::profile_io::{ServeKnobs, TuneProfileEntry, write_tune_profile_atomic};
+use super::profile_io::{
+    LedgerEntry, ServeKnobs, TuneProfileEntry, append_ledger_entry, write_tune_profile_atomic,
+};
+use super::runner::{
+    PANEL_LONG_TOKS, PANEL_MEDIUM_TOKS, PANEL_SHORT_TOKS, build_multi_length_panel,
+};
 use super::stats::{
     AbaBootstrapConfig, AbaDecision, ArmMetrics, EnvSnapshot, TripletSample,
     evaluate_aba_triplets, evaluate_held_out_triplets,
@@ -315,114 +320,52 @@ fn gates_reject() {
     let ledger = dir.0.join("ledger.jsonl");
     let key = sample_key("qwen3_moe");
 
-    // 1. Bootstrap CI lo <= 1.0
-    let flat_triplets: Vec<TripletSample> = (0..6)
-        .map(|_| {
+    let mk_rep = |a1: (f64, f64), b: (f64, f64), a2: (f64, f64)| -> Vec<TripletSample> {
+        vec![
             TripletSample::with_stable_env(
-                ArmMetrics { primary: 100.0, secondary: 500.0 },
-                ArmMetrics { primary: 100.0, secondary: 500.0 },
-                ArmMetrics { primary: 100.0, secondary: 500.0 },
+                ArmMetrics { primary: a1.0, secondary: a1.1 },
+                ArmMetrics { primary: b.0, secondary: b.1 },
+                ArmMetrics { primary: a2.0, secondary: a2.1 },
                 nominal_ac(),
-            )
-        })
-        .collect();
-    // 2. Secondary metric regression > 3% (ratio 0.95 < 0.97)
-    let sec_reg_triplets: Vec<TripletSample> = (0..6)
-        .map(|_| {
-            TripletSample::with_stable_env(
-                ArmMetrics { primary: 100.0, secondary: 500.0 },
-                ArmMetrics { primary: 115.0, secondary: 475.0 },
-                ArmMetrics { primary: 100.0, secondary: 500.0 },
-                nominal_ac(),
-            )
-        })
-        .collect();
-    // 3. Control drift > 3% between A1 and A2
-    let drift_triplets: Vec<TripletSample> = (0..6)
-        .map(|_| {
-            TripletSample::with_stable_env(
-                ArmMetrics { primary: 100.0, secondary: 500.0 },
-                ArmMetrics { primary: 115.0, secondary: 500.0 },
-                ArmMetrics { primary: 105.0, secondary: 500.0 },
-                nominal_ac(),
-            )
-        })
-        .collect();
-    // 4. Thermal / power change mid-triplet (env_drift)
-    let env_bad_triplets: Vec<TripletSample> = (0..6)
-        .map(|_| TripletSample {
+            );
+            6
+        ]
+    };
+    let env_bad_triplets = vec![
+        TripletSample {
             a1: ArmMetrics { primary: 100.0, secondary: 500.0 },
             b: ArmMetrics { primary: 115.0, secondary: 500.0 },
             a2: ArmMetrics { primary: 100.0, secondary: 500.0 },
             env_start: nominal_ac(),
-            env_mid: EnvSnapshot {
-                thermal: Some(ThermalState::Fair),
-                power: Some(PowerSource::Ac),
-            },
+            env_mid: EnvSnapshot { thermal: Some(ThermalState::Fair), power: Some(PowerSource::Ac) },
             env_end: nominal_ac(),
-        })
-        .collect();
-    // 5. Held-out triplet failure after main triplets passed
+        };
+        6
+    ];
     let held_out_fail = vec![TripletSample::with_stable_env(
         ArmMetrics { primary: 100.0, secondary: 500.0 },
         ArmMetrics { primary: 98.0, secondary: 500.0 },
         ArmMetrics { primary: 100.0, secondary: 500.0 },
         nominal_ac(),
     )];
+    let case_aba = |triplets: Vec<TripletSample>| MockEvalCase {
+        triplets, wd_aba: None, held_out: Vec::new(), quality_gate_err: None,
+    };
+    let case_qual = |g: &'static str, d: &str| MockEvalCase {
+        triplets: winning_triplets(6), wd_aba: None, held_out: winning_triplets(2),
+        quality_gate_err: Some((g, d.into())),
+    };
 
     let mut mock = MockEvaluator {
         script: vec![
-            MockEvalCase {
-                triplets: flat_triplets,
-                wd_aba: None,
-                held_out: Vec::new(),
-                quality_gate_err: None,
-            },
-            MockEvalCase {
-                triplets: sec_reg_triplets,
-                wd_aba: None,
-                held_out: Vec::new(),
-                quality_gate_err: None,
-            },
-            MockEvalCase {
-                triplets: drift_triplets,
-                wd_aba: None,
-                held_out: Vec::new(),
-                quality_gate_err: None,
-            },
-            MockEvalCase {
-                triplets: env_bad_triplets,
-                wd_aba: None,
-                held_out: Vec::new(),
-                quality_gate_err: None,
-            },
-            MockEvalCase {
-                triplets: winning_triplets(6),
-                wd_aba: None,
-                held_out: held_out_fail,
-                quality_gate_err: None,
-            },
-            MockEvalCase {
-                triplets: winning_triplets(6),
-                wd_aba: None,
-                held_out: winning_triplets(2),
-                quality_gate_err: Some(("divergence", "pos 3 gap 0.0410 nat > 0.025 nat".into())),
-            },
-            MockEvalCase {
-                triplets: winning_triplets(6),
-                wd_aba: None,
-                held_out: winning_triplets(2),
-                quality_gate_err: Some((
-                    "shingle_loop",
-                    "shingle loop onset=4 period=3 repeats=3".into(),
-                )),
-            },
-            MockEvalCase {
-                triplets: winning_triplets(6),
-                wd_aba: None,
-                held_out: winning_triplets(2),
-                quality_gate_err: Some(("passkey", "missed needle 9054-DELTA at 90% depth".into())),
-            },
+            case_aba(mk_rep((100.0, 500.0), (100.0, 500.0), (100.0, 500.0))),
+            case_aba(mk_rep((100.0, 500.0), (115.0, 475.0), (100.0, 500.0))),
+            case_aba(mk_rep((100.0, 500.0), (115.0, 500.0), (105.0, 500.0))),
+            case_aba(env_bad_triplets),
+            MockEvalCase { triplets: winning_triplets(6), wd_aba: None, held_out: held_out_fail, quality_gate_err: None },
+            case_qual("divergence", "pos 3 gap 0.0410 nat > 0.025 nat"),
+            case_qual("shingle_loop", "shingle loop onset=4 period=3 repeats=3"),
+            case_qual("passkey", "missed needle 9054-DELTA at 90% depth"),
             MockEvalCase {
                 triplets: winning_triplets(6),
                 wd_aba: Some("wired memory 90000.0 MiB > limit 81920.0 MiB".into()),
@@ -706,4 +649,111 @@ fn closed_candidate_space_bootstrap_determinism_and_profile_upsert() {
     .unwrap_or_else(|e| panic!("win hill climb: {e}"));
     assert_eq!(win_out.accepted_levers, vec!["t1_gemm_min_m=5".to_string()]);
     assert_eq!(win_out.final_config.t1.t1_gemm_min_m, 5);
+    assert!(!cands_mtp.iter().any(|c| c.lever == "profile"), "profile is a fixed session objective");
+    assert!(parse_args(&["--ctx".into(), "256".into()]).is_err());
+    assert!(parse_args(&["--ctx".into(), "512".into()]).is_ok());
+
+    // Held-out recheck rejects if even 1 of 2 held-out triplets has control_drift or env_drift.
+    let good_ho = winning_triplets(1)[0];
+    let ctrl_bad_ho = TripletSample::with_stable_env(
+        ArmMetrics { primary: 100.0, secondary: 500.0 },
+        ArmMetrics { primary: 112.0, secondary: 505.0 },
+        ArmMetrics { primary: 105.0, secondary: 500.0 },
+        nominal_ac(),
+    );
+    let env_bad_ho = TripletSample {
+        env_mid: EnvSnapshot { thermal: Some(ThermalState::Fair), power: Some(PowerSource::Ac) },
+        ..good_ho
+    };
+    assert_eq!(evaluate_held_out_triplets(&[good_ho, ctrl_bad_ho], &cfg).err().map(|e| e.0), Some("control_drift"));
+    assert_eq!(evaluate_held_out_triplets(&[good_ho, env_bad_ho], &cfg).err().map(|e| e.0), Some("env_drift"));
+}
+
+#[test]
+fn profile_and_ledger_refuse_symlinks_fifos_and_non_dir_parents() {
+    let dir = TempDir::new("io-guards");
+    let key = sample_key("qwen3");
+    let entry = TuneProfileEntry {
+        key: key.clone(),
+        t1_thresholds: T1Thresholds::DEFAULT,
+        serve_knobs: ServeKnobs::default(),
+        updated_unix_secs: 1,
+    };
+    let lrec = LedgerEntry {
+        ts_unix_secs: 1, key, lever: "t1_gemm_min_m".into(), candidate: "12".into(),
+        accepted: false, gate: Some("bootstrap_ci".into()), detail: "test".into(),
+        message: Some(format_rejection("t1_gemm_min_m=12", "bootstrap_ci", "test")),
+        primary_ci_lo_a1: None, primary_ci_lo_a2: None, secondary_ratio_a1: None,
+        secondary_ratio_a2: None, thermal_state: None, power_source: None,
+        invalidations: 0, command: "rustymetal tune".into(),
+    };
+
+    // 1. Symlink target & symlink parent refused for both profile and ledger.
+    let real_f = dir.0.join("real.txt");
+    if let Err(e) = fs::write(&real_f, b"keep") { panic!("write real: {e}"); }
+    let sym_p = dir.0.join("sym_profile.json");
+    let sym_l = dir.0.join("sym_ledger.jsonl");
+    if let Err(e) = std::os::unix::fs::symlink(&real_f, &sym_p) { panic!("symlink: {e}"); }
+    if let Err(e) = std::os::unix::fs::symlink(&real_f, &sym_l) { panic!("symlink: {e}"); }
+    assert!(write_tune_profile_atomic(&sym_p, &entry).is_err());
+    assert!(append_ledger_entry(&sym_l, &lrec).is_err());
+    assert!(write_tune_profile_atomic(&real_f.join("child.json"), &entry).is_err());
+    assert!(append_ledger_entry(&real_f.join("child.jsonl"), &lrec).is_err());
+
+    // 2. Readerless FIFO target refused without blocking for both profile and ledger.
+    let fifo_p = dir.0.join("fifo_profile.json");
+    let fifo_l = dir.0.join("fifo_ledger.jsonl");
+    for f in [&fifo_p, &fifo_l] {
+        let st = std::process::Command::new("mkfifo").arg(f).status();
+        assert!(st.is_ok_and(|s| s.success()), "mkfifo {} failed", f.display());
+    }
+    assert!(write_tune_profile_atomic(&fifo_p, &entry).is_err());
+    assert!(append_ledger_entry(&fifo_l, &lrec).is_err());
+}
+
+#[test]
+fn multi_length_panel_covers_all_t1_regimes_and_unwired_levers_fail_closed() {
+    let base: Vec<u32> = (10..90).collect();
+    let p1 = build_multi_length_panel(&base, &[101, 102, 103], 4096, 32, 256);
+    let p2 = build_multi_length_panel(&base, &[201, 202, 203], 4096, 32, 256);
+    assert_eq!(p1.short.len(), PANEL_SHORT_TOKS); // 12 in 5..=16 (t1_gemm_min_m)
+    assert_eq!(p1.medium.len(), PANEL_MEDIUM_TOKS); // 40 in 24..=64 (mm64 thresholds)
+    assert_eq!(p1.long.len(), PANEL_LONG_TOKS); // 1280 >= 1024 (prefill_chunk & split-K)
+    assert_eq!((p1.short.len(), p1.medium.len(), p1.long.len()), (p2.short.len(), p2.medium.len(), p2.long.len()));
+    assert_ne!(p1.short, p2.short);
+    assert_ne!(p1.long, p2.long);
+    let clamped = build_multi_length_panel(&base, &[101], 512, 32, 256);
+    assert_eq!(clamped.long.len(), 512 - 32 - 8);
+
+    // Unwired live levers (`spec_k`, `pruned_draft_head`) fail closed before eval_aba runs.
+    struct UnwiredGuardMock { aba_calls: usize }
+    impl LeverEvaluator for UnwiredGuardMock {
+        fn check_lever_wired(&self, lever: &str) -> Result<(), String> {
+            match lever {
+                "spec_k" | "pruned_draft_head" => Err(format!("unwired {lever}")),
+                _ => Ok(()),
+            }
+        }
+        fn eval_aba(&mut self, _: &TuneConfig, _: &TuneConfig, _: usize, _: u64) -> Result<(Vec<TripletSample>, Option<String>), String> {
+            self.aba_calls += 1;
+            Ok((Vec::new(), None))
+        }
+        fn eval_held_out(&mut self, _: &TuneConfig, _: &TuneConfig, _: usize, _: u64) -> Result<(Vec<TripletSample>, Option<String>), String> {
+            Ok((Vec::new(), None))
+        }
+        fn eval_quality_gates(&mut self, _: &TuneConfig, _: &TuneConfig, _: u64) -> Result<Option<(&'static str, String)>, String> {
+            Ok(None)
+        }
+    }
+    let dir = TempDir::new("unwired-levers");
+    let ledger = dir.0.join("ledger.jsonl");
+    let mut mock = UnwiredGuardMock { aba_calls: 0 };
+    let init = TuneConfig { t1: T1Thresholds::DEFAULT, serve: ServeKnobs { spec_k: 1, ..ServeKnobs::default() } };
+    let bounds = ModelKnobBounds { has_mtp: true, has_rmvf_table: true, is_mla: false, max_slots: 2 };
+    let out = run_hill_climb(&mut mock, init, bounds, &sample_key("glm5"), &AbaBootstrapConfig::default(), &ledger, "rustymetal tune")
+        .unwrap_or_else(|e| panic!("unwired hill climb: {e}"));
+    let unwired_msgs: Vec<&String> = out.rejected_messages.iter().filter(|m| m.contains(": unwired_live_harness (")).collect();
+    assert!(unwired_msgs.iter().any(|m| m.contains("lever spec_k=")));
+    assert!(unwired_msgs.iter().any(|m| m.contains("lever pruned_draft_head=")));
+    assert_eq!(mock.aba_calls + unwired_msgs.len(), out.evaluated_count);
 }

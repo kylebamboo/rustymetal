@@ -368,32 +368,42 @@ pub fn evaluate_aba_triplets(triplets: &[TripletSample], cfg: &AbaBootstrapConfi
 }
 
 /// Recheck a winning lever on fresh held-out `A-B-A` triplets before promoting it.
+/// Fails closed if ANY held-out triplet suffers thermal/power drift or control drift `> 3%`,
+/// or if fewer than `HELD_OUT_TRIPLETS.min(triplets.len()).max(1)` valid held-out triplets exist.
 pub fn evaluate_held_out_triplets(
     triplets: &[TripletSample],
     cfg: &AbaBootstrapConfig,
 ) -> Result<AbaStats, (&'static str, String)> {
     let filt = filter_triplets(triplets, cfg);
-    if filt.valid.is_empty() {
-        if filt.inv_env > 0 {
-            return Err((
-                "env_drift",
-                format!(
-                    "held-out invalidated: {}",
-                    filt.first_env_err.as_deref().unwrap_or("thermal/power changed")
-                ),
-            ));
-        }
-        if filt.inv_ctrl > 0 {
-            return Err((
-                "control_drift",
-                format!(
-                    "held-out control drift {:.2}% > {:.2}%",
-                    filt.max_ctrl_drift * 100.0,
-                    cfg.max_control_drift * 100.0
-                ),
-            ));
-        }
-        return Err(("held_out", "no valid held-out triplets".into()));
+    let min_required = HELD_OUT_TRIPLETS.min(triplets.len()).max(1);
+    if filt.inv_env > 0 {
+        return Err((
+            "env_drift",
+            format!(
+                "held-out invalidated: {}",
+                filt.first_env_err.as_deref().unwrap_or("thermal/power changed")
+            ),
+        ));
+    }
+    if filt.inv_ctrl > 0 {
+        return Err((
+            "control_drift",
+            format!(
+                "held-out control drift {:.2}% > {:.2}%",
+                filt.max_ctrl_drift * 100.0,
+                cfg.max_control_drift * 100.0
+            ),
+        ));
+    }
+    if filt.valid.len() < min_required {
+        return Err((
+            "held_out",
+            format!(
+                "only {} valid held-out triplets (< {} required)",
+                filt.valid.len(),
+                min_required
+            ),
+        ));
     }
     let pri_a1: Vec<(f64, f64)> = filt.valid.iter().map(|t| (t.b.primary, t.a1.primary)).collect();
     let pri_a2: Vec<(f64, f64)> = filt.valid.iter().map(|t| (t.b.primary, t.a2.primary)).collect();
