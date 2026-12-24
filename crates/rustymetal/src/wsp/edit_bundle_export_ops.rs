@@ -779,13 +779,10 @@ pub(super) fn ops_to_scaled_entries(
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/tmp_path.rs"]
-mod tmp_path;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::gguf_write::GgufWriter;
+    use crate::tmp_path::TmpPath;
 
     fn check_glm_pullback(path: &Path, multistream: bool, arch: &str) -> Result<()> {
         let headers = open_base_headers(path)?;
@@ -805,7 +802,7 @@ mod tests {
 
     #[test]
     fn glm_multistream_hf_headers_refuse_project_columns_pullback() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let dir = tmp_path::TmpPath::dir("wsp-glm-pullback", "hf");
+        let dir = TmpPath::dir("wsp-glm-pullback", "hf");
         std::fs::write(
             dir.join("model.safetensors.index.json"),
             r#"{"weight_map":{"model.layers.0.self_attn.o_proj.weight":"model.safetensors"}}"#,
@@ -825,7 +822,7 @@ mod tests {
 
     #[test]
     fn glm_multistream_gguf_headers_refuse_project_columns_pullback() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let path = tmp_path::TmpPath::new("wsp-glm-pullback", "base.gguf");
+        let path = TmpPath::new("wsp-glm-pullback", "base.gguf");
         for (arch, counts, multistream) in [
             ("glm5", &[("hc_mult", 4)][..], true),
             ("glm5", &[("hc_mult", 1)][..], false),
