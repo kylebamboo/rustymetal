@@ -1004,9 +1004,15 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 - `wsp edit` writes the report and completes any requested export before saving state, which
   requires an accepted edit and zero open snapshots. Guard rejection or an export failure
   leaves prior session-state bytes intact. The C11 save requires zero open snapshots and
-  an available `W0Identity`. The C11 load checks identity and WSP support and detaches mapped
-  float targets on every supported model before state replay. A nonempty replay or a failed
-  rollback marks the C11 slot dirty and advances its KV-cache epoch.
+  an available `W0Identity`. The C11 load requires no active session and refuses if
+  `LlamaModel::wsp_mutated()` or the slot's `wsp_dirty` flag is set. A full rollback to
+  the unedited baseline followed by session close allows load on the same model handle.
+  Load checks the saved identity and WSP support, then detaches mapped float targets before
+  replay, including for empty `ops[]`. A successful nonempty replay or a replay error that
+  leaves `wsp_mutated()` true marks the slot dirty and advances its KV-cache epoch. An empty
+  replay or a failed replay that rolls back successfully preserves the current epoch.
+  [C11 replay and epoch handling](../crates/capi/src/wsp_state.rs) ·
+  [Session rollback and close](../crates/capi/src/wsp.rs)
 
 ### 11.3 `--wsp-patch` In-Memory Overlay & KV-Cache Fingerprint (`wsp::patch`, `serve::slot_store`)
 

@@ -380,7 +380,7 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 `erf_f32`/`gelu_erf_f32` (and `tanh` GELU for GGUF `bert`), pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizers:
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
 T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
-[FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, and zero-KV readout: [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, and pre-decode context admission. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
+[FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, and zero-KV readout: [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, pre-decode context admission, and modality-specific handles in the shared projector cache. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
 [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) (§6 MoE placement, §7 lookahead). The numerical statements live in that file.
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
@@ -416,7 +416,7 @@ specifies metadata validation and byte re-tiling for Qwen3.5 `ssm_out` checkpoin
 writeback. The [MLA/KDA probe contract](FP_CONTRACT_WSP.md#24-exact-mla-and-kda-readout-probes)
 covers DeepSeek2, non-looped GLM-5 and KimiLinear, including architecture-specific
 KDA writeback and the [mHC directional refusal](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
-The WSP contract covers [session basis validation and pre-detach GLM-5 mHC refusal](FP_CONTRACT_WSP.md#112-sessionjson-schema_version-1-0-ulp-bit-semantics--atomic-io-wspstate-wspatomic_io)
+The WSP contract covers [session basis validation, pre-detach GLM-5 mHC refusal, and C11 replay admission and cache effects](FP_CONTRACT_WSP.md#112-sessionjson-schema_version-1-0-ulp-bit-semantics--atomic-io-wspstate-wspatomic_io)
 and [checkpoint-wide mHC detection before portable export writes](FP_CONTRACT_WSP.md#portable-adapter-export).
 
 See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)

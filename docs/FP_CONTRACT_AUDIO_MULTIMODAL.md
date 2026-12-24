@@ -8,8 +8,10 @@ The Exact path composes existing contracted Tier T2 primitives. Fast vision atte
 attachment uses `audio::attach` on compatible standard stacks. BERT-family
 encoder embeddings use `audio::load_store_for_encoder`. Both towers share a
 [`MediaStore`](../crates/rustymetal/src/vision/media.rs) with one 256 MiB
-projector-output LRU. Audio handles and continuation IDs carry
-`AUDIO_BIT = 1 << 29`. KV state with media handles is in-memory only.
+projector-output LRU. The handle lookup uses both modality and content digest, so
+audio and vision with the same digest use distinct handles and projected rows.
+Audio handles and continuation IDs carry `AUDIO_BIT = 1 << 29`. KV state with
+media handles is in-memory only.
 `embed` and `generate` accept `--audio FILE`. `/v1/embeddings` accepts
 `input_audio` and `audio_url`. Each request admits up to 4 clips and each clip
 produces up to 1500 projector tokens. [HTTP input formats](SERVE_REFERENCE.md#multimodal-embeddings)

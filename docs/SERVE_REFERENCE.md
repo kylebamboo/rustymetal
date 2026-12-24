@@ -91,9 +91,10 @@ corresponding series for each loaded model's scheduler. [Router metrics](SERVE_R
 
 ## Chat template limits
 
-The parser limits template block and expression nesting to 64. Rendering enforces a 32 MiB
-output limit, a 5,000,000-step budget, a macro recursion limit of 64 and an expression evaluation
-depth limit of 256. The engine caps `range()` at 262,144 items and checks the same size bound for
+The parser limits template block and expression nesting to 64. Each render starts with a fresh
+evaluation budget and stack. Rendering allows up to 32 MiB of UTF-8 output and 5,000,000
+evaluation steps, with a macro recursion limit of 64 and an expression evaluation depth limit
+of 256. The engine caps `range()` at 262,144 items and checks the same size bound for
 list concatenation, tuple concatenation and list repetition. The `indent` filter caps the width
 or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation at 1,024 spaces.
 [Evaluator](../crates/rustymetal/src/tokenizer/jinja/eval.rs),
@@ -322,7 +323,7 @@ a `{"url":"..."}` object. The URI also accepts `audio/x-wav` and `audio/wave`.
 
 Each WAV must be 16 kHz, mono or stereo, with PCM16 or IEEE float32 samples, up
 to 30 seconds and 16 MiB. An odd-sized RIFF chunk needs its pad byte inside the
-declared RIFF extent, including the final chunk. Each projector output is capped
+declared RIFF extent, including the final chunk. Each audio clip's projector output is capped
 at 1500 tokens. Invalid media, missing projectors, remote URLs, and `file://`
 URLs receive HTTP 400. For causal media requests, an unsupported host or absent
 `max_position_embeddings` returns HTTP 400 `invalid_request_error` before media
