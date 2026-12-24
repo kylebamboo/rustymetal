@@ -435,12 +435,22 @@ impl KvCache {
         self.tq4_boundary
     }
 
-    /// Effective quantisation mode for layer `i` (applies TQ4 boundary protection `{min F, max F}` -> `Q8`).
-    pub(crate) fn effective_layer_quant(&self, i: usize) -> Option<KvQuant> {
+    #[cfg(test)]
+    pub(crate) fn set_tq4_boundary_for_test(&mut self, boundary: (usize, usize)) {
+        self.tq4_boundary = boundary;
+    }
+
+    /// Effective quantisation mode for layer `i` under an explicit `(first, last)` protected boundary.
+    pub(crate) fn effective_layer_quant_for_boundary(&self, i: usize, boundary: (usize, usize)) -> Option<KvQuant> {
         match self.config.quant {
-            Some(q) if q.is_tq4() && self.config.tq4_protect_boundaries && !self.layers.is_empty() && (i == self.tq4_boundary.0 || i == self.tq4_boundary.1) => Some(KvQuant::Q8),
+            Some(q) if q.is_tq4() && self.config.tq4_protect_boundaries && !self.layers.is_empty() && (i == boundary.0 || i == boundary.1) => Some(KvQuant::Q8),
             other => other,
         }
+    }
+
+    /// Effective quantisation mode for layer `i` (applies TQ4 boundary protection `{min F, max F}` -> `Q8`).
+    pub(crate) fn effective_layer_quant(&self, i: usize) -> Option<KvQuant> {
+        self.effective_layer_quant_for_boundary(i, self.tq4_boundary)
     }
 
     #[cfg(test)]

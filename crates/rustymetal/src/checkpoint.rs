@@ -183,25 +183,50 @@ pub(crate) struct GenericEnv {
     pub scale: f32,
     pub mask: AttnMask,
     pub q_temp: Option<Array>,
+    pub fast_add_norm_ok: bool,
 }
 
 /// One generic attention decoder layer (no KV cache: the uncached / checkpointed training path),
-/// the same op sequence as the cached loop in `nn/model.rs`.
-pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: usize) -> Result<Array> {
+/// matching the cached loop in `nn/model.rs`. When `allow_fast` is `true`, preserves eligible
+/// `ExecMode::Fast` QKV norm/RoPE, residual add/RMSNorm, and residual epilogue dispatches while
+/// keeping exact attention; checkpoint replay passes `allow_fast = false` to stay Exact.
+pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: usize, allow_fast: bool) -> Result<Array> {
     let c = &model.config;
+    let dev = model.device;
     let layer = &model.layers[i % model.layers.len()];
     let lora_ad = model.active_adapter();
     let lora = |m: crate::lora::Module| lora_ad.get(i, m);
     use crate::lora::Module as M;
+    let fast = allow_fast && model.exec_mode == crate::ExecMode::Fast;
+    let norm_fast_ok = |x: &Array, norm: &RmsNorm| -> bool {
+        allow_fast
+            && env.fast_add_norm_ok
+            && norm.weight.shape() == [c.hidden_size]
+            && (norm.weight.dtype() == x.dtype() || norm.weight.dtype() == Dtype::F32)
+            && norm.weight.device() == dev
+    };
+    let fast_or_unfused = |x: &Array, y: &Array, norm: &RmsNorm| -> Result<(Array, Array)> {
+        if norm_fast_ok(x, norm) && y.dtype() == x.dtype() {
+            x.try_fast_add_rms_norm(y, &norm.weight, norm.eps)
+        } else {
+            let s = x.try_binary(y, BinaryOp::Add)?;
+            let h = norm.forward(&s)?;
+            Ok((s, h))
+        }
+    };
     let h = layer.input_norm.forward(x)?;
     let a = match &layer.mixer {
         Mixer::Attention(a) => a,
         Mixer::Linear(la) => {
             let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
             let (y, _st, _steps, _lazy) = la.forward_adapted_spec(&h, None, &ads, model.effective_matmul(), false)?;
-            let x = x.try_binary(&y, BinaryOp::Add)?;
-            let yd = crate::lora::feed_forward(model, i, layer, &layer.post_attn_norm.forward(&x)?)?;
-            let x = x.try_binary(&yd, BinaryOp::Add)?;
+            let (x_next, hn) = fast_or_unfused(x, &y, &layer.post_attn_norm)?;
+            let x = if allow_fast {
+                crate::lora::feed_forward_add(model, i, layer, &hn, &x_next)?
+            } else {
+                let yd = crate::lora::feed_forward(model, i, layer, &hn)?;
+                x_next.try_binary(&yd, BinaryOp::Add)?
+            };
             return crate::steer::hook(&model.steer, i, x, env.offset, env.end);
         }
     };
@@ -221,20 +246,33 @@ pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: 
         (yq.clone(), None)
     };
     let yq = &yq;
-    let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-        let y = y.try_reshape(&[env.b, env.t, n, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
-        match norm {
-            Some(nm) => nm.forward(&y),
-            None => Ok(y),
-        }
+    let (q, k, v) = if fast
+        && dev == crate::Device::Gpu
+        && !a.output_gate
+        && env.q_temp.is_none()
+        && let (Some(qn), Some(kn)) = (&a.q_norm, &a.k_norm)
+        && let Some(qkv_out) = yq.try_fast_qkv_rms_norm_rope_if_eligible(
+            true, yk, yv, &qn.weight, &kn.weight, &env.cos, &env.sin, c.head_dim, (qn.eps, kn.eps, 0.0), false, false,
+        )?
+    {
+        qkv_out
+    } else {
+        let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+            let y = y.try_reshape(&[env.b, env.t, n, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+            match norm {
+                Some(nm) => nm.forward(&y),
+                None => Ok(y),
+            }
+        };
+        let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&env.cos, &env.sin, false)?;
+        let q = match &env.q_temp {
+            Some(ts) => q.try_binary(ts, BinaryOp::Mul)?,
+            None => q,
+        };
+        let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&env.cos, &env.sin, false)?;
+        let v = heads(yv, c.num_kv_heads, &None)?;
+        (q, k, v)
     };
-    let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&env.cos, &env.sin, false)?;
-    let q = match &env.q_temp {
-        Some(ts) => q.try_binary(ts, BinaryOp::Mul)?,
-        None => q,
-    };
-    let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&env.cos, &env.sin, false)?;
-    let v = heads(yv, c.num_kv_heads, &None)?;
     let o = AttnImpl::Exact.attend(&q, &k, &v, env.scale, env.mask)?;
     let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[env.b, env.t, c.num_heads * c.head_dim])?;
     let o = match &gate {
@@ -244,11 +282,40 @@ pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: 
         )?,
         None => o,
     };
-    let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?;
-    let x = x.try_binary(&yo, BinaryOp::Add)?;
-    let yd = crate::lora::feed_forward(model, i, layer, &layer.post_attn_norm.forward(&x)?)?;
-    let x = x.try_binary(&yd, BinaryOp::Add)?;
+    let (x_next, hn) = if norm_fast_ok(x, &layer.post_attn_norm) {
+        let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?;
+        fast_or_unfused(x, &yo, &layer.post_attn_norm)?
+    } else if allow_fast {
+        let s = crate::lora::linear_adapted_add(&a.o, &o, x, lora(M::O), model.effective_matmul())?;
+        let h = layer.post_attn_norm.forward(&s)?;
+        (s, h)
+    } else {
+        let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?;
+        let s = x.try_binary(&yo, BinaryOp::Add)?;
+        let h = layer.post_attn_norm.forward(&s)?;
+        (s, h)
+    };
+    let x = if allow_fast {
+        crate::lora::feed_forward_add(model, i, layer, &hn, &x_next)?
+    } else {
+        let yd = crate::lora::feed_forward(model, i, layer, &hn)?;
+        x_next.try_binary(&yd, BinaryOp::Add)?
+    };
     crate::steer::hook(&model.steer, i, x, env.offset, env.end)
+}
+
+/// Uncached generic decoder loop (`cache.is_none()`, non-checkpointed): preserves Fast QKV/norm/
+/// residual dispatches and applies Nanbeige's inter-pass norm on attention mixers only.
+pub(crate) fn hidden_uncached(model: &LlamaModel, mut x: Array, env: &GenericEnv, n: usize) -> Result<Array> {
+    for i in 0..n {
+        x = generic_layer(model, env, &x, i, true)?;
+        if model.nanbeige.is_some_and(|nb| nb.norm_after(i))
+            && matches!(&model.layers[i % model.layers.len()].mixer, Mixer::Attention(_))
+        {
+            x = model.norm.forward(&x)?;
+        }
+    }
+    x.try_reshape(&[env.b * env.t, model.config.hidden_size])
 }
 
 /// The generic decoder `hidden` loop with per-`N`-layer activation checkpointing: each chunk
@@ -262,13 +329,13 @@ pub(crate) fn hidden_generic(model: &LlamaModel, mut x: Array, env: &GenericEnv,
         let x_in = x;
         let mut xc = x_in.clone();
         for i in lo..hi {
-            xc = generic_layer(model, env, &xc, i)?;
+            xc = generic_layer(model, env, &xc, i, false)?;
         }
         let env_c = env.clone();
         register_chunk(model, lo, hi, &x_in, &xc, move |snap, xin| {
             let mut y = xin.clone();
             for i in lo..hi {
-                y = generic_layer(snap, &env_c, &y, i)?;
+                y = generic_layer(snap, &env_c, &y, i, false)?;
             }
             Ok(y)
         })?;

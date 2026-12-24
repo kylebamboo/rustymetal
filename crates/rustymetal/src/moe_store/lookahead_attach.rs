@@ -60,6 +60,21 @@ fn add_sparse_router(
     }
 }
 
+fn build_model_lookahead_schedule(
+    model: &LlamaModel,
+    n_phys: usize,
+    moe_set: &BTreeSet<u16>,
+) -> Vec<super::lookahead::LookaheadScheduleStep> {
+    let loop_cfg = if let Some(ink) = &model.inkling2 {
+        ink.config.loop_cfg.as_ref().map(|lp| (lp.core_start, lp.core_end, lp.num_passes))
+    } else if let Some(gl) = &model.glm5 {
+        gl.config.loop_cfg.as_ref().map(|lp| (lp.loop_start, lp.loop_end, lp.loop_cycles))
+    } else {
+        None
+    };
+    build_logical_schedule(n_phys, moe_set, loop_cfg)
+}
+
 /// Attach zero-copy resident router lookahead to `store` from a built `LlamaModel` (unless
 /// `RX_MOE_LOOKAHEAD=0` or non-`HybridMoePool`).
 pub fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
@@ -73,7 +88,6 @@ pub fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
     let mut routers = BTreeMap::new();
     let mut moe_set = BTreeSet::new();
     let n_phys;
-    let mut loop_cfg = None;
     if let Some(g4) = &model.gemma4 {
         n_phys = g4.layers.len();
         for (i, gl) in g4.layers.iter().enumerate() {
@@ -86,7 +100,6 @@ pub fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
         }
     } else if let Some(ink) = &model.inkling2 {
         n_phys = ink.layers.len();
-        loop_cfg = ink.config.loop_cfg.as_ref().map(|lp| (lp.core_start, lp.core_end, lp.num_passes));
         for (i, l) in ink.layers.iter().enumerate() {
             if let Ok(pl) = u16::try_from(i) {
                 moe_set.insert(pl);
@@ -102,7 +115,6 @@ pub fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
         }
     } else if let Some(gl) = &model.glm5 {
         n_phys = gl.layers.len();
-        loop_cfg = gl.config.loop_cfg.as_ref().map(|lp| (lp.loop_start, lp.loop_end, lp.loop_cycles));
         for (i, l) in gl.layers.iter().enumerate() {
             if let FeedForward::Moe(m) = &l.mlp { add_sparse_router(store, eps, i, m, &l.post_attn_norm.weight, &mut moe_set, &mut routers); }
         }
@@ -139,17 +151,19 @@ pub fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
         }
     }
     if routers.is_empty() { return; }
-    let schedule = build_logical_schedule(n_phys, &moe_set, loop_cfg);
+    let schedule = build_model_lookahead_schedule(model, n_phys, &moe_set);
     let _ = store.enable_lookahead(LookaheadConfig::new(schedule, routers));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glm5::{Glm5Config, Glm5LayerKind, Glm5LoopConfig};
+    use crate::glm5::{Glm5Config, Glm5Extra, Glm5LayerKind, Glm5LoopConfig};
+    use crate::nn::{Config, Weights};
+    use std::collections::HashMap;
 
     #[test]
-    fn glm5_lookahead_extracts_loop_cfg_and_builds_two_pass_schedule() {
+    fn glm5_lookahead_extracts_loop_cfg_and_builds_two_pass_schedule() -> crate::Result<()> {
         let cfg = Glm5Config {
             mla: crate::deepseek2::DeepSeek2Config {
                 q_lora_rank: None, kv_lora_rank: 32, qk_nope_head_dim: 16, qk_rope_head_dim: 16,
@@ -169,10 +183,24 @@ mod tests {
                 loop_swa_window: 128, loop_gate_norm_cast_bf16: true,
             }),
         };
-        let tup = cfg.loop_cfg.as_ref().map(|lp| (lp.loop_start, lp.loop_end, lp.loop_cycles));
-        assert_eq!(tup, Some((1, 4, 2)));
+        let mut arrs = HashMap::new();
+        arrs.insert("model.embed_tokens.weight".into(), Array::from_slice(&[0.0f32; 16], &[4, 4], crate::Device::Cpu)?);
+        arrs.insert("model.norm.weight".into(), Array::from_slice(&[1.0f32; 4], &[4], crate::Device::Cpu)?);
+        let base_cfg = Config {
+            hidden_size: 4, num_layers: 0, num_heads: 1, num_kv_heads: 1, head_dim: 4,
+            intermediate_size: 4, vocab_size: 4, rms_norm_eps: 1e-5, rope_theta: 10000.0,
+            rope_scaling: Default::default(), tie_word_embeddings: Some(true), quantization: None,
+            moe: None, hybrid: None, language_model_prefix: false, layer_attn: None,
+            attn_temp_scale: None, sliding_window: None,
+        };
+        let mut model = LlamaModel::from_weights(base_cfg, &Weights::from_arrays(arrs), crate::Device::Cpu)?;
+        model.glm5 = Some(Box::new(Glm5Extra { config: cfg, layers: Vec::new(), loop_gates: Vec::new(), mtp: None }));
         let moe_set: BTreeSet<u16> = (0..6u16).collect();
-        let phys: Vec<u16> = build_logical_schedule(6, &moe_set, tup).iter().map(|s| s.phys_layer).collect();
+        let phys: Vec<u16> = build_model_lookahead_schedule(&model, 6, &moe_set)
+            .iter()
+            .map(|s| s.phys_layer)
+            .collect();
         assert_eq!(phys, vec![0, 1, 2, 3, 1, 2, 3, 4, 5]);
+        Ok(())
     }
 }

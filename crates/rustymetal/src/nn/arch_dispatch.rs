@@ -229,7 +229,7 @@ impl LlamaModel {
     pub(crate) fn tq4_boundary(&self) -> Option<(usize, usize)> {
         if self.nanbeige.is_some() {
             let n = self.cache_layers();
-            return (n > 0).then_some((0, n - 1));
+            return (n > 0).then(|| (0, n - 1));
         }
         if let Some(nh) = &self.nemotron_h {
             let mut idx = nh.layers.iter().enumerate().filter_map(|(i, b)| {
@@ -243,6 +243,29 @@ impl LlamaModel {
             .enumerate()
             .filter_map(|(i, l)| matches!(l.mixer, Mixer::Attention(_)).then_some(i));
         idx.next().map(|first| (first, idx.next_back().unwrap_or(first)))
+    }
+
+    /// Pre-fix parent TQ4 protected boundary for architectures whose boundary changed (looped
+    /// Nanbeige: physical `m.layers` attention endpoints instead of logical `0..cache_layers()`;
+    /// Nemotron-H/LFM2: stack endpoints `(0, cache_layers() - 1)` instead of first/last
+    /// `NhMixer::Attention`), returning `None` whenever unchanged.
+    pub(crate) fn legacy_tq4_boundary(&self) -> Option<(usize, usize)> {
+        let cur = self.tq4_boundary()?;
+        if self.nanbeige.is_some() && self.layers.len() != self.cache_layers() {
+            let mut idx = self
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| matches!(l.mixer, Mixer::Attention(_)).then_some(i));
+            let old = idx.next().map(|first| (first, idx.next_back().unwrap_or(first)))?;
+            return (old != cur).then_some(old);
+        }
+        if self.nemotron_h.is_some() {
+            let n = self.cache_layers();
+            let old = (0, n.saturating_sub(1));
+            return (n > 0 && old != cur).then_some(old);
+        }
+        None
     }
 
     /// Whether prefill chunks must keep images whole: every model with image input (an image is

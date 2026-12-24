@@ -670,3 +670,111 @@ fn tq4_checkpoint_rollback_under_alloc_fault() -> Result<()> {
     assert_eq!(retry, want, "TQ4 retry after rollback diverged");
     Ok(())
 }
+
+/// Parent-layout protected `Tq4`/`TqK8V4` saves (unchanged v2 wire format & fingerprint) restore
+/// cleanly via legacy-boundary recognition + prefill rebuild for both Nanbeige (`(0, L-1)` ->
+/// `(0, 2L-1)`) and Nemotron-H (stack endpoints `(0, N-1)` -> attention endpoints), support
+/// subsequent appends matching a fresh cache `0-ULP`, and still reject genuinely corrupt files.
+#[test]
+fn legacy_tq4_boundary_restore_rebuilds_and_appends_for_nanbeige_and_nemotron_h() -> Result<()> {
+    let pre = [2u32, 5, 7, 11];
+    let cont = [13u32, 17];
+
+    // 1. Looped Nanbeige (3 physical layers x 2 loops = 6 logical layers, hd = 64):
+    //    parent boundary (0, 2) -> fixed boundary (0, 5).
+    let mut nb = tiny_gqa_model(3, 64, Device::Cpu);
+    nb.nanbeige = Some(crate::nanbeige::NanbeigeLoop::new(3, 2, false)?);
+    nb.config.num_layers = 6;
+    assert_eq!(nb.tq4_boundary(), Some((0, 5)));
+    assert_eq!(nb.legacy_tq4_boundary(), Some((0, 2)));
+
+    // 2. Nemotron-H `FAF` (FFN, Attention hd=64, FFN): parent (0, 2) -> fixed (1, 1).
+    let nh = {
+        let mut base = tiny_gqa_model(0, 64, Device::Cpu);
+        let (v, d, h, hkv, hd, f) = (base.config.vocab_size, base.config.hidden_size, base.config.num_heads, base.config.num_kv_heads, 64, base.config.intermediate_size);
+        let mut r = Rng::new(0x7051);
+        let mut mk_lin = |o: usize, k: usize| -> crate::nn::Linear {
+            let s = 1.0 / (k as f32).sqrt();
+            let vals: Vec<f32> = (0..o * k).map(|_| r.uniform(-s, s)).collect();
+            crate::nn::Linear::Dense { w: Array::from_slice(&vals, &[o, k], Device::Cpu).unwrap(), bias: None }
+        };
+        let norm = crate::nn::RmsNorm::new(Array::from_slice(&vec![1.0f32; d], &[d], Device::Cpu).unwrap(), 1e-6);
+        base.embed = crate::nn::Embedding(mk_lin(v, d), true);
+        base.norm = norm.clone();
+        base.f32_residual = true;
+        let attn = crate::nn::Attention {
+            qkv: crate::nn::Projections::new(vec![mk_lin(h * hd, d), mk_lin(hkv * hd, d), mk_lin(hkv * hd, d)])?,
+            o: mk_lin(d, h * hd),
+            q_norm: None,
+            k_norm: None,
+            output_gate: false,
+        };
+        let nh_layers = vec![
+            crate::nemotron_h::NhBlock { norm: norm.clone(), mixer: crate::nemotron_h::NhMixer::Mlp { up: mk_lin(f, d), down: mk_lin(d, f) } },
+            crate::nemotron_h::NhBlock { norm: norm.clone(), mixer: crate::nemotron_h::NhMixer::Attention(attn) },
+            crate::nemotron_h::NhBlock { norm, mixer: crate::nemotron_h::NhMixer::Mlp { up: mk_lin(f, d), down: mk_lin(d, f) } },
+        ];
+        base.config.num_layers = 3;
+        base.nemotron_h = Some(Box::new(crate::nemotron_h::NemotronHExtra {
+            config: crate::nemotron_h::NemotronHConfig {
+                mamba: None, lfm2: None,
+                kinds: vec![crate::nemotron_h::NhKind::Mlp, crate::nemotron_h::NhKind::Attention, crate::nemotron_h::NhKind::Mlp],
+                ff: vec![f, 0, f], num_experts: 0, num_experts_per_tok: 0, norm_topk_prob: false, routed_scale: 1.0,
+            },
+            layers: nh_layers,
+        }));
+        base
+    };
+    assert_eq!(nh.tq4_boundary(), Some((1, 1)));
+    assert_eq!(nh.legacy_tq4_boundary(), Some((0, 2)));
+
+    for (tag, m, legacy_b, new_b, check_new_q8, check_new_tq4) in [
+        ("nanbeige", &nb, (0, 2), (0, 5), 5usize, Some(2usize)),
+        ("nemotron_h", &nh, (0, 2), (1, 1), 1usize, None),
+    ] {
+        for qmode in [KvQuant::Tq4, KvQuant::TqK8V4] {
+            let cfg = KvCacheConfig { quant: Some(qmode), tq4_protect_boundaries: true, ..Default::default() };
+            let fp = model_fingerprint(m, &cfg, tag)?;
+
+            // Build parent-layout state and serialize with the unchanged v2 wire format & fingerprint.
+            let mut old_c = m.new_cache_with(cfg)?;
+            old_c.set_tq4_boundary_for_test(legacy_b);
+            let _ = m.forward(&pre, &mut old_c, true)?;
+            assert!(old_c.planes(check_new_q8).unwrap().1.as_tq4().is_some(), "{tag} {qmode:?}: old layout must have TQ4 V at {check_new_q8}");
+            let (legacy_buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &old_c, None)?;
+
+            // Restore succeeds and rebuilds into the corrected boundary layout.
+            let (mut restored, _) = decode_state(legacy_buf.as_slice(), &fp, m, cfg, None)?;
+            assert_eq!(restored.tokens, pre);
+            assert_eq!(restored.cache.len(), pre.len());
+            assert_eq!(restored.cache.tq4_boundary(), new_b);
+            assert!(restored.cache.stores(check_new_q8).is_some(), "{tag} {qmode:?}: rebuilt layer {check_new_q8} must be Single(Q8)");
+            if let Some(mid) = check_new_tq4 {
+                assert!(restored.cache.planes(mid).unwrap().1.as_tq4().is_some(), "{tag} {qmode:?}: rebuilt layer {mid} must be TQ4 V");
+            }
+
+            // Subsequent append matches a fresh corrected-boundary cache bit-for-bit.
+            let mut fresh = m.new_cache_with(cfg)?;
+            let _ = m.forward(&pre, &mut fresh, true)?;
+            let want = m.forward(&cont, &mut fresh, true)?.to_bits()?;
+            let got = m.forward(&cont, &mut restored.cache, true)?.to_bits()?;
+            assert_eq!(got, want, "{tag} {qmode:?}: append after legacy restore diverged");
+
+            // Corrupt files (neither new nor legacy boundary valid) MUST still be rejected.
+            if let Some(mid) = check_new_tq4 {
+                let mut mixed = old_c;
+                mixed.layers[check_new_q8] = mixed.layers[0].clone(); // Q8 on both legacy (2) and new (5): invalid in both
+                let (bad_buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &mixed, None)?;
+                assert!(matches!(decode_state(bad_buf.as_slice(), &fp, m, cfg, None), Err(Error::Format(_))), "{tag} {qmode:?} layer {mid} mixed-boundary corrupt check");
+            } else {
+                let mut unq = m.new_cache_with(KvCacheConfig::default())?;
+                let _ = m.forward(&pre, &mut unq, true)?;
+                let mut corrupt = old_c;
+                corrupt.layers[check_new_q8] = unq.layers[check_new_q8].clone(); // Single(F32) in v2: invalid in both (1,1) and (0,2)
+                let (bad_buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &corrupt, None)?;
+                assert!(matches!(decode_state(bad_buf.as_slice(), &fp, m, cfg, None), Err(Error::Format(_))), "{tag} {qmode:?} unquantized v2 corrupt check");
+            }
+        }
+    }
+    Ok(())
+}

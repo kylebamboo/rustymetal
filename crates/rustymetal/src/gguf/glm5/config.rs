@@ -167,6 +167,109 @@ impl Gguf {
         Ok(Some(lc))
     }
 
+    /// Resolve `(index_num_heads, index_head_dim)` for a promoted `deepseek2` + DSA GGUF from
+    /// explicit metadata and/or unambiguous per-block indexer tensor shapes. Fails explicitly with
+    /// [`Error::Format`] if metadata is zero, producer tensors are incomplete or inconsistent, or
+    /// positive geometry cannot be resolved.
+    fn resolve_promoted_deepseek2_indexer_geometry(
+        &self,
+        num_layers: usize,
+        meta_heads: Option<usize>,
+        meta_dim: Option<usize>,
+    ) -> Result<(usize, usize)> {
+        if meta_heads == Some(0) {
+            return Err(md_err("promoted deepseek2 DSA attention.index_head_count must be positive"));
+        }
+        if meta_dim == Some(0) {
+            return Err(md_err("promoted deepseek2 DSA attention.index_head_dim must be positive"));
+        }
+        let mut inferred: Option<(usize, usize)> = None;
+        for i in 0..num_layers {
+            let p = format!("blk.{i}");
+            let q = self.info(&format!("{p}.indexer_q.weight"));
+            let k = self.info(&format!("{p}.indexer_k.weight"));
+            let w = self.info(&format!("{p}.indexer_weights.weight"));
+            let kn = self.info(&format!("{p}.indexer_k_norm.weight"));
+            let knb = self.info(&format!("{p}.indexer_k_norm.bias"));
+            if q.is_none() && k.is_none() && w.is_none() && kn.is_none() && knb.is_none() {
+                continue;
+            }
+            let (Some(qt), Some(kt), Some(wt)) = (q, k, w) else {
+                return Err(md_err(format!(
+                    "promoted deepseek2 DSA {p} has incomplete indexer tensors (requires indexer_q.weight, indexer_k.weight, and indexer_weights.weight)"
+                )));
+            };
+            if qt.dims.len() != 2 || kt.dims.len() != 2 || wt.dims.len() != 2 {
+                return Err(md_err(format!(
+                    "promoted deepseek2 DSA {p} indexer projection tensors must be 2D"
+                )));
+            }
+            let (q_out, k_out, w_out) = (qt.dims[1], kt.dims[1], wt.dims[1]);
+            if w_out == 0 || k_out == 0 || w_out.checked_mul(k_out) != Some(q_out) {
+                return Err(md_err(format!(
+                    "promoted deepseek2 DSA {p} indexer tensor shape mismatch: indexer_q out={q_out}, indexer_weights out={w_out}, indexer_k out={k_out}"
+                )));
+            }
+            if let Some(knt) = kn
+                && knt.dims != [k_out]
+            {
+                return Err(md_err(format!(
+                    "promoted deepseek2 DSA {p}.indexer_k_norm.weight shape {:?} != [{k_out}]",
+                    knt.dims
+                )));
+            }
+            if let Some(knbt) = knb
+                && knbt.dims != [k_out]
+            {
+                return Err(md_err(format!(
+                    "promoted deepseek2 DSA {p}.indexer_k_norm.bias shape {:?} != [{k_out}]",
+                    knbt.dims
+                )));
+            }
+            if let Some((prev_h, prev_d)) = inferred {
+                if (w_out, k_out) != (prev_h, prev_d) {
+                    return Err(md_err(format!(
+                        "promoted deepseek2 DSA {p} indexer geometry ({w_out}, {k_out}) conflicts with earlier block ({prev_h}, {prev_d})"
+                    )));
+                }
+            } else {
+                inferred = Some((w_out, k_out));
+            }
+        }
+        match (meta_heads, meta_dim, inferred) {
+            (Some(mh), md, Some((th, td))) => {
+                if mh != th {
+                    return Err(md_err(format!(
+                        "promoted deepseek2 DSA index_head_count {mh} disagrees with indexer_weights.weight out={th}"
+                    )));
+                }
+                if let Some(md) = md
+                    && md != td
+                {
+                    return Err(md_err(format!(
+                        "promoted deepseek2 DSA index_head_dim {md} disagrees with indexer_k.weight out={td}"
+                    )));
+                }
+                Ok((th, td))
+            }
+            (None, md, Some((th, td))) => {
+                if let Some(md) = md
+                    && md != td
+                {
+                    return Err(md_err(format!(
+                        "promoted deepseek2 DSA index_head_dim {md} disagrees with indexer_k.weight out={td}"
+                    )));
+                }
+                Ok((th, td))
+            }
+            (Some(mh), Some(md), None) => Ok((mh, md)),
+            (Some(mh), None, None) => Ok((mh, 64)),
+            (None, _, None) => Err(md_err(
+                "promoted deepseek2 DSA requires positive index_head_count metadata or complete blk.*.indexer_{q,k,weights}.weight tensors",
+            )),
+        }
+    }
+
     pub(in super::super) fn glm5_config(
         &self,
         name: &str,
@@ -178,6 +281,7 @@ impl Gguf {
         let mla = self.deepseek2_config(name, num_heads, head_dim, rs)?;
         let k = |s: &str| format!("{name}.{s}");
         let is_glm_loop = name == "glm_loop";
+        let is_promoted_ds2 = name == "deepseek2";
         let layer_types = self.parse_glm5_layer_types(name, num_layers)?;
         let default_hc = if matches!(name, "glm_loop" | "glm_moe_dsa" | "deepseek2") { 1 } else { 4 };
         let hc_mult = self
@@ -192,14 +296,17 @@ impl Gguf {
             return Err(Error::InvalidArgument("glm5: hc_mult must be >= 1, got 0".into()));
         }
 
-        let index_num_heads = self
+        let meta_index_heads = self
             .usize_key(&k("attention.index_head_count"))?
-            .or(self.usize_key(&k("index_head_count"))?)
-            .unwrap_or(0);
-        let index_head_dim = self
+            .or(self.usize_key(&k("index_head_count"))?);
+        let meta_index_dim = self
             .usize_key(&k("attention.index_head_dim"))?
-            .or(self.usize_key(&k("index_head_dim"))?)
-            .unwrap_or(if is_glm_loop { 128 } else { 64 });
+            .or(self.usize_key(&k("index_head_dim"))?);
+        let (index_num_heads, index_head_dim) = if is_promoted_ds2 {
+            self.resolve_promoted_deepseek2_indexer_geometry(num_layers, meta_index_heads, meta_index_dim)?
+        } else {
+            (meta_index_heads.unwrap_or(0), meta_index_dim.unwrap_or(if is_glm_loop { 128 } else { 64 }))
+        };
         let default_idx_rope = if is_glm_loop { 64.min(index_head_dim) } else { index_head_dim };
         let index_rope_dim = self
             .usize_key(&k("attention.index_rope_dim"))?
@@ -256,9 +363,12 @@ impl Gguf {
                 "glm_loop: index_kpool must be 1, got {kp}"
             )));
         }
-        let index_kpool = raw_kpool
-            .unwrap_or(if is_glm_loop || loop_cfg.is_some() { 1 } else { GLM5_DEFAULT_INDEX_KPOOL })
-            .max(1);
+        let default_kpool = if is_glm_loop || loop_cfg.is_some() || is_promoted_ds2 {
+            1
+        } else {
+            GLM5_DEFAULT_INDEX_KPOOL
+        };
+        let index_kpool = raw_kpool.unwrap_or(default_kpool).max(1);
         let index_kpool_always_select_tail = self
             .bool_key(&k("attention.index_kpool_always_select_tail"))?
             .or(self.bool_key(&k("index_kpool_always_select_tail"))?)
