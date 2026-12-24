@@ -61,18 +61,19 @@ pub fn index_kpool_compress(
 }
 
 /// Score one query tile `[B, H_idx, sub_q, D_idx]` against transposed pool keys
-/// `[B, H_idx, D_idx, n_pool]` and select top-`b_sel` pool indices (`[B, sub_q, b_sel]` `U32`),
-/// masking any causal future/incomplete pool `>= nv` to sentinel `n_pool`.
+/// `[B, H_idx, D_idx, n_pool]`. When `causal == true`, uses [`Prim::QsaSelect`] to rank ONLY
+/// visible pools `0..nv` (future pools never enter Top-K or outrank visible `NaN`s) and returns
+/// expanded `[B, sub_q, b_sel * kpool]` token indices with unfilled slots masked to `t_kv`.
+/// When `causal == false`, returns `[B, sub_q, b_sel]` pool indices.
 #[allow(clippy::too_many_arguments)]
 fn score_and_select_pools(
     q32: &Array,
     k32_t: &Array,
     hw: &Array,
-    b: usize,
-    sub_q: usize,
     n_pool: usize,
     kpool: usize,
     b_sel: usize,
+    t_kv: usize,
     offset: usize,
     causal: bool,
     score_scale: f32,
@@ -86,38 +87,15 @@ fn score_and_select_pools(
     let zero = Array::from_slice(&[0.0f32], &[1], dev)?;
     let pos = raw.try_compare(&zero, CompareOp::Gt)?;
     let relu = Array::try_where(&pos, &raw, &zero.try_broadcast_to(raw.shape())?)?;
-    let mut scores = relu.try_binary(hw, BinaryOp::Mul)?.try_sum_axes(&[1], false)?; // [B, sub_q, n_pool]
+    let scores = relu.try_binary(hw, BinaryOp::Mul)?.try_sum_axes(&[1], false)?; // [B, sub_q, n_pool]
 
-    // Strict causal pool mask: query at p = offset + i only scores complete pools
-    // whose last token (blk + 1) * kpool - 1 <= p, i.e., blk < (p + 1) / kpool.
     if causal {
-        let nv_vec: Vec<f32> = (0..sub_q).map(|i| ((offset + i + 1) / kpool) as f32).collect();
-        let blk_vec: Vec<f32> = (0..n_pool).map(|j| j as f32).collect();
-        let nv_a = Array::from_slice(&nv_vec, &[1, sub_q, 1], dev)?;
-        let blk_a = Array::from_slice(&blk_vec, &[1, 1, n_pool], dev)?;
-        let future = blk_a.try_compare(&nv_a, CompareOp::Ge)?.try_broadcast_to(&[b, sub_q, n_pool])?;
-        let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[b, sub_q, n_pool])?;
-        scores = Array::try_where(&future, &neg_inf, &scores)?;
+        return crate::eval::qsa_select::try_qsa_select_causal_expanded(
+            &scores, offset, n_pool, kpool, b_sel, t_kv,
+        );
     }
 
-    let mut pool_idx = scores.try_top_k_long(b_sel)?; // [B, sub_q, b_sel] U32
-
-    // When causal, queries with fewer than `b_sel` complete pools (nv < b_sel) would otherwise
-    // pick `-inf` future/incomplete pools via tie-break, duplicating tail tokens or leaking
-    // incomplete-pool tokens. Replace any selected pool `>= nv` with sentinel row `n_pool`.
-    if causal {
-        let nv_vec: Vec<f32> = (0..sub_q).map(|i| ((offset + i + 1) / kpool) as f32).collect();
-        let nv_a = Array::from_slice(&nv_vec, &[1, sub_q, 1], dev)?;
-        let ppos_v: Vec<f32> = (0..n_pool).map(|j| j as f32).collect();
-        let ppos_tbl = Array::from_slice(&ppos_v, &[n_pool, 1], dev)?;
-        let pf = ppos_tbl
-            .try_take_rows(&pool_idx.try_reshape(&[b * sub_q * b_sel])?)?
-            .try_reshape(&[b, sub_q, b_sel])?;
-        let valid_p = pf.try_compare(&nv_a, CompareOp::Lt)?;
-        let sent_p = Array::from_indices(&[n_pool as u32], &[1, 1, 1], dev)?.try_broadcast_to(&[b, sub_q, b_sel])?;
-        pool_idx = Array::try_where(&valid_p, &pool_idx, &sent_p)?;
-    }
-    Ok(pool_idx)
+    scores.try_top_k_long(b_sel)
 }
 
 /// Lightning Indexer top-k selection over `kpool`-compressed pool keys (`0-ULP` GPU == CPU).
@@ -230,23 +208,21 @@ pub(crate) fn dsa_select_topk_kpool_scaled(
     // Tile query rows at <= 64 when `n_pool > MAX_EXPERTS` so both `[B, H_idx, sub_q, n_pool]`
     // scores and bitonic top-k sort scratch stay bounded during long-context prefill.
     const LONG_Q_TILE: usize = 64;
-    let pool_idx = if n_pool > crate::moe::MAX_EXPERTS && tq > LONG_Q_TILE {
+    let selected = if n_pool > crate::moe::MAX_EXPERTS && tq > LONG_Q_TILE {
         let mut tiles = Vec::with_capacity(tq.div_ceil(LONG_Q_TILE));
         let mut start = 0usize;
         while start < tq {
             let end = (start + LONG_Q_TILE).min(tq);
-            let sub = end - start;
             let qs = q32.try_slice(2, start, end)?;
             let hws = hw.try_slice(2, start, end)?;
             tiles.push(score_and_select_pools(
                 &qs,
                 &k32_t,
                 &hws,
-                b,
-                sub,
                 n_pool,
                 kpool,
                 b_sel,
+                t_kv,
                 offset + start,
                 causal,
                 score_scale,
@@ -256,20 +232,13 @@ pub(crate) fn dsa_select_topk_kpool_scaled(
         let refs: Vec<&Array> = tiles.iter().collect();
         Array::try_concatenate(&refs, 1)?
     } else {
-        score_and_select_pools(&q32, &k32_t, &hw, b, tq, n_pool, kpool, b_sel, offset, causal, score_scale)?
+        score_and_select_pools(&q32, &k32_t, &hw, n_pool, kpool, b_sel, t_kv, offset, causal, score_scale)?
     };
 
-    // Expand pool_idx -> token indices [B, Tq, b_sel * kpool] via a U32 gather table.
-    // Row `n_pool` maps invalid/masked pools to the `t_kv` sentinel.
-    let expanded = if kpool == 1 {
-        if causal {
-            let mut tbl: Vec<u32> = (0..n_pool).map(|blk| blk as u32).collect();
-            tbl.push(t_kv as u32);
-            let tbl_a = Array::from_indices(&tbl, &[n_pool + 1, 1], dev)?;
-            tbl_a.try_take_rows(&pool_idx.try_reshape(&[b * tq * b_sel])?)?.try_reshape(&[b, tq, b_sel])?
-        } else {
-            pool_idx
-        }
+    // Causal selection already returns expanded `[B, Tq, b_sel * kpool]` with unfilled slots == `t_kv`.
+    // Non-causal selection returns pool indices `[B, Tq, b_sel]`; expand when `kpool > 1`.
+    let expanded = if causal || kpool == 1 {
+        selected
     } else {
         let mut tbl = Vec::with_capacity((n_pool + 1) * kpool);
         for blk in 0..n_pool {
@@ -281,7 +250,7 @@ pub(crate) fn dsa_select_topk_kpool_scaled(
             tbl.push(t_kv as u32);
         }
         let tbl_a = Array::from_indices(&tbl, &[n_pool + 1, kpool], dev)?;
-        let flat = pool_idx.try_reshape(&[b * tq * b_sel])?;
+        let flat = selected.try_reshape(&[b * tq * b_sel])?;
         tbl_a.try_take_rows(&flat)?.try_reshape(&[b, tq, b_sel * kpool])?
     };
 

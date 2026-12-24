@@ -4,7 +4,7 @@
 use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
 use crate::layout::span;
-use crate::{Dtype, Error, Result};
+use crate::{CompareOp, Dtype, Error, Result};
 use kernels::metal::MTLSize;
 use kernels::{QsaSelectParams, THREADGROUP};
 use std::sync::Arc;
@@ -134,6 +134,87 @@ impl Array {
         let refs: Vec<&Array> = tiles.iter().collect();
         Array::try_concatenate(&refs, 0)?.try_reshape(&out_shape)
     }
+}
+
+/// Causal pool top-k selection + block-to-token expansion (`[B, Tq, n_pool]` `F32` ->
+/// `[B, Tq, b_sel * kpool]` `U32`) using [`Prim::QsaSelect`].
+///
+/// Ranks ONLY visible pools `0..nv` where `nv = min((offset + i + 1) / kpool, n_pool)` so
+/// causally-excluded future pools never enter Top-K and never outrank visible `NaN`s (`0-ULP`
+/// GPU == CPU across both `n_pool <= 4096` and `n_pool > 4096`). Unfilled slots `col >= kb * kpool`
+/// are replaced with `sentinel_idx` (`t_kv`).
+pub(crate) fn try_qsa_select_causal_expanded(
+    scores: &Array,
+    offset: usize,
+    n_pool: usize,
+    kpool: usize,
+    b_sel: usize,
+    sentinel_idx: usize,
+) -> Result<Array> {
+    let &[b, tq, pw] = scores.shape() else {
+        return Err(invalid(format!(
+            "qsa_select_causal_expanded: expected [B, Tq, n_pool], got {:?}",
+            scores.shape()
+        )));
+    };
+    if pw != n_pool || b == 0 || tq == 0 || kpool == 0 || b_sel == 0 {
+        return Err(invalid("qsa_select_causal_expanded: invalid dimensions".into()));
+    }
+    let n_sel = b_sel
+        .checked_mul(kpool)
+        .ok_or_else(|| Error::Unsupported("qsa_select_causal_expanded: b_sel * kpool overflow".into()))?;
+    if n_sel > (1 << 24) {
+        return Err(Error::Unsupported(
+            "qsa_select_causal_expanded: n_sel exceeds exact f32 mask range".into(),
+        ));
+    }
+    let dev = scores.device();
+    let sc32 = scores.try_astype(Dtype::F32)?;
+
+    // Tile across batch & query rows when `n_pool > MAX_EXPERTS` so every `Prim::QsaSelect`
+    // call keeps `bt <= TOPK_LONG_ROW_TILE` (64) and bounds 64-bit bitonic sort scratch.
+    let raw_idx = if n_pool > crate::moe::MAX_EXPERTS && b.saturating_mul(tq) > TOPK_LONG_ROW_TILE {
+        let mut batch_tiles = Vec::with_capacity(b);
+        for bi in 0..b {
+            let sb = sc32.try_slice(0, bi, bi + 1)?;
+            if tq <= TOPK_LONG_ROW_TILE {
+                let (ki, _) = try_qsa_select(&sb, offset, n_pool, kpool, b_sel, n_sel)?;
+                batch_tiles.push(ki);
+            } else {
+                let mut q_tiles = Vec::with_capacity(tq.div_ceil(TOPK_LONG_ROW_TILE));
+                let mut q0 = 0usize;
+                while q0 < tq {
+                    let q1 = (q0 + TOPK_LONG_ROW_TILE).min(tq);
+                    let qt = sb.try_slice(1, q0, q1)?;
+                    let (ki, _) = try_qsa_select(&qt, offset + q0, n_pool, kpool, b_sel, n_sel)?;
+                    q_tiles.push(ki);
+                    q0 = q1;
+                }
+                let q_refs: Vec<&Array> = q_tiles.iter().collect();
+                batch_tiles.push(Array::try_concatenate(&q_refs, 1)?);
+            }
+        }
+        let b_refs: Vec<&Array> = batch_tiles.iter().collect();
+        Array::try_concatenate(&b_refs, 0)?
+    } else {
+        let (ki, _) = try_qsa_select(&sc32, offset, n_pool, kpool, b_sel, n_sel)?;
+        ki
+    };
+
+    // Replace unfilled slots `col >= kb * kpool` (where `kb = min(nv, b_sel)`) with `sentinel_idx`.
+    let kb_vec: Vec<f32> = (0..tq)
+        .map(|i| {
+            let nv = ((offset + i + 1) / kpool).min(n_pool);
+            (nv.min(b_sel) * kpool) as f32
+        })
+        .collect();
+    let col_vec: Vec<f32> = (0..n_sel).map(|c| c as f32).collect();
+    let kb_a = Array::from_slice(&kb_vec, &[1, tq, 1], dev)?;
+    let col_a = Array::from_slice(&col_vec, &[1, 1, n_sel], dev)?;
+    let valid = col_a.try_compare(&kb_a, CompareOp::Lt)?.try_broadcast_to(&[b, tq, n_sel])?;
+    let sent = Array::from_indices(&[u32_of(sentinel_idx, "QSA sentinel")?], &[1, 1, 1], dev)?
+        .try_broadcast_to(&[b, tq, n_sel])?;
+    Array::try_where(&valid, &raw_idx, &sent)
 }
 
 /// GPU Metal encoder for [`Prim::QsaSelect`].
@@ -281,7 +362,10 @@ pub(crate) fn run_cpu(
             }
         }
         for t in 0..tail_len {
-            out[idx_base + kb * r + t] = (tail_start + t) as u32;
+            let dst = kb * r + t;
+            if dst < max_keys {
+                out[idx_base + dst] = (tail_start + t) as u32;
+            }
         }
     }
     Ok(out)

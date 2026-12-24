@@ -20,10 +20,41 @@ use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 const MAX_EXACT_F32_POS: usize = 1 << 24;
 
 /// Compute bounded query chunk size `q_c = (32 MiB / bytes_per_q).clamp(1, tq)` for `[q_c, H, D_k]`
-/// sparse MLA so gathered KV (`[q_c, K_tot, D_k]`) and scores (`[q_c, H, K_tot]`) stay bounded.
-pub(crate) fn sparse_mla_q_chunk(tq: usize, h: usize, k_tot: usize, dk: usize) -> Result<usize> {
-    let elems_per_q = k_tot
-        .checked_mul(dk.saturating_add(h))
+/// sparse MLA from all simultaneous live F32 chunk buffers:
+/// - gathered KV (`2 * K_tot * D_k` for Two-Bank `kv2_c + kv1_c + Concat`, `1 * K_tot * D_k` for single-bank),
+/// - masked `V` (`K_tot * D_v`),
+/// - score/prob buffers (`4 * H * K_tot`: raw matmul, scaled scores, masked scores, probs),
+/// - chunk query & output (`H * (D_k + D_v)`).
+///
+/// Full-prefix Pass-1 `F32` staging (`kv1_pad`: `[T_kv + 1, D_k]`) is allocated once per sequence
+/// outside the chunk loop and documented separately in `docs/fp-contract/kvcache.md`.
+pub(crate) fn sparse_mla_q_chunk(
+    tq: usize,
+    h: usize,
+    k_tot: usize,
+    dk: usize,
+    dv: usize,
+    two_bank_concat: bool,
+) -> Result<usize> {
+    let kv_copies: usize = if two_bank_concat { 2 } else { 1 };
+    let kv_elems = k_tot
+        .checked_mul(dk)
+        .and_then(|v| v.checked_mul(kv_copies))
+        .ok_or_else(|| Error::Unsupported("sparse MLA scratch size overflow".into()))?;
+    let v_elems = k_tot
+        .checked_mul(dv)
+        .ok_or_else(|| Error::Unsupported("sparse MLA scratch size overflow".into()))?;
+    let score_elems = h
+        .checked_mul(k_tot)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Error::Unsupported("sparse MLA scratch size overflow".into()))?;
+    let io_elems = h
+        .checked_mul(dk.checked_add(dv).ok_or_else(|| Error::Unsupported("sparse MLA scratch size overflow".into()))?)
+        .ok_or_else(|| Error::Unsupported("sparse MLA scratch size overflow".into()))?;
+    let elems_per_q = kv_elems
+        .checked_add(v_elems)
+        .and_then(|v| v.checked_add(score_elems))
+        .and_then(|v| v.checked_add(io_elems))
         .ok_or_else(|| Error::Unsupported("sparse MLA scratch size overflow".into()))?;
     let bytes_per_q = elems_per_q
         .checked_mul(4)
@@ -127,7 +158,7 @@ pub fn dsa_two_bank_sparse_mla(
     let k_tot = swa_window
         .checked_add(k1)
         .ok_or_else(|| Error::Unsupported("dsa_two_bank_sparse_mla: key count overflow".into()))?;
-    let q_chunk = sparse_mla_q_chunk(tq, h, k_tot, dk)?;
+    let q_chunk = sparse_mla_q_chunk(tq, h, k_tot, dk, dv, true)?;
 
     let scale_a = Array::from_slice(&[scale], &[1], dev)?.try_astype(Dtype::F32)?;
     let tk1_f32 = Array::from_slice(&[tk1 as f32], &[1], dev)?;
@@ -223,8 +254,12 @@ pub fn dsa_two_bank_sparse_mla(
             let valid_v = valid_cat.try_reshape(&[qc, k_tot, 1])?.try_broadcast_to(&[qc, k_tot, dv])?;
             let zero_v_c = zero_f32_s.try_broadcast_to(&[qc, k_tot, dv])?;
             let v_cat = Array::try_where(&valid_v, &kv_cat.try_slice(2, 0, dv)?, &zero_v_c)?;
+            // Canonicalize `-0.0f32` -> `+0.0f32` via `+ 0.0f32` so signed zero is invariant to
+            // trailing masked Bank-1 sentinel FMA count across prefix schedules while preserving
+            // every finite nonzero, `±Inf`, and `NaN` bit.
             let o_c = probs
                 .try_matmul(&v_cat)? // [qc, h, dv] F32
+                .try_binary(&zero_f32_s, BinaryOp::Add)?
                 .try_transpose(&[1, 0, 2])? // [h, qc, dv]
                 .try_reshape(&[1, h, qc, dv])?;
             q_outs.push(o_c);
@@ -278,5 +313,27 @@ pub fn up_project_f32_to_dt(o_lat_f32: &Array, w_uv: &Array, out_dt: Dtype) -> R
         o_h_f32.try_astype(out_dt)
     } else {
         Ok(o_h_f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sparse_mla_q_chunk;
+    use crate::mla::MLA_SCRATCH_CAP_BYTES;
+
+    #[test]
+    fn sparse_mla_q_chunk_bounds_simultaneous_live_buffers_under_32_mib() {
+        // Full-width GLM-5.4 Two-Bank shape: H=64, Dk=576, Dv=512, W=128, K1=2048 -> K_tot=2176.
+        let (h, dk, dv, k_tot) = (64usize, 576, 512, 128 + 2048);
+        let qc = sparse_mla_q_chunk(64, h, k_tot, dk, dv, true).unwrap();
+        assert_eq!(qc, 1);
+        let live_bytes = qc * (2 * k_tot * dk + k_tot * dv + 4 * h * k_tot + h * (dk + dv)) * 4;
+        assert!(live_bytes <= MLA_SCRATCH_CAP_BYTES, "Two-Bank live chunk bytes {live_bytes} > 32 MiB");
+
+        // Full-width single-bank DSA shape: H=64, Dk=576, Dv=512, K_sel=2048.
+        let qc1 = sparse_mla_q_chunk(64, h, 2048, dk, dv, false).unwrap();
+        assert_eq!(qc1, 2);
+        let live1 = qc1 * (2048 * dk + 2048 * dv + 4 * h * 2048 + h * (dk + dv)) * 4;
+        assert!(live1 <= MLA_SCRATCH_CAP_BYTES, "Single-bank live chunk bytes {live1} > 32 MiB");
     }
 }

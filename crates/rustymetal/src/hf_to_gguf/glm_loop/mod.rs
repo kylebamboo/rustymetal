@@ -116,16 +116,22 @@ fn parse_hparams(root: &Json) -> Result<GlmLoopHparams> {
     let rope_theta = get_f("rope_theta")
         .or_else(|| rp.and_then(|r| r.get("rope_theta")).and_then(Json::as_f64))
         .unwrap_or(8_000_000.0) as f32;
-    let yarn = if let Some(r) = rp
-        && r.get("rope_type").or_else(|| r.get("type")).and_then(Json::as_str) == Some("yarn")
-    {
-        let rf = |k: &str| r.get(k).and_then(Json::as_f64);
-        let factor = rf("factor").ok_or_else(|| ferr("rope_parameters lacks factor"))? as f32;
-        let orig = rf("original_max_position_embeddings").unwrap_or(ctx as f64) as usize;
-        let bf = rf("beta_fast").unwrap_or(32.0) as f32;
-        let bs = rf("beta_slow").unwrap_or(1.0) as f32;
-        let mscale = rf("mscale_all_dim").unwrap_or(0.0) as f32;
-        Some((factor, orig, bf, bs, 0.1 * mscale))
+    let yarn = if let Some(r) = rp {
+        match r.get("rope_type").or_else(|| r.get("type")).and_then(Json::as_str) {
+            None | Some("default") => None,
+            Some("yarn") => {
+                let rf = |k: &str| r.get(k).and_then(Json::as_f64);
+                let factor = rf("factor").ok_or_else(|| ferr("rope_parameters lacks factor"))? as f32;
+                let orig = rf("original_max_position_embeddings").unwrap_or(ctx as f64) as usize;
+                let bf = rf("beta_fast").unwrap_or(32.0) as f32;
+                let bs = rf("beta_slow").unwrap_or(1.0) as f32;
+                let mscale = rf("mscale_all_dim").unwrap_or(0.0) as f32;
+                Some((factor, orig, bf, bs, 0.1 * mscale))
+            }
+            Some(other) => {
+                return Err(unsup(format!("glm_loop: unsupported rope_parameters.rope_type {other:?}")));
+            }
+        }
     } else {
         None
     };
@@ -134,7 +140,10 @@ fn parse_hparams(root: &Json) -> Result<GlmLoopHparams> {
     let idx_head_dim = get_u("index_head_dim").unwrap_or(128);
     let idx_rope_dim = get_u("index_rope_dim").unwrap_or(64.min(idx_head_dim));
     let idx_topk = get_u("index_topk").unwrap_or(2048);
-    let idx_kpool = get_u("index_kpool").unwrap_or(1).max(1);
+    let idx_kpool = get_u("index_kpool").unwrap_or(1);
+    if idx_kpool != 1 {
+        return Err(unsup(format!("glm_loop: index_kpool must be 1, got {idx_kpool}")));
+    }
     let idx_k_norm_eps = get_f("index_k_norm_eps").unwrap_or(1e-6) as f32;
     let idx_share_mtp = cfg
         .get("index_share_for_mtp_iteration")
@@ -165,7 +174,7 @@ fn parse_hparams(root: &Json) -> Result<GlmLoopHparams> {
         None
     };
 
-    let hc_mult = get_u("hc_mult").unwrap_or(1).max(1);
+    let hc_mult = get_u("hc_mult").unwrap_or(1);
     let loop_cycles = get_u("loop_cycles").or_else(|| get_u("num_loop_cycles")).unwrap_or(2);
     let loop_start = get_u("loop_start")
         .or_else(|| get_u("loop_region_start"))
@@ -504,6 +513,12 @@ fn plan_tensors(
             } else {
                 if !matches!(w_ref.dtype.as_str(), "BF16" | "F16" | "F32") {
                     return Err(unsup(format!("expert {:?} unsupported dtype {}", w_ref.hf_name, w_ref.dtype)));
+                }
+                if let Some(s_ref) = s_opt {
+                    return Err(ferr(format!(
+                        "float expert {:?} ({}) has unexpected scale tensor {:?}",
+                        w_ref.hf_name, w_ref.dtype, s_ref.hf_name
+                    )));
                 }
                 None
             };

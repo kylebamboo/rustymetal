@@ -84,16 +84,35 @@ for `78` physical layers with `26..54` looped twice): Prelude `0..26`, Pass 1 `2
 `54..82`, Coda `82..106`. Pass 2 skips the indexer completely, writes zero `idx_k`/`idx_pool`,
 never mutates Pass 1 `mla_kv[26..54]`, and appends its own positional latent rows via
 `KvCache::mla_append(54 + j)` (full `truncate_stateless` / `truncate_speculative` / `persist` / CoW
-compatibility). At attend time, Pass 2 slices `kv_p2_active = active.try_slice(2, swa_lo, offset + t)`
+compatibility). On persisted restore (`validate_hydrated_idx_cache`), every DSA Pass-2 slot in a
+populated cache (`len > 0`) MUST carry a valid shaped `mla_kv` store (missing Pass-2 `mla_kv`
+returns `Error::Format`; empty `len == 0` caches remain legal) and zero indexer stores.
+
+At attend time, Pass 2 slices `kv_p2_active = active.try_slice(2, swa_lo, offset + t)`
 where `swa_lo = offset.saturating_sub(W - 1)` (length `<= (W - 1) + T_q`, never trimmed to `W` before
-attention when `T_q > W`). `dsa_two_bank_sparse_mla` concatenates fixed-`W` `[Bank 2 (W) || Bank 1 (K1)]`
+attention when `T_q > W`). Causal indexer pool/key selection (`glm5::kpool`, `Prim::QsaSelect`)
+ranks strictly visible positions `0..nv` (`nv = min((offset + i + 1) / kpool, n_pool)`) so
+causally-excluded future entries never enter Top-K and never outrank visible `NaN`s.
+`dsa_two_bank_sparse_mla` concatenates fixed-`W` `[Bank 2 (W) || Bank 1 (K1)]`
 without cross-bank deduplication (Bank 2 lanes `0..W-1` hold strict causal SWA `q - (W - 1) <= k <= q`
 in ascending position order followed by masked sentinels; Bank 1 starts at fixed lane `W % 256` with
 Pass 1's sorted ascending causal selection followed by trailing masked sentinels), widens `Q` and `KV`
-to `F32` in `[q_c, H, D_k]` chunks (`q_c = (32 MiB / bytes_per_q).clamp(1, T_q)`), explicitly zeros
-masked `V` rows (`try_where(valid, v, +0.0)`) before `probs @ V_cat`, and runs one joint `F32`
-softmax, `F32` `probs @ V_cat`, and `F32` `W_UV` up-projection before the single cast to query dtype
-(`0-ULP` GPU == CPU; chunked prefill `200+200+1+1+1 == 403` and `batch_decode == forward` `0-ULP`).
+to `F32` in `[q_c, H, D_k]` chunks, explicitly zeros masked `V` rows (`try_where(valid, v, +0.0)`)
+before `probs @ V_cat`, canonicalizes `-0.0f32` to `+0.0f32` on the `F32` `probs @ V_cat` output
+via `+ 0.0f32` (preserving every finite nonzero, `±Inf`, and `NaN` bit while making signed zero
+strictly invariant to trailing masked Bank-1 sentinel counts across any `K1` prefix schedule), and
+runs one joint `F32` softmax, `F32` `probs @ V_cat`, and `F32` `W_UV` up-projection before the
+single cast to query dtype (`0-ULP` GPU == CPU; chunked prefill `200+200+1+1+1 == 403` and
+`batch_decode == forward` `0-ULP`).
+
+**Chunk scratch vs full-prefix staging budget (`sparse_mla_q_chunk`):**
+`q_c = (32 MiB / bytes_per_q).clamp(1, T_q)` budgets all simultaneously live per-chunk `F32`
+buffers: Bank-1/Bank-2 gathers + `Concat` output (`2 * K_tot * D_k`, or `1 * K_sel * D_k` for
+single-bank `dsa_sparse_mla`), masked `V` (`K_tot * D_v`), score/prob buffers (`4 * H * K_tot`),
+and chunk `Q`/`O` (`H * (D_k + D_v)`). At full GLM-5.4 width (`H=64, Dk=576, Dv=512, W=128,
+K1=2048 -> K_tot=2176`), `bytes_per_q = 16.20 MiB` gives `q_c = 1` (`16.20 MiB <= 32 MiB` live
+chunk scratch). Full-prefix Pass-1 `F32` staging (`kv1_pad: [T_kv + 1, D_k]`, `~2.25 KiB/token`,
+e.g. `~4.5 MiB` at `T_kv = 2048`) is allocated once per sequence outside the chunk loop.
 [Two-Bank Sparse MLA](../../crates/rustymetal/src/mla/two_bank.rs) · Evidence: `tests/glm54_loop`.
 
 ### Window-mode visible keys

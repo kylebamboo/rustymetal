@@ -183,12 +183,14 @@ impl Gguf {
         let hc_mult = self
             .usize_key(&k("hc_mult"))?
             .or(self.usize_key(&k("mhc.stream_count"))?)
-            .unwrap_or(default_hc)
-            .max(1);
+            .unwrap_or(default_hc);
         let mhc_sinkhorn_iters = self
             .usize_key(&k("mhc.sinkhorn_iters"))?
             .unwrap_or(MHC_DEFAULT_SINKHORN_ITERS);
         let loop_cfg = self.parse_glm5_loop_config(name, num_layers, hc_mult)?;
+        if hc_mult == 0 {
+            return Err(Error::InvalidArgument("glm5: hc_mult must be >= 1, got 0".into()));
+        }
 
         let index_num_heads = self
             .usize_key(&k("attention.index_head_count"))?
@@ -243,9 +245,18 @@ impl Gguf {
             .usize_key(&k("attention.index_topk"))?
             .or(self.usize_key(&k("index_topk"))?)
             .unwrap_or(2048);
-        let index_kpool = self
+        let raw_kpool = self
             .usize_key(&k("attention.index_kpool"))?
-            .or(self.usize_key(&k("index_kpool"))?)
+            .or(self.usize_key(&k("index_kpool"))?);
+        if (is_glm_loop || loop_cfg.is_some())
+            && let Some(kp) = raw_kpool
+            && kp != 1
+        {
+            return Err(Error::Unsupported(format!(
+                "glm_loop: index_kpool must be 1, got {kp}"
+            )));
+        }
+        let index_kpool = raw_kpool
             .unwrap_or(if is_glm_loop { 1 } else { GLM5_DEFAULT_INDEX_KPOOL })
             .max(1);
         let index_kpool_always_select_tail = self
