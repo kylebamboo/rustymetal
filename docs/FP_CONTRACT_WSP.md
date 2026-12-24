@@ -352,7 +352,9 @@ Locked by `crates/rustymetal/tests/wsp_session_and_probes/probes/` and `crates/r
 - `tests/wsp_core/mla_and_kda_spine.rs` covers DeepSeek2, GLM-5 and KimiLinear
   probes, readout edits, rollback and GGUF export. `mla_and_kda_round1_fixes.rs`
   checks the DeepSeek2/KimiLinear directional finite-difference slopes and the
-  visible-prefix MLA mask with non-finite future keys.
+  visible-prefix MLA mask with non-finite future keys. `mla_and_kda_boundaries.rs`
+  checks sparse token rows, repeated layer order, and export of only the columns
+  surviving nested commit and rollback.
 
 ## 8. `WeightEditSession`, `EditOp`s & T0 Locators
 
@@ -968,9 +970,10 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
     product for Gemma 4 / Inkling 2 `committed_basis`).
   - On Gemma 4 with model-level or per-layer PLE, refuses nonempty `protected_ffn_basis`
     or `committed_basis` before detaching edit targets or replaying operations.
-  - GLM-5 mHC refuses live MGS operations (§8). Session restore can still install
-    saved basis vectors after format and model validation. Replayed directional
-    edit operations remain subject to the mHC refusal.
+  - GLM-5 mHC refuses session restore with either a nonempty `protected_ffn_basis`
+    or a nonempty `committed_basis`. The check uses the live mHC predicate from §8
+    and returns `Error::Unsupported` before detaching targets or replaying edits.
+    With both bases empty, replay still validates every operation against the mHC rules.
   - Validates that committed basis components are zero in pullback coordinates with zero gain.
   - Replays `ops[]` inside a `snapshot()` frame, then installs exact `f64::from_bits` basis maps
     in `BTreeMap` order without re-running MGS. If replay fails, a successful rollback restores
@@ -1367,10 +1370,12 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   these keys with the checkpoint architecture. HF checks both `text_config` and the
   top level and also accepts `mhc_stream_count`. The `glm5next` and `glm5-next` tags
   default to four streams if no integer count is present. An explicit count with all
-  counts at most `1` clears the metadata guard, and both tags retain unverified pullback
-  classification.
-- Layer mHC projection, pre/post/residual bias, and residual mixing tensors also
-  trigger the multistream refusal. The header check recognizes `attn_mhc_proj.weight`,
+  counts at most `1` clears the metadata guard. `glm5next`, `glm5-next`,
+  `glm_moe_dsa`, and `glm4_moe_lite` retain unverified pullback classification
+  even when the metadata guard clears. Stream counts must parse as unsigned integers.
+- The multistream tensor guard also runs independently of the architecture tag.
+  It checks `blk.<layer>.<tensor>` in GGUF and the selected decoder's
+  `layers.<layer>.<tensor>` in HF. The suffixes are `attn_mhc_proj.weight`,
   `ffn_mhc_proj.weight`, the `attn_mhc_*` and `ffn_mhc_*` biases (`pre`, `post`, `res`),
   `mhc.b_res`, and `mhc.h_res`. Precomputed `AddLowRank` factors remain exportable.
 - Gemma 4 pullback uses post-norm gains and the applicable layer output scale.

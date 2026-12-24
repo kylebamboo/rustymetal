@@ -11,6 +11,8 @@ The Exact probes, transactional edits, replay, and safetensors and single-file
 GGUF checkpoint writeback use the [MLA/KDA session contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
 GLM-5 mHC supports scaling and low-rank updates on eligible targets and refuses
 residual-direction locators, projection, rank-one direction edits, and MGS.
+Restoring a GLM-5 mHC session with a saved protected FFN or committed MGS basis
+also returns `Error::Unsupported`.
 The prompt-mining CLI paths still use their own layer and target selection
 rules. To write back an eligible JSON edit or bundle, see
 [apply-edits](#3-cli-rustymetal-wsp-apply-edits--rustymetal-wsp-export).
@@ -353,8 +355,9 @@ rustymetal wsp export --edits <edits.json|session_state.json|edit.safetensors> \
 | `--include-mtp` | off | Include MTP layers (`layer >= num_hidden_layers`) when present. |
 
 Column ops may stream selected base columns and pullback tensors. Portable adapters store a
-single float factor delta and can differ from ordered replay. For loop-marked checkpoints,
-`ProjectColumns` pullback is refused. Export accepts precomputed low-rank factors on that path.
+single float factor delta and can differ from ordered replay. `ProjectColumns`
+pullback is refused on loop-marked and multistream GLM checkpoints. Export
+can use precomputed low-rank factors for those checkpoints.
 Routed-expert ops and PLE overlays are outside portable export. For typed replay and rounding,
 see [bundle and export contract](FP_CONTRACT_WSP.md#126-t0-mxfp8--fp8--bf16-frozen-scale-subspace-error-feedback--editsafetensors-interchange-referencemxfp8-wspedit_bundle).
 

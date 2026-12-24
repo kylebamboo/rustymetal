@@ -227,6 +227,11 @@ of them). On `Device::Cpu`, or with any extended stage active, the host chain ab
 
 ## 4. MTP depth and draft head in serve
 
+An external draft sets MTP depth to zero. Single-model `serve` rejects a positive
+configured MTP depth with an external draft at the CLI and listener entry points.
+Cached MTP settings are skipped when an external draft is selected.
+[Startup tune profile rules](SERVE_TUNING.md#tier-t1-tune-profile)
+
 ### Per-request depth controller
 
 Single-slot and batched MTP use the same controller. Each request has its own cap, the

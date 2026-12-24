@@ -41,11 +41,27 @@ The regular JSON file has a 4 MiB limit. The root must contain `"schema_version"
 and the server binary's `rustymetal_git_sha` supplies a `t1_thresholds` object.
 Omitted threshold fields take their defaults. Known fields take unsigned integers within the
 [dispatch bounds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
+The entry may also contain a `serve_knobs` object. Each field is optional. Omitted or
+null fields leave that setting to the CLI or server defaults. An invalid known field
+invalidates the matching entry, including its T1 thresholds.
+
+| Field | Accepted values | Startup rules |
+|---|---|---|
+| `spec_k` | `0..=4` | Sets configured MTP depth on an auto-MTP-capable base without an attached adapter. Explicit `--mtp` / `--no-mtp` and an external draft take precedence. Positive depth is skipped if TQ4-family KV is already selected. |
+| `kv_quant` | `none`, `tq4` | Explicit `--kv-quant`, `--kv-dtype`, or `--low-mem` take precedence. TQ4 also requires a compatible cache and is skipped with MLA (DeepSeek2 / GLM-5), context shift, a KV window, active MTP, or an external draft. |
+| `slots` | `1..=4` | Explicit `--slots` (including `auto`) and `--low-mem` take precedence. Gemma 4 with PLE or KV sharing accepts a cached value of `1` only. |
+| `prefill_chunk` | `64`, `128`, `256`, `512`, `1024` | Explicit `--prefill-chunk` and `--low-mem` take precedence. |
+| `profile` | `auto`, `interactive`, `code`, `desktop`, `team`, `batch` | Explicit `--profile` takes precedence. Cached entries also accept the legacy tune aliases described below. |
+| `pruned_draft_head` | `off`, `256`, `512`, `auto` | Explicit `--pruned-draft-head` takes precedence. Cached values require auto-MTP capability and are skipped with an external draft or TQ4-family KV. Enabled modes also require an RMVF table and MTP depth other than explicit or cached zero. |
+
+Causal `--embeddings` uses the loaded thresholds and skips all serving knobs. On a
+match, stderr reports `serve: applied tune_profile.json (arch=…; t1=…; serve_knobs: …)`.
+The notice lists the applied settings, or `none` if no serving knob applied.
 
 A missing file or no entry for the architecture silently uses the static thresholds. A stale
 entry for that architecture, an invalid matching entry, or a read or format error falls back to
 static thresholds with `serve: ignoring tune_profile.json entry (…); using default static T1`
-on stderr. `--no-tune-profile` selects static T1 thresholds without changing the execution tier.
+on stderr. `--no-tune-profile` selects static T1 thresholds and skips all cached serving settings. The execution tier is selected independently.
 `--exact` / `--t2` and `--cpu` skip the profile. Router and bidirectional encoder CLI paths
 also use the static thresholds.
 
@@ -62,6 +78,12 @@ defaults, and continues with the dry run or live tuning. The live run still
 writes its results and preserves other valid entries when updating the output profile.
 
 The live evaluator tries one knob change at a time against the current configuration.
+`--profile` uses the serving profile names, defaults to `auto`, and seeds the stored
+`profile` field. For `interactive` and `desktop`, prefill throughput is primary and
+decode throughput is secondary. For `auto`, `code`, `team`, and `batch`, decode is
+primary and prefill is secondary. The legacy tune names `latency`, `balanced`, and
+`throughput` map to `interactive`, `auto`, and `batch` respectively and print a
+deprecation note.
 The timed panel uses matched prefixes of 6, 12, and 40 tokens and a long prefix of up to
 1,280 tokens. The long length is capped at `ctx_len - (decode_steps + 8)` with saturating
 arithmetic and a 40-token floor. The six-token prompt targets the eligible GGUF QMV/GEMM
@@ -75,8 +97,7 @@ within the slot cap, and prefill chunks `64`, `128`, `256`, `512`, and `1024`.
 It preallocates a KV cache per active slot, prefills the long prompt in each slot, and
 steps the slots in sequence. Gemma 4 with PLE or KV sharing is pinned to one slot.
 The live harness rejects speculative `spec_k` and `pruned_draft_head` candidates with
-`unwired_live_harness`. The profile records the final `serve_knobs` as tuning metadata.
-Startup profile loading applies `t1_thresholds` only.
+`unwired_live_harness`. The output entry records the final `t1_thresholds` and `serve_knobs` for startup.
 
 Each candidate must pass the following checks before promotion.
 

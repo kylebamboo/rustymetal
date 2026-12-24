@@ -126,6 +126,9 @@ are refused (`Unsupported`), so `--train-norms` fails on those models. On a Gemm
 `merge_into(..., None)` is supported on dense float PLE models); the shared-KV layers' `k_proj` /
 `v_proj` do not exist (`q_proj` / `o_proj` and the dense MLP still take adapters)
 ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5).
+Gemma 4 PLE and KV-sharing variants require `--checkpoint-every 0` for
+uncheckpointed training, including when `--low-mem` would otherwise enable
+checkpointing. [Checkpoint contract](FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing)
 
 ## Resume a training run
 

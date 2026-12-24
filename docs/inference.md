@@ -43,10 +43,13 @@ it in the generate arguments. See the [generate CLI reference](CLI_REFERENCE.md#
 | `--temperature T --top-k K --top-p P --seed N` | seeded sampling; the same seed gives the same text on every run and on `--cpu` |
 | `--wsp-patch PATH` | apply a WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` overlay in memory at load, before LoRA, on a supported safetensors base. |
 | `--allow-routed-experts` | opt in to routed-expert operations in JSON replay. Requires `--wsp-patch`. See [WSP replay](CLI_WSP.md#routed-expert-edits-and-replay). |
-| `--adapter DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
+| `--adapter DIR`, `--lora DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
 | `--mtp-min-accept P` | rolling acceptance threshold in `[0, 1]` (default `0.12`) for DeepSeek2/GLM-5 MTP generation |
 | `--attn flash` | opt-in flash attention (default `--attn exact`); see below |
+| `-md PATH`, `--draft-model PATH`, `--model-draft PATH` | use a same-vocabulary attention-only draft model. Positive `--mtp K` conflicts with an external draft. |
+| `--draft-k N`, `--draft-max N` | set external draft depth to `1..=7` (default `4`) |
+| `--mem-budget BYTES`, `--mem-budget-mib N` | override the GGUF offload working-set budget. The byte form takes at least 1 MiB and rounds down to MiB. |
 | `--no-tune-profile` | reset to the static T1 dispatch thresholds while preserving the selected execution mode |
 | `--cpu` | run on the CPU reference stream |
 
