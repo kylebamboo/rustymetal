@@ -13,6 +13,8 @@
 
 #[path = "support/gemma4_safetensors.rs"]
 mod g4st;
+#[path = "wsp_export_and_guards/atomic_publish.rs"]
+mod atomic_publish;
 #[path = "wsp_export_and_guards/round1_fixes.rs"]
 mod round1_fixes;
 #[path = "wsp_export_and_guards/round2_fixes.rs"]

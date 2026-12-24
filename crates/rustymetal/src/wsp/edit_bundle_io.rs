@@ -23,30 +23,228 @@ const SINGLE_SHARD_FILE: &str = "model.safetensors";
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(super) struct StagedGuard {
-    tmps: Vec<PathBuf>,
+pub(super) struct StagedDirGuard {
+    dir: Option<PathBuf>,
 }
 
-impl StagedGuard {
-    pub(super) fn new() -> Self {
-        Self { tmps: Vec::new() }
+impl StagedDirGuard {
+    pub(super) fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
     }
 
-    pub(super) fn push(&mut self, p: PathBuf) {
-        self.tmps.push(p);
-    }
-
-    pub(super) fn disarm(&mut self, p: &Path) {
-        self.tmps.retain(|x| x != p);
+    pub(super) fn disarm(&mut self) {
+        self.dir = None;
     }
 }
 
-impl Drop for StagedGuard {
+impl Drop for StagedDirGuard {
     fn drop(&mut self) {
-        for p in self.tmps.drain(..).rev() {
-            let _ = std::fs::remove_file(&p);
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
+}
+
+pub(super) fn split_publish_target(out_dir: &Path, resolved_out: &Path) -> Result<(PathBuf, OsString)> {
+    if out_dir.as_os_str().is_empty() {
+        return Err(Error::InvalidArgument("out_dir must not be empty".into()));
+    }
+    if let Some(name) = out_dir.file_name() {
+        let parent = out_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return Ok((parent.to_path_buf(), name.to_os_string()));
+    }
+    let Some(name) = resolved_out.file_name() else {
+        return Err(Error::InvalidArgument(format!(
+            "refusing invalid output directory: {}",
+            out_dir.display()
+        )));
+    };
+    let Some(parent) = resolved_out.parent() else {
+        return Err(Error::InvalidArgument(format!(
+            "refusing invalid output directory: {}",
+            out_dir.display()
+        )));
+    };
+    Ok((parent.to_path_buf(), name.to_os_string()))
+}
+
+pub(super) fn validate_publish_target(target_path: &Path, display_out: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(target_path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                return Err(Error::InvalidArgument(format!(
+                    "refusing to overwrite existing symlink or non-directory out_dir: {}",
+                    display_out.display()
+                )));
+            }
+            let mut entries = std::fs::read_dir(target_path)
+                .map_err(|e| Error::Io(format!("{}: {e}", display_out.display())))?;
+            if entries.next().is_some() {
+                return Err(Error::InvalidArgument(format!(
+                    "refusing to overwrite non-empty out_dir: {}",
+                    display_out.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Io(format!("{}: {e}", display_out.display()))),
+    }
+}
+
+pub(super) fn create_stage_dir(
+    canon_parent: &Path,
+    rand: &str,
+) -> Result<(StagedDirGuard, PathBuf, File, (u64, u64))> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".rxwsp-eb-stage-{rand}-{pid}-{seq}.tmp");
+        let stage_path = canon_parent.join(&name);
+        match std::fs::create_dir(&stage_path) {
+            Ok(()) => {
+                let guard = StagedDirGuard::new(stage_path.clone());
+                let md = std::fs::symlink_metadata(&stage_path)
+                    .map_err(|e| Error::Io(format!("{}: {e}", stage_path.display())))?;
+                if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                    return Err(Error::Io(format!(
+                        "{}: staged directory is not a regular directory",
+                        stage_path.display()
+                    )));
+                }
+                let stage_id = (md.dev(), md.ino());
+                let dir_fd = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NOFOLLOW)
+                    .open(&stage_path)
+                    .map_err(|e| Error::Io(format!("{}: {e}", stage_path.display())))?;
+                let fd_md = dir_fd
+                    .metadata()
+                    .map_err(|e| Error::Io(format!("{}: {e}", stage_path.display())))?;
+                if (fd_md.dev(), fd_md.ino()) != stage_id {
+                    return Err(Error::Io(format!(
+                        "{}: staged directory changed after creation",
+                        stage_path.display()
+                    )));
+                }
+                return Ok((guard, stage_path, dir_fd, stage_id));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Io(format!("{}: {e}", stage_path.display()))),
+        }
+    }
+    Err(Error::Io(format!(
+        "{}: no free temporary staging directory name",
+        canon_parent.display()
+    )))
+}
+
+pub(super) fn sync_staged_file(path: &Path, writable: bool) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    if writable {
+        opts.write(true);
+    } else {
+        opts.read(true);
+    }
+    let f = opts
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    f.sync_all()
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    Ok(())
+}
+
+pub(super) fn validate_sidecar_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+    {
+        return Err(Error::InvalidArgument(format!(
+            "invalid staged sidecar filename: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn stage_sidecar_file(
+    stage_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    replace_staged_aux: bool,
+) -> Result<()> {
+    let dst = stage_dir.join(name);
+    if replace_staged_aux {
+        std::fs::remove_file(&dst)
+            .map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(&dst)
+        .map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+    let io_dst = |e: std::io::Error| Error::Io(format!("{}: {e}", dst.display()));
+    file.write_all(bytes).map_err(io_dst)?;
+    file.flush().map_err(io_dst)?;
+    file.sync_all().map_err(io_dst)?;
+    Ok(())
+}
+
+pub(super) fn stage_all_sidecars(
+    stage_dir: &Path,
+    sidecars: &[(String, Vec<u8>)],
+    shard_names: &std::collections::BTreeMap<String, PathBuf>,
+    staged_aux_names: &BTreeSet<String>,
+) -> Result<()> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (name, bytes) in sidecars {
+        validate_sidecar_name(name)?;
+        if shard_names.contains_key(name) {
+            return Err(Error::InvalidArgument(format!(
+                "sidecar filename {name:?} collides with checkpoint shard"
+            )));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(Error::InvalidArgument(format!(
+                "duplicate staged sidecar filename: {name:?}"
+            )));
+        }
+        stage_sidecar_file(stage_dir, name, bytes, staged_aux_names.contains(name.as_str()))?;
+    }
+    Ok(())
+}
+
+pub(super) fn publish_stage_dir(
+    stage_guard: &mut StagedDirGuard,
+    stage_dir: &Path,
+    stage_id: (u64, u64),
+    publish_target: &Path,
+    display_out: &Path,
+) -> Result<()> {
+    let cur_md = std::fs::symlink_metadata(stage_dir)
+        .map_err(|e| Error::Io(format!("{}: {e}", stage_dir.display())))?;
+    let still_ours = !cur_md.file_type().is_symlink()
+        && cur_md.file_type().is_dir()
+        && (cur_md.dev(), cur_md.ino()) == stage_id;
+    if !still_ours {
+        stage_guard.disarm();
+        return Err(Error::Io(format!(
+            "{}: staged directory changed before publish",
+            stage_dir.display()
+        )));
+    }
+    validate_publish_target(publish_target, display_out)?;
+    std::fs::rename(stage_dir, publish_target)
+        .map_err(|e| Error::Io(format!("{}: {e}", display_out.display())))?;
+    stage_guard.disarm();
+    Ok(())
 }
 
 pub(super) fn random_hex_16() -> String {
@@ -307,23 +505,17 @@ pub(in crate::wsp::edit_bundle) fn discover_shards_and_map(src_dir: &Path) -> Re
     )))
 }
 
-fn stream_copy_staged(
+fn stream_copy_exclusive(
     canon_src_file: &Path,
-    tmp_path: &Path,
-    guard: &mut StagedGuard,
+    dst_path: &Path,
     copy_buf: &mut [u8],
-) -> Result<Option<PathBuf>> {
-    let dst_file = match OpenOptions::new()
+) -> Result<PathBuf> {
+    let dst_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(O_NOFOLLOW)
-        .open(tmp_path)
-    {
-        Ok(f) => f,
-        Err(ioe) if ioe.kind() == ErrorKind::AlreadyExists => return Ok(None),
-        Err(ioe) => return Err(Error::Io(format!("{}: {ioe}", tmp_path.display()))),
-    };
-    guard.push(tmp_path.to_path_buf());
+        .open(dst_path)
+        .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
     let mut reader = File::open(canon_src_file)
         .map_err(|ioe| Error::Io(format!("{}: {ioe}", canon_src_file.display())))?;
     let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, dst_file);
@@ -336,27 +528,25 @@ fn stream_copy_staged(
         }
         writer
             .write_all(&copy_buf[..n])
-            .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
+            .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
     }
     writer
         .flush()
-        .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
+        .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
     writer
         .get_ref()
         .sync_all()
-        .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
-    Ok(Some(tmp_path.to_path_buf()))
+        .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
+    Ok(dst_path.to_path_buf())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn stage_cow_or_copy(
+pub(super) fn stage_file_cow_or_copy(
     canon_src_file: &Path,
-    canon_out_dir: &Path,
-    dst_dir_fd: &File,
-    rand: &str,
+    stage_dir: &Path,
+    stage_dir_fd: &File,
+    rel_name: &str,
     writable: bool,
     force_copy: bool,
-    guard: &mut StagedGuard,
     copy_buf: &mut [u8],
 ) -> Result<PathBuf> {
     let src_md = std::fs::metadata(canon_src_file)
@@ -367,65 +557,54 @@ pub(super) fn stage_cow_or_copy(
             canon_src_file.display()
         )));
     }
+    let dst_path = stage_dir.join(rel_name);
+    if force_copy {
+        return stream_copy_exclusive(canon_src_file, &dst_path, copy_buf);
+    }
     let src_file = File::open(canon_src_file)
         .map_err(|e| Error::Io(format!("{}: {e}", canon_src_file.display())))?;
-    let pid = std::process::id();
-
-    for _ in 0..64 {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let fname = format!(".rxwsp-eb-{rand}-{pid}-{seq}.tmp");
-        let tmp_path = canon_out_dir.join(&fname);
-        if force_copy {
-            if let Some(p) = stream_copy_staged(canon_src_file, &tmp_path, guard, copy_buf)? {
-                return Ok(p);
+    let c_fname = CString::new(rel_name.as_bytes())
+        .map_err(|e| Error::InvalidArgument(format!("invalid staged filename {rel_name:?}: {e}")))?;
+    match clone_file_exclusive(&src_file, stage_dir_fd, &c_fname) {
+        Ok(()) => {
+            let md = std::fs::symlink_metadata(&dst_path)
+                .map_err(|e| Error::Io(format!("{}: {e}", dst_path.display())))?;
+            if !md.file_type().is_file() || md.file_type().is_symlink() {
+                return Err(Error::Io(format!(
+                    "{}: cloned path is not a regular file",
+                    dst_path.display()
+                )));
             }
-            continue;
+            if writable {
+                let mode = md.permissions().mode();
+                if mode & 0o200 == 0 {
+                    std::fs::set_permissions(&dst_path, Permissions::from_mode(mode | 0o200))
+                        .map_err(|e| Error::Io(format!("{}: {e}", dst_path.display())))?;
+                }
+            } else {
+                sync_staged_file(&dst_path, false)?;
+            }
+            Ok(dst_path)
         }
-        let c_fname = CString::new(fname.as_bytes())
-            .map_err(|e| Error::InvalidArgument(format!("invalid tmp name: {e}")))?;
-        match clone_file_exclusive(&src_file, dst_dir_fd, &c_fname) {
-            Ok(()) => {
-                guard.push(tmp_path.clone());
-                let md = std::fs::symlink_metadata(&tmp_path)
-                    .map_err(|e| Error::Io(format!("{}: {e}", tmp_path.display())))?;
-                if !md.file_type().is_file() || md.file_type().is_symlink() {
-                    return Err(Error::Io(format!(
-                        "{}: cloned path is not a regular file",
-                        tmp_path.display()
-                    )));
-                }
-                if writable {
-                    let mode = md.permissions().mode();
-                    if mode & 0o200 == 0 {
-                        std::fs::set_permissions(&tmp_path, Permissions::from_mode(mode | 0o200))
-                            .map_err(|e| Error::Io(format!("{}: {e}", tmp_path.display())))?;
-                    }
-                }
-                return Ok(tmp_path);
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
-                ) =>
-            {
-                if let Some(p) = stream_copy_staged(canon_src_file, &tmp_path, guard, copy_buf)? {
-                    return Ok(p);
-                }
-                continue;
-            }
-            Err(e) => return Err(Error::Io(format!("{}: {e}", tmp_path.display()))),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
+            ) =>
+        {
+            stream_copy_exclusive(canon_src_file, &dst_path, copy_buf)
         }
+        Err(e) => Err(Error::Io(format!("{}: {e}", dst_path.display()))),
     }
-    Err(Error::Io(format!(
-        "{}: no free temporary file name",
-        canon_out_dir.display()
-    )))
 }
 
-pub(super) fn write_bytes_at_chunked(file: &File, path: &Path, mut offset: u64, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_staged_tensor_bytes(path: &Path, mut offset: u64, bytes: &[u8]) -> Result<()> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(io)?;
     for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
         file.write_all_at(chunk, offset).map_err(io)?;
         offset = offset

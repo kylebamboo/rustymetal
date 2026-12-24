@@ -152,8 +152,9 @@ See [the validator and encoder](../../crates/rustymetal/src/eval/fast_qkv_rope.r
 - `Prim::FastFlashAttention` can dispatch `t1_attn_flash_decode_mq_d{D}_{dt}` for
   dense ungated symmetric decode with `Tq in 2..=4`, `Tk > 0`, a common K/V head
   stride, `D in {64, 128, 256, 512}`, nonzero `B`, `H` and `Hkv`, `H % Hkv == 0`,
-  and `B * Hkv <= 65535`. A missing pipeline or one unable to run 128 threads
-  within 32 KiB of threadgroup memory falls back to the existing decode schedule.
+  and `B * Hkv <= 65535`. A missing multi-query decode pipeline or one unable to run
+  128 threads within 32 KiB of threadgroup memory falls back to the existing decode
+  schedule.
 - Each threadgroup owns one KV head, one key split, and up to four contiguous
   `(query head within the GQA group, query index)` rows (two for `D = 512`).
   The core window is visible to every active row. At the boundaries, each row
