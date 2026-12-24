@@ -45,6 +45,11 @@ pub struct Glm5Config {
     pub index_k_norm_eps: f32,
     /// Multiplicative scale applied to indexer `head_weights` in `F32` (default `1.0`).
     pub index_weights_scale: f32,
+    /// Multiplicative scale applied to raw `Q · K^T` indexer scores in `F32` before ReLU
+    /// (default `1.0`; `128^-0.5` on GLM-5.4 `glm_loop`).
+    pub index_score_scale: f32,
+    /// Post-RoPE normalized Walsh-Hadamard transform on full-width indexer `Q`/`K` (`true` on `glm_loop`).
+    pub index_hadamard: bool,
     /// DSA sparse attention top-k token budget.
     pub index_topk: usize,
     /// DSA KPool compression factor (default `4`).
@@ -64,6 +69,8 @@ pub struct Glm5Config {
     /// MLA layers apply no rotary embedding (Kimi-Linear: `mla_use_nope`); the rope slice of the
     /// query and the shared key passes through unrotated.
     pub mla_nope: bool,
+    /// Optional looped-core configuration (`Some(...)` on GLM-5.4 `glm_loop`, `None` otherwise).
+    pub loop_cfg: Option<super::loop_core::Glm5LoopConfig>,
 }
 
 impl Glm5Config {
@@ -73,6 +80,14 @@ impl Glm5Config {
         (0..num_layers)
             .map(|i| if (i + 1) % interval == 0 { Glm5LayerKind::Dsa } else { Glm5LayerKind::Kda })
             .collect()
+    }
+
+    /// Logical KV cache slot count (`num_layers` when unlooped, `106` for `78`-layer GLM-5.4 loop).
+    pub fn cache_slots(&self, num_layers: usize) -> usize {
+        match &self.loop_cfg {
+            Some(lc) => lc.cache_slots(num_layers),
+            None => num_layers,
+        }
     }
 }
 
@@ -218,6 +233,10 @@ pub struct Glm5DsaIndexer {
     pub q_from_q_lora: bool,
     /// Multiplicative scale applied to `head_weights` in `F32` (default `1.0`).
     pub weights_scale: f32,
+    /// Multiplicative scale applied to raw `Q · K^T` scores in `F32` before ReLU (default `1.0`).
+    pub score_scale: f32,
+    /// Post-RoPE normalized Walsh-Hadamard transform on full-width `Q`/`K` (`true` on `glm_loop`).
+    pub hadamard: bool,
     /// Rotary channel count (`0 < rope_dim <= head_dim`, even; defaults to `head_dim`).
     pub rope_dim: usize,
     /// Interleaved (`true`) vs NeoX split-half (`false`) RoPE.
@@ -258,169 +277,10 @@ pub struct Glm5Layer {
 pub struct Glm5Extra {
     pub config: Glm5Config,
     pub layers: Vec<Glm5Layer>,
+    /// Optional loop-region exit gates (`loop_cycles` entries for `GlmLoop`, empty otherwise).
+    pub loop_gates: Vec<super::loop_core::Glm5LoopGate>,
     /// Optional `Glm5Next` Multi-Token Prediction head (`blk.{L..L+N}.nextn`).
     pub mtp: Option<Box<super::mtp::Glm5MtpHead>>,
-}
-
-impl Glm5Extra {
-    /// Whether any main or MTP DSA indexer layer uses `kpool == 1` (pre-normalized, pre-rotated
-    /// `idx_k` cache representation without `idx_pool`).
-    pub(crate) fn has_kpool1_indexer(&self) -> bool {
-        let main_k1 = self.layers.iter().any(|l| {
-            matches!(&l.mixer, Glm5Mixer::Dsa(d) if d.indexer.as_ref().is_some_and(|i| i.kpool == 1))
-        });
-        let mtp_k1 = self.mtp.as_deref().is_some_and(|h| {
-            h.blocks.iter().any(|b| b.dsa.indexer.as_ref().is_some_and(|i| i.kpool == 1))
-        });
-        main_k1 || mtp_k1
-    }
-
-    /// Validate a hydrated MLA latent cache array `[B >= 1, 1, cap >= len, kv_lora_rank + qk_rope_head_dim]`
-    /// before indexing its dimensions, returning `Ok(Some(B))` when present or `Ok(None)` when absent.
-    fn validate_hydrated_mla_store(
-        &self,
-        mla: Option<&Array>,
-        len: usize,
-        where_label: &str,
-    ) -> Result<Option<usize>> {
-        let Some(a) = mla else {
-            return Ok(None);
-        };
-        let latent_dim = self.config.mla.kv_lora_rank + self.config.mla.qk_rope_head_dim;
-        let &[b, heads, cap, dim] = a.shape() else {
-            return Err(Error::Format(format!(
-                "{where_label} has malformed MLA latent shape {:?} (expected 4-D [B, 1, cap >= {len}, {latent_dim}])",
-                a.shape()
-            )));
-        };
-        if b == 0 || heads != 1 || cap < len || dim != latent_dim {
-            return Err(Error::Format(format!(
-                "{where_label} has incompatible MLA latent shape {:?} (expected [B >= 1, 1, cap >= {len}, {latent_dim}])",
-                a.shape()
-            )));
-        }
-        Ok(Some(b))
-    }
-
-    /// Reject legacy/incompatible hydrated `kpool == 1` indexer caches (which populated `idx_pool`
-    /// alongside raw `idx_k`, omitted `idx_k` on a populated producer, or have wrong dtype/batch/dims).
-    pub(crate) fn validate_hydrated_idx_cache(&self, cache: &KvCache) -> Result<()> {
-        let mut seen_groups: Vec<usize> = Vec::new();
-        for (i, layer) in self.layers.iter().enumerate() {
-            if let Glm5Mixer::Dsa(d) = &layer.mixer {
-                let is_producer = match d.share_group {
-                    Some(gid) if seen_groups.contains(&gid) => false,
-                    Some(gid) => {
-                        if d.indexer.is_some() {
-                            seen_groups.push(gid);
-                        }
-                        d.indexer.is_some()
-                    }
-                    None => d.indexer.is_some(),
-                };
-                if let Some(idx) = &d.indexer
-                    && idx.kpool == 1
-                {
-                    if cache.qwen4_idx_pool.get(i).and_then(Option::as_ref).is_some() {
-                        return Err(Error::Format(format!(
-                            "legacy kpool=1 indexer cache at layer {i} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
-                        )));
-                    }
-                    let mla_batch = self.validate_hydrated_mla_store(
-                        cache.mla_kv.get(i).and_then(Option::as_ref),
-                        cache.len(),
-                        &format!("kpool=1 indexer cache at layer {i}"),
-                    )?;
-                    let ik_opt = cache.qwen4_idx_k.get(i).and_then(Option::as_ref);
-                    if !cache.is_empty() && is_producer && mla_batch.is_some() && ik_opt.is_none() {
-                        return Err(Error::Format(format!(
-                            "kpool=1 indexer cache at layer {i} is missing idx_k for populated latent cache (len={})",
-                            cache.len()
-                        )));
-                    }
-                    if let Some(ik) = ik_opt {
-                        if ik.dtype() != Dtype::F32 {
-                            return Err(Error::Format(format!(
-                                "kpool=1 indexer cache at layer {i} has idx_k dtype {:?} (expected F32)",
-                                ik.dtype()
-                            )));
-                        }
-                        if ik.ndim() != 3 || ik.shape()[1] < cache.len() || ik.shape()[2] != idx.head_dim {
-                            return Err(Error::Format(format!(
-                                "kpool=1 indexer cache at layer {i} has incompatible idx_k shape {:?} for len {} and head_dim {}",
-                                ik.shape(),
-                                cache.len(),
-                                idx.head_dim
-                            )));
-                        }
-                        if let Some(b) = mla_batch
-                            && ik.shape()[0] != b
-                        {
-                            return Err(Error::Format(format!(
-                                "kpool=1 indexer cache at layer {i} has idx_k batch {} != latent batch {b}",
-                                ik.shape()[0]
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Reject legacy/incompatible hydrated `kpool == 1` MTP indexer states.
-    pub(crate) fn validate_hydrated_mtp_state(&self, st: &super::mtp::Glm5MtpState) -> Result<()> {
-        let Some(head) = self.mtp.as_deref() else {
-            return Ok(());
-        };
-        for (m, blk) in head.blocks.iter().enumerate() {
-            if let Some(idx) = &blk.dsa.indexer
-                && idx.kpool == 1
-            {
-                if st.idx_pool.get(m).and_then(Option::as_ref).is_some() {
-                    return Err(Error::Format(format!(
-                        "legacy kpool=1 MTP indexer cache at block {m} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
-                    )));
-                }
-                let mlen = st.meta.lens.get(m).copied().unwrap_or(0);
-                let mla_batch = self.validate_hydrated_mla_store(
-                    st.mla_kv.get(m).and_then(Option::as_ref),
-                    mlen,
-                    &format!("kpool=1 MTP indexer cache at block {m}"),
-                )?;
-                let ik_opt = st.idx_k.get(m).and_then(Option::as_ref);
-                if mlen > 0 && mla_batch.is_some() && ik_opt.is_none() {
-                    return Err(Error::Format(format!(
-                        "kpool=1 MTP indexer cache at block {m} is missing idx_k for populated latent cache (len={mlen})"
-                    )));
-                }
-                if let Some(ik) = ik_opt {
-                    if ik.dtype() != Dtype::F32 {
-                        return Err(Error::Format(format!(
-                            "kpool=1 MTP indexer cache at block {m} has idx_k dtype {:?} (expected F32)",
-                            ik.dtype()
-                        )));
-                    }
-                    if ik.ndim() != 3 || ik.shape()[1] < mlen || ik.shape()[2] != idx.head_dim {
-                        return Err(Error::Format(format!(
-                            "kpool=1 MTP indexer cache at block {m} has incompatible idx_k shape {:?} for len {mlen} and head_dim {}",
-                            ik.shape(),
-                            idx.head_dim
-                        )));
-                    }
-                    if let Some(b) = mla_batch
-                        && ik.shape()[0] != b
-                    {
-                        return Err(Error::Format(format!(
-                            "kpool=1 MTP indexer cache at block {m} has idx_k batch {} != latent batch {b}",
-                            ik.shape()[0]
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Glm5KdaBlock {
@@ -479,6 +339,16 @@ impl LlamaModel {
 
 /// Commit updated hybrid `Glm5Next` cache stores (`linear` for KDA + `mla_kv`/`idx_*` for DSA).
 impl KvCache {
+    /// Inspect slot `slot`'s GLM-5 DSA indexer key store, if populated.
+    pub fn glm5_idx_store(&self, slot: usize) -> Option<&Array> {
+        self.qwen4_idx_k.get(slot)?.as_ref()
+    }
+
+    /// Inspect slot `slot`'s GLM-5 DSA compressed KPool key store, if populated.
+    pub fn glm5_idx_pool_store(&self, slot: usize) -> Option<&Array> {
+        self.qwen4_idx_pool.get(slot)?.as_ref()
+    }
+
     pub(crate) fn commit_glm5(
         &mut self,
         linear: NewLinear,
@@ -486,17 +356,26 @@ impl KvCache {
         idx_k: Vec<Option<Array>>,
         idx_pool: Vec<Option<Array>>,
         t: usize,
-    ) {
+    ) -> Result<()> {
+        let expected = self.mla_kv.len();
+        for got in [linear.len(), mla_kv.len(), idx_k.len(), idx_pool.len()] {
+            if got != expected {
+                return Err(Error::InvalidArgument(format!(
+                    "commit_glm5: expected {expected} cache slots, got {got}"
+                )));
+            }
+        }
         self.linear = linear;
         self.mla_kv = mla_kv;
         self.qwen4_idx_k = idx_k;
         self.qwen4_idx_pool = idx_pool;
         self.spec_steps = None;
         self.len += t;
+        Ok(())
     }
 }
 
-/// Forward pass of a `Glm5Next` / `GlmMoeDsa` hybrid decoder (`[b * T, hidden_size]`).
+/// Forward pass of a `Glm5Next` / `GlmMoeDsa` / `GlmLoop` hybrid decoder (`[b * T, hidden_size]`).
 pub(crate) fn forward_hidden(
     model: &LlamaModel,
     g5: &Glm5Extra,
@@ -505,13 +384,23 @@ pub(crate) fn forward_hidden(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
 ) -> Result<Array> {
-    if let Some(ca) = cache.as_deref()
-        && ca.poisoned
-    {
-        return Err(Error::Unsupported("glm5 forward: KV cache is poisoned".into()));
-    }
     let c = &model.config;
     let cfg = &g5.config;
+    if let Some(lc) = &cfg.loop_cfg {
+        lc.validate(g5.layers.len(), cfg.hc_mult, Some(g5.loop_gates.len()))?;
+    }
+    let n_slots = cfg.cache_slots(g5.layers.len());
+    if let Some(ca) = cache.as_deref() {
+        if ca.poisoned {
+            return Err(Error::Unsupported("glm5 forward: KV cache is poisoned".into()));
+        }
+        if ca.num_layers() != n_slots {
+            return Err(Error::InvalidArgument(format!(
+                "commit_glm5: expected {n_slots} cache slots, got {}",
+                ca.num_layers()
+            )));
+        }
+    }
     let dc = &cfg.mla;
     let t = tokens.len() / b;
     let dev = model.device;
@@ -529,20 +418,29 @@ pub(crate) fn forward_hidden(
 
     let mm = model.effective_matmul();
     let fast = model.exec_mode == crate::ExecMode::Fast;
-    let n_layers = g5.layers.len();
     let capture_spec = cache.as_deref().is_some_and(|ca| ca.capture_spec_steps && t > 1);
     let mut spec_linear: Vec<NewLinear> = if capture_spec {
-        vec![vec![None; n_layers]; t]
+        vec![vec![None; n_slots]; t]
     } else {
         Vec::new()
     };
-    let mut new_lin: NewLinear = vec![None; n_layers];
-    let mut new_mla: Vec<Option<Array>> = vec![None; n_layers];
-    let mut new_idx_k: Vec<Option<Array>> = vec![None; n_layers];
-    let mut new_idx_pool: Vec<Option<Array>> = vec![None; n_layers];
+    let mut new_lin: NewLinear = vec![None; n_slots];
+    let mut new_mla: Vec<Option<Array>> = vec![None; n_slots];
+    let mut new_idx_k: Vec<Option<Array>> = vec![None; n_slots];
+    let mut new_idx_pool: Vec<Option<Array>> = vec![None; n_slots];
     let mut share_cache = DsaIndexShareCache::with_mtp_sharing(cfg.index_share_for_mtp_iteration);
 
-    for (i, layer) in g5.layers.iter().enumerate() {
+    let core_len = cfg.loop_cfg.as_ref().map_or(0, super::loop_core::Glm5LoopConfig::core_len);
+    let mut pass1_kv: Vec<Option<Array>> = vec![None; core_len];
+    let mut pass1_topk: Vec<Option<Array>> = vec![None; core_len];
+    let mut cycle_entry: Option<Array> = None;
+
+    for step in super::loop_core::exec_schedule(g5.layers.len(), cfg.loop_cfg.as_ref()) {
+        if step.is_cycle_start {
+            cycle_entry = Some(x_streams.try_slice(2, 0, 1)?.try_reshape(&[b, t, c.hidden_size])?);
+        }
+        let slot = step.slot;
+        let layer = &g5.layers[step.phys_layer];
         // 1. Pre-sublayer mHC stream aggregation + input norm
         let (attn_in, attn_post_c) = match &layer.attn_mhc {
             Some(mhc) => {
@@ -553,15 +451,15 @@ pub(crate) fn forward_hidden(
         };
         let h_in = layer.input_norm.forward(&attn_in)?;
 
-        // 2. Hybrid mixer: KDA (linear attention) or DSA (KPool sparse MLA / full MLA)
+        // 2. Hybrid mixer: KDA (linear attention) or DSA (KPool / Two-Bank sparse MLA / full MLA)
         let attn_out = match &layer.mixer {
             Glm5Mixer::Kda(kda) => {
-                let prev = cache.as_deref().and_then(|ca| ca.linear_state(i));
+                let prev = cache.as_deref().and_then(|ca| ca.linear_state(slot));
                 let (out, st, step_sts) = kda.forward_with_spec(&h_in, prev, mm, fast, capture_spec)?;
-                new_lin[i] = Some(st);
+                new_lin[slot] = Some(st);
                 if let Some(sts) = step_sts {
-                    for (step, s) in sts.into_iter().enumerate() {
-                        spec_linear[step][i] = Some(s);
+                    for (st_i, s) in sts.into_iter().enumerate() {
+                        spec_linear[st_i][slot] = Some(s);
                     }
                 }
                 out
@@ -587,56 +485,96 @@ pub(crate) fn forward_hidden(
 
                 let kv_active = match cache.as_deref() {
                     Some(ca) => {
-                        let (active, store) = ca.mla_append(i, &z_new)?;
-                        new_mla[i] = Some(store);
+                        let (active, store) = ca.mla_append(slot, &z_new)?;
+                        new_mla[slot] = Some(store);
                         active
                     }
                     None => z_new,
                 };
 
-                let cached_idx = dsa.share_group.and_then(|gid| share_cache.get(gid).cloned());
-                let o_lat = match (cached_idx, &dsa.indexer) {
-                    (Some(topk_idx), _) => {
-                        dsa_sparse_mla(&q_lat, &kv_active, &topk_idx, d_c, dc.attn_scale, offset, true)?
-                    }
-                    (None, Some(idx)) => {
-                        if idx.kpool == 1
-                            && cache.as_deref().is_some_and(|ca| ca.qwen4_idx_pool[i].is_some())
-                        {
-                            return Err(Error::Format(format!(
-                                "legacy kpool=1 indexer cache at layer {i} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
-                            )));
+                let o_h = if step.is_pass2 {
+                    let j = step.core_idx.ok_or_else(|| Error::Internal("GlmLoop: pass2 missing core_idx".into()))?;
+                    let lc = cfg.loop_cfg.as_ref().ok_or_else(|| Error::Internal("GlmLoop: pass2 without loop_cfg".into()))?;
+                    let (p1_kv, p1_topk) = super::loop_core::require_pass1_snapshot(
+                        pass1_kv[j].as_ref(),
+                        pass1_topk[j].as_ref(),
+                        slot,
+                        j,
+                    )?;
+                    let swa_w = lc.loop_swa_window;
+                    let swa_lo = offset.saturating_sub(swa_w - 1);
+                    let kv_p2_active = kv_active.try_slice(2, swa_lo, offset + t)?;
+                    let o_lat_f32 = crate::mla::two_bank::dsa_two_bank_sparse_mla(
+                        &q_lat,
+                        p1_kv,
+                        p1_topk,
+                        &kv_p2_active,
+                        swa_lo,
+                        swa_w,
+                        d_c,
+                        dc.attn_scale,
+                        offset,
+                    )?;
+                    crate::mla::two_bank::up_project_f32_to_dt(&o_lat_f32, &dsa.w_uv, q_lat.dtype())?
+                } else {
+                    let cached_idx = dsa.share_group.and_then(|gid| share_cache.get(gid).cloned());
+                    let (o_lat, used_topk) = match (cached_idx, &dsa.indexer) {
+                        (Some(topk_idx), _) => {
+                            let o = dsa_sparse_mla(&q_lat, &kv_active, &topk_idx, d_c, dc.attn_scale, offset, true)?;
+                            (o, Some(topk_idx))
                         }
-                        let prev_k = cache.as_deref().and_then(|ca| ca.qwen4_idx_k[i].as_ref());
-                        let (ti, k_all, k_pool) = idx.select_with_resid(
-                            &h_in,
-                            q_resid.as_ref(),
-                            prev_k,
-                            offset,
-                            c.rope_theta,
-                            &c.rope_scaling,
-                            end,
-                            mm,
-                        )?;
-                        new_idx_k[i] = Some(k_all);
-                        new_idx_pool[i] = k_pool;
-                        if let Some(gid) = dsa.share_group {
-                            share_cache.insert(gid, ti.clone());
+                        (None, Some(idx)) => {
+                            if idx.kpool == 1
+                                && cache.as_deref().is_some_and(|ca| ca.qwen4_idx_pool[slot].is_some())
+                            {
+                                return Err(Error::Format(format!(
+                                    "legacy kpool=1 indexer cache at layer {slot} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                                )));
+                            }
+                            let prev_k = cache.as_deref().and_then(|ca| ca.qwen4_idx_k[slot].as_ref());
+                            let (ti, k_all, k_pool) = idx.select_with_resid(
+                                &h_in,
+                                q_resid.as_ref(),
+                                prev_k,
+                                offset,
+                                c.rope_theta,
+                                &c.rope_scaling,
+                                end,
+                                mm,
+                            )?;
+                            new_idx_k[slot] = Some(k_all);
+                            new_idx_pool[slot] = k_pool;
+                            if let Some(gid) = dsa.share_group {
+                                share_cache.insert(gid, ti.clone());
+                            }
+                            let o = dsa_sparse_mla(&q_lat, &kv_active, &ti, d_c, dc.attn_scale, offset, true)?;
+                            (o, Some(ti))
                         }
-                        dsa_sparse_mla(&q_lat, &kv_active, &ti, d_c, dc.attn_scale, offset, true)?
+                        (None, None) if dsa.share_group.is_some() => {
+                            return Err(Error::InvalidArgument(
+                                "DSA shared layer executed before its share_group producer populated indices"
+                                    .into(),
+                            ));
+                        }
+                        (None, None) if fast => {
+                            (q_lat.try_fast_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?, None)
+                        }
+                        (None, None) => {
+                            (q_lat.try_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?, None)
+                        }
+                    };
+                    if step.is_pass1
+                        && let Some(j) = step.core_idx
+                    {
+                        let ti = match used_topk {
+                            Some(t_arr) => t_arr,
+                            None => super::loop_core::full_prefix_indices(b, t, offset + t, dev)?,
+                        };
+                        pass1_kv[j] = Some(kv_active);
+                        pass1_topk[j] = Some(ti);
                     }
-                    (None, None) if dsa.share_group.is_some() => {
-                        return Err(Error::InvalidArgument(
-                            "DSA shared layer executed before its share_group producer populated indices"
-                                .into(),
-                        ));
-                    }
-                    (None, None) if fast => {
-                        q_lat.try_fast_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?
-                    }
-                    (None, None) => q_lat.try_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?,
+                    mm.matmul(&o_lat, &dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?
                 };
-                let o_h = mm.matmul(&o_lat, &dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?;
                 let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, h * d_v])?;
                 dsa.o_proj.forward_with(&o_flat, mm)?
             }
@@ -659,7 +597,7 @@ pub(crate) fn forward_hidden(
             None => (x_streams.try_slice(2, 0, 1)?.try_reshape(&[b, t, c.hidden_size])?, None),
         };
         let ffn_out = {
-            let _reap_blk = crate::prune::reap_collect::enter_block(i);
+            let _reap_blk = crate::prune::reap_collect::enter_block(step.phys_layer);
             layer.mlp.forward_with(&layer.post_attn_norm.forward(&ffn_in)?, mm)?
         };
         x_streams = match ffn_post_c {
@@ -668,6 +606,20 @@ pub(crate) fn forward_hidden(
             }
             None => x_streams.try_binary(&ffn_out.try_reshape(&[b, t, 1, c.hidden_size])?, BinaryOp::Add)?,
         };
+
+        // 5. Loop cycle exit gate (`loop_region_gate_1_{c}`)
+        if let Some(gate_c) = step.exit_gate_cycle {
+            let lc = cfg.loop_cfg.as_ref().ok_or_else(|| Error::Internal("GlmLoop: gate without loop_cfg".into()))?;
+            let x_in = cycle_entry.take().ok_or_else(|| Error::Internal("GlmLoop: missing cycle entry snapshot".into()))?;
+            let h_cur = x_streams.try_slice(2, 0, 1)?.try_reshape(&[b, t, c.hidden_size])?;
+            let x_next = super::loop_core::apply_loop_region_gate(
+                &x_in,
+                &h_cur,
+                &g5.loop_gates[gate_c],
+                lc.loop_gate_norm_cast_bf16,
+            )?;
+            x_streams = x_next.try_reshape(&[b, t, 1, c.hidden_size])?;
+        }
     }
     if crate::prune::reap_collect::is_active() {
         crate::prune::reap_collect::record_glm5_streams(&x_streams);
@@ -680,7 +632,7 @@ pub(crate) fn forward_hidden(
     };
 
     if let Some(ca) = cache {
-        ca.commit_glm5(new_lin, new_mla, new_idx_k, new_idx_pool, t);
+        ca.commit_glm5(new_lin, new_mla, new_idx_k, new_idx_pool, t)?;
         if capture_spec {
             ca.spec_steps = Some(crate::kvcache::KvSpecSteps {
                 base_len: offset,

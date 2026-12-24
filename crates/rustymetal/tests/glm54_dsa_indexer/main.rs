@@ -150,6 +150,8 @@ fn glm54_idx_norm_partial_rope_and_q_resid_0ulp_gpu_eq_cpu() -> Result<()> {
             always_select_tail: false,
             q_from_q_lora: true,
             weights_scale: w_scale,
+            score_scale: 1.0,
+            hadamard: false,
             rope_dim: idx_rd,
             rope_traditional: true,
             rope_at_tail: false,

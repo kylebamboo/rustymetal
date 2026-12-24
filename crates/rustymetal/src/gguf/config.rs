@@ -38,7 +38,7 @@ pub enum Arch {
 
 /// The GGUF reference's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 32] = [
+const ARCH_NAMES: [(&str, Arch); 33] = [
     ("llama", Arch::Llama),
     ("mistral3", Arch::Llama),
     ("ministral3", Arch::Llama),
@@ -62,6 +62,7 @@ const ARCH_NAMES: [(&str, Arch); 32] = [
     ("glm4_moe_lite", Arch::DeepSeek2),
     ("glm5next", Arch::Glm5Next),
     ("glm5-next", Arch::Glm5Next),
+    ("glm_loop", Arch::Glm5Next),
     ("kimi-linear", Arch::KimiLinear),
     ("gpt-oss", Arch::GptOss),
     ("nemotron_h", Arch::NemotronH),
@@ -268,9 +269,20 @@ impl Gguf {
         Arch::check_supported(name)
     }
 
+    fn has_glm_moe_dsa_indexer(&self, name: &str) -> bool {
+        self.get(&format!("{name}.attention.index_head_count")).is_some()
+            || self.get(&format!("{name}.index_head_count")).is_some()
+            || self.get(&format!("{name}.attention.indexer_types")).is_some()
+            || self.get(&format!("{name}.indexer_types")).is_some()
+            || self.tensors().iter().any(|t| t.name.ends_with(".indexer_q.weight"))
+    }
+
     pub fn model_config(&self) -> Result<ModelConfig> {
         let name = self.get("general.architecture").and_then(Value::as_str).ok_or_else(|| md_err("missing general.architecture"))?;
-        let arch = Arch::check_supported(name)?;
+        let mut arch = Arch::check_supported(name)?;
+        if name == "glm_moe_dsa" && self.has_glm_moe_dsa_indexer(name) {
+            arch = Arch::Glm5Next;
+        }
         if arch.is_nemotron_h() {
             return self.nemotron_h_config(arch, name);
         }
@@ -530,7 +542,9 @@ impl Gguf {
         // attention. The architectures with their own per-layer windows read it themselves; the
         // rest refuse an active one.
         let qwen = matches!(arch, Arch::Qwen2 | Arch::Qwen3 | Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35 | Arch::Qwen35Moe);
+        let is_looped_glm5 = arch == Arch::Glm5Next && glm5.as_ref().is_some_and(|g| g.loop_cfg.is_some());
         if !qwen
+            && !is_looped_glm5
             && !matches!(
                 arch,
                 Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::MuseGlimmer | Arch::Gemma4 | Arch::GptOss

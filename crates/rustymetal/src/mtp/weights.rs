@@ -118,6 +118,10 @@ pub(crate) fn glm5_trunk_arrays(model: &LlamaModel) -> Vec<Array> {
         norm(&l.post_attn_norm, &mut v);
         ffn(&l.mlp, &mut v);
     }
+    for g in &g5.loop_gates {
+        v.push(g.weight.clone());
+        v.push(g.bias.clone());
+    }
     v
 }
 

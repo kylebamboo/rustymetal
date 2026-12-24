@@ -42,7 +42,7 @@ fn build_spans(
     }
     let c = &model.config;
     let rope_dim = g5.config.mla.qk_rope_head_dim;
-    let n_layers = g5.layers.len();
+    let n_slots = g5.config.cache_slots(g5.layers.len());
     let dev = model.device;
     let mut flat = Vec::new();
     let mut spans = Vec::with_capacity(b);
@@ -51,9 +51,9 @@ fn build_spans(
         if toks.is_empty() {
             return Err(Error::InvalidArgument(format!("glm5 batch: slot[{s}] has 0 tokens")));
         }
-        if ca.num_layers() != n_layers {
+        if ca.num_layers() != n_slots {
             return Err(Error::InvalidArgument(format!(
-                "glm5 batch: cache[{s}] has {} layers, model has {n_layers}",
+                "glm5 batch: cache[{s}] has {} layers, model has {n_slots}",
                 ca.num_layers()
             )));
         }
@@ -113,6 +113,7 @@ fn slice_proj(proj: &IndexerProjected, lo: usize, hi: usize) -> Result<IndexerPr
         q_pre: proj.q_pre.try_slice(2, lo, hi)?,
         k_new: proj.k_new.try_slice(1, lo, hi)?,
         hw: proj.hw.try_slice(2, lo, hi)?,
+        act_dt: proj.act_dt,
     })
 }
 
@@ -153,7 +154,11 @@ struct DsaPass<'a> {
     dsa: &'a Glm5DsaBlock,
     h_in: &'a Array,
     spans: &'a [Span],
-    layer: usize,
+    slot: usize,
+    core_idx: Option<usize>,
+    is_pass1: bool,
+    is_pass2: bool,
+    swa_window: usize,
     mm: MatmulImpl,
     fast: bool,
 }
@@ -163,14 +168,32 @@ struct DsaBatch {
     mla: Vec<Option<Array>>,
     idx_k: Vec<Option<Array>>,
     idx_pool: Vec<Option<Array>>,
+    pass1_kv: Vec<Option<Array>>,
+    pass1_topk: Vec<Option<Array>>,
 }
+
+type Pass1Snapshots<'a> = (&'a [Option<Array>], &'a [Option<Array>]);
 
 fn dsa_out(
     pass: &DsaPass<'_>,
     caches: &mut [&mut KvCache],
     share: &mut [DsaIndexShareCache],
+    pass1_in: Option<Pass1Snapshots<'_>>,
 ) -> Result<DsaBatch> {
-    let DsaPass { model, cfg, dsa, h_in, spans, layer, mm, fast } = *pass;
+    let DsaPass {
+        model,
+        cfg,
+        dsa,
+        h_in,
+        spans,
+        slot,
+        core_idx,
+        is_pass1,
+        is_pass2,
+        swa_window,
+        mm,
+        fast,
+    } = *pass;
     let dc = &cfg.mla;
     let h = dc.num_heads;
     let (d_nope, d_r, d_c, d_v) = (dc.qk_nope_head_dim, dc.qk_rope_head_dim, dc.kv_lora_rank, dc.v_head_dim);
@@ -186,16 +209,23 @@ fn dsa_out(
     let c_kv = dsa.kv_a_norm.forward(&kv_raw.try_slice(2, 0, d_c)?)?.try_reshape(&[1, 1, m_tot, d_c])?;
     let k_pe = kv_raw.try_slice(2, d_c, d_c + d_r)?.try_reshape(&[1, 1, m_tot, d_r])?;
     let all_cached = dsa.share_group.is_some_and(|gid| share.iter().all(|sc| sc.get(gid).is_some()));
-    let projected = match &dsa.indexer {
-        Some(idx) if !all_cached => Some(mix::indexer_project(idx, h_in, q_resid.as_ref(), mm)?),
-        _ => None,
+    let projected = if is_pass2 {
+        None
+    } else {
+        match &dsa.indexer {
+            Some(idx) if !all_cached => Some(mix::indexer_project(idx, h_in, q_resid.as_ref(), mm)?),
+            _ => None,
+        }
     };
 
     let mut o_parts = Vec::with_capacity(spans.len());
     let mut mla = vec![None; spans.len()];
     let mut idx_k = vec![None; spans.len()];
     let mut idx_pool = vec![None; spans.len()];
+    let mut pass1_kv = vec![None; spans.len()];
+    let mut pass1_topk = vec![None; spans.len()];
     let c = &model.config;
+    let dev = model.device;
     for (s, sl) in spans.iter().enumerate() {
         let mut q_pe_s = q_pe.try_slice(2, sl.lo, sl.hi)?;
         if !cfg.mla_nope {
@@ -207,21 +237,48 @@ fn dsa_out(
             k_pe_s = k_pe_s.try_rope(&sl.cos, &sl.sin, dc.rope_traditional)?;
         }
         let z_new = Array::try_concatenate(&[&c_kv.try_slice(2, sl.lo, sl.hi)?, &k_pe_s], 3)?;
-        let (active, store) = caches[s].mla_append(layer, &z_new)?;
+        let (active, store) = caches[s].mla_append(slot, &z_new)?;
         mla[s] = Some(store);
+        if is_pass2 {
+            let j = core_idx.ok_or_else(|| Error::Internal("GlmLoop batch: pass2 missing core_idx".into()))?;
+            let (p1_kv_s, p1_ti_s) = super::loop_core::require_pass1_snapshot(
+                pass1_in.and_then(|(ks, _)| ks[s].as_ref()),
+                pass1_in.and_then(|(_, ts)| ts[s].as_ref()),
+                slot,
+                j,
+            )?;
+            let swa_lo = sl.off.saturating_sub(swa_window - 1);
+            let kv_p2_active = active.try_slice(2, swa_lo, sl.off + sl.m)?;
+            let o_lat_f32 = crate::mla::two_bank::dsa_two_bank_sparse_mla(
+                &q_lat,
+                p1_kv_s,
+                p1_ti_s,
+                &kv_p2_active,
+                swa_lo,
+                swa_window,
+                d_c,
+                dc.attn_scale,
+                sl.off,
+            )?;
+            o_parts.push(o_lat_f32);
+            continue;
+        }
         let cached_idx = dsa.share_group.and_then(|gid| share[s].get(gid).cloned());
-        let o_lat = match (cached_idx, &dsa.indexer) {
-            (Some(topk), _) => dsa_sparse_mla(&q_lat, &active, &topk, d_c, dc.attn_scale, sl.off, true)?,
+        let (o_lat, used_topk) = match (cached_idx, &dsa.indexer) {
+            (Some(topk), _) => (
+                dsa_sparse_mla(&q_lat, &active, &topk, d_c, dc.attn_scale, sl.off, true)?,
+                Some(topk),
+            ),
             (None, Some(idx)) => {
-                if idx.kpool == 1 && caches[s].qwen4_idx_pool[layer].is_some() {
+                if idx.kpool == 1 && caches[s].qwen4_idx_pool[slot].is_some() {
                     return Err(Error::Format(format!(
-                        "legacy kpool=1 indexer cache at layer {layer} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                        "legacy kpool=1 indexer cache at layer {slot} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
                     )));
                 }
                 let full = projected
                     .as_ref()
                     .ok_or_else(|| Error::Internal("DSA indexer projection missing".into()))?;
-                let prev_k = caches[s].qwen4_idx_k[layer].as_ref();
+                let prev_k = caches[s].qwen4_idx_k[slot].as_ref();
                 let part = slice_proj(full, sl.lo, sl.hi)?;
                 let (ti, k_all, k_pool) = mix::indexer_select_projected(
                     idx,
@@ -237,23 +294,44 @@ fn dsa_out(
                 if let Some(gid) = dsa.share_group {
                     share[s].insert(gid, ti.clone());
                 }
-                dsa_sparse_mla(&q_lat, &active, &ti, d_c, dc.attn_scale, sl.off, true)?
+                (
+                    dsa_sparse_mla(&q_lat, &active, &ti, d_c, dc.attn_scale, sl.off, true)?,
+                    Some(ti),
+                )
             }
             (None, None) if dsa.share_group.is_some() => {
                 return Err(Error::InvalidArgument(
                     "DSA shared layer executed before its share_group producer populated indices".into(),
                 ));
             }
-            (None, None) if fast => q_lat.try_fast_mla_attention(&active, d_c, dc.attn_scale, sl.off, true)?,
-            (None, None) => q_lat.try_mla_attention(&active, d_c, dc.attn_scale, sl.off, true)?,
+            (None, None) if fast => (
+                q_lat.try_fast_mla_attention(&active, d_c, dc.attn_scale, sl.off, true)?,
+                None,
+            ),
+            (None, None) => (
+                q_lat.try_mla_attention(&active, d_c, dc.attn_scale, sl.off, true)?,
+                None,
+            ),
         };
+        if is_pass1 {
+            let ti = match used_topk {
+                Some(t_arr) => t_arr,
+                None => super::loop_core::full_prefix_indices(1, sl.m, sl.off + sl.m, dev)?,
+            };
+            pass1_kv[s] = Some(active);
+            pass1_topk[s] = Some(ti);
+        }
         o_parts.push(o_lat);
     }
     let o_lat = concat(&o_parts, 2)?;
-    let o_h = mm.matmul(&o_lat, &dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?;
+    let o_h = if is_pass2 {
+        crate::mla::two_bank::up_project_f32_to_dt(&o_lat, &dsa.w_uv, q_raw.dtype())?
+    } else {
+        mm.matmul(&o_lat, &dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?
+    };
     let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, m_tot, h * d_v])?;
     let out = dsa.o_proj.forward_with(&o_flat, mm)?;
-    Ok(DsaBatch { out, mla, idx_k, idx_pool })
+    Ok(DsaBatch { out, mla, idx_k, idx_pool, pass1_kv, pass1_topk })
 }
 
 /// Batched hybrid forward. Logits are `[N, vocab]` (`N = M_tot`, or one row per slot whose
@@ -273,6 +351,9 @@ pub(crate) fn forward_batch_tokens_selected(
         )));
     }
     model.check_active_adapter()?;
+    if let Some(lc) = &g5.config.loop_cfg {
+        lc.validate(g5.layers.len(), g5.config.hc_mult, Some(g5.loop_gates.len()))?;
+    }
     let (flat, spans) = build_spans(model, g5, slot_tokens, caches)?;
     let c = &model.config;
     let cfg = &g5.config;
@@ -281,7 +362,7 @@ pub(crate) fn forward_batch_tokens_selected(
     let fast = model.exec_mode == crate::ExecMode::Fast;
     let m_tot = flat.len();
     let b = spans.len();
-    let n_layers = g5.layers.len();
+    let n_slots = cfg.cache_slots(g5.layers.len());
     let hc = cfg.hc_mult.max(1);
     let emb = model.embed.forward(&flat, dev)?.try_reshape(&[1, m_tot, c.hidden_size])?;
     let mut x_streams = emb
@@ -289,20 +370,31 @@ pub(crate) fn forward_batch_tokens_selected(
         .try_broadcast_to(&[1, m_tot, hc, c.hidden_size])?
         .try_contiguous()?;
 
-    let mut new_lin: Vec<NewLinear> = vec![vec![None; n_layers]; b];
-    let mut new_mla: Vec<Vec<Option<Array>>> = vec![vec![None; n_layers]; b];
-    let mut new_idx_k: Vec<Vec<Option<Array>>> = vec![vec![None; n_layers]; b];
-    let mut new_idx_pool: Vec<Vec<Option<Array>>> = vec![vec![None; n_layers]; b];
+    let mut new_lin: Vec<NewLinear> = vec![vec![None; n_slots]; b];
+    let mut new_mla: Vec<Vec<Option<Array>>> = vec![vec![None; n_slots]; b];
+    let mut new_idx_k: Vec<Vec<Option<Array>>> = vec![vec![None; n_slots]; b];
+    let mut new_idx_pool: Vec<Vec<Option<Array>>> = vec![vec![None; n_slots]; b];
     let mut spec_linear: Vec<Vec<NewLinear>> = spans
         .iter()
         .map(|sl| {
-            if capture_spec_steps && sl.m > 1 { vec![vec![None; n_layers]; sl.m] } else { Vec::new() }
+            if capture_spec_steps && sl.m > 1 { vec![vec![None; n_slots]; sl.m] } else { Vec::new() }
         })
         .collect();
     let mut share: Vec<DsaIndexShareCache> =
         (0..b).map(|_| DsaIndexShareCache::with_mtp_sharing(cfg.index_share_for_mtp_iteration)).collect();
 
-    for (i, layer) in g5.layers.iter().enumerate() {
+    let core_len = cfg.loop_cfg.as_ref().map_or(0, super::loop_core::Glm5LoopConfig::core_len);
+    let swa_window = cfg.loop_cfg.as_ref().map_or(0, |lc| lc.loop_swa_window);
+    let mut pass1_kv: Vec<Vec<Option<Array>>> = vec![vec![None; b]; core_len];
+    let mut pass1_topk: Vec<Vec<Option<Array>>> = vec![vec![None; b]; core_len];
+    let mut cycle_entry: Option<Array> = None;
+
+    for step in super::loop_core::exec_schedule(g5.layers.len(), cfg.loop_cfg.as_ref()) {
+        if step.is_cycle_start {
+            cycle_entry = Some(x_streams.try_slice(2, 0, 1)?.try_reshape(&[1, m_tot, c.hidden_size])?);
+        }
+        let slot = step.slot;
+        let layer = &g5.layers[step.phys_layer];
         let (attn_in, attn_post) = match &layer.attn_mhc {
             Some(mhc) => {
                 let (h_pre, h_post, h_res) = mhc.coeffs(&x_streams, mm)?;
@@ -313,27 +405,51 @@ pub(crate) fn forward_batch_tokens_selected(
         let h_in = layer.input_norm.forward(&attn_in)?;
         let attn_out = match &layer.mixer {
             Glm5Mixer::Kda(kda) => {
-                let prev: Vec<Option<LinearState>> = caches.iter().map(|ca| ca.linear_state(i).cloned()).collect();
+                let prev: Vec<Option<LinearState>> = caches.iter().map(|ca| ca.linear_state(slot).cloned()).collect();
                 let kda_b = kda_out(kda, &h_in, &spans, &prev, mm, fast, capture_spec_steps)?;
                 let out = kda_b.out;
                 for (s, (st, spec)) in kda_b.states.into_iter().zip(kda_b.steps).enumerate() {
-                    new_lin[s][i] = Some(st);
+                    new_lin[s][slot] = Some(st);
                     if let Some(spec) = spec {
-                        for (step, sstate) in spec.into_iter().enumerate() {
-                            spec_linear[s][step][i] = Some(sstate);
+                        for (st_i, sstate) in spec.into_iter().enumerate() {
+                            spec_linear[s][st_i][slot] = Some(sstate);
                         }
                     }
                 }
                 out
             }
             Glm5Mixer::Dsa(dsa) => {
-                let pass = DsaPass { model, cfg, dsa, h_in: &h_in, spans: &spans, layer: i, mm, fast };
-                let dsa_b = dsa_out(&pass, caches, &mut share)?;
+                let pass = DsaPass {
+                    model,
+                    cfg,
+                    dsa,
+                    h_in: &h_in,
+                    spans: &spans,
+                    slot,
+                    core_idx: step.core_idx,
+                    is_pass1: step.is_pass1,
+                    is_pass2: step.is_pass2,
+                    swa_window,
+                    mm,
+                    fast,
+                };
+                let p1_in = if step.is_pass2 {
+                    step.core_idx.map(|j| (pass1_kv[j].as_slice(), pass1_topk[j].as_slice()))
+                } else {
+                    None
+                };
+                let dsa_b = dsa_out(&pass, caches, &mut share, p1_in)?;
                 let out = dsa_b.out;
                 for (s, ((m, k), p)) in dsa_b.mla.into_iter().zip(dsa_b.idx_k).zip(dsa_b.idx_pool).enumerate() {
-                    new_mla[s][i] = m;
-                    new_idx_k[s][i] = k;
-                    new_idx_pool[s][i] = p;
+                    new_mla[s][slot] = m;
+                    new_idx_k[s][slot] = k;
+                    new_idx_pool[s][slot] = p;
+                }
+                if step.is_pass1
+                    && let Some(j) = step.core_idx
+                {
+                    pass1_kv[j] = dsa_b.pass1_kv;
+                    pass1_topk[j] = dsa_b.pass1_topk;
                 }
                 out
             }
@@ -359,6 +475,19 @@ pub(crate) fn forward_batch_tokens_selected(
             }
             None => x_streams.try_binary(&ffn_out.try_reshape(&[1, m_tot, 1, c.hidden_size])?, BinaryOp::Add)?,
         };
+
+        if let Some(gate_c) = step.exit_gate_cycle {
+            let lc = cfg.loop_cfg.as_ref().ok_or_else(|| Error::Internal("GlmLoop batch: gate without loop_cfg".into()))?;
+            let x_in = cycle_entry.take().ok_or_else(|| Error::Internal("GlmLoop batch: missing cycle entry snapshot".into()))?;
+            let h_cur = x_streams.try_slice(2, 0, 1)?.try_reshape(&[1, m_tot, c.hidden_size])?;
+            let x_next = super::loop_core::apply_loop_region_gate(
+                &x_in,
+                &h_cur,
+                &g5.loop_gates[gate_c],
+                lc.loop_gate_norm_cast_bf16,
+            )?;
+            x_streams = x_next.try_reshape(&[1, m_tot, 1, c.hidden_size])?;
+        }
     }
 
     let collapsed = if hc > 1 {
@@ -387,7 +516,7 @@ pub(crate) fn forward_batch_tokens_selected(
             std::mem::take(&mut new_idx_k[s]),
             std::mem::take(&mut new_idx_pool[s]),
             spans[s].m,
-        );
+        )?;
         if capture_spec_steps && spans[s].m > 1 {
             ca.spec_steps = Some(KvSpecSteps {
                 base_len: spans[s].off,

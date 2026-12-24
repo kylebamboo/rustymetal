@@ -75,9 +75,14 @@ fn score_and_select_pools(
     b_sel: usize,
     offset: usize,
     causal: bool,
+    score_scale: f32,
 ) -> Result<Array> {
     let dev = q32.device();
-    let raw = q32.try_matmul(k32_t)?; // [B, H_idx, sub_q, n_pool]
+    let mut raw = q32.try_matmul(k32_t)?; // [B, H_idx, sub_q, n_pool]
+    if score_scale != 1.0 {
+        let sc = Array::scalar(score_scale, dev)?;
+        raw = raw.try_binary(&sc, BinaryOp::Mul)?;
+    }
     let zero = Array::from_slice(&[0.0f32], &[1], dev)?;
     let pos = raw.try_compare(&zero, CompareOp::Gt)?;
     let relu = Array::try_where(&pos, &raw, &zero.try_broadcast_to(raw.shape())?)?;
@@ -138,6 +143,35 @@ pub fn dsa_select_topk_kpool(
     always_select_tail: bool,
     offset: usize,
     causal: bool,
+) -> Result<Array> {
+    dsa_select_topk_kpool_scaled(
+        q_idx,
+        k_pool,
+        head_weights,
+        t_kv,
+        kpool,
+        top_k,
+        always_select_tail,
+        offset,
+        causal,
+        1.0,
+    )
+}
+
+/// Like [`dsa_select_topk_kpool`], multiplying raw `Q · K^T` scores by `score_scale` in `F32`
+/// before ReLU when `score_scale != 1.0` (`128^-0.5` on GLM-5.4 `glm_loop`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dsa_select_topk_kpool_scaled(
+    q_idx: &Array,
+    k_pool: Option<&Array>,
+    head_weights: &Array,
+    t_kv: usize,
+    kpool: usize,
+    top_k: usize,
+    always_select_tail: bool,
+    offset: usize,
+    causal: bool,
+    score_scale: f32,
 ) -> Result<Array> {
     let &[b, h_idx, tq, d_idx] = q_idx.shape() else {
         return Err(Error::InvalidArgument(format!(
@@ -215,13 +249,14 @@ pub fn dsa_select_topk_kpool(
                 b_sel,
                 offset + start,
                 causal,
+                score_scale,
             )?);
             start = end;
         }
         let refs: Vec<&Array> = tiles.iter().collect();
         Array::try_concatenate(&refs, 1)?
     } else {
-        score_and_select_pools(&q32, &k32_t, &hw, b, tq, n_pool, kpool, b_sel, offset, causal)?
+        score_and_select_pools(&q32, &k32_t, &hw, b, tq, n_pool, kpool, b_sel, offset, causal, score_scale)?
     };
 
     // Expand pool_idx -> token indices [B, Tq, b_sel * kpool] via a U32 gather table.

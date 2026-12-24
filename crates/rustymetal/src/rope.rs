@@ -58,6 +58,8 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("mistral4", 1.0),
     ("glm_moe_dsa", 1.0),
     ("glm4_moe_lite", 1.0),
+    ("glm_loop", 1.0),
+    ("glm_loop_text", 1.0),
     ("nemotron_h", 1.0),
     ("nemotron_h_moe", 1.0),
     ("nemochonk", 0.0),
