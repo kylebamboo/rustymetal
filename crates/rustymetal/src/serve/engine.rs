@@ -226,6 +226,8 @@ pub struct SharedScheduler {
     embeddings_only: AtomicBool,
     /// Optional model `max_position_embeddings` used to bound `/v1/embeddings` pre-decode (`min(max_pos, ctx_size)`).
     max_pos: std::sync::OnceLock<usize>,
+    /// Pre-decode refusal message when the causal host does not support `hidden_from_embeds`.
+    causal_embed_inputs_err: std::sync::OnceLock<String>,
     /// Default causal pooling mode (`--pooling` or GGUF `{arch}.pooling_type`).
     default_embed_pooling: std::sync::OnceLock<crate::embed::EmbedPooling>,
     /// Resolved KV quantisation label reported by `GET /props` (`"none"`, `"q8"`, `"q4"`, `"tq4"`, `"tq-k8v4"`).
@@ -299,6 +301,7 @@ impl SharedScheduler {
             sampling: std::sync::OnceLock::new(),
             embeddings_only: AtomicBool::new(false),
             max_pos: std::sync::OnceLock::new(),
+            causal_embed_inputs_err: std::sync::OnceLock::new(),
             default_embed_pooling: std::sync::OnceLock::new(),
             kv_quant: std::sync::OnceLock::new(),
             profile: std::sync::OnceLock::new(),
@@ -331,6 +334,18 @@ impl SharedScheduler {
     /// Whether the loaded model reported explicit `max_position_embeddings` metadata.
     pub fn has_max_position_embeddings(&self) -> bool {
         self.max_pos.get().is_some()
+    }
+
+    /// Record any causal `hidden_from_embeds` host-admission refusal (first call wins).
+    pub fn set_causal_embed_inputs_err(&self, err: Option<String>) {
+        if let Some(msg) = err {
+            let _ = self.causal_embed_inputs_err.set(msg);
+        }
+    }
+
+    /// Causal `hidden_from_embeds` host-admission refusal message, if this host is unsupported.
+    pub fn causal_embed_inputs_err(&self) -> Option<&str> {
+        self.causal_embed_inputs_err.get().map(String::as_str)
     }
 
     /// Effective token limit for `/v1/embeddings`: `min(max_position_embeddings, ctx_size)`.

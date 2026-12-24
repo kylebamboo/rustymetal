@@ -270,6 +270,13 @@ where
     parse_embed_inputs_media_with_check(val, tok, max_seq, add_special, vision, None, check_lens)
 }
 
+/// Causal-only pre-decode admission guards applied strictly before media header plan / decode.
+pub(super) struct CausalEmbedGuards<'a> {
+    pub max_seq: usize,
+    pub host_refusal: Option<&'a str>,
+    pub missing_model_max_pos: bool,
+}
+
 /// Parse multimodal `/v1/embeddings` `"input"` supporting text, images, video frames, and WAV audio,
 /// checking request-wide media caps, header-only token budgets, and `check_lens` BEFORE decoding.
 pub fn parse_embed_inputs_media_with_check<F>(
@@ -279,18 +286,19 @@ pub fn parse_embed_inputs_media_with_check<F>(
 where
     F: FnOnce(&[usize]) -> std::result::Result<(), HttpErr>,
 {
-    parse_embed_inputs_media_inner(val, tok, (max_seq, false), add_special, vision, audio, check_lens)
+    let guards = CausalEmbedGuards { max_seq, host_refusal: None, missing_model_max_pos: false };
+    parse_embed_inputs_media_inner(val, tok, guards, add_special, vision, audio, check_lens)
 }
 
 pub(super) fn parse_embed_inputs_causal(
-    val: Option<&Json>, tok: &Tokenizer, max_seq: usize, add_special: bool,
-    vision: Option<&VisionFront>, audio: Option<&AudioFront>, missing_model_max_pos: bool,
+    val: Option<&Json>, tok: &Tokenizer, guards: CausalEmbedGuards<'_>, add_special: bool,
+    vision: Option<&VisionFront>, audio: Option<&AudioFront>,
 ) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr> {
-    parse_embed_inputs_media_inner(val, tok, (max_seq, missing_model_max_pos), add_special, vision, audio, |_| Ok(()))
+    parse_embed_inputs_media_inner(val, tok, guards, add_special, vision, audio, |_| Ok(()))
 }
 
 fn parse_embed_inputs_media_inner<F>(
-    val: Option<&Json>, tok: &Tokenizer, (max_seq, missing_model_max_pos): (usize, bool), add_special: bool,
+    val: Option<&Json>, tok: &Tokenizer, guards: CausalEmbedGuards<'_>, add_special: bool,
     vision: Option<&VisionFront>, audio: Option<&AudioFront>, check_lens: F,
 ) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr>
 where
@@ -348,9 +356,15 @@ where
     if total_audio > MAX_AUDIO_CLIPS_PER_REQUEST {
         return Err(bad(format!("{total_audio} audio clips in one request (at most {MAX_AUDIO_CLIPS_PER_REQUEST})")));
     }
-    if missing_model_max_pos && (standalone_images > 0 || total_video_frames > 0 || total_audio > 0) {
-        return Err(bad("multimodal causal embedding requires positive max_position_embeddings metadata"));
+    if standalone_images > 0 || total_video_frames > 0 || total_audio > 0 {
+        if let Some(msg) = guards.host_refusal {
+            return Err(bad(msg));
+        }
+        if guards.missing_model_max_pos {
+            return Err(bad("multimodal causal embedding requires positive max_position_embeddings metadata"));
+        }
     }
+    let max_seq = guards.max_seq;
     let mut planned = Vec::with_capacity(raw_items.len());
     for item in raw_items {
         match item {

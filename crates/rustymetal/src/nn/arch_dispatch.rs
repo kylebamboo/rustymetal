@@ -474,17 +474,6 @@ impl LlamaModel {
                 "hidden_from_embeds needs at least one token".into(),
             ));
         }
-        let max_pos = self.max_position_embeddings.ok_or_else(|| {
-            Error::InvalidArgument(
-                "multimodal causal embedding requires positive max_position_embeddings metadata"
-                    .into(),
-            )
-        })?;
-        if max_pos == 0 || t > max_pos {
-            return Err(Error::InvalidArgument(format!(
-                "multimodal sequence length {t} exceeds max_position_embeddings {max_pos}"
-            )));
-        }
         if self.qwen4.is_some()
             || self.llama4.is_some()
             || self.inkling2.is_some()
@@ -499,6 +488,17 @@ impl LlamaModel {
             return Err(Error::Unsupported(
                 "hidden_from_embeds is only supported on standard Llama/Qwen decoder stacks in Slice 1".into(),
             ));
+        }
+        let max_pos = self.max_position_embeddings.ok_or_else(|| {
+            Error::InvalidArgument(
+                "multimodal causal embedding requires positive max_position_embeddings metadata"
+                    .into(),
+            )
+        })?;
+        if max_pos == 0 || t > max_pos {
+            return Err(Error::InvalidArgument(format!(
+                "multimodal sequence length {t} exceeds max_position_embeddings {max_pos}"
+            )));
         }
         self.check_active_adapter()?;
         let dt = self.activation_dtype();

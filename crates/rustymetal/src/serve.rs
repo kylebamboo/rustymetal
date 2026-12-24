@@ -354,6 +354,7 @@ pub fn serve_with_listener_spec(
     );
     sched.set_embeddings_only(cfg.embeddings_only);
     sched.set_max_position_embeddings(model.max_position_embeddings);
+    sched.set_causal_embed_inputs_err(embed::causal_embed_inputs_refusal(model));
     sched.set_default_embed_pooling(resolve_causal_default_pooling(cfg.default_pooling, model.pooling_type)?);
     sched.set_kv_quant(kv_cfg.quant);
     sched.set_profile(cfg.profile);
