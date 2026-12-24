@@ -220,6 +220,7 @@ const CASES: &[Case] = &[
 
 #[test]
 fn gpu_equals_cpu_equals_oracle_random() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (n, cs) in CASES.iter().enumerate() {
         for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
             let x = random(cs, 500 + n as u64, 2.0);
@@ -230,6 +231,7 @@ fn gpu_equals_cpu_equals_oracle_random() {
 
 #[test]
 fn fully_masked_rows_and_empty_keys_are_nan() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for cs in [c(1, 2, 1, 10, 3, 32, causal(0, 2)), c(1, 2, 2, 1, 0, 32, NONE), c(1, 2, 2, 6, 0, 32, NONE)] {
         let y = check(&cs, &random(&cs, 1, 1.0), Dtype::F32, 0.5);
         for (row, o) in y.chunks(cs.d).enumerate() {
@@ -242,6 +244,7 @@ fn fully_masked_rows_and_empty_keys_are_nan() {
 
 #[test]
 fn adversarial_inputs() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [c(1, 8, 2, 1, 300, 64, causal(299, 0)), c(1, 4, 2, 21, 150, 32, causal(129, 0)), c(1, 4, 4, 2, 97, 32, NONE)];
     for (n, cs) in cases.iter().enumerate() {
         for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
@@ -284,6 +287,7 @@ fn adversarial_inputs() {
 /// K/V as head-strided views of a larger cache buffer (the KV-cache read path).
 #[test]
 fn cache_views_equal_contiguous() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cs = c(1, 8, 2, 1, 200, 64, causal(199, 0));
     let x = random(&cs, 4, 1.0);
     let cap = 256;
@@ -303,6 +307,7 @@ fn cache_views_equal_contiguous() {
 /// bit: only visible keys enter a row's result.
 #[test]
 fn decode_rows_equal_prefill_rows() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let full = c(1, 4, 2, 300, 300, 32, causal(0, 0));
     let x = random(&full, 8, 2.0);
     for dt in [Dtype::F32, Dtype::F16] {
@@ -328,6 +333,7 @@ fn decode_rows_equal_prefill_rows() {
 /// Every oracle mutant disagrees with the GPU on these inputs.
 #[test]
 fn mutants_are_detected() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [c(1, 8, 2, 1, 700, 64, causal(699, 0)), c(1, 4, 2, 24, 400, 32, causal(376, 0))];
     let mutants = [
         Mutant::ReverseBlocks,
@@ -366,6 +372,7 @@ fn mutants_are_detected() {
 /// Flash vs default attention: close, not required equal. Prints the max relative difference.
 #[test]
 fn flash_is_close_to_default_attention() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (cs, dt, tol) in [
         (c(1, 32, 8, 1, 2048, 128, causal(2047, 0)), Dtype::F32, 1e-5),
         (c(1, 32, 8, 1, 2048, 128, causal(2047, 0)), Dtype::BF16, 2e-2),
@@ -386,6 +393,7 @@ fn flash_is_close_to_default_attention() {
 
 #[test]
 fn flash_attention_refuses_autodiff_and_bad_shapes() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cs = c(1, 2, 1, 3, 5, 8, causal(2, 0));
     let x = random(&cs, 3, 1.0);
     let (q, k, v) = arrays(&cs, &x, Dtype::F32, Device::Cpu);
@@ -436,6 +444,7 @@ fn tiny_model(dev: Device, attn: rustymetal::AttnImpl) -> rustymetal::nn::LlamaM
 /// prefill, and its logits are close to (not equal to) the default mode's.
 #[test]
 fn model_in_flash_mode() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::AttnImpl;
     let toks: Vec<u32> = (0..140).map(|i| (i * 13 + 5) % 80).collect();
     let mut full = vec![];
@@ -470,6 +479,7 @@ fn model_in_flash_mode() {
 /// even on a model set to flash, so LoRA training works on such a model.
 #[test]
 fn training_path_ignores_flash_mode() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::lora::{self, LoraAdapter, LoraConfig, LoraTrainer};
     let mut m = tiny_model(Device::Gpu, rustymetal::AttnImpl::Exact);
     let toks: Vec<u32> = (0..12).map(|i| (i * 7 % 50) as u32).collect();
@@ -487,6 +497,7 @@ fn training_path_ignores_flash_mode() {
 /// array already keeps Tk below the bound.
 #[test]
 fn key_counts_past_the_index_bound_are_refused() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for dev in [Device::Gpu, Device::Cpu] {
         let q = Array::from_slice(&[0.0f32], &[1, 1, 1, 1], dev).unwrap();
         let kv = |tk: usize| Array::from_slice(&[0.0f32], &[1, 1, 1, 1], dev).unwrap().try_broadcast_to(&[1, 1, tk, 1]).unwrap();
@@ -504,6 +515,7 @@ fn key_counts_past_the_index_bound_are_refused() {
 /// the last threadgroup's end, and NaN / inf / -inf inputs. GPU == CPU == oracle.
 #[test]
 fn long_rows_tiled_prefill() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         c(1, 8, 2, 70, 1100, 128, causal(1030, 0)),  // G 4: 280 rows per group, chunks wrap heads
         c(1, 4, 1, 45, 700, 256, causal(655, 300)),  // D 256 (16-row tiles), window over segments
@@ -545,6 +557,7 @@ fn long_rows_tiled_prefill() {
 /// of a long tiled prefill, at positions on and around block, segment and row-tile edges.
 #[test]
 fn decode_rows_equal_long_prefill_rows() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (h, hkv, n, d) = (8usize, 2usize, 700usize, 128usize);
     let full = c(1, h, hkv, n, n, d, causal(0, 0));
     let x = random(&full, 31, 2.0);
@@ -571,6 +584,7 @@ fn decode_rows_equal_long_prefill_rows() {
 /// group just below, at and above a tile, and Tk at and around chunk edges.
 #[test]
 fn tile_and_vector_boundaries() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (n, &d) in [4usize, 8, 12, 20, 36].iter().enumerate() {
         for (tq, g) in [(5usize, 3usize), (8, 2), (17, 1), (11, 3), (33, 1)] {
             for tk in [tq, 63 + tq, 64 + tq, 129 + tq] {
@@ -590,6 +604,7 @@ fn tile_and_vector_boundaries() {
 /// store under f32 queries; NaN / inf inputs; decode rows == prefill rows. GPU == CPU == oracle.
 #[test]
 fn wide_head_dims_decode() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     wide_cases(&[
         c(1, 8, 1, 1, 450, 512, causal(449, 0)),   // decode, G 8 (R 8), 4 segments + combine
         c(1, 4, 2, 4, 300, 512, causal(296, 0)),   // decode, G 2 x Tq 4, 3 segments
@@ -601,6 +616,7 @@ fn wide_head_dims_decode() {
 
 #[test]
 fn wide_head_dims_prefill() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     wide_cases(&[
         c(1, 8, 2, 21, 300, 512, causal(279, 0)),  // prefill, 8-row tiles wrap query heads
         c(1, 4, 2, 37, 400, 512, causal(363, 150)), // prefill, window starting inside a block
@@ -649,6 +665,7 @@ fn wide_cases(cases: &[Case]) {
 /// Decode rows (Tq 1) == the matching rows of a long prefill at D 512.
 #[test]
 fn wide_head_dims_decode_rows_equal_prefill_rows() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (h, hkv, len, d) = (4usize, 1usize, 300usize, 512usize);
     let full = c(1, h, hkv, len, len, d, causal(0, 0));
     let x = random(&full, 2300, 2.0);
@@ -669,6 +686,7 @@ fn wide_head_dims_decode_rows_equal_prefill_rows() {
 /// Every oracle mutant disagrees with the GPU at D 512, decode and prefill.
 #[test]
 fn wide_head_dims_mutants_are_detected() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [c(1, 4, 1, 1, 450, 512, causal(449, 0)), c(1, 4, 2, 24, 400, 512, causal(376, 0))];
     let mutants = [Mutant::ReverseBlocks, Mutant::UnfusedRescale, Mutant::RescaleAfterChain, Mutant::Block(16), Mutant::Block(64), Mutant::Segment(256), Mutant::NoDivision];
     let mut caught = [false; 7];
@@ -696,6 +714,7 @@ fn wide_head_dims_mutants_are_detected() {
 /// {64, 128, 256, 512}) run T2 flash on the GPU: GPU == CPU (`flash::run_cpu`) == the oracle.
 #[test]
 fn wide_fast_flash_fallback_is_flash() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (n, cs) in [
         c(1, 4, 2, 20, 300, 300, causal(280, 0)), // D 300: prefill
         c(1, 8, 2, 1, 400, 384, causal(399, 64)), // D 384: decode, window

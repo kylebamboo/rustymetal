@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Consolidated SSD/MoE offload integration suite with shared TELEMETRY_LOCK.
+//! Consolidated SSD/MoE offload integration suite.
 
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;

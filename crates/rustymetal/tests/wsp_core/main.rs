@@ -19,6 +19,8 @@ pub mod tiny_qwen4;
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
 
+pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 mod cov_build;
 mod fix_packet_regressions;
 mod path1_addendum;

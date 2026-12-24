@@ -23,11 +23,7 @@ use rustymetal::wsp::{ColumnTarget, EditOp, ExpertTarget, TargetKey, WeightEditS
 use rustymetal::{Array, Device, Dtype, Error, safetensors};
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
 use tmp_path::TmpPath;
-
-/// Process-local lock so `set_map_weight_files` cannot race across sibling tests in this binary.
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct MapGuard(bool);
 impl Drop for MapGuard {
@@ -79,7 +75,7 @@ fn write_two_shard_fixture(dir: &Path) {
 
 #[test]
 fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollback() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-replay-golden", "work");
 
     // 1. Verify `rmx-safety` S4: a Gemma 4 checkpoint whose `router.per_expert_scale` is stored on
@@ -556,7 +552,7 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
 #[test]
 fn gemma4_scalar_export_narrows_bf16_and_f16_gpu_cpu_no_mmap_0_ulp() {
     use rustymetal::finetune::PatchOpts;
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let work = TmpPath::dir("wsp-bf16-f16-scalar-export", "work");
     let scale_l0 = format!("{}layers.0.router.per_expert_scale", g4st::PREFIX);
@@ -681,7 +677,7 @@ fn gemma4_scalar_export_narrows_bf16_and_f16_gpu_cpu_no_mmap_0_ulp() {
 #[test]
 fn gemma4_scalar_export_f32_passthrough_and_unsupported_dtype_fails_closed() {
     use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let work = TmpPath::dir("wsp-f32-f64-scalar-export", "work");
     let scale_l0 = format!("{}layers.0.router.per_expert_scale", g4st::PREFIX);

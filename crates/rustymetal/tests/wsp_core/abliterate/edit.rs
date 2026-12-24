@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn phase2_weight_projection_t2_orthogonality_and_norm_preservation() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let w_vals = rand_f32(D * F, 1101, 1.5);
     let mut w_with_zero_col = w_vals.clone();
     for r in 0..D {
@@ -55,6 +56,7 @@ fn phase2_weight_projection_t2_orthogonality_and_norm_preservation() {
 
 #[test]
 fn phase2_excise_model_export_and_rank1_lora_equivalence() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]];
     let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27]];
     let cfg = DirectionConfig { method: DirectionMethod::DiffInMeans, biproject: true, ..Default::default() };
@@ -129,6 +131,7 @@ fn phase2_excise_model_export_and_rank1_lora_equivalence() {
 
 #[test]
 fn phase2_quantized_model_refuses_excise_but_supports_rank1_lora() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Build a tiny MLX 4-bit quantized model (group=32, bits=4)
     let build_mlx4 = |dev: Device| -> LlamaModel {
         let mut r = Rng::new(7777);
@@ -197,6 +200,7 @@ fn phase2_quantized_model_refuses_excise_but_supports_rank1_lora() {
 
 #[test]
 fn phase2_gguf_q8_and_moe_shared_expert_rank1_lora_and_empty_excise_guard() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let q8_0_blocks = |r: &mut Rng, rows: usize, cols: usize| -> Vec<u8> {
         let mut out = Vec::new();
         for _ in 0..rows * cols / 32 {
@@ -322,6 +326,7 @@ fn phase2_gguf_q8_and_moe_shared_expert_rank1_lora_and_empty_excise_guard() {
 
 #[test]
 fn phase3_moe_expert_granular_scoring_routing_and_surgery() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let e_count = 4usize;
     let inter = 16usize;
     let d_vals = unit_dir_f32(D, 3101);
@@ -421,6 +426,7 @@ fn phase3_moe_expert_granular_scoring_routing_and_surgery() {
 
 #[test]
 fn phase4_pca_svd_and_whitened_svd_probe_roundtrip_and_t2() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![9, 10, 11, 12]];
     let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27], vec![28, 29, 30, 31]];
     let mut mg = build_dense(Device::Gpu, Dtype::BF16);
@@ -453,6 +459,7 @@ fn phase4_pca_svd_and_whitened_svd_probe_roundtrip_and_t2() {
 
 #[test]
 fn phase5a_trimmed_multibiproject_and_rank_k_subspace_steer_excise_lora() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let harmful = vec![
         vec![1, 2, 3, 4],
         vec![5, 6, 7, 8],
@@ -552,6 +559,7 @@ fn phase5a_trimmed_multibiproject_and_rank_k_subspace_steer_excise_lora() {
 
 #[test]
 fn phase5b_verification_harness_metrics_ppl_injection_and_json() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::abliterate::{
         InjectionCase, VerifyConfig, compare_snapshots, eval_chunked_ppl, evaluate_snapshot,
         has_repetition_loop, matches_refusal_phrase, refusal_token_log_mass,
@@ -618,6 +626,7 @@ fn phase5b_verification_harness_metrics_ppl_injection_and_json() {
 
 #[test]
 fn phase5c_auto_select_window_and_leakage_guard() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::abliterate::{AutoSelectConfig, auto_select, check_prompt_disjointness};
 
     // Split-leakage guard rejects verbatim overlap, passes disjoint sets

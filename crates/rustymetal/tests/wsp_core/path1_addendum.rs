@@ -21,6 +21,7 @@ use std::process::Command;
 
 #[test]
 fn span_only_specificity_exact_t0_and_refusals() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(SPECIFICITY_EPS, 1.0_f64 / 1_048_576.0_f64);
     assert_eq!(default_unlearn_layer_range(40), (16, 30));
 
@@ -55,6 +56,7 @@ fn span_only_specificity_exact_t0_and_refusals() {
 
 #[test]
 fn probe_depth_last_layer_0ulp_vs_exact_forward_and_igd() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-probe-depth", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 4, 16, 24, 0x1010_2020_3030_4040);
@@ -199,6 +201,7 @@ fn probe_depth_last_layer_0ulp_vs_exact_forward_and_igd() {
 
 #[test]
 fn implant_gate_weighted_delta_and_routed_experts_freeze() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let delta = vec![1.0_f64, -2.0, 4.0];
     let splits = distribute_implant_delta_t0(&delta, &[3, 1], &[0.25_f32, 0.75_f32], 5, 2, 9).unwrap();
     assert_eq!(splits.len(), 2);
@@ -290,6 +293,7 @@ fn sha256_file(path: &std::path::Path) -> String {
 
 #[test]
 fn ple_copy_on_read_overlay_2q_invalidate_rollback_and_refusals() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-ple-overlay", "work");
     let cfg = PleConfig {
         layer: 0,
@@ -410,6 +414,7 @@ fn ple_copy_on_read_overlay_2q_invalidate_rollback_and_refusals() {
 
 #[test]
 fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-cli-s2", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 2, 16, 24, 0xfeed_face_cafe_babe);

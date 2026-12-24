@@ -129,6 +129,7 @@ fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
 
 #[test]
 fn cli_and_models_config_tq4_flags_and_refusals() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Shared offload::cli boolean parser + validator
     let mut kv = KvCacheConfig::default();
     let mut explicit = false;
@@ -227,6 +228,7 @@ fn cli_and_models_config_tq4_flags_and_refusals() {
 
 #[test]
 fn mla_auto_bypass_notice_store_dt_and_mtp_guards() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = ds2_fixture::build_synthetic_deepseek2_mtp_gguf("deepseek2", 1, true, false, V).unwrap();
     let mla = ds2_fixture::load("tq4_s3_mla", &bytes, Device::Cpu, GgufLoadOptions::default()).unwrap();
     assert_eq!(mla.activation_dtype(), Dtype::F32);
@@ -285,6 +287,7 @@ fn mla_auto_bypass_notice_store_dt_and_mtp_guards() {
 
 #[test]
 fn draft_constructor_guards_and_serve_props_wiring() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let target = build_gqa_model_64(Device::Cpu, 101, 3);
     let draft = build_gqa_model_64(Device::Cpu, 202, 2);
     let tok = build_tiny_tokenizer();

@@ -419,6 +419,7 @@ fn expert_path_gradient_equals_hand_built_graph() {
 /// Review fixes: HF's `norm_topk_prob` defaults per model type, and the experts limit at load.
 #[test]
 fn moe_config_defaults_and_limits() {
+    let _g = serial();
     use rustymetal::moe::MoeConfig;
     let cfg = |extra: &str| rustymetal::json::parse(&format!(r#"{{"num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 64{extra}}}"#)).unwrap();
     let norm = |extra: &str| MoeConfig::from_json(&cfg(extra)).unwrap().unwrap().norm_topk_prob;

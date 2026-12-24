@@ -67,6 +67,7 @@ fn f32_squares_for_exact_db(target_db: f64) -> [f32; 4] {
 
 #[test]
 fn verify_quant_p05_nan_bypass_exact_ranks_infinities_and_10db_boundary() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Unit: zero-delta column (-Inf SNR) plus two exact edits (~300 dB) must yield p05 == -Inf
     //    and outlier_flagged == true (never Inf - Inf = NaN -> outlier_flagged == false).
     let zero_col =
@@ -293,6 +294,7 @@ fn bf16_le_bytes(vals: &[f32]) -> Vec<u8> {
 
 #[test]
 fn verify_quant_split_gguf_scalar_and_block_reads_ignore_shard0_decoys() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-vq-split-gguf", "work");
     let (d_ff, d_model) = (32usize, 8usize);
 
@@ -464,6 +466,7 @@ fn verify_quant_split_gguf_scalar_and_block_reads_ignore_shard0_decoys() {
 
 #[test]
 fn verify_quant_imatrix_raw_f32_nonfinite_counts_and_rounding_on_disk() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-vq-imatrix-counts", "work");
     let (d_ff, d_model) = (32usize, 8usize);
     let mut w_base = vec![0.0_f32; d_model * d_ff];
@@ -606,6 +609,7 @@ fn verify_quant_imatrix_raw_f32_nonfinite_counts_and_rounding_on_disk() {
 
 #[test]
 fn verify_quant_act_snr_rejects_nonfinite_positive_weight_and_pooled_powers() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Unit: `power_ratio_to_db_t0` must not collapse NaN err_sq to the 1e-30 floor.
     assert!(power_ratio_to_db_t0(100.0, f64::NAN).is_nan());
 

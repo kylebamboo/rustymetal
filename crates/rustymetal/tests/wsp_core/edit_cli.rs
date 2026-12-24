@@ -74,6 +74,7 @@ fn write_nonloop_dense_bf16(dir: &Path) {
 
 #[test]
 fn seed_protected_ffn_direction_hidden_size_guard_and_lifo_snapshot_rollback() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-seed-lifo", "work");
     let model_dir = work.join("dense");
     write_nonloop_dense_bf16(&model_dir);
@@ -174,6 +175,7 @@ fn seed_protected_ffn_direction_hidden_size_guard_and_lifo_snapshot_rollback() {
 
 #[test]
 fn wsp_edit_cli_missing_flags_and_jsonl_refusals_verbatim() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-edit-refusals", "work");
     let fake_model = work.join("m");
     let fm = fake_model.to_str().unwrap();
@@ -302,6 +304,7 @@ fn wsp_edit_cli_missing_flags_and_jsonl_refusals_verbatim() {
 
 #[test]
 fn wsp_edit_contrastive_and_protect_spans_end_to_end_replay_0_ulp() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-edit-e2e", "work");
 
     // 1. Non-loop Dense BF16 checkpoint: run WITH and WITHOUT `--protect-spans`, verify orthogonalization
@@ -489,6 +492,7 @@ fn wsp_edit_contrastive_and_protect_spans_end_to_end_replay_0_ulp() {
 
 #[test]
 fn wsp_edit_refuses_domain_buckets_on_non_inkling2() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-edit-non-ink2-buckets", "work");
     let dense_dir = work.join("dense_model");
     write_nonloop_dense_bf16(&dense_dir);

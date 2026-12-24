@@ -11,7 +11,7 @@
 //!   (`rows = 4097`, `top_k = 17`, `d = 4128`, CPU, `force_no_fast_fusion`), and
 //!   `FAST_NORM_PAIR_MAX_ROWS = 16` isolation for non-Gemma4 norm pairs.
 
-use crate::{TELEMETRY_LOCK, stat_count, synth_vals, ulp_distance};
+use crate::{NoFastFusionGuard, TELEMETRY_LOCK, stat_count, synth_vals, ulp_distance};
 use rustymetal::{Array, BinaryOp, Device, Dtype};
 
 #[test]
@@ -246,9 +246,10 @@ fn fast_gemma4_combine_post_ffn_norms_parity_tg64_pp512_nan_and_fallbacks() {
     check_unfused(1, 17, 64, Device::Gpu);
     check_unfused(1, 4, 4128, Device::Gpu);
     check_unfused(1, 4, 64, Device::Cpu);
-    rustymetal::force_no_fast_fusion(true);
-    check_unfused(1, 4, 64, Device::Gpu);
-    rustymetal::force_no_fast_fusion(false);
+    {
+        let _nf = NoFastFusionGuard::enable();
+        check_unfused(1, 4, 64, Device::Gpu);
+    }
 
     // `FAST_NORM_PAIR_MAX_ROWS = 16` remains strictly isolated for non-Gemma4 norm pairs:
     // `rows = 17` still unfuses `FastNormAddNorm` and `FastAddRmsNorm` while Gemma 4 norms fuse up to 4096.

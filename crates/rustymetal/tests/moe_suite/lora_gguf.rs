@@ -59,6 +59,7 @@ fn gguf_tensors(ad: &LoraAdapter, mods: &[(Module, &str)]) -> Vec<(String, Vec<u
 
 #[test]
 fn gguf_shared_expert_lora_matches_peft_and_round_trips() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let spec = Spec { dtype: Dtype::F32, ..Spec::qwen2(false) };
     let dir = write(&synth(spec, 51), "gguf-shexp-lora");
     let mut m = LlamaModel::load(&dir, Device::Gpu).unwrap();

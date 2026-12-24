@@ -19,6 +19,7 @@ fn tile_bits(g: &PackedTileCholesky) -> Vec<u64> {
 
 #[test]
 fn dense_gram_strip_height_0ulp_invariance_and_fallback_strings() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-cov-strip", "work");
     let model_dir = work.join("dense");
     // Ragged d_ff = 131 spans 3 tiles (64 + 64 + 3) to exercise ragged-tail padding.
@@ -76,6 +77,7 @@ fn dense_gram_strip_height_0ulp_invariance_and_fallback_strings() {
 
 #[test]
 fn moe_gram_t0_determinism_sigmoid_pre_input_and_zero_fire() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 3 experts (expert 2 never fires -> stays exact +0.0 and factors with absolute lambda2).
     let (b_tok, top_k, d_ff_exp) = (4usize, 2usize, 6usize);
     let idx: Vec<u32> = vec![0, 1, 1, 0, 0, 1, 1, 0];
@@ -173,6 +175,7 @@ fn moe_gram_t0_determinism_sigmoid_pre_input_and_zero_fire() {
 
 #[test]
 fn cov_binary_roundtrip_corruption_key_mismatch_and_nonfinite_abort() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-cov-io", "work");
     let model_dir = work.join("moe");
     write_moe_bf16(&model_dir, 2, 16, 12, 4, 2, 0xaaaa_bbbb_cccc_dddd);

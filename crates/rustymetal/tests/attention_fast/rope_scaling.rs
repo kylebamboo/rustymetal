@@ -118,6 +118,7 @@ fn bits(c: &Array, s: &Array) -> Vec<u32> {
 
 #[test]
 fn scaled_tables_gpu_cpu_and_oracle_agree() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (name, sc) in schemes() {
         for (dims, base) in [(128usize, 10_000.0), (96, 10_000.0), (80, 1e6), (64, 500_000.0), (32, 1e6), (6, 10_000.0)] {
             for (offset, t, seq_len) in [(0u32, 33usize, 33u64), (4090, 12, 4102), (131_072, 5, 131_077), (1_000_000, 3, 1_000_003)] {
@@ -163,6 +164,7 @@ fn scaled_tables_gpu_cpu_and_oracle_agree() {
 /// range (|angle| <= 1.6e6, so positions < 1.6M with inv_0 = 1).
 #[test]
 fn scaled_rotation_streams_agree_at_high_positions() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = reference::rng::Rng::new(71);
     let (h, t, d) = (2usize, 4usize, 64usize);
     let x: Vec<f32> = (0..h * t * d).map(|_| r.uniform(-3.0, 3.0)).collect();
@@ -196,6 +198,7 @@ fn rope_base(t: &Json) -> f64 {
 /// f64 ulps; HF's shipped f32 inverse frequencies and tables to f32 rounding.
 #[test]
 fn agrees_with_hugging_face() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let doc = json::parse(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rope_hf.json")).unwrap()).unwrap();
     let nums = |v: &Json| -> Vec<f64> { v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
     let rel = |a: f64, b: f64| (a - b).abs() / b.abs();
@@ -240,6 +243,7 @@ fn agrees_with_hugging_face() {
 
 #[test]
 fn config_resolution() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let s = |t: &str| rope::scaling_from_config(&cfg(t));
     assert_eq!(s(r#"{"rope_theta":1e6}"#).unwrap(), Scaling::None);
     assert_eq!(s(r#"{"rope_scaling":null,"rope_parameters":null}"#).unwrap(), Scaling::None);
@@ -319,6 +323,7 @@ fn config_resolution() {
 
 #[test]
 fn rotary_dims_are_validated() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(rope::rotary_dim(256, 0.25).unwrap(), 64);
     assert_eq!(rope::rotary_dim(128, 1.0).unwrap(), 128);
     assert_eq!(rope::rotary_dim(128, 0.015625).unwrap(), 2);

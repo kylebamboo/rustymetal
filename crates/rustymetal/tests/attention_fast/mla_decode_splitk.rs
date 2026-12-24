@@ -49,6 +49,7 @@ fn run(c: &Case, seed: u64) -> Result<()> {
 
 #[test]
 fn fast_mla_decode_matches_exact_across_key_counts() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (i, &tk) in [1usize, 63, 64, 2048, 8192, 32768].iter().enumerate() {
         // GLM-4.7-Flash and Mistral Small 4 head / latent widths (f32 q, f16 latent)
         for &(h, dk, dv) in &[(20usize, 576usize, 512usize), (32, 320, 256)] {
@@ -60,6 +61,7 @@ fn fast_mla_decode_matches_exact_across_key_counts() -> Result<()> {
 
 #[test]
 fn fast_mla_decode_matches_exact_across_shapes_and_dtypes() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         // an odd head count, batch 2
         Case { b: 2, h: 6, tk: 300, dk: 576, dv: 512, offset: 299, causal: true, q_dt: Dtype::F32, kv_dt: Dtype::F32, tol: 1e-4, amp: 0.35, kv_amp: KV },
@@ -104,6 +106,7 @@ fn respawn(name: &str) -> Result<()> {
 
 #[test]
 fn fast_mla_decode_matrix_kernel_matches_exact_across_shapes() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use Dtype::{BF16, F16, F32};
     // The kernel is only chosen from 4096 visible keys on: rerun this test with the threshold at 1 so the short
     // shapes below run it too (the threshold is read once per process).
@@ -151,6 +154,7 @@ fn fast_mla_decode_matrix_kernel_matches_exact_across_shapes() -> Result<()> {
 /// scores stay moderate and the softmax does not collapse onto one key.
 #[test]
 fn fast_mla_decode_matrix_kernel_handles_large_and_tiny_latents() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use Dtype::{BF16, F16, F32};
     if std::env::var_os("RUSTYMETAL_MLA_MM_MIN_KEYS").is_none() {
         return respawn("fast_mla_decode_matrix_kernel_handles_large_and_tiny_latents");
@@ -174,6 +178,7 @@ fn fast_mla_decode_matrix_kernel_handles_large_and_tiny_latents() -> Result<()> 
 
 #[test]
 fn fast_mla_decode_splitk_propagates_nan_and_preserves_causal_control() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const CANONICAL_F32_QNAN: u32 = 0x7fc0_0000;
     let (b, h, tk, dv) = (1usize, 1usize, 128usize, 64usize);
 

@@ -80,6 +80,7 @@ fn write_tiny_qwen3_with_tokenizer(dir: &Path) {
 
 #[test]
 fn wsp_cli_pre_load_refusals_and_help() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-cli-refusals", "work");
     let prompts = work.join("prompts.txt");
     let empty_prompts = work.join("empty.txt");
@@ -169,6 +170,7 @@ fn wsp_cli_pre_load_refusals_and_help() {
 
 #[test]
 fn wsp_cli_auto_deloop_and_verify_quant_end_to_end() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-cli-e2e", "work");
     let model_dir = work.join("model");
     let out_dir = work.join("out");
@@ -381,6 +383,7 @@ fn wsp_cli_auto_deloop_and_verify_quant_end_to_end() {
 /// verify_column_edit_snr_t0, summarize_column_audits_t0}` and `rustymetal::gguf_quantize::encode`.
 #[test]
 fn test_6_edit_delta_snr_and_gguf_3d_row_block_strides() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (d_ff, d_model, n_experts) = (64usize, 16usize, 2usize);
     let mut w_base = vec![0.0_f32; n_experts * d_model * d_ff];
 
@@ -462,6 +465,7 @@ fn test_6_edit_delta_snr_and_gguf_3d_row_block_strides() {
 
 #[test]
 fn verify_quant_checked_strides_and_malformed_safetensors_offsets() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(matches!(
         gguf_row_strides(GgufFormat::Q8_0, 32, usize::MAX),
         Err(Error::Format(_))
