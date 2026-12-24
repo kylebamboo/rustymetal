@@ -1,0 +1,98 @@
+//! Spine target resolution helpers for `DeepSeek2` (MLA) and `GLM-5` / `KimiLinear` (KDA + DSA).
+//!
+//! Strictly exposes ONLY safe spine readout projections (`o_proj`, `kda.o_proj`, `mlp.down_proj`,
+//! `shared_expert(s).down_proj`); MLA/DSA bottlenecks (`q_a`, `kv_a`, `w_uk`, `w_uv`, `indexer.*`),
+//! KDA decay/conv gates (`a_log`, `dt_bias`, `conv_weight`, `beta_proj`), and `mHC` Sinkhorn
+//! weights (`proj`, `b_pre`, `b_post`, `b_res`) are unreachable by construction.
+
+use super::{ColumnTarget, PullbackKind, TargetKey};
+use crate::glm5::model::Glm5Mixer;
+use crate::nn::{FeedForward, Linear, LlamaModel};
+use crate::{Error, Result};
+
+fn resolve_ffn_column(
+    ffn: &FeedForward,
+    layer: usize,
+    target: ColumnTarget,
+) -> Result<(&Linear, TargetKey, PullbackKind)> {
+    match target {
+        ColumnTarget::DenseMlp => {
+            let FeedForward::Dense(mlp) = ffn else {
+                return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Dense")));
+            };
+            Ok((&mlp.down, TargetKey::DenseMlp(layer), PullbackKind::DenseMlp))
+        }
+        ColumnTarget::SharedExpert => {
+            let FeedForward::Moe(moe) = ffn else {
+                return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Moe")));
+            };
+            let sh = moe.shared.as_ref().ok_or_else(|| {
+                Error::InvalidArgument(format!("layer {layer} MoE has no shared_expert"))
+            })?;
+            Ok((&sh.mlp.down, TargetKey::SharedExpert(layer), PullbackKind::SharedExpert))
+        }
+        _ => Err(Error::Internal("resolve_ffn_column called on non-FFN target".into())),
+    }
+}
+
+pub(super) fn resolve_specialized_column_target(
+    model: &LlamaModel,
+    layer: usize,
+    target: ColumnTarget,
+) -> Option<Result<(&Linear, TargetKey, PullbackKind)>> {
+    if let Some(ds) = &model.deepseek2 {
+        let res = (|| {
+            let blk = ds.layers.get(layer).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "layer {layer} out of range for model with {} layers",
+                    ds.layers.len()
+                ))
+            })?;
+            match target {
+                ColumnTarget::AttnOut => {
+                    Ok((&blk.o_proj, TargetKey::AttnOut(layer), PullbackKind::AttnOut))
+                }
+                ColumnTarget::LinearAttnOut => Err(Error::Unsupported(format!(
+                    "layer {layer} is DeepSeek2 MLA (no linear_attn.out_proj)"
+                ))),
+                ColumnTarget::DenseMlp | ColumnTarget::SharedExpert => {
+                    resolve_ffn_column(&blk.mlp, layer, target)
+                }
+            }
+        })();
+        return Some(res);
+    }
+    if let Some(g5) = &model.glm5 {
+        let res = (|| {
+            let blk = g5.layers.get(layer).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "layer {layer} out of range for model with {} layers",
+                    g5.layers.len()
+                ))
+            })?;
+            match target {
+                ColumnTarget::AttnOut => {
+                    let Glm5Mixer::Dsa(dsa) = &blk.mixer else {
+                        return Err(Error::Unsupported(format!(
+                            "layer {layer} is Glm5Mixer::Kda (no AttnOut o_proj)"
+                        )));
+                    };
+                    Ok((&dsa.o_proj, TargetKey::AttnOut(layer), PullbackKind::AttnOut))
+                }
+                ColumnTarget::LinearAttnOut => {
+                    let Glm5Mixer::Kda(kda) = &blk.mixer else {
+                        return Err(Error::Unsupported(format!(
+                            "layer {layer} is Glm5Mixer::Dsa (no linear_attn.out_proj)"
+                        )));
+                    };
+                    Ok((&kda.o_proj, TargetKey::LinearAttnOut(layer), PullbackKind::AttnOut))
+                }
+                ColumnTarget::DenseMlp | ColumnTarget::SharedExpert => {
+                    resolve_ffn_column(&blk.mlp, layer, target)
+                }
+            }
+        })();
+        return Some(res);
+    }
+    None
+}

@@ -14,7 +14,7 @@ use super::ops::{
     ColumnTarget, ExpertTarget, effective_dir_f64, norm_f64, resolve_column_target,
     resolve_expert_target,
 };
-use crate::nn::{LlamaModel, Mixer};
+use crate::nn::LlamaModel;
 use crate::steer::{MlpActivationKind, MlpActivationTap};
 use crate::{Dtype, Error, Result};
 use reference::ops::sqrt_f64;
@@ -247,35 +247,7 @@ pub fn locate_attention_heads(
     top_k: usize,
 ) -> Result<Vec<HeadScore>> {
     check_wsp_supported(model)?;
-    if let Some(ink) = &model.inkling2 {
-        if layer >= ink.layers.len() {
-            return Err(Error::InvalidArgument(format!(
-                "layer {layer} out of range for model with {} layers",
-                ink.layers.len()
-            )));
-        }
-    } else {
-        let blk = model.layers.get(layer).ok_or_else(|| {
-            Error::InvalidArgument(format!(
-                "layer {layer} out of range for model with {} layers",
-                model.layers.len()
-            ))
-        })?;
-        if !matches!(blk.mixer, Mixer::Attention(_)) {
-            return Err(Error::Unsupported(format!(
-                "locate_attention_heads: layer {layer} is Mixer::Linear (no attention heads)"
-            )));
-        }
-    }
-    let num_heads = model.config.num_heads;
-    let hd = match &model.gemma4 {
-        Some(g4) => g4
-            .layers
-            .get(layer)
-            .ok_or_else(|| Error::InvalidArgument(format!("Gemma 4 layer {layer} out of range")))?
-            .head_dim,
-        None => model.config.head_dim,
-    };
+    let (num_heads, hd) = super::detach::wsp_attn_head_geometry(model, layer)?;
     if neg_head_mass.len() != num_heads || pos_head_mass.len() != num_heads {
         return Err(Error::InvalidArgument(format!(
             "locate_attention_heads: head mass lens ({}, {}) != num_heads {num_heads}",

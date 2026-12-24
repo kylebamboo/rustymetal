@@ -70,19 +70,17 @@ pub enum MlpActivationKind {
 }
 
 pub(crate) fn check_probe_supported(model: &LlamaModel) -> Result<()> {
+    if model.glm5.as_ref().is_some_and(|g5| g5.config.loop_cfg.is_some()) {
+        return Err(Error::Unsupported("attention/MLP probes are not supported on GLM-5 looped models".into()));
+    }
+    if model.deepseek2.is_some() || model.glm5.is_some() {
+        return model.check_active_adapter();
+    }
     model.check_tappable()?;
-    if model.llama4.is_some() {
-        return Err(Error::Unsupported("attention/MLP probes are not supported on Llama 4 models".into()));
-    }
-    if model.gpt_oss.is_some() {
-        return Err(Error::Unsupported("attention/MLP probes are not supported on gpt-oss models".into()));
-    }
-    if model.muse.is_some() {
-        return Err(Error::Unsupported("attention/MLP probes are not supported on Muse models".into()));
-    }
-    if let Some(ad) = &model.adapter {
-        ad.check_model(model)?;
-    }
+    if model.llama4.is_some() { return Err(Error::Unsupported("attention/MLP probes are not supported on Llama 4 models".into())); }
+    if model.gpt_oss.is_some() { return Err(Error::Unsupported("attention/MLP probes are not supported on gpt-oss models".into())); }
+    if model.muse.is_some() { return Err(Error::Unsupported("attention/MLP probes are not supported on Muse models".into())); }
+    if let Some(ad) = &model.adapter { ad.check_model(model)?; }
     Ok(())
 }
 
@@ -368,14 +366,13 @@ impl LlamaModel {
             return Err(inv("max_layers_per_pass must be >= 1"));
         }
         validate_positions(query_positions, tokens.len(), "query_positions")?;
-        let n = self.layers.len();
+        let n = crate::nn::probes_mla::probe_layer_count(self);
         for &l in layers {
-            if l >= n {
-                return Err(inv(format!("layer {l} out of range for model with {n} layers")));
-            }
+            if l >= n { return Err(inv(format!("layer {l} out of range for model with {n} layers"))); }
         }
-        if layers.is_empty() {
-            return Ok(vec![]);
+        if layers.is_empty() { return Ok(vec![]); }
+        if let Some(res) = crate::nn::probes_mla::try_probe_attention_weights(self, tokens, layers, query_positions, max_layers_per_pass) {
+            return res;
         }
         if let Some(g4) = &self.gemma4 {
             return crate::gemma4::probe_attention_weights(self, g4, tokens, layers, query_positions, max_layers_per_pass);
@@ -486,14 +483,13 @@ impl LlamaModel {
         if let Some(pos) = token_positions {
             validate_positions(pos, tokens.len(), "token_positions")?;
         }
-        let n = self.layers.len();
+        let n = crate::nn::probes_mla::probe_layer_count(self);
         for &l in layers {
-            if l >= n {
-                return Err(inv(format!("layer {l} out of range for model with {n} layers")));
-            }
+            if l >= n { return Err(inv(format!("layer {l} out of range for model with {n} layers"))); }
         }
-        if layers.is_empty() {
-            return Ok(vec![]);
+        if layers.is_empty() { return Ok(vec![]); }
+        if let Some(res) = crate::nn::probes_mla::try_probe_attention_o_inputs(self, tokens, layers, token_positions, max_layers_per_pass) {
+            return res;
         }
         if let Some(g4) = &self.gemma4 {
             return crate::gemma4::probe_attention_o_inputs(
@@ -646,18 +642,17 @@ impl LlamaModel {
         if let Some(pos) = token_positions {
             validate_positions(pos, tokens.len(), "token_positions")?;
         }
-        let n = self.layers.len();
+        let n = crate::nn::probes_mla::probe_layer_count(self);
         let mut tap_mask = vec![false; n];
         let mut stop_at = 0usize;
         for &l in layers {
-            if l >= n {
-                return Err(inv(format!("layer {l} out of range for model with {n} layers")));
-            }
+            if l >= n { return Err(inv(format!("layer {l} out of range for model with {n} layers"))); }
             tap_mask[l] = true;
             stop_at = stop_at.max(l);
         }
-        if layers.is_empty() {
-            return Ok(vec![]);
+        if layers.is_empty() { return Ok(vec![]); }
+        if let Some(res) = crate::nn::probes_mla::try_probe_mlp_activations(self, tokens, layers, token_positions, max_layers_per_pass) {
+            return res;
         }
         if let Some(g4) = &self.gemma4 {
             return crate::gemma4::probe_mlp_activations(self, g4, tokens, layers, token_positions, max_layers_per_pass);

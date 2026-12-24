@@ -96,6 +96,10 @@ fn infer_moe_layout(model: &LlamaModel, tensor_names: &[&str]) -> String {
             .as_ref()
             .is_some_and(|g4| g4.layers.iter().any(|gl| gl.moe.is_some()))
         || model
+            .deepseek2
+            .as_ref()
+            .is_some_and(|ds| ds.layers.iter().any(|dl| matches!(dl.mlp, FeedForward::Moe(_))))
+        || model
             .glm5
             .as_ref()
             .is_some_and(|g5| g5.layers.iter().any(|gl| matches!(gl.mlp, FeedForward::Moe(_))));
@@ -262,6 +266,8 @@ impl W0Identity {
         let (cfg_bytes, all_tensors, shard_metas) = read_dir_headers(dir)?;
         let num_layers = if let Some(ink) = &model.inkling2 {
             ink.layers.len()
+        } else if let Some(ds) = &model.deepseek2 {
+            ds.layers.len()
         } else if let Some(g5) = &model.glm5 {
             g5.layers.len()
         } else {

@@ -14,6 +14,7 @@ mod generate;
 mod layers;
 mod mixtral_phi;
 mod model;
+pub(crate) mod probes_mla;
 mod swa;
 mod weight_bytes;
 mod weights;

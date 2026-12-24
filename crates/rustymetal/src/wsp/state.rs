@@ -120,7 +120,7 @@ fn num_experts_at_layer(model: &LlamaModel, layer: usize) -> Option<usize> {
             .and_then(|gl| gl.moe.as_ref())
             .map(|_| g4.config.num_experts);
     }
-    match model.layers.get(layer).map(|b| &b.mlp) {
+    match super::detach::wsp_layer_ffn(model, layer) {
         Some(FeedForward::Moe(_)) => model.config.moe.as_ref().map(|mc| mc.num_experts),
         _ => None,
     }

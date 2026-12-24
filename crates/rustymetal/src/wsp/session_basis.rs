@@ -7,6 +7,7 @@ use super::super::ops::{
 };
 use super::{LayerPullbackGains, TensorTarget, WeightEditSession};
 use crate::array::NodeIds;
+use crate::glm5::model::Glm5Mixer;
 use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer};
 use crate::{Error, Result};
@@ -88,6 +89,8 @@ pub(super) struct ModelFingerprint {
     is_gemma4: bool,
     is_gemma4_ple: bool,
     pub(super) is_inkling2: bool,
+    is_deepseek2: bool,
+    is_glm5: bool,
 }
 
 impl ModelFingerprint {
@@ -152,6 +155,63 @@ impl ModelFingerprint {
                 }
             }
         }
+        if let Some(ds) = &model.deepseek2 {
+            for blk in &ds.layers {
+                if let Linear::Dense { w, .. } = &blk.o_proj {
+                    arrays.push(w);
+                }
+                match &blk.mlp {
+                    FeedForward::Dense(mlp) => {
+                        if let Linear::Dense { w, .. } = &mlp.down {
+                            arrays.push(w);
+                        }
+                    }
+                    FeedForward::Moe(moe) => {
+                        if let Experts::Dense { w } = &moe.down {
+                            arrays.push(w);
+                        }
+                        if let Some(sh) = &moe.shared
+                            && let Linear::Dense { w, .. } = &sh.mlp.down
+                        {
+                            arrays.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(g5) = &model.glm5 {
+            for blk in &g5.layers {
+                match &blk.mixer {
+                    Glm5Mixer::Dsa(d) => {
+                        if let Linear::Dense { w, .. } = &d.o_proj {
+                            arrays.push(w);
+                        }
+                    }
+                    Glm5Mixer::Kda(k) => {
+                        if let Linear::Dense { w, .. } = &k.o_proj {
+                            arrays.push(w);
+                        }
+                    }
+                }
+                match &blk.mlp {
+                    FeedForward::Dense(mlp) => {
+                        if let Linear::Dense { w, .. } = &mlp.down {
+                            arrays.push(w);
+                        }
+                    }
+                    FeedForward::Moe(moe) => {
+                        if let Experts::Dense { w } = &moe.down {
+                            arrays.push(w);
+                        }
+                        if let Some(sh) = &moe.shared
+                            && let Linear::Dense { w, .. } = &sh.mlp.down
+                        {
+                            arrays.push(w);
+                        }
+                    }
+                }
+            }
+        }
         let mut ple_overlay_ids = Vec::new();
         if let Some(g4) = &model.gemma4
             && let Some(ple) = &g4.ple
@@ -163,10 +223,7 @@ impl ModelFingerprint {
         {
             ple_overlay_ids.push(tbl.overlay_id());
         }
-        let num_layers = model
-            .inkling2
-            .as_ref()
-            .map_or(model.layers.len(), |ink| ink.layers.len());
+        let num_layers = super::super::detach::wsp_num_layers(model);
         let is_gemma4_ple = model
             .gemma4
             .as_ref()
@@ -179,6 +236,8 @@ impl ModelFingerprint {
             is_gemma4: model.gemma4.is_some(),
             is_gemma4_ple,
             is_inkling2: model.inkling2.is_some(),
+            is_deepseek2: model.deepseek2.is_some(),
+            is_glm5: model.glm5.is_some(),
         }
     }
 
@@ -189,6 +248,8 @@ impl ModelFingerprint {
             && self.is_gemma4 == cur.is_gemma4
             && self.is_gemma4_ple == cur.is_gemma4_ple
             && self.is_inkling2 == cur.is_inkling2
+            && self.is_deepseek2 == cur.is_deepseek2
+            && self.is_glm5 == cur.is_glm5
             && self.node_ids == cur.node_ids
             && self.ple_overlay_ids == cur.ple_overlay_ids
     }

@@ -1,5 +1,13 @@
 //! Float WSP target discovery, mapped-weight detachment, and logical parameter accounting.
 
+#[path = "detach_spine.rs"]
+mod detach_spine;
+
+pub(crate) use detach_spine::{
+    has_sigmoid_pre_input_moe, wsp_attn_head_geometry, wsp_layer_ffn, wsp_num_layers,
+};
+
+use crate::glm5::model::Glm5Mixer;
 use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections};
 use crate::{Array, Error, Result};
@@ -68,6 +76,12 @@ pub fn has_any_float_moe_target(model: &LlamaModel) -> bool {
     {
         return true;
     }
+    if let Some(ds) = &model.deepseek2 {
+        return ds.layers.iter().any(|b| matches!(&b.mlp, FeedForward::Moe(m) if is_float_exp(&m.down)));
+    }
+    if let Some(g5) = &model.glm5 {
+        return g5.layers.iter().any(|b| matches!(&b.mlp, FeedForward::Moe(m) if is_float_exp(&m.down)));
+    }
     model
         .layers
         .iter()
@@ -77,10 +91,10 @@ pub fn has_any_float_moe_target(model: &LlamaModel) -> bool {
 /// Returns `true` iff `model` has at least one `Experts::Offloaded` MoE layer (whose per-layer
 /// unpinned offload refusal is emitted by `resolve_expert_target`).
 pub(crate) fn has_any_offloaded_moe(model: &LlamaModel) -> bool {
-    model
-        .layers
-        .iter()
-        .any(|b| matches!(&b.mlp, FeedForward::Moe(m) if matches!(&m.down, Experts::Offloaded(_))))
+    let off = |f: &FeedForward| matches!(f, FeedForward::Moe(m) if matches!(&m.down, Experts::Offloaded(_)));
+    model.layers.iter().any(|b| off(&b.mlp))
+        || model.deepseek2.as_ref().is_some_and(|ds| ds.layers.iter().any(|b| off(&b.mlp)))
+        || model.glm5.as_ref().is_some_and(|g5| g5.layers.iter().any(|b| off(&b.mlp)))
         || model.gemma4.as_ref().is_some_and(|g4| {
             g4.layers
                 .iter()
@@ -98,11 +112,26 @@ pub(crate) fn has_any_offloaded_moe(model: &LlamaModel) -> bool {
 pub fn has_any_float_wsp_target(model: &LlamaModel) -> bool {
     let is_float_lin = |l: &Linear| matches!(l, Linear::Dense { w, .. } if w.dtype().is_float());
     let is_float_exp = |e: &Experts| matches!(e, Experts::Dense { w } if w.dtype().is_float());
+    let ffn_has_float = |mlp: &FeedForward| match mlp {
+        FeedForward::Dense(m) => is_float_lin(&m.down),
+        FeedForward::Moe(m) => {
+            is_float_exp(&m.down) || m.shared.as_ref().is_some_and(|sh| is_float_lin(&sh.mlp.down))
+        }
+    };
     if let Some(ink) = &model.inkling2 {
-        return ink
-            .layers
-            .iter()
-            .any(|l| is_float_lin(&l.o_proj) || is_float_exp(&l.moe.down));
+        return ink.layers.iter().any(|l| is_float_lin(&l.o_proj) || is_float_exp(&l.moe.down));
+    }
+    if let Some(ds) = &model.deepseek2 {
+        return ds.layers.iter().any(|b| is_float_lin(&b.o_proj) || ffn_has_float(&b.mlp));
+    }
+    if let Some(g5) = &model.glm5 {
+        return g5.layers.iter().any(|b| {
+            let mix_ok = match &b.mixer {
+                Glm5Mixer::Dsa(d) => is_float_lin(&d.o_proj),
+                Glm5Mixer::Kda(k) => is_float_lin(&k.o_proj),
+            };
+            mix_ok || ffn_has_float(&b.mlp)
+        });
     }
     for blk in &model.layers {
         match &blk.mixer {
@@ -110,17 +139,8 @@ pub fn has_any_float_wsp_target(model: &LlamaModel) -> bool {
             Mixer::Linear(gdn) if gdn.out_tiled.is_none() && is_float_lin(&gdn.out) => return true,
             _ => {}
         }
-        match &blk.mlp {
-            FeedForward::Dense(mlp) if is_float_lin(&mlp.down) => return true,
-            FeedForward::Moe(moe) => {
-                if is_float_exp(&moe.down) {
-                    return true;
-                }
-                if moe.shared.as_ref().is_some_and(|sh| is_float_lin(&sh.mlp.down)) {
-                    return true;
-                }
-            }
-            _ => {}
+        if ffn_has_float(&blk.mlp) {
+            return true;
         }
     }
     if let Some(g4) = &model.gemma4 {
@@ -147,6 +167,15 @@ enum DetachSlot {
     StdSharedDown(usize),
     G4MoeDown(usize),
     G4MoeScale(usize),
+    DsOProj(usize),
+    DsDenseDown(usize),
+    DsMoeDown(usize),
+    DsSharedDown(usize),
+    Glm5DsaOProj(usize),
+    Glm5KdaOProj(usize),
+    Glm5DenseDown(usize),
+    Glm5MoeDown(usize),
+    Glm5SharedDown(usize),
 }
 
 /// Detach mapped or shared float WSP target tensors into dedicated `Pooled` buffers (`offset == 0`,
@@ -270,6 +299,71 @@ pub fn detach_mapped_float_wsp_targets_for(
         }
     }
 
+    if let Some(ds) = &model.deepseek2 {
+        for (i, blk) in ds.layers.iter().enumerate() {
+            if !layer_ok(i) {
+                continue;
+            }
+            if attn && let Linear::Dense { w, .. } = &blk.o_proj {
+                consider(DetachSlot::DsOProj(i), w)?;
+            }
+            if moe {
+                match &blk.mlp {
+                    FeedForward::Dense(mlp) => {
+                        if let Linear::Dense { w, .. } = &mlp.down {
+                            consider(DetachSlot::DsDenseDown(i), w)?;
+                        }
+                    }
+                    FeedForward::Moe(m) => {
+                        if let Experts::Dense { w } = &m.down {
+                            consider(DetachSlot::DsMoeDown(i), w)?;
+                        }
+                        if let Some(sh) = &m.shared && let Linear::Dense { w, .. } = &sh.mlp.down {
+                            consider(DetachSlot::DsSharedDown(i), w)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(g5) = &model.glm5 {
+        for (i, blk) in g5.layers.iter().enumerate() {
+            if !layer_ok(i) {
+                continue;
+            }
+            if attn {
+                match &blk.mixer {
+                    Glm5Mixer::Dsa(d) => {
+                        if let Linear::Dense { w, .. } = &d.o_proj {
+                            consider(DetachSlot::Glm5DsaOProj(i), w)?;
+                        }
+                    }
+                    Glm5Mixer::Kda(k) => {
+                        if let Linear::Dense { w, .. } = &k.o_proj {
+                            consider(DetachSlot::Glm5KdaOProj(i), w)?;
+                        }
+                    }
+                }
+            }
+            if moe {
+                match &blk.mlp {
+                    FeedForward::Dense(mlp) => {
+                        if let Linear::Dense { w, .. } = &mlp.down {
+                            consider(DetachSlot::Glm5DenseDown(i), w)?;
+                        }
+                    }
+                    FeedForward::Moe(m) => {
+                        if let Experts::Dense { w } = &m.down {
+                            consider(DetachSlot::Glm5MoeDown(i), w)?;
+                        }
+                        if let Some(sh) = &m.shared && let Linear::Dense { w, .. } = &sh.mlp.down {
+                            consider(DetachSlot::Glm5SharedDown(i), w)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if staged.is_empty() {
         return Ok(0);
     }
@@ -343,6 +437,51 @@ pub fn detach_mapped_float_wsp_targets_for(
                     && let Some(s) = &mut moe.down_exps_scale
                 {
                     *s = cp;
+                }
+            }
+            DetachSlot::DsOProj(i) => {
+                if let Some(ds) = &mut model.deepseek2 && let Linear::Dense { w, .. } = &mut ds.layers[i].o_proj {
+                    *w = cp;
+                }
+            }
+            DetachSlot::DsDenseDown(i) => {
+                if let Some(ds) = &mut model.deepseek2 && let FeedForward::Dense(mlp) = &mut ds.layers[i].mlp && let Linear::Dense { w, .. } = &mut mlp.down {
+                    *w = cp;
+                }
+            }
+            DetachSlot::DsMoeDown(i) => {
+                if let Some(ds) = &mut model.deepseek2 && let FeedForward::Moe(moe) = &mut ds.layers[i].mlp && let Experts::Dense { w } = &mut moe.down {
+                    *w = cp;
+                }
+            }
+            DetachSlot::DsSharedDown(i) => {
+                if let Some(ds) = &mut model.deepseek2 && let FeedForward::Moe(moe) = &mut ds.layers[i].mlp && let Some(sh) = &mut moe.shared && let Linear::Dense { w, .. } = &mut sh.mlp.down {
+                    *w = cp;
+                }
+            }
+            DetachSlot::Glm5DsaOProj(i) => {
+                if let Some(g5) = &mut model.glm5 && let Glm5Mixer::Dsa(d) = &mut g5.layers[i].mixer && let Linear::Dense { w, .. } = &mut d.o_proj {
+                    *w = cp;
+                }
+            }
+            DetachSlot::Glm5KdaOProj(i) => {
+                if let Some(g5) = &mut model.glm5 && let Glm5Mixer::Kda(k) = &mut g5.layers[i].mixer && let Linear::Dense { w, .. } = &mut k.o_proj {
+                    *w = cp;
+                }
+            }
+            DetachSlot::Glm5DenseDown(i) => {
+                if let Some(g5) = &mut model.glm5 && let FeedForward::Dense(mlp) = &mut g5.layers[i].mlp && let Linear::Dense { w, .. } = &mut mlp.down {
+                    *w = cp;
+                }
+            }
+            DetachSlot::Glm5MoeDown(i) => {
+                if let Some(g5) = &mut model.glm5 && let FeedForward::Moe(moe) = &mut g5.layers[i].mlp && let Experts::Dense { w } = &mut moe.down {
+                    *w = cp;
+                }
+            }
+            DetachSlot::Glm5SharedDown(i) => {
+                if let Some(g5) = &mut model.glm5 && let FeedForward::Moe(moe) = &mut g5.layers[i].mlp && let Some(sh) = &mut moe.shared && let Linear::Dense { w, .. } = &mut sh.mlp.down {
+                    *w = cp;
                 }
             }
         }
@@ -472,26 +611,9 @@ pub(crate) fn count_model_params(model: &LlamaModel) -> u64 {
                 account_linear_quant(&gdn.out, &mut skip_ids, &mut seen_logical, &mut logical_quant);
             }
         }
-        match &blk.mlp {
-            FeedForward::Dense(mlp) => {
-                account_proj_quant(&mlp.gate_up, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-                account_linear_quant(&mlp.down, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-            }
-            FeedForward::Moe(moe) => {
-                account_linear_quant(&moe.router, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-                account_experts_quant(&moe.gate, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-                account_experts_quant(&moe.up, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-                account_experts_quant(&moe.down, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-                if let Some(sh) = &moe.shared {
-                    account_proj_quant(&sh.mlp.gate_up, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-                    account_linear_quant(&sh.mlp.down, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-                    if let Some(g) = &sh.gate {
-                        account_linear_quant(g, &mut skip_ids, &mut seen_logical, &mut logical_quant);
-                    }
-                }
-            }
-        }
+        detach_spine::account_ffn_quant(&blk.mlp, &mut skip_ids, &mut seen_logical, &mut logical_quant);
     }
+    detach_spine::account_mla_kda_quant(model, &mut skip_ids, &mut seen_logical, &mut logical_quant);
     if let Some(g4) = &model.gemma4 {
         for gl in &g4.layers {
             if let Some(moe) = &gl.moe {

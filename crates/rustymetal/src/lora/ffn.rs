@@ -215,6 +215,45 @@ fn moe_forward_adapted(
     out.try_reshape(x.shape())
 }
 
+/// Exact-tier feed-forward for WSP probes on architectures whose blocks live outside
+/// `model.layers` (DeepSeek2, GLM-5 / Kimi-Linear, with no LoRA adapters).
+pub(crate) fn feed_forward_probed_direct(
+    ffn: &FeedForward,
+    i: usize,
+    h: &Array,
+    capture: bool,
+    stop_here: bool,
+    token_positions: Option<&[usize]>,
+) -> Result<(Option<Array>, Option<crate::steer::MlpActivationTap>)> {
+    use crate::steer::{MlpActivationKind, MlpActivationTap};
+    let mm = MatmulImpl::Exact;
+    match ffn {
+        FeedForward::Dense(mlp) => {
+            let gu = mlp.gate_up.forward_with(h, mm)?;
+            let [g, u] = gu.as_slice() else {
+                return Err(Error::Internal("gate_up yields two outputs".into()));
+            };
+            let act = Array::try_swiglu(g, u)?;
+            let tap = if capture {
+                let i_dim = act.shape().last().copied().unwrap_or(0);
+                let rows = act.size().checked_div(i_dim).unwrap_or(0);
+                let act2 = act.try_reshape(&[rows, i_dim])?;
+                let gathered = crate::steer::gather_leading_rows(&act2, token_positions)?;
+                Some(MlpActivationTap { layer: i, kind: MlpActivationKind::Dense { act: gathered } })
+            } else {
+                None
+            };
+            if stop_here {
+                return Ok((None, tap));
+            }
+            Ok((Some(mlp.down.forward_with(&act, mm)?), tap))
+        }
+        FeedForward::Moe(moe) => {
+            moe_forward_probed(moe, i, h, [None; 3], [None; 3], capture, stop_here, token_positions)
+        }
+    }
+}
+
 /// Exact-tier feed-forward for WSP probes (`docs/FP_CONTRACT_WSP.md` §3): forces `MatmulImpl::Exact`,
 /// skips `try_fast_gguf_act`, optionally captures the exact pre-`down` activation (post-SwiGLU,
 /// post gate/up adapters, post IA³ `scale_input` / `scale_input_gathered`), and skips `down` /

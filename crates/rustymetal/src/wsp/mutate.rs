@@ -82,10 +82,8 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
     }
     let refused = if model.nemotron_h.is_some() {
         Some(model.nh_label())
-    } else if model.deepseek2.is_some() {
-        Some("DeepSeek2")
-    } else if model.glm5.is_some() {
-        Some("GLM-5")
+    } else if model.glm5.as_ref().is_some_and(|g5| g5.config.loop_cfg.is_some()) {
+        Some("GLM-5 looped")
     } else if model.nanbeige.is_some() {
         Some("Nanbeige")
     } else if model.qwen4.is_some() {
@@ -106,12 +104,8 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
             "WSP weight editing is not supported on {arch} models"
         )));
     }
-    let _supported = (&model.inkling2,);
-    if model
-        .layers
-        .iter()
-        .any(|b| matches!(&b.mlp, crate::nn::FeedForward::Moe(m) if m.sigmoid_pre_input))
-    {
+    let _supported = (&model.inkling2, &model.deepseek2, &model.glm5);
+    if super::detach::has_sigmoid_pre_input_moe(model) {
         return Err(Error::Unsupported(
             "WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input".into(),
         ));

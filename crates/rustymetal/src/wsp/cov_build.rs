@@ -340,10 +340,7 @@ impl LayerPlan {
 }
 
 fn plan_cov_layers(model: &LlamaModel, mode: CovTargetMode, layers: Option<&[usize]>) -> Result<Vec<LayerPlan>> {
-    let n = model
-        .inkling2
-        .as_ref()
-        .map_or(model.layers.len(), |ink| ink.layers.len());
+    let n = super::detach::wsp_num_layers(model);
     let layer_list: Vec<usize> = match layers {
         Some(ls) => {
             if ls.is_empty() {
@@ -432,7 +429,10 @@ fn plan_cov_layers(model: &LlamaModel, mode: CovTargetMode, layers: Option<&[usi
             }
             continue;
         }
-        match &model.layers[l].mlp {
+        let ffn = super::detach::wsp_layer_ffn(model, l).ok_or_else(|| {
+            Error::InvalidArgument(format!("wsp build-cov: layer {l} out of range for model with {n} layers"))
+        })?;
+        match ffn {
             FeedForward::Dense(mlp) => {
                 if mode == CovTargetMode::Moe {
                     return Err(Error::InvalidArgument(format!(
