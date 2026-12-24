@@ -290,6 +290,10 @@ pub fn normalize_f64(v: &[f64]) -> Result<Vec<f64>> {
     Ok(v.iter().map(|&x| x / n).collect())
 }
 
+/// Verbatim refusal for residual-direction pullback and MGS basis on Gemma 4 PLE models until
+/// Stage B Jacobian pullback is implemented (`docs/FP_CONTRACT_WSP.md` §8).
+pub(crate) const GEMMA4_PLE_DIRECTIONAL_ERR: &str = "wsp: residual-direction projection and MGS basis on Gemma 4 PLE models require Stage B Jacobian pullback (use DampPleRows, ScaleColumns, ScaleAttentionHead, or AddLowRank)";
+
 /// Which post-norm gain chain applies to a Gemma 4 residual write (`gemma4.rs:335-431`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PullbackKind {
@@ -380,6 +384,9 @@ pub(crate) fn effective_dir_f64(
     let Some(g4) = &model.gemma4 else {
         return normalize_f64(d_res);
     };
+    if g4.ple.is_some() || g4.layers.iter().any(|l| l.ple.is_some()) {
+        return Err(Error::Unsupported(GEMMA4_PLE_DIRECTIONAL_ERR.into()));
+    }
     let gl = g4
         .layers
         .get(layer)

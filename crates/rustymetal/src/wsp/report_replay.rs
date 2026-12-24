@@ -313,12 +313,12 @@ pub fn collect_patched_tensors(
                 key.hf_tensor_name_for(p, session.moe_layout, is_inkling2),
                 PatchSource::Whole(w.clone()),
             ),
-            TargetKey::SharedExpert(_) => {
+            TargetKey::SharedExpert(l) => {
                 let sing = format!("{lp}.mlp.shared_expert.down_proj.weight");
                 let plur = format!("{lp}.mlp.shared_experts.down_proj.weight");
                 let chosen = if src_names.contains(&sing) {
                     sing
-                } else if src_names.contains(&plur) || session.shared_expert_plural {
+                } else if src_names.contains(&plur) || session.shared_expert_plural_layers.contains(&l) {
                     plur
                 } else {
                     sing

@@ -471,7 +471,6 @@ fn ple_table_gguf_export_returns_unsupported_verbatim() {
     crate::gemma4_safetensors::write_checkpoint(&g4_dir);
     let mut g4_model = LlamaModel::load(&g4_dir, Device::Cpu).unwrap();
     detach_mapped_float_wsp_targets(&mut g4_model).unwrap();
-    let mut sess = WeightEditSession::new(&g4_model).unwrap();
     let mem_tbl = PleTable::from_f32(vec![1.0_f32; 8 * 4], 8, 4).unwrap();
     g4_model.gemma4.as_mut().unwrap().ple = Some(rustymetal::gemma4::Gemma4Ple {
         dim: 4,
@@ -488,6 +487,7 @@ fn ple_table_gguf_export_returns_unsupported_verbatim() {
         s_ctx: 1.0,
         s_comb: 1.0,
     });
+    let mut sess = WeightEditSession::new(&g4_model).unwrap();
     sess.snapshot();
     sess.apply(
         &mut g4_model,

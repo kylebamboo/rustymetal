@@ -497,6 +497,11 @@ pub fn build_cov_cache(
     cfg: &CovBuildConfig,
 ) -> Result<CovBuildReport> {
     check_wsp_supported(model)?;
+    if model.active_adapter().is_some() {
+        return Err(Error::Unsupported(
+            "wsp cov-build: active LoRA/IA³ adapter override is unsupported for base-W0 covariance cache".into(),
+        ));
+    }
     if tokens.is_empty() {
         return Err(Error::InvalidArgument("wsp build-cov: corpus produced 0 tokens".into()));
     }

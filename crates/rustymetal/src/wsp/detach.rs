@@ -3,7 +3,7 @@
 use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections};
 use crate::{Array, Error, Result};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// Infer MoE tensor layout (`FusedV5` vs `PerExpert`) from `model.w0_identity` (or `source_dir`
@@ -33,14 +33,27 @@ pub(crate) fn infer_session_moe_layout(model: &LlamaModel) -> super::report::Moe
     super::report::MoeTensorLayout::FusedV5
 }
 
-/// Infer whether a safetensors-backed MoE checkpoint uses plural `mlp.shared_experts.*` naming
-/// instead of singular `mlp.shared_expert.*`.
-pub(crate) fn infer_shared_expert_plural(model: &LlamaModel) -> bool {
+/// Infer which physical layers in a safetensors-backed MoE checkpoint use plural
+/// `mlp.shared_experts.*` naming instead of singular `mlp.shared_expert.*`.
+pub(crate) fn infer_shared_expert_plural_layers(model: &LlamaModel) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
     let Some(dir) = model.source_dir.as_deref() else {
-        return false;
+        return out;
     };
-    crate::finetune::export::read_patched_source_tensor_names(dir)
-        .is_ok_and(|names| names.iter().any(|n| n.contains(".mlp.shared_experts.")))
+    let Ok(names) = crate::finetune::export::read_patched_source_tensor_names(dir) else {
+        return out;
+    };
+    let pfx = format!("{}layers.", model.decoder_prefix);
+    for name in names {
+        if let Some(rest) = name.strip_prefix(&pfx)
+            && let Some((layer_str, tail)) = rest.split_once('.')
+            && tail.starts_with("mlp.shared_experts.")
+            && let Ok(layer) = layer_str.parse::<usize>()
+        {
+            out.insert(layer);
+        }
+    }
+    out
 }
 
 /// Returns `true` iff `model` has at least one dense float (`F32`/`F16`/`BF16`) MoE down-projection

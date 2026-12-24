@@ -2,7 +2,9 @@
 //! management for [`super::WeightEditSession`] (`docs/FP_CONTRACT_WSP.md` §8.1).
 
 use super::super::mutate::check_wsp_supported;
-use super::super::ops::{dot_f64, norm_f64, read_gemma4_layer_output_scale_f64};
+use super::super::ops::{
+    GEMMA4_PLE_DIRECTIONAL_ERR, dot_f64, norm_f64, read_gemma4_layer_output_scale_f64,
+};
 use super::{LayerPullbackGains, TensorTarget, WeightEditSession};
 use crate::array::NodeIds;
 use crate::moe::Experts;
@@ -34,6 +36,9 @@ pub(super) fn build_pullback_gains(model: &LlamaModel) -> Result<Option<Vec<Laye
         return Ok(Some(per_layer));
     }
     if let Some(g4) = &model.gemma4 {
+        if g4.ple.is_some() || g4.layers.iter().any(|l| l.ple.is_some()) {
+            return Ok(None);
+        }
         let d_model = model.config.hidden_size;
         let read_w = |a: &crate::Array| -> Result<Vec<f64>> {
             let vals = a.try_astype(crate::Dtype::F32)?.to_vec()?;
@@ -77,9 +82,11 @@ pub(super) fn build_pullback_gains(model: &LlamaModel) -> Result<Option<Vec<Laye
 #[derive(Clone)]
 pub(super) struct ModelFingerprint {
     node_ids: NodeIds,
+    ple_overlay_ids: Vec<u64>,
     pub(super) num_layers: usize,
     pub(super) hidden_size: usize,
     is_gemma4: bool,
+    is_gemma4_ple: bool,
     pub(super) is_inkling2: bool,
 }
 
@@ -145,15 +152,32 @@ impl ModelFingerprint {
                 }
             }
         }
+        let mut ple_overlay_ids = Vec::new();
+        if let Some(g4) = &model.gemma4
+            && let Some(ple) = &g4.ple
+        {
+            ple_overlay_ids.push(ple.table.overlay_id());
+        }
+        if let Some(q4) = &model.qwen4
+            && let Some(tbl) = &q4.ple_table
+        {
+            ple_overlay_ids.push(tbl.overlay_id());
+        }
         let num_layers = model
             .inkling2
             .as_ref()
             .map_or(model.layers.len(), |ink| ink.layers.len());
+        let is_gemma4_ple = model
+            .gemma4
+            .as_ref()
+            .is_some_and(|g4| g4.ple.is_some() || g4.layers.iter().any(|l| l.ple.is_some()));
         Self {
             node_ids: NodeIds::of(arrays),
+            ple_overlay_ids,
             num_layers,
             hidden_size: model.config.hidden_size,
             is_gemma4: model.gemma4.is_some(),
+            is_gemma4_ple,
             is_inkling2: model.inkling2.is_some(),
         }
     }
@@ -163,8 +187,10 @@ impl ModelFingerprint {
         self.num_layers == cur.num_layers
             && self.hidden_size == cur.hidden_size
             && self.is_gemma4 == cur.is_gemma4
+            && self.is_gemma4_ple == cur.is_gemma4_ple
             && self.is_inkling2 == cur.is_inkling2
             && self.node_ids == cur.node_ids
+            && self.ple_overlay_ids == cur.ple_overlay_ids
     }
 }
 
@@ -216,6 +242,9 @@ impl WeightEditSession {
     /// Validates `d_raw.len() == hidden_size` upfront and records `layer` in any open snapshot
     /// frame so [`WeightEditSession::rollback`] unwinds seeded directions in strict LIFO order.
     pub fn seed_protected_ffn_direction(&mut self, layer: usize, d_raw: &[f64]) -> Result<()> {
+        if self.fingerprint.is_gemma4_ple {
+            return Err(Error::Unsupported(GEMMA4_PLE_DIRECTIONAL_ERR.into()));
+        }
         if layer >= self.fingerprint.num_layers {
             return Err(Error::InvalidArgument(format!(
                 "layer {layer} out of range for model with {} layers",
@@ -285,6 +314,9 @@ impl WeightEditSession {
         target: TensorTarget,
         d_raw: &[f64],
     ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+        if self.fingerprint.is_gemma4_ple {
+            return Err(Error::Unsupported(GEMMA4_PLE_DIRECTIONAL_ERR.into()));
+        }
         if layer >= self.fingerprint.num_layers {
             return Err(Error::InvalidArgument(format!(
                 "layer {layer} out of range for model with {} layers",
