@@ -376,7 +376,8 @@ fn fast_qkv_rmsnorm_rope_matrix_parity_repeat_0ulp_and_strided_views() {
 }
 
 /// End-to-end `nn/model.rs` (Qwen3-style QK-norm model loaded via `LlamaModel::load`) test verifying:
-/// 1. `t1_qkv_rms_norm_rope` actually dispatches in `ExecMode::Fast` on GPU for prefill & decode.
+/// 1. `t1_qkv_rms_norm_rope` dispatches in `ExecMode::Fast` on GPU for prefill (`T >= 2`, `c == 1`)
+///    and falls back to unfused decode at `T == 1` (`c == 0`, `T1_QKV_NORM_ROPE_MIN_T = 2`).
 /// 2. `force_no_fast_fusion(true)` cleanly disables it and matches fused Fast parity.
 /// 3. `ExecMode::Exact` never dispatches `t1_qkv_rms_norm_rope` and stays 0-ULP GPU == CPU.
 #[test]
@@ -435,16 +436,23 @@ fn nn_model_qwen3_qk_norm_dispatches_fused_kernel_and_respects_force_no_fast_fus
     let mut m_gpu = LlamaModel::load(&dir, Device::Gpu).unwrap();
     let m_cpu = LlamaModel::load(&dir, Device::Cpu).unwrap();
 
-    // 1. ExecMode::Fast with fusion enabled: must record `t1_qkv_rms_norm_rope` on prefill & decode
+    // 1. ExecMode::Fast with fusion enabled: prefill (T=4 >= 2) dispatches `t1_qkv_rms_norm_rope`
+    //    exactly once (1 layer), while single-token decode (T=1 < 2) falls back (0 dispatches).
     m_gpu.exec_mode = ExecMode::Fast;
     let mut cache_fast = m_gpu.new_cache();
-    let pg = ProfileGuard::start();
+    let pg_p = ProfileGuard::start();
     let lp_fast = m_gpu.forward(&[1, 5, 9, 2], &mut cache_fast, true).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-    let ld_fast = m_gpu.forward(&[7], &mut cache_fast, true).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-    let prof_on = pg.finish();
+    let prof_prefill = pg_p.finish();
     assert!(
-        prof_on.iter().any(|(k, c, _)| k == "t1_qkv_rms_norm_rope" && *c >= 2),
-        "expected >= 2 t1_qkv_rms_norm_rope dispatches in Fast mode, got {prof_on:?}"
+        prof_prefill.iter().any(|(k, c, _)| k == "t1_qkv_rms_norm_rope" && *c == 1),
+        "expected exactly 1 t1_qkv_rms_norm_rope dispatch on 1L Qwen3 prefill (T=4), got {prof_prefill:?}"
+    );
+    let pg_d = ProfileGuard::start();
+    let ld_fast = m_gpu.forward(&[7], &mut cache_fast, true).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+    let prof_decode = pg_d.finish();
+    assert!(
+        !prof_decode.iter().any(|(k, _, _)| k == "t1_qkv_rms_norm_rope"),
+        "T=1 decode must fall back (0 t1_qkv_rms_norm_rope dispatches), got {prof_decode:?}"
     );
 
     // 2. ExecMode::Fast with force_no_fast_fusion(true): must NOT dispatch `t1_qkv_rms_norm_rope`
@@ -541,16 +549,23 @@ fn gemma4_swa_global_keqv_dispatches_fused_kernel_and_nan_isolation() {
     let mut m_gpu = LlamaModel::load(&dir, Device::Gpu).unwrap();
     let m_cpu = LlamaModel::load(&dir, Device::Cpu).unwrap();
 
-    // ExecMode::Fast with fusion on: 2 layers x (prefill + decode) = >= 4 dispatches
+    // ExecMode::Fast with fusion on: prefill (T=4 >= 2) dispatches 2 kernels (1 SWA + 1 global
+    // k_eq_v), while single-token decode (T=1 < 2) falls back (0 dispatches).
     m_gpu.exec_mode = ExecMode::Fast;
     let mut c_fast = m_gpu.new_cache();
-    let pg = ProfileGuard::start();
+    let pg_p = ProfileGuard::start();
     let lp_fast = m_gpu.forward(&[3, 17, 44, 0], &mut c_fast, true).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-    let ld_fast = m_gpu.forward(&[29], &mut c_fast, true).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-    let prof_on = pg.finish();
+    let prof_prefill = pg_p.finish();
     assert!(
-        prof_on.iter().any(|(k, c, _)| k == "t1_qkv_rms_norm_rope" && *c >= 4),
-        "Gemma 4 Fast must dispatch >= 4 t1_qkv_rms_norm_rope kernels (SWA + global k_eq_v), got {prof_on:?}"
+        prof_prefill.iter().any(|(k, c, _)| k == "t1_qkv_rms_norm_rope" && *c == 2),
+        "Gemma 4 Fast prefill (T=4) must dispatch 2 t1_qkv_rms_norm_rope kernels (SWA + global k_eq_v), got {prof_prefill:?}"
+    );
+    let pg_d = ProfileGuard::start();
+    let ld_fast = m_gpu.forward(&[29], &mut c_fast, true).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+    let prof_decode = pg_d.finish();
+    assert!(
+        !prof_decode.iter().any(|(k, _, _)| k == "t1_qkv_rms_norm_rope"),
+        "Gemma 4 Fast decode (T=1) must fall back (0 t1_qkv_rms_norm_rope dispatches), got {prof_decode:?}"
     );
 
     // force_no_fast_fusion(true): 0 dispatches + close parity

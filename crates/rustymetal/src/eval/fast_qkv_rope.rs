@@ -15,6 +15,19 @@ const FLAG_V_UNIT_NORM: u8 = 1 << 2;
 const FLAG_EMIT_K: u8 = 1 << 3;
 const MAX_HEAD_DIM: usize = 512;
 
+/// Minimum sequence length `T` for model call-site dispatch of `Prim::FastQkvRmsNormRope`
+/// (`nn/model.rs` and `gemma4.rs`).
+///
+/// Measured on M3 Ultra (`fd21290e` vs `98716927`, `Qwen3-8B-Q6_K` and `gemma-4-26B-A4B-it-Q4_0`):
+/// at `B = 1, T = 1`, `Prim::FastQkvRmsNormRope` is `Role::Opaque` and writes `F32`, which
+/// de-fuses KV `Cast(F32 -> BF16/F16)` into an extra serial GPU barrier per layer, adds a
+/// redundant raw `V` copy when `!v_unit_norm`, and under-saturates 80 cores (`tg64` −2.02% /
+/// −3.58%). At `T >= 2`, stacked QKV slices and `[B, T, H, D] -> [B, H, T, D]` transposes are
+/// non-contiguous, so `FastQkvRmsNormRope` eliminates 2–5 full-tensor copies and saturates the
+/// GPU (`pp512` +1.16% / +3.65%). Direct `Array::try_fast_qkv_rms_norm_rope` still accepts
+/// `T >= 1` for unit and FP verification tests.
+pub(crate) const T1_QKV_NORM_ROPE_MIN_T: usize = 2;
+
 fn ensure_last_contiguous(a: &Array) -> Result<Array> {
     let st = a.strides();
     if st.len() == 3 && st[2] == 1 && st[0] >= 0 && st[1] >= 0 {
@@ -224,8 +237,10 @@ impl Array {
         Ok((q_out, k_out, v_out))
     }
 
-    /// Call-site helper for `nn/model.rs`: runs `Prim::FastQkvRmsNormRope` when `fast` and on GPU
-    /// with `!force_no_fast_fusion` and eligible shapes/dtypes; otherwise returns `Ok(None)`.
+    /// Call-site helper for `nn/model.rs` (and `gemma4.rs` non-shared layers): runs
+    /// `Prim::FastQkvRmsNormRope` when `fast`, on GPU, `!force_no_fast_fusion`,
+    /// `T >= T1_QKV_NORM_ROPE_MIN_T` (`2`), and eligible shapes/dtypes; otherwise returns
+    /// `Ok(None)` so the caller falls back to unfused `RmsNorm + [Alias] + Rope [+ Cast]`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_fast_qkv_rms_norm_rope_if_eligible(
         &self,
@@ -244,6 +259,7 @@ impl Array {
         if !fast
             || self.device() != Device::Gpu
             || !super::fast_norm::fast_fusion_enabled()
+            || self.shape().get(1).copied().unwrap_or(0) < T1_QKV_NORM_ROPE_MIN_T
             || validate_qkv_inputs(self, Some(yk), Some(yv), q_norm_w, Some(k_norm_w), cos, sin, d, eps).is_none()
         {
             return Ok(None);
@@ -266,7 +282,8 @@ impl Array {
         Ok(Some((q, k, v)))
     }
 
-    /// Gemma 4 shared-KV layer Q-only helper (`q_norm` + `[B,T,H,D]->[B,H,T,D]` + `RoPE`).
+    /// Gemma 4 shared-KV layer Q-only helper (`q_norm` + `[B,T,H,D]->[B,H,T,D]` + `RoPE`), gated
+    /// on `T >= T1_QKV_NORM_ROPE_MIN_T` (`2`) with unfused fallback for `T < 2`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_gemma4_q_norm_rope(
         &self,
@@ -283,6 +300,8 @@ impl Array {
         if fast
             && self.device() == Device::Gpu
             && super::fast_norm::fast_fusion_enabled()
+            && t >= T1_QKV_NORM_ROPE_MIN_T
+            && self.shape().get(1).copied().unwrap_or(0) >= T1_QKV_NORM_ROPE_MIN_T
             && validate_qkv_inputs(self, None, None, q_norm_w, None, cos, sin, hd, (q_eps, 0.0, 0.0)).is_some()
         {
             let (q, _, _) = self.try_fast_qkv_rms_norm_rope(
@@ -505,6 +524,72 @@ mod tests {
             matches!(&err_ad, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
             "unexpected autodiff error: {err_ad:?}"
         );
+    }
+
+    #[test]
+    fn fast_qkv_rms_norm_rope_min_t_gate_locks_call_site_helpers_and_direct_builder() {
+        let _serial = crate::alloc::fault::GPU_COUNTERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(super::T1_QKV_NORM_ROPE_MIN_T, 2);
+        let qw = Array::from_slice(&[1.0f32; 4], &[4], Device::Gpu).unwrap();
+        let kw = Array::from_slice(&[1.0f32; 4], &[4], Device::Gpu).unwrap();
+
+        // T = 1: call-site helpers fall back (Ok(None) / unfused Prim::Rope), while direct builder accepts T = 1.
+        let yq1 = Array::from_slice(&[1.0f32; 8], &[1, 1, 8], Device::Gpu).unwrap();
+        let yk1 = Array::from_slice(&[1.0f32; 4], &[1, 1, 4], Device::Gpu).unwrap();
+        let yv1 = Array::from_slice(&[1.0f32; 4], &[1, 1, 4], Device::Gpu).unwrap();
+        let cos1 = Array::from_slice(&[1.0f32; 2], &[1, 2], Device::Gpu).unwrap();
+        let sin1 = Array::from_slice(&[0.0f32; 2], &[1, 2], Device::Gpu).unwrap();
+        assert!(
+            yq1.try_fast_qkv_rms_norm_rope_if_eligible(
+                true, &yk1, &yv1, &qw, &kw, &cos1, &sin1, 4, (1e-6, 1e-6, 1e-6), false, false,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let q_g4_t1 = yq1
+            .try_gemma4_q_norm_rope(true, &qw, 1e-6, &cos1, &sin1, 1, 1, 2, 4)
+            .unwrap();
+        assert!(matches!(
+            &*q_g4_t1.0.state(),
+            crate::array::State::Pending { prim: crate::array::Prim::Rope { .. }, .. }
+        ));
+        let (q_direct_t1, _, _) = yq1
+            .try_fast_qkv_rms_norm_rope(
+                Some(&yk1), Some(&yv1), &qw, Some(&kw), &cos1, &sin1, 4, (1e-6, 1e-6, 1e-6), false, false,
+            )
+            .unwrap();
+        assert_eq!(q_direct_t1.shape(), &[1, 2, 1, 4]);
+
+        // T = 2 (= T1_QKV_NORM_ROPE_MIN_T): both call-site helpers emit FastQkvRmsNormRope.
+        let yq2 = Array::from_slice(&[1.0f32; 16], &[1, 2, 8], Device::Gpu).unwrap();
+        let yk2 = Array::from_slice(&[1.0f32; 8], &[1, 2, 4], Device::Gpu).unwrap();
+        let yv2 = Array::from_slice(&[1.0f32; 8], &[1, 2, 4], Device::Gpu).unwrap();
+        let cos2 = Array::from_slice(&[1.0f32; 4], &[2, 2], Device::Gpu).unwrap();
+        let sin2 = Array::from_slice(&[0.0f32; 4], &[2, 2], Device::Gpu).unwrap();
+        let (q2, k2, v2) = yq2
+            .try_fast_qkv_rms_norm_rope_if_eligible(
+                true, &yk2, &yv2, &qw, &kw, &cos2, &sin2, 4, (1e-6, 1e-6, 1e-6), false, false,
+            )
+            .unwrap()
+            .expect("T=2 must be eligible for FastQkvRmsNormRope");
+        assert_eq!(q2.shape(), &[1, 2, 2, 4]);
+        assert_eq!(k2.shape(), &[1, 1, 2, 4]);
+        assert_eq!(v2.shape(), &[1, 1, 2, 4]);
+        let q_g4_t2 = yq2
+            .try_gemma4_q_norm_rope(true, &qw, 1e-6, &cos2, &sin2, 1, 2, 2, 4)
+            .unwrap();
+        let packed_t2 = match &*q_g4_t2.0.state() {
+            crate::array::State::Pending { prim: crate::array::Prim::View, inputs } => {
+                inputs[0].clone()
+            }
+            _ => panic!("expected View over FastQkvRmsNormRope at T=2"),
+        };
+        assert!(matches!(
+            &*packed_t2.0.state(),
+            crate::array::State::Pending { prim: crate::array::Prim::FastQkvRmsNormRope { .. }, .. }
+        ));
     }
 
     #[test]
