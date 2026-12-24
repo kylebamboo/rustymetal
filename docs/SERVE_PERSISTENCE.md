@@ -73,6 +73,10 @@ that fingerprint miss the lookup. With a matching fingerprint, hydration still c
 `idx_pool`, required key stores, and the key and latent shapes.
 [GLM-5 cache validation](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys)
 
+For a populated `glm_loop` cache, each DSA slot in the second or later pass must contain
+its own shape-checked MLA latent store. Those slots must omit indexer stores even when
+the cache is empty. [Looped GLM-5.4 cache validation](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla)
+
 For a shared radix trunk, slot saves write the logical trunk and tail rows in token order.
 Disk prompt-cache promotion attaches the receiving scheduler's owner ID before publishing
 the prefix to the RAM radix cache. Eligible slots can share that prefix on reuse.

@@ -183,22 +183,25 @@ inverse frequencies themselves:
     configured, then rotated with the query's table at the same absolute position. Only the new
     keys undergo this work. `Scaling::Dynamic` is refused with `Error::Unsupported` because the
     stored keys retain their rotation across appends. `kpool > 1` recomputes and rotates compressed
-    pools from the raw prefix. `try_top_k_long` delegates to `try_top_k` for `n_pool <= 4096` and
-    uses `Prim::QsaSelect` above that width. The long-row path scores at most 64 query rows per tile
-    with the tile's absolute offset. Selection uses `desc_key` with ties to lower index and emits
+    pools from the raw prefix. Causal selection uses `Prim::QsaSelect` at every scored pool width
+    and ranks only visible pools. The noncausal path uses `try_top_k_long`, which delegates to
+    `try_top_k` for `n_pool <= 4096`. Above that width the scoring path tiles at most 64 query rows
+    at a time, with each tile’s absolute offset. Selection uses `desc_key` with ties to lower index and emits
     ascending indices (`0-ULP` GPU == CPU). Evidence in `tests/glm54_dsa_indexer` covers `LayerNorm`,
     partial/interleaved RoPE, signed `weights_scale`, `4096`/`4097` long-row oracle, `Dynamic`
     refusal, `Yarn` crossing, MTP rewind capacity, and legacy cache rejection.
   - *`glm_loop` indexer Hadamard & split score factors (`glm5::loop_core`, `glm5::mix`, `glm5::kpool`):*
-    `glm_loop` / `glm_loop_text` default `partial_rotary_factor = 1.0`, leading interleaved RoPE
-    on `0..64` of `128`, biased `k_norm` LayerNorm `eps = 1e-6`, and `kpool = 1`. When
-    `hadamard == true`, the rotated leading slice is reordered from interleaved `(2j, 2j+1)` to
-    split-half `[even..., odd...]` before concatenating the unrotated tail, then a full-width
+    The generic RoPE config helper defaults `partial_rotary_factor` to `1.0` for HF
+    `glm_loop` / `glm_loop_text`. The GGUF indexer separately defaults to leading interleaved RoPE
+    over `min(64, index_head_dim)` of `index_head_dim` (default 128), biased `k_norm` LayerNorm
+    with `eps = 1e-6`, and `kpool = 1`. When Hadamard is enabled and RoPE uses interleaved
+    pairing, the rotated slice is reordered from `(2j, 2j+1)` to split-half
+    `[even..., odd...]` and rejoined with the unrotated channels in their original side, then a full-width
     radix-2 Walsh-Hadamard butterfly (`D` power of 2, scaled by `rsqrt(D)` in `F32`) runs on both
     `Q` and `K` followed by an activation-dtype round-trip (`try_astype(act_dt) -> try_astype(F32)`).
-    Scoring multiplies `Q · K^T` by `score_scale` (`128^-0.5` on `glm_loop`) in `F32` before ReLU
-    and multiplies `head_weights` by `weights_scale` (`32^-0.5` on `glm_loop`) in `F32` (`score_scale
-    == 1.0` omits the multiply for 0-ULP GLM-5.3 parity).
+    Scoring multiplies `Q · K^T` by `score_scale` (default `rsqrt(index_head_dim)`) in `F32` before
+    ReLU and multiplies `head_weights` by `weights_scale` (default `rsqrt(index_num_heads)`
+    for a configured indexer) in `F32`. A scale of `1.0` skips its multiply.
   - *`glm_loop` exit gate (`loop_region_gate_1_{0,1}`, `glm5::loop_core::apply_loop_region_gate`):*
     Applies weightless functional RMSNorm on the cycle-entry snapshot `x_prev` with
     `GATE_RMS_NORM_EPS = 2^-23` (`f32::from_bits(0x3400_0000)`). Under upstream BF16-compatible
@@ -206,7 +209,8 @@ inverse frequencies themselves:
     activation dtype `act`, projected by the scalar `[1, hidden]` weight + `[1]` bias with `F32`
     accumulation and rounded to `act`, passed through owned `F32` sigmoid and rounded to `act`,
     and blended via unfused `sub(h, x_prev)`, `mul(beta, diff)`, `add(x_prev, scaled)` each rounded
-    to `act` identically on both cycles `c = 0, 1` (`0-ULP` GPU == CPU). Evidence: `tests/glm54_loop`.
+    to `act` at every cycle exit. With `loop_gate_norm_cast_bf16 = false`, all these intermediates
+    stay in `F32` through the blend, followed by a single cast to `act`. Evidence: `tests/glm54_loop`.
 
 ## Evidence
 

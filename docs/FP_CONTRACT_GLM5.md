@@ -1,8 +1,9 @@
-# GLM-5 DSA indexer and MTP contract
+# GLM-5 DSA indexer, looped decoder, and MTP contract
 
-The hybrid GLM-5 loader handles the `glm5next` and `glm5-next` GGUF architecture tags.
-`glm_moe_dsa` dispatches through the DeepSeek2 loader. The rules below apply to the
-hybrid loader's main and MTP DSA blocks.
+The hybrid GLM-5 loader handles the `glm5next`, `glm5-next`, and `glm_loop` GGUF architecture tags.
+`glm_moe_dsa` uses DeepSeek2 unless it has indexer head-count or type metadata, or an
+`.indexer_q.weight` tensor. Those markers select the hybrid loader. The rules below cover
+that loader’s main and MTP DSA blocks.
 [Architecture tags](../crates/rustymetal/src/gguf/config.rs) · [Loader dispatch](../crates/rustymetal/src/gguf/model.rs)
 
 ## Projections and key preprocessing
@@ -13,8 +14,8 @@ hybrid loader's main and MTP DSA blocks.
   when the two widths coincide. Any other width is refused. `indexer_k` and
   `indexer_weights` always project `h_in`. The projections are widened to `F32`
   for indexer preprocessing and scoring.
-  [GGUF loader](../crates/rustymetal/src/gguf/glm5.rs) · [Projections](../crates/rustymetal/src/glm5/mix.rs)
-- A key norm weight with a bias selects `F32` LayerNorm. A weight alone selects
+  [GGUF loader](../crates/rustymetal/src/gguf/glm5/blocks.rs) · [Projections](../crates/rustymetal/src/glm5/mix.rs)
+- For unlooped GLM-5, a key norm weight with a bias selects `F32` LayerNorm. A weight alone selects
   RMSNorm. With neither tensor, key normalization is skipped. A bias alone is
   refused. `attention.index_k_norm_eps` (or `index_k_norm_eps`) defaults to `1e-6`
   for LayerNorm. The indexer rotates the configured leading or trailing channels
@@ -22,7 +23,9 @@ hybrid loader's main and MTP DSA blocks.
   head dimension. `attention.index_rope_traditional` (also `attention.indexer_rope_interleave`)
   and `attention.index_rope_at_tail` default to false, selecting split-half pairing
   and leading channels. The loader also accepts these suffixes without `attention.`.
-  `attention.index_weights_scale` (or `index_weights_scale`) defaults to `1.0`.
+  These rotation defaults are for unlooped GLM-5, as is the default `1.0` for both
+  `attention.index_weights_scale` and `attention.index_score_scale` (also accepted without
+  the `attention.` prefix).
   [RoPE and normalization contract](FP_CONTRACT_ROPE.md)
 - For `kpool == 1`, each new projected key is normalized when configured and
   rotated before append, including before the context reaches `top_k`. The
@@ -30,18 +33,20 @@ hybrid loader's main and MTP DSA blocks.
   `Scaling::Dynamic` is refused. For `kpool > 1`, complete pools are formed by
   adding raw keys in ascending token order in `F32` and multiplying by the `F32`
   reciprocal of `kpool`. The pool is then normalized when configured and rotated
-  at the first token's position. The default GGUF `index_kpool` is `4`.
+  at the first token's position. The unlooped GGUF default for `index_kpool` is `4`.
   [Pooling and scoring](../crates/rustymetal/src/glm5/kpool.rs) · [Cache layout](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys)
 
 ## Causal selection and sharing
 
-- For each pool `j`, score `sum_h(ReLU(q_h · k_j) * w_h)` in `F32`, applying the
-  configured `weights_scale` to the projected head weights before scoring. The
+- For each pool `j`, score `sum_h(ReLU(score_scale * (q_h · k_j)) * w_h)` in `F32`.
+  Apply `weights_scale` to the projected head weights before scoring. Both scale multiplies
+  are skipped when their respective factor is `1.0`. The
   ReLU keeps the dot only when it compares greater than zero. A query at absolute
   position `p` can select only pools `j < floor((p + 1) / kpool)`. The selected
   pool count is `min(n_pool, max(1, floor(top_k / kpool)))`. The selector gives
   ties to the lower index and emits the selected indices in ascending order.
-  Causal selections outside the visible range expand to sentinel `T_kv`. With
+  Causal selection uses `Prim::QsaSelect` over visible pools only. Unfilled output lanes carry
+  sentinel `T_kv`, even when a selected visible score is NaN. With
   `kpool > 1`, `always_select_tail` also appends the visible incomplete local
   tail. With no complete pools in the cache, selection returns the raw-key range
   and sparse MLA masks future positions. When tail selection is disabled but an
@@ -54,7 +59,7 @@ hybrid loader's main and MTP DSA blocks.
   cached group indices attends to those indices using its own MLA latent keys and
   skips its indexer. A grouped DSA layer with neither cached indices nor an
   indexer errors. Ragged batching tracks groups independently for each slot.
-  [Metadata parsing](../crates/rustymetal/src/gguf/glm5.rs) · [Single-slot forward](../crates/rustymetal/src/glm5/model.rs) · [Batched forward](../crates/rustymetal/src/glm5/batch_decode.rs)
+  [Metadata parsing](../crates/rustymetal/src/gguf/glm5/config.rs) · [Single-slot forward](../crates/rustymetal/src/glm5/model.rs) · [Batched forward](../crates/rustymetal/src/glm5/batch_decode.rs)
 - `index_share_for_mtp_iteration` defaults to false. When enabled, later draft
   iterations can reuse iteration zero's top-k for the same MTP block, taking the
   last `T_q` rows if there are enough rows. Otherwise the block runs its indexer.
@@ -64,3 +69,54 @@ hybrid loader's main and MTP DSA blocks.
   RoPE and legacy `idx_pool` refusals before running the cascade. Each block
   publishes new handles, length, and shared indices only after its graph is built.
   [Share lookup](../crates/rustymetal/src/glm5.rs) · [MTP forward and preflight](../crates/rustymetal/src/glm5/mtp.rs)
+
+## GLM-5.4 looped decoder
+
+- `glm_loop` defaults to two cycles, a 128-token Pass-2 window, and `hc_mult = 1`.
+  With 78 physical layers, the default core is `26..54`. Other layer counts need a
+  valid explicit range. The loader requires `loop_cycles >= 2`, a nonempty range
+  within the physical layers, a positive window, and `hc_mult == 1`. It reuses
+  the physical weights on each cycle and assigns separate logical cache slots,
+  giving 106 slots for the 78-layer layout. Later DSA passes use the same
+  physical layer’s Pass-1 KV and selection plus their own causal window.
+  A dense Pass-1 DSA block supplies a full-prefix index table, masked causally
+  by Two-Bank Sparse MLA. A missing Pass-1 snapshot is an error.
+  [Schedule and snapshot](../crates/rustymetal/src/glm5/loop_core.rs) ·
+  [Cache and Two-Bank arithmetic](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla)
+- Every cycle needs one unquantized `F32`, `F16`, or `BF16` gate weight `[1, hidden_size]`
+  and bias `[1]`. Aliases use either `loop_region_gate_1_{c}` or `loop_damp_gates.{c}`
+  with an empty, `model.`, or `model.language_model.` prefix. Missing pairs, duplicate
+  aliases for the same tensor, and wrong shapes are refused. At cycle exit, the scalar
+  gate blends `x_prev + beta * (h - x_prev)` with the activation-dtype boundaries in the
+  [RoPE and gate contract](FP_CONTRACT_ROPE.md).
+  [Gate loader](../crates/rustymetal/src/gguf/glm5/blocks.rs)
+- Looped models require `index_kpool = 1` and biased key LayerNorm for each loaded
+  indexer, including MTP. For the `glm_loop` tag, defaults include head width 128,
+  leading interleaved RoPE over `min(64, index_head_dim)` channels, full-width Hadamard
+  preprocessing, and `top_k = 2048`. The default score scale is
+  `rsqrt(index_head_dim)`, and the default projected-weight scale is
+  `rsqrt(index_num_heads)` when indexer heads are configured.
+  [GGUF metadata](../crates/rustymetal/src/gguf/glm5/config.rs) ·
+  [RoPE and Hadamard order](FP_CONTRACT_ROPE.md)
+
+### Streaming Hugging Face conversion
+
+The converter recognizes `model_type` `glm_loop` or `glm_loop_text` at the root or in
+`text_config`, or `architectures[0]` `GlmLoopForCausalLM` or
+`GlmLoopForConditionalGeneration`. It emits a text GGUF tagged `glm_loop`, preserving
+gate source dtypes and names in canonical `loop_region_gate_1_{c}.{weight,bias}` form.
+It skips `model.visual.*` and `visual.*` tensors and maps inline NextN blocks when
+present. Before tensor streaming it requires both key norm tensors for every
+planned `indexer_q.weight`, including those in MTP blocks. It accepts `default` or
+`yarn` RoPE types when specified. The output type is `f16`, `bf16`, or `f32`.
+
+Unstacked routed experts stream in ascending expert ID order into 3-D GGUF tensors.
+For `F8_E4M3` expert weights the companion `weight_scale_inv` must be `U8` or
+`F8_E8M0`. Each scale covers 32 contiguous input columns and either one output
+row or a group of 32 output rows. The converter multiplies the decoded float by
+`2^(e - 127)` in `F32` (two ordered multiplies for `e < 2`), then encodes to the
+requested outtype. Scale byte `0xff`, nonfinite decoded values, and scale tensors
+on float unstacked experts are refused. The destination is replaced after the writer
+finishes successfully.
+[Converter](../crates/rustymetal/src/hf_to_gguf/glm_loop/mod.rs) ·
+[Expert decoding and streaming](../crates/rustymetal/src/hf_to_gguf/glm_loop/io.rs)

@@ -255,8 +255,8 @@ Exact CPU latent KV views and Fast split-K NaN propagation through the vector an
 [Multi-head latent attention (MLA)](fp-contract/attention.md#multi-head-latent-attention-mla).
 
 [Fast split-K Radix-Trunk MMA](fp-contract/attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
-covers T1 dispatch, the trunk and tail partials, and the ordered merge. [GLM-5 DSA indexer and MTP](FP_CONTRACT_GLM5.md)
-covers GGUF routing, query-LoRA inputs, causal top-k, and index sharing.
+covers T1 dispatch, the trunk and tail partials, and the ordered merge. [GLM-5 DSA indexer, looped decoder, and MTP](FP_CONTRACT_GLM5.md)
+covers GGUF routing, query-LoRA inputs, causal top-k, index sharing, loop gates, and streaming conversion.
 
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
@@ -323,6 +323,7 @@ Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype
 
 [Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk) covers the native-F16 shared prefix and slot-private tails.
 [Persisted GLM-5 DSA indexer keys](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys) covers the `kpool == 1` layout and hydration checks.
+[GLM-5.4 looped KV storage and Two-Bank Sparse MLA](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla) covers logical slots, bank ordering, and the query-chunk sizing target.
 Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)
@@ -341,7 +342,7 @@ residuals, and the mixed-precision HF safetensors loader / streaming `hf-to-gguf
 5:1 SWA / global `k_eq_v` attention, proportional RoPE, parallel Dense + 128E MoE, and SPM-BPE tokenizer / QLoRA:
 [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md). Mixtral (`mixtral` / `llama` MoE, incl. legacy split-expert GGUF)
 and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE check):
-[FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md). Kimi-Linear (`kimi-linear`) KDA + NoPE MLA, no RoPE, sigmoid-routed MoE: [FP_CONTRACT_KIMI_LINEAR.md](FP_CONTRACT_KIMI_LINEAR.md). LFM2 (`lfm2` / `lfm2moe`) gated short convolutions and GQA on the Nemotron-H block stack: [FP_CONTRACT_LFM2.md](FP_CONTRACT_LFM2.md). MiniCPM5 (`minicpm5_moe`) gated attention and sigmoid MoE: [FP_CONTRACT_MINICPM5.md](FP_CONTRACT_MINICPM5.md). Nanbeige (`nanbeige`) looped Llama (physical blocks run `num_loops` times, one KV slot per logical layer): [FP_CONTRACT_NANBEIGE.md](FP_CONTRACT_NANBEIGE.md). Nemotron-H (`nemotron_h` / `nemotron_h_moe`) Mamba2 hybrid with squared-ReLU MLP: [FP_CONTRACT_NEMOTRON_H.md](FP_CONTRACT_NEMOTRON_H.md). NemoChonk (`nemochonk`, Mistral 5 Nano & Flash) 3-stream wide residual, GDP-3, shortcut latent MoE and NoPE DSA (T2 only in Slice 1): [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md). BERT & `nomic-bert` bidirectional encoders, owned
+[FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md). Kimi-Linear (`kimi-linear`) KDA + NoPE MLA, no RoPE, sigmoid-routed MoE: [FP_CONTRACT_KIMI_LINEAR.md](FP_CONTRACT_KIMI_LINEAR.md). LFM2 (`lfm2` / `lfm2moe`) gated short convolutions and GQA on the Nemotron-H block stack, including T1 ShortConv decode and 0-ULP ShortConv prefill against the standalone T2 convolution on the same inputs: [FP_CONTRACT_LFM2.md](FP_CONTRACT_LFM2.md). MiniCPM5 (`minicpm5_moe`) gated attention and sigmoid MoE: [FP_CONTRACT_MINICPM5.md](FP_CONTRACT_MINICPM5.md). Nanbeige (`nanbeige`) looped Llama (physical blocks run `num_loops` times, one KV slot per logical layer): [FP_CONTRACT_NANBEIGE.md](FP_CONTRACT_NANBEIGE.md). Nemotron-H (`nemotron_h` / `nemotron_h_moe`) Mamba2 hybrid with squared-ReLU MLP: [FP_CONTRACT_NEMOTRON_H.md](FP_CONTRACT_NEMOTRON_H.md). NemoChonk (`nemochonk`, Mistral 5 Nano & Flash) 3-stream wide residual, GDP-3, shortcut latent MoE and NoPE DSA (T2 only in Slice 1): [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md). BERT & `nomic-bert` bidirectional encoders, owned
 `erf_f32`/`gelu_erf_f32` (and `tanh` GELU for GGUF `bert`), pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizers:
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
 T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):

@@ -22,6 +22,11 @@ and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md).
 - `rustymetal::imatrix`: imatrix files (GGUF and legacy `.dat`) and native collector (`rustymetal imatrix`), pinned in [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
 - `rustymetal::hf_to_gguf`: safetensors directory to GGUF (dense `Llama`/`Qwen2`/`Qwen3`, MoE `Qwen2Moe`/`Qwen3Moe`, Qwen3.5 hybrid `Qwen35`/`Qwen35Moe`, Mistral Small 4 (`Mistral4ForCausalLM` or `Mistral3ForConditionalGeneration` with a `mistral4` text config; FP8 `quantization_config` refused), NemoChonk (`model_type` `nemochonk` / `nemotron_shortcut` on the root or `text_config`, or the `NemoChonk*` / `NemotronShortcut*` causal and conditional architectures; streamed by `hf_to_gguf/nemochonk.rs`, default pre-tokenizer `tekken`, `consolidated-*.safetensors` refused), and the bidirectional encoders `bert`/`roberta`/`nomic-bert`/`t5encoder`/`gemma-embedding` with the SentenceTransformers layout - see [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md)).
 
+Float `hf-to-gguf` and `quantize --type f16|bf16|f32` also stream GLM-5.4 `glm_loop`
+checkpoints, including dequantisation of MXFP8 routed experts. The shared GGUF K-mix
+architecture list below does not include `glm_loop`.
+[GLM-5 conversion contract](FP_CONTRACT_GLM5.md#streaming-hugging-face-conversion)
+
 This document records how llama.cpp quantises, what has to match for the bytes to agree, and how
 closely we match it.
 

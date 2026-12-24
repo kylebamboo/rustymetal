@@ -81,12 +81,13 @@ order. Context shift materialises those rows before rotating and replacing the c
 Looped `Glm5Next` models allocate
 `cache_slots = num_layers + (loop_cycles - 1) * (loop_end - loop_start)` logical KV slots (`106`
 for `78` physical layers with `26..54` looped twice): Prelude `0..26`, Pass 1 `26..54`, Pass 2
-`54..82`, Coda `82..106`. Pass 2 skips the indexer completely, writes zero `idx_k`/`idx_pool`,
-never mutates Pass 1 `mla_kv[26..54]`, and appends its own positional latent rows via
-`KvCache::mla_append(54 + j)` (full `truncate_stateless` / `truncate_speculative` / `persist` / CoW
-compatibility). On persisted restore (`validate_hydrated_idx_cache`), every DSA Pass-2 slot in a
-populated cache (`len > 0`) MUST carry a valid shaped `mla_kv` store (missing Pass-2 `mla_kv`
-returns `Error::Format`; empty `len == 0` caches remain legal) and zero indexer stores.
+`54..82`, Coda `82..106`. DSA in Pass 2 and later skips the indexer. Each pass reads the paired Pass-1
+snapshot and appends its own latent rows via `KvCache::mla_append(slot)`. On persisted restore
+(`validate_hydrated_idx_cache`), each later-pass DSA slot must omit `idx_k` and `idx_pool`.
+A populated cache (`len > 0`) must provide `mla_kv` with shape
+`[B >= 1, 1, cap >= len, kv_lora_rank + qk_rope_head_dim]`. Empty caches may omit that store.
+A missing required store, a malformed shape, or an indexer store in these slots returns
+`Error::Format`.
 
 At attend time, Pass 2 slices `kv_p2_active = active.try_slice(2, swa_lo, offset + t)`
 where `swa_lo = offset.saturating_sub(W - 1)` (length `<= (W - 1) + T_q`, never trimmed to `W` before
@@ -94,30 +95,32 @@ attention when `T_q > W`). Causal indexer pool/key selection (`glm5::kpool`, `Pr
 ranks strictly visible positions `0..nv` (`nv = min((offset + i + 1) / kpool, n_pool)`) so
 causally-excluded future entries never enter Top-K and never outrank visible `NaN`s.
 `dsa_two_bank_sparse_mla` concatenates fixed-`W` `[Bank 2 (W) || Bank 1 (K1)]`
-without cross-bank deduplication (Bank 2 lanes `0..W-1` hold strict causal SWA `q - (W - 1) <= k <= q`
-in ascending position order followed by masked sentinels; Bank 1 starts at fixed lane `W % 256` with
-Pass 1's sorted ascending causal selection followed by trailing masked sentinels), widens `Q` and `KV`
-to `F32` in `[q_c, H, D_k]` chunks, explicitly zeros masked `V` rows (`try_where(valid, v, +0.0)`)
-before `probs @ V_cat`, canonicalizes `-0.0f32` to `+0.0f32` on the `F32` `probs @ V_cat` output
-via `+ 0.0f32` (preserving every finite nonzero, `±Inf`, and `NaN` bit while making signed zero
-strictly invariant to trailing masked Bank-1 sentinel counts across any `K1` prefix schedule), and
-runs one joint `F32` softmax, `F32` `probs @ V_cat`, and `F32` `W_UV` up-projection before the
-single cast to query dtype (`0-ULP` GPU == CPU; chunked prefill `200+200+1+1+1 == 403` and
-`batch_decode == forward` `0-ULP`).
+without cross-bank deduplication. Bank 2 occupies the first `W` lanes and holds strict causal
+SWA positions `max(0, q - (W - 1)) <= k <= q` in ascending order followed by masked sentinels. Bank 1 begins at logical lane `W`
+and gathers Pass 1’s supplied indices in order. The operator
+masks out-of-range and future Bank-1 entries. It widens both bank inputs and each query chunk
+to `F32`, computes scaled scores, and applies a joint softmax with masked scores set to `-Inf`.
+It explicitly sets masked `V` rows to `+0.0` before `probs @ V_cat`. A subsequent `F32` add of
+`+0.0` changes `-0.0` to `+0.0` and stores a canonical NaN for any NaN result.
+The `F32` `W_UV` up-projection runs before the single cast to query dtype. Regression fixtures
+cover signed-zero invariance under different trailing sentinel counts, 0-ULP CPU/GPU parity,
+`200+200+1+1+1` versus `403` prefill, and batched versus single-slot forward. The operator refuses a Bank-1 length or
+`offset + T_q` above `2^24`, the exact position range used for F32 comparisons.
 
 **Chunk scratch vs full-prefix staging budget (`sparse_mla_q_chunk`):**
 `q_c = (32 MiB / bytes_per_q).clamp(1, T_q)` uses `32 MiB` as the per-chunk sizing target with a
 `q_c >= 1` single-query floor (so valid extreme shapes such as `W = 8192` execute at `q_c = 1`
-rather than refusing). It budgets all simultaneously live per-chunk `F32` buffers: Bank-1/Bank-2
+rather than refusing). Its estimate counts the following per-chunk `F32` buffers: Bank-1/Bank-2
 gathers + `Concat` output (`2 * K_tot * D_k`, or `1 * K_sel * D_k` for single-bank `dsa_sparse_mla`),
 masked `V` (`K_tot * D_v`), score/prob buffers (`4 * H * K_tot`), and chunk `Q`/`O` (`H * (D_k +
 2 * D_v)` for Two-Bank including the `+0.0f32` canonicalization output, `H * (D_k + D_v)` for
 single-bank). At full GLM-5.4 width (`H=64, Dk=576, Dv=512, W=128, K1=2048 -> K_tot=2176`),
 `bytes_per_q = 16.33 MiB` gives `q_c = 1` (`16.33 MiB <= 32 MiB` live chunk scratch). Multi-chunk
 loops (`T_q > q_c`) realize each chunk output (`o_c.eval()`) at the chunk boundary so per-chunk
-scratch is freed between chunks rather than accumulating across lazy chunks. Full-prefix Pass-1
-`F32` staging (`kv1_pad: [T_kv + 1, D_k]`, `~2.25 KiB/token`, e.g. `~4.5 MiB` at `T_kv = 2048`) is
-allocated once per sequence outside the chunk loop and accounted separately.
+scratch can be released before the next chunk. Per-sequence staging outside this estimate includes
+`kv1_pad: [T_kv + 1, D_k]` and `kv2_pad: [T_swa_slice + 1, D_k]` in `F32`, and the Bank-1
+position table `[T_kv + 1, 1]`. At `D_k = 576`, each padded KV row takes `2.25 KiB`.
+The estimate covers neither retained chunk results nor the full-call allocation peak.
 [Two-Bank Sparse MLA](../../crates/rustymetal/src/mla/two_bank.rs) · Evidence: `tests/glm54_loop`.
 
 ### Window-mode visible keys
