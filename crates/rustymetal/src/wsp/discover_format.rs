@@ -120,6 +120,10 @@ fn le_bytes_to_f32_vec(key: &str, raw: &[u8]) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+fn is_lower_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 fn parse_target_prefix(name: &str) -> Result<(usize, EditModule)> {
     let rest = name
         .strip_prefix("layer")
@@ -159,6 +163,19 @@ pub fn save_lowrank_edit_v1_atomic(
         return Err(Error::InvalidArgument("wsp lowrank-edit: refusing to write empty target set".into()));
     }
 
+    if !is_lower_sha256_hex(&edit.meta.w0_sha256) {
+        return Err(Error::InvalidArgument(format!(
+            "wsp lowrank-edit: w0_sha256 must be 64 lowercase hex digits, got {:?}",
+            edit.meta.w0_sha256
+        )));
+    }
+    if edit.meta.exec_mode != "exact" {
+        return Err(Error::InvalidArgument(format!(
+            "wsp lowrank-edit: exec_mode must be \"exact\", got {:?}",
+            edit.meta.exec_mode
+        )));
+    }
+
     let mut sorted = edit.targets.clone();
     sorted.sort_by(|a, b| a.layer.cmp(&b.layer).then_with(|| a.module.cmp(&b.module)));
 
@@ -177,7 +194,13 @@ pub fn save_lowrank_edit_v1_atomic(
                 t.name, t.out_features, t.in_features
             )));
         }
-        if t.p_f32.len() != t.out_features * t.rank || t.q_f32.len() != t.in_features * t.rank {
+        let want_p = t.out_features.checked_mul(t.rank).ok_or_else(|| {
+            Error::InvalidArgument(format!("wsp lowrank-edit: target {:?} P element count overflow", t.name))
+        })?;
+        let want_q = t.in_features.checked_mul(t.rank).ok_or_else(|| {
+            Error::InvalidArgument(format!("wsp lowrank-edit: target {:?} Q element count overflow", t.name))
+        })?;
+        if t.p_f32.len() != want_p || t.q_f32.len() != want_q {
             return Err(Error::InvalidArgument(format!(
                 "wsp lowrank-edit: target {:?} factor length mismatch",
                 t.name
@@ -237,8 +260,15 @@ pub fn load_lowrank_edit_v1(path: &Path, expected_w0_sha256: Option<&str>) -> Re
     if format != LOWRANK_EDIT_FORMAT_VERSION {
         return Err(bad("rustymetal.format"));
     }
+    if req("factor_layout")? != "dim_by_r" {
+        return Err(bad("factor_layout"));
+    }
+    let exec_mode = req("exec_mode")?;
+    if exec_mode != "exact" {
+        return Err(bad("exec_mode"));
+    }
     let w0_sha256 = req("w0_sha256")?;
-    if w0_sha256.len() != 64 || !w0_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_lower_sha256_hex(w0_sha256) {
         return Err(bad("w0_sha256"));
     }
     if let Some(want) = expected_w0_sha256
@@ -319,13 +349,15 @@ pub fn load_lowrank_edit_v1(path: &Path, expected_w0_sha256: Option<&str>) -> Re
         });
     }
 
+    targets.sort_by(|a, b| a.layer.cmp(&b.layer).then_with(|| a.module.cmp(&b.module)));
+
     let meta = LowRankEditMetadata {
         format: format.to_string(),
         w0_sha256: w0_sha256.to_string(),
         rank,
         targets: region_map,
         model_arch: meta_map.get("model_arch").copied().unwrap_or("glm_loop").to_string(),
-        exec_mode: meta_map.get("exec_mode").copied().unwrap_or("exact").to_string(),
+        exec_mode: exec_mode.to_string(),
         harmful_sha256: meta_map.get("harmful_sha256").copied().unwrap_or("").to_string(),
         benign_sha256: meta_map.get("benign_sha256").copied().unwrap_or("").to_string(),
         tokenizer_sha256: meta_map.get("tokenizer_sha256").copied().unwrap_or("").to_string(),
@@ -418,6 +450,49 @@ mod tests {
             err.to_string(),
             format!("invalid argument: wsp lowrank-edit: {} W0 digest mismatch (edit {w0}, loaded model {wrong})", path.display())
         );
+
+        // Numeric (layer, module) ordering: layer2 precedes layer10 despite lexicographic key order.
+        let mut ord_map = BTreeMap::new();
+        ord_map.insert("layer10.self_attn.o_proj".into(), DiscoverRegion::Loop);
+        ord_map.insert("layer2.self_attn.o_proj".into(), DiscoverRegion::Loop);
+        let ord_edit = LowRankEditV1 {
+            meta: LowRankEditMetadata { targets: ord_map, ..edit.meta.clone() },
+            targets: vec![
+                LowRankEditTarget { name: "layer10.self_attn.o_proj".into(), layer: 10, ..edit.targets[0].clone() },
+                LowRankEditTarget { name: "layer2.self_attn.o_proj".into(), layer: 2, ..edit.targets[0].clone() },
+            ],
+        };
+        let ord_path = dir.join("ord.safetensors");
+        save_lowrank_edit_v1_atomic(&ord_path, &ord_edit, &[]).unwrap();
+        let ord_loaded = load_lowrank_edit_v1(&ord_path, Some(&w0)).unwrap();
+        assert_eq!(ord_loaded.targets[0].layer, 2);
+        assert_eq!(ord_loaded.targets[1].layer, 10);
+
+        // Strict validation: reject bad/missing factor_layout, bad/missing exec_mode, uppercase w0.
+        let p_bytes = f32_slice_to_le_bytes(&[0.25_f32; 8]).unwrap();
+        let q_bytes = f32_slice_to_le_bytes(&[-0.5_f32; 12]).unwrap();
+        let t_refs: Vec<(&str, &str, &[usize], &[u8])> = vec![
+            ("layer2.self_attn.o_proj.P", "F32", &[4, 2], &p_bytes),
+            ("layer2.self_attn.o_proj.Q", "F32", &[6, 2], &q_bytes),
+        ];
+        let t_json = "{\"layer2.self_attn.o_proj\":\"loop\"}";
+        let upper_w0 = "A".repeat(64);
+        for (tag, bad_meta, expect_key) in [
+            ("bad-layout", vec![("rustymetal.format", "wsp-lowrank-edit-v1"), ("factor_layout", "r_by_dim"), ("exec_mode", "exact"), ("w0_sha256", w0.as_str()), ("rank", "2"), ("targets", t_json)], "factor_layout"),
+            ("missing-layout", vec![("rustymetal.format", "wsp-lowrank-edit-v1"), ("exec_mode", "exact"), ("w0_sha256", w0.as_str()), ("rank", "2"), ("targets", t_json)], "factor_layout"),
+            ("bad-exec", vec![("rustymetal.format", "wsp-lowrank-edit-v1"), ("factor_layout", "dim_by_r"), ("exec_mode", "fast"), ("w0_sha256", w0.as_str()), ("rank", "2"), ("targets", t_json)], "exec_mode"),
+            ("missing-exec", vec![("rustymetal.format", "wsp-lowrank-edit-v1"), ("factor_layout", "dim_by_r"), ("w0_sha256", w0.as_str()), ("rank", "2"), ("targets", t_json)], "exec_mode"),
+            ("upper-w0", vec![("rustymetal.format", "wsp-lowrank-edit-v1"), ("factor_layout", "dim_by_r"), ("exec_mode", "exact"), ("w0_sha256", upper_w0.as_str()), ("rank", "2"), ("targets", t_json)], "w0_sha256"),
+        ] {
+            let bp = dir.join(format!("{tag}.safetensors"));
+            let raw = encode_raw_safetensors(&t_refs, &bad_meta).unwrap();
+            std::fs::write(&bp, raw).unwrap();
+            let err = load_lowrank_edit_v1(&bp, None).unwrap_err();
+            assert!(
+                matches!(err, Error::Format(ref m) if m.contains(expect_key)),
+                "{tag}: expected Error::Format for {expect_key}, got {err:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

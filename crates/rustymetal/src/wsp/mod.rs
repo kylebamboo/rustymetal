@@ -54,7 +54,10 @@ pub use edit_bundle::{
     save_edit_bundle_safetensors_with_dtype,
 };
 pub use identity::{W0Identity, WSP_EXPORT_METADATA_KEY};
-pub use discover::{DISCOVER_MOE_CHUNK_TOKENS, DiscoverOpts, DiscoverReport, run_streaming_discover_dir};
+pub use discover::{
+    DISCOVER_MOE_CHUNK_TOKENS, DiscoverOpts, DiscoverReport, run_streaming_discover_dir,
+    run_streaming_discover_dir_with_final_hidden,
+};
 pub use discover_format::{
     DEFAULT_DISCOVER_MAX_RANK, DEFAULT_DISCOVER_RANK, DiscoverRegion, LOWRANK_EDIT_FORMAT_VERSION,
     LowRankEditMetadata, LowRankEditTarget, LowRankEditV1, MAX_DISCOVER_ACCUM_BYTES,

@@ -5,8 +5,8 @@
 //! `M = 8192` MoE activation scratch, `< 25 MiB` accumulator RAM) across GLM-5.4 (`glm_loop`):
 //! `Prelude (0..loop_start)` -> `Loop (loop_cycles x loop_start..loop_end)` ->
 //! `Coda (loop_end..num_layers)` -> optional `MTP (layers.{num_layers})`, computes T0 `f64`
-//! rank-`r` SVD over `self_attn.o_proj`, `mlp.shared_experts.down_proj`, and `layers.78` MTP,
-//! and atomically writes `wsp-lowrank-edit-v1`.
+//! rank-`r` weight-aware SVD over `self_attn.o_proj`, `mlp.shared_experts.down_proj`, and
+//! `layers.78` MTP, and atomically writes `wsp-lowrank-edit-v1`.
 
 use super::atomic_io::{check_write_destination, read_bounded_file};
 use super::discover_format::{
@@ -15,7 +15,7 @@ use super::discover_format::{
 };
 use super::discover_pass::{
     AccumBudget, accumulate_or_finalize_target, build_layer_plan, forward_ffn_chunked_exact,
-    load_loop_gates_unmapped, run_dsa_step_exact,
+    load_loop_gates_unmapped, preflight_discover_accum_budget, push_zero_target, run_dsa_step_exact,
 };
 use super::edit_bundle::EditModule;
 use super::identity::MAX_W0_CONFIG_BYTES;
@@ -87,11 +87,47 @@ pub struct DiscoverReport {
     pub peak_accum_bytes: usize,
 }
 
+fn collect_target_dims(
+    catalog: &ShardCatalog,
+    prefix: &str,
+    layers: impl IntoIterator<Item = usize>,
+) -> Result<Vec<(usize, usize)>> {
+    let mut dims = Vec::new();
+    for l in layers {
+        let o_key = format!("{prefix}layers.{l}.self_attn.o_proj.weight");
+        let o_ct = catalog
+            .get(&o_key)
+            .ok_or_else(|| Error::Format(format!("wsp discover: missing target tensor {o_key:?}")))?;
+        let &[out_d, in_d] = o_ct.info.shape.as_slice() else {
+            return Err(Error::Format(format!("wsp discover: {o_key:?} expected 2-D shape")));
+        };
+        dims.push((out_d, in_d));
+        let sh_key = format!("{prefix}layers.{l}.mlp.shared_experts.down_proj.weight");
+        if let Some(sh_ct) = catalog.get(&sh_key) {
+            let &[so, si] = sh_ct.info.shape.as_slice() else {
+                return Err(Error::Format(format!("wsp discover: {sh_key:?} expected 2-D shape")));
+            };
+            dims.push((so, si));
+        }
+    }
+    Ok(dims)
+}
+
 /// Stream one batched contrastive forward pass (`ExecMode::Exact`, `F_NOCACHE` `StreamRing`) over
-/// a `glm_loop` safetensors directory, compute T0 `f64` rank-`r` SVD over `self_attn.o_proj`,
-/// `mlp.shared_experts.down_proj`, and optional `layers.{num_layers}` MTP, and atomically write
-/// `wsp-lowrank-edit-v1`.
+/// a `glm_loop` safetensors directory, compute T0 `f64` rank-`r` weight-aware SVD over
+/// `self_attn.o_proj`, `mlp.shared_experts.down_proj`, and optional `layers.{num_layers}` MTP,
+/// and atomically write `wsp-lowrank-edit-v1`.
 pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport> {
+    let (rep, _xh, _xb) = run_streaming_discover_dir_with_final_hidden(opts)?;
+    Ok(rep)
+}
+
+/// Same as [`run_streaming_discover_dir`], also returning post-coda `(x_h, x_b)` hidden states
+/// for bitwise `0-ULP` parity verification against ordinary [`crate::nn::LlamaModel`] `Exact` forward.
+#[doc(hidden)]
+pub fn run_streaming_discover_dir_with_final_hidden(
+    opts: &DiscoverOpts,
+) -> Result<(DiscoverReport, Array, Array)> {
     if opts.max_rank == 0 || opts.rank == 0 || opts.rank > opts.max_rank {
         return Err(Error::InvalidArgument(format!(
             "wsp discover: rank {} must be in 1..={} (--max-rank)",
@@ -120,7 +156,7 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
         loop_end: gcfg.loop_end,
         loop_cycles: gcfg.loop_cycles,
         loop_swa_window: gcfg.loop_swa_window,
-        loop_gate_norm_cast_bf16: true,
+        loop_gate_norm_cast_bf16: gcfg.loop_gate_norm_cast_bf16,
     };
 
     let (harmful_prompts, harmful_sha256) = read_prompts_jsonl(&opts.harmful_path)?;
@@ -138,6 +174,16 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
     } else {
         return Err(Error::Format("wsp discover: checkpoint lacks embed_tokens.weight".into()));
     };
+
+    // Validate loop gates BEFORE allocating schedule or ring (rejects huge/duplicate loop_cycles).
+    let loop_gates = load_loop_gates_unmapped(&catalog, gcfg.loop_cycles, gcfg.hidden, opts.device)?;
+    let core_len = loop_cfg.core_len();
+    let last_loop_slot = gcfg
+        .loop_cycles
+        .checked_mul(core_len)
+        .and_then(|n| gcfg.loop_start.checked_add(n))
+        .and_then(|n| n.checked_sub(1))
+        .ok_or_else(|| Error::Format("wsp discover: loop schedule slot count overflow".into()))?;
 
     let mut phys_plans: Vec<LayerLoadPlan> = Vec::with_capacity(spec.num_layers);
     for l in 0..spec.num_layers {
@@ -173,7 +219,15 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
         None
     };
 
-    let loop_gates = load_loop_gates_unmapped(&catalog, gcfg.loop_cycles, gcfg.hidden, opts.device)?;
+    // Pre-ring `< 25 MiB` accumulator budget check across all loop / coda / mtp78 target widths.
+    let loop_dims = collect_target_dims(&catalog, prefix, gcfg.loop_start..gcfg.loop_end)?;
+    let mut all_dims = loop_dims.clone();
+    all_dims.extend(collect_target_dims(&catalog, prefix, gcfg.loop_end..spec.num_layers)?);
+    if has_mtp {
+        all_dims.extend(collect_target_dims(&catalog, prefix, std::iter::once(mtp_layer_idx))?);
+    }
+    let _min_carry = preflight_discover_accum_budget(&loop_dims, &all_dims, opts.rank)?;
+
     let final_norm = if has_mtp {
         let w = catalog.read_array_unmapped(&format!("{prefix}norm.weight"), opts.device)?;
         Some(RmsNorm { weight: w, eps: gcfg.rms_eps, zc_raw: None })
@@ -194,35 +248,31 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
     }
     let slot_bytes = plans.iter().map(|p| p.total_bytes).max().unwrap_or(1).max(1);
 
+    // Embed prompts + shifted MTP next-tokens (strictly preserving mtp_len = sl.saturating_sub(1)).
     let (mut x_h, mut x_b, emb_mtp_h, emb_mtp_b, mtp_s, mtp_sl_h, mtp_sl_b) = {
         let embed_w = catalog.read_array_unmapped(embed_name, opts.device)?;
         let emb = Embedding(Linear::Dense { w: embed_w, bias: None }, false);
         let xh = emb.forward(&tok_h, opts.device)?.try_reshape(&[bh, opts.seq_len, gcfg.hidden])?;
         let xb = emb.forward(&tok_b, opts.device)?.try_reshape(&[bb, opts.seq_len, gcfg.hidden])?;
-        if has_mtp {
-            let (ms, next_h, next_b, slh, slb) = if opts.seq_len >= 2 {
-                let ms = opts.seq_len - 1;
-                let mut nh = Vec::with_capacity(bh * ms);
-                for r in 0..bh {
-                    nh.extend_from_slice(&tok_h[r * opts.seq_len + 1..(r + 1) * opts.seq_len]);
-                }
-                let mut nb = Vec::with_capacity(bb * ms);
-                for r in 0..bb {
-                    nb.extend_from_slice(&tok_b[r * opts.seq_len + 1..(r + 1) * opts.seq_len]);
-                }
-                let slh: Vec<u32> = seq_lens_h.iter().map(|&l| l.saturating_sub(1).clamp(1, ms as u32)).collect();
-                let slb: Vec<u32> = seq_lens_b.iter().map(|&l| l.saturating_sub(1).clamp(1, ms as u32)).collect();
-                (ms, nh, nb, slh, slb)
-            } else {
-                (1, tok_h.clone(), tok_b.clone(), seq_lens_h.clone(), seq_lens_b.clone())
-            };
-            let emh = emb.forward(&next_h, opts.device)?.try_reshape(&[bh, ms, gcfg.hidden])?;
-            let emb_b = emb.forward(&next_b, opts.device)?.try_reshape(&[bb, ms, gcfg.hidden])?;
+        if has_mtp && opts.seq_len >= 2 {
+            let ms = opts.seq_len - 1;
+            let mut nh = Vec::with_capacity(bh * ms);
+            for r in 0..bh {
+                nh.extend_from_slice(&tok_h[r * opts.seq_len + 1..(r + 1) * opts.seq_len]);
+            }
+            let mut nb = Vec::with_capacity(bb * ms);
+            for r in 0..bb {
+                nb.extend_from_slice(&tok_b[r * opts.seq_len + 1..(r + 1) * opts.seq_len]);
+            }
+            let slh: Vec<u32> = seq_lens_h.iter().map(|&l| l.saturating_sub(1).min(ms as u32)).collect();
+            let slb: Vec<u32> = seq_lens_b.iter().map(|&l| l.saturating_sub(1).min(ms as u32)).collect();
+            let emh = emb.forward(&nh, opts.device)?.try_reshape(&[bh, ms, gcfg.hidden])?;
+            let emb_b = emb.forward(&nb, opts.device)?.try_reshape(&[bb, ms, gcfg.hidden])?;
             crate::eval(&[&xh, &xb, &emh, &emb_b])?;
             (xh, xb, Some(emh), Some(emb_b), ms, slh, slb)
         } else {
             crate::eval(&[&xh, &xb])?;
-            (xh, xb, None, None, 0, Vec::new(), Vec::new())
+            (xh, xb, None, None, 0, vec![0u32; bh], vec![0u32; bb])
         }
     };
 
@@ -241,7 +291,6 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
         next_submit += 1;
     }
 
-    let core_len = loop_cfg.core_len();
     let mut pass1_kv_h: Vec<Option<Array>> = vec![None; core_len];
     let mut pass1_topk_h: Vec<Option<Array>> = vec![None; core_len];
     let mut pass1_kv_b: Vec<Option<Array>> = vec![None; core_len];
@@ -253,7 +302,6 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
     let mut budget = AccumBudget::new();
     let mut targets: Vec<LowRankEditTarget> = Vec::new();
     let final_loop_cycle = gcfg.loop_cycles - 1;
-    let last_loop_slot = gcfg.loop_start + gcfg.loop_cycles * core_len - 1;
 
     for step in &schedule {
         let lease = ring.acquire()?;
@@ -327,8 +375,8 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
                 let gate = loop_gates
                     .get(gate_c)
                     .ok_or_else(|| Error::Internal(format!("discover: loop_gate {gate_c} out of range")))?;
-                out_h = apply_loop_region_gate(&x_in_h, &out_h, gate, true)?;
-                out_b = apply_loop_region_gate(&x_in_b, &out_b, gate, true)?;
+                out_h = apply_loop_region_gate(&x_in_h, &out_h, gate, gcfg.loop_gate_norm_cast_bf16)?;
+                out_b = apply_loop_region_gate(&x_in_b, &out_b, gate, gcfg.loop_gate_norm_cast_bf16)?;
             }
             crate::eval(&[&out_h, &out_b])?;
             (out_h, out_b)
@@ -348,23 +396,36 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
         }
     }
 
-    if has_mtp
-        && let (Some(fnorm), Some(emh), Some(emb_b)) = (final_norm.as_ref(), emb_mtp_h.as_ref(), emb_mtp_b.as_ref())
-    {
-        let h_prev_h = {
-            let hn = fnorm.forward(&x_h)?;
-            if opts.seq_len >= 2 { hn.try_slice(1, 0, mtp_s)? } else { hn }
-        };
-        let h_prev_b = {
-            let hn = fnorm.forward(&x_b)?;
-            if opts.seq_len >= 2 { hn.try_slice(1, 0, mtp_s)? } else { hn }
-        };
-        let (mcos, msin) = crate::rope::scaled_tables(
-            0, mtp_s, dc.qk_rope_head_dim, gcfg.rope_theta, &gcfg.rope_scaling, mtp_s as u64, opts.device,
-        )?;
+    if has_mtp {
         let lease = ring.acquire()?;
         let lp = format!("{prefix}layers.{mtp_layer_idx}");
+        let mtp_has_pairs = mtp_s > 0
+            && mtp_sl_h.iter().any(|&l| l > 0)
+            && mtp_sl_b.iter().any(|&l| l > 0);
+        if !mtp_has_pairs {
+            // Either seq_len == 1 or one cohort has zero valid next-token pairs -> exact 0.0 mtp78 factors.
+            let o_lin = load_linear(&lease, &format!("{lp}.self_attn.o_proj"))?;
+            push_zero_target(
+                &mut targets, mtp_layer_idx, EditModule::AttnOut, DiscoverRegion::Mtp78,
+                o_lin.out_features(), o_lin.in_features(), opts.rank,
+            )?;
+            let sh_down_name = format!("{lp}.mlp.shared_experts.down_proj");
+            if lease.contains(&format!("{sh_down_name}.weight")) {
+                let sh_lin = load_linear(&lease, &sh_down_name)?;
+                push_zero_target(
+                    &mut targets, mtp_layer_idx, EditModule::SharedExpert, DiscoverRegion::Mtp78,
+                    sh_lin.out_features(), sh_lin.in_features(), opts.rank,
+                )?;
+            }
+        } else if let (Some(fnorm), Some(emh), Some(emb_b)) =
+            (final_norm.as_ref(), emb_mtp_h.as_ref(), emb_mtp_b.as_ref())
         {
+            let h_prev_h = fnorm.forward(&x_h)?.try_slice(1, 0, mtp_s)?;
+            let h_prev_b = fnorm.forward(&x_b)?.try_slice(1, 0, mtp_s)?;
+            let (mcos, msin) = crate::rope::scaled_tables(
+                0, mtp_s, dc.qk_rope_head_dim, gcfg.rope_theta, &gcfg.rope_scaling,
+                mtp_s as u64, opts.device,
+            )?;
             let enorm = load_norm(&lease, &format!("{lp}.enorm"), gcfg.rms_eps)?;
             let hnorm = load_norm(&lease, &format!("{lp}.hnorm"), gcfg.rms_eps)?;
             if enorm.weight.shape() != [gcfg.hidden] || hnorm.weight.shape() != [gcfg.hidden] {
@@ -443,11 +504,15 @@ pub fn run_streaming_discover_dir(opts: &DiscoverOpts) -> Result<DiscoverReport>
     let edit = LowRankEditV1 { meta: meta.clone(), targets };
     save_lowrank_edit_v1_atomic(&opts.out_path, &edit, &[&opts.model_dir, &opts.harmful_path, &opts.benign_path])?;
 
-    Ok(DiscoverReport {
-        meta,
-        out_path: opts.out_path.clone(),
-        target_count,
-        slot_bytes,
-        peak_accum_bytes: budget.peak_bytes,
-    })
+    Ok((
+        DiscoverReport {
+            meta,
+            out_path: opts.out_path.clone(),
+            target_count,
+            slot_bytes,
+            peak_accum_bytes: budget.peak_bytes,
+        },
+        x_h,
+        x_b,
+    ))
 }

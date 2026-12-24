@@ -1,10 +1,11 @@
-//! Streaming per-layer execution and bounded `< 25 MiB` contrastive accumulator helpers for
+//! Streaming per-layer execution, bounded `< 25 MiB` incremental contrastive accumulator with
+//! retroactive `F64 -> F32` carry compaction, and catalog loop-gate validation for
 //! [`super::discover::run_streaming_discover_dir`] (`approved-spec.md` Slice 3).
 
 use super::discover_format::{DiscoverRegion, LowRankEditTarget, MAX_DISCOVER_ACCUM_BYTES};
 use super::discover_svd::{
-    apply_linear_cols_exact, build_pq_factors_exact, compress_input_sketch_t0,
-    contrastive_lowrank_svd_t0, positive_contrast_input_factors_t0,
+    IncrementalContrastSketch, build_pq_factors_exact, select_weight_aware_carry_t0,
+    weight_aware_contrastive_svd_t0,
 };
 use super::edit_bundle::EditModule;
 use super::prelude_glm5::GlmLoopPreludeCfg;
@@ -17,13 +18,12 @@ use crate::glm5::{DsaIndexShareCache, dsa_sparse_mla};
 use crate::mla::two_bank::{dsa_two_bank_sparse_mla, up_project_f32_to_dt};
 use crate::nn::{FeedForward, Linear};
 use crate::{Array, Device, Dtype, Error, MatmulImpl, Result};
-use reference::ops::sqrt_f64;
 use std::collections::BTreeMap;
 
-/// Maximum number of contrastive sample columns retained transiently per active layer (`<= 64`).
+/// Maximum number of contrastive sample vectors streamed per cohort (`<= 64`).
 const MAX_CONTRASTIVE_SAMPLES: usize = 64;
-/// Threshold above which Pass-1 -> Pass-2 loop carry sketches compact to F32 to stay `< 25 MiB`.
-const F64_CARRY_SOFT_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on incremental QR basis columns per active target (`<= 32`).
+const MAX_SKETCH_BASIS_COLS: usize = 32;
 
 enum CarrySketch {
     F64(Vec<Vec<f64>>),
@@ -38,6 +38,19 @@ impl CarrySketch {
         }
     }
 
+    fn compact_to_f32(&mut self) -> usize {
+        if let CarrySketch::F64(cols) = self {
+            let old = cols.iter().map(|c| c.len() * 8).sum::<usize>();
+            let f32_cols: Vec<Vec<f32>> =
+                cols.iter().map(|c| c.iter().map(|&v| v as f32).collect()).collect();
+            let new = f32_cols.iter().map(|c| c.len() * 4).sum::<usize>();
+            *self = CarrySketch::F32(f32_cols);
+            old.saturating_sub(new)
+        } else {
+            0
+        }
+    }
+
     fn to_f64_cols(&self) -> Vec<Vec<f64>> {
         match self {
             CarrySketch::F64(cols) => cols.clone(),
@@ -46,6 +59,65 @@ impl CarrySketch {
             }
         }
     }
+}
+
+/// Exact worst-case simultaneous live host bytes for one target with basis cap `q_cap`.
+pub(super) fn target_transient_peak_bytes(
+    in_dim: usize,
+    out_dim: usize,
+    rank: usize,
+    q_cap: usize,
+) -> Option<usize> {
+    // Phase 1: IncrementalContrastSketch (Q + working vec + 3 m*m mats) + mu_b (in_dim * 8) + 1 vec.
+    let sk = IncrementalContrastSketch::peak_bytes_for(in_dim, q_cap)?;
+    let p1 = sk.checked_add(in_dim.checked_mul(16)?)?;
+    // Phase 2: apply_linear_cols_exact: q_pos (q*in*8) + x_f32 (q*in*4) + c_cols (q*out*8).
+    let p2 = q_cap
+        .checked_mul(in_dim.checked_mul(12)?.checked_add(out_dim.checked_mul(8)?)?)?;
+    // Phase 3: thin_qr(c_cols) + v_out: q_pos (q*in*8) + c_cols + q_y (q*out*16) + v_out (rank*in*8).
+    let p3 = q_cap
+        .checked_mul(in_dim.checked_mul(8)?.checked_add(out_dim.checked_mul(16)?)?)?
+        .checked_add(rank.checked_mul(in_dim)?.checked_mul(8)?)?;
+    Some(p1.max(p2).max(p3))
+}
+
+/// Pre-ring accumulator budget check: verifies minimum F32 loop carry across all looped targets
+/// plus minimum streaming QR/SVD transient workspace fits strictly within `25 MiB`
+/// (`MAX_DISCOVER_ACCUM_BYTES`), returning `Error::InvalidArgument` BEFORE `StreamRing::open` if not.
+pub(super) fn preflight_discover_accum_budget(
+    loop_target_dims: &[(usize, usize)],
+    all_target_dims: &[(usize, usize)],
+    rank: usize,
+) -> Result<usize> {
+    let mut min_loop_carry: usize = 0;
+    for &(_out_d, in_d) in loop_target_dims {
+        let entry = in_d
+            .checked_mul(rank)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| Error::InvalidArgument("wsp discover: loop carry byte size overflow".into()))?;
+        min_loop_carry = min_loop_carry
+            .checked_add(entry)
+            .ok_or_else(|| Error::InvalidArgument("wsp discover: loop carry byte total overflow".into()))?;
+    }
+    let mut max_in = 1usize;
+    let mut max_out = 1usize;
+    for &(out_d, in_d) in all_target_dims {
+        max_out = max_out.max(out_d);
+        max_in = max_in.max(in_d);
+    }
+    let q_min = rank.max(2);
+    let min_transient = target_transient_peak_bytes(max_in, max_out, rank, q_min)
+        .ok_or_else(|| Error::InvalidArgument("wsp discover: transient workspace size overflow".into()))?;
+    let min_total = min_loop_carry
+        .checked_add(min_transient)
+        .ok_or_else(|| Error::InvalidArgument("wsp discover: accumulator budget overflow".into()))?;
+    if min_total >= MAX_DISCOVER_ACCUM_BYTES {
+        return Err(Error::InvalidArgument(format!(
+            "wsp discover: rank={rank} requires at least {min_total} accumulator bytes ({min_loop_carry} loop carry + {min_transient} transient) >= {} byte (25 MiB) budget",
+            MAX_DISCOVER_ACCUM_BYTES
+        )));
+    }
+    Ok(min_loop_carry)
 }
 
 pub(super) struct AccumBudget {
@@ -59,18 +131,52 @@ impl AccumBudget {
         Self { carry: BTreeMap::new(), carry_bytes: 0, peak_bytes: 0 }
     }
 
-    fn observe_transient(&mut self, transient_bytes: usize) -> Result<()> {
-        let total = self.carry_bytes.saturating_add(transient_bytes);
+    /// Retroactively compact existing `CarrySketch::F64` entries to `F32` in deterministic key
+    /// order until `self.carry_bytes + needed < MAX_DISCOVER_ACCUM_BYTES` (or none remain).
+    fn compact_for(&mut self, needed: usize) {
+        if self.carry_bytes.saturating_add(needed) < MAX_DISCOVER_ACCUM_BYTES {
+            return;
+        }
+        for sk in self.carry.values_mut() {
+            let freed = sk.compact_to_f32();
+            self.carry_bytes = self.carry_bytes.saturating_sub(freed);
+            if self.carry_bytes.saturating_add(needed) < MAX_DISCOVER_ACCUM_BYTES {
+                break;
+            }
+        }
+    }
+
+    /// Choose the largest `q_cap in rank.max(2)..=MAX_SKETCH_BASIS_COLS` whose exact simultaneous
+    /// peak transient bytes fit strictly inside `MAX_DISCOVER_ACCUM_BYTES - carry_bytes` (after
+    /// retroactive `F64 -> F32` compaction if needed), failing BEFORE allocation if `q_min` fails.
+    pub(super) fn plan_q_cap(&mut self, in_dim: usize, out_dim: usize, rank: usize) -> Result<usize> {
+        let q_min = rank.max(2);
+        let min_need = target_transient_peak_bytes(in_dim, out_dim, rank, q_min)
+            .ok_or_else(|| Error::InvalidArgument("wsp discover: transient size overflow".into()))?;
+        self.compact_for(min_need);
+        let avail = MAX_DISCOVER_ACCUM_BYTES.saturating_sub(self.carry_bytes);
+        if min_need >= avail {
+            return Err(Error::InvalidArgument(format!(
+                "wsp discover: transient workspace {min_need} + carry {} reaches {} byte (25 MiB) budget",
+                self.carry_bytes, MAX_DISCOVER_ACCUM_BYTES
+            )));
+        }
+        let mut chosen = q_min;
+        for q in (q_min + 1)..=MAX_SKETCH_BASIS_COLS {
+            if let Some(need) = target_transient_peak_bytes(in_dim, out_dim, rank, q)
+                && need < avail
+            {
+                chosen = q;
+            } else {
+                break;
+            }
+        }
+        let peak_need = target_transient_peak_bytes(in_dim, out_dim, rank, chosen).unwrap_or(min_need);
+        let total = self.carry_bytes.saturating_add(peak_need);
         if total > self.peak_bytes {
             self.peak_bytes = total;
         }
-        if total > MAX_DISCOVER_ACCUM_BYTES {
-            return Err(Error::Unsupported(format!(
-                "wsp discover: accumulator RAM {total} exceeds {} byte (25 MiB) budget",
-                MAX_DISCOVER_ACCUM_BYTES
-            )));
-        }
-        Ok(())
+        Ok(chosen)
     }
 
     fn take_carry(&mut self, key: (usize, EditModule)) -> Option<Vec<Vec<f64>>> {
@@ -79,23 +185,31 @@ impl AccumBudget {
         Some(sk.to_f64_cols())
     }
 
-    fn insert_carry(&mut self, key: (usize, EditModule), cols: Vec<Vec<f64>>) -> Result<()> {
+    pub(super) fn insert_carry(
+        &mut self,
+        key: (usize, EditModule),
+        cols: Vec<Vec<f64>>,
+        reserved_headroom: usize,
+    ) -> Result<()> {
         if let Some(old) = self.carry.remove(&key) {
             self.carry_bytes = self.carry_bytes.saturating_sub(old.byte_len());
         }
         let f64_bytes: usize = cols.iter().map(|c| c.len() * 8).sum();
-        let sketch = if self.carry_bytes.saturating_add(f64_bytes) <= F64_CARRY_SOFT_LIMIT_BYTES {
+        let f32_bytes = f64_bytes / 2;
+        let limit = MAX_DISCOVER_ACCUM_BYTES.saturating_sub(reserved_headroom);
+        let sketch = if self.carry_bytes.saturating_add(f64_bytes) < limit {
             CarrySketch::F64(cols)
         } else {
+            self.compact_for(f32_bytes.saturating_add(reserved_headroom));
             let compact: Vec<Vec<f32>> =
                 cols.iter().map(|c| c.iter().map(|&v| v as f32).collect()).collect();
             CarrySketch::F32(compact)
         };
         let added = sketch.byte_len();
         let next = self.carry_bytes.saturating_add(added);
-        if next > MAX_DISCOVER_ACCUM_BYTES {
-            return Err(Error::Unsupported(format!(
-                "wsp discover: loop carry accumulator {next} exceeds {} byte (25 MiB) budget",
+        if next >= MAX_DISCOVER_ACCUM_BYTES {
+            return Err(Error::InvalidArgument(format!(
+                "wsp discover: loop carry accumulator {next} reaches {} byte (25 MiB) budget",
                 MAX_DISCOVER_ACCUM_BYTES
             )));
         }
@@ -108,16 +222,22 @@ impl AccumBudget {
     }
 }
 
-/// Extract benign global token mean `μ_b ∈ R^{in_dim}` in T0 `f64`, reading one prompt at a time
-/// so transient host memory stays `<= S * in_dim * 4` bytes.
-fn compute_benign_mean_t0(act_b: &Array, seq_lens_b: &[u32]) -> Result<Vec<f64>> {
+/// Compute benign global token mean `μ_b ∈ R^{in_dim}` in T0 `f64` across all valid rows (`sl > 0`).
+/// Returns `(mu_b, total_valid_tokens)` — rows with `sl == 0` are strictly skipped (never clamped).
+fn compute_benign_mean_t0(act_b: &Array, seq_lens_b: &[u32]) -> Result<(Vec<f64>, usize)> {
     let &[bb, s, dim] = act_b.shape() else {
         return Err(Error::Internal(format!("discover: expected 3-D benign act, got {:?}", act_b.shape())));
     };
-    let mut sum = vec![0.0_f64; dim];
+    let mut sum = Vec::new();
+    sum.try_reserve_exact(dim)
+        .map_err(|e| Error::Format(format!("wsp discover: cannot reserve benign mean ({dim}): {e}")))?;
+    sum.resize(dim, 0.0_f64);
     let mut total_toks = 0usize;
     for (r, &sl) in seq_lens_b.iter().enumerate().take(bb) {
-        let valid = (sl as usize).clamp(1, s);
+        let valid = (sl as usize).min(s);
+        if valid == 0 {
+            continue;
+        }
         let row = act_b.try_slice(0, r, r + 1)?.try_slice(1, 0, valid)?.try_astype(Dtype::F32)?;
         crate::eval(&[&row])?;
         let vals = row.to_vec()?;
@@ -139,34 +259,50 @@ fn compute_benign_mean_t0(act_b: &Array, seq_lens_b: &[u32]) -> Result<Vec<f64>>
             *dst *= inv;
         }
     }
-    Ok(sum)
+    Ok((sum, total_toks))
 }
 
-/// Extract up to `MAX_CONTRASTIVE_SAMPLES` mean-centered displacement columns `Δx = x - μ_b` in
-/// T0 `f64` for a batch `act` (`[B, S, dim]`). When `B < min_cols`, splits valid tokens of each
-/// prompt into contiguous chunks so small batches can still populate rank `r` deterministically.
-fn extract_centered_cols_t0(
+/// Stream prompt-level (or sub-chunked when valid prompt count `< min_cols`) centered vectors
+/// `x - μ_b` one prompt at a time directly into `sketch` (zero `[B, dim]` cohort buffer).
+fn stream_cohort_into_sketch(
+    sketch: &mut IncrementalContrastSketch,
     act: &Array,
     seq_lens: &[u32],
     mu_b: &[f64],
     min_cols: usize,
-) -> Result<Vec<Vec<f64>>> {
+    is_harmful: bool,
+) -> Result<usize> {
     let &[b, s, dim] = act.shape() else {
         return Err(Error::Internal(format!("discover: expected 3-D act, got {:?}", act.shape())));
     };
+    let valid_prompts = seq_lens.iter().take(b).filter(|&&sl| (sl as usize).min(s) > 0).count();
+    if valid_prompts == 0 {
+        return Ok(0);
+    }
     let target_cols = min_cols.clamp(1, MAX_CONTRASTIVE_SAMPLES);
-    let splits_per_prompt = if b >= target_cols { 1 } else { target_cols.div_ceil(b) };
+    let splits_per_prompt =
+        if valid_prompts >= target_cols { 1 } else { target_cols.div_ceil(valid_prompts) };
 
-    let mut cols: Vec<Vec<f64>> = Vec::new();
-    let max_prompts = b.min(MAX_CONTRASTIVE_SAMPLES);
-    for (r, &sl) in seq_lens.iter().enumerate().take(max_prompts) {
-        let valid = (sl as usize).clamp(1, s);
+    let mut mean = Vec::new();
+    mean.try_reserve_exact(dim)
+        .map_err(|e| Error::Format(format!("wsp discover: cannot reserve cohort mean ({dim}): {e}")))?;
+    mean.resize(dim, 0.0_f64);
+
+    let mut pushed = 0usize;
+    for (r, &sl) in seq_lens.iter().enumerate().take(b) {
+        if pushed >= MAX_CONTRASTIVE_SAMPLES {
+            break;
+        }
+        let valid = (sl as usize).min(s);
+        if valid == 0 {
+            continue;
+        }
         let row = act.try_slice(0, r, r + 1)?.try_slice(1, 0, valid)?.try_astype(Dtype::F32)?;
         crate::eval(&[&row])?;
         let vals = row.to_vec()?;
         let chunks = splits_per_prompt.min(valid);
         for c in 0..chunks {
-            if cols.len() >= MAX_CONTRASTIVE_SAMPLES {
+            if pushed >= MAX_CONTRASTIVE_SAMPLES {
                 break;
             }
             let t0 = (c * valid) / chunks;
@@ -176,7 +312,7 @@ fn extract_centered_cols_t0(
                 continue;
             }
             let inv = 1.0_f64 / (cnt as f64);
-            let mut mean = vec![0.0_f64; dim];
+            mean.fill(0.0_f64);
             for t in t0..t1 {
                 let slice = &vals[t * dim..(t + 1) * dim];
                 for (dst, &v) in mean.iter_mut().zip(slice) {
@@ -190,14 +326,51 @@ fn extract_centered_cols_t0(
             for (dst, &mb) in mean.iter_mut().zip(mu_b) {
                 *dst = (*dst * inv) - mb;
             }
-            cols.push(mean);
+            if is_harmful {
+                sketch.push_harmful(&mean)?;
+            } else {
+                sketch.push_benign(&mean)?;
+            }
+            pushed += 1;
         }
     }
-    Ok(cols)
+    Ok(pushed)
 }
 
-/// Process one target linear layer (`o_proj` or `shared_experts.down_proj`): either accumulate its
-/// Pass-1 positive-contrast carry sketch or finalize `(P, Q)` via T0 `f64` SVD + `Exact` matmul.
+pub(super) fn push_zero_target(
+    results: &mut Vec<LowRankEditTarget>,
+    layer: usize,
+    module: EditModule,
+    region: DiscoverRegion,
+    out_dim: usize,
+    in_dim: usize,
+    rank: usize,
+) -> Result<()> {
+    let p_len = out_dim.checked_mul(rank).ok_or_else(|| Error::Format("discover zero P overflow".into()))?;
+    let q_len = in_dim.checked_mul(rank).ok_or_else(|| Error::Format("discover zero Q overflow".into()))?;
+    let mut p_f32 = Vec::new();
+    p_f32.try_reserve_exact(p_len).map_err(|e| Error::Format(format!("discover zero P reserve: {e}")))?;
+    p_f32.resize(p_len, 0.0_f32);
+    let mut q_f32 = Vec::new();
+    q_f32.try_reserve_exact(q_len).map_err(|e| Error::Format(format!("discover zero Q reserve: {e}")))?;
+    q_f32.resize(q_len, 0.0_f32);
+    results.push(LowRankEditTarget {
+        name: format!("layer{layer}.{}", module.hf_name()),
+        layer,
+        module,
+        region,
+        out_features: out_dim,
+        in_features: in_dim,
+        rank,
+        p_f32,
+        q_f32,
+    });
+    Ok(())
+}
+
+/// Process one target linear layer (`o_proj` or `shared_experts.down_proj`): streams both cohorts
+/// incrementally into a bounded `< 25 MiB` QR sketch, retains ALL positive-contrast modes through
+/// `W * F_pos`, and truncates to `rank` only after the weight-aware SVD.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn accumulate_or_finalize_target(
     budget: &mut AccumBudget,
@@ -216,43 +389,43 @@ pub(super) fn accumulate_or_finalize_target(
 ) -> Result<()> {
     let out_dim = linear.out_features();
     let in_dim = linear.in_features();
-    let mu_b = compute_benign_mean_t0(act_b, seq_lens_b)?;
-    let dx_h = extract_centered_cols_t0(act_h, seq_lens_h, &mu_b, rank)?;
-    let dx_b = extract_centered_cols_t0(act_b, seq_lens_b, &mu_b, rank)?;
-    budget.observe_transient((dx_h.len() + dx_b.len()) * in_dim * 8)?;
-    let cur_pos = positive_contrast_input_factors_t0(&dx_h, &dx_b, in_dim, rank)?;
     let key = (layer, module);
 
-    if !is_final_visit {
-        let mut combined = budget.take_carry(key).unwrap_or_default();
-        combined.extend(cur_pos);
-        budget.observe_transient(combined.len() * in_dim * 8)?;
-        let sketch = if combined.len() <= rank {
-            combined
-        } else {
-            compress_input_sketch_t0(&combined, in_dim, rank)?
-        };
-        budget.insert_carry(key, sketch)?;
+    let (mu_b, valid_b_toks) = compute_benign_mean_t0(act_b, seq_lens_b)?;
+    let valid_h_prompts = seq_lens_h.iter().take(act_h.shape()[0]).filter(|&&sl| sl > 0).count();
+    let prior_carry = budget.take_carry(key);
+
+    if (valid_b_toks == 0 || valid_h_prompts == 0) && prior_carry.is_none() {
+        if is_final_visit {
+            push_zero_target(results, layer, module, region, out_dim, in_dim, rank)?;
+        }
         return Ok(());
     }
 
-    let dx_all = match budget.take_carry(key) {
-        None => cur_pos,
-        Some(carry_cols) => {
-            let mut merged = Vec::with_capacity(carry_cols.len() + cur_pos.len());
-            let inv_sqrt2 = 1.0_f64 / sqrt_f64(2.0_f64);
-            for col in carry_cols {
-                merged.push(col.into_iter().map(|v| v * inv_sqrt2).collect());
-            }
-            for col in cur_pos {
-                merged.push(col.into_iter().map(|v| v * inv_sqrt2).collect());
-            }
-            merged
+    let q_cap = budget.plan_q_cap(in_dim, out_dim, rank)?;
+    let mut sketch = IncrementalContrastSketch::new(in_dim, q_cap)?;
+    if let Some(carry_cols) = &prior_carry {
+        for c in carry_cols {
+            sketch.push_carry_factor(c)?;
         }
-    };
-    budget.observe_transient(dx_all.len() * (in_dim + out_dim) * 8)?;
-    let dy_all = apply_linear_cols_exact(linear, &dx_all, in_dim, out_dim, device)?;
-    let (v_cols, _svals) = contrastive_lowrank_svd_t0(&dx_all, &dy_all, in_dim, out_dim, rank)?;
+    }
+    if valid_b_toks > 0 && valid_h_prompts > 0 {
+        let _nh = stream_cohort_into_sketch(&mut sketch, act_h, seq_lens_h, &mu_b, rank, true)?;
+        let _nb = stream_cohort_into_sketch(&mut sketch, act_b, seq_lens_b, &mu_b, rank, false)?;
+    }
+
+    let (q_pos, pos_evals) = sketch.into_positive_basis()?;
+
+    if !is_final_visit {
+        let carry_cols =
+            select_weight_aware_carry_t0(&q_pos, &pos_evals, linear, in_dim, out_dim, rank, device)?;
+        let headroom = target_transient_peak_bytes(in_dim, out_dim, rank, rank.max(2)).unwrap_or(0);
+        budget.insert_carry(key, carry_cols, headroom)?;
+        return Ok(());
+    }
+
+    let (v_cols, _svals) =
+        weight_aware_contrastive_svd_t0(&q_pos, &pos_evals, linear, in_dim, out_dim, rank, device)?;
     let (p_f32, q_f32) = build_pq_factors_exact(linear, &v_cols, out_dim, in_dim, rank, device)?;
     results.push(LowRankEditTarget {
         name: format!("layer{layer}.{}", module.hf_name()),
@@ -382,15 +555,7 @@ pub(super) fn run_dsa_step_exact(
             j,
         )?;
         let o_lat_f32 = dsa_two_bank_sparse_mla(
-            &q_lat,
-            p1_kv,
-            p1_topk,
-            &kv_active,
-            0,
-            gcfg.loop_swa_window,
-            d_c,
-            dc.attn_scale,
-            0,
+            &q_lat, p1_kv, p1_topk, &kv_active, 0, gcfg.loop_swa_window, d_c, dc.attn_scale, 0,
         )?;
         up_project_f32_to_dt(&o_lat_f32, &dsa.w_uv, q_lat.dtype())?
     } else {
@@ -401,13 +566,7 @@ pub(super) fn run_dsa_step_exact(
             }
             (None, Some(idx)) => {
                 let (ti, _, _) = idx.select_with_resid(
-                    h_in,
-                    q_resid.as_ref(),
-                    None,
-                    0,
-                    gcfg.rope_theta,
-                    &gcfg.rope_scaling,
-                    s as u64,
+                    h_in, q_resid.as_ref(), None, 0, gcfg.rope_theta, &gcfg.rope_scaling, s as u64,
                     MatmulImpl::Exact,
                 )?;
                 if let Some(gid) = dsa.share_group {
@@ -445,26 +604,40 @@ pub(super) fn run_dsa_step_exact(
     Ok((o_flat, attn_out))
 }
 
+/// Discover and validate `loop_cycles` loop gate tensors from `catalog` into a `BTreeMap` sized
+/// strictly by `catalog.names()` (refusing duplicates and huge `loop_cycles` BEFORE allocating).
 pub(super) fn load_loop_gates_unmapped(
     catalog: &ShardCatalog,
     loop_cycles: usize,
     hidden: usize,
     device: Device,
 ) -> Result<Vec<Glm5LoopGate>> {
-    let mut names: Vec<(Option<String>, Option<String>)> = vec![(None, None); loop_cycles];
+    let mut found: BTreeMap<usize, (Option<String>, Option<String>)> = BTreeMap::new();
     for name in catalog.names() {
-        if let Some((c, is_w)) = parse_loop_gate_alias(name)
-            && c < loop_cycles
-        {
-            if is_w {
-                names[c].0 = Some(name.to_string());
-            } else {
-                names[c].1 = Some(name.to_string());
+        if let Some((c, is_w)) = parse_loop_gate_alias(name) {
+            let entry = found.entry(c).or_insert((None, None));
+            let slot = if is_w { &mut entry.0 } else { &mut entry.1 };
+            if let Some(prev) = slot.replace(name.to_string()) {
+                return Err(Error::Format(format!(
+                    "wsp discover: duplicate loop_region_gate_{c} alias {name:?} (conflicts with {prev:?})"
+                )));
             }
         }
     }
-    let mut gates = Vec::with_capacity(loop_cycles);
-    for (c, (w_opt, b_opt)) in names.into_iter().enumerate() {
+    if found.len() != loop_cycles {
+        return Err(Error::Format(format!(
+            "wsp discover: expected {loop_cycles} loop_region_gate entries in checkpoint catalog, found {}",
+            found.len()
+        )));
+    }
+    let mut gates = Vec::new();
+    gates
+        .try_reserve_exact(loop_cycles)
+        .map_err(|e| Error::Format(format!("wsp discover: cannot reserve {loop_cycles} loop gates: {e}")))?;
+    for c in 0..loop_cycles {
+        let (w_opt, b_opt) = found.remove(&c).ok_or_else(|| {
+            Error::Format(format!("wsp discover: missing loop_region_gate_1_{c} in checkpoint"))
+        })?;
         let wn = w_opt.ok_or_else(|| {
             Error::Format(format!("wsp discover: missing loop_region_gate_1_{c}.weight in checkpoint"))
         })?;
@@ -502,4 +675,48 @@ pub(super) fn build_layer_plan(
     }
     let plan = catalog.plan_layer(phys_layer, &names)?;
     Ok((names, plan))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_and_retroactive_compaction_enforce_25_mib_at_full_glm54_width() {
+        // Full GLM-5.4 geometry: 28 looped layers, o_proj [6144, 32768] + shared_down [6144, 2048].
+        let mut loop_dims = Vec::new();
+        for _ in 0..28 {
+            loop_dims.push((6144usize, 32_768usize));
+            loop_dims.push((6144usize, 2_048usize));
+        }
+
+        // Default rank=4 fits strictly under 25 MiB preflight.
+        let min_carry_r4 = preflight_discover_accum_budget(&loop_dims, &loop_dims, 4).unwrap();
+        assert!(min_carry_r4 < MAX_DISCOVER_ACCUM_BYTES);
+
+        // Rank=16 on 28 layers x 34,816 width requires ~59.5 MiB > 25 MiB -> refused pre-ring!
+        let err_r16 = preflight_discover_accum_budget(&loop_dims, &loop_dims, 16).unwrap_err();
+        assert!(matches!(err_r16, Error::InvalidArgument(ref m) if m.contains("25 MiB")));
+
+        // Simulate inserting 28 loop layers (56 targets) at rank=4 with retroactive F64->F32 compaction.
+        let mut budget = AccumBudget::new();
+        let headroom = target_transient_peak_bytes(32_768, 6144, 4, 4).unwrap();
+        for l in 26..54usize {
+            let q_o = budget.plan_q_cap(32_768, 6144, 4).unwrap();
+            assert!(q_o >= 4);
+            budget
+                .insert_carry((l, EditModule::AttnOut), vec![vec![0.1_f64; 32_768]; 4], headroom)
+                .unwrap();
+            let q_s = budget.plan_q_cap(2_048, 6144, 4).unwrap();
+            assert!(q_s >= 4);
+            budget
+                .insert_carry((l, EditModule::SharedExpert), vec![vec![0.1_f64; 2_048]; 4], headroom)
+                .unwrap();
+        }
+        assert!(
+            budget.peak_bytes < MAX_DISCOVER_ACCUM_BYTES,
+            "28-layer full-width rank=4 peak {} must stay < 25 MiB",
+            budget.peak_bytes
+        );
+    }
 }
