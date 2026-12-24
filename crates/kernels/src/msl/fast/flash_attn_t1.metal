@@ -113,8 +113,8 @@ template <typename QT, typename KVT, uint D>
     const ulong k_base = P.k_off + ulong(b * P.hkv + kv_h) * P.kv_hs;
     const ulong v_base = P.v_off + ulong(b * P.hkv + kv_h) * P.kv_hs;
 
-    threadgroup half Qs[BR][STRIDE];
-    threadgroup half KVs[BC][STRIDE];
+    alignas(16) threadgroup half Qs[BR][STRIDE];
+    alignas(16) threadgroup half KVs[BC][STRIDE];
 
     t1_fa_stage_tile<QT, D, BR>(Qs, Q + q_base, q0, P.tq, tid, vec4);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -248,7 +248,9 @@ template <typename QT, typename KVT, uint D>
     l_row += simd_shuffle_xor(l_row, ushort(1));
     l_row += simd_shuffle_xor(l_row, ushort(8));
     const float qnan = as_type<float>(0x7fc00000u); // lint:allow
-    threadgroup_barrier(mem_flags::mem_threadgroup); // other simdgroups may still read the last V tile
+    // Reuse KVs for per-simdgroup float output scratch after every simdgroup finishes reading V.
+    // Within each scratch region, simdgroup barriers order stores, reads, and reuse by the next fragment.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float* cs = (threadgroup float*)&KVs[0][0] + sg_id * 64u;
     _Pragma("unroll") for (uint db = 0; db < DB; ++db) {
         simdgroup_store(o_acc[db], cs, 8);
