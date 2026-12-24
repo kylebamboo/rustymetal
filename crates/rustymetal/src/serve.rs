@@ -164,6 +164,10 @@ pub struct ServeConfig {
     pub default_pooling: Option<crate::bert::Pooling>,
     /// Skip `tune_profile.json` and force [`crate::T1Thresholds::DEFAULT`] (`--no-tune-profile`).
     pub no_tune_profile: bool,
+    /// Explicit CLI or models-config fields protected from cached serve knobs.
+    pub explicit_tune_overrides: config::ExplicitServeOverrides,
+    /// Resolved thresholds for this model's inference.
+    pub t1_thresholds: crate::T1Thresholds,
 }
 
 impl Default for ServeConfig {
@@ -203,6 +207,8 @@ impl Default for ServeConfig {
             embeddings_only: false,
             default_pooling: None,
             no_tune_profile: false,
+            explicit_tune_overrides: config::ExplicitServeOverrides::default(),
+            t1_thresholds: crate::T1Thresholds::DEFAULT,
         }
     }
 }

@@ -34,18 +34,44 @@ pub(crate) fn estimate_model_bytes(cfg: &ModelEntryConfig) -> Result<u64> {
     let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
         0
     } else {
-        let mut total = estimate_path_kv_bytes(path, cfg.serve.ctx_size, cfg.serve.slots, &cfg.serve.kv_config);
+        // Reserve for either the requested defaults or an applicable cached increase.
+        // Keep the larger estimate when a tuned reduction depends on load-time capabilities.
+        let (slots, kv_config) = tune_reservation(cfg, path);
+        let mut total = estimate_path_kv_bytes(path, cfg.serve.ctx_size, slots, &kv_config);
         if let Some(draft) = cfg.draft_path.as_deref() {
             total = total.saturating_add(estimate_path_kv_bytes(
                 draft,
                 cfg.serve.ctx_size,
-                cfg.serve.slots,
-                &cfg.serve.kv_config.for_draft(),
+                slots,
+                &kv_config.for_draft(),
             ));
         }
         total
     };
     Ok(weight_bytes.saturating_add(kv_bytes))
+}
+
+fn tune_reservation(cfg: &ModelEntryConfig, path: &Path) -> (usize, KvCacheConfig) {
+    use super::config::ExplicitServeOverrides as Explicit;
+    use crate::preflight::autotune::{KvChoice, default_tune_profile_path, resolve_checkpoint_tune_profile};
+
+    let profile_path = default_tune_profile_path();
+    let entry = resolve_checkpoint_tune_profile(
+        profile_path.as_deref(), path, cfg.serve.profile, cfg.exec_mode,
+        cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile,
+    );
+    let mut kv = cfg.serve.kv_config;
+    let mut slots = cfg.serve.slots;
+    if let Some(knobs) = entry.serve_knobs {
+        let mask = cfg.serve.explicit_tune_overrides;
+        if let Some(tuned) = knobs.slots && !mask.contains(Explicit::SLOTS) {
+            slots = slots.max(tuned);
+        }
+        if knobs.kv_quant == Some(KvChoice::F16) && !mask.contains(Explicit::KV_QUANT) {
+            kv.quant = None;
+        }
+    }
+    (slots, kv)
 }
 
 fn estimate_path_weight_bytes(path: &Path) -> Result<u64> {
@@ -355,6 +381,20 @@ pub(crate) fn load_model_bundle(
             crate::audio::attach(&mut model, &tok, &aud.path, cfg.exec_mode)?;
         }
     }
+    let mut resolved = cfg.clone();
+    let profile_path = crate::preflight::autotune::default_tune_profile_path();
+    let explicit = super::profile::ExplicitServeFlags {
+        draft_model: cfg.draft_path.is_some(),
+        ..Default::default()
+    };
+    if let Some(notice) = super::profile::apply_serve_tune_profile_for_model(
+        profile_path.as_deref(), path, &model, &mut resolved.serve, explicit,
+        cfg.exec_mode, cfg.device == crate::Device::Cpu,
+    ) {
+        eprintln!("{notice}");
+    }
+    let _thresholds = crate::T1ThresholdsGuard::new(resolved.serve.t1_thresholds)?;
+    let cfg = &resolved;
     let draft = match cfg.draft_path.as_deref() {
         Some(dp) => {
             let (dtok, mut dm) = load_one(dp, cfg.device, cfg.f32_residual, true)?;
@@ -426,6 +466,11 @@ pub(crate) fn build_loaded_bundle(
     wake_hook: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<LoadedBundle> {
     cfg.serve.validate()?;
+    let mut serve_config = cfg.serve.clone();
+    if serve_config.no_tune_profile || model.exec_mode == crate::ExecMode::Exact || model.device == crate::Device::Cpu {
+        serve_config.t1_thresholds = crate::T1Thresholds::DEFAULT;
+    }
+    let _thresholds = crate::T1ThresholdsGuard::new(serve_config.t1_thresholds)?;
     if cfg.serve.embeddings_only && (cfg.draft_path.is_some() || draft.is_some()) {
         return Err(Error::InvalidArgument(
             "--embeddings cannot be combined with --draft-model".into(),
@@ -569,6 +614,7 @@ pub(crate) fn build_loaded_bundle(
         tok: Arc::new(tok),
         sched,
         kv_config: resolved_kv,
+        serve_config,
         memory_bytes,
         norm_fixes: Vec::new(),
         pruned_draft_head,

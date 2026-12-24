@@ -7,7 +7,7 @@ use rustymetal::kvcache::KvQuant;
 use rustymetal::lora::{LoraAdapter, LoraConfig};
 use rustymetal::mtp::PrunedDraftHeadMode;
 use rustymetal::preflight::autotune::{
-    TuneProfileEntryOutcome, TuneProfileKey, current_tune_profile_key, resolve_tune_profile_entry,
+    ModelByteInventory, TuneProfileEntryOutcome, TuneProfileKey, current_tune_profile_key, resolve_tune_profile_entry,
 };
 use rustymetal::serve::profile::{
     ExplicitServeFlags, ServeModelCapabilities, apply_serve_tune_profile_for_model,
@@ -21,26 +21,18 @@ use std::path::Path;
 use std::process::Command;
 
 fn write_cache(path: &Path, key: &TuneProfileKey, thresholds: &str, knobs: &str) {
-    let quoted = |s: &str| Json::String(s.into()).to_json();
+    let identity = Json::Object(key.json_fields()).to_json();
+    let identity = identity.trim_end_matches('}');
     fs::write(
         path,
-        format!(
-            r#"{{"schema_version":1,"entries":[{{"chip_name":{},"macos_build":{},
-            "rustymetal_git_sha":{},"model_arch":{},"t1_thresholds":{thresholds},
-            "serve_knobs":{knobs}}}]}}"#,
-            quoted(&key.chip_name),
-            quoted(&key.macos_build),
-            quoted(&key.rustymetal_git_sha),
-            quoted(&key.model_arch),
-        ),
-    )
-    .unwrap();
+        format!(r#"{{"schema_version":2,"entries":[{identity},"t1_thresholds":{thresholds},"serve_knobs":{knobs}}}]}}"#),
+    ).unwrap();
 }
 
 #[test]
 fn cached_knobs_distinguish_unset_from_explicit_default_values() {
     let path = TmpPath::new("serve-knobs", "tune_profile.json");
-    let key = current_tune_profile_key("qwen3");
+    let key = TuneProfileKey { topology_key: "qwen3".into(), ..Default::default() };
     write_cache(
         &path,
         &key,
@@ -175,9 +167,16 @@ fn cached_knobs_distinguish_unset_from_explicit_default_values() {
 #[test]
 fn a_bad_cached_field_rejects_the_whole_entry_before_serve_config_changes() {
     let dir = TmpPath::dir("serve-knobs", "model");
-    fs::write(dir.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
+    fs::write(dir.join("config.json"), r#"{
+        "model_type":"qwen3", "num_hidden_layers":2, "hidden_size":64, "num_attention_heads":2
+    }"#).unwrap();
+    let header = r#"{"model.layers.0.self_attn.q_proj.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+    weights.extend_from_slice(header.as_bytes());
+    weights.extend_from_slice(&[0; 4]);
+    fs::write(dir.join("model.safetensors"), weights).unwrap();
     let path = dir.join("tune_profile.json");
-    let key = current_tune_profile_key("qwen3");
+    let key = current_tune_profile_key(&ModelByteInventory::from_path(&dir).unwrap(), ServeProfile::Desktop);
     let model = build_tiny_model(Device::Cpu, 42, 264);
     let mut cfg = ServeConfig {
         slots: 3,
@@ -379,4 +378,32 @@ fn serve_cli_checks_budget_bounds_and_conflicts_with_other_overrides_present() {
     let (code, stderr) = run(&["--mtp=0", "--mem-budget=1048576"]);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("missing-target.gguf"), "{stderr}");
+}
+
+#[test]
+fn models_config_default_valued_fields_override_tuned_knobs() {
+    use rustymetal::serve::config::ExplicitServeOverrides as Explicit;
+    use rustymetal::preflight::autotune::{KvChoice, TunedServeKnobs};
+    let loaded = rustymetal::serve::parse_router_config_json(r#"{
+        "defaults":{"slots":2,"profile":"auto","kv_quant":"none","attn":"exact"},
+        "models":[{"alias":"a","path":"a.gguf","mtp_draft_k":0,"pruned_draft_head":"off"},
+                  {"alias":"b","path":"b.gguf","prefill_chunk":128}]
+    }"#).unwrap();
+    let knobs = TunedServeKnobs {
+        slots: Some(4), prefill_chunk: Some(512), kv_quant: Some(KvChoice::Tq4),
+        profile: Some(ServeProfile::Code), spec_k: Some(3), pruned_draft_head: Some("256"),
+    };
+    let caps = ServeModelCapabilities {
+        has_mtp: true, has_rmvf_table: true, supports_tq4_kv: true, ..Default::default()
+    };
+    let mut models = loaded.models.into_iter();
+    let mut a = models.next().unwrap().serve;
+    assert!(a.explicit_tune_overrides.contains(Explicit::ATTN));
+    assert!(!a.explicit_tune_overrides.contains(Explicit::SPEC_MAX_CTX));
+    assert_eq!(apply_tuned_serve_knobs(&mut a, &knobs, ExplicitServeFlags::default(), caps), ["prefill_chunk=512"]);
+    assert_eq!((a.slots, a.mtp_draft_k, a.profile, a.kv_config.quant), (2, Some(0), ServeProfile::Auto, None));
+    assert_eq!(a.pruned_draft_head, PrunedDraftHeadMode::Off);
+    let mut b = models.next().unwrap().serve;
+    assert_eq!(apply_tuned_serve_knobs(&mut b, &knobs, ExplicitServeFlags::default(), caps), ["spec_k=3", "pruned_draft_head=256"]);
+    assert_eq!(b.prefill_chunk, 128);
 }

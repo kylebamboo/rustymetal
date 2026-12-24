@@ -7,6 +7,29 @@ use crate::json::{self, Json};
 use crate::{AttnImpl, Device, Error, ExecMode, MatmulImpl, Result};
 use std::path::{Path, PathBuf};
 
+/// Serving choices supplied explicitly by the command line or models config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExplicitServeOverrides(u16);
+
+impl ExplicitServeOverrides {
+    pub const SLOTS: Self = Self(1 << 0);
+    pub const PREFILL_CHUNK: Self = Self(1 << 1);
+    pub const KV_QUANT: Self = Self(1 << 2);
+    pub const SPEC_K: Self = Self(1 << 3);
+    pub const PRUNED_DRAFT_HEAD: Self = Self(1 << 4);
+    pub const ATTN: Self = Self(1 << 5);
+    pub const SPEC_MAX_CTX: Self = Self(1 << 6);
+    pub const PROFILE: Self = Self(1 << 7);
+
+    pub const fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 == flag.0
+    }
+
+    pub fn insert(&mut self, flag: Self) {
+        self.0 |= flag.0;
+    }
+}
+
 /// Parsed multi-model router configuration file.
 #[derive(Clone, Debug)]
 pub struct LoadedRouterFile {
@@ -26,124 +49,139 @@ pub fn parse_byte_size(s: &str) -> Option<u64> {
 
 /// Read and parse a `--models-config` JSON file.
 pub fn load_router_config_file(path: &Path) -> Result<LoadedRouterFile> {
+    load_router_config_file_with(path, |_| {})
+}
+
+/// Read a models file and apply CLI choices before validating each effective model.
+pub fn load_router_config_file_with(
+    path: &Path,
+    apply_cli: impl Fn(&mut ModelEntryConfig),
+) -> Result<LoadedRouterFile> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::Io(format!("read --models-config {}: {e}", path.display())))?;
-    parse_router_config_json(&text)
+    LoadedRouterFile::parse_router_config_json(&text, apply_cli)
+}
+
+impl LoadedRouterFile {
+    fn parse_router_config_json(text: &str, apply_cli: impl Fn(&mut ModelEntryConfig)) -> Result<LoadedRouterFile> {
+        let root = json::parse(text).map_err(|e| Error::Format(format!("invalid models config JSON: {e:?}")))?;
+        let mut router = RouterConfig::default();
+        if let Some(h) = opt_str(&root, "host")? {
+            router.host = h;
+        }
+        if let Some(p) = opt_usize(&root, "port")? {
+            router.port = u16::try_from(p).map_err(|_| Error::InvalidArgument(format!("invalid port {p}")))?;
+        }
+        if let Some(k) = opt_str(&root, "api_key")? {
+            router.api_key = Some(k);
+        }
+        if let Some(m) = opt_bool(&root, "metrics")? {
+            router.metrics = m;
+        }
+        if let Some(d) = opt_str(&root, "default_model")? {
+            router.default_model = Some(d);
+        }
+        if let Some(al) = opt_bool(&root, "auto_load")? {
+            router.auto_load = al;
+        }
+        if let Some(mb) = root.get("memory_budget").filter(|v| !v.is_null()) {
+            router.memory_budget_bytes = Some(parse_bytes_json(mb, "memory_budget")?);
+        }
+        if let Some(ms) = opt_usize(&root, "prefill_time_budget_ms")? {
+            if ms == 0 {
+                return Err(Error::InvalidArgument("--prefill-time-budget-ms must be >= 1".into()));
+            }
+            router.prefill_time_budget_ms = Some(u64::try_from(ms).unwrap_or(u64::MAX));
+        }
+
+        let mut base = ModelEntryConfig::from_serve("", None, ServeConfig::default());
+        let mut base_tq4_protect = false;
+        if let Some(defs) = root.get("defaults").filter(|v| !v.is_null()) {
+            if defs.get("mmproj").is_some_and(|v| !v.is_null()) {
+                return Err(Error::InvalidArgument("\"mmproj\" is a per-model field: set it on each model, not under \"defaults\"".into()));
+            }
+            apply_model_fields(&mut base, defs, &mut base_tq4_protect)?;
+        }
+
+        let arr = root
+            .get("models")
+            .and_then(Json::as_array)
+            .ok_or_else(|| Error::InvalidArgument("models config requires a \"models\" array".into()))?;
+        if arr.is_empty() {
+            return Err(Error::InvalidArgument("\"models\" array must not be empty".into()));
+        }
+
+        let mut models = Vec::with_capacity(arr.len());
+        let mut seen = std::collections::HashSet::new();
+        for (idx, item) in arr.iter().enumerate() {
+            let mut entry = base.clone();
+            let mut own_tq4_protect = false;
+            apply_model_fields(&mut entry, item, &mut own_tq4_protect)?;
+            apply_cli(&mut entry);
+            if !entry.serve.kv_config.quant.is_some_and(|q| q.is_tq4()) {
+                let bad_default = base_tq4_protect && !base.serve.kv_config.quant.is_some_and(|q| q.is_tq4());
+                crate::kvcache::validate_tq4_protect_flag(own_tq4_protect || bad_default, entry.serve.kv_config.quant)?;
+                entry.serve.kv_config.tq4_protect_boundaries = true;
+            }
+            let own_limits = ["image_min_tokens", "image_max_tokens"].iter().any(|k| item.get(k).is_some_and(|v| !v.is_null()));
+            let own_wsp_routed = item.get("wsp_allow_routed_experts").is_some_and(|v| !v.is_null());
+            let path_str = opt_str(item, "path")?.ok_or_else(|| {
+                Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
+            })?;
+            let p = PathBuf::from(&path_str);
+            let alias = opt_str(item, "alias")?.unwrap_or_else(|| default_alias_from_path(&p));
+            if alias.is_empty() {
+                return Err(Error::InvalidArgument(format!("models[{idx}] alias must not be empty")));
+            }
+            if !seen.insert(alias.clone()) {
+                return Err(Error::InvalidArgument(format!("duplicate model alias {alias:?}")));
+            }
+            entry.alias = alias.clone();
+            entry.serve.alias = alias;
+            entry.path = Some(p);
+            if entry.mmproj.is_empty() {
+                if own_limits {
+                    return Err(Error::InvalidArgument(format!("models[{idx}]: image_min_tokens / image_max_tokens need \"mmproj\"")));
+                }
+                // limits inherited from "defaults" only apply to models that have a projector
+                entry.image_tokens = (None, None);
+            } else {
+                crate::mmproj::validate_image_token_limits(entry.image_tokens.0, entry.image_tokens.1)?;
+            }
+            if entry.wsp_patch.is_none() {
+                if own_wsp_routed && entry.wsp_allow_routed_experts {
+                    return Err(Error::InvalidArgument(format!(
+                        "models[{idx}]: \"wsp_allow_routed_experts\" requires \"wsp_patch\""
+                    )));
+                }
+                // opt-in inherited from "defaults" only applies to models that have a wsp_patch
+                entry.wsp_allow_routed_experts = false;
+            }
+            if entry.serve.embeddings_only && entry.draft_path.is_some() {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"embeddings\" cannot be combined with \"draft_model\""
+                )));
+            }
+            if entry.serve.mtp_draft_k.is_some_and(|k| k > 0) && entry.draft_path.is_some() {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"mtp_draft_k\" (> 0) cannot be combined with \"draft_model\" (choose one speculative decoder)"
+                )));
+            }
+            if entry.serve.kv_config.sinks > 0 && entry.serve.kv_config.window.is_none() {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"kv_sinks\" requires \"kv_window\""
+                )));
+            }
+            entry.serve.validate()?;
+            models.push(entry);
+        }
+        Ok(LoadedRouterFile { router, models })
+    }
 }
 
 /// Parse a router JSON configuration string.
 pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
-    let root = json::parse(text).map_err(|e| Error::Format(format!("invalid models config JSON: {e:?}")))?;
-    let mut router = RouterConfig::default();
-    if let Some(h) = opt_str(&root, "host")? {
-        router.host = h;
-    }
-    if let Some(p) = opt_usize(&root, "port")? {
-        router.port = u16::try_from(p).map_err(|_| Error::InvalidArgument(format!("invalid port {p}")))?;
-    }
-    if let Some(k) = opt_str(&root, "api_key")? {
-        router.api_key = Some(k);
-    }
-    if let Some(m) = opt_bool(&root, "metrics")? {
-        router.metrics = m;
-    }
-    if let Some(d) = opt_str(&root, "default_model")? {
-        router.default_model = Some(d);
-    }
-    if let Some(al) = opt_bool(&root, "auto_load")? {
-        router.auto_load = al;
-    }
-    if let Some(mb) = root.get("memory_budget").filter(|v| !v.is_null()) {
-        router.memory_budget_bytes = Some(parse_bytes_json(mb, "memory_budget")?);
-    }
-    if let Some(ms) = opt_usize(&root, "prefill_time_budget_ms")? {
-        if ms == 0 {
-            return Err(Error::InvalidArgument("--prefill-time-budget-ms must be >= 1".into()));
-        }
-        router.prefill_time_budget_ms = Some(u64::try_from(ms).unwrap_or(u64::MAX));
-    }
-
-    let mut base = ModelEntryConfig::from_serve("", None, ServeConfig::default());
-    let mut base_tq4_protect = false;
-    if let Some(defs) = root.get("defaults").filter(|v| !v.is_null()) {
-        if defs.get("mmproj").is_some_and(|v| !v.is_null()) {
-            return Err(Error::InvalidArgument("\"mmproj\" is a per-model field: set it on each model, not under \"defaults\"".into()));
-        }
-        apply_model_fields(&mut base, defs, &mut base_tq4_protect)?;
-    }
-
-    let arr = root
-        .get("models")
-        .and_then(Json::as_array)
-        .ok_or_else(|| Error::InvalidArgument("models config requires a \"models\" array".into()))?;
-    if arr.is_empty() {
-        return Err(Error::InvalidArgument("\"models\" array must not be empty".into()));
-    }
-
-    let mut models = Vec::with_capacity(arr.len());
-    let mut seen = std::collections::HashSet::new();
-    for (idx, item) in arr.iter().enumerate() {
-        let mut entry = base.clone();
-        let mut own_tq4_protect = false;
-        apply_model_fields(&mut entry, item, &mut own_tq4_protect)?;
-        if !entry.serve.kv_config.quant.is_some_and(|q| q.is_tq4()) {
-            let bad_default = base_tq4_protect && !base.serve.kv_config.quant.is_some_and(|q| q.is_tq4());
-            crate::kvcache::validate_tq4_protect_flag(own_tq4_protect || bad_default, entry.serve.kv_config.quant)?;
-            entry.serve.kv_config.tq4_protect_boundaries = true;
-        }
-        let own_limits = ["image_min_tokens", "image_max_tokens"].iter().any(|k| item.get(k).is_some_and(|v| !v.is_null()));
-        let own_wsp_routed = item.get("wsp_allow_routed_experts").is_some_and(|v| !v.is_null());
-        let path_str = opt_str(item, "path")?.ok_or_else(|| {
-            Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
-        })?;
-        let p = PathBuf::from(&path_str);
-        let alias = opt_str(item, "alias")?.unwrap_or_else(|| default_alias_from_path(&p));
-        if alias.is_empty() {
-            return Err(Error::InvalidArgument(format!("models[{idx}] alias must not be empty")));
-        }
-        if !seen.insert(alias.clone()) {
-            return Err(Error::InvalidArgument(format!("duplicate model alias {alias:?}")));
-        }
-        entry.alias = alias.clone();
-        entry.serve.alias = alias;
-        entry.path = Some(p);
-        if entry.mmproj.is_empty() {
-            if own_limits {
-                return Err(Error::InvalidArgument(format!("models[{idx}]: image_min_tokens / image_max_tokens need \"mmproj\"")));
-            }
-            // limits inherited from "defaults" only apply to models that have a projector
-            entry.image_tokens = (None, None);
-        } else {
-            crate::mmproj::validate_image_token_limits(entry.image_tokens.0, entry.image_tokens.1)?;
-        }
-        if entry.wsp_patch.is_none() {
-            if own_wsp_routed && entry.wsp_allow_routed_experts {
-                return Err(Error::InvalidArgument(format!(
-                    "models[{idx}]: \"wsp_allow_routed_experts\" requires \"wsp_patch\""
-                )));
-            }
-            // opt-in inherited from "defaults" only applies to models that have a wsp_patch
-            entry.wsp_allow_routed_experts = false;
-        }
-        if entry.serve.embeddings_only && entry.draft_path.is_some() {
-            return Err(Error::InvalidArgument(format!(
-                "models[{idx}]: \"embeddings\" cannot be combined with \"draft_model\""
-            )));
-        }
-        if entry.serve.mtp_draft_k.is_some_and(|k| k > 0) && entry.draft_path.is_some() {
-            return Err(Error::InvalidArgument(format!(
-                "models[{idx}]: \"mtp_draft_k\" (> 0) cannot be combined with \"draft_model\" (choose one speculative decoder)"
-            )));
-        }
-        if entry.serve.kv_config.sinks > 0 && entry.serve.kv_config.window.is_none() {
-            return Err(Error::InvalidArgument(format!(
-                "models[{idx}]: \"kv_sinks\" requires \"kv_window\""
-            )));
-        }
-        entry.serve.validate()?;
-        models.push(entry);
-    }
-    Ok(LoadedRouterFile { router, models })
+    LoadedRouterFile::parse_router_config_json(text, |_| {})
 }
 
 /// Command-line flags that `rustymetal serve --models-config` applies on top of the file.
@@ -271,12 +309,14 @@ fn default_alias_from_path(path: &Path) -> String {
 fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_explicit: &mut bool) -> Result<()> {
     if let Some(v) = opt_usize(obj, "slots")? {
         entry.serve.slots = v;
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SLOTS);
     }
     if let Some(v) = opt_usize(obj, "ctx_size")? {
         entry.serve.ctx_size = v;
     }
     if let Some(v) = opt_usize(obj, "prefill_chunk")? {
         entry.serve.prefill_chunk = v;
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::PREFILL_CHUNK);
     }
     if let Some(v) = opt_usize(obj, "coop_prefill_chunk")? {
         entry.serve.coop_prefill_chunk = Some(v);
@@ -354,6 +394,7 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_str(obj, "profile")? {
         entry.serve.profile = ServeProfile::parse(&v)?;
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::PROFILE);
     }
     if let Some(v) = opt_str(obj, "reasoning_format")? {
         entry.serve.reasoning_split = match v.as_str() {
@@ -364,9 +405,11 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_str(obj, "kv_dtype")? {
         entry.serve.kv_config.store_dtype = crate::kvcache::parse_kv_dtype(&v)?;
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
     }
     if let Some(v) = opt_str(obj, "kv_quant")? {
         entry.serve.kv_config.quant = crate::kvcache::parse_kv_quant(&v)?;
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
     }
     if let Some(v) = opt_bool(obj, "kv_tq4_protect_boundaries")? {
         entry.serve.kv_config.tq4_protect_boundaries = v;
@@ -379,6 +422,7 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
         entry.serve.kv_config.sinks = v;
     }
     if let Some(v) = opt_str(obj, "attn")? {
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
         entry.attn_impl = match v.as_str() {
             "exact" => AttnImpl::Exact,
             "flash" => AttnImpl::Flash,
@@ -409,6 +453,7 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_usize(obj, "mtp_draft_k")? {
         entry.serve.mtp_draft_k = Some(v);
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
     }
     if let Some(v) = opt_f32(obj, "mtp_draft_p_min")? {
         entry.serve.mtp_draft_p_min = v;
@@ -431,6 +476,7 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
             )));
         };
         entry.serve.pruned_draft_head = parse_pruned_draft_head(&s)?;
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::PRUNED_DRAFT_HEAD);
     }
     if let Some(v) = opt_str(obj, "pruned_draft_head_table")? {
         entry.serve.pruned_draft_head_table = Some(PathBuf::from(v));

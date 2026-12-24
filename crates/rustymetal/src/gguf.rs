@@ -35,6 +35,7 @@ use crate::filemap::FileImage;
 use crate::{Array, Device, Dtype, Error, Result};
 use std::{collections::HashMap, path::Path};
 
+mod arch_caps;
 mod config;
 mod deepseek2;
 mod kimi_linear;
@@ -60,6 +61,7 @@ mod scale;
 mod split;
 mod tensor_load;
 
+pub(crate) use arch_caps::HeaderArch;
 pub use config::{Arch, GgufLoadOptions, ModelConfig, RopeScaling};
 pub use model::{hf_name, hf_name_for, unpermute_rows};
 pub use sampling_arch::SamplingArch;

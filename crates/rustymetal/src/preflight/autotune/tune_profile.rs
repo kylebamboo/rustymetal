@@ -4,7 +4,7 @@
 //! forcing [`T1Thresholds::DEFAULT`]). Stale, corrupt, non-regular, oversized, or out-of-bounds
 //! entries emit the pinned warning and fall back to [`T1Thresholds::DEFAULT`].
 
-use super::{KvChoice, PREFILL_CHUNK_BUCKETS};
+use super::{KvChoice, ModelByteInventory, PREFILL_CHUNK_BUCKETS};
 use crate::eval::t1_thresholds::{
     T1Thresholds, reset_active_t1_thresholds, set_active_t1_thresholds,
 };
@@ -127,7 +127,7 @@ impl TuneProfileBypassReason {
 pub enum TuneProfileEntryOutcome {
     /// Bypassed via `--no-tune-profile`, `--cpu`, or `--exact`/`--t2` without opening any file.
     Bypassed { reason: TuneProfileBypassReason },
-    /// File missing or no entry for `model_arch` (silent).
+    /// File missing or no entry for the requested topology, draft and profile (silent).
     Missing,
     /// Validated matching entry found.
     Applied(LoadedTuneProfileEntry),
@@ -146,24 +146,52 @@ pub struct AppliedServeTuneEntry {
 }
 
 /// Supported `tune_profile.json` schema version.
-pub const TUNE_PROFILE_SCHEMA_VERSION: u64 = 1;
+pub const TUNE_PROFILE_SCHEMA_VERSION: u64 = 2;
 /// Hard byte cap before reading `tune_profile.json` (`4 MiB`).
 pub const TUNE_PROFILE_MAX_BYTES: usize = 4 << 20;
 
 /// Strict cache invalidation key for a `tune_profile.json` entry.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TuneProfileKey {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TuneProfileKeyV2 {
     pub chip_name: String,
+    pub gpu_cores: u32,
+    pub wired_ram_bucket_gib: u32,
     pub macos_build: String,
     pub rustymetal_git_sha: String,
-    pub model_arch: String,
+    pub topology_key: String,
+    pub draft_key: String,
+    pub serve_profile: String,
+}
+
+/// The current tune-profile key.
+pub type TuneProfileKey = TuneProfileKeyV2;
+
+impl TuneProfileKeyV2 {
+    /// Flat identity fields shared by the profile writer, upsert and ledger.
+    pub fn json_fields(&self) -> Vec<(String, Json)> {
+        vec![
+            ("chip_name".into(), Json::String(self.chip_name.clone())),
+            ("gpu_cores".into(), Json::from_u64(self.gpu_cores.into())),
+            ("wired_ram_bucket_gib".into(), Json::from_u64(self.wired_ram_bucket_gib.into())),
+            ("macos_build".into(), Json::String(self.macos_build.clone())),
+            ("rustymetal_git_sha".into(), Json::String(self.rustymetal_git_sha.clone())),
+            ("topology_key".into(), Json::String(self.topology_key.clone())),
+            ("draft_key".into(), Json::String(self.draft_key.clone())),
+            ("serve_profile".into(), Json::String(self.serve_profile.clone())),
+        ]
+    }
+
+    /// Exact identity match used for atomic upsert.
+    pub fn matches_entry(&self, entry: &Json) -> bool {
+        key_mismatch_reason(entry, self).is_none()
+    }
 }
 
 /// Outcome of inspecting `tune_profile.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TuneProfileLoadOutcome {
     /// Skipped silently (`--no-tune-profile`, `--exact`/`--t2`, `--cpu`, file missing, or no entry
-    /// for `model_arch`).
+    /// for the requested topology, draft and profile).
     Skipped,
     /// Validated matching entry found.
     Applied(T1Thresholds),
@@ -191,18 +219,50 @@ pub fn default_tune_profile_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".cache").join("rustymetal").join("tune_profile.json"))
 }
 
-/// Build the current host + binary + model-architecture [`TuneProfileKey`] using OS sysctls and
-/// the compile-time `RUSTYMETAL_GIT_SHA` (zero GPU probes).
-pub fn current_tune_profile_key(model_arch: impl Into<String>) -> TuneProfileKey {
-    let chip_name = kernels::metal::sys::sysctl_string(c"machdep.cpu.brand_string")
-        .unwrap_or_else(|| "unknown".into());
-    let macos_build = kernels::metal::sys::sysctl_string(c"kern.osversion")
-        .unwrap_or_else(|| "unknown".into());
+/// Bucket the effective wired memory in GiB, with 0 reserved for unknown hosts.
+pub fn wired_ram_bucket_gib(bytes: u64) -> u32 {
+    [24, 48, 72, 96, 192, 384].into_iter()
+        .min_by_key(|&gib| bytes.abs_diff(u64::from(gib) << 30))
+        .filter(|_| bytes > 0)
+        .unwrap_or(0)
+}
+
+fn gpu_core_count() -> u32 {
+    static GPU_CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *GPU_CORES.get_or_init(|| {
+        if !cfg!(target_os = "macos") { return 0; }
+        std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-r", "-c", "IOAccelerator", "-d", "1"])
+            .output().ok().filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout).lines().find_map(|line| {
+                    line.trim().strip_prefix("\"gpu-core-count\" = ")?.trim().parse().ok()
+                })
+            }).unwrap_or(0)
+    })
+}
+
+/// Build a V2 key from the checkpoint inventory, serving intent and current host.
+pub fn current_tune_profile_key(
+    inventory: &ModelByteInventory,
+    profile: ServeProfile,
+) -> TuneProfileKey {
+    let wired_bytes = kernels::metal::sys::sysctl_u64(c"iogpu.wired_limit_mb")
+        .filter(|&mb| mb > 0).and_then(|mb| mb.checked_mul(1 << 20))
+        .or_else(|| kernels::metal::Device::system_default().ok()
+            .map(|device| device.recommended_max_working_set_size()))
+        .unwrap_or(0);
     TuneProfileKey {
-        chip_name,
-        macos_build,
-        rustymetal_git_sha: env!("RUSTYMETAL_GIT_SHA").to_string(),
-        model_arch: model_arch.into(),
+        chip_name: kernels::metal::sys::sysctl_string(c"machdep.cpu.brand_string")
+            .unwrap_or_else(|| "unknown".into()),
+        gpu_cores: gpu_core_count(),
+        wired_ram_bucket_gib: wired_ram_bucket_gib(wired_bytes),
+        macos_build: kernels::metal::sys::sysctl_string(c"kern.osversion")
+            .unwrap_or_else(|| "unknown".into()),
+        rustymetal_git_sha: env!("RUSTYMETAL_GIT_SHA").into(),
+        topology_key: inventory.arch_caps.topology_key.clone(),
+        draft_key: inventory.draft_key(),
+        serve_profile: profile.as_str().into(),
     }
 }
 
@@ -289,7 +349,11 @@ pub fn resolve_tune_profile_entry(
         Some(v) if v == TUNE_PROFILE_SCHEMA_VERSION => {}
         Some(v) => {
             return TuneProfileEntryOutcome::Ignored {
-                warning: format_ignore_warning(&format!("unsupported schema_version {v}")),
+                warning: format_ignore_warning(&if v == 1 {
+                    format!("schema_version mismatch (expected {TUNE_PROFILE_SCHEMA_VERSION}, found {v})")
+                } else {
+                    format!("unsupported schema_version {v}")
+                }),
             };
         }
         None => {
@@ -306,10 +370,10 @@ pub fn resolve_tune_profile_entry(
 
     let mut stale_reason: Option<String> = None;
     for entry in entries {
-        let Some(arch) = entry.get("model_arch").and_then(Json::as_str) else {
-            continue;
-        };
-        if arch != key.model_arch {
+        if entry.get("topology_key").and_then(Json::as_str) != Some(key.topology_key.as_str())
+            || entry.get("draft_key").and_then(Json::as_str) != Some(key.draft_key.as_str())
+            || entry.get("serve_profile").and_then(Json::as_str) != Some(key.serve_profile.as_str())
+        {
             continue;
         }
         if let Some(reason) = key_mismatch_reason(entry, key) {
@@ -356,6 +420,48 @@ pub fn resolve_tune_profile(
     }
 }
 
+/// Resolve a cache entry for a checkpoint without modifying process-wide dispatch state.
+pub fn resolve_checkpoint_tune_profile(
+    profile_path: Option<&Path>,
+    model_path: &Path,
+    profile: ServeProfile,
+    exec_mode: ExecMode,
+    cpu: bool,
+    no_tune_profile: bool,
+) -> AppliedServeTuneEntry {
+    let bypass = no_tune_profile || cpu || exec_mode == ExecMode::Exact;
+    if bypass {
+        return resolved_serve_entry(resolve_tune_profile_entry(
+            profile_path, &TuneProfileKey::default(), exec_mode, cpu, no_tune_profile,
+        ));
+    }
+    if profile_path.is_none_or(|path| {
+        std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        return resolved_serve_entry(TuneProfileEntryOutcome::Missing);
+    }
+    let key = if let Ok(inventory) = ModelByteInventory::from_path(model_path) {
+        current_tune_profile_key(&inventory, profile)
+    } else {
+        return resolved_serve_entry(TuneProfileEntryOutcome::Missing);
+    };
+    resolved_serve_entry(resolve_tune_profile_entry(profile_path, &key, exec_mode, cpu, no_tune_profile))
+}
+
+fn resolved_serve_entry(outcome: TuneProfileEntryOutcome) -> AppliedServeTuneEntry {
+    let (t1_thresholds, serve_knobs, notice, applied, bypassed) = match outcome {
+        TuneProfileEntryOutcome::Applied(entry) => (entry.t1_thresholds, entry.serve_knobs, None, true, false),
+        TuneProfileEntryOutcome::Bypassed { reason } => {
+            (T1Thresholds::DEFAULT, None, Some(format_skip_notice(reason)), false, true)
+        }
+        TuneProfileEntryOutcome::Ignored { warning } => {
+            (T1Thresholds::DEFAULT, None, Some(warning), false, false)
+        }
+        TuneProfileEntryOutcome::Missing => (T1Thresholds::DEFAULT, None, None, false, false),
+    };
+    AppliedServeTuneEntry { t1_thresholds, serve_knobs, notice, applied, bypassed }
+}
+
 /// Resolve and apply `tune_profile.json` to the active Tier T1 threshold state, returning the
 /// active [`T1Thresholds`], validated [`TunedServeKnobs`], and any bypass/warning notice.
 pub fn apply_serve_tune_profile_entry(
@@ -365,57 +471,14 @@ pub fn apply_serve_tune_profile_entry(
     cpu: bool,
     no_tune_profile: bool,
 ) -> AppliedServeTuneEntry {
-    match resolve_tune_profile_entry(path, key, exec_mode, cpu, no_tune_profile) {
-        TuneProfileEntryOutcome::Applied(entry) => match set_active_t1_thresholds(entry.t1_thresholds) {
-            Ok(()) => AppliedServeTuneEntry {
-                t1_thresholds: entry.t1_thresholds,
-                serve_knobs: entry.serve_knobs,
-                notice: None,
-                applied: true,
-                bypassed: false,
-            },
-            Err(e) => {
-                reset_active_t1_thresholds();
-                AppliedServeTuneEntry {
-                    t1_thresholds: T1Thresholds::DEFAULT,
-                    serve_knobs: None,
-                    notice: Some(format_ignore_warning(&e.to_string())),
-                    applied: false,
-                    bypassed: false,
-                }
-            }
-        },
-        TuneProfileEntryOutcome::Bypassed { reason } => {
-            reset_active_t1_thresholds();
-            AppliedServeTuneEntry {
-                t1_thresholds: T1Thresholds::DEFAULT,
-                serve_knobs: None,
-                notice: Some(format_skip_notice(reason)),
-                applied: false,
-                bypassed: true,
-            }
-        }
-        TuneProfileEntryOutcome::Missing => {
-            reset_active_t1_thresholds();
-            AppliedServeTuneEntry {
-                t1_thresholds: T1Thresholds::DEFAULT,
-                serve_knobs: None,
-                notice: None,
-                applied: false,
-                bypassed: false,
-            }
-        }
-        TuneProfileEntryOutcome::Ignored { warning } => {
-            reset_active_t1_thresholds();
-            AppliedServeTuneEntry {
-                t1_thresholds: T1Thresholds::DEFAULT,
-                serve_knobs: None,
-                notice: Some(warning),
-                applied: false,
-                bypassed: false,
-            }
-        }
+    let mut entry = resolved_serve_entry(resolve_tune_profile_entry(path, key, exec_mode, cpu, no_tune_profile));
+    if let Err(error) = set_active_t1_thresholds(entry.t1_thresholds) {
+        reset_active_t1_thresholds();
+        entry = resolved_serve_entry(TuneProfileEntryOutcome::Ignored {
+            warning: format_ignore_warning(&error.to_string()),
+        });
     }
+    entry
 }
 
 /// Resolve and apply `tune_profile.json` to the active Tier T1 threshold state, returning the
@@ -433,17 +496,25 @@ pub fn apply_serve_tune_profile(
 }
 
 fn key_mismatch_reason(entry: &Json, key: &TuneProfileKey) -> Option<String> {
-    let chip = entry.get("chip_name").and_then(Json::as_str);
-    if chip != Some(key.chip_name.as_str()) {
-        return Some("chip_name mismatch".into());
+    for (name, want) in [
+        ("chip_name", key.chip_name.as_str()),
+        ("macos_build", key.macos_build.as_str()),
+        ("rustymetal_git_sha", key.rustymetal_git_sha.as_str()),
+        ("topology_key", key.topology_key.as_str()),
+        ("draft_key", key.draft_key.as_str()),
+        ("serve_profile", key.serve_profile.as_str()),
+    ] {
+        if entry.get(name).and_then(Json::as_str) != Some(want) {
+            return Some(format!("{name} mismatch"));
+        }
     }
-    let os = entry.get("macos_build").and_then(Json::as_str);
-    if os != Some(key.macos_build.as_str()) {
-        return Some("macos_build mismatch".into());
-    }
-    let sha = entry.get("rustymetal_git_sha").and_then(Json::as_str);
-    if sha != Some(key.rustymetal_git_sha.as_str()) {
-        return Some("rustymetal_git_sha mismatch".into());
+    for (name, want) in [
+        ("gpu_cores", key.gpu_cores),
+        ("wired_ram_bucket_gib", key.wired_ram_bucket_gib),
+    ] {
+        if entry.get(name).and_then(Json::as_u64) != Some(want.into()) {
+            return Some(format!("{name} mismatch"));
+        }
     }
     None
 }

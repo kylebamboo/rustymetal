@@ -2,6 +2,7 @@
 
 use rustymetal::kvcache::KvCacheConfig;
 use rustymetal::random::SamplerChainParams;
+use rustymetal::serve::config::ExplicitServeOverrides;
 use rustymetal::{Error, Result};
 
 pub const HELP: &str = "\
@@ -98,6 +99,7 @@ examples:
 
 pub struct GenerateArgs {
     pub flags: Vec<String>,
+    pub explicit_tune_overrides: ExplicitServeOverrides,
     pub params: SamplerChainParams,
     pub seed: u64,
     pub adapter: Option<String>,
@@ -188,6 +190,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     let mut audio: Vec<String> = Vec::new();
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let mut low_mem = false;
+    let mut explicit_tune_overrides = ExplicitServeOverrides::default();
     let mut only_pos = false;
     let mut args = raw_args.into_iter().peekable();
     while let Some(a) = args.next() {
@@ -206,12 +209,14 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
         } else if a == "--allow-routed-experts" {
             allow_routed_experts = true;
         } else if a == "--mtp" {
+            explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
             // `--mtp K` (a single digit 0..=3 as the next argument) or bare `--mtp` (default depth)
             mtp_draft_k = Some(match args.next_if(|v| matches!(v.as_str(), "0" | "1" | "2" | "3")) {
                 Some(k) => k.parse().unwrap_or(rustymetal::qwen4::QWEN4_MTP_DEFAULT_K),
                 None => rustymetal::qwen4::QWEN4_MTP_DEFAULT_K,
             });
         } else if a == "--no-mtp" {
+            explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
             mtp_draft_k = Some(0);
         } else if a == "--jinja" {
             use_jinja = true;
@@ -340,20 +345,24 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                     kv.sinks = v.parse().map_err(|_| bad("a non-negative integer", &v))?;
                 }
                 "--prefill-chunk" => {
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::PREFILL_CHUNK);
                     let v = take_val()?;
                     kv.prefill_chunk = Some(v.parse().map_err(|_| bad("a positive integer", &v))?);
                 }
                 "--kv-quant" => {
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
                     let v = take_val()?;
                     kv.quant = rustymetal::kvcache::parse_kv_quant(&v)
                         .map_err(|e| ParseFail::Usage(Some(format!("{name}: {e}"))))?;
                 }
                 "--kv-dtype" => {
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
                     let v = take_val()?;
                     kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v)
                         .map_err(|e| ParseFail::Usage(Some(format!("{name}: {e}"))))?;
                 }
                 "--attn" => {
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
                     let v = take_val()?;
                     attn = Some(v.parse().map_err(|_| bad("exact or flash", &v))?);
                 }
@@ -362,6 +371,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                     matmul = v.parse().map_err(|_| bad("exact or split-k", &v))?;
                 }
                 "--mtp" => {
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
                     let v = take_val()?;
                     mtp_draft_k = Some(
                         v.parse().ok().filter(|k| *k <= 3).ok_or_else(|| bad("0, 1, 2, or 3", &v))?,
@@ -497,6 +507,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     };
     Ok(Some(GenerateArgs {
         flags,
+        explicit_tune_overrides,
         params,
         seed,
         adapter,

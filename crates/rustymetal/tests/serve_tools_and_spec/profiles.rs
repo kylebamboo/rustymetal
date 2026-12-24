@@ -431,3 +431,59 @@ fn synthetic_multislot_serve_props_metrics_piggyback_and_router_series() {
     rhandle.shutdown();
     rjh.join().unwrap();
 }
+
+#[test]
+fn router_dispatch_scopes_t1_thresholds_per_model_and_restores_on_unwind() {
+    use rustymetal::{ExecMode, T1Thresholds, T1ThresholdsGuard, active_t1_thresholds};
+    use std::sync::Arc;
+
+    let custom = T1Thresholds { t1_gemm_min_m: 12, ..T1Thresholds::DEFAULT };
+    let outer = T1Thresholds { t1_gemm_min_m: 16, ..T1Thresholds::DEFAULT };
+    let preloaded = [
+        ("exact", Device::Gpu, ExecMode::Exact, false),
+        ("untuned", Device::Gpu, ExecMode::Fast, true),
+        ("tuned", Device::Gpu, ExecMode::Fast, false),
+    ].into_iter().map(|(alias, device, exec, no_tune_profile)| {
+        let serve = ServeConfig {
+            t1_thresholds: custom, no_tune_profile, slots: 1, ctx_size: 256, prefill_chunk: 64,
+            ..ServeConfig::default()
+        };
+        let mut model = agentic::build_tiny_model(device);
+        model.exec_mode = exec;
+        PreloadedModel {
+            cfg: ModelEntryConfig::from_serve(alias, None, serve),
+            model, draft: None, tok: agentic::build_agentic_tokenizer(),
+        }
+    }).collect();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let _outer = T1ThresholdsGuard::new(outer).unwrap();
+        let (_, res) = serve_router_preloaded(listener, RouterConfig::default(), preloaded, vec![], Some(tx)).unwrap();
+        res.unwrap();
+        active_t1_thresholds()
+    });
+
+    let handle = rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    handle.router().set_step_hook(Arc::new(move |alias| {
+        let _ = tx.send((alias.to_string(), active_t1_thresholds()));
+        if alias == "tuned" {
+            panic!("test panic during tuned model step");
+        }
+    }));
+    for alias in ["tuned", "untuned", "exact"] {
+        let body = format!(r#"{{"model":"{alias}","prompt":"hi","max_tokens":1}}"#);
+        let _ = http_req(handle.local_addr(), "POST", "/v1/completions", &body);
+    }
+    handle.shutdown();
+    assert_eq!(server.join().unwrap(), outer);
+    let observed: Vec<_> = rx.try_iter().collect();
+    for (alias, want) in [
+        ("exact", T1Thresholds::DEFAULT), ("untuned", T1Thresholds::DEFAULT), ("tuned", custom),
+    ] {
+        let matching: Vec<_> = observed.iter().filter(|(name, _)| name == alias).collect();
+        assert!(!matching.is_empty(), "no inference observed for {alias}");
+        assert!(matching.iter().all(|(_, actual)| *actual == want), "{alias}: {matching:?}");
+    }
+}

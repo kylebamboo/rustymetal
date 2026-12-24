@@ -3,12 +3,12 @@
 //! ([`CoopChunkPolicy`]).
 
 use super::ServeConfig;
+use super::config::ExplicitServeOverrides;
 use super::radix::EngineSlot;
 use crate::kvcache::{KvCacheConfig, KvQuant};
 use crate::nn::LlamaModel;
 use crate::preflight::autotune::{
-    KvChoice, TuneProfileKey, TunedServeKnobs, apply_serve_tune_profile_entry,
-    current_tune_profile_key, detect_model_arch,
+    KvChoice, TunedServeKnobs, detect_model_arch, resolve_checkpoint_tune_profile,
 };
 pub use crate::preflight::autotune::ServeProfile;
 use crate::{Device, ExecMode, T1Thresholds};
@@ -88,11 +88,15 @@ pub fn apply_tuned_serve_knobs(
     if cfg.embeddings_only {
         return Vec::new();
     }
+    use ExplicitServeOverrides as Explicit;
+    let mask = cfg.explicit_tune_overrides;
     let mut applied = Vec::new();
     if let Some(k) = knobs.spec_k
         && !explicit.mtp
+        && !mask.contains(Explicit::SPEC_K)
         && !explicit.draft_model
         && caps.has_mtp
+        && cfg.lora.is_empty()
         && !(k > 0 && cfg.kv_config.quant.is_some_and(|q| q.is_tq4()))
     {
         cfg.mtp_draft_k = Some(k);
@@ -100,6 +104,7 @@ pub fn apply_tuned_serve_knobs(
     }
     if let Some(choice) = knobs.kv_quant
         && !explicit.kv_quant
+        && !mask.contains(Explicit::KV_QUANT)
         && !explicit.kv_dtype
         && !explicit.low_mem
     {
@@ -124,6 +129,7 @@ pub fn apply_tuned_serve_knobs(
     }
     if let Some(slots) = knobs.slots
         && !explicit.slots
+        && !mask.contains(Explicit::SLOTS)
         && !explicit.slots_auto
         && !explicit.low_mem
         && (!caps.requires_single_slot || slots == 1)
@@ -133,6 +139,7 @@ pub fn apply_tuned_serve_knobs(
     }
     if let Some(chunk) = knobs.prefill_chunk
         && !explicit.prefill_chunk
+        && !mask.contains(Explicit::PREFILL_CHUNK)
         && !explicit.low_mem
     {
         cfg.prefill_chunk = chunk;
@@ -141,15 +148,18 @@ pub fn apply_tuned_serve_knobs(
     }
     if let Some(prof) = knobs.profile
         && !explicit.profile
+        && !mask.contains(Explicit::PROFILE)
     {
         cfg.profile = prof;
         applied.push(format!("profile={}", prof.as_str()));
     }
     if let Some(raw_pdh) = knobs.pruned_draft_head
         && !explicit.pruned_draft_head
+        && !mask.contains(Explicit::PRUNED_DRAFT_HEAD)
         && !explicit.draft_model
         && !cfg.kv_config.quant.is_some_and(|q| q.is_tq4())
         && caps.has_mtp
+        && cfg.lora.is_empty()
         && let Ok(mode) = crate::mtp::PrunedDraftHeadMode::parse(raw_pdh)
         && (!mode.is_enabled() || (caps.has_rmvf_table && cfg.mtp_draft_k != Some(0)))
     {
@@ -181,21 +191,14 @@ pub fn apply_serve_tune_profile_for_model(
     exec_mode: ExecMode,
     cpu: bool,
 ) -> Option<String> {
-    if cfg.no_tune_profile || cpu || exec_mode == ExecMode::Exact {
-        let empty = TuneProfileKey {
-            chip_name: String::new(), macos_build: String::new(),
-            rustymetal_git_sha: String::new(), model_arch: String::new(),
-        };
-        return apply_serve_tune_profile_entry(profile_path, &empty, exec_mode, cpu, cfg.no_tune_profile).notice;
-    }
-    let arch = detect_model_arch(model_path)?;
-    let key = current_tune_profile_key(arch.clone());
-    let res = apply_serve_tune_profile_entry(profile_path, &key, exec_mode, cpu, cfg.no_tune_profile);
+    let res = resolve_checkpoint_tune_profile(profile_path, model_path, cfg.profile, exec_mode, cpu, cfg.no_tune_profile);
+    cfg.t1_thresholds = res.t1_thresholds;
     if !res.applied { return res.notice; }
     let applied_knobs = res.serve_knobs.as_ref().map_or_else(Vec::new, |knobs| {
         let caps = ServeModelCapabilities::for_model(model, model_path, cfg);
         apply_tuned_serve_knobs(cfg, knobs, explicit, caps)
     });
+    let arch = detect_model_arch(model_path).unwrap_or_else(|| "unknown".into());
     Some(format_applied_tune_profile_notice(&arch, res.t1_thresholds, &applied_knobs))
 }
 

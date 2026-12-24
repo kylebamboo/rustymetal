@@ -4,13 +4,15 @@
 //! zero runtime GPU probes, non-blocking `O_NONBLOCK` open on Unix).
 
 use super::headers::{
-    ParsedArchMeta, add_tensor_to_region, checked_logical_layers, validate_kv_geometry,
+    ParsedArchMeta, add_tensor_to_region, checked_logical_layers, count_weight_class,
+    observed_swa_period, topology_subkind, validate_kv_geometry,
 };
-use super::{ModelByteInventory, RegionWeightBytes};
-use crate::gguf::{GgmlType, Header as GgufHeader, Value as GgufValue};
+use super::{ArchTuneCaps, ModelByteInventory, RegionWeightBytes, model_kv_quant_cap};
+use crate::gguf::HeaderArch;
+use crate::gguf::{Arch, GgmlType, Header as GgufHeader, Value as GgufValue};
 use crate::preflight::tensor_repacked_bytes;
 use crate::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Hard upper bound on GGUF split shard count (`split.count <= 1024`).
@@ -44,11 +46,12 @@ pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
 
     let mut inv = ModelByteInventory {
         model_arch: meta.arch.clone(),
+        arch_caps: meta.caps.clone(),
         num_layers: meta.logical_layers,
         num_hybrid_layers: meta.num_hybrid_layers,
         hybrid_state_bytes_per_slot_snapshot: meta.hybrid_state_bytes_per_slot_snapshot,
         f16_kv_bytes_per_token: meta.f16_kv_bpt,
-        tq4_kv_bytes_per_token: if meta.is_mla { None } else { Some(meta.tq4_kv_bpt) },
+        tq4_kv_bytes_per_token: meta.caps.kv_quant_cap.supports_tq4().then_some(meta.tq4_kv_bpt),
         has_mtp: meta.has_mtp_cfg,
         is_mla: meta.is_mla,
         ..ModelByteInventory::default()
@@ -78,6 +81,7 @@ pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
         top_k: meta.top_k,
         ..Default::default()
     };
+    let mut weight_classes = BTreeMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut saw_output = false;
     let mut saw_mtp_tensor = false;
@@ -112,6 +116,7 @@ pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
             saw_mtp_tensor = true;
             add_tensor_to_region(&mut mtp, nbytes, is_gguf_routed_expert(&t.name));
         } else {
+            count_weight_class(&mut weight_classes, format!("{:?}", t.ty).to_ascii_lowercase(), nbytes);
             let is_routed = is_gguf_routed_expert(&t.name);
             let target = match (meta.loop_range, extract_gguf_blk_index(&t.name)) {
                 (Some((ls, _)), Some(l)) if l < ls => &mut pre,
@@ -140,6 +145,7 @@ pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
     if saw_mtp_tensor {
         inv.mtp_region = Some(mtp);
     }
+    meta.finish_inventory(&mut inv, &weight_classes);
     validate_kv_geometry(&inv, path)?;
     Ok(inv)
 }
@@ -262,7 +268,12 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
         usize::try_from(v)
             .map_err(|_| Error::Format(format!("{}: {k}={v} overflows usize", source.display())))
     };
-    let phys_layers = to_usize("block_count", int("block_count").unwrap_or(0))?;
+    let id = HeaderArch::from_tag(&arch);
+    let blocks = to_usize("block_count", int("block_count").unwrap_or(0))?;
+    let mtp_layers = to_usize("nextn_predict_layers", int("nextn_predict_layers").unwrap_or(0))?;
+    let phys_layers = blocks.checked_sub(mtp_layers).ok_or_else(|| {
+        Error::Format(format!("{}: block_count must exceed nextn_predict_layers", source.display()))
+    })?;
     let loop_start = match int("loop_start") {
         Some(v) => Some(to_usize("loop_start", v)?),
         None => None,
@@ -282,70 +293,155 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
     let logical_layers = checked_logical_layers(phys_layers, loop_range, loop_cycles, source)?;
     let n_experts = to_usize("expert_count", int("expert_count").unwrap_or(0))?;
     let top_k = to_usize("expert_used_count", int("expert_used_count").unwrap_or(0))?;
-    let has_mtp_cfg = int("nextn_predict_layers").unwrap_or(0) > 0;
-    let is_mla = int("attention.kv_lora_rank").is_some();
-
-    let (kv_heads_total, num_hybrid_layers) = match get("attention.head_count_kv") {
-        Some(v) if v.as_array().is_some() => {
-            let vals = v.as_array().and_then(|a| a.to_u64s()).unwrap_or_default();
-            let hyb = vals.iter().filter(|&&x| x == 0).count();
-            let sum = vals
-                .iter()
-                .try_fold(0u64, |acc, &x| acc.checked_add(x))
-                .ok_or_else(|| {
-                    Error::Format(format!(
-                        "{}: GGUF attention.head_count_kv sum overflow",
-                        source.display()
-                    ))
-                })?;
-            let scaled = sum.checked_mul(loop_cycles as u64).ok_or_else(|| {
-                Error::Format(format!(
-                    "{}: GGUF head_count_kv * loop_cycles overflow",
-                    source.display()
-                ))
-            })?;
-            (scaled, hyb)
-        }
-        Some(v) => {
-            let hk = v.as_u64().unwrap_or(0);
-            let total = hk.checked_mul(logical_layers as u64).ok_or_else(|| {
-                Error::Format(format!("{}: GGUF head_count_kv * layers overflow", source.display()))
-            })?;
-            (total, 0)
-        }
-        None => {
-            let h_cnt = int("attention.head_count").unwrap_or(0);
-            let total = h_cnt.checked_mul(logical_layers as u64).ok_or_else(|| {
-                Error::Format(format!("{}: GGUF head_count * layers overflow", source.display()))
-            })?;
-            (total, 0)
-        }
-    };
+    let has_mtp_cfg = mtp_layers > 0;
+    let is_mla = int("attention.kv_lora_rank").is_some() || id == HeaderArch::GLM5;
+    let hidden = int("embedding_length").unwrap_or(0);
     let heads = int("attention.head_count").unwrap_or(0);
     let key_len = int("attention.key_length")
-        .or_else(|| int("embedding_length").and_then(|d| d.checked_div(heads)))
-        .unwrap_or(0);
+        .or_else(|| hidden.checked_div(heads)).unwrap_or(0);
     let val_len = int("attention.value_length").unwrap_or(key_len);
-    let (f16_kv_bpt, tq4_kv_bpt) = if let Some(rank) = int("attention.kv_lora_rank") {
-        let rope = int("rope.dimension_count").unwrap_or(64);
-        let cached = logical_layers.saturating_sub(num_hybrid_layers) as u64;
-        let elems = cached.saturating_mul(rank.saturating_add(rope));
-        (elems.saturating_mul(2), 0)
-    } else {
-        let elems = kv_heads_total.saturating_mul(key_len.saturating_add(val_len));
-        (elems.saturating_mul(2), elems.saturating_mul(34) / 64)
-    };
-    let hybrid_state_per_layer = if num_hybrid_layers > 0 {
-        let d_state = int("ssm.state_size").unwrap_or(128);
-        let d_inner = int("ssm.inner_size")
-            .or_else(|| int("embedding_length"))
-            .unwrap_or(2048);
-        d_state.saturating_mul(d_inner).saturating_mul(4)
+    let shared_kv = if id == HeaderArch::GEMMA4 {
+        to_usize("attention.shared_kv_layers", int("attention.shared_kv_layers").unwrap_or(0))?
     } else {
         0
     };
+    let cache_layers = phys_layers.checked_sub(shared_kv).filter(|&n| n > 0).ok_or_else(|| {
+        Error::Format(format!("{}: missing layer count in model metadata or no donor KV layers", source.display()))
+    })?;
+    let ple_or_shared = shared_kv > 0 || int("embedding_length_per_layer_input").unwrap_or(0) > 0
+        || h.tensors.iter().any(|t| crate::ple_store::is_ple_table_tensor_name(&t.name));
+
+    let kv_meta = get("attention.head_count_kv");
+    let per_layer = kv_meta.and_then(GgufValue::as_array).map(|a| {
+        a.to_u64s().filter(|v| v.len() >= cache_layers).ok_or_else(|| {
+            Error::Format(format!("{}: invalid GGUF attention.head_count_kv array", source.display()))
+        })
+    }).transpose()?;
+    let scalar_kv = kv_meta.and_then(GgufValue::as_u64).unwrap_or(heads);
+    let pattern = get("attention.sliding_window_pattern");
+    let pattern_array = pattern.and_then(GgufValue::as_array).map(|a| {
+        a.as_bools().filter(|v| v.len() >= cache_layers).ok_or_else(|| {
+            Error::Format(format!("{}: invalid GGUF attention.sliding_window_pattern array", source.display()))
+        })
+    }).transpose()?;
+    let window = int("attention.sliding_window").unwrap_or(0);
+    let uniform_swa = window > 0
+        && int("context_length").is_none_or(|ctx| window < ctx)
+        && matches!(Arch::check_supported(&arch), Ok(Arch::Llama | Arch::Phi3));
+    let has_swa = uniform_swa || (window > 0 && matches!(
+        id, HeaderArch::LLAMA4 | HeaderArch::GEMMA4 | HeaderArch::INKLING2 | HeaderArch::MUSE | HeaderArch::GPT_OSS
+    ));
+    let pattern_period = pattern.and_then(GgufValue::as_u64).unwrap_or(match id {
+        HeaderArch::GEMMA4 => 6,
+        HeaderArch::MUSE => 4,
+        HeaderArch::GPT_OSS => 2,
+        _ => 0,
+    }) as usize;
+    let is_swa = |i: usize| has_swa && pattern_array.as_ref().map_or_else(
+        || pattern_period == 0 || i % pattern_period != pattern_period - 1,
+        |v| v[i],
+    );
+    let mut swa_layers = 0usize;
+    let mut swa_heads = 0u64;
+    let mut kv_heads_total = 0u64;
+    let mut min_kv_heads = None;
+    let mut num_hybrid_layers = 0;
+    if let Some(counts) = per_layer.as_ref() {
+        for (i, &count) in counts.iter().take(cache_layers).enumerate() {
+            let visits = match loop_range {
+                Some((ls, le)) if i < ls || i >= le => 1,
+                _ => loop_cycles,
+            };
+            if count == 0 {
+                if id == HeaderArch::GEMMA4 {
+                    return Err(Error::Format(format!("Gemma 4 donor layer {i} has zero KV heads")));
+                }
+                num_hybrid_layers += visits;
+                continue;
+            }
+            let heads = count.checked_mul(visits as u64)
+                .and_then(|n| kv_heads_total.checked_add(n).map(|total| (n, total)))
+                .ok_or_else(|| Error::Format(format!("{}: GGUF attention.head_count_kv sum overflow", source.display())))?;
+            kv_heads_total = heads.1;
+            min_kv_heads = Some(min_kv_heads.map_or(count, |n: u64| n.min(count)));
+            if is_swa(i) {
+                swa_heads += heads.0;
+                swa_layers += visits;
+            }
+        }
+    } else {
+        let attention_layers = logical_layers - shared_kv;
+        swa_layers = if !has_swa { 0 }
+            else if let Some(v) = pattern_array.as_ref() { v.iter().take(cache_layers).filter(|&&s| s).count() }
+            else { attention_layers - attention_layers.checked_div(pattern_period).unwrap_or(0) };
+        kv_heads_total = scalar_kv.checked_mul(attention_layers as u64).ok_or_else(|| {
+            Error::Format(format!("{}: GGUF head_count_kv * layers overflow", source.display()))
+        })?;
+        swa_heads = scalar_kv * swa_layers as u64;
+        min_kv_heads = Some(scalar_kv);
+    }
+    let mut caps = ArchTuneCaps::for_arch(id, true);
+    if id == HeaderArch::GLM5 && arch != "kimi-linear" {
+        let interval = int("full_attention_interval").unwrap_or(4).max(1) as usize;
+        caps.full_attention_interval = Some(interval);
+        caps.index_kpool = Some(int("attention.index_kpool").or_else(|| int("index_kpool")).unwrap_or(4) as usize);
+        caps.index_topk = Some(int("attention.index_topk").or_else(|| int("attention.indexer.top_k")).or_else(|| int("index_topk")).unwrap_or(2048) as usize);
+        caps.hc_mult = Some(int("hc_mult").or_else(|| int("hyper_connection.count")).unwrap_or(4) as usize);
+        if num_hybrid_layers == 0 {
+            num_hybrid_layers = logical_layers - logical_layers / interval;
+        }
+    }
+    let cached = logical_layers - shared_kv - num_hybrid_layers;
+    caps.global_layer_count = cached - swa_layers;
+    caps.swa_layer_count = swa_layers;
+    caps.swa_window = (swa_layers > 0).then_some(window as usize);
+    caps.min_kv_heads = if is_mla { 1 } else { min_kv_heads.unwrap_or(0) as usize };
+    let swa_dim = int("attention.key_length_swa").unwrap_or(key_len);
+    caps.max_head_dim = if is_mla {
+        int("attention.kv_lora_rank").unwrap_or(512)
+            .saturating_add(int("rope.dimension_count").unwrap_or(64)) as usize
+    } else if swa_layers == 0 {
+        key_len as usize
+    } else if caps.global_layer_count == 0 {
+        swa_dim as usize
+    } else {
+        key_len.max(swa_dim) as usize
+    };
+    caps.supports_batched_decode = match id {
+        HeaderArch::GEMMA4 => !ple_or_shared,
+        HeaderArch::MUSE | HeaderArch::NEMO_CHONK => false,
+        _ => caps.supports_batched_decode,
+    };
+    caps.kv_quant_cap = model_kv_quant_cap(
+        id, swa_layers > 0, uniform_swa, int("attention.sliding_window").unwrap_or(8192) > 0, caps.max_head_dim,
+    );
+    let period = has_swa.then(|| pattern_array.as_ref().map_or(Some(pattern_period), |v| {
+        observed_swa_period(v.iter().take(phys_layers).copied())
+    })).flatten();
+    let subkind = topology_subkind(id, ple_or_shared, period, caps.hc_mult.unwrap_or(1), (n_experts, top_k));
+    let (f16_kv_bpt, tq4_kv_bpt) = if is_mla {
+        ((cached as u64).saturating_mul(caps.max_head_dim as u64).saturating_mul(2), 0)
+    } else {
+        let global = (kv_heads_total - swa_heads).saturating_mul(key_len.saturating_add(val_len));
+        let swa_value = int("attention.value_length_swa").unwrap_or(swa_dim);
+        let elems = global.saturating_add(swa_heads.saturating_mul(swa_dim.saturating_add(swa_value)));
+        let index_bytes = if id == HeaderArch::NEMO_CHONK { (cached as u64).saturating_mul(4096) } else { 0 };
+        (elems.saturating_mul(2).saturating_add(index_bytes), elems.saturating_mul(34) / 64)
+    };
+    let d_state = int("ssm.state_size").unwrap_or(128);
+    let d_inner = int("ssm.inner_size").or_else(|| int("embedding_length")).unwrap_or(2048);
+    let hybrid_state_per_layer = if id == HeaderArch::NEMO_CHONK {
+        let groups = int("ssm.group_count").unwrap_or(0);
+        let heads = int("ssm.time_step_rank").unwrap_or(groups);
+        groups.saturating_mul(d_inner.checked_div(heads).unwrap_or(0)).saturating_mul(d_state).saturating_mul(4)
+    } else {
+        d_state.saturating_mul(d_inner).saturating_mul(4)
+    };
     Ok(ParsedArchMeta {
         arch,
+        caps,
+        subkind,
+        hidden,
         phys_layers,
         logical_layers,
         loop_range,

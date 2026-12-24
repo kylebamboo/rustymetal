@@ -1,10 +1,10 @@
 use crate::tmp_path::TmpPath;
-use rustymetal::gguf::{GgmlType, Value};
+use rustymetal::gguf::{ArrayValue, GgmlType, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::json::Json;
 use rustymetal::mtp::pruned_head::{RMVF_HEADER_BYTES, RMVF_MAX_FILE_BYTES, encode_rmvf, read_rmvf_file};
 use rustymetal::preflight::autotune::{
-    ModelByteInventory, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey, current_tune_profile_key,
+    KvQuantCap, ModelByteInventory, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey,
     detect_model_arch, resolve_tune_profile_entry,
 };
 use rustymetal::{Error, ExecMode, Result, T1Thresholds};
@@ -182,22 +182,15 @@ fn hf_inventory_requires_valid_config_and_complete_safetensors_header() {
 }
 
 fn tune_profile(key: &TuneProfileKey, thresholds: &str) -> String {
-    let quoted = |s: &str| Json::String(s.into()).to_json();
-    format!(
-        r#"{{"schema_version":1,"entries":[{{"chip_name":{},"macos_build":{},
-        "rustymetal_git_sha":{},"model_arch":{},"t1_thresholds":{thresholds},
-        "serve_knobs":{{"slots":4}}}}]}}"#,
-        quoted(&key.chip_name),
-        quoted(&key.macos_build),
-        quoted(&key.rustymetal_git_sha),
-        quoted(&key.model_arch),
-    )
+    let identity = Json::Object(key.json_fields()).to_json();
+    let identity = identity.trim_end_matches('}');
+    format!(r#"{{"schema_version":2,"entries":[{identity},"t1_thresholds":{thresholds},"serve_knobs":{{"slots":4}}}}]}}"#)
 }
 
 #[test]
 fn persisted_t1_thresholds_preserve_endpoints_and_reject_invalid_fields() {
     let profile = TmpPath::new("rmx_autotune_bounds", "tune_profile.json");
-    let key = current_tune_profile_key("llama");
+    let key = TuneProfileKey { topology_key: "llama".into(), ..Default::default() };
     let resolve = || resolve_tune_profile_entry(Some(&profile), &key, ExecMode::Fast, false, false);
     for (gemm, mm64, rows, splitk) in [(5, 24, 24, 128), (16, 64, 64, 512)] {
         let thresholds = format!(
@@ -260,7 +253,7 @@ fn no_tune_profile_bypasses_even_a_matching_cache_and_cli_leaves_it_intact() {
     let cache = root.join("cache");
     let profile = cache.join("rustymetal/tune_profile.json");
     fs::create_dir_all(profile.parent().unwrap()).unwrap();
-    let key = current_tune_profile_key("llama");
+    let key = TuneProfileKey { topology_key: "llama".into(), ..Default::default() };
     let matching = tune_profile(&key, r#"{"t1_gemm_min_m":5}"#);
     fs::write(&profile, &matching).unwrap();
     let resolve = |no_profile| resolve_tune_profile_entry(Some(&profile), &key, ExecMode::Fast, false, no_profile);
@@ -344,4 +337,182 @@ fn rmvf_open_checks_byte_limit_before_header_and_exact_payload_afterward() {
     assert_format(read(), "byte length 16777216 != expected 56 for count 2");
     file.set_len(RMVF_MAX_FILE_BYTES as u64 + 1).unwrap();
     assert_format(read(), "file size 16777217 exceeds 16777216 byte limit");
+}
+
+fn arch_inventory(arch: &str, fields: &[(&str, Value)], tensors: &[(&str, GgmlType)]) -> ModelByteInventory {
+    let path = TmpPath::new("autotune_arch", "model.gguf");
+    let mut metadata = vec![("general.architecture".into(), Value::String(arch.into()))];
+    metadata.extend(fields.iter().map(|(name, v)| (format!("{arch}.{name}"), v.clone())));
+    let specs = tensors.iter().map(|(name, ty)| TensorSpec {
+        name: (*name).into(), ty: *ty, dims: vec![ty.block_size()],
+    }).collect();
+    let mut writer = GgufWriter::new(Vec::new(), &metadata, specs).unwrap();
+    for &(_, ty) in tensors {
+        writer.write_tensor(&vec![0; ty.type_size()]).unwrap();
+    }
+    fs::write(&path, writer.finish().unwrap()).unwrap();
+    ModelByteInventory::from_path(&path).unwrap()
+}
+
+#[test]
+fn gemma4_donor_kv_geometry_and_weight_class() {
+    for (layers, hidden, shared, moe, ty, tag) in [
+        (60, 5376, 0, false, GgmlType::BF16, "gemma4:dense-swa5to1:60L-5376d-4kv-512hd:bf16"),
+        (30, 2816, 0, true, GgmlType::Q4_0, "gemma4:parmoe128x8-swa5to1:30L-2816d-4kv-512hd:q4_0"),
+        (42, 2560, 18, false, GgmlType::Q4_K, "gemma4:ple-kvshare:42L-2560d-2kv-256hd:q4_k"),
+    ] {
+        let donors = layers - shared;
+        let heads = if shared > 0 { 2 } else { 4 };
+        let global_dim = if shared > 0 { 256 } else { 512 };
+        let mut per_layer = vec![heads; donors as usize];
+        per_layer.resize(layers as usize, 0);
+        let inv = arch_inventory("gemma4", &[
+            ("block_count", Value::U32(layers)),
+            ("embedding_length", Value::U32(hidden)),
+            ("embedding_length_per_layer_input", Value::U32(u32::from(shared > 0) * 256)),
+            ("attention.head_count_kv", Value::Array(ArrayValue::U32(per_layer))),
+            ("attention.shared_kv_layers", Value::U32(shared)),
+            ("attention.key_length", Value::U32(global_dim)),
+            ("attention.key_length_swa", Value::U32(256)),
+            ("attention.sliding_window", Value::U32(1024)),
+            ("attention.sliding_window_pattern", Value::U32(6)),
+            ("expert_count", Value::U32(u32::from(moe) * 128)),
+            ("expert_used_count", Value::U32(u32::from(moe) * 8)),
+        ], &[("blk.0.attn_q.weight", ty)]);
+        let global = donors / 6;
+        let swa = donors - global;
+        assert_eq!(inv.arch_caps.topology_key, tag);
+        assert_eq!(inv.arch_caps.global_layer_count, global as usize);
+        assert_eq!(inv.arch_caps.swa_layer_count, swa as usize);
+        assert_eq!(inv.f16_kv_bytes_per_token, u64::from((global * global_dim + swa * 256) * heads * 4));
+        assert_eq!(inv.num_hybrid_layers, 0);
+        assert_eq!(inv.hybrid_state_bytes_per_slot_snapshot, 0);
+        assert_eq!(inv.arch_caps.supports_batched_decode, shared == 0);
+        assert_eq!(inv.arch_caps.kv_quant_cap, KvQuantCap::None);
+        assert!(!inv.arch_caps.swa_storage_is_ring);
+    }
+}
+
+#[test]
+fn muse_nemochonk_and_glm5_header_caps() {
+    let muse = arch_inventory("muse-glimmer", &[
+        ("block_count", Value::U32(52)), ("embedding_length", Value::U32(6656)),
+        ("attention.head_count_kv", Value::U32(2)), ("attention.key_length", Value::U32(128)),
+        ("attention.sliding_window", Value::U32(2048)), ("attention.sliding_window_pattern", Value::U32(4)),
+    ], &[("blk.0.attn_q.weight", GgmlType::Q6_K)]);
+    assert_eq!(muse.arch_caps.topology_key, "muse:dense-swa3to1:52L-6656d-2kv-128hd:q6_k");
+    assert_eq!((muse.arch_caps.global_layer_count, muse.arch_caps.swa_layer_count, muse.arch_caps.swa_window), (13, 39, Some(2048)));
+    assert!(!muse.arch_caps.supports_batched_decode);
+
+    let mut schedule = vec![0; 41];
+    for i in [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 40] { schedule[i] = 1; }
+    let nemo = arch_inventory("nemochonk", &[
+        ("block_count", Value::U32(41)), ("nextn_predict_layers", Value::U32(1)),
+        ("embedding_length", Value::U32(3072)), ("attention.key_length", Value::U32(256)),
+        ("attention.head_count_kv", Value::Array(ArrayValue::U32(schedule))),
+        ("expert_count", Value::U32(512)), ("expert_used_count", Value::U32(10)),
+        ("ssm.group_count", Value::U32(24)), ("ssm.time_step_rank", Value::U32(48)),
+        ("ssm.inner_size", Value::U32(6144)), ("ssm.state_size", Value::U32(128)),
+    ], &[("blk.0.ffn_up_exps.weight", GgmlType::MXFP4), ("blk.0.ffn_down_exps.weight", GgmlType::MXFP4),
+        ("blk.40.attn_q.weight", GgmlType::F32)]);
+    assert_eq!(nemo.arch_caps.topology_key, "nemochonk:gdp3-moe512x10:40L-3072d-1kv-256hd:mxfp4");
+    assert_eq!(nemo.num_hybrid_layers, 30);
+    assert_eq!(nemo.hybrid_state_bytes_per_slot_snapshot, 30 * 24 * (6144 / 48) * 128 * 4);
+    assert_eq!(nemo.f16_kv_bytes_per_token, 10 * (2 * 256 * 2 + 4096));
+    assert_eq!(nemo.mtp_region.unwrap().dense_bytes, 4);
+    // Each 17-byte file block expands to an 18-byte resident split-plane block.
+    assert_eq!(nemo.regions[0].routed_expert_pool_bytes, 2 * 18);
+    assert!(nemo.arch_caps.is_moe && nemo.arch_caps.pre_attn_moe);
+    assert!(!nemo.arch_caps.supports_batched_decode);
+
+    let glm = arch_inventory("glm5next", &[
+        ("block_count", Value::U32(46)), ("nextn_predict_layers", Value::U32(1)),
+        ("embedding_length", Value::U32(4096)), ("attention.kv_lora_rank", Value::U32(512)),
+        ("rope.dimension_count", Value::U32(64)), ("full_attention_interval", Value::U32(4)),
+        ("attention.index_kpool", Value::U32(4)), ("attention.indexer.top_k", Value::U32(2048)),
+        ("hc_mult", Value::U32(4)), ("expert_count", Value::U32(288)), ("expert_used_count", Value::U32(8)),
+    ], &[("blk.0.ffn_up_exps.weight", GgmlType::Q4_K)]);
+    assert_eq!(glm.arch_caps.topology_key, "glm5:kda-mla-mhc4-moe288x8:45L-4096d-1kv-576hd:q4_k");
+    assert_eq!(glm.num_hybrid_layers, 34);
+    assert_eq!(glm.arch_caps.full_attention_interval, Some(4));
+    assert_eq!(glm.arch_caps.index_kpool, Some(4));
+    assert_eq!(glm.arch_caps.index_topk, Some(2048));
+    assert_eq!(glm.arch_caps.default_mtp_k, 3);
+    assert!(glm.arch_caps.supports_batched_decode);
+    for caps in [muse.arch_caps, nemo.arch_caps, glm.arch_caps] {
+        assert_eq!(caps.kv_quant_cap, KvQuantCap::None);
+    }
+}
+
+#[test]
+fn hf_gemma4_and_sidecar_headers_charge_only_private_weights() {
+    let root = TmpPath::dir("autotune_arch", "target");
+    fs::write(root.join("config.json"), r#"{"model_type":"gemma4","text_config":{
+        "num_hidden_layers":6,"hidden_size":2560,"num_attention_heads":8,
+        "num_key_value_heads":2,"head_dim":256,"num_global_key_value_heads":4,"global_head_dim":512,"attention_k_eq_v":true,
+        "sliding_window":512,"num_kv_shared_layers":1,"hidden_size_per_layer_input":256,
+        "layer_types":["sliding_attention","sliding_attention","sliding_attention",
+            "sliding_attention","full_attention","sliding_attention"]}}"#).unwrap();
+    let weights = |file: &std::path::Path| {
+        let header = r#"{"model.embed_tokens.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},
+        "model.layers.0.draft.weight":{"dtype":"BF16","shape":[1],"data_offsets":[2,4]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        fs::write(file, bytes).unwrap();
+    };
+    weights(&root.join("model.safetensors"));
+    let mut inv = ModelByteInventory::from_path(&root).unwrap();
+    assert_eq!(inv.num_hybrid_layers, 0);
+    assert_eq!(inv.f16_kv_bytes_per_token, 4 * (4 * 2 * 256 + 4 * 512));
+    assert_eq!(inv.arch_caps.swa_window, Some(512));
+    assert!(!inv.arch_caps.supports_batched_decode);
+    assert_eq!(inv.draft_key(), "none");
+
+    let draft = root.join("draft_head");
+    fs::create_dir(&draft).unwrap();
+    let config = draft.join("config.json");
+    fs::write(&config, r#"{"shortlist_k":512,"num_hidden_layers":2,"num_key_value_heads":2,"head_dim":128}"#).unwrap();
+    weights(&draft.join("model.safetensors"));
+    inv.attach_draft_head_header(&draft).unwrap();
+    assert_eq!(inv.draft_key(), "sidecar:512");
+    assert_eq!(inv.draft_swa_kv_bytes_per_slot, 2 * 2 * 128 * 4 * 1024);
+    assert_eq!(inv.draft_head_region.as_ref().unwrap().resident_bytes(), 2);
+    assert_eq!(inv.embed_bytes, 2);
+    fs::write(&config, r#"{"shortlist_k":512,"num_hidden_layers":8,"num_key_value_heads":2,"head_dim":128}"#).unwrap();
+    assert_format(inv.attach_draft_head_header(&draft), "draft head 1024-token KV ring must be smaller than 8 MiB");
+    assert_eq!(inv.draft_swa_kv_bytes_per_slot, 2 * 2 * 128 * 4 * 1024);
+}
+
+#[test]
+fn v2_profile_isolation_and_v1_warning() {
+    use rustymetal::preflight::autotune::{apply_serve_tune_profile, wired_ram_bucket_gib};
+    let path = TmpPath::new("autotune_v2", "tune_profile.json");
+    let key = TuneProfileKey {
+        gpu_cores: 60, wired_ram_bucket_gib: wired_ram_bucket_gib(96 << 30),
+        topology_key: "gemma4:dense-swa5to1:60L-5376d-4kv-512hd:bf16".into(),
+        draft_key: "none".into(), serve_profile: "team".into(), ..Default::default()
+    };
+    fs::write(&path, tune_profile(&key, r#"{"t1_gemm_min_m":12}"#)).unwrap();
+    let resolve = |key: &TuneProfileKey| resolve_tune_profile_entry(Some(&path), key, ExecMode::Fast, false, false);
+    assert!(matches!(resolve(&key), TuneProfileEntryOutcome::Applied(_)));
+    for other in [
+        TuneProfileKey { gpu_cores: 80, ..key.clone() },
+        TuneProfileKey { wired_ram_bucket_gib: wired_ram_bucket_gib(512 << 30), ..key.clone() },
+    ] {
+        assert!(matches!(resolve(&other), TuneProfileEntryOutcome::Ignored { .. }));
+    }
+    for other in [
+        TuneProfileKey { topology_key: key.topology_key.replace("bf16", "q4_k"), ..key.clone() },
+        TuneProfileKey { topology_key: "gemma4:ple-kvshare:42L-2560d-2kv-256hd:q4_k".into(), ..key.clone() },
+        TuneProfileKey { draft_key: "inline_mtp".into(), ..key.clone() },
+        TuneProfileKey { draft_key: "sidecar:512".into(), ..key.clone() },
+        TuneProfileKey { serve_profile: "batch".into(), ..key.clone() },
+    ] {
+        assert_eq!(resolve(&other), TuneProfileEntryOutcome::Missing);
+    }
+    fs::write(&path, r#"{"schema_version":1,"entries":[{}]}"#).unwrap();
+    let (thresholds, notice) = apply_serve_tune_profile(Some(&path), &key, ExecMode::Fast, false, false);
+    assert_eq!(thresholds, T1Thresholds::DEFAULT);
+    assert_eq!(notice.as_deref(), Some("serve: ignoring tune_profile.json entry (schema_version mismatch (expected 2, found 1)); using default static T1"));
 }

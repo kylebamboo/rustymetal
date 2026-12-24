@@ -74,7 +74,10 @@ fn sample_key(arch: &str) -> TuneProfileKey {
         chip_name: "Apple M3 Ultra".into(),
         macos_build: "24D60".into(),
         rustymetal_git_sha: "0123456789abcdef0123456789abcdef01234567".into(),
-        model_arch: arch.into(),
+        topology_key: arch.into(),
+        draft_key: "none".into(),
+        serve_profile: "auto".into(),
+        ..Default::default()
     }
 }
 
@@ -172,7 +175,7 @@ fn stale_fallback() {
     // Out-of-bounds threshold in profile fails closed with verbatim warning.
     let bad_oob = dir.0.join("bad_oob.json");
     let raw_oob = format!(
-        r#"{{"schema_version":{TUNE_PROFILE_SCHEMA_VERSION},"entries":[{{"chip_name":"Apple M3 Ultra","macos_build":"24D60","rustymetal_git_sha":"0123456789abcdef0123456789abcdef01234567","model_arch":"qwen3_moe","t1_thresholds":{{"t1_gemm_min_m":4,"slc_strip_budget_mib":0}}}}]}}"#
+        r#"{{"schema_version":{TUNE_PROFILE_SCHEMA_VERSION},"entries":[{{"chip_name":"Apple M3 Ultra","macos_build":"24D60","rustymetal_git_sha":"0123456789abcdef0123456789abcdef01234567","topology_key":"qwen3_moe","draft_key":"none","serve_profile":"auto","gpu_cores":0,"wired_ram_bucket_gib":0,"t1_thresholds":{{"t1_gemm_min_m":4,"slc_strip_budget_mib":0}}}}]}}"#
     );
     if let Err(e) = fs::write(&bad_oob, raw_oob) {
         panic!("write bad_oob: {e}");
@@ -579,7 +582,7 @@ fn closed_candidate_space_bootstrap_determinism_and_profile_upsert() {
             t1: T1Thresholds::DEFAULT,
             serve: ServeKnobs { spec_k: 2, ..ServeKnobs::default() },
         },
-        ModelKnobBounds { has_mtp: true, has_rmvf_table: true, is_mla: false, is_gguf: false, max_slots: 2 },
+        ModelKnobBounds { has_mtp: true, has_rmvf_table: true, tq4_supported: true, mtp_eval_wired: true, is_gguf: false, max_slots: 2 },
     );
     for c in &cands_mtp {
         assert!(c.config.t1.validate().is_ok(), "invalid candidate {c:?}");
@@ -770,7 +773,7 @@ fn multi_length_panel_covers_all_t1_regimes_and_unwired_levers_fail_closed() {
     let ledger = dir.0.join("ledger.jsonl");
     let mut mock = UnwiredGuardMock { aba_calls: 0 };
     let init = TuneConfig { t1: T1Thresholds::DEFAULT, serve: ServeKnobs { spec_k: 1, ..ServeKnobs::default() } };
-    let bounds = ModelKnobBounds { has_mtp: true, has_rmvf_table: true, is_mla: false, is_gguf: false, max_slots: 2 };
+    let bounds = ModelKnobBounds { has_mtp: true, has_rmvf_table: true, tq4_supported: true, mtp_eval_wired: true, is_gguf: false, max_slots: 2 };
     let out = run_hill_climb(&mut mock, init, bounds, &sample_key("glm5"), &AbaBootstrapConfig::default(), &ledger, "rustymetal tune")
         .unwrap_or_else(|e| panic!("unwired hill climb: {e}"));
     let unwired_msgs: Vec<&String> = out.rejected_messages.iter().filter(|m| m.contains(": unwired_live_harness (")).collect();

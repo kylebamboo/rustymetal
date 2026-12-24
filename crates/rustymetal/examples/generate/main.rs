@@ -8,6 +8,9 @@
 mod cli;
 
 use rustymetal::nn::LlamaModel;
+use rustymetal::preflight::autotune::{KvChoice, ServeProfile, TunedServeKnobs, default_tune_profile_path, resolve_checkpoint_tune_profile};
+use rustymetal::serve::config::ExplicitServeOverrides;
+use rustymetal::kvcache::KvQuant;
 use rustymetal::random::{DryBreakers, Key, SamplerState, dry_breakers_from_tokenizer};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, Error, Result};
@@ -27,6 +30,54 @@ pub fn fuse_adapter_into(dir: impl AsRef<std::path::Path>, model: &mut LlamaMode
     rustymetal::lora::LoraAdapter::merge_attached(model, None)
 }
 
+fn inline_mtp_legal(args: &cli::GenerateArgs) -> bool {
+    args.adapter.is_none() && args.fuse_adapter.is_none() && args.draft_model_path.is_none()
+}
+
+fn apply_generate_tuned_spec(args: &mut cli::GenerateArgs, knobs: &TunedServeKnobs) -> (bool, Vec<String>) {
+    let mut applied = Vec::new();
+    if args.explicit_tune_overrides.contains(ExplicitServeOverrides::SPEC_K)
+        || args.kv.quant.is_some_and(|quant| quant.is_tq4())
+    {
+        return (false, applied);
+    }
+    if let Some(k) = knobs.spec_k.filter(|&k| k > 0) {
+        if inline_mtp_legal(args) {
+            args.mtp_draft_k = Some(k);
+            return (true, applied);
+        }
+        applied.push("spec_k skipped (adapter or draft model active)".into());
+    }
+    (false, applied)
+}
+
+fn apply_generate_tuned_kv(
+    model: &LlamaModel, args: &mut cli::GenerateArgs, knobs: &TunedServeKnobs, applied: &mut Vec<String>,
+) {
+    let mask = args.explicit_tune_overrides;
+    if !args.low_mem {
+        if let Some(chunk) = knobs.prefill_chunk && !mask.contains(ExplicitServeOverrides::PREFILL_CHUNK) {
+            args.kv.prefill_chunk = Some(chunk);
+            applied.push(format!("prefill_chunk={chunk}"));
+        }
+        if let Some(choice) = knobs.kv_quant && !mask.contains(ExplicitServeOverrides::KV_QUANT) {
+            let (quant, name) = match choice {
+                KvChoice::F16 => (None, "none"),
+                KvChoice::Tq4 => (Some(KvQuant::Tq4), "tq4"),
+            };
+            let can_quantize = args.draft_model_path.is_none()
+                && args.mtp_draft_k.is_none_or(|k| k == 0)
+                && !model.arch_caps().kv.bypass_tq4_to_latent;
+            if (quant.is_none() || can_quantize)
+                && model.new_cache_with(rustymetal::kvcache::KvCacheConfig { quant, ..args.kv }).is_ok()
+            {
+                args.kv.quant = quant;
+                applied.push(format!("kv_quant={name}"));
+            }
+        }
+    }
+}
+
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let Some(mut parsed) = cli::parse_args(raw_args)? else {
         return Ok(());
@@ -37,11 +88,24 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let f32_residual = parsed.flags.iter().any(|a| a == "--f32-residual");
     rustymetal::set_prefetch_weight_files(parsed.flags.iter().any(|a| a == "--prefetch"));
     rustymetal::set_map_weight_files(!no_mmap);
-    let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0)
-        || parsed.adapter.is_some()
-        || parsed.fuse_adapter.is_some()
-        || parsed.draft_model_path.is_some();
-    let dir = std::path::Path::new(parsed.dir.as_str());
+    let exact_t2 = cpu || parsed.flags.iter().any(|a| a == "--exact" || a == "--t2");
+    let exec_mode = if exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    let no_tune_profile = parsed.flags.iter().any(|a| a == "--no-tune-profile");
+    let profile_path = default_tune_profile_path();
+    let tune = resolve_checkpoint_tune_profile(
+        profile_path.as_deref(), std::path::Path::new(&parsed.dir),
+        ServeProfile::Auto, exec_mode, cpu, no_tune_profile,
+    );
+    let _thresholds = rustymetal::T1ThresholdsGuard::new(tune.t1_thresholds)?;
+    if let Some(notice) = &tune.notice {
+        eprintln!("{notice}");
+    }
+    let (tuned_spec, mut applied_knobs) = tune.serve_knobs.as_ref().map_or(
+        (false, Vec::new()), |knobs| apply_generate_tuned_spec(&mut parsed, knobs),
+    );
+    let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0) || !inline_mtp_legal(&parsed);
+    let model_path = std::path::PathBuf::from(&parsed.dir);
+    let dir = model_path.as_path();
     if parsed.wsp_patch.is_some()
         && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(dir)
     {
@@ -87,22 +151,32 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         fuse_adapter_into(f, &mut model)?;
     }
     if parsed.low_mem {
+        let quant = parsed.kv.quant;
         rustymetal::offload::cli::apply_low_mem_generate(&model, &mut parsed.kv, &mut parsed.attn);
+        if parsed.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT) {
+            parsed.kv.quant = quant;
+        }
+    }
+    if tuned_spec {
+        if model.mtp_head().is_some() {
+            applied_knobs.push(format!("spec_k={}", parsed.mtp_draft_k.unwrap_or(0)));
+        } else {
+            parsed.mtp_draft_k = None;
+        }
+    }
+    if let Some(knobs) = tune.serve_knobs.as_ref() {
+        apply_generate_tuned_kv(&model, &mut parsed, knobs, &mut applied_knobs);
+    }
+    if tune.applied {
+        let t1 = if tune.t1_thresholds == rustymetal::T1Thresholds::DEFAULT { "default" } else { "custom" };
+        let knobs = if applied_knobs.is_empty() { "none".into() } else { applied_knobs.join(", ") };
+        eprintln!("generate: applied tune_profile.json (t1={t1}; serve_knobs: {knobs})");
     }
     parsed.kv = rustymetal::kvcache::resolve_kv_config_with_notice(&model, parsed.kv);
     let resolved_attn = parsed.attn.unwrap_or(rustymetal::AttnImpl::Exact);
     model.attn_impl = resolved_attn;
     model.matmul_impl = parsed.matmul;
-    let exact_t2 = device == Device::Cpu || parsed.flags.iter().any(|a| a == "--exact" || a == "--t2");
-    let no_tune_profile = parsed.flags.iter().any(|a| a == "--no-tune-profile");
-    model.exec_mode = if exact_t2 {
-        rustymetal::ExecMode::Exact
-    } else {
-        rustymetal::ExecMode::Fast
-    };
-    if exact_t2 || no_tune_profile {
-        rustymetal::reset_active_t1_thresholds();
-    }
+    model.exec_mode = exec_mode;
     eprintln!(
         "loaded in {:.2?} ({} layers, {:?}{}{})",
         t0.elapsed(),

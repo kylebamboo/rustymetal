@@ -11,14 +11,17 @@ use std::path::Path;
 mod gguf_headers;
 mod headers;
 mod tune_profile;
+mod caps;
+use caps::model_kv_quant_cap;
+pub use caps::{ArchTuneCaps, KvQuantCap};
 
 pub use headers::detect_model_arch;
 pub use tune_profile::{
     AppliedServeTuneEntry, LoadedTuneProfileEntry, ServeProfile, TUNE_PROFILE_MAX_BYTES,
-    TUNE_PROFILE_SCHEMA_VERSION, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey,
+    TUNE_PROFILE_SCHEMA_VERSION, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey, TuneProfileKeyV2,
     TuneProfileLoadOutcome, TunedServeKnobs, apply_serve_tune_profile,
     apply_serve_tune_profile_entry, current_tune_profile_key, default_tune_profile_path,
-    format_ignore_warning, format_skip_notice, resolve_tune_profile, resolve_tune_profile_entry,
+    format_ignore_warning, format_skip_notice, resolve_checkpoint_tune_profile, resolve_tune_profile, resolve_tune_profile_entry, wired_ram_bucket_gib,
 };
 
 #[cfg(test)]
@@ -133,6 +136,14 @@ pub fn expected_distinct_experts(top_k: usize, n_experts: usize, r: usize) -> f6
 /// file, or `.gguf` (including multi-shard `*-00001-of-0000N.gguf`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelByteInventory {
+    /// Architecture and topology derived from checkpoint headers.
+    pub arch_caps: ArchTuneCaps,
+    /// Additional weights in an explicitly attached sidecar draft head.
+    pub draft_head_region: Option<RegionWeightBytes>,
+    /// Per-slot storage for the sidecar's 1,024-token KV ring.
+    pub draft_swa_kv_bytes_per_slot: u64,
+    /// Shortlist size for an attached sidecar draft head.
+    pub draft_shortlist_k: Option<usize>,
     /// Model architecture identifier (`model_type` or GGUF `general.architecture`).
     pub model_arch: String,
     /// Unique resident Metal weight bytes (deduping tied `embed_tokens` / `lm_head`, excluding
@@ -168,6 +179,23 @@ pub struct ModelByteInventory {
 }
 
 impl ModelByteInventory {
+    /// Inspect a sidecar's config and weight headers without loading any weights.
+    pub fn attach_draft_head_header(&mut self, path: &Path) -> Result<()> {
+        let (shortlist, region, kv_bytes) = headers::draft_head_header(path)?;
+        self.draft_shortlist_k = Some(shortlist);
+        self.draft_head_region = Some(region);
+        self.draft_swa_kv_bytes_per_slot = kv_bytes;
+        Ok(())
+    }
+
+    /// Cache identity of the speculative draft topology, independent of filesystem paths.
+    pub fn draft_key(&self) -> String {
+        self.draft_shortlist_k.map_or_else(
+            || if self.has_mtp { "inline_mtp".into() } else { "none".into() },
+            |k| format!("sidecar:{k}"),
+        )
+    }
+
     /// Inspect `path` (safetensors dir, single `.safetensors`, or `.gguf` / split GGUF) using
     /// header-only file reads (zero `mmap`, zero runtime probes).
     pub fn from_path(path: &Path) -> Result<Self> {

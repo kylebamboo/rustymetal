@@ -1,8 +1,8 @@
-//! Atomic `tune_profile.json` writer (`schema_version: 1`) and `ledger.jsonl` audit logger.
+//! Atomic `tune_profile.json` writer (`schema_version: 2`) and `ledger.jsonl` audit logger.
 //!
 //! `tune_profile.json` matches [`rustymetal::preflight::autotune::resolve_tune_profile`] verbatim:
 //! - Root `{ "schema_version": 1, "entries": [ ... ] }`
-//! - Strictly keyed by `(chip_name, macos_build, rustymetal_git_sha, model_arch)`
+//! - Strictly keyed by the V2 host, binary, topology, draft and serving profile
 //! - Written atomically via `O_CREAT | O_EXCL` sibling temp file + `sync_all` + `rename`
 //! - Refuses symlinks and enforces `0o700` dir / `0o600` file permissions and the `4 MiB` cap.
 
@@ -68,11 +68,8 @@ pub struct TuneProfileEntry {
 
 impl TuneProfileEntry {
     pub fn to_json(&self) -> Json {
-        Json::Object(vec![
-            ("chip_name".into(), Json::String(self.key.chip_name.clone())),
-            ("macos_build".into(), Json::String(self.key.macos_build.clone())),
-            ("rustymetal_git_sha".into(), Json::String(self.key.rustymetal_git_sha.clone())),
-            ("model_arch".into(), Json::String(self.key.model_arch.clone())),
+        let mut fields = self.key.json_fields();
+        fields.extend([
             (
                 "t1_thresholds".into(),
                 Json::Object(vec![
@@ -97,7 +94,8 @@ impl TuneProfileEntry {
             ),
             ("serve_knobs".into(), self.serve_knobs.to_json()),
             ("updated_unix_secs".into(), Json::from_u64(self.updated_unix_secs)),
-        ])
+        ]);
+        Json::Object(fields)
     }
 }
 
@@ -128,12 +126,9 @@ impl LedgerEntry {
         let opt_s = |v: &Option<String>| {
             v.as_ref().map_or(Json::Null, |s| Json::String(s.clone()))
         };
-        Json::Object(vec![
+        let mut fields = self.key.json_fields();
+        fields.extend([
             ("ts_unix_secs".into(), Json::from_u64(self.ts_unix_secs)),
-            ("chip_name".into(), Json::String(self.key.chip_name.clone())),
-            ("macos_build".into(), Json::String(self.key.macos_build.clone())),
-            ("rustymetal_git_sha".into(), Json::String(self.key.rustymetal_git_sha.clone())),
-            ("model_arch".into(), Json::String(self.key.model_arch.clone())),
             ("lever".into(), Json::String(self.lever.clone())),
             ("candidate".into(), Json::String(self.candidate.clone())),
             ("status".into(), Json::String(if self.accepted { "accepted" } else { "rejected" }.into())),
@@ -148,7 +143,8 @@ impl LedgerEntry {
             ("power_source".into(), opt_s(&self.power_source)),
             ("invalidations".into(), Json::from_u64(self.invalidations as u64)),
             ("command".into(), Json::String(self.command.clone())),
-        ])
+        ]);
+        Json::Object(fields)
         .to_json()
     }
 }
@@ -226,14 +222,6 @@ pub fn validate_output_paths(out_path: &Path, ledger_path: &Path) -> Result<(), 
     Ok(())
 }
 
-fn entry_matches_key(existing: &Json, key: &TuneProfileKey) -> bool {
-    existing.get("chip_name").and_then(Json::as_str) == Some(key.chip_name.as_str())
-        && existing.get("macos_build").and_then(Json::as_str) == Some(key.macos_build.as_str())
-        && existing.get("rustymetal_git_sha").and_then(Json::as_str)
-            == Some(key.rustymetal_git_sha.as_str())
-        && existing.get("model_arch").and_then(Json::as_str) == Some(key.model_arch.as_str())
-}
-
 fn read_existing_profile_entries(path: &Path, key: &TuneProfileKey) -> Result<Vec<Json>, String> {
     let file = match OpenOptions::new()
         .read(true)
@@ -273,7 +261,7 @@ fn read_existing_profile_entries(path: &Path, key: &TuneProfileKey) -> Result<Ve
         && let Some(arr) = root.get("entries").and_then(Json::as_array)
     {
         for item in arr {
-            if !entry_matches_key(item, key) {
+            if !key.matches_entry(item) {
                 entries.push(item.clone());
             }
         }
@@ -281,10 +269,10 @@ fn read_existing_profile_entries(path: &Path, key: &TuneProfileKey) -> Result<Ve
     Ok(entries)
 }
 
-/// Atomically upsert `entry` into `tune_profile.json` (`schema_version: 1`).
+/// Atomically upsert `entry` into `tune_profile.json` (`schema_version: 2`).
 ///
 /// Validates `entry.t1_thresholds` before touching disk, refuses symlinks and non-regular targets
-/// (including FIFOs), preserves other valid entries in an existing `schema_version: 1` file via
+/// (including FIFOs), preserves other valid entries in an existing `schema_version: 2` file via
 /// bounded `O_NOFOLLOW | O_NONBLOCK` read, and writes via exclusive `O_NOFOLLOW` temp file +
 /// `sync_all` + `rename`.
 pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Result<(), String> {
