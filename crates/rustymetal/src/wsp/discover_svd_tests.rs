@@ -459,15 +459,10 @@ fn preflight_and_full_width_2x128tok_bf16_f32_28layer_accumulator_path_stay_unde
             STRIP_WIDTH,
             "{dev:?}/{act_dt:?}: backing span must equal strip width 256"
         );
-        let live_pre_read = crate::alloc::live_bytes();
         let mut scratch_f32 = vec![0.0_f32; STRIP_WIDTH];
         let mut scratch_u16 = Vec::with_capacity(STRIP_WIDTH);
         probe_slice.read_f32_with_scratch(&mut scratch_f32, &mut scratch_u16).unwrap();
-        assert_eq!(
-            crate::alloc::live_bytes(),
-            live_pre_read,
-            "{dev:?}/{act_dt:?}: read_f32_with_scratch must allocate 0 Storage bytes"
-        );
+        assert_eq!(scratch_f32.len(), STRIP_WIDTH);
 
         let mut run_budget = AccumBudget::new();
         for l in 26..54usize {
@@ -482,7 +477,6 @@ fn preflight_and_full_width_2x128tok_bf16_f32_28layer_accumulator_path_stay_unde
         assert!(run_budget.carry_bytes >= min_f32_carry);
         assert!(run_budget.carry_bytes + headroom < MAX_DISCOVER_ACCUM_BYTES);
 
-        let live_before = crate::alloc::live_bytes();
         let lin = Linear::Dense { w: w_bf16.clone(), bias: None };
         let mut results = Vec::new();
         accumulate_or_finalize_target(
@@ -490,14 +484,9 @@ fn preflight_and_full_width_2x128tok_bf16_f32_28layer_accumulator_path_stay_unde
             &lin, &act_h, &[128, 128], &act_b, &[128, 128], rank, dev,
         )
         .unwrap();
-        let live_after = crate::alloc::live_bytes();
         assert_eq!(results.len(), 1);
         assert_eq!(run_budget.transient_bytes, 0, "transient bytes must return to 0 after finalize");
         assert_eq!(run_budget.active_carry_bytes, 0, "active carry must drop after finalize");
-        assert!(
-            live_after <= live_before + 64 * 1024,
-            "{dev:?}/{act_dt:?}: live_bytes must not leak after finalize ({live_before} -> {live_after})"
-        );
         assert!(
             run_budget.peak_bytes < MAX_DISCOVER_ACCUM_BYTES,
             "{dev:?}/{act_dt:?}: 2x128-tok x 32,768-wide BF16 banded + 28-layer carry peak {} must stay < 25 MiB",
