@@ -24,11 +24,12 @@ pub fn clamped_relu2(x: &Array, clamp: f32) -> Result<Array> {
 }
 
 impl Array {
-    /// Tier T1 fast fused `ClampedReLU2(clamp)(gather_gguf_matmul(w))` across all MoE row regimes
+    /// Tier T1 fast fused `ClampedReLU2(16.0)(gather_gguf_matmul(w))` across all MoE row regimes
     /// (`t1_moe_gguf_qmv`, `t1_moe_gguf_bucket_qmv`, `t1_moe_gguf_mm16`, `t1_moe_gguf_mm32`,
     /// `t1_moe_gguf_mm64` via `P.aux == 2u`, 0 new PSOs). Strictly T1 (never called under
-    /// `ExecMode::Exact`). Falls back cleanly to `try_fast_gather_gguf_matmul` + `clamped_relu2`
-    /// on CPU or unsupported GGUF formats/shapes.
+    /// `ExecMode::Exact`) and strictly gated to the contract-verified `clamp == 16.0_f32`.
+    /// Falls back cleanly to `try_fast_gather_gguf_matmul` + `clamped_relu2` on other finite
+    /// positive clamps, CPU, or unsupported GGUF formats/shapes.
     pub fn try_fast_gather_gguf_clamped_relu2(
         &self,
         idx: &Array,
@@ -40,7 +41,9 @@ impl Array {
                 "nemochonk: ClampedReLU2 clamp {clamp} must be finite and > 0"
             )));
         }
-        if let Some(y) = crate::moe::try_fast_gather_gguf_clamped_relu2_op(self, idx, w, clamp)? {
+        if clamp == super::DEFAULT_RELU_CLAMP
+            && let Some(y) = crate::moe::try_fast_gather_gguf_clamped_relu2_op(self, idx, w, clamp)?
+        {
             return Ok(y);
         }
         let y = self.try_fast_gather_gguf_matmul(idx, w)?;
@@ -144,7 +147,7 @@ impl NemoChonkMoe {
             .try_reshape(&[rows, 1, l_dim])?
             .try_broadcast_to(&[rows, self.top_k, l_dim])?;
         let up_out = match (&self.up, mm) {
-            (Experts::Gguf { w }, crate::MatmulImpl::Fast) => {
+            (Experts::Gguf { w }, crate::MatmulImpl::Fast) if self.relu_clamp == super::DEFAULT_RELU_CLAMP => {
                 hb.try_fast_gather_gguf_clamped_relu2(&idx, w, self.relu_clamp)?
             }
             _ => clamped_relu2(&self.up.forward_with(&hb, &idx, mm)?, self.relu_clamp)?,

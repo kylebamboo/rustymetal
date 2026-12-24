@@ -134,7 +134,7 @@ fn native_gdp_t2_0ulp_vs_reference_and_flattened_gdr_plus_refusals() {
         let dims = reference::linear_attention::GdpDims { b, t, r, hk, hv, dk, dv };
         let (ref_s, ref_y) = reference::linear_attention::gated_delta_product(&dims, &qv, &kv, &vv, &av, &bv, None, &sv);
         let ref_s_bits: Vec<u32> = ref_s.iter().map(|v| v.to_bits()).collect();
-        let ref_y_bits: Vec<u32> = ref_y.iter().map(|v| v.to_bits()).collect();
+        let ref_y_bits: Vec<u32> = ref_y.iter().map(|&v| Dtype::F32.store(v)).collect();
 
         for dev in [Device::Cpu, Device::Gpu] {
             let q = Array::from_slice(&qv, &[b, t, hk, dk], dev).unwrap();
@@ -164,11 +164,15 @@ fn native_gdp_t2_0ulp_vs_reference_and_flattened_gdr_plus_refusals() {
     let mut bv = rng.pos_vec(b * t * r * hv, 0.1, 0.4);
     let mut sv = rng.vec(b * hv * dv * dk, 0.2);
     for (i, s) in sv.iter_mut().enumerate() {
-        if i % 7 == 0 {
-            *s = -0.0;
+        match i % 7 {
+            0 => *s = -0.0,
+            1 => *s = f32::from_bits(0x7fc0_1234), // distinct quiet NaN payload
+            2 => *s = f32::from_bits(0x0000_0001), // positive subnormal
+            _ => {}
         }
     }
-    // Row 0: [real, pad, real, pad]; Row 1: [pad, pad, pad, pad] (all-pad preserves s_in bitwise incl. -0.0).
+    // Row 0: [real, pad, real, pad] (active -> canonicalizes NaN payload & flushes subnormal);
+    // Row 1: [pad, pad, pad, pad] (all-pad -> preserves NaN payload 0x7fc01234, -0.0, subnormal 0x1).
     let mask = vec![0u32, 1, 0, 1, 1, 1, 1, 1];
     for bi in 0..b {
         for ti in 0..t {
@@ -199,14 +203,23 @@ fn native_gdp_t2_0ulp_vs_reference_and_flattened_gdr_plus_refusals() {
     let dims = reference::linear_attention::GdpDims { b, t, r, hk, hv, dk, dv };
     let (ref_s, ref_y) = reference::linear_attention::gated_delta_product(&dims, &qv, &kv, &vv, &av, &bv, Some(&mask), &sv);
     let ref_s_bits: Vec<u32> = ref_s.iter().map(|v| v.to_bits()).collect();
-    let ref_y_bits: Vec<u32> = ref_y.iter().map(|v| v.to_bits()).collect();
+    let ref_y_bits: Vec<u32> = ref_y.iter().map(|&v| Dtype::F32.store(v)).collect();
     // Row 1 is all-pad: state must equal s_in bit-for-bit (preserving -0.0) and all y must be +0.0.
     let s_stride = hv * dv * dk;
+    let raw_sv_bits: Vec<u32> = sv.iter().map(|v| v.to_bits()).collect();
     assert_eq!(
         &ref_s_bits[s_stride..],
-        &sv[s_stride..].iter().map(|v| v.to_bits()).collect::<Vec<_>>()[..],
-        "all-pad row must preserve s_in bitwise incl. -0.0"
+        &raw_sv_bits[s_stride..],
+        "all-pad row must preserve s_in bitwise incl. NaN payload 0x7fc01234, -0.0, subnormal"
     );
+    // Active row 0 had NaN payload 0x7fc01234 at index 1 -> computed store must canonicalize to 0x7fc00000.
+    let active_s_canonical: Vec<u32> = ref_s_bits[..s_stride]
+        .iter()
+        .map(|&bits| Dtype::F32.store(f32::from_bits(bits)))
+        .collect();
+    assert_eq!(active_s_canonical[1], 0x7fc0_0000u32, "active row must canonicalize NaN");
+    let mut expected_s_bits = active_s_canonical;
+    expected_s_bits.extend_from_slice(&raw_sv_bits[s_stride..]);
     for bi in 0..b {
         for ti in 0..t {
             if mask[bi * t + ti] != 0 {
@@ -224,8 +237,24 @@ fn native_gdp_t2_0ulp_vs_reference_and_flattened_gdr_plus_refusals() {
         let s0 = Array::from_slice(&sv, &[b, hv, dv, dk], dev).unwrap();
         let pm = Array::from_indices(&mask, &[b, t], dev).unwrap();
         let (s1, y1) = Array::try_gated_delta_product(&q, &k, &v, &a, &be, &s0, Some(&pm)).unwrap();
-        assert_eq!(s1.to_bits().unwrap(), ref_s_bits, "GDP T2 padded state mismatch on {dev:?}");
+        assert_eq!(s1.to_bits().unwrap(), expected_s_bits, "GDP T2 padded state mismatch on {dev:?}");
         assert_eq!(y1.to_bits().unwrap(), ref_y_bits, "GDP T2 padded y mismatch on {dev:?}");
+
+        // Explicit all-pad T=1 case (`gdp_t1_f32_e*`): raw s_in bits preserved verbatim.
+        let s_t1_in = vec![f32::from_bits(0x7fc0_1234), -0.0, f32::from_bits(0x0000_0001), 1.5, -2.0, 0.0, f32::from_bits(0x7fc0_beef), f32::from_bits(0x8000_0001)];
+        let s_t1_raw: Vec<u32> = s_t1_in.iter().map(|v| v.to_bits()).collect();
+        let (st1_out, yt1_out) = Array::try_gated_delta_product(
+            &Array::from_slice(&[f32::NAN; 8], &[1, 1, 1, 8], dev).unwrap(),
+            &Array::from_slice(&[f32::INFINITY; 24], &[1, 1, 3, 1, 8], dev).unwrap(),
+            &Array::from_slice(&[f32::NEG_INFINITY; 3], &[1, 1, 3, 1, 1], dev).unwrap(),
+            &Array::from_slice(&[f32::NAN], &[1, 1, 1], dev).unwrap(),
+            &Array::from_slice(&[f32::INFINITY; 3], &[1, 1, 3, 1], dev).unwrap(),
+            &Array::from_slice(&s_t1_in, &[1, 1, 1, 8], dev).unwrap(),
+            Some(&Array::from_indices(&[1u32], &[1, 1], dev).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(st1_out.to_bits().unwrap(), s_t1_raw, "all-pad T=1 must preserve exact s_in bits on {dev:?}");
+        assert_eq!(yt1_out.to_bits().unwrap(), vec![0.0f32.to_bits()], "all-pad T=1 y != +0.0 on {dev:?}");
     }
 
     // Verbatim pinned InvalidArgument refusal strings.
@@ -438,6 +467,16 @@ fn t1_moe_mxfp4_clamped_relu2_all_regimes_boundaries_and_q40_q4k_gate() {
         let err = x_arr.try_fast_gather_gguf_clamped_relu2(&idx_arr, &w_gpu, bad).unwrap_err();
         assert_eq!(inner_msg(err), format!("nemochonk: ClampedReLU2 clamp {bad} must be finite and > 0"));
     }
+
+    // Subnormal positive clamp c = f32::from_bits(1) must NOT fuse into P.aux == 2u: with zero
+    // matmul sum it must fall back to unfused DAZ softcap_f32 (0 * inf = NaN), matching exact parity.
+    let c_sub = f32::from_bits(1);
+    let x_zero = Array::from_slice(&vec![0.0f32; k], &[1, 1, k], Device::Gpu).unwrap();
+    let idx_zero = Array::from_indices(&[0u32], &[1, 1], Device::Gpu).unwrap();
+    let sub_fast = x_zero.try_fast_gather_gguf_clamped_relu2(&idx_zero, &w_gpu, c_sub).unwrap();
+    let sub_unfused = clamped_relu2(&x_zero.try_fast_gather_gguf_matmul(&idx_zero, &w_gpu).unwrap(), c_sub).unwrap();
+    assert_eq!(sub_fast.to_bits().unwrap(), sub_unfused.to_bits().unwrap(), "subnormal clamp must fall back to unfused");
+    assert!(sub_fast.to_bits().unwrap().iter().all(|&b| b == 0x7fc0_0000u32), "subnormal clamp with 0 sum must yield canonical NaN");
 
     // NemoChonkMoe::forward end-to-end with MXFP4 Experts: Fast (P.aux == 2u) vs Exact (0-ULP GPU==CPU).
     let (d, l_dim, ff, ne, top_k, rows) = (32usize, 32usize, 64usize, 4usize, 2usize, 6usize);

@@ -59,7 +59,7 @@ static inline void t1_moe_fill_nan(
 // NaN-safe (`isnan -> canonical qNaN`), `+inf -> c^2`, `-inf/-0/<=0 -> +0.0`.
 // Uses the `x < 0.625f` minimax polynomial to avoid `fast::tanh` cancellation near zero (`<= 8 ULP`).
 static inline float t1_moe_clamped_relu2(float s, float c) {
-    if (isnan(s)) return as_type<float>(0x7fc00000u);
+    if ((as_type<uint>(s) & 0x7fffffffu) > 0x7f800000u) return as_type<float>(0x7fc00000u);
     if (s <= 0.0f) return 0.0f;
     const float x = s / c;
     float th;

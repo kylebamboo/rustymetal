@@ -106,9 +106,10 @@ impl NemoChonkGdpLayer {
 
     /// Forward pass returning `(out [B, T, D], next_state, spec_steps)`.
     ///
-    /// When `pad_mask` is `Some(mask)` (`[B, T]`, non-zero = pad token), pad rows zero `q, k, v`,
-    /// set `alpha = 1.0`, `beta = +0.0`, freeze the `(K-1)`-row conv window, guard recurrent state
-    /// `S` bitwise via `try_where`, and emit `+0.0` for `y` and mixer output.
+    /// When `pad_mask` is `Some(mask)` (`[B, T]`, non-zero = pad token), pad rows freeze the
+    /// `(K-1)`-row conv window, and native `GatedDeltaProduct` / `FastGatedDeltaProduct` skips pad
+    /// `q/k/v/alpha/beta` loads/updates natively inside the token loop (preserving `S` bitwise
+    /// and emitting `+0.0` for `y` and mixer output).
     pub fn forward(
         &self,
         h: &Array,

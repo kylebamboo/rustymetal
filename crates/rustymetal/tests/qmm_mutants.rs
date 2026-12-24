@@ -699,39 +699,47 @@ fn fold_mutant_hook_is_isolated() {
 }
 
 /// All-256 `half` `As` corpus coverage for T1 `MXFP4` `ClampedReLU2(16.0)` (`P.aux == 2u`,
-/// strictly outside T2): sweeps all 256 E8M0 exponents & 16 E2M1 nibbles and checks every output
-/// across all 5 MoE row regimes (`qmv`, `bucket_qmv`, `mm16`, `mm32`, `mm64`) stays within
-/// `[0.0, 256.0]` (guaranteed `half`-`As`-safe for `down_proj`, zero overflow) and matches
-/// `clamped_relu2(try_fast_gather_gguf_matmul)` within `<= 8 ULP` (`F32`) / `3*2^-8` (`BF16`) /
-/// `3*2^-11 + 2*2^-24` (`F16`).
+/// strictly outside T2): sweeps all 256 E8M0 exponents (`0..=255`) & 16 E2M1 nibbles across all 5
+/// MoE row regimes (`qmv`, `bucket_qmv`, `mm16`, `mm32`, `mm64`), verifies epilogue tolerances
+/// (`<= 8 ULP` `F32` / `3*2^-8` `BF16` / `3*2^-11 + 2*2^-24` `F16`) and expected non-finite
+/// exponent `NaN` preservation, and feeds the finite full-256-exponent activations directly into
+/// `half`-`As` `MXFP4` `down_proj` (`mm16` and `mm32`) with zero overflow.
 #[test]
 fn mxfp4_clamped_relu2_all_256_half_as_corpus() {
-    let (e, n, k) = (2usize, 256usize, 32usize);
+    let (n, k) = (256usize, 32usize);
     let bsz = GgufFormat::MXFP4.block_bytes();
-    let mut raw = vec![0u8; e * n * bsz];
-    for ex in 0..e {
-        for col in 0..n {
-            let blk = &mut raw[(ex * n + col) * bsz..(ex * n + col + 1) * bsz];
-            // Sweep all 256 E8M0 scale exponents across the 256 output columns (clamped to valid
-            // normal exponents 118..=134 on expert 0 and full 0..=255 sweep on expert 1 via safe
-            // scaled activations so outputs span negative, 0, mid, and 256.0 saturation).
-            blk[0] = if ex == 0 { (118 + (col % 17)) as u8 } else { col as u8 };
-            for b in 0..16 {
-                let lo = ((col + b) & 0x0f) as u8;
-                let hi = ((col + b + 8) & 0x0f) as u8;
-                blk[1 + b] = lo | (hi << 4);
+    let build_weights = |e: usize| -> (GgufWeight, GgufWeight) {
+        let mut raw = vec![0u8; e * n * bsz];
+        for ex in 0..e {
+            for col in 0..n {
+                let blk = &mut raw[(ex * n + col) * bsz..(ex * n + col + 1) * bsz];
+                // Full 0..=255 E8M0 exponent sweep across all 256 columns on every expert.
+                blk[0] = col as u8;
+                for b in 0..16 {
+                    let lo = ((col + ex + b) & 0x0f) as u8;
+                    let hi = ((col + ex + b + 8) & 0x0f) as u8;
+                    blk[1 + b] = lo | (hi << 4);
+                }
             }
         }
-    }
-    let w_up = GgufWeight::from_blocks(&raw, GgufFormat::MXFP4, &[e, n, k], Device::Gpu).unwrap();
-    let dn_f32: Vec<f32> = (0..e * k * n).map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.02).collect();
-    let dn_raw = rustymetal::gguf_quantize::encode(GgmlType::MXFP4, &dn_f32, n, 1, None).unwrap();
-    let w_dn = GgufWeight::from_blocks(&dn_raw, GgufFormat::MXFP4, &[e, k, n], Device::Gpu).unwrap();
-
-    for (t, slots) in [(2usize, 2usize), (16, 2), (72, 2)] {
+        let w_up = GgufWeight::from_blocks(&raw, GgufFormat::MXFP4, &[e, n, k], Device::Gpu).unwrap();
+        let dn_f32: Vec<f32> = (0..e * k * n).map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.02).collect();
+        let dn_raw = rustymetal::gguf_quantize::encode(GgmlType::MXFP4, &dn_f32, n, 1, None).unwrap();
+        let w_dn = GgufWeight::from_blocks(&dn_raw, GgufFormat::MXFP4, &[e, k, n], Device::Gpu).unwrap();
+        (w_up, w_dn)
+    };
+    // All 5 MoE row regimes: qmv (4<32), bucket_qmv (32<=8*4), mm16 (40 in 16..=128), mm32 (144 in 64..=512), mm64 (520>512).
+    let regimes: &[(usize, usize, usize, bool)] = &[
+        (2, 2, 2, false),    // qmv
+        (8, 16, 2, false),   // bucket_qmv
+        (4, 20, 2, true),    // mm16 (half As)
+        (2, 72, 2, true),    // mm32 (half As)
+        (2, 260, 2, false),  // mm64 (half As)
+    ];
+    for &(e, t, slots, check_down_half_as) in regimes {
         let rows = t * slots;
+        let (w_up, w_dn) = build_weights(e);
         let xv: Vec<f32> = (0..rows * k).map(|i| (((i * 17 + 5) % 29) as f32 - 14.0) * 0.15).collect();
-        // Expert 0 on even rows (normal exponent sweep), expert 1 on odd rows (all-256 E8M0 sweep).
         let idx_v: Vec<u32> = (0..rows).map(|r| (r % e) as u32).collect();
         let idx = Array::from_indices(&idx_v, &[t, slots], Device::Gpu).unwrap();
         let x0 = Array::from_slice(&xv, &[t, slots, k], Device::Gpu).unwrap();
@@ -743,29 +751,34 @@ fn mxfp4_clamped_relu2_all_256_half_as_corpus() {
             let want = rustymetal::nemochonk::clamped_relu2(&plain_f32, 16.0).unwrap().try_astype(dt).unwrap();
             let gv = act.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
             let wv = want.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let (mut fin_cnt, mut nan_cnt) = (0usize, 0usize);
             for (i, (&g, &w)) in gv.iter().zip(&wv).enumerate() {
                 if w.is_nan() {
                     assert!(g.is_nan(), "all-256 {dt:?} rows={rows}[{i}]: expected NaN, got {g}");
+                    nan_cnt += 1;
                     continue;
                 }
                 assert!(g.is_finite() && (0.0..=256.0).contains(&g), "all-256 {dt:?} rows={rows}[{i}]: out of [0,256]: {g}");
+                fin_cnt += 1;
                 match dt {
                     Dtype::F32 => {
                         let m = |v: f32| { let b = v.to_bits() as i32; if b < 0 { i32::MIN - b } else { b } };
-                        let ulp = m(g).abs_diff(m(w));
-                        assert!(ulp <= 8, "all-256 F32 rows={rows}[{i}]: {ulp} ULP > 8 ({g} vs {w})");
+                        assert!(m(g).abs_diff(m(w)) <= 8, "all-256 F32 rows={rows}[{i}]: {g} vs {w}");
                     }
                     Dtype::BF16 => assert!((g - w).abs() <= 3.0 * 2.0f32.powi(-8) * g.abs().max(w.abs())),
                     Dtype::F16 => assert!((g - w).abs() <= 3.0 * 2.0f32.powi(-11) * g.abs().max(w.abs()) + 2.0 * 2.0f32.powi(-24)),
                     _ => unreachable!(),
                 }
             }
-            // Feeding ClampedReLU2(16.0) output (<= 256.0) into MXFP4 down_proj must stay 100% finite
-            // in `half` `As` tiles (no half overflow) on expert 0 rows.
-            if dt != Dtype::F32 {
-                let e0_idx = Array::from_indices(&vec![0u32; rows], &[t, slots], Device::Gpu).unwrap();
-                let act0 = x.try_fast_gather_gguf_clamped_relu2(&e0_idx, &w_up, 16.0).unwrap();
-                let dn_out = act0.try_fast_gather_gguf_matmul(&e0_idx, &w_dn).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            assert!(fin_cnt > 0 && nan_cnt > 0, "all-256 {dt:?} rows={rows}: expected both finite ({fin_cnt}) and non-finite-exp NaN ({nan_cnt})");
+            // Feed ALL finite outputs from the full 256-exponent sweep (replacing only expected NaN
+            // overflow cells with the 256.0 saturation bound) into dispatch-verified half-As down_proj.
+            if check_down_half_as && dt != Dtype::F32 {
+                let fin_vals: Vec<f32> = gv.iter().map(|&v| if v.is_finite() { v } else { 256.0 }).collect();
+                assert!(fin_vals.contains(&256.0), "down_proj half As test must include 256.0 saturation");
+                let act_fin = Array::from_slice(&fin_vals, &[t, slots, n], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                let dn = act_fin.try_fast_gather_gguf_matmul(&idx, &w_dn).unwrap();
+                let dn_out = dn.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
                 assert!(dn_out.iter().all(|v| v.is_finite()), "down_proj half As overflow for {dt:?} rows={rows}");
             }
         }

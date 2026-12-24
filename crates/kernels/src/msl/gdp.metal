@@ -54,6 +54,7 @@ template <uint NE, uint CPS>
         }
     }
 
+    bool any_active = false;
     for (uint t = 0; t < P.t; ++t) {
         const ulong bt_idx = ulong(b) * P.t + t;
         const ulong y_base = (bt_idx * P.hv + h) * P.dv;
@@ -62,6 +63,7 @@ template <uint NE, uint CPS>
             if (lane < CPS && j0 + lane < P.dv) y[y_base + j0 + lane] = 0.0f;
             continue;
         }
+        any_active = true;
 
         const float a = alpha[bt_idx * P.hv + h];
         for (uint r = 0; r < P.r; ++r) {
@@ -123,10 +125,25 @@ template <uint NE, uint CPS>
         if (lane < CPS && j0 + lane < P.dv) y[y_base + j0 + lane] = canon(mine);
     }
 
-    _Pragma("unroll") for (uint c = 0; c < CPS; ++c) {
-        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
-            const uint i = lane + RX_SIMD * e;
-            if (i < P.dk && j0 + c < P.dv) out[row0 + ulong(c) * P.dk + i] = canon(s[c][e]);
+    if (!any_active) {
+        // All-pad row: raw 32-bit copy preserves NaN payloads, -0.0, and subnormals verbatim.
+        device const uint* s_in_u = reinterpret_cast<device const uint*>(s_in);
+        device uint* out_u = reinterpret_cast<device uint*>(out);
+        _Pragma("unroll") for (uint c = 0; c < CPS; ++c) {
+            _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+                const uint i = lane + RX_SIMD * e;
+                if (i < P.dk && j0 + c < P.dv) {
+                    const ulong idx = row0 + ulong(c) * P.dk + i;
+                    out_u[idx] = s_in_u[idx];
+                }
+            }
+        }
+    } else {
+        _Pragma("unroll") for (uint c = 0; c < CPS; ++c) {
+            _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+                const uint i = lane + RX_SIMD * e;
+                if (i < P.dk && j0 + c < P.dv) out[row0 + ulong(c) * P.dk + i] = canon(s[c][e]);
+            }
         }
     }
 }
