@@ -184,6 +184,7 @@ mod harness;
 mod hybrid_gdn_readout;
 mod hybrid_gdn_round1_fixes;
 mod loop_detect;
+mod mla_and_kda_boundaries;
 mod mla_and_kda_fixtures;
 mod mla_and_kda_round1_fixes;
 mod mla_and_kda_spine;
