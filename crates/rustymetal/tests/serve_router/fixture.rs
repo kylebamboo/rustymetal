@@ -289,7 +289,7 @@ pub fn embed_job() -> (rustymetal::serve::embed::EmbedJob, mpsc::Receiver<rustym
     let (tx, rx) = mpsc::channel();
     let job = rustymetal::serve::embed::EmbedJob {
         req_id: 0,
-        inputs: vec![vec![104, 105, 33]],
+        inputs: vec![rustymetal::serve::embed_parse::ParsedEmbedInput::text_only(vec![104, 105, 33])],
         opts: rustymetal::embed::EmbedOptions::default(),
         tx,
     };
