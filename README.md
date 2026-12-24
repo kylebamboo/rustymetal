@@ -196,6 +196,9 @@ rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-d
 
 ### Dual-Mode Execution (`Fast / T1` default vs `--exact` / `--t2`)
 
+Single-model Fast decoder serving can load a [matched tune profile](docs/SERVE_TUNING.md#tier-t1-tune-profile).
+Pass `--no-tune-profile` to use the static T1 dispatch thresholds.
+
 Production inference CLIs (`serve`, `generate`, `bench-*`, `eval-ppl`, `long-context`) default to **`ExecMode::Fast`** (Apple Silicon `simdgroup_matrix` 8×8 dense/GGUF/MoE/Flash-Attention prefill kernels isolated under `crates/kernels/src/msl/fast/`). Pass **`--exact`** or **`--t2`** (identical code path) for `0-ULP` `GPU == CPU` bit-identity (`2–3×` slower on GEMM-heavy prefill). Library APIs, training (`lora-train`, `dpo-train`, `full-train`, `imatrix`), autodiff, and all 95+ T2 tests remain **`ExecMode::Exact`** by default.
 
 Idle-GPU prefill, Fast against `--exact` (M3 Ultra, `bench-prefill`): Qwen3-8B Q4_K_M 1.42x / 1.52x at 512 / 2048 tokens (`|ΔPPL| = 0.00034`, KLD `7.24e-7`, 100% top-1), Gemma 4 26B-A4B 1.53x / 1.56x, Qwen4-35B-A3B 2.9x / 2.4x, GLM-4.7-Flash 1.59x prefill and 3.06x decode. The full table is in [docs/PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md).

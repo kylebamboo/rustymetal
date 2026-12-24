@@ -17,7 +17,7 @@ guarantees are void until this document has been re-checked.
 Naming note: the fast execution path below (`ExecMode::Fast`, `crates/kernels/src/msl/fast/`,
 `*_t1.metal`, `CompileOptions::fast_t1()`) is called "T1" in code and file names. It is outside T2
 and is not a cross-generation guarantee in the sense of the T1 row above: it is deterministic for
-a given chip and OS (T0) and characterised empirically.
+a given chip, OS, and dispatch configuration (T0) and characterised empirically.
 
 ## Dual-Mode Execution Policy (`ExecMode::Fast` vs `ExecMode::Exact`)
 
@@ -77,6 +77,23 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   the first key for up to four query rows. Dense ungated calls with `2 <= tq <= 4`
   can use [multi-query flash decode](fp-contract/attention.md#fast-multi-query-flash-decode).
   Single-query, Q8 and gated decode use their existing single-query-per-group schedule.
+- **Fast dispatch thresholds:** `T1Thresholds` is a process-wide tuple installed atomically
+  after validation. `ExecMode::Exact` uses fixed schedules and bypasses the active tuple.
+  Single-model Fast decoder serving can install a matching [tune profile](SERVE_TUNING.md#tier-t1-tune-profile).
+  The same tuple controls eligible dense and GGUF tiling and the
+  [Fast flash decode split count](fp-contract/attention.md#fast-flash-decode-split-count).
+
+  | Field | Default | Inclusive range |
+  |---|---:|---:|
+  | `t1_gemm_min_m` | 8 | 5–16 |
+  | `t1_gemm_mm64_min_m` | 32 | 24–64 |
+  | `t1_gguf_act_mm64_min_rows` | 32 | 24–64 |
+  | `flash_decode_splitk_target_tgs` | 256 | 128–512 |
+  | `slc_strip_budget_mib` | 0 | 0–0 |
+
+  In the eligible dense tiled path, `M` must reach `t1_gemm_min_m`. The path selects
+  `t1_dense_mm16` through 16 rows, `t1_dense_mm32` below `t1_gemm_mm64_min_m`, and
+  `t1_dense_mm64` from that threshold. Earlier matvec and split-K paths have their own gates.
 - **Fast Q4_K decode:** Single-token decode (dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal`) uses the 8-lanes/SB
   (`sb = lane >> 3; sb += 4u`) localized per-super-block regrouped sequence
   (`d*(sc0*dot_lo + sc1*dot_hi) - dmin*(m0*x_sum_lo + m1*x_sum_hi)` in `f32`, pairwise 16-elem dots/sums,
@@ -107,10 +124,12 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
 - **Fast dense GGUF `mm64` (`BK = 32`) and fused `mm64_act` prefill (`gguf_mm64_t1.metal`):**
-  Eligible Fast dense GGUF matmuls with `M >= 32` use `mm64` when split-K is not selected.
+  Eligible Fast dense GGUF matmuls use `mm64` at or above `t1_gemm_mm64_min_m`
+  (32 rows by default) when split-K is not selected.
   The kernel runs `BM=64, BN=64, BK=32, NSG=4` with 128 threads, 10,240 B of unioned SRAM, and two
   warp-local `16×32` epilogue passes. Eligible `FastGgufAct` dispatches route `M = 1..=4`
-  to `qmv_act`, `M = 5..=31` to `t1_gguf_mm16_act`, and `M >= 32` to `t1_gguf_mm64_act`.
+  to `qmv_act`, then to `t1_gguf_mm16_act` below `t1_gguf_act_mm64_min_rows`
+  and `t1_gguf_mm64_act` at or above it (32 rows by default).
   Both tiled activation kernels require `simdgroup_f16_f32`. The fused `mm64_act` uses
   `BM=64, BN=32` gate+up, `BK=32, NSG=4`, 10,240 B of unioned SRAM, and two warp-local
   `8×32` passes. It applies fast SwiGLU/GeGLU to the unrounded `f32` gate sum and multiplies
@@ -357,7 +376,8 @@ T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
 
 The [step and stock W0 guard contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-guards-in-wsp-edit)
-covers dual T0 checks in `wsp edit`, including resumed sessions and in-memory overlays.
+covers dual T0 checks in `wsp edit`, including resumed sessions, in-memory overlays, and
+per-group step refreshes against fixed stock baselines in `--kv-axioms`.
 
 See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
 for dirty weight provenance and C ABI KV-cache invalidation.

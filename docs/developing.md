@@ -92,11 +92,11 @@ and reference math only through `ops`.
   - `fpcheck --full` for any FP or compiler-flag change;
   - AddressSanitizer on the host side.
 - **New semantics go into [FP_CONTRACT.md](FP_CONTRACT.md) (the index, or the `docs/fp-contract/` / `docs/FP_CONTRACT_*.md` area file it links to) before code.**
-- **Deterministic kernel selection.** Which kernel or fusion runs is a pure function of the graph,
-  its shapes and the source: a reviewed static rule (e.g. "matrix-vector when M <= 4"), with a comment
-  citing the measurement and chip. No runtime or per-device autotuning, startup benchmarks or on-disk
-  tuning caches. A test locks each rule (the fused form is chosen exactly where the rule says, with
-  bit-identical outputs); a chip needing a different threshold gets an explicit, reviewed change.
+- **Deterministic kernel selection.** Dispatch follows reviewed rules for the graph, shape, and
+  device capabilities. Fast GPU dispatch also takes a bounded T1 threshold tuple. Single-model Fast
+  decoder serving can load that tuple from a [matched cache entry](SERVE_TUNING.md#tier-t1-tune-profile)
+  without startup benchmarks. Keep dispatch tests explicit about the selected tuple and the relevant
+  boundaries. Exact dispatch and its bit comparisons use the fixed schedules.
 
 ## Checks
 

@@ -427,9 +427,12 @@ three dtypes) and the dedicated Q8_0 and NVFP4 QMV, add, and activation pipeline
 T1-supported GGUF formats and `{F32, F16, BF16}`:
 
 - **Schedule & capability boundary (`eval/fast_quant.rs`, `nn/layers.rs`, `gguf_quant.rs`):**
-  - `Prim::FastGgufMatmul`: `1 <= M < 8` runs QMV when `K % 32 == 0`; `M >= 8` requires
-    `simdgroup_f16_f32` (falling back to T2 without it) and dispatches `t1_gguf_mm16` (`8..=16`), `t1_gguf_mm32` (`17..=31`),
-    `t1_gguf_mm64` (`M >= 32`, `128` threads via `MatmulParams::T1_GGUF_MM64_THREADS`; shared
+  - `Prim::FastGgufMatmul`: eligible rows below `min(t1_gemm_min_m, 8)` use QMV
+    when `K % 32 == 0`. At or above that cutoff, the tiled path requires
+    `simdgroup_f16_f32` (falling back to T2 without it). It selects `t1_gguf_mm16` for
+    `M <= 16`, `t1_gguf_mm32` for `16 < M < t1_gemm_mm64_min_m`, and
+    `t1_gguf_mm64` for `M >= t1_gemm_mm64_min_m` (`128` threads via
+    `MatmulParams::T1_GGUF_MM64_THREADS`; shared
     `MatmulParams::T1_MM64_THREADS = 256` remains unchanged for `t1_dense_mm64` and
     `t1_moe_{gguf,dense}_mm64`), or split-K `t1_gguf_mm16_sk` followed by `t1_gguf_sk_reduce` when the split-K
     heuristic takes precedence. This requires `K % 256 == 0` and either `M <= 32` with
@@ -437,14 +440,14 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
     `32 < M <= 1024` with `K >= 4096` and fewer than 64 `64 × 64` tiles. The output must
     fit a nonzero `u32` element count, with room for at least two splits under the shape
     and 4 MiB scratch limits.
-  - `Prim::FastGgufAct`: lifts the prior 32-row cap with deterministic static routing
-    (`fast_gguf_act_schedule`). The direct API requires float GPU activations of rank at least 2,
+  - `Prim::FastGgufAct` uses `fast_gguf_act_schedule`. The direct API requires float GPU activations of rank at least 2,
     matching GPU GGUF weights of shape `[2*N, K]` with `N > 0`, a supported format, and
     `K % 32 == 0`. The collapsed row count, `N`, and `K` must fit `u32` and the
     row count must be nonzero. The projection path also requires a bias-free fused GGUF
     projection with equal gate and up widths. For 1–4 rows the schedule uses `qmv_act` without
     requiring `simdgroup_f16_f32`. The projection path restricts 2–4 rows to `N <= 2048`.
-    Rows 5–31 use `t1_gguf_mm16_act` and rows 32 and above use `t1_gguf_mm64_act`. Both tiled
+    From five rows, the schedule uses `t1_gguf_mm16_act` below `t1_gguf_act_mm64_min_rows`
+    and `t1_gguf_mm64_act` at or above it. See the [threshold defaults and bounds](../FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact). Both tiled
     schedules require `simdgroup_f16_f32`. Without that capability, projection fusion declines
     the case, the direct array API returns `InvalidArgument`, and the encoder returns the
     Metal `Error::Unsupported`.

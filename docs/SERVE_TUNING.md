@@ -27,6 +27,43 @@ Measured on Apple M3 Ultra (`rustymetal serve --slots 2 --ctx-size 32768`, ~13.5
    - Use `desktop` for the smaller prefill chunk alongside streaming decode or `team` for the two-tile policy. `code` uses the same two-tile policy as `team` and adjusts the prefix and grammar caches.
    - Use `--coop-prefill-chunk N` to pin the chunk cap during decode. With `--metrics`, track piggybacked prompt tokens and verified-token stalls. [Profile sizing and counter definitions](SERVE_REFERENCE.md#serving-profiles)
 
+## Tier T1 tune profile
+
+Single-model decoder `serve` in `ExecMode::Fast` looks for a matching
+`tune_profile.json` at startup after loading the model. The cache path is
+`$XDG_CACHE_HOME/rustymetal/tune_profile.json` with
+`$HOME/.cache/rustymetal/tune_profile.json` as the fallback. The architecture key comes from
+GGUF `general.architecture` or the HF config's `text_config.model_type` with top-level
+`model_type` as the fallback.
+
+The regular JSON file has a 4 MiB limit. The root must contain `"schema_version": 1` and an
+`entries` array. The first entry matching `model_arch`, `chip_name`, `macos_build`,
+and the server binary's `rustymetal_git_sha` supplies a `t1_thresholds` object.
+Omitted threshold fields take their defaults. Known fields take unsigned integers within the
+[dispatch bounds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
+
+A missing file or no entry for the architecture silently uses the static thresholds. A stale
+entry for that architecture, an invalid matching entry, or a read or format error falls back to
+static thresholds with `serve: ignoring tune_profile.json entry (…); using default static T1`
+on stderr. `--no-tune-profile` selects static T1 thresholds without changing the execution tier.
+`--exact` / `--t2` and `--cpu` skip the profile. Router and bidirectional encoder CLI paths
+also use the static thresholds.
+
+## Header-only memory sizing API
+
+`rustymetal::preflight::autotune::ModelByteInventory::from_path` reads GGUF and
+safetensors metadata without mapping weight payloads or running GPU probes. It estimates
+resident weights, separating host-only PLE bytes, and tracks logical loop visits, routed expert
+pools, MTP/NextN weights, and attention KV and recurrent-state geometry.
+
+`solve_knobs` uses that inventory and caller-supplied host facts to estimate serving settings.
+It tries to fit the target context by reducing slots first, then tries a shorter context with one
+slot if necessary. It returns a slot count, context size, draft depth capped at four, KV choice,
+and a prefill chunk in `{64, 128, 256, 512, 1024}`. TQ4 requires caller support and eligible
+geometry and is excluded for MLA and when MTP or an external draft is active. Chunk sizing uses
+scratch headroom and an optional estimated latency ceiling, with 64 as the minimum fallback.
+Callers use this library estimate separately from the server's startup tune-profile loading.
+
 ## Multi-connection profile benchmarks (`scripts/bench_serve_profiles.py`)
 
 `scripts/bench_serve_profiles.py` measures multi-connection serving profiles and writes JSON with schema `rustymetal-serve-profiles-v1`. Each scenario repeat starts a fresh server for the selected engine. The harness tears down the server process group after each repeat.

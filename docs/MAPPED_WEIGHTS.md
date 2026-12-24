@@ -81,6 +81,12 @@ bytes if more, so several mapped models in a router add up. A router that evicts
 model drops its `Storage`: the mapping is unmapped and its pages leave the process; they stay in the page cache until
 the OS needs the memory.
 
+The [header-only sizing API](SERVE_TUNING.md#header-only-memory-sizing-api) estimates weight
+and KV bytes before load. For split GGUF inventory, open shard 1. If present, `split.count`
+must be in `1..=1024` and agree with the total encoded in a recognised shard-1 filename,
+including when the declared count is 1. A positive `split.no` is refused. When the count is
+absent and shard 1 has no tensors, inventory can infer the count from its filename if shard 2 exists.
+
 ## Loading flags
 
 | Flag | Effect |
