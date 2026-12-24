@@ -676,3 +676,91 @@ fn atomic_publish_overwrite_guards_empty_dir_race_and_zero_ulp_cli_parity() {
     fx.assert_blobs_untouched();
     fx.restore_blob_perms();
 }
+
+#[test]
+fn atomic_publish_stage_dir_sync_failure_propagates_fail_closed_and_cleans_stage() {
+    let tmp = TmpDir::new("atomic-stage-sync-fail");
+    let fx = SplitFixture::create(&tmp.0);
+
+    // 1. Direct fail-closed check on `sync_stage_dir_fd_with`: every errno (including
+    //    EPERM, EACCES, EINVAL, ENOTSUP/Unsupported, and EIO that `sync_parent_dir_with`
+    //    would downgrade to a warning) must propagate as path-qualified `Error::Io`.
+    let probe_dir = tmp.0.join("probe_stage_dir");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    let probe_fd = std::fs::File::open(&probe_dir).unwrap();
+    let probe_prefix = format!("{}: ", probe_dir.display());
+    for (tag, io_err) in [
+        ("eperm", std::io::Error::from_raw_os_error(1)),
+        ("eacces", std::io::Error::from_raw_os_error(13)),
+        ("einval", std::io::Error::from_raw_os_error(22)),
+        ("unsupported", std::io::Error::new(std::io::ErrorKind::Unsupported, "enotsup")),
+        ("eio", std::io::Error::from_raw_os_error(5)),
+    ] {
+        let err = PatchEditBundleOpts::sync_stage_dir_fd_with(&probe_dir, &probe_fd, |_| {
+            Err(io_err)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref s) if s.starts_with(&probe_prefix)),
+            "{tag}: expected path-qualified Error::Io starting with {probe_prefix:?}, got {err:?}"
+        );
+    }
+
+    // 2. End-to-end injected stage-dir sync failure after shards, aux, and sidecars are staged:
+    //    must fail closed before `before_dir_publish` / `rename`, never publish `out_dir`,
+    //    remove all sibling staging residue, and leave source blobs untouched.
+    let opts = PatchEditBundleOpts {
+        dirty_shards_only: true,
+        ..PatchEditBundleOpts::default()
+    };
+    let out_sync_fail = tmp.0.join("out_stage_sync_fail");
+    let saw_sync = Cell::new(false);
+    let saw_pre_publish = Cell::new(false);
+    let err = opts
+        .patch_safetensors_dir_with_hooks(
+            &fx.snap,
+            &fx.bundle,
+            &out_sync_fail,
+            |rep| {
+                Ok(vec![
+                    (
+                        "wsp_patch_report.json".to_string(),
+                        format_patch_report_json(&fx.snap, &fx.edit_path, &out_sync_fail, rep)
+                            .into_bytes(),
+                    ),
+                    (
+                        "patch_manifest.json".to_string(),
+                        format_patch_manifest_json(&fx.snap, &fx.edit_path, rep).into_bytes(),
+                    ),
+                ])
+            },
+            |ev| {
+                if ev == "stage_dir_sync" {
+                    saw_sync.set(true);
+                    return Err(Error::Io("injected stage_dir fsync EPERM".into()));
+                }
+                if ev == "before_dir_publish" {
+                    saw_pre_publish.set(true);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(saw_sync.get(), "stage_dir_sync hook must run before rename");
+    assert!(!saw_pre_publish.get(), "rename phase must not run after stage_dir sync failure");
+    assert!(
+        matches!(err, Error::Io(ref s) if s.contains(".rxwsp-eb-stage-") && s.contains("injected stage_dir fsync EPERM")),
+        "expected path-qualified stage-dir Error::Io, got {err:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&out_sync_fail).is_err(),
+        "out_dir must not be published when stage_dir sync fails"
+    );
+    assert!(
+        leftover_stage_entries(&tmp.0).is_empty(),
+        "staging dir residue must be cleaned up: {:?}",
+        leftover_stage_entries(&tmp.0)
+    );
+    fx.assert_blobs_untouched();
+    fx.restore_blob_perms();
+}

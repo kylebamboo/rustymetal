@@ -14,14 +14,12 @@ use crate::safetensors::{TensorInfo, parse_header_from_file, read_tensor_bytes_u
 use crate::sha256::Sha256;
 use crate::wsp::atomic_io::sync_parent_dir_with;
 use crate::{Dtype, Error, Result};
-use kernels::metal::sys::O_NOFOLLOW;
 use reference::mxfp8::{
     Mxfp8FeedbackAudit, Mxfp8FeedbackOpts, patch_fp8_bf16scale_in_place,
     patch_fp8_f32scale_in_place, patch_mxfp8_in_place,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Options controlling [`patch_safetensors_dir_from_edit_bundle`].
@@ -129,6 +127,18 @@ impl PatchEditBundleOpts {
         F: FnOnce(&EditBundlePatchReport) -> Result<Vec<(String, Vec<u8>)>>,
     {
         self.patch_safetensors_dir_with_hooks(src_dir, bundle, out_dir, build_sidecars, |_| Ok(()))
+    }
+
+    #[doc(hidden)]
+    pub fn sync_stage_dir_fd_with<S>(
+        stage_dir: &Path,
+        stage_dir_fd: &File,
+        sync_fn: S,
+    ) -> Result<()>
+    where
+        S: FnOnce(&File) -> std::io::Result<()>,
+    {
+        sync_fn(stage_dir_fd).map_err(|e| Error::Io(format!("{}: {e}", stage_dir.display())))
     }
 
     #[doc(hidden)]
@@ -609,10 +619,17 @@ impl PatchEditBundleOpts {
     let sidecars = build_sidecars(&report)?;
     stage_all_sidecars(&stage_dir, &sidecars, &canon_shards, &staged_aux_names)?;
 
+    let stage_sync_res = Self::sync_stage_dir_fd_with(&stage_dir, &stage_dir_fd, |fd| {
+        match on_stage_event("stage_dir_sync") {
+            Ok(()) => fd.sync_all(),
+            Err(Error::Io(msg)) => {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
+            }
+            Err(other) => Err(std::io::Error::other(other.to_string())),
+        }
+    });
     drop(stage_dir_fd);
-    let _ = sync_parent_dir_with(&stage_dir, |dir| {
-        OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(dir).and_then(|f| f.sync_all())
-    })?;
+    stage_sync_res?;
     on_stage_event("before_dir_publish")?;
     publish_stage_dir(&mut stage_guard, &stage_dir, stage_id, &publish_target, out_dir)?;
     let _ = sync_parent_dir_with(&canon_parent, |dir| File::open(dir).and_then(|f| f.sync_all()))?;

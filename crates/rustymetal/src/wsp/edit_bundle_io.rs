@@ -106,10 +106,11 @@ pub(super) fn create_stage_dir(
         let stage_path = canon_parent.join(&name);
         match std::fs::create_dir(&stage_path) {
             Ok(()) => {
-                let guard = StagedDirGuard::new(stage_path.clone());
+                let mut guard = StagedDirGuard::new(stage_path.clone());
                 let md = std::fs::symlink_metadata(&stage_path)
                     .map_err(|e| Error::Io(format!("{}: {e}", stage_path.display())))?;
                 if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                    guard.disarm();
                     return Err(Error::Io(format!(
                         "{}: staged directory is not a regular directory",
                         stage_path.display()
@@ -125,6 +126,7 @@ pub(super) fn create_stage_dir(
                     .metadata()
                     .map_err(|e| Error::Io(format!("{}: {e}", stage_path.display())))?;
                 if (fd_md.dev(), fd_md.ino()) != stage_id {
+                    guard.disarm();
                     return Err(Error::Io(format!(
                         "{}: staged directory changed after creation",
                         stage_path.display()
