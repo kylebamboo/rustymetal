@@ -2,9 +2,9 @@
 
 This document pins the numerical semantics for host-side audio preprocessing (Tier T0 across machines), multimodal `inputs_embeds` splicing, post-splice pooling, and zero-KV multimodal embedding readout (Tier T2 `Device::Gpu == Device::Cpu`, strict `0-ULP`).
 
-No new Metal shaders and no new `Prim` ops are introduced in Slices 1–3: every GPU graph composes existing contracted Tier T2 primitives.
+The Exact path composes existing contracted Tier T2 primitives. Fast vision attention can dispatch T1 kernels or fall back to T2 online-softmax attention.
 
-`serve` and `generate` classify a repeatable `--mmproj` and call `vision::attach` only for the vision projector. A `qwen2.5o` audio header is dimension-checked (`audio projection_dim == hidden_size`) and counted in the media byte budget. `log_mel_spectrogram` is this host library (`tests/multimodal/audio_mel.rs`); serve and generate do not call it, and chat audio input is not wired.
+`serve` and `generate` classify a repeatable `--mmproj` and call `vision::attach` only for the vision projector. A `qwen2.5o` audio header is dimension-checked (`audio projection_dim == hidden_size`) and counted in the media byte budget. `log_mel_spectrogram` is this host library (`tests/multimodal/audio_mel.rs`); serve and generate do not call it, and chat audio input is not wired. The embedding endpoint also refuses audio parts.
 
 ---
 
@@ -60,14 +60,47 @@ No new Metal shaders and no new `Prim` ops are introduced in Slices 1–3: every
 
 ## 3. Multimodal `inputs_embeds` Splicing & Post-Splice Readout (Tier T2)
 
+**Vision planning and frame order.** Each image or frame sequence contributes one
+vision placeholder. The tokenizer must emit exactly one placeholder per media item
+with the opening and closing delimiter immediately adjacent. The delimiter IDs must
+be distinct. The expansion length is the raw token count minus the placeholder count
+plus the total planned projector rows. Each frame is encoded independently using the
+image path. Its `[n_i, D]` rows are concatenated along axis 0 in supplied frame order
+with a single-frame clone fast path. Each frame's slice is bit-identical to its standalone
+image encode with the same image bytes, projector, execution mode and device. Under
+those same conditions, a one-frame video is 0-ULP identical to the single-image
+embedding with the same text, host model and readout options. The expanded span has one
+delimiter pair around the whole sequence.
+See [expansion and concatenation](../crates/rustymetal/src/embed.rs),
+[HTTP planning](../crates/rustymetal/src/serve/embed_parse.rs), and
+[parity tests](../crates/rustymetal/tests/multimodal/multimodal_embed.rs).
+
 1. **Delimiter retention & interior splicing (`embed::splice_inputs_embeds`):**
    - Trained boundary tokens (`vis_start`, `vis_end`, `aud_start`, `aud_end`) are looked up from the text token embedding table and **retained** untouched.
    - Each `MediaSpan { modality, start, end, embeds }` splices **only interior rows** `(start + 1)..end` (`len == end - start - 1 == embeds.shape()[0]`) with a single RNE cast (`try_astype`) to the base activation dtype followed by `Prim::Concat`.
    - Spans must be strictly sorted, pairwise disjoint (`next.start > prev.end`), and in bounds (`end < seq_len`).
-   - Empty `spans` returns `base` unchanged (`0-ULP` bit-identical to text-only `embed_tokens` / `BertModel::embed`).
+   - Empty `spans` returns a clone of the base embedding table output with identical bits.
+     In Exact mode the end-to-end embedding is 0-ULP identical to the text-only readout
+     for the same tokens, model and options, including truncation and normalization.
 2. **1D Sequential RoPE & Context Bounds:**
    - Both `Qwen3` (`LlamaModel::hidden_from_embeds`) and `EuroBert` (`BertModel::encode_inputs_embeds`) apply 1D sequential RoPE over positions `0..expanded_seq_len` (no 3D M-RoPE on text embedding backbones).
-   - Post-splice `1 <= expanded_seq_len <= max_position_embeddings` is checked unconditionally before RoPE or attention allocation (failing closed with `multimodal sequence length {expanded} exceeds max_position_embeddings {max_pos}`).
+   - The embedding forward entry points must unconditionally enforce a finite context
+     bound on each expanded sequence before RoPE or attention allocation. The length
+     `T` must satisfy `1 <= T <= max_position_embeddings`, with BERT's position-ID
+     offset included in the upper-bound check.
+   - HTTP planning checks the expanded length before pixel decoding against
+     `min(configured model limit, ctx_size)`, or `ctx_size` for a causal model without
+     limit metadata. For BERT the model limit used in planning deducts `pos_id_offset`
+     with saturating subtraction, and the encoder HTTP limit has a floor of 1.
+     An input over the effective limit is refused with HTTP 400
+     `context_length_exceeded` and a message containing
+     `multimodal sequence length {expanded} exceeds max_position_embeddings {max_pos}`.
+   - Single-sequence and batched BERT forward entry points check
+     `T + pos_id_offset <= max_position_embeddings` per row when the configured limit
+     is positive. Causal direct readout checks the upper bound when the metadata is
+     present. Causal CLI planning falls back to `usize::MAX` when metadata is absent.
+     The missing-metadata gap in causal CLI planning and direct readout, and the
+     zero-limit gap in BERT direct readout, are tracked in `mmproj-context-bound-hardening`.
    - Causal `LlamaModel::hidden_from_embeds` runs with `cache: None` (zero KV cache allocation, zero `lm_head` evaluation).
 3. **Post-Splice Pooling, Dense Head, Matryoshka & L2 Norm:**
    - `Pooling::Last` selects index `expanded_seq_len - 1` (per-row `len - 1` in a ragged batch). Causal `embed_inputs_embeds` passes the original token length `t` into the readout: splicing replaces interior rows and does not change length (`embed.rs`).
@@ -76,6 +109,14 @@ No new Metal shaders and no new `Prim` ops are introduced in Slices 1–3: every
    - Optional SentenceTransformers `Dense` head -> Matryoshka slice `0..dimensions` -> shared `embed::l2_normalize_f32` (`eps = 1e-12`, `FP_CONTRACT_EMBED_RERANK.md` §3).
 
 ---
+
+For `qwen3vl_merger`, `clip.use_silu = true` is refused. With
+`clip.use_gelu_erf = true`, both the ViT FFN and the merger use the owned F32
+erf GELU shared with [BERT](FP_CONTRACT_BERT.md#1-post-layernorm-bidirectional-encoder-rustymetalbert).
+Otherwise, `clip.use_gelu = false` is refused and the default is tanh GELU.
+The activation widens non-F32 inputs and casts the result back once.
+[Projector selection](../crates/rustymetal/src/vision/qwen.rs) ·
+[Shared activation](../crates/rustymetal/src/nn/activations.rs)
 
 ## 4. Non-0-ULP Boundaries & Mutants
 

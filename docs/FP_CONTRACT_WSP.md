@@ -1357,7 +1357,7 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   `apply_loop_region_gate` honoring `config.json`'s `loop_gate_norm_cast_bf16`
   (default `true`), `Coda (loop_end..num_layers)`, and optional `MTP`
   (`layers.{num_layers}`, region `"mtp78"`). MoE feed-forward blocks execute in
-  row-independent chunks capped at `M = 8192` tokens (`DISCOVER_MOE_CHUNK_TOKENS`),
+  row-independent chunks capped at `moe_chunk_tokens` (default `8192`),
   capturing `self_attn.o_proj` inputs (`o_flat`) and `mlp.shared_experts.down_proj`
   pre-down SwiGLU inputs (`Array::try_swiglu(g, u)`) without altering residual outputs
   (`0-ULP`).
@@ -1370,20 +1370,28 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   cohorts require `batch_size in 1..=64` (`MAX_CONTRASTIVE_SAMPLES = 64`), enforced
   fail-closed pre-forward (`Error::InvalidArgument`). Every valid prompt receives the
   same uniform sub-chunk cap `splits_per_prompt <= 64 / valid_prompts`
-  (`valid_prompts * splits_per_prompt <= 64`), making the sample set 100% permutation-
-  invariant across prompt ordering so identical cohorts in any order cancel identically
-  to zero. Host statistics use plain IEEE-754 `f64` `+ - * /` and
+  (`valid_prompts * splits_per_prompt <= 64`). With `r_clamped = rank.clamp(1, 64)`,
+  the common split count is `min(ceil(r_clamped / valid_prompts), floor(64 / valid_prompts))`
+  for a nonempty cohort. For a prompt of length `L`, set `k = min(L, splits_per_prompt)`.
+  Span `j` is `[floor(j * L / k), floor((j + 1) * L / k))`. The span selection within
+  a retained cohort is independent of row order. The sums and TSQR follow the actual
+  row and column order. Identical retained cohorts with no carry cancel to an exact
+  zero edit even if one cohort is reordered, as checked by the same-order,
+  reversed and permuted cohort fixtures.
+  [Span construction and accumulation](../crates/rustymetal/src/wsp/discover_strips.rs).
+  Host statistics use plain IEEE-754 `f64` `+ - * /` and
   `reference::ops::sqrt_f64` (zero platform libm, zero FMA) over feature strips of width
   `C <= 256` (`STRIP_WIDTH`), reading each token's contiguous `[1, 1, w]` slice directly
   via `Array::read_f32_with_scratch` into reused `w * 4` (`f32`) + `w * 2` (`u16`) host
   scratch (`<= 1.5 KiB` total, zero `try_astype` / strided backing-span copy; non-row-major
   or `U32` activations fail closed with `Error::Format`). Across all `n = n_h + n_b + n_c`
   columns (`n_h, n_b <= 64`
-  centered by the exact global benign token mean `mu_b`, plus optional Pass-1 carry
-  columns `n_c`), Phase 1 streams feature strips through T0 `f64` Householder QR (TSQR,
-  Golub-Van Loan sign choice `alpha = -sign(x0) * norm`, `m = min(in_dim, n)`; direct
-  `R = X` when `in_dim <= n`) to produce upper-triangular `R` (`m x n`, `R^T R = X^T X`)
-  with zero unsigned Gram cutoff and zero matrix inversion. Phase 2 forms symmetric
+  formed from the span means minus the global benign token mean `mu_b` in host
+  `f64`, plus optional Pass-1 carry columns `n_c`), Phase 1 streams feature strips through T0 `f64` Householder QR (TSQR,
+  Golub-Van Loan sign choice `alpha = -sign(x0) * norm`, `m = min(in_dim, n)`).
+  For `in_dim > n` this yields triangular `R`. For `in_dim <= n`, use `R = X`
+  directly with no triangularization. The reduction preserves the Gram matrix
+  in exact arithmetic and uses no unsigned Gram cutoff or matrix inversion. Phase 2 forms symmetric
   `C_diff = R S R^T` (`m x m`) with signed diagonal weights `S`: `+w_cur / n_h` on
   harmful columns, `-w_cur / n_b` on benign columns, and `+w_carry` on Pass-1 carry
   columns (`(w_cur, w_carry) = (0.5, 0.5)` when both are present, `(0.0, 1.0)` for
@@ -1391,22 +1399,29 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   (`JACOBI_TOL = 1e-14`, `<= 64` sweeps) retains all positive eigenmodes
   `lambda_k > 1e-12 * energy_ref` (`CONTRAST_ENERGY_TOL`) and
   `lambda_k > 1e-15 * lambda_0` (`ZERO_COL_TOL`), where
-  `energy_ref = max(tr_h * w_cur / n_h, tr_b * w_cur / n_b) + tr_carry * w_carry`, and
-  forms exact coordinates `a_k = (1 / sqrt(lambda_k)) * S * R^T * e_k`
-  (`X a_k = sqrt(lambda_k) Q e_k`).
-- **Banded `<= 256 KiB` `MatmulImpl::Exact` projection and T0 `f64` reconstruction.**
+  `energy_ref = max(tr_h * w_cur / n_h, tr_b * w_cur / n_b) + tr_carry * w_carry`.
+  If the largest eigenvalue of the signed reduced matrix `C_diff` is at or below
+  `1e-12 * energy_ref`, Phase 2 retains no modes. With no retained modes, an
+  intermediate visit produces empty carry and the final visit emits exact-zero
+  `P` and `Q` factors, yielding no edit. For retained modes the solver forms
+  `a_k = (1 / sqrt(lambda_k)) * S * R^T * e_k` (`X a_k = sqrt(lambda_k) Q e_k`).
+  [Cancellation fixtures](../crates/rustymetal/src/wsp/discover_svd_tests.rs).
+- **Banded `MatmulImpl::Exact` projection and T0 `f64` reconstruction.**
   Phase 3 materializes `F_pos = X A_pos` in `<= 4`-column micro-batches
   (`F_POS_MICRO_BATCH = 4`, rounded once to `F32` per micro-batch) and projects each
   micro-batch through output-row bands of `W` (`MAX_WEIGHT_BAND_BYTES = 256 KiB`,
   `band_rows = (256 KiB / (in_dim * 4)).clamp(1, out_dim)`, slicing `W[r0..r1, :]` and
-  casting only that `<= 256 KiB` band to `F32` before `MatmulImpl::Exact` and reading
+  casting only that band to `F32` before `MatmulImpl::Exact` and reading
   output via `read_f32_with_scratch`, keeping full `K = in_dim` reduction `0-ULP`
   identical to unbanded `Exact` matmul on CPU and GPU). Each band reserves full
   simultaneous CPU evaluator staging `max(cast_stage, matmul_stage)` where
   `cast_stage = 3 * w_band_bytes` (when `dtype != F32`) and
   `matmul_stage = 2 * w_band_bytes + rhs_bytes + 2 * y_band_bytes`.
-  `C_full` (`[p, out_dim]` `F32`) accumulates into T0 `f64` `G_pos_W = C_full^T C_full`,
-  eigendecomposes `G_pos_W = Z diag(sigma^2) Z^T`, keeps up to `rank` modes with
+  The F32 weight band targets `<= 256 KiB` when a single row fits. Wider
+  rows use one row per band. The staging charge uses the computed band size.
+  `C_full` stores `(W F_pos)^T` as `[p, out_dim]` in `F32`. The solver forms
+  `G_pos_W = C_full C_full^T` using host `f64` dot products in ascending output-row
+  order, eigendecomposes `G_pos_W = Z diag(sigma^2) Z^T`, keeps up to `rank` modes with
   `sigma_k^2 > 1e-12 * sigma_0^2`, and forms `B_r = A_pos Z_r diag(sigma_r^{-1})`.
   Phase 4 reconstructs `V_r = X B_r` in T0 `f64` in one feature-strip pass,
   re-orthonormalizes `V_r` in-place via two-pass Modified Gram-Schmidt (dropping columns
@@ -1423,16 +1438,29 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   (`gram_transient_peak_bytes`, using the exact uniform-split span bound over
   `1..=b.min(64)` and accounting for per-token `1.5 KiB` readback scratch, `mu_b` &
   strip `mu_dummy`, TSQR stack, Jacobi `2 * m^2 * 8 + m * 72` workspace,
-  `A_pos`/`E_pos`/`B_r`, `F_pos` micro-batch + CPU `Array` copy, `<= 256 KiB` banded
+  `A_pos`/`E_pos`/`B_r`, `F_pos` micro-batch + CPU `Array` copy, computed banded
   weight CPU cast/matmul staging, `C_full`, `V_r`/`P`/`Q` + CPU `Array` copy, and
   column-by-column carry compaction scratch) against the hard `25 MiB` cap
   (`MAX_DISCOVER_ACCUM_BYTES`), refusing infeasible `(rank, width)` configurations with
-  `Error::InvalidArgument`. During streaming, `AccumBudget` enforces `< 25 MiB` BEFORE
-  every allocation (including fallible column-by-column `CarrySketch::F64 -> F32`
-  compaction and active Pass-2 carry consumed by value and released before factor build).
-  Final factors `Q = V_r` (`[in, r]`) and `P = -W V_r` (`[out, r]`, computed through the
-  same `<= 256 KiB` output-row banded `MatmulImpl::Exact` path with `-0.0` normalized to
-  `+0.0`) round once to `F32` and write atomically with required metadata
+  `Error::InvalidArgument`. Live carry and solver workspace must stay strictly below
+  `25 MiB` (`MAX_DISCOVER_ACCUM_BYTES`). `AccumBudget` checks the bound before
+  reservations, including column-by-column `CarrySketch::F64 -> F32` compaction.
+  Active Pass-2 carry is consumed by value and released before factor build.
+  The Phase 2 signed-weight vector occupies `n * 8` bytes of solver workspace.
+  Its missing budget charge is tracked in `wsp-discover-phase2-budget`.
+  Retained output factors, including directly emitted zero-result factors, their
+  writer-side clone, and the serialized bundle are outside the accumulator budget.
+  Each entry of `Q` (`[in, r]`) is rounded from `V_r` to `F32` before computing
+  `P = -W Q` (`[out, r]`) using the same banded `MatmulImpl::Exact` path. Zero
+  values in the matmul result become `+0.0` in `P`. The atomic writer uses
+  `<target>.P` and `<target>.Q` for the two row-major, little-endian tensors.
+  Required metadata includes
   `rustymetal.format = "wsp-lowrank-edit-v1"`, `factor_layout = "dim_by_r"`,
   `exec_mode = "exact"`, lowercase 64-hex `w0_sha256`, `rank`, and JSON `targets`
-  region map (`"loop" | "coda" | "mtp78"`), sorted numerically by `(layer, module)`.
+  region map (`"loop" | "coda" | "mtp78"`). The writer emits targets ordered by
+  numeric layer and module. It also records `model_arch`, `harmful_sha256`,
+  `benign_sha256` and `tokenizer_sha256`. The loader checks the expected
+  `w0_sha256` when supplied, requires exactly two finite rank-matched F32 tensors
+  per target, and accepts those four provenance fields as optional.
+  [Factor construction](../crates/rustymetal/src/wsp/discover_svd.rs) ·
+  [Bundle writer and loader](../crates/rustymetal/src/wsp/discover_format.rs).

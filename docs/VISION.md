@@ -1,6 +1,6 @@
 # Vision input (`--mmproj`): design and reference notes
 
-Status: **shipped** (image decode, `--mmproj` for Qwen4, Gemma 4, Mistral Small 4 and Muse Glimmer, end to end in §8). This document records what the reference does, measured on this machine,
+Status: **shipped** (image decode, `--mmproj` for Qwen4, Gemma 4, Mistral Small 4 and Muse Glimmer, end to end in §8, plus [image and ordered frame embeddings](SERVE_REFERENCE.md#multimodal-embeddings)). This document records what the reference does, measured on this machine,
 and how rustymetal reproduces it. Later phases update the "Status" lines as pieces land.
 
 Reference: llama.cpp **1.2.0** (Homebrew bottle, build 13368, commit `7b923e60a`), the binary the user's
@@ -137,15 +137,15 @@ Shapes in row-major `[tokens, features]`; `P = (w̄/16)·(h̄/16)` patches.
 - Pre-LN blocks: `x += o(attn(LN1(x)))`, `x += down(gelu(up(LN2(x))))`; bidirectional full attention over
   all patches, scale `1/sqrt(d_head)`.
   - **GELU selection (GGUF metadata):** `clip.use_silu == true` is refused fail-closed; `clip.use_gelu_erf == true`
-    uses exact-`erf` GELU (`nn::activations::gelu_erf_f32`, matching `SigLIP2`/`Qwen3.5`); `clip.use_gelu == false`
+    uses the owned `erf` GELU approximation (`nn::activations::gelu_erf_f32`, matching `SigLIP2`/`Qwen3.5`); `clip.use_gelu == false`
     without `clip.use_gelu_erf == true` (QuickGELU) is refused fail-closed; `clip.use_gelu == true` or absent uses
     tanh GELU (`gemma4::gelu_tanh_f32`, preserving Qwen4 `0-ULP` Exact bit-identity).
   - **Exact vs Fast attention schedule boundary:** `ExecMode::Exact` uses materialized `Array::try_attention`
     (`AttnMask::None`), preserving `0-ULP` GPU == CPU bit-identity (including legacy Qwen4 `D=72`). `ExecMode::Fast`
-    routes through `Array::try_fast_flash_attention`: Tier-1 `t1_flash_attn` for `D ∈ {64, 128, 256, 512}` (e.g.
-    `D=64` on `v5.1-omni` / `SigLIP2`) and deterministic Tier-2 online-softmax `flash::encode_gpu` fallback for
-    non-power-of-two head dims such as `D=72` (which rounds differently from `Exact`'s materialized softmax while
-    remaining within the `< 1e-2` tolerance class).
+    routes through `Array::try_fast_flash_attention`: Tier-1 prefill can run for `D ∈ {64, 128, 256, 512}`
+    with suitable query length, GPU capabilities, and layout. The online-softmax
+    Tier-2 fallback covers `D=72` and has its own GPU profile label
+    `t1_flash_attn_t2_fallback`.
 - Vision RoPE (`GGML_ROPE_TYPE_VISION`, θ = 10 000, `n_dims = d_head / 2`): NeoX pairing `(i, i + d_head/2)` over
   the whole head; pair `j < d_head/4` rotates by `y · θ^(−2j / (d_head/2))`, pair `j ≥ d_head/4` by
   `x · θ^(−2(j − d_head/4) / (d_head/2))`, where `(y, x)` are the patch row / column in the block order above.
@@ -378,7 +378,12 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
 | 4 | **done** (e2e: §8) Qwen4 integration: multimodal prompt type (tokens + image spans), M-RoPE tables + `pos_delta` in the KV cache, QSA pool positions, `generate --image`, `serve --mmproj` with OpenAI / Anthropic / Ollama image parts, cache keys, refusals; end-to-end vs `llama-mtmd-cli` at temperature 0. |
 | 5 | **done** (e2e: §8) Gemma 4 encoder, non-causal image block, unscaled image rows; same checks. |
 
-Out of scope: video, audio, and remote URL download. `--image-min-tokens` / `--image-max-tokens` are serve flags (they need `--mmproj`; a router sets them per model in `--models-config`).
+The embedding interfaces accept video as ordered still image frames. The caller
+extracts the frames before submission. See [embedding formats](SERVE_REFERENCE.md#multimodal-embeddings)
+and the [FP contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
+Audio input and remote URL download remain out of scope for these vision paths.
+`--image-min-tokens` and `--image-max-tokens` are available in `serve` and `embed`
+with `--mmproj`. The router configures them per model.
 
 ## 8. End to end (M3 Ultra, 2026-12-18)
 

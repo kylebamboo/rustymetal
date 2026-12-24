@@ -162,6 +162,12 @@ See the [Fast dispatch thresholds](../FP_CONTRACT.md#dual-mode-execution-policy-
 
 ## Fast multi-query flash decode
 
+- For nonempty GPU dispatches, profiling reports `t1_flash_attn` for a T1 dispatch from
+  `Prim::FastFlashAttention` and `t1_flash_attn_t2_fallback` when that primitive
+  encodes a T2 path. The encoder records fallback after dispatch selection for
+  unsupported K/V strides, and when prefill falls through its capability, shape,
+  or query-length checks. [GPU dispatch](../../crates/rustymetal/src/eval/fast_attn.rs) ·
+  [Profile labels](../../crates/rustymetal/src/eval/profile.rs)
 - `Prim::FastFlashAttention` can dispatch `t1_attn_flash_decode_mq_d{D}_{dt}` for
   dense ungated symmetric decode with `Tq in 2..=4`, `Tk > 0`, a common K/V head
   stride, `D in {64, 128, 256, 512}`, nonzero `B`, `H` and `Hkv`, `H % Hkv == 0`,

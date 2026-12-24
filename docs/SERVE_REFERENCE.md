@@ -102,7 +102,7 @@ or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation a
 
 ## Image input (`--mmproj`)
 
-`-mm` / `--mmproj PATH` is repeatable. Each file is classified (`mmproj::classify_and_validate`). Supported vision projectors are `qwen3vl_merger` (Qwen4 / `qwen4exp`), `gemma4v` (Gemma 4), `muse-glimmer-1.5` (Muse Glimmer 1.5), and `pixtral` (Mistral Small 4 / `mistral4`). The only supported audio projector type is `qwen2.5o`. Any other projector type, or a projection width that is not the model `hidden_size`, is refused at startup. Startup calls `vision::attach` for the vision file only: an audio file is header-checked (`audio projection_dim` must equal `hidden_size`) and counted in the byte budget, and it does not start an audio chat encoder. `--allow-mmproj-mismatch` overrides only a non-structural task / name-tag mismatch; a structural mismatch stays an error. `--image-min-tokens N` / `--image-max-tokens N` override the per-image token budget (defaults as the reference: Qwen 8..2116 merged tokens, Gemma 4 70..280; hard cap `MAX_MEDIA_TOKENS = 8192`, `"--image-max-tokens ({max}) exceeds hard cap (8192)"`). In the multi-model router the projectors are per model: `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`, or JSON `"mmproj"` as a string or an array of strings, plus `"allow_mmproj_mismatch"`, `"image_min_tokens"` / `"image_max_tokens"` ([SERVE_ROUTER.md](SERVE_ROUTER.md)); the global `--mmproj`, `--image-min-tokens` and `--image-max-tokens` flags are refused there. `"mmproj"` is refused under `defaults`. Each routed model has its own media store, projector and image limits; a model without a vision projector still answers image parts with the 400 below. The idle media budget is `vision::DEFAULT_MEDIA_BUDGET` (256 MiB) times the modality count, plus the projector file bytes.
+`-mm` / `--mmproj PATH` is repeatable. Each file is classified (`mmproj::classify_and_validate`). Supported vision projectors are `qwen3vl_merger` (Qwen4 / `qwen4exp`, compatible standard causal stacks, and compatible BERT-family encoder embeddings), `gemma4v` (Gemma 4), `muse-glimmer-1.5` (Muse Glimmer 1.5), and `pixtral` (Mistral Small 4 / `mistral4`). The only supported audio projector type is `qwen2.5o`. Any other projector type, or a projection width that is not the model `hidden_size`, is refused at startup. Startup attaches only the vision file: an audio file is header-checked (`audio projection_dim` must equal `hidden_size`) and counted in the byte budget, and it does not start an audio chat encoder. `--allow-mmproj-mismatch` overrides only a non-structural task / name-tag mismatch; a structural mismatch stays an error. `--image-min-tokens N` / `--image-max-tokens N` override the per-image token budget (defaults as the reference: Qwen 8..2116 merged tokens, Gemma 4 70..280; hard cap `MAX_MEDIA_TOKENS = 8192`, `"--image-max-tokens ({max}) exceeds hard cap (8192)"`). In the multi-model router the projectors are per model: `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`, or JSON `"mmproj"` as a string or an array of strings, plus `"allow_mmproj_mismatch"`, `"image_min_tokens"` / `"image_max_tokens"` ([SERVE_ROUTER.md](SERVE_ROUTER.md)); the global `--mmproj`, `--image-min-tokens` and `--image-max-tokens` flags are refused there. `"mmproj"` is refused under `defaults`. Each routed model has its own media store, projector and image limits; a model without a vision projector still answers image parts with the 400 below. The idle media budget is `vision::DEFAULT_MEDIA_BUDGET` (256 MiB) times the modality count, plus the projector file bytes.
 
 - **OpenAI** `/v1/chat/completions`: content parts `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`
   (also bare base64 and `"input_image"`). Remote `http(s)://` and `file://` URLs are refused (the server never
@@ -274,8 +274,49 @@ Streamed calls are emitted as OpenAI `tool_calls` deltas (one delta with `id` + 
 
 `-m ALIAS=PATH` (repeatable) or `--models-config FILE`, with `--memory-budget BYTES`: per-model slots and settings, `POST /models/load` / `POST /models/unload`, LRU eviction of unpinned models, per-model `429` backpressure, `?model=` selection on `/props`, `/slots`, `/lora-adapters` and `/slots/{id}`, and per-model `/v1/models` and `/metrics` telemetry. Full reference: [SERVE_ROUTER.md](SERVE_ROUTER.md).
 
+## Multimodal embeddings
+
+`POST /v1/embeddings` (also `/embeddings`) accepts text, token IDs, images,
+and ordered video frame images. Attach a compatible vision projector using
+`--mmproj`. A `qwen3vl_merger` projector can be used with compatible standard
+Llama/Qwen causal stacks or a BERT-family encoder such as EuroBERT. Attachment
+checks the projector width and tokenizer markers. Qwen4 and Gemma 4 chat
+vision have a separate execution path.
+
+```json
+{
+  "input": [
+    {"text": "An image", "image_url": "data:image/png;base64,..."},
+    {"content": [
+      {"type": "text", "text": "An ordered sequence"},
+      {"type": "video_frames", "video_frames": [
+        "data:image/png;base64,...",
+        {"url": "data:image/png;base64,..."}
+      ]}
+    ]}
+  ]
+}
+```
+
+Each item yields one embedding. An item may be a single typed part, an object
+with `content` (a string or ordered typed parts), or a shorthand object with
+`text`, `image_url` or `input_image`, and/or `video_frames`. A top-level array
+consisting entirely of typed parts describes one input. Wrap each part sequence
+in its own `content` object or nested array for a batch. Typed text parts accept
+`text` or `input_text` as the type. Typed `video_frames` parts also accept the
+`frames` field.
+
+Each image or frame requires an image base64 data URI. Each video needs at least
+one frame. A request can contain at most 16 standalone images and at most 32
+image-plus-frame entries in total. Invalid media, remote URLs, `file://` URLs,
+and audio parts receive HTTP 400. The server checks the expanded token count
+against the server context and model limit before decoding pixels. The usage
+token counts include expanded media positions.
+
+See [multimodal splicing and pooling](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
+
 ## Encoder models
 
-Pointing `-m` at a bidirectional encoder (BERT / RoBERTa / XLM-R, `nomic-bert`, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma, T5 encoder; SafeTensors directory or GGUF) starts the encoder server: `POST /v1/embeddings` (`/embeddings`), `POST /api/embed`, `POST /v1/rerank` (`/rerank`), `GET /health`, `GET /v1/models`; chat and completion endpoints answer `400`. `--pooling` is accepted there except `"none"` (`"pooling_type \"none\" is not supported on /v1/embeddings"`); an omitted request pooling uses that server default, and an over-long input is HTTP 400 `context_length_exceeded`. `--embeddings` is a separate causal-server mode (0 KV) and is not how this encoder path is selected. A fixed pool of HTTP workers (`4 x --slots`, clamped to `8..=512`, `ingress::MAX_GENERATION_WORKERS`) serves at most `4 x workers` queued connections (`503 server_busy` beyond). Each request takes at most 2048 inputs and 300,000 tokens, and each forward at most 8 GiB of attention scores: larger batches run as micro-batches, and a single input over the budget gets `413 request_too_large`. Decoder-only flags (`--lora`, `--draft-model`, `--mtp`, `--control-vector`, `--f32-residual`, `--attn flash`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--kv-*`, `--rewind-*`, `--mmproj`, `--offload` and the other offload flags (`--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`, `--ple` / `--shard`, `--engram`), `--no-arch-sampling-defaults`) are refused at startup. Details: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md), section 7.
+Pointing `-m` at a bidirectional encoder (BERT / RoBERTa / XLM-R, `nomic-bert`, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma, T5 encoder; SafeTensors directory or GGUF) starts the encoder server: `POST /v1/embeddings` (`/embeddings`), `POST /api/embed`, `POST /v1/rerank` (`/rerank`), `GET /health`, `GET /v1/models`; chat and completion endpoints answer `400`. `--pooling` is accepted there except `"none"` (`"pooling_type \"none\" is not supported on /v1/embeddings"`); an omitted request pooling uses that server default, and an over-long input is HTTP 400 `context_length_exceeded`. `--embeddings` is a separate causal-server mode (0 KV) and is not how this encoder path is selected. A fixed pool of HTTP workers (`4 x --slots`, clamped to `8..=512`, `ingress::MAX_GENERATION_WORKERS`) serves at most `4 x workers` queued connections (`503 server_busy` beyond). Each request takes at most 2048 inputs and 300,000 tokens, and each forward at most 8 GiB of attention scores: larger batches run as micro-batches, and a single input over the budget gets `413 request_too_large`. Decoder-only flags (`--lora`, `--draft-model`, `--mtp`, `--control-vector`, `--f32-residual`, `--attn flash`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--kv-*`, `--rewind-*`, `--offload` and the other offload flags (`--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`, `--ple` / `--shard`, `--engram`), `--no-arch-sampling-defaults`) are refused at startup. Details: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md), section 7.
 
 `POST /v1/rerank` and `POST /rerank` are the generation lane. The request and response match the decoder rerank: `id` is `rerank-rx-{n}`, `model` is the alias, results are rank-ordered `index` plus `relevance_score`, `document.text` is present only when `return_documents` is true, and `usage.prompt_tokens` equals `usage.total_tokens`. Each document is one pair forward (`forward_with_types` of `(query, document)`); those two usage fields are the sum of the pair lengths. A non-empty `instruction` is `400`. An absent or empty `instruction` scores the pair as written and does not insert the Qwen3 default. `relevance_score` is the sigmoid of the one classification logit, so it stays in `[0, 1]`. BERT applies `pooler.dense`, tanh, then `classifier` to `h[0]`. RoBERTa / XLM-R applies `classifier.dense`, tanh, then `classifier.out_proj`. A checkpoint with no one-label head, and Gemma or T5, answers `400`. The decoder `/v1/rerank` path is unchanged.

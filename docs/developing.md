@@ -133,6 +133,30 @@ run in throwaway virtual environments and are never dependencies.
 `bench_gguf.rs`, `bench_gguf_mm.rs` (prefill-shaped fused GGUF and dense GEMMs: GPU time and TFLOP/s per weight shape), `bench_moe_mm.rs` (bucketed MoE prefill GEMM), `bench_gdr.rs` (the Gated DeltaNet scan), `bench_matmul.rs`, `bench_matvec.rs` (decode-shaped dense matmuls), `device_info.rs` (GPU limits and the buffer-pool cap), and
 `qmm_quality.rs` (accuracy of the quantised matmul definition against f64 on real MLX layers).
 
+### Multimodal embedding benchmark
+
+```sh
+cargo run --release --example bench_omni_embed -- \
+  model.gguf --mmproj projector.gguf --track all --no-log
+```
+
+With an attached vision projector the default is all four tracks. Otherwise
+the default is Track 1 (text). Track 2 times a 224×224 image and full ordered
+sequences of 8 and 16 synthetic 112×112 frames. Track 3 checks the three-frame
+projector concatenation against independent image encodes, and Exact mode
+fails on any bit difference. Track 4 reports image and video retrieval
+separately, including Recall@1, shuffled recall, diagonal margins, and the
+effect of omitting media. Its optional `--f16-baseline` accepts complete
+`queries` and `candidates` maps keyed by fixture ID, or `fixture_ids` with both
+`image_recall_at_1` and `video_recall_at_1` in `[0, 1]`. Both formats require every
+evaluated fixture.
+
+Records append to `benchmarks/embeddings-history.jsonl` unless `--log PATH` or
+`--no-log` is supplied. The example's `[T2]` prefix identifies benchmark
+Track 2. Read the record's `mode` field for execution mode.
+[Benchmark source](../crates/rustymetal/examples/bench_omni_embed/main.rs) ·
+[Baseline reader](../crates/rustymetal/examples/bench_omni_embed/fixtures.rs)
+
 ### Multi-model router contention benchmark
 
 `scripts/bench_router_contention.py` (Python 3 stdlib only, like `scripts/bench_matrix.py`; unit

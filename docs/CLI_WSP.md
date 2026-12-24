@@ -486,3 +486,36 @@ configured.
 On success stdout contains JSON with `format`, `out`, `slot`, `shape`, `w0_sha256`,
 `exec_mode`, and `slot_bytes`. See the [prelude contract](FP_CONTRACT_WSP.md#13-streamed-exact-prelude-cache)
 for tensor shapes, provenance, and validation.
+
+
+## 8. CLI `rustymetal wsp discover`
+
+```sh
+rustymetal wsp discover --model ./glm-loop --harmful harmful.jsonl \
+  --benign benign.jsonl --out discover.safetensors
+```
+
+The command streams a GLM-5.4 (`glm_loop` or `glm_loop_text`) Safetensors directory
+with `F_NOCACHE` in Exact mode. It reads each cohort from UTF-8 plain lines, JSON
+strings, or JSON objects with a string `prompt`, `text`, or `input` field. It keeps up
+to the first `--batch-size` prompts per cohort, truncates to `--seq-len` tokens, and
+right-pads each row. Padding is excluded from discovery statistics.
+
+| Flag | Default | Behavior |
+|---|---|---|
+| `--model DIR` | required | GLM Loop Safetensors checkpoint directory. |
+| `--harmful FILE`, `--benign FILE` | required | One prompt file per cohort. |
+| `--out FILE` | required | Write `wsp-lowrank-edit-v1` Safetensors atomically. |
+| `--rank N`, `--max-rank N` | 4, 16 | Require `1 <= rank <= max_rank` and a feasible accumulator budget. |
+| `--batch-size N` | 64 | Maximum prompts per cohort, in `1..=64`. |
+| `--seq-len N` | 128 | Tokens per row after padding, at least 1. |
+| `--moe-chunk-tokens N` | 8192 | MoE activation chunk size in tokens, at least 1. |
+| `--cpu` | off | Use the CPU reference. |
+| `--skip-preflight` | off | Override the Metal wired-memory preflight. The accumulator checks still apply. |
+| `--trace-peak-mem` | off | Print a peak-memory trace summary to stderr on success. |
+
+Successful runs print JSON with the format, output path, rank, target count,
+`w0_sha256`, execution mode, slot bytes, and peak tracked accumulator bytes.
+This format has its own Rust loader, `wsp::load_lowrank_edit_v1`. Existing
+`apply-edits` and `--wsp-patch` read the edit formats described in their own sections.
+See the [discovery contract](FP_CONTRACT_WSP.md#14-streaming-contrastive-discovery-wsp-discover).

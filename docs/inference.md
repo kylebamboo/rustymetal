@@ -466,6 +466,10 @@ uses the `tanh` GELU** (as llama.cpp does), so a GGUF conversion of an erf-GELU 
 its safetensors original. `rustymetal serve -m <bert or nomic-bert model>` starts the separate encoder server
 (`/v1/embeddings`, `/api/embed`, and cross-encoder `/v1/rerank`; [SERVE_REFERENCE.md](SERVE_REFERENCE.md#encoder-models)).
 
+Compatible BERT-family checkpoints can also use a vision projector to embed
+images or ordered video frame images. See [`rustymetal embed`](CLI_REFERENCE.md#rustymetal-embed)
+and [the server input formats](SERVE_REFERENCE.md#multimodal-embeddings).
+
 A BERT or RoBERTa / XLM-R checkpoint with a one-label classification head also reranks: `tok.encode_pair(query, document)`
 returns the token ids plus type ids for one joint sequence (`BertProcessing` `[cls] query [sep] document [sep]`, types 0
 then 1; `RobertaProcessing` and GGUF `roberta` / `xlm-roberta` `[cls] query [sep] [sep] document [sep]`, types all 0;

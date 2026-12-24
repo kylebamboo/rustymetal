@@ -92,6 +92,9 @@ every entry first) and `models` (required, non-empty).
 | `wsp_patch` | none | Path to a WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` overlay, applied in memory at model load for supported safetensors checkpoints. JSON replay uses the [default routed-expert guard](CLI_WSP.md#routed-expert-edits-and-replay). |
 | `lora` | none | Adapter paths, or `{"path", "scale"}` objects, loaded with ids `0, 1, ..` |
 
+A routed causal embedding request uses the selected model's vision projector and
+context limit. See [multimodal request formats and supported hosts](SERVE_REFERENCE.md#multimodal-embeddings).
+
 Not settable in the file: KV persistence (`--slot-save-path`, `--cache-disk*`, `--context-shift`,
 `--keep`), control vectors, n-gram / draft-length tuning, `--lora-init-without-apply` and
 `--low-mem`.
