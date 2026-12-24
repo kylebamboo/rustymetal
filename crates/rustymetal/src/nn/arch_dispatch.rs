@@ -457,7 +457,7 @@ impl LlamaModel {
     /// pre-spliced `inputs_embeds` (`[T, hidden]`) using 1D sequential RoPE `0..T` and zero KV cache.
     ///
     /// Bit-identical (`0-ULP`) to [`LlamaModel::hidden_states`] when `embeds` equals the model's
-    /// token embedding lookup. Enforces `1 <= T <= max_position_embeddings` (when set) before
+    /// token embedding lookup. Enforces `1 <= T <= max_position_embeddings` unconditionally before
     /// RoPE or attention allocation.
     pub fn hidden_from_embeds(&self, embeds: &Array) -> Result<Array> {
         let c = &self.config;
@@ -474,9 +474,13 @@ impl LlamaModel {
                 "hidden_from_embeds needs at least one token".into(),
             ));
         }
-        if let Some(max_pos) = self.max_position_embeddings
-            && t > max_pos
-        {
+        let max_pos = self.max_position_embeddings.ok_or_else(|| {
+            Error::InvalidArgument(
+                "multimodal causal embedding requires positive max_position_embeddings metadata"
+                    .into(),
+            )
+        })?;
+        if max_pos == 0 || t > max_pos {
             return Err(Error::InvalidArgument(format!(
                 "multimodal sequence length {t} exceeds max_position_embeddings {max_pos}"
             )));

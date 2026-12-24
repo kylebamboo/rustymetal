@@ -182,7 +182,7 @@ pub fn serve_encoder_with_limits_and_vision(
         next_req: AtomicU64::new(1),
         alias: cfg.alias.clone(),
         api_key: cfg.api_key.clone(),
-        max_seq: model.max_seq_len().min(cfg.ctx_size).max(1),
+        max_seq: model.max_seq_len().min(cfg.ctx_size),
         limits,
         heads: model.num_heads(),
         always_unfused: model.attention_always_unfused(),

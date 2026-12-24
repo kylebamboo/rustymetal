@@ -279,6 +279,23 @@ pub fn parse_embed_inputs_media_with_check<F>(
 where
     F: FnOnce(&[usize]) -> std::result::Result<(), HttpErr>,
 {
+    parse_embed_inputs_media_inner(val, tok, (max_seq, false), add_special, vision, audio, check_lens)
+}
+
+pub(super) fn parse_embed_inputs_causal(
+    val: Option<&Json>, tok: &Tokenizer, max_seq: usize, add_special: bool,
+    vision: Option<&VisionFront>, audio: Option<&AudioFront>, missing_model_max_pos: bool,
+) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr> {
+    parse_embed_inputs_media_inner(val, tok, (max_seq, missing_model_max_pos), add_special, vision, audio, |_| Ok(()))
+}
+
+fn parse_embed_inputs_media_inner<F>(
+    val: Option<&Json>, tok: &Tokenizer, (max_seq, missing_model_max_pos): (usize, bool), add_special: bool,
+    vision: Option<&VisionFront>, audio: Option<&AudioFront>, check_lens: F,
+) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr>
+where
+    F: FnOnce(&[usize]) -> std::result::Result<(), HttpErr>,
+{
     let Some(v) = val.filter(|x| !x.is_null()) else { return Err(bad("missing \"input\" field")); };
     let vocab = tok.vocab_size().max(1);
     let raw_items: Vec<RawItem> = match v {
@@ -330,6 +347,9 @@ where
     }
     if total_audio > MAX_AUDIO_CLIPS_PER_REQUEST {
         return Err(bad(format!("{total_audio} audio clips in one request (at most {MAX_AUDIO_CLIPS_PER_REQUEST})")));
+    }
+    if missing_model_max_pos && (standalone_images > 0 || total_video_frames > 0 || total_audio > 0) {
+        return Err(bad("multimodal causal embedding requires positive max_position_embeddings metadata"));
     }
     let mut planned = Vec::with_capacity(raw_items.len());
     for item in raw_items {

@@ -509,7 +509,7 @@ pub(crate) fn build_tiny_causal(dev: Device, max_pos: Option<usize>) -> LlamaMod
     m
 }
 
-fn build_tiny_eurobert(dev: Device, max_pos: usize) -> BertModel {
+pub(crate) fn build_tiny_eurobert(dev: Device, max_pos: usize) -> BertModel {
     let (v, d, h, hkv, hd, inter) = (32usize, 16usize, 2usize, 2usize, 8usize, 32usize);
     let mut map = HashMap::new();
     let arr = |vals: Vec<f32>, shape: &[usize]| Array::from_slice(&vals, shape, dev).unwrap();
@@ -607,7 +607,7 @@ fn encode_24bit_bmp(w: u32, h: u32) -> Vec<u8> {
     b
 }
 
-fn http_req(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+pub(crate) fn http_req(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
