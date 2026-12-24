@@ -288,11 +288,21 @@ impl WeightEditSession {
 /// `src_dir` (resolving 3-D fused `Whole` vs 2-D per-expert `Slice` MoE layouts and narrowing
 /// Gemma 4 `F32` `down_exps_scale` back to on-disk `BF16`/`F16` `router.per_expert_scale` from
 /// `src_dir` headers without calling `Weights::open_dir`).
+///
+/// Fails closed with [`Error::Unsupported`] if `session` contains any host-only
+/// [`TargetKey::PleTable`] overlay (which cannot be exported into safetensors).
 pub fn collect_patched_tensors(
     model: &LlamaModel,
     src_dir: &Path,
     session: &WeightEditSession,
 ) -> Result<Vec<PatchTensor>> {
+    for edit in session.applied_edits() {
+        if let TargetKey::PleTable(id) = edit.target {
+            return Err(Error::Unsupported(format!(
+                "collect_patched_tensors: host-only PleTable({id}) cannot be exported into safetensors"
+            )));
+        }
+    }
     let src_names = crate::finetune::export::read_patched_source_tensor_names(src_dir)?;
     let p = &model.decoder_prefix;
     let is_inkling2 = session.is_inkling2();
@@ -301,9 +311,6 @@ pub fn collect_patched_tensors(
 
     for edit in session.applied_edits() {
         let key = edit.target;
-        if matches!(key, TargetKey::PleTable(_)) {
-            continue;
-        }
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
         let lp = format!("{p}layers.{}", key.layer());
         let (name, source) = match key {
@@ -400,7 +407,11 @@ pub fn collect_patched_tensors(
                     (fallback, src)
                 }
             }
-            TargetKey::PleTable(_) => continue,
+            TargetKey::PleTable(id) => {
+                return Err(Error::Unsupported(format!(
+                    "collect_patched_tensors: host-only PleTable({id}) cannot be exported into safetensors"
+                )));
+            }
         };
         if seen_names.insert(name.clone()) {
             patches.push(PatchTensor { name, source });
