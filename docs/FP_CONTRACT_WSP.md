@@ -1297,7 +1297,7 @@ Exact logical slot boundary. [Dense executor](../crates/rustymetal/src/wsp/prelu
 
 `ShardCatalog` reads headers and tensor bytes through dedicated regular-file handles
 without mapping them. It checks each tensor end against shard length and rejects
-duplicate names. If Darwin `F_NOCACHE` is unavailable, the ring prints one warning,
+duplicate names. If Darwin `F_NOCACHE` is unavailable, the catalog prints one warning to stderr,
 `warning: wsp: F_NOCACHE unavailable for <path> (<reason>); continuing with OS page cache`,
 and uses ordinary positioned reads. `StreamRing` uses two unpooled slots with tensor
 starts aligned to 64 bytes. It checks the slot size against the buffer limit and runs
@@ -1327,14 +1327,14 @@ Metadata includes the header-only `w0_sha256`, the SHA-256 digests of the origin
 prompts file and `tokenizer.json`, and `model_arch`, `slot`, `num_layers`,
 `hidden_size`, `batch_size`, `seq_len`, `loop_swa_window`, and `hc_mult`.
 
-The header-only model spec takes `model_arch` from `model_type`, defaulting to
-`"llama"` when absent. Its window uses `loop_swa_window` or `sliding_window` from
-the selected config. Without either value it defaults to `128` for `glm_loop` or
-`glm_loop_text` and `0` otherwise. GLM execution also recognizes a GLM Loop
-`architectures[0]` entry. When that entry is the only architecture identifier and
-neither window key nor `model_type` is present, the cache records
-`model_arch = "llama"` and `loop_swa_window = 0` while the GLM executor resolves
-the loop window to `128`. [Header-only model spec](../crates/rustymetal/src/wsp/prelude.rs) ·
+The header-only model spec takes `model_arch` from the first non-empty `model_type`
+on `text_config` or the root config. When `model_type` is absent or empty on both, it
+resolves `architectures[0]` of `GlmLoopForConditionalGeneration` or
+`GlmLoopForCausalLM` to `"glm_loop"`, and defaults to `"llama"` otherwise. Its window
+uses `loop_swa_window` or `sliding_window` from the selected config. Without either
+value it defaults to `128` for GLM Loop configs (`model_type` of `glm_loop` or
+`glm_loop_text`, or a recognized GLM Loop `architectures[0]`) and `0` otherwise,
+matching GLM execution dispatch. [Header-only model spec](../crates/rustymetal/src/wsp/prelude.rs) ·
 [GLM executor](../crates/rustymetal/src/wsp/prelude_glm5.rs)
 
 The writer publishes through the atomic file helper. `load_prelude` checks metadata

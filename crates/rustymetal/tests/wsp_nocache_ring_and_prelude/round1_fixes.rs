@@ -76,7 +76,7 @@ fn stream_ring_submit_rejects_bad_shard_idx_and_oob_without_poisoning() {
 }
 
 /// Customizable 2-shard 3-layer `glm_loop` MXFP8 HF checkpoint for Fixes #1/#2/#4.
-struct GlmFixtureOpts {
+pub(super) struct GlmFixtureOpts {
     index_topk: usize,
     hc_mult: usize,
     loop_start: usize,
@@ -112,7 +112,7 @@ impl Default for GlmFixtureOpts {
     }
 }
 
-fn write_custom_glm_loop_dir(dir: &Path, o: &GlmFixtureOpts) {
+pub(super) fn write_custom_glm_loop_dir(dir: &Path, o: &GlmFixtureOpts) {
     let (vocab, h, inter, moe_inter, n_layers, heads) = (16usize, 32, 32, 32, 3, 2);
     let (q_lora, kv_lora, d_nope, d_r, d_v) = (16usize, 16, 8, 8, 8);
     let (idx_hd, idx_rope, n_exp, top_k) = (16usize, 8, 2, 1);

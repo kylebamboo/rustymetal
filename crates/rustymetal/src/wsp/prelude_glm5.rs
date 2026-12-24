@@ -17,22 +17,7 @@ use crate::rope::Scaling;
 use crate::{Array, BinaryOp, Device, Dtype, Error, MatmulImpl, Result};
 use std::sync::Arc;
 
-pub(super) fn is_glm_loop_config(root: &Json) -> bool {
-    let mt = |j: &Json| {
-        matches!(
-            j.get("model_type").and_then(Json::as_str),
-            Some("glm_loop" | "glm_loop_text")
-        )
-    };
-    let arch = root
-        .get("architectures")
-        .and_then(Json::as_array)
-        .and_then(|a| a.first())
-        .and_then(Json::as_str);
-    mt(root)
-        || root.get("text_config").is_some_and(mt)
-        || matches!(arch, Some("GlmLoopForConditionalGeneration" | "GlmLoopForCausalLM"))
-}
+pub(super) use super::prelude::is_glm_loop_config;
 
 pub(super) struct GlmLoopPreludeCfg {
     pub(super) hidden: usize,
