@@ -285,6 +285,11 @@ pub(crate) enum Prim {
     /// Tier T1 fused MLA latent KV preparation (`kv_a_norm + RoPE(k_pe) + concat`, `ExecMode::Fast`, GPU-only):
     /// inputs `[kv_raw [B, T, d_c + d_r], w_norm [d_c], cos [T, d_r/2], sin [T, d_r/2]]`, output `[B, 1, T, d_c + d_r]`.
     FastMlaKvPrep { d_c: u32, d_r: u32, eps_bits: u32, traditional: bool },
+    /// Tier T1 zero-SRAM fused per-head QK-RMSNorm (+ optional unit V-RMSNorm) + RoPE +
+    /// `[B, T, H, D] -> [B, H, T, D]` layout transpose (`ExecMode::Fast`, GPU-only,
+    /// `msl/fast/qkv_norm_rope_t1.metal`): inputs `[yq, yk, yv, q_norm_w, k_norm_w, cos, sin]`,
+    /// packed output `[B, hq + hk + hv, T, D]` sliced zero-copy along axis 1.
+    FastQkvRmsNormRope { d: u16, half_r: u16, flags: u8, q_eps_bits: u32, k_eps_bits: u32, v_eps_bits: u32 },
     /// Tier T1 fused mHC pre-sublayer `n`-stream aggregation (`ExecMode::Fast`).
     FastMhcPreMix,
     /// Tier T1 fused 20-iter Sinkhorn-Knopp + post-sublayer mHC stream update (`ExecMode::Fast`).

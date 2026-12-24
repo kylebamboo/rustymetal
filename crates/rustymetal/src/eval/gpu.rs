@@ -625,6 +625,17 @@ pub(super) fn encode_gpu(
                 out,
             )?;
         }
+        Prim::FastQkvRmsNormRope { d, half_r, flags, q_eps_bits, k_eps_bits, v_eps_bits } => {
+            dispatches = super::fast_qkv_rope::encode_qkv_rms_norm_rope_gpu(
+                ctx,
+                enc,
+                (d, half_r, flags, q_eps_bits, k_eps_bits, v_eps_bits),
+                node,
+                inputs,
+                ins,
+                out,
+            )?;
+        }
         Prim::FastMhcPreMix => {
             dispatches = crate::glm5::mhc_t1::encode_mhc_pre_gpu((ctx, enc), node, inputs, ins, out)?;
         }

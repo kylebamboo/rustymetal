@@ -155,6 +155,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::MlaAttention { .. } => "mla_attn".into(),
         Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),
         Prim::FastMlaKvPrep { .. } => "t1_mla_kv_prep".into(),
+        Prim::FastQkvRmsNormRope { .. } => "t1_qkv_rms_norm_rope".into(),
         Prim::FastMhcPreMix => "t1_mhc_pre".into(),
         Prim::FastMhcSinkhornPost { .. } => "t1_mhc_sinkhorn_post".into(),
         Prim::FastKda => "t1_kda".into(),
