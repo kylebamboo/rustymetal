@@ -7,6 +7,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Rust `EncoderEditSession` supports Exact probes, float projection edits, raw-bit rollback, and single-file GGUF export for EmbeddingGemma and T5. BERT-family encoders are refused. [Encoder WSP](docs/CLI_WSP.md#embeddinggemma-and-t5-encoder-edits-in-rust)
 - `generate` accepts `-m PATH` and `--model PATH` as alternatives to the positional model. [Generate CLI](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
 - Gemma 4 E2B/E4B Exact text probes cover PLE and shared KV. WSP supports PLE row overlays and eligible non-directional edits. [Gemma 4 WSP contract](docs/FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators)
 - `wsp build-cov` builds per-physical-layer MoE covariance for Inkling 2 and Inkling 2 Loop with float expert down weights. [WSP CLI](docs/CLI_WSP.md#build-a-covariance-cache)

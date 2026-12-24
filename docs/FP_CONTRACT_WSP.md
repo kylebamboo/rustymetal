@@ -6,9 +6,12 @@ This document pins the floating-point semantics for `rustymetal::steer` WSP prob
 (`80a7659db3e6`), and transactional `WeightEditSession`, `EditOp` rounding, and T0 `f64`
 differential locators in `rustymetal::wsp::{session, ops, locate, mutate}`.
 
+For `EncoderEditSession` on EmbeddingGemma and T5, see the
+[encoder WSP contract](FP_CONTRACT_ENCODERS.md#8-encoder-weight-space-patching-wspencodereditsession).
+
 ## 1. Execution Tier Invariant (Probes)
 
-All WSP probes are read-only captures of tensors the contracted forward already computes, built
+The causal-model WSP probes are read-only captures of tensors the contracted forward already computes, built
 strictly from existing Tier-2 (`ExecMode::Exact`) `Array` primitives (`try_matmul`, `try_binary`,
 `try_softmax(-1)`, `try_take_rows`, `try_slice`, `try_reshape`, `try_transpose`). Zero new Metal
 shaders, zero new `Prim` variants, and zero external crates are introduced.

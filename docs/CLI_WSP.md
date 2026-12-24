@@ -45,6 +45,21 @@ float targets. Safetensors checkpoint export refuses an applied host-only PLE ov
 CoW GGUF export refuses it.
 See the [Gemma 4 WSP contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
 
+### EmbeddingGemma and T5 encoder edits in Rust
+
+Use `rustymetal::wsp::EncoderEditSession` for in-place edits to eligible float
+attention output and FFN down projections. The encoder session is available
+through the Rust API. For mapped weights, call
+`detach_mapped_float_encoder_targets` before creating the session. Use
+`probe_encoder_layer_exact` to capture the projection inputs and residuals,
+and open a snapshot before applying edits you may need to roll back.
+
+EmbeddingGemma supports column scaling, head scaling, and low-rank updates.
+T5 also supports column projection and rank-one updates. The encoder session
+refuses BERT-family models. For a supported single-file GGUF, call
+`save_patched_encoder_gguf_cow` with the source checkpoint and a separate output
+path. See the [encoder WSP contract](FP_CONTRACT_ENCODERS.md#8-encoder-weight-space-patching-wspencodereditsession).
+
 ## 1. CLI `rustymetal wsp auto-deloop`
 
 ```bash

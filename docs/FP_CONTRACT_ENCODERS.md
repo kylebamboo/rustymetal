@@ -75,11 +75,72 @@ error naming the index.
 
 ## 8. Encoder Weight-Space Patching (`wsp::EncoderEditSession`)
 
-- **Fail-closed `BERT` refusal:** `EncoderEditSession::new`, `check_encoder_wsp_supported`, `detach_mapped_float_encoder_targets`, `probe_encoder_layer_exact`, and `save_patched_encoder_gguf_cow` refuse every `EncoderModel::Bert` variant upfront before any mutation (`"wsp-encoder: post-LayerNorm encoder ({arch}) is refused (residual stream is not linear)"`), because post-LayerNorm and biased BERT residual streams are not linear.
-- **Detach, exclusivity, fingerprint, and GGUF provenance:** In-place mutation refuses file-mapped or pending weight storage (`"WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_encoder_targets before EncoderEditSession::new)"`) and enforces `ref_count() == 1` plus `Arc::strong_count == internal_refs + 1` across every array held by the model. `EncoderFingerprint` pins all editable float target `NodeId`s and Gemma post-norm `NodeId`s and is verified on `apply`, `rollback`, and GGUF export. `save_patched_encoder_gguf_cow` opens `base_gguf` once into a single file descriptor, validates `split.count <= 1`, header-only SHA-256 provenance (metadata + sorted tensor table + `data_start`), each touched target's original on-disk `GgmlType`, and in-place `dev`/`ino` against that open descriptor, and stages both APFS CoW clones and `8 MiB` fallback copies strictly from that same descriptor before publishing.
-- **`GemmaEncoderModel` (`o_proj`, `down_proj`):** Because the 4-norm sandwich `RMSNorm` post-norm has an input-dependent denominator derivative, residual-direction `ProjectColumns` and `AddRank1` fail closed upfront before any weight write (`use ScaleColumns, ScaleAttentionHead, or AddLowRank`). Positive non-unit `ScaleColumns` / `ScaleAttentionHead` across all columns is refused conservatively because post-norm `RMSNorm` is approximately scale-invariant away from the `eps` floor.
-- **`T5EncoderModel` (`o`, `wo`):** Pre-norm linear residual stream has exact identity local residual addition and supports `ProjectColumns` (reusing the shared relative survival floor and `NORM_PRESERVE_MAX_RATIO` cap when `norm_preserving = true`), `ScaleColumns`, `ScaleAttentionHead`, `AddRank1`, and `AddLowRank` across both `T5Ffn::Relu` and `T5Ffn::GeGlu`. Weights promoted from on-disk `F16` to `F32` in memory (`t5.rs:300-315`) record their source dtype and GGUF `GgmlType`, and are narrowed back via IEEE-754 RNE `reference::fp::f32_to_f16` on `save_patched_encoder_gguf_cow` (e.g., `65519` rounds to max finite `0x7bff`; `65520` overflows to `+inf` and fails closed before staging).
-- **Precision & LIFO rollback:** Arithmetic edits use reference DAZ/FTZ `f32` ops followed by a single `Dtype::store` conversion (`f64` sum + single `Dtype::store` for `AddLowRank`, `1 <= r <= 32`). `probe_encoder_layer_exact` runs strictly under `ExecMode::Exact` (`0-ULP` GPU == CPU). `snapshot()` / `commit()` / `rollback()` unwind raw bit words (`RawColumnBits` / `RawSliceBits`) in strict LIFO order (`0-ULP`).
+`check_encoder_wsp_supported` refuses every `EncoderModel::Bert` variant and requires
+at least one dense `F32`, `F16`, or `BF16` attention output or FFN down target. Session
+creation, detachment, Exact probes, and export all use this gate. Individual edits
+require a two-dimensional dense float target with an absent or all-zero bias.
+
+| Encoder | `ColumnTarget::AttnOut` | `ColumnTarget::DenseMlp` | Accepted edits |
+| --- | --- | --- | --- |
+| EmbeddingGemma | `o_proj` | `down_proj` | `ScaleColumns`, `ScaleAttentionHead`, `AddLowRank` |
+| T5, ReLU or GeGLU | `o` | `wo` | `ProjectColumns`, `ScaleColumns`, `ScaleAttentionHead`, `AddRank1`, `AddLowRank` |
+
+- Gemma applies RMSNorm to each projected branch before residual addition.
+  Its input-dependent Jacobian rules out the identity pullback used by T5.
+  Gemma refuses `ProjectColumns` and `AddRank1` before any weight write. Both
+  scale operations refuse a positive non-unit scale when the selected columns
+  cover the entire matrix. `ScaleAttentionHead` selects the contiguous input
+  columns `[head * head_dim, (head + 1) * head_dim)` of the attention output weight.
+- T5 adds each projected branch directly to the residual. `ProjectColumns`
+  checks that the supplied direction has the hidden width, normalizes it in
+  `f64`, and casts it to `f32` before applying the shared column projection.
+  With `norm_preserving = true`, the projected column is rescaled only if both
+  norms are finite, the new norm is positive, and
+  `new_norm >= collinearity_floor * old_norm`. The default floor is `0.15`
+  (valid range `(0, 1]`), and the applied ratio is capped at `2.0`. When the
+  rescale condition fails, the edit stores the unrescaled projected column.
+- Apply and rollback check ownership of each weight they write. The target
+  must be row-major, materialized, and unmapped, with `ref_count() == 1`.
+  The target storage's `Arc::strong_count` must equal `internal_refs + 1`.
+  The count includes each distinct ready model node that shares that storage,
+  reached by walking the model arrays and their pending inputs.
+  `detach_mapped_float_encoder_targets` copies and evaluates mapped, pending,
+  or non-row-major float targets. Call it before creating the session.
+  Apply, rollback, and export verify the session fingerprint, which records the
+  architecture, layer count, hidden width, dense target `NodeId`s, and Gemma
+  post-norm `NodeId`s.
+- Column projection, scaling, and rank-one updates use reference DAZ/FTZ
+  `f32` arithmetic and one `Dtype::store` per changed element. `AddLowRank`
+  accepts ranks `1..=32`. It sums factor products in rank order in `f64`,
+  adds the widened old weight in `f64`, casts the result to `f32`, then calls
+  `Dtype::store` once. It refuses non-finite results at the sum, cast, or
+  stored-value reload. `snapshot()` opens a frame, `commit()` keeps the edits and
+  merges undo data into any parent frame, and a successful `rollback()`
+  restores the latest frame's raw column or slice bits.
+- `probe_encoder_layer_exact` evaluates layers through the selected layer in
+  Exact mode (T2, `0`-ULP GPU == CPU). It returns the inputs to the attention
+  output and FFN down projections, plus the residuals after each branch's
+  addition. An empty token sequence or an out-of-range layer is refused.
+
+### Single-file GGUF export
+
+- `save_patched_encoder_gguf_cow` accepts GGUF-loaded EmbeddingGemma
+  (`gemma-embedding`) and T5 (`t5encoder` or `t5`). `split.count` may be
+  absent or `1`. `split.no` may be absent or `0`. Present values must parse
+  as nonnegative integers fitting `usize`. If both fields are present, the
+  exporter checks `split.no < split.count` directly before staging.
+- The exporter matches the load-time header-only SHA-256 digest over metadata,
+  the sorted tensor table, and `data_start`. It checks each touched tensor's
+  original GGUF type, shape, and byte span. Preflight refuses an output symlink
+  or an output alias of the source. The device and inode check, header parse,
+  APFS CoW clone, and `8 MiB` streaming-copy fallback use the same open
+  source descriptor. The exporter patches the touched tensor spans in the
+  staged file and publishes it by rename.
+- T5 records the source dtype and GGUF type of each editable projection.
+  When an on-disk `F16` target is held as `F32`, export narrows with
+  `reference::fp::f32_to_f16` (round-to-nearest, ties-to-even) and refuses
+  non-finite input or output before staging. For example, `65519` rounds to
+  max finite `0x7bff`, while `65520` rounds to infinity and is refused.
 
 ## 9. Evidence
 
