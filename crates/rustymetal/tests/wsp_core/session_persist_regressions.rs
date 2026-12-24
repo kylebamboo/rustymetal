@@ -11,14 +11,17 @@
 #[allow(unused_imports)]
 pub(crate) use crate::tmp_path;
 
+use crate::mla_and_kda_fixtures::build_glm5next_gguf;
+use rustymetal::gguf::Gguf;
 use rustymetal::nn::{FeedForward, Linear, LlamaModel};
 use rustymetal::serve::{PersistConfig, ServeConfig, serve_with_listener};
 use rustymetal::tokenizer::Tokenizer;
+use rustymetal::wsp::report::ParsedReplayOp;
 use rustymetal::wsp::{
-    ColumnTarget, DEFAULT_COLLINEARITY_FLOOR, EditOp, WeightEditSession, apply_wsp_patch_file,
-    canonical_ops_digest, canonical_patch_digest,
+    ColumnTarget, DEFAULT_COLLINEARITY_FLOOR, EditOp, ParsedSessionState, TensorTarget,
+    WeightEditSession, apply_wsp_patch_file, canonical_ops_digest, canonical_patch_digest,
 };
-use rustymetal::{Array, Device, Dtype, safetensors};
+use rustymetal::{Array, Device, Dtype, Error, safetensors};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -48,10 +51,10 @@ fn write_tiny_tokenizer(dir: &Path, vocab: usize) {
     std::fs::write(dir.join("tokenizer.json"), tok_json).unwrap();
 }
 
-fn write_dense_bf16(dir: &Path, seed: u64) {
-    let (v, d, h, hkv, hd, f) = (16usize, 16usize, 2usize, 1usize, 8usize, 24usize);
+fn write_dense_bf16(dir: &Path, seed: u64, d: usize, layers: usize) {
+    let (v, h, hkv, hd, f) = (16usize, 2usize, 1usize, 8usize, 24usize);
     let cfg = format!(
-        r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":2,"num_attention_heads":{h},
+        r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":{h},
         "num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{v},
         "rms_norm_eps":1e-06,"rope_theta":1000000.0,"tie_word_embeddings":true}}"#
     );
@@ -72,7 +75,7 @@ fn write_dense_bf16(dir: &Path, seed: u64) {
         arrs.push((name, Array::from_slice(&vals, shape, Device::Cpu).unwrap().astype(Dtype::BF16)));
     };
     add("model.embed_tokens.weight".into(), &[v, d], 0.35, 0.0);
-    for l in 0..2usize {
+    for l in 0..layers {
         let lp = format!("model.layers.{l}");
         add(format!("{lp}.self_attn.q_proj.weight"), &[h * hd, d], 0.25, 0.0);
         add(format!("{lp}.self_attn.k_proj.weight"), &[hkv * hd, d], 0.25, 0.0);
@@ -108,6 +111,107 @@ fn down_col0_f32(m: &LlamaModel, layer: usize) -> Vec<f32> {
     (0..rows).map(|r| Dtype::BF16.load(bits[r * cols])).collect()
 }
 
+fn glm5_down(model: &mut LlamaModel) -> &mut Array {
+    let FeedForward::Dense(mlp) = &mut model.glm5.as_mut().unwrap().layers[0].mlp else {
+        panic!("expected a dense GLM-5 fixture layer");
+    };
+    let Linear::Dense { w, .. } = &mut mlp.down else {
+        panic!("expected a float GLM-5 down projection");
+    };
+    w
+}
+
+#[test]
+fn glm5_mhc_session_restore_refuses_each_basis_before_detach_and_replays_empty_basis() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TmpPath::dir("wsp-glm5-restore", "work");
+    let gguf_path = work.join("glm5.gguf");
+    std::fs::write(&gguf_path, build_glm5next_gguf(0x6153, "kda_out.weight")).unwrap();
+    let gguf = Gguf::open(&gguf_path, Device::Cpu).unwrap();
+    let g5 = gguf.load_model().unwrap();
+    assert!(g5.glm5.as_ref().unwrap().config.hc_mult > 1);
+
+    // Give the synthetic GLM-5 model a matching W0 through a safetensors fixture.
+    let model_dir = work.join("identity");
+    let (width, layers) = (g5.config.hidden_size, g5.config.num_layers);
+    write_dense_bf16(&model_dir, 0x6153, width, layers);
+    let mut model = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    model.config = g5.config;
+    model.embed = g5.embed;
+    model.norm = g5.norm;
+    model.lm_head = g5.lm_head;
+    model.layers.clear();
+    model.glm5 = g5.glm5;
+
+    let target = glm5_down(&mut model);
+    *target = gguf.array("blk.0.ffn_down.weight").unwrap();
+    assert!(target.is_mapped_weight());
+    let original_bits = target.to_bits().unwrap();
+    let cols = target.shape()[1];
+    let initial_epoch = model.wsp_edit_epoch();
+    let initial_digest = model.wsp_patch_digest();
+    assert!(!model.wsp_mutated());
+
+    let op = EditOp::ScaleColumns {
+        layer: 0,
+        target: ColumnTarget::DenseMlp,
+        cols: vec![0],
+        scale: 0.5,
+    };
+    let state = ParsedSessionState {
+        w0_identity: model.w0_identity().unwrap().clone(),
+        ple_identity: None,
+        collinearity_floor: DEFAULT_COLLINEARITY_FLOOR,
+        protected_ffn_basis: Default::default(),
+        committed_basis: Default::default(),
+        committed_keys: Default::default(),
+        ops: vec![ParsedReplayOp {
+            op: op.clone(),
+            safetensors_tensor_name: Some("model.layers.0.mlp.down_proj.weight".into()),
+            target_label: "layer.0.dense_mlp.down_proj".into(),
+        }],
+    };
+    let mut unit = vec![0.0; width];
+    unit[0] = 1.0;
+    let mut protected = state.clone();
+    protected.protected_ffn_basis.insert(0, vec![unit.clone()]);
+    let mut committed = state.clone();
+    committed.committed_basis.insert((0, TensorTarget::AttnOut), vec![unit]);
+
+    for (field, with_basis) in [("protected_ffn_basis", protected), ("committed_basis", committed)] {
+        let error = WeightEditSession::load_parsed_state(&mut model, with_basis).err().expect(field);
+        let Error::Unsupported(message) = error else {
+            panic!("{field}: {error}");
+        };
+        assert_eq!(
+            message,
+            "wsp: residual-direction edits, locators, AddRank1, and MGS are not supported on GLM-5 mHC multi-stream layers (token-dependent H_post pullback)",
+            "{field}",
+        );
+        let target = glm5_down(&mut model);
+        assert!(target.is_mapped_weight(), "{field} detached the edit target");
+        assert_eq!(target.to_bits().unwrap(), original_bits, "{field} changed weight bits");
+        assert_eq!(model.wsp_edit_epoch(), initial_epoch, "{field} changed the edit epoch");
+        assert_eq!(model.wsp_patch_digest(), initial_digest, "{field} changed the digest");
+        assert!(!model.wsp_mutated(), "{field} marked the model mutated");
+    }
+
+    let restored = WeightEditSession::load_parsed_state(&mut model, state).unwrap();
+    assert_eq!(restored.applied_edits().len(), 1);
+    assert_eq!(restored.open_snapshots(), 0);
+    assert!(restored.protected_ffn_basis(0).is_empty());
+    let mut expected_bits = original_bits;
+    for bits in expected_bits.iter_mut().step_by(cols) {
+        *bits = (f32::from_bits(*bits) * 0.5).to_bits();
+    }
+    let target = glm5_down(&mut model);
+    assert!(!target.is_mapped_weight());
+    assert_eq!(target.to_bits().unwrap(), expected_bits);
+    assert!(model.wsp_mutated());
+    assert_eq!(model.wsp_edit_epoch(), initial_epoch + 1);
+    assert_eq!(model.wsp_patch_digest(), Some(canonical_ops_digest(&[op])));
+}
+
 fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     let req = format!(
@@ -126,7 +230,7 @@ fn session_overlay_preserves_non_default_collinearity_floor_0ulp_and_kv_fingerpr
     let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-floor-overlay", "work");
     let model_dir = work.join("dense");
-    write_dense_bf16(&model_dir, 0x5555_4444_3333_2222);
+    write_dense_bf16(&model_dir, 0x5555_4444_3333_2222, 16, 2);
 
     // Construct a unit direction `d` with cosine ~0.71 against column 0 so `alpha = 1.0`,
     // `norm_preserving = true` gives `n_new / n_old ≈ 0.70`, which triggers norm restoration
@@ -276,7 +380,7 @@ fn wsp_edit_refuses_session_state_edits_json_alias_and_preserves_state_on_export
     let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-edit-alias-export", "work");
     let model_dir = work.join("dense");
-    write_dense_bf16(&model_dir, 0x1111_2222_3333_4444);
+    write_dense_bf16(&model_dir, 0x1111_2222_3333_4444, 16, 2);
 
     let spans_path = work.join("spans.jsonl");
     std::fs::write(
@@ -429,7 +533,7 @@ fn wsp_edit_refuses_wsp_patch_with_save_checkpoint_and_rollback_restores_initial
     let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-patch-export-rb", "work");
     let model_dir = work.join("dense");
-    write_dense_bf16(&model_dir, 0x7777_6666_5555_4444);
+    write_dense_bf16(&model_dir, 0x7777_6666_5555_4444, 16, 2);
 
     let mut m0 = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
     rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m0).unwrap();
