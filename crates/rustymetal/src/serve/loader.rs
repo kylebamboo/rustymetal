@@ -532,6 +532,25 @@ pub(crate) fn build_loaded_bundle(
     let computed_bytes = weight_bytes.saturating_add(kv_total);
     let memory_bytes = cfg.estimated_bytes_override.unwrap_or(computed_bytes);
 
+    let pruned_draft_head = if cfg.serve.pruned_draft_head.is_enabled()
+        && !cfg.serve.embeddings_only
+        && draft.is_none()
+        && cfg.serve.mtp_draft_k != Some(0)
+    {
+        let (head, warn) = crate::mtp::PrunedDraftHead::load_for_model(
+            cfg.serve.pruned_draft_head,
+            cfg.serve.pruned_draft_head_table.as_deref(),
+            cfg.path.as_deref(),
+            &model,
+            &tok,
+        )?;
+        if let Some(w) = warn {
+            eprintln!("{w}");
+        }
+        head.map(Arc::new)
+    } else {
+        None
+    };
     Ok(LoadedBundle {
         model,
         draft,
@@ -540,6 +559,7 @@ pub(crate) fn build_loaded_bundle(
         kv_config: resolved_kv,
         memory_bytes,
         norm_fixes: Vec::new(),
+        pruned_draft_head,
     })
 }
 

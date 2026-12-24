@@ -76,7 +76,8 @@ fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &m
 fn run_decode_chunk(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     mtp_head: Option<MtpHeadRef<'_>>, allow_prefix_reuse: bool, allow_spec_lookup: bool,
-    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32, spec: &SpecCtx<'_>,
+    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32,
+    pruned_draft_head: Option<&crate::mtp::PrunedDraftHead>, spec: &SpecCtx<'_>,
     radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
     chunk: &[ReadySlot], piggyback: Option<super::batch_prefill::PiggybackPrefill>,
     prof: &mut super::batch_profile::BatchStepClock,
@@ -197,6 +198,7 @@ fn run_decode_chunk(
             stop_ids,
             vocab_trie,
             mtp_draft_p_min,
+            pruned_draft_head,
         )?;
         for (&ppos, draft) in mtp_plan_pos.iter().zip(drafts) {
             plans[ppos].mtp_anchor_committed = true;
@@ -484,7 +486,8 @@ pub(super) fn step_ready_decode_batch(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     kv_cfg: KvCacheConfig, chunk_policy: super::profile::CoopChunkPolicy, pending_queue: usize,
     allow_prefix_reuse: bool, allow_spec_lookup: bool, allow_piggyback: bool,
-    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32, spec: &SpecCtx<'_>,
+    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32,
+    pruned_draft_head: Option<&crate::mtp::PrunedDraftHead>, spec: &SpecCtx<'_>,
     radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
 ) -> (Vec<usize>, bool) {
     // 1. Cancellation pass across all active slots (unified SSE cancel cleanup).
@@ -613,7 +616,7 @@ pub(super) fn step_ready_decode_batch(
         // piggyback ticks so `active_decode_rows` stays exact for Pillar 3 tile-slack sizing.
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, mtp_head, allow_prefix_reuse, false,
-            ring_cfg, 0, mtp_draft_p_min, spec, radix, sched, clock, slots, first, Some(pb), &mut prof,
+            ring_cfg, 0, mtp_draft_p_min, pruned_draft_head, spec, radix, sched, clock, slots, first, Some(pb), &mut prof,
         ) {
             for idx in first.iter().map(|i| i.idx).chain(std::iter::once(pb_idx)) {
                 let slot = &mut slots[idx];
@@ -632,7 +635,7 @@ pub(super) fn step_ready_decode_batch(
         prof.mark_sample();
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, mtp_head, allow_prefix_reuse, allow_spec_lookup,
-            ring_cfg, chunk_mtp_k, mtp_draft_p_min, spec, radix, sched, clock, slots, chunk, None, &mut prof,
+            ring_cfg, chunk_mtp_k, mtp_draft_p_min, pruned_draft_head, spec, radix, sched, clock, slots, chunk, None, &mut prof,
         ) {
             for item in chunk {
                 let slot = &mut slots[item.idx];

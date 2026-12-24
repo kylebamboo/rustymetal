@@ -6,7 +6,7 @@
 
 use super::super::radix::EngineSlot;
 use crate::grammar::{GrammarDraftProbe, GrammarSession, VocabByteTrie};
-use crate::mtp::MtpHeadRef;
+use crate::mtp::{MtpHeadRef, PrunedDraftHead};
 use crate::nn::LlamaModel;
 use crate::qwen4::{Qwen4MtpHead, Qwen4MtpState};
 use crate::{Array, Error, Result};
@@ -78,6 +78,7 @@ pub(super) fn propose_drafts(
     stop_ids: &[u32],
     vocab_trie: Option<&VocabByteTrie>,
     p_min: f32,
+    pruned_head: Option<&PrunedDraftHead>,
 ) -> Result<Vec<Vec<u32>>> {
     let n = indices.len();
     if n != prev_hcs.len() || n != anchors.len() || n != ks.len() {
@@ -98,10 +99,15 @@ pub(super) fn propose_drafts(
             .mtp_state
             .as_mut()
             .ok_or_else(|| Error::Internal("batch mtp slot missing mtp_state".into()))?;
+        let allow_pruned = slot
+            .active
+            .as_ref()
+            .is_some_and(|a| !PrunedDraftHead::should_bypass_temperature(a.job.params.temperature));
+        let step_pruned = pruned_head.filter(|_| allow_pruned);
         let mut g_probe = slot.active.as_mut().and_then(|a| a.grammar_session.as_mut()).map(GrammarSession::draft_probe);
         let g_draft = g_probe.as_mut().zip(vocab_trie);
-        drafts.push(head.propose_draft_with_grammar(
-            model, &prev_hcs[i], anchors[i], ms, stop_ids, ks[i], g_draft, p_min,
+        drafts.push(head.propose_draft_with_sampling_and_head(
+            model, &prev_hcs[i], anchors[i], ms, stop_ids, ks[i], g_draft, None, p_min, step_pruned,
         )?);
     }
     Ok(drafts)

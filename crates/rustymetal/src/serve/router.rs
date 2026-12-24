@@ -161,6 +161,7 @@ pub(super) struct LoadedBundle {
     pub(super) kv_config: crate::kvcache::KvCacheConfig,
     pub(super) memory_bytes: u64,
     pub(super) norm_fixes: Vec<(usize, crate::Array)>,
+    pub(super) pruned_draft_head: Option<Arc<crate::mtp::PrunedDraftHead>>,
 }
 
 /// Optional test-only fault hook invoked before stepping `alias` on the coordinator thread.

@@ -2,6 +2,7 @@
 //! `K(B)` cap, the per-slot EMA-acceptance policy, and the per-chunk minimum over its slots.
 
 use super::ReadySlot;
+use crate::mtp::{DEFAULT_MTP_DEPTH_FLOOR, DEFAULT_MTP_MIN_ACCEPT, MtpRequestStats};
 use crate::serve::radix::EngineSlot;
 
 
@@ -60,7 +61,32 @@ fn slot_batch_mtp_k(
     }
 }
 
-pub(super) fn effective_chunk_mtp_k(slots: &[EngineSlot], chunk: &[ReadySlot], configured_k: usize) -> usize {
+/// Combine the batch-slot rolling acceptance tier with the per-depth EWMA + ctx/concurrency cap.
+pub(crate) fn slot_batch_mtp_k_ewma(
+    has_grammar: bool,
+    stats: &mut MtpRequestStats,
+    configured_k: usize,
+    ctx_len: usize,
+    active_slots: usize,
+) -> usize {
+    let legacy = slot_batch_mtp_k(
+        has_grammar,
+        stats.draft_steps,
+        stats.rolling_accept_rate(),
+        stats.undrafted_tokens,
+        configured_k,
+    );
+    let ewma = stats.effective_depth_ewma(
+        configured_k,
+        DEFAULT_MTP_MIN_ACCEPT,
+        DEFAULT_MTP_DEPTH_FLOOR,
+        ctx_len,
+        active_slots,
+    );
+    legacy.min(ewma)
+}
+
+pub(super) fn effective_chunk_mtp_k(slots: &mut [EngineSlot], chunk: &[ReadySlot], configured_k: usize) -> usize {
     if configured_k == 0 {
         return 0;
     }
@@ -68,21 +94,18 @@ pub(super) fn effective_chunk_mtp_k(slots: &[EngineSlot], chunk: &[ReadySlot], c
     if base > 0 {
         return base;
     }
-    chunk
-        .iter()
-        .map(|item| {
-            slots[item.idx].active.as_ref().map_or(0, |act| {
-                slot_batch_mtp_k(
-                    act.grammar_engaged(),
-                    act.mtp_stats.draft_steps,
-                    act.mtp_stats.rolling_accept_rate(),
-                    act.mtp_stats.undrafted_tokens,
-                    configured_k,
-                )
-            })
-        })
-        .min()
-        .unwrap_or(0)
+    let active_slots = chunk.len();
+    let mut min_k = usize::MAX;
+    for item in chunk {
+        let slot = &mut slots[item.idx];
+        let ctx_len = slot.cached_tokens.len();
+        let k = slot.active.as_mut().map_or(0, |act| {
+            let has_grammar = act.grammar_engaged();
+            slot_batch_mtp_k_ewma(has_grammar, &mut act.mtp_stats, configured_k, ctx_len, active_slots)
+        });
+        min_k = min_k.min(k);
+    }
+    if min_k == usize::MAX { 0 } else { min_k }
 }
 
 #[cfg(test)]

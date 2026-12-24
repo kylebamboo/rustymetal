@@ -9,7 +9,10 @@
 //! block 0 is used (chained) until the deep blocks are rebuilt from verified hidden states
 //! ([`CascadeMeta::rewind_for_rebuild`]) or the state is cleared.
 
-use super::{DraftSampling, PickedDraft, below_mtp_p_min, note_forced_token, pick_draft_token_with_arrays};
+use super::{
+    DraftLogitsMode, DraftSampling, PickedDraft, PrunedDraftHead, below_mtp_p_min,
+    note_forced_token, pick_draft_token_prepared, prepare_draft_step,
+};
 use crate::grammar::{GrammarDraftProbe, VocabByteTrie};
 use crate::random::SamplerState;
 use crate::{Array, Error, Result};
@@ -115,18 +118,20 @@ pub(crate) trait CascadeKv {
 }
 
 /// Run block `m` on `h: [1, T, (H_c,) D]` and `T` next tokens at the block's current length,
-/// appending `T` rows; returns the block's normed output `[1, T, D]` and, when asked, logits `[T, V]`.
-pub(crate) type RunBlock<'r, S> = dyn FnMut(&mut S, usize, &Array, &[u32], bool) -> Result<(Array, Option<Array>)> + 'r;
+/// appending `T` rows; returns the block's normed output `[1, T, D]` and, when asked, logits `[T, V]`
+/// (or `[T, K_sub]` under [`DraftLogitsMode::Pruned`]).
+pub(crate) type RunBlock<'r, S> =
+    dyn FnMut(&mut S, usize, &Array, &[u32], DraftLogitsMode<'_>) -> Result<(Array, Option<Array>)> + 'r;
 
 /// Append verified positions: `h_seq` holds the main model's hidden states at positions
 /// `p..p + T` (`p = lens[0]`), `next_tokens` the tokens `t_{p+1}..t_{p+T}`. Every active block
-/// advances to `lens[0] - m` rows. Returns block 0's output and its logits (if `logits0`).
+/// advances to `lens[0] - m` rows. Returns block 0's output and its logits (per `logits0`).
 pub(crate) fn populate<S: CascadeKv>(
     run: &mut RunBlock<'_, S>,
     state: &mut S,
     h_seq: &Array,
     next_tokens: &[u32],
-    logits0: bool,
+    logits0: DraftLogitsMode<'_>,
 ) -> Result<(Array, Option<Array>)> {
     let t = next_tokens.len();
     let p = state.meta().lens[0];
@@ -156,7 +161,7 @@ pub(crate) fn populate<S: CascadeKv>(
             let toks = next_tokens.get(tok_lo..tok_lo + rows).ok_or_else(|| {
                 Error::Internal(format!("MTP block {m}: token window {tok_lo}+{rows} beyond {t}"))
             })?;
-            out_m = Some(run(state, m, &h_in, toks, false)?.0);
+            out_m = Some(run(state, m, &h_in, toks, DraftLogitsMode::Skip)?.0);
         }
         let new_len = state.meta().lens[m];
         if new_len >= prev_start && new_len < prev_start + prev_rows {
@@ -175,6 +180,7 @@ pub(crate) fn populate<S: CascadeKv>(
 
 /// Common draft-proposal inputs for [`propose`].
 pub(crate) struct ProposeArgs<'a, 'g> {
+    pub(crate) vocab_size: usize,
     pub(crate) h_last: &'a Array,
     pub(crate) verified_tok: u32,
     pub(crate) stop_ids: &'a [u32],
@@ -184,6 +190,7 @@ pub(crate) struct ProposeArgs<'a, 'g> {
     /// `<= 0` leaves the draft unchanged. Above that, a logit whose top-1 probability is
     /// lower is not appended.
     pub(crate) p_min: f32,
+    pub(crate) pruned_head: Option<&'a PrunedDraftHead>,
 }
 
 fn eval_state<S: CascadeKv>(state: &S, extra: &[&Array]) -> Result<()> {
@@ -197,7 +204,17 @@ fn eval_state<S: CascadeKv>(state: &S, extra: &[&Array]) -> Result<()> {
 /// positions `len_d..L` (its carry plus block `d - 1`'s draft rows); deeper steps chain the last
 /// active block on its own output. Temporary draft rows are rewound before returning.
 pub(crate) fn propose<S: CascadeKv>(run: &mut RunBlock<'_, S>, state: &mut S, args: ProposeArgs<'_, '_>) -> Result<Vec<u32>> {
-    let ProposeArgs { h_last, verified_tok, stop_ids, max_draft, mut grammar, sampling, p_min } = args;
+    let ProposeArgs {
+        vocab_size,
+        h_last,
+        verified_tok,
+        stop_ids,
+        max_draft,
+        mut grammar,
+        sampling,
+        p_min,
+        pruned_head,
+    } = args;
     let mut local_state = sampling.filter(|ds| ds.params.temperature > 0.0).map(|ds| {
         if ds.params.uses_history() || ds.params.mirostat == 2 {
             ds.state.clone()
@@ -221,16 +238,36 @@ pub(crate) fn propose<S: CascadeKv>(run: &mut RunBlock<'_, S>, state: &mut S, ar
         }
     }
     if max_draft == 0 || draft.len() >= max_draft || prefix_stopped {
-        let (h0, _) = populate(run, state, h_last, &[verified_tok], false)?;
+        let (h0, _) = populate(run, state, h_last, &[verified_tok], DraftLogitsMode::Skip)?;
         eval_state(state, &[&h0])?;
         return Ok(draft);
     }
 
     let want_first = draft.is_empty();
-    let (h0, logits0) = populate(run, state, h_last, &[verified_tok], want_first)?;
+    let (mask0, mode0) = if want_first {
+        prepare_draft_step(vocab_size, &mut grammar, sampling, pruned_head)
+    } else {
+        (super::PreparedDraftMask::None, DraftLogitsMode::Skip)
+    };
+    let (h0, logits0) = populate(run, state, h_last, &[verified_tok], mode0)?;
     let verified = state.meta().clone();
-    if let Some(logits) = logits0 {
-        let (picked, p_top) = pick_draft_token_with_arrays(state.arrays(), &h0, &logits, &mut grammar, sampling, &mut local_state, 0, p_min)?;
+    if want_first {
+        let active_pruned = match mode0 {
+            DraftLogitsMode::Pruned(ph) => Some(ph),
+            _ => None,
+        };
+        let (picked, p_top) = pick_draft_token_prepared(
+            state.arrays(),
+            &h0,
+            logits0.as_ref(),
+            mask0,
+            &mut grammar,
+            sampling,
+            &mut local_state,
+            0,
+            p_min,
+            active_pruned,
+        )?;
         let PickedDraft::Token(d1) = picked else { return Ok(draft) };
         if below_mtp_p_min(p_min, p_top)
             || stop_ids.contains(&d1)
@@ -244,7 +281,19 @@ pub(crate) fn propose<S: CascadeKv>(run: &mut RunBlock<'_, S>, state: &mut S, ar
     }
 
     let res = chain(
-        run, state, &verified, h0, &mut draft, stop_ids, max_draft, &mut grammar, sampling, &mut local_state, p_min,
+        run,
+        state,
+        &verified,
+        h0,
+        &mut draft,
+        vocab_size,
+        stop_ids,
+        max_draft,
+        &mut grammar,
+        sampling,
+        &mut local_state,
+        p_min,
+        pruned_head,
     );
     let lens = verified.lens.clone();
     state.rewind_kv(&lens);
@@ -259,12 +308,14 @@ fn chain<S: CascadeKv>(
     verified: &CascadeMeta,
     h0: Array,
     draft: &mut Vec<u32>,
+    vocab_size: usize,
     stop_ids: &[u32],
     max_draft: usize,
     grammar: &mut Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
     sampling: Option<&DraftSampling<'_>>,
     local_state: &mut Option<SamplerState>,
     p_min: f32,
+    pruned_head: Option<&PrunedDraftHead>,
 ) -> Result<()> {
     let n_active = verified.active_blocks();
     let anchor = verified.lens[0];
@@ -272,7 +323,7 @@ fn chain<S: CascadeKv>(
     let mut prev_rows: Option<Array> = None;
     let mut prev_last = h0;
     let mut depth = 1usize;
-    let mut run_depth = |state: &mut S, d: usize, draft: &[u32], want: bool, prev_rows: &mut Option<Array>, prev_last: &mut Array| -> Result<Option<Array>> {
+    let mut run_depth = |state: &mut S, d: usize, draft: &[u32], mode: DraftLogitsMode<'_>, prev_rows: &mut Option<Array>, prev_last: &mut Array| -> Result<Option<Array>> {
         let (out, logits) = if d < n_active {
             let pending = anchor - verified.lens[d];
             let mut parts: Vec<&Array> = verified.carry[d].iter().collect();
@@ -283,9 +334,9 @@ fn chain<S: CascadeKv>(
             if h_in.shape().get(1) != Some(&pending) || pending > d {
                 return Err(Error::Internal(format!("MTP depth {d}: {pending} pending rows, input {:?}", h_in.shape())));
             }
-            run(state, d, &h_in, &draft[d - pending..d], want)?
+            run(state, d, &h_in, &draft[d - pending..d], mode)?
         } else {
-            run(state, n_active - 1, prev_last, &draft[d - 1..d], want)?
+            run(state, n_active - 1, prev_last, &draft[d - 1..d], mode)?
         };
         let rows = out.shape()[1];
         *prev_last = out.try_slice(1, rows - 1, rows)?;
@@ -310,14 +361,27 @@ fn chain<S: CascadeKv>(
             }
         }
         while depth < draft.len() {
-            run_depth(state, depth, draft, false, &mut prev_rows, &mut prev_last)?;
+            run_depth(state, depth, draft, DraftLogitsMode::Skip, &mut prev_rows, &mut prev_last)?;
             depth += 1;
         }
-        let logits = run_depth(state, depth, draft, true, &mut prev_rows, &mut prev_last)?
-            .ok_or_else(|| Error::Internal("MTP chained draft missing logits".into()))?;
+        let (mask, mode) = prepare_draft_step(vocab_size, grammar, sampling, pruned_head);
+        let logits = run_depth(state, depth, draft, mode, &mut prev_rows, &mut prev_last)?;
         depth += 1;
-        let (picked, p_top) = pick_draft_token_with_arrays(
-            state.arrays(), &prev_last, &logits, grammar, sampling, local_state, draft.len(), p_min,
+        let active_pruned = match mode {
+            DraftLogitsMode::Pruned(ph) => Some(ph),
+            _ => None,
+        };
+        let (picked, p_top) = pick_draft_token_prepared(
+            state.arrays(),
+            &prev_last,
+            logits.as_ref(),
+            mask,
+            grammar,
+            sampling,
+            local_state,
+            draft.len(),
+            p_min,
+            active_pruned,
         )?;
         let PickedDraft::Token(dk) = picked else { return Ok(()) };
         if below_mtp_p_min(p_min, p_top)
@@ -378,12 +442,12 @@ mod tests {
 
         let calls = std::cell::Cell::new(0usize);
         let mut state = MockState::new(1);
-        let mut run = |st: &mut MockState, m: usize, _h_in: &Array, toks: &[u32], want: bool| -> Result<(Array, Option<Array>)> {
+        let mut run = |st: &mut MockState, m: usize, _h_in: &Array, toks: &[u32], mode: DraftLogitsMode<'_>| -> Result<(Array, Option<Array>)> {
             assert_eq!(m, 0, "single-block cascade only runs block 0");
             calls.set(calls.get() + 1);
             st.meta_mut().lens[0] += toks.len();
             let out = Array::from_slice(&vec![0.0f32; toks.len() * d], &[1, toks.len(), d], Device::Cpu)?;
-            let logits = want.then(|| if calls.get() == 1 { logits0.clone() } else { logits1.clone() });
+            let logits = (!matches!(mode, DraftLogitsMode::Skip)).then(|| if calls.get() == 1 { logits0.clone() } else { logits1.clone() });
             Ok((out, logits))
         };
 
@@ -392,6 +456,7 @@ mod tests {
             &mut run,
             &mut state,
             ProposeArgs {
+                vocab_size: v,
                 h_last: &h_last,
                 verified_tok: 5,
                 stop_ids: &[],
@@ -399,6 +464,7 @@ mod tests {
                 grammar: None,
                 sampling: None,
                 p_min: 0.5,
+                pruned_head: None,
             },
         )?;
         assert_eq!(draft, vec![7], "d1 kept, flat d2 stopped by p_min");

@@ -209,3 +209,92 @@ fn serve_ngram_drafts_while_mtp_is_backed_off() {
     assert!(d_mtp > 0, "MTP never drafted");
     assert!(d_both > d_mtp, "n-gram lookup never drafted next to a backed-off MTP head ({d_mtp} vs {d_both})");
 }
+
+/// End-to-end `rustymetal serve` verification of `PrunedDraftHead`:
+/// - `Blocks256` with a valid `RMVF` table produces identical greedy & sampled (`temperature > 0`)
+///   tokens to `Off` under `ExecMode::Exact` (target verification always runs full `head_linear()`).
+/// - Explicit `Blocks256` with a missing table refuses startup with the exact pinned message.
+/// - `Auto` with a missing table falls back to full `lm_head` and serves identical outputs.
+#[test]
+fn deepseek2_mtp_serve_pruned_draft_head_lossless_and_fallbacks() {
+    use rustymetal::mtp::{PrunedDraftHeadMode, encode_rmvf, pruned_head_tokenizer_sha256};
+
+    let bytes = build_synthetic_deepseek2_mtp_gguf("deepseek2", 1, true, false, V).unwrap();
+    let tok = tokenizer();
+    let model = load("serve_pruned_head", &bytes, Device::Gpu, GgufLoadOptions::default()).unwrap();
+    let dir = TmpPath::new("ds2_pruned_head", "dir");
+    std::fs::create_dir_all(&*dir).unwrap();
+
+    // 1. Explicit `Blocks256` with missing table fails closed before serving.
+    let missing_tbl = dir.join("missing_freq.bin");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_cfg = ServeConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        slots: 1,
+        ctx_size: 256,
+        prefill_chunk: 16,
+        default_max_tokens: 6,
+        alias: "ds2-pruned".into(),
+        reasoning_split: false,
+        mtp_draft_k: Some(2),
+        pruned_draft_head: PrunedDraftHeadMode::Blocks256,
+        pruned_draft_head_table: Some(missing_tbl.clone()),
+        ..ServeConfig::default()
+    };
+    let err = serve_with_listener(listener, &model, &tok, bad_cfg, None).err().unwrap();
+    let want_missing = format!(
+        "mtp: --pruned-draft-head 256 requires frequency table {} (missing)",
+        missing_tbl.display()
+    );
+    assert!(
+        matches!(err, rustymetal::Error::Io(ref msg) if msg == &want_missing),
+        "expected exact Error::Io({want_missing:?}), got {err:?}"
+    );
+
+    // 2. Write a valid RMVF sidecar with a 64-token subset (top 64 IDs).
+    let tbl_path = dir.join("mtp_vocab_freq.bin");
+    let subset: Vec<u32> = (0u32..64).rev().collect();
+    std::fs::write(&tbl_path, encode_rmvf(V as u32, pruned_head_tokenizer_sha256(&tok), &subset)).unwrap();
+
+    let run_mode = |mode: PrunedDraftHeadMode, tbl: Option<std::path::PathBuf>| -> (String, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let bytes_c = bytes.clone();
+        let jh = std::thread::spawn(move || {
+            static TAG: AtomicUsize = AtomicUsize::new(0);
+            let tag = format!("serve_ph_{}", TAG.fetch_add(1, Ordering::Relaxed));
+            let m = load(&tag, &bytes_c, Device::Gpu, GgufLoadOptions::default()).unwrap();
+            let cfg = ServeConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                slots: 1,
+                ctx_size: 256,
+                prefill_chunk: 16,
+                default_max_tokens: 8,
+                alias: "ds2-pruned".into(),
+                reasoning_split: false,
+                mtp_draft_k: Some(2),
+                spec: SpecConfig { ngram: Some(false), ..SpecConfig::default() },
+                pruned_draft_head: mode,
+                pruned_draft_head_table: tbl,
+                ..ServeConfig::default()
+            };
+            let (_, res) = serve_with_listener(listener, &m, &tokenizer(), cfg, Some(tx)).unwrap();
+            res.unwrap();
+        });
+        let h = rx.recv().unwrap();
+        let (greedy, _) = complete(h.local_addr(), "hello pruned mtp", 6, 0.0);
+        let (sampled, _) = complete(h.local_addr(), "hello pruned mtp sampled", 6, 0.8);
+        stop(h, jh);
+        (greedy, sampled)
+    };
+
+    let (off_g, off_s) = run_mode(PrunedDraftHeadMode::Off, None);
+    let (pruned_g, pruned_s) = run_mode(PrunedDraftHeadMode::Blocks256, Some(tbl_path));
+    let (auto_g, auto_s) = run_mode(PrunedDraftHeadMode::Auto, Some(missing_tbl));
+    assert_eq!(pruned_g, off_g, "PrunedDraftHead greedy serve must be lossless 0-ULP vs Off");
+    assert_eq!(pruned_s, off_s, "PrunedDraftHead sampled serve (temp=0.8) must bypass & stay lossless");
+    assert_eq!(auto_g, off_g, "Auto missing fallback must match Off");
+    assert_eq!(auto_s, off_s, "Auto missing fallback sampled must match Off");
+}

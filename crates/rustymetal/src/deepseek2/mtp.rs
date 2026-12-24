@@ -15,8 +15,8 @@
 use super::{DeepSeek2Config, MlaBlock};
 use crate::grammar::{GrammarDraftProbe, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
-use crate::mtp::DraftSampling;
 use crate::mtp::cascade::{self, CascadeKv, CascadeMeta, ProposeArgs};
+use crate::mtp::{DraftLogitsMode, DraftSampling, PrunedDraftHead};
 use crate::nn::{Linear, LlamaModel, RmsNorm};
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 
@@ -211,6 +211,20 @@ impl DeepSeek2MtpBlock {
         state: Option<(&mut DeepSeek2MtpState, usize)>,
         compute_logits: bool,
     ) -> Result<(Array, Option<Array>)> {
+        let mode = if compute_logits { DraftLogitsMode::Full } else { DraftLogitsMode::Skip };
+        self.forward_step_with_head(model, dc, h_prev, next_tokens, state, mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_step_with_head(
+        &self,
+        model: &LlamaModel,
+        dc: &DeepSeek2Config,
+        h_prev: &Array,
+        next_tokens: &[u32],
+        state: Option<(&mut DeepSeek2MtpState, usize)>,
+        logits_mode: DraftLogitsMode<'_>,
+    ) -> Result<(Array, Option<Array>)> {
         let &[b, t, d] = h_prev.shape() else {
             return Err(Error::InvalidArgument(format!(
                 "DeepSeek2MtpBlock expects h_prev [B, T, D], got {:?}",
@@ -327,11 +341,18 @@ impl DeepSeek2MtpBlock {
         let x_2d = x.try_reshape(&[b * t, d])?;
         let normed = self.head_norm.as_ref().unwrap_or(&model.norm).forward(&x_2d)?;
         let h_out = normed.try_reshape(&[b, t, d])?;
-        if !compute_logits {
-            return Ok((h_out, None));
+        let raw = match logits_mode {
+            DraftLogitsMode::Skip => return Ok((h_out, None)),
+            DraftLogitsMode::Full => {
+                self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&normed, mm)?
+            }
+            DraftLogitsMode::Pruned(ph) => ph.forward_with(&normed, mm)?,
+        };
+        let mut post = model.head_post();
+        if matches!(logits_mode, DraftLogitsMode::Pruned(_)) {
+            post.vocab_slice = None;
         }
-        let raw = self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&normed, mm)?;
-        Ok((h_out, Some(model.head_post().apply(&raw)?)))
+        Ok((h_out, Some(post.apply(&raw)?)))
     }
 }
 
@@ -374,10 +395,10 @@ impl DeepSeek2MtpHead {
         }
         self.check_state(state)?;
         let dc = self.ds_config(model)?;
-        let mut run = |st: &mut DeepSeek2MtpState, m: usize, h: &Array, toks: &[u32], logits: bool| {
-            self.blocks[m].forward_step(model, dc, h, toks, Some((st, m)), logits)
+        let mut run = |st: &mut DeepSeek2MtpState, m: usize, h: &Array, toks: &[u32], mode: DraftLogitsMode<'_>| {
+            self.blocks[m].forward_step_with_head(model, dc, h, toks, Some((st, m)), mode)
         };
-        cascade::populate(&mut run, state, h_seq, next_tokens, false)?;
+        cascade::populate(&mut run, state, h_seq, next_tokens, DraftLogitsMode::Skip)?;
         Ok(())
     }
 
@@ -413,12 +434,43 @@ impl DeepSeek2MtpHead {
         sampling: Option<&DraftSampling<'_>>,
         p_min: f32,
     ) -> Result<Vec<u32>> {
+        self.propose_draft_with_sampling_and_head(
+            model, h_last, verified_tok, state, stop_ids, max_draft, grammar, sampling, p_min, None,
+        )
+    }
+
+    /// As [`Self::propose_draft_with_sampling`], optionally projecting greedy non-grammar steps
+    /// through a [`PrunedDraftHead`] and remapping subset indices back to full-vocab token IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_draft_with_sampling_and_head(
+        &self,
+        model: &LlamaModel,
+        h_last: &Array,
+        verified_tok: u32,
+        state: &mut DeepSeek2MtpState,
+        stop_ids: &[u32],
+        max_draft: usize,
+        grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        sampling: Option<&DraftSampling<'_>>,
+        p_min: f32,
+        pruned_head: Option<&PrunedDraftHead>,
+    ) -> Result<Vec<u32>> {
         self.check_state(state)?;
         let dc = self.ds_config(model)?;
-        let mut run = |st: &mut DeepSeek2MtpState, m: usize, h: &Array, toks: &[u32], logits: bool| {
-            self.blocks[m].forward_step(model, dc, h, toks, Some((st, m)), logits)
+        let mut run = |st: &mut DeepSeek2MtpState, m: usize, h: &Array, toks: &[u32], mode: DraftLogitsMode<'_>| {
+            self.blocks[m].forward_step_with_head(model, dc, h, toks, Some((st, m)), mode)
         };
-        let args = ProposeArgs { h_last, verified_tok, stop_ids, max_draft, grammar, sampling, p_min };
+        let args = ProposeArgs {
+            vocab_size: model.config.vocab_size,
+            h_last,
+            verified_tok,
+            stop_ids,
+            max_draft,
+            grammar,
+            sampling,
+            p_min,
+            pruned_head,
+        };
         cascade::propose(&mut run, state, args)
     }
 }

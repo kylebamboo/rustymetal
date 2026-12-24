@@ -1,5 +1,28 @@
-//! Draft policy (greedy vs coupled stochastic), per-request MTP telemetry and the adaptive
-//! single-slot draft depth with periodic re-probing.
+//! Draft policy (greedy vs coupled stochastic), per-request MTP telemetry, right-censored
+//! per-depth acceptance EWMA (`depth_accept_ema`), and adaptive draft depth with hysteresis,
+//! dwell, and periodic re-probing.
+
+/// Maximum draft depth tracked by the per-depth EWMA controller (`k <= 4`).
+pub const MTP_MAX_EWMA_DEPTH: usize = 4;
+
+/// Exact `f32` power-of-two smoothing factor (`1 / 8`) for [`MtpRequestStats::depth_accept_ema`].
+pub const DEPTH_EMA_ALPHA: f32 = 0.125;
+
+/// Default per-depth conditional acceptance floor for [`MtpRequestStats::effective_depth_ewma`].
+pub const DEFAULT_MTP_DEPTH_FLOOR: f32 = 0.25;
+
+/// Upward hysteresis multiplier above `depth_floor` (`depth_floor * 1.15`).
+pub const DEPTH_HYSTERESIS_UP_FACTOR: f32 = 1.15;
+
+/// Minimum warmup verify steps before per-depth EWMA tapers draft depth.
+pub const MTP_WARMUP_STEPS: usize = 16;
+
+/// Consecutive reached updates below `depth_floor` (or above `depth_floor * 1.15`) required
+/// before changing depth.
+pub const MTP_HYSTERESIS_UPDATES: u32 = 8;
+
+/// Minimum decode steps between depth transitions and between periodic upward reprobes.
+pub const MTP_DWELL_STEPS: usize = MTP_REPROBE_INTERVAL;
 
 /// Explicit policy controlling whether MTP drafting uses greedy argmax or coupled Philox sampling.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +74,42 @@ impl DraftPolicy {
     }
 }
 
+/// Static context-length and live-concurrency depth ceiling (`k <= 4`).
+///
+/// Caps `configured_k` to `<= 4`, tapers across long context lengths (`>= 32k / 64k / 128k`) to
+/// bound KV read amplification, and tapers across concurrent active slots (`1 / 2 / 3..=4 / 5..=8 / >8`)
+/// to bound MoE expert union fan-out.
+#[inline]
+pub const fn ewma_depth_cap(configured_k: usize, ctx_len: usize, active_slots: usize) -> usize {
+    let k_cap = if configured_k < MTP_MAX_EWMA_DEPTH {
+        configured_k
+    } else {
+        MTP_MAX_EWMA_DEPTH
+    };
+    let ctx_cap = if ctx_len < 32_768 {
+        4
+    } else if ctx_len < 65_536 {
+        3
+    } else if ctx_len < 131_072 {
+        2
+    } else {
+        1
+    };
+    let conc_cap = if active_slots <= 1 {
+        4
+    } else if active_slots == 2 {
+        3
+    } else if active_slots <= 4 {
+        2
+    } else if active_slots <= 8 {
+        1
+    } else {
+        0
+    };
+    let a = if k_cap < ctx_cap { k_cap } else { ctx_cap };
+    if a < conc_cap { a } else { conc_cap }
+}
+
 /// Per-request speculative MTP & forced-run telemetry (always recorded even under greedy drafting).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MtpRequestStats {
@@ -61,12 +120,43 @@ pub struct MtpRequestStats {
     pub rolling_accept_ema: Option<f32>,
     /// Tokens decoded without an MTP draft since the last verify step (drives the re-probe).
     pub undrafted_tokens: usize,
+    /// Right-censored per-depth conditional acceptance EWMA (`alpha = 0.125`, exact `f32`
+    /// power-of-two) for draft depths `1..=4` (indexed `0..4`).
+    pub depth_accept_ema: [Option<f32>; MTP_MAX_EWMA_DEPTH],
+    /// Count of reached (non-censored) observations at each depth `1..=4`.
+    pub depth_observations: [u64; MTP_MAX_EWMA_DEPTH],
+    /// Count of accepted (`1.0`) observations at each depth `1..=4`.
+    pub depth_accepted: [u64; MTP_MAX_EWMA_DEPTH],
+    // Hysteresis, dwell, and periodic reprobe state for `effective_depth_ewma`.
+    ewma_cur_depth: Option<usize>,
+    ewma_seen_obs: [u64; MTP_MAX_EWMA_DEPTH],
+    ewma_prev_ema: [Option<f32>; MTP_MAX_EWMA_DEPTH],
+    ewma_below_streak: [u32; MTP_MAX_EWMA_DEPTH],
+    ewma_above_streak: [u32; MTP_MAX_EWMA_DEPTH],
+    ewma_has_changed: bool,
+    ewma_last_change_step: usize,
+    ewma_last_reprobe_step: usize,
+    ewma_reprobe_step: Option<usize>,
+    ewma_total_steps: usize,
 }
 
 impl MtpRequestStats {
+    fn observe_depth(&mut self, depth: usize, obs: f32) {
+        self.depth_observations[depth] = self.depth_observations[depth].saturating_add(1);
+        if obs > 0.5 {
+            self.depth_accepted[depth] = self.depth_accepted[depth].saturating_add(1);
+        }
+        self.depth_accept_ema[depth] = Some(match self.depth_accept_ema[depth] {
+            Some(prev) => DEPTH_EMA_ALPHA * obs + (1.0 - DEPTH_EMA_ALPHA) * prev,
+            None => obs,
+        });
+    }
+
     pub fn record_step(&mut self, proposed: usize, accepted: usize) {
         self.draft_steps += 1;
         self.undrafted_tokens = 0;
+        self.ewma_total_steps = self.ewma_total_steps.saturating_add(1);
+        self.ewma_reprobe_step = None;
         self.proposed += proposed;
         self.accepted += accepted;
         if proposed > 0 {
@@ -75,12 +165,165 @@ impl MtpRequestStats {
                 Some(prev) => 0.10 * step_rate + 0.90 * prev,
                 None => step_rate,
             });
+            // Right-censored per-depth conditional updates (`alpha = 0.125`):
+            // - `0..accepted.min(4)` observe `1.0`
+            // - `accepted` (if `< proposed && < 4`) observes `0.0`
+            // - `> accepted` are right-censored (untouched)
+            let acc = accepted.min(proposed);
+            for d in 0..acc.min(MTP_MAX_EWMA_DEPTH) {
+                self.observe_depth(d, 1.0);
+            }
+            if acc < proposed && acc < MTP_MAX_EWMA_DEPTH {
+                self.observe_depth(acc, 0.0);
+            }
         }
     }
 
     /// Note one token decoded without an MTP draft (adaptive depth `0`, or another drafter).
     pub fn note_undrafted_token(&mut self) {
         self.undrafted_tokens = self.undrafted_tokens.saturating_add(1);
+        self.ewma_total_steps = self.ewma_total_steps.saturating_add(1);
+        self.ewma_reprobe_step = None;
+    }
+
+    /// Per-depth EWMA adaptive draft depth (`k <= 4`) with:
+    /// - `16`-step warmup at `cap`,
+    /// - right-censored per-depth EWMA (`alpha = 0.125`),
+    /// - `8`-update hysteresis below `depth_floor` / above `depth_floor * 1.15`,
+    /// - `32`-step dwell between depth changes + periodic reprobe (including from `k = 0`),
+    /// - NaN guard failing closed to `0` + reprobe at [`MTP_REPROBE_INTERVAL`],
+    /// - context-length and live-concurrency ceiling ([`ewma_depth_cap`]).
+    pub fn effective_depth_ewma(
+        &mut self,
+        configured_k: usize,
+        min_accept: f32,
+        depth_floor: f32,
+        ctx_len: usize,
+        active_slots: usize,
+    ) -> usize {
+        let cap = ewma_depth_cap(configured_k, ctx_len, active_slots);
+        if cap == 0 {
+            return 0;
+        }
+        let any_nan = min_accept.is_nan()
+            || depth_floor.is_nan()
+            || self.rolling_accept_ema.is_some_and(f32::is_nan)
+            || self.depth_accept_ema.iter().any(|e| e.is_some_and(f32::is_nan));
+        if any_nan {
+            return usize::from(self.undrafted_tokens >= MTP_REPROBE_INTERVAL);
+        }
+
+        // Fold newly reached observations into per-depth hysteresis streaks.
+        let up_thresh = depth_floor * DEPTH_HYSTERESIS_UP_FACTOR;
+        for d in 0..MTP_MAX_EWMA_DEPTH {
+            let obs = self.depth_observations[d];
+            let delta = obs.saturating_sub(self.ewma_seen_obs[d]);
+            if delta == 0 {
+                continue;
+            }
+            let delta_u32 = u32::try_from(delta).unwrap_or(u32::MAX);
+            if let Some(ema) = self.depth_accept_ema[d] {
+                if ema < depth_floor {
+                    if delta_u32 == 1 || self.ewma_prev_ema[d].is_some_and(|p| p < depth_floor) {
+                        self.ewma_below_streak[d] = self.ewma_below_streak[d].saturating_add(delta_u32);
+                    } else {
+                        self.ewma_below_streak[d] = 1;
+                    }
+                    self.ewma_above_streak[d] = 0;
+                } else if ema > up_thresh {
+                    if delta_u32 == 1 || self.ewma_prev_ema[d].is_some_and(|p| p > up_thresh) {
+                        self.ewma_above_streak[d] = self.ewma_above_streak[d].saturating_add(delta_u32);
+                    } else {
+                        self.ewma_above_streak[d] = 1;
+                    }
+                    self.ewma_below_streak[d] = 0;
+                } else {
+                    // Deadband `[depth_floor, depth_floor * 1.15]`: hold steady.
+                    self.ewma_below_streak[d] = 0;
+                    self.ewma_above_streak[d] = 0;
+                }
+                self.ewma_prev_ema[d] = Some(ema);
+            }
+            self.ewma_seen_obs[d] = obs;
+        }
+
+        if self.draft_steps < MTP_WARMUP_STEPS {
+            self.ewma_cur_depth = Some(cap);
+            return cap;
+        }
+
+        let mut cur = self.ewma_cur_depth.unwrap_or(cap);
+        let dwell_ok = !self.ewma_has_changed
+            || self.ewma_total_steps.saturating_sub(self.ewma_last_change_step) >= MTP_DWELL_STEPS;
+
+        // Aggregate backoff when both rolling rate and depth 0 fall below `min_accept`.
+        if cur > 0
+            && dwell_ok
+            && self.rolling_accept_ema.is_some_and(|r| r < min_accept)
+            && self.depth_accept_ema[0].is_none_or(|e| e < min_accept)
+        {
+            self.ewma_cur_depth = Some(0);
+            self.ewma_has_changed = true;
+            self.ewma_last_change_step = self.ewma_total_steps;
+            self.ewma_last_reprobe_step = self.ewma_total_steps;
+            self.ewma_below_streak = [0; MTP_MAX_EWMA_DEPTH];
+            self.ewma_above_streak = [0; MTP_MAX_EWMA_DEPTH];
+            self.ewma_reprobe_step = None;
+            return usize::from(self.undrafted_tokens >= MTP_REPROBE_INTERVAL);
+        }
+
+        let eff = cur.min(cap);
+        // Step down by 1 depth if any active depth `0..eff` stayed below `depth_floor` for
+        // `MTP_HYSTERESIS_UPDATES` (8) reached updates and the 32-step dwell elapsed.
+        if eff > 0
+            && dwell_ok
+            && (0..eff).any(|d| self.ewma_below_streak[d] >= MTP_HYSTERESIS_UPDATES)
+        {
+            cur = eff - 1;
+            self.ewma_cur_depth = Some(cur);
+            self.ewma_has_changed = true;
+            self.ewma_last_change_step = self.ewma_total_steps;
+            self.ewma_last_reprobe_step = self.ewma_total_steps;
+            self.ewma_below_streak[cur] = 0;
+            self.ewma_above_streak[cur] = 0;
+            self.ewma_reprobe_step = None;
+            return cur;
+        }
+
+        // Step up by 1 depth if depth `cur` (i.e. `cur + 1`-th draft token) stayed above
+        // `depth_floor * 1.15` for `MTP_HYSTERESIS_UPDATES` (8) reached updates and dwell elapsed.
+        let depth0_ok = cur > 0 || self.depth_accept_ema[0].is_some_and(|e| e >= min_accept);
+        if cur < cap
+            && dwell_ok
+            && depth0_ok
+            && self.ewma_above_streak[cur] >= MTP_HYSTERESIS_UPDATES
+        {
+            cur += 1;
+            self.ewma_cur_depth = Some(cur);
+            self.ewma_has_changed = true;
+            self.ewma_last_change_step = self.ewma_total_steps;
+            self.ewma_last_reprobe_step = self.ewma_total_steps;
+            self.ewma_above_streak[cur - 1] = 0;
+            self.ewma_below_streak[cur - 1] = 0;
+            self.ewma_reprobe_step = None;
+            return cur;
+        }
+
+        // Periodic reprobe every `MTP_REPROBE_INTERVAL` (32) steps, including from `k = 0`.
+        if cur == 0 {
+            return usize::from(self.undrafted_tokens >= MTP_REPROBE_INTERVAL);
+        }
+        if cur < cap {
+            if self.ewma_reprobe_step == Some(self.ewma_total_steps) {
+                return (cur + 1).min(cap);
+            }
+            if self.ewma_total_steps.saturating_sub(self.ewma_last_reprobe_step) >= MTP_REPROBE_INTERVAL {
+                self.ewma_last_reprobe_step = self.ewma_total_steps;
+                self.ewma_reprobe_step = Some(self.ewma_total_steps);
+                return (cur + 1).min(cap);
+            }
+        }
+        cur.min(cap)
     }
 
     /// Draft depth for the next single-slot step (see [`adaptive_single_mtp_k`]).
@@ -190,125 +433,4 @@ pub fn adaptive_single_mtp_k_with_min_accept(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn adaptive_single_mtp_k_warmup_and_backoff() {
-        assert_eq!(adaptive_single_mtp_k(0, None, 0, 3), 3);
-        assert_eq!(adaptive_single_mtp_k(15, Some(0.05), 0, 3), 3);
-        assert_eq!(adaptive_single_mtp_k(16, Some(0.60), 0, 3), 3);
-        assert_eq!(adaptive_single_mtp_k(16, Some(0.30), 0, 3), 2);
-        assert_eq!(adaptive_single_mtp_k(16, Some(0.15), 0, 3), 1);
-        assert_eq!(adaptive_single_mtp_k(16, Some(0.05), 0, 3), 0);
-        assert_eq!(adaptive_single_mtp_k(20, Some(0.90), 0, 0), 0);
-    }
-
-    /// A backed-off request probes again and recovers once its drafts are accepted.
-    #[test]
-    fn adaptive_single_mtp_k_reprobes_after_backoff() {
-        let mut st = MtpRequestStats::default();
-        for _ in 0..20 {
-            st.record_step(3, 0);
-        }
-        assert_eq!(st.adaptive_k(3), 0, "backed off after a rejecting warmup");
-        let mut probes = 0;
-        for _ in 0..(8 * MTP_REPROBE_INTERVAL) {
-            match st.adaptive_k(3) {
-                0 => st.note_undrafted_token(),
-                k => {
-                    probes += 1;
-                    st.record_step(k, k);
-                }
-            }
-        }
-        assert!(probes > 0, "must probe again after {MTP_REPROBE_INTERVAL} undrafted tokens");
-        assert!(st.adaptive_k(3) >= 1, "accepted probes must bring drafting back: {st:?}");
-    }
-
-    #[test]
-    fn mtp_request_stats_mean_accept_len_and_suffix() {
-        let mut st = MtpRequestStats::default();
-        assert_eq!(st.mean_accept_len(), None);
-        assert!(st.log_suffix().is_empty());
-        for _ in 0..4 {
-            st.record_step(3, 2);
-        }
-        st.forced_tokens = 5;
-        assert!((st.mean_accept_len().unwrap() - 3.0).abs() < 1e-6);
-        let s = st.log_suffix();
-        assert!(s.contains("mtp=8/12 (66.7%, steps=4, forced=5)"));
-        assert!(s.contains("avg_len=3.00"));
-    }
-
-    #[test]
-    fn adaptive_single_mtp_k_with_min_accept_thresholds_and_reprobe() {
-        // Warmup (< 16 steps) always keeps configured_k regardless of min_accept.
-        for min_accept in [0.0f32, DEFAULT_MTP_MIN_ACCEPT, 0.50, 1.0] {
-            assert_eq!(adaptive_single_mtp_k_with_min_accept(0, None, 0, 3, min_accept), 3);
-            assert_eq!(adaptive_single_mtp_k_with_min_accept(15, Some(0.0), 0, 3, min_accept), 3);
-            assert_eq!(adaptive_single_mtp_k_with_min_accept(20, Some(1.0), 0, 0, min_accept), 0);
-        }
-
-        // min_accept = 0.0: never pauses for any finite non-negative rate; keeps existing ladder.
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.0), 0, 3, 0.0), 1);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.24), 0, 3, 0.0), 1);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.25), 0, 3, 0.0), 2);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.45), 0, 3, 0.0), 3);
-
-        // NaN rate or NaN threshold fails closed to periodic reprobe.
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(f32::NAN), 0, 3, DEFAULT_MTP_MIN_ACCEPT), 0);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(f32::NAN), MTP_REPROBE_INTERVAL, 3, DEFAULT_MTP_MIN_ACCEPT), 1);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.80), 0, 3, f32::NAN), 0);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.80), MTP_REPROBE_INTERVAL, 3, f32::NAN), 1);
-
-        // min_accept = 0.12 (DEFAULT_MTP_MIN_ACCEPT): exact equivalence with adaptive_single_mtp_k.
-        for r in [None, Some(0.0), Some(0.119), Some(0.12), Some(0.249), Some(0.25), Some(0.449), Some(0.45), Some(1.0), Some(f32::NAN)] {
-            for undrafted in [0, MTP_REPROBE_INTERVAL - 1, MTP_REPROBE_INTERVAL] {
-                assert_eq!(
-                    adaptive_single_mtp_k(16, r, undrafted, 3),
-                    adaptive_single_mtp_k_with_min_accept(16, r, undrafted, 3, DEFAULT_MTP_MIN_ACCEPT)
-                );
-            }
-        }
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.119), 0, 3, DEFAULT_MTP_MIN_ACCEPT), 0);
-        assert_eq!(
-            adaptive_single_mtp_k_with_min_accept(16, Some(0.119), MTP_REPROBE_INTERVAL - 1, 3, DEFAULT_MTP_MIN_ACCEPT),
-            0
-        );
-        assert_eq!(
-            adaptive_single_mtp_k_with_min_accept(16, Some(0.119), MTP_REPROBE_INTERVAL, 3, DEFAULT_MTP_MIN_ACCEPT),
-            1
-        );
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.12), 0, 3, DEFAULT_MTP_MIN_ACCEPT), 1);
-
-        // min_accept = 0.50: pauses below 0.50 (even above 0.45), full k at >= 0.50, reprobe preserved.
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.49), 0, 3, 0.50), 0);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.49), MTP_REPROBE_INTERVAL, 3, 0.50), 1);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.50), 0, 3, 0.50), 3);
-
-        // min_accept = 1.0: pauses below 1.0, full k at 1.0, periodic reprobe preserved.
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.99), 0, 3, 1.0), 0);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.99), MTP_REPROBE_INTERVAL, 3, 1.0), 1);
-        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(1.0), 0, 3, 1.0), 3);
-
-        // MtpRequestStats::adaptive_k_with_min_accept backs off at 0.50 and recovers via reprobing.
-        let mut st = MtpRequestStats::default();
-        for _ in 0..20 {
-            st.record_step(3, 1); // 0.333 < 0.50
-        }
-        assert_eq!(st.adaptive_k_with_min_accept(3, 0.50), 0);
-        let mut probes = 0usize;
-        for _ in 0..(12 * MTP_REPROBE_INTERVAL) {
-            match st.adaptive_k_with_min_accept(3, 0.50) {
-                0 => st.note_undrafted_token(),
-                k => {
-                    probes += 1;
-                    st.record_step(k, k);
-                }
-            }
-        }
-        assert!(probes > 0, "periodic reprobe must fire at min_accept = 0.50");
-        assert_eq!(st.adaptive_k_with_min_accept(3, 0.50), 3, "accepted probes must recover drafting");
-    }
-}
+mod tests;

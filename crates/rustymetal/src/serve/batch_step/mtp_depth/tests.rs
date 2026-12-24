@@ -1,6 +1,6 @@
 //! Unit tests for batch-adaptive MTP depth selection.
 
-use super::{effective_batch_mtp_k, slot_batch_mtp_k};
+use super::{effective_batch_mtp_k, slot_batch_mtp_k, slot_batch_mtp_k_ewma};
 
 #[test]
 fn effective_batch_mtp_k_caps_single_and_disables_batched() {
@@ -74,4 +74,24 @@ fn adaptive_batch_mtp_reprobes_after_backoff() {
         assert!(k(&st) >= 1, "accepted probes must bring drafting back (grammar={grammar}): {st:?}");
         assert!(drafted_tail > 2, "recovered slot drafts every step again (grammar={grammar})");
     }
+}
+
+#[test]
+fn slot_batch_mtp_k_ewma_enforces_ctx_concurrency_and_nan_caps() {
+    let mut st = crate::mtp::MtpRequestStats::default();
+    for _ in 0..20 {
+        st.record_step(3, 3);
+    }
+    // Healthy slot at B=2, short ctx -> 3.
+    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 2), 3);
+    // High concurrency caps k down (B=4 -> <=2, B=8 -> <=1, B=9 -> 0).
+    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 4), 2);
+    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 8), 1);
+    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 9), 0);
+    // Long context caps k down (>=64k -> <=2, >=128k -> <=1).
+    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 65_536, 2), 2);
+    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 131_072, 2), 1);
+    // NaN fails closed to 0 until reprobe interval.
+    st.depth_accept_ema[1] = Some(f32::NAN);
+    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 2), 0);
 }

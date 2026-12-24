@@ -48,6 +48,7 @@ struct RuntimeStatic {
     mtp_draft_k: usize,
     mtp_draft_p_min: f32,
     mtp_min_accept: f32,
+    pruned_draft_head: Option<Arc<crate::mtp::PrunedDraftHead>>,
     spec_cfg: SpecConfig,
 }
 
@@ -104,6 +105,7 @@ impl ModelRuntime {
             mtp_draft_k,
             mtp_draft_p_min: cfg.serve.mtp_draft_p_min,
             mtp_min_accept: cfg.serve.mtp_min_accept,
+            pruned_draft_head: bundle.pruned_draft_head,
             spec_cfg: cfg.serve.spec,
         };
         let state = {
@@ -144,6 +146,7 @@ fn build_ctx<'a>(
         mtp_draft_k: meta.mtp_draft_k,
         mtp_draft_p_min: meta.mtp_draft_p_min,
         mtp_min_accept: meta.mtp_min_accept,
+        pruned_draft_head: meta.pruned_draft_head.as_deref(),
         spec: SpecCtx {
             draft,
             cfg: meta.spec_cfg,

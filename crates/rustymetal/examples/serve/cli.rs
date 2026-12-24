@@ -70,6 +70,8 @@ adapter, attention & KV cache options:
                                    (default: 0.0, off; 0.35 is a starting value; single-slot path)
   --mtp-min-accept P               Rolling EMA acceptance threshold below which single-slot MTP backs off
                                    to periodic one-token re-probing (range [0, 1], default: 0.12)
+  --pruned-draft-head MODE         Pruned MTP draft LM head: off, 256, 512, or auto (default: off)
+  --pruned-draft-head-table PATH   Explicit RMVF frequency table path (default: <model_dir>/mtp_vocab_freq.bin)
   -mm, --mmproj PATH               Multimodal projector GGUF (repeatable for vision + audio;
                                    with several models: -m ALIAS=PATH,mmproj=PATH,mmproj=PATH)
   --allow-mmproj-mismatch          Override non-structural --mmproj task/name-tag mismatch warning
