@@ -631,9 +631,10 @@ fn inkling2_hf_pinned_errors_and_security_guards() {
 
 #[test]
 fn nvfp4_from_planes_and_daz_safe_mxfp8_edge_cases() {
-    // GgufWeight::from_nvfp4_planes happy path & validation errors
+    // GgufWeight::from_nvfp4_planes happy path & validation errors (compact META [N, 1 + K/64])
+    // word 0 = row_scale_2 (1.0f32), word 1 = 4x 0x40 UE4M3 (ue4m3_to_f32(0x40) == 1.0f32).
     let qs = Array::from_indices(&[0x7654_3210u32; 8], &[1, 8], Device::Cpu).unwrap();
-    let meta = Array::from_indices(&[1.0_f32.to_bits(); 4], &[1, 4], Device::Cpu).unwrap();
+    let meta = Array::from_indices(&[1.0_f32.to_bits(), 0x4040_4040u32], &[1, 2], Device::Cpu).unwrap();
     let w = GgufWeight::from_nvfp4_planes(vec![1, 64], qs.clone(), meta.clone()).unwrap();
     let vals = w.dequantize(Dtype::F32).to_vec().unwrap();
     assert_eq!(vals.len(), 64);

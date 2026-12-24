@@ -250,8 +250,9 @@ impl GgufWeight {
     }
 
     /// Construct an `NVFP4` weight from validated pre-repacked `U32` planes:
-    /// `qs [N, K / 8]` (little-endian E2M1 nibbles in element order) and
-    /// `meta [N, K / 16]` (`f32` bits of per-16-weight scales `0.5 * f8_e4m3_to_f32(d) * s`).
+    /// `qs [N, K / 8]` (little-endian E2M1 nibbles in element order) and compact
+    /// `meta [N, 1 + K / 64]` (word `0` = `f32` `row_scale_2`, words `1..` = packed 4-byte LE
+    /// `UE4M3` block scales).
     pub fn from_nvfp4_planes(shape: Vec<usize>, qs: Array, meta: Array) -> Result<GgufWeight> {
         let Some((&k, lead)) = shape.split_last() else {
             return Err(invalid("NVFP4 planes: empty shape".into()));

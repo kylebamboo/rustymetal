@@ -99,6 +99,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
+  `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
   `flash_decode_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged

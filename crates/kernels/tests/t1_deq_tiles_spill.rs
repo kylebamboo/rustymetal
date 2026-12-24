@@ -49,6 +49,115 @@ fn t1_deq_tiles_all_touched_gemm_pipelines_zero_register_spill() {
         }
     }
     assert_eq!(checked, 7 * 8 * 3);
+
+    // Also lock kernelRegisterSpill=0 across all 42 new Q8_0 & NVFP4 M==1 il_kernel pipelines.
+    let mut il_checked = 0usize;
+    for tag in ["q80", "nvfp4"] {
+        for (kind, scheds) in [
+            ("qmv", &[(2, 2), (4, 2), (3, 4)][..]),
+            ("qmv_add", &[(2, 2), (4, 2), (3, 4)][..]),
+            ("act", &[(2, 4)][..]),
+        ] {
+            for &(nr, nsg) in scheds {
+                for dt in DTYPES {
+                    let name = format!("t1_gguf_{tag}_{kind}_nr{nr}_sg{nsg}_{dt}");
+                    let func = gguf_lib.function(&name).unwrap();
+                    let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
+                    assert!(
+                        !flags.register_spill,
+                        "{name} must have kernelRegisterSpill=0"
+                    );
+                    il_checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(il_checked, 42);
+}
+
+#[test]
+fn nvfp4_ue4m3_metal_t1_and_t2_match_reference_zero_ulp_all_256_bytes() {
+    let ctx = Context::new().unwrap();
+
+    // Compile T1 fast-math probe (`t1_ue4m3_to_f32_half`) and T2 exact probe (`rx_ue4m3_to_f32`).
+    let mut t1_src = String::new();
+    t1_src.push_str(include_str!("../src/msl/fast/prelude_t1.metal"));
+    t1_src.push('\n');
+    t1_src.push_str(include_str!("../src/msl/fast/gguf_policies_t1.metal"));
+    t1_src.push('\n');
+    t1_src.push_str(include_str!("../src/msl/fast/gguf_fp4_t1.metal"));
+    t1_src.push_str(
+        r#"
+[[kernel]] void probe_t1_ue4m3_all256(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < 256u) out[gid] = as_type<uint>(t1_ue4m3_to_f32_half(gid));
+}
+"#,
+    );
+    let t1_lib = ctx.library_from(&t1_src, &CompileOptions::fast_t1().unwrap()).unwrap();
+    let t1_pso = ctx.device.new_compute_pipeline(&t1_lib.function("probe_t1_ue4m3_all256").unwrap()).unwrap();
+    let t1_out = ctx.empty::<u32>(256).unwrap();
+    ctx.run(|enc| {
+        enc.set_pipeline(&t1_pso);
+        enc.set_buffer(0, &t1_out, 0);
+        enc.dispatch_threads(MTLSize::x(256), MTLSize::x(64));
+        Ok(())
+    })
+    .unwrap();
+    let got_t1 = t1_out.to_vec::<u32>(0, 256).unwrap();
+
+    // T2 exact probe using the exact `rx_ue4m3_to_f32` body from `msl/gguf_fp4.metal`.
+    let mut t2_src = String::new();
+    t2_src.push_str(include_str!("../src/msl/prelude.metal"));
+    t2_src.push('\n');
+    t2_src.push_str(
+        r#"
+static inline float rx_ue4m3_to_f32_probe(uint b) {
+    if (b == 0u || b == 0x7Fu) return 0.0f;
+    const uint exp = (b >> 3u) & 0xFu;
+    const uint man = b & 7u;
+    return (exp == 0u)
+        ? (float(man) * 0x1.0p-10f)
+        : as_type<float>(((exp + 119u) << 23u) | (man << 20u));
+}
+[[kernel]] void probe_t2_ue4m3_all256(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < 256u) out[gid] = as_type<uint>(rx_ue4m3_to_f32_probe(gid));
+}
+"#,
+    );
+    let t2_lib = ctx.library_from(&t2_src, &CompileOptions::new().unwrap()).unwrap();
+    let t2_pso = ctx.device.new_compute_pipeline(&t2_lib.function("probe_t2_ue4m3_all256").unwrap()).unwrap();
+    let t2_out = ctx.empty::<u32>(256).unwrap();
+    ctx.run(|enc| {
+        enc.set_pipeline(&t2_pso);
+        enc.set_buffer(0, &t2_out, 0);
+        enc.dispatch_threads(MTLSize::x(256), MTLSize::x(64));
+        Ok(())
+    })
+    .unwrap();
+    let got_t2 = t2_out.to_vec::<u32>(0, 256).unwrap();
+
+    // Verify gguf_fp4.metal contains the identical rx_ue4m3_to_f32 definition.
+    let fp4_t2_msl = include_str!("../src/msl/gguf_fp4.metal");
+    assert!(fp4_t2_msl.contains("if (b == 0u || b == 0x7Fu) return 0.0f;"));
+    assert!(fp4_t2_msl.contains("as_type<float>(((exp + 119u) << 23u) | (man << 20u))"));
+
+    for b in 0u8..=255u8 {
+        let want = reference::gguf::ue4m3_to_f32(b).to_bits();
+        assert_eq!(
+            got_t1[b as usize], want,
+            "T1 t1_ue4m3_to_f32_half(0x{b:02x}) mismatch: got 0x{:08x}, want 0x{want:08x}",
+            got_t1[b as usize]
+        );
+        assert_eq!(
+            got_t2[b as usize], want,
+            "T2 rx_ue4m3_to_f32(0x{b:02x}) mismatch: got 0x{:08x}, want 0x{want:08x}",
+            got_t2[b as usize]
+        );
+    }
+    assert_eq!(got_t1[0x00], 0.0f32.to_bits());
+    assert_eq!(got_t1[0x7f], 0.0f32.to_bits());
+    assert_eq!(got_t1[0x80], 0.0f32.to_bits());
+    assert_eq!(got_t1[0xff], 240.0f32.to_bits());
 }
 
 #[test]
@@ -185,19 +294,21 @@ template [[host_name("probe_nvfp4_bk32")]] [[kernel]] void probe_fp4_tile_vs_tab
         assert!(saw0 > 0 && saw8 > 0, "{kname}: expected both nibbles 0x0 and 0x8 to be exercised");
     }
 
-    // --- NVFP4: N = 8 rows, K = 64 (4 sub-blocks of 16 weights, subnormal + normal f32 scales) ---
-    let (n_nv, k_nv) = (8usize, 64usize);
-    let nv_scales: [f32; 4] = [
-        f32::from_bits(0x3a80_0000), // 2^-10 (small normal)
-        f32::from_bits(0x3c80_0000), // 2^-6
-        0.5f32,                      // baked 0.5 * 1.0
-        1.0f32,                      // baked 0.5 * 2.0
-    ];
+    // --- NVFP4: N = 8 rows, K = 128 (2 blocks of 64; compact META U32 [N, 1 + K/64] = [8, 3]) ---
+    let (n_nv, k_nv) = (8usize, 128usize);
+    let row_s2s: [f32; 4] = [1.0f32, 0.125f32, 1e-4f32, 2.5f32];
+    let ue_bytes: [u8; 8] = [0x00, 0x01, 0x04, 0x38, 0x40, 0x7e, 0x7f, 0xff];
     let mut qs_nv = vec![0u32; n_nv * (k_nv / 8)];
-    let mut mt_nv = vec![0u32; n_nv * (k_nv / 16)];
+    let m_row_nv = 1 + k_nv / 64;
+    let mut mt_nv = vec![0u32; n_nv * m_row_nv];
     for row in 0..n_nv {
-        for s in 0..(k_nv / 16) {
-            mt_nv[row * (k_nv / 16) + s] = nv_scales[(row + s) % nv_scales.len()].to_bits();
+        mt_nv[row * m_row_nv] = row_s2s[row % row_s2s.len()].to_bits();
+        for blk in 0..(k_nv / 64) {
+            let mut b4 = [0u8; 4];
+            for s in 0..4usize {
+                b4[s] = ue_bytes[(row + blk * 3 + s) % ue_bytes.len()];
+            }
+            mt_nv[row * m_row_nv + 1 + blk] = u32::from_le_bytes(b4);
         }
         for w in 0..(k_nv / 8) {
             let mut word = 0u32;

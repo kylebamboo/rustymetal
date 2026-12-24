@@ -26,7 +26,8 @@
 //   - `T1DeqTile<T1GgufMXFP4, 64u|32u>`: `ushort*` `MT` (`BK=32` caches `e1` via `packed_ushort2`),
 //     `T1_MXFP4[16]` LUT `t1_decode_mxfp4_x4`, single-scale `t1_mxfp4_scale_half` (0-ULP `half`
 //     parity with two-factor `e < 2u` split, no extra `0.5f`).
-//   - `T1DeqTile<T1GgufNVFP4, 64u|32u>`: stateless `f32` `MT` + `t1_decode_mxfp4_x4` (no extra `0.5f`).
+//   - `T1DeqTile<T1GgufNVFP4, 64u|32u>`: compact `MT` (`U32 [N, 1 + K/64]`), caches `row_s2`
+//     (and `d4` on `BK=32`), `t1_ue4m3_to_f32_half(d) * row_s2` + `t1_decode_mxfp4_x4` (no extra `0.5f`).
 
 #ifndef RX_T1_GGUF_DEQ_TILE_H
 #define RX_T1_GGUF_DEQ_TILE_H
@@ -564,25 +565,46 @@ struct T1DeqTile<T1GgufMXFP4, 32u> {
     }
 };
 
-template <uint BK>
-struct T1DeqTile<T1GgufNVFP4, BK> {
-    struct State {};
+template <>
+struct T1DeqTile<T1GgufNVFP4, 64u> {
+    struct State { float row_s2; };
     static inline void step(
         device const uint* QS, device const uint* MT, ulong col, bool col_ok,
-        uint k0, uint b_sh, uint K, thread State&, threadgroup half* bs_row
+        uint k0, uint b_sh, uint K, thread State& st, threadgroup half* bs_row
     ) {
         const uint dst = b_sh << 4u, k_seg = k0 + dst;
         if (col_ok && k_seg < K) {
-            const float s = as_type<float>(MT[col * ulong(K >> 4) + ulong(k_seg >> 4)]);
+            const ulong row_base = col * (1ul + ulong(K >> 6u));
+            if ((k0 & 255u) == 0u) st.row_s2 = as_type<float>(MT[row_base]);
+            const uint d_byte = (MT[row_base + 1ul + ulong(k0 >> 6u)] >> (b_sh << 3u)) & 0xffu;
+            const float s = t1_ue4m3_to_f32_half(d_byte) * st.row_s2;
             const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
-                QS + col * ulong(K >> 3) + ulong(k_seg >> 3));
-            *(threadgroup half4*)(bs_row + dst)       = half4(t1_decode_mxfp4_x4(pv.x) * s);
-            *(threadgroup half4*)(bs_row + dst + 4u)  = half4(t1_decode_mxfp4_x4(pv.x >> 16u) * s);
-            *(threadgroup half4*)(bs_row + dst + 8u)  = half4(t1_decode_mxfp4_x4(pv.y) * s);
-            *(threadgroup half4*)(bs_row + dst + 12u) = half4(t1_decode_mxfp4_x4(pv.y >> 16u) * s);
-        } else {
-            t1_zero_half16(bs_row + dst);
-        }
+                QS + col * ulong(K >> 3u) + ulong(k_seg >> 3u));
+            t1_mxfp4_store_half8(pv.x, s, bs_row + dst);
+            t1_mxfp4_store_half8(pv.y, s, bs_row + dst + 8u);
+        } else { t1_zero_half16(bs_row + dst); }
+    }
+};
+
+template <>
+struct T1DeqTile<T1GgufNVFP4, 32u> {
+    struct State { float row_s2; uint d4; };
+    static inline void step(
+        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State& st, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            const ulong row_base = col * (1ul + ulong(K >> 6u));
+            if ((k0 & 255u) == 0u) st.row_s2 = as_type<float>(MT[row_base]);
+            if ((k0 & 63u) == 0u) st.d4 = MT[row_base + 1ul + ulong(k0 >> 6u)];
+            const uint d_byte = (st.d4 >> (((k_seg >> 4u) & 3u) << 3u)) & 0xffu;
+            const float s = t1_ue4m3_to_f32_half(d_byte) * st.row_s2;
+            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
+                QS + col * ulong(K >> 3u) + ulong(k_seg >> 3u));
+            t1_mxfp4_store_half8(pv.x, s, bs_row + dst);
+            t1_mxfp4_store_half8(pv.y, s, bs_row + dst + 8u);
+        } else { t1_zero_half16(bs_row + dst); }
     }
 };
 

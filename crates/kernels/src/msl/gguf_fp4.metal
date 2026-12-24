@@ -33,16 +33,31 @@ struct RxGgufMXFP4 {
     }
 };
 
-// NVFP4 (ggml_type 40; 36 B / 64): PER = 8; QS U32 [N, K/8] (E2M1 nibbles in element order); META U32 [N, K/16] =
-// the f32 bits of ue4m3(d) * tensor scale per 16 weights (baked at repack): w = R(kvalues_mxfp4[q] * scale), exact
-// but for the final f32 product of a small integer and the scale.
+// Bit-exact 0-ULP match to `reference::gguf::nvfp4::ue4m3_to_f32` (halved unsigned E4M3;
+// sign bit ignored except 0x00 and 0x7f -> +0.0f, 0x80 -> +0.0f, 0xff -> 240.0f).
+static inline float rx_ue4m3_to_f32(uint b) {
+    if (b == 0u || b == 0x7Fu) return 0.0f;
+    const uint exp = (b >> 3u) & 0xFu;
+    const uint man = b & 7u;
+    return (exp == 0u)
+        ? (float(man) * 0x1.0p-10f)
+        : as_type<float>(((exp + 119u) << 23u) | (man << 20u));
+}
+
+// NVFP4 (ggml_type 40; 36 B / 64): PER = 8; QS U32 [N, K/8] (E2M1 nibbles in element order);
+// compact META U32 [N, 1 + K/64]: word 0 = row_scale_2 (f32), words 1.. = packed 4-byte LE UE4M3
+// block scales (1 byte / 16 weights). `w = R(kvalues_mxfp4[q] * (ue4m3(d) * row_scale_2))`.
 struct RxGgufNVFP4 {
     static constant constexpr uint PER = 8;
     typedef RxGgufAB Meta;
     static inline Meta none() { return Meta{0.0f, 0.0f}; }
     RX_GG_SEG_IS_META
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        return Meta{as_type<float>(M[ulong(col) * (K / 16u) + k / 16u]), 0.0f};
+        const ulong row_base = ulong(col) * (1ul + ulong(K >> 6u));
+        const float row_s2 = as_type<float>(M[row_base]);
+        const uint d4 = M[row_base + 1ul + ulong(k >> 6u)];
+        const uint d = (d4 >> (((k >> 4u) & 3u) << 3u)) & 0xFFu;
+        return Meta{rx_ue4m3_to_f32(d) * row_s2, 0.0f};
     }
     static inline float deq(uint w, uint e, Meta m) {
         return float(RX_MXFP4[(w >> (4u * e)) & 0xfu]) * m.a;

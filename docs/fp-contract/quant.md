@@ -183,11 +183,15 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     e = 0xff is 2^127, not NaN).
   - **NVFP4** (ggml_type 40, NVIDIA FP4): QK = 64, 36 bytes: `d[4]` (UE4M3, one per 16 weights), `qs[32]` (E2M1
     nibbles; in each 16-weight group element j < 8 is the low nibble of byte j, element j + 8 its high nibble).
-    Planes (PER 8): `qs` U32 [N, K/8] nibbles in element order; meta U32 [N, K/16] = the f32 bits of
-    `mul(ue4m3(d), s)`, `ue4m3(x)` = the unsigned E4M3 value halved (the sign bit is ignored, 0 and 0x7f read 0)
-    and `s` the F32 tensor scale of the file's `<name>.scale` tensor (a scalar, one per row, or one per expert;
-    required, as the reference refuses an NVFP4 tensor without one), multiplied in once at load. The activation scale `<name>.input_scale` cancels (no activation
-    quantisation) and is not read. A nibble maps through `kvalues_mxfp4` as for MXFP4.
+    Planes (PER 8): `qs` U32 [N, K/8] nibbles in element order; compact `meta` U32 [N, 1 + K/64] where word `0`
+    of each row holds `row_scale_2.to_bits()` (`f32`, initialized to `1.0f32` at repack and multiplied in place
+    by `apply_nvfp4_scales` from the required F32 `<name>.scale` tensor — scalar, one per row, or one per expert)
+    and words `1 .. 1 + K/64` hold the 4 raw `u8` `UE4M3` block scales packed little-endian (`d0 | d1<<8 | d2<<16 | d3<<24`)
+    per 64-weight block (`4.508 bpw` at `K = 4096`). `ue4m3_to_f32(x)` decodes the unsigned E4M3 value halved
+    (`x == 0 || x == 0x7f -> 0.0`, `exp = (x >> 3) & 0xf`, `man = x & 7`; `exp == 0 -> man * 2^-10`, else
+    `((exp + 119) << 23) | (man << 20)`, so `0x80 -> 0.0` and `0xff -> 240.0`, 0-ULP identical across `reference`, T2,
+    and T1 Metal). The activation scale `<name>.input_scale` cancels (no activation quantisation) and is not read.
+    A nibble maps through `kvalues_mxfp4` as for MXFP4.
   - **Q1_0** (41, 18 B / 128: f16 `d`, `qs[16]`, element j = bit j mod 8 of byte j / 8), **Q2_0** (42, 18 B / 64:
     `d`, `qs[16]`, element j = bits 2(j mod 4) of byte j / 4), **PTQ1_0** (143, 28 B / 128: `qs[24]`, `qh[2]`, `d`;
     base-3 digits `((b * 3^n mod 256) * 3) >> 8`, five per `qs` byte in a 16-byte stage then an 8-byte stage
@@ -221,8 +225,9 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     (llama.cpp: `db = d * (1 + 2 * sc)`, `db * grid[j] * (signs & mask ? -1.f : 1.f)`).
   - IQ4_NL: `w = R(mul(d, i→f32(kvalues_iq4nl[n])))`. IQ4_XS: `dl = mul(d, i→f32(ls - 32))`,
     `w = R(mul(dl, i→f32(kvalues_iq4nl[n])))` (llama.cpp: `dl * kvalues_iq4nl[qs[j] & 0xf]`).
-  - NVFP4: `w = R(mul(i→f32(kvalues_mxfp4[n]), scale))`. The stored `scale` is the f32 product
-    `mul(ue4m3_to_f32(d), tensor_scale)`. Both f32 products can round with a tensor scale
+  - NVFP4: `w = R(mul(i→f32(kvalues_mxfp4[n]), scale))` where `scale = mul(ue4m3_to_f32(d), row_scale_2)`
+    is computed in f32 from the row's word-0 `row_scale_2` and the block's packed `u8` byte `d` (`0-ULP` identical
+    to the prior expanded `meta` layout). Both f32 products can round with a tensor scale
     (llama.cpp applies its tensor scale to the matmul result). Q1_0, Q2_0, PTQ1_0: as TQ2_0
     (`w = +-d` for Q1_0).
   - TQ1_0, TQ2_0: `w = R(mul(i→f32(c - 1), d))`. IQ1_S, IQ1_M: `w = R(mul(mul(d, u→f32(2s + 1)), add(g, ±0.125)))`
@@ -377,7 +382,7 @@ Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the t
 | Q8_0 | Convert signed byte quants to half and multiply by the half block scale. The 32-wide tile caches the second scale when there are two blocks and loads one scale for a trailing single block. |
 | Q4_0 | Unpack unsigned nibbles, subtract 8 in half and multiply by the half block scale. The 32-wide tile caches the second scale from the paired header. Segments beyond a trailing 32-weight block are zero-filled. |
 | MXFP4 | Read twice E2M1 from the 16-entry `T1_MXFP4` lookup table. Multiply in f32 by `+0.0f` for exponent byte `e < 2` or by `2^(e - 128)` for `e >= 2`, then narrow once to half. Codes `0x0` and `0x8` stage as `0x0000` for every exponent. For `e < 2`, positive entries also stage as `0x0000` and negative entries as `0x8000`. The 32-wide tile caches the second exponent when there are two blocks. |
-| NVFP4 | Use the same nibble decoder. Multiply by the stored f32 scale per 16 weights, then narrow once to half. The stored scale already includes the factor of one half from the UE4M3 decode. |
+| NVFP4 | Use the same nibble decoder. Cache the row's word-0 `f32` `row_scale_2` (and, for `BK = 32`, the 4-byte `d4` word across the two 32-weight halves of each 64-weight block), compute `s = t1_ue4m3_to_f32_half(d_byte) * row_scale_2` in f32 (`0-ULP` bit-identical to `reference::gguf::ue4m3_to_f32`), multiply in f32, then narrow once to half. |
 
 The generic `T1GgufLowBit::deq_word_half4` used for Q1_0, Q2_0 and PTQ1_0 extracts four codes
 with a single shift and mask, converts them to half, subtracts one and multiplies by the half scale.

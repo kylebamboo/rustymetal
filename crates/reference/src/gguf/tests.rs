@@ -139,7 +139,7 @@ fn plane_sizes_and_ids() {
             GgufFormat::IQ1S => 16,
             GgufFormat::IQ1M => 10,
             GgufFormat::TQ1_0 => 12,
-            GgufFormat::NVFP4 => 12,
+            GgufFormat::NVFP4 => 4,
             GgufFormat::Q1_0 => 16,
             GgufFormat::PTQ1_0 => 6,
             GgufFormat::Q5_0
@@ -230,20 +230,30 @@ fn nvfp4_known_block_and_tensor_scale() {
     let mut raw = vec![0x38, 0x40, 0x00, 0x7f];
     raw.extend([0xd5u8; 32]);
     let p = repack(GgufFormat::NVFP4, &raw, 1, 64).unwrap();
+    assert_eq!(p.meta.len(), 2, "compact NVFP4 meta is 1 + K/64 words per row");
+    assert_eq!(p.meta[0], 1.0_f32.to_bits());
+    assert_eq!(p.meta[1], u32::from_le_bytes([0x38, 0x40, 0x00, 0x7f]));
     for k in 0..64 {
         let kv = if k % 16 < 8 { 6.0f32 } else { -6.0 };
         assert_eq!(dequant_f32(GgufFormat::NVFP4, &p, 64, 0, k), kv * [0.5f32, 1.0, 0.0, 0.0][k / 16], "k {k}");
     }
-    // a tensor scale of 0.125 per row / per group of rows multiplies the planes exactly
+    // a tensor scale of 0.125 per row / per group of rows multiplies word 0 in place
     let two = [raw.clone(), raw].concat();
     let mut p2 = repack(GgufFormat::NVFP4, &two, 2, 64).unwrap();
     apply_nvfp4_scales(&mut p2.meta, 2, 64, &[0.125, 0.5]).unwrap();
     assert_eq!(dequant_f32(GgufFormat::NVFP4, &p2, 64, 0, 0), 6.0 * 0.5 * 0.125);
     assert_eq!(dequant_f32(GgufFormat::NVFP4, &p2, 64, 1, 25), -6.0 * 1.0 * 0.5);
+    // subnormal-like small weight_scale_2 (1e-4) keeps full f32 precision (no FP16 underflow)
+    let mut p_tiny = repack(GgufFormat::NVFP4, &two[..36], 1, 64).unwrap();
+    apply_nvfp4_scales(&mut p_tiny.meta, 1, 64, &[1e-4]).unwrap();
+    let want_tiny = crate::ops::mul(6.0, crate::ops::mul(ue4m3_to_f32(0x38), 1e-4));
+    assert_eq!(dequant_f32(GgufFormat::NVFP4, &p_tiny, 64, 0, 0).to_bits(), want_tiny.to_bits());
     assert!(apply_nvfp4_scales(&mut p2.meta, 2, 64, &[1.0, 1.0, 1.0]).is_err());
     assert_eq!(ue4m3_to_f32(0x01), 2f32.powi(-10));
     assert_eq!(ue4m3_to_f32(0x7e), 224.0);
+    assert_eq!(ue4m3_to_f32(0x80).to_bits(), 0.0f32.to_bits());
     assert_eq!(ue4m3_to_f32(0xb8), 0.5, "the sign bit is ignored");
+    assert_eq!(ue4m3_to_f32(0xff), 240.0);
 }
 
 #[test]
