@@ -1,12 +1,14 @@
 # Floating-Point Contract: NemoChonk (`nemochonk` / Mistral 5 Nano & Flash)
 
 This contract specifies the Tier-2 (`ExecMode::Exact`, `0-ULP` GPU == CPU == `crates/reference`)
-semantics for `Arch::NemoChonk` (`general.architecture = "nemochonk"`, Hugging Face
-`nemotron_shortcut`: Mistral 5 Nano 95B-A7B and Flash 422B-A24B).
+and Tier-1 (`ExecMode::Fast`, bounded) semantics for `Arch::NemoChonk`
+(`general.architecture = "nemochonk"`, Hugging Face `nemotron_shortcut`: Mistral 5 Nano 95B-A7B
+and Flash 422B-A24B).
 
-Every primitive in Slice 1 (`nemochonk-t2-exact`) executes exclusively through existing Tier-2
-primitives and `crates/reference::ops` with `0` new Metal shaders, producing bit-identical
-`to_bits()` outputs between `Device::Gpu` and `Device::Cpu`.
+In `ExecMode::Exact` (Tier 2), every primitive produces bit-identical `to_bits()` outputs between
+`Device::Gpu`, `Device::Cpu`, and `crates/reference`. In `ExecMode::Fast` (Tier 1), dedicated
+GDP, 2-matrix GGUF `ClampedReLU2`, and FP32 DSA decode fast paths run within the explicit bounds
+documented in §3–§5 and §7.
 
 ---
 
@@ -65,7 +67,7 @@ Operations (strictly `F32`, **no FMA**):
 
 ---
 
-## 3. Gated DeltaProduct (`GDP-3`) — Flattened `GatedDeltaRule`
+## 3. Gated DeltaProduct (`GDP-3`) — Native `GatedDeltaProduct` & `FastGatedDeltaProduct`
 
 Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_heads`: `24` Nano,
 `40` Flash; mismatch fails closed with `"nemochonk: gdp num_groups {g} must equal num_heads {h}"`),
@@ -99,25 +101,33 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
    - If `ssm.decay_min` (`< 0`) is present, clamp `g = min(max(g, decay_min), 0.0)`.
    - `alpha_0 = exp_f32(g)` (`[B, T, H]`).
    - `beta = R_dt(sigmoid_f32(b_f32))` widened to `F32` (**no `x2` multiplier**).
-5. **Flattened `T_eff = 3 * T` on `Prim::GatedDeltaRule`:**
+5. **Native `Prim::GatedDeltaProduct` (T2) & `Prim::FastGatedDeltaProduct` (T1):**
    - Recurrent state `S` has shape `[B, H, Dv=64, Dk=128]` (`F32`, `24.0 MiB` Nano / `50.0 MiB`
      Flash across all GDP layers; never triplicated).
-   - For each token `t` and step `r in 0..3`:
-     - `alpha_flat[t, 0] = alpha_0[t]`, `alpha_flat[t, 1] = 1.0`, `alpha_flat[t, 2] = 1.0`
-     - `q_flat[t, 0] = 0.0`, `q_flat[t, 1] = 0.0`, `q_flat[t, 2] = q_hat[t]`
-     - `k_flat[t, r] = k_hat[t, r]`, `v_flat[t, r] = v[t, r]`, `beta_flat[t, r] = beta[t, r]`
-   - Single `Array::try_gated_delta_rule` over `T_eff = 3 * T`; readout `y = y_flat[:, 2::3, :, :]`.
+   - Validates `Dk <= 256` (`"gdp: k_head_dim {dk} exceeds MAX_DK (256)"`), `R >= 1`
+     (`"gdp: num_householder ({nh}) must be >= 1"`), and `pad_mask` shape
+     (`"gdp: pad_mask shape {got:?} must match [{b}, {t}]"`).
+   - **T2 `Prim::GatedDeltaProduct` (`crates/kernels/src/msl/gdp.metal`, `Domain::LinearAttn`,
+     CPU twin `reference::linear_attention::gated_delta_product`):** Runs all `R` Householder steps
+     per token in registers (`s_t` multiplied by `alpha_0` on `r == 0` only, then `R` rank-1 updates
+     with `(k_hat[t, r], v[t, r], beta[t, r])`, and **one** query readout `dot_chain(q_hat[t], s_t)`
+     per token), bit-identical (`0-ULP`) to GPU, CPU, and Slice 1 flattened `GatedDeltaRule`.
+   - **T1 `Prim::FastGatedDeltaProduct` (`crates/kernels/src/msl/fast/gdp_t1.metal`,
+     `Domain::FastGdp`, `t1_gdp_` prefix, `0` SRAM, `0` register spills):** Vectorized `float4`
+     state registers (`NE4 = 1` for `Dk <= 128`, `1` col/SG for `T <= 4` and `CPS = 2` for `T > 4`;
+     scalar fallback for `Dk % 4 != 0`) using `simd_sum` + hardware FMA within each `r` step and
+     one `q` readout per token. Strictly T1 (`ExecMode::Fast` on GPU only).
    - `s_next` is detached (`s1.try_copy()?`) when snapshotted so `[state | y]` is never pinned.
-   - Speculative prefix slicing uses `m * 3` (`m = 1..T-1`) in `gdr_with_steps_r3`.
+   - Speculative prefix slicing slices axis 1 `0..m` (`m = 1..T-1`) in `gdp_with_steps`.
 6. **Pad-token bitwise invariance:**
-   - When `pad_mask` (`[B, T]`, `1` = pad, `0` = real; shape mismatch returns
-     `"gdp: pad_mask shape {got:?} must match [B, T]"`) is supplied:
-     - Pad rows zero `q, k, v` (`+0.0`), set `alpha_0 = 1.0`, `beta = +0.0`.
-     - `conv` window freezes across pad rows (carrying pre-pad 3 rows bit-identically).
-     - Recurrent state is guarded bitwise per batch row: `S = try_where(all_pad, S_old, S_new)`
-       (and per-step rollback when mixed pad/real rows exist so `(v - kv) * 0` cannot leak `NaN`
-       and `fma` cannot flip `-0.0`).
-     - Pad rows emit `+0.0` for `y` and mixer output.
+   - When `pad_mask` (`[B, T]`, non-zero = pad, `0` = real; shape mismatch returns
+     `"gdp: pad_mask shape {got:?} must match [{b}, {t}]"`) is supplied:
+     - `conv` window freezes across pad rows (carrying pre-pad `K-1` rows bit-identically).
+     - Both T2 `gdp.metal`, CPU `gated_delta_product`, and T1 `gdp_t1.metal` check `pad_mask`
+       natively inside the token loop: padded tokens skip reading `q/k/v/alpha/beta` completely
+       (so non-finite padded `k/v` cannot leak `NaN`), leave recurrent state `S` bit-identical
+       (preserving `-0.0`), and write `+0.0` to `y`.
+     - Pad rows emit `+0.0` for mixer output.
 7. **Post-recurrence gated group norm:**
    - Gate BEFORE norm: `g_y = mul(y, silu_f32(gate))` reshaped `[B, T, H, Dv]` (`num_groups == H`).
    - Per-head `RMSNorm(g_y, ones[Dv], eps = 1e-5)` reshaped `[B, T, H * Dv]`, multiplied by
@@ -135,6 +145,14 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
     exact), `r = maximum(t, +0.0)` (`relu`, canonical NaN on NaN), `out = mul(r, r)`, rounded to
     activation dtype.
   - Boundary values: `+inf -> 256.0`, `-inf -> +0.0`, `-0.0 -> +0.0`, `NaN -> canonical 0x7fc00000`.
+  - T1 fused 2-matrix GGUF `ClampedReLU2(c)` (`Prim::FastGatherGgufClampedRelu2`, strictly outside
+    T2 `ExecMode::Exact`): reuses existing 1-matrix `t1_moe_gguf_qmv`, `t1_moe_gguf_bucket_qmv`,
+    `t1_moe_gguf_mm16`, and `t1_moe_gguf_mm{32,64}` kernels (`0` new PSOs) via `P.aux == 2u` and
+    `c = as_type<float>(uint(P.w_ns))`, applying NaN-safe
+    `isnan(s) ? qNaN : (s <= 0 ? +0.0 : sq(c * fast::tanh(s / c > 15 ? 15 : s / c)))`
+    (`+inf -> c^2 = 256.0`, `-inf/-0 -> +0.0`, `NaN -> 0x7fc00000`). Interleaved Q4_0/Q4_K
+    fast paths (`use_moe_q40_il`/`use_moe_q4k_il`) remain gated to `P.aux <= 1u`. Output bound
+    `<= 256.0` guarantees `down_proj` `half` `As` tiles cannot overflow.
   - Used by routed experts, shared experts, and dense MLP blocks.
 - **Router (`router_bias_space = "score"` pinned):**
   - Refuse any `router_bias_space != "score"` fail-closed with
@@ -169,6 +187,10 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
       - `w = mul(indexer.proj(x)_f32, rsqrt(f32(D_idx * H_idx)))` (`[B, T_q, H_idx]`)
       - `scores[b, t, s] = sum_{h=0..H_idx-1} mul(w[b, t, h], relu(dot_chain(q[b, t, h], k[b, s])))`
         (left fold over `h = 0..H_idx - 1`).
+      - **T1 decode fast path (`T_q == 1`, `ExecMode::Fast`):** reshapes `[B, H_idx, D_idx]` @
+        `[B, D_idx, T_k]` (`b_rs == 1`, zero-copy transpose of `k_vis`) through `FastMatmul`,
+        dispatching existing `t1_dense_mv_kc_{m4,m8}_f32` (`100%` FP32, `0` `half`, `0` new MSL,
+        single `k_idx` read; `q_idx`/`k_idx` are never cast to `F16`/`BF16`).
       - Tiling: when `t_k > 4096` and `t_q > 64`, tile `t_q` into chunks of `<= 64` rows for
         `Prim::QsaSelect` (`r = 1`, `b_top = top_k`) to bound bitonic scratch memory.
       - Selection: top-`top_k` over causal-visible keys (`0..=offset + i`), ties lowest key index,
@@ -206,4 +228,11 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
 - **Tier T2 (`ExecMode::Exact`):** **`0-ULP`** (`to_bits()` identical) across `Device::Gpu`,
   `Device::Cpu`, and `crates/reference` for every NemoChonk primitive, pad-mask invariance, and
   `hf_to_gguf` BF16 trunk copy.
-- **Tier T1 (`ExecMode::Fast`, Slice 2):** Bounded, never cross-tier `0-ULP` tested against T2.
+- **Tier T1 (`ExecMode::Fast`, Slice 2):** Bounded, never cross-tier `0-ULP` tested against T2:
+  - `Prim::FastGatedDeltaProduct`: bounded FP32 (`simd_sum` + FMA) against T2 `GatedDeltaProduct`,
+    with exact bitwise pad invariance (`S_new == S_old`, `y == +0.0`, non-finite pad `k/v` isolated)
+    and `0` spills / `0` SRAM in `spillcheck`.
+  - `Prim::FastGatherGgufClampedRelu2` (`P.aux == 2u`, strictly outside T2): `<= 8 ULP` (`F32`),
+    `<= 3 * 2^-8` (`BF16`), `<= 3 * 2^-11 + 2 * 2^-24` (`F16`) for the fused `ClampedReLU2`
+    epilogue, `0` spills in `spillcheck`.
+  - T1 FP32 DSA decode (`t1_dense_mv_kc_{m4,m8}_f32`): 100% FP32 accumulation (`0` `half`).

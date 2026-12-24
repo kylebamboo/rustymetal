@@ -102,13 +102,16 @@ template <typename T, typename F>
         }
     }
 
-    const bool has_bias = (P.aux != 0u);
+    const bool has_bias = (P.aux == 1u);
+    const bool is_crelu2 = (P.aux == 2u);
+    const float clamp_c = is_crelu2 ? as_type<float>(uint(P.w_ns)) : 0.0f;
     const ulong b_base = has_bias ? (ulong(e) * P.n) : 0ul;
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         float sum = simd_sum(acc[r]);
         const uint col = n_base + r;
         if (lane == 0u && col < P.n) {
             if (has_bias) sum += t1_to_f32(BIAS[b_base + col]);
+            else if (is_crelu2) sum = t1_moe_clamped_relu2(sum, clamp_c);
             Y[ulong(row) * P.n + col] = t1_from_f32<T>(sum);
         }
     }

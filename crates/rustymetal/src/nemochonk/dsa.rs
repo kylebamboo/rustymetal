@@ -148,8 +148,6 @@ impl NemoChonkDsaIndexer {
         } else {
             k_store.try_slice(1, 0, t_k)?
         };
-        let k_4d = k_vis.try_reshape(&[b, 1, t_k, self.head_dim])?; // [B, 1, T_k, D_idx]
-        let k_t = k_4d.try_transpose(&[0, 1, 3, 2])?; // [B, 1, D_idx, T_k]
 
         let tile_q = if t_k > DSA_TILE_TK_THRESHOLD && t_q > DSA_SELECT_Q_TILE {
             DSA_SELECT_Q_TILE
@@ -160,7 +158,7 @@ impl NemoChonkDsaIndexer {
         let row_counts: Vec<usize> = (0..t_q).map(|i| (offset + i + 1).min(max_keys)).collect();
 
         if tile_q == t_q {
-            let s_vis = self.score_tile(&q, &w, &k_t, b, t_q, t_k)?;
+            let s_vis = self.score_tile(&q, &w, &k_vis, b, t_q, t_k, mm)?;
             let (key_idx, counts) = try_qsa_select(&s_vis, offset, t_k, 1, self.top_k, max_keys)?;
             return Ok((QsaSelection::Gathered { key_idx, counts, row_counts, max_keys }, next_k));
         }
@@ -174,7 +172,7 @@ impl NemoChonkDsaIndexer {
             let sub = end - start;
             let qs = q.try_slice(2, start, end)?;
             let ws = w.try_slice(2, start, end)?;
-            let s_sub = self.score_tile(&qs, &ws, &k_t, b, sub, t_k)?;
+            let s_sub = self.score_tile(&qs, &ws, &k_vis, b, sub, t_k, mm)?;
             let (ki, ci) = try_qsa_select(&s_sub, offset + start, t_k, 1, self.top_k, max_keys)?;
             idx_tiles.push(ki);
             cnt_tiles.push(ci);
@@ -188,16 +186,31 @@ impl NemoChonkDsaIndexer {
     }
 
     /// Strict FP32 score tile: `sum_{h=0..H_idx-1} mul(w_h, relu(q_h @ k^T))` (left fold).
+    /// On decode (`sub_q == 1`) under `MatmulImpl::Fast`, dispatches `[B, H_idx, D_idx] @ [B, D_idx, T_k]`
+    /// via `mm.matmul` (`FastMatmul`) so `t1_dense_mv_kc_{m4,m8}_f32` runs 100% in FP32 with a single
+    /// zero-copy `k_vis` transpose (never casting `q_idx` or `k_idx` to F16/BF16).
+    #[allow(clippy::too_many_arguments)]
     fn score_tile(
         &self,
         q: &Array,
         w: &Array,
-        k_t: &Array,
+        k_vis: &Array,
         b: usize,
         sub_q: usize,
         t_k: usize,
+        mm: crate::MatmulImpl,
     ) -> Result<Array> {
-        let qk = q.try_matmul(k_t)?; // [B, H_idx, sub_q, T_k] F32
+        let qk = if sub_q == 1 && mm == crate::MatmulImpl::Fast {
+            let q_3d = q.try_reshape(&[b, self.num_heads, self.head_dim])?;
+            let k_t_3d = k_vis.try_transpose(&[0, 2, 1])?;
+            mm.matmul(&q_3d, &k_t_3d)?
+                .try_reshape(&[b, self.num_heads, 1, t_k])?
+        } else {
+            let k_t = k_vis
+                .try_reshape(&[b, 1, t_k, self.head_dim])?
+                .try_transpose(&[0, 1, 3, 2])?;
+            q.try_matmul(&k_t)? // [B, H_idx, sub_q, T_k] F32
+        };
         let hs = qk.try_relu()?.try_binary(w, BinaryOp::Mul)?;
         let mut s_vis = hs.try_slice(1, 0, 1)?.try_reshape(&[b, sub_q, t_k])?;
         for h in 1..self.num_heads {
@@ -370,11 +383,8 @@ mod tests {
                 .try_binary(&Array::scalar(w_scale, dev)?, BinaryOp::Mul)?
                 .try_transpose(&[0, 2, 1])?
                 .try_reshape(&[1, h_idx, t_q, 1])?;
-            let k_t = k_store
-                .try_slice(1, 0, t_k)?
-                .try_reshape(&[1, 1, t_k, d_idx])?
-                .try_transpose(&[0, 1, 3, 2])?;
-            let s_full = idx.score_tile(&q, &w, &k_t, 1, t_q, t_k)?;
+            let k_vis = k_store.try_slice(1, 0, t_k)?;
+            let s_full = idx.score_tile(&q, &w, &k_vis, 1, t_q, t_k, MatmulImpl::Exact)?;
             let (ref_idx, ref_cnt) = try_qsa_select(&s_full, offset, t_k, 1, top_k, top_k)?;
             let ti = tiled_idx.to_bits()?;
             let tc = tiled_cnt.to_bits()?;
@@ -387,6 +397,26 @@ mod tests {
             }
         }
         assert_eq!(gpu_bits, cpu_bits, "tiled H_idx=4 QsaSelect GPU vs CPU must be 0-ULP identical");
+        Ok(())
+    }
+
+    #[test]
+    fn dsa_decode_fast_selects_t1_dense_mv_kc_m4_and_m8_f32() -> Result<()> {
+        for (h_idx, want) in [(4usize, "m4"), (8usize, "m8")] {
+            let (b, d_idx, cap, t_k) = (2usize, 128usize, 4096usize, 2049usize);
+            let q = Array::from_slice(&vec![0.1f32; b * h_idx * d_idx], &[b, 1, h_idx, d_idx], Device::Cpu)?
+                .try_transpose(&[0, 2, 1, 3])?
+                .try_reshape(&[b, h_idx, d_idx])?;
+            let k_store = Array::from_slice(&vec![0.2f32; b * cap * d_idx], &[b, cap, d_idx], Device::Cpu)?;
+            let k_t_3d = k_store.try_slice(1, 0, t_k)?.try_transpose(&[0, 2, 1])?;
+            let p = crate::eval::matmul_params(&q, &k_t_3d)?;
+            assert_eq!(p.b_rs, 1, "k_t_3d must be K-contiguous (zero-copy transpose)");
+            assert_eq!(
+                crate::eval::fast_matmul::decode_matvec_mr(&p, Dtype::F32, Dtype::F32),
+                Some(want),
+                "H_idx={h_idx} decode DSA must dispatch t1_dense_mv_kc_{want}_f32"
+            );
+        }
         Ok(())
     }
 }

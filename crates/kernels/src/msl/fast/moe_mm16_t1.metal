@@ -102,10 +102,15 @@ template <typename T, typename F>
                     }
                 }
             }
+            const bool is_crelu2 = (P.aux == 2u);
+            const float clamp_c = is_crelu2 ? as_type<float>(uint(P.w_ns)) : 0.0f;
             _Pragma("unroll") for (uint r = 0u; r < 3u; ++r) {
                 if (r < len) {
-                    const float tot = simd_sum(acc_s[r]);
-                    if (lane == 0u) Y[ulong(out_row[r]) * P.n + col_l] = t1_from_f32<T>(tot);
+                    float tot = simd_sum(acc_s[r]);
+                    if (lane == 0u) {
+                        if (is_crelu2) tot = t1_moe_clamped_relu2(tot, clamp_c);
+                        Y[ulong(out_row[r]) * P.n + col_l] = t1_from_f32<T>(tot);
+                    }
                 }
             }
         }
@@ -202,6 +207,8 @@ template <typename T, typename F>
     if (tid < len) smem.epi.row_id[tid] = rows[tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const bool is_crelu2 = (P.aux == 2u);
+    const float clamp_c = is_crelu2 ? as_type<float>(uint(P.w_ns)) : 0.0f;
     if ((P.n & 3u) == 0u) {
         constexpr uint BN4 = BN >> 2u; // 16 vec4s/row -> 256 total -> 2 iters/thread
         _Pragma("unroll") for (uint vidx = tid; vidx < BM * BN4; vidx += NT) {
@@ -209,7 +216,14 @@ template <typename T, typename F>
             const uint c4 = (vidx & 15u) << 2u;
             const uint gn = n0 + c4;
             if (r < len && gn < P.n) {
-                const float4 fv = *reinterpret_cast<threadgroup const float4*>(&smem.epi.Cs[r][c4]);
+                float4 fv = *reinterpret_cast<threadgroup const float4*>(&smem.epi.Cs[r][c4]);
+                if (is_crelu2) {
+                    fv = float4(
+                        t1_moe_clamped_relu2(fv.x, clamp_c),
+                        t1_moe_clamped_relu2(fv.y, clamp_c),
+                        t1_moe_clamped_relu2(fv.z, clamp_c),
+                        t1_moe_clamped_relu2(fv.w, clamp_c));
+                }
                 *reinterpret_cast<device vec<T, 4>*>(Y + ulong(smem.epi.row_id[r]) * P.n + gn) = vec<T, 4>(fv);
             }
         }
@@ -219,7 +233,9 @@ template <typename T, typename F>
             const uint c = idx & 63u;
             const uint gn = n0 + c;
             if (r < len && gn < P.n) {
-                Y[ulong(smem.epi.row_id[r]) * P.n + gn] = t1_from_f32<T>(smem.epi.Cs[r][c]);
+                float v = smem.epi.Cs[r][c];
+                if (is_crelu2) v = t1_moe_clamped_relu2(v, clamp_c);
+                Y[ulong(smem.epi.row_id[r]) * P.n + gn] = t1_from_f32<T>(v);
             }
         }
     }

@@ -23,6 +23,31 @@ pub fn clamped_relu2(x: &Array, clamp: f32) -> Result<Array> {
     r.try_binary(&r, BinaryOp::Mul)?.try_astype(dt)
 }
 
+impl Array {
+    /// Tier T1 fast fused `ClampedReLU2(clamp)(gather_gguf_matmul(w))` across all MoE row regimes
+    /// (`t1_moe_gguf_qmv`, `t1_moe_gguf_bucket_qmv`, `t1_moe_gguf_mm16`, `t1_moe_gguf_mm32`,
+    /// `t1_moe_gguf_mm64` via `P.aux == 2u`, 0 new PSOs). Strictly T1 (never called under
+    /// `ExecMode::Exact`). Falls back cleanly to `try_fast_gather_gguf_matmul` + `clamped_relu2`
+    /// on CPU or unsupported GGUF formats/shapes.
+    pub fn try_fast_gather_gguf_clamped_relu2(
+        &self,
+        idx: &Array,
+        w: &crate::GgufWeight,
+        clamp: f32,
+    ) -> Result<Array> {
+        if !clamp.is_finite() || clamp <= 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "nemochonk: ClampedReLU2 clamp {clamp} must be finite and > 0"
+            )));
+        }
+        if let Some(y) = crate::moe::try_fast_gather_gguf_clamped_relu2_op(self, idx, w, clamp)? {
+            return Ok(y);
+        }
+        let y = self.try_fast_gather_gguf_matmul(idx, w)?;
+        clamped_relu2(&y, clamp)
+    }
+}
+
 /// Dense `ClampedReLU2(16.0)` feed-forward block (`down(clamped_relu2(up(x)))`).
 pub struct NemoChonkDenseMlp {
     pub up: Linear,
@@ -118,7 +143,12 @@ impl NemoChonkMoe {
         let hb = latent_in
             .try_reshape(&[rows, 1, l_dim])?
             .try_broadcast_to(&[rows, self.top_k, l_dim])?;
-        let up_out = clamped_relu2(&self.up.forward_with(&hb, &idx, mm)?, self.relu_clamp)?;
+        let up_out = match (&self.up, mm) {
+            (Experts::Gguf { w }, crate::MatmulImpl::Fast) => {
+                hb.try_fast_gather_gguf_clamped_relu2(&idx, w, self.relu_clamp)?
+            }
+            _ => clamped_relu2(&self.up.forward_with(&hb, &idx, mm)?, self.relu_clamp)?,
+        };
         let down_f32 = experts_forward_f32(&self.down, &up_out, &idx, mm)?;
 
         // Combine FP32 routed latent partials (dot_chain FMA), rounding ONCE to `dt`, then RMSNorm.

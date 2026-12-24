@@ -372,6 +372,29 @@ impl GdrParams {
     }
 }
 
+/// Gated-DeltaProduct (GDP-R) recurrence dimensions. Mirrors `RxGdpParams` in `gdp.metal` and
+/// `T1GdpParams` in `msl/fast/gdp_t1.metal`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GdpParams {
+    pub b: u32,
+    pub t: u32,
+    pub r: u32,
+    pub hk: u32,
+    pub hv: u32,
+    pub dk: u32,
+    pub dv: u32,
+    pub has_pad: u32,
+}
+
+impl GdpParams {
+    pub const MSL_SIZE: usize = 32;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u32s(&[self.b, self.t, self.r, self.hk, self.hv, self.dk, self.dv, self.has_pad])
+            .0
+    }
+}
+
 /// Mamba2 scan dimensions. Mirrors `RxMamba2Params` in mamba2.metal.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Mamba2Params {

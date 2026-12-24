@@ -239,13 +239,24 @@ pub(crate) fn encode_gpu(
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherGgufMatmul(_)
         | Prim::FastGatherGgufMatmul(_)
+        | Prim::FastGatherGgufClampedRelu2 { .. }
         | Prim::GatherGgufMatmulT(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let n = node.shape()[2];
             let (e, k) = (inputs[2].shape()[0], x.shape()[2]);
             let mut p = gather_params(x, idx, e, n, k)?;
-            if matches!(prim, Prim::GatherGgufMatmul(_) | Prim::FastGatherGgufMatmul(_) | Prim::GatherGgufMatmulT(_)) {
+            if matches!(
+                prim,
+                Prim::GatherGgufMatmul(_)
+                    | Prim::FastGatherGgufMatmul(_)
+                    | Prim::FastGatherGgufClampedRelu2 { .. }
+                    | Prim::GatherGgufMatmulT(_)
+            ) {
                 p.w_es = gguf_expert_rows(&inputs[2])?;
+            }
+            if let Prim::FastGatherGgufClampedRelu2 { clamp_bits, .. } = prim {
+                p.aux = 2;
+                p.w_ns = i64::from(clamp_bits);
             }
             let rows = x.shape()[0] * x.shape()[1];
             // GGUF experts: the planes in buffers 1 and 2 (offsets in their own elements)
@@ -304,11 +315,14 @@ pub(crate) fn encode_gpu(
                 );
                 return Ok(1);
             }
-            if let Prim::FastGatherGgufMatmul(fmt) = prim
+            if let Prim::FastGatherGgufMatmul(fmt) | Prim::FastGatherGgufClampedRelu2 { fmt, .. } = prim
                 && !fast_bucket
                 && super::fast_dispatch::try_encode_qmv(ctx, enc, fmt, dt, inputs, ins, out, &p, n, k, rows)?
             {
                 return Ok(1);
+            }
+            if matches!(prim, Prim::FastGatherGgufClampedRelu2 { .. }) && !fast_bucket {
+                return Err(Error::Unsupported("FastGatherGgufClampedRelu2 requires T1 GGUF QMV support".into()));
             }
             if let Prim::GatherGgufMatmul(fmt) | Prim::FastGatherGgufMatmul(fmt) = prim
                 && !(matches!(prim, Prim::FastGatherGgufMatmul(_))
@@ -381,6 +395,9 @@ pub(crate) fn encode_gpu(
             )? {
                 return Ok(built + 1);
             }
+            if matches!(prim, Prim::FastGatherGgufClampedRelu2 { .. }) {
+                return Err(Error::Unsupported("FastGatherGgufClampedRelu2 requires T1 GGUF bucketed support".into()));
+            }
             if bm == MatmulParams::T1_MOE_MM16_BM {
                 return Err(Error::Internal("T2 MoE fallback received bm=16 bucket".into()));
             }
@@ -451,4 +468,34 @@ pub(crate) fn encode_gpu(
         }
         p => Err(Error::Internal(format!("{p:?} is not a MoE prim"))),
     }
+}
+
+/// Build a `Prim::FastGatherGgufClampedRelu2` node when the fused T1 GPU path is eligible,
+/// returning `Ok(None)` when the caller should fall back to unfused matmul + `clamped_relu2`.
+pub(crate) fn try_fast_gather_gguf_clamped_relu2_op(
+    x: &Array,
+    idx: &Array,
+    w: &crate::GgufWeight,
+    clamp: f32,
+) -> Result<Option<Array>> {
+    let (ins, shape) = x.gguf_gather_inputs(idx, w)?;
+    let (e, k) = (w.shape()[0], x.shape()[2]);
+    let rows = shape[0] * shape[1];
+    let can_fuse = x.device() == crate::Device::Gpu
+        && crate::eval::fast_norm::fast_fusion_caps().0
+        && crate::eval::fast_quant::supports_t1_fused_gguf(w.format())
+        && k > 0
+        && k.is_multiple_of(32)
+        && (!use_fast_bucketed_moe(rows, e)
+            || rows.div_ceil(MatmulParams::T1_MOE_MM16_BM).saturating_add(e) < 65535);
+    if !can_fuse {
+        return Ok(None);
+    }
+    Ok(Some(Array::op(
+        Prim::FastGatherGgufClampedRelu2 { fmt: w.format(), clamp_bits: clamp.to_bits() },
+        x.dtype(),
+        shape,
+        x.device(),
+        ins,
+    )?))
 }

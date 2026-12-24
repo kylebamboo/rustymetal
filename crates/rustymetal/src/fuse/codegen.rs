@@ -229,6 +229,9 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastTq4FlashDecodePaged { .. } => [56, 0],
         Prim::FastMoePermGguf { is_geglu, sigmoid_combine, .. } => [57, (u8::from(is_geglu) << 1) | u8::from(sigmoid_combine)],
         Prim::FastQkvRmsNormRope { flags, .. } => [58, flags],
+        Prim::FastGatherGgufClampedRelu2 { fmt, .. } => [59, fmt as u8],
+        Prim::GatedDeltaProduct => [60, 0],
+        Prim::FastGatedDeltaProduct => [61, 0],
         _ => [0xfe, 0],
     }
 }

@@ -1,7 +1,7 @@
-//! Gated DeltaProduct (`GDP-3`) mixer flattened onto `Prim::GatedDeltaRule` (`T_eff = R * T`)
-//! with causal depthwise `conv=4` + `SiLU`, L2-normalized `q, k`, gated group norm
-//! (`num_groups == num_heads`), `m * 3` speculative prefix capture, and bitwise pad-token
-//! invariance (`docs/FP_CONTRACT_NEMOCHONK.md` §3).
+//! Native Gated DeltaProduct (`GDP-3`) mixer (`Prim::GatedDeltaProduct` T2 exact,
+//! `Prim::FastGatedDeltaProduct` T1 fast) with causal depthwise `conv=4` + `SiLU`, L2-normalized
+//! `q, k`, gated group norm (`num_groups == num_heads`), speculative prefix capture, and native
+//! bitwise pad-token invariance (`docs/FP_CONTRACT_NEMOCHONK.md` §3).
 
 use super::config::NemoChonkGdpConfig;
 use super::lin_forward;
@@ -31,42 +31,49 @@ pub struct NemoChonkGdpLayer {
     pub eps: f32,
 }
 
-/// Flattened `R`-step `GatedDeltaRule` runner (`T_eff = R * T`), detaching `s_next` from the
-/// packed `[state | y]` output buffer and supporting `m * R` speculative prefix slicing (`m = 1..T`).
+/// Native `R`-step `GatedDeltaProduct` runner (`T2 Exact` or `T1 Fast` on GPU), detaching
+/// `s_next` from the packed `[state | y]` output buffer and supporting speculative prefix
+/// capture (`m = 1..T-1`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gdr_with_steps_r(
+pub(crate) fn gdp_with_steps(
     xp: &Array,
     kk: usize,
-    q_flat: &Array,
-    k_flat: &Array,
-    v_flat: &Array,
-    alpha_flat: &Array,
-    beta_flat: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    alpha: &Array,
+    beta: &Array,
     s0: &Array,
     t: usize,
-    r: usize,
+    use_fast: bool,
     capture_steps: bool,
 ) -> Result<(Array, Array, Vec<LinearState>)> {
-    let (s1, y_flat) = Array::try_gated_delta_rule(q_flat, k_flat, v_flat, alpha_flat, beta_flat, s0)?;
-    // Detach `s1` so caching `LinearState` never pins `[state | y_flat]`.
+    let run = |qi: &Array, ki: &Array, vi: &Array, ai: &Array, bi: &Array| {
+        if use_fast {
+            Array::try_fast_gated_delta_product(qi, ki, vi, ai, bi, s0, None)
+        } else {
+            Array::try_gated_delta_product(qi, ki, vi, ai, bi, s0, None)
+        }
+    };
+    let (s1, y) = run(q, k, v, alpha, beta)?;
+    // Detach `s1` so caching `LinearState` never pins `[state | y]`.
     let s_next = s1.try_copy()?;
     if !capture_steps || t <= 1 {
-        return Ok((s_next, y_flat, Vec::new()));
+        return Ok((s_next, y, Vec::new()));
     }
     let mut steps = Vec::with_capacity(t - 1);
     for step in 0..t - 1 {
         let m = step + 1;
-        let mr = m.checked_mul(r).ok_or_else(|| Error::Unsupported("gdp: m * r overflow".into()))?;
-        let qs = q_flat.try_slice(1, 0, mr)?;
-        let ks = k_flat.try_slice(1, 0, mr)?;
-        let vs = v_flat.try_slice(1, 0, mr)?;
-        let as_ = alpha_flat.try_slice(1, 0, mr)?;
-        let bs = beta_flat.try_slice(1, 0, mr)?;
-        let (sn, _) = Array::try_gated_delta_rule(&qs, &ks, &vs, &as_, &bs, s0)?;
+        let qs = q.try_slice(1, 0, m)?;
+        let ks = k.try_slice(1, 0, m)?;
+        let vs = v.try_slice(1, 0, m)?;
+        let as_ = alpha.try_slice(1, 0, m)?;
+        let bs = beta.try_slice(1, 0, m)?;
+        let (sn, _) = run(&qs, &ks, &vs, &as_, &bs)?;
         let conv_p = xp.try_slice(1, m, m + kk - 1)?.try_copy()?;
         steps.push(LinearState { conv: conv_p, s: sn.try_copy()? });
     }
-    Ok((s_next, y_flat, steps))
+    Ok((s_next, y, steps))
 }
 
 impl NemoChonkGdpLayer {
@@ -200,39 +207,19 @@ impl NemoChonkGdpLayer {
             .try_astype(Dtype::F32)?
             .try_reshape(&[b, t, r, hn])?;
 
-        // Flatten R steps per token onto T_eff = R * T:
-        // alpha = [alpha_0, 1, ..., 1], q = [0, ..., 0, q_hat].
-        let t_eff = t.checked_mul(r).ok_or_else(|| Error::Unsupported("gdp: T * R overflow".into()))?;
-        let (q_flat, alpha_flat) = if r == 1 {
-            (q_hat.try_reshape(&[b, t_eff, hn, dk])?, alpha_0.try_reshape(&[b, t_eff, hn])?)
-        } else {
-            let zq = Array::scalar(0.0, dev)?.try_broadcast_to(&[b, t, r - 1, hn, dk])?;
-            let qf = Array::try_concatenate(&[&zq, &q_hat.try_reshape(&[b, t, 1, hn, dk])?], 2)?
-                .try_reshape(&[b, t_eff, hn, dk])?;
-            let one_a = Array::scalar(1.0, dev)?.try_broadcast_to(&[b, t, r - 1, hn])?;
-            let af = Array::try_concatenate(&[&alpha_0.try_reshape(&[b, t, 1, hn])?, &one_a], 2)?
-                .try_reshape(&[b, t_eff, hn])?;
-            (qf, af)
-        };
-        let k_flat = k_hat.try_reshape(&[b, t_eff, hn, dk])?;
-        let v_flat = v_u.try_reshape(&[b, t_eff, hn, dv])?;
-        let beta_flat = beta.try_reshape(&[b, t_eff, hn])?;
-
+        // Native `GatedDeltaProduct` (`Prim::GatedDeltaProduct` T2 exact; `Prim::FastGatedDeltaProduct`
+        // T1 fast on GPU): single readout per token and native bitwise pad invariance.
+        let use_fast = mm == crate::MatmulImpl::Fast && dev == Device::Gpu;
         let (s_next, y, spec_steps) = if let Some(ref is_pad) = pad_bool {
-            let (sn, y_out) = self.recur_padded(
-                &q_flat, &k_flat, &v_flat, &alpha_flat, &beta_flat, &st.s, is_pad, b, t, r, hn, dk, dv, dev,
-            )?;
-            (sn, y_out, Vec::new())
+            let (s1, y_out) = if use_fast {
+                Array::try_fast_gated_delta_product(&q_hat, &k_hat, &v_u, &alpha_0, &beta, &st.s, Some(is_pad))?
+            } else {
+                Array::try_gated_delta_product(&q_hat, &k_hat, &v_u, &alpha_0, &beta, &st.s, Some(is_pad))?
+            };
+            (s1.try_copy()?, y_out, Vec::new())
         } else {
             let xp = xp_opt.ok_or_else(|| Error::Internal("gdp: missing unpadded xp".into()))?;
-            let (sn, y_flat, steps) = gdr_with_steps_r(
-                &xp, kk, &q_flat, &k_flat, &v_flat, &alpha_flat, &beta_flat, &st.s, t, r, capture_steps,
-            )?;
-            let y_out = y_flat
-                .try_reshape(&[b, t, r, hn, dv])?
-                .try_slice(2, r - 1, r)?
-                .try_reshape(&[b, t, hn, dv])?;
-            (sn, y_out, steps)
+            gdp_with_steps(&xp, kk, &q_hat, &k_hat, &v_u, &alpha_0, &beta, &st.s, t, use_fast, capture_steps)?
         };
 
         // Post-recurrence gated group norm (gate BEFORE norm; num_groups == num_heads):
@@ -285,58 +272,6 @@ impl NemoChonkGdpLayer {
         let refs: Vec<&Array> = outs.iter().collect();
         let co = if refs.len() == 1 { outs.swap_remove(0) } else { Array::try_concatenate(&refs, 1)? };
         Ok((co, conv_cur.try_copy()?))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn recur_padded(
-        &self,
-        q_flat: &Array,
-        k_flat: &Array,
-        v_flat: &Array,
-        alpha_flat: &Array,
-        beta_flat: &Array,
-        s0: &Array,
-        is_pad: &Array,
-        b: usize,
-        t: usize,
-        r: usize,
-        hn: usize,
-        dk: usize,
-        dv: usize,
-        dev: Device,
-    ) -> Result<(Array, Array)> {
-        let mut s_cur = s0.clone();
-        let zero_qk = Array::scalar(0.0, dev)?.try_broadcast_to(&[b, r, hn, dk])?;
-        let zero_v = Array::scalar(0.0, dev)?.try_broadcast_to(&[b, r, hn, dv])?;
-        let one_a = Array::scalar(1.0, dev)?.try_broadcast_to(&[b, r, hn])?;
-        let zero_b = Array::scalar(0.0, dev)?.try_broadcast_to(&[b, r, hn])?;
-        let zero_y = Array::scalar(0.0, dev)?.try_broadcast_to(&[b, 1, hn, dv])?;
-        let mut ys = Vec::with_capacity(t);
-        for tau in 0..t {
-            let lo = tau * r;
-            let hi = lo + r;
-            let pad_tau = is_pad.try_slice(1, tau, tau + 1)?; // [B, 1]
-            let pad_qk = pad_tau.try_reshape(&[b, 1, 1, 1])?.try_broadcast_to(&[b, r, hn, dk])?;
-            let pad_v = pad_tau.try_reshape(&[b, 1, 1, 1])?.try_broadcast_to(&[b, r, hn, dv])?;
-            let pad_ab = pad_tau.try_reshape(&[b, 1, 1])?.try_broadcast_to(&[b, r, hn])?;
-            let pad_s = pad_tau.try_reshape(&[b, 1, 1, 1])?.try_broadcast_to(&[b, hn, dv, dk])?;
-            let pad_y = pad_tau.try_reshape(&[b, 1, 1, 1])?.try_broadcast_to(&[b, 1, hn, dv])?;
-
-            let q_t = Array::try_where(&pad_qk, &zero_qk, &q_flat.try_slice(1, lo, hi)?)?;
-            let k_t = Array::try_where(&pad_qk, &zero_qk, &k_flat.try_slice(1, lo, hi)?)?;
-            let v_t = Array::try_where(&pad_v, &zero_v, &v_flat.try_slice(1, lo, hi)?)?;
-            let a_t = Array::try_where(&pad_ab, &one_a, &alpha_flat.try_slice(1, lo, hi)?)?;
-            let b_t = Array::try_where(&pad_ab, &zero_b, &beta_flat.try_slice(1, lo, hi)?)?;
-
-            let (s_cand, y_cand) = Array::try_gated_delta_rule(&q_t, &k_t, &v_t, &a_t, &b_t, &s_cur)?;
-            // Bitwise guard prevents (v - kv) * 0 NaN leak and fma -0.0 sign flip on pad rows.
-            s_cur = Array::try_where(&pad_s, &s_cur, &s_cand)?;
-            let y_last = y_cand.try_slice(1, r - 1, r)?;
-            ys.push(Array::try_where(&pad_y, &zero_y, &y_last)?);
-        }
-        let refs: Vec<&Array> = ys.iter().collect();
-        let y_out = if refs.len() == 1 { ys.swap_remove(0) } else { Array::try_concatenate(&refs, 1)? };
-        Ok((s_cur.try_copy()?, y_out))
     }
 
     /// Collect resident arrays for weight-bytes accounting.

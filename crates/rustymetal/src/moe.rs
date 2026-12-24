@@ -28,7 +28,7 @@ mod route_v3;
 mod vjp;
 
 pub(crate) use cpu::{par_map, run_cpu};
-pub(crate) use dispatch::encode_gpu;
+pub(crate) use dispatch::{encode_gpu, try_fast_gather_gguf_clamped_relu2_op};
 pub(crate) use fast_dispatch::{is_moe_q40_decode, is_moe_q4k_decode};
 pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe, V3RoutingConfig};
 pub use route_v3::route_v3;
@@ -100,7 +100,7 @@ pub(crate) const fn moe_bucket_tile_m(prim: Prim, rows: usize, e: usize, k: usiz
     match prim {
         Prim::FastGatherGgufAct { .. } => MatmulParams::T1_MOE_MM16_BM,
         Prim::FastGatherGgufSwiGluOai { .. } | Prim::FastGatherGgufMatmulBias(_) => MatmulParams::SMALL_TILE_M,
-        Prim::FastGatherGgufMatmul(fmt)
+        Prim::FastGatherGgufMatmul(fmt) | Prim::FastGatherGgufClampedRelu2 { fmt, .. }
             if use_fast_gguf_bucketed(fmt, rows, e, k, has_simdgroup_f16)
                 && rows <= e.saturating_mul(GATHER_MM16_ROWS_PER_EXPERT) =>
         {
@@ -183,6 +183,7 @@ pub(crate) fn bucket_spec(
             | Prim::FastGatherGgufAct { .. }
             | Prim::FastGatherGgufSwiGluOai { .. }
             | Prim::FastGatherGgufMatmulBias(_)
+            | Prim::FastGatherGgufClampedRelu2 { .. }
             | Prim::GatherGgufMatmulT(_)
     );
     if !is_gather {
@@ -202,7 +203,8 @@ pub(crate) fn bucket_spec(
         }
         Prim::FastGatherGgufAct { fmt, .. }
         | Prim::FastGatherGgufSwiGluOai { fmt, .. }
-        | Prim::FastGatherGgufMatmulBias(fmt) => {
+        | Prim::FastGatherGgufMatmulBias(fmt)
+        | Prim::FastGatherGgufClampedRelu2 { fmt, .. } => {
             fast_bucket
                 && k > 0
                 && k.is_multiple_of(32)
@@ -216,6 +218,7 @@ pub(crate) fn bucket_spec(
             Prim::FastGatherGgufAct { .. }
                 | Prim::FastGatherGgufSwiGluOai { .. }
                 | Prim::FastGatherGgufMatmulBias(_)
+                | Prim::FastGatherGgufClampedRelu2 { .. }
         )
     {
         return Ok(None);
@@ -592,7 +595,7 @@ impl Array {
     }
 
     /// The inputs [x, idx, qs, meta] and output shape [T, slots, N] of a GGUF gathered matmul.
-    fn gguf_gather_inputs(&self, idx: &Array, w: &GgufWeight) -> Result<(Vec<Array>, Vec<usize>)> {
+    pub(super) fn gguf_gather_inputs(&self, idx: &Array, w: &GgufWeight) -> Result<(Vec<Array>, Vec<usize>)> {
         let &[e, n, k] = w.shape() else {
             return Err(invalid(format!("gather_gguf_matmul: experts of shape {:?} must be [E, N, K]", w.shape())));
         };

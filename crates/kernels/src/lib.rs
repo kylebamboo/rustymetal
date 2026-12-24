@@ -16,7 +16,7 @@ pub mod probe;
 use archive::{open_pipeline_archive, schedule_background_archive_flush};
 pub use domains::{PRELUDE, SOURCES};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
-pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvPagedParams, KvParams, KvTq4Params, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams, T1Tq4DecodeParams};
+pub use params::{AttnParams, FlashParams, GatherParams, GdpParams, GdrParams, KvPagedParams, KvParams, KvTq4Params, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams, T1Tq4DecodeParams};
 
 pub fn full_source() -> String {
     source_of(|_| true)
@@ -549,6 +549,9 @@ mod tests {
         let g = GdrParams { b: 1, t: 2, hk: 3, hv: 4, dk: 5, dv: 6 };
         assert_eq!(g.to_bytes().len(), GdrParams::MSL_SIZE);
         assert_eq!(echo(&ctx, "gdr_params_layout", &g.to_bytes(), 6), vec![GdrParams::MSL_SIZE as u32, 1, 2, 3, 4, 5, 6]);
+        let gp = GdpParams { b: 1, t: 2, r: 3, hk: 4, hv: 8, dk: 128, dv: 64, has_pad: 1 };
+        assert_eq!(gp.to_bytes().len(), GdpParams::MSL_SIZE);
+        assert_eq!(echo(&ctx, "gdp_params_layout", &gp.to_bytes(), 8), vec![GdpParams::MSL_SIZE as u32, 1, 2, 3, 4, 8, 128, 64, 1]);
         let m2 = Mamba2Params { b: 1, t: 2, g: 3, h: 4, n: 5, p: 6 };
         assert_eq!(m2.to_bytes().len(), Mamba2Params::MSL_SIZE);
         assert_eq!(echo(&ctx, "mamba2_params_layout", &m2.to_bytes(), 6), vec![Mamba2Params::MSL_SIZE as u32, 1, 2, 3, 4, 5, 6]);
@@ -616,6 +619,7 @@ mod tests {
             (Domain::FastGlm5, "t1_mhc_pre_mix_f32"),
             (Domain::Tq4Kv, "kv_tq4_encode_f32"),
             (Domain::FastTq4, "t1_tq4_flash_decode_d64_f32"),
+            (Domain::FastGdp, "t1_gdp_f32_vec4_c1_e1"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let ctx1 = Context::new().unwrap();
