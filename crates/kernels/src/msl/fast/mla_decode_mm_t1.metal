@@ -1,20 +1,16 @@
-// Tier T1 `simdgroup_matrix` MLA decode attention (`ExecMode::Fast`, `tq == 1`, `dk` and `dv` multiples of 64,
-// `dk <= 576`, f16 latent, or bf16 latent on Apple9+). Depends on `struct T1MlaParams` declared earlier in `mla_attn_t1.metal`
-// (`FAST_SOURCES` order) and writes the same split partials (`[m, l, o[dv]]` per head and split), so
-// `t1_attn_mla_reduce` merges them unchanged.
+// Tier T1 `simdgroup_matrix` MLA decode attention (`ExecMode::Fast`, `tq in 1..=4`, `dk` and `dv` multiples of 64,
+// `dk <= 576`, f16 latent, or bf16 latent on Apple9+). Depends on `struct T1MlaParams` and `t1_mla_is_nan` declared
+// earlier in `mla_attn_t1.metal` (`FAST_SOURCES` order) and writes the same split partials (`[m, l, o[dv]]` per
+// flattened `(h, qi)` row and split), so `t1_attn_mla_reduce` merges them unchanged.
 //
-// One threadgroup owns 8 heads (the M dimension of every 8x8 tile), one batch element and one split of the keys, so
-// each latent row is read by `ceil(H / 8)` threadgroups (not once per head) and only once inside a threadgroup:
-// simdgroup `s` owns a 64-column slice of the row (`dk / 64` simdgroups), loads it from device memory with 16-byte
-// lane loads (kept in registers across the softmax), restages it through a private threadgroup tile and
-// feeds it to the matrix unit as K (scores) and again as V (output). The staged tile keeps the latent's own element type
-// (half for an f16 latent, bfloat for a bf16 latent), so no latent value is ever rounded or range-limited on the way in.
-//   scores^T [8 keys x 8 heads] partial = K tile * Q^T tile   (per simdgroup, over its slice; two accumulator
-//   chains; summed across simdgroups through threadgroup memory), softmax per head (simdgroup h, lane = key),
-//   P to threadgroup memory, O [8 heads x 8 cols] += P [8 heads x 8 keys] * V tile  (simdgroups `s < dv / 64`).
-// Keys past the end of the split reuse the last valid row (loads stay in bounds) and get probability zero.
-// Q is staged as float (the B operand of the scores product); P is float; scores, the probabilities' sums and the
-// output accumulate in float.
+// One threadgroup owns 8 contiguous `(h, qi)` rows (`r = h * tq + qi`, the M dimension of every 8x8 tile), one batch
+// element and one split of the keys, dispatched over grid `(ceil(H * tq / 8), splits, B)` so row-groups share each
+// latent split in SLC. Inside a threadgroup, simdgroup `s` owns a 64-column slice (`dk / 64` simdgroups), loads it
+// from device memory with 16-byte lane loads (kept in registers across softmax), restages it through a private
+// threadgroup tile and feeds it to the matrix unit as K (scores) and V (output). For causal `tq > 1`, Phase A runs
+// the unmasked `simdgroup_matrix` loop over `[k_lo, min(k_hi, offset + 1))` (identical to `tq == 1`), stores `o_acc`
+// to `partials`, and Phase B runs a post-store `<= 3`-key diagonal epilogue over `[max(k_lo, offset + 1), k_hi)`
+// reusing freed `Sp` and `Dm` (0 B extra SRAM, 0 extra hot regs, exact causal NaN isolation).
 
 #define MM_BK 32u      // keys per block (4 key tiles)
 #define MM_KT 4u
@@ -35,54 +31,67 @@ template <typename QT, typename KVT>
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr float NEG_LARGE = -3.402823466e+38f;
 
-    const uint sp = tg.x;
-    const uint head0 = tg.y * 8u;
+    const uint row_group = tg.x;
+    const uint sp = tg.y;
     const uint b = tg.z;
-    if (sp >= P.splits || head0 >= P.h || b >= P.b) return;
-    const uint nh = min(8u, P.h - head0);
+    const uint n_rows = P.h * P.tq;
+    const uint r0 = row_group * 8u;
+    if (sp >= P.splits || r0 >= n_rows || b >= P.b) return;
+    const uint nr = min(8u, n_rows - r0);
     const uint nsg = P.dk >> 6;
     const uint nsgv = P.dv >> 6;
 
-    const uint k_end = (P.causal != 0u) ? uint(min(ulong(P.tk), ulong(P.offset) + 1ul)) : P.tk;
+    const uint k_end = (P.causal != 0u)
+        ? uint(min(ulong(P.tk), ulong(P.offset) + ulong(P.tq)))
+        : P.tk;
     const uint chunk = (((k_end + P.splits - 1u) / P.splits) + (BK - 1u)) & ~(BK - 1u);
     const uint k_lo = sp * chunk;
     const uint k_hi = min(k_end, k_lo + chunk);
 
     const ulong part_stride = ulong(P.dv) + 2ul;
-    const ulong row0 = ulong(b) * P.h + head0;
+    const ulong row0 = ulong(b) * ulong(n_rows) + ulong(r0);
     device float* p_row0 = partials + (row0 * P.splits + sp) * part_stride;
     const ulong row_step = ulong(P.splits) * part_stride;
 
     if (k_lo >= k_hi) {
-        if (sg_id == 0u && lane < nh) {
+        if (sg_id == 0u && lane < nr) {
             p_row0[ulong(lane) * row_step] = NEG_LARGE;
             p_row0[ulong(lane) * row_step + 1ul] = 0.0f;
         }
         return;
     }
 
-    alignas(16) threadgroup float Sp[2u * MM_MAXSG * 8u * BK]; // [chain][simdgroup][head][key] partial scores (flat)
-    alignas(16) threadgroup float Pt[2u][8u * BK];             // [parity][head][key] probabilities
-    alignas(16) threadgroup float Dm[2u][64];                 // [parity] diagonal of the rescale factors
+    const uint k_common_hi = (P.causal != 0u && P.tq > 1u)
+        ? uint(min(ulong(k_hi), ulong(P.offset) + 1ul))
+        : k_hi;
+    const uint k_diag_lo = max(k_lo, k_common_hi);
+
+    alignas(16) threadgroup float Sp[2u * MM_MAXSG * 8u * BK]; // [chain][simdgroup][row][key] partial scores (flat)
+    alignas(16) threadgroup float Pt[2u][8u * BK];             // [parity][row][key] probabilities
+    alignas(16) threadgroup float Dm[2u][64];                  // [parity] diagonal of the rescale factors
     alignas(16) threadgroup KVT Kst[MM_MAXSG][8u * 72u];
     threadgroup float Mst[8];
     threadgroup float Lst[8];
     for (uint i = sg_id * 32u + lane; i < 128u; i += nsg * 32u) Dm[i >> 6][i & 63u] = 0.0f;
+    if (sg_id == 0u && lane < 8u) {
+        Mst[lane] = NEG_LARGE;
+        Lst[lane] = 0.0f;
+    }
 
     const uint qid = lane >> 2;
     const uint fm = (qid & 4u) + ((lane >> 1) & 3u);                // key row of the 8x8 fragment this lane owns
     const uint pi = (((qid & 2u) * 2u) + (lane & 1u) * 2u) >> 1;    // 16-byte piece (8 columns) of a 32-column group
     threadgroup KVT* kst = &Kst[sg_id][0];
+    const ulong qb = P.q_off + row0 * P.dk;
 
-    // Q^T tiles for this simdgroup's 64-column slice (B operand: row = latent column, column = head)
+    // Q^T tiles for this simdgroup's 64-column slice (B operand: row = latent column, column = flattened row)
     simdgroup_float8x8 qt[8];
-    {
+    if (k_lo < k_common_hi) {
         threadgroup float* qf = &Sp[0] + sg_id * 512u; // staging for the float query tile; Sp is idle until the barrier below
-        const ulong qb = P.q_off + row0 * P.dk;
         for (uint e = lane; e < 8u * 64u; e += 32u) {
             const uint r = e >> 6;
             const uint c = e & 63u;
-            qf[r * 64u + c] = (r < nh) ? t1_to_f32(Q[qb + ulong(r) * P.dk + sg_id * 64u + c]) : 0.0f;
+            qf[r * 64u + c] = (r < nr) ? t1_to_f32(Q[qb + ulong(r) * P.dk + sg_id * 64u + c]) : 0.0f;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         _Pragma("unroll") for (uint j = 0; j < 8u; ++j) simdgroup_load(qt[j], qf + j * 8u, 64u, ulong2(0, 0), true);
@@ -100,14 +109,14 @@ template <typename QT, typename KVT>
     uint4 raw[KT][2];
     bool first = true;
     uint par = 0u;
-    for (uint k0 = k_lo; k0 < k_hi; k0 += BK) {
+    for (uint k0 = k_lo; k0 < k_common_hi; k0 += BK) {
         _Pragma("unroll") for (uint kt = 0; kt < KT; ++kt) {
-            const uint key = min(k0 + kt * 8u + fm, k_hi - 1u);
+            const uint key = min(k0 + kt * 8u + fm, k_common_hi - 1u);
             device const KVT* rp = lane_col + ulong(key) * dk;
             raw[kt][0] = *reinterpret_cast<device const uint4*>(rp);
             raw[kt][1] = *reinterpret_cast<device const uint4*>(rp + 32u);
         }
-        const uint nvalid = min(BK, k_hi - k0);
+        const uint nvalid = min(BK, k_common_hi - k0);
 
         _Pragma("unroll") for (uint kt = 0; kt < KT; ++kt) {
             *reinterpret_cast<threadgroup uint4*>(kst + fm * 72u + pi * 8u) = raw[kt][0];
@@ -186,21 +195,114 @@ template <typename QT, typename KVT>
         par ^= 1u;
     }
 
-    if (sg_id == 0u && lane < nh) {
-        p_row0[ulong(lane) * row_step] = Mst[lane];
-        p_row0[ulong(lane) * row_step + 1ul] = Lst[lane];
-    }
-    if (sg_id < nsgv) {
+    // Store Phase A outputs before Phase B (`o_acc`, `raw`, `qt` are dead; `Sp` & `Dm` are free after barrier).
+    if (!first && sg_id < nsgv) {
         threadgroup float* ot = &Sp[sg_id * 64u]; // every simdgroup is past its last Sp read (barrier above)
         _Pragma("unroll") for (uint j = 0; j < 8u; ++j) {
             simdgroup_store(o_acc[j], ot, 8);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint e = lane; e < 64u; e += 32u) {
                 const uint r = e >> 3;
-                if (r < nh) p_row0[ulong(r) * row_step + 2ul + sg_id * 64u + j * 8u + (e & 7u)] = ot[e];
+                if (r < nr) p_row0[ulong(r) * row_step + 2ul + sg_id * 64u + j * 8u + (e & 7u)] = ot[e];
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
+    }
+
+    // Phase B: post-store `<= 3`-key causal diagonal epilogue (`k_diag_lo .. k_hi`, uniform across TG).
+    // Masked causal keys never enter Q·K or P·V, preserving exact causal NaN isolation with 0 B extra SRAM.
+    if (k_diag_lo < k_hi) {
+        const float qnan = as_type<float>(0x7fc00000u);
+        const ulong kv_base = P.kv_off + ulong(b) * P.kv_bs + ulong(sg_id) * 64ul;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u && lane < nr) {
+            Dm[1][lane] = (!first) ? 1.0f : 0.0f;
+        }
+        for (uint kd = k_diag_lo; kd < k_hi; ++kd) {
+            device const KVT* kv_sg = KV_lat + kv_base + ulong(kd) * ulong(dk);
+            const float kv0 = t1_to_f32(kv_sg[lane]);
+            const float kv1 = t1_to_f32(kv_sg[32u + lane]);
+            const bool kv_nan = t1_mla_is_nan(kv0) || t1_mla_is_nan(kv1);
+            for (uint lr = 0u; lr < nr; ++lr) {
+                const uint qi = (r0 + lr) % P.tq;
+                if (ulong(kd) < min(ulong(P.tk), ulong(P.offset) + ulong(qi) + 1ul)) {
+                    device const QT* q_sg = Q + qb + ulong(lr) * ulong(dk) + ulong(sg_id) * 64ul;
+                    const float q0 = t1_to_f32(q_sg[lane]);
+                    const float q1 = t1_to_f32(q_sg[32u + lane]);
+                    const float prod = fma(q0, kv0, q1 * kv1);
+                    const float partial = simd_sum(prod);
+                    const bool d_nan = simd_any(kv_nan || t1_mla_is_nan(q0) || t1_mla_is_nan(q1) || t1_mla_is_nan(prod) || t1_mla_is_nan(partial));
+                    if (lane == 0u) {
+                        Sp[sg_id * 8u + lr] = d_nan ? qnan : partial;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id == 0u && lane < nr) {
+                const uint lr = lane;
+                const uint qi = (r0 + lr) % P.tq;
+                if (ulong(kd) < min(ulong(P.tk), ulong(P.offset) + ulong(qi) + 1ul)) {
+                    float sc = 0.0f;
+                    bool any_nan = false;
+                    for (uint s2 = 0u; s2 < nsg; ++s2) {
+                        const float p = Sp[s2 * 8u + lr];
+                        if (t1_mla_is_nan(p)) any_nan = true;
+                        sc += p;
+                    }
+                    sc *= P.scale;
+                    if (t1_mla_is_nan(sc)) any_nan = true;
+                    const float m_old = Mst[lr];
+                    const float l_old = Lst[lr];
+                    const bool prev_nan = t1_mla_is_nan(m_old) || t1_mla_is_nan(l_old);
+                    if (any_nan || prev_nan) {
+                        Mst[lr] = qnan;
+                        Lst[lr] = qnan;
+                        Dm[0][lr] = 0.0f;
+                        Dm[0][8u + lr] = qnan;
+                        Dm[0][16u + lr] = 1.0f;
+                        Dm[1][lr] = 1.0f;
+                    } else {
+                        const bool has_prev = (Dm[1][lr] != 0.0f);
+                        const float new_m = has_prev ? max(m_old, sc) : sc;
+                        const float al = has_prev ? fast::exp2((m_old - new_m) * LOG2E) : 0.0f;
+                        const float pv = fast::exp2((sc - new_m) * LOG2E);
+                        const bool step_nan = t1_mla_is_nan(new_m) || t1_mla_is_nan(al) || t1_mla_is_nan(pv);
+                        Mst[lr] = step_nan ? qnan : new_m;
+                        Lst[lr] = step_nan ? qnan : (has_prev ? (l_old * al + pv) : pv);
+                        Dm[0][lr] = al;
+                        Dm[0][8u + lr] = step_nan ? qnan : pv;
+                        Dm[0][16u + lr] = has_prev ? 2.0f : 1.0f;
+                        Dm[1][lr] = 1.0f;
+                    }
+                } else {
+                    Dm[0][16u + lr] = 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_id < nsgv) {
+                for (uint lr = 0u; lr < nr; ++lr) {
+                    const float mode = Dm[0][16u + lr];
+                    if (mode != 0.0f) {
+                        const float al = Dm[0][lr];
+                        const float pv = Dm[0][8u + lr];
+                        device float* dst = p_row0 + ulong(lr) * row_step + 2ul + ulong(sg_id) * 64ul;
+                        if (mode > 1.5f) {
+                            dst[lane] = fma(pv, kv0, dst[lane] * al);
+                            dst[32u + lane] = fma(pv, kv1, dst[32u + lane] * al);
+                        } else {
+                            dst[lane] = pv * kv0;
+                            dst[32u + lane] = pv * kv1;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (sg_id == 0u && lane < nr) {
+        p_row0[ulong(lane) * row_step] = Mst[lane];
+        p_row0[ulong(lane) * row_step + 1ul] = Lst[lane];
     }
 }
 

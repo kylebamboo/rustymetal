@@ -57,21 +57,30 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   of K slices): the K order differs from Exact, GPU against CPU is not bit-equal there, and a model that amplifies
   reordering (Qwen4: 12-chunk KLD 0.01 from Exact either way) moves within that noise. Measured in
   [PERFORMANCE_NOTES.md](PERFORMANCE_NOTES.md#qwen4-prefill-qwen35-35b-a3b-style-hybrid-december-2026).
-  The MLA decode on `tq == 1` (`mla_decode_mm_t1.metal`, December 2026) is a `simdgroup_matrix` kernel with 8 heads per
-  threadgroup: the query stays float, the staged latent rows keep the latent's own type (half for an f16 latent, bfloat for a
+  The MLA decode on `tq in 1..=4` (`mla_decode_mm_t1.metal`, December 2026) is a `simdgroup_matrix` kernel flattening
+  contiguous `(h, qi)` rows (`r = h * tq + qi`, whole-head scratch chunks) into 8-row tiles over grid
+  `(ceil(H * tq / 8), splits, B)` so row-groups share each latent split in SLC: the query stays float, the staged latent rows keep the latent's own type (half for an f16 latent, bfloat for a
   bf16 latent, which needs Apple9+; nothing is narrowed, so values outside the half range stay finite), scores and the output accumulate in float,
   scores are summed across simdgroups in a fixed order and keys are consumed in 32-key blocks, so its bits differ
-  from the scalar split-K kernel and from Exact (deterministic: fixed order, no atomics). Tolerance tests against the
-  Exact tier: `tests/attention_fast/mla_decode_splitk.rs`. It needs a f16 / bf16 latent, `dk` and `dv` multiples of 64 with `dk <= 576`, a latent element offset `kv_off % 8 == 0`, and at least 4096 visible keys (the default of `MIN_KEYS`), so a decode changes
-  kernel (and last bits) when the visible keys reach 4096. Fast MLA queries with `2 <= tq < 16` use `t1_attn_mla_splitk`.
+  from the scalar split-K kernel and from Exact (deterministic: fixed order, no atomics). For causal multi-query verify
+  (`tq in 2..=4`), a 2-phase causal split runs the unmasked `simdgroup_matrix` loop over common keys `[k_lo, min(k_hi, offset + 1))`
+  (leaving `tq == 1` bit-identical) followed by a post-store `<= 3`-key diagonal epilogue over `[max(k_lo, offset + 1), k_hi)`
+  so masked causal keys never enter `Q·K` or `P·V` (exact causal NaN isolation). Tolerance tests against the
+  Exact tier: `tests/attention_fast/mla_decode_splitk.rs` and `tests/single_pass_verify_kv.rs`. It needs a f16 / bf16 latent, `dk` and `dv` multiples of 64 with `dk <= 576`, a latent element offset `kv_off % 8 == 0`, and at least 4096 visible keys (the default of `MIN_KEYS`, where `k_end = min(tk, offset + tq)` for causal), so a decode changes
+  kernel (and last bits) when the visible keys reach 4096. Fast MLA queries with `5 <= tq < 16` (or ineligible `1..=4` calls) use `t1_attn_mla_splitk`.
   Starting at `tq == 16`, the Q-tiled MLA prefill path takes precedence when `dk <= 576` and the GPU supports
   `simdgroup_f16_f32`. A verify row can differ in the last bits from the same token decoded alone.
   Speculative acceptance compares the target's verify logits with the draft (`spec.rs`, `serve`). The logprob
   paths read the logits of the pass that produced the token. `RUSTYMETAL_MLA_SCALAR=1` forces split-K for Fast MLA decode.
   `RUSTYMETAL_MLA_MM_MIN_KEYS` overrides the 4096-key floor with a minimum of 1. Both knobs are read once per process.
-  The flash decode applies from the first key: until December 2026 a Fast-mode decode of up to 4 rows over
-  fewer than 256 keys ran the T2 flash decode, so every Fast-mode model with head dim 64, 128, 256 or 512
-  changed bits (not tier) for contexts under 256 tokens; Exact and `--cpu` did not.
+  The flash decode applies from the first key: `tq == 1` (plus Q8 and gated decode) runs `t1_attn_flash_decode_*`, while
+  dense ungated multi-query verify (`tq in 2..=4`, `D in {64, 128, 256, 512}`, `tk > 0`, `h % hkv == 0`, `b * hkv <= 65535`)
+  runs `t1_attn_flash_decode_mq_d{D}_{dt}` (`flash_decode_mq_t1.metal`), packing `RT = 4` (`D in {64, 128, 256}`) or
+  `RT = 2` (`D = 512`) contiguous `(g, qi)` rows per KV-head tile over grid `(ceil(g * tq / RT), splits, b * hkv)` with
+  aliased `Smem[4][D]`, an unbranched core window + per-row masked boundaries (exact causal/window NaN isolation), and the
+  shared `t1_attn_flash_decode_reduce` / `direct_out` (`t1_store_exact<QT>(0x7fc00000)` on empty/NaN) epilogue. Until
+  December 2026 a Fast-mode decode of up to 4 rows over fewer than 256 keys ran the T2 flash decode, so every Fast-mode
+  model with head dim 64, 128, 256 or 512 changed bits (not tier) for contexts under 256 tokens; Exact and `--cpu` did not.
 - **Fast Q4_K decode:** Single-token decode (dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal`) uses the 8-lanes/SB
   (`sb = lane >> 3; sb += 4u`) localized per-super-block regrouped sequence
   (`d*(sc0*dot_lo + sc1*dot_hi) - dmin*(m0*x_sum_lo + m1*x_sum_hi)` in `f32`, pairwise 16-elem dots/sums,
@@ -86,7 +95,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
-  `flash_decode_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, and the other attention shaders),
+  `flash_decode_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).

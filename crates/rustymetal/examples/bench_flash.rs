@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // example
 //! GPU time of one attention call, default (exact) vs opt-in flash, at decode and prefill
 //! shapes. Variants interleaved in every repetition (the GPU may be shared): min / median.
-//! `cargo run --release -p rustymetal --example bench_flash -- [heads] [kv-heads] [reps] [--depth=8192,32768] [--d=128] [--flash-only] [--fast] [--f32]`
+//! `cargo run --release -p rustymetal --example bench_flash -- [heads] [kv-heads] [reps] [--depth=8192,32768] [--d=128] [--tq=4] [--flash-only] [--fast] [--f32]`
 //! `--depth`: instead of the default shapes, a 2048-token prefill chunk (Tq 2048) at each cache
 //! depth (Tk = depth + 2048, causal offset = depth), as a chunked long-context prefill runs it.
 //! `BENCH_HASH=1`: also print a hash of each shape's flash output bits (a reschedule must keep it).
@@ -10,7 +10,25 @@ use rustymetal::{Array, AttnMask, Device, Dtype, alloc::gpu_seconds};
 
 fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<usize> = all.iter().filter_map(|a| a.parse().ok()).collect();
+    let mut tq_opt: Option<usize> = None;
+    let mut args: Vec<usize> = Vec::new();
+    let mut idx = 0;
+    while idx < all.len() {
+        if let Some(x) = all[idx].strip_prefix("--tq=") {
+            let v: usize = x.parse().unwrap_or_else(|_| panic!("--tq= takes a positive integer, got {x:?}"));
+            assert!(v >= 1, "--tq= must be >= 1");
+            tq_opt = Some(v);
+        } else if all[idx] == "--tq" {
+            idx += 1;
+            let x = all.get(idx).unwrap_or_else(|| panic!("--tq requires a positive integer"));
+            let v: usize = x.parse().unwrap_or_else(|_| panic!("--tq takes a positive integer, got {x:?}"));
+            assert!(v >= 1, "--tq must be >= 1");
+            tq_opt = Some(v);
+        } else if let Ok(v) = all[idx].parse::<usize>() {
+            args.push(v);
+        }
+        idx += 1;
+    }
     let (h, hkv, reps) = (args.first().copied().unwrap_or(32), args.get(1).copied().unwrap_or(8), args.get(2).copied().unwrap_or(50));
     let fast = all.iter().any(|a| a == "--fast"); // the Fast-tier T1 kernels (Prim::FastFlashAttention)
     let flash_only = all.iter().any(|a| a == "--flash-only");
@@ -32,10 +50,14 @@ fn main() {
     };
     let shapes: Vec<(usize, usize)> = match all.iter().find_map(|a| a.strip_prefix("--depth=")) {
         Some(ds) => {
+            let tq = tq_opt.unwrap_or(2048);
             let depths: Vec<usize> = ds.split(',').map(|x| x.parse().unwrap_or_else(|_| panic!("--depth= takes comma-separated integers, got {x:?}"))).collect();
-            depths.into_iter().map(|d| (2048, d + 2048)).collect()
+            depths.into_iter().map(|dep| (tq, dep + tq)).collect()
         }
-        None => vec![(1, 64), (1, 512), (1, 2048), (1, 8192), (1, 32768), (512, 512), (2048, 2048)],
+        None => match tq_opt {
+            Some(tq) => vec![(tq, 64.max(tq)), (tq, 512.max(tq)), (tq, 2048.max(tq)), (tq, 8192.max(tq)), (tq, 32768.max(tq))],
+            None => vec![(1, 64), (1, 512), (1, 2048), (1, 8192), (1, 32768), (512, 512), (2048, 2048)],
+        },
     };
     let d: usize = all.iter().find_map(|a| a.strip_prefix("--d=")).map_or(128, |x| x.parse().unwrap_or_else(|_| panic!("--d= takes the head dim, got {x:?}")));
     for kv_dt in kv_dtypes {

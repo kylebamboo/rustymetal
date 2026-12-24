@@ -64,6 +64,33 @@ pub(crate) const fn use_t1_flash_decode(tq: usize, tk: usize, is_q8: bool) -> bo
 }
 
 #[inline]
+/// T1 multi-query Split-K flash decode (`t1_attn_flash_decode_mq_d{D}_{dt}`): dense ungated
+/// speculative verify (`tq in 2..=4`) sharing one K/V read across `RT` contiguous `(g, qi)` rows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn use_t1_flash_decode_mq(
+    gated: bool,
+    is_q8: bool,
+    tq: usize,
+    tk: usize,
+    d: usize,
+    b: usize,
+    h: usize,
+    hkv: usize,
+) -> bool {
+    !gated
+        && !is_q8
+        && tq >= 2
+        && tq <= ATTN_DECODE_MAX_TQ
+        && tk > 0
+        && matches!(d, 64 | 128 | 256 | 512)
+        && b > 0
+        && h > 0
+        && hkv > 0
+        && h.is_multiple_of(hkv)
+        && matches!(b.checked_mul(hkv), Some(bh) if bh <= 65535)
+}
+
+#[inline]
 pub(crate) const fn use_t1_flash_prefill(tq: usize) -> bool {
     tq >= T1_FLASH_MIN_TQ
 }

@@ -3,6 +3,7 @@
 //! kernel into large prefill chunks.
 
 use super::fast_attn::{T1_DECODE_SPLITK_MAX_TQ, T1_FLASH_MIN_TQ};
+use super::fast_attn_mq::{mq_row_tile, mq_scratch_bytes};
 use super::fast_matmul::{
     DecodeMvKind, MV_MR_SPLITK_MAX_TGS, MV_MR_SPLITK_MIN_K, decode_matvec, decode_matvec_mr,
 };
@@ -10,7 +11,8 @@ use super::fast_quant::{FastGgufActSchedule, T1_GGUF_MIN_M, fast_gguf_act_schedu
 use super::params::{
     ATTN_DECODE_MAX_TQ, GDN_FUSED_MAX_T, T1_GEMM_MIN_M,
     T1_GEMM_MM64_MIN_M, T1_GGUF_ACT_MM64_MIN_ROWS, T1_GGUF_ACT_QMV_MAX_ROWS, use_gdn_fused_decode,
-    use_t1_flash_decode, use_t1_flash_prefill, use_t1_gemm, use_t1_gemm_mm64, use_t1_mla_prefill,
+    use_t1_flash_decode, use_t1_flash_decode_mq, use_t1_flash_prefill, use_t1_gemm, use_t1_gemm_mm64,
+    use_t1_mla_prefill,
 };
 use crate::Dtype;
 use kernels::MatmulParams;
@@ -52,6 +54,32 @@ fn attention_and_mla_decode_prefill_thresholds_disjoint_and_locked() {
         assert!(use_t1_mla_prefill(tq, 576));
     }
     assert!(!use_t1_mla_prefill(64, 640));
+
+    // Multi-query Split-K flash decode (`t1_attn_flash_decode_mq_d{D}_{dt}`): dense ungated `tq in 2..=4`.
+    for d in [64usize, 128, 256, 512] {
+        assert_eq!(mq_row_tile(d), if d == 512 { 2 } else { 4 });
+        assert!(!use_t1_flash_decode_mq(false, false, 1, 128, d, 1, 32, 8), "tq=1 must stay on single-row decode");
+        for tq in 2usize..=4 {
+            assert!(use_t1_flash_decode_mq(false, false, tq, 1, d, 1, 32, 8), "d={d} tq={tq}");
+            assert!(use_t1_flash_decode_mq(false, false, tq, 512, d, 2, 16, 2), "d={d} tq={tq} b=2");
+            assert!(!use_t1_flash_decode_mq(true, false, tq, 512, d, 1, 32, 8), "gated refused");
+            assert!(!use_t1_flash_decode_mq(false, true, tq, 512, d, 1, 32, 8), "Q8 refused");
+            assert!(!use_t1_flash_decode_mq(false, false, tq, 0, d, 1, 32, 8), "tk=0 refused");
+        }
+        assert!(!use_t1_flash_decode_mq(false, false, 5, 512, d, 1, 32, 8), "tq=5 refused");
+        assert!(!use_t1_flash_decode_mq(false, false, 16, 512, d, 1, 32, 8), "tq=16 refused");
+    }
+    assert!(!use_t1_flash_decode_mq(false, false, 4, 512, 96, 1, 32, 8));
+    assert!(!use_t1_flash_decode_mq(false, false, 4, 512, 128, 1, 32, 0));
+    assert!(!use_t1_flash_decode_mq(false, false, 4, 512, 128, 0, 32, 8));
+    assert!(!use_t1_flash_decode_mq(false, false, 4, 512, 128, 1, 30, 8)); // h % hkv != 0
+    assert!(use_t1_flash_decode_mq(false, false, 4, 512, 128, 1, 65535, 65535));
+    assert!(!use_t1_flash_decode_mq(false, false, 4, 512, 128, 1, 65536, 65536)); // b * hkv > 65535
+    assert_eq!(mq_scratch_bytes(128, 4, 128).unwrap(), 128 * 4 * 130 * 4);
+    assert!(matches!(
+        mq_scratch_bytes(usize::MAX, 4, 128),
+        Err(crate::Error::Unsupported(m)) if m == "FastFlashAttention mq scratch size overflow"
+    ));
 }
 
 #[test]

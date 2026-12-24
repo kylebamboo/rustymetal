@@ -39,6 +39,7 @@ mod cpu;
 #[cfg(test)]
 mod dispatch_tests;
 pub(crate) mod fast_attn;
+pub(crate) mod fast_attn_mq;
 pub(crate) mod fast_rel_sink;
 pub(crate) mod fast_norm;
 pub(crate) mod fast_shortconv;
