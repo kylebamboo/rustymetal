@@ -957,12 +957,15 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `-0.0` and subnormals **0-ULP** without decimal rounding or JSON integer precision loss.
 - `ops[]` retains exact `f32::to_bits()` (`u32`) for the original edit types and accepts the v3
   low-rank and PLE operation fields described in §12.3. The session schema remains v1.
-- For a linear readout committed basis key, `target_kind` is `"linear_attn_out"` and `expert`
-  must be null or absent.
+- `committed_basis` entries use `target` (`attn_out`, `shared_down`, or `expert_down`)
+  and `vectors_f64_bits_hex`. `expert_down` requires an integer `expert`. The other
+  two targets accept null or absent `expert`. Linear readout keys use `committed_keys`
+  with `target_kind: "linear_attn_out"` and null or absent `expert`.
 - **Load validation (zero re-MGS):**
-  - Verifies `is_file()` + bounded `take(256 MiB + 1)`, `schema_version == 1`, exact `W0Identity`
-    match (zero math on mismatch), finite `collinearity_floor` in `(0.0, 1.0]`, and `committed_keys`
-    absent (`[]`) or valid array.
+  - Verifies `is_file()` + bounded `take(256 MiB + 1)`, `schema_version == 1`, finite
+    `collinearity_floor` in `(0.0, 1.0]`, and `committed_keys` absent (`[]`) or valid array.
+    Parsing checks protected FFN orthonormality before model load validation, which
+    requires an exact `W0Identity` match before target detachment or edit replay.
   - Rejects non-16-hex, uppercase hex, non-finite bits, dimension mismatches, basis counts
     `> min(hidden_size, 1024)`, and non-orthonormal vectors (`|norm - 1.0| > 1e-9` or
     `|dot(v_i, v_j)| > 1e-9` under the model's exact MGS inner product: Euclidean for
@@ -971,9 +974,12 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   - On Gemma 4 with model-level or per-layer PLE, refuses nonempty `protected_ffn_basis`
     or `committed_basis` before detaching edit targets or replaying operations.
   - GLM-5 mHC refuses session restore with either a nonempty `protected_ffn_basis`
-    or a nonempty `committed_basis`. The check uses the live mHC predicate from §8
-    and returns `Error::Unsupported` before detaching targets or replaying edits.
-    With both bases empty, replay still validates every operation against the mHC rules.
+    or a nonempty `committed_basis`, including sessions that carry both. Invalid vector
+    lengths and non-finite vector bits return `Error::Format` during parsing. After
+    parsing, the live mHC predicate from §8 returns `Error::Unsupported` for either
+    populated basis before detaching targets or replaying edits. Empty vector lists
+    are omitted from both parsed maps. With both maps empty, replay still validates
+    every operation against the mHC rules.
   - Validates that committed basis components are zero in pullback coordinates with zero gain.
   - Replays `ops[]` inside a `snapshot()` frame, then installs exact `f64::from_bits` basis maps
     in `BTreeMap` order without re-running MGS. If replay fails, a successful rollback restores
@@ -1365,19 +1371,25 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   Loop detection is independent of the architecture classification used for scale
   checks and leaves precomputed low-rank interchange available.
 - `ProjectColumns` refuses `glm5`, `glm4`, `glm4_moe`, `glm4_moe_lite`, `glm_moe_dsa`,
-  `glm5next`, and `glm5-next` checkpoints when any integer `hc_mult`, `num_streams`,
-  `hyper_connection_mult`, or `mhc.stream_count` is greater than `1`. GGUF prefixes
-  these keys with the checkpoint architecture. HF checks both `text_config` and the
-  top level and also accepts `mhc_stream_count`. The `glm5next` and `glm5-next` tags
-  default to four streams if no integer count is present. An explicit count with all
-  counts at most `1` clears the metadata guard. `glm5next`, `glm5-next`,
-  `glm_moe_dsa`, and `glm4_moe_lite` retain unverified pullback classification
-  even when the metadata guard clears. Stream counts must parse as unsigned integers.
+  `glm5next`, and `glm5-next` checkpoints when the maximum recognized stream count
+  exceeds `1`. GGUF prefixes `hc_mult`, `num_streams`, `hyper_connection_mult`, and
+  `mhc.stream_count` with `<arch>.`. HF reads those four keys plus `mhc_stream_count`
+  across both `text_config` and the top level. Only nonnegative integer values
+  representable as `u64` contribute to the maximum. With no valid count,
+  `glm5next` and `glm5-next` default to four streams and the other listed tags
+  default to one. `glm5next`, `glm5-next`, `glm_moe_dsa`, and
+  `glm4_moe_lite` retain unverified pullback classification when the metadata guard clears.
 - The multistream tensor guard also runs independently of the architecture tag.
-  It checks `blk.<layer>.<tensor>` in GGUF and the selected decoder's
-  `layers.<layer>.<tensor>` in HF. The suffixes are `attn_mhc_proj.weight`,
+  Any matching tensor in the checkpoint triggers the guard, including one outside
+  the edited layer. It checks `blk.<layer>.<tensor>` in GGUF and the selected decoder's
+  `layers.<layer>.<tensor>` in HF, even if `config.json` cannot be parsed. The layer
+  component must parse as `usize`. Exact suffixes are `attn_mhc_proj.weight`,
   `ffn_mhc_proj.weight`, the `attn_mhc_*` and `ffn_mhc_*` biases (`pre`, `post`, `res`),
-  `mhc.b_res`, and `mhc.h_res`. Precomputed `AddLowRank` factors remain exportable.
+  `mhc.b_res`, and `mhc.h_res`.
+- If the multistream guard refuses an active projection, export returns
+  `Error::Unsupported` before any PEFT, GGUF LoRA, or `edit-safetensors` writer runs,
+  even when another edit has already produced factors in memory. Precomputed
+  `AddLowRank` factors remain exportable.
 - Gemma 4 pullback uses post-norm gains and the applicable layer output scale.
   Inkling 2 supports attention output pullback with the per-channel `1 + tap_last`
   short-conv gain. For other architectures export refuses recognized FFN post-norm,

@@ -373,7 +373,7 @@ residuals, and the mixed-precision HF safetensors loader / streaming `hf-to-gguf
 3:1 SWA + interleaved RoPE / NoPE schedule, pre-`o_proj` attention gate, and scaled softcapped logits / QLoRA:
 [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md). Gemma 4 (`gemma4`) owned `tanh`-GeGLU, heterogeneous
 5:1 SWA / global `k_eq_v` attention, proportional RoPE, parallel Dense + 128E MoE, and SPM-BPE tokenizer / QLoRA:
-[FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md), including the traced PLE and KV-sharing
+[FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md), including the traced PLE or KV-sharing
 [checkpoint refusal](FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing). Mixtral (`mixtral` / `llama` MoE, incl. legacy split-expert GGUF)
 and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE check):
 [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md). Kimi-Linear (`kimi-linear`) KDA + NoPE MLA, no RoPE, sigmoid-routed MoE: [FP_CONTRACT_KIMI_LINEAR.md](FP_CONTRACT_KIMI_LINEAR.md). LFM2 (`lfm2` / `lfm2moe`) gated short convolutions and GQA on the Nemotron-H block stack, including T1 ShortConv decode and 0-ULP ShortConv prefill against the standalone T2 convolution on the same inputs: [FP_CONTRACT_LFM2.md](FP_CONTRACT_LFM2.md). MiniCPM5 (`minicpm5_moe`) gated attention and sigmoid MoE: [FP_CONTRACT_MINICPM5.md](FP_CONTRACT_MINICPM5.md). Nanbeige (`nanbeige`) looped Llama (physical blocks run `num_loops` times, one KV slot per logical layer): [FP_CONTRACT_NANBEIGE.md](FP_CONTRACT_NANBEIGE.md). Nemotron-H (`nemotron_h` / `nemotron_h_moe`) Mamba2 hybrid with squared-ReLU MLP: [FP_CONTRACT_NEMOTRON_H.md](FP_CONTRACT_NEMOTRON_H.md). NemoChonk (`nemochonk`, Mistral 5 Nano & Flash) 3-stream wide residual, GDP-3, shortcut latent MoE and NoPE DSA with T2 Exact and eligible T1 Fast paths: [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md) (including raw-bit all-pad GDP state carry on T2 and T1). BERT & `nomic-bert` bidirectional encoders, owned
@@ -416,8 +416,8 @@ specifies metadata validation and byte re-tiling for Qwen3.5 `ssm_out` checkpoin
 writeback. The [MLA/KDA probe contract](FP_CONTRACT_WSP.md#24-exact-mla-and-kda-readout-probes)
 covers DeepSeek2, non-looped GLM-5 and KimiLinear, including architecture-specific
 KDA writeback and the [mHC directional refusal](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
-The WSP contract also covers the GLM-5 mHC refusal of saved MGS bases and
-[portable projection export guards](FP_CONTRACT_WSP.md#portable-adapter-export).
+The WSP contract covers [session basis validation and pre-detach GLM-5 mHC refusal](FP_CONTRACT_WSP.md#112-sessionjson-schema_version-1-0-ulp-bit-semantics--atomic-io-wspstate-wspatomic_io)
+and [checkpoint-wide mHC detection before portable export writes](FP_CONTRACT_WSP.md#portable-adapter-export).
 
 See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
 for dirty weight provenance and C ABI KV-cache invalidation.
