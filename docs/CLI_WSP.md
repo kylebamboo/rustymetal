@@ -4,18 +4,25 @@ Forward-only weight-space localization and transactional surgical column/scalar 
 
 ### Routed-expert edits and replay
 
-Sessions refuse routed-expert column projection, scaling, and low-rank updates by default.
-The C11/Python API, standalone `wsp apply-edits` JSON replay, and inference
-`--wsp-patch` use that default. The Gemma 4 expert-scalar operation has its own
-validation. The portable `edit.safetensors` allowlist also excludes routed-expert tensors.
+Sessions refuse routed-expert column projection, scaling, and low-rank updates on
+`MoeDown` and `Gemma4MoeDown` by default. Gemma 4 expert-scalar operations have their
+own validation. Portable `edit.safetensors` bundles accept only their spine allowlist.
 
-`auto-deloop` and `edit` opt in when the resolved target is MoE. `edit` also opts in
-when any `--kv-axioms` record names an expert, and applies the same policy to its JSON
-patch and session-state inputs. `unlearn` opts in for routed-experts-only or a resolved
-MoE target. `implant` opts in for routed-experts-only, an explicit MoE target, an
-expert-naming axiom, or an axiom targeting a standard MoE layer. In Rust, use
-`WeightEditSession::set_allow_routed_experts(true)` for live edits and the
-`*_with_routed_experts` APIs for JSON replay and session restoration.
+- `wsp apply-edits --allow-routed-experts` opts in for JSON report and session replay.
+- `generate`, single-model `serve`, `lora-train`, and `wsp probe-depth` accept
+  `--allow-routed-experts` with `--wsp-patch`. Router serving uses
+  [`wsp_allow_routed_experts`](SERVE_ROUTER.md) in `--models-config`.
+- `wsp edit --allow-routed-experts` opts in for live edits, JSON patches and session
+  restoration. `edit` also opts in when the resolved target is MoE or a `--kv-axioms`
+  record names an expert. `auto-deloop` opts in when the resolved target is MoE.
+  `unlearn` opts in for routed-experts-only or a resolved MoE target. `implant` opts
+  in for routed-experts-only, an explicit MoE target, an expert-naming axiom, or an
+  axiom targeting a standard MoE layer.
+- For live sessions, use Rust `WeightEditSession::set_allow_routed_experts(true)`,
+  C11 `rx_wsp_set_allow_routed_experts(session, 1)`, or Python
+  `session.set_allow_routed_experts(True)`. Rust also offers
+  `*_with_routed_experts` APIs for JSON replay and session restoration. C11 and
+  Python session restoration always uses the default guard.
 
 ### Qwen3.5 linear-attention readout
 
@@ -89,7 +96,7 @@ rustymetal wsp edit --model <dir|file.gguf> \
   (--contrastive-spans <spans.jsonl> | --contrastive-pairs <pairs.jsonl>) \
   [--protect-spans <spans.jsonl>] [--no-default-protect-spans] \
   [--layer <n>] [--min-domain-consistency <f>] \
-  [--session-state <session.json> | --wsp-patch <edits.json|session.json|edit.safetensors>] \
+  [--session-state <session.json> | --wsp-patch <edits.json|session.json|edit.safetensors>] [--allow-routed-experts] \
   [--budget <10..=2000>] [--top-cols 64] [--max-kl 0.08] \
   [--edit-kind project|scale] [--target dense|attention|moe|auto] [--layer-chunk 2] \
   [--corpus <corpus.txt>] [--seed 0] [--out <dir>] \
@@ -119,6 +126,7 @@ alternative `--kv-axioms` input. Supply exactly one of `--contrastive-spans`,
 | `--corpus <file>` | none | Optional text corpus for T0 PPL guard (`rel_change <= 0.01`); reported `"skipped"` when absent. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed recorded in `edits.json`; writes `<out>/edits.json` (v3 when the ordered log contains a low-rank or PLE overlay op, v2 otherwise). |
 | `--save-checkpoint <dir>` | none | Export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, streaming, stamping `__metadata__["rustymetal.wsp_patch_sha256"]` on modified shards for nonempty edit logs); prints `<edits.json path>` then `checkpoint: <dir>`. Refused fail-closed (`exit(2)`) on quantized/mixed HF checkpoints. |
+| `--allow-routed-experts` | off | Opts in to routed-expert edits and JSON replay from `--wsp-patch` or `--session-state`. See [routed-expert edits and replay](#routed-expert-edits-and-replay). |
 | `--session-state <path>` | none | Persistent `session.json` (`schema_version: 1`) carrying header-only `W0Identity`, 16-char hex `f64` MGS bases and `collinearity_floor`, and ordered `ops[]`. Resumes if present (verifying `W0Identity`, replaying `ops[]`, restoring bases 0-ULP without re-MGS); writes state atomically after guard acceptance and successful report and checkpoint/GGUF output, with zero open snapshots. Guard rejection or export failure leaves the prior state file intact. Mutually exclusive with `--wsp-patch` (`--wsp-patch cannot combine with --session-state`, `exit(2)`). Requires a dense float or Inkling 2 HF safetensors `--model` directory. |
 | `--wsp-patch <path>` | none | Read-only in-memory WSP overlay (`edits.json` v2/v3, `session.json` v1, or `edit.safetensors` low-rank spine bundle) replayed onto `W0` after `LlamaModel::load` (zero shard clones; installs no MGS basis; replays `session.json` with its saved `collinearity_floor`). Mutually exclusive with `--session-state` (`exit(2)`) and cannot be combined with `--save-checkpoint` or `--save-gguf` (`--wsp-patch cannot be combined with --save-checkpoint or --save-gguf; use --session-state for cumulative export`, `exit(2)`). Requires dense float `F32`/`F16`/`BF16` safetensors or Inkling 2 HF safetensors (`--wsp-patch requires dense float F32/F16/BF16 safetensors (GGUF/quantized unsupported)`, `exit(2)`). Also supported on `rustymetal generate`, `rustymetal serve` (plus `"wsp_patch"` in `--models-config`, folding `;wsp=<64-hex>` into KV-cache fingerprints pre-`DiskPromptCache::open`), and `rustymetal lora-train` (refusing `--save-merged` with `--wsp-patch cannot be combined with --save-merged yet; export patched base via rustymetal wsp apply-edits first`, `exit(2)`). |
 | `--save-gguf <file>` | none | Same mutual exclusion and `.gguf` `--model` requirement as `auto-deloop`. |
@@ -240,7 +248,7 @@ Unified checkpoint patcher auto-detecting `--model` (HF safetensors directory vs
   `save_patched_gguf_cow`). `session_state.json` onto `.gguf` fails closed before model load, and
   bundle-only flags (`--dirty-shards-only`, `--scale`, `--loop-scale`, `--coda-scale`,
   `--mtp-scale`, `--loop-layers`, `--no-mtp`, `--feedback-rounds`, `--max-scale-bump`) exit `2`
-  on JSON `--edits`. JSON replay uses the [default routed-expert guard](#routed-expert-edits-and-replay).
+  on JSON `--edits`. Use [`--allow-routed-experts`](#routed-expert-edits-and-replay) to replay routed-expert column and low-rank ops.
 
 For `linear_attn_out` JSON ops, a single-file Qwen3.5/Qwen3.5-MoE mixed-float GGUF base is eligible when
 the selected `ssm_out` loads as an untiled float matrix. The CoW checkpoint writer validates the
@@ -251,13 +259,14 @@ that still uses a tiled projection. [GGUF writeback contract](FP_CONTRACT_WSP.md
 rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json|session_state.json|edit.safetensors> \
   --out <dir|file.gguf> [--scale <f>] [--loop-scale <f>] [--coda-scale <f>] [--mtp-scale <f>] \
   [--loop-layers <START..END>] [--feedback-rounds <1..=16>] [--max-scale-bump <u8>] \
-  [--no-mtp] [--dirty-shards-only] [--copy-shards] [--low-mem] [--cpu]
+  [--no-mtp] [--dirty-shards-only] [--copy-shards] [--low-mem] [--allow-routed-experts] [--cpu]
 ```
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
 | `--model <src-dir\|file.gguf>` | required | For `edit.safetensors`: HF safetensors with supported target dtypes and shapes (including `MXFP8` and `FP8` spines in mixed checkpoints, zero GPU init) or single-file mixed-float `.gguf` with supported in-memory targets. For JSON `--edits`: dense `F32`/`F16`/`BF16` safetensors directory or single-file mixed-float `.gguf` (quantized/mixed HF dirs fail closed `exit(2)` with the `--save-checkpoint` refusal). |
 | `--edits <path>` | required | `edits.json` (`schema_version: 2` or `3`), `session_state.json` (`schema_version: 1`, safetensors `--model` only), or `edit.safetensors` (`layer<N>.<module>.{P,Q}`, safe-target allowlisted). Validated before model load. |
+| `--allow-routed-experts` | off | Allows routed-expert column and low-rank ops in JSON replay. Bundle targets must satisfy the spine allowlist. |
 | `--out <dir\|file.gguf>` | required | Safetensors `--model`: patched directory (in-place / source-aliasing `out_dir` refused). `.gguf` `--model`: CoW output path (`save_patched_gguf_cow`). |
 | `--scale` / `--loop-scale` / `--coda-scale` / `--mtp-scale` / `--loop-layers` | `1.0` / auto | Bundle-only region gains. Each omitted region gain inherits `--scale`. `--loop-layers START..END` is half-open and can be inferred from HF config. MTP takes precedence, followed by loop, coda (layers at or above `END`), and the default gain. Zero gain skips in-memory GGUF edits. HF bundle application still processes the target at zero gain. |
 | `--feedback-rounds` / `--max-scale-bump` | `4` / `1` | T0 feedback rounds (`1..=16`) and max scale bump (`u8`) for an FP8 target on the safetensors bundle path. Native float targets use one update. JSON input rejects both flags. |
@@ -441,10 +450,11 @@ Session state is saved after the report when an edit passes the guards.
 ### Probe depth
 
 ```bash
-rustymetal wsp probe-depth --model DIR --spans FILE \
-  [--layers SPEC] [--wsp-patch FILE] [--igd-warn 0.5] [--out FILE] [--cpu]
+rustymetal wsp probe-depth --model <dir|.gguf> --spans FILE \
+  [--layers SPEC] [--wsp-patch FILE] [--allow-routed-experts] [--igd-warn 0.5] [--out FILE] [--cpu]
 ```
 
+`--allow-routed-experts` requires `--wsp-patch`, which requires a supported safetensors base.
 The probe scores next-token log probabilities over the negative span in each record and
 reports the mean difference from the final layer. A negative span needs a predecessor
 token. `--igd-warn` is a finite threshold in natural-log units. Output uses
