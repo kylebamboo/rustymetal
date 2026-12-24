@@ -1,15 +1,20 @@
-//! Pure T0 host `f64` symmetric cyclic Jacobi eigensolver, in-place Modified Gram-Schmidt
-//! re-orthonormalization, carry/budget accounting primitives, and exact feature-strip Gram-space
-//! weight-aware SVD for streaming contrastive low-rank discovery (`wsp discover`,
-//! `approved-spec.md` Slice 3).
+//! Pure T0 host `f64` symmetric cyclic Jacobi eigensolver, TSQR positive-contrast projection,
+//! in-place Modified Gram-Schmidt re-orthonormalization, banded `<= 1 MiB` Exact linear
+//! projection, and carry/budget accounting primitives for streaming contrastive low-rank
+//! discovery (`wsp discover`, `approved-spec.md` Slice 3).
 //!
 //! All host arithmetic uses plain IEEE-754 `+ - * /` and owned `reference::ops::sqrt_f64` (zero
 //! platform libm, zero FMA) so results are `0-ULP` deterministic across CPU/GPU and hosts.
 
 #[path = "discover_sketch.rs"]
 mod sketch;
+#[path = "discover_strips.rs"]
+mod strips;
 
-pub(crate) use sketch::{StripBatch, solve_gram_contrastive_t0};
+pub(crate) use sketch::solve_gram_contrastive_t0;
+pub(crate) use strips::{StripBatch, max_sample_spans_for};
+#[cfg(test)]
+pub(crate) use strips::build_sample_spans;
 
 use crate::nn::Linear;
 use crate::{Array, Device, Dtype, Error, MatmulImpl, Result};
@@ -19,16 +24,22 @@ const JACOBI_MAX_SWEEPS: usize = 64;
 const JACOBI_TOL: f64 = 1e-14;
 pub(super) const ZERO_COL_TOL: f64 = 1e-15;
 pub(super) const CONTRAST_ENERGY_TOL: f64 = 1e-12;
-pub(super) const GRAM_EIG_TOL: f64 = 1e-12;
 
-/// Maximum contrastive sample vectors per cohort (`<= 64`).
-pub(super) const MAX_CONTRASTIVE_SAMPLES: usize = 64;
+/// Maximum contrastive prompts / sample vectors per cohort (`<= 64`).
+pub(crate) const MAX_CONTRASTIVE_SAMPLES: usize = 64;
 /// Feature strip width `C` (`<= 256` features per strip).
 pub(super) const STRIP_WIDTH: usize = 256;
 /// Hard cap on any single host `Array::to_vec()` readback (`65,536 f32s = 256 KiB`).
 pub(super) const MAX_READBACK_ELEMS: usize = 65_536;
 /// Micro-batch column count when materializing `F_pos = X A_pos` for `W * F_pos` (`<= 512 KiB`).
 pub(super) const F_POS_MICRO_BATCH: usize = 4;
+/// Output-row band cap for `BF16/F16 -> F32` weight casts during Exact projections (`1 MiB`).
+pub(super) const MAX_WEIGHT_BAND_BYTES: usize = 1024 * 1024;
+/// Exact host reservation for `symmetric_jacobi_eigh_t0` of size `m x m` (`a` + `v` + Vec headers).
+#[inline]
+pub(super) fn eigh_work_bytes(m: usize) -> Option<usize> {
+    m.checked_mul(m)?.checked_mul(16)?.checked_add(m.checked_mul(24)?)
+}
 
 /// Per-target Pass-1 -> Pass-2 carry columns stored in `F64` or compacted column-by-column to `F32`.
 pub(crate) enum CarrySketch {
@@ -58,22 +69,26 @@ impl CarrySketch {
         }
     }
 
-    /// Compact `F64` carry columns to `F32` one column at a time so conversion scratch is at most
-    /// one `F32` column (`in_dim * 4`), dropping each `Vec<f64>` as soon as it converts.
-    pub(crate) fn compact_to_f32_col_by_col(&mut self) -> usize {
+    /// Compact `F64` carry columns to `F32` one column at a time using fallible `try_vec_f32`,
+    /// dropping each `Vec<f64>` as soon as its `Vec<f32>` column finishes so conversion scratch is
+    /// bounded to one `F32` column (`in_dim * 4`).
+    pub(crate) fn compact_to_f32_col_by_col(&mut self) -> Result<usize> {
         if let CarrySketch::F64(cols) = self {
             let old_bytes = cols.iter().map(|c| c.len() * 8).sum::<usize>();
             let taken = std::mem::take(cols);
             let mut f32_cols = Vec::with_capacity(taken.len());
             for col in taken {
-                let c32: Vec<f32> = col.into_iter().map(|v| v as f32).collect();
+                let mut c32 = try_vec_f32(col.len(), "carry_compact_f32")?;
+                for (dst, v) in c32.iter_mut().zip(col) {
+                    *dst = v as f32;
+                }
                 f32_cols.push(c32);
             }
             let new_bytes = f32_cols.iter().map(|c| c.len() * 4).sum::<usize>();
             *self = CarrySketch::F32(f32_cols);
-            old_bytes.saturating_sub(new_bytes)
+            Ok(old_bytes.saturating_sub(new_bytes))
         } else {
-            0
+            Ok(0)
         }
     }
 
@@ -109,7 +124,7 @@ impl CarrySketch {
 }
 
 /// Live host-memory accounting hook enforcing the hard `< 25 MiB` accumulator ceiling BEFORE every
-/// host allocation in the feature-strip Gram-space solver.
+/// host allocation in the TSQR / banded-projection solver.
 pub(crate) trait HostBudgetTracker {
     fn reserve_transient(&mut self, bytes: usize) -> Result<()>;
     fn release_transient(&mut self, bytes: usize);
@@ -121,56 +136,10 @@ pub(crate) enum GramSolveOutcome {
     Carry { carry_cols: Vec<Vec<f64>> },
 }
 
-/// Build deterministic `(prompt_row, t0, t1)` sample spans (`<= 64`) for a cohort, skipping rows
-/// with `valid == 0` (`(sl as usize).min(s) == 0`). Returns `(spans, total_valid_tokens)`.
-pub(crate) fn build_sample_spans(
-    seq_lens: &[u32],
-    b: usize,
-    s: usize,
-    min_cols: usize,
-) -> (Vec<(usize, usize, usize)>, usize) {
-    let mut valid_prompts = 0usize;
-    let mut total_toks = 0usize;
-    for &sl in seq_lens.iter().take(b) {
-        let valid = (sl as usize).min(s);
-        if valid > 0 {
-            valid_prompts += 1;
-            total_toks += valid;
-        }
-    }
-    if valid_prompts == 0 {
-        return (Vec::new(), 0);
-    }
-    let target_cols = min_cols.clamp(1, MAX_CONTRASTIVE_SAMPLES);
-    let splits_per_prompt =
-        if valid_prompts >= target_cols { 1 } else { target_cols.div_ceil(valid_prompts) };
-    let mut spans = Vec::new();
-    for (r, &sl) in seq_lens.iter().enumerate().take(b) {
-        if spans.len() >= MAX_CONTRASTIVE_SAMPLES {
-            break;
-        }
-        let valid = (sl as usize).min(s);
-        if valid == 0 {
-            continue;
-        }
-        let chunks = splits_per_prompt.min(valid);
-        for c in 0..chunks {
-            if spans.len() >= MAX_CONTRASTIVE_SAMPLES {
-                break;
-            }
-            let t0 = (c * valid) / chunks;
-            let t1 = ((c + 1) * valid) / chunks;
-            if t1 > t0 {
-                spans.push((r, t0, t1));
-            }
-        }
-    }
-    (spans, total_toks)
-}
-
 /// Exact worst-case simultaneous transient host bytes across all 4 phases of
-/// [`solve_gram_contrastive_t0`] + [`build_pq_factors_exact`] for a target of shape
-/// `[out_dim, in_dim]`, rank `rank`, batch sizes `(bh, bb)`, and sequence length `seq_len`.
+/// [`solve_gram_contrastive_t0`] + [`build_pq_factors_exact`], including TSQR stack buffer,
+/// `<= 1 MiB` banded `W` cast, CPU `Array` copies (`f_arr`/`q_arr`), Jacobi headers, and
+/// column-by-column carry compaction scratch.
 pub(crate) fn gram_transient_peak_bytes(
     in_dim: usize,
     out_dim: usize,
@@ -179,10 +148,11 @@ pub(crate) fn gram_transient_peak_bytes(
     bb: usize,
     seq_len: usize,
 ) -> Option<usize> {
-    let max_nh = bh.max(rank).min(MAX_CONTRASTIVE_SAMPLES);
-    let max_nb = bb.max(rank).min(MAX_CONTRASTIVE_SAMPLES);
+    let max_nh = max_sample_spans_for(bh, rank, seq_len);
+    let max_nb = max_sample_spans_for(bb, rank, seq_len);
     let n_max = max_nh.checked_add(max_nb)?.checked_add(rank)?;
-    let p_max = max_nh.checked_add(rank)?.min(n_max);
+    let m_max = in_dim.min(n_max);
+    let p_max = max_nh.checked_add(rank)?.min(m_max);
     let strip_w = in_dim.clamp(1, STRIP_WIDTH);
     let max_b = bh.max(bb).max(1);
     let read_elems = max_b
@@ -191,35 +161,74 @@ pub(crate) fn gram_transient_peak_bytes(
         .map_or(MAX_READBACK_ELEMS, |v| v.min(MAX_READBACK_ELEMS));
     let readback_b = read_elems.checked_mul(4)?;
     let mu_b = in_dim.checked_mul(8)?;
-    let n2_8 = n_max.checked_mul(n_max)?.checked_mul(8)?;
+    let r_bytes = m_max.checked_mul(n_max)?.checked_mul(8)?;
     let strip_x = n_max.checked_mul(strip_w)?.checked_mul(8)?;
-    let a_pos = n_max.checked_mul(p_max)?.checked_mul(8)?;
+    let a_pos = p_max.checked_mul(n_max)?.checked_mul(8)?;
+    let e_pos = p_max.checked_mul(m_max)?.checked_mul(8)?;
     let mb = p_max.clamp(1, F_POS_MICRO_BATCH);
+    let band_rows = (MAX_WEIGHT_BAND_BYTES / (in_dim.max(1).checked_mul(4)?)).clamp(1, out_dim.max(1));
+    let w_band_cast = band_rows.checked_mul(in_dim)?.checked_mul(4)?;
 
-    let p1 = mu_b.checked_add(n2_8)?.checked_add(strip_x)?.checked_add(readback_b)?;
-    let p2 = mu_b.checked_add(n2_8.checked_mul(5)?)?;
+    // Phase 1: TSQR stack + v_buf + strip_x + readback, or stack + r_mat extraction.
+    let tsqr_rows = m_max.checked_add(strip_w)?;
+    let tsqr_stack = tsqr_rows.checked_mul(n_max)?.checked_mul(8)?;
+    let v_buf = tsqr_rows.checked_mul(8)?;
+    let p1_strip = mu_b
+        .checked_add(tsqr_stack)?
+        .checked_add(v_buf)?
+        .checked_add(strip_x)?
+        .checked_add(readback_b)?;
+    let p1_extract = mu_b.checked_add(tsqr_stack)?.checked_add(r_bytes)?;
+    let p1 = p1_strip.max(p1_extract);
+
+    // Phase 2: mu_b + r_mat + max(c_diff + eigh(m), eigh(m) + a_pos + e_pos).
+    let c_diff = m_max.checked_mul(m_max)?.checked_mul(8)?;
+    let eigh_m = eigh_work_bytes(m_max)?;
+    let p2 = mu_b
+        .checked_add(r_bytes)?
+        .checked_add(eigh_m)?
+        .checked_add(c_diff.max(a_pos.checked_add(e_pos)?))?;
+
+    // Phase 3: banded W * F_pos -> c_full -> g_pos_w -> eigh(p) -> b_r.
     let c_full = p_max.checked_mul(out_dim)?.checked_mul(4)?;
     let f_mb = in_dim.checked_mul(mb)?.checked_mul(4)?;
-    let y_mb = out_dim.checked_mul(mb)?.checked_mul(4)?;
-    let p3_inner = strip_x.checked_add(readback_b)?.max(y_mb);
-    let p3 = mu_b
-        .checked_add(n2_8)?
-        .checked_add(a_pos)?
+    let y_band_p3 = band_rows.checked_mul(mb)?.checked_mul(4)?;
+    let g_pw = p_max.checked_mul(p_max)?.checked_mul(8)?;
+    let base_p3 = mu_b.checked_add(r_bytes)?.checked_add(e_pos)?.checked_add(a_pos)?;
+    let p3_fill = base_p3
         .checked_add(c_full)?
         .checked_add(f_mb)?
-        .checked_add(p3_inner)?;
-    let b_r = n_max.checked_mul(rank)?.checked_mul(8)?;
+        .checked_add(strip_x)?
+        .checked_add(readback_b)?;
+    let p3_copy = base_p3.checked_add(c_full)?.checked_add(f_mb.checked_mul(2)?)?;
+    let p3_band = base_p3
+        .checked_add(c_full)?
+        .checked_add(f_mb)?
+        .checked_add(w_band_cast)?
+        .checked_add(y_band_p3)?;
+    let p3_gram = base_p3.checked_add(c_full)?.checked_add(g_pw)?;
+    let b_r = rank.checked_mul(n_max)?.checked_mul(8)?;
+    let p3_eigh = base_p3
+        .checked_add(g_pw)?
+        .checked_add(eigh_work_bytes(p_max)?)?
+        .checked_add(b_r)?;
+    let p3 = p3_fill.max(p3_copy).max(p3_band).max(p3_gram).max(p3_eigh);
+
+    // Phase 4a: reconstruct V_r = X B_r; Phase 4b: banded build_pq_factors_exact.
     let v_cols = rank.checked_mul(in_dim)?.checked_mul(8)?;
-    let p4a = mu_b
-        .checked_add(n2_8)?
-        .checked_add(a_pos)?
+    let p4a = base_p3
         .checked_add(b_r)?
         .checked_add(v_cols)?
         .checked_add(strip_x)?
         .checked_add(readback_b)?;
     let q_f32 = rank.checked_mul(in_dim)?.checked_mul(4)?;
     let p_f32 = rank.checked_mul(out_dim)?.checked_mul(4)?;
-    let p4b = v_cols.checked_add(q_f32)?.checked_add(p_f32)?;
+    let y_band_p4 = band_rows.checked_mul(rank)?.checked_mul(4)?;
+    let p4b = v_cols
+        .checked_add(q_f32.checked_mul(2)?)?
+        .checked_add(p_f32)?
+        .checked_add(w_band_cast)?
+        .checked_add(y_band_p4)?;
     let comp_scratch = in_dim.checked_mul(4)?;
 
     Some(p1.max(p2).max(p3).max(p4a).max(p4b).max(comp_scratch))
@@ -278,7 +287,8 @@ pub(super) fn canonicalize_sign(vec: &mut [f64]) -> bool {
 }
 
 /// Symmetric cyclic Jacobi eigendecomposition of an `m x m` row-major symmetric matrix.
-/// Returns `(evals, evecs)` sorted descending by eigenvalue (tie-breaking on smallest index).
+/// Moves eigenvectors via `std::mem::take` (zero third `m x m` clone) and returns `(evals, evecs)`
+/// sorted descending by eigenvalue (tie-breaking on smallest index).
 pub(crate) fn symmetric_jacobi_eigh_t0(sym: &[f64], m: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
     if m == 0 {
         return Ok((Vec::new(), Vec::new()));
@@ -352,87 +362,75 @@ pub(crate) fn symmetric_jacobi_eigh_t0(sym: &[f64], m: usize) -> Result<(Vec<f64
     let mut evecs = Vec::with_capacity(m);
     for (idx, ev) in pairs {
         evals.push(ev);
-        evecs.push(v[idx].clone());
+        evecs.push(std::mem::take(&mut v[idx]));
     }
     Ok((evals, evecs))
 }
 
-/// Exact positive-contrast coordinates `A_pos` (`p` columns of length `N`) in Gram space.
-pub(super) fn positive_contrast_coords_t0(
-    g_in: &[f64],
+pub(super) struct TsqrPositiveModes {
+    pub a_pos: Vec<Vec<f64>>,
+    pub e_pos: Vec<Vec<f64>>,
+    pub lam_pos: Vec<f64>,
+}
+
+/// Exact TSQR positive-contrast coordinates: forms `C_diff = R S R^T` (`m x m`, ZERO unsigned Gram
+/// cutoff), eigendecomposes `C_diff = E diag(lambda) E^T`, and returns `(a_pos, e_pos, lam_pos)`
+/// where `a_k = (1 / sqrt(lambda_k)) * S * R^T * e_k` (`X a_k = sqrt(lambda_k) Q e_k`).
+/// Reserves `a_pos` (`p * n * 8`) and optional `e_pos` (`p * m * 8`) BEFORE allocation; caller owns
+/// releasing those reservations when dropped.
+pub(super) fn tsqr_positive_contrast_coords_t0(
+    r_mat: &[f64],
+    m: usize,
     n: usize,
     s_weights: &[f64],
     energy_ref: f64,
+    keep_e_pos: bool,
     tracker: &mut dyn HostBudgetTracker,
-) -> Result<Vec<Vec<f64>>> {
-    if n == 0 || energy_ref == 0.0 {
-        return Ok(Vec::new());
+) -> Result<TsqrPositiveModes> {
+    if m == 0 || n == 0 || energy_ref == 0.0 {
+        return Ok(TsqrPositiveModes { a_pos: Vec::new(), e_pos: Vec::new(), lam_pos: Vec::new() });
     }
-    let g_eigh_bytes = 2 * n * n * 8;
-    tracker.reserve_transient(g_eigh_bytes)?;
-    let (d_evals, u_g) = match symmetric_jacobi_eigh_t0(g_in, n) {
-        Ok(res) => res,
+    let c_diff_bytes = m.checked_mul(m).and_then(|v| v.checked_mul(8)).ok_or_else(|| {
+        Error::Format("wsp discover: C_diff size overflow".into())
+    })?;
+    let eigh_bytes =
+        eigh_work_bytes(m).ok_or_else(|| Error::Format("wsp discover: eigh work overflow".into()))?;
+    tracker.reserve_transient(c_diff_bytes)?;
+    let mut c_diff = match try_vec_f64(m * m, "c_diff") {
+        Ok(v) => v,
         Err(e) => {
-            tracker.release_transient(g_eigh_bytes);
+            tracker.release_transient(c_diff_bytes);
             return Err(e);
         }
     };
-    let d_max = d_evals.first().copied().unwrap_or(0.0);
-    if d_max <= 0.0 {
-        tracker.release_transient(g_eigh_bytes);
-        return Ok(Vec::new());
-    }
-    let m = d_evals.iter().take_while(|&&d| d > GRAM_EIG_TOL * d_max).count();
-    if m == 0 {
-        tracker.release_transient(g_eigh_bytes);
-        return Ok(Vec::new());
-    }
-
-    // Form R_inv[:, k] = u_g[k] / sqrt(d_k) and M[:, k] = u_g[k] * sqrt(d_k) = G_in R_inv[:, k].
-    let work_bytes = (n * m + m * m) * 8;
-    tracker.reserve_transient(work_bytes)?;
-    let mut r_inv: Vec<Vec<f64>> = Vec::with_capacity(m);
-    let mut sqrt_d: Vec<f64> = Vec::with_capacity(m);
-    for k in 0..m {
-        let sd = sqrt_f64(d_evals[k]);
-        let inv_sd = 1.0_f64 / sd;
-        let mut col = try_vec_f64(n, "r_inv_col")?;
-        for (dst, &u) in col.iter_mut().zip(&u_g[k]) {
-            *dst = u * inv_sd;
-        }
-        r_inv.push(col);
-        sqrt_d.push(sd);
-    }
-    let mut c_diff = try_vec_f64(m * m, "c_diff")?;
     for a in 0..m {
-        let sa = sqrt_d[a];
-        let ua = &u_g[a];
         for b in a..m {
-            let sb = sqrt_d[b];
-            let ub = &u_g[b];
             let mut acc = 0.0_f64;
-            for i in 0..n {
-                acc += ua[i] * s_weights[i] * ub[i];
+            for (i, &si) in s_weights.iter().enumerate() {
+                if si != 0.0 {
+                    acc += r_mat[i * m + a] * si * r_mat[i * m + b];
+                }
             }
-            let val = acc * sa * sb;
-            c_diff[a * m + b] = val;
-            c_diff[b * m + a] = val;
+            c_diff[a * m + b] = acc;
+            c_diff[b * m + a] = acc;
         }
     }
-    drop(u_g);
-    drop(d_evals);
-    tracker.release_transient(g_eigh_bytes);
-
-    let c_eigh_bytes = 2 * m * m * 8;
-    tracker.reserve_transient(c_eigh_bytes)?;
-    let (c_evals, e_vecs) = match symmetric_jacobi_eigh_t0(&c_diff, m) {
-        Ok(res) => res,
+    if let Err(e) = tracker.reserve_transient(eigh_bytes) {
+        drop(c_diff);
+        tracker.release_transient(c_diff_bytes);
+        return Err(e);
+    }
+    let eigh_res = symmetric_jacobi_eigh_t0(&c_diff, m);
+    drop(c_diff);
+    tracker.release_transient(c_diff_bytes);
+    let (c_evals, mut e_vecs) = match eigh_res {
+        Ok(pair) => pair,
         Err(e) => {
-            tracker.release_transient(c_eigh_bytes);
-            tracker.release_transient(work_bytes);
+            tracker.release_transient(eigh_bytes);
             return Err(e);
         }
     };
+
     let top_pos = c_evals.first().copied().unwrap_or(0.0);
     let p = if top_pos <= CONTRAST_ENERGY_TOL * energy_ref {
         0
@@ -442,29 +440,110 @@ pub(super) fn positive_contrast_coords_t0(
             .take_while(|&&ev| ev > CONTRAST_ENERGY_TOL * energy_ref && ev > ZERO_COL_TOL * top_pos)
             .count()
     };
+    if p == 0 {
+        drop(e_vecs);
+        drop(c_evals);
+        tracker.release_transient(eigh_bytes);
+        return Ok(TsqrPositiveModes { a_pos: Vec::new(), e_pos: Vec::new(), lam_pos: Vec::new() });
+    }
 
-    let mut a_pos: Vec<Vec<f64>> = Vec::with_capacity(p);
-    for k in 0..p {
-        let sl = sqrt_f64(c_evals[k]);
-        let ek = &e_vecs[k];
-        let mut col = try_vec_f64(n, "a_pos_col")?;
-        for (j, rj) in r_inv.iter().enumerate() {
-            let coef = ek[j] * sl;
-            if coef != 0.0 {
-                for (dst, &rv) in col.iter_mut().zip(rj) {
-                    *dst += coef * rv;
+    let a_pos_bytes = p * n * 8;
+    let e_pos_bytes = if keep_e_pos { p * m * 8 } else { 0 };
+    if let Err(e) = tracker.reserve_transient(a_pos_bytes + e_pos_bytes) {
+        drop(e_vecs);
+        drop(c_evals);
+        tracker.release_transient(eigh_bytes);
+        return Err(e);
+    }
+    let build_res = (|| -> Result<Vec<Vec<f64>>> {
+        let mut a_pos = Vec::with_capacity(p);
+        for k in 0..p {
+            let inv_sl = 1.0_f64 / sqrt_f64(c_evals[k]);
+            let ek = &e_vecs[k];
+            let mut ak = try_vec_f64(n, "a_pos_col")?;
+            for (i, &si) in s_weights.iter().enumerate() {
+                if si != 0.0 {
+                    ak[i] = (si * inv_sl) * dot_f64(&r_mat[i * m..(i + 1) * m], ek);
                 }
             }
+            a_pos.push(ak);
         }
-        a_pos.push(col);
-    }
+        Ok(a_pos)
+    })();
+    let a_pos = match build_res {
+        Ok(a) => a,
+        Err(e) => {
+            drop(e_vecs);
+            drop(c_evals);
+            tracker.release_transient(eigh_bytes + a_pos_bytes + e_pos_bytes);
+            return Err(e);
+        }
+    };
+    let (e_pos, lam_pos) = if keep_e_pos {
+        let ep: Vec<Vec<f64>> = (0..p).map(|k| std::mem::take(&mut e_vecs[k])).collect();
+        (ep, c_evals[..p].to_vec())
+    } else {
+        (Vec::new(), Vec::new())
+    };
     drop(e_vecs);
     drop(c_evals);
-    drop(c_diff);
-    drop(r_inv);
-    tracker.release_transient(c_eigh_bytes);
-    tracker.release_transient(work_bytes);
-    Ok(a_pos)
+    tracker.release_transient(eigh_bytes);
+    Ok(TsqrPositiveModes { a_pos, e_pos, lam_pos })
+}
+
+/// Output-row banded Exact linear projection `W * rhs` (`rhs: [in_dim, cols]` `F32`) capping any
+/// `BF16/F16 -> F32` weight cast at `<= 1 MiB` (`MAX_WEIGHT_BAND_BYTES`) while keeping full
+/// `K = in_dim` reduction (`0-ULP` bit-identical to unbanded `Exact` matmul on CPU & GPU).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_weight_banded_exact(
+    linear: &Linear,
+    rhs_arr: &Array,
+    out_dim: usize,
+    in_dim: usize,
+    cols: usize,
+    tracker: &mut dyn HostBudgetTracker,
+    mut on_band: impl FnMut(usize, usize, &[f32]) -> Result<()>,
+) -> Result<()> {
+    let Linear::Dense { w: w_arr, .. } = linear else {
+        return Err(Error::Unsupported(
+            "wsp discover: quantized target projection is unsupported (expected float dense weight)".into(),
+        ));
+    };
+    if w_arr.shape() != [out_dim, in_dim] {
+        return Err(Error::Format(format!(
+            "wsp discover: weight shape {:?} != expected [{out_dim}, {in_dim}]",
+            w_arr.shape()
+        )));
+    }
+    let needs_cast = w_arr.dtype() != Dtype::F32;
+    let row_bytes = in_dim
+        .max(1)
+        .checked_mul(4)
+        .ok_or_else(|| Error::Format("wsp discover: weight row byte overflow".into()))?;
+    let band_rows = (MAX_WEIGHT_BAND_BYTES / row_bytes).clamp(1, out_dim.max(1));
+    let mut r0 = 0usize;
+    while r0 < out_dim {
+        let r1 = (r0 + band_rows).min(out_dim);
+        let rows = r1 - r0;
+        let cast_bytes = if needs_cast { rows * in_dim * 4 } else { 0 };
+        let y_bytes = rows * cols * 4;
+        tracker.reserve_transient(cast_bytes + y_bytes)?;
+        let res = (|| -> Result<()> {
+            let w_band = if r0 == 0 && r1 == out_dim { w_arr.clone() } else { w_arr.try_slice(0, r0, r1)? };
+            let w_band_f32 = if needs_cast { w_band.try_astype(Dtype::F32)? } else { w_band };
+            let y_band = MatmulImpl::Exact.matmul(&w_band_f32, rhs_arr)?;
+            crate::eval(&[&y_band])?;
+            let y_flat = y_band.to_vec()?;
+            if y_flat.len() != rows * cols || y_flat.iter().any(|v| !v.is_finite()) {
+                return Err(Error::Format("wsp discover: non-finite or misshaped Exact projection output".into()));
+            }
+            on_band(r0, r1, &y_flat)
+        })();
+        tracker.release_transient(cast_bytes + y_bytes);
+        res?;
+        r0 = r1;
+    }
+    Ok(())
 }
 
 /// In-place two-pass Modified Gram-Schmidt re-orthonormalization of `v_cols[0..keep]`, updating
@@ -527,8 +606,8 @@ pub(super) fn mgs_orthonormalize_with_coords_t0(
 }
 
 /// Compute `Q = V_r` (`[in_dim, rank]` `F32`) and `P = -W V_r` (`[out_dim, rank]` `F32`) under
-/// `MatmulImpl::Exact` (`0-ULP` GPU == CPU), verifying every output entry is finite and tracking
-/// transient host allocations against `tracker`.
+/// banded `<= 1 MiB` `MatmulImpl::Exact` (`0-ULP` GPU == CPU), tracking `q_f32`, `q_arr`, `p_f32`,
+/// and banded weight casts against `tracker`.
 pub(crate) fn build_pq_factors_exact(
     linear: &Linear,
     v_cols: &[Vec<f64>],
@@ -544,17 +623,18 @@ pub(crate) fn build_pq_factors_exact(
             v_cols.len()
         )));
     }
-    let Linear::Dense { w, .. } = linear else {
-        return Err(Error::Unsupported(
-            "wsp discover: quantized target projection is unsupported (expected float dense weight)".into(),
-        ));
-    };
     let q_len = in_dim.checked_mul(rank).ok_or_else(|| Error::Format("discover Q overflow".into()))?;
     let p_len = out_dim.checked_mul(rank).ok_or_else(|| Error::Format("discover P overflow".into()))?;
     let q_bytes = q_len.checked_mul(4).ok_or_else(|| Error::Format("discover Q bytes overflow".into()))?;
     let p_bytes = p_len.checked_mul(4).ok_or_else(|| Error::Format("discover P bytes overflow".into()))?;
     tracker.reserve_transient(q_bytes)?;
-    let mut q_f32 = try_vec_f32(q_len, "q_f32")?;
+    let mut q_f32 = match try_vec_f32(q_len, "q_f32") {
+        Ok(v) => v,
+        Err(e) => {
+            tracker.release_transient(q_bytes);
+            return Err(e);
+        }
+    };
     for (c, col) in v_cols.iter().enumerate() {
         for (r, &v) in col.iter().enumerate() {
             let vf = v as f32;
@@ -565,23 +645,29 @@ pub(crate) fn build_pq_factors_exact(
             q_f32[r * rank + c] = vf;
         }
     }
-    let w_f32 = if w.dtype() == Dtype::F32 { w.clone() } else { w.try_astype(Dtype::F32)? };
-    let q_arr = Array::from_slice(&q_f32, &[in_dim, rank], device)?;
-    let p_arr = MatmulImpl::Exact.matmul(&w_f32, &q_arr)?;
-    crate::eval(&[&p_arr])?;
-    tracker.reserve_transient(p_bytes)?;
-    let mut p_f32 = p_arr.to_vec()?;
-    if p_f32.len() != p_len || p_f32.iter().any(|v| !v.is_finite()) {
-        tracker.release_transient(p_bytes);
+    // Account for both `q_arr` CPU array copy and `p_f32` alongside `q_f32`.
+    if let Err(e) = tracker.reserve_transient(q_bytes + p_bytes) {
         tracker.release_transient(q_bytes);
-        return Err(Error::Format("wsp discover: non-finite or misshaped P factor".into()));
+        return Err(e);
     }
-    for v in &mut p_f32 {
-        *v = if *v == 0.0 { 0.0 } else { -*v };
-    }
-    tracker.release_transient(p_bytes);
-    tracker.release_transient(q_bytes);
-    Ok((p_f32, q_f32))
+    let res = (|| -> Result<Vec<f32>> {
+        let q_arr = Array::from_slice(&q_f32, &[in_dim, rank], device)?;
+        let mut p_f32 = try_vec_f32(p_len, "p_f32")?;
+        project_weight_banded_exact(linear, &q_arr, out_dim, in_dim, rank, tracker, |r0, r1, band| {
+            for r in r0..r1 {
+                let src = &band[(r - r0) * rank..(r - r0 + 1) * rank];
+                let dst = &mut p_f32[r * rank..(r + 1) * rank];
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    *d = if v == 0.0 { 0.0 } else { -v };
+                }
+            }
+            Ok(())
+        })?;
+        drop(q_arr);
+        Ok(p_f32)
+    })();
+    tracker.release_transient(q_bytes + p_bytes + q_bytes);
+    res.map(|p_f32| (p_f32, q_f32))
 }
 
 #[cfg(test)]

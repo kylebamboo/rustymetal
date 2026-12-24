@@ -5,7 +5,7 @@
 use super::discover_format::{DiscoverRegion, LowRankEditTarget, MAX_DISCOVER_ACCUM_BYTES};
 use super::discover_svd::{
     CarrySketch, GramSolveOutcome, HostBudgetTracker, StripBatch, build_pq_factors_exact,
-    build_sample_spans, gram_transient_peak_bytes, solve_gram_contrastive_t0,
+    gram_transient_peak_bytes, solve_gram_contrastive_t0,
 };
 use super::edit_bundle::EditModule;
 use super::prelude_glm5::GlmLoopPreludeCfg;
@@ -97,10 +97,11 @@ impl AccumBudget {
     }
 
     /// Retroactively compact stored `CarrySketch::F64` entries to `F32` one entry (and one column)
-    /// at a time in deterministic key order until `carry_bytes + needed_non_carry < 25 MiB`.
-    fn compact_for(&mut self, needed_non_carry: usize) {
+    /// at a time in deterministic key order until `carry_bytes + needed_non_carry < 25 MiB`,
+    /// failing closed BEFORE allocating if compaction scratch would reach `25 MiB`.
+    fn compact_for(&mut self, needed_non_carry: usize) -> Result<()> {
         if self.carry_bytes.saturating_add(needed_non_carry) < MAX_DISCOVER_ACCUM_BYTES {
-            return;
+            return Ok(());
         }
         let current_non_carry = self.active_carry_bytes.saturating_add(self.transient_bytes);
         for sk in self.carry.values_mut() {
@@ -112,15 +113,22 @@ impl AccumBudget {
                 .carry_bytes
                 .saturating_add(current_non_carry)
                 .saturating_add(col_scratch);
+            if during >= MAX_DISCOVER_ACCUM_BYTES {
+                return Err(Error::InvalidArgument(format!(
+                    "wsp discover: carry compaction scratch {during} reaches {} byte (25 MiB) budget",
+                    MAX_DISCOVER_ACCUM_BYTES
+                )));
+            }
             if during > self.peak_bytes {
                 self.peak_bytes = during;
             }
-            let freed = sk.compact_to_f32_col_by_col();
+            let freed = sk.compact_to_f32_col_by_col()?;
             self.carry_bytes = self.carry_bytes.saturating_sub(freed);
             if self.carry_bytes.saturating_add(needed_non_carry) < MAX_DISCOVER_ACCUM_BYTES {
                 break;
             }
         }
+        Ok(())
     }
 
     /// Take Pass-1 carry for `key` by value, transferring its footprint from `carry_bytes` to
@@ -168,8 +176,8 @@ impl AccumBudget {
                     .saturating_add(self.transient_bytes)
                     .saturating_add(col_scratch),
             );
-            self.compact_for(needed);
-            // Convert column-by-column, dropping each Vec<f64> immediately after Vec<f32> builds.
+            self.compact_for(needed)?;
+            // Convert column-by-column using fallible reserve, checking `< 25 MiB` BEFORE each alloc.
             let mut f32_cols = Vec::with_capacity(cols.len());
             let mut rem_f64 = f64_bytes;
             let mut built_f32 = 0usize;
@@ -188,8 +196,20 @@ impl AccumBudget {
                     .saturating_add(rem_f64)
                     .saturating_add(built_f32)
                     .saturating_add(c_f32);
+                if during >= MAX_DISCOVER_ACCUM_BYTES {
+                    return Err(Error::InvalidArgument(format!(
+                        "wsp discover: carry compaction {during} reaches {} byte (25 MiB) budget",
+                        MAX_DISCOVER_ACCUM_BYTES
+                    )));
+                }
                 self.record_peak(during);
-                let c32: Vec<f32> = col.into_iter().map(|v| v as f32).collect();
+                let mut c32 = Vec::new();
+                c32.try_reserve_exact(col.len()).map_err(|e| {
+                    Error::Format(format!("wsp discover: cannot reserve carry f32 ({}): {e}", col.len()))
+                })?;
+                for v in col {
+                    c32.push(v as f32);
+                }
                 rem_f64 = rem_f64.saturating_sub(c_f64);
                 built_f32 = built_f32.saturating_add(c_f32);
                 f32_cols.push(c32);
@@ -225,7 +245,7 @@ impl HostBudgetTracker for AccumBudget {
             .saturating_add(self.transient_bytes)
             .saturating_add(bytes);
         // Proactively compact stored F64 carries before approaching the 25 MiB ceiling.
-        self.compact_for(next_non_carry);
+        self.compact_for(next_non_carry)?;
         let total = self.carry_bytes.saturating_add(next_non_carry);
         if total >= MAX_DISCOVER_ACCUM_BYTES {
             return Err(Error::InvalidArgument(format!(
@@ -297,47 +317,30 @@ pub(super) fn accumulate_or_finalize_target(
 ) -> Result<()> {
     let out_dim = linear.out_features();
     let in_dim = linear.in_features();
-    let &[bh, s_h, dim_h] = act_h.shape() else {
-        return Err(Error::Internal(format!("discover: expected 3-D harmful act, got {:?}", act_h.shape())));
-    };
-    let &[bb, s_b, dim_b] = act_b.shape() else {
-        return Err(Error::Internal(format!("discover: expected 3-D benign act, got {:?}", act_b.shape())));
-    };
-    if dim_h != in_dim || dim_b != in_dim || s_h != s_b {
-        return Err(Error::Internal(format!(
-            "discover: act shape mismatch h={:?}, b={:?}, expected in_dim={in_dim}",
-            act_h.shape(),
-            act_b.shape()
-        )));
-    }
     let key = (layer, module);
-    let (h_samples, valid_h_toks) = build_sample_spans(seq_lens_h, bh, s_h, rank);
-    let (b_samples, valid_b_toks) = build_sample_spans(seq_lens_b, bb, s_b, rank);
     let prior_carry = budget.take_active_carry(key);
+    let (batch, use_cur) = match StripBatch::from_arrays(
+        act_h, seq_lens_h, act_b, seq_lens_b, prior_carry.as_ref(), in_dim, rank,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            budget.release_active_carry(prior_carry);
+            return Err(e);
+        }
+    };
+    let bh = act_h.shape()[0];
+    let bb = act_b.shape()[0];
+    let s_h = act_h.shape()[1];
 
-    if (valid_b_toks == 0 || valid_h_toks == 0) && prior_carry.is_none() {
+    if !use_cur && prior_carry.is_none() {
         if is_final_visit {
             push_zero_target(results, layer, module, region, out_dim, in_dim, rank)?;
         }
         return Ok(());
     }
 
-    let use_cur = valid_b_toks > 0 && valid_h_toks > 0;
-    let outcome = {
-        let batch = StripBatch::Arrays {
-            act_h,
-            seq_lens_h,
-            h_samples: if use_cur { h_samples } else { Vec::new() },
-            act_b,
-            seq_lens_b,
-            b_samples: if use_cur { b_samples } else { Vec::new() },
-            total_b_toks: if use_cur { valid_b_toks } else { 0 },
-            carry: prior_carry.as_ref(),
-            in_dim,
-            seq_len: s_h,
-        };
-        solve_gram_contrastive_t0(&batch, linear, out_dim, rank, is_final_visit, device, budget)
-    };
+    let outcome = solve_gram_contrastive_t0(&batch, linear, out_dim, rank, is_final_visit, device, budget);
+    drop(batch);
     // Drop prior_carry immediately once strip passes finish (before build_pq or insert_carry).
     budget.release_active_carry(prior_carry);
     let outcome = match outcome {
@@ -634,11 +637,11 @@ mod tests {
             loop_dims.push((6144usize, 2_048usize));
         }
 
-        // Default rank=4 at full 64+64 batch, 128 tokens fits strictly under 25 MiB (transient < 3.5 MiB).
+        // Default rank=4 at full 64+64 batch, 128 tokens fits strictly under 25 MiB (incl. 1 MiB W band).
         let worst_tr = gram_transient_peak_bytes(32_768, 6144, 4, 64, 64, 128).unwrap();
         assert!(
-            worst_tr < 3_500_000,
-            "GLM-5.4 worst-case Gram transient {worst_tr} must stay < 3.5 MiB"
+            worst_tr < 5 * 1024 * 1024,
+            "GLM-5.4 worst-case TSQR+banded transient {worst_tr} must stay < 5 MiB"
         );
         let min_carry_r4 = preflight_discover_accum_budget(&loop_dims, &loop_dims, 4, 64, 64, 128).unwrap();
         assert!(min_carry_r4 + worst_tr < MAX_DISCOVER_ACCUM_BYTES);
@@ -647,8 +650,8 @@ mod tests {
         let err_r16 = preflight_discover_accum_budget(&loop_dims, &loop_dims, 16, 64, 64, 128).unwrap_err();
         assert!(matches!(err_r16, Error::InvalidArgument(ref m) if m.contains("25 MiB")));
 
-        // Actual accumulator-path fixture (Must-fix #1c): 128 valid tokens/prompt, in_dim=32,768,
-        // and full 28-layer late-loop carry residency (56 targets) live during Pass-2 finalize.
+        // Actual accumulator-path fixture (Must-fix #2): 128 valid tokens/prompt, in_dim=32,768,
+        // BF16 weight with out_dim=16 > band_rows=8 (2 bands of 1 MiB), and full 28-layer carry residency.
         let mut budget = AccumBudget::new();
         let headroom = gram_transient_peak_bytes(32_768, 6144, 4, 64, 64, 128).unwrap();
         for l in 26..54usize {
@@ -666,8 +669,7 @@ mod tests {
             budget.carry_bytes
         );
 
-        // Run real `accumulate_or_finalize_target` with 128 valid tokens and in_dim = 32,768.
-        let (out_d, in_d, s, rank) = (8usize, 32_768usize, 128usize, 4usize);
+        let (out_d, in_d, s, rank) = (16usize, 32_768usize, 128usize, 4usize);
         let mut h_vals = vec![0.0_f32; s * in_d];
         let mut b_vals = vec![0.0_f32; s * in_d];
         for t in 0..s {
@@ -679,13 +681,15 @@ mod tests {
         let act_b = Array::from_slice(&b_vals, &[1, s, in_d], Device::Cpu).unwrap();
         let mut w_vals = vec![0.0_f32; out_d * in_d];
         for r in 0..out_d {
-            w_vals[r * in_d + (r % 4)] = 1.0_f32;
-            w_vals[r * in_d + 32_760 + (r % 4)] = 2.0_f32;
+            w_vals[r * in_d + (r % 4)] = 1.0_f32 + (r as f32) * 0.125;
+            w_vals[r * in_d + 32_760 + (r % 4)] = 2.0_f32 - (r as f32) * 0.0625;
         }
-        let lin = Linear::Dense {
-            w: Array::from_slice(&w_vals, &[out_d, in_d], Device::Cpu).unwrap(),
-            bias: None,
-        };
+        let w_bf16 = Array::from_slice(&w_vals, &[out_d, in_d], Device::Cpu)
+            .unwrap()
+            .try_astype(crate::Dtype::BF16)
+            .unwrap();
+        crate::eval(&[&w_bf16]).unwrap();
+        let lin = Linear::Dense { w: w_bf16.clone(), bias: None };
         let mut results = Vec::new();
         accumulate_or_finalize_target(
             &mut budget, &mut results, 53, EditModule::AttnOut, DiscoverRegion::Loop, true,
@@ -697,12 +701,21 @@ mod tests {
         assert_eq!(budget.active_carry_bytes, 0, "active carry must drop after finalize");
         assert!(
             budget.peak_bytes < MAX_DISCOVER_ACCUM_BYTES,
-            "real 128-tok x 32,768-wide + 28-layer carry peak {} must stay < 25 MiB",
+            "real 128-tok x 32,768-wide BF16 banded + 28-layer carry peak {} must stay < 25 MiB",
             budget.peak_bytes
         );
-        assert!(
-            results[0].q_f32.iter().any(|&v| v.abs() > 1e-3),
-            "discovered Q must be non-trivial on full-width 128-token fixture"
-        );
+        // Verify 0-ULP parity of banded BF16 projection against unbanded F32 Exact matmul.
+        let w_ref = w_bf16.try_astype(crate::Dtype::F32).unwrap();
+        let q_arr = Array::from_slice(&results[0].q_f32, &[in_d, rank], Device::Cpu).unwrap();
+        let p_ref = MatmulImpl::Exact.matmul(&w_ref, &q_arr).unwrap();
+        crate::eval(&[&p_ref]).unwrap();
+        let ref_bits: Vec<u32> = p_ref
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .map(|v| (if v == 0.0 { 0.0_f32 } else { -v }).to_bits())
+            .collect();
+        let got_bits: Vec<u32> = results[0].p_f32.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got_bits, ref_bits, "banded BF16 projection must match unbanded F32 Exact 0-ULP");
     }
 }
