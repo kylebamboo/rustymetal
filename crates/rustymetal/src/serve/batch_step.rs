@@ -24,7 +24,6 @@ use std::sync::atomic::Ordering;
 
 mod mtp_depth;
 mod mtp_heads;
-use mtp_depth::effective_chunk_mtp_k;
 
 /// Maximum slots folded into one ragged batched decode forward pass (matches
 /// `MAX_GDN_BATCH = 16` and `MAX_FLASH_DECODE_BATCH = 16` so `--slots 8..16` share one weight read).
@@ -76,8 +75,8 @@ fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &m
 fn run_decode_chunk(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     mtp_head: Option<MtpHeadRef<'_>>, allow_prefix_reuse: bool, allow_spec_lookup: bool,
-    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32,
-    pruned_draft_head: Option<&crate::mtp::PrunedDraftHead>, spec: &SpecCtx<'_>,
+    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32, mtp_min_accept: f32,
+    active_slots: usize, pruned_draft_head: Option<&crate::mtp::PrunedDraftHead>, spec: &SpecCtx<'_>,
     radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
     chunk: &[ReadySlot], piggyback: Option<super::batch_prefill::PiggybackPrefill>,
     prof: &mut super::batch_profile::BatchStepClock,
@@ -137,21 +136,35 @@ fn run_decode_chunk(
 
         let Some(act) = slot.active.as_ref() else { continue };
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
+        let max_k = mtp_head.map_or(0, |h| mtp_draft_k.min(h.max_k()));
         let can_mtp = allow_spec_lookup
-            && mtp_head.is_some()
+            && max_k > 0
             && slot.lora.adapter.is_none()
-            && mtp_draft_k > 0
             && rem_budget > 0
             && slot.mtp_state.as_ref().is_some_and(|ms| ms.len() + 1 == slot.cached_tokens.len())
-            && slot.mtp_last_hc.is_some()
-            && slot.cache.config().chunk().is_none_or(|c| c > mtp_draft_k);
-        if can_mtp && let Some(prev_hc) = slot.mtp_last_hc.clone() {
-            let kd = mtp_draft_k.min(rem_budget);
-            mtp_plan_pos.push(plans.len());
-            mtp_slot_indices.push(item.idx);
-            mtp_k_per_slot.push(kd);
-            mtp_anchors.push(item.sampled);
-            mtp_prev_hcs.push(prev_hc);
+            && slot.mtp_last_hc.is_some();
+        if can_mtp {
+            let ctx_len = slot.cached_tokens.len();
+            let slot_k = slot.active.as_mut().map_or(0, |act| {
+                mtp_depth::slot_batch_mtp_k_ewma(
+                    &mut act.mtp_stats,
+                    max_k,
+                    mtp_min_accept,
+                    ctx_len,
+                    active_slots,
+                )
+            });
+            let kd = slot_k.min(rem_budget);
+            if kd > 0
+                && slot.cache.config().chunk().is_none_or(|c| c > kd)
+                && let Some(prev_hc) = slot.mtp_last_hc.clone()
+            {
+                mtp_plan_pos.push(plans.len());
+                mtp_slot_indices.push(item.idx);
+                mtp_k_per_slot.push(kd);
+                mtp_anchors.push(item.sampled);
+                mtp_prev_hcs.push(prev_hc);
+            }
         }
         let base_len = slot.cache.len();
         plans.push(ChunkSlotPlan {
@@ -486,7 +499,7 @@ pub(super) fn step_ready_decode_batch(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     kv_cfg: KvCacheConfig, chunk_policy: super::profile::CoopChunkPolicy, pending_queue: usize,
     allow_prefix_reuse: bool, allow_spec_lookup: bool, allow_piggyback: bool,
-    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32,
+    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32, mtp_min_accept: f32,
     pruned_draft_head: Option<&crate::mtp::PrunedDraftHead>, spec: &SpecCtx<'_>,
     radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
 ) -> (Vec<usize>, bool) {
@@ -614,9 +627,10 @@ pub(super) fn step_ready_decode_batch(
         prof.mark_sample();
         // Suppress speculative drafting (`allow_spec_lookup = false`, `mtp_draft_k = 0`) on
         // piggyback ticks so `active_decode_rows` stays exact for Pillar 3 tile-slack sizing.
+        let active_slots = mtp_depth::live_active_slots(slots).max(first.len());
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, mtp_head, allow_prefix_reuse, false,
-            ring_cfg, 0, mtp_draft_p_min, pruned_draft_head, spec, radix, sched, clock, slots, first, Some(pb), &mut prof,
+            ring_cfg, 0, mtp_draft_p_min, mtp_min_accept, active_slots, pruned_draft_head, spec, radix, sched, clock, slots, first, Some(pb), &mut prof,
         ) {
             for idx in first.iter().map(|i| i.idx).chain(std::iter::once(pb_idx)) {
                 let slot = &mut slots[idx];
@@ -631,11 +645,11 @@ pub(super) fn step_ready_decode_batch(
             route_to_fallback(slots, chunk, &mut fallback_slots);
             continue;
         }
-        let chunk_mtp_k = effective_chunk_mtp_k(slots, chunk, mtp_draft_k);
+        let active_slots = mtp_depth::live_active_slots(slots).max(chunk.len());
         prof.mark_sample();
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, mtp_head, allow_prefix_reuse, allow_spec_lookup,
-            ring_cfg, chunk_mtp_k, mtp_draft_p_min, pruned_draft_head, spec, radix, sched, clock, slots, chunk, None, &mut prof,
+            ring_cfg, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, active_slots, pruned_draft_head, spec, radix, sched, clock, slots, chunk, None, &mut prof,
         ) {
             for item in chunk {
                 let slot = &mut slots[item.idx];

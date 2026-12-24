@@ -8,6 +8,17 @@ use crate::nn::LlamaModel;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 
+/// Live active slot count while `slots[slot_idx]`'s [`ActiveJob`] is temporarily taken out by
+/// `step_fallback_slot` (`1` for `slot_idx` itself plus every sibling with `active.is_some()`).
+#[inline]
+pub(super) fn active_slots_for_step(slots: &[EngineSlot], slot_idx: usize) -> usize {
+    1 + slots
+        .iter()
+        .enumerate()
+        .filter(|&(i, s)| i != slot_idx && s.active.is_some())
+        .count()
+}
+
 /// Lossless `0-ULP` MTP speculative verification. `Some(done)` when this step drafted and
 /// verified; `None` when the slot is not eligible or the adaptive depth is `0` (the caller then
 /// decodes `sampled` another way; an eligible slot counts that token towards the re-probe).
@@ -20,6 +31,7 @@ pub(in crate::serve) fn mtp_verify_step(
     mtp_draft_k: usize,
     mtp_draft_p_min: f32,
     mtp_min_accept: f32,
+    active_slots: usize,
     pruned_draft_head: Option<&PrunedDraftHead>,
     mtp_head: Option<MtpHeadRef<'_>>,
     rem_budget: usize,
@@ -46,7 +58,7 @@ pub(in crate::serve) fn mtp_verify_step(
             mtp_min_accept,
             DEFAULT_MTP_DEPTH_FLOOR,
             slot.cached_tokens.len(),
-            1,
+            active_slots.max(1),
         )
         .min(rem_budget);
     if kd == 0 {
@@ -183,4 +195,118 @@ pub(in crate::serve) fn sync_mtp_after_spec(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kvcache::KvCacheConfig;
+    use crate::mtp::MtpRequestStats;
+    use crate::nn::KvCache;
+    use crate::serve::chat::{ThoughtProtocol, TokenStreamDecoder};
+    use crate::serve::engine::GenerationJob;
+    use crate::serve::radix::{RewindRingConfig, SlotRewindRing};
+    use crate::serve::tools::{ToolFamily, ToolStreamParser};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    fn make_active_job(req_id: u64) -> ActiveJob {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        ActiveJob {
+            job: GenerationJob {
+                req_id,
+                prompt_tokens: vec![1; 4],
+                system_prefix_len: 0,
+                history_calls: 0,
+                explicit_prefix_len: None,
+                cache_prompt: false,
+                stream: false,
+                protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
+                split_reasoning: false,
+                max_new: 16,
+                params: Default::default(),
+                custom_dry_breakers: false,
+                seed: 0,
+                stop_strings: Vec::new(),
+                grammar: None,
+                tools: None,
+                ext: Default::default(),
+                lora: Default::default(),
+                media: Vec::new(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                tx,
+            },
+            reused_tokens: 0,
+            prefill_pos: 4,
+            sys_anchor_at: None,
+            shared_anchor_at: None,
+            body_anchor_at: None,
+            prompt_anchor_at: None,
+            next_logits: None,
+            pending_token: None,
+            sampler: crate::random::SamplerState::new(&Default::default(), Default::default(), &[]),
+            completion_tokens: 0,
+            decoder: TokenStreamDecoder::new(
+                ThoughtProtocol::XmlThink { prefilled_open: false },
+                false,
+                Vec::new(),
+            ),
+            emitted_answer: String::new(),
+            grammar_session: None,
+            tool_parser: ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), 1),
+            call_opener: None,
+            enqueued_at: Instant::now(),
+            started_at: Instant::now(),
+            prefill_done_at: None,
+            first_token_at: None,
+            last_token_at: None,
+            pld_miss: false,
+            mtp_stats: Default::default(),
+            spec_stats: Default::default(),
+        }
+    }
+
+    fn make_slot(id: usize, active: Option<ActiveJob>) -> EngineSlot {
+        EngineSlot {
+            id,
+            cache: KvCache::new(1, KvCacheConfig::default()),
+            mtp_state: None,
+            mtp_last_hc: None,
+            draft: None,
+            cached_tokens: Vec::new(),
+            system_anchor: None,
+            shared_anchor: None,
+            body_anchor: None,
+            prompt_anchor: None,
+            last_used: 0,
+            active,
+            shifted_keep: None,
+            lora: Default::default(),
+            cache_gen: 0,
+            rewind_ring: SlotRewindRing::new(id, RewindRingConfig::default()),
+        }
+    }
+
+    #[test]
+    fn active_slots_for_step_counts_taken_slot_plus_live_siblings() {
+        let mut slots: Vec<EngineSlot> = (0..10).map(|id| make_slot(id, None)).collect();
+        // Only slot 0 is running (its `active` was taken out by `step_fallback_slot`).
+        assert_eq!(active_slots_for_step(&slots, 0), 1);
+        // Activate 3 siblings (slots 1, 2, 3) -> live concurrency is 4.
+        for (i, s) in slots.iter_mut().enumerate().take(4).skip(1) {
+            s.active = Some(make_active_job(i as u64));
+        }
+        assert_eq!(active_slots_for_step(&slots, 0), 4);
+        // Activate 5 more siblings (slots 4..9) -> live concurrency is 9 (EWMA cap = 0).
+        for (i, s) in slots.iter_mut().enumerate().take(9).skip(4) {
+            s.active = Some(make_active_job(i as u64));
+        }
+        assert_eq!(active_slots_for_step(&slots, 0), 9);
+        // Verify EWMA concurrency cap at those exact live counts.
+        let mut st = MtpRequestStats::default();
+        assert_eq!(st.effective_depth_ewma(3, 0.12, DEFAULT_MTP_DEPTH_FLOOR, 512, 1), 3);
+        assert_eq!(st.effective_depth_ewma(3, 0.12, DEFAULT_MTP_DEPTH_FLOOR, 512, 4), 2);
+        assert_eq!(st.effective_depth_ewma(3, 0.12, DEFAULT_MTP_DEPTH_FLOOR, 512, 9), 0);
+    }
 }

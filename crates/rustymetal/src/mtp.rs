@@ -299,7 +299,11 @@ pub(crate) fn pick_draft_token_prepared(
             roots.push(cur_h);
             roots.push(&sampled);
             crate::eval::eval_single_cb(&roots)?;
-            let t = sampled.to_bits()?[0];
+            let t = sampled
+                .to_bits()?
+                .first()
+                .copied()
+                .ok_or_else(|| Error::Internal("empty draft argmax".into()))?;
             st.accept(t);
             return Ok((PickedDraft::Token(t), logit_row_top_prob(logits, p_min)?));
         }
@@ -319,7 +323,11 @@ pub(crate) fn pick_draft_token_prepared(
     roots.push(&arg);
     crate::eval::eval_single_cb(&roots)?;
     let p_top = logit_row_top_prob(logits, p_min)?;
-    let raw_idx = arg.to_bits()?[0];
+    let raw_idx = arg
+        .to_bits()?
+        .first()
+        .copied()
+        .ok_or_else(|| Error::Internal("empty draft argmax".into()))?;
     let tok = match active_pruned {
         Some(ph) => ph.remap_token(raw_idx)?,
         None => raw_idx,

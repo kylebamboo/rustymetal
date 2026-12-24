@@ -78,20 +78,61 @@ fn adaptive_batch_mtp_reprobes_after_backoff() {
 
 #[test]
 fn slot_batch_mtp_k_ewma_enforces_ctx_concurrency_and_nan_caps() {
+    use crate::mtp::DEFAULT_MTP_MIN_ACCEPT;
+
     let mut st = crate::mtp::MtpRequestStats::default();
     for _ in 0..20 {
         st.record_step(3, 3);
     }
     // Healthy slot at B=2, short ctx -> 3.
-    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 2), 3);
+    assert_eq!(slot_batch_mtp_k_ewma(&mut st, 3, DEFAULT_MTP_MIN_ACCEPT, 2048, 2), 3);
     // High concurrency caps k down (B=4 -> <=2, B=8 -> <=1, B=9 -> 0).
-    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 4), 2);
-    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 8), 1);
-    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 9), 0);
+    assert_eq!(slot_batch_mtp_k_ewma(&mut st, 3, DEFAULT_MTP_MIN_ACCEPT, 2048, 4), 2);
+    assert_eq!(slot_batch_mtp_k_ewma(&mut st, 3, DEFAULT_MTP_MIN_ACCEPT, 2048, 8), 1);
+    assert_eq!(slot_batch_mtp_k_ewma(&mut st, 3, DEFAULT_MTP_MIN_ACCEPT, 2048, 9), 0);
     // Long context caps k down (>=64k -> <=2, >=128k -> <=1).
-    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 65_536, 2), 2);
-    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 131_072, 2), 1);
+    assert_eq!(slot_batch_mtp_k_ewma(&mut st, 3, DEFAULT_MTP_MIN_ACCEPT, 65_536, 2), 2);
+    assert_eq!(slot_batch_mtp_k_ewma(&mut st, 3, DEFAULT_MTP_MIN_ACCEPT, 131_072, 2), 1);
     // NaN fails closed to 0 until reprobe interval.
     st.depth_accept_ema[1] = Some(f32::NAN);
-    assert_eq!(slot_batch_mtp_k_ewma(true, &mut st, 3, 2048, 2), 0);
+    assert_eq!(slot_batch_mtp_k_ewma(&mut st, 3, DEFAULT_MTP_MIN_ACCEPT, 2048, 2), 0);
+}
+
+#[test]
+fn slot_batch_mtp_k_ewma_honors_warmup_and_nonzero_reprobes() {
+    use crate::mtp::{DEFAULT_MTP_MIN_ACCEPT, MTP_REPROBE_INTERVAL, MTP_WARMUP_STEPS};
+
+    // 1. Two short-context non-grammar slots configured at K=3 must NOT drop to K=0 after 4
+    // rejected verifies while EWMA is still in its 16-verify warmup.
+    let mut warmup_st = crate::mtp::MtpRequestStats::default();
+    for step in 0..MTP_WARMUP_STEPS {
+        assert_eq!(
+            slot_batch_mtp_k_ewma(&mut warmup_st, 3, DEFAULT_MTP_MIN_ACCEPT, 1024, 2),
+            3,
+            "batched EWMA warmup step {step} must keep cap=3 even after rejected verifies"
+        );
+        warmup_st.record_step(3, 0);
+    }
+    // After 16 rejected warmup steps, EWMA backs off to 0 cleanly.
+    assert_eq!(slot_batch_mtp_k_ewma(&mut warmup_st, 3, DEFAULT_MTP_MIN_ACCEPT, 1024, 2), 0);
+
+    // 2. A slot tapered from K=3 to K=2 (rolling accept ~0.67 < legacy 0.85) must still receive
+    // its scheduled K+1=3 reprobe every MTP_REPROBE_INTERVAL steps without being clamped to 2.
+    let mut reprobe_st = crate::mtp::MtpRequestStats::default();
+    for _ in 0..MTP_WARMUP_STEPS {
+        reprobe_st.record_step(3, 2); // d=0,1 accept; d=2 rejects -> ema[2] = 0.0
+        let _ = slot_batch_mtp_k_ewma(&mut reprobe_st, 3, DEFAULT_MTP_MIN_ACCEPT, 1024, 2);
+    }
+    // Step down 3 -> 2 at step 16.
+    assert_eq!(slot_batch_mtp_k_ewma(&mut reprobe_st, 3, DEFAULT_MTP_MIN_ACCEPT, 1024, 2), 2);
+    let mut saw_k3_reprobe = false;
+    for _ in 0..(MTP_REPROBE_INTERVAL + 2) {
+        let k = slot_batch_mtp_k_ewma(&mut reprobe_st, 3, DEFAULT_MTP_MIN_ACCEPT, 1024, 2);
+        if k == 3 {
+            saw_k3_reprobe = true;
+            break;
+        }
+        reprobe_st.record_step(k, k);
+    }
+    assert!(saw_k3_reprobe, "batched EWMA must deliver scheduled K+1=3 reprobe without legacy clamp");
 }

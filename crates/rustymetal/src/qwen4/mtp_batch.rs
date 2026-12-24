@@ -13,6 +13,22 @@ use crate::linear::sigmoid_f32;
 use crate::nn::{LlamaModel, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
+fn gather_hc_rows(res_hc: &Array, rows: &[usize], b: usize) -> Result<Array> {
+    if rows.len() == b && rows.iter().enumerate().all(|(i, &r)| i == r) {
+        return Ok(res_hc.clone());
+    }
+    let mut need_hcs = Vec::with_capacity(rows.len());
+    for &r in rows {
+        need_hcs.push(res_hc.try_slice(1, r, r + 1)?);
+    }
+    if need_hcs.len() == 1 {
+        Ok(need_hcs.swap_remove(0))
+    } else {
+        let need_refs: Vec<&Array> = need_hcs.iter().collect();
+        Array::try_concatenate(&need_refs, 1)
+    }
+}
+
 struct MtpSlotSpan {
     lo: usize,
     hi: usize,
@@ -175,9 +191,10 @@ impl Qwen4MtpHead {
 
     /// Batched 1-token-per-slot `forward_step` across `B` slots for greedy chained drafting.
     ///
-    /// Reads all `blk.N` weights **once** across all `B` slots; computes `hc_head` + `lm_head`
-    /// only for the subset `logit_rows` (`0..B`) that need logits (skipping grammar-`Forced` rows),
-    /// and only commits updated KV/QSA state to `states[j]` when `commit_state[j]` is true.
+    /// Reads all `blk.N` weights **once** across all `B` slots; computes `hc_head` + full
+    /// `lm_head` only for `full_logit_rows` (`0..B`), `hc_head` + `PrunedDraftHead` only for
+    /// `pruned_logit_rows` (`0..B`), and only commits updated KV/QSA state to `states[j]` when
+    /// `commit_state[j]` is true.
     #[allow(clippy::too_many_arguments)]
     fn forward_step_batch_1tok(
         &self,
@@ -185,37 +202,52 @@ impl Qwen4MtpHead {
         res_hc_slices: &[&Array],
         tokens: &[u32],
         states: &mut [&mut Qwen4MtpState],
-        logit_rows: &[usize],
+        full_logit_rows: &[usize],
+        pruned_logit_rows: &[usize],
+        pruned_head: Option<&crate::mtp::PrunedDraftHead>,
         commit_state: &[bool],
-    ) -> Result<(Vec<Array>, Option<Array>)> {
+    ) -> Result<(Vec<Array>, Option<Array>, Option<Array>)> {
         let b = res_hc_slices.len();
         if b == 1 {
+            let logits_mode = if !pruned_logit_rows.is_empty() {
+                let ph = pruned_head
+                    .ok_or_else(|| Error::Internal("MTP pruned_logit_rows without PrunedDraftHead".into()))?;
+                crate::mtp::DraftLogitsMode::Pruned(ph)
+            } else if !full_logit_rows.is_empty() {
+                crate::mtp::DraftLogitsMode::Full
+            } else {
+                crate::mtp::DraftLogitsMode::Skip
+            };
             let mut st_opt = if commit_state[0] {
                 Some(&mut *states[0])
             } else {
                 None
             };
             let (rh, lg) = if st_opt.is_some() {
-                self.forward_step(
+                self.forward_step_with_head(
                     model,
                     res_hc_slices[0],
                     tokens,
                     st_opt.take(),
-                    !logit_rows.is_empty(),
+                    logits_mode,
                 )?
             } else {
                 // Read-only final draft step: run against existing `states[0]` without retaining
                 // discarded KV/QSA WriteSlices on `states[0]`.
                 let mut scratch_st = states[0].clone();
-                self.forward_step(
+                self.forward_step_with_head(
                     model,
                     res_hc_slices[0],
                     tokens,
                     Some(&mut scratch_st),
-                    !logit_rows.is_empty(),
+                    logits_mode,
                 )?
             };
-            return Ok((vec![rh], lg));
+            return match logits_mode {
+                crate::mtp::DraftLogitsMode::Pruned(_) => Ok((vec![rh], None, lg)),
+                crate::mtp::DraftLogitsMode::Full => Ok((vec![rh], lg, None)),
+                crate::mtp::DraftLogitsMode::Skip => Ok((vec![rh], None, None)),
+            };
         }
         let c = &model.config;
         let dev = model.device;
@@ -385,24 +417,21 @@ impl Qwen4MtpHead {
         let y_ffn = self.ffn.forward_with(&h_ffn, mm)?;
         res_hc = hc_combine_fused(&res_hc, &y_ffn, &inj_ffn)?;
 
-        let logits = if logit_rows.is_empty() {
+        let full_logits = if full_logit_rows.is_empty() {
             None
-        } else if logit_rows.len() == b {
-            let (head_out, _) = self.hc_head.forward_with_unit(&res_hc, mm, unit_d)?;
-            Some(model.logits_from_hidden(&head_out.try_reshape(&[b, d])?)?)
         } else {
-            let mut need_hcs = Vec::with_capacity(logit_rows.len());
-            for &r in logit_rows {
-                need_hcs.push(res_hc.try_slice(1, r, r + 1)?);
-            }
-            let need_refs: Vec<&Array> = need_hcs.iter().collect();
-            let sub_hc = if need_refs.len() == 1 {
-                need_hcs.swap_remove(0)
-            } else {
-                Array::try_concatenate(&need_refs, 1)?
-            };
+            let sub_hc = gather_hc_rows(&res_hc, full_logit_rows, b)?;
             let (head_out, _) = self.hc_head.forward_with_unit(&sub_hc, mm, unit_d)?;
-            Some(model.logits_from_hidden(&head_out.try_reshape(&[logit_rows.len(), d])?)?)
+            Some(model.logits_from_hidden(&head_out.try_reshape(&[full_logit_rows.len(), d])?)?)
+        };
+        let pruned_logits = if pruned_logit_rows.is_empty() {
+            None
+        } else {
+            let ph = pruned_head
+                .ok_or_else(|| Error::Internal("MTP pruned_logit_rows without PrunedDraftHead".into()))?;
+            let sub_hc = gather_hc_rows(&res_hc, pruned_logit_rows, b)?;
+            let (head_out, _) = self.hc_head.forward_with_unit(&sub_hc, mm, unit_d)?;
+            Some(ph.forward_with(&head_out.try_reshape(&[pruned_logit_rows.len(), d])?, mm)?)
         };
         let mut out_hcs = Vec::with_capacity(b);
         for s in 0..b {
@@ -421,7 +450,7 @@ impl Qwen4MtpHead {
                 st.len = need;
             }
         }
-        Ok((out_hcs, logits))
+        Ok((out_hcs, full_logits, pruned_logits))
     }
 }
 

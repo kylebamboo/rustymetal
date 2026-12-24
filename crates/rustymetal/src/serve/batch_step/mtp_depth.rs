@@ -1,17 +1,12 @@
-//! Batch-adaptive Qwen4 MTP draft depth for [`super::step_ready_decode_batch`]: the per-batch
-//! `K(B)` cap, the per-slot EMA-acceptance policy, and the per-chunk minimum over its slots.
+//! Batch-adaptive MTP draft depth for [`super::step_ready_decode_batch`] using the right-censored
+//! per-depth EWMA controller (`MtpRequestStats::effective_depth_ewma`) with live concurrency and
+//! context-length caps.
 
-use super::ReadySlot;
-use crate::mtp::{DEFAULT_MTP_DEPTH_FLOOR, DEFAULT_MTP_MIN_ACCEPT, MtpRequestStats};
+use crate::mtp::{DEFAULT_MTP_DEPTH_FLOOR, MtpRequestStats};
 use crate::serve::radix::EngineSlot;
 
-
-/// Batch-adaptive Qwen4 MTP draft depth `K(B)`:
-/// - `B == 1`: full `K = configured_k.min(3)` (`M_tot = 4, rows = 32`, `+30%` on M3 Ultra).
-/// - `B >= 2`: `K = 0` (`M_tot = B <= 4, rows <= 32`) — avoids the `E = 256` MoE coupon-collector
-///   fan-out (`30.5 -> 102` experts/layer) and 4× GDN spec-capture explosion (`+68%` at `B = 4`
-///   on M3 Ultra: `49.6 -> 83.1 tok/s`, `1.82x` scaling). Skipping `blk.N` sync while `B >= 2`
-///   also avoids both `blk.N` compute overhead and unbounded lazy graph buildup in `mtp_state`.
+/// Legacy static batch-size cap retained for regression unit tests.
+#[cfg(test)]
 pub(crate) const fn effective_batch_mtp_k(batch_slots: usize, configured_k: usize) -> usize {
     if batch_slots <= 1 {
         if configured_k < 3 { configured_k } else { 3 }
@@ -20,15 +15,8 @@ pub(crate) const fn effective_batch_mtp_k(batch_slots: usize, configured_k: usiz
     }
 }
 
-/// Chunk-aware adaptive MTP depth for `B >= 2` using slow EMA acceptance (`alpha = 0.10`):
-/// - Strict-grammar slots: warmup (`< 8` steps) at `K <= 3`, then `>= 0.65 => K <= 3`,
-///   `>= 0.35 => K <= 2`, else `0` (tolerant of short rejection bursts without clearing `mtp_state`).
-/// - Non-grammar slots: 4-step probe at `K <= 2`, then `>= 0.85 => K <= 3`,
-///   `>= 0.65 => K <= 2`, else `0` (disables MTP on low-acceptance creative prose).
-///
-/// A backed-off slot (`0`) proposes one token again once it has decoded
-/// [`crate::mtp::MTP_REPROBE_INTERVAL`] tokens without a draft (as the single-slot
-/// [`crate::mtp::adaptive_single_mtp_k`] does), so text that turns predictable later gets MTP back.
+/// Legacy rolling-acceptance tier helper retained for regression unit tests.
+#[cfg(test)]
 #[inline]
 fn slot_batch_mtp_k(
     has_grammar: bool,
@@ -61,51 +49,29 @@ fn slot_batch_mtp_k(
     }
 }
 
-/// Combine the batch-slot rolling acceptance tier with the per-depth EWMA + ctx/concurrency cap.
+/// Live active serving slots across the engine (clamped to `>= 1`).
+#[inline]
+pub(in crate::serve) fn live_active_slots(slots: &[EngineSlot]) -> usize {
+    slots.iter().filter(|s| s.active.is_some()).count().max(1)
+}
+
+/// Per-slot EWMA draft depth for batched decode: honors the `16`-verify warmup, `8`-update
+/// hysteresis, `32`-step dwell and `K + 1` / `0 -> 1` reprobes, NaN backoff, and ctx/concurrency
+/// caps directly without legacy rolling-rate clamping.
 pub(crate) fn slot_batch_mtp_k_ewma(
-    has_grammar: bool,
     stats: &mut MtpRequestStats,
     configured_k: usize,
+    min_accept: f32,
     ctx_len: usize,
     active_slots: usize,
 ) -> usize {
-    let legacy = slot_batch_mtp_k(
-        has_grammar,
-        stats.draft_steps,
-        stats.rolling_accept_rate(),
-        stats.undrafted_tokens,
+    stats.effective_depth_ewma(
         configured_k,
-    );
-    let ewma = stats.effective_depth_ewma(
-        configured_k,
-        DEFAULT_MTP_MIN_ACCEPT,
+        min_accept,
         DEFAULT_MTP_DEPTH_FLOOR,
         ctx_len,
         active_slots,
-    );
-    legacy.min(ewma)
-}
-
-pub(super) fn effective_chunk_mtp_k(slots: &mut [EngineSlot], chunk: &[ReadySlot], configured_k: usize) -> usize {
-    if configured_k == 0 {
-        return 0;
-    }
-    let base = effective_batch_mtp_k(chunk.len(), configured_k);
-    if base > 0 {
-        return base;
-    }
-    let active_slots = chunk.len();
-    let mut min_k = usize::MAX;
-    for item in chunk {
-        let slot = &mut slots[item.idx];
-        let ctx_len = slot.cached_tokens.len();
-        let k = slot.active.as_mut().map_or(0, |act| {
-            let has_grammar = act.grammar_engaged();
-            slot_batch_mtp_k_ewma(has_grammar, &mut act.mtp_stats, configured_k, ctx_len, active_slots)
-        });
-        min_k = min_k.min(k);
-    }
-    if min_k == usize::MAX { 0 } else { min_k }
+    )
 }
 
 #[cfg(test)]

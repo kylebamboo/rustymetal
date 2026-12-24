@@ -208,6 +208,64 @@ fn bad_rmvf() -> Result<()> {
         "expected size-cap mismatch, got {err:?}"
     );
 
+    // 11. Non-regular files (directory and `/dev/zero` on Unix) refused cleanly without unbounded allocation.
+    let dir_err = read_rmvf_file(&dir, vocab, &sha).unwrap_err();
+    let dir_prefix = format!("mtp: pruned draft head table {} mismatch: ", dir.display());
+    assert!(
+        matches!(dir_err, Error::Format(ref msg) if msg.starts_with(&dir_prefix) && msg.contains("expected a regular file")),
+        "expected regular-file refusal for directory, got {dir_err:?}"
+    );
+    for mode in [
+        PrunedDraftHeadMode::Blocks256,
+        PrunedDraftHeadMode::Blocks512,
+        PrunedDraftHeadMode::Auto,
+    ] {
+        let load_dir_err = PrunedDraftHead::load_for_linear(
+            mode,
+            Some(&dir),
+            Some(&dir),
+            &head,
+            vocab,
+            &sha,
+        )
+        .err()
+        .expect("directory RMVF path must fail closed");
+        assert!(
+            matches!(load_dir_err, Error::Format(ref msg) if msg.starts_with(&dir_prefix) && msg.contains("expected a regular file")),
+            "expected regular-file refusal for directory ({mode:?}), got {load_dir_err:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let dev_zero = Path::new("/dev/zero");
+        let zero_prefix = format!("mtp: pruned draft head table {} mismatch: ", dev_zero.display());
+        let zero_err = read_rmvf_file(dev_zero, vocab, &sha).unwrap_err();
+        assert!(
+            matches!(zero_err, Error::Format(ref msg) if msg.starts_with(&zero_prefix) && msg.contains("expected a regular file")),
+            "expected regular-file refusal for /dev/zero, got {zero_err:?}"
+        );
+        for mode in [
+            PrunedDraftHeadMode::Blocks256,
+            PrunedDraftHeadMode::Blocks512,
+            PrunedDraftHeadMode::Auto,
+        ] {
+            let load_zero_err = PrunedDraftHead::load_for_linear(
+                mode,
+                Some(dev_zero),
+                Some(&dir),
+                &head,
+                vocab,
+                &sha,
+            )
+            .err()
+            .expect("/dev/zero RMVF path must fail closed");
+            assert!(
+                matches!(load_zero_err, Error::Format(ref msg) if msg.starts_with(&zero_prefix) && msg.contains("expected a regular file")),
+                "expected regular-file refusal for /dev/zero ({mode:?}), got {load_zero_err:?}"
+            );
+        }
+    }
+
     // Valid table round-trips cleanly.
     let good = dir.join("good.bin");
     let ids = vec![15u32, 2, 31, 0, 9];
