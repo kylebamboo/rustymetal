@@ -83,11 +83,11 @@ fn check_serve_config_parity(
     let config_code = non_test_code(config_rs_text);
     let sampling_code = non_test_code(sampling_io_text);
 
-    let (_, s, e) = find_const_items(&config_code)
+    let cli_flags_item = find_const_items(&config_code)
         .into_iter()
-        .find(|(name, _, _)| name == "MODELS_CONFIG_CLI_FLAGS")
+        .find(|item| item.brace_depth == 0 && item.name == "MODELS_CONFIG_CLI_FLAGS")
         .expect("MODELS_CONFIG_CLI_FLAGS not found");
-    let cli_flags = extract_parsed_long_flags(&config_code[s..e]);
+    let cli_flags = extract_parsed_long_flags(&config_code[cli_flags_item.start..cli_flags_item.end]);
 
     let mcf_body = extract_fn_body(&config_code, "models_config_field");
     let (mut mapped_flags, mut field_keys) = (BTreeSet::new(), BTreeSet::new());
@@ -129,10 +129,19 @@ fn check_serve_config_parity(
         }
     }
 
-    let apply_keys = extract_json_lookup_keys(extract_fn_body(&config_code, "apply_model_fields"), false);
-    let router_keys = extract_json_lookup_keys(extract_fn_body(&config_code, "parse_router_config_json"), false);
+    let apply_keys = extract_json_lookup_keys(
+        extract_fn_body(&config_code, "apply_model_fields"),
+        &["obj"],
+        false,
+    );
+    let router_keys = extract_json_lookup_keys(
+        extract_fn_body(&config_code, "parse_router_config_json"),
+        &["root", "item"],
+        false,
+    );
     let sampling_keys = extract_json_lookup_keys(
         extract_fn_body(&sampling_code, "apply_models_config_sampling_defaults"),
+        &[],
         true,
     );
     for key in &field_keys {
@@ -406,11 +415,15 @@ fn cli_hygiene_catches_each_forbidden_form() {
     assert!(!v_char.iter().any(|m| m.contains("--raw-doc")), "{v_char:?}");
     assert!(!v_char.iter().any(|m| m.contains("--in-test")), "{v_char:?}");
 
-    // 3. Explicit HELP constant selection: flag documented only in DISCONNECT_HELP must fail launch
+    // 3. Explicit top-level HELP constant selection: cross-HELP & local shadowing must fail
     let cross_help_src = r#"
         const LAUNCH_HELP: &str = "options:\n  --host H\n";
         const DISCONNECT_HELP: &str = "options:\n  --force\n";
-        fn run_cli(a: &str) { match a { "--host" | "--force" => {} _ => {} } }
+        fn run_cli(a: &str) {
+            const LAUNCH_HELP: &str = "options:\n  --shadowed\n";
+            let _ = LAUNCH_HELP;
+            match a { "--host" | "--force" | "--shadowed" => {} _ => {} }
+        }
     "#;
     let cross_code = non_test_code(cross_help_src);
     let v_cross = check_command_help(
@@ -420,9 +433,22 @@ fn cli_hygiene_catches_each_forbidden_form() {
         &[],
     );
     assert!(v_cross.iter().any(|m| m.contains("--force")), "DISCONNECT_HELP must not satisfy launch: {v_cross:?}");
+    assert!(v_cross.iter().any(|m| m.contains("--shadowed")), "function-local LAUNCH_HELP must not satisfy launch: {v_cross:?}");
     assert!(!v_cross.iter().any(|m| m.contains("--host")), "{v_cross:?}");
+    assert!(
+        std::panic::catch_unwind(|| extract_help_consts("fn f() { const ONLY_LOCAL: &str = \"x\"; }", &["ONLY_LOCAL"])).is_err(),
+        "local-only HELP const must panic"
+    );
+    assert!(
+        std::panic::catch_unwind(|| extract_help_consts("const DUP: &str = \"a\"; const DUP: &str = \"b\";", &["DUP"])).is_err(),
+        "duplicate top-level HELP const must panic"
+    );
 
-    // 4. Models-config parity: diagnostic-only mentions and fn-name prefix shadowing must fail
+    // 4. Models-config parity: diagnostic mentions, wrong-receiver lookups, and fn-name prefix/Unicode shadowing must fail
+    let unicode_fn = "fn fé() { let _ = \"--wrong\"; }\nfn f() { let _ = \"--right\"; }\n";
+    let f_body = extract_fn_body(unicode_fn, "f");
+    assert!(f_body.contains("--right") && !f_body.contains("--wrong"), "Unicode suffix must not shadow fn f: {f_body}");
+
     let fake_serve = r#"fn run_cli(a: &str) { match a { "--host" | "--unmapped-knob" => {} _ => {} } }"#;
     let fake_cfg = r#"
         const MODELS_CONFIG_CLI_FLAGS: &[&str] = &["--host"];
@@ -439,9 +465,15 @@ fn cli_hygiene_catches_each_forbidden_form() {
             })
         }
         fn apply_model_fields_helper(obj: &Json) { let _ = obj.get("dead_field"); }
-        fn parse_router_config_json(item: &Json) { let _ = opt_str(item, "path"); }
+        fn parse_router_config_json(root: &Json, item: &Json) {
+            let _ = opt_str(&root, "host");
+            let _ = opt_str(item, "path");
+        }
         fn apply_model_fields(obj: &Json) {
             let _ = opt_usize(obj, "slots");
+            let _ = labels.get("diag_only_field");
+            let _ = opt_str(labels, "diag_only_field");
+            let _ = opt_str(&labels, "diag_only_field");
             let _ = format!("unsupported: {}", "diag_only_field");
             let _ = format!("plain", "diag_only_field");
             let _ = ("diag_only_field");
@@ -451,14 +483,17 @@ fn cli_hygiene_catches_each_forbidden_form() {
         fn apply_models_config_sampling_defaults(k: &str) {
             match k {
                 "temperature" => {}
-                _ => { let _ = format!("bad {}", "diag_only_temp"); }
+                _ => {
+                    let _ = labels.get("diag_only_temp");
+                    let _ = format!("bad {}", "diag_only_temp");
+                }
             }
         }
     "#;
     let v_cfg = check_serve_config_parity(fake_serve, fake_cfg, fake_samp, &["--stale-knob"]);
     assert!(v_cfg.iter().any(|m| m.contains("--unmapped-knob")), "{v_cfg:?}");
     assert!(v_cfg.iter().any(|m| m.contains("\"dead_field\"")), "helper fn must not shadow apply_model_fields: {v_cfg:?}");
-    assert!(v_cfg.iter().any(|m| m.contains("\"diag_only_field\"")), "diagnostic-only mention must fail: {v_cfg:?}");
+    assert!(v_cfg.iter().any(|m| m.contains("\"diag_only_field\"")), "diagnostic-only / wrong-receiver lookup must fail: {v_cfg:?}");
     assert!(v_cfg.iter().any(|m| m.contains("\"sampling_defaults.diag_only_temp\"")), "diagnostic-only sampling mention must fail: {v_cfg:?}");
     assert!(v_cfg.iter().any(|m| m.contains("\"sampling_defaults.dead_temp\"")), "{v_cfg:?}");
     assert!(v_cfg.iter().any(|m| m.contains("--stale-knob")), "{v_cfg:?}");
@@ -466,7 +501,7 @@ fn cli_hygiene_catches_each_forbidden_form() {
     assert!(!v_cfg.iter().any(|m| m.contains("\"models[].path\"")), "{v_cfg:?}");
     assert!(!v_cfg.iter().any(|m| m.contains("\"sampling_defaults.temperature\"")), "{v_cfg:?}");
 
-    // 5. Duplication ratchets (raw strings, char quote, per-file budgets) + non-basename cfg(test) hard ban
+    // 5. Duplication ratchets (raw strings, char quote, per-file budgets) + non-basename & dual-included cfg(test) hard ban
     let synth_sources: Vec<(String, String)> = vec![
         ("crates/rustymetal/examples/rogue_offload.rs".into(), r##"fn f(a: &str) { if a == r#"--offload"# {} }"##.into()),
         ("crates/rustymetal/examples/rogue_wsp.rs".into(), "fn f(a: &str) { let q = '\"'; if a == \"--wsp-patch\" {} // --lowrank-edit\n}".into()),
@@ -477,6 +512,17 @@ fn cli_hygiene_catches_each_forbidden_form() {
         ("crates/rustymetal/src/unlisted/tests.rs".into(), r#"fn f(a: &str) { if a == "--lowrank-edit" {} }"#.into()),
         ("crates/rustymetal/src/real_mod.rs".into(), "#[cfg(test)]\nmod tests;\n".into()),
         ("crates/rustymetal/src/real_mod/tests.rs".into(), r#"fn f(a: &str) { if a == "--lowrank-edit" {} }"#.into()),
+        (
+            "crates/rustymetal/src/dual/mod.rs".into(),
+            concat!(
+                "#[cfg(test)]\n#[path = \"outer/shared.rs\"]\nmod test_shared;\n",
+                "#[cfg(test)]\n#[path = \"alt_dir/leaf.rs\"]\nmod test_leaf;\n",
+                "pub mod outer { pub mod shared; }\n",
+                "#[path = \"alt_dir\"]\npub mod custom { pub mod leaf; }\n",
+            ).into(),
+        ),
+        ("crates/rustymetal/src/dual/outer/shared.rs".into(), r#"fn f(a: &str) { if a == "--lowrank-edit" {} }"#.into()),
+        ("crates/rustymetal/src/dual/alt_dir/leaf.rs".into(), r#"fn f(a: &str) { if a == "--lowrank-edit" {} }"#.into()),
         ("crates/rustymetal/src/wsp/comment_only.rs".into(), "// never add --lowrank-edit\nfn f() {}".into()),
     ];
     let v_dup = check_duplication_and_parallel_knobs(
@@ -493,6 +539,8 @@ fn cli_hygiene_catches_each_forbidden_form() {
     assert!(v_dup.iter().any(|m| m.contains("shrank_budget.rs") && m.contains("shrank from 2 to 1")), "shrunk budget must fail: {v_dup:?}");
     assert!(v_dup.iter().any(|m| m.contains("prod_mod/tests.rs") && m.contains("--lowrank-edit")), "production tests.rs must fail hard ban: {v_dup:?}");
     assert!(v_dup.iter().any(|m| m.contains("unlisted/tests.rs") && m.contains("--lowrank-edit")), "unreferenced tests.rs must fail hard ban: {v_dup:?}");
+    assert!(v_dup.iter().any(|m| m.contains("dual/outer/shared.rs") && m.contains("--lowrank-edit")), "dual-included inline mod file must fail hard ban: {v_dup:?}");
+    assert!(v_dup.iter().any(|m| m.contains("dual/alt_dir/leaf.rs") && m.contains("--lowrank-edit")), "dual-included #[path] inline mod file must fail hard ban: {v_dup:?}");
     assert!(!v_dup.iter().any(|m| m.contains("real_mod/tests.rs")), "#[cfg(test)] mod tests; must be skipped: {v_dup:?}");
     assert!(!v_dup.iter().any(|m| m.contains("comment_only.rs")), "{v_dup:?}");
 }

@@ -349,14 +349,32 @@ pub(crate) fn non_test_code(text: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// Locate `const <NAME> ... ;` items in comment-stripped code; return `(name, start, end)`.
-pub(crate) fn find_const_items(code: &str) -> Vec<(String, usize, usize)> {
+pub(crate) struct ConstItem {
+    pub(crate) name: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) brace_depth: usize,
+}
+
+/// Locate `const <NAME> ... ;` items in comment-stripped code, tracking enclosing `brace_depth`.
+pub(crate) fn find_const_items(code: &str) -> Vec<ConstItem> {
     let (b, n) = (code.as_bytes(), code.len());
     let mut items = Vec::new();
     let mut i = 0;
+    let mut outer_brace_depth = 0usize;
     while i < n {
         if let Some(next) = skip_literal(b, i) {
             i = next;
+            continue;
+        }
+        if b[i] == b'{' {
+            outer_brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            outer_brace_depth = outer_brace_depth.saturating_sub(1);
+            i += 1;
             continue;
         }
         let prev_non_ws = b[..i].iter().rposition(|c| !c.is_ascii_whitespace()).map(|p| b[p]);
@@ -382,24 +400,32 @@ pub(crate) fn find_const_items(code: &str) -> Vec<(String, usize, usize)> {
             }
             if !name.is_empty() && name != "fn" && after_name < n && b[after_name] == b':' {
                 let mut k = after_name + 1;
-                let mut brace_depth = 0i32;
+                let mut inner_brace_depth = 0usize;
                 while k < n {
                     if let Some(next) = skip_literal(b, k) {
                         k = next;
                         continue;
                     }
                     if b[k] == b'{' {
-                        brace_depth += 1;
+                        inner_brace_depth += 1;
                     } else if b[k] == b'}' {
-                        brace_depth = (brace_depth - 1).max(0);
-                    } else if b[k] == b';' && brace_depth == 0 {
-                        items.push((name.to_string(), start, k + 1));
+                        if inner_brace_depth == 0 {
+                            break;
+                        }
+                        inner_brace_depth -= 1;
+                    } else if b[k] == b';' && inner_brace_depth == 0 {
+                        items.push(ConstItem {
+                            name: name.to_string(),
+                            start,
+                            end: k + 1,
+                            brace_depth: outer_brace_depth,
+                        });
                         i = k + 1;
                         break;
                     }
                     k += 1;
                 }
-                if k < n {
+                if k < n && b[k] == b';' {
                     continue;
                 }
             }
@@ -409,34 +435,37 @@ pub(crate) fn find_const_items(code: &str) -> Vec<(String, usize, usize)> {
     items
 }
 
-/// Extract string literal text ONLY from the explicitly named `const` items in `code`.
-/// Panics if any requested constant name is missing so typos fail loudly.
+/// Extract string literal text ONLY from the explicitly named top-level (`brace_depth == 0`)
+/// `const` items in `code`. Panics if any requested constant name is missing or ambiguous.
 pub(crate) fn extract_help_consts(code: &str, const_names: &[&str]) -> String {
     let items = find_const_items(code);
     let mut combined = String::new();
     for &wanted in const_names {
-        let mut found = false;
-        for (name, start, end) in &items {
-            if name != wanted {
-                continue;
-            }
-            found = true;
-            let slice = &code[*start..*end];
-            let b = slice.as_bytes();
-            let mut i = 0;
-            while i < b.len() {
-                if let Some(next) = skip_char_literal(b, i) {
-                    i = next;
-                } else if let Some((decoded, next)) = decode_string_literal(slice, i) {
-                    combined.push_str(&decoded);
-                    combined.push('\n');
-                    i = next;
-                } else {
-                    i += 1;
-                }
+        let matches: Vec<&ConstItem> = items
+            .iter()
+            .filter(|item| item.brace_depth == 0 && item.name == wanted)
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly 1 top-level HELP constant `{wanted}`, found {}",
+            matches.len()
+        );
+        let item = matches[0];
+        let slice = &code[item.start..item.end];
+        let b = slice.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if let Some(next) = skip_char_literal(b, i) {
+                i = next;
+            } else if let Some((decoded, next)) = decode_string_literal(slice, i) {
+                combined.push_str(&decoded);
+                combined.push('\n');
+                i = next;
+            } else {
+                i += 1;
             }
         }
-        assert!(found, "HELP constant `{wanted}` not found");
     }
     combined
 }
@@ -455,12 +484,12 @@ fn normalize_standalone_long_flag(lit: &str) -> Option<&str> {
     }
 }
 
-/// Count standalone `"--[a-z][a-z0-9-]*=?"` (normal or raw) literals outside `const *HELP*/*USAGE*`.
+/// Count standalone `"--[a-z][a-z0-9-]*=?"` (normal or raw) literals outside top-level `const *HELP*/*USAGE*`.
 pub(crate) fn extract_parsed_long_flag_counts(code: &str) -> BTreeMap<String, usize> {
     let skip: Vec<(usize, usize)> = find_const_items(code)
         .into_iter()
-        .filter(|(name, _, _)| name.contains("HELP") || name.contains("USAGE"))
-        .map(|(_, s, e)| (s, e))
+        .filter(|item| item.brace_depth == 0 && (item.name.contains("HELP") || item.name.contains("USAGE")))
+        .map(|item| (item.start, item.end))
         .collect();
     let mut counts = BTreeMap::new();
     let (b, n) = (code.as_bytes(), code.len());
@@ -540,7 +569,10 @@ pub(crate) fn extract_fn_body<'a>(code: &'a str, fn_name: &str) -> &'a str {
             while j < n && is_ident_byte(b[j]) {
                 j += 1;
             }
-            if &code[name_start..j] == fn_name {
+            if &code[name_start..j] == fn_name
+                && j < n
+                && (b[j].is_ascii_whitespace() || b[j] == b'(' || b[j] == b'<')
+            {
                 let mut k = j;
                 while k < n && b[k] != b'{' && b[k] != b';' {
                     k = skip_literal(b, k).unwrap_or(k + 1);

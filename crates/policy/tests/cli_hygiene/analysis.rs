@@ -25,7 +25,15 @@ fn next_non_ws(b: &[u8], mut idx: usize) -> Option<usize> {
     None
 }
 
-fn is_get_or_helper_call(code: &str, lit_start: usize, lit_end: usize) -> bool {
+fn is_get_or_helper_call(
+    code: &str,
+    lit_start: usize,
+    lit_end: usize,
+    allowed_receivers: &[&str],
+) -> bool {
+    if allowed_receivers.is_empty() {
+        return false;
+    }
     let b = code.as_bytes();
     let Some(after) = next_non_ws(b, lit_end) else { return false };
     let after_ok = b[after] == b')'
@@ -35,7 +43,7 @@ fn is_get_or_helper_call(code: &str, lit_start: usize, lit_end: usize) -> bool {
     }
     let Some(before) = prev_non_ws(b, lit_start) else { return false };
     if b[before] == b'(' {
-        // Check `.get("key")`
+        // Check `<recv>.get("key")` where `<recv>` is an allowed JSON receiver identifier.
         let Some(id_end) = prev_non_ws(b, before) else { return false };
         if !is_ident_byte(b[id_end]) {
             return false;
@@ -45,11 +53,29 @@ fn is_get_or_helper_call(code: &str, lit_start: usize, lit_end: usize) -> bool {
             id_start -= 1;
         }
         let ident = &code[id_start..=id_end];
-        let dot = prev_non_ws(b, id_start).is_some_and(|p| b[p] == b'.');
-        return ident == "get" && dot;
+        if ident != "get" {
+            return false;
+        }
+        let Some(dot) = prev_non_ws(b, id_start) else { return false };
+        if b[dot] != b'.' {
+            return false;
+        }
+        let Some(recv_end) = prev_non_ws(b, dot) else { return false };
+        if !is_ident_byte(b[recv_end]) {
+            return false;
+        }
+        let mut recv_start = recv_end + 1;
+        while recv_start > 0 && is_ident_byte(b[recv_start - 1]) {
+            recv_start -= 1;
+        }
+        if prev_non_ws(b, recv_start).is_some_and(|p| matches!(b[p], b'.' | b':')) {
+            return false;
+        }
+        let recv = &code[recv_start..=recv_end];
+        return allowed_receivers.contains(&recv);
     }
     if b[before] == b',' {
-        // Check `opt_*(expr, "key")` or `req_*(expr, "key")`
+        // Check `opt_*(recv, "key")` or `req_*(recv, "key")` (allowing optional `&` before `recv`).
         let mut p = before;
         while p > 0 {
             p -= 1;
@@ -64,7 +90,12 @@ fn is_get_or_helper_call(code: &str, lit_start: usize, lit_end: usize) -> bool {
                         id_start -= 1;
                     }
                     let ident = &code[id_start..=id_end];
-                    return ident.starts_with("opt_") || ident.starts_with("req_");
+                    if !(ident.starts_with("opt_") || ident.starts_with("req_")) {
+                        return false;
+                    }
+                    let first_arg = code[p + 1..before].trim();
+                    let recv = first_arg.strip_prefix('&').map(str::trim).unwrap_or(first_arg);
+                    return allowed_receivers.contains(&recv);
                 }
                 b';' | b'{' | b'}' | b')' | b',' | b'"' => return false,
                 _ => {}
@@ -97,10 +128,15 @@ fn is_match_arm_key(code: &str, lit_start: usize, lit_end: usize) -> bool {
     }
 }
 
-/// Extract JSON keys actually read in a function body via `.get("k")`, `opt_*(obj, "k")`,
-/// `req_*(obj, "k")`, or (when `allow_match_arms`) match-arm patterns `"k" =>`.
-/// Rejects diagnostic-only `format!(...)` / error string mentions.
-pub(crate) fn extract_json_lookup_keys(body: &str, allow_match_arms: bool) -> BTreeSet<String> {
+/// Extract JSON keys actually read in a function body via `<recv>.get("k")`,
+/// `opt_*/req_*([&]<recv>, "k")` (where `<recv>` is in `allowed_receivers`), or
+/// (when `allow_match_arms`) match-arm patterns `"k" =>`.
+/// Rejects diagnostic-only `format!(...)` mentions and lookups on unrelated maps.
+pub(crate) fn extract_json_lookup_keys(
+    body: &str,
+    allowed_receivers: &[&str],
+    allow_match_arms: bool,
+) -> BTreeSet<String> {
     let b = body.as_bytes();
     let mut keys = BTreeSet::new();
     let mut i = 0;
@@ -108,7 +144,7 @@ pub(crate) fn extract_json_lookup_keys(body: &str, allow_match_arms: bool) -> BT
         if let Some(next) = skip_char_literal(b, i) {
             i = next;
         } else if let Some((decoded, next)) = decode_string_literal(body, i) {
-            if is_get_or_helper_call(body, i, next)
+            if is_get_or_helper_call(body, i, next, allowed_receivers)
                 || (allow_match_arms && is_match_arm_key(body, i, next))
             {
                 keys.insert(decoded);
@@ -135,6 +171,7 @@ fn join_norm(dir: &str, rel_part: &str) -> String {
 
 fn resolve_mod_target(
     parent_path: &str,
+    inline_mods: &[(String, bool)],
     mod_name: &str,
     attr_path: Option<&str>,
     all_paths: &BTreeSet<&str>,
@@ -144,21 +181,38 @@ fn resolve_mod_target(
         None => ("", parent_path),
     };
     let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+    let is_dir_root = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
+        || parent_dir.ends_with("/src/bin")
+        || parent_dir.ends_with("/examples");
+    let mut base = if is_dir_root {
+        parent_dir.to_string()
+    } else {
+        join_norm(parent_dir, stem)
+    };
+    for (seg, _) in inline_mods {
+        base = join_norm(&base, seg);
+    }
+    let has_inline_path = inline_mods.iter().any(|&(_, is_path)| is_path);
+    let alt_base = || {
+        let mut alt = parent_dir.to_string();
+        for (seg, _) in inline_mods {
+            alt = join_norm(&alt, seg);
+        }
+        alt
+    };
     let mut cands = Vec::new();
     if let Some(rp) = attr_path {
-        cands.push(join_norm(parent_dir, rp));
-        cands.push(join_norm(&join_norm(parent_dir, stem), rp));
+        cands.push(join_norm(&base, rp));
+        if !is_dir_root {
+            cands.push(join_norm(&alt_base(), rp));
+        }
     } else {
-        let is_dir_root = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
-            || parent_dir.ends_with("/src/bin")
-            || parent_dir.ends_with("/examples");
-        if is_dir_root {
-            cands.push(join_norm(parent_dir, &format!("{mod_name}.rs")));
-            cands.push(join_norm(parent_dir, &format!("{mod_name}/mod.rs")));
-        } else {
-            let sub = join_norm(parent_dir, stem);
-            cands.push(join_norm(&sub, &format!("{mod_name}.rs")));
-            cands.push(join_norm(&sub, &format!("{mod_name}/mod.rs")));
+        cands.push(join_norm(&base, &format!("{mod_name}.rs")));
+        cands.push(join_norm(&base, &format!("{mod_name}/mod.rs")));
+        if !is_dir_root && has_inline_path {
+            let alt = alt_base();
+            cands.push(join_norm(&alt, &format!("{mod_name}.rs")));
+            cands.push(join_norm(&alt, &format!("{mod_name}/mod.rs")));
         }
     }
     cands.into_iter().find(|c| all_paths.contains(c.as_str()))
@@ -166,6 +220,7 @@ fn resolve_mod_target(
 
 struct ModDecl {
     name: String,
+    inline_mods: Vec<(String, bool)>,
     attr_path: Option<String>,
     cfg_test: bool,
 }
@@ -178,6 +233,8 @@ fn scan_external_mod_decls(raw: &str) -> Vec<ModDecl> {
     let mut cfg_test_depth: Option<i32> = None;
     let mut pending_cfg_test = false;
     let mut pending_path: Option<String> = None;
+    let mut pending_inline_mod: Option<(String, bool)> = None;
+    let mut inline_mod_stack: Vec<(i32, String, bool)> = Vec::new();
 
     while i < n {
         if let Some(next) = skip_literal(b, i) {
@@ -222,6 +279,9 @@ fn scan_external_mod_decls(raw: &str) -> Vec<ModDecl> {
             if pending_cfg_test && cfg_test_depth.is_none() {
                 cfg_test_depth = Some(brace_depth);
             }
+            if let Some((seg, is_path)) = pending_inline_mod.take() {
+                inline_mod_stack.push((brace_depth, seg, is_path));
+            }
             pending_cfg_test = false;
             pending_path = None;
             i += 1;
@@ -231,9 +291,13 @@ fn scan_external_mod_decls(raw: &str) -> Vec<ModDecl> {
             if cfg_test_depth == Some(brace_depth) {
                 cfg_test_depth = None;
             }
+            if inline_mod_stack.last().is_some_and(|(d, _, _)| *d == brace_depth) {
+                inline_mod_stack.pop();
+            }
             brace_depth = (brace_depth - 1).max(0);
             pending_cfg_test = false;
             pending_path = None;
+            pending_inline_mod = None;
             i += 1;
             continue;
         }
@@ -259,7 +323,7 @@ fn scan_external_mod_decls(raw: &str) -> Vec<ModDecl> {
                 }
                 continue;
             }
-            if word == "mod" {
+            if word == "mod" && (start == 0 || b[start - 1] != b'#') {
                 let mut j = i;
                 while j < n && b[j].is_ascii_whitespace() {
                     j += 1;
@@ -276,6 +340,10 @@ fn scan_external_mod_decls(raw: &str) -> Vec<ModDecl> {
                 if !name.is_empty() && k < n && b[k] == b';' {
                     decls.push(ModDecl {
                         name: name.to_string(),
+                        inline_mods: inline_mod_stack
+                            .iter()
+                            .map(|(_, seg, is_path)| (seg.clone(), *is_path))
+                            .collect(),
                         attr_path: pending_path.take(),
                         cfg_test: pending_cfg_test || cfg_test_depth.is_some(),
                     });
@@ -283,7 +351,17 @@ fn scan_external_mod_decls(raw: &str) -> Vec<ModDecl> {
                     i = k + 1;
                     continue;
                 }
-                // Inline `mod foo { ... }`: preserve `pending_cfg_test` for the `{`!
+                if !name.is_empty() && k < n && b[k] == b'{' {
+                    // Inline `mod foo { ... }`: preserve `pending_cfg_test` and push directory segment for `{`!
+                    pending_inline_mod = Some(match pending_path.take() {
+                        Some(p) => (p, true),
+                        None => (name.to_string(), false),
+                    });
+                    i = k;
+                    continue;
+                }
+                pending_path = None;
+                pending_inline_mod = None;
                 i = j;
                 continue;
             }
@@ -299,6 +377,7 @@ fn scan_external_mod_decls(raw: &str) -> Vec<ModDecl> {
         if b[i] == b';' {
             pending_cfg_test = false;
             pending_path = None;
+            pending_inline_mod = None;
         }
         i += 1;
     }
@@ -314,7 +393,13 @@ pub(crate) fn find_cfg_test_files(sources: &[(String, String)]) -> BTreeSet<Stri
 
     for (path, raw) in sources {
         for d in scan_external_mod_decls(raw) {
-            if let Some(target) = resolve_mod_target(path, &d.name, d.attr_path.as_deref(), &all_paths) {
+            if let Some(target) = resolve_mod_target(
+                path,
+                &d.inline_mods,
+                &d.name,
+                d.attr_path.as_deref(),
+                &all_paths,
+            ) {
                 if d.cfg_test {
                     cfg_edges.push((path.as_str(), target));
                 } else {
