@@ -8,3 +8,4 @@ mod hf_gemma4_tokenizer;
 mod hf_to_gguf;
 mod hf_to_gguf_encoder;
 mod hf_to_gguf_tok;
+mod unigram_jinja_boundaries;
