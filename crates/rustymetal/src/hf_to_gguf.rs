@@ -45,6 +45,7 @@ mod encoder;
 mod encoder_st;
 mod encoder_tensors;
 mod encoder_tok;
+mod glm_loop;
 mod hybrid_moe;
 mod inkling2;
 mod metadata;
@@ -82,6 +83,8 @@ pub enum HfArch {
     NemoChonk,
     /// Inkling 2 / Inkling 2 Loop, streamed by `inkling2`.
     Inkling2,
+    /// GLM-5.4 (`glm_loop`), streamed by `glm_loop`.
+    GlmLoop,
     Bert,
     Roberta,
     NomicBert,
@@ -103,6 +106,7 @@ impl HfArch {
             HfArch::Mistral4 => "mistral4",
             HfArch::NemoChonk => "nemochonk",
             HfArch::Inkling2 => "inkling2",
+            HfArch::GlmLoop => "glm_loop",
             HfArch::Bert => "bert",
             HfArch::Roberta => "roberta",
             HfArch::NomicBert => "nomic-bert",
@@ -433,6 +437,7 @@ fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Res
         HfArch::Mistral4
         | HfArch::NemoChonk
         | HfArch::Inkling2
+        | HfArch::GlmLoop
         | HfArch::Bert
         | HfArch::Roberta
         | HfArch::NomicBert
@@ -512,6 +517,14 @@ pub fn convert_hf_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Resul
             ));
         }
         return inkling2::convert_dir(dir, output, opts);
+    }
+    if glm_loop::is_glm_loop_dir(dir)? {
+        if opts.ple_export == PleExportMode::PleOnly {
+            return Err(Error::Unsupported(
+                "hf-to-gguf: GlmLoop has no PLE tables; --ple-only is not supported".into(),
+            ));
+        }
+        return glm_loop::convert_dir(dir, output, opts);
     }
     if opts.ple_export != PleExportMode::PleOnly && nemochonk::is_nemochonk_dir(dir)? {
         return nemochonk::convert_dir(dir, output, opts);

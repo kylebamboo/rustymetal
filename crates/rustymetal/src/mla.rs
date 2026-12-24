@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 mod decode_mm;
 mod fast_kv_prep;
+pub mod two_bank;
 pub(crate) use fast_kv_prep::{can_fast_mla_kv_prep, encode_fast_mla_kv_prep_gpu};
 
 /// Maximum score scratch buffer per chunk (32 MiB) so long-context prefill stays bounded.

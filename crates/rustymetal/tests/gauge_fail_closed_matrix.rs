@@ -156,10 +156,11 @@ fn g1_g8_imatrix_refuses_unsupported_architectures_fail_closed() {
         config: Glm5Config {
             mla: ds_cfg, layer_types: vec![], hc_mult: 1, mhc_sinkhorn_iters: 20, index_num_heads: 0, index_head_dim: 0,
             index_rope_dim: 0, index_rope_traditional: false, index_rope_at_tail: false, index_k_norm_eps: 1e-6, index_weights_scale: 1.0,
+            index_score_scale: 1.0, index_hadamard: false,
             index_topk: 0, index_kpool: 1, index_kpool_always_select_tail: false, index_share_for_mtp_iteration: false,
-            index_share_groups: vec![], kda_num_k_heads: 0, kda_num_v_heads: 0, kda_head_k_dim: 0, kda_head_v_dim: 0, kda_conv_kernel: 0, mla_nope: false,
+            index_share_groups: vec![], kda_num_k_heads: 0, kda_num_v_heads: 0, kda_head_k_dim: 0, kda_head_v_dim: 0, kda_conv_kernel: 0, mla_nope: false, loop_cfg: None,
         },
-        layers: vec![], mtp: None,
+        layers: vec![], loop_gates: vec![], mtp: None,
     }));
     assert_eq!(collect_imatrix(&m_g5, &tokens, &opts, |_, _| {}).unwrap_err(), Error::Unsupported("imatrix: GLM-5 models are not yet supported".into()));
 

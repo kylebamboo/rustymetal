@@ -63,7 +63,7 @@ main layer or an MTP block must have `idx_k`. Any present `idx_k` must be rank-3
 capacity at least `len` and last dimension equal to the indexer head dimension. Its batch
 must equal the latent batch when MLA storage is present. `len` is the main cache's logical
 length or the MTP block's own length. Violations return `Error::Format`.
-[Hydration validators](../../crates/rustymetal/src/glm5/model.rs)
+[Hydration validators](../../crates/rustymetal/src/glm5/validate.rs)
 
 ### Shared radix KV trunk
 
@@ -75,6 +75,26 @@ the slot's trunk reference and clears its tail. `stores()` and `planes()` lazily
 the full logical K/V rows for inspection. Saving writes the logical rows in prefix-to-tail
 order. Context shift materialises those rows before rotating and replacing the cache.
 [Shared trunk implementation](../../crates/rustymetal/src/kvcache/shared_trunk.rs) · [Attention dispatch and reduction](attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
+
+### GLM-5.4 `glm_loop` 106-slot KV storage and Two-Bank Sparse MLA
+
+Looped `Glm5Next` models allocate
+`cache_slots = num_layers + (loop_cycles - 1) * (loop_end - loop_start)` logical KV slots (`106`
+for `78` physical layers with `26..54` looped twice): Prelude `0..26`, Pass 1 `26..54`, Pass 2
+`54..82`, Coda `82..106`. Pass 2 skips the indexer completely, writes zero `idx_k`/`idx_pool`,
+never mutates Pass 1 `mla_kv[26..54]`, and appends its own positional latent rows via
+`KvCache::mla_append(54 + j)` (full `truncate_stateless` / `truncate_speculative` / `persist` / CoW
+compatibility). At attend time, Pass 2 slices `kv_p2_active = active.try_slice(2, swa_lo, offset + t)`
+where `swa_lo = offset.saturating_sub(W - 1)` (length `<= (W - 1) + T_q`, never trimmed to `W` before
+attention when `T_q > W`). `dsa_two_bank_sparse_mla` concatenates fixed-`W` `[Bank 2 (W) || Bank 1 (K1)]`
+without cross-bank deduplication (Bank 2 lanes `0..W-1` hold strict causal SWA `q - (W - 1) <= k <= q`
+in ascending position order followed by masked sentinels; Bank 1 starts at fixed lane `W % 256` with
+Pass 1's sorted ascending causal selection followed by trailing masked sentinels), widens `Q` and `KV`
+to `F32` in `[q_c, H, D_k]` chunks (`q_c = (32 MiB / bytes_per_q).clamp(1, T_q)`), explicitly zeros
+masked `V` rows (`try_where(valid, v, +0.0)`) before `probs @ V_cat`, and runs one joint `F32`
+softmax, `F32` `probs @ V_cat`, and `F32` `W_UV` up-projection before the single cast to query dtype
+(`0-ULP` GPU == CPU; chunked prefill `200+200+1+1+1 == 403` and `batch_decode == forward` `0-ULP`).
+[Two-Bank Sparse MLA](../../crates/rustymetal/src/mla/two_bank.rs) · Evidence: `tests/glm54_loop`.
 
 ### Window-mode visible keys
 

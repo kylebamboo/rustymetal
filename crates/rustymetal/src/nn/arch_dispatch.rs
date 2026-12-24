@@ -128,7 +128,7 @@ impl LlamaModel {
         } else if let Some(ds) = &self.deepseek2 {
             ds.layers.len()
         } else if let Some(g5) = &self.glm5 {
-            g5.layers.len()
+            g5.config.cache_slots(g5.layers.len())
         } else if let Some(nh) = &self.nemotron_h {
             nh.layers.len()
         } else if let Some(nc) = &self.nemochonk {

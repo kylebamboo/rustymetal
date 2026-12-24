@@ -40,7 +40,7 @@ fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpool: usize) -
         kpool,
         always_select_tail: false,
         q_from_q_lora: true,
-        weights_scale: 1.0 / 64.0,
+        weights_scale: 1.0 / 64.0, score_scale: 1.0, hadamard: false,
         rope_dim: idx_rd,
         rope_traditional: true,
         rope_at_tail: false,
@@ -88,7 +88,7 @@ fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpool: usize) -
         index_rope_traditional: true,
         index_rope_at_tail: false,
         index_k_norm_eps: 1e-6,
-        index_weights_scale: 1.0 / 64.0,
+        index_weights_scale: 1.0 / 64.0, index_score_scale: 1.0, index_hadamard: false,
         index_topk: idx_topk,
         index_kpool: kpool,
         index_kpool_always_select_tail: false,
@@ -98,8 +98,7 @@ fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpool: usize) -
         kda_num_v_heads: 1,
         kda_head_k_dim: 4,
         kda_head_v_dim: 4,
-        kda_conv_kernel: 2,
-        mla_nope: false,
+        kda_conv_kernel: 2, mla_nope: false, loop_cfg: None,
     };
     let layer0 = Glm5Layer {
         input_norm: norm(10, d),
@@ -163,8 +162,7 @@ fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpool: usize) -
         gemma4: None,
         deepseek2: None,
         glm5: Some(Box::new(Glm5Extra {
-            config: g5_cfg,
-            layers: vec![layer0],
+            config: g5_cfg, layers: vec![layer0], loop_gates: Vec::new(),
             mtp: Some(Box::new(Glm5MtpHead { blocks: vec![mtp_blk] })),
         })),
         gpt_oss: None,

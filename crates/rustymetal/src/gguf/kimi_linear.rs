@@ -85,6 +85,8 @@ impl Gguf {
             index_rope_at_tail: false,
             index_k_norm_eps: 1e-6,
             index_weights_scale: 1.0,
+            index_score_scale: 1.0,
+            index_hadamard: false,
             index_topk: 0,
             index_kpool: 1,
             index_kpool_always_select_tail: false,
@@ -96,6 +98,7 @@ impl Gguf {
             kda_head_v_dim: kda_head_dim,
             kda_conv_kernel,
             mla_nope: true,
+            loop_cfg: None,
         })
     }
 
@@ -265,7 +268,7 @@ impl Gguf {
             muse: None,
             gemma4: None,
             deepseek2: None,
-            glm5: Some(Box::new(Glm5Extra { config: cfg, layers, mtp: None })),
+            glm5: Some(Box::new(Glm5Extra { config: cfg, layers, loop_gates: Vec::new(), mtp: None })),
             gpt_oss: None,
             nanbeige: None,
             nemotron_h: None,

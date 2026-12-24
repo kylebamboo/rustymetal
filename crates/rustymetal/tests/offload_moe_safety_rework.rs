@@ -406,11 +406,12 @@ fn deepseek2_and_glm5_moe_offload_info_gates_auto_mtp() {
         config: Glm5Config {
             mla: ds_cfg, layer_types: vec![Glm5LayerKind::Dsa], hc_mult: 1, mhc_sinkhorn_iters: 1,
             index_num_heads: 0, index_head_dim: 0, index_rope_dim: 0, index_rope_traditional: false,
-            index_rope_at_tail: false, index_k_norm_eps: 1e-6, index_weights_scale: 1.0, index_topk: 0, index_kpool: 1, index_kpool_always_select_tail: false,
+            index_rope_at_tail: false, index_k_norm_eps: 1e-6, index_weights_scale: 1.0, index_score_scale: 1.0, index_hadamard: false, index_topk: 0, index_kpool: 1, index_kpool_always_select_tail: false,
             index_share_for_mtp_iteration: false, index_share_groups: vec![None],
-            kda_num_k_heads: 1, kda_num_v_heads: 1, kda_head_k_dim: 4, kda_head_v_dim: 4, kda_conv_kernel: 2, mla_nope: false,
+            kda_num_k_heads: 1, kda_num_v_heads: 1, kda_head_k_dim: 4, kda_head_v_dim: 4, kda_conv_kernel: 2, mla_nope: false, loop_cfg: None,
         },
         layers: vec![Glm5Layer { input_norm: mk_norm(d), mixer: Glm5Mixer::Dsa(Box::new(mk_dsa())), attn_mhc: None, post_attn_norm: mk_norm(d), mlp: FeedForward::Moe(Box::new(offloaded_smoe())), ffn_mhc: None }],
+        loop_gates: vec![],
         mtp: Some(Box::new(Glm5MtpHead { blocks: vec![Glm5MtpBlock { enorm: mk_norm(d), hnorm: Glm5MtpHnorm::Single(mk_norm(d)), eh_proj: mk_lin(d, 2 * d), input_norm: mk_norm(d), dsa: mk_dsa(), post_attn_norm: mk_norm(d), mlp: FeedForward::Moe(Box::new(offloaded_smoe())), head_norm: None, head_proj: None }] })),
     }));
     assert_eq!(m_g5.moe_offload_info(), (OffloadRung::HybridMoePool, 1));

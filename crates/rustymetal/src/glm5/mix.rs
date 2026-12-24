@@ -6,7 +6,8 @@
 //! single-slot projections.
 
 use super::model::{Glm5DsaIndexer, Glm5IdxNorm, Glm5KdaBlock};
-use crate::glm5::{dsa_select_topk_kpool, index_kpool_compress, kda_recurrence_mode};
+use crate::glm5::kpool::dsa_select_topk_kpool_scaled;
+use crate::glm5::{index_kpool_compress, kda_recurrence_mode};
 use crate::linear::LinearState;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 
@@ -25,6 +26,8 @@ pub(crate) struct IndexerProjected {
     pub k_new: Array,
     /// `[B, H_idx, T, 1]` f32.
     pub hw: Array,
+    /// Activation dtype of `h_in` for post-Hadamard round-trip (`glm_loop`).
+    pub act_dt: Dtype,
 }
 
 pub(crate) fn sigmoid_f32(x: &Array, dev: crate::Device) -> Result<Array> {
@@ -345,7 +348,7 @@ pub(crate) fn indexer_project(
         let sc = Array::scalar(idx.weights_scale, h_in.device())?;
         hw = hw.try_binary(&sc, BinaryOp::Mul)?;
     }
-    Ok(IndexerProjected { q_pre, k_new, hw })
+    Ok(IndexerProjected { q_pre, k_new, hw, act_dt: h_in.dtype() })
 }
 
 pub(crate) fn indexer_select_projected(
@@ -372,7 +375,7 @@ pub(crate) fn indexer_select_projected(
     let dev = proj.q_pre.device();
     let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("DSA offset beyond 2^32".into()))?;
     let (cos_q, sin_q) = crate::rope::scaled_tables(off32, tq, idx.rope_dim, rope_theta, rope_scaling, rope_end, dev)?;
-    let q_idx = apply_indexer_rope_4d(
+    let mut q_idx = apply_indexer_rope_4d(
         &proj.q_pre,
         &cos_q,
         &sin_q,
@@ -380,6 +383,15 @@ pub(crate) fn indexer_select_projected(
         idx.rope_traditional,
         idx.rope_at_tail,
     )?;
+    if idx.hadamard {
+        q_idx = super::loop_core::apply_indexer_hadamard_4d(
+            &q_idx,
+            idx.rope_dim,
+            idx.rope_traditional,
+            idx.rope_at_tail,
+            proj.act_dt,
+        )?;
+    }
     let t_kv = offset + tq;
 
     if idx.kpool == 1 {
@@ -389,26 +401,36 @@ pub(crate) fn indexer_select_projected(
                     .into(),
             ));
         }
-        // O(T_q) incremental cache: normalize & rotate only `proj.k_new` (even when `t_kv <= topk`
-        // so full history is populated before crossing `topk`), append to 3-D capacity-doubled
-        // `[B, cap, D]` buffer in `qwen4_idx_k` / `st.idx_k`, leave `idx_pool = None`.
+        // O(T_q) incremental cache: normalize, rotate, and optionally Hadamard-transform only
+        // `proj.k_new` (even when `t_kv <= topk` so full history is populated before crossing
+        // `topk`), append to 3-D capacity-doubled `[B, cap, D]` buffer in `qwen4_idx_k` /
+        // `st.idx_k`, leave `idx_pool = None`.
         let k_normed = match &idx.k_norm {
             Some(norm) => norm.forward_f32(&proj.k_new)?,
             None => proj.k_new.clone(),
         };
-        let k_rot_3d = apply_indexer_rope_4d(
+        let mut k_rot_4d = apply_indexer_rope_4d(
             &k_normed.try_reshape(&[b, 1, tq, d])?,
             &cos_q,
             &sin_q,
             idx.rope_dim,
             idx.rope_traditional,
             idx.rope_at_tail,
-        )?
-        .try_reshape(&[b, tq, d])?;
+        )?;
+        if idx.hadamard {
+            k_rot_4d = super::loop_core::apply_indexer_hadamard_4d(
+                &k_rot_4d,
+                idx.rope_dim,
+                idx.rope_traditional,
+                idx.rope_at_tail,
+                proj.act_dt,
+            )?;
+        }
+        let k_rot_3d = k_rot_4d.try_reshape(&[b, tq, d])?;
         let cap = t_kv.next_power_of_two().max(64);
         let k_store = append_idx_3d(prev_k, &k_rot_3d, offset, cap)?;
         let k_view = k_store.try_slice(1, 0, t_kv)?.try_reshape(&[b, 1, t_kv, d])?;
-        let topk_idx = dsa_select_topk_kpool(
+        let topk_idx = dsa_select_topk_kpool_scaled(
             &q_idx,
             Some(&k_view),
             &proj.hw,
@@ -418,6 +440,7 @@ pub(crate) fn indexer_select_projected(
             idx.always_select_tail,
             offset,
             true,
+            idx.score_scale,
         )?;
         return Ok((topk_idx, k_store, None));
     }
@@ -477,7 +500,21 @@ pub(crate) fn indexer_select_projected(
             None => None,
         },
     };
-    let topk_idx = dsa_select_topk_kpool(
+    let k_pool = if idx.hadamard {
+        match k_pool {
+            Some(kp) => Some(super::loop_core::apply_indexer_hadamard_4d(
+                &kp,
+                idx.rope_dim,
+                idx.rope_traditional,
+                idx.rope_at_tail,
+                proj.act_dt,
+            )?),
+            None => None,
+        }
+    } else {
+        k_pool
+    };
+    let topk_idx = dsa_select_topk_kpool_scaled(
         &q_idx,
         k_pool.as_ref(),
         &proj.hw,
@@ -487,6 +524,7 @@ pub(crate) fn indexer_select_projected(
         idx.always_select_tail,
         offset,
         true,
+        idx.score_scale,
     )?;
     Ok((topk_idx, k_all, k_pool))
 }

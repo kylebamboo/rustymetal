@@ -9,14 +9,20 @@
 //!   recurrent + latent KV cache checkpointing.
 
 pub mod kpool;
+pub mod loop_core;
 pub mod mhc_t1;
 mod mix;
 pub mod model;
 pub mod mtp;
 mod batch_decode;
+mod validate;
 pub(crate) use batch_decode::forward_batch_tokens_selected;
 pub use kpool::{
     DSA_INVALID_IDX, GLM5_DEFAULT_INDEX_KPOOL, dsa_select_topk_kpool, index_kpool_compress,
+};
+pub use loop_core::{
+    GATE_RMS_NORM_EPS, Glm5LoopConfig, Glm5LoopGate, LoopStep, apply_indexer_hadamard_4d,
+    apply_loop_region_gate, exec_schedule,
 };
 pub use mhc_t1::{
     T1_MHC_MAX_STREAMS, kda_recurrence_mode, mhc_pre_mix_mode, mhc_sinkhorn_post_mix_mode,
@@ -178,53 +184,75 @@ pub fn dsa_sparse_mla(
     }
     let dt = q_lat.dtype();
     let dev = q_lat.device();
+    let q_chunk = crate::mla::two_bank::sparse_mla_q_chunk(tq, h, k_sel, dk)?;
     let mut batch_outs = Vec::with_capacity(b);
     let scale_a = Array::from_slice(&[scale], &[1], dev)?.try_astype(Dtype::F32)?;
-    let q_pos = if causal {
-        let q_vec: Vec<f32> = (offset..offset + tq).map(|i| i as f32).collect();
-        Some(Array::from_slice(&q_vec, &[1, tq, 1, 1], dev)?)
-    } else {
-        None
-    };
     // Table of key positions [0..tk] with row `tk` = +inf so padded/invalid tail indices (`== tk`)
     // are safely gathered and masked to `-inf` without U32 arithmetic.
     let mut k_vec: Vec<f32> = (0..tk).map(|j| j as f32).collect();
     k_vec.push(f32::INFINITY);
     let k_pos_tbl = Array::from_slice(&k_vec, &[tk + 1, 1], dev)?;
-    let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[h, tq, 1, k_sel])?;
+    let neg_inf_s = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?;
+    let zero_s = Array::from_slice(&[0.0f32], &[1], dev)?;
+    let zero_u32 = Array::from_indices(&[0u32], &[1, 1, 1], dev)?;
     let tk_f32 = Array::from_slice(&[tk as f32], &[1], dev)?;
-    let zero_v = Array::from_slice(&[0.0f32], &[1], dev)?.try_broadcast_to(&[h, tq, k_sel, dv])?;
     let pad_row = Array::from_slice(&vec![0.0f32; dk], &[1, dk], dev)?;
     for bi_i in 0..b {
         let kv_b = kv_lat.try_slice(0, bi_i, bi_i + 1)?.try_reshape(&[tk, dk])?.try_astype(Dtype::F32)?;
         let kv_pad = Array::try_concatenate(&[&kv_b, &pad_row], 0)?; // [tk + 1, dk]
-        let idx_b_flat = topk_idx.try_slice(0, bi_i, bi_i + 1)?.try_reshape(&[tq * k_sel])?;
-        let gathered = kv_pad.try_take_rows(&idx_b_flat)?.try_reshape(&[1, tq, k_sel, dk])?; // [1, Tq, K_sel, Dk]
-        let q_b = q_lat
-            .try_slice(0, bi_i, bi_i + 1)?
-            .try_reshape(&[h, tq, 1, dk])?
-            .try_astype(Dtype::F32)?;
-        let g_b = gathered.try_broadcast_to(&[h, tq, k_sel, dk])?;
-        let mut scores = q_b
-            .try_matmul(&g_b.try_transpose(&[0, 1, 3, 2])?)? // [H, Tq, 1, K_sel]
-            .try_binary(&scale_a, BinaryOp::Mul)?;
-        // `idx_f < tk` is false for both `idx == tk` (+inf) and `idx > tk` (NaN, e.g. DSA_INVALID_IDX).
-        let idx_f = k_pos_tbl.try_take_rows(&idx_b_flat)?.try_reshape(&[1, tq, 1, k_sel])?;
-        let valid_s = idx_f.try_compare(&tk_f32, CompareOp::Lt)?.try_broadcast_to(&[h, tq, 1, k_sel])?;
-        scores = Array::try_where(&valid_s, &scores, &neg_inf)?;
-        if let Some(qp) = &q_pos {
-            let ok_causal = idx_f.try_compare(qp, CompareOp::Le)?.try_broadcast_to(&[h, tq, 1, k_sel])?;
-            scores = Array::try_where(&ok_causal, &scores, &neg_inf)?;
+        let mut q_outs = Vec::with_capacity(tq.div_ceil(q_chunk));
+        let mut i0 = 0usize;
+        while i0 < tq {
+            let i1 = (i0 + q_chunk).min(tq);
+            let qc = i1 - i0;
+            let idx_flat = topk_idx
+                .try_slice(0, bi_i, bi_i + 1)?
+                .try_slice(1, i0, i1)?
+                .try_reshape(&[qc * k_sel])?;
+            let gathered = kv_pad.try_take_rows(&idx_flat)?.try_reshape(&[qc, k_sel, dk])?;
+            let q_c = q_lat
+                .try_slice(0, bi_i, bi_i + 1)?
+                .try_slice(2, i0, i1)?
+                .try_reshape(&[h, qc, dk])?
+                .try_transpose(&[1, 0, 2])?
+                .try_astype(Dtype::F32)?;
+            let raw_scores = q_c
+                .try_matmul(&gathered.try_transpose(&[0, 2, 1])?)? // [qc, h, k_sel]
+                .try_binary(&scale_a, BinaryOp::Mul)?;
+            // `idx_f < tk` is false for both `idx == tk` (+inf) and `idx > tk` (NaN, e.g. DSA_INVALID_IDX).
+            let idx_f = k_pos_tbl.try_take_rows(&idx_flat)?.try_reshape(&[qc, 1, k_sel])?;
+            let mut valid = idx_f.try_compare(&tk_f32, CompareOp::Lt)?;
+            if causal {
+                let q_vec: Vec<f32> = (offset + i0..offset + i1).map(|i| i as f32).collect();
+                let q_pos = Array::from_slice(&q_vec, &[qc, 1, 1], dev)?;
+                let ok_causal = idx_f.try_compare(&q_pos, CompareOp::Le)?;
+                valid = Array::try_where(&valid, &ok_causal, &zero_u32)?;
+            }
+            let neg_inf = neg_inf_s.try_broadcast_to(&[qc, h, k_sel])?;
+            let scores = Array::try_where(&valid.try_broadcast_to(&[qc, h, k_sel])?, &raw_scores, &neg_inf)?;
+            let probs = scores.try_softmax(-1)?;
+            let valid_v = valid.try_reshape(&[qc, k_sel, 1])?.try_broadcast_to(&[qc, k_sel, dv])?;
+            let zero_v = zero_s.try_broadcast_to(&[qc, k_sel, dv])?;
+            let v_c = Array::try_where(&valid_v, &gathered.try_slice(2, 0, dv)?, &zero_v)?; // [qc, k_sel, dv]
+            let o_c = probs
+                .try_matmul(&v_c)?
+                .try_transpose(&[1, 0, 2])?
+                .try_reshape(&[1, h, qc, dv])?
+                .try_astype(dt)?;
+            q_outs.push(o_c);
+            i0 = i1;
         }
-        let probs = scores.try_softmax(-1)?;
-        let valid_v = idx_f
-            .try_compare(&tk_f32, CompareOp::Lt)?
-            .try_reshape(&[1, tq, k_sel, 1])?
-            .try_broadcast_to(&[h, tq, k_sel, dv])?;
-        let v_b = Array::try_where(&valid_v, &g_b.try_slice(3, 0, dv)?, &zero_v)?; // [H, Tq, K_sel, Dv]
-        let o_b = probs.try_matmul(&v_b)?.try_reshape(&[1, h, tq, dv])?.try_astype(dt)?;
-        batch_outs.push(o_b);
+        if q_outs.len() == 1 {
+            batch_outs.push(q_outs.remove(0));
+        } else {
+            let refs: Vec<&Array> = q_outs.iter().collect();
+            batch_outs.push(Array::try_concatenate(&refs, 2)?);
+        }
     }
-    let refs: Vec<&Array> = batch_outs.iter().collect();
-    Array::try_concatenate(&refs, 0)
+    if batch_outs.len() == 1 {
+        Ok(batch_outs.remove(0))
+    } else {
+        let refs: Vec<&Array> = batch_outs.iter().collect();
+        Array::try_concatenate(&refs, 0)
+    }
 }
