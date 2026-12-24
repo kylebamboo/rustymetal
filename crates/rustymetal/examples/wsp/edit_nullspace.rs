@@ -5,8 +5,9 @@ use super::common::{
     extract_router_sparse,
 };
 use super::w0_guards::{
-    DualGuardMetrics, KlBaseline, W0KvAxiomsBaseline, check_dual_kl_and_nll, check_dual_moe_router,
-    check_dual_ppl, preflight_kv_axioms,
+    DualGuardMetrics, W0KvAxiomsBaseline, capture_fresh_w0_kv_axioms_baseline,
+    capture_kv_axioms_kl_baselines, check_dual_kl_and_nll, check_dual_moe_router, check_dual_ppl,
+    preflight_kv_axioms, refresh_kv_axioms_step_baselines,
 };
 use super::TargetKind;
 use rustymetal::moe::Experts;
@@ -302,21 +303,18 @@ pub fn run_kv_axioms_edit(
     let cov = preflight_kv_axioms(model, cov_path, axioms, hp)?;
     let mut outcome = DualGuardMetrics::default();
 
-    // Pin KL/NLL guard baselines across EVERY distinct `(prompt_tokens, key_pos)` in `axioms`.
-    let mut kl_baselines: Vec<KlBaseline> = Vec::new();
+    // Group axioms by (layer, expert) first so fresh multi-group runs anchor stock `W0`
+    // baselines before group 0 mutates weights, while single-group runs take zero extra forwards.
+    let mut groups: BTreeMap<(usize, Option<usize>), Vec<&KvAxiomRecord>> = BTreeMap::new();
     for ax in axioms {
-        if kl_baselines
-            .iter()
-            .any(|(toks, pos, _, _)| *pos == ax.key_pos && toks == &ax.prompt_tokens)
-        {
-            continue;
-        }
-        if !budget.take(1) {
-            return Ok(outcome);
-        }
-        let (bl, bn) = eval_kl_and_nlls(model, &ax.prompt_tokens, ax.key_pos)?;
-        kl_baselines.push((ax.prompt_tokens.clone(), ax.key_pos, bl, bn));
+        groups.entry((ax.layer, ax.expert)).or_default().push(ax);
     }
+    let num_groups = groups.len();
+
+    // Pin step (`W_{k-1}`) KL/NLL guard baselines across EVERY distinct `(prompt_tokens, key_pos)`.
+    let Some(mut kl_baselines) = capture_kv_axioms_kl_baselines(model, axioms, budget)? else {
+        return Ok(outcome);
+    };
     if let Some(w0_base) = w0
         && w0_base.kl_baselines.len() != kl_baselines.len()
     {
@@ -324,19 +322,25 @@ pub fn run_kv_axioms_edit(
             "wsp edit: W0 kv-axioms KL baseline count mismatch".into(),
         ));
     }
-    let base_ppl_nll = match corpus_ids {
+    let mut base_ppl_nll = match corpus_ids {
         Some(c) if budget.take(1) => Some(eval_mean_nll(model, c)?),
-        Some(_) if w0.is_some() => return Ok(outcome),
+        Some(_) if w0.is_some() || num_groups > 1 => return Ok(outcome),
         _ => None,
     };
 
-    // Group axioms by (layer, expert).
-    let mut groups: BTreeMap<(usize, Option<usize>), Vec<&KvAxiomRecord>> = BTreeMap::new();
-    for ax in axioms {
-        groups.entry((ax.layer, ax.expert)).or_default().push(ax);
-    }
+    let local_w0 = if w0.is_none() && num_groups > 1 {
+        let Some(b) = capture_fresh_w0_kv_axioms_baseline(
+            model, axioms, &kl_baselines, base_ppl_nll, budget,
+        )? else {
+            return Ok(outcome);
+        };
+        Some(b)
+    } else {
+        None
+    };
+    let effective_w0 = w0.or(local_w0.as_ref());
 
-    for ((layer, exp_opt), recs) in groups {
+    for (group_idx, ((layer, exp_opt), recs)) in groups.into_iter().enumerate() {
         let rank = recs.len();
         if rank == 0 || rank > MAX_LOW_RANK {
             return Err(Error::InvalidArgument(format!(
@@ -503,7 +507,7 @@ pub fn run_kv_axioms_edit(
                 kl_baselines.iter().enumerate()
             {
                 let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(model, prompt_tokens, *key_pos)?;
-                let w0_pair = w0.map(|w| {
+                let w0_pair = effective_w0.map(|w| {
                     let (_, _, ref wl, ref wn) = w.kl_baselines[bi];
                     (wl.as_slice(), wn.as_slice())
                 });
@@ -541,7 +545,7 @@ pub fn run_kv_axioms_edit(
                 let enll = eval_mean_nll(model, c)?;
                 ok = check_dual_ppl(
                     bnll,
-                    w0.and_then(|w| w.ppl_nll),
+                    effective_w0.and_then(|w| w.ppl_nll),
                     enll,
                     DEFAULT_MAX_PPL_REL_CHANGE,
                     &mut outcome,
@@ -554,7 +558,7 @@ pub fn run_kv_axioms_edit(
                     let new_taps =
                         model.mlp_activations_at(prompt_tokens, &[layer], Some(&[*key_pos]), 1)?;
                     if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
-                        let w0_r = match w0 {
+                        let w0_r = match effective_w0 {
                             Some(w0_base) => Some(
                                 w0_base.find_router(layer, prompt_tokens, *key_pos).ok_or_else(
                                     || {
@@ -593,6 +597,13 @@ pub fn run_kv_axioms_edit(
             Ok(true) => {
                 let _ = session.commit();
                 outcome.accepted_any = true;
+                if group_idx + 1 < num_groups
+                    && !refresh_kv_axioms_step_baselines(
+                        model, &mut kl_baselines, corpus_ids, &mut base_ppl_nll, budget,
+                    )?
+                {
+                    break;
+                }
             }
             Ok(false) => {
                 let _ = session.rollback(model)?;

@@ -364,12 +364,13 @@ pub fn capture_w0_contrastive_baseline(
 }
 
 pub type KlBaseline = (Vec<u32>, usize, Vec<f32>, Vec<f64>);
+pub type RouterBaseline = (usize, Vec<u32>, usize, SparseRouterSeq);
 
 /// Unedited stock `W0` guard baseline for Regime-2 `--kv-axioms`.
 pub struct W0KvAxiomsBaseline {
     pub kl_baselines: Vec<KlBaseline>,
     pub ppl_nll: Option<f64>,
-    pub router_baselines: Vec<(usize, Vec<u32>, usize, SparseRouterSeq)>,
+    pub router_baselines: Vec<RouterBaseline>,
 }
 
 impl W0KvAxiomsBaseline {
@@ -384,6 +385,105 @@ impl W0KvAxiomsBaseline {
             .find(|(l, toks, pos, _)| *l == layer && *pos == key_pos && toks.as_slice() == prompt_tokens)
             .map(|(_, _, _, r)| r)
     }
+}
+
+/// Capture KL/NLL baselines deduplicated by `(prompt_tokens, key_pos)` across `axioms`.
+/// Returns `Ok(None)` if `budget` is exhausted before capture completes.
+pub fn capture_kv_axioms_kl_baselines(
+    model: &LlamaModel,
+    axioms: &[KvAxiomRecord],
+    budget: &mut Budget,
+) -> Result<Option<Vec<KlBaseline>>> {
+    let mut kl_baselines: Vec<KlBaseline> = Vec::new();
+    for ax in axioms {
+        if kl_baselines
+            .iter()
+            .any(|(toks, pos, _, _)| *pos == ax.key_pos && toks == &ax.prompt_tokens)
+        {
+            continue;
+        }
+        if !budget.take(1) {
+            return Ok(None);
+        }
+        let (bl, bn) = eval_kl_and_nlls(model, &ax.prompt_tokens, ax.key_pos)?;
+        kl_baselines.push((ax.prompt_tokens.clone(), ax.key_pos, bl, bn));
+    }
+    Ok(Some(kl_baselines))
+}
+
+/// Capture MoE router baselines deduplicated by `(layer, prompt_tokens, key_pos)` across all
+/// MoE layers referenced in `axioms`. Returns `Ok(None)` if `budget` is exhausted.
+pub fn capture_kv_axioms_router_baselines(
+    model: &LlamaModel,
+    axioms: &[KvAxiomRecord],
+    budget: &mut Budget,
+) -> Result<Option<Vec<RouterBaseline>>> {
+    let mut router_baselines: Vec<RouterBaseline> = Vec::new();
+    for ax in axioms {
+        if !layer_has_moe_router(model, ax.layer) {
+            continue;
+        }
+        if router_baselines
+            .iter()
+            .any(|(l, toks, pos, _)| *l == ax.layer && *pos == ax.key_pos && toks == &ax.prompt_tokens)
+        {
+            continue;
+        }
+        if !budget.take(1) {
+            return Ok(None);
+        }
+        let taps = model.mlp_activations_at(&ax.prompt_tokens, &[ax.layer], Some(&[ax.key_pos]), 1)?;
+        if let Some(r_seq) = extract_router_sparse(&taps[0])? {
+            router_baselines.push((ax.layer, ax.prompt_tokens.clone(), ax.key_pos, r_seq));
+        }
+    }
+    Ok(Some(router_baselines))
+}
+
+/// Refresh step (`W_{k-1}`) KL/NLL and optional corpus PPL baselines from the newly committed
+/// weights after a `--kv-axioms` group commits, leaving stock `W0` baselines untouched.
+/// Returns `Ok(false)` (without modifying baselines) if `budget` cannot cover the refresh.
+pub fn refresh_kv_axioms_step_baselines(
+    model: &LlamaModel,
+    kl_baselines: &mut [KlBaseline],
+    corpus_ids: Option<&[u32]>,
+    base_ppl_nll: &mut Option<f64>,
+    budget: &mut Budget,
+) -> Result<bool> {
+    let ppl_corpus = base_ppl_nll.and(corpus_ids);
+    let cost = kl_baselines.len() + usize::from(ppl_corpus.is_some());
+    if !budget.take(cost) {
+        return Ok(false);
+    }
+    for (prompt_tokens, key_pos, base_logits, base_seq_nlls) in kl_baselines.iter_mut() {
+        let (nl, nn) = eval_kl_and_nlls(model, prompt_tokens, *key_pos)?;
+        *base_logits = nl;
+        *base_seq_nlls = nn;
+    }
+    if let Some(c) = ppl_corpus {
+        *base_ppl_nll = Some(eval_mean_nll(model, c)?);
+    }
+    Ok(true)
+}
+
+/// Anchor stock `W0` baselines on a fresh multi-group `--kv-axioms` run before group 0 mutates
+/// weights by reusing the pre-group-0 KL/NLL and PPL captures and capturing deduplicated MoE
+/// router baselines. Returns `Ok(None)` if `budget` is exhausted during router capture.
+pub fn capture_fresh_w0_kv_axioms_baseline(
+    model: &LlamaModel,
+    axioms: &[KvAxiomRecord],
+    kl_baselines: &[KlBaseline],
+    base_ppl_nll: Option<f64>,
+    budget: &mut Budget,
+) -> Result<Option<W0KvAxiomsBaseline>> {
+    let Some(router_baselines) = capture_kv_axioms_router_baselines(model, axioms, budget)? else {
+        return Ok(None);
+    };
+    Ok(Some(W0KvAxiomsBaseline {
+        kl_baselines: kl_baselines.to_vec(),
+        ppl_nll: base_ppl_nll,
+        router_baselines,
+    }))
 }
 
 /// Read-only preflight validation shared before `W0` capture and inside `run_kv_axioms_edit`.
@@ -426,20 +526,9 @@ pub fn capture_w0_kv_axioms_baseline(
 ) -> Result<Option<W0KvAxiomsBaseline>> {
     let _ = preflight_kv_axioms(model, cov_path, axioms, hp)?;
 
-    let mut kl_baselines: Vec<KlBaseline> = Vec::new();
-    for ax in axioms {
-        if kl_baselines
-            .iter()
-            .any(|(toks, pos, _, _)| *pos == ax.key_pos && toks == &ax.prompt_tokens)
-        {
-            continue;
-        }
-        if !budget.take(1) {
-            return Ok(None);
-        }
-        let (bl, bn) = eval_kl_and_nlls(model, &ax.prompt_tokens, ax.key_pos)?;
-        kl_baselines.push((ax.prompt_tokens.clone(), ax.key_pos, bl, bn));
-    }
+    let Some(kl_baselines) = capture_kv_axioms_kl_baselines(model, axioms, budget)? else {
+        return Ok(None);
+    };
 
     let ppl_nll = match corpus_ids {
         Some(c) => {
@@ -451,25 +540,9 @@ pub fn capture_w0_kv_axioms_baseline(
         None => None,
     };
 
-    let mut router_baselines: Vec<(usize, Vec<u32>, usize, SparseRouterSeq)> = Vec::new();
-    for ax in axioms {
-        if !layer_has_moe_router(model, ax.layer) {
-            continue;
-        }
-        if router_baselines
-            .iter()
-            .any(|(l, toks, pos, _)| *l == ax.layer && *pos == ax.key_pos && toks == &ax.prompt_tokens)
-        {
-            continue;
-        }
-        if !budget.take(1) {
-            return Ok(None);
-        }
-        let taps = model.mlp_activations_at(&ax.prompt_tokens, &[ax.layer], Some(&[ax.key_pos]), 1)?;
-        if let Some(r_seq) = extract_router_sparse(&taps[0])? {
-            router_baselines.push((ax.layer, ax.prompt_tokens.clone(), ax.key_pos, r_seq));
-        }
-    }
+    let Some(router_baselines) = capture_kv_axioms_router_baselines(model, axioms, budget)? else {
+        return Ok(None);
+    };
 
     rustymetal::alloc::clear_cache();
     Ok(Some(W0KvAxiomsBaseline { kl_baselines, ppl_nll, router_baselines }))
