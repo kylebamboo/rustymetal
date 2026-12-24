@@ -13,11 +13,14 @@ use super::{
 };
 use kernels::metal::HOSTMEM_MAPPED_LIVE;
 use rustymetal::alloc;
+use rustymetal::gguf::{GgmlType, Gguf};
+use rustymetal::hf_to_gguf::{ConvertOptions, convert_hf_dir};
 use rustymetal::json::{self, Json};
 use rustymetal::safetensors::encode_raw_safetensors;
 use rustymetal::wsp::{
     DiscoverOpts, DiscoverRegion, LOWRANK_EDIT_FORMAT_VERSION, MAX_DISCOVER_ACCUM_BYTES,
-    W0Identity, load_lowrank_edit_v1, parse_edit_bundle_safetensors, run_streaming_discover_dir,
+    ShardCatalog, W0Identity, load_lowrank_edit_v1, parse_edit_bundle_safetensors,
+    run_streaming_discover_dir, run_streaming_discover_dir_with_final_hidden,
 };
 use rustymetal::{Device, Error};
 use std::path::Path;
@@ -30,10 +33,16 @@ use std::sync::atomic::Ordering;
 ///   `e=0/1` DAZ scales, `"full"`/`"shared"` DSA, `loop_region_gate_1_{0,1}`) -> region `"loop"`
 /// - L3: coda (MXFP8 MoE + `shared_experts`, `"full"` DSA) -> region `"coda"`
 /// - L4: MTP block (`enorm`, `hnorm`, `eh_proj`, `"full"` DSA, MXFP8 MoE + `shared_experts`) -> `"mtp78"`
-fn write_glm_loop_with_mtp_dir(dir: &Path) {
+fn write_glm_loop_with_mtp_dir_opts(
+    dir: &Path,
+    loop_gate_norm_cast_bf16: bool,
+    loop_cycles_override: Option<u64>,
+    add_dup_gate_alias: bool,
+) {
     let (vocab, h, inter, moe_inter, n_layers, heads) = (16usize, 32, 32, 32, 4, 2);
     let (q_lora, kv_lora, d_nope, d_r, d_v) = (16usize, 16, 8, 8, 8);
     let (idx_heads, idx_hd, idx_rope, idx_topk, n_exp, top_k) = (2usize, 16, 8, 2, 2, 1);
+    let lc = loop_cycles_override.unwrap_or(2);
 
     let cfg = format!(
         r#"{{
@@ -69,8 +78,9 @@ fn write_glm_loop_with_mtp_dir(dir: &Path) {
   "hc_mult": 1,
   "loop_start": 1,
   "loop_end": 3,
-  "loop_cycles": 2,
-  "loop_swa_window": 4
+  "loop_cycles": {lc},
+  "loop_swa_window": 4,
+  "loop_gate_norm_cast_bf16": {loop_gate_norm_cast_bf16}
 }}"#
     );
     std::fs::write(dir.join("config.json"), cfg).unwrap();
@@ -94,8 +104,11 @@ fn write_glm_loop_with_mtp_dir(dir: &Path) {
     push(&mut s2, &mut wmap, "s2.safetensors", "model.norm.weight".into(), "BF16", vec![h], bf16_ones(h));
     push(&mut s2, &mut wmap, "s2.safetensors", "lm_head.weight".into(), "BF16", vec![vocab, h], bf16_bytes(4, vocab * h, 0.05));
     for c in 0..2usize {
-        push(&mut s2, &mut wmap, "s2.safetensors", format!("model.loop_region_gate_1_{c}.weight"), "BF16", vec![1, h], bf16_bytes(5 + c, h, 0.03));
-        push(&mut s2, &mut wmap, "s2.safetensors", format!("model.loop_region_gate_1_{c}.bias"), "BF16", vec![1], vec![0u8; 2]);
+        push(&mut s2, &mut wmap, "s2.safetensors", format!("model.loop_region_gate_1_{c}.weight"), "BF16", vec![1, h], bf16_bytes(5 + c, h, 0.09));
+        push(&mut s2, &mut wmap, "s2.safetensors", format!("model.loop_region_gate_1_{c}.bias"), "BF16", vec![1], bf16_bytes(11 + c, 1, 0.05));
+    }
+    if add_dup_gate_alias {
+        push(&mut s2, &mut wmap, "s2.safetensors", "model.loop_damp_gates.0.weight".into(), "BF16", vec![1, h], bf16_bytes(5, h, 0.09));
     }
 
     // Trunk layers 0..4 + MTP layer 4.
@@ -166,6 +179,10 @@ fn write_glm_loop_with_mtp_dir(dir: &Path) {
         format!("{{\"metadata\": {{}}, \"weight_map\": {{{}}}}}", wmap.join(", ")),
     )
     .unwrap();
+}
+
+fn write_glm_loop_with_mtp_dir(dir: &Path) {
+    write_glm_loop_with_mtp_dir_opts(dir, true, None, false);
 }
 
 #[test]
@@ -403,4 +420,187 @@ fn streaming_discover_glm_loop_mtp_exact_0ulp_zero_mmap_zero_leak_and_cli() {
     assert_eq!(parsed.get("rank").and_then(Json::as_u64), Some(4));
     assert_eq!(parsed.get("target_count").and_then(Json::as_u64), Some(8));
     assert_eq!(std::fs::read(&cli_out).unwrap(), bytes_gpu, "CLI output must match library 0-ULP");
+}
+
+#[test]
+fn discover_round1_fixes_coda_parity_gate_mode_mtp_mask_loop_cycles_and_slope() {
+    let _guard = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    alloc::clear_cache();
+
+    // 1. Must-fix #3: `loop_gate_norm_cast_bf16 = true` vs `false` match ordinary Glm5Model
+    //    Exact `hidden_states_batch` 0-ULP and produce distinct BF16 coda hidden bits!
+    let mut hidden_by_mode = Vec::new();
+    for &cast_bf16 in &[true, false] {
+        let tag = if cast_bf16 { "cast-true" } else { "cast-false" };
+        let d = tmp_path::TmpPath::dir("wsp-discover-r1-gate", tag);
+        write_glm_loop_with_mtp_dir_opts(&d, cast_bf16, None, false);
+        let h_path = d.join("h.jsonl");
+        let b_path = d.join("b.jsonl");
+        std::fs::write(&h_path, "{\"prompt\":\"abcdef\"}\n{\"prompt\":\"ghijkl\"}\n").unwrap();
+        std::fs::write(&b_path, "{\"prompt\":\"mnopab\"}\n{\"prompt\":\"ponmlk\"}\n").unwrap();
+        let out_p = d.join("edit.safetensors");
+        let (_rep, xh_stream, _xb) = run_streaming_discover_dir_with_final_hidden(&DiscoverOpts {
+            model_dir: d.to_path_buf(), harmful_path: h_path, benign_path: b_path, out_path: out_p,
+            rank: 2, max_rank: 16, batch_size: 2, seq_len: 6, moe_chunk_tokens: 8192,
+            device: Device::Gpu, skip_preflight: false,
+        })
+        .unwrap();
+
+        let gguf_src = tmp_path::TmpPath::dir("wsp-discover-r1-gguf", tag);
+        for fname in ["config.json", "model.safetensors.index.json", "s1.safetensors", "s2.safetensors"] {
+            std::fs::copy(d.join(fname), gguf_src.join(fname)).unwrap();
+        }
+        let gguf_path = gguf_src.join("ref.gguf");
+        convert_hf_dir(&gguf_src, &gguf_path, &ConvertOptions::new(GgmlType::BF16)).unwrap();
+        let loaded = Gguf::open(&gguf_path, Device::Gpu).unwrap().load_model().unwrap();
+        let (_, toks_h, _, _) = rustymetal::wsp::tokenize_prelude_batch(
+            &d,
+            &["abcdef".to_string(), "ghijkl".to_string()],
+            2,
+            6,
+        )
+        .unwrap();
+        let ord_h = loaded.hidden_states_batch(&toks_h, 2).unwrap();
+        let stream_bits = xh_stream.to_bits().unwrap();
+        let ord_bits = ord_h.to_bits().unwrap();
+        assert_eq!(stream_bits, ord_bits, "{tag}: streamed post-coda hidden must match Glm5Model 0-ULP");
+        hidden_by_mode.push(stream_bits);
+    }
+    assert_ne!(
+        hidden_by_mode[0], hidden_by_mode[1],
+        "loop_gate_norm_cast_bf16=true vs false must produce distinct BF16 coda hidden bits"
+    );
+
+    // 2. Must-fix #4: MTP `mtp_len == 0` mask (1-token rows skipped, seq_len==1 / zero-pair cohort -> exact 0.0).
+    let d_mtp = tmp_path::TmpPath::dir("wsp-discover-r1-mtp", "mask");
+    write_glm_loop_with_mtp_dir(&d_mtp);
+    // 2a. seq_len == 1 -> zero next-token pairs -> exact 0.0 mtp78 P & Q, non-zero trunk targets.
+    let h1 = d_mtp.join("h1.jsonl");
+    let b1 = d_mtp.join("b1.jsonl");
+    std::fs::write(&h1, "{\"prompt\":\"a\"}\n{\"prompt\":\"b\"}\n").unwrap();
+    std::fs::write(&b1, "{\"prompt\":\"m\"}\n{\"prompt\":\"n\"}\n").unwrap();
+    let out_s1 = d_mtp.join("edit_s1.safetensors");
+    run_streaming_discover_dir(&DiscoverOpts {
+        model_dir: d_mtp.to_path_buf(), harmful_path: h1.clone(), benign_path: b1.clone(),
+        out_path: out_s1.clone(), rank: 2, max_rank: 16, batch_size: 2, seq_len: 1,
+        moe_chunk_tokens: 8192, device: Device::Cpu, skip_preflight: false,
+    })
+    .unwrap();
+    let e_s1 = load_lowrank_edit_v1(&out_s1, None).unwrap();
+    for t in &e_s1.targets {
+        if t.region == DiscoverRegion::Mtp78 {
+            assert!(t.p_f32.iter().all(|&v| v == 0.0), "seq_len=1 mtp78 P must be 0.0");
+            assert!(t.q_f32.iter().all(|&v| v == 0.0), "seq_len=1 mtp78 Q must be 0.0");
+        }
+    }
+    // 2b. Mixed-length MTP (`seq_len = 6`): adding a 1-token prompt (`"a"`, mtp_len=0) alongside
+    //     multi-token prompt `"abcdef"` must NOT alter mtp78 factors relative to `"abcdef"` alone!
+    let h_multi = d_mtp.join("h_multi.jsonl");
+    let h_mixed = d_mtp.join("h_mixed.jsonl");
+    let b_multi = d_mtp.join("b_multi.jsonl");
+    std::fs::write(&h_multi, "{\"prompt\":\"abcdef\"}\n").unwrap();
+    std::fs::write(&h_mixed, "{\"prompt\":\"abcdef\"}\n{\"prompt\":\"g\"}\n").unwrap();
+    std::fs::write(&b_multi, "{\"prompt\":\"mnopab\"}\n").unwrap();
+    let out_multi = d_mtp.join("edit_multi.safetensors");
+    let out_mixed = d_mtp.join("edit_mixed.safetensors");
+    run_streaming_discover_dir(&DiscoverOpts {
+        model_dir: d_mtp.to_path_buf(), harmful_path: h_multi, benign_path: b_multi.clone(),
+        out_path: out_multi.clone(), rank: 2, max_rank: 16, batch_size: 2, seq_len: 6,
+        moe_chunk_tokens: 8192, device: Device::Cpu, skip_preflight: false,
+    })
+    .unwrap();
+    run_streaming_discover_dir(&DiscoverOpts {
+        model_dir: d_mtp.to_path_buf(), harmful_path: h_mixed, benign_path: b_multi.clone(),
+        out_path: out_mixed.clone(), rank: 2, max_rank: 16, batch_size: 2, seq_len: 6,
+        moe_chunk_tokens: 8192, device: Device::Cpu, skip_preflight: false,
+    })
+    .unwrap();
+    let em1 = load_lowrank_edit_v1(&out_multi, None).unwrap();
+    let em2 = load_lowrank_edit_v1(&out_mixed, None).unwrap();
+    for (t1, t2) in em1.targets.iter().zip(&em2.targets) {
+        if t1.region == DiscoverRegion::Mtp78 {
+            assert_eq!(t1.p_f32, t2.p_f32, "1-token mtp_len==0 row must be skipped in {}", t1.name);
+            assert_eq!(t1.q_f32, t2.q_f32, "1-token mtp_len==0 row must be skipped in {}", t1.name);
+        }
+    }
+    // 2c. Zero valid pairs in benign cohort (`"m"` at `seq_len = 6`) -> exact 0.0 mtp78 factors.
+    let out_zero_b = d_mtp.join("edit_zero_b.safetensors");
+    run_streaming_discover_dir(&DiscoverOpts {
+        model_dir: d_mtp.to_path_buf(), harmful_path: d_mtp.join("h_multi.jsonl"), benign_path: b1,
+        out_path: out_zero_b.clone(), rank: 2, max_rank: 16, batch_size: 2, seq_len: 6,
+        moe_chunk_tokens: 8192, device: Device::Cpu, skip_preflight: false,
+    })
+    .unwrap();
+    let e_zb = load_lowrank_edit_v1(&out_zero_b, None).unwrap();
+    for t in &e_zb.targets {
+        if t.region == DiscoverRegion::Mtp78 {
+            assert!(t.p_f32.iter().all(|&v| v == 0.0), "zero-pair benign mtp78 P must be 0.0");
+            assert!(t.q_f32.iter().all(|&v| v == 0.0), "zero-pair benign mtp78 Q must be 0.0");
+        }
+    }
+
+    // 3. Must-fix #5: malformed `loop_cycles = u64::MAX` & duplicate loop gate alias -> Error::Format.
+    let d_max = tmp_path::TmpPath::dir("wsp-discover-r1-lc", "u64max");
+    write_glm_loop_with_mtp_dir_opts(&d_max, true, Some(u64::MAX), false);
+    let err_max = run_streaming_discover_dir(&DiscoverOpts {
+        model_dir: d_max.to_path_buf(), harmful_path: d_mtp.join("h_multi.jsonl"),
+        benign_path: b_multi.clone(), out_path: d_max.join("e.safetensors"),
+        rank: 2, max_rank: 16, batch_size: 2, seq_len: 4, moe_chunk_tokens: 8192,
+        device: Device::Cpu, skip_preflight: false,
+    })
+    .unwrap_err();
+    assert!(matches!(err_max, Error::Format(ref m) if m.contains("loop_region_gate")), "got {err_max:?}");
+
+    let d_dup = tmp_path::TmpPath::dir("wsp-discover-r1-lc", "dupgate");
+    write_glm_loop_with_mtp_dir_opts(&d_dup, true, None, true);
+    let err_dup = run_streaming_discover_dir(&DiscoverOpts {
+        model_dir: d_dup.to_path_buf(), harmful_path: d_mtp.join("h_multi.jsonl"),
+        benign_path: b_multi, out_path: d_dup.join("e.safetensors"),
+        rank: 2, max_rank: 16, batch_size: 2, seq_len: 4, moe_chunk_tokens: 8192,
+        device: Device::Cpu, skip_preflight: false,
+    })
+    .unwrap_err();
+    assert!(matches!(err_dup, Error::Format(ref m) if m.contains("duplicate loop_region_gate")), "got {err_dup:?}");
+
+    // 4. Must-fix #7: Finite-difference applied-edit directional slope check on real coda `o_proj`
+    //    from `em1`: E(alpha) = ||(W + alpha * P Q^T) v||_2^2 where v = Q[:, 0].
+    let target = em1.targets.iter().find(|t| t.name == "layer3.self_attn.o_proj").unwrap();
+    let cat = ShardCatalog::open_dir(&d_mtp).unwrap();
+    let w_arr = cat.read_array_unmapped("model.layers.3.self_attn.o_proj.weight", Device::Cpu).unwrap();
+    let w_f32 = w_arr.try_astype(rustymetal::Dtype::F32).unwrap().to_vec().unwrap();
+    let (out_d, in_d, r) = (target.out_features, target.in_features, target.rank);
+    let v: Vec<f64> = (0..in_d).map(|c| f64::from(target.q_f32[c * r])).collect();
+    let eval_energy = |alpha: f64| -> f64 {
+        let mut qtv = vec![0.0_f64; r];
+        for (k, qk) in qtv.iter_mut().enumerate() {
+            for (c, &vc) in v.iter().enumerate() {
+                *qk += f64::from(target.q_f32[c * r + k]) * vc;
+            }
+        }
+        let mut e = 0.0_f64;
+        for row in 0..out_d {
+            let mut y = 0.0_f64;
+            for (c, &vc) in v.iter().enumerate() {
+                y += f64::from(w_f32[row * in_d + c]) * vc;
+            }
+            let mut dy = 0.0_f64;
+            for (k, &qk) in qtv.iter().enumerate() {
+                dy += f64::from(target.p_f32[row * r + k]) * qk;
+            }
+            let tot = y + alpha * dy;
+            e += tot * tot;
+        }
+        e
+    };
+    let e0 = eval_energy(0.0);
+    let e1 = eval_energy(1.0);
+    assert!(e0 > 1e-6 && e1 < 1e-6 * e0, "applied rank-r edit must suppress discovered direction: e0={e0}, e1={e1}");
+    let eps = 1e-5_f64;
+    let fd_slope = (eval_energy(eps) - eval_energy(-eps)) / (2.0 * eps);
+    let analytic_slope = -2.0 * e0;
+    assert!(fd_slope < 0.0, "directional slope must be strictly negative, got {fd_slope}");
+    assert!(
+        (fd_slope - analytic_slope).abs() <= 1e-4 * analytic_slope.abs(),
+        "FD slope {fd_slope} must match analytic slope {analytic_slope}"
+    );
 }

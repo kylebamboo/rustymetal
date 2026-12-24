@@ -1321,3 +1321,51 @@ layer count, hidden size, loop window, stream count, slot range, and tensor shap
 and dtypes. After reading `seq_lens` it rejects values greater than `S`. Prompt and
 tokenizer digests are syntax-checked provenance fields. The loader's expected model
 spec compares the weight identity and model geometry. [Bundle implementation](../crates/rustymetal/src/wsp/prelude.rs)
+
+### Streaming contrastive discovery (`wsp discover`)
+
+- **Schedule and Exact taps.** `rustymetal wsp discover` (`wsp/discover.rs`) streams
+  one batched contrastive forward pass over `glm_loop` / `glm_loop_text` checkpoints
+  through the zero-`mmap` `F_NOCACHE` `StreamRing` strictly under `ExecMode::Exact`
+  (`MatmulImpl::Exact`, `0-ULP` GPU == CPU). Harmful and benign cohorts run separately
+  across `Prelude (0..loop_start)`, `Loop (loop_cycles × loop_start..loop_end)` with
+  ephemeral Pass-1 KV/Top-K snapshots, Pass-2 Two-Bank Sparse MLA SWA, and
+  `apply_loop_region_gate` honoring `config.json`'s `loop_gate_norm_cast_bf16`
+  (default `true`), `Coda (loop_end..num_layers)`, and optional `MTP`
+  (`layers.{num_layers}`, region `"mtp78"`). MoE feed-forward blocks execute in
+  row-independent chunks capped at `M = 8192` tokens (`DISCOVER_MOE_CHUNK_TOKENS`),
+  capturing `self_attn.o_proj` inputs (`o_flat`) and `mlp.shared_experts.down_proj`
+  pre-down SwiGLU inputs (`Array::try_swiglu(g, u)`) without altering residual outputs
+  (`0-ULP`).
+- **MTP mask semantics.** For `mtp78` teacher-forcing alignment, each row's valid
+  next-token count is `mtp_len = seq_len.saturating_sub(1).min(S - 1)` (never clamped
+  up to `1`). Rows with `mtp_len == 0` are skipped in both cohorts; when `S == 1` or
+  either cohort has zero valid MTP pairs, `mtp78` emits exact `0.0_f32` `P` and `Q`
+  factors without fabricating padded pairs.
+- **T0 `f64` incremental QR and weight-aware SVD.** Host contrastive statistics use
+  plain IEEE-754 `f64` `+ - * /` and `reference::ops::sqrt_f64` (zero platform libm,
+  zero FMA). Each target streams one prompt vector at a time into a bounded
+  `IncrementalContrastSketch` (two-pass Modified Gram-Schmidt + in-place symmetric
+  cyclic Jacobi basis compression), extracts all positive-contrast covariance modes
+  `D_+ = Q_pos diag(λ) Q_pos^T` above the trace-energy floor
+  `1e-12 * max(tr_h, tr_b)` (canceling identical harmful/benign distributions
+  identically to zero and discarding benign-enriched variance), multiplies all
+  retained positive modes through `C = W Q_pos diag(√λ)` under `MatmulImpl::Exact`,
+  and computes top-`r` right singular vectors `V_r` via thin QR on `C` and Hestenes
+  one-sided Jacobi SVD on `R` — truncating to `rank` strictly after applying `W`.
+  Each singular vector is normalized and sign-canonicalized (largest-magnitude
+  component positive, tie-breaking on smallest index); rank-deficient trailing columns
+  are zero-padded, and non-finite activations, weights, or factors fail closed with
+  `Error::Format`.
+- **Accumulator RAM bound and `wsp-lowrank-edit-v1` rounding.** Before `StreamRing::open`,
+  `preflight_discover_accum_budget` checks minimum `F32` loop-carry bytes across all
+  looped targets plus minimum simultaneous sketch/QR/SVD workspace against the hard
+  `25 MiB` cap (`MAX_DISCOVER_ACCUM_BYTES`), refusing infeasible `(rank, width)`
+  configurations with `Error::InvalidArgument`. During streaming, `AccumBudget`
+  retroactively compacts `CarrySketch::F64 -> F32` in deterministic key order and
+  accounts for all live workspace before fallible `try_reserve_exact` allocation.
+  Final factors `Q = V_r` (`[in, r]`) and `P = -W V_r` (`[out, r]`, with `-0.0`
+  normalized to `+0.0`) round once to `F32` and write atomically with required
+  metadata `rustymetal.format = "wsp-lowrank-edit-v1"`, `factor_layout = "dim_by_r"`,
+  `exec_mode = "exact"`, lowercase 64-hex `w0_sha256`, `rank`, and JSON `targets`
+  region map (`"loop" | "coda" | "mtp78"`), sorted numerically by `(layer, module)`.

@@ -58,6 +58,7 @@ pub(super) struct GlmLoopPreludeCfg {
     pub(super) loop_end: usize,
     pub(super) loop_cycles: usize,
     pub(super) loop_swa_window: usize,
+    pub(super) loop_gate_norm_cast_bf16: bool,
     pub(super) mtp_layers: usize,
     pub(super) hc_mult: usize,
 }
@@ -187,17 +188,19 @@ pub(super) fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLo
         .unwrap_or(if num_layers == 78 { 54 } else { 0 });
     let loop_cycles = get_u("loop_cycles").or_else(|| get_u("num_loop_cycles")).unwrap_or(2);
     let loop_swa_window = get_u("loop_swa_window").or_else(|| get_u("sliding_window")).unwrap_or(128);
+    let loop_gate_norm_cast_bf16 = match cfg.get("loop_gate_norm_cast_bf16").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error::Format("config.json has invalid loop_gate_norm_cast_bf16".into()))?,
+    };
     if hc_mult > 1 {
         return Err(Error::Unsupported(format!(
             "wsp prelude: streamed glm_loop prelude does not support hc_mult={hc_mult} > 1 in Slice 2"
         )));
     }
     let loop_cfg = crate::glm5::Glm5LoopConfig {
-        loop_start,
-        loop_end,
-        loop_cycles,
-        loop_swa_window,
-        loop_gate_norm_cast_bf16: true,
+        loop_start, loop_end, loop_cycles, loop_swa_window, loop_gate_norm_cast_bf16,
     };
     loop_cfg.validate(num_layers, hc_mult, None)?;
 
@@ -219,6 +222,7 @@ pub(super) fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLo
         norm_topk: cfg.get("norm_topk_prob").and_then(Json::as_bool).unwrap_or(true),
         idx_heads, idx_head_dim, idx_rope_dim, idx_topk, idx_k_norm_eps,
         share_groups, indexer_is_full, loop_start, loop_end, loop_cycles, loop_swa_window,
+        loop_gate_norm_cast_bf16,
         mtp_layers: get_u("num_nextn_predict_layers").unwrap_or(0),
         hc_mult,
     })
