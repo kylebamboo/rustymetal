@@ -85,7 +85,7 @@ fn pack_q8_0(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-fn b64_bytes(bytes: &[u8]) -> String {
+pub(super) fn b64_bytes(bytes: &[u8]) -> String {
     const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut i = 0;

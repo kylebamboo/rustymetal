@@ -42,6 +42,7 @@ mod image_decode;
 mod image_webp;
 mod mmproj_safety;
 mod multimodal_embed;
+mod multimodal_embed_wav_boundaries;
 mod pixtral_vision;
 mod qwen4_vision;
 mod s2_round1_fixes;
