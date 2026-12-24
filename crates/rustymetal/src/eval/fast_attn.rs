@@ -1,4 +1,4 @@
-//! Tier T1 `simdgroup_matrix` Flash Attention prefill (`D in {64, 128, 256, 512}`) and
+//! Tier T1 `simdgroup_matrix` Flash Attention prefill (`D in {64, 72, 128, 256, 512}`) and
 //! split-K decode P·V (`Tq <= 4`, or `Tq <= 16` when prefill grid `< 64` TGs) dispatch (`ExecMode::Fast`).
 
 use super::NodeEncoder;
@@ -382,7 +382,12 @@ pub(crate) fn encode_gpu(
         return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch, false);
     }
 
-    if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_flash_prefill(tq) || !matches!(d, 64 | 72 | 128 | 256 | 512) {
+    // Exact bidirectional attention returns positive zero for an empty key sequence.
+    if (is_bi_window && tk == 0)
+        || !ctx.caps.simdgroup_f16_f32
+        || !super::params::use_t1_flash_prefill(tq)
+        || !matches!(d, 64 | 72 | 128 | 256 | 512)
+    {
         record_fallback(true);
         if !is_bi_window && d <= crate::flash::MAX_D {
             let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;

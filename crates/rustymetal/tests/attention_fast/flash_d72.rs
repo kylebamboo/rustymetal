@@ -47,6 +47,7 @@ fn profiled_fast(q: &Array, k: &Array, v: &Array, mask: AttnMask, expected_label
         q.shape(),
         k.shape()
     );
+    assert!(labels[0].1 >= 1, "{expected_label}: {profile:?}");
     out
 }
 
@@ -141,6 +142,83 @@ fn d72_short_queries_use_bit_exact_t2_fallback() {
                 fast.to_bits().unwrap(),
                 exact.to_bits().unwrap(),
                 "Tq={tq} mask={mask:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn d72_empty_bidirectional_keys_use_t2_and_return_positive_zero() {
+    let _guard = crate::TELEMETRY_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let q = input(1, 16, Dtype::F32, 0, 10);
+    let kv = Array::from_slice(&[], &[1, 1, 0, D], Device::Gpu).unwrap();
+    let mask = AttnMask::BidirectionalWindow { half_window: 0 };
+    let fast = profiled_fast(&q, &kv, &kv, mask, "t1_flash_attn_t2_fallback");
+    let exact = Array::try_attention(&q, &kv, &kv, SCALE, mask).unwrap();
+    let bits = fast.to_bits().unwrap();
+    assert_eq!(bits, vec![0x0000_0000; 16 * D]);
+    assert_eq!(bits, exact.to_bits().unwrap());
+}
+
+#[test]
+fn d72_flash_prefill_variants_have_no_register_spill_and_use_7680_bytes() {
+    let ctx = rustymetal::context().unwrap();
+    let lib = ctx
+        .compile_domain_for("t1_attn_flash_prefill_d72_f32")
+        .unwrap();
+    for tag in ["f32", "f16", "bf16", "f32_kvf16", "f32_kvbf16"] {
+        let name = format!("t1_attn_flash_prefill_d72_{tag}");
+        let function = lib.function(&name).unwrap();
+        let flags = ctx.device.compute_pipeline_spill_flags(&function).unwrap();
+        assert!(!flags.register_spill, "{name}: {flags:?}");
+        let pipeline = ctx.pipeline(&name).unwrap();
+        assert_eq!(pipeline.static_threadgroup_memory_length(), 7680, "{name}");
+    }
+}
+
+#[test]
+fn d72_rectangular_window_with_padded_kv_is_deterministic_and_masks_empty_rows() {
+    let _guard = crate::TELEMETRY_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (h, hkv, tq, tk) = (4, 2, 37, 19);
+    let stride = tk * D + 2;
+    let padded_kv = |seed| {
+        let mut rng = Rng::new(seed);
+        let data: Vec<_> = (0..hkv * stride).map(|_| rng.uniform(-1.5, 1.5)).collect();
+        let view = Array::from_slice(&data, &[hkv, stride], Device::Gpu)
+            .unwrap()
+            .try_slice(1, 0, tk * D)
+            .unwrap()
+            .try_reshape(&[1, hkv, tk, D])
+            .unwrap();
+        assert_eq!(view.strides()[1], stride as isize);
+        view
+    };
+    let q = input(h, tq, Dtype::F32, 0, 11);
+    let (k, v) = (padded_kv(12), padded_kv(13));
+    let mask = AttnMask::BidirectionalWindow { half_window: 0 };
+    let fast = profiled_fast(&q, &k, &v, mask, "t1_flash_attn");
+    let repeat = Array::try_fast_flash_attention(&q, &k, &v, SCALE, mask).unwrap();
+    assert_eq!(fast.to_bits().unwrap(), repeat.to_bits().unwrap());
+    let exact = Array::try_attention(&q, &k, &v, SCALE, mask).unwrap();
+    let fast = fast.to_vec().unwrap();
+    let exact = exact.to_vec().unwrap();
+    for head in 0..h {
+        let start = head * tq * D;
+        let end = start + tk * D;
+        reference::check::assert_max_diff_le(
+            &fast[start..end],
+            &exact[start..end],
+            3e-3,
+            "visible rows",
+        );
+        for i in end..start + tq * D {
+            assert!(
+                fast[i].is_nan() && exact[i].is_nan(),
+                "fully masked output at {i}"
             );
         }
     }
