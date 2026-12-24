@@ -25,10 +25,6 @@ pub(super) enum PullbackArch {
     /// Explicitly verified pre-norm linear-residual architectures (`llama`, `qwen2*`, `qwen3*`,
     /// `mistral*`, `glm4*`, `glm5`, `deepseek_v2/v3`).
     VerifiedLinearResidual,
-    /// Looped / shared-weight architecture (`glm_loop`, `glm_loop_text`, `loop_cycles > 1`, or
-    /// `loop_region_gate_*` tensors): refuses residual-derived `ProjectColumns` pullback fail-closed
-    /// while keeping precomputed `AddLowRank` factor interchange intact.
-    LoopedUnsupported,
     /// Unverified or unknown architecture: fails closed if ANY post-norm/scale/conv pullback
     /// tensor (including attention post-norm) is present on the target layer.
     Unknown,
@@ -55,23 +51,31 @@ pub(super) fn is_looped_hf_checkpoint(
     if weight_map.keys().any(|k| k.contains("loop_region_gate")) {
         return true;
     }
-    j.is_some_and(|j| {
-        let root = j.get("text_config").unwrap_or(j);
-        root.get("loop_cycles")
-            .or_else(|| j.get("loop_cycles"))
-            .and_then(Json::as_u64)
-            .is_some_and(|v| v > 1)
-    })
+    let obj_has_marker = |obj: &Json| -> bool {
+        obj.get("model_type")
+            .and_then(Json::as_str)
+            .is_some_and(|mt| matches!(mt, "glm_loop" | "glm_loop_text"))
+            || obj
+                .get("loop_cycles")
+                .and_then(Json::as_u64)
+                .is_some_and(|v| v > 1)
+    };
+    j.is_some_and(|j| obj_has_marker(j) || j.get("text_config").is_some_and(obj_has_marker))
 }
 
 pub(super) fn is_looped_gguf_checkpoint(gguf: &Gguf, arch_str: &str) -> bool {
-    if gguf.tensors().iter().any(|t| t.name.contains("loop_region_gate")) {
+    if matches!(arch_str, "glm_loop" | "glm_loop_text")
+        || gguf.tensors().iter().any(|t| t.name.contains("loop_region_gate"))
+    {
         return true;
     }
     gguf.get(&format!("{arch_str}.loop_cycles"))
-        .or_else(|| gguf.get("glm_loop.loop_cycles"))
         .and_then(Value::as_u64)
         .is_some_and(|v| v > 1)
+        || gguf
+            .get("glm_loop.loop_cycles")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > 1)
 }
 
 /// Mirror `WeightEditSession::apply` gauge-cancellation preflight (`wsp/session.rs:285-358`) for
@@ -514,7 +518,7 @@ pub(super) fn effective_dir_f64_header_only(
         format!("{}layers.{layer}", headers.decoder_prefix())
     };
 
-    if pb_arch == PullbackArch::LoopedUnsupported {
+    if headers.has_loop_marker() {
         return Err(Error::Unsupported(format!(
             "wsp export: ProjectColumns pullback is unsupported on looped checkpoint (layer {layer}, arch {arch:?}); export precomputed AddLowRank factors instead"
         )));

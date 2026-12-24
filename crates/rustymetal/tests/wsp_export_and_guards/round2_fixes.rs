@@ -759,4 +759,35 @@ fn export_glm_loop_refuses_project_columns_and_allows_precomputed_add_low_rank()
     let parsed = parse_edit_bundle_safetensors(&out_bundle).unwrap();
     assert_eq!(parsed.entries.len(), 1);
     assert_eq!(parsed.entries[0].rank, 1);
+
+    // Orthogonal architecture + loop-marker checks (neither masks the other):
+    // 1. Gemma 4 + root `loop_cycles = 2` (with nested `text_config`) STILL refuses full-column
+    //    positive `ScaleColumns` via Gemma 4 gauge check AND refuses `ProjectColumns` via loop guard.
+    let g4_loop = tmp.0.join("g4_loop_cycles");
+    g4st::write_checkpoint(&g4_loop);
+    let raw_g4_cfg = std::fs::read_to_string(g4_loop.join("config.json")).unwrap();
+    std::fs::write(g4_loop.join("config.json"), raw_g4_cfg.replacen('{', r#"{"loop_cycles":2,"#, 1)).unwrap();
+    let cols_o: Vec<String> = (0..(g4st::H * g4st::HD_SWA)).map(|c| c.to_string()).collect();
+    let g4_scale = tmp.0.join("g4_loop_scale.json");
+    std::fs::write(&g4_scale, format!(r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":0,"target_kind":"attn_out","cols":[{}],"scale_bits":{}}}]}}"#, cols_o.join(","), 0.5_f32.to_bits())).unwrap();
+    let err = export_edits_to_adapter(&g4_loop, &g4_scale, &tmp.0.join("g4_ls.st"), &opts).unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref s) if s == "uniform scaling across all columns on post-normed Gemma 4 matrix cancels in RMSNorm"), "Gemma 4 + loop_cycles=2 must keep gauge check, got {err:?}");
+    let dir_g4: Vec<String> = (0..g4st::D).map(|_| 0.25_f32.to_bits().to_string()).collect();
+    let g4_proj = tmp.0.join("g4_loop_proj.json");
+    std::fs::write(&g4_proj, format!(r#"{{"schema_version":2,"ops":[{{"op_kind":"project_columns","layer":0,"target_kind":"attn_out","cols":[0],"dir_f32_bits":[{}],"alpha_bits":{},"norm_preserving":false}}]}}"#, dir_g4.join(","), 1.0_f32.to_bits())).unwrap();
+    let err = export_edits_to_adapter(&g4_loop, &g4_proj, &tmp.0.join("g4_lp.st"), &opts).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(ref s) if s.contains("looped checkpoint")), "Gemma 4 + loop_cycles=2 must refuse ProjectColumns, got {err:?}");
+
+    // 2. Inkling 2 (`model.llm.` prefix + `attn_sconv.weight`) + `loop_cycles = 2` refuses
+    //    `ProjectColumns` via loop guard AND still refuses block-boundary full-column `ScaleColumns`.
+    let ink_loop = tmp.0.join("ink2_loop_cycles");
+    std::fs::create_dir_all(&ink_loop).unwrap();
+    std::fs::write(ink_loop.join("config.json"), r#"{"model_type":"inkling2","num_hidden_layers":1,"hidden_size":4,"num_attention_heads":1,"head_dim":4,"n_layers_per_attn_res_block":4,"loop_cycles":2}"#).unwrap();
+    std::fs::write(ink_loop.join("model.safetensors"), encode_raw_safetensors(&[("model.llm.layers.0.attn.wo_ud.weight", "F32", &[4, 4], &w_bytes), ("model.llm.layers.0.attn_sconv.weight", "F32", &[4, 1, 2], &f32_bytes(&[0.5; 8]))], &[]).unwrap()).unwrap();
+    let err = export_edits_to_adapter(&ink_loop, &proj_edits, &tmp.0.join("ink_lp.st"), &opts).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(ref s) if s.contains("looped checkpoint")), "Inkling 2 + loop_cycles=2 must refuse ProjectColumns, got {err:?}");
+    let ink_scale = tmp.0.join("ink_loop_scale.json");
+    std::fs::write(&ink_scale, format!(r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":0,"target_kind":"attn_out","cols":[0,1,2,3],"scale_bits":{}}}]}}"#, 0.5_f32.to_bits())).unwrap();
+    let err = export_edits_to_adapter(&ink_loop, &ink_scale, &tmp.0.join("ink_ls.st"), &opts).unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref s) if s == "uniform scaling across all columns on Inkling 2 block-boundary o_proj cancels in norm_depth_block"), "Inkling 2 + loop_cycles=2 must keep gauge check, got {err:?}");
 }
