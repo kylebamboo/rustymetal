@@ -1,0 +1,451 @@
+use crate::cli::bench_share::{self, EngineInfo, HardwareInfo, LbSubmission, MetricsInfo, ModelInfo};
+use crate::cli::tune::{
+    LeverEvaluator, ModelKnobBounds, TuneConfig, closed_lever_candidates,
+    profile_io::{
+        LedgerEntry, ServeKnobs, TuneProfileEntry, append_ledger_entry, validate_output_paths,
+        write_tune_profile_atomic,
+    },
+    runner::LiveModelEvaluator,
+};
+use crate::gguf_writer::{self, Md, T};
+use crate::{TmpPath, run_code, write_tiny_model};
+use rustymetal::T1Thresholds;
+use rustymetal::gguf::GgmlType;
+use rustymetal::json;
+use rustymetal::preflight::autotune::{ServeProfile, current_tune_profile_key};
+use std::fs;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn isolated_cli(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustymetal"));
+    cmd.env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env_remove("RUSTYMETAL_API_KEY");
+    cmd
+}
+
+// A regression opening the readerless FIFO must fail this case within a bounded time.
+fn run_with_deadline(cmd: &mut Command) -> Output {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("command timed out: {cmd:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn tune_cli_refuses_unsafe_outputs_before_loading_weights() {
+    let root = TmpPath::dir("rmx_cli_boundaries", "tune");
+    let model = root.join("header-only.gguf");
+    let metadata = [
+        ("general.architecture", Md::Str("llama".into())),
+        ("llama.block_count", Md::U32(1)),
+        ("llama.embedding_length", Md::U32(64)),
+        ("llama.attention.head_count", Md::U32(2)),
+        ("llama.attention.head_count_kv", Md::U32(1)),
+    ];
+    let tensor = T {
+        name: "token_embd.weight".into(),
+        ty: GgmlType::F32,
+        dims: vec![1],
+        data: 1.0_f32.to_le_bytes().to_vec(),
+    };
+    fs::write(&model, gguf_writer::build(&metadata, &[tensor], 32)).unwrap();
+    let parent = root.join("uncreated").join("nested");
+    let out = parent.join("tune_profile.json");
+    let ledger = parent.join("ledger.jsonl");
+    validate_output_paths(&out, &ledger).unwrap();
+    assert!(
+        !parent.parent().unwrap().exists(),
+        "preflight created output directories"
+    );
+
+    let sentinel = root.join("sentinel.json");
+    fs::write(&sentinel, b"sentinel").unwrap();
+    let link = root.join("profile-link");
+    symlink(&sentinel, &link).unwrap();
+    let link_dir = root.join("directory-link");
+    let directory = root.join("real-directory");
+    fs::create_dir(&directory).unwrap();
+    symlink(&directory, &link_dir).unwrap();
+    let nested = link_dir.join("new").join("tune_profile.json");
+    let fifo = root.join("output.fifo");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let invalid_paths = [
+        (&link, &ledger, "refusing symlink or non-regular target path"),
+        (&out, &directory, "refusing symlink or non-regular target path"),
+        (&fifo, &ledger, "refusing symlink or non-regular target path"),
+        (&out, &fifo, "refusing symlink or non-regular target path"),
+        (&nested, &ledger, "unsafe non-directory or symlink parent"),
+    ];
+    for (out, ledger, diagnostic) in invalid_paths {
+        let result = run_with_deadline(
+            isolated_cli(&root)
+                .args(["tune", "--model"])
+                .arg(&model)
+                .arg("--out")
+                .arg(out)
+                .arg("--ledger")
+                .arg(ledger),
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(result.stdout.is_empty());
+    }
+    assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+    assert_eq!(fs::read_link(&link).unwrap(), sentinel);
+    assert!(fs::metadata(&fifo).unwrap().file_type().is_fifo());
+    assert!(fs::read_dir(&directory).unwrap().next().is_none());
+    assert!(!parent.parent().unwrap().exists());
+
+    let result = isolated_cli(&root)
+        .args(["tune", "--dry-run", "--model"])
+        .arg(&model)
+        .arg("--out")
+        .arg(&out)
+        .arg("--ledger")
+        .arg(&ledger)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("tune (dry-run): arch=llama"));
+    assert!(!parent.parent().unwrap().exists());
+}
+
+#[test]
+fn tune_profile_and_ledger_reject_dangling_links_and_preserve_valid_entries() {
+    let root = TmpPath::dir("rmx_cli_boundaries", "profile-io");
+    let entry = TuneProfileEntry {
+        key: current_tune_profile_key("llama"),
+        t1_thresholds: T1Thresholds::DEFAULT,
+        serve_knobs: ServeKnobs::default(),
+        updated_unix_secs: 1,
+    };
+    let record = LedgerEntry {
+        ts_unix_secs: 1,
+        key: entry.key.clone(),
+        lever: "slots".into(),
+        candidate: "2".into(),
+        accepted: false,
+        gate: Some("fixture".into()),
+        detail: "measured rejection".into(),
+        message: None,
+        primary_ci_lo_a1: None,
+        primary_ci_lo_a2: None,
+        secondary_ratio_a1: None,
+        secondary_ratio_a2: None,
+        thermal_state: None,
+        power_source: None,
+        invalidations: 0,
+        command: "rustymetal tune".into(),
+    };
+    let missing = root.join("absent");
+    let link = root.join("dangling-link");
+    symlink(&missing, &link).unwrap();
+    let expected = format!("tune: refusing symlink or non-regular target path {}", link.display());
+    assert_eq!(write_tune_profile_atomic(&link, &entry).unwrap_err(), expected);
+    assert_eq!(append_ledger_entry(&link, &record).unwrap_err(), expected);
+    assert!(!missing.exists());
+    assert_eq!(fs::read_link(&link).unwrap(), missing);
+
+    let out = root.join("private").join("tune_profile.json");
+    let ledger = out.with_file_name("ledger.jsonl");
+    write_tune_profile_atomic(&out, &entry).unwrap();
+    append_ledger_entry(&ledger, &record).unwrap();
+    let before = fs::read(&out).unwrap();
+    let mut bad = entry.clone();
+    bad.t1_thresholds.t1_gemm_min_m = u32::MAX;
+    assert!(
+        write_tune_profile_atomic(&out, &bad)
+            .unwrap_err()
+            .contains("outside tested bounds")
+    );
+    assert_eq!(fs::read(&out).unwrap(), before);
+    let mut other = entry.clone();
+    other.key.model_arch = "qwen3".into();
+    write_tune_profile_atomic(&out, &other).unwrap();
+    let mut revised = entry;
+    revised.serve_knobs.slots = 1;
+    write_tune_profile_atomic(&out, &revised).unwrap();
+    let doc = json::parse_bytes(&fs::read(&out).unwrap()).unwrap();
+    let entries = doc.get("entries").unwrap().as_array().unwrap();
+    assert_eq!(entries, &[other.to_json(), revised.to_json()]);
+    assert_eq!(
+        fs::read_to_string(&ledger).unwrap(),
+        format!("{}\n", record.to_json_line())
+    );
+    for path in [&out, &ledger] {
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(fs::read_dir(out.parent().unwrap()).unwrap().count(), 2);
+}
+
+#[test]
+fn tune_live_admission_refuses_unwired_levers_and_search_respects_slot_cap() {
+    let root = TmpPath::dir("rmx_cli_boundaries", "evaluator");
+    write_tiny_model(&root);
+    let evaluator = LiveModelEvaluator::load(&root, 512, 8, ServeProfile::Auto, Default::default()).unwrap();
+    assert!(
+        !evaluator.requires_single_slot(),
+        "the dense fixture is the multi-slot control"
+    );
+
+    let initial = TuneConfig {
+        serve: ServeKnobs {
+            slots: 1,
+            spec_k: 1,
+            ..ServeKnobs::default()
+        },
+        ..TuneConfig::default()
+    };
+    for (cap, expected_slots) in [(1, &[][..]), (2, &[2][..]), (3, &[2][..]), (4, &[2, 4][..])] {
+        let bounds = ModelKnobBounds {
+            has_mtp: true,
+            has_rmvf_table: true,
+            max_slots: cap,
+            ..Default::default()
+        };
+        let candidates = closed_lever_candidates(&initial, bounds);
+        let mut slots = Vec::new();
+        let mut unwired = Vec::new();
+        for candidate in candidates {
+            match candidate.lever {
+                "slots" => {
+                    evaluator.check_lever_wired("slots").unwrap();
+                    assert_eq!(candidate.config.serve.spec_k, 1);
+                    slots.push(candidate.config.serve.slots);
+                }
+                lever @ ("spec_k" | "pruned_draft_head") => {
+                    assert_eq!(
+                        evaluator.check_lever_wired(lever).unwrap_err(),
+                        format!("live tune evaluator does not execute speculative/MTP {lever} arms"),
+                    );
+                    unwired.push(lever);
+                }
+                _ => assert_ne!(candidate.config.serve.kv_quant, "tq4"),
+            }
+        }
+        assert_eq!(slots, expected_slots, "slot cap {cap}");
+        assert_eq!(unwired.iter().filter(|&&lever| lever == "spec_k").count(), 4);
+        assert_eq!(unwired.iter().filter(|&&lever| lever == "pruned_draft_head").count(), 3);
+    }
+}
+
+#[test]
+fn generate_and_tune_reject_flag_traps_before_model_lookup() {
+    let missing = crate::MISSING;
+    for (args, diagnostic) in [
+        (vec!["generate", "-m", missing, "hello", "-bad"], "unknown flag -bad"),
+        (
+            vec!["generate", "-m", missing, "--model", missing, "hello"],
+            "duplicate model: -m/--model specified more than once",
+        ),
+        (
+            vec!["generate", "-m", missing, "hello", "18446744073709551616"],
+            "duplicate model or invalid max-tokens",
+        ),
+        (vec!["generate", "--cpu=1", missing, "hello"], "unknown flag --cpu"),
+        (
+            vec!["tune", "--dry-run", "--no-tune-profile", "--t2", "-m", missing],
+            "tune: cannot tune under --exact, --t2, or --cpu",
+        ),
+        (
+            vec!["tune", "--dry-run", "--ctx=511", "-m", missing],
+            "tune: --ctx must be >= 512",
+        ),
+        (vec!["tune", "--dry-run", "--spec-k=1", "-m", missing], "usage: tune"),
+    ] {
+        let (code, stdout, stderr) = run_code(&args);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+    }
+}
+
+#[test]
+fn daemon_aliases_refuse_managed_passthrough_and_preserve_dry_run_state() {
+    let root = TmpPath::dir("rmx_cli_boundaries", "daemon");
+    let state = root.join("state/rustymetal");
+    fs::create_dir_all(&state).unwrap();
+    let marker = state.join("serve.log");
+    fs::write(&marker, b"fixture log").unwrap();
+    let model = root.join("unresolved.gguf");
+    let models = root.join("models");
+    fs::create_dir(&models).unwrap();
+    let run = |subcommand: &[&str], extra: &[&str]| {
+        isolated_cli(&root)
+            .args(subcommand)
+            .args(["--dry-run", "--json", "--port=65535", "--slots=1", "--models-dir"])
+            .arg(&models)
+            .arg(&model)
+            .arg("--")
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    for (subcommand, extra, expected) in [
+        (
+            &["up"][..],
+            &["--attn=flash", "-p=65534"][..],
+            "pass '-p=65534' before '--'",
+        ),
+        (
+            &["daemon", "restart"][..],
+            &["-np=auto"][..],
+            "pass '-np=auto' before '--'",
+        ),
+        (
+            &["daemon", "up"][..],
+            &["--api-key=fixture"][..],
+            "do not pass --api-key after '--'",
+        ),
+        (
+            &["daemon", "start"][..],
+            &["--models-config", "fixture.json"][..],
+            "--models-config is not supported in single-model daemon mode",
+        ),
+    ] {
+        let result = run(subcommand, extra);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(result.stdout.is_empty());
+    }
+    let result = run(&["up"], &["--attn=flash", "--kv-quant=q8"]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let plan = json::parse_bytes(&result.stdout).unwrap();
+    assert_eq!(plan.get("port").unwrap().as_u64(), Some(65535));
+    let args = plan.get("args").unwrap().as_array().unwrap();
+    assert_eq!(args[args.len() - 3].as_str(), Some("--attn=flash"));
+    assert_eq!(args[args.len() - 2].as_str(), Some("--kv-quant=q8"));
+    assert_eq!(args.last().unwrap().as_str(), model.to_str());
+    assert_eq!(fs::read(&marker).unwrap(), b"fixture log");
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+}
+
+#[test]
+fn share_rejects_leading_dash_model_names_and_unsafe_urls_offline() {
+    let mut submission = LbSubmission {
+        schema_version: bench_share::SCHEMA_VERSION.into(),
+        client_ts: 1,
+        provenance_tier: bench_share::PROVENANCE_COMMUNITY_CLI.into(),
+        hardware: HardwareInfo {
+            chip: "Apple M3".into(),
+            model_id: "Mac15,14".into(),
+            ram_gb: 96,
+            macos_version: "15.4".into(),
+            gpu_cores: 60,
+        },
+        engine: EngineInfo {
+            rustymetal_version: "0.4.0".into(),
+            git_sha: "0".repeat(40),
+            exec_mode: "exact".into(),
+            kv_quant: "f16".into(),
+            spec_mode: "none".into(),
+        },
+        model: ModelInfo {
+            model_name: "qwen3-4b".into(),
+            model_family: "qwen3".into(),
+            quant: "BF16".into(),
+            format: "safetensors".into(),
+            file_bytes: 4,
+            active_bytes: 4,
+        },
+        metrics: MetricsInfo {
+            decode_tps: 1.0,
+            decode_long_tps: None,
+            prefill_tps: 1.0,
+            ctx_len: 64,
+            hot_ttft_ms: None,
+            peak_rss_mb: 1.0,
+            swap_mb: 0.0,
+            llama_cpp_ratio: None,
+        },
+        eval_suite_version: "eval-v1".into(),
+        eval_gates: vec![],
+    };
+    bench_share::check_submission_pii(&submission).unwrap();
+    for name in ["-", "-qwen3", "--qwen3"] {
+        submission.model.model_name = name.into();
+        assert_eq!(
+            bench_share::check_submission_pii(&submission).unwrap_err(),
+            "bench: refused to share: field \"model.model_name\" must not start with '-'",
+        );
+    }
+
+    for url in [
+        "--max-time",
+        "http://rustymetal.org/",
+        "https://rustymetal.org:0443/",
+        "https://rustymetal.org:444/",
+        "https://rustymetal.org.example.invalid/",
+        "https://example.invalid@rustymetal.org/",
+        "https://127.0.0.1/",
+        "https://[::1]/",
+        "https://rustymetal.org/a b",
+    ] {
+        let err = bench_share::build_share_curl_args(url).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{url:?}");
+        assert!(err.message().starts_with("bench: REFUSED: host"), "{url:?}: {err:?}");
+    }
+    let url = "https://RUSTYMETAL.ORG:443/api/v1/leaderboard?mode=fixture";
+    let args = bench_share::build_share_curl_args(url).unwrap();
+    assert_eq!(args.first().map(String::as_str), Some("-q"));
+    assert_eq!(&args[args.len() - 2..], ["--", url]);
+    for pair in [
+        ["--max-time", "30"],
+        ["--max-filesize", "65536"],
+        ["--max-redirs", "0"],
+        ["--data-binary", "@-"],
+        ["-w", "\n%{http_code}"],
+    ] {
+        assert!(args.windows(2).any(|window| window == pair), "{pair:?}: {args:?}");
+    }
+    assert!(
+        !args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--fail" | "--location" | "--insecure"))
+    );
+}
+
+#[test]
+fn share_diagnostics_distinguish_http_boundaries_from_transport_failures() {
+    for (status, diagnostic) in [
+        (403, "leaderboard request was blocked"),
+        (413, "payload too large"),
+        (429, "leaderboard rate limit reached"),
+        (499, "leaderboard rejected submission"),
+        (500, "leaderboard server is temporarily unavailable"),
+        (599, "leaderboard server is temporarily unavailable"),
+        (600, "leaderboard rejected submission"),
+    ] {
+        let message = bench_share::format_share_http_error(status, " \n sample body\r\n");
+        assert!(message.contains(diagnostic), "{message}");
+        assert!(message.contains(&format!("HTTP {status}")));
+        assert!(message.ends_with("sample body"));
+    }
+    for (code, detail) in [
+        (Some(5), "proxy/firewall"),
+        (Some(56), "proxy/firewall"),
+        (Some(77), "TLS verification"),
+        (Some(63), "curl exit 63"),
+        (None, "terminated by signal"),
+    ] {
+        let message = bench_share::classify_curl_share_error(code, " \t\n");
+        assert!(
+            message.contains(detail) && message.contains("no diagnostic output from curl"),
+            "{message}"
+        );
+    }
+}

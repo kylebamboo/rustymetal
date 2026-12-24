@@ -7,9 +7,24 @@ pub(crate) use gguf_writer::tmp_path;
 #[path = "../../examples/eval_ppl/main.rs"]
 pub(crate) mod eval_ppl_bin;
 
+// Exercise the binary's private tune and share APIs, using the same source modules as the CLI.
+#[path = "../../src/bin/cli"]
+#[allow(dead_code)]
+mod cli {
+    pub mod bench_share;
+    pub mod catalog;
+    pub mod config;
+    pub mod curl;
+    pub mod doctor;
+    pub mod eval_gates;
+    pub mod models;
+    pub mod tune;
+}
+
 mod bench_matrix_auto;
 mod checkpoint_cli;
 mod cli_matrix;
+mod cli_tune_daemon_share_boundaries;
 mod consumer_s1;
 mod consumer_s3;
 mod eval_metrics;
