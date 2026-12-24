@@ -187,11 +187,12 @@ fn validate_layer_planes(
 
 /// Read and strictly validate all layer K/V stores in `v2` tagged-plane format in a single pass.
 ///
-/// Validates normally against `cache.tq4_boundary` first. If and only if that fails AND every
-/// layer strictly validates against `legacy_tq4` (including requiring populated `(Some, Some)`
-/// planes on every expected attention slot when `len > 0`, still rejecting corrupt/incomplete
-/// files), drops hydrated legacy layer buffers and returns `Ok((Vec::new(), true))` so the caller
-/// can rebuild a fresh cache with the corrected boundary from the saved tokens.
+/// Validates normally against `cache.tq4_boundary` first. When `len > 0` and legacy recognition is
+/// enabled, any missing `(None, None)` layer on a masked attention slot is rejected immediately
+/// before accepting either layout (preserving empty non-attention slots). If and only if
+/// current-boundary validation fails AND every layer strictly validates against `legacy_tq4`, drops
+/// hydrated legacy layer buffers and returns `Ok((Vec::new(), true))` so the caller can rebuild a
+/// fresh cache with the corrected boundary from the saved tokens.
 pub(crate) fn read_layers_v2<R: Read>(
     cache: &KvCache,
     r: &mut StateReader<R>,
@@ -218,10 +219,8 @@ pub(crate) fn read_layers_v2<R: Read>(
                     && let Some((_, attn_mask)) = legacy
                     && attn_mask.get(i).copied().unwrap_or(false)
                 {
-                    legacy_ok = false;
-                    if let Some(e) = cur_err {
-                        return Err(e);
-                    }
+                    let (hkv, d) = expected_dims.unwrap_or((0, 0));
+                    return Err(plane_mismatch_err(i, hkv, len, d));
                 }
                 if cur_err.is_none() {
                     layers.push(None);
@@ -284,12 +283,15 @@ mod tests {
     use reference::rng::Rng;
 
     /// Checksummed nonempty legacy saves missing a required attention layer (`(None, None)`) must
-    /// be rejected instead of masked by legacy rebuild (for both Nanbeige and multi-attention
-    /// Nemotron-H `FAFAF`, while intact `FAFAF` with empty non-attention slots still migrates).
+    /// be rejected immediately instead of masked by legacy rebuild or accepted as current (including
+    /// when all distinguishing boundary slots are omitted: Nanbeige slots `2` and `5` together, or
+    /// the lone attention slot `1` on Nemotron-H `FAF`, while intact saves with empty non-attention
+    /// slots still migrate).
     #[test]
     fn legacy_tq4_restore_rejects_missing_attention_layer_and_allows_non_attention_nones() -> Result<()> {
         let pre = [2u32, 5, 7, 11];
-        // 1. Looped Nanbeige (6 logical attention layers): missing layer 1 (before changed 2) or 3 (after 2).
+        // 1. Looped Nanbeige (6 logical attention layers): missing layer 1, layer 3, or BOTH
+        //    distinguishing boundary slots 2 and 5 together.
         let mut nb = tiny_gqa_model(3, 64, Device::Cpu);
         nb.nanbeige = Some(crate::nanbeige::NanbeigeLoop::new(3, 2, false)?);
         nb.config.num_layers = 6;
@@ -299,13 +301,15 @@ mod tests {
             let mut old_c = nb.new_cache_with(cfg)?;
             old_c.set_tq4_boundary_for_test((0, 2));
             let _ = nb.forward(&pre, &mut old_c, true)?;
-            for drop_layer in [1usize, 3usize] {
-                let saved = old_c.layers[drop_layer].take();
+            for drop_layers in [&[1usize][..], &[3], &[2, 5]] {
+                let saved: Vec<_> = drop_layers.iter().map(|&idx| (idx, old_c.layers[idx].take())).collect();
                 let (buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &old_c, None)?;
-                old_c.layers[drop_layer] = saved;
+                for (idx, layer) in saved {
+                    old_c.layers[idx] = layer;
+                }
                 assert!(
                     matches!(decode_state(buf.as_slice(), &fp, &nb, cfg, None), Err(Error::Format(_))),
-                    "nanbeige {qmode:?}: missing required attention layer {drop_layer} must fail"
+                    "nanbeige {qmode:?}: missing required attention layer(s) {drop_layers:?} must fail"
                 );
             }
         }
@@ -363,13 +367,60 @@ mod tests {
         assert_eq!(restored.cache.tq4_boundary(), (1, 3));
         assert!(restored.cache.stores(1).is_some() && restored.cache.stores(3).is_some());
 
-        for drop_attn in [1usize, 3usize] {
-            let saved = old_c.layers[drop_attn].take();
+        for drop_attn in [&[1usize][..], &[3], &[1, 3]] {
+            let saved: Vec<_> = drop_attn.iter().map(|&idx| (idx, old_c.layers[idx].take())).collect();
             let (bad_buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &old_c, None)?;
-            old_c.layers[drop_attn] = saved;
+            for (idx, layer) in saved {
+                old_c.layers[idx] = layer;
+            }
             assert!(
                 matches!(decode_state(bad_buf.as_slice(), &fp, &nh, cfg, None), Err(Error::Format(_))),
-                "nemotron_h FAFAF: missing required attention slot {drop_attn} must fail"
+                "nemotron_h FAFAF: missing required attention slot(s) {drop_attn:?} must fail"
+            );
+        }
+
+        // 3. Nemotron-H `FAF` (lone attention slot at 1; non-attention Nones at 0 and 2):
+        //    omitting slot 1 removes the only distinguishing slot between `(0, 2)` and `(1, 1)`
+        //    and must still be rejected while intact `FAF` migrates cleanly.
+        let mut faf = tiny_gqa_model(0, 64, Device::Cpu);
+        faf.embed = crate::nn::Embedding(mk_lin(v, d)?, true);
+        faf.norm = norm.clone();
+        faf.f32_residual = true;
+        let faf_layers = vec![mk_mlp(&mut mk_lin)?, mk_attn(&mut mk_lin)?, mk_mlp(&mut mk_lin)?];
+        faf.config.num_layers = 3;
+        faf.nemotron_h = Some(Box::new(crate::nemotron_h::NemotronHExtra {
+            config: crate::nemotron_h::NemotronHConfig {
+                mamba: None, lfm2: None,
+                kinds: vec![
+                    crate::nemotron_h::NhKind::Mlp,
+                    crate::nemotron_h::NhKind::Attention,
+                    crate::nemotron_h::NhKind::Mlp,
+                ],
+                ff: vec![f, 0, f], num_experts: 0, num_experts_per_tok: 0, norm_topk_prob: false, routed_scale: 1.0,
+            },
+            layers: faf_layers,
+        }));
+        assert_eq!(faf.tq4_boundary(), Some((1, 1)));
+        assert_eq!(faf.legacy_tq4_boundary(), Some((0, 2)));
+        assert_eq!(faf.tq4_attention_slot_mask(), vec![false, true, false]);
+
+        for qmode in [KvQuant::Tq4, KvQuant::TqK8V4] {
+            let faf_cfg = KvCacheConfig { quant: Some(qmode), tq4_protect_boundaries: true, ..Default::default() };
+            let faf_fp = model_fingerprint(&faf, &faf_cfg, "nh-faf")?;
+            let mut faf_old = faf.new_cache_with(faf_cfg)?;
+            faf_old.set_tq4_boundary_for_test((0, 2));
+            let _ = faf.forward(&pre, &mut faf_old, true)?;
+            let (ok_buf, _) = encode_state(Vec::new(), "slot", &faf_fp, &pre, &faf_old, None)?;
+            let (restored, _) = decode_state(ok_buf.as_slice(), &faf_fp, &faf, faf_cfg, None)?;
+            assert_eq!(restored.cache.tq4_boundary(), (1, 1));
+            assert!(restored.cache.stores(1).is_some());
+
+            let saved = faf_old.layers[1].take();
+            let (bad_buf, _) = encode_state(Vec::new(), "slot", &faf_fp, &pre, &faf_old, None)?;
+            faf_old.layers[1] = saved;
+            assert!(
+                matches!(decode_state(bad_buf.as_slice(), &faf_fp, &faf, faf_cfg, None), Err(Error::Format(_))),
+                "nemotron_h FAF {qmode:?}: missing lone attention slot 1 must fail"
             );
         }
         Ok(())
