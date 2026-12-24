@@ -132,6 +132,8 @@ fn domain_group(name: &str) -> &'static str {
         "t1_attn"
     } else if name.starts_with("t1_moe_") {
         "t1_moe"
+    } else if name.starts_with("t1_gdp_") {
+        "t1_gdp"
     } else {
         "other"
     }
@@ -139,7 +141,7 @@ fn domain_group(name: &str) -> &'static str {
 
 /// Memo §4 decode-kernel host-name filter (T1 decode only; §5 families excluded).
 fn is_decode_kernel(name: &str) -> bool {
-    const PREFIXES: [&str; 23] = [
+    const PREFIXES: [&str; 24] = [
         "t1_dense_mv_",
         "t1_gguf_qmv_m1_",
         "t1_gguf_qmv_act_",
@@ -163,6 +165,7 @@ fn is_decode_kernel(name: &str) -> bool {
         "t1_lfm2_shortconv_prefill",
         "t1_mla_kv_prep_",
         "t1_qkv_rms_norm_rope_",
+        "t1_gdp_",
     ];
     if PREFIXES.iter().any(|p| name.starts_with(p)) {
         return true;
@@ -396,6 +399,15 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
             names.push(format!("t1_qkv_rms_norm_rope_{dtag}_{wtag}"));
         }
     }
+    // gdp_t1.metal: vectorized float4 (c1/c2 x e1/e2) + scalar e1..e8
+    for cps in [1u32, 2u32] {
+        for ne4 in [1u32, 2u32] {
+            names.push(format!("t1_gdp_f32_vec4_c{cps}_e{ne4}"));
+        }
+    }
+    for ne in 1u32..=8u32 {
+        names.push(format!("t1_gdp_f32_e{ne}"));
+    }
     names
 }
 
@@ -615,10 +627,11 @@ mod tests {
         assert_eq!(count("t1_moe_route_v3_topk_"), 3);
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
-        assert_eq!(names.len(), 814);
+        assert_eq!(count("t1_gdp_"), 12);
+        assert_eq!(names.len(), 826);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 812);
+        assert_eq!(no_bf16.len(), 824);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));

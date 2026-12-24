@@ -61,9 +61,12 @@ pub(super) fn try_encode_bucketed(
         return Ok(false);
     }
     match prim {
-        Prim::FastGatherGgufMatmul(fmt) if supports_t1_fused_gguf(fmt) => {
+        Prim::FastGatherGgufMatmul(fmt) | Prim::FastGatherGgufClampedRelu2 { fmt, .. }
+            if supports_t1_fused_gguf(fmt) =>
+        {
             let rows = (p.t as usize) * (p.kk as usize);
-            let sparse_qmv = rows <= (p.e as usize).saturating_mul(super::FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT)
+            let sparse_qmv = (rows <= (p.e as usize).saturating_mul(super::FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT)
+                || (matches!(prim, Prim::FastGatherGgufClampedRelu2 { .. }) && !ctx.caps.simdgroup_f16_f32))
                 && (p.k as usize).is_multiple_of(32);
             if sparse_qmv {
                 let kname = format!("t1_moe_gguf_bucket_qmv_{}_{}", fmt.name(), node.dtype().name());

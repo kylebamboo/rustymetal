@@ -333,8 +333,10 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::GatherGgufGeglu(_)
         | Prim::FastGatherGgufAct { .. }
         | Prim::FastGatherGgufSwiGluOai { .. }
-        | Prim::FastGatherGgufMatmulBias(_) => crate::moe::run_cpu(prim, node, inputs, ins)?,
+        | Prim::FastGatherGgufMatmulBias(_)
+        | Prim::FastGatherGgufClampedRelu2 { .. } => crate::moe::run_cpu(prim, node, inputs, ins)?,
         Prim::GatedDeltaRule | Prim::GatedDeltaRuleVjp => crate::linear::run_cpu(prim, inputs, ins)?,
+        Prim::GatedDeltaProduct | Prim::FastGatedDeltaProduct => crate::linear::run_gdp_cpu(inputs, ins)?,
         Prim::Mamba2Scan => crate::mamba2::run_cpu(inputs, ins)?,
         Prim::GdnPreT1 { hk, hv, dk, dv, kk } => {
             crate::linear::fused_t1::run_pre_cpu(hk, hv, dk, dv, kk, inputs, ins)?

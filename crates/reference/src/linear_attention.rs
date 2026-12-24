@@ -164,6 +164,105 @@ pub fn gated_delta_rule(d: &GdrDims, q: &[f32], k: &[f32], v: &[f32], alpha: &[f
     (st, y)
 }
 
+/// Shape of one `gated_delta_product` (GDP-R) call (`R = num_householder >= 1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GdpDims {
+    pub b: usize,
+    pub t: usize,
+    pub r: usize,
+    pub hk: usize,
+    pub hv: usize,
+    pub dk: usize,
+    pub dv: usize,
+}
+
+impl GdpDims {
+    /// State elements: B·Hv·Dv·Dk.
+    pub fn state_len(&self) -> usize {
+        self.b * self.hv * self.dv * self.dk
+    }
+    /// Output elements: B·T·Hv·Dv.
+    pub fn y_len(&self) -> usize {
+        self.b * self.t * self.hv * self.dv
+    }
+}
+
+/// Exact Tier-2 twin of `crates/kernels/src/msl/gdp.metal`: one column `(b, h, j)` over all `T`
+/// tokens with `R` Householder updates per token and optional `pad_mask` (`[B, T]`, non-zero
+/// leaves `s` bit-identical and emits `+0.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_column(
+    d: &GdpDims,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    alpha: &[f32],
+    beta: &[f32],
+    pad_mask: Option<&[u32]>,
+    b: usize,
+    h: usize,
+    j: usize,
+    s: &mut [f32],
+) -> Vec<f32> {
+    let kh = h / (d.hv / d.hk);
+    let mut y = Vec::with_capacity(d.t);
+    for t in 0..d.t {
+        let bt_idx = b * d.t + t;
+        if pad_mask.is_some_and(|pm| pm[bt_idx] != 0) {
+            y.push(0.0f32);
+            continue;
+        }
+        let a = alpha[bt_idx * d.hv + h];
+        for r in 0..d.r {
+            let btr = bt_idx * d.r + r;
+            let k_off = (btr * d.hk + kh) * d.dk;
+            let g = btr * d.hv + h;
+            let kr = &k[k_off..k_off + d.dk];
+            if r == 0 {
+                for x in s.iter_mut() {
+                    *x = mul(*x, a);
+                }
+            }
+            let kv = lane_sum(s, kr);
+            let delta = mul(sub(v[g * d.dv + j], kv), beta[g]);
+            for (x, &ki) in s.iter_mut().zip(kr) {
+                *x = fma(ki, delta, *x);
+            }
+        }
+        let q_off = (bt_idx * d.hk + kh) * d.dk;
+        y.push(lane_sum(s, &q[q_off..q_off + d.dk]));
+    }
+    y
+}
+
+/// Whole-tensor `gated_delta_product`: returns `(new_state [B, Hv, Dv, Dk], y [B, T, Hv, Dv])`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_product(
+    d: &GdpDims,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    alpha: &[f32],
+    beta: &[f32],
+    pad_mask: Option<&[u32]>,
+    state: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let mut st = state.to_vec();
+    let mut y = vec![0.0f32; d.y_len()];
+    for b in 0..d.b {
+        for h in 0..d.hv {
+            for j in 0..d.dv {
+                let row = ((b * d.hv + h) * d.dv + j) * d.dk;
+                let ys = gdp_column(d, q, k, v, alpha, beta, pad_mask, b, h, j, &mut st[row..row + d.dk]);
+                for (t, yv) in ys.into_iter().enumerate() {
+                    y[((b * d.t + t) * d.hv + h) * d.dv + j] = yv;
+                }
+            }
+        }
+    }
+    (st, y)
+}
+
 /// One column's results of the gated delta rule's VJP over a chunk of T tokens
 /// (docs/FP_CONTRACT_LINEAR_ATTENTION_GRAD.md): per token t the Dk-vectors `kc`, `qc`
 /// (`[t * Dk + i]`) and the scalars `dv`, `dbeta`, `dalpha` (this column's contributions), and

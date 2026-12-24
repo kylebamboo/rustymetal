@@ -7,6 +7,7 @@
 mod convert_and_surface;
 mod fp_invariants;
 mod safety_and_refusals;
+mod t1_kernels;
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
 

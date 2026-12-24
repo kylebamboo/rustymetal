@@ -55,6 +55,28 @@ static inline void t1_moe_fill_nan(
     }
 }
 
+// Tier T1 `ClampedReLU2(c)` epilogue (`P.aux == 2u`, `c = as_type<float>(uint(P.w_ns))`):
+// NaN-safe (`isnan -> canonical qNaN`), `+inf -> c^2`, `-inf/-0/<=0 -> +0.0`.
+// Uses the `x < 0.625f` minimax polynomial to avoid `fast::tanh` cancellation near zero (`<= 8 ULP`).
+static inline float t1_moe_clamped_relu2(float s, float c) {
+    if (isnan(s)) return as_type<float>(0x7fc00000u);
+    if (s <= 0.0f) return 0.0f;
+    const float x = s / c;
+    float th;
+    if (x < 0.625f) {
+        const float z = x * x;
+        float p = fma(z, -5.7049887e-3f, 2.063909e-2f);
+        p = fma(z, p, -5.3739716e-2f);
+        p = fma(z, p, 1.3331442e-1f);
+        p = fma(z, p, -3.333328e-1f);
+        th = fma(x * z, p, x);
+    } else {
+        th = fast::tanh(clamp(x, -15.0f, 15.0f));
+    }
+    const float t = c * th;
+    return t * t;
+}
+
 // Drain one `8 x STRIP_N` staged row-strip (`Cs_sg[sg_id]`) to `Y` using SRAM-cached `row_id[BM]`
 // and coalesced `vec<OutT, 4>` writes whenever `n_total % 4 == 0` (scalar fallback otherwise).
 template <typename OutT, uint STRIP_N>
@@ -66,7 +88,9 @@ static inline void t1_moe_store_tile(
     uint len,
     uint n_total,
     threadgroup const float* cs,
-    uint lane
+    uint lane,
+    bool is_crelu2 = false,
+    float clamp_c = 0.0f
 ) {
     constexpr uint STRIP_N4 = STRIP_N >> 2;
     static_assert(STRIP_N == 32u && STRIP_N4 == 8u, "t1_moe_store_tile: expected 32 cols");
@@ -77,7 +101,14 @@ static inline void t1_moe_store_tile(
             const uint r = tile_r + lr;
             const uint gn = tile_n + lc;
             if (r < len && gn < n_total) {
-                const float4 fv = *reinterpret_cast<threadgroup const float4*>(cs + lr * STRIP_N + lc);
+                float4 fv = *reinterpret_cast<threadgroup const float4*>(cs + lr * STRIP_N + lc);
+                if (is_crelu2) {
+                    fv = float4(
+                        t1_moe_clamped_relu2(fv.x, clamp_c),
+                        t1_moe_clamped_relu2(fv.y, clamp_c),
+                        t1_moe_clamped_relu2(fv.z, clamp_c),
+                        t1_moe_clamped_relu2(fv.w, clamp_c));
+                }
                 *reinterpret_cast<device vec<OutT, 4>*>(Y + ulong(row_id[r]) * n_total + gn) = vec<OutT, 4>(fv);
             }
         }
@@ -88,7 +119,9 @@ static inline void t1_moe_store_tile(
             const uint r = tile_r + lr;
             const uint gn = tile_n + lc;
             if (r < len && gn < n_total) {
-                Y[ulong(row_id[r]) * n_total + gn] = t1_from_f32<OutT>(cs[idx]);
+                float v = cs[idx];
+                if (is_crelu2) v = t1_moe_clamped_relu2(v, clamp_c);
+                Y[ulong(row_id[r]) * n_total + gn] = t1_from_f32<OutT>(v);
             }
         }
     }
@@ -194,10 +227,15 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
                     }
                 }
             }
+            const bool is_crelu2 = (P.aux == 2u);
+            const float clamp_c = is_crelu2 ? as_type<float>(uint(P.w_ns)) : 0.0f;
             _Pragma("unroll") for (uint r = 0; r < 3u; ++r) {
                 if (r < len) {
-                    const float tot = simd_sum(acc_s[r]);
-                    if (lane == 0u) Y[ulong(out_row[r]) * P.n + col_l] = t1_from_f32<T>(tot);
+                    float tot = simd_sum(acc_s[r]);
+                    if (lane == 0u) {
+                        if (is_crelu2) tot = t1_moe_clamped_relu2(tot, clamp_c);
+                        Y[ulong(out_row[r]) * P.n + col_l] = t1_from_f32<T>(tot);
+                    }
                 }
             }
         }
@@ -294,6 +332,8 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     if (tid < len) smem.epi.row_id[tid] = rows[tid];
     threadgroup_barrier(mem_flags::mem_threadgroup); // epi.row_id ready
 
+    const bool is_crelu2 = (P.aux == 2u);
+    const float clamp_c = is_crelu2 ? as_type<float>(uint(P.w_ns)) : 0.0f;
     const uint tile_n = n0 + sg_n;
     if (tile_n < P.n) {
         _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
@@ -304,7 +344,8 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
             t1_moe_store_tile<T, TN * 8u>(
-                Y, smem.epi.row_id, tile_r, tile_n, len, P.n, &smem.epi.Cs_sg[sg_id][0], lane);
+                Y, smem.epi.row_id, tile_r, tile_n, len, P.n, &smem.epi.Cs_sg[sg_id][0], lane,
+                is_crelu2, clamp_c);
             if (i + 1u < TM) {
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }

@@ -56,6 +56,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("mla_decode_mm_t1.metal", include_str!("msl/fast/mla_decode_mm_t1.metal")),
     ("mhc_t1.metal", include_str!("msl/fast/mhc_t1.metal")),
     ("kda_t1.metal", include_str!("msl/fast/kda_t1.metal")),
+    ("gdp_t1.metal", include_str!("msl/fast/gdp_t1.metal")),
 ];
 
 /// Op library sources (concatenated after the prelude into one MTLLibrary).
@@ -86,6 +87,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("gguf_fp4.metal", include_str!("msl/gguf_fp4.metal")),
     ("gguf_iq1.metal", include_str!("msl/gguf_iq1.metal")),
     ("linear_attention.metal", include_str!("msl/linear_attention.metal")),
+    ("gdp.metal", include_str!("msl/gdp.metal")),
     ("gdn_decode.metal", include_str!("msl/gdn_decode.metal")),
     ("linear_attention_grad.metal", include_str!("msl/linear_attention_grad.metal")),
     ("mamba2.metal", include_str!("msl/mamba2.metal")),
@@ -120,15 +122,22 @@ pub(crate) enum Domain {
     FastGlm5 = 16,
     Tq4Kv = 17,
     FastTq4 = 18,
+    FastGdp = 19,
 }
 
-pub(crate) const NUM_DOMAINS: usize = 19;
+pub(crate) const NUM_DOMAINS: usize = 20;
 
 impl Domain {
     pub(crate) const fn is_fast(self) -> bool {
         matches!(
             self,
-            Domain::FastDense | Domain::FastGguf | Domain::FastMoe | Domain::FastAttn | Domain::FastGlm5 | Domain::FastTq4
+            Domain::FastDense
+                | Domain::FastGguf
+                | Domain::FastMoe
+                | Domain::FastAttn
+                | Domain::FastGlm5
+                | Domain::FastTq4
+                | Domain::FastGdp
         )
     }
 
@@ -153,6 +162,7 @@ impl Domain {
             Domain::FastGlm5 => "t1_glm5",
             Domain::Tq4Kv => "tq4_kv",
             Domain::FastTq4 => "t1_tq4",
+            Domain::FastGdp => "t1_gdp",
         }
     }
 
@@ -175,6 +185,8 @@ impl Domain {
             return Domain::FastMoe;
         } else if name.starts_with("t1_mhc_") || name.starts_with("t1_kda_") {
             return Domain::FastGlm5;
+        } else if name.starts_with("t1_gdp_") {
+            return Domain::FastGdp;
         }
         let is_iq23 = ["_iq2_xxs", "_iq2_xs", "_iq2_s", "_iq3_xxs", "_iq3_s", "_mxfp4", "_iq1_s", "_iq1_m", "_tq1_0", "_tq2_0", "_nvfp4", "_q1_0", "_q2_0", "_ptq1_0"]
             .iter()
@@ -195,7 +207,7 @@ impl Domain {
             Domain::MlaAttn
         } else if name.starts_with("flash_") {
             Domain::FlashAttn
-        } else if name.starts_with("gdr_") || name.starts_with("mamba2_") || name.starts_with("gdn_") || name.starts_with("hc_") {
+        } else if name.starts_with("gdr_") || name.starts_with("gdp_") || name.starts_with("mamba2_") || name.starts_with("gdn_") || name.starts_with("hc_") {
             Domain::LinearAttn
         } else if name.starts_with("kv_tq4_") {
             Domain::Tq4Kv
@@ -254,7 +266,7 @@ impl Domain {
             ),
             Domain::LinearAttn => (
                 &["dtype.metal", "math.metal", "reduce.metal"],
-                &["linear_attention.metal", "gdn_decode.metal", "linear_attention_grad.metal", "mamba2.metal"],
+                &["linear_attention.metal", "gdp.metal", "gdn_decode.metal", "linear_attention_grad.metal", "mamba2.metal"],
             ),
             Domain::QuantAffine => (
                 &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "matvec.metal"],
@@ -323,6 +335,7 @@ impl Domain {
                 &["kv_tq4.metal"],
             ),
             Domain::FastTq4 => (&[], &["flash_decode_tq4_t1.metal"]),
+            Domain::FastGdp => (&[], &["gdp_t1.metal"]),
         }
     }
 

@@ -153,6 +153,20 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             }
             Ok(out)
         }
+        Prim::FastGatherGgufClampedRelu2 { fmt, clamp_bits } => {
+            use reference::elementwise::{BinaryOp, binary_f32};
+            use reference::ops::{div, mul};
+            let mut y = run_cpu(Prim::GatherGgufMatmul(fmt), node, inputs, ins)?;
+            let c = f32::from_bits(clamp_bits);
+            let inv_c = div(1.0, c);
+            for bits in &mut y {
+                let x = odt.load(*bits);
+                let t = mul(tanh_f32_cpu(mul(x, inv_c)), c);
+                let r = binary_f32(BinaryOp::Maximum, t, 0.0);
+                *bits = odt.store(mul(r, r));
+            }
+            Ok(y)
+        }
         Prim::FastGatherGgufMatmulBias(fmt) => {
             let i = [inputs[0].clone(), inputs[1].clone(), inputs[2].clone(), inputs[3].clone()];
             let s = [ins[0].clone(), ins[1].clone(), ins[2].clone(), ins[3].clone()];
@@ -305,13 +319,10 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
     }
 }
 
-/// Exact 0-ULP CPU twin of `rx_geglu_f32` (`docs/FP_CONTRACT_GEMMA4.md` §1).
-fn geglu_f32_cpu(g: f32, u: f32) -> f32 {
+/// Exact 0-ULP CPU twin of owned `tanh_f32` (`docs/FP_CONTRACT_INKLING2.md` §1).
+fn tanh_f32_cpu(arg: f32) -> f32 {
     use reference::fp::flush;
     use reference::ops::{add, div, mul, sub};
-    let x2 = mul(g, g);
-    let poly = add(1.0, mul(0.044_715, x2));
-    let arg = mul(mul(0.797_884_6, g), poly);
     let a = arg.abs();
     let z = mul(arg, arg);
     let mut p = add(mul(z, -5.704_988_7e-3), 2.063_909e-2);
@@ -322,6 +333,15 @@ fn geglu_f32_cpu(g: f32, u: f32) -> f32 {
     let e = reference::math::exp_f32(mul(a, -2.0));
     let mag = div(sub(1.0, e), add(1.0, e));
     let rat = if flush(arg) < 0.0 { -mag } else { mag };
-    let t = if flush(a) < 0.625 { t_poly } else { rat };
+    if flush(a) < 0.625 { t_poly } else { rat }
+}
+
+/// Exact 0-ULP CPU twin of `rx_geglu_f32` (`docs/FP_CONTRACT_GEMMA4.md` §1).
+fn geglu_f32_cpu(g: f32, u: f32) -> f32 {
+    use reference::ops::{add, mul};
+    let x2 = mul(g, g);
+    let poly = add(1.0, mul(0.044_715, x2));
+    let arg = mul(mul(0.797_884_6, g), poly);
+    let t = tanh_f32_cpu(arg);
     mul(mul(mul(0.5, g), add(1.0, t)), u)
 }

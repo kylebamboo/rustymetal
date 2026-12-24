@@ -134,12 +134,20 @@ pub(crate) enum Prim {
     /// Tier T1 coalesced K-parallel fused MoE `gather_gguf_matmul + expert bias`
     /// (`ExecMode::Fast`, gpt-oss decode); inputs `[x, idx, qs, meta, bias]`.
     FastGatherGgufMatmulBias(reference::gguf::GgufFormat),
+    /// Tier T1 fused 1-matrix GGUF MoE `ClampedReLU2(clamp)` (`ExecMode::Fast`, `P.aux == 2u`,
+    /// `c = as_type<float>(uint(P.w_ns))`); inputs `[x, idx, qs, meta]`.
+    FastGatherGgufClampedRelu2 { fmt: reference::gguf::GgufFormat, clamp_bits: u32 },
     /// Multi-token MoE slot combine: `out[t, d] = sum_{j=0..k-1} w[t, j] * y[t, j, d]`;
     /// inputs `[w [T, k], y [T, k, D]] -> [T, D]` (0-ULP identical to `matmul(w [T, 1, k], y)`).
     MoeCombine,
     /// Gated delta rule (`crate::linear`); inputs [q, k, v, alpha, beta, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     GatedDeltaRule,
+    /// Gated DeltaProduct (`GDP-R`, `crate::linear::gdp`, Tier-2 `0-ULP`);
+    /// inputs `[q, k, v, alpha, beta, state]` (+ optional `pad_mask U32 [B, T]`) -> f32 `[state | y]`.
+    GatedDeltaProduct,
+    /// Tier T1 fused Gated DeltaProduct (`ExecMode::Fast`, `msl/fast/gdp_t1.metal`, `Domain::FastGdp`).
+    FastGatedDeltaProduct,
     /// Mamba2 selective-state-space scan (`crate::mamba2`); inputs [x, dt, da, B, C, state] (f32,
     /// row-major) -> f32 [state | y]. Never updates its state input in place.
     Mamba2Scan,

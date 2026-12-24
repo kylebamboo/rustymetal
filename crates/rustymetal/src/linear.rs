@@ -382,10 +382,12 @@ impl GatedDeltaNet {
 }
 
 mod config;
+mod gdp;
 mod hybrid;
 mod prim;
 pub use config::{HybridConfig, LayerKind, LinearAttnConfig};
 pub(crate) use config::{hybrid_from_json, layer_kind};
+pub(crate) use gdp::{encode_gdp_gpu, run_gdp_cpu};
 pub(crate) use hybrid::{Call, activation_dtype, atomic_call, kv_estimate};
 pub(crate) use prim::{encode_gpu, run_cpu, values};
 

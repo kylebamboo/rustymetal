@@ -320,6 +320,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         Prim::Compare(_) | Prim::Dequantize { .. } | Prim::GgufDequantize(_) | Prim::Random { .. } | Prim::Argsort | Prim::InvertPermutation | Prim::QsaSelect(_) => vec![None; inputs.len()],
         Prim::GatedDeltaRule => crate::linear::grad::vjp(inputs, g)?,
         Prim::GatedDeltaRuleVjp => return Err(Error::Unsupported("second-order gradient of the gated delta rule".into())),
+        Prim::GatedDeltaProduct => return Err(Error::Unsupported("gradient of gated delta product (inference only)".into())),
         Prim::Mamba2Scan => return Err(Error::Unsupported("gradient of the Mamba2 scan (inference only)".into())),
         Prim::FlashAttention { .. } => return Err(Error::Unsupported("gradient of flash attention (v1: train with the default attention)".into())),
         Prim::SegMatmul | Prim::GatherSegMatmul => {
@@ -344,6 +345,8 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastGatherGgufAct { .. }
         | Prim::FastGatherGgufSwiGluOai { .. }
         | Prim::FastGatherGgufMatmulBias(_)
+        | Prim::FastGatherGgufClampedRelu2 { .. }
+        | Prim::FastGatedDeltaProduct
         | Prim::FastFlashAttention { .. }
         | Prim::FastFlashDecodeBatch { .. }
         | Prim::FastRadixTrunkDecodeBatch { .. }

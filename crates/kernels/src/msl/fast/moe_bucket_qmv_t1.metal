@@ -29,8 +29,9 @@ static inline float4 t1_moe_load4(
         t1_to_f32(X[x_row + long(ko + 3u) * x_cs]));
 }
 
-static inline float t1_moe_add_bias(float s, float b, bool has_bias) {
-    return has_bias ? (s + b) : s;
+static inline float t1_moe_bucket_epilogue(float s, float b, uint aux, float clamp_c) {
+    if (aux == 2u) return t1_moe_clamped_relu2(s, clamp_c);
+    return (aux == 1u) ? (s + b) : s;
 }
 
 template <typename T, typename F>
@@ -76,15 +77,11 @@ template <typename T, typename F>
     const ulong wrow1 = has_c1 ? (wrow0 + 1ul) : wrow0;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
-    const bool has_bias = (P.aux != 0u);
-    const float b0 = has_bias ? t1_to_f32(BIAS[ulong(e) * P.n + n_base]) : 0.0f;
-    const float b1 = (has_bias && has_c1) ? t1_to_f32(BIAS[ulong(e) * P.n + n_base + 1u]) : 0.0f;
 
     // Stream up to 4 rows per weight pass with zero `xv[16]` arrays (0 stack spills, 1 weight read for M=1..4).
     for (uint m_off = 0u; m_off < len; m_off += 4u) {
         const uint rem = len - m_off;
-        const uint r0_id = rows[m_off];
-        const long xr0 = P.x_off + long(r0_id / P.kk) * P.x_ts + long(r0_id % P.kk) * P.x_js;
+        const long xr0 = P.x_off + long(rows[m_off] / P.kk) * P.x_ts + long(rows[m_off] % P.kk) * P.x_js;
         const bool al0 = contig && ((xr0 & 3l) == 0l);
 
         if (rem == 1u) {
@@ -119,20 +116,26 @@ template <typename T, typename F>
                     }
                 }
             }
-            const ulong y0 = ulong(r0_id) * P.n;
             const float s0 = simd_sum(acc0), s1 = simd_sum(acc1);
             if (lane == 0u) {
-                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s0, b0, has_bias));
-                if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s1, b1, has_bias));
+                const ulong y0 = ulong(rows[m_off]) * P.n;
+                const uint aux = P.aux;
+                const float clamp_c = (aux == 2u) ? as_type<float>(uint(P.w_ns)) : 0.0f;
+                const float b0 = (aux == 1u) ? t1_to_f32(BIAS[ulong(e) * P.n + n_base]) : 0.0f;
+                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_bucket_epilogue(s0, b0, aux, clamp_c));
+                if (has_c1) {
+                    const float b1 = (aux == 1u) ? t1_to_f32(BIAS[ulong(e) * P.n + n_base + 1u]) : 0.0f;
+                    Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_bucket_epilogue(s1, b1, aux, clamp_c));
+                }
             }
         } else {
             const uint r1_id = rows[m_off + 1u];
             const long xr1 = P.x_off + long(r1_id / P.kk) * P.x_ts + long(r1_id % P.kk) * P.x_js;
             const bool al1 = contig && ((xr1 & 3l) == 0l);
-            const uint r2_id = (rem > 2u) ? rows[m_off + 2u] : r0_id;
+            const uint r2_id = (rem > 2u) ? rows[m_off + 2u] : 0u;
             const long xr2 = (rem > 2u) ? (P.x_off + long(r2_id / P.kk) * P.x_ts + long(r2_id % P.kk) * P.x_js) : xr0;
             const bool al2 = (rem > 2u) && contig && ((xr2 & 3l) == 0l);
-            const uint r3_id = (rem > 3u) ? rows[m_off + 3u] : r0_id;
+            const uint r3_id = (rem > 3u) ? rows[m_off + 3u] : 0u;
             const long xr3 = (rem > 3u) ? (P.x_off + long(r3_id / P.kk) * P.x_ts + long(r3_id % P.kk) * P.x_js) : xr0;
             const bool al3 = (rem > 3u) && contig && ((xr3 & 3l) == 0l);
 
@@ -149,7 +152,7 @@ template <typename T, typename F>
                     const uint w1 = T1QRead<F>::word(QS, qb1, j);
                     const typename F::Meta mw0 = F::word(ms0, j);
                     const typename F::Meta mw1 = F::word(ms1, j);
-                    _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                    _Pragma("clang loop unroll(disable)") for (uint q = 0; q < Q_PER_W; ++q) {
                         const uint ko = k0 + j * F::PER + (q << 2);
                         const float4 x0 = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
                         const float4 x1 = t1_moe_load4(X, xr1, ko, P.x_cs, al1, contig);
@@ -181,22 +184,19 @@ template <typename T, typename F>
             const float s30 = (rem > 3u) ? simd_sum(acc0.w) : 0.0f;
             const float s31 = (rem > 3u) ? simd_sum(acc1.w) : 0.0f;
             if (lane == 0u) {
-                const ulong y0 = ulong(r0_id) * P.n, y1 = ulong(r1_id) * P.n;
-                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s00, b0, has_bias));
-                Y[y1 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s10, b0, has_bias));
-                if (has_c1) {
-                    Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s01, b1, has_bias));
-                    Y[y1 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s11, b1, has_bias));
-                }
-                if (rem > 2u) {
-                    const ulong y2 = ulong(r2_id) * P.n;
-                    Y[y2 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s20, b0, has_bias));
-                    if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s21, b1, has_bias));
-                }
-                if (rem > 3u) {
-                    const ulong y3 = ulong(r3_id) * P.n;
-                    Y[y3 + n_base] = t1_from_f32<T>(t1_moe_add_bias(s30, b0, has_bias));
-                    if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(t1_moe_add_bias(s31, b1, has_bias));
+                const uint aux = P.aux;
+                const float clamp_c = (aux == 2u) ? as_type<float>(uint(P.w_ns)) : 0.0f;
+                const float b0 = (aux == 1u) ? t1_to_f32(BIAS[ulong(e) * P.n + n_base]) : 0.0f;
+                const float b1 = (aux == 1u && has_c1) ? t1_to_f32(BIAS[ulong(e) * P.n + n_base + 1u]) : 0.0f;
+                const uint cnt = (rem < 4u) ? rem : 4u;
+                for (uint k = 0u; k < cnt; ++k) {
+                    const float v0 = (k == 0u) ? s00 : ((k == 1u) ? s10 : ((k == 2u) ? s20 : s30));
+                    const ulong yk = ulong(rows[m_off + k]) * P.n;
+                    Y[yk + n_base] = t1_from_f32<T>(t1_moe_bucket_epilogue(v0, b0, aux, clamp_c));
+                    if (has_c1) {
+                        const float v1 = (k == 0u) ? s01 : ((k == 1u) ? s11 : ((k == 2u) ? s21 : s31));
+                        Y[yk + n_base + 1u] = t1_from_f32<T>(t1_moe_bucket_epilogue(v1, b1, aux, clamp_c));
+                    }
                 }
             }
         }
