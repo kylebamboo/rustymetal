@@ -8,7 +8,10 @@ use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arra
 use super::engine::SharedScheduler;
 use super::http::{HttpRequest, write_json};
 use super::parse_json_body;
-use crate::embed::{EmbedOptions, EmbedPooling, embed_inputs_embeds, embed_tokens, encode_f32_le_base64};
+use crate::embed::{
+    EmbedOptions, EmbedPooling, check_causal_embed_inputs_supported, embed_inputs_embeds,
+    embed_tokens, encode_f32_le_base64,
+};
 use crate::json::Json;
 use crate::nn::LlamaModel;
 use crate::tokenizer::Tokenizer;
@@ -46,6 +49,7 @@ pub(crate) fn run_causal_embed_item(
     if item.spans.is_empty() {
         return embed_tokens(model, &item.tokens, opts);
     }
+    check_causal_embed_inputs_supported(model)?;
     let store = model
         .media
         .as_deref()

@@ -15,7 +15,7 @@ use rustymetal::{Array, Device, Dtype, Result};
 use std::sync::Arc;
 
 #[path = "../support/tiny_qwen4.rs"]
-mod tiny_qwen4;
+pub(crate) mod tiny_qwen4;
 #[allow(unused_imports)]
 pub(crate) use crate::tmp_path;
 

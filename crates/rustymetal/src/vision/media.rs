@@ -245,6 +245,14 @@ impl MediaStore {
         self.config.as_ref()
     }
 
+    /// Encode an [`RgbImage`] directly through this store's attached [`VisionModel`] without
+    /// consulting or mutating the LRU cache (used by uncached benchmarks without reloading weights).
+    pub fn encode_image(&self, img: &RgbImage) -> Result<super::ImageEmbedding> {
+        let enc = self.encoder.as_ref().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
+        let vm = enc.lock().map_err(|_| Error::Internal("vision encoder lock poisoned".into()))?;
+        vm.encode(img)
+    }
+
     /// The handle of content `key` (assigned on first sight, never reused).
     pub fn reserve(&self, key: [u8; 32]) -> Result<u32> {
         let mut g = self.lock()?;

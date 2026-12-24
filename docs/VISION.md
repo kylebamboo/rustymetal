@@ -126,20 +126,33 @@ Shapes in row-major `[tokens, features]`; `P = (w̄/16)·(h̄/16)` patches.
 
 ### 4.1 Qwen (`qwen3vl_merger`)
 
-- Patch embedding: conv(K0, img) + conv(K1, img) (a still image feeds both temporal kernels), patches
-  **reordered into 2×2 merge blocks** (block-major: for each merged row `ty`, merged column `tx`, then
-  `dy`, `dx`), + `patch_bias`.
-- Learned positions: the 48×48 table resized to `(gw, gh)` patches by bilinear interpolation with aligned
-  corners (`sf = (n−1)/(48−1)`, `x = i/sf`, `floor`, clamp, weights `(1−dx)(1−dy)…` in f32), reordered into
-  the same 2×2 block order, added. Computed on the host once per grid size (input-independent).
-- 27 pre-LN blocks: `x += o(attn(LN1(x)))`, `x += down(gelu(up(LN2(x))))`; bidirectional full attention over
-  all patches, scale `1/sqrt(72)`.
-- Vision RoPE (`GGML_ROPE_TYPE_VISION`, θ = 10 000, `n_dims = 36`): NeoX pairing `(i, i+36)` over the whole
-  72-d head; pair `j < 18` rotates by `y · θ^(−2j/36)`, pair `j ≥ 18` by `x · θ^(−2(j−18)/36)`, where `(y, x)`
-  are the patch row / column in the block order above. In rustymetal this is the ordinary `rope` rotation with
-  host cos/sin tables built per patch.
-- `post_ln`; view `[P/4, 4·1152]` (the 4 patches of a block concatenated); `mm.0` + b, GELU, `mm.2` + b →
-  `[P/4, 2048]`. Merged-token order is row-major over the `(gw/2) × (gh/2)` grid.
+- Patch embedding: dual-kernel `conv(K0, img) + conv(K1, img)` when `v.patch_embd.weight.1` is present (a still
+  image feeds both temporal kernels, e.g. Qwen4), or single-kernel `conv(K0, img)` when `v.patch_embd.weight.1`
+  is absent (`Qwen3.5` / `SigLIP2` / `v5.1-omni` vision towers). Patches are **reordered into 2×2 merge blocks**
+  (block-major: for each merged row `ty`, merged column `tx`, then `dy`, `dx`), `+ patch_bias`.
+- Learned positions: the square position table (48×48 on Qwen4; inferred as `sqrt(N)` on general checkpoints)
+  resized to `(gw, gh)` patches by bilinear interpolation with aligned corners (`sf = (n−1)/(side−1)`,
+  `x = i/sf`, `floor`, clamp, weights `(1−dx)(1−dy)…` in f32), reordered into the same 2×2 block order, added.
+  Computed on the host once per grid size (input-independent).
+- Pre-LN blocks: `x += o(attn(LN1(x)))`, `x += down(gelu(up(LN2(x))))`; bidirectional full attention over
+  all patches, scale `1/sqrt(d_head)`.
+  - **GELU selection (GGUF metadata):** `clip.use_silu == true` is refused fail-closed; `clip.use_gelu_erf == true`
+    uses exact-`erf` GELU (`nn::activations::gelu_erf_f32`, matching `SigLIP2`/`Qwen3.5`); `clip.use_gelu == false`
+    without `clip.use_gelu_erf == true` (QuickGELU) is refused fail-closed; `clip.use_gelu == true` or absent uses
+    tanh GELU (`gemma4::gelu_tanh_f32`, preserving Qwen4 `0-ULP` Exact bit-identity).
+  - **Exact vs Fast attention schedule boundary:** `ExecMode::Exact` uses materialized `Array::try_attention`
+    (`AttnMask::None`), preserving `0-ULP` GPU == CPU bit-identity (including legacy Qwen4 `D=72`). `ExecMode::Fast`
+    routes through `Array::try_fast_flash_attention`: Tier-1 `t1_flash_attn` for `D ∈ {64, 128, 256, 512}` (e.g.
+    `D=64` on `v5.1-omni` / `SigLIP2`) and deterministic Tier-2 online-softmax `flash::encode_gpu` fallback for
+    non-power-of-two head dims such as `D=72` (which rounds differently from `Exact`'s materialized softmax while
+    remaining within the `< 1e-2` tolerance class).
+- Vision RoPE (`GGML_ROPE_TYPE_VISION`, θ = 10 000, `n_dims = d_head / 2`): NeoX pairing `(i, i + d_head/2)` over
+  the whole head; pair `j < d_head/4` rotates by `y · θ^(−2j / (d_head/2))`, pair `j ≥ d_head/4` by
+  `x · θ^(−2(j − d_head/4) / (d_head/2))`, where `(y, x)` are the patch row / column in the block order above.
+  In rustymetal this is the ordinary `rope` rotation with host cos/sin tables built per patch.
+- `post_ln`; view `[P/4, 4·n_embd]` (the 4 patches of a block concatenated); `mm.0` + b, GELU, `mm.2` + b →
+  `[P/4, projection_dim]` (with `mm.0.out == mm.2.in` checked at load). Merged-token order is row-major over the
+  `(gw/2) × (gh/2)` grid.
 
 **Status (Qwen): done** — `rustymetal::vision::VisionModel` (`crates/rustymetal/src/vision/`). Tests
 (`tests/multimodal/vision_encoder.rs`, `tests/multimodal/vision_preprocess.rs`): GPU == CPU 0 ULP under `ExecMode::Exact` on
