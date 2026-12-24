@@ -85,7 +85,7 @@ pub fn resolve_tune_profile(
     let Some(path) = path else {
         return TuneProfileLoadOutcome::Skipped;
     };
-    let file = match std::fs::File::open(path) {
+    let file = match crate::filemap::open_file_nonblocking(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TuneProfileLoadOutcome::Skipped,
         Err(e) => {

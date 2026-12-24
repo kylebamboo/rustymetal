@@ -156,7 +156,7 @@ mod tests {
     use super::*;
     use crate::eval::fast_attn::{flash_decode_splits, flash_decode_splits_with};
     use crate::eval::fast_quant::{FastGgufActSchedule, fast_gguf_act_schedule};
-    use crate::eval::params::{use_t1_gemm, use_t1_gemm_mm64};
+    use crate::eval::params::{gguf_gemm_thresholds, use_t1_gemm, use_t1_gemm_mm64};
     use crate::{Array, AttnMask, Device, GgufWeight};
     use reference::gguf::GgufFormat;
 
@@ -270,9 +270,18 @@ mod tests {
             // M=1..=4 decode rows NEVER take T1 GEMM under any admitted threshold.
             for m in 1u32..=4 {
                 assert!(!use_t1_gemm(m), "m={m} must stay below t1_gemm_min_m");
+                assert!(!gguf_gemm_thresholds(m).0, "m={m} must stay on GGUF QMV");
             }
             assert!(!use_t1_gemm(cand.t1_gemm_min_m - 1));
             assert!(use_t1_gemm(cand.t1_gemm_min_m));
+            // GGUF M=8..=15 always stay on fused T1 GEMM even when t1_gemm_min_m == 16.
+            assert!(gguf_gemm_thresholds(8).0, "M=8 must route to fused T1 GGUF GEMM under {cand:?}");
+            assert!(gguf_gemm_thresholds(15).0, "M=15 must route to fused T1 GGUF GEMM under {cand:?}");
+            if cand.t1_gemm_min_m > 7 {
+                assert!(!gguf_gemm_thresholds(7).0, "M=7 stays on QMV m7 when t1_gemm_min_m > 7");
+            } else {
+                assert!(gguf_gemm_thresholds(7).0, "M=7 uses T1 GEMM when t1_gemm_min_m <= 7");
+            }
             assert!(!use_t1_gemm_mm64(cand.t1_gemm_mm64_min_m - 1));
             assert!(use_t1_gemm_mm64(cand.t1_gemm_mm64_min_m));
             assert_eq!(
@@ -337,8 +346,41 @@ mod tests {
             assert_eq!(m4_bits[0], m4_bits[1], "M=4 decode drifted between lo and DEFAULT");
             assert_eq!(m4_bits[1], m4_bits[2], "M=4 decode drifted between DEFAULT and hi");
 
-            for cand in [lo_tuple, hi_tuple] {
+            // M=8 and M=15 under t1_gemm_min_m=16 MUST match DEFAULT (t1_gemm_min_m=8) bit-for-bit
+            // (both dispatch fused T1 `t1_gguf_mm16`, never dropping to unfused T2 QMV).
+            for m in [8usize, 15] {
+                let xm_data: Vec<f32> = (0..m * k).map(|i| ((i % 29) as f32 - 14.0) * 0.04).collect();
+                let xm_gpu = Array::from_slice(&xm_data, &[m, k], Device::Gpu).unwrap();
+                set_active_t1_thresholds(T1Thresholds::DEFAULT).unwrap();
+                let def_bits = xm_gpu.try_fast_gguf_matmul(&wg_gpu).unwrap().to_bits().unwrap();
+                set_active_t1_thresholds(hi_tuple).unwrap();
+                let hi_bits = xm_gpu.try_fast_gguf_matmul(&wg_gpu).unwrap().to_bits().unwrap();
+                assert_eq!(hi_bits, def_bits, "M={m} under t1_gemm_min_m=16 must take fused T1 GEMM");
+            }
+
+            // FlashDecode at 2048 visible keys & 8 rows (D=64): 128 vs 512 dispatches 16 vs 32 splits.
+            let (h, tk, d) = (8usize, 2048usize, 64usize);
+            let qd: Vec<f32> = (0..h * d).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+            let kd: Vec<f32> = (0..h * tk * d).map(|i| ((i % 17) as f32 - 8.0) * 0.03).collect();
+            let vd: Vec<f32> = (0..h * tk * d).map(|i| ((i % 11) as f32 - 5.0) * 0.04).collect();
+            let (qc, kc, vc) = (
+                Array::from_slice(&qd, &[1, h, 1, d], Device::Cpu).unwrap(),
+                Array::from_slice(&kd, &[1, h, tk, d], Device::Cpu).unwrap(),
+                Array::from_slice(&vd, &[1, h, tk, d], Device::Cpu).unwrap(),
+            );
+            let (qg, kg, vg) = (
+                Array::from_slice(&qd, &[1, h, 1, d], Device::Gpu).unwrap(),
+                Array::from_slice(&kd, &[1, h, tk, d], Device::Gpu).unwrap(),
+                Array::from_slice(&vd, &[1, h, tk, d], Device::Gpu).unwrap(),
+            );
+            let scale = 1.0 / (d as f32).sqrt();
+            let mask = AttnMask::Causal { offset: (tk - 1) as u32, window: 0 };
+            let ac_bits = Array::try_attention(&qc, &kc, &vc, scale, mask).unwrap().to_bits().unwrap();
+            let ar = Array::try_attention(&qc, &kc, &vc, scale, mask).unwrap().to_vec().unwrap();
+
+            for (cand, want_splits) in [(lo_tuple, 16usize), (hi_tuple, 32usize)] {
                 set_active_t1_thresholds(cand).unwrap();
+                assert_eq!(flash_decode_splits(tk, h, d), want_splits, "cand={cand:?}");
                 for m in m_vals {
                     let x_data: Vec<f32> = (0..m * k).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
                     let x_cpu = Array::from_slice(&x_data, &[m, k], Device::Cpu).unwrap();
@@ -371,31 +413,12 @@ mod tests {
                     assert!(err_act <= 1e-2, "FastGgufAct err={err_act} under {cand:?} m={m}");
                 }
 
-                // Flash decode under both split-K target bounds stays inside T1 FP envelope while
-                // Exact attention remains 0-ULP GPU == CPU.
-                let (h, tk, d) = (8usize, 256usize, 64usize);
-                let qd: Vec<f32> = (0..h * d).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
-                let kd: Vec<f32> = (0..h * tk * d).map(|i| ((i % 17) as f32 - 8.0) * 0.03).collect();
-                let vd: Vec<f32> = (0..h * tk * d).map(|i| ((i % 11) as f32 - 5.0) * 0.04).collect();
-                let (qc, kc, vc) = (
-                    Array::from_slice(&qd, &[1, h, 1, d], Device::Cpu).unwrap(),
-                    Array::from_slice(&kd, &[1, h, tk, d], Device::Cpu).unwrap(),
-                    Array::from_slice(&vd, &[1, h, tk, d], Device::Cpu).unwrap(),
-                );
-                let (qg, kg, vg) = (
-                    Array::from_slice(&qd, &[1, h, 1, d], Device::Gpu).unwrap(),
-                    Array::from_slice(&kd, &[1, h, tk, d], Device::Gpu).unwrap(),
-                    Array::from_slice(&vd, &[1, h, tk, d], Device::Gpu).unwrap(),
-                );
-                let scale = 1.0 / (d as f32).sqrt();
-                let mask = AttnMask::Causal { offset: (tk - 1) as u32, window: 0 };
-                let ac = Array::try_attention(&qc, &kc, &vc, scale, mask).unwrap();
+                // Flash decode under 16 vs 32 splits stays inside T1 FP envelope while Exact stays 0-ULP.
                 let ag = Array::try_attention(&qg, &kg, &vg, scale, mask).unwrap();
-                assert_eq!(ag.to_bits().unwrap(), ac.to_bits().unwrap(), "Exact attention drifted under {cand:?}");
+                assert_eq!(ag.to_bits().unwrap(), ac_bits, "Exact attention drifted under {cand:?}");
                 let af = Array::try_fast_flash_attention(&qg, &kg, &vg, scale, mask).unwrap().to_vec().unwrap();
-                let ar = ac.to_vec().unwrap();
                 let err_attn = reference::check::max_abs_diff(&af, &ar);
-                assert!(err_attn <= 1e-4, "FastFlashAttention err={err_attn} under {cand:?}");
+                assert!(err_attn <= 1e-4, "FastFlashAttention err={err_attn} splits={want_splits}");
             }
         }
     }

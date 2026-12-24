@@ -159,11 +159,8 @@ pub(crate) fn try_encode_gpu(
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
-    if !supports_t1_fused_gguf(fmt)
-        || p.m == 0
-        || p.k == 0
-        || (super::params::use_t1_gemm(p.m) && !ctx.caps.simdgroup_f16_f32)
-    {
+    let (use_gemm, mm64_min_m) = super::params::gguf_gemm_thresholds(p.m);
+    if !supports_t1_fused_gguf(fmt) || p.m == 0 || p.k == 0 || (use_gemm && !ctx.caps.simdgroup_f16_f32) {
         return Ok(0);
     }
     let gp = T1GgufParams {
@@ -176,8 +173,8 @@ pub(crate) fn try_encode_gpu(
         a_cs: p.a_cs,
         a_off: p.a_off,
     };
-    if !super::params::use_t1_gemm(p.m) {
-        if p.m > 7 || !p.k.is_multiple_of(32) {
+    if !use_gemm {
+        if !p.k.is_multiple_of(32) {
             return Ok(0);
         }
         if let Some(il) = il_kernel(fmt).filter(|il| p.m == 1 && p.k.is_multiple_of(il.k_unit as u32) && il_x_ok(&gp)) {
@@ -273,7 +270,7 @@ pub(crate) fn try_encode_gpu(
     }
     let (bm, bn, tg_threads, variant) = if p.m <= 16 {
         (16usize, 32usize, 128usize, "mm16")
-    } else if !super::params::use_t1_gemm_mm64(p.m) {
+    } else if p.m < mm64_min_m {
         (32usize, 64usize, 128usize, "mm32")
     } else {
         (MatmulParams::TILE_M, MatmulParams::T1_MM64_BN, MatmulParams::T1_GGUF_MM64_THREADS, "mm64")
@@ -685,6 +682,7 @@ mod tests {
     #[test]
     fn fast_gguf_qmv_and_mm_determinism_tolerances_and_t2_fallback() {
         let _t1 = crate::eval::t1_thresholds::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::eval::t1_thresholds::reset_active_t1_thresholds();
         let mut rng = reference::rng::Rng::new(0x9a17);
         let (n, k) = (16usize, 64usize);
         let n_blocks = n * (k / 32);

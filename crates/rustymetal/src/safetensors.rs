@@ -222,8 +222,12 @@ pub(crate) type Header = (usize, Vec<TensorInfo>, Vec<(String, String)>);
 pub(crate) fn parse_header_from_file(path: &Path) -> Result<Header> {
     use std::io::Read as _;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let mut f = std::fs::File::open(path).map_err(io)?;
-    let total = usize::try_from(f.metadata().map_err(io)?.len())
+    let mut f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
+    let meta = f.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(Error::Format(format!("{}: expected a regular safetensors file", path.display())));
+    }
+    let total = usize::try_from(meta.len())
         .map_err(|_| Error::Format(format!("{}: file length overflows usize", path.display())))?;
     let mut n8 = [0u8; 8];
     f.read_exact(&mut n8).map_err(|e| {

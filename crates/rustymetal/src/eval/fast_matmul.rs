@@ -330,8 +330,9 @@ pub(crate) fn encode_gpu(
         );
         return Ok(dispatches + 1);
     }
+    let t1 = super::t1_thresholds::active_t1_thresholds();
     let allow_sk_m4 = p.m >= 4 && p.m <= 32 && p.k >= 512;
-    if !ctx.caps.simdgroup_f16_f32 || (!super::params::use_t1_gemm(p.m) && !allow_sk_m4) || p.k == 0 {
+    if !ctx.caps.simdgroup_f16_f32 || (p.m < t1.t1_gemm_min_m && !allow_sk_m4) || p.k == 0 {
         let (pso, narrow) = matmul::plain_pipeline(ctx, &p, tag)?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
@@ -400,7 +401,7 @@ pub(crate) fn encode_gpu(
         }
     }
 
-    if !super::params::use_t1_gemm(p.m) {
+    if p.m < t1.t1_gemm_min_m {
         let (pso, narrow) = matmul::plain_pipeline(ctx, &p, tag)?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
@@ -413,7 +414,7 @@ pub(crate) fn encode_gpu(
 
     let (bm, bn, tg_threads, kname) = if p.m <= 16 {
         (16usize, 8usize, 64usize, format!("t1_dense_mm16_{tag}"))
-    } else if !super::params::use_t1_gemm_mm64(p.m) {
+    } else if p.m < t1.t1_gemm_mm64_min_m {
         (32usize, 64usize, 128usize, format!("t1_dense_mm32_{tag}"))
     } else {
         (MatmulParams::TILE_M, MatmulParams::T1_MM64_BN, MatmulParams::T1_MM64_THREADS, format!("t1_dense_mm64_{tag}"))
