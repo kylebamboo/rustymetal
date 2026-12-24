@@ -85,14 +85,30 @@ impl PreludeModelSpec {
         let cfg_bytes = read_bounded_file(&dir.join("config.json"), MAX_W0_CONFIG_BYTES)?;
         let root = json::parse_bytes(&cfg_bytes)?;
         let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
-        let model_arch = non_empty_str(cfg, "model_type")
-            .or_else(|| non_empty_str(&root, "model_type"))
-            .unwrap_or(if has_glm_loop_architecture(&root) { "glm_loop" } else { "llama" })
-            .to_string();
         let is_glm_loop = is_glm_loop_config(&root);
-        let loop_swa_window = json_usize(cfg, "loop_swa_window")
-            .or_else(|| json_usize(cfg, "sliding_window"))
-            .unwrap_or(if is_glm_loop { 128 } else { 0 });
+        let model_arch = if is_glm_loop {
+            non_empty_str(cfg, "model_type")
+                .or_else(|| non_empty_str(&root, "model_type"))
+                .unwrap_or("glm_loop")
+        } else {
+            cfg.get("model_type")
+                .or_else(|| root.get("model_type"))
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("llama")
+        }
+        .to_string();
+        let loop_swa_window = if is_glm_loop {
+            json_usize(cfg, "loop_swa_window")
+                .or_else(|| json_usize(cfg, "sliding_window"))
+                .unwrap_or(128)
+        } else {
+            cfg.get("loop_swa_window")
+                .or_else(|| cfg.get("sliding_window"))
+                .and_then(Json::as_u64)
+                .and_then(|u| usize::try_from(u).ok())
+                .unwrap_or(0)
+        };
         let hc_mult = json_usize(cfg, "hc_mult").unwrap_or(1);
         Ok(Self {
             w0_sha256: w0.w0_sha256,
@@ -113,24 +129,29 @@ impl PreludeModelSpec {
         let cfg_bytes = read_bounded_file(&dir.join("config.json"), MAX_W0_CONFIG_BYTES)?;
         let root = json::parse_bytes(&cfg_bytes)?;
         let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
-        let model_arch = non_empty_str(cfg, "model_type")
-            .or_else(|| non_empty_str(&root, "model_type"))
-            .unwrap_or(if has_glm_loop_architecture(&root) {
-                "glm_loop"
-            } else if model.glm5.is_some() {
-                "glm5"
-            } else {
-                "llama"
-            })
-            .to_string();
+        let is_glm_loop = is_glm_loop_config(&root);
+        let model_arch = if is_glm_loop {
+            non_empty_str(cfg, "model_type")
+                .or_else(|| non_empty_str(&root, "model_type"))
+                .unwrap_or("glm_loop")
+        } else {
+            cfg.get("model_type")
+                .or_else(|| root.get("model_type"))
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if model.glm5.is_some() { "glm5" } else { "llama" })
+        }
+        .to_string();
         let (loop_swa_window, hc_mult) = match &model.glm5 {
             Some(g5) => (
                 g5.config.loop_cfg.as_ref().map_or(0, |lc| lc.loop_swa_window),
                 g5.config.hc_mult.max(1),
             ),
             None => (
-                json_usize(cfg, "loop_swa_window")
-                    .or_else(|| json_usize(cfg, "sliding_window"))
+                cfg.get("loop_swa_window")
+                    .or_else(|| cfg.get("sliding_window"))
+                    .and_then(Json::as_u64)
+                    .and_then(|u| usize::try_from(u).ok())
                     .unwrap_or(0),
                 1,
             ),
