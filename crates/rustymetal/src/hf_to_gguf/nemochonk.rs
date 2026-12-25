@@ -302,7 +302,8 @@ pub(super) fn convert_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> R
     }
     let out = crate::gguf_write::ReplacingFile::create(output)?;
     let paths: Vec<PathBuf> = shard_paths(dir)?;
-    if super::input_files(dir)?.iter().any(|p| std::fs::canonicalize(p).is_ok_and(|c| c == out.target())) {
+    let inputs = super::input_files(dir)?;
+    if paths.iter().chain(&inputs).any(|p| std::fs::canonicalize(p).is_ok_and(|c| c == out.target())) {
         return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
     }
     let raw_cfg = read_json(&dir.join("config.json"))?;
