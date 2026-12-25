@@ -455,18 +455,21 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
 - **Schedule & capability boundary (`eval/fast_quant.rs`, `nn/layers.rs`, `gguf_quant.rs`):**
   - `Prim::FastGgufMatmul`: eligible rows below `min(t1_gemm_min_m, 8)` use QMV
     when `K % 32 == 0`. At or above that cutoff, the tiled path requires
-    `simdgroup_f16_f32` (falling back to T2 without it). It selects `t1_gguf_mm16` for
-    `M <= 16`, `t1_gguf_mm32` for `16 < M < t1_gemm_mm64_min_m`, and
-    `t1_gguf_mm64` for `M >= t1_gemm_mm64_min_m` (`128` threads via
-    `MatmulParams::T1_GGUF_MM64_THREADS`; shared
-    `MatmulParams::T1_MM64_THREADS = 256` remains unchanged for `t1_dense_mm64` and
-    `t1_moe_{gguf,dense}_mm64`), or split-K `t1_gguf_mm16_sk` followed by `t1_gguf_sk_reduce` when the split-K
-    heuristic takes precedence. This requires `K % 256 == 0` and either `M <= 32` with
+    `simdgroup_f16_f32` (falling back to T2 without it). Both split-K and tile selection
+    use a coarse tile count of `ceil(M / 64) * ceil(N / 64) * batch` with saturating
+    multiplication in `usize`. Split-K takes precedence and runs `t1_gguf_mm16_sk`
+    followed by `t1_gguf_sk_reduce`. It requires `K % 256 == 0` and either `M <= 32` with
     `K >= 1024` and fewer than 128 `16 × 32` tiles across the batch, or
-    `32 < M <= 1024` with `K >= 4096` and
-    `ceil(M / 64) * ceil(N / 64) * batch <= 64`. The output must
+    `32 < M <= 1024` with `K >= 4096` and at most 64 coarse tiles. The output must
     fit a nonzero `u32` element count, with room for at least two splits under the shape
     and 4 MiB scratch limits.
+
+    Without split-K, the tiled path selects `t1_gguf_mm16` for `M <= 16`. For `M > 16`,
+    it selects `t1_gguf_mm32` when `M < t1_gemm_mm64_min_m` or when the output dtype is
+    F16 or BF16 and the coarse tile count is in `1..=512`. The latter rule has no additional
+    K threshold. The remaining tiled shapes use `t1_gguf_mm64` with
+    `MatmulParams::T1_GGUF_MM64_THREADS = 128`.
+    [Dispatch boundary tests](../../crates/rustymetal/src/eval/dispatch_tests.rs)
   - `Prim::FastGgufAct` uses `fast_gguf_act_schedule`. The direct API requires float GPU activations of rank at least 2,
     matching GPU GGUF weights of shape `[2*N, K]` with `N > 0`, a supported format, and
     `K % 32 == 0`. The collapsed row count, `N`, and `K` must fit `u32` and the
@@ -511,9 +514,11 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
   and scalar (`N=37`) epilogues for SwiGLU and GeGLU in `F16` and `BF16`; cross-tier (`T1 Fast`
   vs `T2 Exact`) checks are tolerance-bounded (`tests/fast_t1_gguf/gguf_mm64.rs`,
   `tests/fast_t1_gguf/gguf_mm64_act.rs`, `tests/fast_t1_gguf/gguf_core.rs`).
-  The dense `mm32` and `mm64` regressions cover all 22 T1 formats in F32, F16 and BF16,
-  including aligned and ragged output tiles, repeat bit equality and tolerance-bounded
-  comparisons against Exact. [Dense and fused regressions](../../crates/rustymetal/tests/fast_t1_gguf/gguf_mm64_act.rs)
+  Dense tiled regressions exercise all 22 T1 formats in F32, F16 and BF16 on aligned and
+  ragged output tiles, checking repeat bit equality and tolerances against Exact. The
+  profiled Q8_0 cases also check both sides of the F16 and BF16 crossover at 512 and 520
+  coarse tiles. [Dense and fused regressions](../../crates/rustymetal/tests/fast_t1_gguf/gguf_mm64_act.rs) ·
+  [Profiled cases](../../crates/rustymetal/tests/fast_t1_profiled/gguf_splitk.rs)
   The pipeline test checks a SIMD width of 32, capacity for a 128-thread launch,
   `static_threadgroup_memory_length == 10,240 B` and `kernelRegisterSpill == 0` across all
   132 `t1_gguf_mm64[_act]_*` pipelines. It also checks 7,680 B and zero register spills for

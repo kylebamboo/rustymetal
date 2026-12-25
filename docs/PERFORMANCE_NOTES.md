@@ -247,6 +247,9 @@ GGUF `mm32` kernels. The dense GGUF `mm16`, `mm16_sk`, and `mm16_act` kernels an
 MoE GGUF `mm64` use the 64-wide cache.
 Dense GGUF `mm32` uses 7,680 B of static threadgroup memory per group. Its
 simdgroup-local output scratch aliases the input staging arrays.
+Once split-K has been considered, tiled F16 and BF16 matmuls with more than 16 rows
+use `mm32` for 1–512 coarse `64 × 64` tiles across the batch, including shapes
+at or above the configured row threshold for `mm64`.
 [GGUF `mm32` contract](fp-contract/quant.md#t1-dense-gguf-mm32-prefill)
 [GGUF matmul contract](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill) · [Q6_K layout](QUANT_LAYOUT.md)
 
