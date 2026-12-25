@@ -170,7 +170,8 @@ pub struct ModelByteInventory {
     pub hybrid_state_bytes_per_slot_snapshot: u64,
     /// Estimated F16/BF16 KV cache bytes per token across all attention layers.
     pub f16_kv_bytes_per_token: u64,
-    /// Estimated TQ4 (`34 B / 64 dims`) KV cache bytes per token (`None` for MLA).
+    /// Raw TQ4 (`34 B / 64 dims`) estimate per token (`None` for MLA).
+    /// Use `arch_caps.kv_quant_cap` to determine whether TQ4 is legal.
     pub tq4_kv_bytes_per_token: Option<u64>,
     /// True when checkpoint headers include MTP / NextN draft layers.
     pub has_mtp: bool,
@@ -374,7 +375,9 @@ pub fn solve_knobs(
         )));
     }
     let mtp_or_draft_active = req.uses_mtp_or_draft || (inv.has_mtp && best_k > 0);
+    // Inventories assembled by callers can omit topology and supply legality in the request.
     let tq4_allowed = req.tq4_supported
+        && (inv.arch_caps.topology_key.is_empty() || inv.arch_caps.kv_quant_cap.supports_tq4())
         && !mtp_or_draft_active
         && !inv.is_mla
         && inv.tq4_kv_bytes_per_token.is_some();
