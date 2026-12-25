@@ -384,55 +384,6 @@ fn combine_layer(contrib: &[(&LoraLayer, f32)]) -> Result<Option<LoraLayer>> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tls_snapshot() -> (Option<Arc<LoraAdapter>>, Option<Arc<MtpLoraOverlay>>) {
-        (
-            OVERRIDE.with(|o| o.borrow().clone()),
-            OVERRIDE_MTP.with(|o| o.borrow().clone()),
-        )
-    }
-
-    #[test]
-    fn nested_override_guards_restore_trunk_and_mtp_on_unwind() -> Result<()> {
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/kimi_linear_tiny/model.gguf");
-        let model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu)?.load_model()?;
-        let empty_slots = || (0..model.config.num_layers).map(|_| Default::default()).collect();
-        let a1 = Arc::new(LoraAdapter::from_lowrank_layers(&model, empty_slots()));
-        let a2 = Arc::new(LoraAdapter::from_lowrank_layers(&model, empty_slots()));
-        let m1 = Arc::new(MtpLoraOverlay::new(vec![Default::default()]));
-        let ov1 = LowRankOverlay { adapter: Arc::clone(&a1), mtp: Some(Arc::clone(&m1)) };
-
-        assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
-        {
-            let _g_outer = override_lowrank_overlay(Some(&ov1));
-            let (cur_a, cur_m) = tls_snapshot();
-            assert!(cur_a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a1)));
-            assert!(cur_m.as_ref().is_some_and(|m| Arc::ptr_eq(m, &m1)));
-
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _g_clear = clear_adapter_override();
-                assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
-                let _g_inner = override_adapter(Some(Arc::clone(&a2)));
-                let (ia, im) = tls_snapshot();
-                assert!(ia.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a2)));
-                assert!(im.is_none(), "override_adapter must clear OVERRIDE_MTP");
-                panic!("simulated forward panic");
-            }));
-            assert!(res.is_err());
-
-            let (restored_a, restored_m) = tls_snapshot();
-            assert!(restored_a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a1)));
-            assert!(restored_m.as_ref().is_some_and(|m| Arc::ptr_eq(m, &m1)));
-        }
-        assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
-        Ok(())
-    }
-}
-
 impl LlamaModel {
     /// Suppress a per-request adapter override for computations using the model's base
     /// embedding and output head. The target's installed saved weights remain attached.
@@ -484,4 +435,53 @@ fn hash_param(hash: &mut crate::sha256::Sha256, param: &Array) -> Result<()> {
         hash.update_u32_le(param.to_vec()?[0].to_bits());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tls_snapshot() -> (Option<Arc<LoraAdapter>>, Option<Arc<MtpLoraOverlay>>) {
+        (
+            OVERRIDE.with(|o| o.borrow().clone()),
+            OVERRIDE_MTP.with(|o| o.borrow().clone()),
+        )
+    }
+
+    #[test]
+    fn nested_override_guards_restore_trunk_and_mtp_on_unwind() -> Result<()> {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kimi_linear_tiny/model.gguf");
+        let model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu)?.load_model()?;
+        let empty_slots = || (0..model.config.num_layers).map(|_| Default::default()).collect();
+        let a1 = Arc::new(LoraAdapter::from_lowrank_layers(&model, empty_slots()));
+        let a2 = Arc::new(LoraAdapter::from_lowrank_layers(&model, empty_slots()));
+        let m1 = Arc::new(MtpLoraOverlay::new(vec![Default::default()]));
+        let ov1 = LowRankOverlay { adapter: Arc::clone(&a1), mtp: Some(Arc::clone(&m1)) };
+
+        assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
+        {
+            let _g_outer = override_lowrank_overlay(Some(&ov1));
+            let (cur_a, cur_m) = tls_snapshot();
+            assert!(cur_a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a1)));
+            assert!(cur_m.as_ref().is_some_and(|m| Arc::ptr_eq(m, &m1)));
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _g_clear = clear_adapter_override();
+                assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
+                let _g_inner = override_adapter(Some(Arc::clone(&a2)));
+                let (ia, im) = tls_snapshot();
+                assert!(ia.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a2)));
+                assert!(im.is_none(), "override_adapter must clear OVERRIDE_MTP");
+                panic!("simulated forward panic");
+            }));
+            assert!(res.is_err());
+
+            let (restored_a, restored_m) = tls_snapshot();
+            assert!(restored_a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a1)));
+            assert!(restored_m.as_ref().is_some_and(|m| Arc::ptr_eq(m, &m1)));
+        }
+        assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
+        Ok(())
+    }
 }

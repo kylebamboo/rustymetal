@@ -288,29 +288,6 @@ pub fn load_draft(
     Ok(dm)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::resolve_api_key;
-
-    #[test]
-    fn serve_api_key_cli_precedence_and_empty_env_ignored() {
-        assert_eq!(resolve_api_key(None, None), None);
-        assert_eq!(resolve_api_key(None, Some(String::new())), None);
-        assert_eq!(
-            resolve_api_key(None, Some("env-secret".into())),
-            Some("env-secret".into())
-        );
-        assert_eq!(
-            resolve_api_key(Some("cli-secret".into()), Some("env-secret".into())),
-            Some("cli-secret".into())
-        );
-        assert_eq!(
-            resolve_api_key(Some("cli-secret".into()), None),
-            Some("cli-secret".into())
-        );
-    }
-}
-
 pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, has_draft: bool, seen_flags: &[String]) {
     if cfg.draft_head.is_some() && (has_draft || cfg.mtp_draft_k.is_some_and(|k| k > 0)) {
         eprintln!("--draft-head cannot be combined with --mtp K > 0 or --draft-model");
@@ -383,5 +360,28 @@ pub(super) fn run_single_server(
         }
         Ok((_handle, result)) => result,
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_api_key;
+
+    #[test]
+    fn serve_api_key_cli_precedence_and_empty_env_ignored() {
+        assert_eq!(resolve_api_key(None, None), None);
+        assert_eq!(resolve_api_key(None, Some(String::new())), None);
+        assert_eq!(
+            resolve_api_key(None, Some("env-secret".into())),
+            Some("env-secret".into())
+        );
+        assert_eq!(
+            resolve_api_key(Some("cli-secret".into()), Some("env-secret".into())),
+            Some("cli-secret".into())
+        );
+        assert_eq!(
+            resolve_api_key(Some("cli-secret".into()), None),
+            Some("cli-secret".into())
+        );
     }
 }
