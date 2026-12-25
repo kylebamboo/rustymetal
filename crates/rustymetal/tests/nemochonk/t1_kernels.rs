@@ -605,3 +605,33 @@ fn t1_fp32_dsa_decode_dispatches_mv_kc_m4_m8_f32_zero_half() {
         );
     }
 }
+
+#[test]
+fn aligned_lm_head_q4k_and_q8_decode_and_verify() {
+    // Keep the real vocabulary and K alignment with one super-block per row.
+    // Constant rows and one active input lane give an exact, nonzero oracle for both schedules.
+    let (n, k) = (262_144, 256);
+    let mut x = vec![0.0; 4 * k];
+    for (row, vals) in x.chunks_exact_mut(k).enumerate() {
+        vals[0] = (row + 1) as f32;
+    }
+    for (format, decode, verify) in [
+        (GgufFormat::Q4K, "t1_gguf_q4k_qmv_nr6_sg2_f32", "t1_gguf_qmv_m4_q4_k_f32"),
+        (GgufFormat::Q8_0, "t1_gguf_q80_qmv_nr3_sg4_f32", "t1_gguf_qmv_m4_q8_0_f32"),
+    ] {
+        let ctx = rustymetal::context().unwrap();
+        ctx.pipeline(decode).unwrap();
+        ctx.pipeline(verify).unwrap();
+        let a = reference::gguf_quant::quantize(format, &[1.0; 256], None).unwrap();
+        let b = reference::gguf_quant::quantize(format, &[-1.0; 256], None).unwrap();
+        let raw: Vec<_> = (0..n).flat_map(|i| if i % 2 == 0 { &a } else { &b }).copied().collect();
+        let w = GgufWeight::from_blocks(&raw, format, &[n, k], Device::Gpu).unwrap();
+        for m in [1, 4] {
+            let x = Array::from_slice(&x[..m * k], &[m, k], Device::Gpu).unwrap();
+            let exact = x.try_gguf_matmul(&w).unwrap().to_vec().unwrap();
+            let fast = x.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+            assert!(exact[0] > 0.0 && exact[1] < 0.0);
+            reference::check::assert_max_diff_le(&fast, &exact, 1e-5, &format!("{format:?}, M={m}"));
+        }
+    }
+}

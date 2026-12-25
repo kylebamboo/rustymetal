@@ -24,6 +24,7 @@ pub(crate) mod fast_dispatch;
 pub(crate) mod fast_perm;
 mod fast_route;
 mod layer;
+pub(crate) mod reap_bridge;
 mod route_v3;
 mod vjp;
 

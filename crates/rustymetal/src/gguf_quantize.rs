@@ -13,10 +13,10 @@
 //!
 //! Deterministic: output bytes depend only on the input, [`QuantType`], and the imatrix.
 
-use crate::gguf::{GgmlType, Gguf, TensorInfo, Value};
+use crate::gguf::{GgmlType, TensorInfo, Value};
 use crate::gguf_write::{GgufWriter, PleExportMode, TensorSpec, is_ple_table_tensor};
 use crate::imatrix::Imatrix;
-use crate::{Device, Error, Result};
+use crate::{Error, Result};
 use reference::gguf::GgufFormat;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -306,6 +306,13 @@ fn to_f32(ty: GgmlType, raw: &[u8]) -> Result<Vec<f32>> {
 
 /// Encode `x` (rows of `k` values) as `ty`, splitting whole rows between `threads` workers.
 pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option<&[f32]>) -> Result<Vec<u8>> {
+    encode_rows(ty, x, k, threads, weights, 0, x.len().checked_div(k).unwrap_or(0))
+}
+
+fn encode_rows(
+    ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option<&[f32]>,
+    first_row: usize, total_rows: usize,
+) -> Result<Vec<u8>> {
     let fmt = match ty {
         GgmlType::Q8_0 => GgufFormat::Q8_0,
         GgmlType::Q4_0 => GgufFormat::Q4_0,
@@ -342,16 +349,16 @@ pub fn encode(ty: GgmlType, x: &[f32], k: usize, threads: usize, weights: Option
         Some(w) => w.len() / k,
         None => 1,
     };
-    if !rows.is_multiple_of(n_mat) {
-        return Err(Error::InvalidArgument(format!("encode: {rows} rows are not divisible by {n_mat} imatrix matrices")));
+    if !total_rows.is_multiple_of(n_mat) {
+        return Err(Error::InvalidArgument(format!("encode: {total_rows} rows are not divisible by {n_mat} imatrix matrices")));
     }
-    let rows_per_mat = rows / n_mat;
+    let rows_per_mat = total_rows / n_mat;
     let per = rows.div_ceil(threads.max(1)).max(1);
-    let chunk = move |first_row: usize, c: &[f32]| -> std::result::Result<Vec<u8>, String> {
+    let chunk = move |slab_row: usize, c: &[f32]| -> std::result::Result<Vec<u8>, String> {
         let Some(w) = weights else { return reference::gguf_quant::quantize(fmt, c, None) };
         let mut out = Vec::new();
         for (r, row) in c.chunks(k).enumerate() {
-            let m = (first_row + r) / rows_per_mat;
+            let m = (first_row + slab_row + r) / rows_per_mat;
             out.extend(reference::gguf_quant::quantize(fmt, row, Some(&w[m * k..(m + 1) * k]))?);
         }
         Ok(out)
@@ -385,7 +392,7 @@ fn tensor_weights<'a>(values: &'a BTreeMap<String, Vec<f32>>, t: &TensorInfo) ->
 pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &QuantizeOptions) -> Result<Vec<TensorReport>> {
     let _end = crate::gguf_write::InterruptScope::enter();
     crate::gguf_write::check_output(output)?;
-    quantize(&Gguf::open(input, Device::Cpu)?, output, qt, opts)
+    quantize(&source::DiskGguf::open(input)?, output, qt, opts)
 }
 
 /// Quantise `src` into the GGUF file `output`, reading one tensor at a time, tensors (and the
@@ -449,37 +456,54 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
         for &i in &order {
             crate::gguf_write::check_interrupt()?;
             let (t, ty) = (&src.tensors()[i], types[i]);
-            let raw = src.tensor_bytes(i)?;
-            let (data, weighted) = if ty == t.ty {
-                (raw, false)
+            let row_bytes = t.row_bytes().max(1);
+            if !t.nbytes.is_multiple_of(row_bytes) {
+                return Err(Error::Format(format!("quantize: invalid row size for tensor {:?}", t.name)));
+            }
+            let total_rows = t.nbytes / row_bytes;
+            let k = t.dims[0];
+            // Budget the encoded slab, input and f32 staging, including worker output copies.
+            const SLAB_BUDGET: usize = 1536 * 1024 * 1024;
+            let slab_rows = if t.dims.len() == 3 {
+                let row_budget = k.saturating_mul(24).max(1);
+                if row_budget > SLAB_BUDGET {
+                    return Err(Error::Unsupported(format!("quantize: expert row exceeds slab budget for {:?}", t.name)));
+                }
+                (SLAB_BUDGET / row_budget).min(total_rows)
             } else {
-                let x = to_f32(t.ty, &raw)?;
-                let qw = tensor_weights(&values, t)?;
-                let d = encode(ty, &x, t.dims[0], opts.threads, qw).map_err(|e| match e {
-                    Error::InvalidArgument(m) => Error::InvalidArgument(format!("tensor {:?}: {m}", t.name)),
-                    e => e,
-                })?;
-                (
-                    d,
-                    qw.is_some()
-                        && matches!(
-                            ty,
-                            GgmlType::Q2_K
-                                | GgmlType::Q3_K
-                                | GgmlType::Q4_K
-                                | GgmlType::Q5_K
-                                | GgmlType::Q6_K
-                                | GgmlType::Q4_0
-                                | GgmlType::Q5_0
-                                | GgmlType::Q5_1
-                                | GgmlType::Q4_1
-                                | GgmlType::IQ4_NL
-                                | GgmlType::IQ4_XS
-                        ),
-                )
+                total_rows
             };
-            w.write_tensor(&data)?;
-            report.push(TensorReport { name: t.name.clone(), dims: t.dims.clone(), from: t.ty, to: ty, nbytes: data.len(), imatrix: weighted });
+            let weights = if ty == t.ty { None } else { tensor_weights(&values, t)? };
+            let weighted = weights.is_some()
+                && matches!(
+                    ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+                        | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q4_1
+                        | GgmlType::IQ4_NL | GgmlType::IQ4_XS
+                );
+            let nbytes = w.begin_tensor()?;
+            let mut first_row = 0;
+            src.visit_tensor_slabs(i, slab_rows.max(1), &mut |raw| {
+                crate::gguf_write::check_interrupt()?;
+                let rows = raw.len() / row_bytes;
+                if !raw.len().is_multiple_of(row_bytes) || rows > total_rows - first_row {
+                    return Err(Error::Format(format!("quantize: invalid slab size for tensor {:?}", t.name)));
+                }
+                if ty == t.ty {
+                    w.write_tensor_chunk(raw)?;
+                } else {
+                    let x = to_f32(t.ty, raw)?;
+                    let data = encode_rows(ty, &x, k, opts.threads, weights, first_row, total_rows)
+                        .map_err(|e| match e {
+                            Error::InvalidArgument(m) => Error::InvalidArgument(format!("tensor {:?}: {m}", t.name)),
+                            e => e,
+                        })?;
+                    w.write_tensor_chunk(&data)?;
+                }
+                first_row += rows;
+                Ok(())
+            })?;
+            w.end_tensor()?;
+            report.push(TensorReport { name: t.name.clone(), dims: t.dims.clone(), from: t.ty, to: ty, nbytes, imatrix: weighted });
         }
         w.finish()?;
         Ok(report)

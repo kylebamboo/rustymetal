@@ -14,7 +14,7 @@ use crate::gguf_write::{GgufWriter, TensorSpec};
 use crate::json::Json;
 use crate::nemochonk::{DEFAULT_RELU_CLAMP, NemoChonkFfnKind, WIDE_RESIDUAL_MAX_FORGET, WIDE_RESIDUAL_STREAMS};
 use crate::{Error, Result};
-use io::{HOUSEHOLDER_R, write_source};
+use io::{HOUSEHOLDER_R, NcSource, visit_source};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -86,7 +86,7 @@ pub(super) fn is_nemochonk(root: &Json) -> bool {
         )
 }
 
-pub(super) fn is_nemochonk_dir(dir: &Path) -> Result<bool> {
+pub(crate) fn is_nemochonk_dir(dir: &Path) -> Result<bool> {
     let Some(cfg) = read_json_opt(&dir.join("config.json"))? else {
         return Ok(false);
     };
@@ -159,6 +159,11 @@ fn parse_pattern(pattern: &str, ff_dense: usize, ff_exp: usize) -> Result<(Vec<B
         return Err(ferr("empty NemoChonk hybrid_layer_pattern"));
     }
     Ok((blocks, layer_to_block))
+}
+
+pub(crate) fn hf_layer_to_block(pattern: &str) -> Result<(usize, Vec<usize>)> {
+    let (blocks, layers) = parse_pattern(pattern, 0, 0)?;
+    Ok((blocks.len(), layers))
 }
 
 fn parse_hparams(root: &Json) -> Result<(NcHparams, Json)> {
@@ -294,45 +299,75 @@ fn parse_hparams(root: &Json) -> Result<(NcHparams, Json)> {
     ))
 }
 
+/// Header-only plan and the open shard descriptors used for positioned payload reads.
+pub(crate) struct NemoChonkSource {
+    pub(crate) metadata: Vec<(String, Value)>,
+    pub(crate) planned: Vec<PlannedTensor>,
+    files: Vec<File>,
+    sources: Vec<NcSource>,
+}
+
+impl NemoChonkSource {
+    pub(crate) fn open(dir: &Path, opts: &ConvertOptions) -> Result<Self> {
+        check_unsupported_containers(dir)?;
+        Self::from_paths(dir, opts, &shard_paths(dir)?)
+    }
+
+    fn from_paths(dir: &Path, opts: &ConvertOptions, paths: &[PathBuf]) -> Result<Self> {
+        if !matches!(opts.outtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+            return Err(Error::InvalidArgument(format!("outtype {} (F32, F16 or BF16)", opts.outtype.name())));
+        }
+        let mut files: Vec<File> = paths.iter()
+            .map(|p| crate::filemap::open_file_nonblocking(p).map_err(|e| Error::Io(format!("{}: {e}", p.display()))))
+            .collect::<Result<_>>()?;
+        let raw_cfg = read_json(&dir.join("config.json"))?;
+        let (hp, cfg) = parse_hparams(&raw_cfg)?;
+        let (planned, sources) = plan::plan_tensors(paths, &mut files, &hp, opts)?;
+        let metadata = build_metadata(dir, &cfg, &hp, opts, &planned)?;
+        Ok(Self { metadata, planned, files, sources })
+    }
+
+    pub(crate) fn visit_tensor_slabs(
+        &self, i: usize, slab_rows: usize, visit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let pt = self.planned.get(i).ok_or_else(|| Error::InvalidArgument(format!("no tensor {i}")))?;
+        if slab_rows == 0 {
+            return Err(Error::InvalidArgument("quantize: empty tensor slab".into()));
+        }
+        visit_source(&self.files, pt, &self.sources[i], slab_rows, visit)
+    }
+}
+
 /// Convert a NemoChonk HF Safetensors directory directly to GGUF using header-only `File` I/O,
 /// offset-sorted `FileExt::read_exact_at` slab streaming (`<= 1.5 GiB`), 0 `mmap`, and 0 `unsafe`.
 pub(super) fn convert_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Result<Vec<PlannedTensor>> {
-    if !matches!(opts.outtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
-        return Err(Error::InvalidArgument(format!("outtype {} (F32, F16 or BF16)", opts.outtype.name())));
-    }
     let out = crate::gguf_write::ReplacingFile::create(output)?;
-    let paths: Vec<PathBuf> = shard_paths(dir)?;
+    let paths = shard_paths(dir)?;
     let inputs = super::input_files(dir)?;
     if paths.iter().chain(&inputs).any(|p| std::fs::canonicalize(p).is_ok_and(|c| c == out.target())) {
         return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
     }
-    let raw_cfg = read_json(&dir.join("config.json"))?;
-    let (hp, cfg) = parse_hparams(&raw_cfg)?;
-    let (planned, sources) = plan::plan_tensors(&paths, &hp, opts)?;
-    let md = build_metadata(dir, &cfg, &hp, opts, &planned)?;
-    let specs: Vec<TensorSpec> = planned
-        .iter()
+    let src = NemoChonkSource::from_paths(dir, opts, &paths)?;
+    let specs = src.planned.iter()
         .map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() })
         .collect();
-    let files: Vec<File> = paths
-        .iter()
-        .map(|p| File::open(p).map_err(|e| Error::Io(format!("{}: {e}", p.display()))))
-        .collect::<Result<_>>()?;
 
     out.finish(|file| {
-        let mut w = GgufWriter::new(std::io::BufWriter::new(file), &md, specs)?;
-        for (i, (pt, src)) in planned.iter().zip(&sources).enumerate() {
+        let mut w = GgufWriter::new(std::io::BufWriter::new(file), &src.metadata, specs)?;
+        for i in 0..src.planned.len() {
             crate::gguf_write::check_interrupt()?;
             if let Some(h) = &opts.on_tensor {
                 (h.0)(i);
                 crate::gguf_write::check_interrupt()?;
             }
-            write_source(&mut w, &files, pt, src)?;
+            w.begin_tensor()?;
+            src.visit_tensor_slabs(i, usize::MAX, &mut |slab| w.write_tensor_chunk(slab))?;
+            w.end_tensor()?;
         }
         w.finish()?;
         Ok(())
     })?;
-    Ok(planned)
+    Ok(src.planned)
 }
 
 fn build_metadata(

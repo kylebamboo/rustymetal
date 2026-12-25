@@ -1,27 +1,21 @@
-//! Metadata-driven zero-dequant raw-byte MoE checkpoint slicer (`rustymetal prune reap-slice`,
-//! `docs/FP_CONTRACT_PRUNE.md` §4):
-//! - GGUF: opens with `max_buffer = 0` (`peak_metal_alloc_bytes == 0`), validates every tensor
-//!   against the locked fail-closed table (`E2.10–E2.12`) before touching `--output`, updates
-//!   `{arch}.expert_count` and `{arch}.expert_used_count` (preserving value tags and
-//!   `general.alignment`, leaving `nextn_predict_layers` unchanged), and streams raw expert chunks
-//!   via [`GgufWriter::write_tensor_slices`].
-//! - HF Safetensors: zero-copy multi-span axis-0 slicing for fused 3-D experts and `[E, ...]`
-//!   routers/scales, drop + ascending renumbering for `ModuleList` `experts.{0..K-1}.*`, and
-//!   hardened shards -> sidecars -> `model.safetensors.index.json` -> `config.json` commit order.
+//! Raw-byte MoE checkpoint slicing (`docs/FP_CONTRACT_PRUNE.md` §4).
+//! GGUF validates tensor actions before replacing the output and preserves metadata tags,
+//! alignment and MTP depth. HF streams kept spans, renumbers individual experts in order,
+//! and commits shards, sidecars, the index and config in that order.
 
 use super::reap::{
     ReapArtifact, ReapCriterion, ReapModelSpec, ReapSelectionPlan, gguf_usize_or_first,
     is_gguf_routed_moe_tail, is_gguf_split_expert_stem, parse_blk_prefix,
 };
 use super::safetensors_stream::{
-    StreamReader, StreamSlicedEntry, check_not_input_file, copy_atomic_file, write_atomic_bytes,
+    StreamReader, StreamSlicedEntry, StreamTensorInfo, check_not_input_file, copy_atomic_file, write_atomic_bytes,
     write_safetensors_sliced_shard,
 };
 use super::strip_vision::{
     NewDirGuard, create_new_output_dir, discover_shards_for, format_json_pretty,
     format_pruned_index, scan_sidecars,
 };
-use crate::gguf::{ArrayValue, GgmlType, Gguf, TensorInfo, Value};
+use crate::gguf::{GgmlType, Gguf, TensorInfo, Value};
 use crate::gguf_write::{
     GgufWriter, InterruptScope, ReplacingFile, TensorSpec, check_interrupt, check_output,
 };
@@ -34,6 +28,9 @@ use std::path::{Path, PathBuf};
 
 /// Canonical `W2.1` stderr warning emitted on successful `reap-slice` completion.
 pub const IMATRIX_INVALIDATION_WARNING: &str = "prune: warning: structural pruning invalidates pre-prune imatrix files; regenerate imatrix on the pruned model before quantizing";
+
+mod nemochonk;
+use nemochonk::replace_gguf_uint;
 
 const CONFIG_FILE: &str = "config.json";
 const INDEX_FILE: &str = "model.safetensors.index.json";
@@ -105,11 +102,14 @@ pub fn refuse_shared_expert_slice<T>(name: &str) -> Result<T> {
 }
 
 fn classify_gguf_tensor(
-    g: &Gguf, t: &TensorInfo, spec: &ReapModelSpec, keep_experts: usize,
+    g: &Gguf, t: &TensorInfo, spec: &ReapModelSpec, keep_experts: usize, nemochonk: bool,
 ) -> Result<GgufTensorAction> {
     let Some((b, tail)) = parse_blk_prefix(&t.name) else {
         return Ok(GgufTensorAction::CopyVerbatim);
     };
+    if nemochonk && b >= spec.block_count {
+        return Ok(GgufTensorAction::CopyVerbatim);
+    }
     let tn = tail.strip_prefix("nextn.").unwrap_or(tail);
     if tn.contains("_shexp") {
         if tn.contains("_exps") || t.dims.len() >= 3 {
@@ -183,40 +183,6 @@ fn classify_gguf_tensor(
     Ok(GgufTensorAction::Slice { block: b, new_dims, chunk_bytes })
 }
 
-fn replace_gguf_uint(orig: &Value, new_val: usize) -> Result<Value> {
-    let bad = || Error::Format(format!("reap-slice: cannot encode {new_val} in metadata tag {orig:?}"));
-    Ok(match orig {
-        Value::U8(_) => Value::U8(u8::try_from(new_val).map_err(|_| bad())?),
-        Value::I8(_) => Value::I8(i8::try_from(new_val).map_err(|_| bad())?),
-        Value::U16(_) => Value::U16(u16::try_from(new_val).map_err(|_| bad())?),
-        Value::I16(_) => Value::I16(i16::try_from(new_val).map_err(|_| bad())?),
-        Value::U32(_) => Value::U32(u32::try_from(new_val).map_err(|_| bad())?),
-        Value::I32(_) => Value::I32(i32::try_from(new_val).map_err(|_| bad())?),
-        Value::U64(_) => Value::U64(new_val as u64),
-        Value::I64(_) => Value::I64(i64::try_from(new_val).map_err(|_| bad())?),
-        Value::Array(arr) => {
-            let next = match arr {
-                ArrayValue::U32(v) => {
-                    let nv = u32::try_from(new_val).map_err(|_| bad())?;
-                    ArrayValue::U32(v.iter().map(|&x| if x == 0 { 0 } else { nv }).collect())
-                }
-                ArrayValue::I32(v) => {
-                    let nv = i32::try_from(new_val).map_err(|_| bad())?;
-                    ArrayValue::I32(v.iter().map(|&x| if x == 0 { 0 } else { nv }).collect())
-                }
-                ArrayValue::U64(v) => ArrayValue::U64(v.iter().map(|&x| if x == 0 { 0 } else { new_val as u64 }).collect()),
-                ArrayValue::I64(v) => {
-                    let nv = i64::try_from(new_val).map_err(|_| bad())?;
-                    ArrayValue::I64(v.iter().map(|&x| if x == 0 { 0 } else { nv }).collect())
-                }
-                _ => return Err(bad()),
-            };
-            Value::Array(next)
-        }
-        _ => return Err(bad()),
-    })
-}
-
 fn discover_gguf_spec(g: &Gguf) -> Result<(String, ReapModelSpec)> {
     let arch = g
         .get("general.architecture")
@@ -224,7 +190,10 @@ fn discover_gguf_spec(g: &Gguf) -> Result<(String, ReapModelSpec)> {
         .ok_or_else(|| Error::Format("reap-slice: GGUF missing general.architecture".into()))?
         .to_string();
     let k = |s: &str| format!("{arch}.{s}");
-    let block_count = g.get(&k("block_count")).and_then(gguf_usize_or_first).filter(|&n| n > 0)
+    let mtp = if arch == "nemochonk" {
+        g.get(&k("nextn_predict_layers")).and_then(gguf_usize_or_first).unwrap_or(0)
+    } else { 0 };
+    let block_count = g.get(&k("block_count")).and_then(gguf_usize_or_first).and_then(|n| n.checked_sub(mtp)).filter(|&n| n > 0)
         .ok_or_else(|| Error::Format(format!("reap-slice: GGUF missing {}", k("block_count"))))?;
     let expert_count = g.get(&k("expert_count")).and_then(gguf_usize_or_first).filter(|&e| e > 0)
         .ok_or_else(|| Error::Unsupported("reap-slice: GGUF model has no MoE experts".into()))?;
@@ -247,7 +216,7 @@ fn discover_gguf_spec(g: &Gguf) -> Result<(String, ReapModelSpec)> {
             if is_gguf_routed_moe_tail(tn) {
                 block_is_moe[b] = true;
             }
-            if matches!(arch.as_str(), "nemotron_h" | "nemotron_h_moe") && tn.starts_with("ffn_latent_") {
+            if matches!(arch.as_str(), "nemotron_h" | "nemotron_h_moe" | "nemochonk") && tn.starts_with("ffn_latent_") {
                 is_nemotron_h_latent = true;
             }
         }
@@ -289,13 +258,14 @@ fn slice_gguf_file(
     }
 
     let (arch, spec) = discover_gguf_spec(&g)?;
+    let nemochonk = arch == "nemochonk";
     check_unnormalized_softmax(is_gguf_unnormalized_softmax(&g, &arch)?, opts.allow_unnormalized_softmax)?;
     let plan = reap.select_experts(&spec, opts.keep_experts, opts.top_k, opts.criterion)?;
 
     let mut actions = Vec::with_capacity(g.tensors().len());
     let mut out_specs = Vec::with_capacity(g.tensors().len());
     for t in g.tensors() {
-        let act = classify_gguf_tensor(&g, t, &spec, plan.keep_experts)?;
+        let act = classify_gguf_tensor(&g, t, &spec, plan.keep_experts, nemochonk)?;
         let dims = match &act {
             GgufTensorAction::CopyVerbatim => t.dims.clone(),
             GgufTensorAction::Slice { new_dims, .. } => new_dims.clone(),
@@ -309,15 +279,20 @@ fn slice_gguf_file(
         format!("{arch}.expert_used_count"),
         format!("{arch}.expert_feed_forward_length"),
     );
-    let mut out_meta = Vec::with_capacity(g.header().metadata.len() + 1);
+    let mut out_meta = Vec::with_capacity(g.header().metadata.len() + 2);
+    let mtp_key = "nemochonk.mtp.expert_count";
+    let mtp_experts = if nemochonk { nemochonk::nemochonk_mtp_experts(&g, spec.block_count, spec.expert_count)? } else { None };
     for (k, v) in &g.header().metadata {
         if k == &exp_key {
             out_meta.push((k.clone(), replace_gguf_uint(v, plan.keep_experts)?));
         } else if k == &used_key {
             out_meta.push((k.clone(), replace_gguf_uint(v, plan.eff_top_k)?));
-        } else if !matches!(k.as_str(), "split.no" | "split.count" | "split.tensors.count") {
+        } else if !(k == mtp_key && mtp_experts.is_some()) && !matches!(k.as_str(), "split.no" | "split.count" | "split.tensors.count") {
             out_meta.push((k.clone(), v.clone()));
         }
+    }
+    if let Some(n) = mtp_experts {
+        out_meta.push((mtp_key.into(), replace_gguf_uint(&Value::U32(0), n)?));
     }
     if plan.eff_top_k != spec.expert_used_count
         && arch != "llama"
@@ -420,9 +395,9 @@ fn parse_hf_layer_tail(name: &str) -> Option<(String, usize, &str)> {
 }
 
 fn classify_hf_tensor(
-    name: &str, dtype: &str, shape: &[usize], begin: usize, end: usize,
-    spec: &ReapModelSpec, plan: &ReapSelectionPlan,
+    t: &StreamTensorInfo, spec: &ReapModelSpec, plan: &ReapSelectionPlan, nc_layers: Option<&[usize]>,
 ) -> Result<HfTensorPlan> {
+    let (name, dtype, shape, begin, end) = (t.name.as_str(), t.dtype.as_str(), t.shape.as_slice(), t.begin, t.end);
     let keep_same = || {
         Ok(HfTensorPlan::Keep {
             out_name: name.to_string(),
@@ -435,9 +410,13 @@ fn classify_hf_tensor(
     let Some((layer_pfx, b, tail)) = parse_hf_layer_tail(name) else {
         return keep_same();
     };
+    let block = if let Some(layers) = nc_layers {
+        let Some(&i) = layers.get(b) else { return keep_same() };
+        i
+    } else { b };
     if tail.starts_with("mlp.shared_expert.")
         || tail.starts_with("mlp.shared_experts.")
-        || tail.starts_with("mlp.shared_expert_gate.")
+        || tail.starts_with("mlp.shared_expert_gate.") || (nc_layers.is_some() && tail.starts_with("shared_experts."))
     {
         return if shape.len() >= 3 { refuse_shared_expert_slice(name) } else { keep_same() };
     }
@@ -451,8 +430,9 @@ fn classify_hf_tensor(
         ))
     };
 
-    for mod_pfx in ["mlp.experts.", "block_sparse_moe.experts."] {
-        if let Some(after_exp) = tail.strip_prefix(mod_pfx)
+    for mod_pfx in ["mlp.experts.", "block_sparse_moe.experts.", "experts."] {
+        if (mod_pfx != "experts." || nc_layers.is_some())
+            && let Some(after_exp) = tail.strip_prefix(mod_pfx)
             && !after_exp.starts_with("gate_up_proj")
             && !after_exp.starts_with("down_proj")
         {
@@ -469,10 +449,11 @@ fn classify_hf_tensor(
                     | "w1.scales" | "w2.scales" | "w3.scales"
                     | "w1.biases" | "w2.biases" | "w3.biases"
             );
-            if !valid_proj || shape.len() != 2 || !spec.block_is_moe.get(b).copied().unwrap_or(false) {
+            let nc_scale = nc_layers.is_some() && matches!(proj_rest, "w1.qscale_weight" | "w2.qscale_weight");
+            if !(valid_proj && shape.len() == 2 || nc_scale) || !spec.block_is_moe.get(block).copied().unwrap_or(false) {
                 return Err(bad());
             }
-            let keep = plan.keep_per_block.get(b).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("missing keep list for block {b}")))?;
+            let keep = plan.keep_per_block.get(block).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("missing keep list for block {b}")))?;
             return match keep.binary_search(&e_id) {
                 Ok(new_idx) => Ok(HfTensorPlan::Keep {
                     out_name: format!("{layer_pfx}{b}.{mod_pfx}{new_idx}.{proj_rest}"),
@@ -501,7 +482,7 @@ fn classify_hf_tensor(
             | "block_sparse_moe.switch_mlp.gate_proj.scales" | "block_sparse_moe.switch_mlp.up_proj.scales" | "block_sparse_moe.switch_mlp.down_proj.scales"
             | "block_sparse_moe.switch_mlp.gate_proj.biases" | "block_sparse_moe.switch_mlp.up_proj.biases" | "block_sparse_moe.switch_mlp.down_proj.biases"
     );
-    let is_2d = matches!(
+    let is_2d = (nc_layers.is_some() && tail == "gate.weight") || matches!(
         tail,
         "mlp.gate.weight" | "mlp.gate.scales" | "mlp.gate.biases"
             | "block_sparse_moe.gate.weight" | "block_sparse_moe.gate.scales" | "block_sparse_moe.gate.biases"
@@ -524,10 +505,10 @@ fn classify_hf_tensor(
 
     let (e_tot, total_bytes) = (spec.expert_count, end - begin);
     let rank_ok = (is_3d && shape.len() == 3) || (is_2d && shape.len() == 2) || (is_1d && shape.len() == 1);
-    if !rank_ok || !spec.block_is_moe.get(b).copied().unwrap_or(false) || e_tot == 0 || shape.first().copied() != Some(e_tot) || !total_bytes.is_multiple_of(e_tot) {
+    if !rank_ok || !spec.block_is_moe.get(block).copied().unwrap_or(false) || e_tot == 0 || shape.first().copied() != Some(e_tot) || !total_bytes.is_multiple_of(e_tot) {
         return Err(bad());
     }
-    let keep = plan.keep_per_block.get(b).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("missing keep list for block {b}")))?;
+    let keep = plan.keep_per_block.get(block).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("missing keep list for block {b}")))?;
     let row_bytes = total_bytes / e_tot;
     let spans = keep.iter().map(|&e| (begin + e * row_bytes, begin + (e + 1) * row_bytes)).collect();
     let mut new_shape = shape.to_vec();
@@ -541,7 +522,7 @@ fn classify_hf_tensor(
     })
 }
 
-fn rewrite_hf_config_counts(cfg: &Json, keep_experts: usize, eff_top_k: usize, old_top_k: usize) -> Json {
+fn rewrite_hf_config_counts(cfg: &Json, keep_experts: usize, eff_top_k: usize, old_top_k: usize, nemochonk: bool) -> Json {
     let patch_obj = |fields: &[(String, Json)]| -> Vec<(String, Json)> {
         let has_experts = fields.iter().any(|(k, v)| matches!(k.as_str(), "num_experts" | "n_routed_experts" | "num_local_experts") && v.as_u64().is_some());
         let has_topk = fields.iter().any(|(k, v)| matches!(k.as_str(), "num_experts_per_tok" | "top_k_experts") && v.as_u64().is_some());
@@ -564,11 +545,12 @@ fn rewrite_hf_config_counts(cfg: &Json, keep_experts: usize, eff_top_k: usize, o
     };
     let Some(root_fields) = cfg.as_object() else { return cfg.clone() };
     let mut patched = patch_obj(root_fields);
+    if nemochonk { nemochonk::patch_nested_moe(&mut patched, patch_obj); }
     for (k, v) in &mut patched {
-        if k == "text_config"
-            && let Some(tc_fields) = v.as_object()
-        {
-            *v = Json::Object(patch_obj(tc_fields));
+        if k == "text_config" && let Some(tc_fields) = v.as_object() {
+            let mut tc = patch_obj(tc_fields);
+            if nemochonk { nemochonk::patch_nested_moe(&mut tc, patch_obj); }
+            *v = Json::Object(tc);
         }
     }
     Json::Object(patched)
@@ -591,9 +573,13 @@ fn slice_hf_dir(
     let cfg_bytes = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
     let root_cfg = json::parse_bytes(&cfg_bytes)?;
     let tc = root_cfg.get("text_config").unwrap_or(&root_cfg);
-    let int = |k: &str| tc.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
     let mt = tc.get("model_type").or_else(|| root_cfg.get("model_type")).and_then(Json::as_str).unwrap_or("");
-    let block_count = int("num_hidden_layers").filter(|&n| n > 0)
+    let nemochonk = matches!(mt, "nemochonk" | "nemotron_shortcut");
+    let moe = if nemochonk { tc.get("moe").unwrap_or(tc) } else { tc };
+    let int = |k: &str| moe.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
+    let declared_layers = tc.get("num_hidden_layers").and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
+    let (mixer_count, nc_layers) = if nemochonk { nemochonk::hf_layers(tc, declared_layers)? } else { (0, None) };
+    let block_count = nc_layers.as_ref().map(|_| mixer_count).or(declared_layers).filter(|&n| n > 0)
         .ok_or_else(|| Error::Format("reap-slice: config.json missing num_hidden_layers".into()))?;
     let expert_count = int("num_experts").or_else(|| int("n_routed_experts")).or_else(|| int("num_local_experts"))
         .filter(|&e| e > 0)
@@ -610,22 +596,32 @@ fn slice_hf_dir(
 
     let (orig_index, shard_names) = discover_shards_for(input, "reap-slice")?;
     let mut block_is_moe = vec![false; block_count];
+    let mut nc_latent = false;
+    let mut mtp_experts = None;
+    let mut has_mtp = false;
     for shard_name in &shard_names {
         let reader = StreamReader::open(input.join(shard_name))?;
         for t in reader.tensors() {
-            if let Some((_, b, tail)) = parse_hf_layer_tail(&t.name)
-                && b < block_count
-                && (tail == "mlp.gate.weight"
-                    || tail == "block_sparse_moe.gate.weight"
-                    || tail == "router.proj.weight"
-                    || tail.contains("experts.")
-                    || tail.contains("switch_mlp."))
-            {
-                block_is_moe[b] = true;
+            let Some((_, b, tail)) = parse_hf_layer_tail(&t.name) else { continue };
+            let block = match &nc_layers {
+                Some(layers) => layers.get(b).copied(),
+                None => Some(b).filter(|&b| b < block_count),
+            };
+            if let Some(block) = block {
+                block_is_moe[block] |= tail == "mlp.gate.weight" || tail == "block_sparse_moe.gate.weight"
+                    || tail == "router.proj.weight" || tail.contains("experts.") || tail.contains("switch_mlp.")
+                    || (nemochonk && tail == "gate.weight");
+                nc_latent |= nemochonk && tail.starts_with("routed_expert_");
+            } else if nemochonk {
+                has_mtp = true;
+                if matches!(tail, "gate.weight" | "mlp.gate.weight" | "router.proj.weight")
+                    && let [n, _] = t.shape[..]
+                {
+                    mtp_experts = Some(n);
+                }
             }
         }
     }
-
     let spec = ReapModelSpec {
         block_count,
         expert_count,
@@ -636,7 +632,7 @@ fn slice_hf_dir(
         supports_grouped_selection,
         is_gemma4: matches!(mt, "gemma4" | "gemma4_text"),
         is_inkling2_loop: mt == "inkling2_loop",
-        is_nemotron_h_latent: false,
+        is_nemotron_h_latent: nc_latent,
     };
     check_unnormalized_softmax(is_hf_unnormalized_softmax(tc, mt)?, opts.allow_unnormalized_softmax)?;
     let plan = reap.select_experts(&spec, opts.keep_experts, opts.top_k, opts.criterion)?;
@@ -650,7 +646,7 @@ fn slice_hf_dir(
         let reader = StreamReader::open(input.join(shard_name))?;
         let mut entries = Vec::new();
         for t in reader.tensors() {
-            match classify_hf_tensor(&t.name, &t.dtype, &t.shape, t.begin, t.end, &spec, &plan)? {
+            match classify_hf_tensor(t, &spec, &plan, nc_layers.as_deref())? {
                 HfTensorPlan::Drop => dropped_tensors += 1,
                 HfTensorPlan::Keep { out_name, dtype, shape, spans, sliced } => {
                     if !seen_out.insert(out_name.clone()) {
@@ -710,7 +706,12 @@ fn slice_hf_dir(
         idx_text.push('\n');
         write_atomic_bytes(&output.join(INDEX_FILE), idx_text.as_bytes(), &canonical_inputs)?;
     }
-    let out_cfg = rewrite_hf_config_counts(&root_cfg, plan.keep_experts, plan.eff_top_k, spec.expert_used_count);
+    let mut out_cfg = rewrite_hf_config_counts(&root_cfg, plan.keep_experts, plan.eff_top_k, spec.expert_used_count, nemochonk);
+    if has_mtp && let Json::Object(fields) = &mut out_cfg
+        && !fields.iter().any(|(k, _)| k == "nemochonk.mtp.expert_count")
+    {
+        fields.push(("nemochonk.mtp.expert_count".into(), Json::from_u64(mtp_experts.unwrap_or(expert_count) as u64)));
+    }
     let mut cfg_text = format_json_pretty(&out_cfg);
     cfg_text.push('\n');
     write_atomic_bytes(&output.join(CONFIG_FILE), cfg_text.as_bytes(), &canonical_inputs)?;

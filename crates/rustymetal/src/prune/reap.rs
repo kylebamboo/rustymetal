@@ -718,7 +718,7 @@ pub(crate) fn precheck_gguf_unloaded_mtp(g: &Gguf) -> Result<()> {
     };
     if matches!(
         arch,
-        "deepseek2" | "kimi_k2" | "mistral4" | "glm_moe_dsa" | "glm4_moe_lite" | "glm5next" | "glm5-next" | "qwen4exp"
+        "deepseek2" | "kimi_k2" | "mistral4" | "glm_moe_dsa" | "glm4_moe_lite" | "glm5next" | "glm5-next" | "qwen4exp" | "nemochonk"
     ) {
         return Ok(());
     }

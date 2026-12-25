@@ -101,6 +101,10 @@ pub struct NemoChonkExtra {
 }
 
 impl NemoChonkExtra {
+    pub(crate) fn moe_block_mask(&self) -> Vec<bool> {
+        self.layers.iter().map(|b| matches!(b.ffn, Some(NemoChonkFfn::Moe { .. }))).collect()
+    }
+
     /// Collect all resident weight arrays for memory accounting.
     pub fn arrays(&self) -> Vec<Array> {
         let mut out = Vec::new();
@@ -228,6 +232,7 @@ pub(crate) fn forward_hidden(
                         .ok_or_else(|| Error::Internal("nemochonk: missing shortcut read".into()))?
                         .try_reshape(&[rows, c.hidden_size])?;
                     let h2 = h.try_reshape(&[rows, c.hidden_size])?;
+                    let _reap_block = crate::moe::reap_bridge::enter_block(i);
                     let y = moe.forward(&h2, &sc, mm)?.try_reshape(&[b, t, c.hidden_size])?;
                     wide_write_diag(&mut streams, conn, &y)?;
                 }

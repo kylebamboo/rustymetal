@@ -153,6 +153,15 @@ impl NemoChonkMoe {
             _ => clamped_relu2(&self.up.forward_with(&hb, &idx, mm)?, self.relu_clamp)?,
         };
         let down_f32 = experts_forward_f32(&self.down, &up_out, &idx, mm)?;
+        let reap_weights = if crate::moe::reap_bridge::is_active() {
+            Some(if self.norm_topk_prob {
+                w.clone()
+            } else {
+                route_v3(&logits, self.top_k, true, &cfg, Some(&self.exp_probs_b), dt)?.1
+            })
+        } else {
+            None
+        };
 
         // Combine FP32 routed latent partials (dot_chain FMA), rounding ONCE to `dt`, then RMSNorm.
         let w_f32 = if w.dtype() == Dtype::F32 { w } else { w.try_astype(Dtype::F32)? };
@@ -165,6 +174,9 @@ impl NemoChonkMoe {
         let shared = lin_forward(&self.shared_down, &sh_a, mm)?.try_astype(dt)?;
 
         let out = shared.try_binary(&routed, BinaryOp::Add)?;
+        if let Some(weights) = reap_weights {
+            crate::moe::reap_bridge::record(&idx, &weights, &down_f32, &out)?;
+        }
         debug_assert_eq!(out.shape(), [rows, d]);
         Ok(out)
     }

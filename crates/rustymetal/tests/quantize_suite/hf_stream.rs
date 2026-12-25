@@ -553,3 +553,83 @@ fn concurrent_runs_to_one_output_leave_one_complete_file() {
         assert_eq!(files, ["a.gguf", "b.gguf", "out.gguf"]);
     }
 }
+
+/// Bound the slab size independently of the fixture so slab boundaries cross expert boundaries.
+struct WholeTensor<'a>(&'a dyn QuantSource);
+
+impl QuantSource for WholeTensor<'_> {
+    fn metadata(&self) -> &[(String, rustymetal::gguf::Value)] {
+        self.0.metadata()
+    }
+    fn tensors(&self) -> &[rustymetal::gguf::TensorInfo] {
+        self.0.tensors()
+    }
+    fn tensor_bytes(&self, i: usize) -> rustymetal::Result<Vec<u8>> {
+        self.0.tensor_bytes(i)
+    }
+    fn input_files(&self) -> Vec<PathBuf> {
+        self.0.input_files()
+    }
+}
+
+struct SmallExpertSlabs<'a>(&'a dyn QuantSource);
+
+impl QuantSource for SmallExpertSlabs<'_> {
+    fn metadata(&self) -> &[(String, rustymetal::gguf::Value)] {
+        self.0.metadata()
+    }
+    fn tensors(&self) -> &[rustymetal::gguf::TensorInfo] {
+        self.0.tensors()
+    }
+    fn tensor_bytes(&self, i: usize) -> rustymetal::Result<Vec<u8>> {
+        self.0.tensor_bytes(i)
+    }
+    fn input_files(&self) -> Vec<PathBuf> {
+        self.0.input_files()
+    }
+    fn visit_tensor_slabs(
+        &self, i: usize, rows: usize, visit: &mut dyn FnMut(&[u8]) -> rustymetal::Result<()>,
+    ) -> rustymetal::Result<()> {
+        let t = &self.tensors()[i];
+        if t.dims.len() == 3 {
+            let rows = rows.min(97);
+            self.0.visit_tensor_slabs(i, rows, &mut |slab| {
+                assert!(slab.len() <= rows * t.row_bytes(), "whole tensor read for {}", t.name);
+                visit(slab)
+            })
+        } else {
+            visit(&self.tensor_bytes(i)?)
+        }
+    }
+}
+
+#[test]
+fn expert_slabs_match_whole_tensor_bytes_across_formats_and_imatrix() {
+    let kind = Kind::Qwen3Moe;
+    let dir = make_dir(kind);
+    let out = tmp("expert-slabs");
+    let converted = out.join("converted.gguf");
+    let opts = convert_opts(&dir, kind);
+    convert_hf_dir(&dir, &converted, &opts).unwrap();
+    let hf = HfSource::open(&dir, &opts).unwrap();
+    let gguf = rustymetal::gguf::Gguf::open(&converted, Device::Cpu).unwrap();
+    let imatrix = imatrix_for(&hf, 0xBAFE);
+    for (qt, ty) in [
+        (QuantType::Q8_0, GgmlType::Q8_0),
+        (QuantType::Q4K, GgmlType::Q4_K),
+        (QuantType::MXFP4MoE, GgmlType::MXFP4),
+    ] {
+        let opts = QuantizeOptions { imatrix: (qt == QuantType::Q4K).then(|| imatrix.clone()), threads: 3, ..Default::default() };
+        let whole = out.join("whole.gguf");
+        let slabs = out.join("slabs.gguf");
+        let report = quantize(&WholeTensor(&hf), &whole, qt, &opts).unwrap();
+        assert!(report.iter().any(|r| r.dims.len() == 3 && r.to == ty));
+        let expected = std::fs::read(&whole).unwrap();
+        assert_eq!(quantize(&SmallExpertSlabs(&hf), &slabs, qt, &opts).unwrap(), report);
+        assert!(std::fs::read(&slabs).unwrap() == expected, "HF {qt:?} slab byte parity");
+        assert_eq!(quantize(&SmallExpertSlabs(&gguf), &slabs, qt, &opts).unwrap(), report);
+        assert!(std::fs::read(&slabs).unwrap() == expected, "GGUF {qt:?} slab byte parity");
+        assert_eq!(quantize_gguf(&converted, &slabs, qt, &opts).unwrap(), report);
+        assert!(std::fs::read(&slabs).unwrap() == expected, "disk GGUF {qt:?} byte parity");
+    }
+}

@@ -4,7 +4,7 @@
 
 use super::super::{PlannedTensor, ferr, unsup};
 use crate::gguf::GgmlType;
-use crate::gguf_write::GgufWriter;
+
 use crate::nemochonk::WIDE_RESIDUAL_STREAMS;
 use crate::{Error, Result};
 use std::fs::File;
@@ -43,7 +43,7 @@ pub(super) enum NcSource {
         v_rows: usize,
     },
     /// Stream per-expert 2-D slices `[E]` into 3-D `[E, rows, cols]` in bounded `<= 1.5 GiB` slabs.
-    ExpertSlabs { experts: Vec<ShardEntry>, rows: usize, cols: usize },
+    ExpertSlabs { experts: Vec<ShardEntry>, rows: usize },
 }
 
 pub(super) fn is_float_dtype(dt: &str) -> bool {
@@ -169,12 +169,9 @@ fn sigmoid_scalar(x: f32) -> f32 {
     reference::ops::div(1.0, reference::ops::add(1.0, reference::math::exp_f32(-x)))
 }
 
-fn stream_direct<W: std::io::Write>(
-    w: &mut GgufWriter<W>,
-    files: &[File],
-    pt: &PlannedTensor,
-    e: &ShardEntry,
-    budget_bytes: usize,
+fn visit_direct(
+    files: &[File], pt: &PlannedTensor, e: &ShardEntry, chunk_elems: usize,
+    visit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let src_elem = src_elem_size(&e.dtype, &pt.hf_name)?;
     if !e.nbytes.is_multiple_of(src_elem) {
@@ -183,10 +180,7 @@ fn stream_direct<W: std::io::Write>(
             pt.hf_name, e.nbytes
         )));
     }
-    let out_elem = pt.ty.dtype().ok_or_else(|| ferr("non-float outtype"))?.size();
-    let chunk_elems = (budget_bytes / src_elem.max(out_elem)).max(1);
-    let chunk_bytes = chunk_elems * src_elem;
-    let _expected = w.begin_tensor()?;
+    let chunk_bytes = chunk_elems.saturating_mul(src_elem);
     let mut raw = vec![0u8; chunk_bytes.min(e.nbytes)];
     let mut off = 0usize;
     while off < e.nbytes {
@@ -201,24 +195,25 @@ fn stream_direct<W: std::io::Write>(
         })?;
         check_raw_finite_at(slice, &e.dtype, &pt.hf_name, off / src_elem)?;
         if same_dtype(&e.dtype, pt.ty) {
-            w.write_tensor_chunk(slice)?;
+            visit(slice)?;
         } else {
             let enc = encode_f32(&decode_f32(slice, &e.dtype, &pt.hf_name)?, pt.ty, &pt.hf_name)?;
-            w.write_tensor_chunk(&enc)?;
+            visit(&enc)?;
         }
         off += n;
     }
-    w.end_tensor()
+    Ok(())
 }
 
-pub(super) fn write_source<W: std::io::Write>(
-    w: &mut GgufWriter<W>,
-    files: &[File],
-    pt: &PlannedTensor,
-    src: &NcSource,
+pub(super) fn visit_source(
+    files: &[File], pt: &PlannedTensor, src: &NcSource, slab_rows: usize,
+    visit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let cols = pt.dims[0].max(1);
+    // Both the source and requested output can use as much as four bytes per element.
+    let rows = slab_rows.clamp(1, (SLAB_BUDGET_BYTES / 4 / cols).max(1));
     match src {
-        NcSource::Direct(e) => stream_direct(w, files, pt, e, SLAB_BUDGET_BYTES),
+        NcSource::Direct(e) => visit_direct(files, pt, e, rows.saturating_mul(cols), visit),
         NcSource::WideSigmoid { entry, scale2 } => {
             let raw = read_exact_entry(files, entry, &pt.hf_name)?;
             let vals: Vec<f32> = decode_f32(&raw, &entry.dtype, &pt.hf_name)?
@@ -228,7 +223,7 @@ pub(super) fn write_source<W: std::io::Write>(
                     if *scale2 { reference::ops::mul(2.0, s) } else { s }
                 })
                 .collect();
-            w.write_tensor(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
+            visit(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
         }
         NcSource::WideRetentionDiag { entry, max_forget } => {
             let raw = read_exact_entry(files, entry, &pt.hf_name)?;
@@ -245,7 +240,7 @@ pub(super) fn write_source<W: std::io::Write>(
                 mat[k * WIDE_RESIDUAL_STREAMS + k] =
                     reference::ops::sub(1.0, reference::ops::mul(*max_forget, sigmoid_scalar(-v[k])));
             }
-            w.write_tensor(&encode_f32(&mat, GgmlType::F32, &pt.name)?)
+            visit(&encode_f32(&mat, GgmlType::F32, &pt.name)?)
         }
         NcSource::SsmNegExp(entry) => {
             let raw = read_exact_entry(files, entry, &pt.hf_name)?;
@@ -259,7 +254,7 @@ pub(super) fn write_source<W: std::io::Write>(
                     Ok(r)
                 })
                 .collect::<Result<_>>()?;
-            w.write_tensor(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
+            visit(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
         }
         NcSource::GdpReorderRows { entry, heads } => {
             let raw = read_exact_entry(files, entry, &pt.hf_name)?;
@@ -270,7 +265,7 @@ pub(super) fn write_source<W: std::io::Write>(
             } else {
                 encode_f32(&decode_f32(&reordered, &entry.dtype, &pt.hf_name)?, pt.ty, &pt.hf_name)?
             };
-            w.write_tensor(&out)
+            visit(&out)
         }
         NcSource::GdpConvCat { q, k, v, heads, k_rows, v_rows } => {
             let rq = read_exact_entry(files, q, &pt.name)?;
@@ -279,66 +274,49 @@ pub(super) fn write_source<W: std::io::Write>(
             let mut vals = decode_f32(&rq, &q.dtype, &pt.name)?;
             vals.extend(decode_f32(&rk, &k.dtype, &pt.name)?);
             vals.extend(decode_f32(&rv, &v.dtype, &pt.name)?);
-            w.write_tensor(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
+            visit(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
         }
-        NcSource::ExpertSlabs { experts, rows, cols } => {
+        NcSource::ExpertSlabs { experts, rows: plane_rows } => {
             if experts.is_empty() {
                 return Err(ferr(format!("{}: empty expert list", pt.name)));
             }
             let out_elem = pt.ty.dtype().ok_or_else(|| ferr("non-float outtype"))?.size();
-            let plane_out = rows
-                .checked_mul(*cols)
-                .and_then(|n| n.checked_mul(out_elem))
-                .ok_or_else(|| ferr("expert plane overflow"))?;
-            let slab_exps = (SLAB_BUDGET_BYTES / plane_out.max(1)).clamp(1, experts.len());
-            let _expected = w.begin_tensor()?;
-            let mut slab_buf = vec![0u8; slab_exps * plane_out];
-            let mut read_buf = Vec::new();
-            for chunk_start in (0..experts.len()).step_by(slab_exps) {
-                let chunk_end = (chunk_start + slab_exps).min(experts.len());
-                let count = chunk_end - chunk_start;
-                // Sort reads by (shard, file_offset) for strictly sequential disk I/O.
-                let mut order: Vec<(usize, u64, usize)> = (0..count)
-                    .map(|slot| {
-                        let e = &experts[chunk_start + slot];
-                        (e.shard, e.file_offset, slot)
-                    })
-                    .collect();
-                order.sort_unstable();
-                for (_, _, slot) in order {
-                    let e = &experts[chunk_start + slot];
-                    read_buf.resize(e.nbytes, 0);
-                    files[e.shard]
-                        .read_exact_at(&mut read_buf, e.file_offset)
-                        .map_err(|err| Error::Io(format!("HF conversion: reading expert {}: {err}", chunk_start + slot)))?;
-                    check_raw_finite(&read_buf, &e.dtype, &pt.name)?;
-                    let dst = &mut slab_buf[slot * plane_out..(slot + 1) * plane_out];
-                    if same_dtype(&e.dtype, pt.ty) {
-                        if read_buf.len() != plane_out {
-                            return Err(ferr(format!(
-                                "{}: expert {} byte length {} != expected {plane_out}",
-                                pt.name,
-                                chunk_start + slot,
-                                read_buf.len()
-                            )));
-                        }
-                        dst.copy_from_slice(&read_buf);
+            let out_row = cols.checked_mul(out_elem).ok_or_else(|| ferr("expert row overflow"))?;
+            let total_rows = experts.len().checked_mul(*plane_rows).ok_or_else(|| ferr("expert row count overflow"))?;
+            let mut slab = vec![0; rows.min(total_rows) * out_row];
+            let mut raw = Vec::new();
+            for first in (0..total_rows).step_by(rows) {
+                let end = first.saturating_add(rows).min(total_rows);
+                let mut reads = Vec::new();
+                for (expert, entry) in experts.iter().enumerate().take((end - 1) / plane_rows + 1).skip(first / plane_rows) {
+                    let plane_start = expert * plane_rows;
+                    let start_row = first.max(plane_start);
+                    let end_row = end.min(plane_start + plane_rows);
+                    let src_row = cols * src_elem_size(&entry.dtype, &pt.name)?;
+                    let pos = entry.file_offset.checked_add(((start_row - plane_start) * src_row) as u64)
+                        .ok_or_else(|| ferr("expert offset overflow"))?;
+                    reads.push((entry.shard, pos, expert, src_row, start_row, end_row));
+                }
+                // Read in shard/offset order and place each span in logical expert order.
+                reads.sort_unstable();
+                for (shard, pos, expert, src_row, start, stop) in reads {
+                    crate::gguf_write::check_interrupt()?;
+                    let entry = &experts[expert];
+                    raw.resize((stop - start) * src_row, 0);
+                    files[shard].read_exact_at(&mut raw, pos)
+                        .map_err(|err| Error::Io(format!("HF conversion: reading expert {expert} at {pos}: {err}")))?;
+                    check_raw_finite_at(&raw, &entry.dtype, &pt.name, (start - expert * plane_rows) * cols)?;
+                    let dst = &mut slab[(start - first) * out_row..(stop - first) * out_row];
+                    if same_dtype(&entry.dtype, pt.ty) {
+                        dst.copy_from_slice(&raw);
                     } else {
-                        let enc = encode_f32(&decode_f32(&read_buf, &e.dtype, &pt.name)?, pt.ty, &pt.name)?;
-                        if enc.len() != plane_out {
-                            return Err(ferr(format!(
-                                "{}: expert {} encoded byte length {} != expected {plane_out}",
-                                pt.name,
-                                chunk_start + slot,
-                                enc.len()
-                            )));
-                        }
-                        dst.copy_from_slice(&enc);
+                        let encoded = encode_f32(&decode_f32(&raw, &entry.dtype, &pt.name)?, pt.ty, &pt.name)?;
+                        dst.copy_from_slice(&encoded);
                     }
                 }
-                w.write_tensor_chunk(&slab_buf[..count * plane_out])?;
+                visit(&slab[..(end - first) * out_row])?;
             }
-            w.end_tensor()
+            Ok(())
         }
     }
 }
@@ -347,7 +325,7 @@ pub(super) fn write_source<W: std::io::Write>(
 mod tests {
     use super::*;
     use crate::gguf::Gguf;
-    use crate::gguf_write::TensorSpec;
+    use crate::gguf_write::{GgufWriter, TensorSpec};
 
     #[test]
     fn stream_direct_multi_chunk_bf16_copy_and_f32_widen_and_zero_rows() -> Result<()> {
@@ -381,7 +359,9 @@ mod tests {
             let mut buf = Vec::new();
             let mut w = GgufWriter::new(&mut buf, &[], specs)?;
             // 16-byte budget forces 5 chunks over 34 input bytes (BF16->BF16 and BF16->F32).
-            stream_direct(&mut w, std::slice::from_ref(&f), &pt, &entry, 16)?;
+            w.begin_tensor()?;
+            visit_direct(std::slice::from_ref(&f), &pt, &entry, 4, &mut |bytes| w.write_tensor_chunk(bytes))?;
+            w.end_tensor()?;
             w.finish()?;
             let out_path = crate::tmp_path::TmpPath::new("nc-direct-out", "gguf");
             std::fs::write(&out_path, &buf).map_err(|e| Error::Io(e.to_string()))?;

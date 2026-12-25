@@ -52,7 +52,7 @@ mod hybrid_moe;
 mod inkling2;
 mod metadata;
 mod mistral4;
-mod nemochonk;
+pub(crate) mod nemochonk;
 mod rope_freqs;
 mod tensors;
 mod tokenizer;

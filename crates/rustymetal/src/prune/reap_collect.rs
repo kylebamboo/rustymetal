@@ -382,9 +382,7 @@ pub(crate) fn tap_nh_moe(
     record_moe_arrays(idx, &w_reap, y, None, out)
 }
 
-pub(crate) fn tap_direct_moe(
-    idx: &Array, w: &Array, y: &Array, down_scale: Option<&Array>, out: &Array,
-) -> Result<()> {
+pub(crate) fn tap_direct_moe(idx: &Array, w: &Array, y: &Array, down_scale: Option<&Array>, out: &Array) -> Result<()> {
     record_moe_arrays(idx, w, y, down_scale, out)
 }
 
@@ -399,22 +397,15 @@ struct LoadedMoeGeometry {
     is_inkling2_loop: bool,
     is_nemotron_h_latent: bool,
 }
-
 impl LoadedMoeGeometry {
     fn plain(arch: &'static str, block_is_moe: Vec<bool>, e: usize, k: usize) -> Result<Self> {
         if e == 0 || !block_is_moe.iter().any(|&m| m) {
             return Err(Error::Unsupported("reap-collect: model has no sparse MoE blocks".into()));
         }
         Ok(Self {
-            default_arch: arch,
-            block_count: block_is_moe.len(),
-            expert_count: e,
-            expert_used_count: k,
-            block_is_moe,
-            moe_mtp_depth: 0,
-            is_gemma4: false,
-            is_inkling2_loop: false,
-            is_nemotron_h_latent: false,
+            default_arch: arch, block_count: block_is_moe.len(), expert_count: e,
+            expert_used_count: k, block_is_moe, moe_mtp_depth: 0,
+            is_gemma4: false, is_inkling2_loop: false, is_nemotron_h_latent: false,
         })
     }
 }
@@ -427,6 +418,11 @@ fn first_moe_pair<'a>(mut it: impl Iterator<Item = &'a FeedForward>) -> Option<(
 }
 
 fn inspect_loaded_model(model: &LlamaModel) -> Result<LoadedMoeGeometry> {
+    if let Some(nc) = &model.nemochonk {
+        let (experts, top_k) = model.moe_geometry();
+        return LoadedMoeGeometry::plain("nemochonk", nc.moe_block_mask(), experts, top_k)
+            .map(|g| LoadedMoeGeometry { is_nemotron_h_latent: true, ..g });
+    }
     if let Some(nh) = &model.nemotron_h {
         let (e, k) = (nh.config.num_experts, nh.config.num_experts_per_tok);
         if nh.config.lfm2.is_some() {
@@ -694,7 +690,8 @@ pub fn collect_reap_path(
             }
         }
         let loaded = g.load_model_with(GgufLoadOptions::default())?;
-        let pad_bc = check_gguf_trailing_blocks(&g, inspect_loaded_model(&loaded)?.block_count)?;
+        let pad_bc = if loaded.nemochonk.is_some() { None }
+            else { check_gguf_trailing_blocks(&g, inspect_loaded_model(&loaded)?.block_count)? };
         (loaded, Tokenizer::from_gguf(&g)?, excl, arch, pad_bc)
     } else {
         if !model_path.is_dir() {

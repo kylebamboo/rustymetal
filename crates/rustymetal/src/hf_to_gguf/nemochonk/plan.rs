@@ -5,9 +5,10 @@ use super::NcHparams;
 use super::io::{NcSource, ShardEntry, is_float_dtype};
 use crate::gguf::GgmlType;
 use crate::nemochonk::WIDE_RESIDUAL_STREAMS;
-use crate::safetensors::{TensorInfo as StTensorInfo, parse_header_from_file};
+use crate::safetensors::{TensorInfo as StTensorInfo, parse_header_from_fd};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::path::PathBuf;
 
 fn strip_nc_prefix(name: &str) -> Option<&str> {
@@ -79,13 +80,14 @@ fn map_block_part(part: &str, is_gdp: bool) -> Option<(&'static str, bool, bool)
 /// Scan shard headers (0 `mmap`), validate `qscale_weight` / float dtypes, and build the GGUF plan.
 pub(super) fn plan_tensors(
     paths: &[PathBuf],
+    files: &mut [File],
     hp: &NcHparams,
     opts: &ConvertOptions,
 ) -> Result<(Vec<PlannedTensor>, Vec<NcSource>)> {
     let mut raw_index: HashMap<String, ShardEntry> = HashMap::new();
     let mut ordered_names: Vec<String> = Vec::new();
-    for (si, p) in paths.iter().enumerate() {
-        let (data_start, infos, _) = parse_header_from_file(p)?;
+    for (si, (p, file)) in paths.iter().zip(files).enumerate() {
+        let (data_start, infos, _) = parse_header_from_fd(file, p)?;
         let mut sorted: Vec<StTensorInfo> = infos;
         sorted.sort_by(|a, b| a.name.cmp(&b.name));
         for t in sorted {
@@ -328,7 +330,7 @@ pub(super) fn plan_tensors(
             vec![cols, rows, hp.num_experts],
             src_dt,
             opts.outtype,
-            NcSource::ExpertSlabs { experts, rows, cols },
+            NcSource::ExpertSlabs { experts, rows },
         );
     }
 

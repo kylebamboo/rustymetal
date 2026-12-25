@@ -293,6 +293,25 @@ fn hf_to_gguf_nemochonk_0ulp_qscale_skip_reorder_and_streaming() {
     assert_eq!(mix[0], 0.95);
     assert_eq!(mix[1], 0.0);
 
+    use rustymetal::gguf_quantize::{HfSource, QuantSource};
+    let source = HfSource::open(&dir, &ConvertOptions::new(GgmlType::BF16)).unwrap();
+    for (i, t) in source.tensors().iter().enumerate() {
+        let mut read = Vec::new();
+        let mut slabs = 0;
+        source.visit_tensor_slabs(i, 3, &mut |raw| {
+            if t.dims.len() == 3 {
+                assert!(raw.len() <= 3 * t.row_bytes());
+            }
+            slabs += 1;
+            read.extend_from_slice(raw);
+            Ok(())
+        }).unwrap();
+        assert_eq!(read, g.raw_bytes(&t.name).unwrap(), "slab parity on {}", t.name);
+        if t.dims.len() == 3 {
+            assert!(slabs > 1);
+        }
+    }
+
     // Load converted GGUF on both CPU & GPU and verify 0-ULP parity!
     let mc = g.load_model().unwrap();
     let mg = Gguf::open(&out_gguf, Device::Gpu).unwrap().load_model().unwrap();
@@ -301,6 +320,13 @@ fn hf_to_gguf_nemochonk_0ulp_qscale_skip_reorder_and_streaming() {
     let lc = mc.forward(&[1, 3, 5, 7, 9], &mut cc, false).unwrap().to_bits().unwrap();
     let lg = mg.forward(&[1, 3, 5, 7, 9], &mut cg, false).unwrap().to_bits().unwrap();
     assert_eq!(lg, lc, "HF-converted NemoChonk GGUF must match 0-ULP GPU == CPU");
+    use rustymetal::prune::reap_collect::{ReapCollectOptions, collect_reap_model};
+    let reap = collect_reap_model(&mc, &[1, 3, 5, 7, 9], &ReapCollectOptions::default()).unwrap();
+    assert!(reap.criterion_meta.nemotron_h_latent_norm);
+    assert!(reap.blocks[0].is_none());
+    let moe = reap.blocks[1].as_ref().unwrap();
+    assert_eq!(moe.token_passes, 5);
+    assert_eq!(moe.fire.iter().sum::<u64>(), 10);
 }
 
 #[test]

@@ -512,9 +512,12 @@ pub(crate) fn encode_qsa_gpu(
 
     let g = h / hkv;
     let base_tgs = tq.saturating_mul(b).saturating_mul(hkv).saturating_mul(g.div_ceil(8));
-    let max_useful_splits = (max_keys / 64).clamp(1, 32);
+    // The NemoChonk DSA kernel review (§3) calls for one BC=16 tile minimum
+    // at low occupancy. 16Q/1KV decode with 2048 keys uses 128 TGs.
+    let (min_keys, max_splits) = if base_tgs <= 4 { (16, 64) } else { (64, 32) };
+    let max_useful_splits = (max_keys / min_keys).clamp(1, max_splits);
     let n_splits = if base_tgs < 256 && max_useful_splits > 1 {
-        256usize.div_ceil(base_tgs.max(1)).min(max_useful_splits).clamp(2, 32)
+        256usize.div_ceil(base_tgs.max(1)).min(max_useful_splits).clamp(2, max_splits)
     } else {
         1
     };

@@ -173,6 +173,63 @@ impl Conversion {
             &self.sources[i],
         )
     }
+
+    /// Stream the 3-D expert layouts without materializing their packed or stacked source tensor.
+    pub(crate) fn visit_tensor_slabs(
+        &self, i: usize, slab_rows: usize, visit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let pt = self.tensors.get(i).ok_or_else(|| Error::InvalidArgument(format!("no tensor {i}")))?;
+        if slab_rows == 0 {
+            return Err(Error::InvalidArgument("quantize: empty tensor slab".into()));
+        }
+        let &[cols, rows, planes] = pt.dims.as_slice() else {
+            return visit(&self.tensor_bytes(i)?);
+        };
+        let read_rows = |shard: usize, name: &str, first_row: usize, row_count: usize, visit: &mut dyn FnMut(&[u8]) -> Result<()>| {
+            let st = &self.shards[shard];
+            let (info, _, image) = st.ple_location(name).ok_or_else(|| ferr(format!("missing tensor {name:?}")))?;
+            let elem_size = info.rustymetal_dtype().ok_or_else(|| unsup(format!("tensor {name:?} has dtype {}", info.dtype)))?.size();
+            for off in (0..row_count).step_by(slab_rows) {
+                crate::gguf_write::check_interrupt()?;
+                let n = slab_rows.min(row_count - off);
+                let start_elem = (first_row + off) * cols;
+                let begin = info.begin + start_elem * elem_size;
+                let end = begin + n * cols * elem_size;
+                if end > info.end {
+                    return Err(ferr(format!("tensor {name:?}: invalid expert row range")));
+                }
+                let raw = image.slice(begin, end)?;
+                let result = decode_finite_f32(raw, &info.dtype, name, start_elem).and_then(|values| {
+                    if same_dtype(&info.dtype, pt.ty) {
+                        visit(raw)
+                    } else {
+                        visit(&encode_dense(&values, pt.ty, name)?)
+                    }
+                });
+                image.release(begin, end);
+                result?;
+            }
+            Ok(())
+        };
+        match &self.sources[i] {
+            TensorSource::ExpertStack2D { experts, .. } => {
+                for (shard, name) in experts {
+                    read_rows(*shard, name, 0, rows, visit)?;
+                }
+                Ok(())
+            }
+            TensorSource::ExpertSlice3D { shard, hf_name, total_rows, row_start, row_end, .. } => {
+                for plane in 0..planes {
+                    read_rows(*shard, hf_name, plane * total_rows + row_start, row_end - row_start, visit)?;
+                }
+                Ok(())
+            }
+            TensorSource::Direct { shard, hf_name } if self.arch != HfArch::Llama => {
+                read_rows(*shard, hf_name, 0, rows * planes, visit)
+            }
+            _ => visit(&self.tensor_bytes(i)?),
+        }
+    }
 }
 
 fn plan_ple_only(dir: &Path, opts: &ConvertOptions, raw_cfg: &Json) -> Result<Conversion> {
@@ -304,7 +361,12 @@ fn decode_checked_f32(shards: &[SafeTensors], shard: usize, hf_name: &str) -> Re
     // one tensor at a time: the copy is all that is needed, so the resident set does not grow
     // with the model
     st.release_tensor_bytes(hf_name);
-    let x: Vec<f32> = match dtype.as_str() {
+    let x = decode_finite_f32(&raw, &dtype, hf_name, 0)?;
+    Ok((x, dtype, raw))
+}
+
+fn decode_finite_f32(raw: &[u8], dtype: &str, hf_name: &str, first: usize) -> Result<Vec<f32>> {
+    let x: Vec<f32> = match dtype {
         "F32" => raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
         "F16" => raw.as_chunks::<2>().0.iter().map(|b| reference::fp::f16_to_f32(u16::from_le_bytes(*b))).collect(),
         "BF16" => raw.as_chunks::<2>().0.iter().map(|b| reference::fp::bf16_to_f32(u16::from_le_bytes(*b))).collect(),
@@ -312,10 +374,10 @@ fn decode_checked_f32(shards: &[SafeTensors], shard: usize, hf_name: &str) -> Re
     };
     if let Some(j) = x.iter().position(|v| !v.is_finite()) {
         return Err(Error::Unsupported(format!(
-            "HF conversion: tensor {hf_name:?} has a non-finite value at {j}"
+            "HF conversion: tensor {hf_name:?} has a non-finite value at {}", first + j
         )));
     }
-    Ok((x, dtype, raw))
+    Ok(x)
 }
 
 fn encode_dense(x: &[f32], ty: GgmlType, name: &str) -> Result<Vec<u8>> {
