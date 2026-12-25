@@ -19,8 +19,8 @@ rejected cotangent to the chosen cotangent in that order (`rejected + chosen`). 
 
 ## 1. Single-Model Zero-Extra-RAM Reference Pass (`DetachedRefGuard`)
 
-For **DPO**, the reference distribution $\pi_{\text{ref}}$ is the frozen base model before adapter
-training:
+For **online DPO** and the default cached mode, the reference distribution $\pi_{\text{ref}}$ is the frozen
+base model before adapter training:
 
 1. Only **one** `LlamaModel` resides in memory (dense safetensors, MLX 4/8-bit, or GGUF).
 2. Before evaluating $\pi_{\text{ref}}$ on a preference batch, `DetachedRefGuard` atomically:
@@ -157,14 +157,16 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
 ## 4. Reference NLL Cache (`--cache-ref-logprobs`)
 
 `rustymetal::dpo::ref_cache` (Cargo-free; streaming `Sha256` digests in 1 MiB file reads; re-exported as
-`rustymetal::dpo::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic}`) lets `dpo-train`
+`rustymetal::dpo::{RefCacheKey, compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic}`) lets `dpo-train`
 replace the per-step `DetachedRefGuard` reference forward of §1 with a verified `*.safetensors` cache.
-`pi_ref` is pinned to `"base"` — the same frozen base model §1 scores; the cache stores the pair's full
-reference pass, not a third distribution.
+The default `pi_ref = "base"` scores the frozen base model (§1). With
+`--ref-from-init-adapter`, `pi_ref = "init_adapter"` scores the base plus the installed
+init adapter and its saved modules. Both modes include any edits already applied to the base.
 
 1. **File contents.** Metadata `format = "rustymetal.dpo-ref-nll"`, `version = "1"`, `num_pairs`,
    `dataset_sha256`, `pairs_sha256`, `delimiters_sha256`, `tokenizer_sha256`, `base_model_sha256`,
-   `init_adapter_sha256` (`"none"` without `--init-adapter`), `pad_id`, `pi_ref = "base"`, `compute_device`;
+   `init_adapter_sha256` (`"none"` without `--init-adapter`), `wsp_patch_sha256`, `pad_id`,
+   `pi_ref` (`"base"` or `"init_adapter"`), `compute_device`;
    tensors `ref_nll_w` / `ref_nll_l` (`F32 [N]`, the §1 sums) and `pair_sha256` (`U32 [N, 8]`).
    `dataset_sha256` is the domain-tagged SHA-256 of the tokenized dataset (prompt lengths, chosen and rejected
    token ids) plus `delimiters_sha256`, `tokenizer_sha256` and `pairs_sha256`; `pairs_sha256` chains each
@@ -173,9 +175,15 @@ reference pass, not a third distribution.
    `tokenizer.json` (HF directory, `Weights::open_dir` selection order) or the single `.gguf` file in 1 MiB
    chunks with a length-prefixed `(name, length)` frame — no path or mtime, so a copied model hits the cache
    and a changed file does not. `init_adapter_sha256` streams `adapter_config.json` and
-   `adapter_model.safetensors` (or `"none"` without `--init-adapter`).
+   `adapter_model.safetensors` (or `"none"` without `--init-adapter`). The attached mode requires
+   an init-adapter digest. `wsp_patch_sha256` defaults to `"none"`. Library callers supplying
+   an applied WSP patch must set the content digest with `with_wsp_patch_sha256`.
 3. **Compute and atomic write.** `compute_ref_nlls` runs `ref_pair_nll_sums` per pair (`DetachedRefGuard`,
-   `no_grad`, §1) and rejects a non-finite sum with `Error::Format`. `save_ref_cache_atomic` validates
+   `no_grad`, §1). `compute_ref_nlls_with_mode` also supports `AttachedInitAdapter`. It requires
+   an installed adapter and temporarily disables activation checkpointing with a guard that
+   restores the previous interval on exit. Both modes run the same NLL operations with no
+   dropout context and materialize each pair before moving to the next. A non-finite sum
+   returns `Error::Format`. `save_ref_cache_atomic` validates
    both NLL arrays as finite `F32 [N]` before creating a temporary file. Non-finite input returns
    `Error::InvalidArgument` with the tensor name and index, preserving any existing cache. The write
    uses a sibling `<file>.tmp.<pid>` file. The cache writer opens the temporary file and calls
@@ -184,8 +192,9 @@ reference pass, not a third distribution.
    attempt to remove the sibling file. The parent directory must already exist and is never synced.
 4. **Fail-closed load.** `load_ref_cache` rejects (never recomputes, never falls back): an unknown,
    duplicate or missing metadata key, a wrong `format`, an empty `compute_device`, or an unparseable
-   `num_pairs` / `pad_id` (`Error::Format`); a `version` or `pi_ref` other than `1` / `base`
-   (`Error::Unsupported`); `num_pairs`, `pad_id` or any of the six digests (`Error::InvalidArgument`,
+   `num_pairs` / `pad_id` (`Error::Format`); a `version` other than `1` or a `pi_ref` outside
+   `base` and `init_adapter` (`Error::Unsupported`); a mismatch in `num_pairs`, `pad_id`, `pi_ref`
+   or any of the seven digests (`Error::InvalidArgument`,
    naming the field and, for a digest, a 16-character prefix — never token ids); an extra, missing,
    wrong-dtype or wrong-shape tensor or a `pair_sha256` byte length disagreeing with `[N, 8]`, or a
    non-finite `ref_nll_w` / `ref_nll_l` (`Error::Format`); a `pair_sha256` row differing from the key
@@ -194,7 +203,8 @@ reference pass, not a third distribution.
    scalar values by `char_indices` (never a byte index), so non-ASCII metadata cannot panic.
    The Safetensors reader rejects a short header, malformed header JSON, or a tensor range extending
    past the data section with `Error::Format`. Cache read errors include the cache path and
-   `--cache-ref-logprobs` in the diagnostic.
+   `--cache-ref-logprobs` in the diagnostic. Existing caches without `wsp_patch_sha256` require
+   explicit regeneration with `--rewrite-ref-logprobs`.
 5. **Trainer binding.** `DpoTrainer::with_ref_cache(ref_w, ref_l)` accepts only `PreferenceLossKind::Dpo`,
    `F32` 1-D arrays of equal non-zero length on one device matching the model and optimizer, and finite
    values. Once installed, `step_batch_indexed` / `accumulate_indexed` / `step_accum_indexed` gather the
@@ -206,7 +216,15 @@ reference pass, not a third distribution.
    `--cache-ref-logprobs`). Both are refused before load with `--loss simpo|orpo`. When a cache is
    installed the per-step reference forward is skipped and the loop steps with `step_batch_indexed`
    (`accum == 1`) or `step_accum_indexed`. Cache hit / computation reports a key short id
-   (`RefCacheKey::short_id`, 16 hex), not the dataset.
+   (`RefCacheKey::short_id`, 16 hex) and `pi_ref`.
+7. **Attached init adapter.** `--ref-from-init-adapter` requires DPO, `--init-adapter DIR`
+   and `--cache-ref-logprobs FILE`. The CLI installs the init adapter and binds the cache
+   before optimizer updates. For a fresh run with dropout and label smoothing both zero,
+   before the first optimizer update it evaluates the policy loss on the first micro-batch
+   with the corresponding cached reference rows. The loss must satisfy
+   `abs(loss0 - f32::consts::LN_2) <= 5e-3`. A mismatch returns `Error::Internal` before
+   training or adapter export. The CPU parity fixture uses `< 1e-4` for the attached reference
+   and verifies the detached reference differs from `ln(2)` by `> 0.05`.
 
 Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
 `crates/rustymetal/tests/cli_suite/refusals.rs`) pin a 0-ULP live → save → load round trip and GPU ↔ CPU load, 3-step

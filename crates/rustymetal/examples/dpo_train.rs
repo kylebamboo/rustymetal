@@ -3,8 +3,10 @@
 //! DoRA, QDoRA, and LoRA+ adapters (`docs/FP_CONTRACT_DPO.md`).
 
 use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
-use rustymetal::dpo::ref_cache::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic};
-use rustymetal::dpo::{DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind};
+use rustymetal::dpo::{
+    DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind, RefCacheKey, RefPolicyMode,
+    compute_ref_nlls_with_mode, load_ref_cache, preference_batch_loss, save_ref_cache_atomic,
+};
 use rustymetal::lora::{
     Ia3Config, LoraAdapter, LoraConfig, TrainShape, estimate_memory, estimate_memory_for,
     parse_merge_dtype, save_merged_checkpoint,
@@ -12,7 +14,7 @@ use rustymetal::lora::{
 use rustymetal::nn::LlamaModel;
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Device, Error, Result};
+use rustymetal::{Array, Device, Error, Result};
 use std::time::Instant;
 
 const BUILTIN_PREFS: [(&str, &str, &str); 3] = [
@@ -46,6 +48,7 @@ preference loss options:
   --lambda L                       Preference log-odds weight >= 0 for orpo (default: 0.1)
   --label-smoothing EPS            cDPO label smoothing in [0, 0.5) for dpo/simpo (default: 0.0)
   --init-adapter DIR               Optional SFT warm-start adapter loaded before preference training
+  --ref-from-init-adapter          Score the frozen init adapter (requires --loss dpo, --init-adapter, and --cache-ref-logprobs)
   --cache-ref-logprobs FILE        Load-or-create fail-closed F32 reference NLL cache (.safetensors, --loss dpo only)
   --rewrite-ref-logprobs           Recompute and atomically replace --cache-ref-logprobs (requires --cache-ref-logprobs)
   --raw                            Encode prompt/chosen/rejected without a chat template
@@ -99,9 +102,35 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--ref-from-init-adapter] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
+}
+
+fn check_step0_ref_parity(
+    model: &LlamaModel,
+    batch: &PreferenceBatch,
+    indices: &[usize],
+    cfg: &DpoConfig,
+    refs: &(Array, Array),
+) -> Result<()> {
+    let indices: Vec<u32> = indices
+        .iter()
+        .map(|&i| u32::try_from(i).map_err(|_| Error::InvalidArgument(format!("pair index {i} overflows u32"))))
+        .collect::<Result<_>>()?;
+    let rows = Array::from_indices(&indices, &[batch.len()], model.device)?;
+    let gather = |nlls: &Array| {
+        nlls.try_reshape(&[nlls.shape()[0], 1])?.try_take_rows(&rows)?.try_reshape(&[batch.len()])
+    };
+    let (rw, rl) = (gather(&refs.0)?, gather(&refs.1)?);
+    let loss = preference_batch_loss(model, batch, cfg, Some((&rw, &rl)))?.to_vec()?[0];
+    let delta = (loss - std::f32::consts::LN_2).abs();
+    if !delta.is_finite() || delta > 5e-3 {
+        return Err(Error::Internal(format!(
+            "--ref-from-init-adapter Step-0 loss {loss} differs from ln(2) by {delta} (tolerance 5e-3)"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_layers(spec: &str, num_layers: usize) -> std::result::Result<Vec<usize>, String> {
@@ -178,6 +207,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut beta_opt, mut gamma_opt, mut lambda_opt, mut smooth_opt) = (None::<f32>, None::<f32>, None::<f32>, None::<f32>);
     let (mut init_adapter, mut raw_mode) = (None::<String>, false);
     let (mut cache_ref_logprobs, mut rewrite_ref_logprobs) = (None::<String>, false);
+    let mut ref_from_init_adapter = false;
     let (mut batch, mut accum) = (1usize, 1usize);
     let (mut cpu, mut low_mem, mut data, mut out, mut model_path) = (false, false, None::<String>, None::<String>, None::<String>);
     let (mut targets_spec, mut layers_spec) = (None::<String>, None::<String>);
@@ -237,6 +267,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--lambda" => lambda_opt = Some(num(val("a non-negative number")) as f32),
             "--label-smoothing" => smooth_opt = Some(num(val("a number in [0, 0.5)")) as f32),
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
+            "--ref-from-init-adapter" => ref_from_init_adapter = true,
             "--loraplus-lr-ratio" => loraplus_lr_ratio = num(val("a positive ratio")) as f32,
             "--save-merged" => save_merged = Some(val("a directory")),
             "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
@@ -331,6 +362,17 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     if merged_dtype.is_some() && save_merged.is_none() {
         return Err(Error::InvalidArgument("--merged-dtype requires --save-merged <dir>".into()));
+    }
+    if ref_from_init_adapter {
+        if loss_kind != PreferenceLossKind::Dpo {
+            return Err(Error::InvalidArgument("--ref-from-init-adapter is only valid with --loss dpo".into()));
+        }
+        if init_adapter.is_none() {
+            return Err(Error::InvalidArgument("--ref-from-init-adapter requires --init-adapter <dir>".into()));
+        }
+        if cache_ref_logprobs.is_none() {
+            return Err(Error::InvalidArgument("--ref-from-init-adapter requires --cache-ref-logprobs <file>".into()));
+        }
     }
     if cache_ref_logprobs.is_some() && loss_kind != PreferenceLossKind::Dpo {
         return Err(Error::InvalidArgument("--cache-ref-logprobs is only valid with --loss dpo".into()));
@@ -499,25 +541,30 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
     model.checkpoint_every = checkpoint_every;
     let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+    let mut step0_refs = None;
     if let Some(cache_path_str) = &cache_ref_logprobs {
         let cache_path = std::path::Path::new(cache_path_str);
         let init_dir = init_adapter.as_deref().map(std::path::Path::new);
-        let key = RefCacheKey::from_model_path(&pairs, &delim, raw_mode, path, init_dir, pad)?;
+        let mode = if ref_from_init_adapter { RefPolicyMode::AttachedInitAdapter } else { RefPolicyMode::BaseDetached };
+        let key = RefCacheKey::from_model_path(&pairs, &delim, raw_mode, path, init_dir, pad)?.with_ref_mode(mode)?;
         let existed = cache_path.symlink_metadata().is_ok();
         let (ref_w, ref_l) = if existed && !rewrite_ref_logprobs {
             let loaded = load_ref_cache(cache_path, &key, device)?;
-            eprintln!("ref logprobs: cache hit {cache_path_str} ({} pairs, key {}…)", pairs.len(), key.short_id());
+            eprintln!("ref logprobs: cache hit {cache_path_str} ({} pairs, pi_ref = {}, key {}…)", pairs.len(), key.pi_ref, key.short_id());
             loaded
         } else {
-            let (rw, rl) = compute_ref_nlls(&mut model, &pairs, pad)?;
+            let (rw, rl) = compute_ref_nlls_with_mode(&mut model, &pairs, pad, mode)?;
             save_ref_cache_atomic(cache_path, &rw, &rl, &key, device)?;
             if rewrite_ref_logprobs && existed {
-                eprintln!("ref logprobs: recomputed {} pair(s), replaced {cache_path_str} (key {}…)", pairs.len(), key.short_id());
+                eprintln!("ref logprobs: recomputed {} pair(s), replaced {cache_path_str} (pi_ref = {}, key {}…)", pairs.len(), key.pi_ref, key.short_id());
             } else {
-                eprintln!("ref logprobs: computed {} pair(s) with pi_ref = base, wrote {cache_path_str} (key {}…)", pairs.len(), key.short_id());
+                eprintln!("ref logprobs: computed {} pair(s) with pi_ref = {}, wrote {cache_path_str} (key {}…)", pairs.len(), key.pi_ref, key.short_id());
             }
             (rw, rl)
         };
+        if ref_from_init_adapter && active_cfg.dropout == 0.0 && dpo_cfg.label_smoothing == 0.0 && steps > 0 {
+            step0_refs = Some((ref_w.clone(), ref_l.clone()));
+        }
         trainer = trainer.with_ref_cache(ref_w, ref_l)?;
     }
 
@@ -532,6 +579,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             let sub = idxs.iter().map(|&i| pairs[i].clone()).collect();
             next += batch;
             mbs.push((PreferenceBatch::new(sub, pad)?, idxs));
+        }
+        if let Some(refs) = step0_refs.take() {
+            check_step0_ref_parity(&model, &mbs[0].0, &mbs[0].1, &dpo_cfg, &refs)?;
         }
         let rows: usize = mbs.iter().map(|(b, _)| b.forward_rows()).sum();
         let step_lr = sched.lr_at(s);

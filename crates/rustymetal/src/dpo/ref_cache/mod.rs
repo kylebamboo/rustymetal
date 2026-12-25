@@ -1,0 +1,355 @@
+//! Fail-closed, 0-ULP reference NLL cache (`*.safetensors`) for DPO.
+//!
+//! Stores per-pair reference negative log-likelihood sums `ref_nll_w` and `ref_nll_l` (`F32 [N]`)
+//! plus per-pair tokenization digests `pair_sha256` (`U32 [N, 8]`) alongside full streaming
+//! SHA-256 provenance metadata (`format = "rustymetal.dpo-ref-nll"`, `version = "1"`).
+//! Any key, schema, version, dtype, shape, finiteness, or digest mismatch fails closed without
+//! silent recompute, live fallback, or overwrite.
+
+use super::{PreferenceBatch, PreferencePair, RefPolicyMode, policy_pair_nll_sums};
+use crate::nn::LlamaModel;
+use crate::safetensors::{self, SafeTensors};
+use crate::{Array, Device, Dtype, Error, Result};
+use std::collections::HashMap;
+use std::path::Path;
+
+mod key;
+
+use key::{validate_pi_ref, words_to_hex};
+pub use key::{
+    FORMAT, NONE_SHA256, PI_REF_BASE, PI_REF_INIT_ADAPTER, RefCacheKey, VERSION, delimiters_sha256,
+    init_adapter_sha256, model_and_tokenizer_sha256, pair_digest, pair_digest_words,
+};
+
+const REQUIRED_META_KEYS: [&str; 13] = [
+    "format",
+    "version",
+    "num_pairs",
+    "dataset_sha256",
+    "pairs_sha256",
+    "delimiters_sha256",
+    "tokenizer_sha256",
+    "base_model_sha256",
+    "init_adapter_sha256",
+    "wsp_patch_sha256",
+    "pad_id",
+    "pi_ref",
+    "compute_device",
+];
+
+const REQUIRED_TENSORS: [&str; 3] = ["ref_nll_w", "ref_nll_l", "pair_sha256"];
+
+/// Evaluate frozen base-model reference NLL sums `(ref_nll_w, ref_nll_l)` (`F32 [N]` each) over
+/// `pairs` (`DetachedRefGuard`, `pi_ref = base`, `no_grad`, 0-ULP).
+pub fn compute_ref_nlls(model: &mut LlamaModel, pairs: &[PreferencePair], pad_id: u32) -> Result<(Array, Array)> {
+    compute_ref_nlls_with_mode(model, pairs, pad_id, RefPolicyMode::BaseDetached)
+}
+
+/// Evaluate and materialize frozen reference NLL sums one pair at a time.
+/// For the attached mode, call after installing the init adapter and before training.
+pub fn compute_ref_nlls_with_mode(
+    model: &mut LlamaModel,
+    pairs: &[PreferencePair],
+    pad_id: u32,
+    mode: RefPolicyMode,
+) -> Result<(Array, Array)> {
+    if pairs.is_empty() {
+        return Err(Error::InvalidArgument("cannot compute reference NLLs for an empty preference dataset".into()));
+    }
+    let n = pairs.len();
+    let mut rw_vals = Vec::with_capacity(n);
+    let mut rl_vals = Vec::with_capacity(n);
+    for (i, p) in pairs.iter().enumerate() {
+        let batch = PreferenceBatch::new(vec![p.clone()], pad_id)?;
+        let (rw, rl) = policy_pair_nll_sums(model, &batch, mode)?;
+        let wb = rw.to_bits()?;
+        let lb = rl.to_bits()?;
+        if wb.len() != 1 || lb.len() != 1 {
+            return Err(Error::Internal(format!("policy_pair_nll_sums returned unexpected lengths ({}, {})", wb.len(), lb.len())));
+        }
+        let w = f32::from_bits(wb[0]);
+        let l = f32::from_bits(lb[0]);
+        if !w.is_finite() || !l.is_finite() {
+            return Err(Error::Format(format!("computed non-finite reference NLL at pair {i} (ref_nll_w={w}, ref_nll_l={l})")));
+        }
+        rw_vals.push(w);
+        rl_vals.push(l);
+    }
+    let dev = model.device;
+    Ok((Array::from_slice(&rw_vals, &[n], dev)?, Array::from_slice(&rl_vals, &[n], dev)?))
+}
+
+fn validate_ref_array_for_save(name: &str, arr: &Array, expected_len: usize) -> Result<()> {
+    if arr.dtype() != Dtype::F32 {
+        return Err(Error::InvalidArgument(format!("ref cache tensor {name:?} must be F32, got {:?}", arr.dtype())));
+    }
+    if arr.shape() != [expected_len] {
+        return Err(Error::InvalidArgument(format!("ref cache tensor {name:?} must have shape [{expected_len}], got {:?}", arr.shape())));
+    }
+    let vals = arr.to_vec()?;
+    if let Some((i, &v)) = vals.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(Error::InvalidArgument(format!("ref cache tensor {name:?} contains non-finite value {v} at index {i}")));
+    }
+    Ok(())
+}
+
+/// Atomically write `(ref_w, ref_l)` and `key` metadata + `pair_sha256` to `path` by syncing a
+/// sibling `<file>.tmp.<pid>` file before renaming it over `path`. The parent directory must
+/// already exist. On a write, sync, or rename error, attempt to remove the temporary file.
+pub fn save_ref_cache_atomic(
+    path: &Path,
+    ref_w: &Array,
+    ref_l: &Array,
+    key: &RefCacheKey,
+    compute_device: Device,
+) -> Result<()> {
+    save_ref_cache_atomic_with_sync(path, ref_w, ref_l, key, compute_device, |tmp| {
+        let io = |e| Error::Io(format!("{}: {e}", tmp.display()));
+        let file = std::fs::File::open(tmp).map_err(io)?;
+        file.sync_all().map_err(io)
+    })
+}
+
+fn save_ref_cache_atomic_with_sync(
+    path: &Path,
+    ref_w: &Array,
+    ref_l: &Array,
+    key: &RefCacheKey,
+    compute_device: Device,
+    sync_tmp: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    if key.num_pairs == 0 {
+        return Err(Error::InvalidArgument("cannot save DPO ref cache with 0 pairs".into()));
+    }
+    key.validate_ref_mode()?;
+    if key.pair_words.len() != key.num_pairs.saturating_mul(8) {
+        return Err(Error::InvalidArgument(format!(
+            "pair_sha256 words length {} != {} * 8",
+            key.pair_words.len(),
+            key.num_pairs
+        )));
+    }
+    validate_ref_array_for_save("ref_nll_w", ref_w, key.num_pairs)?;
+    validate_ref_array_for_save("ref_nll_l", ref_l, key.num_pairs)?;
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| Error::InvalidArgument(format!("{}: cache path must name a file", path.display())))?;
+    if path.is_dir() {
+        return Err(Error::Io(format!("{}: path is a directory", path.display())));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(Error::Io(format!("{}: parent directory {} does not exist", path.display(), parent.display())));
+    }
+
+    let pair_arr = Array::from_indices(&key.pair_words, &[key.num_pairs, 8], Device::Cpu)?;
+    let num_pairs_s = key.num_pairs.to_string();
+    let pad_id_s = key.pad_id.to_string();
+    let dev_s = format!("{compute_device:?}");
+    let metadata = [
+        ("format", FORMAT),
+        ("version", VERSION),
+        ("num_pairs", num_pairs_s.as_str()),
+        ("dataset_sha256", key.dataset_sha256.as_str()),
+        ("pairs_sha256", key.pairs_sha256.as_str()),
+        ("delimiters_sha256", key.delimiters_sha256.as_str()),
+        ("tokenizer_sha256", key.tokenizer_sha256.as_str()),
+        ("base_model_sha256", key.base_model_sha256.as_str()),
+        ("init_adapter_sha256", key.init_adapter_sha256.as_str()),
+        ("wsp_patch_sha256", key.wsp_patch_sha256.as_str()),
+        ("pad_id", pad_id_s.as_str()),
+        ("pi_ref", key.pi_ref.as_str()),
+        ("compute_device", dev_s.as_str()),
+    ];
+
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+
+    let res = (|| -> Result<()> {
+        safetensors::save(&tmp, &[("ref_nll_w", ref_w), ("ref_nll_l", ref_l), ("pair_sha256", &pair_arr)], &metadata)?;
+        sync_tmp(&tmp)?;
+        std::fs::rename(&tmp, path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn prefix16(s: &str) -> &str {
+    s.char_indices().nth(16).map_or(s, |(i, _)| &s[..i])
+}
+
+fn prefix_err(pfx: &str, e: Error) -> Error {
+    match e {
+        Error::InvalidArgument(m) => Error::InvalidArgument(format!("{pfx}{m}")),
+        Error::Unsupported(m) => Error::Unsupported(format!("{pfx}{m}")),
+        Error::Format(m) => Error::Format(format!("{pfx}{m}")),
+        Error::Io(m) => Error::Io(format!("{pfx}{m}")),
+        Error::Internal(m) => Error::Internal(format!("{pfx}{m}")),
+        other => other,
+    }
+}
+
+fn read_f32_tensor(st: &SafeTensors, name: &str, n: usize, pfx: &str) -> Result<Vec<f32>> {
+    let info = st.info(name).ok_or_else(|| Error::Format(format!("{pfx}missing required tensor {name:?}")))?;
+    if info.dtype != "F32" {
+        return Err(Error::Format(format!("{pfx}tensor {name:?} has dtype {} (expected F32)", info.dtype)));
+    }
+    if info.shape != [n] {
+        return Err(Error::Format(format!("{pfx}tensor {name:?} has shape {:?} (expected [{n}])", info.shape)));
+    }
+    let raw = st.raw_bytes(name).map_err(|e| prefix_err(pfx, e))?;
+    if raw.len() != n * 4 {
+        return Err(Error::Format(format!("{pfx}tensor {name:?} byte length {} != {}", raw.len(), n * 4)));
+    }
+    let mut vals = Vec::with_capacity(n);
+    for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+        let v = f32::from_le_bytes(*chunk);
+        if !v.is_finite() {
+            return Err(Error::Format(format!("{pfx}tensor {name:?} contains non-finite value {v} at index {i}")));
+        }
+        vals.push(v);
+    }
+    Ok(vals)
+}
+
+/// Fail-closed load and full verification of a DPO reference NLL cache file.
+/// Returns owned `(ref_nll_w, ref_nll_l)` (`F32 [N]` on `device`). Never recomputes or falls back.
+pub fn load_ref_cache(path: &Path, key: &RefCacheKey, device: Device) -> Result<(Array, Array)> {
+    let pfx = format!("--cache-ref-logprobs {}: ", path.display());
+    if key.num_pairs == 0 {
+        return Err(Error::InvalidArgument(format!("{pfx}dataset has 0 preference pairs")));
+    }
+    key.validate_ref_mode().map_err(|e| prefix_err(&pfx, e))?;
+    if key.pair_words.len() != key.num_pairs.saturating_mul(8) {
+        return Err(Error::InvalidArgument(format!(
+            "{pfx}pair_sha256 words length {} != {} * 8",
+            key.pair_words.len(),
+            key.num_pairs
+        )));
+    }
+    let st = SafeTensors::open(path, Device::Cpu).map_err(|e| prefix_err(&pfx, e))?;
+
+    let mut meta: HashMap<&str, &str> = HashMap::with_capacity(st.metadata().len());
+    for (k, v) in st.metadata() {
+        if !REQUIRED_META_KEYS.contains(&k.as_str()) {
+            return Err(Error::Format(format!("{pfx}unexpected metadata key {k:?}")));
+        }
+        if meta.insert(k.as_str(), v.as_str()).is_some() {
+            return Err(Error::Format(format!("{pfx}duplicate metadata key {k:?}")));
+        }
+    }
+    let req = |name: &str| -> Result<&str> {
+        meta.get(name)
+            .copied()
+            .ok_or_else(|| Error::Format(format!("{pfx}missing required metadata key {name:?}")))
+    };
+
+    let fmt = req("format")?;
+    if fmt != FORMAT {
+        return Err(Error::Format(format!("{pfx}unexpected format {fmt:?} (expected {FORMAT:?})")));
+    }
+    let ver = req("version")?;
+    if ver != VERSION {
+        return Err(Error::Unsupported(format!("{pfx}schema version {ver:?} is not supported (expected version {VERSION:?})")));
+    }
+    let pi_ref = req("pi_ref")?;
+    validate_pi_ref(pi_ref).map_err(|e| prefix_err(&pfx, e))?;
+    let compute_device = req("compute_device")?;
+    if compute_device.is_empty() {
+        return Err(Error::Format(format!("{pfx}empty metadata key \"compute_device\"")));
+    }
+
+    let num_pairs_s = req("num_pairs")?;
+    let cached_n: usize = num_pairs_s
+        .parse()
+        .map_err(|_| Error::Format(format!("{pfx}invalid metadata key \"num_pairs\" value {num_pairs_s:?}")))?;
+    if cached_n != key.num_pairs {
+        return Err(Error::InvalidArgument(format!(
+            "{pfx}cache has {cached_n} pair(s) but the dataset has {} pair(s) (field num_pairs)",
+            key.num_pairs
+        )));
+    }
+
+    let pad_s = req("pad_id")?;
+    let cached_pad: u32 = pad_s
+        .parse()
+        .map_err(|_| Error::Format(format!("{pfx}invalid metadata key \"pad_id\" value {pad_s:?}")))?;
+    if cached_pad != key.pad_id {
+        return Err(Error::InvalidArgument(format!(
+            "{pfx}cache key mismatch on pad_id (cached {cached_pad}, current {}); delete the file or pass --rewrite-ref-logprobs to regenerate",
+            key.pad_id
+        )));
+    }
+
+    for (field, want) in [
+        ("pi_ref", key.pi_ref.as_str()),
+        ("base_model_sha256", key.base_model_sha256.as_str()),
+        ("init_adapter_sha256", key.init_adapter_sha256.as_str()),
+        ("wsp_patch_sha256", key.wsp_patch_sha256.as_str()),
+        ("tokenizer_sha256", key.tokenizer_sha256.as_str()),
+        ("delimiters_sha256", key.delimiters_sha256.as_str()),
+        ("dataset_sha256", key.dataset_sha256.as_str()),
+        ("pairs_sha256", key.pairs_sha256.as_str()),
+    ] {
+        let got = req(field)?;
+        if got != want {
+            return Err(Error::InvalidArgument(format!(
+                "{pfx}cache key mismatch on {field} (cached {}, current {}); delete the file or pass --rewrite-ref-logprobs to regenerate",
+                prefix16(got),
+                prefix16(want)
+            )));
+        }
+    }
+
+    for info in st.tensors() {
+        if !REQUIRED_TENSORS.contains(&info.name.as_str()) {
+            return Err(Error::Format(format!("{pfx}unexpected extra tensor {:?}", info.name)));
+        }
+    }
+    for name in REQUIRED_TENSORS {
+        if st.info(name).is_none() {
+            return Err(Error::Format(format!("{pfx}missing required tensor {name:?}")));
+        }
+    }
+
+    let n = key.num_pairs;
+    let p_info = st.info("pair_sha256").ok_or_else(|| Error::Format(format!("{pfx}missing required tensor \"pair_sha256\"")))?;
+    if p_info.dtype != "U32" {
+        return Err(Error::Format(format!("{pfx}tensor \"pair_sha256\" has dtype {} (expected U32)", p_info.dtype)));
+    }
+    if p_info.shape != [n, 8] {
+        return Err(Error::Format(format!("{pfx}tensor \"pair_sha256\" has shape {:?} (expected [{n}, 8])", p_info.shape)));
+    }
+    let p_raw = st.raw_bytes("pair_sha256").map_err(|e| prefix_err(&pfx, e))?;
+    if p_raw.len() != n * 8 * 4 {
+        return Err(Error::Format(format!("{pfx}tensor \"pair_sha256\" byte length {} != {}", p_raw.len(), n * 8 * 4)));
+    }
+    let got_words: Vec<u32> = p_raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    for i in 0..n {
+        let got_row = &got_words[i * 8..(i + 1) * 8];
+        let want_row = &key.pair_words[i * 8..(i + 1) * 8];
+        if got_row != want_row {
+            let got_hex = words_to_hex(got_row);
+            let want_hex = words_to_hex(want_row);
+            return Err(Error::InvalidArgument(format!(
+                "{pfx}cache key mismatch on pair_sha256[{i}] (cached {}, current {}); delete the file or pass --rewrite-ref-logprobs to regenerate",
+                prefix16(&got_hex),
+                prefix16(&want_hex)
+            )));
+        }
+    }
+
+    let rw_vals = read_f32_tensor(&st, "ref_nll_w", n, &pfx)?;
+    let rl_vals = read_f32_tensor(&st, "ref_nll_l", n, &pfx)?;
+    Ok((Array::from_slice(&rw_vals, &[n], device)?, Array::from_slice(&rl_vals, &[n], device)?))
+}
+
+#[cfg(test)]
+mod tests;

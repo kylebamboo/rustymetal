@@ -1,7 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::dpo::chat::ChatDelimiters;
+use crate::dpo::{DpoConfig, preference_batch_loss};
+use crate::lora::{LoraAdapter, LoraConfig};
+use crate::nn::{Config, Weights};
 use crate::tmp_path::TmpPath;
+use reference::rng::Rng;
+use std::path::PathBuf;
 
 fn sample_pairs() -> Vec<PreferencePair> {
     vec![
@@ -140,6 +146,7 @@ fn fail_closed_on_every_metadata_schema_dtype_shape_nan_and_pair_digest_mismatch
             ("pad_id".into(), "0".into()),
             ("pi_ref".into(), PI_REF_BASE.into()),
             ("compute_device".into(), "Cpu".into()),
+            ("wsp_patch_sha256".into(), NONE_SHA256.into()),
         ]
     };
     let save_custom = |name: &str, tensors: &[(&str, &Array)], meta: &[(String, String)]| -> PathBuf {
@@ -155,7 +162,7 @@ fn fail_closed_on_every_metadata_schema_dtype_shape_nan_and_pair_digest_mismatch
     let p = save_custom("ver2.st", &[("ref_nll_w", &rw), ("ref_nll_l", &rl), ("pair_sha256", &pair_arr)], &m);
     assert!(matches!(load_ref_cache(&p, &key, Device::Cpu), Err(Error::Unsupported(s)) if s.contains("version")));
 
-    // 2. pi_ref != "base" -> Unsupported naming pi_ref
+    // 2. Unknown pi_ref -> Unsupported naming pi_ref
     let mut m = base_meta();
     m[10].1 = "pi_SFT".into();
     let p = save_custom("pisft.st", &[("ref_nll_w", &rw), ("ref_nll_l", &rl), ("pair_sha256", &pair_arr)], &m);
@@ -167,10 +174,12 @@ fn fail_closed_on_every_metadata_schema_dtype_shape_nan_and_pair_digest_mismatch
     let p = save_custom("badfmt.st", &[("ref_nll_w", &rw), ("ref_nll_l", &rl), ("pair_sha256", &pair_arr)], &m);
     assert!(matches!(load_ref_cache(&p, &key, Device::Cpu), Err(Error::Format(s)) if s.contains("format")));
 
-    let mut m = base_meta();
-    m.retain(|(k, _)| k != "tokenizer_sha256");
-    let p = save_custom("missmeta.st", &[("ref_nll_w", &rw), ("ref_nll_l", &rl), ("pair_sha256", &pair_arr)], &m);
-    assert!(matches!(load_ref_cache(&p, &key, Device::Cpu), Err(Error::Format(s)) if s.contains("tokenizer_sha256")));
+    for field in ["tokenizer_sha256", "wsp_patch_sha256"] {
+        let mut m = base_meta();
+        m.retain(|(k, _)| k != field);
+        let p = save_custom("missmeta.st", &[("ref_nll_w", &rw), ("ref_nll_l", &rl), ("pair_sha256", &pair_arr)], &m);
+        assert!(matches!(load_ref_cache(&p, &key, Device::Cpu), Err(Error::Format(s)) if s.contains(field)));
+    }
 
     let mut m = base_meta();
     m.push(("unexpected_key".into(), "1".into()));
@@ -263,5 +272,168 @@ fn fail_closed_on_every_metadata_schema_dtype_shape_nan_and_pair_digest_mismatch
     assert!(matches!(
         load_ref_cache(&good_path, &bad_key, Device::Cpu),
         Err(Error::InvalidArgument(s)) if s.contains("pair_sha256 words length")
+    ));
+}
+
+fn init_adapter_key(pairs: &[PreferencePair], adapter_hash: String) -> RefCacheKey {
+    RefCacheKey::from_parts(
+        pairs,
+        &ChatDelimiters::raw(),
+        true,
+        "1".repeat(64),
+        "2".repeat(64),
+        adapter_hash,
+        0,
+    )
+    .unwrap()
+}
+
+#[test]
+fn reference_cache_isolates_policy_mode_and_wsp_patch() {
+    let pairs = sample_pairs();
+    let empty = init_adapter_key(&pairs, NONE_SHA256.into());
+    assert!(matches!(
+        empty.with_ref_mode(RefPolicyMode::AttachedInitAdapter),
+        Err(Error::InvalidArgument(msg)) if msg == "pi_ref init_adapter requires an init_adapter_sha256 digest"
+    ));
+    let base = init_adapter_key(&pairs, "3".repeat(64));
+    let attached = base.clone().with_ref_mode(RefPolicyMode::AttachedInitAdapter).unwrap();
+    let patched = attached.clone().with_wsp_patch_sha256("4".repeat(64));
+    assert_eq!(base.pi_ref, PI_REF_BASE);
+    assert_eq!(attached.pi_ref, PI_REF_INIT_ADAPTER);
+    assert_eq!(attached.wsp_patch_sha256, NONE_SHA256);
+    assert_ne!(base.short_id(), attached.short_id());
+    assert_ne!(attached.short_id(), patched.short_id());
+
+    let root = TmpPath::dir("dpo-ref-mode", "root");
+    let path = root.join("refs.safetensors");
+    let refs = Array::from_slice(&[1.0, 2.0], &[2], Device::Cpu).unwrap();
+    for (key, wrong) in [(&base, &attached), (&attached, &base)] {
+        save_ref_cache_atomic(&path, &refs, &refs, key, Device::Cpu).unwrap();
+        assert_eq!(load_ref_cache(&path, key, Device::Cpu).unwrap().0.to_bits().unwrap(), refs.to_bits().unwrap());
+        assert!(matches!(
+            load_ref_cache(&path, wrong, Device::Cpu),
+            Err(Error::InvalidArgument(msg)) if msg.contains("cache key mismatch on pi_ref")
+        ));
+    }
+    assert!(matches!(
+        load_ref_cache(&path, &patched, Device::Cpu),
+        Err(Error::InvalidArgument(msg)) if msg.contains("cache key mismatch on wsp_patch_sha256")
+    ));
+    save_ref_cache_atomic(&path, &refs, &refs, &patched, Device::Cpu).unwrap();
+    load_ref_cache(&path, &patched, Device::Cpu).unwrap();
+}
+
+fn tiny_reference_model() -> LlamaModel {
+    let cfg = Config::from_json(&crate::json::parse(r#"{
+        "model_type":"llama","hidden_size":16,"num_hidden_layers":1,"num_attention_heads":1,
+        "num_key_value_heads":1,"intermediate_size":32,"vocab_size":16,"rms_norm_eps":1e-6,
+        "tie_word_embeddings":true,"rope_theta":10000.0
+    }"#).unwrap()).unwrap();
+    let mut rng = Rng::new(515);
+    let arrays = [
+        ("model.embed_tokens.weight", [16, 16]),
+        ("model.layers.0.self_attn.q_proj.weight", [16, 16]),
+        ("model.layers.0.self_attn.k_proj.weight", [16, 16]),
+        ("model.layers.0.self_attn.v_proj.weight", [16, 16]),
+        ("model.layers.0.self_attn.o_proj.weight", [16, 16]),
+        ("model.layers.0.mlp.gate_proj.weight", [32, 16]),
+        ("model.layers.0.mlp.up_proj.weight", [32, 16]),
+        ("model.layers.0.mlp.down_proj.weight", [16, 32]),
+    ].into_iter().map(|(name, shape)| {
+        let vals: Vec<f32> = (0..shape[0] * shape[1]).map(|_| rng.uniform(-0.4, 0.4)).collect();
+        (name.into(), Array::from_slice(&vals, &shape, Device::Cpu).unwrap())
+    }).chain([
+        "model.layers.0.input_layernorm.weight",
+        "model.layers.0.post_attention_layernorm.weight",
+        "model.norm.weight",
+    ].into_iter().map(|name| (name.into(), Array::from_slice(&[1.0; 16], &[16], Device::Cpu).unwrap()))).collect();
+    LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), Device::Cpu).unwrap()
+}
+
+fn nonzero_adapter(model: &LlamaModel, dropout: f64, seed: u64) -> LoraAdapter {
+    let cfg = LoraConfig { r: 2, alpha: 8.0, dropout, seed, ..LoraConfig::all_linear() };
+    let mut adapter = LoraAdapter::new(model, cfg).unwrap();
+    let mut rng = Rng::new(seed);
+    let params = adapter.params().iter().map(|p| {
+        let vals: Vec<f32> = (0..p.shape().iter().product()).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        Array::from_slice(&vals, p.shape(), Device::Cpu).unwrap()
+    }).collect();
+    adapter.set_params(params).unwrap();
+    adapter
+}
+
+fn reference_bits((w, l): &(Array, Array)) -> (Vec<u32>, Vec<u32>) {
+    (w.to_bits().unwrap(), l.to_bits().unwrap())
+}
+
+#[test]
+fn attached_init_adapter_ref_has_step0_parity_and_disables_dropout() {
+    let mut model = tiny_reference_model();
+    let pair = sample_pairs().remove(0);
+    let batch = PreferenceBatch::single(pair.clone()).unwrap();
+    let pairs = &[pair];
+    let mode = RefPolicyMode::AttachedInitAdapter;
+    model.checkpoint_every = 1;
+    assert!(matches!(
+        compute_ref_nlls_with_mode(&mut model, pairs, 0, mode),
+        Err(Error::InvalidArgument(msg)) if msg == "attached init-adapter reference requires an installed adapter"
+    ));
+    assert_eq!(model.checkpoint_every, 1);
+
+    nonzero_adapter(&model, 0.0, 42).install_into(&mut model).unwrap();
+    let attached = compute_ref_nlls_with_mode(&mut model, pairs, 0, mode).unwrap();
+    assert_eq!(model.checkpoint_every, 1);
+    let base = compute_ref_nlls(&mut model, pairs, 0).unwrap();
+    let distance = |(rw, rl): &(Array, Array)| {
+        let loss = preference_batch_loss(&model, &batch, &DpoConfig::dpo(0.5), Some((rw, rl))).unwrap();
+        (loss.to_vec().unwrap()[0] - std::f32::consts::LN_2).abs()
+    };
+    assert!(distance(&attached) < 1e-4);
+    assert!(distance(&base) > 0.05, "base-mode distance was {}", distance(&base));
+
+    model.adapter.as_mut().unwrap().config.dropout = 0.75;
+    let dropout_configured = compute_ref_nlls_with_mode(&mut model, pairs, 0, mode).unwrap();
+    assert_eq!(reference_bits(&attached), reference_bits(&dropout_configured));
+    let dropout_active = super::super::loss::pair_nll_sums(&model, &batch, Some((7, 0))).unwrap();
+    assert_ne!(reference_bits(&dropout_active), reference_bits(&attached));
+
+    let invalid_batch = PreferenceBatch::single(PreferencePair::new(1, vec![1, 16], vec![1, 3]).unwrap()).unwrap();
+    assert!(matches!(
+        policy_pair_nll_sums(&mut model, &invalid_batch, mode),
+        Err(Error::InvalidArgument(msg)) if msg.contains("target token id 16")
+    ));
+    assert_eq!(model.checkpoint_every, 1);
+    assert!(model.adapter.is_some());
+}
+
+#[test]
+fn attached_cache_keeps_the_initial_adapter_anchor_after_replacement() {
+    let root = TmpPath::dir("dpo-ref-anchor", "root");
+    let init_dir = root.join("init");
+    let later_dir = root.join("later");
+    let path = root.join("refs.safetensors");
+    let mut model = tiny_reference_model();
+    let pairs = sample_pairs();
+    let mode = RefPolicyMode::AttachedInitAdapter;
+
+    nonzero_adapter(&model, 0.0, 42).save(&init_dir).unwrap();
+    nonzero_adapter(&model, 0.0, 43).save(&later_dir).unwrap();
+    LoraAdapter::load_into(&init_dir, &mut model).unwrap();
+    let refs = compute_ref_nlls_with_mode(&mut model, &pairs, 0, mode).unwrap();
+    let init_bits = reference_bits(&refs);
+    let key_for = |dir: &Path| {
+        init_adapter_key(&pairs, init_adapter_sha256(Some(dir)).unwrap()).with_ref_mode(mode).unwrap()
+    };
+    let key = key_for(&init_dir);
+    LoraAdapter::detach_from(&mut model).unwrap();
+    LoraAdapter::load_into(&later_dir, &mut model).unwrap();
+    assert_ne!(reference_bits(&compute_ref_nlls_with_mode(&mut model, &pairs, 0, mode).unwrap()), init_bits);
+    assert_eq!(reference_bits(&refs), init_bits);
+    save_ref_cache_atomic(&path, &refs.0, &refs.1, &key, Device::Cpu).unwrap();
+    assert_eq!(reference_bits(&load_ref_cache(&path, &key, Device::Cpu).unwrap()), init_bits);
+    assert!(matches!(
+        load_ref_cache(&path, &key_for(&later_dir), Device::Cpu),
+        Err(Error::InvalidArgument(msg)) if msg.contains("cache key mismatch on init_adapter_sha256")
     ));
 }

@@ -143,14 +143,63 @@ pub(crate) fn pair_nll_sums(
     Ok((nll_w, nll_l))
 }
 
-/// Evaluate frozen reference NLL sums `(ref_nll_w, ref_nll_l)` (`F32 [B]` each) using
-/// [`DetachedRefGuard`] (`no_grad`, zero duplicate weights, dropout off).
+/// Select the frozen policy for reference NLL evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefPolicyMode {
+    /// Suspend the active adapter and its saved modules to score the base.
+    BaseDetached,
+    /// Keep the installed init adapter active for pre-training cache computation.
+    AttachedInitAdapter,
+}
+
+struct AttachedRefGuard<'a> {
+    model: &'a mut LlamaModel,
+    checkpoint_every: usize,
+}
+
+impl<'a> AttachedRefGuard<'a> {
+    fn enter(model: &'a mut LlamaModel) -> Result<Self> {
+        if model.adapter.is_none() {
+            return Err(Error::InvalidArgument("attached init-adapter reference requires an installed adapter".into()));
+        }
+        let checkpoint_every = std::mem::take(&mut model.checkpoint_every);
+        Ok(Self { model, checkpoint_every })
+    }
+}
+
+impl Drop for AttachedRefGuard<'_> {
+    fn drop(&mut self) {
+        self.model.checkpoint_every = self.checkpoint_every;
+    }
+}
+
+/// Evaluate and materialize the frozen policy's reference NLL sums (`F32 [B]` each).
+/// Call outside gradient tracing. Both modes score with dropout off.
+pub fn policy_pair_nll_sums(
+    model: &mut LlamaModel,
+    batch: &PreferenceBatch,
+    mode: RefPolicyMode,
+) -> Result<(Array, Array)> {
+    let evaluate = |model: &LlamaModel| {
+        let (rw, rl) = pair_nll_sums(model, batch, None)?;
+        crate::eval(&[&rw, &rl])?;
+        Ok((rw, rl))
+    };
+    match mode {
+        RefPolicyMode::BaseDetached => {
+            let guard = DetachedRefGuard::enter(model)?;
+            evaluate(guard.model)
+        }
+        RefPolicyMode::AttachedInitAdapter => {
+            let guard = AttachedRefGuard::enter(model)?;
+            evaluate(guard.model)
+        }
+    }
+}
+
+/// Evaluate frozen base reference NLL sums for online DPO.
 pub fn ref_pair_nll_sums(model: &mut LlamaModel, batch: &PreferenceBatch) -> Result<(Array, Array)> {
-    let guard = DetachedRefGuard::enter(model)?;
-    let (rw, rl) = pair_nll_sums(guard.model, batch, None)?;
-    crate::eval(&[&rw, &rl])?;
-    drop(guard);
-    Ok((rw, rl))
+    policy_pair_nll_sums(model, batch, RefPolicyMode::BaseDetached)
 }
 
 fn smoothed_bce(u: &Array, eps: f32) -> Result<Array> {
@@ -231,7 +280,7 @@ pub(crate) fn terms_from_nlls(
 }
 
 /// Pair-mean preference loss (`F32 []`) over `batch` (`docs/FP_CONTRACT_DPO.md` §3).
-/// For `PreferenceLossKind::Dpo`, pass `Some((&ref_nll_w, &ref_nll_l))` from [`ref_pair_nll_sums`];
+/// For `PreferenceLossKind::Dpo`, pass `Some((&ref_nll_w, &ref_nll_l))` for the batch;
 /// for `Simpo` and `Orpo`, pass `None`.
 pub fn preference_batch_loss(
     model: &LlamaModel,

@@ -19,8 +19,8 @@ pub mod ref_cache;
 mod tests;
 mod trainer;
 
-pub use loss::{log_sigmoid_f32, log1mexp_neg_f32, preference_batch_loss, ref_pair_nll_sums};
-pub use ref_cache::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic};
+pub use loss::{RefPolicyMode, log_sigmoid_f32, log1mexp_neg_f32, policy_pair_nll_sums, preference_batch_loss, ref_pair_nll_sums};
+pub use ref_cache::{PI_REF_INIT_ADAPTER, RefCacheKey, compute_ref_nlls, compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic};
 pub use trainer::DpoTrainer;
 
 /// Preference optimization objective (`docs/FP_CONTRACT_DPO.md` §3).

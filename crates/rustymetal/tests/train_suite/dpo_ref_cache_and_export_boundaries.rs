@@ -385,3 +385,114 @@ fn merged_export_preflight_preserves_source_alias_and_non_directory_output() {
         assert_eq!(logits(&model, &TOKENS), baseline_logits);
     }
 }
+
+#[test]
+fn dpo_cli_ref_from_init_adapter_rejects_invalid_flag_combinations() {
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .args(["dpo-train", "--ref-from-init-adapter"])
+            .args(args)
+            .args(["--out", "/nonexistent/out", "/nonexistent/model.gguf"])
+            .output()
+            .unwrap()
+    };
+    for (args, expected) in [
+        (&["--loss", "simpo"][..], "--ref-from-init-adapter is only valid with --loss dpo"),
+        (&["--loss", "orpo"][..], "--ref-from-init-adapter is only valid with --loss dpo"),
+        (&["--cache-ref-logprobs", "/nonexistent/refs"][..], "--ref-from-init-adapter requires --init-adapter <dir>"),
+        (&["--init-adapter", "/nonexistent/adapter"][..], "--ref-from-init-adapter requires --cache-ref-logprobs <file>"),
+    ] {
+        let result = run(args);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && error.contains(expected), "{args:?}: {error}");
+    }
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--ref-from-init-adapter"));
+}
+
+#[test]
+fn dpo_cli_attached_cache_checks_step0_before_training_or_export() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tmp_dir("dpo-cli-init-ref");
+    let model_dir = root.join("model");
+    let init_dir = root.join("init");
+    let out_dir = root.join("out");
+    let cache_path = root.join("refs.safetensors");
+    let data_path = root.join("prefs.jsonl");
+
+    let kind = DenseKind::TiedBf16;
+    let model = build_dense(kind, Device::Cpu);
+    save_safetensors(&model, &model_dir).unwrap();
+    fs::write(model_dir.join("config.json"), cfg_json(kind)).unwrap();
+    fs::write(
+        model_dir.join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"BPE","vocab":{"<unk>":0,"a":1,"b":2,"c":3,"d":4,"e":5,"f":6},"merges":[]},
+            "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false},
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false},"added_tokens":[]}"#,
+    ).unwrap();
+    fs::write(&data_path, concat!(
+        "{\"prompt\":\"ab\",\"chosen\":\"c\",\"rejected\":\"de\"}\n",
+        "{\"prompt\":\"de\",\"chosen\":\"f\",\"rejected\":\"ac\"}\n",
+    )).unwrap();
+    LoraAdapter::new(&model, LoraConfig { r: 2, alpha: 4.0, ..LoraConfig::all_linear() })
+        .unwrap().save(&init_dir).unwrap();
+
+    let run = |extra: &[&str]| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .args([
+                "dpo-train", "--cpu", "--raw", "--steps", "1", "--batch", "3", "--accum", "2",
+                "--grad-checkpoint", "--skip-preflight", "--ref-from-init-adapter",
+                "--init-adapter", init_dir.to_str().unwrap(),
+                "--cache-ref-logprobs", cache_path.to_str().unwrap(), "--data", data_path.to_str().unwrap(),
+                "--out", out_dir.to_str().unwrap(), model_dir.to_str().unwrap(),
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        (result.status.success(), String::from_utf8(result.stderr).unwrap())
+    };
+
+    let (ok, log) = run(&[]);
+    assert!(ok && log.contains("ref logprobs: computed 2 pair(s) with pi_ref = init_adapter"), "{log}");
+    assert!(out_dir.join("adapter_model.safetensors").is_file());
+    fs::remove_dir_all(&out_dir).unwrap();
+
+    // Keep valid provenance and finite tensors so the cache hit reaches the pre-update loss check.
+    let replace_nlls = || {
+        let cache = safetensors::SafeTensors::open(&cache_path, Device::Cpu).unwrap();
+        let rejected = cache.get("ref_nll_l").unwrap();
+        let digest = cache.get("pair_sha256").unwrap();
+        let wrong = Array::from_slice(&[1000.0, 1000.0], &[2], Device::Cpu).unwrap();
+        let meta: Vec<_> = cache.metadata().iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let altered = root.join("altered.safetensors");
+        safetensors::save(&altered, &[("ref_nll_w", &wrong), ("ref_nll_l", &rejected), ("pair_sha256", &digest)], &meta).unwrap();
+        drop(cache);
+        fs::rename(altered, &cache_path).unwrap();
+        fs::read(&cache_path).unwrap()
+    };
+    let corrupt_refs = replace_nlls();
+
+    let (ok, log) = run(&[]);
+    assert!(!ok && log.contains("ref logprobs: cache hit") && log.contains("pi_ref = init_adapter"), "{log}");
+    assert!(log.contains("--ref-from-init-adapter Step-0 loss") && log.contains("(tolerance 5e-3)"), "{log}");
+    assert!(!log.lines().any(|line| line.starts_with("step ")), "{log}");
+    assert!(!out_dir.exists());
+    assert_eq!(fs::read(&cache_path).unwrap(), corrupt_refs);
+
+    for skip_guard in [["--label-smoothing", "0.1"], ["--steps", "0"]] {
+        let (ok, log) = run(&skip_guard);
+        assert!(ok && log.contains("ref logprobs: cache hit"), "{skip_guard:?}: {log}");
+    }
+    let (ok, log) = run(&["--rewrite-ref-logprobs"]);
+    assert!(ok && log.contains("ref logprobs: recomputed 2 pair(s), replaced") && log.contains("pi_ref = init_adapter"), "{log}");
+    assert_ne!(fs::read(&cache_path).unwrap(), corrupt_refs);
+
+    LoraAdapter::new(&model, LoraConfig { r: 2, alpha: 4.0, dropout: 0.25, ..LoraConfig::all_linear() })
+        .unwrap().save(&init_dir).unwrap();
+    let (ok, log) = run(&["--rewrite-ref-logprobs"]);
+    assert!(ok && log.contains("pi_ref = init_adapter"), "{log}");
+    replace_nlls();
+    let (ok, log) = run(&[]);
+    assert!(ok && log.contains("ref logprobs: cache hit"), "{log}");
+}
