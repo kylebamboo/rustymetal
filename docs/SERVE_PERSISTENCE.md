@@ -16,9 +16,11 @@ Code: `crates/rustymetal/src/serve/{slot_store,disk_cache,ctx_shift}.rs`,
   501 without `--slot-save-path`.
 - Saved: the slot's token ids, its full KV cache (K/V rows exactly as stored, i.e. bf16/f16/f32
   or packed `--kv-quant` rows), recurrent / conv / Qwen4 indexer / MLA states, and the MTP
-  state (Qwen4, DeepSeek2 / GLM, GLM-5). A restored slot is a bit-exact replica: a later request whose prompt extends the
-  restored tokens reuses them (hybrid models also get an anchor at the restored boundary), and
-  greedy output equals a cold prefill.
+  state (Qwen4, DeepSeek2 / GLM, GLM-5). Direct restore preserves the stored KV
+  bits. For the supported legacy protected TQ4 layouts, restore can rebuild the
+  KV cache by replaying the saved tokens using the current layout. A later request
+  whose prompt extends the restored tokens can reuse them. Hybrid models also get
+  an anchor at the restored boundary.
 - Not supported: `--kv-window` caches.
 
 ## Persistent prompt cache (`--cache-disk DIR`)
@@ -32,9 +34,18 @@ stateless entry replaces the shorter one it extends). On startup the directory i
 a request whose prompt matches a disk entry better than the slot and RAM caches loads it instead
 of prefilling (stateless models: any common prefix, also when the entry carries MTP state, which
 is cut to the hit and completed by re-running its last tokens; recurrent models: the exact entry). Files of
-other models/configurations in the same directory are ignored, never deleted. Pending writes
+other models/configurations in the same directory are ignored during indexing. Pending writes
 finish on clean shutdown; a kill right after a request may lose its entry. Disabled where
 prefix reuse is (`--kv-window`, dynamic NTK RoPE).
+
+The cache directory must be readable as a directory. Startup indexes `.rmxkv`
+files that pass the regular-file check and have a readable header with the
+configured fingerprint and a prompt entry kind. Skipped files are left in place.
+If a selected entry fails full decoding or hydration, for example because of a
+bad checksum or a version that disagrees with the cache mode, serve drops it
+from the index and attempts to delete the file. The request proceeds using the
+available slot or RAM prefix, or prefills if neither supplies a hit.
+[Disk cache indexing and promotion](../crates/rustymetal/src/serve/disk_cache.rs)
 
 The `code` serving profile changes the RAM Radix cache limits. Disk retention is configured
 with the `--cache-disk*` flags. [Serving profiles](SERVE_REFERENCE.md#serving-profiles)

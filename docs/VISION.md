@@ -142,10 +142,11 @@ Shapes in row-major `[tokens, features]`; `P = (w̄/16)·(h̄/16)` patches.
     tanh GELU (`gemma4::gelu_tanh_f32`, preserving Qwen4 `0-ULP` Exact bit-identity).
   - **Exact vs Fast attention schedule boundary:** `ExecMode::Exact` uses materialized `Array::try_attention`
     (`AttnMask::None`), preserving `0-ULP` GPU == CPU bit-identity (including legacy Qwen4 `D=72`). `ExecMode::Fast`
-    routes through `Array::try_fast_flash_attention`: Tier-1 prefill can run for `D ∈ {64, 128, 256, 512}`
-    with suitable query length, GPU capabilities, and layout. The online-softmax
-    Tier-2 fallback covers `D=72` and has its own GPU profile label
-    `t1_flash_attn_t2_fallback`.
+    routes through `Array::try_fast_flash_attention`. Tier-1 prefill can run for
+    `D ∈ {64, 72, 128, 256, 512}` with at least 16 query rows, a GPU with
+    `simdgroup_f16_f32`, and compatible layouts. The online-softmax Tier-2
+    fallback has GPU profile label `t1_flash_attn_t2_fallback`.
+    [D = 72 schedule](fp-contract/attention.md#fast-flash-prefill-at-d--72)
 - Vision RoPE (`GGML_ROPE_TYPE_VISION`, θ = 10 000, `n_dims = d_head / 2`): NeoX pairing `(i, i + d_head/2)` over
   the whole head; pair `j < d_head/4` rotates by `y · θ^(−2j / (d_head/2))`, pair `j ≥ d_head/4` by
   `x · θ^(−2(j − d_head/4) / (d_head/2))`, where `(y, x)` are the patch row / column in the block order above.

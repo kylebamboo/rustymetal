@@ -44,6 +44,17 @@ an indexer loads successfully.
 [MTP block loader](../crates/rustymetal/src/gguf/glm5/blocks.rs) ·
 [Key norm tensor loading](../crates/rustymetal/src/gguf/tensor_load.rs)
 
+## DSA metadata validation
+
+When the indexer head count is positive, a zero or odd head dimension or a zero
+`index_topk` returns `Error::Format`. The RoPE dimension must be positive, even,
+and at most the head dimension. Enabling Hadamard preprocessing requires a
+power-of-two head dimension. Both of those geometry checks return
+`Error::InvalidArgument`. The resolved key norm epsilon must be finite and
+strictly positive, including when the head count is zero. Invalid epsilon
+metadata returns `Error::Format`.
+[Metadata parser](../crates/rustymetal/src/gguf/glm5/config.rs)
+
 ## Projections and key preprocessing
 
 - When `indexer_q.weight` takes the MLA query-LoRA rank and that rank differs from
