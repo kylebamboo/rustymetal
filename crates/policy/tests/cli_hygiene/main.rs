@@ -266,6 +266,7 @@ fn cli_help_documents_every_parsed_long_flag() {
     let gen_cli = read_rel("crates/rustymetal/examples/generate/cli.rs");
     let gen_main = read_rel("crates/rustymetal/examples/generate/main.rs");
     let lora_train = read_rel("crates/rustymetal/examples/lora_train.rs");
+    let draft_train = read_rel("crates/rustymetal/examples/draft_train.rs");
     let dpo_train = read_rel("crates/rustymetal/examples/dpo_train.rs");
     let wsp_help_src = read_rel("crates/rustymetal/examples/wsp/help.rs");
     let wsp_mods: Vec<String> = [
@@ -291,6 +292,7 @@ fn cli_help_documents_every_parsed_long_flag() {
          &["--draft", "--draft-n", "--draft-n-min", "--spec-draft-n-min", "--spec-draft-p-min"]),
         ("generate", &[&gen_cli, &gen_main, &offload_cli], extract_help_consts(&non_test_code(&gen_cli), &["HELP"]), &[]),
         ("lora-train", &[&lora_train], extract_help_consts(&non_test_code(&lora_train), &["HELP"]), &[]),
+        ("draft-train", &[&draft_train], extract_help_consts(&non_test_code(&draft_train), &["HELP"]), &[]),
         ("dpo-train", &[&dpo_train], extract_help_consts(&non_test_code(&dpo_train), &["HELP"]), &[]),
         ("wsp", &wsp_refs, extract_help_consts(&non_test_code(&wsp_help_src), &["HELP"]),
          &["--no-span-only", "--ple", "--offload"]),
@@ -358,6 +360,7 @@ fn cli_flag_duplication_and_parallel_knob_ratchets() {
         ("crates/rustymetal/examples/wsp/implant.rs", &[("--offload", 1)]),
     ];
     const WSP_PATCH_BUDGETS: &[RatchetBudget<'_>] = &[
+        ("crates/rustymetal/examples/draft_train.rs", &[("--wsp-patch", 1), ("--allow-routed-experts", 1)]),
         ("crates/rustymetal/src/serve/config.rs", &[("--wsp-patch", 1), ("--allow-routed-experts", 1)]),
         ("crates/rustymetal/examples/serve/main.rs", &[("--wsp-patch", 2), ("--allow-routed-experts", 2)]),
         ("crates/rustymetal/examples/generate/cli.rs", &[("--wsp-patch", 1), ("--allow-routed-experts", 1)]),

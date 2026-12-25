@@ -47,8 +47,11 @@ pub(super) fn needs_slot_steps(spec: &SpecCtx<'_>, slots: &[EngineSlot]) -> bool
     })
 }
 
-pub(super) fn last_hidden(h: Option<Array>, keep: Option<usize>) -> Result<Option<Array>> {
+pub(super) fn last_hidden(
+    h: Option<Array>, target_width: usize, keep: Option<usize>,
+) -> Result<Option<Array>> {
     h.map(|h| {
+        let h = crate::mtp::sidecar::hidden_rows(&h, target_width)?;
         let rows = h.shape()[0];
         let i = keep.unwrap_or(rows).saturating_sub(1);
         h.try_slice(0, i, i + 1)?.try_copy()
@@ -199,7 +202,9 @@ fn finish_sidecar(
             "draft head: verify missing target hidden rows".into(),
         ));
     };
-    slot.mtp_last_hc = last_hidden(Some(hidden.clone()), Some(1 + accepted.len()))?;
+    let width = model.config.hidden_size;
+    let hidden = crate::mtp::sidecar::hidden_rows(&hidden, width)?;
+    slot.mtp_last_hc = last_hidden(Some(hidden.clone()), width, Some(1 + accepted.len()))?;
     if let Err(err) = head.advance_verified(model, state, base + 1, &hidden, accepted) {
         eprintln!("draft head: proposal failed; continuing with target decoding: {err}");
         act.spec_stats.sidecar = None;

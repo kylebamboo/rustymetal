@@ -646,9 +646,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     )?;
 
     let draft = if cfg.embeddings_only {
-        if draft_path.is_some() {
-            return Err(Error::InvalidArgument("--draft-model cannot be combined with --embeddings".into()));
-        }
         None
     } else {
         let _ = model.new_cache_with(cfg.kv_config)?;

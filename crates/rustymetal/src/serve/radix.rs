@@ -465,6 +465,9 @@ pub(super) fn step_slot(
         let (outcome, pin_anchor) = {
             let slot = &mut slots[slot_idx];
             reuse::late_bind_radix_prefix(model, radix, clock, slot, act, allow_prefix_reuse, Some(sched));
+            if spec.sidecar.is_some() {
+                slot.cache.set_mtp_capture(true);
+            }
             let end = next_prefill_end(
                 act.prefill_pos,
                 prefill_chunk,
@@ -481,7 +484,7 @@ pub(super) fn step_slot(
             let logits = model.forward(chunk, &mut slot.cache, true)?;
             let ch_hc = slot.cache.qwen4_last_res_hc.take();
             let new_last_hc = if spec.sidecar.is_some() {
-                super::spec_sidecar::last_hidden(ch_hc, None)?
+                super::spec_sidecar::last_hidden(ch_hc, model.config.hidden_size, None)?
             } else {
                 super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?
             };
@@ -585,7 +588,7 @@ pub(super) fn step_slot(
             }
             let next = model.forward(&batch_in, &mut slot.cache, true)?;
             let ff_last_hc = if spec.sidecar.is_some() {
-                super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), None)?
+                super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), model.config.hidden_size, None)?
             } else {
                 match (
                     mtp_head,
@@ -650,7 +653,7 @@ pub(super) fn step_slot(
 
     let next = model.forward(&[sampled], &mut slot.cache, true)?;
     let single_lhc = if spec.sidecar.is_some() {
-        super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), None)?
+        super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), model.config.hidden_size, None)?
     } else {
         match (
             mtp_head,

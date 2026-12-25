@@ -352,6 +352,30 @@ fn array_sum(a: &crate::gguf::ArrayValue) -> Option<u64> {
     Some(s)
 }
 
+fn check_draft_embeddings(cfg: &ModelEntryConfig, has_draft: bool) -> Result<()> {
+    if cfg.serve.embeddings_only && (cfg.draft_path.is_some() || has_draft || cfg.serve.draft_head.is_some()) {
+        let flag = if cfg.serve.draft_head.is_some() { "--draft-head" } else { "--draft-model" };
+        return Err(Error::InvalidArgument(format!("--embeddings cannot be combined with {flag}")));
+    }
+    Ok(())
+}
+
+impl ModelEntryConfig {
+    /// Validate the configured draft source before inspecting target weights.
+    #[doc(hidden)]
+    pub fn validate_draft_startup(&self) -> Result<()> {
+        check_draft_embeddings(self, false)?;
+        if let Some(head) = self.serve.draft_head.as_deref()
+            && !crate::mtp::sidecar::SidecarDraftHead::recognizes(head)?
+        {
+            return Err(Error::InvalidArgument(
+                "--draft-head requires a rustymetal.draft_head sidecar".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Load a model + tokenizer (+ optional draft model) from disk and construct its [`LoadedBundle`].
 pub(crate) fn load_model_bundle(
     cfg: &ModelEntryConfig,
@@ -360,11 +384,7 @@ pub(crate) fn load_model_bundle(
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<LoadedBundle> {
-    if cfg.serve.embeddings_only && cfg.draft_path.is_some() {
-        return Err(Error::InvalidArgument(
-            "--embeddings cannot be combined with --draft-model".into(),
-        ));
-    }
+    cfg.validate_draft_startup()?;
     let path = cfg.path.as_deref().ok_or_else(|| {
         Error::InvalidArgument(format!("model {:?} has no path configured", cfg.alias))
     })?;
@@ -545,11 +565,7 @@ fn build_loaded_bundle_with_wsp(
         serve_config.t1_thresholds = crate::T1Thresholds::DEFAULT;
     }
     let _thresholds = crate::T1ThresholdsGuard::new(serve_config.t1_thresholds)?;
-    if cfg.serve.embeddings_only && (cfg.draft_path.is_some() || draft.is_some()) {
-        return Err(Error::InvalidArgument(
-            "--embeddings cannot be combined with --draft-model".into(),
-        ));
-    }
+    check_draft_embeddings(cfg, draft.is_some())?;
     let effective_slots = if cfg.serve.embeddings_only { 0 } else { cfg.serve.slots };
     if effective_slots > 1
         && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly

@@ -223,3 +223,116 @@ fn sidecar_daemon_dry_run_preserves_draft_head_passthrough() {
         "{stdout}"
     );
 }
+
+#[test]
+fn generate_rejects_unsupported_speculative_children_before_target_load() {
+    let tmp = crate::TmpPath::dir("sidecar-cli", "parents");
+    let standalone = tmp.join("standalone");
+    crate::write_tiny_model(&standalone);
+    let standalone = standalone.to_str().unwrap();
+    let missing = "/nonexistent/spec-target.gguf";
+    let inline = ["--mtp", "2"];
+    let draft = ["--draft-model", standalone];
+    for (parents, child, expected) in [
+        (inline, ["--spec-max-ctx", "65536"], "--spec-max-ctx requires --draft-head in generate"),
+        (draft, ["--spec-max-ctx", "65536"], "--spec-max-ctx requires --draft-head in generate"),
+        (inline, ["--draft-p-min", "0.75"], "--draft-p-min requires --draft-head in generate"),
+        (draft, ["--draft-p-min", "0.75"], "--draft-p-min requires --draft-head in generate"),
+        (draft, ["--pruned-draft-head", "auto"], "--pruned-draft-head requires --draft-head in generate"),
+        (draft, ["--mtp-min-accept", "0.2"], "--mtp-min-accept requires --draft-head or --mtp K > 0 in generate"),
+        (inline, ["--draft-k", "4"], "--draft-k / --draft-max requires --draft-head or --draft-model in generate"),
+        (inline, ["--draft-max", "4"], "--draft-k / --draft-max requires --draft-head or --draft-model in generate"),
+    ] {
+        let mut argv = vec!["generate", "--cpu"];
+        argv.extend(parents);
+        argv.extend(child);
+        argv.extend([missing, "hi"]);
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!((code, stderr.trim()), (Some(2), expected), "{argv:?}");
+    }
+    for child in [["--draft-max", "4"], ["--pruned-draft-head", "off"]] {
+        let mut argv = vec!["generate", "--cpu"];
+        argv.extend(draft);
+        argv.extend(child);
+        argv.extend([missing, "hi"]);
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!(code, Some(1), "{argv:?}: {stderr}");
+        assert!(stderr.contains(missing), "{argv:?}: {stderr}");
+    }
+}
+
+#[test]
+fn explicit_sidecar_and_embedding_refusals_precede_target_load() {
+    let tmp = crate::TmpPath::dir("sidecar-cli", "early-load");
+    let standalone = tmp.join("standalone");
+    crate::write_tiny_model(&standalone);
+    let standalone = standalone.to_str().unwrap();
+    let missing = "/nonexistent/spec-target.gguf";
+    let format_error = "--draft-head requires a rustymetal.draft_head sidecar";
+    for (args, expected) in [
+        (vec!["generate", "--draft-head", standalone, missing, "hi"], format_error),
+        (vec!["serve", "--draft-head", standalone, missing], format_error),
+        (vec!["serve", "--embeddings", "--draft-head", standalone, missing],
+         "--embeddings cannot be combined with --draft-head"),
+        (vec!["serve", "--embeddings", "--draft-model", standalone, missing],
+         "--embeddings cannot be combined with --draft-model"),
+    ] {
+        let (code, _, stderr) = run_code(&args);
+        assert_eq!((code, stderr.trim()), (Some(2), expected), "{args:?}");
+    }
+    let config = tmp.join("models.json");
+    let draft = rustymetal::json::json_quote(standalone);
+    for (fields, expected) in [
+        (format!(r#""draft_head":{draft}"#), format_error),
+        (format!(r#""embeddings":true,"draft_head":{draft}"#),
+         r#"models[0]: "embeddings" cannot be combined with "draft_head""#),
+        (format!(r#""embeddings":true,"draft_model":{draft}"#),
+         r#"models[0]: "embeddings" cannot be combined with "draft_model""#),
+    ] {
+        std::fs::write(&config, format!(
+            r#"{{"models":[{{"alias":"test","path":"{missing}","preload":true,{fields}}}]}}"#
+        )).unwrap();
+        let (code, _, stderr) = run_code(&["serve", "--models-config", config.to_str().unwrap()]);
+        assert_eq!((code, stderr.trim()), (Some(2), expected), "{fields}");
+    }
+}
+
+#[test]
+fn draft_train_validates_inputs_and_aliases_before_teacher_load() {
+    let tmp = crate::TmpPath::dir("sidecar-cli", "train-early");
+    let data = tmp.join("valid.jsonl");
+    std::fs::write(&data, "{\"text\":\"abc\"}\n").unwrap();
+    let malformed = tmp.join("malformed.jsonl");
+    std::fs::write(&malformed, "{\n").unwrap();
+    let missing_data = tmp.join("missing.jsonl");
+    let patch = tmp.join("edit.json");
+    std::fs::write(&patch, "{}").unwrap();
+    let out = tmp.join("new-draft");
+    let missing = "/nonexistent/spec-target.gguf";
+    let data = data.to_str().unwrap();
+    let out = out.to_str().unwrap();
+    let numeric = "draft-train: expected positive --steps, --top-k and finite positive --lr";
+    for (extra, expected) in [
+        (vec!["--steps", "0"], numeric),
+        (vec!["--top-k", "0"], numeric),
+        (vec!["--lr", "NaN"], numeric),
+        (vec!["--lr", "0"], numeric),
+        (vec!["--lr", "-1"], numeric),
+        (vec!["--cpu=false"], "draft-train: --cpu does not take a value"),
+        (vec!["--help=false"], "draft-train: --help does not take a value"),
+        (vec!["--allow-routed-experts=false"], "draft-train: --allow-routed-experts does not take a value"),
+        (vec!["--out", tmp.to_str().unwrap()], "draft-train: --out already exists:"),
+        (vec!["--data", missing_data.to_str().unwrap()], "missing.jsonl"),
+        (vec!["--data", malformed.to_str().unwrap()], "malformed.jsonl:1:"),
+        (vec!["--wsp-patch", patch.to_str().unwrap()], rustymetal::wsp::WSP_PATCH_UNSUPPORTED_MODEL_ERR),
+    ] {
+        let mut argv = vec!["draft_train", "-m", missing, "--data", data, "--out", out, "--lora", "adapter"];
+        argv.extend(extra);
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!(code, Some(2), "{argv:?}: {stderr}");
+        assert!(stderr.contains(expected), "{argv:?}: {stderr}");
+    }
+    let (code, _, stderr) = run_code(&["draft_train", "-m", missing, "--data", data, "--out", out, "--lora", "adapter", "--cpu"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(missing), "{stderr}");
+}

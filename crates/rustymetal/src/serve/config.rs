@@ -211,7 +211,7 @@ const MODELS_CONFIG_CLI_FLAGS: &[&str] = &[
 
 /// The `--models-config` model field a `rustymetal serve` flag corresponds to, if the file has one.
 #[doc(hidden)]
-pub fn models_config_field(flag: &str) -> Option<&'static str> {
+fn models_config_field(flag: &str) -> Option<&'static str> {
     Some(match flag {
         "-m" | "--model" => "models[].path",
         "--alias" => "models[].alias",

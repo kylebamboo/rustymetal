@@ -66,6 +66,10 @@ and reverse-mode autodiff (`grad.rs`) through mixed-output `Prim::Matmul`
 For the student loss in `draft-train`, a frozen dense output head consumes the student hidden rows
 cast to the head weight dtype. The projection and bias addition use that dtype, followed by the
 target's `HeadPost`. The top-K KL converts the resulting logits to `F32` before log-softmax.
+In reverse mode, the KL input cast narrows the F32 cotangent to the projection dtype.
+When `HeadPost` applies scaling or softcapping, its VJP widens the cotangent for that
+arithmetic and narrows it again before the same-dtype matmul VJP.
+Narrowing uses the [RNE rules](FP_CONTRACT.md#conversions).
 The feature loss still consumes the original `F32` student rows. Quantized and GGUF output heads
 consume the student rows directly. Teacher capture and speculative inference use their usual
 projection paths.

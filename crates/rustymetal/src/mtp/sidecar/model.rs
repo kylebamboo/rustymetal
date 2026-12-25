@@ -101,6 +101,16 @@ pub struct SidecarDraftHead {
     warned_adapter: AtomicBool,
 }
 
+pub(crate) fn hidden_rows(h: &Array, target_width: usize) -> Result<Array> {
+    match h.shape() {
+        [rows, width] if *rows > 0 && *width == target_width => Ok(h.clone()),
+        [1, rows, width] if *rows > 0 && *width == target_width => h.try_reshape(&[*rows, *width]),
+        shape => Err(Error::InvalidArgument(format!(
+            "draft head: expected hidden rows [T, {target_width}] or [1, T, {target_width}], got {shape:?}"
+        ))),
+    }
+}
+
 impl SidecarDraftHead {
     pub fn weight_bytes(&self) -> usize {
         let mut arrays = Vec::new();
@@ -290,6 +300,8 @@ impl SidecarDraftHead {
     pub fn validate_target(model: &LlamaModel, kv: &crate::nn::KvCacheConfig) -> Result<()> {
         if model.qwen4.is_some()
             || model.nemochonk.is_some()
+            || model.glm5.as_ref().and_then(|g5| g5.mtp.as_deref())
+                .is_some_and(crate::glm5::Glm5MtpHead::uses_multi_stream_hnorm)
             || !model.arch_caps().spec.supports_spec_verify
             || kv.window.is_some()
             || matches!(

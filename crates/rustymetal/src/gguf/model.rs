@@ -29,6 +29,13 @@ impl Gguf {
         self.load_model_with(GgufLoadOptions::default())
     }
 
+    pub(crate) fn reject_hadamard_folded_weights(&self) -> Result<()> {
+        if self.get("prism.hadamard.version").is_some() {
+            return Err(Error::Unsupported("GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into()));
+        }
+        Ok(())
+    }
+
     /// Load the decoder with explicit [`GgufLoadOptions`] (e.g. `f32_residual: true`).
     pub fn load_model_with(&self, opts: GgufLoadOptions) -> Result<LlamaModel> {
         self.load_model_with_offload(opts, &OffloadOptions::default())
@@ -39,9 +46,7 @@ impl Gguf {
     pub fn load_model_with_offload(&self, opts: GgufLoadOptions, offload: &OffloadOptions) -> Result<LlamaModel> {
         // Hadamard-folded weights (PrismML files: `prism.hadamard.*`) read a rotated input; ignoring the rotation would
         // load a different, broken model
-        if self.get("prism.hadamard.version").is_some() {
-            return Err(Error::Unsupported("GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into()));
-        }
+        self.reject_hadamard_folded_weights()?;
         let mc = self.model_config()?;
         let ple_overrides = crate::ple_store::resolve_external_overrides(offload, Some(self))?;
         if !offload.engram_shards().is_empty() {

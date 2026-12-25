@@ -373,8 +373,14 @@ fn effective_depth_ewma_ctx_and_concurrency_caps() {
 
 #[test]
 fn speculative_depth_tapers_at_context_boundaries_and_recovers_after_step_aside() {
-    for (ctx, k) in [(32767, 4), (32768, 3), (65535, 3), (65536, 2), (131071, 2), (131072, 1)] {
+    for (ctx, k) in [(32767, 8), (32768, 3), (65535, 3), (65536, 2), (131071, 2), (131072, 1)] {
         assert_eq!(bounded_depth_cap(8, ctx, 1, 131072, 2), k);
+    }
+    for (slots, k) in [(1, 8), (2, 3), (3, 2), (4, 2), (5, 1)] {
+        assert_eq!(bounded_depth_cap(8, 32767, slots, 131072, 8), k);
+    }
+    for (ctx, k) in [(32767, 4), (32768, 3), (65536, 2), (131072, 1)] {
+        assert_eq!(bounded_depth_cap(4, ctx, 1, 131072, 2), k);
     }
     assert_eq!(bounded_depth_cap(8, 131073, 1, 131072, 2), 0);
     assert_eq!(bounded_depth_cap(8, 65536, 3, 131072, 2), 0);

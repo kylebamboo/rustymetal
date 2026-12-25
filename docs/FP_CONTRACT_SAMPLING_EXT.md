@@ -342,12 +342,18 @@ token IDs at load time and omitted from logit postprocessing.
 
 Target verification uses the same adapter, patched weights, sampler and
 grammar as ordinary decoding. Draft proposals cannot commit target state.
-Verified greedy token IDs and rejected-tail Inkling 2 shortconv windows must
-match ordinary decoding exactly (0 ULP). Restoring a shortconv boundary copies
-the window immediately after the last committed token for each virtual slot.
+Verified greedy token IDs and rejected-tail Inkling 2 shortconv windows match
+ordinary decoding exactly (0 ULP) with matched T2 target attention and matmul
+schedules, KV format, and sampler state. GPU Fast target execution can choose
+schedules based on query count. For example, Muse can fuse the gated projection
+in one-row decode and use separate operations in multi-row verification.
+Restoring a shortconv boundary copies the window immediately after the last
+committed token for each virtual slot.
 
 Speculation steps aside above the resolved context or live-slot limit. Within
-the limits the context caps are 4, 3, 2 and 1 at the 32K, 64K and 128K boundaries.
+the limits a single active slot below 32K can use up to eight configured draft
+tokens (four by default). Context caps fall to 3, 2 and 1 at 32K, 64K and 128K.
+Concurrency caps fall to 3, 2 and 1 at two, three and five active slots.
 The per-depth acceptance controller can reduce the proposed depth further.
 
 For distillation, normalized teacher top-K probabilities supervise the full

@@ -114,22 +114,20 @@ fn pruned_draft_head_cli_refuses_invalid_with_pinned_string_and_exit_2() {
         }
     }
 
-    for cmd in ["serve", "generate"] {
-        for (good, parent) in [("off", false), ("256", true), ("512", true), ("auto", true)] {
-            let mut args = vec![cmd, "--pruned-draft-head", good];
-            if parent {
-                args.extend(["--mtp", "2"]);
-            }
-            args.push(missing);
-            if cmd == "generate" {
-                args.push("hi");
-            }
-            let (code, stderr) = run_bin(&args);
-            assert_ne!(
-                code,
-                Some(2),
-                "{args:?}: should pass flag validation (fail only on missing model); stderr:\n{stderr}"
-            );
+    for (args, expected) in [
+        (vec!["serve", "--pruned-draft-head", "off", missing], None),
+        (vec!["serve", "--pruned-draft-head", "256", "--mtp", "2", missing], None),
+        (vec!["serve", "--pruned-draft-head", "512", "--mtp", "2", missing], None),
+        (vec!["serve", "--pruned-draft-head", "auto", "--mtp", "2", missing], None),
+        (vec!["generate", "--pruned-draft-head", "off", missing, "hi"], None),
+        (vec!["generate", "--pruned-draft-head", "256", "--mtp", "2", missing, "hi"],
+         Some("--pruned-draft-head requires --draft-head in generate")),
+    ] {
+        let (code, stderr) = run_bin(&args);
+        if let Some(message) = expected {
+            assert_eq!((code, stderr.trim()), (Some(2), message), "{args:?}");
+        } else {
+            assert_eq!(code, Some(1), "{args:?}: expected missing model error: {stderr}");
         }
     }
 

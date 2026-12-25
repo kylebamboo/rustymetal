@@ -81,6 +81,7 @@ impl DraftPolicy {
 /// to bound MoE expert union fan-out.
 #[inline]
 pub const fn ewma_depth_cap(configured_k: usize, ctx_len: usize, active_slots: usize) -> usize {
+    let configured_k = if configured_k > 4 { 4 } else { configured_k };
     bounded_depth_cap(configured_k, ctx_len, active_slots, usize::MAX, 8)
 }
 
@@ -97,7 +98,7 @@ pub const fn bounded_depth_cap(
         MTP_MAX_EWMA_DEPTH
     };
     let ctx_cap = if ctx_len < 32_768 {
-        4
+        MTP_MAX_EWMA_DEPTH
     } else if ctx_len < 65_536 {
         3
     } else if ctx_len < 131_072 {
@@ -106,7 +107,7 @@ pub const fn bounded_depth_cap(
         1
     };
     let conc_cap = if active_slots <= 1 {
-        4
+        MTP_MAX_EWMA_DEPTH
     } else if active_slots == 2 {
         3
     } else if active_slots <= 4 {

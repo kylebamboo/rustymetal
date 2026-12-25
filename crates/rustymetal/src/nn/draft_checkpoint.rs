@@ -125,7 +125,9 @@ impl DraftArtifact {
                 crate::safetensors::SafeTensors::open(path.join("model.safetensors"), device)?,
             )
         } else {
-            Self::Gguf(Gguf::open(gguf_path(path), device)?)
+            let gguf = Gguf::open(gguf_path(path), device)?;
+            gguf.reject_hadamard_folded_weights()?;
+            Self::Gguf(gguf)
         };
         Ok(artifact)
     }

@@ -71,15 +71,15 @@ advanced / research options:
   --mtp[=K], --mtp K, --no-mtp     MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5; K=1..3;
                                    0 / --no-mtp disables; the DeepSeek2 / GLM / GLM-5 head is loaded only with K > 0;
                                    K > 0 is refused with --adapter, --fuse-adapter, or --draft-model)
-  --mtp-min-accept P               Rolling EMA acceptance threshold below which adaptive MTP backs off
+  --mtp-min-accept P               Acceptance floor for adaptive sidecar or inline MTP drafting
                                    to periodic one-token re-probing (range [0, 1], default: 0.12)
   -md, --draft-model, --model-draft PATH  Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
                                    (full sampler chain; same tokens as without it for a given --seed)
   --draft-head PATH               Target-conditioned sidecar artifact (also auto-detected by --draft-model)
   --draft-p-min P                 Sidecar draft probability floor (default 0.75)
-  --spec-max-ctx N                Maximum context eligible for speculative verification
+  --spec-max-ctx N                Maximum context eligible for sidecar verification
   --pruned-draft-head MODE       Sidecar output shortlist (off, 256, 512, auto)
-  --draft-k, --draft-max K         Max draft tokens per speculative step (1..=7, default: 4)
+  --draft-k, --draft-max K         Max tokens per sidecar or draft-model step (1..=7, default: 4)
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)
   --mem-budget BYTES               Override working-set memory budget >= 1M (e.g. 512M, 48G; alias --mem-budget-mib N)
   --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
@@ -121,6 +121,7 @@ pub struct GenerateArgs {
     pub spec_max_ctx: usize,
     pub pruned_draft_head: Option<rustymetal::mtp::PrunedDraftHeadMode>,
     pub draft_k: usize,
+    pub spec_children: Vec<&'static str>,
     pub use_jinja: bool,
     pub chat_template: Option<String>,
     pub chat_template_kwargs: Option<String>,
@@ -136,6 +137,33 @@ pub struct GenerateArgs {
     pub dir: String,
     pub prompt: String,
     pub max_new: usize,
+}
+
+pub(super) fn validate_spec_parent(args: &GenerateArgs) {
+    if args.draft_head_path.is_some() {
+        return;
+    }
+    let reject = |message: &str| {
+        eprintln!("{message}");
+        std::process::exit(2);
+    };
+    if args.pruned_draft_head.is_some_and(|mode| mode.is_enabled()) {
+        reject("--pruned-draft-head requires --draft-head in generate");
+    }
+    for &flag in &args.spec_children {
+        match flag {
+            "--spec-max-ctx" | "--draft-p-min" => {
+                reject(&format!("{flag} requires --draft-head in generate"));
+            }
+            "--mtp-min-accept" if args.draft_model_path.is_some() => {
+                reject("--mtp-min-accept requires --draft-head or --mtp K > 0 in generate");
+            }
+            "--draft-max" if args.draft_model_path.is_none() => {
+                reject("--draft-k / --draft-max requires --draft-head or --draft-model in generate");
+            }
+            _ => {}
+        }
+    }
 }
 
 fn usage() -> ! {
@@ -189,7 +217,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     let mut draft_p_min = 0.75;
     let mut spec_max_ctx = usize::MAX;
     let mut pruned_draft_head = None;
-    let mut spec_child = None;
+    let mut spec_children = Vec::new();
     let mut draft_k: usize = 4;
     let mut use_jinja = true;
     let mut chat_template: Option<String> = None;
@@ -391,7 +419,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                     );
                 }
                 "--mtp-min-accept" => {
-                    spec_child = Some("--mtp-min-accept");
+                    spec_children.push("--mtp-min-accept");
                     let v = take_val()?;
                     mtp_min_accept = v.parse().map_err(|_| bad("a probability in [0, 1]", &v))?;
                     if !(0.0..=1.0).contains(&mtp_min_accept) {
@@ -403,7 +431,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                 "--spec-max-ctx" => {
                     let v = take_val()?;
                     spec_max_ctx = v.parse().map_err(|_| bad("a non-negative integer", &v))?;
-                    spec_child = Some("--spec-max-ctx");
+                    spec_children.push("--spec-max-ctx");
                 }
                 "--draft-p-min" => {
                     let v = take_val()?;
@@ -411,14 +439,14 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                     if !(0.0..=1.0).contains(&draft_p_min) {
                         return Err(bad("a probability in [0, 1]", &v));
                     }
-                    spec_child = Some("--draft-p-min");
+                    spec_children.push("--draft-p-min");
                 }
                 "--pruned-draft-head" => {
                     let v = take_val()?;
                     pruned_draft_head = Some(rustymetal::mtp::PrunedDraftHeadMode::parse(&v).map_err(|_| bad("off, 256, 512, or auto", &v))?);
                 }
                 "--draft-k" | "--draft-max" => {
-                    spec_child = Some("--draft-max");
+                    spec_children.push("--draft-max");
                     let v = take_val()?;
                     draft_k = v.parse().map_err(|_| bad("an integer in 1..=7", &v))?;
                     if !(1..=rustymetal::spec::MAX_SPEC_DRAFT_K).contains(&draft_k) {
@@ -471,7 +499,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
         return Err(ParseFail::Usage(Some("--draft-head cannot be combined with --mtp K > 0 or --draft-model".into())));
     }
     if draft_head_path.is_none() && draft_model_path.is_none() && !inline_mtp
-        && let Some(flag) = spec_child.or_else(|| {
+        && let Some(flag) = spec_children.last().copied().or_else(|| {
             pruned_draft_head.filter(|mode| mode.is_enabled()).map(|_| "--pruned-draft-head")
         })
     {
@@ -569,6 +597,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
         spec_max_ctx,
         pruned_draft_head,
         draft_k,
+        spec_children,
         use_jinja,
         chat_template,
         chat_template_kwargs,

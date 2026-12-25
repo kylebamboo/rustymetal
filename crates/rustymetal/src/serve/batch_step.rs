@@ -261,7 +261,7 @@ fn run_decode_chunk(
         if let Some((pstart, _)) = p.prefill {
             let ch_hc = batch_hcs[pi].take();
             let last_hc = if spec.sidecar.is_some() {
-                super::spec_sidecar::last_hidden(ch_hc, None)?
+                super::spec_sidecar::last_hidden(ch_hc, model.config.hidden_size, None)?
             } else {
                 super::batch_prefill::advance_prefill_mtp(
                     model, mtp_head, &mut slots[p.idx], pstart, &p.tokens, ch_hc,
@@ -365,7 +365,7 @@ fn run_decode_chunk(
             }
             // Non-speculative slot (forced-run, 1-token decode, or empty MTP draft).
             if spec.sidecar.is_some() {
-                slot.mtp_last_hc = super::spec_sidecar::last_hidden(hc_opt, None)?;
+                slot.mtp_last_hc = super::spec_sidecar::last_hidden(hc_opt, model.config.hidden_size, None)?;
             } else if p.mtp_anchor_committed {
                 // `propose_draft_batch` already committed the anchor token (`ms.len() == L`);
                 // keep `ms` intact and retain `hc_opt` for the next step (matching `radix.rs:554-568`).

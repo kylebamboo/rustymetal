@@ -64,9 +64,11 @@ A bare `-` is positional even before `--`. Valued long flags accept
 | `--kv-window` | `None` (full) | `usize >= 1` | `KvCacheConfig.window` | Sliding-window ring KV (`O(window)` RAM); pair `2048–8192` with `--kv-sinks 4` (refused on the same architectures as `--kv-quant`). On a model with its own uniform `sliding_window` W (Mistral / Mixtral v0.1, Phi-3, `llama` / `phi3` GGUF `attention.sliding_window`; Qwen GGUFs ignore that key; [inference.md](inference.md#troubleshooting)) only `N <= W` without sinks is accepted, and `--kv-quant` needs such a window. |
 | `--kv-sinks` | `0` | `usize >= 0` | `KvCacheConfig.sinks` | Anchors the first `S` prompt tokens before the ring. Positive `S` without `--kv-window` exits with status `2`. A value of `0` needs no window. |
 | `--prefill-chunk` | `None` (`512` windowed) | `usize >= 1` | `KvCacheConfig.prefill_chunk` | Splits long prompts into `N`-token chunks (atomic rollback on error); use `1024–2048` on `8k–128k` (`512` under tight RAM). |
-| `--mtp-min-accept P` | `0.12` | `P` in `[0, 1]` | `MtpHeadRef::generate_with_sampler_min_accept_in` | Rolling acceptance threshold for adaptive depth on Qwen4, DeepSeek2, and GLM-5 `generate --mtp`. [Generate MTP depth contract](FP_CONTRACT_SAMPLING_EXT.md#5-mtp-depth-in-generate) |
 | `--mtp[=K]`, `--mtp K` / `--no-mtp` | Off | `K` in `0..=3` (bare `--mtp` = `3`) | `MtpHeadRef::generate_with_sampler_min_accept_in` | NextN/MTP lossless speculative decoding with the checkpoint's own head: Qwen4 `blk.40`, DeepSeek-V3 / R1 / Kimi K2 (`deepseek2`), GLM-4.7 (`glm4_moe_lite`), GLM-5 (`glm_moe_dsa`, `glm5next` / `glm5-next`, `glm_loop`). `K > 0` is refused with `--adapter`, `--fuse-adapter` or `--draft-model`; the DeepSeek2 / GLM / GLM-5 MTP blocks are loaded only when it runs. Adaptive depth and fallbacks: [inference.md](inference.md#multi-token-prediction-mtp-speculative-decoding). |
-| `-md`, `--draft-model`, `--model-draft`; `--draft-k`, `--draft-max` | `None`, `4` | Path, `1..=7` | `spec::generate_speculative_chain` | Same-vocab attention-only draft model (`.gguf` or dir; hybrid/recurrent targets and `--kv-window` are refused). Combining it with positive `--mtp K` exits `2`. Applies the full sampler chain: each target row is sampled with the same per-step Philox key and sampler state as plain decoding and a draft token is kept only if it equals that sample, so the output equals `generate` without `--draft-model` for the same flags and `--seed`. Drafts are greedy for plain greedy decoding, else coupled through the same chain. |
+| `-md`, `--draft-model`, `--model-draft`; `--draft-k`, `--draft-max` | `None`, `4` | Path, `1..=7` | `spec::generate_speculative_chain` | Explicit depth requires a sidecar or standalone draft model. Auto-detects a sidecar from `draft-train`. Otherwise loads a same-vocab attention-only draft model (`.gguf` or dir; hybrid/recurrent targets and `--kv-window` are refused). Combining it with positive `--mtp K` exits `2`. Applies the full sampler chain: each target row is sampled with the same per-step Philox key and sampler state as plain decoding and a draft token is kept only if it equals that sample, so the output equals `generate` without `--draft-model` for the same flags and `--seed`. Drafts are greedy for plain greedy decoding, else coupled through the same chain. |
+| `--draft-head PATH` | None | Sidecar directory or GGUF | `mtp::sidecar::SidecarDraftHead` | Requires a `rustymetal.draft_head` artifact. A standalone checkpoint is refused before loading the target. Conflicts with `--draft-model` and `--mtp K > 0`. |
+| `--spec-max-ctx N`, `--draft-p-min P`, `--pruned-draft-head MODE` | Unlimited, `0.75`, artifact default | Nonnegative context cap, probability in `[0, 1]`, `off\|256\|512\|auto` | Sidecar verification budget, proposal probability floor, draft vocabulary shortlist | In `generate`, these options require a sidecar, including one identified through `--draft-model`. Explicit `--pruned-draft-head off` is accepted with any parent or on its own. |
+| `--mtp-min-accept P` | `0.12` | Probability in `[0, 1]` | Adaptive acceptance floor | In `generate`, requires a sidecar or `--mtp K > 0`. Explicit `--draft-k` / `--draft-max` instead requires a sidecar or standalone `--draft-model`. Unsupported combinations exit `2` before loading the target. |
 | `--offload auto\|none\|engram\|moe\|layer` | `auto` | `auto`, `none`, `engram`, `moe`, `layer` | `OffloadOptions.mode` (`OffloadMode`) | NVMe SSD offload mode for a GGUF model (`src/offload/`, `src/moe_store/`). `auto` picks the highest rung that fits the usable budget (`preflight::offload_memory`, `0.9 × min(working_set, physical)` or the explicit budget below), in order: Rung 0 `AllResident`, Rung 1 `StreamEngramOnly`, Rung 2 `HybridMoePool`, Rung 3 `SequentialLayerDoubleBuffer` (`offload::plan::plan_auto_offload`); `none` forces `AllResident`; `engram` forces `StreamEngramOnly`; `moe` forces `HybridMoePool` (pinned layers plus at least one unpinned layer, else `offload: --offload moe requires at least one unpinned MoE layer`); `layer` forces `SequentialLayerDoubleBuffer`. Rung 2 keeps `resident_moe_layers` in RAM and streams the rest through a `MoeSlotDirectory` slot pool sized by `--moe-cache-mib`; Rung 3 streams every layer through a double buffer. Values other than these exit `2` (`--offload: expected auto, none, engram, moe or layer, got "…"`). Rung 1+ needs mapped weights: `--no-mmap` / `--cpu` with `engram`/`moe`/`layer` exit `2` (`--no-mmap cannot be combined with --offload engram`); `--offload auto` under `--no-mmap` exits `1` if it planned a streaming rung; `--offload moe`/`layer` need packed 3-D MoE expert tensors (`offload: --offload moe requires a MoE model; this model has no MoE layers`, or `offload: planned {rung} requires packed 3-D MoE expert tensors (ffn_*_exps.weight); this model has none`). Also on `eval-ppl`, `serve` (single-model GGUF only), `bench-decode`. On Rung 2 (`HybridMoePool`) decode with `T ∈ 1..=4`, load attaches speculative cross-layer router lookahead (`moe_store::attach_model_lookahead`) unless `RX_MOE_LOOKAHEAD=0`; Rung 3 and prefill (`T >= 32`) do not run it. Contract: [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) §§6–7. |
 | `--mem-budget BYTES`, `--mem-budget-mib N` | system budget | bytes ≥ 1 MiB, or positive integer MiB | `OffloadOptions.mem_budget_mib` | Overrides the working-set memory budget used by `--offload auto`. The byte form accepts binary `K`, `M`, `G`, or `T` suffixes (case-insensitive, e.g. `512M`, `48G`) and rounds down to whole MiB. Invalid values exit `2`. On `serve` either form conflicts with the router's `--memory-budget` (exit `2`). |
 | `--moe-cache-mib N` | `0` (auto) | `0..=65536` | `OffloadOptions.moe_cache_mib` | MoE hot-expert slot cache size in MiB; refused at load when the model has no MoE layers (`offload: --moe-cache-mib requires MoE layers`). `0` sizes the pool from the remaining budget (`budget − fixed_backbone − KV − engram`); a non-zero value pins the Rung 2 slot pool to exactly that many MiB. |
@@ -135,6 +137,14 @@ construction. Its attention uses the checkpoint's sink and window layout.
   rustymetal long-context bench ./Qwen3-8B-Q4_K_M.gguf 131072 32 --yarn 4 --attn flash --quant q8 --chunk 2048
   ```
 - **`rustymetal serve`** (alias `server`): multi-slot OpenAI / Anthropic / Ollama / `llama-server`-compatible HTTP daemon — full flag, endpoint and request-field reference in [SERVE_REFERENCE.md](SERVE_REFERENCE.md); several models in one process (`-m ALIAS=PATH`, `--models-config`) in [SERVE_ROUTER.md](SERVE_ROUTER.md).
+
+For serving, `--draft-head PATH` requires a sidecar and `--draft-model PATH` can
+auto-detect one. Either conflicts with `--embeddings` and positive inline MTP.
+`--spec-max-ctx N` caps the per-slot context eligible for verification. In
+`models.json`, set `draft_head` or `draft_model` on the model entry, and use
+`spec_max_ctx` and `spec_max_slots` to bound verification by context and live slot
+count. `mtp_min_accept` and `pruned_draft_head` set the acceptance floor and
+shortlist mode.
 
 ---
 
@@ -248,6 +258,28 @@ model.adapter.as_ref().unwrap().save("my-adapter")?;
 let ad = LoraAdapter::detach_from(&mut model)?.unwrap();
 save_merged_checkpoint(&mut model, &ad, "path/to/bf16-model", "merged-model", Some(Dtype::BF16))?;
 ```
+
+### 2.4 `rustymetal draft-train`
+
+```sh
+rustymetal draft-train --model ./teacher.gguf --data examples.jsonl --out ./draft --quant-out q4_k
+rustymetal generate --draft-head ./draft ./teacher.gguf "Complete this prompt" 64
+```
+
+| Option | Meaning |
+|---|---|
+| `-m`, `--model PATH` | Frozen teacher in GGUF or a safetensors directory. |
+| `--data JSONL` | Training rows with a `text` field or both `prompt` and `response` fields. Each example needs at least three tokens. |
+| `--out DIR` | New output directory for the sidecar and optional vocabulary frequency table. |
+| `--wsp-patch FILE`, `--allow-routed-experts` | Apply a compatible teacher patch before capture. Routed expert edits require explicit opt-in and a patch. |
+| `--adapter DIR`, `--lora DIR` | Attach an adapter to the frozen teacher. |
+| `--shortlist-k N` | Frequency shortlist size, default `16384`. Use `0` to omit the frequency table. |
+| `--top-k N`, `--steps N`, `--lr RATE` | Positive teacher KL support size, training step count, and finite positive AdamW learning rate. Defaults are `64`, `100`, and `3e-4`. |
+| `--quant-out FORMAT` | `q8_0` (default) or `q4_k` writes GGUF. Norms and projections whose row widths do not align with the selected block size use BF16 per tensor. `bf16` writes safetensors. |
+| `--cpu` | Train on the CPU. |
+
+The alias is `draft_train`. Use `--help` or `-h` to display options. Switches
+take no value.
 
 ---
 

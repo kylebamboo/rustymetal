@@ -398,3 +398,74 @@ fn select_idle_slot_prefers_native_body_anchor_rewind_without_evicting_unrelated
     handle.shutdown();
     jh.join().unwrap();
 }
+
+#[test]
+fn serving_speculative_budget_honors_explicit_depth_eight() {
+    use rustymetal::mtp::bounded_depth_cap;
+
+    for (ctx, slots, cap) in [
+        (32_767, 1, 8),
+        (32_768, 1, 3),
+        (65_536, 1, 2),
+        (131_072, 1, 1),
+        (32_767, 2, 3),
+        (32_767, 3, 2),
+        (32_767, 5, 1),
+        (32_767, 9, 0),
+        (131_073, 1, 0),
+    ] {
+        assert_eq!(bounded_depth_cap(8, ctx, slots, 131_072, 8), cap);
+    }
+    assert_eq!(bounded_depth_cap(4, 32_767, 1, 131_072, 8), 4);
+    assert_eq!(rustymetal::mtp::ewma_depth_cap(8, 32_767, 1), 4);
+}
+
+#[test]
+fn sidecar_drafts_after_a_cached_prefix() -> rustymetal::Result<()> {
+    use rustymetal::hf_to_gguf::{OutputQuant, save_draft_head};
+    use rustymetal::mtp::sidecar::train::TrainOptions;
+    use rustymetal::serve::{SpecConfig, serve_with_listener_spec};
+
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = crate::tmp_path::TmpPath::dir("rustymetal_radix", "sidecar");
+    let sidecar = tmp.join("head");
+    let tok = super::spec::build_chatml_tokenizer();
+    let mut model = super::spec::build_tiny_model(Device::Cpu, 11, V);
+    model.exec_mode = rustymetal::ExecMode::Exact;
+    let checkpoint = rustymetal::lora::train_draft_head(
+        &model,
+        rustymetal::mtp::pruned_head_tokenizer_sha256(&tok),
+        &[tok.encode("A paragraph for the tiny teacher.", false)?],
+        TrainOptions { steps: 1, top_k: 8, shortlist_k: 0, ..Default::default() },
+    )?;
+    save_draft_head(&sidecar, &checkpoint, OutputQuant::Bf16)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let cfg = ServeConfig {
+            slots: 1,
+            ctx_size: 512,
+            draft_head: Some(sidecar),
+            spec: SpecConfig { draft_max: 8, draft_p_min: 0.0, ..Default::default() },
+            mtp_min_accept: 0.0,
+            ..ServeConfig::default()
+        };
+        serve_with_listener_spec(listener, &model, None, &tok, cfg, Some(tx)).unwrap().1.unwrap();
+    });
+    let handle = rx.recv().unwrap();
+    let request = r#"{"temperature":0.0,"max_tokens":14,"cache_prompt":true,"messages":[{"role":"user","content":"A paragraph for the tiny teacher."}]}"#;
+    let (prompt, cached_cold, cold) = post_chat(handle.local_addr(), request);
+    let after_cold = handle.spec_counters().draft_model;
+    let (_, cached_warm, warm) = post_chat(handle.local_addr(), request);
+    let after_warm = handle.spec_counters().draft_model;
+    handle.shutdown();
+    thread.join().unwrap();
+
+    assert_eq!(cached_cold, 0);
+    assert_eq!(cached_warm, prompt - 1);
+    assert!(after_cold.drafted >= 8, "{after_cold:?}");
+    assert!(after_warm.drafted > after_cold.drafted, "{after_warm:?}");
+    assert_eq!(warm, cold);
+    Ok(())
+}

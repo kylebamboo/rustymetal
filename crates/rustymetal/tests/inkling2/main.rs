@@ -355,3 +355,169 @@ fn sidecar_inkling2_padded_vocab_greedy_and_virtual_conv_rollback_parity() -> ru
     assert_eq!(conv(&cache)?, conv(&baseline)?);
     Ok(())
 }
+
+#[test]
+fn sidecar_aligned_q4k_export_matches_reference_and_refuses_hadamard() -> rustymetal::Result<()> {
+    use rustymetal::hf_to_gguf::{OutputQuant, save_draft_head};
+    use rustymetal::mtp::sidecar::{SidecarDraftHead, train::TrainOptions};
+
+    let tmp = TmpPath::dir("rustymetal_inkling2", "sidecar-q4k");
+    let target_path = tmp.join("target.gguf");
+    write_synth_inkling_gguf(&target_path, &SynthInklingOpts {
+        quant_q8: false,
+        weight_bf16: true,
+        dims_override: Some((256, 8, 2, 32)),
+        ..Default::default()
+    });
+    let file = Gguf::open(target_path, Device::Cpu)?;
+    let tok = Tokenizer::from_gguf(&file)?;
+    let mut target = file.load_model()?;
+    target.exec_mode = rustymetal::ExecMode::Exact;
+    let checkpoint = rustymetal::lora::train_draft_head(
+        &target,
+        rustymetal::mtp::pruned_head_tokenizer_sha256(&tok),
+        &[vec![1, 2, 3, 4, 5, 6]],
+        TrainOptions { steps: 1, top_k: 8, shortlist_k: 0, ..Default::default() },
+    )?;
+    let out = tmp.join("draft");
+    save_draft_head(&out, &checkpoint, OutputQuant::Q4K)?;
+    let file = Gguf::open(out.join("model.gguf"), Device::Cpu)?;
+    assert_eq!(file.tensors().len(), 9);
+    for info in file.tensors() {
+        let expected = if info.name == "draft_norm.weight" { GgmlType::BF16 } else { GgmlType::Q4_K };
+        assert_eq!(info.ty, expected, "{}", info.name);
+    }
+    let (_, q) = checkpoint.weights.iter().find(|(name, _)| *name == "attn_q.weight").unwrap();
+    let reference = reference::gguf_quant::quantize(
+        reference::gguf::GgufFormat::Q4K, &q.try_slice(0, 0, 1)?.to_vec()?, None,
+    ).unwrap();
+    let packed = file.raw_bytes("attn_q.weight")?;
+    assert_eq!(reference.len(), file.info("attn_q.weight").unwrap().row_bytes());
+    assert_eq!(&packed[..reference.len()], &reference);
+    let head = SidecarDraftHead::load(&out, &target, &tok, None, None)?;
+    sidecar::verify(&head, &target, &[1, 2, 3, 4, 5, 6])?;
+
+    let mut metadata = file.header().metadata.clone();
+    metadata.push(("prism.hadamard.version".into(), Value::U32(1)));
+    let specs = file.tensors().iter().map(|t| TensorSpec {
+        name: t.name.clone(), ty: t.ty, dims: t.dims.clone(),
+    }).collect();
+    let mut writer = GgufWriter::new(Vec::new(), &metadata, specs)?;
+    for t in file.tensors() {
+        writer.write_tensor(&file.raw_bytes(&t.name)?)?;
+    }
+    let folded = tmp.join("folded.gguf");
+    std::fs::write(&folded, writer.finish()?).unwrap();
+    assert!(SidecarDraftHead::recognizes(&folded)?);
+    assert!(matches!(
+        SidecarDraftHead::load(&folded, &target, &tok, None, None),
+        Err(Error::Unsupported(msg)) if msg ==
+            "GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented"
+    ));
+    Ok(())
+}
+
+#[test]
+fn sidecar_glm5_rank_three_prompt_verify_and_rollback() -> rustymetal::Result<()> {
+    use rustymetal::glm5::model::Glm5Mixer;
+    use rustymetal::glm5::{Glm5MtpBlock, Glm5MtpHead, Glm5MtpHnorm};
+    use rustymetal::hf_to_gguf::{OutputQuant, save_draft_head};
+    use rustymetal::mtp::sidecar::{SidecarDraftHead, SidecarState, train::TrainOptions};
+
+    let tmp = TmpPath::dir("rustymetal_glm5", "sidecar");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kimi_linear_tiny/model.gguf");
+    let prompt = &[1, 2, 3, 4, 5, 6];
+    let file = Gguf::open(path, Device::Cpu)?;
+    let mut model = file.load_model()?;
+    model.exec_mode = rustymetal::ExecMode::Exact;
+    // The numerical fixture has model weights only. Supply a tokenizer for the
+    // sidecar provenance check while exercising the target with fixed token IDs.
+    let vocab = model.config.vocab_size;
+    let tok = Tokenizer::from_gguf_header(&Header {
+        version: 3,
+        alignment: 32,
+        data_start: 0,
+        tensors: vec![],
+        metadata: vec![
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(
+                (0..vocab).map(|id| format!("t{id}")).collect(),
+            ))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+        ],
+    })?;
+    let checkpoint = rustymetal::lora::train_draft_head(
+        &model,
+        rustymetal::mtp::pruned_head_tokenizer_sha256(&tok),
+        &[prompt.to_vec()],
+        TrainOptions { steps: 1, top_k: 8, shortlist_k: 0, ..Default::default() },
+    )?;
+    let out = tmp.join("head");
+    save_draft_head(&out, &checkpoint, OutputQuant::Bf16)?;
+    let head = SidecarDraftHead::load(&out, &model, &tok, None, None)?;
+    sidecar::verify(&head, &model, prompt)?;
+
+    let mut cache = model.new_cache();
+    cache.set_mtp_capture(true);
+    let eval = |cache: &rustymetal::nn::KvCache, logits: &Array| {
+        let mut roots = cache.arrays();
+        roots.push(logits);
+        rustymetal::eval(&roots)
+    };
+    let prefill = model.forward(prompt, &mut cache, true)?;
+    eval(&cache, &prefill)?;
+    let width = model.config.hidden_size;
+    assert_eq!(cache.take_mtp_hidden().unwrap().shape(), &[1, prompt.len(), width]);
+    let verify = cache.forward_speculative(&model, &[7, 8, 9])?;
+    eval(&cache, &verify)?;
+    assert_eq!(cache.take_mtp_hidden().unwrap().shape(), &[1, 3, width]);
+    cache.truncate_speculative(prompt.len() + 1)?;
+    let actual = model.forward(&[10], &mut cache, true)?;
+    eval(&cache, &actual)?;
+
+    let mut plain = model.new_cache();
+    let prefill = model.forward(prompt, &mut plain, true)?;
+    eval(&plain, &prefill)?;
+    let kept = model.forward(&[7], &mut plain, true)?;
+    eval(&plain, &kept)?;
+    let expected = model.forward(&[10], &mut plain, true)?;
+    eval(&plain, &expected)?;
+    assert_eq!(bits(&actual.to_vec()?), bits(&expected.to_vec()?));
+
+    let mut state = SidecarState::default();
+    for shape in [vec![1, 2, 2, width], vec![2, width + 1]] {
+        let malformed = Array::scalar(0.0, Device::Cpu)?.try_broadcast_to(&shape)?;
+        let err = head.advance_verified(&model, &mut state, prompt.len(), &malformed, &[7]);
+        assert!(matches!(err, Err(Error::InvalidArgument(msg)) if msg == format!(
+            "draft head: expected hidden rows [T, {width}] or [1, T, {width}], got {shape:?}"
+        )));
+    }
+
+    // Reuse a DSA layer to construct an MTP head. Validation should refuse it before
+    // evaluating any weights or consuming its four-dimensional capture.
+    let glm5 = model.glm5.as_mut().unwrap();
+    let dsa_layer = glm5.layers.iter().position(|l| matches!(l.mixer, Glm5Mixer::Dsa(_))).unwrap();
+    let layer = glm5.layers.swap_remove(dsa_layer);
+    let Glm5Mixer::Dsa(dsa) = layer.mixer else { unreachable!() };
+    glm5.mtp = Some(Box::new(Glm5MtpHead { blocks: vec![Glm5MtpBlock {
+        enorm: layer.input_norm.clone(),
+        hnorm: Glm5MtpHnorm::MultiStream {
+            weight: Array::scalar(1.0, Device::Cpu)?.try_broadcast_to(&[2, width])?,
+            eps: 1e-5,
+        },
+        eh_proj: dsa.o_proj.clone(),
+        input_norm: layer.input_norm,
+        dsa: *dsa,
+        post_attn_norm: layer.post_attn_norm,
+        mlp: layer.mlp,
+        head_norm: None,
+        head_proj: None,
+    }] }));
+    assert!(matches!(
+        SidecarDraftHead::validate_target(&model, cache.config()),
+        Err(Error::Unsupported(msg)) if msg ==
+            "--draft-head target does not support sidecar verification in this KV mode"
+    ));
+    Ok(())
+}

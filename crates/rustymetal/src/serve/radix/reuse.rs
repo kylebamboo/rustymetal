@@ -25,8 +25,9 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
     shared_mtp: SharedMtpPrefix,
     sched: Option<&SharedScheduler>,
 ) -> Result<usize> {
+    let capture = slot.cache.qwen4_capture_res_hc || slot.mtp_state.is_some();
     slot.cache.import_shared_prefix(shared_pfx)?;
-    slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
+    slot.cache.set_mtp_capture(capture);
     if slot.mtp_state.is_some() {
         match shared_mtp {
             Some((ms, lhc)) => {

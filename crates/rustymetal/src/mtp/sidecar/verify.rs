@@ -133,6 +133,7 @@ impl SidecarDraftHead {
         previous_rows: &Array,
         tokens: &[u32],
     ) -> Result<()> {
+        let previous_rows = super::hidden_rows(previous_rows, target.config.hidden_size)?;
         target.without_adapter_override(|| {
             state.sync_position(base);
             for (i, &token) in tokens.iter().enumerate() {
@@ -179,7 +180,9 @@ pub fn generate(
     let mut out = Vec::new();
     let mut pending = None;
     while out.len() < max_new {
-        let captured = cache.take_mtp_hidden();
+        let captured = cache.take_mtp_hidden()
+            .map(|h| super::hidden_rows(&h, model.config.hidden_size))
+            .transpose()?;
         let mut roots = cache.arrays();
         roots.push(&logits);
         roots.extend(captured.iter());
@@ -249,6 +252,7 @@ pub fn generate(
         let rows = cache.take_mtp_hidden().ok_or_else(|| {
             crate::Error::Internal("draft head: verify missing target hidden rows".into())
         })?;
+        let rows = super::hidden_rows(&rows, model.config.hidden_size)?;
         let mut roots = cache.arrays();
         roots.extend([&verify, &rows]);
         crate::eval(&roots)?;

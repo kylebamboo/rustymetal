@@ -133,7 +133,7 @@ pub(crate) fn train(
         || data.is_empty()
         || data.iter().any(|tokens| tokens.len() < 3)
     {
-        return Err(Error::InvalidArgument("draft-train: expected positive top-k, steps and lr, sequences of at least three tokens,".into()));
+        return Err(Error::InvalidArgument("draft-train: expected positive top-k, steps and lr, sequences of at least three tokens".into()));
     }
     let width = if d < 256 {
         d

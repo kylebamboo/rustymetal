@@ -323,6 +323,16 @@ pub(super) fn resolve_spec_headroom(
 }
 
 pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rustymetal::serve::ModelEntryConfig>) -> rustymetal::Result<()> {
+    for model in &models {
+        match model.validate_draft_startup() {
+            Ok(()) => {}
+            Err(rustymetal::Error::InvalidArgument(message)) => {
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let sidecar = models.iter().any(|m| {
         m.serve.draft_head.is_some() || m.draft_path.as_deref().is_some_and(|path| {
             rustymetal::mtp::sidecar::SidecarDraftHead::recognizes(path).unwrap_or(false)
@@ -340,6 +350,17 @@ pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rusty
 pub(super) fn resolve_sidecar_path(
     cfg: &mut rustymetal::serve::ServeConfig, draft: &mut Option<String>,
 ) -> rustymetal::Result<()> {
+    if cfg.embeddings_only && (cfg.draft_head.is_some() || draft.is_some()) {
+        let flag = if cfg.draft_head.is_some() { "--draft-head" } else { "--draft-model" };
+        eprintln!("--embeddings cannot be combined with {flag}");
+        std::process::exit(2);
+    }
+    if let Some(head) = cfg.draft_head.as_deref()
+        && !rustymetal::mtp::sidecar::SidecarDraftHead::recognizes(head)?
+    {
+        eprintln!("--draft-head requires a rustymetal.draft_head sidecar");
+        std::process::exit(2);
+    }
     if let Some(path) = draft.as_deref()
         && rustymetal::mtp::sidecar::SidecarDraftHead::recognizes(Path::new(path))?
     {

@@ -82,6 +82,20 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let Some(mut parsed) = cli::parse_args(raw_args)? else {
         return Ok(());
     };
+    use rustymetal::mtp::sidecar::SidecarDraftHead;
+    use std::path::Path;
+    if let Some(path) = parsed.draft_head_path.as_deref()
+        && !SidecarDraftHead::recognizes(Path::new(path))?
+    {
+        eprintln!("--draft-head requires a rustymetal.draft_head sidecar");
+        std::process::exit(2);
+    }
+    if let Some(path) = parsed.draft_model_path.as_deref()
+        && SidecarDraftHead::recognizes(Path::new(path))?
+    {
+        parsed.draft_head_path = parsed.draft_model_path.take();
+    }
+    cli::validate_spec_parent(&parsed);
     let cpu = parsed.flags.iter().any(|a| a == "--cpu");
     let no_mmap = parsed.flags.iter().any(|a| a == "--no-mmap");
     let device = if cpu { Device::Cpu } else { Device::Gpu };
@@ -103,11 +117,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (tuned_spec, mut applied_knobs) = tune.serve_knobs.as_ref().map_or(
         (false, Vec::new()), |knobs| apply_generate_tuned_spec(&mut parsed, knobs),
     );
-    if let Some(path) = parsed.draft_model_path.as_deref()
-        && rustymetal::mtp::sidecar::SidecarDraftHead::recognizes(std::path::Path::new(path))?
-    {
-        parsed.draft_head_path = parsed.draft_model_path.take();
-    }
     let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0) || !inline_mtp_legal(&parsed);
     let model_path = std::path::PathBuf::from(&parsed.dir);
     let dir = model_path.as_path();
@@ -329,7 +338,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     )?;
 
     let sidecar = parsed.draft_head_path.as_ref().map(|path| {
-        use rustymetal::mtp::sidecar::SidecarDraftHead;
         if let Err(e) = SidecarDraftHead::validate_target(&model, cache.config()) {
             eprintln!("{e}");
             std::process::exit(2);
