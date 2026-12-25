@@ -61,7 +61,7 @@ training & optimiser options:
   --steps N                        AdamW optimiser steps (default: 60)
   --lr X                           Peak AdamW learning rate (default: 5e-5)
   --max-lora-frob X                Clamp each proposed LoRA delta to this finite positive threshold
-  --max-lora-frob-mode abs|rms     Clamp metric (default: abs; rms divides by sqrt(output width))
+  --max-lora-frob-mode abs|rms     Clamp metric (default: abs; rms divides by sqrt(output width)) (requires --max-lora-frob)
   --lr-schedule KIND               constant | cosine | linear decay after warmup (default: constant)
   --warmup-steps W                 Linear warmup steps from lr/W to lr (default: 0)
   --min-lr M                       Floor learning rate at final decay step (default: 0.0)
@@ -521,6 +521,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     let active_cfg = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?.config.clone();
     let is_ia3 = model.adapter.as_ref().is_some_and(LoraAdapter::is_ia3);
+    if is_ia3 && delta_norm_clamp.is_some() {
+        return Err(Error::InvalidArgument(
+            "--max-lora-frob cannot be combined with an IA3 adapter".into(),
+        ));
+    }
     let mem_est = estimate_memory(&model, &active_cfg, checkpoint_every)?;
     let mode_tag = if is_ia3 {
         "IA3"

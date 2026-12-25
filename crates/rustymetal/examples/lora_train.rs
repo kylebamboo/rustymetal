@@ -67,7 +67,7 @@ training, resume & optimiser options:
   --steps N                        Global AdamW optimiser horizon (total_steps for LrSchedule; default: 60)
   --lr X                           Peak AdamW learning rate (default: 1e-3; use 1e-4..3e-4 on real datasets)
   --max-lora-frob X                Clamp each proposed LoRA delta to this finite positive threshold
-  --max-lora-frob-mode abs|rms     Clamp metric (default: abs; rms divides by sqrt(output width))
+  --max-lora-frob-mode abs|rms     Clamp metric (default: abs; rms divides by sqrt(output width)) (requires --max-lora-frob)
   --lr-schedule KIND               constant | cosine | linear decay after warmup (default: constant)
   --warmup-steps W                 Linear warmup steps from lr/W to lr (default: 0)
   --min-lr M                       Floor learning rate at final decay step (default: 0.0)

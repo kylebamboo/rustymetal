@@ -234,7 +234,7 @@ impl LoraTrainer {
                 loss, grad_norm
             )));
         }
-        let (max_lora_frob, max_lora_rms_frob, clamped_lora_modules) = delta.read()?;
+        let (max_lora_frob, max_lora_rms_frob, clamped_lora_modules) = delta.resolve(&mut new_lora)?;
         let stats = StepStats {
             loss,
             grad_norm,

@@ -379,6 +379,11 @@ pub(super) fn run(args: Args) -> Result<()> {
     trainer.set_delta_norm_clamp(delta_norm_clamp);
     let active_cfg = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?.config.clone();
     let is_ia3 = model.adapter.as_ref().is_some_and(LoraAdapter::is_ia3);
+    if is_ia3 && delta_norm_clamp.is_some() {
+        return Err(Error::InvalidArgument(
+            "--max-lora-frob cannot be combined with an IA3 adapter".into(),
+        ));
+    }
     let mem_est = estimate_memory(&model, &active_cfg, checkpoint_every)?;
     let mode_tag = if is_ia3 {
         "IA3"

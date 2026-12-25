@@ -221,6 +221,17 @@ fn lora_norm_ignores_ia3_and_rejects_overflow_before_commit() {
     );
 
     let mut lora = model(false);
+    let adapter = lora.adapter.as_mut().unwrap();
+    let mut params = adapter.params();
+    // A nonzero B gives both factors finite, nonzero gradients. The large
+    // step can then overflow the restored delta norm.
+    for b in params.iter_mut().skip(1).step_by(2) {
+        let values: Vec<_> = (0..b.size())
+            .map(|i| if i % 3 == 0 { 0.125 } else { -0.0625 })
+            .collect();
+        *b = Array::from_slice(&values, b.shape(), b.device()).unwrap();
+    }
+    adapter.set_params(params).unwrap();
     let mut trainer = LoraTrainer::new(&lora, 1e20, 0.0).unwrap();
     let before = bits(&lora.adapter.as_ref().unwrap().params());
     let before_state = trainer
@@ -393,5 +404,94 @@ fn delta_norm_cli_clamps_and_logs_in_both_trainers() {
             1.0
         };
         close(dense_delta(layer) / divisor, 1e-6);
+    }
+}
+
+#[test]
+fn delta_norm_cli_rejects_loaded_ia3_before_training_or_export() {
+    let root = tmp_dir("delta-clamp-loaded-ia3");
+    let model_path = root.join("model");
+    let kind = DenseKind::TiedF32;
+    save_safetensors(&build_dense(kind, Device::Cpu), &model_path).unwrap();
+    std::fs::write(model_path.join("config.json"), cfg_json(kind)).unwrap();
+    write_dpo_cli_tokenizer(&model_path);
+    let sft = root.join("sft.jsonl");
+    let prefs = root.join("prefs.jsonl");
+    std::fs::write(
+        &sft,
+        "{\"prompt\":\"ab\",\"response\":\"c\",\"append_eos\":false}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &prefs,
+        "{\"prompt\":\"ab\",\"chosen\":\"c\",\"rejected\":\"de\"}\n",
+    )
+    .unwrap();
+    let checkpoint = root.join("checkpoint");
+    let model = model_path.to_str().unwrap();
+    let sft = sft.to_str().unwrap();
+    let state = checkpoint.to_str().unwrap();
+    let output = cmd(
+        "lora-train",
+        &[
+            "--cpu",
+            "--raw",
+            "--skip-preflight",
+            "--ia3",
+            "--steps",
+            "2",
+            "--max-steps-this-run",
+            "1",
+            "--save-trainer-state",
+            "--data",
+            sft,
+            "--out",
+            state,
+            model,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for (index, (command, init, data)) in [
+        ("lora-train", "--init-adapter", sft),
+        ("lora-train", "--resume", sft),
+        ("dpo-train", "--init-adapter", prefs.to_str().unwrap()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = root.join(format!("refused-{index}"));
+        let cache = root.join("ref-cache.safetensors");
+        let mut args = vec![
+            "--cpu",
+            "--raw",
+            "--skip-preflight",
+            init,
+            state,
+            "--max-lora-frob",
+            "1",
+            "--data",
+            data,
+            "--out",
+            out.to_str().unwrap(),
+            model,
+        ];
+        if command == "dpo-train" {
+            args.extend(["--cache-ref-logprobs", cache.to_str().unwrap()]);
+        }
+        let output = cmd(command, &args);
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && log.contains("--max-lora-frob cannot be combined with an IA3 adapter"),
+            "{command} {init}: {log}"
+        );
+        assert!(!log.lines().any(|line| line.starts_with("step ")), "{log}");
+        assert!(!out.exists());
+        assert!(!cache.exists());
     }
 }

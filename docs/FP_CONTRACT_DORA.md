@@ -240,28 +240,55 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
 
 ## 4. Low-rank delta norm and symmetric clamp
 
-After AdamW proposes the next LoRA factors, compute the F32 Gram matrices
-`G_A = A @ A^T` and `G_B = B^T @ B`. Reduce the elementwise product over both rank axes
-with the fixed-tree sum, then take `abs(scale) * sqrt(max(trace, +0.0))`. Map a
-negative infinite trace to positive infinity before the square root so the finite
-update check also catches negative overflow. This gives the Frobenius norm of the low-rank additive delta without materializing `B @ A`. Use the
-module's live forward scale (including rsLoRA and per-module rank/alpha). Row-normalized
-RMS divides by `sqrt(d_out)`. Packed MoE computes both norms independently for each expert.
-The two reported maxima describe the proposed factors before clamping.
+After AdamW proposes the next LoRA factors, find the maximum absolute entry of
+each factor independently for every matrix or packed MoE expert. A non-finite
+factor maximum poisons the Frobenius summary even if the other factor is zero.
+Finite zero factors or a zero forward scale produce exact positive zero.
 
-An optional finite positive threshold `tau` caps the absolute or row-normalized norm.
-For each matrix or expert, compute `rho = min(1, tau / max(metric, 1e-30))` and multiply both
-factors by `sqrt(rho)`. The count measures matrices or experts with `rho < 1`. DoRA
-recomputes its denominator from the resulting factors. The clamp leaves the AdamW
-moments and proposed DoRA magnitude untouched. IA³ and full-rank saved modules are
-excluded from the norm and clamp.
+Divide each nonzero factor by its own maximum to form `A_hat` and `B_hat`.
+Compute the F32 Gram matrices `A_hat @ A_hat^T` and `B_hat^T @ B_hat`, then
+sum their elementwise product over both rank axes with the fixed-tree sum.
+The Frobenius estimate rescales the square root of the nonnegative trace by
+`(max_abs(A) * max_abs(B)) * abs(scale)`. RMS divides by `sqrt(d_out)`.
+The scale is the live forward scale, including rsLoRA and per-module rank/alpha.
+Both reported maxima describe the proposed factors before clamping.
 
-Both trainers evaluate the norm summaries, factors, and optimizer state in the same
-update evaluation. A non-finite Frobenius maximum aborts before parameters, optimizer
-state, or the dropout counter are committed. With the clamp disabled, finite updates
-retain their prior loss and parameter bits (0 ULP). Trace-Gram and dense-delta norms
-agree to relative error `<= 1e-5` in the fixtures, with exact positive zero for `B = 0`.
-The clamp fixtures use the same relative tolerance for the resulting norm and A/B balance.
+Bound the normalized trace error by `k_err * sum(A_hat^2) * sum(B_hat^2)`.
+Using `u = 2^-24` and `gamma(n) = n*u / (1 - n*u)`, set `g_in = gamma(d_in)`,
+`g_out = gamma(d_out)`, and `k_err = min(1, 1.05 * (g_in + g_out + g_in*g_out
++ u + gamma(r*r)))` in F64 before converting to F32. The normalized trace
+upper bound is the smaller of the product of sums of squares and the
+nonnegative trace estimate plus its error. Fall back when the rescale factor
+is zero or non-finite, when the upper metric exceeds the cap and either the
+estimate is at or below it or the relative trace error can exceed `1e-5`, or
+when telemetry alone encounters trace at most ten times its error bound. The host also handles metrics whose rescaling overflows and
+subnormal clamp thresholds.
+
+Resolve flagged slices on the host with deterministic F64 Householder thin QR
+of `B_hat` and `A_hat^T`. The Frobenius norm of the corresponding product
+of the two R factors, rescaled in F64, needs only `O(r * (d_in + d_out))`
+working memory. Neither path materializes the dense delta.
+
+The optional positive threshold `tau` applies to the absolute or row-normalized
+norm. Scale both factors symmetrically only if the selected metric exceeds
+`tau`, and count the affected matrices or expert slices. The fast path uses
+`sqrt(tau) / sqrt(upper_metric)` and floors `upper_metric` at the estimate
+so rounding cannot make the clamp increase the factors. When the F64 path clamps a slice,
+it checks the rounded F32 factors with the QR norm and can refine their
+common scale before applying it on the original device. DoRA recomputes its
+denominator from the resulting factors and preserves the proposed magnitude.
+AdamW moments are unchanged. IA³ and full-rank saved modules are excluded from
+telemetry. Both training CLIs reject a clamp with an IA³ adapter.
+
+Both trainers evaluate the fast norm summaries, factors, and optimizer state
+together and resolve any flagged slices before committing parameters, optimizer
+state, or the dropout counter. A non-finite Frobenius maximum aborts the update.
+With the clamp disabled, finite updates retain their prior loss and parameter
+bits (0 ULP). On the same schedule, CPU and GPU must agree bit-for-bit (0 ULP)
+on the metrics, count, and resulting factors. The dense-oracle fixtures use
+relative tolerance `<= 1e-5` for the norm, clamp target, and A/B balance. The
+cancellation fixture accumulates the dense products in F64 to measure the
+effect of factor rounding independently of F32 dot-product rounding.
 
 ---
 
