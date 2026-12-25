@@ -66,6 +66,7 @@ pub use estimate::{
     KvDims, KvEstimate, KvUse, ShrinkEstimate, WORKING_SET_FRACTION, check_memory, estimate,
     estimate_reserved, shrink_estimate, shrink_peak_bytes, swa_ring_rows,
 };
+pub(crate) use estimate::rows_before_growth;
 
 /// Smallest cache capacity, in tokens.
 const KV_MIN_CAPACITY: usize = 256;

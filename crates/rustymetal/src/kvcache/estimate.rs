@@ -115,7 +115,7 @@ pub struct KvEstimate {
 
 /// Rows of the growth step below `rows` (the capacity a cache of `rows` rows grew from), or 0
 /// if `rows` is the first allocation's size.
-pub(super) fn rows_before_growth(rows: usize) -> usize {
+pub(crate) fn rows_before_growth(rows: usize) -> usize {
     if rows <= KV_MIN_CAPACITY {
         0
     } else if rows <= KV_GROWTH_STEP {
