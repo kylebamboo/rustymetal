@@ -29,7 +29,7 @@ use crate::wsp::state::{ParsedSessionState, SESSION_JSON_FORMAT};
 use crate::{Error, Result};
 use headers::open_base_headers;
 use ops_extract::ops_to_scaled_entries;
-use reference::fp::f32_to_bf16;
+use reference::fp::{bf16_to_f32, f32_to_bf16};
 use std::path::{Path, PathBuf};
 
 /// Portable adapter output format for `rustymetal wsp export`.
@@ -110,7 +110,15 @@ fn encode_f64_slice(vals: &[f64], dtype: ExportDtype, label: &str) -> Result<Vec
         }
         match dtype {
             ExportDtype::F32 => bytes.extend_from_slice(&vf.to_le_bytes()),
-            ExportDtype::Bf16 => bytes.extend_from_slice(&f32_to_bf16(vf).to_le_bytes()),
+            ExportDtype::Bf16 => {
+                let bits = f32_to_bf16(vf);
+                if !bf16_to_f32(bits).is_finite() {
+                    return Err(Error::InvalidArgument(format!(
+                        "wsp export: non-finite BF16 value in {label}"
+                    )));
+                }
+                bytes.extend_from_slice(&bits.to_le_bytes());
+            }
         }
     }
     Ok(bytes)

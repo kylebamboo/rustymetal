@@ -460,7 +460,15 @@ pub(in crate::wsp::edit_bundle) fn save_edit_bundle_safetensors_with_dtype_and_i
             }
             match dtype {
                 ExportDtype::F32 => bytes.extend_from_slice(&vf.to_le_bytes()),
-                ExportDtype::Bf16 => bytes.extend_from_slice(&f32_to_bf16(vf).to_le_bytes()),
+                ExportDtype::Bf16 => {
+                    let bits = f32_to_bf16(vf);
+                    if !bf16_to_f32(bits).is_finite() {
+                        return Err(Error::InvalidArgument(format!(
+                            "save_edit_bundle_safetensors: non-finite BF16 value in {label}"
+                        )));
+                    }
+                    bytes.extend_from_slice(&bits.to_le_bytes());
+                }
             }
         }
         Ok(bytes)

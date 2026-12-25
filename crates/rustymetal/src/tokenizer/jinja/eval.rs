@@ -562,6 +562,18 @@ fn py_divmod(a: i64, b: i64) -> (i64, i64) {
     }
 }
 
+fn py_fmod(a: f64, b: f64) -> f64 {
+    let mut r = a % b;
+    if r != 0.0 && ((r < 0.0) != (b < 0.0)) {
+        r += b;
+    }
+    if r == 0.0 {
+        0.0_f64.copysign(b)
+    } else {
+        r
+    }
+}
+
 impl Evaluator {
     fn eval_binop(&mut self, op: BinOp, l: Value, r: Value) -> Result<Value> {
         match op {
@@ -705,7 +717,7 @@ impl Evaluator {
                 }
                 _ => match (l.as_f64(), r.as_f64()) {
                     (Some(_), Some(0.0)) => Err(rerr("modulo by zero")),
-                    (Some(fa), Some(fb)) => Ok(Value::Float(fa.rem_euclid(fb))),
+                    (Some(fa), Some(fb)) => Ok(Value::Float(py_fmod(fa, fb))),
                     _ => Err(rerr("unsupported operand types for %")),
                 },
             },

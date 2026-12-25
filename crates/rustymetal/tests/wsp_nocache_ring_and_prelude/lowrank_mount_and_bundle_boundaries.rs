@@ -7,11 +7,13 @@ use rustymetal::nn::LlamaModel;
 use rustymetal::safetensors::{SafeTensors, encode_raw_safetensors};
 use rustymetal::wsp::atomic_io::{read_bounded_utf8, write_atomic_file};
 use rustymetal::wsp::{
-    DiscoverRegion, EditBundle, EditBundleEntry, EditModule, EditRegionScale, LOWRANK_EDIT_FORMAT_VERSION,
-    LowRankEditV1, MAX_LOW_RANK, PatchEditBundleOpts, WSP_LOWRANK_NON_GLM5_ERR, WeightEditSession,
-    WspScaleArgs, build_lowrank_overlay_from_edit, detach_mapped_float_wsp_targets, format_lowrank_cache_tag,
+    DiscoverRegion, EditBundle, EditBundleEntry, EditModule, EditRegionScale, ExportDtype,
+    ExportEditsOpts, LOWRANK_EDIT_FORMAT_VERSION, LowRankEditV1, MAX_LOW_RANK, PatchEditBundleOpts,
+    WSP_LOWRANK_NON_GLM5_ERR, WeightEditSession, WspScaleArgs, build_lowrank_overlay_from_edit,
+    detach_mapped_float_wsp_targets, export_edits_to_adapter, format_lowrank_cache_tag,
     load_lowrank_edit_overlay, load_lowrank_edit_v1, parse_edit_bundle_safetensors,
-    save_edit_bundle_safetensors, save_lowrank_edit_v1_atomic, stream_file_sha256_bytes,
+    save_edit_bundle_safetensors, save_edit_bundle_safetensors_with_dtype, save_lowrank_edit_v1_atomic,
+    stream_file_sha256_bytes,
 };
 use rustymetal::{Device, Error, Result};
 use std::fs;
@@ -20,6 +22,7 @@ use std::path::Path;
 
 const TARGET: &str = "layer0.self_attn.o_proj";
 const W0: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MAX_BF16: f32 = f32::from_bits(0x7f7f_0000);
 
 fn assert_format<T>(result: Result<T>, needle: &str) {
     match result {
@@ -400,6 +403,80 @@ fn dense_entry() -> EditBundleEntry {
         p_f64: vec![0.5; 8],
         q_f64: vec![0.5; 16],
     }
+}
+
+#[test]
+fn bf16_bundle_save_rejects_factors_that_round_to_infinity() -> Result<()> {
+    let path = TmpPath::new("wsp-mount-boundary", "bf16.safetensors");
+    let mut entry = dense_entry();
+    let max_bf16 = f64::from(MAX_BF16);
+    entry.p_f64[0] = max_bf16;
+    save_edit_bundle_safetensors_with_dtype(
+        &path,
+        std::slice::from_ref(&entry),
+        ExportDtype::Bf16,
+        &[],
+    )?;
+    let parsed = parse_edit_bundle_safetensors(&path)?;
+    assert_eq!(parsed.entries[0].p_f64[0].to_bits(), max_bf16.to_bits());
+    let original = fs::read(&path).unwrap();
+
+    for factor in [f32::MAX, -f32::MAX] {
+        entry.p_f64[0] = f64::from(factor);
+        let error = save_edit_bundle_safetensors_with_dtype(
+            &path,
+            std::slice::from_ref(&entry),
+            ExportDtype::Bf16,
+            &[],
+        )
+        .expect_err("bundle save accepted a factor that rounds to BF16 infinity");
+        assert!(
+            matches!(&error, Error::InvalidArgument(msg)
+                if msg == "save_edit_bundle_safetensors: non-finite BF16 value in layer0.mlp.down_proj.P"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    Ok(())
+}
+
+#[test]
+fn bf16_peft_export_rejects_factors_that_round_to_infinity() -> Result<()> {
+    let model = TmpPath::dir("wsp-mount-boundary", "peft-base");
+    write_synthetic_dense_dir(&model);
+    let tmp = TmpPath::dir("wsp-mount-boundary", "peft-export");
+    let input = tmp.join("edit.safetensors");
+    let output = tmp.join("adapter");
+    let tensors = output.join("adapter_model.safetensors");
+    let config = output.join("adapter_config.json");
+    let opts = ExportEditsOpts {
+        dtype: ExportDtype::Bf16,
+        ..Default::default()
+    };
+    let mut entry = dense_entry();
+    entry.p_f64[0] = f64::from(MAX_BF16);
+    save_edit_bundle_safetensors(&input, std::slice::from_ref(&entry), &[])?;
+    export_edits_to_adapter(&model, &input, &output, &opts)?;
+    let raw = SafeTensors::open(&tensors, Device::Cpu)?
+        .raw_bytes("base_model.model.model.layers.0.mlp.down_proj.lora_B.weight")?;
+    assert_eq!(raw[..2], 0x7f7f_u16.to_le_bytes());
+    let original_tensors = fs::read(&tensors).unwrap();
+    let original_config = fs::read(&config).unwrap();
+
+    for factor in [f32::MAX, -f32::MAX] {
+        entry.p_f64[0] = f64::from(factor);
+        save_edit_bundle_safetensors(&input, std::slice::from_ref(&entry), &[])?;
+        let error = export_edits_to_adapter(&model, &input, &output, &opts)
+            .expect_err("PEFT export accepted a factor that rounds to BF16 infinity");
+        assert!(
+            matches!(&error, Error::InvalidArgument(msg)
+                if msg == "wsp export: non-finite BF16 value in model.layers.0.mlp.down_proj.lora_B"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&tensors).unwrap(), original_tensors);
+        assert_eq!(fs::read(&config).unwrap(), original_config);
+    }
+    Ok(())
 }
 
 #[test]

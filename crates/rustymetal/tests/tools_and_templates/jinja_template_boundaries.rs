@@ -161,6 +161,28 @@ fn arithmetic_saturates_on_integer_limits_and_refuses_zero_divisors() -> Result<
 }
 
 #[test]
+fn jinja_float_remainder_has_the_sign_of_the_divisor() -> Result<()> {
+    assert_eq!(
+        render("{{ 7.5 % -3.0 }}|{{ -7.5 % -3.0 }}|{{ -7.5 % 3.0 }}")?,
+        "-1.5|-1.5|1.5"
+    );
+    assert_eq!(render("{{ 7.5 % 3.0 }}")?, "1.5");
+    assert_eq!(render("{{ -6.0 % 3.0 }}|{{ 6.0 % -3.0 }}")?, "0.0|-0.0");
+    Ok(())
+}
+
+#[test]
+fn jinja_float_remainder_rejects_both_signed_zero_divisors() {
+    for source in ["{{ 3.0 % 0.0 }}", "{{ 3.0 % -0.0 }}"] {
+        let error = render(source).expect_err("float modulo by zero succeeded");
+        assert!(
+            matches!(&error, Error::InvalidArgument(message) if message == "chat_template: modulo by zero"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn unicode_slices_count_scalars_and_extreme_steps_terminate() -> Result<()> {
     let source = concat!(
         "{% set s = 'Aé🙂界' %}{% set hi = 9223372036854775807 %}{% set lo = -hi - 1 %}",
