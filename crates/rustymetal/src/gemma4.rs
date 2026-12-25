@@ -356,6 +356,8 @@ pub(crate) fn forward_hidden_tapped(
         .try_astype(dt)?;
     // image rows (docs/VISION.md §5.3): projector rows, not scaled, decoded non-causally
     let img_spans = image_spans(model, tokens_in)?;
+    let long_image = !img_spans.is_empty()
+        && cache.as_deref().and_then(KvCache::ring_chunk_cap).is_some_and(|cap| t > cap);
     if !img_spans.is_empty() {
         if b != 1 {
             return Err(Error::Unsupported("image tokens in a padded multi-sequence Gemma 4 forward".into()));
@@ -384,7 +386,7 @@ pub(crate) fn forward_hidden_tapped(
     steer::check(&model.steer, n, b)?;
     let env = Gemma4Env {
         b, t, offset, off32, need, end: end as usize, swa_w, dt, pre_mlp,
-        rope_swa, rope_glo, unit_v_swa, unit_v_glo, unit_d_f32, inv_sqrt_d, img_spans, ple_all,
+        rope_swa, rope_glo, unit_v_swa, unit_v_glo, unit_d_f32, inv_sqrt_d, img_spans, long_image, ple_all,
     };
     if tap.is_none() && cache.is_none() && checkpoint {
         // Per-N-layer activation checkpointing (docs/FP_CONTRACT_GRAD_CHECKPOINT.md §1): each
@@ -441,6 +443,14 @@ pub(crate) fn forward_hidden_tapped(
         }
     }
     if let Some(ca) = cache {
+        if env.long_image {
+            for (slot, kv) in new_kv.iter_mut().enumerate().filter(|(slot, _)| ca.slot_layout(*slot).ring > 0) {
+                let (k, v) = kv.as_ref().ok_or_else(|| Error::Internal("missing whole-image donor KV".into()))?;
+                let (k, v) = crate::kvcache::tq4::single_planes_for_vision(k, v)?;
+                let (k, v) = ca.append_swa_image(slot, &k.try_slice(2, k.shape()[2] - t, k.shape()[2])?, &v.try_slice(2, v.shape()[2] - t, v.shape()[2])?)?;
+                *kv = Some((crate::kvcache::KvPlane::Single(k), crate::kvcache::KvPlane::Single(v)));
+            }
+        }
         ca.commit(new_kv, new_lin, t);
     }
     Ok((x.try_reshape(&[b * t, c.hidden_size])?, captured))
@@ -455,7 +465,7 @@ pub(crate) struct Gemma4Env {
     pre_mlp: bool,
     rope_swa: Option<(Array, Array)>, rope_glo: Option<(Array, Array)>,
     unit_v_swa: Array, unit_v_glo: Array, unit_d_f32: Array, inv_sqrt_d: Array,
-    img_spans: Vec<(usize, usize)>, ple_all: Option<Array>,
+    img_spans: Vec<(usize, usize)>, long_image: bool, ple_all: Option<Array>,
 }
 
 /// One Gemma 4 decoder layer: SWA / global `k_eq_v` attention, post-attention norm pair, dense
@@ -510,6 +520,10 @@ fn gemma4_layer(
         let (kb, vb) = new_kv.get(donor).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("Gemma 4 missing donor KV slot {donor} for shared layer {i}")))?;
         match cache {
             None => { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_noncausal(AttnImpl::Exact.attend(&q, ka, va, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, ka, va, &env.img_spans, offset, window)? }
+            Some(ca) if env.long_image && ca.slot_layout(donor).ring > 0 => {
+                let (k, v) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?;
+                attend_long_image(model, env, &q, k, v, window)?
+            }
             Some(ca) => {
                 let o = ca.attend_readonly(donor as u32, &q, kb, vb, t, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
                 if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_from_cache(o, &q, ka, va, ca, donor, env, window)? }
@@ -532,6 +546,23 @@ fn gemma4_layer(
             None => {
                 let o = image_rows_noncausal(AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, &k, &v, &env.img_spans, offset, window)?;
                 if g4.config.num_kv_shared_layers > 0 { new_kv.push(Some((crate::kvcache::KvPlane::Single(k), crate::kvcache::KvPlane::Single(v)))); }
+                o
+            }
+            Some(ca) if env.long_image && ca.slot_layout(i).ring > 0 => {
+                // Keep the whole image available to this layer and every consumer of its donor slot.
+                let start = (offset + 1).saturating_sub(window as usize) & !255;
+                let gather = |old: Option<&Array>, new: &Array| -> Result<Array> {
+                    let new = ca.store_rows(new)?;
+                    match old.filter(|_| start < offset) {
+                        Some(old) => Array::try_concatenate(&[&ca.layer_rows(i, old, start, offset)?, &new], 2),
+                        None => Ok(new),
+                    }
+                };
+                let old = ca.stores(i);
+                let k = gather(old.map(|(k, _)| k), &k)?;
+                let v = gather(old.map(|(_, v)| v), &v)?;
+                let o = attend_long_image(model, env, &q, &k, &v, window)?;
+                new_kv.push(Some((crate::kvcache::KvPlane::Single(k), crate::kvcache::KvPlane::Single(v))));
                 o
             }
             Some(ca) => {
@@ -643,6 +674,18 @@ fn image_rows_from_cache(o: Array, q: &Array, k: &Array, v: &Array, ca: &KvCache
     let k = ca.layer_rows(slot, k, start, env.need)?;
     let v = ca.layer_rows(slot, v, start, env.need)?;
     image_rows_noncausal(o, q, &k, &v, &env.img_spans, offset - start, window)
+}
+
+fn attend_long_image(model: &LlamaModel, env: &Gemma4Env, q: &Array, k: &Array, v: &Array, window: u32) -> Result<Array> {
+    let offset = k.shape()[2] - env.t;
+    let mask = AttnMask::Causal { offset: offset as u32, window };
+    let o = if model.exec_mode == crate::ExecMode::Fast && matches!(q.shape()[3], 64 | 128 | 256 | 512) {
+        crate::eval::fast_attn::check_t1_logical_endpoint(env.need as u64)?;
+        Array::try_fast_flash_attention(q, k, v, 1.0, mask)?
+    } else {
+        model.attn_impl.attend(q, k, v, 1.0, mask)?
+    };
+    image_rows_noncausal(o, q, k, v, &env.img_spans, offset, window)
 }
 
 /// Recompute the attention rows of each image span with the image block visible in both

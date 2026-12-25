@@ -12,6 +12,13 @@ use std::sync::Arc;
 /// Maximum slots in one pointer-array batched FlashDecode dispatch (fits inline constant buffers).
 pub(crate) const MAX_FLASH_DECODE_BATCH: usize = 16;
 
+pub(crate) fn check_batch_endpoints(meta: &[u32]) -> Result<()> {
+    for row in meta.as_chunks::<4>().0 {
+        crate::eval::fast_attn::check_t1_logical_endpoint(u64::from(row[3]))?;
+    }
+    Ok(())
+}
+
 fn build_slot_kv_tables(
     ks: &[Array],
     k_stors: &[Arc<Storage>],
@@ -84,6 +91,7 @@ pub(crate) fn encode_flash_decode_batch_gpu(
             inputs.len()
         )));
     }
+    crate::eval::fast_attn::check_t1_logical_endpoint(u64::from(max_vis))?;
     let q = &inputs[0];
     let meta = &inputs[1];
     let &[1, h, m_tot, d] = q.shape() else {
@@ -157,7 +165,7 @@ pub(crate) fn encode_flash_decode_batch_gpu(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use crate::{Array, AttnMask, Device, Dtype};
+    use crate::{Array, AttnMask, Device, Dtype, Error};
 
     #[test]
     fn fast_flash_decode_batch_d512_direct_write_split_floor_and_empty_nan() {
@@ -174,7 +182,7 @@ mod tests {
             let v0 = Array::from_slice(&vv0, &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap();
             let k1 = Array::from_slice(&kv1, &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap();
             let v1 = Array::from_slice(&vv1, &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap();
-            let meta = Array::from_indices(&[0u32, 0, 0, tk as u32, 1, 0, 0, tk as u32], &[2, 4], Device::Gpu).unwrap();
+            let meta = [0u32, 0, 0, tk as u32, 1, 0, 0, tk as u32];
             let b1 = Array::try_fast_flash_decode_batch(
                 &q, &meta, &[k0.clone(), k1.clone()], &[v0.clone(), v1.clone()], 1.0 / 22.627417, max_vis,
             )
@@ -204,12 +212,54 @@ mod tests {
         let q = Array::from_slice(&vec![0.5f32; h * 2 * d], &[1, h, 2, d], Device::Gpu).unwrap();
         let k0 = Array::from_slice(&vec![0.5f32; hkv * 4 * d], &[1, hkv, 4, d], Device::Gpu).unwrap();
         let v0 = Array::from_slice(&vec![0.5f32; hkv * 4 * d], &[1, hkv, 4, d], Device::Gpu).unwrap();
-        let meta = Array::from_indices(&[0u32, 0, 2, 2, 0, 0, 0, 4], &[2, 4], Device::Gpu).unwrap();
+        let meta = [0u32, 0, 2, 2, 0, 0, 0, 4];
         let out = Array::try_fast_flash_decode_batch(&q, &meta, &[k0.clone(), k0], &[v0.clone(), v0], 0.05, 4)
             .unwrap()
             .to_bits()
             .unwrap();
         assert!(out[..h * d].iter().all(|&b| b == 0x7fc0_0000), "empty slot 0 must emit canonical qNaN");
         assert!(out[h * d..].iter().all(|&b| b != 0x7fc0_0000), "valid slot 1 must stay finite");
+    }
+
+    #[test]
+    fn t1_logical_endpoint_accepts_limit_and_refuses_next_row() {
+        let a = Array::scalar(0.0, Device::Gpu).unwrap().try_broadcast_to(&[1, 1, 1, 64]).unwrap();
+        let mask = |endpoint| AttnMask::Causal { offset: (endpoint - 1) as u32, window: 1 };
+        let limit = super::super::fast_attn::T1_LOGICAL_ENDPOINT_MAX;
+        let err = "attention logical endpoint 4294966272 exceeds T1 limit 4294966271";
+        assert!(Array::try_fast_flash_attention(&a, &a, &a, 1.0, mask(limit)).is_ok());
+        assert!(matches!(Array::try_fast_flash_attention(&a, &a, &a, 1.0, mask(limit + 1)),
+            Err(Error::Unsupported(msg)) if msg == err));
+        assert!(Array::try_fast_flash_decode_batch(&a, &[0, 1, limit as u32 - 1, limit as u32],
+            std::slice::from_ref(&a), std::slice::from_ref(&a), 1.0, 1).is_ok());
+        assert!(matches!(Array::try_fast_flash_decode_batch(&a, &[0, 1, limit as u32, limit as u32 + 1],
+            std::slice::from_ref(&a), std::slice::from_ref(&a), 1.0, 1), Err(Error::Unsupported(msg)) if msg == err));
+    }
+
+    #[test]
+    fn t1_wide_wrapped_prefill_and_mq_match_flat() {
+        let (ring, offset, h, hkv) = (128, 254, 64, 2);
+        let mut rng = reference::rng::Rng::new(37);
+        for d in [256, 512] {
+            for tq in [5, 15, 16, 32] {
+                let tk = offset + tq;
+                let mut sample = |shape: &[usize]| {
+                    let vals: Vec<_> = (0..shape.iter().product()).map(|_| rng.uniform(-0.4, 0.4)).collect();
+                    Array::from_slice(&vals, shape, Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap()
+                };
+                let (q, k, v) = (sample(&[1, h, tq, d]), sample(&[1, hkv, tk, d]), sample(&[1, hkv, tk, d]));
+                let pack = |a: &Array| {
+                    let seam = tk % ring;
+                    Array::try_concatenate(&[
+                        &a.try_slice(2, tk - seam, tk).unwrap(),
+                        &a.try_slice(2, tk - ring, tk - seam).unwrap(),
+                    ], 2).unwrap()
+                };
+                let mask = AttnMask::Causal { offset: offset as u32, window: 96 };
+                let actual = Array::try_fast_flash_attention_ring(&q, &pack(&k), &pack(&v), 1.0, mask, ring as u32).unwrap();
+                let expected = Array::try_fast_flash_attention(&q, &k, &v, 1.0, mask).unwrap();
+                assert_eq!(actual.to_bits().unwrap(), expected.to_bits().unwrap(), "D={d} Tq={tq}");
+            }
+        }
     }
 }

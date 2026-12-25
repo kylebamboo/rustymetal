@@ -262,6 +262,10 @@ fn nemotron_h_mamba2_0ulp_and_spec_refusal() {
 mod swa_wrap;
 
 fn write_gemma4_ring_fixture(p: &Path, with_shared: bool) {
+    write_gemma4_ring_fixture_window(p, with_shared, 4);
+}
+
+fn write_gemma4_ring_fixture_window(p: &Path, with_shared: bool, window: u32) {
     let (d, im, h, hd_swa, hd_glo, n_layers, vocab) = (32, 32, 2, 64, 64, 4, 32);
     let (shared, d_ple) = if with_shared { (2, 8) } else { (0, 0) };
     let is_swa = vec![true, false, true, false];
@@ -281,7 +285,7 @@ fn write_gemma4_ring_fixture(p: &Path, with_shared: bool) {
         ("gemma4.rope.freq_base".into(), Value::F32(1_000_000.0)),
         ("gemma4.rope.freq_base_swa".into(), Value::F32(10_000.0)),
         ("gemma4.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
-        ("gemma4.attention.sliding_window".into(), Value::U32(4)),
+        ("gemma4.attention.sliding_window".into(), Value::U32(window)),
         ("gemma4.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(is_swa.clone()))),
         ("gemma4.attention.shared_kv_layers".into(), Value::U32(shared as u32)),
         ("gemma4.embedding_length_per_layer_input".into(), Value::U32(d_ple as u32)),

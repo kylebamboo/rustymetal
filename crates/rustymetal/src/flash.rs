@@ -160,11 +160,11 @@ impl Array {
         if dv != d {
             refuse_bidirectional_window("asymmetric fast flash attention", mask)?;
         }
-        if let AttnMask::Causal { offset, .. } = mask
-            && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
-        {
-            return Err(invalid(format!("fast flash attention mask offset {offset} + Tq {tq} exceeds 2^32-1")));
-        }
+        let endpoint = match mask {
+            AttnMask::Causal { offset, .. } => u64::from(offset) + tq as u64,
+            _ => 0,
+        };
+        crate::eval::fast_attn::check_t1_logical_endpoint(endpoint.max(ks[2] as u64))?;
         if ring > 0 && (!matches!(mask, AttnMask::Causal { window, .. }
             if window > 0 && window as usize + tq.saturating_sub(1) <= ring as usize)
             || dv != d || ks[2] != ring as usize || q.device() != crate::Device::Gpu)
@@ -254,11 +254,11 @@ impl Array {
             return Err(invalid("fast Q8 flash decode requires Tq <= 15".into()));
         }
         refuse_bidirectional_window("fast Q8 flash decode", mask)?;
-        if let AttnMask::Causal { offset, .. } = mask
-            && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
-        {
-            return Err(invalid(format!("fast Q8 flash decode mask offset {offset} + Tq {tq} exceeds 2^32-1")));
-        }
+        let endpoint = match mask {
+            AttnMask::Causal { offset, .. } => u64::from(offset) + tq as u64,
+            _ => 0,
+        };
+        crate::eval::fast_attn::check_t1_logical_endpoint(endpoint.max(ks[2] as u64))?;
         let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
         let (k, v) = match (hs(k_q8), hs(v_q8)) {
             (Some(a), Some(b)) if a == b && k_q8.strides() == v_q8.strides() => (k_q8.clone(), v_q8.clone()),
@@ -278,7 +278,7 @@ impl Array {
     /// `ks` and `vs` are per-slot head-strided `[1, Hkv, cap_s, D]` KV caches. Returns `[1, M_tot, H * D]`.
     pub(crate) fn try_fast_flash_decode_batch(
         q: &Array,
-        meta: &Array,
+        meta: &[u32],
         ks: &[Array],
         vs: &[Array],
         scale: f32,
@@ -294,19 +294,19 @@ impl Array {
         if m_tot == 0 || h == 0 || !matches!(d, 64 | 128 | 256 | 512) || !q.dtype().is_float() || q.device() != crate::Device::Gpu {
             return Err(invalid("fast flash decode batch requires non-empty GPU float Q with D in {64, 128, 256, 512}".into()));
         }
-        if meta.shape() != [m_tot, 4] || meta.dtype() != Dtype::U32 || meta.device() != crate::Device::Gpu {
-            return Err(invalid(format!("fast flash decode batch expects GPU U32 meta [{m_tot}, 4], got {:?} {:?}", meta.dtype(), meta.shape())));
+        if m_tot.checked_mul(4) != Some(meta.len()) {
+            return Err(invalid(format!("fast flash decode batch expects {m_tot} metadata rows of four U32s")));
         }
+        crate::eval::fast_attn_batch::check_batch_endpoints(meta)?;
         let kv_dt = ks[0].dtype();
         let hkv = ks[0].shape().get(1).copied().unwrap_or(0);
         if !kv_dt.is_float() || hkv == 0 || !h.is_multiple_of(hkv) {
             return Err(invalid("fast flash decode batch requires float KV with H % Hkv == 0".into()));
         }
-        let meta_c = meta.try_contiguous()?;
-        let meta_aligned = if (meta_c.offset() & 3) == 0 { meta_c } else { meta_c.try_copy()? };
+        let meta = Array::from_indices(meta, &[m_tot, 4], q.device())?;
         let mut inputs = Vec::with_capacity(2 + 2 * b);
         inputs.push(q.try_contiguous()?);
-        inputs.push(meta_aligned);
+        inputs.push(meta);
         let mut k_arrs = Vec::with_capacity(b);
         let mut v_arrs = Vec::with_capacity(b);
         for (ka, va) in ks.iter().zip(vs) {

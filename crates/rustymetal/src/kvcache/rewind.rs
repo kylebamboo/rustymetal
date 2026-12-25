@@ -242,7 +242,7 @@ pub fn capture_turn_checkpoint(
     expected_kv_quant_tag: u8,
 ) -> Result<TurnCheckpoint> {
     if !cache.has_recurrent_state() && !cache.has_swa_rings() {
-        return Err(Error::Unsupported("turn rewind checkpoint requires a cache with recurrent state".into()));
+        return Err(Error::Unsupported("turn rewind checkpoint requires a cache with recurrent state or SWA rings".into()));
     }
     if tokens.len() != cache.len {
         return Err(Error::InvalidArgument(format!("turn rewind checkpoint token len {} != cache len {}", tokens.len(), cache.len)));

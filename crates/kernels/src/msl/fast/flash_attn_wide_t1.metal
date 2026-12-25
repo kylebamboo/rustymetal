@@ -112,10 +112,12 @@ template <typename QT, typename KVT, uint D, uint NSG_D>
 
     threadgroup_barrier(mem_flags::mem_threadgroup); // Qs visible
 
+    const uint first = (P.ring != 0u && P.tk > P.ring) ? (P.tk - P.ring) : 0u;
     for (uint k0 = k_start; k0 < k_end; k0 += BC) {
         const uint gk = k0 + ld_r;
-        const bool in_k = gk < P.tk;
-        device const KVT* k_row = K + k_base + ulong(gk) * D;
+        const bool in_k = (gk >= first) && (gk < P.tk);
+        const uint phys_k = (P.ring == 0u) ? gk : (gk % P.ring);
+        device const KVT* k_row = K + k_base + ulong(phys_k) * D;
 
         simdgroup_float8x8 s_acc[KT];
         _Pragma("unroll") for (uint jj = 0; jj < KT; ++jj) {
@@ -205,7 +207,7 @@ template <typename QT, typename KVT, uint D, uint NSG_D>
             }
         }
 
-        device const KVT* v_row = V + v_base + ulong(gk) * D;
+        device const KVT* v_row = V + v_base + ulong(phys_k) * D;
         for (uint d0 = 0u; d0 < D_SUB; d0 += DC_SUB) {
             _Pragma("unroll") for (uint g = 0u; g < NSG_D; ++g) {
                 _Pragma("unroll") for (uint c4 = ld_c4; c4 < DC_SUB / 4u; c4 += KV_TH_PER_ROW) {

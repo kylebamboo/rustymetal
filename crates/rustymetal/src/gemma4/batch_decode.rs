@@ -228,6 +228,7 @@ pub(crate) fn forward_batch_tokens_selected(
                 let v_s = v_all.try_slice(2, sl.lo, sl.hi)?;
                 let (kb, vb) = ca.append_kv_raw(i, &k_s, &v_s)?;
                 let off = ca.len();
+                crate::eval::fast_attn::check_t1_logical_endpoint(off as u64 + sl.m as u64)?;
                 for q_i in 0..sl.m {
                     let k_end = (off + q_i + 1) as u32;
                     let k_start = if window > 0 && k_end > window { k_end - window } else { 0 };
@@ -238,8 +239,7 @@ pub(crate) fn forward_batch_tokens_selected(
                 ks.push(kb);
                 vs.push(vb);
             }
-            let meta = Array::from_indices(&meta_u32, &[m_tot, 4], dev)?;
-            Array::try_fast_flash_decode_batch(&q_all, &meta, &ks, &vs, 1.0, max_vis)?
+            Array::try_fast_flash_decode_batch(&q_all, &meta_u32, &ks, &vs, 1.0, max_vis)?
         } else {
             let mut slot_outs = Vec::with_capacity(b);
             for (s, (ca, sl)) in caches.iter().zip(&slots).enumerate() {

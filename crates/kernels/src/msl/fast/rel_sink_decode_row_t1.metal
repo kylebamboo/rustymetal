@@ -8,6 +8,96 @@
 // GPU (`g_ratio == 1` or `groups * grouped_splits < 256`, e.g. short context `ctx=64` or SWA-128).
 // Uses 128 threads (4 SGs), uniform `m_sg`/`l_sg`/`rt_tail`, 0 `simd_shuffle`, and `O_s[4][D]`
 // merge SRAM (1/2/4 KiB for `D = 64/128/256`).
+template <typename KVT, uint D, bool RING>
+inline __attribute__((always_inline)) void t1_rel_sink_row_keys(
+    device const KVT* K, device const KVT* V, device const float* RT, constant T1RelSinkParams& P,
+    uint k_lo, uint k_hi, uint q_abs, uint sg_id, uint lane, ulong k_base, ulong v_base,
+    ulong rt_base, float rt_tail, thread float* qv, thread float* o_sg,
+    thread float& m_sg, thread float& l_sg
+) {
+    constexpr uint EPT = D / 32u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float NEG_LARGE = -3.402823466e+38f;
+    uint kp = k_lo + sg_id * 2u;
+    uint row = RING ? kp % P.ring : 0u;
+    const uint step = RING ? 8u % P.ring : 0u;
+    for (; kp + 1u < k_hi; kp += 8u) {
+        const uint pk = RING ? row : kp;
+        const uint pk1 = RING && pk + 1u == P.ring ? 0u : pk + 1u;
+        const vec<KVT, EPT> k0 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(pk) * D)[lane];
+        const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(pk1) * D)[lane];
+        float d0 = 0.0f;
+        float d1 = 0.0f;
+        _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+            d0 = fma(qv[i], float(k0[i]), d0);
+            d1 = fma(qv[i], float(k1[i]), d1);
+        }
+        const uint dist0 = q_abs - kp;
+        const uint dist1 = dist0 - 1u;
+        const float b0 = (dist0 < P.extent) ? RT[rt_base + dist0] : rt_tail;
+        const float b1 = (dist1 < P.extent) ? RT[rt_base + dist1] : rt_tail;
+        const float s0 = simd_sum(d0) * P.scale + b0;
+        const float s1 = simd_sum(d1) * P.scale + b1;
+
+        const vec<KVT, EPT> v0 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(pk) * D)[lane];
+        const vec<KVT, EPT> v1 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(pk1) * D)[lane];
+
+        const float m_tile = max(s0, s1);
+        if (l_sg > 0.0f && m_tile <= m_sg) {
+            const float p0 = fast::exp2((s0 - m_sg) * LOG2E);
+            const float p1 = fast::exp2((s1 - m_sg) * LOG2E);
+            l_sg += p0 + p1;
+            _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                o_sg[i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[i]));
+            }
+        } else {
+            const float new_m = (l_sg > 0.0f) ? max(m_sg, m_tile) : m_tile;
+            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+            const float p0 = fast::exp2((s0 - new_m) * LOG2E);
+            const float p1 = fast::exp2((s1 - new_m) * LOG2E);
+            l_sg = fma(l_sg, a, p0 + p1);
+            m_sg = new_m;
+            _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                o_sg[i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[i] * a));
+            }
+        }
+        if (RING) {
+            row = row >= P.ring - step ? row - (P.ring - step) : row + step;
+        }
+    }
+
+    if (kp < k_hi) {
+        const uint pk = RING ? row : kp;
+        const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(pk) * D)[lane];
+        float d = 0.0f;
+        _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+            d = fma(qv[i], float(kr[i]), d);
+        }
+        const uint dist = q_abs - kp;
+        const float bias = (dist < P.extent) ? RT[rt_base + dist] : rt_tail;
+        const float sc = simd_sum(d) * P.scale + bias;
+
+        const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(pk) * D)[lane];
+
+        if (l_sg > 0.0f && sc <= m_sg) {
+            const float p = fast::exp2((sc - m_sg) * LOG2E);
+            l_sg += p;
+            _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                o_sg[i] = fma(p, float(vr[i]), o_sg[i]);
+            }
+        } else {
+            const float new_m = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
+            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+            const float p = fast::exp2((sc - new_m) * LOG2E);
+            l_sg = fma(l_sg, a, p);
+            m_sg = new_m;
+            _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                o_sg[i] = fma(p, float(vr[i]), o_sg[i] * a);
+            }
+        }
+    }
+}
+
 template <typename QT, typename KVT, uint D>
 [[kernel]] void t1_attn_rel_sink_decode_row(
     device const QT*          Q        [[buffer(0)]],
@@ -72,75 +162,10 @@ template <typename QT, typename KVT, uint D>
     float l_sg = 0.0f;
     const float rt_tail = RT[rt_base + P.extent];
 
-    uint kp = k_lo + sg_id * 2u;
-    for (; kp + 1u < k_hi; kp += 8u) {
-        const vec<KVT, EPT> k0 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
-        const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp + 1u, P.ring)) * D)[lane];
-        float d0 = 0.0f;
-        float d1 = 0.0f;
-        _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-            d0 = fma(qv[i], float(k0[i]), d0);
-            d1 = fma(qv[i], float(k1[i]), d1);
-        }
-        const uint dist0 = q_abs - kp;
-        const uint dist1 = dist0 - 1u;
-        const float b0 = (dist0 < P.extent) ? RT[rt_base + dist0] : rt_tail;
-        const float b1 = (dist1 < P.extent) ? RT[rt_base + dist1] : rt_tail;
-        const float s0 = simd_sum(d0) * P.scale + b0;
-        const float s1 = simd_sum(d1) * P.scale + b1;
-
-        const vec<KVT, EPT> v0 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
-        const vec<KVT, EPT> v1 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp + 1u, P.ring)) * D)[lane];
-
-        const float m_tile = max(s0, s1);
-        if (l_sg > 0.0f && m_tile <= m_sg) {
-            const float p0 = fast::exp2((s0 - m_sg) * LOG2E);
-            const float p1 = fast::exp2((s1 - m_sg) * LOG2E);
-            l_sg += p0 + p1;
-            _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                o_sg[i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[i]));
-            }
-        } else {
-            const float new_m = (l_sg > 0.0f) ? max(m_sg, m_tile) : m_tile;
-            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
-            const float p0 = fast::exp2((s0 - new_m) * LOG2E);
-            const float p1 = fast::exp2((s1 - new_m) * LOG2E);
-            l_sg = fma(l_sg, a, p0 + p1);
-            m_sg = new_m;
-            _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                o_sg[i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[i] * a));
-            }
-        }
-    }
-
-    if (kp < k_hi) {
-        const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
-        float d = 0.0f;
-        _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-            d = fma(qv[i], float(kr[i]), d);
-        }
-        const uint dist = q_abs - kp;
-        const float bias = (dist < P.extent) ? RT[rt_base + dist] : rt_tail;
-        const float sc = simd_sum(d) * P.scale + bias;
-
-        const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
-
-        if (l_sg > 0.0f && sc <= m_sg) {
-            const float p = fast::exp2((sc - m_sg) * LOG2E);
-            l_sg += p;
-            _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                o_sg[i] = fma(p, float(vr[i]), o_sg[i]);
-            }
-        } else {
-            const float new_m = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
-            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
-            const float p = fast::exp2((sc - new_m) * LOG2E);
-            l_sg = fma(l_sg, a, p);
-            m_sg = new_m;
-            _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                o_sg[i] = fma(p, float(vr[i]), o_sg[i] * a);
-            }
-        }
+    if (P.ring == 0u) {
+        t1_rel_sink_row_keys<KVT, D, false>(K, V, RT, P, k_lo, k_hi, q_abs, sg_id, lane, k_base, v_base, rt_base, rt_tail, qv, o_sg, m_sg, l_sg);
+    } else {
+        t1_rel_sink_row_keys<KVT, D, true>(K, V, RT, P, k_lo, k_hi, q_abs, sg_id, lane, k_base, v_base, rt_base, rt_tail, qv, o_sg, m_sg, l_sg);
     }
 
     threadgroup float M_s[4];

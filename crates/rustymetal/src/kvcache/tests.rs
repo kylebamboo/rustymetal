@@ -602,3 +602,68 @@ fn rewind_ring_cow_and_zero_leak() {
     }
     crate::alloc::clear_cache();
 }
+
+#[test]
+fn swa_exact_preserves_retained_masked_special_values() {
+    let (r, w, p, d) = (1088, 4, 2180, 8);
+    let q = Array::from_slice(&[0.5; 8], &[1, 1, 1, d], Device::Gpu).unwrap();
+    for (k_special, v_special) in [(0.25, f32::INFINITY), (f32::NAN, 0.75)] {
+        let make = |rows, value, special, at| {
+            let mut data = vec![value; rows * d];
+            data[at * d] = special;
+            Array::from_slice(&data, &[1, 1, rows, d], Device::Gpu).unwrap()
+        };
+        let attend = |ring| {
+            let rows = (p + 1).min(ring);
+            let mut ca = KvCache::new(1, KvCacheConfig::default());
+            ca.len = p;
+            ca.layer_layouts[0] = if ring == r { LayerLayout::SwaRing { window: w, ring: r as u32 } } else { LayerLayout::Full };
+            let (k, v) = (make(rows, 0.25, k_special, 2176 % ring), make(rows, 0.75, v_special, 2176 % ring));
+            ca.attend_readonly(0, &q, &KvPlane::Single(k), &KvPlane::Single(v), 1, 1.0, w, crate::AttnImpl::Exact, false).unwrap()
+        };
+        let (wrapped, flat) = (attend(r), attend(p + 1));
+        assert_eq!(wrapped.to_bits().unwrap(), flat.to_bits().unwrap());
+        if v_special.is_infinite() {
+            assert!(flat.to_vec().unwrap()[0].is_nan());
+        }
+    }
+}
+
+#[test]
+fn swa_exact_cached_backward_matches_flat_before_and_after_wrap() {
+    let (ring, w, d, tq) = (1088, 4, 8, 2);
+    let device = Device::Gpu;
+    let values = |t, seed| {
+        let vals: Vec<_> = (0..t * d).map(|i| (((i + seed) * 17 % 71) as f32 - 35.0) / 64.0).collect();
+        Array::from_slice(&vals, &[1, 1, t, d], device).unwrap()
+    };
+    let input = [values(tq, 1), values(tq, 2), values(tq, 3)];
+    for offset in [ring - tq, ring - 1, 2 * ring + 4] {
+        let run = |wrapped: bool| {
+            let mut ca = KvCache::new(1, KvCacheConfig::default());
+            ca.len = offset;
+            ca.config.store_dtype = Some(Dtype::F32);
+            let pack = |a: Array| {
+                if !wrapped || offset <= ring { return a; }
+                let seam = offset % ring;
+                Array::try_concatenate(&[
+                    &a.try_slice(2, offset - seam, offset).unwrap(),
+                    &a.try_slice(2, offset - ring, offset - seam).unwrap(),
+                ], 2).unwrap()
+            };
+            ca.layers[0] = Some((KvPlane::Single(pack(values(offset, 4))), KvPlane::Single(pack(values(offset, 5)))));
+            if wrapped {
+                ca.layer_layouts[0] = LayerLayout::SwaRing { window: w, ring: ring as u32 };
+            }
+            let (_, grads) = crate::grad::vjp(
+                |p| {
+                    let (out, _) = ca.attend_window(0, &p[0], &p[1], &p[2], 1.0, w, crate::AttnImpl::Exact)?;
+                    Ok(vec![out])
+                },
+                &input, &[values(tq, 6)],
+            ).unwrap();
+            grads.iter().map(|g| g.to_bits().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(true), run(false), "offset={offset}");
+    }
+}
