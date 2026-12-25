@@ -261,6 +261,7 @@ const HOST_VM_INFO64: c_int = 4;
 /// Host VM page accounting in bytes, from Mach `host_statistics64(HOST_VM_INFO64)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmStats {
+    pub file_backed_bytes: u64,
     pub page_size: u64,
     pub free_bytes: u64, pub inactive_bytes: u64, pub speculative_bytes: u64, pub purgeable_bytes: u64,
     pub active_bytes: u64, pub wired_bytes: u64, pub compressor_bytes: u64,
@@ -291,6 +292,7 @@ pub fn vm_statistics() -> Option<VmStats> {
     let bytes = |pages: u32| u64::from(pages).saturating_mul(page);
     Some(VmStats {
         page_size: page,
+        file_backed_bytes: bytes(info.external_page_count),
         free_bytes: bytes(info.free_count), inactive_bytes: bytes(info.inactive_count),
         speculative_bytes: bytes(info.speculative_count), purgeable_bytes: bytes(info.purgeable_count),
         active_bytes: bytes(info.active_count), wired_bytes: bytes(info.wire_count),

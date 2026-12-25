@@ -39,7 +39,17 @@ fn write_glm_loop_with_mtp_dir_opts(
     loop_cycles_override: Option<u64>,
     add_dup_gate_alias: bool,
 ) {
-    let (vocab, h, inter, moe_inter, n_layers, heads) = (16usize, 32, 32, 32, 4, 2);
+    write_glm_loop_fixture(dir, loop_gate_norm_cast_bf16, loop_cycles_override, add_dup_gate_alias, 4);
+}
+
+pub(super) fn write_glm_loop_fixture(
+    dir: &Path, loop_gate_norm_cast_bf16: bool, loop_cycles_override: Option<u64>,
+    add_dup_gate_alias: bool, n_layers: usize,
+) {
+    let (vocab, h, inter, moe_inter, heads) = (16usize, 32, 32, 32, 2);
+    let loop_end = n_layers - 1;
+    let indexers = (0..n_layers).map(|l| if l == 2 { r#""shared""# } else { r#""full""# })
+        .collect::<Vec<_>>().join(", ");
     let (q_lora, kv_lora, d_nope, d_r, d_v) = (16usize, 16, 8, 8, 8);
     let (idx_heads, idx_hd, idx_rope, idx_topk, n_exp, top_k) = (2usize, 16, 8, 2, 2, 1);
     let lc = loop_cycles_override.unwrap_or(2);
@@ -74,10 +84,10 @@ fn write_glm_loop_with_mtp_dir_opts(
   "index_rope_dim": {idx_rope},
   "index_topk": {idx_topk},
   "index_kpool": 1,
-  "indexer_types": ["full", "full", "shared", "full"],
+  "indexer_types": [{indexers}],
   "hc_mult": 1,
   "loop_start": 1,
-  "loop_end": 3,
+  "loop_end": {loop_end},
   "loop_cycles": {lc},
   "loop_swa_window": 4,
   "loop_gate_norm_cast_bf16": {loop_gate_norm_cast_bf16}
@@ -181,7 +191,7 @@ fn write_glm_loop_with_mtp_dir_opts(
     .unwrap();
 }
 
-fn write_glm_loop_with_mtp_dir(dir: &Path) {
+pub(super) fn write_glm_loop_with_mtp_dir(dir: &Path) {
     write_glm_loop_with_mtp_dir_opts(dir, true, None, false);
 }
 

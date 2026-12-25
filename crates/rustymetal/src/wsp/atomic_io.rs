@@ -58,7 +58,7 @@ fn random_hex_16() -> String {
 /// with the pinned `InvalidArgument` error.
 pub fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let file = File::open(path).map_err(io)?;
+    let file = crate::filemap::open_file_nonblocking(path).map_err(io)?;
     let md = file.metadata().map_err(io)?;
     if !md.is_file() {
         return Err(Error::InvalidArgument(format!(

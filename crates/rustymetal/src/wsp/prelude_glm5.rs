@@ -214,7 +214,7 @@ pub(super) fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLo
 }
 
 #[inline]
-fn mxfp8_dequant(q: u8, e: u8) -> f32 {
+pub(super) fn mxfp8_dequant(q: u8, e: u8) -> f32 {
     let qf = reference::fp::f8_e4m3_to_f32(q);
     if e < 2 {
         let step1 = reference::ops::mul(qf, f32::from_bits(63 << 23));

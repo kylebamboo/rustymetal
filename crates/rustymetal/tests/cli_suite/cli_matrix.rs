@@ -443,3 +443,75 @@ fn cli_matrix_serve_wsp_scale_and_lowrank_edit_interactions() {
     assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
     assert!(out.contains("--wsp-patch") && out.contains("--wsp-scale") && out.contains("0.5"), "{out}");
 }
+
+#[test]
+fn cli_matrix_wsp_tune_loop_help_and_pre_load_validation() {
+    let tmp = TmpPath::dir("cli-tune-loop", "paths");
+    for args in [&["--help"][..], &["wsp", "--help"][..], &["wsp", "tune-loop", "--help"][..]] {
+        let (code, help, err) = run_with_xdg(&tmp, args);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(help.contains("wsp"), "{help}");
+        if args.len() > 1 {
+            assert!(help.contains("tune-loop"), "{help}");
+        }
+        if args.len() == 3 {
+            for needle in ["--loop-scales", "--coda-scales", "--mtp-scales", "--max-kl", "--max-router-d-js",
+                           "--min-p05-snr-db", "--cpu", "--skip-preflight", "--trace-peak-mem", "--export-shards", "--copy-shards", "(nats)"] {
+                assert!(help.contains(needle), "{needle}: {help}");
+            }
+        }
+    }
+    let flags = ["--model", "--x0", "--edits", "--out"];
+    let placeholders = ["<dir>", "<x0>", "<edit>", "<out_dir>"];
+    for i in 0..flags.len() {
+        let mut args = vec!["wsp", "tune-loop"];
+        for (j, flag) in flags.iter().enumerate() {
+            if j != i { args.extend([*flag, MISSING]); }
+        }
+        let (code, _, err) = run_with_xdg(&tmp, &args);
+        assert_eq!(code, Some(2));
+        assert_eq!(err.trim(), format!("wsp tune-loop: missing required {} {}", flags[i], placeholders[i]));
+    }
+    for invalid in ["-z", "-m", "--edit", "--loop-gains", "--coda-gains", "--mtp-gains"] {
+        let (code, _, err) = run_with_xdg(&tmp, &["wsp", "tune-loop", invalid]);
+        assert_eq!(code, Some(2));
+        assert_eq!(err.trim(), format!("wsp tune-loop: unknown option {invalid:?}"));
+    }
+    let (code, _, err) = run_with_xdg(&tmp, &["wsp", "tune-loop", "--x0"]);
+    assert_eq!(code, Some(2));
+    assert_eq!(err.trim(), "wsp tune-loop: missing value for --x0");
+
+    for (flag, value, msg) in [
+        ("--loop-scales", "1e40", "must be a non-empty comma-separated list of finite floats"),
+        ("--coda-scales", "0.5,,1.0", "must be a non-empty comma-separated list of finite floats"),
+        ("--mtp-scales", "inf", "must be a non-empty comma-separated list of finite floats"),
+        ("--max-kl", "-0.5", "must be finite and >= 0"),
+        ("--max-router-d-js", "NaN", "must be finite and >= 0"),
+        ("--min-p05-snr-db", "-1", "must be finite and >= 0"),
+    ] {
+        let expected = format!("wsp tune-loop: {flag} {msg}, got {value:?}");
+        let equals = format!("{flag}={value}");
+        for args in [vec!["wsp", "tune-loop", flag, value], vec!["wsp", "tune-loop", &equals]] {
+            let (code, _, err) = run_with_xdg(&tmp, &args);
+            assert_eq!(code, Some(2));
+            assert_eq!(err.trim(), expected);
+        }
+    }
+
+    let args = ["wsp", "tune-loop", "--model", MISSING, "--x0", MISSING, "--edits", MISSING, "--out", MISSING, "--copy-shards"];
+    let (code, _, err) = run_with_xdg(&tmp, &args);
+    assert_eq!(code, Some(2));
+    assert_eq!(err.trim(), "wsp tune-loop: --copy-shards requires --export-shards");
+    let (code, _, err) = run_with_xdg(&tmp, &["wsp", "tune-loop", "--model=missing.gguf", "--x0=x", "--edits=y", "--out=z"]);
+    assert_eq!(code, Some(2));
+    assert_eq!(err.trim(), "wsp tune-loop: --model expects a safetensors directory (not .gguf)");
+
+    let model = tmp.join("model");
+    let alias = tmp.join("out");
+    fs::create_dir(&model).unwrap();
+    std::os::unix::fs::symlink(&model, &alias).unwrap();
+    let (model, alias) = (model.to_str().unwrap(), alias.to_str().unwrap());
+    let (code, _, err) = run_with_xdg(&tmp, &["wsp", "tune-loop", "--model", model, "--x0=x", "--edits=y", "--out", alias]);
+    assert_eq!(code, Some(1));
+    assert_eq!(err.trim(), format!("refusing in-place checkpoint overwrite: out_dir ({alias}) resolves to src_dir ({model})"));
+}

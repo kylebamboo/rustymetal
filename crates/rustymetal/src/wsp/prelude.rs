@@ -11,7 +11,7 @@
 use crate::json::{self, Json};
 use crate::nn::LlamaModel;
 use crate::safetensors::{
-    TensorInfo, encode_raw_safetensors, parse_header_from_file, read_tensor_bytes_unmapped,
+    TensorInfo, encode_raw_safetensors, parse_header_from_fd, read_tensor_bytes_from_fd,
 };
 use crate::wsp::W0Identity;
 use crate::wsp::atomic_io::{read_bounded_file, write_atomic_file};
@@ -84,11 +84,15 @@ impl PreludeModelSpec {
         let w0 = W0Identity::from_safetensors_dir_header_only(dir)?;
         let cfg_bytes = read_bounded_file(&dir.join("config.json"), MAX_W0_CONFIG_BYTES)?;
         let root = json::parse_bytes(&cfg_bytes)?;
-        let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
-        let is_glm_loop = is_glm_loop_config(&root);
+        Ok(Self::from_config(&root, w0))
+    }
+
+    pub(super) fn from_config(root: &Json, w0: W0Identity) -> Self {
+        let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(root);
+        let is_glm_loop = is_glm_loop_config(root);
         let model_arch = if is_glm_loop {
             non_empty_str(cfg, "model_type")
-                .or_else(|| non_empty_str(&root, "model_type"))
+                .or_else(|| non_empty_str(root, "model_type"))
                 .unwrap_or("glm_loop")
         } else {
             cfg.get("model_type")
@@ -110,14 +114,14 @@ impl PreludeModelSpec {
                 .unwrap_or(0)
         };
         let hc_mult = json_usize(cfg, "hc_mult").unwrap_or(1);
-        Ok(Self {
+        Self {
             w0_sha256: w0.w0_sha256,
             model_arch,
             num_layers: w0.num_layers,
             hidden_size: w0.hidden_size,
             loop_swa_window,
             hc_mult: hc_mult.max(1),
-        })
+        }
     }
 
     /// Build a [`PreludeModelSpec`] from an already-loaded [`LlamaModel`] and its safetensors `dir`.
@@ -526,23 +530,41 @@ pub fn load_prelude(
     expected: &PreludeModelSpec,
     device: Device,
 ) -> Result<PreludeBundle> {
-    let (data_start, infos, raw_meta) = parse_header_from_file(path)?;
-    let meta = parse_prelude_metadata(path, &raw_meta)?;
+    let (mut file, header, meta) = open_prelude(path)?;
+    load_prelude_from_fd(path, &mut file, header, meta, expected, device)
+}
+
+pub(super) fn open_prelude(path: &Path) -> Result<(std::fs::File, crate::safetensors::Header, PreludeMetadata)> {
+    let mut file = crate::filemap::open_file_nonblocking(path)
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    let header = parse_header_from_fd(&mut file, path)?;
+    let meta = parse_prelude_metadata(path, &header.2)?;
+    Ok((file, header, meta))
+}
+
+pub(super) fn validate_prelude_header(meta: &PreludeMetadata, header: &crate::safetensors::Header, expected: &PreludeModelSpec) -> Result<()> {
+    validate_against_model(meta, &header.1.iter().map(|t| (t.name.as_str(), t)).collect(), expected)
+}
+
+pub(super) fn load_prelude_from_fd(
+    path: &Path, file: &mut std::fs::File, (data_start, infos, _): crate::safetensors::Header,
+    meta: PreludeMetadata, expected: &PreludeModelSpec, device: Device,
+) -> Result<PreludeBundle> {
     let by_name: BTreeMap<&str, &TensorInfo> = infos.iter().map(|t| (t.name.as_str(), t)).collect();
     validate_against_model(&meta, &by_name, expected)?;
 
     let x0_info = by_name["x0"];
-    let x0_raw = read_tensor_bytes_unmapped(path, data_start, x0_info)?;
+    let x0_raw = read_tensor_bytes_from_fd(file, path, data_start, x0_info)?;
     let x0_u16 = bytes_to_u16_le(&x0_raw)?;
     let x0 = Array::from_bits16(&x0_u16, &x0_info.shape, Dtype::BF16, device)?;
 
     let ids_info = by_name["token_ids"];
-    let ids_raw = read_tensor_bytes_unmapped(path, data_start, ids_info)?;
+    let ids_raw = read_tensor_bytes_from_fd(file, path, data_start, ids_info)?;
     let ids_u32 = bytes_to_u32_le(&ids_raw)?;
     let token_ids = Array::from_indices(&ids_u32, &ids_info.shape, device)?;
 
     let lens_info = by_name["seq_lens"];
-    let lens_raw = read_tensor_bytes_unmapped(path, data_start, lens_info)?;
+    let lens_raw = read_tensor_bytes_from_fd(file, path, data_start, lens_info)?;
     let lens_u32 = bytes_to_u32_le(&lens_raw)?;
     for (i, &l) in lens_u32.iter().enumerate() {
         if (l as usize) > meta.seq_len {
@@ -556,7 +578,7 @@ pub fn load_prelude(
     let seq_lens = Array::from_indices(&lens_u32, &lens_info.shape, device)?;
 
     let x0_streams = if let Some(&s_info) = by_name.get("x0_streams") {
-        let s_raw = read_tensor_bytes_unmapped(path, data_start, s_info)?;
+        let s_raw = read_tensor_bytes_from_fd(file, path, data_start, s_info)?;
         let s_u16 = bytes_to_u16_le(&s_raw)?;
         Some(Array::from_bits16(&s_u16, &s_info.shape, Dtype::BF16, device)?)
     } else {

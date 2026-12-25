@@ -62,7 +62,7 @@ pub fn stream_file_sha256_bytes(path: &Path) -> Result<[u8; 32]> {
     Ok(hasher.finalize())
 }
 
-fn transpose_in_by_r(q_in_by_r: &[f32], in_f: usize, r: usize) -> Vec<f32> {
+pub(super) fn transpose_in_by_r(q_in_by_r: &[f32], in_f: usize, r: usize) -> Vec<f32> {
     let mut a_r_by_in = vec![0.0f32; r * in_f];
     for j in 0..in_f {
         let row_off = j * r;

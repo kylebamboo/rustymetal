@@ -41,6 +41,13 @@ pub mod state;
 mod state_ext;
 pub mod stream_ring;
 pub mod verify_quant;
+mod tune_loop;
+mod tune_loop_budget;
+mod tune_loop_inputs;
+mod tune_loop_pass;
+mod tune_loop_quant;
+mod tune_loop_trace;
+pub use tune_loop::{TuneLoopCandidate, TuneLoopOpts, TuneLoopReport, run_streaming_tune_loop, run_streaming_tune_loop_observed};
 
 pub use atomic_io::{
     MAX_WSP_JSON_BYTES, check_write_destination, read_bounded_file, read_bounded_utf8,

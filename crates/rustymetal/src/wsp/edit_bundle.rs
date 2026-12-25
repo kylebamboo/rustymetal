@@ -6,11 +6,11 @@
 #[path = "edit_bundle_export.rs"]
 mod export;
 #[path = "edit_bundle_io.rs"]
-mod io;
+pub(super) mod io;
 #[path = "edit_bundle_patch.rs"]
 mod patch_dir;
 #[path = "edit_bundle_targets.rs"]
-mod targets;
+pub(super) mod targets;
 
 pub use export::{
     ExportEditsOpts, ExportFormat, ExportSummary, export_edits_to_adapter,
@@ -77,6 +77,17 @@ pub struct EditBundleEntry {
 }
 
 impl EditBundleEntry {
+    fn is_valid_noop(&self, gain: f64) -> bool {
+        let zero_delta = gain == 0.0
+            || self.p_f64.iter().all(|&x| x == 0.0)
+            || self.q_f64.iter().all(|&x| x == 0.0);
+        zero_delta
+            && self.rank > 0
+            && self.out_features.checked_mul(self.rank) == Some(self.p_f64.len())
+            && self.in_features.checked_mul(self.rank) == Some(self.q_f64.len())
+            && self.p_f64.iter().chain(&self.q_f64).all(|x| x.is_finite())
+    }
+
     /// Canonical prefix `layer<N>.<module>`.
     pub fn bundle_key(&self) -> String {
         format!("layer{}.{}", self.layer, self.module.hf_name())

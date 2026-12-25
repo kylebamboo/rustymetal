@@ -1,6 +1,6 @@
 //! Zero-`mmap`, `F_NOCACHE`, 2-slot double-buffered safetensors streaming ring for WSP passes.
 //!
-//! Parses shard headers via [`crate::safetensors::parse_header_from_file`] (zero `mmap`,
+//! Parses shard headers via [`crate::safetensors::parse_header_from_fd`] (zero `mmap`,
 //! supporting `"F8_E8M0"` / `"F8_E4M3"`), opens ONE dedicated regular [`std::fs::File`] per shard
 //! (never `try_clone()` an `mmap` fd), validates `checked_add(data_start, t.end) <= fstat.len()`
 //! and `slot_bytes <= max_buffer_length()`, caps the idle Metal pool (`maybe_cap_wsp_metal_pool`),
@@ -11,13 +11,14 @@
 use crate::alloc::{self, Storage};
 use crate::json::{self, Json};
 use crate::preflight::{self, Facts, Level, Need};
-use crate::safetensors::{TensorInfo, parse_header_from_file};
+use crate::safetensors::{TensorInfo, parse_header_from_fd};
 use crate::wsp::atomic_io::read_bounded_file;
 use crate::wsp::identity::MAX_W0_INDEX_BYTES;
 use crate::wsp::{maybe_cap_wsp_metal_pool, metal_wired_headroom_bytes};
 use crate::{Array, Device, Error, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -124,7 +125,7 @@ pub(crate) fn discover_shard_filenames(dir: &Path) -> Result<Vec<String>> {
     Ok(shards)
 }
 
-struct OpenedShard { path: PathBuf, file: File, f_nocache: bool, file_len: u64 }
+struct OpenedShard { path: PathBuf, file: File, f_nocache: bool, file_len: u64, initial: std::fs::Metadata, metadata: Vec<(String, String)> }
 
 /// Byte location and header metadata of one tensor inside a [`ShardCatalog`].
 #[derive(Clone, Debug)]
@@ -162,13 +163,13 @@ impl ShardCatalog {
         for (shard_idx, path) in paths.iter().enumerate() {
             let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
             // Dedicated regular File::open (never try_clone() an mmap descriptor).
-            let file = File::open(path).map_err(io)?;
+            let mut file = crate::filemap::open_file_nonblocking(path).map_err(io)?;
             let md = file.metadata().map_err(io)?;
             if !md.is_file() {
                 return Err(Error::InvalidArgument(format!("{}: expected a regular shard file", path.display())));
             }
             let file_len = md.len();
-            let (data_start, infos, _meta) = parse_header_from_file(path)?;
+            let (data_start, infos, metadata) = parse_header_from_fd(&mut file, path)?;
             let data_start_u64 = u64::try_from(data_start)
                 .map_err(|_| Error::Format(format!("{}: data_start overflows u64", path.display())))?;
 
@@ -199,10 +200,40 @@ impl ShardCatalog {
                 eprintln!("{w}");
                 first_nocache_warning = Some(w);
             }
-            shards.push(OpenedShard { path: path.clone(), file, f_nocache, file_len });
+            shards.push(OpenedShard { path: path.clone(), file, f_nocache, file_len, initial: md, metadata });
         }
 
         Ok(Self { shards, tensors, first_nocache_warning })
+    }
+
+    pub(super) fn verify_paths_unchanged(&self) -> Result<()> {
+        let stamp = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+        for shard in &self.shards {
+            let current = std::fs::metadata(&shard.path)
+                .map_err(|e| Error::Io(format!("{}: {e}", shard.path.display())))?;
+            if stamp(&current) != stamp(&shard.initial) {
+                return Err(Error::InvalidArgument(format!("wsp tune-loop: checkpoint shard changed: {}", shard.path.display())));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn shard_metadata(&self, i: usize) -> &[(String, String)] {
+        &self.shards[i].metadata
+    }
+
+    pub(super) fn read_raw(&self, name: &str) -> Result<Vec<u8>> {
+        let ct = self.get(name).ok_or_else(|| Error::Format(format!("wsp: missing tensor {name:?}")))?;
+        let shard = &self.shards[ct.shard_idx];
+        let mut buf = vec![0; ct.byte_len];
+        shard.file.read_exact_at(&mut buf, ct.file_offset).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                truncated_read_error(&shard.path, ct.file_offset, ct.byte_len)
+            } else {
+                Error::Io(format!("{}: {e}", shard.path.display()))
+            }
+        })?;
+        Ok(buf)
     }
 
     pub fn shard_count(&self) -> usize { self.shards.len() }
@@ -305,6 +336,7 @@ pub struct RingLease {
     index: BTreeMap<String, usize>,
     storage: Arc<Storage>,
     device: Device,
+    spine_formats: Option<Arc<BTreeMap<String, super::tune_loop_quant::Format>>>,
 }
 
 impl RingLease {
@@ -314,12 +346,19 @@ impl RingLease {
     pub fn info(&self, name: &str) -> Option<&TensorInfo> { self.index.get(name).map(|&i| &self.plan.tensors[i].info) }
     pub fn storage_strong_count(&self) -> usize { Arc::strong_count(&self.storage) }
 
+    pub(super) fn set_spine_formats(&mut self, formats: &Arc<BTreeMap<String, super::tune_loop_quant::Format>>) {
+        self.spine_formats = Some(Arc::clone(formats));
+    }
+
     /// Zero-copy [`Array`] view into this slot's unpooled Metal `Storage` (aligned to 64 B).
     pub fn array(&self, name: &str) -> Result<Array> {
         let &i = self.index.get(name).ok_or_else(|| {
             Error::InvalidArgument(format!("wsp: ring slot {} (layer {}) has no tensor {name:?}", self.slot_id, self.plan.layer_idx))
         })?;
         let t = &self.plan.tensors[i];
+        if let Some(format) = self.spine_formats.as_ref().and_then(|f| f.get(name)) {
+            return format.decode_lease(self, name, &t.info.shape, self.device);
+        }
         let dt = t.info.rustymetal_dtype()
             .ok_or_else(|| Error::Unsupported(format!("tensor {name:?} has unsupported dtype {}", t.info.dtype)))?;
         if !t.dst_offset.is_multiple_of(dt.size()) {
@@ -387,6 +426,11 @@ impl StreamRing {
     /// Enforce buffer limit, cap Metal pool + clear prefill scratch, run wired-limit preflight,
     /// allocate 2 `Unpooled` slots outside `POOL`, and start the background `pread` worker.
     pub fn open(catalog: Arc<ShardCatalog>, cfg: StreamRingConfig) -> Result<Self> {
+        Self::check_config(&cfg)?;
+        Self::open_checked(catalog, cfg)
+    }
+
+    pub(super) fn check_config(cfg: &StreamRingConfig) -> Result<()> {
         let slot_bytes = cfg.slot_bytes.max(1);
         let max_bytes = match cfg.max_buffer_limit {
             Some(m) => m,
@@ -410,13 +454,16 @@ impl StreamRing {
             activation_bytes: cfg.activation_bytes,
             pool_bytes: alloc::max_cached_bytes() as u64,
         };
-        let facts = match cfg.preflight_facts {
-            Some(f) => f,
+        let facts = match &cfg.preflight_facts {
+            Some(f) => f.clone(),
             None if cfg.device == Device::Cpu => preflight::probe_cpu(),
             None => preflight::probe(),
         };
-        check_stream_preflight(&need, &facts, cfg.skip_preflight)?;
+        check_stream_preflight(&need, &facts, cfg.skip_preflight)
+    }
 
+    pub(super) fn open_checked(catalog: Arc<ShardCatalog>, cfg: StreamRingConfig) -> Result<Self> {
+        let slot_bytes = cfg.slot_bytes.max(1);
         let mut free_slots = VecDeque::with_capacity(RING_SLOTS);
         for slot_id in 0..RING_SLOTS {
             free_slots.push_back((slot_id, Storage::alloc_unpooled(slot_bytes)?));
@@ -552,7 +599,7 @@ impl StreamRing {
             }
         }?;
         let index = loaded.plan.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(RingLease { slot_id: loaded.slot_id, plan: loaded.plan, index, storage: Arc::new(loaded.storage), device: self.device })
+        Ok(RingLease { slot_id: loaded.slot_id, plan: loaded.plan, index, storage: Arc::new(loaded.storage), device: self.device, spine_formats: None })
     }
 
     /// Recycle `lease` ONLY after all [`Array`] views and GPU references have dropped (`Arc::into_inner`).

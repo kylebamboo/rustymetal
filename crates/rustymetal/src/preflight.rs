@@ -655,6 +655,10 @@ pub struct PeakMemTracer {
 impl PeakMemTracer {
     /// Start sampling on a background thread.
     pub fn start() -> Self {
+        Self::start_with_sample(|_| {})
+    }
+
+    pub(crate) fn start_with_sample(mut observe: impl FnMut(Option<u64>) + Send + 'static) -> Self {
         let shared = Arc::new(Mutex::new(PeakMemTrace { min_avail_bytes: u64::MAX, ..PeakMemTrace::default() }));
         let (tx, rx) = mpsc::channel::<()>();
         let state = Arc::clone(&shared);
@@ -662,9 +666,10 @@ impl PeakMemTracer {
             .name("preflight-peak-mem".to_string())
             .spawn(move || {
                 let dev = kernels::metal::Device::system_default().ok();
-                let sample = |state: &Arc<Mutex<PeakMemTrace>>| {
+                let mut sample = |state: &Arc<Mutex<PeakMemTrace>>| {
                     let metal = dev.as_ref().map_or(0, |d| d.current_allocated_size());
                     let stats = kernels::metal::sys::vm_statistics();
+                    observe(stats.as_ref().map(|s| s.file_backed_bytes));
                     if let Ok(mut t) = state.lock() {
                         t.samples = t.samples.saturating_add(1);
                         t.peak_metal_alloc_bytes = t.peak_metal_alloc_bytes.max(metal);

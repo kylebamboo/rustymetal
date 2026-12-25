@@ -239,6 +239,7 @@ pub fn power_source() -> Option<PowerSource> {
 /// Host VM page accounting in bytes (Darwin Mach probe; unavailable on Linux).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmStats {
+    pub file_backed_bytes: u64,
     pub page_size: u64,
     pub free_bytes: u64,
     pub inactive_bytes: u64,

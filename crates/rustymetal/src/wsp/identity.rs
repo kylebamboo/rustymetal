@@ -291,7 +291,35 @@ impl W0Identity {
     /// headers without loading or mapping a [`LlamaModel`] (used by zero-`mmap` streaming passes).
     pub fn from_safetensors_dir_header_only(dir: &Path) -> Result<Self> {
         let (cfg_bytes, all_tensors, shard_metas) = read_dir_headers(dir)?;
-        let root = json::parse_bytes(&cfg_bytes)?;
+        Self::from_headers(&cfg_bytes, &all_tensors, &shard_metas)
+    }
+
+    pub(super) fn from_catalog(cfg_bytes: &[u8], catalog: &super::ShardCatalog) -> Result<Self> {
+        let mut shards = Vec::with_capacity(catalog.shard_count());
+        for i in 0..catalog.shard_count() {
+            let shard_name = catalog.shard_path(i).and_then(Path::file_name)
+                .and_then(|name| name.to_str()).ok_or_else(|| Error::Format("invalid shard name".into()))?;
+            let mut metadata = catalog.shard_metadata(i).to_vec();
+            metadata.sort();
+            shards.push(HeaderShardMeta {
+                shard_name: shard_name.into(),
+                file_len: catalog.shard_file_len(i).ok_or_else(|| Error::Internal("missing shard length".into()))?,
+                metadata,
+            });
+        }
+        let tensors = catalog.names().filter_map(|name| catalog.get(name)).map(|tensor| HeaderTensorEntry {
+            name: tensor.info.name.clone(),
+            dtype: tensor.info.dtype.clone(),
+            shape: tensor.info.shape.clone(),
+            byte_len: tensor.byte_len as u64,
+            shard_name: shards[tensor.shard_idx].shard_name.clone(),
+        }).collect::<Vec<_>>();
+        shards.sort_by(|a, b| a.shard_name.cmp(&b.shard_name));
+        Self::from_headers(cfg_bytes, &tensors, &shards)
+    }
+
+    fn from_headers(cfg_bytes: &[u8], all_tensors: &[HeaderTensorEntry], shard_metas: &[HeaderShardMeta]) -> Result<Self> {
+        let root = json::parse_bytes(cfg_bytes)?;
         let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
         let need_usize = |k: &str| -> Result<usize> {
             cfg.get(k)
@@ -330,9 +358,9 @@ impl W0Identity {
             is_gemma4,
             decoder_prefix,
             moe_layout,
-            &cfg_bytes,
-            &all_tensors,
-            &shard_metas,
+            cfg_bytes,
+            all_tensors,
+            shard_metas,
         ))
     }
 

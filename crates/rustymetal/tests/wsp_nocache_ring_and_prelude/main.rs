@@ -15,6 +15,7 @@ mod discover_streaming;
 mod lowrank_mount_and_bundle_boundaries;
 mod round1_fixes;
 mod serve_lowrank_edit_glm5;
+mod tune_loop;
 
 use kernels::metal::HOSTMEM_MAPPED_LIVE;
 use rustymetal::alloc;

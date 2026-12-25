@@ -216,6 +216,9 @@ impl PatchEditBundleOpts {
             )));
         }
 
+        if entry.is_valid_noop(gain) {
+            continue;
+        }
         let format = match w_info.dtype.as_str() {
             "F8_E4M3" => {
                 let prefix = hf_weight_name.strip_suffix(".weight").unwrap_or(&hf_weight_name);

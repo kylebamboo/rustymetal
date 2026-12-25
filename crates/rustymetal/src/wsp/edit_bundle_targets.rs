@@ -295,7 +295,7 @@ pub fn check_safe_edit_target(name: &str, allow_unsafe_override: bool) -> Result
 }
 
 /// Ordered candidate HF safetensors weight tensor names for `(layer, module)`.
-pub(in crate::wsp::edit_bundle) fn candidate_weight_names(layer: usize, module: EditModule) -> Vec<String> {
+pub(in crate::wsp) fn candidate_weight_names(layer: usize, module: EditModule) -> Vec<String> {
     let prefixes = [
         format!("model.language_model.layers.{layer}"),
         format!("model.llm.layers.{layer}"),

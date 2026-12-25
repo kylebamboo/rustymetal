@@ -344,11 +344,11 @@ pub fn run_streaming_discover_dir_with_final_hidden(
             let h_in_b = input_norm.forward(&x_b)?;
             let (o_flat_h, attn_h) = run_dsa_step_exact(
                 &dsa, &h_in_h, &gcfg, &cos, &sin, bh, opts.seq_len, Some(*step),
-                &mut share_cache_h, &mut pass1_kv_h, &mut pass1_topk_h, opts.device,
+                &mut share_cache_h, &mut pass1_kv_h, &mut pass1_topk_h, opts.device, None,
             )?;
             let (o_flat_b, attn_b) = run_dsa_step_exact(
                 &dsa, &h_in_b, &gcfg, &cos, &sin, bb, opts.seq_len, Some(*step),
-                &mut share_cache_b, &mut pass1_kv_b, &mut pass1_topk_b, opts.device,
+                &mut share_cache_b, &mut pass1_kv_b, &mut pass1_topk_b, opts.device, None,
             )?;
             if let Some(reg) = target_region {
                 accumulate_or_finalize_target(
@@ -463,11 +463,11 @@ pub fn run_streaming_discover_dir_with_final_hidden(
             let mut mtp_sc_b = DsaIndexShareCache::new();
             let (o_flat_h, attn_h) = run_dsa_step_exact(
                 &dsa, &input_norm.forward(&xm_h)?, &gcfg, &mcos, &msin, bh, mtp_s, None,
-                &mut mtp_sc_h, &mut [], &mut [], opts.device,
+                &mut mtp_sc_h, &mut [], &mut [], opts.device, None,
             )?;
             let (o_flat_b, attn_b) = run_dsa_step_exact(
                 &dsa, &input_norm.forward(&xm_b)?, &gcfg, &mcos, &msin, bb, mtp_s, None,
-                &mut mtp_sc_b, &mut [], &mut [], opts.device,
+                &mut mtp_sc_b, &mut [], &mut [], opts.device, None,
             )?;
             accumulate_or_finalize_target(
                 &mut budget, &mut targets, mtp_layer_idx, EditModule::AttnOut, DiscoverRegion::Mtp78, true,

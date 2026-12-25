@@ -71,7 +71,7 @@ pub(super) fn split_publish_target(out_dir: &Path, resolved_out: &Path) -> Resul
     Ok((parent.to_path_buf(), name.to_os_string()))
 }
 
-pub(super) fn validate_publish_target(target_path: &Path, display_out: &Path) -> Result<()> {
+pub(in crate::wsp) fn validate_publish_target(target_path: &Path, display_out: &Path) -> Result<()> {
     match std::fs::symlink_metadata(target_path) {
         Ok(md) => {
             if md.file_type().is_symlink() || !md.file_type().is_dir() {
@@ -347,7 +347,7 @@ pub(in crate::wsp::edit_bundle) fn resolve_path_no_create(path: &Path) -> Result
     Ok(cur)
 }
 
-pub(super) fn check_distinct_dirs(src_dir: &Path, out_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+pub(in crate::wsp) fn check_distinct_dirs(src_dir: &Path, out_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     if !src_dir.is_dir() {
         return Err(Error::InvalidArgument(format!(
             "{} is not a model directory",
@@ -409,6 +409,10 @@ pub(in crate::wsp::edit_bundle) fn read_config_weight_block_size(
         Err(e) => return Err(Error::Io(format!("{}: {e}", p.display()))),
     };
     let j = json::parse(&raw).map_err(|e| Error::Format(format!("{}: {e}", p.display())))?;
+    config_weight_block_size(&j, &p)
+}
+
+pub(in crate::wsp) fn config_weight_block_size(j: &Json, p: &Path) -> Result<Option<(usize, usize)>> {
     let qcfg = j
         .get("text_config")
         .and_then(|tc| tc.get("quantization_config").or_else(|| tc.get("quantization")))
@@ -508,6 +512,7 @@ pub(in crate::wsp::edit_bundle) fn discover_shards_and_map(src_dir: &Path) -> Re
 }
 
 fn stream_copy_exclusive(
+    mut reader: &File,
     canon_src_file: &Path,
     dst_path: &Path,
     copy_buf: &mut [u8],
@@ -518,8 +523,6 @@ fn stream_copy_exclusive(
         .custom_flags(O_NOFOLLOW)
         .open(dst_path)
         .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
-    let mut reader = File::open(canon_src_file)
-        .map_err(|ioe| Error::Io(format!("{}: {ioe}", canon_src_file.display())))?;
     let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, dst_file);
     loop {
         let n = reader
@@ -551,7 +554,9 @@ pub(super) fn stage_file_cow_or_copy(
     force_copy: bool,
     copy_buf: &mut [u8],
 ) -> Result<PathBuf> {
-    let src_md = std::fs::metadata(canon_src_file)
+    let src_file = crate::filemap::open_file_nonblocking(canon_src_file)
+        .map_err(|e| Error::Io(format!("{}: {e}", canon_src_file.display())))?;
+    let src_md = src_file.metadata()
         .map_err(|e| Error::Io(format!("{}: {e}", canon_src_file.display())))?;
     if !src_md.is_file() {
         return Err(Error::InvalidArgument(format!(
@@ -561,10 +566,8 @@ pub(super) fn stage_file_cow_or_copy(
     }
     let dst_path = stage_dir.join(rel_name);
     if force_copy {
-        return stream_copy_exclusive(canon_src_file, &dst_path, copy_buf);
+        return stream_copy_exclusive(&src_file, canon_src_file, &dst_path, copy_buf);
     }
-    let src_file = File::open(canon_src_file)
-        .map_err(|e| Error::Io(format!("{}: {e}", canon_src_file.display())))?;
     let c_fname = CString::new(rel_name.as_bytes())
         .map_err(|e| Error::InvalidArgument(format!("invalid staged filename {rel_name:?}: {e}")))?;
     match clone_file_exclusive(&src_file, stage_dir_fd, &c_fname) {
@@ -588,15 +591,39 @@ pub(super) fn stage_file_cow_or_copy(
             }
             Ok(dst_path)
         }
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
-            ) =>
-        {
-            stream_copy_exclusive(canon_src_file, &dst_path, copy_buf)
+        Err(e) => {
+            eprintln!("{}", cow_copy_warning(canon_src_file, &dst_path, &e)?);
+            stream_copy_exclusive(&src_file, canon_src_file, &dst_path, copy_buf)
         }
-        Err(e) => Err(Error::Io(format!("{}: {e}", dst_path.display()))),
+    }
+}
+
+fn cow_copy_warning(src: &Path, staged: &Path, err: &std::io::Error) -> Result<String> {
+    if matches!(err.raw_os_error(), Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)) {
+        Ok(format!("warning: wsp: APFS CoW clone unavailable for {} ({err}); falling back to streaming copy", src.display()))
+    } else {
+        Err(Error::Io(format!("{}: {err}", staged.display())))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cow_clone_fallback_errno_allowlist_and_terminal_errors() {
+    let src = Path::new("model/shard.safetensors");
+    let staged = Path::new("stage/shard.safetensors");
+    for errno in [1, 13, 18, 22, ERRNO_ENOTSUP, ERRNO_ENOSYS] {
+        let err = std::io::Error::from_raw_os_error(errno);
+        assert_eq!(
+            cow_copy_warning(src, staged, &err).ok(),
+            Some(format!("warning: wsp: APFS CoW clone unavailable for model/shard.safetensors ({err}); falling back to streaming copy"))
+        );
+    }
+    for errno in [5, 28] { // EIO, ENOSPC.
+        let err = std::io::Error::from_raw_os_error(errno);
+        assert!(matches!(
+            cow_copy_warning(src, staged, &err),
+            Err(Error::Io(message)) if message == format!("stage/shard.safetensors: {err}")
+        ));
     }
 }
 
@@ -617,7 +644,7 @@ pub(super) fn write_staged_tensor_bytes(path: &Path, mut offset: u64, bytes: &[u
 }
 
 /// Exact single-`R_dt` (`BF16` / `F16` / `F32`) native float patcher matching `AddLowRank` `0-ULP`.
-pub(super) fn patch_native_float_bytes(
+pub(in crate::wsp) fn patch_native_float_bytes(
     dt: Dtype,
     w_bytes: &mut [u8],
     m: usize,

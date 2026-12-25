@@ -275,6 +275,7 @@ fn cli_help_documents_every_parsed_long_flag() {
     .iter()
     .map(|f| read_rel(&format!("crates/rustymetal/examples/wsp/{f}")))
     .collect();
+    let wsp_tune_loop = read_rel("crates/rustymetal/examples/wsp_tune_loop.rs");
     let wsp_discover = read_rel("crates/rustymetal/examples/wsp_discover.rs");
     let wsp_cache = read_rel("crates/rustymetal/examples/wsp_cache_prelude.rs");
     let daemon_code = non_test_code(&read_rel("crates/rustymetal/src/bin/cli/daemon.rs"));
@@ -293,6 +294,7 @@ fn cli_help_documents_every_parsed_long_flag() {
         ("dpo-train", &[&dpo_train], extract_help_consts(&non_test_code(&dpo_train), &["HELP"]), &[]),
         ("wsp", &wsp_refs, extract_help_consts(&non_test_code(&wsp_help_src), &["HELP"]),
          &["--no-span-only", "--ple", "--offload"]),
+        ("wsp-tune-loop", &[&wsp_tune_loop], extract_help_consts(&non_test_code(&wsp_tune_loop), &["HELP"]), &[]),
         ("wsp-discover", &[&wsp_discover], extract_help_consts(&non_test_code(&wsp_discover), &["HELP"]), &[]),
         ("wsp-cache-prelude", &[&wsp_cache], extract_help_consts(&non_test_code(&wsp_cache), &["HELP"]), &[]),
         ("daemon start", &[extract_fn_body(&daemon_code, "parse_start_opts")],

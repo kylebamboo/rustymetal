@@ -220,9 +220,14 @@ pub(crate) type Header = (usize, Vec<TensorInfo>, Vec<(String, String)>);
 /// Parse only the safetensors header of `path` using plain [`std::fs::File`] I/O (zero `mmap`,
 /// zero `unsafe`). Returns `(data_start, tensors, metadata)`.
 pub(crate) fn parse_header_from_file(path: &Path) -> Result<Header> {
+    let mut file = crate::filemap::open_file_nonblocking(path)
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    parse_header_from_fd(&mut file, path)
+}
+
+pub(crate) fn parse_header_from_fd(f: &mut std::fs::File, path: &Path) -> Result<Header> {
     use std::io::Read as _;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let mut f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
     let meta = f.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(Error::Format(format!("{}: expected a regular safetensors file", path.display())));
@@ -388,6 +393,14 @@ impl Drop for TmpUnlinkGuard {
 /// Read one tensor's raw payload bytes directly from `path` using plain [`std::fs::File`] I/O
 /// (zero `mmap`, zero Metal buffer allocations, works for any safetensors dtype).
 pub fn read_tensor_bytes_unmapped(path: &Path, data_start: usize, info: &TensorInfo) -> Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    read_tensor_bytes_from_fd(&mut file, path, data_start, info)
+}
+
+pub(crate) fn read_tensor_bytes_from_fd(
+    f: &mut std::fs::File, path: &Path, data_start: usize, info: &TensorInfo,
+) -> Result<Vec<u8>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let len = info.end.checked_sub(info.begin).ok_or_else(|| {
         Error::Format(format!("{}: invalid data_offsets for {:?}", path.display(), info.name))
@@ -397,7 +410,6 @@ pub fn read_tensor_bytes_unmapped(path: &Path, data_start: usize, info: &TensorI
         .and_then(|v| u64::try_from(v).ok())
         .ok_or_else(|| Error::Format(format!("{}: offset overflow for {:?}", path.display(), info.name)))?;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let mut f = std::fs::File::open(path).map_err(io)?;
     f.seek(SeekFrom::Start(file_off)).map_err(io)?;
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf).map_err(io)?;

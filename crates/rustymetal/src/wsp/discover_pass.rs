@@ -472,6 +472,7 @@ pub(super) fn run_dsa_step_exact(
     pass1_kv: &mut [Option<Array>],
     pass1_topk: &mut [Option<Array>],
     device: Device,
+    o_edit: Option<&crate::lora::LoraLayer>,
 ) -> Result<(Array, Array)> {
     let dc = &gcfg.mla;
     let (h, d_nope, d_r, d_c, d_v) =
@@ -547,7 +548,7 @@ pub(super) fn run_dsa_step_exact(
     };
 
     let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, s, h * d_v])?;
-    let attn_out = dsa.o_proj.forward_with(&o_flat, MatmulImpl::Exact)?;
+    let attn_out = crate::lora::linear_adapted(&dsa.o_proj, &o_flat, o_edit, MatmulImpl::Exact)?;
     Ok((o_flat, attn_out))
 }
 

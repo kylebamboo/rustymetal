@@ -265,7 +265,8 @@ fn append_mla_kv(
 
 impl Glm5MtpBlock {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_step(
+    #[doc(hidden)]
+    pub fn forward_step(
         &self,
         model: &LlamaModel,
         cfg: &Glm5Config,

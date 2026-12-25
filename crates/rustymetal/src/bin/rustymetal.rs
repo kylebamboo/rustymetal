@@ -49,6 +49,8 @@ mod wsp;
 mod wsp_cache_prelude;
 #[path = "../../examples/wsp_discover.rs"]
 mod wsp_discover;
+#[path = "../../examples/wsp_tune_loop.rs"]
+mod wsp_tune_loop;
 
 use rustymetal::Result;
 
@@ -79,7 +81,7 @@ Fine-Tune & Steering:
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
   abliterate                     Contrastive refusal-direction probing & directional residual steering
-  wsp                            Weight-space patching (auto-deloop, edit, discover, cache-prelude, apply-edits, export, verify-quant)
+  wsp                            Weight-space patching (auto-deloop, edit, discover, cache-prelude, tune-loop, apply-edits, export, verify-quant)
 
 Quantize & Prune:
   imatrix                        Collect bit-exact calibration importance matrices for GGUF quantisation
@@ -133,6 +135,10 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
             }
             Some("discover") => {
                 wsp_discover::run_cli(rest[1..].to_vec());
+                Ok(())
+            }
+            Some("tune-loop") => {
+                wsp_tune_loop::run_cli(rest[1..].to_vec());
                 Ok(())
             }
             _ => wsp::run_cli(rest),
