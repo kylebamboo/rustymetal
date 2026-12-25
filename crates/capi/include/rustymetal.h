@@ -258,7 +258,8 @@ rx_status_t rx_model_set_exec_mode(rx_model_handle model, rx_exec_mode_t mode);
 rx_status_t rx_model_exec_mode(rx_model_handle model, rx_exec_mode_t *out_mode);
 /* Cacheless eval-only per-depth loop exit probe for Inkling 2 Loop models: evaluates exact
  * chunked F32 mean next-token NLL across every loop depth k = 1..num_passes in one shared-prelude
- * pass (LoRA dropout forced off; active LoRA adapters and in-place WSP edits respected).
+ * pass (decoder honors `rx_model_exec_mode`, output head always uses exact chunked F32 projection;
+ * LoRA dropout forced off; active LoRA adapters and in-place WSP edits respected).
  *
  * `tokens` has length `tokens_len >= 2`. `mask` is aligned to the `tokens_len - 1` next-token
  * targets (`target[i] = tokens[i + 1]` predicted from hidden row `i` for `0 <= i < tokens_len - 1`):

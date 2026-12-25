@@ -12,6 +12,7 @@ pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 
 mod core_abi;
 mod core_models_generate_boundaries;
+mod depth_probe;
 mod sampling_lora;
 mod wsp;
 mod wsp_abi_boundaries;

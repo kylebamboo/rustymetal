@@ -19,6 +19,7 @@ from ctypes import (
     c_int32,
     c_size_t,
     c_ssize_t,
+    c_uint8,
     c_uint32,
     c_uint64,
     c_void_p,
@@ -36,6 +37,7 @@ EXPECTED_ABI_VERSION = 1
 
 __all__ = [
     "EXPECTED_ABI_VERSION",
+    "Status",
     "RustyMetalError",
     "Device",
     "Dtype",
@@ -54,6 +56,17 @@ __all__ = [
     "abi_version",
     "version",
 ]
+
+
+class Status(IntEnum):
+    OK = 0
+    INVALID_ARGUMENT = 1
+    FORMAT = 2
+    IO = 3
+    UNSUPPORTED = 4
+    INTERNAL = 5
+    INVALID_HANDLE = 6
+    BUDGET_EXCEEDED = 7
 
 
 class RustyMetalError(RuntimeError):
@@ -256,6 +269,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ("rx_model_has_lora", [c_uint64, POINTER(c_bool)], c_int32),
         ("rx_model_set_exec_mode", [c_uint64, c_int32], c_int32),
         ("rx_model_exec_mode", [c_uint64, i32_p], c_int32),
+        ("rx_inkling2_loop_depth_nlls", [c_uint64, u32_p, c_size_t, POINTER(c_uint8), c_size_t, f32_p, c_size_t, sz_p], c_int32),
         ("rx_model_free", [c_uint64], c_int32),
         ("rx_bert_load_safetensors", [c_char_p, c_int32, u64_p], c_int32),
         ("rx_bert_load_gguf", [c_char_p, c_int32, u64_p], c_int32),
@@ -644,6 +658,29 @@ class LlamaModel:
     @exec_mode.setter
     def exec_mode(self, mode: ExecMode) -> None:
         _check(_lib().rx_model_set_exec_mode(self._handle, int(mode)))
+
+    def inkling2_loop_depth_nlls(self, tokens: Sequence[int], mask: Sequence[bool | int] | None = None) -> list[float]:
+        """Cacheless eval-only per-depth mean next-token NLLs (`rx_inkling2_loop_depth_nlls`)."""
+        lib, toks = _lib(), [int(t) for t in tokens]
+        c_toks = (c_uint32 * max(len(toks), 1))(*toks)
+        if mask is None:
+            c_mask, m_len = POINTER(c_uint8)(), 0
+        else:
+            m_bytes = [1 if b else 0 for b in mask]
+            c_mask, m_len = (c_uint8 * max(len(m_bytes), 1))(*m_bytes), len(m_bytes)
+        cap, out_len, fn = 16, c_size_t(0), lib.rx_inkling2_loop_depth_nlls
+        out_buf = (c_float * cap)()
+        rc = fn(self._handle, c_toks, len(toks), c_mask, m_len, out_buf, cap, byref(out_len))
+        if rc == Status.INVALID_ARGUMENT:
+            raw = lib.rx_last_error()
+            msg = raw.decode("utf-8", errors="replace") if raw else ""
+            prefix = f"out_nlls capacity {cap} < num_passes "
+            tail = msg[len(prefix):].strip() if msg.startswith(prefix) else ""
+            if tail.isascii() and tail.isdigit() and cap < int(tail) <= 1024:
+                cap, out_buf = int(tail), (c_float * int(tail))()
+                rc = fn(self._handle, c_toks, len(toks), c_mask, m_len, out_buf, cap, byref(out_len))
+        _check(rc)
+        return [float(out_buf[i]) for i in range(out_len.value)]
 
 
 class BertModel:

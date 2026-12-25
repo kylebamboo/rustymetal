@@ -122,11 +122,11 @@ Everything is in `crates/capi/include/rustymetal.h`, mirrored one to one by `cra
 |---|---|---|
 | `Array` | `rx_array_from_f32` / `_from_u32`, `_eval`, `_ndim`, `_size`, `_dtype`, `_device`, `_shape`, `_astype`, `_to_device`, `_to_f32`, `_to_bits`, `_add`, `_mul`, `_matmul`, `_softmax`, `_rms_norm`, `_layer_norm`, `_swiglu`, `_free` | `Array` (`+`, `*`, `@`, `.softmax`, `.rms_norm`, `.layer_norm`, `Array.swiglu`, `.on`, `.to_list`, `.to_bits`) |
 | `Tokenizer` | `rx_tokenizer_from_file` / `_from_json` / `_from_gguf`, `_vocab_size`, `_encode`, `_decode`, `_free` | `Tokenizer` |
-| `LlamaModel` | `rx_model_load_safetensors(dir)` / `rx_model_load_gguf(path)`, `rx_model_vocab_size`, `rx_model_hidden_size`, `rx_model_forward`, `rx_model_generate_greedy`, `rx_sampler_params_default` + `rx_model_generate`, `rx_model_lora_load` / `_lora_detach` / `_has_lora`, `rx_model_set_exec_mode` / `rx_model_exec_mode`, `rx_model_free` | `LlamaModel.load_safetensors` / `.load_gguf`, `.forward`, `.generate_greedy`, `.generate` (`SamplerParams`), `.load_lora` / `.detach_lora` / `.has_lora`, `.exec_mode` (`ExecMode`), `.new_cache` |
+| `LlamaModel` | `rx_model_load_safetensors(dir)` / `rx_model_load_gguf(path)`, `rx_model_vocab_size`, `rx_model_hidden_size`, `rx_model_forward`, `rx_model_generate_greedy`, `rx_sampler_params_default` + `rx_model_generate`, `rx_model_lora_load` / `_lora_detach` / `_has_lora`, `rx_model_set_exec_mode` / `rx_model_exec_mode`, `rx_inkling2_loop_depth_nlls`, `rx_model_free` | `LlamaModel.load_safetensors` / `.load_gguf`, `.forward`, `.generate_greedy`, `.generate` (`SamplerParams`), `.load_lora` / `.detach_lora` / `.has_lora`, `.exec_mode` (`ExecMode`), `.inkling2_loop_depth_nlls`, `.new_cache` |
 | `KvCache` | `rx_cache_new(model)`, `rx_cache_len` (tokens cached), `rx_cache_free` | `KvCache` (`len(cache)`, `.close()`) |
 | `BertModel` | `rx_bert_load_safetensors` / `_load_gguf`, `rx_bert_embedding_dim`, `rx_bert_forward`, `rx_bert_embed` (pooling, Matryoshka `truncate_dim`, `normalize`), `rx_bert_free` | `BertModel` |
 | `WeightEditSession` | `rx_wsp_session_{new,free,save_state,load_state}`, `rx_wsp_forwards_remaining`, `rx_wsp_snapshot` / `_rollback` / `_commit`, `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`, `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`, `rx_wsp_seed_protected_direction`, `rx_wsp_scale_expert_scalar`, `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`, `rx_wsp_edit_opts_default` | `WeightEditSession` (`forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json()`, `save_state()`, `load_state()`, `seed_protected_direction()`, `scale_expert_scalar()`); locate/apply targets are `WspTarget` and `WspExpertTarget` |
-| version and last error | `rx_abi_version` (`RX_CAPI_ABI_VERSION = 1`), `rx_version`, `rx_last_error`, `rx_last_error_copy`, `rx_clear_error` | `rustymetal.abi_version()`, `rustymetal.version()`; `RustyMetalError` reads `rx_last_error` |
+| version and last error | `rx_abi_version` (`RX_CAPI_ABI_VERSION = 1`), `rx_version`, `rx_last_error`, `rx_last_error_copy`, `rx_clear_error` | `rustymetal.abi_version()`, `rustymetal.version()`; `Status`, `RustyMetalError` reads `rx_last_error` |
 
 Incremental decoding goes through a cache: create one with `rx_cache_new(model, &cache)` (Python
 `model.new_cache()`), call `rx_model_forward(model, cache, tokens, n, last_only, &logits)` with the prompt
@@ -266,6 +266,17 @@ loading a session with saved directional bases return `RX_ERR_UNSUPPORTED`.
 [WSP contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators)
 The Qwen3.5 `LinearAttnOut` target is exposed by the Rust column edit API.
 Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
+
+### Inkling 2 loop-depth probe
+
+`rx_inkling2_loop_depth_nlls(model, tokens, tokens_len, mask, mask_len, out_nlls, out_cap, &out_len)`
+evaluates cacheless eval-only per-depth mean next-token NLLs across every loop depth `k = 1..num_passes`
+in one shared-prelude pass (the decoder honors `rx_model_exec_mode`, while the output head always uses
+exact chunked F32 projection; LoRA dropout is forced off and active LoRA adapters and in-place WSP edits
+are respected). `mask` aligns to the `tokens_len - 1` next-token targets (`tokens[i + 1]` predicted from
+hidden row `i`); pass `mask == NULL` and `mask_len == 0` to score all positions. Non-Inkling2 and
+non-looped models return `RX_ERR_UNSUPPORTED`. Python:
+`model.inkling2_loop_depth_nlls(tokens, mask=None) -> list[float]`.
 
 ### Execution mode
 
