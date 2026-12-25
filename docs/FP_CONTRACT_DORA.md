@@ -257,25 +257,44 @@ Bound the normalized trace error by `k_err * sum(A_hat^2) * sum(B_hat^2)`.
 Using `u = 2^-24` and `gamma(n) = n*u / (1 - n*u)`, set `g_in = gamma(d_in)`,
 `g_out = gamma(d_out)`, and `k_err = min(1, 1.05 * (g_in + g_out + g_in*g_out
 + u + gamma(r*r)))` in F64 before converting to F32. The normalized trace
-upper bound is the smaller of the product of sums of squares and the
-nonnegative trace estimate plus its error. Fall back when the rescale factor
-is zero or non-finite, when the upper metric exceeds the cap and either the
-estimate is at or below it or the relative trace error can exceed `1e-5`, or
-when telemetry alone encounters trace at most ten times its error bound. The host also handles metrics whose rescaling overflows and
-subnormal clamp thresholds.
+upper bound is `(max(trace, 0) + error) * (1 + 16*u)`. Fall back when
+the rescale factor is zero or non-finite, when the upper metric exceeds the
+cap and either the estimate is at or below it or the relative trace error
+can exceed `1e-5`, or when telemetry alone encounters trace at most ten
+times its error bound. The host also handles upper bounds whose rescaling
+overflows and subnormal clamp thresholds.
 
 Resolve flagged slices on the host with deterministic F64 Householder thin QR
 of `B_hat` and `A_hat^T`. The Frobenius norm of the corresponding product
 of the two R factors, rescaled in F64, needs only `O(r * (d_in + d_out))`
-working memory. Neither path materializes the dense delta.
+working memory. The normalized QR error bound is
+`64 * 2^-53 * (d_in + d_out + r) * ||A_hat||_F * ||B_hat||_F`.
+Rescale the estimate and the error together. Resolve severe cancellation
+(the estimate is at most ten times its error), a clamp decision or factor
+that the interval cannot certify, or an interval straddling F32 overflow by
+streaming the dot products of the original F32 factors. Each product is exact
+in F64. Shewchuk expansions retain all terms through cancellation and detect
+exact zero. A scaled sum of squares then combines the rounded dot products
+with a bound for F64 rounding. This tier uses `O(r)` scratch space and
+evaluates at most 64,000,000 products per norm calculation. Beyond that
+budget, the QR estimate supplies telemetry when the interval certifies
+finiteness and any requested cap. An unresolved clamp or overflow decision
+aborts the update. No tier materializes the dense delta.
 
 The optional positive threshold `tau` applies to the absolute or row-normalized
-norm. Scale both factors symmetrically only if the selected metric exceeds
-`tau`, and count the affected matrices or expert slices. The fast path uses
-`sqrt(tau) / sqrt(upper_metric)` and floors `upper_metric` at the estimate
-so rounding cannot make the clamp increase the factors. When the F64 path clamps a slice,
-it checks the rounded F32 factors with the QR norm and can refine their
-common scale before applying it on the original device. DoRA recomputes its
+norm. Count each matrix or expert whose factors are scaled symmetrically.
+When the final F64 rounding interval overlaps `tau`, use its upper endpoint
+to decide whether the proposed slice needs scaling. The fast path uses
+`(sqrt(tau) / sqrt(upper_metric)) * (1 - 8*u)` to keep the rounded
+products within the cap. Resolve on the host when the scaled factor maxima
+are too small to bound the aggregate loss from flushed coefficients. The fast
+path requires the smaller scaled maximum to be at least
+`2 * F32_MIN_NORMAL * sqrt(r * max(d_in, d_out)) / u`, which also screens
+the risk that scaling flushes an entire factor. The host checks the
+T2-rounded F32 factors with the same certified norm and can refine
+their common scale before applying it on the original device. A clamp must
+retain a positive norm. An update fails if rounding flushes an entire factor
+to zero or a positive norm within the cap cannot be certified. DoRA recomputes its
 denominator from the resulting factors and preserves the proposed magnitude.
 AdamW moments are unchanged. IA³ and full-rank saved modules are excluded from
 telemetry. Both training CLIs reject a clamp with an IA³ adapter.
