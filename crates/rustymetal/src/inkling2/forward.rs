@@ -615,11 +615,12 @@ pub fn forward_hidden(
         && !crate::prune::reap_collect::is_active()
         && crate::checkpoint::enabled(model);
     let n_phys = ink.layers.len();
-    match &cfg.loop_cfg {
+    let coda_start = match &cfg.loop_cfg {
         None => {
             for ip in 0..n_phys {
                 cur = run_layer(model, ink, cfg, ip, ip, &cur, &mut blocks, None, None, &tau, &mut state, ck)?;
             }
+            n_phys
         }
         Some(lp) => {
             for ip in 0..lp.core_start {
@@ -700,16 +701,10 @@ pub fn forward_hidden(
                     }
                 }
             }
-
-            for ip in lp.core_end..n_phys {
-                cur = run_layer(model, ink, cfg, ip, ip, &cur, &mut blocks, None, None, &tau, &mut state, ck)?;
-            }
+            lp.core_end
         }
-    }
-
-    let out_normed = norm_depth_block(&cur, &ink.unit_d)?;
-    let out = depth_mix_normed(&blocks, &out_normed, cur.dtype(), &ink.output_res_query, top_mm)?
-        .try_reshape(&[b * t, c.hidden_size])?;
+    };
+    let out = run_coda_and_output_mix_in(model, ink, coda_start, cur, blocks, &tau, &mut state, ck, top_mm, b, t)?;
     let SlotState { new_kv, new_conv, .. } = state;
     if let Some(ca) = cache {
         if ca.capture_spec_steps {
@@ -719,6 +714,24 @@ pub fn forward_hidden(
         }
     }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_layer_cacheless(model: &LlamaModel, ink: &Inkling2Extra, il: usize, ip: usize, cur: &Array, blocks: &mut Vec<Array>, messages: Option<&Array>, loop_layer_idx: Option<usize>, tau: &Array) -> Result<Array> {
+    let mut s = SlotState { cache: None, new_kv: Vec::new(), new_conv: Vec::new(), offset: 0, off32: 0 };
+    run_layer(model, ink, &ink.config, il, ip, cur, blocks, messages, loop_layer_idx, tau, &mut s, false)
+}
+#[allow(clippy::too_many_arguments)]
+fn run_coda_and_output_mix_in(model: &LlamaModel, ink: &Inkling2Extra, coda_start: usize, mut cur: Array, mut blocks: Vec<Array>, tau: &Array, state: &mut SlotState<'_>, ck: bool, top_mm: crate::MatmulImpl, b: usize, t: usize) -> Result<Array> {
+    for ip in coda_start..ink.layers.len() { cur = run_layer(model, ink, &ink.config, ip, ip, &cur, &mut blocks, None, None, tau, state, ck)?; }
+    let out_normed = norm_depth_block(&cur, &ink.unit_d)?;
+    depth_mix_normed(&blocks, &out_normed, cur.dtype(), &ink.output_res_query, top_mm)?.try_reshape(&[b * t, model.config.hidden_size])
+}
+/// Shared cacheless coda (`coda_start..N_phys`) + `output_res_query` depth mix + `[b*T, D]` reshape.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_coda_and_output_mix(model: &LlamaModel, ink: &Inkling2Extra, coda_start: usize, cur: Array, blocks: Vec<Array>, tau: &Array, top_mm: crate::MatmulImpl, b: usize, t: usize) -> Result<Array> {
+    let mut s = SlotState { cache: None, new_kv: Vec::new(), new_conv: Vec::new(), offset: 0, off32: 0 };
+    run_coda_and_output_mix_in(model, ink, coda_start, cur, blocks, tau, &mut s, false, top_mm, b, t)
 }
 
 #[cfg(test)]

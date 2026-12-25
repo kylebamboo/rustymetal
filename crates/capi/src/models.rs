@@ -403,6 +403,78 @@ pub unsafe extern "C" fn rx_model_generate_greedy(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rx_inkling2_loop_depth_nlls(
+    model: u64,
+    tokens: *const u32,
+    tokens_len: usize,
+    mask: *const u8,
+    mask_len: usize,
+    out_nlls: *mut f32,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard(|| {
+        check_out_ptr(out_len, "out_len")?;
+        check_out_ptr(out_nlls, "out_nlls")?;
+        if tokens_len < 2 {
+            return Err(FfiError::InvalidArg(format!(
+                "rx_inkling2_loop_depth_nlls requires tokens_len >= 2, got {tokens_len}"
+            )));
+        }
+        // SAFETY: `read_slice` validates `tokens` for non-null, alignment, and byte bounds.
+        let toks = unsafe { read_slice(tokens, tokens_len, "tokens")? };
+        let mask_vec: Vec<bool> = if mask.is_null() {
+            if mask_len != 0 {
+                return Err(FfiError::InvalidArg(format!(
+                    "mask pointer is null with mask_len {mask_len}"
+                )));
+            }
+            vec![true; tokens_len - 1]
+        } else {
+            if mask_len != tokens_len - 1 {
+                return Err(FfiError::InvalidArg(format!(
+                    "mask_len {mask_len} != tokens_len - 1 ({})",
+                    tokens_len - 1
+                )));
+            }
+            // SAFETY: `read_slice` validates `mask` for non-null, alignment, and byte bounds.
+            let raw_mask = unsafe { read_slice(mask, mask_len, "mask")? };
+            raw_mask.iter().map(|&b| b != 0).collect()
+        };
+        let nlls = with_model(model, |m| {
+            let Some(ink) = m.inkling2.as_deref() else {
+                return Err(FfiError::RustyMetal(rustymetal::Error::Unsupported(
+                    "inkling2 loop depth probe requires an Inkling 2 looped model".into(),
+                )));
+            };
+            let Some(lp) = ink.config.loop_cfg.as_ref() else {
+                return Err(FfiError::RustyMetal(rustymetal::Error::Unsupported(
+                    "inkling2 loop depth probe requires a looped Inkling 2 model (loop_cfg is None)"
+                        .into(),
+                )));
+            };
+            if out_cap < lp.num_passes {
+                return Err(FfiError::InvalidArg(format!(
+                    "out_nlls capacity {out_cap} < num_passes {}",
+                    lp.num_passes
+                )));
+            }
+            Ok(rustymetal::nn::inkling2_loop_depth_nlls(m, toks, &mask_vec)?)
+        })?;
+        if out_cap < nlls.len() {
+            return Err(FfiError::InvalidArg(format!(
+                "out_nlls capacity {out_cap} < num_passes {}",
+                nlls.len()
+            )));
+        }
+        // SAFETY: `out_nlls` verified non-null, aligned, and `out_cap >= nlls.len()` above.
+        unsafe { write_slice(out_nlls, &nlls, "out_nlls")? };
+        // SAFETY: `out_len` verified non-null and aligned above.
+        unsafe { write_out(out_len, nlls.len(), "out_len") }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rx_model_free(handle: u64) -> i32 {
     ffi_guard(|| {
         let _ = llama_models().remove(handle)?;

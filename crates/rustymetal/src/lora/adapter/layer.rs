@@ -153,6 +153,12 @@ impl Drop for DropoutRestore {
     }
 }
 
+/// RAII guard forcing LoRA training-time dropout off on the current thread (eval/no-grad mode)
+/// until dropped, restoring the previous dropout state even on unwind.
+pub(crate) fn dropout_eval_guard() -> DropoutRestore {
+    DropoutRestore { prev: ACTIVE_DROPOUT.with(|c| c.replace(None)) }
+}
+
 /// One adapter: `A` `[r, in]` and `B` `[out, r]` (or `[E, r, in]` and `[E, out, r]` for packed
 /// MoE experts), f32, optional DoRA magnitude/norm state, and its scale.
 #[derive(Clone)]

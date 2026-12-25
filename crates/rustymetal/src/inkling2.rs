@@ -13,11 +13,13 @@ use crate::moe::{Experts, combine};
 use crate::nn::{Config, Linear, Projections, RmsNorm};
 use crate::{Array, BinaryOp, CompareOp, Device, Dtype, Error, MatmulImpl, Result};
 
+pub(crate) mod depth_probe;
 mod forward;
 mod rel_attn;
 mod rel_attn_vjp;
 pub(crate) mod safetensors;
 pub mod wsp_probe;
+pub(crate) use depth_probe::forward_each_loop_depth_hidden;
 pub use forward::forward_hidden;
 pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_fast_rel_sink_attention, try_rel_sink_attention};
 #[doc(hidden)]

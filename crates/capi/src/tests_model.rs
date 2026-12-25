@@ -294,3 +294,298 @@ fn unaligned_out_ptrs_on_model_cache_and_loaders_do_not_leak_or_mutate() {
     assert_eq!(rx_cache_free(c), RX_OK);
     assert_eq!(rx_model_free(h), RX_OK);
 }
+
+fn write_synth_inkling2_gguf(path: &std::path::Path, looped: bool) {
+    use rustymetal::gguf::{ArrayValue, Value};
+
+    let arch = if looped { "inkling2_loop" } else { "inkling2" };
+    let (d, h, hkv, hd) = (16usize, 2usize, 1usize, 8usize);
+    let (d_rel, rel_ext, swa_w) = (4usize, 8usize, 4usize);
+    let (n_layers, res_blk, k_conv) = (6usize, 2usize, 4usize);
+    let (core_start, core_end, loop_passes) = (2usize, 4usize, 3u32);
+    let (n_exp, top_k, im) = (2usize, 1usize, 16usize);
+    let (v_pad, v_unpad) = (32usize, 24usize);
+    let is_swa: Vec<bool> = (0..n_layers).map(|i| i % 2 == 0).collect();
+
+    let k = |s: &str| format!("{arch}.{s}");
+    let mut md = vec![
+        ("general.architecture".into(), Value::String(arch.into())),
+        ("general.name".into(), Value::String("capi-synth-inkling2".into())),
+        (k("block_count"), Value::U32(n_layers as u32)),
+        (k("context_length"), Value::U32(128)),
+        (k("embedding_length"), Value::U32(d as u32)),
+        (k("feed_forward_length"), Value::U32(im as u32)),
+        (k("attention.head_count"), Value::Array(ArrayValue::U32(vec![h as u32; n_layers]))),
+        (k("attention.head_count_kv"), Value::Array(ArrayValue::U32(vec![hkv as u32; n_layers]))),
+        (k("attention.key_length"), Value::U32(hd as u32)),
+        (k("attention.value_length"), Value::U32(hd as u32)),
+        (k("attention.key_length_swa"), Value::U32(hd as u32)),
+        (k("attention.value_length_swa"), Value::U32(hd as u32)),
+        (k("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        (k("rope.dimension_count"), Value::U32(0)),
+        (k("vocab_size"), Value::U32(v_pad as u32)),
+        (k("vocab_size_unpadded"), Value::U32(v_unpad as u32)),
+        (k("expert_count"), Value::U32(n_exp as u32)),
+        (k("expert_used_count"), Value::U32(top_k as u32)),
+        (k("expert_feed_forward_length"), Value::U32(im as u32)),
+        (k("expert_weights_scale"), Value::F32(8.0)),
+        (k("activation.situ_beta"), Value::F32(4.0)),
+        (k("activation.situ_linear_beta"), Value::F32(25.0)),
+        (k("attn_res.block_size"), Value::U32(res_blk as u32)),
+        (k("shortconv.l_cache"), Value::U32(k_conv as u32)),
+        (k("final_logit_softcapping"), Value::F32(30.0)),
+        (k("attention.sliding_window"), Value::U32(swa_w as u32)),
+        (k("attention.sliding_window_pattern"), Value::Array(ArrayValue::Bool(is_swa.clone()))),
+        (k("attention.relative_length"), Value::U32(d_rel as u32)),
+        (k("attention.relative_extent"), Value::U32(rel_ext as u32)),
+        (k("attention.qk_clip"), Value::F32(6.0)),
+        (k("attention.relative_clip"), Value::F32(3.0)),
+        (k("attention.log_scale_floor"), Value::U32(3)),
+        (k("attention.log_scale_alpha"), Value::F32(0.25)),
+    ];
+    if looped {
+        md.extend([
+            (k("loop.start"), Value::U32(core_start as u32)),
+            (k("loop.end"), Value::U32(core_end as u32)),
+            (k("loop.count"), Value::U32(loop_passes)),
+            (k("loop.gate_rank"), Value::U32(4)),
+        ]);
+    }
+
+    let mut st = 1001u64;
+    let mut ts = Vec::new();
+    let mut add = |name: String, shape: &[usize], scale: f32| {
+        let n: usize = shape.iter().product();
+        let vals = if name.ends_with("norm.weight") {
+            common::lcg_vec(&mut st, n, 0.2).into_iter().map(|v| 1.0 + v).collect()
+        } else {
+            common::lcg_vec(&mut st, n, scale)
+        };
+        ts.push(common::gt_f32(&name, &vals, shape));
+    };
+
+    add("token_embd.weight".into(), &[v_pad, d], 0.5);
+    add("token_embd_norm.weight".into(), &[d], 1.0);
+    add("output_norm.weight".into(), &[d], 1.0);
+    add("output_res_query.weight".into(), &[d], 0.6);
+    add("output.weight".into(), &[v_pad, d], 0.4);
+
+    for (i, &swa) in is_swa.iter().enumerate() {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        let ext = if swa { swa_w } else { rel_ext };
+        add(p("attn_q.weight"), &[h * hd, d], 0.4);
+        add(p("attn_k.weight"), &[hkv * hd, d], 0.4);
+        add(p("attn_v.weight"), &[hkv * hd, d], 0.4);
+        add(p("attn_output.weight"), &[d, h * hd], 0.4);
+        add(p("attn_gate.weight"), &[h * hd, d], 0.5);
+        add(p("attn_rel.weight"), &[h * d_rel, d], 0.5);
+        add(p("attn_sink_proj.weight"), &[h, d], 0.7);
+        add(p("attn_q_clip.weight"), &[h, hd], 1.2);
+        add(p("attn_rel_clip.weight"), &[h, d_rel], 1.2);
+        add(p("attn_rel_bias.weight"), &[ext, d_rel], 0.9);
+        add(p("attn_k_conv.weight"), &[hkv * hd, k_conv], 0.35);
+        add(p("attn_v_conv.weight"), &[hkv * hd, k_conv], 0.35);
+        add(p("attn_post_conv.weight"), &[d, k_conv], 0.35);
+        add(p("ffn_post_conv.weight"), &[d, k_conv], 0.35);
+        if swa {
+            add(p("attn_norm.weight"), &[d], 1.0);
+        } else {
+            add(p("attn_q_inp_norm.weight"), &[d], 1.0);
+            add(p("attn_k_inp_norm.weight"), &[d], 1.0);
+            add(p("attn_v_inp_norm.weight"), &[d], 1.0);
+            add(p("attn_k_conv_proj.weight"), &[k_conv * hkv, d], 0.5);
+            add(p("attn_v_conv_proj.weight"), &[k_conv * hkv, d], 0.5);
+        }
+        if i > 0 {
+            if swa {
+                add(p("attn_res_query.weight"), &[d], 0.6);
+            } else {
+                add(p("attn_res_query.weight"), &[3, d], 0.6);
+            }
+        }
+        add(p("ffn_res_query.weight"), &[d], 0.6);
+        add(p("ffn_norm.weight"), &[d], 1.0);
+        add(p("ffn_gate_inp.weight"), &[n_exp, d], 0.8);
+        add(p("exp_probs_b.bias"), &[n_exp], 0.15);
+        add(p("ffn_gate_up_exps.weight"), &[n_exp, 2 * im, d], 0.45);
+        add(p("ffn_down_exps.weight"), &[n_exp, d, im], 0.45);
+    }
+
+    if looped {
+        let rank = 4usize;
+        for ip in core_start..core_end {
+            let p = |s: &str| format!("blk.{ip}.{s}");
+            add(p("loop_msg_query.weight"), &[4, d], 0.7);
+            for nm in ["q", "k", "v", "ffn"] {
+                add(p(&format!("loop_{nm}_ctrl_down.weight")), &[rank, 2 * d], 0.5);
+                add(p(&format!("loop_{nm}_ctrl_gain.weight")), &[d, rank], 0.8);
+                add(p(&format!("loop_{nm}_ctrl_forget.weight")), &[d, rank], 0.5);
+            }
+        }
+    }
+
+    common::write_gguf(path, &md, &ts);
+}
+
+#[test]
+fn inkling2_loop_depth_nlls_capi_happy_path_and_refusals() {
+    let tmp = tmp_path::TmpPath::dir("capi-ink2-depth-probe", "d");
+    let loop_path = tmp.join("ink2_loop.gguf");
+    let noloop_path = tmp.join("ink2_noloop.gguf");
+    write_synth_inkling2_gguf(&loop_path, true);
+    write_synth_inkling2_gguf(&noloop_path, false);
+
+    let (h_phi, _) = load(&tmp);
+    let c_loop = CString::new(loop_path.to_str().unwrap()).unwrap();
+    let c_noloop = CString::new(noloop_path.to_str().unwrap()).unwrap();
+    let mut h_loop = 0u64;
+    let mut h_noloop = 0u64;
+    // SAFETY: valid C strings and output pointers.
+    unsafe {
+        assert_eq!(rx_model_load_gguf(c_loop.as_ptr(), 1, &mut h_loop), RX_OK);
+        assert_eq!(rx_model_load_gguf(c_noloop.as_ptr(), 1, &mut h_noloop), RX_OK);
+    }
+
+    let tokens = [2u32, 7, 13, 4, 19, 11];
+    let mut out_nlls = [-1.0f32; 4];
+    let mut out_len = 99usize;
+
+    // 1. Happy path: NULL mask scores all T - 1 positions; 0-ULP parity with Rust API.
+    // SAFETY: valid model handle, token slice, and output buffers.
+    unsafe {
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(
+                h_loop,
+                tokens.as_ptr(),
+                tokens.len(),
+                std::ptr::null(),
+                0,
+                out_nlls.as_mut_ptr(),
+                out_nlls.len(),
+                &mut out_len,
+            ),
+            RX_OK
+        );
+    }
+    assert_eq!(out_len, 3);
+    let rust_all = with_model(h_loop, |m| {
+        Ok(rustymetal::nn::inkling2_loop_depth_nlls(m, &tokens, &vec![true; tokens.len() - 1])?)
+    })
+    .ok()
+    .unwrap();
+    for k in 0..3 {
+        assert_eq!(out_nlls[k].to_bits(), rust_all[k].to_bits(), "NULL mask depth k={}", k + 1);
+    }
+    assert_ne!(out_nlls[0].to_bits(), out_nlls[2].to_bits());
+
+    // 2. Happy path: partial uint8 mask (non-zero bytes 1, 2, 255 treated as true).
+    let mask_u8 = [0u8, 1, 0, 2, 255];
+    let mask_bool = [false, true, false, true, true];
+    let mut out_part = [-1.0f32; 3];
+    let mut out_part_len = 0usize;
+    // SAFETY: valid buffers.
+    unsafe {
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(
+                h_loop,
+                tokens.as_ptr(),
+                tokens.len(),
+                mask_u8.as_ptr(),
+                mask_u8.len(),
+                out_part.as_mut_ptr(),
+                out_part.len(),
+                &mut out_part_len,
+            ),
+            RX_OK
+        );
+    }
+    assert_eq!(out_part_len, 3);
+    let rust_part = with_model(h_loop, |m| {
+        Ok(rustymetal::nn::inkling2_loop_depth_nlls(m, &tokens, &mask_bool)?)
+    })
+    .ok()
+    .unwrap();
+    for k in 0..3 {
+        assert_eq!(out_part[k].to_bits(), rust_part[k].to_bits(), "partial mask depth k={}", k + 1);
+    }
+
+    // 3. Refusal paths: exact status codes, non-empty rx_last_error(), zero output mutation.
+    let mut guard_nlls = [42.0f32; 3];
+    let mut guard_len = 77usize;
+    let mut unaligned_buf = [0xAAu8; 32];
+    // SAFETY: intentionally exercising checked FFI refusal paths.
+    unsafe {
+        // Non-Inkling2 and non-looped Inkling2 -> RX_ERR_UNSUPPORTED.
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_phi, tokens.as_ptr(), tokens.len(), std::ptr::null(), 0, guard_nlls.as_mut_ptr(), 3, &mut guard_len),
+            RX_ERR_UNSUPPORTED
+        );
+        assert!(last_err_str().contains("Inkling 2 looped"), "{}", last_err_str());
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_noloop, tokens.as_ptr(), tokens.len(), std::ptr::null(), 0, guard_nlls.as_mut_ptr(), 3, &mut guard_len),
+            RX_ERR_UNSUPPORTED
+        );
+        assert!(last_err_str().contains("loop_cfg"), "{}", last_err_str());
+
+        // Invalid model handle -> RX_ERR_INVALID_HANDLE.
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(0, tokens.as_ptr(), tokens.len(), std::ptr::null(), 0, guard_nlls.as_mut_ptr(), 3, &mut guard_len),
+            RX_ERR_INVALID_HANDLE
+        );
+
+        // Null / unaligned output pointers -> RX_ERR_INVALID_ARGUMENT.
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), tokens.len(), std::ptr::null(), 0, std::ptr::null_mut(), 3, &mut guard_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), tokens.len(), std::ptr::null(), 0, guard_nlls.as_mut_ptr(), 3, std::ptr::null_mut()),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        let bad_f32 = unaligned_buf.as_mut_ptr().add(1).cast::<f32>();
+        let bad_usize = unaligned_buf.as_mut_ptr().add(1).cast::<usize>();
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), tokens.len(), std::ptr::null(), 0, bad_f32, 3, &mut guard_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), tokens.len(), std::ptr::null(), 0, guard_nlls.as_mut_ptr(), 3, bad_usize),
+            RX_ERR_INVALID_ARGUMENT
+        );
+
+        // Null tokens / T < 2 / mask mismatches / zero masked targets / out_cap < num_passes.
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, std::ptr::null(), 4, std::ptr::null(), 0, guard_nlls.as_mut_ptr(), 3, &mut guard_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), 1, std::ptr::null(), 0, guard_nlls.as_mut_ptr(), 3, &mut guard_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), tokens.len(), std::ptr::null(), 3, guard_nlls.as_mut_ptr(), 3, &mut guard_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), tokens.len(), mask_u8.as_ptr(), 3, guard_nlls.as_mut_ptr(), 3, &mut guard_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        let zeros = [0u8; 5];
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), tokens.len(), zeros.as_ptr(), zeros.len(), guard_nlls.as_mut_ptr(), 3, &mut guard_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_inkling2_loop_depth_nlls(h_loop, tokens.as_ptr(), tokens.len(), std::ptr::null(), 0, guard_nlls.as_mut_ptr(), 2, &mut guard_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert!(last_err_str().contains("capacity"), "{}", last_err_str());
+    }
+    assert_eq!(guard_nlls, [42.0f32; 3], "error path mutated out_nlls");
+    assert_eq!(guard_len, 77usize, "error path mutated out_len");
+    assert!(unaligned_buf.iter().all(|&b| b == 0xAA));
+
+    assert_eq!(rx_model_free(h_phi), RX_OK);
+    assert_eq!(rx_model_free(h_loop), RX_OK);
+    assert_eq!(rx_model_free(h_noloop), RX_OK);
+}

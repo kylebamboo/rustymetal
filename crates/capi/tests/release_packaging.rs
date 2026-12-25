@@ -129,8 +129,8 @@ fn cdylib_has_versioned_install_name_and_only_rx_exports() {
     let expected = parse_header_rx_symbols(&header_src);
     assert_eq!(
         expected.len(),
-        77,
-        "expected 77 rx_* declarations in include/rustymetal.h"
+        78,
+        "expected 78 rx_* declarations in include/rustymetal.h"
     );
     assert_eq!(
         exported, expected,

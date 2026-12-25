@@ -307,6 +307,7 @@ fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
 }
 
 mod adapters;
+mod depth_probe;
 mod grad_checkpoint;
 mod loop_and_refusals;
 mod primitives;

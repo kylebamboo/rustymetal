@@ -6,7 +6,7 @@ mod layer;
 
 pub use layer::LoraLayer;
 pub(crate) use install::SuspendedRef;
-pub(crate) use layer::{adapt_all, adapt_gathered_all, dropout_pass_guard, DropoutCtx};
+pub(crate) use layer::{adapt_all, adapt_gathered_all, dropout_eval_guard, dropout_pass_guard, DropoutCtx};
 pub(super) use install::{attached_has_installed, is_installed};
 pub(super) use layer::DropoutSlot;
 

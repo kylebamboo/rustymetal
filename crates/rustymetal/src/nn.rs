@@ -11,6 +11,7 @@ pub(crate) mod adapt;
 pub mod arch;
 mod arch_dispatch;
 mod batch_decode;
+pub mod depth_probe;
 pub mod draft_checkpoint;
 pub(crate) mod encoder_wsp;
 mod generate;
@@ -30,6 +31,7 @@ pub use arch::{
     ArchCapabilities, ArchId, DenseExpertDtypePolicy, DepthAxis, DepthKind, FfnAxis, FfnLayout,
     KvAxis, KvCacheKind, LoraSupport, NativeBatchKind, SpecAxis, SurgeryAxis,
 };
+pub use depth_probe::inkling2_loop_depth_nlls;
 pub use encoder_wsp::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind};
 pub use layers::{
     Attention, Block, Embedding, FeedForward, Linear, Mixer, Mlp, Projections, RmsNorm,

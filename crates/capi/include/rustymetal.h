@@ -256,6 +256,31 @@ rx_status_t rx_model_has_lora(rx_model_handle model, bool *out_attached);
 /* Execution tier of every later forward / generation on this model (default RX_EXEC_MODE_EXACT). */
 rx_status_t rx_model_set_exec_mode(rx_model_handle model, rx_exec_mode_t mode);
 rx_status_t rx_model_exec_mode(rx_model_handle model, rx_exec_mode_t *out_mode);
+/* Cacheless eval-only per-depth loop exit probe for Inkling 2 Loop models: evaluates exact
+ * chunked F32 mean next-token NLL across every loop depth k = 1..num_passes in one shared-prelude
+ * pass (LoRA dropout forced off; active LoRA adapters and in-place WSP edits respected).
+ *
+ * `tokens` has length `tokens_len >= 2`. `mask` is aligned to the `tokens_len - 1` next-token
+ * targets (`target[i] = tokens[i + 1]` predicted from hidden row `i` for `0 <= i < tokens_len - 1`):
+ * - If `mask == NULL` and `mask_len == 0`, all `tokens_len - 1` positions are scored.
+ * - If `mask != NULL`, `mask_len` must equal `tokens_len - 1`, each non-zero byte scores that
+ *   position, and at least one position must be non-zero.
+ * - Passing `mask == NULL` with `mask_len != 0` returns `RX_ERR_INVALID_ARGUMENT`.
+ *
+ * Writes `num_passes` `float` mean NLLs to `out_nlls[0..num_passes]` (depth k = 1 at index 0,
+ * full depth k = num_passes at index `num_passes - 1`) and sets `*out_len = num_passes`.
+ * Requires `out_nlls != NULL`, `out_len != NULL`, and `out_cap >= num_passes`.
+ * Refuses non-Inkling2 or non-looped models with `RX_ERR_UNSUPPORTED`. */
+rx_status_t rx_inkling2_loop_depth_nlls(
+    rx_model_handle model,
+    const uint32_t *tokens,
+    size_t tokens_len,
+    const uint8_t *mask,
+    size_t mask_len,
+    float *out_nlls,
+    size_t out_cap,
+    size_t *out_len
+);
 rx_status_t rx_model_free(rx_model_handle handle);
 
 /* Bidirectional Encoder Models (`BertModel`: BERT & nomic-bert SafeTensors & GGUF) */
