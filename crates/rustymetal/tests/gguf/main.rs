@@ -21,3 +21,4 @@ mod quantised;
 
 mod gguf_tokenizer;
 mod tokenizer;
+mod tokenizer_load_boundaries;
