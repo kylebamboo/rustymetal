@@ -281,6 +281,9 @@ impl Imatrix {
             if e.in_sum2.iter().any(|v| !v.is_finite()) {
                 return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: non-finite in_sum2 value")));
             }
+            if e.in_sum2.iter().any(|v| *v < 0.0) {
+                return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: negative in_sum2 value")));
+            }
             let cols = e.in_sum2.len() / nmat;
             specs.push(TensorSpec { name: format!("{name}.in_sum2"), ty: GgmlType::F32, dims: vec![cols, nmat] });
             data.push(f32b(&e.in_sum2));
@@ -326,6 +329,9 @@ impl Imatrix {
             }
             if e.in_sum2.iter().any(|v| !v.is_finite()) {
                 return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: non-finite in_sum2 value")));
+            }
+            if e.in_sum2.iter().any(|v| *v < 0.0) {
+                return Err(Error::InvalidArgument(format!("imatrix entry {name:?}: negative in_sum2 value")));
             }
             let nlen = i32::try_from(name.len()).map_err(|_| Error::InvalidArgument(format!("imatrix entry {name:?}: name too long")))?;
             let nval = i32::try_from(e.in_sum2.len()).map_err(|_| Error::InvalidArgument(format!("imatrix entry {name:?}: too many values")))?;
@@ -447,5 +453,36 @@ mod tests {
         let mut w = GgufWriter::new(Vec::new(), &[], vec![TensorSpec { name: "w.in_sum2".into(), ty: GgmlType::F32, dims: vec![1, 1] }]).unwrap();
         w.write_tensor(&1f32.to_le_bytes()).unwrap();
         assert!(Imatrix::from_bytes(&w.finish().unwrap()).unwrap_err().to_string().contains("metadata"));
+    }
+
+    #[test]
+    fn serializers_reject_negative_in_sum2_but_allow_negative_in_sum_and_neg_zero() {
+        const NAME: &str = "blk.0.attn_q.weight";
+        let make = |format: ImatrixFormat, in_sum2: Vec<f32>, in_sum: Option<Vec<f32>>| Imatrix {
+            format,
+            entries: BTreeMap::from([(NAME.to_string(), ImatrixEntry { in_sum2, counts: vec![4], in_sum })]),
+            datasets: vec!["calib.txt".into()],
+            chunk_count: 1,
+            chunk_size: 4,
+        };
+        for bad in [-1.0f32, -f32::MIN_POSITIVE] {
+            let im = make(ImatrixFormat::Gguf, vec![1.0, bad], None);
+            let want = format!("imatrix entry {NAME:?}: negative in_sum2 value");
+            let eg = im.to_gguf_bytes().unwrap_err();
+            assert!(matches!(&eg, Error::InvalidArgument(m) if m == &want), "gguf {bad}: {eg}");
+            let el = im.to_legacy_bytes().unwrap_err();
+            assert!(matches!(&el, Error::InvalidArgument(m) if m == &want), "legacy {bad}: {el}");
+        }
+        // -Inf continues to report non-finite, not negative
+        let inf_im = make(ImatrixFormat::Gguf, vec![1.0, f32::NEG_INFINITY], None);
+        let want_nf = format!("imatrix entry {NAME:?}: non-finite in_sum2 value");
+        assert!(matches!(inf_im.to_gguf_bytes(), Err(Error::InvalidArgument(m)) if m == want_nf));
+        assert!(matches!(inf_im.to_legacy_bytes(), Err(Error::InvalidArgument(m)) if m == want_nf));
+        // Negative in_sum and -0.0 in_sum2 remain accepted
+        let ok_gguf = make(ImatrixFormat::Gguf, vec![-0.0, 2.0], Some(vec![-3.5, -0.25]));
+        let parsed = Imatrix::from_bytes(&ok_gguf.to_gguf_bytes().unwrap()).unwrap();
+        assert_eq!(parsed.entries[NAME].in_sum.as_deref(), Some([-3.5f32, -0.25].as_slice()));
+        let ok_legacy = make(ImatrixFormat::Legacy, vec![-0.0, 2.0], None);
+        assert!(Imatrix::from_bytes(&ok_legacy.to_legacy_bytes().unwrap()).is_ok());
     }
 }

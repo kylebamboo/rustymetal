@@ -72,8 +72,8 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
     }
 }
 
-/// Validate optional importance weights: one finite value per input value (subnormals are kept,
-/// IEEE, as in llama.cpp).
+/// Validate optional importance weights: one finite, non-negative value per input value
+/// (subnormals and `-0.0` are kept, IEEE, as in llama.cpp).
 fn prepare_weights(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Option<Vec<f32>>, String> {
     let Some(w) = weights else { return Ok(None) };
     if w.len() != row.len() {
@@ -81,6 +81,9 @@ fn prepare_weights(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Res
     }
     if let Some(i) = w.iter().position(|v| !v.is_finite()) {
         return Err(format!("{}: weight {} at index {i} is not finite", fmt.name(), w[i]));
+    }
+    if let Some(i) = w.iter().position(|&v| v < 0.0) {
+        return Err(format!("{}: weight {} at index {i} is negative", fmt.name(), w[i]));
     }
     Ok(Some(w.to_vec()))
 }

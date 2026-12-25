@@ -652,3 +652,104 @@ fn review_fixes_degenerate_weights_q8_fallback_imatrix_shape() {
     assert!(rustymetal::imatrix::Imatrix::from_bytes(&buf).is_err(), "mismatched sums and counts accepted");
 }
 
+fn raw_legacy_imatrix(name: &str, ncall: i32, vals: &[f32]) -> Vec<u8> {
+    let mut b = 1i32.to_le_bytes().to_vec();
+    b.extend((name.len() as i32).to_le_bytes());
+    b.extend(name.as_bytes());
+    b.extend(ncall.to_le_bytes());
+    b.extend((vals.len() as i32).to_le_bytes());
+    b.extend(vals.iter().flat_map(|x| x.to_le_bytes()));
+    b.extend(1i32.to_le_bytes());
+    b
+}
+
+fn raw_gguf_imatrix(name: &str, in_sum2: &[f32], count: f32) -> Vec<u8> {
+    let md = vec![
+        ("general.type".to_string(), Value::String("imatrix".into())),
+        ("imatrix.datasets".to_string(), Value::Array(ArrayValue::String(vec!["calib.txt".into()]))),
+        ("imatrix.chunk_count".to_string(), Value::U32(1)),
+        ("imatrix.chunk_size".to_string(), Value::U32(1)),
+    ];
+    let specs = vec![
+        TensorSpec { name: format!("{name}.in_sum2"), ty: GgmlType::F32, dims: vec![in_sum2.len(), 1] },
+        TensorSpec { name: format!("{name}.counts"), ty: GgmlType::F32, dims: vec![1, 1] },
+    ];
+    let mut buf = Vec::new();
+    let mut w = GgufWriter::new(&mut buf, &md, specs).unwrap();
+    w.write_tensor(&in_sum2.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    w.write_tensor(&count.to_le_bytes()).unwrap();
+    w.finish().unwrap();
+    buf
+}
+
+#[test]
+fn imatrix_negative_importance_rejected_before_replacing_output() {
+    const NAME: &str = "blk.0.attn_q.weight";
+    let src = tmp("neg-im-src.gguf");
+    let out = tmp("neg-im-out.gguf");
+    let im_path = tmp("neg-im.imatrix");
+    let t = one_tensor(NAME, GgmlType::F32, vec![256, 2], (0..512).map(|i| ((i % 19) as f32 - 9.0) * 0.125).collect());
+    write_model(&src, &metadata("qwen3"), &t);
+
+    let run = |raw: &[u8]| {
+        std::fs::write(&im_path, raw).unwrap();
+        let opts = QuantizeOptions { threads: 1, imatrix: Some(QuantImatrix::open(&im_path).unwrap()), ..Default::default() };
+        quantize_gguf(&src, &out, QuantType::Q4_0, &opts)
+    };
+
+    // Positive control populates `out` and uses the imatrix weights.
+    let rep = run(&raw_legacy_imatrix(NAME, 1, &[1.0; 256])).unwrap();
+    assert!(rep.iter().any(|r| r.name == NAME && r.imatrix));
+    let before = std::fs::read(&out).unwrap();
+
+    // Negative importance in legacy .dat (ncall > 0 and ncall == 0) and GGUF (count > 0) must fail
+    // closed with Error::Format naming the entry and leave `out` byte-for-byte untouched.
+    let mut neg_vals = vec![1.0f32; 256];
+    neg_vals[0] = -1.0;
+    let mut tiny_neg = vec![1.0f32; 256];
+    tiny_neg[3] = -f32::MIN_POSITIVE;
+    for (tag, raw) in [
+        ("legacy_ncall1", raw_legacy_imatrix(NAME, 1, &neg_vals)),
+        ("legacy_ncall0", raw_legacy_imatrix(NAME, 0, &tiny_neg)),
+        ("gguf_neg", raw_gguf_imatrix(NAME, &neg_vals, 2.0)),
+    ] {
+        let err = run(&raw).unwrap_err();
+        assert!(
+            matches!(&err, Error::Format(s) if s.contains("imatrix contains negative value") && s.contains(NAME)),
+            "{tag}: unexpected error {err:?}"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), before, "{tag}: existing output modified");
+    }
+
+    // -Inf must still report "non-finite" and keep `out` untouched.
+    let mut ninf_vals = vec![1.0f32; 256];
+    ninf_vals[5] = f32::NEG_INFINITY;
+    for (tag, raw) in [
+        ("legacy_ninf", raw_legacy_imatrix(NAME, 1, &ninf_vals)),
+        ("gguf_ninf", raw_gguf_imatrix(NAME, &ninf_vals, 1.0)),
+    ] {
+        let err = run(&raw).unwrap_err();
+        assert!(
+            matches!(&err, Error::Format(s) if s.contains("non-finite") && s.contains(NAME)),
+            "{tag}: unexpected error {err:?}"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), before, "{tag}: existing output modified");
+    }
+
+    // -0.0 importance is accepted and 0-ULP bit-identical to +0.0 for both legacy and GGUF.
+    let mut pz = vec![1.0f32; 256];
+    pz[0] = 0.0;
+    let mut nz = vec![1.0f32; 256];
+    nz[0] = -0.0;
+    for (tag, raw_p, raw_n) in [
+        ("legacy_neg_zero", raw_legacy_imatrix(NAME, 1, &pz), raw_legacy_imatrix(NAME, 1, &nz)),
+        ("gguf_neg_zero", raw_gguf_imatrix(NAME, &pz, 1.0), raw_gguf_imatrix(NAME, &nz, 1.0)),
+    ] {
+        run(&raw_p).unwrap();
+        let bytes_p = std::fs::read(&out).unwrap();
+        run(&raw_n).unwrap();
+        let bytes_n = std::fs::read(&out).unwrap();
+        assert_eq!(bytes_n, bytes_p, "{tag}: -0.0 output diverged from +0.0");
+    }
+}
+

@@ -415,6 +415,9 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
             if let Some((name, x)) = v.iter().find_map(|(n, w)| w.iter().find(|x| !x.is_finite()).map(|x| (n, x))) {
                 return Err(Error::Format(format!("imatrix contains non-finite value {x} (entry {name:?})")));
             }
+            if let Some((name, x)) = v.iter().find_map(|(n, w)| w.iter().find(|x| **x < 0.0).map(|x| (n, x))) {
+                return Err(Error::Format(format!("imatrix contains negative value {x} (entry {name:?})")));
+            }
             v
         }
         None => BTreeMap::new(),

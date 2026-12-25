@@ -167,14 +167,56 @@ fn non_finite_and_bad_shapes_are_errors() {
         assert!(quantize(fmt, &x, Some(&[1.0])).is_err());
         assert!(quantize(fmt, &x, Some(&vec![1.0; k])).is_ok());
         if fmt != GgufFormat::Q8_0 {
-            for bad in [f32::NAN, f32::INFINITY] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                 let mut w = vec![1.0; k];
                 w[7] = bad;
                 let e = quantize(fmt, &x, Some(&w)).unwrap_err();
-                assert!(e.contains("weight") && e.contains("index 7"), "{e}");
+                assert!(e.contains("weight") && e.contains("index 7") && e.contains("not finite"), "{fmt:?} {bad}: {e}");
             }
         }
     }
+    // Every non-Q8_0 format rejects strictly negative weights, keeps -Inf as "not finite",
+    // and accepts -0.0 bit-identically to +0.0; Q8_0 ignores weights (including negative).
+    const ALL_NON_Q8_0: [GgufFormat; 16] = [
+        GgufFormat::Q4_0,
+        GgufFormat::Q4_1,
+        GgufFormat::Q5_0,
+        GgufFormat::Q5_1,
+        GgufFormat::Q2K,
+        GgufFormat::Q3K,
+        GgufFormat::Q4K,
+        GgufFormat::Q5K,
+        GgufFormat::Q6K,
+        GgufFormat::IQ4NL,
+        GgufFormat::IQ4XS,
+        GgufFormat::MXFP4,
+        GgufFormat::NVFP4,
+        GgufFormat::Q1_0,
+        GgufFormat::Q2_0,
+        GgufFormat::PTQ1_0,
+    ];
+    for fmt in ALL_NON_Q8_0 {
+        let k = fmt.block_elems();
+        let x: Vec<f32> = (0..k).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+        for bad in [-1.0f32, -f32::MIN_POSITIVE] {
+            let mut w = vec![1.0; k];
+            w[7] = bad;
+            let e = quantize(fmt, &x, Some(&w)).unwrap_err();
+            assert_eq!(e, format!("{}: weight {bad} at index 7 is negative", fmt.name()), "{fmt:?}");
+        }
+        let mut w_ninf = vec![1.0; k];
+        w_ninf[7] = f32::NEG_INFINITY;
+        let e = quantize(fmt, &x, Some(&w_ninf)).unwrap_err();
+        assert!(e.contains("weight") && e.contains("index 7") && e.contains("not finite"), "{fmt:?} -inf: {e}");
+        let mut w_pz = vec![1.0; k];
+        w_pz[7] = 0.0;
+        let mut w_nz = vec![1.0; k];
+        w_nz[7] = -0.0;
+        assert_eq!(quantize(fmt, &x, Some(&w_nz)).unwrap(), quantize(fmt, &x, Some(&w_pz)).unwrap(), "{fmt:?} -0.0");
+    }
+    let mut w_q8 = vec![1.0f32; 32];
+    w_q8[7] = -1.0;
+    assert_eq!(quantize(GgufFormat::Q8_0, &[0.5; 32], Some(&w_q8)).unwrap(), quantize(GgufFormat::Q8_0, &[0.5; 32], None).unwrap());
 }
 
 /// Importance weights for `rows(..)`: an imatrix-like per-column profile (positive, spread

@@ -22,7 +22,8 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
   scale would overflow (`f16(d)` infinite, e.g. a Q8_0 block with `amax > 65504·127`) is an error, and so is a
   sub-block whose scale search overflows to NaN (possible only for inputs far beyond any f16 scale). Optional
   per-value importance weights `qw` (one per input value; from an imatrix) select the weighted path below;
-  Q8_0 ignores them as llama.cpp does. A non-finite weight is an error; subnormal weights are kept.
+  Q8_0 ignores them as llama.cpp does. A non-finite or strictly negative weight (`< 0.0`) is an error
+  (`-0.0` is accepted); subnormal weights are kept.
 - **`nearest_int(v)`** = `(bits(add(v, 12582912.0)) & 0x7fffff) - 0x400000` as i32 (round half to even for
   `|v| ≤ 2^22 - 1`; llama.cpp asserts that range in debug builds and computes the same bits otherwise).
   `clamp(l, a, b)` = `max(a, min(b, l))` in integers.
