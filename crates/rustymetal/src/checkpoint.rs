@@ -380,6 +380,7 @@ fn hidden_nanbeige_checkpointed(
     phys: usize,
     loops: usize,
 ) -> Result<Array> {
+    model.check_replay_supported()?;
     let every = model.checkpoint_every.max(1);
     for pass in 0..loops {
         let pass32 = u32::try_from(pass).map_err(|_| Error::Unsupported("loop pass exceeds u32".into()))?;

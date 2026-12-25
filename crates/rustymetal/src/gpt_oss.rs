@@ -256,7 +256,8 @@ where
     let layer = &model.layers[i];
     let ex = &go.layers[i];
     let tracing = crate::grad::is_tracing();
-    let mm = if !allow_fast || tracing { MatmulImpl::Exact } else { model.effective_matmul() };
+    let fast_ok = allow_fast && !tracing && model.exec_mode == crate::ExecMode::Fast;
+    let mm = if fast_ok { model.effective_matmul() } else { MatmulImpl::Exact };
     let Mixer::Attention(a) = &layer.mixer else {
         return Err(Error::Internal("gpt-oss layer has a non-attention mixer".into()));
     };
@@ -277,7 +278,7 @@ where
     let logits = moe.router.forward_with(&h2, mm)?;
     let (idx, w) = route_softmax_selected(&logits, top_k, h2.dtype())?;
     let hb = h2.try_reshape(&[rows, 1, d])?.try_broadcast_to(&[rows, top_k, d])?;
-    let fast_moe = allow_fast && !tracing && mm == MatmulImpl::Fast;
+    let fast_moe = fast_ok && mm == MatmulImpl::Fast;
     let y = if let Experts::Offloaded(h_off) = &moe.down {
         if has_exp_lora.iter().any(|&v| v) {
             return Err(Error::Unsupported("LoRA adapters on offloaded gpt-oss MoE experts are not supported".into()));
@@ -324,37 +325,5 @@ pub(crate) fn forward_hidden_tapped(
     rope_len: Option<u64>,
     tap: Option<(usize, &[bool])>,
 ) -> Result<(Array, Vec<Option<Array>>)> {
-    let (mut x, env) = prepare_env(model, go, tokens, b, cache.as_deref(), rope_len)?;
-    let c = &model.config;
-    let n = model.layers.len();
-    crate::steer::check(&model.steer, n, b)?;
-    let mut new_kv = Vec::with_capacity(n);
-    let stop_at = tap.map_or(n.saturating_sub(1), |(s, _)| s);
-    let mut captured: Vec<Option<Array>> = vec![None; n];
-    for i in 0..=stop_at.min(n.saturating_sub(1)) {
-        x = layer_with(
-            model,
-            go,
-            &env,
-            &x,
-            i,
-            cache.as_deref(),
-            &mut new_kv,
-            true,
-            [false; 3],
-            |base, _| Ok(base),
-            |lin, o, mm| lin.forward_with(o, mm),
-            |a, _| Ok(a.clone()),
-            |_, ex, inp, idx, bias, mm| add_expert_bias(&ex.forward_with(inp, idx, mm)?, bias, idx),
-        )?;
-        if let Some((_, mask)) = tap
-            && mask[i]
-        {
-            captured[i] = Some(x.try_reshape(&[env.b * env.t, c.hidden_size])?);
-        }
-    }
-    if let Some(ca) = cache {
-        ca.commit(new_kv, vec![None; n], env.t);
-    }
-    Ok((x.try_reshape(&[env.b * env.t, c.hidden_size])?, captured))
+    model.forward_gpt_oss_tapped(go, tokens, b, cache, rope_len, tap)
 }

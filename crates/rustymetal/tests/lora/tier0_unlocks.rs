@@ -15,14 +15,13 @@ use rustymetal::lora::{Batch, Ia3Config, completion_mask};
 use rustymetal::moe::Experts;
 use rustymetal::nn::{ArchId, LoraSupport, Mixer};
 use rustymetal::offload::{OffloadMode, OffloadOptions};
-use rustymetal::ExecMode;
 use std::path::Path;
 
-fn gguf_f32_bytes(v: &[f32]) -> Vec<u8> {
+pub(super) fn gguf_f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn write_gguf_file(path: &Path, md: &[(String, Value)], ts: &[(String, GgmlType, Vec<usize>, Vec<u8>)]) {
+pub(super) fn write_gguf_file(path: &Path, md: &[(String, Value)], ts: &[(String, GgmlType, Vec<usize>, Vec<u8>)]) {
     let specs: Vec<TensorSpec> = ts
         .iter()
         .map(|(name, ty, shape, _)| TensorSpec { name: name.clone(), ty: *ty, dims: shape.iter().rev().copied().collect() })
@@ -34,13 +33,13 @@ fn write_gguf_file(path: &Path, md: &[(String, Value)], ts: &[(String, GgmlType,
     w.finish().unwrap();
 }
 
-fn rand_vec(rng: &mut Rng, n: usize, scale: f32, center: f32) -> Vec<f32> {
+pub(super) fn rand_vec(rng: &mut Rng, n: usize, scale: f32, center: f32) -> Vec<f32> {
     (0..n).map(|_| center + rng.uniform(-scale, scale)).collect()
 }
 
 /// Perturb trainable adapter parameters (non-zero B / non-unit IA³ / perturbed DoRA m) so every
 /// adapted projection contributes non-trivially to forward activations and backward gradients.
-fn perturb_adapter(m: &mut LlamaModel, seed: u64, scale: f32) {
+pub(super) fn perturb_adapter(m: &mut LlamaModel, seed: u64, scale: f32) {
     let mut ad = m.adapter.take().unwrap();
     let mut r = Rng::new(seed);
     let is_ia3 = ad.is_ia3();
@@ -111,7 +110,7 @@ fn eval_loss_and_grads(
 
 /// Assert 0-ULP (`to_bits()` identical, `max_diff == 0.0`) loss and gradient parity across
 /// `ck_values` against `ck = 0`.
-fn assert_checkpoint_parity(
+pub(super) fn assert_checkpoint_parity(
     m: &mut LlamaModel,
     tokens: &[u32],
     mask: &[bool],
@@ -134,7 +133,7 @@ fn assert_checkpoint_parity(
 
 /// Central finite-difference check on selected `(param_index, element_index)` entries of
 /// `m.adapter` (`eps = 1e-3`, F32 exact loss).
-fn assert_fd_matches_analytic(
+pub(super) fn assert_fd_matches_analytic(
     m: &mut LlamaModel,
     tokens: &[u32],
     mask: &[bool],
@@ -288,6 +287,11 @@ fn minicpm5_peft_checkpoint_parity_partial_fold_fd_and_fail_closed() {
         let s1 = tr1.step_pair(&mut m_d1, pair).unwrap();
         assert_eq!(s1.loss.to_bits(), s0.loss.to_bits(), "MiniCPM5 DPO ck=1 != ck=0 loss ({dev:?})");
         assert_eq!(s1.grad_norm.to_bits(), s0.grad_norm.to_bits(), "MiniCPM5 DPO ck=1 != ck=0 grad_norm ({dev:?})");
+        assert_eq!(
+            m_d1.adapter.as_ref().unwrap().params().iter().map(bits).collect::<Vec<_>>(),
+            m_d0.adapter.as_ref().unwrap().params().iter().map(bits).collect::<Vec<_>>(),
+            "MiniCPM5 DPO ck=1 != ck=0 updated params ({dev:?})"
+        );
     }
 
     // Partially gate-folded MiniCPM 5 (layer 0 gated [2*H*hd, D], layer 1 folded [H*hd, D]):
@@ -320,14 +324,21 @@ fn minicpm5_peft_checkpoint_parity_partial_fold_fd_and_fail_closed() {
     assert_eq!(mixed_ia3.get(0, Module::Q).unwrap().ia3_vector().unwrap().shape(), &[2 * q_full, 1]);
     assert_eq!(mixed_ia3.get(1, Module::Q).unwrap().ia3_vector().unwrap().shape(), &[q_full, 1]);
 
-    // PEFT save/load round-trip + checkpoint parity + finite-difference on mixed folded/gated Q!
+    // PEFT save/load round-trip + reinstall-and-forward + checkpoint parity + finite-difference on mixed folded/gated Q!
     mixed_m.adapter = Some(mixed_ad);
     perturb_adapter(&mut mixed_m, 105, 0.15);
     assert_checkpoint_parity(&mut mixed_m, &tokens, &mask, &[1], "MiniCPM5 partial-fold LoRA");
+    let orig_mixed_logits = bits(&mixed_m.logits_from_hidden(&mixed_m.hidden_states(&tokens).unwrap()).unwrap());
     let ad_dir = dir.join("mixed_peft");
     mixed_m.adapter.as_ref().unwrap().save(&ad_dir).unwrap();
     let reloaded = LoraAdapter::load(&ad_dir, &mixed_m).unwrap();
     assert_eq!(reloaded.params().iter().map(bits).collect::<Vec<_>>(), mixed_m.adapter.as_ref().unwrap().params().iter().map(bits).collect::<Vec<_>>());
+    mixed_m.adapter = Some(reloaded);
+    assert_eq!(
+        bits(&mixed_m.logits_from_hidden(&mixed_m.hidden_states(&tokens).unwrap()).unwrap()),
+        orig_mixed_logits,
+        "MiniCPM5 reloaded adapter forward mismatch"
+    );
     // Probes: layer 0 gated Q A[0], B[0], B[q_full] (gate half!), layer 1 folded Q A[0], B[0]
     assert_fd_matches_analytic(&mut mixed_m, &tokens, &mask, &[(0, 0), (1, 0), (1, q_full * 2), (2, 0), (3, 0)], 5e-3, 2e-2, "MiniCPM5 mixed Q FD");
 }
@@ -336,7 +347,7 @@ fn minicpm5_peft_checkpoint_parity_partial_fold_fd_and_fail_closed() {
 // 2. Nanbeige: 2 passes x 4 phys layers, pass-clamped checkpoint, DropoutCtx(pass), FD (no 2x!)
 // ================================================================================================
 
-fn build_synth_nanbeige(path: &Path, phys: usize, loops: usize) {
+fn build_synth_nanbeige(path: &Path, phys: usize, loops: usize, skip_loop_final_norm: bool) {
     let (d, h, hkv, hd, f, v) = (32usize, 4, 2, 8, 48, 40);
     let mut rng = Rng::new(0x4e41_4e42);
     let u = |x: usize| Value::U32(x as u32);
@@ -344,7 +355,7 @@ fn build_synth_nanbeige(path: &Path, phys: usize, loops: usize) {
         ("general.architecture".into(), Value::String("nanbeige".into())),
         ("nanbeige.block_count".into(), u(phys)),
         ("nanbeige.num_loops".into(), u(loops)),
-        ("nanbeige.skip_loop_final_norm".into(), Value::Bool(false)),
+        ("nanbeige.skip_loop_final_norm".into(), Value::Bool(skip_loop_final_norm)),
         ("nanbeige.context_length".into(), u(128)),
         ("nanbeige.embedding_length".into(), u(d)),
         ("nanbeige.feed_forward_length".into(), u(f)),
@@ -384,7 +395,7 @@ fn build_synth_nanbeige(path: &Path, phys: usize, loops: usize) {
 fn nanbeige_looped_peft_checkpoint_parity_dropout_pass_and_fd() {
     let dir = TmpPath::dir("rmx_tier0_nanbeige", "2x4");
     let gguf_path = dir.join("nanbeige_2x4.gguf");
-    build_synth_nanbeige(&gguf_path, 4, 2);
+    build_synth_nanbeige(&gguf_path, 4, 2, false);
     let tokens = [2u32, 9, 17, 25, 4, 31, 13, 22];
     let mask = completion_mask(2, tokens.len());
 
@@ -438,20 +449,68 @@ fn nanbeige_looped_peft_checkpoint_parity_dropout_pass_and_fd() {
         perturb_adapter(&mut m, 203, 0.15);
         assert_checkpoint_parity(&mut m, &tokens, &mask, &[1, 3], &format!("Nanbeige IA3 {dev:?}"));
 
-        // DPO checkpoint parity
+        // SFT LoraTrainer step_batch ck=2 vs ck=0: 0-ULP on loss, grad_norm, AND updated adapter params
+        let sft_batch = Batch::single(&tokens, &mask).unwrap();
+        let mut sft0 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
+        let mut sft2 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
+        sft0.adapter = Some(LoraAdapter::new(&sft0, LoraConfig { r: 2, alpha: 4.0, seed: 81, ..LoraConfig::default() }).unwrap());
+        sft2.adapter = Some(LoraAdapter::new(&sft2, LoraConfig { r: 2, alpha: 4.0, seed: 81, ..LoraConfig::default() }).unwrap());
+        sft0.checkpoint_every = 0;
+        sft2.checkpoint_every = 2;
+        let mut ltr0 = LoraTrainer::new(&sft0, 1e-2, 0.0).unwrap();
+        let mut ltr2 = LoraTrainer::new(&sft2, 1e-2, 0.0).unwrap();
+        let ls0 = ltr0.step_batch(&mut sft0, &sft_batch).unwrap();
+        let ls2 = ltr2.step_batch(&mut sft2, &sft_batch).unwrap();
+        assert_eq!(ls2.loss.to_bits(), ls0.loss.to_bits(), "Nanbeige SFT ck=2 != ck=0 loss ({dev:?})");
+        assert_eq!(ls2.grad_norm.to_bits(), ls0.grad_norm.to_bits(), "Nanbeige SFT ck=2 != ck=0 grad_norm ({dev:?})");
+        assert_eq!(
+            sft2.adapter.as_ref().unwrap().params().iter().map(bits).collect::<Vec<_>>(),
+            sft0.adapter.as_ref().unwrap().params().iter().map(bits).collect::<Vec<_>>(),
+            "Nanbeige SFT ck=2 != ck=0 updated params ({dev:?})"
+        );
+
+        // DPO checkpoint parity:
+        // - ck=1 vs ck=2 (both sequential DPO backward): 0-ULP on loss, grad_norm, and every updated param.
+        // - ck=2 vs ck=0 (sequential vs joint on 2-pass weight-tied leaves): 0-ULP on loss; joint folds
+        //   `(((g_{l,1}+g_{l,0})+g_{w,1})+g_{w,0})` while sequential folds `(g_{l,1}+g_{l,0})+(g_{w,1}+g_{w,0})`,
+        //   a pure FP addition reassociation bounded within <= 4 ULP on every updated param.
         let pair = PreferencePair::new(2, tokens.to_vec(), vec![2, 9, 3, 14, 28, 6, 19, 35]).unwrap();
         let mut m0 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
         let mut m1 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
-        m0.adapter = Some(LoraAdapter::new(&m0, LoraConfig { r: 2, alpha: 4.0, seed: 83, ..LoraConfig::default() }).unwrap());
-        m1.adapter = Some(LoraAdapter::new(&m1, LoraConfig { r: 2, alpha: 4.0, seed: 83, ..LoraConfig::default() }).unwrap());
+        let mut m2 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
+        for mx in [&mut m0, &mut m1, &mut m2] {
+            mx.adapter = Some(LoraAdapter::new(mx, LoraConfig { r: 2, alpha: 4.0, seed: 83, ..LoraConfig::default() }).unwrap());
+        }
         m0.checkpoint_every = 0;
-        m1.checkpoint_every = 2;
+        m1.checkpoint_every = 1;
+        m2.checkpoint_every = 2;
         let mut tr0 = DpoTrainer::new(&m0, DpoConfig::dpo(0.1), 1e-2, 0.0).unwrap();
         let mut tr1 = DpoTrainer::new(&m1, DpoConfig::dpo(0.1), 1e-2, 0.0).unwrap();
+        let mut tr2 = DpoTrainer::new(&m2, DpoConfig::dpo(0.1), 1e-2, 0.0).unwrap();
         let s0 = tr0.step_pair(&mut m0, pair.clone()).unwrap();
-        let s1 = tr1.step_pair(&mut m1, pair).unwrap();
-        assert_eq!(s1.loss.to_bits(), s0.loss.to_bits(), "Nanbeige DPO ck=2 != ck=0 ({dev:?})");
-        assert_eq!(s1.grad_norm.to_bits(), s0.grad_norm.to_bits(), "Nanbeige DPO grad_norm ({dev:?})");
+        let s1 = tr1.step_pair(&mut m1, pair.clone()).unwrap();
+        let s2 = tr2.step_pair(&mut m2, pair).unwrap();
+        assert_eq!(s1.loss.to_bits(), s0.loss.to_bits(), "Nanbeige DPO ck=1 != ck=0 loss ({dev:?})");
+        assert_eq!(s2.loss.to_bits(), s0.loss.to_bits(), "Nanbeige DPO ck=2 != ck=0 loss ({dev:?})");
+        assert_eq!(s2.grad_norm.to_bits(), s1.grad_norm.to_bits(), "Nanbeige DPO ck=2 != ck=1 grad_norm ({dev:?})");
+        let p0: Vec<Vec<u32>> = m0.adapter.as_ref().unwrap().params().iter().map(bits).collect();
+        let p1: Vec<Vec<u32>> = m1.adapter.as_ref().unwrap().params().iter().map(bits).collect();
+        let p2: Vec<Vec<u32>> = m2.adapter.as_ref().unwrap().params().iter().map(bits).collect();
+        assert_eq!(p2, p1, "Nanbeige DPO ck=2 != ck=1 updated params ({dev:?})");
+        let ulp_diff = |a: u32, b: u32| -> u32 {
+            let ord = |u: u32| if u & 0x8000_0000 != 0 { !u } else { u ^ 0x8000_0000 };
+            ord(a).abs_diff(ord(b))
+        };
+        assert!(ulp_diff(s2.grad_norm.to_bits(), s0.grad_norm.to_bits()) <= 4, "Nanbeige DPO ck=2 vs ck=0 grad_norm ULP ({dev:?})");
+        for (pi, (a, b)) in p2.iter().zip(&p0).enumerate() {
+            for (ei, (&ua, &ub)) in a.iter().zip(b).enumerate() {
+                assert!(
+                    ulp_diff(ua, ub) <= 4,
+                    "Nanbeige DPO ck=2 vs ck=0 param {pi}[{ei}] ULP diff {} > 4 ({dev:?})",
+                    ulp_diff(ua, ub)
+                );
+            }
+        }
     }
 
     // Finite-difference check on weight-tied shared leaves (verifies NO 2x double-counting & exact pass accumulation!)
@@ -469,6 +528,91 @@ fn nanbeige_looped_peft_checkpoint_parity_dropout_pass_and_fd() {
     let loaded = LoraAdapter::load(&ad_dir, &m_fd).unwrap();
     assert_eq!(loaded.num_layers(), 4);
     assert_eq!(loaded.params().iter().map(bits).collect::<Vec<_>>(), m_fd.adapter.as_ref().unwrap().params().iter().map(bits).collect::<Vec<_>>());
+}
+
+#[test]
+fn nanbeige_param_lr_mults_scales_reused_layers_and_inter_pass_norm() {
+    let dir = TmpPath::dir("rmx_tier0_nanbeige", "lr_mults");
+    let p_1 = dir.join("nb_1.gguf");
+    let p_2_norm = dir.join("nb_2_norm.gguf");
+    let p_2_skip = dir.join("nb_2_skip.gguf");
+    build_synth_nanbeige(&p_1, 2, 1, false);
+    build_synth_nanbeige(&p_2_norm, 2, 2, false);
+    build_synth_nanbeige(&p_2_skip, 2, 2, true);
+
+    let cfg = LoraConfig {
+        r: 2,
+        alpha: 4.0,
+        seed: 71,
+        modules_to_save: vec!["model.layers.0.input_layernorm".into(), "model.norm".into(), "lm_head".into()],
+        ..LoraConfig::default()
+    };
+    let ratio = 4.0f32;
+    let half = reference::ops::div(1.0, 2.0);
+    let half_b = reference::ops::mul(ratio, half);
+
+    // loops = 1: unscaled (A = 1.0, B = ratio, all saved = 1.0)
+    let m1 = Gguf::open(&p_1, Device::Cpu).unwrap().load_model().unwrap();
+    let ad1 = LoraAdapter::new(&m1, cfg.clone()).unwrap();
+    let mults1 = ad1.param_lr_mults_for_model(&m1, ratio).unwrap();
+    let n_lora = ad1.params().len() - 3;
+    assert_eq!(n_lora, 16); // 2 phys layers * 4 attn projections (q/k/v/o) * (A, B)
+    let mut want1 = Vec::with_capacity(mults1.len());
+    for _ in 0..8 {
+        want1.extend([1.0f32, ratio]);
+    }
+    want1.extend([1.0f32, 1.0, 1.0]); // input_layernorm, FinalNorm, LmHead
+    assert_eq!(
+        mults1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        want1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "loops=1 must leave all LR mults unscaled"
+    );
+
+    // loops = 2, inter_pass_norm = true (skip_loop_final_norm = false):
+    // reused physical layers + per-layer norm + FinalNorm scaled by 1/2; LmHead stays 1.0.
+    let m2_norm = Gguf::open(&p_2_norm, Device::Cpu).unwrap().load_model().unwrap();
+    let ad2_norm = LoraAdapter::new(&m2_norm, cfg.clone()).unwrap();
+    let mults2_norm = ad2_norm.param_lr_mults_for_model(&m2_norm, ratio).unwrap();
+    let mut want2_norm = Vec::with_capacity(mults2_norm.len());
+    for _ in 0..8 {
+        want2_norm.extend([half, half_b]);
+    }
+    want2_norm.extend([half, half, 1.0]); // input_layernorm, FinalNorm (scaled!), LmHead (1.0)
+    assert_eq!(
+        mults2_norm.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        want2_norm.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "loops=2 inter_pass_norm=true LR mults mismatch"
+    );
+
+    // loops = 2, inter_pass_norm = false (skip_loop_final_norm = true):
+    // FinalNorm runs once so it stays 1.0 while layers + per-layer norm scale by 1/2.
+    let m2_skip = Gguf::open(&p_2_skip, Device::Cpu).unwrap().load_model().unwrap();
+    let ad2_skip = LoraAdapter::new(&m2_skip, cfg.clone()).unwrap();
+    let mults2_skip = ad2_skip.param_lr_mults_for_model(&m2_skip, ratio).unwrap();
+    let mut want2_skip = Vec::with_capacity(mults2_skip.len());
+    for _ in 0..8 {
+        want2_skip.extend([half, half_b]);
+    }
+    want2_skip.extend([half, 1.0, 1.0]); // input_layernorm (scaled), FinalNorm (1.0!), LmHead (1.0)
+    assert_eq!(
+        mults2_skip.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        want2_skip.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "loops=2 inter_pass_norm=false LR mults mismatch"
+    );
+
+    // DoRA + IA³ on loops = 2 also scale physical adapter weights by 1/2
+    let dora_ad = LoraAdapter::new(&m2_norm, LoraConfig { use_dora: true, ..cfg }).unwrap();
+    let dora_mults = dora_ad.param_lr_mults_for_model(&m2_norm, ratio).unwrap();
+    let mut want_dora = Vec::with_capacity(dora_mults.len());
+    for _ in 0..8 {
+        want_dora.extend([half, half_b, half]);
+    }
+    want_dora.extend([half, half, 1.0]);
+    assert_eq!(dora_mults.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), want_dora.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+
+    let ia3_ad = LoraAdapter::new_ia3(&m2_norm, Ia3Config::default()).unwrap();
+    let ia3_mults = ia3_ad.param_lr_mults_for_model(&m2_norm, 1.0).unwrap();
+    assert!(ia3_mults.iter().all(|&m| m.to_bits() == half.to_bits()));
 }
 
 // ================================================================================================
@@ -589,177 +733,4 @@ fn llama4_grad_checkpoint_dense_and_moe_parity_and_offload_fail_closed() {
             Error::Unsupported("checkpoint: activation checkpointing is not supported with offloaded MoE experts".into())
         );
     }
-}
-
-// ================================================================================================
-// 4. gpt-oss: LoRA / DoRA / IA³ / DPO + sink-VJP verification + `--grad-checkpoint` + FD + offload
-// ================================================================================================
-
-fn build_synth_gpt_oss(path: &Path) {
-    let (d, h, hkv, hd, l, v, e, k, f, w) = (32usize, 4, 2, 8, 2, 40, 4, 2, 24, 3);
-    let mut rng = Rng::new(0x6770_746f);
-    let u = |x: usize| Value::U32(x as u32);
-    let md = vec![
-        ("general.architecture".into(), Value::String("gpt-oss".into())),
-        ("gpt-oss.block_count".into(), u(l)),
-        ("gpt-oss.context_length".into(), u(128)),
-        ("gpt-oss.embedding_length".into(), u(d)),
-        ("gpt-oss.feed_forward_length".into(), u(f)),
-        ("gpt-oss.expert_feed_forward_length".into(), u(f)),
-        ("gpt-oss.attention.head_count".into(), u(h)),
-        ("gpt-oss.attention.head_count_kv".into(), u(hkv)),
-        ("gpt-oss.attention.key_length".into(), u(hd)),
-        ("gpt-oss.attention.value_length".into(), u(hd)),
-        ("gpt-oss.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
-        ("gpt-oss.attention.sliding_window".into(), u(w)),
-        ("gpt-oss.rope.freq_base".into(), Value::F32(150_000.0)),
-        ("gpt-oss.expert_count".into(), u(e)),
-        ("gpt-oss.expert_used_count".into(), u(k)),
-        ("gpt-oss.vocab_size".into(), u(v)),
-        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String((0..v).map(|i| format!("t{i}")).collect()))),
-    ];
-    let mut ts = Vec::new();
-    let mut push = |name: String, shape: Vec<usize>, scale: f32, center: f32| {
-        let n = shape.iter().product();
-        ts.push((name, GgmlType::F32, shape, gguf_f32_bytes(&rand_vec(&mut rng, n, scale, center))));
-    };
-    push("token_embd.weight".into(), vec![v, d], 0.6, 0.0);
-    push("output_norm.weight".into(), vec![d], 0.2, 1.0);
-    push("output.weight".into(), vec![v, d], 0.3, 0.0);
-    for i in 0..l {
-        let p = |s: &str| format!("blk.{i}.{s}");
-        push(p("attn_norm.weight"), vec![d], 0.2, 1.0);
-        push(p("attn_q.weight"), vec![h * hd, d], 0.3, 0.0);
-        push(p("attn_q.bias"), vec![h * hd], 0.2, 0.0);
-        push(p("attn_k.weight"), vec![hkv * hd, d], 0.3, 0.0);
-        push(p("attn_k.bias"), vec![hkv * hd], 0.2, 0.0);
-        push(p("attn_v.weight"), vec![hkv * hd, d], 0.3, 0.0);
-        push(p("attn_v.bias"), vec![hkv * hd], 0.2, 0.0);
-        push(p("attn_output.weight"), vec![d, h * hd], 0.25, 0.0);
-        push(p("attn_output.bias"), vec![d], 0.2, 0.0);
-        push(p("attn_sinks.weight"), vec![h], 1.2, 0.4);
-        push(p("post_attention_norm.weight"), vec![d], 0.2, 1.0);
-        push(p("ffn_gate_inp.weight"), vec![e, d], 0.4, 0.0);
-        push(p("ffn_gate_inp.bias"), vec![e], 0.3, 0.0);
-        push(p("ffn_gate_exps.weight"), vec![e, f, d], 1.5, 0.0);
-        push(p("ffn_gate_exps.bias"), vec![e, f], 0.25, 0.0);
-        push(p("ffn_up_exps.weight"), vec![e, f, d], 1.5, 0.0);
-        push(p("ffn_up_exps.bias"), vec![e, f], 0.25, 0.0);
-        push(p("ffn_down_exps.weight"), vec![e, d, f], 0.3, 0.0);
-        push(p("ffn_down_exps.bias"), vec![e, d], 0.25, 0.0);
-    }
-    write_gguf_file(path, &md, &ts);
-}
-
-#[test]
-fn gpt_oss_peft_sink_vjp_checkpoint_parity_fd_and_offload_fail_closed() {
-    let dir = TmpPath::dir("rmx_tier0_gptoss", "unlock");
-    let gguf_path = dir.join("gpt_oss.gguf");
-    build_synth_gpt_oss(&gguf_path);
-    let tokens = [3u32, 11, 27, 5, 19, 34, 8, 22]; // 8 > sliding window 3
-    let mask = completion_mask(2, tokens.len());
-
-    // 1. Critical VJP-backed sink-attention & T2 swiglu_oai lowering check (even with Fast + T=16!)
-    {
-        let mut mf = Gguf::open(&gguf_path, Device::Gpu).unwrap().load_model().unwrap();
-        mf.exec_mode = ExecMode::Fast;
-        let long: Vec<u32> = (0..16u32).map(|i| (i * 5 + 3) % 40).collect();
-        let long_mask = completion_mask(2, long.len());
-        mf.adapter = Some(LoraAdapter::new(&mf, LoraConfig { r: 2, alpha: 4.0, seed: 91, ..LoraConfig::default() }).unwrap());
-        let params = mf.adapter.as_ref().unwrap().params();
-        let mut seen_ops: Vec<(String, usize)> = Vec::new();
-        let (l_traced, gs) = value_and_grad(
-            |_| {
-                let h = mf.hidden_states(&long)?;
-                seen_ops = rustymetal::graph_stats(&[&h]);
-                lora::loss(&mf, &long, &long_mask)
-            },
-            &params,
-        )
-        .unwrap();
-        assert!(l_traced.to_vec().unwrap()[0].is_finite());
-        assert!(gs.iter().all(|g| g.to_vec().unwrap().iter().all(|x| x.is_finite())));
-        let count = |name: &str| seen_ops.iter().find(|(n, _)| n == name).map_or(0, |(_, c)| *c);
-        assert_eq!(count("RelSinkAttention"), 2, "traced gpt-oss must lower through VJP-backed RelSinkAttention: {seen_ops:?}");
-        assert_eq!(count("FastRelSinkAttention"), 0, "traced gpt-oss must NEVER dispatch FastRelSinkAttention: {seen_ops:?}");
-        assert_eq!(count("FastGatherGgufSwiGluOai"), 0, "traced gpt-oss must NEVER dispatch FastGatherGgufSwiGluOai: {seen_ops:?}");
-        assert_eq!(count("FastGatherGgufMatmulBias"), 0, "traced gpt-oss must NEVER dispatch FastGatherGgufMatmulBias: {seen_ops:?}");
-    }
-
-    // 2. LoRA (attn + switch_mlp experts), DoRA, IA³, DPO: B=0 identity & 0-ULP checkpoint parity
-    for dev in [Device::Cpu, Device::Gpu] {
-        let mut m = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
-        assert_eq!(m.arch_id(), ArchId::GptOss);
-        assert_eq!(m.arch_caps().surgery.lora_support, LoraSupport::Full);
-        assert!(m.arch_caps().surgery.supports_grad_checkpoint);
-        let base_logits = bits(&m.logits_from_hidden(&m.hidden_states(&tokens).unwrap()).unwrap());
-
-        let lcfg = LoraConfig { r: 2, alpha: 4.0, dropout: 0.25, seed: 93, ..LoraConfig::all_linear() };
-        m.adapter = Some(LoraAdapter::new(&m, lcfg).unwrap());
-        assert_eq!(bits(&m.logits_from_hidden(&m.hidden_states(&tokens).unwrap()).unwrap()), base_logits, "gpt-oss LoRA B=0 identity ({dev:?})");
-        perturb_adapter(&mut m, 401, 0.15);
-        assert_checkpoint_parity(&mut m, &tokens, &mask, &[1], &format!("gpt-oss all-linear LoRA {dev:?}"));
-
-        let dcfg = LoraConfig { r: 2, alpha: 4.0, use_dora: true, seed: 95, ..LoraConfig::all_linear() };
-        m.adapter = Some(LoraAdapter::new(&m, dcfg).unwrap());
-        assert_eq!(bits(&m.logits_from_hidden(&m.hidden_states(&tokens).unwrap()).unwrap()), base_logits, "gpt-oss DoRA identity ({dev:?})");
-        perturb_adapter(&mut m, 402, 0.1);
-        assert_checkpoint_parity(&mut m, &tokens, &mask, &[1], &format!("gpt-oss all-linear DoRA {dev:?}"));
-
-        let icfg = Ia3Config { target_modules: Targets::AllLinear, feedforward_modules: vec!["o_proj".into(), "down_proj".into()], ..Ia3Config::default() };
-        m.adapter = Some(LoraAdapter::new_ia3(&m, icfg).unwrap());
-        assert_eq!(bits(&m.logits_from_hidden(&m.hidden_states(&tokens).unwrap()).unwrap()), base_logits, "gpt-oss IA3 l=1 identity ({dev:?})");
-        perturb_adapter(&mut m, 403, 0.15);
-        assert_checkpoint_parity(&mut m, &tokens, &mask, &[1], &format!("gpt-oss all-linear IA3 {dev:?}"));
-
-        // DPO step parity ck=1 vs ck=0
-        let pair = PreferencePair::new(2, tokens.to_vec(), vec![3, 11, 2, 14, 29, 7, 16, 33]).unwrap();
-        let mut m0 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
-        let mut m1 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
-        m0.adapter = Some(LoraAdapter::new(&m0, LoraConfig { r: 2, alpha: 4.0, seed: 97, ..LoraConfig::default() }).unwrap());
-        m1.adapter = Some(LoraAdapter::new(&m1, LoraConfig { r: 2, alpha: 4.0, seed: 97, ..LoraConfig::default() }).unwrap());
-        m0.checkpoint_every = 0;
-        m1.checkpoint_every = 1;
-        let mut tr0 = DpoTrainer::new(&m0, DpoConfig::dpo(0.1), 1e-2, 0.0).unwrap();
-        let mut tr1 = DpoTrainer::new(&m1, DpoConfig::dpo(0.1), 1e-2, 0.0).unwrap();
-        let s0 = tr0.step_pair(&mut m0, pair.clone()).unwrap();
-        let s1 = tr1.step_pair(&mut m1, pair).unwrap();
-        assert_eq!(s1.loss.to_bits(), s0.loss.to_bits(), "gpt-oss DPO ck=1 != ck=0 ({dev:?})");
-        assert_eq!(s1.grad_norm.to_bits(), s0.grad_norm.to_bits(), "gpt-oss DPO grad_norm ({dev:?})");
-    }
-
-    // 3. Finite-difference gradient check on gpt-oss (`attn_sinks` + SWA + clamped `swiglu_oai`!)
-    let mut m_fd = Gguf::open(&gguf_path, Device::Cpu).unwrap().load_model().unwrap();
-    m_fd.adapter = Some(LoraAdapter::new(&m_fd, LoraConfig { r: 2, alpha: 4.0, seed: 99, ..LoraConfig::all_linear() }).unwrap());
-    perturb_adapter(&mut m_fd, 404, 0.12);
-    // Layer 0: Q (0,1), O (6,7), MoE Gate (8,9), Up (10,11), Down (12,13); Layer 1: Q (14,15)
-    assert_fd_matches_analytic(&mut m_fd, &tokens, &mask, &[(0, 0), (1, 0), (7, 1), (8, 0), (11, 0), (13, 0), (15, 0)], 5e-3, 2e-2, "gpt-oss FD");
-
-    // 4. Fail-closed `Experts::Offloaded` in `replay_snapshot()` AND expert adapters on offloaded gpt-oss
-    let off_opts = OffloadOptions { mode: OffloadMode::Moe, moe_cache_mib: 4, ..OffloadOptions::default() };
-    let mut m_off = Gguf::open_with_offload(&gguf_path, Device::Gpu, &off_opts)
-        .unwrap()
-        .load_model_with_offload(GgufLoadOptions::default(), &off_opts)
-        .unwrap();
-    assert!(
-        m_off.layers.iter().any(|l| matches!(&l.mlp, FeedForward::Moe(m) if matches!(m.down, Experts::Offloaded(_)))),
-        "expected gpt-oss MoE layer to be Experts::Offloaded"
-    );
-    m_off.adapter = Some(LoraAdapter::new(&m_off, LoraConfig { r: 2, alpha: 4.0, seed: 101, ..LoraConfig::default() }).unwrap());
-    m_off.checkpoint_every = 1;
-    let batch = Batch::single(&tokens, &mask).unwrap();
-    let mut tr = LoraTrainer::new(&m_off, 1e-2, 0.0).unwrap();
-    let err = tr.step_batch(&mut m_off, &batch).unwrap_err();
-    assert_eq!(
-        err,
-        Error::Unsupported("checkpoint: activation checkpointing is not supported with offloaded MoE experts".into())
-    );
-    // Expert adapter on offloaded gpt-oss fails closed cleanly
-    m_off.checkpoint_every = 0;
-    m_off.adapter = Some(LoraAdapter::new(&m_off, LoraConfig { r: 2, alpha: 4.0, seed: 103, ..LoraConfig::all_linear() }).unwrap());
-    let exp_err = m_off.hidden_states(&tokens).unwrap_err();
-    assert!(
-        matches!(exp_err, Error::Unsupported(ref msg) if msg.contains("offloaded gpt-oss MoE experts")),
-        "expected offloaded gpt-oss expert refusal, got {exp_err:?}"
-    );
 }

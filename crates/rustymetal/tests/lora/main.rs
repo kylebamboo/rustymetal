@@ -30,6 +30,7 @@ mod loss_grad;
 mod modules_to_save;
 mod real;
 mod tier0_unlocks;
+mod tier0_unlocks_gpt_oss;
 mod training;
 
 const V: usize = 96;

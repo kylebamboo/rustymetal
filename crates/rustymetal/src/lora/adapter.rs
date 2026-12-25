@@ -413,19 +413,26 @@ impl LoraAdapter {
     }
 
     /// Per-parameter learning-rate multipliers for `model` matching [`LoraAdapter::params`] order,
-    /// composing LoRA+ (`loraplus_lr_ratio` on `lora_B`) with Inkling 2 Loop (`num_passes > 1`)
-    /// core-layer scaling `1.0 / (num_passes as f32)` on physical layers `core_start..core_end`
-    /// (`docs/FP_CONTRACT_DORA.md` §1).
+    /// composing LoRA+ (`loraplus_lr_ratio` on `lora_B`) with weight-tied loop scaling
+    /// `1.0 / (passes as f32)` on reused layers (`docs/FP_CONTRACT_DORA.md` §1):
+    /// - Inkling 2 Loop (`num_passes > 1`): physical layers `core_start..core_end` and their saved
+    ///   per-layer norms;
+    /// - Looped Nanbeige (`loops > 1`): all physical layers `0..self.layers.len()`, their saved
+    ///   per-layer norms, and `SavedKind::FinalNorm` when `!skip_loop_final_norm` (runs `loops`
+    ///   times; `1.0` when `skip_loop_final_norm`); `SavedKind::LmHead` always stays `1.0`.
     pub fn param_lr_mults_for_model(&self, model: &LlamaModel, loraplus_lr_ratio: f32) -> Result<Vec<f32>> {
         let mut mults = self.param_lr_mults(loraplus_lr_ratio)?;
-        let Some(lp) = model.inkling2.as_ref().and_then(|ink| ink.config.loop_cfg.as_ref()) else {
+        let (passes, core, scale_final_norm) = if let Some(lp) = model.inkling2.as_ref().and_then(|ink| ink.config.loop_cfg.as_ref()) {
+            (lp.num_passes, lp.core_start..lp.core_end, false)
+        } else if let Some(nb) = model.nanbeige {
+            (nb.loops, 0..self.layers.len(), !nb.skip_loop_final_norm)
+        } else {
             return Ok(mults);
         };
-        if lp.num_passes <= 1 {
+        if passes <= 1 {
             return Ok(mults);
         }
-        let pass_scale = reference::ops::div(1.0, lp.num_passes as f32);
-        let core = lp.core_start..lp.core_end;
+        let pass_scale = reference::ops::div(1.0, passes as f32);
         let mut idx = 0usize;
         for (ip, slots) in self.layers.iter().enumerate() {
             let in_core = core.contains(&ip);
@@ -440,11 +447,12 @@ impl LoraAdapter {
             }
         }
         for (s, c) in self.saved.iter().zip(&mut mults[idx..]) {
-            let layer = match s.kind {
-                SavedKind::InputNorm(i) | SavedKind::PostAttnNorm(i) | SavedKind::QNorm(i) | SavedKind::KNorm(i) => Some(i),
-                SavedKind::FinalNorm | SavedKind::LmHead => None,
+            let scale = match s.kind {
+                SavedKind::InputNorm(i) | SavedKind::PostAttnNorm(i) | SavedKind::QNorm(i) | SavedKind::KNorm(i) => core.contains(&i),
+                SavedKind::FinalNorm => scale_final_norm,
+                SavedKind::LmHead => false,
             };
-            if layer.is_some_and(|ip| core.contains(&ip)) {
+            if scale {
                 *c = reference::ops::mul(*c, pass_scale);
             }
         }
