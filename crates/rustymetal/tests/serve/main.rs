@@ -8,6 +8,7 @@ pub(crate) mod scripted;
 #[path = "../support/tmp_path.rs"]
 mod tmp_path;
 
+mod api_input_boundaries;
 mod batch_decode;
 mod core;
 mod embed;
