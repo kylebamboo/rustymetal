@@ -55,7 +55,7 @@ pub enum ReapNormMode<'a> {
 /// - Plain IEEE-754 `f64` `+`, `*`, `/` and [`reference::ops::sqrt_f64`] only (zero FMA / libm).
 /// - Strictly ascending token `t = 0..t_chunk`, slot `m = 0..top_k`, and channel `k = 0..d_out`.
 /// - Left-associated `contrib = ((w_dt as f64) * (|scale_e| as f64)) * norm_me`.
-/// - Fails closed on any non-finite value (`E2.15`) without mutating `block_out`.
+/// - Fails closed on any non-finite value (`E2.15`) or integer overflow without mutating `block_out`.
 #[allow(clippy::too_many_arguments)]
 pub fn accumulate_reap_step_t0(
     block_out: &mut ReapBlock, block_idx: usize, global_token_offset: u64, t_chunk: usize,
@@ -110,7 +110,7 @@ pub fn accumulate_reap_step_t0(
     let mut wsum_next = block_out.wsum.clone();
 
     for t in 0..t_chunk {
-        let global_t = global_token_offset + (t as u64);
+        let global_t = global_token_offset.checked_add(t as u64).ok_or_else(|| Error::InvalidArgument(format!("reap-collect: global_token_offset overflow at block {block_idx}")))?;
         let e_first = idx.get(t * top_k).map_or(0, |&x| x as usize);
         let tok_denom = match norm_mode {
             ReapNormMode::None => None,
@@ -157,12 +157,13 @@ pub fn accumulate_reap_step_t0(
             if !next_w.is_finite() {
                 return Err(non_finite(next_w, "wsum", e, global_t));
             }
-            fire_next[e] += 1;
+            fire_next[e] = fire_next[e].checked_add(1).ok_or_else(|| Error::InvalidArgument(format!("reap-collect: fire counter overflow at block {block_idx} (expert {e})")))?;
             wsum_next[e] = next_w;
         }
     }
 
-    block_out.token_passes += t_chunk as u64;
+    let token_passes = block_out.token_passes.checked_add(t_chunk as u64).ok_or_else(|| Error::InvalidArgument(format!("reap-collect: token_passes overflow at block {block_idx}")))?;
+    block_out.token_passes = token_passes;
     block_out.fire = fire_next;
     block_out.wsum = wsum_next;
     Ok(())
@@ -622,7 +623,7 @@ pub fn collect_reap_model(model: &LlamaModel, valid_tokens: &[u32], opts: &ReapC
                 h_cur = h_next;
             }
         }
-        global_offset += t_len as u64;
+        global_offset = global_offset.checked_add(t_len as u64).ok_or_else(|| Error::InvalidArgument("reap-collect: global_token_offset overflow".into()))?;
     }
 
     let blocks = guard.take_blocks()?;

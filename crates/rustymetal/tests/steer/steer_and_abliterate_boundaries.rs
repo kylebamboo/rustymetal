@@ -3,8 +3,8 @@ use crate::{D, Family, TOKENS, build_model};
 use rustymetal::abliterate::{
     DirectionBundle, DirectionConfig, ExciseConfig, ExpertSelection, ProjectionMode,
     check_prompt_disjointness, eval_chunked_ppl, excise_and_export, extract_direction,
-    probe_moe_routing, project_experts_left, project_weight_left, refusal_token_log_mass,
-    select_experts,
+    has_repetition_loop, probe_moe_routing, project_experts_left, project_weight_left,
+    refusal_token_log_mass, select_experts,
 };
 use rustymetal::gguf::GgmlType;
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
@@ -364,6 +364,16 @@ fn abliteration_rejects_degenerate_directions_and_nonfinite_verify_inputs() {
         matches!(err, Error::InvalidArgument(ref msg) if msg.contains("at least 2 tokens")),
         "{err}"
     );
+}
+
+#[test]
+fn repetition_window_larger_than_addressable_span_cannot_match() {
+    let tokens = [1, 1];
+    assert!(!has_repetition_loop(&tokens, usize::MAX / 2 + 1, 2));
+    assert!(!has_repetition_loop(&tokens, usize::MAX, 2));
+    assert!(!has_repetition_loop(&tokens, 2, usize::MAX));
+    assert!(!has_repetition_loop(&tokens, 1, usize::MAX));
+    assert!(has_repetition_loop(&tokens, 1, 2));
 }
 
 #[test]
