@@ -5,9 +5,9 @@
 //! and across runs), gradients against a hand-written graph and finite differences, the
 //! loss against a host oracle, PEFT save/load round trips and malformed adapters.
 
-#[path = "../support/tmp_path.rs"]
-mod tmp_path;
-use tmp_path::TmpPath;
+#[path = "../support/gguf_writer.rs"]
+mod gguf_writer;
+use gguf_writer::TmpPath;
 
 use reference::dtype::Dtype;
 use reference::rng::Rng;
@@ -25,6 +25,7 @@ mod dropout_targets;
 mod files;
 mod hybrid;
 mod identity;
+mod io_load_boundaries;
 mod loss_grad;
 mod modules_to_save;
 mod real;
