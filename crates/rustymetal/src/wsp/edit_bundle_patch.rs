@@ -582,6 +582,12 @@ impl PatchEditBundleOpts {
 
     let sidecars = build_sidecars(&report)?;
     stage_all_sidecars(&stage_dir, &sidecars, &source_shards, &staged_aux_names)?;
+    let staged_names = staged_shards
+        .keys()
+        .chain(staged_aux_names.iter())
+        .chain(sidecars.iter().map(|(name, _)| name))
+        .cloned()
+        .collect::<BTreeSet<_>>();
 
     let stage_sync_res = Self::sync_stage_dir_fd_with(&stage_dir, &stage_dir_fd, |fd| {
         match on_stage_event("stage_dir_sync") {
@@ -601,7 +607,7 @@ impl PatchEditBundleOpts {
     // Keep the directory descriptor alive through sync and rollback so the inode
     // cannot be reused while checking the identity of the published directory.
     publish_stage_dir(&mut stage_guard, &stage_dir, stage_id, &publish_target, out_dir)?;
-    sync_publication(&canon_parent, &publish_target, stage_id, &stage_dir_fd, |dir| {
+    sync_publication(&canon_parent, &publish_target, stage_id, &stage_dir_fd, &staged_names, |dir| {
         if scored.is_some() {
             on_stage_event("parent_dir_sync").map_err(|err| match err {
                 Error::Io(msg) => std::io::Error::other(msg),

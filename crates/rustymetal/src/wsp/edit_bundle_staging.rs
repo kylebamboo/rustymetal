@@ -4,12 +4,14 @@ use super::io::{STREAM_CHUNK_BYTES, random_hex_16, sync_staged_file};
 use crate::wsp::atomic_io::sync_parent_dir_with;
 use crate::{Error, Result};
 use kernels::metal::sys::{
-    ERRNO_ENOSYS, ERRNO_ENOTSUP, O_NOFOLLOW, clone_file_exclusive, rename_exclusive,
+    ERRNO_ELOOP, ERRNO_ENOSYS, ERRNO_ENOTSUP, O_DIRECTORY, O_NOFOLLOW, clone_file_exclusive,
+    create_dir_at_private, open_dir_at_nofollow, remove_empty_dir_at, rename_exclusive_at, unlink_at,
 };
-use std::ffi::CString;
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, BufWriter, ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -169,29 +171,32 @@ pub(super) fn sync_publication(
     publish_target: &Path,
     stage_id: (u64, u64),
     _stage_dir_fd: &File,
+    staged_names: &BTreeSet<String>,
     sync: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<()> {
-    sync_publication_with(parent, publish_target, stage_id, sync, |_| {})
+    sync_publication_with(parent, publish_target, stage_id, staged_names, sync, |_, _| {})
 }
 
 enum RollbackBoundary {
-    BeforeCapture,
-    BeforeRestore,
+    Capture,
+    Restore,
+    BeforeRemoveCaptured,
 }
 
 fn sync_publication_with(
     parent: &Path,
     publish_target: &Path,
     stage_id: (u64, u64),
+    staged_names: &BTreeSet<String>,
     sync: impl FnOnce(&Path) -> io::Result<()>,
-    on_boundary: impl FnMut(RollbackBoundary),
+    on_boundary: impl FnMut(RollbackBoundary, &Path),
 ) -> Result<()> {
     let original = match sync_parent_dir_with(parent, sync) {
         Ok(_) => return Ok(()),
         Err(Error::Io(original)) => original,
         Err(other) => return Err(other),
     };
-    match rollback_publication(parent, publish_target, stage_id, on_boundary) {
+    match rollback_publication(parent, publish_target, stage_id, staged_names, on_boundary) {
         Ok(()) => Err(Error::Io(original)),
         Err(detail) => Err(Error::Io(format!(
             "{original}; rollback refused or failed for {}: {detail}",
@@ -204,36 +209,54 @@ fn rollback_publication(
     parent: &Path,
     publish_target: &Path,
     stage_id: (u64, u64),
-    mut on_boundary: impl FnMut(RollbackBoundary),
+    staged_names: &BTreeSet<String>,
+    mut on_boundary: impl FnMut(RollbackBoundary, &Path),
 ) -> std::result::Result<(), String> {
     const IDENTITY_CHANGED: &str = "published directory identity changed";
-    match fs::symlink_metadata(publish_target) {
-        Ok(md) if matches_stage_directory(&md, stage_id) => {}
-        Ok(_) => return Err(IDENTITY_CHANGED.into()),
+    let leaf_name = publish_target.file_name().ok_or("invalid publication target name")?;
+    let leaf_name = CString::new(leaf_name.as_encoded_bytes()).map_err(|err| err.to_string())?;
+    let parent_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+        .open(parent)
+        .map_err(|err| format!("{}: {err}", parent.display()))?;
+    match open_dir_at_nofollow(&parent_fd, &leaf_name) {
+        Ok(dir) => {
+            if !matches_directory(&dir, stage_id).map_err(|err| err.to_string())? {
+                return Err(IDENTITY_CHANGED.into());
+            }
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotADirectory || err.raw_os_error() == Some(ERRNO_ELOOP) => {
+            return Err(IDENTITY_CHANGED.into());
+        }
         Err(err) => return Err(err.to_string()),
     }
 
-    let rollback_dir = create_rollback_dir(parent).map_err(|err| err.to_string())?;
+    let (rollback_name, rollback_fd, rollback_id) =
+        create_rollback_dir(parent, &parent_fd).map_err(|err| err.to_string())?;
+    let rollback_dir = parent.join(rollback_name.to_string_lossy().as_ref());
     let captured = rollback_dir.join("target");
-    on_boundary(RollbackBoundary::BeforeCapture);
-    let result = match rename_exclusive(publish_target, &captured) {
-        // Both rename destinations are exclusive. Only delete after verifying the
-        // captured entry under the private rollback directory.
-        Ok(()) if fs::symlink_metadata(&captured).is_ok_and(|md| matches_stage_directory(&md, stage_id)) => {
-            fs::remove_dir_all(&captured).map_err(|err| format!("{}: {err}", captured.display()))
-        }
-        Ok(()) => {
-            on_boundary(RollbackBoundary::BeforeRestore);
-            if rename_exclusive(&captured, publish_target).is_err() {
-                return Err(format!("{IDENTITY_CHANGED} (preserved at {})", captured.display()));
+    on_boundary(RollbackBoundary::Capture, &rollback_dir);
+    // Keep both directory descriptors open through capture, restore, and cleanup.
+    let result = match rename_exclusive_at(&parent_fd, &leaf_name, &rollback_fd, c"target") {
+        Ok(()) => match open_dir_at_nofollow(&rollback_fd, c"target") {
+            Ok(dir) if matches_directory(&dir, stage_id).unwrap_or(false) => {
+                on_boundary(RollbackBoundary::BeforeRemoveCaptured, &rollback_dir);
+                remove_captured(&rollback_fd, dir, &captured, staged_names)
             }
-            Err(IDENTITY_CHANGED.into())
-        }
+            _ => {
+                on_boundary(RollbackBoundary::Restore, &rollback_dir);
+                if rename_exclusive_at(&rollback_fd, c"target", &parent_fd, &leaf_name).is_err() {
+                    return Err(format!("{IDENTITY_CHANGED} (preserved at {})", captured.display()));
+                }
+                Err(IDENTITY_CHANGED.into())
+            }
+        },
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.to_string()),
     };
-    match fs::remove_dir(&rollback_dir) {
+    match cleanup_rollback_dir(&parent_fd, &rollback_name, rollback_id) {
         Ok(()) => result,
         Err(err) => {
             let cleanup = format!("cleanup of {} failed: {err}", rollback_dir.display());
@@ -245,27 +268,66 @@ fn rollback_publication(
     }
 }
 
-fn matches_stage_directory(md: &Metadata, stage_id: (u64, u64)) -> bool {
-    md.is_dir() && !md.file_type().is_symlink() && (md.dev(), md.ino()) == stage_id
+fn matches_directory(dir: &File, id: (u64, u64)) -> io::Result<bool> {
+    let md = dir.metadata()?;
+    Ok(md.is_dir() && (md.dev(), md.ino()) == id)
 }
 
-fn create_rollback_dir(parent: &Path) -> io::Result<PathBuf> {
+fn remove_captured(
+    rollback_fd: &File,
+    captured_fd: File,
+    captured: &Path,
+    staged_names: &BTreeSet<String>,
+) -> std::result::Result<(), String> {
+    let mut first_error = None;
+    for name in staged_names {
+        let result = CString::new(name.as_bytes())
+            .map_err(io::Error::from)
+            .and_then(|entry| unlink_at(&captured_fd, &entry));
+        if let Err(err) = result
+            && err.kind() != ErrorKind::NotFound
+        {
+            first_error.get_or_insert_with(|| format!("{}: {err}", captured.join(name).display()));
+        }
+    }
+    drop(captured_fd);
+    if let Err(err) = remove_empty_dir_at(rollback_fd, c"target") {
+        first_error.get_or_insert_with(|| format!("{}: {err}", captured.display()));
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn cleanup_rollback_dir(parent_fd: &File, name: &CStr, id: (u64, u64)) -> io::Result<()> {
+    match open_dir_at_nofollow(parent_fd, name) {
+        Ok(dir) if matches_directory(&dir, id).unwrap_or(false) => {
+            // The checked name can move again. This operation only removes an empty directory.
+            remove_empty_dir_at(parent_fd, name)
+        }
+        _ => Err(io::Error::other("rollback directory identity changed")),
+    }
+}
+
+fn create_rollback_dir(parent: &Path, parent_fd: &File) -> io::Result<(CString, File, (u64, u64))> {
     static ROLLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
     let rand = random_hex_16();
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = ROLLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".rxwsp-eb-rollback-{rand}-{pid}-{seq}.tmp"));
-        match DirBuilder::new().mode(0o700).create(&path) {
+        let name = format!(".rxwsp-eb-rollback-{rand}-{pid}-{seq}.tmp");
+        let component = CString::new(name.as_bytes())?;
+        let path = parent.join(name);
+        let context = |err: io::Error| io::Error::new(err.kind(), format!("{}: {err}", path.display()));
+        match create_dir_at_private(parent_fd, &component) {
             Ok(()) => {
-                let md = fs::symlink_metadata(&path)?;
-                if md.is_dir() && !md.file_type().is_symlink() && md.mode() & 0o077 == 0 {
-                    return Ok(path);
+                let dir = open_dir_at_nofollow(parent_fd, &component).map_err(context)?;
+                let md = dir.metadata().map_err(context)?;
+                if md.is_dir() && md.mode() & 0o077 == 0 {
+                    return Ok((component, dir, (md.dev(), md.ino())));
                 }
                 return Err(io::Error::other(format!("{}: rollback directory is not private", path.display())));
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(io::Error::new(err.kind(), format!("{}: {err}", path.display()))),
+            Err(err) => return Err(context(err)),
         }
     }
     Err(io::Error::new(
@@ -278,6 +340,7 @@ fn create_rollback_dir(parent: &Path) -> io::Result<PathBuf> {
 mod rollback_tests {
     use super::*;
     use crate::tmp_path::TmpPath;
+    use std::fs;
 
     #[test]
     fn sync_publication_restores_foreign_directory_captured_after_identity_check() -> io::Result<()> {
@@ -287,6 +350,85 @@ mod rollback_tests {
     #[test]
     fn sync_publication_preserves_captured_directory_if_restore_destination_reoccupied() -> io::Result<()> {
         check_concurrent_replacement(true)
+    }
+
+    #[test]
+    fn sync_publication_cleans_captured_stage_through_fds_after_rollback_directory_swap() -> io::Result<()> {
+        let parent = TmpPath::dir("wsp-rollback", "rollback-directory-race");
+        let target = parent.join("output");
+        let moved = parent.join("original-rollback");
+        let staged_names = BTreeSet::from([
+            "model.safetensors".into(), "tokenizer.json".into(), "report.json".into(),
+        ]);
+        fs::create_dir(&target)?;
+        for name in &staged_names {
+            fs::write(target.join(name), b"staged")?;
+        }
+        let stage_fd = File::open(&target)?;
+        let md = stage_fd.metadata()?;
+        let sync_err = io::Error::from_raw_os_error(5);
+        let original = format!("{}: {sync_err}", parent.display());
+        let mut replacement = None;
+        let result = sync_publication_with(
+            &parent, &target, (md.dev(), md.ino()), &staged_names, |_| Err(sync_err),
+            |boundary, rollback_dir| {
+                if matches!(boundary, RollbackBoundary::BeforeRemoveCaptured) {
+                    replacement = Some(rollback_dir.to_path_buf());
+                    assert!(fs::rename(rollback_dir, &moved).is_ok());
+                    assert!(fs::create_dir_all(rollback_dir.join("target")).is_ok());
+                    assert!(fs::write(rollback_dir.join("target/foreign_payload"), b"foreign").is_ok());
+                    // A staged name in the replacement must survive too.
+                    assert!(fs::write(rollback_dir.join("target/report.json"), b"foreign report").is_ok());
+                }
+            },
+        );
+        let replacement = replacement.ok_or_else(|| io::Error::other("capture hook did not run"))?;
+        assert_eq!(fs::read(replacement.join("target/foreign_payload"))?, b"foreign");
+        assert_eq!(fs::read(replacement.join("target/report.json"))?, b"foreign report");
+        assert!(fs::read_dir(&moved)?.next().is_none());
+        assert!(!target.exists());
+        drop(stage_fd);
+        let expected = format!(
+            "{original}; rollback refused or failed for {}: cleanup of {} failed: rollback directory identity changed",
+            target.display(), replacement.display()
+        );
+        assert!(matches!(result, Err(Error::Io(message)) if message == expected));
+        Ok(())
+    }
+
+    #[test]
+    fn sync_publication_leaves_unlisted_entries_in_captured_stage() -> io::Result<()> {
+        let parent = TmpPath::dir("wsp-rollback", "unlisted-entry");
+        let target = parent.join("output");
+        fs::create_dir(&target)?;
+        fs::write(target.join("known"), b"staged")?;
+        fs::write(target.join("unlisted"), b"keep")?;
+        let stage_fd = File::open(&target)?;
+        let md = stage_fd.metadata()?;
+        let names = BTreeSet::from(["known".into(), "missing".into()]);
+        let sync_err = io::Error::from_raw_os_error(5);
+        let original = format!("{}: {sync_err}", parent.display());
+        let mut rollback = None;
+        let result = sync_publication_with(
+            &parent, &target, (md.dev(), md.ino()), &names, |_| Err(sync_err),
+            |boundary, rollback_dir| {
+                if matches!(boundary, RollbackBoundary::BeforeRemoveCaptured) {
+                    rollback = Some(rollback_dir.to_path_buf());
+                }
+            },
+        );
+        let rollback = rollback.ok_or_else(|| io::Error::other("capture hook did not run"))?;
+        let captured = rollback.join("target");
+        assert_eq!(fs::read(captured.join("unlisted"))?, b"keep");
+        assert!(!captured.join("known").exists());
+        assert!(!target.exists());
+        drop(stage_fd);
+        let prefix = format!(
+            "{original}; rollback refused or failed for {}: {}:",
+            target.display(), captured.display()
+        );
+        assert!(matches!(result, Err(Error::Io(message)) if message.starts_with(&prefix)));
+        Ok(())
     }
 
     fn check_concurrent_replacement(reoccupy: bool) -> io::Result<()> {
@@ -305,19 +447,20 @@ mod rollback_tests {
             &parent,
             &target,
             stage_id,
+            &BTreeSet::from(["staged".into()]),
             |_| Err(sync_err),
-            |boundary| match boundary {
-                RollbackBoundary::BeforeCapture => {
+            |boundary, _| match boundary {
+                RollbackBoundary::Capture => {
                     assert!(fs::rename(&target, &moved).is_ok());
                     assert!(fs::create_dir(&target).is_ok());
                     assert!(fs::write(target.join("payload"), b"captured foreign").is_ok());
                 }
-                RollbackBoundary::BeforeRestore if reoccupy => {
+                RollbackBoundary::Restore if reoccupy => {
                     assert!(!target.exists());
                     assert!(fs::create_dir(&target).is_ok());
                     assert!(fs::write(target.join("payload"), b"new foreign").is_ok());
                 }
-                RollbackBoundary::BeforeRestore => {}
+                _ => {}
             },
         );
         drop(stage_fd);

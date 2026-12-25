@@ -41,6 +41,7 @@ compile_error!("the Linux CPU stub requires glibc on x86_64 or aarch64");
 mod block;
 #[cfg(target_os = "macos")]
 mod clonefile;
+mod dir_ops;
 #[cfg(target_os = "macos")]
 mod file_nocache;
 #[cfg(target_os = "macos")]

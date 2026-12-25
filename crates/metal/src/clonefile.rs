@@ -1,17 +1,12 @@
-//! Safe Darwin wrappers for exclusive APFS CoW cloning and renaming.
+//! Safe Darwin `fclonefileat(srcfd, dst_dirfd, dst, CLONE_NOFOLLOW_ANY)` APFS CoW wrapper.
 
-use core::ffi::{CStr, c_char, c_int, c_uint};
-use std::ffi::CString;
+use core::ffi::{CStr, c_char, c_int};
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 /// `<sys/clonefile.h>` `CLONE_NOFOLLOW_ANY`: never follow any symbolic link in `dst` (including
 /// a dangling destination symlink, which `flags = 0` would otherwise follow and materialize).
 const CLONE_NOFOLLOW_ANY: u32 = 0x0008;
-/// `<stdio.h>` `RENAME_EXCL`: fail if the destination already exists.
-const RENAME_EXCL: c_uint = 0x0000_0004;
 /// `<sys/errno.h>` `EEXIST` and `ELOOP` on Darwin.
 const EEXIST: i32 = 17;
 const ELOOP: i32 = 62;
@@ -19,18 +14,6 @@ const ELOOP: i32 = 62;
 #[link(name = "System")]
 unsafe extern "C" {
     fn fclonefileat(srcfd: c_int, dst_dirfd: c_int, dst: *const c_char, flags: u32) -> c_int;
-    fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
-}
-
-/// Atomically rename a path, returning `AlreadyExists` if the destination is occupied.
-/// Paths containing an interior NUL return `InvalidInput`.
-pub fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: Both paths are NUL-terminated and live through this call. RENAME_EXCL
-    // asks the kernel to reject an occupied destination atomically.
-    let result = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
-    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Atomically CoW-clone open file `src` to single path component `dst_name` inside open directory
@@ -70,47 +53,6 @@ pub fn clone_file_exclusive(src: &File, dst_dir: &File, dst_name: &CStr) -> std:
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rename_exclusive_preserves_occupied_destinations_and_rejects_nul() {
-        let dir = crate::tmp_path::TmpPath::dir("rustymetal-rename", "exclusive");
-        let source = dir.join("source");
-        std::fs::create_dir(&source).unwrap();
-        std::fs::write(source.join("payload"), b"source").unwrap();
-
-        let file = dir.join("file");
-        let symlink = dir.join("symlink");
-        let empty = dir.join("empty");
-        let nonempty = dir.join("nonempty");
-        std::fs::write(&file, b"file").unwrap();
-        std::os::unix::fs::symlink("missing", &symlink).unwrap();
-        std::fs::create_dir(&empty).unwrap();
-        std::fs::create_dir(&nonempty).unwrap();
-        std::fs::write(nonempty.join("payload"), b"nonempty").unwrap();
-
-        for dest in [&file, &symlink, &empty, &nonempty] {
-            assert_eq!(
-                rename_exclusive(&source, dest).unwrap_err().kind(),
-                std::io::ErrorKind::AlreadyExists,
-                "{}",
-                dest.display()
-            );
-            assert_eq!(std::fs::read(source.join("payload")).unwrap(), b"source");
-        }
-        assert_eq!(std::fs::read(&file).unwrap(), b"file");
-        assert_eq!(std::fs::read_link(&symlink).unwrap(), Path::new("missing"));
-        assert!(std::fs::read_dir(&empty).unwrap().next().is_none());
-        assert_eq!(std::fs::read(nonempty.join("payload")).unwrap(), b"nonempty");
-
-        let nul = dir.join("invalid\0path");
-        let free = dir.join("free");
-        for (from, to) in [(&nul, &free), (&source, &nul)] {
-            assert_eq!(rename_exclusive(from, to).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
-        }
-        rename_exclusive(&source, &free).unwrap();
-        assert!(!source.exists());
-        assert_eq!(std::fs::read(free.join("payload")).unwrap(), b"source");
-    }
 
     #[test]
     fn clone_file_exclusive_clones_and_refuses_existing_symlinks_or_invalid_names() {

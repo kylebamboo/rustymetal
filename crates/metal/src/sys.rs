@@ -2,7 +2,10 @@
 //! size) and private file mappings (zero-copy safetensors).
 
 use crate::{Error, Result};
-pub use crate::clonefile::{clone_file_exclusive, rename_exclusive};
+pub use crate::clonefile::clone_file_exclusive;
+pub use crate::dir_ops::{
+    create_dir_at_private, open_dir_at_nofollow, remove_empty_dir_at, rename_exclusive_at, unlink_at,
+};
 pub use crate::file_nocache::set_file_nocache;
 pub use crate::posix_consts::*;
 pub use crate::power_thermal::{PowerSource, ThermalState, power_source, thermal_state};

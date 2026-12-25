@@ -29,6 +29,26 @@ pub const O_NONBLOCK: i32 = 0x0004;
 #[cfg(target_os = "linux")]
 pub const O_NONBLOCK: i32 = 0x0800;
 
+/// Require a directory when opening a path.
+#[cfg(target_os = "macos")]
+pub const O_DIRECTORY: i32 = 0x0010_0000;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const O_DIRECTORY: i32 = 0x10000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const O_DIRECTORY: i32 = 0x4000;
+
+/// Set close-on-exec atomically when opening a file descriptor.
+#[cfg(target_os = "macos")]
+pub const O_CLOEXEC: i32 = 0x0100_0000;
+#[cfg(target_os = "linux")]
+pub const O_CLOEXEC: i32 = 0x80000;
+
+/// Remove an empty directory with `unlinkat`.
+#[cfg(target_os = "macos")]
+pub const AT_REMOVEDIR: i32 = 0x0080;
+#[cfg(target_os = "linux")]
+pub const AT_REMOVEDIR: i32 = 0x0200;
+
 /// `ELOOP` returned when opening a symlink with `O_NOFOLLOW`.
 #[cfg(target_os = "macos")]
 pub const ERRNO_ELOOP: i32 = 62;
