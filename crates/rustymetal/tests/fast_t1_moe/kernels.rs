@@ -262,13 +262,28 @@ fn t1_flash_decode_q8_rejects_non_float_q_and_causal_u32_overflow() {
         other => panic!("expected Error::InvalidArgument for offset=u32::MAX-1, tq=2, got {other:?}"),
     }
 
-    // 3. Legal boundary: offset + tq == u32::MAX succeeds with finite output matching AttnMask::None.
+    // 3. Both ends of the headroom band fit u32 but are unsupported by T1.
+    let t1_limit = u32::MAX - 1024;
+    for endpoint in [t1_limit + 1, u32::MAX] {
+        let err = Array::try_fast_flash_attention_q8(
+            &q1,
+            &k_q8,
+            &v_q8,
+            scale,
+            AttnMask::Causal { offset: endpoint - 1, window: 0 },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(msg)
+            if msg == format!("attention logical endpoint {endpoint} exceeds T1 limit {t1_limit}")));
+    }
+
+    // 4. At the T1 limit, every stored row is visible and the output matches AttnMask::None.
     let boundary = Array::try_fast_flash_attention_q8(
         &q1,
         &k_q8,
         &v_q8,
         scale,
-        AttnMask::Causal { offset: u32::MAX - 1, window: 0 },
+        AttnMask::Causal { offset: t1_limit - 1, window: 0 },
     )
     .unwrap()
     .to_vec()
@@ -278,8 +293,8 @@ fn t1_flash_decode_q8_rejects_non_float_q_and_causal_u32_overflow() {
         .to_vec()
         .unwrap();
     assert_eq!(boundary.len(), b * h * d);
-    assert!(boundary.iter().all(|v| v.is_finite()), "boundary offset=u32::MAX-1 produced non-finite output");
-    check_close(&boundary, &unmasked, 1e-6, 1e-6, "T1 Q8 FlashDecode offset=u32::MAX-1");
+    assert!(boundary.iter().all(|v| v.is_finite()), "T1 endpoint limit produced non-finite output");
+    check_close(&boundary, &unmasked, 1e-6, 1e-6, "T1 Q8 FlashDecode at the T1 endpoint limit");
 }
 
 /// Sparse-batch bucketed T1 MoE GGUF QMV (`rows = 128` across `E = 64` experts, `33 <= 128 <= E*4`):
