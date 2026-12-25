@@ -668,74 +668,84 @@ fn swa_exact_cached_backward_matches_flat_before_and_after_wrap() {
     }
 }
 
-use std::sync::{Arc, Weak};
+use {checkpoint::try_host_snapshot_swa as snap, crate::linear::atomic_call as ac, fault::{clear as fcl, count as fc, fail_after as fa}, std::{iter::zip, sync::{Arc, Weak}}};
 const GPU: Device = Device::Gpu;
 type St = (usize, usize, Vec<u32>);
 fn tb(a: &Array) -> Vec<u32> { a.to_bits().unwrap() }
+fn sc(v: f32) -> Result<Array> { Array::scalar(v, GPU) }
+fn stg(a: &Array) -> Arc<Storage> { a.storage().unwrap() }
 fn cbe(m: &str) -> Error { Error::CommandBuffer { status: kernels::metal::CommandBufferStatus::Error, message: m.into() } }
 fn f32a(v: &[f32], s: &[usize]) -> Array { Array::from_slice(v, s, GPU).unwrap() }
 fn swa_a(h: usize, r: usize, d: usize, dt: Dtype, s: u32) -> Array {
-    let n = h * r * d;
+    let (n, sh, m, f) = (h * r * d, [1, h, r, d], u32::wrapping_mul, f32::from_bits);
     let a = if dt == Dtype::F32 {
-        let mut v: Vec<_> = (0..n).map(|i| f32::from_bits(0x3e00_0000u32.wrapping_add(((i as u32 * 2654435761) ^ s) & 0x00ff_ffff))).collect();
-        if r >= 16 { for (k, b) in [0x7fc0_1234u32, 0x8000_0000, 0, 1].into_iter().enumerate() { (v[k], v[n - 1 - k]) = (f32::from_bits(b), f32::from_bits(b ^ (s & 1))); } }
-        f32a(&v, &[1, h, r, d])
+        let mut v: Vec<_> = (0..n).map(|i| f(0x3e00_0000 + ((m(i as u32, 2654435761) ^ s) & 0x00ff_ffff))).collect();
+        if r >= 16 { for (k, &b) in [0x7fc0_1234, 0x8000_0000, 0, 1].iter().enumerate() { (v[k], v[n - 1 - k]) = (f(b), f(b ^ (s & 1))); } }
+        f32a(&v, &sh)
     } else {
-        let mut v: Vec<_> = (0..n).map(|i| (((i as u32 * 40503) ^ s) & 0x3fff) as u16 | 0x3800).collect();
-        if r >= 16 { for (k, b) in [0x7fc5u16, 0x8000, 0, 1].into_iter().enumerate() { (v[k], v[n - 1 - k]) = (b, b ^ (s & 1) as u16); } }
-        Array::from_bits16(&v, &[1, h, r, d], dt, GPU).unwrap()
+        let mut v: Vec<_> = (0..n).map(|i| ((m(i as u32, 40503) ^ s) & 0x3fff) as u16 | 0x3800).collect();
+        if r >= 16 { for (k, &b) in [0x7fc5u16, 0x8000, 0, 1].iter().enumerate() { (v[k], v[n - 1 - k]) = (b, b ^ (s & 1) as u16); } }
+        Array::from_bits16(&v, &sh, dt, GPU).unwrap()
     };
     a.eval().unwrap(); a
 }
 fn swa_ca([ls, h, r, d]: [usize; 4], dt: Dtype, (len, hw): (usize, usize), s: u32) -> KvCache {
     let mut c = KvCache::new(ls, KvCacheConfig { store_dtype: Some(dt), ..Default::default() });
     (c.len, c.ring_highwater) = (len, hw);
+    let p = |o| KvPlane::Single(swa_a(h, r, d, dt, s + o));
     for l in 0..ls {
         c.layer_layouts[l] = LayerLayout::SwaRing { window: 8, ring: r as u32 };
-        c.layers[l] = Some((KvPlane::Single(swa_a(h, r, d, dt, s + l as u32 * 2)), KvPlane::Single(swa_a(h, r, d, dt, s + l as u32 * 2 + 1))));
+        c.layers[l] = Some((p(l as u32 * 2), p(l as u32 * 2 + 1)));
         c.inkling2_conv[l] = Some(f32a(&[f32::from_bits(0x7fc0_2345), -0.0, 0.0, (l + 1) as f32], &[1, 2, 2]));
     }
     crate::eval(&c.arrays()).unwrap(); c
 }
+fn swa_rows(c: &KvCache, a: usize, z: usize, r: usize) -> Vec<Vec<u32>> {
+    st_a(c).into_iter().map(|s| {
+        let (sh, b, mut o) = (s.shape(), tb(s), Vec::new());
+        for h in 0..sh[1] { for p in a..z { let i = (h * sh[2] + p % r) * sh[3]; o.extend_from_slice(&b[i..i + sh[3]]); } }
+        o
+    }).collect()
+}
 fn swa_st(c: &KvCache) -> St {
-    let mut o = Vec::new();
-    for l in 0..c.layers.len() {
-        let (ly, (k, v)) = (c.slot_layout(l), c.stores(l).unwrap());
-        let (a, sh) = (c.ring_end().saturating_sub(ly.ring as usize), k.shape());
-        for s in [k, v] { let b = tb(s); for hh in 0..sh[1] { for p in a..c.len { let i = (hh * sh[2] + ly.row(p)) * sh[3]; o.extend_from_slice(&b[i..i + sh[3]]); } } }
-        o.extend(tb(c.inkling2_conv[l].as_ref().unwrap()));
-    }
+    let r = c.slot_layout(0).ring as usize;
+    let mut o: Vec<_> = swa_rows(c, c.ring_end().saturating_sub(r), c.len, r).into_iter().flatten().collect();
+    for l in &c.inkling2_conv { o.extend(tb(l.as_ref().unwrap())); }
     (c.len, c.ring_highwater, o)
 }
-fn swa_wr(c: &mut KvCache, t: usize, h: usize, d: usize, dt: Dtype, s: u32) -> Result<()> {
-    let (nk, nv, n) = (swa_a(h, t, d, dt, s), swa_a(h, t, d, dt, s + 99), c.layers.len());
+fn swa_wr(c: &mut KvCache, t: usize, s: u32) -> Result<()> {
+    let a = st_a(c)[0];
+    let (h, d, dt, n) = (a.shape()[1], a.shape()[3], a.dtype(), c.layers.len());
+    let (nk, nv) = (swa_a(h, t, d, dt, s), swa_a(h, t, d, dt, s + 99));
     let kv = (0..n).map(|l| c.append_kv_raw(l, &nk, &nv).map(Some)).collect::<Result<_>>()?;
     c.commit_inkling2(kv, (0..n).map(|l| Some(f32a(&[s as f32, -1.5, 2.5, l as f32], &[1, 2, 2]))).collect(), t);
     crate::eval(&c.arrays())
 }
 fn st_a(c: &KvCache) -> Vec<&Array> { (0..c.layers.len()).flat_map(|l| { let (k, v) = c.stores(l).unwrap(); [k, v] }).collect() }
-fn st_w(c: &KvCache) -> Vec<Weak<Storage>> { st_a(c).into_iter().map(|a| Arc::downgrade(&a.storage().unwrap())).collect() }
-fn same(c: &KvCache, w: &[Weak<Storage>]) -> bool { w.iter().zip(st_a(c)).all(|(x, a)| x.upgrade().is_some_and(|u| Arc::ptr_eq(&u, &a.storage().unwrap()))) }
-fn ok(c: &KvCache, w: &[Weak<Storage>], b: &St) -> bool { !c.poisoned && same(c, w) && st_a(c).into_iter().all(|a| a.donatable(1, 1)) && swa_st(c) == *b }
+fn don(c: &KvCache) -> bool { st_a(c).into_iter().all(|a| a.donatable(1, 1)) }
+fn st_w(c: &KvCache) -> Vec<Weak<Storage>> { st_a(c).into_iter().map(|a| Arc::downgrade(&stg(a))).collect() }
+fn same(c: &KvCache, w: &[Weak<Storage>]) -> bool { zip(w, st_a(c)).all(|(x, a)| x.upgrade().is_some_and(|u| Arc::ptr_eq(&u, &stg(a)))) }
+fn ok(c: &KvCache, w: &[Weak<Storage>], b: &St) -> bool { !c.poisoned && same(c, w) && don(c) && swa_st(c) == *b }
 fn es<T>(r: Result<T>) -> String { r.err().unwrap().to_string() }
 
 #[test]
 fn swa_host_snapshot_bitwise_parity_and_rollback() {
-    use crate::{alloc::bucket, linear::atomic_call as ac};
+    use crate::alloc::bucket;
     let (ls, h, r, d) = (2usize, 3, 16, 8);
     for dt in [Dtype::BF16, Dtype::F32] {
         for (len, hw, t) in [(10usize, 10, 4usize), (16, 16, 4), (30, 30, 5), (26, 30, 5)] {
             let mk = |s| swa_ca([ls, h, r, d], dt, (len, hw), s);
-            let (ch, cr, f0) = (mk(17), mk(17), fault::count());
-            let (kh, df) = (ch.checkpoint_chunk_with(t, true).unwrap(), fault::count() - f0);
+            let (ch, cr, f0) = (mk(17), mk(17), fc());
+            let (kh, df) = (ch.checkpoint_chunk_with(t, true).unwrap(), fc() - f0);
             let (kr, n) = (cr.checkpoint_chunk_with(t, false).unwrap(), len.min((len + t).saturating_sub(r)).saturating_sub(len.max(hw).saturating_sub(r)));
-            assert!(df == if n == 0 { 0 } else { ls } && st_a(&ch).into_iter().all(|a| a.donatable(1, 1)));
-            assert!(kh.saved.iter().zip(&kr.saved).all(|(x, y)| x.len() == usize::from(n > 0) && y.len() == x.len() && x.iter().zip(y).all(|((a, b), (c, e))|
-                b.is_evaluated() && b.donatable(1, 1) && b.storage().unwrap().buffer().len() == bucket(2 * h * n * d * dt.size()) && (a, tb(b)) == (c, tb(e)))));
+            let k = usize::from(n > 0);
+            assert!(df == ls * k && don(&ch));
+            assert!(zip(&kh.saved, &kr.saved).all(|(x, y)| x.len() == k && y.len() == k && zip(x, y).all(|((a, b), (c, e))|
+                b.is_evaluated() && b.donatable(1, 1) && stg(b).buffer().len() == bucket(2 * h * n * d * dt.size()) && (a, tb(b)) == (c, tb(e)))));
             let (mut ca, mut cl) = (mk(31), mk(31));
             let (b, w, mut wp) = (swa_st(&ca), st_w(&ca), Vec::new());
-            assert!(es(ac(&mut ca, Some(t), |c| { swa_wr(c, t, h, d, dt, 101)?; assert!((len % r) + t > r || same(c, &w)); wp = st_w(c); Err(cbe("boom")) })) == "command buffer Error: boom" && ok(&ca, &wp, &b));
-            for (s, st) in [(201u32, t), (301, 2)] { for c in [&mut ca, &mut cl] { ac(c, Some(st), |c| { swa_wr(c, st, h, d, dt, s)?; Array::scalar(1.0, GPU) }).unwrap(); } }
+            assert!(es(ac(&mut ca, Some(t), |c| { swa_wr(c, t, 101)?; assert!((len % r) + t > r || same(c, &w)); wp = st_w(c); Err(cbe("boom")) })) == "command buffer Error: boom" && ok(&ca, &wp, &b));
+            for (s, st) in [(201u32, t), (301, 2)] { for c in [&mut ca, &mut cl] { ac(c, Some(st), |c| { swa_wr(c, st, s)?; sc(1.0) }).unwrap(); } }
             assert_eq!(swa_st(&ca), swa_st(&cl));
         }
     }
@@ -743,37 +753,35 @@ fn swa_host_snapshot_bitwise_parity_and_rollback() {
 
 #[test]
 fn swa_host_snapshot_fault_injection_and_shared_fallback() {
-    use {checkpoint::try_host_snapshot_swa as snap, crate::linear::atomic_call as ac, fault::count as fc};
     let (h, r, d, dt, t, oom) = (3usize, 16, 8, Dtype::F32, 5, "unsupported: injected allocation failure");
     let mk = |ls, ln, s| swa_ca([ls, h, r, d], dt, (ln, ln), s);
     for f in [0usize, 1] {
         let (mut c, mut ran) = (mk(2, 30, 41), false);
         let (b, w, f0) = (swa_st(&c), st_w(&c), fc());
-        fault::fail_after(f);
-        let e = es(ac(&mut c, Some(t), |_| { ran = true; Array::scalar(0.0, GPU) }));
-        fault::clear(); assert!(!ran && e == oom && fc() - f0 == f + 1 && ok(&c, &w, &b));
+        fa(f);
+        let e = es(ac(&mut c, Some(t), |_| { ran = true; sc(0.0) }));
+        fcl(); assert!(!ran && e == oom && fc() - f0 == f + 1 && ok(&c, &w, &b));
     }
-    let la = Array::scalar(1.0, GPU).unwrap();
-    for (s, ws, ln, tt, err, dm) in [(51, 555, 16, 4, oom, true), (52, 556, 30, 5, oom, true), (61, 666, 30, 5, "command buffer Error: gpu", false)] {
+    let la = sc(1.0).unwrap();
+    for (s, ws, ln, tt, dm) in [(51, 555, 16, 4, true), (52, 556, 30, 5, true), (61, 666, 30, 5, false)] {
         let mut c = mk(2, ln, s);
-        let (b, w, mut wp) = (swa_st(&c), st_w(&c), Vec::new());
-        let e = es(ac(&mut c, Some(tt), |c| { swa_wr(c, tt, h, d, dt, ws)?; assert!(swa_st(c) != b && ((ln % r) + tt > r || same(c, &w))); wp = st_w(c); if dm { fault::fail_after(0); la.try_copy() } else { Err(cbe("gpu")) } }));
-        fault::clear(); assert!(e == err && ok(&c, &wp, &b));
+        let rw = |c: &KvCache| swa_rows(c, ln, ln + tt, r);
+        let (b, pr, w, mut wp) = (swa_st(&c), rw(&c), st_w(&c), Vec::new());
+        let e = es(ac(&mut c, Some(tt), |c| { swa_wr(c, tt, ws)?; assert!(zip(rw(c), &pr).all(|(x, y)| x != *y) && ((ln % r) + tt > r || same(c, &w))); wp = st_w(c); if dm { fa(0); la.try_copy() } else { Err(cbe("gpu")) } }));
+        fcl(); assert!(e == if dm { oom } else { "command buffer Error: gpu" } && rw(&c) == pr && ok(&c, &wp, &b));
     }
     let (mut c, mut pin) = (mk(1, 30, 71), None);
-    let e = es(ac(&mut c, Some(t), |c| { swa_wr(c, t, h, d, dt, 777)?; pin = Some(c.stores(0).unwrap().0.clone()); fault::fail_after(0); Err(cbe("fail")) }));
-    fault::clear(); drop(pin); assert!(c.poisoned && e == "command buffer Error: fail");
+    let e = es(ac(&mut c, Some(t), |c| { swa_wr(c, t, 777)?; pin = Some(st_a(c)[0].clone()); fa(0); Err(cbe("fail")) }));
+    fcl(); drop(pin); assert!(c.poisoned && e == "command buffer Error: fail");
     assert_eq!(es(c.check_attend_preconditions(1, 0, crate::AttnImpl::Exact)), "unsupported: this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache");
-    let fb = |c: &mut KvCache, tt, hh, dd, ws| {
-        let (b, f0) = (swa_st(c), fc());
-        let ck = c.checkpoint_chunk_with(tt, true).unwrap();
+    let fb = |c: &mut KvCache, tt, ws| {
+        let (b, f0, ck) = (swa_st(c), fc(), c.checkpoint_chunk_with(tt, true).unwrap());
         let (k, v) = c.stores(0).unwrap();
         assert!(snap(k, v, &ck.saved[0][0].0).unwrap().is_none() && fc() > f0 && ck.saved[0][0].1.is_evaluated());
-        swa_wr(c, tt, hh, dd, dt, ws).unwrap(); c.rollback(ck); assert_eq!(swa_st(c), b);
+        swa_wr(c, tt, ws).unwrap(); c.rollback(ck); assert_eq!(swa_st(c), b);
     };
     let mut c = mk(1, 30, 81);
-    let (pk, pv) = { let (k, v) = c.stores(0).unwrap(); (k.clone(), v.clone()) };
-    let pb = (tb(&pk), tb(&pv)); assert!(!c.stores(0).unwrap().0.donatable(1, 1));
-    fb(&mut c, t, h, d, 888); assert_eq!((tb(&pk), tb(&pv)), pb);
-    fb(&mut swa_ca([1, 8, 16, 128], dt, (30, 30), 91), 9, 8, 128, 999);
+    let p: Vec<_> = st_a(&c).into_iter().map(|a| (a.clone(), tb(a))).collect(); assert!(!don(&c));
+    fb(&mut c, t, 888); assert!(p.iter().all(|(a, b)| tb(a) == *b));
+    fb(&mut swa_ca([1, 8, 16, 128], dt, (30, 30), 91), 9, 999);
 }
