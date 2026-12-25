@@ -280,7 +280,7 @@ fn slice_gguf_file(
         format!("{arch}.expert_feed_forward_length"),
     );
     let mut out_meta = Vec::with_capacity(g.header().metadata.len() + 2);
-    let mtp_key = "nemochonk.mtp.expert_count";
+    let mtp_key = nemochonk::MTP_EXPERT_COUNT;
     let mtp_experts = if nemochonk { nemochonk::nemochonk_mtp_experts(&g, spec.block_count, spec.expert_count)? } else { None };
     for (k, v) in &g.header().metadata {
         if k == &exp_key {
@@ -394,6 +394,11 @@ fn parse_hf_layer_tail(name: &str) -> Option<(String, usize, &str)> {
     Some((prefix.to_string(), b, tail))
 }
 
+fn is_hf_moe_tail(tail: &str) -> bool {
+    matches!(tail, "mlp.gate.weight" | "block_sparse_moe.gate.weight" | "router.proj.weight")
+        || tail.contains("experts.") || tail.contains("switch_mlp.")
+}
+
 fn classify_hf_tensor(
     t: &StreamTensorInfo, spec: &ReapModelSpec, plan: &ReapSelectionPlan, nc_layers: Option<&[usize]>,
 ) -> Result<HfTensorPlan> {
@@ -411,7 +416,7 @@ fn classify_hf_tensor(
         return keep_same();
     };
     let block = if let Some(layers) = nc_layers {
-        let Some(&i) = layers.get(b) else { return keep_same() };
+        let Some(&i) = layers.get(b).filter(|_| nemochonk::hf_layer_name(name).starts_with("layers.")) else { return keep_same() };
         i
     } else { b };
     if tail.starts_with("mlp.shared_expert.")
@@ -482,13 +487,14 @@ fn classify_hf_tensor(
             | "block_sparse_moe.switch_mlp.gate_proj.scales" | "block_sparse_moe.switch_mlp.up_proj.scales" | "block_sparse_moe.switch_mlp.down_proj.scales"
             | "block_sparse_moe.switch_mlp.gate_proj.biases" | "block_sparse_moe.switch_mlp.up_proj.biases" | "block_sparse_moe.switch_mlp.down_proj.biases"
     );
-    let is_2d = (nc_layers.is_some() && tail == "gate.weight") || matches!(
+    let nc_scale = nc_layers.is_some() && tail == "gate.qscale_weight";
+    let is_2d = nc_scale || (nc_layers.is_some() && tail == "gate.weight") || matches!(
         tail,
         "mlp.gate.weight" | "mlp.gate.scales" | "mlp.gate.biases"
             | "block_sparse_moe.gate.weight" | "block_sparse_moe.gate.scales" | "block_sparse_moe.gate.biases"
             | "router.proj.weight"
     );
-    let is_1d = matches!(
+    let is_1d = (nc_scale && shape != [1]) || matches!(
         tail,
         "mlp.gate.bias" | "mlp.gate.e_score_correction_bias" | "mlp.exp_probs_b" | "mlp.exp_probs_b.bias"
             | "exp_probs_b" | "exp_probs_b.bias" | "router.per_expert_scale" | "router_biases"
@@ -498,7 +504,7 @@ fn classify_hf_tensor(
     let mentions_moe = is_3d || is_2d || is_1d
         || tail.contains("experts.") || tail.contains("switch_mlp.") || tail.starts_with("router.")
         || tail.starts_with("mlp.gate.") || tail.starts_with("block_sparse_moe.gate.")
-        || tail.contains("router_bias") || tail.contains("exp_probs_b");
+        || tail.contains("router_bias") || tail.contains("exp_probs_b") || (nc_layers.is_some() && tail.starts_with("gate."));
     if !mentions_moe {
         return keep_same();
     }
@@ -578,9 +584,9 @@ fn slice_hf_dir(
     let moe = if nemochonk { tc.get("moe").unwrap_or(tc) } else { tc };
     let int = |k: &str| moe.get(k).and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
     let declared_layers = tc.get("num_hidden_layers").and_then(Json::as_u64).and_then(|v| usize::try_from(v).ok());
-    let (mixer_count, nc_layers) = if nemochonk { nemochonk::hf_layers(tc, declared_layers)? } else { (0, None) };
-    let block_count = nc_layers.as_ref().map(|_| mixer_count).or(declared_layers).filter(|&n| n > 0)
-        .ok_or_else(|| Error::Format("reap-slice: config.json missing num_hidden_layers".into()))?;
+    if !nemochonk && declared_layers.unwrap_or(0) == 0 {
+        return Err(Error::Format("reap-slice: config.json missing num_hidden_layers".into()));
+    }
     let expert_count = int("num_experts").or_else(|| int("n_routed_experts")).or_else(|| int("num_local_experts"))
         .filter(|&e| e > 0)
         .ok_or_else(|| Error::Unsupported("reap-slice: config.json has no MoE experts".into()))?;
@@ -595,32 +601,24 @@ fn slice_hf_dir(
     );
 
     let (orig_index, shard_names) = discover_shards_for(input, "reap-slice")?;
-    let mut block_is_moe = vec![false; block_count];
-    let mut nc_latent = false;
-    let mut mtp_experts = None;
-    let mut has_mtp = false;
-    for shard_name in &shard_names {
-        let reader = StreamReader::open(input.join(shard_name))?;
-        for t in reader.tensors() {
-            let Some((_, b, tail)) = parse_hf_layer_tail(&t.name) else { continue };
-            let block = match &nc_layers {
-                Some(layers) => layers.get(b).copied(),
-                None => Some(b).filter(|&b| b < block_count),
-            };
-            if let Some(block) = block {
-                block_is_moe[block] |= tail == "mlp.gate.weight" || tail == "block_sparse_moe.gate.weight"
-                    || tail == "router.proj.weight" || tail.contains("experts.") || tail.contains("switch_mlp.")
-                    || (nemochonk && tail == "gate.weight");
-                nc_latent |= nemochonk && tail.starts_with("routed_expert_");
-            } else if nemochonk {
-                has_mtp = true;
-                if matches!(tail, "gate.weight" | "mlp.gate.weight" | "router.proj.weight")
-                    && let [n, _] = t.shape[..]
-                {
-                    mtp_experts = Some(n);
+    let (block_is_moe, nc_layers, nc_latent, mtp_experts) = if nemochonk {
+        let layout = nemochonk::scan_hf_layout(input, &shard_names, &root_cfg, tc, declared_layers, expert_count)?;
+        (layout.block_is_moe, Some(layout.layers), layout.is_latent, layout.mtp_experts)
+    } else {
+        let mut mask = vec![false; declared_layers.unwrap_or(0)];
+        for shard_name in &shard_names {
+            let reader = StreamReader::open(input.join(shard_name))?;
+            for t in reader.tensors() {
+                if let Some((_, b, tail)) = parse_hf_layer_tail(&t.name) && let Some(is_moe) = mask.get_mut(b) {
+                    *is_moe |= is_hf_moe_tail(tail);
                 }
             }
         }
+        (mask, None, false, None)
+    };
+    let block_count = block_is_moe.len();
+    if block_count == 0 {
+        return Err(Error::Format("reap-slice: config.json missing num_hidden_layers".into()));
     }
     let spec = ReapModelSpec {
         block_count,
@@ -707,10 +705,10 @@ fn slice_hf_dir(
         write_atomic_bytes(&output.join(INDEX_FILE), idx_text.as_bytes(), &canonical_inputs)?;
     }
     let mut out_cfg = rewrite_hf_config_counts(&root_cfg, plan.keep_experts, plan.eff_top_k, spec.expert_used_count, nemochonk);
-    if has_mtp && let Json::Object(fields) = &mut out_cfg
-        && !fields.iter().any(|(k, _)| k == "nemochonk.mtp.expert_count")
+    if let Some(count) = mtp_experts && let Json::Object(fields) = &mut out_cfg
+        && !fields.iter().any(|(k, _)| k == nemochonk::MTP_EXPERT_COUNT)
     {
-        fields.push(("nemochonk.mtp.expert_count".into(), Json::from_u64(mtp_experts.unwrap_or(expert_count) as u64)));
+        fields.push((nemochonk::MTP_EXPERT_COUNT.into(), Json::from_u64(count as u64)));
     }
     let mut cfg_text = format_json_pretty(&out_cfg);
     cfg_text.push('\n');

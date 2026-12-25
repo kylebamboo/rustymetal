@@ -501,6 +501,8 @@ fn nemochonk_reap_copies_gguf_mtp_and_stamps_its_own_expert_count() {
         ("blk.0.ffn_latent_down.weight".into(), GgmlType::F32, vec![2, 2], trunk[..16].to_vec()),
         ("blk.1.ffn_up_exps.weight".into(), GgmlType::MXFP4, vec![32, 2, 6], draft.clone()),
         ("blk.1.nextn.eh_proj.weight".into(), GgmlType::F32, vec![2, 2], trunk[..16].to_vec()),
+        ("blk.1.nextn.ffn_gate_inp.weight".into(), GgmlType::F32, vec![2, 6], trunk[..48].to_vec()),
+        ("blk.1.exp_probs_b.bias".into(), GgmlType::F32, vec![6], trunk[..24].to_vec()),
     ];
     write_gguf(&src, &md, &tensors);
     let mut block = ReapBlock::new_zeroed(4);
@@ -530,24 +532,49 @@ fn nemochonk_reap_copies_gguf_mtp_and_stamps_its_own_expert_count() {
         Error::Format("reap-slice: inconsistent NemoChonk MTP expert count in \"blk.1.ffn_up_exps.weight\"".into()),
     );
     assert_eq!(std::fs::read(&dst).unwrap(), before);
+    for i in [4, 5] {
+        let mut mismatched = tensors.clone();
+        let (name, _, shape, bytes) = &mut mismatched[i];
+        *shape.last_mut().unwrap() = 4;
+        bytes.truncate(shape.iter().product::<usize>() * 4);
+        let diagnostic = format!("reap-slice: inconsistent NemoChonk MTP expert count in {name:?}");
+        write_gguf(&bad, &md, &mismatched);
+        assert_eq!(reap_slice_path(&bad, &reap_path, &dst, &slice_opts(2, None)).unwrap_err(), Error::Format(diagnostic));
+        assert_eq!(std::fs::read(&dst).unwrap(), before);
+    }
 }
 
 #[test]
 fn nemochonk_reap_preserves_hf_mtp_after_flat_trunk_layers() {
     let src = TmpPath::dir("reap-edge", "nc-hf");
     let dst = TmpPath::new("reap-edge", "nc-hf-out");
-    std::fs::write(src.join("config.json"), r#"{"model_type":"nemotron_shortcut","hybrid_layer_pattern":"M*E","moe":{"num_experts":4,"num_experts_per_tok":1}}"#).unwrap();
+    std::fs::write(src.join("config.json"), r#"{"model_type":"nemotron_shortcut","num_hidden_layers":2,"hybrid_layer_pattern":"M*E","moe":{"num_experts":4,"num_experts_per_tok":1}}"#).unwrap();
     let router = f32b(&[1.0, 2.0, 3.0, 4.0]);
     let draft_router = f32b(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let draft = f32b(&[21.0, -15.0]);
     let trunk = f32b(&[4.0, 3.0]);
     write_st(&src.join("model.safetensors"), &[
         ("layers.2.gate.weight", "F32", &[4, 1], &router),
+        ("layers.2.gate.qscale_weight", "F32", &[4, 1], &router),
         ("layers.2.routed_expert_down_proj.weight", "F32", &[2, 1], &trunk),
         ("layers.2.experts.3.w1.weight", "F32", &[2, 1], &trunk),
         ("layers.3.gate.weight", "F32", &[6, 1], &draft_router),
         ("layers.3.experts.5.w1.weight", "F32", &[2, 1], &draft),
     ]);
+    let reap_path = write_nemochonk_hf_reap();
+    reap_slice_path(&src, &reap_path, &dst, &slice_opts(2, None)).unwrap();
+    let sh = rustymetal::safetensors::SafeTensors::open(dst.join("model.safetensors"), Device::Cpu).unwrap();
+    assert_eq!(sh.info("layers.2.gate.qscale_weight").unwrap().shape, [2, 1]);
+    assert_eq!(sh.raw_bytes("layers.2.gate.qscale_weight").unwrap(), f32b(&[2.0, 4.0]));
+    assert_eq!(sh.raw_bytes("layers.2.experts.1.w1.weight").unwrap(), trunk);
+    assert_eq!(sh.raw_bytes("layers.3.experts.5.w1.weight").unwrap(), draft);
+    assert_eq!(sh.raw_bytes("layers.3.gate.weight").unwrap(), draft_router);
+    let cfg = json::parse_bytes(&std::fs::read(dst.join("config.json")).unwrap()).unwrap();
+    assert_eq!(cfg.get("moe").unwrap().get("num_experts").unwrap().as_u64(), Some(2));
+    assert_eq!(cfg.get("nemochonk.mtp.expert_count").unwrap().as_u64(), Some(6));
+}
+
+fn write_nemochonk_hf_reap() -> TmpPath {
     let mut block = ReapBlock::new_zeroed(4);
     block.token_passes = 8;
     block.fire = vec![2; 4];
@@ -556,12 +583,87 @@ fn nemochonk_reap_preserves_hf_mtp_after_flat_trunk_layers() {
     reap.criterion_meta.nemotron_h_latent_norm = true;
     let reap_path = TmpPath::new("reap-edge", "reap.json");
     std::fs::write(&reap_path, reap.to_json_bytes().unwrap()).unwrap();
-    reap_slice_path(&src, &reap_path, &dst, &slice_opts(2, None)).unwrap();
+    reap_path
+}
+
+#[test]
+fn nemochonk_reap_refuses_invalid_hf_trunk_gate_companions() {
+    let dir = TmpPath::dir("reap-edge", "nc-hf-gate");
+    let dst = dir.join("out");
+    let reap = write_nemochonk_hf_reap();
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"nemochonk","num_hidden_layers":2,"num_experts":4,"num_experts_per_tok":1}"#).unwrap();
+    for (name, dims) in [
+        ("layers.1.gate.weight_scale_inv", &[4, 1][..]),
+        ("layers.1.gate.bias", &[4][..]),
+        ("layers.1.gate.qscale_weight", &[][..]),
+        ("layers.1.gate.qscale_weight", &[1][..]),
+        ("layers.1.gate.qscale_weight", &[3, 1][..]),
+    ] {
+        write_st(&dir.join("model.safetensors"), &[
+            ("layers.1.gate.weight", "F32", &[4, 1], &[0; 16]),
+            ("layers.1.routed_expert_down_proj.weight", "F32", &[2, 1], &[0; 8]),
+            (name, "F32", dims, &vec![0; 4 * dims.iter().product::<usize>()]),
+        ]);
+        assert_eq!(
+            reap_slice_path(&dir, &reap, &dst, &slice_opts(2, None)).unwrap_err(),
+            Error::Unsupported(format!(
+                "reap-slice: unrecognized expert tensor {name:?} (dims={dims:?}, type=F32); refusing to copy unsliced"
+            )),
+        );
+        assert!(!dst.exists());
+    }
+}
+
+#[test]
+fn nemochonk_reap_preserves_named_hf_mtp_and_checks_counts() {
+    let dir = TmpPath::dir("reap-edge", "nc-hf-named-mtp");
+    let reap = write_nemochonk_hf_reap();
+    let config = |extra: &str| {
+        std::fs::write(dir.join("config.json"), format!(
+            r#"{{"model_type":"nemochonk","num_hidden_layers":2,"hybrid_layer_pattern":"M*E","num_experts":4,"num_experts_per_tok":1{extra}}}"#
+        )).unwrap();
+    };
+    let router = f32b(&[1.0, 2.0, 3.0, 4.0]);
+    let draft_router = f32b(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let draft = f32b(&[21.0, -15.0]);
+    let vision = f32b(&[1.0]);
+    let tensors = [
+        ("model.layers.1.gate.weight", "F32", &[4, 1][..], router.as_slice()),
+        ("model.layers.1.gate.qscale_weight", "F32", &[4][..], router.as_slice()),
+        ("model.layers.1.routed_expert_down_proj.weight", "F32", &[2, 1][..], draft.as_slice()),
+        ("mtp_layers.0.gate.weight", "F32", &[6, 1][..], draft_router.as_slice()),
+        ("model.mtp_layers.0.experts.5.w1.weight", "F32", &[2, 1][..], draft.as_slice()),
+        ("language_model.mtp_layers.0.router_biases", "F32", &[6][..], draft_router.as_slice()),
+        ("vision_encoder.layers.22.gate.bias", "F32", &[1][..], vision.as_slice()),
+    ];
+    config("");
+    let shard = dir.join("model.safetensors");
+    write_st(&shard, &tensors);
+    let dst = dir.join("out");
+    reap_slice_path(&dir, &reap, &dst, &slice_opts(2, None)).unwrap();
     let sh = rustymetal::safetensors::SafeTensors::open(dst.join("model.safetensors"), Device::Cpu).unwrap();
-    assert_eq!(sh.raw_bytes("layers.2.experts.1.w1.weight").unwrap(), trunk);
-    assert_eq!(sh.raw_bytes("layers.3.experts.5.w1.weight").unwrap(), draft);
-    assert_eq!(sh.raw_bytes("layers.3.gate.weight").unwrap(), draft_router);
+    assert_eq!(sh.info("model.layers.1.gate.qscale_weight").unwrap().shape, [2]);
+    assert_eq!(sh.raw_bytes("model.layers.1.gate.qscale_weight").unwrap(), f32b(&[2.0, 4.0]));
+    for (name, _, shape, bytes) in &tensors[3..] {
+        assert_eq!(sh.info(name).unwrap().shape, *shape);
+        assert_eq!(sh.raw_bytes(name).unwrap(), *bytes);
+    }
     let cfg = json::parse_bytes(&std::fs::read(dst.join("config.json")).unwrap()).unwrap();
-    assert_eq!(cfg.get("moe").unwrap().get("num_experts").unwrap().as_u64(), Some(2));
     assert_eq!(cfg.get("nemochonk.mtp.expert_count").unwrap().as_u64(), Some(6));
+
+    let refused = dir.join("refused");
+    let check_error = |name| {
+        assert_eq!(
+            reap_slice_path(&dir, &reap, &refused, &slice_opts(2, None)).unwrap_err(),
+            Error::Format(format!("reap-slice: inconsistent NemoChonk MTP expert count in {name:?}")),
+        );
+        assert!(!refused.exists());
+    };
+    config(r#","nemochonk.mtp.expert_count":5"#);
+    check_error("mtp_layers.0.gate.weight");
+    config("");
+    let mut mismatched = tensors;
+    mismatched[5] = ("language_model.mtp_layers.0.router_biases", "F32", &[4], &router);
+    write_st(&shard, &mismatched);
+    check_error("language_model.mtp_layers.0.router_biases");
 }
