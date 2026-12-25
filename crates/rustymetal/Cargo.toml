@@ -20,8 +20,8 @@ name = "rustymetal"
 path = "src/bin/rustymetal.rs"
 
 [dependencies]
-kernels = { package = "rustymetal-kernels", path = "../kernels", version = "0.4.0" }
-reference = { package = "rustymetal-reference", path = "../reference", version = "0.4.0" }
+kernels = { package = "rustymetal-kernels", path = "../kernels", version = "0.5.1" }
+reference = { package = "rustymetal-reference", path = "../reference", version = "0.5.1" }
 
 [lints]
 workspace = true
