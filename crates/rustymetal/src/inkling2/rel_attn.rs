@@ -608,13 +608,48 @@ mod swa_tests {
         }
     }
 
+    fn check_exact_ring_parity(
+        (ring, window, first_row, tq, hkv, d): (usize, usize, usize, usize, usize, usize),
+        (q_dt, kv_dt): (Dtype, Dtype),
+        (nan_row, inf_row): (usize, usize),
+    ) {
+        let dev = Device::Gpu;
+        let h = 2 * hkv;
+        let offset = first_row + window - 1;
+        let tk = offset + tq;
+        let q = rows(dev, h, tq, d, 1).try_astype(q_dt).unwrap();
+        let k = rows(dev, hkv, tk, d, 2).try_astype(kv_dt).unwrap();
+        let mut v = rows(dev, hkv, tk, d, 3).to_vec().unwrap();
+        v[nan_row * d] = f32::NAN;
+        v[inf_row * d + 1] = f32::INFINITY;
+        let v = Array::from_slice(&v, &[1, hkv, tk, d], dev).unwrap().try_astype(kv_dt).unwrap();
+        let rt = rows(dev, h, tq, EXTENT + 1, 4);
+        let run = |dev, k: &Array, v: &Array, ring| {
+            build_rel_sink_attention(
+                &q.on(dev), &k.on(dev), &v.on(dev), &rt.on(dev),
+                tk, offset as u32, window as u32, EXTENT, false, ring,
+            ).unwrap().to_bits().unwrap()
+        };
+
+        let flat_cpu = run(Device::Cpu, &k, &v, 0);
+        assert!(q_dt.load(flat_cpu[0]).is_nan());
+        assert_eq!(flat_cpu[1], q_dt.store(f32::INFINITY));
+        let wrapped_k = pack(&k, tk, ring);
+        let wrapped_v = pack(&v, tk, ring);
+        let case = format!("ring={ring} window={window} first_row={first_row} tq={tq} hkv={hkv} d={d} Q={q_dt:?} KV={kv_dt:?}");
+        assert_eq!(run(dev, &k, &v, 0), flat_cpu, "flat GPU {case}");
+        assert_eq!(run(dev, &wrapped_k, &wrapped_v, ring as u32), flat_cpu, "wrapped GPU {case}");
+        assert_eq!(
+            run(Device::Cpu, &wrapped_k, &wrapped_v, ring as u32), flat_cpu, "wrapped CPU {case}",
+        );
+    }
+
     #[test]
     fn rel_sink_exact_ring_seams_gpu_cpu_flat_bitwise() {
-        let dev = Device::Gpu;
         // Ring 128 starts at row 60. Successive queries cross in the tail (after 68 keys),
         // at a tile boundary (after 64 keys), and inside both 8- and 16-row batches.
         // Ring 7 and 16 fit in the tail and start two rows before the seam.
-        for (ring, window, first_row, tq, hkv, d) in [
+        for shape @ (_, window, first_row, _, _, _) in [
             (128, 73, 60, 16, 1, 19),  // scores_k32 and PV gc_cur == 1
             (128, 73, 60, 56, 5, 33),  // scores and PV gc_cur == 2 (280 query groups)
             (128, 73, 60, 56, 5, 129), // scores and wide PV gc_cur == 2
@@ -625,34 +660,28 @@ mod swa_tests {
             (16, 16, 14, 1, 256, 33),
             (16, 16, 14, 1, 256, 129),
         ] {
-            let h = 2 * hkv;
             let offset = first_row + window - 1;
-            let tk = offset + tq;
-            let q = rows(dev, h, tq, d, 1);
-            let k = rows(dev, hkv, tk, d, 2);
-            let mut v = rows(dev, hkv, tk, d, 3).to_vec().unwrap();
-            v[offset * d] = f32::NAN;
-            v[offset * d + 1] = f32::INFINITY;
-            let v = Array::from_slice(&v, &[1, hkv, tk, d], dev).unwrap();
-            let rt = rows(dev, h, tq, EXTENT + 1, 4);
-            let run = |dev, k: &Array, v: &Array, ring| {
-                build_rel_sink_attention(
-                    &q.on(dev), &k.on(dev), &v.on(dev), &rt.on(dev),
-                    tk, offset as u32, window as u32, EXTENT, false, ring,
-                ).unwrap().to_bits().unwrap()
-            };
+            check_exact_ring_parity(shape, (Dtype::F32, Dtype::F32), (offset, offset));
+        }
+    }
 
-            let flat_cpu = run(Device::Cpu, &k, &v, 0);
-            assert!(f32::from_bits(flat_cpu[0]).is_nan());
-            assert_eq!(flat_cpu[1], f32::INFINITY.to_bits());
-            let wrapped_k = pack(&k, tk, ring);
-            let wrapped_v = pack(&v, tk, ring);
-            let case = format!("ring={ring} tq={tq} hkv={hkv} d={d}");
-            assert_eq!(run(dev, &k, &v, 0), flat_cpu, "flat GPU {case}");
-            assert_eq!(run(dev, &wrapped_k, &wrapped_v, ring as u32), flat_cpu, "wrapped GPU {case}");
-            assert_eq!(
-                run(Device::Cpu, &wrapped_k, &wrapped_v, ring as u32), flat_cpu, "wrapped CPU {case}",
-            );
+    #[test]
+    fn rel_sink_exact_pv_contiguous_segments_gpu_cpu_flat_bitwise() {
+        for (hkv, d) in [
+            (1, 128),  // PV gc_cur == 1
+            (52, 33),  // 260 query groups, PV gc_cur == 2
+            (52, 129), // 260 query groups, wide PV gc_cur == 2
+        ] {
+            for dtypes in [
+                (Dtype::F32, Dtype::F32),
+                (Dtype::BF16, Dtype::BF16),
+                (Dtype::F32, Dtype::BF16),
+            ] {
+                // At least 32 rows and a tail on each side of the seam for all five queries.
+                check_exact_ring_parity((RING, 100, 83, 5, hkv, d), dtypes, (RING - 1, RING));
+                // The logical window starts after wrap and its physical rows are contiguous.
+                check_exact_ring_parity((RING, 73, 130, 5, hkv, d), dtypes, (138, 139));
+            }
         }
     }
 
