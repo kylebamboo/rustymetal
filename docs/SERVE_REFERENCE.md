@@ -125,8 +125,9 @@ or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation a
   oldest are forgotten first, never one with a held projector entry; a request that already prepared an image keeps its handle): an image seen again after being
   forgotten gets new media ids, so only its KV prefix reuse is lost. A chat request can carry up to 16
   images. Their combined token count, planned from the image headers, must fit the context size before
-  pixel decoding starts. When the rendered prompt expands those placeholders into media tokens, the
-  placeholder count must match the image count. Each reusable prefix boundary grows by the extra tokens
+  pixel decoding starts. The [image decoder limits](VISION.md#image-admission-and-decode-errors) apply
+  when the server decodes the pixels. When the rendered prompt expands those placeholders into media
+  tokens, the placeholder count must match the image count. Each reusable prefix boundary grows by the extra tokens
   from images whose placeholders occur strictly before it.
 - Without `--mmproj`, an image part gets HTTP 400 "image input is not supported - hint: if this is unexpected, you
   may need to provide the mmproj" (the reference's text).
