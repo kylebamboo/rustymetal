@@ -294,7 +294,7 @@ prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes
 
 | Flag (`generate`) | API (`KvCacheConfig`) | Effect |
 |---|---|---|
-| (default) | `KvCacheConfig::default()` | full cache: every position visible; buffers double from 256 rows up to 4096, then grow by 4096 |
+| (default) | `KvCacheConfig::default()` | full-history KV for global attention; buffers double from 256 rows up to 4096, then grow by 4096. Gemma 4, Muse Glimmer, and Inkling 2 use [bounded local KV](fp-contract/kvcache.md#model-defined-swa-rings) in their SWA slots. |
 | `--kv-window N` | `window: Some(N)` | sliding window: position p sees keys with `p - j < N`; keys keep their original RoPE positions; memory bounded by `S + N + chunk` rows per layer, evicted rows reused as a ring |
 | `--kv-sinks S` | `sinks: S` | the first S positions stay visible as attention sinks. Positive S requires `--kv-window`. |
 | `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only; `none` (the default) is unquantised (dtype names such as `bf16` are refused here: a 16-bit store is `--kv-dtype`) |
@@ -449,6 +449,9 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
 - **An unsupported RoPE scaling or architecture** is refused at load with a clear error, never run
   approximately. Model directories (`config.json`) support the `rope_type`s `default`, `linear`,
   `dynamic`, `llama3` (Llama 3.1-3.3) and `yarn` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)); GGUF files load `rope.scaling.type` `yarn` only for `llama`, `deepseek2`, `glm5next`, `gpt-oss` and `qwen3` (combined `scale_linear` / `rope_freqs.weight` refused); Phi-3/4 LongRoPE checkpoints (`rope_factors_{long,short}.weight`) are refused fail-closed. Positions stop at 1.6 million (the range of the RoPE tables).
+- **Gemma 4, Muse Glimmer, and Inkling 2:** local attention layers use
+  [model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings) by default.
+  Global attention layers keep full K/V. A configured prefill chunk can increase ring capacity.
 - **Mistral / Mixtral v0.1 and Phi-3 sliding window:** a Mistral, Mixtral or Phi-3 `config.json`
   whose `sliding_window` is non-null and smaller than `max_position_embeddings` (Mistral-7B v0.1:
   4096; Phi-3-mini-4k: 2047), or a `llama` (also `mistral3` / `ministral3`) or `phi3` GGUF file
@@ -458,8 +461,8 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
   one-shot, chunked and cached decode, exact, flash and fast modes
   ([FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md) §1.1). The GGUF reference ignores
   this key (it runs `llama` and `phi3` with full attention), so its output differs past the window.
-  The default cache still keeps every row (memory grows with the context, as on Gemma 4's window
-  layers); `--kv-window N` with `N <= sliding_window` and no `--kv-sinks` bounds it. Refused, because
+  The default cache keeps every row. `--kv-window N` with `N <= sliding_window` and no
+  `--kv-sinks` bounds it. Refused, because
   they would show keys the window hides: a wider `--kv-window`, `--kv-sinks`, `--kv-quant` without a
   `--kv-window`, and `serve --context-shift`. Qwen GGUF files (`qwen2`, `qwen3`, `qwen2moe`,
   `qwen3moe`, `qwen35`, `qwen35moe`) ignore `attention.sliding_window` and run full attention: HF

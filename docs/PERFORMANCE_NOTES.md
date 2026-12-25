@@ -231,6 +231,11 @@ when `!gated && splits == 1`. `flash_decode_splits` uses a 16-key floor when `D 
 (64 otherwise). Dispatch and ULP pins are `tests/gemma4_fast/s2_decode.rs` and `tests/gemma4_fast/fast_norms.rs`.
 Numerics of the fused norms are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md).
 
+Dense multi-query verification packs up to four rows per threadgroup (two at `D = 512`)
+and rounds the target occupancy per tile down when choosing the split count. Single-query-per-group
+decode rounds the occupancy up. An ungated single split writes directly to the output.
+[Dispatch and split counts](fp-contract/attention.md#fast-flash-decode-split-count)
+
 `FastNormAddNorm` / `FastAddRmsNorm` still need a 1024-thread group pipeline, GPU, `D <= 4096` and at most `FAST_NORM_PAIR_MAX_ROWS` (16) rows.
 The three Gemma 4 ops (`FastMoeCombineRmsNorm`, `FastGemma4PostAttnNorms`, `FastGemma4PostFfnNorms`, including fused MoE combine when `top_k <= 16`) use `FAST_GEMMA4_NORM_MAX_ROWS` (4096) and cover decode and `pp512`.
 They run in single-slot and batched decode. No new tok/s is recorded for the 4096-row cap. Dispatch lock, 0-ULP versus the two-dispatch Fast pair, and the ULP caps (`BF16`/`F16` 3 or 6 with folded `down_scale`; `F32` 16 or 32 with `has_ds`) are pinned by

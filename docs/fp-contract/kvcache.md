@@ -125,19 +125,42 @@ position table `[T_kv + 1, 1]`. At `D_k = 576`, each padded KV row takes `2.25 K
 The estimate covers neither retained chunk results nor the full-call allocation peak.
 [Two-Bank Sparse MLA](../../crates/rustymetal/src/mla/two_bank.rs) · Evidence: `tests/glm54_loop`.
 
+### MTP hidden-state capture
+
+When MTP capture is enabled, cached forward retains hidden rows for all input tokens, including
+when the caller requests only the last logits. Chunked forward evaluates and concatenates the
+captures in token order, and restores the prior capture if the call fails. The shared batched
+decoder stores each enabled slot's final-normalized hidden span before output-row selection.
+A model-specific capture already produced by the hidden pass takes precedence over the generic
+final-normalized capture.
+
 ### Model-defined SWA rings
 
-Gemma 4, Muse Glimmer, and Inkling 2 use a separate sink-free ring for each model-defined
-SWA cache slot. With a positive window width `W`, the physical row count is
-`R = align_up(W + max(prefill_chunk.unwrap_or(0), 1024), 64)`. Logical position `j` maps
-to physical row `j % R`. A normal append can process at most `R - W + 1` query rows.
+Model cache constructors use an independent sink-free ring for each SWA KV slot in Gemma 4,
+Muse Glimmer, and Inkling 2 (including the looped model's logical slots). Global KV slots retain
+full history. Gemma 4 shared layers read the donor's slot. For window width `W > 0`, ring capacity
+is `R = align_up(W + max(prefill_chunk.unwrap_or(0), 1024), 64)`. Position `j` maps to `j % R`.
+The causal mask still admits only `j <= p` and `p - j < W`, with the original model positions.
 
-The cache keeps the highest pre-rewind cursor whose writes can still have evicted rows.
-For a positive rewind to an earlier length `L` without a ring snapshot, the next query's
-window must begin at or after the oldest retained row. Restore refuses the rewind if
-`(L + 1).saturating_sub(W) < ring_end.saturating_sub(R)`, where `ring_end` is the maximum
-of the current length and the saved high-water mark.
-[Version 1 state files](../SERVE_PERSISTENCE.md#file-format-and-fingerprint)
+A normal append accepts at most `R - W + 1` rows. Model forward takes the minimum of that bound
+across SWA slots and any configured prefill chunk. Gemma 4 can keep an oversized image span
+whole by computing attention with temporary K/V and committing only the surviving ring suffix.
+Exact dense attention gathers in logical order starting on a 256-row boundary. The gather fills
+evicted positions within that aligned interval with masked `+0.0` K/V rows. The 0-ULP comparison
+against a full-history Exact scan assumes finite evicted K/V and non-overflowing masked-score
+arithmetic. The full-history reference computes `Q·K` before adding the mask and accumulates
+`P·V` over every softmax entry, so a masked NaN, infinity, or overflowing score can change that
+result even when the position is outside the window. Wrapped T2 Flash uses the cache layout directly.
+Eligible T1 flash and Inkling 2 rel-sink kernels read wrapped physical rows with logical mask positions.
+
+The cache tracks the highest written endpoint across speculative rollback. For a positive rewind
+to an earlier length `L` without a ring snapshot, the next query's window must begin at or after
+the oldest retained row. Rewind is refused if
+`(L + 1).saturating_sub(W) < ring_end.saturating_sub(R)`, where `ring_end` is the maximum of the
+current length and the saved high-water mark. Atomic chunked forward preserves overwritten retained
+rows for rollback, including the spare history in these model rings. See
+[v1 persistence](../SERVE_PERSISTENCE.md#file-format-and-fingerprint) for the saved geometry and
+the legacy flat-cache reader.
 
 ### Window-mode visible keys
 
@@ -250,26 +273,35 @@ windows, Qwen4 QSA, dynamic NTK, position-dependent temperature, and quantised (
 truncated to its kept head slice without calling `rerotate_keys` (kept head keys stay bit-identical; `n_keep == 0`
 clears the layer); when `len == n_discard` the reserve is reset to `0` (`kvcache/shift.rs`).
 
-**Chunked prefill (any mode).** A prompt fed as several forward calls ("chunks") gives, row for row, the
-logits of one call over the whole prompt, because every op except attention is row-independent and attention
-rows depend only on the cache contents and the query position:
-- window and quantised-window modes: exact (each query row has its own visible set; no trailing keys);
-- full and quantised-full modes: exact up to the zero-sign corner above (a one-shot row takes trailing masked
-  steps that a chunk's last rows do not).
-- a chunked call is atomic: if any chunk fails, the cache returns to its state before the call (its length and
-  every row still visible from it; in window mode each chunk first copies the visible ring rows it will
-  overwrite: at most `W - 1` per layer per call). A one-chunk call is not: the caller evals its rows.
+**Chunked prefill.** A model-defined SWA ring can split a forward call at its intrinsic chunk cap
+even when no prefill chunk is configured. For the `Exact` schedules described above, with the
+stated finite-history conditions, the row-by-row comparison with one call over the prompt is:
+- Window and quantised-window schedules give bit-identical results. Each query uses its own visible set.
+- Full and quantised-full schedules agree up to the signed-zero corner above. A row from the full
+  prompt can take trailing masked steps that the last row of a chunk skips.
+
+In `Fast`, changing the query count and occupancy can change the reduction schedule among
+multi-query split-K, single-query-per-group split-K, and prefill. The Gemma 4 and Inkling 2
+wrap fixtures bound the maximum absolute difference from the unwrapped fixture to 3% of its peak
+absolute value. The Muse Glimmer fixture uses 5%. These comparisons require finite values.
+The bidirectional-window fixture checks 0-ULP repeatability for the same T1 dispatch.
+[Fast attention tests](attention.md#fast-flash-prefill-at-d--72)
+
+If a multi-chunk call fails, the cache restores its prior length and every row still visible
+from it. In window mode each chunk first copies the visible ring rows it will overwrite,
+at most `W - 1` per layer per call. For a one-chunk call the caller evaluates the returned rows.
 
 **Turn-boundary host-blob rewind ring (`kvcache::rewind`, `serve::radix::ring`).**
 [`kvcache::rewind`] captures turn-boundary and pinned-prefix checkpoints for caches with recurrent
-state or model-defined SWA rings. Restoration requires `config.window.is_none()`. Checkpoints use
-pageable host `Box<[u8]>` buffers (`0 B` wired Metal RAM for inactive entries). Serve's automatic
-turn checkpoints require recurrent state.
+state or model-defined SWA rings. Capture and restoration require `config.window.is_none()`.
+Checkpoints use pageable host `Box<[u8]>` buffers (`0 B` wired Metal RAM for inactive entries).
+Serve's [automatic turn checkpoints](../SERVE_REFERENCE.md#kv-persistence--context-management)
+require recurrent state.
 - **Captured fields:** per-layer `LinearState` (`conv`, `s`), `qwen4_ple_conv`, `qwen4_prev_tokens`,
   `inkling2_conv`, `mm_pos`, and optional `mtp_last_hc` (`<= 32 KiB`). Nonempty SWA slots also copy
   retained K/V rows into host blobs, starting at `max(len.saturating_sub(W), ring_end.saturating_sub(R))`.
   Restore checks both planes' dtype, shape, and matching row counts before rebuilding the ring.
-  Checkpoints hold no live KV array handles. In-slot rewind reuses intact full-history rows and
+  Checkpoints hold no live KV or MTP KV array handles. In-slot rewind reuses intact full-history rows and
   truncates `MtpState` in place to `token_len.saturating_sub(1)`.
 - **Checkpoint selection.** `TurnRewindRing::best_rewind_match` considers the pinned anchor and recent
   turns. It checks `0 < token_len <= min(max_reuse, cache_len, prompt_tokens.len())` and

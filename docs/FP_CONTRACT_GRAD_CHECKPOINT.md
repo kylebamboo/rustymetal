@@ -393,11 +393,10 @@ count. `4x1` here is four `accumulate` calls of one sequence (or one micro-batch
 
 ## 7. Query-Row Chunked `Prim::RelSinkAttention` VJP
 
-`grad::rule` for `Prim::RelSinkAttention { tk, offset, window, extent }` delegates to
-`inkling2::rel_sink_attention_vjp` (`crates/rustymetal/src/inkling2/rel_attn_vjp.rs`) with
-`VJP_Q_TILE = 128` (matching `unfused_rel_sink_attention`). The forward primitive (`rel_sink_attention.metal`
-↔ `reference::inkling2::rel_sink_attention_row`, callers `inkling2/forward.rs`, `gpt_oss.rs`) is
-unchanged. The VJP is 100% pure-lazy (`crate::eval()` and `alloc::clear_cache()` are never called
+`grad::rule` for `Prim::RelSinkAttention { tk, offset, window, extent }` delegates to the
+wrap-enabled `inkling2::rel_sink_attention_vjp_impl` (`crates/rustymetal/src/inkling2/rel_attn_vjp.rs`)
+with `VJP_Q_TILE = 128` (matching `unfused_rel_sink_attention`). The VJP is lazy
+(`crate::eval()` and `alloc::clear_cache()` are never called
 inside `grad::rule()`) and gated on `active` (`inputs[0..4]`: inactive inputs return `None`, skipping
 `d_rel_table` when `!need_rt` and `dK`/`dV` when `!need_k && !need_v`; all-inactive returns
 `[None; 4]`).
@@ -442,25 +441,33 @@ inside `grad::rule()`) and gated on `active` (`inputs[0..4]`: inactive inputs re
   zero FP arithmetic). Under `eval/order.rs::depth_first`, every consumer of `probs_t`/`dS_t`
   completes and frees its tile scratch before tile `t - 1` executes.
 
+**Wrapped defining graph.** For a validated wrapped primitive (`tk > cap`) with positive
+`cap` and `window`, the first query's window must start at or after `first = tk - cap`. The
+internal path rotates the retained suffix into logical order from physical row `first % cap`.
+It prepends `pad = (tk - cap) % 256` masked zero rows and subtracts `first - pad` from the query
+offset to preserve relative distances and 256-lane alignment. The tiled VJP sees `cap + pad`
+rows. On return it removes the padding from each active `dK`/`dV` and rotates back to physical
+order, so logical key position `j` maps to gradient row `j % cap`.
+
 **Exactness, scratch bound, and fail-closed guards.**
-- **0-ULP (`to_bits()`):** all four cotangents (`dQ`, `dK`, `dV`, `d_rel_table`) in `F32` and `BF16`
-  satisfy `rel_sink_attention_vjp(Gpu) == rel_sink_attention_vjp(Cpu) == vjp(unfused_rel_sink_attention)`,
-  with `-0.0` normalized to `+0.0` on `dQ`/`d_rel_table`. There is no fallback to the unchunked graph.
+- **0-ULP (`to_bits()`):** in the flat-store comparator (`cap >= tk`), all four cotangents
+  (`dQ`, `dK`, `dV`, `d_rel_table`) in `F32` and `BF16` match across the chunked GPU,
+  chunked CPU, and unfused GPU paths. The VJP normalizes `-0.0` to `+0.0` on `dQ`/`d_rel_table`.
 - **Scratch bound:** at most one tile's `[b, h, 128, sub_tk]` score/softmax/`dS` and gather index
   scratch is live at a time, plus `O(b * hkv * cap * d)` `dK`/`dV` accumulators and the final outputs.
+  For the wrapped tiled pass the accumulator row count includes the padding.
 - **Fail-closed guards (`Result::Err`, zero fallback):**
   - 16-bit KV store (`inputs[1].dtype() != inputs[0].dtype()`): unchanged `Error::Unsupported`.
-  - Shape, dtype, device, or `extent == 0` mismatch gives `Error::InvalidArgument`. The public
-    flat-store `rel_sink_attention_vjp` also rejects `cap < tk` before checking active inputs or
-    empty queries and batches. Autodiff for a validated ring primitive can linearize wrapped K/V
-    when the ring retains the entire visible window.
+  - Shape, dtype or device mismatch and `extent == 0` give `Error::InvalidArgument`.
+    The public flat-store `rel_sink_attention_vjp` also rejects `cap < tk` before the
+    inactive-input and empty-query or empty-batch shortcuts.
   - Chunk shape `b * h * sq * (ext + 1)` or `b * h * sq * (sub_tk + 1) > 2^32 - 1` (or `kernels::row_len(sub_tk + 1)`): `Error::Unsupported`.
   - Lazy-mask chunk-local position/window/extent range `>= 2^24`: `Error::Unsupported`.
   - `Prim::GatherLast` VJP (other callers, `grad.rs`): `active`-gated on `inputs[0]`, empty-safe, and
     refuses `[g.size(), n]` scratch exceeding `GATHER_LAST_VJP_MAX_BYTES` (`512 MiB`) or `2^32 - 1`
     elements with `Error::Unsupported`.
 
-The multi-tile regression in
+The flat-store multi-tile regression in
 [`vjp_parity.rs`](../crates/rustymetal/tests/inkling2_long_ctx/vjp_parity.rs) checks all four
 cotangents for finite values and bit equality across the chunked GPU, chunked CPU, and unfused GPU
 paths for `F32` and `BF16` activations. The `tq = 300` cases use tiles of `128 + 128 + 44` rows.

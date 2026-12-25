@@ -84,7 +84,8 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
    reshape the output back to $a \in \mathrm{dt}^{[B, T, H \cdot d_h]}$.
    - During training (`cache == None`), `AttnImpl::Exact` is always used so forward and
      `unfused_attention` VJP differentiate identically through `window: w_i`.
-   - With a `KvCache`, user-configured `--kv-window` or `--kv-quant` overrides on a model with
+   - With a `KvCache`, local layers use [model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings)
+     and global layers retain full K/V. User-configured `--kv-window` or `--kv-quant` overrides on a model with
      per-layer SWA ($W > 0$) are refused fail-closed (`Error::Unsupported`) so intrinsic SWA and
      global layers cannot have their visibility silently altered.
 5. **Pre-`o_proj` sigmoid attention gate** (from pre-attention normed input $h$):
@@ -169,12 +170,8 @@ What differs is data:
 - **Weights.** Every linear, `token_embd.weight` and the output head are `Q4_K` (the 1.0 file keeps
   `Q8_0` for these); the norms are F32. The gathered `Q4_K` embedding rows and the `Q4_K`
   $202048 \times 6656$ head go through the existing quantised paths.
-- **Context.** `context_length = 1048576`. Nothing is sized from it: a cache grows with the tokens
-  stored (`53 248` B per token, all 52 layers keep K and V in the bf16 store, so about 3.5 GB at
-  32k and 55.8 GB at 1M). `serve -c 1048576` is refused at startup under exact attention (peak 90.8 GB
-  against the 75 GB working set) and accepted with `--attn flash`. SWA layers are a mask over the full
-  cache, not a ring: a ring per SWA layer would cut the per-token cost to the 13 global layers
-  (13 312 B, 13.9 GB at 1M).
+- **Context.** `context_length = 1048576`. KV storage grows with tokens on global layers and
+  caps local layers at the [SWA ring capacity](fp-contract/kvcache.md#model-defined-swa-rings).
 - **Chat template.** The embedded template renders `Reasoning strength: N.` from
   `reasoning_effort` in `low | medium | high | xhigh` (8, 32, 256, 512; default `xhigh`) and raises
   on anything else, so there is no off level; `to=commentary` messages end with `<|eom|>`. How a

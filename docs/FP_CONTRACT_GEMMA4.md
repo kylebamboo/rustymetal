@@ -158,26 +158,20 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
      `RX_ATTN_MAX_D = 512`), reading 16-bit `BF16` / `F16` KV cache buffers in place without `F32`
      widening copies (0-ULP bit-identical to `reference::attention::attention_row`, and natively
      differentiable through `grad::unfused_attention`).
-   - On cached SWA layers ($w_i = W > 0$) over flat KV storage (`ring = 0`), `KvCache::attend_window`
-     normatively slices the KV view starting at $w_0 = \max(0, \text{offset} + 1 - W) \mathbin{\&} \neg 255$
-     (`Exact`, preserving $(j - w_0) \equiv j \pmod{256}$ 256-lane `rx_tg_sum` tree congruence) or
-     $\mathbin{\&} \neg 127$ (`Flash`, preserving 128-key segment alignment) with relative query
-     offset $\text{offset} - w_0$ — 0-ULP bit-identical to scanning $[0, \text{need})$ (for finite
-     non-overflowing evicted K/V on `Exact`; unconditionally on `Flash`) while bounding SWA decode
-     reads to $< W + 256$ keys at any context length.
-   - If `AttnImpl::Flash` is opted in, every layer runs flash (`Prim::FlashAttention`), the global
-     layers' $d_i = 512$ included (flash covers $D \le 512$: [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md),
-     "Head dims above 256"). This is the T2 path (`--exact` / `--t2`, and every library / training
-     entry point); earlier builds ran $d_i > 256$ layers as `AttnImpl::Exact` here.
-   - Under `ExecMode::Fast` (the `generate` / `serve` default) with an unquantised, unwindowed cache,
-     `KvCache::attend_window_mode` sends every layer with $d_i \in \{256, 512\}$ to the T1 kernels
-     instead, whatever `--attn` says: `flash_attn_t1` for prefill calls of at least
-     `T1_FLASH_MIN_TQ` rows and the split-K FlashDecoding kernel for decode of up to 4 rows at any key count
-     (before December 2026 only from 256 visible keys: at 64 keys the T2 flash decode took 46 us per call
-     against 17 us). These are T1 (not 0-ULP against the CPU). A call those kernels do not take (5 to 15 rows:
-     above the decode cap of 4 and below `T1_FLASH_MIN_TQ` of 16) dispatches `model.attn_impl`
-     (`KvCache::attend_over_stores` → `AttnImpl::attend`: Exact `try_attention`, or opt-in T2 flash), not
-     unconditionally T2 flash.
+   - Cached SWA donor slots use [model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings).
+     Exact gathers logical K/V from the 256-aligned start, filling evicted rows in that interval
+     with masked `+0.0` K/V to preserve reduction-tree lane placement. The 0-ULP comparison with
+     a full-history Exact scan assumes finite evicted K/V and non-overflowing masked-score
+     arithmetic. The full-history reference computes `Q·K` before the mask and accumulates
+     `P·V` across all softmax entries. A masked NaN, infinity, or overflowing score can therefore
+     change the full-history result. T2 Flash slices at the 128-aligned start before wrap and uses
+     the ring layout with absolute positions after wrap. Global slots retain full K/V.
+   - A whole-image prefill chunk can exceed the ring's text-chunk cap. SWA donor attention and
+     its shared layers use temporary K/V covering the image before the cache commits the suffix.
+   - On eligible unquantised Fast GPU calls, head dimensions 256 and 512 can use split-K
+     FlashDecoding through 15 query rows and T1 prefill from 16 rows. At 16 rows, dispatch can
+     still choose split-K for low prefill occupancy. These schedules are outside the T2 Exact
+     parity guarantee. [Fast flash dispatch](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact)
 6. **Output projection, post-attention norm, and residual**:
    $$u = R_{\mathrm{dt}}\!\left(x^{(i)} + \mathrm{rms\_norm}\bigl(\mathcal{L}_{O, i}(a),\, w_{\mathrm{post\_attn\_norm}, i},\, \varepsilon\bigr)\right)$$
 

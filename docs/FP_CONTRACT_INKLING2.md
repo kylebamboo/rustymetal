@@ -110,11 +110,22 @@ activation dtype (`f32` for quantised-embedding GGUF files or `--f32-residual`; 
        `reference::kvcache::slotted` and 0-ULP bit-identical to prepending `[0.0_f32]` to `[0..T_kv)` for
        finite non-overflowing evicted K/V), round each visible probability `p_l = R_dt(exp(s_l - m) / sum)`
        to `dt`, and accumulate `dot_chain(l = 0..n_vis-1, p_l, V[b_s, h_kv, w_0 + l, dd])` stored once in
-       `dt` (`0.0` when `n_vis == 0`). Reverse-mode autodiff (`grad.rs`) differentiates through the
-       256-aligned SWA-windowed defining graph `unfused_rel_sink_attention` one 128-row query tile
-       at a time via `rel_sink_attention_vjp` ([FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md) §7);
-       all four cotangents (`dQ`, `dK`, `dV`, `d_rel_table`) are 0-ULP bit-identical (`to_bits()`)
-       to `vjp(unfused_rel_sink_attention)` on GPU and CPU.
+       `dt` (`0.0` when `n_vis == 0`).
+     - Reverse-mode autodiff uses the internal `rel_sink_attention_vjp_impl` to differentiate the
+       256-aligned defining graph in 128-row query tiles
+       ([FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md) §7). The multi-tile
+       comparator uses flat stores (`cap >= tk`) and checks all four cotangents (`dQ`, `dK`,
+       `dV`, `d_rel_table`) for bit equality across the chunked GPU, chunked CPU, and unfused GPU
+       paths. The public flat-store helper `rel_sink_attention_vjp` rejects `cap < tk`.
+     - For a validated wrapped primitive with a retained visible window, autodiff rotates the
+       retained K/V suffix into logical order and prepends `(tk - cap) % 256` masked zero rows to
+       preserve reduction-lane placement. It adjusts the query offset to the padded view, applies
+       the tiled VJP, drops the padding from the active `dK`/`dV`, and rotates them back so each
+       retained logical position `p_k` maps to gradient row `p_k % cap`.
+   - A cached local logical slot stores K/V in a [model-defined SWA ring](fp-contract/kvcache.md#model-defined-swa-rings).
+     Exact and Fast rel-sink kernels use logical positions for the mask, relative bucket, and
+     softmax order. At wrap, key and value loads map position `p_k` to `p_k % R`.
+     Global slots retain full K/V.
    - Output gate and post-attention shortconv:
      - `gated = attn_ctx * R_dt(sigmoid_f32(f32(linear(attn_gate, inp_q))))`.
      - `attn_out = convolve(linear(attn_output, gated), attn_post_conv, None)`.
