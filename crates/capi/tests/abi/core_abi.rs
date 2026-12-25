@@ -10,8 +10,57 @@
 use crate::common::{compile_c, find_or_build_cdylib, gt_f32, write_gguf};
 use crate::tmp_path::TmpPath;
 use rustymetal::gguf::{ArrayValue, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+pub(super) fn write_nomic_bert(path: &Path, mut rand_vec: impl FnMut(usize, f32) -> Vec<f32>) {
+    let (d, h, inter) = (32, 4, 64);
+    let wp_tokens = vec![
+        "[PAD]".into(),
+        "[UNK]".into(),
+        "[CLS]".into(),
+        "[SEP]".into(),
+        "\u{2581}rust".into(),
+        "ymetal".into(),
+        "\u{2581}fast".into(),
+        "\u{2581}!".into(),
+    ];
+    let wp_types = vec![3, 3, 3, 3, 1, 1, 1, 1];
+    let nomic_md = vec![
+        ("general.architecture".into(), Value::String("nomic-bert".into())),
+        ("nomic-bert.embedding_length".into(), Value::U32(d as u32)),
+        ("nomic-bert.block_count".into(), Value::U32(1)),
+        ("nomic-bert.attention.head_count".into(), Value::U32(h as u32)),
+        ("nomic-bert.attention.layer_norm_epsilon".into(), Value::F32(1e-12)),
+        ("nomic-bert.feed_forward_length".into(), Value::U32(inter as u32)),
+        ("nomic-bert.context_length".into(), Value::U32(64)),
+        ("nomic-bert.rope.freq_base".into(), Value::F32(1000.0)),
+        ("nomic-bert.pooling_type".into(), Value::U32(1)),
+        ("tokenizer.ggml.model".into(), Value::String("bert".into())),
+        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(wp_tokens))),
+        ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(wp_types))),
+        ("tokenizer.ggml.bos_token_id".into(), Value::U32(2)),
+        ("tokenizer.ggml.seperator_token_id".into(), Value::U32(3)),
+        ("tokenizer.ggml.unknown_token_id".into(), Value::U32(1)),
+        ("tokenizer.ggml.token_type_count".into(), Value::U32(2)),
+    ];
+    let nomic_ts = vec![
+        gt_f32("token_embd.weight", &rand_vec(8 * d, 0.1), &[8, d]),
+        gt_f32("token_types.weight", &rand_vec(2 * d, 0.05), &[2, d]),
+        gt_f32("token_embd_norm.weight", &vec![1.0; d], &[d]),
+        gt_f32("token_embd_norm.bias", &vec![0.0; d], &[d]),
+        gt_f32("blk.0.attn_qkv.weight", &rand_vec(3 * d * d, 0.1), &[3 * d, d]),
+        gt_f32("blk.0.attn_output.weight", &rand_vec(d * d, 0.1), &[d, d]),
+        gt_f32("blk.0.attn_output_norm.weight", &vec![1.0; d], &[d]),
+        gt_f32("blk.0.attn_output_norm.bias", &vec![0.0; d], &[d]),
+        gt_f32("blk.0.ffn_up.weight", &rand_vec(inter * d, 0.1), &[inter, d]),
+        gt_f32("blk.0.ffn_gate.weight", &rand_vec(inter * d, 0.1), &[inter, d]),
+        gt_f32("blk.0.ffn_down.weight", &rand_vec(d * inter, 0.1), &[d, inter]),
+        gt_f32("blk.0.layer_output_norm.weight", &vec![1.0; d], &[d]),
+        gt_f32("blk.0.layer_output_norm.bias", &vec![0.0; d], &[d]),
+    ];
+    write_gguf(path, &nomic_md, &nomic_ts);
+}
 
 #[test]
 fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
@@ -61,51 +110,7 @@ fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
     write_gguf(&phi_gguf, &phi_md, &phi_ts);
 
     let nomic_gguf = work.join("nomic_bert.gguf");
-    let wp_tokens = vec![
-        "[PAD]".into(),
-        "[UNK]".into(),
-        "[CLS]".into(),
-        "[SEP]".into(),
-        "\u{2581}rust".into(),
-        "ymetal".into(),
-        "\u{2581}fast".into(),
-        "\u{2581}!".into(),
-    ];
-    let wp_types = vec![3, 3, 3, 3, 1, 1, 1, 1];
-    let nomic_md = vec![
-        ("general.architecture".into(), Value::String("nomic-bert".into())),
-        ("nomic-bert.embedding_length".into(), Value::U32(d as u32)),
-        ("nomic-bert.block_count".into(), Value::U32(1)),
-        ("nomic-bert.attention.head_count".into(), Value::U32(h as u32)),
-        ("nomic-bert.attention.layer_norm_epsilon".into(), Value::F32(1e-12)),
-        ("nomic-bert.feed_forward_length".into(), Value::U32(inter as u32)),
-        ("nomic-bert.context_length".into(), Value::U32(64)),
-        ("nomic-bert.rope.freq_base".into(), Value::F32(1000.0)),
-        ("nomic-bert.pooling_type".into(), Value::U32(1)),
-        ("tokenizer.ggml.model".into(), Value::String("bert".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(wp_tokens))),
-        ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(wp_types))),
-        ("tokenizer.ggml.bos_token_id".into(), Value::U32(2)),
-        ("tokenizer.ggml.seperator_token_id".into(), Value::U32(3)),
-        ("tokenizer.ggml.unknown_token_id".into(), Value::U32(1)),
-        ("tokenizer.ggml.token_type_count".into(), Value::U32(2)),
-    ];
-    let nomic_ts = vec![
-        gt_f32("token_embd.weight", &rand_vec(8 * d, 0.1), &[8, d]),
-        gt_f32("token_types.weight", &rand_vec(2 * d, 0.05), &[2, d]),
-        gt_f32("token_embd_norm.weight", &vec![1.0; d], &[d]),
-        gt_f32("token_embd_norm.bias", &vec![0.0; d], &[d]),
-        gt_f32("blk.0.attn_qkv.weight", &rand_vec(3 * d * d, 0.1), &[3 * d, d]),
-        gt_f32("blk.0.attn_output.weight", &rand_vec(d * d, 0.1), &[d, d]),
-        gt_f32("blk.0.attn_output_norm.weight", &vec![1.0; d], &[d]),
-        gt_f32("blk.0.attn_output_norm.bias", &vec![0.0; d], &[d]),
-        gt_f32("blk.0.ffn_up.weight", &rand_vec(inter * d, 0.1), &[inter, d]),
-        gt_f32("blk.0.ffn_gate.weight", &rand_vec(inter * d, 0.1), &[inter, d]),
-        gt_f32("blk.0.ffn_down.weight", &rand_vec(d * inter, 0.1), &[d, inter]),
-        gt_f32("blk.0.layer_output_norm.weight", &vec![1.0; d], &[d]),
-        gt_f32("blk.0.layer_output_norm.bias", &vec![0.0; d], &[d]),
-    ];
-    write_gguf(&nomic_gguf, &nomic_md, &nomic_ts);
+    write_nomic_bert(&nomic_gguf, &mut rand_vec);
 
     // 2. Compile and run a strict C11 program against `crates/capi/include/rustymetal.h`
     let c_src = work.join("consumer.c");
