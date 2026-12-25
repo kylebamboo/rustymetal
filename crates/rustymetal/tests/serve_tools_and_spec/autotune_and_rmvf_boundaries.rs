@@ -411,7 +411,7 @@ fn gemma4_donor_kv_geometry_and_weight_class() {
         assert_eq!(inv.hybrid_state_bytes_per_slot_snapshot, 0);
         assert_eq!(inv.arch_caps.supports_batched_decode, shared == 0);
         assert_eq!(inv.arch_caps.kv_quant_cap, KvQuantCap::None);
-        assert!(!inv.arch_caps.swa_storage_is_ring);
+        assert!(inv.arch_caps.swa_storage_is_ring);
     }
 }
 
@@ -432,6 +432,7 @@ fn muse_and_gemma4_zero_period_use_global_kv_geometry() {
             assert_eq!(caps.topology_key, topology);
             assert_eq!((caps.global_layer_count, caps.swa_layer_count), (global as usize, swa as usize));
             assert_eq!(caps.swa_window, (swa > 0).then_some(2048));
+            assert!(caps.swa_storage_is_ring);
             assert_eq!(caps.kv_quant_cap, cap);
             assert_eq!(muse.f16_kv_bytes_per_token, 53_248);
             assert!(!caps.supports_batched_decode);
@@ -474,7 +475,7 @@ fn nemochonk_nano_bills_f32_index_keys_at_header_width() {
     assert_eq!(nemo.arch_caps.topology_key, "nemochonk:gdp3-moe512x10:40L-3072d-1kv-256hd:mxfp4");
     assert_eq!(nemo.num_hybrid_layers, 32);
     assert_eq!(nemo.arch_caps.global_layer_count, 8);
-    assert_eq!(nemo.hybrid_state_bytes_per_slot_snapshot, 32 * 24 * 64 * 128 * 4);
+    assert_eq!(nemo.hybrid_state_bytes_per_slot_snapshot, 32 * (24 * 64 * 128 * 4 + 3 * 24 * (128 + 3 * (128 + 64)) * 2));
     assert_eq!(nemo.f16_kv_bytes_per_token, 12_288);
     assert_eq!(nemo.mtp_region.unwrap().dense_bytes, 4);
     // Each 17-byte file block expands to an 18-byte resident split-plane block.
@@ -526,7 +527,8 @@ fn glm5_gguf_explicit_schedule_and_loop_defaults_count_logical_dsa_rows() {
             ("loop_start", Value::U32(1)), ("loop_end", Value::U32(3)), ("loop_cycles", Value::U32(2)),
             ("attention.head_count_kv", Value::U32(1)),
         ], &[("blk.0.attn_q.weight", GgmlType::Q4_K)]);
-        assert_eq!((looped.num_hybrid_layers, looped.arch_caps.global_layer_count), (0, 6));
+        assert_eq!((looped.num_hybrid_layers, looped.arch_caps.global_layer_count), (0, 4));
+        assert_eq!(looped.arch_caps.swa_layer_count, 2);
         assert_eq!(looped.f16_kv_bytes_per_token, 6 * 576 * 2);
         assert_eq!(looped.arch_caps.hc_mult, Some(1));
         assert_eq!(looped.arch_caps.index_kpool, Some(1));
@@ -565,7 +567,8 @@ fn glm_loop_hf_headers_default_to_all_dsa() {
         fs::write(root.join("config.json"), format!(r#"{{"model_type":"{arch}","num_hidden_layers":4,
             "hidden_size":4096,"loop_start_layer":1,"loop_end_layer":3,"loop_cycles":2}}"#)).unwrap();
         let inv = ModelByteInventory::from_path(&root).unwrap();
-        assert_eq!((inv.num_hybrid_layers, inv.arch_caps.global_layer_count), (0, 6));
+        assert_eq!((inv.num_hybrid_layers, inv.arch_caps.global_layer_count), (0, 4));
+        assert_eq!(inv.arch_caps.swa_layer_count, 2);
         assert_eq!(inv.f16_kv_bytes_per_token, 6 * 576 * 2);
         assert_eq!(inv.arch_caps.hc_mult, Some(1));
         assert_eq!(inv.arch_caps.index_kpool, Some(1));
@@ -576,7 +579,8 @@ fn glm_loop_hf_headers_default_to_all_dsa() {
         "hidden_size":4096,"loop_start_layer":1,"loop_end_layer":3,"loop_cycles":2,"layer_types":{types}}}"#)).unwrap();
     write(r#"["dsa","kda","full_attention","indexed_attention"]"#);
     let mixed = ModelByteInventory::from_path(&root).unwrap();
-    assert_eq!((mixed.num_hybrid_layers, mixed.arch_caps.global_layer_count), (2, 4));
+    assert_eq!((mixed.num_hybrid_layers, mixed.arch_caps.global_layer_count), (2, 3));
+    assert_eq!(mixed.arch_caps.swa_layer_count, 1);
     assert_eq!(mixed.f16_kv_bytes_per_token, 4 * 576 * 2);
     for (types, message) in [
         (r#"["kda"]"#, "glm5next.layer_types length 1 != num_hidden_layers 4"),

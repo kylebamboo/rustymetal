@@ -2,6 +2,7 @@
 //! linear states, chunked/atomic forward calls, and the activation dtype.
 
 use crate::array::Array;
+use crate::kvcache::{KvCacheConfig, KvDims, KvEstimate, KvUse};
 use crate::nn::Linear;
 use crate::{Dtype, Result};
 
@@ -14,6 +15,47 @@ impl crate::kvcache::KvEstimate {
         self.checkpoint_bytes = self.checkpoint_bytes.saturating_add(checkpoint);
         self.transient_bytes = self.transient_bytes.saturating_add(transient);
         self.peak_bytes = self.peak_bytes.saturating_add(bytes).saturating_add(checkpoint).saturating_add(transient);
+        self
+    }
+
+    /// Per-layer SWA backing has the normal cache growth schedule, capped at the ring size.
+    pub(crate) fn for_swa_ring(
+        dims: &KvDims,
+        prompt: usize,
+        context: usize,
+        reserve: usize,
+        cfg: &KvCacheConfig,
+        usage: KvUse,
+        window: usize,
+    ) -> Self {
+        let estimate = crate::kvcache::estimate_reserved;
+        if window == 0 || cfg.window.is_some() || cfg.quant.is_some() || dims.layers == 0 {
+            return estimate(dims, prompt, context, reserve, cfg, usage);
+        }
+        let ring = crate::kvcache::swa_ring_rows(window, cfg.prefill_chunk);
+        let mut est = estimate(dims, prompt.min(ring), context.min(ring), reserve.min(ring), cfg, usage);
+        if est.rows > ring {
+            let store = |rows: usize| crate::alloc::bucket(dims.kv_heads.saturating_mul(rows)
+                .saturating_mul(cfg.row_bytes(dims.head_dim, dims.dt)));
+            let bytes = store(ring).saturating_mul(dims.layers).saturating_mul(2);
+            est.peak_bytes = est.peak_bytes.saturating_sub(est.bytes).saturating_add(bytes);
+            est.bytes = bytes;
+            est.rows = ring;
+        }
+        est
+    }
+
+    fn with_swa_ring(mut self, swa: Self) -> Self {
+        self.bytes_per_token = self.bytes_per_token.saturating_add(swa.bytes_per_token);
+        self.rows = self.rows.max(swa.rows);
+        self.bytes = self.bytes.saturating_add(swa.bytes);
+        self.growth_bytes = self.growth_bytes.saturating_add(swa.growth_bytes);
+        self.checkpoint_bytes = self.checkpoint_bytes.saturating_add(swa.checkpoint_bytes);
+        self.transient_bytes = self.transient_bytes.max(swa.transient_bytes);
+        self.attention_scratch_bytes = self.attention_scratch_bytes.max(swa.attention_scratch_bytes);
+        self.peak_bytes = self.bytes.saturating_add(self.growth_bytes)
+            .saturating_add(self.checkpoint_bytes).saturating_add(self.transient_bytes)
+            .saturating_add(self.attention_scratch_bytes);
         self
     }
 }
@@ -78,7 +120,27 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     };
     let dt = m.activation_dtype();
     let dims = crate::kvcache::KvDims { layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim, dt, device: m.device, attn: m.attn_impl };
-    let mut est = crate::kvcache::estimate_reserved(&dims, prompt, context, reserve, config, usage);
+    let swa = if let Some(mu) = &m.muse {
+        let count = mu.config.is_swa.iter().zip(&m.layers)
+            .filter(|(swa, layer)| **swa && layer.attn().is_some()).count();
+        Some((count, mu.config.sliding_window))
+    } else {
+        m.inkling2.as_ref().map(|ink| {
+            let count = (0..layers).filter(|&slot| ink.config.slot_is_swa(slot)).count();
+            (count, ink.config.sliding_window)
+        })
+    };
+    let mut est = if let Some((count, window)) = swa.filter(|&(count, window)| count > 0 && window > 0) {
+        let ring = KvEstimate::for_swa_ring(&KvDims { layers: count, ..dims }, prompt, context, reserve, config, usage, window);
+        if count == layers {
+            ring
+        } else {
+            crate::kvcache::estimate_reserved(&KvDims { layers: layers - count, ..dims }, prompt, context, reserve, config, usage)
+                .with_swa_ring(ring)
+        }
+    } else {
+        crate::kvcache::estimate_reserved(&dims, prompt, context, reserve, config, usage)
+    };
     if let Some(q4) = &m.qwen4 {
         crate::qwen4::adjust_kv_estimate(&mut est, q4, c, dt, prompt, context, config, usage);
     }
@@ -91,6 +153,7 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     if let Some(ds) = &m.deepseek2 {
         crate::deepseek2::adjust_kv_estimate(&mut est, ds, dt, context, config);
     }
+    m.adjust_glm5_kv_estimate(&mut est, dt, context, reserve, config, usage);
     if let Some(nc) = &m.nemochonk {
         crate::nemochonk::adjust_kv_estimate(&mut est, nc, c, dt, prompt, context, config, usage);
     }
