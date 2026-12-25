@@ -11,3 +11,4 @@ mod lookahead_attach;
 mod moe_fp_rework;
 mod moe_parity;
 mod moe_store_slice2;
+mod slot_dir_and_plan_boundaries;

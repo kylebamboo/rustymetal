@@ -5,4 +5,5 @@
 pub(crate) mod tmp_path;
 
 mod core;
+mod ple_boundaries;
 mod rework;
