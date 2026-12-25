@@ -416,37 +416,78 @@ fn gemma4_donor_kv_geometry_and_weight_class() {
 }
 
 #[test]
-fn muse_nemochonk_and_glm5_header_caps() {
-    let muse = arch_inventory("muse-glimmer", &[
-        ("block_count", Value::U32(52)), ("embedding_length", Value::U32(6656)),
-        ("attention.head_count_kv", Value::U32(2)), ("attention.key_length", Value::U32(128)),
-        ("attention.sliding_window", Value::U32(2048)), ("attention.sliding_window_pattern", Value::U32(4)),
-    ], &[("blk.0.attn_q.weight", GgmlType::Q6_K)]);
-    assert_eq!(muse.arch_caps.topology_key, "muse:dense-swa3to1:52L-6656d-2kv-128hd:q6_k");
-    assert_eq!((muse.arch_caps.global_layer_count, muse.arch_caps.swa_layer_count, muse.arch_caps.swa_window), (13, 39, Some(2048)));
-    assert!(!muse.arch_caps.supports_batched_decode);
+fn muse_and_gemma4_zero_period_use_global_kv_geometry() {
+    for (period, global, swa, cap, topology) in [
+        (0, 52, 0, KvQuantCap::LegacyTq4, "muse:dense:52L-6656d-2kv-128hd:q6_k"),
+        (1, 52, 0, KvQuantCap::LegacyTq4, "muse:dense:52L-6656d-2kv-128hd:q6_k"),
+        (4, 13, 39, KvQuantCap::None, "muse:dense-swa3to1:52L-6656d-2kv-128hd:q6_k"),
+    ] {
+        for kv_heads in [Value::U32(2), Value::Array(ArrayValue::U32(vec![2; 52]))] {
+            let muse = arch_inventory("muse-glimmer", &[
+                ("block_count", Value::U32(52)), ("embedding_length", Value::U32(6656)),
+                ("attention.head_count_kv", kv_heads), ("attention.key_length", Value::U32(128)),
+                ("attention.sliding_window", Value::U32(2048)), ("attention.sliding_window_pattern", Value::U32(period)),
+            ], &[("blk.0.attn_q.weight", GgmlType::Q6_K)]);
+            let caps = &muse.arch_caps;
+            assert_eq!(caps.topology_key, topology);
+            assert_eq!((caps.global_layer_count, caps.swa_layer_count), (global as usize, swa as usize));
+            assert_eq!(caps.swa_window, (swa > 0).then_some(2048));
+            assert_eq!(caps.kv_quant_cap, cap);
+            assert_eq!(muse.f16_kv_bytes_per_token, 53_248);
+            assert!(!caps.supports_batched_decode);
+        }
+    }
 
+    for kv_heads in [Value::U32(2), Value::Array(ArrayValue::U32(vec![2, 2, 2, 2, 0, 0]))] {
+        let gemma = arch_inventory("gemma4", &[
+            ("block_count", Value::U32(6)), ("embedding_length", Value::U32(2560)),
+            ("attention.head_count_kv", kv_heads), ("attention.key_length", Value::U32(512)),
+            ("attention.key_length_swa", Value::U32(256)), ("attention.shared_kv_layers", Value::U32(2)),
+            ("attention.sliding_window", Value::U32(1024)), ("attention.sliding_window_pattern", Value::U32(0)),
+        ], &[("blk.0.attn_q.weight", GgmlType::BF16)]);
+        let caps = &gemma.arch_caps;
+        assert_eq!((caps.global_layer_count, caps.swa_layer_count, caps.swa_window), (4, 0, None));
+        assert_eq!(caps.max_head_dim, 512);
+        assert_eq!(caps.kv_quant_cap, KvQuantCap::None);
+        assert_eq!(gemma.f16_kv_bytes_per_token, 16_384);
+    }
+}
+
+#[test]
+fn nemochonk_nano_bills_f32_index_keys_at_header_width() {
     let mut schedule = vec![0; 41];
-    for i in [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 40] { schedule[i] = 1; }
-    let nemo = arch_inventory("nemochonk", &[
+    for i in [4, 9, 14, 19, 24, 29, 34, 39, 40] { schedule[i] = 1; }
+    let mut expert_counts = vec![10; 40];
+    expert_counts[0] = 0;
+    let mut fields = vec![
         ("block_count", Value::U32(41)), ("nextn_predict_layers", Value::U32(1)),
         ("embedding_length", Value::U32(3072)), ("attention.key_length", Value::U32(256)),
         ("attention.head_count_kv", Value::Array(ArrayValue::U32(schedule))),
-        ("expert_count", Value::U32(512)), ("expert_used_count", Value::U32(10)),
-        ("ssm.group_count", Value::U32(24)), ("ssm.time_step_rank", Value::U32(48)),
-        ("ssm.inner_size", Value::U32(6144)), ("ssm.state_size", Value::U32(128)),
-    ], &[("blk.0.ffn_up_exps.weight", GgmlType::MXFP4), ("blk.0.ffn_down_exps.weight", GgmlType::MXFP4),
-        ("blk.40.attn_q.weight", GgmlType::F32)]);
+        ("expert_count", Value::U32(512)),
+        ("expert_used_count", Value::Array(ArrayValue::U32(expert_counts))),
+        ("ssm.group_count", Value::U32(24)), ("ssm.time_step_rank", Value::U32(24)),
+        ("ssm.inner_size", Value::U32(1536)), ("ssm.state_size", Value::U32(128)),
+    ];
+    let tensors = [("blk.0.ffn_up_exps.weight", GgmlType::MXFP4), ("blk.0.ffn_down_exps.weight", GgmlType::MXFP4),
+        ("blk.40.attn_q.weight", GgmlType::F32)];
+    let nemo = arch_inventory("nemochonk", &fields, &tensors);
     assert_eq!(nemo.arch_caps.topology_key, "nemochonk:gdp3-moe512x10:40L-3072d-1kv-256hd:mxfp4");
-    assert_eq!(nemo.num_hybrid_layers, 30);
-    assert_eq!(nemo.hybrid_state_bytes_per_slot_snapshot, 30 * 24 * (6144 / 48) * 128 * 4);
-    assert_eq!(nemo.f16_kv_bytes_per_token, 10 * (2 * 256 * 2 + 4096));
+    assert_eq!(nemo.num_hybrid_layers, 32);
+    assert_eq!(nemo.arch_caps.global_layer_count, 8);
+    assert_eq!(nemo.hybrid_state_bytes_per_slot_snapshot, 32 * 24 * 64 * 128 * 4);
+    assert_eq!(nemo.f16_kv_bytes_per_token, 12_288);
     assert_eq!(nemo.mtp_region.unwrap().dense_bytes, 4);
     // Each 17-byte file block expands to an 18-byte resident split-plane block.
     assert_eq!(nemo.regions[0].routed_expert_pool_bytes, 2 * 18);
     assert!(nemo.arch_caps.is_moe && nemo.arch_caps.pre_attn_moe);
     assert!(!nemo.arch_caps.supports_batched_decode);
+    assert_eq!(nemo.arch_caps.kv_quant_cap, KvQuantCap::None);
+    fields.push(("attention.indexer.key_length", Value::U32(64)));
+    assert_eq!(arch_inventory("nemochonk", &fields, &tensors).f16_kv_bytes_per_token, 10_240);
+}
 
+#[test]
+fn glm5_default_interval_header_caps() {
     let glm = arch_inventory("glm5next", &[
         ("block_count", Value::U32(46)), ("nextn_predict_layers", Value::U32(1)),
         ("embedding_length", Value::U32(4096)), ("attention.kv_lora_rank", Value::U32(512)),
@@ -461,8 +502,88 @@ fn muse_nemochonk_and_glm5_header_caps() {
     assert_eq!(glm.arch_caps.index_topk, Some(2048));
     assert_eq!(glm.arch_caps.default_mtp_k, 3);
     assert!(glm.arch_caps.supports_batched_decode);
-    for caps in [muse.arch_caps, nemo.arch_caps, glm.arch_caps] {
-        assert_eq!(caps.kv_quant_cap, KvQuantCap::None);
+    assert_eq!(glm.arch_caps.kv_quant_cap, KvQuantCap::None);
+}
+
+#[test]
+fn glm5_gguf_explicit_schedule_and_loop_defaults_count_logical_dsa_rows() {
+    for schedule in [
+        ArrayValue::String(["dsa", "kda", "full_attention", "deepseek_sparse_attention"].map(String::from).to_vec()),
+        ArrayValue::U32(vec![1, 0, 1, 1]),
+    ] {
+        let explicit = arch_inventory("glm5next", &[
+            ("block_count", Value::U32(5)), ("nextn_predict_layers", Value::U32(1)),
+            ("embedding_length", Value::U32(4096)), ("attention.head_count_kv", Value::U32(1)),
+            ("mhc.stream_count", Value::U32(2)), ("layer_types", Value::Array(schedule)),
+        ], &[("blk.0.attn_q.weight", GgmlType::Q4_K)]);
+        assert_eq!((explicit.num_hybrid_layers, explicit.arch_caps.global_layer_count), (1, 3));
+        assert_eq!(explicit.f16_kv_bytes_per_token, 3 * 576 * 2);
+        assert_eq!(explicit.arch_caps.hc_mult, Some(2));
+    }
+    for arch in ["glm_loop", "glm_loop_text"] {
+        let looped = arch_inventory(arch, &[
+            ("block_count", Value::U32(4)), ("embedding_length", Value::U32(4096)),
+            ("loop_start", Value::U32(1)), ("loop_end", Value::U32(3)), ("loop_cycles", Value::U32(2)),
+            ("attention.head_count_kv", Value::U32(1)),
+        ], &[("blk.0.attn_q.weight", GgmlType::Q4_K)]);
+        assert_eq!((looped.num_hybrid_layers, looped.arch_caps.global_layer_count), (0, 6));
+        assert_eq!(looped.f16_kv_bytes_per_token, 6 * 576 * 2);
+        assert_eq!(looped.arch_caps.hc_mult, Some(1));
+        assert_eq!(looped.arch_caps.index_kpool, Some(1));
+        assert_eq!(looped.arch_caps.topology_key, format!("{arch}:mla-mhc1-dense:6L-4096d-1kv-576hd:q4_k"));
+    }
+}
+
+#[test]
+fn glm5_gguf_rejects_malformed_explicit_schedules() {
+    let model = TmpPath::new("autotune_arch", "glm5_invalid_schedule.gguf");
+    for (schedule, message) in [
+        (Value::U32(0), "glm5next.layer_types must be a string or u32 array"),
+        (Value::Array(ArrayValue::U32(vec![0])), "glm5next.layer_types length 1 != block_count 2"),
+        (Value::Array(ArrayValue::String(vec!["kda".into(), "unknown".into()])),
+         "unknown glm5 layer_type \"unknown\""),
+    ] {
+        let metadata = [
+            ("general.architecture", Value::String("glm5next".into())),
+            ("glm5next.block_count", Value::U32(2)),
+            ("glm5next.layer_types", schedule),
+        ];
+        fs::write(&model, gguf_fixture(&metadata, Some("token_embd.weight"))).unwrap();
+        assert_format(ModelByteInventory::from_path(&model), message);
+    }
+}
+
+#[test]
+fn glm_loop_hf_headers_default_to_all_dsa() {
+    let root = TmpPath::dir("autotune_arch", "glm_loop_hf");
+    let header = r#"{"model.layers.0.self_attn.q_proj.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(header.as_bytes());
+    bytes.extend_from_slice(&[0; 2]);
+    fs::write(root.join("model.safetensors"), bytes).unwrap();
+    for arch in ["glm_loop", "glm_loop_text"] {
+        fs::write(root.join("config.json"), format!(r#"{{"model_type":"{arch}","num_hidden_layers":4,
+            "hidden_size":4096,"loop_start_layer":1,"loop_end_layer":3,"loop_cycles":2}}"#)).unwrap();
+        let inv = ModelByteInventory::from_path(&root).unwrap();
+        assert_eq!((inv.num_hybrid_layers, inv.arch_caps.global_layer_count), (0, 6));
+        assert_eq!(inv.f16_kv_bytes_per_token, 6 * 576 * 2);
+        assert_eq!(inv.arch_caps.hc_mult, Some(1));
+        assert_eq!(inv.arch_caps.index_kpool, Some(1));
+        assert_eq!(inv.arch_caps.topology_key, format!("{arch}:mla-mhc1-dense:6L-4096d-1kv-576hd:bf16"));
+    }
+    let config = root.join("config.json");
+    let write = |types| fs::write(&config, format!(r#"{{"model_type":"glm5next","num_hidden_layers":4,
+        "hidden_size":4096,"loop_start_layer":1,"loop_end_layer":3,"loop_cycles":2,"layer_types":{types}}}"#)).unwrap();
+    write(r#"["dsa","kda","full_attention","indexed_attention"]"#);
+    let mixed = ModelByteInventory::from_path(&root).unwrap();
+    assert_eq!((mixed.num_hybrid_layers, mixed.arch_caps.global_layer_count), (2, 4));
+    assert_eq!(mixed.f16_kv_bytes_per_token, 4 * 576 * 2);
+    for (types, message) in [
+        (r#"["kda"]"#, "glm5next.layer_types length 1 != num_hidden_layers 4"),
+        (r#"["dsa",1,"kda","dsa"]"#, "glm5next.layer_types must be a string array"),
+    ] {
+        write(types);
+        assert_format(ModelByteInventory::from_path(&root), message);
     }
 }
 
@@ -471,7 +592,7 @@ fn hf_gemma4_and_sidecar_headers_charge_only_private_weights() {
     let root = TmpPath::dir("autotune_arch", "target");
     fs::write(root.join("config.json"), r#"{"model_type":"gemma4","text_config":{
         "num_hidden_layers":6,"hidden_size":2560,"num_attention_heads":8,
-        "num_key_value_heads":2,"head_dim":256,"num_global_key_value_heads":4,"global_head_dim":512,"attention_k_eq_v":true,
+        "num_key_value_heads":2,"head_dim":256,"num_global_key_value_heads":4,"attention_k_eq_v":true,
         "sliding_window":512,"num_kv_shared_layers":1,"hidden_size_per_layer_input":256,
         "layer_types":["sliding_attention","sliding_attention","sliding_attention",
             "sliding_attention","full_attention","sliding_attention"]}}"#).unwrap();

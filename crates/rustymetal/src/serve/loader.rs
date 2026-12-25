@@ -8,6 +8,7 @@ use super::router::{LoadedBundle, ModelEntryConfig};
 use super::spec::check_draft_arch;
 use crate::kvcache::{KvCacheConfig, KvUse};
 use crate::nn::{Config, LlamaModel};
+use crate::preflight::autotune::{AppliedServeTuneEntry, KvChoice, resolve_checkpoint_tune_profile};
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::path::Path;
@@ -15,17 +16,25 @@ use std::sync::Arc;
 
 /// Estimate total resident unified memory (`weights + slots * kv`) **without** mapping or
 /// allocating model weights, so loads that exceed `memory_budget_bytes` are refused before
-/// macOS starts swapping.
-pub(crate) fn estimate_model_bytes(cfg: &ModelEntryConfig) -> Result<u64> {
-    if let Some(ov) = cfg.estimated_bytes_override {
-        return Ok(ov);
-    }
+/// macOS starts swapping. Return the validated tune entry used for the reservation so the
+/// loader applies the same settings even if the cache file changes during admission.
+pub(crate) fn estimate_model_bytes(
+    cfg: &ModelEntryConfig,
+    profile_path: Option<&Path>,
+) -> Result<(u64, AppliedServeTuneEntry)> {
     let Some(path) = cfg.path.as_deref() else {
         return Err(Error::InvalidArgument(format!(
             "model {:?} has no path configured for dynamic loading",
             cfg.alias
         )));
     };
+    let tune = resolve_checkpoint_tune_profile(
+        profile_path, path, cfg.serve.profile, cfg.exec_mode,
+        cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile,
+    );
+    if let Some(ov) = cfg.estimated_bytes_override {
+        return Ok((ov, tune));
+    }
     let mut weight_bytes = estimate_path_weight_bytes(path)?;
     if let Some(draft) = cfg.draft_path.as_deref() {
         weight_bytes = weight_bytes.saturating_add(estimate_path_weight_bytes(draft)?);
@@ -36,7 +45,7 @@ pub(crate) fn estimate_model_bytes(cfg: &ModelEntryConfig) -> Result<u64> {
     } else {
         // Reserve for either the requested defaults or an applicable cached increase.
         // Keep the larger estimate when a tuned reduction depends on load-time capabilities.
-        let (slots, kv_config) = tune_reservation(cfg, path);
+        let (slots, kv_config) = tune_reservation(cfg, &tune);
         let mut total = estimate_path_kv_bytes(path, cfg.serve.ctx_size, slots, &kv_config);
         if let Some(draft) = cfg.draft_path.as_deref() {
             total = total.saturating_add(estimate_path_kv_bytes(
@@ -48,21 +57,15 @@ pub(crate) fn estimate_model_bytes(cfg: &ModelEntryConfig) -> Result<u64> {
         }
         total
     };
-    Ok(weight_bytes.saturating_add(kv_bytes))
+    Ok((weight_bytes.saturating_add(kv_bytes), tune))
 }
 
-fn tune_reservation(cfg: &ModelEntryConfig, path: &Path) -> (usize, KvCacheConfig) {
+fn tune_reservation(cfg: &ModelEntryConfig, entry: &AppliedServeTuneEntry) -> (usize, KvCacheConfig) {
     use super::config::ExplicitServeOverrides as Explicit;
-    use crate::preflight::autotune::{KvChoice, default_tune_profile_path, resolve_checkpoint_tune_profile};
 
-    let profile_path = default_tune_profile_path();
-    let entry = resolve_checkpoint_tune_profile(
-        profile_path.as_deref(), path, cfg.serve.profile, cfg.exec_mode,
-        cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile,
-    );
     let mut kv = cfg.serve.kv_config;
     let mut slots = cfg.serve.slots;
-    if let Some(knobs) = entry.serve_knobs {
+    if let Some(knobs) = &entry.serve_knobs {
         let mask = cfg.serve.explicit_tune_overrides;
         if let Some(tuned) = knobs.slots && !mask.contains(Explicit::SLOTS) {
             slots = slots.max(tuned);
@@ -340,6 +343,7 @@ fn array_sum(a: &crate::gguf::ArrayValue) -> Option<u64> {
 /// Load a model + tokenizer (+ optional draft model) from disk and construct its [`LoadedBundle`].
 pub(crate) fn load_model_bundle(
     cfg: &ModelEntryConfig,
+    tune: AppliedServeTuneEntry,
     api_key: Option<String>,
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
@@ -382,14 +386,12 @@ pub(crate) fn load_model_bundle(
         }
     }
     let mut resolved = cfg.clone();
-    let profile_path = crate::preflight::autotune::default_tune_profile_path();
     let explicit = super::profile::ExplicitServeFlags {
         draft_model: cfg.draft_path.is_some(),
         ..Default::default()
     };
-    if let Some(notice) = super::profile::apply_serve_tune_profile_for_model(
-        profile_path.as_deref(), path, &model, &mut resolved.serve, explicit,
-        cfg.exec_mode, cfg.device == crate::Device::Cpu,
+    if let Some(notice) = super::profile::apply_resolved_serve_tune_profile(
+        tune, path, &model, &mut resolved.serve, explicit,
     ) {
         eprintln!("{notice}");
     }
@@ -659,6 +661,68 @@ mod tests {
         let m = crate::gguf::Gguf::open(&path, crate::Device::Cpu).and_then(|g| g.load_model()).unwrap_or_else(|e| panic!("{e}"));
         let est = m.kv_estimate(8, 64, &KvCacheConfig::default(), crate::kvcache::KvUse::PromptThenDecode);
         assert_eq!(est.bytes_per_token, 6 * 2 * 32 * 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn router_load_keeps_slots_kv_and_t1_from_admission_snapshot() -> Result<()> {
+        use crate::gguf::{ArrayValue, Value, parse_header_from_file};
+        use crate::gguf_write::{GgufWriter, TensorSpec};
+        use crate::json::Json;
+        use crate::kvcache::KvQuant;
+        use crate::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
+        use crate::serve::ServeConfig;
+
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nanbeige_tiny/model.gguf");
+        let mut header = parse_header_from_file(&source)?;
+        let vocab = header.tensors.iter().find(|t| t.name == "token_embd.weight")
+            .ok_or_else(|| Error::Format("missing fixture embeddings".into()))?.dims[1];
+        let tokens = (0..vocab).map(|i| format!("t{i}")).collect();
+        // The weight fixture omits tokenizer metadata. Add a tiny vocabulary for the router loader.
+        header.metadata.extend([
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(Vec::new()))),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(2)),
+        ]);
+        let specs = header.tensors.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
+        let mut writer = GgufWriter::new(Vec::new(), &header.metadata, specs)?;
+        let bytes = std::fs::read(source).map_err(|e| Error::Io(e.to_string()))?;
+        for t in &header.tensors {
+            let start = header.data_start + t.offset;
+            writer.write_tensor(&bytes[start..start + t.nbytes])?;
+        }
+        let temp = crate::tmp_path::TmpPath::dir("router-tune-snapshot", "model");
+        let model = temp.join("model.gguf");
+        std::fs::write(&model, writer.finish()?).map_err(|e| Error::Io(e.to_string()))?;
+        let cfg = ModelEntryConfig::from_serve("snapshot", Some(model.clone()), ServeConfig {
+            slots: 1, ctx_size: 64, prefill_chunk: 16,
+            kv_config: KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() },
+            ..Default::default()
+        });
+        let inv = ModelByteInventory::from_path(&model)?;
+        let key = Json::Object(current_tune_profile_key(&inv, cfg.serve.profile).json_fields()).to_json();
+        let identity = key.trim_end_matches('}');
+        let profile = temp.join("tune_profile.json");
+        let write = |slots, threshold, kv| std::fs::write(&profile, format!(
+            r#"{{"schema_version":2,"entries":[{identity},"t1_thresholds":{{"t1_gemm_min_m":{threshold}}},"serve_knobs":{{"slots":{slots}{kv}}}}}]}}"#
+        )).map_err(|e| Error::Io(e.to_string()));
+        write(2, 12, "")?;
+        let (reserved, snapshot) = estimate_model_bytes(&cfg, Some(&profile))?;
+        let weights = estimate_path_weight_bytes(&model)?;
+        assert_eq!(reserved, weights + estimate_path_kv_bytes(&model, 64, 2, &cfg.serve.kv_config));
+
+        write(4, 16, r#","kv_quant":"none""#)?;
+        let (new_reservation, new_snapshot) = estimate_model_bytes(&cfg, Some(&profile))?;
+        let f16 = KvCacheConfig { quant: None, ..cfg.serve.kv_config };
+        assert_eq!(new_reservation, weights + estimate_path_kv_bytes(&model, 64, 4, &f16));
+        assert_eq!(new_snapshot.serve_knobs.and_then(|knobs| knobs.kv_quant), Some(KvChoice::F16));
+        let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}))?;
+        assert_eq!(loaded.sched.slot_snapshots().len(), 2);
+        assert_eq!(loaded.kv_config.quant, Some(KvQuant::Q8));
+        assert_eq!(loaded.serve_config.t1_thresholds.t1_gemm_min_m, 12);
+        Ok(())
     }
 
     #[test]

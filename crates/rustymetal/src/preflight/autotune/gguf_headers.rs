@@ -5,11 +5,12 @@
 
 use super::headers::{
     ParsedArchMeta, add_tensor_to_region, checked_logical_layers, count_weight_class,
-    observed_swa_period, topology_subkind, validate_kv_geometry,
+    default_glm5_kda_layers, glm5_kda_layer, is_glm_loop, layer_visits, observed_swa_period, topology_subkind,
+    validate_kv_geometry,
 };
 use super::{ArchTuneCaps, ModelByteInventory, RegionWeightBytes, model_kv_quant_cap};
 use crate::gguf::HeaderArch;
-use crate::gguf::{Arch, GgmlType, Header as GgufHeader, Value as GgufValue};
+use crate::gguf::{Arch, ArrayValue, GgmlType, Header as GgufHeader, Value as GgufValue};
 use crate::preflight::tensor_repacked_bytes;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -291,8 +292,11 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
         _ => None,
     };
     let logical_layers = checked_logical_layers(phys_layers, loop_range, loop_cycles, source)?;
+    let visits = |i| layer_visits(i, loop_range, loop_cycles);
     let n_experts = to_usize("expert_count", int("expert_count").unwrap_or(0))?;
-    let top_k = to_usize("expert_used_count", int("expert_used_count").unwrap_or(0))?;
+    let top_k = to_usize("expert_used_count", int("expert_used_count").or_else(|| {
+        get("expert_used_count")?.as_array()?.to_u64s()?.into_iter().find(|&x| x > 0)
+    }).unwrap_or(0))?;
     let has_mtp_cfg = mtp_layers > 0;
     let is_mla = int("attention.kv_lora_rank").is_some() || id == HeaderArch::GLM5;
     let hidden = int("embedding_length").unwrap_or(0);
@@ -337,6 +341,12 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
         HeaderArch::GPT_OSS => 2,
         _ => 0,
     }) as usize;
+    // Muse and Gemma 4 use a zero period for an all-global schedule, like period one.
+    let pattern_period = if pattern_period == 0 && matches!(id, HeaderArch::MUSE | HeaderArch::GEMMA4) {
+        1
+    } else {
+        pattern_period
+    };
     let is_swa = |i: usize| has_swa && pattern_array.as_ref().map_or_else(
         || pattern_period == 0 || i % pattern_period != pattern_period - 1,
         |v| v[i],
@@ -348,10 +358,7 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
     let mut num_hybrid_layers = 0;
     if let Some(counts) = per_layer.as_ref() {
         for (i, &count) in counts.iter().take(cache_layers).enumerate() {
-            let visits = match loop_range {
-                Some((ls, le)) if i < ls || i >= le => 1,
-                _ => loop_cycles,
-            };
+            let visits = visits(i);
             if count == 0 {
                 if id == HeaderArch::GEMMA4 {
                     return Err(Error::Format(format!("Gemma 4 donor layer {i} has zero KV heads")));
@@ -383,13 +390,17 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
     let mut caps = ArchTuneCaps::for_arch(id, true);
     if id == HeaderArch::GLM5 && arch != "kimi-linear" {
         let interval = int("full_attention_interval").unwrap_or(4).max(1) as usize;
+        let looped = is_glm_loop(&arch);
         caps.full_attention_interval = Some(interval);
-        caps.index_kpool = Some(int("attention.index_kpool").or_else(|| int("index_kpool")).unwrap_or(4) as usize);
+        caps.index_kpool = Some(int("attention.index_kpool").or_else(|| int("index_kpool")).unwrap_or(if looped { 1 } else { 4 }) as usize);
         caps.index_topk = Some(int("attention.index_topk").or_else(|| int("attention.indexer.top_k")).or_else(|| int("index_topk")).unwrap_or(2048) as usize);
-        caps.hc_mult = Some(int("hc_mult").or_else(|| int("hyper_connection.count")).unwrap_or(4) as usize);
-        if num_hybrid_layers == 0 {
-            num_hybrid_layers = logical_layers - logical_layers / interval;
-        }
+        caps.hc_mult = Some(int("hc_mult").or_else(|| int("mhc.stream_count"))
+            .or_else(|| int("hyper_connection.count")).unwrap_or(if looped { 1 } else { 4 }) as usize);
+        num_hybrid_layers = match get("layer_types") {
+            Some(value) => gguf_glm5_kda_layers(&arch, value, phys_layers, visits)?,
+            None if looped => 0,
+            None => default_glm5_kda_layers(phys_layers, interval, loop_range, loop_cycles),
+        };
     }
     let cached = logical_layers - shared_kv - num_hybrid_layers;
     caps.global_layer_count = cached - swa_layers;
@@ -418,14 +429,19 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
     let period = has_swa.then(|| pattern_array.as_ref().map_or(Some(pattern_period), |v| {
         observed_swa_period(v.iter().take(phys_layers).copied())
     })).flatten();
-    let subkind = topology_subkind(id, ple_or_shared, period, caps.hc_mult.unwrap_or(1), (n_experts, top_k));
+    let subkind = topology_subkind(id, ple_or_shared, period, (num_hybrid_layers, caps.hc_mult.unwrap_or(1)), (n_experts, top_k));
     let (f16_kv_bpt, tq4_kv_bpt) = if is_mla {
         ((cached as u64).saturating_mul(caps.max_head_dim as u64).saturating_mul(2), 0)
     } else {
         let global = (kv_heads_total - swa_heads).saturating_mul(key_len.saturating_add(val_len));
         let swa_value = int("attention.value_length_swa").unwrap_or(swa_dim);
         let elems = global.saturating_add(swa_heads.saturating_mul(swa_dim.saturating_add(swa_value)));
-        let index_bytes = if id == HeaderArch::NEMO_CHONK { (cached as u64).saturating_mul(4096) } else { 0 };
+        let index_bytes = if id == HeaderArch::NEMO_CHONK {
+            let idx_dim = int("attention.indexer.key_length").unwrap_or(128);
+            (cached as u64).saturating_mul(idx_dim.saturating_mul(4))
+        } else {
+            0
+        };
         (elems.saturating_mul(2).saturating_add(index_bytes), elems.saturating_mul(34) / 64)
     };
     let d_state = int("ssm.state_size").unwrap_or(128);
@@ -457,6 +473,21 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
         has_mtp_cfg,
         is_mla,
     })
+}
+
+fn gguf_glm5_kda_layers(
+    arch: &str, value: &GgufValue, layers: usize, visits: impl Fn(usize) -> usize,
+) -> Result<usize> {
+    let key = format!("{arch}.layer_types");
+    let kinds = match value.as_array() {
+        Some(ArrayValue::String(values)) => values.iter().map(|v| glm5_kda_layer(v)).collect::<Result<Vec<_>>>()?,
+        Some(ArrayValue::U32(values)) => values.iter().map(|&v| v == 0).collect(),
+        _ => return Err(Error::Format(format!("{key} must be a string or u32 array"))),
+    };
+    if kinds.len() != layers {
+        return Err(Error::Format(format!("{key} length {} != block_count {layers}", kinds.len())));
+    }
+    Ok(kinds.into_iter().enumerate().filter(|&(_, kda)| kda).map(|(i, _)| visits(i)).sum())
 }
 
 fn is_gguf_routed_expert(name: &str) -> bool {

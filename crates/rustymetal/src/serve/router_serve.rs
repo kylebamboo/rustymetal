@@ -57,11 +57,12 @@ pub fn serve_router_with_listener(
     let router = Router::new(cfg, models);
     let mut initial = Vec::new();
     let mut used = 0u64;
+    let profile_path = crate::preflight::autotune::default_tune_profile_path();
     for h in router.handles() {
         if !h.cfg.preload {
             continue;
         }
-        let est = loader::estimate_model_bytes(&h.cfg)?;
+        let (est, tune) = loader::estimate_model_bytes(&h.cfg, profile_path.as_deref())?;
         if used.saturating_add(est) > router.memory_budget_bytes {
             return Err(Error::InvalidArgument(format!(
                 "preload model {:?} ({:.2} GiB) exceeds router memory budget ({:.2} GiB)",
@@ -70,7 +71,7 @@ pub fn serve_router_with_listener(
                 router.memory_budget_bytes as f64 / (1u64 << 30) as f64,
             )));
         }
-        let bundle = loader::load_model_bundle(&h.cfg, router.cfg.api_key.clone(), router.cfg.metrics, router.wake_hook())?;
+        let bundle = loader::load_model_bundle(&h.cfg, tune, router.cfg.api_key.clone(), router.cfg.metrics, router.wake_hook())?;
         used = used.saturating_add(bundle.memory_bytes);
         initial.push((h.alias().to_string(), bundle));
     }

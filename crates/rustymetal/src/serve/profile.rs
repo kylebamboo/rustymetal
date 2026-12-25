@@ -8,7 +8,7 @@ use super::radix::EngineSlot;
 use crate::kvcache::{KvCacheConfig, KvQuant};
 use crate::nn::LlamaModel;
 use crate::preflight::autotune::{
-    KvChoice, TunedServeKnobs, detect_model_arch, resolve_checkpoint_tune_profile,
+    AppliedServeTuneEntry, KvChoice, TunedServeKnobs, detect_model_arch, resolve_checkpoint_tune_profile,
 };
 pub use crate::preflight::autotune::ServeProfile;
 use crate::{Device, ExecMode, T1Thresholds};
@@ -192,6 +192,16 @@ pub fn apply_serve_tune_profile_for_model(
     cpu: bool,
 ) -> Option<String> {
     let res = resolve_checkpoint_tune_profile(profile_path, model_path, cfg.profile, exec_mode, cpu, cfg.no_tune_profile);
+    apply_resolved_serve_tune_profile(res, model_path, model, cfg, explicit)
+}
+
+pub(super) fn apply_resolved_serve_tune_profile(
+    res: AppliedServeTuneEntry,
+    model_path: &Path,
+    model: &LlamaModel,
+    cfg: &mut ServeConfig,
+    explicit: ExplicitServeFlags,
+) -> Option<String> {
     cfg.t1_thresholds = res.t1_thresholds;
     if !res.applied { return res.notice; }
     let applied_knobs = res.serve_knobs.as_ref().map_or_else(Vec::new, |knobs| {

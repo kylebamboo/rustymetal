@@ -244,8 +244,18 @@ impl ServeConfig {
         if self.rewind_slots.is_some_and(|n| n > MAX_REWIND_SLOTS) {
             return Err(Error::InvalidArgument("--rewind-slots must be in 0..=16".into()));
         }
+        self.t1_thresholds.validate()?;
         self.sampling_defaults.validate_server_config()?;
         self.spec.validate()
+    }
+
+    fn t1_guard(&self, exec_mode: crate::ExecMode, device: crate::Device) -> Result<crate::T1ThresholdsGuard> {
+        let eff_t1 = if self.no_tune_profile || exec_mode == crate::ExecMode::Exact || device == crate::Device::Cpu {
+            crate::T1Thresholds::DEFAULT
+        } else {
+            self.t1_thresholds
+        };
+        crate::T1ThresholdsGuard::new(eff_t1)
     }
 }
 
@@ -275,9 +285,6 @@ impl ShutdownHandle {
 /// Bind `cfg.host:cfg.port` and run the multi-slot server on the calling thread until shutdown.
 pub fn serve_blocking(model: &LlamaModel, tok: &Tokenizer, cfg: ServeConfig) -> Result<()> {
     cfg.validate()?;
-    if cfg.no_tune_profile {
-        crate::eval::t1_thresholds::reset_active_t1_thresholds();
-    }
     let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
     if effective_slots > 1
         && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly
@@ -322,9 +329,6 @@ pub fn serve_with_listener_spec(
     on_ready: Option<mpsc::Sender<ShutdownHandle>>,
 ) -> Result<(ShutdownHandle, Result<()>)> {
     cfg.validate()?;
-    if cfg.no_tune_profile {
-        crate::eval::t1_thresholds::reset_active_t1_thresholds();
-    }
     if cfg.embeddings_only && draft.is_some() {
         return Err(Error::InvalidArgument(
             "--embeddings cannot be combined with --draft-model".into(),
@@ -436,6 +440,7 @@ pub fn serve_with_listener_spec(
     let ingress_handler = SingleModelIngress { sched: &sched, tok, read_timeout };
     let prefill_chunk = cfg.prefill_chunk;
 
+    let _thresholds = cfg.t1_guard(model.exec_mode, model.device)?;
     let engine_res = std::thread::scope(|scope| {
         if let Some(watcher) = sched.watcher() {
             let sched_watch = Arc::clone(&sched);
@@ -688,4 +693,40 @@ fn parse_json_body(req: &HttpRequest) -> std::result::Result<Json, (u16, &'stati
     let text = std::str::from_utf8(&req.body)
         .map_err(|_| (400, "invalid_request_error", "request body is not valid UTF-8".into()))?;
     json::parse(text).map_err(|e| (400, "invalid_request_error", format!("invalid JSON: {e:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServeConfig;
+    use crate::{Device, Error, ExecMode, Result, T1Thresholds, T1ThresholdsGuard, active_t1_thresholds};
+
+    #[test]
+    fn single_model_t1_configuration_rejects_oob_and_scopes_bypasses() -> Result<()> {
+        let mut cfg = ServeConfig {
+            t1_thresholds: T1Thresholds { t1_gemm_min_m: 4, ..T1Thresholds::DEFAULT },
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(Error::InvalidArgument(msg)) if msg == "eval: T1 threshold t1_gemm_min_m=4 outside tested bounds [5..=16]"
+        ));
+        cfg.t1_thresholds.t1_gemm_min_m = 12;
+        cfg.validate()?;
+        let outer = T1Thresholds { t1_gemm_min_m: 16, ..T1Thresholds::DEFAULT };
+        let _outer = T1ThresholdsGuard::new(outer)?;
+        for (no_tune_profile, exec_mode, device, want) in [
+            (false, ExecMode::Fast, Device::Gpu, cfg.t1_thresholds),
+            (true, ExecMode::Fast, Device::Gpu, T1Thresholds::DEFAULT),
+            (false, ExecMode::Exact, Device::Gpu, T1Thresholds::DEFAULT),
+            (false, ExecMode::Fast, Device::Cpu, T1Thresholds::DEFAULT),
+        ] {
+            cfg.no_tune_profile = no_tune_profile;
+            {
+                let _guard = cfg.t1_guard(exec_mode, device)?;
+                assert_eq!(active_t1_thresholds(), want);
+            }
+            assert_eq!(active_t1_thresholds(), outer);
+        }
+        Ok(())
+    }
 }
