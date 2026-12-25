@@ -6,6 +6,10 @@
 //! immediately without hanging).
 
 use super::{ArchTuneCaps, ModelByteInventory, RegionWeightBytes, gguf_headers, model_kv_quant_cap};
+use super::caps::{
+    default_glm5_kda_layers, glm5_kda_layer, hf_swa_geometry, is_glm_loop,
+    kda_snapshot_bytes, layer_visits, observed_swa_period,
+};
 use crate::gguf::HeaderArch;
 use crate::json::Json;
 use crate::preflight::is_skipped_multimodal_safetensor;
@@ -85,7 +89,12 @@ fn inventory_from_safetensors_files(
         num_layers: meta.logical_layers,
         num_hybrid_layers: meta.num_hybrid_layers,
         hybrid_state_bytes_per_slot_snapshot: meta.hybrid_state_bytes_per_slot_snapshot,
-        f16_kv_bytes_per_token: meta.f16_kv_bpt,
+        f16_kv_bytes_per_token: meta.global_f16_kv_bpt
+            .saturating_add(meta.swa_f16_kv_bpt).saturating_add(meta.dsa_index_bpt),
+        global_f16_kv_bpt: meta.global_f16_kv_bpt,
+        swa_f16_kv_bpt: meta.swa_f16_kv_bpt,
+        dsa_index_bpt: meta.dsa_index_bpt,
+        dsa_top_k: meta.dsa_top_k,
         tq4_kv_bytes_per_token: (!meta.is_mla).then_some(meta.tq4_kv_bpt),
         has_mtp: meta.has_mtp_cfg,
         is_mla: meta.is_mla,
@@ -286,7 +295,10 @@ pub(super) struct ParsedArchMeta {
     pub(super) tie_embeddings: Option<bool>,
     pub(super) num_hybrid_layers: usize,
     pub(super) hybrid_state_bytes_per_slot_snapshot: u64,
-    pub(super) f16_kv_bpt: u64,
+    pub(super) global_f16_kv_bpt: u64,
+    pub(super) swa_f16_kv_bpt: u64,
+    pub(super) dsa_index_bpt: u64,
+    pub(super) dsa_top_k: Option<usize>,
     pub(super) tq4_kv_bpt: u64,
     pub(super) has_mtp_cfg: bool,
     pub(super) is_mla: bool,
@@ -347,57 +359,6 @@ pub(super) fn topology_subkind(
     }
 }
 
-pub(super) fn is_glm_loop(arch: &str) -> bool {
-    matches!(arch, "glm_loop" | "glm_loop_text")
-}
-
-pub(super) fn glm5_kda_layer(kind: &str) -> Result<bool> {
-    match kind {
-        "linear_attention" | "kda" => Ok(true),
-        "indexed_attention" | "dsa" | "full_attention" | "deepseek_sparse_attention" => Ok(false),
-        other => Err(Error::Format(format!("unknown glm5 layer_type {other:?}"))),
-    }
-}
-
-pub(super) fn layer_visits(i: usize, range: Option<(usize, usize)>, cycles: usize) -> usize {
-    match range {
-        Some((start, end)) if i < start || i >= end => 1,
-        _ => cycles,
-    }
-}
-
-pub(super) fn default_glm5_kda_layers(
-    layers: usize, interval: usize, range: Option<(usize, usize)>, cycles: usize,
-) -> usize {
-    let kda = |start, end| (end - start) - (end / interval - start / interval);
-    let (start, end) = range.unwrap_or((0, layers));
-    kda(0, layers) + kda(start, end) * (cycles - 1)
-}
-
-pub(super) fn observed_swa_period(pattern: impl Iterator<Item = bool>) -> Option<usize> {
-    let mut period = None;
-    let mut run = 0;
-    for is_swa in pattern {
-        if is_swa {
-            run += 1;
-        } else if period.is_some_and(|p| p != run + 1) {
-            return Some(0);
-        } else {
-            period = Some(run + 1);
-            run = 0;
-        }
-    }
-    period.or_else(|| (run > 0).then_some(0))
-}
-
-fn extract_hf_model_type(root: &Json) -> Option<String> {
-    root.get("text_config")
-        .and_then(|t| t.get("model_type"))
-        .and_then(Json::as_str)
-        .or_else(|| root.get("model_type").and_then(Json::as_str))
-        .map(str::to_string)
-}
-
 pub(super) fn checked_logical_layers(
     phys_layers: usize,
     loop_range: Option<(usize, usize)>,
@@ -421,6 +382,14 @@ pub(super) fn checked_logical_layers(
     }
 }
 
+fn extract_hf_model_type(root: &Json) -> Option<String> {
+    root.get("text_config")
+        .and_then(|t| t.get("model_type"))
+        .and_then(Json::as_str)
+        .or_else(|| root.get("model_type").and_then(Json::as_str))
+        .map(str::to_string)
+}
+
 fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
     let text = root.get("text_config").unwrap_or(root);
     let get_u64 = |k: &str| text.get(k).or_else(|| root.get(k)).and_then(Json::as_u64);
@@ -430,17 +399,24 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
     };
     let arch = extract_hf_model_type(root).unwrap_or_else(|| "unknown".into());
     let phys_layers = to_usize("num_hidden_layers", get_u64("num_hidden_layers").unwrap_or(0))?;
-    let loop_start = match get_u64("loop_start").or_else(|| get_u64("loop_start_layer")) {
+    let id = HeaderArch::from_tag(&arch);
+    let ink_loop = |key| (id == HeaderArch::INKLING2)
+        .then(|| text.get("loop_config")?.get(key)?.as_u64()).flatten();
+    let loop_start = match get_u64("loop_start").or_else(|| get_u64("loop_start_layer"))
+        .or_else(|| ink_loop("core_start"))
+    {
         Some(v) => Some(to_usize("loop_start", v)?),
         None => None,
     };
-    let loop_end = match get_u64("loop_end").or_else(|| get_u64("loop_end_layer")) {
+    let loop_end = match get_u64("loop_end").or_else(|| get_u64("loop_end_layer"))
+        .or_else(|| ink_loop("core_end"))
+    {
         Some(v) => Some(to_usize("loop_end", v)?),
         None => None,
     };
     let loop_cycles = to_usize(
         "loop_cycles",
-        get_u64("loop_cycles").or_else(|| get_u64("num_loops")).unwrap_or(1).max(1),
+        get_u64("loop_cycles").or_else(|| get_u64("num_loops")).or_else(|| ink_loop("num_passes")).unwrap_or(1).max(1),
     )?;
     let loop_range = match (loop_start, loop_end) {
         (Some(ls), Some(le)) if ls < le && le <= phys_layers && loop_cycles > 1 => Some((ls, le)),
@@ -465,7 +441,6 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         .or_else(|| root.get("tie_word_embeddings"))
         .and_then(Json::as_bool);
     let has_mtp_cfg = get_u64("num_nextn_predict_layers").unwrap_or(0) > 0;
-    let id = HeaderArch::from_tag(&arch);
     let glm5 = id == HeaderArch::GLM5 && arch != "kimi-linear";
     let is_mla = glm5 || get_u64("kv_lora_rank").is_some();
     let layer_types = text.get("layer_types").and_then(Json::as_array);
@@ -492,6 +467,8 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
     caps.max_head_dim = head_dim as usize;
     let mut period = None;
     let mut gemma_elems = None;
+    let mut dsa_index_bpt = 0;
+    let mut dsa_top_k = None;
     let mut ple_or_shared = false;
     if id == HeaderArch::GEMMA4 {
         let shared = get_u64("num_kv_shared_layers").unwrap_or(0) as usize;
@@ -527,7 +504,7 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         num_hybrid_layers = 0;
         let swa = (caps.swa_layer_count as u64).saturating_mul(kv_heads).saturating_mul(head_dim);
         let global = (caps.global_layer_count as u64).saturating_mul(global_kv).saturating_mul(global_dim);
-        gemma_elems = Some(swa.saturating_add(global).saturating_mul(2));
+        gemma_elems = Some((global.saturating_mul(2), swa.saturating_mul(2)));
     } else {
         if glm5 {
             let interval = get_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
@@ -552,10 +529,27 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
                 None => default_glm5_kda_layers(phys_layers, interval, loop_range, loop_cycles),
             };
             attn_layers = logical_layers - num_hybrid_layers;
+            if loop_range.is_some() || (looped && loop_cycles > 1) {
+                let (start, end) = loop_range.unwrap_or((0, phys_layers));
+                let dsa_layers = layer_types.filter(|v| !v.is_empty()).map_or(end - start, |types| {
+                    types[start..end].iter().filter(|kind| {
+                        kind.as_str().is_some_and(|kind| matches!(glm5_kda_layer(kind), Ok(false)))
+                    }).count()
+                });
+                caps.swa_layer_count = dsa_layers * (loop_cycles - 1);
+                caps.swa_window = Some(get_u64("loop_swa_window").or_else(|| get_u64("sliding_window"))
+                    .unwrap_or(128) as usize);
+            }
+            if get_u64("index_n_heads").or_else(|| get_u64("index_head_count")).or_else(|| get_u64("index_num_heads")).unwrap_or(0) > 0 {
+                let dim = get_u64("index_head_dim").unwrap_or(if looped { 128 } else { 64 });
+                dsa_index_bpt = ((attn_layers - caps.swa_layer_count) as u64)
+                    .saturating_mul(dim).saturating_mul(4);
+                dsa_top_k = caps.index_topk;
+            }
             caps.max_head_dim = get_u64("kv_lora_rank").unwrap_or(512)
                 .saturating_add(get_u64("qk_rope_head_dim").unwrap_or(64)) as usize;
         }
-        caps.global_layer_count = attn_layers;
+        caps.global_layer_count = attn_layers - caps.swa_layer_count;
     }
     let uniform_swa = matches!(arch.as_str(), "mistral" | "mixtral" | "phi3")
         && layer_types.is_none()
@@ -569,32 +563,45 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         caps.global_layer_count = 0;
         period = Some(0);
     }
+    if matches!(id, HeaderArch::MUSE | HeaderArch::INKLING2)
+        && let Some(window) = get_u64("sliding_window_size").or_else(|| get_u64("sliding_window")).filter(|&w| w > 0)
+    {
+        let (swa_layers, pattern_period) = hf_swa_geometry(text, id, phys_layers, loop_range, loop_cycles);
+        period = pattern_period;
+        caps.swa_layer_count = swa_layers.min(attn_layers);
+        caps.global_layer_count = attn_layers - caps.swa_layer_count;
+        caps.swa_window = (caps.swa_layer_count > 0).then_some(window as usize);
+    }
     caps.kv_quant_cap = model_kv_quant_cap(
-        id, false, uniform_swa, id == HeaderArch::LLAMA4 && get_u64("attention_chunk_size").unwrap_or(8192) > 0,
+        id, caps.swa_layer_count > 0, uniform_swa,
+        id == HeaderArch::LLAMA4 && get_u64("attention_chunk_size").unwrap_or(8192) > 0,
         caps.max_head_dim,
     );
     let subkind = topology_subkind(id, ple_or_shared, period, (num_hybrid_layers, caps.hc_mult.unwrap_or(1)), (n_experts, top_k));
-    let (f16_kv_bpt, tq4_kv_bpt) = if let Some(elems) = gemma_elems {
-        (elems.saturating_mul(2), elems.saturating_mul(34) / 64)
-    } else if is_mla {
-        let rank = get_u64("kv_lora_rank").unwrap_or(512);
-        let rope = get_u64("qk_rope_head_dim").unwrap_or(64);
-        let elems = (attn_layers as u64).saturating_mul(rank.saturating_add(rope));
-        (elems.saturating_mul(2), 0)
+    let (global, swa) = if let Some(elems) = gemma_elems {
+        elems
     } else {
-        let elems = (attn_layers as u64)
-            .saturating_mul(kv_heads)
-            .saturating_mul(head_dim)
-            .saturating_mul(2);
-        (elems.saturating_mul(2), elems.saturating_mul(34) / 64)
+        let row = if is_mla {
+            get_u64("kv_lora_rank").unwrap_or(512).saturating_add(get_u64("qk_rope_head_dim").unwrap_or(64))
+        } else {
+            kv_heads.saturating_mul(head_dim).saturating_mul(2)
+        };
+        ((caps.global_layer_count as u64).saturating_mul(row), (caps.swa_layer_count as u64).saturating_mul(row))
     };
-    let hybrid_state_per_layer = if num_hybrid_layers > 0 {
+    let hybrid_state_per_layer = if num_hybrid_layers == 0 {
+        0
+    } else if glm5 {
+        let hv = get_u64("kda_num_v_heads").or_else(|| get_u64("linear_num_value_heads")).unwrap_or(heads);
+        let hk = get_u64("kda_num_k_heads").or_else(|| get_u64("linear_num_key_heads")).unwrap_or(hv);
+        let dk = get_u64("kda_head_k_dim").or_else(|| get_u64("linear_key_head_dim")).unwrap_or(128);
+        let dv = get_u64("kda_head_v_dim").or_else(|| get_u64("linear_value_head_dim")).unwrap_or(dk);
+        let conv = get_u64("kda_conv_kernel").or_else(|| get_u64("linear_conv_kernel_dim")).unwrap_or(4);
+        kda_snapshot_bytes(hk, hv, dk, dv, conv)
+    } else {
         let hv = get_u64("linear_num_value_heads").unwrap_or(kv_heads.max(1));
         let dk = get_u64("linear_key_head_dim").unwrap_or(head_dim.max(64));
         let dv = get_u64("linear_value_head_dim").unwrap_or(dk);
         hv.saturating_mul(dk).saturating_mul(dv).saturating_mul(4)
-    } else {
-        0
     };
     Ok(ParsedArchMeta {
         arch,
@@ -611,8 +618,11 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         num_hybrid_layers,
         hybrid_state_bytes_per_slot_snapshot: (num_hybrid_layers as u64)
             .saturating_mul(hybrid_state_per_layer),
-        f16_kv_bpt,
-        tq4_kv_bpt,
+        global_f16_kv_bpt: global.saturating_mul(2),
+        swa_f16_kv_bpt: swa.saturating_mul(2),
+        dsa_index_bpt,
+        dsa_top_k,
+        tq4_kv_bpt: if is_mla { 0 } else { global.saturating_add(swa).saturating_mul(34) / 64 },
         has_mtp_cfg,
         is_mla,
     })

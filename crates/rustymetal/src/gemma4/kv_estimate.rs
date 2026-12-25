@@ -43,7 +43,7 @@ pub(crate) fn adjust_kv_estimate(
         device,
         attn,
     };
-    let e_swa = crate::kvcache::estimate_reserved(&swa_dims, prompt, context, reserve, config, usage);
+    let e_swa = KvEstimate::for_swa_ring(&swa_dims, prompt, context, reserve, config, usage, g4.config.sliding_window);
     let swa_scratch = if device == Device::Gpu && g4.config.sliding_window > 0 && config.window.is_none() && config.quant.is_none() {
         let align_pad = if attn == AttnImpl::Flash { 127 } else { 255 };
         let ring = crate::kvcache::swa_ring_rows(g4.config.sliding_window, config.prefill_chunk);
@@ -71,6 +71,7 @@ pub(crate) fn adjust_kv_estimate(
         config,
         usage,
     );
+    est.rows = if n_glo > 0 { e_glo.rows } else { e_swa.rows };
     est.bytes_per_token = (if n_swa > 0 { e_swa.bytes_per_token } else { 0 }) + (if n_glo > 0 { e_glo.bytes_per_token } else { 0 });
     est.bytes = (if n_swa > 0 { e_swa.bytes } else { 0 }) + (if n_glo > 0 { e_glo.bytes } else { 0 });
     est.growth_bytes = (if n_swa > 0 { e_swa.growth_bytes } else { 0 }) + (if n_glo > 0 { e_glo.growth_bytes } else { 0 });

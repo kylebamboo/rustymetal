@@ -274,7 +274,7 @@ fn solve_knobs_budget_f16_vs_tq4_mtp_guard_hybrid_pool_and_chunk_buckets() {
     // Hybrid state pool = eff_slots * (best_k + 2) * snapshot = 2 * 4 * 64 MiB = 512 MiB.
     assert_eq!(solved.hybrid_state_pool_bytes, 2 * (2 + 2) * 64 * MIB);
     assert!(PREFILL_CHUNK_BUCKETS.contains(&solved.prefill_chunk));
-    assert_eq!(solved.prefill_chunk, 1024);
+    assert_eq!(solved.prefill_chunk, 2048);
 
     // 3. When F16 exceeds 75% pool budget (or 15% BW), TQ4 is chosen if supported and not MTP/draft.
     let tight_facts = Facts {

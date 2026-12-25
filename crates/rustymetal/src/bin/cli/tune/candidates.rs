@@ -14,7 +14,7 @@ pub const FLASH_DECODE_SPLITK_TARGET_TGS_CANDIDATES: [usize; 3] = [128, 256, 512
 pub const SPEC_K_CANDIDATES: [usize; 5] = [0, 1, 2, 3, 4];
 pub const KV_QUANT_CANDIDATES: [&str; 2] = ["none", "tq4"];
 pub const SLOTS_CANDIDATES: [usize; 3] = [1, 2, 4];
-pub const PREFILL_CHUNK_CANDIDATES: [usize; 5] = PREFILL_CHUNK_BUCKETS;
+pub const PREFILL_CHUNK_CANDIDATES: [usize; 6] = PREFILL_CHUNK_BUCKETS;
 #[cfg(test)]
 pub const PROFILE_CANDIDATES: [&str; 6] = ServeProfile::ALL_NAMES;
 pub const PRUNED_DRAFT_HEAD_CANDIDATES: [&str; 4] = ["off", "256", "512", "auto"];

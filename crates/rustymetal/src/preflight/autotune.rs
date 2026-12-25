@@ -25,10 +25,12 @@ pub use tune_profile::{
 };
 
 #[cfg(test)]
+mod roofline_tests;
+#[cfg(test)]
 mod tests;
 
 /// Allowed `BM = 64`-aligned prefill chunk buckets for autotune knob solving.
-pub const PREFILL_CHUNK_BUCKETS: [usize; 5] = [64, 128, 256, 512, 1024];
+pub const PREFILL_CHUNK_BUCKETS: [usize; 6] = [64, 128, 256, 512, 1024, 2048];
 
 /// Parse a binary byte size string (`123`, `64K`, `512M`, `48G`, `1T`).
 pub fn parse_byte_size(s: &str) -> Option<u64> {
@@ -43,8 +45,22 @@ pub fn parse_byte_size(s: &str) -> Option<u64> {
     num.trim().parse::<u64>().ok()?.checked_mul(mul)
 }
 
-/// Default conservative effective memory bandwidth (400 GB/s) when caller does not specify one.
-const DEFAULT_EFFECTIVE_BW_BPS: f64 = 400e9;
+/// Conservative roofline bandwidth and parallelism seeds by Metal device name.
+fn gpu_roofline(facts: &Facts, min_kv_heads: usize) -> (f64, usize) {
+    let mut words = facts.gpu.split_whitespace();
+    let apple_silicon = words.next() == Some("Apple")
+        && words.next().is_some_and(|chip| {
+            chip.strip_prefix('M').is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+    let (bw, narrow, wide) = match (apple_silicon, words.next()) {
+        (true, Some("Ultra")) => (650e9, 512, 256),
+        (true, Some("Max")) => (400e9, 256, 192),
+        (true, Some("Pro")) => (200e9, 256, 128),
+        (true, None) => (150e9, 128, 128),
+        _ => (400e9, 256, 128),
+    };
+    (bw, if (1..=4).contains(&min_kv_heads) { narrow } else { wide })
+}
 
 /// Byte accounting for one architectural execution region (e.g. non-looped body, looped cycle
 /// region, or MTP draft head).
@@ -170,6 +186,14 @@ pub struct ModelByteInventory {
     pub hybrid_state_bytes_per_slot_snapshot: u64,
     /// Estimated F16/BF16 KV cache bytes per token across all attention layers.
     pub f16_kv_bytes_per_token: u64,
+    /// Global attention KV bytes per token, excluding indexer keys.
+    pub global_f16_kv_bpt: u64,
+    /// Sliding-window attention KV bytes per token, at the same precision as global KV.
+    pub swa_f16_kv_bpt: u64,
+    /// DSA indexer key bytes per token. Compressed KPool rows are billed separately.
+    pub dsa_index_bpt: u64,
+    /// DSA global attention's token budget.
+    pub dsa_top_k: Option<usize>,
     /// Raw TQ4 (`34 B / 64 dims`) estimate per token (`None` for MLA).
     /// Use `arch_caps.kv_quant_cap` to determine whether TQ4 is legal.
     pub tq4_kv_bytes_per_token: Option<u64>,
@@ -228,6 +252,68 @@ impl ModelByteInventory {
         }
     }
 
+    /// Non-streamable resident weight bytes, independent of region visit counts.
+    pub fn spine_resident_bytes(&self) -> u64 {
+        let head = if self.tied_embeddings { 0 } else { self.lm_head_read_bytes };
+        let body = self.regions.iter().fold(self.embed_bytes.saturating_add(head), |sum, region| {
+            sum.saturating_add(region.dense_bytes)
+        });
+        self.mtp_region.iter().chain(self.draft_head_region.iter())
+            .filter(|region| region.cycles > 0)
+            .fold(body, |sum, region| sum.saturating_add(region.resident_bytes()))
+    }
+
+    fn kv_planes(&self, choice: KvChoice) -> (u64, u64) {
+        let (global, swa) = if self.global_f16_kv_bpt == 0
+            && self.swa_f16_kv_bpt == 0 && self.dsa_index_bpt == 0
+        {
+            (self.f16_kv_bytes_per_token, 0)
+        } else {
+            (self.global_f16_kv_bpt, self.swa_f16_kv_bpt)
+        };
+        if choice == KvChoice::F16 {
+            return (global, swa);
+        }
+        let quant = self.tq4_kv_bytes_per_token.unwrap_or(0);
+        let total = u128::from(global) + u128::from(swa);
+        let quant_swa = (u128::from(quant) * u128::from(swa))
+            .checked_div(total).unwrap_or(0) as u64;
+        (quant - quant_swa, quant_swa)
+    }
+
+    fn index_residency_bytes(&self, ctx: usize) -> u64 {
+        let kpool = self.arch_caps.index_kpool.unwrap_or(1);
+        let pool_rows = if kpool > 1 { ctx / kpool } else { 0 };
+        self.dsa_index_bpt.saturating_mul(ctx.saturating_add(pool_rows) as u64)
+    }
+
+    /// KV backing bytes at the chosen chunk and context. Flat SWA keeps all context rows.
+    pub fn kv_residency_bytes(&self, ctx: usize, slots: usize, choice: KvChoice, prefill_chunk: usize) -> u64 {
+        let (global, swa) = self.kv_planes(choice);
+        let swa_rows = self.swa_ring_rows(ctx, prefill_chunk).unwrap_or(ctx);
+        global.saturating_mul(ctx as u64)
+            .saturating_add(swa.saturating_mul(swa_rows as u64))
+            .saturating_add(self.index_residency_bytes(ctx))
+            .saturating_mul(slots as u64)
+    }
+
+    fn swa_ring_rows(&self, ctx: usize, prefill_chunk: usize) -> Option<usize> {
+        self.arch_caps.swa_window.filter(|_| self.arch_caps.swa_storage_is_ring).map(|window| {
+            ctx.min(caps::swa_ring_rows(window, prefill_chunk))
+        })
+    }
+
+    /// KV traffic for a decode step, limited to each attention pattern's visible rows.
+    pub fn kv_decode_step_bytes(&self, ctx: usize, slots: usize, choice: KvChoice) -> u64 {
+        let (global, swa) = self.kv_planes(choice);
+        let global_rows = ctx.min(self.dsa_top_k.unwrap_or(ctx));
+        let swa_rows = ctx.min(self.arch_caps.swa_window.unwrap_or(ctx));
+        global.saturating_mul(global_rows as u64)
+            .saturating_add(swa.saturating_mul(swa_rows as u64))
+            .saturating_add(self.dsa_index_bpt.saturating_mul(ctx as u64))
+            .saturating_mul(slots as u64)
+    }
+
     /// Estimated weight bytes read during one forward step over `active_rows` rows.
     pub fn step_weight_read_bytes(&self, active_rows: usize, include_mtp: bool) -> u64 {
         let mut total = self.lm_head_read_bytes;
@@ -246,7 +332,7 @@ impl ModelByteInventory {
 pub enum KvChoice {
     /// 16-bit (`F16` / `BF16`) KV cache (`quant = None`).
     F16,
-    /// 4-bit TurboQuant (`KvQuant::Tq4`), never chosen on MTP/draft or MLA architectures.
+    /// 4-bit TurboQuant (`KvQuant::Tq4`) on compatible cache and verification paths.
     Tq4,
 }
 
@@ -259,18 +345,18 @@ pub struct KnobSolveRequest {
     pub target_ctx: usize,
     /// Candidate speculative / MTP draft depth (`0..=4`).
     pub spec_k: usize,
-    /// True when serving runs with an MTP head or external draft model (forbids TQ4 KV).
+    /// True when serving runs with an MTP head or external draft model.
     pub uses_mtp_or_draft: bool,
     /// True when TQ4 KV quantisation is supported for the target model & attention mode.
     pub tq4_supported: bool,
     /// Additional fixed resident bytes (buffer pool cap, mmproj, scratch floor, etc.).
     pub extra_resident_bytes: u64,
     /// Per-token prefill scratch bytes used to size the prefill chunk bucket in
-    /// `{64, 128, 256, 512, 1024}`.
+    /// `{64, 128, 256, 512, 1024, 2048}`.
     pub prefill_scratch_bytes_per_token: u64,
     /// Optional conservative chunk latency ceiling in ms (`None` = scratch-only sizing).
     pub max_chunk_ms: Option<f64>,
-    /// Optional effective memory bandwidth in bytes/sec (defaults to 400 GB/s).
+    /// Optional effective memory bandwidth in bytes/sec (defaults to a conservative Metal device tier).
     pub effective_bw_bytes_per_sec: Option<f64>,
     /// Minimum acceptable context length when shrinking context to fit (defaults to `min(256, target_ctx)`).
     pub min_ctx: Option<usize>,
@@ -305,6 +391,13 @@ pub struct SolvedKnobs {
     pub spec_k: usize,
     pub kv_choice: KvChoice,
     pub prefill_chunk: usize,
+    /// Suggested Flash decode split-K threadgroup target.
+    pub recommended_splitk_target_tgs: usize,
+    /// Pageable host memory for four hybrid or SWA turn checkpoints.
+    pub recommended_rewind_budget_mib: usize,
+    /// Speculative serving limits. Zero means no eligible workload at this limit.
+    pub spec_max_slots: usize,
+    pub spec_max_ctx: usize,
     /// Total memory ceiling: `min(effective_wired_limit, ram - max(2 GiB, ram / 20))`.
     pub memory_budget_bytes: u64,
     /// Remaining pool budget after subtracting `resident_weight_bytes + extra_resident_bytes`.
@@ -356,10 +449,17 @@ pub fn solve_knobs(
         ));
     }
     let best_k = req.spec_k.min(4);
+    let verify_rows = best_k + 1;
     let memory_budget = autotune_memory_budget(facts).ok_or_else(|| {
         Error::Unsupported("preflight: unable to determine host memory budget for autotune".into())
     })?;
-    let fixed_residency = inv.resident_weight_bytes.saturating_add(req.extra_resident_bytes);
+    let draft_requested = req.uses_mtp_or_draft
+        || (best_k > 0 && (inv.has_mtp || inv.draft_head_region.is_some()));
+    let spec_active = best_k > 0 && draft_requested;
+    let draft = inv.draft_head_region.as_ref().filter(|region| spec_active && region.cycles > 0);
+    let draft_weights = draft.map_or(0, RegionWeightBytes::resident_bytes);
+    let fixed_residency = inv.resident_weight_bytes.saturating_add(req.extra_resident_bytes)
+        .saturating_add(draft_weights);
     if fixed_residency >= memory_budget {
         return Err(Error::Unsupported(format!(
             "preflight: fixed residency ({fixed_residency} B) exceeds memory budget ({memory_budget} B)"
@@ -374,128 +474,134 @@ pub fn solve_knobs(
             "preflight: minimum prefill chunk scratch ({min_chunk_scratch} B) exceeds pool budget ({pool_budget} B)"
         )));
     }
-    let mtp_or_draft_active = req.uses_mtp_or_draft || (inv.has_mtp && best_k > 0);
     // Inventories assembled by callers can omit topology and supply legality in the request.
+    let sealed_verify = matches!(
+        inv.arch_caps.kv_quant_cap, KvQuantCap::SealedTq4 { supports_spec_verify: true }
+    ) && verify_rows <= 16;
     let tq4_allowed = req.tq4_supported
         && (inv.arch_caps.topology_key.is_empty() || inv.arch_caps.kv_quant_cap.supports_tq4())
-        && !mtp_or_draft_active
+        && (!draft_requested || sealed_verify)
         && !inv.is_mla
         && inv.tq4_kv_bytes_per_token.is_some();
-    let tq4_bpt = inv.tq4_kv_bytes_per_token.unwrap_or(0);
 
-    let try_fit = |eff_slots: usize, eff_ctx: usize| -> Option<(KvChoice, u64, u64, u64, u64)> {
-        let hybrid_snapshots = (eff_slots as u64).saturating_mul((best_k as u64).saturating_add(2));
-        let hybrid_pool = hybrid_snapshots.saturating_mul(inv.hybrid_state_bytes_per_slot_snapshot);
-        let active_rows = eff_slots.saturating_mul(best_k.saturating_add(1));
-        let base_weight_step = inv.step_weight_read_bytes(active_rows, mtp_or_draft_active);
-
-        let f16_kv = inv
-            .f16_kv_bytes_per_token
-            .saturating_mul(eff_ctx as u64)
-            .saturating_mul(eff_slots as u64);
-        let f16_total = f16_kv.saturating_add(hybrid_pool);
-        let f16_fits = f16_total.saturating_add(min_chunk_scratch) <= pool_budget;
-
-        // Prefer F16 iff f16_total <= 0.75 * pool_budget && kv_step_bytes < 0.15 * base_weight_step.
-        let f16_under_75 = u128::from(f16_total) * 4 <= u128::from(pool_budget) * 3;
-        let f16_bw_light = u128::from(f16_kv) * 20 < u128::from(base_weight_step) * 3;
-        if f16_fits && f16_under_75 && f16_bw_light {
-            return Some((KvChoice::F16, hybrid_pool, f16_kv, base_weight_step, f16_kv));
-        }
-
-        if tq4_allowed {
-            let tq4_kv = tq4_bpt
-                .saturating_mul(eff_ctx as u64)
-                .saturating_mul(eff_slots as u64);
-            let tq4_total = tq4_kv.saturating_add(hybrid_pool);
-            let tq4_fits = tq4_total.saturating_add(min_chunk_scratch) <= pool_budget;
-            if tq4_fits {
-                let codec_overhead = req
-                    .tq4_codec_overhead_bytes_per_token
-                    .unwrap_or(0)
-                    .saturating_mul(eff_ctx as u64)
-                    .saturating_mul(eff_slots as u64);
-                let transfer_savings = f16_kv.saturating_sub(tq4_kv);
-                if !f16_fits || transfer_savings > codec_overhead {
-                    return Some((KvChoice::Tq4, hybrid_pool, tq4_kv, base_weight_step, tq4_kv));
-                }
-            }
-        }
-
-        if f16_fits {
-            return Some((KvChoice::F16, hybrid_pool, f16_kv, base_weight_step, f16_kv));
-        }
-        None
+    let runtime_overhead = |slots: usize| {
+        let hybrid = (slots as u64).saturating_mul((best_k + 2) as u64)
+            .saturating_mul(inv.hybrid_state_bytes_per_slot_snapshot);
+        let spec = if spec_active {
+            let verify_scratch = (verify_rows as u64)
+                .saturating_mul(req.prefill_scratch_bytes_per_token);
+            verify_scratch.saturating_add(inv.draft_swa_kv_bytes_per_slot).saturating_mul(slots as u64)
+        } else {
+            0
+        };
+        (hybrid, spec)
     };
 
-    // 1. Try target slots down to 1 at target_ctx.
-    let mut chosen: Option<(usize, usize, KvChoice, u64, u64, u64, u64)> = None;
-    for s in (1..=req.target_slots).rev() {
-        if let Some((kv_choice, hybrid_pool, kv_total, base_step, kv_step)) = try_fit(s, req.target_ctx) {
-            chosen = Some((s, req.target_ctx, kv_choice, hybrid_pool, kv_total, base_step, kv_step));
-            break;
-        }
-    }
+    let min_chunk = PREFILL_CHUNK_BUCKETS[0];
+    let try_fit = |slots: usize, ctx: usize| {
+        let (hybrid, spec) = runtime_overhead(slots);
+        let overhead = hybrid.saturating_add(spec);
+        let kv_budget = pool_budget.checked_sub(overhead)?.checked_sub(min_chunk_scratch)?;
+        let active_rows = slots.saturating_mul(verify_rows);
+        let base_step = inv.step_weight_read_bytes(active_rows, draft_requested)
+            .saturating_add(draft.map_or(0, |r| r.step_read_bytes(active_rows)));
 
-    // 2. If 1 slot at target_ctx still cannot fit, reduce context down to min_ctx (or reject).
-    if chosen.is_none() {
-        let min_ctx = req.min_ctx.unwrap_or(256).min(req.target_ctx).max(2);
-        let hybrid_snapshots = (best_k as u64).saturating_add(2);
-        let hybrid_pool = hybrid_snapshots.saturating_mul(inv.hybrid_state_bytes_per_slot_snapshot);
-        let avail_for_kv = pool_budget
-            .saturating_sub(hybrid_pool)
-            .saturating_sub(min_chunk_scratch);
-        let min_bpt = if tq4_allowed {
-            tq4_bpt.min(inv.f16_kv_bytes_per_token)
-        } else {
-            inv.f16_kv_bytes_per_token
-        };
-        let max_ctx_fit = avail_for_kv
-            .checked_div(min_bpt)
-            .map_or(req.target_ctx, |q| usize::try_from(q).unwrap_or(req.target_ctx))
-            .min(req.target_ctx);
-        if max_ctx_fit >= min_ctx
-            && let Some((kv_choice, hp, kv_total, base_step, kv_step)) = try_fit(1, max_ctx_fit)
-        {
-            chosen = Some((1, max_ctx_fit, kv_choice, hp, kv_total, base_step, kv_step));
+        let f16_kv = inv.kv_residency_bytes(ctx, slots, KvChoice::F16, min_chunk);
+        let f16_step = inv.kv_decode_step_bytes(ctx, slots, KvChoice::F16);
+        let f16_fits = f16_kv <= kv_budget;
+        let f16_under_75 = u128::from(f16_kv.saturating_add(overhead)) * 4 <= u128::from(pool_budget) * 3;
+        let f16_bw_light = u128::from(f16_step) * 20 < u128::from(base_step) * 3;
+        if f16_fits && f16_under_75 && f16_bw_light {
+            return Some((KvChoice::F16, base_step, f16_step));
         }
-    }
 
-    let Some((eff_slots, eff_ctx, kv_choice, hybrid_pool, kv_total, base_step, kv_step)) = chosen else {
+        if tq4_allowed && inv.kv_residency_bytes(ctx, slots, KvChoice::Tq4, min_chunk) <= kv_budget {
+            let tq4_step = inv.kv_decode_step_bytes(ctx, slots, KvChoice::Tq4);
+            let codec_overhead = req.tq4_codec_overhead_bytes_per_token.unwrap_or(0)
+                .saturating_mul(ctx as u64)
+                .saturating_mul(slots as u64);
+            if !f16_fits || f16_step.saturating_sub(tq4_step) > codec_overhead {
+                return Some((KvChoice::Tq4, base_step, tq4_step));
+            }
+        }
+        f16_fits.then_some((KvChoice::F16, base_step, f16_step))
+    };
+
+    // Keep the requested context if any slot count fits. Residency is monotone in context,
+    // including when SWA saturates at the ring capacity.
+    let chosen = (1..=req.target_slots).rev()
+        .find_map(|s| try_fit(s, req.target_ctx).map(|fit| (s, req.target_ctx, fit)))
+        .or_else(|| {
+            let min_ctx = req.min_ctx.unwrap_or(256).clamp(2, req.target_ctx);
+            let mut low = min_ctx;
+            let mut high = req.target_ctx;
+            let mut best = None;
+            while low <= high {
+                let ctx = low + (high - low) / 2;
+                if let Some(fit) = try_fit(1, ctx) {
+                    best = Some((1, ctx, fit));
+                    if ctx == high {
+                        break;
+                    }
+                    low = ctx + 1;
+                } else {
+                    high = ctx - 1;
+                }
+            }
+            best
+        });
+    let Some((eff_slots, eff_ctx, (kv_choice, base_step, kv_step))) = chosen else {
         return Err(Error::Unsupported(format!(
             "preflight: neither F16 nor eligible TQ4 KV fits in pool budget ({pool_budget} B) even after reducing slots/context"
         )));
     };
-
-    let remaining_scratch = pool_budget.saturating_sub(kv_total.saturating_add(hybrid_pool));
-    let bw = req
-        .effective_bw_bytes_per_sec
-        .filter(|b| b.is_finite() && *b > 0.0)
-        .unwrap_or(DEFAULT_EFFECTIVE_BW_BPS);
+    let (hybrid_pool, spec_bytes) = runtime_overhead(eff_slots);
+    let (device_bw, splitk_target) = gpu_roofline(facts, inv.arch_caps.min_kv_heads);
+    let bw = req.effective_bw_bytes_per_sec.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(device_bw);
     let max_chunk_ms = req.max_chunk_ms.filter(|m| m.is_finite() && *m > 0.0);
-    let kv_bpt_selected = match kv_choice {
-        KvChoice::F16 => inv.f16_kv_bytes_per_token,
-        KvChoice::Tq4 => tq4_bpt,
-    };
+    let (global, swa) = inv.kv_planes(kv_choice);
 
-    let mut prefill_chunk = PREFILL_CHUNK_BUCKETS[0];
-    for &bucket in PREFILL_CHUNK_BUCKETS.iter().rev() {
-        let scratch_need = req.prefill_scratch_bytes_per_token.saturating_mul(bucket as u64);
-        if scratch_need > remaining_scratch {
-            continue;
+    let prefill_chunk = PREFILL_CHUNK_BUCKETS.into_iter().rev().find(|&bucket| {
+        let scratch = req.prefill_scratch_bytes_per_token.saturating_mul(bucket as u64);
+        let kv_bytes = inv.kv_residency_bytes(eff_ctx, eff_slots, kv_choice, bucket);
+        if scratch.saturating_add(kv_bytes).saturating_add(hybrid_pool).saturating_add(spec_bytes) > pool_budget {
+            return false;
         }
-        if let Some(cap_ms) = max_chunk_ms {
-            let chunk_bytes = inv
-                .step_weight_read_bytes(bucket, false)
-                .saturating_add(kv_bpt_selected.saturating_mul(bucket as u64));
-            let est_ms = (chunk_bytes as f64 / bw) * 1000.0;
-            if est_ms > cap_ms {
-                continue;
-            }
-        }
-        prefill_chunk = bucket;
-        break;
-    }
+        max_chunk_ms.is_none_or(|cap_ms| {
+            let weight_bytes = inv.step_weight_read_bytes(bucket, false);
+            let kv_bytes = global.saturating_add(swa).saturating_mul(bucket as u64)
+                .saturating_add(inv.index_residency_bytes(bucket));
+            let sparse_penalty: f64 = inv.regions.iter()
+                .filter(|r| r.cycles > 0 && r.n_experts > 0 && r.top_k > 0 && r.routed_expert_pool_bytes > 0)
+                .map(|r| {
+                    let rows_per_expert = (bucket as f64 * r.top_k as f64) / r.n_experts as f64;
+                    let penalty = (1.0 - rows_per_expert / 16.0).max(0.0);
+                    let routed_read = r.step_read_bytes(bucket)
+                        .saturating_sub(r.dense_bytes.saturating_mul(r.cycles as u64));
+                    routed_read as f64 * penalty
+                })
+                .sum();
+            ((weight_bytes.saturating_add(kv_bytes) as f64 + sparse_penalty) / bw) * 1000.0 <= cap_ms
+        })
+    }).unwrap_or(min_chunk);
+    let kv_total = inv.kv_residency_bytes(eff_ctx, eff_slots, kv_choice, prefill_chunk);
+
+    let swa_checkpoint = inv.swa_ring_rows(eff_ctx, prefill_chunk)
+        .map_or(0, |rows| swa.saturating_mul(rows as u64));
+    let rewind = inv.hybrid_state_bytes_per_slot_snapshot.saturating_add(swa_checkpoint)
+        .saturating_mul(eff_slots as u64).saturating_mul(4).div_ceil(1 << 20);
+    let (spec_max_slots, spec_max_ctx) = if spec_active {
+        let slots = (12 / verify_rows).clamp(1, eff_slots).min(32 / verify_rows);
+        let (hybrid, verify) = runtime_overhead(slots);
+        let ctx = [32_768, 65_536, 98_304, eff_ctx].into_iter().filter(|&ctx| {
+            let needed = inv.kv_residency_bytes(ctx, slots, kv_choice, prefill_chunk)
+                .saturating_add(hybrid).saturating_add(verify);
+            u128::from(needed) * 10 <= u128::from(pool_budget) * 9
+        }).max().unwrap_or(0);
+        (slots, ctx)
+    } else {
+        (0, 0)
+    };
 
     Ok(SolvedKnobs {
         slots: eff_slots,
@@ -503,6 +609,10 @@ pub fn solve_knobs(
         spec_k: best_k,
         kv_choice,
         prefill_chunk,
+        recommended_splitk_target_tgs: splitk_target,
+        recommended_rewind_budget_mib: usize::try_from(rewind).unwrap_or(usize::MAX),
+        spec_max_slots,
+        spec_max_ctx,
         memory_budget_bytes: memory_budget,
         pool_budget_bytes: pool_budget,
         hybrid_state_pool_bytes: hybrid_pool,
