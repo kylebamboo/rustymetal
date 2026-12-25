@@ -8,6 +8,7 @@ use rustymetal::gguf_write::{
 use rustymetal::safetensors::{MAX_HEADER_BYTES, SafeTensors, encode_raw_safetensors};
 use rustymetal::{Device, Dtype, Error, Result};
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 fn spec(name: &str, ty: GgmlType, dims: &[usize]) -> TensorSpec {
@@ -47,7 +48,7 @@ fn gguf_tensor_specs_check_rank_block_width_and_sizes_before_writing() -> Result
         (spec("unaligned-row", GgmlType::Q8_0, &[31, 2]), "not a multiple"),
         (spec("cross-row", GgmlType::Q8_0, &[16, 2]), "not a multiple"),
         (
-            spec("byte-overflow", GgmlType::F32, &[usize::MAX]),
+            spec("byte-overflow", GgmlType::F32, &[usize::MAX / 2]),
             "size overflows",
         ),
         (
@@ -99,6 +100,35 @@ fn empty_axes_round_trip_without_consuming_the_next_tensors_payload() -> Result<
     let loaded = Gguf::open(&path, Device::Cpu)?;
     assert!(loaded.raw_bytes("empty_inner")?.is_empty());
     assert_eq!(loaded.array("next")?.to_bits()?, [(-0.0_f32).to_bits()]);
+    Ok(())
+}
+
+#[test]
+fn gguf_writer_refuses_empty_tensors_with_unrepresentable_logical_shapes() -> Result<()> {
+    let overflow = spec("empty", GgmlType::F32, &[0, 1 << (usize::BITS - 2), 4]);
+    assert!(matches!(
+        header_bytes(&[], &[overflow]),
+        Err(Error::InvalidArgument(msg)) if msg == "GGUF tensor \"empty\": size overflows"
+    ));
+    if let Some(d) = (i64::MAX as usize).checked_add(1) {
+        let out_of_range = spec("empty", GgmlType::F32, &[0, d]);
+        assert!(matches!(
+            header_bytes(&[], &[out_of_range]),
+            Err(Error::InvalidArgument(msg)) if msg == format!("GGUF tensor \"empty\": dimension {d} out of range")
+        ));
+    }
+
+    let mut writer = GgufWriter::new(
+        Vec::new(),
+        &[],
+        vec![spec("empty", GgmlType::F32, &[0, 4])],
+    )?;
+    writer.write_tensor(&[])?;
+    let image = writer.finish()?;
+    let header = parse_header(&image)?;
+    assert_eq!(header.tensors[0].dims, [0, 4]);
+    assert_eq!(header.tensors[0].nbytes, 0);
+    assert_eq!(image.len(), header.data_start);
     Ok(())
 }
 
@@ -235,6 +265,114 @@ fn gguf_streaming_rejects_wrong_counts_and_preserves_the_current_tensor() -> Res
     short.write_tensor_chunk(&inputs[0])?;
     invalid(short.end_tensor(), "4 bytes written, expected 8");
     invalid(short.finish(), "tensor \"first\" and 1 more not written");
+    Ok(())
+}
+
+fn assert_poisoned<T>(result: Result<T>) {
+    assert!(matches!(
+        result,
+        Err(Error::InvalidArgument(msg)) if msg == "GGUF write: writer is poisoned after a failed tensor write"
+    ));
+}
+
+#[test]
+fn gguf_write_retry_after_short_tensor_never_finishes_with_stale_prefix() -> Result<()> {
+    let mut writer = GgufWriter::new(Vec::new(), &[], vec![spec("weight", GgmlType::F32, &[1])])?;
+    assert_eq!(writer.begin_tensor()?, 4);
+    writer.write_tensor_chunk(&[99, 98])?;
+    assert!(matches!(
+        writer.end_tensor(),
+        Err(Error::InvalidArgument(msg)) if msg == "GGUF tensor \"weight\" (F32 [1]): 2 bytes written, expected 4"
+    ));
+
+    let replacement = 1.0_f32.to_le_bytes();
+    assert_poisoned(writer.write_tensor(&replacement));
+    assert_poisoned(writer.begin_tensor());
+    assert_poisoned(writer.write_tensor_chunk(&replacement));
+    assert_poisoned(writer.write_tensor_slices(&[&replacement]));
+    assert_poisoned(writer.end_tensor());
+    assert!(matches!(
+        writer.finish(),
+        Err(Error::InvalidArgument(msg)) if msg == "GGUF write: tensor \"weight\" and 0 more not written"
+    ));
+    Ok(())
+}
+
+/// Accept bytes up to a fixed offset, fail once, and then accept any further writes.
+struct FailOnce<'a> {
+    bytes: &'a mut Vec<u8>,
+    fail_at: Option<usize>,
+}
+
+impl Write for FailOnce<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if let Some(offset) = self.fail_at {
+            let remaining = offset - self.bytes.len();
+            if remaining == 0 {
+                self.fail_at = None;
+                return Err(io::Error::other("injected write failure"));
+            }
+            return self.bytes.write(&data[..data.len().min(remaining)]);
+        }
+        self.bytes.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn gguf_partial_chunk_io_failure_poisoning_preserves_active_finish_error() -> Result<()> {
+    let tensors = vec![spec("weight", GgmlType::F32, &[1])];
+    let (header, _) = header_bytes(&[], &tensors)?;
+    let mut bytes = Vec::new();
+    let sink = FailOnce {
+        bytes: &mut bytes,
+        fail_at: Some(header.len() + 2),
+    };
+    let mut writer = GgufWriter::new(sink, &[], tensors)?;
+    writer.begin_tensor()?;
+    let payload = [1, 2, 3, 4];
+    assert!(matches!(
+        writer.write_tensor_chunk(&payload),
+        Err(Error::Io(msg)) if msg == "GGUF write: injected write failure"
+    ));
+    assert_poisoned(writer.write_tensor_chunk(&payload));
+    assert_poisoned(writer.end_tensor());
+    assert!(matches!(
+        writer.finish(),
+        Err(Error::InvalidArgument(msg)) if msg == "GGUF write: chunked tensor was not ended before finish"
+    ));
+    assert_eq!(&bytes[header.len()..], &[1, 2]);
+    Ok(())
+}
+
+#[test]
+fn gguf_partial_slice_and_padding_io_failures_block_retries() -> Result<()> {
+    let tensors = vec![spec("weight", GgmlType::F32, &[1])];
+    let (header, _) = header_bytes(&[], &tensors)?;
+    let slices: &[&[u8]] = &[&[1], &[2, 3, 4]];
+    let payload_with_padding = [1, 2, 3, 4, 0, 0];
+    for written in [2, 6] {
+        let mut bytes = Vec::new();
+        let sink = FailOnce {
+            bytes: &mut bytes,
+            fail_at: Some(header.len() + written),
+        };
+        let mut writer = GgufWriter::new(sink, &[], tensors.clone())?;
+        assert!(matches!(
+            writer.write_tensor_slices(slices),
+            Err(Error::Io(msg)) if msg == "GGUF write: injected write failure"
+        ));
+        assert_poisoned(writer.write_tensor_slices(slices));
+        assert_poisoned(writer.begin_tensor());
+        assert!(matches!(
+            writer.finish(),
+            Err(Error::InvalidArgument(msg)) if msg == "GGUF write: tensor \"weight\" and 0 more not written"
+        ));
+        assert_eq!(&bytes[header.len()..], &payload_with_padding[..written]);
+    }
     Ok(())
 }
 

@@ -38,9 +38,19 @@ impl TensorSpec {
         if !(1..=MAX_DIMS).contains(&self.dims.len()) {
             return Err(bad(format!("{} dimensions (1 to {MAX_DIMS} supported)", self.dims.len())));
         }
+        for &d in &self.dims {
+            if d > i64::MAX as usize {
+                return Err(bad(format!("dimension {d} out of range")));
+            }
+        }
         if self.ty.type_size() == 0 || !self.dims[0].is_multiple_of(self.ty.block_size()) {
             return Err(bad(format!("row length {} is not a multiple of the {} block size {}", self.dims[0], self.ty.name(), self.ty.block_size())));
         }
+        // Match the reader's logical size check even when an empty axis makes the payload empty.
+        self.dims
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d.max(1)))
+            .ok_or_else(|| bad("size overflows".into()))?;
         self.dims[1..]
             .iter()
             .try_fold((self.dims[0] / self.ty.block_size()).checked_mul(self.ty.type_size()), |a, &d| a.map(|a| a.checked_mul(d)))
@@ -198,6 +208,8 @@ fn io(e: std::io::Error) -> Error {
 /// A streaming GGUF writer: [`GgufWriter::new`] writes the header, then
 /// [`GgufWriter::write_tensor`] is called once per tensor in directory order, then
 /// [`GgufWriter::finish`].
+/// Ending a tensor before its declared byte count or encountering a tensor I/O error disables
+/// further writes.
 pub struct GgufWriter<W: Write> {
     out: W,
     tensors: Vec<TensorSpec>,
@@ -206,6 +218,7 @@ pub struct GgufWriter<W: Write> {
     next: usize,
     /// Active chunked tensor write `(expected_nbytes, bytes_written)`.
     active: Option<(usize, usize)>,
+    poisoned: bool,
 }
 
 impl<W: Write> GgufWriter<W> {
@@ -214,7 +227,7 @@ impl<W: Write> GgufWriter<W> {
         let align = alignment_of(metadata)?;
         let (header, layout) = header_bytes(metadata, &tensors)?;
         out.write_all(&header).map_err(io)?;
-        Ok(GgufWriter { out, tensors, layout, align, next: 0, active: None })
+        Ok(GgufWriter { out, tensors, layout, align, next: 0, active: None, poisoned: false })
     }
 
     /// [`GgufWriter::new`] with every tensor's dimensions padded with 1s to [`MAX_DIMS`], as
@@ -234,12 +247,26 @@ impl<W: Write> GgufWriter<W> {
         self.tensors.get(self.next)
     }
 
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::InvalidArgument("GGUF write: writer is poisoned after a failed tensor write".into()));
+        }
+        Ok(())
+    }
+
+    fn write_tensor_bytes(&mut self, data: &[u8]) -> Result<()> {
+        self.out.write_all(data).map_err(|error| {
+            self.poisoned = true;
+            io(error)
+        })
+    }
+
     /// Write zero padding up to the file's `general.alignment` without heap allocation.
     fn write_pad(&mut self, mut pad: usize) -> Result<()> {
         const ZEROS: [u8; 4096] = [0u8; 4096];
         while pad > 0 {
             let chunk = pad.min(ZEROS.len());
-            self.out.write_all(&ZEROS[..chunk]).map_err(io)?;
+            self.write_tensor_bytes(&ZEROS[..chunk])?;
             pad -= chunk;
         }
         Ok(())
@@ -253,6 +280,7 @@ impl<W: Write> GgufWriter<W> {
     /// Begin streaming the next tensor's payload in bounded chunks via [`Self::write_tensor_chunk`]
     /// followed by [`Self::end_tensor`]. Returns the tensor's exact expected byte length.
     pub fn begin_tensor(&mut self) -> Result<usize> {
+        self.check_poisoned()?;
         if self.active.is_some() {
             return Err(Error::InvalidArgument("GGUF write: previous chunked tensor was not ended".into()));
         }
@@ -266,32 +294,35 @@ impl<W: Write> GgufWriter<W> {
 
     /// Append a chunk of bytes to the tensor started by [`Self::begin_tensor`].
     pub fn write_tensor_chunk(&mut self, data: &[u8]) -> Result<()> {
-        let Some((expected, written)) = self.active.as_mut() else {
+        self.check_poisoned()?;
+        let Some((expected, written)) = self.active else {
             return Err(Error::InvalidArgument("GGUF write: write_tensor_chunk called without begin_tensor".into()));
         };
         let next_written = written
             .checked_add(data.len())
             .ok_or_else(|| Error::InvalidArgument("GGUF write: tensor chunk length overflows".into()))?;
-        if next_written > *expected {
+        if next_written > expected {
             let name = &self.tensors[self.next].name;
             return Err(Error::InvalidArgument(format!(
                 "GGUF tensor {name:?}: chunk write ({next_written} bytes) exceeds expected {expected}"
             )));
         }
         if !data.is_empty() {
-            self.out.write_all(data).map_err(io)?;
+            self.write_tensor_bytes(data)?;
         }
-        *written = next_written;
+        self.active = Some((expected, next_written));
         Ok(())
     }
 
     /// Finish the tensor started by [`Self::begin_tensor`], verifying exact byte count and writing
     /// zero padding up to `general.alignment`.
     pub fn end_tensor(&mut self) -> Result<()> {
+        self.check_poisoned()?;
         let Some((expected, written)) = self.active.take() else {
             return Err(Error::InvalidArgument("GGUF write: end_tensor called without begin_tensor".into()));
         };
         if written != expected {
+            self.poisoned = true;
             let t = &self.tensors[self.next];
             return Err(Error::InvalidArgument(format!(
                 "GGUF tensor {:?} ({} {:?}): {written} bytes written, expected {expected}",
@@ -309,6 +340,7 @@ impl<W: Write> GgufWriter<W> {
     /// Stream the next tensor's raw payload across zero-copy `slices` (whose byte lengths must sum
     /// to `nbytes`), followed by zero padding to `general.alignment` without intermediate buffers.
     pub fn write_tensor_slices(&mut self, slices: &[&[u8]]) -> Result<()> {
+        self.check_poisoned()?;
         if self.active.is_some() {
             return Err(Error::InvalidArgument("GGUF write: previous chunked tensor was not ended".into()));
         }
@@ -331,7 +363,7 @@ impl<W: Write> GgufWriter<W> {
         }
         for s in slices {
             if !s.is_empty() {
-                self.out.write_all(s).map_err(io)?;
+                self.write_tensor_bytes(s)?;
             }
         }
         let pad = nbytes.next_multiple_of(self.align) - nbytes;
@@ -348,6 +380,7 @@ impl<W: Write> GgufWriter<W> {
         if let Some(t) = self.tensors.get(self.next) {
             return Err(Error::InvalidArgument(format!("GGUF write: tensor {:?} and {} more not written", t.name, self.tensors.len() - self.next - 1)));
         }
+        self.check_poisoned()?;
         self.out.flush().map_err(io)?;
         Ok(self.out)
     }
