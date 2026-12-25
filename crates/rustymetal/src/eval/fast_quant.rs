@@ -144,6 +144,12 @@ fn nvfp4_schedule(n: usize, _k: usize, act: bool) -> (usize, usize) {
     if act { (2, 4) } else if n >= 65536 { (3, 4) } else if n >= 4096 { (4, 2) } else { (2, 2) }
 }
 
+pub(super) fn gguf_split_k_few_tiles(p: &MatmulParams) -> bool {
+    let n_tiles = (p.n as usize).div_ceil(MatmulParams::T1_MM64_BN);
+    p.m > 32 && p.m <= 1024 && p.k >= 4096
+        && n_tiles * (p.m as usize).div_ceil(MatmulParams::TILE_M) * (p.batch as usize) <= 64
+}
+
 /// Try to encode `Prim::FastGgufMatmul(fmt)` with a T1 QMV (`p.m < T1_GGUF_MIN_M`) or fused
 /// `simdgroup_matrix` GEMM (`p.m >= T1_GGUF_MIN_M`, requiring `simdgroup_f16_f32`) kernel.
 /// Returns `Ok(dispatches)` (`> 0`) if encoded, or `Ok(0)` to fall back to the T2 path.
@@ -210,13 +216,11 @@ pub(crate) fn try_encode_gpu(
         enc.dispatch_threadgroups(grid, MTLSize::x(128));
         return Ok(1);
     }
-    // Narrow-N / large-K GEMMs with fewer than 64 64x64 tiles (< 16,384 threads; e.g. Qwen4's
-    // hyper-connection `[512, 8192] @ [260, 8192]^T` = 40 tiles) take the split-K path too, with up to
-    // 16 splits (an `N = 1` gate; `N = 260` gets 4): the split count aims at 1024 threadgroups of 16 x 32
-    // tiles. That kernel re-reads the weights once per 16 rows, which `bench_gguf_mm 64|128|256 mid`
-    // measured as harmless or better up to N = 1920 (Q8_0, K = 4096 / 8192: M = 64 1.4x to 6x faster than
-    // the 64x64 GEMM, M = 128 1.35x to 4x, M = 256 equal).
-    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 4096 && (p.n as usize).div_ceil(MatmulParams::T1_MM64_BN) * (p.m as usize).div_ceil(MatmulParams::TILE_M) * (p.batch as usize) < 64;
+    // Split-K also handles narrow-N / large-K GEMMs with at most 64 64x64 tiles, such as Qwen4's
+    // hyper-connection `[512, 8192] @ [260, 8192]^T` (40 tiles, 4 splits). It targets 1024 threadgroups
+    // of 16x32 tiles with up to 16 splits and rereads weights every 16 rows. `bench_gguf_mm 64|128|256 mid`
+    // found Q8_0 at K = 4096 / 8192 matched or beat 64x64 GEMM up to N = 1920 (up to 6x faster at M = 64).
+    let few_tiles = gguf_split_k_few_tiles(p);
     if (p.m <= 32 || few_tiles) && p.k >= 1024 && p.k.is_multiple_of(256) {
         let m_tiles = (p.m as usize).div_ceil(16);
         let base_tgs = (p.n as usize).div_ceil(32) * m_tiles * (p.batch as usize);

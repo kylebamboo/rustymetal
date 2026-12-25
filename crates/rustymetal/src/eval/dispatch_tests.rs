@@ -7,7 +7,9 @@ use super::fast_attn_mq::{mq_row_tile, mq_scratch_bytes};
 use super::fast_matmul::{
     DecodeMvKind, MV_MR_SPLITK_MAX_TGS, MV_MR_SPLITK_MIN_K, decode_matvec, decode_matvec_mr,
 };
-use super::fast_quant::{FastGgufActSchedule, T1_GGUF_MIN_M, fast_gguf_act_schedule};
+use super::fast_quant::{
+    FastGgufActSchedule, T1_GGUF_MIN_M, fast_gguf_act_schedule, gguf_split_k_few_tiles,
+};
 use super::params::{
     ATTN_DECODE_MAX_TQ, GDN_FUSED_MAX_T, T1_GEMM_MIN_M,
     T1_GEMM_MM64_MIN_M, T1_GGUF_ACT_MM64_MIN_ROWS, T1_GGUF_ACT_QMV_MAX_ROWS, use_gdn_fused_decode,
@@ -150,6 +152,18 @@ fn kc_params(batch: u32, m: u32, n: u32, k: u32) -> MatmulParams {
         b_cs: i64::from(k),
         b_off: 0,
     }
+}
+
+#[test]
+fn t1_gguf_split_k_few_tiles_includes_64_tile_boundary() {
+    assert!(gguf_split_k_few_tiles(&kc_params(1, 448, 576, 4096))); // 63 tiles
+    assert!(gguf_split_k_few_tiles(&kc_params(1, 512, 512, 4096))); // 64 tiles
+    assert!(!gguf_split_k_few_tiles(&kc_params(1, 320, 832, 4096))); // 65 tiles
+    assert!(gguf_split_k_few_tiles(&kc_params(2, 512, 256, 4096))); // 64 batched tiles
+    assert!(!gguf_split_k_few_tiles(&kc_params(2, 512, 257, 4096))); // 80 batched tiles
+    assert!(!gguf_split_k_few_tiles(&kc_params(1, 512, 512, 3840)));
+    assert!(!gguf_split_k_few_tiles(&kc_params(1, 32, 512, 4096)));
+    assert!(!gguf_split_k_few_tiles(&kc_params(1, 1025, 64, 4096)));
 }
 
 #[test]
