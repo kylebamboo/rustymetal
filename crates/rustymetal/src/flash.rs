@@ -89,6 +89,15 @@ fn variant(kind: &str, rows: usize, d: usize, dt: &str) -> String {
     format!("flash_{kind}_r{rows}_d{}_{dt}", dims_per_thread(d))
 }
 
+fn mask_endpoint(op: &str, mask: AttnMask, tq: usize) -> Result<u64> {
+    let AttnMask::Causal { offset, .. } = mask else { return Ok(0) };
+    let endpoint = u64::from(offset) + tq as u64;
+    if endpoint > u64::from(u32::MAX) {
+        return Err(invalid(format!("{op} mask offset {offset} + Tq {tq} exceeds 2^32-1")));
+    }
+    Ok(endpoint)
+}
+
 impl Array {
     /// Opt-in flash attention (docs/FP_CONTRACT.md, "Flash attention (opt-in)"). Shapes,
     /// masks and GQA as [`Array::try_attention`]: `q` [B, H, Tq, D]; `k`, `v` [B, Hkv, Tk, D];
@@ -115,11 +124,7 @@ impl Array {
         // keys are stepped in a 32-bit uint: refused on every device, as `try_attention`
         kernels::row_len(ks[2])?;
         refuse_bidirectional_window("flash attention", mask)?;
-        if let AttnMask::Causal { offset, .. } = mask
-            && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
-        {
-            return Err(invalid(format!("flash attention mask offset {offset} + Tq {tq} exceeds 2^32-1")));
-        }
+        mask_endpoint("flash attention", mask, tq)?;
         let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
         let (k, v) = match (hs(k), hs(v)) {
             (Some(a), Some(b)) if a == b && k.strides() == v.strides() => (k.clone(), v.clone()),
@@ -160,10 +165,7 @@ impl Array {
         if dv != d {
             refuse_bidirectional_window("asymmetric fast flash attention", mask)?;
         }
-        let endpoint = match mask {
-            AttnMask::Causal { offset, .. } => u64::from(offset) + tq as u64,
-            _ => 0,
-        };
+        let endpoint = mask_endpoint("fast flash attention", mask, tq)?;
         crate::eval::fast_attn::check_t1_logical_endpoint(endpoint.max(ks[2] as u64))?;
         if ring > 0 && (!matches!(mask, AttnMask::Causal { window, .. }
             if window > 0 && window as usize + tq.saturating_sub(1) <= ring as usize)
@@ -254,10 +256,7 @@ impl Array {
             return Err(invalid("fast Q8 flash decode requires Tq <= 15".into()));
         }
         refuse_bidirectional_window("fast Q8 flash decode", mask)?;
-        let endpoint = match mask {
-            AttnMask::Causal { offset, .. } => u64::from(offset) + tq as u64,
-            _ => 0,
-        };
+        let endpoint = mask_endpoint("fast Q8 flash decode", mask, tq)?;
         crate::eval::fast_attn::check_t1_logical_endpoint(endpoint.max(ks[2] as u64))?;
         let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
         let (k, v) = match (hs(k_q8), hs(v_q8)) {
