@@ -35,6 +35,18 @@ fn unsupported_schema(src: &str, diagnostic: &str) {
     );
 }
 
+fn assert_schema_bound_refused(src: &str, keyword: &str, context: &str) {
+    let schema = json::parse(src).unwrap();
+    let err = compile_json_schema(&schema).expect_err("schema unexpectedly compiled");
+    let expected = format!(
+        "JSON Schema keyword {keyword:?} is not supported on {context} (fail-closed contract)"
+    );
+    assert!(
+        matches!(&err, Error::Unsupported(message) if message == &expected),
+        "expected Unsupported({expected:?}) for {src}, got {err:?}"
+    );
+}
+
 #[test]
 fn gbnf_refuses_invalid_rules_class_syntax_and_repetition_bounds() {
     for (src, diagnostic) in [
@@ -152,6 +164,76 @@ fn schema_compiler_refuses_bad_shapes_references_and_excess_depth() {
     assert!(
         matches!(err, Error::Unsupported(message) if message.contains("nesting depth exceeds limit (32)"))
     );
+}
+
+#[test]
+fn schema_ref_sibling_bounds_fail_closed() {
+    for (src, keyword) in [
+        (
+            r##"{"$defs":{"n":{"type":"integer"}},"$ref":"#/$defs/n","minimum":5}"##,
+            "minimum",
+        ),
+        (
+            r##"{"$defs":{"s":{"type":"string"}},"$ref":"#/$defs/s","minLength":2}"##,
+            "minLength",
+        ),
+    ] {
+        assert_schema_bound_refused(src, keyword, "\"$ref\"");
+    }
+
+    let schema = json::parse(
+        r##"{"$defs":{"n":{"type":"integer"}},"$ref":"#/$defs/n","description":"ok","minimum":null}"##,
+    )
+    .unwrap();
+    let grammar = compile_json_schema(&schema).unwrap();
+    assert!(accepted(&grammar, b"42"));
+    assert!(!accepted(&grammar, br#""42""#));
+}
+
+#[test]
+fn schema_inferred_object_and_array_bounds_fail_closed() {
+    for (src, keyword) in [
+        (
+            r#"{"properties":{"a":{"type":"integer"}},"minimum":5}"#,
+            "minimum",
+        ),
+        (r#"{"additionalProperties":false,"minimum":5}"#, "minimum"),
+        (r#"{"items":{"type":"integer"},"minimum":5}"#, "minimum"),
+        (
+            r#"{"prefixItems":[{"type":"string"}],"items":false,"minLength":2}"#,
+            "minLength",
+        ),
+    ] {
+        assert_schema_bound_refused(src, keyword, "untyped schema");
+    }
+
+    for (src, value) in [
+        (
+            r#"{"properties":{"a":{"type":"integer"}},"minimum":null}"#,
+            br#"{"a":1}"#.as_slice(),
+        ),
+        (r#"{"items":{"type":"integer"},"minimum":null}"#, b"[1]"),
+    ] {
+        let grammar = compile_json_schema(&json::parse(src).unwrap()).unwrap();
+        assert!(accepted(&grammar, value));
+    }
+
+    let schema = json::parse(
+        r#"{"type":["string","object"],"minLength":2,"properties":{"a":{"type":"integer"}}}"#,
+    )
+    .unwrap();
+    let grammar = compile_json_schema(&schema).unwrap();
+    assert!(accepted(&grammar, br#"{"a":1}"#));
+    assert!(accepted(&grammar, br#""ab""#));
+    assert!(!accepted(&grammar, br#""a""#));
+
+    let schema =
+        json::parse(r#"{"type":["integer","array"],"minimum":5,"items":{"type":"integer"}}"#)
+            .unwrap();
+    let grammar = compile_json_schema(&schema).unwrap();
+    assert!(accepted(&grammar, b"[1]"));
+    assert!(accepted(&grammar, b"5"));
+    assert!(!accepted(&grammar, b"4"));
 }
 
 #[test]

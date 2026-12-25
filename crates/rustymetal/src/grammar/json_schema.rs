@@ -160,6 +160,7 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         if let Some(r_val) = schema.get("$ref") {
+            super::bounds::reject_bounds(schema, "\"$ref\"")?;
             let r_str = r_val
                 .as_str()
                 .ok_or_else(|| Error::InvalidArgument("JSON Schema: \"$ref\" must be a string".into()))?;
@@ -252,13 +253,13 @@ impl<'a> SchemaCompiler<'a> {
             }
         }
 
+        super::bounds::reject_bounds(schema, "untyped schema")?;
         if schema.get("properties").is_some() || schema.get("additionalProperties").is_some() {
             return self.compile_object(schema, depth);
         }
         if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
             return self.compile_array(schema, depth);
         }
-        super::bounds::reject_bounds(schema, "untyped schema")?;
         Ok("json-any".into())
     }
 

@@ -73,10 +73,12 @@ Reasoning models emit free-form chain-of-thought tokens inside a model-specific 
        [Bound compilation](../crates/rustymetal/src/grammar/bounds.rs) ·
        [Exact decimal classification](../crates/rustymetal/src/grammar/decimal_bound.rs)
      - JSON `null` counts as absent for all six string and numeric bound keywords.
-       `reject_bounds` refuses non-null occurrences on `const`, `enum`, `anyOf`, `oneOf` and
-       nodes that would otherwise fall through to `json-any`. Nodes compiled as objects or arrays,
-       including through inferred types, bypass these checks. A node compiled through `$ref`
-       delegates to the referenced schema and ignores sibling string and numeric bounds.
+       The compiler returns `Error::Unsupported` for non-null occurrences alongside `$ref`,
+       `const`, `enum`, `anyOf`, or `oneOf`, and on untyped nodes, including inferred objects and
+       arrays. The `$ref` check runs before resolving the target. For explicit `type` values,
+       including unions, the string branch applies string bounds and the `number` and `integer`
+       branches apply numeric bounds. Explicit object, array, boolean, and null branches ignore all
+       six keywords.
        [Schema dispatch](../crates/rustymetal/src/grammar/json_schema.rs)
      - Bounded inter-token JSON whitespace (`<= 4` consecutive whitespace bytes between structural tokens) prevents infinite whitespace degeneration.
      - **Fail-Closed Refusal:** A keyword in `UNSUPPORTED_KEYWORDS` (`grammar/json_schema.rs`) that is present and not JSON `null` is **refused upfront** with `Error::Unsupported` / HTTP `400 invalid_request_error` naming the keyword. The live set is `pattern`, `format`, `allOf`, `not`, `if`, `then`, `else`, `patternProperties`, `multipleOf`, `uniqueItems`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `contains`, `unevaluatedProperties`, `unevaluatedItems`. A JSON `null` value of one of those keywords is ignored.
