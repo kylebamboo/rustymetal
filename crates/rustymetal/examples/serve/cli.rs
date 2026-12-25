@@ -309,6 +309,24 @@ pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, h
     }
 }
 
+/// Warm prefill and decode pipelines on a throwaway cache before serving requests.
+pub(super) fn warm_gpu_pipelines(model: &rustymetal::nn::LlamaModel, cfg: &rustymetal::serve::ServeConfig) {
+    if model.device == rustymetal::Device::Gpu
+        && let Ok(mut warm_cache) = model.new_cache_with(cfg.kv_config)
+    {
+        let warm_tok = 0u32;
+        let warm_prompt = vec![warm_tok; 16.min(cfg.ctx_size.saturating_sub(1)).max(1)];
+        let start = std::time::Instant::now();
+        if let Ok(logits) = model.forward(&warm_prompt, &mut warm_cache, false) {
+            let _ = logits.eval();
+            if let Ok(dec) = model.forward(&[warm_tok], &mut warm_cache, false) {
+                let _ = dec.eval();
+            }
+        }
+        eprintln!("warmed up GPU pipelines in {:.2?}", start.elapsed());
+    }
+}
+
 pub(super) fn resolve_spec_headroom(
     cfg: &mut rustymetal::serve::ServeConfig, path: &Path, model: &rustymetal::nn::LlamaModel,
     draft: Option<&rustymetal::nn::LlamaModel>,

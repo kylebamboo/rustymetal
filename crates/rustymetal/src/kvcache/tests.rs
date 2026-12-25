@@ -715,7 +715,7 @@ fn swa_wr(c: &mut KvCache, t: usize, s: u32) -> Result<()> {
     let a = st_a(c)[0];
     let (h, d, dt, n) = (a.shape()[1], a.shape()[3], a.dtype(), c.layers.len());
     let (nk, nv) = (swa_a(h, t, d, dt, s), swa_a(h, t, d, dt, s + 99));
-    let kv = (0..n).map(|l| c.append_kv_raw(l, &nk, &nv).map(Some)).collect::<Result<_>>()?;
+    let kv = (0..n).map(|l| c.append_kv_layer(l, &nk, &nv).map(Some)).collect::<Result<_>>()?;
     c.commit_inkling2(kv, (0..n).map(|l| Some(f32a(&[s as f32, -1.5, 2.5, l as f32], &[1, 2, 2]))).collect(), t);
     crate::eval(&c.arrays())
 }

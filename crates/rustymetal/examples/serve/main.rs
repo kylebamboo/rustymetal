@@ -706,22 +706,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.slots
         );
 
-        // Startup PSO & fusion warmup (`T = 16` prefill + `T = 1` decode on a throwaway cache)
-        // so the first client request avoids Metal pipeline JIT compilation stalls.
-        if device == Device::Gpu
-            && let Ok(mut warm_cache) = model.new_cache_with(cfg.kv_config)
-        {
-            let warm_tok = 0u32;
-            let warm_prompt = vec![warm_tok; 16.min(cfg.ctx_size.saturating_sub(1)).max(1)];
-            let tw = Instant::now();
-            if let Ok(logits) = model.forward(&warm_prompt, &mut warm_cache, false) {
-                let _ = logits.eval();
-                if let Ok(dec) = model.forward(&[warm_tok], &mut warm_cache, false) {
-                    let _ = dec.eval();
-                }
-            }
-            eprintln!("warmed up GPU pipelines in {:.2?}", tw.elapsed());
-        }
+        cli::warm_gpu_pipelines(&model, &cfg);
     }
 
     let local_addr = loading.local_addr();
