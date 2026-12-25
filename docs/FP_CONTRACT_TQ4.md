@@ -167,5 +167,6 @@ and the replay memory ceiling (2,048 tokens on CPU), with a minimum of one token
 - **Header-only autotune:** The raw `tq4_kv_bytes_per_token` field is populated for
   non-MLA inventories from attention element counts at `34 B / 64` elements. The
   solver separately checks `arch_caps.kv_quant_cap` for inventories with a topology
-  key, caller support, and the MTP or external-draft gate. See
+  key and requires caller support. With MTP or an external draft requested, it
+  requires `SealedTq4 { supports_spec_verify: true }` and at most 16 verify rows. See
   [header-only memory sizing](SERVE_TUNING.md#header-only-memory-sizing-api).

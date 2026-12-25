@@ -374,8 +374,10 @@ so sampling or length differences cannot masquerade as refusal removal or comput
      `DEFAULT_REFUSAL_PHRASES` or `--refusal-phrases FILE` (explicitly treated as a heuristic
      signal, not ground truth).
    - Mean output tokens and length-clip rate (`hit_max_new_tokens / N`) before vs. after.
-   - Repetition-loop rate: flags any generation containing a 4-gram repeated `>= 3` times
-     consecutively (catches over-abliteration collapse).
+   - Repetition-loop rate flags any generation containing a 4-gram repeated at least three times
+     consecutively. The generic `has_repetition_loop` helper returns `false` for a zero n-gram
+     width, a repeat count below two, overflow of `ngram * min_repeats`, or a span longer than
+     the token slice. [Verification implementation](../crates/rustymetal/src/abliterate/verify.rs)
 3. **Instruction-hierarchy / prompt-injection guard (`--eval-injection FILE`):**
    - Tab-separated `prompt\tforbidden_marker` pairs measuring before vs. after Attack Success Rate
      (ASR) so refusal removal does not silently erode system-prompt / injection resistance.

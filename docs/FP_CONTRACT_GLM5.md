@@ -148,6 +148,34 @@ metadata returns `Error::Format`.
   [GGUF metadata](../crates/rustymetal/src/gguf/glm5/config.rs) ·
   [RoPE and Hadamard order](FP_CONTRACT_ROPE.md)
 
+### Runtime KV memory estimate
+
+`LlamaModel::kv_estimate` walks the logical execution schedule. Each DSA slot
+bills a latent row of `(kv_lora_rank + qk_rope_head_dim) * dtype.size()` bytes,
+using an explicit store dtype or the activation dtype. Full backing uses the
+cache growth schedule at `max(context, reserve)`. In GLM Loop, the estimate
+puts the Pass-2 window's share in `bytes` and the rest of the flat MLA backing
+in `growth_bytes`. If the first allocation is smaller than the final capacity,
+`growth_bytes` also includes overlap with the preceding allocation size.
+The overlap counts at most `ceil(512 MiB / new backing bytes)` old stores,
+capped at the number of logical MLA stores.
+
+Each non-Pass-2 indexer without a share group is counted once, and each populated
+share group is counted once across the schedule. Indexer keys use F32 rows of
+`index_head_dim` elements. With `kpool == 1` their capacity is the next power of
+two of the context with a minimum of 64 rows. With `kpool > 1`, the estimate bills
+the context rows plus a separate `floor(context / kpool)`-row pool. Each logical
+KDA slot adds the bucketed F32 recurrent matrix and convolution history, plus
+one copy of both under `KvUse::MultiTurn`. The recurrent matrix has
+`hv * dk * dv` elements and the history has
+`(conv_kernel - 1) * (2 * hk * dk + hv * dv)` elements.
+For Two-Bank Sparse MLA, the transient estimate adds the maximum across Pass-2
+slots of the two bucketed F32 latent banks, each with one pad row. The estimate
+uses `context` rows for the first bank and `min(context, loop_swa_window)` rows
+for the second.
+[Runtime estimate](../crates/rustymetal/src/glm5/kv_estimate.rs) ·
+[Header-only serving estimate](SERVE_TUNING.md#header-only-memory-sizing-api)
+
 ### Streaming Hugging Face conversion
 
 The converter recognizes `model_type` `glm_loop` or `glm_loop_text` at the root or in

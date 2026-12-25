@@ -168,6 +168,11 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
      the ring layout with absolute positions after wrap. Global slots retain full K/V.
    - A whole-image prefill chunk can exceed the ring's text-chunk cap. SWA donor attention and
      its shared layers use temporary K/V covering the image before the cache commits the suffix.
+   - The runtime KV estimate sizes the donor rings and global stores separately. For
+     `rows` it reports global backing when any global donors exist, and ring backing
+     otherwise. It sums residency, growth and checkpoint costs across both groups
+     and takes the larger transient and attention scratch estimate for each field.
+     [Model-defined SWA memory estimates](fp-contract/kvcache.md#model-defined-swa-memory-estimates)
    - On eligible unquantised Fast GPU calls, head dimensions 256 and 512 can use split-K
      FlashDecoding through 15 query rows and T1 prefill from 16 rows. At 16 rows, dispatch can
      still choose split-K for low prefill occupancy. These schedules are outside the T2 Exact

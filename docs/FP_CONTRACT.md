@@ -365,7 +365,7 @@ covers GLM-5 inference projections, the MiniCPM5 query gate, Nanbeige physical b
 The [checkpoint export preflight](FP_CONTRACT_LORA_MERGE.md#checkpoint-export-preflight) covers
 source aliases, truncated shard payloads, and destination validation before an adapter merge.
 The preference contract covers [tokenized input](FP_CONTRACT_DPO.md#3-token-log-probabilities-padding-separation--loss-equations)
-and [reference NLL cache validation](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs).
+and [reference NLL cache validation and sync-before-rename publication](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs).
 
 Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, and AdamW finite-value checks: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, PEFT warm-start via `--init-adapter`, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
 
@@ -391,6 +391,9 @@ Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype
 batched forward with selective logits.
 [Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings) cover bounded KV storage,
 logical key order, and rewind for Gemma 4, Muse Glimmer, and Inkling 2.
+[SWA memory estimates](fp-contract/kvcache.md#model-defined-swa-memory-estimates) cover ring backing
+and multi-turn rollback. [GLM-5 memory estimates](FP_CONTRACT_GLM5.md#runtime-kv-memory-estimate)
+cover latent backing, indexer keys, KDA state, and Two-Bank Sparse MLA staging.
 [Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk) covers the native-F16 shared prefix and slot-private tails.
 [TQ4 legacy v2 boundary layouts](FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts)
 covers plane validation and bounded token replay after a protected attention boundary changes.
@@ -427,6 +430,10 @@ T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8
 WSP offload guards (§6), and lookahead eligibility and scoring (§7).
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
+
+[Abliteration verification](FP_CONTRACT_ABLITERATE.md#phase-5b-verification-harness-rustymetalabliterateverify)
+defines the checked repetition span. [REAP accumulation](FP_CONTRACT_PRUNE.md#31-fixed-iteration--rounding-order)
+defines checked token offsets and counters and the chunk commit boundary.
 
 See the [Gemma 4 Exact text probes](FP_CONTRACT_GEMMA4.md#354-exact-text-probes)
 for PLE and donor KV reuse, and the [WSP session contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators)

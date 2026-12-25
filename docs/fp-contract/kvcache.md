@@ -91,6 +91,9 @@ A populated cache (`len > 0`) must provide `mla_kv` with shape
 A missing required store, a malformed shape, or an indexer store in these slots returns
 `Error::Format`.
 
+The runtime estimate includes the flat Pass-2 backing in peak bytes even though
+the second bank attends within a window. See the [GLM-5 runtime KV estimate](../FP_CONTRACT_GLM5.md#runtime-kv-memory-estimate).
+
 At attend time, Pass 2 slices `kv_p2_active = active.try_slice(2, swa_lo, offset + t)`
 where `swa_lo = offset.saturating_sub(W - 1)` (length `<= (W - 1) + T_q`, never trimmed to `W` before
 attention when `T_q > W`). Causal indexer pool/key selection (`glm5::kpool`, `Prim::QsaSelect`)
@@ -161,6 +164,23 @@ current length and the saved high-water mark. Atomic chunked forward preserves o
 rows for rollback, including the spare history in these model rings. See
 [v1 persistence](../SERVE_PERSISTENCE.md#file-format-and-fingerprint) for the saved geometry and
 the legacy flat-cache reader.
+
+#### Model-defined SWA memory estimates
+
+For model-defined SWA slots with neither a user KV window nor KV quantization,
+the runtime estimator follows the normal backing growth schedule up to ring
+capacity `R`. Global slots use their full-cache estimate. Gemma 4 counts
+only the donor slots using the separate local and global dimensions.
+
+For `KvUse::MultiTurn` with a configured chunk size `C`, the estimator
+adds rollback memory when a later call of at least `C + 1` tokens can start
+at or after `max(prompt, 1)` within `context`. The CPU charges the estimated
+SWA backing. The GPU chooses a start `s` by clamping `R` between
+`max(prompt, 1)` and `context - (C + 1)`, then bills
+`min(s, R, context - max(s, R))` copied rows. If any rows are copied,
+it adds `ceil(copied_rows / C) + 1` pages per SWA layer.
+[Ring estimate](../../crates/rustymetal/src/linear/hybrid.rs) ·
+[Gemma 4 donor estimate](../../crates/rustymetal/src/gemma4/kv_estimate.rs)
 
 ### Window-mode visible keys
 

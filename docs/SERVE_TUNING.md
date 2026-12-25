@@ -56,7 +56,7 @@ invalidates the matching entry, including its T1 thresholds.
 | `spec_k` | `0..=4` | Sets configured MTP depth on an auto-MTP-capable base without an attached adapter. Explicit `--mtp` / `--no-mtp` and an external draft take precedence. Positive depth is skipped if TQ4-family KV is already selected. |
 | `kv_quant` | `none`, `tq4` | Explicit `--kv-quant`, `--kv-dtype`, or `--low-mem` take precedence. TQ4 also requires a compatible cache and is skipped with MLA (DeepSeek2 / GLM-5), context shift, a KV window, active MTP, or an external draft. |
 | `slots` | `1..=4` | Explicit `--slots` (including `auto`) and `--low-mem` take precedence. Gemma 4 with PLE or KV sharing accepts a cached value of `1` only. |
-| `prefill_chunk` | `64`, `128`, `256`, `512`, `1024` | Explicit `--prefill-chunk` and `--low-mem` take precedence. |
+| `prefill_chunk` | `64`, `128`, `256`, `512`, `1024`, `2048` | Explicit `--prefill-chunk` and `--low-mem` take precedence. |
 | `profile` | `auto`, `interactive`, `code`, `desktop`, `team`, `batch` | Explicit `--profile` takes precedence. Cached entries also accept the legacy tune aliases described below. |
 | `pruned_draft_head` | `off`, `256`, `512`, `auto` | Explicit `--pruned-draft-head` takes precedence. Cached values require auto-MTP capability and are skipped with an external draft or TQ4-family KV. Enabled modes also require an RMVF table and MTP depth other than explicit or cached zero. |
 
@@ -111,7 +111,7 @@ fused activation mm64 threshold uses the same candidates. The flash decode split
 and `512`. The SLC strip budget stays at zero.
 
 The harness tries eligible KV choices `none` and `tq4`, slots `1`, `2`, and `4`
-within the slot cap, and prefill chunks `64`, `128`, `256`, `512`, and `1024`.
+within the slot cap, and prefill chunks `64`, `128`, `256`, `512`, `1024`, and `2048`.
 It preallocates a KV cache per active slot, prefills the long prompt in each slot, and
 steps the slots in sequence. Gemma 4 with PLE or KV sharing is pinned to one slot.
 TQ4 candidates require an admitting header KV capability and are excluded when
@@ -157,15 +157,42 @@ accounting covers Gemma 4 donor layers with distinct global and sliding-window
 dimensions, GLM-5 KDA layer visits including loop repeats, and the GGUF NemoChonk
 indexer cache (`4 * indexer_key_length` bytes per cached layer and token).
 
-`solve_knobs` uses that inventory and caller-supplied host facts to estimate serving settings.
-It tries to fit the target context by reducing slots first, then tries a shorter context with one
-slot if necessary. It returns a slot count, context size, draft depth capped at four, KV choice,
-and a prefill chunk in `{64, 128, 256, 512, 1024}`. A raw TQ4 byte estimate describes
-storage geometry. Selecting TQ4 also requires caller support and, for inventories
-with a topology key, an admitting `arch_caps.kv_quant_cap`. The solver excludes TQ4
-for MLA or active MTP or external drafting. Chunk sizing uses
-scratch headroom and an optional estimated latency ceiling, with 64 as the minimum fallback.
-Callers use this library estimate separately from the server's startup tune-profile loading.
+The inventory estimates allocated KV and per-step traffic separately. Flat KV backing
+starts at a minimum of 256 rows for a nonempty context, doubles through 4,096 rows,
+then grows in 4,096-row steps. Gemma 4, Muse Glimmer, and Inkling 2 model-defined SWA
+rings cap those rows at `align_up(window + max(prefill_chunk, 1024), 64)`. GLM Loop
+uses flat MLA backing even for its windowed bank. For DSA indexer keys, `kpool == 1`
+rounds a nonempty context to the next power of two with a 64-row minimum, and
+`kpool > 1` adds `floor(context / kpool)` compressed rows to the context rows.
+Decode traffic caps DSA global reads at top-k and local reads at the window. It also
+bills a full prefix read for the first bank of GLM Loop and context-length indexer traffic.
+
+`solve_knobs` uses caller-supplied host facts. It takes the smaller known value of
+the effective wired limit and physical RAM after reserving `max(2 GiB, RAM / 20)`.
+It deducts resident weights, active sidecar weights, and caller-provided fixed bytes,
+then accounts for KV backing, prefill scratch, and hybrid state and speculative
+overhead. It reduces slots before shortening context, with a one-slot minimum.
+It returns settings and byte estimates, including draft depth capped at four, a
+split-K threadgroup target based on GPU name and minimum KV head count, a host rewind
+budget for four turns, and speculative slot and context limits.
+
+F16 is selected immediately if it fits, F16 KV plus runtime overhead takes at most
+75% of the remaining pool, and F16 KV traffic is below 15% of model weight traffic.
+Otherwise the solver may select eligible TQ4 if it fits and either F16 does not fit
+or the KV traffic savings exceed the requested codec overhead. TQ4 requires a raw
+byte estimate, caller support, and an admitting capability when the inventory has
+a topology key. MLA is ineligible. MTP or external drafting requires the explicit
+`SealedTq4 { supports_spec_verify: true }` capability and at most 16 verify rows.
+
+Prefill sizing tries `2048`, `1024`, `512`, `256`, `128`, and `64` in descending
+order, accounting for chunk scratch and the chunk-dependent SWA backing. An optional
+latency ceiling uses estimated weight and KV traffic, a sparse-expert penalty, and
+caller-supplied or device-tier bandwidth. If no bucket qualifies under the latency
+ceiling, the solver returns the memory-fitting minimum of 64.
+
+`rustymetal tune` uses the solver to seed slots, KV format, prefill chunk, and draft
+settings before model load. The live evaluator uses the requested CLI context length.
+Serving startup loads matching saved tune profiles through the profile reader.
 
 ## Multi-connection profile benchmarks (`scripts/bench_serve_profiles.py`)
 

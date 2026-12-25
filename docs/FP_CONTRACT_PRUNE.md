@@ -63,7 +63,17 @@ In strictly ascending token order $t = 0, \dots, T_{\text{chunk}} - 1$ and stric
    $$\text{fire}[e] \leftarrow \text{fire}[e] + 1, \qquad \text{wsum}[e] \leftarrow \text{wsum}[e] + c_{t,m}$$
    Note the mandatory left-association $((w \times s) \times \tilde{n})$ — never $w \times (s \times \tilde{n})$ and never FMA.
 
-4. **Fail-closed finiteness check (`E2.15`):** Every input value ($y$, $w_{\text{dt}}$, $\text{scale}_e$, $h_{t,\tau}$, $y_{\text{comb}}$), intermediate ($c_{t,m}$), and updated accumulator ($\text{wsum}[e]$) is checked with `.is_finite()`. Any `NaN` or `±Inf` aborts immediately with `E2.15` before creating or modifying `--output`.
+4. **Fail-closed finiteness check (`E2.15`).** The accumulator checks every visited
+   expert output, router weight and selected expert scale, plus the auxiliary rows
+   read by the chosen normalization. It checks the row sum of squares, the normalized
+   norm when used, the contribution, and the updated weighted sum. Unrouted experts'
+   scale values are left unread. A non-finite value at a checked stage returns
+   `Error::Format` before creating or modifying `--output`.
+5. **Checked counters.** Overflow in the absolute token index, an expert's `fire`
+   counter, or the chunk's `token_passes` increment returns `Error::InvalidArgument`.
+   The accumulator publishes `fire`, `wsum`, and `token_passes` only after the entire
+   chunk passes. The outer collector also checks the offset increment between chunks.
+   [REAP accumulation and collection](../crates/rustymetal/src/prune/reap_collect.rs)
 
 ---
 

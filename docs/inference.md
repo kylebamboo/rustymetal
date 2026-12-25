@@ -361,12 +361,17 @@ working set (or of physical memory, if smaller; `kvcache::check_memory`). The pe
   stores are alive together (four of 128 MiB for the 4B growing past 65536 rows), never more than every layer's.
   `generate` reserves `prompt + max-tokens` before its first forward and estimates with
   `LlamaModel::kv_estimate_reserved`: the stores are allocated whole at their final size, nothing grows, the overlap is
-  0 (Qwen4 does not honour the hint and keeps it). `serve` reserves per request only `prompt + min(max_tokens, 512)`
+  0 for caches that honor the hint (Qwen4 does not). `serve` reserves per request only `prompt + min(max_tokens, 512)`
   rows (never above `--ctx-size`), within its per-slot estimate;
 - window mode with `KvUse::MultiTurn`: the rollback copies of a later chunked call (below), at most `W - 1`
   rows per layer, one page-rounded buffer per layer and chunk (on the CPU stream: the call's starting stores,
   held whole, exactly as allocated; a growth's old buffers are these). `generate` and `bench_long` pass
   `KvUse::PromptThenDecode` (one prompt call, then single-token steps): no later chunked call, no copies;
+- model-defined SWA estimates cap the local backing and account for multi-turn rollback on
+  Gemma 4, Muse Glimmer, and Inkling 2. The GLM-5 estimate includes latent backing, DSA
+  indexer keys and pools, KDA state, and GLM Loop's temporary two-bank staging.
+  [SWA estimate](fp-contract/kvcache.md#model-defined-swa-memory-estimates) ·
+  [GLM-5 estimate](FP_CONTRACT_GLM5.md#runtime-kv-memory-estimate)
 - prefill temporaries (exact attention; `--attn flash` reads the stores, packed rows included, and has
   none): in full q8 mode a multi-token call dequantises every cached row of a layer (dense K and V at the
   context); in window mode the call's key range (at most `S + W + chunk - 1` rows) is gathered dense, and its
