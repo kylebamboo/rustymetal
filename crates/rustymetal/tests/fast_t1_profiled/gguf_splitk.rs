@@ -13,7 +13,13 @@ fn t1_fused_gguf_narrow_prefill_gemm_splits_k() {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = COUNTER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = 4096usize;
-    for (n, m, splits) in [(65usize, 100usize, true), (65, 129, true), (260, 512, true), (1024, 512, false)] {
+    for (n, m, splits) in [
+        (65usize, 100usize, true),
+        (65, 129, true),
+        (260, 512, true),
+        (512, 512, true), // 64 coarse tiles
+        (1024, 512, false),
+    ] {
         let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.0137).sin() * 0.8).collect();
         let raw = rustymetal::gguf_quantize::encode(GgmlType::Q8_0, &w_f32, k, 1, None).unwrap();
         let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[n, k], Device::Gpu).unwrap();
@@ -30,6 +36,16 @@ fn t1_fused_gguf_narrow_prefill_gemm_splits_k() {
         assert_eq!(got.len(), exact.len());
         for (i, (g, w)) in got.iter().zip(&exact).enumerate() {
             assert!((g - w).abs() <= 2e-2 + 5e-3 * w.abs(), "N={n} M={m} [{i}]: got {g} want {w}");
+        }
+        if (n, m) == (512, 512) {
+            let repeat = x.try_fast_gguf_matmul(&wg).unwrap();
+            let d0 = rustymetal::alloc::dispatches();
+            let repeat = repeat.to_vec().unwrap();
+            assert_eq!(rustymetal::alloc::dispatches() - d0, 2, "N={n} M={m}: repeat dispatches");
+            assert_eq!(repeat.len(), got.len());
+            for (i, (first, second)) in got.iter().zip(&repeat).enumerate() {
+                assert_eq!(first.to_bits(), second.to_bits(), "N={n} M={m} [{i}]: repeat bits");
+            }
         }
     }
 }
