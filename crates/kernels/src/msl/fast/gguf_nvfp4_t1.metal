@@ -1,62 +1,52 @@
-// Tier T1 NVFP4 matvec for M == 1 decode (`ExecMode::Fast`, contiguous 4-aligned activations,
-// K multiple of 64) over compact `QS: U32 [N, K/8]` and `MT: U32 [N, 1 + K/64]` (`4.508 bpw` at
-// K = 4096): word `0` of each row holds `row_scale_2` (`f32`), words `1..` hold 4 packed LE `u8`
-// `UE4M3` block scales per 64-weight block.
-//   - Lane `l` (`0..31`) walks 32-weight half-blocks `hblk = lane, lane + 32, ...`: streams
-//     `float4 x[4]` per 16-weight sub-block into registers and reuses across `NR` rows (`2 * NR`
-//     rows in `act`) for 0 register spills across all schedules.
-//   - Per 16-weight sub-block: one `packed_uint2` (16 E2M1 nibbles), the row's `row_scale_2`
-//     (word `0`), and one `u8` `UE4M3` scale from the block's `d4` word; forms
-//     `sc = t1_ue4m3_to_f32_half(d) * row_scale_2` (with FTZ matching `gguf_fp4.metal`) and
-//     pre-scales `t1_nvfp4_x4(q) * sc` in `math_mode(safe)` BEFORE `dot` with `x` (`0` B SRAM,
-//     `0` barriers, `0` register spills across all schedules).
-// Not the exact tier: regroups per-16-weight pre-scaled dots across a 32-lane fixed `simd_sum`.
+// Tier T1 NVFP4 matvec for M == 1 decode (contiguous 4-aligned activations, K multiple of 64).
+// QS: U32 [N, K/8]; MT: U32 [N, 1 + K/64], with f32 row_scale_2 followed by words
+// of four UE4M3 scale bytes in little-endian order, one byte per 16 weights.
+// E2M1 pairs widen from half2 with a 2^-15 factor so each finite 16-weight dot stays in
+// range. Restore that factor only after flushing a subnormal UE4M3 * row_scale_2 to zero.
+// The Fast tier regroups the dot and reduces lane contributions with simd_sum.
 
 template <typename T>
-static inline void t1_nvfp4_load_x4(device const vec<T, 4>* xp, thread float4 (&x)[4]) {
-    x[0] = float4(xp[0]);
-    x[1] = float4(xp[1]);
-    x[2] = float4(xp[2]);
-    x[3] = float4(xp[3]);
+static inline void t1_nvfp4_load_x(device const vec<T, 4>* xp, thread float4* xe) {
+    _Pragma("unroll") for (uint w = 0u; w < 2u; ++w) {
+        const float4 lo = float4(xp[2u * w]), hi = float4(xp[2u * w + 1u]);
+        xe[2u * w] = float4(lo.x, hi.x, lo.y, hi.y);
+        xe[2u * w + 1u] = float4(lo.z, hi.z, lo.w, hi.w);
+    }
 }
 
-// Pure in-register E2M1 x2 decode (0-ULP match to `T1_MXFP4[16]`, zero constant-table stack spill):
-// packs the 8 magnitudes {0,1,2,3,4,6,8,12} in 0xC8643210u; nib == 8 yields +0.0f.
-static inline float t1_nvfp4_nib(uint nib) {
-    const float mag = float((0xC8643210u >> ((nib & 7u) << 2u)) & 0xfu);
-    return (nib > 8u) ? -mag : mag;
+// Packed nibble pairs (0,4), (1,5), (2,6), (3,7) in a word become signed FP16 bit pairs.
+static inline float t1_nvfp4_word_dot(uint w, const thread float4* xe) {
+    const half2 h04 = as_type<half2>(((w & 0x00080008u) << 12u) | ((w & 0x00070007u) << 9u));
+    const half2 h15 = as_type<half2>(((w & 0x00800080u) << 8u) | ((w & 0x00700070u) << 5u));
+    const half2 h26 = as_type<half2>(((w & 0x08000800u) << 4u) | ((w & 0x07000700u) << 1u));
+    const half2 h37 = as_type<half2>((w & 0x80008000u) | ((w & 0x70007000u) >> 3u));
+    return dot(xe[0], float4(float2(h04), float2(h15)))
+         + dot(xe[1], float4(float2(h26), float2(h37)));
 }
 
-static inline float4 t1_nvfp4_x4(uint x) {
-    return float4(
-        t1_nvfp4_nib(x & 0xfu),
-        t1_nvfp4_nib((x >> 4u) & 0xfu),
-        t1_nvfp4_nib((x >> 8u) & 0xfu),
-        t1_nvfp4_nib((x >> 12u) & 0xfu)
-    );
+static inline float t1_nvfp4_scale_byte(uint d) {
+    const uint b7 = d == 0x7fu ? 0u : d & 0x7fu;
+    return float(as_type<half>(ushort(b7 << 7u))) * 128.0f;
 }
 
-static inline float t1_nvfp4_sub16_dot(
-    device const uint* QS,
-    device const uint* MT,
-    ulong row,
-    ulong q_row_w,
-    ulong m_row_w,
-    uint sub16,
-    const thread float4 (&x)[4]
-) {
+static inline float t1_nvfp4_apply_scale(float dot16, float ue4m3, float row_s2) {
 #pragma METAL fp math_mode(safe)
-    const packed_uint2 q = *reinterpret_cast<device const packed_uint2*>(QS + row * q_row_w + ulong(sub16) * 2ul);
-    const float row_s2 = as_type<float>(MT[row * m_row_w]);
-    const uint d4 = MT[row * m_row_w + 1ul + ulong(sub16 >> 2u)];
-    const float sc_raw = t1_ue4m3_to_f32_half((d4 >> ((sub16 & 3u) << 3u)) & 0xffu) * row_s2;
-    const float sc = ((as_type<uint>(sc_raw) & 0x7f800000u) == 0u)
-        ? as_type<float>(as_type<uint>(sc_raw) & 0x80000000u)
-        : sc_raw;
-    return dot(x[0], t1_nvfp4_x4(q.x) * sc)
-         + dot(x[1], t1_nvfp4_x4(q.x >> 16u) * sc)
-         + dot(x[2], t1_nvfp4_x4(q.y) * sc)
-         + dot(x[3], t1_nvfp4_x4(q.y >> 16u) * sc);
+    const uint bits = as_type<uint>(ue4m3 * row_s2);
+    const float sc = as_type<float>((bits & 0x7f800000u) == 0u ? bits & 0x80000000u : bits);
+    return dot16 * (sc * 32768.0f);
+}
+
+static inline float t1_nvfp4_dot16(uint q0, uint q1, uint d, float row_s2, const thread float4* xe) {
+    const float dot16 = t1_nvfp4_word_dot(q0, xe) + t1_nvfp4_word_dot(q1, xe + 2);
+    return t1_nvfp4_apply_scale(dot16, t1_nvfp4_scale_byte(d), row_s2);
+}
+
+static inline float t1_nvfp4_row_dot(
+    device const uint* qs, device const uint* mt, uint sub16, const thread float4* xe
+) {
+    const packed_uint2 q = *reinterpret_cast<device const packed_uint2*>(qs + ulong(sub16) * 2ul);
+    const uint d = (mt[1ul + ulong(sub16 >> 2u)] >> ((sub16 & 3u) << 3u)) & 0xffu;
+    return t1_nvfp4_dot16(q.x, q.y, d, as_type<float>(mt[0]), xe);
 }
 
 template <typename T, uint NR, uint NSG, bool ADD_RES>
@@ -74,25 +64,34 @@ static inline void t1_nvfp4_qmv_body(
     const uint n_base = (tg.x * NSG + sg_id) * NR;
     const uint b = tg.z;
     if (n_base >= p.n || b >= p.batch) return;
-    const uint n_hblk = p.k >> 5u;
+    const uint n_sub16 = p.k >> 4u;
     const ulong q_row_w = ulong(p.k >> 3u);
     const ulong m_row_w = 1ul + ulong(p.k >> 6u);
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(A + p.a_off + long(b) * p.a_bs);
     float acc[NR];
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) acc[r] = 0.0f;
-    for (uint hblk = lane; hblk < n_hblk; hblk += 32u) {
-        device const vec<T, 4>* xp = a4 + ulong(hblk) * 8ul;
-        const uint sub0 = hblk << 1u;
-        float4 x[4];
-        t1_nvfp4_load_x4<T>(xp, x);
-        _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
-            const ulong row = ulong(min(n_base + r, p.n - 1u));
-            acc[r] += t1_nvfp4_sub16_dot(QS, MT, row, q_row_w, m_row_w, sub0, x);
+    if (n_base + NR <= p.n) {
+        device const uint* qs_base = QS + ulong(n_base) * q_row_w;
+        device const uint* mt_base = MT + ulong(n_base) * m_row_w;
+        for (uint sub16 = lane; sub16 < n_sub16; sub16 += 32u) {
+            float4 xe[4];
+            t1_nvfp4_load_x<T>(a4 + ulong(sub16) * 4ul, xe);
+            device const uint* qs = qs_base;
+            device const uint* mt = mt_base;
+            _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
+                acc[r] += t1_nvfp4_row_dot(qs, mt, sub16, xe);
+                qs += q_row_w;
+                mt += m_row_w;
+            }
         }
-        t1_nvfp4_load_x4<T>(xp + 4u, x);
-        _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
-            const ulong row = ulong(min(n_base + r, p.n - 1u));
-            acc[r] += t1_nvfp4_sub16_dot(QS, MT, row, q_row_w, m_row_w, sub0 + 1u, x);
+    } else {
+        for (uint sub16 = lane; sub16 < n_sub16; sub16 += 32u) {
+            float4 xe[4];
+            t1_nvfp4_load_x<T>(a4 + ulong(sub16) * 4ul, xe);
+            _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
+                const ulong row = ulong(min(n_base + r, p.n - 1u));
+                acc[r] += t1_nvfp4_row_dot(QS + row * q_row_w, MT + row * m_row_w, sub16, xe);
+            }
         }
     }
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
@@ -149,27 +148,20 @@ template <typename T, uint NR, uint NSG>
     const uint n_base = (tg.x * NSG + sg_id) * NR;
     const uint b = tg.z;
     if (n_base >= p.n || b >= p.batch) return;
-    const uint n_hblk = p.k >> 5u;
+    const uint n_sub16 = p.k >> 4u;
     const ulong q_row_w = ulong(p.k >> 3u);
     const ulong m_row_w = 1ul + ulong(p.k >> 6u);
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(A + p.a_off + long(b) * p.a_bs);
     float acc_g[NR], acc_u[NR];
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
-    for (uint hblk = lane; hblk < n_hblk; hblk += 32u) {
-        device const vec<T, 4>* xp = a4 + ulong(hblk) * 8ul;
-        const uint sub0 = hblk << 1u;
-        float4 x[4];
-        t1_nvfp4_load_x4<T>(xp, x);
+    for (uint sub16 = lane; sub16 < n_sub16; sub16 += 32u) {
+        float4 xe[4];
+        t1_nvfp4_load_x<T>(a4 + ulong(sub16) * 4ul, xe);
         _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
-            const ulong row = ulong(min(n_base + r, p.n - 1u));
-            acc_g[r] += t1_nvfp4_sub16_dot(QS, MT, row, q_row_w, m_row_w, sub0, x);
-            acc_u[r] += t1_nvfp4_sub16_dot(QS, MT, row + ulong(p.n), q_row_w, m_row_w, sub0, x);
-        }
-        t1_nvfp4_load_x4<T>(xp + 4u, x);
-        _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
-            const ulong row = ulong(min(n_base + r, p.n - 1u));
-            acc_g[r] += t1_nvfp4_sub16_dot(QS, MT, row, q_row_w, m_row_w, sub0 + 1u, x);
-            acc_u[r] += t1_nvfp4_sub16_dot(QS, MT, row + ulong(p.n), q_row_w, m_row_w, sub0 + 1u, x);
+            const ulong gate = ulong(min(n_base + r, p.n - 1u));
+            const ulong up = gate + ulong(p.n);
+            acc_g[r] += t1_nvfp4_row_dot(QS + gate * q_row_w, MT + gate * m_row_w, sub16, xe);
+            acc_u[r] += t1_nvfp4_row_dot(QS + up * q_row_w, MT + up * m_row_w, sub16, xe);
         }
     }
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {

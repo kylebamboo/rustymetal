@@ -12,7 +12,7 @@
 //!      and gathered MoE (`moe_qmv` & `moe_mm`), plus `0-ULP` repeat determinism and massive-activation
 //!      non-cancellation across `{F32, F16, BF16}`.
 
-use reference::gguf::{GgufFormat, apply_nvfp4_scales, dequant_f32, repack};
+use reference::gguf::{GgufFormat, KVALUES_MXFP4, apply_nvfp4_scales, dequant_f32, repack, ue4m3_to_f32};
 use reference::rng::Rng;
 use rustymetal::nn::Linear;
 use rustymetal::{Array, Device, Dtype, GgufWeight};
@@ -382,6 +382,57 @@ fn nvfp4_onehot_block(elem: usize, nib: u8, d_byte: u8) -> [u8; 36] {
     blk
 }
 
+#[test]
+fn t1_nvfp4_ue4m3_shift_matches_all_scale_bytes() {
+    let raw: Vec<u8> = (0..=u8::MAX)
+        .flat_map(|d| nvfp4_onehot_block(usize::from(d) % 64, 1, d))
+        .collect();
+    let w = GgufWeight::from_blocks(&raw, GgufFormat::NVFP4, &[256, 64], Device::Gpu).unwrap();
+    let x = Array::from_slice(&[1.0f32; 64], &[1, 64], Device::Gpu).unwrap();
+    let got = x.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+    for d in 0..=u8::MAX {
+        assert_eq!(got[usize::from(d)].to_bits(), ue4m3_to_f32(d).to_bits(), "UE4M3 byte {d:#04x}");
+    }
+}
+
+#[test]
+fn t1_nvfp4_swar_half2_matches_every_nibble_at_every_position() {
+    let raw: Vec<u8> = (0..64)
+        .flat_map(|elem| (0..16).flat_map(move |nib| nvfp4_onehot_block(elem, nib, 0x40)))
+        .collect();
+    let w = GgufWeight::from_blocks(&raw, GgufFormat::NVFP4, &[64 * 16, 64], Device::Gpu).unwrap();
+    let xv: Vec<f32> = (1..=64).map(|val| val as f32).collect();
+    let x = Array::from_slice(&xv, &[1, 64], Device::Gpu).unwrap();
+    let got = x.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+    for (elem, &val) in xv.iter().enumerate() {
+        for (nib, &quant) in KVALUES_MXFP4.iter().enumerate() {
+            let want = val * f32::from(quant);
+            assert_eq!(got[16 * elem + nib].to_bits(), want.to_bits(), "E2M1 nibble {nib:#x} at element {elem}");
+        }
+    }
+}
+
+#[test]
+fn t1_nvfp4_zero_and_ftz_scale_propagate_nan() {
+    let row_s2 = f32::MIN_POSITIVE;
+    let raw = [0x00, 0x38].map(|d| nvfp4_onehot_block(19, 1, d)).concat();
+    let wg = GgufWeight::from_blocks_scaled(&raw, GgufFormat::NVFP4, &[2, 64], Device::Gpu, &[row_s2]).unwrap();
+    let wc = GgufWeight::from_blocks_scaled(&raw, GgufFormat::NVFP4, &[2, 64], Device::Cpu, &[row_s2]).unwrap();
+    let mut xv = [0.0f32; 64];
+    xv[19] = f32::from_bits(0x7fc0_0000);
+    let xg = Array::from_slice(&xv, &[1, 64], Device::Gpu).unwrap();
+    let xc = Array::from_slice(&xv, &[1, 64], Device::Cpu).unwrap();
+    let want = xc.try_gguf_matmul(&wc).unwrap().to_vec().unwrap();
+    let residual = Array::from_slice(&[0.25f32; 2], &[1, 2], Device::Gpu).unwrap();
+    let qmv = xg.try_fast_gguf_matmul(&wg).unwrap().to_vec().unwrap();
+    let add = xg.try_fast_gguf_matmul_add(&wg, &residual).unwrap().to_vec().unwrap();
+    assert_eq!(want.into_iter().map(f32::to_bits).collect::<Vec<_>>(), [0x7fc0_0000; 2]);
+    for (scale, (&qmv, &add)) in ["zero", "FTZ"].into_iter().zip(qmv.iter().zip(&add)) {
+        assert_eq!(qmv.to_bits(), 0x7fc0_0000, "{scale} scale qmv");
+        assert_eq!(add.to_bits(), 0x7fc0_0000, "{scale} scale qmv_add");
+    }
+}
+
 /// Build a 64-weight (2-block) Q8_0 raw row (`68 B`: two 34-byte blocks) with one active element
 /// at index `elem` (`0..64`, block `elem / 32`) and all other quants `0`.
 fn q80_onehot_row64(elem: usize, q: i8, d_f16_bits: u16) -> [u8; 68] {
@@ -415,7 +466,7 @@ fn t1_nvfp4_and_q80_prescale_ftz_and_overflow_witnesses_qmv_add_and_act() {
         let exact = xc.try_gguf_matmul(&wc).unwrap().to_vec().unwrap();
         assert_eq!(exact[0].to_bits(), 0x0000_0000, "NVFP4 FTZ Exact oracle must be +0.0");
         let got_qmv = xg.try_fast_gguf_matmul(&wg).unwrap().to_vec().unwrap();
-        assert_eq!(got_qmv[0], 0.0f32, "NVFP4 FTZ qmv must flush to 0.0 (not 0.5)");
+        assert_eq!(got_qmv[0].to_bits(), 0x0000_0000, "NVFP4 FTZ qmv must flush to +0.0");
 
         let rg = Array::from_slice(&[0.25f32], &[1, 1], Device::Gpu).unwrap();
         let got_add = xg.try_fast_gguf_matmul_add(&wg, &rg).unwrap().to_vec().unwrap();

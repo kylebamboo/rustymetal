@@ -397,11 +397,23 @@ Both formats use `(NR, NSG) = (2, 4)` for `act`. For `qmv` and `qmv_add` the sch
 [Dispatch](../../crates/rustymetal/src/eval/fast_quant.rs)
 
 In safe math, Q8_0 multiplies the widened signed byte by the f16 block scale widened to f32 before
-the activation dot. NVFP4 forms `sc_raw = t1_ue4m3_to_f32_half(d) * row_scale_2` and converts
-exponent-zero results to signed zero before multiplying the decoded nibbles by that scale.
-The activation dot consumes these pre-scaled weights. The directed F32 regressions cover scale
-underflow for NVFP4 and unscaled-product overflow for both formats across `qmv`, `qmv_add`,
-and `act`. General Fast to Exact comparisons use tolerances.
+the activation dot. NVFP4 decodes each E2M1 pair into a `half2` whose values are the signed
+`kvalues_mxfp4` integers scaled by 2^-15. The FP16 bit shift for UE4M3 followed by widening and
+multiplication by 128 matches the reference scale decoder for all 256 bytes.
+
+For each 16-weight dot, NVFP4 applies `sc = ftz(ue4m3(d) * row_scale_2)` and multiplies the dot
+by `(sc * 32768.0f)` in safe math. FTZ converts exponent-zero scales to signed zero before the
+compensating multiplication, and the final multiply preserves IEEE `0.0 * NaN`. The magnitude
+of the scaled dot is bounded by `(192 / 32768) * max(abs(x))`, so accumulation before the scale
+is applied cannot overflow for finite activations. The factoring window is `abs(sc) < 2^112`
+and each nonzero activation has `abs(x) >= 2^-111`. Within that window the compensating scale
+stays finite, and each nonzero product with a scaled nibble is at least f32 minimum normal.
+Outside this window the extra scale can overflow or intermediate activation products can flush
+to zero. Cancellation and summation order still affect rounding.
+
+The directed F32 regressions cover NVFP4 scale underflow and overflow witnesses for both
+formats across `qmv`, `qmv_add`, and `act`. Fast to Exact tolerances for F32, F16, and BF16
+are respectively `5e-4 / 3e-3 / 2e-2` for NVFP4 `qmv` and `5e-4 / 6e-3 / 3e-2` for `act`.
 [Q8_0 shader](../../crates/kernels/src/msl/fast/gguf_q80_t1.metal) · [NVFP4 shader](../../crates/kernels/src/msl/fast/gguf_nvfp4_t1.metal) · [Regression tests](../../crates/rustymetal/tests/nvfp4_u8meta_and_q8_il.rs)
 
 ### Tile staging and spill evidence
