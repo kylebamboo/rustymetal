@@ -4,6 +4,7 @@ Companion area contract to [FP_CONTRACT.md](FP_CONTRACT.md) covering determinist
 1. Multimodal tower stripping & wrapper normalization (`rustymetal prune strip-vision` and `rustymetal hf-to-gguf --text-only`).
 2. Router-Weighted Expert Activation Pruning (`REAP`) calibration collection (`rustymetal prune reap-collect`) and raw-byte expert slicing (`rustymetal prune reap-slice`).
 3. Dense MLP intermediate-width Delta-Ridge pruning (`rustymetal prune width-ridge` and `reference::cholesky` / `rustymetal::prune_ridge`).
+4. Pre-output attention gate folding with Exact trial forwards and T0 gate statistics and KL (`rustymetal prune fold-gates`).
 
 ---
 
@@ -155,3 +156,54 @@ All three T0 solver kernels in `reference::cholesky` (`rustymetal::prune_ridge`)
    - **Down-projection bias re-fit (`down_proj.bias`):** when the layer's `down` linear has a `[d_model]` bias and the layer has pruned columns ($|P| > 0$), the bias is re-fitted so the pruned MLP's mean output is unchanged. With $w_t = \alpha_t^2$ ($\alpha_t$ the `post-norm` scale, else $1$), $n = \sum_t w_t$, $m_z[s] = \frac{1}{n}\sum_t \alpha_t z_{t,s}$, $m_r[m] = \frac{1}{n}\sum_t \alpha_t r_{t,m}$ where $r_t = Z_P W_{\text{old},P}^T$, and $\text{dot}_m = \sum_s (W_{\text{new}}[m, s] - W_{\text{old}}[m, S[s]]) \, m_z[s]$ (using the stored/reloaded $W_{\text{new}}$):
      $$\Delta b[m] = m_r[m] - \text{dot}_m, \qquad b_{\text{new}} = \text{f64}(b_{\text{old}}[m]) + \Delta b[m] \xrightarrow{\text{RNE}} f32 \xrightarrow{\text{file\_dt.store}} \text{stored}$$
      (non-finite $\Delta b$ / pre- or post-narrow bias fails closed with `E3.11`; GGUF `ffn_down.bias` / HF `down_proj.bias`, written with `down_bias_bytes` and the same `file_dt`/`model_dt` pair as the weight). The re-fit is skipped ($\Delta b = 0$) when no bias exists or nothing is pruned.
+
+
+## 6. Attention gate folding and Exact KL ratchet
+
+- **Admission and order.** Muse-Glimmer and MiniCPM5 GGUFs and Qwen3.5 dense
+  or MoE HF Safetensors supply candidates from their currently gated attention
+  blocks. Qwen3.5 recurrent layers are skipped. Candidate validation precedes the
+  trial limit and requires a float output projection unless dequantization is
+  enabled. Each line of calibration text is encoded without added special
+  tokens, filtered and split into at most 128 tokens per sequence. Calibration
+  and trials require Exact execution, attention and matmul.
+- **Gate statistics.** On the original model, take the incoming residual through
+  the block’s input norm. Use the Muse standalone or fused gate projection, or
+  the trailing `head_dim` rows of each packed query/gate head. Widen the raw gate
+  to F32, run `sigmoid_f32` and cast back to the normalized input dtype. In
+  token order, update each channel’s host F64 Welford mean and `M2` using
+  `delta = x - mean`, `mean += delta / n`, `M2 += delta * (x - mean)`.
+  Divide the sum of the channel `M2` values by `n * width` for the layer’s mean
+  population variance. Try candidates in ascending variance, breaking ties by
+  ascending physical layer index.
+- **Trial projection.** Remove the gate from the forward, keeping only the
+  query rows in each packed head. For output weight column `j`, compute each
+  replacement element as `f32(f64(w) * mean[j])` and cast to its serialized
+  dtype before casting to the trial projection dtype. The output bias is copied.
+  Quantized GGUF output weights are dequantized to F32 and serialized as F32.
+  Quantized HF output weights are dequantized and serialized in the activation
+  dtype.
+- **KL and rollback.** For each calibration token compute
+  `KL(P_base || Q_trial)` from the original and trial F32 logits, using
+  `reference::kl::kl_divergence_logits_t0_shifted`. For each nonempty, finite,
+  equal-width logit row, compute `(f64(x_i) - max) - ln(sum_j exp(f64(x_j) - max))`
+  for each distribution. The owned F64 exp and ln operate with ascending
+  vocabulary scans. Sum `exp(lp_i) * (lp_i - lq_i)` in vocabulary order when
+  `exp(lp_i) > 0`, then clamp a negative row result to zero. Accumulate rows in
+  sequence and token order in F64 and divide by the total token count to get
+  mean nats per token. Accept a finite mean at or below the cumulative limit
+  when its signed increase over the last accepted mean (initially zero) is at
+  or below the per-layer limit. A rejection or evaluation error restores the
+  trial’s previous QKV, output projection and gate state.
+- **Publication.** GGUF emits one file with a per-layer boolean
+  `{arch}.attention.attn_gate_folded` marker and drops the folded gate tensors
+  and stale output scale sidecars. HF copies query-row spans into staged shards,
+  updates `attn_gate_folded` in the text config and rebuilds the shard index
+  before publishing the new directory. It discovers the input shards before
+  calibration. Dry runs skip publication.
+
+[CLI flags](CLI_REFERENCE.md#85-rustymetal-prune-fold-gates) ·
+[Fold implementation](../crates/rustymetal/src/prune/fold_gates.rs) ·
+[Checkpoint I/O](../crates/rustymetal/src/prune/fold_gates_io.rs) ·
+[KL ratchet](../crates/rustymetal/src/prune/ratchet.rs) ·
+[Shared KL reference](../crates/reference/src/kl.rs).

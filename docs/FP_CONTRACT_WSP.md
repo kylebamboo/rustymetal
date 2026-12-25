@@ -265,7 +265,8 @@ original GGUF block index. LFM2 expands each physical layer into a mixer at
 
 ## 6. Landed `wsp::guards` T0 Acceptance Guards (`80a7659db3e6`)
 
-`crates/rustymetal/src/wsp/guards.rs` runs strictly on host `f64` (**T0 across machines**): zero
+`crates/rustymetal/src/wsp/guards.rs` delegates the log-softmax and KL primitives to
+`reference::kl`. The guard runs strictly on host `f64` (**T0 across machines**): zero
 platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_f64, ln_f64}` and
 `reference::ops::sqrt_f64`, and fixed ascending index accumulation:
 
@@ -1084,8 +1085,9 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   supported entries as ordered `AddLowRank` ops. The loader detaches mapped float targets
   by entry kind and layer. Attention readout entries request attention detach, dense and
   shared-expert down projections request FFN detach, and entries without an in-memory
-  column target request both before application validates their support. The CLI uses
-  unit gains and skips MTP. On a pristine model the digest is derived from the applied ops
+  column target request both before application validates their support. In-place CLI
+  replay skips MTP. Serve resolves the generic bundle’s region gains from its WSP scale
+  flags, with unit gains as the default. On a pristine model the digest is derived from the applied ops
   and session floor, so serving and LoRA resume use the same provenance path as JSON replay.
 - Successful applies and weight or op rollbacks advance `wsp_edit_epoch` using wrapping addition.
   A possibly dirty write failure invalidates the digest and also advances the epoch. Recovery
@@ -1096,6 +1098,45 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 - `serve` folds `;wsp=<64-hex>` into both `serve::slot_store::model_fingerprint` and
   `serve::loader::persist_for` (and single-model `model_id`) before warmup and
   `DiskPromptCache::open`, preventing stale unpatched `W0` `.rmxkv` cache hits.
+
+#### 11.3.1 Read-only GLM-5 serving overlay
+
+A Safetensors patch with `rustymetal.format = "wsp-lowrank-edit-v1"` takes the
+serving overlay path. A Safetensors base is checked against the bundle's W0
+identity, first from headers at CLI/router preflight and again during mount.
+On GGUF the mount uses live target geometry without a Safetensors identity.
+The loader hashes and parses the same byte buffer from one open file.
+
+- The loader resolves trunk targets by physical block and live DSA/KDA output,
+  dense MLP down or shared-expert down geometry. The final adapter check
+  requires expert-packed factors for routed modules, so a nonzero-gain
+  `dense_mlp` bundle entry with two-dimensional factors cannot be mounted as a routed expert down adapter.
+  MTP target indices start at
+  the trunk layer count and accept DSA output or shared-expert down. The mount
+  rejects repeated or aliased live targets, including at zero gain.
+- F32 factors are `P[out, r]` and `Q[in, r]`. Mount places `A = Qᵀ` and `B = P`
+  into the regular additive adapter forward. For nonzero resolved F32 gain
+  `s`, it computes
+  `R_dt(f32(base) - (((f32(x) @ Aᵀ) @ neg(B)ᵀ) * s))`. This applies
+  `s·P·Qᵀ` as an additive weight delta through the forward graph. Negative
+  gains are allowed and zero gains omit the slot after validation. Missing
+  MTP blocks are allowed when MTP was explicitly disabled or a separate draft
+  path was selected. In that case the loader still checks factor geometry
+  within the bundle and finite values, then skips live MTP checks.
+- Mount requires a loaded GLM-5 backend (the internal backend also hosts
+  Kimi-Linear). It refuses an F32-residual model, an installed LoRA
+  adapter, or a model with WSP mutation or digest provenance. It installs a
+  static adapter set without changing base weight storage or the base model's
+  WSP mutation state. The JSON/generic-bundle replay API refuses this format.
+- The adapter identity combines the bundle file SHA-256 with loop, coda and MTP
+  scale bits, each narrowed to finite F32 and normalized to positive zero if
+  zero. RAM KV namespaces use the adapter key. The slot and disk prompt-cache
+  model ID includes `;lowrank=<64-hex-file-sha256>@<loop_hex>,<coda_hex>,<mtp_hex>`
+  with eight hex digits per scale.
+
+[Mount and persistence setup](../crates/rustymetal/src/serve/wsp_mount.rs) ·
+[Factor checks and cache identity](../crates/rustymetal/src/wsp/lowrank_mount.rs) ·
+[Forward hooks](../crates/rustymetal/src/nn/adapt.rs).
 
 ## 12. AlphaEdit Null-Space Projection, `.cov` Cache, `AddLowRank` (`edits.json` v3) & Path 1 Addendum
 

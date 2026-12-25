@@ -124,8 +124,13 @@ activation dtype (`f32` for quantised-embedding GGUF files or `--f32-residual`; 
        retained logical position `p_k` maps to gradient row `p_k % cap`.
    - A cached local logical slot stores K/V in a [model-defined SWA ring](fp-contract/kvcache.md#model-defined-swa-rings).
      Exact and Fast rel-sink kernels use logical positions for the mask, relative bucket, and
-     softmax order. At wrap, key and value loads map position `p_k` to `p_k % R`.
-     Global slots retain full K/V.
+     softmax order. A wrapped load maps logical position `p_k` to physical row `p_k % R`.
+     The Exact tiled score pass computes each visible key's physical row once
+     and shares it across lanes during the head-dimension loop. The standard
+     and wide PV passes start a physical row cursor at `w_0 % R`, advance it
+     through contiguous batches and wrap inside a batch at the seam. K/V
+     accumulation follows logical order. Global slots retain full K/V.
+     [Exact Metal kernels](../crates/kernels/src/msl/rel_sink_attention.metal).
    - Output gate and post-attention shortconv:
      - `gated = attn_ctx * R_dt(sigmoid_f32(f32(linear(attn_gate, inp_q))))`.
      - `attn_out = convolve(linear(attn_output, gated), attn_post_conv, None)`.

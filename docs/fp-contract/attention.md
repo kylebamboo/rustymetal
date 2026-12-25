@@ -32,6 +32,9 @@ including every intermediate rounding R = store-then-load in the dtype:
   256-key blocks, D up to 512, fully masked rows and inputs at odd offsets. Dropping the rounding
   of p is detected.
 
+For Inkling 2’s Exact tiled relative-sink attention, see the
+[visible key, softmax and ring indexing contract](../FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks).
+
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
 An **opt-in** attention mode (`AttnImpl::Flash`, `generate --attn flash`). It is never the default, and the

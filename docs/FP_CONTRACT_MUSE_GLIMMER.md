@@ -94,6 +94,10 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
    $$a_{\mathrm{gated}} = R_{\mathrm{dt}}(a \cdot g)$$
 6. **Output projection, post-attention norm ($\varepsilon_{\mathrm{post}} = 10^{-8}$), and residual**:
    $$y_o = \mathcal{L}_O(a_{\mathrm{gated}})$$
+   A true entry in `muse-glimmer.attention.attn_gate_folded` tells the GGUF
+   loader to omit the gate on that layer and apply its folded output projection
+   directly to the attention result.
+   [Gate folding contract](FP_CONTRACT_PRUNE.md#6-attention-gate-folding-and-exact-kl-ratchet).
    $$u = R_{\mathrm{dt}}\!\left(x^{(i)} + \mathrm{rms\_norm}(y_o, w_{\mathrm{post\_attn\_norm}, i}, \varepsilon_{\mathrm{post}})\right)$$
 7. **Pre-FFN norm ($\varepsilon_{\mathrm{pre}}$), SwiGLU FFN, post-FFN norm ($\varepsilon_{\mathrm{post}} = 10^{-8}$), and residual**:
    $$h_f = \mathrm{rms\_norm}(u, w_{\mathrm{ffn\_norm}, i}, \varepsilon_{\mathrm{pre}})$$

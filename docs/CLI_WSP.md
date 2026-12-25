@@ -174,7 +174,7 @@ alternative `--kv-axioms` input. Supply exactly one of `--contrastive-spans`,
 | `--save-checkpoint <dir>` | none | Export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, streaming, stamping `__metadata__["rustymetal.wsp_patch_sha256"]` on modified shards for nonempty edit logs); prints `<edits.json path>` then `checkpoint: <dir>`. Refused fail-closed (`exit(2)`) on quantized/mixed HF checkpoints. |
 | `--allow-routed-experts` | off | Opts in to routed-expert edits and JSON replay from `--wsp-patch` or `--session-state`. See [routed-expert edits and replay](#routed-expert-edits-and-replay). |
 | `--session-state <path>` | none | Persistent `session.json` (`schema_version: 1`) carrying header-only `W0Identity`, 16-char hex `f64` MGS bases and `collinearity_floor`, and ordered `ops[]`. Resumes if present (verifying `W0Identity`, replaying `ops[]`, restoring bases 0-ULP without re-MGS); writes state atomically after guard acceptance and successful report and checkpoint/GGUF output, with zero open snapshots. Guard rejection or export failure leaves the prior state file intact. Mutually exclusive with `--wsp-patch` (`--wsp-patch cannot combine with --session-state`, `exit(2)`). Requires a dense float or Inkling 2 HF safetensors `--model` directory. |
-| `--wsp-patch <path>` | none | Read-only in-memory WSP overlay (`edits.json` v2/v3, `session.json` v1, or `edit.safetensors` low-rank spine bundle) replayed onto `W0` after `LlamaModel::load` (zero shard clones; installs no MGS basis; replays `session.json` with its saved `collinearity_floor`). Mutually exclusive with `--session-state` (`exit(2)`) and cannot be combined with `--save-checkpoint` or `--save-gguf` (`--wsp-patch cannot be combined with --save-checkpoint or --save-gguf; use --session-state for cumulative export`, `exit(2)`). Requires dense float `F32`/`F16`/`BF16` safetensors or Inkling 2 HF safetensors (`--wsp-patch requires dense float F32/F16/BF16 safetensors (GGUF/quantized unsupported)`, `exit(2)`). Also supported on `rustymetal generate`, `rustymetal serve` (plus `"wsp_patch"` in `--models-config`, folding `;wsp=<64-hex>` into KV-cache fingerprints pre-`DiskPromptCache::open`), and `rustymetal lora-train` (refusing `--save-merged` with `--wsp-patch cannot be combined with --save-merged yet; export patched base via rustymetal wsp apply-edits first`, `exit(2)`). |
+| `--wsp-patch <path>` | none | Read-only in-memory WSP overlay (`edits.json` v2/v3, `session.json` v1, or `edit.safetensors` low-rank spine bundle) replayed onto `W0` after `LlamaModel::load` (zero shard clones; installs no MGS basis; replays `session.json` with its saved `collinearity_floor`). Mutually exclusive with `--session-state` (`exit(2)`) and cannot be combined with `--save-checkpoint` or `--save-gguf` (`--wsp-patch cannot be combined with --save-checkpoint or --save-gguf; use --session-state for cumulative export`, `exit(2)`). Requires dense float `F32`/`F16`/`BF16` safetensors or Inkling 2 HF safetensors (`--wsp-patch requires dense float F32/F16/BF16 safetensors (GGUF/quantized unsupported)`, `exit(2)`). Also supported on `rustymetal generate`, [`rustymetal serve`](SERVE_REFERENCE.md#weight-space-patches), and `rustymetal lora-train` (refusing `--save-merged` with `--wsp-patch cannot be combined with --save-merged yet; export patched base via rustymetal wsp apply-edits first`, `exit(2)`). |
 | `--save-gguf <file>` | none | Same mutual exclusion and `.gguf` `--model` requirement as `auto-deloop`. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
 | `--low-mem` | off | Cap the idle Metal buffer pool at `256 MiB` before model load. |
@@ -601,5 +601,21 @@ the eigenvalues retained for nonfinal visits.
 Successful runs print JSON with the format, output path, rank, target count,
 `w0_sha256`, execution mode, slot bytes, and peak tracked accumulator bytes.
 This format has its own Rust loader, `wsp::load_lowrank_edit_v1`. Existing
-`apply-edits` and `--wsp-patch` read the edit formats described in their own sections.
+### Serve a discovered low-rank overlay
+
+Mount the discovery output directly on a compatible GLM-5 server.
+
+```sh
+rustymetal serve --wsp-patch edit.safetensors --wsp-scale 0.5 --wsp-mtp-scale 0 model.gguf
+```
+
+`wsp-lowrank-edit-v1` mounts a server-wide inference overlay with independent
+loop, coda and MTP gains. On HF Safetensors, the W0 digest must match the loaded
+base. On GGUF, serve checks the target shapes against the loaded model.
+Use `--no-mtp` to skip loading and validating against live MTP blocks when
+running without MTP. The bundle still undergoes file-level factor validation.
+Use the corresponding `wsp_patch` and `wsp_*scale` fields with
+[`--models-config`](SERVE_ROUTER.md). The generic in-place replay loader rejects
+this discovery format. [Serve flags](SERVE_REFERENCE.md#weight-space-patches) ·
+[Overlay contract](FP_CONTRACT_WSP.md#1131-read-only-glm-5-serving-overlay).
 See the [discovery contract](FP_CONTRACT_WSP.md#14-streaming-contrastive-discovery-wsp-discover).

@@ -7,6 +7,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `prune fold-gates` folds pre-output attention gates on Muse-Glimmer and MiniCPM5 GGUFs and Qwen3.5 HF Safetensors under Exact per-layer and cumulative KL limits. [Prune CLI](docs/CLI_REFERENCE.md#85-rustymetal-prune-fold-gates)
+- `serve --wsp-patch` mounts `wsp-lowrank-edit-v1` on GLM-5 GGUF and HF Safetensors, including live MTP projection targets. Region gains are configurable and part of the KV namespace. [Serving reference](docs/SERVE_REFERENCE.md#weight-space-patches)
+
 - Gemma 4, Muse Glimmer, and Inkling 2 bound local KV storage with per-slot sliding-window rings. Version-1 cache files preserve the ring geometry and cursor, and restore accepts older flat K/V files. [KV contract](docs/fp-contract/kvcache.md#model-defined-swa-rings)
 - Fast speculative verify widens dense multi-query flash decode to 2–15 rows, packed Q8 split-K to 15 rows, and contiguous TurboQuant decode to 16 rows. [Flash dispatch](docs/FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact)
 - MiniCPM5, looped Nanbeige, and gpt-oss support LoRA, DoRA and IA³. Adapter activation checkpointing covers those models and Llama 4. [Adapter contract](docs/fp-contract/lora.md#architecture-specific-adapter-behavior)
@@ -88,6 +91,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - Fast Q4_K single-token decode (`de8c5bfa`, then `0db5743a`): dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal` now use 8 lanes per super-block, `uint4` loads, no lane shuffles, and a localized per-super-block pairwise regroup ([fp-contract/fast_q4k.md](docs/fp-contract/fast_q4k.md), [QUANT_LAYOUT.md](docs/QUANT_LAYOUT.md)). `spillcheck` asserts 614 decode kernel names and 612 without simdgroup bf16 (`crates/kernels/src/bin/spillcheck.rs`; 601 / 599 before the Gemma 4 C1 kernels).
 
 ### Changed
+
+- Exact Inkling 2 relative-sink attention computes physical key rows before the tiled score loop and advances a physical row cursor through PV reads across the KV ring seam. [Inkling 2 contract](docs/FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks)
 
 - Eligible Fast dense GGUF prefill uses `mm32` for F16 and BF16 output with
   1–512 batch-inclusive coarse tiles when split-K is not selected.

@@ -114,7 +114,12 @@ When a WSP overlay replays at least one operation, its digest is included as
 `wsp=<64-hex>` in the fingerprint and in the model identity. The digest includes the effective
 `collinearity_floor` when it differs from the default. Saved slots and disk prompt caches are
 matched against this identity, so unpatched and differently patched models have separate cache
-entries. [WSP contract](FP_CONTRACT_WSP.md)
+entries. A mounted GLM-5 low-rank overlay adds
+`;lowrank=<64-hex-file-sha256>@<loop>,<coda>,<mtp>` to the model identity
+used by both slot persistence and the disk prompt cache. Each region is the
+eight-digit hex encoding of its resolved F32 scale bits, with negative zero
+normalized to positive zero. RAM Radix also keys reuse by the static overlay.
+[WSP contract](FP_CONTRACT_WSP.md#1131-read-only-glm-5-serving-overlay).
 
 The KV array reader validates each shape before allocating storage and checks its stride span
 against `2^32 - 1`, counting zero-sized dimensions as one for that check. Valid trimmed tensors

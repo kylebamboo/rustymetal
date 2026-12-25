@@ -21,6 +21,9 @@ Every merge operation is an ordinary `Array` graph evaluated on `model.device`, 
 
 ## 1. Fail-Closed Preconditions & Atomicity
 
+GLM-5 refuses LoRA merge. Its supported projection adapters run on the
+[inference path](fp-contract/lora.md#architecture-specific-adapter-behavior).
+
 1. **Dense float weights required:**
    - Every weight in `model` must be a dense floating-point tensor (`Linear::Dense` or `Experts::Dense` with
      `Dtype::F32`, `Dtype::BF16`, or `Dtype::F16`).
