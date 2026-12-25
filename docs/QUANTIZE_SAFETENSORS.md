@@ -290,11 +290,16 @@ shared list. `ReplacingFile` renames the completed GGUF over the destination and
 removes its partial file on a returned conversion error.
 
 `quantize --input <dir> --type q4_k_m` quantises the lossless conversion (F16 if every matrix is
-F16, BF16 if every one is BF16, else F32) one tensor at a time as it is read from the
-memory-mapped shards (`gguf_quantize::HfSource`, a `QuantSource` like an opened GGUF file), with no
-intermediate file. The output is byte-identical to converting to a GGUF file and quantising that
-(test `quantize_hf_stream`: synthetic llama with permuted Q/K, Llama 3.1 `rope_freqs`, qwen2,
-qwen3 with mixed dtypes, Qwen3-MoE with v5 3-D experts, Qwen3.5 and Qwen3.5-MoE; K-quant mixes,
+F16, BF16 if every one is BF16, else F32) directly from `gguf_quantize::HfSource` with no
+intermediate file: standard architectures read one tensor at a time from memory-mapped shards and
+stream 3-D expert layouts (`ExpertStack2D`, `ExpertSlice3D`, and non-Llama 3-D `Direct`) in bounded
+row slabs (`SLAB_BUDGET = 1536 MiB`), while NemoChonk directories route through `NemoChonkSource`
+(positioned `FileExt::read_exact_at` reads, zero `mmap`, `128 MiB` source slabs; `ple_export != PleOnly`).
+Disk GGUF inputs likewise stream through header-only positioned reads (`DiskGguf`, zero Metal buffers).
+In all cases 3-D per-expert imatrix weights index each row by its global expert slice, so the output is
+byte-identical to converting to a GGUF file and quantising whole tensors
+(test `quantize_hf_stream` & `expert_slabs_match_whole_tensor_bytes_across_formats_and_imatrix`: synthetic llama with permuted Q/K, Llama 3.1 `rope_freqs`, qwen2,
+qwen3 with mixed dtypes, Qwen3-MoE with v5 3-D experts, Qwen3.5 and Qwen3.5-MoE, and NemoChonk; K-quant mixes,
 pure, legacy, imatrix types, `--tensor-type` / `--output-tensor-type`; 1 and 3 threads); the result
 equals `convert_hf_to_gguf.py --outtype f16|bf16` + `llama-quantize` for F16/BF16 checkpoints. The
 measurements below were taken with `llama-quantize` 1.1.1 (historical). The pinned reference is now

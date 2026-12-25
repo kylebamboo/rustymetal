@@ -11,7 +11,12 @@ reference-model weights**.
 
 A proposed DPO update with a non-finite reported loss or gradient norm returns
 `Error::Internal` before committing the adapter, optimizer, or dropout step.
-See [trainer commit checks](FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
+It also evaluates and resolves the proposed low-rank delta norm summary (and any
+configured `--max-lora-frob` symmetric clamp) before committing parameters,
+optimizer state, or `dropout_step`, aborting on a non-finite Frobenius maximum
+or uncertified clamp; see
+[low-rank delta norm and symmetric clamp](FP_CONTRACT_DORA.md#4-low-rank-delta-norm-and-symmetric-clamp)
+and [trainer commit checks](FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
 With activation checkpointing enabled, or on Nanbeige with `loops > 1`,
 `DpoTrainer::eval_batch_grad` runs the chosen and rejected backwards separately and adds the
 rejected cotangent to the chosen cotangent in that order (`rejected + chosen`). See the

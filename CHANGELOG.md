@@ -7,6 +7,26 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Low-rank Trace-Gram delta norm telemetry (`max_frob`, `rms_frob`, `clamped`) and
+  optional symmetric clamping (`--max-lora-frob X`, `--max-lora-frob-mode abs|rms`) on
+  `lora-train` and `dpo-train` (`LoraTrainer` / `DpoTrainer` `with_delta_norm_clamp`,
+  `DeltaNormClamp`, `DeltaNormMode`). Resolves ambiguous, range-limited, or cancelling
+  slices on the host via F64 Householder thin QR and Shewchuk exact dot expansions without
+  materializing dense deltas, refuses clamps with IA³ adapters, and aborts before commit on
+  non-finite norms or uncertified clamps.
+  [Delta norm contract](docs/FP_CONTRACT_DORA.md#4-low-rank-delta-norm-and-symmetric-clamp) ·
+  [CLI flags](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags)
+- NemoChonk REAP calibration (`prune reap-collect`) and raw-byte trunk slicing
+  (`prune reap-slice`) for GGUF and HF Safetensors: taps latent trunk experts while
+  preserving inline MTP blocks verbatim, slices NemoChonk HF router/scale companions,
+  validates preserved MTP router/expert counts against `nemochonk.mtp.expert_count`, and
+  records `nemochonk.mtp.expert_count` on output. Direct GGUF and HF quantization
+  (`DiskGguf`, `HfSource` / `NemoChonkSource`) now streams 3-D expert tensors in bounded
+  row slabs while preserving per-expert imatrix weights, and low-occupancy Fast QSA decode
+  (`base_tgs <= 4`) raises the split-K ceiling to 64 splits (`min_keys = 16`).
+  [Prune contract](docs/FP_CONTRACT_PRUNE.md) ·
+  [NemoChonk contract](docs/FP_CONTRACT_NEMOCHONK.md) ·
+  [Quantization contract](docs/FP_CONTRACT_GGUF_QUANT_EXT.md)
 - Sealed Block-H64 global KV (`--kv-quant auto|tq4|tq-k4v2|tq-k3v2`) and load-time KV quantisation policy (`solve_auto_kv`, `resolve_kv_at_load`). Eligible models (`Standard`, `Qwen35Hybrid`, `MiniCpm5`, `Gemma4`, `MuseGlimmer`, `Inkling2`) keep 16 lossless 16-bit sink rows, irrevocable 64-token mean-centered/H64-rotated sealed blocks (`K4V4`, `K4V2`, `K3V2`), and an 80-row 16-bit live tail (supporting up to 16 speculative verify rows without sealing draft rows) on global layers while keeping model-defined SWA rings lossless 16-bit. Includes T2 `kv_sealed_tq4.metal` (0-ULP GPU == CPU), T1 `flash_decode_sealed_tq4_t1.metal` / `flash_prefill_tq4_t1.metal` (`Domain::SealedTq4Fast`), Muse gated sealed decode, Inkling 2 relative-bias zero-sink sealed attention, and version-3 KV state persistence (`v3;` + `;tq4_schema=sealed_bms_h64_v1`, tag `3` sealed planes, v3 SWA rejected-row scrubbing, and per-slot geometry validation). [KV contract](docs/fp-contract/kvcache.md#sealed-block-h64-global-kv) · [TQ4 contract](docs/FP_CONTRACT_TQ4.md) · [CLI reference](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference) · [Persistence](docs/SERVE_PERSISTENCE.md#file-format-and-fingerprint)
 
 - Target-conditioned sidecar speculative drafting and distillation (`rustymetal draft-train`

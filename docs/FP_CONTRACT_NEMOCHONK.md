@@ -224,8 +224,15 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
         `-0.0 == +0.0`, `NaN` last, selected indices emitted in ascending order.
 - **NoPE MQA (`16` Q / `1` KV, `D = 256`):**
   - Scale `1.0 / sqrt(256.0) = 0.0625`.
-  - Uses `sparse_gqa_attention_cached_with` (`Prim::QsaAttention` when `Gathered`, exact causal
-    attention when `AllCausal`).
+  - Uses `sparse_gqa_attention_cached_with` (`Prim::QsaAttention` in Exact mode or
+    `Prim::FastQsaAttention` in Fast mode when `Gathered`; exact causal attention when `AllCausal`).
+  - **T1 split-K occupancy rule (`eval/fast_attn.rs` `encode_qsa_gpu`):** With `g = H / H_kv` and
+    `base_tgs = T_q * B * H_kv * ceil(g / 8)`, low-occupancy calls (`base_tgs <= 4`, including
+    `16Q/1KV` decode at `B = 1, T_q <= 2`) use `min_keys = 16` (one `BC = 16` tile) and
+    `max_splits = 64` (reaching `128` TGs for `16Q/1KV` with `2048` keys); higher occupancy uses
+    `(min_keys, max_splits) = (64, 32)`. `max_useful_splits = clamp(max_keys / min_keys, 1, max_splits)`,
+    and when `base_tgs < 256 && max_useful_splits > 1`,
+    `n_splits = clamp(min(ceil(256 / max(base_tgs, 1)), max_useful_splits), 2, max_splits)`, else `1`.
 
 ---
 
@@ -238,10 +245,18 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
   - GDP-3 recurrent state (`S` FP32 `[H, 64, 128]` + 3-row `conv` `[3, conv_dim]`):
     **`~27.0 MiB` Nano** (`24.0 MiB` `S` + `~3.0 MiB` `conv`) / **`~56.25 MiB` Flash** (`50.0 MiB` `S`
     + `~6.25 MiB` `conv`).
-- **`hf_to_gguf` `0-ULP` & streaming rules:**
+- **`hf_to_gguf` & direct quantization streaming rules (`0-ULP`):**
   - Zero `mmap`, zero `unsafe`: parse safetensors headers via plain `std::fs::File`, read tensor
-    payloads via offset-sorted `FileExt::read_exact_at` into slabs `<= 1.5 GiB` through chunked
-    `GgufWriter::begin_tensor` / `write_tensor_chunk` / `end_tensor`.
+    payloads via offset-sorted `FileExt::read_exact_at` into bounded slabs (`SLAB_BUDGET_BYTES = 128 MiB`
+    per source slab in `hf_to_gguf/nemochonk/io.rs`; overall quantizer 3-D expert slab budget `1536 MiB`
+    in `gguf_quantize.rs`) through chunked `GgufWriter::begin_tensor` / `write_tensor_chunk` / `end_tensor`.
+  - `NemoChonkSource` (`hf_to_gguf/nemochonk.rs`) also backs `gguf_quantize::HfSource` (when
+    `ple_export != PleOnly`), so `rustymetal quantize --input <nemochonk-hf-dir>` streams 3-D expert
+    rows directly through the existing quant encoders without materializing a full expert tensor or
+    intermediate GGUF, preserving per-expert imatrix weights and whole-file byte parity with
+    two-step convert-then-quantize ([FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) §4).
+  - Structural REAP calibration (`reap-collect`) and raw-byte trunk slicing (`reap-slice`) preserve
+    inline MTP blocks and validate `nemochonk.mtp.expert_count`; see [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md) §§2–4.
   - Skip `*.qscale_weight` ONLY when paired `<base>.weight` is `BF16`/`F16`/`F32` (never multiply
     `W * qscale_weight`); verify BF16 finiteness directly on raw `u16` (`(bits & 0x7f80) != 0x7f80`,
     `0-ULP` copy). Emit once to stderr:
@@ -272,6 +287,9 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
     register-spill flags separately against the same-named baseline pipeline. Neither
     flag may change from 0 to 1.
   - T1 FP32 DSA decode (`t1_dense_mv_kc_{m4,m8}_f32`): 100% FP32 accumulation (`0` `half`).
+  - T1 low-occupancy `FastQsaAttention` split-K (`16Q/1KV, D = 256, keys = 2048`, `Tq in {1, 2, 3}`
+    with full and partial row counts): `tests/attention_fast/main.rs` checks
+    `abs(got - ref) <= 2e-2 + 2e-2 * abs(ref)` against Exact.
 
 `spillcheck` reports `kernelRegisterSpill` and `kernelThreadInvariantRegisterSpill`
 separately and exits with status 1 if either flag is set on any audited pipeline.

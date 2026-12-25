@@ -147,7 +147,11 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      identity (`(-0.0) + acc == acc`), `Prim::QsaAttention`, tiled multi-query prefill, uncached full
      forward, and single-token decode are 0-ULP bit-identical. The same cached shape with `fast`
      set uses `Prim::FastQsaAttention` (`t1_attn_qsa`, `t1_attn_qsa_splitk`, `t1_attn_qsa_reduce`
-     in `fast/qsa_attn_t1.metal`).
+     in `fast/qsa_attn_t1.metal`), where `eval/fast_attn.rs::encode_qsa_gpu` selects
+     `(min_keys, max_splits) = (16, 64)` when `base_tgs = T_q * B * H_kv * ceil((H / H_kv) / 8) <= 4`
+     and `(64, 32)` otherwise, computing `max_useful_splits = clamp(max_keys / min_keys, 1, max_splits)`
+     and `n_splits = clamp(min(ceil(256 / max(base_tgs, 1)), max_useful_splits), 2, max_splits)` when
+     `base_tgs < 256 && max_useful_splits > 1` (else `1`).
 
 ---
 
