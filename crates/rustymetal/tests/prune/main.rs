@@ -10,6 +10,8 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+mod prune_io_and_math_boundaries;
+
 mod reap;
 mod reap_edge;
 mod ridge_cholesky;

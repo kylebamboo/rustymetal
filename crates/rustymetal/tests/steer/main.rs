@@ -20,6 +20,8 @@ use std::sync::RwLock;
 mod core;
 mod models;
 mod mutations;
+mod steer_and_abliterate_boundaries;
+
 
 /// Shared read lock for normal GPU tests; exclusive write lock for dispatch-counting tests.
 static GPU_LOCK: RwLock<()> = RwLock::new(());
