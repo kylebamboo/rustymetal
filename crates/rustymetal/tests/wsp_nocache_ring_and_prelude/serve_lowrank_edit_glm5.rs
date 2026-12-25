@@ -33,7 +33,6 @@ use rustymetal::{Array, Device, Error, ExecMode, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::mpsc;
 
 fn det_arr(seed: u64, shape: &[usize], scale: f32, bias: f32, dev: Device) -> Result<Array> {
@@ -363,6 +362,7 @@ fn run_trunk_and_mtp(model: &LlamaModel, tokens: &[u32]) -> Result<(Vec<f32>, Ve
 
 #[test]
 fn glm5_lowrank_overlay_exact_zero_gain_batch_and_mtp() -> Result<()> {
+    let _guard = super::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TmpPath::dir("serve-lowrank-glm5", "exact");
     let edit_path = tmp.join("edit.safetensors");
     let edit = build_test_edit(&"a".repeat(64))?;
@@ -486,6 +486,7 @@ fn glm5_lowrank_overlay_exact_zero_gain_batch_and_mtp() -> Result<()> {
 
 #[test]
 fn glm5_dora_merge_train_and_unhooked_refusals() -> Result<()> {
+    let _guard = super::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = build_synth_glm_loop_with_mtp(Device::Cpu)?;
     let unhooked = LoraAdapter::new(&m, LoraConfig::default()).err().unwrap().to_string();
     assert_eq!(unhooked, "unsupported: LoRA module model.layers.0.self_attn.q_proj is not yet supported on GLM-5 models");
@@ -536,6 +537,7 @@ fn tiny_tokenizer_32() -> Result<Tokenizer> {
 
 #[test]
 fn serve_wsp_lowrank_edit_http_mtp_and_lora_refusals() -> Result<()> {
+    let _guard = super::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TmpPath::dir("serve-lowrank-http", "case");
     let edit_path = tmp.join("edit.safetensors");
     save_lowrank_edit_v1_atomic(&edit_path, &build_test_edit(&"c".repeat(64))?, &[])?;
@@ -560,8 +562,29 @@ fn serve_wsp_lowrank_edit_http_mtp_and_lora_refusals() -> Result<()> {
         ..Default::default()
     };
 
+    struct JoinOnDrop<H, T> {
+        handle: Option<H>,
+        thread: Option<std::thread::JoinHandle<T>>,
+        shutdown: fn(&H),
+    }
+    impl<H, T> Drop for JoinOnDrop<H, T> {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                (self.shutdown)(&h);
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
     let srv = std::thread::spawn(move || serve_with_listener(listener, &model, &tok, cfg, Some(tx)));
     let handle = rx.recv().map_err(|e| Error::Internal(format!("serve ready: {e}")))?;
+    let mut srv_guard = JoinOnDrop {
+        handle: Some(handle),
+        thread: Some(srv),
+        shutdown: |h| h.shutdown(),
+    };
 
     // 1. GET /lora-adapters returns 200 [].
     let get_la = http_req(
@@ -613,11 +636,16 @@ fn serve_wsp_lowrank_edit_http_mtp_and_lora_refusals() -> Result<()> {
         "{la_res}"
     );
 
-    handle.shutdown();
-    let (_, engine_res) = srv
+    if let Some(h) = srv_guard.handle.take() {
+        h.shutdown();
+    }
+    let (_, engine_res) = srv_guard
+        .thread
+        .take()
+        .ok_or_else(|| Error::Internal("missing serve thread".into()))?
         .join()
         .map_err(|_| Error::Internal("serve thread panicked".into()))??;
     engine_res?;
-    let _ = Path::new("");
+    drop(srv_guard);
     Ok(())
 }
