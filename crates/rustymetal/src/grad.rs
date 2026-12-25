@@ -584,7 +584,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
                 active.contains(&inputs[2].ptr_id()),
                 active.contains(&inputs[3].ptr_id()),
             ];
-            crate::inkling2::rel_sink_attention_vjp(
+            crate::inkling2::rel_sink_attention_vjp_impl(
                 &inputs[0],
                 &inputs[1],
                 &inputs[2],
@@ -595,6 +595,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
                 window,
                 extent,
                 need,
+                true,
             )?
         }
         Prim::SwiGlu => swiglu_vjp(&inputs[0], &inputs[1], g)?,

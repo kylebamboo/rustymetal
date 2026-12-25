@@ -24,6 +24,7 @@ pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_fast_rel_sink_attention, try_rel_sin
 pub use rel_attn::unfused_rel_sink_attention;
 #[doc(hidden)]
 pub use rel_attn_vjp::rel_sink_attention_vjp;
+pub(crate) use rel_attn_vjp::rel_sink_attention_vjp_impl;
 pub use wsp_probe::{
     MAX_PROBE_TAP_BYTES, MAX_ROUTER_ANCHORS, WorstSlotRouterReport, WspInklingAccum,
     WspInklingStep, WspProbeTarget, WspSlotAccum, check_inkling2_accum_router_drift,
