@@ -57,9 +57,17 @@ on both streams by construction. These definitions pin the graph.
   computation or installation. See the
   [installation and restoration contract](../FP_CONTRACT_MODULES_TO_SAVE.md#peft-files-and-fail-closed-loading).
 - **GGUF loading and scale.** `LoraAdapter::load_gguf` requires `general.type = "adapter"` and
-  `adapter.type = "lora"`. Each adapted projection needs both tensors shaped `[r, in]` and
-  `[out, r]` after conversion, with `r >= 1`. A rank-one A tensor read as `[in]` is reshaped
-  to `[1, in]`. Missing, non-float, or ±0 `adapter.lora.alpha` gives exactly `1.0f32`. For
+  `adapter.type = "lora"`. Tensor names must be `blk.N.<part>.weight.lora_a` or
+  `blk.N.<part>.weight.lora_b`, where `N` is an in-range decimal layer index without leading
+  zeros and `<part>` names a supported projection present in that layer. Packed routed experts
+  and the shared-expert gate return `Error::Unsupported`. In an otherwise valid tensor entry,
+  recognised GGML types outside F32, F16, and BF16 return `Error::Unsupported` when loaded
+  as LoRA factors. Unknown GGML type IDs return `Error::Format` during GGUF header parsing.
+  Each adapted projection needs both tensors shaped `[r, in]` and `[out, r]` after conversion,
+  with `r >= 1` and dimensions matching the base projection. An invalid layer index, a missing
+  factor, a shape mismatch, or an empty adapter returns `Error::Format`.
+  A rank-one A tensor read as `[in]` is reshaped to `[1, in]`. Missing, non-float, or
+  ±0 `adapter.lora.alpha` gives exactly `1.0f32`. For
   other F32 or F64 values, widen F32 alpha to f64 exactly, divide by the rank in f64, and round
   once to f32 (round to nearest, ties to even). The loader returns `Error::Format` for negative
   or non-finite alpha, or if the rounded scale for nonzero alpha fails the positive normal

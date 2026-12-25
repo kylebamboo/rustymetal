@@ -96,6 +96,12 @@ one-based shard number by adding 1 in `u128`, including when the index is
 `usize::MAX` and the count is absent. A zero count or an index at or beyond
 a declared count returns `Error::Format`.
 
+Within a GGUF file, the directory parser checks for duplicate metadata keys and tensor names,
+limits metadata array nesting to 8 levels and tensor rank to 1–4, and requires each tensor
+offset to be a multiple of `general.alignment` (32 bytes by default). It rejects payload
+spans outside the data section or overlapping other nonempty spans. An empty tensor has a
+zero-length span and can share an offset with the next tensor.
+
 ## Loading flags
 
 | Flag | Effect |
@@ -112,6 +118,11 @@ Metadata-only opens (`Gguf::open_header_only`: the router's memory estimates, th
 `rustymetal::set_prefetch_weight_files` / `set_map_weight_files` are the library switches.
 
 When a **safetensors** file cannot be mapped (unpadded header, as MLX writes; no window fitting the device's largest buffer; or `--no-mmap`), `SafeTensors::open` prints one line to stderr naming the file — `warning: <path>: safetensors weights are not mapped (unpadded header, no window fit, or --no-mmap); copied into anonymous memory instead of viewed zero-copy` — and its tensors are copied into anonymous memory rather than viewed zero-copy.
+
+The safetensors reader accepts headers up to 100 MiB. It checks that tensor shapes and dtypes
+agree with their declared byte lengths, all spans fit inside the data section, and nonempty
+spans do not overlap. For known dtypes without a rustymetal array dtype, such as `U64`,
+`SafeTensors::raw_bytes` returns the payload and `SafeTensors::get` returns `Error::Unsupported`.
 
 ## The PLE table (`per_layer_token_embd.weight`)
 

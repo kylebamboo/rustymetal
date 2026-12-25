@@ -145,8 +145,9 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
 2. **Detached denominator (`stop_grad`, matching Liu et al. ICML 2024 §4.3 & PEFT `dora.py`) and
    zero-row guard:**
    - `raw_norm = ||W + s * B @ A||_2` (`>= +0.0_f32`) is treated as a detached constant during
-     backpropagation (`stop_grad`). Any non-finite (`NaN` / `Inf`) entry fails closed without
-     mutating the model or optimizer.
+     backpropagation (`stop_grad`). Forward construction, forward refresh, and dense merge
+     must fail closed with `Error::InvalidArgument` on any non-finite raw norm before applying
+     the zero-row guard or committing updates.
    - Real pretrained checkpoints (e.g. Qwen3.5 `linear_attn.in_proj_qkv`) may contain dead all-zero
      output rows (`raw_norm[i] == 0.0_f32`). To avoid `0.0 / 0.0 = NaN` without perturbing any
      non-zero row by an epsilon, the divisor is pinned as
@@ -179,11 +180,16 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
    `factor = take_rows(factor_all, flatten(idx)).reshape([T, top_k, out])`, returning
    `R_{base.dtype}(mul(sub(f32(base), d), factor))`. In backward, `Prim::TakeRows` differentiates via
    deterministic serial `Prim::ScatterAddRows` (`0` atomics, `0` ULP).
-3. **Dense `merge_into` & non-invertibility:**
+3. **Dense `merge_into` / `merge_attached` & non-invertibility:**
    - On dense 2-D `[out, in]` or 3-D `Experts::Dense` `[E, out, in]` weights:
      `v = add(f32(W), mul(matmul(B, A), scale))`,
-     `norm = sqrt(sum(mul(v, v), -1))` (reshaped with trailing `1`),
-     `W_merged = R_{dt_out}(mul(v, div(m_col, norm)))`; `bias` is untouched.
+     then `raw_norm = sqrt(sum(mul(v, v), -1))`. If any `raw_norm` entry is non-finite,
+     the merge must return `Error::InvalidArgument` before applying any weight updates.
+     After validation, compute `denom = where(raw_norm == 0.0_f32, 1.0_f32, raw_norm)`,
+     then `W_merged = R_{dt_out}(mul(v, div(m_col, denom_col)))`, where `m_col` and `denom_col`
+     append a trailing dimension of size `1`. Any bias is unscaled and cast to `target_dtype` when requested.
+   - **Known implementation defect (`fix-dora-merge-nonfinite-norm`).**
+     `merge_dora_weight` currently skips the non-finite raw-norm validation required above.
    - Because row L2 normalization erases pre-merge row magnitudes `||W_i||_2`, DoRA `merge_into` is
      mathematically non-invertible. There is no unmerge API.
    - Extracting a DoRA base from `Experts::Offloaded` fails closed (`from_experts_slice`):
@@ -200,9 +206,9 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
 2. **IA³ configuration & safetensors (`crates/rustymetal/src/lora/ia3.rs`):**
    - `adapter_config.json`: `"peft_type": "IA3"`, `"target_modules"` (default
      `["k_proj", "v_proj", "down_proj"]`), `"feedforward_modules"` (default `["down_proj"]`; every
-     entry must be a subset of `target_modules`, and an input-scaled module must be `down_proj`,
-     `o_proj`, or `out_proj` — `Module::Down`, `SharedDown`, `O`, or `OutProj` — else
-     `Error::Unsupported`: `IA3 feedforward_modules does not support input-shared projection … (supported input-scaled modules: down_proj, o_proj, out_proj)`), `"init_ia3_weights"` (default `true`),
+     entry must match a target or validation returns `Error::InvalidArgument`. Input scaling is
+     supported for `Module::Down`, `SharedDown`, `O`, and `OutProj`. Other targeted projections
+     return `Error::Unsupported` when requested for input scaling), `"init_ia3_weights"` (default `true`),
      and `"modules_to_save"`.
    - `adapter_model.safetensors`: `base_model.model.{prefix}layers.{i}.{parent}.{name}.ia3_l` (or
      `.ia3_l.weight` alias on load; `switch_mlp` `[E, ...]` or `experts.{e}` on MoE), stored in `F32`
@@ -223,7 +229,9 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
    - **Input-scaled (`is_feedforward`, e.g. `down_proj`):** scales the projection's **input** before
      `Linear` / `Experts`: `x_scaled = R_{x.dtype}(mul(f32(x), l.reshape([in])))`, then runs the
      projection `x_scaled @ W^T + bias` (`take_rows(l.reshape([E, in]), idx)` on 3-D MoE).
-     Dense merge: `W_merged = R_{dt_out}(mul(f32(W), l))`, leaving `bias` untouched.
+     Dense merge gives `W_merged = R_{dt_out}(mul(f32(W), l))`. A `+0.0_f32` input scale
+     produces signed zeros with the sign of the corresponding finite weights. Any bias is
+     unscaled and cast to `target_dtype` when requested.
    - **Unit-init identity (`l == 1.0_f32`):** Both paths satisfy `y == base` **0-ULP bit-for-bit**.
 
 ---

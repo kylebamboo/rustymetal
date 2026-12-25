@@ -360,13 +360,17 @@ Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains,
 ## LoRA (`rustymetal::lora`)
 
 The [LoRA contract](fp-contract/lora.md) covers PEFT config and finite tensor validation,
-GGUF adapter geometry, finite weights and scale refusals, and the conditions for the `B = 0` identity.
-The [IA³ contract](FP_CONTRACT_DORA.md#3-ia³-peft_type--ia3-and-explicit-prefix_tuning-refusal)
-covers validation when per-expert tensors replace packed weights.
+GGUF adapter tensor names, projection and scale refusals, and the conditions for the `B = 0` identity.
+The [DoRA merge contract](FP_CONTRACT_DORA.md#23-bias-safe-forward-3-d-moe-gather-and-dense-merge_into)
+covers the zero-row denominator. The
+[IA³ contract](FP_CONTRACT_DORA.md#3-ia³-peft_type--ia3-and-explicit-prefix_tuning-refusal)
+covers input-vector orientation, zero-scale merge, and validation when per-expert tensors replace packed weights.
 [Architecture-specific adapter behavior](fp-contract/lora.md#architecture-specific-adapter-behavior)
 covers GLM-5 inference projections, the MiniCPM5 query gate, Nanbeige physical block reuse, and gpt-oss expert bias and Fast fusion guards.
 The [checkpoint export preflight](FP_CONTRACT_LORA_MERGE.md#checkpoint-export-preflight) covers
 source aliases, truncated shard payloads, and destination validation before an adapter merge.
+The [merge preconditions](FP_CONTRACT_LORA_MERGE.md) cover quantised bases, target dtypes,
+and ownership of installed `modules_to_save` weights.
 The preference contract covers [tokenized input](FP_CONTRACT_DPO.md#3-token-log-probabilities-padding-separation--loss-equations)
 and [reference NLL cache validation and sync-before-rename publication](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs).
 

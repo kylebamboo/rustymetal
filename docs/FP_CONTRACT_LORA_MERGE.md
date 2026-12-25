@@ -29,9 +29,10 @@ GLM-5 refuses LoRA merge. Its supported projection adapters run on the
      `Dtype::F32`, `Dtype::BF16`, or `Dtype::F16`).
    - If any weight in `model` is MLX affine-quantised (`Linear::Quantized` / `Experts::Quantized`) or GGUF
      block-quantised (`Linear::Gguf` / `Experts::Gguf`), if `model` is a Qwen4, Llama 4, Inkling 2,
-     Muse-Glimmer, MiniCPM5, gpt-oss, or looped Nanbeige GGUF model (`check_all_dense_for_merge`), or if
-     `target_dtype` is non-float, merging fails closed with `Error::Unsupported` naming the
-     offending module before mutating `model`. `Experts::Offloaded` takes the same
+     Muse-Glimmer, MiniCPM5, gpt-oss, or looped Nanbeige GGUF model (`check_all_dense_for_merge`),
+     merging fails with `Error::Unsupported` identifying the offending module or architecture.
+     A non-float `target_dtype` returns `Error::Unsupported` identifying the requested dtype.
+     These checks run before any weights are replaced. `Experts::Offloaded` takes the same
      `quantised or GGUF` arm, not a distinct string. `precheck_merge_checked` also refuses
      `check_adapters_supported` (Nemotron-H, LFM2 and NemoChonk),
      `--f32-residual` (`LoRA merge is not supported on --f32-residual models (inference-only)`),
@@ -44,9 +45,11 @@ GLM-5 refuses LoRA merge. Its supported projection adapters run on the
      linears or experts are `Linear::Gguf` / `Experts::Gguf` fails that dense-weight check.
 2. **Adapter-to-model compatibility & `modules_to_save` ownership:**
    - `adapter.check_lora_layers(model)` must succeed (matching layer count, projection dimensions, and device).
-   - If `model.adapter` currently has **installed** `modules_to_save` weights from a *different* adapter,
-     `adapter.merge_into(model, target_dtype)` returns `Error::InvalidArgument` (telling the caller to call
-     `LoraAdapter::detach_from` first, or `LoraAdapter::merge_attached` to merge the attached adapter itself).
+   - If a different adapter has a `modules_to_save` weight still installed in the model,
+     `adapter.merge_into(model, target_dtype)` requires its own saved entry for the same module
+     to reference that exact array as an installed or inherited weight. Otherwise the call returns
+     `Error::InvalidArgument` and directs the caller to `LoraAdapter::detach_from` or
+     `LoraAdapter::merge_attached`.
 3. **Atomicity:**
    - Every merged weight tensor (and any `target_dtype`-cast untargeted tensor) is constructed and evaluated
      in a single `crate::eval` batch **before** any field of `model` is mutated.

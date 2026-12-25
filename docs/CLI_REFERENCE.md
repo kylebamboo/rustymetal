@@ -205,6 +205,9 @@ Merge any saved `rustymetal`, HF PEFT, or Unsloth **LoRA, QLoRA, DoRA/QDoRA, or 
 rustymetal lora-merge [--cpu] [--dtype bf16|f16|f32] --base <base-model-dir> --adapter <adapter-dir> --out <merged-model-dir>
 ```
 
+`--dtype` trims whitespace and ignores ASCII case. It accepts `bfloat16` for `bf16`,
+`fp16` or `float16` for `f16`, and `fp32` or `float32` for `f32`.
+
 ```rust
 use rustymetal::lora::{completion_mask, estimate_memory, save_merged_checkpoint, Batch, LoraAdapter, LoraConfig, LoraTrainer};
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
