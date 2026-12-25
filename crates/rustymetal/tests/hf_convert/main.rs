@@ -4,6 +4,7 @@
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
 
+mod export_and_shard_boundaries;
 mod hf_gemma4_tokenizer;
 mod hf_to_gguf;
 mod hf_to_gguf_encoder;

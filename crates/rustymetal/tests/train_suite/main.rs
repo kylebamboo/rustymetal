@@ -9,6 +9,7 @@ pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 
 mod chunked_loss;
 mod dpo;
+mod dpo_ref_cache_and_export_boundaries;
 mod finetune;
 mod finetune_hybrid;
 mod grad;
