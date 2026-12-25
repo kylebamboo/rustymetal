@@ -8,14 +8,104 @@
 //!    length of the identical prefix and the position-wise agreement.
 //!
 //! cargo run --release -p rustymetal --example kv_quality -- <model-dir> <text-file> [tokens]
-//!     [--quant q8|q4] [--window N --sinks S] [--new N]
+//!     [--quant q8|q4] [--window N --sinks S] [--new N] [--decision-tokens] [--json]
+//!
+//! `--decision-tokens` groups rows at `pos >= 1024` by the observed next token (`pos + 1`).
+//! Comparison operators, numeric starts, and identifier starts (including `true`, `false`,
+//! `not`, and `return`) are decision tokens. All remaining rows are bulk syntax.
 //!
 //! Host-side statistics are f64 diagnostics, not part of any contract.
 
+use rustymetal::json::json_quote;
 use rustymetal::kvcache::{KvCacheConfig, KvQuant};
 use rustymetal::nn::LlamaModel;
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, Dtype, Result};
+
+const TAIL_START: usize = 1024;
+
+#[derive(Default)]
+struct KlStats {
+    count: usize,
+    sum: f64,
+    max: f64,
+    agree: usize,
+}
+
+impl KlStats {
+    fn add(&mut self, kl: f64, agrees: bool) {
+        self.count += 1;
+        self.sum += kl;
+        self.max = self.max.max(kl);
+        self.agree += usize::from(agrees);
+    }
+
+    fn json(&self) -> String {
+        let n = self.count as f64;
+        format!(
+            r#"{{"count":{},"mean_kl":{},"max_kl":{},"argmax_agree_pct":{}}}"#,
+            self.count,
+            json_float(self.sum / n),
+            json_float(if self.count == 0 { f64::NAN } else { self.max }),
+            json_float(100.0 * self.agree as f64 / n),
+        )
+    }
+
+    fn print(&self, label: &str) {
+        let n = self.count as f64;
+        if self.count == 0 {
+            println!("  {label}: 0 positions; metrics unavailable");
+        } else {
+            println!(
+                "  {label}: {} positions; mean_kl {:.3e}, max_kl {:.3e}, argmax_agree_pct {:.2}%",
+                self.count, self.sum / n, self.max, 100.0 * self.agree as f64 / n,
+            );
+        }
+    }
+}
+
+fn json_float(value: f64) -> String {
+    if value.is_finite() { value.to_string() } else { "null".into() }
+}
+
+fn is_decision_token(before: &str, piece: &str, after: &str) -> bool {
+    let trimmed = piece.trim_start();
+    let Some(first) = trimmed.chars().next() else { return false };
+    let prev = if trimmed.len() == piece.len() { before.chars().next_back() } else { None };
+    let word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+    if word_char(first) {
+        return !prev.is_some_and(word_char);
+    }
+
+    // Read the whole comparison even when the tokenizer splits its punctuation across pieces.
+    let op_char = |ch: char| matches!(ch, '>' | '<' | '=' | '!');
+    if !op_char(first) || prev.is_some_and(op_char) {
+        return false;
+    }
+    let mut op = trimmed.chars().chain(after.chars()).take_while(|&ch| op_char(ch));
+    matches!(
+        (op.next(), op.next(), op.next()),
+        (Some('>' | '<'), None | Some('='), None) | (Some('=' | '!'), Some('='), None)
+    )
+}
+
+fn decision_mask(tok: &Tokenizer, ids: &[u32]) -> Result<Vec<bool>> {
+    // Assemble the decoded pieces with their boundaries intact. This lets us distinguish a
+    // token starting an identifier from a subword immediately following another word piece.
+    let mut text = String::new();
+    let mut ends = vec![0];
+    let mut bytes = Vec::new();
+    let mut lstrip = tok.lstrip_leading_space();
+    for &id in ids {
+        bytes.clear();
+        tok.append_token_bytes(id, true, &mut lstrip, &mut bytes)?;
+        text.push_str(&String::from_utf8_lossy(&bytes));
+        ends.push(text.len());
+    }
+    Ok(ends.windows(2)
+        .map(|w| is_decision_token(&text[..w[0]], &text[w[0]..w[1]], &text[w[1]..]))
+        .collect())
+}
 
 fn log_softmax(row: &[u32], dt: Dtype) -> Vec<f64> {
     let x: Vec<f64> = row.iter().map(|&b| dt.load(b) as f64).collect();
@@ -37,12 +127,13 @@ fn argmax(row: &[u32], dt: Dtype) -> usize {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--window N --sinks S] [--new N]");
+        eprintln!("usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--window N --sinks S] [--new N] [--decision-tokens] [--json]");
         std::process::exit(2)
     };
     let mut mode = KvCacheConfig::default();
     let mut tq4_protect_explicit = false;
     let mut new = 100usize;
+    let (mut decision_tokens, mut json) = (false, false);
     let mut pos = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -59,6 +150,8 @@ fn main() -> Result<()> {
             "--window" => mode.window = Some(val().parse().unwrap_or_else(|_| usage())),
             "--sinks" => mode.sinks = val().parse().unwrap_or_else(|_| usage()),
             "--new" => new = val().parse().unwrap_or_else(|_| usage()),
+            "--decision-tokens" => decision_tokens = true,
+            "--json" => json = true,
             "--group" => {
                 let g = val().parse().unwrap_or_else(|_| usage());
                 let bits = mode.quant.and_then(|q| q.affine_params()).map_or(8, |(b, _)| b);
@@ -93,12 +186,16 @@ fn main() -> Result<()> {
     let mode = rustymetal::offload::cli::resolve_kv_at_load(
         "kv-quality", &m, mode, Some(dir), ids.len().saturating_add(new), 1, tq4_protect_explicit,
     )?;
-    println!("mode {mode:?} vs full; text {} tokens", ids.len());
+    let decisions = if decision_tokens { Some(decision_mask(&tok, ids)?) } else { None };
+    if !json {
+        println!("mode {mode:?} vs full; text {} tokens", ids.len());
+    }
 
     // 1. teacher-forced
     let (mut ca, mut cb) = (m.new_cache_with(full)?, m.new_cache_with(mode)?);
-    let (mut kl_sum, mut kl_max, mut agree, mut nll_a, mut nll_b, mut n) = (0.0f64, 0.0f64, 0usize, 0.0f64, 0.0f64, 0usize);
-    let mut kl_tail = (0.0f64, 0usize); // positions >= 1024
+    let (mut overall, mut tail) = (KlStats::default(), KlStats::default());
+    let (mut decision, mut bulk) = (KlStats::default(), KlStats::default());
+    let (mut nll_a, mut nll_b) = (0.0, 0.0);
     let mut worst: Vec<(f64, usize)> = vec![];
     for (c, part) in ids.chunks(chunk).enumerate() {
         let (ya, yb) = (m.forward(part, &mut ca, false)?, m.forward(part, &mut cb, false)?);
@@ -113,44 +210,55 @@ fn main() -> Result<()> {
             let (ra, rb) = (&la[i * v..(i + 1) * v], &lb[i * v..(i + 1) * v]);
             let (a, b) = (log_softmax(ra, dt), log_softmax(rb, dt));
             let kl: f64 = a.iter().zip(&b).map(|(x, y)| x.exp() * (x - y)).sum();
-            kl_sum += kl;
-            kl_max = kl_max.max(kl);
-            worst.push((kl, p));
+            let agrees = argmax(ra, dt) == argmax(rb, dt);
+            overall.add(kl, agrees);
+            if !json {
+                worst.push((kl, p));
+            }
             if kl > 2.0 && std::env::var_os("KVQ_DEBUG").is_some() {
                 let top = |x: &[f64]| x.iter().enumerate().fold((0, f64::NEG_INFINITY), |m, (i, &v)| if v > m.1 { (i, v) } else { m });
                 let (ta, tb) = (top(&a), top(&b));
                 let ctx = tok.decode(&ids[p.saturating_sub(12)..=p], false).unwrap_or_default();
                 eprintln!("p {p} KL {kl:.2}: {ctx:?} -> full {:?} {:.3} (mode {:.3}), mode {:?} {:.3} (full {:.3})", tok.decode(&[ta.0 as u32], false).unwrap_or_default(), ta.1.exp(), b[ta.0].exp(), tok.decode(&[tb.0 as u32], false).unwrap_or_default(), tb.1.exp(), a[tb.0].exp());
             }
-            if p >= 1024 {
-                kl_tail.0 += kl;
-                kl_tail.1 += 1;
+            if p >= TAIL_START {
+                tail.add(kl, agrees);
+                if let Some(mask) = &decisions {
+                    let group = if mask[p + 1] { &mut decision } else { &mut bulk };
+                    group.add(kl, agrees);
+                }
             }
-            agree += usize::from(argmax(ra, dt) == argmax(rb, dt));
             let next = ids[p + 1] as usize;
             nll_a -= a[next];
             nll_b -= b[next];
-            n += 1;
         }
     }
-    println!(
+    let n = overall.count;
+    let (ppl_full, ppl_mode) = ((nll_a / n as f64).exp(), (nll_b / n as f64).exp());
+    if !json {
+        println!(
         "teacher-forced over {n} positions: KL mean {:.3e} nats (positions >= 1024: {:.3e}), max {:.3e}; argmax agreement {:.2}%; perplexity full {:.4}, mode {:.4}",
-        kl_sum / n as f64,
-        kl_tail.0 / kl_tail.1.max(1) as f64,
-        kl_max,
-        100.0 * agree as f64 / n as f64,
-        (nll_a / n as f64).exp(),
-        (nll_b / n as f64).exp()
-    );
+            overall.sum / n as f64,
+            tail.sum / tail.count.max(1) as f64,
+            overall.max,
+            100.0 * overall.agree as f64 / n as f64,
+            ppl_full,
+            ppl_mode,
+        );
 
-    worst.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let above = |t: f64| worst.iter().filter(|w| w.0 > t).count();
-    println!(
-        "  KL > 0.1: {} positions, > 1: {}; worst (KL, position): {:?}",
-        above(0.1),
-        above(1.0),
-        worst.iter().take(6).map(|&(k, p)| (format!("{k:.2}"), p)).collect::<Vec<_>>()
-    );
+        worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let above = |t: f64| worst.iter().filter(|w| w.0 > t).count();
+        println!(
+            "  KL > 0.1: {} positions, > 1: {}; worst (KL, position): {:?}",
+            above(0.1),
+            above(1.0),
+            worst.iter().take(6).map(|&(k, p)| (format!("{k:.2}"), p)).collect::<Vec<_>>()
+        );
+        if decision_tokens {
+            decision.print("decision tokens (positions >= 1024)");
+            bulk.print("bulk syntax tokens (positions >= 1024)");
+        }
+    }
 
     // 2. free-running greedy
     let prompts = [
@@ -170,16 +278,68 @@ fn main() -> Result<()> {
         let b = m.generate_sampled_in(&mut m.new_cache_with(mode)?, &ids, new, &[], &params, key, |_| {})?;
         let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
         let same = a.iter().zip(&b).filter(|(x, y)| x == y).count();
-        println!("  greedy {new}: identical prefix {prefix}, position-wise {same}/{}: {p:?}", a.len().min(b.len()));
+        if !json {
+            println!("  greedy {new}: identical prefix {prefix}, position-wise {same}/{}: {p:?}", a.len().min(b.len()));
+        }
         same_prefix += prefix;
         match_pos += same;
         total += a.len().min(b.len());
     }
-    println!(
-        "greedy over {} prompts: identical prefix {:.1} tokens on average, position-wise agreement {:.1}%",
-        prompts.len(),
-        same_prefix as f64 / prompts.len() as f64,
-        100.0 * match_pos as f64 / total.max(1) as f64
-    );
+    let prefix = same_prefix as f64 / prompts.len() as f64;
+    let greedy_agree = 100.0 * match_pos as f64 / total.max(1) as f64;
+    if json {
+        let groups = if decision_tokens {
+            format!(r#", "decision_tokens":{}, "bulk_syntax_tokens":{}"#, decision.json(), bulk.json())
+        } else {
+            String::new()
+        };
+        println!(
+            concat!(
+                r#"{{"mode":{}, "text_tokens":{}, "teacher_forced":{}, "tail_start_pos":{}, "tail":{}{}, "#,
+                r#""perplexity_full":{}, "perplexity_mode":{}, "greedy":{{"prompts":{}, "new_tokens":{}, "#,
+                r#""mean_identical_prefix":{}, "argmax_agree_pct":{}}}}}"#,
+            ),
+            json_quote(&format!("{mode:?}")), ids.len(), overall.json(), TAIL_START, tail.json(), groups,
+            json_float(ppl_full), json_float(ppl_mode), prompts.len(), new, prefix, greedy_agree,
+        );
+    } else {
+        println!(
+            "greedy over {} prompts: identical prefix {:.1} tokens on average, position-wise agreement {:.1}%",
+            prompts.len(), prefix, greedy_agree,
+        );
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_tokens_classify_comparisons_and_lexical_starts() {
+        for piece in [">", ">=", "<", "<=", "==", "!=", "true", "false", " not", "\nreturn", " 12", " _state"] {
+            assert!(is_decision_token(" ", piece, "\n"), "{piece:?}");
+        }
+        assert!(is_decision_token("x", "=", "=1"));
+        assert!(is_decision_token("x", ">", "=1"));
+        assert!(is_decision_token("x", " value", ")"));
+        assert!(is_decision_token("(", "β", ")"));
+        for (before, piece, after) in [
+            ("", " ", "return"), ("", "", "return"), ("", "{", " return"),
+            ("x", "=", "1"), ("x", ">", ">1"), ("<", "=", "1"),
+            ("re", "turn", "("), ("value_", "42", ";"),
+        ] {
+            assert!(!is_decision_token(before, piece, after), "{before:?}, {piece:?}, {after:?}");
+        }
+    }
+
+    #[test]
+    fn kl_summary_json_reports_exact_metrics_and_empty_groups() {
+        let mut stats = KlStats::default();
+        assert_eq!(stats.json(), r#"{"count":0,"mean_kl":null,"max_kl":null,"argmax_agree_pct":null}"#);
+        stats.add(0.25, true);
+        stats.add(0.75, false);
+        assert_eq!(stats.json(), r#"{"count":2,"mean_kl":0.5,"max_kl":0.75,"argmax_agree_pct":50}"#);
+        assert_eq!(json_float(f64::INFINITY), "null");
+    }
 }
