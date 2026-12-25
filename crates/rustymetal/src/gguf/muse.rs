@@ -135,15 +135,18 @@ impl Gguf {
                     return Err(Error::Format(format!("{qkn}: expected 1-D float [{}], got {:?} {}", c.head_dim, qt.shape(), qt.ty.name())));
                 }
             }
-            let (attn_gate, ag_arr) = load_linear(&format!("blk.{i}.attn_gate.weight"), q_out, c.hidden_size)?;
-            if let Some(a) = ag_arr {
-                to_eval.push(a);
-            }
+            let attn_gate = if c.layer_attn.as_ref().is_some_and(|layout| !layout[i].has_attn_gate) {
+                None
+            } else {
+                let (gate, arr) = load_linear(&format!("blk.{i}.attn_gate.weight"), q_out, c.hidden_size)?;
+                to_eval.extend(arr);
+                Some(gate)
+            };
             let (post_attn_norm, pan_w) = load_norm(&format!("blk.{i}.post_attention_norm.weight"), c.hidden_size, mu.post_norm_eps)?;
             let (post_ffn_norm, pfn_w) = load_norm(&format!("blk.{i}.post_ffw_norm.weight"), c.hidden_size, mu.post_norm_eps)?;
             to_eval.push(pan_w);
             to_eval.push(pfn_w);
-            layers.push(MuseLayerExtra { attn_gate: Some(attn_gate), post_attn_norm, post_ffn_norm });
+            layers.push(MuseLayerExtra { attn_gate, post_attn_norm, post_ffn_norm });
         }
         if !to_eval.is_empty() {
             let refs: Vec<&Array> = to_eval.iter().collect();

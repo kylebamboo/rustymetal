@@ -15,6 +15,9 @@
 //!   [`prune_ridge::PackedTileCholesky`] (`rustymetal prune width-ridge`).
 
 pub use reference::cholesky as prune_ridge;
+pub mod fold_gates;
+mod fold_gates_io;
+pub mod ratchet;
 pub mod reap;
 pub mod reap_collect;
 pub mod reap_slice;

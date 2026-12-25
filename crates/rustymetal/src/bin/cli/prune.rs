@@ -1,6 +1,7 @@
 //! `rustymetal prune` subcommand implementation.
 
 use rustymetal::preflight::PeakMemTracer;
+use rustymetal::prune::fold_gates::{FoldOptions, fold_gates_path};
 use rustymetal::prune::reap::{ReapCriterion, TokenWeight};
 use rustymetal::prune::reap_collect::{ReapCollectOptions, collect_reap_path};
 use rustymetal::prune::reap_slice::{
@@ -13,7 +14,7 @@ use rustymetal::prune::width_ridge::{
 use rustymetal::{Device, Error};
 use std::path::PathBuf;
 
-const SUB_USAGE: &str = "usage: prune strip-vision|reap-collect|reap-slice|width-ridge";
+const SUB_USAGE: &str = "usage: prune strip-vision|reap-collect|reap-slice|width-ridge|fold-gates";
 const STRIP_USAGE: &str = "usage: prune strip-vision --input <hf-dir> --output <out-dir>";
 const REAP_COLLECT_USAGE: &str = "usage: prune reap-collect --model <gguf|hf-dir> --calib <file.txt> --output <reap.json> [--ctx N] [--max-tokens N] [--token-weight none|post-norm]";
 const REAP_SLICE_USAGE: &str = "usage: prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K] [--allow-unnormalized-softmax]";
@@ -29,6 +30,7 @@ subcommands:
   strip-vision   Strip multimodal vision/audio towers, unwrap language_model prefixes & promote text_config
   reap-collect   Collect bit-exact T0 REAP MoE calibration statistics (ExecMode::Exact)
   reap-slice     Zero-dequant raw-byte MoE expert slicing for GGUF and HF Safetensors checkpoints
+  fold-gates     Fold pre-output attention gates with an Exact-mode KL canary
   width-ridge    Dense MLP intermediate-width Delta-Ridge pruning (ExecMode::Exact + T0 PackedTileCholesky)
 
 Run `rustymetal prune <subcommand> --help` for subcommand options.";
@@ -119,6 +121,7 @@ pub fn run_cli(args: Vec<String>) {
         "reap-collect" => run_reap_collect(&args[1..]),
         "reap-slice" => run_reap_slice(&args[1..]),
         "width-ridge" => run_width_ridge(&args[1..]),
+        "fold-gates" => run_fold_gates(&args[1..]),
         _ => {
             eprintln!("{SUB_USAGE}");
             std::process::exit(2);
@@ -430,4 +433,84 @@ fn run_width_ridge(args: &[String]) {
         report.copied_tensors,
         output.display()
     );
+}
+
+const FOLD_GATES_HELP: &str = "\
+rustymetal prune fold-gates — Fold pre-output attention gates
+
+Supports Muse-Glimmer and MiniCPM 5 GGUF and Qwen3.5 HF Safetensors.
+
+usage:
+  rustymetal prune fold-gates <model> --calib <file> [--out <path>] [options]
+
+options:
+  --out <path>        Output GGUF file or new Safetensors directory (required unless --dry-run)
+  --calib <file>      UTF-8 calibration text
+  --max-kl <F>        Maximum cumulative mean token KL in nats (default: 0.02)
+  --max-layer-kl <F>  Maximum increase in mean token KL per accepted layer (default: 0.005)
+  --max-layers <N>    Try at most N layers, in order of increasing gate variance
+  --dry-run           Calibrate and report trials without writing a checkpoint
+  --dequant-ok        Permit dequantizing a folded output projection
+  -h, --help          Print this help and exit";
+
+fn run_fold_gates(args: &[String]) {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("{FOLD_GATES_HELP}");
+        return;
+    }
+    let usage = || -> ! {
+        eprintln!("{FOLD_GATES_HELP}");
+        std::process::exit(2)
+    };
+    let fail = |e: Error| -> ! {
+        match e {
+            Error::InvalidArgument(message) => {
+                eprintln!("{message}");
+                std::process::exit(2)
+            }
+            Error::Unsupported(message) => {
+                eprintln!("{message}");
+                std::process::exit(1)
+            }
+            other => fail_err(other),
+        }
+    };
+    let Some(input) = args.first().filter(|s| !s.starts_with('-')) else { usage() };
+    let mut out = None;
+    let mut calib = None;
+    let mut opts = FoldOptions::default();
+    let mut it = args[1..].iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--dry-run" => opts.dry_run = true,
+            "--dequant-ok" => opts.dequant_ok = true,
+            _ => {
+                let (flag, value) = arg.split_once('=').unwrap_or_else(|| (arg, it.next().unwrap_or_else(|| usage())));
+                if value.is_empty() || value.starts_with("--") {
+                    usage();
+                }
+                match flag {
+                    "--out" => out = Some(PathBuf::from(value)),
+                    "--calib" => calib = Some(PathBuf::from(value)),
+                    "--max-kl" => opts.limits.cumulative = value.parse().unwrap_or(f64::NAN),
+                    "--max-layer-kl" => opts.limits.per_layer = value.parse().unwrap_or(f64::NAN),
+                    "--max-layers" => opts.max_layers = Some(value.parse().unwrap_or_else(|_| usage())),
+                    _ => usage(),
+                }
+            }
+        }
+    }
+    opts.limits.validate().unwrap_or_else(|e| fail(e));
+    let calib = calib.unwrap_or_else(|| usage());
+    rustymetal::gguf_write::install_interrupt_handler();
+    let device = if cfg!(target_os = "macos") { Device::Gpu } else { Device::Cpu };
+    let trials = fold_gates_path(std::path::Path::new(input), out.as_deref(), &calib, device, opts)
+        .unwrap_or_else(|e| fail(e));
+    for trial in &trials {
+        let state = if trial.kl.accepted { "accepted" } else { "rolled back" };
+        println!("layer {}: {state}, variance {:.6e}, Delta KL {:.6e}, cumulative KL {:.6e}",
+            trial.layer, trial.variance, trial.kl.delta, trial.kl.cumulative);
+    }
+    let accepted = trials.iter().filter(|t| t.kl.accepted).count();
+    println!("prune fold-gates: accepted {accepted}/{} candidate layer(s)", trials.len());
 }

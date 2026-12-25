@@ -33,7 +33,7 @@ pub struct MuseConfig {
 #[derive(Clone)]
 pub struct MuseLayerExtra {
     /// `blk.{i}.attn_gate.weight` (`model.layers.{i}.self_attn.gate_proj`, `[H * head_dim, D]`);
-    /// `None` once fused into `a.qkv` as the 4th output (`[Q, K, V, AttnGate]`).
+    /// `None` when folded into `o_proj` or fused into `a.qkv` as its fourth output.
     pub attn_gate: Option<Linear>,
     /// `blk.{i}.post_attention_norm.weight` (`eps = 1e-8`).
     pub post_attn_norm: RmsNorm,
@@ -322,20 +322,21 @@ fn muse_layer(
     }
 
     // Pre-o_proj sigmoid attention gate from pre-attention normed `h` (§2.2 step 5)
-    let g_raw = match fused_gate {
-        Some(g) => g,
-        None => {
-            let ag = ml.attn_gate.as_ref().ok_or_else(|| Error::Internal("Muse attn_gate missing".into()))?;
+    let g_raw = match (fused_gate, &ml.attn_gate) {
+        (Some(g), _) => Some(g),
+        (None, Some(ag)) => {
             let [g] = crate::lora::adapt_all(vec![ag.forward_with(&h, model.effective_matmul())?], &h, &[lora(M::AttnGate)])?
                 .try_into()
                 .map_err(|_| Error::Internal("attn_gate yields one output".into()))?;
-            g
+            Some(g)
         }
+        (None, None) if c.layer_attn.as_ref().is_some_and(|layout| !layout[i].has_attn_gate) => None,
+        (None, None) => return Err(Error::Internal("Muse attn_gate missing".into())),
     };
     // One-row decode in the Fast tier: the gate folds into the split-K reduce (`FastFlashDecodeGated`)
-    let folded = match cache {
-        Some(ca) if model.exec_mode == crate::ExecMode::Fast && b == 1 && t == 1 && g_raw.dtype() == q.dtype() => {
-            ca.attend_gated_decode(i, &q, &k, &v, env.scale, window, model.attn_impl, &g_raw)?
+    let folded = match (cache, &g_raw) {
+        (Some(ca), Some(g)) if model.exec_mode == crate::ExecMode::Fast && b == 1 && t == 1 && g.dtype() == q.dtype() => {
+            ca.attend_gated_decode(i, &q, &k, &v, env.scale, window, model.attn_impl, g)?
         }
         _ => None,
     };
@@ -352,8 +353,13 @@ fn muse_layer(
             }
         };
         let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
-        let gate = sigmoid_f32(&g_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?;
-        o.try_binary(&gate, BinaryOp::Mul)?
+        match g_raw {
+            Some(g) => {
+                let gate = sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(dt)?;
+                o.try_binary(&gate, BinaryOp::Mul)?
+            }
+            None => o,
+        }
     };
 
     let yo = crate::lora::linear_adapted(&a.o, &o_gated, lora(M::O), model.effective_matmul())?;

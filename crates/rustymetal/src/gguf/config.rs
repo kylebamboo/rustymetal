@@ -416,6 +416,8 @@ impl Gguf {
         };
         let eps = self.f64_key(&k("attention.layer_norm_rms_epsilon"))?.ok_or_else(|| md_err(format!("missing {}", k("attention.layer_norm_rms_epsilon"))))?;
         let rope_theta = self.f64_key(&k("rope.freq_base"))?.unwrap_or(10000.0);
+        let muse_folded = (arch == Arch::MuseGlimmer)
+            .then(|| self.folded_attention_gates(name, num_layers)).transpose()?;
         let muse = if arch == Arch::MuseGlimmer {
             Some(self.muse_config(name, num_layers, rope_theta)?)
         } else {
@@ -511,17 +513,16 @@ impl Gguf {
             language_model_prefix: hybrid.is_some() || arch == Arch::Llama4 || arch.is_inkling2() || arch == Arch::MuseGlimmer || arch == Arch::Gemma4,
             hybrid,
             layer_attn: (arch == Arch::MuseGlimmer || arch.is_inkling2()).then(|| {
-                vec![
-                    crate::nn::LayerAttnLayout {
+                (0..num_layers)
+                    .map(|i| crate::nn::LayerAttnLayout {
                         head_dim,
                         num_kv_heads,
                         has_k_proj: true,
                         has_v_proj: true,
-                        has_attn_gate: true,
+                        has_attn_gate: !muse_folded.as_ref().is_some_and(|flags| flags[i]),
                         intermediate_size: None,
-                    };
-                    num_layers
-                ]
+                    })
+                    .collect()
             }),
             attn_temp_scale: if !matches!(arch, Arch::Llama4 | Arch::Glm5Next | Arch::KimiLinear)
                 && let Some(ts) = self
