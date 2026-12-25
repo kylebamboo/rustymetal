@@ -11,7 +11,7 @@
 //! the converter permutes the rows of the Q/K `B` matrices like the base weights; they are un-permuted here.
 
 use super::adapter::next_adapter_id;
-use super::io::peft_prefix;
+use super::io::{peft_prefix, validate_finite_f32};
 use super::{LoraAdapter, LoraConfig, LoraLayer, Module, Targets};
 use crate::gguf::{Gguf, unpermute_rows};
 use crate::nn::LlamaModel;
@@ -57,6 +57,12 @@ impl LoraAdapter {
             return Err(ctx("not a GGUF LoRA adapter (general.type = adapter, adapter.type = lora)".into()));
         }
         let alpha = g.get("adapter.lora.alpha").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if !alpha.is_finite() {
+            return Err(ctx(format!("adapter.lora.alpha: non-finite value {alpha}")));
+        }
+        if alpha < 0.0 {
+            return Err(ctx(format!("adapter.lora.alpha: negative value {alpha}")));
+        }
         let permuted = matches!(meta_str("general.architecture").as_deref(), Some("llama" | "mistral3" | "ministral3"));
         let c = model.adapter_config();
         let c = &*c;
@@ -107,7 +113,18 @@ impl LoraAdapter {
                             )));
                         }
                         ranks.push((m.path_at(c, i), r));
-                        let scale = if alpha == 0.0 { 1.0 } else { (alpha / r as f64) as f32 };
+                        let scale = if alpha == 0.0 {
+                            1.0
+                        } else {
+                            let s = (alpha / r as f64) as f32;
+                            if !(s.is_normal() && s > 0.0) {
+                                return Err(ctx(format!(
+                                    "{}: adapter.lora.alpha {alpha} / r {r} = {s}: scale must be a positive normal f32",
+                                    m.path(i)
+                                )));
+                            }
+                            s
+                        };
                         slots[m.index()] = Some(LoraLayer::new(a, b, scale));
                     }
                     _ => return Err(ctx(format!("{}: lora_a and lora_b must both be present", m.path(i)))),
@@ -124,6 +141,15 @@ impl LoraAdapter {
         let alpha_pattern: Vec<(String, f64)> = if alpha == 0.0 { rank_pattern.iter().map(|p| (p.0.clone(), alpha_for(p.1))).collect() } else { Vec::new() };
         let all: Vec<&Array> = layers.iter().flatten().flatten().flat_map(|l| [&l.a, &l.b]).collect();
         crate::eval(&all)?;
+        for (i, slots) in layers.iter().enumerate() {
+            for (m, l_opt) in Module::ALL.into_iter().zip(slots.iter()) {
+                if let Some(l) = l_opt {
+                    let label = format!("{}: {}", path.display(), m.path_at(c, i));
+                    validate_finite_f32(&l.a, &format!("{label}.lora_a"))?;
+                    validate_finite_f32(&l.b, &format!("{label}.lora_b"))?;
+                }
+            }
+        }
         // Name exactly the projections the file adapts, as full module paths (an exact path
         // matches only itself): a leaf name such as `q_proj` would match every block, and
         // `gate_proj` / `up_proj` / `down_proj` also name shared-expert and attention-gate

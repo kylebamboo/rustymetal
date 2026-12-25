@@ -5,7 +5,7 @@
 
 use super::adapter::{LoraAdapter, LoraLayer, next_adapter_id};
 use super::config::{Targets, canonical_path, prefixed_path};
-use super::io::peft_prefix;
+use super::io::{peft_prefix, validate_finite_f32};
 use super::saved::{self, SavedKind, SavedModule};
 use super::{CONFIG_FILE, LoraConfig, Module, PEFT_PREFIX, WEIGHTS_FILE};
 use crate::json::{self, Json};
@@ -710,5 +710,16 @@ pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bo
         .chain(saved.iter().map(|s| &s.master))
         .collect();
     crate::eval(&all_eval)?;
+    for (i, slots) in layers.iter().enumerate() {
+        for (m, l_opt) in Module::ALL.into_iter().zip(slots.iter()) {
+            if let Some(ia3) = l_opt.as_ref().and_then(|l| l.ia3.as_ref()) {
+                let path = m.path_in_at(c, &prefix, i);
+                validate_finite_f32(&ia3.l, &format!("{WEIGHTS_FILE}: {PEFT_PREFIX}{path}.ia3_l"))?;
+            }
+        }
+    }
+    for s in &saved {
+        validate_finite_f32(&s.master, &format!("{WEIGHTS_FILE}: {}", s.kind.peft_name(&prefix)))?;
+    }
     Ok(LoraAdapter { config: ia3_cfg.as_lora_selector(), ia3_cfg: Some(ia3_cfg), layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
 }

@@ -28,6 +28,7 @@ mod identity;
 mod io_load_boundaries;
 mod loss_grad;
 mod modules_to_save;
+mod nonfinite_peft_load;
 mod real;
 mod tier0_io_and_checkpoint_boundaries;
 mod tier0_unlocks;
