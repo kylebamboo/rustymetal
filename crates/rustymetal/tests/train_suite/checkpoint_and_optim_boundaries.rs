@@ -215,6 +215,86 @@ fn checkpoint_refuses_to_replace_resumable_state_with_an_invalid_beta() {
 }
 
 #[test]
+fn checkpoint_refuses_completed_steps_past_total_steps_and_allows_terminal_equality() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tmp_dir("checkpoint-step-bound");
+    let dir = root.join("checkpoint");
+    let absent = root.join("absent");
+    let terminal_one = root.join("terminal-1");
+    let terminal_two = root.join("terminal-2");
+    let (mut model, mut trainer, mut meta, expect) = save_fixture(&dir);
+    let initial_schedule = meta.schedule;
+    let files = [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, CONFIG_FILE, WEIGHTS_FILE];
+    let snapshot = || files.map(|file| fs::read(dir.join(file)).unwrap());
+    let before = snapshot();
+    let assert_resumable = || {
+        let mut fresh = build_dense(DenseKind::TiedF32, Device::Cpu);
+        let resumed = LoraTrainer::from_checkpoint(&dir, &mut fresh, &expect).unwrap();
+        assert_eq!(resumed.trainer.opt().steps(), 0);
+        assert_eq!(resumed.schedule, initial_schedule);
+    };
+    let mut mask = [true; TOKENS.len()];
+    mask[0] = false;
+
+    trainer.step(&mut model, &TOKENS, &mask).unwrap();
+    assert_eq!(trainer.opt().steps(), 1);
+    assert_eq!(trainer.dropout_step(), 1);
+    meta.next_example_idx = meta.batch * meta.accum;
+
+    let mut past_zero = meta.clone();
+    past_zero.schedule.total_steps = 0;
+    let expected_1_gt_0 = "lora checkpoint: completed_steps (1) > lr_schedule.total_steps (0)";
+    for path in [&absent, &dir] {
+        let result = trainer.save_checkpoint(path, &model, &past_zero);
+        assert!(matches!(&result, Err(Error::InvalidArgument(msg)) if msg == expected_1_gt_0), "{result:?}");
+    }
+    #[cfg(unix)]
+    {
+        let sym_out = root.join("symlink-out");
+        std::os::unix::fs::symlink(&dir, &sym_out).unwrap();
+        let result = trainer.save_checkpoint(&sym_out, &model, &past_zero);
+        assert!(matches!(&result, Err(Error::InvalidArgument(msg)) if msg == expected_1_gt_0), "{result:?}");
+    }
+    assert!(!absent.exists());
+    assert_eq!(snapshot(), before);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), files.len());
+    assert_resumable();
+
+    let mut equal_one = meta.clone();
+    equal_one.schedule.total_steps = 1;
+    trainer.save_checkpoint(&terminal_one, &model, &equal_one).unwrap();
+    let peek_one = peek_trainer_state(&terminal_one, true).unwrap();
+    assert_eq!(peek_one.completed_steps, 1);
+    assert_eq!(peek_one.lr_schedule.total_steps, 1);
+
+    trainer.step(&mut model, &TOKENS, &mask).unwrap();
+    assert_eq!(trainer.opt().steps(), 2);
+    assert_eq!(trainer.dropout_step(), 2);
+    meta.next_example_idx = 2 * meta.batch * meta.accum;
+
+    let mut past_one = meta.clone();
+    past_one.schedule.total_steps = 1;
+    let expected_2_gt_1 = "lora checkpoint: completed_steps (2) > lr_schedule.total_steps (1)";
+    for path in [&absent, &dir] {
+        let result = trainer.save_checkpoint(path, &model, &past_one);
+        assert!(matches!(&result, Err(Error::InvalidArgument(msg)) if msg == expected_2_gt_1), "{result:?}");
+    }
+    assert!(!absent.exists());
+    assert_eq!(snapshot(), before);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), files.len());
+    assert_resumable();
+
+    trainer.save_checkpoint(&terminal_two, &model, &meta).unwrap();
+    let peek_two = peek_trainer_state(&terminal_two, true).unwrap();
+    assert_eq!(peek_two.completed_steps, 2);
+    assert_eq!(peek_two.lr_schedule.total_steps, 2);
+    assert!(matches!(
+        peek_trainer_state(&terminal_two, false),
+        Err(Error::InvalidArgument(msg)) if msg.contains("already completed 2/2 steps")
+    ));
+}
+
+#[test]
 fn resume_validates_optimizer_tensor_shape_dtype_and_values_before_install() {
     let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tmp_dir("resume-moments");

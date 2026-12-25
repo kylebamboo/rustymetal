@@ -224,10 +224,7 @@ where
     F: FnOnce(&[&Path]) -> Result<()>,
 {
     trainer.ensure_no_pending()?;
-    let ad = model
-        .adapter
-        .as_ref()
-        .ok_or_else(|| Error::InvalidArgument("the model has no adapter to checkpoint".into()))?;
+    let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to checkpoint".into()))?;
     ad.check_model(model)?;
     let wsp_patch_digest = model_wsp_patch_digest(
         model,
@@ -240,9 +237,7 @@ where
     let completed_steps = opt.steps();
     let dropout_step = trainer.dropout_step();
     if completed_steps != dropout_step {
-        return Err(Error::InvalidArgument(format!(
-            "lora checkpoint: AdamW steps ({completed_steps}) != dropout_step ({dropout_step})"
-        )));
+        return Err(Error::InvalidArgument(format!("lora checkpoint: AdamW steps ({completed_steps}) != dropout_step ({dropout_step})")));
     }
     let expected_next = (completed_steps as usize)
         .checked_mul(meta.batch)
@@ -254,9 +249,13 @@ where
             meta.next_example_idx
         )));
     }
-
     let LrSchedule { kind, max_lr, min_lr, warmup_steps, total_steps } = meta.schedule;
     LrSchedule::new(kind, max_lr, min_lr, warmup_steps, total_steps)?;
+    if (completed_steps as usize) > total_steps {
+        return Err(Error::InvalidArgument(format!(
+            "lora checkpoint: completed_steps ({completed_steps}) > lr_schedule.total_steps ({total_steps})"
+        )));
+    }
     AdamW::validate_hyperparameters(opt.lr, opt.b1, opt.b2, opt.eps, opt.weight_decay, "lora checkpoint")?;
     let params = ad.params();
     let param_names = ad.param_names();
