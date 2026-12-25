@@ -266,7 +266,7 @@ impl LlamaModel {
                     Mixer::Linear(Box::new(gdn))
                 }
                 LayerKind::Full => {
-                    let output_gate = config.hybrid.as_ref().is_some_and(|h| h.attn_output_gate);
+                    let output_gate = config.hybrid.as_ref().is_some_and(|h| h.layer_output_gate(i));
                     Mixer::Attention(Attention {
                         qkv: super::mixtral_phi::load_attention_qkv(w, &l, &config, output_gate, g)?,
                         o: lin(w, &format!("{l}.self_attn.o_proj"))?,

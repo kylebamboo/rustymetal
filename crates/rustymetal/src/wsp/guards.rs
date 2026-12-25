@@ -23,52 +23,11 @@ pub const DEFAULT_MAX_ROUTER_TV: f64 = 0.10;
 /// Default maximum per-token sparse MoE Jensen-Shannon divergence in nats (`<=`).
 pub const DEFAULT_MAX_ROUTER_D_JS_NATS: f64 = 0.015;
 
-pub(crate) fn log_softmax_t0(xs: &[f32]) -> Vec<f64> {
-    let mut max_v = f64::NEG_INFINITY;
-    for &x in xs {
-        let xf = f64::from(x);
-        if xf > max_v {
-            max_v = xf;
-        }
-    }
-    let mut sum_exp = 0.0_f64;
-    for &x in xs {
-        sum_exp += exp_f64(f64::from(x) - max_v);
-    }
-    let lse = max_v + ln_f64(sum_exp);
-    let mut out = Vec::with_capacity(xs.len());
-    for &x in xs {
-        out.push(f64::from(x) - lse);
-    }
-    out
-}
+pub(crate) use reference::kl::log_softmax_t0;
 
-/// T0 host `f64` KL divergence `KL(P || Q)` between two equal-length finite logit vectors
-/// (`P = softmax(baseline)`, `Q = softmax(edited)`), computed with owned `reference::rope::{exp_f64,
-/// ln_f64}` in fixed ascending index order.
+/// T0 host `f64` divergence `KL(softmax(baseline) || softmax(edited))`.
 pub fn kl_divergence_logits_t0(baseline: &[f32], edited: &[f32]) -> Result<f64> {
-    if baseline.is_empty() || baseline.len() != edited.len() {
-        return Err(Error::InvalidArgument(format!(
-            "kl_divergence_logits_t0 length mismatch: {} vs {}",
-            baseline.len(),
-            edited.len()
-        )));
-    }
-    if baseline.iter().any(|v| !v.is_finite()) || edited.iter().any(|v| !v.is_finite()) {
-        return Err(Error::InvalidArgument(
-            "kl_divergence_logits_t0 requires finite logits".into(),
-        ));
-    }
-    let lp = log_softmax_t0(baseline);
-    let lq = log_softmax_t0(edited);
-    let mut kl = 0.0_f64;
-    for i in 0..lp.len() {
-        let p = exp_f64(lp[i]);
-        if p > 0.0 {
-            kl += p * (lp[i] - lq[i]);
-        }
-    }
-    Ok(if kl < 0.0 { 0.0 } else { kl })
+    reference::kl::kl_divergence_logits_t0(baseline, edited).map_err(Error::InvalidArgument)
 }
 
 /// Result of checking [`kl_divergence_logits_t0`] against `max_kl`.

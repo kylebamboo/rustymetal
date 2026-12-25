@@ -71,7 +71,7 @@ fn encode_tensor_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
 }
 
 #[derive(Clone)]
-struct SynthMuseOpts {
+pub(super) struct SynthMuseOpts {
     quant_q8: bool,
     weight_bf16: bool,
     omit_attn_gate: bool,
@@ -92,7 +92,13 @@ impl Default for SynthMuseOpts {
     }
 }
 
-fn write_synth_muse_gguf(path: &Path, o: &SynthMuseOpts) {
+impl SynthMuseOpts {
+    pub(super) fn dense() -> Self {
+        Self { quant_q8: false, ..Self::default() }
+    }
+}
+
+pub(super) fn write_synth_muse_gguf(path: &Path, o: &SynthMuseOpts) {
     let arch = "muse-glimmer";
     let (d, im, h, hkv, hd, swa_w, n_layers, vocab) = (32usize, 64usize, 4usize, 2usize, o.head_dim, 3usize, 4usize, 64usize);
     let is_swa = vec![true, true, true, false];

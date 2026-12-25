@@ -326,9 +326,9 @@ impl Gguf {
         for (hf, w) in repack_parallel(pending_small_q, self.device)? {
             quantised.insert(hf, w);
         }
-        if mc.arch == Arch::MiniCpm5Moe {
-            self.load_minicpm5_qgate(c, act, &mut arrays, &mut quantised)?;
-        }
+        let minicpm_gates = (mc.arch == Arch::MiniCpm5Moe)
+            .then(|| self.load_minicpm5_qgate(c, act, &mut arrays, &mut quantised))
+            .transpose()?;
         if mc.arch == Arch::Llama && c.moe.is_some() {
             self.load_split_moe_experts(&mc, act, opts.f32_residual, &mut arrays, &mut quantised)?;
         }
@@ -412,10 +412,10 @@ impl Gguf {
             Weights::from_parts_with_offload(arrays, quantised, offloaded_exps),
             self.device,
         )?;
-        if mc.arch == Arch::MiniCpm5Moe {
-            for b in &mut m.layers {
+        if let Some(gates) = minicpm_gates {
+            for (b, has_gate) in m.layers.iter_mut().zip(gates) {
                 if let Some(a) = b.attn_mut() {
-                    a.output_gate = true;
+                    a.output_gate = has_gate;
                 }
             }
         }

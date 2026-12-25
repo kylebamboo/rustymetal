@@ -6,6 +6,7 @@ pub(crate) mod tmp_path;
 
 mod arch_caps_parity;
 mod arch_metadata_boundaries;
+mod fold_gates;
 mod gpt_oss;
 mod llama4;
 mod minicpm5;

@@ -23,10 +23,19 @@ pub struct HybridConfig {
     pub rotary_dim: usize,
     /// `q_proj` also yields a per-head output gate (`attn_output_gate`).
     pub attn_output_gate: bool,
+    /// Layers whose full-attention gates have already been absorbed into the output projection.
+    pub attn_gate_folded: Option<Vec<bool>>,
     /// Decoder RMSNorm weights are stored zero-centred (applied as `1 + w`, in f32).
     pub zero_centred_norms: bool,
     /// Post-recurrence `ssm_norm` output gate is `sigmoid(z)` (`qwen4exp`) rather than `silu(z)` (`qwen35`).
     pub sigmoid_gate: bool,
+}
+
+impl HybridConfig {
+    pub fn layer_output_gate(&self, i: usize) -> bool {
+        self.attn_output_gate && !self.attn_gate_folded.as_ref()
+            .and_then(|folded| folded.get(i)).copied().unwrap_or(false)
+    }
 }
 
 /// The hybrid part of a text config: `None` for a config without linear layers; errors for
@@ -86,7 +95,16 @@ pub(crate) fn hybrid_from_json(t: &Json, head_dim: usize, num_layers: usize, has
     // the config's value (null = absent), else the table's for qwen3_5 (0.25); shared validator
     let rotary_dim = crate::rope::rotary_dim(head_dim, crate::rope::resolve_partial_factor(t)?)?;
     let attn_output_gate = t.get("attn_output_gate").and_then(Json::as_bool).unwrap_or(true);
-    Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, zero_centred_norms: true, sigmoid_gate: false }))
+    let attn_gate_folded = t.get("attn_gate_folded").map(|value| {
+        let flags = value.as_array().filter(|a| a.len() == num_layers)
+            .ok_or_else(|| crate::nn::cfg_err(format!("attn_gate_folded: expected {num_layers} booleans")))?;
+        flags.iter().zip(&layer_types).map(|(flag, layer)| match flag.as_bool() {
+            Some(true) if *layer == LayerKind::Full && attn_output_gate => Ok(true),
+            Some(false) => Ok(false),
+            _ => Err(crate::nn::cfg_err("attn_gate_folded: expected a boolean and an originally gated full-attention layer for true")),
+        }).collect::<Result<Vec<_>>>()
+    }).transpose()?;
+    Ok(Some(HybridConfig { layer_types, linear, rotary_dim, attn_output_gate, attn_gate_folded, zero_centred_norms: true, sigmoid_gate: false }))
 }
 
 /// Gated DeltaNet hyper-parameters (`linear_*` keys of a Qwen3.5 text config).

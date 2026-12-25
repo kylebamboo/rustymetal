@@ -22,6 +22,7 @@ pub mod gguf;
 pub mod gguf_quant;
 pub mod index;
 pub mod inkling2;
+pub mod kl;
 pub mod kvcache;
 pub mod linalg;
 pub mod linear_attention;
