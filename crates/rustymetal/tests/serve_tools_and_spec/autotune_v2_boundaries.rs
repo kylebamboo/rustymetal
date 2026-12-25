@@ -512,10 +512,11 @@ fn uniform_swa_at_context_boundary_changes_legality_without_changing_raw_bytes()
         ..Default::default()
     };
 
+    let sealed = KvQuantCap::SealedTq4 { supports_spec_verify: true };
     for (window, global, local, cap, choice) in [
-        (0, 2, 0, KvQuantCap::LegacyTq4, KvChoice::Tq4),
+        (0, 2, 0, sealed, KvChoice::Tq4),
         (127, 0, 2, KvQuantCap::None, KvChoice::F16),
-        (128, 2, 0, KvQuantCap::LegacyTq4, KvChoice::Tq4),
+        (128, 2, 0, sealed, KvChoice::Tq4),
     ] {
         write_gguf(
             &gguf,

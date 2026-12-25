@@ -231,13 +231,13 @@ fn v2_malformed_and_poison_guards() -> Result<()> {
         let trunc = &buf[..buf.len() - 4];
         assert!(decode_state(trunc, &fp, &m, cfg, None).is_err());
 
-        // Bad header version (0 and 3) -> exact pinned string; v1 header with TQ4 fingerprint -> Error::Format.
-        for bad_v in [0u32, 3] {
+        // Unsupported versions bracket the v1–v3 range. A v1 header cannot carry a TQ4 fingerprint.
+        for bad_v in [0u32, 4] {
             let mut vbuf = buf.clone();
             vbuf[8..12].copy_from_slice(&bad_v.to_le_bytes());
             let err = decode_state(vbuf.as_slice(), &fp, &m, cfg, None).err().unwrap();
             assert!(
-                matches!(&err, Error::Format(s) if *s == format!("KV state file version {bad_v}, this build reads versions 1..=2")),
+                matches!(&err, Error::Format(s) if *s == format!("KV state file version {bad_v}, this build reads versions 1..=3")),
                 "unexpected version err: {err:?}"
             );
         }

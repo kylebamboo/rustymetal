@@ -313,7 +313,7 @@ pub(crate) fn forward_hidden_tapped(
         }
         if offset > 0 {
             for i in 0..n_kv {
-                if ca.stores(i).is_none() {
+                if ca.planes(i).is_none() {
                     return Err(Error::Internal(format!("Gemma 4 donor KV slot {i} missing at cache len {offset}")));
                 }
             }

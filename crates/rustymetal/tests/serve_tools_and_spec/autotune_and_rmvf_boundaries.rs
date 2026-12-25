@@ -12,6 +12,13 @@ use rustymetal::{Error, ExecMode, Result, T1Thresholds};
 use std::fs::{self, File};
 use std::process::Command;
 
+#[path = "../support/swa_ring_fixture.rs"]
+mod swa_ring_fixture;
+
+const SEALED_TQ4: KvQuantCap = KvQuantCap::SealedTq4 {
+    supports_spec_verify: true,
+};
+
 fn assert_format<T: std::fmt::Debug>(result: Result<T>, diagnostic: &str) {
     let err = result.expect_err("malformed fixture was accepted");
     assert!(
@@ -362,7 +369,7 @@ fn raw_tq4_estimate_is_independent_of_solver_legality() {
     let request = KnobSolveRequest::default();
     for (head_dim, raw_bytes, cap, choice) in [
         (16, 34, KvQuantCap::None, KvChoice::F16),
-        (64, 136, KvQuantCap::LegacyTq4, KvChoice::Tq4),
+        (64, 136, SEALED_TQ4, KvChoice::Tq4),
     ] {
         let inv = arch_inventory("llama", &[
             ("block_count", Value::U32(2)),
@@ -411,17 +418,50 @@ fn gemma4_donor_kv_geometry_and_weight_class() {
         assert_eq!(inv.num_hybrid_layers, 0);
         assert_eq!(inv.hybrid_state_bytes_per_slot_snapshot, 0);
         assert_eq!(inv.arch_caps.supports_batched_decode, shared == 0);
-        assert_eq!(inv.arch_caps.kv_quant_cap, KvQuantCap::None);
+        assert_eq!(inv.arch_caps.kv_quant_cap, SEALED_TQ4);
         assert!(inv.arch_caps.swa_storage_is_ring);
     }
 }
 
 #[test]
+fn gemma4_shared_global_donor_supports_sealed_kv_verification() -> Result<()> {
+    use rustymetal::gguf::Gguf;
+    use rustymetal::kvcache::{KvCacheConfig, KvPlane, KvQuant};
+    use rustymetal::{Device, Dtype};
+
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = TmpPath::new("autotune-gemma4-sealed-donor", "model.gguf");
+    swa_ring_fixture::write_gemma4_ring_fixture_window(&path, true, 4);
+    let inv = ModelByteInventory::from_path(&path)?;
+    assert_eq!(inv.arch_caps.kv_quant_cap, SEALED_TQ4);
+    let mut model = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    model.exec_mode = ExecMode::Exact;
+    let mut cache = model.new_cache_with(KvCacheConfig {
+        quant: Some(KvQuant::TqK4V2),
+        store_dtype: Some(Dtype::BF16),
+        ..Default::default()
+    })?;
+    assert_eq!(cache.num_layers(), 2);
+    model.forward(&[3; 79], &mut cache, true)?.eval()?;
+    cache.forward_speculative(&model, &[7; 16])?.eval()?;
+    assert_eq!(cache.len(), 95);
+    cache.truncate_speculative(83)?;
+    let logits = model.forward(&[11], &mut cache, true)?.to_vec()?;
+    assert!(logits.iter().all(|x| x.is_finite()));
+    assert_eq!(cache.len(), 84);
+    let (local_k, local_v) = cache.planes(0).unwrap();
+    assert_eq!(local_k.as_single().unwrap().dtype(), Dtype::BF16);
+    assert_eq!(local_v.as_single().unwrap().dtype(), Dtype::BF16);
+    assert!(matches!(cache.planes(1), Some((KvPlane::Sealed(_), KvPlane::Sealed(_)))));
+    Ok(())
+}
+
+#[test]
 fn muse_and_gemma4_zero_period_use_global_kv_geometry() {
-    for (period, global, swa, cap, topology) in [
-        (0, 52, 0, KvQuantCap::LegacyTq4, "muse:dense:52L-6656d-2kv-128hd:q6_k"),
-        (1, 52, 0, KvQuantCap::LegacyTq4, "muse:dense:52L-6656d-2kv-128hd:q6_k"),
-        (4, 13, 39, KvQuantCap::None, "muse:dense-swa3to1:52L-6656d-2kv-128hd:q6_k"),
+    for (period, global, swa, topology) in [
+        (0, 52, 0, "muse:dense:52L-6656d-2kv-128hd:q6_k"),
+        (1, 52, 0, "muse:dense:52L-6656d-2kv-128hd:q6_k"),
+        (4, 13, 39, "muse:dense-swa3to1:52L-6656d-2kv-128hd:q6_k"),
     ] {
         for kv_heads in [Value::U32(2), Value::Array(ArrayValue::U32(vec![2; 52]))] {
             let muse = arch_inventory("muse-glimmer", &[
@@ -434,7 +474,7 @@ fn muse_and_gemma4_zero_period_use_global_kv_geometry() {
             assert_eq!((caps.global_layer_count, caps.swa_layer_count), (global as usize, swa as usize));
             assert_eq!(caps.swa_window, (swa > 0).then_some(2048));
             assert!(caps.swa_storage_is_ring);
-            assert_eq!(caps.kv_quant_cap, cap);
+            assert_eq!(caps.kv_quant_cap, SEALED_TQ4);
             assert_eq!(muse.f16_kv_bytes_per_token, 53_248);
             assert!(!caps.supports_batched_decode);
         }
@@ -450,7 +490,7 @@ fn muse_and_gemma4_zero_period_use_global_kv_geometry() {
         let caps = &gemma.arch_caps;
         assert_eq!((caps.global_layer_count, caps.swa_layer_count, caps.swa_window), (4, 0, None));
         assert_eq!(caps.max_head_dim, 512);
-        assert_eq!(caps.kv_quant_cap, KvQuantCap::None);
+        assert_eq!(caps.kv_quant_cap, SEALED_TQ4);
         assert_eq!(gemma.f16_kv_bytes_per_token, 16_384);
     }
 }
@@ -614,7 +654,7 @@ fn hf_gemma4_and_sidecar_headers_charge_only_private_weights() {
     assert_eq!(inv.num_hybrid_layers, 0);
     assert_eq!(inv.f16_kv_bytes_per_token, 4 * (4 * 2 * 256 + 4 * 512));
     assert_eq!(inv.tq4_kv_bytes_per_token, Some(2 * (4 * 2 * 256 + 4 * 512) * 34 / 64));
-    assert_eq!(inv.arch_caps.kv_quant_cap, KvQuantCap::None);
+    assert_eq!(inv.arch_caps.kv_quant_cap, SEALED_TQ4);
     assert_eq!(inv.arch_caps.swa_window, Some(512));
     assert!(!inv.arch_caps.supports_batched_decode);
     assert_eq!(inv.draft_key(), "none");
