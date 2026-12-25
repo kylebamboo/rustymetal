@@ -305,6 +305,9 @@ pub(crate) fn try_encode_gpu(
             }
         }
     }
+    if let Some(d) = super::fast_m5_tensor::try_encode_gguf_gpu(ctx, enc, fmt, p, node, inputs, ins, out)? {
+        return Ok(d);
+    }
     let (bm, bn, tg_threads, variant) = match gguf_gemm_tile(p, node.dtype(), mm64_min_m) {
         GgufGemmTile::Mm16 => (16, 32, 128, "mm16"),
         GgufGemmTile::Mm32 => (32, 64, 128, "mm32"),

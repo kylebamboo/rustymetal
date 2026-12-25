@@ -13,7 +13,7 @@ mod domains;
 mod generated;
 mod params;
 pub mod probe;
-use archive::{open_pipeline_archive, schedule_background_archive_flush};
+use archive::{ArchiveMode, open_pipeline_archive, schedule_background_archive_flush};
 pub use domains::{PRELUDE, SOURCES};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
 pub use params::{AttnParams, FlashParams, GatherParams, GdpParams, GdrParams, KvPagedParams, KvParams, KvTq4Params, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams, T1Tq4DecodeParams};
@@ -127,17 +127,20 @@ pub struct GpuCaps {
     pub simdgroup_f16_f32: bool,
     /// Apple9+ (M3/M4+): native hardware 8x8 `bfloat` `simdgroup_matrix`.
     pub simdgroup_bf16: bool,
-    /// Apple10 / Metal 4 future tensor-ops hook.
+    /// Metal 4 feature set (`GpuFamily::Metal4`; macOS 26+ on Apple7–Apple10).
+    pub metal4: bool,
+    /// Apple10 (M5+) with Metal 4 Neural Accelerator tensor ops.
     pub metal4_tensor: bool,
 }
 
 impl GpuCaps {
     pub fn probe(device: &Device) -> Self {
+        let metal4 = device.supports_family(GpuFamily::Metal4);
         Self {
             simdgroup_f16_f32: device.supports_family(GpuFamily::Apple7),
             simdgroup_bf16: device.supports_family(GpuFamily::Apple9),
-            metal4_tensor: device.supports_family(GpuFamily::Apple10)
-                && device.supports_family(GpuFamily::Metal4),
+            metal4,
+            metal4_tensor: device.supports_family(GpuFamily::Apple10) && metal4,
         }
     }
 }
@@ -228,7 +231,7 @@ impl Context {
         let max_buffer_length = device.max_buffer_length();
         let use_pipeline_cache = fold_mutant == 0 && std::env::var_os("RUSTYMETAL_NO_PIPELINE_CACHE").is_none();
         let binary_archive = if use_pipeline_cache {
-            open_pipeline_archive(&device, domains::Domain::Core.tag(), source, false)
+            open_pipeline_archive(&device, domains::Domain::Core.tag(), source, ArchiveMode::BitExact)
         } else {
             None
         };
@@ -270,16 +273,17 @@ impl Context {
             return Ok((&self.library, self.binary_archive.as_deref()));
         }
         let res = slots[dom as usize].get_or_init(|| {
-            let is_fast = dom.is_fast();
             let src = dom.source(self.caps.simdgroup_bf16);
-            let opts = if is_fast {
-                CompileOptions::fast_t1()?
+            let (opts, mode) = if dom.is_metal4() {
+                (CompileOptions::metal4_t1()?, ArchiveMode::Metal4T1)
+            } else if dom.is_fast() {
+                (CompileOptions::fast_t1()?, ArchiveMode::FastT1)
             } else {
-                CompileOptions::bit_exact()?
+                (CompileOptions::bit_exact()?, ArchiveMode::BitExact)
             };
             let lib = self.device.new_library_with_source(&src, &opts)?;
             let arch = if self.use_pipeline_cache {
-                open_pipeline_archive(&self.device, dom.tag(), &src, is_fast)
+                open_pipeline_archive(&self.device, dom.tag(), &src, mode)
             } else {
                 None
             };
@@ -299,7 +303,13 @@ impl Context {
     pub fn compile_domain_for(&self, name: &str) -> Result<Library> {
         let dom = domains::Domain::for_kernel(name);
         let src = dom.source(self.caps.simdgroup_bf16);
-        let opts = if dom.is_fast() { CompileOptions::fast_t1()? } else { CompileOptions::bit_exact()? };
+        let opts = if dom.is_metal4() {
+            CompileOptions::metal4_t1()?
+        } else if dom.is_fast() {
+            CompileOptions::fast_t1()?
+        } else {
+            CompileOptions::bit_exact()?
+        };
         self.device.new_library_with_source(&src, &opts)
     }
 
@@ -631,12 +641,18 @@ mod tests {
             (Domain::FastTq4, "t1_tq4_flash_decode_d64_f32"),
             (Domain::FastGdp, "t1_gdp_f32_vec4_c1_e1"),
             (Domain::SealedTq4Fast, "t1_tq4_sealed_prefill_d64_f16"),
+            (Domain::FastM5Tensor, "t1_m5_dense_mm64_nn_f16"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let ctx1 = Context::new().unwrap();
+        let mut active_probes = 0usize;
         for &(dom, k) in probes {
             assert_eq!(Domain::for_kernel(k), dom, "domain routing for {k}");
+            if dom.is_metal4() && !ctx1.caps.metal4 {
+                continue;
+            }
             let _ = ctx1.pipeline(k).unwrap();
+            active_probes += 1;
         }
         for &(dom, k) in &[
             (Domain::FastGguf, "t1_gguf_qmv_m1_add_q8_0_f32"),
@@ -655,10 +671,13 @@ mod tests {
         let (h0, _) = ctx1.binary_archive_stats();
 
         let ctx2 = Context::new().unwrap();
-        for &(_, k) in probes {
+        for &(dom, k) in probes {
+            if dom.is_metal4() && !ctx2.caps.metal4 {
+                continue;
+            }
             let _ = ctx2.pipeline(k).unwrap();
         }
         let (h1, _) = ctx2.binary_archive_stats();
-        assert!(h1 >= h0 + probes.len(), "expected archive hits on second context ({h0} -> {h1})");
+        assert!(h1 >= h0 + active_probes, "expected archive hits on second context ({h0} -> {h1})");
     }
 }

@@ -89,6 +89,8 @@ mod tmp_path;
 
 pub use array::{Array, AttnMask, Device, Dtype, ExecMode, MatmulImpl, live_nodes};
 #[doc(hidden)]
+pub use eval::fast_m5_tensor::{M5TensorOverrideGuard, m5_host_guards_check, m5_tensor_dispatch_count};
+#[doc(hidden)]
 pub use eval::fast_radix_trunk::{radix_trunk_seg_fallback_dispatches, radix_trunk_stats_snapshot};
 pub use flash::AttnImpl;
 

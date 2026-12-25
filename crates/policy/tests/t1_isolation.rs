@@ -43,6 +43,9 @@ fn t1_t2_msl_isolation() {
         "math_mode(fast)",
         "mpp::tensor_ops",
         "metal_tensor",
+        "MetalPerformancePrimitives",
+        "tensor_inline",
+        "matmul2d_descriptor",
     ];
 
     for f in &all_msl {
@@ -95,23 +98,79 @@ fn t1_t2_msl_isolation() {
         }
     }
 
-    // Verify T2 `SOURCES` in `crates/kernels/src/domains.rs` never includes any `msl/fast/` file.
+    // Verify `msl/fast/prelude_m5_tensor_t1.metal` exists and carries Metal 4.0 tensor-ops headers + safe math.
+    let m5_prelude = fs::read_to_string(msl_dir.join("fast/prelude_m5_tensor_t1.metal")).unwrap();
+    for want in [
+        "#include <metal_tensor>",
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>",
+        "#pragma METAL fp math_mode(safe)",
+    ] {
+        if !m5_prelude.contains(want) {
+            violations.push(format!("msl/fast/prelude_m5_tensor_t1.metal missing `{want}`"));
+        }
+    }
+    if m5_prelude.contains("math_mode(fast)") || m5_prelude.contains("fp contract(on)") {
+        violations.push("msl/fast/prelude_m5_tensor_t1.metal must use math_mode(safe), never math_mode(fast)".into());
+    }
+
+    // Verify T2 `SOURCES` and `PRELUDE` in `crates/kernels/src/domains.rs` never include any `msl/fast/` or M5 file,
+    // and `Domain::FastM5Tensor` is classified as both `is_fast` and `is_metal4`.
     let domains_rs = fs::read_to_string(root.join("crates/kernels/src/domains.rs")).unwrap();
     let mut saw_t2_sources = false;
     let mut in_t2_sources = false;
     for (i, line) in domains_rs.lines().enumerate() {
         let trimmed = line.trim();
+        if trimmed.starts_with("pub const PRELUDE:") && trimmed.contains("msl/fast/") {
+            violations.push(format!(
+                "crates/kernels/src/domains.rs:{}: T2 PRELUDE must never include msl/fast/",
+                i + 1
+            ));
+        }
         if trimmed.starts_with("pub const SOURCES:") {
             saw_t2_sources = true;
             in_t2_sources = true;
         } else if in_t2_sources && trimmed == "];" {
             in_t2_sources = false;
-        } else if in_t2_sources && trimmed.contains("msl/fast/") {
+        } else if in_t2_sources
+            && (trimmed.contains("msl/fast/") || trimmed.contains("m5_") || trimmed.contains("prelude_m5_tensor"))
+        {
             violations.push(format!(
-                "crates/kernels/src/domains.rs:{}: T2 SOURCES must never include msl/fast/",
+                "crates/kernels/src/domains.rs:{}: T2 SOURCES must never include msl/fast/ or M5 tensor shaders",
                 i + 1
             ));
         }
+    }
+    for want in [
+        "FastM5Tensor",
+        "prelude_m5_tensor_t1.metal",
+        "fn is_metal4(",
+        "\"t1_m5_\"",
+    ] {
+        if !domains_rs.contains(want) {
+            violations.push(format!("crates/kernels/src/domains.rs missing `{want}`"));
+        }
+    }
+
+    // Verify `fast_m5_tensor` is never referenced from T2 Exact GPU dispatch (`eval/matmul.rs`,
+    // `eval/quant.rs`, `eval/gpu.rs`), so `ExecMode::Exact` cannot dispatch M5 tensor kernels even
+    // when `RUSTYMETAL_FORCE_M5_TENSOR=1` is set.
+    for exact_file in [
+        "crates/rustymetal/src/eval/matmul.rs",
+        "crates/rustymetal/src/eval/quant.rs",
+        "crates/rustymetal/src/eval/gpu.rs",
+    ] {
+        let text = fs::read_to_string(root.join(exact_file)).unwrap();
+        if text.contains("fast_m5_tensor") || text.contains("t1_m5_") {
+            violations.push(format!(
+                "{exact_file}: T2 Exact dispatch must never reference `fast_m5_tensor` or `t1_m5_*`"
+            ));
+        }
+    }
+
+    // Verify `kernels/src/lib.rs` `full_source()` and `generated_source()` only read `PRELUDE` and `SOURCES`.
+    let kernels_lib = fs::read_to_string(root.join("crates/kernels/src/lib.rs")).unwrap();
+    if kernels_lib.contains("FAST_M5_PRELUDE") {
+        violations.push("crates/kernels/src/lib.rs must never pull FAST_M5_PRELUDE into full_source/generated_source".into());
     }
     assert!(
         saw_t2_sources,

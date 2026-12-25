@@ -88,18 +88,25 @@ fn os_build_version() -> &'static str {
     BUILD.get_or_init(|| metal::sys::sysctl_string(c"kern.osversion").unwrap_or_default())
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveMode {
+    BitExact,
+    FastT1,
+    Metal4T1,
+}
+
 pub(crate) fn open_pipeline_archive(
     device: &Device,
     tag: &str,
     source: &str,
-    is_fast: bool,
+    mode: ArchiveMode,
 ) -> Option<Arc<PipelineArchive>> {
     let dev_name = device.name();
     let os_build = os_build_version();
-    let mode_tag: &[u8] = if is_fast {
-        b"|v3.2-fast-t1-s8|"
-    } else {
-        b"|v3.2-safe-precise-s8|"
+    let mode_tag: &[u8] = match mode {
+        ArchiveMode::BitExact => b"|v3.2-safe-precise-s8|",
+        ArchiveMode::FastT1 => b"|v3.2-fast-t1-s8|",
+        ArchiveMode::Metal4T1 => b"|v4.0-m5-tensor-t1-s8|",
     };
     let digest = fnv1a_128(&[
         dev_name.as_bytes(),

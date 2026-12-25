@@ -135,14 +135,38 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   specifies the NaN/Inf handling, model dispatch gates, and parity tolerances.
   The matmul-add contract is in [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
-  `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
+  `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `prelude_m5_tensor_t1.metal`, `dense_matmul_t1.metal`,
+  `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
   `flash_decode_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
-  `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
+  `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`),
+  and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
+- **Apple M5 Metal 4.0 T1 tensor-ops backend (`Domain::FastM5Tensor`, `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`):**
+  Lazy Metal 4.0 (`LanguageVersion::V4_0`, `MathMode::Safe`, `precise = true`, `#pragma METAL fp math_mode(safe)`,
+  archive tag `|v4.0-m5-tensor-t1-s8|`) `mpp::tensor_ops::matmul2d` (`64 × 64`, `execution_simdgroups<4>`, 128 threads/TG,
+  `relaxed_precision = false`, `f32` accumulation) for `ExecMode::Fast` ONLY — zero impact on T2 `ExecMode::Exact` or M1–M4 compile cost.
+  - *Activation precedence:* `RUSTYMETAL_NO_M5_TENSOR=1` (disabled, even on M5) > `RUSTYMETAL_FORCE_M5_TENSOR=1`
+    (forced on whenever `ctx.caps.metal4` is true; fails closed on any pipeline error without silent fallback) >
+    default opportunistic auto-enable iff `ctx.caps.metal4_tensor` (`GpuFamily::Apple10 && GpuFamily::Metal4`).
+    In opportunistic mode only, a pipeline creation failure latches a process-wide fallback flag (logging once to stderr)
+    and routes cleanly to `simdgroup_matrix`.
+  - *Dense prefill (`t1_m5_dense_mm64_{nn,nt}_{f16,bf16,f32,f16_f32,bf16_f32}`):* dispatched for `M >= 32, N >= 32, K >= 32`,
+    `a_cs == 1`, `b_cs == 1` (`nn`) or `b_rs == 1` (`nt`), contiguous non-aliasing `C`, and verified `i32` tile-anchored
+    stride spans (`63 * stride + 63 <= i32::MAX` and K-span safe) over tile-anchored 64-bit `ulong` `tensor_inline` views.
+    Epilogue uses `0 B` extra threadgroup memory (`cT.store(tC)` for `float`, direct register drain via `t1_from_f32<Out>`
+    for `half`/`bfloat`). Dense `F32 × F32` uses `relaxed_precision = false` and is verified at `(1e-4, 2e-4)` vs T2 Exact
+    including high-mantissa-sensitivity inputs (`F16 (5e-3, 5e-3)`, `BF16 (2e-2, 2e-2)`).
+  - *GGUF prefill (`t1_m5_gguf_mm64_{q4_0,q4_k,q5_k,q6_k,q8_0}_{f16,bf16,f32}`):* dispatched for `M >= 32`, `K % 32 == 0`,
+    contiguous non-aliasing `C`, and `i32`-tile-stride-safe operands. Reuses `T1DeqDispatch` (`gguf_deq_tile_t1.metal`
+    unmodified) with homogeneous `half` staging (`As[64][40]` + `Bs[64][40]` = `10,240 B`, `3` TGs/core), 2× K-loop
+    threadgroup barriers, tail zero-fill against stale NaNs, and `0 B` extra epilogue SRAM; parity vs T2 Exact
+    `F32/F16 (1.5e-2, 5e-3)`, `BF16 (3.5e-2, 2.5e-2)`.
+  - *Repeat determinism & verification:* `0 ULP` (`to_bits()`) T0 repeat determinism, NaN guard-band isolation, T2 Exact
+    isolation, and guard checks verified in `crates/rustymetal/tests/fast_m5_tensor.rs`.
 - **Fast dense GGUF `mm32` prefill (`gguf_mm_t1.metal`):** The `32 × 64` tile uses
   `BK = 32`, 128 threads, and 7,680 B of static threadgroup SRAM. Four simdgroups
   drain two `8 × 32` strips each through scratch that aliases the staging arrays.

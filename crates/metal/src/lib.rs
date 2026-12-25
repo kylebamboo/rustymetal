@@ -245,6 +245,7 @@ pub struct LanguageVersion(pub(crate) usize);
 
 impl LanguageVersion {
     pub const V3_2: LanguageVersion = LanguageVersion((3 << 16) + 2);
+    pub const V4_0: LanguageVersion = LanguageVersion(4 << 16);
 }
 
 /// MTLMathMode.

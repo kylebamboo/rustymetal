@@ -44,6 +44,7 @@ pub(crate) mod fast_rel_sink;
 pub(crate) mod fast_norm;
 pub(crate) mod fast_qkv_rope;
 pub(crate) mod fast_shortconv;
+pub(crate) mod fast_m5_tensor;
 pub(crate) mod fast_matmul;
 pub(crate) mod fast_quant;
 mod gpu;

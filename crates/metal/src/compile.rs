@@ -25,6 +25,16 @@ impl CompileOptions {
         Ok(o)
     }
 
+    /// Tier T1 Metal 4.0 tensor-ops compilation options (`Domain::FastM5Tensor`, `ExecMode::Fast`):
+    /// safe math mode, precise library functions, pinned Metal 4.0 language version (`mpp::tensor_ops`).
+    pub fn metal4_t1() -> Result<Self> {
+        let o = Self::new()?;
+        o.set_math_mode(MathMode::Safe);
+        o.set_precise_fp_functions(true);
+        o.set_language_version(LanguageVersion::V4_0);
+        Ok(o)
+    }
+
     /// Metal's default options (fast math on, contraction allowed). Probes only.
     pub fn new() -> Result<Self> {
         let cls = objc::class(c"MTLCompileOptions").ok_or(Error::ObjectCreation("MTLCompileOptions class"))?;

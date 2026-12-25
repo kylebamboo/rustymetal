@@ -393,6 +393,10 @@ impl CompileOptions {
         Ok(Self)
     }
 
+    pub fn metal4_t1() -> Result<Self> {
+        Ok(Self)
+    }
+
     pub fn new() -> Result<Self> {
         Ok(Self)
     }

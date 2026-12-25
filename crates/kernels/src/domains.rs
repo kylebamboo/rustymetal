@@ -7,6 +7,7 @@
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
+pub(crate) const FAST_M5_PRELUDE: &str = include_str!("msl/fast/prelude_m5_tensor_t1.metal");
 
 /// Isolated Tier T1 fast shader sources (`msl/fast/*.metal`). Never included in `SOURCES`,
 /// `full_source()`, or `generated_source()`.
@@ -59,6 +60,8 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("mhc_t1.metal", include_str!("msl/fast/mhc_t1.metal")),
     ("kda_t1.metal", include_str!("msl/fast/kda_t1.metal")),
     ("gdp_t1.metal", include_str!("msl/fast/gdp_t1.metal")),
+    ("m5_dense_matmul_t1.metal", include_str!("msl/fast/m5_dense_matmul_t1.metal")),
+    ("m5_gguf_mm_t1.metal", include_str!("msl/fast/m5_gguf_mm_t1.metal")),
 ];
 
 /// Op library sources (concatenated after the prelude into one MTLLibrary).
@@ -127,9 +130,10 @@ pub(crate) enum Domain {
     FastTq4 = 18,
     FastGdp = 19,
     SealedTq4Fast = 20,
+    FastM5Tensor = 21,
 }
 
-pub(crate) const NUM_DOMAINS: usize = 21;
+pub(crate) const NUM_DOMAINS: usize = 22;
 
 impl Domain {
     pub(crate) const fn is_fast(self) -> bool {
@@ -143,7 +147,12 @@ impl Domain {
                 | Domain::FastTq4
                 | Domain::SealedTq4Fast
                 | Domain::FastGdp
+                | Domain::FastM5Tensor
         )
+    }
+
+    pub(crate) const fn is_metal4(self) -> bool {
+        matches!(self, Domain::FastM5Tensor)
     }
 
     pub(crate) const fn tag(self) -> &'static str {
@@ -169,11 +178,14 @@ impl Domain {
             Domain::FastTq4 => "t1_tq4",
             Domain::FastGdp => "t1_gdp",
             Domain::SealedTq4Fast => "t1_sealed_tq4",
+            Domain::FastM5Tensor => "t1_m5_tensor",
         }
     }
 
     pub(crate) fn for_kernel(name: &str) -> Self {
-        if name.starts_with("t1_dense_") {
+        if name.starts_with("t1_m5_") {
+            return Domain::FastM5Tensor;
+        } else if name.starts_with("t1_dense_") {
             return Domain::FastDense;
         } else if name.starts_with("t1_gguf_") {
             return Domain::FastGguf;
@@ -348,15 +360,32 @@ impl Domain {
                 &["flash_decode_sealed_tq4_t1.metal", "flash_prefill_tq4_t1.metal"],
             ),
             Domain::FastGdp => (&[], &["gdp_t1.metal"]),
+            Domain::FastM5Tensor => (
+                &["gguf_policies_t1.metal", "gguf_fp4_t1.metal", "gguf_deq_tile_t1.metal"],
+                &["m5_dense_matmul_t1.metal", "m5_gguf_mm_t1.metal"],
+            ),
         }
     }
 
     /// Build the self-contained MSL translation unit for this domain: prerequisite templates
     /// under `RX_GENERATED` (no duplicate template instantiations), followed by active files
-    /// with `RX_INSTANTIATE` re-enabled. T1 fast domains use `FAST_PRELUDE` and `FAST_SOURCES`
-    /// exclusively so T1 and T2 shader sets never mix.
+    /// with `RX_INSTANTIATE` re-enabled. T1 fast domains use `FAST_PRELUDE` (or `FAST_M5_PRELUDE`
+    /// for Metal 4.0 tensor-ops domains) and `FAST_SOURCES` exclusively so T1 and T2 shader sets
+    /// never mix.
     pub(crate) fn source(self, simdgroup_bf16: bool) -> String {
         let (prereqs, active) = self.files();
+        if self.is_metal4() {
+            let mut s = String::from(FAST_M5_PRELUDE);
+            for (name, src) in FAST_SOURCES.iter().filter(|(n, _)| prereqs.contains(n)) {
+                s.push_str(&format!("\n// ===== {name} (fast m5 prereq) =====\n"));
+                s.push_str(src);
+            }
+            for (name, src) in FAST_SOURCES.iter().filter(|(n, _)| active.contains(n)) {
+                s.push_str(&format!("\n// ===== {name} =====\n"));
+                s.push_str(src);
+            }
+            return s;
+        }
         if self.is_fast() {
             let mut s = String::new();
             if simdgroup_bf16 {

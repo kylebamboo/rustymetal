@@ -412,6 +412,9 @@ pub(crate) fn encode_gpu(
         return Ok(dispatches + 1);
     }
 
+    if let Some(d) = super::fast_m5_tensor::try_encode_dense_gpu(ctx, enc, &p, a_dt, out_dt, node, &ins[0], &b_storage, out)? {
+        return Ok(dispatches + d);
+    }
     let (bm, bn, tg_threads, kname) = if p.m <= 16 {
         (16usize, 8usize, 64usize, format!("t1_dense_mm16_{tag}"))
     } else if p.m < t1.t1_gemm_mm64_min_m {
