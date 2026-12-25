@@ -30,6 +30,7 @@ mod consumer_s3;
 mod eval_metrics;
 mod eval_ppl;
 mod fold_gates;
+mod kv_load_policy_boundaries;
 mod lora_resume;
 mod mtp_policy_cli;
 mod refusals;

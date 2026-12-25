@@ -121,7 +121,7 @@ fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String)
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Completion {
-    cached: u64,
+    pub(super) cached: u64,
     text: String,
 }
 

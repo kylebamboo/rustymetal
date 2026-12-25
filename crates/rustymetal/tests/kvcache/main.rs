@@ -403,6 +403,7 @@ mod models;
 
 mod paged_batch_decode;
 mod persist_and_trunk_boundaries;
+mod sealed_kv_v3_boundaries;
 mod shrink;
 mod turn_rewind_ring;
 

@@ -767,3 +767,32 @@ fn sealed_header_eligibility_uses_global_donor_width() {
         }
     }
 }
+
+#[test]
+fn sealed_autotune_cap_controls_speculative_kv_choice() {
+    let facts = Facts { physical_memory: Some(8 << 30), ..Default::default() };
+    let mut inv = arch_inventory("llama", &[
+        ("block_count", Value::U32(2)),
+        ("embedding_length", Value::U32(128)),
+        ("attention.head_count", Value::U32(2)),
+        ("attention.head_count_kv", Value::U32(1)),
+    ], &[("blk.0.attn_q.weight", GgmlType::F32)]);
+    assert_eq!(inv.arch_caps.kv_quant_cap, SEALED_TQ4);
+    for (cap, draft, supported, expected) in [
+        (SEALED_TQ4, true, true, KvChoice::Tq4),
+        (SEALED_TQ4, true, false, KvChoice::F16),
+        (KvQuantCap::SealedTq4 { supports_spec_verify: false }, true, true, KvChoice::F16),
+        (KvQuantCap::LegacyTq4, true, true, KvChoice::F16),
+        (KvQuantCap::LegacyTq4, false, true, KvChoice::Tq4),
+        (KvQuantCap::Q8Only, false, true, KvChoice::F16),
+    ] {
+        inv.arch_caps.kv_quant_cap = cap;
+        let req = KnobSolveRequest {
+            spec_k: if draft { 4 } else { 0 }, uses_mtp_or_draft: draft,
+            tq4_supported: supported, ..Default::default()
+        };
+        let solved = solve_knobs(&inv, &facts, &req).unwrap();
+        assert_eq!((solved.slots, solved.ctx_size), (req.target_slots, req.target_ctx));
+        assert_eq!(solved.kv_choice, expected, "{cap:?}, draft={draft}, supported={supported}");
+    }
+}
