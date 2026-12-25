@@ -489,8 +489,8 @@ fn generate_with_additive_lora_skips_cached_inline_mtp_depth() {
         updated_unix_secs: 1,
     }).unwrap();
     for (overrides, notice) in [
-        (&[][..], "generate: applied tune_profile.json (t1=custom; serve_knobs: spec_k skipped (adapter or draft model active), prefill_chunk=64, kv_quant=none)"),
-        (&["--no-mtp", "--prefill-chunk=128", "--kv-quant=none"][..],
+        (&[][..], "generate: applied tune_profile.json (t1=custom; serve_knobs: spec_k skipped (adapter or draft model active), prefill_chunk=64, kv_quant=none, attn=exact)"),
+        (&["--no-mtp", "--prefill-chunk=128", "--kv-quant=none", "--attn=exact"][..],
             "generate: applied tune_profile.json (t1=custom; serve_knobs: none)"),
         (&["--no-tune-profile"][..], "serve: skipping tune_profile.json (--no-tune-profile); using default static T1"),
     ] {
