@@ -50,6 +50,10 @@ For `y = gather_matmul(x, idx, W)` with `x` `[T, slots, K]`, `idx` `U32 [T, slot
 
 ## Packed expert LoRA adapters
 
+The adapted MiniCPM5 MoE uses `route_v3` when V3 routing or `exp_probs_b` is present.
+The gpt-oss path keeps its softmax over selected experts and its gathered biases. See
+[gpt-oss expert bias order and Fast fusion guards](fp-contract/lora.md#architecture-specific-adapter-behavior).
+
 On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::Up`, and
 `Module::Down` adapt the packed expert projections (`mlp.switch_mlp.{gate,up,down}_proj`):
 

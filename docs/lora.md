@@ -2,9 +2,10 @@
 
 `rustymetal::lora` and `rustymetal::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
 (Llama, Llama 4, Mistral, Mixtral, Phi-4, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
-Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, and looped Inkling 2; adapters are refused on
-gpt-oss, DeepSeek2 / Kimi K2 / GLM-4.7, GLM-5, Nemotron-H, LFM2, NemoChonk, Nanbeige (looped shared layers) and MiniCPM5 (gated attention): `adapter_unsupported_arch`, which `LoraTrainer` / `DpoTrainer` check at construction), whatever the base
-weights are: dense (`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF (`Q8_0`/`Q4_K`/`Q6_K`/`IQ4_XS`/`IQ3_S`/`IQ3_XXS`/...).
+Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, Inkling 2, MiniCPM5,
+looped Nanbeige, and gpt-oss). Depending on the model, the frozen base can use dense
+(`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF weights. Both trainers check `adapter_unsupported_arch`
+at construction and refuse DeepSeek2 / Kimi K2 / GLM-4.7, GLM-5, Nemotron-H, LFM2, and NemoChonk.
 Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 [FP_CONTRACT.md](FP_CONTRACT.md) "LoRA", [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md),
 [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md)).
@@ -130,6 +131,12 @@ Gemma 4 variants with PLE or KV sharing refuse activation checkpointing. Pass
 `--checkpoint-every 0` to override the interval requested by `--low-mem` or
 `--grad-checkpoint`. [Checkpoint contract](FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing)
 
+Llama 4, MiniCPM5, looped Nanbeige, and gpt-oss support adapter activation checkpointing.
+Nanbeige writes adapter tensor paths using physical block indices and reuses them on each pass.
+MiniCPM5 sizes `q_proj` adapters from each block's live output gate. For these GGUF families,
+deploy the saved adapter with `generate --adapter` or `serve --lora`. See
+[architecture-specific adapter behavior](fp-contract/lora.md#architecture-specific-adapter-behavior).
+
 ## Resume a training run
 
 Set the full schedule with `--steps` on the first invocation. Use `--max-steps-this-run`
@@ -245,8 +252,7 @@ recurrence's gradient is pinned in
   checks this on a dense model only; the hybrid steering tests run without an adapter. From the CLI,
   `rustymetal serve --lora DIR --control-vector FILE` (single model) combines them; `rustymetal generate`
   has no steering flag and `rustymetal steer` no adapter flag. Steering itself is refused on Qwen4,
-  Inkling 2, GLM-5, Nemotron-H, LFM2, NemoChonk and looped Nanbeige. LoRA is refused on gpt-oss,
-  DeepSeek2/GLM-4.7, GLM-5, Nemotron-H, LFM2, NemoChonk, Nanbeige (looped shared layers) and MiniCPM5 (gated attention).
+  Inkling 2, GLM-5, Nemotron-H, LFM2, NemoChonk and looped Nanbeige.
   Training refuses a model with steering attached: `LoraTrainer` and `DpoTrainer` (`lora-train`,
   `dpo-train`; at construction and at every step), `full-train` and `rustymetal imatrix`.
 

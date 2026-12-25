@@ -11,6 +11,11 @@ Every step is a fixed composition of existing T2 primitives (`Array` / `referenc
 
 ---
 
+Adapter activation checkpointing replays ordinary cacheless layer groups through `llama4_layer`.
+Replay uses Exact matmul and attention and keeps Llama 4's iRoPE and sigmoid pre-input routing.
+`check_replay_supported` refuses offloaded MoE experts.
+[Activation checkpointing contract](FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing).
+
 ## 1. iRoPE Schedule (`3` Chunked RoPE Layers + `1` Full-Context NoPE Layer)
 
 Let `S_step = no_rope_layer_step` (`4` when chunked local attention is active; `0` disables NoPE

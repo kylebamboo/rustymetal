@@ -188,3 +188,23 @@ on both streams by construction. These definitions pin the graph.
   LoRA+, DoRA / QDoRA, IA³, and PEFT refusals: [FP_CONTRACT_DORA.md](../FP_CONTRACT_DORA.md); preference
   optimisation (`DPO`, `SimPO`, `ORPO`): [FP_CONTRACT_DPO.md](../FP_CONTRACT_DPO.md).
 
+## Architecture-specific adapter behavior
+
+- **MiniCPM5:** `Module::dims_for_model` uses input width `hidden_size` for `q_proj` and output
+  width `H * head_dim`, doubled on each layer with `output_gate`. LoRA and DoRA A/B, DoRA
+  magnitudes, and IA³ vectors use the loaded geometry. Adapted routed experts retain `route_v3`
+  when V3 routing or `exp_probs_b` is present. [MiniCPM5 contract](../FP_CONTRACT_MINICPM5.md).
+- **Nanbeige:** `adapter_config` uses `phys_layers` for target validation, parameter allocation
+  and loading. `ActiveAdapter::get` wraps a logical index with `layer % phys_layers`.
+  Installation checks the adapter's physical layout against the model. [Nanbeige contract](../FP_CONTRACT_NANBEIGE.md).
+- **gpt-oss:** ordinary and tapped hidden forwards share a layer loop with the effective Q/K/V/O
+  and gate/up/down adapters. The expert path applies DoRA to the biased projection's linear
+  term and adds the gathered bias afterward. Ordinary additive LoRA adds its delta after the
+  gathered bias. IA³ scales the biased output for output-side targets and scales the expert
+  input for feedforward `down_proj`. Exact, traced and replay paths use `Prim::RelSinkAttention`
+  and Exact matmul for gpt-oss layers. During eligible Fast inference, any gate or up adapter
+  disables the fused gate/up SwiGLU kernel, and a down adapter disables fused down matmul+bias.
+  Expert adapter targets are refused on offloaded gpt-oss experts.
+- **Activation checkpointing:** Llama 4 and gpt-oss replay layer groups with their architecture's
+  own layer helper. MiniCPM5 uses the generic decoder path. Nanbeige clamps groups to each
+  physical pass. [Replay contract](../FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing).

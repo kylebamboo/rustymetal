@@ -18,9 +18,9 @@ Addendum #6).
 
 ## 1. Activation Checkpointing
 
-`LlamaModel::checkpoint_every` (`0` = disabled) is read by the four training decoder loops:
-Gemma 4 (`gemma4.rs`), Muse-Glimmer (`muse.rs`), Inkling 2 / Inkling 2 Loop (`inkling2/forward.rs::forward_hidden`),
-and the generic `LlamaModel::hidden` path (`nn/model.rs`). It is active only when all of the following hold:
+`LlamaModel::checkpoint_every` (`0` = disabled) is read by the Gemma 4, Muse-Glimmer,
+Inkling 2 / Inkling 2 Loop, Llama 4, and gpt-oss decoder paths and by the generic decoder,
+including MiniCPM5 and the pass-bounded Nanbeige loop. It is active when all of the following hold:
 
 - the forward runs **without a KV cache** (`cache.is_none()`, i.e. a training forward);
 - reverse-mode autodiff is tracing (`grad::is_tracing()`, so inference never pays for it);
@@ -29,9 +29,14 @@ and the generic `LlamaModel::hidden` path (`nn/model.rs`). It is active only whe
   leaves, so a base-weight gradient would otherwise be dropped);
 - the model's adapter is the model-owned one (`ActiveAdapter::Model`/`None`, never
   `ActiveAdapter::Shared` — a shared/override adapter has no checkpoint leaf map);
-- for Gemma 4 and Muse-Glimmer: no residual tap (`tap.is_none()`); for Inkling 2 / Inkling 2 Loop:
-  neither `wsp_probe` nor `reap_collect` is active (`!probe_exact && !reap_collect::is_active()`);
-  for the generic loop: no `nanbeige` loop and `n == self.layers.len()`.
+- for Gemma 4, Muse-Glimmer and gpt-oss: no residual tap (`tap.is_none()`); for Llama 4:
+  the ordinary hidden path; for Inkling 2 / Inkling 2 Loop: neither `wsp_probe` nor `reap_collect`
+  is active (`!probe_exact && !reap_collect::is_active()`); for the generic layer-group schedule:
+  `n == self.layers.len()`. Nanbeige uses the schedule in §1.3.
+
+`check_replay_supported` refuses architectures without the replay capability, models with
+`media`, and offloaded MoE experts. The offload check covers `gate`, `up`, and `down` in
+`self.layers` and `gate_up` and `down` in Inkling 2.
 
 Gemma 4 evaluates the checkpoint predicate (positive interval, traced forward, installed
 adapter, and no shared override) before checking the tap or KV cache. When the predicate
@@ -42,11 +47,12 @@ replaces its pending gradients, NLL sum, or micro-batch and target counts.
 Pass `--checkpoint-every 0` to train uncheckpointed, including when `--low-mem`
 would otherwise request checkpointing.
 
-Gemma 4, Muse-Glimmer, and the generic decoder process active checkpointing in contiguous groups
-`[lo, hi)` with `hi = min(lo + N, n)`. Inkling 2 uses the sub-layer schedule in §1.1.
+Gemma 4, Muse-Glimmer, Llama 4, gpt-oss, and the generic layer-group decoder process active
+checkpointing in contiguous groups `[lo, hi)` with `hi = min(lo + N, n)`. Inkling 2 uses the
+sub-layer schedule in §1.1.
 
-1. **Forward chunk.** A chunk helper (`gemma4_layer`, `muse_layer`, `generic_layer`) runs the
-   unchanged layer graph for `i in lo..hi` on the chunk input residual `x_in`, producing `x_out`.
+1. **Forward chunk.** A chunk helper (`gemma4_layer`, `muse_layer`, `llama4_layer`, the gpt-oss `run_layer` closure, or `generic_layer`) runs the
+   layer graph for `i in lo..hi` on the chunk input residual `x_in`, producing `x_out`.
    Every bit of every layer is identical to the unchunked loop: the helper is the same op sequence
    (attention, residual, norm pair, GeGLU, MoE, layer-output scale, steering hook, and for Muse the
    fused post-FFN norm-pair chain — the chain is only allowed to fold into the **next layer inside
@@ -180,6 +186,20 @@ The block count uses indices divisible by `max(1, attn_res_block_size)` up to
 `max(is_swa.len(), num_layers)` (exclusive). It counts prelude and coda boundaries once, counts
 core boundaries once per pass, and adds one normalized bank output per extra pass.
 
+### 1.3 Nanbeige Pass-Bounded Checkpointing
+
+`hidden_nanbeige_checkpointed` registers contiguous physical chunks within each pass. The
+physical range is `[p_lo, min(p_lo + N, phys))`, and each forward layer receives logical index
+`pass * phys + p`. Leaf registration uses the physical range, so a tied adapter leaf appears at
+most once in a chunk's input list. The pass guard sets the Philox pass before forward and
+registration. Replay restores the captured pass.
+
+The inter-pass `model.norm` runs outside the chunks when `norm_after` requests it and the last
+physical mixer is attention. A saved `FinalNorm` therefore participates in the outer graph.
+The two-pass fixture checks loss and gradient bits for intervals `0`, `1`, and `2`, including
+LoRA dropout. The trainer uses the same side-first reduction tree with or without replay on
+looped Nanbeige (§4).
+
 ## 2. Query-Row Chunked `Prim::Attention` VJP
 
 `grad::rule` for `Prim::Attention { scale_bits, mask }` delegates to
@@ -301,7 +321,8 @@ backward are evaluated one after the other (neither sequence's head-row activati
 be live while the other's runs). The preference-loss scalars (`r_w`, `r_l`, the smoothed BCE and
 `sum`) are evaluated on the two reduced `[batch]` row vectors exactly as before.
 
-**Sequential trainer backward (`checkpoint_every > 0`).** `DpoTrainer::eval_batch_grad` keeps
+**Sequential trainer backward.** `DpoTrainer::eval_batch_grad` selects this path when
+`checkpoint_every > 0` or `nanbeige.loops > 1`. It keeps
 only **one** sequence's `L` checkpoint boundaries live at a time:
 
 1. forward-only `pair_nll_sums` (no tracing, no boundaries saved) + `eval(&[&nll_w, &nll_l])`;
@@ -313,9 +334,11 @@ only **one** sequence's `L` checkpoint boundaries live at a time:
    as `l.try_binary(w, Add)` in the same leaf add order as `grad.rs::backward`, evaluated in
    reversed root order, then `widen_saved_grads`.
 
-The same backward/forward arithmetic is run as the joint trace, so loss, rewards and every
-gradient stay 0-ULP; only the schedule changes (the two sequences' checkpointed `L`-layer graphs
-are never live together). `checkpoint_every = 0` keeps the original joint `value_and_grad`.
+For untied decoder layers this preserves the joint trace's reduction order. With two
+Nanbeige passes, the per-leaf sum is `(g_l,1 + g_l,0) + (g_w,1 + g_w,0)`, with each side
+reducing its passes before the final rejected-plus-chosen add. Looping Nanbeige selects that
+side-first order even at `checkpoint_every = 0` to keep checkpoint parity. Other models use
+joint `value_and_grad` when `checkpoint_every = 0`.
 
 **0-ULP invariant.** Row-wise NLLs are bit-identical to the concatenated call because the head
 projection, `f32` cast, `log_softmax(-1)`, `take_along_last` and `neg` are row-independent and the

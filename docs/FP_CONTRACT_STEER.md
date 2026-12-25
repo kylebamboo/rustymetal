@@ -261,7 +261,12 @@ several non-nested hooks, each at its own layer, in slice order. `rustymetal ste
   GLM-5, Kimi-Linear (`hybrid_arch_label()` when `mla_nope`), Nemotron-H / LFM2 (`nh_label()`),
   looped Nanbeige, and NemoChonk. Nemotron-H and LFM2 expose read-only Exact
   `hidden_states_at` and `hidden_states_at_exact`. The [architecture table](FP_CONTRACT_ABLITERATE.md#architecture-support)
-  lists support for taps, LoRA export, and excision.
+  lists support for taps, LoRA export, and excision. On Llama 4, gpt-oss, Muse-Glimmer, and
+  Gemma 4, the cacheless post-block tap `hidden_states_at_exact` uses the model's current
+  execution settings. Set `ExecMode::Exact` and `MatmulImpl::Exact` to run these taps in Exact
+  mode. Llama 4 with chunked iRoPE also rejects `AttnImpl::Flash`. Gemma 4's separate
+  `pre_mlp_states_at` path already selects Exact matmuls for PLE and decoder layers and
+  disables Fast norm and MoE fusions.
 - **Block hook & standalone wrapper (`B == 1`):** `LlamaModel` calls the 5-argument hook
   `steer::hook(&self.steer, i, x, offset, abs_end)`, which dispatches to
   `ResidualSteer::apply_to_block_in_call(layer, x, offset, abs_end)` (while standalone

@@ -436,6 +436,16 @@ eight-row strip fit, and the batch output offset and N stride are multiples
 of four elements. Otherwise it uses bounds-checked scalar stores.
 [Metal implementation](../../crates/kernels/src/msl/fast/gguf_mm_t1.metal)
 
+### Benchmark-only T1 GGUF `mm64x32` prefill
+
+`bench_gguf_mm` can force `t1_gguf_mm64x32_<format>_<dtype>`. The kernel uses `BM = 64`,
+`BN = 32`, `BK = 64` and four simdgroups in a 2 × 2 layout, each computing a 32 × 16 output
+tile. It stages activations and dequantised weights in half with a stride of 72 half
+elements and accumulates in f32 in ascending K groups of eight. The staging union uses
+13,824 B of threadgroup memory, reused for the f32 store scratch. The epilogue narrows
+once to the output dtype. `spillcheck --include-gemm` includes this kernel family.
+[Metal implementation](../../crates/kernels/src/msl/fast/gguf_mm64_t1.metal).
+
 ### T1 dense GGUF `mm64` and fused `mm64_act` prefill
 
 `gguf_mm64_t1.metal` implements two `ExecMode::Fast`-only (`T1`) `BM = 64, BK = 32, NSG = 4`

@@ -25,12 +25,12 @@ Every merge operation is an ordinary `Array` graph evaluated on `model.device`, 
    - Every weight in `model` must be a dense floating-point tensor (`Linear::Dense` or `Experts::Dense` with
      `Dtype::F32`, `Dtype::BF16`, or `Dtype::F16`).
    - If any weight in `model` is MLX affine-quantised (`Linear::Quantized` / `Experts::Quantized`) or GGUF
-     block-quantised (`Linear::Gguf` / `Experts::Gguf`), if `model` is a `Qwen4`, `Llama 4`, `Inkling 2`,
-     or `Muse-Glimmer` GGUF model (`check_all_dense_for_merge`), or if
+     block-quantised (`Linear::Gguf` / `Experts::Gguf`), if `model` is a Qwen4, Llama 4, Inkling 2,
+     Muse-Glimmer, MiniCPM5, gpt-oss, or looped Nanbeige GGUF model (`check_all_dense_for_merge`), or if
      `target_dtype` is non-float, merging fails closed with `Error::Unsupported` naming the
      offending module before mutating `model`. `Experts::Offloaded` takes the same
      `quantised or GGUF` arm, not a distinct string. `precheck_merge_checked` also refuses
-     `check_adapters_supported` (Nemotron-H / LFM2, MiniCPM5 gated attention, looped Nanbeige),
+     `check_adapters_supported` (Nemotron-H, LFM2 and NemoChonk),
      `--f32-residual` (`LoRA merge is not supported on --f32-residual models (inference-only)`),
      and Gemma 4 PLE with a `target_dtype` (`LoRA merge_into with target_dtype conversion is not supported on Gemma 4 PLE models`).
      A Gemma 4 checkpoint whose `target_dtype` is not the base dtype is refused separately

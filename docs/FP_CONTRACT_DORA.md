@@ -46,13 +46,17 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
    - `lr_k` is uploaded as `Array::scalar(lr_k, p.device())` in `p_new = sub(p32, mul(upd, lr_k))`.
      At `ratio == 1.0_f32`, zero graph nodes or scalar bits change, preserving **0-ULP bit-identity**
      with plain `AdamW`.
-3. **Inkling 2 Loop (`num_passes > 1`) core-layer LR scaling:**
+3. **Learning-rate scaling on reused layers:**
    - When `model.inkling2` has `loop_cfg` with `num_passes > 1`, physical layers `ip` in
      `core_start..core_end` execute `num_passes` times per forward pass. Both `LoraTrainer` and
      `DpoTrainer` multiply those core-layer parameters' `lr_mults` by
      `pass_scale = reference::ops::div(1.0_f32, num_passes as f32)` via
      `reference::ops::mul(base_mult, pass_scale)`, composing multiplicatively with LoRA+
-     `loraplus_lr_ratio`. Layers outside `core_start..core_end` and non-looped models keep `1.0`.
+     `loraplus_lr_ratio`. The factor also applies to saved per-layer norms in the core.
+   - For Nanbeige with `loops > 1`, use `passes = loops` and scale every physical adapter slot
+     and saved per-layer norm. Scale a saved `FinalNorm` only when `skip_loop_final_norm` is false.
+     Saved `LmHead` keeps its multiplier of `1.0`. Parameters outside the reused set keep their
+     original multipliers, including the LoRA+ ratio on `lora_B`.
 4. **Per-parameter weight-decay multipliers (`AdamW::wd_mults`):**
    - `set_wd_mults(mults)` / `with_wd_mults(mults)` mirrors `lr_mults` and fails closed
      (`Error::InvalidArgument`) unless `mults.len() == params.len()` and every `c in mults`

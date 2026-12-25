@@ -193,6 +193,10 @@ Loading (`PeftConfigMixin.from_pretrained`, checked by loading hand-trimmed conf
 `base_model_name_or_path` and `inference_mode` are enough for PEFT and Unsloth to load the
 adapter. Keep `rank_pattern`/`alpha_pattern` in insertion order.
 
+For looped Nanbeige, saved PEFT layer keys identify physical blocks, and the runtime shares
+those adapters across passes. MiniCPM5 `q_proj` tensor shapes follow the loaded layer's
+output gate. See [architecture-specific adapter behavior](fp-contract/lora.md#architecture-specific-adapter-behavior).
+
 ## 5. `target_modules`
 
 Matching (`check_target_module_exists`, `tuners/tuners_utils.py:2481`):
