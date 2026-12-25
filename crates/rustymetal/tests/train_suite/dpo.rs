@@ -492,23 +492,40 @@ fn dpo_ref_cache_zero_ulp_roundtrip_training_equivalence_and_invariance() {
         assert_eq!(cached, live, "{dev:?}: cached DPO training diverged from live DetachedRefGuard");
     }
 
-    // 3. 1-ULP tamper in cached ref_nll_w MUST change step loss bits (kills silent recompute mutant!)
-    let mut rw_bits = rw_live_cpu.to_bits().unwrap();
-    rw_bits[0] = rw_bits[0].wrapping_add(1);
-    let rw_tampered = Array::from_slice(&rw_bits.into_iter().map(f32::from_bits).collect::<Vec<_>>(), &[pairs.len()], Device::Cpu).unwrap();
-    let tampered_path = root.join("tampered_1ulp.safetensors");
-    save_ref_cache_atomic(&tampered_path, &rw_tampered, &rl_live_cpu, &key, Device::Cpu).unwrap();
-    let (rw_t, rl_t) = load_ref_cache(&tampered_path, &key, Device::Cpu).unwrap();
-    let mut m1 = build_pref_model(false, Device::Cpu);
-    let mut m2 = build_pref_model(false, Device::Cpu);
-    LoraAdapter::new(&m1, LoraConfig::all_linear()).unwrap().install_into(&mut m1).unwrap();
-    LoraAdapter::new(&m2, LoraConfig::all_linear()).unwrap().install_into(&mut m2).unwrap();
-    let mut tr_live = DpoTrainer::new(&m1, DpoConfig::dpo(0.2), 1e-3, 0.0).unwrap();
-    let mut tr_tamp = DpoTrainer::new(&m2, DpoConfig::dpo(0.2), 1e-3, 0.0).unwrap().with_ref_cache(rw_t, rl_t).unwrap();
+    // 3. An isolated 1-ULP tamper on either cached reference side must change step loss bits.
+    let tamper_first = |nll: &Array| {
+        let mut bits = nll.to_bits().unwrap();
+        bits[0] = bits[0].wrapping_add(1);
+        let values: Vec<_> = bits.into_iter().map(f32::from_bits).collect();
+        Array::from_slice(&values, &[pairs.len()], Device::Cpu).unwrap()
+    };
+    let tampered_w_path = root.join("tampered_w_1ulp.safetensors");
+    let tampered_l_path = root.join("tampered_l_1ulp.safetensors");
+    save_ref_cache_atomic(&tampered_w_path, &tamper_first(&rw_live_cpu), &rl_live_cpu, &key, Device::Cpu).unwrap();
+    save_ref_cache_atomic(&tampered_l_path, &rw_live_cpu, &tamper_first(&rl_live_cpu), &key, Device::Cpu).unwrap();
+
+    let fresh_training = || {
+        let mut model = build_pref_model(true, Device::Cpu);
+        LoraAdapter::new(&model, LoraConfig::all_linear()).unwrap().install_into(&mut model).unwrap();
+        let trainer = DpoTrainer::new(&model, DpoConfig::dpo(0.2), 1e-3, 0.0).unwrap();
+        (model, trainer)
+    };
     let b0 = PreferenceBatch::single(pairs[0].clone()).unwrap();
-    let st_live = tr_live.step_batch(&mut m1, &b0).unwrap();
-    let st_tamp = tr_tamp.step_batch_indexed(&mut m2, &b0, &[0]).unwrap();
-    assert_ne!(st_live.loss.to_bits(), st_tamp.loss.to_bits(), "1-ULP ref_nll_w tamper did not affect loss bits");
+    let run_cached = |path: &std::path::Path| {
+        let (mut model, trainer) = fresh_training();
+        let (rw, rl) = load_ref_cache(path, &key, Device::Cpu).unwrap();
+        let mut trainer = trainer.with_ref_cache(rw, rl).unwrap();
+        trainer.step_batch_indexed(&mut model, &b0, &[0]).unwrap()
+    };
+    let (mut model, mut trainer) = fresh_training();
+    let st_live = trainer.step_batch(&mut model, &b0).unwrap();
+    let st_clean = run_cached(&cache_path);
+    let st_tamp_w = run_cached(&tampered_w_path);
+    let st_tamp_l = run_cached(&tampered_l_path);
+
+    assert_eq!(st_clean.loss.to_bits(), st_live.loss.to_bits(), "clean cached loss did not match live loss bits");
+    assert_ne!(st_clean.loss.to_bits(), st_tamp_w.loss.to_bits(), "1-ULP ref_nll_w tamper did not affect loss bits");
+    assert_ne!(st_clean.loss.to_bits(), st_tamp_l.loss.to_bits(), "1-ULP ref_nll_l tamper did not affect loss bits");
 }
 
 /// Fail-closed `DpoTrainer` guards, atomic overwrite with zero orphan `.tmp.*`, and `--init-adapter`
