@@ -25,6 +25,8 @@ pub const WSP_EXPORT_METADATA_KEY: &str = "rustymetal.wsp_patch_sha256";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct W0Identity {
     pub w0_sha256: String,
+    pub source_kind: String,
+    pub ple_identity: Option<String>,
     pub num_layers: usize,
     pub hidden_size: usize,
     pub is_gemma4: bool,
@@ -250,6 +252,8 @@ fn finalize_w0_identity(
 
     W0Identity {
         w0_sha256: h.finalize_hex(),
+        source_kind: "safetensors".into(),
+        ple_identity: None,
         num_layers,
         hidden_size,
         is_gemma4,
@@ -364,15 +368,72 @@ impl W0Identity {
         ))
     }
 
+    pub(crate) fn from_qwen4_gguf(
+        gguf: &crate::gguf::Gguf,
+        model: &LlamaModel,
+        shards: &[(std::path::PathBuf, usize)],
+        ple_shards: &[&Path],
+    ) -> Result<Self> {
+        use std::io::Read;
+        let mut h = Sha256::new();
+        h.update(b"rustymetal.wsp.w0.gguf.v1\0");
+        h.update_u64_le(shards.len() as u64);
+        let mut buffer = vec![0; 64 << 10];
+        for (path, end) in shards {
+            let io = |e| Error::Io(format!("{}: {e}", path.display()));
+            let mut f = std::fs::File::open(path).map_err(io)?;
+            h.update_u64_le(*end as u64);
+            let mut remaining = *end;
+            while remaining > 0 {
+                let n = remaining.min(buffer.len());
+                f.read_exact(&mut buffer[..n]).map_err(io)?;
+                h.update(&buffer[..n]);
+                remaining -= n;
+            }
+        }
+        let mut tensors: Vec<_> = gguf.tensors().iter().collect();
+        tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        h.update_u64_le(tensors.len() as u64);
+        for t in tensors {
+            h.update_len_prefixed(t.name.as_bytes());
+            h.update_u32_le(t.ty.id());
+            h.update_u64_le(t.dims.len() as u64);
+            for &d in &t.dims {
+                h.update_u64_le(d as u64);
+            }
+            h.update_u64_le(t.offset as u64);
+            h.update_u64_le(t.nbytes as u64);
+        }
+        let ple_identity = ple_shards.last().map(|path| {
+            let shard = crate::gguf::Gguf::open_external_header(path)?;
+            crate::ple_store::hash_ple_shard_header(path, shard.header().data_start as u64)
+        }).transpose()?;
+        Ok(Self {
+            source_kind: "gguf".into(),
+            ple_identity,
+            w0_sha256: h.finalize_hex(),
+            num_layers: model.config.num_layers,
+            hidden_size: model.config.hidden_size,
+            is_gemma4: false,
+            decoder_prefix: model.decoder_prefix.clone(),
+            moe_layout: infer_moe_layout(model, &[]),
+        })
+    }
+
     pub(crate) fn to_json(&self) -> Json {
-        Json::Object(vec![
+        let mut fields = vec![
+            ("source_kind".into(), Json::String(self.source_kind.clone())),
             ("w0_sha256".into(), Json::String(self.w0_sha256.clone())),
             ("num_layers".into(), Json::from_u64(self.num_layers as u64)),
             ("hidden_size".into(), Json::from_u64(self.hidden_size as u64)),
             ("is_gemma4".into(), Json::Bool(self.is_gemma4)),
             ("decoder_prefix".into(), Json::String(self.decoder_prefix.clone())),
             ("moe_layout".into(), Json::String(self.moe_layout.clone())),
-        ])
+        ];
+        if let Some(ple) = &self.ple_identity {
+            fields.push(("ple_identity".into(), Json::String(ple.clone())));
+        }
+        Json::Object(fields)
     }
 
     pub(crate) fn from_json(v: &Json) -> Result<Self> {
@@ -430,7 +491,21 @@ impl W0Identity {
                 "session.json: w0_identity.moe_layout unknown value {moe_layout:?}"
             )));
         }
+        let source_kind = match v.get("source_kind") {
+            None => "safetensors",
+            Some(kind) => kind.as_str().filter(|k| matches!(*k, "safetensors" | "gguf"))
+                .ok_or_else(|| Error::Format("session.json: w0_identity.source_kind must be safetensors or gguf".into()))?,
+        };
+        let ple_identity = match v.get("ple_identity") {
+            None | Some(Json::Null) => None,
+            Some(digest) => Some(digest.as_str().filter(|s| {
+                source_kind == "gguf" && s.len() == 64
+                    && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }).ok_or_else(|| Error::Format("session.json: invalid GGUF ple_identity".into()))?.to_string()),
+        };
         Ok(Self {
+            source_kind: source_kind.into(),
+            ple_identity,
             w0_sha256,
             num_layers,
             hidden_size,

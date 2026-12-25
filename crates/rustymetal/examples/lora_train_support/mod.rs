@@ -8,7 +8,7 @@ use rustymetal::lora::checkpoint::{
     unlink_stale_sidecars,
 };
 use rustymetal::lora::{
-    Batch, DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, estimate_memory,
+    Batch, DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, estimate_memory_for,
     save_merged_checkpoint,
 };
 use rustymetal::nn::LlamaModel;
@@ -103,6 +103,9 @@ fn pad_token_id(tok: &Tokenizer, vocab_size: usize) -> u32 {
 
 pub(super) struct Args {
     pub(super) cfg: LoraConfig,
+    pub(super) offload: rustymetal::offload::OffloadOptions,
+    pub(super) experts: Option<String>,
+    pub(super) expert_mask: Option<String>,
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) steps_opt: Option<usize>,
     pub(super) lr_opt: Option<f32>,
@@ -147,6 +150,9 @@ pub(super) struct Args {
 pub(super) fn run(args: Args) -> Result<()> {
     let Args {
         mut cfg,
+        offload,
+        experts,
+        expert_mask,
         delta_norm_clamp,
         steps_opt,
         lr_opt,
@@ -212,18 +218,40 @@ pub(super) fn run(args: Args) -> Result<()> {
         activation_bytes: 0,
         pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
     };
-    rustymetal::preflight::run_with_facts(&need_a, &facts, skip_preflight, preflight_only)?;
-    if preflight_only {
+    let gguf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !gguf && !offload.is_default() {
+        return Err(Error::InvalidArgument("lora-train: --ple and --offload require a GGUF model".into()));
+    }
+    if save_merged.is_some() && !path.is_dir() {
+        return Err(Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));
+    }
+    let qwen4_preflight = preflight_only && gguf
+        && rustymetal::gguf::Gguf::open_header_only(path, device)?.model_config()?.qwen4.is_some();
+    rustymetal::preflight::run_with_facts(&need_a, &facts, skip_preflight, preflight_only && !qwen4_preflight)?;
+    if preflight_only && !qwen4_preflight {
         return Ok(());
     }
     let t0 = Instant::now();
-    let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
-        let g = rustymetal::gguf::Gguf::open(path, device)?;
+    let (tok, mut model) = if gguf {
+        let g = rustymetal::gguf::Gguf::open_with_offload(path, device, &offload)?;
         g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model()?)
+        (Tokenizer::from_gguf(&g)?, g.load_model_with_offload(Default::default(), &offload)?)
     } else {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
+    if cfg.routed_experts.is_some() {
+        let count = model.config.moe.as_ref().map_or(0, |m| m.num_experts);
+        if count == 0 || model.gemma4.is_some() {
+            return Err(Error::Unsupported("lora-train: --targets routed-experts requires a MoE model with adaptable routed experts".into()));
+        }
+        if let Some(spec) = experts {
+            cfg.routed_experts = Some(parse_layers(&spec, count)
+                .map_err(|e| Error::InvalidArgument(format!("--experts: {e}")))?);
+        }
+        if let Some(path) = expert_mask {
+            cfg.routed_experts = Some(read_expert_mask(Path::new(&path), count)?);
+        }
+    }
     if let Some(ref wp) = wsp_patch {
         rustymetal::wsp::apply_wsp_patch_file_with_routed_experts(
             &mut model,
@@ -232,16 +260,11 @@ pub(super) fn run(args: Args) -> Result<()> {
             allow_routed_experts,
         )?;
     }
-    if save_merged.is_some() {
-        if !path.is_dir() {
-            return Err(Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));
-        }
-        if !model.is_dense_float() {
-            return Err(Error::Unsupported(format!(
-                "--save-merged requires a non-quantised dense (bf16/f16/f32) base model (loaded base is {})",
-                model.weight_kind_summary()
-            )));
-        }
+    if save_merged.is_some() && !model.is_dense_float() {
+        return Err(Error::Unsupported(format!(
+            "--save-merged requires a non-quantised dense (bf16/f16/f32) base model (loaded base is {})",
+            model.weight_kind_summary()
+        )));
     }
     if use_ia3 && cfg.use_dora {
         return Err(Error::InvalidArgument("--ia3 and --dora are mutually exclusive".into()));
@@ -346,6 +369,16 @@ pub(super) fn run(args: Args) -> Result<()> {
                     cfg.modules_to_save.push(entry.clone());
                 }
             }
+            if model.qwen4.is_some() {
+                let (examples, _) = encode_dataset(&tok, &data, raw_mode, no_append_eos)?;
+                let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+                let need = phase_b_need(&model, &cfg, checkpoint_every, max_seq, batch)?;
+                if preflight_only {
+                    rustymetal::preflight::run_with_facts(&need, &facts, skip_preflight, true)?;
+                    return Ok(());
+                }
+                rustymetal::preflight::run_with_facts(&need, &facts, skip_preflight, false)?;
+            }
             let adapter = if use_ia3 {
                 let mut ic = Ia3Config::for_model(&model.config);
                 if targets_spec.is_some() || mlp || linear_attn {
@@ -384,7 +417,10 @@ pub(super) fn run(args: Args) -> Result<()> {
             "--max-lora-frob cannot be combined with an IA3 adapter".into(),
         ));
     }
-    let mem_est = estimate_memory(&model, &active_cfg, checkpoint_every)?;
+    let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+    let mem_est = estimate_memory_for(
+        &model, &active_cfg, checkpoint_every, TrainShape { seq_len: max_seq, batch, is_dpo: false },
+    )?;
     let mode_tag = if is_ia3 {
         "IA3"
     } else {
@@ -402,9 +438,11 @@ pub(super) fn run(args: Args) -> Result<()> {
         mem_est.base_summary,
         mem_est.base_weight_bytes as f64 / (1u64 << 30) as f64
     );
-    let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
     let need_b = phase_b_need(&model, &active_cfg, checkpoint_every, max_seq, batch)?;
-    rustymetal::preflight::run_with_facts(&need_b, &facts, skip_preflight, false)?;
+    rustymetal::preflight::run_with_facts(&need_b, &facts, skip_preflight, preflight_only)?;
+    if preflight_only {
+        return Ok(());
+    }
 
     let adapter_ref = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?;
     let n_params: usize = adapter_ref.params().iter().map(|p| p.size()).sum();
@@ -500,4 +538,21 @@ pub(super) fn run(args: Args) -> Result<()> {
         eprintln!("merged checkpoint saved to {merged_dir} ({} shard(s))", shards.len());
     }
     Ok(())
+}
+
+fn read_expert_mask(path: &Path, count: usize) -> Result<Vec<usize>> {
+    let raw = rustymetal::wsp::read_bounded_file(path, 1 << 20)?;
+    let json = rustymetal::json::parse_bytes(&raw)?;
+    let invalid = || Error::InvalidArgument(format!("--expert-mask requires a JSON array of {count} binary integers with at least one selected expert"));
+    let values = json.as_array().filter(|v| v.len() == count).ok_or_else(invalid)?;
+    let mut selected = Vec::new();
+    for (i, value) in values.iter().enumerate() {
+        match value.as_u64() {
+            Some(0) => {}
+            Some(1) => selected.push(i),
+            _ => return Err(invalid()),
+        }
+    }
+    if selected.is_empty() { return Err(invalid()); }
+    Ok(selected)
 }

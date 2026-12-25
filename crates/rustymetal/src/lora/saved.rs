@@ -311,6 +311,7 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
         lin(h, &mut v);
     }
     if let Some(q4) = &model.qwen4 {
+        v.push(q4.unit_d.clone());
         hc(&q4.head_hc, &mut v);
         for ql in &q4.layers {
             hc(&ql.hc_attn, &mut v);
@@ -318,6 +319,9 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
             if let Some(idx) = &ql.indexer {
                 lin(&idx.q_proj, &mut v);
                 lin(&idx.k_proj, &mut v);
+                if let Some(qk) = &idx.qk_proj {
+                    lin(qk, &mut v);
+                }
                 v.extend([idx.q_norm.clone(), idx.k_norm.clone()]);
             }
             if let Some(ple) = &ql.ple {
@@ -345,6 +349,9 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
             if let Some(idx) = &mtp.indexer {
                 lin(&idx.q_proj, &mut v);
                 lin(&idx.k_proj, &mut v);
+                if let Some(qk) = &idx.qk_proj {
+                    lin(qk, &mut v);
+                }
                 v.extend([idx.q_norm.clone(), idx.k_norm.clone()]);
             }
             ffn(&mtp.ffn, &mut v);

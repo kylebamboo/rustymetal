@@ -84,14 +84,33 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
     let refused = match model.arch_id() {
         crate::nn::ArchId::Glm5 if !model.arch_caps().surgery.supports_wsp => Some("GLM-5 looped"),
         crate::nn::ArchId::MuseGlimmer => Some("Muse"),
-        id @ (crate::nn::ArchId::Nanbeige | crate::nn::ArchId::Qwen4 | crate::nn::ArchId::GptOss
+        id @ (crate::nn::ArchId::Nanbeige | crate::nn::ArchId::GptOss
             | crate::nn::ArchId::Llama4 | crate::nn::ArchId::NemoChonk) => Some(id.canonical_label()),
         crate::nn::ArchId::Standard | crate::nn::ArchId::Qwen35Hybrid | crate::nn::ArchId::MiniCpm5
-        | crate::nn::ArchId::Inkling2 | crate::nn::ArchId::Gemma4 | crate::nn::ArchId::DeepSeek2
+        | crate::nn::ArchId::Qwen4 | crate::nn::ArchId::Inkling2 | crate::nn::ArchId::Gemma4 | crate::nn::ArchId::DeepSeek2
         | crate::nn::ArchId::Glm5 | crate::nn::ArchId::NemotronH | crate::nn::ArchId::Lfm2 => None,
     };
     if let Some(arch) = refused {
         return Err(Error::Unsupported(format!("WSP weight editing is not supported on {arch} models")));
+    }
+    if let Some(q4) = &model.qwen4 {
+        use crate::moe::Experts;
+        use crate::nn::FeedForward;
+        for (i, layer) in model.layers.iter().enumerate() {
+            if let FeedForward::Moe(moe) = &layer.mlp
+                && [&moe.gate, &moe.up, &moe.down].into_iter().any(|e| {
+                    !matches!(e, Experts::Dense { w } if w.dtype().is_float())
+                })
+            {
+                return Err(Error::Unsupported(format!(
+                    "wsp: Qwen4 routed-expert edit requires dense float experts (bf16/f16/f32); layer {i} is quantised or offloaded"
+                )));
+            }
+        }
+        crate::qwen4::check_ple_residency(q4)?;
+        if !model.is_dense_float() {
+            return Err(Error::Unsupported("WSP requires dense floating-point Qwen4 trunk weights".into()));
+        }
     }
     if super::detach::has_sigmoid_pre_input_moe(model) {
         return Err(Error::Unsupported(

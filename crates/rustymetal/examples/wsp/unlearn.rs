@@ -71,6 +71,7 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
     let mut audit_layers: Option<Option<Vec<usize>>> = None;
     let mut ple_damp: Option<f32> = None;
     let mut routed_experts_only = false;
+    let mut seen_target = false;
     let mut target = TargetKind::Auto;
     let mut hp = NullSpaceHyperparams {
         lambda_null: DEFAULT_NULL_LAMBDA,
@@ -96,11 +97,6 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
                 let v = args.get(i).unwrap_or_else(|| die_usage("--model requires a value"));
                 i += 1;
                 model = Some(PathBuf::from(v));
-            }
-            "--ple" | "--offload" => {
-                die_usage(&format!(
-                    "{arg} is not supported yet; Slice 3 (wsp-qwen4-and-expert-lora) is required"
-                ));
             }
             "--cov-corpus-sha256" => {
                 let v = args
@@ -209,6 +205,8 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
                 ple_damp = Some(f);
             }
             "--targets" | "--target" => {
+                if seen_target { die_usage("wsp: specify --targets only once"); }
+                seen_target = true;
                 let v = args.get(i).unwrap_or_else(|| die_usage(&format!("{arg} requires a value")));
                 i += 1;
                 match v.as_str() {
@@ -334,8 +332,8 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
     }
 }
 
-pub fn run(args: &UnlearnArgs) -> Result<()> {
-    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, args.retain_corpus.is_some())?;
+pub fn run(args: &UnlearnArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
+    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, args.retain_corpus.is_some(), offload)?;
     let num_layers = model.layers.len();
     let (l_start, l_end) = match &args.layer_range {
         Some(spec) => parse_unlearn_layer_range(spec, num_layers)?,
@@ -393,19 +391,15 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
     if let Some(rc) = args.retain_corpus.as_deref() {
         report_inputs.push(rc);
     }
+    report_inputs.push(args.model.as_path());
+    report_inputs.extend(offload.ple_shards());
+    let mut active_inputs = report_inputs.clone();
+    active_inputs.push(out_path.as_path());
     if let Some(sp) = args.session_state.as_deref() {
+        check_write_destination(sp, &active_inputs)?;
         report_inputs.push(sp);
     }
     check_write_destination(&out_path, &report_inputs)?;
-    let mut active_inputs = vec![
-        args.forget_spans.as_path(),
-        args.retain_spans.as_path(),
-        args.load_cov.as_path(),
-        out_path.as_path(),
-    ];
-    if let Some(rc) = args.retain_corpus.as_deref() {
-        active_inputs.push(rc);
-    }
     let has_moe = layers.iter().any(|&l| matches!(model.layers[l].mlp, FeedForward::Moe(_)));
     let eff_target = match args.target {
         TargetKind::Auto => if has_moe { TargetKind::Moe } else { TargetKind::Dense },
@@ -416,7 +410,11 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
     let mut session = if let Some(sp) = args.session_state.as_deref()
         && sp.exists()
     {
-        WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
+        if args.routed_experts_only {
+            WeightEditSession::load_routed_experts_only_state(&mut model, sp)?
+        } else {
+            WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
+        }
     } else {
         WeightEditSession::new(&model)?
     };
@@ -448,13 +446,13 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
     let mut last_kl = 0.0_f64;
 
     for &layer in &layers {
-        if !budget.take(4) {
+        if !budget.take(if model.qwen4.is_some() { 6 } else { 4 }) {
             break;
         }
-        let h_f = model.hidden_states_at_exact(f_rec.neg_tokens(), &[layer])?[0]
+        let h_f = rustymetal::wsp::probe_hidden_states(&model, f_rec.neg_tokens(), &[layer])?[0]
             .try_astype(Dtype::F32)?
             .to_vec()?;
-        let h_r = model.hidden_states_at_exact(r_rec.pos_tokens(), &[layer])?[0]
+        let h_r = rustymetal::wsp::probe_hidden_states(&model, r_rec.pos_tokens(), &[layer])?[0]
             .try_astype(Dtype::F32)?
             .to_vec()?;
         let mut d_raw = vec![0.0_f64; d_model];
@@ -471,8 +469,18 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
         if rustymetal::wsp::normalize_f64(&d_raw).is_err() {
             continue;
         }
-        let f_taps = model.mlp_activations_at(f_rec.neg_tokens(), &[layer], Some(&f_pos), 1)?;
-        let r_taps = model.mlp_activations_at(r_rec.pos_tokens(), &[layer], Some(&r_pos), 1)?;
+        let f_taps = rustymetal::wsp::probe_mlp_activations(&model, f_rec.neg_tokens(), &[layer], Some(&f_pos), 1)?;
+        let r_taps = rustymetal::wsp::probe_mlp_activations(&model, r_rec.pos_tokens(), &[layer], Some(&r_pos), 1)?;
+        let pullbacks = if model.qwen4.is_some() {
+            let neg = rustymetal::qwen4::probe_ffn_pullback(&model, f_rec.neg_tokens(), layer, &f_pos, &d_raw)?;
+            let pos = rustymetal::qwen4::probe_ffn_pullback(&model, r_rec.pos_tokens(), layer, &r_pos, &d_raw)?;
+            let neg_mean = super::common::mean_vec_f64(&neg)?;
+            let pos_mean = super::common::mean_vec_f64(&pos)?;
+            d_raw = neg_mean.iter().zip(pos_mean).map(|(&a, b)| (a + b) * 0.5).collect();
+            Some((neg, pos))
+        } else {
+            None
+        };
         let base_r = extract_router_sparse(&r_taps[0])?;
 
         let mut layer_ops: Vec<(TensorTarget, Vec<f64>, EditOp)> = Vec::new();
@@ -488,15 +496,15 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                 let Ok(d_res_unit) = session.project_candidate(layer, ttarget, &d_raw) else {
                     continue;
                 };
-                let scored = locate_moe_expert_columns(
-                    &model,
-                    layer,
-                    exp_target,
-                    &d_res_unit,
-                    &f_taps[0],
-                    &r_taps[0],
-                    args.top_cols,
-                )?;
+                let scored = if let Some((neg, pos)) = &pullbacks {
+                    rustymetal::wsp::locate_qwen4_expert_columns(
+                        &model, layer, sp.expert, (&f_taps[0], neg), (&r_taps[0], pos), args.top_cols,
+                    )?
+                } else {
+                    locate_moe_expert_columns(
+                        &model, layer, exp_target, &d_res_unit, &f_taps[0], &r_taps[0], args.top_cols,
+                    )?
+                };
                 let cols: Vec<usize> = scored
                     .iter()
                     .filter(|c| c.expert == Some(sp.expert))
@@ -584,7 +592,7 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                 }
                 if ok && let Some(ref br) = base_r {
                     let nt =
-                        model.mlp_activations_at(r_rec.pos_tokens(), &[layer], Some(&r_pos), 1)?;
+                        rustymetal::wsp::probe_mlp_activations(&model, r_rec.pos_tokens(), &[layer], Some(&r_pos), 1)?;
                     if let Some(nr) = extract_router_sparse(&nt[0])? {
                         ok = moe_router_drift_t0(br, &nr)?.passes(&RouterDriftConfig::default())?;
                     }

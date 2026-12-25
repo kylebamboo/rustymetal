@@ -220,6 +220,7 @@ impl ArchId {
                 Self::Standard
                     | Self::Qwen35Hybrid
                     | Self::MiniCpm5
+                    | Self::Qwen4
                     | Self::Llama4
                     | Self::Inkling2
                     | Self::MuseGlimmer
@@ -227,7 +228,7 @@ impl ArchId {
                     | Self::GptOss
                     | Self::Nanbeige
             ),
-            supports_wsp: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Inkling2 | Self::Gemma4 | Self::DeepSeek2 | Self::Glm5),
+            supports_wsp: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Qwen4 | Self::Inkling2 | Self::Gemma4 | Self::DeepSeek2 | Self::Glm5),
             supports_steer: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Llama4 | Self::MuseGlimmer | Self::Gemma4 | Self::DeepSeek2 | Self::GptOss),
             supports_tap: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Llama4 | Self::MuseGlimmer | Self::Gemma4 | Self::GptOss),
             supports_excise: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Llama4 | Self::MuseGlimmer | Self::GptOss),

@@ -30,7 +30,7 @@ use rustymetal::wsp::miner::{tokenize_contrastive_text_pairs, tokenize_default_p
 use rustymetal::wsp::{
     ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
     DEFAULT_MIN_DOMAIN_CONSISTENCY, EditOp, ExpertTarget, RouterDriftConfig, TensorTarget,
-    WeightEditSession, locate_attention_heads_differential, locate_down_proj_columns,
+    WeightEditSession, locate_down_proj_columns,
     locate_moe_expert_columns, select_round_robin_bucket_indices, validate_domain_buckets,
 };
 use rustymetal::{Error, Result};
@@ -39,7 +39,7 @@ const PROJECT_ALPHAS_GEMMA4: &[f32] = &[1.0, 0.7, 1.3, 0.5, 0.25, 0.1];
 const PROJECT_ALPHAS_PRENORM: &[f32] = &[1.0, 0.7, 0.5, 0.25, 0.1];
 const SCALE_GRID: &[f32] = &[0.5, 0.75, 0.25, 0.0];
 
-pub fn run(args: &mut EditArgs) -> Result<()> {
+pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
     if args.low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
@@ -53,7 +53,10 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
     }
 
     let need_tok = args.corpus.is_some() || args.contrastive_pairs.is_some();
-    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, need_tok)?;
+    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, need_tok, offload)?;
+    if args.save_gguf.is_some() && model.qwen4.is_some() {
+        return Err(Error::Unsupported("wsp: merged Qwen4 GGUF export is not supported".into()));
+    }
     if model.inkling2.is_none() && args.has_domain_buckets {
         return Err(Error::Unsupported(
             "wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models".into(),
@@ -106,7 +109,8 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
     }
 
     let out_path = args.out_dir.join("edits.json");
-    let mut active_inputs: Vec<&std::path::Path> = vec![out_path.as_path()];
+    let mut active_inputs = vec![out_path.as_path(), args.model.as_path()];
+    active_inputs.extend(offload.ple_shards());
     if let Some(p) = &args.contrastive_spans {
         active_inputs.push(p.as_path());
     }
@@ -163,21 +167,26 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
         &mut budget,
     )?;
 
-    let allow_routed = args.allow_routed_experts
+    let allow_routed = args.routed_experts_only || args.allow_routed_experts
         || eff_target == TargetKind::Moe
         || args.kv_axiom_records.iter().any(|r| r.expert.is_some());
     let mut session = if let Some(patch_path) = args.wsp_patch.as_deref() {
-        let _ = rustymetal::wsp::patch::apply_wsp_patch_file_with_routed_experts(
-            &mut model,
-            &args.model,
-            patch_path,
-            allow_routed,
-        )?;
+        if args.routed_experts_only {
+            rustymetal::wsp::apply_wsp_routed_experts_only_patch(&mut model, &args.model, patch_path)?;
+        } else {
+            rustymetal::wsp::patch::apply_wsp_patch_file_with_routed_experts(
+                &mut model, &args.model, patch_path, allow_routed,
+            )?;
+        }
         WeightEditSession::new(&model)?
     } else if let Some(sp) = args.session_state.as_deref()
         && sp.exists()
     {
-        WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
+        if args.routed_experts_only {
+            WeightEditSession::load_routed_experts_only_state(&mut model, sp)?
+        } else {
+            WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
+        }
     } else {
         WeightEditSession::new(&model)?
     };
@@ -185,6 +194,7 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
         session.set_allow_routed_experts(true);
     }
 
+    session.set_routed_experts_only(args.routed_experts_only);
     let mut protected_seeded = 0usize;
     let mut protect_records_used = 0usize;
     let mut contrastive_records_used = 0usize;
@@ -367,18 +377,18 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
             max_contrast,
         )?;
         contrastive_records_used = c_used;
-        if let Some(d_raw) = d_raw_opt
-            && budget.take(2)
+        if let Some(mut d_raw) = d_raw_opt
+            && budget.take(if model.qwen4.is_some() && eff_target == TargetKind::Moe { 4 } else { 2 })
         {
             let neg_pos = bounded_positions(ref_rec.neg_span.0, ref_rec.neg_span.1);
             let pos_pos = bounded_positions(ref_rec.pos_span.0, ref_rec.pos_span.1);
-            let neg_taps = model.mlp_activations_at(
+            let neg_taps = rustymetal::wsp::probe_mlp_activations(&model,
                 ref_rec.neg_tokens(),
                 &[target_layer],
                 Some(&neg_pos),
                 args.layer_chunk,
             )?;
-            let pos_taps = model.mlp_activations_at(
+            let pos_taps = rustymetal::wsp::probe_mlp_activations(&model,
                 ref_rec.pos_tokens(),
                 &[target_layer],
                 Some(&pos_pos),
@@ -404,17 +414,32 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
                 } else {
                     ExpertTarget::MoeDown
                 };
-                if let Ok(d_loc) =
-                    session.project_candidate(target_layer, TensorTarget::SharedDown, &d_raw)
-                    && let Ok(scored) = locate_moe_expert_columns(
-                        &model,
-                        target_layer,
-                        exp_target,
-                        &d_loc,
-                        &neg_taps[0],
-                        &pos_taps[0],
-                        eff_top_cols,
-                    )
+                let scored = if model.qwen4.is_some() {
+                    let neg = rustymetal::qwen4::probe_ffn_pullback(
+                        &model, ref_rec.neg_tokens(), target_layer, &neg_pos, &d_raw,
+                    )?;
+                    let pos = rustymetal::qwen4::probe_ffn_pullback(
+                        &model, ref_rec.pos_tokens(), target_layer, &pos_pos, &d_raw,
+                    )?;
+                    d_raw = mean_vec_f64(&neg)?.into_iter().zip(mean_vec_f64(&pos)?)
+                        .map(|(a, b)| (a + b) * 0.5).collect();
+                    let mut ranked = Vec::new();
+                    let experts = model.config.moe.as_ref().map_or(0, |m| m.num_experts);
+                    for e in 0..experts {
+                        ranked.extend(rustymetal::wsp::locate_qwen4_expert_columns(
+                            &model, target_layer, e, (&neg_taps[0], &neg), (&pos_taps[0], &pos), eff_top_cols,
+                        )?);
+                    }
+                    ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| (a.expert, a.col).cmp(&(b.expert, b.col))));
+                    ranked.truncate(eff_top_cols);
+                    Some(ranked)
+                } else {
+                    session.project_candidate(target_layer, TensorTarget::SharedDown, &d_raw).ok()
+                        .and_then(|d_loc| locate_moe_expert_columns(
+                            &model, target_layer, exp_target, &d_loc, &neg_taps[0], &pos_taps[0], eff_top_cols,
+                        ).ok())
+                };
+                if let Some(scored) = scored
                     && let Some(top) = scored.first()
                     && let Some(e) = top.expert
                 {
@@ -551,36 +576,19 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
                 }
             } else if matches!(eff_target, TargetKind::Attention)
                 && matches!(model.layers[target_layer].mixer, Mixer::Attention(_))
-                && let Ok(d_unit) =
-                    session.project_candidate(target_layer, TensorTarget::AttnOut, &d_raw)
                 && budget.take(2)
             {
-                let neg_at = model.attention_o_inputs_at(
-                    ref_rec.neg_tokens(),
-                    &[target_layer],
-                    Some(&neg_pos),
-                    args.layer_chunk,
+                let best = super::common::locate_attention_edit(
+                    &model, &session, target_layer, &d_raw,
+                    (ref_rec.neg_tokens(), &neg_pos), (ref_rec.pos_tokens(), &pos_pos), args.layer_chunk,
                 )?;
-                let pos_at = model.attention_o_inputs_at(
-                    ref_rec.pos_tokens(),
-                    &[target_layer],
-                    Some(&pos_pos),
-                    args.layer_chunk,
-                )?;
-                if let (Some(nt), Some(pt)) = (
-                    neg_at.first().and_then(Option::as_ref),
-                    pos_at.first().and_then(Option::as_ref),
-                ) {
-                    let heads =
-                        locate_attention_heads_differential(&model, target_layer, &d_unit, nt, pt, 1)?;
-                    if let Some(h) = heads.first() {
-                        for &s in SCALE_GRID {
-                            candidates.push((
-                                TensorTarget::AttnOut,
-                                d_unit.clone(),
-                                EditOp::ScaleAttentionHead { layer: target_layer, head: h.head, scale: s },
-                            ));
-                        }
+                if let Some((head, d_unit)) = best {
+                    for &s in SCALE_GRID {
+                        candidates.push((
+                            TensorTarget::AttnOut,
+                            d_unit.clone(),
+                            EditOp::ScaleAttentionHead { layer: target_layer, head, scale: s },
+                        ));
                     }
                 }
             }
@@ -642,7 +650,7 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
                         rustymetal::alloc::clear_cache();
                         break;
                     }
-                    let new_taps = model.mlp_activations_at(
+                    let new_taps = rustymetal::wsp::probe_mlp_activations(&model,
                         ref_rec.neg_tokens(),
                         &[target_layer],
                         Some(&neg_pos),
@@ -694,8 +702,9 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
         eff_top_cols,
         &metrics,
     )?;
-    std::fs::write(&out_path, out_doc.to_json())
-        .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
+    let mut report_inputs = active_inputs[1..].to_vec();
+    report_inputs.extend(args.session_state.as_deref());
+    rustymetal::wsp::write_atomic_file(&out_path, "edits", out_doc.to_json().as_bytes(), &report_inputs)?;
     export_edited_outputs(
         &model,
         &session,

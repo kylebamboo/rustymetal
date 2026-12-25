@@ -318,6 +318,9 @@ where
     C: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
     H: FnMut(&Path) -> Result<()>,
 {
+    if model.qwen4.is_some() {
+        return Err(Error::Unsupported("wsp: merged Qwen4 GGUF export is not supported".into()));
+    }
     session.verify_model(model)?;
 
     // 1. Canonicalize `base_gguf` & resolve `out_gguf` (MAX_LINKS = 32); refuse dir / in-place.

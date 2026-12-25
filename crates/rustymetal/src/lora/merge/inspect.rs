@@ -89,6 +89,15 @@ pub fn estimate_memory_for(
     checkpoint_every: usize,
     shape: TrainShape,
 ) -> Result<LoraMemoryEstimate> {
+    let hc_count = if let Some(q4) = &model.qwen4 {
+        crate::qwen4::check_ple_residency(q4)?;
+        if checkpoint_every == 0 {
+            return Err(Error::InvalidArgument("lora-train: Qwen4 requires a positive checkpoint interval (--grad-checkpoint or --checkpoint-every N)".into()));
+        }
+        q4.config.hc_count as u64
+    } else {
+        1
+    };
     let c = &model.config;
     let ac = model.adapter_config();
     let ac = &*ac;
@@ -121,7 +130,10 @@ pub fn estimate_memory_for(
     }
     let total = lora_elems.saturating_add(saved_elems);
     let host_ple = model.host_only_ple_owned_bytes() as u64;
-    let base_weight_bytes = (model.base_weight_bytes() as u64).saturating_sub(host_ple);
+    let qwen4_ple = model.qwen4.as_ref().and_then(|q| q.ple_table.as_ref()).map_or(0, |p| {
+        p.mapped_bytes().saturating_add(p.host_owned_bytes()) as u64
+    });
+    let base_weight_bytes = (model.base_weight_bytes() as u64).saturating_sub(host_ple).saturating_add(qwen4_ple);
     let n = total as u64;
     let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
     let tokens = s(shape.batch).saturating_mul(s(shape.seq_len));
@@ -215,7 +227,7 @@ pub fn estimate_memory_for(
         let per_layer = tokens
             .saturating_mul(4)
             .saturating_mul(s(c.hidden_size).saturating_mul(32).saturating_add(s(max_inter).saturating_mul(12)));
-        let boundary = s(c.num_layers).saturating_mul(tokens).saturating_mul(s(c.hidden_size)).saturating_mul(4);
+        let boundary = s(c.num_layers).saturating_mul(tokens).saturating_mul(s(c.hidden_size)).saturating_mul(hc_count).saturating_mul(4);
         let attn_mask = s(c.num_layers)
             .saturating_mul(s(shape.batch))
             .saturating_mul(s(shape.seq_len))
@@ -231,7 +243,7 @@ pub fn estimate_memory_for(
         .saturating_mul(s(c.vocab_size))
         .saturating_mul(20);
     let weight_multiplier = crate::preflight::weight_multiplier();
-    Ok(LoraMemoryEstimate {
+    let estimate = LoraMemoryEstimate {
         is_qlora: !model.is_dense_float(),
         base_summary: model.weight_kind_summary(),
         base_weight_bytes,
@@ -245,7 +257,14 @@ pub fn estimate_memory_for(
         pool_bytes: s(crate::alloc::max_cached_bytes()),
         weight_multiplier,
         resident_base_weight_bytes: base_weight_bytes.saturating_mul(weight_multiplier),
-    })
+    };
+    if model.qwen4.is_some() && estimate.total_peak_bytes() > (84u64 << 30) {
+        return Err(Error::Unsupported(format!(
+            "lora-train: Qwen4 estimated training peak {:.2} GiB exceeds 84.00 GiB",
+            estimate.total_peak_bytes() as f64 / (1u64 << 30) as f64,
+        )));
+    }
+    Ok(estimate)
 }
 
 impl LlamaModel {
@@ -295,8 +314,7 @@ impl LlamaModel {
                 }
             }
         }
-        let mut has_gguf = self.qwen4.is_some()
-            || self.llama4.is_some()
+        let mut has_gguf = self.llama4.is_some()
             || self.inkling2.is_some()
             || self.muse.is_some()
             || self.gpt_oss.is_some()
@@ -308,6 +326,12 @@ impl LlamaModel {
         if let Some(ple) = self.gemma4.as_ref().and_then(|g| g.ple.as_ref()) {
             inspect_lin(&ple.model_projection, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
         }
+        if let Some(q4) = &self.qwen4 {
+            q4.visit_aux_linears(|l| {
+                inspect_lin(l, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
+                Ok(())
+            }).ok();
+        }
         for (i, b) in self.layers.iter().enumerate() {
             match &b.mixer {
                 Mixer::Attention(a) => {
@@ -317,7 +341,7 @@ impl LlamaModel {
                 Mixer::Linear(la) => {
                     inspect_proj(&la.proj, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
                     inspect_lin(&la.out, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
-                    if la.out_tiled.is_some() || la.a_log.is_none() {
+                    if la.out_tiled.is_some() || (self.qwen4.is_none() && la.a_log.is_none()) {
                         has_gguf = true;
                     }
                 }
@@ -395,9 +419,6 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
             model.hybrid_arch_label()
         )));
     }
-    if model.qwen4.is_some() {
-        return Err(Error::Unsupported("LoRA merge_into does not support Qwen4 GGUF models".into()));
-    }
     if model.llama4.is_some() {
         return Err(Error::Unsupported("LoRA merge_into does not support Llama 4 GGUF models".into()));
     }
@@ -440,6 +461,9 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
         }
         Ok(())
     };
+    if let Some(q4) = &model.qwen4 {
+        q4.visit_aux_linears(|l| check_lin(l, "Qwen4 auxiliary projection"))?;
+    }
     check_lin(&model.embed.0, "embed_tokens")?;
     if matches!(&model.embed.0, Linear::Dense { bias: Some(_), .. }) {
         return Err(Error::Unsupported("embedding bias is not supported".into()));
@@ -463,7 +487,7 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
                 }
             }
             Mixer::Linear(la) => {
-                if la.out_tiled.is_some() || la.a_log.is_none() {
+                if la.out_tiled.is_some() || (model.qwen4.is_none() && la.a_log.is_none()) {
                     return Err(Error::Unsupported(format!("LoRA merge_into requires a dense safetensors checkpoint (layer {i} linear_attn came from GGUF)")));
                 }
                 check_proj(&la.proj, &format!("layer {i} linear_attn.proj"))?;

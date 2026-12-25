@@ -1785,3 +1785,14 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   [HF bundle directory publication](#hf-bundle-directory-publication) rules.
   [Scored checkpoint](../crates/rustymetal/src/wsp/tune_loop_checkpoint.rs) ·
   [CLI](CLI_WSP.md#9-cli-rustymetal-wsp-tune-loop)
+
+### Qwen4 dense GGUF probes
+
+Qwen4 WSP probes use cacheless Exact attention and unfused hyper-connections.
+The last post-block residual read through `head_hc` matches cacheless forward at
+0 ULP. Probes tap the gated attention input before `o_proj` and the routed
+pre-down activations before routing weights. The WSP readout pulls directions
+through the per-stream HC normalizer and read gate, with post-projection
+contributions weighted by `2 * sigmoid(inject[t,s])`. Raw pre-down activations
+remain the inputs to covariance accumulation. External PLE identifies its
+header separately from W0 and streams above 8 GiB using the bounded 128 MiB cache.

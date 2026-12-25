@@ -47,6 +47,7 @@ pub fn parse(args: &[String]) -> ImplantArgs {
     let mut load_cov: Option<PathBuf> = None;
     let mut session_state: Option<PathBuf> = None;
     let mut routed_experts_only = false;
+    let mut seen_target = false;
     let mut target = TargetKind::Auto;
     let mut hp = NullSpaceHyperparams {
         lambda_null: DEFAULT_NULL_LAMBDA,
@@ -69,17 +70,14 @@ pub fn parse(args: &[String]) -> ImplantArgs {
                 std::process::exit(0);
             }
             "--model" => model = Some(PathBuf::from(next_val(&mut it, "--model"))),
-            "--ple" | "--offload" => {
-                die_usage(&format!(
-                    "{arg} is not supported yet; Slice 3 (wsp-qwen4-and-expert-lora) is required"
-                ));
-            }
             "--axioms" => axioms_path = Some(PathBuf::from(next_val(&mut it, "--axioms"))),
             "--load-cov" => load_cov = Some(PathBuf::from(next_val(&mut it, "--load-cov"))),
             "--session-state" => {
                 session_state = Some(PathBuf::from(next_val(&mut it, "--session-state")));
             }
             "--targets" | "--target" => {
+                if seen_target { die_usage("wsp: specify --targets only once"); }
+                seen_target = true;
                 let raw = next_val(&mut it, arg);
                 match raw {
                     "routed-experts" => {
@@ -185,8 +183,8 @@ pub fn parse(args: &[String]) -> ImplantArgs {
     }
 }
 
-pub fn run(args: &ImplantArgs) -> Result<()> {
-    let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
+pub fn run(args: &ImplantArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
+    let (mut model, _) = load_wsp_model(&args.model, args.device, false, offload)?;
     check_predown_axiom_supported(&model)?;
     let cov = CovCacheReader::open(&args.load_cov)?;
     let w0_sha = model
@@ -205,11 +203,15 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
             out_path.display()
         )));
     }
-    let active_inputs = [
-        args.axioms_path.as_path(),
-        args.load_cov.as_path(),
-        out_path.as_path(),
-    ];
+    let mut report_inputs = vec![args.model.as_path(), args.axioms_path.as_path(), args.load_cov.as_path()];
+    report_inputs.extend(offload.ple_shards());
+    let mut active_inputs = report_inputs.clone();
+    active_inputs.push(out_path.as_path());
+    if let Some(sp) = args.session_state.as_deref() {
+        check_write_destination(sp, &active_inputs)?;
+        report_inputs.push(sp);
+    }
+    check_write_destination(&out_path, &report_inputs)?;
     let mut axiom_layers: Vec<usize> = args
         .axioms
         .iter()
@@ -233,7 +235,11 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
     let mut session = if let Some(sp) = args.session_state.as_deref()
         && sp.exists()
     {
-        WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
+        if args.routed_experts_only {
+            WeightEditSession::load_routed_experts_only_state(&mut model, sp)?
+        } else {
+            WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
+        }
     } else {
         WeightEditSession::new(&model)?
     };
@@ -296,13 +302,13 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
     if budget_ok {
         for (rec_idx, ax) in args.axioms.iter().enumerate() {
             let layer = ax.layer;
-            let step_cost = 1 + if ax.v_delta_f64.is_none() { 2 } else { 0 };
+            let step_cost = 1 + usize::from(model.qwen4.is_some()) + if ax.v_delta_f64.is_none() { 2 } else { 0 };
             if !budget.take(step_cost) {
                 budget_ok = false;
                 break;
             }
             let taps =
-                model.mlp_activations_at(&ax.prompt_tokens, &[layer], Some(&[ax.key_pos]), 1)?;
+                rustymetal::wsp::probe_mlp_activations(&model, &ax.prompt_tokens, &[layer], Some(&[ax.key_pos]), 1)?;
             if let Some(r_seq) = extract_router_sparse(&taps[0])?
                 && !router_baselines
                     .iter()
@@ -319,10 +325,10 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
                 }
                 vd.clone()
             } else {
-                let h_cur = model.hidden_states_at_exact(&ax.prompt_tokens, &[layer])?[0]
+                let h_cur = rustymetal::wsp::probe_hidden_states(&model, &ax.prompt_tokens, &[layer])?[0]
                     .try_astype(Dtype::F32)?
                     .to_vec()?;
-                let h_tgt = model.hidden_states_at_exact(&ax.target_prompt_tokens, &[layer])?[0]
+                let h_tgt = rustymetal::wsp::probe_hidden_states(&model, &ax.target_prompt_tokens, &[layer])?[0]
                     .try_astype(Dtype::F32)?
                     .to_vec()?;
                 let c_row = &h_cur[ax.key_pos * d_model..(ax.key_pos + 1) * d_model];
@@ -330,6 +336,12 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
                 t_row.iter().zip(c_row).map(|(&t, &c)| f64::from(t) - f64::from(c)).collect()
             };
 
+            let delta = if model.qwen4.is_some() {
+                let pulled = rustymetal::qwen4::probe_ffn_pullback(&model, &ax.prompt_tokens, layer, &[ax.key_pos], &delta)?;
+                super::common::mean_vec_f64(&pulled)?
+            } else {
+                delta
+            };
             match &taps[0].kind {
                 MlpActivationKind::Dense { act } => {
                     if args.target == TargetKind::Moe {
@@ -504,7 +516,7 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
                         continue;
                     }
                     let nt =
-                        model.mlp_activations_at(prompt_tokens, &[*layer], Some(&[*key_pos]), 1)?;
+                        rustymetal::wsp::probe_mlp_activations(&model, prompt_tokens, &[*layer], Some(&[*key_pos]), 1)?;
                     if let Some(nr) = extract_router_sparse(&nt[0])?
                         && !moe_router_drift_t0(base_r, &nr)?.passes(&RouterDriftConfig::default())?
                     {
@@ -557,8 +569,7 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
         ),
         ("session".into(), session_doc),
     ]);
-    std::fs::write(&out_path, out_doc.to_json())
-        .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
+    rustymetal::wsp::write_atomic_file(&out_path, "edits", out_doc.to_json().as_bytes(), &report_inputs)?;
     if let Some(sp) = args.session_state.as_deref()
         && accepted_any
         && session.open_snapshots() == 0

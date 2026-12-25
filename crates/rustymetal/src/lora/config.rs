@@ -70,6 +70,8 @@ pub struct LoraConfig {
     pub alpha: f64,
     /// Default: q/k/v/o projections.
     pub target_modules: Targets,
+    /// Routed-expert-only mode. An empty selection means all experts.
+    pub routed_experts: Option<Vec<usize>>,
     /// Rank-stabilised LoRA: scale `alpha / sqrt(r)` instead of `alpha / r`.
     pub use_rslora: bool,
     /// Weight-Decomposed Low-Rank Adaptation (`PEFT use_dora`; default `false`): decomposes
@@ -108,6 +110,7 @@ impl Default for LoraConfig {
             r: 8,
             alpha: 16.0,
             target_modules: Targets::Modules(["q_proj", "k_proj", "v_proj", "o_proj"].iter().map(|s| s.to_string()).collect()),
+            routed_experts: None,
             use_rslora: false,
             use_dora: false,
             dora_skip_normed: false,
@@ -248,6 +251,12 @@ impl LoraConfig {
         let s = spec.trim();
         if s.is_empty() {
             return Err(Error::InvalidArgument("empty target_modules specification".into()));
+        }
+        if s.eq_ignore_ascii_case("routed-experts") {
+            return Self::parse_targets("experts");
+        }
+        if s.split([',', '+']).any(|part| part.trim().eq_ignore_ascii_case("routed-experts")) {
+            return Err(Error::InvalidArgument(format!("lora-train: --targets routed-experts cannot combine with other targets or trunk modules ({spec})")));
         }
         if s.eq_ignore_ascii_case("all-linear") {
             return Ok(Targets::AllLinear);

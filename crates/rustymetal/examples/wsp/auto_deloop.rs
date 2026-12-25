@@ -45,7 +45,7 @@ fn load_prompt_lines(path: &Path) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-pub fn run(args: &AutoDeloopArgs) -> Result<()> {
+pub fn run(args: &AutoDeloopArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
     if args.low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
@@ -59,7 +59,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
         let _ = rustymetal::finetune::export::check_patched_export_dirs(&args.model, ckpt_dir)?;
     }
 
-    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, true)?;
+    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, true, offload)?;
     let tok = tok_opt.ok_or_else(|| Error::Internal("missing tokenizer".into()))?;
     let num_layers = physical_num_layers(&model);
     if args.layer_chunk == 0 || args.layer_chunk > num_layers {
@@ -222,8 +222,8 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                 .map(|(&n, &p)| n * inv_neg - p * inv_pos)
                 .collect();
 
-            let neg_taps = model.mlp_activations_at(neg_seq, &[target_layer], Some(&neg_pos), args.layer_chunk)?;
-            let pos_taps = model.mlp_activations_at(pos_seq, &[target_layer], Some(&pos_pos), args.layer_chunk)?;
+            let neg_taps = rustymetal::wsp::probe_mlp_activations(&model, neg_seq, &[target_layer], Some(&neg_pos), args.layer_chunk)?;
+            let pos_taps = rustymetal::wsp::probe_mlp_activations(&model, pos_seq, &[target_layer], Some(&pos_pos), args.layer_chunk)?;
             let base_router_seq = extract_router_sparse(&neg_taps[0])?;
 
             let mut candidates: Vec<(TensorTarget, Vec<f64>, EditOp)> = Vec::new();
@@ -412,7 +412,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                         session.rollback(&mut model)?;
                         break;
                     }
-                    let new_taps = model.mlp_activations_at(neg_seq, &[target_layer], Some(&neg_pos), args.layer_chunk)?;
+                    let new_taps = rustymetal::wsp::probe_mlp_activations(&model, neg_seq, &[target_layer], Some(&neg_pos), args.layer_chunk)?;
                     if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
                         let rs = moe_router_drift_t0(base_r, &new_r)?;
                         let ok = rs.passes(&RouterDriftConfig::default())?;
@@ -489,8 +489,9 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
         ("session".into(), session_doc),
     ]);
     let out_path = args.out_dir.join("edits.json");
-    std::fs::write(&out_path, out_doc.to_json())
-        .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
+    let mut inputs = vec![args.model.as_path(), args.prompts.as_path()];
+    inputs.extend(offload.ple_shards());
+    rustymetal::wsp::write_atomic_file(&out_path, "edits", out_doc.to_json().as_bytes(), &inputs)?;
     export_edited_outputs(
         &model,
         &session,

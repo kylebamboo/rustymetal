@@ -169,3 +169,13 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
    - `LoraAdapter::save_peft(dir)` writes 2-D per-expert `...mlp.experts.{e}.{gate,up,down}_proj.lora_{A,B}.weight`
      tensors and leaf/Hugging Face `target_modules` (`mlp.experts.{e}.{gate,up,down}_proj`) so an MoE expert
      adapter trained in `rustymetal` loads directly into Python `peft.PeftModel.from_pretrained` / Unsloth.
+
+### Dense Qwen4 in-memory merge
+
+Same-dtype Qwen4 expert merges use the single-rounding oracle of §2.3 at
+0 ULP. Routed-experts-only LoRA leaves the trunk frozen. A static binary
+`[E, 1, 1]` mask selects packed expert slices during initialization and before
+AdamW, and unselected adapter slices have the exact positive-zero bit pattern.
+Cacheless Exact checkpoint replay uses unfused hyper-connections and reuses
+materialized PLE rows from the original forward. Its backward is bit-exact
+across CPU and GPU.

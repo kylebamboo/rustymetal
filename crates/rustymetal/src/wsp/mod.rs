@@ -104,7 +104,7 @@ pub use patch::{
     WSP_SCALES_REQUIRE_SAFETENSORS_ERR, WspPatchKind, WspPatchReport, WspScaleArgs,
     apply_wsp_patch_file, apply_wsp_patch_file_with_opts, apply_wsp_patch_file_with_routed_experts,
     apply_wsp_patch_file_with_scale, apply_wsp_patch_str, apply_wsp_patch_str_with_routed_experts,
-    check_wsp_patch_model_path, parse_wsp_scale_f64, validate_wsp_patch_and_scales,
+    apply_wsp_routed_experts_only_patch, check_wsp_patch_model_path, parse_wsp_scale_f64, validate_wsp_patch_and_scales,
 };
 pub use report::{canonical_ops_digest, canonical_patch_digest};
 pub use state::{
@@ -126,7 +126,7 @@ pub use locate::{
     ColumnScore, HeadScore, MoePassSlotInput, PassSlotInput, locate_attention_heads,
     locate_columns_differential_t0, locate_columns_multipass_t0, locate_down_proj_columns,
     locate_down_proj_columns_looped, locate_expert_columns_differential_t0,
-    locate_moe_expert_columns, locate_moe_expert_columns_looped, unconditional_moe_mean_act_t0,
+    locate_moe_expert_columns, locate_moe_expert_columns_looped, locate_qwen4_attention_heads, locate_qwen4_expert_columns, unconditional_moe_mean_act_t0,
 };
 pub use locate_ext::{
     locate_attention_heads_differential, locate_attention_heads_differential_t0,
@@ -189,3 +189,25 @@ pub use verify_quant::{
     read_safetensors_column_streaming, should_mmap_gemma4_text_tensor, summarize_column_audits_t0,
     verify_column_edit_snr_t0, verify_column_edit_snr_with_power_t0,
 };
+
+/// Exact WSP activation capture, including Qwen4's cacheless routed FFN.
+pub fn probe_mlp_activations(
+    model: &crate::nn::LlamaModel, tokens: &[u32], layers: &[usize], positions: Option<&[usize]>, chunk: usize,
+) -> crate::Result<Vec<crate::steer::MlpActivationTap>> {
+    if model.qwen4.is_some() {
+        crate::qwen4::probe_mlp_activations(model, tokens, layers, positions, chunk)
+    } else {
+        model.mlp_activations_at(tokens, layers, positions, chunk)
+    }
+}
+
+/// Exact WSP post-block residual readout.
+pub fn probe_hidden_states(
+    model: &crate::nn::LlamaModel, tokens: &[u32], layers: &[usize],
+) -> crate::Result<Vec<crate::Array>> {
+    if model.qwen4.is_some() {
+        crate::qwen4::probe_hidden_states(model, tokens, layers, None)
+    } else {
+        model.hidden_states_at_exact(tokens, layers)
+    }
+}

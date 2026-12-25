@@ -42,11 +42,6 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
                 std::process::exit(0);
             }
             "--model" => model = Some(PathBuf::from(next_val(&mut it, "--model"))),
-            "--ple" | "--offload" => {
-                die_usage(&format!(
-                    "{arg} is not supported yet; Slice 3 (wsp-qwen4-and-expert-lora) is required"
-                ));
-            }
             "--spans" => spans = Some(PathBuf::from(next_val(&mut it, "--spans"))),
             "--layers" => {
                 let raw = next_val(&mut it, "--layers");
@@ -102,8 +97,8 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
     ProbeDepthArgs { model, spans, records, layers, wsp_patch, allow_routed_experts, igd_warn, out, device }
 }
 
-pub fn run(args: &ProbeDepthArgs) -> Result<()> {
-    let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
+pub fn run(args: &ProbeDepthArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
+    let (mut model, _) = load_wsp_model(&args.model, args.device, false, offload)?;
     if let Some(wp) = args.wsp_patch.as_deref() {
         let _ = apply_wsp_patch_file_with_routed_experts(
             &mut model,
@@ -115,7 +110,8 @@ pub fn run(args: &ProbeDepthArgs) -> Result<()> {
     let rep = probe_depth_t0(&model, &args.records, args.layers.as_deref(), args.igd_warn)?;
     let json_text = rep.to_json();
     if let Some(out_p) = args.out.as_deref() {
-        let mut inputs = vec![args.spans.as_path()];
+        let mut inputs = vec![args.model.as_path(), args.spans.as_path()];
+        inputs.extend(offload.ple_shards());
         if let Some(wp) = args.wsp_patch.as_deref() {
             inputs.push(wp);
         }

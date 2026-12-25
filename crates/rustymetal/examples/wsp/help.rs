@@ -61,6 +61,9 @@ edit options:
   --save-checkpoint <dir>           Export patched safetensors checkpoint directory
   --session-state <file>            Resume/persist session.json v1 atomically on accept (mutually exclusive with --wsp-patch)
   --wsp-patch <file>                Apply read-only edits.json v2/v3 or session.json v1 overlay onto W0 (mutually exclusive with --session-state)
+  --ple PATH, --offload auto|engram|none
+                                    Override and stream the Qwen4 PLE table for GGUF model commands
+  --targets routed-experts          Permit only routed expert down-projection edits
   --allow-routed-experts            Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when replaying --wsp-patch/--session-state or editing
   --save-gguf <file>                Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
   --copy-shards                     Copy untouched shards instead of symlinking them

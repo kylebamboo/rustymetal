@@ -18,6 +18,23 @@ pub fn det_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 }
 
 pub fn write(path: &std::path::Path, extra_md: &[(String, rustymetal::gguf::Value)]) -> Result<()> {
+    write_model(path, extra_md, false, 4)
+}
+
+pub fn write_dense(path: &std::path::Path, experts: usize) -> Result<()> {
+    use rustymetal::gguf::{ArrayValue, Value};
+    let mut tokens: Vec<String> = (b'a'..=b'z').map(|b| char::from(b).to_string()).collect();
+    tokens.extend((26..64).map(|i| format!("<unused{i}>")));
+    let metadata = [
+        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Value::String("qwen4".into())),
+        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+        ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(Vec::new()))),
+    ];
+    write_model(path, &metadata, true, experts)
+}
+
+fn write_model(path: &std::path::Path, extra_md: &[(String, rustymetal::gguf::Value)], dense: bool, experts: usize) -> Result<()> {
     use rustymetal::gguf::{ArrayValue, GgmlType, Value};
     use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 
@@ -28,6 +45,7 @@ pub fn write(path: &std::path::Path, extra_md: &[(String, rustymetal::gguf::Valu
         data: Vec<u8>,
     }
     let gt = |name: &str, v: &[f32], shape: &[usize], ty: GgmlType| -> Result<GT> {
+        let ty = if dense && ty.dtype().is_none() { GgmlType::BF16 } else { ty };
         let last = shape.last().copied().unwrap_or(1);
         let data = match ty {
             GgmlType::F32 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
@@ -44,7 +62,7 @@ pub fn write(path: &std::path::Path, extra_md: &[(String, rustymetal::gguf::Valu
     let conv_dim = 2 * hk * dk + hv * dv;
     let (hc, lr) = (4usize, 32usize);
     let hc_dim = hc * d;
-    let (ne, top_e, exp_ff) = (4usize, 2usize, 32usize);
+    let (ne, top_e, exp_ff) = (experts, 2usize, 32usize);
     let (idx_h, idx_d, idx_topk, kpool) = (2usize, 32usize, 4usize, 2usize);
     let (ple_layer, ngram, h_per, ple_hd, ple_k, eos) = (1usize, 3usize, 1usize, 32usize, 4usize, 3u32);
 

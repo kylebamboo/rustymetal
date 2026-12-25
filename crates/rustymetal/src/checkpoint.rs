@@ -154,8 +154,8 @@ impl LlamaModel {
     /// A forward-only replica of this model for checkpoint replay: the same `Array` handles
     /// (same leaf identities and values), the same adapter identity/dropout slots (fresh `-B`
     /// caches), and the same architecture extras. Only the replay-capable architectures (Gemma 4,
-    /// Muse-Glimmer, Inkling 2 / Inkling 2 Loop, Llama 4, gpt-oss, Nanbeige, MiniCPM 5, and the
-    /// generic decoder) can be snapshotted.
+    /// Muse-Glimmer, Inkling 2 / Inkling 2 Loop, Llama 4, gpt-oss, Nanbeige, MiniCPM 5,
+    /// Qwen4, and the generic decoder) can be snapshotted.
     pub(crate) fn replay_snapshot(&self) -> Result<LlamaModel> {
         self.check_replay_supported()?;
         Ok(LlamaModel {
@@ -173,7 +173,7 @@ impl LlamaModel {
             steer: self.steer.clone(),
             decoder_prefix: self.decoder_prefix.clone(),
             lm_head_prefix: self.lm_head_prefix.clone(),
-            qwen4: None,
+            qwen4: self.qwen4.clone(),
             llama4: self.llama4.clone(),
             inkling2: self.inkling2.clone(),
             muse: self.muse.clone(),

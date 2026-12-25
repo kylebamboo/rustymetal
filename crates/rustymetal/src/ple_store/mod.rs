@@ -194,10 +194,18 @@ pub struct StreamedPleStore {
 
 impl StreamedPleStore {
     pub fn open(descs: BTreeMap<u16, PleTensorDescriptor>, cap_bytes: usize, dt: Dtype, system_free_ram_bytes: u64) -> Result<Self> {
+        Self::open_with_nocache(descs, cap_bytes, dt, system_free_ram_bytes, false)
+    }
+
+    pub(crate) fn open_with_nocache(descs: BTreeMap<u16, PleTensorDescriptor>, cap_bytes: usize, dt: Dtype, system_free_ram_bytes: u64, require: bool) -> Result<Self> {
         let total_table_bytes: u64 = descs.values().fold(0u64, |a, d| a.saturating_add(d.table_bytes()));
         let mut tables = BTreeMap::new();
         for (tid, desc) in descs {
-            let pread = PreadFile::open(&desc.shard_path, total_table_bytes, system_free_ram_bytes)?;
+            let pread = if require {
+                PreadFile::open_with_nocache(&desc.shard_path, true, true)?
+            } else {
+                PreadFile::open(&desc.shard_path, total_table_bytes, system_free_ram_bytes)?
+            };
             tables.insert(tid, TableBinding { desc, blob: Arc::new(pread) });
         }
         Ok(Self {

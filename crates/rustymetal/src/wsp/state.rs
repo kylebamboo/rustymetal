@@ -489,6 +489,12 @@ pub(crate) fn load_parsed_session_state(
     parsed: ParsedSessionState,
     allow_routed_experts: bool,
 ) -> Result<WeightEditSession> {
+    load_session_state_with_policy(model, parsed, allow_routed_experts, false)
+}
+
+pub(super) fn load_session_state_with_policy(
+    model: &mut LlamaModel, parsed: ParsedSessionState, allow_routed_experts: bool, routed_only: bool,
+) -> Result<WeightEditSession> {
     if model.wsp_mutated {
         return Err(Error::InvalidArgument(DIRTY_MODEL_LOAD_ERR.into()));
     }
@@ -508,6 +514,9 @@ pub(crate) fn load_parsed_session_state(
     }
     for entry in &parsed.ops {
         super::ops::check_safe_edit_op(&entry.op, allow_routed_experts)?;
+        if routed_only {
+            WeightEditSession::check_routed_only_op(&entry.op)?;
+        }
     }
 
     let src_dir = model.source_dir.clone();
@@ -517,6 +526,8 @@ pub(crate) fn load_parsed_session_state(
     if allow_routed_experts {
         session.set_allow_routed_experts(true);
     }
+
+    session.set_routed_experts_only(routed_only);
 
     // Validate all basis entries against `model` (including exact pullback inner product) BEFORE
     // mutating any weights.

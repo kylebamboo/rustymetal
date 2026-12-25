@@ -141,6 +141,10 @@ impl WeightEditSession {
         if !self.routed_experts_only {
             return Ok(());
         }
+        Self::check_routed_only_op(op)
+    }
+
+    pub(crate) fn check_routed_only_op(op: &EditOp) -> Result<()> {
         let forbidden: Option<&str> = match op {
             EditOp::ProjectColumns { target, .. }
             | EditOp::ScaleColumns { target, .. }
@@ -158,7 +162,9 @@ impl WeightEditSession {
             EditOp::ProjectExpertColumns { .. }
             | EditOp::ScaleExpertColumns { .. }
             | EditOp::AddExpertLowRank { .. }
-            | EditOp::DampPleRows { .. } => None,
+            => None,
+            EditOp::DampPleRows { scale_f32_bits, .. } if f32::from_bits(*scale_f32_bits) < 1.0 => None,
+            EditOp::DampPleRows { .. } => Some("DampPleRows"),
         };
         if let Some(kind) = forbidden {
             return Err(Error::InvalidArgument(format!(

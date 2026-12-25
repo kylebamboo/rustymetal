@@ -10,6 +10,10 @@ use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
 mod batch_decode;
 pub(crate) mod hc;
+mod cacheless;
+mod probes;
+pub use probes::{probe_attention_o_input, probe_attention_pullback, probe_hidden_states, probe_mlp_activations, probe_ffn_pullback};
+pub(crate) use cacheless::Qwen4Env;
 mod mtp;
 mod mtp_batch;
 mod mtp_draft;
@@ -66,6 +70,7 @@ pub(crate) fn grouped_rms_norm_with(x: &Array, w_norm: &Array, eps: f32, unit_d:
 }
 
 /// Low-rank multi-stream Hyper-Connection mixer (`hc_attn`, `hc_ffn`, or final `output_hc`).
+#[derive(Clone)]
 pub struct HcMixer {
     pub norm_w: Array,
     pub down_inject: Option<Linear>,
@@ -158,6 +163,7 @@ pub(crate) fn hc_combine_with(res_hc: &Array, block_out: &Array, inject: &Array,
 }
 
 /// Per-block Qwen4 components paired with `LlamaModel::layers[i]`.
+#[derive(Clone)]
 pub struct Qwen4Layer {
     pub hc_attn: HcMixer,
     pub hc_ffn: HcMixer,
@@ -173,6 +179,79 @@ pub struct Qwen4Extra {
     pub ple_table: Option<PleTable>,
     pub mtp: Option<Box<Qwen4MtpHead>>,
     pub(crate) unit_d: Array,
+}
+
+impl Qwen4Extra {
+    pub(crate) fn visit_aux_linears(&self, mut visit: impl FnMut(&Linear) -> Result<()>) -> Result<()> {
+        let mut visit_hc = |hc: &HcMixer| -> Result<()> {
+            for l in [&hc.down_inject, &hc.down, &hc.inject].into_iter().flatten().chain([&hc.up]) {
+                visit(l)?;
+            }
+            Ok(())
+        };
+        visit_hc(&self.head_hc)?;
+        for layer in &self.layers {
+            visit_hc(&layer.hc_attn)?;
+            visit_hc(&layer.hc_ffn)?;
+        }
+        if let Some(mtp) = &self.mtp {
+            for hc in [&mtp.hc_attn, &mtp.hc_ffn, &mtp.hc_head] {
+                visit_hc(hc)?;
+            }
+            visit(&mtp.eh_proj)?;
+            visit(&mtp.attn.o)?;
+            match &mtp.attn.qkv {
+                crate::nn::Projections::Fused { layer, .. } => visit(layer)?,
+                crate::nn::Projections::Grouped { groups, .. } => {
+                    for (l, _) in groups { visit(l)?; }
+                }
+                crate::nn::Projections::Separate(layers) => {
+                    for l in layers { visit(l)?; }
+                }
+            }
+        }
+        for layer in &self.layers {
+            if let Some(idx) = &layer.indexer {
+                for l in [&idx.q_proj, &idx.k_proj].into_iter().chain(&idx.qk_proj) {
+                    visit(l)?;
+                }
+            }
+            if let Some(ple) = &layer.ple {
+                visit(&ple.key)?;
+                visit(&ple.value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Clone for Qwen4Extra {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            layers: self.layers.clone(),
+            head_hc: self.head_hc.clone(),
+            ple_table: self.ple_table.clone(),
+            mtp: None,
+            unit_d: self.unit_d.clone(),
+        }
+    }
+}
+
+pub(crate) const MAX_RESIDENT_PLE_BYTES: u64 = 8 << 30;
+
+pub(crate) fn resident_ple_error(bytes: u64) -> Error {
+    Error::Unsupported(format!("wsp: Qwen4 PLE ({bytes} B) requires StreamedPleStore (--offload engram)"))
+}
+
+pub(crate) fn check_ple_residency(q4: &Qwen4Extra) -> Result<()> {
+    if let Some(table) = &q4.ple_table {
+        let bytes = table.mapped_bytes().saturating_add(table.host_owned_bytes()) as u64;
+        if bytes > MAX_RESIDENT_PLE_BYTES {
+            return Err(resident_ple_error(bytes));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn append_kv_4d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: usize) -> Result<Array> {
@@ -202,6 +281,46 @@ pub(crate) fn append_kv_4d(buf: Option<&Array>, new_rows: &Array, offset: usize,
             Array::try_concatenate(&refs, 2)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_qkv(
+    model: &LlamaModel, i: usize, a: &crate::nn::Attention, h_attn: &Array,
+    b: usize, t: usize, cos: &Array, sin: &Array, mm: crate::MatmulImpl,
+) -> Result<(Array, Array, Array, Option<Array>)> {
+    let c = &model.config;
+    let active = model.active_adapter();
+    let lora = |m| active.get(i, m);
+    use crate::lora::Module as M;
+    let qkv = crate::lora::adapt_all(a.qkv.forward_with(h_attn, mm)?, h_attn, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+    let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
+    let (yq, gate) = if a.output_gate {
+        let qg = yq.try_reshape(&[b, t, c.num_heads, 2 * c.head_dim])?;
+        let gate = qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
+        (qg.try_slice(-1, 0, c.head_dim)?, Some(gate))
+    } else {
+        (yq.clone(), None)
+    };
+    let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+        let y = y.try_reshape(&[b, t, nh, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+        match norm {
+            Some(nm) => nm.forward(&y),
+            None => Ok(y),
+        }
+    };
+    let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(cos, sin, false)?;
+    let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(cos, sin, false)?;
+    let v = heads(yv, c.num_kv_heads, &None)?;
+    Ok((q, k, v, gate))
+}
+
+fn gated_attention_output(c: &crate::nn::Config, o: &Array, gate: Option<&Array>, b: usize, t: usize) -> Result<Array> {
+    let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
+    let o = match gate {
+        Some(g) => o.try_binary(&sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
+        None => o,
+    };
+    Ok(o)
 }
 
 /// Qwen4 multi-stream decoder forward returning post-`output_hc` `[b * T, hidden_size]`.
@@ -369,25 +488,7 @@ pub(crate) fn forward_hidden(
                     }
                     None => (None, None, None),
                 };
-                let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_attn, model.effective_matmul())?, &h_attn, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-                let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
-                let (yq, gate) = if a.output_gate {
-                    let qg = yq.try_reshape(&[b, t, c.num_heads, 2 * c.head_dim])?;
-                    let gate = qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
-                    (qg.try_slice(-1, 0, c.head_dim)?, Some(gate))
-                } else {
-                    (yq.clone(), None)
-                };
-                let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-                    let y = y.try_reshape(&[b, t, nh, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
-                    match norm {
-                        Some(nm) => nm.forward(&y),
-                        None => Ok(y),
-                    }
-                };
-                let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
-                let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
-                let v = heads(yv, c.num_kv_heads, &None)?;
+                let (q, k, v, gate) = attention_qkv(model, i, a, &h_attn, b, t, &cos, &sin, model.effective_matmul())?;
                 let fast_attn = model.exec_mode == crate::ExecMode::Fast;
                 let o = match cache.as_deref() {
                     None => match &sel {
@@ -428,11 +529,7 @@ pub(crate) fn forward_hidden(
                 };
                 new_idx_k.push(idx_buf);
                 new_idx_pool.push(pool_buf);
-                let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
-                let o = match &gate {
-                    Some(g) => o.try_binary(&sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
-                    None => o,
-                };
+                let o = gated_attention_output(c, &o, gate.as_ref(), b, t)?;
                 crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?
             }
         };

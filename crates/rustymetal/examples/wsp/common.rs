@@ -84,15 +84,19 @@ pub fn load_wsp_model(
     path: &Path,
     device: Device,
     need_tokenizer: bool,
+    offload: &rustymetal::offload::OffloadOptions,
 ) -> Result<(LlamaModel, Option<Tokenizer>)> {
     let (model, tok) = if is_gguf_path(path) {
-        let gguf = Gguf::open(path, device)?;
+        let gguf = Gguf::open_with_offload(path, device, offload)?;
         let tok = if need_tokenizer { Some(Tokenizer::from_gguf(&gguf)?) } else { None };
-        let model = gguf.load_model()?;
+        let model = gguf.load_model_with_offload(Default::default(), offload)?;
         drop(gguf);
         check_wsp_supported(&model)?;
         (model, tok)
     } else {
+        if !offload.is_default() {
+            return Err(Error::InvalidArgument("wsp: --ple and --offload require a GGUF model".into()));
+        }
         if !path.is_dir() {
             return Err(Error::InvalidArgument(format!("{} is not a model directory", path.display())));
         }
@@ -431,4 +435,31 @@ pub fn export_edited_outputs(
         println!("gguf: {}", out_gguf.display());
     }
     Ok(())
+}
+
+pub fn locate_attention_edit(
+    model: &LlamaModel, session: &WeightEditSession, layer: usize, dir: &[f64],
+    neg: (&[u32], &[usize]), pos: (&[u32], &[usize]), layer_chunk: usize,
+) -> Result<Option<(usize, Vec<f64>)>> {
+    use rustymetal::wsp::TensorTarget;
+    let target = TensorTarget::AttnOut;
+    if model.qwen4.is_some() {
+        let (neg_tap, neg_pull) = rustymetal::qwen4::probe_attention_pullback(model, neg.0, layer, neg.1, dir)?;
+        let (pos_tap, pos_pull) = rustymetal::qwen4::probe_attention_pullback(model, pos.0, layer, pos.1, dir)?;
+        let scores = rustymetal::wsp::locate_qwen4_attention_heads(
+            model, layer, (&neg_tap, &neg_pull), (&pos_tap, &pos_pull),
+        )?;
+        let mean: Vec<_> = mean_vec_f64(&neg_pull)?.into_iter().zip(mean_vec_f64(&pos_pull)?)
+            .map(|(a, b)| (a + b) * 0.5).collect();
+        return Ok(scores.first().and_then(|score| session.project_candidate(layer, target, &mean).ok()
+            .map(|d| (score.head, d))));
+    }
+    let Ok(unit) = session.project_candidate(layer, target, dir) else { return Ok(None); };
+    let neg_taps = model.attention_o_inputs_at(neg.0, &[layer], Some(neg.1), layer_chunk)?;
+    let pos_taps = model.attention_o_inputs_at(pos.0, &[layer], Some(pos.1), layer_chunk)?;
+    if let (Some(n), Some(p)) = (neg_taps.first().and_then(Option::as_ref), pos_taps.first().and_then(Option::as_ref)) {
+        let scores = rustymetal::wsp::locate_attention_heads_differential(model, layer, &unit, n, p, 1)?;
+        return Ok(scores.first().map(|h| (h.head, unit)));
+    }
+    Ok(None)
 }

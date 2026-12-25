@@ -150,6 +150,21 @@ pub fn parse_offload_flag(
     }
 }
 
+/// PLE-only offload options shared by training and surgery commands.
+pub fn is_ple_offload_flag(name: &str) -> bool {
+    matches!(name, "--ple" | "--offload")
+}
+
+/// Parse the PLE-only offload flags accepted by training and weight surgery.
+pub fn parse_ple_offload_flag(name: &str, value: &str, opts: &mut OffloadOptions) -> crate::Result<()> {
+    if name == "--offload" && !matches!(value, "auto" | "engram" | "none") {
+        return Err(crate::Error::InvalidArgument(format!("{name}: expected auto, engram or none, got {value:?}")));
+    }
+    parse_offload_flag(name, value, opts)
+        .map_err(|what| crate::Error::InvalidArgument(format!("{name}: expected {what}, got {value:?}")))?;
+    Ok(())
+}
+
 /// Validate incompatible flag combinations before any model file is opened (exit 2 on `Err`).
 pub fn validate_cli_combinations(
     opts: &OffloadOptions,

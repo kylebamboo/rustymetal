@@ -206,3 +206,11 @@ pub(crate) fn check_ple_identity_match(
     }
     Ok(())
 }
+
+impl super::WeightEditSession {
+    /// Replay only routed-expert and PLE damping operations, validating before detachment.
+    pub fn load_routed_experts_only_state(model: &mut LlamaModel, path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let parsed = super::state::ParsedSessionState::from_file(path.as_ref())?;
+        super::state::load_session_state_with_policy(model, parsed, true, true)
+    }
+}

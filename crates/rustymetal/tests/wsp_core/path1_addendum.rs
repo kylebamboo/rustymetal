@@ -181,12 +181,12 @@ fn probe_depth_last_layer_0ulp_vs_exact_forward_and_igd() {
     };
     assert_eq!(ple_err, "wsp-ple: model has no PLE table; --ple-damp is refused");
 
-    // Verify Qwen4 logit-lens refusal pinned string.
+    // Verify the Qwen4 logit lens follows the dedicated Exact readout.
     let q4_path = work.join("tiny_q4.gguf");
     crate::tiny_qwen4::write(&q4_path, &[]).unwrap();
     let q4_model = Gguf::open(&q4_path, Device::Cpu).unwrap().load_model().unwrap();
-    let q4_err = crate::err_msg(probe_depth_t0(&q4_model, std::slice::from_ref(&rec), Some(&[0]), 0.5).unwrap_err());
-    assert_eq!(q4_err, "wsp-probe: Qwen4 logit lens must not call hidden_states_at");
+    let q4_report = probe_depth_t0(&q4_model, std::slice::from_ref(&rec), Some(&[0]), 0.5).unwrap();
+    assert!(q4_report.final_mean_log_prob.is_finite());
 
     // Verify non-finite logit detection pinned string.
     let mut nan_model = LlamaModel::load(&model_dir, Device::Cpu).unwrap();

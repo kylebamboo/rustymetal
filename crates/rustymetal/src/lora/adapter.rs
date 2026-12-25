@@ -105,6 +105,7 @@ impl LoraAdapter {
         let c = &*c;
         super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
         config.validate(c)?;
+        let mask = super::routed::validate_and_mask(model, &config)?;
         let dev = model.device;
         let key = Key::new(config.seed);
         let id = next_adapter_id();
@@ -142,6 +143,7 @@ impl LoraAdapter {
                 };
                 let u = crate::random::uniform(key.fold_in(li).fold_in(m.index() as u32), &a_shape, dev)?;
                 let a = u.try_binary(&s(2.0)?, BinaryOp::Mul)?.try_binary(&s(1.0)?, BinaryOp::Sub)?.try_binary(&s(bound)?, BinaryOp::Mul)?;
+                let a = super::routed::mask_array(mask.as_ref(), &a)?;
                 let b = s(0.0)?.try_broadcast_to(&b_shape)?.try_contiguous()?;
                 let slot = Some(DropoutSlot { adapter_id: id, layer: li, module: m.index() as u32 });
                 slots[m.index()] = Some(LoraLayer::build(a, b, scale, slot, None, None));
@@ -160,6 +162,7 @@ impl LoraAdapter {
             let master = w.try_astype(Dtype::F32)?.try_contiguous()?;
             saved.push(SavedModule { kind, master, target_dtype: w.dtype(), original: w.clone(), installed: Some(w.clone()), inherited: None });
         }
+        super::routed::check_slots(c, &config, &layers, saved.is_empty())?;
         let all_eval: Vec<&Array> = layers.iter().flatten().flatten().flat_map(|l| [&l.a, &l.b]).chain(saved.iter().map(|s| &s.master)).collect();
         crate::eval(&all_eval)?;
         if config.use_dora {

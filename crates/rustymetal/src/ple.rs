@@ -295,11 +295,21 @@ impl PleTable {
         dt: Dtype,
         system_free_ram_bytes: u64,
     ) -> Result<PleTable> {
+        Self::from_streamed_descriptor_with_nocache(desc, cache_cap_bytes, dt, system_free_ram_bytes, false)
+    }
+
+    pub(crate) fn from_streamed_descriptor_with_nocache(
+        desc: PleTensorDescriptor,
+        cache_cap_bytes: usize,
+        dt: Dtype,
+        system_free_ram_bytes: u64,
+        require_nocache: bool,
+    ) -> Result<PleTable> {
         let (rows, cols) = (desc.rows, desc.cols);
         let shard_header_sha256 = hash_ple_shard_header(&desc.shard_path, desc.data_offset).ok();
         let mut descs = BTreeMap::new();
         descs.insert(desc.table_id, desc);
-        let store = StreamedPleStore::open(descs, cache_cap_bytes, dt, system_free_ram_bytes)?;
+        let store = StreamedPleStore::open_with_nocache(descs, cache_cap_bytes, dt, system_free_ram_bytes, require_nocache)?;
         Ok(PleTable {
             backing: PleBacking::Streamed(Arc::new(Mutex::new(store))),
             rows,

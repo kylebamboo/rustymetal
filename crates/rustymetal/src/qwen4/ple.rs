@@ -70,6 +70,7 @@ impl PleConfig {
 }
 
 /// Per-layer PLE injection block on the designated recurrent layer (`docs/FP_CONTRACT_QWEN4.md` §4.3).
+#[derive(Clone)]
 pub struct PleLayer {
     pub key: Linear,
     pub value: Linear,

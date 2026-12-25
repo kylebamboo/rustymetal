@@ -430,6 +430,8 @@ impl LoraAdapter {
                 }
             }
         }
+        super::routed::validate_and_mask(model, &config)?;
+        super::routed::check_slots(c, &config, &layers, saved.is_empty())?;
         Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
     }
 }

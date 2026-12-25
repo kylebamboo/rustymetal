@@ -18,6 +18,7 @@ mod generate;
 mod layers;
 mod mixtral_phi;
 mod model;
+mod qwen4_checkpoint;
 pub(crate) mod probes_mla;
 pub(crate) mod probes_nh;
 mod swa;
@@ -251,4 +252,16 @@ mod tests {
         assert!((b.to_vec()?[0] - (1.0 + 0.1 * 3.0_f64.ln()) as f32).abs() < 1e-6);
         Ok(())
     }
+}
+
+pub(crate) mod probe_types;
+
+impl LlamaModel {
+    pub(crate) fn set_qwen4_gguf_identity(
+        &mut self, gguf: &crate::gguf::Gguf, shards: &[(std::path::PathBuf, usize)], ple_shards: &[&std::path::Path],
+    ) -> crate::Result<()> {
+        self.w0_identity = Some(crate::wsp::W0Identity::from_qwen4_gguf(gguf, self, shards, ple_shards)?);
+        Ok(())
+    }
+
 }

@@ -71,6 +71,7 @@ pub use dora::{
     dora_rmsnorm_followed_targets, is_rmsnorm_followed,
 };
 pub(crate) use ffn::{
+    pullback_block_output,
     feed_forward, feed_forward_add, feed_forward_direct, feed_forward_probed,
     feed_forward_probed_direct, feed_forward_with, linear_adapted, linear_adapted_add,
 };
@@ -79,3 +80,5 @@ pub(crate) use ia3::{scale_input, scale_input_gathered};
 pub use merge::*;
 pub use saved::{SavedKind, base_arrays};
 pub use train::*;
+
+mod routed;

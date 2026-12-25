@@ -336,7 +336,8 @@ impl Gguf {
                         desc.cols, desc.rows, pc.head_dim
                     )));
                 }
-                if stream_ple {
+                let large = desc.table_bytes() > crate::qwen4::MAX_RESIDENT_PLE_BYTES;
+                if stream_ple || large {
                     let ple_dt = if f32_residual { Dtype::F32 } else { act };
                     let decoded_bytes = (desc.rows as u64)
                         .saturating_mul(desc.cols as u64)
@@ -345,7 +346,7 @@ impl Gguf {
                         decoded_bytes.min(crate::ple_store::DEFAULT_PLE_CACHE_BYTES as u64),
                     )
                     .unwrap_or(crate::ple_store::DEFAULT_PLE_CACHE_BYTES);
-                    Some(PleTable::from_streamed_descriptor(desc, cap, ple_dt, free_ram_bytes)?)
+                    Some(PleTable::from_streamed_descriptor_with_nocache(desc, cap, ple_dt, free_ram_bytes, large)?)
                 } else {
                     let off = usize::try_from(desc.data_offset).map_err(|_| {
                         Error::Unsupported(format!(

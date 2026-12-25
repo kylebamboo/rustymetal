@@ -666,7 +666,7 @@ pub fn build_cov_cache_with_hook(
                     )?;
                 }
             } else {
-                let taps = model.mlp_activations_at(batch, &chunk_layers, None, eff_chunk)?;
+                let taps = super::probe_mlp_activations(model, batch, &chunk_layers, None, eff_chunk)?;
                 for ((plan, acc), tap) in chunk.iter().zip(accs.iter_mut()).zip(taps.iter()) {
                     match (plan, acc, &tap.kind) {
                         (

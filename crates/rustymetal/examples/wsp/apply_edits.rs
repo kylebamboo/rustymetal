@@ -308,7 +308,7 @@ fn run_edit_bundle_safetensors_dir(args: &ApplyEditsArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn run(args: &ApplyEditsArgs) -> Result<()> {
+pub fn run(args: &ApplyEditsArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
     if is_safetensors_path(&args.edits) {
         if !is_gguf_path(&args.model) {
             return run_edit_bundle_safetensors_dir(args);
@@ -318,7 +318,7 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
         }
         let bundle = parse_edit_bundle_safetensors(&args.edits)?;
         let region_scale = build_region_scale(args);
-        let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
+        let (mut model, _) = load_wsp_model(&args.model, args.device, false, offload)?;
         detach_mapped_float_wsp_targets(&mut model)?;
         let mut session = WeightEditSession::new(&model)?;
         session.set_allow_routed_experts(args.allow_routed_experts);
@@ -349,7 +349,7 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
     }
 
     if is_gguf_path(&args.model) {
-        let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
+        let (mut model, _) = load_wsp_model(&args.model, args.device, false, offload)?;
         let session = WeightEditSession::replay_edits_json_with_routed_experts(
             &mut model,
             None,
@@ -371,7 +371,7 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
         )));
     }
     let _ = check_patched_export_dirs(&args.model, &args.out)?;
-    let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
+    let (mut model, _) = load_wsp_model(&args.model, args.device, false, offload)?;
     let session = if is_session {
         WeightEditSession::load_state_with_routed_experts(
             &mut model,

@@ -342,7 +342,7 @@ pub fn capture_w0_contrastive_baseline(
             if !budget.take(1) {
                 return Ok(None);
             }
-            let taps = model.mlp_activations_at(
+            let taps = rustymetal::wsp::probe_mlp_activations(model,
                 ref_rec.neg_tokens(),
                 &[target_layer],
                 Some(&neg_pos),
@@ -432,7 +432,7 @@ pub fn capture_kv_axioms_router_baselines(
         if !budget.take(1) {
             return Ok(None);
         }
-        let taps = model.mlp_activations_at(&ax.prompt_tokens, &[ax.layer], Some(&[ax.key_pos]), 1)?;
+        let taps = rustymetal::wsp::probe_mlp_activations(model, &ax.prompt_tokens, &[ax.layer], Some(&[ax.key_pos]), 1)?;
         if let Some(r_seq) = extract_router_sparse(&taps[0])? {
             router_baselines.push((ax.layer, ax.prompt_tokens.clone(), ax.key_pos, r_seq));
         }

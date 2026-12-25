@@ -67,7 +67,14 @@ pub fn mine_residual_direction_t0(
         if !budget.take(cost) {
             break;
         }
-        let hid_neg = model.hidden_states_at(rec.neg_tokens(), &[target_layer])?;
+        let tap = |tokens| {
+            if model.qwen4.is_some() {
+                rustymetal::qwen4::probe_hidden_states(model, tokens, &[target_layer], None)
+            } else {
+                model.hidden_states_at(tokens, &[target_layer])
+            }
+        };
+        let hid_neg = tap(rec.neg_tokens())?;
         let neg_vals = hid_neg[0].try_astype(Dtype::F32)?.to_vec()?;
         for p in bounded_positions(rec.neg_span.0, rec.neg_span.1) {
             let row = &neg_vals[p * d..(p + 1) * d];
@@ -77,7 +84,7 @@ pub fn mine_residual_direction_t0(
             n_neg += 1;
         }
         let pos_vals = if rec.is_paired() {
-            let hid_pos = model.hidden_states_at(rec.pos_tokens(), &[target_layer])?;
+            let hid_pos = tap(rec.pos_tokens())?;
             hid_pos[0].try_astype(Dtype::F32)?.to_vec()?
         } else {
             neg_vals
@@ -372,7 +379,7 @@ pub fn run_kv_axioms_edit(
                 budget_ok = false;
                 break;
             }
-            let taps = model.mlp_activations_at(&ax.prompt_tokens, &[layer], Some(&[ax.key_pos]), 1)?;
+            let taps = rustymetal::wsp::probe_mlp_activations(model, &ax.prompt_tokens, &[layer], Some(&[ax.key_pos]), 1)?;
             if let Some(r_seq) = extract_router_sparse(&taps[0])?
                 && !group_router_baselines
                     .iter()
@@ -424,10 +431,10 @@ pub fn run_kv_axioms_edit(
                 }
                 vd.clone()
             } else {
-                let h_cur = model.hidden_states_at_exact(&ax.prompt_tokens, &[layer])?[0]
+                let h_cur = rustymetal::wsp::probe_hidden_states(model, &ax.prompt_tokens, &[layer])?[0]
                     .try_astype(Dtype::F32)?
                     .to_vec()?;
-                let h_tgt = model.hidden_states_at_exact(&ax.target_prompt_tokens, &[layer])?[0]
+                let h_tgt = rustymetal::wsp::probe_hidden_states(model, &ax.target_prompt_tokens, &[layer])?[0]
                     .try_astype(Dtype::F32)?
                     .to_vec()?;
                 let c_row = &h_cur[ax.key_pos * d_model..(ax.key_pos + 1) * d_model];
@@ -556,7 +563,7 @@ pub fn run_kv_axioms_edit(
                 let mut cum_all_ok = true;
                 for (prompt_tokens, key_pos, base_r) in &group_router_baselines {
                     let new_taps =
-                        model.mlp_activations_at(prompt_tokens, &[layer], Some(&[*key_pos]), 1)?;
+                        rustymetal::wsp::probe_mlp_activations(model, prompt_tokens, &[layer], Some(&[*key_pos]), 1)?;
                     if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
                         let w0_r = match effective_w0 {
                             Some(w0_base) => Some(
@@ -628,7 +635,9 @@ pub fn map_path1_cli_err(res: Result<()>) -> Result<()> {
     match res {
         Ok(()) => Ok(()),
         Err(Error::InvalidArgument(msg) | Error::Unsupported(msg))
-            if msg.starts_with("wsp-unlearn:")
+            if msg.starts_with("wsp:")
+                || msg.starts_with("wsp probes ")
+                || msg.starts_with("wsp-unlearn:")
                 || msg.starts_with("wsp-implant:")
                 || msg.starts_with("wsp-probe:")
                 || msg.starts_with("wsp-ple:") =>

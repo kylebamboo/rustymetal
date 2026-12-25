@@ -161,8 +161,8 @@ pub fn parse(args: &[String]) -> BuildCovArgs {
     }
 }
 
-pub fn run(args: &BuildCovArgs) -> Result<()> {
-    let (model, tok_opt) = load_wsp_model(&args.model, args.device, true)?;
+pub fn run(args: &BuildCovArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
+    let (model, tok_opt) = load_wsp_model(&args.model, args.device, true, offload)?;
     let tok = tok_opt.ok_or_else(|| Error::InvalidArgument("tokenizer unavailable".into()))?;
     let corpus_text = std::fs::read_to_string(&args.corpus)
         .map_err(|e| Error::Io(format!("{}: {e}", args.corpus.display())))?;
@@ -176,12 +176,14 @@ pub fn run(args: &BuildCovArgs) -> Result<()> {
         strip_budget_override: None,
         skip_preflight: false,
     };
+    let mut inputs = offload.ple_shards();
+    inputs.push(args.corpus.as_path());
     let rep = build_cov_cache(
         &model,
         &tokens,
         Some(&args.model),
         &args.save_cov,
-        &[args.corpus.as_path()],
+        &inputs,
         &cfg,
     )?;
     println!(

@@ -84,6 +84,11 @@ impl LoraAdapter {
                 "LoRA merge_into target_dtype must be a float dtype (bf16, f16, or f32), got {dt:?}"
             )));
         }
+        if target_dtype.is_some() && model.qwen4.is_some() {
+            return Err(Error::Unsupported(
+                "LoRA merge_into with target_dtype conversion is not supported on Qwen4 models (pass target_dtype = None)".into(),
+            ));
+        }
         if target_dtype.is_some() && model.gemma4.as_ref().is_some_and(|g| g.ple.is_some()) {
             return Err(Error::Unsupported(
                 "LoRA merge_into with target_dtype conversion is not supported on Gemma 4 PLE models (pass target_dtype = None)".into(),
@@ -103,6 +108,9 @@ impl LoraAdapter {
         }
         check_all_dense_for_merge(model)?;
         self.check_lora_layers(model)?;
+        super::routed::validate_and_mask(model, &self.config)?;
+        super::routed::check_slots(&model.adapter_config(), &self.config, &self.layers, self.saved.is_empty())?;
+        super::routed::check_unselected_zero(self)?;
         for s in &self.saved {
             let cur = s.kind.model_weight(model)?;
             if cur.shape() != s.master.shape()
@@ -141,6 +149,7 @@ impl LoraAdapter {
     fn merge_into_checked(&self, model: &mut LlamaModel, target_dtype: Option<Dtype>) -> Result<()> {
         self.precheck_merge_checked(model, target_dtype)?;
 
+        let expert_mask = super::routed::validate_and_mask(model, &self.config)?;
         let embed_patch = plan_linear(&model.embed.0, None, target_dtype)?;
         let mut block_patches = Vec::with_capacity(model.layers.len());
         for (i, b) in model.layers.iter().enumerate() {
@@ -194,7 +203,11 @@ impl LoraAdapter {
                         let Experts::Dense { w } = ex else {
                             return Err(Error::Internal("plan_ex on non-dense Experts".into()));
                         };
-                        merge_weight(w, l, target_dtype)
+                        let merged = merge_weight(w, l, target_dtype)?;
+                        match (merged, &expert_mask) {
+                            (Some(m), Some(mask)) => Ok(Some(Array::try_where(mask, &m, &w.try_astype(m.dtype())?)?)),
+                            (m, _) => Ok(m),
+                        }
                     };
                     let (shared_gu, shared_down, shared_gate) = match &m.shared {
                         Some(sh) => (

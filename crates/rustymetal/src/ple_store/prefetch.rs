@@ -36,11 +36,20 @@ pub struct PreadFile { file: Arc<File>, path: PathBuf, f_nocache: bool }
 
 impl PreadFile {
     pub fn open(path: &Path, engram_table_bytes: u64, system_free_ram_bytes: u64) -> Result<Self> {
+        Self::open_with_nocache(path, should_enable_ple_f_nocache(engram_table_bytes, system_free_ram_bytes), false)
+    }
+
+    pub(super) fn open_with_nocache(path: &Path, prefer: bool, require: bool) -> Result<Self> {
         let file = File::open(path).map_err(|e| Error::Io(format!("offload: external shard {}: {e}", path.display())))?;
-        let f_nocache = should_enable_ple_f_nocache(engram_table_bytes, system_free_ram_bytes) && {
+        let f_nocache = if require {
+            kernels::metal::sys::set_file_nocache(&file, true)?;
+            true
+        } else if prefer {
             let (ok, warn) = try_enable_nocache(&file, path);
             if let Some(w) = warn { eprintln!("{w}"); }
             ok
+        } else {
+            false
         };
         Ok(Self { file: Arc::new(file), path: path.to_path_buf(), f_nocache })
     }

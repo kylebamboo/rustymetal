@@ -312,9 +312,13 @@ pub(crate) fn replay_parsed_ops(
     parsed_ops: &[ParsedReplayOp],
     collinearity_floor: Option<f64>,
     allow_routed_experts: bool,
+    routed_only: bool,
 ) -> Result<WeightEditSession> {
     for entry in parsed_ops {
         super::ops::check_safe_edit_op(&entry.op, allow_routed_experts)?;
+        if routed_only {
+            WeightEditSession::check_routed_only_op(&entry.op)?;
+        }
     }
     prevalidate_and_detach_ops(model, src_dir, parsed_ops)?;
     let floor = collinearity_floor.unwrap_or(super::session::DEFAULT_COLLINEARITY_FLOOR);
@@ -322,6 +326,7 @@ pub(crate) fn replay_parsed_ops(
     if allow_routed_experts {
         session.set_allow_routed_experts(true);
     }
+    session.set_routed_experts_only(routed_only);
     session.snapshot();
     for entry in parsed_ops {
         if let Err(e) = session.apply(model, &entry.op) {
@@ -352,7 +357,7 @@ pub fn replay_edits_json(
     edits_json_text: &str,
 ) -> Result<WeightEditSession> {
     let parsed_ops = parse_edits_json_v2(edits_json_text)?;
-    replay_parsed_ops(model, src_dir, &parsed_ops, None, false)
+    replay_parsed_ops(model, src_dir, &parsed_ops, None, false, false)
 }
 
 impl WeightEditSession {
@@ -365,7 +370,7 @@ impl WeightEditSession {
         allow_routed_experts: bool,
     ) -> Result<Self> {
         let parsed_ops = parse_edits_json_v2(edits_json_text)?;
-        replay_parsed_ops(model, src_dir, &parsed_ops, None, allow_routed_experts)
+        replay_parsed_ops(model, src_dir, &parsed_ops, None, allow_routed_experts, false)
     }
 }
 

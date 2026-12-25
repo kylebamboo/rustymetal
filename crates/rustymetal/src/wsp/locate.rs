@@ -491,6 +491,10 @@ pub fn locate_moe_expert_columns(
     Ok(all_pos)
 }
 
+#[path = "qwen4_attribution.rs"]
+mod qwen4_attribution;
+pub use qwen4_attribution::{locate_qwen4_attention_heads, locate_qwen4_expert_columns};
+
 /// Per-virtual-slot pulled direction and differential activation means for
 /// [`locate_columns_multipass_t0`].
 #[derive(Clone, Copy, Debug)]

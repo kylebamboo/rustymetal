@@ -51,6 +51,11 @@ impl LoraConfig {
         if self.dora_skip_normed {
             fields.push(("dora_skip_normed".into(), Json::Bool(true)));
         }
+        if let Some(experts) = &self.routed_experts {
+            fields.push(("rustymetal_routed_experts".into(), Json::Array(
+                experts.iter().map(|&i| Json::from_u64(i as u64)).collect(),
+            )));
+        }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::from("{\n");
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -88,12 +93,12 @@ impl LoraConfig {
             Some(b) => return Err(Error::Unsupported(format!("{CONFIG_FILE}: bias {b:?} (only \"none\")"))),
         }
         // fields that change nothing at inference, or are honoured below
-        const KNOWN: [&str; 28] = [
+        const KNOWN: [&str; 29] = [
             "peft_type", "bias", "r", "lora_alpha", "use_rslora", "use_dora", "dora_skip_normed", "target_modules", "rank_pattern", "alpha_pattern",
             "base_model_name_or_path", "revision", "task_type", "inference_mode", "lora_dropout", "init_lora_weights",
             "auto_mapping", "layers_pattern", "megatron_core", "loftq_config", "eva_config", "corda_config",
             "runtime_config", "peft_version", "qalora_group_size", "exclude_modules", "layers_to_transform",
-            "modules_to_save",
+            "modules_to_save", "rustymetal_routed_experts",
         ];
         for (k, v) in obj {
             let default_like = match v {
@@ -175,10 +180,17 @@ impl LoraConfig {
             Some(Json::Array(a)) => a.iter().map(|v| v.as_str().map(canonical_path).ok_or_else(|| fmt("modules_to_save entries must be strings".into()))).collect::<Result<Vec<_>>>()?,
             Some(_) => return Err(fmt("modules_to_save must be a list of strings".into())),
         };
+        let routed_experts = get("rustymetal_routed_experts").map(|v| {
+            v.as_array().ok_or_else(|| fmt("rustymetal_routed_experts must be an array".into()))?
+                .iter().map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| fmt("rustymetal_routed_experts entries must be indices".into())))
+                .collect::<Result<Vec<_>>>()
+        }).transpose()?;
         Ok(LoraConfig {
             r,
             alpha,
             target_modules,
+            routed_experts,
             use_rslora,
             use_dora,
             dora_skip_normed,

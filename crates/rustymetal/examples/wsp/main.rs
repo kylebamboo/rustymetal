@@ -100,6 +100,7 @@ pub struct EditArgs {
     pub session_state: Option<PathBuf>,
     pub wsp_patch: Option<PathBuf>,
     pub allow_routed_experts: bool,
+    pub routed_experts_only: bool,
     pub save_gguf: Option<PathBuf>,
     pub copy_shards: bool,
     pub low_mem: bool,
@@ -343,6 +344,8 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let mut session_state: Option<PathBuf> = None;
     let mut wsp_patch: Option<PathBuf> = None;
     let mut allow_routed_experts = false;
+    let mut routed_experts_only = false;
+    let mut seen_target = false;
     let mut save_gguf: Option<PathBuf> = None;
     let mut copy_shards = false;
     let mut low_mem = false;
@@ -453,15 +456,21 @@ fn parse_edit(args: &[String]) -> EditArgs {
                     }
                 };
             }
-            "--target" => {
-                let raw = next_val(&mut it, "--target");
+            "--targets" | "--target" => {
+                if seen_target { die_usage("wsp: specify --targets only once"); }
+                seen_target = true;
+                let raw = next_val(&mut it, arg);
                 target = match raw {
+                    "routed-experts" => {
+                        routed_experts_only = true;
+                        TargetKind::Moe
+                    }
                     "dense" => TargetKind::Dense,
                     "attention" => TargetKind::Attention,
                     "moe" => TargetKind::Moe,
                     "auto" => TargetKind::Auto,
                     other => die_usage(&format!(
-                        "--target must be dense|attention|moe|auto, got {other:?}"
+                        "--target must be routed-experts|dense|attention|moe|auto, got {other:?}"
                     )),
                 };
             }
@@ -658,6 +667,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
         session_state,
         wsp_patch,
         allow_routed_experts,
+        routed_experts_only,
         save_gguf,
         copy_shards,
         low_mem,
@@ -669,45 +679,59 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(sub) = args.first() else {
         die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, discover, cache-prelude, tune-loop, apply-edits, export, or verify-quant)");
     };
+    let mut offload = rustymetal::offload::OffloadOptions::default();
+    let mut filtered = Vec::new();
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        if rustymetal::offload::cli::is_ple_offload_flag(arg)
+            && matches!(sub.as_str(), "edit" | "auto-deloop" | "build-cov" | "unlearn" | "probe-depth" | "implant" | "apply-edits")
+        {
+            let value = next_val(&mut rest, arg);
+            rustymetal::offload::cli::parse_ple_offload_flag(arg, value, &mut offload)
+                .unwrap_or_else(|e| die_usage(&e.to_string()));
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
     match sub.as_str() {
         "-h" | "--help" => {
             println!("{HELP}");
             Ok(())
         }
         "auto-deloop" => {
-            let parsed = parse_auto_deloop(&args[1..]);
-            auto_deloop::run(&parsed)
+            let parsed = parse_auto_deloop(&filtered);
+            edit_nullspace::map_path1_cli_err(auto_deloop::run(&parsed, &offload))
         }
         "edit" => {
-            let mut parsed = parse_edit(&args[1..]);
-            edit::run(&mut parsed)
+            let mut parsed = parse_edit(&filtered);
+            edit_nullspace::map_path1_cli_err(edit::run(&mut parsed, &offload))
         }
         "build-cov" => {
-            let parsed = build_cov::parse(&args[1..]);
-            build_cov::run(&parsed)
+            let parsed = build_cov::parse(&filtered);
+            edit_nullspace::map_path1_cli_err(build_cov::run(&parsed, &offload))
         }
         "unlearn" => {
-            let parsed = unlearn::parse(&args[1..]);
-            edit_nullspace::map_path1_cli_err(unlearn::run(&parsed))
+            let parsed = unlearn::parse(&filtered);
+            edit_nullspace::map_path1_cli_err(unlearn::run(&parsed, &offload))
         }
         "probe-depth" => {
-            let parsed = probe_depth::parse(&args[1..]);
-            edit_nullspace::map_path1_cli_err(probe_depth::run(&parsed))
+            let parsed = probe_depth::parse(&filtered);
+            edit_nullspace::map_path1_cli_err(probe_depth::run(&parsed, &offload))
         }
         "implant" => {
-            let parsed = implant::parse(&args[1..]);
-            edit_nullspace::map_path1_cli_err(implant::run(&parsed))
+            let parsed = implant::parse(&filtered);
+            edit_nullspace::map_path1_cli_err(implant::run(&parsed, &offload))
         }
         "apply-edits" => {
-            let parsed = apply_edits::parse(&args[1..]);
-            apply_edits::run(&parsed)
+            let parsed = apply_edits::parse(&filtered);
+            edit_nullspace::map_path1_cli_err(apply_edits::run(&parsed, &offload))
         }
         "export" => {
-            let parsed = export::parse(&args[1..]);
+            let parsed = export::parse(&filtered);
             export::run(&parsed)
         }
         "verify-quant" => {
-            let parsed = verify_quant::parse(&args[1..]);
+            let parsed = verify_quant::parse(&filtered);
             verify_quant::run(&parsed)
         }
         other => die_usage(&format!("unknown wsp subcommand {other:?}")),

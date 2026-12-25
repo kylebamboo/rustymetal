@@ -15,7 +15,7 @@ use rustymetal::{Error, Result};
 mod support;
 use support::Args;
 
-const CREATION_FLAGS: [&str; 18] = [
+const CREATION_FLAGS: [&str; 20] = [
     "--rank",
     "--alpha",
     "--dora",
@@ -26,6 +26,8 @@ const CREATION_FLAGS: [&str; 18] = [
     "--dropout",
     "--seed",
     "--targets",
+    "--experts",
+    "--expert-mask",
     "--mlp",
     "--linear-attn",
     "--layers",
@@ -36,7 +38,7 @@ const CREATION_FLAGS: [&str; 18] = [
     "--alpha-pattern",
 ];
 
-const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed, --ia3, --feedforward-modules, --rslora, --dropout, --seed, --targets, --mlp, --linear-attn, --layers, --train-norms, --train-lm-head, --modules-to-save, --rank-pattern, --alpha-pattern)";
+const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed, --ia3, --feedforward-modules, --rslora, --dropout, --seed, --targets, --experts, --expert-mask, --mlp, --linear-attn, --layers, --train-norms, --train-lm-head, --modules-to-save, --rank-pattern, --alpha-pattern)";
 
 fn usage() -> ! {
     eprintln!(
@@ -77,7 +79,7 @@ training, resume & optimiser options:
   --seed S                         Philox seed for A init and training dropout (default: 0)
   --low-mem                        Cap Metal buffer pool cache to 256 MiB for memory-constrained Macs
                                    (also requests --checkpoint-every 1 unless overridden)
-  --grad-checkpoint                Recompute every decoder layer in backward (same as --checkpoint-every 1,
+  --grad-checkpoint [1]                Recompute every decoder layer in backward (same as --checkpoint-every 1,
                                    0-ULP bit-identical; docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
   --checkpoint-every N             Activation checkpointing interval in decoder layers (0 = off, default;
                                    1 = every layer, N = one chunk per N layers; overrides --grad-checkpoint/--low-mem)
@@ -97,7 +99,11 @@ adapter rank, targets & PEFT options:
   --ia3                            Train IA3 scaling vectors (PEFT IA3, ia3_l; refuses rank/alpha/rslora/dropout/seed/pattern/LoRA+ flags)
   --feedforward-modules LIST       IA3 input-scaled feedforward modules (needs --ia3; default: down_proj, or o_proj on MoE)
   --dropout P                      Philox training dropout in [0, 1) (default: 0.0; 0.05 regularises small sets)
-  --targets SPEC                   all-linear | attn | mlp | attn+mlp | experts | attn+experts | shared-expert |
+  --ple PATH                       Override the Qwen4 GGUF PLE table
+  --offload auto|engram|none        Qwen4 PLE streaming mode
+  --experts SPEC                   Routed expert indices and half-open ranges, e.g. 0,3..6
+  --expert-mask PATH                JSON array of one binary 0/1 value per routed expert
+  --targets SPEC                   all-linear | routed-experts | attn | mlp | attn+mlp | experts | attn+experts | shared-expert |
                                    attn+shared-expert | linear-attn | a,b (default: all-linear; attn on MoE; --mlp / --linear-attn)
   --rank-pattern K:R,...           Per-module rank overrides in PEFT first-match order
   --alpha-pattern K:A,...          Per-module alpha overrides in PEFT first-match order
@@ -150,6 +156,18 @@ pub(crate) fn phase_b_need(
 }
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
+    match run_cli_inner(raw_args) {
+        Err(Error::InvalidArgument(msg) | Error::Unsupported(msg))
+            if msg.starts_with("lora-train:") || msg.starts_with("wsp: Qwen4 PLE") || msg.starts_with("--save-merged") =>
+        {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+        result => result,
+    }
+}
+
+fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return Ok(());
@@ -173,7 +191,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut raw_mode, mut no_append_eos) = (false, false);
     let mut seen_flags = Vec::<String>::new();
     let (mut max_lora_frob, mut frob_mode) = (None, None);
-    let mut args = raw_args.into_iter();
+    let mut offload = rustymetal::offload::OffloadOptions::default();
+    let (mut experts, mut expert_mask) = (None, None);
+    let mut args = raw_args.into_iter().peekable();
     while let Some(a) = args.next() {
         if a.starts_with("--") {
             seen_flags.push(a.clone());
@@ -202,7 +222,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--skip-preflight" => skip_preflight = true,
             "--preflight-only" => preflight_only = true,
             "--trace-peak-mem" => trace_peak_mem = true,
-            "--grad-checkpoint" => grad_checkpoint = true,
+            "--grad-checkpoint" => {
+                grad_checkpoint = true;
+                if args.peek().is_some_and(|s| s == "1") {
+                    args.next();
+                }
+            }
+            flag if rustymetal::offload::cli::is_ple_offload_flag(flag) => rustymetal::offload::cli::parse_ple_offload_flag(&a, &val("a value"), &mut offload)?,
+            "--experts" => experts = Some(val("expert indices")),
+            "--expert-mask" => expert_mask = Some(val("a JSON mask path")),
             "--checkpoint-every" => checkpoint_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--resume" => resume = Some(val("a checkpoint directory")),
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
@@ -239,7 +267,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--rank" => cfg.r = usize::try_from(int(val("a rank"))).unwrap_or_else(|_| usage()),
             "--alpha" => cfg.alpha = num(val("a number")),
             "--dropout" => cfg.dropout = num(val("a probability in [0, 1)")),
-            "--targets" => targets_spec = Some(val("a target spec")),
+            "--targets" => {
+                let spec = val("a target spec");
+                if let Some(previous) = &targets_spec
+                    && [previous, &spec].iter().any(|s| s.trim().eq_ignore_ascii_case("routed-experts"))
+                {
+                    return Err(Error::InvalidArgument(format!("lora-train: --targets routed-experts cannot combine with other targets or trunk modules ({previous}, {spec})")));
+                }
+                targets_spec = Some(spec);
+            }
             "--rank-pattern" => {
                 for entry in val("K:R,...").split(',') {
                     let Some((k, v)) = entry.split_once(':') else {
@@ -325,12 +361,36 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("--merged-dtype requires --save-merged <dir>");
         usage();
     }
+    if let Some(spec) = &targets_spec {
+        LoraConfig::parse_targets(spec)?;
+    }
+    let routed = targets_spec.as_ref().is_some_and(|s| s.trim().eq_ignore_ascii_case("routed-experts"));
+    if routed {
+        if train_norms || train_lm_head || !extra_saved.is_empty() {
+            return Err(Error::InvalidArgument("lora-train: --targets routed-experts forbids --train-norms, --train-lm-head, and --modules-to-save".into()));
+        }
+        if let Some(flag) = ["--mlp", "--linear-attn", "--ia3", "--dora"]
+            .into_iter().find(|f| seen_flags.iter().any(|s| s == f))
+        {
+            return Err(Error::InvalidArgument(format!("lora-train: --targets routed-experts cannot combine with other targets or trunk modules ({flag})")));
+        }
+        cfg.routed_experts = Some(Vec::new());
+    }
+    if (experts.is_some() || expert_mask.is_some()) && !routed {
+        return Err(Error::InvalidArgument("lora-train: --experts and --expert-mask require --targets routed-experts".into()));
+    }
+    if experts.is_some() && expert_mask.is_some() {
+        return Err(Error::InvalidArgument("lora-train: --experts and --expert-mask are mutually exclusive".into()));
+    }
     if targets_spec.is_some() && (mlp || linear_attn) {
         eprintln!("--targets cannot be combined with --mlp or --linear-attn");
         usage();
     }
     support::run(Args {
         cfg,
+        offload,
+        experts,
+        expert_mask,
         delta_norm_clamp,
         steps_opt,
         lr_opt,

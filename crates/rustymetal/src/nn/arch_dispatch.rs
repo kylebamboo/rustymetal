@@ -544,6 +544,9 @@ impl LlamaModel {
         pad_mask: Option<&Array>,
     ) -> Result<Option<Array>> {
         if let Some(q4) = &self.qwen4 {
+            if cache.is_none() && crate::checkpoint::enabled(self) {
+                return super::qwen4_checkpoint::hidden_qwen4(self, q4, tokens, b, rope_len).map(Some);
+            }
             return crate::qwen4::forward_hidden(self, q4, tokens, b, cache.take(), rope_len)
                 .map(Some);
         }

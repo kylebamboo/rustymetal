@@ -158,7 +158,7 @@ pub fn score_expert_specificity_t0(
         if pos.is_empty() {
             continue;
         }
-        let taps = model.mlp_activations_at(rec.neg_tokens(), layers, Some(&pos), layer_chunk)?;
+        let taps = super::probe_mlp_activations(model, rec.neg_tokens(), layers, Some(&pos), layer_chunk)?;
         n_forget += pos.len();
         for tap in &taps {
             let (idx_arr, w_arr) = match &tap.kind {
@@ -196,7 +196,7 @@ pub fn score_expert_specificity_t0(
         if pos.is_empty() {
             continue;
         }
-        let taps = model.mlp_activations_at(rec.pos_tokens(), layers, Some(&pos), layer_chunk)?;
+        let taps = super::probe_mlp_activations(model, rec.pos_tokens(), layers, Some(&pos), layer_chunk)?;
         n_retain += pos.len();
         for tap in &taps {
             let (idx_arr, w_arr) = match &tap.kind {
@@ -316,8 +316,7 @@ impl ProbeDepthReport {
 
 /// Cacheless Exact-tier mid-layer logit-lens & T0 `f64` `IGD` audit (`docs/FP_CONTRACT_WSP.md` §12.4).
 ///
-/// Refuses Qwen4 with `"wsp-probe: Qwen4 logit lens must not call hidden_states_at"`, refuses any
-/// span starting at `0`, gathers span predecessor rows before `exact_logits_from_hidden` (chunked
+/// Gathers span predecessor rows before `exact_logits_from_hidden` (chunked
 /// `<= 128` rows), and computes `IGD = mean_mid - mean_final` via `log_softmax_t0`.
 pub fn probe_depth_t0(
     model: &LlamaModel,
@@ -325,11 +324,6 @@ pub fn probe_depth_t0(
     requested_layers: Option<&[usize]>,
     igd_warn_threshold: f64,
 ) -> Result<ProbeDepthReport> {
-    if model.qwen4.is_some() {
-        return Err(Error::Internal(
-            "wsp-probe: Qwen4 logit lens must not call hidden_states_at".into(),
-        ));
-    }
     if !igd_warn_threshold.is_finite() {
         return Err(Error::InvalidArgument(format!(
             "wsp-probe: --igd-warn must be finite, got {igd_warn_threshold}"
@@ -384,9 +378,16 @@ pub fn probe_depth_t0(
         let pred_start = s0 - 1;
         let pred_end = s1 - 1;
         let span_len = s1 - s0;
-        let hiddens = model.hidden_states_at_exact(toks, &tap_layers)?;
+        let hiddens = if model.qwen4.is_some() {
+            let positions: Vec<_> = (pred_start..pred_end).collect();
+            crate::qwen4::probe_hidden_states(model, toks, &tap_layers, Some(&positions))?
+        } else {
+            model.hidden_states_at_exact(toks, &tap_layers)?
+        };
         for (&l, h_arr) in tap_layers.iter().zip(hiddens.iter()) {
-            let h_span = h_arr.try_slice(0, pred_start, pred_end)?.try_contiguous()?;
+            let h_span = if model.qwen4.is_some() { h_arr.clone() } else {
+                h_arr.try_slice(0, pred_start, pred_end)?.try_contiguous()?
+            };
             let acc = sums
                 .get_mut(&l)
                 .ok_or_else(|| Error::Internal("wsp-probe: missing layer sum".into()))?;

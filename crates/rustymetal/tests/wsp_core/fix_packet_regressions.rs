@@ -208,13 +208,16 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
         assert!(ns_err.contains(kw), "missing {kw} in {ns_err}");
     }
 
-    // 2. Item 5: --ple and --offload explicitly refused with exit 2 noting Slice 3.
+    // 2. Qwen4 offload flags are parsed by each command and refuse malformed values.
     for sub in ["probe-depth", "unlearn", "implant"] {
-        for flag in ["--ple", "--offload"] {
-            let out = Command::new(bin()).args(["wsp", sub, flag, "x"]).output().unwrap();
-            assert_eq!(out.status.code(), Some(2), "{sub} {flag} must exit 2");
+        for (flags, expected) in [
+            (&["--ple"][..], "--ple requires a value"),
+            (&["--offload", "x"][..], "--offload: expected auto, engram or none"),
+        ] {
+            let out = Command::new(bin()).args(["wsp", sub]).args(flags).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{sub} {flags:?} must exit 2");
             let s = String::from_utf8_lossy(&out.stderr);
-            assert!(s.contains("wsp-qwen4-and-expert-lora"), "{sub} {flag} stderr={s}");
+            assert!(s.contains(expected), "{sub} {flags:?} stderr={s}");
         }
     }
 

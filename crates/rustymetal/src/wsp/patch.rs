@@ -315,6 +315,20 @@ pub fn apply_wsp_patch_file_with_opts(
     include_mtp: bool,
     allow_routed_experts: bool,
 ) -> Result<WspPatchReport> {
+    apply_wsp_patch_file_with_policy(model, model_path, patch_path, region_scale, include_mtp, allow_routed_experts, false)
+}
+
+/// Apply an in-memory patch under the routed-experts-only target policy.
+pub fn apply_wsp_routed_experts_only_patch(
+    model: &mut LlamaModel, model_path: &Path, patch_path: &Path,
+) -> Result<WspPatchReport> {
+    apply_wsp_patch_file_with_policy(model, model_path, patch_path, &EditRegionScale::default(), false, true, true)
+}
+
+fn apply_wsp_patch_file_with_policy(
+    model: &mut LlamaModel, model_path: &Path, patch_path: &Path,
+    region_scale: &EditRegionScale, include_mtp: bool, allow_routed_experts: bool, routed_only: bool,
+) -> Result<WspPatchReport> {
     if is_safetensors_ext(patch_path) && WspPatchKind::detect(patch_path)? == WspPatchKind::LowRankEditV1 {
         return Err(Error::Unsupported(WSP_LOWRANK_INPLACE_REFUSED_ERR.into()));
     }
@@ -358,6 +372,7 @@ pub fn apply_wsp_patch_file_with_opts(
         let prev_digest = model.wsp_patch_digest;
         let mut session = WeightEditSession::new(model)?;
         session.set_allow_routed_experts(allow_routed_experts);
+        session.set_routed_experts_only(routed_only);
         let ops_applied = match session.apply_edit_bundle(model, &bundle, region_scale, include_mtp) {
             Ok(n) => n,
             Err(e) => {
@@ -395,7 +410,7 @@ pub fn apply_wsp_patch_file_with_opts(
         });
     }
     let text = read_bounded_utf8(patch_path, MAX_WSP_JSON_BYTES)?;
-    apply_wsp_patch_str_with_routed_experts(model, Some(model_path), &text, allow_routed_experts)
+    apply_wsp_patch_str_with_policy(model, Some(model_path), &text, allow_routed_experts, routed_only)
 }
 
 /// Like [`apply_wsp_patch_file`], operating on an in-memory JSON string (`allow_routed_experts = false`).
@@ -413,6 +428,12 @@ pub fn apply_wsp_patch_str_with_routed_experts(
     src_dir: Option<&Path>,
     text: &str,
     allow_routed_experts: bool,
+) -> Result<WspPatchReport> {
+    apply_wsp_patch_str_with_policy(model, src_dir, text, allow_routed_experts, false)
+}
+
+fn apply_wsp_patch_str_with_policy(
+    model: &mut LlamaModel, src_dir: Option<&Path>, text: &str, allow_routed_experts: bool, routed_only: bool,
 ) -> Result<WspPatchReport> {
     let root = json::parse(text)?;
     let (parsed_ops, collinearity_floor, from_session_state): (
@@ -435,6 +456,7 @@ pub fn apply_wsp_patch_str_with_routed_experts(
         &parsed_ops,
         collinearity_floor,
         allow_routed_experts,
+        routed_only,
     ) {
         Ok(s) => s,
         Err(e) => {

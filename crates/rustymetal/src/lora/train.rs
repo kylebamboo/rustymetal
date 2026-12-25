@@ -206,11 +206,28 @@ impl LoraTrainer {
     /// adapter parameters (and any `modules_to_save` weights) are replaced atomically.
     fn update(&mut self, model: &mut LlamaModel, t: &Trainable, loss: &Array, grads: &[Array], targets: usize) -> Result<StepStats> {
         let next_step = self.dropout_step.checked_add(1).ok_or_else(|| Error::Unsupported("more than 2^32 optimizer steps".into()))?;
+        let mask = if let Some(ad) = &model.adapter {
+            super::routed::validate_and_mask(model, &ad.config)?
+        } else {
+            None
+        };
+        let masked;
+        let grads = if let Some(mask) = &mask {
+            masked = grads.iter().map(|g| super::routed::mask_array(Some(mask), g)).collect::<Result<Vec<_>>>()?;
+            &masked
+        } else {
+            grads
+        };
         let norm = crate::optim::grad_norm(grads)?;
         let mut opt = self.opt.clone();
         let mut new_masters = opt.step(&t.masters, grads)?;
         let new_saved_masters = new_masters.split_off(t.n_lora);
         let mut new_lora = new_masters;
+        if let Some(mask) = &mask {
+            for param in &mut new_lora {
+                *param = super::routed::mask_array(Some(mask), param)?;
+            }
+        }
         let delta = DeltaNormSummary::build(
             model.adapter.as_ref(), &mut new_lora, model.device, self.delta_norm_clamp,
         )?;

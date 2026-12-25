@@ -25,6 +25,7 @@ pub enum QsaSelection {
 }
 
 /// Lightning-Indexer Sparse Attention (QSA) scorer and selector (docs/FP_CONTRACT_QWEN4.md §3).
+#[derive(Clone)]
 pub struct QsaIndexer {
     pub q_proj: Linear,
     pub k_proj: Linear,

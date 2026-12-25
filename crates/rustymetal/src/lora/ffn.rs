@@ -555,3 +555,16 @@ fn moe_forward_probed(
     }
     Ok((Some(out.try_reshape(x.shape())?), tap))
 }
+
+/// Pull back a residual readout cotangent to the materialized attention or FFN output. Base and adapter
+/// weights upstream of the output are leaves of the surrounding graph, not of this VJP.
+pub(crate) fn pullback_block_output(
+    output: &Array, cotangent: &Array, readout: impl FnOnce(&Array) -> Result<Array>,
+) -> Result<Array> {
+    let (_, mut grads) = crate::grad::vjp(
+        |p| Ok(vec![readout(&p[0])?]),
+        std::slice::from_ref(output),
+        std::slice::from_ref(cotangent),
+    )?;
+    grads.pop().ok_or_else(|| Error::Internal("missing block readout pullback".into()))
+}

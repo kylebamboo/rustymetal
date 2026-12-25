@@ -73,12 +73,6 @@ impl Gguf {
         if offload.mode == OffloadMode::Engram && !has_ple_or_engram {
             return Err(Error::InvalidArgument("offload: --offload engram requires a PLE or Engram table; this model has none".into()));
         }
-        if !crate::filemap::map_weight_files() && offload.mode.requires_streaming() {
-            return Err(Error::InvalidArgument(format!("--no-mmap cannot be combined with --offload {}", offload.mode.as_str())));
-        }
-        if self.device == Device::Cpu && offload.mode.requires_streaming() {
-            return Err(Error::InvalidArgument(format!("--cpu cannot be combined with --offload {}", offload.mode.as_str())));
-        }
         let ple_table_bytes: u64 = if !ple_overrides.is_empty() {
             ple_overrides.values().fold(0u64, |a, d| a.saturating_add(d.table_bytes()))
         } else {
@@ -87,6 +81,26 @@ impl Gguf {
                 .filter(|t| crate::ple_store::is_ple_table_tensor_name(&t.name))
                 .fold(0u64, |a, t| a.saturating_add(t.nbytes as u64))
         };
+        let forced_offload;
+        let offload = if has_ple_or_engram && ple_table_bytes > crate::qwen4::MAX_RESIDENT_PLE_BYTES {
+            if offload.mode == OffloadMode::None || !crate::filemap::map_weight_files() || self.device == Device::Cpu {
+                return Err(crate::qwen4::resident_ple_error(ple_table_bytes));
+            }
+            if offload.mode == OffloadMode::Auto {
+                forced_offload = OffloadOptions { mode: OffloadMode::Engram, ..offload.clone() };
+                &forced_offload
+            } else {
+                offload
+            }
+        } else {
+            offload
+        };
+        if !crate::filemap::map_weight_files() && offload.mode.requires_streaming() {
+            return Err(Error::InvalidArgument(format!("--no-mmap cannot be combined with --offload {}", offload.mode.as_str())));
+        }
+        if self.device == Device::Cpu && offload.mode.requires_streaming() {
+            return Err(Error::InvalidArgument(format!("--cpu cannot be combined with --offload {}", offload.mode.as_str())));
+        }
         let resolved = crate::moe_store::gguf_load::plan_and_build_gguf_offload(
             self,
             &mc,
@@ -157,6 +171,12 @@ impl Gguf {
             .and_then(super::SamplingArch::from_arch_tag);
         model.max_position_embeddings = max_pos;
         model.pooling_type = pooling_type;
+        if model.qwen4.is_some()
+            && self.tensors().iter().all(|t| t.ty.dtype().is_some_and(Dtype::is_float))
+            && model.is_dense_float()
+        {
+            model.set_qwen4_gguf_identity(self, &self.shard_files, &offload.ple_shards())?;
+        }
         if let Some(store) = &moe_store {
             crate::moe_store::attach_model_lookahead(store, &model);
         }
@@ -343,7 +363,7 @@ impl Gguf {
         if (!quantised.is_empty() || mc.qwen4.is_some()) && !arrays.is_empty() {
             // when some weights stay in place the file stays mapped anyway: copy only the small tensors, so a large
             // F16 / F32 embedding or output matrix is not duplicated next to its own file pages
-            let in_place = quantised.values().any(|w| w.distinct_planes().first().and_then(|a| a.storage()).is_some_and(|s| s.is_mapped_file()));
+            let in_place = (mc.qwen4.is_some() && quantised.is_empty()) || quantised.values().any(|w| w.distinct_planes().first().and_then(|a| a.storage()).is_some_and(|s| s.is_mapped_file()));
             for a in arrays.values_mut() {
                 if !in_place || a.size() * a.dtype().size() < (8 << 20) {
                     *a = a.try_copy()?;

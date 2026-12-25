@@ -295,7 +295,7 @@ fn cli_help_documents_every_parsed_long_flag() {
         ("draft-train", &[&draft_train], extract_help_consts(&non_test_code(&draft_train), &["HELP"]), &[]),
         ("dpo-train", &[&dpo_train], extract_help_consts(&non_test_code(&dpo_train), &["HELP"]), &[]),
         ("wsp", &wsp_refs, extract_help_consts(&non_test_code(&wsp_help_src), &["HELP"]),
-         &["--no-span-only", "--ple", "--offload"]),
+         &["--no-span-only"]),
         ("wsp-tune-loop", &[&wsp_tune_loop], extract_help_consts(&non_test_code(&wsp_tune_loop), &["HELP"]), &[]),
         ("wsp-discover", &[&wsp_discover], extract_help_consts(&non_test_code(&wsp_discover), &["HELP"]), &[]),
         ("wsp-cache-prelude", &[&wsp_cache], extract_help_consts(&non_test_code(&wsp_cache), &["HELP"]), &[]),
@@ -355,9 +355,6 @@ fn cli_flag_duplication_and_parallel_knob_ratchets() {
         ("crates/rustymetal/examples/eval_ppl/main.rs", &[("--offload", 1), ("--moe-cache-mib", 1), ("--pin-moe-layers", 1)]),
         ("crates/rustymetal/examples/serve/main.rs", &[("--offload", 1)]),
         ("crates/rustymetal/examples/serve/encoder.rs", &[("--offload", 1)]),
-        ("crates/rustymetal/examples/wsp/unlearn.rs", &[("--offload", 1)]),
-        ("crates/rustymetal/examples/wsp/probe_depth.rs", &[("--offload", 1)]),
-        ("crates/rustymetal/examples/wsp/implant.rs", &[("--offload", 1)]),
     ];
     const WSP_PATCH_BUDGETS: &[RatchetBudget<'_>] = &[
         ("crates/rustymetal/examples/draft_train.rs", &[("--wsp-patch", 1), ("--allow-routed-experts", 1)]),
