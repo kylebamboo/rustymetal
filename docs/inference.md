@@ -28,6 +28,9 @@
   `tokenizer_config.json` for optional chat metadata. Unreadable or malformed sidecar JSON is
   ignored, and individual fields with unsupported shapes are skipped. Lexical encoding is still
   available when chat metadata is missing.
+- HF BPE, WordPiece, and Unigram return `Error::Format` if the parsed post-processor emits
+  a prefix, suffix, or pair-template ID with no vocabulary entry. Added tokens count as
+  vocabulary entries, including those with sparse IDs.
 - HF byte-level BPE requires unsigned vocabulary and added-token IDs below `2^24`, with no ID
   shared by distinct token strings. Added tokens need nonempty string content. Each merge must
   name two vocabulary pieces whose concatenation is also in the vocabulary. Duplicate pairs are

@@ -299,7 +299,7 @@ Exact widening on load, `f32` accumulation, and RNE rounding at unfused tensor b
 Exact GQA scaled dot-product attention, causal skip, and bounded decode scratch ([FP_CONTRACT_ATTENTION_SCRATCH.md](FP_CONTRACT_ATTENTION_SCRATCH.md)): [fp-contract/attention.md](fp-contract/attention.md).
 
 [Inkling 2 Exact relative-sink attention](FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks)
-covers zero-sink softmax and the single logical-order PV FMA chain across contiguous KV ring segments.
+covers zero-sink softmax, 32-key PV tiles spanning the KV ring seam, and one logical-order FMA chain.
 
 [Fast flash prefill at D = 72](fp-contract/attention.md#fast-flash-prefill-at-d--72)
 covers the 32-query by 16-key tile and Exact fallback for empty bidirectional keys.
@@ -367,7 +367,7 @@ Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains,
 The [LoRA contract](fp-contract/lora.md) covers PEFT config and finite tensor validation,
 GGUF adapter tensor names, projection and scale refusals, and the conditions for the `B = 0` identity.
 The [DoRA merge contract](FP_CONTRACT_DORA.md#23-bias-safe-forward-3-d-moe-gather-and-dense-merge_into)
-covers the zero-row denominator. The
+covers finite, nonnegative raw norm validation and the zero-row denominator. The
 [IA³ contract](FP_CONTRACT_DORA.md#3-ia³-peft_type--ia3-and-explicit-prefix_tuning-refusal)
 covers input-vector orientation, zero-scale merge, and validation when per-expert tensors replace packed weights.
 [Architecture-specific adapter behavior](fp-contract/lora.md#architecture-specific-adapter-behavior)
@@ -379,7 +379,7 @@ and ownership of installed `modules_to_save` weights.
 The preference contract covers [tokenized input](FP_CONTRACT_DPO.md#3-token-log-probabilities-padding-separation--loss-equations)
 and [reference NLL cache validation and sync-before-rename publication](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs).
 
-Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, and AdamW finite-value checks: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, PEFT warm-start via `--init-adapter`, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
+Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, and AdamW step validation and state commit: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, PEFT warm-start via `--init-adapter`, and save-time schedule and optimizer checks, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustymetal::random`)
 
@@ -405,6 +405,8 @@ Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype
 batched forward with selective logits.
 [Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings) cover bounded KV storage,
 logical key order, and rewind for Gemma 4, Muse Glimmer, and Inkling 2.
+[KV memory preflight](fp-contract/kvcache.md#kv-memory-preflight) covers saturating plane-row sums
+and the widened total for weights and peak KV bytes.
 [SWA memory estimates](fp-contract/kvcache.md#model-defined-swa-memory-estimates) cover ring backing
 and multi-turn rollback. [GLM-5 memory estimates](FP_CONTRACT_GLM5.md#runtime-kv-memory-estimate)
 cover latent backing, indexer keys, KDA state, and Two-Bank Sparse MLA staging.
@@ -437,7 +439,7 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md). Kimi-Linear (`kimi-linear`) KDA + NoPE MLA, no RoPE, sigmoid-routed MoE: [FP_CONTRACT_KIMI_LINEAR.md](FP_CONTRACT_KIMI_LINEAR.md). LFM2 (`lfm2` / `lfm2moe`) gated short convolutions and GQA on the Nemotron-H block stack, including T1 ShortConv decode and 0-ULP ShortConv prefill against the standalone T2 convolution on the same inputs: [FP_CONTRACT_LFM2.md](FP_CONTRACT_LFM2.md). MiniCPM5 (`minicpm5_moe`) gated attention and sigmoid MoE: [FP_CONTRACT_MINICPM5.md](FP_CONTRACT_MINICPM5.md). Nanbeige (`nanbeige`) looped Llama (physical blocks run `num_loops` times, one KV slot per logical layer): [FP_CONTRACT_NANBEIGE.md](FP_CONTRACT_NANBEIGE.md). Nemotron-H (`nemotron_h` / `nemotron_h_moe`) Mamba2 hybrid with squared-ReLU MLP: [FP_CONTRACT_NEMOTRON_H.md](FP_CONTRACT_NEMOTRON_H.md). NemoChonk (`nemochonk`, Mistral 5 Nano & Flash) 3-stream wide residual, GDP-3, shortcut latent MoE and NoPE DSA with T2 Exact and eligible T1 Fast paths: [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md) (including raw-bit all-pad GDP state carry on T2 and T1). BERT & `nomic-bert` bidirectional encoders, owned
 `erf_f32`/`gelu_erf_f32` (and `tanh` GELU for GGUF `bert`), pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizer validation:
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
-T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
+T5 encoders, bidirectional sliding-window attention, HF tokenizer post-processor ID validation, and Unigram UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, and zero-KV readout: [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, pre-decode context admission, and modality-specific handles in the shared projector cache. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
 [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) covers MoE placement,
 [expert slot ownership during prefill seeding and decode](FP_CONTRACT_SSD_OFFLOAD.md#62-moeslotdirectory-determinism--two-phase-atomic-rollback),

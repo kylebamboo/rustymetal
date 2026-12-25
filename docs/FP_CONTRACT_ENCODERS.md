@@ -41,6 +41,11 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md) and extends [FP_CONTRACT_BERT.md](FP_CO
 
 ## 6. Tokenizer Extensions
 
+The HF BPE, WordPiece, and Unigram loaders check every token ID emitted by the parsed
+post-processor's single-sequence prefix and suffix and by its pair template. Each ID must
+resolve to a populated vocabulary entry after added tokens are loaded. An ID outside the
+table or in a sparse hole returns `Error::Format`.
+
 - **`RobertaProcessing`:** Wraps single sequences with `[cls_id, ..., sep_id]`.
 - **Pair layouts (`tokenizer::pair`, `Tokenizer::encode_pair`):** `BertProcessing` / a GGUF `bert` architecture is `[cls] query [sep] document [sep]` with token types 0 then 1; `RobertaProcessing` / a GGUF `roberta` or `xlm-roberta` architecture is `[cls] query [sep] [sep] document [sep]` with all types 0; a `TemplateProcessing` `pair` walks its items and keeps each item's `type_id`. The layout comes from the post-processor or `general.architecture`, never from the vocabulary strings; no pair form is `Error::Unsupported`.
 - **`AddedToken` `lstrip` / `rstrip`:** Trims trailing whitespace before `lstrip` tokens and leading whitespace after `rstrip` tokens (required by RoBERTa `<mask>` and ModernBERT `[MASK]`).

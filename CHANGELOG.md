@@ -92,6 +92,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Inkling 2 Exact relative-sink attention keeps 32-key PV tiles across a wrapped KV seam,
+  preserving the logical order of the FMA chain. [Inkling 2 contract](docs/FP_CONTRACT_INKLING2.md)
 - The static serving solver accounts for KV backing and decode traffic separately, including
   GLM-5 MLA, DSA, and KDA. The tuner and schema-v2 profile reader accept a 2,048-token
   prefill chunk. [Serving tuning](docs/SERVE_TUNING.md#header-only-memory-sizing-api)
@@ -265,6 +267,15 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Fixed
 
+- Dense DoRA merge rejects non-finite raw row norms before changing weights. AdamW commits
+  moments and its step counter after all updates are built, and LoRA checkpoint saves validate
+  the optimizer and schedule before staging files.
+  [DoRA and AdamW contract](docs/FP_CONTRACT_DORA.md) · [LoRA checkpoints](docs/FP_CONTRACT_LORA_RESUME.md)
+- GGUF streaming writes reject overflowing logical tensor shapes and stop after a tensor I/O
+  error or a short chunked tensor. [GGUF writer](docs/QUANTIZE.md)
+- HF tokenizer loading rejects missing IDs referenced by parsed post-processors. Serve auto-slot
+  sizing and KV preflight avoid overflow in draft-depth and byte totals.
+  [Tokenizer loading](docs/inference.md#tokenizer-loading-and-decoding) · [KV preflight](docs/fp-contract/kvcache.md#kv-memory-preflight)
 - Qwen4 `generate --mtp` honors `--mtp-min-accept`, with rolling acceptance backoff
   and periodic one-token probes. [Generate MTP depth contract](docs/FP_CONTRACT_SAMPLING_EXT.md#5-mtp-depth-in-generate)
 - HF-to-GGUF conversion refuses destinations that resolve to the shard index,

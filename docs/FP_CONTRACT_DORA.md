@@ -46,6 +46,10 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
    - `lr_k` is uploaded as `Array::scalar(lr_k, p.device())` in `p_new = sub(p32, mul(upd, lr_k))`.
      At `ratio == 1.0_f32`, zero graph nodes or scalar bits change, preserving **0-ULP bit-identity**
      with plain `AdamW`.
+   - Before building updates, AdamW checks the parameter and moment counts, matching parameter
+     and moment shapes, and matching parameter, gradient, and moment devices. It rejects a
+     step that would overflow the `u32` counter. It installs the new counter and both moment
+     lists only after all parameter update graphs build successfully.
 3. **Learning-rate scaling on reused layers:**
    - When `model.inkling2` has `loop_cfg` with `num_passes > 1`, physical layers `ip` in
      `core_start..core_end` execute `num_passes` times per forward pass. Both `LoraTrainer` and
@@ -183,13 +187,11 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
 3. **Dense `merge_into` / `merge_attached` & non-invertibility:**
    - On dense 2-D `[out, in]` or 3-D `Experts::Dense` `[E, out, in]` weights:
      `v = add(f32(W), mul(matmul(B, A), scale))`,
-     then `raw_norm = sqrt(sum(mul(v, v), -1))`. If any `raw_norm` entry is non-finite,
-     the merge must return `Error::InvalidArgument` before applying any weight updates.
+     then `raw_norm = sqrt(sum(mul(v, v), -1))`. The merge evaluates the raw norms and returns
+     `Error::InvalidArgument` if any entry is non-finite or negative, before applying weight updates.
      After validation, compute `denom = where(raw_norm == 0.0_f32, 1.0_f32, raw_norm)`,
      then `W_merged = R_{dt_out}(mul(v, div(m_col, denom_col)))`, where `m_col` and `denom_col`
      append a trailing dimension of size `1`. Any bias is unscaled and cast to `target_dtype` when requested.
-   - **Known implementation defect (`fix-dora-merge-nonfinite-norm`).**
-     `merge_dora_weight` currently skips the non-finite raw-norm validation required above.
    - Because row L2 normalization erases pre-merge row magnitudes `||W_i||_2`, DoRA `merge_into` is
      mathematically non-invertible. There is no unmerge API.
    - Extracting a DoRA base from `Experts::Offloaded` fails closed (`from_experts_slice`):

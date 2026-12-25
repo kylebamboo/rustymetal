@@ -155,6 +155,8 @@ arithmetic. The full-history reference computes `Q·K` before adding the mask an
 `P·V` over every softmax entry, so a masked NaN, infinity, or overflowing score can change that
 result even when the position is outside the window. Wrapped T2 Flash uses the cache layout directly.
 Eligible T1 flash and Inkling 2 rel-sink kernels read wrapped physical rows with logical mask positions.
+[Exact Inkling 2 attention](../FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks)
+keeps 32-key logical PV tiles across the physical seam.
 
 The cache tracks the highest written endpoint across speculative rollback. For a positive rewind
 to an earlier length `L` without a ring snapshot, the next query's window must begin at or after
@@ -181,6 +183,14 @@ SWA backing. The GPU chooses a start `s` by clamping `R` between
 it adds `ceil(copied_rows / C) + 1` pages per SWA layer.
 [Ring estimate](../../crates/rustymetal/src/linear/hybrid.rs) ·
 [Gemma 4 donor estimate](../../crates/rustymetal/src/gemma4/kv_estimate.rs)
+
+### KV memory preflight
+
+In the generic KV estimate, the per-token K and V plane row-byte sums and the TQ4 growth
+estimate's per-side plane row-byte sums saturate at `usize::MAX`. The Metal preflight adds
+weight bytes and estimated peak KV bytes in `u128` and returns `Error::Unsupported` if the
+sum exceeds its limit. The limit is 90% of the recommended working set, reduced to 90% of
+physical memory when that value is available and lower. [Estimator](../../crates/rustymetal/src/kvcache/estimate.rs)
 
 ### Window-mode visible keys
 
