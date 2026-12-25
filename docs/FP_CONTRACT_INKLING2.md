@@ -126,11 +126,24 @@ activation dtype (`f32` for quantised-embedding GGUF files or `--f32-residual`; 
      Exact and Fast rel-sink kernels use logical positions for the mask, relative bucket, and
      softmax order. A wrapped load maps logical position `p_k` to physical row `p_k % R`.
      The Exact tiled score pass computes each visible key's physical row once
-     and shares it across lanes during the head-dimension loop. The standard
-     and wide PV passes start a physical row cursor at `w_0 % R`, advance it
-     through contiguous batches and wrap inside a batch at the seam. K/V
-     accumulation follows logical order. Global slots retain full K/V.
-     [Exact Metal kernels](../crates/kernels/src/msl/rel_sink_attention.metal).
+     and shares it across lanes during the head-dimension loop. Global slots retain full K/V.
+     - The Exact Metal PV passes (`rel_sink_pv` and `rel_sink_pv_wide`) traverse a flat store in
+       one segment starting at `w_0`. For a ring of capacity `R`, the first segment starts at
+       `r = w_0 % R` and spans `min(n_vis, R - r)` rows. If visible keys remain, the next segment
+       starts at physical row `0` and uses probabilities beginning at the next logical key.
+       A validated ring window has `n_vis <= R`, so a nonempty window takes one or two segments.
+     - Within each segment, the PV kernels traverse 32 keys at a time. Full tiles prefetch V in
+       two 16-row batches for the standard single-head path (`gc_cur == 1`) or four 8-row batches
+       for the grouped and wide paths. A partial tile processes only its remaining keys. Each
+       output carries a single `f32` FMA chain initialized to `+0.0` across the seam in increasing
+       logical key order and stores the result once in `dt`.
+       [Exact Metal kernels](../crates/kernels/src/msl/rel_sink_attention.metal).
+     - The parity fixture compares wrapped CPU, flat Metal, and wrapped Metal output bits with
+       flat CPU. It covers the single-head, grouped, and wide PV paths with F32 Q/KV, BF16 Q/KV,
+       and F32 Q over BF16 KV. Its windows include full tiles and tails on both sides of a seam,
+       and a window that starts after the ring wraps and is physically contiguous. Visible V
+       values include NaN and positive infinity.
+       [Parity fixture](../crates/rustymetal/src/inkling2/rel_attn.rs).
    - Output gate and post-attention shortconv:
      - `gated = attn_ctx * R_dt(sigmoid_f32(f32(linear(attn_gate, inp_q))))`.
      - `attn_out = convolve(linear(attn_output, gated), attn_post_conv, None)`.

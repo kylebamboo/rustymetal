@@ -293,6 +293,9 @@ Exact widening on load, `f32` accumulation, and RNE rounding at unfused tensor b
 
 Exact GQA scaled dot-product attention, causal skip, and bounded decode scratch ([FP_CONTRACT_ATTENTION_SCRATCH.md](FP_CONTRACT_ATTENTION_SCRATCH.md)): [fp-contract/attention.md](fp-contract/attention.md).
 
+[Inkling 2 Exact relative-sink attention](FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks)
+covers zero-sink softmax and the single logical-order PV FMA chain across contiguous KV ring segments.
+
 [Fast flash prefill at D = 72](fp-contract/attention.md#fast-flash-prefill-at-d--72)
 covers the 32-query by 16-key tile and Exact fallback for empty bidirectional keys.
 

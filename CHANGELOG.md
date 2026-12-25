@@ -106,7 +106,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   [REAP accumulation](docs/FP_CONTRACT_PRUNE.md#31-fixed-iteration--rounding-order) ·
   [Abliteration verification](docs/FP_CONTRACT_ABLITERATE.md#phase-5b-verification-harness-rustymetalabliterateverify)
 
-- Exact Inkling 2 relative-sink attention computes physical key rows before the tiled score loop and advances a physical row cursor through PV reads across the KV ring seam. [Inkling 2 contract](docs/FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks)
+- Exact Inkling 2 relative-sink attention computes physical key rows before the tiled score loop.
+  The standard and wide Metal PV kernels read each visible KV ring segment contiguously and
+  carry one FMA chain per output across the seam in logical key order.
+  [Inkling 2 contract](docs/FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks)
 
 - Eligible Fast dense GGUF prefill uses `mm32` for F16 and BF16 output with
   1–512 batch-inclusive coarse tiles when split-K is not selected.
