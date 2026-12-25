@@ -7,6 +7,7 @@ pub(crate) mod tmp_path;
 mod ext;
 mod gguf_quantize;
 mod hf_stream;
+mod input_boundaries;
 mod imatrix_collect;
 mod overrides;
 mod q2_iq4;
