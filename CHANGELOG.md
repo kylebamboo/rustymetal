@@ -7,6 +7,18 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Target-conditioned sidecar speculative drafting and distillation (`rustymetal draft-train`
+  with `--quant-out q8_0|q4_k|bf16`, optional RMVF shortlist, and `--adapter` / `--wsp-patch`;
+  `generate` / `serve` `--draft-head PATH`, auto-detection via `--draft-model`, `--spec-max-ctx`,
+  and router `draft_head` / `spec_max_ctx` / `spec_max_slots`). Supports Inkling 2 shortconv
+  speculative rollback, additive `--lora` composition alongside `wsp-lowrank-edit-v1` when a
+  sidecar is active, bounded top-K KL + Smooth-L1 distillation with dense output-head dtype
+  narrowing, and refusal of Hadamard-folded sidecar GGUFs.
+  [Draft-train CLI](docs/CLI_REFERENCE.md#24-rustymetal-draft-train) ·
+  [Serving reference](docs/SERVE_REFERENCE.md#speculative-decoding) ·
+  [Sidecar contract](docs/FP_CONTRACT_SAMPLING_EXT.md#6-sidecar-draft-heads) ·
+  [F32 residual contract](docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md#3-scope-inference-only-fail-closed-training--merge)
+
 - `dpo-train --cache-ref-logprobs FILE` stores one F32 reference NLL pair per
   preference example and skips reference forwards during training. The reference
   defaults to the frozen base. `--ref-from-init-adapter` uses the frozen SFT
@@ -102,6 +114,14 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - Fast Q4_K single-token decode (`de8c5bfa`, then `0db5743a`): dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal` now use 8 lanes per super-block, `uint4` loads, no lane shuffles, and a localized per-super-block pairwise regroup ([fp-contract/fast_q4k.md](docs/fp-contract/fast_q4k.md), [QUANT_LAYOUT.md](docs/QUANT_LAYOUT.md)). `spillcheck` asserts 614 decode kernel names and 612 without simdgroup bf16 (`crates/kernels/src/bin/spillcheck.rs`; 601 / 599 before the Gemma 4 C1 kernels).
 
 ### Changed
+
+- Atomic single-chunk hybrid checkpoints stage overwritten GPU model-defined SWA ring rows
+  through host UMA when total saved bytes are at most 64 KiB (`try_host_snapshot_swa`), and
+  Inkling 2 GPU `MultiTurn` KV estimates bill at least one chunk of SWA rollback storage.
+  The shared per-depth speculative EWMA controller tracks up to 8 depths (`MTP_MAX_EWMA_DEPTH = 8`)
+  with resolved context and live-slot ceilings (`bounded_depth_cap`).
+  [KV contract](docs/fp-contract/kvcache.md#model-defined-swa-rings) ·
+  [MTP depth contract](docs/FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve)
 
 - JSON Schema compilation rejects non-null string and numeric bounds alongside
   `$ref` and on untyped nodes, including inferred objects and arrays.

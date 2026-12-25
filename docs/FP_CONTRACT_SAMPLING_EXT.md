@@ -234,23 +234,22 @@ Cached MTP settings are skipped when an external draft is selected.
 
 ### Per-request depth controller
 
-Single-slot and batched MTP use the same controller. Each request has its own cap, the
-minimum of the configured depth, the model head's maximum, and these context and concurrency limits.
+Single-slot and batched MTP and sidecar serving use the same controller (`bounded_depth_cap` / `effective_depth_with_cap`). Each request has its own cap: zero when `ctx_len > max_ctx`, `active_slots > max_slots`, or `max_ctx == 0`; otherwise the minimum of the configured depth (bounded by `MTP_MAX_EWMA_DEPTH = 8`, or `4` in `ewma_depth_cap`), the model head's maximum (and `SpecConfig::draft_max` for inline MTP in serve), and these context and concurrency limits. The default live-slot ceiling is `max_slots = 8` (overridable by `spec_max_slots` or startup headroom resolution).
 The context length is the slot's cached token count. Concurrency counts active engine slots,
 including the current slot on a single-slot fallback. The remaining output budget and cache
 chunk limits can reduce or skip a draft further.
 
 | Cached tokens | Context cap | Active slots | Concurrency cap |
 |---|---:|---|---:|
-| 0–32,767 | 4 | 1 | 4 |
+| 0–32,767 | 8 (4 in `ewma_depth_cap`) | 1 | 8 (4 in `ewma_depth_cap`) |
 | 32,768–65,535 | 3 | 2 | 3 |
 | 65,536–131,071 | 2 | 3–4 | 2 |
-| 131,072 and above | 1 | 5–8 | 1 |
-| | | 9 and above | 0 |
+| 131,072 and above | 1 | 5..=`max_slots` | 1 |
+| `> max_ctx` | 0 | `> max_slots` | 0 |
 
 - From a verify step with `p > 0` proposals and an accepted prefix of length `a`, the
-  first `min(a, p, 4)` depths observe `1.0` and the next depth observes `0.0` if
-  `a < p` and `a < 4`. Deeper slots are right-censored and retain their prior counters and
+  first `min(a, p, 8)` depths observe `1.0` and the next depth observes `0.0` if
+  `a < p` and `a < 8` (`MTP_MAX_EWMA_DEPTH = 8`). Deeper slots are right-censored and retain their prior counters and
   estimates. Each observed depth starts at its first observation and thereafter updates
   in `f32` as `0.125 * observation + (1.0 - 0.125) * previous`. The separate rolling
   acceptance EMA starts at `accepted / proposed` and uses weights `0.10` and `0.90`.
@@ -329,15 +328,26 @@ Qwen4, DeepSeek2, and GLM-5 use the single-request rolling acceptance ladder in
 [Generation dispatch](../crates/rustymetal/src/mtp/generate.rs) ·
 [Qwen4 generation loop](../crates/rustymetal/src/qwen4/mtp.rs)
 
-## Sidecar draft heads
+## 6. Sidecar draft heads
+
+Sidecar artifacts use `general.architecture = "rustymetal.draft_head"` (safetensors directory or
+GGUF). Loading refuses Hadamard-folded sidecar GGUFs (`prism.hadamard.version`), validates
+exact metadata matches for `target_arch`, `target_hidden_size`, `vocab_size_unpadded`,
+`tokenizer_sha256`, and `activation` (`geglu` or `swiglu`), and requires valid mixer geometry
+with `head_dim * kv_heads < 1024` (bounding the 1,024-position BF16 draft KV ring below 4 MiB
+per slot). When the target has an active adapter with a saved `lm_head`, `adapter_saved_digest`
+must match (fail-closed refusal); mismatched `adapter_digest` or `wsp_patch_digest` warns once
+on stderr. Target validation (`SidecarDraftHead::validate_target`) refuses Qwen4, NemoChonk,
+multi-stream-`hnorm` GLM-5 MTP models, targets without `arch_caps().spec.supports_spec_verify`,
+`--kv-window`, and Dynamic NTK RoPE.
 
 Each draft transition normalizes the target's final hidden row and the current
-token embedding independently, concatenates them in that order, and projects
-them through a bias-free fusion. The Gemma 4 embedding scale precedes fusion
+token embedding independently (unit-weight RMSNorm, `eps = 1e-5`), concatenates them in that order, and projects
+them through a bias-free fusion (`fc_fuse.weight`). The Gemma 4 embedding scale (`sqrt(hidden_size)`) precedes fusion
 normalization. The draft decoder uses causal grouped-query attention over its
-latest 1,024 positions, a gated feed-forward block and final RMS normalization.
-Draft logits use the target vocabulary projection and its logit postprocessing.
-When selecting from an RMVF shortlist, the vocabulary slice is applied to the
+latest 1,024 positions, a gated feed-forward block (`geglu` tanh-GELU or `swiglu`), final RMS normalization (`draft_norm.weight`), and an optional projection (`proj_out.weight`) when `draft_hidden_size != target_hidden_size`.
+Draft logits use the target vocabulary projection and its logit postprocessing (with any thread-local adapter override suppressed via `without_adapter_override`).
+When selecting from an RMVF shortlist (auto-loaded in `256`-block mode when `mtp_vocab_freq.bin` sits beside the artifact unless overridden), the vocabulary slice is applied to the
 token IDs at load time and omitted from logit postprocessing.
 
 Target verification uses the same adapter, patched weights, sampler and
@@ -348,17 +358,31 @@ schedules, KV format, and sampler state. GPU Fast target execution can choose
 schedules based on query count. For example, Muse can fuse the gated projection
 in one-row decode and use separate operations in multi-row verification.
 Restoring a shortconv boundary copies the window immediately after the last
-committed token for each virtual slot.
+committed token for each virtual slot (`KvCache::commit_inkling2_speculative` / `truncate_inkling2_speculative`).
 
-Speculation steps aside above the resolved context or live-slot limit. Within
+Speculation steps aside above the resolved context or live-slot limit (`max_ctx`, `max_slots`). Within
 the limits a single active slot below 32K can use up to eight configured draft
-tokens (four by default). Context caps fall to 3, 2 and 1 at 32K, 64K and 128K.
+tokens (four by default; `generate` caps `--draft-k` / `--draft-max` at 7, `serve` accepts up to 16 and caps effective EWMA depth at 8). Context caps fall to 3, 2 and 1 at 32K, 64K and 128K.
 Concurrency caps fall to 3, 2 and 1 at two, three and five active slots.
 The per-depth acceptance controller can reduce the proposed depth further.
 
-For distillation, normalized teacher top-K probabilities supervise the full
-student softmax. The logit cotangent subtracts the sparse teacher distribution
-from the full student probabilities in F32. At most 128 rows are materialized
-per loss tile and the dense scatter plane is bounded by 128 MiB. The trainer
-adds mean Smooth-L1 feature loss and checks finite loss and gradient norm
-before advancing AdamW.
+For distillation (`draft-train`, `ExecMode::Exact`), layout width is `d` when `d < 256` and
+`(min(d, 2048) / 256) * 256` otherwise (`ffn = 2 * width`, `heads = width / 128` or `1`,
+`kv_heads = 1`, `geglu = target.gemma4.is_some()`). Each step runs a two-step unrolled forward
+(`h1` from target hidden rows, `h2` from `h1` plus centered uniform noise scaled by
+`0.05 * (step + 1) / steps`) and averages the two losses. In each step loss, normalized teacher
+top-K probabilities supervise the full student softmax (`KL(P_teacher_topK || Q_student_full)`).
+The logit cotangent subtracts the sparse teacher distribution from the full student probabilities
+in F32 (see [F32 residual contract](FP_CONTRACT_GGUF_F32_RESIDUAL.md#3-scope-inference-only-fail-closed-training--merge)
+for dense output-head dtype narrowing). At most 128 rows are materialized per loss tile and the
+dense scatter plane is bounded by 128 MiB (`LOSS_CHUNK_ROWS = 128`, `LOSS_BYTES = 128 MiB`). The
+trainer adds mean Smooth-L1 feature loss (delta `1.0`) and checks finite loss and gradient norm
+before advancing AdamW (`weight_decay = 0.0`), discarding non-finite steps without mutating
+parameters or optimizer state.
+
+[Sidecar model](../crates/rustymetal/src/mtp/sidecar/model.rs) ·
+[Sidecar verification](../crates/rustymetal/src/mtp/sidecar/verify.rs) ·
+[Sidecar distillation](../crates/rustymetal/src/mtp/sidecar/train.rs) ·
+[Sparse top-K KL & AdamW](../crates/rustymetal/src/lora/draft_train.rs) ·
+[Artifact loader](../crates/rustymetal/src/nn/draft_checkpoint.rs) ·
+[GGUF/safetensors writer](../crates/rustymetal/src/hf_to_gguf/draft_head.rs)

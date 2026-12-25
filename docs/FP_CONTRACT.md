@@ -30,7 +30,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
 
 - **Default boundary:** Library APIs (`Array`, `LlamaModel::load`, `Gguf::load_model`,
   `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`,
-  `full-train`, `imatrix`), the `steer`, `abliterate`, `wsp`, and `prune` CLIs, autodiff (`grad::value_and_grad`),
+  `draft-train`, `full-train`, `imatrix`), the `steer`, `abliterate`, `wsp`, and `prune` CLIs, autodiff (`grad::value_and_grad`),
   and the entire T2 test suite stay strictly on **`ExecMode::Exact` (T2)** by default; `--cpu`
   always runs exact. Autodiff and training refuse `ExecMode::Fast`. `prune` `reap-collect`, `width-ridge` and `fold-gates`
   require Exact execution. `wsp` loads Exact and its probes force Exact matmul and attention even if the model is Fast.
@@ -389,9 +389,12 @@ Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, ri
 Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, `top_k`/`top_p` nucleus filtering, the extended `llama.cpp`-order stateful sampler chain (penalties, DRY, Mirostat v2, `top_n_sigma`, `typical_p`, `min_p`, XTC), and sign-preserving byte-level Grammar PDA logit masking + Rank 8 forced-token batched fast-forward (`response_format`, JSON Schema, GBNF `grammar`): [fp-contract/sampling.md](fp-contract/sampling.md), [FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md), and [FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md). The [grammar input contract](FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset) lists GBNF compilation and PDA state limits, the JSON Schema subset, and the shared cache's key and eviction rules. `rustymetal bench --eval` gate determinism and `rustymetal-lb-v1` canonical hashing: [FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md).
 
 The [MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve)
-covers right-censored acceptance EWMAs, the RMVF v1 sidecar and full-vocabulary target verification.
+covers right-censored acceptance EWMAs (up to 8 depths), the RMVF v1 sidecar and full-vocabulary target verification.
 The [generate MTP depth contract](FP_CONTRACT_SAMPLING_EXT.md#5-mtp-depth-in-generate)
 covers the rolling acceptance ladder used by Qwen4, DeepSeek2, and GLM-5.
+The [sidecar draft-head contract](FP_CONTRACT_SAMPLING_EXT.md#6-sidecar-draft-heads)
+covers `rustymetal.draft_head` validation, 1,024-position draft mixer verification, Inkling 2
+shortconv rollback, and bounded top-K KL distillation (`draft-train`).
 
 ## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
 
@@ -407,11 +410,11 @@ Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype
 [MTP hidden-state capture](fp-contract/kvcache.md#mtp-hidden-state-capture) covers chunked and
 batched forward with selective logits.
 [Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings) cover bounded KV storage,
-logical key order, and rewind for Gemma 4, Muse Glimmer, and Inkling 2.
+logical key order, host UMA SWA checkpoint snapshots (`<= 64 KiB`), and rewind for Gemma 4, Muse Glimmer, and Inkling 2.
 [KV memory preflight](fp-contract/kvcache.md#kv-memory-preflight) covers saturating plane-row sums
 and the widened total for weights and peak KV bytes.
 [SWA memory estimates](fp-contract/kvcache.md#model-defined-swa-memory-estimates) cover ring backing
-and multi-turn rollback. [GLM-5 memory estimates](FP_CONTRACT_GLM5.md#runtime-kv-memory-estimate)
+and multi-turn rollback (including Inkling 2 GPU one-chunk SWA rollback). [GLM-5 memory estimates](FP_CONTRACT_GLM5.md#runtime-kv-memory-estimate)
 cover latent backing, indexer keys, KDA state, and Two-Bank Sparse MLA staging.
 [Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk) covers the native-F16 shared prefix and slot-private tails.
 [TQ4 legacy v2 boundary layouts](FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts)

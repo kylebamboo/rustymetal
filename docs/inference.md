@@ -63,10 +63,12 @@ it in the generate arguments. See the [generate CLI reference](CLI_REFERENCE.md#
 | `--allow-routed-experts` | opt in to routed-expert operations in JSON replay. Requires `--wsp-patch`. See [WSP replay](CLI_WSP.md#routed-expert-edits-and-replay). |
 | `--adapter DIR`, `--lora DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
-| `--mtp-min-accept P` | rolling acceptance threshold in `[0, 1]` (default `0.12`) for Qwen4, DeepSeek2, and GLM-5 MTP generation |
+| `--mtp-min-accept P` | acceptance threshold in `[0, 1]` (default `0.12`) for sidecar (`--draft-head`) or inline MTP (`--mtp K > 0`) generation |
 | `--attn flash` | select flash attention explicitly. Fast generation can also select it from a [matching tune profile](SERVE_TUNING.md#tier-t1-tune-profile). |
-| `-md PATH`, `--draft-model PATH`, `--model-draft PATH` | use a same-vocabulary attention-only draft model. Positive `--mtp K` conflicts with an external draft. |
-| `--draft-k N`, `--draft-max N` | set external draft depth to `1..=7` (default `4`) |
+| `-md PATH`, `--draft-model PATH`, `--model-draft PATH` | use a same-vocabulary attention-only draft model (or auto-detect a `rustymetal.draft_head` sidecar). Positive `--mtp K` conflicts with an external draft. |
+| `--draft-head PATH` | use a target-conditioned sidecar (`rustymetal.draft_head` from `draft-train`); refuses standalone checkpoints, `--draft-model`, and `--mtp K > 0` |
+| `--draft-k N`, `--draft-max N` | set external draft or sidecar depth to `1..=7` (default `4`; requires `--draft-head` or `--draft-model`) |
+| `--draft-p-min P`, `--spec-max-ctx N`, `--pruned-draft-head MODE` | sidecar draft probability floor (default `0.75`), max verified context, and RMVF shortlist (`off\|256\|512\|auto`); require a sidecar (except explicit `--pruned-draft-head off`) |
 | `--mem-budget BYTES`, `--mem-budget-mib N` | override the GGUF offload working-set budget. The byte form takes at least 1 MiB and rounds down to MiB. |
 | `--no-tune-profile` | use the static T1 dispatch thresholds and skip cached generation settings while preserving the selected execution mode. See [tune profiles](SERVE_TUNING.md#tier-t1-tune-profile). |
 | `--cpu` | run on the CPU reference stream |
@@ -109,8 +111,8 @@ DeepSeek-family heads:
   span. A shorter saved result triggers fresh selection. Verified state population runs the
   module's own indexer.
 - The MTP blocks are loaded only when MTP can run (`GgufLoadOptions::skip_mtp`: `generate` without
-  `--mtp K > 0`, which it refuses with `--adapter` or `--draft-model`; `serve --mtp 0` /
-  `--draft-model`). This covers Qwen4's `blk.<n>.nextn.*` head as well as the DeepSeek-family
+  `--mtp K > 0`, which it refuses with `--adapter`, `--draft-model`, or `--draft-head`; `serve --mtp 0` /
+  `--draft-model` / `--draft-head`). This covers Qwen4's `blk.<n>.nextn.*` head as well as the DeepSeek-family
   `nextn` modules (since `60688c44`): `--no-mtp` on a Qwen4 file leaves `qwen4.mtp` unloaded instead
   of mapping its weights. Loaded blocks count towards `LlamaModel::weight_bytes`.
 - `generate` decodes without MTP when the cache already holds context, with `--kv-window`, or with
@@ -139,6 +141,19 @@ skips the probability path, so drafts are identical to not passing it. It applie
 single-slot MTP path (Qwen4, DeepSeek2 and GLM-5 heads, through `mtp::pick_draft_token_with_arrays`)
 and the per-slot DeepSeek2 / Glm5Next drafts of a batched `B >= 2` chunk; the batched Qwen4 `B >= 2`
 path (`Qwen4MtpHead::propose_draft_batch_with_head`) does not read it.
+
+### Target-conditioned sidecar draft heads (`draft-train`, `--draft-head`)
+
+`rustymetal draft-train` distills a compact `rustymetal.draft_head` sidecar (`q8_0`/`q4_k` GGUF
+or `bf16` safetensors, with an optional RMVF `mtp_vocab_freq.bin` shortlist) against a frozen
+teacher model (including with `--adapter` / `--wsp-patch`) under `ExecMode::Exact`. Pass it to
+`generate --draft-head DIR` or `serve --draft-head DIR` (or `--draft-model DIR`, which auto-detects
+sidecar artifacts; router config key `draft_head`). Sidecars condition on the target's final
+normalized hidden row and current token embedding, maintain a 1,024-position BF16 draft KV ring,
+support Inkling 2 shortconv rollback and LoRA/WSP targets, and verify against the target's exact
+sampler and grammar. See [CLI_REFERENCE.md](CLI_REFERENCE.md#24-rustymetal-draft-train),
+[SERVE_REFERENCE.md](SERVE_REFERENCE.md#speculative-decoding), and
+[FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md#6-sidecar-draft-heads).
 
 ## Flash attention (opt-in)
 

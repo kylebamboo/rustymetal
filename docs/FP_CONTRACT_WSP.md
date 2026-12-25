@@ -1125,10 +1125,17 @@ The loader hashes and parses the same byte buffer from one open file.
   within the bundle and finite values, then skips live MTP checks. Otherwise,
   an MTP target without a loaded block is refused, including at zero gain.
 - Mount requires a loaded GLM-5 backend (the internal backend also hosts
-  Kimi-Linear). It refuses an F32-residual model, an installed LoRA
-  adapter, or a model with WSP mutation or digest provenance. It installs a
-  static adapter set without changing base weight storage or the base model's
-  WSP mutation state. The JSON/generic-bundle replay API refuses this format.
+  Kimi-Linear). It refuses an F32-residual model, an installed `model.adapter`,
+  or a model with WSP mutation or digest provenance. Without `--draft-head`,
+  mounting also refuses `--lora` adapters and per-request `lora` selection.
+  When a sidecar `--draft-head` is active, `serve` (`install_sidecar_lowrank`)
+  and `draft-train` / `generate --draft-head` (`wsp::apply_draft_target_patch`)
+  allow composing a `wsp-lowrank-edit-v1` overlay additively with additive
+  `--lora` adapters (refusing non-additive DoRA/IA³ adapters with
+  `"draft head: a WSP lowrank patch requires additive adapters"`). In `serve`,
+  mounting installs a static adapter set without changing base weight storage
+  or the base model's WSP mutation state. The JSON/generic-bundle replay API
+  refuses this format.
 - The adapter identity combines the bundle file SHA-256 with loop, coda and MTP
   scale bits, each narrowed to finite F32 and normalized to positive zero if
   zero. RAM KV namespaces use the adapter key. The slot and disk prompt-cache

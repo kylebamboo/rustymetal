@@ -163,7 +163,12 @@ to an earlier length `L` without a ring snapshot, the next query's window must b
 the oldest retained row. Rewind is refused if
 `(L + 1).saturating_sub(W) < ring_end.saturating_sub(R)`, where `ring_end` is the maximum of the
 current length and the saved high-water mark. Atomic chunked forward preserves overwritten retained
-rows for rollback, including the spare history in these model rings. See
+rows for rollback, including the spare history in these model rings. For single-chunk hybrid
+`atomic_call` checkpoints (`checkpoint_chunk_with(t, true)`), unquantised GPU model-defined
+`SwaRing` slots without a user KV window or shared trunk and with donatable K/V stores
+(`donatable(1, 1)`) stage overwritten rows via host UMA (`try_host_snapshot_swa`) into one pooled
+GPU `Array` when total saved bytes are at most `HOST_SNAPSHOT_MAX_BYTES` (`64 KiB`), falling back
+to the graph slice-and-concatenate path otherwise. See
 [v1 persistence](../SERVE_PERSISTENCE.md#file-format-and-fingerprint) for the saved geometry and
 the legacy flat-cache reader.
 
@@ -181,7 +186,13 @@ SWA backing. The GPU chooses a start `s` by clamping `R` between
 `max(prompt, 1)` and `context - (C + 1)`, then bills
 `min(s, R, context - max(s, R))` copied rows. If any rows are copied,
 it adds `ceil(copied_rows / C) + 1` pages per SWA layer.
+For Inkling 2 on GPU in `KvUse::MultiTurn` with neither a user KV window nor KV quantization,
+the estimator also ensures `checkpoint_bytes` (and `peak_bytes`) is at least one chunk of SWA
+rollback storage: `n = min(R, effective_forward_chunk, context.saturating_sub(prompt.max(R)))`
+rows (with `effective_forward_chunk = min(prefill_chunk, R - W + 1)` or `R - W + 1` when
+unchunked), billed as `swa_layers * alloc::bucket(2 * num_kv_heads * head_dim * store_dt.size() * n)`.
 [Ring estimate](../../crates/rustymetal/src/linear/hybrid.rs) ·
+[Checkpoint snapshots](../../crates/rustymetal/src/kvcache/checkpoint.rs) ·
 [Gemma 4 donor estimate](../../crates/rustymetal/src/gemma4/kv_estimate.rs)
 
 ### KV memory preflight
@@ -409,6 +420,9 @@ mutation checks listed there.
 `LlamaModel::forward_batch_tokens_selected` emits every logit row for slots with
 `all_rows_per_slot[s] = true` and the last row for slots with it set to `false`, in slot order.
 The single-slot speculative path and per-slot fallback pass that selection to
-`KvCache::forward_speculative_with_last_only`. This still captures applicable recurrent and
-PLE step states for the full token span. The public `KvCache::forward_speculative` requests
-all rows.
+`KvCache::forward_speculative_with_last_only`. This still captures applicable recurrent,
+PLE, and Inkling 2 shortconv step states for the full token span (Inkling 2 always enables
+`capture_spec_steps` and records all `t + 1` boundary windows `0..=t` in
+`KvCache::commit_inkling2_speculative`, allowing `truncate_inkling2_speculative` to restore
+the exact shortconv window at any accepted boundary `base_len..=self.len`). The public
+`KvCache::forward_speculative` requests all rows.
