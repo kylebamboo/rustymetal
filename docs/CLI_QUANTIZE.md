@@ -2,6 +2,8 @@
 
 Moved out of [CLI_REFERENCE.md](CLI_REFERENCE.md) §4 to keep each doc under the size cap.
 
+Structural attention gate folding is a separate [`prune fold-gates` workflow](CLI_REFERENCE.md#85-rustymetal-prune-fold-gates), with an explicit opt-in when a folded output projection needs dequantization.
+
 ## 1. Importance matrices & GGUF quantisation (`rustymetal imatrix` & `rustymetal quantize`)
 
 ### 1.1 `rustymetal imatrix` — native calibration collector

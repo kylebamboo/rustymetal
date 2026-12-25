@@ -32,8 +32,8 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`,
   `full-train`, `imatrix`), the `steer`, `abliterate`, `wsp`, and `prune` CLIs, autodiff (`grad::value_and_grad`),
   and the entire T2 test suite stay strictly on **`ExecMode::Exact` (T2)** by default; `--cpu`
-  always runs exact. Autodiff and training refuse `ExecMode::Fast`. `prune` `reap-collect` and `width-ridge`
-  set Exact and refuse Fast. `wsp` loads Exact and its probes force Exact matmul and attention even if the model is Fast.
+  always runs exact. Autodiff and training refuse `ExecMode::Fast`. `prune` `reap-collect`, `width-ridge` and `fold-gates`
+  require Exact execution. `wsp` loads Exact and its probes force Exact matmul and attention even if the model is Fast.
 - **What Fast changes:** dense / GGUF / MoE matmuls and flash attention on `simdgroup_matrix`
   (several with `half` operand tiles), plus split-K decode kernels (MLA, QSA, flash decode,
   `decode_pv_splitk_t1.metal`) and dual-path relative-position + zero-sink decode (`rel_sink_attn_t1.metal`:
@@ -361,7 +361,7 @@ GGUF adapter geometry, finite weights and scale refusals, and the conditions for
 The [IA³ contract](FP_CONTRACT_DORA.md#3-ia³-peft_type--ia3-and-explicit-prefix_tuning-refusal)
 covers validation when per-expert tensors replace packed weights.
 [Architecture-specific adapter behavior](fp-contract/lora.md#architecture-specific-adapter-behavior)
-covers the MiniCPM5 query gate, Nanbeige physical block reuse, and gpt-oss expert bias and Fast fusion guards.
+covers GLM-5 inference projections, the MiniCPM5 query gate, Nanbeige physical block reuse, and gpt-oss expert bias and Fast fusion guards.
 The [checkpoint export preflight](FP_CONTRACT_LORA_MERGE.md#checkpoint-export-preflight) covers
 source aliases, truncated shard payloads, and destination validation before an adapter merge.
 The preference contract covers [tokenized input](FP_CONTRACT_DPO.md#3-token-log-probabilities-padding-separation--loss-equations)
@@ -467,6 +467,12 @@ See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-roundi
 for dirty weight provenance and C ABI KV-cache invalidation.
 
 Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `attention_o_inputs_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`), pullback-space MGS, T0 host `f64` acceptance guards (`rustymetal::wsp::guards`), Inkling 2 multi-record T0 scoring with five-bucket filtering, `session.json` v1 persistence, and in-memory overlays with KV-cache fingerprinting, T0 AlphaEdit solves over cached covariance, v3 low-rank report operands, and PLE overlay cache semantics: [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md), including [streamed Exact prelude caching](FP_CONTRACT_WSP.md#13-streamed-exact-prelude-cache) for dense HF and GLM-5.4 pre-loop layers. Structural model pruning (`prune strip-vision` raw-byte multimodal stripping, `prune reap-collect` Exact-tier MoE tapping + T0 host `f64` `rustymetal.reap/1` accumulation, and `prune reap-slice` zero-dequant GGUF/Safetensors expert slicing): [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md).
+
+[Exact attention gate folding](FP_CONTRACT_PRUNE.md#6-attention-gate-folding-and-exact-kl-ratchet)
+uses T0 gate statistics and a shifted-log-softmax KL ratchet against the
+original checkpoint. The [GLM-5 WSP serving overlay](FP_CONTRACT_WSP.md#1131-read-only-glm-5-serving-overlay)
+uses additive trunk and MTP adapters and keys KV state by the mounted bundle
+and resolved gains.
 
 The [HF bundle directory publication contract](FP_CONTRACT_WSP.md#hf-bundle-directory-publication)
 covers stage sync, the directory rename commit point, and parent sync outcomes.

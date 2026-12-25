@@ -12,7 +12,11 @@ the attention output gate's tensor layout, the tokenizer and the tool-call famil
   `o_proj(attn * sigmoid(gate))`. The converter writes `attn_q` and `attn_gate` as separate tensors; the loader
   joins them back per head (`gguf/minicpm5.rs`, whole rows: exact for any block format, both must have the same
   type) and sets the layer's output gate. RoPE is NEOX style on all 128 dimensions (theta 5 000 000), no q/k
-  norm, no bias, scale `1/sqrt(128)`.
+  norm, no bias, scale `1/sqrt(128)`. A true entry in the GGUF
+  `minicpm5_moe.attention.attn_gate_folded` boolean array loads the original
+  query rows alone and disables the gate for that layer. The loader refuses
+  a folded layer that still carries `attn_gate.weight`.
+  [Gate folding contract](FP_CONTRACT_PRUNE.md#6-attention-gate-folding-and-exact-kl-ratchet).
 - MoE (blocks 1..27): `s = sigmoid(router(x))` in f32, the top 16 of `s + exp_probs_b`, weights `s` at the
   selected ids divided by their sum (`expert_weights_norm`) times `expert_weights_scale` (3.66), plus the shared
   expert (SiLU MLP of width 512, ungated). `exp_probs_b` stays f32 under any activation dtype. Block 0 is a dense SiLU MLP (8192). This is the V3 routing of

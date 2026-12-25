@@ -75,7 +75,8 @@ bit, a cached prefill equals token-by-token decode. `contract.rs` pins the fail-
 
 ## 4. Not supported
 
-LoRA adapters, residual steering and tapping, `excise` and the context shift are refused as on the GLM-5
+The shared GLM-5 decoder supplies [inference adapter hooks](fp-contract/lora.md#architecture-specific-adapter-behavior).
+Rank-1 LoRA export, residual steering and tapping, `excise` and context shift are refused on the GLM-5
 hybrid this shares a decoder with (the KDA layers keep no per-step state snapshots to rewind), and no MTP
 head is read. Softmax expert routing and Kimi-Linear files that carry `nextn` layers or a fused `attn_qkv`
 are refused. The MLA layers' `q_lora_rank` path loads but no released file uses it.

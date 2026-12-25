@@ -62,13 +62,19 @@ Shared definitions (f32, each op rounded once):
    HF's rounding points (`Qwen3_5RMSNormGated` under PyTorch type promotion, with the
    checkpoint's dtypes; HF loaded in bf16 rounds that weight and `A_log` to bf16 first).
 
-**Full-attention layer** (Qwen3.5, `attn_output_gate`): `q_proj` gives [B, T, H, 2·hd]; per head the first
+**Gated full-attention layer** (Qwen3.5, `attn_output_gate`): `q_proj` gives [B, T, H, 2·hd]; per head the first
 hd features are the query and the last hd the gate. q and k get the zero-centred RMSNorm over hd, then RoPE
 over the first `rd = hd · partial_rotary_factor` features only (exact, validated as in FP_CONTRACT_ROPE.md; the
 factor defaults to 0.25 for Qwen3.5) (tables of "RoPE" with dims = rd, split-half
 pairs `(i, i + rd/2)`; features ≥ rd pass through). The model's mRoPE sections reduce to this for text
 (all three position streams are equal). Attention is the default exact attention (scale `hd^-0.5`), then
 `o = R(o · R(sigmoid(f32(gate))))` and `o_proj`.
+
+A folded Qwen3.5 HF full-attention block has query-only `q_proj` rows and a
+per-layer `true` entry in the text config’s `attn_gate_folded` boolean array.
+The loader checks the array length and accepts `true` only on originally
+gated full-attention layers.
+[Gate folding contract](FP_CONTRACT_PRUNE.md#6-attention-gate-folding-and-exact-kl-ratchet).
 
 **Prefill is the recurrence.** No chunked (WY/UT-transform) form is used: it sums in a different order and is
 not bit-identical to step 6. Prefill runs the same per-column sequential loop; it is parallel over (b, h, j)

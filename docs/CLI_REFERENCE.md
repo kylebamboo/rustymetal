@@ -170,7 +170,7 @@ construction. Its attention uses the checkpoint's sink and window layout.
 | **`imatrix` + GGUF Export** | Calibrates `Σx²` (incl. 3-D MoE) and writes `llama-quantize`-exact GGUF | `rustymetal imatrix -f calib.txt -o im.gguf <merged> && rustymetal quantize --type q4_k_m --imatrix im.gguf --input <merged> --output out.gguf` |
 | **Procrustes Steering** | Zero-step orthogonal donor->recipient residual alignment (`+0.02`–`0.38 ms` GPU per 5-token prefill, [STEER_RESULTS.md](STEER_RESULTS.md)) | `rustymetal steer --mode cross-model --donor <big> --recip <small> --donor-layer 32 --recip-layer 28 --calib prompts.txt --save-map map.safetensors` |
 
-*(GGUF-only families — `qwen4exp`, `gemma4`, `inkling2` / `inkling2_loop`, `llama4`, `muse-glimmer`, `minicpm5_moe`, `nanbeige`, `gpt-oss` — train QLoRA / DoRA / IA³ adapters, but `lora-merge` / `--save-merged` / safetensors export refuse their GGUF (quantised) models (`LoRA merge_into does not support ...`); the exception is Gemma 4 from the multi-shard BF16 HF safetensors loader (`model_type = "gemma4"` / `"gemma4_text"`), which is a dense float model and **is** merged and exported (BF16 tolerance in [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §3). Norm `modules_to_save` (`--train-norms`) is refused on `qwen4exp`, `gemma4` and `muse-glimmer` (as on every hybrid). Deploy a GGUF-family adapter unmerged: `rustymetal generate --adapter ./ad model.gguf` or `rustymetal serve --lora ./ad model.gguf`. The `deepseek2` family and GLM-5 refuse active adapters. [Adapter geometry and replay](fp-contract/lora.md#architecture-specific-adapter-behavior).)*
+*(GGUF-only families — `qwen4exp`, `gemma4`, `inkling2` / `inkling2_loop`, `llama4`, `muse-glimmer`, `minicpm5_moe`, `nanbeige`, `gpt-oss` — train QLoRA / DoRA / IA³ adapters, but `lora-merge` / `--save-merged` / safetensors export refuse their GGUF (quantised) models (`LoRA merge_into does not support ...`); the exception is Gemma 4 from the multi-shard BF16 HF safetensors loader (`model_type = "gemma4"` / `"gemma4_text"`), which is a dense float model and **is** merged and exported (BF16 tolerance in [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §3). Norm `modules_to_save` (`--train-norms`) is refused on `qwen4exp`, `gemma4` and `muse-glimmer` (as on every hybrid). Deploy a GGUF-family adapter unmerged: `rustymetal generate --adapter ./ad model.gguf` or `rustymetal serve --lora ./ad model.gguf`. The `deepseek2` family refuses active adapters. GLM-5 supports selected inference projections and refuses adapter training and merge. [Adapter geometry and replay](fp-contract/lora.md#architecture-specific-adapter-behavior).)*
 
 *(Refused fail-closed: `"PREFIX_TUNING"` — virtual past-KV prefixes conflict with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots; use LoRA, DoRA, or IA³.)*
 
@@ -393,7 +393,7 @@ uses the same converter. [GLM-5 conversion contract](FP_CONTRACT_GLM5.md#streami
 
 ### 8.2 `rustymetal prune` & `rustymetal prune strip-vision` CLI reference
 
-`rustymetal prune` groups deterministic structural pruning operations (`rustymetal prune` prints subcommand help and exits `0`; an unknown subcommand prints `usage: prune strip-vision|reap-collect|reap-slice|width-ridge` and exits `2`).
+`rustymetal prune` groups deterministic structural pruning operations (`rustymetal prune` prints subcommand help and exits `0`; an unknown subcommand prints `usage: prune strip-vision|reap-collect|reap-slice|width-ridge|fold-gates` and exits `2`).
 
 ```sh
 rustymetal prune strip-vision --input <hf-dir> --output <out-dir>
@@ -503,6 +503,32 @@ gram.solve_rhs_rows_in_place_t0(&mut rhs, d_model, 8)?; // rhs now holds Delta_W
 ```
 
 ---
+
+### 8.5 `rustymetal prune fold-gates`
+
+Fits constant pre-output attention gates on Muse-Glimmer and MiniCPM5 GGUFs and
+Qwen3.5 dense or MoE HF Safetensors. Each proposed fold is checked against
+the original checkpoint using Exact calibration forwards. Gemma 4's
+context-modulated PLE input gate is refused.
+
+```sh
+rustymetal prune fold-gates <model> --calib <file.txt> [--out <path>] \
+  [--max-kl 0.02] [--max-layer-kl 0.005] [--max-layers N] [--dry-run] [--dequant-ok]
+```
+
+| Flag | Default | Behavior |
+|---|---|---|
+| `--calib FILE` | required | UTF-8 text. Each line is tokenized without adding special tokens, filtered and split into sequences of at most 128 tokens. A corpus with no usable tokens is refused. |
+| `--out PATH` | required unless `--dry-run` | GGUF output file or new HF Safetensors directory, matching the input format. |
+| `--max-kl F` | `0.02` | Maximum cumulative mean per-token KL in nats, with the original model as the reference. Must be finite and strictly positive. |
+| `--max-layer-kl F` | `0.005` | Maximum increase in that mean over the last accepted trial. Must be finite and strictly positive. |
+| `--max-layers N` | all candidates | Attempt at most N layers in order of increasing gate variance, with ties resolved by layer index. Zero skips trials. |
+| `--dry-run` | off | Run the same trial selection and report without writing a checkpoint. |
+| `--dequant-ok` | off | Allow a quantized output projection to become a float tensor when folded. |
+
+Each attempted layer reports its variance, KL increase, cumulative KL and
+acceptance or rollback. The CLI uses GPU on macOS and CPU elsewhere.
+[Gate folding and KL contract](FP_CONTRACT_PRUNE.md#6-attention-gate-folding-and-exact-kl-ratchet).
 
 ## 9. Host diagnostics, model management & persistent configuration (`doctor`, `models`, `config`)
 

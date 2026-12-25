@@ -211,3 +211,16 @@ subnormal inputs as signed zero (DAZ) and flushing tiny results to signed zero
 before rounding (FTZ). The loader narrows each finite result to BF16 with
 [round-to-nearest-even](FP_CONTRACT.md#conversions) before creating the dense expert
 stack. [GLM-5.4 prelude executor](../crates/rustymetal/src/wsp/prelude_glm5.rs)
+
+
+### Serving a read-only WSP overlay
+
+GLM-5 trunk single-slot and ragged batched forwards apply adapters at the DSA
+or KDA output projection and the FFN, using the physical block index even
+when the loop revisits a block. GLM-5 MTP blocks use a separate adapter
+lookup at the DSA output and shared-expert down projections. Serve supplies
+the active set to the GLM-5 MTP forward, including the per-slot path within
+a mixed decode tick. [WSP format and rounding](FP_CONTRACT_WSP.md#1131-read-only-glm-5-serving-overlay) ·
+[GLM-5 trunk](../crates/rustymetal/src/glm5/model.rs) ·
+[GLM-5 batched decode](../crates/rustymetal/src/glm5/batch_decode.rs) ·
+[GLM-5 MTP](../crates/rustymetal/src/glm5/mtp.rs).

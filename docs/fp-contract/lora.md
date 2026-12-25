@@ -192,6 +192,16 @@ on both streams by construction. These definitions pin the graph.
 
 ## Architecture-specific adapter behavior
 
+**GLM-5 inference.** Adapter geometry follows the loaded physical block. The
+GLM-5 backend also supplies these hooks for Kimi-Linear.
+The trunk runs adapters at DSA/KDA output and dense or shared-expert FFN
+projections. It refuses DoRA and Q/K/V, attention gate and KDA input
+projection adapters. Adapter training and merge are refused. Serve can
+also use the separate MTP output and shared-expert down slots for
+[`wsp-lowrank-edit-v1` overlays](../FP_CONTRACT_WSP.md#1131-read-only-glm-5-serving-overlay).
+[Geometry and forward hooks](../../crates/rustymetal/src/nn/adapt.rs) ·
+[Adapter validation](../../crates/rustymetal/src/lora/adapter/install.rs).
+
 - **MiniCPM5:** `Module::dims_for_model` uses input width `hidden_size` for `q_proj` and output
   width `H * head_dim`, doubled on each layer with `output_gate`. LoRA and DoRA A/B, DoRA
   magnitudes, and IA³ vectors use the loaded geometry. Adapted routed experts retain `route_v3`
