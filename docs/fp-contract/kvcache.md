@@ -85,18 +85,19 @@ boundary independent of chunking. The cache releases the temporary input view
 when it commits the new planes.
 `T1Tq4FlashPrefill` processes keys in tiles of 64, with one simdgroup per query
 row. T1 uses SIMD dot reductions and SIMD H64 transforms. At D=512, decode and
-prefill stage rotated Q once in 4 KiB of threadgroup memory per two-query tile.
-The wide path uses one register accumulator. It adds each packed block's V mean
-in rotated coordinates and changes to dense coordinates at entry to a dense tile,
-then returns to rotated coordinates when the tile finishes. T1 uses a base-2 exponential and has maximum absolute
+prefill stage rotated Q in 4 KiB of threadgroup memory per two-query tile.
+The dense accumulator uses 4 KiB of lane-private cells, bringing wide prefill
+to 24 KiB including the packed key tile. Dense sink, tail, fresh-row, and
+block-mean contributions stay unrotated at every width and across split merge.
+A non-finite dense V channel enters only its corresponding output channel.
+T1 uses a base-2 exponential and has maximum absolute
 error `1e-4` versus T2 for finite outputs at D=64, 128, 256, and 512. T2 sealing
 and attention are bitwise exact (0 ULP) between CPU and GPU. The numerical check for the unquantized hoisted-dot identity uses
 maximum absolute error `1e-4`.
 
 Fast decode tiles GQA query rows in groups of four through D=256, or groups of two
 at D=512. Long contexts use consecutive splits on 64-token block boundaries.
-Each split retains its maximum, normalizer, and value accumulators (the dense
-partial is zero at D=512), with
+Each split retains its maximum, normalizer, and both value accumulators, with
 the optional Inkling 2 zero sink assigned to the first split. Merge nonempty
 splits in ascending position order, using the T1 base-2 exponential to rescale
 both inputs to the new maximum. Inverse-rotate once after the merge. Muse applies

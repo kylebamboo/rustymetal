@@ -146,6 +146,10 @@ impl<W: Write> StateWriter<W> {
     /// One optional array: its dtype, full shape and stored bits; with `trim = Some((axis, n))`
     /// only rows `0..n` along `axis` are written (the rest reads back as zeros).
     pub(crate) fn array(&mut self, a: Option<&Array>, trim: Option<(usize, usize)>) -> Result<()> {
+        self.array_without_rows(a, trim, &[])
+    }
+
+    fn array_without_rows(&mut self, a: Option<&Array>, trim: Option<(usize, usize)>, excluded: &[(usize, usize)]) -> Result<()> {
         let Some(a) = a else { return self.u8(0) };
         self.u8(1)?;
         self.u8(dtype_code(a.dtype()))?;
@@ -177,7 +181,10 @@ impl<W: Write> StateWriter<W> {
         let c = part.try_contiguous()?;
         crate::eval(&[&c])?;
         let st = c.storage().ok_or_else(|| Error::Internal("KV state: evaluated array without storage".into()))?;
-        let raw = st.buffer().to_vec::<u8>(c.offset() * es, nbytes)?;
+        let mut raw = st.buffer().to_vec::<u8>(c.offset() * es, nbytes)?;
+        if !excluded.is_empty() {
+            super::tq4::persist::scrub_ring_rows(&mut raw, part.shape()[2], part.shape()[3] * es, excluded);
+        }
         self.bytes(&raw)
     }
 
@@ -427,16 +434,18 @@ impl KvCache {
                 match (len, l) {
                     (1.., Some((KvPlane::Single(k), KvPlane::Single(v)))) => {
                         let limit = self.layer_max_rows(i);
+                        let end = self.ring_end();
+                        w.u8(if limit == usize::MAX { 1 } else { SWA_RING_PLANE })?;
                         if limit != usize::MAX {
-                            w.u8(SWA_RING_PLANE)?;
                             w.usize(limit)?;
-                            w.usize(self.ring_end())?;
-                        } else {
-                            w.u8(1)?;
+                            w.usize(end)?;
                         }
-                        let keep = Some((2, len.min(limit)));
-                        w.array(Some(k), keep)?;
-                        w.array(Some(v), keep)?;
+                        let excluded = if self.config.state_version() == 3 && limit != usize::MAX && end > limit {
+                            super::row_runs(self.slot_layout(i), len, end)
+                        } else { Vec::new() };
+                        for a in [k, v] {
+                            w.array_without_rows(Some(a), Some((2, len.min(limit))), &excluded)?;
+                        }
                     }
                     (1.., Some((KvPlane::Sealed(k), KvPlane::Sealed(v)))) => super::tq4::persist::write_sealed(w, k, v, len)?,
                     (1.., Some(_)) => {

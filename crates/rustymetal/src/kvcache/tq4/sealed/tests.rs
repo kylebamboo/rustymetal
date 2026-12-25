@@ -114,6 +114,54 @@ fn sealed_flash_prefill_and_mq_decode_match_t2() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn sealed_wide_t1_preserves_dense_sink_channels() -> Result<()> {
+    let dev = Device::Gpu;
+    let d = 512;
+    for first in [8192.0f32, f32::INFINITY] {
+        let mut values = vec![0.0; 17 * d];
+        values[0] = first;
+        values[1] = 1.0 / 4096.0;
+        let k = Array::from_slice(&vec![0.0f32; 17 * d], &[1, 1, 17, d], dev)?;
+        let v = Array::from_slice(&values, k.shape(), dev)?.try_astype(Dtype::BF16)?;
+        for tq in [1, 17] {
+            let q = k.try_slice(2, 0, tq)?;
+            let mut c = cache(Some(KvQuant::TqK4V2));
+            append(&mut c, &q.try_astype(Dtype::BF16)?, &v.try_slice(2, 0, tq)?)?;
+            let (k, v) = sealed_pair(&c);
+            for fast in [false, true] {
+                let out = attend(&q, k, v, 0, 0, 1.0, fast, None)?.try_slice(2, 0, 1)?.to_bits()?;
+                let expected: Vec<u32> = values[..d].iter().map(|x| x.to_bits()).collect();
+                assert_eq!(out, expected, "Tq={tq} fast={fast} sink V[0]={first}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sealed_t1_has_zero_register_spills() -> Result<()> {
+    let ctx = kernels::Context::new()?;
+    let lib = ctx.compile_domain_for("t1_tq4_sealed_decode_d64_bf16")?;
+    let mut count = 0;
+    for d in [64, 128, 256, 512] {
+        for (stage, dtypes) in [
+            ("decode", &["f16", "bf16", "f32_kvf16", "f32_kvbf16"][..]),
+            ("prefill", &["f16", "bf16", "f32_kvf16", "f32_kvbf16"][..]),
+            ("merge", &["f16", "bf16", "f32"][..]),
+        ] {
+            for dtype in dtypes {
+                let name = format!("t1_tq4_sealed_{stage}_d{d}_{dtype}");
+                let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+                assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 44);
+    Ok(())
+}
+
 fn sealed_cursor(c: &KvCache) -> (usize, usize, usize) {
     let Some((KvPlane::Sealed(k), _)) = &c.layers[0] else {
         panic!("missing sealed plane")
@@ -465,6 +513,54 @@ fn sealed_persistence_omits_unsaved_rejected_and_rolled_back_rows() -> Result<()
         for (a, occupied) in p.arrays().into_iter().zip([16, 64, 64, 1, 0]) {
             assert!(a.try_slice(2, occupied, a.shape()[2])?.to_bits()?.iter().all(|&x| x == 0));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn sealed_v3_wrapped_swa_save_scrubs_rejected_rows() -> Result<()> {
+    use crate::kvcache::{LayerLayout, persist::StateReader};
+    let dev = Device::Cpu;
+    let cfg = KvCacheConfig { quant: Some(KvQuant::TqK4V2), ..Default::default() };
+    let make = || {
+        let mut c = KvCache::new(2, cfg);
+        c.layer_layouts[1] = LayerLayout::SwaRing { window: 16, ring: 128 };
+        c
+    };
+    let push = |c: &mut KvCache, x: &Array| -> Result<()> {
+        let full = c.append_kv_layer(0, x, x)?;
+        let swa = c.append_kv_layer(1, x, x)?;
+        c.commit(vec![Some(full), Some(swa)], vec![None; 2], x.shape()[2]);
+        crate::eval(&c.arrays())
+    };
+    for keep in [124, 144, 252] {
+        let run = |seed| -> Result<_> {
+            let mut c = make();
+            for start in (0..keep).step_by(112) {
+                push(&mut c, &sample(dev, 2, (keep - start).min(112), 64, 71 + start as u64)?)?;
+            }
+            let draft = sample(dev, 2, 8, 64, seed)?;
+            c.with_sealed_verify(8, |c| push(c, &draft))?;
+            c.truncate_speculative(keep)?;
+            assert_eq!(c.ring_end(), keep + 8);
+            let (k, v) = c.stores(1).expect("live SWA planes");
+            let live = (k.to_bits()?, v.to_bits()?);
+            let payload = saved_kv(&c)?;
+            assert_eq!((k.to_bits()?, v.to_bits()?), live);
+            assert_eq!(c.ring_end(), keep + 8);
+            let mut restored = make();
+            let mut reader = StateReader::new(payload.as_slice());
+            restored.read_state(&mut reader, dev)?;
+            reader.finish()?;
+            assert_eq!(restored.ring_end(), keep + 8);
+            let (rk, rv) = restored.stores(1).expect("restored SWA planes");
+            for (before, after) in [(k, rk), (v, rv)] {
+                assert_eq!(c.layer_rows(1, before, keep - 16, keep)?.to_bits()?,
+                    restored.layer_rows(1, after, keep - 16, keep)?.to_bits()?);
+            }
+            Ok(payload)
+        };
+        assert_eq!(run(17)?, run(79)?, "kept {keep} rows");
     }
     Ok(())
 }

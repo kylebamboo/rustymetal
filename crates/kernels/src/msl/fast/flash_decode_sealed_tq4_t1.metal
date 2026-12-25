@@ -84,7 +84,8 @@ static inline void t1_sealed_attention(
     device const half* kmean, device const T* kt, device const T* vs, device const uint* vq,
     device const half* vm, device const half* vmean, device const T* vt, device const float* rel,
     device Q* y, constant RxSealedAttn& p, device float* partial, device const T* fresh_k,
-    device const T* fresh_v, uint3 tg, uint sg, uint lane, threadgroup uint* keys, threadgroup float2* wide_queries
+    device const T* fresh_v, uint3 tg, uint sg, uint lane, threadgroup uint* keys,
+    threadgroup float2* wide_queries, threadgroup float2* wide_dense
 ) {
     constexpr uint G = D / 64u;
     constexpr uint RT = D == 512u ? 2u : 4u;
@@ -96,8 +97,7 @@ static inline void t1_sealed_attention(
     const ulong row = (ulong(kv) * group + slot / p.tq) * p.tq + slot % p.tq;
     const uint channel = (lane & 15u) * 4u + (lane >> 4u) * 2u;
 
-    // At D=512, stage rotated Q once and use one register accumulator.
-    // That accumulator uses dense coordinates only while scanning dense tiles.
+    // At D=512, stage rotated Q and keep the unrotated V sums in lane-private SRAM cells.
     float2 q_rot[D == 512u ? 1 : G], o_dense[D == 512u ? 1 : G], o_rot[G];
     const uint q_base = sg * (D / 2u);
     #pragma unroll
@@ -106,7 +106,8 @@ static inline void t1_sealed_attention(
         const float2 rot = t1_seal_rotate(q_unrot, lane, t1_seal_mask(p.layer, kv, g, false), false);
         if (D == 512u) wide_queries[q_base + lane + g * 32u] = rot;
         else q_rot[g] = rot;
-        if (D != 512u) o_dense[g] = float2(0.0f);
+        if (D == 512u) wide_dense[q_base + lane + g * 32u] = float2(0.0f);
+        else o_dense[g] = float2(0.0f);
         o_rot[g] = float2(0.0f);
     }
     // Packed dots can read either lane half from the staged query.
@@ -141,11 +142,6 @@ static inline void t1_sealed_attention(
                 }
                 bias = simd_sum(acc.x + acc.y);
                 mass = 0.0f;
-            } else if (D == 512u) {
-                #pragma unroll
-                for (uint g = 0; g < G; ++g) {
-                    o_rot[g] = t1_seal_rotate(o_rot[g], lane, t1_seal_mask(p.layer, kv, g, true), true);
-                }
             }
             for (ulong j = block; j < stop && j <= pos; ++j) {
                 const ulong packed_row = use_packed ? ulong(kv) * p.capacity + j - 16ul : 0ul;
@@ -178,6 +174,22 @@ static inline void t1_sealed_attention(
                 norm = norm * a + w;
                 m = next;
                 if (use_packed) mass = mass * a + w;
+                if (D == 512u) {
+                    // Stream the lane-private cells without unrolling them into registers.
+                    const bool last = j + 1ul == stop || j == pos;
+                    #pragma clang loop unroll(disable)
+                    for (uint g = 0u; g < G; ++g) {
+                        const uint c = g * 64u + channel;
+                        const uint cell = q_base + lane + g * 32u;
+                        float2 dense = wide_dense[cell] * a;
+                        if (use_packed) {
+                            if (last) dense += mass * t1_seal_load(vmean, mean + c);
+                        } else {
+                            dense += w * t1_seal_load(raw ? fresh_v : (sink ? vs : vt), dense_row * D + c);
+                        }
+                        wide_dense[cell] = dense;
+                    }
+                }
                 #pragma unroll
                 for (uint g = 0; g < G; ++g) {
                     const uint c = g * 64u + channel;
@@ -186,23 +198,12 @@ static inline void t1_sealed_attention(
                     if (use_packed) {
                         const float scale = float(vm[packed_row * G + g]);
                         o_rot[g] += w * t1_seal_codes(vq + packed_row * vw, c, p.vb, scale);
-                        if (j + 1ul == stop || j == pos) {
-                            const float2 mean_value = mass * t1_seal_load(vmean, mean + c);
-                            if (D == 512u) {
-                                o_rot[g] += t1_seal_rotate(mean_value, lane, t1_seal_mask(p.layer, kv, g, true), false);
-                            } else o_dense[g] += mean_value;
+                        if (D != 512u && (j + 1ul == stop || j == pos)) {
+                            o_dense[g] += mass * t1_seal_load(vmean, mean + c);
                         }
-                    } else {
-                        const float2 value = w * t1_seal_load(raw ? fresh_v : (sink ? vs : vt), dense_row * D + c);
-                        if (D == 512u) o_rot[g] += value;
-                        else o_dense[g] += value;
+                    } else if (D != 512u) {
+                        o_dense[g] += w * t1_seal_load(raw ? fresh_v : (sink ? vs : vt), dense_row * D + c);
                     }
-                }
-            }
-            if (D == 512u && !use_packed) {
-                #pragma unroll
-                for (uint g = 0; g < G; ++g) {
-                    o_rot[g] = t1_seal_rotate(o_rot[g], lane, t1_seal_mask(p.layer, kv, g, true), false);
                 }
             }
         }
@@ -220,7 +221,7 @@ static inline void t1_sealed_attention(
         #pragma unroll
         for (uint g = 0; g < G; ++g) {
             const ulong at = dst + 2ul + g * 64u + channel;
-            const float2 dense = D == 512u ? float2(0.0f) : o_dense[g];
+            const float2 dense = D == 512u ? wide_dense[q_base + lane + g * 32u] : o_dense[g];
             partial[at] = dense.x;
             partial[at + 1ul] = dense.y;
             partial[at + D] = o_rot[g].x;
@@ -230,7 +231,7 @@ static inline void t1_sealed_attention(
         #pragma unroll
         for (uint g = 0; g < G; ++g) {
             const float2 rot = t1_seal_rotate(o_rot[g], lane, t1_seal_mask(p.layer, kv, g, true), true);
-            const float2 dense = D == 512u ? float2(0.0f) : o_dense[g];
+            const float2 dense = D == 512u ? wide_dense[q_base + lane + g * 32u] : o_dense[g];
             const float2 out = bad ? float2(as_type<float>(0x7fc00000u)) : (dense + rot) / norm;
             const ulong dst = row * D + g * 64u + channel;
             t1_seal_store(y, rel, dst, out.x, p.gated != 0u);
@@ -253,7 +254,8 @@ static inline void t1_sealed_attention(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup uint keys[PREFILL ? 8 * D : 1]; \
     threadgroup float2 wide_queries[D == 512 ? D : 1]; \
-    t1_sealed_attention<Q, T, D, PREFILL>(q, ks, kq, km, kmean, kt, vs, vq, vm, vmean, vt, rel, y, p, part, fresh_k, fresh_v, tg, sg, lane, keys, wide_queries); \
+    threadgroup float2 wide_dense[D == 512 ? D : 1]; \
+    t1_sealed_attention<Q, T, D, PREFILL>(q, ks, kq, km, kmean, kt, vs, vq, vm, vmean, vt, rel, y, p, part, fresh_k, fresh_v, tg, sg, lane, keys, wide_queries, wide_dense); \
 }
 
 #define RX_T1_SEALED_WIDTH(NAME, D, PREFILL) \

@@ -305,13 +305,23 @@ pub(crate) fn validate_slots(layers: &[Option<KvLayer>], slots: &[Option<SlotGeo
                     KvPlane::Single(a) => a,
                     _ => return Err(Error::Format("KV state: unexpected v3 plane".into())),
                 };
-                if *expected != Some((a.shape()[1], a.shape()[3], a.dtype())) {
+                if a.shape()[0] != 1 || *expected != Some((a.shape()[1], a.shape()[3], a.dtype())) {
                     return Err(Error::Format(format!("KV state: plane geometry disagrees with model at layer {i}")));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Scrub rejected physical rows in a serialized SWA plane. The saved rows can end
+/// before a rejected span if the append crossed the first wrap.
+pub(crate) fn scrub_ring_rows(bytes: &mut [u8], rows: usize, row_bytes: usize, excluded: &[(usize, usize)]) {
+    for head in bytes.chunks_exact_mut(rows * row_bytes) {
+        for &(start, count) in excluded {
+            head[start.min(rows) * row_bytes..(start + count).min(rows) * row_bytes].fill(0);
+        }
+    }
 }
 
 pub(crate) fn write_sealed<W: Write>(
@@ -419,6 +429,40 @@ mod tests {
                 Err(Error::Format(s)) if s == "KV state: plane geometry disagrees with model at layer 0"));
         }
         decode_state(baseline.as_slice(), &fingerprint, &m, cfg, None)?;
+
+        let model = tiny_gqa_model(2, 64, Device::Cpu);
+        let mut live = model.new_cache_with(cfg)?;
+        live.layer_layouts[1] = crate::kvcache::LayerLayout::SwaRing { window: 16, ring: 128 };
+        let input = Array::from_slice(&vec![0.5f32; 2 * tokens.len() * 64], &[1, 2, tokens.len(), 64], Device::Cpu)?
+            .try_astype(crate::Dtype::BF16)?;
+        let full = live.append_kv_layer(0, &input, &input)?;
+        let local = live.append_kv_layer(1, &input, &input)?;
+        live.commit(vec![Some(full), Some(local)], vec![None; 2], tokens.len());
+        let save = |cache: &crate::kvcache::KvCache| -> Result<Vec<u8>> {
+            let mut w = StateWriter::new(Vec::new());
+            cache.write_state(&mut w)?;
+            Ok(w.finish()?.0)
+        };
+        let baseline = save(&live)?;
+        let slots = super::slot_geometry(&model, cfg);
+        for forge_k in [true, false] {
+            let mut forged = model.new_cache_with(cfg)?;
+            forged.layer_layouts.clone_from(&live.layer_layouts);
+            let mut original = StateReader::new(baseline.as_slice());
+            forged.read_state(&mut original, Device::Cpu)?;
+            original.finish()?;
+            let Some((KvPlane::Single(k), KvPlane::Single(v))) = forged.layers[1].as_mut() else {
+                panic!("missing SWA test plane");
+            };
+            let plane = if forge_k { k } else { v };
+            let [_, h, rows, d] = *plane.shape() else { panic!("unexpected SWA test plane rank") };
+            *plane = plane.try_broadcast_to(&[2, h, rows, d])?;
+            let payload = save(&forged)?;
+            let mut r = StateReader::new(payload.as_slice());
+            assert!(matches!(live.read_state_versioned_with_legacy(3, &mut r, Device::Cpu, None, None, Some(&slots)),
+                Err(Error::Format(s)) if s == "KV state: plane geometry disagrees with model at layer 1"));
+            assert_eq!(save(&live)?, baseline);
+        }
         Ok(())
     }
 
