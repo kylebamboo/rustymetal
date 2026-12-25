@@ -4,15 +4,15 @@
 use crate::json::{self, Json};
 use crate::safetensors::parse_header_from_file;
 use crate::{Dtype, Error, Result};
-use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP, O_NOFOLLOW, clone_file_exclusive};
+use kernels::metal::sys::{O_NOFOLLOW};
 use reference::mxfp8::{Mxfp8FeedbackAudit, patch_bf16_in_place};
 use reference::ops::sqrt_f64;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::ffi::{CString, OsString};
-use std::fs::{File, OpenOptions, Permissions};
-use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -391,6 +391,10 @@ pub(in crate::wsp::edit_bundle) fn read_config_num_layers(src_dir: &Path) -> Opt
     let p = src_dir.join("config.json");
     let raw = std::fs::read_to_string(&p).ok()?;
     let j = json::parse(&raw).ok()?;
+    config_num_layers(&j)
+}
+
+pub(super) fn config_num_layers(j: &Json) -> Option<usize> {
     let n = j
         .get("text_config")
         .and_then(|tc| tc.get("num_hidden_layers"))
@@ -477,24 +481,7 @@ pub(in crate::wsp::edit_bundle) fn discover_shards_and_map(src_dir: &Path) -> Re
             .map_err(|e| Error::Io(format!("{}: {e}", idx_path.display())))?;
         let j = json::parse(&raw)
             .map_err(|e| Error::Format(format!("{}: {e}", idx_path.display())))?;
-        let wm = j
-            .get("weight_map")
-            .and_then(Json::as_object)
-            .ok_or_else(|| Error::Format(format!("{}: missing weight_map object", idx_path.display())))?;
-        let mut map = HashMap::with_capacity(wm.len());
-        let mut shard_set = BTreeSet::new();
-        for (tensor, shard_val) in wm {
-            let shard = shard_val.as_str().ok_or_else(|| {
-                Error::Format(format!("{}: non-string shard for {tensor:?}", idx_path.display()))
-            })?;
-            validate_shard_rel_name(shard)?;
-            shard_set.insert(shard.to_string());
-            map.insert(tensor.clone(), shard.to_string());
-        }
-        if shard_set.is_empty() {
-            return Err(Error::Format(format!("{}: empty weight_map", idx_path.display())));
-        }
-        return Ok((shard_set.into_iter().collect(), map));
+        return index_shards_and_map(&j, &idx_path);
     }
     let single = src_dir.join(SINGLE_SHARD_FILE);
     if single.is_file() {
@@ -511,120 +498,25 @@ pub(in crate::wsp::edit_bundle) fn discover_shards_and_map(src_dir: &Path) -> Re
     )))
 }
 
-fn stream_copy_exclusive(
-    mut reader: &File,
-    canon_src_file: &Path,
-    dst_path: &Path,
-    copy_buf: &mut [u8],
-) -> Result<PathBuf> {
-    let dst_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(dst_path)
-        .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
-    let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, dst_file);
-    loop {
-        let n = reader
-            .read(copy_buf)
-            .map_err(|ioe| Error::Io(format!("{}: {ioe}", canon_src_file.display())))?;
-        if n == 0 {
-            break;
-        }
-        writer
-            .write_all(&copy_buf[..n])
-            .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
+pub(super) fn index_shards_and_map(j: &Json, idx_path: &Path) -> Result<(Vec<String>, HashMap<String, String>)> {
+    let wm = j
+        .get("weight_map")
+        .and_then(Json::as_object)
+        .ok_or_else(|| Error::Format(format!("{}: missing weight_map object", idx_path.display())))?;
+    let mut map = HashMap::with_capacity(wm.len());
+    let mut shard_set = BTreeSet::new();
+    for (tensor, shard_val) in wm {
+        let shard = shard_val.as_str().ok_or_else(|| {
+            Error::Format(format!("{}: non-string shard for {tensor:?}", idx_path.display()))
+        })?;
+        validate_shard_rel_name(shard)?;
+        shard_set.insert(shard.to_string());
+        map.insert(tensor.clone(), shard.to_string());
     }
-    writer
-        .flush()
-        .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
-    writer
-        .get_ref()
-        .sync_all()
-        .map_err(|ioe| Error::Io(format!("{}: {ioe}", dst_path.display())))?;
-    Ok(dst_path.to_path_buf())
-}
-
-pub(super) fn stage_file_cow_or_copy(
-    canon_src_file: &Path,
-    stage_dir: &Path,
-    stage_dir_fd: &File,
-    rel_name: &str,
-    writable: bool,
-    force_copy: bool,
-    copy_buf: &mut [u8],
-) -> Result<PathBuf> {
-    let src_file = crate::filemap::open_file_nonblocking(canon_src_file)
-        .map_err(|e| Error::Io(format!("{}: {e}", canon_src_file.display())))?;
-    let src_md = src_file.metadata()
-        .map_err(|e| Error::Io(format!("{}: {e}", canon_src_file.display())))?;
-    if !src_md.is_file() {
-        return Err(Error::InvalidArgument(format!(
-            "{}: expected regular file",
-            canon_src_file.display()
-        )));
+    if shard_set.is_empty() {
+        return Err(Error::Format(format!("{}: empty weight_map", idx_path.display())));
     }
-    let dst_path = stage_dir.join(rel_name);
-    if force_copy {
-        return stream_copy_exclusive(&src_file, canon_src_file, &dst_path, copy_buf);
-    }
-    let c_fname = CString::new(rel_name.as_bytes())
-        .map_err(|e| Error::InvalidArgument(format!("invalid staged filename {rel_name:?}: {e}")))?;
-    match clone_file_exclusive(&src_file, stage_dir_fd, &c_fname) {
-        Ok(()) => {
-            let md = std::fs::symlink_metadata(&dst_path)
-                .map_err(|e| Error::Io(format!("{}: {e}", dst_path.display())))?;
-            if !md.file_type().is_file() || md.file_type().is_symlink() {
-                return Err(Error::Io(format!(
-                    "{}: cloned path is not a regular file",
-                    dst_path.display()
-                )));
-            }
-            if writable {
-                let mode = md.permissions().mode();
-                if mode & 0o200 == 0 {
-                    std::fs::set_permissions(&dst_path, Permissions::from_mode(mode | 0o200))
-                        .map_err(|e| Error::Io(format!("{}: {e}", dst_path.display())))?;
-                }
-            } else {
-                sync_staged_file(&dst_path, false)?;
-            }
-            Ok(dst_path)
-        }
-        Err(e) => {
-            eprintln!("{}", cow_copy_warning(canon_src_file, &dst_path, &e)?);
-            stream_copy_exclusive(&src_file, canon_src_file, &dst_path, copy_buf)
-        }
-    }
-}
-
-fn cow_copy_warning(src: &Path, staged: &Path, err: &std::io::Error) -> Result<String> {
-    if matches!(err.raw_os_error(), Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)) {
-        Ok(format!("warning: wsp: APFS CoW clone unavailable for {} ({err}); falling back to streaming copy", src.display()))
-    } else {
-        Err(Error::Io(format!("{}: {err}", staged.display())))
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn cow_clone_fallback_errno_allowlist_and_terminal_errors() {
-    let src = Path::new("model/shard.safetensors");
-    let staged = Path::new("stage/shard.safetensors");
-    for errno in [1, 13, 18, 22, ERRNO_ENOTSUP, ERRNO_ENOSYS] {
-        let err = std::io::Error::from_raw_os_error(errno);
-        assert_eq!(
-            cow_copy_warning(src, staged, &err).ok(),
-            Some(format!("warning: wsp: APFS CoW clone unavailable for model/shard.safetensors ({err}); falling back to streaming copy"))
-        );
-    }
-    for errno in [5, 28] { // EIO, ENOSPC.
-        let err = std::io::Error::from_raw_os_error(errno);
-        assert!(matches!(
-            cow_copy_warning(src, staged, &err),
-            Err(Error::Io(message)) if message == format!("stage/shard.safetensors: {err}")
-        ));
-    }
+    Ok((shard_set.into_iter().collect(), map))
 }
 
 pub(super) fn write_staged_tensor_bytes(path: &Path, mut offset: u64, bytes: &[u8]) -> Result<()> {

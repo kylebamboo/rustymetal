@@ -8,7 +8,7 @@ usage:
   rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> (--cov-corpus-sha256 <64-hex> | --retain-corpus <txt> [--cov-ctx 512] [--cov-max-tokens <n>]) [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--allow-routed-experts] [--igd-warn 0.5] [--out <p>] [--cpu]
   rustymetal wsp implant --model <dir|.gguf> --axioms <jsonl> --load-cov <path.cov> [--session-state <p>] [--targets routed-experts|moe|dense|auto] [--max-nll-drift <f>] [--out <dir>] [--cpu]
-  rustymetal wsp tune-loop --model <dir> --x0 <x0> --edits <edit> --out <out_dir>
+  rustymetal wsp tune-loop --model <dir> --x0 <x0> --edits <edit> --out <out_dir> [options]
   rustymetal wsp discover --model <dir> --harmful <h.jsonl> --benign <b.jsonl> --rank <4> --out <edit> [--max-rank 16] [--batch-size 64] [--seq-len 128] [--moe-chunk-tokens 8192] [--cpu] [--skip-preflight] [--trace-peak-mem]
   rustymetal wsp cache-prelude --model <dir> --prompts <cal.jsonl> --out <x0> [--slot 26] [--batch-size 64] [--seq-len 128] [--cpu] [--skip-preflight] [--trace-peak-mem]
   rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json|session_state.json|edit.safetensors> --out <dir|file.gguf> [options]

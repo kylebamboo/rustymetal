@@ -9,6 +9,10 @@ mod export;
 pub(super) mod io;
 #[path = "edit_bundle_patch.rs"]
 mod patch_dir;
+#[path = "edit_bundle_source.rs"]
+mod patch_source;
+#[path = "edit_bundle_staging.rs"]
+mod staging;
 #[path = "edit_bundle_targets.rs"]
 pub(super) mod targets;
 

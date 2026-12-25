@@ -3,6 +3,7 @@
 use super::edit_bundle::EditBundle;
 use super::prelude::PreludeMetadata;
 use super::prelude_glm5::GlmLoopPreludeCfg;
+use super::tune_loop::TuneLoopCandidate;
 use super::stream_ring::{LayerLoadPlan, ShardCatalog};
 
 fn bytes(dims: &[usize]) -> u64 {
@@ -23,6 +24,7 @@ pub(super) fn estimate(
     prelude_file_bytes: u64,
     edit: &EditBundle,
     mtp: bool,
+    grid_len: usize,
     retained_names: [&String; 3],
 ) -> (u64, u64) {
     let (b, s, d) = (prelude.batch_size, prelude.seq_len, prelude.hidden_size);
@@ -58,7 +60,13 @@ pub(super) fn estimate(
         .copied()
         .max()
         .map_or(0, |n| n + 1);
+    // Charge the retained record, the JSON object and its owned keys/numbers, and the
+    // serialized String including capacity growth (six finite f64 strings can each
+    // reach 327 bytes in fixed decimal). Allow one additional object for the winner.
+    let report_bytes = bytes(&[grid_len.saturating_add(1), 12 * 1024])
+        .saturating_add(bytes(&[grid_len, size_of::<TuneLoopCandidate>()]));
     let resident = total(&[
+        report_bytes,
         total(&retained),
         prelude_file_bytes.saturating_mul(4),
         bytes(&[core + 1, m, dk, 4]),

@@ -16,14 +16,23 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 
-fn fixture(tmp: &Path) -> (TuneLoopOpts, LowRankEditV1, PreludeBundle) {
-    fixture_with_layers(tmp, 4)
+pub(super) fn fixture(tmp: &Path) -> (TuneLoopOpts, LowRankEditV1, PreludeBundle) {
+    fixture_with_layers(tmp, 4, false)
 }
 
-fn fixture_with_layers(tmp: &Path, layers: usize) -> (TuneLoopOpts, LowRankEditV1, PreludeBundle) {
+pub(super) fn fixture_with_two_router_experts(tmp: &Path) -> (TuneLoopOpts, LowRankEditV1, PreludeBundle) {
+    fixture_with_layers(tmp, 4, true)
+}
+
+fn fixture_with_layers(tmp: &Path, layers: usize, use_both_experts: bool) -> (TuneLoopOpts, LowRankEditV1, PreludeBundle) {
     let model_dir = tmp.join("model");
     fs::create_dir(&model_dir).unwrap();
     write_glm_loop_fixture(&model_dir, true, None, false, layers);
+    if use_both_experts {
+        let config = model_dir.join("config.json");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(config, text.replace("\"num_experts_per_tok\": 1", "\"num_experts_per_tok\": 2")).unwrap();
+    }
     let prompts = tmp.join("prompts.jsonl");
     fs::write(&prompts, "{\"prompt\":\"abcd\"}\n{\"prompt\":\"f\"}\n").unwrap();
     let x0_path = tmp.join("x0.safetensors");
@@ -460,7 +469,7 @@ fn tune_loop_rejects_bad_prelude_provenance_and_bounded_bundle_before_publicatio
 fn tune_loop_full_core_peak_29_and_ring_failure_publish_nothing() {
     let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TmpPath::dir("wsp-tune-loop", "full-core");
-    let (mut opts, _, _) = fixture_with_layers(&tmp, 30);
+    let (mut opts, _, _) = fixture_with_layers(&tmp, 30, false);
     opts.loop_scales = vec![0.0];
     opts.coda_scales = vec![0.0];
     opts.mtp_scales = vec![0.0];

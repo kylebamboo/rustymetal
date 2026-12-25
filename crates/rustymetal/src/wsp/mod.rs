@@ -43,10 +43,13 @@ pub mod stream_ring;
 pub mod verify_quant;
 mod tune_loop;
 mod tune_loop_budget;
+mod tune_loop_checkpoint;
 mod tune_loop_inputs;
 mod tune_loop_pass;
 mod tune_loop_quant;
 mod tune_loop_trace;
+#[doc(hidden)]
+pub use tune_loop::run_streaming_tune_loop_with_hooks;
 pub use tune_loop::{TuneLoopCandidate, TuneLoopOpts, TuneLoopReport, run_streaming_tune_loop, run_streaming_tune_loop_observed};
 
 pub use atomic_io::{

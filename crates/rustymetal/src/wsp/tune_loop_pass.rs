@@ -72,7 +72,7 @@ impl Arm {
         } else {
             let drift = moe_router_drift_t0(&self.routes, &other.routes)?;
             (
-                drift.js_distance(),
+                drift.mean_d_js_nats,
                 drift.passes(&RouterDriftConfig {
                     min_jaccard: 0.0,
                     max_tv: 1.0,

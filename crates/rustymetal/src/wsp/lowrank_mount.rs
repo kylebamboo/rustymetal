@@ -15,6 +15,7 @@ use crate::lora::{LoraAdapter, LoraLayer, LowRankOverlay, Module, MtpLoraOverlay
 use crate::nn::LlamaModel;
 use crate::sha256::Sha256;
 use crate::{Array, Error, Result};
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -42,7 +43,7 @@ pub fn format_lowrank_cache_tag(file_sha256: &[u8; 32], scale_bits: [u32; 3]) ->
 /// Compute the raw SHA-256 digest of a regular file via bounded streaming reads (zero `mmap`).
 pub fn stream_file_sha256_bytes(path: &Path) -> Result<[u8; 32]> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let mut f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
+    let f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
     let md = f.metadata().map_err(io)?;
     if !md.is_file() {
         return Err(Error::InvalidArgument(format!(
@@ -50,6 +51,11 @@ pub fn stream_file_sha256_bytes(path: &Path) -> Result<[u8; 32]> {
             path.display()
         )));
     }
+    hash_open_file(&f, path)
+}
+
+pub(super) fn hash_open_file(mut f: &File, path: &Path) -> Result<[u8; 32]> {
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {

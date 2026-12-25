@@ -1,16 +1,18 @@
 //! Streaming Exact loop-scale selection and checkpoint publication.
 
 use super::atomic_io::{check_write_destination, read_bounded_file, write_atomic_file};
+use super::discover_format::DiscoverRegion;
 use super::discover_pass::load_loop_gates_unmapped;
 use super::edit_bundle::io::{
     check_distinct_dirs, config_weight_block_size, validate_publish_target,
 };
-use super::identity::{MAX_W0_CONFIG_BYTES, MAX_W0_INDEX_BYTES};
-use super::lowrank_mount::{stream_file_sha256_bytes, transpose_in_by_r};
+use super::identity::MAX_W0_CONFIG_BYTES;
+use super::lowrank_mount::transpose_in_by_r;
 use super::prelude::{
     PreludeModelSpec, load_prelude_from_fd, open_prelude, validate_prelude_header,
 };
 use super::prelude_glm5::{is_glm_loop_config, parse_glm_loop_cfg};
+use super::tune_loop_checkpoint::ScoredCheckpoint;
 use super::tune_loop_inputs::{Target, plan, validate_edits, validate_mtp};
 use super::tune_loop_pass::{Overlay, Pass};
 use super::tune_loop_quant::Format;
@@ -23,7 +25,7 @@ use crate::glm5::loop_core::{Glm5LoopConfig, exec_schedule};
 use crate::json::{self, Json};
 use crate::lora::LoraLayer;
 use crate::nn::{Embedding, Linear, RmsNorm};
-use crate::{Array, Device, Error, Result};
+use crate::{Array, Device, Dtype, Error, Result};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -196,7 +198,16 @@ pub fn run_streaming_tune_loop(opts: &TuneLoopOpts) -> Result<TuneLoopReport> {
 #[doc(hidden)]
 pub fn run_streaming_tune_loop_observed(
     opts: &TuneLoopOpts,
+    observe: impl FnMut(Option<[f32; 3]>, &[f32], &[f32]) -> Result<()>,
+) -> Result<TuneLoopReport> {
+    run_streaming_tune_loop_with_hooks(opts, observe, |_| Ok(()))
+}
+
+#[doc(hidden)]
+pub fn run_streaming_tune_loop_with_hooks(
+    opts: &TuneLoopOpts,
     mut observe: impl FnMut(Option<[f32; 3]>, &[f32], &[f32]) -> Result<()>,
+    on_stage_event: impl FnMut(&str) -> Result<()>,
 ) -> Result<TuneLoopReport> {
     let axes = grid(opts)?;
     if [opts.max_kl, opts.max_router_d_js, opts.min_p05_snr_db]
@@ -248,7 +259,8 @@ pub fn run_streaming_tune_loop_observed(
         tracer.finish();
     }
     let (report, bundle, w0, loop_layers, stamp) = scored?;
-    stamp.verify(&source)?;
+    stamp.verify_descriptors(&source)?;
+    stamp.verify_paths(&source)?;
     let report_bytes = report.serialize(opts, &w0);
     if opts.export_shards {
         let winner = report
@@ -266,22 +278,28 @@ pub fn run_streaming_tune_loop_observed(
             },
             ..Default::default()
         };
-        patch.patch_safetensors_dir_with_sidecars(&source, &bundle, &output, |patch_report| {
-            stamp.verify(&source)?;
-            Ok(vec![
-                (REPORT_NAME.into(), report_bytes),
-                (
-                    "wsp_patch_report.json".into(),
-                    format_patch_report_json(
-                        &opts.model_dir,
-                        &opts.edits_path,
-                        &opts.out_dir,
-                        patch_report,
-                    )
-                    .into_bytes(),
-                ),
-            ])
-        })?;
+        patch.patch_checkpoint(
+            &source,
+            &bundle,
+            &output,
+            Some(&stamp),
+            |patch_report| {
+                Ok(vec![
+                    (REPORT_NAME.into(), report_bytes),
+                    (
+                        "wsp_patch_report.json".into(),
+                        format_patch_report_json(
+                            &opts.model_dir,
+                            &opts.edits_path,
+                            &opts.out_dir,
+                            patch_report,
+                        )
+                        .into_bytes(),
+                    ),
+                ])
+            },
+            on_stage_event,
+        )?;
     } else {
         std::fs::create_dir_all(&output)
             .map_err(|e| Error::Io(format!("{}: {e}", output.display())))?;
@@ -293,44 +311,12 @@ pub fn run_streaming_tune_loop_observed(
     Ok(report)
 }
 
-struct CheckpointStamp {
-    catalog: Arc<ShardCatalog>,
-    config: Vec<u8>,
-    index: Option<Vec<u8>>,
-    tokenizer: String,
-}
-
-fn index_snapshot(source: &Path) -> Result<Option<Vec<u8>>> {
-    let path = source.join("model.safetensors.index.json");
-    match path.symlink_metadata() {
-        Ok(_) => read_bounded_file(&path, MAX_W0_INDEX_BYTES).map(Some),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::Io(format!("{}: {e}", path.display()))),
-    }
-}
-
-impl CheckpointStamp {
-    fn verify(&self, source: &Path) -> Result<()> {
-        self.catalog.verify_paths_unchanged()?;
-        if read_bounded_file(&source.join("config.json"), MAX_W0_CONFIG_BYTES)? != self.config
-            || index_snapshot(source)? != self.index
-            || crate::sha256::format_hex(&stream_file_sha256_bytes(&source.join("tokenizer.json"))?)
-                != self.tokenizer
-        {
-            return Err(Error::InvalidArgument(
-                "wsp tune-loop: checkpoint changed during evaluation or export".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 type Evaluation = (
     TuneLoopReport,
     EditBundle,
     String,
     std::ops::Range<usize>,
-    CheckpointStamp,
+    ScoredCheckpoint,
 );
 type ArmObserver<'a> = dyn FnMut(Option<[f32; 3]>, &[f32], &[f32]) -> Result<()> + 'a;
 
@@ -348,9 +334,9 @@ fn evaluate(
             "wsp tune-loop: expected a glm_loop checkpoint".into(),
         ));
     }
-    let index = index_snapshot(source)?;
-    let catalog = Arc::new(ShardCatalog::open_dir(source)?);
-    let identity = W0Identity::from_catalog(&raw_config, &catalog)?;
+    let stamp = ScoredCheckpoint::open(source, raw_config)?;
+    let catalog = &stamp.catalog;
+    let identity = W0Identity::from_catalog(&stamp.config, catalog)?;
     let text = root
         .get("text_config")
         .filter(|v| !v.is_null())
@@ -393,9 +379,8 @@ fn evaluate(
         )));
     }
     validate_prelude_header(&meta, &header, &spec)?;
-    let tokenizer =
-        crate::sha256::format_hex(&stream_file_sha256_bytes(&source.join("tokenizer.json"))?);
-    if meta.tokenizer_sha256 != tokenizer {
+    let tokenizer = &stamp.tokenizer_digest;
+    if &meta.tokenizer_sha256 != tokenizer {
         return Err(Error::InvalidArgument(
             "wsp tune-loop: tokenizer digest mismatch (--x0)".into(),
         ));
@@ -408,11 +393,23 @@ fn evaluate(
         )));
     }
     if has_mtp {
-        validate_mtp(&catalog, &cfg, &mtp_prefix)?;
+        validate_mtp(catalog, &cfg, &mtp_prefix)?;
     }
     let (targets, bundle) = validate_edits(
-        &catalog, &prefix, &root, &cfg, &spec, has_mtp, opts, &tokenizer,
+        catalog, &prefix, &root, &cfg, &spec, has_mtp, opts, tokenizer,
     )?;
+    if meta.seq_len < 2 && targets.iter().any(|t| t.region == DiscoverRegion::Mtp78) {
+        return Err(Error::InvalidArgument(
+            "wsp tune-loop: MTP edit targets require a prelude seq_len of at least 2".into(),
+        ));
+    }
+    let grid_len = axes[0]
+        .len()
+        .checked_mul(axes[1].len())
+        .and_then(|n| n.checked_mul(axes[2].len()))
+        .ok_or_else(|| {
+            Error::InvalidArgument("wsp tune-loop: scale grid cardinality overflow".into())
+        })?;
     let prelude_file_bytes = file
         .metadata()
         .map_err(|e| Error::Io(format!("{}: {e}", opts.x0_path.display())))?
@@ -427,7 +424,7 @@ fn evaluate(
     let schedule = exec_schedule(spec.num_layers, Some(&lc));
     let steps = &schedule[cfg.loop_start..];
     let physical = (cfg.loop_start..spec.num_layers)
-        .map(|i| plan(&catalog, &cfg, &prefix, i, false))
+        .map(|i| plan(catalog, &cfg, &prefix, i, false))
         .collect::<Result<Vec<_>>>()?;
     let mut plans: Vec<_> = steps
         .iter()
@@ -435,7 +432,7 @@ fn evaluate(
         .collect();
     let use_mtp = has_mtp && meta.seq_len > 1;
     if use_mtp {
-        plans.push(plan(&catalog, &cfg, &prefix, spec.num_layers, true)?);
+        plans.push(plan(catalog, &cfg, &prefix, spec.num_layers, true)?);
     }
     let embed_name = format!("{prefix}embed_tokens.weight");
     let head_name = [
@@ -452,10 +449,10 @@ fn evaluate(
         (norm_name.as_str(), vec![cfg.hidden]),
         (embed_name.as_str(), vec![vocab, cfg.hidden]),
     ] {
-        if !catalog
-            .get(name)
-            .is_some_and(|t| t.info.shape == shape && t.info.rustymetal_dtype().is_some())
-        {
+        if !catalog.get(name).is_some_and(|t| {
+            t.info.shape == shape
+                && matches!(t.info.rustymetal_dtype(), Some(Dtype::BF16 | Dtype::F16 | Dtype::F32))
+        }) {
             return Err(Error::Format(format!(
                 "wsp tune-loop: missing or incompatible tensor {name:?}"
             )));
@@ -469,17 +466,24 @@ fn evaluate(
     let (resident, activation) = super::tune_loop_budget::estimate(
         &meta,
         &cfg,
-        &catalog,
+        catalog,
         &plans,
         vocab,
         prelude_file_bytes,
         &bundle,
         use_mtp,
+        grid_len,
         [&head_name, &embed_name, &norm_name],
     );
     ring_config.extra_resident_bytes = resident;
     ring_config.activation_bytes = activation;
     StreamRing::check_config(&ring_config)?;
+    let mut candidates = Vec::new();
+    candidates.try_reserve_exact(grid_len).map_err(|e| {
+        Error::InvalidArgument(format!(
+            "wsp tune-loop: cannot reserve {grid_len} scale grid candidates: {e}"
+        ))
+    })?;
     let prelude = load_prelude_from_fd(&opts.x0_path, &mut file, header, meta, &spec, opts.device)?;
     let token_ids = prelude.token_ids.to_bits()?;
     if token_ids.iter().any(|&id| id as usize >= vocab)
@@ -489,7 +493,7 @@ fn evaluate(
             "wsp prelude: invalid token_ids or no non-padding tokens".into(),
         ));
     }
-    let gates = load_loop_gates_unmapped(&catalog, cfg.loop_cycles, cfg.hidden, opts.device)?;
+    let gates = load_loop_gates_unmapped(catalog, cfg.loop_cycles, cfg.hidden, opts.device)?;
     let head_w = catalog.read_array_unmapped(&head_name, opts.device)?;
     let mtp_embed = if use_mtp {
         let embed = if head_name == embed_name {
@@ -538,7 +542,7 @@ fn evaluate(
             };
             spine.insert(
                 tensor.name.clone(),
-                Format::validate(&catalog, &tensor.name, [m, n], block)?,
+                Format::validate(catalog, &tensor.name, [m, n], block)?,
             );
         }
     }
@@ -563,17 +567,11 @@ fn evaluate(
         device: opts.device,
         spine: Arc::new(spine),
     };
-    let mut ring = StreamRing::open_checked(Arc::clone(&catalog), ring_config)?;
+    let mut ring = StreamRing::open_checked(Arc::clone(catalog), ring_config)?;
     let report = evaluate_grid(
-        &pass, &catalog, &mut ring, opts, axes, &targets, &bundle, tracer, observe,
+        &pass, catalog, &mut ring, opts, axes, &targets, &bundle, candidates, tracer, observe,
     )?;
     drop(ring);
-    let stamp = CheckpointStamp {
-        catalog,
-        config: raw_config,
-        index,
-        tokenizer,
-    };
     Ok((report, bundle, spec.w0_sha256, core, stamp))
 }
 
@@ -586,6 +584,7 @@ fn evaluate_grid(
     [loops, codas, mtps]: [Vec<f32>; 3],
     targets: &[Target],
     bundle: &EditBundle,
+    candidates: Vec<TuneLoopCandidate>,
     tracer: Option<&crate::preflight::PeakMemTracer>,
     observe: &mut ArmObserver<'_>,
 ) -> Result<TuneLoopReport> {
@@ -608,7 +607,7 @@ fn evaluate_grid(
     observe(None, &baseline.trunk, &baseline.mtp)?;
     let mut report = TuneLoopReport {
         winner: None,
-        candidates: Vec::new(),
+        candidates,
         peak_kv_banks: baseline.peak_kv_banks,
     };
     for loop_scale in loops {

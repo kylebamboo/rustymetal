@@ -133,7 +133,9 @@ pub(super) fn validate_edits(
                 != 1
             || tensor.info.shape != [t.out_features, t.in_features]
             || (t.module == EditModule::SharedExpert
-                && !catalog.contains(&format!("{prefix}layers.{}.mlp.gate.weight", t.layer)))
+                && !(cfg.n_experts > 0
+                    && (t.layer == spec.num_layers || t.layer >= cfg.first_dense)
+                    && catalog.contains(&format!("{prefix}layers.{}.mlp.gate.weight", t.layer))))
         {
             return Err(bad());
         }

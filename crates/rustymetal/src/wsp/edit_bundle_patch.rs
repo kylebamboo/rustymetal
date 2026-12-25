@@ -2,23 +2,24 @@
 //! report formatter for `edit.safetensors` bundles (`< 500 MiB` peak RAM, zero GPU init).
 
 use super::io::{
-    STREAM_CHUNK_BYTES, check_distinct_dirs, create_stage_dir, discover_shards_and_map,
-    patch_native_float_bytes, publish_stage_dir, random_hex_16, read_config_num_layers,
-    read_config_weight_block_size, split_publish_target, stage_all_sidecars,
-    stage_file_cow_or_copy, sync_staged_file, validate_publish_target, write_staged_tensor_bytes,
+    STREAM_CHUNK_BYTES, check_distinct_dirs, create_stage_dir, patch_native_float_bytes,
+    publish_stage_dir, random_hex_16, split_publish_target, stage_all_sidecars, sync_staged_file,
+    validate_publish_target, write_staged_tensor_bytes,
 };
+use super::patch_source::PatchSource;
+use super::staging::sync_publication;
 use super::targets::candidate_weight_names;
 use super::{EditBundle, EditBundleEntry, EditRegionScale};
 use crate::json;
-use crate::safetensors::{TensorInfo, parse_header_from_file, read_tensor_bytes_unmapped};
+use crate::safetensors::{TensorInfo, read_tensor_bytes_unmapped};
 use crate::sha256::Sha256;
-use crate::wsp::atomic_io::sync_parent_dir_with;
+use crate::wsp::tune_loop_checkpoint::ScoredCheckpoint;
 use crate::{Dtype, Error, Result};
 use reference::mxfp8::{
     Mxfp8FeedbackAudit, Mxfp8FeedbackOpts, patch_fp8_bf16scale_in_place,
     patch_fp8_f32scale_in_place, patch_mxfp8_in_place,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -151,6 +152,22 @@ impl PatchEditBundleOpts {
         bundle: &EditBundle,
         out_dir: &Path,
         build_sidecars: F,
+        on_stage_event: H,
+    ) -> Result<EditBundlePatchReport>
+    where
+        F: FnOnce(&EditBundlePatchReport) -> Result<Vec<(String, Vec<u8>)>>,
+        H: FnMut(&str) -> Result<()>,
+    {
+        self.patch_checkpoint(src_dir, bundle, out_dir, None, build_sidecars, on_stage_event)
+    }
+
+    pub(in crate::wsp) fn patch_checkpoint<F, H>(
+        &self,
+        src_dir: &Path,
+        bundle: &EditBundle,
+        out_dir: &Path,
+        scored: Option<&ScoredCheckpoint>,
+        build_sidecars: F,
         mut on_stage_event: H,
     ) -> Result<EditBundlePatchReport>
     where
@@ -163,26 +180,12 @@ impl PatchEditBundleOpts {
         return Err(Error::InvalidArgument("edit bundle contains no entries".into()));
     }
     let (_canon_src, resolved_out) = check_distinct_dirs(src_dir, out_dir)?;
-    let (shards, weight_map) = discover_shards_and_map(src_dir)?;
-    let num_hidden_layers = read_config_num_layers(src_dir);
-    let config_weight_block_size = read_config_weight_block_size(src_dir)?;
-
-    let mut shard_headers: HashMap<String, (usize, HashMap<String, TensorInfo>)> = HashMap::new();
-    let load_shard_hdr =
-        |shard: &str,
-         cache: &mut HashMap<String, (usize, HashMap<String, TensorInfo>)>|
-         -> Result<(usize, HashMap<String, TensorInfo>)> {
-            if let Some(h) = cache.get(shard) {
-                return Ok(h.clone());
-            }
-            let p = std::fs::canonicalize(src_dir.join(shard))
-                .map_err(|e| Error::Io(format!("{}: {e}", src_dir.join(shard).display())))?;
-            let (ds, tensors, _) = parse_header_from_file(&p)?;
-            let map: HashMap<String, TensorInfo> =
-                tensors.into_iter().map(|t| (t.name.clone(), t)).collect();
-            cache.insert(shard.to_string(), (ds, map.clone()));
-            Ok((ds, map))
-        };
+    if scored.is_some() {
+        on_stage_event("before_patch_planning")?;
+    }
+    let mut source = PatchSource::open(src_dir, scored)?;
+    let num_hidden_layers = source.num_layers;
+    let config_weight_block_size = source.weight_block_size;
 
     let mut plans: Vec<PlannedTensorPatch<'_>> = Vec::new();
     let mut touched_shards: BTreeSet<String> = BTreeSet::new();
@@ -195,7 +198,7 @@ impl PatchEditBundleOpts {
         let cands = candidate_weight_names(entry.layer, entry.module);
         let (hf_weight_name, weight_shard) = cands
             .iter()
-            .find_map(|c| weight_map.get(c).map(|s| (c.clone(), s.clone())))
+            .find_map(|c| source.weight_map.get(c).map(|s| (c.clone(), s.clone())))
             .ok_or_else(|| {
                 Error::InvalidArgument(format!(
                     "edit bundle tensor {} not found in checkpoint (tried {:?})",
@@ -205,8 +208,7 @@ impl PatchEditBundleOpts {
             })?;
         crate::wsp::ops::check_safe_target_name(&hf_weight_name, opts.allow_routed_experts)?;
 
-        let (w_ds, w_map) = load_shard_hdr(&weight_shard, &mut shard_headers)?;
-        let w_info = w_map.get(&hf_weight_name).cloned().ok_or_else(|| {
+        let (w_ds, w_info) = source.tensor(&weight_shard, &hf_weight_name)?.ok_or_else(|| {
             Error::Format(format!("shard {weight_shard:?} missing weight tensor {hf_weight_name:?}"))
         })?;
         if w_info.shape != [entry.out_features, entry.in_features] {
@@ -225,14 +227,13 @@ impl PatchEditBundleOpts {
                 let scale_cands = [format!("{prefix}.weight_scale_inv"), format!("{prefix}.scale")];
                 let (scale_name, scale_shard) = scale_cands
                     .iter()
-                    .find_map(|c| weight_map.get(c).map(|s| (c.clone(), s.clone())))
+                    .find_map(|c| source.weight_map.get(c).map(|s| (c.clone(), s.clone())))
                     .ok_or_else(|| {
                         Error::InvalidArgument(format!(
                             "F8_E4M3 weight {hf_weight_name:?} missing companion scale ({scale_cands:?})"
                         ))
                     })?;
-                let (s_ds, s_map) = load_shard_hdr(&scale_shard, &mut shard_headers)?;
-                let s_info = s_map.get(&scale_name).cloned().ok_or_else(|| {
+                let (s_ds, s_info) = source.tensor(&scale_shard, &scale_name)?.ok_or_else(|| {
                     Error::Format(format!("shard {scale_shard:?} missing scale tensor {scale_name:?}"))
                 })?;
                 touched_shards.insert(scale_shard.clone());
@@ -329,44 +330,7 @@ impl PatchEditBundleOpts {
         });
     }
 
-    let mut canon_shards: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for shard in &shards {
-        let cs = std::fs::canonicalize(src_dir.join(shard))
-            .map_err(|e| Error::Io(format!("{}: {e}", src_dir.join(shard).display())))?;
-        if cs == resolved_out || cs.starts_with(&resolved_out) {
-            return Err(Error::InvalidArgument(format!(
-                "refusing in-place checkpoint overwrite: shard {shard:?} resolves inside out_dir"
-            )));
-        }
-        canon_shards.insert(shard.clone(), cs);
-    }
-
-    let shard_name_set: BTreeSet<&str> = shards.iter().map(String::as_str).collect();
-    let mut aux_files: Vec<(String, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(src_dir)
-        .map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?
-    {
-        let entry = entry.map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?;
-        let fname = entry.file_name();
-        let Some(fname_str) = fname.to_str() else { continue };
-        if fname_str.starts_with('.') || shard_name_set.contains(fname_str) {
-            continue;
-        }
-        let p = entry.path();
-        if let Ok(md) = std::fs::metadata(&p)
-            && md.is_file()
-        {
-            let cs = std::fs::canonicalize(&p)
-                .map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
-            if cs == resolved_out || cs.starts_with(&resolved_out) {
-                return Err(Error::InvalidArgument(format!(
-                    "refusing in-place checkpoint overwrite: file {fname_str:?} resolves inside out_dir"
-                )));
-            }
-            aux_files.push((fname_str.to_string(), cs));
-        }
-    }
-    aux_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let (source_shards, aux_files) = source.staging_files(&resolved_out)?;
 
     let (raw_parent, out_leaf) = split_publish_target(out_dir, &resolved_out)?;
     validate_publish_target(&raw_parent.join(&out_leaf), out_dir)?;
@@ -387,16 +351,19 @@ impl PatchEditBundleOpts {
     let mut staged_shards: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut shards_cloned = 0usize;
     let mut untouched_shards: Vec<String> = Vec::new();
-    for (shard, canon_src_shard) in &canon_shards {
+    if let Some(scored) = scored {
+        on_stage_event("before_shard_staging")?;
+        scored.verify_descriptors(src_dir)?;
+    }
+    for (shard, source_path) in &source_shards {
         let is_touched = touched_shards.contains(shard);
         if !is_touched && opts.dirty_shards_only {
             untouched_shards.push(shard.clone());
             continue;
         }
-        let staged = stage_file_cow_or_copy(
-            canon_src_shard,
-            &stage_dir,
-            &stage_dir_fd,
+        let staged = source.stage_shard(
+            source_path,
+            (&stage_dir, &stage_dir_fd),
             shard,
             is_touched,
             opts.copy_shards,
@@ -594,21 +561,11 @@ impl PatchEditBundleOpts {
         sync_staged_file(&staged_shards[shard], true)?;
     }
 
-    let mut staged_aux_names: BTreeSet<String> = BTreeSet::new();
-    if !opts.dirty_shards_only {
-        for (fname, canon_src_aux) in &aux_files {
-            let _ = stage_file_cow_or_copy(
-                canon_src_aux,
-                &stage_dir,
-                &stage_dir_fd,
-                fname,
-                false,
-                opts.copy_shards,
-                &mut copy_buf,
-            )?;
-            staged_aux_names.insert(fname.clone());
-        }
-    }
+    let staged_aux_names = if opts.dirty_shards_only {
+        BTreeSet::new()
+    } else {
+        source.stage_aux(&aux_files, (&stage_dir, &stage_dir_fd), opts.copy_shards, &mut copy_buf)?
+    };
     on_stage_event("after_shards_synced")?;
 
     let wsp_patch_digest = digest_hasher.finalize_hex();
@@ -624,7 +581,7 @@ impl PatchEditBundleOpts {
     };
 
     let sidecars = build_sidecars(&report)?;
-    stage_all_sidecars(&stage_dir, &sidecars, &canon_shards, &staged_aux_names)?;
+    stage_all_sidecars(&stage_dir, &sidecars, &source_shards, &staged_aux_names)?;
 
     let stage_sync_res = Self::sync_stage_dir_fd_with(&stage_dir, &stage_dir_fd, |fd| {
         match on_stage_event("stage_dir_sync") {
@@ -635,11 +592,24 @@ impl PatchEditBundleOpts {
             Err(other) => Err(std::io::Error::other(other.to_string())),
         }
     });
-    drop(stage_dir_fd);
     stage_sync_res?;
     on_stage_event("before_dir_publish")?;
+    if let Some(scored) = scored {
+        scored.verify_paths(src_dir)?;
+        scored.verify_descriptors(src_dir)?;
+    }
+    // Keep the directory descriptor alive through sync and rollback so the inode
+    // cannot be reused while checking the identity of the published directory.
     publish_stage_dir(&mut stage_guard, &stage_dir, stage_id, &publish_target, out_dir)?;
-    let _ = sync_parent_dir_with(&canon_parent, |dir| File::open(dir).and_then(|f| f.sync_all()))?;
+    sync_publication(&canon_parent, &publish_target, stage_id, |dir| {
+        if scored.is_some() {
+            on_stage_event("parent_dir_sync").map_err(|err| match err {
+                Error::Io(msg) => std::io::Error::other(msg),
+                other => std::io::Error::other(other.to_string()),
+            })?;
+        }
+        File::open(dir).and_then(|f| f.sync_all())
+    })?;
 
     Ok(report)
     }

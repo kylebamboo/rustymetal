@@ -2,7 +2,7 @@ use rustymetal::Device;
 use rustymetal::wsp::{TuneLoopOpts, run_streaming_tune_loop};
 
 const HELP: &str = "\
-rustymetal wsp tune-loop --model <dir> --x0 <x0> --edits <edit> --out <out_dir>
+rustymetal wsp tune-loop --model <dir> --x0 <x0> --edits <edit> --out <out_dir> [options]
 
   --model <dir>                GLM-5 loop safetensors checkpoint
   --x0 <x0>                    Cached Exact prelude
@@ -12,7 +12,7 @@ rustymetal wsp tune-loop --model <dir> --x0 <x0> --edits <edit> --out <out_dir>
   --coda-scales <csv>           Default 0.5,1.0
   --mtp-scales <csv>            Default 0.0,0.5,1.0
   --max-kl <f>                  Maximum KL (nats), default 0.08
-  --max-router-d-js <f>         Maximum router distance (nats), default 0.015
+  --max-router-d-js <f>         Maximum router JS divergence (nats), default 0.015
   --min-p05-snr-db <f>          Minimum Edit-Delta p05 SNR (dB), default 10.0
   --export-shards               Publish winner checkpoint and reports together
   --copy-shards                 Stream copy instead of cloning (--export-shards required)

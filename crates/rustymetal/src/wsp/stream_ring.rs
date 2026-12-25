@@ -83,13 +83,17 @@ fn is_bad_shard_name(name: &str) -> bool {
 }
 
 pub(crate) fn discover_shard_filenames(dir: &Path) -> Result<Vec<String>> {
+    let index_path = dir.join("model.safetensors.index.json");
+    let index = index_path.exists().then(|| read_bounded_file(&index_path, MAX_W0_INDEX_BYTES)).transpose()?;
+    discover_shard_filenames_from_snapshot(dir, index.as_deref())
+}
+
+pub(super) fn discover_shard_filenames_from_snapshot(dir: &Path, index: Option<&[u8]>) -> Result<Vec<String>> {
     if !dir.is_dir() {
         return Err(Error::InvalidArgument(format!("{} is not a model directory", dir.display())));
     }
-    let index_path = dir.join("model.safetensors.index.json");
-    if index_path.exists() {
-        let raw = read_bounded_file(&index_path, MAX_W0_INDEX_BYTES)?;
-        let j = json::parse_bytes(&raw)?;
+    if let Some(raw) = index {
+        let j = json::parse_bytes(raw)?;
         let map_obj = j.get("weight_map").and_then(Json::as_object)
             .ok_or_else(|| Error::Format("index without weight_map".into()))?;
         let mut shards: Vec<String> = Vec::with_capacity(map_obj.len());
@@ -123,6 +127,15 @@ pub(crate) fn discover_shard_filenames(dir: &Path) -> Result<Vec<String>> {
         return Err(Error::InvalidArgument(format!("no .safetensors files in {}", dir.display())));
     }
     Ok(shards)
+}
+
+pub(super) fn same_file_stamp(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    let stamp = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    stamp(a) == stamp(b)
+}
+
+fn shard_changed(path: &Path) -> Error {
+    Error::InvalidArgument(format!("wsp tune-loop: checkpoint shard changed: {}", path.display()))
 }
 
 struct OpenedShard { path: PathBuf, file: File, f_nocache: bool, file_len: u64, initial: std::fs::Metadata, metadata: Vec<(String, String)> }
@@ -207,15 +220,29 @@ impl ShardCatalog {
     }
 
     pub(super) fn verify_paths_unchanged(&self) -> Result<()> {
-        let stamp = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
         for shard in &self.shards {
             let current = std::fs::metadata(&shard.path)
                 .map_err(|e| Error::Io(format!("{}: {e}", shard.path.display())))?;
-            if stamp(&current) != stamp(&shard.initial) {
-                return Err(Error::InvalidArgument(format!("wsp tune-loop: checkpoint shard changed: {}", shard.path.display())));
+            if !same_file_stamp(&current, &shard.initial) {
+                return Err(shard_changed(&shard.path));
             }
         }
         Ok(())
+    }
+
+    pub(super) fn verify_open_shards_unchanged(&self) -> Result<()> {
+        for shard in &self.shards {
+            let current = shard.file.metadata()
+                .map_err(|e| Error::Io(format!("{}: {e}", shard.path.display())))?;
+            if !same_file_stamp(&current, &shard.initial) {
+                return Err(shard_changed(&shard.path));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn shard_file(&self, shard_idx: usize) -> &File {
+        &self.shards[shard_idx].file
     }
 
     pub(super) fn shard_metadata(&self, i: usize) -> &[(String, String)] {

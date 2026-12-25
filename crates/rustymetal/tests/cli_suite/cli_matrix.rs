@@ -452,9 +452,12 @@ fn cli_matrix_wsp_tune_loop_help_and_pre_load_validation() {
         assert_eq!(code, Some(0), "{err}");
         assert!(help.contains("wsp"), "{help}");
         if args.len() > 1 {
-            assert!(help.contains("tune-loop"), "{help}");
+            assert!(help.contains(
+                "rustymetal wsp tune-loop --model <dir> --x0 <x0> --edits <edit> --out <out_dir> [options]"
+            ), "{help}");
         }
         if args.len() == 3 {
+            assert!(help.contains("Maximum router JS divergence (nats), default 0.015"), "{help}");
             for needle in ["--loop-scales", "--coda-scales", "--mtp-scales", "--max-kl", "--max-router-d-js",
                            "--min-p05-snr-db", "--cpu", "--skip-preflight", "--trace-peak-mem", "--export-shards", "--copy-shards", "(nats)"] {
                 assert!(help.contains(needle), "{needle}: {help}");
