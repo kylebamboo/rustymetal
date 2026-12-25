@@ -146,6 +146,75 @@ fn checkpoint_refuses_symlink_and_failed_staging_preserves_every_published_file(
 }
 
 #[test]
+fn checkpoint_refuses_to_replace_resumable_state_with_an_invalid_beta() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tmp_dir("checkpoint-invalid-beta");
+    let dir = root.join("checkpoint");
+    let absent = root.join("absent");
+    let (mut model, mut trainer, meta, expect) = save_fixture(&dir);
+    let files = [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, CONFIG_FILE, WEIGHTS_FILE];
+    let snapshot = || files.map(|file| fs::read(dir.join(file)).unwrap());
+    let before = snapshot();
+    let assert_resumable = || {
+        let mut fresh = build_dense(DenseKind::TiedF32, Device::Cpu);
+        let resumed = LoraTrainer::from_checkpoint(&dir, &mut fresh, &expect).unwrap();
+        assert_eq!(resumed.trainer.opt().steps(), 0);
+        assert_eq!(resumed.schedule, meta.schedule);
+    };
+    let assert_refused = |model: &LlamaModel, trainer: &LoraTrainer, meta: &TrainerCheckpointMeta, reason: &str| {
+        for path in [&dir, &absent] {
+            let result = trainer.save_checkpoint(path, model, meta);
+            assert!(matches!(&result, Err(Error::InvalidArgument(message)) if message == reason), "{result:?}");
+        }
+        assert!(!absent.exists());
+        assert_eq!(snapshot(), before);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), files.len());
+    };
+    assert_resumable();
+
+    let valid = trainer.opt.clone();
+    let mut invalid = [valid.clone(), valid.clone(), valid.clone(), valid.clone(), valid.clone()];
+    invalid[0].b1 = 1.0;
+    invalid[1].b2 = 1.0;
+    invalid[2].eps = 0.0;
+    invalid[3].weight_decay = -1.0;
+    invalid[4].lr = f32::NAN;
+    for (opt, reason) in invalid.into_iter().zip([
+        "lora checkpoint: b1 1 must be finite and in [0, 1)",
+        "lora checkpoint: b2 1 must be finite and in [0, 1)",
+        "lora checkpoint: eps 0 must be finite and > 0",
+        "lora checkpoint: weight_decay -1 must be finite and >= 0",
+        "lora checkpoint: lr NaN must be finite and >= 0",
+    ]) {
+        trainer.opt = opt;
+        assert_refused(&model, &trainer, &meta, reason);
+    }
+    trainer.opt = valid.clone();
+    let mut bad_meta = meta.clone();
+    bad_meta.schedule.max_lr = -1.0;
+    assert_refused(&model, &trainer, &bad_meta, "max_lr -1 must be finite and >= 0");
+    bad_meta.schedule.max_lr = 1.0;
+    bad_meta.schedule.min_lr = 2.0;
+    assert_refused(&model, &trainer, &bad_meta, "min_lr 2 must be finite and in [0, max_lr (1)]");
+
+    let params = model.adapter.as_ref().unwrap().params();
+    let mut bad_params = params.clone();
+    bad_params[0] = Array::scalar(0.0, Device::Cpu).unwrap();
+    trainer.opt = AdamW::new(&bad_params, valid.lr, valid.weight_decay).unwrap();
+    assert_refused(&model, &trainer, &meta, "lora checkpoint: optimizer moment shape does not match parameter 0");
+    bad_params[0] = params[0].on(Device::Gpu);
+    trainer.opt = AdamW::new(&bad_params, valid.lr, valid.weight_decay).unwrap();
+    assert_refused(&model, &trainer, &meta, "lora checkpoint: optimizer moment device does not match parameter 0");
+    trainer.opt = AdamW::new(&params[1..], valid.lr, valid.weight_decay).unwrap();
+    assert_refused(&model, &trainer, &meta, "lora checkpoint: adapter params and optimizer moments mismatch");
+
+    trainer.opt = valid;
+    model.adapter.as_mut().unwrap().config.alpha = f64::NAN;
+    assert_refused(&model, &trainer, &meta, "lora_alpha NaN is not finite");
+    assert_resumable();
+}
+
+#[test]
 fn resume_validates_optimizer_tensor_shape_dtype_and_values_before_install() {
     let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tmp_dir("resume-moments");
@@ -290,6 +359,76 @@ fn optimizer_rejects_bad_grad_shapes_and_overflowing_effective_rates_without_adv
         params[0].to_bits().unwrap()
     );
     assert_eq!(opt.steps(), 1);
+}
+
+#[test]
+fn adamw_refuses_parameter_shape_changes_without_advancing_state() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = Array::from_slice(&[1.0, 2.0], &[2], Device::Cpu).unwrap();
+    let g = Array::from_slice(&[3.0, 4.0], &[2], Device::Cpu).unwrap();
+    for count in [1, 2] {
+        let mut params = vec![p.clone(); count];
+        let mut grads = vec![g.clone(); count];
+        let mut opt = AdamW::new(&params, 0.01, 0.0).unwrap();
+        let steps = if count == 2 {
+            rustymetal::eval(&opt.step(&params, &grads).unwrap().iter().collect::<Vec<_>>()).unwrap();
+            1
+        } else {
+            0
+        };
+        let before: Vec<_> = opt.state().iter().map(|a| a.to_bits().unwrap()).collect();
+        let k = count - 1;
+        params[k] = p.try_reshape(&[2, 1]).unwrap();
+        grads[k] = g.try_reshape(&[2, 1]).unwrap();
+        let reason = format!("AdamW: parameter {k} shape [2, 1] does not match moment shape [2]");
+        assert!(matches!(opt.step(&params, &grads), Err(Error::InvalidArgument(message)) if message == reason));
+        assert_eq!(opt.steps(), steps);
+        assert!(opt.state().iter().all(|a| a.shape() == [2]));
+        assert_eq!(opt.state().iter().map(|a| a.to_bits().unwrap()).collect::<Vec<_>>(), before);
+    }
+}
+
+#[test]
+fn adamw_keeps_moments_on_device_mismatch_or_late_graph_error() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = Array::from_slice(&[1.0, 2.0], &[2], Device::Cpu).unwrap();
+    let g = Array::from_slice(&[3.0, 4.0], &[2], Device::Cpu).unwrap();
+    let params = [p.clone(), p.clone()];
+    let mut opt = AdamW::new(&params, 0.01, 0.0).unwrap();
+    assert!(matches!(
+        opt.step(&params, &[g.clone(), g.on(Device::Gpu)]),
+        Err(Error::InvalidArgument(message)) if message == "AdamW: parameter 1 device Cpu does not match gradient/moment device"
+    ));
+    assert!(matches!(
+        opt.step(&[p.clone(), p.on(Device::Gpu)], &[g.clone(), g.on(Device::Gpu)]),
+        Err(Error::InvalidArgument(message)) if message == "AdamW: parameter 1 device Gpu does not match gradient/moment device"
+    ));
+
+    let indices = Array::from_indices(&[3, 4], &[2], Device::Cpu).unwrap();
+    assert!(matches!(
+        opt.step(&params, &[g, indices]),
+        Err(Error::Unsupported(message)) if message == "astype on a U32 array"
+    ));
+    assert_eq!(opt.steps(), 0);
+    for a in opt.state() {
+        assert_eq!(a.to_bits().unwrap(), [0, 0]);
+    }
+}
+
+#[test]
+fn adamw_refuses_step_counter_overflow_without_advancing_state() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = Array::from_slice(&[1.0, 2.0], &[2], Device::Cpu).unwrap();
+    let m = Array::from_slice(&[-0.0, 2.0], &[2], Device::Cpu).unwrap();
+    let v = Array::from_slice(&[3.0, 4.0], &[2], Device::Cpu).unwrap();
+    let mut opt = AdamW::from_state(u32::MAX, vec![m.clone()], vec![v.clone()], 0.01, 0.9, 0.999, 1e-8, 0.0, None, None).unwrap();
+    assert!(matches!(
+        opt.step(std::slice::from_ref(&p), std::slice::from_ref(&p)),
+        Err(Error::InvalidArgument(message)) if message == "AdamW: step counter overflowed u32"
+    ));
+    assert_eq!(opt.steps(), u32::MAX);
+    assert_eq!(opt.moments().0[0].to_bits().unwrap(), m.to_bits().unwrap());
+    assert_eq!(opt.moments().1[0].to_bits().unwrap(), v.to_bits().unwrap());
 }
 
 #[test]

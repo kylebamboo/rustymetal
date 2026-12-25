@@ -181,21 +181,7 @@ impl AdamW {
                 return Err(bad(format!("moment {k} device mismatch: m {:?} vs v {:?}", mk.device(), vk.device())));
             }
         }
-        if !(lr.is_finite() && lr >= 0.0) {
-            return Err(bad(format!("lr {lr} must be finite and >= 0")));
-        }
-        if !(b1.is_finite() && (0.0..1.0).contains(&b1)) {
-            return Err(bad(format!("b1 {b1} must be finite and in [0, 1)")));
-        }
-        if !(b2.is_finite() && (0.0..1.0).contains(&b2)) {
-            return Err(bad(format!("b2 {b2} must be finite and in [0, 1)")));
-        }
-        if !(eps.is_finite() && eps > 0.0) {
-            return Err(bad(format!("eps {eps} must be finite and > 0")));
-        }
-        if !(weight_decay.is_finite() && weight_decay >= 0.0) {
-            return Err(bad(format!("weight_decay {weight_decay} must be finite and >= 0")));
-        }
+        Self::validate_hyperparameters(lr, b1, b2, eps, weight_decay, "AdamW::from_state")?;
         if let Some(ref ms) = lr_mults {
             if ms.len() != m.len() {
                 return Err(bad(format!("lr_mults length {} does not match parameter count {}", ms.len(), m.len())));
@@ -215,14 +201,49 @@ impl AdamW {
         Ok(AdamW { lr, b1, b2, eps, weight_decay, lr_mults, wd_mults, t, m, v })
     }
 
+    pub(crate) fn validate_hyperparameters(lr: f32, b1: f32, b2: f32, eps: f32, weight_decay: f32, context: &str) -> Result<()> {
+        let bad = |reason: String| Error::InvalidArgument(format!("{context}: {reason}"));
+        if !(lr.is_finite() && lr >= 0.0) {
+            return Err(bad(format!("lr {lr} must be finite and >= 0")));
+        }
+        if !(b1.is_finite() && (0.0..1.0).contains(&b1)) {
+            return Err(bad(format!("b1 {b1} must be finite and in [0, 1)")));
+        }
+        if !(b2.is_finite() && (0.0..1.0).contains(&b2)) {
+            return Err(bad(format!("b2 {b2} must be finite and in [0, 1)")));
+        }
+        if !(eps.is_finite() && eps > 0.0) {
+            return Err(bad(format!("eps {eps} must be finite and > 0")));
+        }
+        if !(weight_decay.is_finite() && weight_decay >= 0.0) {
+            return Err(bad(format!("weight_decay {weight_decay} must be finite and >= 0")));
+        }
+        Ok(())
+    }
+
     /// One update: returns the new parameters (lazy) and advances the state. Evaluate the
     /// returned parameters each step to keep graphs short (the state is evaluated with them:
     /// arrays held outside the graph are always materialised).
     pub fn step(&mut self, params: &[Array], grads: &[Array]) -> Result<Vec<Array>> {
         check(params, grads)?;
-        if params.len() != self.m.len() {
+        if params.len() != self.m.len() || params.len() != self.v.len() {
             return Err(Error::InvalidArgument("AdamW: parameter count changed".into()));
         }
+        for (k, (p, g)) in params.iter().zip(grads).enumerate() {
+            if p.shape() != self.m[k].shape() || p.shape() != self.v[k].shape() {
+                return Err(Error::InvalidArgument(format!(
+                    "AdamW: parameter {k} shape {:?} does not match moment shape {:?}",
+                    p.shape(), self.m[k].shape()
+                )));
+            }
+            if p.device() != self.m[k].device() || p.device() != self.v[k].device() || g.device() != p.device() {
+                return Err(Error::InvalidArgument(format!(
+                    "AdamW: parameter {k} device {:?} does not match gradient/moment device",
+                    p.device()
+                )));
+            }
+        }
+        let next_t = self.t.checked_add(1).ok_or_else(|| Error::InvalidArgument("AdamW: step counter overflowed u32".into()))?;
         if !self.lr.is_finite() {
             return Err(Error::InvalidArgument(format!("AdamW: base lr {} is not finite", self.lr)));
         }
@@ -272,10 +293,11 @@ impl AdamW {
                 out_wds
             }
         };
-        self.t += 1;
-        let pow = |b: f32| (0..self.t).fold(1.0f64, |acc, _| acc * f64::from(b));
+        let pow = |b: f32| (0..next_t).fold(1.0f64, |acc, _| acc * f64::from(b));
         let (c1, c2) = ((1.0 - pow(self.b1)) as f32, (1.0 - pow(self.b2)) as f32);
-        let mut out = vec![];
+        let mut new_m = Vec::with_capacity(params.len());
+        let mut new_v = Vec::with_capacity(params.len());
+        let mut out = Vec::with_capacity(params.len());
         for (k, (p, g)) in params.iter().zip(grads).enumerate() {
             let s = |v: f32| scalar(v, p);
             let (p32, g32) = (p.try_astype(Dtype::F32)?, g.try_astype(Dtype::F32)?);
@@ -286,10 +308,13 @@ impl AdamW {
             let denom = bin(&bin(&v, &s(c2)?, BinaryOp::Div)?.try_sqrt()?, &s(self.eps)?, BinaryOp::Add)?;
             let upd = bin(&bin(&mhat, &denom, BinaryOp::Div)?, &bin(&p32, &s(wd_ks[k])?, BinaryOp::Mul)?, BinaryOp::Add)?;
             let np = bin(&p32, &bin(&upd, &s(lr_ks[k])?, BinaryOp::Mul)?, BinaryOp::Sub)?.try_astype(p.dtype())?;
-            self.m[k] = m;
-            self.v[k] = v;
+            new_m.push(m);
+            new_v.push(v);
             out.push(np);
         }
+        self.t = next_t;
+        self.m = new_m;
+        self.v = new_v;
         Ok(out)
     }
 

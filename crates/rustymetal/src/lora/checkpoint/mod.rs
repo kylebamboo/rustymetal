@@ -236,7 +236,8 @@ where
     if meta.batch == 0 || meta.accum == 0 || meta.dataset_len == 0 {
         return Err(Error::InvalidArgument("lora checkpoint: batch, accum, and dataset_len must be >= 1".into()));
     }
-    let completed_steps = trainer.opt().steps();
+    let opt = trainer.opt();
+    let completed_steps = opt.steps();
     let dropout_step = trainer.dropout_step();
     if completed_steps != dropout_step {
         return Err(Error::InvalidArgument(format!(
@@ -254,14 +255,26 @@ where
         )));
     }
 
-    ensure_safe_output_dir(dir)?;
-    let (peft_tensors, cfg_text) = ad.peft_tensors_and_config(meta.peft_experts)?;
+    let LrSchedule { kind, max_lr, min_lr, warmup_steps, total_steps } = meta.schedule;
+    LrSchedule::new(kind, max_lr, min_lr, warmup_steps, total_steps)?;
+    AdamW::validate_hyperparameters(opt.lr, opt.b1, opt.b2, opt.eps, opt.weight_decay, "lora checkpoint")?;
     let params = ad.params();
     let param_names = ad.param_names();
     let saved_dtypes = ad.param_saved_storage_dtypes();
-    let (m_arrs, v_arrs) = trainer.opt().moments();
+    let (m_arrs, v_arrs) = opt.moments();
     if params.len() != param_names.len() || params.len() != m_arrs.len() || params.len() != v_arrs.len() {
         return Err(Error::InvalidArgument("lora checkpoint: adapter params and optimizer moments mismatch".into()));
+    }
+    for (k, (p, (m, v))) in params.iter().zip(m_arrs.iter().zip(v_arrs)).enumerate() {
+        if m.dtype() != Dtype::F32 || v.dtype() != Dtype::F32 {
+            return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moments at {k} must have dtype F32")));
+        }
+        if m.shape() != p.shape() || v.shape() != p.shape() {
+            return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moment shape does not match parameter {k}")));
+        }
+        if m.device() != p.device() || v.device() != p.device() {
+            return Err(Error::InvalidArgument(format!("lora checkpoint: optimizer moment device does not match parameter {k}")));
+        }
     }
 
     let manifest: Vec<ParamManifestEntry> = param_names
@@ -278,7 +291,6 @@ where
 
     let lr_mults_vec = ad.param_lr_mults_for_model(model, trainer.loraplus_lr_ratio())?;
     let wd_mults_vec = ad.param_wd_mults();
-    let opt = trainer.opt();
     let adamw_state = AdamWState {
         b1_bits: opt.b1.to_bits(),
         b2_bits: opt.b2.to_bits(),
@@ -292,6 +304,8 @@ where
     let peft_type = if ad.is_ia3() { "IA3".to_string() } else { "LORA".to_string() };
     let dropout_bits = ad.config.dropout.to_bits();
     let arch_fp = model_arch_fingerprint(model);
+    let (peft_tensors, cfg_text) = ad.peft_tensors_and_config(meta.peft_experts)?;
+    ensure_safe_output_dir(dir)?;
 
     // Stage 1: adapter_model.safetensors
     let mut staged_model = StagedGuard::create(dir, WEIGHTS_FILE)?;

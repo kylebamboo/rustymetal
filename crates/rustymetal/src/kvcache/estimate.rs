@@ -181,7 +181,8 @@ fn total_bytes_per_token(m: &KvDims, cfg: &KvCacheConfig) -> usize {
         let q = cfg.layer_quant(l, m.layers);
         let (k0, k1) = side_plane_row_bytes(q, false, m.head_dim, cfg, m.dt);
         let (v0, v1) = side_plane_row_bytes(q, true, m.head_dim, cfg, m.dt);
-        acc.saturating_add(m.kv_heads.saturating_mul(k0 + k1 + v0 + v1))
+        let row_bytes = k0.saturating_add(k1).saturating_add(v0).saturating_add(v1);
+        acc.saturating_add(m.kv_heads.saturating_mul(row_bytes))
     })
 }
 
@@ -207,7 +208,7 @@ pub fn estimate_reserved(m: &KvDims, prompt: usize, context: usize, reserve: usi
                 let q = cfg.layer_quant(l, m.layers);
                 for is_v in [false, true] {
                     let (a, b) = side_plane_row_bytes(q, is_v, m.head_dim, cfg, m.dt);
-                    let rb = a + b;
+                    let rb = a.saturating_add(b);
                     sides.push((
                         m.kv_heads.saturating_mul(rows).saturating_mul(rb),
                         m.kv_heads.saturating_mul(prev).saturating_mul(rb),
@@ -390,8 +391,8 @@ pub fn check_memory(weight_bytes: usize, kv: &KvEstimate) -> Result<u64> {
     if let Some(p) = info.physical_memory {
         limit = limit.min((p as f64 * WORKING_SET_FRACTION) as u64);
     }
-    let want = weight_bytes as u64 + kv.peak_bytes as u64;
-    if want > limit {
+    let want = u128::from(weight_bytes as u64) + u128::from(kv.peak_bytes as u64);
+    if want > u128::from(limit) {
         let gb = |b: u64| b as f64 / 1e9;
         return Err(Error::Unsupported(format!(
             "weights {:.1} GB + KV cache {:.1} GB at peak ({:.1} GB stored, {:.1} GB while growing, {:.1} GB rollback copies, {:.1} GB prefill temporaries, {:.1} GB attention buffers; {} rows/layer, {} bytes/token) exceed {:.0}% of the recommended working set ({:.1} GB): use a window, KV quantisation or a shorter context",

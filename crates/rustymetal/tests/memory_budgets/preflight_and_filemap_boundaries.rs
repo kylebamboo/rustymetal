@@ -2,7 +2,7 @@ use crate::tmp_path::TmpPath;
 use kernels::metal::PAGE_SIZE;
 #[cfg(target_os = "macos")]
 use kernels::metal::{HostMem, ReadOnlyMap};
-use rustymetal::kvcache::{KvCacheConfig, KvDims, KvUse, estimate, estimate_reserved};
+use rustymetal::kvcache::{KvCacheConfig, KvDims, KvEstimate, KvUse, check_memory, estimate, estimate_reserved};
 use rustymetal::preflight::{Facts, GpuProcess, Level, Need, assess, assess_with_host_only, run_with_facts};
 use rustymetal::safetensors::{SafeTensors, TensorInfo, encode_raw_safetensors, read_tensor_bytes_unmapped};
 use rustymetal::{AttnImpl, Device, Dtype, Error, alloc};
@@ -267,6 +267,32 @@ fn kv_context_and_head_multiplication_saturates_and_respects_store_dtype() {
     }
     let no_layers = estimate(&KvDims { layers: 0, ..dims }, 0, 0, &KvCacheConfig::default(), usage);
     assert_eq!((no_layers.bytes, no_layers.bytes_per_token), (0, 0));
+}
+
+#[test]
+fn kv_preflight_refuses_an_unrepresentable_combined_footprint() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dims = KvDims {
+        layers: 1,
+        heads: 1,
+        kv_heads: 1,
+        head_dim: 64,
+        dt: Dtype::BF16,
+        device: Device::Cpu,
+        attn: AttnImpl::Exact,
+    };
+    let kv = estimate(&dims, 1, 1, &KvCacheConfig::default(), KvUse::PromptThenDecode);
+    assert!(kv.peak_bytes > 0);
+    let huge_kv = KvEstimate { peak_bytes: usize::MAX, ..kv };
+    for (weights, estimate) in [(usize::MAX, &kv), (1, &huge_kv)] {
+        assert!(
+            matches!(check_memory(weights, estimate), Err(Error::Unsupported(message))
+                if message.starts_with("weights ") && message.contains("exceed 90% of the recommended working set")
+                && message.ends_with("use a window, KV quantisation or a shorter context")),
+            "combined footprint for {weights} weights and {} KV bytes must be refused",
+            estimate.peak_bytes
+        );
+    }
 }
 
 #[test]
