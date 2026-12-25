@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // example
 //! Prefill GEMM (`ExecMode::Fast` fused GGUF `simdgroup_matrix` kernel) GPU time per call and
 //! TFLOP/s for the weight shapes of a model. One eval per timed call, min and median over reps.
-//! `cargo run --release -p rustymetal --example bench_gguf_mm -- [M=512] [reps=50] [shape filter] [f32|f16|bf16] [auto|mm32|mm64|act]`
-//! `auto` (default) uses Fast routing and includes dense fixtures. `mm32` and `mm64` force a
-//! GGUF GEMM tile. `act` treats even-N weights as stacked gate and up projections for fused SwiGLU.
+//! `cargo run --release -p rustymetal --example bench_gguf_mm -- [M=512] [reps=50] [shape filter] [f32|f16|bf16] [auto|mm32|mm64|mm64x32|act]`
+//! `auto` (default) uses Fast routing and includes dense fixtures. `mm32`, `mm64`, and
+//! `mm64x32` force a GGUF GEMM tile. `act` treats even-N weights as stacked gate and up projections for fused SwiGLU.
 use kernels::metal::{Buffer, MTLSize, autorelease_pool};
 use kernels::{Context, MatmulParams};
 use reference::check::assert_max_diff_le;
@@ -72,7 +72,7 @@ fn copy_buffer(ctx: &Context, array: &Array) -> Buffer {
     }
 }
 
-fn forced_times(mode: &str, bm: usize, label: &str, x: &Array, w: &GgufWeight, reps: usize) -> Vec<f64> {
+fn forced_times(mode: &str, (bm, bn): (usize, usize), label: &str, x: &Array, w: &GgufWeight, reps: usize) -> Vec<f64> {
     let ctx = rustymetal::context().unwrap();
     let (m, n, k) = (x.shape()[1], w.rows(), w.cols());
     let (fmt, dt) = (w.format(), x.dtype());
@@ -82,7 +82,7 @@ fn forced_times(mode: &str, bm: usize, label: &str, x: &Array, w: &GgufWeight, r
     let qs_buf = copy_buffer(ctx, qs);
     let meta_buf = if fmt.interleaved() { None } else { Some(copy_buffer(ctx, meta)) };
     let out = ctx.empty::<u8>(m * n * dt.size()).unwrap();
-    let grid = MTLSize::new(n.div_ceil(MatmulParams::T1_MM64_BN), m.div_ceil(bm), 1);
+    let grid = MTLSize::new(n.div_ceil(bn), m.div_ceil(bm), 1);
     let group = MTLSize::x(MatmulParams::T1_GGUF_MM64_THREADS);
 
     // T1GgufParams in eval/fast_quant.rs: m, n, k, batch, then a_bs, a_rs, a_cs, a_off.
@@ -135,12 +135,13 @@ fn main() {
         _ => Dtype::F32,
     };
     let mode = args.get(4).map_or("auto", String::as_str);
-    let forced_bm = match mode {
+    let forced_tile = match mode {
         "auto" | "act" => None,
-        "mm32" => Some(MatmulParams::SMALL_TILE_M),
-        "mm64" => Some(MatmulParams::TILE_M),
+        "mm32" => Some((MatmulParams::SMALL_TILE_M, MatmulParams::T1_MM64_BN)),
+        "mm64" => Some((MatmulParams::TILE_M, MatmulParams::T1_MM64_BN)),
+        "mm64x32" => Some((MatmulParams::TILE_M, 32usize)),
         _ => {
-            eprintln!("bench_gguf_mm: unknown kernel mode {mode:?} (expected auto|mm32|mm64|act)");
+            eprintln!("bench_gguf_mm: unknown kernel mode {mode:?} (expected auto|mm32|mm64|mm64x32|act)");
             std::process::exit(2);
         }
     };
@@ -170,8 +171,8 @@ fn main() {
         let w = GgufWeight::from_blocks(&raw_blocks(fmt, n, k, &mut r), fmt, &[n, k], Device::Gpu).unwrap();
         let x = Array::from_slice(&xv[..m * k], &[1, m, k], Device::Gpu).unwrap().astype(dt);
         x.eval().unwrap();
-        let mut t: Vec<f64> = if let Some(bm) = forced_bm {
-            forced_times(mode, bm, label, &x, &w, reps)
+        let mut t: Vec<f64> = if let Some(tile) = forced_tile {
+            forced_times(mode, tile, label, &x, &w, reps)
         } else {
             let run = || {
                 if mode == "act" {

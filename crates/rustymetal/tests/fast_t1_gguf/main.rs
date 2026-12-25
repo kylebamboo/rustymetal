@@ -7,5 +7,6 @@ mod deq_tiles;
 mod gguf_core;
 mod gguf_mm64;
 mod gguf_mm64_act;
+mod gguf_mm64x32;
 mod mm_6kib;
 mod norm;
