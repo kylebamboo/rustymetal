@@ -284,22 +284,23 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
     let phys_layers = blocks.checked_sub(mtp_layers).ok_or_else(|| {
         Error::Format(format!("{}: block_count must exceed nextn_predict_layers", source.display()))
     })?;
-    let loop_start = match int("loop_start").or_else(|| int("loop.start")) {
-        Some(v) => Some(to_usize("loop_start", v)?),
-        None => None,
-    };
-    let loop_end = match int("loop_end").or_else(|| int("loop.end")) {
-        Some(v) => Some(to_usize("loop_end", v)?),
-        None => None,
-    };
-    let loop_cycles = to_usize(
-        "loop_cycles",
-        int("loop_cycles").or_else(|| int("num_loops")).or_else(|| int("loop.count")).unwrap_or(1).max(1),
-    )?;
+    let glm5 = id == HeaderArch::GLM5 && arch != "kimi-linear";
+    let looped = is_glm_loop(&arch);
+    let start = int("loop_start").or_else(|| int("loop.start"));
+    let end = int("loop_end").or_else(|| int("loop.end"));
+    let cycles = int("loop_cycles").or_else(|| int("num_loops")).or_else(|| int("loop.count"));
+    let has_glm_loop = looped || (glm5 && (start.is_some() || end.is_some() || cycles.is_some()
+        || get("loop_swa_window").is_some()));
+    let loop_start = start.or_else(|| has_glm_loop.then_some(if phys_layers == 78 { 26 } else { 0 }))
+        .map(|v| to_usize("loop_start", v)).transpose()?;
+    let loop_end = end.or_else(|| has_glm_loop.then_some(if phys_layers == 78 { 54 } else { 0 }))
+        .map(|v| to_usize("loop_end", v)).transpose()?;
+    let loop_cycles = to_usize("loop_cycles", cycles.unwrap_or(if has_glm_loop { 2 } else { 1 }).max(1))?;
     let loop_range = match (loop_start, loop_end) {
         (Some(ls), Some(le)) if ls < le && le <= phys_layers && loop_cycles > 1 => Some((ls, le)),
         _ => None,
     };
+    let loop_cycles = if has_glm_loop && loop_range.is_none() { 1 } else { loop_cycles };
     let logical_layers = checked_logical_layers(phys_layers, loop_range, loop_cycles, source)?;
     let visits = |i| layer_visits(i, loop_range, loop_cycles);
     let n_experts = to_usize("expert_count", int("expert_count").unwrap_or(0))?;
@@ -403,13 +404,11 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
         min_kv_heads = Some(scalar_kv);
     }
     let mut caps = ArchTuneCaps::for_arch(id, true);
-    let glm5 = id == HeaderArch::GLM5 && arch != "kimi-linear";
     let mut swa_window = window as usize;
     if glm5 {
         let interval = int("full_attention_interval").unwrap_or(4).max(1) as usize;
-        let looped = is_glm_loop(&arch);
         caps.full_attention_interval = Some(interval);
-        caps.index_kpool = Some(int("attention.index_kpool").or_else(|| int("index_kpool")).unwrap_or(if looped { 1 } else { 4 }) as usize);
+        caps.index_kpool = Some(int("attention.index_kpool").or_else(|| int("index_kpool")).unwrap_or(if has_glm_loop { 1 } else { 4 }) as usize);
         caps.index_topk = Some(int("attention.index_topk").or_else(|| int("attention.indexer.top_k")).or_else(|| int("index_topk")).unwrap_or(2048) as usize);
         caps.hc_mult = Some(int("hc_mult").or_else(|| int("mhc.stream_count"))
             .or_else(|| int("hyper_connection.count")).unwrap_or(if looped { 1 } else { 4 }) as usize);
@@ -429,7 +428,7 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
                 default_glm5_kda_layers(phys_layers, interval, None, 1)
             }
         };
-        if looped || loop_range.is_some() {
+        if has_glm_loop {
             swa_layers = (logical_layers - phys_layers) - (num_hybrid_layers - physical_kda);
             swa_window = int("loop_swa_window").or_else(|| int("attention.sliding_window")).unwrap_or(128) as usize;
         }
@@ -479,7 +478,14 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
     } else {
         (0, None)
     };
-    let dsa_index_bpt = (caps.global_layer_count as u64).saturating_mul(index_dim).saturating_mul(4);
+    let mut index_layers = caps.global_layer_count;
+    if glm5
+        && let Some(ArrayValue::String(types)) = get("attention.indexer_types")
+            .or_else(|| get("indexer_types")).and_then(GgufValue::as_array)
+    {
+        index_layers = types.iter().filter(|kind| kind.as_str() == "full").count();
+    }
+    let dsa_index_bpt = (index_layers as u64).saturating_mul(index_dim).saturating_mul(4);
     let d_state = int("ssm.state_size").unwrap_or(128);
     let d_inner = int("ssm.inner_size").or_else(|| int("embedding_length")).unwrap_or(2048);
     let hybrid_state_per_layer = if glm5 {

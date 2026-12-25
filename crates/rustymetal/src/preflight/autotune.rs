@@ -282,32 +282,39 @@ impl ModelByteInventory {
     }
 
     fn index_residency_bytes(&self, ctx: usize) -> u64 {
-        let kpool = self.arch_caps.index_kpool.unwrap_or(1);
-        let pool_rows = if kpool > 1 { ctx / kpool } else { 0 };
-        self.dsa_index_bpt.saturating_mul(ctx.saturating_add(pool_rows) as u64)
+        let rows = match self.arch_caps.index_kpool {
+            Some(1) if ctx > 0 => ctx.checked_next_power_of_two().unwrap_or(usize::MAX).max(64),
+            Some(kpool) if kpool > 1 => ctx.saturating_add(ctx / kpool),
+            _ => caps::kv_backing_rows(ctx),
+        };
+        self.dsa_index_bpt.saturating_mul(rows as u64)
     }
 
-    /// KV backing bytes at the chosen chunk and context. Flat SWA keeps all context rows.
+    /// KV backing bytes at the chosen chunk and context. Flat SWA keeps the full backing.
     pub fn kv_residency_bytes(&self, ctx: usize, slots: usize, choice: KvChoice, prefill_chunk: usize) -> u64 {
         let (global, swa) = self.kv_planes(choice);
-        let swa_rows = self.swa_ring_rows(ctx, prefill_chunk).unwrap_or(ctx);
-        global.saturating_mul(ctx as u64)
+        let rows = caps::kv_backing_rows(ctx);
+        let swa_rows = self.swa_ring_rows(rows, prefill_chunk).unwrap_or(rows);
+        global.saturating_mul(rows as u64)
             .saturating_add(swa.saturating_mul(swa_rows as u64))
             .saturating_add(self.index_residency_bytes(ctx))
             .saturating_mul(slots as u64)
     }
 
-    fn swa_ring_rows(&self, ctx: usize, prefill_chunk: usize) -> Option<usize> {
+    fn swa_ring_rows(&self, rows: usize, prefill_chunk: usize) -> Option<usize> {
         self.arch_caps.swa_window.filter(|_| self.arch_caps.swa_storage_is_ring).map(|window| {
-            ctx.min(caps::swa_ring_rows(window, prefill_chunk))
+            rows.min(caps::swa_ring_rows(window, prefill_chunk))
         })
     }
 
-    /// KV traffic for a decode step, limited to each attention pattern's visible rows.
+    /// KV traffic for a decode step, including a full prefix read for GLM Loop's first bank.
     pub fn kv_decode_step_bytes(&self, ctx: usize, slots: usize, choice: KvChoice) -> u64 {
         let (global, swa) = self.kv_planes(choice);
         let global_rows = ctx.min(self.dsa_top_k.unwrap_or(ctx));
-        let swa_rows = ctx.min(self.arch_caps.swa_window.unwrap_or(ctx));
+        let mut swa_rows = ctx.min(self.arch_caps.swa_window.unwrap_or(ctx));
+        if self.is_mla && !self.arch_caps.swa_storage_is_ring && swa > 0 && self.dsa_top_k.is_some() {
+            swa_rows = swa_rows.saturating_add(ctx);
+        }
         global.saturating_mul(global_rows as u64)
             .saturating_add(swa.saturating_mul(swa_rows as u64))
             .saturating_add(self.dsa_index_bpt.saturating_mul(ctx as u64))
@@ -569,8 +576,10 @@ pub fn solve_knobs(
         }
         max_chunk_ms.is_none_or(|cap_ms| {
             let weight_bytes = inv.step_weight_read_bytes(bucket, false);
+            let pooled_rows = inv.arch_caps.index_kpool.filter(|&k| k > 1).map_or(0, |k| bucket / k);
+            let index_bytes = inv.dsa_index_bpt.saturating_mul((bucket + pooled_rows) as u64);
             let kv_bytes = global.saturating_add(swa).saturating_mul(bucket as u64)
-                .saturating_add(inv.index_residency_bytes(bucket));
+                .saturating_add(index_bytes);
             let sparse_penalty: f64 = inv.regions.iter()
                 .filter(|r| r.cycles > 0 && r.n_experts > 0 && r.top_k > 0 && r.routed_expert_pool_bytes > 0)
                 .map(|r| {
@@ -586,7 +595,7 @@ pub fn solve_knobs(
     }).unwrap_or(min_chunk);
     let kv_total = inv.kv_residency_bytes(eff_ctx, eff_slots, kv_choice, prefill_chunk);
 
-    let swa_checkpoint = inv.swa_ring_rows(eff_ctx, prefill_chunk)
+    let swa_checkpoint = inv.swa_ring_rows(caps::kv_backing_rows(eff_ctx), prefill_chunk)
         .map_or(0, |rows| swa.saturating_mul(rows as u64));
     let rewind = inv.hybrid_state_bytes_per_slot_snapshot.saturating_add(swa_checkpoint)
         .saturating_mul(eff_slots as u64).saturating_mul(4).div_ceil(1 << 20);

@@ -402,26 +402,29 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
     let id = HeaderArch::from_tag(&arch);
     let ink_loop = |key| (id == HeaderArch::INKLING2)
         .then(|| text.get("loop_config")?.get(key)?.as_u64()).flatten();
-    let loop_start = match get_u64("loop_start").or_else(|| get_u64("loop_start_layer"))
-        .or_else(|| ink_loop("core_start"))
-    {
-        Some(v) => Some(to_usize("loop_start", v)?),
-        None => None,
-    };
-    let loop_end = match get_u64("loop_end").or_else(|| get_u64("loop_end_layer"))
-        .or_else(|| ink_loop("core_end"))
-    {
-        Some(v) => Some(to_usize("loop_end", v)?),
-        None => None,
-    };
-    let loop_cycles = to_usize(
-        "loop_cycles",
-        get_u64("loop_cycles").or_else(|| get_u64("num_loops")).or_else(|| ink_loop("num_passes")).unwrap_or(1).max(1),
-    )?;
+    let glm5 = id == HeaderArch::GLM5 && arch != "kimi-linear";
+    let looped = is_glm_loop(&arch);
+    let start = get_u64("loop_start").or_else(|| get_u64("loop_start_layer"))
+        .or_else(|| looped.then(|| get_u64("loop_region_start")).flatten())
+        .or_else(|| ink_loop("core_start"));
+    let end = get_u64("loop_end").or_else(|| get_u64("loop_end_layer"))
+        .or_else(|| looped.then(|| get_u64("loop_region_end")).flatten())
+        .or_else(|| ink_loop("core_end"));
+    let cycles = get_u64("loop_cycles").or_else(|| get_u64("num_loops"))
+        .or_else(|| looped.then(|| get_u64("num_loop_cycles")).flatten())
+        .or_else(|| ink_loop("num_passes"));
+    let has_glm_loop = looped || (glm5 && (start.is_some() || end.is_some() || cycles.is_some()
+        || get_u64("loop_swa_window").is_some()));
+    let loop_start = start.or_else(|| has_glm_loop.then_some(if phys_layers == 78 { 26 } else { 0 }))
+        .map(|v| to_usize("loop_start", v)).transpose()?;
+    let loop_end = end.or_else(|| has_glm_loop.then_some(if phys_layers == 78 { 54 } else { 0 }))
+        .map(|v| to_usize("loop_end", v)).transpose()?;
+    let loop_cycles = to_usize("loop_cycles", cycles.unwrap_or(if has_glm_loop { 2 } else { 1 }).max(1))?;
     let loop_range = match (loop_start, loop_end) {
         (Some(ls), Some(le)) if ls < le && le <= phys_layers && loop_cycles > 1 => Some((ls, le)),
         _ => None,
     };
+    let loop_cycles = if has_glm_loop && loop_range.is_none() { 1 } else { loop_cycles };
     let logical_layers = checked_logical_layers(phys_layers, loop_range, loop_cycles, source)?;
     let n_experts = to_usize(
         "num_experts",
@@ -441,7 +444,6 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         .or_else(|| root.get("tie_word_embeddings"))
         .and_then(Json::as_bool);
     let has_mtp_cfg = get_u64("num_nextn_predict_layers").unwrap_or(0) > 0;
-    let glm5 = id == HeaderArch::GLM5 && arch != "kimi-linear";
     let is_mla = glm5 || get_u64("kv_lora_rank").is_some();
     let layer_types = text.get("layer_types").and_then(Json::as_array);
     let (mut num_hybrid_layers, mut attn_layers) = match layer_types {
@@ -508,42 +510,41 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
     } else {
         if glm5 {
             let interval = get_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
-            let looped = is_glm_loop(&arch);
             caps.full_attention_interval = Some(interval);
-            caps.index_kpool = Some(get_u64("index_kpool").unwrap_or(if looped { 1 } else { 4 }) as usize);
+            caps.index_kpool = Some(get_u64("index_kpool").unwrap_or(if has_glm_loop { 1 } else { 4 }) as usize);
             caps.index_topk = Some(get_u64("index_topk").unwrap_or(2048) as usize);
             caps.hc_mult = Some(get_u64("hc_mult").or_else(|| get_u64("mhc.stream_count"))
                 .unwrap_or(if looped { 1 } else { 4 }) as usize);
             let visits = |i| layer_visits(i, loop_range, loop_cycles);
-            num_hybrid_layers = match layer_types.filter(|v| !v.is_empty()) {
+            let (physical_kda, logical_kda) = match layer_types.filter(|v| !v.is_empty()) {
                 Some(types) => {
                     if types.len() != phys_layers {
                         return Err(Error::Format(format!("{arch}.layer_types length {} != num_hidden_layers {phys_layers}", types.len())));
                     }
-                    types.iter().enumerate().try_fold(0, |count, (i, kind)| -> Result<usize> {
+                    types.iter().enumerate().try_fold((0, 0), |(physical, logical), (i, kind)| -> Result<_> {
                         let kind = kind.as_str().ok_or_else(|| Error::Format(format!("{arch}.layer_types must be a string array")))?;
-                        Ok(count + if glm5_kda_layer(kind)? { visits(i) } else { 0 })
+                        Ok(if glm5_kda_layer(kind)? { (physical + 1, logical + visits(i)) } else { (physical, logical) })
                     })?
                 }
-                None if looped => 0,
-                None => default_glm5_kda_layers(phys_layers, interval, loop_range, loop_cycles),
+                None if looped => (0, 0),
+                None => (
+                    default_glm5_kda_layers(phys_layers, interval, None, 1),
+                    default_glm5_kda_layers(phys_layers, interval, loop_range, loop_cycles),
+                ),
             };
+            num_hybrid_layers = logical_kda;
             attn_layers = logical_layers - num_hybrid_layers;
-            if loop_range.is_some() || (looped && loop_cycles > 1) {
-                let (start, end) = loop_range.unwrap_or((0, phys_layers));
-                let dsa_layers = layer_types.filter(|v| !v.is_empty()).map_or(end - start, |types| {
-                    types[start..end].iter().filter(|kind| {
-                        kind.as_str().is_some_and(|kind| matches!(glm5_kda_layer(kind), Ok(false)))
-                    }).count()
-                });
-                caps.swa_layer_count = dsa_layers * (loop_cycles - 1);
-                caps.swa_window = Some(get_u64("loop_swa_window").or_else(|| get_u64("sliding_window"))
-                    .unwrap_or(128) as usize);
-            }
+            caps.swa_layer_count = (logical_layers - phys_layers) - (logical_kda - physical_kda);
+            caps.swa_window = (caps.swa_layer_count > 0).then(|| {
+                get_u64("loop_swa_window").or_else(|| get_u64("sliding_window")).unwrap_or(128) as usize
+            });
             if get_u64("index_n_heads").or_else(|| get_u64("index_head_count")).or_else(|| get_u64("index_num_heads")).unwrap_or(0) > 0 {
                 let dim = get_u64("index_head_dim").unwrap_or(if looped { 128 } else { 64 });
-                dsa_index_bpt = ((attn_layers - caps.swa_layer_count) as u64)
-                    .saturating_mul(dim).saturating_mul(4);
+                let index_layers = text.get("indexer_types").and_then(Json::as_array)
+                    .map_or(attn_layers - caps.swa_layer_count, |types| {
+                        types.iter().filter(|kind| kind.as_str() == Some("full")).count()
+                    });
+                dsa_index_bpt = (index_layers as u64).saturating_mul(dim).saturating_mul(4);
                 dsa_top_k = caps.index_topk;
             }
             caps.max_head_dim = get_u64("kv_lora_rank").unwrap_or(512)

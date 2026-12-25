@@ -102,7 +102,7 @@ fn gemma4_26b_31b_e4b_ring_inventory_matches_runtime() -> Result<()> {
 }
 
 #[test]
-fn muse_glimmer_15_ring_inventory_matches_runtime() -> Result<()> {
+fn muse_glimmer_15_ring_inventory_and_wrapped_rollback_match_runtime() -> Result<()> {
     let inv = inventory("muse-glimmer", &[
         ("block_count", Value::U32(52)), ("attention.head_count_kv", Value::U32(2)),
         ("attention.key_length", Value::U32(128)), ("attention.sliding_window", Value::U32(2048)),
@@ -127,7 +127,38 @@ fn muse_glimmer_15_ring_inventory_matches_runtime() -> Result<()> {
     }));
     assert!(inv.arch_caps.swa_storage_is_ring);
     check_parity(&inv, &model, 4096, 1024);
+
+    let cfg = KvCacheConfig { prefill_chunk: Some(1024), store_dtype: Some(Dtype::F16), ..Default::default() };
+    let ring = 3072;
+    let layers = 39;
+    let saved = ring * layers * 1024;
+    for (device, expected) in [
+        (Device::Cpu, saved),
+        (Device::Gpu, saved + layers * 4 * kernels::metal::PAGE_SIZE),
+    ] {
+        model.device = device;
+        let multi = model.kv_estimate(ring, 2 * ring, &cfg, KvUse::MultiTurn);
+        assert_eq!(multi.checkpoint_bytes, expected);
+        assert_eq!(multi.peak_bytes, multi.bytes + multi.growth_bytes + expected
+            + multi.transient_bytes + multi.attention_scratch_bytes);
+        let short = model.kv_estimate(2 * ring - 1024, 2 * ring, &cfg, KvUse::MultiTurn);
+        assert_eq!(short.checkpoint_bytes, 0);
+        assert_eq!(model.kv_estimate(ring, 2 * ring, &cfg, KvUse::PromptThenDecode).checkpoint_bytes, 0);
+    }
     Ok(())
+}
+
+#[test]
+fn swa_ring_growth_uses_clamped_plane_size_for_flush_bound() {
+    use crate::kvcache::{KvDims, KvEstimate};
+    let dims = KvDims {
+        layers: 200, heads: 8, kv_heads: 2, head_dim: 128,
+        dt: Dtype::F16, device: Device::Cpu, attn: AttnImpl::Exact,
+    };
+    let cfg = KvCacheConfig { prefill_chunk: Some(1024), ..Default::default() };
+    let est = KvEstimate::for_swa_ring(&dims, 2048, 4096, 0, &cfg, KvUse::PromptThenDecode, 2048);
+    assert_eq!(est.rows, 3072);
+    assert_eq!(est.growth_bytes, 342 * 2048 * 512);
 }
 
 #[test]
@@ -250,6 +281,10 @@ fn glm_loop_pass_two_bills_window_and_keeps_flat_backing_in_peak() -> Result<()>
     assert_eq!(est.bytes, (4096 + 128) * latent_row + (4096 + 1024) * 128 * 4 + kda);
     assert_eq!(est.growth_bytes, (4096 - 128) * latent_row);
     assert_eq!(est.checkpoint_bytes, kda);
+    let bucket = crate::alloc::bucket;
+    let padded_banks = bucket(4097 * 576 * 4) + bucket(129 * 576 * 4);
+    assert_eq!(est.transient_bytes, padded_banks);
+    assert_eq!(est.peak_bytes, est.bytes + est.growth_bytes + kda + padded_banks + est.attention_scratch_bytes);
     Ok(())
 }
 
@@ -272,7 +307,7 @@ fn flat_swa_and_ring_residency_are_independent_of_windowed_sparse_reads() {
         assert_eq!(caps::swa_ring_rows(513, chunk), ring);
         assert_eq!(inv.kv_residency_bytes(ctx as usize, 2, KvChoice::F16, chunk),
             2 * (ctx * 16 + ring as u64 * 24 + index));
-        assert_eq!(inv.kv_residency_bytes(100, 1, KvChoice::F16, chunk), 100 * 40 + 125 * 4);
+        assert_eq!(inv.kv_residency_bytes(100, 1, KvChoice::F16, chunk), 256 * 40 + 125 * 4);
     }
     assert_eq!(inv.kv_decode_step_bytes(ctx as usize, 2, KvChoice::F16), step);
 }
@@ -483,5 +518,146 @@ fn inkling2_hf_local_layers_follow_the_configured_loop_core() -> Result<()> {
     assert!(inv.arch_caps.swa_storage_is_ring);
     assert_eq!((inv.arch_caps.global_layer_count, inv.arch_caps.swa_layer_count), (2, 4));
     assert_eq!(inv.kv_residency_bytes(4096, 1, KvChoice::F16, 1024), (2 * 4096 + 4 * 1536) * 1024);
+    Ok(())
+}
+
+#[test]
+fn gguf_glm_loop_defaults_bill_all_106_flat_slots_in_solver() -> Result<()> {
+    let inv = inventory("glm_loop", &[("block_count", Value::U32(78))])?;
+    assert_eq!(inv.num_layers, 106);
+    assert_eq!((inv.arch_caps.global_layer_count, inv.arch_caps.swa_layer_count), (78, 28));
+    assert_eq!(inv.arch_caps.swa_window, Some(128));
+    let req = KnobSolveRequest { target_slots: 1, target_ctx: 1025, ..Default::default() };
+    let backing = 106 * 2048 * 576 * 2;
+    let solved = solve_knobs(&inv, &facts("Apple M4", backing + inv.resident_weight_bytes), &req)?;
+    assert_eq!((solved.ctx_size, solved.kv_total_bytes), (1025, backing));
+    Ok(())
+}
+
+#[test]
+fn hf_glm_loop_kda_visits_exclude_recurrent_slots_from_swa() -> Result<()> {
+    let dir = crate::tmp_path::TmpPath::dir("roofline", "glm_hf_loop");
+    let header = br#"{"model.embed_tokens.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#;
+    let mut st = (header.len() as u64).to_le_bytes().to_vec();
+    st.extend_from_slice(header);
+    st.extend_from_slice(&[0; 2]);
+    let write = |path, bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| Error::Io(e.to_string()));
+    write(dir.join("model.safetensors"), &st)?;
+    for (start, end, kda, swa, window) in [(1, 3, 5, 0, None), (0, 4, 6, 1, Some(128))] {
+        let config = format!(r#"{{"model_type":"glm5next","num_hidden_layers":4,
+            "num_attention_heads":8,"loop_start_layer":{start},"loop_end_layer":{end},"loop_cycles":2}}"#);
+        write(dir.join("config.json"), config.as_bytes())?;
+        let inv = ModelByteInventory::from_path(&dir)?;
+        assert_eq!(inv.num_hybrid_layers, kda);
+        assert_eq!(inv.arch_caps.global_layer_count, 1);
+        assert_eq!((inv.arch_caps.swa_layer_count, inv.arch_caps.swa_window), (swa, window));
+    }
+    write(dir.join("config.json"), br#"{"model_type":"glm_loop","num_hidden_layers":78,"num_attention_heads":8}"#)?;
+    let inv = ModelByteInventory::from_path(&dir)?;
+    assert_eq!((inv.arch_caps.global_layer_count, inv.arch_caps.swa_layer_count), (78, 28));
+
+    write(dir.join("config.json"), br#"{"model_type":"glm_loop","num_hidden_layers":3,
+        "num_attention_heads":8,"loop_start":0,"loop_end":1,"index_n_heads":4,
+        "indexer_types":["full","shared","none"]}"#)?;
+    let inv = ModelByteInventory::from_path(&dir)?;
+    assert_eq!(inv.dsa_index_bpt, 512);
+    Ok(())
+}
+
+#[test]
+fn glm_loop_rounded_backing_matches_runtime_and_limits_fit_and_speculation() -> Result<()> {
+    use crate::glm5::{Glm5LayerKind, Glm5LoopConfig, model::Glm5Mixer};
+    let mut model = glm_model()?;
+    let glm = model.glm5.as_mut().ok_or_else(|| Error::Internal("missing synthetic GLM".into()))?;
+    glm.layers.drain(..3);
+    glm.config.layer_types = vec![Glm5LayerKind::Dsa];
+    glm.config.mla.kv_lora_rank = 192;
+    glm.config.index_kpool = 1;
+    glm.config.loop_cfg = Some(Glm5LoopConfig {
+        loop_start: 0, loop_end: 1, loop_cycles: 2, loop_swa_window: 128, loop_gate_norm_cast_bf16: true,
+    });
+    if let Glm5Mixer::Dsa(dsa) = &mut glm.layers[0].mixer {
+        dsa.indexer.as_mut().unwrap().kpool = 1;
+    }
+    let inv = inventory("glm_loop", &[
+        ("block_count", Value::U32(1)), ("loop_start", Value::U32(0)), ("loop_end", Value::U32(1)),
+        ("attention.kv_lora_rank", Value::U32(192)), ("attention.index_head_count", Value::U32(4)),
+    ])?;
+    let cfg = KvCacheConfig { store_dtype: Some(Dtype::F16), ..Default::default() };
+    let bucket = crate::alloc::bucket;
+    for (ctx, allocated) in [(65_537, 69_632), (98_304, 98_304)] {
+        let est = model.kv_estimate(ctx, ctx, &cfg, KvUse::PromptThenDecode);
+        let backing = inv.kv_residency_bytes(ctx, 1, KvChoice::F16, 64);
+        assert_eq!(backing, ((2 * allocated + 131_072) * 512) as u64);
+        assert_eq!(backing, (est.bytes + est.growth_bytes) as u64);
+        assert_eq!(est.transient_bytes, bucket((ctx + 1) * 256 * 4) + bucket(129 * 256 * 4));
+        assert_eq!(inv.kv_decode_step_bytes(ctx, 1, KvChoice::F16),
+            (2048 + 128 + 2 * ctx as u64) * 512);
+    }
+    let req = KnobSolveRequest {
+        target_slots: 1, target_ctx: 65_537, spec_k: 1, uses_mtp_or_draft: true, ..Default::default()
+    };
+    let tight = facts("Apple M4", 97 * MIB + inv.resident_weight_bytes);
+    let solved = solve_knobs(&inv, &tight, &req)?;
+    assert_eq!((solved.ctx_size, solved.kv_total_bytes), (65_536, 96 * MIB));
+    assert!(solved.reduced_to_fit);
+    let refuse = KnobSolveRequest { min_ctx: Some(req.target_ctx), ..req.clone() };
+    assert!(matches!(solve_knobs(&inv, &tight, &refuse), Err(Error::Unsupported(_))));
+    let roomy = facts("Apple M4", 170 * MIB + inv.resident_weight_bytes);
+    let solved = solve_knobs(&inv, &roomy, &req)?;
+    assert_eq!((solved.spec_max_slots, solved.spec_max_ctx), (1, 65_537));
+    Ok(())
+}
+
+#[test]
+fn glm_mla_f32_default_matches_store_and_growth_honors_reserve() -> Result<()> {
+    let mut model = glm_model()?;
+    let Linear::Dense { w, .. } = &mut model.embed.0 else {
+        return Err(Error::Internal("missing synthetic dense embedding".into()));
+    };
+    *w = w.try_astype(Dtype::F32)?;
+    let cfg = KvCacheConfig::default();
+    let cache = crate::kvcache::KvCache::new_mla_cache(1, cfg);
+    let z = Array::from_slice(&[0.0f32], &[1], Device::Cpu)?.try_broadcast_to(&[1, 1, 4096, 576])?;
+    let (_, store) = cache.mla_append(0, &z)?;
+    assert_eq!(store.dtype(), Dtype::F32);
+    let old = store.shape().iter().product::<usize>() * store.dtype().size();
+    assert_eq!(old, 4096 * 576 * 4);
+    let initial = model.kv_estimate(4096, 4096, &cfg, KvUse::PromptThenDecode);
+    let kda = 3 * (8 * 128 * 128 * 4 + 4 * 3 * 8 * 128 * 4);
+    assert_eq!(initial.bytes, old + (4096 + 1024) * 512 + kda);
+
+    let grown = model.kv_estimate(4096, 4097, &cfg, KvUse::PromptThenDecode);
+    let held = model.kv_estimate_reserved(4096, 4097, 4097, &cfg, KvUse::PromptThenDecode);
+    assert_eq!(grown.growth_bytes, old);
+    assert_eq!(held.growth_bytes, 0);
+    assert_eq!(grown.bytes, held.bytes);
+    assert_eq!(grown.peak_bytes, held.peak_bytes + old);
+    Ok(())
+}
+
+#[test]
+fn glm_indexer_sharing_bills_only_full_producers() -> Result<()> {
+    use crate::glm5::model::Glm5Mixer;
+    let mut model = glm_model()?;
+    let mut shared = glm_model()?;
+    let consumer = shared.glm5.as_mut().and_then(|glm| glm.layers.pop())
+        .ok_or_else(|| Error::Internal("missing synthetic GLM consumer".into()))?;
+    let glm = model.glm5.as_mut().ok_or_else(|| Error::Internal("missing synthetic GLM producer".into()))?;
+    glm.layers.drain(..3);
+    glm.layers.push(consumer);
+    for layer in &mut glm.layers {
+        if let Glm5Mixer::Dsa(dsa) = &mut layer.mixer {
+            dsa.share_group = Some(0);
+            dsa.indexer.as_mut().unwrap().kpool = 1;
+        }
+    }
+    let inv = inventory("glm_loop", &[
+        ("block_count", Value::U32(2)),
+        ("attention.index_head_count", Value::U32(4)),
+        ("attention.indexer_types", Value::Array(ArrayValue::String(vec!["full".into(), "shared".into()]))),
+    ])?;
+    assert_eq!(inv.dsa_index_bpt, 512);
+    assert_eq!(check_parity(&inv, &model, 4096, 1024), 4096 * (2 * 576 * 2 + 512));
     Ok(())
 }

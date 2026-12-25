@@ -111,6 +111,15 @@ pub(super) fn kda_snapshot_bytes(hk: u64, hv: u64, dk: u64, dv: u64, kernel: u64
     state.saturating_add(kernel.saturating_sub(1).saturating_mul(channels)).saturating_mul(4)
 }
 
+/// Match the flat KV and MLA allocator growth schedule for a populated cache.
+pub(super) fn kv_backing_rows(ctx: usize) -> usize {
+    match ctx {
+        0 => 0,
+        1..=4096 => ctx.next_power_of_two().max(256),
+        _ => ctx.div_ceil(4096).saturating_mul(4096),
+    }
+}
+
 /// Header-side geometry for the runtime SWA ring, including append and rollback slack.
 pub(super) fn swa_ring_rows(window: usize, prefill_chunk: usize) -> usize {
     window.saturating_add(prefill_chunk.max(1024)).saturating_add(63) & !63
