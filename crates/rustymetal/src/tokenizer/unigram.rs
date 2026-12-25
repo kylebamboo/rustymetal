@@ -289,6 +289,7 @@ impl Unigram {
             None | Some(Json::Null) => super::pair::SequenceWrap::none(),
             Some(p) => super::load::post_processor(p, &mut templates)?,
         };
+        super::pair::validate_post_processor_ids(&wrap, &id_to_token)?;
 
         let unigram = Unigram {
             pieces,

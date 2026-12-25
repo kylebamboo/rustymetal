@@ -4,7 +4,7 @@
 use super::pretokenize::{
     GPT4O_PATTERN, LLAMA3_PATTERN, QWEN35_PATTERN, QWEN_PATTERN, TEKKEN_PATTERN, TEKKEN_PATTERN_M,
 };
-use super::pair::{PairPiece, PairSide, PairTemplate, SequenceWrap, merge_pair, roberta_pieces};
+use super::pair::{PairPiece, PairSide, PairTemplate, SequenceWrap, merge_pair, roberta_pieces, validate_post_processor_ids};
 use super::{
     AddedToken, ChatTemplateMeta, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars, fmt_err,
     unsupported,
@@ -281,6 +281,7 @@ impl Tokenizer {
         }
         let mut templates = 0;
         let wrap = post_processor(get("post_processor"), &mut templates)?;
+        validate_post_processor_ids(&wrap, &id_to_token)?;
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let verbatim_ids = if hf_gemma4 {
             added.iter().map(|t| t.id).collect()

@@ -131,6 +131,7 @@ impl WordPiece {
 
         let mut templates = 0usize;
         let wrap = parse_hf_post_processor(get("post_processor"), &mut templates)?;
+        super::pair::validate_post_processor_ids(&wrap, &id_to_token)?;
         let bc = byte_chars();
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Some(Tokenizer {

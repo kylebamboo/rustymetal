@@ -53,7 +53,7 @@ pub fn auto_slots_from(usable: Option<u64>, weight_bytes: u64, kv_per_slot: u64,
         let free = u.saturating_sub(weight_bytes.saturating_add(ACTIVATION_RESERVE));
         usize::try_from(free / kv_per_slot.max(1)).unwrap_or(usize::MAX)
     });
-    let splitk_cap = SPLITK_MAX_M / (1 + mtp_k);
+    let splitk_cap = SPLITK_MAX_M / mtp_k.saturating_add(1);
     let batch_cap = if batched { MAX_DECODE_BATCH } else { 2 };
     let slots = ram_cap.min(splitk_cap).min(batch_cap).max(1);
     AutoSlots { slots, ram_cap, splitk_cap, batch_cap, mtp_k }
@@ -91,6 +91,14 @@ mod tests {
         assert_eq!(usable_memory(Some(96 * GIB), Some(72 * GIB)), Some(72 * GIB));
         assert_eq!(usable_memory(None, Some(10 * GIB)), Some(10 * GIB));
         assert_eq!(usable_memory(None, None), None);
+    }
+
+    #[test]
+    fn auto_slots_handles_maximum_draft_depth_without_overflow() {
+        for mtp_k in [usize::MAX - 1, usize::MAX] {
+            let auto = auto_slots_from(None, 0, 1, mtp_k, true);
+            assert_eq!((auto.splitk_cap, auto.slots), (0, 1), "mtp_k={mtp_k}");
+        }
     }
 
     #[test]
