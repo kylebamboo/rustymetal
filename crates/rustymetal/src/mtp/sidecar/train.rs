@@ -2,7 +2,7 @@
 
 use super::model::{DRAFT_HEAD_ARCH, Layout, NAMES, SidecarDraftHead, target_arch, vocabulary};
 use crate::nn::{
-    LlamaModel,
+    Linear, LlamaModel,
     draft_checkpoint::{DraftCheckpoint, DraftField},
 };
 use crate::random::{Key, uniform};
@@ -72,9 +72,13 @@ fn loss(
     teacher: &[TeacherRow],
     kl: fn(&Array, &[TeacherRow]) -> Result<Array>,
 ) -> Result<Array> {
-    let logits = target
-        .head_post()
-        .apply(&target.head_linear().forward(student)?)?;
+    let head = target.head_linear();
+    // The dense matmul VJP uses the head weight dtype for both operands and output.
+    let raw = match head {
+        Linear::Dense { w, .. } => head.forward(&student.try_astype(w.dtype())?)?,
+        _ => head.forward(student)?,
+    };
+    let logits = target.head_post().apply(&raw)?;
     let kl = kl(&logits, teacher)?;
     let abs = student.try_binary(actual, BinaryOp::Sub)?.try_abs()?;
     let near = abs.try_minimum(&Array::scalar(1.0, abs.device())?)?;

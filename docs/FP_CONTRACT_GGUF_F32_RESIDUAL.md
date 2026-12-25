@@ -62,3 +62,10 @@ WSP `check_wsp_supported` (`WSP weight editing is not supported on --f32-residua
 and reverse-mode autodiff (`grad.rs`) through mixed-output `Prim::Matmul`
 (`gradient of mixed-output matmul_f32 (--f32-residual is inference only)`) and `Prim::GatherMatmul`
 (`gradient of mixed-output gather_matmul_f32 (--f32-residual is inference only)`).
+
+For the student loss in `draft-train`, a frozen dense output head consumes the student hidden rows
+cast to the head weight dtype. The projection and bias addition use that dtype, followed by the
+target's `HeadPost`. The top-K KL converts the resulting logits to `F32` before log-softmax.
+The feature loss still consumes the original `F32` student rows. Quantized and GGUF output heads
+consume the student rows directly. Teacher capture and speculative inference use their usual
+projection paths.

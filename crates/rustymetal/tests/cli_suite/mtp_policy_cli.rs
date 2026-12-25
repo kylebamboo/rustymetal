@@ -114,13 +114,23 @@ fn pruned_draft_head_cli_refuses_invalid_with_pinned_string_and_exit_2() {
         }
     }
 
-    for good in ["off", "256", "512", "auto"] {
-        let (code, stderr) = run_bin(&["serve", "--port", "0", "--pruned-draft-head", good, missing]);
-        assert_ne!(
-            code,
-            Some(2),
-            "--pruned-draft-head {good}: should pass flag validation (fail only on missing model); stderr:\n{stderr}"
-        );
+    for cmd in ["serve", "generate"] {
+        for (good, parent) in [("off", false), ("256", true), ("512", true), ("auto", true)] {
+            let mut args = vec![cmd, "--pruned-draft-head", good];
+            if parent {
+                args.extend(["--mtp", "2"]);
+            }
+            args.push(missing);
+            if cmd == "generate" {
+                args.push("hi");
+            }
+            let (code, stderr) = run_bin(&args);
+            assert_ne!(
+                code,
+                Some(2),
+                "{args:?}: should pass flag validation (fail only on missing model); stderr:\n{stderr}"
+            );
+        }
     }
 
     // --models-config refuses --pruned-draft-head on CLI and rejects bad JSON with exit 2.

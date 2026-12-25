@@ -416,7 +416,6 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                 "--pruned-draft-head" => {
                     let v = take_val()?;
                     pruned_draft_head = Some(rustymetal::mtp::PrunedDraftHeadMode::parse(&v).map_err(|_| bad("off, 256, 512, or auto", &v))?);
-                    spec_child = Some("--pruned-draft-head");
                 }
                 "--draft-k" | "--draft-max" => {
                     spec_child = Some("--draft-max");
@@ -472,7 +471,9 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
         return Err(ParseFail::Usage(Some("--draft-head cannot be combined with --mtp K > 0 or --draft-model".into())));
     }
     if draft_head_path.is_none() && draft_model_path.is_none() && !inline_mtp
-        && let Some(flag) = spec_child
+        && let Some(flag) = spec_child.or_else(|| {
+            pruned_draft_head.filter(|mode| mode.is_enabled()).map(|_| "--pruned-draft-head")
+        })
     {
         return Err(ParseFail::Usage(Some(format!("{flag} requires --draft-head, --draft-model or --mtp K > 0"))));
     }

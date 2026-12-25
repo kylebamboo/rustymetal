@@ -29,7 +29,7 @@ fn sidecar_cli_refuses_conflicts_and_orphan_speculative_controls() {
                 "--mtp-min-accept requires --draft-head, --draft-model or --mtp K > 0",
             ),
             (
-                &["--pruned-draft-head", "off"][..],
+                &["--pruned-draft-head", "auto"][..],
                 "--pruned-draft-head requires --draft-head, --draft-model or --mtp K > 0",
             ),
         ] {
@@ -52,7 +52,7 @@ fn sidecar_cli_wsp_additive_adapter_parity_and_saved_head_refusal() -> rustymeta
     use crate::{TmpPath, write_tiny_model};
     use rustymetal::lora::{LoraAdapter, LoraConfig};
     use rustymetal::nn::LlamaModel;
-    use rustymetal::wsp::{EditOp, WeightEditSession};
+    use rustymetal::wsp::{EditOp, WeightEditSession, detach_mapped_float_wsp_targets};
     use rustymetal::{Array, Device};
 
     let tmp = TmpPath::dir("sidecar-cli", "artifacts");
@@ -87,6 +87,7 @@ fn sidecar_cli_wsp_additive_adapter_parity_and_saved_head_refusal() -> rustymeta
     assert_eq!(stderr.matches("grad_norm=").count(), 2, "{stderr}");
 
     let mut target = LlamaModel::load(&model_dir, Device::Cpu)?;
+    detach_mapped_float_wsp_targets(&mut target)?;
     let mut edit = WeightEditSession::new(&target)?;
     edit.apply(
         &mut target,
@@ -119,6 +120,7 @@ fn sidecar_cli_wsp_additive_adapter_parity_and_saved_head_refusal() -> rustymeta
     let base = [
         "generate",
         "--cpu",
+        "--raw",
         "--no-mtp",
         "--wsp-patch",
         patch,
@@ -151,6 +153,7 @@ fn sidecar_cli_wsp_additive_adapter_parity_and_saved_head_refusal() -> rustymeta
     let (code, _, stderr) = run_code(&[
         "generate",
         "--cpu",
+        "--raw",
         "--draft-head",
         draft,
         "--adapter",
@@ -165,7 +168,7 @@ fn sidecar_cli_wsp_additive_adapter_parity_and_saved_head_refusal() -> rustymeta
         "{stderr}"
     );
 
-    let (code, _, stderr) = run_code(&["generate", "--cpu", "--draft-head", model, model, "abc"]);
+    let (code, _, stderr) = run_code(&["generate", "--cpu", "--raw", "--draft-head", model, model, "abc"]);
     assert_eq!(code, Some(2), "{stderr}");
     assert!(
         stderr.contains("--draft-head requires a rustymetal.draft_head sidecar"),
@@ -174,6 +177,7 @@ fn sidecar_cli_wsp_additive_adapter_parity_and_saved_head_refusal() -> rustymeta
     let (code, actual, stderr) = run_code(&[
         "generate",
         "--cpu",
+        "--raw",
         "--wsp-patch",
         patch,
         "--adapter",

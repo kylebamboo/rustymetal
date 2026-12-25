@@ -296,8 +296,8 @@ pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, h
     if cfg.draft_head.is_none() && !has_draft && !cfg.mtp_draft_k.is_some_and(|k| k > 0)
         && let Some(flag) = seen_flags.iter().find(|f| matches!(
             f.as_str(), "--draft-max" | "--draft-k" | "--draft" | "--draft-n" | "--spec-draft-n-max"
-                | "--draft-p-min" | "--spec-draft-p-min" | "--mtp-min-accept" | "--pruned-draft-head" | "--spec-max-ctx"
-        ))
+                | "--draft-p-min" | "--spec-draft-p-min" | "--mtp-min-accept" | "--spec-max-ctx"
+        ) || (f.as_str() == "--pruned-draft-head" && cfg.pruned_draft_head.is_enabled()))
     {
         eprintln!("{flag} requires --draft-head, --draft-model or --mtp K > 0");
         std::process::exit(2);
