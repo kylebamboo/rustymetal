@@ -50,6 +50,15 @@ Every merge operation is an ordinary `Array` graph evaluated on `model.device`, 
    - On success, all updated tensors are installed and `model.adapter` is set to `None`. On any error,
      `model` and `model.adapter` remain completely unchanged.
 
+### Checkpoint export preflight
+
+The patched export checks the resolved destination against the source directory and refuses an alias,
+including a symlink to the source, with `Error::InvalidArgument`. Both patched and full-rewrite exports
+return `Error::Io` if the destination is an existing regular file. A source shard whose tensor offsets
+exceed the data section returns `Error::Format` when its header is validated. These preflight failures
+preserve the destination. `save_merged_checkpoint_with_opts` runs the selected preflight before applying
+the adapter, so a preflight failure also preserves the in-memory model.
+
 ---
 
 ## 2. Per-Projection Merge Arithmetic

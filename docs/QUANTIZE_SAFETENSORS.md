@@ -114,12 +114,14 @@ reproduce:
   attn_q, attn_k, attn_v, attn_output, attn_q_norm, attn_k_norm, ffn_norm, ffn_gate, ffn_up,
   ffn_down}`. `rotary_emb.inv_freq` is dropped. `output.weight` exists exactly when `lm_head.weight`
   does (`tie_word_embeddings` is not consulted).
-- **Order**: shards in sorted file-name order (the index's file set, `base.py` 268), each shard's
+- **Order**: shards in sorted file-name order (`base.py` 268), each shard's
   tensors sorted by name (`utility.py` 331), so `layers.10` precedes `layers.2`.
 - **Types** (`base.py` 1660-1701): 1-D tensors, `*_norm.weight` and names not ending in `.weight`
   (biases) are F32; matrices take `--outtype`. BF16 sources go through f32 (exact); F16 output is
-  numpy `astype(float16)` (round to nearest even, overflow to inf); BF16 output is
-  `(n + 0x7fff + ((n >> 16) & 1)) >> 16` (round to nearest even). We refuse non-finite weights.
+  rounded to nearest even. The shared converter refuses a value whose F16 encoding overflows
+  to infinity with `Error::Unsupported`. BF16 output is
+  `(n + 0x7fff + ((n >> 16) & 1)) >> 16` (round to nearest even). Non-finite input values also
+  return `Error::Unsupported`.
 - **Llama 3.1 `rope_type: "llama3"`** (`LlamaModel.generate_extra_tensors`, `llama.py` 311;
   `hf_to_gguf::rope_freqs`): the converter writes no RoPE scaling key but generates
   `rope_freqs.weight`, F32 `[head_dim / 2]`, as the **first** tensor (it is counted in
@@ -267,6 +269,22 @@ reproduce:
   `text_config`; quantised checkpoints stay refused), unknown tensors; encoder families without a GGUF target (`modernbert`, `neobert`, `eurobert`,
   `jina-bert-v2`), causal `gemma3_text`, and SentenceTransformers entry types other than
   `Transformer`/`Pooling`/`Normalize`/`Dense` or more than three Dense layers.
+
+### Shared converter shard selection and output
+
+The shared converter uses the sorted, deduplicated filenames in the index's `weight_map` when
+all listed paths exist. An absent index or a valid index with a missing shard falls back to
+`model.safetensors` if present, then to sorted `model*.safetensors` entries. Malformed JSON, a
+missing or non-object `weight_map`, non-string values, and filenames starting with `.` or
+containing `..`, `/`, or `\` return `Error::Format`. An empty selection returns
+`Error::InvalidArgument`. The planners reject duplicate tensor names that map to the same GGUF name.
+
+`hf-to-gguf` checks the resolved output path against selected shards, `config.json`,
+`tokenizer.json`, `tokenizer_config.json`, `generation_config.json`, `README.md`, and relevant
+SentenceTransformers files. A successful conversion can replace `model.safetensors.index.json`
+if it is the resolved output path because the shared converter omits the index from this check.
+`ReplacingFile` renames the completed GGUF over the destination and removes its partial file
+on a returned conversion error.
 
 `quantize --input <dir> --type q4_k_m` quantises the lossless conversion (F16 if every matrix is
 F16, BF16 if every one is BF16, else F32) one tensor at a time as it is read from the

@@ -83,8 +83,9 @@ for inference; Mistral Small 4 is converted, above), any `rope_scaling` / `rope_
 
 The tokenizer's pre-tokenizer is recognised by llama.cpp's fingerprint (Llama 3 `llama-bpe`, the
 Qwen2/Qwen3 `qwen2` family, Qwen3.5 `qwen35`, DeepSeek-R1-Distill-Qwen `deepseek-r1-qwen`, and `pixtral`). For a
-tokenizer that is not recognised, `--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral|tekken` names it explicitly, if you know which
-one it is. The help text of `quantize` and `hf-to-gguf` still omits `tekken`; the converter accepts it.
+tokenizer that is not recognised, `--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral|tekken|inkling2`
+sets the label explicitly. `hf-to-gguf --help` lists all these labels. `quantize` accepts `tekken`
+and `inkling2` for HF input through the shared converter.
 
 ## With an importance matrix
 
