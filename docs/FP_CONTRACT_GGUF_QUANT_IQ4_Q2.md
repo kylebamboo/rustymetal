@@ -9,8 +9,9 @@ importance-weighted), matching Homebrew `llama.cpp` 1.2.0 / `ggml` 1.3.0 (`7b923
 arm64) byte-for-byte.
 
 All arithmetic runs exclusively through `reference::ops::ieee` (`add`, `sub`, `mul`, `div`, `fma`, `sqrt`: plain IEEE-754 binary32, subnormals kept, as llama.cpp on the CPU)
-and `reference::fp` (`f32_to_f16`, `f16_to_f32`), with non-finite input or importance
-weights and `f16` scale overflow rejected fail-closed (`Err`).
+and `reference::fp` (`f32_to_f16`, `f16_to_f32`). These row encoders reject non-finite
+inputs, non-finite or strictly negative importance weights, and `f16` scale overflow.
+`-0.0` importance weights are accepted.
 
 ---
 

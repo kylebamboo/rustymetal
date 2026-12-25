@@ -104,8 +104,9 @@ statistic is `llama-imatrix`'s, but the activations come from rustymetal's forwa
 differ slightly from llama.cpp's. An imatrix from `llama-imatrix` works too.
 
 Both the GGUF imatrix and the legacy `.dat` format are read (write `.gguf` for MoE models). The output records the imatrix's file
-name, dataset and counts in `quantize.imatrix.*`, as `llama-quantize` does. Q8_0 and MXFP4 ignore
-the imatrix.
+name, dataset and counts in `quantize.imatrix.*`, as `llama-quantize` does. `quantize` rejects
+non-finite or strictly negative derived importance weights before encoding. Valid importance
+weights have no effect on Q8_0 or MXFP4 row encoding.
 
 ## Loading the result
 

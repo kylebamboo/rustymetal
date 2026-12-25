@@ -7,6 +7,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- MiniCPM5, looped Nanbeige, and gpt-oss support LoRA, DoRA and IA³. Adapter activation checkpointing covers those models and Llama 4. [Adapter contract](docs/fp-contract/lora.md#architecture-specific-adapter-behavior)
+- `bench_gguf_mm` can force the bench-only GGUF `mm64x32` prefill kernel. [Kernel contract](docs/fp-contract/quant.md#benchmark-only-t1-gguf-mm64x32-prefill)
+- GGUF quantisation rejects strictly negative derived importance weights. Imatrix writers reject strictly negative squared sums. [Imatrix contract](docs/FP_CONTRACT_IMATRIX.md#4-gguf-tensor-naming--qwen35-value-head-tiling)
+- Looped Nanbeige scales learning rates for reused parameters and runs sequential preference backward at every checkpoint interval. [Nanbeige contract](docs/FP_CONTRACT_NANBEIGE.md)
 - Fast flash prefill specializes head dimension 72 with 32-query by 16-key tiles.
   Empty bidirectional key sequences use Exact attention and return positive zero.
   [Attention contract](docs/fp-contract/attention.md#fast-flash-prefill-at-d--72)

@@ -27,7 +27,8 @@ Every op in the dropout graph is an existing T2 op (`random::uniform`, `compare`
   optimizer step `step` (`u32`, starting at `0` for each `LoraTrainer`), micro-batch index
   `mb` (`u32`, `0` for `step`/`step_batch`, `0..N` in call order for `accumulate`/`step_accum`),
   and logical loop pass `pass` (`u32`, `0` on unlooped models and pass `0` of looped models;
-  `1..num_passes` on subsequent core passes of Inkling 2 Loop):
+  `1..num_passes` on subsequent core passes of Inkling 2 Loop, or `1..loops` on subsequent
+  Nanbeige passes). On Nanbeige `i` is the physical block index:
   ```text
   base_key = Key::new(dropout_seed).fold_in(i as u32).fold_in(m.index() as u32)
   key0     = base_key.fold_in(step).fold_in(mb)
@@ -35,8 +36,8 @@ Every op in the dropout graph is an existing T2 op (`random::uniform`, `compare`
   ```
   When `pass == 0` (including all non-looped models and `num_passes == 1`), `key == key0`
   preserving **0-ULP** bit-identity with the unlooped schedule; passes `0, 1, ...` draw independent
-  deterministic Philox masks. Under Inkling 2 activation checkpointing
-  ([FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md) §1.1), `DropoutCtx::snapshot()`
+  deterministic Philox masks. During Inkling 2 and Nanbeige
+  [activation checkpointing](FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing), `DropoutCtx::snapshot()`
   and `restore()` preserve `pass` alongside `(adapter_id, step, micro_batch)` so recomputed masks
   stay 0-ULP identical to the forward pass.
 - **Trainer step advancement:** `LoraTrainer` increments `step` by 1 only after a successful

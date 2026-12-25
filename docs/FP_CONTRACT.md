@@ -322,9 +322,12 @@ The [T1 GGUF tile contract](fp-contract/quant.md#t1-gguf-tile-staging) pins half
 for dense and MoE matmul, including the Q5_K rounding order and MXFP4's lookup and single f32
 scale multiply, with signed half zero for exponent bytes below two.
 
+The [benchmark-only GGUF `mm64x32` contract](fp-contract/quant.md#benchmark-only-t1-gguf-mm64x32-prefill)
+covers the 64 × 32 output tile and its staging and rounding.
+
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 
-Deterministic `reference::ops` block encoders (plain and `--imatrix`-weighted): [fp-contract/gguf-quantiser.md](fp-contract/gguf-quantiser.md), [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md). Native importance-matrix collection (`rustymetal imatrix`): [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
+Deterministic `reference::ops` block encoders (plain and `--imatrix`-weighted): [fp-contract/gguf-quantiser.md](fp-contract/gguf-quantiser.md), [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md). Native importance-matrix collection (`rustymetal imatrix`), count normalisation, and validation at serialization and quantisation: [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
 Post-edit quantisation verification streams columns from safetensors references and single-file
 or split GGUF references and exports. It fails the p05 gate on NaN and can additionally gate
 T0 pooled activation-weighted Edit-Delta SNR at an inclusive 18 dB by default.
@@ -342,12 +345,14 @@ Connected elementwise region codegen, epilogues/prologues, alias views, and plan
 
 ## Autodiff (`rustymetal::grad`)
 
-Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md). Activation checkpointing (including Inkling 2 sub-layer and `msgs` checkpointing), the query-row chunked attention and `RelSinkAttention` VJPs, the explicit GeGLU VJP, and the trainer commit checks for non-finite loss or gradient norm: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
+Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md). Activation checkpointing (including Inkling 2 sub-layer and `msgs` checkpointing, Nanbeige pass-bounded replay, and Llama 4 and gpt-oss layer groups), the query-row chunked attention and `RelSinkAttention` VJPs, the explicit GeGLU VJP, and the trainer commit checks for non-finite loss or gradient norm: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
 
 ## LoRA (`rustymetal::lora`)
 
 The [LoRA contract](fp-contract/lora.md) covers PEFT config and tensor
 validation, GGUF adapter geometry and scale, and the conditions for the `B = 0` identity.
+[Architecture-specific adapter behavior](fp-contract/lora.md#architecture-specific-adapter-behavior)
+covers the MiniCPM5 query gate, Nanbeige physical block reuse, and gpt-oss expert bias and Fast fusion guards.
 
 Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, and AdamW finite-value checks: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, PEFT warm-start via `--init-adapter`, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
 

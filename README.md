@@ -294,7 +294,7 @@ For streamed GLM-5.4 low-rank discovery, see [`wsp discover`](docs/CLI_WSP.md#8-
 - [Vision input (`--mmproj`)](docs/VISION.md) — image decoding, projector encoders, how image embeddings enter Qwen4 and Gemma 4, parity numbers
 - [Performance matrix vs llama.cpp](docs/PERFORMANCE_MATRIX.md) — repeatable prefill / decode matrix on the local models (`scripts/bench_matrix.py`), baseline and MLA decode profile
 - [Inference & long context](docs/inference.md) — safetensors & GGUF loading, BERT embeddings, KV cache modes, memory limits
-- [LoRA, QLoRA & merging](docs/lora.md) — `bf16` LoRA vs QLoRA, DoRA, LoRA+, IA³, DPO, `lora-merge`, full fine-tuning
+- [LoRA, QLoRA & merging](docs/lora.md) — adapter and preference training, including checkpointed adapter training on MiniCPM5, Nanbeige, Llama 4, and gpt-oss, plus dense merging and full fine-tuning
 - [Unsloth & PEFT interop](docs/unsloth.md) & [PEFT technical reference](docs/LORA_INTEROP.md) — exchanging adapters and merged checkpoints with HF `peft` and Unsloth
 - [Mixture of experts](docs/moe.md) — MoE safetensors & GGUF loading, routing, and MoE LoRA / QLoRA
 - [Hybrid linear attention](docs/LINEAR_ATTENTION.md) — Qwen3.5 `GatedDeltaNet` recurrence, checkpointing, and LoRA backward

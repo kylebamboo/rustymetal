@@ -17,8 +17,13 @@ the attention output gate's tensor layout, the tokenizer and the tool-call famil
   selected ids divided by their sum (`expert_weights_norm`) times `expert_weights_scale` (3.66), plus the shared
   expert (SiLU MLP of width 512, ungated). `exp_probs_b` stays f32 under any activation dtype. Block 0 is a dense SiLU MLP (8192). This is the V3 routing of
   `moe::route_v3`. `expert_gating_func` must be sigmoid (2, or absent); softmax and grouped selection are refused.
-- Refused: sliding windows, partial RoPE, RoPE scaling; LoRA / IA3 adapters (the gated `q_proj` has twice the
-  width the adapter geometry assumes), reported as "MiniCPM5 (gated attention)".
+- Refused: sliding windows, partial RoPE, and RoPE scaling.
+- LoRA, DoRA and IA³ use `Module::dims_for_model` to size each `q_proj` from the loaded
+  layer (`2 * H * head_dim` output rows with the gate, `H * head_dim` without it).
+  Adapted MoE layers keep `route_v3` for the sigmoid router and its selection bias.
+  MiniCPM5 uses generic activation checkpointing. GGUF merge refuses this architecture
+  because `attn_q` / `attn_gate` un-interleaving is unimplemented.
+  [Adapter contract](fp-contract/lora.md#architecture-specific-adapter-behavior).
 
 ## 2. Tokenizer
 

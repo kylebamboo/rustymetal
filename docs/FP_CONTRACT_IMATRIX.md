@@ -124,6 +124,14 @@ float-to-integer cast. `Imatrix::quant_weights()` uses `1.0` for a GGUF matrix w
 non-positive count. The [WSP verifier](FP_CONTRACT_WSP.md#125-post-edit-quantisation-verification-float-gguf-references--activation-weighted-pooled-snr-wspverify_quant)
 requires a positive count for each selected matrix.
 
+`Imatrix::to_gguf_bytes` and `to_legacy_bytes` reject non-finite `in_sum2` values and
+then values strictly below `0.0` with `Error::InvalidArgument` naming the entry.
+`-0.0` is accepted, and the signed GGUF `in_sum` field may be negative. The readers
+retain raw `in_sum2` values. Whole-file `quantize` checks the *derived* weight map from
+`Imatrix::quant_weights()` before encoding tensors or writing output. It first rejects
+non-finite weights, then weights strictly below `0.0`, with `Error::Format` naming the
+entry. The GGUF fallback for a non-positive count produces `1.0` before validation.
+
 Entries are keyed by canonical llama.cpp GGUF weight names so `Imatrix::quant_weights()` matches
 `quantize_gguf` (whether the imatrix was collected from an HF safetensors directory or a GGUF file):
 

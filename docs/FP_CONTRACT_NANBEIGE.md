@@ -35,15 +35,17 @@ The loop (`modeling_nanbeige.py`, `NanbeigeModel.forward`; the reference's `buil
 
 The file must carry no MoE (`expert_count`), no sliding window below the context length, no partial RoPE
 (`rope.dimension_count` other than the head size) and no RoPE scaling or `rope_freqs.weight`; each is refused
-when the file is opened, like every contracted tag. These need one weight set per logical layer and are
-refused with a message naming Nanbeige:
+when the file is opened. Dense adapter merging, full fine-tuning, residual taps, steering and
+control vectors, `imatrix` collection, rank-k abliteration export, and `excise_model` refuse looped
+Nanbeige. `forward_batch_decode` falls back to per-slot forwards.
 
-- LoRA / IA3 adapters, merging, `--lora` in `serve`, DPO and full fine-tuning (an adapter or an update per
-  logical layer would no longer be the model the file describes);
-- residual taps, steering and control vectors (`hidden_states_at`, `steer`, `abliterate` probing), whose
-  layer indices would address logical layers of shared blocks;
-- `imatrix` collection and `excise_model` (one tensor serves two layers' activations);
-- `forward_batch_decode` falls back to per-slot forwards (the batched kernel assumes one block per KV slot).
+LoRA, DoRA and IA³ use physical adapter slots. Forward lookup wraps the logical layer index
+modulo the physical block count. The same saved adapter can be used in training, generation, or
+serving. AdamW scales reused layer parameters and their saved norms by `1 / loops`. Saved final
+norm uses the same scaling when `skip_loop_final_norm` is false. See
+[loop learning rates](FP_CONTRACT_DORA.md),
+[Nanbeige replay](FP_CONTRACT_GRAD_CHECKPOINT.md#13-nanbeige-pass-bounded-checkpointing), and
+[preference training](FP_CONTRACT_DPO.md).
 
 ## 3. Tests
 

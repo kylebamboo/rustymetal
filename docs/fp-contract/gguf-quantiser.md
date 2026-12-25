@@ -22,8 +22,10 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
   scale would overflow (`f16(d)` infinite, e.g. a Q8_0 block with `amax > 65504·127`) is an error, and so is a
   sub-block whose scale search overflows to NaN (possible only for inputs far beyond any f16 scale). Optional
   per-value importance weights `qw` (one per input value; from an imatrix) select the weighted path below;
-  Q8_0 ignores them as llama.cpp does. A non-finite or strictly negative weight (`< 0.0`) is an error
-  (`-0.0` is accepted); subnormal weights are kept.
+  Row encoders that call `prepare_weights` reject non-finite or strictly negative weights
+  (`< 0.0`), accept `-0.0`, and keep subnormal weights. The Q8_0 row encoder checks only
+  the optional slice length and ignores its values. Whole-file `quantize` validates
+  the derived importance map before selecting any tensor's row encoder.
 - **`nearest_int(v)`** = `(bits(add(v, 12582912.0)) & 0x7fffff) - 0x400000` as i32 (round half to even for
   `|v| ≤ 2^22 - 1`; llama.cpp asserts that range in debug builds and computes the same bits otherwise).
   `clamp(l, a, b)` = `max(a, min(b, l))` in integers.
@@ -121,7 +123,7 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
   clamp, `ls = min(63, Ls_j)` and `lm = min(63, Lm_j)` before packing (Q4_K's impl has no `min`), packed as Q5_K.
 - **Weights from an imatrix** (llama-quantize's `quant_weights`; `rustymetal::imatrix`): for a tensor with rows of
   K values, `qw` of column c is `div(in_sum2[c], f32(count))` (GGUF imatrix; `count` = the entry's `counts`
-  rounded to an integer; a zero count gives 1) or `div(sums[c], f32(ncall))` (legacy `.dat`; ncall 0 gives
+  rounded to an integer; a non-positive count gives 1) or `div(sums[c], f32(ncall))` (legacy `.dat`; ncall 0 gives
   `sums[c]`), the same for every row.
 - **Equivalences that are not mutants.** `div(sum_x2, 32)` and `mul(sum_x2, 2^-5)` are identical; so are
   `-(a·b)` and `a·(-b)`, and `div(-32, mx)` and `-div(32, mx)`. The two candidate grids are fusion-independent:

@@ -12,6 +12,10 @@ reference-model weights**.
 A proposed DPO update with a non-finite reported loss or gradient norm returns
 `Error::Internal` before committing the adapter, optimizer, or dropout step.
 See [trainer commit checks](FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
+With activation checkpointing enabled, or on Nanbeige with `loops > 1`,
+`DpoTrainer::eval_batch_grad` runs the chosen and rejected backwards separately and adds the
+rejected cotangent to the chosen cotangent in that order (`rejected + chosen`). See the
+[sequential reduction schedule](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward).
 
 ## 1. Single-Model Zero-Extra-RAM Reference Pass (`DetachedRefGuard`)
 

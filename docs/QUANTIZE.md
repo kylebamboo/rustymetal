@@ -388,6 +388,10 @@ latter only if positive). ggml's `gguf_set_val_*` removes a key and appends it, 
 The pinned definitions are FP_CONTRACT "GGUF quantisation (encoder)", weighted Q4_K / Q6_K / Q5_0 /
 Q5_K and "Weights from an imatrix".
 
+Rustymetal checks all derived importance weights before encoding any output tensors.
+Both `.gguf` and `.dat` inputs fail on non-finite or strictly negative derived weights.
+[Imatrix validation](FP_CONTRACT_IMATRIX.md#4-gguf-tensor-naming--qwen35-value-head-tiling).
+
 ### Collecting an imatrix with rustymetal
 
 `rustymetal imatrix` (`examples/imatrix.rs`, `rustymetal::imatrix::collect_imatrix`; flags in

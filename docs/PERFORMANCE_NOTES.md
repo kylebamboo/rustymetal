@@ -246,9 +246,10 @@ simdgroup-local output scratch aliases the input staging arrays.
 [GGUF matmul contract](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill) · [Q6_K layout](QUANT_LAYOUT.md)
 
 Run the `bench_gguf_mm` example with positional arguments
-`[M=512] [reps=50] [label-substring] [f32|f16|bf16] [auto|mm32|mm64|act]`.
-`auto` uses Fast dispatch and includes dense fixtures, `mm32` and `mm64` force
-the selected tiled GGUF kernel, and `act` runs fused gate/up. The
+`[M=512] [reps=50] [label-substring] [f32|f16|bf16] [auto|mm32|mm64|mm64x32|act]`.
+`auto` uses Fast dispatch and includes dense fixtures. `mm32`, `mm64`, and `mm64x32` force
+a tiled GGUF kernel. The benchmark-only `mm64x32` uses a 64 × 32 output tile with `BK = 64`.
+`act` runs fused gate/up. The
 `qwen3-8b down Q4_0` fixture uses `N = 4096` and `K = 12288`.
 [Benchmark source](../crates/rustymetal/examples/bench_gguf_mm.rs)
 

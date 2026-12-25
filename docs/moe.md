@@ -258,7 +258,10 @@ A model with a shared expert (Qwen2-MoE, Qwen3.5-MoE, and Llama 4 or `qwen4exp` 
 Inkling 2 has no shared expert (its routed experts take `experts` targets); Gemma 4 adapts only
 attention and its dense MLP, so `experts` and `shared-expert` targets are refused there
 ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5). The `deepseek2` family (DeepSeek, Kimi K2,
-GLM-4.7-Flash), GLM-5, `gpt-oss`, Nemotron-H, LFM2, Nanbeige (looped shared layers) and MiniCPM5 (gated attention) refuse adapters altogether (`LlamaModel::adapter_unsupported_arch`).
+GLM-4.7-Flash), GLM-5, Nemotron-H, LFM2, and NemoChonk refuse active adapters
+(`LlamaModel::adapter_unsupported_arch`). MiniCPM5 and gpt-oss support expert adapters with
+architecture-specific routing and projection rules.
+[Adapter contract](fp-contract/lora.md#architecture-specific-adapter-behavior).
 Expert base weights (dense, MLX 4/8-bit, or GGUF), the router (`mlp.gate`), and the scalar
 `shared_expert_gate` stay frozen during LoRA training; training (including dropout, batching, gradient accumulation, and
 `modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_suite/lora/`, `tests/lora_extra/merge/`).
