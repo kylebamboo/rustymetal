@@ -453,7 +453,8 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
     `t1_moe_{gguf,dense}_mm64`), or split-K `t1_gguf_mm16_sk` followed by `t1_gguf_sk_reduce` when the split-K
     heuristic takes precedence. This requires `K % 256 == 0` and either `M <= 32` with
     `K >= 1024` and fewer than 128 `16 × 32` tiles across the batch, or
-    `32 < M <= 1024` with `K >= 4096` and fewer than 64 `64 × 64` tiles. The output must
+    `32 < M <= 1024` with `K >= 4096` and
+    `ceil(M / 64) * ceil(N / 64) * batch <= 64`. The output must
     fit a nonzero `u32` element count, with room for at least two splits under the shape
     and 4 MiB scratch limits.
   - `Prim::FastGgufAct` uses `fast_gguf_act_schedule`. The direct API requires float GPU activations of rank at least 2,

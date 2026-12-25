@@ -65,7 +65,7 @@ it in the generate arguments. See the [generate CLI reference](CLI_REFERENCE.md#
 | `-md PATH`, `--draft-model PATH`, `--model-draft PATH` | use a same-vocabulary attention-only draft model. Positive `--mtp K` conflicts with an external draft. |
 | `--draft-k N`, `--draft-max N` | set external draft depth to `1..=7` (default `4`) |
 | `--mem-budget BYTES`, `--mem-budget-mib N` | override the GGUF offload working-set budget. The byte form takes at least 1 MiB and rounds down to MiB. |
-| `--no-tune-profile` | reset to the static T1 dispatch thresholds while preserving the selected execution mode |
+| `--no-tune-profile` | use the static T1 dispatch thresholds and skip cached generation settings while preserving the selected execution mode. See [tune profiles](SERVE_TUNING.md#tier-t1-tune-profile). |
 | `--cpu` | run on the CPU reference stream |
 
 In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and

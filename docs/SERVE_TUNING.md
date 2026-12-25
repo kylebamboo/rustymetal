@@ -29,16 +29,22 @@ Measured on Apple M3 Ultra (`rustymetal serve --slots 2 --ctx-size 32768`, ~13.5
 
 ## Tier T1 tune profile
 
-Single-model decoder `serve` in `ExecMode::Fast` looks for a matching
-`tune_profile.json` at startup after loading the model. The cache path is
-`$XDG_CACHE_HOME/rustymetal/tune_profile.json` with
-`$HOME/.cache/rustymetal/tune_profile.json` as the fallback. The architecture key comes from
-GGUF `general.architecture` or the HF config's `text_config.model_type` with top-level
-`model_type` as the fallback.
+Fast decoder `serve` looks for a matching `tune_profile.json` for each model.
+The cache path is `$XDG_CACHE_HOME/rustymetal/tune_profile.json`, falling back to
+`$HOME/.cache/rustymetal/tune_profile.json`. The regular JSON file has a 4 MiB
+limit. The root must contain `"schema_version": 2` and an `entries` array.
+Schema v1 triggers the fallback warning.
 
-The regular JSON file has a 4 MiB limit. The root must contain `"schema_version": 1` and an
-`entries` array. The first entry matching `model_arch`, `chip_name`, `macos_build`,
-and the server binary's `rustymetal_git_sha` supplies a `t1_thresholds` object.
+The first entry matching all eight flat key fields supplies a `t1_thresholds` object.
+
+| Fields | Match rule |
+|---|---|
+| `chip_name`, `gpu_cores`, `wired_ram_bucket_gib` | Current host. Wired memory rounds to the nearest bucket in `{24, 48, 72, 96, 192, 384}` GiB, with `0` for unknown. |
+| `macos_build`, `rustymetal_git_sha` | Current OS build and binary Git SHA. |
+| `topology_key` | Header-derived architecture and subkind, logical layer count, hidden width, minimum KV heads, maximum head dimension, and dominant weight class by bytes. |
+| `draft_key` | Inventory identity: `none`, `inline_mtp`, or `sidecar:<shortlist>` when a draft-head sidecar is attached to the inventory. |
+| `serve_profile` | Requested serving profile before cached settings apply. `generate` looks up `auto`. |
+
 Omitted threshold fields take their defaults. Known fields take unsigned integers within the
 [dispatch bounds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
 The entry may also contain a `serve_knobs` object. Each field is optional. Omitted or
@@ -58,12 +64,24 @@ Causal `--embeddings` uses the loaded thresholds and skips all serving knobs. On
 match, stderr reports `serve: applied tune_profile.json (arch=…; t1=…; serve_knobs: …)`.
 The notice lists the applied settings, or `none` if no serving knob applied.
 
-A missing file or no entry for the architecture silently uses the static thresholds. A stale
-entry for that architecture, an invalid matching entry, or a read or format error falls back to
-static thresholds with `serve: ignoring tune_profile.json entry (…); using default static T1`
-on stderr. `--no-tune-profile` selects static T1 thresholds and skips all cached serving settings. The execution tier is selected independently.
-`--exact` / `--t2` and `--cpu` skip the profile. Router and bidirectional encoder CLI paths
-also use the static thresholds.
+A missing file, unavailable checkpoint inventory, or no entry for the topology,
+draft, and requested profile silently selects static thresholds. A host or
+build mismatch for that combination, an invalid matching entry, or a read or
+format error selects static thresholds with `serve: ignoring tune_profile.json entry (…); using default static T1`
+on stderr. `--no-tune-profile`, `--exact` / `--t2`, and `--cpu` bypass lookup.
+Bidirectional encoder CLI paths use static thresholds.
+
+Router admission resolves the profile for the individual model before reserving
+memory and passes that same result into the load. Explicit settings from
+`--models-config` take precedence over cached knobs. Each loaded decoder uses its
+own thresholds during setup and coordinator work. See [router admission](SERVE_ROUTER.md).
+
+Fast `generate` uses the matched thresholds and can apply cached
+`prefill_chunk`, `kv_quant`, and positive `spec_k`. Explicit chunk, KV, and
+MTP settings take precedence. `--low-mem` skips cached chunk and KV settings.
+Tuned MTP requires a loaded inline head and is skipped with an adapter, fused
+adapter, external draft, or selected TQ4-family KV. Tuned TQ4 requires a valid
+model cache and is skipped with positive MTP, an external draft, or latent KV bypass.
 
 ### Generating a tune profile
 
@@ -88,16 +106,18 @@ The timed panel uses matched prefixes of 6, 12, and 40 tokens and a long prefix 
 1,280 tokens. The long length is capped at `ctx_len - (decode_steps + 8)` with saturating
 arithmetic and a 40-token floor. The six-token prompt targets the eligible GGUF QMV/GEMM
 boundary, so the GGUF search uses `t1_gemm_min_m` candidates `5` and `8`. The
-non-GGUF candidates are `5`, `8`, `12`, and `16`. The two mm64 thresholds each use
-`24`, `32`, `48`, and `64`. The flash decode split-K target uses `128`, `256`,
+non-GGUF candidates are `5`, `8`, `12`, and `16`. The GEMM mm64 threshold uses `24`, `32`, `48`, and `64`. For GGUF the
+fused activation mm64 threshold uses the same candidates. The flash decode split-K target uses `128`, `256`,
 and `512`. The SLC strip budget stays at zero.
 
 The harness tries eligible KV choices `none` and `tq4`, slots `1`, `2`, and `4`
 within the slot cap, and prefill chunks `64`, `128`, `256`, `512`, and `1024`.
 It preallocates a KV cache per active slot, prefills the long prompt in each slot, and
 steps the slots in sequence. Gemma 4 with PLE or KV sharing is pinned to one slot.
-The live harness rejects speculative `spec_k` and `pruned_draft_head` candidates with
-`unwired_live_harness`. The output entry records the final `t1_thresholds` and `serve_knobs` for startup.
+TQ4 candidates require an admitting header KV capability and are excluded when
+the checkpoint has inline MTP or the current depth is positive. The CLI excludes
+`spec_k` and `pruned_draft_head` from the live search because the evaluator has
+no speculative arms. The output entry records the final `t1_thresholds` and `serve_knobs` for startup.
 
 Each candidate must pass the following checks before promotion.
 
@@ -123,8 +143,8 @@ Before live model load, the CLI checks both output paths. Existing symlink or
 non-regular targets are refused. For each path, the nearest existing ancestor of its
 parent must be a real directory. The check creates no directories. Candidate decisions
 are appended to the ledger as JSONL. On success the command replaces the matching
-schema-v1 entry using a synced sibling temporary file and rename. Other entries from
-a readable, in-limit schema-v1 profile are preserved, and the new profile must fit
+schema-v2 entry using a synced sibling temporary file and rename. Other keys from
+a readable, in-limit schema-v2 profile are preserved. The new profile must fit
 within 4 MiB.
 
 ## Header-only memory sizing API
@@ -132,13 +152,18 @@ within 4 MiB.
 `rustymetal::preflight::autotune::ModelByteInventory::from_path` reads GGUF and
 safetensors metadata without mapping weight payloads or running GPU probes. It estimates
 resident weights, separating host-only PLE bytes, and tracks logical loop visits, routed expert
-pools, MTP/NextN weights, and attention KV and recurrent-state geometry.
+pools, MTP/NextN weights, and attention KV and recurrent-state geometry. Attention
+accounting covers Gemma 4 donor layers with distinct global and sliding-window
+dimensions, GLM-5 KDA layer visits including loop repeats, and the GGUF NemoChonk
+indexer cache (`4 * indexer_key_length` bytes per cached layer and token).
 
 `solve_knobs` uses that inventory and caller-supplied host facts to estimate serving settings.
 It tries to fit the target context by reducing slots first, then tries a shorter context with one
 slot if necessary. It returns a slot count, context size, draft depth capped at four, KV choice,
-and a prefill chunk in `{64, 128, 256, 512, 1024}`. TQ4 requires caller support and eligible
-geometry and is excluded for MLA and when MTP or an external draft is active. Chunk sizing uses
+and a prefill chunk in `{64, 128, 256, 512, 1024}`. A raw TQ4 byte estimate describes
+storage geometry. Selecting TQ4 also requires caller support and, for inventories
+with a topology key, an admitting `arch_caps.kv_quant_cap`. The solver excludes TQ4
+for MLA or active MTP or external drafting. Chunk sizing uses
 scratch headroom and an optional estimated latency ceiling, with 64 as the minimum fallback.
 Callers use this library estimate separately from the server's startup tune-profile loading.
 

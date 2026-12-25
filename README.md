@@ -197,8 +197,8 @@ rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-d
 
 ### Dual-Mode Execution (`Fast / T1` default vs `--exact` / `--t2`)
 
-Single-model Fast decoder serving can load T1 dispatch thresholds and compatible serving settings from a [matched tune profile](docs/SERVE_TUNING.md#tier-t1-tune-profile). Explicit settings take precedence.
-Pass `serve --no-tune-profile` to use static T1 thresholds and skip cached serving settings.
+Fast single-model and router decoder serving can load per-model T1 dispatch thresholds and compatible settings from a [matched schema-v2 tune profile](docs/SERVE_TUNING.md#tier-t1-tune-profile). Explicit settings take precedence.
+Use `serve --no-tune-profile` or the router model field `"no_tune_profile": true` to use static T1 thresholds and skip cached serving settings.
 Generate a profile with the opt-in [`rustymetal tune` command](docs/CLI_REFERENCE.md#99-rustymetal-tune), which measures Fast-tier schedules.
 
 Production inference CLIs (`serve`, `generate`, `bench-*`, `eval-ppl`, `long-context`) default to **`ExecMode::Fast`** (Apple Silicon `simdgroup_matrix` 8×8 dense/GGUF/MoE/Flash-Attention prefill kernels isolated under `crates/kernels/src/msl/fast/`). Pass **`--exact`** or **`--t2`** (identical code path) for `0-ULP` `GPU == CPU` bit-identity (`2–3×` slower on GEMM-heavy prefill). Library APIs, training (`lora-train`, `dpo-train`, `full-train`, `imatrix`), autodiff, and all 95+ T2 tests remain **`ExecMode::Exact`** by default.
@@ -265,6 +265,7 @@ and export patched single-file GGUF checkpoints.
 The Rust [MLA and KDA readout edit path](docs/CLI_WSP.md#mla-and-kda-readout-edits)
 covers DeepSeek2, non-looped GLM-5, and KimiLinear.
 
+Rust sessions also support [Nemotron-H and LFM2 readout edits](docs/CLI_WSP.md#nemotron-h-and-lfm2-readout-edits) and single-file GGUF writeback.
 For streamed GLM-5.4 low-rank discovery, see [`wsp discover`](docs/CLI_WSP.md#8-cli-rustymetal-wsp-discover).
 
 ## Runtime, memory pool & profiling API (`rustymetal` & `rustymetal::alloc`)

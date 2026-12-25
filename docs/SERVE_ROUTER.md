@@ -45,9 +45,12 @@ path, is refused at startup with an error naming the flag and the file field to 
 
 Every model with `preload: true` (the default) is loaded before the port accepts requests; startup
 fails if their estimates together exceed the memory budget. Models default to `ExecMode::Fast`
-(`"exact": true` or `--exact` for T2). Router CLI startup uses static T1 thresholds for
-every model. Per-model `no_tune_profile` is accepted in the file and defaults to `false`.
-Use that field in place of the CLI flag with `--models-config`. See [tune profiles](SERVE_TUNING.md#tier-t1-tune-profile).
+(`"exact": true` or `--exact` for T2). Fast decoders resolve a [tune profile](SERVE_TUNING.md#tier-t1-tune-profile)
+for each admission attempt, including preloads and on-demand loads. Admission
+reserves for a cached slot increase or unquantized KV where eligible and keeps
+the configured estimate when a cached reduction depends on load-time checks.
+The load uses the same resolved profile. Explicit file settings take precedence.
+Set per-model `"no_tune_profile": true` to bypass the cache. It defaults to `false`.
 
 ## `--models-config` JSON
 

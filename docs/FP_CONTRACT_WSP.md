@@ -224,11 +224,44 @@ combine, post-FFN norms, remaining layers, and `lm_head`). `Mixer::Linear` layer
 - **Fail-closed refusals:**
   - `Error::Unsupported`: `check_tappable()` architectures (`deepseek2`, `glm5`, `nemotron_h`,
     `qwen4`, `nanbeige`, `inkling2`), plus `llama4`, `gpt_oss`, `muse`, and Gemma 4 inputs with
-    non-empty `image_spans`.
+    non-empty `image_spans`. Specialized MLA/KDA and Nemotron-H/LFM2 entry points
+    dispatch before this generic gate. See §2.4 and §5.1.
   - `Error::InvalidArgument`: empty `tokens`, `max_layers_per_pass == 0`, any `layer >= num_layers`,
     empty / unsorted / duplicate / `>= T` `query_positions` or `token_positions`, or any requested
     attention tap exceeding `ATTN_PROBE_MAX_BYTES` (512 MiB). For `attention_o_inputs_at`, the
     cap is checked per requested layer on `Q * width * sizeof(dt)`, using `Hv * Dv` for a linear layer.
+
+### 5.1 Nemotron-H and LFM2 Exact probes and residual taps
+
+These entry points index the expanded decoder block stack. Nemotron-H uses the
+original GGUF block index. LFM2 expands each physical layer into a mixer at
+`2 * layer` and an FFN at `2 * layer + 1`.
+
+- `attention_weights_at` returns `None` on non-attention blocks. It gathers
+  selected queries and keeps the full `T = tokens.len()` key axis, returning
+  `[H, Q, T]` with `key_offset = 0` even if the last query precedes the final token.
+  It multiplies grouped Q by transposed K, multiplies by `1 / sqrt(head_dim)`
+  cast to the query dtype, adds the causal mask (`+0.0` for `key <= query`,
+  `-inf` otherwise), then applies softmax over all `T` keys. The 512 MiB
+  per-layer cap uses the full key axis. LFM2 uses F32 activations.
+- `attention_o_inputs_at` gathers the Exact pre-projection input on attention,
+  Mamba2, and ShortConv blocks. FFN blocks return `None`. Head scaling and head
+  locators require a full-attention block. Use `LinearAttnOut` for recurrent
+  output projections.
+- `mlp_activations_at` captures the pre-down activation on dense, routed, or
+  shared FFN paths. A requested mixer-only block is an invalid argument.
+  LFM2 refuses an exact pre-down MoE probe when gate, up, or down experts are
+  offloaded. Nemotron-H refuses the probe when up or down experts are offloaded.
+  Nemotron-H MoE exposes router IDs, weights, routed and shared
+  activations even though its routed expert down weights cannot be edited.
+- Both `hidden_states_at` and `hidden_states_at_exact` use the Exact cacheless
+  prefix and return `[T, hidden_size]` immediately after the selected residual
+  add, before the next block's norm or the terminal norm. They preserve requested
+  order and duplicates. `forward_tapped`, `pre_mlp_states_at`, and attached
+  residual steering still refuse these architectures.
+
+[Probe and target implementation](../crates/rustymetal/src/nn/probes_nh.rs) ·
+[Synthetic regression coverage](../crates/rustymetal/tests/wsp_core/nh_mamba2_lfm2.rs)
 
 ## 6. Landed `wsp::guards` T0 Acceptance Guards (`80a7659db3e6`)
 
@@ -365,8 +398,8 @@ or a Gemma 4 PLE table. Individual operations also validate their target storage
 
 - `Error::Unsupported` if `model.adapter` is set (LoRA/IA³), `model.steer` is set (`ResidualSteer`),
   or `model.is_f32_residual()` (`--f32-residual`).
-- `Error::Unsupported` naming the architecture, in this order: `nemotron_h` (Nemotron-H),
-  GLM-5 with `config.loop_cfg.is_some()` (`GLM-5 looped`), `nanbeige` (Nanbeige), `qwen4` (Qwen4),
+- `Error::Unsupported` naming the architecture for GLM-5 with `config.loop_cfg.is_some()`
+  (`GLM-5 looped`), `nanbeige` (Nanbeige), `qwen4` (Qwen4),
   `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4), `nemochonk` (NemoChonk).
 - `Error::Unsupported` when a standard, DeepSeek2, or GLM-5 trunk layer uses
   `FeedForward::Moe(m)` with `m.sigmoid_pre_input == true`:
@@ -379,6 +412,17 @@ or a Gemma 4 PLE table. Individual operations also validate their target storage
   dense float `MoeDown` weights under the usual target and mHC rules. KDA
   refuses attention-head edits. The session resolves against trunk layers, and
   eligible mapped float readouts and down projections can be detached before mutation.
+- **Nemotron-H and LFM2 targets:** The session resolves eligible float
+  `AttnOut` (attention output), `LinearAttnOut` (Mamba2 or ShortConv output),
+  `DenseMlp` (dense down), and `SharedExpert` (shared down) by decoder block.
+  These targets use the standard readout pullbacks and session basis rules.
+  Nemotron-H refuses routed expert downs even with opt-in. LFM2 accepts
+  eligible resident float routed expert downs with opt-in and refuses routed
+  edits when gate, up, or down experts are offloaded. JSON replay checks the
+  routed target before detaching mapped float weights. `build-cov` accepts
+  dense float downs and eligible LFM2 MoE downs, and skips Nemotron-H MoE
+  in automatic selection. Explicitly selecting a mixer-only block is an
+  invalid argument.
 - **GLM-5 mHC boundary:** If `hc_mult > 1` or any layer has `attn_mhc` or
   `ffn_mhc`, the token-dependent `H_post` write gain invalidates the identity
   residual-direction pullback. `ProjectColumns`, `ProjectExpertColumns`,
@@ -898,6 +942,16 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   `general.architecture = "kimi-linear"` and uses `blk.{l}.attn_output.weight`.
   Both paths write matching float tensor bytes in their existing column order.
 
+- **Nemotron-H and LFM2 GGUF writeback:** The exporter validates
+  `general.architecture` against `nemotron_h` / `nemotron_h_moe` or
+  `lfm2` / `lfm2moe`, according to the loaded model. For Nemotron-H use
+  `b = layer`. For LFM2 use integer division `b = layer / 2`.
+  Names are `blk.{b}.attn_output.weight`, `blk.{b}.ffn_down.weight`, and
+  `blk.{b}.ffn_down_shexp.weight`; `LinearAttnOut` uses
+  `blk.{b}.ssm_out.weight` on Nemotron-H and
+  `blk.{b}.shortconv.out_proj.weight` on LFM2. Eligible LFM2 routed edits
+  write `blk.{b}.ffn_down_exps.weight`.
+
 ## 10. General Chain-Rule Invariants for Directional WSP
 
 Every WSP-enabled architecture and target that admits directional editing MUST satisfy these six invariants (verified by
@@ -1315,6 +1369,7 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   contradictory layout metadata.
 - The bundle parser enforces the safe-target allowlist. It accepts attention output,
   dense and shared-expert down projections, and post-gate SSM / KDA / GDN readouts.
+  `shortconv.out_proj` and `mamba.out_proj` resolve through the SSM output selector.
   Recurrent decay and convolution gates, MLA/DSA compression bottlenecks, mHC
   Sinkhorn biases, and unlisted targets are refused. For loaded models, bundle
   readout modules `SsmOut` and `KdaOut` resolve to `LinearAttnOut` and use the

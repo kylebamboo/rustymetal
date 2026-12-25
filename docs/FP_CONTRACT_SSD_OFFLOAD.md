@@ -199,8 +199,13 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
 - **Auto-MTP gating:** When `offloaded_moe_layers > 0` (Rung 2/3), default auto-MTP `draft_num_predict = 0`
   (respecting explicit `--mtp K` CLI override); Rungs 0–1 retain model default MTP depth.
 - **Training & WSP guards:** Reverse-mode autodiff (`vjp`/`value_and_grad`) refuses Rung 2–3 MoE offload
-  fail-closed. WSP probes run in `ExecMode::Exact` with 0-ULP parity across Rungs 0–3; WSP in-place
-  weight edits on offloaded layers require `--pin-moe-layers`.
+  fail-closed. For the same checkpoint, tokens, and probe selection, supported WSP probes use
+  the Exact schedule and match Rung 0 bit-for-bit (0 ULP) on each supported rung through Rung 3.
+  Nemotron-H refuses pre-down probes if a requested MoE layer has offloaded up or down experts.
+  LFM2 refuses the probe if its gate, up, or down experts are offloaded.
+  Routed weight edits require eligible resident float weights on LFM2 and are
+  refused on Nemotron-H. The generic WSP edit guard refuses unpinned offloaded
+  expert layers. See the [WSP probe contract](FP_CONTRACT_WSP.md#51-nemotron-h-and-lfm2-exact-probes-and-residual-taps).
 
 ### 6.4 Pinned Diagnostic & Failure Strings (Slice 2)
 - `RX_STATS=1` plan telemetry line (stderr):

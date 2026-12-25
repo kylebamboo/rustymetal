@@ -98,7 +98,7 @@ and reference math only through `ops`.
 - **New semantics go into [FP_CONTRACT.md](FP_CONTRACT.md) (the index, or the `docs/fp-contract/` / `docs/FP_CONTRACT_*.md` area file it links to) before code.**
 - **Deterministic kernel selection.** `ExecMode::Exact` (T2) uses fixed schedules and
   bypasses the T1 tune-profile cache. Normal Fast startup can load validated thresholds
-  and compatible single-model serving settings from a matching entry without running
+  and compatible generation or serving settings from a matching schema-v2 entry without running
   candidate measurements. `--no-tune-profile` selects static T1 thresholds and skips
   cached serving settings. Keep dispatch tests explicit about the selected tuple and
   boundary. Run [`rustymetal tune`](SERVE_TUNING.md#generating-a-tune-profile) explicitly

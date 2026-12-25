@@ -17,6 +17,18 @@ The prompt-mining CLI paths still use their own layer and target selection
 rules. To write back an eligible JSON edit or bundle, see
 [apply-edits](#3-cli-rustymetal-wsp-apply-edits--rustymetal-wsp-export).
 
+### Nemotron-H and LFM2 readout edits
+
+Rust sessions can edit eligible float attention outputs, Mamba2 or ShortConv
+outputs, and dense or shared FFN downs. Read-only Exact probes expose attention,
+pre-projection, pre-down, and post-block residual tensors. LFM2 WSP layer IDs are
+expanded block IDs, with mixer `2 * layer` and FFN `2 * layer + 1` for each GGUF
+layer. Rust session edits can be replayed from JSON and exported as a single-file
+CoW GGUF. LFM2 routed-expert downs require resident float weights and opt-in.
+Nemotron-H refuses routed-expert down edits. `wsp build-cov` handles dense FFNs
+and eligible LFM2 MoE layers.
+[WSP contract](FP_CONTRACT_WSP.md#51-nemotron-h-and-lfm2-exact-probes-and-residual-taps)
+
 ### Routed-expert edits and replay
 
 Sessions refuse routed-expert column projection, scaling, and low-rank updates on
@@ -94,7 +106,7 @@ rustymetal wsp auto-deloop \
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE), mixed-precision Inkling 2 HF safetensors directory (`inkling2{,_loop,_text,_loop_text}` / `Inkling2{,Loop}For*`, exempted on load; `--save-checkpoint` fails closed on mixed/quantized HF), or a single-file mixed-float `.gguf` (`is_gguf_path`: extension `gguf`, ASCII case-insensitive). Non-Inkling-2 safetensors with `quantization` or `quantization_config` (including under `text_config`) are refused: `WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported`. Attached LoRA / IA³, a residual-steer hook, `--f32-residual`, and `check_wsp_supported` architectures (Nemotron-H / LFM2, looped GLM-5, Nanbeige, Qwen4, Muse, gpt-oss, Llama 4, NemoChonk) are refused (`WSP weight editing is not supported on {arch} models`, or the matching adapter / steer / f32-residual string). Gemma 4 E2B/E4B PLE and shared-KV checkpoints pass the architecture gate. A GGUF with no float `F32`/`F16`/`BF16` target, offloaded MoE, or Gemma 4 PLE table is refused: `WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported`. `SparseMoe` with `sigmoid_pre_input` is refused (`WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input`). A resolved column whose `Linear::Dense` bias has any non-zero element is refused (`WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported`); an all-zero bias is kept. Before editing, the CLI detaches mapped float targets in the selected layer and family for every supported model. The shared WSP loader lowers the idle Metal buffer pool cap to `512 MiB` on GPU when known wired headroom is below `20 GiB` and the existing cap exceeds `512 MiB`. |
+| `--model <dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE), mixed-precision Inkling 2 HF safetensors directory (`inkling2{,_loop,_text,_loop_text}` / `Inkling2{,Loop}For*`, exempted on load; `--save-checkpoint` fails closed on mixed/quantized HF), or a single-file mixed-float `.gguf` (`is_gguf_path`: extension `gguf`, ASCII case-insensitive). Non-Inkling-2 safetensors with `quantization` or `quantization_config` (including under `text_config`) are refused: `WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported`. Attached LoRA / IA³, a residual-steer hook, `--f32-residual`, and `check_wsp_supported` architectures (looped GLM-5, Nanbeige, Qwen4, Muse, gpt-oss, Llama 4, NemoChonk) are refused (`WSP weight editing is not supported on {arch} models`, or the matching adapter / steer / f32-residual string). Gemma 4 E2B/E4B PLE and shared-KV checkpoints pass the architecture gate. A GGUF with no float `F32`/`F16`/`BF16` target, offloaded MoE, or Gemma 4 PLE table is refused: `WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported`. `SparseMoe` with `sigmoid_pre_input` is refused (`WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input`). A resolved column whose `Linear::Dense` bias has any non-zero element is refused (`WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported`); an all-zero bias is kept. Before editing, the CLI detaches mapped float targets in the selected layer and family for every supported model. The shared WSP loader lowers the idle Metal buffer pool cap to `512 MiB` on GPU when known wired headroom is below `20 GiB` and the existing cap exceeds `512 MiB`. |
 | `--prompts <file>` | required | One prompt per non-empty line; empty file refused pre-load. |
 | `--budget <10\|25\|50>` | required | Hard forward-pass budget (`10`, `25`, or `50` only); any other value refused pre-load (`exit(2)`). |
 | `--top-cols <n>` | `64` (`24` on Inkling 2 attention) | Top strictly-positive (`score > 0.0`) differential columns per candidate (`>= 1`). Omitted on Inkling 2 `--target attention`, and on `--target auto` that falls through to float `o_proj`, uses `24` (`INKLING2_ATTN_DEFAULT_TOP_COLS`). An explicit `n` always wins. |

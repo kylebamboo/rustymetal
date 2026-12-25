@@ -14,6 +14,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   geometry and share-group producers. The MoE offload schedule follows `glm_loop`
   cycles. [GLM-5 contract](docs/FP_CONTRACT_GLM5.md) · [Offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md)
 
+- Schema-v2 tune profiles key Fast settings by checkpoint topology, draft inventory, requested profile, and host and build. Router admission carries the resolved entry into the load and binds T1 thresholds per model. Fast `generate` can use compatible cached settings. [Serving tuning](docs/SERVE_TUNING.md#tier-t1-tune-profile)
+- Nemotron-H and LFM2 gain Exact WSP probes and read-only residual taps, transactional float readout editing, and CoW GGUF export. LFM2 allows opt-in edits of eligible resident float expert downs. [WSP contract](docs/FP_CONTRACT_WSP.md#51-nemotron-h-and-lfm2-exact-probes-and-residual-taps)
+- Fast GGUF prefill includes the 64-tile split-K boundary. The `bench_gguf_mm` example adds explicit kernel selection and a Qwen3 Q4_0 down-projection fixture. [GGUF schedules](docs/PERFORMANCE_NOTES.md)
 - WSP adds Exact MLA/DSA and KDA readout probes, transactional float projection edits, and checkpoint writeback for DeepSeek2, non-looped GLM-5, and KimiLinear. GLM-5 mHC refuses directional edits and MGS. [WSP contract](docs/FP_CONTRACT_WSP.md#24-exact-mla-and-kda-readout-probes)
 - Causal multimodal embeddings require explicit model position limits. The CLI refuses absent or zero limits before media file reads. BERT multimodal forward rejects zero limits and checks expanded positions before splicing. The WAV reader requires odd-sized chunks to have their pad inside RIFF. [Multimodal contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md)
 - LoRA, DPO, and full-model training refuse to commit updates with non-finite loss or gradient norm. [Trainer commit checks](docs/FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks)
