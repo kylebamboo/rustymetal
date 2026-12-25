@@ -269,7 +269,8 @@ The Rust [MLA and KDA readout edit path](docs/CLI_WSP.md#mla-and-kda-readout-edi
 covers DeepSeek2, non-looped GLM-5, and KimiLinear.
 
 Rust sessions also support [Nemotron-H and LFM2 readout edits](docs/CLI_WSP.md#nemotron-h-and-lfm2-readout-edits) and single-file GGUF writeback.
-For streamed GLM-5.4 low-rank discovery, see [`wsp discover`](docs/CLI_WSP.md#8-cli-rustymetal-wsp-discover).
+For GLM-5.4, generate a low-rank edit with [`wsp discover`](docs/CLI_WSP.md#8-cli-rustymetal-wsp-discover)
+and score loop, coda and MTP gains with [`wsp tune-loop`](docs/CLI_WSP.md#9-cli-rustymetal-wsp-tune-loop).
 
 ## Runtime, memory pool & profiling API (`rustymetal` & `rustymetal::alloc`)
 

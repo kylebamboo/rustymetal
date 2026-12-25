@@ -298,7 +298,9 @@ rustymetal serve --wsp-patch discovery.safetensors --wsp-loop-scale 0.5 model.gg
   inference overlay on the trunk and any loaded MTP targets. Safetensors
   bases require a matching W0 identity. GGUF validates factors against
   the loaded projection shapes and emits a note about the unavailable
-  Safetensors W0 identity.
+  Safetensors W0 identity. An MTP target without a loaded MTP block fails
+  startup even at zero gain. Explicit `--no-mtp` or an external draft
+  skips those targets after bundle validation.
 - For Safetensors patch files, `--wsp-scale F` defaults to `1.0`.
   `--wsp-loop-scale`, `--wsp-coda-scale` and `--wsp-mtp-scale` override it per
   region. Scale flags require a Safetensors patch file and finite values.

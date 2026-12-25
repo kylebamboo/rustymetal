@@ -498,7 +498,13 @@ uses additive trunk and MTP adapters and keys KV state by the mounted bundle
 and resolved gains.
 
 The [HF bundle directory publication contract](FP_CONTRACT_WSP.md#hf-bundle-directory-publication)
-covers stage sync, the directory rename commit point, and parent sync outcomes.
+covers stage sync, the directory rename commit point, and rollback after hard parent
+sync errors. [Streamed Exact loop tuning](FP_CONTRACT_WSP.md#15-streamed-exact-loop-tuning)
+uses a cached GLM Loop prelude, T0 forward guards and a stored edit-delta audit to
+select a scale tuple and optionally publish the winner.
+
+[JSON Schema numeric bounds](FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset)
+classify decimal endpoints exactly, with directed rounding for integer schemas.
 
 ## Intentional bit-changing spec updates
 

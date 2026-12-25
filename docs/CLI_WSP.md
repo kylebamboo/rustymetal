@@ -286,8 +286,8 @@ Unified checkpoint patcher auto-detecting `--model` (HF safetensors directory vs
   writing `wsp_patch_report.json` (`wsp_patch_digest` + per-tensor `Mxfp8FeedbackAudit`) and
   `patch_manifest.json` when `--dirty-shards-only` is set. Choose an absent or empty real output
   directory distinct from the source. The patcher syncs staged files and sidecars, then publishes
-  them together in one directory rename. A parent sync error can be reported after the complete
-  output becomes visible. [HF bundle publish contract](FP_CONTRACT_WSP.md#hf-bundle-directory-publication)
+  them together in one directory rename. A hard parent-directory sync error triggers a rollback
+  attempt after publication. [HF bundle publish contract](FP_CONTRACT_WSP.md#hf-bundle-directory-publication)
 - **`edit.safetensors` onto a mixed-float GGUF:** Applies the bundle in memory to supported float targets, then writes a single-file CoW checkpoint. This path accepts the feedback flags but uses the normal low-rank weight update.
 - **`edits.json` (v2/v3) or `session_state.json` (v1):** Replays ordered `ops[]` deterministically
   onto dense/mixed-float checkpoints (`save_patched_safetensors_with_metadata` or
@@ -600,7 +600,8 @@ the eigenvalues retained for nonfinal visits.
 
 Successful runs print JSON with the format, output path, rank, target count,
 `w0_sha256`, execution mode, slot bytes, and peak tracked accumulator bytes.
-This format has its own Rust loader, `wsp::load_lowrank_edit_v1`. Existing
+This format has its own Rust loader, `wsp::load_lowrank_edit_v1`.
+
 ### Serve a discovered low-rank overlay
 
 Mount the discovery output directly on a compatible GLM-5 server.
@@ -619,3 +620,42 @@ Use the corresponding `wsp_patch` and `wsp_*scale` fields with
 this discovery format. [Serve flags](SERVE_REFERENCE.md#weight-space-patches) ·
 [Overlay contract](FP_CONTRACT_WSP.md#1131-read-only-glm-5-serving-overlay).
 See the [discovery contract](FP_CONTRACT_WSP.md#14-streaming-contrastive-discovery-wsp-discover).
+
+## 9. CLI `rustymetal wsp tune-loop`
+
+```sh
+rustymetal wsp tune-loop --model ./glm-loop --x0 prelude.safetensors \
+  --edits discover.safetensors --out ./tuned
+```
+
+Cache the prelude at the model's `loop_start` with [`wsp cache-prelude`](#7-cli-rustymetal-wsp-cache-prelude)
+and generate the edit bundle with [`wsp discover`](#8-cli-rustymetal-wsp-discover).
+Use the same GLM Loop HF Safetensors checkpoint for all three commands.
+`tune-loop` streams an Exact baseline and evaluates every combination of the
+loop, coda and MTP scales. Scales accept comma-separated finite F32 values, which
+are sorted and deduplicated. Thresholds must be finite and non-negative.
+
+| Option | Default | Behavior |
+|---|---|---|
+| `--model DIR` | required | GLM Loop HF Safetensors checkpoint with two loop cycles and at most 28 core layers and one configured MTP block. |
+| `--x0 FILE` | required | Exact `wsp-prelude-v1` at `loop_start`, with sequence width within `loop_swa_window`. |
+| `--edits FILE` | required | Matching `wsp-lowrank-edit-v1` discovery bundle. |
+| `--out DIR` | required | Report directory outside the checkpoint directory. Export requires a new directory. |
+| `--loop-scales CSV` | `0.25,0.5,0.75,1.0` | Grid values for the repeated loop region. |
+| `--coda-scales CSV` | `0.5,1.0` | Grid values for the layers after the loop. |
+| `--mtp-scales CSV` | `0.0,0.5,1.0` | Grid values for MTP targets. |
+| `--max-kl FLOAT` | `0.08` | Maximum mean baseline-to-candidate KL in nats. |
+| `--max-router-d-js FLOAT` | `0.015` | Maximum mean router Jensen–Shannon divergence in nats. |
+| `--min-p05-snr-db FLOAT` | `10.0` | Minimum Edit-Delta p05 SNR in dB across all targets. |
+| `--export-shards` | off | Publish the winner's patched checkpoint and both reports together. |
+| `--copy-shards` | off | Force streaming copies. Requires `--export-shards`. |
+| `--cpu` | off | Use the CPU backend. The command defaults to GPU. |
+| `--skip-preflight` | off | Override memory preflight. |
+| `--trace-peak-mem` | off | Emit a peak memory trace. |
+
+By default the command atomically writes `tune_loop_report.json` with every
+candidate and the selected winner. If all candidates fail the guards, the report
+has `winner: null` and the command exits with status 1. With `--export-shards`,
+the checkpoint, `tune_loop_report.json` and `wsp_patch_report.json` publish in one
+directory rename. If there is no winner, export exits with status 1 before staging.
+[Scoring, ranking and export contract](FP_CONTRACT_WSP.md#15-streamed-exact-loop-tuning)

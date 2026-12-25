@@ -222,6 +222,11 @@ configured, DSA with `index_kpool == 1`. A shared DSA layer requires a preceding
 output is the residual after layer `slot - 1`, rounded to BF16 if necessary.
 [Prelude cache schema](FP_CONTRACT_WSP.md#13-streamed-exact-prelude-cache)
 
+For GLM Loop scale tuning, the cached slot must equal `loop_start`. The
+[streamed Exact tuner](FP_CONTRACT_WSP.md#15-streamed-exact-loop-tuning) reads
+from that residual through both loop cycles, then the coda and optional
+teacher-forced MTP.
+
 For routed layers the planner checks the router shape `[n_routed_experts, hidden_size]`,
 the optional correction-bias shape `[n_routed_experts]`, and each gate/up/down projection's
 expert count and coverage. A stacked projection must have that leading dimension.

@@ -1122,7 +1122,8 @@ The loader hashes and parses the same byte buffer from one open file.
   gains are allowed and zero gains omit the slot after validation. Missing
   MTP blocks are allowed when MTP was explicitly disabled or a separate draft
   path was selected. In that case the loader still checks factor geometry
-  within the bundle and finite values, then skips live MTP checks.
+  within the bundle and finite values, then skips live MTP checks. Otherwise,
+  an MTP target without a loaded block is refused, including at zero gain.
 - Mount requires a loaded GLM-5 backend (the internal backend also hosts
   Kimi-Linear). It refuses an F32-residual model, an installed LoRA
   adapter, or a model with WSP mutation or digest provenance. It installs a
@@ -1445,8 +1446,17 @@ The loader hashes and parses the same byte buffer from one open file.
   replacement path.
 - After the rename the patcher syncs the parent directory. `EPERM`, `EACCES`,
   `EINVAL`, `ENOTSUP` and the corresponding permission denied, invalid input or
-  unsupported error kinds produce a warning and a successful return. Other parent
-  sync failures return an I/O error after the complete output has become visible.
+  unsupported error kinds produce a warning and leave the published output in place.
+  Other parent sync failures return an I/O error and attempt rollback after publication.
+  Rollback opens the parent without following a final symlink and checks the
+  published directory's device and inode. It captures the entry with an exclusive
+  rename into a private sibling directory and checks the captured identity again.
+  If the identity matches, it unlinks the staged filenames through the captured
+  directory descriptor and attempts to remove the empty directory. If the capture
+  has a different identity, rollback attempts an exclusive restore. If the restore
+  fails, it reports the path where the captured entry was preserved. The original
+  sync error includes any rollback refusal or failure.
+  [Publication rollback](../crates/rustymetal/src/wsp/edit_bundle_staging.rs)
 
 [WSP CLI](CLI_WSP.md#rustymetal-wsp-apply-edits)
 
@@ -1578,8 +1588,9 @@ non-null `text_config` when available and the root otherwise.
 [Header-only model spec](../crates/rustymetal/src/wsp/prelude.rs) ·
 [GLM executor](../crates/rustymetal/src/wsp/prelude_glm5.rs)
 
-The writer publishes through the atomic file helper. `load_prelude` checks metadata
-and geometry before reading tensor payloads, including the model digest, architecture,
+The writer publishes through the atomic file helper. `load_prelude` reads the header
+and tensor payloads through the same open file. It checks metadata and geometry
+before reading tensor payloads, including the model digest, architecture,
 layer count, hidden size, loop window, stream count, slot range, and tensor shapes
 and dtypes. After reading `seq_lens` it rejects values greater than `S`. Prompt and
 tokenizer digests are syntax-checked provenance fields. The loader's expected model
@@ -1709,3 +1720,56 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   per target, and accepts those four provenance fields as optional.
   [Factor construction](../crates/rustymetal/src/wsp/discover_svd.rs) ·
   [Bundle writer and loader](../crates/rustymetal/src/wsp/discover_format.rs).
+
+## 15. Streamed Exact loop tuning
+
+- `wsp tune-loop` accepts GLM Loop HF Safetensors with two cycles, at most 28
+  physical loop layers and at most one configured MTP block. A configured MTP
+  block must be present. The `wsp-prelude-v1` slot must equal `loop_start` and its
+  padded sequence width must fit `loop_swa_window`. The prelude and the
+  `wsp-lowrank-edit-v1` bundle must match the checkpoint's W0 identity,
+  architecture and tokenizer digest. Bundle targets must be attention output or
+  shared-expert down projections with valid shapes and the physical layer's
+  region (`loop`, `coda`, or `mtp78`). MTP targets require a prelude width of at
+  least two. [Input validation](../crates/rustymetal/src/wsp/tune_loop_inputs.rs) ·
+  [Evaluator](../crates/rustymetal/src/wsp/tune_loop.rs)
+- The evaluator streams an unedited baseline, then one candidate per tuple of
+  loop, coda and MTP gains. It sorts and deduplicates each finite F32 axis and
+  canonicalizes signed zero. A candidate applies additive F32 factors with
+  its region gain at the Exact attention output and shared-expert down projections.
+  Each arm starts from the cached residual and owns its loop state. Pass-1 KV and
+  Top-K entries are released after their corresponding Pass-2 layer. Trunk logits
+  include `seq_lens[b]` rows per prompt. Teacher-forced MTP uses the following
+  token's embedding and includes `seq_lens[b].saturating_sub(1)` rows.
+  [Streamed forward pass](../crates/rustymetal/src/wsp/tune_loop_pass.rs)
+- Target spines support native BF16, F16 and F32, or E4M3 with MXFP8 or F32/BF16
+  block scales. The streamed forward path decodes the quantized attention output
+  and shared-expert down weights to BF16 before overlay evaluation. It rejects
+  reserved UE8M0 scale byte `0xff` and non-finite decoded values.
+  [Spine decoding](../crates/rustymetal/src/wsp/tune_loop_quant.rs)
+- The T0 KL guard averages `KL(P_base || Q_candidate)` in nats over the combined
+  aligned trunk and MTP rows, with equal weight per row. The router guard compares
+  mean sparse Jensen–Shannon divergence in nats on aligned valid routed rows,
+  using Jaccard and TV limits of `0` and `1`. Both absent route sets yield zero
+  divergence. The separate export audit patches scratch copies of the on-disk
+  target and its scales. It scales each P entry by the gain in F64, accumulates
+  the products with Q in rank order, and compares the resulting ideal edit to the
+  stored edit column by column. The guard uses the minimum target p05 SNR in dB.
+  A zero gain or an all-zero factor contributes positive infinity.
+  [Forward guards](../crates/rustymetal/src/wsp/tune_loop_pass.rs) ·
+  [Stored edit audit](../crates/rustymetal/src/wsp/tune_loop_quant.rs)
+- A passing arm has finite mean KL at or below the KL ceiling, passes the router
+  guard and meets the SNR floor. The winner maximizes the F64 sum of the F32
+  gains, then prefers lower KL, lower router divergence, higher SNR, and the
+  lexicographically smaller `(loop, coda, MTP)` tuple. Report schema v1 stores
+  `exec_mode = "exact"`, W0 identity, thresholds, `peak_kv_banks`, candidates and
+  the winner or `null`. A positive infinite candidate SNR is represented as
+  `min_p05_snr_db: null` with `min_p05_snr_db_unbounded: true`.
+  [Ranking and report](../crates/rustymetal/src/wsp/tune_loop.rs)
+- Export stages the winner's patched shards and both reports together. It uses
+  the retained shard and tokenizer descriptors and the captured config and
+  optional index bytes. Descriptor stamps and source paths are rechecked after
+  evaluation and before publication. The output follows the
+  [HF bundle directory publication](#hf-bundle-directory-publication) rules.
+  [Scored checkpoint](../crates/rustymetal/src/wsp/tune_loop_checkpoint.rs) ·
+  [CLI](CLI_WSP.md#9-cli-rustymetal-wsp-tune-loop)

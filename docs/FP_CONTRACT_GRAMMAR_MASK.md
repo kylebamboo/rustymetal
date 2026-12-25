@@ -59,7 +59,25 @@ Reasoning models emit free-form chain-of-thought tokens inside a model-specific 
      - The compiler counts schema depth from zero at the root and returns `Error::Unsupported` above depth 32. Non-object, non-boolean nodes and the unsatisfiable `false` schema return `Error::InvalidArgument`.
      - Local `$ref` resolves `#/` paths through object keys, including `$defs` and `definitions`, with `~1` decoded to `/` and `~0` to `~`. An unresolved path or non-string `$ref` returns `Error::InvalidArgument`. External, non-root, and cyclic references return `Error::Unsupported`.
      - The compiler checks `minItems` and `maxItems` only on nodes it compiles as arrays. An untyped node with only these bounds falls through to `json-any`. For array nodes, omitted and JSON `null` values have the same defaults. `minItems` defaults to zero and `maxItems` stays unset. Each supplied non-null bound must be a JSON number written as plain digits that fit in `u64`. A negative sign, fraction, exponent, other JSON type, or `u64` overflow returns `Error::InvalidArgument`. A successfully parsed bound above 32 or `maxItems < minItems` returns `Error::Unsupported`.
-     - String and numeric bounds (`grammar/bounds.rs`, `BOUND_KEYWORDS`): `minLength` / `maxLength` are enforced on `"type": "string"` (non-negative integers, each `<= MAX_STR_BOUND` = `65_536`; `maxLength < minLength` is `Error::InvalidArgument`; both absent keeps `json-string`). `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum` are enforced on `"type": "integer"` (exact `i64`; an exclusive endpoint steps by `±1`, and overflow is `Error::Unsupported`) and on `"type": "number"` only when the bound is an exact integer (`|f| >= MAX_SAFE_F64_INT` = `2^53` on the `f64` path, or a fractional value such as `0.5`, is `Error::Unsupported`). `reject_bounds` refuses those six keywords on an untyped schema and on `const`, `enum`, `anyOf`, and `oneOf`.
+     - String bounds `minLength` and `maxLength` take non-negative integers up to 65,536 on
+       `"type": "string"`. A maximum below the minimum returns `Error::InvalidArgument`.
+     - Numeric bounds `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum` first
+       accept plain integer text that fits in `i64`. The fallback classifies the original decimal or
+       exponent text exactly. It refuses a magnitude at or above `2^53` with `Error::Unsupported`.
+       On `"type": "integer"`, fractional lower bounds round up and fractional upper bounds round
+       down, whether inclusive or exclusive. Integral exclusive bounds step by `+1` for a lower
+       bound or `-1` for an upper bound, with `Error::Unsupported` on overflow. The compiler
+       intersects the effective intervals and returns `Error::InvalidArgument` if the intersection
+       is empty. On `"type": "number"`, endpoints must be exactly integral and exclusivity is
+       applied directly to the endpoint. Fractional endpoints return `Error::Unsupported`.
+       [Bound compilation](../crates/rustymetal/src/grammar/bounds.rs) ·
+       [Exact decimal classification](../crates/rustymetal/src/grammar/decimal_bound.rs)
+     - JSON `null` counts as absent for all six string and numeric bound keywords.
+       `reject_bounds` refuses non-null occurrences on `const`, `enum`, `anyOf`, `oneOf` and
+       nodes that would otherwise fall through to `json-any`. Nodes compiled as objects or arrays,
+       including through inferred types, bypass these checks. A node compiled through `$ref`
+       delegates to the referenced schema and ignores sibling string and numeric bounds.
+       [Schema dispatch](../crates/rustymetal/src/grammar/json_schema.rs)
      - Bounded inter-token JSON whitespace (`<= 4` consecutive whitespace bytes between structural tokens) prevents infinite whitespace degeneration.
      - **Fail-Closed Refusal:** A keyword in `UNSUPPORTED_KEYWORDS` (`grammar/json_schema.rs`) that is present and not JSON `null` is **refused upfront** with `Error::Unsupported` / HTTP `400 invalid_request_error` naming the keyword. The live set is `pattern`, `format`, `allOf`, `not`, `if`, `then`, `else`, `patternProperties`, `multipleOf`, `uniqueItems`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `contains`, `unevaluatedProperties`, `unevaluatedItems`. A JSON `null` value of one of those keywords is ignored.
 

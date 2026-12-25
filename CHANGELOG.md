@@ -7,6 +7,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `wsp tune-loop` evaluates GLM Loop, coda and MTP gains from a cached Exact prelude.
+  It writes the candidate scores and can publish a checkpoint patched with the
+  winning gains. [WSP CLI](docs/CLI_WSP.md#9-cli-rustymetal-wsp-tune-loop)
 - `prune fold-gates` folds pre-output attention gates on Muse-Glimmer and MiniCPM5 GGUFs and Qwen3.5 HF Safetensors under Exact per-layer and cumulative KL limits. [Prune CLI](docs/CLI_REFERENCE.md#85-rustymetal-prune-fold-gates)
 - `serve --wsp-patch` mounts `wsp-lowrank-edit-v1` on GLM-5 GGUF and HF Safetensors, including live MTP projection targets. Region gains are configurable and part of the KV namespace. [Serving reference](docs/SERVE_REFERENCE.md#weight-space-patches)
 
@@ -92,6 +95,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Bounded JSON Schema integers round fractional lower endpoints up and upper
+  endpoints down from the exact decimal text. Bounded `number` schemas require
+  integral endpoints. [Grammar contract](docs/FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset)
+- HF WSP bundle publication attempts descriptor-relative rollback after a hard
+  parent-directory sync failure. [Publication contract](docs/FP_CONTRACT_WSP.md#hf-bundle-directory-publication)
 - Inkling 2 Exact relative-sink attention keeps 32-key PV tiles across a wrapped KV seam,
   preserving the logical order of the FMA chain. [Inkling 2 contract](docs/FP_CONTRACT_INKLING2.md)
 - The static serving solver accounts for KV backing and decode traffic separately, including
