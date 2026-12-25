@@ -82,7 +82,6 @@ pub fn rel_sink_attention_vjp(
         || hkv == 0
         || !h.is_multiple_of(hkv)
         || d == 0
-        || tk > cap
         || ext == 0
         || k_store.device() != dev
         || v_store.device() != dev
@@ -108,6 +107,36 @@ pub fn rel_sink_attention_vjp(
             if need_v { Some(zeros(v_store.shape(), dt, dev)?) } else { None },
             if need_rt { Some(zeros(rel_table.shape(), Dtype::F32, dev)?) } else { None },
         ]);
+    }
+
+    if tk > cap {
+        let first = tk - cap;
+        if cap == 0 || window == 0 || (offset as usize + 1).saturating_sub(window as usize) < first {
+            return Err(shape_err());
+        }
+        let seam = first % cap;
+        let rotate = |a: &Array, seam: usize| -> Result<Array> {
+            if seam == 0 {
+                return Ok(a.clone());
+            }
+            Array::try_concatenate(&[&a.try_slice(2, seam, cap)?, &a.try_slice(2, 0, seam)?], 2)
+        };
+        // Keep key columns aligned to the flat 256-lane reduction. The padded rows
+        // were evicted and are outside every VJP tile's visible window.
+        let pad = first & 255;
+        let linearize = |a: &Array| -> Result<Array> {
+            let a = rotate(a, seam)?;
+            if pad == 0 { return Ok(a); }
+            Array::try_concatenate(&[&zeros(&[b, hkv, pad, d], dt, dev)?, &a], 2)
+        };
+        let mut grads = rel_sink_attention_vjp(
+            q, &linearize(k_store)?, &linearize(v_store)?, rel_table, g,
+            cap + pad, offset - (first - pad) as u32, window, extent, need,
+        )?;
+        for grad in grads[1..3].iter_mut().flatten() {
+            *grad = rotate(&grad.try_slice(2, pad, cap + pad)?, (cap - seam) % cap)?;
+        }
+        return Ok(grads);
     }
 
     // Upfront atomic tile geometry & overflow / F32 exact-integer validation.

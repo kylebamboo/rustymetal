@@ -15,10 +15,6 @@ struct T1RelSinkParams {
     ulong rt_off;
 };
 
-inline uint t1_rel_sink_row(uint pos, uint ring) {
-    return ring == 0u ? pos : pos % ring;
-}
-
 
 template <typename QT, typename KVT, uint D>
 [[kernel]] void t1_attn_rel_sink_prefill(
@@ -92,6 +88,8 @@ template <typename QT, typename KVT, uint D>
 
     const uint first = P.ring != 0u && P.tk > P.ring ? P.tk - P.ring : 0u;
     for (uint k0 = k_start; k0 < k_end; k0 += BC) {
+        const uint tile_first = max(k0, first);
+        const uint tile_row = P.ring == 0u ? tile_first : tile_first % P.ring;
         simdgroup_float8x8 s_acc[4];
         _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
             s_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -102,7 +100,9 @@ template <typename QT, typename KVT, uint D>
                 const uint r = idx / DC;
                 const uint c = idx % DC;
                 const uint gk = k0 + r;
-                KVs[r][c] = (gk >= first && gk < P.tk) ? half(t1_to_f32(K[k_base + ulong(t1_rel_sink_row(gk, P.ring)) * D + d0 + c])) : half(0.0h);
+                const uint row = tile_row + (gk - tile_first);
+                const uint pk = P.ring != 0u && row >= P.ring ? row - P.ring : row;
+                KVs[r][c] = (gk >= first && gk < P.tk) ? half(t1_to_f32(K[k_base + ulong(pk) * D + d0 + c])) : half(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -186,7 +186,9 @@ template <typename QT, typename KVT, uint D>
                 const uint r = idx / DC;
                 const uint c = idx % DC;
                 const uint gk = k0 + r;
-                KVs[r][c] = (gk >= first && gk < P.tk) ? half(t1_to_f32(V[v_base + ulong(t1_rel_sink_row(gk, P.ring)) * D + d0 + c])) : half(0.0h);
+                const uint row = tile_row + (gk - tile_first);
+                const uint pk = P.ring != 0u && row >= P.ring ? row - P.ring : row;
+                KVs[r][c] = (gk >= first && gk < P.tk) ? half(t1_to_f32(V[v_base + ulong(pk) * D + d0 + c])) : half(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -242,6 +244,150 @@ RX_T1_RELSINK_ALL_D(f32_kvbf16, float, bfloat)
 // hoists the loop-invariant `RT[extent]` tail, skips `o_sg` rescaling when `m_tile <= m_sg`, defers
 // `V` loads until after `K` dot products, and writes per `(row, split)` partials in the exact layout
 // consumed by untouched pass 2 `t1_attn_rel_sink_decode_reduce_*`.
+template <typename KVT, uint D, uint G_BLK, bool RING>
+inline __attribute__((always_inline)) void t1_rel_sink_grouped_keys(
+    device const KVT* K, device const KVT* V, device const float* RT, constant T1RelSinkParams& P,
+    uint k_lo, uint k_hi, uint q_abs, uint sg_id, uint lane, ulong k_base, ulong v_base,
+    uint nh, bool head_lane, ulong my_rt_base, float my_rt_tail,
+    thread float (*qv)[D / 32u], thread float (*o_sg)[D / 32u],
+    thread float& my_m, thread float& my_l
+) {
+    constexpr uint EPT = D / 32u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float NEG_LARGE = -3.402823466e+38f;
+    uint kp = k_lo + sg_id * 2u;
+    uint row = RING ? kp % P.ring : 0u;
+    const uint step = RING ? 8u % P.ring : 0u;
+    for (; kp + 1u < k_hi; kp += 8u) {
+        const uint pk = RING ? row : kp;
+        const uint pk1 = RING && pk + 1u == P.ring ? 0u : pk + 1u;
+        const vec<KVT, EPT> k0 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(pk) * D)[lane];
+        const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(pk1) * D)[lane];
+        const uint dist0 = q_abs - kp;
+        const uint dist1 = dist0 - 1u;
+
+        float my_s0 = NEG_LARGE;
+        float my_s1 = NEG_LARGE;
+        _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
+            if (g < nh) {
+                float d0 = 0.0f;
+                float d1 = 0.0f;
+                _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                    d0 = fma(qv[g][i], float(k0[i]), d0);
+                    d1 = fma(qv[g][i], float(k1[i]), d1);
+                }
+                const float sum0 = simd_sum(d0);
+                const float sum1 = simd_sum(d1);
+                if (lane == g) {
+                    my_s0 = sum0;
+                    my_s1 = sum1;
+                }
+            }
+        }
+
+        float my_a = 1.0f;
+        float my_p0 = 0.0f;
+        float my_p1 = 0.0f;
+        ushort my_skip = 1u;
+        if (head_lane) {
+            const float b0 = (dist0 < P.extent) ? RT[my_rt_base + dist0] : my_rt_tail;
+            const float b1 = (dist1 < P.extent) ? RT[my_rt_base + dist1] : my_rt_tail;
+            const float s0 = my_s0 * P.scale + b0;
+            const float s1 = my_s1 * P.scale + b1;
+            const float m_tile = max(s0, s1);
+            if (my_l > 0.0f && m_tile <= my_m) {
+                my_p0 = fast::exp2((s0 - my_m) * LOG2E);
+                my_p1 = fast::exp2((s1 - my_m) * LOG2E);
+                my_l += my_p0 + my_p1;
+            } else {
+                my_skip = 0u;
+                const float new_m = (my_l > 0.0f) ? max(my_m, m_tile) : m_tile;
+                my_a = (my_l > 0.0f) ? fast::exp2((my_m - new_m) * LOG2E) : 0.0f;
+                my_p0 = fast::exp2((s0 - new_m) * LOG2E);
+                my_p1 = fast::exp2((s1 - new_m) * LOG2E);
+                my_l = fma(my_l, my_a, my_p0 + my_p1);
+                my_m = new_m;
+            }
+        }
+
+        const vec<KVT, EPT> v0 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(pk) * D)[lane];
+        const vec<KVT, EPT> v1 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(pk1) * D)[lane];
+
+        _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
+            if (g < nh) {
+                const float p0 = simd_shuffle(my_p0, ushort(g));
+                const float p1 = simd_shuffle(my_p1, ushort(g));
+                if (simd_shuffle(my_skip, ushort(g)) != 0u) {
+                    _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                        o_sg[g][i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[g][i]));
+                    }
+                } else {
+                    const float a = simd_shuffle(my_a, ushort(g));
+                    _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                        o_sg[g][i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[g][i] * a));
+                    }
+                }
+            }
+        }
+        if (RING) {
+            row = row >= P.ring - step ? row - (P.ring - step) : row + step;
+        }
+    }
+
+    if (kp < k_hi) {
+        const uint pk = RING ? row : kp;
+        const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(pk) * D)[lane];
+        const uint dist = q_abs - kp;
+        float my_sc = NEG_LARGE;
+        _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
+            if (g < nh) {
+                float d = 0.0f;
+                _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                    d = fma(qv[g][i], float(kr[i]), d);
+                }
+                const float sum = simd_sum(d);
+                if (lane == g) {
+                    my_sc = sum;
+                }
+            }
+        }
+        float my_a = 1.0f;
+        float my_p = 0.0f;
+        ushort my_skip = 1u;
+        if (head_lane) {
+            const float bias = (dist < P.extent) ? RT[my_rt_base + dist] : my_rt_tail;
+            const float sc = my_sc * P.scale + bias;
+            if (my_l > 0.0f && sc <= my_m) {
+                my_p = fast::exp2((sc - my_m) * LOG2E);
+                my_l += my_p;
+            } else {
+                my_skip = 0u;
+                const float new_m = (my_l > 0.0f) ? max(my_m, sc) : sc;
+                my_a = (my_l > 0.0f) ? fast::exp2((my_m - new_m) * LOG2E) : 0.0f;
+                my_p = fast::exp2((sc - new_m) * LOG2E);
+                my_l = fma(my_l, my_a, my_p);
+                my_m = new_m;
+            }
+        }
+        const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(pk) * D)[lane];
+        _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
+            if (g < nh) {
+                const float p = simd_shuffle(my_p, ushort(g));
+                if (simd_shuffle(my_skip, ushort(g)) != 0u) {
+                    _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                        o_sg[g][i] = fma(p, float(vr[i]), o_sg[g][i]);
+                    }
+                } else {
+                    const float a = simd_shuffle(my_a, ushort(g));
+                    _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
+                        o_sg[g][i] = fma(p, float(vr[i]), o_sg[g][i] * a);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <typename QT, typename KVT, uint D, uint G_BLK>
 [[kernel]] void t1_attn_rel_sink_decode(
     device const QT*          Q        [[buffer(0)]],
@@ -321,128 +467,10 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
     float my_l = 0.0f;
     const float my_rt_tail = head_lane ? RT[my_rt_base + P.extent] : 0.0f;
 
-    uint kp = k_lo + sg_id * 2u;
-    for (; kp + 1u < k_hi; kp += 8u) {
-        const vec<KVT, EPT> k0 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
-        const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp + 1u, P.ring)) * D)[lane];
-        const uint dist0 = q_abs - kp;
-        const uint dist1 = dist0 - 1u;
-
-        float my_s0 = NEG_LARGE;
-        float my_s1 = NEG_LARGE;
-        _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
-            if (g < nh) {
-                float d0 = 0.0f;
-                float d1 = 0.0f;
-                _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                    d0 = fma(qv[g][i], float(k0[i]), d0);
-                    d1 = fma(qv[g][i], float(k1[i]), d1);
-                }
-                const float sum0 = simd_sum(d0);
-                const float sum1 = simd_sum(d1);
-                if (lane == g) {
-                    my_s0 = sum0;
-                    my_s1 = sum1;
-                }
-            }
-        }
-
-        float my_a = 1.0f;
-        float my_p0 = 0.0f;
-        float my_p1 = 0.0f;
-        ushort my_skip = 1u;
-        if (head_lane) {
-            const float b0 = (dist0 < P.extent) ? RT[my_rt_base + dist0] : my_rt_tail;
-            const float b1 = (dist1 < P.extent) ? RT[my_rt_base + dist1] : my_rt_tail;
-            const float s0 = my_s0 * P.scale + b0;
-            const float s1 = my_s1 * P.scale + b1;
-            const float m_tile = max(s0, s1);
-            if (my_l > 0.0f && m_tile <= my_m) {
-                my_p0 = fast::exp2((s0 - my_m) * LOG2E);
-                my_p1 = fast::exp2((s1 - my_m) * LOG2E);
-                my_l += my_p0 + my_p1;
-            } else {
-                my_skip = 0u;
-                const float new_m = (my_l > 0.0f) ? max(my_m, m_tile) : m_tile;
-                my_a = (my_l > 0.0f) ? fast::exp2((my_m - new_m) * LOG2E) : 0.0f;
-                my_p0 = fast::exp2((s0 - new_m) * LOG2E);
-                my_p1 = fast::exp2((s1 - new_m) * LOG2E);
-                my_l = fma(my_l, my_a, my_p0 + my_p1);
-                my_m = new_m;
-            }
-        }
-
-        const vec<KVT, EPT> v0 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
-        const vec<KVT, EPT> v1 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp + 1u, P.ring)) * D)[lane];
-
-        _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
-            if (g < nh) {
-                const float p0 = simd_shuffle(my_p0, ushort(g));
-                const float p1 = simd_shuffle(my_p1, ushort(g));
-                if (simd_shuffle(my_skip, ushort(g)) != 0u) {
-                    _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                        o_sg[g][i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[g][i]));
-                    }
-                } else {
-                    const float a = simd_shuffle(my_a, ushort(g));
-                    _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                        o_sg[g][i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[g][i] * a));
-                    }
-                }
-            }
-        }
-    }
-
-    if (kp < k_hi) {
-        const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
-        const uint dist = q_abs - kp;
-        float my_sc = NEG_LARGE;
-        _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
-            if (g < nh) {
-                float d = 0.0f;
-                _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                    d = fma(qv[g][i], float(kr[i]), d);
-                }
-                const float sum = simd_sum(d);
-                if (lane == g) {
-                    my_sc = sum;
-                }
-            }
-        }
-        float my_a = 1.0f;
-        float my_p = 0.0f;
-        ushort my_skip = 1u;
-        if (head_lane) {
-            const float bias = (dist < P.extent) ? RT[my_rt_base + dist] : my_rt_tail;
-            const float sc = my_sc * P.scale + bias;
-            if (my_l > 0.0f && sc <= my_m) {
-                my_p = fast::exp2((sc - my_m) * LOG2E);
-                my_l += my_p;
-            } else {
-                my_skip = 0u;
-                const float new_m = (my_l > 0.0f) ? max(my_m, sc) : sc;
-                my_a = (my_l > 0.0f) ? fast::exp2((my_m - new_m) * LOG2E) : 0.0f;
-                my_p = fast::exp2((sc - new_m) * LOG2E);
-                my_l = fma(my_l, my_a, my_p);
-                my_m = new_m;
-            }
-        }
-        const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
-        _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
-            if (g < nh) {
-                const float p = simd_shuffle(my_p, ushort(g));
-                if (simd_shuffle(my_skip, ushort(g)) != 0u) {
-                    _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                        o_sg[g][i] = fma(p, float(vr[i]), o_sg[g][i]);
-                    }
-                } else {
-                    const float a = simd_shuffle(my_a, ushort(g));
-                    _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
-                        o_sg[g][i] = fma(p, float(vr[i]), o_sg[g][i] * a);
-                    }
-                }
-            }
-        }
+    if (P.ring == 0u) {
+        t1_rel_sink_grouped_keys<KVT, D, G_BLK, false>(K, V, RT, P, k_lo, k_hi, q_abs, sg_id, lane, k_base, v_base, nh, head_lane, my_rt_base, my_rt_tail, qv, o_sg, my_m, my_l);
+    } else {
+        t1_rel_sink_grouped_keys<KVT, D, G_BLK, true>(K, V, RT, P, k_lo, k_hi, q_abs, sg_id, lane, k_base, v_base, nh, head_lane, my_rt_base, my_rt_tail, qv, o_sg, my_m, my_l);
     }
 
     threadgroup float M_s[4][G_BLK];

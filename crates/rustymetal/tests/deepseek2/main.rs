@@ -178,3 +178,23 @@ fn deepseek2_control_vector_for_the_mtp_block_is_refused_at_load() -> Result<()>
 }
 
 mod model;
+
+#[test]
+fn deepseek2_nondivisible_prefill_chunks_capture_three_dimensional_mtp_hidden() -> Result<()> {
+    let gguf = build_synthetic_deepseek2_mtp_gguf("deepseek2", 1, true, false, 64)?;
+    let path = write_temp_gguf("ds2_mtp_chunked_capture", &gguf)?;
+    let model = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    let tokens = [3, 11, 25, 7, 42, 19, 6, 35, 17];
+    let capture = |prefill_chunk| -> Result<_> {
+        let mut cache = model.new_cache_with(KvCacheConfig { prefill_chunk, ..Default::default() })?;
+        cache.set_mtp_capture(true);
+        model.forward(&tokens, &mut cache, true)?.eval()?;
+        Ok(cache.take_mtp_hidden().expect("synthetic DeepSeek2 captures hidden rows"))
+    };
+    let chunked = capture(Some(4))?;
+    let flat = capture(None)?;
+    assert_eq!(chunked.shape(), [1, tokens.len(), model.config.hidden_size]);
+    assert_eq!(chunked.to_bits()?, flat.to_bits()?);
+    Ok(())
+}

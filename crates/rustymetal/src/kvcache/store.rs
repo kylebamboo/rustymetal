@@ -337,7 +337,7 @@ impl KvCache {
     pub(crate) fn ring_chunk_cap(&self) -> Option<usize> {
         self.layer_layouts.iter().filter_map(|layout| match *layout {
             super::LayerLayout::Full => None,
-            super::LayerLayout::SwaRing { window, ring } => Some((ring - window) as usize + 1),
+            super::LayerLayout::SwaRing { window, ring } => Some(ring.saturating_sub(window) as usize + 1),
         }).min()
     }
 
@@ -347,7 +347,7 @@ impl KvCache {
 
     fn check_slot_chunk(&self, i: usize, t: usize) -> Result<()> {
         if let super::LayerLayout::SwaRing { window, ring } = self.layer_layouts[i]
-            && t > (ring - window) as usize + 1
+            && t > ring.saturating_sub(window) as usize + 1
         {
             return Err(invalid(format!("SWA ring of {ring} rows cannot serve {t} query rows with window {window}")));
         }
@@ -385,12 +385,22 @@ impl KvCache {
 
     /// Append new K/V rows (`[1, Hkv, T, D]`) into single-plane layer `i` (dense / affine Q8/Q4).
     pub(crate) fn append_kv_raw(&self, i: usize, k: &Array, v: &Array) -> Result<(Array, Array)> {
+        self.check_slot_chunk(i, k.shape()[2])?;
+        self.write_kv_raw(i, k, v)
+    }
+
+    /// Commit the suffix of a whole image after its attention has used the temporary full chunk.
+    pub(crate) fn append_swa_image(&self, i: usize, k: &Array, v: &Array) -> Result<(Array, Array)> {
+        self.check_attend_preconditions(k.shape()[2], self.slot_layout(i).window, crate::AttnImpl::Exact)?;
+        self.write_kv_raw(i, k, v)
+    }
+
+    fn write_kv_raw(&self, i: usize, k: &Array, v: &Array) -> Result<(Array, Array)> {
         let cfg = &self.config;
         let lq = self.effective_layer_quant(i);
         let (offset, t) = (self.len.saturating_sub(self.trunk_len), k.shape()[2]);
         let (need, hkv) = (offset + t, k.shape()[1]);
         let layout = self.slot_layout(i);
-        self.check_slot_chunk(i, t)?;
         let (kn, vn) = match lq {
             Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
             None => (self.store_rows(k)?, self.store_rows(v)?),
@@ -432,8 +442,13 @@ impl KvCache {
                     }
                 }
             };
-            let mut src = 0;
-            for (row, n) in super::row_runs(layout, offset, need) {
+            // A whole-image chunk can exceed the ring capacity. Only its last ring rows survive.
+            let start = match self.layer_layouts[i] {
+                super::LayerLayout::SwaRing { ring, .. } => offset.max(need.saturating_sub(ring as usize)),
+                super::LayerLayout::Full => offset,
+            };
+            let mut src = start - offset;
+            for (row, n) in super::row_runs(layout, start, need) {
                 store = Array::try_write_slice(&store, &new.try_slice(2, src, src + n)?, 2, row)?;
                 src += n;
             }

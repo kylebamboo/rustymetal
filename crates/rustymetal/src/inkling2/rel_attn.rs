@@ -174,6 +174,9 @@ pub(super) fn build_rel_sink_attention(
             v_store.dtype()
         )));
     }
+    if fast {
+        crate::eval::fast_attn::check_t1_logical_endpoint((u64::from(offset) + tq as u64).max(tk as u64))?;
+    }
     if u64::from(offset) + tq as u64 > u64::from(u32::MAX) {
         return Err(Error::Unsupported(format!(
             "rel_sink_attention offset {offset} + Tq {tq} exceeds 2^32-1"
@@ -549,5 +552,91 @@ pub fn unfused_rel_sink_attention(
     } else {
         let refs: Vec<&Array> = outs.iter().collect();
         Array::try_concatenate(&refs, 2)
+    }
+}
+
+#[cfg(test)]
+mod swa_tests {
+    use super::*;
+    use crate::Device;
+
+    const RING: usize = 128;
+    const WINDOW: u32 = 73;
+    const EXTENT: usize = 67;
+
+    fn rows(dev: Device, heads: usize, tk: usize, width: usize, seed: usize) -> Array {
+        let vals: Vec<_> = (0..heads * tk * width)
+            .map(|i| (((i + seed) * 37 % 101) as f32 - 50.0) / 128.0).collect();
+        Array::from_slice(&vals, &[1, heads, tk, width], dev).unwrap()
+    }
+
+    fn pack(a: &Array, tk: usize) -> Array {
+        if tk <= RING { return a.clone(); }
+        let seam = tk % RING;
+        Array::try_concatenate(&[
+            &a.try_slice(2, tk - seam, tk).unwrap(),
+            &a.try_slice(2, tk - RING, tk - seam).unwrap(),
+        ], 2).unwrap()
+    }
+
+    #[test]
+    fn rel_sink_wrapped_head_strided_gpu_cpu_flat_bitwise_with_specials() {
+        let (hkv, h, offset, tq, d) = (3, 6, 2 * RING - 2, 5, 8);
+        let tk = offset + tq;
+        for dtype in [Dtype::BF16, Dtype::F16] {
+            let run = |dev, wrap| {
+                let q = rows(dev, h, tq, d, 1).try_astype(dtype).unwrap();
+                let kv = |seed, head, special| {
+                    let base = rows(dev, hkv, tk, d, seed);
+                    let mut vals = base.to_vec().unwrap();
+                    vals[(head * tk + 2 * RING) * d] = special;
+                    let a = Array::from_slice(&vals, &[1, hkv, tk, d], dev).unwrap().try_astype(dtype).unwrap();
+                    let view = if wrap { pack(&a, tk) } else { a };
+                    // Preserve gaps between the contiguous per-head planes.
+                    Array::try_concatenate(&[&view, &view.try_slice(2, 0, 1).unwrap()], 2).unwrap()
+                        .try_slice(2, 0, view.shape()[2]).unwrap()
+                };
+                let (k, v) = (kv(2, 0usize, f32::NAN), kv(3, 1usize, f32::INFINITY));
+                let rt = rows(dev, h, tq, EXTENT + 1, 4);
+                build_rel_sink_attention(&q, &k, &v, &rt, tk, offset as u32, WINDOW, EXTENT, false,
+                    if wrap { RING as u32 } else { 0 }).unwrap().to_bits().unwrap()
+            };
+            let flat = run(Device::Gpu, false);
+            assert_eq!(flat, run(Device::Cpu, false));
+            assert_eq!(flat, run(Device::Gpu, true));
+            assert_eq!(flat, run(Device::Cpu, true));
+        }
+    }
+
+    #[test]
+    fn rel_sink_same_dtype_cached_backward_matches_flat_across_seam() {
+        let (hkv, h, d, tq) = (2, 4, 8, 3);
+        let dev = Device::Gpu;
+        let q = rows(dev, h, tq, d, 1);
+        let rt = rows(dev, h, tq, EXTENT + 1, 2);
+        let cotangent = rows(dev, h, tq, d, 3);
+        for offset in [RING - tq, RING - 1, 4 * RING + 2] {
+            let tk = offset + tq;
+            let k = rows(dev, hkv, tk, d, 4);
+            let v = rows(dev, hkv, tk, d, 5);
+            let run = |wrap: bool| {
+                let (k, v) = if wrap { (pack(&k, tk), pack(&v, tk)) } else { (k.clone(), v.clone()) };
+                let ring = if wrap && tk > RING { RING as u32 } else { 0 };
+                let (_, grads) = crate::grad::vjp(
+                    |p| Ok(vec![build_rel_sink_attention(
+                        &p[0], &p[1], &p[2], &p[3], tk, offset as u32, WINDOW, EXTENT, false, ring,
+                    )?]),
+                    &[q.clone(), k, v, rt.clone()],
+                    std::slice::from_ref(&cotangent)
+                ).unwrap();
+                grads
+            };
+            let flat = run(false);
+            let wrapped = run(true);
+            for i in 0..4 {
+                let expected = if i == 1 || i == 2 { pack(&flat[i], tk) } else { flat[i].clone() };
+                assert_eq!(wrapped[i].to_bits().unwrap(), expected.to_bits().unwrap(), "offset={offset} grad={i}");
+            }
+        }
     }
 }

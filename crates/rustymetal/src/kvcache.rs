@@ -510,6 +510,7 @@ impl KvCache {
         }
         Self::release_prefill_scratch(t);
         let need = offset + t;
+        crate::eval::fast_attn::check_t1_logical_endpoint(need as u64)?;
         let (kb, vb) = self.append_kv_raw(i, k, v)?;
         let ring = self.slot_layout(i).ring;
         if ring > 0 && need > ring as usize {
@@ -569,6 +570,9 @@ impl KvCache {
 
     #[allow(clippy::too_many_arguments)]
     fn attend_over_stores(&self, kv_source_layer: u32, q: &Array, kb: &KvPlane, vb: &KvPlane, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
+        if fast_attn {
+            crate::eval::fast_attn::check_t1_logical_endpoint(self.len as u64 + t as u64)?;
+        }
         if kb.is_tq4() || vb.is_tq4() {
             return tq4::attend_tq4_stores(q, kb, vb, kv_source_layer, self.len, t, scale, attn, fast_attn);
         }
@@ -593,7 +597,7 @@ impl KvCache {
                     return Array::try_fast_flash_attention_ring(q, kb, vb, scale, mask, layout.ring);
                 }
                 if layout.ring > 0 && need > layout.ring as usize
-                    && (attn == crate::AttnImpl::Flash || (!use_t1 && t <= crate::eval::params::ATTN_DECODE_MAX_TQ))
+                    && attn == crate::AttnImpl::Flash
                 {
                     return Array::try_kv_attention_with(q, kb, vb, scale, off32, layout, None, attn);
                 }

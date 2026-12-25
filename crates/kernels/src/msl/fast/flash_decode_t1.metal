@@ -16,9 +16,15 @@ struct T1FlashDecodeParams {
     ulong q_off;
 };
 
-// The dense decode ABI reuses the packed Q8 group field for the ring size.
-inline uint t1_decode_kv_row(uint kp, uint ring) {
-    return ring == 0u ? kp : kp % ring;
+// Two physical runs, with the second starting at zero. Preserve assignment to
+// simdgroups at the seam even when the first run is not a multiple of four.
+inline uint4 t1_decode_runs(uint lo, uint hi, uint tk, uint ring, uint sg) {
+    if (ring == 0u) return uint4(lo + sg, hi, 0u, 0u);
+    lo = max(lo, tk > ring ? tk - ring : 0u);
+    const uint len = hi > lo ? min(hi - lo, ring) : 0u;
+    const uint phys = lo % ring;
+    const uint first = min(len, ring - phys);
+    return uint4(phys + sg, phys + first, (sg - first) & 3u, len - first);
 }
 
 template <typename QT>
@@ -138,25 +144,27 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
             q4[i] = float4(q_ptr4[lane + i * 32u]);
             o4[i] = float4(0.0f);
         }
-        for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
-            device const vec<KVT, 4>* k4 =
-                reinterpret_cast<device const vec<KVT, 4>*>(K + k_base + ulong(t1_decode_kv_row(kp, IS_Q8 ? 0u : P.group)) * D);
-            device const vec<KVT, 4>* v4 =
-                reinterpret_cast<device const vec<KVT, 4>*>(V + v_base + ulong(t1_decode_kv_row(kp, IS_Q8 ? 0u : P.group)) * D);
-            vec<KVT, 4> kr[V4];
-            _Pragma("unroll") for (uint i = 0; i < V4; ++i) kr[i] = k4[lane + i * 32u];
-            float d = 0.0f;
-            _Pragma("unroll") for (uint i = 0; i < V4; ++i) d += dot(q4[i], float4(kr[i]));
-            const float score = simd_sum(d) * P.scale;
-            const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
-            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
-            const float p = fast::exp2((score - new_m) * LOG2E);
-            l_sg = l_sg * a + p;
-            m_sg = new_m;
-            vec<KVT, 4> vr[V4];
-            _Pragma("unroll") for (uint i = 0; i < V4; ++i) vr[i] = v4[lane + i * 32u];
-            const float4 pv = float4(p);
-            _Pragma("unroll") for (uint i = 0; i < V4; ++i) o4[i] = fma(pv, float4(vr[i]), o4[i] * a);
+        for (uint4 run = t1_decode_runs(k_lo, k_hi, P.tk, P.group, sg_id); any(run.xz < run.yw); run = uint4(run.zw, 0u, 0u)) {
+            for (uint kp = run.x; kp < run.y; kp += 4u) {
+                device const vec<KVT, 4>* k4 =
+                    reinterpret_cast<device const vec<KVT, 4>*>(K + k_base + ulong(kp) * D);
+                device const vec<KVT, 4>* v4 =
+                    reinterpret_cast<device const vec<KVT, 4>*>(V + v_base + ulong(kp) * D);
+                vec<KVT, 4> kr[V4];
+                _Pragma("unroll") for (uint i = 0; i < V4; ++i) kr[i] = k4[lane + i * 32u];
+                float d = 0.0f;
+                _Pragma("unroll") for (uint i = 0; i < V4; ++i) d += dot(q4[i], float4(kr[i]));
+                const float score = simd_sum(d) * P.scale;
+                const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
+                const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+                const float p = fast::exp2((score - new_m) * LOG2E);
+                l_sg = l_sg * a + p;
+                m_sg = new_m;
+                vec<KVT, 4> vr[V4];
+                _Pragma("unroll") for (uint i = 0; i < V4; ++i) vr[i] = v4[lane + i * 32u];
+                const float4 pv = float4(p);
+                _Pragma("unroll") for (uint i = 0; i < V4; ++i) o4[i] = fma(pv, float4(vr[i]), o4[i] * a);
+            }
         }
         if (lane == 0u) {
             M_s[sg_id] = m_sg;
@@ -171,35 +179,37 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
             qv[i] = t1_to_f32(Q[q_base + lane + i * 32u]);
             o_sg[i] = 0.0f;
         }
-        for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
-            const ulong k_row = k_base + ulong(t1_decode_kv_row(kp, IS_Q8 ? 0u : P.group)) * row_stride;
-            const ulong v_row = v_base + ulong(t1_decode_kv_row(kp, IS_Q8 ? 0u : P.group)) * row_stride;
-            float dot_v = 0.0f;
-            _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
-                const uint dd = lane + i * 32u;
-                float kv;
-                if (IS_Q8) {
-                    kv = t1_q8_at<QT>(reinterpret_cast<device const uint*>(K + k_row), dd, D, P.group);
-                } else {
-                    kv = t1_to_f32(K[k_row + dd]);
+        for (uint4 run = t1_decode_runs(k_lo, k_hi, P.tk, IS_Q8 ? 0u : P.group, sg_id); any(run.xz < run.yw); run = uint4(run.zw, 0u, 0u)) {
+            for (uint kp = run.x; kp < run.y; kp += 4u) {
+                const ulong k_row = k_base + ulong(kp) * row_stride;
+                const ulong v_row = v_base + ulong(kp) * row_stride;
+                float dot_v = 0.0f;
+                _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                    const uint dd = lane + i * 32u;
+                    float kv;
+                    if (IS_Q8) {
+                        kv = t1_q8_at<QT>(reinterpret_cast<device const uint*>(K + k_row), dd, D, P.group);
+                    } else {
+                        kv = t1_to_f32(K[k_row + dd]);
+                    }
+                    dot_v = fma(qv[i], kv, dot_v);
                 }
-                dot_v = fma(qv[i], kv, dot_v);
-            }
-            const float score = simd_sum(dot_v) * P.scale;
-            const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
-            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
-            const float p = fast::exp2((score - new_m) * LOG2E);
-            l_sg = l_sg * a + p;
-            m_sg = new_m;
-            _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
-                const uint dd = lane + i * 32u;
-                float vv;
-                if (IS_Q8) {
-                    vv = t1_q8_at<QT>(reinterpret_cast<device const uint*>(V + v_row), dd, D, P.group);
-                } else {
-                    vv = t1_to_f32(V[v_row + dd]);
+                const float score = simd_sum(dot_v) * P.scale;
+                const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
+                const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+                const float p = fast::exp2((score - new_m) * LOG2E);
+                l_sg = l_sg * a + p;
+                m_sg = new_m;
+                _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                    const uint dd = lane + i * 32u;
+                    float vv;
+                    if (IS_Q8) {
+                        vv = t1_q8_at<QT>(reinterpret_cast<device const uint*>(V + v_row), dd, D, P.group);
+                    } else {
+                        vv = t1_to_f32(V[v_row + dd]);
+                    }
+                    o_sg[i] = fma(p, vv, o_sg[i] * a);
                 }
-                o_sg[i] = fma(p, vv, o_sg[i] * a);
             }
         }
         if (lane == 0u) {
@@ -511,25 +521,27 @@ template <typename QT, typename KVT, uint D>
             q4[i] = float4(q_ptr4[lane + i * 32u]);
             o4[i] = float4(0.0f);
         }
-        for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
-            device const vec<KVT, 4>* k4 =
-                reinterpret_cast<device const vec<KVT, 4>*>(K + k_base + ulong(t1_decode_kv_row(kp, m.y)) * D);
-            device const vec<KVT, 4>* v4 =
-                reinterpret_cast<device const vec<KVT, 4>*>(V + v_base + ulong(t1_decode_kv_row(kp, m.y)) * D);
-            vec<KVT, 4> kr[V4];
-            _Pragma("unroll") for (uint i = 0; i < V4; ++i) kr[i] = k4[lane + i * 32u];
-            float d = 0.0f;
-            _Pragma("unroll") for (uint i = 0; i < V4; ++i) d += dot(q4[i], float4(kr[i]));
-            const float score = simd_sum(d) * P.scale;
-            const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
-            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
-            const float p = fast::exp2((score - new_m) * LOG2E);
-            l_sg = l_sg * a + p;
-            m_sg = new_m;
-            vec<KVT, 4> vr[V4];
-            _Pragma("unroll") for (uint i = 0; i < V4; ++i) vr[i] = v4[lane + i * 32u];
-            const float4 pv = float4(p);
-            _Pragma("unroll") for (uint i = 0; i < V4; ++i) o4[i] = fma(pv, float4(vr[i]), o4[i] * a);
+        for (uint4 run = t1_decode_runs(k_lo, k_hi, m.w, m.y, sg_id); any(run.xz < run.yw); run = uint4(run.zw, 0u, 0u)) {
+            for (uint kp = run.x; kp < run.y; kp += 4u) {
+                device const vec<KVT, 4>* k4 =
+                    reinterpret_cast<device const vec<KVT, 4>*>(K + k_base + ulong(kp) * D);
+                device const vec<KVT, 4>* v4 =
+                    reinterpret_cast<device const vec<KVT, 4>*>(V + v_base + ulong(kp) * D);
+                vec<KVT, 4> kr[V4];
+                _Pragma("unroll") for (uint i = 0; i < V4; ++i) kr[i] = k4[lane + i * 32u];
+                float d = 0.0f;
+                _Pragma("unroll") for (uint i = 0; i < V4; ++i) d += dot(q4[i], float4(kr[i]));
+                const float score = simd_sum(d) * P.scale;
+                const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
+                const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+                const float p = fast::exp2((score - new_m) * LOG2E);
+                l_sg = l_sg * a + p;
+                m_sg = new_m;
+                vec<KVT, 4> vr[V4];
+                _Pragma("unroll") for (uint i = 0; i < V4; ++i) vr[i] = v4[lane + i * 32u];
+                const float4 pv = float4(p);
+                _Pragma("unroll") for (uint i = 0; i < V4; ++i) o4[i] = fma(pv, float4(vr[i]), o4[i] * a);
+            }
         }
         if (lane == 0u) {
             M_s[sg_id] = m_sg;
@@ -544,21 +556,23 @@ template <typename QT, typename KVT, uint D>
             qv[i] = t1_to_f32(Q[q_base + lane + i * 32u]);
             o_sg[i] = 0.0f;
         }
-        for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
-            const ulong k_row = k_base + ulong(t1_decode_kv_row(kp, m.y)) * D;
-            const ulong v_row = v_base + ulong(t1_decode_kv_row(kp, m.y)) * D;
-            float dot_v = 0.0f;
-            _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
-                dot_v = fma(qv[i], t1_to_f32(K[k_row + lane + i * 32u]), dot_v);
-            }
-            const float score = simd_sum(dot_v) * P.scale;
-            const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
-            const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
-            const float p = fast::exp2((score - new_m) * LOG2E);
-            l_sg = l_sg * a + p;
-            m_sg = new_m;
-            _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
-                o_sg[i] = fma(p, t1_to_f32(V[v_row + lane + i * 32u]), o_sg[i] * a);
+        for (uint4 run = t1_decode_runs(k_lo, k_hi, m.w, m.y, sg_id); any(run.xz < run.yw); run = uint4(run.zw, 0u, 0u)) {
+            for (uint kp = run.x; kp < run.y; kp += 4u) {
+                const ulong k_row = k_base + ulong(kp) * D;
+                const ulong v_row = v_base + ulong(kp) * D;
+                float dot_v = 0.0f;
+                _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                    dot_v = fma(qv[i], t1_to_f32(K[k_row + lane + i * 32u]), dot_v);
+                }
+                const float score = simd_sum(dot_v) * P.scale;
+                const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
+                const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+                const float p = fast::exp2((score - new_m) * LOG2E);
+                l_sg = l_sg * a + p;
+                m_sg = new_m;
+                _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                    o_sg[i] = fma(p, t1_to_f32(V[v_row + lane + i * 32u]), o_sg[i] * a);
+                }
             }
         }
         if (lane == 0u) {

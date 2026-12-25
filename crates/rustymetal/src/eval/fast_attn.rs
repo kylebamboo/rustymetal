@@ -107,13 +107,25 @@ fn bidirectional_refused() -> Error {
     Error::Internal("FastFlashAttention decode/asymmetric kernel got AttnMask::BidirectionalWindow".into())
 }
 
+// Leave room for rounded-up tile and split-K increments in T1 shader counters.
+pub(crate) const T1_LOGICAL_ENDPOINT_MAX: u64 = u32::MAX as u64 - 1024;
+
+pub(crate) fn check_t1_logical_endpoint(endpoint: u64) -> Result<()> {
+    if endpoint > T1_LOGICAL_ENDPOINT_MAX {
+        return Err(Error::Unsupported(format!(
+            "attention logical endpoint {endpoint} exceeds T1 limit {T1_LOGICAL_ENDPOINT_MAX}"
+        )));
+    }
+    Ok(())
+}
+
 /// Deterministic Split-K split count for `t1_attn_flash_decode*` given a target TG count
 /// (`[128..=512]`, default `256`): retains at least `min_keys` keys/split (`16` when
 /// `d == 512 && rows <= 16`, `64` otherwise) and split cap `1..=32`.
 #[inline]
 pub(crate) fn flash_decode_splits_with(vis_est: usize, rows: usize, d: usize, target_tgs: usize) -> usize {
     let min_keys = if d == 512 && rows <= 16 { 16 } else { 64 };
-    (vis_est / min_keys).clamp(1, target_tgs.div_ceil(rows.max(1)).clamp(1, 32))
+    (vis_est / min_keys).clamp(1, target_tgs.div_ceil(rows.max(1)).clamp(2, 32))
 }
 
 /// Deterministic Split-K split count for `t1_attn_flash_decode*` using active Tier T1 thresholds.
@@ -158,6 +170,9 @@ fn encode_flash_decode(
             return Err(Error::Internal("gated decode attention needs head-strided K/V (refused at op construction)".into()));
         }
         record_fallback(true);
+        if ring > 0 {
+            return crate::kvcache::encode_gpu((ctx, enc), flash_ring_prim(scale_bits, mask, ring)?, node, inputs, ins, out, scratch);
+        }
         return super::attention::encode_decode((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask);
     };
     let (causal, offset, window) = match mask {
@@ -374,6 +389,9 @@ pub(crate) fn encode_gpu(
         }
         _ => {
             record_fallback(true);
+            if ring > 0 {
+                return crate::kvcache::encode_gpu((ctx, enc), flash_ring_prim(scale_bits, mask, ring)?, node, inputs, ins, out, scratch);
+            }
             if !is_bi_window && d <= crate::flash::MAX_D {
                 let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
                 return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);
@@ -705,8 +723,9 @@ mod tests {
     #[test]
     fn flash_decode_splits_writes_directly_at_target_occupancy() {
         assert_eq!(super::flash_decode_splits_with(4096, 255, 128, 256), 2);
-        assert_eq!(super::flash_decode_splits_with(4096, 256, 128, 256), 1);
-        assert_eq!(super::flash_decode_splits_with(4096, 257, 128, 256), 1);
+        assert_eq!(super::flash_decode_splits_with(4096, 256, 128, 256), 2);
+        assert_eq!(super::flash_decode_splits_with(4096, 257, 128, 256), 2);
+        assert_eq!(super::flash_decode_splits_with(127, 257, 128, 256), 1);
     }
 
     #[test]

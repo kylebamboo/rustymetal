@@ -330,10 +330,9 @@ mod tests {
                 flash_decode_splits(512, 32, 128),
                 flash_decode_splits_with(512, 32, 128, cand.flash_decode_splitk_target_tgs)
             );
-            // Cap low-occupancy work at 32 splits and write directly at target occupancy.
-            assert_eq!(flash_decode_splits(100_000, 1, 128), 32);
-            assert_eq!(flash_decode_splits(100_000, 4096, 128), 1);
-            assert!(flash_decode_splits(100_000, cand.flash_decode_splitk_target_tgs / 2, 128) >= 2);
+            // Split cap 2..=32 and min_keys floor stay intact across [128..=512].
+            assert!(flash_decode_splits(100_000, 1, 128) <= 32);
+            assert!(flash_decode_splits(100_000, 4096, 128) >= 2);
             assert_eq!(flash_decode_splits(15, 8, 512), 1);
             assert_eq!(flash_decode_splits(63, 8, 128), 1);
         }

@@ -5,7 +5,7 @@
 //! caller falls back cleanly to `encode_flash_decode`.
 
 use super::NodeEncoder;
-use super::fast_attn::{T1FlashDecodeParams, flash_decode_splits};
+use super::fast_attn::T1FlashDecodeParams;
 use super::params::use_t1_flash_decode_mq;
 use crate::alloc::Storage;
 use crate::array::Array;
@@ -21,6 +21,22 @@ const MQ_THREADS: usize = 128;
 #[inline]
 pub(crate) const fn mq_row_tile(d: usize) -> usize {
     if d == 512 { 2 } else { 4 }
+}
+
+// Floor division avoids launching a sparsely occupied extra wave of heavy MQ groups.
+fn mq_splits(vis_est: usize, tg_rows: usize, d: usize, target_tgs: usize) -> usize {
+    let min_keys = if d == 512 && tg_rows <= 16 { 16 } else { 64 };
+    let occupancy = (target_tgs / tg_rows.max(1)).clamp(2, 32);
+    (vis_est / min_keys).clamp(1, occupancy)
+}
+
+#[cfg(test)]
+#[test]
+fn mq_splits_stay_within_one_wave_at_verify_occupancies() {
+    for (rows, splits) in [(40, 6), (64, 4), (80, 3), (120, 2)] {
+        assert_eq!(mq_splits(8192, rows, 128, 256), splits);
+        assert_eq!(mq_splits(127, rows, 128, 256), 1);
+    }
 }
 
 /// Checked scratch byte size for multi-split `flash_decode_mq` partials.
@@ -77,7 +93,7 @@ pub(super) fn try_encode_flash_decode_mq(
     let b_hkv = b * hkv;
     let tg_rows = b_hkv.saturating_mul(tiles);
     let vis_est = if window > 0 { tk.min(window as usize) } else { tk };
-    let splits = flash_decode_splits(vis_est, tg_rows, d);
+    let splits = mq_splits(vis_est, tg_rows, d, super::t1_thresholds::active_t1_thresholds().flash_decode_splitk_target_tgs);
     let direct_out = splits == 1;
 
     let fp = T1FlashDecodeParams {

@@ -181,3 +181,30 @@ fn inkling2_loop_wraps_40_swa_slots_with_eight_global_slots() {
     let b = model.forward(&[3, 5], &mut linear, false).unwrap();
     close(&a, &b, ExecMode::Exact, 0.0);
 }
+
+#[test]
+fn gemma4_whole_preencoded_images_over_ring_chunk_cap_keep_donor_parity() {
+    let _telemetry = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = super::super::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = TmpPath::new("rmx-long-image-swa", "gemma4.gguf");
+    write_gemma4_ring_fixture_window(&p, true, 1024);
+    let mut model = Gguf::open(&p, Device::Gpu).unwrap().load_model().unwrap();
+    model.exec_mode = ExecMode::Exact;
+    let store = Arc::new(MediaStore::new(5, 1 << 20));
+    model.media = Some(store.clone());
+    for (prefix_len, n) in [(2181, 1200), (1536, 2050)] {
+        let embeds = Array::from_slice(&rand_f32(&mut Rng::new(n as u64), n * 32, 0.3, 0.0), &[n, 32], Device::Gpu).unwrap();
+        let image = store.get_or_encode([(n % 251) as u8; 32], || Ok(ImageEmbedding { embeds, nx: n, ny: 1 })).unwrap();
+        let prefix = tokens(prefix_len);
+        let mut wrapped = prefill(&model, &prefix, CFG);
+        let mut flat = prefill(&model, &prefix, flat());
+        let a = model.forward(&image.token_ids(), &mut wrapped, false).unwrap();
+        let b = model.forward(&image.token_ids(), &mut flat, false).unwrap();
+        close(&a, &b, ExecMode::Exact, 0.0);
+        assert_eq!(wrapped.len(), prefix_len + n);
+        assert_eq!(wrapped.stores(0).unwrap().0.shape()[2], 2048);
+        let a = model.forward(&[11, 7], &mut wrapped, false).unwrap();
+        let b = model.forward(&[11, 7], &mut flat, false).unwrap();
+        close(&a, &b, ExecMode::Exact, 0.0);
+    }
+}

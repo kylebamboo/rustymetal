@@ -433,10 +433,14 @@ impl LlamaModel {
                         captures.push(hidden);
                     }
                 }
-                if let Some(first) = captures.first() {
-                    let axis = usize::from(first.ndim() == 4);
-                    let refs: Vec<&Array> = captures.iter().collect();
-                    cache.set_mtp_hidden(Array::try_concatenate(&refs, axis as isize)?);
+                match captures.as_slice() {
+                    [] => {}
+                    [only] => cache.set_mtp_hidden(only.clone()),
+                    [first, ..] => {
+                        let axis = isize::from(first.ndim() >= 3);
+                        let refs: Vec<&Array> = captures.iter().collect();
+                        cache.set_mtp_hidden(Array::try_concatenate(&refs, axis)?);
+                    }
                 }
                 let refs: Vec<&Array> = rows.iter().collect();
                 if refs.len() == 1 { Ok(rows.swap_remove(0)) } else { Array::try_concatenate(&refs, 0) }

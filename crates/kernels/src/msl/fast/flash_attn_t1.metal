@@ -49,16 +49,49 @@ inline ushort2 t1_fa_frag_coord(ushort lane) {
     return ushort2(((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u), ((lane >> 3) & 1u) * 4u + (lane & 1u) * 2u);
 }
 
-// Stage a [ROWS, D] tile (rows >= `rows_valid` zero) as half; `vec4` is uniform across the grid.
 template <typename T, uint D, uint ROWS>
-inline void t1_fa_stage_tile(threadgroup half (*dst)[D + 8], device const T* src, uint k0, uint rows_valid, uint tid, bool vec4, uint ring) {
+inline void t1_fa_stage_linear(threadgroup half (*dst)[D + 8], device const T* src, uint k0, uint rows_valid, uint tid, bool vec4) {
     constexpr uint D4 = D / 4;
-    const uint first = ring != 0u && rows_valid > ring ? rows_valid - ring : 0u;
     if (vec4) {
         _Pragma("unroll") for (uint idx = tid; idx < ROWS * D4; idx += 128u) {
             const uint r = idx / D4;
             const uint c = (idx % D4) << 2;
-            *(threadgroup half4*)&dst[r][c] = (k0 + r >= first && k0 + r < rows_valid) ? t1_fa_load_half4<T>(src + ulong(ring == 0u ? k0 + r : (k0 + r) % ring) * D + c) : half4(0.0h);
+            *(threadgroup half4*)&dst[r][c] = (k0 + r < rows_valid) ? t1_fa_load_half4<T>(src + ulong(k0 + r) * D + c) : half4(0.0h);
+        }
+    } else {
+        _Pragma("unroll") for (uint idx = tid; idx < ROWS * D4; idx += 128u) {
+            const uint r = idx / D4;
+            const uint c = (idx % D4) << 2;
+            half4 v = half4(0.0h);
+            if (k0 + r < rows_valid) {
+                device const T* p = src + ulong(k0 + r) * D + c;
+                v = half4(half(t1_to_f32(p[0])), half(t1_to_f32(p[1])), half(t1_to_f32(p[2])), half(t1_to_f32(p[3])));
+            }
+            *(threadgroup half4*)&dst[r][c] = v;
+        }
+    }
+}
+
+// Stage a [ROWS, D] tile (rows >= `rows_valid` zero) as half; `vec4` is uniform across the grid.
+template <typename T, uint D, uint ROWS>
+inline void t1_fa_stage_tile(threadgroup half (*dst)[D + 8], device const T* src, uint k0, uint rows_valid, uint tid, bool vec4, uint ring) {
+    if (ring == 0u) {
+        t1_fa_stage_linear<T, D, ROWS>(dst, src, k0, rows_valid, tid, vec4);
+        return;
+    }
+    constexpr uint D4 = D / 4;
+    const uint first = rows_valid > ring ? rows_valid - ring : 0u;
+    // Tile rows are contiguous until the physical seam.
+    const uint tile_first = max(k0, first);
+    const uint tile_row = tile_first % ring;
+    if (vec4) {
+        _Pragma("unroll") for (uint idx = tid; idx < ROWS * D4; idx += 128u) {
+            const uint r = idx / D4;
+            const uint c = (idx % D4) << 2;
+            const uint row = tile_row + (k0 + r - tile_first);
+            const uint pk = row < ring ? row : row - ring;
+            *(threadgroup half4*)&dst[r][c] = (k0 + r >= first && k0 + r < rows_valid)
+                ? t1_fa_load_half4<T>(src + ulong(pk) * D + c) : half4(0.0h);
         }
     } else {
         _Pragma("unroll") for (uint idx = tid; idx < ROWS * D4; idx += 128u) {
@@ -66,7 +99,9 @@ inline void t1_fa_stage_tile(threadgroup half (*dst)[D + 8], device const T* src
             const uint c = (idx % D4) << 2;
             half4 v = half4(0.0h);
             if (k0 + r >= first && k0 + r < rows_valid) {
-                device const T* p = src + ulong(ring == 0u ? k0 + r : (k0 + r) % ring) * D + c;
+                const uint row = tile_row + (k0 + r - tile_first);
+                const uint pk = row < ring ? row : row - ring;
+                device const T* p = src + ulong(pk) * D + c;
                 v = half4(half(t1_to_f32(p[0])), half(t1_to_f32(p[1])), half(t1_to_f32(p[2])), half(t1_to_f32(p[3])));
             }
             *(threadgroup half4*)&dst[r][c] = v;
