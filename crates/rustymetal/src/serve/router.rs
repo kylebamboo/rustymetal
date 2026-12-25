@@ -470,7 +470,8 @@ impl Router {
         }
 
         // 1. Pre-load header-only memory estimation (never maps/allocates weights).
-        let needed = super::loader::estimate_model_bytes(&target.cfg)
+        let profile_path = crate::preflight::autotune::default_tune_profile_path();
+        let (needed, tune) = super::loader::estimate_model_bytes(&target.cfg, profile_path.as_deref())
             .map_err(|e| (400u16, "invalid_request_error", format!("estimate model {alias:?}: {e}")))?;
         if needed > self.memory_budget_bytes {
             return Err((
@@ -544,7 +545,7 @@ impl Router {
 
         // 4. Load model off the GPU coordinator thread, then hand off for EngineState attachment.
         let wake = self.wake_hook();
-        let bundle = match super::loader::load_model_bundle(&target.cfg, self.cfg.api_key.clone(), self.cfg.metrics, wake) {
+        let bundle = match super::loader::load_model_bundle(&target.cfg, tune, self.cfg.api_key.clone(), self.cfg.metrics, wake) {
             Ok(b) => b,
             Err(e) => {
                 target.cancel_attach(ticket, format!("load failed: {e}"));

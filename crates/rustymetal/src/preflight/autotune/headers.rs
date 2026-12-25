@@ -323,7 +323,7 @@ pub(super) fn count_weight_class(weights: &mut BTreeMap<String, u64>, name: Stri
 }
 
 pub(super) fn topology_subkind(
-    arch: HeaderArch, ple_or_shared: bool, period: Option<usize>, hc_mult: usize, experts: (usize, usize),
+    arch: HeaderArch, ple_or_shared: bool, period: Option<usize>, hybrid: (usize, usize), experts: (usize, usize),
 ) -> String {
     let (n, k) = experts;
     let routed = if n > 0 { format!("moe{n}x{k}") } else { "dense".into() };
@@ -338,9 +338,40 @@ pub(super) fn topology_subkind(
         HeaderArch::GEMMA4 if n > 0 => swa(&format!("par{routed}")),
         HeaderArch::GEMMA4 | HeaderArch::MUSE => swa(&routed),
         HeaderArch::NEMO_CHONK => format!("gdp3-{routed}"),
-        HeaderArch::GLM5 => format!("kda-mla-mhc{hc_mult}-{routed}"),
+        HeaderArch::GLM5 => {
+            let (kda_layers, hc_mult) = hybrid;
+            let mixer = if kda_layers > 0 { "kda-mla" } else { "mla" };
+            format!("{mixer}-mhc{hc_mult}-{routed}")
+        }
         _ => routed,
     }
+}
+
+pub(super) fn is_glm_loop(arch: &str) -> bool {
+    matches!(arch, "glm_loop" | "glm_loop_text")
+}
+
+pub(super) fn glm5_kda_layer(kind: &str) -> Result<bool> {
+    match kind {
+        "linear_attention" | "kda" => Ok(true),
+        "indexed_attention" | "dsa" | "full_attention" | "deepseek_sparse_attention" => Ok(false),
+        other => Err(Error::Format(format!("unknown glm5 layer_type {other:?}"))),
+    }
+}
+
+pub(super) fn layer_visits(i: usize, range: Option<(usize, usize)>, cycles: usize) -> usize {
+    match range {
+        Some((start, end)) if i < start || i >= end => 1,
+        _ => cycles,
+    }
+}
+
+pub(super) fn default_glm5_kda_layers(
+    layers: usize, interval: usize, range: Option<(usize, usize)>, cycles: usize,
+) -> usize {
+    let kda = |start, end| (end - start) - (end / interval - start / interval);
+    let (start, end) = range.unwrap_or((0, layers));
+    kda(0, layers) + kda(start, end) * (cycles - 1)
 }
 
 pub(super) fn observed_swa_period(pattern: impl Iterator<Item = bool>) -> Option<usize> {
@@ -434,9 +465,9 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         .or_else(|| root.get("tie_word_embeddings"))
         .and_then(Json::as_bool);
     let has_mtp_cfg = get_u64("num_nextn_predict_layers").unwrap_or(0) > 0;
-    let is_mla = get_u64("kv_lora_rank").is_some();
-
     let id = HeaderArch::from_tag(&arch);
+    let glm5 = id == HeaderArch::GLM5 && arch != "kimi-linear";
+    let is_mla = glm5 || get_u64("kv_lora_rank").is_some();
     let layer_types = text.get("layer_types").and_then(Json::as_array);
     let (mut num_hybrid_layers, mut attn_layers) = match layer_types {
         Some(arr) if !arr.is_empty() => {
@@ -466,7 +497,7 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         let shared = get_u64("num_kv_shared_layers").unwrap_or(0) as usize;
         let cache_layers = phys_layers.checked_sub(shared).filter(|&n| n > 0)
             .ok_or_else(|| Error::Format("Gemma 4 shared KV layers must leave at least one donor layer".into()))?;
-        let global_dim = get_u64("global_head_dim").unwrap_or(head_dim);
+        let global_dim = get_u64("global_head_dim").unwrap_or(512);
         let global_kv = if text.get("attention_k_eq_v").and_then(Json::as_bool) == Some(true) {
             get_u64("num_global_key_value_heads").filter(|&n| n > 0).unwrap_or(kv_heads)
         } else {
@@ -498,16 +529,29 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         let global = (caps.global_layer_count as u64).saturating_mul(global_kv).saturating_mul(global_dim);
         gemma_elems = Some(swa.saturating_add(global).saturating_mul(2));
     } else {
-        if id == HeaderArch::GLM5 && arch != "kimi-linear" {
+        if glm5 {
             let interval = get_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
+            let looped = is_glm_loop(&arch);
             caps.full_attention_interval = Some(interval);
-            caps.index_kpool = Some(get_u64("index_kpool").unwrap_or(4) as usize);
+            caps.index_kpool = Some(get_u64("index_kpool").unwrap_or(if looped { 1 } else { 4 }) as usize);
             caps.index_topk = Some(get_u64("index_topk").unwrap_or(2048) as usize);
-            caps.hc_mult = Some(get_u64("hc_mult").unwrap_or(4) as usize);
-            if layer_types.is_none_or(<[Json]>::is_empty) {
-                attn_layers = logical_layers / interval;
-                num_hybrid_layers = logical_layers - attn_layers;
-            }
+            caps.hc_mult = Some(get_u64("hc_mult").or_else(|| get_u64("mhc.stream_count"))
+                .unwrap_or(if looped { 1 } else { 4 }) as usize);
+            let visits = |i| layer_visits(i, loop_range, loop_cycles);
+            num_hybrid_layers = match layer_types.filter(|v| !v.is_empty()) {
+                Some(types) => {
+                    if types.len() != phys_layers {
+                        return Err(Error::Format(format!("{arch}.layer_types length {} != num_hidden_layers {phys_layers}", types.len())));
+                    }
+                    types.iter().enumerate().try_fold(0, |count, (i, kind)| -> Result<usize> {
+                        let kind = kind.as_str().ok_or_else(|| Error::Format(format!("{arch}.layer_types must be a string array")))?;
+                        Ok(count + if glm5_kda_layer(kind)? { visits(i) } else { 0 })
+                    })?
+                }
+                None if looped => 0,
+                None => default_glm5_kda_layers(phys_layers, interval, loop_range, loop_cycles),
+            };
+            attn_layers = logical_layers - num_hybrid_layers;
             caps.max_head_dim = get_u64("kv_lora_rank").unwrap_or(512)
                 .saturating_add(get_u64("qk_rope_head_dim").unwrap_or(64)) as usize;
         }
@@ -529,7 +573,7 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         id, false, uniform_swa, id == HeaderArch::LLAMA4 && get_u64("attention_chunk_size").unwrap_or(8192) > 0,
         caps.max_head_dim,
     );
-    let subkind = topology_subkind(id, ple_or_shared, period, caps.hc_mult.unwrap_or(1), (n_experts, top_k));
+    let subkind = topology_subkind(id, ple_or_shared, period, (num_hybrid_layers, caps.hc_mult.unwrap_or(1)), (n_experts, top_k));
     let (f16_kv_bpt, tq4_kv_bpt) = if let Some(elems) = gemma_elems {
         (elems.saturating_mul(2), elems.saturating_mul(34) / 64)
     } else if is_mla {
@@ -664,7 +708,7 @@ pub(super) fn draft_head_header(path: &Path) -> Result<(usize, RegionWeightBytes
             let (_, tensors, _) = crate::safetensors::parse_header_from_file(&file)?;
             for tensor in tensors {
                 if !is_hf_embed(&tensor.name) && seen.insert(tensor.name) {
-                    region.dense_bytes = region.dense_bytes.saturating_add((tensor.end - tensor.begin) as u64);
+                    region.dense_bytes = region.dense_bytes.saturating_add(tensor.end.saturating_sub(tensor.begin) as u64);
                 }
             }
         }
