@@ -176,8 +176,8 @@ from these states:
 Crash-safe means that killing the process at any point leaves a directory that `LlamaModel::load`
 reads as either the complete previous checkpoint or the complete new one, never a mix (from Empty
 there is no previous checkpoint: until the commit, loading fails; staged shards are renamed last to
-first, so a partial set never contains shard 1 with `embed_tokens`). Every other
-state is refused with `Error::Unsupported` before anything is created or written: weight files
+first, so a partial set never contains shard 1 with `embed_tokens`). Other directory layouts
+return `Error::Unsupported` before anything is created or written: weight files
 without an index (mlx-lm style shards, or several files), an unreadable or stale index, an index
 that names `model.safetensors` or an invalid file name, and weight files the index does not name.
 Save into a new directory instead. A crash can leave unreferenced shards or hidden temporaries
@@ -185,8 +185,9 @@ beside the checkpoint that loads; the next save ignores hidden temporaries, and 
 it refuse the directory until they are removed.
 Removing old shards after the commit is best-effort.
 
-`save_checkpoint` validates the model, `out_dir` and that its metadata sources are readable
-before creating `out_dir`, stages the
+`save_checkpoint` validates the model, source weights, `out_dir`, and metadata readability
+before creating `out_dir`. Truncated source shards whose tensor offsets extend past the data
+section return `Error::Format`, and an existing file at `out_dir` returns `Error::Io`. It stages
 metadata files under temporary names and renames each one only after the weights commit. An
 `Error::Io` whose message starts with "weights committed" means the new weights are in place but
 some metadata files were not updated; a crash between the weight commit and those renames can

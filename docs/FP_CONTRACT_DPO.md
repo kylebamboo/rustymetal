@@ -81,6 +81,13 @@ out    = where(small, approx, exact)
 
 ## 3. Token Log-Probabilities, Padding Separation & Loss Equations
 
+`parse_preference_jsonl` skips blank lines and requires `prompt`, `chosen`, and `rejected` to be
+strings. Malformed rows report the source and the 1-based line number. `ChatDelimiters::encode_pair`
+encodes the wrapped prompt and both full sequences separately. The prompt token IDs must be an
+exact prefix of each full sequence, so a tokenizer merge across the prompt boundary returns
+`Error::Format`. An empty tokenized prompt or either side with no tokens after the prompt returns
+`Error::InvalidArgument`. `PreferenceBatch::new` also rejects an empty batch.
+
 Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B`):
 
 1. **Separate right-padded forwards & single checkpointed vocabulary head:**
@@ -117,6 +124,8 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
      ```
      Rewards reported in `DpoStepStats`: $r_{w,b} = \beta \delta_w$, $r_{l,b} = \beta \delta_l$.
      At step 0 ($B = +0.0$, dropout off), $u_b = +0.0 \implies \ell_b = \log(2) = 0.6931472\text{\_f32}$.
+     Identical tokenized completions also give a zero margin when the two policy NLLs match and
+     the two reference NLLs match, yielding `log_f32(2.0)` at zero label smoothing.
    - **SimPO** (Meng et al., NeurIPS 2024; `beta > 0`, `gamma >= 0`, `label_smoothing = eps in [0.0, 0.5)`):
      ```text
      s_w   = neg(div(N_theta(w_b), f32(n_{w,b})))
@@ -166,9 +175,12 @@ reference pass, not a third distribution.
    and a changed file does not. `init_adapter_sha256` streams `adapter_config.json` and
    `adapter_model.safetensors` (or `"none"` without `--init-adapter`).
 3. **Compute and atomic write.** `compute_ref_nlls` runs `ref_pair_nll_sums` per pair (`DetachedRefGuard`,
-   `no_grad`, §1) and rejects a non-finite sum with `Error::Format`. `save_ref_cache_atomic` writes a
-   sibling `<file>.tmp.<pid>` file, `sync_all`s and renames it; any error removes the temp file. The parent
-   directory must already exist.
+   `no_grad`, §1) and rejects a non-finite sum with `Error::Format`. `save_ref_cache_atomic` validates
+   both NLL arrays as finite `F32 [N]` before creating a temporary file. Non-finite input returns
+   `Error::InvalidArgument` with the tensor name and index, preserving any existing cache. The write
+   uses a sibling `<file>.tmp.<pid>` file and renames it over the destination. Opening that file
+   for `sync_all` and syncing it are best-effort. On write or rename failure the cache writer
+   attempts to remove the sibling file. The parent directory must already exist.
 4. **Fail-closed load.** `load_ref_cache` rejects (never recomputes, never falls back): an unknown,
    duplicate or missing metadata key, a wrong `format`, an empty `compute_device`, or an unparseable
    `num_pairs` / `pad_id` (`Error::Format`); a `version` or `pi_ref` other than `1` / `base`
@@ -179,6 +191,9 @@ reference pass, not a third distribution.
    (`Error::InvalidArgument`, 16-character hex prefix). `load_ref_cache` also rejects a key whose
    `pair_words.len() != num_pairs * 8` (`Error::InvalidArgument`). `prefix16` takes at most 16 Unicode
    scalar values by `char_indices` (never a byte index), so non-ASCII metadata cannot panic.
+   The Safetensors reader rejects a short header, malformed header JSON, or a tensor range extending
+   past the data section with `Error::Format`. Cache read errors include the cache path and
+   `--cache-ref-logprobs` in the diagnostic.
 5. **Trainer binding.** `DpoTrainer::with_ref_cache(ref_w, ref_l)` accepts only `PreferenceLossKind::Dpo`,
    `F32` 1-D arrays of equal non-zero length on one device matching the model and optimizer, and finite
    values. Once installed, `step_batch_indexed` / `accumulate_indexed` / `step_accum_indexed` gather the
