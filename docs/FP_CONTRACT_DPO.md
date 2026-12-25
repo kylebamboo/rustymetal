@@ -178,9 +178,10 @@ reference pass, not a third distribution.
    `no_grad`, §1) and rejects a non-finite sum with `Error::Format`. `save_ref_cache_atomic` validates
    both NLL arrays as finite `F32 [N]` before creating a temporary file. Non-finite input returns
    `Error::InvalidArgument` with the tensor name and index, preserving any existing cache. The write
-   uses a sibling `<file>.tmp.<pid>` file and renames it over the destination. Opening that file
-   for `sync_all` and syncing it are best-effort. On write or rename failure the cache writer
-   attempts to remove the sibling file. The parent directory must already exist.
+   uses a sibling `<file>.tmp.<pid>` file. The cache writer opens the temporary file and calls
+   `sync_all` before renaming it over the destination. A write, open, sync, or rename failure
+   returns a path-qualified `Error::Io`, leaves any existing cache untouched, and triggers an
+   attempt to remove the sibling file. The parent directory must already exist and is never synced.
 4. **Fail-closed load.** `load_ref_cache` rejects (never recomputes, never falls back): an unknown,
    duplicate or missing metadata key, a wrong `format`, an empty `compute_device`, or an unparseable
    `num_pairs` / `pad_id` (`Error::Format`); a `version` or `pi_ref` other than `1` / `base`

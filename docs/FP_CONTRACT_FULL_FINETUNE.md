@@ -178,8 +178,9 @@ reads as either the complete previous checkpoint or the complete new one, never 
 there is no previous checkpoint: until the commit, loading fails; staged shards are renamed last to
 first, so a partial set never contains shard 1 with `embed_tokens`). Other directory layouts
 return `Error::Unsupported` before anything is created or written: weight files
-without an index (mlx-lm style shards, or several files), an unreadable or stale index, an index
+without an index (mlx-lm style shards, or several files), a malformed or stale index, an index
 that names `model.safetensors` or an invalid file name, and weight files the index does not name.
+An I/O failure reading the index returns `Error::Io`.
 Save into a new directory instead. A crash can leave unreferenced shards or hidden temporaries
 beside the checkpoint that loads; the next save ignores hidden temporaries, and only unreferenced shards make
 it refuse the directory until they are removed.

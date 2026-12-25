@@ -428,15 +428,30 @@ fn validate_ref_array_for_save(name: &str, arr: &Array, expected_len: usize) -> 
     Ok(())
 }
 
-/// Atomically write `(ref_w, ref_l)` and `key` metadata + `pair_sha256` to `path` via a sibling
-/// `<file>.tmp.<pid>` file + `rename(tmp, path)`. Parent directory must already exist; any error
-/// removes the `.tmp.<pid>` file before returning.
+/// Atomically write `(ref_w, ref_l)` and `key` metadata + `pair_sha256` to `path` by syncing a
+/// sibling `<file>.tmp.<pid>` file before renaming it over `path`. The parent directory must
+/// already exist. On a write, sync, or rename error, attempt to remove the temporary file.
 pub fn save_ref_cache_atomic(
     path: &Path,
     ref_w: &Array,
     ref_l: &Array,
     key: &RefCacheKey,
     compute_device: Device,
+) -> Result<()> {
+    save_ref_cache_atomic_with_sync(path, ref_w, ref_l, key, compute_device, |tmp| {
+        let io = |e| Error::Io(format!("{}: {e}", tmp.display()));
+        let file = std::fs::File::open(tmp).map_err(io)?;
+        file.sync_all().map_err(io)
+    })
+}
+
+fn save_ref_cache_atomic_with_sync(
+    path: &Path,
+    ref_w: &Array,
+    ref_l: &Array,
+    key: &RefCacheKey,
+    compute_device: Device,
+    sync_tmp: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     if key.num_pairs == 0 {
         return Err(Error::InvalidArgument("cannot save DPO ref cache with 0 pairs".into()));
@@ -492,9 +507,7 @@ pub fn save_ref_cache_atomic(
 
     let res = (|| -> Result<()> {
         safetensors::save(&tmp, &[("ref_nll_w", ref_w), ("ref_nll_l", ref_l), ("pair_sha256", &pair_arr)], &metadata)?;
-        if let Ok(f) = std::fs::File::open(&tmp) {
-            let _ = f.sync_all();
-        }
+        sync_tmp(&tmp)?;
         std::fs::rename(&tmp, path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         Ok(())
     })();
