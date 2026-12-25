@@ -8,7 +8,6 @@ use policy::arch::{
     analyze_workspace, format_ratchet, load_ratchet, render_markdown, verify_against_ratchet,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const RATCHET_REL: &str = "crates/policy/arch_ratchet.txt";
@@ -82,19 +81,12 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<CliOpts, String
     Ok(opts)
 }
 
-fn workspace_root() -> Result<PathBuf, String> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .map_err(|e| format!("arch_graph: cannot locate workspace root: {e}"))
-}
-
 fn run(opts: CliOpts) -> Result<(), String> {
     if opts.help {
         println!("{}", usage());
         return Ok(());
     }
-    let root = workspace_root()?;
+    let root = policy::workspace_root();
     let ratchet_path = root.join(RATCHET_REL);
     let doc_path = root.join(DOC_REL);
     let rep = analyze_workspace(&root)?;

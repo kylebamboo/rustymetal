@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    policy::workspace_root()
 }
 
 fn files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {

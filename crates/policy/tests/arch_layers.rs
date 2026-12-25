@@ -9,11 +9,11 @@ use policy::arch::{
     load_ratchet, load_workspace_snapshot, render_markdown, verify_against_ratchet,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    policy::workspace_root()
 }
 
 #[test]

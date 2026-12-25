@@ -12,12 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+    policy::workspace_root()
 }
 
 fn collect_metal(dir: &Path, out: &mut Vec<PathBuf>) {

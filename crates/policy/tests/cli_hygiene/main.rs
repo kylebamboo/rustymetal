@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 type RatchetBudget<'a> = (&'a str, &'a [(&'a str, usize)]);
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    policy::workspace_root()
 }
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
