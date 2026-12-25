@@ -570,12 +570,12 @@ mod swa_tests {
         Array::from_slice(&vals, &[1, heads, tk, width], dev).unwrap()
     }
 
-    fn pack(a: &Array, tk: usize) -> Array {
-        if tk <= RING { return a.clone(); }
-        let seam = tk % RING;
+    fn pack(a: &Array, tk: usize, ring: usize) -> Array {
+        if tk <= ring { return a.clone(); }
+        let seam = tk % ring;
         Array::try_concatenate(&[
             &a.try_slice(2, tk - seam, tk).unwrap(),
-            &a.try_slice(2, tk - RING, tk - seam).unwrap(),
+            &a.try_slice(2, tk - ring, tk - seam).unwrap(),
         ], 2).unwrap()
     }
 
@@ -591,7 +591,7 @@ mod swa_tests {
                     let mut vals = base.to_vec().unwrap();
                     vals[(head * tk + 2 * RING) * d] = special;
                     let a = Array::from_slice(&vals, &[1, hkv, tk, d], dev).unwrap().try_astype(dtype).unwrap();
-                    let view = if wrap { pack(&a, tk) } else { a };
+                    let view = if wrap { pack(&a, tk, RING) } else { a };
                     // Preserve gaps between the contiguous per-head planes.
                     Array::try_concatenate(&[&view, &view.try_slice(2, 0, 1).unwrap()], 2).unwrap()
                         .try_slice(2, 0, view.shape()[2]).unwrap()
@@ -609,6 +609,54 @@ mod swa_tests {
     }
 
     #[test]
+    fn rel_sink_exact_ring_seams_gpu_cpu_flat_bitwise() {
+        let dev = Device::Gpu;
+        // Ring 128 starts at row 60. Successive queries cross in the tail (after 68 keys),
+        // at a tile boundary (after 64 keys), and inside both 8- and 16-row batches.
+        // Ring 7 and 16 fit in the tail and start two rows before the seam.
+        for (ring, window, first_row, tq, hkv, d) in [
+            (128, 73, 60, 16, 1, 19),  // scores_k32 and PV gc_cur == 1
+            (128, 73, 60, 56, 5, 33),  // scores and PV gc_cur == 2 (280 query groups)
+            (128, 73, 60, 56, 5, 129), // scores and wide PV gc_cur == 2
+            (7, 7, 5, 1, 1, 19),
+            (7, 7, 5, 1, 256, 33),
+            (7, 7, 5, 1, 256, 129),
+            (16, 16, 14, 1, 1, 19),
+            (16, 16, 14, 1, 256, 33),
+            (16, 16, 14, 1, 256, 129),
+        ] {
+            let h = 2 * hkv;
+            let offset = first_row + window - 1;
+            let tk = offset + tq;
+            let q = rows(dev, h, tq, d, 1);
+            let k = rows(dev, hkv, tk, d, 2);
+            let mut v = rows(dev, hkv, tk, d, 3).to_vec().unwrap();
+            v[offset * d] = f32::NAN;
+            v[offset * d + 1] = f32::INFINITY;
+            let v = Array::from_slice(&v, &[1, hkv, tk, d], dev).unwrap();
+            let rt = rows(dev, h, tq, EXTENT + 1, 4);
+            let run = |dev, k: &Array, v: &Array, ring| {
+                build_rel_sink_attention(
+                    &q.on(dev), &k.on(dev), &v.on(dev), &rt.on(dev),
+                    tk, offset as u32, window as u32, EXTENT, false, ring,
+                ).unwrap().to_bits().unwrap()
+            };
+
+            let flat_cpu = run(Device::Cpu, &k, &v, 0);
+            assert!(f32::from_bits(flat_cpu[0]).is_nan());
+            assert_eq!(flat_cpu[1], f32::INFINITY.to_bits());
+            let wrapped_k = pack(&k, tk, ring);
+            let wrapped_v = pack(&v, tk, ring);
+            let case = format!("ring={ring} tq={tq} hkv={hkv} d={d}");
+            assert_eq!(run(dev, &k, &v, 0), flat_cpu, "flat GPU {case}");
+            assert_eq!(run(dev, &wrapped_k, &wrapped_v, ring as u32), flat_cpu, "wrapped GPU {case}");
+            assert_eq!(
+                run(Device::Cpu, &wrapped_k, &wrapped_v, ring as u32), flat_cpu, "wrapped CPU {case}",
+            );
+        }
+    }
+
+    #[test]
     fn rel_sink_same_dtype_cached_backward_matches_flat_across_seam() {
         let (hkv, h, d, tq) = (2, 4, 8, 3);
         let dev = Device::Gpu;
@@ -620,7 +668,7 @@ mod swa_tests {
             let k = rows(dev, hkv, tk, d, 4);
             let v = rows(dev, hkv, tk, d, 5);
             let run = |wrap: bool| {
-                let (k, v) = if wrap { (pack(&k, tk), pack(&v, tk)) } else { (k.clone(), v.clone()) };
+                let (k, v) = if wrap { (pack(&k, tk, RING), pack(&v, tk, RING)) } else { (k.clone(), v.clone()) };
                 let ring = if wrap && tk > RING { RING as u32 } else { 0 };
                 let (_, grads) = crate::grad::vjp(
                     |p| Ok(vec![build_rel_sink_attention(
@@ -634,7 +682,7 @@ mod swa_tests {
             let flat = run(false);
             let wrapped = run(true);
             for i in 0..4 {
-                let expected = if i == 1 || i == 2 { pack(&flat[i], tk) } else { flat[i].clone() };
+                let expected = if i == 1 || i == 2 { pack(&flat[i], tk, RING) } else { flat[i].clone() };
                 assert_eq!(wrapped[i].to_bits().unwrap(), expected.to_bits().unwrap(), "offset={offset} grad={i}");
             }
         }
