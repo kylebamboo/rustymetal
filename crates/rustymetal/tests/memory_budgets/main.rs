@@ -12,3 +12,4 @@ mod linear_memory;
 mod model;
 mod prefill_scratch_contention;
 mod preflight;
+mod preflight_and_filemap_boundaries;
