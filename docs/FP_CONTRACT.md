@@ -154,19 +154,26 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
     default opportunistic auto-enable iff `ctx.caps.metal4_tensor` (`GpuFamily::Apple10 && GpuFamily::Metal4`).
     In opportunistic mode only, a pipeline creation failure latches a process-wide fallback flag (logging once to stderr)
     and routes cleanly to `simdgroup_matrix`.
-  - *Dense prefill (`t1_m5_dense_mm64_{nn,nt}_{f16,bf16,f32,f16_f32,bf16_f32}`):* dispatched for `M >= 32, N >= 32, K >= 32`,
-    `a_cs == 1`, `b_cs == 1` (`nn`) or `b_rs == 1` (`nt`), contiguous non-aliasing `C`, and verified `i32` tile-anchored
-    stride spans (`63 * stride + 63 <= i32::MAX` and K-span safe) over tile-anchored 64-bit `ulong` `tensor_inline` views.
-    Epilogue uses `0 B` extra threadgroup memory (`cT.store(tC)` for `float`, direct register drain via `t1_from_f32<Out>`
-    for `half`/`bfloat`). Dense `F32 × F32` uses `relaxed_precision = false` and is verified at `(1e-4, 2e-4)` vs T2 Exact
-    including high-mantissa-sensitivity inputs (`F16 (5e-3, 5e-3)`, `BF16 (2e-2, 2e-2)`).
-  - *GGUF prefill (`t1_m5_gguf_mm64_{q4_0,q4_k,q5_k,q6_k,q8_0}_{f16,bf16,f32}`):* dispatched for `M >= 32`, `K % 32 == 0`,
-    contiguous non-aliasing `C`, and `i32`-tile-stride-safe operands. Reuses `T1DeqDispatch` (`gguf_deq_tile_t1.metal`
-    unmodified) with homogeneous `half` staging (`As[64][40]` + `Bs[64][40]` = `10,240 B`, `3` TGs/core), 2× K-loop
-    threadgroup barriers, tail zero-fill against stale NaNs, and `0 B` extra epilogue SRAM; parity vs T2 Exact
-    `F32/F16 (1.5e-2, 5e-3)`, `BF16 (3.5e-2, 2.5e-2)`.
-  - *Repeat determinism & verification:* `0 ULP` (`to_bits()`) T0 repeat determinism, NaN guard-band isolation, T2 Exact
-    isolation, and guard checks verified in `crates/rustymetal/tests/fast_m5_tensor.rs`.
+  - *Dense prefill (`t1_m5_dense_mm64_{nn,nt}_{f16,bf16,f32,f16_f32,bf16_f32}`):* evaluated on the single-dispatch
+    tiled path after earlier split-K selection (split-K may still return first on eligible shapes, including under
+    `RUSTYMETAL_FORCE_M5_TENSOR=1`), for `M >= 32, N >= 32, K >= 32`, `a_cs == 1`, `b_cs == 1` (`nn`) or `b_rs == 1`
+    (`nt`), contiguous non-aliasing `C`, and verified `i32` tile-anchored stride spans (`63 * stride + 63 <= i32::MAX`
+    and K-span safe) over tile-anchored 64-bit `ulong` `tensor_inline` views. Epilogue uses `0 B` extra threadgroup
+    memory (`cT.store(tC)` for `float`, direct register drain via `t1_from_f32<Out>` for `half`/`bfloat`). Parity
+    tuples below are `(absolute, relative)` bounds on finite outputs (`|got - want| <= abs + rel * |want|`). Dense
+    `F32 × F32` uses `relaxed_precision = false` and is verified at `(1e-4, 2e-4)` vs T2 Exact including bidirectional
+    high-mantissa-sensitivity cancellation inputs on both `NN` and `NT` (`F16 (5e-3, 5e-3)`, `BF16 (2e-2, 2e-2)`).
+  - *GGUF prefill (`t1_m5_gguf_mm64_{q4_0,q4_k,q5_k,q6_k,q8_0}_{f16,bf16,f32}`):* evaluated on the single-dispatch
+    tiled path after earlier split-K selection (split-K may still return first on eligible shapes, including under
+    `RUSTYMETAL_FORCE_M5_TENSOR=1`), for `M >= 32`, `K % 32 == 0`, contiguous non-aliasing `C`, and
+    `i32`-tile-stride-safe operands. Reuses `T1DeqDispatch` (`gguf_deq_tile_t1.metal` unmodified) with homogeneous
+    `half` staging (`As[64][40]` + `Bs[64][40]` = `10,240 B`, `3` TGs/core), 2× K-loop threadgroup barriers, tail
+    zero-fill against stale NaNs, and `0 B` extra epilogue SRAM; `(absolute, relative)` parity vs T2 Exact on finite
+    outputs: `F32/F16 (1.5e-2, 5e-3)`, `BF16 (3.5e-2, 2.5e-2)`.
+  - *Repeat determinism & verification:* `0 ULP` (`to_bits()`) T0 repeat determinism on the same chip, OS, and dispatch
+    configuration across all 10 dense (`NN`/`NT` × 5 dtype pairs) and 15 GGUF (5 formats × `F16`/`BF16`/`F32`)
+    specializations, NaN guard-band isolation, T2 Exact isolation, and guard checks verified in
+    `crates/rustymetal/tests/fast_m5_tensor.rs`.
 - **Fast dense GGUF `mm32` prefill (`gguf_mm_t1.metal`):** The `32 × 64` tile uses
   `BK = 32`, 128 threads, and 7,680 B of static threadgroup SRAM. Four simdgroups
   drain two `8 × 32` strips each through scratch that aliases the staging arrays.

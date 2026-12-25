@@ -18,6 +18,7 @@ use kernels::MatmulParams;
 use kernels::metal::{Buffer, ComputePipeline, MTLSize};
 use reference::gguf::GgufFormat;
 use std::cell::Cell;
+use std::io::Write;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,6 +92,7 @@ pub fn m5_tensor_dispatch_count() -> u64 {
 
 /// Thread-local RAII override for `RUSTYMETAL_NO_M5_TENSOR` / `RUSTYMETAL_FORCE_M5_TENSOR`
 /// used by integration tests so parallel test threads do not mutate process environment variables.
+/// Guards must be dropped in LIFO (lexical) order on the same thread.
 #[doc(hidden)]
 pub struct M5TensorOverrideGuard {
     prev: Option<(bool, bool)>,
@@ -141,7 +143,8 @@ fn acquire_pipeline_with(
                 Err(e) => {
                     latch.store(true, Ordering::Release);
                     log_once.call_once(|| {
-                        eprintln!(
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
                             "rustymetal: M5 Metal 4 tensor ops unavailable ({e}); falling back to simdgroup_matrix"
                         );
                     });

@@ -170,33 +170,78 @@ fn m5_dense_parity_vs_exact_aligned_and_unaligned() {
         }
     }
 
-    // High-mantissa-sensitivity F32 x F32 check (catches TF32/FP16 input truncation).
+    // High-mantissa-sensitivity F32 x F32 check (Guard 6: catches TF32/FP16 input truncation on
+    // either operand). Alternating +1/-1 on one operand and 1 + 2^-12 / 1 on the other cancels the
+    // leading 1.0 terms along K=64 so the exact dot is 32 * 2^-12 = 2^-7 (0.0078125), whereas
+    // reducing the payload operand to binary16/TF32 (10-bit mantissa) collapses the dot to 0.0.
     let (m, n, k) = (64usize, 64usize, 64usize);
-    let mut a_hi = vec![0.0f32; m * k];
-    let mut b_hi = vec![0.0f32; n * k];
-    for i in 0..m {
-        for j in 0..k {
-            // Large cancelling pair + low-bit mantissa payload (~2^-14) that TF32 (10-bit mantissa) would wipe out.
-            let sign = if (i + j) % 2 == 0 { 1.0f32 } else { -1.0f32 };
-            a_hi[i * k + j] = sign * (1.0 + ((j + 1) as f32) * 2.0f32.powi(-15));
+    let exact_dot = 2.0f32.powi(-7);
+    let payload_k = |j: usize| if j.is_multiple_of(2) { 1.0f32 + 2.0f32.powi(-12) } else { 1.0f32 };
+    let sign_k = |j: usize| if j.is_multiple_of(2) { 1.0f32 } else { -1.0f32 };
+
+    for (role_label, a_has_payload) in [("a_payload_b_sign", true), ("a_sign_b_payload", false)] {
+        let mut a_hi = vec![0.0f32; m * k];
+        let mut b_nn_hi = vec![0.0f32; k * n];
+        let mut b_nt_hi = vec![0.0f32; n * k];
+        for i in 0..m {
+            for j in 0..k {
+                a_hi[i * k + j] = if a_has_payload { payload_k(j) } else { sign_k(j) };
+            }
         }
-    }
-    for i in 0..n {
         for j in 0..k {
-            let sign = if (i + j) % 2 == 0 { 1.0f32 } else { -1.0f32 };
-            b_hi[i * k + j] = sign * (1.0 + ((i + 1) as f32) * 2.0f32.powi(-15));
+            let b_val = if a_has_payload { sign_k(j) } else { payload_k(j) };
+            for col in 0..n {
+                b_nn_hi[j * n + col] = b_val;
+                b_nt_hi[col * k + j] = b_val;
+            }
         }
+        let a = Array::from_slice(&a_hi, &[m, k], Device::Gpu).unwrap();
+
+        // NN layout (b_cs == 1)
+        let b_nn = Array::from_slice(&b_nn_hi, &[k, n], Device::Gpu).unwrap();
+        let before = m5_tensor_dispatch_count();
+        let got_nn = a.try_fast_matmul(&b_nn).unwrap().to_vec().unwrap();
+        assert!(
+            m5_tensor_dispatch_count() > before,
+            "expected M5 F32xF32 NN dispatch ({role_label})"
+        );
+        let want_nn = a.try_matmul(&b_nn).unwrap().to_vec().unwrap();
+        assert!(
+            want_nn.iter().all(|&v| v == exact_dot),
+            "expected exact dot 2^-7 for NN ({role_label})"
+        );
+        check_close(
+            &got_nn,
+            &want_nn,
+            1e-4,
+            2e-4,
+            &format!("dense_f32_high_mantissa_nn_{role_label}"),
+        );
+
+        // NT layout (b_rs == 1)
+        let b_nt = Array::from_slice(&b_nt_hi, &[n, k], Device::Gpu)
+            .unwrap()
+            .try_transpose(&[1, 0])
+            .unwrap();
+        let before = m5_tensor_dispatch_count();
+        let got_nt = a.try_fast_matmul(&b_nt).unwrap().to_vec().unwrap();
+        assert!(
+            m5_tensor_dispatch_count() > before,
+            "expected M5 F32xF32 NT dispatch ({role_label})"
+        );
+        let want_nt = a.try_matmul(&b_nt).unwrap().to_vec().unwrap();
+        assert!(
+            want_nt.iter().all(|&v| v == exact_dot),
+            "expected exact dot 2^-7 for NT ({role_label})"
+        );
+        check_close(
+            &got_nt,
+            &want_nt,
+            1e-4,
+            2e-4,
+            &format!("dense_f32_high_mantissa_nt_{role_label}"),
+        );
     }
-    let a = Array::from_slice(&a_hi, &[m, k], Device::Gpu).unwrap();
-    let b = Array::from_slice(&b_hi, &[n, k], Device::Gpu)
-        .unwrap()
-        .try_transpose(&[1, 0])
-        .unwrap();
-    let before = m5_tensor_dispatch_count();
-    let got = a.try_fast_matmul(&b).unwrap().to_vec().unwrap();
-    assert!(m5_tensor_dispatch_count() > before, "expected M5 F32xF32 dispatch");
-    let want = a.try_matmul(&b).unwrap().to_vec().unwrap();
-    check_close(&got, &want, 1e-4, 2e-4, "dense_f32_high_mantissa");
 }
 
 #[test]
@@ -345,7 +390,8 @@ fn m5_t0_repeat_determinism_zero_ulp() {
     let mut rng = reference::rng::Rng::new(0x4d35_0004);
     let (m, n, k) = (67usize, 99usize, 256usize);
     let a_vals: Vec<f32> = (0..m * k).map(|_| rng.uniform(-0.5, 0.5)).collect();
-    let b_vals: Vec<f32> = (0..n * k).map(|_| rng.uniform(-0.5, 0.5)).collect();
+    let b_nn_vals: Vec<f32> = (0..k * n).map(|_| rng.uniform(-0.5, 0.5)).collect();
+    let b_nt_vals: Vec<f32> = (0..n * k).map(|_| rng.uniform(-0.5, 0.5)).collect();
 
     for (in_dt, out_dt) in [
         (Dtype::F16, Dtype::F16),
@@ -358,23 +404,29 @@ fn m5_t0_repeat_determinism_zero_ulp() {
             .unwrap()
             .try_astype(in_dt)
             .unwrap();
-        let b = Array::from_slice(&b_vals, &[n, k], Device::Gpu)
+        let b_nn = Array::from_slice(&b_nn_vals, &[k, n], Device::Gpu)
+            .unwrap()
+            .try_astype(in_dt)
+            .unwrap();
+        let before = m5_tensor_dispatch_count();
+        let y1_nn = raw_bits(&run_dense_fast(&a, &b_nn, out_dt));
+        let y2_nn = raw_bits(&run_dense_fast(&a, &b_nn, out_dt));
+        assert!(m5_tensor_dispatch_count() >= before + 2);
+        assert_eq!(y1_nn, y2_nn, "dense NN T0 determinism violated for {in_dt:?}->{out_dt:?}");
+
+        let b_nt = Array::from_slice(&b_nt_vals, &[n, k], Device::Gpu)
             .unwrap()
             .try_astype(in_dt)
             .unwrap()
             .try_transpose(&[1, 0])
             .unwrap();
         let before = m5_tensor_dispatch_count();
-        let y1 = raw_bits(&run_dense_fast(&a, &b, out_dt));
-        let y2 = raw_bits(&run_dense_fast(&a, &b, out_dt));
+        let y1_nt = raw_bits(&run_dense_fast(&a, &b_nt, out_dt));
+        let y2_nt = raw_bits(&run_dense_fast(&a, &b_nt, out_dt));
         assert!(m5_tensor_dispatch_count() >= before + 2);
-        assert_eq!(y1, y2, "dense T0 determinism violated for {in_dt:?}->{out_dt:?}");
+        assert_eq!(y1_nt, y2_nt, "dense NT T0 determinism violated for {in_dt:?}->{out_dt:?}");
     }
 
-    let x_f16 = Array::from_slice(&a_vals, &[m, k], Device::Gpu)
-        .unwrap()
-        .try_astype(Dtype::F16)
-        .unwrap();
     for (fi, &fmt) in [
         GgufFormat::Q4_0,
         GgufFormat::Q4K,
@@ -386,11 +438,17 @@ fn m5_t0_repeat_determinism_zero_ulp() {
     .enumerate()
     {
         let w = make_gguf_weight(fmt, n, k, 0x4d35_3000 + fi as u64);
-        let before = m5_tensor_dispatch_count();
-        let y1 = raw_bits(&x_f16.try_fast_gguf_matmul(&w).unwrap());
-        let y2 = raw_bits(&x_f16.try_fast_gguf_matmul(&w).unwrap());
-        assert!(m5_tensor_dispatch_count() >= before + 2);
-        assert_eq!(y1, y2, "gguf T0 determinism violated for {fmt:?}");
+        for dt in [Dtype::F16, Dtype::BF16, Dtype::F32] {
+            let x = Array::from_slice(&a_vals, &[m, k], Device::Gpu)
+                .unwrap()
+                .try_astype(dt)
+                .unwrap();
+            let before = m5_tensor_dispatch_count();
+            let y1 = raw_bits(&x.try_fast_gguf_matmul(&w).unwrap());
+            let y2 = raw_bits(&x.try_fast_gguf_matmul(&w).unwrap());
+            assert!(m5_tensor_dispatch_count() >= before + 2);
+            assert_eq!(y1, y2, "gguf T0 determinism violated for {fmt:?} {dt:?}");
+        }
     }
 }
 
