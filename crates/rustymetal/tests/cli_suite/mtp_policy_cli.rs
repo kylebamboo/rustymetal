@@ -123,7 +123,7 @@ fn pruned_draft_head_cli_refuses_invalid_with_pinned_string_and_exit_2() {
         );
     }
 
-    // A valid --pruned-draft-head reaches models-config loading; invalid file values still exit 2.
+    // --models-config refuses --pruned-draft-head on CLI and rejects bad JSON with exit 2.
     let (code, stderr) = run_bin(&[
         "serve",
         "--models-config",
@@ -135,8 +135,8 @@ fn pruned_draft_head_cli_refuses_invalid_with_pinned_string_and_exit_2() {
     ]);
     assert_ne!(code, Some(0));
     assert!(
-        stderr.contains("read --models-config /nonexistent/rustymetal-pruned-head-models.json"),
-        "expected models-config loading after parsing the CLI override, got:\n{stderr}"
+        stderr.contains("--pruned-draft-head (set") && stderr.contains("pruned_draft_head"),
+        "expected models-config refusal naming pruned_draft_head, got:\n{stderr}"
     );
 
     let dir = std::env::temp_dir().join(format!("rustymetal_pruned_head_cli_{}", std::process::id()));

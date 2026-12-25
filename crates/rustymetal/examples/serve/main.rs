@@ -11,10 +11,11 @@ use cli::{HELP, default_alias, has_modules_to_save};
 use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::parse_byte_size;
-use rustymetal::serve::config::{ExplicitServeOverrides, load_router_config_file_with};
+use rustymetal::serve::config::ExplicitServeOverrides;
 use rustymetal::serve::profile::{ExplicitServeFlags, apply_serve_tune_profile_for_model};
 use rustymetal::serve::{
-    LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, serve_router_blocking, serve_with_listener_spec,
+    LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
+    serve_router_blocking, serve_with_listener_spec,
 };
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, Error, MatmulImpl, Result};
@@ -349,16 +350,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if model_opt.is_some() {
             return Err(Error::InvalidArgument("with --models-config, list the models in the file's \"models\" array".into()));
         }
-        rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str).filter(|name| {
-            match cli::serve_override_flag(name) {
-                Some(ExplicitServeOverrides::SLOTS) => explicit.slots_auto,
-                Some(_) => false,
-                None => true,
-            }
-        }))?;
-        let mut loaded = match load_router_config_file_with(Path::new(&cfg_path), |entry| {
-            cli::apply_model_cli_overrides(entry, &cfg, explicit, attn);
-        }) {
+        rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str))?;
+        let mut loaded = match load_router_config_file(Path::new(&cfg_path)) {
             Ok(loaded) => loaded,
             Err(Error::InvalidArgument(msg)) => {
                 eprintln!("{msg}");
