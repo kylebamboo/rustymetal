@@ -8,7 +8,8 @@ use super::fast_matmul::{
     DecodeMvKind, MV_MR_SPLITK_MAX_TGS, MV_MR_SPLITK_MIN_K, decode_matvec, decode_matvec_mr,
 };
 use super::fast_quant::{
-    FastGgufActSchedule, T1_GGUF_MIN_M, fast_gguf_act_schedule, gguf_split_k_few_tiles,
+    FastGgufActSchedule, GgufGemmTile, T1_GGUF_MIN_M, T1_GGUF_MM32_CROSSOVER_MAX_TILES,
+    fast_gguf_act_schedule, gguf_gemm_tile, gguf_mm64_tiles, gguf_split_k_few_tiles,
 };
 use super::params::{
     ATTN_DECODE_MAX_TQ, GDN_FUSED_MAX_T, T1_GEMM_MIN_M,
@@ -166,6 +167,108 @@ fn t1_gguf_split_k_few_tiles_includes_64_tile_boundary() {
     assert!(!gguf_split_k_few_tiles(&kc_params(1, 512, 512, 3840)));
     assert!(!gguf_split_k_few_tiles(&kc_params(1, 32, 512, 4096)));
     assert!(!gguf_split_k_few_tiles(&kc_params(1, 1025, 64, 4096)));
+}
+
+#[test]
+fn t1_gguf_mm32_tile_crossover_locked() {
+    use GgufGemmTile::{Mm16, Mm32, Mm64};
+
+    assert_eq!(T1_GGUF_MM32_CROSSOVER_MAX_TILES, 512);
+    for mm64_min_m in [24, 32, 64] {
+        for dt in [Dtype::F16, Dtype::BF16, Dtype::F32] {
+            assert_eq!(gguf_gemm_tile(&kc_params(1, 16, 64, 256), dt, mm64_min_m), Mm16);
+            // More than 512 tiles isolates the row thresholds from the crossover.
+            assert_eq!(gguf_gemm_tile(&kc_params(1, 16, 32769, 256), dt, mm64_min_m), Mm16);
+            for m in 17..mm64_min_m {
+                assert_eq!(gguf_gemm_tile(&kc_params(1, m, 32769, 256), dt, mm64_min_m), Mm32);
+            }
+            assert_eq!(gguf_gemm_tile(&kc_params(1, mm64_min_m, 32769, 256), dt, mm64_min_m), Mm64);
+        }
+        for (tiles, want) in [(511, Mm32), (512, Mm32), (513, Mm64)] {
+            let p = kc_params(1, 64, (tiles - 1) * 64 + 1, 256);
+            assert_eq!(gguf_mm64_tiles(&p), tiles as usize);
+            assert_eq!(gguf_gemm_tile(&p, Dtype::F16, mm64_min_m), want);
+            assert_eq!(gguf_gemm_tile(&p, Dtype::BF16, mm64_min_m), want);
+            assert_eq!(gguf_gemm_tile(&p, Dtype::F32, mm64_min_m), Mm64);
+        }
+    }
+
+    for (batch, n, tiles, want) in [(2, 16384, 512, Mm32), (2, 16385, 514, Mm64), (0, 16384, 0, Mm64), (1, 0, 0, Mm64)] {
+        let p = kc_params(batch, 64, n, 256);
+        assert_eq!(gguf_mm64_tiles(&p), tiles);
+        assert_eq!(gguf_gemm_tile(&p, Dtype::F16, 32), want);
+    }
+    let huge = kc_params(u32::MAX, u32::MAX, u32::MAX, 256);
+    assert_eq!(gguf_mm64_tiles(&huge), usize::MAX);
+    assert_eq!(gguf_gemm_tile(&huge, Dtype::BF16, 32), Mm64);
+}
+
+#[test]
+fn fast_gguf_qmv_and_mm_determinism_tolerances_and_t2_fallback() {
+    use crate::{Array, Device, GgufWeight};
+    use reference::gguf::GgufFormat;
+
+    let _t1 = crate::eval::t1_thresholds::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::eval::t1_thresholds::reset_active_t1_thresholds();
+    let mut rng = reference::rng::Rng::new(0x9a17);
+    let (n, k) = (16usize, 64usize);
+    let n_blocks = n * (k / 32);
+    let mut raw = Vec::with_capacity(n_blocks * GgufFormat::Q4_0.block_bytes());
+    for b in 0..n_blocks {
+        // f16 scale = 0.125 (0x3000 LE) + 16 nibble bytes
+        raw.extend_from_slice(&0x3000u16.to_le_bytes());
+        for j in 0..16 {
+            let lo = ((b + j * 3) % 15 + 1) as u8;
+            let hi = ((b * 5 + j) % 15 + 1) as u8;
+            raw.push(lo | (hi << 4));
+        }
+    }
+    let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[n, k], Device::Gpu).unwrap();
+    let wc = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[n, k], Device::Cpu).unwrap();
+
+    for m in [1usize, 4, 7, 16] {
+        let xv: Vec<f32> = (0..m * k).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        for (dt, qmv_tol, mm_tol) in [
+            (Dtype::F32, 2e-5f32, 1e-2f32),
+            (Dtype::F16, 2e-3f32, 1e-2f32),
+            (Dtype::BF16, 1.6e-2f32, 3e-2f32),
+        ] {
+            let xg = Array::from_slice(&xv, &[m, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let xc = Array::from_slice(&xv, &[m, k], Device::Cpu).unwrap().try_astype(dt).unwrap();
+            let y1 = xg.try_fast_gguf_matmul(&wg).unwrap();
+            let y2 = xg.try_fast_gguf_matmul(&wg).unwrap();
+            assert_eq!(y1.to_bits().unwrap(), y2.to_bits().unwrap(), "M={m} {dt:?} to_bits determinism");
+            let got = y1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let want = xc.try_gguf_matmul(&wc).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let tol = if (m as u32) < T1_GGUF_MIN_M { qmv_tol } else { mm_tol };
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                let lim = tol * b.abs().max(1.0);
+                assert!((a - b).abs() <= lim, "M={m} {dt:?} [{i}]: {a} vs {b} (lim {lim})");
+            }
+        }
+    }
+
+    // Unsupported T1 format (TQ2_0) returns Ok(0) from fast_quant::try_encode_gpu -> 0-ULP T2 fallback.
+    let (nt, kt) = (8usize, 256usize);
+    let mut raw_tq = Vec::with_capacity(nt * GgufFormat::TQ2_0.block_bytes());
+    for b in 0..nt {
+        for j in 0..64 {
+            raw_tq.push(((b + j) & 0x55) as u8);
+        }
+        raw_tq.extend_from_slice(&0x3400u16.to_le_bytes()); // f16 0.25
+    }
+    let w_tqg = GgufWeight::from_blocks(&raw_tq, GgufFormat::TQ2_0, &[nt, kt], Device::Gpu).unwrap();
+    let w_tqc = GgufWeight::from_blocks(&raw_tq, GgufFormat::TQ2_0, &[nt, kt], Device::Cpu).unwrap();
+    for m in [1usize, 16] {
+        let xv: Vec<f32> = (0..m * kt).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let xg = Array::from_slice(&xv, &[m, kt], Device::Gpu).unwrap();
+        let xc = Array::from_slice(&xv, &[m, kt], Device::Cpu).unwrap();
+        assert_eq!(
+            xg.try_fast_gguf_matmul(&w_tqg).unwrap().to_bits().unwrap(),
+            xc.try_gguf_matmul(&w_tqc).unwrap().to_bits().unwrap(),
+            "TQ2_0 M={m} must fall back 0-ULP to Exact T2"
+        );
+    }
 }
 
 #[test]

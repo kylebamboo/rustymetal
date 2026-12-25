@@ -59,8 +59,8 @@ fn make_q4k_block(d_bits: u16, dmin_bits: u16, sc: [u8; 8], mn: [u8; 8], qs: [u8
     blk
 }
 
-/// Prefill `M = 512` (`t1_gguf_mm64` `BK=32, NSG=4` + 2-pass `Cs_sg[4][16][36]`) parity and `0-ULP`
-/// repeat determinism across `Q4_K`, `Q4_0`, `Q6_K`, `Q8_0` in `F32`, `F16`, `BF16` vs T2 Exact.
+/// Prefill `M = 512` parity vs T2 Exact and `0-ULP` repeat determinism across
+/// `Q4_K`, `Q4_0`, `Q6_K`, `Q8_0`. These shapes use `mm64` for F32 and `mm32` for F16/BF16.
 #[test]
 fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
     let mut r = reference::rng::Rng::new(0x5120_6432);
@@ -93,7 +93,7 @@ fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
                 assert_eq!(
                     y1.to_bits().unwrap(),
                     y2.to_bits().unwrap(),
-                    "mm64 M=512 det {fmt:?} {dt:?} N={n} K={k}"
+                    "T1 M=512 det {fmt:?} {dt:?} N={n} K={k}"
                 );
                 let got = y1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
                 let want = x
@@ -108,16 +108,15 @@ fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
                     &want,
                     abs_tol,
                     rel_tol,
-                    &format!("mm64 M=512 {fmt:?} {dt:?} N={n} K={k}"),
+                    &format!("T1 M=512 {fmt:?} {dt:?} N={n} K={k}"),
                 );
             }
         }
     }
 }
 
-/// `t1_gguf_mm64` (`BK=32, NSG=4`, 2-pass `Cs_sg[4][16][36]`) edge shapes: non-multiple `M`/`N`,
-/// misaligned `c_off`, non-contiguous `a_cs != 1`, `NaN`-poisoned guard bands, batched 3D `[2, 65, K]`,
-/// and `T2` Exact `0-ULP` GPU==CPU preservation.
+/// T1 tiled edge shapes: non-multiple `M`/`N`, misaligned `c_off`, non-contiguous `a_cs != 1`,
+/// `NaN`-poisoned guard bands, batched 3D `[2, 65, K]`, and T2 Exact `0-ULP` GPU==CPU parity.
 #[test]
 fn t1_gguf_mm64_tails_batched_strided_and_nan_guards() {
     let mut r = reference::rng::Rng::new(0x6432_7a11);
@@ -174,7 +173,7 @@ fn t1_gguf_mm64_tails_batched_strided_and_nan_guards() {
                         &want,
                         1.5e-2,
                         5e-3,
-                        &format!("mm64 tail {fmt:?} F16 M={m} N={n} K={k} c_off={c_off}"),
+                        &format!("T1 tail {fmt:?} F16 M={m} N={n} K={k} c_off={c_off}"),
                     );
                 }
             }
@@ -222,8 +221,25 @@ fn t1_gguf_mm64_tails_batched_strided_and_nan_guards() {
                 .to_vec()
                 .unwrap();
             let exact = exact_c.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-            check_close(&fast, &exact, abs_tol, rel_tol, &format!("mm64 batched {fmt:?} {dt:?}"));
+            check_close(&fast, &exact, abs_tol, rel_tol, &format!("T1 batched {fmt:?} {dt:?}"));
         }
+    }
+}
+
+#[test]
+fn t1_gguf_mm64_wide_tail_nan_guards_above_crossover() {
+    // ceil(513 / 64) * ceil(4161 / 64) = 594 mm64 tiles; both axes have a one-element tail.
+    let (m, n, k) = (513usize, 4161usize, 256usize);
+    let mut rng = reference::rng::Rng::new(0x6432_7a12);
+    let xv: Vec<f32> = (0..m * k).map(|_| rng.uniform(-0.7, 0.7)).collect();
+    let wv: Vec<f32> = (0..n * k).map(|_| rng.uniform(-0.7, 0.7)).collect();
+    let raw = rustymetal::gguf_quantize::encode(GgmlType::Q4_K, &wv, k, 1, None).unwrap();
+    let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q4K, &[n, k], Device::Gpu).unwrap();
+    for (dt, abs_tol, rel_tol) in [(Dtype::F16, 1.5e-2, 5e-3), (Dtype::BF16, 3.5e-2, 2.5e-2)] {
+        let x = nan_poisoned_2d(&xv, m, k, 1, 1, dt);
+        let fast = x.try_fast_gguf_matmul(&wg).unwrap().to_vec().unwrap();
+        let exact = x.try_gguf_matmul(&wg).unwrap().to_vec().unwrap();
+        check_close(&fast, &exact, abs_tol, rel_tol, &format!("mm64 wide tail {dt:?} M={m} N={n} K={k}"));
     }
 }
 
