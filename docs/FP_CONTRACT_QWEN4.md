@@ -246,5 +246,9 @@ Multi-Token Prediction (MTP) draft head predicting token $t_{p+2}$ from main-dec
      against its own logit rows. Both paths use the target sampler at each verification
      position, including the committed grammar state when active in serving. On mismatch,
      the target cache truncates to the verified prefix and MTP state follows the accepted tokens.
+   - `generate --mtp` caps the configured depth at 3 and uses the rolling acceptance
+     ladder with `--mtp-min-accept`. It caps each proposal by the remaining output
+     budget and skips drafting if the KV chunk size is at most that proposal depth.
+     [Generate MTP depth contract](FP_CONTRACT_SAMPLING_EXT.md#5-mtp-depth-in-generate)
    - In Exact mode, Tier T2 `M`-invariance and causal masking give bit-identical tokens and
      sampler states against single-token non-speculative decoding.

@@ -247,6 +247,8 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
     `0-ULP` copy). Emit once to stderr:
     `"hf_to_gguf: note: skipping {n} BF16 qscale_weight metadata tensors (weights already scaled)"`.
   - Refuse `FITQ`, `F8_E4M3`/`F8_E5M2`, orphan `*.qscale_weight`, and `consolidated-*.safetensors`.
+  - Refuse a resolved destination that matches a discovered shard or a path in the
+    [shared converter input list](QUANTIZE_SAFETENSORS.md#shared-converter-shard-selection-and-output).
 
 ---
 

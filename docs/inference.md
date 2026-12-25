@@ -60,8 +60,8 @@ it in the generate arguments. See the [generate CLI reference](CLI_REFERENCE.md#
 | `--allow-routed-experts` | opt in to routed-expert operations in JSON replay. Requires `--wsp-patch`. See [WSP replay](CLI_WSP.md#routed-expert-edits-and-replay). |
 | `--adapter DIR`, `--lora DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
-| `--mtp-min-accept P` | rolling acceptance threshold in `[0, 1]` (default `0.12`) for DeepSeek2/GLM-5 MTP generation |
-| `--attn flash` | opt-in flash attention (default `--attn exact`); see below |
+| `--mtp-min-accept P` | rolling acceptance threshold in `[0, 1]` (default `0.12`) for Qwen4, DeepSeek2, and GLM-5 MTP generation |
+| `--attn flash` | select flash attention explicitly. Fast generation can also select it from a [matching tune profile](SERVE_TUNING.md#tier-t1-tune-profile). |
 | `-md PATH`, `--draft-model PATH`, `--model-draft PATH` | use a same-vocabulary attention-only draft model. Positive `--mtp K` conflicts with an external draft. |
 | `--draft-k N`, `--draft-max N` | set external draft depth to `1..=7` (default `4`) |
 | `--mem-budget BYTES`, `--mem-budget-mib N` | override the GGUF offload working-set budget. The byte form takes at least 1 MiB and rounds down to MiB. |
@@ -113,12 +113,12 @@ DeepSeek-family heads:
 - `generate` decodes without MTP when the cache already holds context, with `--kv-window`, or with
   dynamic-NTK RoPE (the MTP state could not follow the cache).
 
-For DeepSeek2/GLM-5 `generate`, adaptive depth starts with a 16-verify-step warmup at the
-configured depth. It then compares the rolling acceptance EMA (`alpha = 0.1`) to
-`--mtp-min-accept P` (default `0.12`, range `[0, 1]`). Below `P`, a backed-off request probes once
-every 32 undrafted tokens. At or above `P`, acceptance `>= 0.45` uses `K`, acceptance `>= 0.25`
-uses `min(K, 2)`, and lower acceptance uses 1. Qwen4 `generate` uses its configured depth
-subject to cache and output limits.
+For Qwen4, DeepSeek2, and GLM-5 `generate`, adaptive depth starts with a 16-verify-step
+warmup at the configured cap, subject to cache and output limits. It then compares the
+rolling acceptance EMA (`alpha = 0.1`) to `--mtp-min-accept P` (default `0.12`, range
+`[0, 1]`). Below `P`, a backed-off request probes once every 32 undrafted tokens. At or
+above `P`, acceptance `>= 0.45` uses the cap, acceptance `>= 0.25` uses the smaller
+of the cap and 2, and lower acceptance uses 1. [Generate MTP depth contract](FP_CONTRACT_SAMPLING_EXT.md#5-mtp-depth-in-generate)
 
 Single-slot and batched `serve` use a per-request, per-depth EWMA with context and concurrency
 caps. Serving also accepts `--pruned-draft-head` to narrow eligible greedy draft projections.
@@ -151,8 +151,9 @@ What it means:
   diverge after some tokens. In the contract's sense it is a different model.
 - It is still exact in its own right: GPU and `--cpu` give identical bits, every run gives
   the same bits, and a cached decode step equals the matching prefill row.
-- The default never changes: without the flag, attention is the exact three-stage
-  computation, bit for bit as before.
+- Explicit `--attn exact` selects the three-stage computation. Without an explicit
+  selection, a compatible cached Fast profile or the `--low-mem` preset can
+  select Flash. Otherwise the attention implementation defaults to Exact.
 - Training and autodiff use the default attention: a gradient through flash attention
   returns `Error::Unsupported`.
 - It implements no attention mask but the causal one (optionally windowed) on the T2 path:

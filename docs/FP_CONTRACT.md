@@ -86,7 +86,8 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `ExecMode::Exact` uses fixed schedules. Fast decoder serving binds per-model
   thresholds for setup and coordinator work. Fast generation binds them for the
   command. See [tune profile matching and fallback](SERVE_TUNING.md#tier-t1-tune-profile).
-  The same tuple controls eligible dense and GGUF tiling and the
+  The same tuple controls eligible dense and GGUF tiling, the
+  [Fast GGUF MoE bucket crossover](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only), and the
   [Fast flash decode split count](fp-contract/attention.md#fast-flash-decode-split-count).
 
   | Field | Default | Inclusive range |
@@ -97,6 +98,9 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   | `t1_moe_mm_min_rows` | 32 | 4–32 |
   | `flash_decode_splitk_target_tgs` | 256 | 128–512 |
   | `slc_strip_budget_mib` | 0 | 0–0 |
+
+  The runtime packs `t1_moe_mm_min_rows` into bits 56–63 of the atomic T1 tuple.
+  A schema-v2 profile that omits the field uses 32.
 
   In the eligible dense tiled path, `M` must reach `t1_gemm_min_m`. The path selects
   `t1_dense_mm16` through 16 rows, `t1_dense_mm32` below `t1_gemm_mm64_min_m`, and
@@ -158,7 +162,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   by the unrounded `f32` up sum before a single narrowing store.
   [fp-contract/quant.md](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill).
 - **Fast MoE `mm16` / fused `mm16_act` & permuted combine prefill (`moe_mm16_t1.metal`, `moe_perm_t1.metal`):** Bucketed T1 GGUF MoE prefill
-  (`use_fast_bucketed_moe` decode carve-out `rows >= 32 && (rows > 48 || rows * 4 >= E)`) stages activations
+  (`rows >= t1_moe_mm_min_rows && (rows > 48 || rows.saturating_mul(4) >= E)`) stages activations
   and GGUF weights in `half` and accumulates `f32` across ascending `BK=32` slices. The standalone
   GGUF tiled path uses `mm16` through `E * 32` rows, `mm32` through `E * 256` rows, and `mm64`
   above that. The bucketed QMV path takes precedence through `E * 4` rows when `K % 32 == 0`. The fused kernel
@@ -383,6 +387,8 @@ Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `args
 
 The [MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve)
 covers right-censored acceptance EWMAs, the RMVF v1 sidecar and full-vocabulary target verification.
+The [generate MTP depth contract](FP_CONTRACT_SAMPLING_EXT.md#5-mtp-depth-in-generate)
+covers the rolling acceptance ladder used by Qwen4, DeepSeek2, and GLM-5.
 
 ## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
 

@@ -22,9 +22,11 @@ Plain and expert-bias QMV use the same schedule rule. The pair `(NR, NSG)` is `(
 `N >= 2048 && K <= 1024`, `(2, 4)` when `N >= 2048 && K > 1024`, and `(2, 2)` otherwise.
 Each schedule uses the same per-simdgroup sum, followed by the optional bias add in `f32`
 before output conversion. Fused `t1_moe_gguf_q40_act` uses fixed `(2, 4)`. The pair-interleaved
-path requires `rows < 32`, `K % 32 == 0`, `aux <= 1`, unit activation column stride, and an
+path requires unbucketed dispatch, `rows < 32`, `K % 32 == 0`, `aux <= 1`, unit activation column stride, and an
 activation offset divisible by four elements. Token and slot strides must each be divisible
-by four elements when their respective axis has more than one entry.
+by four elements when their respective axis has more than one entry. The
+[MoE bucket predicate](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only)
+uses the active T1 threshold.
 
 Eligible Fast GGUF MoE prefill uses `Prim::FastMoePermGguf` in the single-slot and
 batched model paths. It stages the routed inputs in bucket order, applies GeGLU to the

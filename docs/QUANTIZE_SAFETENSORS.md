@@ -279,12 +279,15 @@ missing or non-object `weight_map`, non-string values, and filenames starting wi
 containing `..`, `/`, or `\` return `Error::Format`. An empty selection returns
 `Error::InvalidArgument`. The planners reject duplicate tensor names that map to the same GGUF name.
 
-`hf-to-gguf` checks the resolved output path against selected shards, `config.json`,
-`tokenizer.json`, `tokenizer_config.json`, `generation_config.json`, `README.md`, and relevant
-SentenceTransformers files. A successful conversion can replace `model.safetensors.index.json`
-if it is the resolved output path because the shared converter omits the index from this check.
-`ReplacingFile` renames the completed GGUF over the destination and removes its partial file
-on a returned conversion error.
+`hf-to-gguf` refuses a destination whose canonical path matches a selected shard,
+`model.safetensors.index.json`, `config.json`, `tokenizer.json`, `tokenizer.model`,
+`tokenizer_config.json`, `chat_template.jinja`, `chat_template.json`,
+`generation_config.json`, `README.md`, or a protected SentenceTransformers file.
+This also catches symlinks that resolve to those paths. NemoChonk checks its
+discovered shard paths as well as the shared input list. Inkling 2 adds
+`hf_quant_config.json` to the list. The streamed quantiser's `HfSource` uses the
+shared list. `ReplacingFile` renames the completed GGUF over the destination and
+removes its partial file on a returned conversion error.
 
 `quantize --input <dir> --type q4_k_m` quantises the lossless conversion (F16 if every matrix is
 F16, BF16 if every one is BF16, else F32) one tensor at a time as it is read from the

@@ -197,7 +197,7 @@ rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-d
 
 ### Dual-Mode Execution (`Fast / T1` default vs `--exact` / `--t2`)
 
-Fast single-model and router decoder serving can load per-model T1 dispatch thresholds and compatible settings from a [matched schema-v2 tune profile](docs/SERVE_TUNING.md#tier-t1-tune-profile). Explicit settings take precedence.
+Fast single-model and router decoder serving and Fast `generate` can load T1 dispatch thresholds and compatible settings, including attention, from a [matched schema-v2 tune profile](docs/SERVE_TUNING.md#tier-t1-tune-profile). Explicit settings take precedence.
 The `tune` command uses [header-only memory sizing](docs/SERVE_TUNING.md#header-only-memory-sizing-api)
 to seed the measured search, which includes a 2,048-token prefill chunk setting.
 Use `serve --no-tune-profile` or the router model field `"no_tune_profile": true` to use static T1 thresholds and skip cached serving settings.

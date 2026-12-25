@@ -99,6 +99,11 @@ defaults, and continues with the dry run or live tuning. The live run still
 writes its results and preserves other valid entries when updating the output profile.
 
 The live evaluator tries one knob change at a time against the current configuration.
+It starts with slots, then tries speculative depth, pruned draft head, attention,
+KV quantisation, and prefill chunk. It then tries the Flash decode
+split-K target, GEMM entry threshold, GEMM mm64 threshold, GGUF fused activation
+mm64 threshold, and MoE bucket crossover. Each lever starts from the configuration
+selected by the preceding levers.
 `--profile` uses the serving profile names, defaults to `auto`, and seeds the stored
 `profile` field. For `interactive` and `desktop`, prefill throughput is primary and
 decode throughput is secondary. For `auto`, `code`, `team`, and `batch`, decode is
@@ -109,18 +114,24 @@ The timed panel uses matched prefixes of 6, 12, and 40 tokens and a long prefix
 of up to 2560 tokens. An additional decode probe of up to 8192 tokens runs with
 `--long-ctx` or at `--ctx >= 16384` when it can exceed the long prefix. Probes
 are capped at `ctx_len - decode_steps - 8`. An explicit `--long-ctx` requires
-room for more than 2560 prompt tokens after that reservation.
+room for more than 2560 prompt tokens after that reservation. With two decode
+probes, decode throughput divides total emitted tokens by their combined decode
+time. The extra probe's prefill is outside both throughput timers.
 The six-token prompt targets the eligible GGUF QMV/GEMM boundary. GGUF candidates
 for `t1_gemm_min_m` are `5` and `8`. The non-GGUF candidates are `5`, `8`, `12`,
-and `16`. The GEMM mm64 threshold uses `24`, `32`, `48`, and `64`. For GGUF
+and `16`. Decode-primary profiles try this lever only when effective decode
+`M >= 5`. The search estimates `M` as the native batch size (one on per-slot
+paths) times one plus the configured draft depth capped by the head's maximum.
+The GEMM mm64 threshold uses `24`, `32`, `48`, and `64`. For GGUF
 the fused activation mm64 threshold uses the same candidates. The MoE bucket
 crossover `t1_moe_mm_min_rows` uses `4`, `8`, `16`, and `32` for eligible MoE
 shapes. The flash decode split-K target uses `128`, `256`, and `512`. The SLC
 strip budget stays at zero.
 
 The harness tries eligible KV choices `none` and `tq4`, slots `1`, `2`, and `4`
-within the slot cap, and prefill chunks `64`, `128`, `256`, `512`, `1024`, and
-`2048`. It prefills each slot's own KV cache and uses native batched decode where
+within the slot cap on models with native batched decode, and prefill chunks
+`64`, `128`, `256`, `512`, `1024`, and `2048`. It prefills each slot's own KV
+cache and uses native batched decode where
 available, with per-slot decode on other paths. Gemma 4 with PLE or KV sharing uses
 one slot. The Flash attention candidate requires a compatible architecture and KV
 configuration. TQ4 requires an admitting KV capability and zero active speculative

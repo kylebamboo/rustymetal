@@ -305,3 +305,26 @@ chunk limits can reduce or skip a draft further.
 [RMVF loader and gather](../crates/rustymetal/src/mtp/pruned_head.rs) ·
 [Draft mask and token selection](../crates/rustymetal/src/mtp.rs) ·
 [Batched Qwen4 proposals](../crates/rustymetal/src/qwen4/mtp_batch/propose.rs)
+
+## 5. MTP depth in generate
+
+Qwen4, DeepSeek2, and GLM-5 use the single-request rolling acceptance ladder in
+`generate`. The CLI and threshold-aware generation APIs require
+`--mtp-min-accept` in `[0, 1]`. The default is `0.12`.
+
+- For a nonempty draft with `p` proposals and an accepted prefix of length `a`,
+  the first observation is `a as f32 / p as f32`. Each subsequent verify
+  updates the rolling EMA as `0.10 * observation + 0.90 * previous` in `f32`.
+  Recording a verify resets the undrafted-token count.
+- A zero configured cap returns zero. The first 16 verify steps use the cap.
+  After warmup, a rolling rate below the threshold selects zero depth and
+  probes with one token after 32 undrafted tokens. A NaN rate in the ladder
+  takes the same backoff branch.
+- At or above the threshold, `rate >= 0.45` selects the cap,
+  `rate >= 0.25` selects `min(cap, 2)`, and lower rates select 1.
+  An absent rate selects the cap. The generation loop also applies its
+  architecture's cache and output limits.
+
+[Rolling acceptance policy](../crates/rustymetal/src/mtp/policy.rs) ·
+[Generation dispatch](../crates/rustymetal/src/mtp/generate.rs) ·
+[Qwen4 generation loop](../crates/rustymetal/src/qwen4/mtp.rs)

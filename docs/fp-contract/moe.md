@@ -154,7 +154,8 @@ path.
 4 TGs/CU); `ExecMode::Exact` (`T2`) schedules and `0-ULP` semantics remain unchanged.
 
 - **Approved decode carve-out & schedule selection:** the Fast predicate is
-  `rows >= t1_moe_mm_min_rows && (rows > 48 || rows * 4 >= E)`. The default cutoff of 32
+  `rows >= t1_moe_mm_min_rows && (rows > 48 || rows.saturating_mul(4) >= E)`.
+  A matched tune profile can set the cutoff within `4..=32`. The default cutoff of 32
   keeps small decode and sparse MTP batches (`rows < 32`, including `E * 4 < rows < 32` such
   as `E = 2, rows = 16`, and sparse
   `rows <= 48 && rows * 4 < E`) on direct unbucketed QMV (`t1_moe_gguf_{q40,q4k,qmv}[_act]`) with

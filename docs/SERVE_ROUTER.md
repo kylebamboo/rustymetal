@@ -50,6 +50,9 @@ for each admission attempt, including preloads and on-demand loads. Admission
 reserves for a cached slot increase or unquantized KV where eligible and keeps
 the configured estimate when a cached reduction depends on load-time checks.
 The load uses the same resolved profile. Explicit file settings take precedence.
+A configured external draft inherits the loaded target's attention implementation.
+If the target uses Flash and the draft model or its draft KV
+configuration does not support Flash, the draft uses Exact attention.
 Set per-model `"no_tune_profile": true` to bypass the cache. It defaults to `false`.
 
 ## `--models-config` JSON

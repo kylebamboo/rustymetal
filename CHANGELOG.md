@@ -126,6 +126,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   [Capabilities](docs/developing.md#architecture-capabilities) · [Attention contract](docs/fp-contract/attention.md)
 
 - Fast single-model `serve` applies compatible `serve_knobs` from a matched tune profile after explicit CLI settings. `tune --profile` uses the serving profile names and maps deprecated names to their equivalents. [Serving tuning](docs/SERVE_TUNING.md#tier-t1-tune-profile)
+- `tune` measures serving shapes before kernel thresholds, including native batched
+  decode and eligible inline MTP. It can probe a second, longer context with
+  `--long-ctx` and tune the GGUF MoE bucket crossover. Matching Fast `generate` and
+  `serve` profiles can select compatible attention implementations.
+  [Measurement rules](docs/SERVE_TUNING.md#generating-a-tune-profile)
 - `generate` and `serve` share external-draft option aliases and refuse combining an external draft with positive `--mtp`. GGUF offload commands also accept byte-sized `--mem-budget`, and `daemon` accepts `--parallel` for slots. [CLI reference](docs/CLI_REFERENCE.md)
 - GLM-5 mHC session restore refuses saved MGS bases. Portable WSP export refuses `ProjectColumns` on multistream GLM, including hybrid tags. Gemma 4 PLE and KV-sharing variants refuse activation checkpointing in the traced adapter forward. [WSP](docs/FP_CONTRACT_WSP.md) · [Checkpointing](docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
 - `generate` exits with status `2` for unknown short flags, repeated model flags, or extra positional arguments. Use `--` before a prompt that begins with a dash. [Generate CLI](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
@@ -259,6 +264,15 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - `rustymetal::sha256` is a public module (`Sha256`, `sha256`, `sha256_hex`, `format_hex`, `STREAM_CHUNK_BYTES = 1 MiB`).
 
 ### Fixed
+
+- Qwen4 `generate --mtp` honors `--mtp-min-accept`, with rolling acceptance backoff
+  and periodic one-token probes. [Generate MTP depth contract](docs/FP_CONTRACT_SAMPLING_EXT.md#5-mtp-depth-in-generate)
+- HF-to-GGUF conversion refuses destinations that resolve to the shard index,
+  `tokenizer.model`, or either chat-template sidecar. NemoChonk also guards its
+  discovered shards. [Converter input protection](docs/QUANTIZE_SAFETENSORS.md#shared-converter-shard-selection-and-output)
+- Cacheless Exact residual taps on Llama 4, gpt-oss, Muse-Glimmer, and Gemma 4
+  use the delegate's Exact path even on a Fast model.
+  [Steering contract](docs/FP_CONTRACT_STEER.md)
 
 - PEFT LoRA, DoRA and IA³ loading rejects non-finite weights, including saved modules.
   Mixed-layout MoE IA³ also checks packed weights before per-expert weights replace them.

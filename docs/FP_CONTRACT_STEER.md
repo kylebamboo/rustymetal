@@ -264,12 +264,14 @@ several non-nested hooks, each at its own layer, in slice order. `rustymetal ste
   lists support for taps, LoRA export, and excision. On Llama 4, gpt-oss, Muse-Glimmer, and
   Gemma 4, the cacheless post-block tap `hidden_states_at_exact` — and `pre_mlp_states_at` where
   supported (Llama 4 and Gemma 4; gpt-oss and Muse-Glimmer refuse `pre_mlp_states_at` with
-  `Error::Unsupported`) — force call-local Exact-tier execution (`MatmulImpl::Exact`,
-  `AttnImpl::Exact`, and disabling Fast-only norm, RoPE, attention, and MoE fusions, while existing
-  bit-exact fusions still apply) regardless of `self.exec_mode` or `self.matmul_impl`. Llama 4 with
-  chunked iRoPE still rejects `AttnImpl::Flash`. On Gemma 4, both `hidden_states_at_exact` and
-  `pre_mlp_states_at` select Exact matmuls for PLE and decoder layers and disable Fast-only norm,
-  RoPE, and MoE fusions; `pre_mlp_states_at` captures the dense FFN input
+  `Error::Unsupported`) — select `MatmulImpl::Exact` and each delegate's Exact attention
+  path regardless of `self.exec_mode` or `self.matmul_impl`. gpt-oss uses
+  `Prim::RelSinkAttention` for Exact attention. The override disables Fast-only
+  norm, RoPE, attention, and MoE fusions while allowing bit-exact fusions.
+  Llama 4 validates chunked iRoPE before the layer loop and rejects a model
+  configured with `AttnImpl::Flash` even for these taps. Both Gemma 4 taps select
+  Exact matmuls for PLE and decoder layers and disable Fast-only norm, RoPE, and
+  MoE fusions. `pre_mlp_states_at` captures the dense FFN input
   `h_mlp = layer.post_attn_norm(u)` (stopping before the final captured block's FFN), whereas MoE
   routing reads the post-attention residual `u` (via `LlamaModel::mlp_activations_at` or
   `Gemma4MoeBranch::route_tokens`).
