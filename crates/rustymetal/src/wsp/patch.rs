@@ -198,6 +198,7 @@ pub fn validate_wsp_patch_and_scales(
         return Err(Error::InvalidArgument(WSP_SCALES_REQUIRE_SAFETENSORS_ERR.into()));
     }
     if kind == WspPatchKind::LowRankEditV1 {
+        scales.resolve()?.f32_gains()?;
         if allow_routed_experts {
             return Err(Error::InvalidArgument(WSP_ALLOW_ROUTED_LOWRANK_ERR.into()));
         }
@@ -591,6 +592,11 @@ mod tests {
         assert!(matches!(
             validate_wsp_patch_and_scales(WspPatchKind::LowRankEditV1, &s, false, true),
             Err(Error::InvalidArgument(ref m)) if m == WSP_LOWRANK_LORA_MUTEX_ERR
+        ));
+        let overflow_s = WspScaleArgs { scale: Some(1e40), ..Default::default() };
+        assert!(matches!(
+            validate_wsp_patch_and_scales(WspPatchKind::LowRankEditV1, &overflow_s, false, false),
+            Err(Error::InvalidArgument(ref m)) if m.starts_with("serve: --") && m.contains("must be finite")
         ));
 
         // In-place apply_wsp_patch_file_with_opts refuses wsp-lowrank-edit-v1 with exact pinned string.

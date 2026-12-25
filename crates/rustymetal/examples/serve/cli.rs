@@ -188,10 +188,6 @@ pub fn precheck_wsp_patch_cli(
     let Some(wp) = patch_path else {
         return Ok(None);
     };
-    if rustymetal::encoder::is_encoder_path(model_path) {
-        eprintln!("error: {}", rustymetal::wsp::WSP_PATCH_UNSUPPORTED_MODEL_ERR);
-        std::process::exit(2);
-    }
     match rustymetal::serve::wsp_mount::precheck_serve_wsp_patch(
         model_path,
         Path::new(wp),
@@ -226,6 +222,7 @@ pub fn apply_or_queue_wsp_patch_cli(
     if kind == Some(rustymetal::wsp::WspPatchKind::LowRankEditV1) {
         cfg.wsp_patch = Some(patch_path.into());
         cfg.wsp_scales = scales;
+        cfg.wsp_model_path = Some(model_path.to_path_buf());
         return Ok(());
     }
     let loop_layers = model

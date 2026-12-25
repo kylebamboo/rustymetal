@@ -16,6 +16,8 @@ use super::{LoraAdapter, LoraLayer, Module};
 use crate::nn::LlamaModel;
 use crate::{Array, BinaryOp, Error, Result};
 use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// GLM-5 MTP block linear projections supported by non-mutating low-rank overlays.
@@ -137,9 +139,11 @@ thread_local! {
 }
 
 /// Restores the previous thread-local adapter and MTP overlay overrides on drop (panic-safe).
+/// Thread-bound (`!Send` / `!Sync`) so a guard cannot be dropped on another thread.
 pub struct AdapterOverrideGuard {
     prev: Option<Arc<LoraAdapter>>,
     prev_mtp: Option<Arc<MtpLoraOverlay>>,
+    _not_send: PhantomData<Rc<()>>,
 }
 
 impl Drop for AdapterOverrideGuard {
@@ -158,11 +162,11 @@ pub fn override_adapter(adapter: Option<Arc<LoraAdapter>>) -> AdapterOverrideGua
     let Some(ad) = adapter else {
         let prev = OVERRIDE.with(|o| o.borrow().clone());
         let prev_mtp = OVERRIDE_MTP.with(|o| o.borrow().clone());
-        return AdapterOverrideGuard { prev, prev_mtp };
+        return AdapterOverrideGuard { prev, prev_mtp, _not_send: PhantomData };
     };
     let prev = OVERRIDE.with(|o| o.borrow_mut().replace(ad));
     let prev_mtp = OVERRIDE_MTP.with(|o| o.borrow_mut().take());
-    AdapterOverrideGuard { prev, prev_mtp }
+    AdapterOverrideGuard { prev, prev_mtp, _not_send: PhantomData }
 }
 
 /// Atomically install a paired trunk + optional GLM-5 MTP [`LowRankOverlay`] on this thread until
@@ -171,11 +175,11 @@ pub fn override_lowrank_overlay(overlay: Option<&LowRankOverlay>) -> AdapterOver
     let Some(ov) = overlay else {
         let prev = OVERRIDE.with(|o| o.borrow().clone());
         let prev_mtp = OVERRIDE_MTP.with(|o| o.borrow().clone());
-        return AdapterOverrideGuard { prev, prev_mtp };
+        return AdapterOverrideGuard { prev, prev_mtp, _not_send: PhantomData };
     };
     let prev = OVERRIDE.with(|o| o.borrow_mut().replace(Arc::clone(&ov.adapter)));
     let prev_mtp = OVERRIDE_MTP.with(|o| std::mem::replace(&mut *o.borrow_mut(), ov.mtp.clone()));
-    AdapterOverrideGuard { prev, prev_mtp }
+    AdapterOverrideGuard { prev, prev_mtp, _not_send: PhantomData }
 }
 
 /// Clear this thread's adapter override (and any paired MTP overlay) until the guard drops, so
@@ -185,7 +189,7 @@ pub fn override_lowrank_overlay(overlay: Option<&LowRankOverlay>) -> AdapterOver
 pub fn clear_adapter_override() -> AdapterOverrideGuard {
     let prev = OVERRIDE.with(|o| o.borrow_mut().take());
     let prev_mtp = OVERRIDE_MTP.with(|o| o.borrow_mut().take());
-    AdapterOverrideGuard { prev, prev_mtp }
+    AdapterOverrideGuard { prev, prev_mtp, _not_send: PhantomData }
 }
 
 /// The adapter a forward runs with: the thread's override (plus optional MTP overlay),
@@ -377,5 +381,54 @@ fn combine_layer(contrib: &[(&LoraLayer, f32)]) -> Result<Option<LoraLayer>> {
             crate::eval(&[&a, &b])?;
             Ok(Some(LoraLayer::new(a, b, 1.0)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tls_snapshot() -> (Option<Arc<LoraAdapter>>, Option<Arc<MtpLoraOverlay>>) {
+        (
+            OVERRIDE.with(|o| o.borrow().clone()),
+            OVERRIDE_MTP.with(|o| o.borrow().clone()),
+        )
+    }
+
+    #[test]
+    fn nested_override_guards_restore_trunk_and_mtp_on_unwind() -> Result<()> {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kimi_linear_tiny/model.gguf");
+        let model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu)?.load_model()?;
+        let empty_slots = || (0..model.config.num_layers).map(|_| Default::default()).collect();
+        let a1 = Arc::new(LoraAdapter::from_lowrank_layers(&model, empty_slots()));
+        let a2 = Arc::new(LoraAdapter::from_lowrank_layers(&model, empty_slots()));
+        let m1 = Arc::new(MtpLoraOverlay::new(vec![Default::default()]));
+        let ov1 = LowRankOverlay { adapter: Arc::clone(&a1), mtp: Some(Arc::clone(&m1)) };
+
+        assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
+        {
+            let _g_outer = override_lowrank_overlay(Some(&ov1));
+            let (cur_a, cur_m) = tls_snapshot();
+            assert!(cur_a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a1)));
+            assert!(cur_m.as_ref().is_some_and(|m| Arc::ptr_eq(m, &m1)));
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _g_clear = clear_adapter_override();
+                assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
+                let _g_inner = override_adapter(Some(Arc::clone(&a2)));
+                let (ia, im) = tls_snapshot();
+                assert!(ia.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a2)));
+                assert!(im.is_none(), "override_adapter must clear OVERRIDE_MTP");
+                panic!("simulated forward panic");
+            }));
+            assert!(res.is_err());
+
+            let (restored_a, restored_m) = tls_snapshot();
+            assert!(restored_a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &a1)));
+            assert!(restored_m.as_ref().is_some_and(|m| Arc::ptr_eq(m, &m1)));
+        }
+        assert!(tls_snapshot().0.is_none() && tls_snapshot().1.is_none());
+        Ok(())
     }
 }

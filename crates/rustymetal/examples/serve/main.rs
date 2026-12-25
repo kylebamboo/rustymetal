@@ -518,10 +518,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let t0 = Instant::now();
     if rustymetal::encoder::is_encoder_path(path) {
         rustymetal::reset_active_t1_thresholds();
-        if wsp_patch.is_some() {
-            eprintln!("error: {}", rustymetal::wsp::WSP_PATCH_UNSUPPORTED_MODEL_ERR);
-            std::process::exit(2);
-        }
         return run_encoder_serve(
             path,
             device,

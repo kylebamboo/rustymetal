@@ -15,7 +15,7 @@
 use super::atomic_io::{check_write_destination, write_atomic_file};
 use super::edit_bundle::EditModule;
 use crate::json::{self, Json};
-use crate::safetensors::{encode_raw_safetensors, parse_header_from_file, read_tensor_bytes_unmapped};
+use crate::safetensors::{encode_raw_safetensors, parse_header};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -241,9 +241,35 @@ pub fn save_lowrank_edit_v1_atomic(
     write_atomic_file(out_path, "lowrank-edit", &raw, active_inputs)
 }
 
-/// Zero-`mmap` loader and provenance/shape validator for `wsp-lowrank-edit-v1` bundles.
-pub fn load_lowrank_edit_v1(path: &Path, expected_w0_sha256: Option<&str>) -> Result<LowRankEditV1> {
-    let (data_start, tensors, raw_meta) = parse_header_from_file(path)?;
+/// Open `path` once as a regular file and read all bytes into a single buffer (zero `mmap`,
+/// TOCTOU-free when paired with [`load_lowrank_edit_v1_from_bytes`]).
+pub fn read_lowrank_edit_bytes(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let mut f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
+    let md = f.metadata().map_err(io)?;
+    if !md.is_file() {
+        return Err(Error::InvalidArgument(format!(
+            "wsp lowrank-edit: {} is not a regular file",
+            path.display()
+        )));
+    }
+    let cap = usize::try_from(md.len()).unwrap_or(0);
+    let mut raw = Vec::new();
+    raw.try_reserve(cap)
+        .map_err(|e| Error::Io(format!("{}: cannot allocate {cap} bytes: {e}", path.display())))?;
+    f.read_to_end(&mut raw).map_err(io)?;
+    Ok(raw)
+}
+
+/// Zero-`mmap` loader and provenance/shape validator for a `wsp-lowrank-edit-v1` byte snapshot.
+pub fn load_lowrank_edit_v1_from_bytes(
+    path: &Path,
+    raw: &[u8],
+    expected_w0_sha256: Option<&str>,
+) -> Result<LowRankEditV1> {
+    let (data_start, tensors, raw_meta) =
+        parse_header(raw, raw.len()).map_err(|m| Error::Format(format!("{}: {m}", path.display())))?;
     let meta_map: BTreeMap<&str, &str> =
         raw_meta.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let bad = |key: &str| {
@@ -306,6 +332,18 @@ pub fn load_lowrank_edit_v1(path: &Path, expected_w0_sha256: Option<&str>) -> Re
         )));
     }
 
+    let slice_tensor = |key: &str, info: &crate::safetensors::TensorInfo| -> Result<&[u8]> {
+        let start = data_start.checked_add(info.begin).ok_or_else(|| {
+            Error::Format(format!("{}: offset overflow for {key:?}", path.display()))
+        })?;
+        let end = data_start.checked_add(info.end).ok_or_else(|| {
+            Error::Format(format!("{}: offset overflow for {key:?}", path.display()))
+        })?;
+        raw.get(start..end).ok_or_else(|| {
+            Error::Format(format!("{}: data_offsets out of bounds for {key:?}", path.display()))
+        })
+    };
+
     let mut targets = Vec::with_capacity(region_map.len());
     for (name, &region) in &region_map {
         let (layer, module) = parse_target_prefix(name)?;
@@ -334,8 +372,8 @@ pub fn load_lowrank_edit_v1(path: &Path, expected_w0_sha256: Option<&str>) -> Re
                 pi.shape, qi.shape
             )));
         }
-        let p_f32 = le_bytes_to_f32_vec(&pk, &read_tensor_bytes_unmapped(path, data_start, pi)?)?;
-        let q_f32 = le_bytes_to_f32_vec(&qk, &read_tensor_bytes_unmapped(path, data_start, qi)?)?;
+        let p_f32 = le_bytes_to_f32_vec(&pk, slice_tensor(&pk, pi)?)?;
+        let q_f32 = le_bytes_to_f32_vec(&qk, slice_tensor(&qk, qi)?)?;
         targets.push(LowRankEditTarget {
             name: name.clone(),
             layer,
@@ -363,6 +401,12 @@ pub fn load_lowrank_edit_v1(path: &Path, expected_w0_sha256: Option<&str>) -> Re
         tokenizer_sha256: meta_map.get("tokenizer_sha256").copied().unwrap_or("").to_string(),
     };
     Ok(LowRankEditV1 { meta, targets })
+}
+
+/// Zero-`mmap` single-open loader and provenance/shape validator for `wsp-lowrank-edit-v1` bundles.
+pub fn load_lowrank_edit_v1(path: &Path, expected_w0_sha256: Option<&str>) -> Result<LowRankEditV1> {
+    let raw = read_lowrank_edit_bytes(path)?;
+    load_lowrank_edit_v1_from_bytes(path, &raw, expected_w0_sha256)
 }
 
 #[cfg(test)]

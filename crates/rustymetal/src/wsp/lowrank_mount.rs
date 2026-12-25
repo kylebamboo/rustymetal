@@ -5,7 +5,9 @@
 //! (`A = Q^T [r, in]`, `B = P [out, r]`, `scale = region_gain`, zero `modules_to_save`), leaving
 //! base model weights, `wsp_mutated`, and `wsp_patch_digest` untouched.
 
-use super::discover_format::{DiscoverRegion, LowRankEditV1, load_lowrank_edit_v1};
+use super::discover_format::{
+    DiscoverRegion, LowRankEditV1, load_lowrank_edit_v1_from_bytes, read_lowrank_edit_bytes,
+};
 use super::edit_bundle::EditModule;
 use super::identity::W0Identity;
 use super::patch::WspScaleArgs;
@@ -39,18 +41,19 @@ pub fn format_lowrank_cache_tag(file_sha256: &[u8; 32], scale_bits: [u32; 3]) ->
 
 /// Compute the raw SHA-256 digest of a regular file via bounded streaming reads (zero `mmap`).
 pub fn stream_file_sha256_bytes(path: &Path) -> Result<[u8; 32]> {
-    let md = std::fs::metadata(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let mut f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
+    let md = f.metadata().map_err(io)?;
     if !md.is_file() {
         return Err(Error::InvalidArgument(format!(
             "wsp lowrank-edit: {} is not a regular file",
             path.display()
         )));
     }
-    let mut f = std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = f.read(&mut buf).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        let n = f.read(&mut buf).map_err(io)?;
         if n == 0 {
             break;
         }
@@ -119,6 +122,8 @@ pub fn build_lowrank_overlay_from_edit(
         (0..trunk_n).map(|_| Default::default()).collect();
     let mut mtp_slots: Vec<[Option<LoraLayer>; MtpModule::COUNT]> =
         (0..mtp_n).map(|_| Default::default()).collect();
+    let mut seen_trunk: Vec<[bool; Module::COUNT]> = vec![[false; Module::COUNT]; trunk_n];
+    let mut seen_mtp: Vec<[bool; MtpModule::COUNT]> = vec![[false; MtpModule::COUNT]; mtp_n];
 
     for t in &edit.targets {
         if t.rank == 0 || t.out_features == 0 || t.in_features == 0 {
@@ -165,6 +170,13 @@ pub fn build_lowrank_overlay_from_edit(
                     t.name, t.out_features, t.rank, t.in_features, t.rank, t.rank, t.rank
                 )));
             }
+            if seen_trunk[t.layer][module.index()] {
+                return Err(Error::Format(format!(
+                    "wsp lowrank-edit: duplicate or aliased target {:?} for layer {} {:?}",
+                    t.name, t.layer, module
+                )));
+            }
+            seen_trunk[t.layer][module.index()] = true;
             if gain == 0.0 {
                 continue;
             }
@@ -211,6 +223,13 @@ pub fn build_lowrank_overlay_from_edit(
                     t.name, t.out_features, t.rank, t.in_features, t.rank, t.rank, t.rank
                 )));
             }
+            if seen_mtp[mtp_idx][mtp_mod.index()] {
+                return Err(Error::Format(format!(
+                    "wsp lowrank-edit: duplicate or aliased target {:?} for MTP block {mtp_idx} {:?}",
+                    t.name, mtp_mod
+                )));
+            }
+            seen_mtp[mtp_idx][mtp_mod.index()] = true;
             if gain == 0.0 {
                 continue;
             }
@@ -258,7 +277,10 @@ pub fn load_lowrank_edit_overlay(
         return Err(Error::Unsupported(WSP_LOWRANK_NON_GLM5_ERR.into()));
     }
     let scale_bits = scales.resolve()?.normalized_f32_bits()?;
-    let file_sha256 = stream_file_sha256_bytes(patch_path)?;
+    let raw = read_lowrank_edit_bytes(patch_path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&raw);
+    let file_sha256 = hasher.finalize();
     let model_dir = model
         .source_dir
         .as_deref()
@@ -271,7 +293,7 @@ pub fn load_lowrank_edit_overlay(
         }
         None
     };
-    let edit = load_lowrank_edit_v1(patch_path, expected_w0.as_deref())?;
+    let edit = load_lowrank_edit_v1_from_bytes(patch_path, &raw, expected_w0.as_deref())?;
     let overlay = build_lowrank_overlay_from_edit(model, &edit, scales, allow_missing_mtp)?;
     Ok((overlay, file_sha256, scale_bits))
 }
@@ -355,6 +377,152 @@ mod tests {
             WSP_LOWRANK_GGUF_NOTE,
             "note: wsp lowrank-edit: GGUF checkpoint has no safetensors W0 digest; verified target shapes against loaded model"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_and_aliased_targets_rejected_even_at_zero_scale() -> Result<()> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kimi_linear_tiny/model.gguf");
+        let model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu)?.load_model()?;
+        let (in_f, out_f) = Module::OutProj.dims_for_model(&model, 0);
+
+        let mut region_map = BTreeMap::new();
+        region_map.insert("layer0.self_attn.o_proj".into(), DiscoverRegion::Loop);
+        region_map.insert("layer0.kda_out".into(), DiscoverRegion::Loop);
+        let aliased = LowRankEditV1 {
+            meta: LowRankEditMetadata {
+                format: LOWRANK_EDIT_FORMAT_VERSION.into(),
+                w0_sha256: "a".repeat(64),
+                rank: 2,
+                targets: region_map,
+                model_arch: "glm_loop".into(),
+                exec_mode: "exact".into(),
+                harmful_sha256: "b".repeat(64),
+                benign_sha256: "c".repeat(64),
+                tokenizer_sha256: "d".repeat(64),
+            },
+            targets: vec![
+                LowRankEditTarget {
+                    name: "layer0.self_attn.o_proj".into(),
+                    layer: 0,
+                    module: EditModule::AttnOut,
+                    region: DiscoverRegion::Loop,
+                    out_features: out_f,
+                    in_features: in_f,
+                    rank: 2,
+                    p_f32: vec![0.25; out_f * 2],
+                    q_f32: vec![-0.5; in_f * 2],
+                },
+                LowRankEditTarget {
+                    name: "layer0.kda_out".into(),
+                    layer: 0,
+                    module: EditModule::KdaOut,
+                    region: DiscoverRegion::Loop,
+                    out_features: out_f,
+                    in_features: in_f,
+                    rank: 2,
+                    p_f32: vec![0.75; out_f * 2],
+                    q_f32: vec![0.5; in_f * 2],
+                },
+            ],
+        };
+        for scales in [WspScaleArgs::default(), WspScaleArgs { scale: Some(0.0), ..Default::default() }] {
+            let err = build_lowrank_overlay_from_edit(&model, &aliased, &scales, true)
+                .err()
+                .ok_or_else(|| Error::Internal("expected aliased target refusal".into()))?;
+            assert!(
+                matches!(&err, Error::Format(m) if m.contains("duplicate or aliased target")),
+                "scales={scales:?} got {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_snapshot_digest_matches_factors_across_atomic_replacement() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kimi_linear_tiny/model.gguf");
+        let model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu)?.load_model()?;
+        let (in_f, out_f) = Module::OutProj.dims_for_model(&model, 0);
+        let tmp = TmpPath::dir("lowrank-mount-toctou", "case");
+        let path_a = tmp.join("bundle_a.safetensors");
+        let path_b = tmp.join("bundle_b.safetensors");
+        let live_path = tmp.join("live.safetensors");
+
+        let mut edit_a = sample_single_target_edit(in_f, out_f);
+        edit_a.targets[0].p_f32.fill(0.25);
+        let mut edit_b = sample_single_target_edit(in_f, out_f);
+        edit_b.targets[0].p_f32.fill(0.75);
+        save_lowrank_edit_v1_atomic(&path_a, &edit_a, &[])?;
+        save_lowrank_edit_v1_atomic(&path_b, &edit_b, &[])?;
+        let raw_a = read_lowrank_edit_bytes(&path_a)?;
+        let raw_b = read_lowrank_edit_bytes(&path_b)?;
+        let sha_a = {
+            let mut h = Sha256::new();
+            h.update(&raw_a);
+            h.finalize()
+        };
+        let sha_b = {
+            let mut h = Sha256::new();
+            h.update(&raw_b);
+            h.finalize()
+        };
+        assert_ne!(sha_a, sha_b);
+        std::fs::write(&live_path, &raw_a).map_err(|e| Error::Io(e.to_string()))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let live_w = live_path.clone();
+        let stage_w = tmp.join("stage.safetensors");
+        let writer = std::thread::spawn(move || {
+            let mut toggle = false;
+            while !stop_w.load(Ordering::Relaxed) {
+                let bytes = if toggle { &raw_a } else { &raw_b };
+                if std::fs::write(&stage_w, bytes).is_ok() {
+                    let _ = std::fs::rename(&stage_w, &live_w);
+                }
+                toggle = !toggle;
+            }
+        });
+
+        struct StopAndJoin {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for StopAndJoin {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _guard = StopAndJoin { stop, handle: Some(writer) };
+
+        for _ in 0..40 {
+            let (ov, sha, _bits) =
+                load_lowrank_edit_overlay(&model, None, &live_path, &WspScaleArgs::default(), true)?;
+            let layer = ov
+                .adapter
+                .get(0, Module::OutProj)
+                .ok_or_else(|| Error::Internal("missing OutProj overlay".into()))?;
+            let b_vals = layer.b.to_vec()?;
+            let want = if sha == sha_a {
+                0.25f32
+            } else if sha == sha_b {
+                0.75f32
+            } else {
+                return Err(Error::Internal(format!(
+                    "unexpected sha {}",
+                    crate::sha256::format_hex(&sha)
+                )));
+            };
+            assert!(
+                b_vals.iter().all(|&v| v == want),
+                "TOCTOU mismatch: sha matched {want}, but loaded B[0]={}",
+                b_vals[0]
+            );
+        }
         Ok(())
     }
 }

@@ -579,12 +579,12 @@ fn serve_wsp_lowrank_edit_http_mtp_and_lora_refusals() -> Result<()> {
     }
 
     let srv = std::thread::spawn(move || serve_with_listener(listener, &model, &tok, cfg, Some(tx)));
-    let handle = rx.recv().map_err(|e| Error::Internal(format!("serve ready: {e}")))?;
     let mut srv_guard = JoinOnDrop {
-        handle: Some(handle),
+        handle: None,
         thread: Some(srv),
-        shutdown: |h| h.shutdown(),
+        shutdown: |h: &rustymetal::serve::ShutdownHandle| h.shutdown(),
     };
+    srv_guard.handle = Some(rx.recv().map_err(|e| Error::Internal(format!("serve ready: {e}")))?);
 
     // 1. GET /lora-adapters returns 200 [].
     let get_la = http_req(
