@@ -78,6 +78,15 @@ its scale; the multi-model router sets it the same way per model). Any differenc
 restore (400, naming the differing fields). Files written before the steering digest was added
 no longer match (cache misses).
 
+Version 1 files use KV plane tag `2` for populated model-defined SWA slots. The tag is
+followed by the ring capacity `R`, the highest possible written endpoint `ring_end`, and
+K/V arrays with `min(len, R)` rows in physical order. Hydration checks that the capacity
+matches the current slot, `ring_end >= len`, and
+`ring_end.saturating_sub(R) <= (len + 1).saturating_sub(W)`. It also refuses missing planes
+and arrays with too few or too many physical rows. Legacy tag `1` stores flat token-order
+K/V rows. On a ring slot, the reader places the retained suffix in modulo-row order.
+[Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings)
+
 For protected TQ4 v2 files, restore can recognise older boundary layouts for looped
 Nanbeige, Nemotron-H, and LFM2 when the old and current protected slot pairs differ.
 A populated cache must contain both K and V at each required attention slot. When

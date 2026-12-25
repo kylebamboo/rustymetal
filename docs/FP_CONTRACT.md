@@ -76,9 +76,11 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   paths read the logits of the pass that produced the token. `RUSTYMETAL_MLA_SCALAR=1` forces split-K for Fast MLA decode.
   `RUSTYMETAL_MLA_MM_MIN_KEYS` overrides the 4096-key floor with a minimum of 1. Both knobs are read once per process.
   For symmetric Fast flash with supported head dims, T1 split-K decode is eligible from
-  the first key for up to four query rows. Dense ungated calls with `2 <= tq <= 4`
+  the first key through 15 query rows. Dense ungated calls with `2 <= tq <= 15`
   can use [multi-query flash decode](fp-contract/attention.md#fast-multi-query-flash-decode).
-  Single-query, Q8 and gated decode use their existing single-query-per-group schedule.
+  At 16 rows the symmetric encoder can still use single-query-per-group decode when prefill
+  would launch fewer than 64 threadgroups. Q8's packed entry point caps calls at 15 rows.
+  [T1 causal bounds](FP_CONTRACT_FLASH_KV.md#fast-split-k-flashdecoding-bounds)
 - **Fast dispatch thresholds:** `T1Thresholds` is a validated tuple. A thread-local `T1ThresholdsGuard`
   takes precedence over the atomic process default and restores the prior scope on drop.
   `ExecMode::Exact` uses fixed schedules. Fast decoder serving binds per-model
@@ -374,6 +376,8 @@ and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` ab
 
 Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), atomic chunked prefill, turn-boundary rewind matching, bit-preserving `KvCache::shrink_to_fit` / `shrink_to`, and speculative state capture with last-row logit selection: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
+[Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings) cover bounded KV storage,
+logical key order, and rewind for Gemma 4, Muse Glimmer, and Inkling 2.
 [Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk) covers the native-F16 shared prefix and slot-private tails.
 [TQ4 legacy v2 boundary layouts](FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts)
 covers plane validation and bounded token replay after a protected attention boundary changes.
@@ -405,8 +409,9 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
 T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, and zero-KV readout: [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, pre-decode context admission, and modality-specific handles in the shared projector cache. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
-[FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) covers MoE placement and WSP offload guards (§6) and
-lookahead eligibility and scoring (§7).
+[FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) covers MoE placement,
+[expert slot ownership during prefill seeding and decode](FP_CONTRACT_SSD_OFFLOAD.md#62-moeslotdirectory-determinism--two-phase-atomic-rollback),
+WSP offload guards (§6), and lookahead eligibility and scoring (§7).
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
 

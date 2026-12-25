@@ -82,9 +82,15 @@ otherwise `k_start = 0`. Unmasked rows use `[0, Tk)`. A window past the end of t
 visible keys and produces a NaN row.
 
 `Array::try_fast_flash_attention_q8` requires a floating-point GPU query and packed `U32` GPU K/V.
-After shape and packed-row checks it refuses `Tq > 4`, bidirectional windows, and causal masks with
-`offset + Tq > 2^32 - 1`. A non-floating query gives `Error::Unsupported`. The causal overflow
-check gives `Error::InvalidArgument` before kernel dispatch.
+After shape and packed-row checks it refuses `Tq > 15` and bidirectional windows.
+A non-floating query gives `Error::Unsupported`. The dense and packed Q8 constructors check the
+causal endpoint before the T1 counter limit. `offset + Tq > 2^32 - 1` gives `Error::InvalidArgument`.
+Then `max(Tk, offset + Tq) > 2^32 - 1 - 1024` gives `Error::Unsupported`. For unmasked calls the
+T1 limit uses only `Tk`. This leaves room for rounded-up tile and split increments in T1 counters.
+
+For wrapped dense SWA, the decode encoder uses `Tk = offset + Tq` for logical bounds. The kernel
+maps retained logical key and value positions `j` to physical rows `j % ring`.
+[Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings)
 
 ## Flash + window (and sinks)
 

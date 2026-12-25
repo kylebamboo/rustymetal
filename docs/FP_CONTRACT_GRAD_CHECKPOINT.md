@@ -450,7 +450,10 @@ inside `grad::rule()`) and gated on `active` (`inputs[0..4]`: inactive inputs re
   scratch is live at a time, plus `O(b * hkv * cap * d)` `dK`/`dV` accumulators and the final outputs.
 - **Fail-closed guards (`Result::Err`, zero fallback):**
   - 16-bit KV store (`inputs[1].dtype() != inputs[0].dtype()`): unchanged `Error::Unsupported`.
-  - Shape/dtype/device/`cap < tk`/`extent == 0` mismatch: `Error::InvalidArgument`.
+  - Shape, dtype, device, or `extent == 0` mismatch gives `Error::InvalidArgument`. The public
+    flat-store `rel_sink_attention_vjp` also rejects `cap < tk` before checking active inputs or
+    empty queries and batches. Autodiff for a validated ring primitive can linearize wrapped K/V
+    when the ring retains the entire visible window.
   - Chunk shape `b * h * sq * (ext + 1)` or `b * h * sq * (sub_tk + 1) > 2^32 - 1` (or `kernels::row_len(sub_tk + 1)`): `Error::Unsupported`.
   - Lazy-mask chunk-local position/window/extent range `>= 2^24`: `Error::Unsupported`.
   - `Prim::GatherLast` VJP (other callers, `grad.rs`): `active`-gated on `inputs[0]`, empty-safe, and

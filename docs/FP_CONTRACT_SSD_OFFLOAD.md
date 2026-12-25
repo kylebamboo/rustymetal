@@ -164,8 +164,10 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
 - `step_id` starts at `1`, advances monotonically, and skips `0` on `u64::MAX` wrap.
 - `tick` is strictly monotone; on `u64::MAX` wrap, all occupied slots are renumbered `1..=k` preserving
   `(tier_rank, last_touch_tick, slot_id)` order before incrementing.
-- `reserve_layer_batch` sorts and deduplicates `active_experts`; if `unique > capacity` it returns
-  `PoolExhaustedByActiveStep { requested_unique, capacity }` before any mutation.
+- `reserve_layer_batch` sorts and deduplicates a copy of `active_experts` for its capacity check.
+  If `unique > capacity` it returns `PoolExhaustedByActiveStep { requested_unique, capacity }`
+  before any mutation. Both resolution passes use the original request order. Repeated misses
+  reuse the first reserved slot for that key in the batch.
 - **Two-pass resolution:** Pass 1 pins and promotes all warm hits (`pinned_step = cur_step`, tick
   bump, `Probation -> Protected` only if `pinned_step != cur_step` with `protected_cap = 3 * n / 4`
   and over-cap demotion preferring unpinned oldest `Protected` while keeping `pinned_step`) BEFORE
@@ -175,6 +177,16 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
   `pread` + repack and safe `Arc::get_mut` + `Storage::write` succeed; `commit_loaded_slots` inserts
   them in `Probation`, while any `IoFailure` / `RepackFailure` / `ArenaInUse` calls `rollback_misses`,
   reverting victim slots to `Free` and removing them from `index` (zero stale/half-written hits).
+- **Slot ownership.** Seeding and commit install one `Probation` slot per `(layer, expert)` key.
+  Installing a key clears any occupant of the destination slot. If that key was indexed at a
+  different slot, the new slot takes ownership and the old slot becomes `Free`. Eviction and
+  rollback remove a lookup only if the cleared slot still owns it. Clearing a `Protected` slot
+  decrements `protected_count`.
+- **Prefill seeding order.** `seed_prefill_banks` clears the directory, then seeds Bank 0 followed
+  by Bank 1, each in ascending expert order. It skips a bank if `num_experts > u16::MAX` or the
+  half-open slot range `[base, base + num_experts)` overflows or exceeds capacity. Seeded slots
+  use `pinned_step = 0`. When both banks reach the directory with the same key or slot, the later
+  placement takes ownership.
 
 ### 6.3 Operation Order, Side-Tensor `orig_idx`, Chunking & Prefill Double-Buffering
 - **Slot remap & OOR guard:** `slot_id` remapping touches ONLY the gathered base-weight index. Routing,
