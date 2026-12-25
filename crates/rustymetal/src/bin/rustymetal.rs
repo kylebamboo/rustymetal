@@ -19,6 +19,8 @@ mod bench_long;
 mod bench_prefill;
 #[path = "../../examples/device_info.rs"]
 mod device_info;
+#[path = "../../examples/draft_train.rs"]
+mod draft_train;
 #[path = "../../examples/dpo_train.rs"]
 mod dpo_train;
 #[path = "../../examples/embed.rs"]
@@ -78,6 +80,7 @@ Fine-Tune & Steering:
   lora-train    (lora_train)     Train a LoRA, QLoRA, DoRA, QDoRA, LoRA+, or IA3 adapter
   dpo-train     (dpo_train, dpo) Preference optimization (DPO, SimPO, ORPO) over LoRA / QLoRA / DoRA
   lora-merge    (lora_merge)     Merge a LoRA / DoRA / IA3 adapter into a dense safetensors checkpoint
+  draft-train                   Distill a speculative sidecar from a frozen target
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
   abliterate                     Contrastive refusal-direction probing & directional residual steering
@@ -110,6 +113,7 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "lora-train" | "lora_train" | "lora" => lora_train::run_cli(rest),
         "dpo-train" | "dpo_train" | "dpo" => dpo_train::run_cli(rest),
         "lora-merge" | "lora_merge" | "merge" => lora_merge::run_cli(rest),
+        "draft-train" => draft_train::run_cli(rest),
         "full-train" | "full_train" | "finetune" => full_train::run_cli(rest),
         "imatrix" => imatrix::run_cli(rest),
         "hf-to-gguf" | "hf_to_gguf" => {

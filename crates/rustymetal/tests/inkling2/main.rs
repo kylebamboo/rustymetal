@@ -312,3 +312,46 @@ mod loop_and_refusals;
 mod primitives;
 
 mod hf_mixed;
+
+#[path = "../support/sidecar.rs"]
+mod sidecar;
+
+#[test]
+fn sidecar_inkling2_padded_vocab_greedy_and_virtual_conv_rollback_parity() -> rustymetal::Result<()> {
+    let tmp = TmpPath::dir("rustymetal_inkling2", "sidecar");
+    let path = tmp.join("inkling.gguf");
+    write_synth_inkling_gguf(&path, &SynthInklingOpts { quant_q8: false, ..Default::default() });
+    let prompt = &[1, 2, 3, 4, 5, 6];
+    sidecar::train_and_verify(
+        &path, &tmp.join("draft"), rustymetal::hf_to_gguf::OutputQuant::Q4K, prompt,
+    )?;
+    let model = Gguf::open(path, Device::Cpu)?.load_model()?;
+    let mut cache = model.new_cache();
+    let eval = |cache: &rustymetal::nn::KvCache, logits: &Array| -> rustymetal::Result<()> {
+        let mut roots = cache.arrays();
+        roots.push(logits);
+        rustymetal::eval(&roots)
+    };
+    let pre = model.forward(prompt, &mut cache, true)?;
+    eval(&cache, &pre)?;
+    let verified = cache.forward_speculative(&model, &[7, 8, 9, 10])?;
+    eval(&cache, &verified)?;
+    cache.truncate_speculative(prompt.len() + 2)?;
+    let next = model.forward(&[11], &mut cache, true)?;
+    eval(&cache, &next)?;
+    let mut baseline = model.new_cache();
+    for tokens in [prompt.as_slice(), &[7, 8], &[11]] {
+        let logits = model.forward(tokens, &mut baseline, true)?;
+        eval(&baseline, &logits)?;
+        if tokens == [11] {
+            assert_eq!(logits.to_bits()?, next.to_bits()?);
+        }
+    }
+    let tokens: Vec<u32> = prompt.iter().copied().chain([7, 8, 11]).collect();
+    let conv = |ca: &rustymetal::nn::KvCache| {
+        use rustymetal::kvcache::rewind::{capture_turn_checkpoint, kv_quant_tag};
+        capture_turn_checkpoint(ca, &tokens, None, 0, kv_quant_tag(ca.config())).map(|ck| ck.inkling2_conv)
+    };
+    assert_eq!(conv(&cache)?, conv(&baseline)?);
+    Ok(())
+}

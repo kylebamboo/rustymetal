@@ -2,8 +2,8 @@
 //! per-depth acceptance EWMA (`depth_accept_ema`), and adaptive draft depth with hysteresis,
 //! dwell, and periodic re-probing.
 
-/// Maximum draft depth tracked by the per-depth EWMA controller (`k <= 4`).
-pub const MTP_MAX_EWMA_DEPTH: usize = 4;
+/// Maximum draft depth tracked by the shared per-depth EWMA controller.
+pub const MTP_MAX_EWMA_DEPTH: usize = 8;
 
 /// Exact `f32` power-of-two smoothing factor (`1 / 8`) for [`MtpRequestStats::depth_accept_ema`].
 pub const DEPTH_EMA_ALPHA: f32 = 0.125;
@@ -81,6 +81,16 @@ impl DraftPolicy {
 /// to bound MoE expert union fan-out.
 #[inline]
 pub const fn ewma_depth_cap(configured_k: usize, ctx_len: usize, active_slots: usize) -> usize {
+    bounded_depth_cap(configured_k, ctx_len, active_slots, usize::MAX, 8)
+}
+
+/// Speculative depth under a resolved live-slot and per-slot context budget.
+pub const fn bounded_depth_cap(
+    configured_k: usize, ctx_len: usize, active_slots: usize, max_ctx: usize, max_slots: usize,
+) -> usize {
+    if ctx_len > max_ctx || active_slots > max_slots || max_ctx == 0 {
+        return 0;
+    }
     let k_cap = if configured_k < MTP_MAX_EWMA_DEPTH {
         configured_k
     } else {
@@ -101,10 +111,8 @@ pub const fn ewma_depth_cap(configured_k: usize, ctx_len: usize, active_slots: u
         3
     } else if active_slots <= 4 {
         2
-    } else if active_slots <= 8 {
-        1
     } else {
-        0
+        1
     };
     let a = if k_cap < ctx_cap { k_cap } else { ctx_cap };
     if a < conc_cap { a } else { conc_cap }
@@ -121,11 +129,11 @@ pub struct MtpRequestStats {
     /// Tokens decoded without an MTP draft since the last verify step (drives the re-probe).
     pub undrafted_tokens: usize,
     /// Right-censored per-depth conditional acceptance EWMA (`alpha = 0.125`, exact `f32`
-    /// power-of-two) for draft depths `1..=4` (indexed `0..4`).
+    /// power-of-two) indexed from zero.
     pub depth_accept_ema: [Option<f32>; MTP_MAX_EWMA_DEPTH],
-    /// Count of reached (non-censored) observations at each depth `1..=4`.
+    /// Count of reached (non-censored) observations at each tracked depth.
     pub depth_observations: [u64; MTP_MAX_EWMA_DEPTH],
-    /// Count of accepted (`1.0`) observations at each depth `1..=4`.
+    /// Count of accepted (`1.0`) observations at each tracked depth.
     pub depth_accepted: [u64; MTP_MAX_EWMA_DEPTH],
     // Hysteresis, dwell, and periodic reprobe state for `effective_depth_ewma`.
     ewma_cur_depth: Option<usize>,
@@ -166,8 +174,8 @@ impl MtpRequestStats {
                 None => step_rate,
             });
             // Right-censored per-depth conditional updates (`alpha = 0.125`):
-            // - `0..accepted.min(4)` observe `1.0`
-            // - `accepted` (if `< proposed && < 4`) observes `0.0`
+            // - `0..accepted.min(MTP_MAX_EWMA_DEPTH)` observe `1.0`
+            // - `accepted` (if `< proposed && < MTP_MAX_EWMA_DEPTH`) observes `0.0`
             // - `> accepted` are right-censored (untouched)
             let acc = accepted.min(proposed);
             for d in 0..acc.min(MTP_MAX_EWMA_DEPTH) {
@@ -186,7 +194,7 @@ impl MtpRequestStats {
         self.ewma_reprobe_step = None;
     }
 
-    /// Per-depth EWMA adaptive draft depth (`k <= 4`) with:
+    /// Per-depth EWMA adaptive draft depth with:
     /// - `16`-step warmup at `cap`,
     /// - right-censored per-depth EWMA (`alpha = 0.125`),
     /// - `8`-update hysteresis below `depth_floor` / above `depth_floor * 1.15`,
@@ -201,7 +209,10 @@ impl MtpRequestStats {
         ctx_len: usize,
         active_slots: usize,
     ) -> usize {
-        let cap = ewma_depth_cap(configured_k, ctx_len, active_slots);
+        self.effective_depth_with_cap(ewma_depth_cap(configured_k, ctx_len, active_slots), min_accept, depth_floor)
+    }
+
+    pub(crate) fn effective_depth_with_cap(&mut self, cap: usize, min_accept: f32, depth_floor: f32) -> usize {
         if cap == 0 {
             return 0;
         }

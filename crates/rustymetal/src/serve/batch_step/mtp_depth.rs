@@ -2,6 +2,7 @@
 //! per-depth EWMA controller (`MtpRequestStats::effective_depth_ewma`) with live concurrency and
 //! context-length caps.
 
+#[cfg(test)]
 use crate::mtp::{DEFAULT_MTP_DEPTH_FLOOR, MtpRequestStats};
 use crate::serve::radix::EngineSlot;
 
@@ -58,6 +59,7 @@ pub(in crate::serve) fn live_active_slots(slots: &[EngineSlot]) -> usize {
 /// Per-slot EWMA draft depth for batched decode: honors the `16`-verify warmup, `8`-update
 /// hysteresis, `32`-step dwell and `K + 1` / `0 -> 1` reprobes, NaN backoff, and ctx/concurrency
 /// caps directly without legacy rolling-rate clamping.
+#[cfg(test)]
 pub(crate) fn slot_batch_mtp_k_ewma(
     stats: &mut MtpRequestStats,
     configured_k: usize,

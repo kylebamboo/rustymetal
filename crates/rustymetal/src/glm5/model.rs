@@ -675,6 +675,7 @@ fn forward_hidden_until(
                 lazy_keep: Vec::new(),
                 qwen4_ple_conv: Vec::new(),
                 qwen4_prev_tokens: Vec::new(),
+                inkling2_conv: Vec::new(),
             });
         }
         if ca.mtp_capture_enabled() {

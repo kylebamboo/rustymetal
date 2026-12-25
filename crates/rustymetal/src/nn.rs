@@ -11,6 +11,7 @@ pub(crate) mod adapt;
 pub mod arch;
 mod arch_dispatch;
 mod batch_decode;
+pub mod draft_checkpoint;
 pub(crate) mod encoder_wsp;
 mod generate;
 mod layers;

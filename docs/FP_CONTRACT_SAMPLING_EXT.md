@@ -328,3 +328,31 @@ Qwen4, DeepSeek2, and GLM-5 use the single-request rolling acceptance ladder in
 [Rolling acceptance policy](../crates/rustymetal/src/mtp/policy.rs) ·
 [Generation dispatch](../crates/rustymetal/src/mtp/generate.rs) ·
 [Qwen4 generation loop](../crates/rustymetal/src/qwen4/mtp.rs)
+
+## Sidecar draft heads
+
+Each draft transition normalizes the target's final hidden row and the current
+token embedding independently, concatenates them in that order, and projects
+them through a bias-free fusion. The Gemma 4 embedding scale precedes fusion
+normalization. The draft decoder uses causal grouped-query attention over its
+latest 1,024 positions, a gated feed-forward block and final RMS normalization.
+Draft logits use the target vocabulary projection and its logit postprocessing.
+When selecting from an RMVF shortlist, the vocabulary slice is applied to the
+token IDs at load time and omitted from logit postprocessing.
+
+Target verification uses the same adapter, patched weights, sampler and
+grammar as ordinary decoding. Draft proposals cannot commit target state.
+Verified greedy token IDs and rejected-tail Inkling 2 shortconv windows must
+match ordinary decoding exactly (0 ULP). Restoring a shortconv boundary copies
+the window immediately after the last committed token for each virtual slot.
+
+Speculation steps aside above the resolved context or live-slot limit. Within
+the limits the context caps are 4, 3, 2 and 1 at the 32K, 64K and 128K boundaries.
+The per-depth acceptance controller can reduce the proposed depth further.
+
+For distillation, normalized teacher top-K probabilities supervise the full
+student softmax. The logit cotangent subtracts the sparse teacher distribution
+from the full student probabilities in F32. At most 128 rows are materialized
+per loss tile and the dense scatter plane is bounded by 128 MiB. The trainer
+adds mean Smooth-L1 feature loss and checks finite loss and gradient norm
+before advancing AdamW.

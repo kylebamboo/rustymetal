@@ -536,6 +536,7 @@ pub(crate) fn forward_batch_tokens_selected(
                 lazy_keep: Vec::new(),
                 qwen4_ple_conv: Vec::new(),
                 qwen4_prev_tokens: Vec::new(),
+                inkling2_conv: Vec::new(),
             });
         }
         if let Some(h) = hidden[s].take() {

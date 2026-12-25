@@ -123,13 +123,13 @@ fn adaptive_single_mtp_k_with_min_accept_thresholds_and_reprobe() {
 fn depth_accept_ema_right_censored_updates() {
     assert_eq!(DEPTH_EMA_ALPHA, 0.125);
     let mut st = MtpRequestStats::default();
-    assert_eq!(st.depth_accept_ema, [None; 4]);
+    assert_eq!(st.depth_accept_ema, [None; 8]);
 
     // Step 1: proposed=4, accepted=1 -> d=0 observes 1.0, d=1 observes 0.0, d=2..4 censored.
     st.record_step(4, 1);
-    assert_eq!(st.depth_accept_ema, [Some(1.0), Some(0.0), None, None]);
-    assert_eq!(st.depth_observations, [1, 1, 0, 0]);
-    assert_eq!(st.depth_accepted, [1, 0, 0, 0]);
+    assert_eq!(st.depth_accept_ema, [Some(1.0), Some(0.0), None, None, None, None, None, None]);
+    assert_eq!(st.depth_observations, [1, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(st.depth_accepted, [1, 0, 0, 0, 0, 0, 0, 0]);
 
     // Step 2: proposed=4, accepted=0 -> d=0 observes 0.0 (0.875 * 1.0 = 0.875 exact), d=1..4 censored!
     st.record_step(4, 0);
@@ -137,7 +137,7 @@ fn depth_accept_ema_right_censored_updates() {
     assert_eq!(st.depth_accept_ema[1], Some(0.0), "d=1 must stay censored when accepted=0");
     assert_eq!(st.depth_accept_ema[2], None);
     assert_eq!(st.depth_accept_ema[3], None);
-    assert_eq!(st.depth_observations, [2, 1, 0, 0]);
+    assert_eq!(st.depth_observations, [2, 1, 0, 0, 0, 0, 0, 0]);
 
     // Step 3: proposed=4, accepted=4 -> d=0..4 all observe 1.0.
     st.record_step(4, 4);
@@ -145,11 +145,11 @@ fn depth_accept_ema_right_censored_updates() {
     assert_eq!(st.depth_accept_ema[1], Some(0.125));
     assert_eq!(st.depth_accept_ema[2], Some(1.0));
     assert_eq!(st.depth_accept_ema[3], Some(1.0));
-    assert_eq!(st.depth_observations, [3, 2, 1, 1]);
+    assert_eq!(st.depth_observations, [3, 2, 1, 1, 0, 0, 0, 0]);
 
-    // Step 4: proposed=6, accepted=5 (clamped safely to 4 depths without panic).
+    // Step 4: proposed=6, accepted=5 (depths 5 and 6 are reached).
     st.record_step(6, 5);
-    assert_eq!(st.depth_observations, [4, 3, 2, 2]);
+    assert_eq!(st.depth_observations, [4, 3, 2, 2, 1, 1, 0, 0]);
 }
 
 #[test]
@@ -369,4 +369,15 @@ fn effective_depth_ewma_ctx_and_concurrency_caps() {
     assert_eq!(st.effective_depth_ewma(4, 0.12, 0.25, 65_536, 1), 2);
     assert_eq!(st.effective_depth_ewma(4, 0.12, 0.25, 1024, 4), 2);
     assert_eq!(st.effective_depth_ewma(4, 0.12, 0.25, 1024, 10), 0);
+}
+
+#[test]
+fn speculative_depth_tapers_at_context_boundaries_and_recovers_after_step_aside() {
+    for (ctx, k) in [(32767, 4), (32768, 3), (65535, 3), (65536, 2), (131071, 2), (131072, 1)] {
+        assert_eq!(bounded_depth_cap(8, ctx, 1, 131072, 2), k);
+    }
+    assert_eq!(bounded_depth_cap(8, 131073, 1, 131072, 2), 0);
+    assert_eq!(bounded_depth_cap(8, 65536, 3, 131072, 2), 0);
+    assert_eq!(bounded_depth_cap(8, 65536, 2, 131072, 2), 2);
+    assert_eq!(bounded_depth_cap(8, 0, 1, 0, 2), 0);
 }

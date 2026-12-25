@@ -50,6 +50,8 @@ mod gguf;
 mod ia3;
 mod io;
 mod merge;
+mod draft_train;
+pub use draft_train::train_draft_head;
 mod saved;
 mod train;
 pub use active::{

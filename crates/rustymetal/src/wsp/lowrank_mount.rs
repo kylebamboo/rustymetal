@@ -304,6 +304,39 @@ pub fn load_lowrank_edit_overlay(
     Ok((overlay, file_sha256, scale_bits))
 }
 
+/// Install a WSP patch on a single draft target or frozen teacher, followed by an
+/// optional adapter. Low-rank patches on compatible models compose additively.
+pub fn apply_draft_target_patch(
+    model: &mut LlamaModel, model_path: &Path, patch: &Path, adapter: Option<&Path>, allow_routed_experts: bool,
+) -> Result<()> {
+    use super::patch::{WspPatchKind, apply_wsp_patch_file_with_routed_experts, validate_wsp_patch_and_scales};
+
+    let kind = WspPatchKind::detect(patch)?;
+    let scales = WspScaleArgs::default();
+    validate_wsp_patch_and_scales(kind, &scales, allow_routed_experts, false)?;
+    if kind != WspPatchKind::LowRankEditV1 {
+        apply_wsp_patch_file_with_routed_experts(model, model_path, patch, allow_routed_experts)?;
+        if let Some(adapter) = adapter {
+            LoraAdapter::load_into(adapter, model)?;
+        }
+        return Ok(());
+    }
+
+    let (overlay, digest, _) = load_lowrank_edit_overlay(model, Some(model_path), patch, &scales, true)?;
+    let combined = if let Some(adapter) = adapter {
+        let adapter = LoraAdapter::load(adapter, model)?;
+        if !adapter.is_additive() {
+            return Err(Error::InvalidArgument("draft head: a WSP lowrank patch requires additive adapters".into()));
+        }
+        LoraAdapter::scaled_sum(&[(&adapter, 1.0), (&overlay.adapter, 1.0)])?
+    } else {
+        (*overlay.adapter).clone()
+    };
+    combined.install_into(model)?;
+    model.wsp_patch_digest = Some(digest);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

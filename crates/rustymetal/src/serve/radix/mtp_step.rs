@@ -32,6 +32,7 @@ pub(in crate::serve) fn mtp_verify_step(
     mtp_draft_p_min: f32,
     mtp_min_accept: f32,
     active_slots: usize,
+    spec: &crate::serve::spec::SpecCtx<'_>,
     pruned_draft_head: Option<&PrunedDraftHead>,
     mtp_head: Option<MtpHeadRef<'_>>,
     rem_budget: usize,
@@ -53,12 +54,10 @@ pub(in crate::serve) fn mtp_verify_step(
     }
     let kd = act
         .mtp_stats
-        .effective_depth_ewma(
-            mtp_draft_k.min(mtp.max_k()),
+        .effective_depth_with_cap(
+            spec.depth_cap(mtp_draft_k.min(mtp.max_k()).min(spec.cfg.draft_max), slot.cached_tokens.len(), active_slots),
             mtp_min_accept,
             DEFAULT_MTP_DEPTH_FLOOR,
-            slot.cached_tokens.len(),
-            active_slots.max(1),
         )
         .min(rem_budget);
     if kd == 0 {
@@ -309,4 +308,26 @@ mod tests {
         assert_eq!(st.effective_depth_ewma(3, 0.12, DEFAULT_MTP_DEPTH_FLOOR, 512, 4), 2);
         assert_eq!(st.effective_depth_ewma(3, 0.12, DEFAULT_MTP_DEPTH_FLOOR, 512, 9), 0);
     }
+    #[test]
+    fn spec_ctx_k_max_tapers_and_reenables_after_a_live_slot_leaves() {
+        use crate::serve::spec::{SpecConfig, SpecCounters, SpecCtx, SpecSource};
+        let mut slot = make_slot(0, None);
+        let mut act = make_active_job(0);
+        let counters = SpecCounters::default();
+        let ctx = SpecCtx {
+            cfg: SpecConfig { max_ctx: 131_072, max_slots: 2, ngram_draft_max: 4, ..Default::default() },
+            counters: &counters, draft: None, sidecar: None, target_vocab: 16, media_placeholder: None,
+            min_accept: 0.12,
+        };
+        for source in [SpecSource::Sidecar, SpecSource::DraftModel, SpecSource::Ngram] {
+            for (len, expected) in [(32_767, 4), (32_768, 3), (65_536, 2), (131_072, 1), (131_073, 0)] {
+                slot.cache.len = len;
+                assert_eq!(ctx.k_max(&slot, &mut act, source, 1), expected);
+            }
+            slot.cache.len = 65_536;
+            assert_eq!(ctx.k_max(&slot, &mut act, source, 3), 0);
+            assert_eq!(ctx.k_max(&slot, &mut act, source, 2), 2);
+        }
+    }
+
 }

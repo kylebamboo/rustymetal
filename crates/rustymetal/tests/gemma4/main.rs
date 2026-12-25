@@ -791,3 +791,5 @@ fn grad_checkpoint_shared_adapter_untraced_and_tapped_fall_back() {
     assert!(tg1.iter().any(|g| g.iter().any(|&b| f32::from_bits(b) != 0.0)), "tapped forward: no gradient flowed");
     m.checkpoint_every = 0;
 }
+
+mod sidecar_test;

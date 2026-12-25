@@ -433,30 +433,6 @@ fn shortconv_capture(
     }
 }
 
-type KvPairs = Vec<Option<(Array, Array)>>;
-
-fn commit_speculative(
-    ca: &mut crate::kvcache::KvCache, kv: KvPairs, conv: Vec<Option<Array>>, t: usize, history: usize,
-) -> Result<()> {
-    let base_len = ca.len();
-    let live = conv.iter().map(|slot| {
-        slot.as_ref().map(|a| a.try_slice(1, t, t + history)?.try_copy()).transpose()
-    }).collect::<Result<_>>()?;
-    let mut lazy_keep = Vec::with_capacity(conv.len());
-    for slot in conv {
-        lazy_keep.push(slot.ok_or_else(|| Error::Internal("missing Inkling 2 speculative shortconv history".into()))?);
-    }
-    ca.commit_inkling2(kv, live, t);
-    ca.spec_steps = Some(crate::kvcache::KvSpecSteps {
-        base_len,
-        linear: Vec::new(),
-        lazy_keep,
-        qwen4_ple_conv: Vec::new(),
-        qwen4_prev_tokens: Vec::new(),
-    });
-    Ok(())
-}
-
 /// As [`shortconv`], optionally using the fused Tier T1 Metal kernel (`fast = true` on GPU).
 pub(crate) fn shortconv_mode(
     past: &Array,

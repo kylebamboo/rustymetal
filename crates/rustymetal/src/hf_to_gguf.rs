@@ -41,6 +41,8 @@ use crate::json::{self, Json};
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 
+mod draft_head;
+pub use draft_head::{OutputQuant, save_draft_head};
 mod encoder;
 mod encoder_st;
 mod encoder_tensors;

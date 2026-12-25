@@ -144,6 +144,18 @@ impl LoraBank {
             .map_err(|_| Error::Internal("lowrank-edit overlay installed twice".into()))
     }
 
+    /// A sidecar may coexist with both a read-only patch and additive request adapters.
+    pub(crate) fn install_sidecar_lowrank(
+        &self, key: AdapterSetKey, overlay: LowRankOverlay, entries: Vec<LoadedLora>, scales: Vec<f32>,
+    ) -> Result<()> {
+        if entries.iter().any(|entry| !entry.adapter.is_additive()) {
+            return Err(Error::InvalidArgument("draft head: a WSP lowrank patch requires additive adapters".into()));
+        }
+        self.install(entries, scales)?;
+        self.lowrank_overlay.set((key, overlay))
+            .map_err(|_| Error::Internal("lowrank-edit overlay installed twice".into()))
+    }
+
     /// The static [`SlotLora`] for restored / disk-promoted slots on this server (empty for base
     /// servers; the mounted `wsp-lowrank-edit-v1` overlay when active).
     pub(crate) fn static_slot_lora(&self) -> SlotLora {
@@ -195,19 +207,19 @@ impl LoraBank {
     /// The adapter set of a request body: its `lora` field, else the global scales (or the
     /// server-wide `wsp-lowrank-edit-v1` key).
     pub(crate) fn request_key(&self, root: &Json) -> std::result::Result<AdapterSetKey, HttpErr> {
-        if let Some((lr_key, _)) = self.lowrank_overlay.get() {
+        let lowrank = self.lowrank_overlay.get().map(|(key, _)| key);
+        if let Some(lr_key) = lowrank && self.entries.get().is_none() {
             if root.get("lora").is_some_and(|v| !v.is_null()) {
                 return Err(bad(LOWRANK_PER_REQUEST_LORA_HTTP_ERR.into()));
             }
             return Ok(lr_key.clone());
         }
-        match root.get("lora").filter(|v| !v.is_null()) {
-            Some(v) => {
-                let scales = self.parse_scales(v, "lora").map_err(bad)?;
-                self.key_for(&scales).map_err(bad)
-            }
-            None => self.key_for(&self.global_scales()).map_err(bad),
-        }
+        let mut key = match root.get("lora").filter(|v| !v.is_null()) {
+            Some(v) => self.key_for(&self.parse_scales(v, "lora").map_err(bad)?),
+            None => self.key_for(&self.global_scales()),
+        }.map_err(bad)?;
+        key.lowrank = lowrank.and_then(AdapterSetKey::lowrank);
+        Ok(key)
     }
 
     /// `GET /lora-adapters` body.
@@ -227,7 +239,7 @@ impl LoraBank {
 
     /// `POST /lora-adapters`: replace the global scales (unlisted adapters: 0).
     pub fn set_global(&self, body: &Json) -> std::result::Result<(), String> {
-        if self.lowrank_overlay.get().is_some() {
+        if self.lowrank_overlay.get().is_some() && self.entries.get().is_none() {
             return Err(LOWRANK_LORA_ADAPTERS_HTTP_ERR.into());
         }
         let scales = self.parse_scales(body, "lora-adapters")?;
@@ -240,35 +252,22 @@ impl LoraBank {
     /// Resolve `key` into a [`SlotLora`] (engine thread). Builds and caches combined `--lora`
     /// sets on first use; returns the mounted read-only overlay for a `wsp-lowrank-edit-v1` key.
     pub(crate) fn resolve_slot(&self, key: &AdapterSetKey) -> Result<SlotLora> {
-        if let Some((lr_key, ov)) = self.lowrank_overlay.get() {
-            if key == lr_key {
-                return Ok(SlotLora {
-                    key: key.clone(),
-                    adapter: Some(Arc::clone(&ov.adapter)),
-                    mtp: ov.mtp.clone(),
-                });
-            }
-            if key.is_empty() {
-                return Ok(SlotLora::default());
-            }
-            return Err(Error::InvalidArgument("unknown lowrank-edit adapter set key".into()));
-        }
         let adapter = self.resolve(key)?;
-        Ok(SlotLora { key: key.clone(), adapter, mtp: None })
+        let mtp = self.lowrank_overlay.get().filter(|(lr_key, _)| key.lowrank.is_some() && key.lowrank == lr_key.lowrank)
+            .and_then(|(_, ov)| ov.mtp.clone());
+        Ok(SlotLora { key: key.clone(), adapter, mtp })
     }
 
     /// The adapter of set `key` (engine thread; `None` for the base set). Builds and caches the
     /// combined adapter on first use.
     pub(crate) fn resolve(&self, key: &AdapterSetKey) -> Result<Option<Arc<LoraAdapter>>> {
-        if let Some((lr_key, ov)) = self.lowrank_overlay.get() {
-            if key == lr_key {
-                return Ok(Some(Arc::clone(&ov.adapter)));
-            }
-            if key.is_empty() {
-                return Ok(None);
-            }
-            return Err(Error::InvalidArgument("unknown lowrank-edit adapter set key".into()));
-        }
+        let patch = match (self.lowrank_overlay.get(), key.lowrank) {
+            (Some((lr_key, ov)), Some(_)) if key == lr_key => return Ok(Some(Arc::clone(&ov.adapter))),
+            (Some((lr_key, ov)), Some(_)) if key.lowrank == lr_key.lowrank && self.entries.get().is_some() => Some(&*ov.adapter),
+            (None, None) => None,
+            (_, None) if key.is_empty() => return Ok(None),
+            _ => return Err(Error::InvalidArgument("unknown lowrank-edit adapter set key".into())),
+        };
         if key.is_empty() {
             return Ok(None);
         }
@@ -280,10 +279,11 @@ impl LoraBank {
             return Ok(Some(ad));
         }
         let entries = self.entries();
-        let parts: Vec<(&LoraAdapter, f32)> = key
+        let mut parts: Vec<(&LoraAdapter, f32)> = key
             .entries()
             .map(|(i, s)| entries.get(i).map(|e| (&*e.adapter, s)).ok_or_else(|| Error::InvalidArgument(format!("unknown LoRA adapter id {i}"))))
             .collect::<Result<_>>()?;
+        parts.extend(patch.map(|ad| (ad, 1.0)));
         let ad = Arc::new(LoraAdapter::scaled_sum(&parts)?);
         if cache.len() >= MAX_RESOLVED_SETS {
             cache.remove(0);

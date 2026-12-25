@@ -136,7 +136,7 @@ fn run_decode_chunk(
 
         let Some(act) = slot.active.as_ref() else { continue };
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
-        let max_k = mtp_head.map_or(0, |h| mtp_draft_k.min(h.max_k()));
+        let max_k = mtp_head.map_or(0, |h| mtp_draft_k.min(h.max_k()).min(spec.cfg.draft_max));
         let can_mtp = allow_spec_lookup
             && max_k > 0
             && slot.lora.is_additive_or_none()
@@ -146,12 +146,8 @@ fn run_decode_chunk(
         if can_mtp {
             let ctx_len = slot.cached_tokens.len();
             let slot_k = slot.active.as_mut().map_or(0, |act| {
-                mtp_depth::slot_batch_mtp_k_ewma(
-                    &mut act.mtp_stats,
-                    max_k,
-                    mtp_min_accept,
-                    ctx_len,
-                    active_slots,
+                act.mtp_stats.effective_depth_with_cap(
+                    spec.depth_cap(max_k, ctx_len, active_slots), mtp_min_accept, crate::mtp::DEFAULT_MTP_DEPTH_FLOOR,
                 )
             });
             let kd = slot_k.min(rem_budget);
@@ -230,7 +226,7 @@ fn run_decode_chunk(
         let cands: Vec<(usize, u32)> = pos.iter().map(|&i| (plans[i].idx, plans[i].tokens[0])).collect();
         // Draft-model failures are absorbed inside (empty drafts, that request drafts no more); an
         // internal error here only costs this tick's speculation.
-        let drafts = super::spec::propose_batch_drafts(spec, stop_ids, vocab_trie, slots, &cands)
+        let drafts = super::spec::propose_batch_drafts(spec, stop_ids, vocab_trie, slots, &cands, active_slots)
             .inspect_err(|e| eprintln!("speculative drafting skipped this step: {e}"))
             .unwrap_or_default();
         for (i, d) in pos.into_iter().zip(drafts) {
@@ -264,9 +260,14 @@ fn run_decode_chunk(
     for (pi, p) in plans.iter().enumerate() {
         if let Some((pstart, _)) = p.prefill {
             let ch_hc = batch_hcs[pi].take();
-            if let Some(lhc) = super::batch_prefill::advance_prefill_mtp(
-                model, mtp_head, &mut slots[p.idx], pstart, &p.tokens, ch_hc,
-            )? {
+            let last_hc = if spec.sidecar.is_some() {
+                super::spec_sidecar::last_hidden(ch_hc, None)?
+            } else {
+                super::batch_prefill::advance_prefill_mtp(
+                    model, mtp_head, &mut slots[p.idx], pstart, &p.tokens, ch_hc,
+                )?
+            };
+            if let Some(lhc) = last_hc {
                 prefill_new_hc = Some((pi, lhc));
             }
         }
@@ -363,7 +364,9 @@ fn run_decode_chunk(
                 act.mtp_stats.note_undrafted_token();
             }
             // Non-speculative slot (forced-run, 1-token decode, or empty MTP draft).
-            if p.mtp_anchor_committed {
+            if spec.sidecar.is_some() {
+                slot.mtp_last_hc = super::spec_sidecar::last_hidden(hc_opt, None)?;
+            } else if p.mtp_anchor_committed {
                 // `propose_draft_batch` already committed the anchor token (`ms.len() == L`);
                 // keep `ms` intact and retain `hc_opt` for the next step (matching `radix.rs:554-568`).
                 slot.mtp_last_hc = hc_opt;
@@ -503,6 +506,9 @@ pub(super) fn step_ready_decode_batch(
     pruned_draft_head: Option<&crate::mtp::PrunedDraftHead>, spec: &SpecCtx<'_>,
     radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
 ) -> (Vec<usize>, bool) {
+    if super::spec_sidecar::needs_slot_steps(spec, slots) {
+        return (slots.iter().enumerate().filter_map(|(i, s)| s.active.as_ref().map(|_| i)).collect(), false);
+    }
     // 1. Cancellation pass across all active slots (unified SSE cancel cleanup).
     for slot in slots.iter_mut() {
         if slot.active.as_ref().is_some_and(|a| a.job.cancelled.load(Ordering::Relaxed))

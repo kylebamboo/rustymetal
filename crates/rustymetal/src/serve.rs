@@ -59,6 +59,7 @@ pub mod slot_store;
 pub use slot_store::PersistConfig;
 mod slots;
 mod spec;
+mod spec_sidecar;
 pub use spec::{
     MAX_DRAFT_VOCAB_DIFF, MAX_SERVE_DRAFT, SpecConfig, SpecCounters, SpecCountersSnapshot, SpecSourceStats,
     check_draft_arch, check_draft_model, fail_batched_draft_steps_for_tests, fail_draft_picks_after_token_for_tests,
@@ -135,6 +136,7 @@ pub struct ServeConfig {
     /// Speculative decoding knobs (`--draft-*`, `--spec-ngram*`); the draft model itself is passed
     /// to [`serve_with_listener_spec`].
     pub spec: SpecConfig,
+    pub draft_head: Option<std::path::PathBuf>,
     /// Slot save/restore, disk prompt cache and context shift (`slot_store::PersistConfig`).
     pub persist: PersistConfig,
     /// Runtime LoRA adapters (`--lora`, `--lora-scaled`), selectable per request by index.
@@ -201,6 +203,7 @@ impl Default for ServeConfig {
             chat_template_kwargs: None,
             metrics: false,
             spec: SpecConfig::default(),
+            draft_head: None,
             persist: PersistConfig::default(),
             lora: Vec::new(),
             lora_init_without_apply: false,
@@ -342,7 +345,10 @@ pub fn serve_with_listener_spec(
     on_ready: Option<mpsc::Sender<ShutdownHandle>>,
 ) -> Result<(ShutdownHandle, Result<()>)> {
     cfg.validate()?;
-    if cfg.embeddings_only && draft.is_some() {
+    if cfg.draft_head.is_some() && (draft.is_some() || cfg.mtp_draft_k.is_some_and(|k| k > 0)) {
+        return Err(Error::InvalidArgument("--draft-head cannot be combined with --mtp K > 0 or --draft-model".into()));
+    }
+    if cfg.embeddings_only && (draft.is_some() || cfg.draft_head.is_some()) {
         return Err(Error::InvalidArgument(
             "--embeddings cannot be combined with --draft-model".into(),
         ));
@@ -414,10 +420,13 @@ pub fn serve_with_listener_spec(
         cfg.sampling_defaults,
     ));
 
-    let mtp_k = if draft.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
+    let digest = sched.lora.static_slot_lora().key.lowrank().map(|(sha, _)| sha);
+    let sidecar = cfg.draft_head.as_deref().map(|path| spec_sidecar::load(path, model, tok, &cfg, digest)).transpose()?;
+    let mtp_k = if draft.is_some() || sidecar.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
     let pruned_draft_head = if cfg.pruned_draft_head.is_enabled()
         && !cfg.embeddings_only
         && draft.is_none()
+        && sidecar.is_none()
         && cfg.mtp_draft_k != Some(0)
     {
         let (head, warn) = crate::mtp::PrunedDraftHead::load_for_model(
@@ -459,7 +468,7 @@ pub fn serve_with_listener_spec(
 
         let res = engine::tick::run_engine_loop_with_pruned_head(
             model, tok, &sched, kv_cfg, prefill_chunk, cfg.profile, cfg.coop_prefill_chunk, mtp_k,
-            cfg.mtp_draft_p_min, cfg.mtp_min_accept, pruned_draft_head.as_ref(), draft, cfg.spec,
+            cfg.mtp_draft_p_min, cfg.mtp_min_accept, pruned_draft_head.as_ref(), draft, sidecar.as_ref(), cfg.spec,
         );
         sched.signal_shutdown();
         queues.close();

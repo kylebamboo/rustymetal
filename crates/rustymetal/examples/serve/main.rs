@@ -15,7 +15,6 @@ use rustymetal::serve::config::ExplicitServeOverrides;
 use rustymetal::serve::profile::{ExplicitServeFlags, apply_serve_tune_profile_with_attn};
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
-    serve_router_blocking, serve_with_listener_spec,
 };
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, Error, MatmulImpl, Result};
@@ -220,6 +219,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                         .unwrap_or_else(|what| bad(what));
                 }
                 "-md" | "--model-draft" | "--draft-model" => { explicit.draft_model = true; draft_path = Some(val); }
+                "--draft-head" => { explicit.draft_model = true; cfg.draft_head = Some(val.into()); }
+                "--spec-max-ctx" => cfg.spec.max_ctx = val.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "-mm" | "--mmproj" => mmproj.push(val.into()),
                 "--pooling" => {
                     if val.eq_ignore_ascii_case("auto") {
@@ -406,13 +407,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             loaded.router.prefill_time_budget_ms = Some(ms);
         }
         rustymetal::reset_active_t1_thresholds();
-        return serve_router_blocking(loaded.router, loaded.models);
+        return cli::run_router(loaded.router, loaded.models);
     }
 
     if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&cfg.kv_config, tq4_protect_explicit) {
         eprintln!("{msg}");
         usage();
     }
+    cli::validate_sidecar_flags(&mut cfg, draft_path.is_some(), &seen_flags);
     if cfg.mtp_draft_k.is_some_and(|k| k > 0) && draft_path.is_some() {
         eprintln!("--mtp cannot be combined with --draft-model (choose one speculative decoder)");
         usage();
@@ -424,6 +426,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         // Single-model flags have no per-model form here: refuse them rather than ignore them.
         for (set, flag, hint) in [
+            (cfg.draft_head.is_some(), "--draft-head", "set \"draft_head\" per model in a --models-config file"),
             (draft_path.is_some(), "--draft-model", "set \"draft_model\" per model in a --models-config file"),
             (!mmproj.is_empty(), "--mmproj", "name a projector per model: -m ALIAS=PATH,mmproj=PATH"),
             (img_min.is_some() || img_max.is_some(), "--image-min-tokens / --image-max-tokens", "set them per model in a --models-config file"),
@@ -480,17 +483,18 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             router_cfg.default_model = Some(entries[0].alias.clone());
         }
         rustymetal::reset_active_t1_thresholds();
-        return serve_router_blocking(router_cfg, entries);
+        return cli::run_router(router_cfg, entries);
     }
 
     let Some(model_str) = model_opt else { usage() };
     let path = Path::new(&model_str);
+    cli::resolve_sidecar_path(&mut cfg, &mut draft_path)?;
     let wsp_patch_kind = cli::precheck_wsp_patch_cli(
         path,
         wsp_patch.as_deref(),
         &wsp_scales,
         allow_routed_experts,
-        !cfg.lora.is_empty() || cfg.lora_init_without_apply,
+        cfg.draft_head.is_none() && (!cfg.lora.is_empty() || cfg.lora_init_without_apply),
     )?;
     if prefill_time_budget_ms.is_some() {
         return Err(Error::InvalidArgument(
@@ -521,6 +525,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let t0 = Instant::now();
     if rustymetal::encoder::is_encoder_path(path) {
         rustymetal::reset_active_t1_thresholds();
+        let has_draft = draft_path.is_some() || cfg.draft_head.is_some();
         return run_encoder_serve(
             path,
             device,
@@ -528,7 +533,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             exact_t2,
             cfg,
             EncoderFlags {
-                has_draft: draft_path.is_some(),
+                has_draft,
                 mmproj: &mmproj, image_tokens: (img_min, img_max), allow_mmproj_mismatch,
                 has_cvecs: !cvecs.is_empty(),
                 f32_residual,
@@ -544,7 +549,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
     // MTP blocks are only loaded when MTP can run (`--mtp 0` / `--no-mtp` and `--draft-model` disable it).
-    let skip_mtp = cfg.mtp_draft_k == Some(0) || draft_path.is_some();
+    let skip_mtp = cfg.mtp_draft_k == Some(0) || draft_path.is_some() || cfg.draft_head.is_some();
     let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustymetal::gguf::Gguf::open_with_offload(path, device, &offload)?;
         g.check_arch()?;
@@ -722,9 +727,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         "rustymetal serve listening on http://{local_addr} (alias={:?}, slots={}, ctx_size={}, prefill_chunk={})",
         cfg.alias, cfg.slots, cfg.ctx_size, cfg.prefill_chunk
     );
-    if cfg.pruned_draft_head.is_enabled() && cfg.pruned_draft_head_table.is_none() {
+    if cfg.draft_head.is_none() && cfg.pruned_draft_head.is_enabled() && cfg.pruned_draft_head_table.is_none() {
         cfg.pruned_draft_head_table = Some(rustymetal::mtp::default_pruned_head_table_path(Some(path)));
     }
-    let (_handle, res) = serve_with_listener_spec(listener, &model, draft.as_ref(), &tok, cfg, None)?;
-    res
+    cli::resolve_spec_headroom(&mut cfg, path, &model, draft.as_ref());
+    cli::run_single_server(listener, &model, draft.as_ref(), &tok, cfg)
 }

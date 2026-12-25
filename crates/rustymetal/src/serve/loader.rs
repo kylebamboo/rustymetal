@@ -36,7 +36,16 @@ pub(crate) fn estimate_model_bytes(
         return Ok((ov, tune));
     }
     let mut weight_bytes = estimate_path_weight_bytes(path)?;
-    if let Some(draft) = cfg.draft_path.as_deref() {
+    use crate::mtp::sidecar::SidecarDraftHead;
+    let mut sidecar = cfg.serve.draft_head.as_deref();
+    let mut draft = cfg.draft_path.as_deref();
+    if let Some(p) = draft && SidecarDraftHead::recognizes(p)? {
+        sidecar = draft.take();
+    }
+    if let Some(path) = sidecar {
+        weight_bytes = weight_bytes.saturating_add(SidecarDraftHead::artifact_bytes(path)?);
+    }
+    if let Some(draft) = draft {
         weight_bytes = weight_bytes.saturating_add(estimate_path_weight_bytes(draft)?);
     }
     weight_bytes = weight_bytes.saturating_add(mmproj_bytes_budget(!cfg.mmproj.is_empty(), &cfg.mmproj)?);
@@ -47,7 +56,10 @@ pub(crate) fn estimate_model_bytes(
         // Keep the larger estimate when a tuned reduction depends on load-time capabilities.
         let (slots, kv_config) = tune_reservation(cfg, &tune);
         let mut total = estimate_path_kv_bytes(path, cfg.serve.ctx_size, slots, &kv_config);
-        if let Some(draft) = cfg.draft_path.as_deref() {
+        if sidecar.is_some() {
+            total = total.saturating_add((4 << 20) * slots as u64);
+        }
+        if let Some(draft) = draft {
             total = total.saturating_add(estimate_path_kv_bytes(
                 draft,
                 cfg.serve.ctx_size,
@@ -356,7 +368,10 @@ pub(crate) fn load_model_bundle(
     let path = cfg.path.as_deref().ok_or_else(|| {
         Error::InvalidArgument(format!("model {:?} has no path configured", cfg.alias))
     })?;
-    let has_lora = !cfg.serve.lora.is_empty() || cfg.serve.lora_init_without_apply;
+    let auto_sidecar = cfg.draft_path.as_deref().map(crate::mtp::sidecar::SidecarDraftHead::recognizes)
+        .transpose()?.unwrap_or(false);
+    let has_lora = (!cfg.serve.lora.is_empty() || cfg.serve.lora_init_without_apply)
+        && cfg.serve.draft_head.is_none() && !auto_sidecar;
     if let Some(wp) = cfg.wsp_patch.as_deref() {
         super::wsp_mount::precheck_serve_wsp_patch(
             path,
@@ -369,7 +384,7 @@ pub(crate) fn load_model_bundle(
         return Err(Error::InvalidArgument(crate::wsp::WSP_SCALES_REQUIRE_PATCH_CLI_ERR.into()));
     }
     // MTP blocks are only loaded when MTP can run (not with `--mtp 0` or a draft model).
-    let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some();
+    let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some() || cfg.serve.draft_head.is_some();
     let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;
     let mounted_wsp = if let Some(wp) = cfg.wsp_patch.as_deref() {
         super::wsp_mount::apply_or_mount_wsp_patch(
@@ -401,7 +416,7 @@ pub(crate) fn load_model_bundle(
     }
     let mut resolved = cfg.clone();
     let explicit = super::profile::ExplicitServeFlags {
-        draft_model: cfg.draft_path.is_some(),
+        draft_model: cfg.draft_path.is_some() || cfg.serve.draft_head.is_some(),
         ..Default::default()
     };
     if let Some(notice) = super::profile::apply_resolved_serve_tune_profile(
@@ -410,6 +425,9 @@ pub(crate) fn load_model_bundle(
         eprintln!("{notice}");
     }
     let _thresholds = crate::T1ThresholdsGuard::new(resolved.serve.t1_thresholds)?;
+    if auto_sidecar {
+        resolved.serve.draft_head = resolved.draft_path.take();
+    }
     let cfg = &resolved;
     let draft = match cfg.draft_path.as_deref() {
         Some(dp) => {
@@ -540,6 +558,10 @@ fn build_loaded_bundle_with_wsp(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
     }
+    let sidecar = cfg.serve.draft_head.as_deref().map(|path| {
+        let digest = mounted_wsp.overlay.as_ref().and_then(|(key, _)| key.lowrank()).map(|(sha, _)| sha);
+        super::spec_sidecar::load(path, &model, &tok, &cfg.serve, digest).map(Arc::new)
+    }).transpose()?;
     let resolved_kv = crate::kvcache::resolve_kv_config_with_notice(&model, cfg.serve.kv_config);
     if let Some(dm) = draft.as_ref() {
         check_draft_arch(&model, dm, resolved_kv.for_draft())?;
@@ -595,7 +617,7 @@ fn build_loaded_bundle_with_wsp(
     ));
     super::media::attach_front(&sched, &model, &tok)?;
     if let Some((key, ov)) = mounted_wsp.overlay {
-        sched.lora.install_lowrank(key, ov)?;
+        super::wsp_mount::install_mounted_lowrank(&sched, &model, &cfg.serve, key, ov)?;
     } else if !cfg.serve.lora.is_empty() {
         if let Some(arch) = model.adapter_unsupported_arch() {
             return Err(Error::Unsupported(format!("--lora: LoRA adapters are not yet supported on {arch} models")));
@@ -621,7 +643,14 @@ fn build_loaded_bundle_with_wsp(
     } else {
         0
     };
-    let weight_bytes = ((model.weight_bytes() + draft.as_ref().map_or(0, LlamaModel::weight_bytes)) as u64).saturating_add(vision_bytes);
+    let draft_weights = draft.as_ref().map_or(0, LlamaModel::weight_bytes)
+        + sidecar.as_deref().map_or(0, crate::mtp::sidecar::SidecarDraftHead::weight_bytes);
+    let draft_ring_bytes = sidecar.as_deref().map_or(0, crate::mtp::sidecar::SidecarDraftHead::kv_bytes_per_slot) as u64;
+    let weight_bytes = ((model.weight_bytes() + draft_weights) as u64).saturating_add(vision_bytes);
+    if let Some(path) = cfg.path.as_deref() {
+        let extra = (draft_weights as u64).saturating_add(draft_ring_bytes.saturating_mul(effective_slots as u64));
+        serve_config.resolve_spec_headroom(path, &model, extra);
+    }
     let kv_total = if cfg.serve.embeddings_only {
         0
     } else {
@@ -642,7 +671,7 @@ fn build_loaded_bundle_with_wsp(
             )
             .bytes as u64
         });
-        kv_per_slot.saturating_add(draft_kv_per_slot).saturating_mul(cfg.serve.slots as u64)
+        kv_per_slot.saturating_add(draft_kv_per_slot).saturating_add(draft_ring_bytes).saturating_mul(cfg.serve.slots as u64)
     };
     let computed_bytes = weight_bytes.saturating_add(kv_total);
     let memory_bytes = cfg.estimated_bytes_override.unwrap_or(computed_bytes);
@@ -650,6 +679,7 @@ fn build_loaded_bundle_with_wsp(
     let pruned_draft_head = if cfg.serve.pruned_draft_head.is_enabled()
         && !cfg.serve.embeddings_only
         && draft.is_none()
+        && sidecar.is_none()
         && cfg.serve.mtp_draft_k != Some(0)
     {
         let (head, warn) = crate::mtp::PrunedDraftHead::load_for_model(
@@ -676,6 +706,7 @@ fn build_loaded_bundle_with_wsp(
         memory_bytes,
         norm_fixes: Vec::new(),
         pruned_draft_head,
+        sidecar,
     })
 }
 

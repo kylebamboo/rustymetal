@@ -160,16 +160,17 @@ pub(crate) fn install_serve_adapters(
 ) -> Result<()> {
     if let Some(ref wp) = cfg.wsp_patch {
         let has_lora = !cfg.lora.is_empty() || cfg.lora_init_without_apply;
-        let allow_missing_mtp = cfg.mtp_draft_k == Some(0) || has_draft;
+        let compose = cfg.draft_head.is_some() && has_lora;
+        let allow_missing_mtp = cfg.mtp_draft_k == Some(0) || has_draft || cfg.draft_head.is_some();
         let (key, ov, tag) = mount_lowrank_overlay_readonly(
             model,
             cfg.wsp_model_path.as_deref(),
             wp,
             &cfg.wsp_scales,
-            has_lora,
+            has_lora && !compose,
             allow_missing_mtp,
         )?;
-        sched.lora.install_lowrank(key, ov)?;
+        install_mounted_lowrank(sched, model, cfg, key, ov)?;
         if !persist.model_id.contains(&tag) {
             persist.model_id.push_str(&tag);
         }
@@ -184,6 +185,17 @@ pub(crate) fn install_serve_adapters(
         sched.lora.install(entries, scales)?;
     }
     Ok(())
+}
+
+pub(super) fn install_mounted_lowrank(
+    sched: &SharedScheduler, model: &LlamaModel, cfg: &ServeConfig, key: AdapterSetKey, overlay: LowRankOverlay,
+) -> Result<()> {
+    if cfg.draft_head.is_some() && !cfg.lora.is_empty() {
+        let (entries, scales) = load_bank_entries(model, &cfg.lora, cfg.lora_init_without_apply)?;
+        sched.lora.install_sidecar_lowrank(key, overlay, entries, scales)
+    } else {
+        sched.lora.install_lowrank(key, overlay)
+    }
 }
 
 #[cfg(test)]

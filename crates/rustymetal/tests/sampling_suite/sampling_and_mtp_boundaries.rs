@@ -533,13 +533,13 @@ fn mtp_policy_checks_threshold_edges_and_censors_unreached_depths() {
     }
     let mut stats = MtpRequestStats::default();
     stats.record_step(0, 0);
-    assert_eq!(stats.depth_observations, [0; 4]);
+    assert_eq!(stats.depth_observations, [0; 8]);
     stats.record_step(usize::from(u16::MAX), 1);
-    assert_eq!(stats.depth_observations, [1, 1, 0, 0]);
-    assert_eq!(stats.depth_accepted, [1, 0, 0, 0]);
+    assert_eq!(stats.depth_observations, [1, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(stats.depth_accepted, [1, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         stats.depth_accept_ema.map(|ema| ema.map(f32::to_bits)),
-        [Some(1.0_f32.to_bits()), Some(0), None, None]
+        [Some(1.0_f32.to_bits()), Some(0), None, None, None, None, None, None]
     );
     assert_eq!(
         stats.effective_depth_ewma(4, f32::NAN, DEFAULT_MTP_DEPTH_FLOOR, 0, 1),

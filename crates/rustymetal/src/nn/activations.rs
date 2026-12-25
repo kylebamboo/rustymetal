@@ -99,3 +99,8 @@ pub(crate) fn bidirectional_attention_unbiased(
         Array::try_attention(q, k, v, scale, mask)
     }
 }
+
+/// Exact causal attention over an unpadded batch, with a local key window.
+pub(crate) fn causal_window_attention(q: &Array, k: &Array, v: &Array, scale: f32, window: u32) -> Result<Array> {
+    Array::try_attention(q, k, v, scale, AttnMask::Causal { offset: 0, window })
+}

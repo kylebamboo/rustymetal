@@ -432,3 +432,56 @@ mod tests {
         Ok(())
     }
 }
+
+impl LlamaModel {
+    /// Suppress a per-request adapter override for computations using the model's base
+    /// embedding and output head. The target's installed saved weights remain attached.
+    pub(crate) fn without_adapter_override<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _scope = clear_adapter_override();
+        run()
+    }
+
+    /// Provenance digest of the active adapter or its saved vocabulary projection.
+pub(crate) fn sidecar_adapter_digest(&self, saved_only: bool) -> Result<Option<String>> {
+    let active = self.active_adapter();
+    let Some(ad) = active.adapter() else { return Ok(None) };
+    let params = ad.params();
+    let kinds = ad.saved_kinds();
+    let mut hash = crate::sha256::Sha256::new();
+    if saved_only {
+        if !kinds.contains(&super::SavedKind::LmHead) {
+            return Ok(None);
+        }
+        for (kind, param) in kinds.iter().zip(&params[ad.lora_param_count()..]) {
+            if *kind == super::SavedKind::LmHead {
+                hash.update_len_prefixed(kind.path().as_bytes());
+                hash_param(&mut hash, param)?;
+            }
+        }
+    } else {
+        hash.update_len_prefixed(format!("{:?}", ad.config).as_bytes());
+        for param in &params {
+            hash_param(&mut hash, param)?;
+        }
+    }
+    Ok(Some(hash.finalize_hex()))
+}
+}
+
+fn hash_param(hash: &mut crate::sha256::Sha256, param: &Array) -> Result<()> {
+    hash.update_u64_le(param.ndim() as u64);
+    for &axis in param.shape() {
+        hash.update_u64_le(axis as u64);
+    }
+    // Keep host staging bounded even for a saved vocabulary projection.
+    if let Some(&rows) = param.shape().first() {
+        for lo in (0..rows).step_by(128) {
+            for x in param.try_slice(0, lo, (lo + 128).min(rows))?.to_vec()? {
+                hash.update_u32_le(x.to_bits());
+            }
+        }
+    } else {
+        hash.update_u32_le(param.to_vec()?[0].to_bits());
+    }
+    Ok(())
+}

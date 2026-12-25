@@ -94,7 +94,7 @@ pub use stream_ring::{
     truncated_read_error, try_enable_wsp_nocache,
 };
 pub use lowrank_mount::{
-    WSP_LOWRANK_GGUF_NOTE, WSP_LOWRANK_NON_GLM5_ERR, build_lowrank_overlay_from_edit,
+    WSP_LOWRANK_GGUF_NOTE, WSP_LOWRANK_NON_GLM5_ERR, apply_draft_target_patch, build_lowrank_overlay_from_edit,
     format_lowrank_cache_tag, load_lowrank_edit_overlay, stream_file_sha256_bytes,
 };
 pub use patch::{

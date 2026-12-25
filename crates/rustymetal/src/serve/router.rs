@@ -156,6 +156,7 @@ pub(super) enum ControlCmd {
 pub(super) struct LoadedBundle {
     pub(super) model: LlamaModel,
     pub(super) draft: Option<LlamaModel>,
+    pub(super) sidecar: Option<Arc<crate::mtp::sidecar::SidecarDraftHead>>,
     pub(super) tok: Arc<Tokenizer>,
     pub(super) sched: Arc<SharedScheduler>,
     pub(super) kv_config: crate::kvcache::KvCacheConfig,

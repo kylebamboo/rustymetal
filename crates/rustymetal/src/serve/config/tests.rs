@@ -482,3 +482,16 @@ fn wsp_scale_validation_orphan_defaults_and_cli_rejection() {
         assert!(err.contains(want), "{want} missing in {err}");
     }
 }
+
+#[test]
+fn sidecar_models_json_preserves_draft_head_and_budget() {
+    let file = parse_router_config_json(r#"{
+        "defaults": {"spec_max_ctx": 131072, "spec_max_slots": 2},
+        "models": [{"path": "target.gguf", "draft_head": "draft.gguf", "mtp_draft_k": 0}]
+    }"#).unwrap();
+    let cfg = &file.models[0].serve;
+    assert_eq!(cfg.draft_head.as_deref(), Some(std::path::Path::new("draft.gguf")));
+    assert_eq!((cfg.spec.max_ctx, cfg.spec.max_slots), (131072, 2));
+    let err = parse_router_config_json(r#"{"models":[{"path":"target","draft_head":"sidecar","mtp_draft_k":2}]}"#).unwrap_err();
+    assert_eq!(err, Error::InvalidArgument("models[0]: \"draft_head\" cannot be combined with \"mtp_draft_k\" (> 0) or \"draft_model\"".into()));
+}

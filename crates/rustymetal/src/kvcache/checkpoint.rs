@@ -76,6 +76,7 @@ pub(crate) struct KvSpecSteps {
     pub(crate) lazy_keep: Vec<Array>,
     pub(crate) qwen4_ple_conv: Vec<Vec<Option<Array>>>,
     pub(crate) qwen4_prev_tokens: Vec<Vec<u32>>,
+    pub(crate) inkling2_conv: Vec<Vec<Option<Array>>>,
 }
 
 /// Shareable Copy-on-Write prefix entry for cross-slot radix/LRU prefix KV caching in `rustymetal serve`.
@@ -652,20 +653,17 @@ impl KvCache {
         let spec = self.spec_steps.as_ref().ok_or_else(|| {
             Error::InvalidArgument("truncate_speculative requires a preceding Inkling 2 forward_speculative capture".into())
         })?;
-        let steps = self.len - spec.base_len;
-        let accepted = keep.checked_sub(spec.base_len).ok_or_else(|| {
-            Error::InvalidArgument(format!("truncate_speculative target {keep} outside captured range {}..{}", spec.base_len, self.len))
-        })?;
-        let conv = spec.lazy_keep.iter().map(|a| {
-            let history = a.shape()[1] - steps;
-            a.try_slice(1, accepted, accepted + history)?.try_copy().map(Some)
-        }).collect::<Result<Vec<_>>>()?;
+        let conv = keep.checked_sub(spec.base_len)
+            .and_then(|accepted| spec.inkling2_conv.get(accepted))
+            .ok_or_else(|| Error::InvalidArgument(format!(
+                "truncate_speculative target {keep} outside captured range {}..{}", spec.base_len, self.len
+            )))?;
         if keep == 0 {
             self.layers.fill(None);
             self.inkling2_conv.fill(None);
             self.ring_highwater = 0;
         } else {
-            self.inkling2_conv = conv;
+            self.inkling2_conv = conv.iter().map(|a| a.as_ref().map(Array::try_copy).transpose()).collect::<Result<_>>()?;
             self.ring_highwater = self.ring_end();
         }
         self.spec_steps = None;

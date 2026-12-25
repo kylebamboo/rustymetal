@@ -167,6 +167,13 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
                 ));
             }
         }
+        let sidecar = entry.serve.draft_head.is_some();
+        if sidecar && (entry.draft_path.is_some() || entry.serve.mtp_draft_k.is_some_and(|k| k > 0)) {
+            return Err(Error::InvalidArgument(format!("models[{idx}]: \"draft_head\" cannot be combined with \"mtp_draft_k\" (> 0) or \"draft_model\"")));
+        }
+        if sidecar && entry.serve.embeddings_only {
+            return Err(Error::InvalidArgument(format!("models[{idx}]: \"embeddings\" cannot be combined with \"draft_head\"")));
+        }
         if entry.serve.embeddings_only && entry.draft_path.is_some() {
             return Err(Error::InvalidArgument(format!(
                 "models[{idx}]: \"embeddings\" cannot be combined with \"draft_model\""
@@ -203,7 +210,8 @@ const MODELS_CONFIG_CLI_FLAGS: &[&str] = &[
 ];
 
 /// The `--models-config` model field a `rustymetal serve` flag corresponds to, if the file has one.
-fn models_config_field(flag: &str) -> Option<&'static str> {
+#[doc(hidden)]
+pub fn models_config_field(flag: &str) -> Option<&'static str> {
     Some(match flag {
         "-m" | "--model" => "models[].path",
         "--alias" => "models[].alias",
@@ -218,6 +226,8 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--chat-template-kwargs" => "chat_template_kwargs",
         "--reasoning-format" => "reasoning_format",
         "-md" | "--model-draft" | "--draft-model" => "draft_model",
+        "--draft-head" => "draft_head",
+        "--spec-max-ctx" => "spec_max_ctx",
         "-mm" | "--mmproj" => "mmproj",
         "--allow-mmproj-mismatch" => "allow_mmproj_mismatch",
         "--embeddings" | "--embedding" => "embeddings",
@@ -355,6 +365,15 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_str(obj, "chat_template_kwargs")? {
         entry.serve.chat_template_kwargs = Some(v);
+    }
+    if let Some(v) = opt_str(obj, "draft_head")? {
+        entry.serve.draft_head = Some(PathBuf::from(v));
+    }
+    if let Some(v) = opt_usize(obj, "spec_max_ctx")? {
+        entry.serve.spec.max_ctx = v;
+    }
+    if let Some(v) = opt_usize(obj, "spec_max_slots")? {
+        entry.serve.spec.max_slots = v;
     }
     if let Some(v) = opt_str(obj, "draft_model")? {
         entry.draft_path = Some(PathBuf::from(v));

@@ -703,7 +703,7 @@ pub fn forward_hidden(
     let SlotState { new_kv, new_conv, .. } = state;
     if let Some(ca) = cache {
         if ca.capture_spec_steps {
-            super::commit_speculative(ca, new_kv, new_conv, t, cfg.shortconv_l_cache - 1)?;
+            ca.commit_inkling2_speculative(new_kv, new_conv, t, cfg.shortconv_l_cache - 1)?;
         } else {
             ca.commit_inkling2(new_kv, new_conv, t);
         }

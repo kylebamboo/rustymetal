@@ -70,7 +70,7 @@ pub fn run_engine_loop(
 ) -> Result<()> {
     run_engine_loop_with_pruned_head(
         model, tok, sched, kv_cfg, prefill_chunk, profile, coop_prefill_chunk, mtp_draft_k,
-        mtp_draft_p_min, mtp_min_accept, None, draft, spec_cfg,
+        mtp_draft_p_min, mtp_min_accept, None, draft, None, spec_cfg,
     )
 }
 
@@ -80,13 +80,14 @@ pub(in crate::serve) fn run_engine_loop_with_pruned_head(
     prefill_chunk: usize, profile: ServeProfile,
     coop_prefill_chunk: Option<usize>, mtp_draft_k: usize, mtp_draft_p_min: f32, mtp_min_accept: f32,
     pruned_draft_head: Option<&crate::mtp::PrunedDraftHead>,
-    draft: Option<&LlamaModel>, spec_cfg: SpecConfig,
+    draft: Option<&LlamaModel>, sidecar: Option<&crate::mtp::sidecar::SidecarDraftHead>, spec_cfg: SpecConfig,
 ) -> Result<()> {
     let mut ctx = EngineCtx::new(
         model, tok, sched, kv_cfg, prefill_chunk, profile, coop_prefill_chunk, mtp_draft_k, mtp_draft_p_min, mtp_min_accept,
     )?;
     ctx.pruned_draft_head = pruned_draft_head;
     ctx.spec.draft = draft;
+    ctx.spec.sidecar = sidecar;
     ctx.spec.cfg = spec_cfg;
     ctx.spec.media_placeholder = crate::vision::media::draft_placeholder(model, draft);
     if draft.is_some() {
@@ -165,6 +166,8 @@ impl<'a> EngineCtx<'a> {
             pruned_draft_head: None,
             spec: SpecCtx {
                 draft: None,
+                sidecar: None,
+                min_accept: mtp_min_accept,
                 cfg: SpecConfig::default(),
                 counters: sched.spec_counters_ref(),
                 target_vocab: model.config.vocab_size,
@@ -220,7 +223,7 @@ impl EngineState {
             .map(|id| {
                 let mut cache = model.new_cache_with(kv_cfg)?;
                 cache.set_radix_owner_id(ctx.sched.radix_owner_id());
-                cache.set_mtp_capture(use_mtp);
+                cache.set_mtp_capture(use_mtp || ctx.spec.sidecar.is_some());
                 Ok(EngineSlot {
                     id,
                     cache,

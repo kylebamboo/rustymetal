@@ -14,7 +14,7 @@
 
 mod draft;
 
-use super::radix::{ActiveJob, EngineSlot, emit_verified_token, sample_one};
+use super::radix::{ActiveJob, EngineSlot};
 use crate::grammar::VocabByteTrie;
 use crate::kvcache::KvCacheConfig;
 use crate::nn::{KvCache, LlamaModel};
@@ -146,6 +146,8 @@ pub struct SpecConfig {
     pub ngram_n_max: usize,
     /// Max continuation tokens proposed per lookup (`--spec-ngram-draft-max`, default `3`).
     pub ngram_draft_max: usize,
+    pub max_ctx: usize,
+    pub max_slots: usize,
 }
 
 impl Default for SpecConfig {
@@ -158,6 +160,8 @@ impl Default for SpecConfig {
             ngram_n_min: 2,
             ngram_n_max: 4,
             ngram_draft_max: 3,
+            max_ctx: usize::MAX,
+            max_slots: 8,
         }
     }
 }
@@ -188,6 +192,7 @@ impl SpecConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SpecSource {
     DraftModel,
+    Sidecar,
     Ngram,
 }
 
@@ -259,7 +264,7 @@ pub struct SpecCountersSnapshot {
 impl SpecCounters {
     fn record(&self, src: SpecSource, drafted: usize, accepted: usize) {
         let c = match src {
-            SpecSource::DraftModel => &self.draft,
+            SpecSource::DraftModel | SpecSource::Sidecar => &self.draft,
             SpecSource::Ngram => &self.ngram,
         };
         c[0].fetch_add(1, Ordering::Relaxed);
@@ -321,10 +326,14 @@ impl SpecCounters {
 }
 
 /// Per-request speculative stats (appended to the `done` log line as `draft=` / `ngram=`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub(super) struct SpecRequestStats {
     pub(super) draft: SpecSourceStats,
     pub(super) ngram: SpecSourceStats,
+    pub(super) sidecar: Option<Box<crate::mtp::sidecar::SidecarState>>,
+    pub(super) sidecar_checked: bool,
+    draft_depth: crate::mtp::MtpRequestStats,
+    ngram_depth: crate::mtp::MtpRequestStats,
 }
 
 impl SpecRequestStats {
@@ -388,6 +397,8 @@ impl SlotDraftState {
 /// Startup-resolved speculative decoding context shared by every decode path.
 pub(super) struct SpecCtx<'a> {
     pub(super) draft: Option<&'a LlamaModel>,
+    pub(super) sidecar: Option<&'a crate::mtp::sidecar::SidecarDraftHead>,
+    pub(super) min_accept: f32,
     pub(super) cfg: SpecConfig,
     pub(super) counters: &'a SpecCounters,
     pub(super) target_vocab: usize,
@@ -400,12 +411,12 @@ pub(super) struct SpecCtx<'a> {
 impl SpecCtx<'_> {
     /// N-gram lookup enabled in the single-slot path (default on unless a draft model is used).
     pub(super) fn ngram_single(&self) -> bool {
-        self.draft.is_none() && self.cfg.ngram != Some(false)
+        self.draft.is_none() && self.sidecar.is_none() && self.cfg.ngram != Some(false)
     }
 
     /// Generic (non-MTP) speculation enabled in the batched decode path.
     pub(super) fn batched_enabled(&self) -> bool {
-        self.draft.is_some() || self.cfg.ngram == Some(true)
+        self.sidecar.is_none() && (self.draft.is_some() || self.cfg.ngram == Some(true))
     }
 
     pub(super) fn batch_source(&self) -> SpecSource {
@@ -417,29 +428,40 @@ impl SpecCtx<'_> {
         if drafted == 0 {
             return;
         }
-        match src {
-            SpecSource::DraftModel => act.spec_stats.draft.add(drafted, accepted),
-            SpecSource::Ngram => act.spec_stats.ngram.add(drafted, accepted),
-        }
+        let (stats, depth) = match src {
+            SpecSource::DraftModel | SpecSource::Sidecar => (&mut act.spec_stats.draft, &mut act.spec_stats.draft_depth),
+            SpecSource::Ngram => (&mut act.spec_stats.ngram, &mut act.spec_stats.ngram_depth),
+        };
+        stats.add(drafted, accepted);
+        depth.record_step(drafted, accepted);
         self.counters.record(src, drafted, accepted);
     }
 
-    /// Max draft length for `slot` given the remaining budget, its cache chunk and the source.
-    pub(super) fn k_max(&self, slot: &EngineSlot, act: &ActiveJob, src: SpecSource) -> usize {
+    pub(super) fn depth_cap(&self, k: usize, ctx: usize, slots: usize) -> usize {
+        crate::mtp::bounded_depth_cap(k, ctx, slots, self.cfg.max_ctx, self.cfg.max_slots)
+    }
+
+    pub(super) fn k_max(&self, slot: &EngineSlot, act: &mut ActiveJob, src: SpecSource, active_slots: usize) -> usize {
         let rem = act.job.max_new.saturating_sub(act.completion_tokens);
-        if rem <= 1 || slot.cache.has_recurrent_state() {
+        if rem <= 1 || (src != SpecSource::Sidecar && slot.cache.has_recurrent_state()) {
             return 0;
         }
         if src == SpecSource::DraftModel && slot.draft.as_ref().is_some_and(|d| d.failed_req == Some(act.job.req_id)) {
             return 0;
         }
-        let cap = match src {
-            SpecSource::DraftModel => self.cfg.draft_max,
-            SpecSource::Ngram => self.cfg.ngram_draft_max,
+        let (requested, depth) = match src {
+            SpecSource::DraftModel | SpecSource::Sidecar => (self.cfg.draft_max, &mut act.spec_stats.draft_depth),
+            SpecSource::Ngram => (self.cfg.ngram_draft_max, &mut act.spec_stats.ngram_depth),
         };
-        let chunk_cap = slot.cache.config().chunk().map_or(usize::MAX, |c| c.saturating_sub(1));
-        cap.min(rem - 1).min(chunk_cap)
+        let chunk_cap = slot.cache.forward_chunk().map_or(usize::MAX, |c| c.saturating_sub(1));
+        let cap = self.depth_cap(requested, slot.cache.len(), active_slots).min(rem - 1).min(chunk_cap);
+        let k = depth.effective_depth_with_cap(cap, self.min_accept, crate::mtp::DEFAULT_MTP_DEPTH_FLOOR);
+        if k == 0 {
+            depth.note_undrafted_token();
+        }
+        k
     }
+
 }
 
 /// Startup check that `draft` can speculate for `target`: attention-only (rewindable) KV on both,
@@ -548,10 +570,14 @@ pub(super) fn propose_prompt_lookup(
 pub(super) fn single_slot_step(
     spec: &SpecCtx<'_>, model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32],
     vocab_trie: Option<&VocabByteTrie>, is_moe: bool, slot: &mut EngineSlot, act: &mut ActiveJob, sampled: u32,
-    metrics: Option<&super::metrics::ServeMetrics>,
+    metrics: Option<&super::metrics::ServeMetrics>, active_slots: usize,
 ) -> Result<Option<bool>> {
-    let (src, draft) = if let Some(dm) = spec.draft {
-        let k = spec.k_max(slot, act, SpecSource::DraftModel);
+    let (src, draft) = if spec.sidecar.is_some() {
+        let k = spec.k_max(slot, act, SpecSource::Sidecar, active_slots);
+        let draft = super::spec_sidecar::propose(spec, model, stop_ids, vocab_trie, slot, act, sampled, k)?;
+        (SpecSource::Sidecar, draft)
+    } else if let Some(dm) = spec.draft {
+        let k = spec.k_max(slot, act, SpecSource::DraftModel, active_slots);
         let Some(ds) = slot.draft.as_mut().filter(|_| k > 0) else {
             return Ok(None);
         };
@@ -559,7 +585,7 @@ pub(super) fn single_slot_step(
         let (d, _) = propose_draft_model(dm, spec, stop_ids, vocab_trie, vec![lane]);
         (SpecSource::DraftModel, d.into_iter().next().unwrap_or_default())
     } else if spec.ngram_single() {
-        let k = spec.k_max(slot, act, SpecSource::Ngram);
+        let k = spec.k_max(slot, act, SpecSource::Ngram, active_slots);
         if k == 0 {
             return Ok(None);
         }
@@ -571,50 +597,17 @@ pub(super) fn single_slot_step(
     } else {
         return Ok(None);
     };
-    if draft.is_empty() || (src == SpecSource::DraftModel && draft.len() < spec.cfg.draft_min) {
+    if draft.is_empty() || (src != SpecSource::Ngram && draft.len() < spec.cfg.draft_min) {
         return Ok(None);
     }
-    let prompt_len = act.job.prompt_tokens.len();
-    let base_len = slot.cache.len();
-    let mut verify_in = Vec::with_capacity(1 + draft.len());
-    verify_in.push(sampled);
-    verify_in.extend_from_slice(&draft);
-    let all_logits = model.forward(&verify_in, &mut slot.cache, false)?;
-    {
-        let mut roots = slot.cache.arrays();
-        roots.push(&all_logits);
-        crate::eval(&roots)?;
-    }
-    slot.cached_tokens.push(sampled);
-    for (i, &d_tok) in draft.iter().enumerate() {
-        let row = all_logits.try_slice(0, i, i + 1)?;
-        let g_step = act.grammar_session.as_mut().zip(vocab_trie);
-        let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens, &mut act.job.ext)?;
-        let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok, metrics)?;
-        if done || v_tok != d_tok {
-            spec.record(act, src, draft.len(), i + usize::from(v_tok == d_tok));
-            let keep = base_len + 1 + i;
-            slot.cache.truncate_stateless(keep)?;
-            slot.cached_tokens.truncate(keep);
-            if !done {
-                act.pld_miss = i == 0;
-                act.pending_token = Some(v_tok);
-            }
-            return Ok(Some(done));
-        }
-        slot.cached_tokens.push(v_tok);
-    }
-    spec.record(act, src, draft.len(), draft.len());
-    act.pld_miss = false;
-    act.next_logits = Some(all_logits.try_slice(0, draft.len(), draft.len() + 1)?);
-    Ok(Some(false))
+    super::spec_sidecar::verify(spec, model, tok, stop_ids, vocab_trie, slot, act, sampled, src, &draft, metrics)
 }
 
 /// Batched decode path: propose drafts for plain 1-token decode slots `cands = (slot_idx, sampled)`
 /// (strictly increasing `slot_idx`). Returns one (possibly empty) draft per candidate.
 pub(super) fn propose_batch_drafts(
     spec: &SpecCtx<'_>, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>, slots: &mut [EngineSlot],
-    cands: &[(usize, u32)],
+    cands: &[(usize, u32)], active_slots: usize,
 ) -> Result<Vec<Vec<u32>>> {
     let src = spec.batch_source();
     let mut out = vec![Vec::new(); cands.len()];
@@ -631,9 +624,12 @@ pub(super) fn propose_batch_drafts(
         };
         rest = next_rest;
         offset = idx + 1;
-        let k = match slot.active.as_ref() {
-            Some(act) => spec.k_max(slot, act, src),
-            None => 0,
+        let k = if let Some(mut act) = slot.active.take() {
+            let k = spec.k_max(slot, &mut act, src, active_slots);
+            slot.active = Some(act);
+            k
+        } else {
+            0
         };
         if k == 0 {
             continue;

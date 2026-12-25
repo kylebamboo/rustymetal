@@ -9,6 +9,7 @@ pub(crate) mod cascade;
 mod generate;
 mod policy;
 pub mod pruned_head;
+pub mod sidecar;
 mod weights;
 
 pub(crate) use pruned_head::DraftLogitsMode;
@@ -19,7 +20,7 @@ pub use policy::{
     DEFAULT_MTP_DEPTH_FLOOR, DEFAULT_MTP_MIN_ACCEPT, DEPTH_EMA_ALPHA, DEPTH_HYSTERESIS_UP_FACTOR,
     DraftPolicy, MTP_DWELL_STEPS, MTP_HYSTERESIS_UPDATES, MTP_MAX_EWMA_DEPTH, MTP_REPROBE_INTERVAL,
     MTP_WARMUP_STEPS, MtpRequestStats, adaptive_single_mtp_k,
-    adaptive_single_mtp_k_with_min_accept, ewma_depth_cap,
+    adaptive_single_mtp_k_with_min_accept, bounded_depth_cap, ewma_depth_cap,
 };
 pub use pruned_head::{
     DEFAULT_AUTO_BLOCK_COUNT, DEFAULT_PRUNED_HEAD_FILENAME, PRUNED_HEAD_BLOCK_SIZE,

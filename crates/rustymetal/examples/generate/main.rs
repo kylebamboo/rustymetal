@@ -31,7 +31,7 @@ pub fn fuse_adapter_into(dir: impl AsRef<std::path::Path>, model: &mut LlamaMode
 }
 
 fn inline_mtp_legal(args: &cli::GenerateArgs) -> bool {
-    args.adapter.is_none() && args.fuse_adapter.is_none() && args.draft_model_path.is_none()
+    args.adapter.is_none() && args.fuse_adapter.is_none() && args.draft_model_path.is_none() && args.draft_head_path.is_none()
 }
 
 fn apply_generate_tuned_spec(args: &mut cli::GenerateArgs, knobs: &TunedServeKnobs) -> (bool, Vec<String>) {
@@ -65,7 +65,7 @@ fn apply_generate_tuned_kv(
                 KvChoice::F16 => (None, "none"),
                 KvChoice::Tq4 => (Some(KvQuant::Tq4), "tq4"),
             };
-            let can_quantize = args.draft_model_path.is_none()
+            let can_quantize = args.draft_model_path.is_none() && args.draft_head_path.is_none()
                 && args.mtp_draft_k.is_none_or(|k| k == 0)
                 && !model.arch_caps().kv.bypass_tq4_to_latent;
             if (quant.is_none() || can_quantize)
@@ -103,10 +103,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (tuned_spec, mut applied_knobs) = tune.serve_knobs.as_ref().map_or(
         (false, Vec::new()), |knobs| apply_generate_tuned_spec(&mut parsed, knobs),
     );
+    if let Some(path) = parsed.draft_model_path.as_deref()
+        && rustymetal::mtp::sidecar::SidecarDraftHead::recognizes(std::path::Path::new(path))?
+    {
+        parsed.draft_head_path = parsed.draft_model_path.take();
+    }
     let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0) || !inline_mtp_legal(&parsed);
     let model_path = std::path::PathBuf::from(&parsed.dir);
     let dir = model_path.as_path();
-    if parsed.wsp_patch.is_some()
+    if parsed.draft_head_path.is_none() && parsed.wsp_patch.is_some()
         && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(dir)
     {
         eprintln!("error: {msg}");
@@ -137,14 +142,18 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
     if let Some(wp) = &parsed.wsp_patch {
-        rustymetal::wsp::apply_wsp_patch_file_with_routed_experts(
-            &mut model,
-            dir,
-            std::path::Path::new(wp),
-            parsed.allow_routed_experts,
-        )?;
+        if parsed.draft_head_path.is_some() {
+            rustymetal::wsp::apply_draft_target_patch(
+                &mut model, dir, std::path::Path::new(wp),
+                parsed.adapter.as_deref().map(std::path::Path::new), parsed.allow_routed_experts,
+            )?;
+        } else {
+            rustymetal::wsp::apply_wsp_patch_file_with_routed_experts(
+                &mut model, dir, std::path::Path::new(wp), parsed.allow_routed_experts,
+            )?;
+        }
     }
-    if let Some(a) = &parsed.adapter {
+    if let Some(a) = &parsed.adapter && (parsed.draft_head_path.is_none() || parsed.wsp_patch.is_none()) {
         rustymetal::lora::LoraAdapter::load_into(a, &mut model)?;
     }
     if let Some(f) = &parsed.fuse_adapter {
@@ -319,6 +328,19 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         parsed.max_new,
     )?;
 
+    let sidecar = parsed.draft_head_path.as_ref().map(|path| {
+        use rustymetal::mtp::sidecar::SidecarDraftHead;
+        if let Err(e) = SidecarDraftHead::validate_target(&model, cache.config()) {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        SidecarDraftHead::load(
+            std::path::Path::new(path), &model, &tok, parsed.pruned_draft_head, None,
+        ).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+    });
     let draft_model = if let Some(ref dpath) = parsed.draft_model_path {
         let ddir = std::path::Path::new(dpath.as_str());
         let mut dm = if ddir.extension().is_some_and(|e| e == "gguf") {
@@ -368,7 +390,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             }
         }
     };
-    let (out, mtp_acc, mtp_prop, spec_label) = if let Some(ref dm) = draft_model {
+    let (out, mtp_acc, mtp_prop, spec_label) = if let Some(head) = sidecar.as_ref() {
+        let (toks, accepted, proposed) = rustymetal::mtp::sidecar::generate(
+            head, &model, &mut cache, &ids, parsed.max_new, &stop,
+            &parsed.params, &mut sampler_state, parsed.seed, parsed.draft_k, parsed.draft_p_min,
+            parsed.mtp_min_accept, parsed.spec_max_ctx, &mut on_tok,
+        )?;
+        (toks, accepted, proposed, "Sidecar")
+    } else if let Some(ref dm) = draft_model {
         let (toks, stats) = rustymetal::spec::generate_speculative_chain(
             &model, &mut cache, dm, parsed.kv.for_draft(), &ids, parsed.max_new, &stop,
             &parsed.params, &mut sampler_state, Key::new(parsed.seed), parsed.draft_k, &mut on_tok,

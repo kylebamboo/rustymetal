@@ -498,6 +498,10 @@ impl PrunedDraftHead {
         }
     }
 
+    pub(super) fn weight_arrays(&self, arrays: &mut Vec<Array>) {
+        super::lin_arrays(&self.head, arrays);
+    }
+
     /// Project hidden states `[..., D]` -> `[..., K_sub]`.
     pub fn forward_with(&self, x: &Array, mm: MatmulImpl) -> Result<Array> {
         self.head.forward_with(x, mm)

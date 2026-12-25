@@ -48,8 +48,8 @@ fn mtp_min_accept_cli_refuses_invalid_and_accepts_valid_range() {
 
     for good in ["0.0", "0.12", "0.5", "1.0"] {
         for (label, args) in [
-            ("serve", vec!["serve", "--port", "0", "--mtp-min-accept", good, missing]),
-            ("generate", vec!["generate", "--mtp-min-accept", good, missing, "hi"]),
+            ("serve", vec!["serve", "--port", "0", "--mtp", "2", "--mtp-min-accept", good, missing]),
+            ("generate", vec!["generate", "--mtp", "2", "--mtp-min-accept", good, missing, "hi"]),
         ] {
             let (code, stderr) = run_bin(&args);
             assert_ne!(

@@ -447,6 +447,16 @@ pub(super) fn step_slot(
     slot_idx: usize,
     act: &mut ActiveJob,
 ) -> Result<bool> {
+    if let Some(head) = spec.sidecar
+        && !act.spec_stats.sidecar_checked
+    {
+        head.check_adapter(model)?;
+        act.spec_stats.sidecar_checked = true;
+        act.spec_stats.sidecar = Some(Box::default());
+    }
+    if spec.sidecar.is_some() {
+        slots[slot_idx].cache.set_mtp_capture(true);
+    }
     let mtp_head = model
         .mtp_head()
         .filter(|_| mtp_draft_k > 0 && model.adapter.is_none());
@@ -470,8 +480,11 @@ pub(super) fn step_slot(
             let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
             let logits = model.forward(chunk, &mut slot.cache, true)?;
             let ch_hc = slot.cache.qwen4_last_res_hc.take();
-            let new_last_hc =
-                super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?;
+            let new_last_hc = if spec.sidecar.is_some() {
+                super::spec_sidecar::last_hidden(ch_hc, None)?
+            } else {
+                super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?
+            };
             {
                 let mut roots = slot.cache.arrays();
                 if let Some(ms) = slot.mtp_state.as_ref() {
@@ -571,22 +584,26 @@ pub(super) fn step_slot(
                 batch_in.push(ftok);
             }
             let next = model.forward(&batch_in, &mut slot.cache, true)?;
-            let ff_last_hc = match (
-                mtp_head,
-                slot.mtp_state.as_mut(),
-                slot.mtp_last_hc.as_ref(),
-                slot.cache.qwen4_last_res_hc.take(),
-            ) {
-                (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
-                    if ms.len() + 1 == slot.cached_tokens.len() =>
-                {
-                    Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &batch_in, ms)?)
-                }
-                (_, ms_opt, _, _) => {
-                    if let Some(ms) = ms_opt {
-                        ms.clear();
+            let ff_last_hc = if spec.sidecar.is_some() {
+                super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), None)?
+            } else {
+                match (
+                    mtp_head,
+                    slot.mtp_state.as_mut(),
+                    slot.mtp_last_hc.as_ref(),
+                    slot.cache.qwen4_last_res_hc.take(),
+                ) {
+                    (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
+                        if ms.len() + 1 == slot.cached_tokens.len() =>
+                    {
+                        Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &batch_in, ms)?)
                     }
-                    None
+                    (_, ms_opt, _, _) => {
+                        if let Some(ms) = ms_opt {
+                            ms.clear();
+                        }
+                        None
+                    }
                 }
             };
             {
@@ -610,7 +627,7 @@ pub(super) fn step_slot(
     // Lossless `0-ULP` MTP speculative verification (Qwen4, DeepSeek2 / GLM, GLM-5).
     if allow_spec_lookup
         && let Some(done) = mtp_step::mtp_verify_step(
-            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, active_slots, pruned_draft_head, mtp_head, rem_budget, slot, act, sampled, Some(&sched.metrics),
+            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, active_slots, spec, pruned_draft_head, mtp_head, rem_budget, slot, act, sampled, Some(&sched.metrics),
         )?
     {
         return Ok(done);
@@ -618,34 +635,40 @@ pub(super) fn step_slot(
 
     // Generic speculation (draft model / n-gram lookup); with an MTP head it runs on the steps
     // where MTP did not draft, and the MTP state then follows the committed tokens.
-    if allow_spec_lookup && !slot.cache.has_recurrent_state() && rem_budget > 1 {
+    if allow_spec_lookup && (spec.sidecar.is_some() || !slot.cache.has_recurrent_state()) && rem_budget > 1 {
         let is_moe = model.config.moe.is_some();
         let n0 = slot.cached_tokens.len();
         if let Some(done) =
-            super::spec::single_slot_step(spec, model, tok, stop_ids, vocab_trie, is_moe, slot, act, sampled, Some(&sched.metrics))?
+            super::spec::single_slot_step(spec, model, tok, stop_ids, vocab_trie, is_moe, slot, act, sampled, Some(&sched.metrics), active_slots)?
         {
-            mtp_step::sync_mtp_after_spec(model, mtp_head, slot, n0)?;
+            if spec.sidecar.is_none() {
+                mtp_step::sync_mtp_after_spec(model, mtp_head, slot, n0)?;
+            }
             return Ok(done);
         }
     }
 
     let next = model.forward(&[sampled], &mut slot.cache, true)?;
-    let single_lhc = match (
-        mtp_head,
-        slot.mtp_state.as_mut(),
-        slot.mtp_last_hc.as_ref(),
-        slot.cache.qwen4_last_res_hc.take(),
-    ) {
-        (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
-            if ms.len() + 1 == slot.cached_tokens.len() =>
-        {
-            Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &[sampled], ms)?)
-        }
-        (_, ms_opt, _, _) => {
-            if let Some(ms) = ms_opt {
-                ms.clear();
+    let single_lhc = if spec.sidecar.is_some() {
+        super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), None)?
+    } else {
+        match (
+            mtp_head,
+            slot.mtp_state.as_mut(),
+            slot.mtp_last_hc.as_ref(),
+            slot.cache.qwen4_last_res_hc.take(),
+        ) {
+            (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
+                if ms.len() + 1 == slot.cached_tokens.len() =>
+            {
+                Some(mtp.advance_prefill_chunk(model, Some(prev), &ch_hc, &[sampled], ms)?)
             }
-            None
+            (_, ms_opt, _, _) => {
+                if let Some(ms) = ms_opt {
+                    ms.clear();
+                }
+                None
+            }
         }
     };
     {

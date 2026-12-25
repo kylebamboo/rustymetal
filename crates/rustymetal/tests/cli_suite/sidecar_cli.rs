@@ -1,0 +1,221 @@
+use super::run_code;
+
+#[test]
+fn sidecar_cli_refuses_conflicts_and_orphan_speculative_controls() {
+    for sub in ["serve", "generate"] {
+        for (args, message) in [
+            (
+                &["--draft-head", "draft", "--mtp", "2"][..],
+                "--draft-head cannot be combined with --mtp K > 0 or --draft-model",
+            ),
+            (
+                &["--draft-head", "draft", "--draft-model", "other"][..],
+                "--draft-head cannot be combined with --mtp K > 0 or --draft-model",
+            ),
+            (
+                &["--spec-max-ctx", "65536"][..],
+                "--spec-max-ctx requires --draft-head, --draft-model or --mtp K > 0",
+            ),
+            (
+                &["--draft-max", "4"][..],
+                "--draft-max requires --draft-head, --draft-model or --mtp K > 0",
+            ),
+            (
+                &["--draft-p-min", "0.5"][..],
+                "--draft-p-min requires --draft-head, --draft-model or --mtp K > 0",
+            ),
+            (
+                &["--mtp-min-accept", "0.2"][..],
+                "--mtp-min-accept requires --draft-head, --draft-model or --mtp K > 0",
+            ),
+            (
+                &["--pruned-draft-head", "off"][..],
+                "--pruned-draft-head requires --draft-head, --draft-model or --mtp K > 0",
+            ),
+        ] {
+            let mut argv = vec![sub];
+            argv.extend(args);
+            argv.extend(if sub == "serve" {
+                &["/tmp/target"][..]
+            } else {
+                &["/tmp/target", "hi"][..]
+            });
+            let (code, _, stderr) = run_code(&argv);
+            assert_eq!(code, Some(2), "{argv:?}: {stderr}");
+            assert!(stderr.contains(message), "{argv:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn sidecar_cli_wsp_additive_adapter_parity_and_saved_head_refusal() -> rustymetal::Result<()> {
+    use crate::{TmpPath, write_tiny_model};
+    use rustymetal::lora::{LoraAdapter, LoraConfig};
+    use rustymetal::nn::LlamaModel;
+    use rustymetal::wsp::{EditOp, WeightEditSession};
+    use rustymetal::{Array, Device};
+
+    let tmp = TmpPath::dir("sidecar-cli", "artifacts");
+    let model_dir = tmp.join("target");
+    write_tiny_model(&model_dir);
+    let model = model_dir.to_str().unwrap();
+    let fixture = tmp.join("data.jsonl");
+    std::fs::write(&fixture, "{\"text\":\"abcdabcdabcdabcd\"}\n").unwrap();
+    let draft_path = tmp.join("draft");
+    let draft = draft_path.to_str().unwrap();
+    let (code, _, stderr) = run_code(&[
+        "draft-train",
+        "--cpu",
+        "--model",
+        model,
+        "--data",
+        fixture.to_str().unwrap(),
+        "--out",
+        draft,
+        "--steps",
+        "2",
+        "--top-k",
+        "4",
+        "--shortlist-k",
+        "16",
+        "--lr",
+        "0.0003",
+        "--quant-out",
+        "bf16",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stderr.matches("grad_norm=").count(), 2, "{stderr}");
+
+    let mut target = LlamaModel::load(&model_dir, Device::Cpu)?;
+    let mut edit = WeightEditSession::new(&target)?;
+    edit.apply(
+        &mut target,
+        &EditOp::ScaleAttentionHead {
+            layer: 0,
+            head: 0,
+            scale: 0.5,
+        },
+    )?;
+    let patch_file = tmp.join("edits.json");
+    std::fs::write(&patch_file, edit.edits_json()).unwrap();
+    let patch = patch_file.to_str().unwrap();
+    let mut additive = LoraAdapter::new(
+        &target,
+        LoraConfig {
+            r: 2,
+            ..Default::default()
+        },
+    )?;
+    let mut params = additive.params();
+    for b in params.iter_mut().skip(1).step_by(2) {
+        *b = Array::scalar(0.125, Device::Cpu)?
+            .try_broadcast_to(b.shape())?
+            .try_copy()?;
+    }
+    additive.set_params(params)?;
+    let additive_dir = tmp.join("additive");
+    additive.save(&additive_dir)?;
+    let adapter = additive_dir.to_str().unwrap();
+    let base = [
+        "generate",
+        "--cpu",
+        "--no-mtp",
+        "--wsp-patch",
+        patch,
+        "--adapter",
+        adapter,
+        "--temp",
+        "0",
+        model,
+        "abc",
+        "12",
+    ];
+    let (code, expected, stderr) = run_code(&base);
+    assert_eq!(code, Some(0), "{stderr}");
+    let mut argv = vec!["generate", "--draft-head", draft, "--draft-p-min", "0"];
+    argv.extend(&base[1..]);
+    let (code, actual, stderr) = run_code(&argv);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(actual, expected);
+
+    let saved_dir = tmp.join("saved");
+    let saved = LoraAdapter::new(
+        &target,
+        LoraConfig {
+            r: 2,
+            modules_to_save: vec!["lm_head".into()],
+            ..Default::default()
+        },
+    )?;
+    saved.save(&saved_dir)?;
+    let (code, _, stderr) = run_code(&[
+        "generate",
+        "--cpu",
+        "--draft-head",
+        draft,
+        "--adapter",
+        saved_dir.to_str().unwrap(),
+        model,
+        "abc",
+        "12",
+    ]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("draft head: adapter_saved_digest mismatch"),
+        "{stderr}"
+    );
+
+    let (code, _, stderr) = run_code(&["generate", "--cpu", "--draft-head", model, model, "abc"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--draft-head requires a rustymetal.draft_head sidecar"),
+        "{stderr}"
+    );
+    let (code, actual, stderr) = run_code(&[
+        "generate",
+        "--cpu",
+        "--wsp-patch",
+        patch,
+        "--adapter",
+        adapter,
+        "--temp",
+        "0",
+        "--draft-model",
+        draft,
+        "--draft-p-min",
+        "0",
+        model,
+        "abc",
+        "12",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn sidecar_daemon_dry_run_preserves_draft_head_passthrough() {
+    let tmp = crate::TmpPath::dir("sidecar-daemon", "root");
+    let model = tmp.join("target");
+    crate::write_tiny_model(&model);
+    let (code, stdout, stderr) = run_code(&[
+        "daemon",
+        "start",
+        "--dry-run",
+        model.to_str().unwrap(),
+        "--",
+        "--draft-head",
+        "/tmp/draft.gguf",
+        "--spec-max-ctx",
+        "131072",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("--draft-head") && stdout.contains("/tmp/draft.gguf"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("--spec-max-ctx") && stdout.contains("131072"),
+        "{stdout}"
+    );
+}

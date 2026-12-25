@@ -91,6 +91,8 @@ advanced / research options:
   --pruned-draft-head-table PATH   Explicit RMVF frequency table path (default: <model_dir>/mtp_vocab_freq.bin)
   -md, --draft-model, --model-draft PATH  Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
                                    (lossless; refuses explicit --mtp K > 0; refused for hybrid/recurrent targets)
+  --draft-head PATH               Target-conditioned sidecar artifact (also auto-detected by --draft-model)
+  --spec-max-ctx N                Maximum context eligible for speculative verification
   --draft-max, --draft-k N         Max draft tokens per verify step (1..=16, default: 4; alias --spec-draft-n-max)
   --draft-min N                    Skip speculation when the draft is shorter than N (default: 0)
   --draft-p-min P                  Stop drafting when the draft's top-token probability < P (default: 0.75)
@@ -306,5 +308,80 @@ mod tests {
             resolve_api_key(Some("cli-secret".into()), None),
             Some("cli-secret".into())
         );
+    }
+}
+
+pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, has_draft: bool, seen_flags: &[String]) {
+    if cfg.draft_head.is_some() && (has_draft || cfg.mtp_draft_k.is_some_and(|k| k > 0)) {
+        eprintln!("--draft-head cannot be combined with --mtp K > 0 or --draft-model");
+        std::process::exit(2);
+    }
+    if cfg.draft_head.is_none() && !has_draft && !cfg.mtp_draft_k.is_some_and(|k| k > 0)
+        && let Some(flag) = seen_flags.iter().find(|f| matches!(
+            f.as_str(), "--draft-max" | "--draft-k" | "--draft" | "--draft-n" | "--spec-draft-n-max"
+                | "--draft-p-min" | "--spec-draft-p-min" | "--mtp-min-accept" | "--pruned-draft-head" | "--spec-max-ctx"
+        ))
+    {
+        eprintln!("{flag} requires --draft-head, --draft-model or --mtp K > 0");
+        std::process::exit(2);
+    }
+    if cfg.mtp_draft_k.is_some_and(|k| k > 0)
+        && seen_flags.iter().any(|f| matches!(f.as_str(), "--draft-p-min" | "--spec-draft-p-min"))
+    {
+        cfg.mtp_draft_p_min = cfg.spec.draft_p_min;
+    }
+}
+
+pub(super) fn resolve_spec_headroom(
+    cfg: &mut rustymetal::serve::ServeConfig, path: &Path, model: &rustymetal::nn::LlamaModel,
+    draft: Option<&rustymetal::nn::LlamaModel>,
+) {
+    let extra = if let Some(head) = cfg.draft_head.as_deref() {
+        rustymetal::mtp::sidecar::SidecarDraftHead::artifact_bytes(head).unwrap_or(0)
+            .saturating_add((4 << 20) * cfg.slots as u64)
+    } else {
+        draft.map_or(0, |m| m.weight_bytes() as u64)
+    };
+    cfg.resolve_spec_headroom(path, model, extra);
+}
+
+pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rustymetal::serve::ModelEntryConfig>) -> rustymetal::Result<()> {
+    let sidecar = models.iter().any(|m| {
+        m.serve.draft_head.is_some() || m.draft_path.as_deref().is_some_and(|path| {
+            rustymetal::mtp::sidecar::SidecarDraftHead::recognizes(path).unwrap_or(false)
+        })
+    });
+    match rustymetal::serve::serve_router_blocking(cfg, models) {
+        Err(e) if sidecar => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        result => result,
+    }
+}
+
+pub(super) fn resolve_sidecar_path(
+    cfg: &mut rustymetal::serve::ServeConfig, draft: &mut Option<String>,
+) -> rustymetal::Result<()> {
+    if let Some(path) = draft.as_deref()
+        && rustymetal::mtp::sidecar::SidecarDraftHead::recognizes(Path::new(path))?
+    {
+        cfg.draft_head = draft.take().map(Into::into);
+    }
+    Ok(())
+}
+
+pub(super) fn run_single_server(
+    listener: std::net::TcpListener, model: &rustymetal::nn::LlamaModel, draft: Option<&rustymetal::nn::LlamaModel>,
+    tok: &rustymetal::tokenizer::Tokenizer, cfg: rustymetal::serve::ServeConfig,
+) -> rustymetal::Result<()> {
+    let sidecar = cfg.draft_head.is_some();
+    match rustymetal::serve::serve_with_listener_spec(listener, model, draft, tok, cfg, None) {
+        Err(e) if sidecar => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        Ok((_handle, result)) => result,
+        Err(e) => Err(e),
     }
 }

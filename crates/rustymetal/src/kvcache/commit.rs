@@ -4,7 +4,7 @@
 use super::{KvCache, KvGraphUndo, KvPlane, NewKv, NewLinear, checkpoint};
 use crate::alloc::Storage;
 use crate::array::{Array, Prim};
-use crate::{Device, Dtype};
+use crate::{Device, Dtype, Error, Result};
 use std::sync::{Arc, Weak};
 
 /// Weak handle to an evaluated buffer before a chunk (used by `checkpoint.rs` rollback).
@@ -78,6 +78,20 @@ fn single_layers(new: Vec<Option<(Array, Array)>>) -> NewKv {
 }
 
 impl KvCache {
+    pub(crate) fn new_draft_ring(rows: u32) -> Self {
+        let mut cache = Self::new(1, super::KvCacheConfig {
+            store_dtype: Some(crate::Dtype::BF16),
+            ..Default::default()
+        });
+        cache.layer_layouts[0] = super::LayerLayout::SwaRing { window: rows, ring: rows };
+        cache.reserve(rows as usize);
+        cache
+    }
+
+    pub(crate) fn attend_draft_ring(&self, q: &Array, k: &Array, v: &Array, scale: f32) -> Result<(Array, super::KvLayer)> {
+        self.attend_window_mode(0, q, k, v, scale, self.slot_layout(0).window, crate::AttnImpl::Exact, false)
+    }
+
     pub(crate) fn commit(&mut self, new: NewKv, linear: NewLinear, t: usize) {
         self.commit_spec(new, linear, t, Vec::new());
     }
@@ -100,6 +114,7 @@ impl KvCache {
                 lazy_keep: Vec::new(),
                 qwen4_ple_conv: Vec::new(),
                 qwen4_prev_tokens: Vec::new(),
+                inkling2_conv: Vec::new(),
             })
         } else {
             None
@@ -158,6 +173,7 @@ impl KvCache {
                 lazy_keep: Vec::new(),
                 qwen4_ple_conv: spec_ple,
                 qwen4_prev_tokens: spec_prev_toks,
+                inkling2_conv: Vec::new(),
             })
         } else {
             None
@@ -177,6 +193,32 @@ impl KvCache {
         self.inkling2_conv = conv;
         self.spec_steps = None;
         self.len += t;
+    }
+
+    pub(crate) fn commit_inkling2_speculative(
+        &mut self, kv: Vec<Option<(Array, Array)>>, histories: Vec<Option<Array>>, t: usize, history: usize,
+    ) -> Result<()> {
+        let mut windows = Vec::with_capacity(t + 1);
+        for boundary in 0..=t {
+            windows.push(histories.iter().map(|slot| {
+                let rows = slot.as_ref().ok_or_else(|| {
+                    Error::Internal("missing Inkling 2 speculative shortconv history".into())
+                })?;
+                rows.try_slice(1, boundary, boundary + history).map(Some)
+            }).collect::<Result<Vec<_>>>()?);
+        }
+        let live = windows[t].iter().map(|a| a.as_ref().map(Array::try_copy).transpose()).collect::<Result<_>>()?;
+        let base_len = self.len;
+        self.commit_inkling2(kv, live, t);
+        self.spec_steps = Some(checkpoint::KvSpecSteps {
+            base_len,
+            linear: Vec::new(),
+            lazy_keep: histories.into_iter().flatten().collect(),
+            qwen4_ple_conv: Vec::new(),
+            qwen4_prev_tokens: Vec::new(),
+            inkling2_conv: windows,
+        });
+        Ok(())
     }
 
     /// Lightweight pre-graph-construction snapshot so a lazy `forward` / `forward_tapped` whose

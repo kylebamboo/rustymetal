@@ -50,6 +50,7 @@ struct RuntimeStatic {
     mtp_min_accept: f32,
     pruned_draft_head: Option<Arc<crate::mtp::PrunedDraftHead>>,
     spec_cfg: SpecConfig,
+    sidecar: Option<Arc<crate::mtp::sidecar::SidecarDraftHead>>,
 }
 
 /// Owned GPU-thread runtime for one loaded model.
@@ -71,7 +72,7 @@ impl ModelRuntime {
         let mut kv_cfg = bundle.kv_config;
         let prefill_chunk = cfg.prefill_chunk.max(1);
         kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
-        let mtp_draft_k = if bundle.draft.is_some() {
+        let mtp_draft_k = if bundle.draft.is_some() || bundle.sidecar.is_some() {
             0
         } else {
             bundle.model.effective_mtp_draft_k(cfg.mtp_draft_k)
@@ -111,6 +112,7 @@ impl ModelRuntime {
             mtp_min_accept: cfg.mtp_min_accept,
             pruned_draft_head: bundle.pruned_draft_head,
             spec_cfg: cfg.spec,
+            sidecar: bundle.sidecar,
         };
         let state = {
             let ctx = build_ctx(&bundle.model, bundle.draft.as_ref(), &bundle.tok, &bundle.sched, &meta);
@@ -154,6 +156,8 @@ fn build_ctx<'a>(
         pruned_draft_head: meta.pruned_draft_head.as_deref(),
         spec: SpecCtx {
             draft,
+            sidecar: meta.sidecar.as_deref(),
+            min_accept: meta.mtp_min_accept,
             cfg: meta.spec_cfg,
             counters: sched.spec_counters_ref(),
             target_vocab: model.config.vocab_size,
