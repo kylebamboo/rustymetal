@@ -14,3 +14,7 @@ mod mla_attention;
 mod mla_decode_splitk;
 mod rope_scaling;
 mod tq4_kv_s3;
+
+#[path = "../support/swa_ring_fixture.rs"]
+mod swa_ring_fixture;
+mod tq16_verify_and_overflow_boundaries;
