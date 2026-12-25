@@ -22,6 +22,21 @@
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
+### Tokenizer loading and decoding
+
+- `Tokenizer::from_file` requires valid UTF-8 JSON in `tokenizer.json`. It reads adjacent
+  `tokenizer_config.json` for optional chat metadata. Unreadable or malformed sidecar JSON is
+  ignored, and individual fields with unsupported shapes are skipped. Lexical encoding is still
+  available when chat metadata is missing.
+- HF byte-level BPE requires unsigned vocabulary and added-token IDs below `2^24`, with no ID
+  shared by distinct token strings. Added tokens need nonempty string content. Each merge must
+  name two vocabulary pieces whose concatenation is also in the vocabulary. Duplicate pairs are
+  rejected. GGUF `gpt2` also rejects malformed or duplicate merge entries and empty special tokens.
+  If present, `tokenizer.ggml.token_type` must contain one `i32` per vocabulary entry.
+- `decode_bytes` and `token_piece_bytes` preserve raw bytes, including incomplete UTF-8 sequences.
+  `decode` assembles the sequence and replaces invalid UTF-8 with `U+FFFD`. All three APIs return
+  `Error::InvalidArgument` for unknown token IDs, including when `skip_special_tokens` is set.
+
 ## Generating text
 
 The `generate` example is the quickest way in:

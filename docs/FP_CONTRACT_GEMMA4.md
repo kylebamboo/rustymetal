@@ -441,7 +441,12 @@ Prompts with image spans return `Error::Unsupported`.
    `token_to_id`, its token ID is emitted directly; otherwise the chunk is split into UTF-8
    codepoints, merged by `(rank, left_pos)` over `tokenizer.ggml.merges`, and mapped through
    `token_to_id`, falling back per byte to `<0xXX>` uppercase hex tokens when a symbol is absent.
-4. **Decoding**: `<0xXX>` byte tokens emit raw byte `0xXX`; normal tokens replace `"▁"` with `' '`.
+4. **Decoding**: `<0xXX>` byte tokens emit raw byte `0xXX`, and normal tokens replace `"▁"` with
+   `' '`. `token_piece_bytes` and `decode_bytes` preserve partial UTF-8 sequences. `decode`
+   replaces invalid UTF-8 with `U+FFFD` after assembling the sequence.
+
+The GGUF loader requires `tokenizer.ggml.merges` to be an array of strings. It rejects duplicate
+entries, entries without an ASCII space separator, and entries with an empty left piece.
 
 **Hugging Face `tokenizer.json` (`Tokenizer::from_file`, `tokenizer/load.rs` + `tokenizer/spm_bpe.rs`)**
 — the same model loaded from the HF file rather than the GGUF metadata:

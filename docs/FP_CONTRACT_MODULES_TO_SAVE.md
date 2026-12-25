@@ -49,10 +49,12 @@ and an f32 master weight `master` stored in `LoraAdapter`:
   (`docs/LORA_INTEROP.md`): `base_model.model.{prefix}layers.{i}.input_layernorm.weight`,
   `...post_attention_layernorm.weight`, `...self_attn.q_norm.weight`, `...self_attn.k_norm.weight`,
   `base_model.model.{prefix}norm.weight`, and `base_model.model.lm_head.weight`.
-- **Fail-closed installation and restoration:** `LoraAdapter::load_into(dir, &mut model)` restores
-  any previously attached adapter's original base weights first, then loads the new adapter and
-  installs `R_dt(master)` into `model` (so loading a plain LoRA adapter after a `modules_to_save`
-  adapter restores the base norms/`lm_head` bit for bit). `LoraAdapter::detach_from(&mut model)`
+- **Fail-closed installation and restoration:** `LoraAdapter::load_into(dir, &mut model)` loads the
+  new adapter and prepares its installation before detaching the current adapter. A load or
+  preparation error leaves the attached adapter and model weights in place. Detachment restores
+  the original base weights before installation writes `R_dt(master)` for the new adapter.
+  Loading plain LoRA after a `modules_to_save` adapter therefore restores the base norms/`lm_head`
+  bit for bit. `LoraAdapter::detach_from(&mut model)`
   detaches the adapter and restores original base weights (slots whose installed weight is not in
   `model`, such as a clone attached without `install_into`, are dropped without restoring).
   `install_into(model)` installs and attaches, detaching (and restoring) any attached adapter
