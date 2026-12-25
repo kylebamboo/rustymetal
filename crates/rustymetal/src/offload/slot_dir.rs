@@ -39,6 +39,15 @@ struct SlotMeta {
     pinned_step: u64, // 0 = never pinned; active steps strictly in 1..=u64::MAX
 }
 
+impl SlotMeta {
+    const FREE: Self = Self {
+        key: None,
+        tier: Tier::Free,
+        last_touch_tick: 0,
+        pinned_step: 0,
+    };
+}
+
 /// Completed slot resolution mapping each requested expert to its physical slot index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotBatchResolution {
@@ -125,15 +134,7 @@ impl MoeSlotDirectory {
     pub fn with_initial_step_id(n_slots: usize, initial_step_id: u64) -> Self {
         let protected_cap = (n_slots * 3) / 4;
         Self {
-            slots: vec![
-                SlotMeta {
-                    key: None,
-                    tier: Tier::Free,
-                    last_touch_tick: 0,
-                    pinned_step: 0,
-                };
-                n_slots
-            ],
+            slots: vec![SlotMeta::FREE; n_slots],
             index: BTreeMap::new(),
             tick: 1,
             step_id: initial_step_id,
@@ -276,18 +277,8 @@ impl MoeSlotDirectory {
                         capacity: self.slots.len(),
                     },
                 )?;
-                if let Some(old_key) = self.slots[victim].key.take() {
-                    if self.slots[victim].tier == Tier::Protected {
-                        self.protected_count = self.protected_count.saturating_sub(1);
-                    }
-                    self.index.remove(&old_key);
-                }
-                self.slots[victim] = SlotMeta {
-                    key: None,
-                    tier: Tier::Free,
-                    last_touch_tick: 0,
-                    pinned_step: cur_step,
-                };
+                self.clear_slot(victim);
+                self.slots[victim].pinned_step = cur_step;
                 reserved_misses.insert(ek, victim);
                 misses_to_load.push((ek, victim));
                 slot_ids.push(victim);
@@ -304,31 +295,15 @@ impl MoeSlotDirectory {
     /// Two-phase Phase 2 (success): publish loaded miss slots into `Probation` and `index`.
     pub fn commit_loaded_slots(&mut self, batch: PendingSlotBatch) {
         for (ek, slot) in batch.misses_to_load {
-            let t = self.bump_tick();
-            self.slots[slot] = SlotMeta {
-                key: Some(ek),
-                tier: Tier::Probation,
-                last_touch_tick: t,
-                pinned_step: batch.cur_step,
-            };
-            self.index.insert(ek, slot);
+            self.occupy_slot(ek, slot, batch.cur_step);
         }
     }
 
     /// Two-phase Phase 2 (error rollback): revert reserved/failed miss slots to `Free` and keep
     /// them absent from `index` so half-written bytes can never be served as a warm hit.
     pub fn rollback_misses(&mut self, batch: PendingSlotBatch) {
-        for (ek, slot) in batch.misses_to_load {
-            self.index.remove(&ek);
-            if self.slots[slot].tier == Tier::Protected {
-                self.protected_count = self.protected_count.saturating_sub(1);
-            }
-            self.slots[slot] = SlotMeta {
-                key: None,
-                tier: Tier::Free,
-                last_touch_tick: 0,
-                pinned_step: 0,
-            };
+        for (_, slot) in batch.misses_to_load {
+            self.clear_slot(slot);
         }
     }
 
@@ -345,12 +320,7 @@ impl MoeSlotDirectory {
 
     /// Clear all slot metadata and indices (used on `Decode -> Prefill` and mid-prefill errors).
     pub fn clear_all(&mut self) {
-        self.slots.fill(SlotMeta {
-            key: None,
-            tier: Tier::Free,
-            last_touch_tick: 0,
-            pinned_step: 0,
-        });
+        self.slots.fill(SlotMeta::FREE);
         self.index.clear();
         self.protected_count = 0;
     }
@@ -362,12 +332,7 @@ impl MoeSlotDirectory {
                 if self.slots[slot].tier == Tier::Protected {
                     self.protected_count = self.protected_count.saturating_sub(1);
                 }
-                self.slots[slot] = SlotMeta {
-                    key: None,
-                    tier: Tier::Free,
-                    last_touch_tick: 0,
-                    pinned_step: 0,
-                };
+                self.slots[slot] = SlotMeta::FREE;
             }
         }
     }
@@ -395,18 +360,37 @@ impl MoeSlotDirectory {
                     layer,
                     expert: e as u16,
                 };
-                if let Some(old) = self.slots[slot].key.take() {
-                    self.index.remove(&old);
-                }
-                let t = self.bump_tick();
-                self.slots[slot] = SlotMeta {
-                    key: Some(ek),
-                    tier: Tier::Probation,
-                    last_touch_tick: t,
-                    pinned_step: 0,
-                };
-                self.index.insert(ek, slot);
+                self.occupy_slot(ek, slot, 0);
             }
+        }
+    }
+
+    fn clear_slot(&mut self, slot: usize) {
+        let old = std::mem::replace(&mut self.slots[slot], SlotMeta::FREE);
+        if let Some(key) = old.key
+            && self.index.get(&key) == Some(&slot)
+        {
+            self.index.remove(&key);
+        }
+        if old.tier == Tier::Protected {
+            self.protected_count = self.protected_count.saturating_sub(1);
+        }
+    }
+
+    fn occupy_slot(&mut self, key: ExpertKey, slot: usize, pinned_step: u64) {
+        let last_touch_tick = self.bump_tick();
+        self.clear_slot(slot);
+        self.slots[slot] = SlotMeta {
+            key: Some(key),
+            tier: Tier::Probation,
+            last_touch_tick,
+            pinned_step,
+        };
+        if let Some(prev_slot) = self.index.insert(key, slot)
+            && prev_slot != slot
+        {
+            // The replacement owns the lookup now. Retire the old physical slot.
+            self.clear_slot(prev_slot);
         }
     }
 

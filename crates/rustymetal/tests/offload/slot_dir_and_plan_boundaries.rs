@@ -259,6 +259,149 @@ fn key(layer: u16, expert: u16) -> ExpertKey {
     ExpertKey { layer, expert }
 }
 
+fn assert_slot_bijection(dir: &MoeSlotDirectory) {
+    let state = dir.snapshot();
+    let mut occupied = 0;
+    let mut protected = 0;
+    for (slot, &(key, tier, tick, _)) in state.slots.iter().enumerate() {
+        if let Some(key) = key {
+            assert!([1, 2].contains(&tier));
+            assert_eq!(state.index.get(&key), Some(&slot));
+            occupied += 1;
+            protected += usize::from(tier == 2);
+        } else {
+            assert_eq!((tier, tick), (0, 0));
+        }
+    }
+    assert_eq!(state.index.len(), occupied);
+    assert_eq!(state.protected_count, protected);
+}
+
+#[test]
+fn duplicate_prefill_layer_keeps_one_warm_entry_after_new_expert() {
+    let repeated = ExpertKey {
+        layer: 3,
+        expert: 0,
+    };
+    let new = ExpertKey {
+        layer: 5,
+        expert: 0,
+    };
+    let mut dir = MoeSlotDirectory::new(2);
+    dir.seed_prefill_banks(Some((3, 0)), Some((3, 1)), 1);
+    assert!(
+        dir.slot_of(repeated).is_some(),
+        "prefill did not seed the repeated layer"
+    );
+
+    dir.acquire_layer_batch(&[new]).unwrap();
+
+    assert_eq!(
+        dir.resident_count(),
+        2,
+        "inserting a second distinct expert dropped the seeded expert's lookup: {:?}",
+        dir.snapshot(),
+    );
+    assert!(
+        dir.acquire_layer_batch(&[repeated, new])
+            .unwrap()
+            .misses_to_load
+            .is_empty()
+    );
+}
+
+#[test]
+fn disjoint_duplicate_prefill_banks_free_superseded_slots() {
+    for experts in [1, 3] {
+        let n = usize::from(experts);
+        let mut dir = MoeSlotDirectory::new(2 * n);
+        dir.seed_prefill_banks(Some((3, 0)), Some((3, n)), n);
+        assert_slot_bijection(&dir);
+        assert_eq!(dir.snapshot().slots[..n], vec![(None, 0, 0, 0); n]);
+
+        let warm: Vec<_> = (0..experts).map(|e| key(3, e)).collect();
+        let fill: Vec<_> = (0..experts).map(|e| key(5, e)).collect();
+        assert_eq!(
+            dir.acquire_layer_batch(&fill).unwrap().slot_ids,
+            (0..n).collect::<Vec<_>>()
+        );
+        let mut request = warm;
+        request.push(key(6, 0));
+        let batch = dir.acquire_layer_batch(&request).unwrap();
+        assert_eq!(batch.slot_ids, (n..2 * n).chain([0]).collect::<Vec<_>>());
+        assert_eq!(batch.misses_to_load, [(key(6, 0), 0)]);
+        assert_slot_bijection(&dir);
+    }
+}
+
+#[test]
+fn overlapping_prefill_banks_preserve_bijection_through_slot_transitions() {
+    for (layer, first, second) in [(3, 0, 1), (3, 1, 0), (4, 0, 1), (4, 1, 0)] {
+        let mut dir = MoeSlotDirectory::new(3);
+        dir.seed_prefill_banks(Some((3, first)), Some((layer, second)), 2);
+        let warm = [key(layer, 0), key(layer, 1)];
+        let mut expected = BTreeMap::from([(warm[0], second), (warm[1], second + 1)]);
+        if layer != 3 {
+            let survivor = u16::from(first > second);
+            expected.insert(key(3, survivor), first + usize::from(survivor));
+        }
+        assert_eq!(dir.snapshot().index, expected);
+        assert_slot_bijection(&dir);
+
+        assert!(
+            dir.acquire_layer_batch(&warm)
+                .unwrap()
+                .misses_to_load
+                .is_empty()
+        );
+        assert_eq!(dir.snapshot().protected_count, 2);
+        assert_slot_bijection(&dir);
+        dir.invalidate_keys(&warm[..1]);
+        assert_eq!(dir.snapshot().protected_count, 1);
+        assert_slot_bijection(&dir);
+
+        let miss = key(5, 0);
+        let pending = dir.reserve_layer_batch(&[miss, warm[1]]).unwrap();
+        let victim = if layer == 3 { 0 } else { second };
+        assert_eq!(pending.misses_to_load, [(miss, victim)]);
+        assert_slot_bijection(&dir);
+        dir.rollback_misses(pending);
+        assert_eq!(dir.snapshot().slots[victim], (None, 0, 0, 0));
+        assert_eq!(dir.slot_of(warm[1]), Some(second + 1));
+        assert_slot_bijection(&dir);
+    }
+}
+
+#[test]
+fn commit_retires_displaced_protected_slots() {
+    let repeated = key(3, 0);
+    let other = key(4, 0);
+    let mut dir = MoeSlotDirectory::new(3);
+    let pending = dir.reserve_layer_batch(&[repeated]).unwrap();
+    dir.seed_prefill_banks(Some((4, 0)), Some((3, 1)), 1);
+    dir.acquire_layer_batch(&[repeated, other]).unwrap();
+    assert_eq!(dir.snapshot().protected_count, 2);
+
+    dir.commit_loaded_slots(pending);
+    let state = dir.snapshot();
+    assert_eq!(state.index, BTreeMap::from([(repeated, 0)]));
+    assert_eq!(state.slots[1], (None, 0, 0, 0));
+    assert_eq!(state.protected_count, 0);
+    assert_slot_bijection(&dir);
+}
+
+#[test]
+fn rollback_preserves_an_index_entry_owned_by_another_slot() {
+    let repeated = key(3, 0);
+    let mut dir = MoeSlotDirectory::new(2);
+    let pending = dir.reserve_layer_batch(&[repeated]).unwrap();
+    dir.seed_prefill_banks(None, Some((3, 1)), 1);
+
+    dir.rollback_misses(pending);
+    assert_eq!(dir.slot_of(repeated), Some(1));
+    assert_slot_bijection(&dir);
+}
+
 #[test]
 fn slot_seeding_and_empty_reservations_preserve_index_consistency() {
     let hit = key(3, 0);
