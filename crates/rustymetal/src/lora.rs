@@ -42,8 +42,10 @@ pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
 
 mod active;
 mod adapter;
+mod batch;
 pub mod checkpoint;
 mod config;
+mod delta_norm;
 mod dora;
 mod ffn;
 mod gguf;
@@ -59,7 +61,11 @@ pub use active::{
     clear_adapter_override, override_adapter, override_lowrank_overlay,
 };
 pub use adapter::*;
+pub(crate) use batch::target_nlls;
+pub use batch::{Batch, LOSS_CHUNK_ROWS, LOSS_CHUNK_ROWS_FORCE, LossChunkRowsForce, batch_loss, batch_nll_sum, completion_mask, loss, loss_with_dropout};
 pub use config::*;
+pub use delta_norm::{DeltaNormClamp, DeltaNormMode};
+pub(crate) use delta_norm::DeltaNormSummary;
 pub use dora::{
     DORA_NORM_CHUNK_ROWS, DORA_NORM_CHUNK_ROWS_FORCE, dora_normed_warning,
     dora_rmsnorm_followed_targets, is_rmsnorm_followed,

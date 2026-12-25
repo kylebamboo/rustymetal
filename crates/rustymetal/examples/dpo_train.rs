@@ -10,7 +10,7 @@ use rustymetal::dpo::{
     preference_batch_loss, save_ref_cache_atomic,
 };
 use rustymetal::lora::{
-    Ia3Config, LoraAdapter, LoraConfig, TrainShape, estimate_memory, estimate_memory_for,
+    DeltaNormClamp, DeltaNormMode, Ia3Config, LoraAdapter, LoraConfig, TrainShape, estimate_memory, estimate_memory_for,
     parse_merge_dtype, save_merged_checkpoint,
 };
 use rustymetal::nn::LlamaModel;
@@ -60,6 +60,8 @@ training & optimiser options:
   --data FILE.jsonl                JSONL {\"prompt\": ..., \"chosen\": ..., \"rejected\": ...} (default: 3 built-in triples)
   --steps N                        AdamW optimiser steps (default: 60)
   --lr X                           Peak AdamW learning rate (default: 5e-5)
+  --max-lora-frob X                Clamp each proposed LoRA delta to this finite positive threshold
+  --max-lora-frob-mode abs|rms     Clamp metric (default: abs; rms divides by sqrt(output width))
   --lr-schedule KIND               constant | cosine | linear decay after warmup (default: constant)
   --warmup-steps W                 Linear warmup steps from lr/W to lr (default: 0)
   --min-lr M                       Floor learning rate at final decay step (default: 0.0)
@@ -104,7 +106,7 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--ref-from-init-adapter] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--ref-from-init-adapter] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -221,6 +223,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
     let mut seen_flags = Vec::<String>::new();
 
+    let (mut max_lora_frob, mut frob_mode) = (None, None);
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         if a.starts_with("--") {
@@ -275,6 +278,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
             "--steps" => steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
             "--lr" => lr = num(val("a number")) as f32,
+            "--max-lora-frob" => {
+                max_lora_frob = Some(val("a finite positive number").parse::<f32>().map_err(|_| {
+                    Error::InvalidArgument("--max-lora-frob must be a finite number > 0".into())
+                })?);
+            }
+            "--max-lora-frob-mode" => frob_mode = Some(val("abs or rms").parse::<DeltaNormMode>()?),
             "--lr-schedule" => sched_kind = val("constant, cosine, or linear").parse()?,
             "--warmup-steps" => warmup_steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
             "--min-lr" => min_lr = num(val("a number")) as f32,
@@ -358,6 +367,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--init-adapter loads an existing adapter and cannot be combined with adapter-creation flags (--rank, --alpha, --dora, --ia3, --rslora, --dropout, --seed, --targets, --layers, --train-norms, --train-lm-head, --modules-to-save, --feedforward-modules, --rank-pattern, --alpha-pattern)".into(),
         ));
     }
+    if frob_mode.is_some() && max_lora_frob.is_none() {
+        return Err(Error::InvalidArgument("--max-lora-frob-mode requires --max-lora-frob".into()));
+    }
+    if use_ia3 && max_lora_frob.is_some() {
+        return Err(Error::InvalidArgument("--max-lora-frob cannot be combined with --ia3".into()));
+    }
+    let delta_norm_clamp = max_lora_frob.map(|tau| DeltaNormClamp::new(tau, frob_mode.unwrap_or_default())).transpose()?;
     rustymetal::lora::check_ia3_cli_flags(use_ia3, seen_flags.iter().map(String::as_str))?;
     if cfg.dora_skip_normed && !cfg.use_dora {
         return Err(Error::InvalidArgument("--dora-skip-normed requires --dora".into()));
@@ -548,7 +564,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         .unwrap_or(0);
     let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
     model.checkpoint_every = checkpoint_every;
-    let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+    let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?
+        .with_delta_norm_clamp(delta_norm_clamp);
     let mut step0_refs = None;
     if let Some(cache_path_str) = &cache_ref_logprobs {
         check_cached_dynamic_ntk_schedule(&model, &pairs, batch, accum, steps)?;
@@ -613,13 +630,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         let dt = ts.elapsed().as_secs_f64();
         total_rows += rows;
         eprintln!(
-            "step {s:4}  pairs {:3}  lr {:8.2e}  loss {:8.4}  margin {:+7.3}  acc {:5.1}%  grad_norm {:8.4}  {:6.0} ms",
+            "step {s:4}  pairs {:3}  lr {:8.2e}  loss {:8.4}  margin {:+7.3}  acc {:5.1}%  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms",
             st.pairs,
             step_lr,
             st.loss,
             st.margin,
             st.reward_acc * 100.0,
             st.grad_norm,
+            st.max_lora_frob,
+            st.max_lora_rms_frob,
+            st.clamped_lora_modules,
             dt * 1e3
         );
         if s == 0 && let Some(t) = &tracer {

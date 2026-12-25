@@ -238,7 +238,34 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
 
 ---
 
-## 4. Test & Mutation Obligations
+## 4. Low-rank delta norm and symmetric clamp
+
+After AdamW proposes the next LoRA factors, compute the F32 Gram matrices
+`G_A = A @ A^T` and `G_B = B^T @ B`. Reduce the elementwise product over both rank axes
+with the fixed-tree sum, then take `abs(scale) * sqrt(max(trace, +0.0))`. Map a
+negative infinite trace to positive infinity before the square root so the finite
+update check also catches negative overflow. This gives the Frobenius norm of the low-rank additive delta without materializing `B @ A`. Use the
+module's live forward scale (including rsLoRA and per-module rank/alpha). Row-normalized
+RMS divides by `sqrt(d_out)`. Packed MoE computes both norms independently for each expert.
+The two reported maxima describe the proposed factors before clamping.
+
+An optional finite positive threshold `tau` caps the absolute or row-normalized norm.
+For each matrix or expert, compute `rho = min(1, tau / max(metric, 1e-30))` and multiply both
+factors by `sqrt(rho)`. The count measures matrices or experts with `rho < 1`. DoRA
+recomputes its denominator from the resulting factors. The clamp leaves the AdamW
+moments and proposed DoRA magnitude untouched. IA³ and full-rank saved modules are
+excluded from the norm and clamp.
+
+Both trainers evaluate the norm summaries, factors, and optimizer state in the same
+update evaluation. A non-finite Frobenius maximum aborts before parameters, optimizer
+state, or the dropout counter are committed. With the clamp disabled, finite updates
+retain their prior loss and parameter bits (0 ULP). Trace-Gram and dense-delta norms
+agree to relative error `<= 1e-5` in the fixtures, with exact positive zero for `B = 0`.
+The clamp fixtures use the same relative tolerance for the resulting norm and A/B balance.
+
+---
+
+## 5. Test & Mutation Obligations
 
 - **LoRA+:** `ratio == 1.0` bit-identical to baseline `LoraTrainer`; `ratio == 16.0` steps `B` at
   `16 * lr` while `A`, DoRA `m`, IA³ `l`, and `modules_to_save` masters step at `1 * lr`; `GPU == CPU`

@@ -290,7 +290,14 @@ impl FullTrainer {
         all.extend([loss, &norm]);
         all.extend(opt.state());
         crate::eval(&all)?;
-        let stats = StepStats { loss: scalar_value(loss)?, grad_norm: scalar_value(&norm)?, targets };
+        let stats = StepStats {
+            loss: scalar_value(loss)?,
+            grad_norm: scalar_value(&norm)?,
+            targets,
+            max_lora_frob: 0.0,
+            max_lora_rms_frob: 0.0,
+            clamped_lora_modules: 0,
+        };
         if !stats.loss.is_finite() || !stats.grad_norm.is_finite() {
             return Err(Error::Internal(format!(
                 "full_train: non-finite loss or grad_norm (loss={}, grad_norm={})",

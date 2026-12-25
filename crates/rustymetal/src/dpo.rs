@@ -222,4 +222,10 @@ pub struct DpoStepStats {
     pub margin: f32,
     pub reward_acc: f32,
     pub pairs: usize,
+    /// Largest proposed absolute low-rank delta norm, before clamping.
+    pub max_lora_frob: f32,
+    /// Largest proposed row-normalized low-rank delta norm, before clamping.
+    pub max_lora_rms_frob: f32,
+    /// Number of clamped matrices or individual expert slices.
+    pub clamped_lora_modules: usize,
 }

@@ -4,7 +4,7 @@
 use super::loss::{pair_nll_sums, preference_loss_terms, ref_pair_nll_sums, side_nll_sums, terms_from_nlls};
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
 use crate::grad::{value_and_grad, vjp};
-use crate::lora::{Trainable, leaf_ids, scalar_value, trainable, widen_saved_grads};
+use crate::lora::{DeltaNormClamp, DeltaNormSummary, Trainable, leaf_ids, scalar_value, trainable, widen_saved_grads};
 use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
@@ -35,6 +35,7 @@ pub struct DpoTrainer {
     pub opt: AdamW,
     pub config: DpoConfig,
     loraplus_lr_ratio: f32,
+    delta_norm_clamp: Option<DeltaNormClamp>,
     accum: Option<DpoAccum>,
     dropout_step: u32,
     ref_cache: Option<(Array, Array)>,
@@ -51,7 +52,7 @@ impl DpoTrainer {
         if lr_mults.iter().any(|&c| c != 1.0) {
             opt.set_lr_mults(lr_mults)?;
         }
-        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, accum: None, dropout_step: 0, ref_cache: None })
+        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0, ref_cache: None })
     }
 
     /// Attach precomputed base-model reference NLL sums `(ref_w, ref_l)` (`F32 [N]` each) for DPO.
@@ -129,6 +130,22 @@ impl DpoTrainer {
         self.opt.lr = lr;
     }
 
+    /// Configure an optional symmetric low-rank delta clamp.
+    pub fn with_delta_norm_clamp(mut self, clamp: Option<DeltaNormClamp>) -> Self {
+        self.set_delta_norm_clamp(clamp);
+        self
+    }
+
+    /// Set the clamp used on subsequent optimizer updates.
+    pub fn set_delta_norm_clamp(&mut self, clamp: Option<DeltaNormClamp>) {
+        self.delta_norm_clamp = clamp;
+    }
+
+    /// Return the current clamp, or `None` for telemetry only.
+    pub fn delta_norm_clamp(&self) -> Option<DeltaNormClamp> {
+        self.delta_norm_clamp
+    }
+
     pub fn loraplus_lr_ratio(&self) -> f32 {
         self.loraplus_lr_ratio
     }
@@ -177,7 +194,10 @@ impl DpoTrainer {
         let mut opt = self.opt.clone();
         let mut new_masters = opt.step(&t.masters, grads)?;
         let new_saved_masters = new_masters.split_off(t.n_lora);
-        let new_lora = new_masters;
+        let mut new_lora = new_masters;
+        let delta = DeltaNormSummary::build(
+            model.adapter.as_ref(), &mut new_lora, model.device, self.delta_norm_clamp,
+        )?;
         let new_model_ws: Vec<Array> = new_saved_masters
             .iter()
             .zip(&t.saved_dtypes)
@@ -194,22 +214,29 @@ impl DpoTrainer {
             .collect();
         all.extend([loss, &norm]);
         all.extend(opt.state());
+        all.extend(delta.roots());
         crate::eval(&all)?;
+        let loss = scalar_value(loss)?;
+        let grad_norm = scalar_value(&norm)?;
+        if !loss.is_finite() || !grad_norm.is_finite() {
+            return Err(Error::Internal(format!(
+                "dpo_train: non-finite loss or grad_norm (loss={}, grad_norm={})",
+                loss, grad_norm
+            )));
+        }
+        let (max_lora_frob, max_lora_rms_frob, clamped_lora_modules) = delta.read()?;
         let stats = DpoStepStats {
-            loss: scalar_value(loss)?,
-            grad_norm: scalar_value(&norm)?,
+            loss,
+            grad_norm,
             chosen_reward: rs.rw_mean,
             rejected_reward: rs.rl_mean,
             margin: rs.rw_mean - rs.rl_mean,
             reward_acc: rs.reward_acc,
             pairs: rs.pairs,
+            max_lora_frob,
+            max_lora_rms_frob,
+            clamped_lora_modules,
         };
-        if !stats.loss.is_finite() || !stats.grad_norm.is_finite() {
-            return Err(Error::Internal(format!(
-                "dpo_train: non-finite loss or grad_norm (loss={}, grad_norm={})",
-                stats.loss, stats.grad_norm
-            )));
-        }
         let mut ad = model.adapter.take().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
         let res = ad.apply_updated_params(new_lora, new_saved_masters, new_model_ws, model);
         model.adapter = Some(ad);
@@ -613,6 +640,23 @@ mod tests {
             ),
             other => panic!("{label}: expected Error::Internal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dpo_trainer_refuses_nonfinite_proposed_lora_norm_with_rollback() -> Result<()> {
+        let mut model = tiny_model(Device::Cpu)?;
+        model.adapter = Some(LoraAdapter::new(&model, LoraConfig { r: 2, ..Default::default() })?);
+        let mut trainer = DpoTrainer::new(&model, DpoConfig::default(), 1e20, 0.0)?;
+        let before = snapshot(&model, &trainer)?;
+        let t = trainable(&model)?;
+        let loss = Array::scalar(1.5, model.device)?;
+        let grad = Array::scalar(0.1, model.device)?;
+        let grads = t.masters.iter().map(|p| grad.try_broadcast_to(p.shape())).collect::<Result<Vec<_>>>()?;
+        let rewards = RewardStats { rw_mean: 0.0, rl_mean: 0.0, reward_acc: 0.5, pairs: 1 };
+        let err = trainer.update(&mut model, &t, &loss, &grads, rewards).unwrap_err();
+        assert!(matches!(err, Error::Internal(msg) if msg.starts_with("non-finite max_lora_frob")));
+        assert_eq!(snapshot(&model, &trainer)?, before);
+        Ok(())
     }
 
     #[test]

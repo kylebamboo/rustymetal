@@ -556,7 +556,7 @@ fn dpo_cli_attached_cache_checks_step0_before_training_or_export() {
     assert!(ok && log.contains("ref logprobs: cache hit"), "{log}");
 }
 
-fn write_dpo_cli_tokenizer(model_dir: &Path) {
+pub(super) fn write_dpo_cli_tokenizer(model_dir: &Path) {
     fs::write(
         model_dir.join("tokenizer.json"),
         r#"{"version":"1.0","model":{"type":"BPE","vocab":{"<unk>":0,"a":1,"b":2,"c":3,"d":4,"e":5,"f":6},"merges":[]},
