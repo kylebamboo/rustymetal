@@ -7,7 +7,6 @@
 use super::{DsaIndexShareCache, dsa_sparse_mla, mhc_pre_mix_mode, mhc_sinkhorn_post_mix_mode};
 use crate::deepseek2::{DeepSeek2Config, MlaQueryProj};
 use crate::kvcache::{KvCache, NewLinear};
-use crate::linear::LinearState;
 use crate::nn::{FeedForward, Linear, LlamaModel, RmsNorm};
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 
@@ -283,20 +282,6 @@ pub struct Glm5Extra {
     pub mtp: Option<Box<super::mtp::Glm5MtpHead>>,
 }
 
-impl Glm5KdaBlock {
-    fn forward_with_spec(
-        &self,
-        h_in: &Array,
-        prev_state: Option<&LinearState>,
-        mm: crate::MatmulImpl,
-        fast: bool,
-        capture_spec: bool,
-    ) -> Result<(Array, LinearState, Option<Vec<LinearState>>)> {
-        super::mix::kda_forward_with_spec(self, h_in, prev_state, mm, fast, capture_spec)
-    }
-}
-
-
 impl Glm5DsaIndexer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn select_for_mtp(
@@ -492,7 +477,9 @@ fn forward_hidden_until(
         let attn_out = match &layer.mixer {
             Glm5Mixer::Kda(kda) => {
                 let prev = cache.as_deref().and_then(|ca| ca.linear_state(slot));
-                let (out, st, step_sts) = kda.forward_with_spec(&h_in, prev, mm, fast, capture_spec)?;
+                let feats = super::mix::kda_features(kda, &h_in, mm)?;
+                let (gated, st, step_sts) = super::mix::kda_recur(kda, &feats, prev, fast, capture_spec)?;
+                let out = crate::nn::adapt::adapt_kda_o_proj(model, step.phys_layer, &kda.o_proj, &gated, mm)?;
                 new_lin[slot] = Some(st);
                 if let Some(sts) = step_sts {
                     for (st_i, s) in sts.into_iter().enumerate() {
@@ -613,7 +600,7 @@ fn forward_hidden_until(
                     mm.matmul(&o_lat, &dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?
                 };
                 let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, h * d_v])?;
-                dsa.o_proj.forward_with(&o_flat, mm)?
+                crate::nn::adapt::adapt_o_proj(model, step.phys_layer, &dsa.o_proj, &o_flat, mm)?
             }
         };
 
@@ -635,7 +622,13 @@ fn forward_hidden_until(
         };
         let ffn_out = {
             let _reap_blk = crate::prune::reap_collect::enter_block(step.phys_layer);
-            layer.mlp.forward_with(&layer.post_attn_norm.forward(&ffn_in)?, mm)?
+            crate::nn::adapt::adapt_ffn_direct(
+                model,
+                step.phys_layer,
+                &layer.mlp,
+                &layer.post_attn_norm.forward(&ffn_in)?,
+                mm,
+            )?
         };
         x_streams = match ffn_post_c {
             Some((h_post, h_res)) => {

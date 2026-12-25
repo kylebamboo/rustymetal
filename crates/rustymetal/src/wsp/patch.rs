@@ -1,11 +1,11 @@
 //! Read-only in-memory `--wsp-patch <edits.json|session.json|edit.safetensors>` overlay loader
 //! (`docs/FP_CONTRACT_WSP.md` §11.3, §12.6).
 //!
-//! Runtime hot-load alignment: always extend existing `--wsp-patch` (with follow-up serve flags
-//! `--wsp-scale` / `--wsp-loop-scale` / `--wsp-coda-scale`) rather than adding a competing
-//! `--lowrank-edit` flag.
+//! Runtime hot-load alignment: always extend existing `--wsp-patch` (with serve flags
+//! `--wsp-scale` / `--wsp-loop-scale` / `--wsp-coda-scale` / `--wsp-mtp-scale`).
 
 use super::atomic_io::{MAX_WSP_JSON_BYTES, read_bounded_file, read_bounded_utf8};
+use super::discover_format::LOWRANK_EDIT_FORMAT_VERSION;
 use super::edit_bundle::{EditRegionScale, parse_edit_bundle_safetensors};
 use super::identity::MAX_W0_CONFIG_BYTES;
 use super::mutate::detach_mapped_float_wsp_targets_for;
@@ -19,7 +19,9 @@ use super::state::{ParsedSessionState, SESSION_JSON_FORMAT, check_w0_identity_ma
 use crate::finetune::export::{is_inkling2_hf_config, is_quantized_or_mixed_hf_dir};
 use crate::json::{self, Json};
 use crate::nn::LlamaModel;
+use crate::safetensors::parse_header_from_file;
 use crate::{Error, Result};
+use std::ops::Range;
 use std::path::Path;
 
 /// Verbatim refusal for `--wsp-patch` on GGUF or non-Inkling-2 quantized checkpoints.
@@ -32,6 +34,179 @@ pub const WSP_PATCH_SESSION_MUTEX_ERR: &str = "--wsp-patch cannot combine with -
 /// Verbatim refusal for combining `--wsp-patch` and `--save-merged` on `lora-train`.
 pub const WSP_PATCH_SAVE_MERGED_ERR: &str =
     "--wsp-patch cannot be combined with --save-merged yet; export patched base via rustymetal wsp apply-edits first";
+
+/// Verbatim refusal when `--wsp-*scale` is passed without `--wsp-patch` on the CLI.
+pub const WSP_SCALES_REQUIRE_PATCH_CLI_ERR: &str =
+    "serve: --wsp-scale / --wsp-loop-scale / --wsp-coda-scale / --wsp-mtp-scale require --wsp-patch";
+
+/// Verbatim refusal when `--wsp-*scale` is passed with a JSON `--wsp-patch`.
+pub const WSP_SCALES_REQUIRE_SAFETENSORS_ERR: &str =
+    "serve: --wsp-scale / --wsp-loop-scale / --wsp-coda-scale / --wsp-mtp-scale require a .safetensors --wsp-patch bundle";
+
+/// Verbatim refusal when `--allow-routed-experts` is passed with a `wsp-lowrank-edit-v1` bundle.
+pub const WSP_ALLOW_ROUTED_LOWRANK_ERR: &str =
+    "serve: --allow-routed-experts does not apply to wsp-lowrank-edit-v1 overlays";
+
+/// Verbatim refusal when a `wsp-lowrank-edit-v1` `--wsp-patch` is combined with `--lora`.
+pub const WSP_LOWRANK_LORA_MUTEX_ERR: &str =
+    "serve: wsp-lowrank-edit-v1 --wsp-patch cannot be combined with --lora in this build";
+
+/// Verbatim refusal when an in-place `--wsp-patch` caller receives a `wsp-lowrank-edit-v1` bundle.
+pub const WSP_LOWRANK_INPLACE_REFUSED_ERR: &str =
+    "wsp-lowrank-edit-v1 overlays require non-mutating M5 lora mount (supported on rustymetal serve; use rustymetal wsp apply-edits for offline shard patching)";
+
+/// Header-classified `--wsp-patch` file format (`parse_header_from_file`, zero `mmap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WspPatchKind {
+    LowRankEditV1,
+    EditBundleSafetensors,
+    Json,
+}
+
+impl WspPatchKind {
+    /// Classify `path` without `mmap`ping tensor payloads.
+    pub fn detect(path: &Path) -> Result<Self> {
+        if !is_safetensors_ext(path) {
+            return Ok(Self::Json);
+        }
+        let (_data_start, _tensors, raw_meta) = parse_header_from_file(path)?;
+        if raw_meta
+            .iter()
+            .any(|(k, v)| k == "rustymetal.format" && v == LOWRANK_EDIT_FORMAT_VERSION)
+        {
+            Ok(Self::LowRankEditV1)
+        } else {
+            Ok(Self::EditBundleSafetensors)
+        }
+    }
+}
+
+/// Optional per-region scale overrides for `.safetensors` `--wsp-patch` bundles.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WspScaleArgs {
+    pub scale: Option<f64>,
+    pub loop_scale: Option<f64>,
+    pub coda_scale: Option<f64>,
+    pub mtp_scale: Option<f64>,
+}
+
+/// Resolved finite per-region scales (`loop`, `coda`, `mtp` default to `default_scale = 1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedWspScales {
+    pub default_scale: f64,
+    pub loop_scale: f64,
+    pub coda_scale: f64,
+    pub mtp_scale: f64,
+}
+
+/// Parse one `--wsp-scale` / `--wsp-loop-scale` / `--wsp-coda-scale` / `--wsp-mtp-scale` value,
+/// refusing non-finite or unparseable input with the pinned diagnostic.
+pub fn parse_wsp_scale_f64(flag: &str, raw: &str) -> Result<f64> {
+    let name = flag.trim_start_matches('-');
+    match raw.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(Error::InvalidArgument(format!(
+            "serve: --{name} must be finite, got \"{raw}\""
+        ))),
+    }
+}
+
+impl WspScaleArgs {
+    pub fn is_any_set(&self) -> bool {
+        self.scale.is_some()
+            || self.loop_scale.is_some()
+            || self.coda_scale.is_some()
+            || self.mtp_scale.is_some()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (flag, val) in [
+            ("wsp-scale", self.scale),
+            ("wsp-loop-scale", self.loop_scale),
+            ("wsp-coda-scale", self.coda_scale),
+            ("wsp-mtp-scale", self.mtp_scale),
+        ] {
+            if let Some(v) = val
+                && !v.is_finite()
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "serve: --{flag} must be finite, got \"{v}\""
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve(&self) -> Result<ResolvedWspScales> {
+        self.validate()?;
+        let base = self.scale.unwrap_or(1.0);
+        Ok(ResolvedWspScales {
+            default_scale: base,
+            loop_scale: self.loop_scale.unwrap_or(base),
+            coda_scale: self.coda_scale.unwrap_or(base),
+            mtp_scale: self.mtp_scale.unwrap_or(base),
+        })
+    }
+}
+
+impl ResolvedWspScales {
+    pub fn as_edit_region_scale(&self, loop_layers: Option<Range<usize>>) -> EditRegionScale {
+        EditRegionScale {
+            default_scale: self.default_scale,
+            loop_layers,
+            loop_scale: self.loop_scale,
+            coda_scale: self.coda_scale,
+            mtp_scale: self.mtp_scale,
+        }
+    }
+
+    /// Narrow `(loop, coda, mtp)` scales to finite `f32`, refusing overflow to infinity.
+    pub fn f32_gains(&self) -> Result<[f32; 3]> {
+        let mut out = [0.0f32; 3];
+        for (slot, (flag, val)) in out.iter_mut().zip([
+            ("wsp-loop-scale", self.loop_scale),
+            ("wsp-coda-scale", self.coda_scale),
+            ("wsp-mtp-scale", self.mtp_scale),
+        ]) {
+            let f = val as f32;
+            if !f.is_finite() {
+                return Err(Error::InvalidArgument(format!(
+                    "serve: --{flag} must be finite, got \"{val}\""
+                )));
+            }
+            *slot = if f == 0.0 { 0.0 } else { f };
+        }
+        Ok(out)
+    }
+
+    /// Canonical `f32::to_bits()` for `(loop, coda, mtp)` with `-0.0` normalized to `+0.0`.
+    pub fn normalized_f32_bits(&self) -> Result<[u32; 3]> {
+        let [l, c, m] = self.f32_gains()?;
+        Ok([l.to_bits(), c.to_bits(), m.to_bits()])
+    }
+}
+
+/// Validate `--wsp-patch` kind against `--wsp-*scale`, `--allow-routed-experts`, and `--lora`.
+pub fn validate_wsp_patch_and_scales(
+    kind: WspPatchKind,
+    scales: &WspScaleArgs,
+    allow_routed_experts: bool,
+    has_lora: bool,
+) -> Result<()> {
+    scales.validate()?;
+    if kind == WspPatchKind::Json && scales.is_any_set() {
+        return Err(Error::InvalidArgument(WSP_SCALES_REQUIRE_SAFETENSORS_ERR.into()));
+    }
+    if kind == WspPatchKind::LowRankEditV1 {
+        if allow_routed_experts {
+            return Err(Error::InvalidArgument(WSP_ALLOW_ROUTED_LOWRANK_ERR.into()));
+        }
+        if has_lora {
+            return Err(Error::InvalidArgument(WSP_LOWRANK_LORA_MUTEX_ERR.into()));
+        }
+    }
+    Ok(())
+}
 
 /// Summary returned by [`apply_wsp_patch_file`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +274,7 @@ pub fn apply_wsp_patch_file(
 }
 
 /// Like [`apply_wsp_patch_file`], with explicit [`EditRegionScale`] and `include_mtp` for
-/// `.safetensors` low-rank edit bundles (extending `--wsp-patch` without adding `--lowrank-edit`).
+/// `.safetensors` low-rank edit bundles.
 pub fn apply_wsp_patch_file_with_scale(
     model: &mut LlamaModel,
     model_path: &Path,
@@ -139,6 +314,9 @@ pub fn apply_wsp_patch_file_with_opts(
     include_mtp: bool,
     allow_routed_experts: bool,
 ) -> Result<WspPatchReport> {
+    if is_safetensors_ext(patch_path) && WspPatchKind::detect(patch_path)? == WspPatchKind::LowRankEditV1 {
+        return Err(Error::Unsupported(WSP_LOWRANK_INPLACE_REFUSED_ERR.into()));
+    }
     check_wsp_patch_model_path(model_path)?;
     if model.inkling2.is_none() && model.config.quantization.is_some() {
         return Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()));
@@ -337,5 +515,99 @@ mod tests {
         ] {
             assert!(check_safe_target_name(hazard, true).is_err(), "hazard must stay refused: {hazard}");
         }
+    }
+
+    #[test]
+    fn lowrank_edit_v1_preload_detection_and_inplace_refusal() {
+        use super::*;
+        use crate::wsp::discover_format::{
+            DiscoverRegion, LOWRANK_EDIT_FORMAT_VERSION, LowRankEditMetadata, LowRankEditTarget,
+            LowRankEditV1, save_lowrank_edit_v1_atomic,
+        };
+        use crate::wsp::edit_bundle::EditModule;
+        use crate::tmp_path::TmpPath;
+        use std::collections::BTreeMap;
+
+        let tmp = TmpPath::dir("wsp-patch-detect", "case");
+        let lr_path = tmp.join("lowrank.safetensors");
+        let mut map = BTreeMap::new();
+        map.insert("layer0.self_attn.o_proj".into(), DiscoverRegion::Loop);
+        let edit = LowRankEditV1 {
+            meta: LowRankEditMetadata {
+                format: LOWRANK_EDIT_FORMAT_VERSION.into(),
+                w0_sha256: "a".repeat(64),
+                rank: 2,
+                targets: map,
+                model_arch: "glm_loop".into(),
+                exec_mode: "exact".into(),
+                harmful_sha256: "b".repeat(64),
+                benign_sha256: "c".repeat(64),
+                tokenizer_sha256: "d".repeat(64),
+            },
+            targets: vec![LowRankEditTarget {
+                name: "layer0.self_attn.o_proj".into(),
+                layer: 0,
+                module: EditModule::AttnOut,
+                region: DiscoverRegion::Loop,
+                out_features: 4,
+                in_features: 4,
+                rank: 2,
+                p_f32: vec![0.25; 8],
+                q_f32: vec![-0.5; 8],
+            }],
+        };
+        save_lowrank_edit_v1_atomic(&lr_path, &edit, &[]).unwrap();
+        assert_eq!(WspPatchKind::detect(&lr_path).unwrap(), WspPatchKind::LowRankEditV1);
+
+        let generic_st = tmp.join("generic.safetensors");
+        let raw = crate::safetensors::encode_raw_safetensors(
+            &[("layer0.self_attn.o_proj.P", "F32", &[4, 2][..], &[0u8; 32][..])],
+            &[("factor_layout", "dim_by_r")],
+        )
+        .unwrap();
+        std::fs::write(&generic_st, raw).unwrap();
+        assert_eq!(WspPatchKind::detect(&generic_st).unwrap(), WspPatchKind::EditBundleSafetensors);
+
+        let json_p = tmp.join("edits.json");
+        std::fs::write(&json_p, "{}").unwrap();
+        assert_eq!(WspPatchKind::detect(&json_p).unwrap(), WspPatchKind::Json);
+
+        // Scale parsing & matrix validation.
+        assert_eq!(parse_wsp_scale_f64("wsp-scale", "0.5").unwrap(), 0.5);
+        for raw in ["NaN", "inf", "-inf", "abc"] {
+            let err = parse_wsp_scale_f64("wsp-loop-scale", raw).unwrap_err();
+            let want = format!("serve: --wsp-loop-scale must be finite, got \"{raw}\"");
+            assert!(matches!(err, Error::InvalidArgument(ref m) if m == &want), "{err:?}");
+        }
+        let s = WspScaleArgs { scale: Some(0.5), ..Default::default() };
+        assert!(matches!(
+            validate_wsp_patch_and_scales(WspPatchKind::Json, &s, false, false),
+            Err(Error::InvalidArgument(ref m)) if m == WSP_SCALES_REQUIRE_SAFETENSORS_ERR
+        ));
+        assert!(matches!(
+            validate_wsp_patch_and_scales(WspPatchKind::LowRankEditV1, &s, true, false),
+            Err(Error::InvalidArgument(ref m)) if m == WSP_ALLOW_ROUTED_LOWRANK_ERR
+        ));
+        assert!(matches!(
+            validate_wsp_patch_and_scales(WspPatchKind::LowRankEditV1, &s, false, true),
+            Err(Error::InvalidArgument(ref m)) if m == WSP_LOWRANK_LORA_MUTEX_ERR
+        ));
+
+        // In-place apply_wsp_patch_file_with_opts refuses wsp-lowrank-edit-v1 with exact pinned string.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nanbeige_tiny/model.gguf");
+        let mut model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu).unwrap().load_model().unwrap();
+        let err = apply_wsp_patch_file_with_opts(
+            &mut model,
+            &fixture,
+            &lr_path,
+            &EditRegionScale::default(),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(ref m) if m == WSP_LOWRANK_INPLACE_REFUSED_ERR),
+            "got {err:?}"
+        );
     }
 }

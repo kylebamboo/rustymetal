@@ -116,6 +116,9 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         }
         let own_limits = ["image_min_tokens", "image_max_tokens"].iter().any(|k| item.get(k).is_some_and(|v| !v.is_null()));
         let own_wsp_routed = item.get("wsp_allow_routed_experts").is_some_and(|v| !v.is_null());
+        let own_wsp_scales = ["wsp_scale", "wsp_loop_scale", "wsp_coda_scale", "wsp_mtp_scale"]
+            .iter()
+            .any(|k| item.get(k).is_some_and(|v| !v.is_null()));
         let path_str = opt_str(item, "path")?.ok_or_else(|| {
             Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
         })?;
@@ -145,8 +148,24 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
                     "models[{idx}]: \"wsp_allow_routed_experts\" requires \"wsp_patch\""
                 )));
             }
-            // opt-in inherited from "defaults" only applies to models that have a wsp_patch
+            if own_wsp_scales {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"wsp_scale\" / \"wsp_loop_scale\" / \"wsp_coda_scale\" / \"wsp_mtp_scale\" require \"wsp_patch\""
+                )));
+            }
+            // opt-ins inherited from "defaults" only apply to models that have a wsp_patch
             entry.wsp_allow_routed_experts = false;
+            entry.wsp_scales = Default::default();
+        } else if entry.wsp_scales.is_any_set() {
+            let is_st = entry
+                .wsp_patch
+                .as_ref()
+                .is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("safetensors")));
+            if !is_st {
+                return Err(Error::InvalidArgument(
+                    crate::wsp::WSP_SCALES_REQUIRE_SAFETENSORS_ERR.into(),
+                ));
+            }
         }
         if entry.serve.embeddings_only && entry.draft_path.is_some() {
             return Err(Error::InvalidArgument(format!(
@@ -231,6 +250,10 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--presence-penalty" | "--pres-penalty" => "sampling_defaults.presence_penalty",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
         "--wsp-patch" => "wsp_patch",
+        "--wsp-scale" => "wsp_scale",
+        "--wsp-loop-scale" => "wsp_loop_scale",
+        "--wsp-coda-scale" => "wsp_coda_scale",
+        "--wsp-mtp-scale" => "wsp_mtp_scale",
         "--allow-routed-experts" => "wsp_allow_routed_experts",
         _ => return None,
     })
@@ -492,7 +515,35 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
             }
         }
     }
+    if let Some(v) = obj.get("wsp_scale").filter(|v| !v.is_null()) {
+        entry.wsp_scales.scale = Some(parse_wsp_scale_json(v, "wsp-scale")?);
+    }
+    if let Some(v) = obj.get("wsp_loop_scale").filter(|v| !v.is_null()) {
+        entry.wsp_scales.loop_scale = Some(parse_wsp_scale_json(v, "wsp-loop-scale")?);
+    }
+    if let Some(v) = obj.get("wsp_coda_scale").filter(|v| !v.is_null()) {
+        entry.wsp_scales.coda_scale = Some(parse_wsp_scale_json(v, "wsp-coda-scale")?);
+    }
+    if let Some(v) = obj.get("wsp_mtp_scale").filter(|v| !v.is_null()) {
+        entry.wsp_scales.mtp_scale = Some(parse_wsp_scale_json(v, "wsp-mtp-scale")?);
+    }
     Ok(())
+}
+
+fn parse_wsp_scale_json(v: &Json, flag: &str) -> Result<f64> {
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() {
+            return Ok(f);
+        }
+        return Err(Error::InvalidArgument(format!("serve: --{flag} must be finite, got \"{f}\"")));
+    }
+    if let Some(s) = v.as_str() {
+        return crate::wsp::parse_wsp_scale_f64(flag, s);
+    }
+    Err(Error::InvalidArgument(format!(
+        "serve: --{flag} must be finite, got \"{}\"",
+        v.to_json()
+    )))
 }
 
 fn opt_str(obj: &Json, key: &str) -> Result<Option<String>> {

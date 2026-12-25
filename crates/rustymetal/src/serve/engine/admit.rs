@@ -94,7 +94,7 @@ fn admit_onto_slot(
     ctx: &EngineCtx<'_>, st: &mut EngineState, job: GenerationJob, enqueued_at: Instant, slot_idx: usize, max_reuse: usize,
     admit_i: usize, admit_prompts: &[Vec<u32>],
 ) {
-    let lora_adapter = match ctx.sched.lora.resolve(&job.lora) {
+    let slot_lora = match ctx.sched.lora.resolve_slot(&job.lora) {
         Ok(a) => a,
         Err(e) => {
             let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
@@ -104,17 +104,17 @@ fn admit_onto_slot(
     let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt;
     st.clock += 1;
     crate::serve::ctx_shift::sanitize_slot(&mut st.slots[slot_idx], Some(ctx.sched));
-    // Disk entries are base-model KV: only adapter-free requests may promote them.
+    // Disk entries match the server's static model fingerprint (base or server-wide lowrank overlay).
     if reuse_ok
         && max_reuse > 0
-        && job.lora.is_empty()
+        && job.lora.is_static_model_key()
         && let Some(disk) = st.disk.as_mut()
     {
         let beat = plan_slot_reuse(&st.slots[slot_idx], &job, true).tokens().max(st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora));
         let mtp_cfg = st.slots[slot_idx].mtp_state.is_some().then_some(ctx.kv_cfg.for_draft());
         disk.promote(
             ctx.model, ctx.kv_cfg, mtp_cfg, &mut st.radix, &job.prompt_tokens, max_reuse, beat, st.clock,
-            ctx.sched.radix_owner_id(),
+            ctx.sched.radix_owner_id(), &job.lora,
         );
     }
     let peer_lcp = if reuse_ok && max_reuse > 0 {
@@ -138,12 +138,15 @@ fn admit_onto_slot(
             return;
         }
     };
-    slot.lora = crate::serve::lora_set::SlotLora { key: job.lora.clone(), adapter: lora_adapter };
-    let reused = match crate::serve::radix::resume_mtp(ctx.model, slot) {
-        Ok(()) => slot.cached_tokens.len().min(reused),
-        Err(e) => {
-            let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
-            return;
+    slot.lora = slot_lora;
+    let reused = {
+        let _lora = slot.lora.override_guard();
+        match crate::serve::radix::resume_mtp(ctx.model, slot) {
+            Ok(()) => slot.cached_tokens.len().min(reused),
+            Err(e) => {
+                let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
+                return;
+            }
         }
     };
     // per request, bounded: the prompt plus a small headroom, so the first decode steps never reallocate the stores

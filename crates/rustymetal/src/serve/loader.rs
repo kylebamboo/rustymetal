@@ -356,20 +356,34 @@ pub(crate) fn load_model_bundle(
     let path = cfg.path.as_deref().ok_or_else(|| {
         Error::InvalidArgument(format!("model {:?} has no path configured", cfg.alias))
     })?;
-    if cfg.wsp_patch.is_some() {
-        crate::wsp::check_wsp_patch_model_path(path)?;
+    let has_lora = !cfg.serve.lora.is_empty() || cfg.serve.lora_init_without_apply;
+    if let Some(wp) = cfg.wsp_patch.as_deref() {
+        super::wsp_mount::precheck_serve_wsp_patch(
+            path,
+            wp,
+            &cfg.wsp_scales,
+            cfg.wsp_allow_routed_experts,
+            has_lora,
+        )?;
+    } else if cfg.wsp_scales.is_any_set() {
+        return Err(Error::InvalidArgument(crate::wsp::WSP_SCALES_REQUIRE_PATCH_CLI_ERR.into()));
     }
     // MTP blocks are only loaded when MTP can run (not with `--mtp 0` or a draft model).
     let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some();
     let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;
-    if let Some(wp) = cfg.wsp_patch.as_deref() {
-        crate::wsp::apply_wsp_patch_file_with_routed_experts(
+    let mounted_wsp = if let Some(wp) = cfg.wsp_patch.as_deref() {
+        super::wsp_mount::apply_or_mount_wsp_patch(
             &mut model,
-            path,
+            Some(path),
             wp,
+            &cfg.wsp_scales,
             cfg.wsp_allow_routed_experts,
-        )?;
-    }
+            has_lora,
+            skip_mtp,
+        )?
+    } else {
+        super::wsp_mount::MountedWspPatch { overlay: None, lowrank_tag: None }
+    };
     model.attn_impl = cfg.attn_impl;
     model.matmul_impl = cfg.matmul_impl;
     model.exec_mode = cfg.exec_mode;
@@ -408,7 +422,16 @@ pub(crate) fn load_model_bundle(
         }
         None => None,
     };
-    build_loaded_bundle(cfg, model, draft, (tok, mmproj_bytes), api_key, metrics_enabled, wake_hook)
+    build_loaded_bundle_with_wsp(
+        cfg,
+        model,
+        draft,
+        (tok, mmproj_bytes),
+        mounted_wsp,
+        api_key,
+        metrics_enabled,
+        wake_hook,
+    )
 }
 
 fn load_one(path: &Path, device: crate::Device, f32_residual: bool, skip_mtp: bool) -> Result<(Tokenizer, LlamaModel)> {
@@ -432,7 +455,11 @@ fn load_one(path: &Path, device: crate::Device, f32_residual: bool, skip_mtp: bo
 /// The entry's persistence config with `model_id` filled in when unset: persisted KV (slot files,
 /// the disk prompt cache) is only valid for the same weights, so the identity covers the model
 /// file and every startup adapter (with its scale); an in-memory model is identified by alias.
-fn persist_for(cfg: &ModelEntryConfig, wsp_patch_digest: Option<[u8; 32]>) -> super::PersistConfig {
+fn persist_for(
+    cfg: &ModelEntryConfig,
+    wsp_patch_digest: Option<[u8; 32]>,
+    lowrank_tag: Option<&str>,
+) -> super::PersistConfig {
     let mut persist = cfg.serve.persist.clone();
     if persist.model_id.is_empty() {
         persist.model_id = match cfg.path.as_deref() {
@@ -453,6 +480,11 @@ fn persist_for(cfg: &ModelEntryConfig, wsp_patch_digest: Option<[u8; 32]>) -> su
             persist.model_id.push_str(&tag);
         }
     }
+    if let Some(tag) = lowrank_tag
+        && !persist.model_id.contains(tag)
+    {
+        persist.model_id.push_str(tag);
+    }
     persist
 }
 
@@ -461,8 +493,23 @@ pub(crate) fn build_loaded_bundle(
     cfg: &ModelEntryConfig,
     model: LlamaModel,
     draft: Option<LlamaModel>,
+    (tok, mmproj_bytes): (Tokenizer, u64),
+    api_key: Option<String>,
+    metrics_enabled: bool,
+    wake_hook: Arc<dyn Fn() + Send + Sync>,
+) -> Result<LoadedBundle> {
+    let mounted = super::wsp_mount::MountedWspPatch { overlay: None, lowrank_tag: None };
+    build_loaded_bundle_with_wsp(cfg, model, draft, (tok, mmproj_bytes), mounted, api_key, metrics_enabled, wake_hook)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_loaded_bundle_with_wsp(
+    cfg: &ModelEntryConfig,
+    model: LlamaModel,
+    draft: Option<LlamaModel>,
     // the tokenizer and the size of the mmproj file(s), measured once by the caller (0 without one)
     (tok, mmproj_bytes): (Tokenizer, u64),
+    mounted_wsp: super::wsp_mount::MountedWspPatch,
     api_key: Option<String>,
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
@@ -527,7 +574,7 @@ pub(crate) fn build_loaded_bundle(
     sched.metrics.set_enabled(metrics_enabled);
     sched.set_max_queue_depth(cfg.max_queue_depth);
     sched.set_wake_hook(wake_hook);
-    sched.set_persist(persist_for(cfg, model.wsp_patch_digest));
+    sched.set_persist(persist_for(cfg, model.wsp_patch_digest, mounted_wsp.lowrank_tag.as_deref()));
     sched.set_rewind_options(cfg.serve.effective_rewind_slots(), cfg.serve.effective_rewind_budget_mib());
     let model_dir = model
         .source_dir
@@ -540,7 +587,9 @@ pub(crate) fn build_loaded_bundle(
         cfg.serve.sampling_defaults,
     ));
     super::media::attach_front(&sched, &model, &tok)?;
-    if !cfg.serve.lora.is_empty() {
+    if let Some((key, ov)) = mounted_wsp.overlay {
+        sched.lora.install_lowrank(key, ov)?;
+    } else if !cfg.serve.lora.is_empty() {
         if let Some(arch) = model.adapter_unsupported_arch() {
             return Err(Error::Unsupported(format!("--lora: LoRA adapters are not yet supported on {arch} models")));
         }
@@ -624,124 +673,4 @@ pub(crate) fn build_loaded_bundle(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A split mmproj is charged all its shards, a missing one is an error (not a silent 0), and
-    /// the media store budget is the only other term.
-    #[test]
-    fn vision_bytes_sums_split_projectors_and_refuses_missing_ones() {
-        let dir = std::env::temp_dir().join(format!("rustymetal-vision-bytes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
-        let shard = |i: usize, n: usize| dir.join(format!("mm-{i:05}-of-{n:05}.gguf"));
-        std::fs::write(shard(1, 2), vec![0u8; 1000]).unwrap_or_else(|e| panic!("{e}"));
-        std::fs::write(shard(2, 2), vec![0u8; 500]).unwrap_or_else(|e| panic!("{e}"));
-        let budget = crate::vision::DEFAULT_MEDIA_BUDGET as u64;
-        assert_eq!(mmproj_bytes_budget(true, &[shard(1, 2)]).ok(), Some(1500 + budget));
-        assert_eq!(mmproj_bytes_budget(true, &[]).ok(), Some(budget));
-        assert_eq!(mmproj_bytes_budget(false, &[shard(1, 2)]).ok(), Some(0));
-        assert!(mmproj_bytes_budget(true, &[dir.join("absent.gguf")]).is_err());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Kimi-Linear caches latent K/V on its MLA layers only: the tiny fixture has 2 of 8
-    /// (`kv_lora_rank` 12 + 4 rope dimensions each).
-    #[test]
-    fn mla_kv_budget_counts_only_the_layers_that_cache() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kimi_linear_tiny/model.gguf");
-        assert_eq!(gguf_kv_elems_per_token(&path), Some(2 * (12 + 4)));
-    }
-
-    /// Nanbeige runs its 3 blocks twice with 6 KV slots (2 KV heads, key + value 16 + 16): the header estimate and
-    /// the loaded model's estimate both count 6 layers.
-    #[test]
-    fn looped_model_kv_budget_counts_every_loop() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nanbeige_tiny/model.gguf");
-        assert_eq!(gguf_kv_elems_per_token(&path), Some(6 * 2 * 32));
-        let m = crate::gguf::Gguf::open(&path, crate::Device::Cpu).and_then(|g| g.load_model()).unwrap_or_else(|e| panic!("{e}"));
-        let est = m.kv_estimate(8, 64, &KvCacheConfig::default(), crate::kvcache::KvUse::PromptThenDecode);
-        assert_eq!(est.bytes_per_token, 6 * 2 * 32 * 2);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn router_load_keeps_slots_kv_and_t1_from_admission_snapshot() -> Result<()> {
-        use crate::gguf::{ArrayValue, Value, parse_header_from_file};
-        use crate::gguf_write::{GgufWriter, TensorSpec};
-        use crate::json::Json;
-        use crate::kvcache::KvQuant;
-        use crate::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
-        use crate::serve::ServeConfig;
-
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nanbeige_tiny/model.gguf");
-        let mut header = parse_header_from_file(&source)?;
-        let vocab = header.tensors.iter().find(|t| t.name == "token_embd.weight")
-            .ok_or_else(|| Error::Format("missing fixture embeddings".into()))?.dims[1];
-        let tokens = (0..vocab).map(|i| format!("t{i}")).collect();
-        // The weight fixture omits tokenizer metadata. Add a tiny vocabulary for the router loader.
-        header.metadata.extend([
-            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
-            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
-            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
-            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(Vec::new()))),
-            ("tokenizer.ggml.eos_token_id".into(), Value::U32(2)),
-        ]);
-        let specs = header.tensors.iter().map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }).collect();
-        let mut writer = GgufWriter::new(Vec::new(), &header.metadata, specs)?;
-        let bytes = std::fs::read(source).map_err(|e| Error::Io(e.to_string()))?;
-        for t in &header.tensors {
-            let start = header.data_start + t.offset;
-            writer.write_tensor(&bytes[start..start + t.nbytes])?;
-        }
-        let temp = crate::tmp_path::TmpPath::dir("router-tune-snapshot", "model");
-        let model = temp.join("model.gguf");
-        std::fs::write(&model, writer.finish()?).map_err(|e| Error::Io(e.to_string()))?;
-        let cfg = ModelEntryConfig::from_serve("snapshot", Some(model.clone()), ServeConfig {
-            slots: 1, ctx_size: 64, prefill_chunk: 16,
-            kv_config: KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() },
-            ..Default::default()
-        });
-        let inv = ModelByteInventory::from_path(&model)?;
-        let key = Json::Object(current_tune_profile_key(&inv, cfg.serve.profile).json_fields()).to_json();
-        let identity = key.trim_end_matches('}');
-        let profile = temp.join("tune_profile.json");
-        let write = |slots, threshold, kv| std::fs::write(&profile, format!(
-            r#"{{"schema_version":2,"entries":[{identity},"t1_thresholds":{{"t1_gemm_min_m":{threshold}}},"serve_knobs":{{"slots":{slots}{kv}}}}}]}}"#
-        )).map_err(|e| Error::Io(e.to_string()));
-        write(2, 12, "")?;
-        let (reserved, snapshot) = estimate_model_bytes(&cfg, Some(&profile))?;
-        let weights = estimate_path_weight_bytes(&model)?;
-        assert_eq!(reserved, weights + estimate_path_kv_bytes(&model, 64, 2, &cfg.serve.kv_config));
-
-        write(4, 16, r#","kv_quant":"none""#)?;
-        let (new_reservation, new_snapshot) = estimate_model_bytes(&cfg, Some(&profile))?;
-        let f16 = KvCacheConfig { quant: None, ..cfg.serve.kv_config };
-        assert_eq!(new_reservation, weights + estimate_path_kv_bytes(&model, 64, 4, &f16));
-        assert_eq!(new_snapshot.serve_knobs.and_then(|knobs| knobs.kv_quant), Some(KvChoice::F16));
-        let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}))?;
-        assert_eq!(loaded.sched.slot_snapshots().len(), 2);
-        assert_eq!(loaded.kv_config.quant, Some(KvQuant::Q8));
-        assert_eq!(loaded.serve_config.t1_thresholds.t1_gemm_min_m, 12);
-        Ok(())
-    }
-
-    #[test]
-    fn tq4_path_kv_accounting_and_mla_bypass() {
-        use crate::kvcache::KvQuant;
-        // 8B (36L, Hkv=8, D=128): TQ4 unprotected = 39,168 B/tok, protected = 41,344 B/tok, TqK8V4 protected = 59,840 B/tok
-        let tq4_unprot = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: false, ..Default::default() };
-        let tq4_prot = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() };
-        let k8v4_prot = KvCacheConfig { quant: Some(KvQuant::TqK8V4), tq4_protect_boundaries: true, ..Default::default() };
-        assert_eq!(uniform_gqa_kv_bytes_per_token(36, 8, 128, &tq4_unprot), 39_168);
-        assert_eq!(uniform_gqa_kv_bytes_per_token(36, 8, 128, &tq4_prot), 41_344);
-        assert_eq!(uniform_gqa_kv_bytes_per_token(36, 8, 128, &k8v4_prot), 59_840);
-        // Element-only fallback avoids 1.88x Q8 overcharge (`34/64` B/elem on TQ4, `51/64` on TqK8V4)
-        let elems = 36u64 * 8 * 128 * 2;
-        assert_eq!(kv_bytes_per_token_for_elems(elems, false, &tq4_unprot), 39_168);
-        assert_eq!(kv_bytes_per_token_for_elems(elems, false, &k8v4_prot), 58_752);
-        // MLA bypass: TQ4/TqK8V4 keeps store_dt (2 B/elem default BF16, 4 B/elem explicit F32)
-        assert_eq!(kv_bytes_per_token_for_elems(576, true, &tq4_prot), 576 * 2);
-        let mla_f32 = KvCacheConfig { quant: Some(KvQuant::Tq4), store_dtype: Some(crate::Dtype::F32), ..Default::default() };
-        assert_eq!(kv_bytes_per_token_for_elems(576, true, &mla_f32), 576 * 4);
-    }
-}
+mod tests;

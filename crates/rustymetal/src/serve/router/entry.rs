@@ -11,8 +11,11 @@ pub struct ModelEntryConfig {
     /// Model directory or `.gguf` path (`None` only for pre-loaded in-memory Rust API models).
     pub path: Option<PathBuf>,
     pub draft_path: Option<PathBuf>,
-    /// Optional WSP `edits.json` / `session.json` overlay applied in-memory at load (`--wsp-patch`).
+    /// Optional WSP `edits.json` / `session.json` / `edit.safetensors` (`wsp-lowrank-edit-v1`)
+    /// overlay (`--wsp-patch`).
     pub wsp_patch: Option<PathBuf>,
+    /// Optional per-region scale overrides for `.safetensors` `--wsp-patch` bundles.
+    pub wsp_scales: crate::wsp::WspScaleArgs,
     /// Opt in to routed MoE expert targets (`MoeDown` / `Gemma4MoeDown`) when applying `wsp_patch`.
     pub wsp_allow_routed_experts: bool,
     /// Multimodal projector GGUF path(s) (`--mmproj`, repeatable for vision + audio).
@@ -51,6 +54,7 @@ impl ModelEntryConfig {
             path,
             draft_path: None,
             wsp_patch: None,
+            wsp_scales: crate::wsp::WspScaleArgs::default(),
             wsp_allow_routed_experts: false,
             mmproj: Vec::new(),
             allow_mmproj_mismatch: false,

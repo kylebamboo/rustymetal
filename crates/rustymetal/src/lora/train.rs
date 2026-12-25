@@ -480,6 +480,9 @@ pub(crate) fn trainable(model: &LlamaModel) -> Result<Trainable> {
     if let Some(arch) = model.adapter_unsupported_arch() {
         return Err(Error::Unsupported(format!("LoRA / IA3 / DPO training is not supported on {arch} models (their forward does not apply adapters)")));
     }
+    if model.glm5.is_some() {
+        return Err(Error::Unsupported(format!("LoRA / IA3 / DPO training is not yet supported on {} models (inference overlays only)", model.hybrid_arch_label())));
+    }
     if model.is_f32_residual() {
         return Err(Error::Unsupported("LoRA training is not supported on --f32-residual models (inference-only)".into()));
     }
@@ -737,13 +740,9 @@ impl LoraTrainer {
     /// and adapter are unchanged.
     pub fn step_accum(&mut self, model: &mut LlamaModel, batches: &[Batch]) -> Result<StepStats> {
         self.no_pending()?;
-        if batches.is_empty() {
-            return Err(Error::InvalidArgument("no micro-batches".into()));
-        }
+        if batches.is_empty() { return Err(Error::InvalidArgument("no micro-batches".into())); }
         let r = batches.iter().try_for_each(|b| self.accumulate(model, b)).and_then(|()| self.apply(model));
-        if r.is_err() {
-            self.accum = None;
-        }
+        if r.is_err() { self.accum = None; }
         r
     }
 }

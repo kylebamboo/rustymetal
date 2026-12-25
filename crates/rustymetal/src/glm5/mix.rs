@@ -201,20 +201,6 @@ pub(crate) fn kda_recur(
     Ok((gated, LinearState { conv: new_conv, s: s_new }, spec_states))
 }
 
-pub(crate) fn kda_forward_with_spec(
-    block: &Glm5KdaBlock,
-    h_in: &Array,
-    prev_state: Option<&LinearState>,
-    mm: crate::MatmulImpl,
-    fast: bool,
-    capture_spec: bool,
-) -> Result<(Array, LinearState, Option<Vec<LinearState>>)> {
-    let feats = kda_features(block, h_in, mm)?;
-    let (gated, st, spec) = kda_recur(block, &feats, prev_state, fast, capture_spec)?;
-    let out = block.o_proj.forward_with(&gated, mm)?;
-    Ok((out, st, spec))
-}
-
 /// Apply full or partial RoPE to a 4-D indexer tensor `[B, H, T, D]` (`0-ULP` GPU == CPU).
 ///
 /// - `rope_dim == D`: `x.try_rope(cos, sin, traditional)` directly (`0-ULP` identical to full RoPE).

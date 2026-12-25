@@ -19,5 +19,5 @@ fn unsupported_edits_name_kimi_linear_not_glm5() {
     let bundle = DirectionBundle { hidden_size: m.config.hidden_size, layers: vec![] };
     names_kimi(excise_model(&mut m, &bundle, &ExciseConfig::dense_default(4)).map(drop), "excise_model");
     names_kimi(to_rank1_lora(&m, &bundle, &Rank1LoraConfig::default_for(4)).map(drop), "to_rank1_lora");
-    assert_eq!(m.adapter_unsupported_arch(), Some("Kimi-Linear"));
+    assert_eq!(m.adapter_unsupported_arch(), None);
 }

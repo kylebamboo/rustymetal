@@ -23,6 +23,7 @@ mod locate_ext;
 mod locate_multi;
 pub mod loop_detect;
 pub mod low_rank;
+pub mod lowrank_mount;
 pub mod miner;
 pub mod mutate;
 pub mod nullspace;
@@ -81,11 +82,18 @@ pub use stream_ring::{
     ShardCatalog, StreamRing, StreamRingConfig, check_slot_buffer_limit, check_stream_preflight,
     truncated_read_error, try_enable_wsp_nocache,
 };
+pub use lowrank_mount::{
+    WSP_LOWRANK_GGUF_NOTE, WSP_LOWRANK_NON_GLM5_ERR, build_lowrank_overlay_from_edit,
+    format_lowrank_cache_tag, load_lowrank_edit_overlay, stream_file_sha256_bytes,
+};
 pub use patch::{
-    WSP_PATCH_SAVE_MERGED_ERR, WSP_PATCH_SESSION_MUTEX_ERR, WSP_PATCH_UNSUPPORTED_MODEL_ERR,
-    WspPatchReport, apply_wsp_patch_file, apply_wsp_patch_file_with_opts,
-    apply_wsp_patch_file_with_routed_experts, apply_wsp_patch_file_with_scale,
-    apply_wsp_patch_str, apply_wsp_patch_str_with_routed_experts, check_wsp_patch_model_path,
+    ResolvedWspScales, WSP_ALLOW_ROUTED_LOWRANK_ERR, WSP_LOWRANK_INPLACE_REFUSED_ERR,
+    WSP_LOWRANK_LORA_MUTEX_ERR, WSP_PATCH_SAVE_MERGED_ERR, WSP_PATCH_SESSION_MUTEX_ERR,
+    WSP_PATCH_UNSUPPORTED_MODEL_ERR, WSP_SCALES_REQUIRE_PATCH_CLI_ERR,
+    WSP_SCALES_REQUIRE_SAFETENSORS_ERR, WspPatchKind, WspPatchReport, WspScaleArgs,
+    apply_wsp_patch_file, apply_wsp_patch_file_with_opts, apply_wsp_patch_file_with_routed_experts,
+    apply_wsp_patch_file_with_scale, apply_wsp_patch_str, apply_wsp_patch_str_with_routed_experts,
+    check_wsp_patch_model_path, parse_wsp_scale_f64, validate_wsp_patch_and_scales,
 };
 pub use report::{canonical_ops_digest, canonical_patch_digest};
 pub use state::{

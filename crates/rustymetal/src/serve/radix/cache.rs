@@ -97,10 +97,18 @@ impl RadixPrefixCache {
         self.spill.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
-    /// Insert an entry loaded from the disk cache (not offered back to it).
-    pub(in crate::serve) fn insert_from_disk(&mut self, tokens: Vec<u32>, prefix: KvSharedPrefix, mtp: SharedMtpPrefix, clock: u64) {
+    /// Insert an entry loaded from the disk cache (not offered back to it), tagged with the
+    /// active static model key (`AdapterSetKey::default()` or the server's `wsp-lowrank-edit-v1` key).
+    pub(in crate::serve) fn insert_from_disk(
+        &mut self,
+        tokens: Vec<u32>,
+        prefix: KvSharedPrefix,
+        mtp: SharedMtpPrefix,
+        clock: u64,
+        lora: &AdapterSetKey,
+    ) {
         let spill = self.spill.take();
-        self.insert(tokens, prefix, mtp, clock, &AdapterSetKey::default());
+        self.insert(tokens, prefix, mtp, clock, lora);
         self.spill = spill;
     }
 
@@ -255,8 +263,8 @@ impl RadixPrefixCache {
         if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens && e.lora == *lora) {
             self.entries.swap_remove(pos);
         }
-        // Only base-model KV goes to the disk prompt cache (its files carry no adapter-set key).
-        if let Some(sp) = self.spill.as_mut().filter(|_| lora.is_empty()) {
+        // Only static-fingerprint KV (base model or server-wide lowrank overlay) goes to the disk prompt cache.
+        if let Some(sp) = self.spill.as_mut().filter(|_| lora.is_static_model_key()) {
             sp.push((tokens.clone(), prefix.clone(), mtp.clone()));
         }
         self.entries.push(RadixEntry {

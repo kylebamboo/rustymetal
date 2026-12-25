@@ -139,7 +139,7 @@ fn run_decode_chunk(
         let max_k = mtp_head.map_or(0, |h| mtp_draft_k.min(h.max_k()));
         let can_mtp = allow_spec_lookup
             && max_k > 0
-            && slot.lora.adapter.is_none()
+            && slot.lora.is_additive_or_none()
             && rem_budget > 0
             && slot.mtp_state.as_ref().is_some_and(|ms| ms.len() + 1 == slot.cached_tokens.len())
             && slot.mtp_last_hc.is_some();
@@ -250,7 +250,7 @@ fn run_decode_chunk(
     let m_tot: usize = token_slices.iter().map(|s| s.len()).sum();
     let all_rows_per_slot: Vec<bool> = plans.iter().map(|p| p.draft_len > 0).collect();
     let all_logits = {
-        let adapters: Vec<_> = plan_indices.iter().map(|&i| slots[i].lora.adapter.clone()).collect();
+        let adapters: Vec<_> = plan_indices.iter().map(|&i| slots[i].lora.clone()).collect();
         let mut chunk_caches = collect_mut_caches(slots, &plan_indices)?;
         super::lora_set::forward_batch_by_adapter(
             model, &adapters, &token_slices, &mut chunk_caches, any_spec, &all_rows_per_slot,
@@ -357,7 +357,7 @@ fn run_decode_chunk(
             // A decode step of an MTP-capable slot without a draft (chunk depth 0, or an empty
             // draft) drives the backed-off re-probe in `slot_batch_mtp_k`.
             if mtp_head.is_some()
-                && slot.lora.adapter.is_none()
+                && slot.lora.is_additive_or_none()
                 && let Some(act) = slot.active.as_mut()
             {
                 act.mtp_stats.note_undrafted_token();

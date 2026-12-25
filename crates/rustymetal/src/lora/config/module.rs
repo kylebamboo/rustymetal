@@ -204,10 +204,53 @@ impl Module {
         self.dims(c)
     }
 
+    /// Whether `self` exists at trunk block `layer` of `model`, reading live GLM-5 blocks when
+    /// `model.glm5` is populated and failing closed on unhooked GLM-5 modules (`Q/K/V/AttnGate/InProj*`).
+    pub(crate) fn exists_for_model(self, model: &crate::nn::LlamaModel, layer: usize) -> bool {
+        use crate::nn::adapt::{Glm5LoraProj, glm5_layer_counts, glm5_trunk_dims};
+        if glm5_layer_counts(model).is_some() {
+            let proj = match self {
+                Module::O => Glm5LoraProj::O,
+                Module::OutProj => Glm5LoraProj::OutProj,
+                Module::Gate | Module::Up => Glm5LoraProj::GateOrUp,
+                Module::Down => Glm5LoraProj::Down,
+                Module::SharedGate | Module::SharedUp => Glm5LoraProj::SharedGateOrUp,
+                Module::SharedDown => Glm5LoraProj::SharedDown,
+                Module::Q
+                | Module::K
+                | Module::V
+                | Module::AttnGate
+                | Module::InProjQkv
+                | Module::InProjZ
+                | Module::InProjB
+                | Module::InProjA => return false,
+            };
+            return glm5_trunk_dims(model, layer, proj).is_some();
+        }
+        self.exists(&model.config, layer)
+    }
+
     /// `(in, out)` features at block `layer` of `model`, reading live per-layer `a.output_gate`
     /// for [`Module::Q`] so both full and partially gate-folded MiniCPM 5 checkpoints stay
-    /// drift-free without mutating [`Config`].
+    /// drift-free without mutating [`Config`], and reading live GLM-5 block projections when
+    /// `model.glm5` is populated.
     pub fn dims_for_model(self, model: &crate::nn::LlamaModel, layer: usize) -> (usize, usize) {
+        use crate::nn::adapt::{Glm5LoraProj, glm5_layer_counts, glm5_trunk_dims};
+        if glm5_layer_counts(model).is_some() {
+            let proj = match self {
+                Module::O => Some(Glm5LoraProj::O),
+                Module::OutProj => Some(Glm5LoraProj::OutProj),
+                Module::Gate | Module::Up => Some(Glm5LoraProj::GateOrUp),
+                Module::Down => Some(Glm5LoraProj::Down),
+                Module::SharedGate | Module::SharedUp => Some(Glm5LoraProj::SharedGateOrUp),
+                Module::SharedDown => Some(Glm5LoraProj::SharedDown),
+                _ => None,
+            };
+            if let Some(p) = proj {
+                return glm5_trunk_dims(model, layer, p).unwrap_or((0, 0));
+            }
+            return self.dims_at(&model.config, layer);
+        }
         let c = &model.config;
         if matches!(self, Module::Q)
             && let Some(a) = model.layers.get(layer).and_then(|l| l.attn())

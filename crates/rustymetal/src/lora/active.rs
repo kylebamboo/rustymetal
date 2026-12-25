@@ -18,20 +18,136 @@ use crate::{Array, BinaryOp, Error, Result};
 use std::cell::RefCell;
 use std::sync::Arc;
 
+/// GLM-5 MTP block linear projections supported by non-mutating low-rank overlays.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MtpModule {
+    /// MTP DSA attention output projection (`self_attn.o_proj`).
+    O = 0,
+    /// MTP sparse-MoE shared-expert down projection (`mlp.shared_experts.down_proj`).
+    SharedDown = 1,
+}
+
+impl MtpModule {
+    pub const COUNT: usize = 2;
+    pub const ALL: [MtpModule; Self::COUNT] = [MtpModule::O, MtpModule::SharedDown];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn path_suffix(self) -> &'static str {
+        match self {
+            MtpModule::O => "self_attn.o_proj",
+            MtpModule::SharedDown => "mlp.shared_experts.down_proj",
+        }
+    }
+}
+
+/// Non-mutating additive low-rank overlays for GLM-5 MTP blocks (`blocks[m]`: `[O, SharedDown]`),
+/// managed alongside [`LoraAdapter`] in thread-local overrides so MTP overlays never leak into
+/// PEFT `save`/`load`/`train`/`merge`/`dora` and `lora/{io,gguf,ia3}.rs` remain untouched.
+#[derive(Clone)]
+pub struct MtpLoraOverlay {
+    blocks: Vec<[Option<LoraLayer>; MtpModule::COUNT]>,
+}
+
+impl MtpLoraOverlay {
+    pub fn new(blocks: Vec<[Option<LoraLayer>; MtpModule::COUNT]>) -> Self {
+        Self { blocks }
+    }
+
+    pub fn get(&self, mtp_idx: usize, module: MtpModule) -> Option<&LoraLayer> {
+        self.blocks.get(mtp_idx).and_then(|slots| slots[module.index()].as_ref())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.iter().flatten().all(Option::is_none)
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Validate every installed MTP overlay slot against `model`'s live GLM-5 MTP blocks.
+    pub fn check_model(&self, model: &LlamaModel) -> Result<()> {
+        let Some((trunk_layers, mtp_blocks)) = crate::nn::adapt::glm5_layer_counts(model) else {
+            return Err(Error::Unsupported(
+                "wsp lowrank-edit: non-mutating low-rank edit mount is only supported on GLM-5 models".into(),
+            ));
+        };
+        if self.blocks.len() != mtp_blocks {
+            return Err(Error::InvalidArgument(format!(
+                "MTP overlay has {} blocks, model has {mtp_blocks}",
+                self.blocks.len()
+            )));
+        }
+        for (m, slots) in self.blocks.iter().enumerate() {
+            let layer_num = trunk_layers + m;
+            for module in MtpModule::ALL {
+                let Some(l) = &slots[module.index()] else {
+                    continue;
+                };
+                if l.ia3.is_some() || l.dora.is_some() {
+                    return Err(Error::Unsupported(format!(
+                        "model.layers.{layer_num}.{}: only plain additive low-rank overlays are supported on GLM-5 MTP blocks",
+                        module.path_suffix()
+                    )));
+                }
+                let Some((fin, fout)) = crate::nn::adapt::glm5_mtp_dims(model, m, module) else {
+                    return Err(Error::InvalidArgument(format!(
+                        "model.layers.{layer_num}.{}: GLM-5 MTP block {m} does not carry this projection",
+                        module.path_suffix()
+                    )));
+                };
+                let r = l.rank();
+                let want_a = [r, fin];
+                let want_b = [fout, r];
+                if l.a.shape() != want_a
+                    || l.b.shape() != want_b
+                    || l.a.device() != model.device
+                    || l.b.device() != model.device
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "model.layers.{layer_num}.{}: MTP overlay A {:?}, B {:?} do not fit A {want_a:?}, B {want_b:?} on {:?}",
+                        module.path_suffix(),
+                        l.a.shape(),
+                        l.b.shape(),
+                        model.device
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Paired trunk [`LoraAdapter`] and optional GLM-5 [`MtpLoraOverlay`] installed atomically via
+/// [`override_lowrank_overlay`].
+#[derive(Clone)]
+pub struct LowRankOverlay {
+    pub adapter: Arc<LoraAdapter>,
+    pub mtp: Option<Arc<MtpLoraOverlay>>,
+}
+
 thread_local! {
     /// The adapter override of the current thread (`None`: use `model.adapter`).
     static OVERRIDE: RefCell<Option<Arc<LoraAdapter>>> = const { RefCell::new(None) };
+    /// The optional GLM-5 MTP overlay paired with [`OVERRIDE`] on the current thread.
+    static OVERRIDE_MTP: RefCell<Option<Arc<MtpLoraOverlay>>> = const { RefCell::new(None) };
 }
 
-/// Restores the previous thread-local adapter override on drop.
+/// Restores the previous thread-local adapter and MTP overlay overrides on drop (panic-safe).
 pub struct AdapterOverrideGuard {
     prev: Option<Arc<LoraAdapter>>,
+    prev_mtp: Option<Arc<MtpLoraOverlay>>,
 }
 
 impl Drop for AdapterOverrideGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
+        let prev_mtp = self.prev_mtp.take();
         OVERRIDE.with(|o| *o.borrow_mut() = prev);
+        OVERRIDE_MTP.with(|o| *o.borrow_mut() = prev_mtp);
     }
 }
 
@@ -41,25 +157,43 @@ impl Drop for AdapterOverrideGuard {
 pub fn override_adapter(adapter: Option<Arc<LoraAdapter>>) -> AdapterOverrideGuard {
     let Some(ad) = adapter else {
         let prev = OVERRIDE.with(|o| o.borrow().clone());
-        return AdapterOverrideGuard { prev };
+        let prev_mtp = OVERRIDE_MTP.with(|o| o.borrow().clone());
+        return AdapterOverrideGuard { prev, prev_mtp };
     };
     let prev = OVERRIDE.with(|o| o.borrow_mut().replace(ad));
-    AdapterOverrideGuard { prev }
+    let prev_mtp = OVERRIDE_MTP.with(|o| o.borrow_mut().take());
+    AdapterOverrideGuard { prev, prev_mtp }
 }
 
-/// Clear this thread's adapter override until the guard drops, so every forward runs with its
-/// own `model.adapter` (unlike `override_adapter(None)`, which keeps an outer override). Used
-/// for forwards of a second model, such as a draft model, inside a slot's adapter scope.
+/// Atomically install a paired trunk + optional GLM-5 MTP [`LowRankOverlay`] on this thread until
+/// the returned guard drops (`None` keeps whatever override is currently active).
+pub fn override_lowrank_overlay(overlay: Option<&LowRankOverlay>) -> AdapterOverrideGuard {
+    let Some(ov) = overlay else {
+        let prev = OVERRIDE.with(|o| o.borrow().clone());
+        let prev_mtp = OVERRIDE_MTP.with(|o| o.borrow().clone());
+        return AdapterOverrideGuard { prev, prev_mtp };
+    };
+    let prev = OVERRIDE.with(|o| o.borrow_mut().replace(Arc::clone(&ov.adapter)));
+    let prev_mtp = OVERRIDE_MTP.with(|o| std::mem::replace(&mut *o.borrow_mut(), ov.mtp.clone()));
+    AdapterOverrideGuard { prev, prev_mtp }
+}
+
+/// Clear this thread's adapter override (and any paired MTP overlay) until the guard drops, so
+/// every forward runs with its own `model.adapter` (unlike `override_adapter(None)`, which keeps
+/// an outer override). Used for forwards of a second model, such as a draft model, inside a slot's
+/// adapter scope.
 pub fn clear_adapter_override() -> AdapterOverrideGuard {
     let prev = OVERRIDE.with(|o| o.borrow_mut().take());
-    AdapterOverrideGuard { prev }
+    let prev_mtp = OVERRIDE_MTP.with(|o| o.borrow_mut().take());
+    AdapterOverrideGuard { prev, prev_mtp }
 }
 
-/// The adapter a forward runs with: the thread's override, `model.adapter`, or none.
+/// The adapter a forward runs with: the thread's override (plus optional MTP overlay),
+/// `model.adapter`, or none.
 pub enum ActiveAdapter<'a> {
     None,
     Model(&'a LoraAdapter),
-    Shared(Arc<LoraAdapter>),
+    Shared(Arc<LoraAdapter>, Option<Arc<MtpLoraOverlay>>),
 }
 
 impl ActiveAdapter<'_> {
@@ -68,7 +202,15 @@ impl ActiveAdapter<'_> {
         match self {
             ActiveAdapter::None => None,
             ActiveAdapter::Model(a) => Some(a),
-            ActiveAdapter::Shared(a) => Some(a),
+            ActiveAdapter::Shared(a, _) => Some(a),
+        }
+    }
+
+    /// The effective GLM-5 MTP overlay, if any.
+    pub fn mtp_overlay(&self) -> Option<&MtpLoraOverlay> {
+        match self {
+            ActiveAdapter::Shared(_, Some(m)) => Some(m),
+            _ => None,
         }
     }
 
@@ -81,6 +223,11 @@ impl ActiveAdapter<'_> {
         })
     }
 
+    /// The adapter of GLM-5 MTP projection `module` in MTP block `mtp_idx`, if any.
+    pub fn get_mtp(&self, mtp_idx: usize, module: MtpModule) -> Option<&LoraLayer> {
+        self.mtp_overlay().and_then(|m| m.get(mtp_idx, module))
+    }
+
     pub fn is_some(&self) -> bool {
         !matches!(self, ActiveAdapter::None)
     }
@@ -91,23 +238,29 @@ impl ActiveAdapter<'_> {
 }
 
 impl LlamaModel {
-    /// The adapter of a forward on this thread: an [`override_adapter`] override, else
-    /// `self.adapter`.
+    /// The adapter of a forward on this thread: an [`override_adapter`] /
+    /// [`override_lowrank_overlay`] override, else `self.adapter`.
     pub fn active_adapter(&self) -> ActiveAdapter<'_> {
         if let Some(a) = OVERRIDE.with(|o| o.borrow().clone()) {
-            return ActiveAdapter::Shared(a);
+            let mtp = OVERRIDE_MTP.with(|o| o.borrow().clone());
+            return ActiveAdapter::Shared(a, mtp);
         }
         self.adapter.as_ref().map_or(ActiveAdapter::None, ActiveAdapter::Model)
     }
 
-    /// Refuse the active adapter when this architecture does not apply adapters, or when it
-    /// does not fit this model (every forward entry point, single-slot and batched, calls this).
+    /// Refuse the active adapter (and any paired MTP overlay) when this architecture does not apply
+    /// adapters, or when it does not fit this model (every forward entry point, single-slot and
+    /// batched, calls this).
     pub(crate) fn check_active_adapter(&self) -> Result<()> {
-        if let Some(ad) = self.active_adapter().adapter() {
+        let active = self.active_adapter();
+        if let Some(ad) = active.adapter() {
             if let Some(arch) = self.adapter_unsupported_arch() {
                 return Err(Error::Unsupported(format!("LoRA adapters are not yet supported on {arch} models")));
             }
             ad.check_model(self)?;
+        }
+        if let Some(mtp) = active.mtp_overlay() {
+            mtp.check_model(self)?;
         }
         Ok(())
     }
@@ -148,11 +301,11 @@ impl LlamaModel {
         use crate::nn::ArchId;
         match self.arch_id() {
             ArchId::DeepSeek2 => Some("DeepSeek2/GLM-4.7"),
-            ArchId::Glm5 => Some(self.hybrid_arch_label()),
             ArchId::NemotronH | ArchId::Lfm2 => Some(self.nh_label()),
             ArchId::NemoChonk => Some("NemoChonk"),
             ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::MiniCpm5 | ArchId::Qwen4 | ArchId::Llama4
-            | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4 | ArchId::GptOss | ArchId::Nanbeige => None,
+            | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4 | ArchId::GptOss | ArchId::Nanbeige
+            | ArchId::Glm5 => None,
         }
     }
 }

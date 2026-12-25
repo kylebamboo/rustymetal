@@ -38,6 +38,38 @@ pub(crate) fn linear_adapted_add(
     residual.try_binary(&linear_adapted(lin, x, lora, mm)?, BinaryOp::Add)
 }
 
+/// Direct [`FeedForward`] forward with explicit dense/expert and shared-expert LoRA layers,
+/// used by architectures whose blocks live outside `model.layers` (GLM-5 trunk and MTP).
+pub(crate) fn feed_forward_direct(
+    ffn: &FeedForward,
+    h: &Array,
+    dense: [Option<&LoraLayer>; 3],
+    shared: [Option<&LoraLayer>; 3],
+    mm: MatmulImpl,
+) -> Result<Array> {
+    if dense.iter().all(Option::is_none) && shared.iter().all(Option::is_none) {
+        return ffn.forward_with(h, mm);
+    }
+    match ffn {
+        FeedForward::Dense(mlp) => {
+            let [gate_l, up_l, down_l] = dense;
+            if gate_l.is_none()
+                && up_l.is_none()
+                && let Some(s) = mlp.gate_up.try_fast_gguf_act(h, false, mm)?
+            {
+                return linear_adapted(&mlp.down, &s, down_l, mm);
+            }
+            let gu = adapt_all(mlp.gate_up.forward_with(h, mm)?, h, &[gate_l, up_l])?;
+            let [g, u] = gu.as_slice() else {
+                return Err(Error::Internal("gate_up yields two outputs".into()));
+            };
+            let s = Array::try_swiglu(g, u)?;
+            linear_adapted(&mlp.down, &s, down_l, mm)
+        }
+        FeedForward::Moe(moe) => moe_forward_adapted(moe, h, dense, shared, mm),
+    }
+}
+
 /// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA / DoRA / IA³ adapters.
 pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &Block, h: &Array) -> Result<Array> {
     use Module as M;

@@ -82,6 +82,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
     let kv = &cfg.kv_config;
     for (set, what) in [
         (!cfg.lora.is_empty() || cfg.lora_init_without_apply, "--lora (LoRA adapters)"),
+        (cfg.wsp_patch.is_some() || cfg.wsp_scales.is_any_set(), "WSP patch / scale options"),
         (cfg.mtp_draft_k.is_some(), "--mtp (MTP drafting)"),
         (
             cfg.pruned_draft_head.is_enabled() || cfg.pruned_draft_head_table.is_some(),

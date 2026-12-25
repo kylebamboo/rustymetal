@@ -525,17 +525,40 @@ fn glm54_loop_pinned_refusals_glm_moe_dsa_routing_and_existing_gates() -> Result
     assert!(mc_idx.glm5.is_some());
     let _ = std::fs::remove_dir_all(&dir_dsa);
 
-    // 5. Existing `wsp/mutate.rs`, `steer/tap.rs`, and `lora/active.rs` fail closed on `GlmLoop`
-    //    WITHOUT any modifications to those files.
+    // 5. `wsp/mutate.rs` and `steer/tap.rs` still fail closed on `GlmLoop`, while `M5 lora`
+    //    supports inference overlays on hooked GLM-5 projections and fails closed on unhooked ones.
     let mut loop_m = build_synth_glm_loop_model(Device::Cpu, Dtype::F32, 8, 8, true)?;
     assert!(matches!(WeightEditSession::new(&loop_m), Err(Error::Unsupported(_))));
     assert!(matches!(loop_m.hidden_states_at(&[1], &[0]), Err(Error::Unsupported(_))));
     assert!(matches!(loop_m.steerable_layers(), Err(Error::Unsupported(_))));
-    assert_eq!(loop_m.adapter_unsupported_arch(), Some("GLM-5"));
-    let dummy_ad = LoraAdapter::new(&loop_m, LoraConfig { r: 2, alpha: 2.0, ..LoraConfig::default() })?;
-    loop_m.adapter = Some(dummy_ad);
+    assert_eq!(loop_m.adapter_unsupported_arch(), None);
+    let unhooked_err = LoraAdapter::new(&loop_m, LoraConfig { r: 2, alpha: 2.0, ..LoraConfig::default() })
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        unhooked_err.contains("LoRA module model.layers.0.self_attn.q_proj is not yet supported on GLM-5 models"),
+        "{unhooked_err:?}"
+    );
+    let mut c_base = loop_m.new_cache();
+    let base_logits = loop_m.forward(&[1], &mut c_base, true)?.to_vec()?;
+    let o_ad = LoraAdapter::new(
+        &loop_m,
+        LoraConfig {
+            r: 2,
+            alpha: 2.0,
+            target_modules: rustymetal::lora::Targets::Modules(vec!["o_proj".into()]),
+            ..LoraConfig::default()
+        },
+    )?;
+    loop_m.adapter = Some(o_ad);
     let mut c_ad = loop_m.new_cache();
-    assert!(matches!(loop_m.forward(&[1], &mut c_ad, true), Err(Error::Unsupported(_))));
+    let ad_logits = loop_m.forward(&[1], &mut c_ad, true)?.to_vec()?;
+    assert_eq!(
+        base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ad_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "fresh B=0 LoRA adapter must be 0-ULP identical to base on GlmLoop"
+    );
 
     Ok(())
 }

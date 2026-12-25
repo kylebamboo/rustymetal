@@ -40,7 +40,6 @@ pub mod logprobs;
 mod metrics;
 mod lora_set;
 pub use lora_set::{AdapterSetKey, LoraSpec};
-use lora_set::load_bank_entries;
 pub mod ollama;
 mod openai;
 pub mod params;
@@ -70,6 +69,7 @@ pub mod stream;
 pub mod tokenize;
 pub mod tools;
 mod watcher;
+pub mod wsp_mount;
 
 use crate::json::{self, Json};
 use crate::kvcache::KvCacheConfig;
@@ -141,6 +141,10 @@ pub struct ServeConfig {
     pub lora: Vec<LoraSpec>,
     /// Load every `lora` adapter with global scale 0 (`--lora-init-without-apply`).
     pub lora_init_without_apply: bool,
+    /// Optional read-only `wsp-lowrank-edit-v1` overlay path (`--wsp-patch`).
+    pub wsp_patch: Option<std::path::PathBuf>,
+    /// Per-region scale overrides for `.safetensors` `--wsp-patch` overlays.
+    pub wsp_scales: crate::wsp::WspScaleArgs,
     /// Per-model bounded scheduler queue depth (`0` = unbounded scheduler queue; default `64`).
     pub max_queue_depth: usize,
     /// Optional override for the whole-request HTTP read deadline (headers + body).
@@ -198,6 +202,8 @@ impl Default for ServeConfig {
             persist: PersistConfig::default(),
             lora: Vec::new(),
             lora_init_without_apply: false,
+            wsp_patch: None,
+            wsp_scales: crate::wsp::WspScaleArgs::default(),
             max_queue_depth: 64,
             request_read_timeout: None,
             rewind_slots: None,
@@ -243,6 +249,10 @@ impl ServeConfig {
         }
         if self.rewind_slots.is_some_and(|n| n > MAX_REWIND_SLOTS) {
             return Err(Error::InvalidArgument("--rewind-slots must be in 0..=16".into()));
+        }
+        self.wsp_scales.validate()?;
+        if self.wsp_patch.is_none() && self.wsp_scales.is_any_set() {
+            return Err(Error::InvalidArgument(crate::wsp::WSP_SCALES_REQUIRE_PATCH_CLI_ERR.into()));
         }
         self.t1_thresholds.validate()?;
         self.sampling_defaults.validate_server_config()?;
@@ -380,16 +390,8 @@ pub fn serve_with_listener_spec(
     sched.set_profile(cfg.profile);
     sched.metrics.set_enabled(cfg.metrics);
     media::attach_front(&sched, model, tok)?;
-    if !cfg.lora.is_empty() {
-        if let Some(arch) = model.adapter_unsupported_arch() {
-            return Err(Error::Unsupported(format!("--lora: LoRA adapters are not yet supported on {arch} models")));
-        }
-        if model.adapter.is_some() {
-            return Err(Error::InvalidArgument("serve: use either model.adapter or ServeConfig::lora (--lora), not both".into()));
-        }
-        let (entries, scales) = load_bank_entries(model, &cfg.lora, cfg.lora_init_without_apply)?;
-        sched.lora.install(entries, scales)?;
-    }
+    let mut persist = cfg.persist.clone();
+    wsp_mount::install_serve_adapters(&sched, model, &cfg, &mut persist, draft.is_some())?;
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
     if cfg.persist.context_shift
         && let Some(why) = crate::kvcache::context_shift_unsupported(model, &kv_cfg)
@@ -399,7 +401,7 @@ pub fn serve_with_listener_spec(
     if let Some(dir) = &cfg.persist.slot_save_path {
         std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("--slot-save-path {}: {e}", dir.display())))?;
     }
-    sched.set_persist(cfg.persist.clone());
+    sched.set_persist(persist);
     sched.set_rewind_options(cfg.effective_rewind_slots(), cfg.effective_rewind_budget_mib());
     sched.set_max_queue_depth(cfg.max_queue_depth);
     sched.set_sampling(ResolvedSamplingConfig::build(

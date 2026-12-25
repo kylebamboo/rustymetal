@@ -45,7 +45,7 @@ pub(in crate::serve) fn mtp_verify_step(
         return Ok(None);
     };
     if rem_budget == 0
-        || slot.lora.adapter.is_some()
+        || !slot.lora.is_additive_or_none()
         || ms.len() + 1 != slot.cached_tokens.len()
         || slot.cache.config().chunk().is_some_and(|c| c <= mtp_draft_k.min(mtp.max_k()))
     {
