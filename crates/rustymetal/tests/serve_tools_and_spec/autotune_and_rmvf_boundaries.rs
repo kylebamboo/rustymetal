@@ -3,9 +3,10 @@ use rustymetal::gguf::{ArrayValue, GgmlType, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::json::Json;
 use rustymetal::mtp::pruned_head::{RMVF_HEADER_BYTES, RMVF_MAX_FILE_BYTES, encode_rmvf, read_rmvf_file};
+use rustymetal::preflight::Facts;
 use rustymetal::preflight::autotune::{
-    KvQuantCap, ModelByteInventory, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey,
-    detect_model_arch, resolve_tune_profile_entry,
+    KnobSolveRequest, KvChoice, KvQuantCap, ModelByteInventory, TuneProfileBypassReason,
+    TuneProfileEntryOutcome, TuneProfileKey, detect_model_arch, resolve_tune_profile_entry, solve_knobs,
 };
 use rustymetal::{Error, ExecMode, Result, T1Thresholds};
 use std::fs::{self, File};
@@ -355,6 +356,27 @@ fn arch_inventory(arch: &str, fields: &[(&str, Value)], tensors: &[(&str, GgmlTy
 }
 
 #[test]
+fn raw_tq4_estimate_is_independent_of_solver_legality() {
+    let facts = Facts { physical_memory: Some(8 << 30), ..Default::default() };
+    let request = KnobSolveRequest::default();
+    for (head_dim, raw_bytes, cap, choice) in [
+        (16, 34, KvQuantCap::None, KvChoice::F16),
+        (64, 136, KvQuantCap::LegacyTq4, KvChoice::Tq4),
+    ] {
+        let inv = arch_inventory("llama", &[
+            ("block_count", Value::U32(2)),
+            ("embedding_length", Value::U32(head_dim * 2)),
+            ("attention.head_count", Value::U32(2)),
+            ("attention.head_count_kv", Value::U32(1)),
+            ("attention.key_length", Value::U32(head_dim)),
+        ], &[("blk.0.attn_q.weight", GgmlType::F32)]);
+        assert_eq!(inv.tq4_kv_bytes_per_token, Some(raw_bytes));
+        assert_eq!(inv.arch_caps.kv_quant_cap, cap);
+        assert_eq!(solve_knobs(&inv, &facts, &request).unwrap().kv_choice, choice);
+    }
+}
+
+#[test]
 fn gemma4_donor_kv_geometry_and_weight_class() {
     for (layers, hidden, shared, moe, ty, tag) in [
         (60, 5376, 0, false, GgmlType::BF16, "gemma4:dense-swa5to1:60L-5376d-4kv-512hd:bf16"),
@@ -465,6 +487,8 @@ fn hf_gemma4_and_sidecar_headers_charge_only_private_weights() {
     let mut inv = ModelByteInventory::from_path(&root).unwrap();
     assert_eq!(inv.num_hybrid_layers, 0);
     assert_eq!(inv.f16_kv_bytes_per_token, 4 * (4 * 2 * 256 + 4 * 512));
+    assert_eq!(inv.tq4_kv_bytes_per_token, Some(2 * (4 * 2 * 256 + 4 * 512) * 34 / 64));
+    assert_eq!(inv.arch_caps.kv_quant_cap, KvQuantCap::None);
     assert_eq!(inv.arch_caps.swa_window, Some(512));
     assert!(!inv.arch_caps.supports_batched_decode);
     assert_eq!(inv.draft_key(), "none");

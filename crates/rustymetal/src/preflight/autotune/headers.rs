@@ -86,7 +86,7 @@ fn inventory_from_safetensors_files(
         num_hybrid_layers: meta.num_hybrid_layers,
         hybrid_state_bytes_per_slot_snapshot: meta.hybrid_state_bytes_per_slot_snapshot,
         f16_kv_bytes_per_token: meta.f16_kv_bpt,
-        tq4_kv_bytes_per_token: meta.caps.kv_quant_cap.supports_tq4().then_some(meta.tq4_kv_bpt),
+        tq4_kv_bytes_per_token: (!meta.is_mla).then_some(meta.tq4_kv_bpt),
         has_mtp: meta.has_mtp_cfg,
         is_mla: meta.is_mla,
         ..ModelByteInventory::default()
@@ -531,7 +531,7 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
     );
     let subkind = topology_subkind(id, ple_or_shared, period, caps.hc_mult.unwrap_or(1), (n_experts, top_k));
     let (f16_kv_bpt, tq4_kv_bpt) = if let Some(elems) = gemma_elems {
-        (elems.saturating_mul(2), 0)
+        (elems.saturating_mul(2), elems.saturating_mul(34) / 64)
     } else if is_mla {
         let rank = get_u64("kv_lora_rank").unwrap_or(512);
         let rope = get_u64("qk_rope_head_dim").unwrap_or(64);

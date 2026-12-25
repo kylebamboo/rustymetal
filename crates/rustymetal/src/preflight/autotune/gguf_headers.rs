@@ -51,7 +51,7 @@ pub(super) fn inventory_from_gguf(path: &Path) -> Result<ModelByteInventory> {
         num_hybrid_layers: meta.num_hybrid_layers,
         hybrid_state_bytes_per_slot_snapshot: meta.hybrid_state_bytes_per_slot_snapshot,
         f16_kv_bytes_per_token: meta.f16_kv_bpt,
-        tq4_kv_bytes_per_token: meta.caps.kv_quant_cap.supports_tq4().then_some(meta.tq4_kv_bpt),
+        tq4_kv_bytes_per_token: (!meta.is_mla).then_some(meta.tq4_kv_bpt),
         has_mtp: meta.has_mtp_cfg,
         is_mla: meta.is_mla,
         ..ModelByteInventory::default()
