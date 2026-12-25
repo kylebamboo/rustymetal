@@ -168,11 +168,8 @@ fn describe(mode: &Mode) -> String {
         None => "full".into(),
     };
     if let Some(q) = kv.quant {
-        match q {
-            rustymetal::kvcache::KvQuant::Affine { bits, .. } => s += &format!(" q{bits}"),
-            rustymetal::kvcache::KvQuant::Tq4 => s += " tq4",
-            rustymetal::kvcache::KvQuant::TqK8V4 => s += " tq-k8v4",
-        }
+        s.push(' ');
+        s.push_str(&rustymetal::kvcache::kv_quant_name(Some(q)));
     }
     s += &format!(", chunk {}", kv.prefill_chunk.map_or("default".into(), |c| c.to_string()));
     if mode.attn == AttnImpl::Flash {
@@ -255,7 +252,7 @@ fn measure(m: &LlamaModel, prompt: &[u32], steps: usize, stop: &[u32], mode: &Mo
 
 fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
-    let mode = Mode { kv: rustymetal::kvcache::resolve_kv_config_with_notice(&m, mode.kv), ..*mode };
+    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), ctx.saturating_add(steps), 1)?, ..*mode };
     let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
     measure(&m, &prompt, steps.max(3), &[], &mode)?;
     Ok(())
@@ -263,7 +260,7 @@ fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
 
 fn profile(path: &str, ctx: usize, chunk: usize, samples: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
-    let mode = Mode { kv: rustymetal::kvcache::resolve_kv_config_with_notice(&m, mode.kv), ..*mode };
+    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), ctx, 1)?, ..*mode };
     // the calls are `chunk` tokens each: estimate the cache as a chunked prefill
     let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, ..mode };
     check(&m, ctx, 0, &chunked)?;
@@ -341,7 +338,7 @@ fn needle(path: &str, hay: &str, tokens: usize, depth: f64, save: Option<&str>, 
         return Ok(());
     }
     let (tok, m) = load(path, Device::Gpu, mode)?;
-    let mode = Mode { kv: rustymetal::kvcache::resolve_kv_config_with_notice(&m, mode.kv), ..*mode };
+    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), tokens.saturating_add(24), 1)?, ..*mode };
     let hay = std::fs::read_to_string(hay).map_err(|e| Error::Io(format!("{hay}: {e}")))?;
     let prompt = needle_prompt(&tok, &hay, tokens, depth)?;
     if let Some(f) = save {
@@ -391,7 +388,7 @@ fn argmax(bits: &[u32]) -> u32 {
 
 fn exact(path: &str, text: &str, tokens: usize, steps: usize, cpu: bool, mode: &Mode) -> Result<()> {
     let (tok, gpu) = load(path, Device::Gpu, mode)?;
-    let mode = Mode { kv: rustymetal::kvcache::resolve_kv_config_with_notice(&gpu, mode.kv), ..*mode };
+    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &gpu, mode.kv, Some(std::path::Path::new(path)), tokens.saturating_add(steps), 1)?, ..*mode };
     let text = std::fs::read_to_string(text).map_err(|e| Error::Io(format!("{text}: {e}")))?;
     let ids = tok.encode_with(&text, false, false)?;
     let prompt = &ids[..tokens.min(ids.len())];

@@ -43,6 +43,8 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("flash_decode_t1.metal", include_str!("msl/fast/flash_decode_t1.metal")),
     ("flash_decode_mq_t1.metal", include_str!("msl/fast/flash_decode_mq_t1.metal")),
     ("radix_trunk_t1.metal", include_str!("msl/fast/radix_trunk_t1.metal")),
+    ("flash_prefill_tq4_t1.metal", include_str!("msl/fast/flash_prefill_tq4_t1.metal")),
+    ("flash_decode_sealed_tq4_t1.metal", include_str!("msl/fast/flash_decode_sealed_tq4_t1.metal")),
     ("flash_decode_tq4_t1.metal", include_str!("msl/fast/flash_decode_tq4_t1.metal")),
     ("decode_pv_splitk_t1.metal", include_str!("msl/fast/decode_pv_splitk_t1.metal")),
     ("qsa_attn_t1.metal", include_str!("msl/fast/qsa_attn_t1.metal")),
@@ -93,6 +95,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("mamba2.metal", include_str!("msl/mamba2.metal")),
     ("kvcache.metal", include_str!("msl/kvcache.metal")),
     ("kv_tq4.metal", include_str!("msl/kv_tq4.metal")),
+    ("kv_sealed_tq4.metal", include_str!("msl/kv_sealed_tq4.metal")),
     ("qsa_select.metal", include_str!("msl/qsa_select.metal")),
     ("qsa_attention.metal", include_str!("msl/qsa_attention.metal")),
     ("rel_sink_attention.metal", include_str!("msl/rel_sink_attention.metal")),
@@ -123,9 +126,10 @@ pub(crate) enum Domain {
     Tq4Kv = 17,
     FastTq4 = 18,
     FastGdp = 19,
+    SealedTq4Fast = 20,
 }
 
-pub(crate) const NUM_DOMAINS: usize = 20;
+pub(crate) const NUM_DOMAINS: usize = 21;
 
 impl Domain {
     pub(crate) const fn is_fast(self) -> bool {
@@ -163,6 +167,7 @@ impl Domain {
             Domain::Tq4Kv => "tq4_kv",
             Domain::FastTq4 => "t1_tq4",
             Domain::FastGdp => "t1_gdp",
+            Domain::SealedTq4Fast => "t1_sealed_tq4",
         }
     }
 
@@ -171,6 +176,8 @@ impl Domain {
             return Domain::FastDense;
         } else if name.starts_with("t1_gguf_") {
             return Domain::FastGguf;
+        } else if name.starts_with("t1_tq4_sealed_") {
+            return Domain::SealedTq4Fast;
         } else if name.starts_with("t1_tq4_") {
             return Domain::FastTq4;
         } else if name.starts_with("t1_attn_")
@@ -332,9 +339,13 @@ impl Domain {
             Domain::FastGlm5 => (&[], &["mhc_t1.metal", "kda_t1.metal"]),
             Domain::Tq4Kv => (
                 &["dtype.metal", "math.metal", "reduce.metal"],
-                &["kv_tq4.metal"],
+                &["kv_tq4.metal", "kv_sealed_tq4.metal"],
             ),
             Domain::FastTq4 => (&[], &["flash_decode_tq4_t1.metal"]),
+            Domain::SealedTq4Fast => (
+                &["dtype.metal", "math.metal", "reduce.metal", "kv_tq4.metal", "kv_sealed_tq4.metal"],
+                &["flash_decode_sealed_tq4_t1.metal", "flash_prefill_tq4_t1.metal"],
+            ),
             Domain::FastGdp => (&[], &["gdp_t1.metal"]),
         }
     }
@@ -345,6 +356,21 @@ impl Domain {
     /// exclusively so T1 and T2 shader sets never mix.
     pub(crate) fn source(self, simdgroup_bf16: bool) -> String {
         let (prereqs, active) = self.files();
+        if self == Domain::SealedTq4Fast {
+            // Fast scheduling, exact arithmetic. Keep the fast entry points out of all T2 sources.
+            let mut s = String::from(PRELUDE);
+            s.push_str("\n#define RX_GENERATED 1\n");
+            for (_, src) in SOURCES.iter().filter(|(n, _)| prereqs.contains(n)) {
+                s.push_str(src);
+                s.push('\n');
+            }
+            s.push_str("\n#undef RX_GENERATED\n#define RX_SEALED_TQ4 1\n");
+            for (_, src) in FAST_SOURCES.iter().filter(|(n, _)| active.contains(n)) {
+                s.push_str(src);
+                s.push('\n');
+            }
+            return s;
+        }
         if self.is_fast() {
             let mut s = String::new();
             if simdgroup_bf16 {

@@ -3,6 +3,9 @@
 
 #![deny(unsafe_code)]
 
+mod kv_load;
+pub use kv_load::resolve_kv_at_load;
+
 use super::{OffloadMode, OffloadOptions};
 use crate::kvcache::{KvCacheConfig, KvQuant, KvUse, check_memory};
 use crate::nn::{KvCache, LlamaModel};
@@ -11,7 +14,7 @@ use std::path::PathBuf;
 
 /// Shared help lines for `--kv-*` cache quantisation & TQ4 boundary-protection flags.
 pub const KV_HELP_FLAGS: &str = "\
-  --kv-quant none|q8|q4|tq4|tq-k8v4  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
+  --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)";
 
 /// Parse a boolean KV CLI flag (`--kv-tq4-protect-boundaries` / `--no-kv-tq4-protect-boundaries`).

@@ -29,6 +29,9 @@ fn kv_dtype_is_checked_and_needs_a_model() {
         "--attn exact",
         "--attn flash",
         "--kv-quant q8 --attn flash",
+        "--kv-quant auto",
+        "--kv-quant tq-k4v2",
+        "--kv-quant tq-k3v2",
         "--kv-window 64 --kv-sinks 4 --prefill-chunk 16 --attn flash",
     ] {
         assert!(args(&format!("-m m.gguf -f c.txt {ok}")).is_ok(), "{ok}");

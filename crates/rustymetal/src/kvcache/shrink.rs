@@ -94,7 +94,7 @@ impl KvCache {
                 "this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into(),
             ));
         }
-        if self.config.quant.is_some_and(|q| q.is_tq4()) {
+        if self.config.quant.is_some_and(|q| q.is_tq4() || q.is_sealed()) {
             return Err(Error::Unsupported("kv_tq4: shrink_to is not supported in Slice 1".into()));
         }
         if self.mla_kv.iter().any(Option::is_some) {

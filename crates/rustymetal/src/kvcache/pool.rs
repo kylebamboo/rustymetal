@@ -702,6 +702,7 @@ impl PagedKvPool {
             match p {
                 KvPlane::Single(a) => Ok(KvPlane::Single(gather_arr(a)?)),
                 KvPlane::Tq4 { qs, meta } => Ok(KvPlane::Tq4 { qs: gather_arr(qs)?, meta: gather_arr(meta)? }),
+                KvPlane::Sealed(_) => Err(Error::Unsupported(super::tq4::sealed::ERR_SEALED_PAGED.into())),
             }
         };
         Ok((gather_plane(&self.k_pool[layer])?, gather_plane(&self.v_pool[layer])?))
@@ -722,6 +723,7 @@ impl PagedKvPool {
                     let dec = Array::try_kv_tq4_decode(&qs, &meta, self.dtype)?;
                     Array::try_kv_tq4_rotate(&dec, layer_u32, hkv32, is_v, true)
                 }
+                KvPlane::Sealed(_) => Err(Error::Unsupported(super::tq4::sealed::ERR_SEALED_PAGED.into())),
             }
         };
         Ok((unpack(kp, false)?, unpack(vp, true)?))

@@ -37,6 +37,7 @@ pub(crate) struct Checkpoint {
     /// stream never writes in place (holding them costs no in-place write) and its
     /// write-backs would allocate; restoring these needs no allocation, and no rows are saved.
     whole: Vec<Option<KvLayer>>,
+    sealed: super::commit::SealedSnapshots,
     /// The linear-attention layers' states at the checkpoint: evaluated (`checkpoint` evaluates
     /// `arrays()`, the states included) and never written in place (the recurrence always
     /// writes a new buffer), so these handles stay intact through the call.
@@ -235,7 +236,7 @@ impl KvCache {
             empty: self.layers.iter().map(Option::is_none).collect(),
             pre: vec![None; n],
             saved: vec![vec![]; n],
-            whole,
+            whole, sealed: self.checkpoint_sealed_planes()?,
             linear: self.linear.clone(),
             qwen4_idx_empty: self.qwen4_idx_k.iter().map(Option::is_none).collect(),
             qwen4_idx_pre: vec![None; n],
@@ -362,9 +363,10 @@ impl KvCache {
             .collect();
         self.layers.iter_mut().for_each(|l| *l = None);
         let restored = (|| -> Result<()> {
-            for ((layer, base), saved) in self.layers.iter_mut().zip(bases).zip(ck.saved) {
+            for (((layer, base), saved), sealed) in self.layers.iter_mut().zip(bases).zip(ck.saved).zip(ck.sealed.into_iter().chain(std::iter::repeat_with(|| None))) {
                 let Some(base) = base else { continue }; // empty at the checkpoint
-                let (Some(mut k), Some(mut v)) = base else { return Err(Error::Internal("no evaluated KV store to roll back to".into())) };
+                let (sk, sv) = sealed.unzip();
+                let (Some(mut k), Some(mut v)) = (super::commit::SealedSnapshot::restore(sk, base.0), super::commit::SealedSnapshot::restore(sv, base.1)) else { return Err(Error::Internal("no evaluated KV store to roll back to".into())) };
                 if let (KvPlane::Single(ks), KvPlane::Single(vs)) = (&mut k, &mut v) {
                     for (runs, buf) in saved {
                         let n: usize = runs.iter().map(|r| r.1).sum();
@@ -542,21 +544,20 @@ impl KvCache {
         self.capture_spec_steps = false;
         self.qwen4_last_res_hc = None;
         self.ring_highwater = if prefix_len == 0 || !self.has_swa_rings() { 0 } else { self.ring_end() };
+        self.rewind_sealed_planes(prefix_len);
         self.len = prefix_len;
         self.mm_trim();
         Ok(())
     }
 
-    /// Drop any temporary intermediate step handles after a speculative batch is fully accepted.
+    /// Release speculative state after full acceptance.
     #[doc(hidden)]
     pub fn clear_speculative(&mut self) {
         self.spec_steps = None;
         self.capture_spec_steps = false;
     }
 
-    /// Run `model.forward(tokens, self, false)` while capturing intermediate recurrent states for
-    /// `base_len + 1 .. base_len + tokens.len()` so [`KvCache::truncate_speculative`] can rewind
-    /// to any accepted prefix in O(1) without re-forwarding.
+    /// Verify a draft span and capture intermediate recurrent states for rollback.
     #[doc(hidden)]
     pub fn forward_speculative(
         &mut self,
@@ -566,9 +567,7 @@ impl KvCache {
         self.forward_speculative_with_last_only(model, tokens, false)
     }
 
-    /// Like [`Self::forward_speculative`], forwarding `last_only` to [`crate::nn::LlamaModel::forward`]
-    /// so recurrent / PLE `spec_steps` are captured pre-`lm_head` while final norm + `lm_head` run
-    /// only on `[1, hidden]` when `last_only` is true.
+    /// Verify a draft span with the requested logits extent.
     pub(crate) fn forward_speculative_with_last_only(
         &mut self,
         model: &crate::nn::LlamaModel,
@@ -593,21 +592,19 @@ impl KvCache {
                 || model.glm5.is_some()
                 || model.nemochonk.is_some())
             || model.inkling2.is_some();
-        let res = model.forward(tokens, self, last_only);
+        let res = self.with_sealed_verify(tokens.len(), |cache| model.forward(tokens, cache, last_only));
         self.capture_spec_steps = false;
         res
     }
 
-    /// Truncate `self` in O(1) after a [`KvCache::forward_speculative`] pass to `keep`
-    /// (`base_len + 1 <= keep <= self.len`), restoring the exact recurrent state at `keep`.
+    /// Restore the recurrent state and KV visibility after draft rejection.
     #[doc(hidden)]
     pub fn truncate_speculative(&mut self, keep: usize) -> Result<()> {
         self.truncate_speculative_no_eval(keep)?;
         crate::eval(&self.arrays())
     }
 
-    /// As [`KvCache::truncate_speculative`] without calling `crate::eval` on recurrent caches,
-    /// so multi-slot batch verification can drain all rejected slots' lazy rollbacks in one `eval`.
+    /// Schedule draft rollback for a later batched evaluation.
     #[doc(hidden)]
     pub fn truncate_speculative_no_eval(&mut self, keep: usize) -> Result<()> {
         self.capture_spec_steps = false;
@@ -644,6 +641,7 @@ impl KvCache {
             self.qwen4_prev_tokens = steps.qwen4_prev_tokens[idx].clone();
         }
         self.ring_highwater = if keep == 0 || !self.has_swa_rings() { 0 } else { self.ring_end() };
+        self.rewind_sealed_planes(keep);
         self.len = keep;
         self.mm_trim();
         Ok(())
@@ -667,14 +665,13 @@ impl KvCache {
             self.ring_highwater = self.ring_end();
         }
         self.spec_steps = None;
+        self.rewind_sealed_planes(keep);
         self.len = keep;
         self.mm_trim();
         Ok(())
     }
 
-    /// Capture a zero-KV-copy [`KvPrefixSnapshot`] at the current `self.len` boundary.
-    /// Holds only evaluated recurrent state handles (`linear`, `qwen4_ple_conv`, `qwen4_prev_tokens`,
-    /// `inkling2_conv`), leaving `layers` and `qwen4_idx_*` unshared for in-place `write_slice`.
+    /// Capture recurrent state handles at the current KV boundary.
     pub(crate) fn snapshot_prefix(&self) -> Result<KvPrefixSnapshot> {
         self.verify_prefix_stores(self.len)?;
         crate::eval(&self.arrays())?;
@@ -713,6 +710,7 @@ impl KvCache {
         self.capture_spec_steps = false;
         self.qwen4_last_res_hc = None;
         self.ring_highwater = if snap.len == 0 || !self.has_swa_rings() { 0 } else { self.ring_end() };
+        self.rewind_sealed_planes(snap.len);
         self.len = snap.len;
         self.mm_pos = snap.mm_pos.clone();
         self.mm_trim();

@@ -81,6 +81,7 @@ impl LlamaModel {
             };
         }
         self.check_active_adapter()?;
+        let sealed = caches.iter().any(|c| c.config().quant.is_some_and(crate::kvcache::KvQuant::is_sealed));
         if let Some(q4) = &self.qwen4
             && self.steer.is_none()
             && self.attn_impl != crate::AttnImpl::Flash
@@ -95,7 +96,7 @@ impl LlamaModel {
                     "Gemma 4 PLE / KV-sharing model does not support batched decode (B > 1) in this build: use B = 1".into(),
                 ));
             }
-            if self.steer.is_none()
+            if !sealed && self.steer.is_none()
                 && slot_tokens.iter().zip(caches.iter()).all(|(tokens, ca)| ca.ring_chunk_cap().is_none_or(|cap| tokens.len() <= cap))
             {
                 return crate::gemma4::forward_batch_tokens_selected(
@@ -118,7 +119,7 @@ impl LlamaModel {
             );
         }
         // Specialized architectures or steering fall back cleanly to per-slot forwards.
-        if !self.generic_gqa_batch() {
+        if sealed || !self.generic_gqa_batch() {
             let undos: Vec<_> = caches.iter().map(|ca| ca.graph_undo()).collect();
             let mut rows = Vec::with_capacity(b);
             for (s, &toks) in slot_tokens.iter().enumerate() {

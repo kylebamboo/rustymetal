@@ -648,7 +648,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let draft = if cfg.embeddings_only {
         None
     } else {
-        let _ = model.new_cache_with(cfg.kv_config)?;
+        if cfg.kv_config.quant != Some(rustymetal::kvcache::KvQuant::Auto) && cfg.kv_config.quant != Some(rustymetal::kvcache::KvQuant::Tq4) {
+            let _ = model.new_cache_with(cfg.kv_config)?;
+        }
         match &draft_path {
             Some(dp) => Some(cli::load_draft(Path::new(dp), &model, &tok, device, f32_residual, &cfg)?),
             None => None,
@@ -670,17 +672,21 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             weight_gib,
         );
     } else {
-        let est = model.kv_estimate(
-            cfg.prefill_chunk.min(cfg.ctx_size),
-            cfg.ctx_size,
-            &cfg.kv_config,
-            rustymetal::kvcache::KvUse::MultiTurn,
-        );
         if explicit.slots_auto {
+            let est = model.kv_estimate(
+                cfg.prefill_chunk.min(cfg.ctx_size), cfg.ctx_size, &cfg.kv_config,
+                rustymetal::kvcache::KvUse::MultiTurn,
+            );
             let auto = rustymetal::serve::auto_slots(&model, weight_bytes as u64, est.bytes as u64, cfg.mtp_draft_k);
             eprintln!("--slots auto -> {auto}");
             cfg.slots = auto.slots;
         }
+        cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load("serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots)?;
+        let _ = model.new_cache_with(cfg.kv_config)?;
+        let est = model.kv_estimate(
+            cfg.prefill_chunk.min(cfg.ctx_size), cfg.ctx_size, &cfg.kv_config,
+            rustymetal::kvcache::KvUse::MultiTurn,
+        );
         if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
             return Err(Error::Unsupported(
                 "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),

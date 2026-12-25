@@ -29,13 +29,13 @@ pub(super) fn model_kv_quant_cap(
     llama4_chunked: bool,
     head_dim: usize,
 ) -> KvQuantCap {
-    if !arch.supports_kv_window_and_quant()
-        || (arch == HeaderArch::MUSE && per_layer_swa)
-        || (arch == HeaderArch::LLAMA4 && llama4_chunked)
-        || uniform_swa
-    {
+    if arch == HeaderArch::QWEN4 || uniform_swa || (arch == HeaderArch::LLAMA4 && llama4_chunked) {
         KvQuantCap::None
-    } else if reference::kvcache::Quant::Tq4.check(head_dim).is_ok() {
+    } else if arch.supports_sealed_kv() && reference::tq4::check_head_dim(head_dim).is_ok() {
+        KvQuantCap::SealedTq4 { supports_spec_verify: true }
+    } else if !arch.supports_kv_window_and_quant() || (arch == HeaderArch::MUSE && per_layer_swa) {
+        KvQuantCap::None
+    } else if reference::tq4::check_head_dim(head_dim).is_ok() {
         KvQuantCap::LegacyTq4
     } else if head_dim > 0 && reference::kvcache::Quant::Q8.check(head_dim).is_ok() {
         KvQuantCap::Q8Only

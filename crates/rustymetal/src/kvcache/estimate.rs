@@ -191,6 +191,12 @@ fn total_bytes_per_token(m: &KvDims, cfg: &KvCacheConfig) -> usize {
 /// `context` or more leaves no growth overlap, and `rows` / `bytes` follow `max(context, reserve)`. Only stores
 /// that are sized by `KvCache::rows_at` honour a hint (see `LlamaModel::kv_estimate_reserved`).
 pub fn estimate_reserved(m: &KvDims, prompt: usize, context: usize, reserve: usize, cfg: &KvCacheConfig, usage: KvUse) -> KvEstimate {
+    if let Some((k, v)) = cfg.quant.and_then(KvQuant::sealed_widths) {
+        return super::tq4::sealed::estimate(m, prompt, context, reserve, cfg, usage, [k, v]);
+    }
+    if cfg.quant == Some(KvQuant::Auto) {
+        return estimate_reserved(m, prompt, context, reserve, &KvCacheConfig { quant: None, ..*cfg }, usage);
+    }
     let is_tq4 = cfg.quant.is_some_and(|q| q.is_tq4());
     let per_row = cfg.row_bytes(m.head_dim, m.dt);
     let bytes_per_token = total_bytes_per_token(m, cfg);

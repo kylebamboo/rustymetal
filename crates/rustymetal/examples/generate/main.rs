@@ -202,7 +202,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         let knobs = if applied_knobs.is_empty() { "none".into() } else { applied_knobs.join(", ") };
         eprintln!("generate: applied tune_profile.json (t1={t1}; serve_knobs: {knobs})");
     }
-    parsed.kv = rustymetal::kvcache::resolve_kv_config_with_notice(&model, parsed.kv);
+
     let resolved_attn = parsed.attn.unwrap_or(rustymetal::AttnImpl::Exact);
     model.attn_impl = resolved_attn;
     model.matmul_impl = parsed.matmul;
@@ -329,6 +329,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let _keep_media = (&pending, &pending_audio);
     let stop = collect_stop_ids(&tok);
 
+    parsed.kv = rustymetal::offload::cli::resolve_kv_at_load(
+        "generate", &model, parsed.kv, Some(dir), ids.len().saturating_add(parsed.max_new), 1,
+    )?;
     let mut cache = rustymetal::offload::cli::reserve_and_check_generate_kv(
         &model,
         &parsed.kv,

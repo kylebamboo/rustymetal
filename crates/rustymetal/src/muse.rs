@@ -139,7 +139,7 @@ pub(crate) fn forward_hidden_tapped(
     let has_swa = mu.config.sliding_window > 0 && mu.config.is_swa.iter().any(|&s| s);
     if has_swa
         && let Some(ca) = cache.as_deref()
-        && (ca.config().window.is_some() || ca.config().quant.is_some())
+        && (ca.config().window.is_some() || ca.config().quant.is_some_and(|q| !q.is_sealed()))
     {
         return Err(Error::Unsupported(
             "Muse-Glimmer per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into(),

@@ -441,7 +441,7 @@ fn encode_with(
     };
     let (q8, row_len, group) = match quant {
         Some(qz @ KvQuant::Affine { group, .. }) => ("_q8", qz.row_words(d, dt), group),
-        Some(KvQuant::Tq4 | KvQuant::TqK8V4) => return Err(Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1".into())),
+        Some(_) => return Err(Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1".into())),
         None => ("", d, 0),
     };
     let fparams = |nseg: usize, mode: u32| -> Result<Vec<u8>> {

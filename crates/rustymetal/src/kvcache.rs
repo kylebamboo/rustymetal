@@ -237,6 +237,7 @@ pub struct KvCache {
     /// multi-stream residual `res_hc` (`[1, T, H_c, D]`) in `qwen4_last_res_hc` for MTP drafting.
     pub(crate) qwen4_capture_res_hc: bool,
     pub(crate) qwen4_last_res_hc: Option<Array>,
+    pub(crate) in_spec_verify: bool,
     pub(crate) capture_spec_steps: bool,
     pub(crate) spec_steps: Option<checkpoint::KvSpecSteps>,
     pub(crate) len: usize,
@@ -295,6 +296,7 @@ impl KvCache {
             mla_kv: (0..layers).map(|_| None).collect(),
             qwen4_capture_res_hc: false,
             qwen4_last_res_hc: None,
+            in_spec_verify: false,
             capture_spec_steps: false,
             spec_steps: None,
             len: 0,
@@ -457,6 +459,7 @@ impl KvCache {
     /// Effective quantisation mode for layer `i` under an explicit `(first, last)` protected boundary.
     pub(crate) fn effective_layer_quant_for_boundary(&self, i: usize, boundary: (usize, usize)) -> Option<KvQuant> {
         match self.config.quant {
+            Some(q) if q.is_sealed() && !matches!(self.layer_layouts.get(i), Some(LayerLayout::Full)) => None,
             Some(q) if q.is_tq4() && self.config.tq4_protect_boundaries && !self.layers.is_empty() && (i == boundary.0 || i == boundary.1) => Some(KvQuant::Q8),
             other => other,
         }
@@ -484,10 +487,13 @@ impl KvCache {
     }
 
     pub(crate) fn append_kv_layer(&self, i: usize, k: &Array, v: &Array) -> Result<KvLayer> {
-        if let Some(q) = self.effective_layer_quant(i)
-            && q.is_tq4()
-        {
-            return tq4::append_kv_tq4(self, i, q, k, v);
+        if let Some(quant) = self.effective_layer_quant(i) {
+            if quant.is_sealed() {
+                return tq4::sealed::append(self, i, quant, k, v);
+            }
+            if quant.is_tq4() {
+                return tq4::append_kv_tq4(self, i, quant, k, v);
+            }
         }
         let (kb, vb) = self.append_kv_raw(i, k, v)?;
         Ok((KvPlane::Single(kb), KvPlane::Single(vb)))
@@ -507,6 +513,16 @@ impl KvCache {
     pub(crate) fn attend_gated_decode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, gate: &Array) -> Result<Option<(Array, KvLayer)>> {
         let cfg = &self.config;
         let (offset, t, d) = (self.len, k.shape()[2], k.shape()[3]);
+        if t == 1 && q.shape()[0] == 1 && q.device() == crate::Device::Gpu
+            && self.effective_layer_quant(i).is_some_and(KvQuant::is_sealed)
+        {
+            let planes = self.append_kv_layer(i, k, v)?;
+            let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = &planes else {
+                return Err(Error::Internal("expected sealed KV planes".into()));
+            };
+            let o = tq4::sealed::attend_gated(q, k, v, u32_of(i, "kv_source_layer")?, offset, scale, gate)?;
+            return Ok(Some((o, planes)));
+        }
         if self.shared_trunk.is_some() || t != 1 || q.shape()[0] != 1 || cfg.window.is_some() || cfg.quant.is_some() || self.poisoned || q.device() != crate::Device::Gpu || !matches!(d, 64 | 128 | 256 | 512) {
             return Ok(None);
         }
@@ -555,13 +571,13 @@ impl KvCache {
         if cfg.quant.is_some_and(|q| q.is_tq4()) && (layer_window > 0 || cfg.window.is_some()) {
             return Err(Error::Unsupported(tq4::ERR_SWA_WINDOW_SHIFT.into()));
         }
-        if layer_window > 0 && (cfg.window.is_some() || cfg.quant.is_some()) {
+        if layer_window > 0 && (cfg.window.is_some() || cfg.quant.is_some_and(|q| !q.is_sealed())) {
             return Err(Error::Unsupported("per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into()));
         }
         if self.poisoned {
             return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
         }
-        if attn == crate::AttnImpl::Flash {
+        if attn == crate::AttnImpl::Flash && !cfg.quant.is_some_and(KvQuant::is_sealed) {
             crate::flash::kv_supported(cfg.window.is_some(), cfg.quant)?;
         }
         if let Some(c) = cfg.chunk() && cfg.window.is_some() && t > c {
@@ -574,6 +590,9 @@ impl KvCache {
     fn attend_over_stores(&self, kv_source_layer: u32, q: &Array, kb: &KvPlane, vb: &KvPlane, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
         if fast_attn {
             crate::eval::fast_attn::check_t1_logical_endpoint(self.len as u64 + t as u64)?;
+        }
+        if let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (kb, vb) {
+            return tq4::sealed::attend(q, k, v, kv_source_layer, self.len, scale, fast_attn, None);
         }
         if kb.is_tq4() || vb.is_tq4() {
             return tq4::attend_tq4_stores(q, kb, vb, kv_source_layer, self.len, t, scale, attn, fast_attn);

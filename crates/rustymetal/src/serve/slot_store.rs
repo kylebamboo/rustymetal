@@ -32,10 +32,10 @@ use std::sync::{Arc, mpsc};
 
 const MAGIC: &[u8; 8] = b"RMXKVST\0";
 /// Bump on any incompatible layout change (`v1` legacy, `v2` tagged TQ4/TqK8V4 planes).
-pub(crate) const FORMAT_VERSION: u32 = 2;
+pub(crate) const FORMAT_VERSION: u32 = 3;
 
 fn state_version_for(kv: &KvCacheConfig) -> u32 {
-    if kv.quant.is_some_and(|q| q.is_tq4()) { FORMAT_VERSION } else { 1 }
+    kv.state_version()
 }
 
 /// Persistence and context-management options of [`super::ServeConfig`].
@@ -121,6 +121,8 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
     let ver = state_version_for(kv);
     let tq4_extra = if kv.quant.is_some_and(|q| q.is_tq4()) {
         format!(";tq4_protect={};tq4_schema=tq4_v1", u8::from(kv.tq4_protect_boundaries))
+    } else if ver == 3 {
+        ";tq4_schema=sealed_bms_h64_v1".into()
     } else {
         String::new()
     };
@@ -152,6 +154,7 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
                 crate::kvcache::KvQuant::Affine { bits, group } => format!("q{bits}g{group}"),
                 crate::kvcache::KvQuant::Tq4 => "tq4".to_string(),
                 crate::kvcache::KvQuant::TqK8V4 => "tq-k8v4".to_string(),
+                other => crate::kvcache::kv_quant_name(Some(other)),
             },
         ),
         tq4_extra,

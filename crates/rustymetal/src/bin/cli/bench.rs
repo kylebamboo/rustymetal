@@ -46,7 +46,7 @@ options:
   --no-tune-profile          Ignore tune_profile.json and force default static Tier T1 thresholds
   --cpu                      Run on pure-Rust CPU reference stream (implies --exact)
   --attn exact|flash         Attention kernel for timing phase (default: exact)
-  --kv-quant none|q8|q4|tq4|tq-k8v4  KV cache quantisation for timing phase (default: none)
+  --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV cache quantisation for timing phase (default: none)
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
   --kv-dtype default|bf16|f16|f32  KV cache dtype for timing phase
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (local only; never sent to leaderboard)
@@ -510,15 +510,16 @@ pub fn run_cli(args: Vec<String>) {
         rustymetal::reset_active_t1_thresholds();
     }
 
-    let kv_cfg = rustymetal::kvcache::resolve_kv_config_with_notice(
-        &model,
+    let kv_cfg = rustymetal::offload::cli::resolve_kv_at_load(
+        "bench", &model,
         KvCacheConfig {
             store_dtype: cfg.kv_dtype,
             quant: cfg.kv_quant,
             tq4_protect_boundaries: cfg.kv_tq4_protect,
             ..Default::default()
         },
-    );
+        Some(&model_path), cfg.ctx_len.max(cfg.pp_tokens.saturating_add(cfg.steps)), 1,
+    ).unwrap_or_else(|e| fail_code(&e.to_string(), 1));
     let resolved_kv_label = rustymetal::kvcache::kv_quant_name(kv_cfg.quant);
     let (prefill_tps, decode_tps, decode_long_tps, hot_ttft_ms) =
         run_timing_phase(&model, kv_cfg, cfg.pp_tokens, cfg.steps, cfg.ctx_len)

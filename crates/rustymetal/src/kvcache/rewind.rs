@@ -104,6 +104,10 @@ pub fn kv_quant_tag(cfg: &KvCacheConfig) -> u8 {
         },
         Some(super::KvQuant::Tq4) => 8,
         Some(super::KvQuant::TqK8V4) => 9,
+        Some(super::KvQuant::SealedTq4) => 10,
+        Some(super::KvQuant::TqK4V2) => 11,
+        Some(super::KvQuant::TqK3V2) => 12,
+        Some(super::KvQuant::Auto) => 13,
     };
     let dt = match cfg.store_dtype {
         None => 0u8,

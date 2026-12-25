@@ -32,6 +32,8 @@ impl crate::kvcache::KvEstimate {
         usage: KvUse,
         window: usize,
     ) -> Self {
+        let dense = KvCacheConfig { quant: cfg.quant.filter(|q| !q.is_sealed()), ..*cfg };
+        let cfg = &dense;
         let estimate = crate::kvcache::estimate_reserved;
         if window == 0 || cfg.window.is_some() || cfg.quant.is_some() || dims.layers == 0 {
             return estimate(dims, prompt, context, reserve, cfg, usage);

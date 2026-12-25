@@ -230,7 +230,7 @@ pub struct SharedScheduler {
     causal_embed_inputs_err: std::sync::OnceLock<String>,
     /// Default causal pooling mode (`--pooling` or GGUF `{arch}.pooling_type`).
     default_embed_pooling: std::sync::OnceLock<crate::embed::EmbedPooling>,
-    /// Resolved KV quantisation label reported by `GET /props` (`"none"`, `"q8"`, `"q4"`, `"tq4"`, `"tq-k8v4"`).
+    /// Concrete KV quantisation label reported by `GET /props`.
     kv_quant: std::sync::OnceLock<String>,
     /// Configured serving profile reported by `GET /props`.
     profile: std::sync::OnceLock<super::profile::ServeProfile>,

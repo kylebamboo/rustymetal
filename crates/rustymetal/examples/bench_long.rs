@@ -3,7 +3,7 @@
 //! time per token in attention (a profiled step), KV bytes and peak live bytes.
 //!
 //! cargo run --release -p rustymetal --example bench_long -- <model-dir|file.gguf> <context> [steps]
-//!     [--window N] [--sinks S] [--quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries]
+//!     [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries]
 //!     [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--yarn F]
 //!
 //! `--yarn F`: YaRN RoPE scaling by F over 32768 native positions (Qwen3's documented long-context
@@ -24,12 +24,12 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustymetal bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--window N] [--sinks S] [--quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
+            "usage: rustymetal bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
         );
         return Ok(());
     }
     let usage = || -> ! {
-        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--matmul exact|split-k] [--yarn F]");
+        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--matmul exact|split-k] [--yarn F]");
         std::process::exit(2)
     };
     let mut kv = KvCacheConfig::default();
@@ -90,7 +90,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let json = rustymetal::json::parse(&cfg).map_err(|e| rustymetal::Error::InvalidArgument(format!("--yarn: {e:?}")))?;
         m.config.rope_scaling = rustymetal::rope::scaling_from_config(&json)?;
     }
-    kv = rustymetal::kvcache::resolve_kv_config_with_notice(&m, kv);
+    kv = rustymetal::offload::cli::resolve_kv_at_load("bench-long", &m, kv, Some(std::path::Path::new(dir)), ctx.saturating_add(steps), 1)?;
     let weights = m.weight_bytes();
     let est = m.kv_estimate(ctx, ctx + steps, &kv, rustymetal::kvcache::KvUse::PromptThenDecode);
     rustymetal::kvcache::check_memory(weights, &est)?;
@@ -189,11 +189,8 @@ fn mode(kv: &KvCacheConfig) -> String {
         None => "full".into(),
     };
     if let Some(q) = kv.quant {
-        match q {
-            rustymetal::kvcache::KvQuant::Affine { bits, .. } => s += &format!(" q{bits}"),
-            rustymetal::kvcache::KvQuant::Tq4 => s += " tq4",
-            rustymetal::kvcache::KvQuant::TqK8V4 => s += " tq-k8v4",
-        }
+        s.push(' ');
+        s.push_str(&rustymetal::kvcache::kv_quant_name(Some(q)));
     }
     if let Some(dt) = kv.store_dtype {
         s += &format!(" kv {}", dt.name());

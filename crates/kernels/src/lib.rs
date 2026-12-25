@@ -332,7 +332,15 @@ impl Context {
         if p.thread_execution_width() != 32 {
             return Err(Error::Unsupported(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
         }
-        let min_threads = if domains::Domain::for_kernel(name).is_fast() { 128 } else { THREADGROUP };
+        let min_threads = if name.starts_with("kv_tq4_sealed_") || name.starts_with("t1_tq4_sealed_") {
+            32
+        } else if name.starts_with("kv_tq4_seal_") {
+            64
+        } else if domains::Domain::for_kernel(name).is_fast() {
+            128
+        } else {
+            THREADGROUP
+        };
         if p.max_total_threads_per_threadgroup() < min_threads {
             return Err(Error::Unsupported(format!(
                 "{name}: max {} threads/threadgroup < {min_threads} required",

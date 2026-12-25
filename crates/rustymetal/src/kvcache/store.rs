@@ -33,95 +33,11 @@ pub const DEFAULT_F32_STORE: Dtype = Dtype::BF16;
 pub const ERR_TQ4_PROTECT_REQUIRES_TQ4: &str =
     "--kv-tq4-protect-boundaries requires --kv-quant tq4 or tq-k8v4";
 
-/// Pinned refusal string when a draft-model or MTP cache receives `Tq4` / `TqK8V4`
-/// (`approved-spec.md` §3).
-pub const ERR_DRAFT_MTP_TQ4: &str =
-    "kv_quant tq4: draft-model and MTP KV caches must remain unquantised (BF16/F16)";
-
-/// Parse a KV quantisation as the CLI takes it (`--kv-quant`): `none` (unquantised: rows in the
-/// store dtype, [`KvCacheConfig::store_dt`]), `q8`, `q4` (an experiment), `tq4`, or `tq-k8v4`.
-/// Dtype names are refused here: the store dtype is `--kv-dtype` ([`parse_kv_dtype`]: bf16, f16, f32).
-pub fn parse_kv_quant(s: &str) -> Result<Option<KvQuant>> {
-    match s {
-        "none" => Ok(None),
-        "q8" => Ok(Some(KvQuant::Q8)),
-        "q4" => Ok(Some(KvQuant::Q4)),
-        "tq4" => Ok(Some(KvQuant::Tq4)),
-        "tq-k8v4" => Ok(Some(KvQuant::TqK8V4)),
-        "bf16" | "f16" | "fp16" | "half" | "f32" | "fp32" | "float" => Err(invalid(format!(
-            "KV storage {s:?}: not a quantisation; use \"none\" (unquantised; or q8, q4, tq4, tq-k8v4), and choose the store dtype with --kv-dtype (bf16, the default under f32 activations; f16; f32, the activation dtype of f32-activation models)"
-        ))),
-        _ => Err(invalid(format!("KV storage {s:?}: expected none, q8, q4, tq4 or tq-k8v4"))),
-    }
-}
-
-/// Canonical CLI/API name for an optional [`KvQuant`].
-pub fn kv_quant_name(q: Option<KvQuant>) -> String {
-    match q {
-        None => "none".into(),
-        Some(KvQuant::Q8) => "q8".into(),
-        Some(KvQuant::Q4) => "q4".into(),
-        Some(KvQuant::Affine { bits, group }) => format!("q{bits}g{group}"),
-        Some(KvQuant::Tq4) => "tq4".into(),
-        Some(KvQuant::TqK8V4) => "tq-k8v4".into(),
-    }
-}
-
-/// Refuse explicit `--[no-]kv-tq4-protect-boundaries` / `"kv_tq4_protect_boundaries"` unless
-/// `--kv-quant` is `tq4` or `tq-k8v4`.
-pub fn validate_tq4_protect_flag(explicit: bool, quant: Option<KvQuant>) -> Result<()> {
-    if explicit && !quant.is_some_and(|q| q.is_tq4()) {
-        return Err(invalid(ERR_TQ4_PROTECT_REQUIRES_TQ4.into()));
-    }
-    Ok(())
-}
-
-/// Fail-closed guard for draft-model and MTP cache constructors on `Tq4`/`TqK8V4`.
-pub(crate) fn reject_tq4_draft_or_mtp(cfg: &KvCacheConfig) -> Result<()> {
-    if cfg.quant.is_some_and(|q| q.is_tq4()) {
-        return Err(invalid(ERR_DRAFT_MTP_TQ4.into()));
-    }
-    Ok(())
-}
-
-/// Resolve `cfg` against `model` before `new_cache_with`, `kv_estimate`, or `model_fingerprint`.
-///
-/// On compressed MLA latent models (`DeepSeek2`, `GLM-5`), `Tq4` and `TqK8V4` are auto-bypassed
-/// (`quant = None`, keeping `store_dt` and avoiding the `store_dt(F32)` widening trap) and the
-/// pinned `stderr` notice is returned.
-pub fn resolve_kv_config(
-    model: &crate::nn::LlamaModel,
-    cfg: KvCacheConfig,
-) -> (KvCacheConfig, Option<String>) {
-    if model.arch_caps().kv.bypass_tq4_to_latent {
-        let mode = match cfg.quant {
-            Some(KvQuant::Tq4) => Some("tq4"),
-            Some(KvQuant::TqK8V4) => Some("tq-k8v4"),
-            _ => None,
-        };
-        if let Some(mode) = mode {
-            let resolved = KvCacheConfig { quant: None, ..cfg };
-            let store_dt = resolved.store_dt(model.activation_dtype()).name();
-            let notice = format!(
-                "preflight: note: --kv-quant {mode} bypassed on compressed MLA latent cache (keeping {store_dt} c_kv + k_rope)"
-            );
-            return (resolved, Some(notice));
-        }
-    }
-    (cfg, None)
-}
-
-/// [`resolve_kv_config`] that prints the MLA bypass notice once to `stderr` when triggered.
-pub fn resolve_kv_config_with_notice(
-    model: &crate::nn::LlamaModel,
-    cfg: KvCacheConfig,
-) -> KvCacheConfig {
-    let (resolved, notice) = resolve_kv_config(model, cfg);
-    if let Some(msg) = notice {
-        eprintln!("{msg}");
-    }
-    resolved
-}
+pub use super::tq4::load::{
+    ERR_DRAFT_MTP_TQ4, kv_quant_name, parse_kv_quant, resolve_kv_config, resolve_kv_config_with_notice,
+    validate_tq4_protect_flag,
+};
+pub(crate) use super::tq4::load::reject_tq4_draft_or_mtp;
 
 /// Check whether `(windowed, quant)` is supported by `AttnImpl::Flash`.
 pub fn check_flash_kv(windowed: bool, quant: Option<KvQuant>) -> Result<()> {
@@ -154,6 +70,14 @@ pub(crate) fn widened(rows: &Array, dt: Dtype) -> Result<Array> {
 }
 
 impl KvCacheConfig {
+    pub(crate) fn state_version(&self) -> u32 {
+        match self.quant {
+            Some(q) if q.is_sealed() => 3,
+            Some(q) if q.is_tq4() => 2,
+            _ => 1,
+        }
+    }
+
     pub fn validate(&self, head_dim: usize) -> Result<()> {
         if self.window == Some(0) {
             return Err(invalid("KV window must be at least 1".into()));
@@ -165,7 +89,7 @@ impl KvCacheConfig {
             return Err(invalid("prefill chunk must be at least 1 token".into()));
         }
         if let Some(q) = self.quant {
-            if q.is_tq4() {
+            if q.is_tq4() || q.is_sealed() {
                 if self.window.is_some() {
                     return Err(Error::Unsupported(tq4::ERR_SWA_WINDOW_SHIFT.into()));
                 }
@@ -232,6 +156,15 @@ impl KvCacheConfig {
         match self.quant {
             Some(KvQuant::Tq4) => (tq4_bytes, tq4_bytes),
             Some(KvQuant::TqK8V4) => (KvQuant::Q8.row_words(head_dim, dt) * 4, tq4_bytes),
+            Some(q) if q.is_sealed() => {
+                let (k, v) = q.sealed_widths().unwrap_or((reference::tq4::CodeWidth::Four, reference::tq4::CodeWidth::Four));
+                let row = |bits| head_dim * bits / 8 + (head_dim / 64) * 4;
+                (row(k as usize), row(v as usize))
+            }
+            Some(KvQuant::Auto) => {
+                let b = head_dim * KvCacheConfig { quant: None, ..*self }.store_dt(dt).size();
+                (b, b)
+            }
             Some(q) => {
                 let b = q.row_words(head_dim, dt) * 4;
                 (b, b)
@@ -258,7 +191,7 @@ impl KvCacheConfig {
     /// unquantised (`BF16`/`F16`) and avoids the `store_dt(F32)` widening trap.
     pub fn for_draft(&self) -> Self {
         let quant = match self.quant {
-            Some(q) if q.is_tq4() => None,
+            Some(q) if q.is_tq4() || q.is_sealed() || q == KvQuant::Auto => None,
             other => other,
         };
         Self { quant, tq4_protect_boundaries: false, ..*self }
@@ -271,7 +204,7 @@ impl KvCacheConfig {
     pub fn store_dt(&self, act: Dtype) -> Dtype {
         match self.store_dtype {
             Some(dt) => dt,
-            None if self.quant.is_none() && act == Dtype::F32 => DEFAULT_F32_STORE,
+            None if act == Dtype::F32 && self.quant.is_none_or(KvQuant::is_sealed) => DEFAULT_F32_STORE,
             None => act,
         }
     }
@@ -297,7 +230,8 @@ impl KvCacheConfig {
             (Some(dt), _) if !kv_dtype_ok(act, dt) => Err(invalid(format!(
                 "KV store dtype {dt:?} under {act:?} activations: a {dt:?} store needs f32 activations (the embedding's dtype; f32 for a quantised GGUF embedding) or {dt:?} ones; this model's cache stores {act:?}"
             ))),
-            (Some(dt), Some(q)) if dt != act => Err(invalid(format!(
+            (Some(Dtype::F32), Some(q)) if q.is_sealed() => Err(invalid("sealed KV requires a 16-bit cache store".into())),
+            (Some(dt), Some(q)) if dt != act && !q.is_sealed() => Err(invalid(format!(
                 "KV store dtype {dt:?} with a quantised cache ({q:?}): both define how a cached row is stored, so they are mutually exclusive; use one"
             ))),
             _ => Ok(()),
@@ -529,19 +463,19 @@ impl KvCache {
                 "Llama 4 chunked iRoPE does not support sliding-window or quantised KV cache modes".into(),
             ));
         }
-        if m.inkling2.is_some() && (config.window.is_some() || config.quant.is_some()) {
+        if m.inkling2.is_some() && (config.window.is_some() || config.quant.is_some_and(|q| !q.is_sealed())) {
             return Err(crate::Error::Unsupported(
                 "Inkling 2 hybrid local/global relative attention does not support external sliding-window or quantised KV cache modes".into(),
             ));
         }
         if m.muse.as_ref().is_some_and(|mu| mu.config.sliding_window > 0 && mu.config.is_swa.iter().any(|&s| s))
-            && (config.window.is_some() || config.quant.is_some())
+            && (config.window.is_some() || config.quant.is_some_and(|q| !q.is_sealed()))
         {
             return Err(crate::Error::Unsupported(
                 "Muse-Glimmer per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into(),
             ));
         }
-        if m.gemma4.is_some() && (config.window.is_some() || config.quant.is_some()) {
+        if m.gemma4.is_some() && (config.window.is_some() || config.quant.is_some_and(|q| !q.is_sealed())) {
             return Err(crate::Error::Unsupported(
                 "Gemma 4 heterogeneous SWA / global-512 attention does not support --kv-window or --kv-quant cache overrides".into(),
             ));
@@ -563,6 +497,9 @@ impl KvCache {
         }
         if let Some(why) = m.swa_cache_unsupported(&config) {
             return Err(crate::Error::Unsupported(why));
+        }
+        if config.quant.is_some_and(KvQuant::is_sealed) && !tq4::load::supports_sealed(m, &config) {
+            return Err(Error::Unsupported("sealed KV is unavailable for this model geometry or store dtype".into()));
         }
         config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
@@ -679,7 +616,7 @@ mod tests {
         // Pinned §3 bad-quant string
         let bad = parse_kv_quant("q6").unwrap_err();
         assert!(
-            matches!(&bad, Error::InvalidArgument(m) if m == "KV storage \"q6\": expected none, q8, q4, tq4 or tq-k8v4"),
+            matches!(&bad, Error::InvalidArgument(m) if m == "KV storage \"q6\": expected auto, none, q8, q4, tq4, tq-k8v4, tq-k4v2 or tq-k3v2"),
             "{bad:?}"
         );
 

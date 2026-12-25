@@ -8,8 +8,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) mod encode;
+pub(crate) mod load;
 pub(crate) mod ops;
 pub(crate) mod persist;
+pub(crate) mod sealed;
+#[cfg(test)]
+mod packing_tests;
 #[cfg(test)]
 mod tests;
 
@@ -35,6 +39,7 @@ pub(crate) const ERR_PAGED_DONATION: &str =
 pub enum KvPlane {
     Single(Array),
     Tq4 { qs: Array, meta: Array },
+    Sealed(sealed::SealedPlane),
 }
 
 /// Per-layer `(K, V)` plane pair stored in [`KvCache`] and [`super::KvSharedPrefix`].
@@ -46,6 +51,7 @@ impl KvPlane {
         match self {
             Self::Single(a) => a.shape()[2],
             Self::Tq4 { qs, .. } => qs.shape()[2],
+            Self::Sealed(p) => reference::tq4::SINK_ROWS + p.sealed_len + p.tail_len,
         }
     }
 
@@ -54,6 +60,7 @@ impl KvPlane {
         match self {
             Self::Single(a) => a.device(),
             Self::Tq4 { qs, .. } => qs.device(),
+            Self::Sealed(p) => p.sinks.device(),
         }
     }
 
@@ -66,14 +73,14 @@ impl KvPlane {
     pub fn as_single(&self) -> Option<&Array> {
         match self {
             Self::Single(a) => Some(a),
-            Self::Tq4 { .. } => None,
+            _ => None,
         }
     }
 
     /// Borrow `(qs, meta)` if `Tq4`.
     pub fn as_tq4(&self) -> Option<(&Array, &Array)> {
         match self {
-            Self::Single(_) => None,
+            Self::Single(_) | Self::Sealed(_) => None,
             Self::Tq4 { qs, meta } => Some((qs, meta)),
         }
     }
@@ -86,6 +93,7 @@ impl KvPlane {
                 out.push(qs);
                 out.push(meta);
             }
+            Self::Sealed(p) => out.extend(p.arrays()),
         }
     }
 
@@ -102,6 +110,7 @@ impl KvPlane {
                     return Err(Error::Internal("KV store shorter than rewind prefix".into()));
                 }
             }
+            Self::Sealed(p) => p.verify_prefix(min_rows)?,
         }
         Ok(())
     }
@@ -122,6 +131,7 @@ impl KvPlane {
                 add(qs);
                 add(meta);
             }
+            Self::Sealed(p) => p.arrays().into_iter().for_each(add),
         }
         total
     }
@@ -147,6 +157,7 @@ impl KvPlane {
         match self {
             Self::Single(a) => ok(a),
             Self::Tq4 { qs, meta } => ok(qs) && ok(meta),
+            Self::Sealed(_) => false,
         }
     }
 
@@ -158,6 +169,7 @@ impl KvPlane {
                 qs: Array::try_paged_kv_copy_block(qs, old_id, new_id)?,
                 meta: Array::try_paged_kv_copy_block(meta, old_id, new_id)?,
             }),
+            Self::Sealed(_) => Err(Error::Unsupported(sealed::ERR_SEALED_PAGED.into())),
         }
     }
 
@@ -167,13 +179,14 @@ impl KvPlane {
         match self {
             Self::Single(a) => Ok(Self::Single(a.try_copy()?)),
             Self::Tq4 { qs, meta } => Ok(Self::Tq4 { qs: qs.try_copy()?, meta: meta.try_copy()? }),
+            Self::Sealed(_) => Err(Error::Unsupported(sealed::ERR_SEALED_PAGED.into())),
         }
     }
 }
 
 /// Pinned refusal helper for non-causal vision image spans over TQ4 KV caches.
 pub(crate) fn check_vision_noncausal(k: &KvPlane, v: &KvPlane) -> Result<()> {
-    if k.is_tq4() || v.is_tq4() {
+    if k.is_tq4() || v.is_tq4() || matches!(k, KvPlane::Sealed(_)) || matches!(v, KvPlane::Sealed(_)) {
         return Err(Error::Unsupported(ERR_VISION_NONCAUSAL.into()));
     }
     Ok(())
@@ -293,7 +306,7 @@ fn append_tq4_plane(
     let (pq, pm) = match prev {
         Some(KvPlane::Tq4 { qs, meta }) => (Some(qs), Some(meta)),
         None => (None, None),
-        Some(KvPlane::Single(_)) => {
+        Some(_) => {
             return Err(Error::Internal("KV cache layer changed from Single to Tq4".into()));
         }
     };
@@ -338,7 +351,7 @@ pub(crate) fn append_kv_tq4(
             let prev_k = match pk {
                 Some(KvPlane::Single(a)) => Some(a),
                 None => None,
-                Some(KvPlane::Tq4 { .. }) => {
+                Some(_) => {
                     return Err(Error::Internal("KV cache TqK8V4 K layer changed from Tq4 to Single".into()));
                 }
             };
@@ -384,6 +397,7 @@ pub(crate) fn attend_tq4_stores(
             let vqs_s = v_qs.try_slice(2, 0, need)?;
             let vm_s = v_meta.try_slice(2, 0, need)?;
             match kb {
+                KvPlane::Sealed(_) => Err(Error::Internal("sealed KV passed to legacy TQ4 dispatch".into())),
                 KvPlane::Tq4 { qs: k_qs, meta: k_meta } => {
                     let kqs_s = k_qs.try_slice(2, 0, need)?;
                     let km_s = k_meta.try_slice(2, 0, need)?;
@@ -402,6 +416,7 @@ pub(crate) fn attend_tq4_stores(
         Tq4Dispatch::T1FlashPrefillDecoded | Tq4Dispatch::T2FlashPrefillDecoded => {
             let v_dec = Array::try_kv_tq4_decode(&v_qs.try_slice(2, 0, need)?, &v_meta.try_slice(2, 0, need)?, q.dtype())?;
             let (q_eff, k_dec) = match kb {
+                KvPlane::Sealed(_) => return Err(Error::Internal("sealed KV passed to legacy TQ4 dispatch".into())),
                 KvPlane::Tq4 { qs: k_qs, meta: k_meta } => (
                     Array::try_kv_tq4_rotate(q, kv_source_layer, hkv32, false, false)?,
                     Array::try_kv_tq4_decode(&k_qs.try_slice(2, 0, need)?, &k_meta.try_slice(2, 0, need)?, q.dtype())?,
@@ -423,6 +438,7 @@ pub(crate) fn attend_tq4_stores(
             let vqs_s = v_qs.try_slice(2, 0, need)?;
             let vm_s = v_meta.try_slice(2, 0, need)?;
             match kb {
+                KvPlane::Sealed(_) => Err(Error::Internal("sealed KV passed to legacy TQ4 dispatch".into())),
                 KvPlane::Tq4 { qs: k_qs, meta: k_meta } => {
                     let kqs_s = k_qs.try_slice(2, 0, need)?;
                     let km_s = k_meta.try_slice(2, 0, need)?;
@@ -446,6 +462,7 @@ pub(crate) fn paged_layer_block_bytes(k: &KvPlane, v: &KvPlane) -> usize {
     let plane_bytes = |p: &KvPlane| match p {
         KvPlane::Single(a) => one(a),
         KvPlane::Tq4 { qs, meta } => one(qs).saturating_add(one(meta)),
+        KvPlane::Sealed(p) => p.arrays().into_iter().map(one).fold(0, usize::saturating_add),
     };
     plane_bytes(k).saturating_add(plane_bytes(v))
 }
@@ -475,6 +492,7 @@ pub(crate) fn alloc_paged_planes(
             KvQuant::Affine { .. } => {
                 return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
             }
+            _ => return Err(Error::Unsupported(sealed::ERR_SEALED_PAGED.into())),
         }
     }
     let zero_f = Array::from_slice(&[0.0f32], &[1], device)?.try_astype(dtype)?;
@@ -502,6 +520,7 @@ pub(crate) fn alloc_paged_planes(
             Some(KvQuant::Affine { .. }) => (mk_q8()?, mk_q8()?),
             Some(KvQuant::Tq4) => (mk_tq4()?, mk_tq4()?),
             Some(KvQuant::TqK8V4) => (mk_q8()?, mk_tq4()?),
+            _ => return Err(Error::Unsupported(sealed::ERR_SEALED_PAGED.into())),
         };
         let mut refs = Vec::with_capacity(4);
         kp.push_arrays(&mut refs);
@@ -540,6 +559,7 @@ pub(crate) fn paged_write_layer_planes(
                     meta: Array::try_paged_kv_write(meta, &nm, bids, block_size, start_pos)?,
                 })
             }
+            KvPlane::Sealed(_) => Err(Error::Unsupported(sealed::ERR_SEALED_PAGED.into())),
         }
     };
     Ok((write_side(k_plane, k_dt, false)?, write_side(v_plane, v_dt, true)?))
@@ -631,6 +651,7 @@ pub(crate) fn paged_attention_layer_tq4(
                 Array::try_concatenate(&refs, 0)
             }
         }
+        (KvPlane::Sealed(_), _) | (_, KvPlane::Sealed(_)) => Err(Error::Unsupported(sealed::ERR_SEALED_PAGED.into())),
         (KvPlane::Tq4 { .. }, KvPlane::Single(_)) => {
             Err(Error::Internal("paged_kv: unexpected Tq4 K with Single V".into()))
         }

@@ -11,6 +11,126 @@ use crate::ops::{add, div, mul, sqrt, sub};
 pub const BLOCK: usize = 64;
 /// Packed `u32` words per Block-H64 block (8 nibbles/word, LSB-first).
 pub const QS_WORDS_PER_BLOCK: usize = 8;
+
+/// Packed code width for a Block-H64 quantizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CodeWidth {
+    Two = 2,
+    Three = 3,
+    Four = 4,
+}
+
+impl CodeWidth {
+    /// Number of occupied words in a packed 64-channel block.
+    pub const fn words(self) -> usize {
+        BLOCK * self as usize / u32::BITS as usize
+    }
+
+    /// Pack 64 codes LSB-first. Each code contributes its low two, three, or four bits.
+    /// At three bits, each group of 32 channels occupies exactly three words.
+    pub fn pack(self, codes: &[u32; BLOCK]) -> [u32; QS_WORDS_PER_BLOCK] {
+        let mut words = [0; QS_WORDS_PER_BLOCK];
+        for (i, &code) in codes.iter().enumerate() {
+            self.write(&mut words, i, code);
+        }
+        words
+    }
+
+    /// Unpack 64 codes in channel order.
+    pub fn unpack(self, words: &[u32; QS_WORDS_PER_BLOCK]) -> [u32; BLOCK] {
+        std::array::from_fn(|i| self.read(words, i))
+    }
+
+    fn write(self, words: &mut [u32; QS_WORDS_PER_BLOCK], i: usize, code: u32) {
+        let width = self as usize;
+        let bit = i * width;
+        let word = bit / 32;
+        let shift = bit % 32;
+        let code = code & ((1 << width) - 1);
+        words[word] |= code << shift;
+        if shift + width > 32 {
+            words[word + 1] |= code >> (32 - shift);
+        }
+    }
+
+    fn read(self, words: &[u32; QS_WORDS_PER_BLOCK], i: usize) -> u32 {
+        let width = self as usize;
+        let bit = i * width;
+        let word = bit / 32;
+        let shift = bit % 32;
+        let mut code = words[word] >> shift;
+        if shift + width > 32 {
+            code |= words[word + 1] << (32 - shift);
+        }
+        code & ((1 << width) - 1)
+    }
+}
+
+/// Rows in a sealed temporal block.
+pub const SEAL_ROWS: usize = 64;
+/// Absolute prefix preserved in the activation store format.
+pub const SINK_ROWS: usize = 16;
+/// Rows reserved for one block and the largest speculative verification.
+pub const TAIL_ROWS: usize = SEAL_ROWS + 16;
+
+const C2: [u32; 2] = [0x3d67_7c23, 0x3e3f_ff2d];
+const T2: [u32; 1] = [0x3df9_de36];
+const C3: [u32; 4] = [0x3cf9_9a82, 0x3dc0_2b20, 0x3e2a_27e8, 0x3e87_1fb9];
+const T3: [u32; 3] = [0x3d7e_91c0, 0x3e05_1ebc, 0x3e5c_33ad];
+
+impl CodeWidth {
+    fn centroid(self, code: u32) -> f32 {
+        let positive: &[u32] = match self {
+            Self::Two => &C2,
+            Self::Three => &C3,
+            Self::Four => &LUT_POS_BITS,
+        };
+        let code = code as usize;
+        let n = positive.len();
+        if code >= n {
+            f32::from_bits(positive[code - n])
+        } else {
+            f32::from_bits(positive[n - 1 - code] ^ 0x8000_0000)
+        }
+    }
+
+    fn quantize(self, x: f32) -> u32 {
+        let thresholds: &[u32] = match self {
+            Self::Two => &T2,
+            Self::Three => &T3,
+            Self::Four => return quantize_scalar(x),
+        };
+        let x = crate::fp::flush(x);
+        let magnitude = f32::from_bits(x.to_bits() & 0x7fff_ffff);
+        let bin = thresholds.iter().take_while(|&&b| magnitude >= f32::from_bits(b)).count();
+        let n = thresholds.len() + 1;
+        if x < 0.0 { (n - 1 - bin) as u32 } else { (n + bin) as u32 }
+    }
+
+    /// Decode one channel from the packed quantizer block and its F16 scale.
+    pub fn decode(self, words: &[u32; QS_WORDS_PER_BLOCK], scale: u16, channel: usize) -> f32 {
+        canon(mul(f16_to_f32(scale), self.centroid(self.read(words, channel))))
+    }
+}
+
+/// F16 mean of a channel in one 64-token block, with ascending left fold.
+pub fn seal_mean(rows: &[f32], stride: usize, channel: usize) -> u16 {
+    let sum = (0..SEAL_ROWS).fold(0.0, |sum, i| add(sum, rows[i * stride + channel]));
+    let bits = f32_to_f16(mul(sum, 0.015625));
+    if f16_to_f32(bits).is_finite() { bits } else { CANONICAL_NAN_F16 }
+}
+
+/// Encode a 64-channel group after subtracting the stored temporal mean.
+pub fn seal_block(
+    row: &[f32; BLOCK],
+    mean: &[u16; BLOCK],
+    mask: u64,
+    width: CodeWidth,
+) -> ([u32; QS_WORDS_PER_BLOCK], u16) {
+    let centered = std::array::from_fn(|i| sub(row[i], f16_to_f32(mean[i])));
+    encode_rotated_width(&h64_forward(&centered, mask), width)
+}
+
 /// Supported Slice-1 head dimensions.
 pub const SUPPORTED_HEAD_DIMS: &[usize] = &[64, 128, 256, 512];
 /// Inclusive zero-norm / denominator threshold (`1e-30f`, exact binary32 `0x0da2_4260`).
@@ -218,6 +338,10 @@ pub fn encode_block(x: &[f32; BLOCK], mask: u64) -> ([u32; QS_WORDS_PER_BLOCK], 
 
 /// Encode an already-rotated 64-dim block `rx` into `(qs[8], meta_f16)`.
 pub fn encode_rotated_block(rx: &[f32; BLOCK]) -> ([u32; QS_WORDS_PER_BLOCK], u16) {
+    encode_rotated_width(rx, CodeWidth::Four)
+}
+
+fn encode_rotated_width(rx: &[f32; BLOCK], width: CodeWidth) -> ([u32; QS_WORDS_PER_BLOCK], u16) {
     let sq = tree_dot64(rx, rx);
     if !sq.is_finite() {
         return ([0u32; QS_WORDS_PER_BLOCK], CANONICAL_NAN_F16);
@@ -230,9 +354,9 @@ pub fn encode_rotated_block(rx: &[f32; BLOCK]) -> ([u32; QS_WORDS_PER_BLOCK], u1
     let mut qs = [0u32; QS_WORDS_PER_BLOCK];
     for i in 0..BLOCK {
         let u = mul(rx[i], inv_norm);
-        let q = quantize_scalar(u);
-        c[i] = lut_c(q as usize);
-        qs[i / 8] |= q << ((i % 8) as u32 * 4);
+        let q = width.quantize(u);
+        c[i] = width.centroid(q);
+        width.write(&mut qs, i, q);
     }
     let num = tree_dot64(rx, &c);
     let den = tree_dot64(&c, &c);
@@ -253,7 +377,7 @@ pub fn decode_block(qs: &[u32; QS_WORDS_PER_BLOCK], meta: u16) -> [f32; BLOCK] {
     let scale = f16_to_f32(meta);
     let mut out = [0.0f32; BLOCK];
     for (i, slot) in out.iter_mut().enumerate() {
-        let q = ((qs[i / 8] >> ((i % 8) as u32 * 4)) & 0x0f) as usize;
+        let q = CodeWidth::Four.read(qs, i) as usize;
         *slot = canon(mul(scale, lut_c(q)));
     }
     out
@@ -339,6 +463,61 @@ pub fn attention_row_tq_k8v4<'a>(
 ) -> Result<Vec<f32>, String> {
     let o_tilde = attention_row(spec, q, k_q8_deq, v_hat, p);
     rotate_row(&o_tilde, layer, kv_head, true, true)
+}
+
+/// Exact streaming attention over three-region stores for a single visible query row.
+#[allow(clippy::too_many_arguments)]
+pub fn sealed_attention_row(
+    q: &[f32], layer: u64, head: u64, sealed: usize, end: usize, scale: f32, zero_sink: bool,
+    key: impl Fn(usize, usize) -> f32, value: impl Fn(usize, usize) -> f32,
+    mean_k: impl Fn(usize, usize) -> f32, mean_v: impl Fn(usize, usize) -> f32,
+    relative: impl Fn(usize) -> f32,
+    read_live: impl Fn(usize) -> bool,
+) -> Result<Vec<f32>, String> {
+    use crate::math::exp_f32;
+    let qr = rotate_row(q, layer, head, false, false)?;
+    let mut dense = vec![0.0; q.len()];
+    let mut rotated = vec![0.0; q.len()];
+    let (mut norm, mut max, mut block_mass, mut bias) = (if zero_sink { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0);
+    let end_sealed = SINK_ROWS + sealed;
+    for j in 0..end {
+        let packed = (SINK_ROWS..end_sealed).contains(&j) && !read_live(j);
+        let block = j.saturating_sub(SINK_ROWS) / SEAL_ROWS;
+        if packed && (j - SINK_ROWS).is_multiple_of(SEAL_ROWS) {
+            bias = q.iter().enumerate().fold(0.0, |sum, (c, &x)| add(sum, mul(x, mean_k(block, c))));
+            block_mass = 0.0;
+        }
+        let query = if packed { &qr } else { q };
+        let dot = query.iter().enumerate().fold(0.0, |sum, (c, &x)| add(sum, mul(x, key(j, c))));
+        let score = mul(scale, if packed { add(dot, bias) } else { dot });
+        let score = if zero_sink { add(score, relative(j)) } else { score };
+        if !score.is_finite() {
+            return Ok(vec![f32::from_bits(crate::fp::CANONICAL_NAN_F32); q.len()]);
+        }
+        let new_max = if norm == 0.0 || score > max { score } else { max };
+        let alpha = if norm == 0.0 { 0.0 } else { exp_f32(sub(max, new_max)) };
+        let weight = exp_f32(sub(score, new_max));
+        norm = add(mul(norm, alpha), weight);
+        max = new_max;
+        for (x, y) in dense.iter_mut().zip(&mut rotated) {
+            *x = mul(*x, alpha);
+            *y = mul(*y, alpha);
+        }
+        let acc = if packed { &mut rotated } else { &mut dense };
+        for (c, x) in acc.iter_mut().enumerate() {
+            *x = add(*x, mul(weight, value(j, c)));
+        }
+        if packed {
+            block_mass = add(mul(block_mass, alpha), weight);
+            if (j + 1 - SINK_ROWS).is_multiple_of(SEAL_ROWS) || j + 1 == end {
+                for (c, x) in dense.iter_mut().enumerate() {
+                    *x = add(*x, mul(block_mass, mean_v(block, c)));
+                }
+            }
+        }
+    }
+    let rotated = rotate_row(&rotated, layer, head, true, true)?;
+    Ok(dense.into_iter().zip(rotated).map(|(a, b)| canon(div(add(a, b), norm))).collect())
 }
 
 #[cfg(test)]

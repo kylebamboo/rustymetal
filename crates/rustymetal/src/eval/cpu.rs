@@ -367,6 +367,8 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::PagedKvCopyBlock { .. } | Prim::PagedKvWrite { .. } | Prim::KvAttentionPaged { .. } => {
             crate::kvcache::run_cpu_paged(prim, node, inputs, ins)?
         }
+        Prim::KvSealedMean | Prim::KvSealedEncode { .. } | Prim::KvSealedAttention(_) =>
+            crate::kvcache::tq4::sealed::ops::run_cpu(prim, node, inputs, ins)?,
         Prim::KvTq4Encode { .. }
         | Prim::KvTq4Decode
         | Prim::KvTq4Rotate { .. }

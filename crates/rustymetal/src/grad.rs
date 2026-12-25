@@ -446,6 +446,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::PagedKvCopyBlock { .. }
         | Prim::PagedKvWrite { .. }
         | Prim::KvAttentionPaged { .. }
+        | Prim::KvSealedMean | Prim::KvSealedEncode { .. } | Prim::KvSealedAttention(_)
         | Prim::KvTq4Encode { .. }
         | Prim::KvTq4Decode
         | Prim::KvTq4Rotate { .. }

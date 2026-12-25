@@ -7,6 +7,7 @@ use crate::nn::arch::{ArchId, NativeBatchKind};
 pub(crate) struct HeaderArch(ArchId);
 
 impl HeaderArch {
+    pub(crate) const QWEN4: Self = Self(ArchId::Qwen4);
     pub(crate) const LLAMA4: Self = Self(ArchId::Llama4);
     pub(crate) const INKLING2: Self = Self(ArchId::Inkling2);
     pub(crate) const MUSE: Self = Self(ArchId::MuseGlimmer);
@@ -26,6 +27,10 @@ impl HeaderArch {
 
     pub(crate) fn supports_kv_window_and_quant(self) -> bool {
         self.0.base_caps().kv.supports_kv_window_and_quant
+    }
+
+    pub(crate) fn supports_sealed_kv(self) -> bool {
+        matches!(self.0, ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::MiniCpm5 | ArchId::Gemma4 | ArchId::MuseGlimmer | ArchId::Inkling2)
     }
 
     pub(crate) fn supports_batched_decode(self) -> bool {

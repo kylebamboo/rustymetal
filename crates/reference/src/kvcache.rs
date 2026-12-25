@@ -73,6 +73,11 @@ pub enum Quant {
     Affine { bits: u32, group: u32 },
     Tq4,
     TqK8V4,
+    /// Load-time policy request. A cache may only receive the resolved storage mode.
+    Auto,
+    SealedTq4,
+    TqK4V2,
+    TqK3V2,
 }
 
 impl Quant {
@@ -91,11 +96,27 @@ impl Quant {
         matches!(self, Quant::Tq4 | Quant::TqK8V4)
     }
 
+    /// Sealed K/V quantizer widths, when this is a concrete sealed profile.
+    pub const fn sealed_widths(self) -> Option<(crate::tq4::CodeWidth, crate::tq4::CodeWidth)> {
+        use crate::tq4::CodeWidth::{Four, Three, Two};
+        match self {
+            Self::SealedTq4 => Some((Four, Four)),
+            Self::TqK4V2 => Some((Four, Two)),
+            Self::TqK3V2 => Some((Three, Two)),
+            _ => None,
+        }
+    }
+
+    /// True for the three-region sealed profiles.
+    pub const fn is_sealed(self) -> bool {
+        self.sealed_widths().is_some()
+    }
+
     /// Affine `(bits, group)` when this is `Quant::Affine`.
     pub const fn affine_params(&self) -> Option<(u32, u32)> {
         match *self {
             Quant::Affine { bits, group } => Some((bits, group)),
-            Quant::Tq4 | Quant::TqK8V4 => None,
+            _ => None,
         }
     }
 
@@ -110,14 +131,16 @@ impl Quant {
                 }
                 Ok(())
             }
-            Quant::Tq4 | Quant::TqK8V4 => crate::tq4::check_head_dim(d),
+            Quant::Auto => Err("KV storage auto must be resolved before allocating a cache".into()),
+            _ => crate::tq4::check_head_dim(d),
         }
     }
     /// u32 words of value data in a row of D values (`qs` plane for TQ4).
     pub fn value_words(&self, d: usize) -> usize {
         match *self {
             Quant::Affine { bits, .. } => d * bits as usize / 32,
-            Quant::Tq4 | Quant::TqK8V4 => d / 8,
+            Quant::Auto => 0,
+            _ => self.sealed_widths().map_or(d / 8, |(k, _)| d * k as usize / 32),
         }
     }
     /// u32 words of one packed affine row (values, then per-group parameters).
@@ -125,7 +148,7 @@ impl Quant {
     pub fn row_words(&self, d: usize, dt: Dtype) -> usize {
         match *self {
             Quant::Affine { group, .. } => self.value_words(d) + d / group as usize * param_words(dt),
-            Quant::Tq4 | Quant::TqK8V4 => self.value_words(d),
+            _ => self.value_words(d),
         }
     }
 }

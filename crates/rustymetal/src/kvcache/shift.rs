@@ -53,7 +53,7 @@ pub(crate) fn context_shift_unsupported(model: &LlamaModel, cfg: &KvCacheConfig)
     if cfg.window.is_some() {
         return Some("sliding-window KV caches are not supported");
     }
-    if cfg.quant.is_some_and(|q| q.is_tq4()) {
+    if cfg.quant.is_some_and(|q| q.is_tq4() || q.is_sealed()) {
         return Some(super::tq4::ERR_SWA_WINDOW_SHIFT);
     }
     if cfg.quant.is_some() {

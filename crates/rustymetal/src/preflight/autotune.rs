@@ -301,6 +301,19 @@ impl ModelByteInventory {
             .saturating_mul(slots as u64)
     }
 
+    pub(crate) fn auto_kv_candidates(&self, ctx: usize, chunk: usize) -> [u64; 3] {
+        use reference::tq4::{SEAL_ROWS, SINK_ROWS, TAIL_ROWS};
+        let dense = self.kv_residency_bytes(ctx, 1, KvChoice::F16, chunk);
+        let (global, _) = self.kv_planes(KvChoice::F16);
+        let full = global.saturating_mul(caps::kv_backing_rows(ctx) as u64);
+        let fixed = global.saturating_mul((SINK_ROWS + TAIL_ROWS) as u64);
+        let sealed = ctx.saturating_sub(SINK_ROWS) / SEAL_ROWS * SEAL_ROWS;
+        let rows = if sealed == 0 { SEAL_ROWS } else { caps::kv_backing_rows(sealed) };
+        let candidate = |bits| dense.saturating_sub(full).saturating_add(fixed)
+            .saturating_add(global.saturating_mul(rows as u64).saturating_mul(bits) / 32);
+        [dense, candidate(7), candidate(6)]
+    }
+
     fn swa_ring_rows(&self, rows: usize, prefill_chunk: usize) -> Option<usize> {
         self.arch_caps.swa_window.filter(|_| self.arch_caps.swa_storage_is_ring).map(|window| {
             rows.min(caps::swa_ring_rows(window, prefill_chunk))
@@ -435,6 +448,18 @@ pub fn autotune_memory_budget(facts: &Facts) -> Option<u64> {
     }
 }
 
+fn knob_pool_budget(facts: &Facts, fixed_residency: u64) -> Result<(u64, u64)> {
+    let memory_budget = autotune_memory_budget(facts).ok_or_else(|| {
+        Error::Unsupported("preflight: unable to determine host memory budget for autotune".into())
+    })?;
+    if fixed_residency >= memory_budget {
+        return Err(Error::Unsupported(format!(
+            "preflight: fixed residency ({fixed_residency} B) exceeds memory budget ({memory_budget} B)"
+        )));
+    }
+    Ok((memory_budget, memory_budget - fixed_residency))
+}
+
 /// Solve serving knobs `(slots, ctx_size, kv_choice, prefill_chunk)` analytically from
 /// header-only [`ModelByteInventory`] and [`Facts`] without mapping weights or running probes.
 pub fn solve_knobs(
@@ -457,9 +482,6 @@ pub fn solve_knobs(
     }
     let best_k = req.spec_k.min(4);
     let verify_rows = best_k + 1;
-    let memory_budget = autotune_memory_budget(facts).ok_or_else(|| {
-        Error::Unsupported("preflight: unable to determine host memory budget for autotune".into())
-    })?;
     let draft_requested = req.uses_mtp_or_draft
         || (best_k > 0 && (inv.has_mtp || inv.draft_head_region.is_some()));
     let spec_active = best_k > 0 && draft_requested;
@@ -467,12 +489,7 @@ pub fn solve_knobs(
     let draft_weights = draft.map_or(0, RegionWeightBytes::resident_bytes);
     let fixed_residency = inv.resident_weight_bytes.saturating_add(req.extra_resident_bytes)
         .saturating_add(draft_weights);
-    if fixed_residency >= memory_budget {
-        return Err(Error::Unsupported(format!(
-            "preflight: fixed residency ({fixed_residency} B) exceeds memory budget ({memory_budget} B)"
-        )));
-    }
-    let pool_budget = memory_budget.saturating_sub(fixed_residency);
+    let (memory_budget, pool_budget) = knob_pool_budget(facts, fixed_residency)?;
     let min_chunk_scratch = req
         .prefill_scratch_bytes_per_token
         .saturating_mul(PREFILL_CHUNK_BUCKETS[0] as u64);
@@ -630,4 +647,45 @@ pub fn solve_knobs(
         kv_step_bytes: kv_step,
         reduced_to_fit: eff_slots < req.target_slots || eff_ctx < req.target_ctx,
     })
+}
+
+/// Apply the sealed policy at the requested endpoint using runtime plane estimates,
+/// including page rounding, fixed sinks/tail and lossless SWA allocations.
+pub(crate) fn solve_auto_kv(
+    inv: &ModelByteInventory, facts: &Facts, ctx: usize, slots: usize, per_slot: [u64; 3], extra_resident_bytes: u64,
+) -> Result<(Option<reference::kvcache::Quant>, u64)> {
+    use reference::kvcache::Quant;
+    let totals = per_slot.map(|n| n.saturating_mul(slots as u64));
+    if !matches!(inv.arch_caps.kv_quant_cap, KvQuantCap::SealedTq4 { .. }) || inv.is_mla {
+        return Ok((None, totals[0]));
+    }
+    let req = KnobSolveRequest {
+        target_slots: slots,
+        target_ctx: ctx.max(2),
+        min_ctx: Some(2),
+        extra_resident_bytes,
+        tq4_supported: false,
+        ..Default::default()
+    };
+    let pool = match solve_knobs(inv, facts, &req) {
+        Ok(knobs) => knobs.pool_budget_bytes,
+        // The smallest dense allocation can exceed this budget while sealed storage still fits.
+        Err(_) => knob_pool_budget(facts, inv.resident_weight_bytes.saturating_add(extra_resident_bytes))?.1,
+    };
+    let f16_step = inv.kv_decode_step_bytes(ctx, slots, KvChoice::F16);
+    let base_step = inv.step_weight_read_bytes(slots, false);
+    if u128::from(totals[0]) * 4 < u128::from(pool) * 3
+        && u128::from(f16_step) * 20 < u128::from(base_step) * 3
+    {
+        return Ok((None, totals[0]));
+    }
+    if totals[1] <= pool {
+        return Ok((Some(Quant::TqK4V2), totals[1]));
+    }
+    if totals[2] <= pool {
+        return Ok((Some(Quant::TqK3V2), totals[2]));
+    }
+    Err(Error::Unsupported(format!(
+        "preflight: sealed KV does not fit for ctx={ctx}, slots={slots} (pool budget {pool} B)"
+    )))
 }

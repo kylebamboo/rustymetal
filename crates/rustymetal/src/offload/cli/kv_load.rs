@@ -1,0 +1,85 @@
+//! Load-time quantisation policy and provenance.
+
+use crate::kvcache::tq4::load::supports_sealed;
+use crate::kvcache::{KvCacheConfig, KvQuant, KvUse, kv_quant_name, resolve_kv_config_with_notice};
+use crate::nn::LlamaModel;
+use crate::preflight::autotune::{ArchTuneCaps, KvQuantCap, ModelByteInventory, solve_auto_kv};
+use crate::{Device, Result};
+use std::path::Path;
+
+/// Resolve the load-time policy against the requested concurrency and context.
+pub fn resolve_kv_at_load(
+    command: &str,
+    model: &LlamaModel,
+    cfg: KvCacheConfig,
+    path: Option<&Path>,
+    ctx: usize,
+    slots: usize,
+) -> Result<KvCacheConfig> {
+    let sealed = supports_sealed(model, &cfg);
+    if cfg.quant != Some(KvQuant::Auto) {
+        if cfg.quant == Some(KvQuant::Tq4) && sealed {
+            return Ok(KvCacheConfig {
+                quant: Some(KvQuant::SealedTq4),
+                ..cfg
+            });
+        }
+        return Ok(resolve_kv_config_with_notice(model, cfg));
+    }
+    let none = KvCacheConfig { quant: None, ..cfg };
+    let estimate = |q: Option<KvQuant>| {
+        model
+            .kv_estimate(
+                ctx,
+                ctx,
+                &KvCacheConfig { quant: q, ..cfg },
+                KvUse::MultiTurn,
+            )
+            .bytes as u64
+    };
+    let dense = estimate(None);
+    let (quant, total) = if !sealed || slots == 0 {
+        (None, dense.saturating_mul(slots as u64))
+    } else {
+        let mut inv = if let Some(path) = path.or(model.source_dir.as_deref()) {
+            ModelByteInventory::from_path(path)?
+        } else {
+            ModelByteInventory {
+                arch_caps: ArchTuneCaps {
+                    kv_quant_cap: KvQuantCap::SealedTq4 {
+                        supports_spec_verify: true,
+                    },
+                    ..Default::default()
+                },
+                num_layers: model.cache_layers(),
+                f16_kv_bytes_per_token: dense.div_ceil(ctx.max(1) as u64),
+                lm_head_read_bytes: model.base_weight_bytes() as u64,
+                ..Default::default()
+            }
+        };
+        inv.resident_weight_bytes = inv.resident_weight_bytes.max(model.weight_bytes() as u64);
+        let facts = if model.device == Device::Cpu {
+            crate::preflight::probe_cpu()
+        } else {
+            crate::preflight::probe()
+        };
+        solve_auto_kv(
+            &inv,
+            &facts,
+            ctx,
+            slots,
+            [
+                dense,
+                estimate(Some(KvQuant::TqK4V2)),
+                estimate(Some(KvQuant::TqK3V2)),
+            ],
+            crate::alloc::max_cached_bytes() as u64,
+        )?
+    };
+    eprintln!(
+        "{command}: --kv-quant auto resolved to {} (ctx={ctx}, slots={slots}, kv_est={:.2} MiB)",
+        kv_quant_name(quant),
+        total as f64 / (1u64 << 20) as f64
+    );
+    Ok(KvCacheConfig { quant, ..none })
+}

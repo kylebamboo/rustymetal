@@ -14,7 +14,7 @@ use crate::{Array, BinaryOp, Dtype, Error, Result};
 
 struct SlotState<'a> {
     cache: Option<&'a KvCache>,
-    new_kv: Vec<Option<(Array, Array)>>,
+    new_kv: crate::kvcache::NewKv,
     new_conv: Vec<Option<Array>>,
     offset: usize,
     off32: u32,
@@ -218,13 +218,23 @@ fn run_layer_attn(
         }
         Some((ca, new_kv)) => {
             let need = offset + t;
-            let (kb, vb) = ca.append_kv_raw(il, &k_heads, &v_heads)?;
-            let ring = ca.slot_layout(il).ring;
-            let o = super::rel_attn::build_rel_sink_attention(
-                &q_heads, &kb, &vb, &rel_table, need, off32, window, extent,
-                use_fast_rel, if need > ring as usize { ring } else { 0 },
-            )?;
-            new_kv[il] = Some((kb, vb));
+            use crate::kvcache::KvPlane;
+            let planes = ca.append_kv_layer(il, &k_heads, &v_heads)?;
+            let o = match &planes {
+                (KvPlane::Sealed(k), KvPlane::Sealed(v)) => crate::kvcache::tq4::sealed::attend(
+                    &q_heads, k, v, u32::try_from(il).map_err(|_| Error::Unsupported("KV source layer exceeds u32".into()))?, offset,
+                    reference::ops::rsqrt(c.head_dim as f32), use_fast_rel, Some(&rel_table),
+                )?,
+                (KvPlane::Single(k), KvPlane::Single(v)) => {
+                    let ring = ca.slot_layout(il).ring;
+                    super::rel_attn::build_rel_sink_attention(
+                        &q_heads, k, v, &rel_table, need, off32, window, extent,
+                        use_fast_rel, if need > ring as usize { ring } else { 0 },
+                    )?
+                }
+                _ => return Err(Error::Internal("Inkling 2 received an incompatible KV plane".into())),
+            };
+            new_kv[il] = Some(planes);
             o
         }
     };
@@ -574,7 +584,7 @@ pub fn forward_hidden(
     if cache.as_deref().is_some_and(|ca| ca.poisoned) {
         return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
     }
-    if cache.as_deref().is_some_and(|ca| ca.config().window.is_some() || ca.config().quant.is_some()) {
+    if cache.as_deref().is_some_and(|ca| ca.config().window.is_some() || ca.config().quant.is_some_and(|q| !q.is_sealed())) {
         return Err(Error::Unsupported("Inkling 2 relative-sink attention does not support --kv-window or --kv-quant cache overrides".into()));
     }
     if let Some(&bad) = tokens.iter().find(|&&id| id as usize >= cfg.vocab_size_unpadded) {

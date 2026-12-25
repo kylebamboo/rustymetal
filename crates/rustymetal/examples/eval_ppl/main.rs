@@ -26,7 +26,7 @@
 //!                             run each chunk through a KV cache with this K/V store
 //!                             (docs/FP_CONTRACT_KV_DTYPE.md) instead of the cacheless forward
 //!                             (which attends over the unrounded f32 keys and values)
-//!   --kv-quant none|q8|q4|tq4|tq-k8v4
+//!   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2
 //!                             KV cache quantisation (docs/FP_CONTRACT.md "KV cache modes")
 //!   --[no-]kv-tq4-protect-boundaries
 //!                             Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
@@ -59,7 +59,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
-[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap] \
+[--kv-dtype f32|bf16|f16|default] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap] \
 [--offload auto|none|engram|moe|layer] [--mem-budget BYTES] [--mem-budget-mib N] [--moe-cache-mib N] [--pin-moe-layers L0,L1] [--ple|--shard PATH] [--engram PATH]";
 
 #[derive(Default, Debug)]
@@ -363,11 +363,6 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         let kv = match a.kv_mode()? {
             Some((attn, cfg)) => {
                 model.attn_impl = attn;
-                let cfg = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg);
-                if attn == rustymetal::AttnImpl::Flash {
-                    rustymetal::kvcache::check_flash_kv(cfg.window.is_some(), cfg.quant)?;
-                }
-                model.new_cache_with(cfg)?;
                 Some(cfg)
             }
             None => None,
@@ -422,6 +417,15 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         (ids, ch)
     };
 
+    if let Source::Model { model, kv: Some(cfg), .. } = &mut source {
+        *cfg = rustymetal::offload::cli::resolve_kv_at_load(
+            "eval-ppl", model, *cfg, a.model.as_deref().map(std::path::Path::new), ch.n_ctx, 1,
+        )?;
+        if model.attn_impl == rustymetal::AttnImpl::Flash {
+            rustymetal::kvcache::check_flash_kv(cfg.window.is_some(), cfg.quant)?;
+        }
+        model.new_cache_with(*cfg)?;
+    }
     let n_vocab = match &source {
         Source::Model { n_vocab, .. } => *n_vocab,
         Source::File { header, .. } => header.n_vocab,

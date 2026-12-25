@@ -195,6 +195,9 @@ pub(crate) enum Prim {
     /// Paged KV pool (Plan E): exact full-mode block-table attention; inputs
     /// `[q [B,H,Tq,D], k_pool, v_pool [num_blocks,Hkv,bs,D], block_table U32 [B,max_blocks], seq_lens U32 [B], offsets U32 [B]]`.
     KvAttentionPaged { scale_bits: u32, block_size: u32, max_tk: u32 },
+    KvSealedMean,
+    KvSealedEncode { layer: u32, is_v: bool, width: reference::tq4::CodeWidth },
+    KvSealedAttention(crate::kvcache::tq4::sealed::Attention),
     /// Block-H64 Stage-1 TurboQuant SoA encode (`msl/kv_tq4.metal`, 0-ULP): `[B,Hkv,T,D]` -> packed
     /// `F16` buffer sliced into `(qs: U32 [B,Hkv,T,D/8], meta: F16 [B,Hkv,T,D/64])`.
     KvTq4Encode { kv_source_layer: u32, is_v: bool },

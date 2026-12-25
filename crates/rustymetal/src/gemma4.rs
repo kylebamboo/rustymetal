@@ -282,7 +282,7 @@ pub(crate) fn forward_hidden_tapped(
     let any_large_hd = g4.layers.iter().any(|l| l.head_dim > 256);
     if (has_swa || any_large_hd)
         && let Some(ca) = cache.as_deref()
-        && (ca.config().window.is_some() || ca.config().quant.is_some())
+        && (ca.config().window.is_some() || ca.config().quant.is_some_and(|q| !q.is_sealed()))
     {
         return Err(Error::Unsupported(
             "Gemma 4 heterogeneous SWA / global-512 attention does not support --kv-window or --kv-quant cache overrides".into(),

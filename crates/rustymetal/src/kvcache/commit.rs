@@ -32,6 +32,7 @@ impl Pre {
 pub(super) enum PrePlane {
     Single(Pre),
     Tq4 { qs: Pre, meta: Pre },
+    Sealed(Box<[Pre; 4]>),
 }
 
 impl PrePlane {
@@ -39,6 +40,10 @@ impl PrePlane {
         match p {
             KvPlane::Single(a) => Some(Self::Single(Pre::of(a)?)),
             KvPlane::Tq4 { qs, meta } => Some(Self::Tq4 { qs: Pre::of(qs)?, meta: Pre::of(meta)? }),
+            KvPlane::Sealed(p) => {
+                let [sinks, qs, meta, mean, _] = p.arrays();
+                Some(Self::Sealed(Box::new([Pre::of(sinks)?, Pre::of(qs)?, Pre::of(meta)?, Pre::of(mean)?])))
+            }
         }
     }
 }
@@ -55,6 +60,22 @@ pub(super) fn evaluated_plane_base(cur: &KvPlane, pre: Option<PrePlane>) -> Opti
             qs: evaluated_base(qs, None)?,
             meta: evaluated_base(meta, None)?,
         }),
+        (KvPlane::Sealed(p), pre) => {
+            let pre = match pre {
+                Some(PrePlane::Sealed(parts)) => parts.map(Some),
+                None => std::array::from_fn(|_| None),
+                _ => return None,
+            };
+            let [sinks, qs, meta, blk_mean, _] = p.arrays();
+            Some(KvPlane::Sealed(super::tq4::sealed::SealedPlane {
+                sinks: evaluated_base(sinks, pre[0].clone())?,
+                qs: evaluated_base(qs, pre[1].clone())?,
+                meta: evaluated_base(meta, pre[2].clone())?,
+                blk_mean: evaluated_base(blk_mean, pre[3].clone())?,
+                tail: p.tail.clone(),
+                ..p.clone()
+            }))
+        }
         _ => None,
     }
 }
@@ -71,6 +92,56 @@ pub(super) fn evaluated_base(cur: &Array, pre: Option<Pre>) -> Option<Array> {
         }
     }
     pre?.get()
+}
+
+/// Only mutable 16-bit backing needs a strong snapshot, independent of sealed history length.
+pub(super) struct SealedSnapshot {
+    sinks: Option<Array>,
+    tail: Array,
+    sealed_len: usize,
+    tail_len: usize,
+}
+
+impl SealedSnapshot {
+    fn new(p: &super::tq4::sealed::SealedPlane, len: usize) -> Result<Self> {
+        let tail = p.tail.try_copy()?;
+        let sinks = (len < reference::tq4::SINK_ROWS).then(|| p.sinks.try_copy()).transpose()?;
+        let mut roots = vec![&tail];
+        roots.extend(sinks.iter());
+        crate::eval(&roots)?;
+        Ok(Self { sinks, tail, sealed_len: p.sealed_len, tail_len: p.tail_len })
+    }
+
+    pub(super) fn restore(snapshot: Option<Self>, base: Option<KvPlane>) -> Option<KvPlane> {
+        match (snapshot, base) {
+            (Some(s), Some(KvPlane::Sealed(mut p))) => {
+                if let Some(sinks) = s.sinks {
+                    p.sinks = sinks;
+                }
+                p.tail = s.tail;
+                p.sealed_len = s.sealed_len;
+                p.tail_len = s.tail_len;
+                Some(KvPlane::Sealed(p))
+            }
+            (None, base) => base,
+            _ => None,
+        }
+    }
+}
+
+pub(super) type SealedSnapshots = Vec<Option<(SealedSnapshot, SealedSnapshot)>>;
+
+impl KvCache {
+    pub(super) fn checkpoint_sealed_planes(&self) -> Result<SealedSnapshots> {
+        if !self.config().quant.is_some_and(super::KvQuant::is_sealed) {
+            return Ok(Vec::new());
+        }
+        self.layers.iter().map(|layer| match layer {
+            Some((KvPlane::Sealed(k), KvPlane::Sealed(v))) =>
+                Ok(Some((SealedSnapshot::new(k, self.len)?, SealedSnapshot::new(v, self.len)?))),
+            _ => Ok(None),
+        }).collect()
+    }
 }
 
 fn single_layers(new: Vec<Option<(Array, Array)>>) -> NewKv {
@@ -98,13 +169,14 @@ impl KvCache {
 
     pub(crate) fn commit_spec(
         &mut self,
-        new: NewKv,
+        mut new: NewKv,
         linear: NewLinear,
         t: usize,
         spec_lin: Vec<NewLinear>,
     ) {
         self.invalidate_logical_views();
         let base_len = self.len;
+        super::tq4::sealed::discard_fresh_views(&mut new);
         self.layers = new;
         self.linear = linear;
         self.spec_steps = if !spec_lin.is_empty() {
@@ -187,16 +259,17 @@ impl KvCache {
         }
     }
 
-    pub(crate) fn commit_inkling2(&mut self, new: Vec<Option<(Array, Array)>>, conv: Vec<Option<Array>>, t: usize) {
+    pub(crate) fn commit_inkling2(&mut self, mut new: NewKv, conv: Vec<Option<Array>>, t: usize) {
         self.invalidate_logical_views();
-        self.layers = single_layers(new);
+        super::tq4::sealed::discard_fresh_views(&mut new);
+        self.layers = new;
         self.inkling2_conv = conv;
         self.spec_steps = None;
         self.len += t;
     }
 
     pub(crate) fn commit_inkling2_speculative(
-        &mut self, kv: Vec<Option<(Array, Array)>>, histories: Vec<Option<Array>>, t: usize, history: usize,
+        &mut self, kv: NewKv, histories: Vec<Option<Array>>, t: usize, history: usize,
     ) -> Result<()> {
         let mut windows = Vec::with_capacity(t + 1);
         for boundary in 0..=t {

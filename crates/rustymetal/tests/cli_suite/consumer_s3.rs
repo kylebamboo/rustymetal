@@ -44,7 +44,7 @@ fn pick_free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-fn http_get_status(port: u16, path: &str, bearer: Option<&str>) -> Option<u16> {
+fn http_get(port: u16, path: &str, bearer: Option<&str>) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(200),
@@ -60,7 +60,11 @@ fn http_get_status(port: u16, path: &str, bearer: Option<&str>) -> Option<u16> {
     stream.write_all(req.as_bytes()).ok()?;
     let mut resp = String::new();
     stream.read_to_string(&mut resp).ok()?;
-    resp.lines()
+    Some(resp)
+}
+
+fn http_get_status(port: u16, path: &str, bearer: Option<&str>) -> Option<u16> {
+    http_get(port, path, bearer)?.lines()
         .next()?
         .split_whitespace()
         .nth(1)?
@@ -748,5 +752,42 @@ fn cli_tune_generate_and_daemon_traps_fail_closed_with_exit_2() {
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(2), "daemon extra {extra:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains(want), "daemon extra {extra:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn sealed_auto_props_reports_resolved_mode_for_cli_and_models_json() {
+    let td = TempDir::new("sealed-auto");
+    let model = td.0.join("tiny");
+    crate::write_tiny_model(&model);
+    let config = td.0.join("models.json");
+    fs::write(&config, format!(
+        r#"{{"models":[{{"alias":"tiny","path":{},"preload":true,"kv_quant":"auto","ctx_size":128,"slots":1,"cpu":true,"no_tune_profile":true}}]}}"#,
+        Json::String(model.display().to_string()).to_json()
+    )).unwrap();
+    for (path, opts) in [
+        ("/props", vec!["-m", model.to_str().unwrap(), "--kv-quant", "auto", "--ctx-size", "128", "--slots", "1", "--cpu", "--no-tune-profile"]),
+        ("/props?model=tiny", vec!["--models-config", config.to_str().unwrap()]),
+    ] {
+        let port = pick_free_port();
+        let mut child = Command::new(bin()).args(["serve", "--port", &port.to_string()])
+            .args(opts).env_remove("RUSTYMETAL_API_KEY").stderr(Stdio::piped()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let response = loop {
+            if let Some(response) = http_get(port, path, None)
+                && response.lines().next().is_some_and(|s| s.contains(" 200 "))
+            {
+                break Some(response);
+            }
+            if Instant::now() >= deadline || child.try_wait().unwrap().is_some() { break None; }
+            thread::sleep(Duration::from_millis(25));
+        };
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let response = response.unwrap_or_else(|| panic!("{path}: {stderr}"));
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(json::parse(body).unwrap().get("kv_quant").and_then(Json::as_str), Some("none"));
+        assert_eq!(stderr.matches("serve: --kv-quant auto resolved to none (ctx=128, slots=1, kv_est=").count(), 1, "{stderr}");
     }
 }

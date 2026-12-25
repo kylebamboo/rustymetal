@@ -288,8 +288,8 @@ fn slot_restore_refuses_malformed_v1_and_v2_states_without_replacing_live_rows()
             );
 
             bad.clone_from(&good);
-            change_version(&mut bad, 3);
-            rejects(&bad, 400, "this build reads versions 1..=2");
+            change_version(&mut bad, 4);
+            rejects(&bad, 400, "this build reads versions 1..=3");
             rejects(&good[..11], 500, "truncated file");
             bad.clone_from(&good);
             bad[0] = b'X';

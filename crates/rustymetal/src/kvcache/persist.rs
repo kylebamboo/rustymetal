@@ -430,6 +430,7 @@ impl KvCache {
                         w.array(Some(k), keep)?;
                         w.array(Some(v), keep)?;
                     }
+                    (1.., Some((KvPlane::Sealed(k), KvPlane::Sealed(v)))) => super::tq4::persist::write_sealed(w, k, v)?,
                     (1.., Some(_)) => {
                         return Err(Error::Internal("legacy v1 write_state encountered TQ4 plane".into()));
                     }
@@ -459,7 +460,7 @@ impl KvCache {
     /// Replace this (fresh, same-model) cache's state with one written by [`KvCache::write_state`].
     #[allow(dead_code)]
     pub(crate) fn read_state<R: Read>(&mut self, r: &mut StateReader<R>, device: Device) -> Result<()> {
-        let ver = if self.config.quant.is_some_and(|q| q.is_tq4()) { 2 } else { 1 };
+        let ver = self.config.state_version();
         self.read_state_versioned(ver, r, device, None)
     }
 
@@ -496,13 +497,23 @@ impl KvCache {
                 "KV state file version {version} cannot hydrate TQ4 KV cache (expected version 2)"
             )));
         }
+        if version != self.config.state_version() && (version == 3 || self.config.state_version() == 3) {
+            return Err(Error::Format("KV state file version does not match sealed KV mode".into()));
+        }
         let mut ring_highwater = len;
         let (layers, legacy_boundary_matched) = if version == 2 {
             super::tq4::persist::read_layers_v2(self, r, n, len, device, expected_dims, legacy_tq4)?
         } else {
             let mut v = Vec::with_capacity(n);
             for i in 0..n {
-                match r.u8()? {
+                let tag = r.u8()?;
+                let quant = self.effective_layer_quant(i);
+                if version == 3 && quant.is_some_and(super::KvQuant::is_sealed) && tag != 0 && tag != super::tq4::persist::TAG_SEALED {
+                    return Err(Error::Format("KV state: sealed layer has a non-sealed plane".into()));
+                }
+                match tag {
+                    super::tq4::persist::TAG_SEALED if version == 3 =>
+                        v.push(Some(super::tq4::persist::read_sealed(r, device, quant, len)?)),
                     0 if len > 0 && self.slot_layout(i).ring > 0 => {
                         return Err(Error::Format("KV state: missing SWA ring plane".into()));
                     }
@@ -653,6 +664,7 @@ impl KvCache {
             mla_kv: self.mla_kv.iter().map(cp_opt).collect::<Result<_>>()?,
             qwen4_capture_res_hc: self.qwen4_capture_res_hc,
             qwen4_last_res_hc: cp_opt(&self.qwen4_last_res_hc)?,
+            in_spec_verify: false,
             capture_spec_steps: false,
             spec_steps: None,
             len: self.len,

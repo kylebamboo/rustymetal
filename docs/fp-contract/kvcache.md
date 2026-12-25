@@ -40,6 +40,69 @@ definition, not 0-ULP equal to `T2Exact`). `--kv-quant` accepts `tq4` and `tq-k8
 See [legacy v2 boundary layouts](../FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts) for
 the validation and replay rules for older protected states.
 
+### Sealed Block-H64 global KV
+
+Only full attention layers use the sealed format. SWA rings retain their lossless 16-bit store.
+The first 16 positions stay in the 16-bit sink plane. The middle region consists of irrevocable
+64-token blocks. The 80-row 16-bit tail holds the remaining rows, including up to 16 speculative
+rows. Verification never seals draft rows. Rejection reduces the visible tail length, and the
+next committed append seals any complete block before it runs out of tail space.
+
+For each temporal block, head, side, and channel, sum the 64 stored values in ascending
+token order from positive zero, multiply by exactly `1/64`, and round to F16. Subtract
+the widened F16 mean from each of the original 16-bit values. Apply the existing Block-H64
+mask, butterfly, least-squares scale, and poison/zero-norm rules to each centered row.
+`tq4` uses a 4-bit codebook on both sides, `tq-k4v2` uses 4-bit keys and 2-bit values,
+and `tq-k3v2` uses 3-bit keys and 2-bit values. Each code occupies its width in an LSB-first
+stream of U32 words. Scales remain F16. The 4-bit table is the existing TQ4 table. For
+the smaller Lloyd-Max tables (same symmetric beta law), the binary32 literals are:
+
+| Width | Positive centroids, ascending | Positive thresholds, ascending |
+|---|---|---|
+| 2 | `3d677c23 3e3fff2d` | `3df9de36` |
+| 3 | `3cf99a82 3dc02b20 3e2a27e8 3e871fb9` | `3d7e91c0 3e051ebc 3e5c33ad` |
+
+Mirror centroids by sign bit. Magnitude ties select the upper magnitude bin and both
+zeros use the positive bins. Store a canonical NaN for a non-finite mean or scale.
+
+Sealed attention rotates Q once and computes each sealed block's unrotated
+`dot(q, mean_k)` once. Within that block, score each visible row as
+`scale * (dot(rotated_q, decoded_k) + dot(q, mean_k))`. Dot products are
+left folds in ascending channel order. Sinks and the tail use unrotated dot products.
+Inkling 2 adds its clamped relative score after scaling and starts the softmax with
+one zero-score, zero-value contribution. Use the owned exponential in the online
+softmax. Scale both value accumulators and the current block's probability sum when
+the maximum increases. At each sealed block boundary add `block_mass * mean_v` to
+the unrotated accumulator. Inverse-rotate the rotated accumulator once, add the
+unrotated accumulator, divide by the normalizer, and store in the activation dtype.
+If a block completes in the current append, queries before its final position
+read its visible rows from that call's original 16-bit input. Starting at the
+block's final position, queries read its packed representation. This keeps the
+block mean from depending on future positions and makes a prefill's seal
+boundary independent of chunking. The cache releases the temporary input view
+when it commits the new planes.
+`T1Tq4FlashPrefill` uses this same arithmetic, stages each 64-row packed key block
+in threadgroup memory, and streams the values without allocating dense history.
+T2 sealing and attention use the same FP schedule
+on CPU and GPU. The numerical check for the unquantized hoisted-dot identity uses
+maximum absolute error `1e-4`.
+
+Fast decode tiles GQA query rows in groups of four through D=256, or groups of two
+at D=512. Long contexts use consecutive splits on 64-token block boundaries.
+Each split retains its maximum, normalizer, and both value accumulators, with
+the optional Inkling 2 zero sink assigned to the first split. Merge nonempty
+splits in ascending position order, using the same owned exponential to rescale
+both inputs to the new maximum. Inverse-rotate once after the merge. Muse applies
+its sigmoid gate after rounding the attention result and gate to activation
+dtype, before the final store.
+
+The F32 split-K gated output check uses maximum absolute error `1e-4`
+against single-stream attention. The 20-turn coherence check uses mean
+token-level `KL(P_bf16 || P_sealed)` ceilings of `0.05`, `0.10`, and
+`0.25` nats for K4V4, K4V2, and K3V2. It also requires
+`turn_20_kl <= 3.0 * max(turn_5_kl, 0.01)` and exact argmax agreement for
+the sink-dependent query.
+
 **Positions and RoPE.** A key is rotated once, at write, with its own absolute position, and is never
 re-rotated: a key keeps its original RoPE position however far the window has moved. This is the classic
 sliding-window semantics. StreamingLLM's variant, which re-positions the cached keys relative to the window

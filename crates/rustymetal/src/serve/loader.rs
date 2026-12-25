@@ -8,7 +8,7 @@ use super::router::{LoadedBundle, ModelEntryConfig};
 use super::spec::check_draft_arch;
 use crate::kvcache::{KvCacheConfig, KvUse};
 use crate::nn::{Config, LlamaModel};
-use crate::preflight::autotune::{AppliedServeTuneEntry, KvChoice, resolve_checkpoint_tune_profile};
+use crate::preflight::autotune::{AppliedServeTuneEntry, KvChoice, ModelByteInventory, resolve_checkpoint_tune_profile, solve_auto_kv};
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::path::Path;
@@ -55,17 +55,23 @@ pub(crate) fn estimate_model_bytes(
         // Reserve for either the requested defaults or an applicable cached increase.
         // Keep the larger estimate when a tuned reduction depends on load-time capabilities.
         let (slots, kv_config) = tune_reservation(cfg, &tune);
-        let mut total = estimate_path_kv_bytes(path, cfg.serve.ctx_size, slots, &kv_config);
+        let mut total = if kv_config.quant == Some(crate::kvcache::KvQuant::Auto) {
+            let inv = ModelByteInventory::from_path(path)?;
+            let facts = if cfg.device == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
+            let candidates = inv.auto_kv_candidates(cfg.serve.ctx_size, cfg.serve.prefill_chunk);
+            if kv_config.window.is_some() || kv_config.store_dtype == Some(crate::Dtype::F32) {
+                candidates[0].saturating_mul(slots as u64)
+            } else {
+                solve_auto_kv(&inv, &facts, cfg.serve.ctx_size, slots, candidates, crate::alloc::max_cached_bytes() as u64)?.1
+            }
+        } else {
+            estimate_path_kv_bytes(path, cfg.serve.ctx_size, slots, &kv_config)
+        };
         if sidecar.is_some() {
             total = total.saturating_add((4 << 20) * slots as u64);
         }
         if let Some(draft) = draft {
-            total = total.saturating_add(estimate_path_kv_bytes(
-                draft,
-                cfg.serve.ctx_size,
-                slots,
-                &kv_config.for_draft(),
-            ));
+            total = total.saturating_add(estimate_path_kv_bytes(draft, cfg.serve.ctx_size, slots, &kv_config.for_draft()));
         }
         total
     };
@@ -578,7 +584,9 @@ fn build_loaded_bundle_with_wsp(
         let digest = mounted_wsp.overlay.as_ref().and_then(|(key, _)| key.lowrank()).map(|(sha, _)| sha);
         super::spec_sidecar::load(path, &model, &tok, &cfg.serve, digest).map(Arc::new)
     }).transpose()?;
-    let resolved_kv = crate::kvcache::resolve_kv_config_with_notice(&model, cfg.serve.kv_config);
+    let resolved_kv = crate::offload::cli::resolve_kv_at_load(
+        "serve", &model, cfg.serve.kv_config, cfg.path.as_deref(), cfg.serve.ctx_size, effective_slots,
+    )?;
     if let Some(dm) = draft.as_ref() {
         check_draft_arch(&model, dm, resolved_kv.for_draft())?;
     }
