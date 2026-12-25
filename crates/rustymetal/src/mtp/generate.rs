@@ -62,7 +62,7 @@ impl MtpHeadRef<'_> {
             return Err(Error::InvalidArgument("--mtp-min-accept must be in [0, 1]".into()));
         }
         match (self, mtp_state) {
-            (Self::Qwen4(h), MtpState::Qwen4(s)) => h.generate_with_sampler_in(
+            (Self::Qwen4(h), MtpState::Qwen4(s)) => h.generate_with_sampler_min_accept_in(
                 model,
                 cache,
                 s,
@@ -73,6 +73,7 @@ impl MtpHeadRef<'_> {
                 sampler_state,
                 seed_key,
                 draft_k,
+                mtp_min_accept,
                 on_token,
             ),
             (head, state) => head.generate_generic_with_sampler_in(

@@ -674,3 +674,5 @@ fn mtp_prefill_keeps_an_image_whole_across_the_chunk_boundary() {
         .unwrap();
     assert_eq!(toks, base, "MTP with an image must match plain decoding");
 }
+
+mod min_accept;

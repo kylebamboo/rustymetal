@@ -486,8 +486,45 @@ impl Qwen4MtpHead {
         sampler: &mut crate::random::SamplerState,
         key: crate::random::Key,
         draft_k: usize,
+        on_token: impl FnMut(u32),
+    ) -> Result<(Vec<u32>, usize, usize)> {
+        self.generate_with_sampler_min_accept_in(
+            model,
+            cache,
+            mtp_state,
+            prompt,
+            max_new,
+            stop,
+            params,
+            sampler,
+            key,
+            draft_k,
+            crate::mtp::DEFAULT_MTP_MIN_ACCEPT,
+            on_token,
+        )
+    }
+
+    /// As [`Self::generate_with_sampler_in`], with an explicit adaptive-backoff acceptance-rate
+    /// threshold `mtp_min_accept` in `[0, 1]` (`--mtp-min-accept`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler_min_accept_in(
+        &self,
+        model: &LlamaModel,
+        cache: &mut crate::nn::KvCache,
+        mtp_state: &mut Qwen4MtpState,
+        prompt: &[u32],
+        max_new: usize,
+        stop: &[u32],
+        params: &crate::random::SamplerChainParams,
+        sampler: &mut crate::random::SamplerState,
+        key: crate::random::Key,
+        draft_k: usize,
+        mtp_min_accept: f32,
         mut on_token: impl FnMut(u32),
     ) -> Result<(Vec<u32>, usize, usize)> {
+        if !(0.0..=1.0).contains(&mtp_min_accept) {
+            return Err(Error::InvalidArgument("--mtp-min-accept must be in [0, 1]".into()));
+        }
         params.validate().map_err(Error::InvalidArgument)?;
         if prompt.is_empty() {
             return Err(Error::InvalidArgument("MTP generation requires non-empty prompt".into()));
@@ -547,8 +584,7 @@ impl Qwen4MtpHead {
                 next_opt.ok_or_else(|| Error::Internal("missing post-prefill logits".into()))?;
 
             let mut out = Vec::new();
-            let mut accepted_total = 0usize;
-            let mut proposed_total = 0usize;
+            let mut stats = crate::mtp::MtpRequestStats::default();
             let draft_cap = draft_k.min(3);
             let mut pending_tok: Option<u32> = None;
 
@@ -581,7 +617,7 @@ impl Qwen4MtpHead {
                 };
 
                 let rem = max_new - out.len();
-                let kd = draft_cap.min(rem);
+                let kd = stats.adaptive_k_with_min_accept(draft_cap, mtp_min_accept).min(rem);
                 let draft = if kd > 0 && cache.config().chunk().is_none_or(|c| c > kd) {
                     self.propose_draft(model, &last_hc, tok, mtp_state, stop, kd)?
                 } else {
@@ -590,6 +626,7 @@ impl Qwen4MtpHead {
                 };
 
                 if draft.is_empty() {
+                    stats.note_undrafted_token();
                     next = model.forward(&[tok], cache, true)?;
                     let new_hc = cache
                         .qwen4_last_res_hc
@@ -605,7 +642,6 @@ impl Qwen4MtpHead {
                     continue;
                 }
 
-                proposed_total += draft.len();
                 let base_len = cache.len();
                 let mut verify_in = Vec::with_capacity(1 + draft.len());
                 verify_in.push(tok);
@@ -623,6 +659,7 @@ impl Qwen4MtpHead {
                 }
 
                 let mut mismatch = false;
+                let mut step_accepted = 0;
                 for (i, &d_tok) in draft.iter().enumerate() {
                     let row = all_logits.try_slice(0, i, i + 1)?;
                     let s_i = u32::try_from(out.len())
@@ -632,27 +669,30 @@ impl Qwen4MtpHead {
                     out.push(v_tok);
                     on_token(v_tok);
                     if v_tok == d_tok {
-                        accepted_total += 1;
+                        step_accepted += 1;
                         if stop.contains(&v_tok) {
+                            stats.record_step(draft.len(), step_accepted);
                             cache.truncate_speculative(base_len + 1 + i)?;
-                            return Ok((out, accepted_total, proposed_total));
+                            return Ok((out, stats.accepted, stats.proposed));
                         }
                         if out.len() >= max_new {
+                            stats.record_step(draft.len(), step_accepted);
                             cache.truncate_speculative(base_len + 2 + i)?;
-                            return Ok((out, accepted_total, proposed_total));
+                            return Ok((out, stats.accepted, stats.proposed));
                         }
                     } else {
                         mismatch = true;
+                        stats.record_step(draft.len(), step_accepted);
                         cache.truncate_speculative(base_len + 1 + i)?;
                         if stop.contains(&v_tok) {
-                            return Ok((out, accepted_total, proposed_total));
+                            return Ok((out, stats.accepted, stats.proposed));
                         }
                         if out.len() >= max_new {
                             let y = model.forward(&[v_tok], cache, true)?;
                             let mut roots = cache.arrays();
                             roots.push(&y);
                             crate::eval(&roots)?;
-                            return Ok((out, accepted_total, proposed_total));
+                            return Ok((out, stats.accepted, stats.proposed));
                         }
                         if i > 0 {
                             let mtp_hc_in = batch_hc.try_slice(1, 0, i)?;
@@ -673,6 +713,7 @@ impl Qwen4MtpHead {
                 }
 
                 if !mismatch {
+                    stats.record_step(draft.len(), step_accepted);
                     cache.clear_speculative();
                     let n_d = draft.len();
                     let mtp_hc_in = batch_hc.try_slice(1, 0, n_d)?;
@@ -687,7 +728,7 @@ impl Qwen4MtpHead {
                     }
                 }
             }
-            Ok((out, accepted_total, proposed_total))
+            Ok((out, stats.accepted, stats.proposed))
         })();
         cache.clear_speculative();
         cache.qwen4_capture_res_hc = prev_capture;
