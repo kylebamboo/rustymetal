@@ -200,11 +200,21 @@ pub fn raw_http(
     path: &str,
     body: &str,
 ) -> (u16, String, String) {
+    raw_http_headers(addr, method, path, "", body)
+}
+
+pub fn raw_http_headers(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> (u16, String, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();

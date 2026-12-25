@@ -57,7 +57,7 @@ fn read_response(mut stream: TcpStream) -> (u16, Json) {
     (status, json::parse(body).unwrap())
 }
 
-fn assert_error_body(body: &Json, diagnostic: &str) {
+pub(super) fn assert_error_body(body: &Json, diagnostic: &str) {
     let err = body.get("error").unwrap();
     assert_eq!(err.get("type").and_then(Json::as_str), Some("invalid_request_error"));
     let message = err.get("message").and_then(Json::as_str).unwrap();
@@ -308,13 +308,13 @@ fn flatten_and_splice_preserve_tool_blocks_and_prefix_boundaries() {
     assert_eq!((at_first, at_second, after, end), (1, 4, 6, 7));
 }
 
-struct TestServer {
+pub(super) struct TestServer {
     handle: ShutdownHandle,
     thread: Option<JoinHandle<()>>,
 }
 
 impl TestServer {
-    fn start(model: LlamaModel, config: ServeConfig) -> Self {
+    pub(super) fn start(model: LlamaModel, config: ServeConfig) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (tx, rx) = mpsc::channel();
         let thread = thread::spawn(move || {
@@ -329,7 +329,7 @@ impl TestServer {
         }
     }
 
-    fn request(&self, method: &str, path: &str, body: &[u8]) -> (u16, Json) {
+    pub(super) fn request(&self, method: &str, path: &str, body: &[u8]) -> (u16, Json) {
         let mut stream = connect(self.handle.local_addr());
         write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
         stream.write_all(body).unwrap();

@@ -17,6 +17,8 @@
 pub(crate) mod tmp_path;
 use tmp_path::TmpPath;
 
+mod admission_boundaries;
+mod disk_cache_boundaries;
 mod fixture;
 mod lifecycle;
 mod scheduling;
