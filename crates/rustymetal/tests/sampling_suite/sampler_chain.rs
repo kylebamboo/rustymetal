@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 #[path = "../support/tmp_path.rs"]
-mod tmp_path;
+pub(super) mod tmp_path;
 use tmp_path::TmpPath;
 
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
