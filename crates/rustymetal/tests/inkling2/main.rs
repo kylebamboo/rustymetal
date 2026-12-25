@@ -326,33 +326,180 @@ fn sidecar_inkling2_padded_vocab_greedy_and_virtual_conv_rollback_parity() -> ru
         &path, &tmp.join("draft"), rustymetal::hf_to_gguf::OutputQuant::Q4K, prompt,
     )?;
     let model = Gguf::open(path, Device::Cpu)?.load_model()?;
-    let mut cache = model.new_cache();
     let eval = |cache: &rustymetal::nn::KvCache, logits: &Array| -> rustymetal::Result<()> {
         let mut roots = cache.arrays();
         roots.push(logits);
         rustymetal::eval(&roots)
     };
-    let pre = model.forward(prompt, &mut cache, true)?;
-    eval(&cache, &pre)?;
-    let verified = cache.forward_speculative(&model, &[7, 8, 9, 10])?;
-    eval(&cache, &verified)?;
-    cache.truncate_speculative(prompt.len() + 2)?;
-    let next = model.forward(&[11], &mut cache, true)?;
-    eval(&cache, &next)?;
-    let mut baseline = model.new_cache();
-    for tokens in [prompt.as_slice(), &[7, 8], &[11]] {
-        let logits = model.forward(tokens, &mut baseline, true)?;
-        eval(&baseline, &logits)?;
-        if tokens == [11] {
-            assert_eq!(logits.to_bits()?, next.to_bits()?);
+    let draft = [7, 8, 9, 10];
+    for keep in 1..draft.len() {
+        let mut cache = model.new_cache();
+        let pre = model.forward(prompt, &mut cache, true)?;
+        eval(&cache, &pre)?;
+        let verified = cache.forward_speculative(&model, &draft)?;
+        eval(&cache, &verified)?;
+        cache.truncate_speculative(prompt.len() + keep)?;
+        assert_eq!(cache.len(), prompt.len() + keep);
+        let next = model.forward(&[11], &mut cache, true)?;
+        eval(&cache, &next)?;
+
+        let mut baseline = model.new_cache();
+        for input in [prompt.as_slice(), &draft[..keep]] {
+            let logits = model.forward(input, &mut baseline, true)?;
+            eval(&baseline, &logits)?;
         }
+        let expected = model.forward(&[11], &mut baseline, true)?;
+        eval(&baseline, &expected)?;
+        assert_eq!(expected.to_bits()?, next.to_bits()?, "kept {keep} rows");
+
+        let tokens: Vec<u32> = prompt
+            .iter()
+            .chain(&draft[..keep])
+            .copied()
+            .chain([11])
+            .collect();
+        let conv = |ca: &rustymetal::nn::KvCache| {
+            use rustymetal::kvcache::rewind::{capture_turn_checkpoint, kv_quant_tag};
+            capture_turn_checkpoint(ca, &tokens, None, 0, kv_quant_tag(ca.config()))
+                .map(|ck| ck.inkling2_conv)
+        };
+        assert_eq!(conv(&cache)?, conv(&baseline)?, "kept {keep} rows");
     }
-    let tokens: Vec<u32> = prompt.iter().copied().chain([7, 8, 11]).collect();
-    let conv = |ca: &rustymetal::nn::KvCache| {
-        use rustymetal::kvcache::rewind::{capture_turn_checkpoint, kv_quant_tag};
-        capture_turn_checkpoint(ca, &tokens, None, 0, kv_quant_tag(ca.config())).map(|ck| ck.inkling2_conv)
-    };
-    assert_eq!(conv(&cache)?, conv(&baseline)?);
+    Ok(())
+}
+
+#[test]
+fn sidecar_artifacts_reject_invalid_metadata_and_shortlist_tables() -> rustymetal::Result<()> {
+    use rustymetal::hf_to_gguf::{OutputQuant, save_draft_head};
+    use rustymetal::mtp::PrunedDraftHeadMode;
+    use rustymetal::mtp::pruned_head::{RMVF_HEADER_BYTES, encode_rmvf};
+    use rustymetal::mtp::sidecar::{SidecarDraftHead, train::TrainOptions};
+    use rustymetal::nn::draft_checkpoint::{DRAFT_HEAD_ARCH, DraftField};
+
+    let tmp = TmpPath::dir("rustymetal_inkling2", "sidecar-boundaries");
+    // With one metadata pair, truncation reaches the architecture value reader.
+    let (header, _) = rustymetal::gguf_write::header_bytes(
+        &[("general.architecture".into(), Value::String(DRAFT_HEAD_ARCH.into()))],
+        &[],
+    )?;
+    let marker = DRAFT_HEAD_ARCH.as_bytes();
+    let start = header.windows(marker.len()).position(|bytes| bytes == marker).unwrap();
+    let truncated = tmp.join("truncated.gguf");
+    std::fs::write(&truncated, &header[..start + marker.len() - 1]).unwrap();
+    let result = SidecarDraftHead::recognizes(&truncated);
+    assert!(
+        matches!(&result, Err(Error::Format(msg)) if msg.contains("value of \"general.architecture\"")),
+        "{result:?}"
+    );
+
+    let target_path = tmp.join("target.gguf");
+    write_synth_inkling_gguf(&target_path, &SynthInklingOpts::default());
+    let file = Gguf::open(target_path, Device::Cpu)?;
+    let tok = Tokenizer::from_gguf(&file)?;
+    let target = file.load_model()?;
+    let digest = rustymetal::mtp::pruned_head_tokenizer_sha256(&tok);
+    let mut checkpoint = rustymetal::lora::train_draft_head(
+        &target,
+        digest,
+        &[vec![1, 2, 3, 4, 5, 6]],
+        TrainOptions {
+            steps: 1,
+            top_k: 8,
+            shortlist_k: 0,
+            ..Default::default()
+        },
+    )?;
+    let load = |path: &Path, mode| SidecarDraftHead::load(path, &target, &tok, mode, None);
+    for (format, quant) in [("safe", OutputQuant::Bf16), ("gguf", OutputQuant::Q8)] {
+        let out = tmp.join(format);
+        save_draft_head(&out, &checkpoint, quant)?;
+        assert!(SidecarDraftHead::recognizes(&out)?);
+        let weight_bytes = load(&out, None)?.weight_bytes();
+        for (case, key, bad) in [
+            ("arch", "target_arch", DraftField::Text("llama".into())),
+            (
+                "width",
+                "target_hidden_size",
+                DraftField::Size(target.config.hidden_size + 1),
+            ),
+            (
+                "width-type",
+                "target_hidden_size",
+                DraftField::Text(target.config.hidden_size.to_string()),
+            ),
+            (
+                "padded-vocab",
+                "vocab_size_unpadded",
+                DraftField::Size(target.config.vocab_size),
+            ),
+        ] {
+            let idx = checkpoint
+                .fields
+                .iter()
+                .position(|(name, _)| *name == key)
+                .unwrap();
+            let original = std::mem::replace(&mut checkpoint.fields[idx].1, bad);
+            let artifact = tmp.join(format!("{format}-{case}"));
+            save_draft_head(&artifact, &checkpoint, quant)?;
+            checkpoint.fields[idx].1 = original;
+            assert!(SidecarDraftHead::recognizes(&artifact)?);
+            let expected = format!("draft head: {key} mismatch");
+            let result = load(&artifact, None);
+            assert!(
+                matches!(&result, Err(Error::InvalidArgument(msg)) if msg == &expected),
+                "{format} {case}: {:?}", result.err()
+            );
+        }
+
+        if quant == OutputQuant::Q8 {
+            continue;
+        }
+
+        // The tokenizer has 50 entries while Inkling's target LM head is padded to 64 rows.
+        let vocab = u32::try_from(tok.vocab_size()).unwrap();
+        assert!((vocab as usize) < target.config.vocab_size);
+        let table = out.join("mtp_vocab_freq.bin");
+        let valid = encode_rmvf(vocab, digest, &[0, vocab - 1]);
+        std::fs::write(&table, &valid).unwrap();
+        assert!(load(&out, None)?.weight_bytes() > weight_bytes);
+        for (bytes, diagnostic) in [
+            (valid[..RMVF_HEADER_BYTES - 1].to_vec(), "header truncated"),
+            (encode_rmvf(vocab, digest, &[0, 0]), "duplicate token_id 0"),
+            (encode_rmvf(vocab, digest, &[0, vocab]), ">= vocab_size"),
+        ] {
+            std::fs::write(&table, bytes).unwrap();
+            for mode in [None, Some(PrunedDraftHeadMode::Auto)] {
+                let result = load(&out, mode);
+                assert!(
+                    matches!(&result, Err(Error::Format(msg)) if msg.contains(diagnostic)),
+                    "expected {diagnostic}: {:?}", result.err()
+                );
+            }
+            assert_eq!(
+                load(&out, Some(PrunedDraftHeadMode::Off))?.weight_bytes(),
+                weight_bytes
+            );
+        }
+        std::fs::remove_file(&table).unwrap();
+
+        let weights = out.join("model.safetensors");
+        let bytes = std::fs::read(&weights).unwrap();
+        std::fs::write(&weights, &bytes[..9]).unwrap();
+        assert!(SidecarDraftHead::recognizes(&out)?);
+        assert!(matches!(
+            load(&out, None),
+            Err(Error::Format(msg)) if msg.contains("header extends past the end of the file")
+        ));
+        std::fs::write(
+            out.join("config.json"),
+            r#"{"general.architecture":"rustymetal.draft_head","#,
+        )
+        .unwrap();
+        assert!(matches!(
+            SidecarDraftHead::recognizes(&out),
+            Err(Error::Format(msg)) if msg.contains("JSON error at byte")
+        ));
+    }
     Ok(())
 }
 

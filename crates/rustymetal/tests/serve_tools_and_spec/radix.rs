@@ -459,6 +459,13 @@ fn sidecar_drafts_after_a_cached_prefix() -> rustymetal::Result<()> {
     let after_cold = handle.spec_counters().draft_model;
     let (_, cached_warm, warm) = post_chat(handle.local_addr(), request);
     let after_warm = handle.spec_counters().draft_model;
+
+    let retry = request.replace("teacher.", "teacher. Try the second answer.");
+    let (retry_prompt, cached_retry, warm_retry) = post_chat(handle.local_addr(), &retry);
+    let after_retry = handle.spec_counters().draft_model;
+    let uncached_retry = retry.replace(r#""cache_prompt":true"#, r#""cache_prompt":false"#);
+    let (cold_retry_prompt, cached_retry_control, cold_retry) =
+        post_chat(handle.local_addr(), &uncached_retry);
     handle.shutdown();
     thread.join().unwrap();
 
@@ -467,5 +474,11 @@ fn sidecar_drafts_after_a_cached_prefix() -> rustymetal::Result<()> {
     assert!(after_cold.drafted >= 8, "{after_cold:?}");
     assert!(after_warm.drafted > after_cold.drafted, "{after_warm:?}");
     assert_eq!(warm, cold);
+    // The extension diverges at the 13-token ChatML suffix before the assistant turn.
+    assert_eq!(cached_retry, prompt - 13);
+    assert_eq!(retry_prompt, cold_retry_prompt);
+    assert_eq!(cached_retry_control, 0);
+    assert!(after_retry.drafted > after_warm.drafted, "{after_retry:?}");
+    assert_eq!(warm_retry, cold_retry);
     Ok(())
 }

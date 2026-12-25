@@ -315,8 +315,12 @@ fn draft_train_validates_inputs_and_aliases_before_teacher_load() {
     for (extra, expected) in [
         (vec!["--steps", "0"], numeric),
         (vec!["--top-k", "0"], numeric),
+        (vec!["--steps=-1"], r#"draft-train: invalid --steps value "-1""#),
+        (vec!["--top-k", "-1"], r#"draft-train: invalid --top-k value "-1""#),
         (vec!["--lr", "NaN"], numeric),
+        (vec!["--lr=inf"], numeric),
         (vec!["--lr", "0"], numeric),
+        (vec!["--lr=-0.0"], numeric),
         (vec!["--lr", "-1"], numeric),
         (vec!["--cpu=false"], "draft-train: --cpu does not take a value"),
         (vec!["--help=false"], "draft-train: --help does not take a value"),
@@ -332,7 +336,58 @@ fn draft_train_validates_inputs_and_aliases_before_teacher_load() {
         assert_eq!(code, Some(2), "{argv:?}: {stderr}");
         assert!(stderr.contains(expected), "{argv:?}: {stderr}");
     }
+    assert!(!std::path::Path::new(out).exists());
     let (code, _, stderr) = run_code(&["draft_train", "-m", missing, "--data", data, "--out", out, "--lora", "adapter", "--cpu"]);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains(missing), "{stderr}");
+}
+
+#[test]
+fn models_config_checks_sidecar_combinations_after_merging_defaults() {
+    use rustymetal::serve::parse_router_config_json;
+    use rustymetal::Error;
+    use std::path::Path;
+
+    let config = |fields: &str| {
+        format!(
+            r#"{{"defaults":{{"embeddings":true,"spec_max_ctx":128}},"models":[
+                {{"path":"embed.gguf"}},
+                {{"path":"decode.gguf","draft_head":"head.gguf",{fields}}}
+            ]}}"#
+        )
+    };
+    for (fields, expected) in [
+        (
+            r#""spec_max_ctx":0"#,
+            r#"models[1]: "embeddings" cannot be combined with "draft_head""#,
+        ),
+        (
+            r#""embeddings":false,"spec_max_ctx":-1"#,
+            r#""spec_max_ctx" must be a non-negative integer"#,
+        ),
+        (
+            r#""embeddings":false,"spec_max_ctx":"128""#,
+            r#""spec_max_ctx" must be a non-negative integer"#,
+        ),
+    ] {
+        assert!(
+            matches!(parse_router_config_json(&config(fields)), Err(Error::InvalidArgument(msg)) if msg == expected),
+            "{fields}"
+        );
+    }
+    for (fields, cap) in [
+        (r#""embeddings":false,"spec_max_ctx":0"#, 0),
+        (r#""embeddings":false,"spec_max_ctx":null"#, 128),
+    ] {
+        let parsed = parse_router_config_json(&config(fields)).unwrap();
+        let [embed, decode] = parsed.models.as_slice() else {
+            panic!("expected two model entries");
+        };
+        assert!(embed.serve.embeddings_only);
+        assert!(embed.serve.draft_head.is_none());
+        assert_eq!(embed.serve.spec.max_ctx, 128);
+        assert!(!decode.serve.embeddings_only);
+        assert_eq!(decode.serve.draft_head.as_deref(), Some(Path::new("head.gguf")));
+        assert_eq!(decode.serve.spec.max_ctx, cap);
+    }
 }

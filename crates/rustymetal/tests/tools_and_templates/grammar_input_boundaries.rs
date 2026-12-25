@@ -237,6 +237,68 @@ fn schema_inferred_object_and_array_bounds_fail_closed() {
 }
 
 #[test]
+fn schema_bounds_on_nested_forward_and_cyclic_references() {
+    for (src, keyword) in [
+        (
+            r##"{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/b","minLength":2},"b":{"type":"string"}}}"##,
+            "minLength",
+        ),
+        (
+            r##"{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a","minimum":5}}}"##,
+            "minimum",
+        ),
+    ] {
+        assert_schema_bound_refused(src, keyword, "\"$ref\"");
+    }
+    unsupported_schema(
+        r##"{"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a","minimum":null}}}"##,
+        "cyclic $ref",
+    );
+
+    let schema = json::parse(
+        r##"{
+            "type":"object","required":["n","s"],"additionalProperties":false,
+            "properties":{"n":{"$ref":"#/$defs/n"},"s":{"$ref":"#/$defs/s"}},
+            "$defs":{
+                "n":{"$ref":"#/$defs/number","minimum":null},
+                "s":{"$ref":"#/$defs/string","minLength":null},
+                "number":{"type":"integer","minimum":5},
+                "string":{"type":"string","minLength":2}
+            }
+        }"##,
+    )
+    .unwrap();
+    let grammar = compile_json_schema(&schema).unwrap();
+    assert!(accepted(&grammar, br#"{"n":5,"s":"ab"}"#));
+    assert!(!accepted(&grammar, br#"{"n":4,"s":"ab"}"#));
+    assert!(!accepted(&grammar, br#"{"n":5,"s":"a"}"#));
+}
+
+#[test]
+fn schema_bound_dispatch_keeps_explicit_union_branches_independent() {
+    assert_schema_bound_refused(
+        r#"{"additionalProperties":false,"minimum":null,"minLength":2}"#,
+        "minLength",
+        "untyped schema",
+    );
+    let schema = json::parse(
+        r#"{
+            "type":["object","string","integer","null"],
+            "additionalProperties":false,"minLength":2,"maxLength":2,
+            "minimum":5,"exclusiveMaximum":7
+        }"#,
+    )
+    .unwrap();
+    let grammar = compile_json_schema(&schema).unwrap();
+    for value in ["{}", "\"ab\"", "5", "6", "null"] {
+        assert!(accepted(&grammar, value.as_bytes()), "{value}");
+    }
+    for value in [r#"{"x":5}"#, "\"a\"", "\"abc\"", "4", "7", "true"] {
+        assert!(!accepted(&grammar, value.as_bytes()), "{value}");
+    }
+}
+
+#[test]
 fn schema_numeric_and_collection_bounds_fail_closed() {
     for (src, diagnostic) in [
         (
