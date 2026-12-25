@@ -701,11 +701,9 @@ fn swa_ca([ls, h, r, d]: [usize; 4], dt: Dtype, (len, hw): (usize, usize), s: u3
     crate::eval(&c.arrays()).unwrap(); c
 }
 fn swa_rows(c: &KvCache, a: usize, z: usize, r: usize) -> Vec<Vec<u32>> {
-    st_a(c).into_iter().map(|s| {
-        let (sh, b, mut o) = (s.shape(), tb(s), Vec::new());
-        for h in 0..sh[1] { for p in a..z { let i = (h * sh[2] + p % r) * sh[3]; o.extend_from_slice(&b[i..i + sh[3]]); } }
-        o
-    }).collect()
+    let mut o = Vec::new();
+    for s in st_a(c) { let (sh, b) = (s.shape(), tb(s)); for h in 0..sh[1] { for p in a..z { let i = (h * sh[2] + p % r) * sh[3]; o.push(b[i..i + sh[3]].to_vec()); } } }
+    o
 }
 fn swa_st(c: &KvCache) -> St {
     let r = c.slot_layout(0).ring as usize;
@@ -767,7 +765,7 @@ fn swa_host_snapshot_fault_injection_and_shared_fallback() {
         let mut c = mk(2, ln, s);
         let rw = |c: &KvCache| swa_rows(c, ln, ln + tt, r);
         let (b, pr, w, mut wp) = (swa_st(&c), rw(&c), st_w(&c), Vec::new());
-        let e = es(ac(&mut c, Some(tt), |c| { swa_wr(c, tt, ws)?; assert!(zip(rw(c), &pr).all(|(x, y)| x != *y) && ((ln % r) + tt > r || same(c, &w))); wp = st_w(c); if dm { fa(0); la.try_copy() } else { Err(cbe("gpu")) } }));
+        let e = es(ac(&mut c, Some(tt), |c| { swa_wr(c, tt, ws)?; assert!(zip(rw(c), &pr).filter(|(x, y)| x != *y).count() == 4 * h * tt && ((ln % r) + tt > r || same(c, &w))); wp = st_w(c); if dm { fa(0); la.try_copy() } else { Err(cbe("gpu")) } }));
         fcl(); assert!(e == if dm { oom } else { "command buffer Error: gpu" } && rw(&c) == pr && ok(&c, &wp, &b));
     }
     let (mut c, mut pin) = (mk(1, 30, 71), None);
