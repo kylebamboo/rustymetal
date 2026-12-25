@@ -265,7 +265,7 @@ pub(crate) fn encode_gpu(
                     enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                 }
             };
-            let fast_bucket = use_fast_bucketed_moe(rows, e);
+            let fast_bucket = super::is_fast_gather(prim) && use_fast_bucketed_moe(rows, e);
             let fast_dense_bucket = prim == Prim::FastGatherMatmul && ctx.caps.simdgroup_f16_f32 && fast_bucket;
             if matches!(prim, Prim::GatherMatmul | Prim::FastGatherMatmul)
                 && !fast_dense_bucket

@@ -115,6 +115,7 @@ fn stale_fallback() {
         t1_gguf_act_mm64_min_rows: 48,
         flash_decode_splitk_target_tgs: 512,
         slc_strip_budget_mib: 0,
+        ..T1Thresholds::DEFAULT
     };
     let entry = TuneProfileEntry {
         key: key.clone(),
@@ -205,6 +206,7 @@ fn escape_hatch() {
         t1_gguf_act_mm64_min_rows: 64,
         flash_decode_splitk_target_tgs: 128,
         slc_strip_budget_mib: 0,
+        ..T1Thresholds::DEFAULT
     };
     let entry = TuneProfileEntry {
         key: key.clone(),
@@ -399,7 +401,7 @@ fn gates_reject() {
     let outcome = run_hill_climb(
         &mut mock,
         initial.clone(),
-        ModelKnobBounds::default(),
+        ModelKnobBounds { is_moe: true, ..ModelKnobBounds::default() },
         &key,
         &AbaBootstrapConfig::default(),
         &ledger,
@@ -566,6 +568,7 @@ fn memory_watchdog_catches_wired_footprint_metal_and_thermal_breaches() {
 fn closed_candidate_space_bootstrap_determinism_and_profile_upsert() {
     // Exact closed candidate tables match Design Lock.
     assert_eq!(T1_GEMM_MIN_M_CANDIDATES, [5, 8, 12, 16]);
+    assert_eq!(super::T1_MOE_MM_MIN_ROWS_CANDIDATES, [4, 8, 16, 32]);
     assert_eq!(T1_GEMM_MM64_MIN_M_CANDIDATES, [24, 32, 48, 64]);
     assert_eq!(T1_GGUF_ACT_MM64_MIN_ROWS_CANDIDATES, [24, 32, 48, 64]);
     assert_eq!(FLASH_DECODE_SPLITK_TARGET_TGS_CANDIDATES, [128, 256, 512]);
@@ -582,7 +585,7 @@ fn closed_candidate_space_bootstrap_determinism_and_profile_upsert() {
             t1: T1Thresholds::DEFAULT,
             serve: ServeKnobs { spec_k: 2, ..ServeKnobs::default() },
         },
-        ModelKnobBounds { has_mtp: true, has_rmvf_table: true, tq4_supported: true, mtp_eval_wired: true, is_gguf: false, max_slots: 2 },
+        ModelKnobBounds { has_mtp: true, has_rmvf_table: true, tq4_supported: true, mtp_eval_wired: true, max_slots: 2, ..ModelKnobBounds::default() },
     );
     for c in &cands_mtp {
         assert!(c.config.t1.validate().is_ok(), "invalid candidate {c:?}");
@@ -659,15 +662,15 @@ fn closed_candidate_space_bootstrap_determinism_and_profile_upsert() {
     let win_out = run_hill_climb(
         &mut win_mock,
         TuneConfig::default(),
-        ModelKnobBounds::default(),
+        ModelKnobBounds { metric_profile: rustymetal::preflight::autotune::ServeProfile::Interactive, ..ModelKnobBounds::default() },
         &k1,
         &cfg,
         &win_ledger,
         "rustymetal tune --model synth",
     )
     .unwrap_or_else(|e| panic!("win hill climb: {e}"));
-    assert_eq!(win_out.accepted_levers, vec!["t1_gemm_min_m=5".to_string()]);
-    assert_eq!(win_out.final_config.t1.t1_gemm_min_m, 5);
+    assert_eq!(win_out.accepted_levers, vec!["prefill_chunk=64".to_string()]);
+    assert_eq!(win_out.final_config.serve.prefill_chunk, 64);
     assert!(!cands_mtp.iter().any(|c| c.lever == "profile"), "profile is a fixed session objective");
     assert!(parse_args(&["--ctx".into(), "256".into()]).is_err());
     assert!(parse_args(&["--ctx".into(), "512".into()]).is_ok());
@@ -733,12 +736,12 @@ fn profile_and_ledger_refuse_symlinks_fifos_and_non_dir_parents() {
 #[test]
 fn multi_length_panel_covers_all_t1_regimes_and_unwired_levers_fail_closed() {
     let base: Vec<u32> = (10..90).collect();
-    let p1 = build_multi_length_panel(&base, &[101, 102, 103], 4096, 32, 256);
-    let p2 = build_multi_length_panel(&base, &[201, 202, 203], 4096, 32, 256);
+    let p1 = build_multi_length_panel(&base, &[101, 102, 103], 4096, 32, 256, false);
+    let p2 = build_multi_length_panel(&base, &[201, 202, 203], 4096, 32, 256, false);
     assert_eq!(p1.micro.len(), PANEL_MICRO_TOKS); // 6 in 5..=7 (GGUF QMV vs GEMM)
     assert_eq!(p1.short.len(), PANEL_SHORT_TOKS); // 12 in 5..=16 (t1_gemm_min_m)
     assert_eq!(p1.medium.len(), PANEL_MEDIUM_TOKS); // 40 in 24..=64 (mm64 thresholds)
-    assert_eq!(p1.long.len(), PANEL_LONG_TOKS); // 1280 >= 1024 (prefill_chunk & split-K)
+    assert_eq!(p1.long.len(), PANEL_LONG_TOKS); // 2560 > 2048 (prefill_chunk & split-K)
     assert_eq!(
         (p1.micro.len(), p1.short.len(), p1.medium.len(), p1.long.len()),
         (p2.micro.len(), p2.short.len(), p2.medium.len(), p2.long.len())
@@ -746,7 +749,7 @@ fn multi_length_panel_covers_all_t1_regimes_and_unwired_levers_fail_closed() {
     assert_ne!(p1.micro, p2.micro);
     assert_ne!(p1.short, p2.short);
     assert_ne!(p1.long, p2.long);
-    let clamped = build_multi_length_panel(&base, &[101], 512, 32, 256);
+    let clamped = build_multi_length_panel(&base, &[101], 512, 32, 256, false);
     assert_eq!(clamped.long.len(), 512 - 32 - 8);
 
     // Unwired live levers (`spec_k`, `pruned_draft_head`) fail closed before eval_aba runs.
@@ -773,7 +776,7 @@ fn multi_length_panel_covers_all_t1_regimes_and_unwired_levers_fail_closed() {
     let ledger = dir.0.join("ledger.jsonl");
     let mut mock = UnwiredGuardMock { aba_calls: 0 };
     let init = TuneConfig { t1: T1Thresholds::DEFAULT, serve: ServeKnobs { spec_k: 1, ..ServeKnobs::default() } };
-    let bounds = ModelKnobBounds { has_mtp: true, has_rmvf_table: true, tq4_supported: true, mtp_eval_wired: true, is_gguf: false, max_slots: 2 };
+    let bounds = ModelKnobBounds { has_mtp: true, has_rmvf_table: true, tq4_supported: true, mtp_eval_wired: true, max_slots: 2, ..ModelKnobBounds::default() };
     let out = run_hill_climb(&mut mock, init, bounds, &sample_key("glm5"), &AbaBootstrapConfig::default(), &ledger, "rustymetal tune")
         .unwrap_or_else(|e| panic!("unwired hill climb: {e}"));
     let unwired_msgs: Vec<&String> = out.rejected_messages.iter().filter(|m| m.contains(": unwired_live_harness (")).collect();

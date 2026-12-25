@@ -17,6 +17,11 @@ pub(crate) use super::fast_route::{
 };
 pub(super) use super::fast_route::{can_fast_route_v3_sigmoid, lazy_v3_weights};
 
+#[inline]
+pub(super) fn use_fast_bucketed_moe(rows: usize, e: usize) -> bool {
+    super::bucketed(rows, e, crate::active_t1_thresholds().t1_moe_mm_min_rows)
+}
+
 /// Dispatch a bucketed T1 MoE kernel using GPU indirect args `{want_gx, n_active_items, 1}` when
 /// `want_gx` matches one of the 4 slots written by `moe_bucket` (zero empty TGs, zero CPU sync),
 /// falling back to a host-sized `max_items` grid otherwise.
@@ -126,6 +131,8 @@ pub(super) fn try_encode_bucketed(
     }
 }
 
+const SPECIALIZED_QMV_EXCLUSIVE_ROWS: usize = 32;
+
 /// Static eligibility predicate for the pair-interleaved Q4_0 MoE decode kernels
 /// (`t1_moe_gguf_q40_qmv_nr{2,4}_sg{2,4}_<dt>`, `t1_moe_gguf_q40_act_nr2_sg4_<dt>`, `msl/fast/moe_q40_t1.metal`):
 /// `fmt == Q4_0`, unbucketed `rows < 32`, `K % 32 == 0`, non-OAI (`aux <= 1`), and 16-byte-aligned
@@ -133,7 +140,7 @@ pub(super) fn try_encode_bucketed(
 /// `t1_moe_gguf_qmv[_act]` otherwise.
 fn use_moe_q40_il(fmt: reference::gguf::GgufFormat, p: &GatherParams, k: usize, rows: usize) -> bool {
     fmt == reference::gguf::GgufFormat::Q4_0
-        && rows < super::FAST_GATHER_BUCKET_MIN_ROWS
+        && rows < SPECIALIZED_QMV_EXCLUSIVE_ROWS
         && k.is_multiple_of(32)
         && p.aux <= 1
         && p.x_cs == 1
@@ -152,8 +159,8 @@ pub(crate) fn is_moe_q40_decode(x: &Array, w: &Array) -> bool {
     let rows = t * kk;
     let e = w.shape()[0];
     let st = x.strides();
-    !super::use_fast_bucketed_moe(rows, e)
-        && rows < super::FAST_GATHER_BUCKET_MIN_ROWS
+    !use_fast_bucketed_moe(rows, e)
+        && rows < SPECIALIZED_QMV_EXCLUSIVE_ROWS
         && k > 0
         && k.is_multiple_of(32)
         && st[2] == 1
@@ -176,8 +183,8 @@ fn use_moe_q4k_il(
     qs_off_bytes: usize,
 ) -> bool {
     fmt == reference::gguf::GgufFormat::Q4K
-        && !super::use_fast_bucketed_moe(rows, p.e as usize)
-        && rows < super::FAST_GATHER_BUCKET_MIN_ROWS
+        && !use_fast_bucketed_moe(rows, p.e as usize)
+        && rows < SPECIALIZED_QMV_EXCLUSIVE_ROWS
         && k > 0
         && k.is_multiple_of(256)
         && p.aux <= 1
@@ -200,8 +207,8 @@ pub(crate) fn is_moe_q4k_decode(x: &Array, w: &Array, u: Option<&Array>) -> bool
     let st = x.strides();
     let w_off_ok = (w.offset() * w.dtype().size()).is_multiple_of(16);
     let u_off_ok = u.is_none_or(|ua| (ua.offset() * ua.dtype().size()).is_multiple_of(16));
-    !super::use_fast_bucketed_moe(rows, e)
-        && rows < super::FAST_GATHER_BUCKET_MIN_ROWS
+    !use_fast_bucketed_moe(rows, e)
+        && rows < SPECIALIZED_QMV_EXCLUSIVE_ROWS
         && k > 0
         && k.is_multiple_of(256)
         && st[2] == 1
@@ -247,7 +254,7 @@ pub(crate) fn moe_q4k_qmv_schedule(n: usize, dt: crate::Dtype) -> (String, usize
     }
 }
 
-/// Encode `Prim::FastGatherGgufMatmul(fmt)` decode rows (`rows < FAST_GATHER_BUCKET_MIN_ROWS`)
+/// Encode `Prim::FastGatherGgufMatmul(fmt)` decode rows (unbucketed rows)
 /// with `t1_moe_gguf_q40_qmv` (interleaved Q4_0), `t1_moe_gguf_q4k_qmv` (coalesced Q4_K), or
 /// generic `t1_moe_gguf_qmv` (`0` SRAM, `0` TG barriers).
 #[allow(clippy::too_many_arguments)]
@@ -326,8 +333,7 @@ pub(super) fn resolve_bucket<'a>(
 }
 
 /// Deterministic schedule selector for `Prim::FastGatherGgufAct` (`docs/fp-contract/moe.md`).
-/// Carves out `!use_fast_bucketed_moe(rows, e)` (`rows < 32`, including `E * 4 < rows < 32`, or
-/// sparse MTP `rows <= 48 && rows * 4 < E`) to direct unbucketed QMV; bucketed runs dispatch
+/// Routes unbucketed rows to direct QMV. Bucketed runs dispatch
 /// `t1_moe_gguf_mm16_act` iff `rows > E * 4 && has_simdgroup_f16`, else `t1_moe_gguf_bucket_qmv_act`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FastActSchedule {
@@ -337,8 +343,8 @@ pub(crate) enum FastActSchedule {
 }
 
 #[inline]
-pub(crate) const fn fast_act_schedule(rows: usize, e: usize, has_simdgroup_f16: bool) -> FastActSchedule {
-    if !super::use_fast_bucketed_moe(rows, e) {
+pub(crate) fn fast_act_schedule(rows: usize, e: usize, has_simdgroup_f16: bool) -> FastActSchedule {
+    if !use_fast_bucketed_moe(rows, e) {
         FastActSchedule::DirectQmv
     } else if rows > e.saturating_mul(super::FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT) && has_simdgroup_f16 {
         FastActSchedule::Mm16Act
@@ -506,7 +512,7 @@ pub(super) fn encode_oai(
     p.w_ks = i64::from(limit_bits);
     let gb_off = inputs[6].offset() * inputs[6].dtype().size();
     let ub_off = inputs[7].offset() * inputs[7].dtype().size();
-    if super::use_fast_bucketed_moe(rows, e) {
+    if use_fast_bucketed_moe(rows, e) {
         let (sc, ind_off, gx, max_items, built) = resolve_bucket(
             ctx,
             enc,
@@ -570,7 +576,7 @@ pub(super) fn encode_qmv_bias(
     }
     p.aux = 1;
     let b_off = inputs[4].offset() * inputs[4].dtype().size();
-    if super::use_fast_bucketed_moe(rows, e) {
+    if use_fast_bucketed_moe(rows, e) {
         let (sc, ind_off, gx, max_items, built) = resolve_bucket(
             ctx,
             enc,

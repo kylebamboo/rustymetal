@@ -18,6 +18,8 @@ pub const T1_GEMM_MIN_M_BOUNDS: (u32, u32) = (5, 16);
 pub const T1_GEMM_MM64_MIN_M_BOUNDS: (u32, u32) = (24, 64);
 /// Tested inclusive bounds for [`T1Thresholds::t1_gguf_act_mm64_min_rows`].
 pub const T1_GGUF_ACT_MM64_MIN_ROWS_BOUNDS: (usize, usize) = (24, 64);
+/// Tested inclusive bounds for [`T1Thresholds::t1_moe_mm_min_rows`].
+pub const T1_MOE_MM_MIN_ROWS_BOUNDS: (usize, usize) = (4, 32);
 /// Tested inclusive bounds for [`T1Thresholds::flash_decode_splitk_target_tgs`].
 pub const FLASH_DECODE_SPLITK_TARGET_TGS_BOUNDS: (usize, usize) = (128, 512);
 /// Tested inclusive bounds for [`T1Thresholds::slc_strip_budget_mib`] (locked at `0` until a
@@ -38,6 +40,8 @@ pub struct T1Thresholds {
     pub flash_decode_splitk_target_tgs: usize,
     /// SLC strip budget in MiB (`[0..=0]`, default `0`; locked until a serving consumer exists).
     pub slc_strip_budget_mib: usize,
+    /// Minimum routed rows for bucketed T1 MoE dispatch (default `32`).
+    pub t1_moe_mm_min_rows: usize,
 }
 
 impl T1Thresholds {
@@ -49,6 +53,7 @@ impl T1Thresholds {
         t1_gguf_act_mm64_min_rows: super::params::T1_GGUF_ACT_MM64_MIN_ROWS,
         flash_decode_splitk_target_tgs: 256,
         slc_strip_budget_mib: 0,
+        t1_moe_mm_min_rows: 32,
     };
 
     /// Validate every threshold against its tested inclusive bounds, failing closed with the
@@ -66,6 +71,7 @@ impl T1Thresholds {
             self.flash_decode_splitk_target_tgs,
             FLASH_DECODE_SPLITK_TARGET_TGS_BOUNDS,
         )?;
+        check_usize("t1_moe_mm_min_rows", self.t1_moe_mm_min_rows, T1_MOE_MM_MIN_ROWS_BOUNDS)?;
         check_usize("slc_strip_budget_mib", self.slc_strip_budget_mib, SLC_STRIP_BUDGET_MIB_BOUNDS)?;
         Ok(())
     }
@@ -77,6 +83,7 @@ impl T1Thresholds {
             | ((self.t1_gguf_act_mm64_min_rows as u64 & 0xff) << 16)
             | ((self.flash_decode_splitk_target_tgs as u64 & 0xffff) << 24)
             | ((self.slc_strip_budget_mib as u64 & 0xffff) << 40)
+            | ((self.t1_moe_mm_min_rows as u64 & 0xff) << 56)
     }
 
     const fn unpack(bits: u64) -> Self {
@@ -86,6 +93,7 @@ impl T1Thresholds {
             t1_gguf_act_mm64_min_rows: ((bits >> 16) & 0xff) as usize,
             flash_decode_splitk_target_tgs: ((bits >> 24) & 0xffff) as usize,
             slc_strip_budget_mib: ((bits >> 40) & 0xffff) as usize,
+            t1_moe_mm_min_rows: (bits >> 56) as usize,
         }
     }
 }
@@ -208,13 +216,30 @@ mod tests {
     }
 
     #[test]
+    fn moe_threshold_packs_in_high_byte_and_rejects_out_of_bounds() {
+        for rows in [4, 8, 16, 32] {
+            let tuple = T1Thresholds { t1_moe_mm_min_rows: rows, ..T1Thresholds::DEFAULT };
+            assert!(tuple.validate().is_ok());
+            assert_eq!(tuple.pack() >> 56, rows as u64);
+            assert_eq!(T1Thresholds::unpack(tuple.pack()), tuple);
+        }
+        for rows in [3, 33] {
+            let tuple = T1Thresholds { t1_moe_mm_min_rows: rows, ..T1Thresholds::DEFAULT };
+            let Err(Error::InvalidArgument(message)) = tuple.validate() else {
+                panic!("invalid MoE threshold was accepted");
+            };
+            assert_eq!(message, format!("eval: T1 threshold t1_moe_mm_min_rows={rows} outside tested bounds [4..=32]"));
+        }
+    }
+
+    #[test]
     fn oob_and_exact() {
         let (_lock, _guard) = lock_and_guard();
         assert_eq!(T1Thresholds::default(), T1Thresholds::DEFAULT);
         assert!(T1Thresholds::DEFAULT.validate().is_ok());
 
         // Every OOB boundary refuses with the exact pinned string and never mutates active state.
-        let oob_cases: [(&str, T1Thresholds, String); 10] = [
+        let oob_cases: [(&str, T1Thresholds, String); 12] = [
             (
                 "gemm_min_m_lo",
                 T1Thresholds { t1_gemm_min_m: 4, ..T1Thresholds::DEFAULT },
@@ -261,6 +286,16 @@ mod tests {
                 "eval: T1 threshold flash_decode_splitk_target_tgs=513 outside tested bounds [128..=512]".into(),
             ),
             (
+                "moe_rows_lo",
+                T1Thresholds { t1_moe_mm_min_rows: 3, ..T1Thresholds::DEFAULT },
+                "eval: T1 threshold t1_moe_mm_min_rows=3 outside tested bounds [4..=32]".into(),
+            ),
+            (
+                "moe_rows_hi",
+                T1Thresholds { t1_moe_mm_min_rows: 33, ..T1Thresholds::DEFAULT },
+                "eval: T1 threshold t1_moe_mm_min_rows=33 outside tested bounds [4..=32]".into(),
+            ),
+            (
                 "slc_strip_hi",
                 T1Thresholds { slc_strip_budget_mib: 1, ..T1Thresholds::DEFAULT },
                 "eval: T1 threshold slc_strip_budget_mib=1 outside tested bounds [0..=0]".into(),
@@ -287,6 +322,7 @@ mod tests {
             t1_gguf_act_mm64_min_rows: 24,
             flash_decode_splitk_target_tgs: 128,
             slc_strip_budget_mib: 0,
+            t1_moe_mm_min_rows: 32,
         };
         let hi_tuple = T1Thresholds {
             t1_gemm_min_m: 16,
@@ -294,6 +330,7 @@ mod tests {
             t1_gguf_act_mm64_min_rows: 64,
             flash_decode_splitk_target_tgs: 512,
             slc_strip_budget_mib: 0,
+            t1_moe_mm_min_rows: 32,
         };
         for cand in [lo_tuple, T1Thresholds::DEFAULT, hi_tuple] {
             set_active_t1_thresholds(cand).unwrap();

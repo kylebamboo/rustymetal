@@ -211,6 +211,7 @@ fn persisted_t1_thresholds_preserve_endpoints_and_reject_invalid_fields() {
                 t1_gguf_act_mm64_min_rows: rows,
                 flash_decode_splitk_target_tgs: splitk,
                 slc_strip_budget_mib: 0,
+                ..T1Thresholds::DEFAULT
             }
         );
         assert_eq!(entry.serve_knobs.unwrap().slots, Some(4));

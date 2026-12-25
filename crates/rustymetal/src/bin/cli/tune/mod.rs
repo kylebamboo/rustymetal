@@ -16,9 +16,11 @@
 //! and proceeds with tuning.
 
 mod candidates;
-pub use candidates::{LeverCandidate, ModelKnobBounds, closed_lever_candidates};
+pub use candidates::{ModelKnobBounds, closed_lever_candidates};
 #[cfg(test)]
 use candidates::*;
+#[cfg(not(test))]
+use candidates::{LEVER_ORDER, candidates_for};
 pub mod gates;
 pub mod profile_io;
 pub mod runner;
@@ -65,6 +67,7 @@ options:
   -m, --model <PATH|NAME>    Model path, local name, or catalog slug (required)
   --ctx, --ctx-size <N>      Context length for tuning & 3-depth passkey (default: 4096)
   --steps <N>                Decode steps per A-B-A arm (default: 32)
+  --long-ctx                 Add a second decode probe up to 8192 tokens (automatic at --ctx >= 16384)
   --triplets <N>             Complete A-B-A triplets per lever (default: 6; min 6)
   --seed <U64>               Deterministic bootstrap PRNG seed
   --profile <NAME>           Initial workload profile: auto|interactive|code|desktop|team|batch (default: auto)
@@ -149,23 +152,8 @@ pub fn run_hill_climb<E: LeverEvaluator>(
     let mut rejected_messages = Vec::new();
     let mut evaluated_count = 0usize;
 
-    let lever_order: [&str; 9] = [
-        "t1_gemm_min_m",
-        "t1_gemm_mm64_min_m",
-        "t1_gguf_act_mm64_min_rows",
-        "flash_decode_splitk_target_tgs",
-        "spec_k",
-        "kv_quant",
-        "slots",
-        "prefill_chunk",
-        "pruned_draft_head",
-    ];
-
-    for lever_name in lever_order {
-        let candidates: Vec<LeverCandidate> = closed_lever_candidates(&current, bounds)
-            .into_iter()
-            .filter(|c| c.lever == lever_name)
-            .collect();
+    for lever_name in LEVER_ORDER {
+        let candidates = candidates_for(lever_name, &current, bounds);
         for cand in candidates {
             evaluated_count += 1;
             let nonce_base = (evaluated_count as u64).wrapping_mul(100_000);
@@ -336,6 +324,7 @@ pub struct TuneArgs {
     pub model: Option<String>,
     pub ctx_len: usize,
     pub steps: usize,
+    pub long_ctx: bool,
     pub triplets: usize,
     pub seed: u64,
     pub profile: ServeProfile,
@@ -357,6 +346,7 @@ impl Default for TuneArgs {
             model: None,
             ctx_len: 4096,
             steps: 32,
+            long_ctx: false,
             triplets: MIN_TRIPLETS,
             seed: DEFAULT_BOOTSTRAP_SEED,
             profile: ServeProfile::Auto,
@@ -399,6 +389,7 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
             "--no-tune-profile" if inline.is_none() => cfg.no_tune_profile = true,
             "--exact" | "--t2" if inline.is_none() => cfg.exact = true,
             "--cpu" if inline.is_none() => { cfg.cpu = true; cfg.exact = true; }
+            "--long-ctx" if inline.is_none() => cfg.long_ctx = true,
             "--dry-run" if inline.is_none() => cfg.dry_run = true,
             "--json" if inline.is_none() => cfg.as_json = true,
             "-m" | "--model" => {
@@ -449,6 +440,9 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
         }
     }
     if cfg.exact || cfg.cpu { return Err(TUNE_EXACT_REFUSAL.into()); }
+    if cfg.steps.saturating_add(8) >= cfg.ctx_len {
+        return Err("tune: --ctx must leave room for --steps and 8 reserved tokens".into());
+    }
     Ok(cfg)
 }
 
@@ -498,13 +492,19 @@ pub fn run_cli(args: Vec<String>) {
     let mut init_serve = serve_knobs_from_roofline(seed.solved.as_ref(), seed.has_rmvf_table);
     init_serve.spec_k = seed.solved.as_ref().map_or(seed.inventory.arch_caps.default_mtp_k, |s| s.spec_k);
     init_serve.profile = cfg.profile.as_str().into();
-    let initial = TuneConfig { t1: T1Thresholds::DEFAULT, serve: init_serve };
+    let mut initial = TuneConfig { t1: T1Thresholds::DEFAULT, serve: init_serve };
     let mut bounds = ModelKnobBounds {
         has_mtp: seed.inventory.has_mtp,
         has_rmvf_table: seed.has_rmvf_table,
         tq4_supported: seed.inventory.arch_caps.kv_quant_cap.supports_tq4(),
-        mtp_eval_wired: false,
+        mtp_eval_wired: seed.inventory.has_mtp,
         is_gguf: seed.inventory.arch_caps.is_gguf,
+        is_moe: seed.inventory.arch_caps.is_moe,
+        supports_batched_decode: seed.inventory.arch_caps.supports_batched_decode,
+        supports_flash: seed.inventory.arch_caps.global_layer_count > 0 || seed.inventory.arch_caps.swa_layer_count > 0,
+        has_flash_splitk: matches!(seed.inventory.arch_caps.max_head_dim, 64 | 128 | 256 | 512)
+            && (seed.inventory.arch_caps.global_layer_count > 0 || seed.inventory.arch_caps.swa_layer_count > 0),
+        metric_profile: cfg.profile,
         max_slots: seed.solved.as_ref().map_or(2, |s| s.slots.clamp(1, 4)),
     };
     let out_path = cfg
@@ -546,16 +546,14 @@ pub fn run_cli(args: Vec<String>) {
         cfg.steps,
         cfg.profile,
         seed.watchdog_limits,
+        &mut initial,
+        cfg.long_ctx,
     )
     .unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    let mut initial = initial;
-    if evaluator.requires_single_slot() {
-        bounds.max_slots = 1;
-        initial.serve.slots = 1;
-    }
+    evaluator.refine_seed(&mut initial, &mut bounds);
     let boot_cfg = AbaBootstrapConfig {
         min_triplets: cfg.triplets,
         seed: cfg.seed,

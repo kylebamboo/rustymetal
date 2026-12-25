@@ -195,11 +195,20 @@ fn tune_profile_and_ledger_reject_dangling_links_and_preserve_valid_entries() {
 fn tune_live_admission_refuses_unwired_levers_and_search_respects_slot_cap() {
     let root = TmpPath::dir("rmx_cli_boundaries", "evaluator");
     write_tiny_model(&root);
-    let evaluator = LiveModelEvaluator::load(&root, 512, 8, ServeProfile::Auto, Default::default()).unwrap();
+    let evaluator = LiveModelEvaluator::load(
+        &root, 512, 8, ServeProfile::Auto, Default::default(), &mut TuneConfig::default(), false,
+    ).unwrap();
     assert!(
         !evaluator.requires_single_slot(),
         "the dense fixture is the multi-slot control"
     );
+
+    for lever in ["spec_k", "pruned_draft_head"] {
+        assert_eq!(
+            evaluator.check_lever_wired(lever).unwrap_err(),
+            "tune: speculative arms require an inline MTP head",
+        );
+    }
 
     let initial = TuneConfig {
         serve: ServeKnobs {
@@ -213,6 +222,7 @@ fn tune_live_admission_refuses_unwired_levers_and_search_respects_slot_cap() {
         let bounds = ModelKnobBounds {
             has_mtp: true,
             has_rmvf_table: true,
+            supports_batched_decode: true,
             max_slots: cap,
             ..Default::default()
         };
@@ -229,7 +239,7 @@ fn tune_live_admission_refuses_unwired_levers_and_search_respects_slot_cap() {
                 lever @ ("spec_k" | "pruned_draft_head") => {
                     assert_eq!(
                         evaluator.check_lever_wired(lever).unwrap_err(),
-                        format!("live tune evaluator does not execute speculative/MTP {lever} arms"),
+                        "tune: speculative arms require an inline MTP head",
                     );
                     unwired.push(lever);
                 }
@@ -503,9 +513,9 @@ fn explicit_serve_knobs_override_tune_cache_in_each_config_mode() {
     let inventory = ModelByteInventory::from_path(&model_path).unwrap();
     write_tune_profile_atomic(&root.join("cache/rustymetal/tune_profile.json"), &TuneProfileEntry {
         key: current_tune_profile_key(&inventory, ServeProfile::Auto),
-        t1_thresholds: T1Thresholds { t1_gemm_min_m: 12, ..T1Thresholds::DEFAULT },
+        t1_thresholds: T1Thresholds { t1_gemm_min_m: 12, t1_moe_mm_min_rows: 8, ..T1Thresholds::DEFAULT },
         serve_knobs: ServeKnobs {
-            slots: 4, prefill_chunk: 64, profile: "team".into(), ..Default::default()
+            slots: 4, prefill_chunk: 64, profile: "team".into(), attn: "flash".into(), ..Default::default()
         },
         updated_unix_secs: 1,
     }).unwrap();
@@ -513,7 +523,7 @@ fn explicit_serve_knobs_override_tune_cache_in_each_config_mode() {
     let models = root.join("models.json");
     let model_json = json::Json::String(model_path.display().to_string()).to_json();
     fs::write(&models, format!(r#"{{
-        "defaults":{{"ctx_size":256,"slots":2}},
+        "defaults":{{"ctx_size":256,"slots":2,"attn":"exact"}},
         "models":[{{"path":{model_json},"prefill_chunk":128,"kv_quant":"none"}}]
     }}"#)).unwrap();
     let model = model_path.to_str().unwrap();
@@ -531,15 +541,18 @@ fn explicit_serve_knobs_override_tune_cache_in_each_config_mode() {
     // Each mode protects explicit values while the cache still applies the unpinned profile.
     let pinned = "serve: applied tune_profile.json (arch=qwen3; t1=custom; serve_knobs: profile=team)";
     for (mode, args) in [
-        ("single", vec![model, "--ctx-size", "256", "--slots", "2", "--prefill-chunk", "128", "--kv-quant", "none"]),
-        ("alias", vec!["-m", &alias_model, "--ctx-size", "256", "--slots", "2", "--prefill-chunk", "128", "--kv-quant", "none"]),
+        ("single", vec![model, "--ctx-size", "256", "--slots", "2", "--prefill-chunk", "128", "--kv-quant", "none", "--attn", "exact"]),
+        ("alias", vec!["-m", &alias_model, "--ctx-size", "256", "--slots", "2", "--prefill-chunk", "128", "--kv-quant", "none", "--attn", "exact"]),
         ("models-config", vec!["--models-config", models]),
         ("unpinned", vec![model, "--ctx-size", "256", "--kv-quant", "none"]),
+        ("router-unpinned", vec!["-m", &alias_model, "--ctx-size", "256", "--kv-quant", "none"]),
+        ("low-mem", vec![model, "--ctx-size", "256", "--low-mem"]),
     ] {
-        let want = if mode == "unpinned" {
-            "serve: applied tune_profile.json (arch=qwen3; t1=custom; serve_knobs: slots=4, prefill_chunk=64, profile=team)"
-        } else {
-            pinned
+        let want = match mode {
+            "unpinned" | "router-unpinned" => {
+                "serve: applied tune_profile.json (arch=qwen3; t1=custom; serve_knobs: slots=4, prefill_chunk=64, profile=team, attn=flash)"
+            }
+            _ => pinned,
         };
         let log = root.join(format!("{mode}.log"));
         let mut child = isolated_cli(&root).args(["serve", "--host", "127.0.0.1", "--port", "0"])

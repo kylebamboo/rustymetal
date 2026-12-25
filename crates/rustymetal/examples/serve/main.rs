@@ -12,7 +12,7 @@ use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::parse_byte_size;
 use rustymetal::serve::config::ExplicitServeOverrides;
-use rustymetal::serve::profile::{ExplicitServeFlags, apply_serve_tune_profile_for_model};
+use rustymetal::serve::profile::{ExplicitServeFlags, apply_serve_tune_profile_with_attn};
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
     serve_router_blocking, serve_with_listener_spec,
@@ -301,7 +301,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                         std::process::exit(2)
                     }));
                 }
-                "--attn" => attn = Some(val.parse().unwrap_or_else(|_| bad("exact or flash"))),
+                "--attn" => {
+                    cfg.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
+                    attn = Some(val.parse().unwrap_or_else(|_| bad("exact or flash")));
+                }
                 "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 "--mtp" => { explicit.mtp = true; cfg.mtp_draft_k = Some(val.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))); }
                 "--slot-save-path" => cfg.persist.slot_save_path = Some(val.into()),
@@ -626,7 +629,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     model.matmul_impl = matmul;
     model.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     let prof_path = rustymetal::preflight::autotune::default_tune_profile_path();
-    if let Some(msg) = apply_serve_tune_profile_for_model(prof_path.as_deref(), path, &model, &mut cfg, explicit, model.exec_mode, cpu) {
+    if let Some(msg) = apply_serve_tune_profile_with_attn(prof_path.as_deref(), path, &mut model, &mut cfg, explicit) {
         eprintln!("{msg}");
     }
     let _thresholds = rustymetal::T1ThresholdsGuard::new(cfg.t1_thresholds)?;

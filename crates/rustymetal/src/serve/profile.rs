@@ -11,7 +11,7 @@ use crate::preflight::autotune::{
     AppliedServeTuneEntry, KvChoice, TunedServeKnobs, detect_model_arch, resolve_checkpoint_tune_profile,
 };
 pub use crate::preflight::autotune::ServeProfile;
-use crate::{Device, ExecMode, T1Thresholds};
+use crate::{AttnImpl, Device, ExecMode, T1Thresholds};
 use std::path::Path;
 
 /// Bounded `RadixPrefixCache` entry cap under `--profile code`.
@@ -192,21 +192,72 @@ pub fn apply_serve_tune_profile_for_model(
     cpu: bool,
 ) -> Option<String> {
     let res = resolve_checkpoint_tune_profile(profile_path, model_path, cfg.profile, exec_mode, cpu, cfg.no_tune_profile);
+    apply_resolved_knobs(res, model_path, model, cfg, explicit, None)
+}
+
+/// Apply a matching tune profile, including its attention implementation, to a serving model.
+pub fn apply_serve_tune_profile_with_attn(
+    profile_path: Option<&Path>,
+    model_path: &Path,
+    model: &mut LlamaModel,
+    cfg: &mut ServeConfig,
+    explicit: ExplicitServeFlags,
+) -> Option<String> {
+    let res = resolve_checkpoint_tune_profile(
+        profile_path, model_path, cfg.profile, model.exec_mode, model.device == Device::Cpu, cfg.no_tune_profile,
+    );
     apply_resolved_serve_tune_profile(res, model_path, model, cfg, explicit)
+}
+
+/// Whether the model and resolved KV configuration admit the Flash attention implementation.
+pub fn supports_flash_attention(model: &LlamaModel, kv: &KvCacheConfig) -> bool {
+    model.qwen4.is_none()
+        && !model.llama4.as_ref().is_some_and(|l4| l4.config.attn_chunk_size > 0)
+        && model.config.head_dim <= crate::flash::MAX_D
+        && !model.gemma4.as_ref().is_some_and(|g| {
+            g.config.head_dim_global.max(g.config.head_dim_swa) > crate::flash::MAX_D
+        })
+        && crate::kvcache::check_flash_kv(kv.window.is_some(), kv.quant).is_ok()
 }
 
 pub(super) fn apply_resolved_serve_tune_profile(
     res: AppliedServeTuneEntry,
     model_path: &Path,
+    model: &mut LlamaModel,
+    cfg: &mut ServeConfig,
+    explicit: ExplicitServeFlags,
+) -> Option<String> {
+    let mut attn = model.attn_impl;
+    let notice = apply_resolved_knobs(res, model_path, model, cfg, explicit, Some(&mut attn));
+    model.attn_impl = attn;
+    notice
+}
+
+fn apply_resolved_knobs(
+    res: AppliedServeTuneEntry,
+    model_path: &Path,
     model: &LlamaModel,
     cfg: &mut ServeConfig,
     explicit: ExplicitServeFlags,
+    attn: Option<&mut AttnImpl>,
 ) -> Option<String> {
     cfg.t1_thresholds = res.t1_thresholds;
     if !res.applied { return res.notice; }
     let applied_knobs = res.serve_knobs.as_ref().map_or_else(Vec::new, |knobs| {
         let caps = ServeModelCapabilities::for_model(model, model_path, cfg);
-        apply_tuned_serve_knobs(cfg, knobs, explicit, caps)
+        let mut applied = apply_tuned_serve_knobs(cfg, knobs, explicit, caps);
+        if let (Some(attn), Some(tuned)) = (attn, knobs.attn)
+            && !cfg.embeddings_only
+            && !explicit.low_mem
+            && !cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN)
+            && (tuned == AttnImpl::Exact
+                || supports_flash_attention(model, &crate::kvcache::resolve_kv_config(model, cfg.kv_config).0))
+        {
+            *attn = tuned;
+            let name = match tuned { AttnImpl::Exact => "exact", AttnImpl::Flash => "flash" };
+            applied.push(format!("attn={name}"));
+        }
+        applied
     });
     let arch = detect_model_arch(model_path).unwrap_or_else(|| "unknown".into());
     Some(format_applied_tune_profile_notice(&arch, res.t1_thresholds, &applied_knobs))

@@ -25,6 +25,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct ServeKnobs {
     pub spec_k: usize,
     pub kv_quant: String,
+    pub attn: String,
     pub slots: usize,
     pub prefill_chunk: usize,
     pub profile: String,
@@ -36,6 +37,7 @@ impl Default for ServeKnobs {
         Self {
             spec_k: 0,
             kv_quant: "none".into(),
+            attn: "exact".into(),
             slots: 2,
             prefill_chunk: 512,
             profile: "auto".into(),
@@ -49,6 +51,7 @@ impl ServeKnobs {
         Json::Object(vec![
             ("spec_k".into(), Json::from_u64(self.spec_k as u64)),
             ("kv_quant".into(), Json::String(self.kv_quant.clone())),
+            ("attn".into(), Json::String(self.attn.clone())),
             ("slots".into(), Json::from_u64(self.slots as u64)),
             ("prefill_chunk".into(), Json::from_u64(self.prefill_chunk as u64)),
             ("profile".into(), Json::String(self.profile.clone())),
@@ -73,6 +76,7 @@ impl TuneProfileEntry {
             (
                 "t1_thresholds".into(),
                 Json::Object(vec![
+                    ("t1_moe_mm_min_rows".into(), Json::from_u64(self.t1_thresholds.t1_moe_mm_min_rows as u64)),
                     ("t1_gemm_min_m".into(), Json::from_u64(u64::from(self.t1_thresholds.t1_gemm_min_m))),
                     (
                         "t1_gemm_mm64_min_m".into(),

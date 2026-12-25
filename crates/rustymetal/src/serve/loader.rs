@@ -405,7 +405,7 @@ pub(crate) fn load_model_bundle(
         ..Default::default()
     };
     if let Some(notice) = super::profile::apply_resolved_serve_tune_profile(
-        tune, path, &model, &mut resolved.serve, explicit,
+        tune, path, &mut model, &mut resolved.serve, explicit,
     ) {
         eprintln!("{notice}");
     }

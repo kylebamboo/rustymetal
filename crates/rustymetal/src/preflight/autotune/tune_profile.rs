@@ -9,7 +9,7 @@ use crate::eval::t1_thresholds::{
     T1Thresholds, reset_active_t1_thresholds, set_active_t1_thresholds,
 };
 use crate::json::Json;
-use crate::{Error, ExecMode, Result};
+use crate::{AttnImpl, Error, ExecMode, Result};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -89,6 +89,7 @@ impl ServeProfile {
 /// Validated `serve_knobs` persisted inside a `tune_profile.json` entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TunedServeKnobs {
+    pub attn: Option<AttnImpl>,
     pub spec_k: Option<usize>,
     pub kv_quant: Option<KvChoice>,
     pub slots: Option<usize>,
@@ -537,6 +538,9 @@ fn parse_thresholds(entry: &Json) -> std::result::Result<T1Thresholds, String> {
         let u = v.as_u64().and_then(|x| usize::try_from(x).ok()).ok_or("invalid t1_gguf_act_mm64_min_rows")?;
         t.t1_gguf_act_mm64_min_rows = u;
     }
+    if let Some(v) = obj.get("t1_moe_mm_min_rows") {
+        t.t1_moe_mm_min_rows = v.as_u64().and_then(|x| usize::try_from(x).ok()).ok_or("invalid t1_moe_mm_min_rows")?;
+    }
     if let Some(v) = obj.get("flash_decode_splitk_target_tgs") {
         let u = v.as_u64().and_then(|x| usize::try_from(x).ok()).ok_or("invalid flash_decode_splitk_target_tgs")?;
         t.flash_decode_splitk_target_tgs = u;
@@ -560,6 +564,9 @@ fn parse_serve_knobs(entry: &Json) -> std::result::Result<Option<TunedServeKnobs
         return Err("invalid serve_knobs object".into());
     }
     let mut out = TunedServeKnobs::default();
+    if let Some(v) = raw.get("attn").filter(|v| !v.is_null()) {
+        out.attn = Some(v.as_str().and_then(|v| v.parse().ok()).ok_or("invalid serve_knobs.attn")?);
+    }
     if let Some(v) = raw.get("spec_k").filter(|v| !v.is_null()) {
         let k = v
             .as_u64()

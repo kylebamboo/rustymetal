@@ -580,3 +580,42 @@ template [[host_name("probe_mxfp4_ex_bk32")]] [[kernel]] void probe_mxfp4_exhaus
     }
     Ok(())
 }
+
+#[test]
+fn tuned_moe_cutover_matches_bucket_scratch_and_preserves_exact_bits() -> Result<()> {
+    use super::fast_dispatch::{FastActSchedule, fast_act_schedule};
+    use crate::{T1Thresholds, T1ThresholdsGuard};
+
+    let fmt = GgufFormat::Q4_0;
+    let (e, n, k, rows) = (2, 32, 32, 8);
+    let x_data = vec![0.25; rows * k];
+    let indices = vec![0; rows];
+    let mut raw = Vec::new();
+    for _ in 0..e * n {
+        raw.extend_from_slice(&0x3800u16.to_le_bytes());
+        raw.extend_from_slice(&[0x99; 16]);
+    }
+    let arrays = |dev| -> Result<_> {
+        Ok((
+            Array::from_slice(&x_data, &[rows, 1, k], dev)?,
+            Array::from_indices(&indices, &[rows, 1], dev)?,
+            GgufWeight::from_blocks(&raw, fmt, &[e, n, k], dev)?,
+        ))
+    };
+    let (xc, ic, wc) = arrays(Device::Cpu)?;
+    let want = xc.try_gather_gguf_matmul(&ic, &wc)?.to_bits()?;
+    let (x, idx, w) = arrays(Device::Gpu)?;
+    for min_rows in [4, 8, 16, 32] {
+        let _guard = T1ThresholdsGuard::new(T1Thresholds { t1_moe_mm_min_rows: min_rows, ..T1Thresholds::DEFAULT })?;
+        let act = x.try_fast_gather_gguf_swiglu(&idx, &w, &w)?;
+        let (p, inputs) = act.pending().ok_or_else(|| Error::Internal("expected pending FastGatherGgufAct".into()))?;
+        let want_bucket = rows >= min_rows;
+        assert_eq!(bucket_spec(p, &act, &inputs, true)?.is_some(), want_bucket);
+        assert_eq!(fast_act_schedule(rows, e, true), if want_bucket { FastActSchedule::BucketQmv } else { FastActSchedule::DirectQmv });
+        assert_eq!(fast_act_schedule(rows, 256, true), FastActSchedule::DirectQmv);
+        assert_eq!(x.try_gather_gguf_matmul(&idx, &w)?.to_bits()?, want, "Exact, 0-ULP");
+        assert_eq!(x.try_fast_gather_gguf_matmul(&idx, &w)?.to_bits()?, want, "exactly representable T1 fixture");
+        assert!(act.to_vec()?.iter().all(|v| v.is_finite()));
+    }
+    Ok(())
+}

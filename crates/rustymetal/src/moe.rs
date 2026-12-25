@@ -30,6 +30,7 @@ mod vjp;
 pub(crate) use cpu::{par_map, run_cpu};
 pub(crate) use dispatch::{encode_gpu, try_fast_gather_gguf_clamped_relu2_op};
 pub(crate) use fast_dispatch::{is_moe_q40_decode, is_moe_q4k_decode};
+use fast_dispatch::use_fast_bucketed_moe;
 pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe, V3RoutingConfig};
 pub use route_v3::route_v3;
 pub(crate) use vjp::vjp;
@@ -43,20 +44,15 @@ pub const MAX_EXPERTS: usize = 4096;
 /// Rows (`T * slots`) up to which T2 gathered matmuls use the decode matrix-vector schedule.
 pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 
-/// Minimum rows (`T * slots`) at which T1 `ExecMode::Fast` gathered matmuls use indirect-dispatched
-/// Minimum `rows` (`T * top_k`) at which T1 fast MoE may switch to `moe_bucket` + indirect
-/// dispatch. Sparse MoE layers with `rows <= 48 && rows * 4 < E` (e.g. `M = 4, k = 8, E = 256`
-/// MTP verify: `rows = 32`, ~4.6% expert collision rate) stay on direct unbucketed
-/// `t1_moe_gguf_qmv{_act}` to skip the bucket sort, full-GPU barrier, and indirect dispatch.
-pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 32;
+fn is_fast_gather(prim: Prim) -> bool {
+    matches!(prim, Prim::FastGatherMatmul | Prim::FastGatherGgufMatmul(_)
+        | Prim::FastGatherGgufAct { .. } | Prim::FastGatherGgufSwiGluOai { .. }
+        | Prim::FastGatherGgufMatmulBias(_) | Prim::FastGatherGgufClampedRelu2 { .. })
+}
 
-/// Whether bucketed T1 MoE (`moe_bucket` + indirect dispatch) is worthwhile over direct
-/// per-row `(tok, topk_slot)` QMV dispatch. Approved decode carve-out (`docs/fp-contract/moe.md`):
-/// batches with `rows < 32` (including `E * 4 < rows < 32`, e.g. `E = 2, rows = 16`) or sparse
-/// MTP (`rows <= 48 && rows * 4 < E`) stay on direct unbucketed QMV (`bucket_spec == None`).
-#[inline]
-pub(crate) const fn use_fast_bucketed_moe(rows: usize, e: usize) -> bool {
-    rows >= FAST_GATHER_BUCKET_MIN_ROWS && (rows > 48 || rows.saturating_mul(4) >= e)
+// Sparse verification stays direct even above the crossover when few experts can share work.
+fn bucketed(rows: usize, e: usize, min_rows: usize) -> bool {
+    rows >= min_rows && (rows > 48 || rows.saturating_mul(4) >= e)
 }
 
 /// Maximum average rows per expert at which bucketed T1 GGUF MoE (`rows >= 32`) uses the coalesced
@@ -68,7 +64,7 @@ pub(crate) const FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT: usize = 4;
 /// without `simdgroup_f16_f32` when `rows <= e * 4 && k % 32 == 0`, or `t1_moe_gguf_mm{32,64}_*`
 /// with `simdgroup_f16_f32`).
 #[inline]
-pub(crate) const fn use_fast_gguf_bucketed(
+pub(crate) fn use_fast_gguf_bucketed(
     fmt: reference::gguf::GgufFormat,
     rows: usize,
     e: usize,
@@ -96,7 +92,7 @@ pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 256;
 
 /// Bucket tile height `BM` (`16`, `32`, or `64`) shared by [`bucket_spec`], `dispatch`, and `fast_dispatch`.
 #[inline]
-pub(crate) const fn moe_bucket_tile_m(prim: Prim, rows: usize, e: usize, k: usize, has_simdgroup_f16: bool) -> usize {
+pub(crate) fn moe_bucket_tile_m(prim: Prim, rows: usize, e: usize, k: usize, has_simdgroup_f16: bool) -> usize {
     match prim {
         Prim::FastGatherGgufAct { .. } => MatmulParams::T1_MOE_MM16_BM,
         Prim::FastGatherGgufSwiGluOai { .. } | Prim::FastGatherGgufMatmulBias(_) => MatmulParams::SMALL_TILE_M,
@@ -195,7 +191,7 @@ pub(crate) fn bucket_spec(
         Prim::GatherMatmulDw { e } => e as usize,
         _ => inputs[2].shape()[0],
     };
-    let fast_bucket = use_fast_bucketed_moe(rows, e);
+    let fast_bucket = is_fast_gather(prim) && use_fast_bucketed_moe(rows, e);
     let is_fast_bucketed = match prim {
         Prim::FastGatherMatmul => has_simdgroup_f16 && fast_bucket,
         Prim::FastGatherGgufMatmul(fmt) => {
@@ -615,15 +611,19 @@ pub(super) fn fusable_experts(gate: &GgufWeight, up: &GgufWeight) -> bool {
 }
 
 fn can_fuse_gguf_act(fast: bool, rows: usize, e: usize, k: usize, gate: &GgufWeight, up: &GgufWeight) -> bool {
-    fusable_experts(gate, up)
-        && if fast {
-            k > 0
-                && k.is_multiple_of(32)
-                && (!use_fast_bucketed_moe(rows, e)
-                    || rows.div_ceil(MatmulParams::T1_MOE_MM16_BM).saturating_add(e) < 65535)
-        } else {
-            rows <= GATHER_QMV_MAX_ROWS
-        }
+    if !fusable_experts(gate, up) {
+        return false;
+    }
+    if !fast {
+        return rows <= GATHER_QMV_MAX_ROWS;
+    }
+    let bucketed = if gate.device() == crate::Device::Gpu {
+        use_fast_bucketed_moe(rows, e)
+    } else {
+        bucketed(rows, e, crate::T1Thresholds::DEFAULT.t1_moe_mm_min_rows)
+    };
+    k > 0 && k.is_multiple_of(32)
+        && (!bucketed || rows.div_ceil(MatmulParams::T1_MOE_MM16_BM).saturating_add(e) < 65535)
 }
 
 /// (E, N, K) of MLX-format packed experts, validated.

@@ -170,6 +170,7 @@ fn tuned_serve_knobs_precedence_caps_and_provenance() {
     use crate::T1Thresholds;
 
     let knobs = TunedServeKnobs {
+        attn: None,
         spec_k: Some(2), kv_quant: Some(KvChoice::Tq4), slots: Some(4),
         prefill_chunk: Some(512), profile: Some(ServeProfile::Code), pruned_draft_head: Some("auto"),
     };

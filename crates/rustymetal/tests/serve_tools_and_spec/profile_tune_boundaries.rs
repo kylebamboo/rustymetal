@@ -390,6 +390,7 @@ fn models_config_default_valued_fields_override_tuned_knobs() {
                   {"alias":"b","path":"b.gguf","prefill_chunk":128}]
     }"#).unwrap();
     let knobs = TunedServeKnobs {
+        attn: None,
         slots: Some(4), prefill_chunk: Some(512), kv_quant: Some(KvChoice::Tq4),
         profile: Some(ServeProfile::Code), spec_k: Some(3), pruned_draft_head: Some("256"),
     };

@@ -740,6 +740,7 @@ fn tune_profile_serve_knobs_parse_legacy_and_fail_closed() {
     let res = apply_serve_tune_profile_entry(Some(&p_full), &key, ExecMode::Fast, false, false);
     assert!(res.applied && res.notice.is_none() && res.t1_thresholds.t1_gemm_min_m == 12 && active_t1_thresholds().t1_gemm_min_m == 12);
     assert_eq!(res.serve_knobs, Some(TunedServeKnobs {
+        attn: None,
         spec_k: Some(2), kv_quant: Some(KvChoice::Tq4), slots: Some(4),
         prefill_chunk: Some(512), profile: Some(ServeProfile::Interactive), pruned_draft_head: Some("auto"),
     }));

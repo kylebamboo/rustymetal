@@ -5,6 +5,10 @@
 
 mod cli;
 
+#[cfg(test)]
+#[path = "../../tests/support/tmp_path.rs"]
+mod tmp_path;
+
 #[path = "../../examples/abliterate/main.rs"]
 mod abliterate;
 #[path = "../../examples/bench_decode.rs"]

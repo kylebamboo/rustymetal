@@ -1,6 +1,6 @@
 //! Unit tests for `cli-tune-panel-gguf-m5-7`:
 //! 1. `MultiLengthPanel` 4-regime lengths (`micro = 6` in `5..=7`, `short = 12`, `medium = 40`,
-//!    `long <= 1280`) with cold per-triplet nonces.
+//!    `long = 2560`) with cold per-triplet nonces.
 //! 2. GGUF `t1_gemm_min_m` candidate deduplication (`{5, 8}` only on GGUF vs `{5, 8, 12, 16}` on
 //!    dense float safetensors).
 //! 3. Upfront read-only `validate_output_paths` fail-fast on symlink parents, nested nonexistent
@@ -21,11 +21,11 @@ use std::path::Path;
 #[test]
 fn multi_length_panel_includes_gguf_micro_m5_7_and_dedupes_gguf_gemm_min_m() {
     // 1. `MultiLengthPanel` covers `micro = 6` (inside GGUF QMV/GEMM crossover 5..=7),
-    //    `short = 12`, `medium = 40`, and `long <= 1280`.
+    //    `short = 12`, `medium = 40`, and `long = 2560`.
     assert!((5..=7).contains(&PANEL_MICRO_TOKS));
     let base: Vec<u32> = (10..110).collect();
-    let p1 = build_multi_length_panel(&base, &[101, 102, 103], 4096, 32, 256);
-    let p2 = build_multi_length_panel(&base, &[201, 202, 203], 4096, 32, 256);
+    let p1 = build_multi_length_panel(&base, &[101, 102, 103], 4096, 32, 256, false);
+    let p2 = build_multi_length_panel(&base, &[201, 202, 203], 4096, 32, 256, false);
     assert_eq!(p1.micro.len(), 6);
     assert_eq!(p1.short.len(), PANEL_SHORT_TOKS);
     assert_eq!(p1.medium.len(), PANEL_MEDIUM_TOKS);
@@ -35,7 +35,7 @@ fn multi_length_panel_includes_gguf_micro_m5_7_and_dedupes_gguf_gemm_min_m() {
         (p2.micro.len(), p2.short.len(), p2.medium.len(), p2.long.len())
     );
     assert_ne!(p1.micro, p2.micro);
-    let clamped = build_multi_length_panel(&base, &[101], 512, 32, 256);
+    let clamped = build_multi_length_panel(&base, &[101], 512, 32, 256, false);
     assert_eq!(clamped.micro.len(), 6);
     assert_eq!(clamped.short.len(), 12);
     assert_eq!(clamped.medium.len(), 40);
@@ -49,7 +49,7 @@ fn multi_length_panel_includes_gguf_micro_m5_7_and_dedupes_gguf_gemm_min_m() {
     let default_cfg = TuneConfig::default();
     assert_eq!(default_cfg.t1.t1_gemm_min_m, 8);
 
-    let gguf_bounds = ModelKnobBounds { is_gguf: true, ..ModelKnobBounds::default() };
+    let gguf_bounds = ModelKnobBounds { is_gguf: true, metric_profile: rustymetal::preflight::autotune::ServeProfile::Interactive, ..ModelKnobBounds::default() };
     let gguf_gemm: Vec<u32> = closed_lever_candidates(&default_cfg, gguf_bounds)
         .into_iter()
         .filter(|c| c.lever == "t1_gemm_min_m")
@@ -66,7 +66,7 @@ fn multi_length_panel_includes_gguf_micro_m5_7_and_dedupes_gguf_gemm_min_m() {
         .collect();
     assert_eq!(gguf_from_5, vec![8], "GGUF from 5 must emit only 8 (omitting 12, 16)");
 
-    let dense_bounds = ModelKnobBounds { is_gguf: false, ..ModelKnobBounds::default() };
+    let dense_bounds = ModelKnobBounds { metric_profile: rustymetal::preflight::autotune::ServeProfile::Interactive, ..ModelKnobBounds::default() };
     let dense_gemm: Vec<u32> = closed_lever_candidates(&default_cfg, dense_bounds)
         .into_iter()
         .filter(|c| c.lever == "t1_gemm_min_m")
@@ -186,4 +186,106 @@ fn tune_profile_aliases_and_duplicate_model_refusal() {
         let argv: Vec<String> = dup.iter().map(|s| (*s).to_string()).collect();
         assert_eq!(parse_args(&argv).err().as_deref(), Some(TUNE_DUP_MODEL_REFUSAL), "{dup:?}");
     }
+}
+
+#[test]
+fn shape_first_candidates_prune_unreachable_dispatch_paths() {
+    use rustymetal::preflight::autotune::ServeProfile;
+    let mut cfg = TuneConfig::default();
+    cfg.serve.spec_k = 2;
+    let mut bounds = ModelKnobBounds {
+        has_mtp: true,
+        has_rmvf_table: true,
+        tq4_supported: true,
+        mtp_eval_wired: true,
+        supports_batched_decode: true,
+        supports_flash: true,
+        has_flash_splitk: true,
+        is_gguf: true,
+        is_moe: true,
+        ..ModelKnobBounds::default()
+    };
+    let levers = |cfg: &TuneConfig, bounds| {
+        let mut names: Vec<_> = closed_lever_candidates(cfg, bounds).iter().map(|c| c.lever).collect();
+        names.dedup();
+        names
+    };
+    assert_eq!(levers(&cfg, bounds), [
+        "slots", "spec_k", "pruned_draft_head", "attn", "prefill_chunk",
+        "flash_decode_splitk_target_tgs", "t1_gemm_min_m", "t1_gemm_mm64_min_m",
+        "t1_gguf_act_mm64_min_rows", "t1_moe_mm_min_rows",
+    ]);
+    cfg.serve.spec_k = 0;
+    let names = levers(&cfg, bounds);
+    assert!(names.contains(&"kv_quant"));
+    assert!(!names.contains(&"pruned_draft_head"));
+    assert!(!names.contains(&"t1_gemm_min_m"));
+    cfg.serve.kv_quant = "tq4".into();
+    assert!(!levers(&cfg, bounds).contains(&"spec_k"));
+    bounds.is_moe = false;
+    bounds.has_flash_splitk = false;
+    bounds.supports_batched_decode = false;
+    cfg.serve.spec_k = 2;
+    cfg.serve.slots = 4;
+    let names = levers(&cfg, bounds);
+    for dead in ["slots", "t1_gemm_min_m", "t1_moe_mm_min_rows", "flash_decode_splitk_target_tgs"] {
+        assert!(!names.contains(&dead));
+    }
+    bounds.metric_profile = ServeProfile::Interactive;
+    assert!(levers(&cfg, bounds).contains(&"t1_gemm_min_m"));
+}
+
+#[test]
+fn long_ctx_switch_and_automatic_probe_respect_context_budget() {
+    use super::super::parse_args;
+    assert!(parse_args(&["--long-ctx".into()]).is_ok_and(|args| args.long_ctx));
+    assert_eq!(
+        parse_args(&["--long-ctx=true".into()]).unwrap_err(),
+        "usage: tune --model <PATH|NAME> [OPTIONS]"
+    );
+    assert_eq!(
+        parse_args(&["--ctx=512".into(), "--steps=504".into()]).unwrap_err(),
+        "tune: --ctx must leave room for --steps and 8 reserved tokens"
+    );
+    let panel = |ctx, steps, deep| build_multi_length_panel(&[3; 4], &[7], ctx, steps, 8, deep);
+    assert_eq!(panel(4096, 32, false).long.len(), 2560);
+    assert_eq!(panel(512, 32, false).long.len(), 472);
+    assert_eq!(panel(16383, 32, false).deep, None);
+    assert_eq!(panel(16384, 32, false).deep.map(|p| p.len()), Some(8192));
+    assert_eq!(panel(4096, 32, true).deep.map(|p| p.len()), Some(4056));
+    assert_eq!(panel(512, 32, true).deep, None);
+}
+
+#[test]
+fn tune_profile_round_trips_attention_and_moe_threshold() {
+    use super::super::profile_io::{ServeKnobs, TuneProfileEntry, write_tune_profile_atomic};
+    use rustymetal::preflight::autotune::{TuneProfileEntryOutcome, TuneProfileKey, resolve_tune_profile_entry};
+    use rustymetal::{AttnImpl, ExecMode};
+
+    let dir = TempDir::new("attn-moe-profile");
+    let path = dir.0.join("tune_profile.json");
+    let key = TuneProfileKey::default();
+    let mut entry = TuneProfileEntry {
+        key: key.clone(),
+        t1_thresholds: T1Thresholds { t1_moe_mm_min_rows: 8, ..T1Thresholds::DEFAULT },
+        serve_knobs: ServeKnobs::default(),
+        updated_unix_secs: 1,
+    };
+    for (name, expected) in [("exact", AttnImpl::Exact), ("flash", AttnImpl::Flash)] {
+        entry.serve_knobs.attn = name.into();
+        assert!(write_tune_profile_atomic(&path, &entry).is_ok());
+        let TuneProfileEntryOutcome::Applied(loaded) =
+            resolve_tune_profile_entry(Some(&path), &key, ExecMode::Fast, false, false)
+        else { panic!("valid profile failed to load"); };
+        assert_eq!(loaded.t1_thresholds, entry.t1_thresholds);
+        assert_eq!(loaded.serve_knobs.and_then(|k| k.attn), Some(expected));
+    }
+    entry.serve_knobs.attn = "invalid".into();
+    assert!(write_tune_profile_atomic(&path, &entry).is_ok());
+    assert_eq!(
+        resolve_tune_profile_entry(Some(&path), &key, ExecMode::Fast, false, false),
+        TuneProfileEntryOutcome::Ignored {
+            warning: "serve: ignoring tune_profile.json entry (invalid serve_knobs.attn); using default static T1".into(),
+        },
+    );
 }
