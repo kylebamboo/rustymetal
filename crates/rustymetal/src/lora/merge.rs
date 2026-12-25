@@ -90,6 +90,12 @@ impl LoraAdapter {
             ));
         }
         model.check_adapters_supported()?;
+        if model.glm5.is_some() {
+            return Err(Error::Unsupported(format!(
+                "LoRA merge_into does not support {} models",
+                model.hybrid_arch_label()
+            )));
+        }
         if model.is_f32_residual() {
             return Err(Error::Unsupported(
                 "LoRA merge is not supported on --f32-residual models (inference-only)".into(),

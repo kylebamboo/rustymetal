@@ -60,6 +60,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut only_pos = false;
     let mut draft_path: Option<String> = None;
     let mut wsp_patch: Option<String> = None;
+    let mut wsp_scales = rustymetal::wsp::WspScaleArgs::default();
     let mut allow_routed_experts = false;
     let mut mmproj: Vec<std::path::PathBuf> = Vec::new();
     let mut allow_mmproj_mismatch = false;
@@ -276,6 +277,30 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     cvecs.push((p.into(), sc.parse().unwrap_or_else(|_| bad("FILE:SCALE with a numeric scale"))));
                 }
                 "--wsp-patch" => wsp_patch = Some(val),
+                "--wsp-scale" => {
+                    wsp_scales.scale = Some(rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(2)
+                    }));
+                }
+                "--wsp-loop-scale" => {
+                    wsp_scales.loop_scale = Some(rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(2)
+                    }));
+                }
+                "--wsp-coda-scale" => {
+                    wsp_scales.coda_scale = Some(rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(2)
+                    }));
+                }
+                "--wsp-mtp-scale" => {
+                    wsp_scales.mtp_scale = Some(rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(2)
+                    }));
+                }
                 "--attn" => attn = Some(val.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 "--mtp" => { explicit.mtp = true; cfg.mtp_draft_k = Some(val.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))); }
@@ -402,6 +427,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             (alias_opt.is_some(), "--alias", "name each model with -m ALIAS=PATH"),
             (!cvecs.is_empty() || cvec_range.is_some(), "--control-vector*", "control vectors need a single model"),
             (wsp_patch.is_some(), "--wsp-patch", "set \"wsp_patch\" per model in a --models-config file"),
+            (wsp_scales.is_any_set(), "--wsp-scale / --wsp-loop-scale / --wsp-coda-scale / --wsp-mtp-scale", "set \"wsp_scale\" / \"wsp_loop_scale\" / \"wsp_coda_scale\" / \"wsp_mtp_scale\" per model in a --models-config file"),
             (allow_routed_experts, "--allow-routed-experts", "set \"wsp_allow_routed_experts\" per model in a --models-config file"),
             (explicit.low_mem, "--low-mem", "set prefill_chunk / attn / kv_quant per model in a --models-config file"),
             (explicit.slots_auto, "--slots auto", "give --slots N, or per-model \"slots\" in a --models-config file"),
@@ -456,12 +482,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     let Some(model_str) = model_opt else { usage() };
     let path = Path::new(&model_str);
-    if wsp_patch.is_some()
-        && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(path)
-    {
-        eprintln!("error: {msg}");
-        std::process::exit(2);
-    }
+    let wsp_patch_kind = cli::precheck_wsp_patch_cli(
+        path,
+        wsp_patch.as_deref(),
+        &wsp_scales,
+        allow_routed_experts,
+        !cfg.lora.is_empty() || cfg.lora_init_without_apply,
+    )?;
     if prefill_time_budget_ms.is_some() {
         return Err(Error::InvalidArgument(
             "--prefill-time-budget-ms requires multi-model router mode (-m ALIAS=PATH, multiple -m, or --models-config)".into(),
@@ -539,7 +566,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
     if let Some(ref wp) = wsp_patch {
-        rustymetal::wsp::apply_wsp_patch_file_with_routed_experts(&mut model, path, Path::new(wp), allow_routed_experts)?;
+        cli::apply_or_queue_wsp_patch_cli(
+            &mut model,
+            path,
+            wp,
+            wsp_patch_kind,
+            wsp_scales,
+            allow_routed_experts,
+            &mut cfg,
+        )?;
     }
     // Persisted KV (slot files, disk prompt cache) is only valid for the same weights: fold every
     // loaded adapter (and its startup scale) into the model identity. The per-request adapter set
@@ -614,7 +649,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     } else {
         let _ = model.new_cache_with(cfg.kv_config)?;
         match &draft_path {
-            Some(dp) => Some(load_draft(Path::new(dp), &model, &tok, device, f32_residual, &cfg)?),
+            Some(dp) => Some(cli::load_draft(Path::new(dp), &model, &tok, device, f32_residual, &cfg)?),
             None => None,
         }
     };
@@ -693,37 +728,4 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let (_handle, res) = serve_with_listener_spec(listener, &model, draft.as_ref(), &tok, cfg, None)?;
     res
-}
-
-/// Load `--draft-model`, check it against the target (vocab, tokenizer, architecture) and warm it up.
-fn load_draft(
-    path: &Path, target: &LlamaModel, tok: &Tokenizer, device: Device, f32_residual: bool, cfg: &ServeConfig,
-) -> Result<LlamaModel> {
-    let t0 = Instant::now();
-    let (dtok, mut dm) = if path.extension().is_some_and(|e| e == "gguf") {
-        let g = rustymetal::gguf::Gguf::open(path, device)?;
-        g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: true })?)
-    } else {
-        (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
-    };
-    dm.attn_impl = target.attn_impl;
-    dm.matmul_impl = target.matmul_impl;
-    dm.exec_mode = target.exec_mode;
-    let draft_kv = cfg.kv_config.for_draft();
-    rustymetal::serve::check_draft_model(target, tok, &dm, Some(&dtok), draft_kv)?;
-    if device == Device::Gpu
-        && let Ok(mut c) = dm.new_cache_with(draft_kv)
-        && let Ok(l) = dm.forward(&[0u32; 8], &mut c, true)
-    {
-        let _ = l.eval();
-    }
-    eprintln!(
-        "loaded draft model {} in {:.2?} ({} layers, weights {:.2} GiB)",
-        path.display(),
-        t0.elapsed(),
-        dm.config.num_layers,
-        dm.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
-    );
-    Ok(dm)
 }

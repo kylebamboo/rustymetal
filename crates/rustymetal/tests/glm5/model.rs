@@ -296,8 +296,8 @@ fn glm5_control_vectors_are_refused_at_load() -> Result<()> {
     Ok(())
 }
 
-/// GLM-5's forward does not apply adapters: LoRA and DPO trainers are refused when they are
-/// built, naming GLM-5.
+/// GLM-5 forward supports inference overlays, while LoRA/DPO training, DoRA, and `merge_into`
+/// are refused naming GLM-5.
 #[test]
 fn glm5_training_is_refused_at_construction() -> Result<()> {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -306,12 +306,22 @@ fn glm5_training_is_refused_at_construction() -> Result<()> {
     let path = write_temp_gguf("glm5next_train", &bytes)?;
     let mut m = Gguf::open(&path, Device::Cpu)?.load_model()?;
     let _ = std::fs::remove_file(&path);
-    assert_eq!(m.adapter_unsupported_arch(), Some("GLM-5"));
-    m.adapter = Some(rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default())?);
+    assert_eq!(m.adapter_unsupported_arch(), None);
+    let cfg = rustymetal::lora::LoraConfig {
+        target_modules: rustymetal::lora::Targets::Modules(vec!["down_proj".into()]),
+        ..rustymetal::lora::LoraConfig::default()
+    };
+    let ad = rustymetal::lora::LoraAdapter::new(&m, cfg)?;
+    let merge_err = ad.merge_into(&mut m, None).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(merge_err.contains("LoRA merge_into does not support GLM-5 models"), "{merge_err:?}");
+    m.adapter = Some(ad);
     let lora = rustymetal::lora::LoraTrainer::new(&m, 1e-3, 0.0).err().map(|e| e.to_string()).unwrap_or_default();
     let dpo = rustymetal::dpo::DpoTrainer::new(&m, rustymetal::dpo::DpoConfig::orpo(0.1), 1e-3, 0.0).err().map(|e| e.to_string()).unwrap_or_default();
     for e in [lora, dpo] {
-        assert!(e.contains("training is not supported on GLM-5"), "{e:?}");
+        assert!(
+            e.contains("LoRA / IA3 / DPO training is not yet supported on GLM-5 models (inference overlays only)"),
+            "{e:?}"
+        );
     }
     Ok(())
 }

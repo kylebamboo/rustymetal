@@ -44,8 +44,8 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
     let ms = || t0.elapsed().as_secs_f64() * 1e3;
     let body = match &op.kind {
         SlotOpKind::Save { path, filename } => {
-            // Saved KV must be base-model KV: slot files carry no adapter-set key.
-            if !slot.lora.key.is_empty() {
+            // Saved KV must match the server's static model fingerprint (base or server-wide lowrank overlay).
+            if !slot.lora.key.is_static_model_key() {
                 return Err((400, format!("slot {} holds KV computed with LoRA adapters; only base-model slots can be saved", op.id)));
             }
             flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref()).map_err(|e| internal(&e))?;
@@ -97,8 +97,8 @@ fn reset_slot(
     slot.body_anchor = None;
     slot.prompt_anchor = None;
     slot.shifted_keep = None;
-    // Restored / erased KV is base-model KV.
-    slot.lora = Default::default();
+    // Restored / erased KV matches the server's static model fingerprint.
+    slot.lora = sched.map_or_else(Default::default, |s| s.lora.static_slot_lora());
     slot.invalidate_rewind_ring(sched);
 }
 

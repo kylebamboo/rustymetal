@@ -123,7 +123,10 @@ struct KdaBatch {
     steps: Vec<Option<Vec<LinearState>>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kda_out(
+    model: &LlamaModel,
+    phys_layer: usize,
     kda: &Glm5KdaBlock,
     h_in: &Array,
     spans: &[Span],
@@ -143,7 +146,7 @@ fn kda_out(
         states.push(st);
         steps.push(spec);
     }
-    let out = kda.o_proj.forward_with(&concat(&gated, 1)?, mm)?;
+    let out = crate::nn::adapt::adapt_kda_o_proj(model, phys_layer, &kda.o_proj, &concat(&gated, 1)?, mm)?;
     Ok(KdaBatch { out, states, steps })
 }
 
@@ -152,6 +155,7 @@ struct DsaPass<'a> {
     model: &'a LlamaModel,
     cfg: &'a Glm5Config,
     dsa: &'a Glm5DsaBlock,
+    phys_layer: usize,
     h_in: &'a Array,
     spans: &'a [Span],
     slot: usize,
@@ -184,6 +188,7 @@ fn dsa_out(
         model,
         cfg,
         dsa,
+        phys_layer,
         h_in,
         spans,
         slot,
@@ -330,7 +335,7 @@ fn dsa_out(
         mm.matmul(&o_lat, &dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?
     };
     let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, m_tot, h * d_v])?;
-    let out = dsa.o_proj.forward_with(&o_flat, mm)?;
+    let out = crate::nn::adapt::adapt_o_proj(model, phys_layer, &dsa.o_proj, &o_flat, mm)?;
     Ok(DsaBatch { out, mla, idx_k, idx_pool, pass1_kv, pass1_topk })
 }
 
@@ -406,7 +411,7 @@ pub(crate) fn forward_batch_tokens_selected(
         let attn_out = match &layer.mixer {
             Glm5Mixer::Kda(kda) => {
                 let prev: Vec<Option<LinearState>> = caches.iter().map(|ca| ca.linear_state(slot).cloned()).collect();
-                let kda_b = kda_out(kda, &h_in, &spans, &prev, mm, fast, capture_spec_steps)?;
+                let kda_b = kda_out(model, step.phys_layer, kda, &h_in, &spans, &prev, mm, fast, capture_spec_steps)?;
                 let out = kda_b.out;
                 for (s, (st, spec)) in kda_b.states.into_iter().zip(kda_b.steps).enumerate() {
                     new_lin[s][slot] = Some(st);
@@ -423,6 +428,7 @@ pub(crate) fn forward_batch_tokens_selected(
                     model,
                     cfg,
                     dsa,
+                    phys_layer: step.phys_layer,
                     h_in: &h_in,
                     spans: &spans,
                     slot,
@@ -468,7 +474,13 @@ pub(crate) fn forward_batch_tokens_selected(
             }
             None => (x_streams.try_slice(2, 0, 1)?.try_reshape(&[1, m_tot, c.hidden_size])?, None),
         };
-        let ffn_out = layer.mlp.forward_with(&layer.post_attn_norm.forward(&ffn_in)?, mm)?;
+        let ffn_out = crate::nn::adapt::adapt_ffn_direct(
+            model,
+            step.phys_layer,
+            &layer.mlp,
+            &layer.post_attn_norm.forward(&ffn_in)?,
+            mm,
+        )?;
         x_streams = match ffn_post {
             Some((h_post, h_res)) => {
                 mhc_sinkhorn_post_mix_mode(&x_streams, &ffn_out, &h_res, &h_post, cfg.mhc_sinkhorn_iters, fast)?

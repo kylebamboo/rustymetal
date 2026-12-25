@@ -212,7 +212,32 @@ impl LoraAdapter {
         for (i, l) in self.layers.iter().enumerate() {
             for m in Module::ALL {
                 if let Some(x) = &l[m.index()] {
-                    if !m.exists(c, i) {
+                    if model.glm5.is_some() {
+                        if x.dora.is_some() {
+                            return Err(Error::Unsupported(format!(
+                                "DoRA is not yet supported on {} models",
+                                model.hybrid_arch_label()
+                            )));
+                        }
+                        if matches!(
+                            m,
+                            Module::Q
+                                | Module::K
+                                | Module::V
+                                | Module::AttnGate
+                                | Module::InProjQkv
+                                | Module::InProjZ
+                                | Module::InProjB
+                                | Module::InProjA
+                        ) {
+                            return Err(Error::Unsupported(format!(
+                                "LoRA module {} is not yet supported on {} models",
+                                m.path_at(c, i),
+                                model.hybrid_arch_label()
+                            )));
+                        }
+                    }
+                    if !m.exists_for_model(model, i) {
                         return Err(Error::InvalidArgument(format!("{}: the adapter has this module, but layer {i} of the model does not (another layer layout)", m.path(i))));
                     }
                     if let Some(ia3_st) = &x.ia3 {

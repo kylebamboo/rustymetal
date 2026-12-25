@@ -109,7 +109,9 @@ pub(super) fn propose_drafts(
             ks.len()
         )));
     }
-    if let MtpHeadRef::Qwen4(mtp) = head {
+    if let MtpHeadRef::Qwen4(mtp) = head
+        && indices.iter().all(|&idx| slots[idx].lora.adapter.is_none())
+    {
         return qwen4_propose(
             mtp,
             model,
@@ -126,6 +128,7 @@ pub(super) fn propose_drafts(
     let mut drafts = Vec::with_capacity(n);
     for (i, &idx) in indices.iter().enumerate() {
         let slot = &mut slots[idx];
+        let _lora = slot.lora.override_guard();
         let ms = slot
             .mtp_state
             .as_mut()
@@ -161,13 +164,16 @@ pub(super) fn populate_states(
             tokens.len()
         )));
     }
-    if let MtpHeadRef::Qwen4(mtp) = head {
+    if let MtpHeadRef::Qwen4(mtp) = head
+        && indices.iter().all(|&idx| slots[idx].lora.adapter.is_none())
+    {
         let hc_refs: Vec<&Array> = hcs.iter().collect();
         let tok_refs: Vec<&[u32]> = tokens.iter().map(Vec::as_slice).collect();
         let (mut mtp_states, _) = collect_mut_qwen4(slots, indices)?;
         return mtp.populate_state_only_batch(model, &hc_refs, &tok_refs, &mut mtp_states);
     }
     for (i, &idx) in indices.iter().enumerate() {
+        let _lora = slots[idx].lora.override_guard();
         let ms = slots[idx]
             .mtp_state
             .as_mut()

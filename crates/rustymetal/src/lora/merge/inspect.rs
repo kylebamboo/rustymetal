@@ -389,6 +389,12 @@ impl LlamaModel {
 }
 
 pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
+    if model.glm5.is_some() {
+        return Err(Error::Unsupported(format!(
+            "LoRA merge_into does not support {} models",
+            model.hybrid_arch_label()
+        )));
+    }
     if model.qwen4.is_some() {
         return Err(Error::Unsupported("LoRA merge_into does not support Qwen4 GGUF models".into()));
     }

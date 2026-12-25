@@ -17,7 +17,7 @@ pub(crate) fn enabled(model: &LlamaModel) -> bool {
     model.checkpoint_every > 0
         && model.adapter.is_some()
         && crate::grad::is_tracing()
-        && !matches!(model.active_adapter(), crate::lora::ActiveAdapter::Shared(_))
+        && !matches!(model.active_adapter(), crate::lora::ActiveAdapter::Shared(..))
 }
 
 /// Register the custom VJP of one checkpointed chunk: `x_out` (the chunk's output residual) is

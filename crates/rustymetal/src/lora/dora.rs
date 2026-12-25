@@ -207,6 +207,12 @@ fn from_experts_slice(ex: &Experts, row_offset: usize, row_len: Option<usize>) -
 impl DoraBase {
     /// Extract a zero-copy frozen weight handle and optional bias slice for `(layer_idx, module)`.
     pub(crate) fn extract(model: &LlamaModel, layer_idx: usize, module: Module) -> Result<(DoraBase, Option<Array>)> {
+        if model.glm5.is_some() {
+            return Err(Error::Unsupported(format!(
+                "DoRA is not yet supported on {} models",
+                model.hybrid_arch_label()
+            )));
+        }
         if let Some(ink) = &model.inkling2 {
             let il = ink
                 .layers

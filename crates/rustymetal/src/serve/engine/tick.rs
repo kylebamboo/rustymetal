@@ -413,7 +413,7 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
     }
     st.clock += 1;
     ctx.sched.metrics.inc_decode();
-    let _lora = crate::lora::override_adapter(st.slots[slot_idx].lora.adapter.clone());
+    let _lora = st.slots[slot_idx].lora.override_guard();
     let (prev_pos, prev_reused) = (act.prefill_pos, act.reused_tokens);
     let step_res = step_slot(
         ctx.model,

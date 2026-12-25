@@ -210,8 +210,9 @@ impl ArchId {
         let surgery = SurgeryAxis {
             lora_support: match self {
                 Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Qwen4 | Self::Llama4
-                | Self::Inkling2 | Self::MuseGlimmer | Self::Gemma4 | Self::GptOss | Self::Nanbeige => Ls::Full,
-                Self::DeepSeek2 | Self::Glm5 => Ls::RefusedAtForward,
+                | Self::Inkling2 | Self::MuseGlimmer | Self::Gemma4 | Self::GptOss | Self::Nanbeige
+                | Self::Glm5 => Ls::Full,
+                Self::DeepSeek2 => Ls::RefusedAtForward,
                 Self::NemotronH | Self::Lfm2 | Self::NemoChonk => Ls::RefusedAtBuild,
             },
             supports_grad_checkpoint: matches!(

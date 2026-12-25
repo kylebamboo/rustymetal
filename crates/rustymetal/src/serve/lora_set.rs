@@ -18,8 +18,12 @@ use super::engine::SharedScheduler;
 use super::http::{HttpRequest, write_error, write_json};
 use crate::json::{self, Json};
 use crate::kvcache::KvCache;
-use crate::lora::{LoraAdapter, override_adapter};
+use crate::lora::{
+    AdapterOverrideGuard, LoraAdapter, LowRankOverlay, MtpLoraOverlay, override_adapter,
+    override_lowrank_overlay,
+};
 use crate::nn::LlamaModel;
+use crate::wsp::WSP_LOWRANK_LORA_MUTEX_ERR;
 use crate::{Array, Error, Result};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -36,30 +40,58 @@ pub struct LoraSpec {
     pub scale: f32,
 }
 
-/// Canonical adapter set: `(id, scale bits)` for every adapter with a non-zero scale, by id.
-/// Empty: the base model.
+/// Verbatim HTTP 400 refusal for `POST /lora-adapters` while a `wsp-lowrank-edit-v1` overlay is active.
+pub const LOWRANK_LORA_ADAPTERS_HTTP_ERR: &str =
+    "serve: /lora-adapters cannot be modified while a wsp-lowrank-edit-v1 --wsp-patch overlay is active";
+
+/// Verbatim HTTP 400 refusal for per-request `"lora"` while a `wsp-lowrank-edit-v1` overlay is active.
+pub const LOWRANK_PER_REQUEST_LORA_HTTP_ERR: &str =
+    "serve: per-request \"lora\" cannot be combined with a wsp-lowrank-edit-v1 --wsp-patch overlay";
+
+/// Canonical adapter set: `(id, scale bits)` for every runtime `--lora` adapter with a non-zero
+/// scale, plus an optional static server-wide `wsp-lowrank-edit-v1` `(file_sha256, scale_bits)`.
+/// Empty: the unadapted base model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct AdapterSetKey(Vec<(u32, u32)>);
+pub struct AdapterSetKey {
+    lora: Vec<(u32, u32)>,
+    lowrank: Option<([u8; 32], [u32; 3])>,
+}
 
 impl AdapterSetKey {
     /// Key of per-adapter `scales` (index = id).
     fn from_scales(scales: &[f32]) -> Self {
-        AdapterSetKey(
-            scales
+        AdapterSetKey {
+            lora: scales
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| **s != 0.0)
                 .map(|(i, s)| (i as u32, s.to_bits()))
                 .collect(),
-        )
+            lowrank: None,
+        }
+    }
+
+    /// Key for a static server-wide `wsp-lowrank-edit-v1` overlay.
+    pub fn from_lowrank(file_sha256: [u8; 32], scale_bits: [u32; 3]) -> Self {
+        AdapterSetKey { lora: Vec::new(), lowrank: Some((file_sha256, scale_bits)) }
+    }
+
+    pub fn lowrank(&self) -> Option<([u8; 32], [u32; 3])> {
+        self.lowrank
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.lora.is_empty() && self.lowrank.is_none()
+    }
+
+    /// True for keys that match the server's static persisted `model_fingerprint` (either base
+    /// model or a static server-wide `wsp-lowrank-edit-v1` overlay, with no per-request `--lora`).
+    pub fn is_static_model_key(&self) -> bool {
+        self.lora.is_empty()
     }
 
     fn entries(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
-        self.0.iter().map(|&(i, b)| (i as usize, f32::from_bits(b)))
+        self.lora.iter().map(|&(i, b)| (i as usize, f32::from_bits(b)))
     }
 }
 
@@ -69,10 +101,12 @@ pub(crate) struct LoadedLora {
     pub adapter: Arc<LoraAdapter>,
 }
 
-/// The server's runtime adapters (empty unless started with `--lora`).
+/// The server's runtime adapters (empty unless started with `--lora` or a read-only
+/// `wsp-lowrank-edit-v1` `--wsp-patch`).
 #[derive(Default)]
 pub(crate) struct LoraBank {
     entries: OnceLock<Vec<LoadedLora>>,
+    lowrank_overlay: OnceLock<(AdapterSetKey, LowRankOverlay)>,
     scales: Mutex<Vec<f32>>,
     resolved: Mutex<Vec<(AdapterSetKey, Arc<LoraAdapter>)>>,
 }
@@ -86,6 +120,9 @@ fn bad(m: String) -> HttpErr {
 impl LoraBank {
     /// Install the startup adapters and their global scales (once).
     pub fn install(&self, entries: Vec<LoadedLora>, scales: Vec<f32>) -> Result<()> {
+        if self.lowrank_overlay.get().is_some() {
+            return Err(Error::InvalidArgument(WSP_LOWRANK_LORA_MUTEX_ERR.into()));
+        }
         if entries.len() != scales.len() {
             return Err(Error::Internal("LoRA bank: one scale per adapter".into()));
         }
@@ -95,6 +132,29 @@ impl LoraBank {
         self.entries.set(entries).map_err(|_| Error::Internal("LoRA bank installed twice".into()))?;
         *self.scales.lock().map_err(|_| Error::Internal("LoRA scales poisoned".into()))? = scales;
         Ok(())
+    }
+
+    /// Install a read-only server-wide `wsp-lowrank-edit-v1` overlay (once).
+    pub fn install_lowrank(&self, key: AdapterSetKey, overlay: LowRankOverlay) -> Result<()> {
+        if self.entries.get().is_some() {
+            return Err(Error::InvalidArgument(WSP_LOWRANK_LORA_MUTEX_ERR.into()));
+        }
+        self.lowrank_overlay
+            .set((key, overlay))
+            .map_err(|_| Error::Internal("lowrank-edit overlay installed twice".into()))
+    }
+
+    /// The static [`SlotLora`] for restored / disk-promoted slots on this server (empty for base
+    /// servers; the mounted `wsp-lowrank-edit-v1` overlay when active).
+    pub(crate) fn static_slot_lora(&self) -> SlotLora {
+        match self.lowrank_overlay.get() {
+            Some((k, ov)) => SlotLora {
+                key: k.clone(),
+                adapter: Some(Arc::clone(&ov.adapter)),
+                mtp: ov.mtp.clone(),
+            },
+            None => SlotLora::default(),
+        }
     }
 
     fn entries(&self) -> &[LoadedLora] {
@@ -132,8 +192,15 @@ impl LoraBank {
         Ok(key)
     }
 
-    /// The adapter set of a request body: its `lora` field, else the global scales.
+    /// The adapter set of a request body: its `lora` field, else the global scales (or the
+    /// server-wide `wsp-lowrank-edit-v1` key).
     pub(crate) fn request_key(&self, root: &Json) -> std::result::Result<AdapterSetKey, HttpErr> {
+        if let Some((lr_key, _)) = self.lowrank_overlay.get() {
+            if root.get("lora").is_some_and(|v| !v.is_null()) {
+                return Err(bad(LOWRANK_PER_REQUEST_LORA_HTTP_ERR.into()));
+            }
+            return Ok(lr_key.clone());
+        }
         match root.get("lora").filter(|v| !v.is_null()) {
             Some(v) => {
                 let scales = self.parse_scales(v, "lora").map_err(bad)?;
@@ -160,6 +227,9 @@ impl LoraBank {
 
     /// `POST /lora-adapters`: replace the global scales (unlisted adapters: 0).
     pub fn set_global(&self, body: &Json) -> std::result::Result<(), String> {
+        if self.lowrank_overlay.get().is_some() {
+            return Err(LOWRANK_LORA_ADAPTERS_HTTP_ERR.into());
+        }
         let scales = self.parse_scales(body, "lora-adapters")?;
         self.key_for(&scales)?;
         let mut g = self.scales.lock().map_err(|_| "LoRA scales poisoned".to_string())?;
@@ -167,9 +237,38 @@ impl LoraBank {
         Ok(())
     }
 
+    /// Resolve `key` into a [`SlotLora`] (engine thread). Builds and caches combined `--lora`
+    /// sets on first use; returns the mounted read-only overlay for a `wsp-lowrank-edit-v1` key.
+    pub(crate) fn resolve_slot(&self, key: &AdapterSetKey) -> Result<SlotLora> {
+        if let Some((lr_key, ov)) = self.lowrank_overlay.get() {
+            if key == lr_key {
+                return Ok(SlotLora {
+                    key: key.clone(),
+                    adapter: Some(Arc::clone(&ov.adapter)),
+                    mtp: ov.mtp.clone(),
+                });
+            }
+            if key.is_empty() {
+                return Ok(SlotLora::default());
+            }
+            return Err(Error::InvalidArgument("unknown lowrank-edit adapter set key".into()));
+        }
+        let adapter = self.resolve(key)?;
+        Ok(SlotLora { key: key.clone(), adapter, mtp: None })
+    }
+
     /// The adapter of set `key` (engine thread; `None` for the base set). Builds and caches the
     /// combined adapter on first use.
     pub(crate) fn resolve(&self, key: &AdapterSetKey) -> Result<Option<Arc<LoraAdapter>>> {
+        if let Some((lr_key, ov)) = self.lowrank_overlay.get() {
+            if key == lr_key {
+                return Ok(Some(Arc::clone(&ov.adapter)));
+            }
+            if key.is_empty() {
+                return Ok(None);
+            }
+            return Err(Error::InvalidArgument("unknown lowrank-edit adapter set key".into()));
+        }
         if key.is_empty() {
             return Ok(None);
         }
@@ -253,11 +352,29 @@ pub(super) fn handle_lora_adapters(stream: &mut TcpStream, req: &HttpRequest, sc
     }
 }
 
-/// A slot's adapter set: the KV namespace of its cache and the adapter its forwards run with.
+/// A slot's adapter set: the KV namespace of its cache and the adapter (+ optional GLM-5 MTP
+/// overlay) its forwards run with.
 #[derive(Clone, Default)]
 pub(crate) struct SlotLora {
     pub(crate) key: AdapterSetKey,
     pub(crate) adapter: Option<Arc<LoraAdapter>>,
+    pub(crate) mtp: Option<Arc<MtpLoraOverlay>>,
+}
+
+impl SlotLora {
+    pub(crate) fn override_guard(&self) -> AdapterOverrideGuard {
+        match &self.adapter {
+            Some(ad) => override_lowrank_overlay(Some(&LowRankOverlay {
+                adapter: Arc::clone(ad),
+                mtp: self.mtp.clone(),
+            })),
+            None => override_adapter(None),
+        }
+    }
+
+    pub(crate) fn is_additive_or_none(&self) -> bool {
+        self.adapter.as_deref().is_none_or(LoraAdapter::is_additive)
+    }
 }
 
 fn same_adapter(a: &Option<Arc<LoraAdapter>>, b: &Option<Arc<LoraAdapter>>) -> bool {
@@ -268,12 +385,24 @@ fn same_adapter(a: &Option<Arc<LoraAdapter>>, b: &Option<Arc<LoraAdapter>>) -> b
     }
 }
 
+fn same_mtp(a: &Option<Arc<MtpLoraOverlay>>, b: &Option<Arc<MtpLoraOverlay>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+fn same_slot_lora(a: &SlotLora, b: &SlotLora) -> bool {
+    same_adapter(&a.adapter, &b.adapter) && same_mtp(&a.mtp, &b.mtp)
+}
+
 /// [`LlamaModel::forward_batch_tokens_selected`] where slot `s` runs under `adapters[s]`: one
-/// batched forward per distinct adapter (the base group keeps the native batched path), logits
-/// rows reassembled in slot order (`all_rows[s]`: all `m_s` rows, else the last one).
+/// batched forward per distinct adapter/overlay (the base group keeps the native batched path),
+/// logits rows reassembled in slot order (`all_rows[s]`: all `m_s` rows, else the last one).
 pub(super) fn forward_batch_by_adapter(
     model: &LlamaModel,
-    adapters: &[Option<Arc<LoraAdapter>>],
+    adapters: &[SlotLora],
     slot_tokens: &[&[u32]],
     caches: &mut [&mut KvCache],
     capture_spec_steps: bool,
@@ -283,14 +412,15 @@ pub(super) fn forward_batch_by_adapter(
     if adapters.len() != n || all_rows.len() != n || caches.len() != n {
         return Err(Error::Internal("forward_batch_by_adapter: mismatched lengths".into()));
     }
-    let first = adapters.first().cloned().flatten();
-    if adapters.iter().all(|a| same_adapter(a, &first)) {
-        let _g = override_adapter(first);
+    if let Some(first) = adapters.first()
+        && adapters.iter().all(|a| same_slot_lora(a, first))
+    {
+        let _g = first.override_guard();
         return model.forward_batch_tokens_selected(slot_tokens, caches, capture_spec_steps, all_rows);
     }
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for i in 0..n {
-        match groups.iter_mut().find(|g| same_adapter(&adapters[g[0]], &adapters[i])) {
+        match groups.iter_mut().find(|g| same_slot_lora(&adapters[g[0]], &adapters[i])) {
             Some(g) => g.push(i),
             None => groups.push(vec![i]),
         }
@@ -302,7 +432,7 @@ pub(super) fn forward_batch_by_adapter(
         let mut free: Vec<Option<&mut KvCache>> = caches.iter_mut().map(|c| Some(&mut **c)).collect();
         let batch = GroupBatch { model, slot_tokens, capture_spec_steps, all_rows };
         for g in &groups {
-            if let Err(e) = batch.run(g, adapters[g[0]].clone(), &mut free, &mut rows) {
+            if let Err(e) = batch.run(g, &adapters[g[0]], &mut free, &mut rows) {
                 failed = Some(e);
                 break;
             }
@@ -330,7 +460,7 @@ struct GroupBatch<'a> {
 impl GroupBatch<'_> {
     /// Forward the slots `g` under `adapter`, taking their caches from `free` and storing each
     /// slot's logits rows in `rows`.
-    fn run(&self, g: &[usize], adapter: Option<Arc<LoraAdapter>>, free: &mut [Option<&mut KvCache>], rows: &mut [Option<Array>]) -> Result<()> {
+    fn run(&self, g: &[usize], adapter: &SlotLora, free: &mut [Option<&mut KvCache>], rows: &mut [Option<Array>]) -> Result<()> {
         let toks: Vec<&[u32]> = g.iter().map(|&i| self.slot_tokens[i]).collect();
         let flags: Vec<bool> = g.iter().map(|&i| self.all_rows[i]).collect();
         let mut sub: Vec<&mut KvCache> = Vec::with_capacity(g.len());
@@ -338,7 +468,7 @@ impl GroupBatch<'_> {
             sub.push(free[i].take().ok_or_else(|| Error::Internal("slot in two adapter groups".into()))?);
         }
         let out = {
-            let _g = override_adapter(adapter);
+            let _g = adapter.override_guard();
             self.model.forward_batch_tokens_selected(&toks, &mut sub, self.capture_spec_steps, &flags)?
         };
         let mut off = 0usize;
@@ -348,5 +478,47 @@ impl GroupBatch<'_> {
             off += r;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowrank_overlay_blocks_http_lora_adapters_and_per_request_lora() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nanbeige_tiny/model.gguf");
+        let model = crate::gguf::Gguf::open(&fixture, crate::Device::Cpu)
+            .unwrap()
+            .load_model()
+            .unwrap();
+        let layers = (0..model.adapter_config().num_layers)
+            .map(|_| Default::default())
+            .collect();
+        let ad = LoraAdapter::from_lowrank_layers(&model, layers);
+        let ov = LowRankOverlay { adapter: Arc::new(ad), mtp: None };
+        let key = AdapterSetKey::from_lowrank([0xab; 32], [1.0f32.to_bits(); 3]);
+        assert!(!key.is_empty());
+        assert!(key.is_static_model_key());
+
+        let bank = LoraBank::default();
+        bank.install_lowrank(key.clone(), ov).unwrap();
+        assert_eq!(bank.list_json(), "[]");
+
+        let empty_req = json::parse("{}").unwrap();
+        assert_eq!(bank.request_key(&empty_req).unwrap(), key);
+
+        // Per-request "lora" (even []) is refused with HTTP 400 and exact pinned string.
+        for body in [r#"{"lora":[]}"#, r#"{"lora":[{"id":0,"scale":1.0}]}"#] {
+            let root = json::parse(body).unwrap();
+            let err = bank.request_key(&root).unwrap_err();
+            assert_eq!(err.0, 400);
+            assert_eq!(err.2, LOWRANK_PER_REQUEST_LORA_HTTP_ERR);
+        }
+
+        // POST /lora-adapters is refused with exact pinned string.
+        let body = json::parse(r#"[{"id":0,"scale":1.0}]"#).unwrap();
+        assert_eq!(bank.set_global(&body).unwrap_err(), LOWRANK_LORA_ADAPTERS_HTTP_ERR);
     }
 }

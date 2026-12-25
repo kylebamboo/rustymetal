@@ -136,6 +136,7 @@ pub(super) fn advance_prefill_mtp(
                     && ms.len() + 1 == prefill_pos
                     && slot.mtp_last_hc.is_some()) =>
         {
+            let _lora = slot.lora.override_guard();
             let prev = if prefill_pos == 0 { None } else { slot.mtp_last_hc.as_ref() };
             Ok(Some(mtp.advance_prefill_chunk(model, prev, &ch_hc, chunk, ms)?))
         }

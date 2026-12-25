@@ -7,6 +7,7 @@
 //! SiLU gate is computed in f32 and rounded once.
 
 pub(crate) mod activations;
+pub(crate) mod adapt;
 pub mod arch;
 mod arch_dispatch;
 mod batch_decode;

@@ -59,7 +59,12 @@ advanced / research options:
   --control-vector FILE            Add a llama.cpp GGUF control vector (repeatable)
   --control-vector-scaled FILE:S   Add a control vector scaled by S
   --control-vector-layer-range A B Apply control vectors to layers A..=B only (needs --control-vector*)
-  --wsp-patch FILE                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 at load
+  --wsp-patch FILE                 Apply a WSP edits.json / session.json / edit.safetensors patch, or mount a read-only
+                                   wsp-lowrank-edit-v1 overlay on GLM-5 via M5 LoRA hooks (mutually exclusive with --lora)
+  --wsp-scale F                    Default scale for .safetensors --wsp-patch bundles (finite f64, default: 1.0)
+  --wsp-loop-scale F               Loop-region scale for .safetensors --wsp-patch bundles (default: --wsp-scale)
+  --wsp-coda-scale F               Coda-region scale for .safetensors --wsp-patch bundles (default: --wsp-scale)
+  --wsp-mtp-scale F                MTP-region scale for .safetensors --wsp-patch bundles (default: --wsp-scale)
   --allow-routed-experts           Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when applying --wsp-patch
   --attn exact|flash               Attention kernel (default: exact; use flash for long context)
   --matmul exact|split-k           Dense matmul schedule (default: exact)
@@ -165,6 +170,123 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
         "--profile" => Explicit::PROFILE,
         _ => return None,
     })
+}
+
+/// Pre-load CLI gate for `--wsp-patch` / `--wsp-*scale` (exits `2` on usage / incompatible flag
+/// combinations, returns `Err` for exit-`1` W0 mismatch or I/O errors).
+pub fn precheck_wsp_patch_cli(
+    model_path: &Path,
+    patch_path: Option<&str>,
+    scales: &rustymetal::wsp::WspScaleArgs,
+    allow_routed_experts: bool,
+    has_lora: bool,
+) -> rustymetal::Result<Option<rustymetal::wsp::WspPatchKind>> {
+    if scales.is_any_set() && patch_path.is_none() {
+        eprintln!("{}", rustymetal::wsp::WSP_SCALES_REQUIRE_PATCH_CLI_ERR);
+        std::process::exit(2);
+    }
+    let Some(wp) = patch_path else {
+        return Ok(None);
+    };
+    if rustymetal::encoder::is_encoder_path(model_path) {
+        eprintln!("error: {}", rustymetal::wsp::WSP_PATCH_UNSUPPORTED_MODEL_ERR);
+        std::process::exit(2);
+    }
+    match rustymetal::serve::wsp_mount::precheck_serve_wsp_patch(
+        model_path,
+        Path::new(wp),
+        scales,
+        allow_routed_experts,
+        has_lora,
+    ) {
+        Ok(kind) => Ok(Some(kind)),
+        Err(rustymetal::Error::Unsupported(msg)) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+        Err(rustymetal::Error::InvalidArgument(msg)) if msg.starts_with("serve: ") => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Apply an in-place JSON / generic `.safetensors` patch onto `model`, or queue a read-only
+/// `wsp-lowrank-edit-v1` overlay on `cfg` without mutating `model`.
+pub fn apply_or_queue_wsp_patch_cli(
+    model: &mut rustymetal::nn::LlamaModel,
+    model_path: &Path,
+    patch_path: &str,
+    kind: Option<rustymetal::wsp::WspPatchKind>,
+    scales: rustymetal::wsp::WspScaleArgs,
+    allow_routed_experts: bool,
+    cfg: &mut rustymetal::serve::ServeConfig,
+) -> rustymetal::Result<()> {
+    if kind == Some(rustymetal::wsp::WspPatchKind::LowRankEditV1) {
+        cfg.wsp_patch = Some(patch_path.into());
+        cfg.wsp_scales = scales;
+        return Ok(());
+    }
+    let loop_layers = model
+        .glm5
+        .as_deref()
+        .and_then(|g5| g5.config.loop_cfg.as_ref())
+        .map(|lc| lc.loop_start..lc.loop_end);
+    let region_scale = scales.resolve()?.as_edit_region_scale(loop_layers);
+    rustymetal::wsp::apply_wsp_patch_file_with_opts(
+        model,
+        model_path,
+        Path::new(patch_path),
+        &region_scale,
+        false,
+        allow_routed_experts,
+    )?;
+    Ok(())
+}
+
+/// Load `--draft-model`, check it against the target (vocab, tokenizer, architecture) and warm it up.
+pub fn load_draft(
+    path: &Path,
+    target: &rustymetal::nn::LlamaModel,
+    tok: &rustymetal::tokenizer::Tokenizer,
+    device: rustymetal::Device,
+    f32_residual: bool,
+    cfg: &rustymetal::serve::ServeConfig,
+) -> rustymetal::Result<rustymetal::nn::LlamaModel> {
+    let t0 = std::time::Instant::now();
+    let (dtok, mut dm) = if path.extension().is_some_and(|e| e == "gguf") {
+        let g = rustymetal::gguf::Gguf::open(path, device)?;
+        g.check_arch()?;
+        (
+            rustymetal::tokenizer::Tokenizer::from_gguf(&g)?,
+            g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: true })?,
+        )
+    } else {
+        (
+            rustymetal::tokenizer::Tokenizer::from_file(path.join("tokenizer.json"))?,
+            rustymetal::nn::LlamaModel::load(path, device)?,
+        )
+    };
+    dm.attn_impl = target.attn_impl;
+    dm.matmul_impl = target.matmul_impl;
+    dm.exec_mode = target.exec_mode;
+    let draft_kv = cfg.kv_config.for_draft();
+    rustymetal::serve::check_draft_model(target, tok, &dm, Some(&dtok), draft_kv)?;
+    if device == rustymetal::Device::Gpu
+        && let Ok(mut c) = dm.new_cache_with(draft_kv)
+        && let Ok(l) = dm.forward(&[0u32; 8], &mut c, true)
+    {
+        let _ = l.eval();
+    }
+    eprintln!(
+        "loaded draft model {} in {:.2?} ({} layers, weights {:.2} GiB)",
+        path.display(),
+        t0.elapsed(),
+        dm.config.num_layers,
+        dm.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    Ok(dm)
 }
 
 #[cfg(test)]

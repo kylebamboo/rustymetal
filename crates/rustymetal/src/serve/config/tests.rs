@@ -419,3 +419,66 @@ fn models_config_refuses_mtp_with_draft_model() {
     assert!(err.contains("--draft-k (no --models-config equivalent)"), "{err}");
     assert!(err.contains("--mem-budget (no --models-config equivalent)"), "{err}");
 }
+
+#[test]
+fn wsp_scale_validation_orphan_defaults_and_cli_rejection() {
+    // 1. Valid defaults inheritance: inherited scales apply to model with .safetensors wsp_patch
+    //    and reset to None on sibling model without wsp_patch.
+    let ok = parse_router_config_json(
+        r#"{
+            "defaults": { "wsp_scale": 0.5, "wsp_loop_scale": 0.25 },
+            "models": [
+                { "alias": "a", "path": "/tmp/a.gguf" },
+                { "alias": "b", "path": "/tmp/b.gguf", "wsp_patch": "/tmp/edit.safetensors", "wsp_mtp_scale": 0.75 }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert!(!ok.models[0].wsp_scales.is_any_set());
+    assert_eq!(ok.models[1].wsp_scales.scale, Some(0.5));
+    assert_eq!(ok.models[1].wsp_scales.loop_scale, Some(0.25));
+    assert_eq!(ok.models[1].wsp_scales.coda_scale, None);
+    assert_eq!(ok.models[1].wsp_scales.mtp_scale, Some(0.75));
+
+    // 2. Own wsp_*scale without wsp_patch refuses with exact pinned string.
+    let want_orphan = "models[0]: \"wsp_scale\" / \"wsp_loop_scale\" / \"wsp_coda_scale\" / \"wsp_mtp_scale\" require \"wsp_patch\"";
+    for field in ["wsp_scale", "wsp_loop_scale", "wsp_coda_scale", "wsp_mtp_scale"] {
+        let j = format!(r#"{{ "models": [ {{ "alias": "a", "path": "/tmp/a.gguf", "{field}": 0.5 }} ] }}"#);
+        let err = parse_router_config_json(&j).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(ref m) if m == want_orphan), "{field}: {err:?}");
+    }
+
+    // 3. Scale paired with JSON wsp_patch refuses with exact pinned string.
+    let j_json = r#"{ "models": [ { "alias": "a", "path": "/tmp/a.gguf", "wsp_patch": "/tmp/edits.json", "wsp_scale": 0.5 } ] }"#;
+    let err = parse_router_config_json(j_json).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == crate::wsp::WSP_SCALES_REQUIRE_SAFETENSORS_ERR),
+        "{err:?}"
+    );
+
+    // 4. Non-finite scale refuses with exact pinned string.
+    let j_nan = r#"{ "models": [ { "alias": "a", "path": "/tmp/a.gguf", "wsp_patch": "/tmp/e.safetensors", "wsp_coda_scale": "NaN" } ] }"#;
+    let err = parse_router_config_json(j_nan).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "serve: --wsp-coda-scale must be finite, got \"NaN\""),
+        "{err:?}"
+    );
+
+    // 5. CLI `--models-config` parity maps all 4 scale flags.
+    let err = check_models_config_cli_flags([
+        "--wsp-scale",
+        "--wsp-loop-scale",
+        "--wsp-coda-scale",
+        "--wsp-mtp-scale",
+    ])
+    .unwrap_err()
+    .to_string();
+    for want in [
+        "--wsp-scale (set \"wsp_scale\"",
+        "--wsp-loop-scale (set \"wsp_loop_scale\"",
+        "--wsp-coda-scale (set \"wsp_coda_scale\"",
+        "--wsp-mtp-scale (set \"wsp_mtp_scale\"",
+    ] {
+        assert!(err.contains(want), "{want} missing in {err}");
+    }
+}

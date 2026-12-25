@@ -75,6 +75,12 @@ pub fn check_rank1_lora_supported(model: &LlamaModel) -> Result<()> {
             "to_rank1_lora is not supported on {arch} models (their forward refuses LoRA adapters, so the exported adapter could not be applied)"
         )));
     }
+    if model.glm5.is_some() {
+        return Err(Error::Unsupported(format!(
+            "to_rank1_lora is not supported on {} models",
+            model.hybrid_arch_label()
+        )));
+    }
     if model.qwen4.is_some() || model.inkling2.is_some() || model.gemma4.is_some() || model.muse.is_some() {
         return Err(Error::Unsupported(
             "to_rank1_lora is not supported on Qwen4, Inkling 2, Gemma 4, or Muse models (post-sublayer norm / hyper-connection breaks direct residual-write projection)".into(),

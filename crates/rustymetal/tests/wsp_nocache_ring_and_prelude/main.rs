@@ -13,6 +13,7 @@ pub(crate) mod tmp_path;
 mod arch_spec_parity;
 mod discover_streaming;
 mod round1_fixes;
+mod serve_lowrank_edit_glm5;
 
 use kernels::metal::HOSTMEM_MAPPED_LIVE;
 use rustymetal::alloc;

@@ -224,6 +224,10 @@ fn cli_matrix_help_smoke_categories_and_drift_fixes() {
                 "--[no-]context-shift",
                 "--no-mtp",
                 "--model-draft",
+                "--wsp-scale",
+                "--wsp-loop-scale",
+                "--wsp-coda-scale",
+                "--wsp-mtp-scale",
             ],
         ),
         (
@@ -249,4 +253,113 @@ fn cli_matrix_help_smoke_categories_and_drift_fixes() {
             assert!(stdout.contains(needle), "{args:?} missing {needle:?} in:\n{stdout}");
         }
     }
+}
+
+#[test]
+fn cli_matrix_serve_wsp_scale_and_lowrank_edit_interactions() {
+    use rustymetal::wsp::{
+        DiscoverRegion, EditModule, LOWRANK_EDIT_FORMAT_VERSION, LowRankEditMetadata,
+        LowRankEditTarget, LowRankEditV1, save_lowrank_edit_v1_atomic,
+    };
+    use std::collections::BTreeMap;
+
+    let tmp = crate::tmp_path::TmpPath::dir("cli-matrix-wsp-scale", "case");
+    let xdg = tmp.join("xdg");
+    let edit_path = tmp.join("edit.safetensors");
+    let mut map = BTreeMap::new();
+    map.insert("layer0.self_attn.o_proj".into(), DiscoverRegion::Loop);
+    let edit = LowRankEditV1 {
+        meta: LowRankEditMetadata {
+            format: LOWRANK_EDIT_FORMAT_VERSION.into(),
+            w0_sha256: "a".repeat(64),
+            rank: 2,
+            targets: map,
+            model_arch: "glm_loop".into(),
+            exec_mode: "exact".into(),
+            harmful_sha256: "b".repeat(64),
+            benign_sha256: "c".repeat(64),
+            tokenizer_sha256: "d".repeat(64),
+        },
+        targets: vec![LowRankEditTarget {
+            name: "layer0.self_attn.o_proj".into(),
+            layer: 0,
+            module: EditModule::AttnOut,
+            region: DiscoverRegion::Loop,
+            out_features: 4,
+            in_features: 4,
+            rank: 2,
+            p_f32: vec![0.25; 8],
+            q_f32: vec![-0.5; 8],
+        }],
+    };
+    save_lowrank_edit_v1_atomic(&edit_path, &edit, &[]).unwrap();
+    let edit_s = edit_path.to_str().unwrap();
+    let model_s = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/nanbeige_tiny/model.gguf");
+    let model_str = model_s.to_str().unwrap();
+
+    // 1. Orphan --wsp-*scale without --wsp-patch (space & = parity) -> exit 2.
+    for args in [
+        vec!["serve", "--wsp-scale", "0.5", model_str],
+        vec!["serve", "--wsp-loop-scale=0.5", model_str],
+        vec!["serve", "--wsp-coda-scale", "0.5", model_str],
+        vec!["serve", "--wsp-mtp-scale=0.5", model_str],
+    ] {
+        let (code, _, err) = run_with_xdg(&xdg, &args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(
+            err.contains("serve: --wsp-scale / --wsp-loop-scale / --wsp-coda-scale / --wsp-mtp-scale require --wsp-patch"),
+            "{args:?}: {err}"
+        );
+    }
+
+    // 2. Non-finite --wsp-scale=NaN -> exit 2 with exact pinned string.
+    let (code, _, err) = run_with_xdg(&xdg, &["serve", "--wsp-scale=NaN", model_str]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("serve: --wsp-scale must be finite, got \"NaN\""), "{err}");
+
+    // 3. Multi-`-m` with --wsp-scale -> exit 1 with exact pinned string.
+    let m_a = format!("a={model_str}");
+    let m_b = format!("b={model_str}");
+    let (code, _, err) = run_with_xdg(
+        &xdg,
+        &["serve", "-m", &m_a, "-m", &m_b, "--wsp-scale", "0.5"],
+    );
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("--wsp-scale / --wsp-loop-scale / --wsp-coda-scale / --wsp-mtp-scale is not supported with -m ALIAS=PATH or several -m models")
+            && err.contains("wsp_scale")
+            && err.contains("wsp_mtp_scale"),
+        "{err}"
+    );
+
+    // 4. serve --wsp-patch <lowrank> --lora <dir> -> exit 2 with exact pinned mutex string.
+    let (code, _, err) = run_with_xdg(
+        &xdg,
+        &["serve", "--wsp-patch", edit_s, "--lora", "/tmp/fake-lora", model_str],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("serve: wsp-lowrank-edit-v1 --wsp-patch cannot be combined with --lora in this build"),
+        "{err}"
+    );
+
+    // 5. serve --wsp-patch <lowrank> --allow-routed-experts -> exit 2 with exact pinned string.
+    let (code, _, err) = run_with_xdg(
+        &xdg,
+        &["serve", "--wsp-patch", edit_s, "--allow-routed-experts", model_str],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("serve: --allow-routed-experts does not apply to wsp-lowrank-edit-v1 overlays"),
+        "{err}"
+    );
+
+    // 6. daemon start --dry-run forwards --wsp-patch & --wsp-scale cleanly after `--`.
+    let (code, out, err) = run_with_xdg(
+        &xdg,
+        &["daemon", "start", "--dry-run", model_str, "--", "--wsp-patch", edit_s, "--wsp-scale", "0.5"],
+    );
+    assert_eq!(code, Some(0), "stdout={out}\nstderr={err}");
+    assert!(out.contains("--wsp-patch") && out.contains("--wsp-scale") && out.contains("0.5"), "{out}");
 }

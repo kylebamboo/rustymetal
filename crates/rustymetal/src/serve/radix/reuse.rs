@@ -72,7 +72,9 @@ pub(in crate::serve) fn resume_mtp(model: &LlamaModel, slot: &mut EngineSlot) ->
     }
     let head = model.mtp_head().filter(|_| model.adapter.is_none());
     let start = n.saturating_sub(ms.num_blocks());
-    let rerun = head.filter(|_| lora.key.is_empty() && !cache.has_recurrent_state() && cache.len() == n);
+    let rerun = head.filter(|_| {
+        lora.is_additive_or_none() && !cache.has_recurrent_state() && cache.len() == n
+    });
     let Some(head) = rerun.filter(|_| ms.rewind_for_rebuild(start)) else {
         if !have_hc {
             ms.clear();
@@ -83,6 +85,7 @@ pub(in crate::serve) fn resume_mtp(model: &LlamaModel, slot: &mut EngineSlot) ->
     *mtp_last_hc = None;
     let tail = cached_tokens[start..n].to_vec();
     let res = (|| -> Result<crate::Array> {
+        let _lora = lora.override_guard();
         cache.truncate_stateless(start)?;
         cache.set_mtp_capture(true);
         let _logits = model.forward(&tail, cache, true)?;

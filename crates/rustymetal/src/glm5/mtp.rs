@@ -290,6 +290,8 @@ impl Glm5MtpBlock {
         share_cache: Option<(&mut DsaIndexShareCache, usize)>,
         logits_mode: DraftLogitsMode<'_>,
     ) -> Result<(Array, Option<Array>)> {
+        model.check_active_adapter()?;
+        let mtp_idx = state.as_ref().map_or(0, |(_, idx)| *idx);
         let (b, t, d) = match h_prev.shape() {
             &[b, t, d] => (b, t, d),
             &[b, t, _hc, d] => (b, t, d),
@@ -431,10 +433,16 @@ impl Glm5MtpBlock {
 
         let o_h = mm.matmul(&o_lat, &self.dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?;
         let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, h * d_v])?;
-        let yo = self.dsa.o_proj.forward_with(&o_flat, mm)?;
+        let yo = crate::nn::adapt::adapt_mtp_o_proj(model, mtp_idx, &self.dsa.o_proj, &o_flat, mm)?;
         x = x.try_binary(&yo, BinaryOp::Add)?;
 
-        let yd = self.mlp.forward_with(&self.post_attn_norm.forward(&x)?, mm)?;
+        let yd = crate::nn::adapt::adapt_mtp_ffn_direct(
+            model,
+            mtp_idx,
+            &self.mlp,
+            &self.post_attn_norm.forward(&x)?,
+            mm,
+        )?;
         x = x.try_binary(&yd, BinaryOp::Add)?;
 
         // 3. Head norm: the normed hidden feeds the next MTP depth and the shared LM head.
@@ -497,6 +505,7 @@ impl Glm5MtpHead {
     }
 
     fn preflight_blocks(&self, model: &LlamaModel, state: &Glm5MtpState) -> Result<()> {
+        model.check_active_adapter()?;
         for (m, blk) in self.blocks.iter().enumerate() {
             if let Some(idx) = &blk.dsa.indexer
                 && idx.kpool == 1

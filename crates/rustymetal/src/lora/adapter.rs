@@ -95,6 +95,12 @@ impl LoraAdapter {
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA is not supported on --f32-residual models (inference-only; reload without --f32-residual)".into()));
         }
+        if model.glm5.is_some() && config.use_dora {
+            return Err(Error::Unsupported(format!(
+                "DoRA is not yet supported on {} models",
+                model.hybrid_arch_label()
+            )));
+        }
         let c = model.adapter_config();
         let c = &*c;
         super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
@@ -107,7 +113,20 @@ impl LoraAdapter {
             let li = u32::try_from(i).map_err(|_| Error::Unsupported("more than 2^32 layers".into()))?;
             let mut slots: [Option<LoraLayer>; Module::COUNT] = Default::default();
             for m in Module::ALL {
-                if !config.targets_at(c, i, m) || !m.exists(c, i) {
+                if !config.targets_at(c, i, m) {
+                    continue;
+                }
+                if model.glm5.is_some() && !m.exists_for_model(model, i) {
+                    if m.exists(c, i) {
+                        return Err(Error::Unsupported(format!(
+                            "LoRA module {} is not yet supported on {} models",
+                            m.path_at(c, i),
+                            model.hybrid_arch_label()
+                        )));
+                    }
+                    continue;
+                }
+                if !m.exists_for_model(model, i) {
                     continue;
                 }
                 let (r, alpha) = config.rank_alpha_at(c, i, m);
@@ -169,6 +188,36 @@ impl LoraAdapter {
             }
         }
         Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix: peft_prefix(model), id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
+    }
+
+    /// Build a read-only additive [`LoraAdapter`] from pre-validated trunk `(A, B, scale)` slots
+    /// (zero `modules_to_save`, no DoRA/IA³; used by `wsp::lowrank_mount`).
+    pub fn from_lowrank_layers(
+        model: &LlamaModel,
+        layers: Vec<[Option<LoraLayer>; Module::COUNT]>,
+    ) -> LoraAdapter {
+        let r = layers
+            .iter()
+            .flatten()
+            .flatten()
+            .map(LoraLayer::rank)
+            .max()
+            .unwrap_or(1);
+        let config = LoraConfig {
+            r,
+            alpha: r as f64,
+            target_modules: super::Targets::Modules(Vec::new()),
+            ..LoraConfig::default()
+        };
+        LoraAdapter {
+            config,
+            ia3_cfg: None,
+            layers,
+            saved: Vec::new(),
+            prefix: peft_prefix(model),
+            id: next_adapter_id(),
+            looped_phys: model.nanbeige.map(|nb| nb.phys_layers),
+        }
     }
 
     /// The adapter of `module` in block `layer`, if any.
