@@ -3,7 +3,7 @@
 use crate::gguf_write::check_interrupt;
 use crate::nn::LlamaModel;
 use crate::{AttnImpl, Dtype, Error, ExecMode, MatmulImpl, Result};
-use reference::kl::kl_divergence_logits_t0;
+use reference::kl::kl_divergence_logits_t0_shifted;
 
 /// The limit on each candidate's increase and the limit relative to the original model.
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +111,7 @@ impl<'a> Ratchet<'a> {
     }
 
     /// Try one edit with its previous state. Restore that state on rejection or evaluation error.
+    /// The edit must leave the model unmodified if it returns an error.
     pub fn try_layer<S>(
         &mut self,
         model: &mut LlamaModel,
@@ -142,7 +143,7 @@ impl<'a> Ratchet<'a> {
                 .chunks_exact(self.vocab)
                 .zip(candidate.chunks_exact(self.vocab))
             {
-                let kl = kl_divergence_logits_t0(base_row, edited_row)
+                let kl = kl_divergence_logits_t0_shifted(base_row, edited_row)
                     .map_err(Error::InvalidArgument)?;
                 sum += kl;
                 count += 1;

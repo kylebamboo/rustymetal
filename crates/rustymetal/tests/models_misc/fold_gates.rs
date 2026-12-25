@@ -2,14 +2,14 @@ use super::muse_glimmer::{SynthMuseOpts, write_synth_muse_gguf};
 use super::tmp_path::TmpPath;
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
-use rustymetal::nn::LlamaModel;
+use rustymetal::nn::{Linear, LlamaModel};
 use rustymetal::prune::fold_gates::{FoldOptions, fold_gates_path};
 use rustymetal::prune::ratchet::{KlLimits, Ratchet};
 use rustymetal::prune::safetensors_stream::{
     StreamMixedEntry, StreamPayloadSource, StreamReader, write_safetensors_mixed_shard,
 };
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Device, Error, ExecMode};
+use rustymetal::{Array, Device, Error, ExecMode};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -45,24 +45,195 @@ fn copy_with_calibratable_gates(source: &Path, dest: &Path, constant: bool) {
             Value::Array(ArrayValue::String(Vec::new())),
         ),
     ]);
-    let specs = g
-        .tensors()
-        .iter()
+    rewrite_gguf(&g, dest, &meta, None, |name, raw| {
+        if constant && name.ends_with(".attn_gate.weight") {
+            raw.fill(0);
+        }
+    });
+}
+
+fn rewrite_gguf(
+    g: &Gguf,
+    dest: &Path,
+    meta: &[(String, Value)],
+    omit: Option<&str>,
+    edit: impl Fn(&str, &mut [u8]),
+) {
+    let tensors = || g.tensors().iter().filter(|t| Some(t.name.as_str()) != omit);
+    let specs = tensors()
         .map(|t| TensorSpec {
             name: t.name.clone(),
             ty: t.ty,
             dims: t.dims.clone(),
         })
         .collect();
-    let mut writer = GgufWriter::new(std::fs::File::create(dest).unwrap(), &meta, specs).unwrap();
-    for t in g.tensors() {
+    let mut writer = GgufWriter::new(std::fs::File::create(dest).unwrap(), meta, specs).unwrap();
+    for t in tensors() {
         let mut raw = g.raw_bytes(&t.name).unwrap();
-        if constant && t.name.ends_with(".attn_gate.weight") {
-            raw.fill(0);
-        }
+        edit(&t.name, &mut raw);
         writer.write_tensor(&raw).unwrap();
     }
     writer.finish().unwrap();
+}
+
+#[test]
+fn fold_gates_distinct_channel_gains_preserve_directional_slope_and_reload_bits() {
+    const WIDTH: usize = 32;
+    const HEAD_DIM: usize = 8;
+    const GATE_LOGITS: [f32; 4] = [0.0, -1.098_612_3, -1.945_910_2, 32.0];
+    const GAINS: [f32; 4] = [0.5, 0.25, 0.125, 1.0];
+    let gate_index = |channel: usize| (channel + channel / HEAD_DIM) % GAINS.len();
+    let dir = TmpPath::dir("fold-gates-distinct", "work");
+    let source = dir.join("source.gguf");
+    let calibrated = dir.join("calibrated.gguf");
+    let input = dir.join("input.gguf");
+    let calib = calibration(&dir);
+    write_synth_muse_gguf(&source, &SynthMuseOpts::dense());
+    copy_with_calibratable_gates(&source, &calibrated, true);
+    let g = Gguf::open(&calibrated, Device::Cpu).unwrap();
+    let mut meta = g.header().metadata.clone();
+    let (_, eps) = meta
+        .iter_mut()
+        .find(|(key, _)| key == "muse-glimmer.attention.layer_norm_rms_epsilon")
+        .unwrap();
+    // The layer-zero norm inputs have unit mean square, so 1 + eps rounds to 1.
+    *eps = Value::F32(1.0 / 67_108_864.0);
+    let weights: Vec<f32> = (0..WIDTH * WIDTH)
+        .map(|i| ((3 * (i / WIDTH) + i % WIDTH) % 17 + 1) as f32 / 32.0)
+        .collect();
+    rewrite_gguf(&g, &input, &meta, None, |name, raw| {
+        for (i, cell) in raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let row = i / WIDTH;
+            let col = i % WIDTH;
+            let value = match name {
+                // Vary embeddings by token while keeping channel zero at +1.
+                "token_embd.weight" if col != 0 && (row + col).is_multiple_of(3) => -1.0,
+                "token_embd.weight" | "blk.0.attn_norm.weight" => 1.0,
+                "blk.0.attn_gate.weight" if col == 0 => GATE_LOGITS[gate_index(row)],
+                "blk.0.attn_gate.weight" => 0.0,
+                "blk.0.attn_output.weight" => weights[i],
+                _ => return,
+            };
+            cell.copy_from_slice(&value.to_le_bytes());
+        }
+    });
+    let expected: Vec<u8> = weights
+        .iter()
+        .enumerate()
+        .flat_map(|(i, w)| (w * GAINS[gate_index(i % WIDTH)]).to_le_bytes())
+        .collect();
+    let gate_logits: Vec<f32> = (0..WIDTH).map(|c| GATE_LOGITS[gate_index(c)]).collect();
+    // A centered difference of W(g .* x) with a signed dyadic perturbation.
+    let h = 1.0 / 16.0;
+    let x = [0.25; WIDTH];
+    let direction: Vec<f32> = (0..WIDTH).map(|c| (c as f32 - 16.0) / 32.0).collect();
+    let projected = |step: f32| {
+        let sample: Vec<_> = x
+            .iter()
+            .zip(&direction)
+            .map(|(x, d)| x + step * d)
+            .collect();
+        let gated =
+            reference::muse::attn_gate_row(&sample, &gate_logits, reference::dtype::Dtype::F32);
+        weights
+            .as_chunks::<WIDTH>()
+            .0
+            .iter()
+            .map(|row| row.iter().zip(&gated).map(|(w, v)| w * v).sum::<f32>())
+            .collect::<Vec<_>>()
+    };
+    let plus = projected(h);
+    let minus = projected(-h);
+    let slope: Vec<_> = plus
+        .iter()
+        .zip(minus)
+        .map(|(p, m)| (p - m) / (2.0 * h))
+        .collect();
+    let tokens = Tokenizer::from_gguf(&Gguf::open(&input, Device::Cpu).unwrap())
+        .unwrap()
+        .encode(CORPUS, false)
+        .unwrap();
+    for device in [Device::Cpu, Device::Gpu] {
+        let out = dir.join(format!("{device:?}.gguf"));
+        let report = fold_gates_path(
+            &input,
+            Some(&out),
+            &calib,
+            device,
+            FoldOptions {
+                max_layers: Some(1),
+                ..FoldOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].layer, 0);
+        assert!(report[0].kl.accepted);
+        assert_eq!(report[0].variance.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(report[0].kl.delta.to_bits(), 0.0_f64.to_bits());
+        let written = Gguf::open(&out, device).unwrap();
+        assert!(written.info("blk.0.attn_gate.weight").is_none());
+        assert_eq!(
+            written.raw_bytes("blk.0.attn_output.weight").unwrap(),
+            expected
+        );
+        let before = Gguf::open(&input, device).unwrap().load_model().unwrap();
+        let after = written.load_model().unwrap();
+        let d = Array::from_slice(&direction, &[1, WIDTH], device).unwrap();
+        let folded_slope = after.layers[0]
+            .attn()
+            .unwrap()
+            .o
+            .forward(&d)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        assert_eq!(slope, folded_slope);
+        assert_checkpoint_parity(&before, &after, &tokens);
+    }
+    no_staging_files(&dir);
+}
+
+#[test]
+fn fold_gates_gguf_rejects_malformed_or_contradictory_flags() {
+    let dir = TmpPath::dir("fold-gates-flags", "work");
+    let source = dir.join("source.gguf");
+    write_synth_muse_gguf(&source, &SynthMuseOpts::dense());
+    let g = Gguf::open(&source, Device::Cpu).unwrap();
+    let key = "muse-glimmer.attention.attn_gate_folded";
+    let gate = "blk.0.attn_gate.weight";
+    for (i, (value, omit, expected)) in [
+        (
+            Value::Array(ArrayValue::I32(vec![0; 4])),
+            None,
+            Error::Format(format!("{key}: expected 4 booleans")),
+        ),
+        (
+            Value::Array(ArrayValue::Bool(vec![false; 3])),
+            None,
+            Error::Format(format!("{key}: expected 4 booleans")),
+        ),
+        (
+            Value::Array(ArrayValue::Bool(vec![true, false, false, false])),
+            None,
+            Error::Format(format!("{key}: folded layer 0 still contains {gate}")),
+        ),
+        (
+            Value::Array(ArrayValue::Bool(vec![false; 4])),
+            Some(gate),
+            Error::InvalidArgument(format!("no tensor named {gate:?}")),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut meta = g.header().metadata.clone();
+        meta.push((key.into(), value));
+        let malformed = dir.join(format!("malformed-{i}.gguf"));
+        rewrite_gguf(&g, &malformed, &meta, omit, |_, _| {});
+        let result = Gguf::open(malformed, Device::Cpu).and_then(|g| g.load_model());
+        assert_eq!(result.err(), Some(expected));
+    }
 }
 
 fn logits(model: &LlamaModel, tokens: &[u32]) -> Vec<f32> {
@@ -360,10 +531,27 @@ fn tiny_qwen35(dir: &Path, malformed_aux: bool) {
 
 #[test]
 fn fold_gates_hf_sharded_qwen35_reloads_with_per_layer_gate_state() {
+    for index in ["indexed", "unindexed", "stale"] {
+        assert_hf_fold_reload(index);
+    }
+}
+
+fn assert_hf_fold_reload(index_kind: &str) {
     let dir = TmpPath::dir("fold-gates-hf", "work");
     let input = dir.join("source");
     let out = dir.join("out");
     tiny_qwen35(&input, false);
+    let input_index = input.join("model.safetensors.index.json");
+    match index_kind {
+        "indexed" => {}
+        "unindexed" => std::fs::remove_file(&input_index).unwrap(),
+        "stale" => std::fs::write(
+            &input_index,
+            r#"{"weight_map":{"ghost.weight":"missing.safetensors"}}"#,
+        )
+        .unwrap(),
+        _ => unreachable!(),
+    }
     let calib = calibration(&dir);
     let tokens = Tokenizer::from_file(input.join("tokenizer.json"))
         .unwrap()
@@ -374,6 +562,15 @@ fn fold_gates_hf_sharded_qwen35_reloads_with_per_layer_gate_state() {
         max_layers: Some(1),
         ..FoldOptions::default()
     };
+    let shard = input.join("model-00002-of-00002.safetensors");
+    let err = fold_gates_path(&input, Some(&shard), &calib, Device::Cpu, options).unwrap_err();
+    assert_eq!(
+        err,
+        Error::InvalidArgument(format!(
+            "output {} is one of the input files",
+            shard.display()
+        ))
+    );
     let dry = fold_gates_path(
         &input,
         Some(&out),
@@ -405,24 +602,82 @@ fn fold_gates_hf_sharded_qwen35_reloads_with_per_layer_gate_state() {
         [16, 8]
     );
     let index = rustymetal::json::parse_bytes(&std::fs::read(hf_index).unwrap()).unwrap();
+    let meta = index.get("metadata").unwrap();
     assert_eq!(
-        index
-            .get("metadata")
-            .unwrap()
-            .get("revision")
-            .unwrap()
-            .as_str(),
-        Some("test")
+        meta.get("revision").and_then(|v| v.as_str()),
+        (index_kind == "indexed").then_some("test")
     );
-    assert_eq!(
-        index.get("weight_map").unwrap().as_object().unwrap().len(),
-        34
-    );
+    let map = index.get("weight_map").unwrap();
+    assert_eq!(map.as_object().unwrap().len(), 34);
+    let mut total = 0;
+    for shard in [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ] {
+        let reader = StreamReader::open(out.join(shard)).unwrap();
+        for tensor in reader.tensors() {
+            assert_eq!(map.get(&tensor.name).unwrap().as_str(), Some(shard));
+            total += tensor.byte_len() as u64;
+        }
+    }
+    assert_eq!(meta.get("total_size").unwrap().as_u64(), Some(total));
     let reloaded = LlamaModel::load(&out, Device::Cpu).unwrap();
     assert!(!reloaded.layers[1].attn().unwrap().output_gate);
     assert!(reloaded.layers[2].attn().unwrap().output_gate);
     assert_checkpoint_parity(&base, &reloaded, &tokens);
     no_staging_files(&dir);
+}
+
+#[test]
+fn fold_gates_ratchet_rejects_large_offset_kl_under_each_default_limit() {
+    let dir = TmpPath::dir("fold-gates-ratchet-offset", "work");
+    let input = dir.join("source");
+    tiny_qwen35(&input, false);
+    let mut model = LlamaModel::load(input, Device::Cpu).unwrap();
+    let high = 18_014_398_509_481_984.0_f32; // 2^54
+    let baseline = [high, 0.0];
+    let edited = [high, high];
+    let head = |bias: &[f32; 2]| Linear::Dense {
+        w: Array::from_slice(&[0.0; 16], &[2, 8], Device::Cpu).unwrap(),
+        bias: Some(Array::from_slice(bias, &[2], Device::Cpu).unwrap()),
+    };
+    let tokens = [vec![0, 1]];
+    let ln2 = std::f64::consts::LN_2.to_bits();
+    let defaults = KlLimits::default();
+    for limits in [
+        defaults,
+        KlLimits {
+            per_layer: defaults.per_layer,
+            cumulative: 1.0,
+        },
+        KlLimits {
+            per_layer: 1.0,
+            cumulative: defaults.cumulative,
+        },
+    ] {
+        model.lm_head = Some(head(&baseline));
+        assert_eq!(logits(&model, &tokens[0]), baseline.repeat(2));
+        let mut ratchet = Ratchet::new(&model, &tokens, limits).unwrap();
+        let trial = ratchet
+            .try_layer(
+                &mut model,
+                |m| Ok(m.lm_head.replace(head(&edited))),
+                |m, previous| m.lm_head = previous,
+            )
+            .unwrap();
+        assert_eq!(trial.cumulative.to_bits(), ln2);
+        assert_eq!(trial.delta.to_bits(), ln2);
+        assert!(!trial.accepted);
+        assert_eq!(logits(&model, &tokens[0]), baseline.repeat(2));
+    }
+    model.lm_head = Some(head(&edited));
+    assert_eq!(logits(&model, &tokens[0]), edited.repeat(2));
+    let mut ratchet = Ratchet::new(&model, &tokens, defaults).unwrap();
+    let identity = ratchet
+        .try_layer(&mut model, |_| Ok(()), |_, ()| panic!("identity must pass"))
+        .unwrap();
+    assert!(identity.accepted);
+    assert_eq!(identity.cumulative.to_bits(), 0.0_f64.to_bits());
 }
 
 #[test]
