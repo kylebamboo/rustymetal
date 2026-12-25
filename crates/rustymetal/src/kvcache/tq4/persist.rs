@@ -274,6 +274,59 @@ pub(crate) fn read_layers_v2<R: Read>(
     Ok((layers, false))
 }
 
+pub(crate) const TAG_SEALED: u8 = 3;
+
+pub(crate) fn write_sealed<W: Write>(w: &mut StateWriter<W>, k: &super::sealed::SealedPlane, v: &super::sealed::SealedPlane) -> Result<()> {
+    w.u8(TAG_SEALED)?;
+    w.usize(k.sealed_len)?;
+    w.usize(k.tail_len)?;
+    w.u8(k.width as u8)?;
+    w.u8(v.width as u8)?;
+    for p in [k, v] {
+        for a in p.arrays() {
+            w.array(Some(a), None)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_sealed<R: Read>(
+    r: &mut StateReader<R>, device: Device, quant: Option<KvQuant>, len: usize,
+) -> Result<KvLayer> {
+    use reference::tq4::{SEAL_ROWS, SINK_ROWS, TAIL_ROWS};
+    let bad = || Error::Format("KV state: invalid sealed profile or plane geometry".into());
+    let (kw, vw) = quant.and_then(KvQuant::sealed_widths).ok_or_else(bad)?;
+    let (sealed_len, tail_len) = (r.usize()?, r.usize()?);
+    if !sealed_len.is_multiple_of(SEAL_ROWS) || tail_len > TAIL_ROWS
+        || sealed_len.checked_add(tail_len) != Some(len.saturating_sub(SINK_ROWS))
+        || r.u8()? != kw as u8 || r.u8()? != vw as u8
+    {
+        return Err(bad());
+    }
+    let mut take = |width: reference::tq4::CodeWidth| -> Result<super::sealed::SealedPlane> {
+        let mut read = || r.kv_array(device, None)?.ok_or_else(bad);
+        let (sinks, qs, meta, blk_mean, tail) = (read()?, read()?, read()?, read()?, read()?);
+        let &[1, h, SINK_ROWS, d] = sinks.shape() else { return Err(bad()); };
+        let &[1, _, rows, _] = qs.shape() else { return Err(bad()); };
+        if h == 0 || reference::tq4::check_head_dim(d).is_err() || rows < sealed_len
+            || rows == 0 || !rows.is_multiple_of(SEAL_ROWS)
+            || qs.shape() != [1, h, rows, d * width as usize / 32] || qs.dtype() != Dtype::U32
+            || meta.shape() != [1, h, rows, d / BLOCK] || meta.dtype() != Dtype::F16
+            || blk_mean.shape() != [1, h, rows / SEAL_ROWS, d] || blk_mean.dtype() != Dtype::F16
+            || tail.shape() != [1, h, TAIL_ROWS, d] || tail.dtype() != sinks.dtype()
+            || !matches!(sinks.dtype(), Dtype::F16 | Dtype::BF16)
+        {
+            return Err(bad());
+        }
+        Ok(super::sealed::SealedPlane { sinks, qs, meta, blk_mean, tail, sealed_len, tail_len, width, fresh: None })
+    };
+    let (k, v) = (take(kw)?, take(vw)?);
+    if k.sinks.shape() != v.sinks.shape() || k.sinks.dtype() != v.sinks.dtype() || k.qs.shape()[2] != v.qs.shape()[2] {
+        return Err(bad());
+    }
+    Ok((KvPlane::Sealed(k), KvPlane::Sealed(v)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::tiny_gqa_model;
@@ -522,57 +575,4 @@ mod tests {
         }
         Ok(())
     }
-}
-
-pub(crate) const TAG_SEALED: u8 = 3;
-
-pub(crate) fn write_sealed<W: Write>(w: &mut StateWriter<W>, k: &super::sealed::SealedPlane, v: &super::sealed::SealedPlane) -> Result<()> {
-    w.u8(TAG_SEALED)?;
-    w.usize(k.sealed_len)?;
-    w.usize(k.tail_len)?;
-    w.u8(k.width as u8)?;
-    w.u8(v.width as u8)?;
-    for p in [k, v] {
-        for a in p.arrays() {
-            w.array(Some(a), None)?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn read_sealed<R: Read>(
-    r: &mut StateReader<R>, device: Device, quant: Option<KvQuant>, len: usize,
-) -> Result<KvLayer> {
-    use reference::tq4::{SEAL_ROWS, SINK_ROWS, TAIL_ROWS};
-    let bad = || Error::Format("KV state: invalid sealed profile or plane geometry".into());
-    let (kw, vw) = quant.and_then(KvQuant::sealed_widths).ok_or_else(bad)?;
-    let (sealed_len, tail_len) = (r.usize()?, r.usize()?);
-    if !sealed_len.is_multiple_of(SEAL_ROWS) || tail_len > TAIL_ROWS
-        || sealed_len.checked_add(tail_len) != Some(len.saturating_sub(SINK_ROWS))
-        || r.u8()? != kw as u8 || r.u8()? != vw as u8
-    {
-        return Err(bad());
-    }
-    let mut take = |width: reference::tq4::CodeWidth| -> Result<super::sealed::SealedPlane> {
-        let mut read = || r.kv_array(device, None)?.ok_or_else(bad);
-        let (sinks, qs, meta, blk_mean, tail) = (read()?, read()?, read()?, read()?, read()?);
-        let &[1, h, SINK_ROWS, d] = sinks.shape() else { return Err(bad()); };
-        let &[1, _, rows, _] = qs.shape() else { return Err(bad()); };
-        if h == 0 || reference::tq4::check_head_dim(d).is_err() || rows < sealed_len
-            || rows == 0 || !rows.is_multiple_of(SEAL_ROWS)
-            || qs.shape() != [1, h, rows, d * width as usize / 32] || qs.dtype() != Dtype::U32
-            || meta.shape() != [1, h, rows, d / BLOCK] || meta.dtype() != Dtype::F16
-            || blk_mean.shape() != [1, h, rows / SEAL_ROWS, d] || blk_mean.dtype() != Dtype::F16
-            || tail.shape() != [1, h, TAIL_ROWS, d] || tail.dtype() != sinks.dtype()
-            || !matches!(sinks.dtype(), Dtype::F16 | Dtype::BF16)
-        {
-            return Err(bad());
-        }
-        Ok(super::sealed::SealedPlane { sinks, qs, meta, blk_mean, tail, sealed_len, tail_len, width, fresh: None })
-    };
-    let (k, v) = (take(kw)?, take(vw)?);
-    if k.sinks.shape() != v.sinks.shape() || k.sinks.dtype() != v.sinks.dtype() || k.qs.shape()[2] != v.qs.shape()[2] {
-        return Err(bad());
-    }
-    Ok((KvPlane::Sealed(k), KvPlane::Sealed(v)))
 }
