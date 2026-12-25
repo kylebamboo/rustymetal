@@ -58,7 +58,8 @@ impl LoraAdapter {
         }
         let alpha = g.get("adapter.lora.alpha").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let permuted = matches!(meta_str("general.architecture").as_deref(), Some("llama" | "mistral3" | "ministral3"));
-        let c = &model.config;
+        let c = model.adapter_config();
+        let c = &*c;
         let mut pairs: Vec<[[Option<Array>; 2]; Module::COUNT]> = (0..c.num_layers).map(|_| Default::default()).collect();
         for t in g.tensors() {
             let (base, which) = if let Some(b) = t.name.strip_suffix(".lora_a") {
@@ -95,7 +96,7 @@ impl LoraAdapter {
                 match mods[m.index()].clone() {
                     [None, None] => {}
                     [Some(a), Some(b)] => {
-                        let (fin, fout) = m.dims_at(c, i);
+                        let (fin, fout) = m.dims_for_model(model, i);
                         let r = a.shape().first().copied().unwrap_or(0);
                         if r == 0 || a.shape() != [r, fin].as_slice() || b.shape() != [fout, r].as_slice() {
                             return Err(ctx(format!(
@@ -140,6 +141,6 @@ impl LoraAdapter {
             target_modules: Targets::Modules(targets),
             ..LoraConfig::default()
         };
-        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved: Vec::new(), prefix: peft_prefix(model), id: next_adapter_id() })
+        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved: Vec::new(), prefix: peft_prefix(model), id: next_adapter_id(), looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
     }
 }

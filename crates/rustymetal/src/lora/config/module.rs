@@ -203,4 +203,19 @@ impl Module {
         }
         self.dims(c)
     }
+
+    /// `(in, out)` features at block `layer` of `model`, reading live per-layer `a.output_gate`
+    /// for [`Module::Q`] so both full and partially gate-folded MiniCPM 5 checkpoints stay
+    /// drift-free without mutating [`Config`].
+    pub fn dims_for_model(self, model: &crate::nn::LlamaModel, layer: usize) -> (usize, usize) {
+        let c = &model.config;
+        if matches!(self, Module::Q)
+            && let Some(a) = model.layers.get(layer).and_then(|l| l.attn())
+        {
+            let hd = c.layer_attn.as_ref().and_then(|v| v.get(layer)).map_or(c.head_dim, |la| la.head_dim);
+            let q = c.num_heads * hd;
+            return (c.hidden_size, if a.output_gate { 2 * q } else { q });
+        }
+        self.dims_at(c, layer)
+    }
 }

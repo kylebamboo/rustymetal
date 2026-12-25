@@ -323,8 +323,9 @@ impl Ia3Config {
     }
 }
 
-pub(crate) fn want_ia3_shape(c: &Config, layer: usize, m: Module, is_ffn: bool) -> Vec<usize> {
-    let (fin, fout) = m.dims_at(c, layer);
+pub(crate) fn want_ia3_shape(model: &LlamaModel, layer: usize, m: Module, is_ffn: bool) -> Vec<usize> {
+    let c = &model.config;
+    let (fin, fout) = m.dims_for_model(model, layer);
     let pair = if is_ffn { [1, fin] } else { [fout, 1] };
     if m.is_moe_expert(c, layer) {
         let e = c.moe.as_ref().map_or(0, |mc| mc.num_experts);
@@ -421,7 +422,8 @@ impl LoraAdapter {
         if model.is_f32_residual() {
             return Err(Error::Unsupported("IA3 is not supported on --f32-residual models".into()));
         }
-        let c = &model.config;
+        let c = model.adapter_config();
+        let c = &*c;
         super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
         config.validate(c)?;
         let dev = model.device;
@@ -436,7 +438,7 @@ impl LoraAdapter {
                     continue;
                 }
                 let is_ffn = config.is_feedforward_at(c, i, m);
-                let shape = want_ia3_shape(c, i, m, is_ffn);
+                let shape = want_ia3_shape(model, i, m, is_ffn);
                 let l = Array::scalar(init_val, dev)?.try_broadcast_to(&shape)?.try_contiguous()?;
                 slots[m.index()] = Some(LoraLayer::build(
                     empty.clone(),
@@ -470,7 +472,7 @@ impl LoraAdapter {
             .collect();
         crate::eval(&all_eval)?;
         let lora_cfg = config.as_lora_selector();
-        Ok(LoraAdapter { config: lora_cfg, ia3_cfg: Some(config), layers, saved, prefix: peft_prefix(model), id })
+        Ok(LoraAdapter { config: lora_cfg, ia3_cfg: Some(config), layers, saved, prefix: peft_prefix(model), id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
     }
 }
 
@@ -567,7 +569,8 @@ fn strip_ia3_suffix(rest: &str) -> Option<&str> {
 
 pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bool) -> Result<LoraAdapter> {
     let ia3_cfg = Ia3Config::from_json(j)?;
-    let c = &model.config;
+    let c = model.adapter_config();
+    let c = &*c;
     super::config::refuse_gemma4_expert_targets(model, &ia3_cfg.target_modules)?;
     ia3_cfg.validate(c)?;
     let saved_kinds = saved::resolve(&ia3_cfg.modules_to_save, model)?;
@@ -616,7 +619,7 @@ pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bo
                 return Err(fmt(format!("tensor {name:?} is not targeted")));
             }
             let is_ffn = ia3_cfg.is_feedforward_at(c, layer, m);
-            let want3 = want_ia3_shape(c, layer, m, is_ffn);
+            let want3 = want_ia3_shape(model, layer, m, is_ffn);
             let want2 = [want3[1], want3[2]];
             let t = st.get(name)?;
             if t.shape() != want2 || !t.dtype().is_float() {
@@ -647,7 +650,7 @@ pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bo
             return Err(fmt(format!("tensor {name:?} does not match targeted model layout")));
         }
         let is_ffn = ia3_cfg.is_feedforward_at(c, layer, m);
-        let want = want_ia3_shape(c, layer, m, is_ffn);
+        let want = want_ia3_shape(model, layer, m, is_ffn);
         let t = st.get(name)?;
         if t.shape() != want.as_slice() || !t.dtype().is_float() {
             return Err(fmt(format!("tensor {name:?} has shape {:?}, expected {want:?}", t.shape())));
@@ -707,5 +710,5 @@ pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bo
         .chain(saved.iter().map(|s| &s.master))
         .collect();
     crate::eval(&all_eval)?;
-    Ok(LoraAdapter { config: ia3_cfg.as_lora_selector(), ia3_cfg: Some(ia3_cfg), layers, saved, prefix, id })
+    Ok(LoraAdapter { config: ia3_cfg.as_lora_selector(), ia3_cfg: Some(ia3_cfg), layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
 }

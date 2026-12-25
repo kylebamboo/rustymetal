@@ -152,6 +152,17 @@ fn moe_forward_adapted(
             .try_broadcast_to(&[t, moe.top_k, d])?
             .try_binary(&w.try_reshape(&[t, moe.top_k, 1])?, BinaryOp::Mul)?;
         (idx, w, hb)
+    } else if moe.v3_routing.is_active() || moe.exp_probs_b.is_some() {
+        let (idx, w) = crate::moe::route_v3(
+            &logits,
+            moe.top_k,
+            moe.norm_topk_prob,
+            &moe.v3_routing,
+            moe.exp_probs_b.as_ref(),
+            dt,
+        )?;
+        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
+        (idx, w, hb)
     } else {
         let (idx, w) = crate::moe::route(&logits, moe.top_k, moe.norm_topk_prob, dt)?;
         let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;

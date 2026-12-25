@@ -72,9 +72,13 @@ impl ActiveAdapter<'_> {
         }
     }
 
-    /// The adapter of `module` in block `layer`, if any.
+    /// The adapter of `module` in block `layer`, if any (wraps logical `layer % phys` on looped
+    /// weight-tied Nanbeige models).
     pub fn get(&self, layer: usize, module: Module) -> Option<&LoraLayer> {
-        self.adapter().and_then(|a| a.get(layer, module))
+        self.adapter().and_then(|a| {
+            let idx = a.looped_phys.filter(|&p| p > 0).map_or(layer, |p| layer % p);
+            a.get(idx, module)
+        })
     }
 
     pub fn is_some(&self) -> bool {
@@ -108,6 +112,20 @@ impl LlamaModel {
         Ok(())
     }
 
+    /// Effective decoder [`crate::nn::Config`] for adapter layer indexing: uses physical
+    /// `nb.phys_layers` on looped Nanbeige models (whose `self.config.num_layers` is the logical
+    /// KV slot count), and borrows `&self.config` unchanged for every other architecture.
+    pub(crate) fn adapter_config(&self) -> std::borrow::Cow<'_, crate::nn::Config> {
+        if let Some(nb) = self.nanbeige
+            && self.config.num_layers != nb.phys_layers
+        {
+            let mut c = self.config.clone();
+            c.num_layers = nb.phys_layers;
+            return std::borrow::Cow::Owned(c);
+        }
+        std::borrow::Cow::Borrowed(&self.config)
+    }
+
     /// `Unsupported` naming the architecture where an adapter cannot even be built, loaded, installed or
     /// merged (Nemotron-H: its blocks are not in `layers`); checked before the `--f32-residual` refusal
     /// so the message names the architecture. The other architectures that skip adapters in their
@@ -118,10 +136,8 @@ impl LlamaModel {
         match self.arch_id() {
             ArchId::NemotronH | ArchId::Lfm2 => Err(Error::Unsupported(format!("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on {} models", self.nh_label()))),
             ArchId::NemoChonk => Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on NemoChonk models".into())),
-            ArchId::MiniCpm5 => Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on MiniCPM5 (gated attention) models".into())),
-            ArchId::Nanbeige => Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on looped Nanbeige models (one weight set serves several logical layers)".into())),
-            ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::Qwen4 | ArchId::Llama4
-            | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4
+            ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::MiniCpm5 | ArchId::Qwen4 | ArchId::Llama4
+            | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4 | ArchId::Nanbeige
             | ArchId::DeepSeek2 | ArchId::Glm5 | ArchId::GptOss => Ok(()),
         }
     }
@@ -132,14 +148,11 @@ impl LlamaModel {
         use crate::nn::ArchId;
         match self.arch_id() {
             ArchId::DeepSeek2 => Some("DeepSeek2/GLM-4.7"),
-            ArchId::GptOss => Some("gpt-oss"),
             ArchId::Glm5 => Some(self.hybrid_arch_label()),
             ArchId::NemotronH | ArchId::Lfm2 => Some(self.nh_label()),
             ArchId::NemoChonk => Some("NemoChonk"),
-            ArchId::Nanbeige => Some("Nanbeige (looped shared layers)"),
-            ArchId::MiniCpm5 => Some("MiniCPM5 (gated attention)"),
-            ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::Qwen4 | ArchId::Llama4
-            | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4 => None,
+            ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::MiniCpm5 | ArchId::Qwen4 | ArchId::Llama4
+            | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4 | ArchId::GptOss | ArchId::Nanbeige => None,
         }
     }
 }

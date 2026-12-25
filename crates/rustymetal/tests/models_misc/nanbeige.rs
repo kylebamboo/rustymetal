@@ -99,7 +99,7 @@ fn edits_that_assume_one_weight_set_per_layer_are_refused() {
     let bundle = DirectionBundle { hidden_size: m.config.hidden_size, layers: vec![] };
     names(excise_model(&mut m, &bundle, &ExciseConfig::dense_default(4)).map(drop), "excise_model");
     names(to_rank1_lora(&m, &bundle, &Rank1LoraConfig::default_for(4)).map(drop), "to_rank1_lora");
-    assert!(m.adapter_unsupported_arch().is_some_and(|a| a.contains("Nanbeige")));
+    assert_eq!(m.adapter_unsupported_arch(), None);
 }
 
 fn fixture_bytes(name: &str) -> Vec<u8> {
@@ -144,13 +144,16 @@ fn gguf_tokenizer_matches_reference_ids() {
     assert!(bad.is_empty(), "{} of {} differ:\n{}", bad.len(), cases.len(), bad.join("\n"));
 }
 
-/// Building an adapter fails up front, naming the architecture.
+/// Building an adapter succeeds with physical (weight-tied) layer count, while `merge_into`
+/// stays fail-closed on GGUF looped stacks.
 #[test]
-fn adapters_are_refused_up_front() {
+fn adapters_build_with_physical_layer_count() {
     let _g = serial();
-    let m = Gguf::open(fixture("model.gguf"), Device::Cpu).unwrap().load_model().unwrap();
-    let e = rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default()).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("Nanbeige"), "{e}");
+    let mut m = Gguf::open(fixture("model.gguf"), Device::Cpu).unwrap().load_model().unwrap();
+    let ad = rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default()).unwrap();
+    assert_eq!(ad.num_layers(), m.layers.len());
+    let err = ad.merge_into(&mut m, None).unwrap_err();
+    assert!(matches!(err, rustymetal::Error::Unsupported(ref msg) if msg.contains("Nanbeige")), "{err:?}");
 }
 
 /// Cacheless `hidden_states` matches cached Exact prefill (activation-dtype KV store) `0-ULP`

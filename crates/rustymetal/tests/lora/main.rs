@@ -29,6 +29,7 @@ mod io_load_boundaries;
 mod loss_grad;
 mod modules_to_save;
 mod real;
+mod tier0_unlocks;
 mod training;
 
 const V: usize = 96;
