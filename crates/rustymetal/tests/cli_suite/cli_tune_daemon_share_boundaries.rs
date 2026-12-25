@@ -494,15 +494,67 @@ fn generate_with_additive_lora_skips_cached_inline_mtp_depth() {
 }
 
 #[test]
-fn serve_cli_slots_override_models_config_before_validation() {
+fn explicit_serve_knobs_override_tune_cache_in_each_config_mode() {
+    use rustymetal::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
+
     let root = TmpPath::dir("rmx_cli_boundaries", "serve-tune");
+    let model_path = root.join("model");
+    write_tiny_model(&model_path);
+    let inventory = ModelByteInventory::from_path(&model_path).unwrap();
+    write_tune_profile_atomic(&root.join("cache/rustymetal/tune_profile.json"), &TuneProfileEntry {
+        key: current_tune_profile_key(&inventory, ServeProfile::Auto),
+        t1_thresholds: T1Thresholds { t1_gemm_min_m: 12, ..T1Thresholds::DEFAULT },
+        serve_knobs: ServeKnobs {
+            slots: 4, prefill_chunk: 64, profile: "team".into(), ..Default::default()
+        },
+        updated_unix_secs: 1,
+    }).unwrap();
+
     let models = root.join("models.json");
-    let run = |file_slots, cli_slots: &str| {
-        fs::write(&models, format!(r#"{{"defaults":{{"slots":{file_slots}}},"models":[{{"path":"missing.gguf"}}]}}"#)).unwrap();
-        let result = isolated_cli(&root).args(["serve", "--port", "0", "--models-config"]).arg(&models)
-            .args(["--slots", cli_slots]).output().unwrap();
-        String::from_utf8(result.stderr).unwrap()
-    };
-    assert!(run(1, "0").contains("--slots must be >= 1"));
-    assert!(run(0, "1").contains("missing.gguf"));
+    let model_json = json::Json::String(model_path.display().to_string()).to_json();
+    fs::write(&models, format!(r#"{{
+        "defaults":{{"ctx_size":256,"slots":2}},
+        "models":[{{"path":{model_json},"prefill_chunk":128,"kv_quant":"none"}}]
+    }}"#)).unwrap();
+    let model = model_path.to_str().unwrap();
+    let alias_model = format!("demo={model}");
+    let models = models.to_str().unwrap();
+
+    let refused = run_with_deadline(isolated_cli(&root)
+        .args(["serve", "--models-config", models, "--slots", "2", "--prefill-chunk", "128"]));
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(!refused.status.success(), "{stderr}");
+    for diagnostic in [r#"--slots (set \"slots\""#, r#"--prefill-chunk (set \"prefill_chunk\""#] {
+        assert!(stderr.contains(diagnostic), "missing {diagnostic:?} in {stderr}");
+    }
+
+    // Each mode protects explicit values while the cache still applies the unpinned profile.
+    let pinned = "serve: applied tune_profile.json (arch=qwen3; t1=custom; serve_knobs: profile=team)";
+    for (mode, args) in [
+        ("single", vec![model, "--ctx-size", "256", "--slots", "2", "--prefill-chunk", "128", "--kv-quant", "none"]),
+        ("alias", vec!["-m", &alias_model, "--ctx-size", "256", "--slots", "2", "--prefill-chunk", "128", "--kv-quant", "none"]),
+        ("models-config", vec!["--models-config", models]),
+        ("unpinned", vec![model, "--ctx-size", "256", "--kv-quant", "none"]),
+    ] {
+        let want = if mode == "unpinned" {
+            "serve: applied tune_profile.json (arch=qwen3; t1=custom; serve_knobs: slots=4, prefill_chunk=64, profile=team)"
+        } else {
+            pinned
+        };
+        let log = root.join(format!("{mode}.log"));
+        let mut child = isolated_cli(&root).args(["serve", "--host", "127.0.0.1", "--port", "0"])
+            .args(args).stdout(Stdio::null()).stderr(fs::File::create(&log).unwrap())
+            .spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            if fs::read_to_string(&log).unwrap().contains("serve: applied tune_profile.json") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        child.wait().unwrap();
+        let stderr = fs::read_to_string(log).unwrap();
+        assert!(stderr.lines().any(|line| line == want), "{mode}: {stderr}");
+    }
 }
