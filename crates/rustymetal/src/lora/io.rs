@@ -403,6 +403,22 @@ impl LoraAdapter {
             .chain(saved.iter().map(|s| &s.master))
             .collect();
         crate::eval(&all_eval)?;
+        for (i, (slots, mags)) in layers.iter().zip(&pending_mag).enumerate() {
+            for (m, (l_opt, mv_opt)) in Module::ALL.into_iter().zip(slots.iter().zip(mags.iter())) {
+                if let Some(l) = l_opt {
+                    let path = m.path_in_at(c, &prefix, i);
+                    validate_finite_f32(&l.a, &format!("{WEIGHTS_FILE}: {PEFT_PREFIX}{path}.lora_A.weight"))?;
+                    validate_finite_f32(&l.b, &format!("{WEIGHTS_FILE}: {PEFT_PREFIX}{path}.lora_B.weight"))?;
+                }
+                if let Some(mv) = mv_opt {
+                    let path = m.path_in_at(c, &prefix, i);
+                    validate_finite_f32(mv, &format!("{WEIGHTS_FILE}: {PEFT_PREFIX}{path}.lora_magnitude_vector"))?;
+                }
+            }
+        }
+        for s in &saved {
+            validate_finite_f32(&s.master, &format!("{WEIGHTS_FILE}: {}", s.kind.peft_name(&prefix)))?;
+        }
         if config.use_dora {
             for ((i, slots), mags) in layers.iter_mut().enumerate().zip(pending_mag) {
                 for (m, mv_opt) in Module::ALL.into_iter().zip(mags) {
@@ -481,6 +497,15 @@ fn parse_name(name: &str, num_layers: usize) -> Option<(usize, Module, usize, bo
 /// text-only `Qwen3_5ForCausalLM`).
 pub(super) fn peft_prefix(model: &LlamaModel) -> String {
     if model.config.language_model_prefix { "model.language_model.".into() } else { "model.".into() }
+}
+
+/// Verify that every element of an evaluated `F32` adapter tensor is finite (`!NaN`, `!±Inf`).
+pub(super) fn validate_finite_f32(arr: &Array, label: &str) -> Result<()> {
+    let vals = arr.to_vec()?;
+    if let Some((idx, &v)) = vals.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(Error::Format(format!("{label}: contains non-finite value {v} at flat index {idx}")));
+    }
+    Ok(())
 }
 
 pub(super) fn write_atomic_text(path: &Path, text: &str) -> Result<()> {
