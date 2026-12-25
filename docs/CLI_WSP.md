@@ -370,6 +370,9 @@ rustymetal wsp export --edits <edits.json|session_state.json|edit.safetensors> \
 | `--scale` / `--loop-scale` / `--coda-scale` / `--mtp-scale` / `--loop-layers` | `1.0` / auto | Same region gain precedence as bundle application. Export scales the resulting delta. |
 | `--include-mtp` | off | Include MTP layers (`layer >= num_hidden_layers`) when present. |
 
+All three formats reject factors that become non-finite during conversion to
+the requested dtype. A finite F32 factor can fail when rounded to BF16.
+
 Column ops may stream selected base columns and pullback tensors. Portable adapters store a
 single float factor delta and can differ from ordered replay. `ProjectColumns`
 pullback is refused on loop-marked and multistream GLM checkpoints before any

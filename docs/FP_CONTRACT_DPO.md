@@ -171,10 +171,11 @@ init adapter and its saved modules. Both modes include any edits already applied
    `dataset_sha256` is the domain-tagged SHA-256 of the tokenized dataset (prompt lengths, chosen and rejected
    token ids) plus `delimiters_sha256`, `tokenizer_sha256` and `pairs_sha256`; `pairs_sha256` chains each
    pair's `pair_digest` (`prompt_len`, chosen ids, rejected ids; every field length-prefixed).
-2. **Content-only keys.** `model_and_tokenizer_sha256` streams each weight shard, `config.json` and
-   `tokenizer.json` (HF directory, `Weights::open_dir` selection order) or the single `.gguf` file in 1 MiB
-   chunks with a length-prefixed `(name, length)` frame — no path or mtime, so a copied model hits the cache
-   and a changed file does not. `init_adapter_sha256` streams `adapter_config.json` and
+2. **Content-only keys.** For HF directories, `model_and_tokenizer_sha256` streams the
+   files selected by the `Weights::open_dir` rules, `config.json`, and `tokenizer.json` in 1 MiB
+   chunks, framing each with its relative name and byte length. For GGUF, it hashes the single
+   file once, then derives the two digests from its length and digest under separate domain tags.
+   Absolute paths and mtimes are excluded. `init_adapter_sha256` streams `adapter_config.json` and
    `adapter_model.safetensors` (or `"none"` without `--init-adapter`). The attached mode requires
    an init-adapter digest. `wsp_patch_sha256` defaults to `"none"`. Library callers supplying
    an applied WSP patch must set the content digest with `with_wsp_patch_sha256`.
@@ -204,8 +205,8 @@ init adapter and its saved modules. Both modes include any edits already applied
    scalar values by `char_indices` (never a byte index), so non-ASCII metadata cannot panic.
    The Safetensors reader rejects a short header, malformed header JSON, or a tensor range extending
    past the data section with `Error::Format`. Cache read errors include the cache path and
-   `--cache-ref-logprobs` in the diagnostic. Existing caches without `wsp_patch_sha256` require
-   explicit regeneration with `--rewrite-ref-logprobs`.
+   `--cache-ref-logprobs` in the diagnostic. Regenerate older caches missing a required metadata
+   field such as `wsp_patch_sha256` with `--rewrite-ref-logprobs`.
 5. **Trainer binding.** `DpoTrainer::with_ref_cache(ref_w, ref_l)` accepts only `PreferenceLossKind::Dpo`,
    `F32` 1-D arrays of equal non-zero length on one device matching the model and optimizer, and finite
    values. Once installed, `step_batch_indexed` / `accumulate_indexed` / `step_accum_indexed` gather the
@@ -222,26 +223,28 @@ init adapter and its saved modules. Both modes include any edits already applied
    and `--cache-ref-logprobs FILE`. Whenever both an init adapter and a cache are requested,
    the CLI loads the adapter from a private snapshot of its config and weights and uses the
    same snapshot's digest for the cache key. A digest mismatch during capture returns `Error::Io`.
-   Before accessing a cache for either reference mode, the CLI checks the scheduled micro-batches
-   when `--batch > 1`, steps are nonzero, and RoPE uses Dynamic NTK scaling. For each side,
-   an input width is the token count minus one. If the maximum width exceeds
-   `max_position_embeddings` and the minimum width is smaller, the padded training forward
-   can use a different RoPE table from the singleton reference forward. The CLI returns
-   `Error::Unsupported` and suggests `--batch 1`.
 
-   For a fresh run with dropout and label smoothing both zero, before the first optimizer
-   update the CLI evaluates the policy loss on the first micro-batch with the corresponding
+   With a positive step count and both dropout and label smoothing set to zero, the CLI
+   evaluates the policy loss before the first optimizer update on the first micro-batch with the corresponding
    cached reference rows. The loss must be finite and satisfy
    `abs(loss0 - f32::consts::LN_2) <= 5e-3`. A mismatch returns `Error::Internal` before
    training or adapter export. The CPU fixture asserts `< 1e-4` for the attached reference
    and verifies the detached reference differs from `ln(2)` by `> 0.05`. T2 CPU/GPU parity
    for the same scoring schedule compares NLL bits (0 ULP).
+8. **Dynamic NTK schedule.** Before cache access in either reference mode, the CLI checks scheduled
+   micro-batches for Dynamic NTK RoPE when batch size and dataset length both exceed one.
+   It checks chosen and rejected widths separately, with input width equal to token count minus
+   one. For each side, unequal widths in the same micro-batch trigger refusal when the largest
+   exceeds `max_position_embeddings`. This includes unequal widths that all exceed the threshold.
+   In those batches, the padded training forward can use a different RoPE table from the
+   singleton reference forward. The check follows the dataset's circular order over
+   `steps * accum` micro-batches and stops once the start offset repeats. The error is
+   `Error::Unsupported` and suggests `--batch 1`.
 
 Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
-`crates/rustymetal/tests/cli_suite/refusals.rs`) pin a 0-ULP live → save → load round trip and GPU ↔ CPU load, 3-step
-training equivalence (loss, rewards, grad norm, final adapter bits) across shuffled orderings, batch sizes,
-`pad_id` and `LOSS_CHUNK_ROWS_FORCE`, the 1-ULP tamper kill, every refusal above, and the CLI
-create/hit/rewrite/corrupt sequence.
+`crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`, and
+`crates/rustymetal/tests/cli_suite/refusals.rs`) cover the 0-ULP round trip and CPU/GPU load,
+training parity, cache validation, and CLI create/hit/rewrite/corrupt cases.
 
 ---
 

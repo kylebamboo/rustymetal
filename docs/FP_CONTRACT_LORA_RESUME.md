@@ -78,8 +78,8 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
      `checkpoint_id` verification.
    - `peft_type`, `peft_experts`, `seed` (explicitly restoring `adapter.config.seed`, which PEFT
      `adapter_config.json` omits), and `dropout_bits` (`f64::to_bits()`).
-   - Save checks `completed_steps == dropout_step == AdamW::steps()`. Resume requires
-     `completed_steps <= lr_schedule.total_steps`, and CLI `--resume` also rejects equality.
+   - Save checks `completed_steps == dropout_step == AdamW::steps()`. Save and load both
+     require `completed_steps <= lr_schedule.total_steps`. CLI `--resume` rejects equality.
    - Dataset cursor & digest: `dataset_sha256` (over `(tokens, mask)`, `raw_mode`, `no_append_eos`,
      `pad_id`, and `ChatDelimiters`), `uses_external_data`, `dataset_len`, `batch`, `accum`,
      `next_example_idx == completed_steps * batch * accum`, `epoch == next_example_idx / dataset_len`,
@@ -112,12 +112,12 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   missing files or mismatched digests. Earlier renames remain in effect if a later rename fails.
 - **Pending accumulation:** Checkpointing refuses any pending `LoraTrainer::accumulate` micro-batches
   via `no_pending()?`.
-- **Save-time optimizer validation:** Before creating the output directory or staging files, save
-  checks that both schedule rates are finite and `0 <= min_lr <= max_lr`. AdamW requires finite
+- **Save-time schedule and optimizer validation:** Before creating the output directory or staging
+  files, save revalidates the schedule with `LrSchedule::new` and returns `Error::InvalidArgument` for
+  `completed_steps > lr_schedule.total_steps`. AdamW requires finite
   `lr` and `weight_decay` at least zero, finite `b1` and `b2` in `[0, 1)`, and finite `eps > 0`.
   Both moment lists must have one F32 tensor per parameter, with each tensor matching its
-  parameter's shape and device. A step count above the schedule length can still be saved
-  by the library when the cursor and dropout count agree. Resume rejects that checkpoint.
+  parameter's shape and device.
 - **WSP provenance guard (`(wsp_mutated, wsp_patch_digest)`):**
   - Save checks `(wsp_mutated, wsp_patch_digest)` immediately after `ad.check_model(model)?` and
     strictly before touching the output directory: `(true, None)` fails closed with

@@ -1462,6 +1462,11 @@ The loader hashes and parses the same byte buffer from one open file.
 
 #### Portable adapter export
 
+- PEFT, GGUF LoRA, and edit-safetensors serialize factors by narrowing F64 to F32
+  and checking both values for finiteness. BF16 output then rounds the F32 value
+  to nearest, ties to even with `f32_to_bf16`, widens the result with `bf16_to_f32`,
+  and rejects a non-finite result with `Error::InvalidArgument` naming the factor.
+  A finite F32 value can overflow at the BF16 rounding step.
 - `export_edits_to_adapter` uses checkpoint metadata and reads selected base columns
   and pullback tensors with no GPU initialization. It guards the destination against
   aliasing the base or edit input and against being inside an HF base directory.

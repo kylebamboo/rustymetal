@@ -377,7 +377,10 @@ source aliases, truncated shard payloads, and destination validation before an a
 The [merge preconditions](FP_CONTRACT_LORA_MERGE.md) cover quantised bases, target dtypes,
 and ownership of installed `modules_to_save` weights.
 The preference contract covers [tokenized input](FP_CONTRACT_DPO.md#3-token-log-probabilities-padding-separation--loss-equations)
-and [reference NLL cache validation and sync-before-rename publication](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs).
+and [reference NLL caching](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs), including
+the init-adapter snapshot, Dynamic NTK batch checks, and sync-before-rename publication.
+[LoRA checkpoint saves](FP_CONTRACT_LORA_RESUME.md#3-streaming-writes-per-file-atomic-replacement--fail-closed-guards)
+reject completed steps above the learning-rate schedule length before staging files.
 
 Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, and AdamW step validation and state commit: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, PEFT warm-start via `--init-adapter`, and save-time schedule and optimizer checks, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
 
@@ -484,7 +487,7 @@ covers DeepSeek2, non-looped GLM-5 and KimiLinear, including architecture-specif
 KDA writeback and the [mHC directional refusal](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
 The WSP contract covers [Nemotron-H and LFM2 Exact probes and residual taps](FP_CONTRACT_WSP.md#51-nemotron-h-and-lfm2-exact-probes-and-residual-taps),
 [session basis validation, pre-detach GLM-5 mHC refusal, and C11 replay admission and cache effects](FP_CONTRACT_WSP.md#112-sessionjson-schema_version-1-0-ulp-bit-semantics--atomic-io-wspstate-wspatomic_io)
-and [checkpoint-wide mHC detection before portable export writes](FP_CONTRACT_WSP.md#portable-adapter-export).
+and [portable export checks for checkpoint-wide mHC and BF16 factor overflow](FP_CONTRACT_WSP.md#portable-adapter-export).
 
 See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
 for dirty weight provenance and C ABI KV-cache invalidation.

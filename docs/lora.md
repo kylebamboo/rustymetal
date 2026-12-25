@@ -29,6 +29,11 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 
 *(Note: `"peft_type": "PREFIX_TUNING"` is refused fail-closed with `Error::Unsupported` because virtual past-KV prefixes are incompatible with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots.)*
 
+For DPO, `--cache-ref-logprobs FILE` caches reference scores from the frozen
+base by default. To score the frozen SFT adapter instead, combine it with
+`--init-adapter DIR` and `--ref-from-init-adapter`.
+[DPO reference cache contract](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs)
+
 ## Quick start
 
 ```
