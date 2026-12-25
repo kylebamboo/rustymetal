@@ -95,6 +95,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- JSON Schema compilation rejects non-null string and numeric bounds alongside
+  `$ref` and on untyped nodes, including inferred objects and arrays.
+  [Grammar contract](docs/FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset)
 - Bounded JSON Schema integers round fractional lower endpoints up and upper
   endpoints down from the exact decimal text. Bounded `number` schemas require
   integral endpoints. [Grammar contract](docs/FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset)

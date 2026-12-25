@@ -503,8 +503,10 @@ sync errors. [Streamed Exact loop tuning](FP_CONTRACT_WSP.md#15-streamed-exact-l
 uses a cached GLM Loop prelude, T0 forward guards and a stored edit-delta audit to
 select a scale tuple and optionally publish the winner.
 
-[JSON Schema numeric bounds](FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset)
-classify decimal endpoints exactly, with directed rounding for integer schemas.
+The [JSON Schema bounds contract](FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset)
+specifies exact decimal classification and directed rounding for integer schemas. The compiler
+rejects non-null string and numeric bounds on `$ref` nodes and untyped nodes, including inferred
+objects and arrays.
 
 ## Intentional bit-changing spec updates
 
