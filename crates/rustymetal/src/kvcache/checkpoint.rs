@@ -32,7 +32,7 @@ pub(crate) struct Checkpoint {
     /// Per layer, per chunk: the storage row runs `(first row, rows)` the chunk overwrites
     /// while a query at `len` still sees them, and one evaluated buffer holding their K rows
     /// then their V rows (one allocation per layer and chunk, not per run and store).
-    saved: Vec<Vec<Saved>>,
+    pub(super) saved: Vec<Vec<Saved>>,
     /// Per layer, CPU stores in window mode: the stores at the checkpoint, held whole. The CPU
     /// stream never writes in place (holding them costs no in-place write) and its
     /// write-backs would allocate; restoring these needs no allocation, and no rows are saved.
@@ -111,12 +111,7 @@ impl KvSharedPrefix {
     /// True when this prefix entry carries non-positional recurrent/convolutional state that can
     /// only be restored at its exact `snap.len` boundary (rather than sliced to an arbitrary LCP).
     pub(crate) fn has_recurrent_state(&self) -> bool {
-        arrays_have_recurrent_state(
-            &self.snap.linear,
-            &self.snap.qwen4_ple_conv,
-            &self.snap.qwen4_prev_tokens,
-            &self.snap.inkling2_conv,
-        )
+        arrays_have_recurrent_state(&self.snap.linear, &self.snap.qwen4_ple_conv, &self.snap.qwen4_prev_tokens, &self.snap.inkling2_conv)
     }
 
     /// Return a pure-attention CoW prefix view truncated to `1 <= prefix_len <= self.snap.len`.
@@ -151,24 +146,14 @@ impl KvSharedPrefix {
                 total = total.saturating_add(s.buffer().len());
             }
         };
-        for a in self.qwen4_idx_k.iter().flatten() {
-            add(a);
-        }
-        for a in self.qwen4_idx_pool.iter().flatten() {
-            add(a);
-        }
-        for a in self.mla_kv.iter().flatten() {
+        for a in self.qwen4_idx_k.iter().chain(&self.qwen4_idx_pool).chain(&self.mla_kv)
+            .chain(&self.snap.qwen4_ple_conv).chain(&self.snap.inkling2_conv).flatten()
+        {
             add(a);
         }
         for st in self.snap.linear.iter().flatten() {
             add(&st.conv);
             add(&st.s);
-        }
-        for a in self.snap.qwen4_ple_conv.iter().flatten() {
-            add(a);
-        }
-        for a in self.snap.inkling2_conv.iter().flatten() {
-            add(a);
         }
         total
     }
@@ -176,6 +161,49 @@ impl KvSharedPrefix {
 
 /// One chunk's saved rows of a layer: the row runs and their K rows then V rows.
 type Saved = (Vec<(usize, usize)>, Array);
+
+const HOST_SNAPSHOT_MAX_BYTES: usize = 64 * 1024;
+
+fn try_host_snapshot_swa(k: &Array, v: &Array, runs: &[(usize, usize)]) -> Result<Option<Array>> {
+    let dt = k.dtype();
+    let &[1, h, c, d] = k.shape() else { return Ok(None); };
+    if k.device() != Device::Gpu || v.device() != Device::Gpu || v.dtype() != dt || v.shape() != [1, h, c, d] || !k.donatable(1, 1) || !v.donatable(1, 1) {
+        return Ok(None);
+    }
+    let Some((rb, head_src, plane_dst, head_dst, out_rows, total)) = (|| {
+        let n = runs.iter().try_fold(0usize, |acc, &(row, cnt)| (row.checked_add(cnt)? <= c).then(|| acc.checked_add(cnt))?)?;
+        let rb = d.checked_mul(dt.size())?;
+        let head_src = c.checked_mul(rb)?;
+        h.checked_mul(head_src)?;
+        let plane_dst = n.checked_mul(rb)?;
+        let head_dst = plane_dst.checked_mul(2)?;
+        let total = h.checked_mul(head_dst)?;
+        (total > 0 && total <= HOST_SNAPSHOT_MAX_BYTES).then_some((rb, head_src, plane_dst, head_dst, n.checked_mul(2)?, total))
+    })() else { return Ok(None); };
+    copy_host_snapshot(k, v, runs, [h, d, out_rows], dt, [rb, head_src, plane_dst, head_dst, total])
+}
+
+#[inline(never)]
+fn copy_host_snapshot(k: &Array, v: &Array, runs: &[(usize, usize)], [h, d, out_rows]: [usize; 3], dt: crate::Dtype, [rb, head_src, plane_dst, head_dst, total]: [usize; 5]) -> Result<Option<Array>> {
+    let mut scratch = [0u8; HOST_SNAPSHOT_MAX_BYTES];
+    {
+        let Some((ks, vs)) = k.storage().zip(v.storage()) else { return Ok(None); };
+        for (p, buf) in [ks.buffer(), vs.buffer()].into_iter().enumerate() {
+            for head in 0..h {
+                let (src_h, dst_h) = (head * head_src, head * head_dst + p * plane_dst);
+                let mut off = 0usize;
+                for &(row, cnt) in runs {
+                    let (len, src, dst) = (cnt * rb, src_h + row * rb, dst_h + off);
+                    buf.read(src, &mut scratch[dst..dst + len])?;
+                    off += len;
+                }
+            }
+        }
+    }
+    let mut out = crate::alloc::Storage::alloc(total)?;
+    out.write(0, &scratch[..total])?;
+    Ok(Some(Array::from_storage(Arc::new(out), dt, &[1, h, out_rows, d], 0, Device::Gpu)?))
+}
 
 thread_local! {
     static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -222,9 +250,11 @@ impl KvCache {
 
     /// The checkpoint of a call that runs as one chunk of `t` tokens: [`KvCache::checkpoint`]
     /// then [`KvCache::begin_chunk`] (a hybrid's multi-token call, which `forward` evaluates).
-    pub(crate) fn checkpoint_chunk(&self, t: usize) -> Result<Checkpoint> {
+    pub(crate) fn checkpoint_chunk(&self, t: usize) -> Result<Checkpoint> { self.checkpoint_chunk_with(t, false) }
+
+    pub(crate) fn checkpoint_chunk_with(&self, t: usize, host_swa: bool) -> Result<Checkpoint> {
         let mut ck = self.checkpoint()?;
-        self.begin_chunk(&mut ck, t)?;
+        self.begin_chunk_with(&mut ck, t, host_swa)?;
         Ok(ck)
     }
 
@@ -235,39 +265,40 @@ impl KvCache {
     /// `T - chunk - 1` for a call of T tokens) over the call; none for an empty cache. They
     /// stay alive until the call ends (`KvEstimate::checkpoint_bytes`). CPU window stores
     /// save nothing here: the checkpoint holds them whole.
-    pub(crate) fn begin_chunk(&self, ck: &mut Checkpoint, t: usize) -> Result<()> {
+    pub(crate) fn begin_chunk(&self, ck: &mut Checkpoint, t: usize) -> Result<()> { self.begin_chunk_with(ck, t, false) }
+
+    fn begin_chunk_with(&self, ck: &mut Checkpoint, t: usize, host_swa: bool) -> Result<()> {
         ck.pre = self.layers.iter().map(|l| l.as_ref().and_then(|(k, v)| PrePlane::of(k).zip(PrePlane::of(v)))).collect();
         ck.qwen4_idx_pre = self.qwen4_idx_k.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         ck.qwen4_pool_pre = self.qwen4_idx_pool.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         ck.mla_kv_pre = self.mla_kv.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
+        let allow_host = host_swa && self.config.window.is_none() && self.shared_trunk.is_none();
         let mut new: Vec<Vec<Saved>> = vec![vec![]; self.layers.len()];
         for (i, ((keep, layer), whole)) in new.iter_mut().zip(&self.layers).zip(&ck.whole).enumerate() {
             let layout = self.slot_layout(i);
             let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
             // Preserve the entire retained history for model rings, including rewind slack.
-            let oldest = if self.config.window.is_some() {
-                (ck.len + 1).saturating_sub(w)
-            } else {
-                ck.len.max(ck.ring_highwater).saturating_sub(r)
-            };
-            let a = s.max(oldest).max(self.len.saturating_sub(r));
-            let b = ck.len.min((self.len + t).saturating_sub(r));
-            if r == 0 || a >= b {
-                continue;
-            }
+            let oldest = if self.config.window.is_some() { (ck.len + 1).saturating_sub(w) } else { ck.len.max(ck.ring_highwater).saturating_sub(r) };
+            let (a, b) = (s.max(oldest).max(self.len.saturating_sub(r)), ck.len.min((self.len + t).saturating_sub(r)));
+            if r == 0 || a >= b { continue; }
             if let (Some((KvPlane::Single(k), KvPlane::Single(v))), None) = (layer, whole) {
                 let runs = row_runs(layout, a, b);
-                // Make an evaluated copy before the append can overwrite the source.
-                let parts = [k, v].iter().flat_map(|x| runs.iter().map(|&(row, n)| x.try_slice(2, row, row + n))).collect::<Result<Vec<_>>>()?;
-                keep.push((runs.clone(), Array::try_concatenate(&parts.iter().collect::<Vec<_>>(), 2)?));
+                let host = if allow_host && matches!(self.layer_layouts[i], super::LayerLayout::SwaRing { .. }) && self.effective_layer_quant(i).is_none() {
+                    try_host_snapshot_swa(k, v, &runs)?
+                } else { None };
+                let buf = match host {
+                    Some(buf) => buf,
+                    None => {
+                        let parts = [k, v].iter().flat_map(|x| runs.iter().map(|&(row, n)| x.try_slice(2, row, row + n))).collect::<Result<Vec<_>>>()?;
+                        Array::try_concatenate(&parts.iter().collect::<Vec<_>>(), 2)?
+                    }
+                };
+                keep.push((runs, buf));
             }
         }
-        crate::eval(&new.iter().flatten().map(|(_, x)| x).collect::<Vec<_>>())?;
-        // recorded only once evaluated: a failed save leaves the rows in place (the chunk has
-        // not run), and the checkpoint holds what it held before
-        for (keep, more) in ck.saved.iter_mut().zip(new) {
-            keep.extend(more);
-        }
+        let pending: Vec<&Array> = new.iter().flatten().map(|(_, x)| x).filter(|x| !x.is_evaluated()).collect();
+        if !pending.is_empty() { crate::eval(&pending)?; }
+        for (keep, more) in ck.saved.iter_mut().zip(new) { keep.extend(more); }
         Ok(())
     }
 
@@ -418,12 +449,7 @@ impl KvCache {
     /// Qwen4 PLE dilated conv / N-gram history, or Inkling 2 shortconv) that cannot be rewound
     /// arbitrarily without a [`KvPrefixSnapshot`].
     pub fn has_recurrent_state(&self) -> bool {
-        arrays_have_recurrent_state(
-            &self.linear,
-            &self.qwen4_ple_conv,
-            &self.qwen4_prev_tokens,
-            &self.inkling2_conv,
-        )
+        arrays_have_recurrent_state(&self.linear, &self.qwen4_ple_conv, &self.qwen4_prev_tokens, &self.inkling2_conv)
     }
 
     pub(super) fn verify_prefix_stores(&self, prefix_len: usize) -> Result<()> {
@@ -694,8 +720,6 @@ impl KvCache {
         self.mm_trim();
         Ok(())
     }
-
-
 }
 
 /// Canonical recurrent-state predicate shared by [`KvCache`] and [`KvSharedPrefix`].
@@ -705,8 +729,5 @@ pub(crate) fn arrays_have_recurrent_state(
     qwen4_prev_tokens: &[u32],
     inkling2_conv: &[Option<Array>],
 ) -> bool {
-    linear.iter().any(Option::is_some)
-        || qwen4_ple_conv.iter().any(Option::is_some)
-        || !qwen4_prev_tokens.is_empty()
-        || inkling2_conv.iter().any(Option::is_some)
+    linear.iter().any(Option::is_some) || qwen4_ple_conv.iter().any(Option::is_some) || !qwen4_prev_tokens.is_empty() || inkling2_conv.iter().any(Option::is_some)
 }

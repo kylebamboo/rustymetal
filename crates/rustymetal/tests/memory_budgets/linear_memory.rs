@@ -320,3 +320,146 @@ fn hybrid_call_checkpoints_are_single_and_within_the_estimate() {
         assert!(extra <= est.checkpoint_bytes as isize, "{dev:?} {name}: chunked call holds {extra} > estimate {}", est.checkpoint_bytes);
     }
 }
+
+/// Inkling 2 GPU `MultiTurn` short wrapped one-chunk `KvEstimate::checkpoint_bytes`, live owned
+/// byte return to baseline, and exclusive write donation across 1-run and 2-run seam wraps.
+#[test]
+fn inkling2_swa_short_wrapped_checkpoint_memory_donation_and_estimate() {
+    use rustymetal::inkling2::{
+        Inkling2AttnKind, Inkling2Config, Inkling2Extra, Inkling2Layer, Inkling2Moe, ShortConvWeight,
+    };
+    use rustymetal::kvcache::swa_ring_rows;
+    use rustymetal::moe::Experts;
+    use rustymetal::nn::{Linear, Projections};
+
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = serial();
+
+    let dev = Device::Gpu;
+    let (d, h, hkv, hd, e, k, im, v, swa_w, k_conv, n_layers) = (8usize, 2, 2, 4, 4, 2, 4, 16, 4, 4, 2);
+    let mk_arr = |seed: u64, sh: &[usize]| -> Array {
+        let mut r = Rng::new(seed);
+        let vals: Vec<f32> = (0..sh.iter().product::<usize>()).map(|_| r.uniform(-0.2, 0.2)).collect();
+        Array::from_slice(&vals, sh, dev).unwrap()
+    };
+    let mk_lin = |s: u64, o: usize, i: usize| Linear::Dense { w: mk_arr(s, &[o, i]), bias: None };
+    let mk_exps = |s: u64, no: usize, ni: usize| Experts::Dense { w: mk_arr(s, &[e, no, ni]) };
+    let base_cfg = Config {
+        hidden_size: d, num_layers: 0, num_heads: h, num_kv_heads: hkv, head_dim: hd, intermediate_size: im,
+        vocab_size: v, rms_norm_eps: 1e-6, rope_theta: 10000.0, rope_scaling: rustymetal::rope::Scaling::None,
+        tie_word_embeddings: Some(true), quantization: None, moe: None, hybrid: None, language_model_prefix: false,
+        layer_attn: None, attn_temp_scale: None, sliding_window: None,
+    };
+    let map = std::collections::HashMap::from([
+        ("model.embed_tokens.weight".into(), mk_arr(1, &[v, d])),
+        ("model.norm.weight".into(), Array::from_slice(&vec![1.0; d], &[d], dev).unwrap()),
+    ]);
+    let mut m = LlamaModel::from_weights(base_cfg, &Weights::from_arrays(map), dev).unwrap();
+    m.config.num_layers = n_layers;
+    let mk_norm = || { let mut n = m.norm.clone(); n.weight = Array::from_slice(&vec![1.0; d], &[d], dev).unwrap(); n };
+    let sc_w = |seed: u64| ShortConvWeight::from_weight(&mk_arr(seed, &[d, k_conv])).unwrap();
+    let layers: Vec<Inkling2Layer> = (0..n_layers).map(|l| {
+        let s = 30 + (l as u64) * 20;
+        Inkling2Layer {
+            kind: Inkling2AttnKind::Swa { norm: mk_norm() },
+            q_rel_sink_gate: Projections::new(vec![mk_lin(s, d, d), mk_lin(s + 1, 8, d), mk_lin(s + 2, 2, d), mk_lin(s + 3, d, d)]).unwrap(),
+            k_proj: mk_lin(s + 4, d, d), v_proj: mk_lin(s + 5, d, d), o_proj: mk_lin(s + 6, d, d),
+            q_clip: Array::from_slice(&[1.0, 1.0], &[2, 1], dev).unwrap(), rel_clip: Array::from_slice(&[1.0, 1.0], &[2, 1], dev).unwrap(),
+            rel_bias_padded: mk_arr(s + 7, &[5, 4]), k_conv: sc_w(s + 8), v_conv: sc_w(s + 9), attn_post_conv: sc_w(s + 10), ffn_post_conv: sc_w(s + 11),
+            attn_res_query: None, ffn_res_query: mk_arr(s + 12, &[1, d]), ffn_norm: mk_norm(),
+            moe: Inkling2Moe { router: mk_lin(s + 13, e, d), exp_probs_b: None, gate_up: mk_exps(s + 14, 2 * im, d), down: mk_exps(s + 15, d, im), top_k: k, intermediate_size: im, situ_beta: 1.0, situ_linear_beta: 0.5, route_scale: 1.0 },
+        }
+    }).collect();
+    m.inkling2 = Some(Box::new(Inkling2Extra {
+        config: Inkling2Config {
+            vocab_size_unpadded: v, is_swa: vec![true; n_layers], sliding_window: swa_w, relative_length: 4, relative_extent: 4,
+            qk_clip: 8.0, relative_clip: 8.0, log_scale_floor: 4, log_scale_alpha: 0.1, shortconv_l_cache: k_conv,
+            attn_res_block_size: 1, situ_beta: 1.0, situ_linear_beta: 0.5, route_scale: 1.0, final_logit_softcapping: 0.0,
+            loop_cfg: None,
+        },
+        tok_norm: mk_norm(), unit_d: Array::from_slice(&vec![1.0; d], &[d], dev).unwrap(),
+        unit_hd: Array::from_slice(&vec![1.0; hd], &[hd], dev).unwrap(), output_res_query: mk_arr(90, &[1, d]),
+        layers, loop_layers: Vec::new(),
+    }));
+
+    // 1. Corrected Inkling 2 GPU MultiTurn `KvEstimate::checkpoint_bytes` bound (including short wrapped 1-chunk & missing chunk).
+    let page = |b: usize| b.max(1).div_ceil(PAGE) * PAGE;
+    let conv_buf = page((k_conv - 1) * (4 * d) * 4);
+    let conv_total = n_layers * conv_buf;
+    let cfg_c = KvCacheConfig { prefill_chunk: Some(1024), ..Default::default() };
+    let ring = swa_ring_rows(swa_w, cfg_c.prefill_chunk);
+    let expected_5 = n_layers * page(2 * hkv * hd * 2 * 5);
+    let est_short = m.kv_estimate(ring, ring + 5, &cfg_c, KvUse::MultiTurn);
+    assert_eq!(est_short.checkpoint_bytes, conv_total + expected_5, "short wrapped 1-chunk MultiTurn");
+    let est_no_chunk = m.kv_estimate(ring, ring + 5, &KvCacheConfig::default(), KvUse::MultiTurn);
+    assert_eq!(est_no_chunk.checkpoint_bytes, conv_total + expected_5, "short wrapped MultiTurn without configured chunk");
+    let est_prewrap = m.kv_estimate(64, ring, &cfg_c, KvUse::MultiTurn);
+    assert_eq!(est_prewrap.checkpoint_bytes, conv_total, "pre-wrap has no SWA row save");
+    let est_ptd_chunked = m.kv_estimate(ring, ring + 5, &cfg_c, KvUse::PromptThenDecode);
+    assert_eq!(est_ptd_chunked.checkpoint_bytes, conv_total, "PromptThenDecode chunked prompt holds conv only (no SWA save)");
+    let est_ptd = m.kv_estimate(ring, ring + 5, &KvCacheConfig::default(), KvUse::PromptThenDecode);
+    assert_eq!(est_ptd.checkpoint_bytes, 0, "PromptThenDecode unchunked holds no rollback copies");
+    // 2. Real wrapped Inkling 2 GPU forward: exclusive write donation + owned_bytes return to baseline + estimate bound.
+    let toks = |n: usize, seed: usize| -> Vec<u32> { (0..n).map(|i| ((i * 7 + seed) % v) as u32).collect() };
+    {
+        let mut warm = m.new_cache_with(cfg_c).unwrap();
+        m.forward(&toks(ring, 1), &mut warm, true).unwrap().eval().unwrap();
+        m.forward(&toks(5, 2), &mut warm, true).unwrap().eval().unwrap();
+    }
+    let mut cache = m.new_cache_with(cfg_c).unwrap();
+    m.forward(&toks(ring - 5, 3), &mut cache, true).unwrap().eval().unwrap();
+    let own_pre = alloc::owned_bytes();
+    let ip0 = alloc::in_place_writes();
+    alloc::reset_peak();
+    let y_pre = m.forward(&toks(5, 4), &mut cache, true).unwrap();
+    y_pre.eval().unwrap();
+    let pre_peak = (alloc::peak_owned_bytes() - own_pre) as usize;
+    assert!(alloc::in_place_writes() - ip0 >= 2 * n_layers, "pre-wrap forward must donate KV stores");
+    drop(y_pre);
+    assert_eq!(alloc::owned_bytes(), own_pre, "pre-wrap forward must return owned_bytes to baseline");
+    assert_eq!(cache.len(), ring);
+
+    // 1-run wrapped call (len = ring -> ring + 5): host UMA snapshot saves 5 rows per SWA layer.
+    let own_w1 = alloc::owned_bytes();
+    let ip1 = alloc::in_place_writes();
+    alloc::reset_peak();
+    let y_w1 = m.forward(&toks(5, 5), &mut cache, true).unwrap();
+    y_w1.eval().unwrap();
+    let w1_peak = (alloc::peak_owned_bytes() - own_w1) as usize;
+    assert!(alloc::in_place_writes() - ip1 >= 2 * n_layers, "wrapped 1-run forward must keep exclusive write donation");
+    drop(y_w1);
+    assert_eq!(alloc::owned_bytes(), own_w1, "wrapped 1-run forward must return owned_bytes to baseline");
+    assert!(w1_peak.saturating_sub(pre_peak) <= est_short.checkpoint_bytes, "wrapped delta {} > estimate {}", w1_peak.saturating_sub(pre_peak), est_short.checkpoint_bytes);
+
+    // Advance to 2-run seam (len = 2 * ring - 2), then run t = 5 overwriting [ring - 2..ring, 0..3].
+    let rem = 2 * ring - 2 - cache.len();
+    m.forward(&toks(rem, 6), &mut cache, true).unwrap().eval().unwrap();
+    assert_eq!(cache.len(), 2 * ring - 2);
+    let own_w2 = alloc::owned_bytes();
+    let ip2 = alloc::in_place_writes();
+    let y_w2 = m.forward(&toks(5, 7), &mut cache, true).unwrap();
+    y_w2.eval().unwrap();
+    assert!(alloc::in_place_writes() - ip2 >= 2 * n_layers, "wrapped 2-run seam forward must keep exclusive write donation");
+    drop(y_w2);
+    assert_eq!(alloc::owned_bytes(), own_w2, "wrapped 2-run seam forward must return owned_bytes to baseline");
+
+    // 3. Multi-page bucketing check at Inkling 2 Mini scale (40 SWA + 8 global, hkv=8, hd=128, W=2048, M=5 -> 20480 B -> 32 KiB/layer).
+    m.config.num_kv_heads = 8;
+    m.config.head_dim = 128;
+    m.config.hidden_size = 2048;
+    let ink = m.inkling2.as_mut().unwrap();
+    ink.config.sliding_window = 2048;
+    ink.config.is_swa = (0..48).map(|i| i < 40).collect();
+    let mini_ring = swa_ring_rows(2048, cfg_c.prefill_chunk);
+    let mini_conv = 48 * page((k_conv - 1) * ink.config.sconv_channels(&m.config) * 4);
+    let mini_5 = 40 * page(2 * 8 * 128 * 2 * 5);
+    assert_eq!(mini_5, 40 * 2 * PAGE);
+    assert_eq!(m.kv_estimate(mini_ring, mini_ring + 5, &cfg_c, KvUse::MultiTurn).checkpoint_bytes, mini_conv + mini_5);
+    assert_eq!(m.kv_estimate(mini_ring, mini_ring + 5, &KvCacheConfig::default(), KvUse::MultiTurn).checkpoint_bytes, mini_conv + mini_5);
+    // Long multi-chunk call keeps max(existing SWA rollback term, one_chunk).
+    let cfg_small = KvCacheConfig { prefill_chunk: Some(16), ..Default::default() };
+    let mini_ring_s = swa_ring_rows(2048, cfg_small.prefill_chunk);
+    let long_est = m.kv_estimate(mini_ring_s, mini_ring_s + 200, &cfg_small, KvUse::MultiTurn);
+    let one_chunk_16 = 40 * page(2 * 8 * 128 * 2 * 16);
+    assert!(long_est.checkpoint_bytes > mini_conv + one_chunk_16);
+}

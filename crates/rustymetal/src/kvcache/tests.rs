@@ -667,3 +667,124 @@ fn swa_exact_cached_backward_matches_flat_before_and_after_wrap() {
         assert_eq!(run(true), run(false), "offset={offset}");
     }
 }
+
+const GPU: Device = Device::Gpu;
+fn tb(a: &Array) -> Vec<u32> { a.to_bits().unwrap() }
+fn cb_err(m: &str) -> Error { Error::CommandBuffer { status: kernels::metal::CommandBufferStatus::Error, message: m.into() } }
+
+fn swa_arr(h: usize, r: usize, d: usize, dt: Dtype, s: u32) -> Array {
+    let n = h * r * d;
+    let a = if dt == Dtype::F32 {
+        let mut v: Vec<f32> = (0..n).map(|i| f32::from_bits(0x3e00_0000u32.wrapping_add((((i as u32) * 2654435761) ^ s) & 0x00ff_ffff))).collect();
+        if r >= 16 { for (k, b) in [0x7fc0_1234u32, 0x8000_0000, 0, 1].into_iter().enumerate() { (v[k], v[n - 1 - k]) = (f32::from_bits(b), f32::from_bits(b ^ (s & 1))); } }
+        Array::from_slice(&v, &[1, h, r, d], GPU).unwrap()
+    } else {
+        let mut v: Vec<u16> = (0..n).map(|i| ((((i as u32) * 40503) ^ s) & 0x3fff) as u16 | 0x3800).collect();
+        if r >= 16 { for (k, b) in [0x7fc5u16, 0x8000, 0, 1].into_iter().enumerate() { (v[k], v[n - 1 - k]) = (b, b ^ (s & 1) as u16); } }
+        Array::from_bits16(&v, &[1, h, r, d], dt, GPU).unwrap()
+    };
+    a.eval().unwrap(); a
+}
+
+fn swa_cache([ls, h, r, d]: [usize; 4], dt: Dtype, (len, hw): (usize, usize), s: u32) -> KvCache {
+    let mut ca = KvCache::new(ls, KvCacheConfig { store_dtype: Some(dt), ..Default::default() });
+    (ca.len, ca.ring_highwater) = (len, hw);
+    for l in 0..ls {
+        ca.layer_layouts[l] = LayerLayout::SwaRing { window: 8, ring: r as u32 };
+        ca.layers[l] = Some((KvPlane::Single(swa_arr(h, r, d, dt, s + l as u32 * 2)), KvPlane::Single(swa_arr(h, r, d, dt, s + l as u32 * 2 + 1))));
+        ca.inkling2_conv[l] = Some(Array::from_slice(&[f32::from_bits(0x7fc0_2345), -0.0, 0.0, (l + 1) as f32], &[1, 2, 2], GPU).unwrap());
+    }
+    crate::eval(&ca.arrays()).unwrap(); ca
+}
+
+fn swa_st(ca: &KvCache) -> (usize, usize, Vec<u32>) {
+    let mut out = Vec::new();
+    for l in 0..ca.layers.len() {
+        let (lay, (k, v)) = (ca.slot_layout(l), ca.stores(l).unwrap());
+        let (a, h, c, d) = (ca.ring_end().saturating_sub(lay.ring as usize), k.shape()[1], k.shape()[2], k.shape()[3]);
+        for st in [k, v] { let b = tb(st); for hh in 0..h { for p in a..ca.len { let at = (hh * c + lay.row(p)) * d; out.extend_from_slice(&b[at..at + d]); } } }
+        out.extend(tb(ca.inkling2_conv[l].as_ref().unwrap()));
+    }
+    (ca.len, ca.ring_highwater, out)
+}
+
+fn swa_wr(ca: &mut KvCache, t: usize, h: usize, d: usize, dt: Dtype, s: u32) -> Result<()> {
+    let (nk, nv, n) = (swa_arr(h, t, d, dt, s), swa_arr(h, t, d, dt, s + 99), ca.layers.len());
+    let kv = (0..n).map(|l| ca.append_kv_raw(l, &nk, &nv).map(Some)).collect::<Result<Vec<_>>>()?;
+    let conv = (0..n).map(|l| Array::from_slice(&[s as f32, -1.5, 2.5, l as f32], &[1, 2, 2], GPU).map(Some)).collect::<Result<Vec<_>>>()?;
+    ca.commit_inkling2(kv, conv, t); crate::eval(&ca.arrays())
+}
+
+fn lock() -> std::sync::MutexGuard<'static, ()> { fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) }
+
+#[test]
+fn swa_host_snapshot_bitwise_parity_and_rollback() {
+    use crate::{alloc::{bucket, command_buffers as cbs, owned_bytes as own}, linear::atomic_call as ac};
+    let (_g, ls, h, r, d) = (lock(), 2usize, 3, 16, 8);
+    for dt in [Dtype::BF16, Dtype::F32] {
+        for (len, hw, t) in [(10usize, 10usize, 4usize), (16, 16, 4), (30, 30, 5), (26, 30, 5)] {
+            let (ch, cr) = (swa_cache([ls, h, r, d], dt, (len, hw), 17), swa_cache([ls, h, r, d], dt, (len, hw), 17));
+            let (cb0, own0) = (cbs(), own());
+            let kh = ch.checkpoint_chunk_with(t, true).unwrap();
+            let n = len.min((len + t).saturating_sub(r)).saturating_sub(len.max(hw).saturating_sub(r));
+            assert_eq!((cbs() - cb0, (own() - own0) as usize), (0, if n == 0 { 0 } else { ls * bucket(2 * h * n * d * dt.size()) }));
+            assert!((0..ls).all(|l| { let (k, v) = ch.stores(l).unwrap(); k.donatable(1, 1) && v.donatable(1, 1) }));
+            let kr = cr.checkpoint_chunk_with(t, false).unwrap();
+            for (hl, rl) in kh.saved.iter().zip(&kr.saved) {
+                assert_eq!(hl.len(), rl.len());
+                for ((hr, hb), (rr, rb)) in hl.iter().zip(rl) { assert_eq!((hr, tb(hb)), (rr, tb(rb))); }
+            }
+            drop((kh, kr)); assert_eq!(own(), own0);
+            let (mut ca, mut cl) = (swa_cache([ls, h, r, d], dt, (len, hw), 31), swa_cache([ls, h, r, d], dt, (len, hw), 31));
+            let b = swa_st(&ca);
+            let e = ac(&mut ca, Some(t), |c| { swa_wr(c, t, h, d, dt, 101)?; Err(cb_err("boom")) }).unwrap_err();
+            assert!(!ca.poisoned && e.to_string() == "command buffer Error: boom" && swa_st(&ca) == b);
+            for (s, st) in [(201u32, t), (301, 2)] { for c in [&mut ca, &mut cl] { ac(c, Some(st), |c| { swa_wr(c, st, h, d, dt, s)?; Array::scalar(1.0, GPU) }).unwrap(); } }
+            assert_eq!(swa_st(&ca), swa_st(&cl));
+        }
+    }
+}
+
+#[test]
+fn swa_host_snapshot_fault_injection_and_shared_fallback() {
+    use crate::{alloc::{command_buffers as cbs, in_place_writes as ipw, owned_bytes as own}, linear::atomic_call as ac};
+    let (_g, h, r, d, dt, t, oom) = (lock(), 3usize, 16, 8, Dtype::F32, 5, "unsupported: injected allocation failure");
+    let (mk, wr) = (|ls, s| swa_cache([ls, h, r, d], dt, (30, 30), s), |c: &mut KvCache, s| swa_wr(c, t, h, d, dt, s));
+    for f in [0usize, 1] {
+        let (mut ca, mut ran) = (mk(2, 41), false);
+        let (b, o0) = (swa_st(&ca), own());
+        fault::fail_after(f);
+        let e = ac(&mut ca, Some(t), |_| { ran = true; Array::scalar(0.0, GPU) }).unwrap_err();
+        fault::clear();
+        assert!(!ran && !ca.poisoned && e.to_string() == oom && own() == o0 && swa_st(&ca) == b);
+    }
+    let (la, mut ca, mut ip_w) = (Array::scalar(1.0, GPU).unwrap(), mk(2, 51), 0);
+    let b = swa_st(&ca);
+    let e = ac(&mut ca, Some(t), |c| {
+        let ip0 = ipw(); wr(c, 555)?; assert!(ipw() > ip0 && swa_st(c) != b);
+        ip_w = ipw(); fault::fail_after(0); la.try_copy()
+    }).unwrap_err();
+    fault::clear();
+    assert!(!ca.poisoned && e.to_string() == oom && ipw() > ip_w && swa_st(&ca) == b);
+    let (mut ca, mut pin) = (mk(2, 61), None);
+    let b = swa_st(&ca);
+    let e = ac(&mut ca, Some(t), |c| { wr(c, 666)?; assert_ne!(swa_st(c), b); Err(cb_err("gpu")) }).unwrap_err();
+    assert!(!ca.poisoned && e.to_string() == "command buffer Error: gpu" && swa_st(&ca) == b);
+    let mut ca = mk(1, 71);
+    let e = ac(&mut ca, Some(t), |c| { wr(c, 777)?; pin = Some(c.stores(0).unwrap().0.clone()); fault::fail_after(0); Err(cb_err("fail")) }).unwrap_err();
+    fault::clear(); drop(pin);
+    assert!(ca.poisoned && e.to_string() == "command buffer Error: fail");
+    assert_eq!(ca.check_attend_preconditions(1, 0, crate::AttnImpl::Exact).unwrap_err().to_string(), "unsupported: this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache");
+    let mut ca = mk(1, 81);
+    let (pk, pv) = { let (k, v) = ca.stores(0).unwrap(); (k.clone(), v.clone()) };
+    let (pkb, pvb, cb0) = (tb(&pk), tb(&pv), cbs());
+    assert!(!ca.stores(0).unwrap().0.donatable(1, 1));
+    let ck = ca.checkpoint_chunk_with(t, true).unwrap();
+    assert!(cbs() > cb0); wr(&mut ca, 888).unwrap(); ca.rollback(ck);
+    assert_eq!((tb(&pk), tb(&pv)), (pkb, pvb));
+    let mut big = swa_cache([1, 8, 16, 128], dt, (30, 30), 91);
+    let (bb, cb1) = (swa_st(&big), cbs());
+    let ck = big.checkpoint_chunk_with(9, true).unwrap();
+    assert!(cbs() > cb1); swa_wr(&mut big, 9, 8, 128, dt, 999).unwrap(); big.rollback(ck);
+    assert_eq!(swa_st(&big), bb);
+}

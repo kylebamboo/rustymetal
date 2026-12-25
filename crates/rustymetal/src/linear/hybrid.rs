@@ -118,7 +118,7 @@ impl Call {
 /// just builds the lazy logits (decode steps; a chunked call's chunks, under its checkpoint).
 pub(crate) fn atomic_call(cache: &mut crate::kvcache::KvCache, atomic: Option<usize>, run: impl FnOnce(&mut crate::kvcache::KvCache) -> Result<Array>) -> Result<Array> {
     let Some(t) = atomic else { return run(cache) };
-    let ck = cache.checkpoint_chunk(t)?;
+    let ck = cache.checkpoint_chunk_with(t, true)?;
     let out = run(cache).and_then(|y| eval_with_states(&y, cache).map(|()| y));
     if out.is_err() {
         cache.rollback(ck);
@@ -177,6 +177,34 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
         crate::qwen4::adjust_kv_estimate(&mut est, q4, c, dt, prompt, context, config, usage);
     }
     if let Some(ink) = &m.inkling2 {
+        if usage == KvUse::MultiTurn
+            && m.device == Device::Gpu
+            && config.window.is_none()
+            && config.quant.is_none()
+            && let Some((swa_layers, window)) = swa
+            && swa_layers > 0
+            && window > 0
+        {
+            let ring = crate::kvcache::swa_ring_rows(window, config.prefill_chunk);
+            let ring_cap = ring.saturating_sub(window).saturating_add(1);
+            let effective_forward_chunk = config.chunk().map_or(ring_cap, |ch| ch.min(ring_cap));
+            let n = ring
+                .min(effective_forward_chunk)
+                .min(context.saturating_sub(prompt.max(ring)));
+            if n > 0 {
+                let per_layer = 2usize
+                    .saturating_mul(c.num_kv_heads)
+                    .saturating_mul(c.head_dim)
+                    .saturating_mul(config.store_dt(dt).size())
+                    .saturating_mul(n);
+                let one_chunk = swa_layers.saturating_mul(crate::alloc::bucket(per_layer));
+                if one_chunk > est.checkpoint_bytes {
+                    let extra = one_chunk - est.checkpoint_bytes;
+                    est.checkpoint_bytes = one_chunk;
+                    est.peak_bytes = est.peak_bytes.saturating_add(extra);
+                }
+            }
+        }
         crate::inkling2::adjust_kv_estimate(&mut est, ink, c, dt, m.device, prompt, context, config, usage);
     }
     if let Some(g4) = &m.gemma4 {
