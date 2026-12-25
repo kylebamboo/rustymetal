@@ -216,7 +216,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     m.matmul_impl = matmul;
     m.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     kv_cfg.prefill_chunk = std::env::var("BD_CHUNK").ok().map(|v| v.parse().unwrap_or_else(|_| panic!("BD_CHUNK must be a token count, got {v:?}")));
-    let kv_cfg = rustymetal::offload::cli::resolve_kv_at_load("bench-decode", &m, kv_cfg, Some(std::path::Path::new(&dir)), (context as usize).saturating_add(steps.saturating_mul(tq)), 1)?;
+    let kv_cfg = rustymetal::offload::cli::resolve_kv_at_load("bench-decode", &m, kv_cfg, Some(std::path::Path::new(&dir)), (context as usize).saturating_add(steps.saturating_mul(tq)), 1, tq4_protect_explicit)?;
     let mut cache = m.new_cache_with(kv_cfg)?;
     let v_mod = (m.config.vocab_size.max(1)) as u32;
     let prompt: Vec<u32> = (0..context).map(|i| (1000 + i % 5000) % v_mod).collect();

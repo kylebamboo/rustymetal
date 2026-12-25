@@ -40,6 +40,7 @@ template <typename T>
     constant RxSealDims& p [[buffer(2)]],
     uint i [[thread_position_in_grid]]
 ) {
+    if (i >= ulong(p.h) * (p.n / 64u) * p.d) return;
     const uint col = i % p.d;
     const ulong base = ulong(i / p.d) * 64ul * p.d + col;
     float sum = 0.0f;
@@ -245,7 +246,7 @@ static inline void sealed_attend_tile(
                 dot += x * (use_raw ? raw_key[c] : key[c]);
             }
             float score = p.scale * (use_packed ? dot + bias : dot);
-            if (p.rel_width != 0u) score += rel[qrow * p.rel_width + min(min(pos - j, 1024u), p.rel_width - 1u)];
+            if (p.rel_width != 0u) score += rel[qrow * p.rel_width + min(pos - j, p.rel_width - 1u)];
             bad = !isfinite(score);
             if (!bad) {
                 const float next = norm == 0.0f || score > current_max ? score : current_max;

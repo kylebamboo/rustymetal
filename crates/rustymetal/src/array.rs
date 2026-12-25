@@ -257,6 +257,18 @@ impl Array {
         Array::new(dtype, shape.to_vec(), row_major_strides(shape), offset, device, State::Ready(storage))
     }
 
+    /// Rebuild a view of an evaluated buffer using layout metadata from that buffer.
+    pub(crate) fn from_storage_view(
+        storage: Arc<Storage>, dtype: Dtype, shape: Vec<usize>, strides: Vec<isize>, offset: usize, device: Device,
+    ) -> Result<Array> {
+        let cap = storage.buffer().len() / dtype.size();
+        let a = Array::new(dtype, shape, strides, offset, device, State::Ready(storage))?;
+        if crate::layout::extent(a.shape(), a.strides(), a.offset()) > cap {
+            return Err(Error::Internal("tensor view exceeds storage".into()));
+        }
+        Ok(a)
+    }
+
     /// 0-d array.
     pub fn scalar(x: f32, device: Device) -> Result<Array> {
         Array::from_slice(&[x], &[], device)

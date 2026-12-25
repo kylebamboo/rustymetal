@@ -435,6 +435,25 @@ fn gemma4_shared_global_donor_supports_sealed_kv_verification() -> Result<()> {
     let inv = ModelByteInventory::from_path(&path)?;
     assert_eq!(inv.arch_caps.kv_quant_cap, SEALED_TQ4);
     let mut model = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    use rustymetal::offload::cli::resolve_kv_at_load;
+    use rustymetal::serve::{ServeConfig, profile::ServeModelCapabilities};
+    let cfg = KvCacheConfig { quant: Some(KvQuant::Tq4), ..Default::default() };
+    assert!(ServeModelCapabilities::for_model(&model, &path, &ServeConfig::default()).supports_tq4_kv);
+    let load = |cfg, explicit| resolve_kv_at_load("test", &model, cfg, Some(&path), 128, 1, explicit);
+    assert_eq!(load(cfg, false)?.quant, Some(KvQuant::SealedTq4));
+    for protect in [false, true] {
+        assert!(matches!(load(KvCacheConfig { tq4_protect_boundaries: protect, ..cfg }, true),
+            Err(rustymetal::Error::InvalidArgument(s))
+            if s == "--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4; sealed KV protects its 16 sinks and 80-row live tail in BF16/F16"));
+    }
+    use rustymetal::serve::config::{ExplicitServeOverrides, parse_router_config_json};
+    let parsed = parse_router_config_json(r#"{"defaults":{"kv_quant":"tq4","kv_tq4_protect_boundaries":false},
+        "models":[{"path":"model.gguf"}]}"#)?;
+    let cfg = &parsed.models[0].serve;
+    let explicit = cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::TQ4_BOUNDARIES);
+    assert!(explicit && !cfg.kv_config.tq4_protect_boundaries);
+    assert!(matches!(load(cfg.kv_config, explicit), Err(rustymetal::Error::InvalidArgument(s))
+        if s.starts_with("--[no-]kv-tq4-protect-boundaries applies only to legacy")));
     model.exec_mode = ExecMode::Exact;
     let mut cache = model.new_cache_with(KvCacheConfig {
         quant: Some(KvQuant::TqK4V2),
@@ -453,6 +472,12 @@ fn gemma4_shared_global_donor_supports_sealed_kv_verification() -> Result<()> {
     assert_eq!(local_k.as_single().unwrap().dtype(), Dtype::BF16);
     assert_eq!(local_v.as_single().unwrap().dtype(), Dtype::BF16);
     assert!(matches!(cache.planes(1), Some((KvPlane::Sealed(_), KvPlane::Sealed(_)))));
+    let gemma = model.gemma4.as_mut().unwrap();
+    gemma.config.is_swa.fill(true);
+    let default_cfg = ServeConfig::default();
+    assert!(!ServeModelCapabilities::for_model(&model, &path, &default_cfg).supports_tq4_kv);
+    let compact = KvCacheConfig { quant: Some(KvQuant::TqK3V2), ..Default::default() };
+    assert!(model.new_cache_with(compact).is_err());
     Ok(())
 }
 
@@ -705,4 +730,40 @@ fn v2_profile_isolation_and_v1_warning() {
     let (thresholds, notice) = apply_serve_tune_profile(Some(&path), &key, ExecMode::Fast, false, false);
     assert_eq!(thresholds, T1Thresholds::DEFAULT);
     assert_eq!(notice.as_deref(), Some("serve: ignoring tune_profile.json entry (schema_version mismatch (expected 2, found 1)); using default static T1"));
+}
+
+#[test]
+fn sealed_header_eligibility_uses_global_donor_width() {
+    let hf = TmpPath::dir("sealed_mixed_dims", "target");
+    let header = r#"{"model.embed_tokens.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(header.as_bytes());
+    bytes.extend_from_slice(&[0; 2]);
+    fs::write(hf.join("model.safetensors"), bytes).unwrap();
+    for (global, swa, shared, expected) in [
+        (128, 192, 0, SEALED_TQ4),
+        (192, 256, 0, KvQuantCap::None),
+        (128, 128, 1, KvQuantCap::None),
+    ] {
+        let gguf = arch_inventory("gemma4", &[
+            ("block_count", Value::U32(2)),
+            ("embedding_length", Value::U32(768)),
+            ("attention.head_count_kv", Value::Array(ArrayValue::U32(vec![1, 1 - shared]))),
+            ("attention.shared_kv_layers", Value::U32(shared)),
+            ("attention.key_length", Value::U32(global)),
+            ("attention.key_length_swa", Value::U32(swa)),
+            ("attention.sliding_window", Value::U32(16)),
+            ("attention.sliding_window_pattern", Value::U32(2)),
+        ], &[("blk.0.attn_q.weight", GgmlType::BF16)]);
+        fs::write(hf.join("config.json"), format!(r#"{{"model_type":"gemma4","text_config":{{
+            "num_hidden_layers":2,"hidden_size":768,"num_attention_heads":4,
+            "num_key_value_heads":1,"head_dim":{swa},"global_head_dim":{global},
+            "sliding_window":16,"num_kv_shared_layers":{shared},
+            "layer_types":["sliding_attention","full_attention"]}}}}"#)).unwrap();
+        let hf_inv = ModelByteInventory::from_path(&hf).unwrap();
+        for inv in [gguf, hf_inv] {
+            assert_eq!(inv.arch_caps.max_head_dim, swa as usize);
+            assert_eq!(inv.arch_caps.kv_quant_cap, expected, "{global}/{swa}, shared={shared}");
+        }
+    }
 }

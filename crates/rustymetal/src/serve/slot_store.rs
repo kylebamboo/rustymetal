@@ -283,11 +283,12 @@ pub(crate) fn decode_state<R: Read>(
     }
     let mut cache = model.new_cache_with(kv_cfg)?;
     let expected_dims = Some((model.config.num_kv_heads, model.config.head_dim));
+    let sealed_slots = (h.version == 3).then(|| crate::kvcache::tq4::persist::slot_geometry(model, kv_cfg));
     let cap_rows = kv_cfg.rows_at(h.tokens.len()).max(65_536);
-    let model_cap = (model.config.num_kv_heads as u64)
-        .saturating_mul(cap_rows as u64)
-        .saturating_mul(model.config.head_dim as u64)
-        .saturating_mul(4)
+    let elements = sealed_slots.as_ref().and_then(|slots| slots.iter().flatten()
+        .map(|&(h, d, _)| h.saturating_mul(d)).max())
+        .unwrap_or_else(|| model.config.num_kv_heads.saturating_mul(model.config.head_dim));
+    let model_cap = (elements as u64).saturating_mul(cap_rows as u64).saturating_mul(4)
         .clamp(64 << 20, crate::kvcache::persist::DEFAULT_MAX_ARRAY_BYTES);
     sr.set_max_array_bytes(model_cap);
     let legacy_tq4 = (kv_cfg.tq4_protect_boundaries && kv_cfg.quant.is_some_and(|q| q.is_tq4()))
@@ -306,6 +307,7 @@ pub(crate) fn decode_state<R: Read>(
                     model.device,
                     expected_dims,
                     legacy_tq4.zip(legacy_attn_mask.as_deref()),
+                    sealed_slots.as_deref(),
                 )?;
                 saw_kv = true;
             }

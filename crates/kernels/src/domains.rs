@@ -43,8 +43,8 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("flash_decode_t1.metal", include_str!("msl/fast/flash_decode_t1.metal")),
     ("flash_decode_mq_t1.metal", include_str!("msl/fast/flash_decode_mq_t1.metal")),
     ("radix_trunk_t1.metal", include_str!("msl/fast/radix_trunk_t1.metal")),
-    ("flash_prefill_tq4_t1.metal", include_str!("msl/fast/flash_prefill_tq4_t1.metal")),
     ("flash_decode_sealed_tq4_t1.metal", include_str!("msl/fast/flash_decode_sealed_tq4_t1.metal")),
+    ("flash_prefill_tq4_t1.metal", include_str!("msl/fast/flash_prefill_tq4_t1.metal")),
     ("flash_decode_tq4_t1.metal", include_str!("msl/fast/flash_decode_tq4_t1.metal")),
     ("decode_pv_splitk_t1.metal", include_str!("msl/fast/decode_pv_splitk_t1.metal")),
     ("qsa_attn_t1.metal", include_str!("msl/fast/qsa_attn_t1.metal")),
@@ -141,6 +141,7 @@ impl Domain {
                 | Domain::FastAttn
                 | Domain::FastGlm5
                 | Domain::FastTq4
+                | Domain::SealedTq4Fast
                 | Domain::FastGdp
         )
     }
@@ -343,7 +344,7 @@ impl Domain {
             ),
             Domain::FastTq4 => (&[], &["flash_decode_tq4_t1.metal"]),
             Domain::SealedTq4Fast => (
-                &["dtype.metal", "math.metal", "reduce.metal", "kv_tq4.metal", "kv_sealed_tq4.metal"],
+                &[],
                 &["flash_decode_sealed_tq4_t1.metal", "flash_prefill_tq4_t1.metal"],
             ),
             Domain::FastGdp => (&[], &["gdp_t1.metal"]),
@@ -356,21 +357,6 @@ impl Domain {
     /// exclusively so T1 and T2 shader sets never mix.
     pub(crate) fn source(self, simdgroup_bf16: bool) -> String {
         let (prereqs, active) = self.files();
-        if self == Domain::SealedTq4Fast {
-            // Fast scheduling, exact arithmetic. Keep the fast entry points out of all T2 sources.
-            let mut s = String::from(PRELUDE);
-            s.push_str("\n#define RX_GENERATED 1\n");
-            for (_, src) in SOURCES.iter().filter(|(n, _)| prereqs.contains(n)) {
-                s.push_str(src);
-                s.push('\n');
-            }
-            s.push_str("\n#undef RX_GENERATED\n#define RX_SEALED_TQ4 1\n");
-            for (_, src) in FAST_SOURCES.iter().filter(|(n, _)| active.contains(n)) {
-                s.push_str(src);
-                s.push('\n');
-            }
-            return s;
-        }
         if self.is_fast() {
             let mut s = String::new();
             if simdgroup_bf16 {

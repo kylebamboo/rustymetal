@@ -7,6 +7,11 @@ use crate::preflight::autotune::{ArchTuneCaps, KvQuantCap, ModelByteInventory, s
 use crate::{Device, Result};
 use std::path::Path;
 
+/// Concrete mode probed when checking a loaded model for persisted TQ4 tuning.
+pub fn tq4_mode_for_model(model: &LlamaModel, cfg: &KvCacheConfig) -> KvQuant {
+    if supports_sealed(model, cfg) { KvQuant::SealedTq4 } else { KvQuant::Tq4 }
+}
+
 /// Resolve the load-time policy against the requested concurrency and context.
 pub fn resolve_kv_at_load(
     command: &str,
@@ -15,10 +20,16 @@ pub fn resolve_kv_at_load(
     path: Option<&Path>,
     ctx: usize,
     slots: usize,
+    tq4_protect_explicit: bool,
 ) -> Result<KvCacheConfig> {
     let sealed = supports_sealed(model, &cfg);
     if cfg.quant != Some(KvQuant::Auto) {
         if cfg.quant == Some(KvQuant::Tq4) && sealed {
+            if tq4_protect_explicit {
+                return Err(crate::Error::InvalidArgument(
+                    "--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4; sealed KV protects its 16 sinks and 80-row live tail in BF16/F16".into()
+                ));
+            }
             return Ok(KvCacheConfig {
                 quant: Some(KvQuant::SealedTq4),
                 ..cfg

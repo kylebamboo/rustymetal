@@ -405,6 +405,7 @@ pub fn restore_checkpoint_into_cache(
     cache.spec_steps = None;
     cache.capture_spec_steps = false;
     cache.qwen4_last_res_hc = None;
+    cache.rewind_sealed_planes(cp.token_len);
     cache.len = cp.token_len;
     cache.mm_pos = cp.mm_pos.clone();
     cache.mm_trim();

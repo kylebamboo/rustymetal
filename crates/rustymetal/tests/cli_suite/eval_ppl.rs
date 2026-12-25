@@ -235,3 +235,38 @@ fn file_token_modes_do_not_build_the_tokenizer() {
     assert!(kld.abs() < 1e-3, "{out}");
     assert!(out.contains("Same top p:"), "{out}");
 }
+
+#[test]
+fn sealed_quant_help_inline_values_and_preload_refusals() {
+    use crate::{MISSING, run_code, run_full};
+    for command in ["serve", "generate", "bench", "bench-decode", "bench-long", "long-context", "eval-ppl"] {
+        let (ok, stdout, stderr) = run_full(&[command, "--help"]);
+        assert!(ok, "{command}: {stderr}");
+        assert!(format!("{stdout}{stderr}").contains("auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2"), "{command}: {stdout}{stderr}");
+    }
+    for (prefix, window) in [
+        (vec!["generate", MISSING, "hi"], "--kv-window"),
+        (vec!["serve", "-m", MISSING], "--kv-window"),
+        (vec!["eval-ppl", "-m", MISSING, "-f", "missing.txt"], "--kv-window"),
+        (vec!["bench-long", MISSING, "128"], "--window"),
+        (vec!["long-context", "bench", MISSING, "128"], "--window"),
+    ] {
+        let mut args = prefix.clone();
+        args.extend(["--kv-quant=tq-k4v2", window, "64"]);
+        let (code, _, err) = run_code(&args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(err.contains("kv_tq4: sliding-window"), "{arg:?}: {err}", arg = args);
+        if !prefix.contains(&"long-context") {
+            let mut args = prefix.clone();
+            args.extend(["--kv-quant=tq-k3v2", "--kv-dtype", "f32"]);
+            let (code, _, err) = run_code(&args);
+            assert_eq!(code, Some(2), "{args:?}: {err}");
+            assert!(err.contains("sealed KV requires --kv-dtype bf16, f16 or default"), "{args:?}: {err}");
+        }
+        let mut args = prefix;
+        args.push("--kv-quant=auto");
+        let (code, _, err) = run_code(&args);
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.contains(MISSING), "{args:?}: {err}");
+    }
+}

@@ -251,6 +251,23 @@ impl crate::nn::LlamaModel {
     }
 }
 
+fn slot_swa_window(model: &crate::nn::LlamaModel, i: usize) -> Option<usize> {
+    let window = if let Some(g) = &model.gemma4 {
+        g.config.is_swa.get(i).copied().unwrap_or(false).then_some(g.config.sliding_window)
+    } else if let Some(m) = &model.muse {
+        m.config.is_swa.get(i).copied().unwrap_or(false).then_some(m.config.sliding_window)
+    } else if let Some(m) = &model.inkling2 {
+        m.config.slot_is_swa(i).then_some(m.config.sliding_window)
+    } else {
+        None
+    };
+    window.filter(|&w| w != 0)
+}
+
+pub(super) fn has_global_attention_slot(model: &crate::nn::LlamaModel) -> bool {
+    model.tq4_attention_slot_mask().into_iter().enumerate().any(|(i, attn)| attn && slot_swa_window(model, i).is_none())
+}
+
 impl KvCache {
     pub(crate) fn slot_layout(&self, i: usize) -> KvLayout {
         match self.layer_layouts[i] {
@@ -453,6 +470,11 @@ impl KvCache {
     /// An empty cache for model `m` in mode `config` (`LlamaModel::new_cache_with`): the mode
     /// validated against the model's head dim and activation dtype.
     pub(crate) fn for_model(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> Result<KvCache> {
+        config.validate(if config.quant.is_some_and(KvQuant::is_sealed) {
+            tq4::load::sealed_head_dim(m)
+        } else {
+            m.config.head_dim
+        })?;
         if m.qwen4.is_some() && (config.window.is_some() || config.quant.is_some()) {
             return Err(crate::Error::Unsupported(
                 "Qwen4 lightning-indexer sparse attention (QSA) does not support sliding-window or quantised KV cache modes".into(),
@@ -501,7 +523,6 @@ impl KvCache {
         if config.quant.is_some_and(KvQuant::is_sealed) && !tq4::load::supports_sealed(m, &config) {
             return Err(Error::Unsupported("sealed KV is unavailable for this model geometry or store dtype".into()));
         }
-        config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
         let (cache, valid) = Self::init_model_layout(m, config);
         if !valid {
@@ -514,16 +535,7 @@ impl KvCache {
         let mut cache = KvCache::new(m.cache_layers(), config);
         let mut valid = true;
         for (i, slot) in cache.layer_layouts.iter_mut().enumerate() {
-            let window = if let Some(g4) = &m.gemma4 {
-                g4.config.is_swa.get(i).copied().unwrap_or(false).then_some(g4.config.sliding_window)
-            } else if let Some(mu) = &m.muse {
-                mu.config.is_swa.get(i).copied().unwrap_or(false).then_some(mu.config.sliding_window)
-            } else if let Some(ink) = &m.inkling2 {
-                ink.config.slot_is_swa(i).then_some(ink.config.sliding_window)
-            } else {
-                None
-            };
-            if let Some(window) = window.filter(|&w| w != 0) {
+            if let Some(window) = slot_swa_window(m, i) {
                 match (u32::try_from(window), u32::try_from(super::swa_ring_rows(window, config.prefill_chunk))) {
                     (Ok(window), Ok(ring)) => *slot = super::LayerLayout::SwaRing { window, ring },
                     _ => valid = false,

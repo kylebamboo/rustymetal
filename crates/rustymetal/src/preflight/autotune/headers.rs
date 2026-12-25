@@ -464,6 +464,7 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
     let heads = get_u64("num_attention_heads").unwrap_or(0);
     let kv_heads = get_u64("num_key_value_heads").unwrap_or(heads);
     let head_dim = get_u64("head_dim").unwrap_or_else(|| hidden.checked_div(heads).unwrap_or(0));
+    let global_head_dim = if id == HeaderArch::GEMMA4 { get_u64("global_head_dim").unwrap_or(512) } else { head_dim };
     let mut caps = ArchTuneCaps::for_arch(id, false);
     caps.min_kv_heads = if is_mla { 1 } else { kv_heads as usize };
     caps.max_head_dim = head_dim as usize;
@@ -476,7 +477,7 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         let shared = get_u64("num_kv_shared_layers").unwrap_or(0) as usize;
         let cache_layers = phys_layers.checked_sub(shared).filter(|&n| n > 0)
             .ok_or_else(|| Error::Format("Gemma 4 shared KV layers must leave at least one donor layer".into()))?;
-        let global_dim = get_u64("global_head_dim").unwrap_or(512);
+        let global_dim = global_head_dim;
         let global_kv = if text.get("attention_k_eq_v").and_then(Json::as_bool) == Some(true) {
             get_u64("num_global_key_value_heads").filter(|&n| n > 0).unwrap_or(kv_heads)
         } else {
@@ -574,9 +575,9 @@ fn parse_hf_config(root: &Json, source: &Path) -> Result<ParsedArchMeta> {
         caps.swa_window = (caps.swa_layer_count > 0).then_some(window as usize);
     }
     caps.kv_quant_cap = model_kv_quant_cap(
-        id, caps.swa_layer_count > 0, uniform_swa,
+        id, &caps, uniform_swa,
         id == HeaderArch::LLAMA4 && get_u64("attention_chunk_size").unwrap_or(8192) > 0,
-        caps.max_head_dim,
+        global_head_dim as usize,
     );
     let subkind = topology_subkind(id, ple_or_shared, period, (num_hybrid_layers, caps.hc_mult.unwrap_or(1)), (n_experts, top_k));
     let (global, swa) = if let Some(elems) = gemma_elems {

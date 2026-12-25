@@ -127,6 +127,7 @@ impl KvSharedPrefix {
             return None;
         }
         let mut out = self.clone();
+        super::tq4::sealed::slice_shared_planes(&mut out.layers, prefix_len).ok()?;
         out.snap.len = prefix_len;
         out.shared_trunk = Arc::new(OnceLock::new());
         let rows = &out.snap.mm_pos[..out.snap.mm_pos.len().min(prefix_len)];
@@ -365,8 +366,7 @@ impl KvCache {
         let restored = (|| -> Result<()> {
             for (((layer, base), saved), sealed) in self.layers.iter_mut().zip(bases).zip(ck.saved).zip(ck.sealed.into_iter().chain(std::iter::repeat_with(|| None))) {
                 let Some(base) = base else { continue }; // empty at the checkpoint
-                let (sk, sv) = sealed.unzip();
-                let (Some(mut k), Some(mut v)) = (super::commit::SealedSnapshot::restore(sk, base.0), super::commit::SealedSnapshot::restore(sv, base.1)) else { return Err(Error::Internal("no evaluated KV store to roll back to".into())) };
+                let (mut k, mut v) = super::commit::restore_sealed_pair(sealed.unzip(), base)?;
                 if let (KvPlane::Single(ks), KvPlane::Single(vs)) = (&mut k, &mut v) {
                     for (runs, buf) in saved {
                         let n: usize = runs.iter().map(|r| r.1).sum();

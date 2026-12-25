@@ -139,6 +139,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
     let mut a = Args::default();
     let mut it = args.into_iter();
     while let Some(f) = it.next() {
+        if let Some(v) = f.strip_prefix("--kv-quant=") {
+            a.kv_quant = Some(v.to_owned());
+            continue;
+        }
         if let Some((name, inline_val)) = f.split_once('=').filter(|(n, _)| rustymetal::offload::cli::is_offload_flag(n)) {
             rustymetal::offload::cli::parse_offload_flag(name, inline_val, &mut a.offload)
                 .map_err(|what| format!("{name}: expected {what}, got {inline_val:?}"))?;
@@ -198,15 +202,14 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
     if a.kv_sinks.is_some_and(|s| s > 0) && a.kv_window.is_none() {
         return Err("--kv-sinks needs --kv-window N".into());
     }
-    if let Some(k) = &a.kv_dtype {
-        rustymetal::kvcache::parse_kv_dtype(k).map_err(|e| format!("--kv-dtype: {e}"))?;
-    }
+    let store_dtype = a.kv_dtype.as_deref().map(rustymetal::kvcache::parse_kv_dtype)
+        .transpose().map_err(|e| format!("--kv-dtype: {e}"))?.flatten();
     let parsed_quant = match &a.kv_quant {
         Some(q) => rustymetal::kvcache::parse_kv_quant(q).map_err(|e| format!("--kv-quant: {e}"))?,
         None => None,
     };
-    rustymetal::kvcache::validate_tq4_protect_flag(a.kv_tq4_protect_boundaries.is_some(), parsed_quant)
-        .map_err(|_| rustymetal::kvcache::ERR_TQ4_PROTECT_REQUIRES_TQ4.to_string())?;
+    let kv = rustymetal::kvcache::KvCacheConfig { quant: parsed_quant, window: a.kv_window, store_dtype, ..Default::default() };
+    rustymetal::offload::cli::validate_kv_cli_flags(&kv, a.kv_tq4_protect_boundaries.is_some())?;
     if let Some(s) = &a.attn {
         s.parse::<rustymetal::AttnImpl>().map_err(|e| format!("--attn: {e}"))?;
     }
@@ -419,7 +422,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
 
     if let Source::Model { model, kv: Some(cfg), .. } = &mut source {
         *cfg = rustymetal::offload::cli::resolve_kv_at_load(
-            "eval-ppl", model, *cfg, a.model.as_deref().map(std::path::Path::new), ch.n_ctx, 1,
+            "eval-ppl", model, *cfg, a.model.as_deref().map(std::path::Path::new), ch.n_ctx, 1, a.kv_tq4_protect_boundaries.is_some(),
         )?;
         if model.attn_impl == rustymetal::AttnImpl::Flash {
             rustymetal::kvcache::check_flash_kv(cfg.window.is_some(), cfg.quant)?;

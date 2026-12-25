@@ -24,16 +24,17 @@ impl KvQuantCap {
 /// The two conditional architecture checks mirror `LlamaModel::arch_caps`.
 pub(super) fn model_kv_quant_cap(
     arch: HeaderArch,
-    per_layer_swa: bool,
+    caps: &ArchTuneCaps,
     uniform_swa: bool,
     llama4_chunked: bool,
-    head_dim: usize,
+    global_head_dim: usize,
 ) -> KvQuantCap {
+    let head_dim = caps.max_head_dim;
     if arch == HeaderArch::QWEN4 || uniform_swa || (arch == HeaderArch::LLAMA4 && llama4_chunked) {
         KvQuantCap::None
-    } else if arch.supports_sealed_kv() && reference::tq4::check_head_dim(head_dim).is_ok() {
+    } else if arch.supports_sealed_kv() && caps.global_layer_count > 0 && reference::tq4::check_head_dim(global_head_dim).is_ok() {
         KvQuantCap::SealedTq4 { supports_spec_verify: true }
-    } else if !arch.supports_kv_window_and_quant() || (arch == HeaderArch::MUSE && per_layer_swa) {
+    } else if !arch.supports_kv_window_and_quant() || (arch == HeaderArch::MUSE && caps.swa_layer_count > 0) {
         KvQuantCap::None
     } else if reference::tq4::check_head_dim(head_dim).is_ok() {
         KvQuantCap::LegacyTq4

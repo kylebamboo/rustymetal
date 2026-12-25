@@ -302,6 +302,14 @@ impl ModelByteInventory {
     }
 
     pub(crate) fn auto_kv_candidates(&self, ctx: usize, chunk: usize) -> [u64; 3] {
+        [
+            self.kv_residency_bytes(ctx, 1, KvChoice::F16, chunk),
+            self.sealed_kv_residency_bytes(ctx, chunk, 6),
+            self.sealed_kv_residency_bytes(ctx, chunk, 5),
+        ]
+    }
+
+    pub(crate) fn sealed_kv_residency_bytes(&self, ctx: usize, chunk: usize, code_bits: u64) -> u64 {
         use reference::tq4::{SEAL_ROWS, SINK_ROWS, TAIL_ROWS};
         let dense = self.kv_residency_bytes(ctx, 1, KvChoice::F16, chunk);
         let (global, _) = self.kv_planes(KvChoice::F16);
@@ -309,9 +317,9 @@ impl ModelByteInventory {
         let fixed = global.saturating_mul((SINK_ROWS + TAIL_ROWS) as u64);
         let sealed = ctx.saturating_sub(SINK_ROWS) / SEAL_ROWS * SEAL_ROWS;
         let rows = if sealed == 0 { SEAL_ROWS } else { caps::kv_backing_rows(sealed) };
-        let candidate = |bits| dense.saturating_sub(full).saturating_add(fixed)
-            .saturating_add(global.saturating_mul(rows as u64).saturating_mul(bits) / 32);
-        [dense, candidate(7), candidate(6)]
+        // Both halves contribute an F16 scale per 64 channels and an F16 mean per 64 tokens.
+        dense.saturating_sub(full).saturating_add(fixed)
+            .saturating_add(global.saturating_mul(rows as u64).saturating_mul(code_bits + 1) / 32)
     }
 
     fn swa_ring_rows(&self, rows: usize, prefill_chunk: usize) -> Option<usize> {

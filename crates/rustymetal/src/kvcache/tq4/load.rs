@@ -13,7 +13,7 @@ pub const ERR_DRAFT_MTP_TQ4: &str =
     "kv_quant tq4: draft-model and MTP KV caches must remain unquantised (BF16/F16)";
 
 /// Parse a KV quantisation as the CLI takes it (`--kv-quant`): `none` (unquantised: rows in the
-/// store dtype, [`KvCacheConfig::store_dt`]), `q8`, `q4` (an experiment), `tq4`, or `tq-k8v4`.
+/// store dtype, [`KvCacheConfig::store_dt`]), `auto`, `q8`, `q4`, `tq4`, `tq-k8v4`, `tq-k4v2`, or `tq-k3v2`.
 /// Dtype names are refused here: the store dtype is `--kv-dtype` ([`crate::kvcache::parse_kv_dtype`]: bf16, f16, f32).
 pub fn parse_kv_quant(s: &str) -> Result<Option<KvQuant>> {
     match s {
@@ -26,7 +26,7 @@ pub fn parse_kv_quant(s: &str) -> Result<Option<KvQuant>> {
         "tq-k4v2" => Ok(Some(KvQuant::TqK4V2)),
         "tq-k3v2" => Ok(Some(KvQuant::TqK3V2)),
         "bf16" | "f16" | "fp16" | "half" | "f32" | "fp32" | "float" => Err(invalid(format!(
-            "KV storage {s:?}: not a quantisation; use \"none\" (unquantised; or q8, q4, tq4, tq-k8v4), and choose the store dtype with --kv-dtype (bf16, the default under f32 activations; f16; f32, the activation dtype of f32-activation models)"
+            "KV storage {s:?}: not a quantisation; use \"none\" (unquantised; or auto, q8, q4, tq4, tq-k8v4, tq-k4v2, tq-k3v2), and choose the store dtype with --kv-dtype (bf16, the default under f32 activations; f16; f32, the activation dtype of f32-activation models)"
         ))),
         _ => Err(invalid(format!(
             "KV storage {s:?}: expected auto, none, q8, q4, tq4, tq-k8v4, tq-k4v2 or tq-k3v2"
@@ -108,11 +108,16 @@ pub fn resolve_kv_config_with_notice(
     resolved
 }
 
+pub(crate) fn sealed_head_dim(model: &LlamaModel) -> usize {
+    model.gemma4.as_ref().map_or(model.config.head_dim, |g| g.config.head_dim_global)
+}
+
 pub(crate) fn supports_sealed(model: &LlamaModel, cfg: &KvCacheConfig) -> bool {
     cfg.window.is_none()
         && cfg.store_dtype != Some(Dtype::F32)
         && model.config.sliding_window.is_none()
-        && reference::tq4::check_head_dim(model.config.head_dim).is_ok()
+        && reference::tq4::check_head_dim(sealed_head_dim(model)).is_ok()
+        && super::super::store::has_global_attention_slot(model)
         && matches!(
             model.arch_id(),
             ArchId::Standard

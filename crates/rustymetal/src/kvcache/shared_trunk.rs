@@ -702,6 +702,7 @@ impl KvCache {
         if shared.layer_layouts != self.layer_layouts || shared.layers.len() != n || shared.mla_kv.len() != n || shared.snap.linear.len() != n {
             return Err(Error::InvalidArgument("KvSharedPrefix layer count mismatch".into()));
         }
+        shared.verify_prefix_layers(self, shared.snap.len)?;
         if self.try_adopt_shared_trunk(shared) {
             return Ok(());
         }
@@ -718,6 +719,7 @@ impl KvCache {
         self.inkling2_conv = shared.snap.inkling2_conv.clone();
         self.spec_steps = None;
         self.capture_spec_steps = false;
+        self.rewind_sealed_planes(shared.snap.len);
         self.len = shared.snap.len;
         self.ring_highwater = if self.len > 0 && self.has_swa_rings() { shared.ring_highwater } else { 0 };
         self.mm_pos = shared.snap.mm_pos.clone();

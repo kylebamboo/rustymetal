@@ -10,7 +10,6 @@ mod cli;
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::{KvChoice, ServeProfile, TunedServeKnobs, default_tune_profile_path, resolve_checkpoint_tune_profile};
 use rustymetal::serve::config::ExplicitServeOverrides;
-use rustymetal::kvcache::KvQuant;
 use rustymetal::random::{DryBreakers, Key, SamplerState, dry_breakers_from_tokenizer};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, Error, Result};
@@ -63,7 +62,7 @@ fn apply_generate_tuned_kv(
         if let Some(choice) = knobs.kv_quant && !mask.contains(ExplicitServeOverrides::KV_QUANT) {
             let (quant, name) = match choice {
                 KvChoice::F16 => (None, "none"),
-                KvChoice::Tq4 => (Some(KvQuant::Tq4), "tq4"),
+                KvChoice::Tq4 => (Some(rustymetal::offload::cli::tq4_mode_for_model(model, &args.kv)), "tq4"),
             };
             let can_quantize = args.draft_model_path.is_none() && args.draft_head_path.is_none()
                 && args.mtp_draft_k.is_none_or(|k| k == 0)
@@ -331,6 +330,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     parsed.kv = rustymetal::offload::cli::resolve_kv_at_load(
         "generate", &model, parsed.kv, Some(dir), ids.len().saturating_add(parsed.max_new), 1,
+        parsed.explicit_tune_overrides.contains(ExplicitServeOverrides::TQ4_BOUNDARIES),
     )?;
     let mut cache = rustymetal::offload::cli::reserve_and_check_generate_kv(
         &model,

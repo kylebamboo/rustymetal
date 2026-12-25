@@ -36,7 +36,7 @@ Block-H64 Stage-1 TurboQuant (`KvQuant::Tq4`, `KvQuant::TqK8V4`) is not this aff
 The affine flash encoder in `flash.rs` `encode_with` still returns
 `Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")`. The working full-cache
 flash schedule is `T2FlashPrefillDecoded` in [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §5 (its own T2
-definition, not 0-ULP equal to `T2Exact`). `--kv-quant` accepts `tq4` and `tq-k8v4` (Slice 3, [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §7): the first and last attention slots use `Q8` when `--kv-tq4-protect-boundaries` is on (default), draft/MTP caches strip TQ4 (`for_draft()`), and `DeepSeek2` / `GLM-5` MLA caches auto-bypass TQ4 with a `stderr` notice (`resolve_kv_config`).
+definition, not 0-ULP equal to `T2Exact`). In the legacy v2 layout, `tq4` and `tq-k8v4` use boundary Q8 protection (Slice 3, [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §7): the first and last attention slots use `Q8` when `--kv-tq4-protect-boundaries` is on (default), draft/MTP caches strip TQ4 (`for_draft()`), and `DeepSeek2` / `GLM-5` MLA caches auto-bypass TQ4 with a `stderr` notice (`resolve_kv_config`).
 See [legacy v2 boundary layouts](../FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts) for
 the validation and replay rules for older protected states.
 
@@ -69,8 +69,10 @@ Sealed attention rotates Q once and computes each sealed block's unrotated
 `dot(q, mean_k)` once. Within that block, score each visible row as
 `scale * (dot(rotated_q, decoded_k) + dot(q, mean_k))`. Dot products are
 left folds in ascending channel order. Sinks and the tail use unrotated dot products.
-Inkling 2 adds its clamped relative score after scaling and starts the softmax with
-one zero-score, zero-value contribution. Use the owned exponential in the online
+Inkling 2 adds the relative score at bucket `min(pos - j, rel_width - 1)` after
+scaling and starts the softmax with one zero-score, zero-value contribution. A visible
+non-finite score poisons the output to canonical NaN. Future scores and future rows used
+to compute a new block mean cannot poison an earlier query. T2 uses the owned exponential in the online
 softmax. Scale both value accumulators and the current block's probability sum when
 the maximum increases. At each sealed block boundary add `block_mass * mean_v` to
 the unrotated accumulator. Inverse-rotate the rotated accumulator once, add the
@@ -81,17 +83,22 @@ block's final position, queries read its packed representation. This keeps the
 block mean from depending on future positions and makes a prefill's seal
 boundary independent of chunking. The cache releases the temporary input view
 when it commits the new planes.
-`T1Tq4FlashPrefill` uses this same arithmetic, stages each 64-row packed key block
-in threadgroup memory, and streams the values without allocating dense history.
-T2 sealing and attention use the same FP schedule
-on CPU and GPU. The numerical check for the unquantized hoisted-dot identity uses
+`T1Tq4FlashPrefill` processes keys in tiles of 64, with one simdgroup per query
+row. T1 uses SIMD dot reductions and SIMD H64 transforms. At D=512, decode and
+prefill stage rotated Q once in 4 KiB of threadgroup memory per two-query tile.
+The wide path uses one register accumulator. It adds each packed block's V mean
+in rotated coordinates and changes to dense coordinates at entry to a dense tile,
+then returns to rotated coordinates when the tile finishes. T1 uses a base-2 exponential and has maximum absolute
+error `1e-4` versus T2 for finite outputs at D=64, 128, 256, and 512. T2 sealing
+and attention are bitwise exact (0 ULP) between CPU and GPU. The numerical check for the unquantized hoisted-dot identity uses
 maximum absolute error `1e-4`.
 
 Fast decode tiles GQA query rows in groups of four through D=256, or groups of two
 at D=512. Long contexts use consecutive splits on 64-token block boundaries.
-Each split retains its maximum, normalizer, and both value accumulators, with
+Each split retains its maximum, normalizer, and value accumulators (the dense
+partial is zero at D=512), with
 the optional Inkling 2 zero sink assigned to the first split. Merge nonempty
-splits in ascending position order, using the same owned exponential to rescale
+splits in ascending position order, using the T1 base-2 exponential to rescale
 both inputs to the new maximum. Inverse-rotate once after the merge. Muse applies
 its sigmoid gate after rounding the attention result and gate to activation
 dtype, before the final store.
@@ -101,7 +108,9 @@ against single-stream attention. The 20-turn coherence check uses mean
 token-level `KL(P_bf16 || P_sealed)` ceilings of `0.05`, `0.10`, and
 `0.25` nats for K4V4, K4V2, and K3V2. It also requires
 `turn_20_kl <= 3.0 * max(turn_5_kl, 0.01)` and exact argmax agreement for
-the sink-dependent query.
+the verified sink-dependent turn with a fixed lowest-vocabulary-index tie rule.
+The deterministic rollout projects attention through a fixed vocabulary head and feeds each
+turn’s selected token into the next turn.
 
 **Positions and RoPE.** A key is rotated once, at write, with its own absolute position, and is never
 re-rotated: a key keeps its original RoPE position however far the window has moved. This is the classic

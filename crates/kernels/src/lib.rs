@@ -332,7 +332,9 @@ impl Context {
         if p.thread_execution_width() != 32 {
             return Err(Error::Unsupported(format!("{name}: SIMD width {} != 32 (contract assumes 32)", p.thread_execution_width())));
         }
-        let min_threads = if name.starts_with("kv_tq4_sealed_") || name.starts_with("t1_tq4_sealed_") {
+        let min_threads = if name.starts_with("t1_tq4_sealed_") {
+            if name.contains("_d512_") { 64 } else { 128 }
+        } else if name.starts_with("kv_tq4_sealed_") {
             32
         } else if name.starts_with("kv_tq4_seal_") {
             64
@@ -628,7 +630,7 @@ mod tests {
             (Domain::Tq4Kv, "kv_tq4_encode_f32"),
             (Domain::FastTq4, "t1_tq4_flash_decode_d64_f32"),
             (Domain::FastGdp, "t1_gdp_f32_vec4_c1_e1"),
-            (Domain::SealedTq4Fast, "t1_tq4_sealed_prefill_f16"),
+            (Domain::SealedTq4Fast, "t1_tq4_sealed_prefill_d64_f16"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let ctx1 = Context::new().unwrap();

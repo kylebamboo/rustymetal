@@ -42,8 +42,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut exact_t2 = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
+        let (flag, inline_quant) = a.split_once('=').filter(|(name, _)| *name == "--kv-quant")
+            .map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
-        match a.as_str() {
+        match flag {
             "--window" => kv.window = Some(val().parse().unwrap_or_else(|_| usage())),
             "--sinks" => kv.sinks = val().parse().unwrap_or_else(|_| usage()),
             "--chunk" => kv.prefill_chunk = Some(val().parse().unwrap_or_else(|_| usage())),
@@ -51,7 +53,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--matmul" => matmul_impl = val().parse().unwrap_or_else(|_| usage()),
             "--yarn" => yarn = Some(val().parse().unwrap_or_else(|_| usage())),
             "--quant" | "--kv-quant" => {
-                let v = val();
+                let v = inline_quant.map_or_else(&mut val, str::to_owned);
                 kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
                     eprintln!("{a}: {e}");
                     std::process::exit(2)
@@ -90,7 +92,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let json = rustymetal::json::parse(&cfg).map_err(|e| rustymetal::Error::InvalidArgument(format!("--yarn: {e:?}")))?;
         m.config.rope_scaling = rustymetal::rope::scaling_from_config(&json)?;
     }
-    kv = rustymetal::offload::cli::resolve_kv_at_load("bench-long", &m, kv, Some(std::path::Path::new(dir)), ctx.saturating_add(steps), 1)?;
+    kv = rustymetal::offload::cli::resolve_kv_at_load("bench-long", &m, kv, Some(std::path::Path::new(dir)), ctx.saturating_add(steps), 1, tq4_protect_explicit)?;
     let weights = m.weight_bytes();
     let est = m.kv_estimate(ctx, ctx + steps, &kv, rustymetal::kvcache::KvUse::PromptThenDecode);
     rustymetal::kvcache::check_memory(weights, &est)?;

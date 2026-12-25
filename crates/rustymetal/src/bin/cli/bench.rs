@@ -518,7 +518,7 @@ pub fn run_cli(args: Vec<String>) {
             tq4_protect_boundaries: cfg.kv_tq4_protect,
             ..Default::default()
         },
-        Some(&model_path), cfg.ctx_len.max(cfg.pp_tokens.saturating_add(cfg.steps)), 1,
+        Some(&model_path), cfg.ctx_len.max(cfg.pp_tokens.saturating_add(cfg.steps)), 1, cfg.kv_tq4_protect_explicit,
     ).unwrap_or_else(|e| fail_code(&e.to_string(), 1));
     let resolved_kv_label = rustymetal::kvcache::kv_quant_name(kv_cfg.quant);
     let (prefill_tps, decode_tps, decode_long_tps, hot_ttft_ms) =

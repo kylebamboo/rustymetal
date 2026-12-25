@@ -59,11 +59,17 @@ pub(crate) fn estimate_model_bytes(
             let inv = ModelByteInventory::from_path(path)?;
             let facts = if cfg.device == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
             let candidates = inv.auto_kv_candidates(cfg.serve.ctx_size, cfg.serve.prefill_chunk);
-            if kv_config.window.is_some() || kv_config.store_dtype == Some(crate::Dtype::F32) {
+            if kv_config.store_dtype == Some(crate::Dtype::F32) {
+                candidates[0].saturating_mul(2).saturating_mul(slots as u64)
+            } else if kv_config.window.is_some() {
                 candidates[0].saturating_mul(slots as u64)
             } else {
                 solve_auto_kv(&inv, &facts, cfg.serve.ctx_size, slots, candidates, crate::alloc::max_cached_bytes() as u64)?.1
             }
+        } else if let Some((k, v)) = kv_config.quant.and_then(crate::kvcache::KvQuant::sealed_widths) {
+            crate::preflight::autotune::ModelByteInventory::from_path(path)?
+                .sealed_kv_residency_bytes(cfg.serve.ctx_size, cfg.serve.prefill_chunk, k as u64 + v as u64)
+                .saturating_mul(slots as u64)
         } else {
             estimate_path_kv_bytes(path, cfg.serve.ctx_size, slots, &kv_config)
         };
@@ -207,6 +213,10 @@ pub(crate) fn kv_bytes_per_token_for_elems(elems: u64, is_mla: bool, kv_cfg: &Kv
         return elems.saturating_mul(elem_bytes);
     }
     match (kv_cfg.quant, kv_cfg.store_dtype) {
+        (Some(q), _) if q.is_sealed() => match q.sealed_widths() {
+            Some((k, v)) => elems.saturating_mul(k as u64 + v as u64 + 1) / 16,
+            None => elems,
+        },
         (Some(crate::kvcache::KvQuant::Tq4), _) => elems.saturating_mul(34) / 64,
         (Some(crate::kvcache::KvQuant::TqK8V4), _) => elems.saturating_mul(51) / 64,
         (Some(crate::kvcache::KvQuant::Affine { bits: 4, .. }), _) => elems.saturating_mul(36) / 64,
@@ -586,6 +596,7 @@ fn build_loaded_bundle_with_wsp(
     }).transpose()?;
     let resolved_kv = crate::offload::cli::resolve_kv_at_load(
         "serve", &model, cfg.serve.kv_config, cfg.path.as_deref(), cfg.serve.ctx_size, effective_slots,
+        cfg.serve.explicit_tune_overrides.contains(super::config::ExplicitServeOverrides::TQ4_BOUNDARIES),
     )?;
     if let Some(dm) = draft.as_ref() {
         check_draft_arch(&model, dm, resolved_kv.for_draft())?;

@@ -158,12 +158,12 @@ fn zeros(like: &Array, dtype: Dtype, rows: usize, width: usize) -> Result<Array>
 fn append_rows(old: &Array, new: &Array, start: usize, cap: usize) -> Result<Array> {
     let end = start + new.shape()[2];
     if end <= old.shape()[2] {
-        return Array::try_write_slice(old, new, 2, start);
+        return Array::try_write_slice(&old.try_contiguous()?, new, 2, start);
     }
     let mut parts = Vec::with_capacity(3);
-    if start != 0 {
-        parts.push(old.try_slice(2, 0, start)?);
-    }
+    // Keep the old backing reachable until growth completes, even when the
+    // first seal used none of its rows. Rollback holds only a weak handle.
+    parts.push(old.try_slice(2, 0, start)?);
     parts.push(new.clone());
     if cap > end {
         parts.push(zeros(new, new.dtype(), cap - end, new.shape()[3])?);
@@ -201,7 +201,10 @@ pub(crate) fn append(
         .ok_or_else(|| Error::Unsupported("sealed KV context overflow".into()))?;
     u32_of(need, "context")?;
     reference::tq4::check_head_dim(d).map_err(Error::Unsupported)?;
-    if heads == 0 || heads >= 65_536 || rows == 0 || (cache.in_spec_verify && rows > 16) {
+    if heads == 0 || heads >= 65_536 || rows == 0 {
+        return Err(Error::InvalidArgument("sealed KV requires 1..=65535 heads and at least one row".into()));
+    }
+    if cache.in_spec_verify && rows > 16 {
         return Err(Error::Unsupported(ERR_SEALED_VERIFY.into()));
     }
     let old = cache.layers[i].as_ref();
@@ -312,7 +315,9 @@ fn attend_with_extra(
     }
     k.verify_prefix(end)?;
     let mut inputs = vec![q.try_contiguous()?];
-    inputs.extend(k.arrays().into_iter().chain(v.arrays()).cloned());
+    for p in k.arrays().into_iter().chain(v.arrays()) {
+        inputs.push(p.try_contiguous()?);
+    }
     if let Some(rel) = relative
         && (rel.ndim() != 4
             || rel.shape()[..3] != [1, h, tq]
@@ -363,6 +368,39 @@ pub(in crate::kvcache) fn discard_fresh_views(layers: &mut [Option<KvLayer>]) {
     }
 }
 
+impl super::super::checkpoint::KvSharedPrefix {
+    pub(in crate::kvcache) fn verify_prefix_layers(&self, cache: &KvCache, len: usize) -> Result<()> {
+        for (i, (k, v)) in self.layers.iter().enumerate().filter_map(|(i, p)| Some((i, p.as_ref()?))) {
+            let rows = len.min(cache.layer_max_rows(i));
+            k.verify_rows(rows)?;
+            v.verify_rows(rows)?;
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::kvcache) fn slice_shared_planes(layers: &mut [Option<KvLayer>], len: usize) -> Result<()> {
+    for (k, v) in layers.iter_mut().flatten() {
+        if let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (k, v) {
+            for p in [k, v] {
+                p.verify_prefix(len)?;
+                p.rewind_tail(len);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl SealedPlane {
+    fn logical_tail_len(&self, len: usize) -> usize {
+        len.saturating_sub(SINK_ROWS + self.sealed_len)
+    }
+
+    fn rewind_tail(&mut self, len: usize) {
+        self.tail_len = self.logical_tail_len(len);
+    }
+}
+
 impl KvCache {
     pub(in crate::kvcache) fn with_sealed_verify<T>(
         &mut self,
@@ -379,7 +417,7 @@ impl KvCache {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, layer)| match layer {
-                    Some((KvPlane::Sealed(k), KvPlane::Sealed(v))) if k.tail_len >= SEAL_ROWS => {
+                    Some((KvPlane::Sealed(k), KvPlane::Sealed(v))) if k.logical_tail_len(self.len) >= SEAL_ROWS => {
                         Some((i, k, v))
                     }
                     _ => None,
@@ -387,8 +425,8 @@ impl KvCache {
                 .map(|(i, k, v)| -> Result<_> {
                     let (mut k, mut v) = (k.clone(), v.clone());
                     let layer = u32_of(i, "kv_source_layer")?;
-                    let kt = k.tail.try_slice(2, 0, k.tail_len)?;
-                    let vt = v.tail.try_slice(2, 0, v.tail_len)?;
+                    let kt = k.tail.try_slice(2, 0, k.logical_tail_len(self.len))?;
+                    let vt = v.tail.try_slice(2, 0, v.logical_tail_len(self.len))?;
                     k.seal_prefix(self, &kt, SEAL_ROWS, layer, false)?;
                     v.seal_prefix(self, &vt, SEAL_ROWS, layer, true)?;
                     Ok((i, (KvPlane::Sealed(k), KvPlane::Sealed(v))))
@@ -407,8 +445,8 @@ impl KvCache {
     pub(in crate::kvcache) fn rewind_sealed_planes(&mut self, keep: usize) {
         for (k, v) in self.layers.iter_mut().flatten() {
             if let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (k, v) {
-                k.tail_len = keep.saturating_sub(SINK_ROWS + k.sealed_len);
-                v.tail_len = k.tail_len;
+                k.rewind_tail(keep);
+                v.rewind_tail(keep);
             }
         }
     }

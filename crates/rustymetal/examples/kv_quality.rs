@@ -37,7 +37,7 @@ fn argmax(row: &[u32], dt: Dtype) -> usize {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: kv_quality <model-dir> <text-file> [tokens] [--quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--window N --sinks S] [--new N]");
+        eprintln!("usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--window N --sinks S] [--new N]");
         std::process::exit(2)
     };
     let mut mode = KvCacheConfig::default();
@@ -79,7 +79,7 @@ fn main() -> Result<()> {
     let dir = std::path::Path::new(dir.as_str());
     let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let m = LlamaModel::load(dir, Device::Gpu)?;
-    let mode = rustymetal::kvcache::resolve_kv_config_with_notice(&m, mode);
+
     // the logits' dtype: the activations', i.e. the embedding's (not the final norm weight's,
     // which is f32 on Qwen3.5); checked against the first logits below
     let dt = match m.embed.linear() {
@@ -90,6 +90,9 @@ fn main() -> Result<()> {
     let body = std::fs::read_to_string(text).map_err(|e| rustymetal::Error::Io(format!("{text}: {e}")))?;
     let ids = tok.encode(&body, false)?;
     let ids = &ids[..ids.len().min(n_tok)];
+    let mode = rustymetal::offload::cli::resolve_kv_at_load(
+        "kv-quality", &m, mode, Some(dir), ids.len().saturating_add(new), 1, tq4_protect_explicit,
+    )?;
     println!("mode {mode:?} vs full; text {} tokens", ids.len());
 
     // 1. teacher-forced

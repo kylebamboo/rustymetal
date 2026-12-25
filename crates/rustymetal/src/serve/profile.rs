@@ -69,7 +69,7 @@ impl ServeModelCapabilities {
             && !cfg.persist.context_shift
             && cfg.kv_config.window.is_none()
             && model
-                .new_cache_with(KvCacheConfig { quant: Some(KvQuant::Tq4), ..cfg.kv_config })
+                .new_cache_with(KvCacheConfig { quant: Some(crate::offload::cli::tq4_mode_for_model(model, &cfg.kv_config)), ..cfg.kv_config })
                 .is_ok();
         Self { has_mtp, has_rmvf_table, requires_single_slot, supports_tq4_kv }
     }

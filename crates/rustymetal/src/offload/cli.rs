@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 mod kv_load;
-pub use kv_load::resolve_kv_at_load;
+pub use kv_load::{resolve_kv_at_load, tq4_mode_for_model};
 
 use super::{OffloadMode, OffloadOptions};
 use crate::kvcache::{KvCacheConfig, KvQuant, KvUse, check_memory};
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 /// Shared help lines for `--kv-*` cache quantisation & TQ4 boundary-protection flags.
 pub const KV_HELP_FLAGS: &str = "\
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
-  --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)";
+  --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)";
 
 /// Parse a boolean KV CLI flag (`--kv-tq4-protect-boundaries` / `--no-kv-tq4-protect-boundaries`).
 /// Returns `true` when consumed and records `tq4_protect_explicit = true` for post-parse validation.
@@ -49,6 +49,12 @@ pub fn validate_kv_cli_flags(
     }
     if kv.sinks > 0 && kv.window.is_none() {
         return Err("--kv-sinks requires --kv-window");
+    }
+    if kv.window.is_some() && kv.quant.is_some_and(|q| q.is_tq4() || q.is_sealed()) {
+        return Err(crate::kvcache::tq4::ERR_SWA_WINDOW_SHIFT);
+    }
+    if kv.store_dtype == Some(crate::Dtype::F32) && kv.quant.is_some_and(KvQuant::is_sealed) {
+        return Err("sealed KV requires --kv-dtype bf16, f16 or default");
     }
     Ok(())
 }

@@ -265,6 +265,14 @@ impl<R: Read> StateReader<R> {
     /// An optional array with optional strict K/V axis-2 trim validation (`expected_trim_len`) and
     /// bounded pre-allocation cap check (`max_array_bytes`).
     pub(crate) fn kv_array(&mut self, device: Device, expected_trim_len: Option<usize>) -> Result<Option<Array>> {
+        self.read_array(device, expected_trim_len, false)
+    }
+
+    pub(crate) fn sealed_array(&mut self, device: Device, rows: usize) -> Result<Option<Array>> {
+        self.read_array(device, Some(rows), true)
+    }
+
+    fn read_array(&mut self, device: Device, expected_trim_len: Option<usize>, strict: bool) -> Result<Option<Array>> {
         match self.u8()? {
             0 => return Ok(None),
             1 => {}
@@ -290,7 +298,7 @@ impl<R: Read> StateReader<R> {
         crate::layout::validate_shape(&shape)?;
         if let Some(len) = expected_trim_len {
             let valid_trim = if axis == NO_TRIM {
-                kept == 0
+                kept == 0 && (!strict || (ndim == 4 && shape[2] == len))
             } else {
                 axis == 2 && kept == len && ndim == 4 && kept <= shape[2]
             };
@@ -472,7 +480,7 @@ impl KvCache {
         device: Device,
         expected_dims: Option<(usize, usize)>,
     ) -> Result<()> {
-        self.read_state_versioned_with_legacy(version, r, device, expected_dims, None).map(|_| ())
+        self.read_state_versioned_with_legacy(version, r, device, expected_dims, None, None).map(|_| ())
     }
 
     /// Version-aware state hydration with optional pre-fix `legacy_tq4` (`(boundary, attn_mask)`)
@@ -486,6 +494,7 @@ impl KvCache {
         device: Device,
         expected_dims: Option<(usize, usize)>,
         legacy_tq4: Option<((usize, usize), &[bool])>,
+        sealed_slots: Option<&[Option<super::tq4::persist::SlotGeometry>]>,
     ) -> Result<bool> {
         let len = r.usize()?;
         let n = r.usize()?;
@@ -560,6 +569,9 @@ impl KvCache {
                     }
                     tag => return Err(Error::Format(format!("KV state: unknown plane tag {tag} at layer {i}"))),
                 }
+            }
+            if let Some(slots) = sealed_slots {
+                super::tq4::persist::validate_slots(&v, slots, len)?;
             }
             (v, false)
         };

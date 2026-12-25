@@ -366,7 +366,9 @@ pub fn serve_with_listener_spec(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
     }
-    let mut kv_cfg = crate::offload::cli::resolve_kv_at_load("serve", model, cfg.kv_config, None, cfg.ctx_size, effective_slots)?;
+    let mut kv_cfg = crate::offload::cli::resolve_kv_at_load("serve", model, cfg.kv_config, None, cfg.ctx_size, effective_slots,
+        cfg.explicit_tune_overrides.contains(config::ExplicitServeOverrides::TQ4_BOUNDARIES),
+    )?;
     kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(cfg.prefill_chunk));
     if let Some(dm) = draft {
         check_draft_arch(model, dm, kv_cfg.for_draft())?;

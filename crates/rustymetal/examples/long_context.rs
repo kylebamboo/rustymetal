@@ -37,6 +37,7 @@ use std::time::Instant;
 #[derive(Copy, Clone)]
 struct Mode {
     kv: KvCacheConfig,
+    tq4_protect_explicit: bool,
     attn: AttnImpl,
     matmul: rustymetal::MatmulImpl,
     exec_mode: rustymetal::ExecMode,
@@ -66,8 +67,8 @@ usage:
 flags:
   --attn exact|flash      Attention kernel (default: exact)
   --matmul exact|split-k  Dense matmul kernel (default: exact)
-  --quant none|q8|q4|tq4|tq-k8v4  KV quantisation (default: none; alias --kv-quant)
-  --[no-]kv-tq4-protect-boundaries  Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
+  --quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; alias --kv-quant)
+  --[no-]kv-tq4-protect-boundaries  Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --window N              Sliding-window ring KV capacity >= 1
   --sinks S               Pinned attention sink tokens >= 0 (requires --window)
   --chunk N               Prefill chunk size >= 1 (default: unchunked; 512 if windowed)
@@ -82,20 +83,22 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, matmul: rustymetal::MatmulImpl::Exact, exec_mode: rustymetal::ExecMode::Fast, yarn: None, f32_residual: false };
+    let mut mode = Mode { kv: KvCacheConfig::default(), tq4_protect_explicit: false, attn: AttnImpl::Exact, matmul: rustymetal::MatmulImpl::Exact, exec_mode: rustymetal::ExecMode::Fast, yarn: None, f32_residual: false };
     let mut tq4_protect_explicit = false;
     let (mut depth, mut save, mut no_cpu, mut yarn_orig, mut prompt_only) = (0.1f64, None::<String>, false, 32768u64, false);
     let mut pos = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
+        let (flag, inline_quant) = a.split_once('=').filter(|(name, _)| *name == "--kv-quant")
+            .map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
         let num = |s: String| s.parse::<usize>().unwrap_or_else(|_| usage());
-        match a.as_str() {
+        match flag {
             "--window" => mode.kv.window = Some(num(val())),
             "--sinks" => mode.kv.sinks = num(val()),
             "--chunk" => mode.kv.prefill_chunk = Some(num(val())),
             "--quant" | "--kv-quant" => {
-                let v = val();
+                let v = inline_quant.map_or_else(&mut val, str::to_owned);
                 mode.kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
                     eprintln!("{a}: {e}");
                     std::process::exit(2)
@@ -120,6 +123,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         eprintln!("{msg}");
         std::process::exit(2);
     }
+    mode.tq4_protect_explicit = tq4_protect_explicit;
     if let Some(y) = &mut mode.yarn {
         y.1 = yarn_orig;
     }
@@ -252,7 +256,7 @@ fn measure(m: &LlamaModel, prompt: &[u32], steps: usize, stop: &[u32], mode: &Mo
 
 fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
-    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), ctx.saturating_add(steps), 1)?, ..*mode };
+    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), ctx.saturating_add(steps), 1, mode.tq4_protect_explicit)?, ..*mode };
     let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
     measure(&m, &prompt, steps.max(3), &[], &mode)?;
     Ok(())
@@ -260,7 +264,7 @@ fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
 
 fn profile(path: &str, ctx: usize, chunk: usize, samples: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
-    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), ctx, 1)?, ..*mode };
+    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), ctx, 1, mode.tq4_protect_explicit)?, ..*mode };
     // the calls are `chunk` tokens each: estimate the cache as a chunked prefill
     let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, ..mode };
     check(&m, ctx, 0, &chunked)?;
@@ -338,7 +342,7 @@ fn needle(path: &str, hay: &str, tokens: usize, depth: f64, save: Option<&str>, 
         return Ok(());
     }
     let (tok, m) = load(path, Device::Gpu, mode)?;
-    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), tokens.saturating_add(24), 1)?, ..*mode };
+    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), tokens.saturating_add(24), 1, mode.tq4_protect_explicit)?, ..*mode };
     let hay = std::fs::read_to_string(hay).map_err(|e| Error::Io(format!("{hay}: {e}")))?;
     let prompt = needle_prompt(&tok, &hay, tokens, depth)?;
     if let Some(f) = save {
@@ -388,7 +392,7 @@ fn argmax(bits: &[u32]) -> u32 {
 
 fn exact(path: &str, text: &str, tokens: usize, steps: usize, cpu: bool, mode: &Mode) -> Result<()> {
     let (tok, gpu) = load(path, Device::Gpu, mode)?;
-    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &gpu, mode.kv, Some(std::path::Path::new(path)), tokens.saturating_add(steps), 1)?, ..*mode };
+    let mode = Mode { kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &gpu, mode.kv, Some(std::path::Path::new(path)), tokens.saturating_add(steps), 1, mode.tq4_protect_explicit)?, ..*mode };
     let text = std::fs::read_to_string(text).map_err(|e| Error::Io(format!("{text}: {e}")))?;
     let ids = tok.encode_with(&text, false, false)?;
     let prompt = &ids[..tokens.min(ids.len())];

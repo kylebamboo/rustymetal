@@ -455,7 +455,7 @@ fn parse_gguf_meta(h: &GgufHeader, source: &Path) -> Result<ParsedArchMeta> {
         _ => caps.supports_batched_decode,
     };
     caps.kv_quant_cap = model_kv_quant_cap(
-        id, swa_layers > 0, uniform_swa, int("attention.sliding_window").unwrap_or(8192) > 0, caps.max_head_dim,
+        id, &caps, uniform_swa, int("attention.sliding_window").unwrap_or(8192) > 0, key_len as usize,
     );
     let period = has_swa.then(|| pattern_array.as_ref().map_or(Some(pattern_period), |v| {
         observed_swa_period(v.iter().take(phys_layers).copied())

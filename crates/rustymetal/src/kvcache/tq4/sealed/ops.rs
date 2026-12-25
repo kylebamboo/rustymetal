@@ -169,7 +169,7 @@ pub(crate) fn run_cpu(
                 let q: Vec<f32> = (0..d).map(|c| views[0].float(qh, row, c)).collect();
                 let rel = |j: usize| {
                     views.get(11).map_or(0.0, |v| {
-                        v.float(qh, row, (pos - j).min(1024).min(v.array.shape()[3] - 1))
+                        v.float(qh, row, (pos - j).min(v.array.shape()[3] - 1))
                     })
                 };
                 let fresh = p.fresh_start as usize;
@@ -242,6 +242,17 @@ fn bytes<const N: usize>(p: [u32; N]) -> Vec<u8> {
     p.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
+pub(super) fn select_sealed_dispatch(fast: bool, d: usize, tq: usize, offset: usize) -> (&'static str, usize, usize, usize) {
+    let tile = if d == 512 { 2 } else { 4 };
+    let body = (offset + tq).saturating_sub(SINK_ROWS);
+    let split_rows = body.div_ceil(SEAL_ROWS * 64).max(4) * SEAL_ROWS;
+    match (fast, tq <= 16) {
+        (false, _) => ("kv_tq4_sealed_attention", tile, 1, split_rows),
+        (true, true) => ("t1_tq4_sealed_decode", tile, body.div_ceil(split_rows).max(1), split_rows),
+        (true, false) => ("t1_tq4_sealed_prefill", tile, 1, split_rows),
+    }
+}
+
 pub(crate) fn encode_gpu(
     (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
     prim: Prim,
@@ -296,14 +307,17 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threadgroups(MTLSize::x(groups.div_ceil(4)), MTLSize::x(64));
         }
         Prim::KvSealedAttention(p) => {
+            let capacities = [inputs[2].shape()[2], inputs[4].shape()[2]];
+            if [inputs[3].shape()[2], inputs[7].shape()[2], inputs[8].shape()[2]] != [capacities[0]; 3]
+                || inputs[9].shape()[2] != capacities[1] || capacities[0] / SEAL_ROWS != capacities[1]
+            {
+                return Err(Error::Internal("sealed KV K/V capacities disagree".into()));
+            }
             let kv = &inputs[1];
             let suffix = crate::kvcache::store::kernel_dt(x.dtype(), kv.dtype());
-            let family = match (p.fast, n <= 16) {
-                (false, _) => "kv_tq4_sealed_attention",
-                (true, true) => "t1_tq4_sealed_decode",
-                (true, false) => "t1_tq4_sealed_prefill",
-            };
-            let pso = ctx.pipeline(&format!("{family}_{suffix}"))?;
+            let (family, tile, splits, split_rows) = select_sealed_dispatch(p.fast, d, n, p.offset as usize);
+            let name = if p.fast { format!("{family}_d{d}_{suffix}") } else { format!("{family}_{suffix}") };
+            let pso = ctx.pipeline(&name)?;
             enc.set_pipeline(&pso);
             for i in 0..12 {
                 bind(i);
@@ -323,18 +337,9 @@ pub(crate) fn encode_gpu(
             } else {
                 0
             };
-            let capacities = [inputs[2].shape()[2], inputs[4].shape()[2]];
             if node.size() == 0 {
                 return Ok(0);
             }
-            let tile = if d == 512 { 2 } else { 4 };
-            let body = (p.offset as usize + n).saturating_sub(SINK_ROWS);
-            let split_rows = body.div_ceil(SEAL_ROWS * 64).max(4) * SEAL_ROWS;
-            let splits = if p.fast && n <= 16 {
-                body.div_ceil(split_rows).max(1)
-            } else {
-                1
-            };
             let partial = if splits > 1 {
                 let bytes = (h * n)
                     .checked_mul(splits)
@@ -373,10 +378,10 @@ pub(crate) fn encode_gpu(
             enc.set_bytes(13, &params);
             enc.dispatch_threadgroups(
                 MTLSize::new((h / hkv as usize * n).div_ceil(tile), hkv as usize, splits),
-                MTLSize::x(32),
+                MTLSize::x(if p.fast { 32 * tile } else { 32 }),
             );
             if let Some(partial) = partial {
-                let merge = ctx.pipeline(&format!("t1_tq4_sealed_merge_{}", x.dtype().name()))?;
+                let merge = ctx.pipeline(&format!("t1_tq4_sealed_merge_d{d}_{}", x.dtype().name()))?;
                 enc.set_pipeline(&merge);
                 enc.set_buffer(0, partial.buffer(), 0);
                 enc.set_buffer(1, out.buffer(), 0);
@@ -387,7 +392,7 @@ pub(crate) fn encode_gpu(
                     inputs[i].offset() * inputs[i].dtype().size(),
                 );
                 enc.set_bytes(3, &params);
-                enc.dispatch_threads(MTLSize::x(h * n), MTLSize::x(32));
+                enc.dispatch_threadgroups(MTLSize::x((h * n).div_ceil(tile)), MTLSize::x(tile * 32));
                 scratch.push(partial);
                 return Ok(2);
             }

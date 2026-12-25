@@ -20,6 +20,7 @@ impl ExplicitServeOverrides {
     pub const ATTN: Self = Self(1 << 5);
     pub const SPEC_MAX_CTX: Self = Self(1 << 6);
     pub const PROFILE: Self = Self(1 << 7);
+    pub const TQ4_BOUNDARIES: Self = Self(1 << 8);
 
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
@@ -189,6 +190,12 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
                 "models[{idx}]: \"kv_sinks\" requires \"kv_window\""
             )));
         }
+        let explicit = entry.serve.kv_config.quant.is_some_and(|q| q.is_tq4()) && (own_tq4_protect || base_tq4_protect);
+        if explicit {
+            entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::TQ4_BOUNDARIES);
+        }
+        crate::offload::cli::validate_kv_cli_flags(&entry.serve.kv_config, explicit)
+            .map_err(|msg| Error::InvalidArgument(msg.into()))?;
         entry.serve.validate()?;
         models.push(entry);
     }

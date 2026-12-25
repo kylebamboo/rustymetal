@@ -13,6 +13,7 @@ pub(super) struct Pre {
     buf: Weak<Storage>,
     dtype: Dtype,
     shape: Vec<usize>,
+    strides: Vec<isize>,
     offset: usize,
     device: Device,
 }
@@ -20,11 +21,11 @@ pub(super) struct Pre {
 impl Pre {
     pub(super) fn of(a: &Array) -> Option<Pre> {
         let buf = Arc::downgrade(&a.storage()?);
-        Some(Pre { buf, dtype: a.dtype(), shape: a.shape().to_vec(), offset: a.offset(), device: a.device() })
+        Some(Pre { buf, dtype: a.dtype(), shape: a.shape().to_vec(), strides: a.strides().to_vec(), offset: a.offset(), device: a.device() })
     }
 
     pub(super) fn get(&self) -> Option<Array> {
-        Array::from_storage(self.buf.upgrade()?, self.dtype, &self.shape, self.offset, self.device).ok()
+        Array::from_storage_view(self.buf.upgrade()?, self.dtype, self.shape.clone(), self.strides.clone(), self.offset, self.device).ok()
     }
 }
 
@@ -112,7 +113,7 @@ impl SealedSnapshot {
         Ok(Self { sinks, tail, sealed_len: p.sealed_len, tail_len: p.tail_len })
     }
 
-    pub(super) fn restore(snapshot: Option<Self>, base: Option<KvPlane>) -> Option<KvPlane> {
+    fn restore(snapshot: Option<Self>, base: Option<KvPlane>) -> Option<KvPlane> {
         match (snapshot, base) {
             (Some(s), Some(KvPlane::Sealed(mut p))) => {
                 if let Some(sinks) = s.sinks {
@@ -127,6 +128,39 @@ impl SealedSnapshot {
             _ => None,
         }
     }
+}
+
+pub(super) fn restore_sealed_pair(
+    (sk, sv): (Option<SealedSnapshot>, Option<SealedSnapshot>),
+    (k, v): (Option<KvPlane>, Option<KvPlane>),
+) -> Result<(KvPlane, KvPlane)> {
+    let fail = || crate::Error::Internal("no evaluated KV store to roll back to".into());
+    let mut k = SealedSnapshot::restore(sk, k).ok_or_else(fail)?;
+    let mut v = SealedSnapshot::restore(sv, v).ok_or_else(fail)?;
+    if let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (&mut k, &mut v) {
+        use reference::tq4::SEAL_ROWS;
+        let cap = [k.qs.shape()[2], v.qs.shape()[2], k.meta.shape()[2], v.meta.shape()[2],
+            k.blk_mean.shape()[2] * SEAL_ROWS, v.blk_mean.shape()[2] * SEAL_ROWS]
+            .into_iter().min().ok_or_else(fail)?;
+        if cap < k.sealed_len || cap < v.sealed_len {
+            return Err(fail());
+        }
+        let crop = |a: &mut Array, rows| -> Result<()> {
+            if a.shape()[2] != rows {
+                let storage = a.storage().ok_or_else(fail)?;
+                let mut shape = a.shape().to_vec();
+                shape[2] = rows;
+                *a = Array::from_storage_view(storage, a.dtype(), shape, a.strides().to_vec(), a.offset(), a.device())?;
+            }
+            Ok(())
+        };
+        for p in [k, v] {
+            crop(&mut p.qs, cap)?;
+            crop(&mut p.meta, cap)?;
+            crop(&mut p.blk_mean, cap / SEAL_ROWS)?;
+        }
+    }
+    Ok((k, v))
 }
 
 pub(super) type SealedSnapshots = Vec<Option<(SealedSnapshot, SealedSnapshot)>>;

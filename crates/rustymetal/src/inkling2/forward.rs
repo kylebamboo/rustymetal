@@ -223,7 +223,7 @@ fn run_layer_attn(
             let o = match &planes {
                 (KvPlane::Sealed(k), KvPlane::Sealed(v)) => crate::kvcache::tq4::sealed::attend(
                     &q_heads, k, v, u32::try_from(il).map_err(|_| Error::Unsupported("KV source layer exceeds u32".into()))?, offset,
-                    reference::ops::rsqrt(c.head_dim as f32), use_fast_rel, Some(&rel_table),
+                    reference::ops::rsqrt(c.head_dim as f32), !probe_exact && model.exec_mode == crate::ExecMode::Fast, Some(&rel_table),
                 )?,
                 (KvPlane::Single(k), KvPlane::Single(v)) => {
                     let ring = ca.slot_layout(il).ring;

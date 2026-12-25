@@ -144,6 +144,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         } else if a == "--allow-routed-experts" {
             allow_routed_experts = true;
         } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut cfg.kv_config, &mut tq4_protect_explicit) {
+            cfg.explicit_tune_overrides.insert(rustymetal::serve::config::ExplicitServeOverrides::TQ4_BOUNDARIES);
         } else {
             let (name, inline) = match a.split_once('=') {
                 Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -424,7 +425,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if let Some(m) = model_opt.take() {
             multi_models.push(m);
         }
-        // Single-model flags have no per-model form here: refuse them rather than ignore them.
         for (set, flag, hint) in [
             (cfg.draft_head.is_some(), "--draft-head", "set \"draft_head\" per model in a --models-config file"),
             (draft_path.is_some(), "--draft-model", "set \"draft_model\" per model in a --models-config file"),
@@ -681,7 +681,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             eprintln!("--slots auto -> {auto}");
             cfg.slots = auto.slots;
         }
-        cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load("serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots)?;
+        cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load("serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit)?;
         let _ = model.new_cache_with(cfg.kv_config)?;
         let est = model.kv_estimate(
             cfg.prefill_chunk.min(cfg.ctx_size), cfg.ctx_size, &cfg.kv_config,

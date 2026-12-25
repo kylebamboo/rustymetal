@@ -276,21 +276,60 @@ pub(crate) fn read_layers_v2<R: Read>(
 
 pub(crate) const TAG_SEALED: u8 = 3;
 
+pub(crate) type SlotGeometry = (usize, usize, Dtype);
+
+pub(crate) fn slot_geometry(model: &crate::nn::LlamaModel, cfg: super::KvCacheConfig) -> Vec<Option<SlotGeometry>> {
+    let dtype = cfg.store_dt(model.activation_dtype());
+    model.tq4_attention_slot_mask().into_iter().enumerate().map(|(i, attn)| {
+        attn.then(|| {
+            let (h, d) = if let Some(g) = &model.gemma4 {
+                let d = if g.config.is_swa[i] { g.config.head_dim_swa } else { g.config.head_dim_global };
+                (g.config.num_kv_heads_per_layer[i], d)
+            } else {
+                (model.config.num_kv_heads, model.config.head_dim)
+            };
+            (h, d, dtype)
+        })
+    }).collect()
+}
+
+pub(crate) fn validate_slots(layers: &[Option<KvLayer>], slots: &[Option<SlotGeometry>], len: usize) -> Result<()> {
+    for (i, (layer, expected)) in layers.iter().zip(slots).enumerate() {
+        if len > 0 && expected.is_some() && layer.is_none() {
+            return Err(Error::Format(format!("KV state: missing required attention plane at layer {i}")));
+        }
+        if let Some((k, v)) = layer {
+            for p in [k, v] {
+                let a = match p {
+                    KvPlane::Sealed(p) => &p.sinks,
+                    KvPlane::Single(a) => a,
+                    _ => return Err(Error::Format("KV state: unexpected v3 plane".into())),
+                };
+                if *expected != Some((a.shape()[1], a.shape()[3], a.dtype())) {
+                    return Err(Error::Format(format!("KV state: plane geometry disagrees with model at layer {i}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write_sealed<W: Write>(
     w: &mut StateWriter<W>, k: &super::sealed::SealedPlane, v: &super::sealed::SealedPlane, len: usize,
 ) -> Result<()> {
     k.verify_prefix(len)?;
     v.verify_prefix(len)?;
-    // A shared prefix can borrow backing planes from a longer live cache.
-    let tail_len = len.saturating_sub(reference::tq4::SINK_ROWS + k.sealed_len);
+    use reference::tq4::{SEAL_ROWS, SINK_ROWS};
+    let tail_len = len.saturating_sub(SINK_ROWS + k.sealed_len);
     w.u8(TAG_SEALED)?;
     w.usize(k.sealed_len)?;
     w.usize(tail_len)?;
     w.u8(k.width as u8)?;
     w.u8(v.width as u8)?;
+    let rows = [len.min(SINK_ROWS), k.sealed_len, k.sealed_len, k.sealed_len / SEAL_ROWS, tail_len];
     for p in [k, v] {
-        for a in p.arrays() {
-            w.array(Some(a), None)?;
+        for (a, rows) in p.arrays().into_iter().zip(rows) {
+            w.array(Some(a), Some((2, rows)))?;
         }
     }
     Ok(())
@@ -310,8 +349,12 @@ pub(crate) fn read_sealed<R: Read>(
         return Err(bad());
     }
     let mut take = |width: reference::tq4::CodeWidth| -> Result<super::sealed::SealedPlane> {
-        let mut read = || r.kv_array(device, None)?.ok_or_else(bad);
-        let (sinks, qs, meta, blk_mean, tail) = (read()?, read()?, read()?, read()?, read()?);
+        let mut read = |rows| r.sealed_array(device, rows)?.ok_or_else(bad);
+        let sinks = read(len.min(SINK_ROWS))?;
+        let qs = read(sealed_len)?;
+        let meta = read(sealed_len)?;
+        let blk_mean = read(sealed_len / SEAL_ROWS)?;
+        let tail = read(tail_len)?;
         let &[1, h, SINK_ROWS, d] = sinks.shape() else { return Err(bad()); };
         let &[1, _, rows, _] = qs.shape() else { return Err(bad()); };
         if h == 0 || reference::tq4::check_head_dim(d).is_err() || rows < sealed_len
@@ -338,11 +381,46 @@ mod tests {
     use super::super::tests::tiny_gqa_model;
     use crate::alloc::{clear_cache, command_buffers, fault};
     use crate::kvcache::persist::{StateReader, StateWriter};
-    use crate::kvcache::{KvCacheConfig, KvQuant};
+    use crate::kvcache::{KvCacheConfig, KvPlane, KvQuant};
     use crate::serve::profile::CoopChunkPolicy;
     use crate::serve::slot_store::{decode_state, encode_state, model_fingerprint};
     use crate::{Array, Device, Error, Result};
     use reference::rng::Rng;
+
+    #[test]
+    fn sealed_v3_refuses_wrong_model_geometry_and_missing_required_plane() -> Result<()> {
+        let m = tiny_gqa_model(1, 64, Device::Cpu);
+        let cfg = KvCacheConfig { quant: Some(KvQuant::TqK4V2), ..Default::default() };
+        let tokens = [3u32; 84];
+        let fingerprint = model_fingerprint(&m, &cfg, "sealed-geometry")?;
+        let mut live = m.new_cache_with(cfg)?;
+        m.forward(&tokens, &mut live, true)?.eval()?;
+        let baseline = encode_state(Vec::new(), "slot", &fingerprint, &tokens, &live, None)?.0;
+        live.layers[0] = None;
+        let missing = encode_state(Vec::new(), "slot", &fingerprint, &tokens, &live, None)?.0;
+        assert!(matches!(decode_state(missing.as_slice(), &fingerprint, &m, cfg, None),
+            Err(Error::Format(s)) if s == "KV state: missing required attention plane at layer 0"));
+
+        for dim in [128, 64] {
+            let bad = tiny_gqa_model(1, dim, Device::Cpu);
+            let mut wrong = bad.new_cache_with(cfg)?;
+            bad.forward(&tokens, &mut wrong, true)?.eval()?;
+            if dim == 64 {
+                let Some((KvPlane::Sealed(k), KvPlane::Sealed(v))) = wrong.layers[0].as_mut() else {
+                    panic!("missing sealed test plane");
+                };
+                for p in [k, v] {
+                    p.sinks = p.sinks.try_astype(crate::Dtype::F16)?;
+                    p.tail = p.tail.try_astype(crate::Dtype::F16)?;
+                }
+            }
+            let wrong = encode_state(Vec::new(), "slot", &fingerprint, &tokens, &wrong, None)?.0;
+            assert!(matches!(decode_state(wrong.as_slice(), &fingerprint, &m, cfg, None),
+                Err(Error::Format(s)) if s == "KV state: plane geometry disagrees with model at layer 0"));
+        }
+        decode_state(baseline.as_slice(), &fingerprint, &m, cfg, None)?;
+        Ok(())
+    }
 
     /// Checksummed nonempty legacy saves missing a required attention layer (`(None, None)`) must
     /// be rejected immediately instead of masked by legacy rebuild or accepted as current (including
@@ -529,7 +607,7 @@ mod tests {
         let mut probe = nb.new_cache_with(cfg)?;
         let mut sr = StateReader::new(kv_only_buf.as_slice());
         let matched = probe.read_state_versioned_with_legacy(
-            2, &mut sr, Device::Gpu, Some((nb.config.num_kv_heads, nb.config.head_dim)), Some(((0, 2), &mask)),
+            2, &mut sr, Device::Gpu, Some((nb.config.num_kv_heads, nb.config.head_dim)), Some(((0, 2), &mask)), None,
         )?;
         let _ = sr.finish()?;
         assert!(matched, "expected legacy boundary match");
