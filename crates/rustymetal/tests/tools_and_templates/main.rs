@@ -148,6 +148,7 @@ pub(crate) fn tool_request() -> Json {
 
 mod gpt_oss_template;
 mod grammar_bounded;
+mod grammar_input_boundaries;
 mod jinja_chat;
 mod mistral4_template;
 mod muse15_template;

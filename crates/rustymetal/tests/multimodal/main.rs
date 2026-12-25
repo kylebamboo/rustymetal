@@ -39,6 +39,7 @@ mod audio_mel;
 mod audio_round1_fixes;
 mod audio_wav_safety;
 mod image_decode;
+mod image_decoder_boundaries;
 mod image_webp;
 mod mmproj_safety;
 mod multimodal_embed;
