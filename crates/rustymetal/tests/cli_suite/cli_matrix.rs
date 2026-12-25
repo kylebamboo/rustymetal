@@ -523,12 +523,17 @@ fn cli_matrix_wsp_tune_loop_help_and_pre_load_validation() {
 fn cli_matrix_serve_reasoning_cache_policy_and_sort_tools() {
     let (code, help, _) = run_code(&["serve", "--help"]);
     assert_eq!(code, Some(0));
-    assert!(help.contains("--reasoning-cache-policy <off|rehydrate|excise|auto>"));
-    assert!(help.contains("--sort-tools"));
-
-    let (code, _, err) = run_code(&["serve", "--reasoning-cache-policy=invalid", MISSING]);
-    assert_eq!(code, Some(2));
-    assert!(err.contains("--reasoning-cache-policy: expected off, rehydrate, excise, or auto, got \"invalid\""));
+    let prompt_cache = help.split_once("\nprompt cache options:\n").unwrap().1.split_once("\n\nadvanced / research options:").unwrap().0;
+    assert!(prompt_cache.contains("--reasoning-cache-policy <off|rehydrate|excise|auto>"));
+    assert!(prompt_cache.contains("--sort-tools"));
+    for args in [
+        &["serve", "--reasoning-cache-policy=invalid", MISSING][..],
+        &["serve", "--reasoning-cache-policy", "invalid", MISSING][..],
+    ] {
+        let (code, _, err) = run_code(args);
+        assert_eq!(code, Some(2));
+        assert!(err.contains("--reasoning-cache-policy: expected off, rehydrate, excise, or auto, got \"invalid\""));
+    }
 
     let dir = TmpPath::dir("serve-cache-cli", "root");
     let model_config = dir.join("models.json");
@@ -542,4 +547,21 @@ fn cli_matrix_serve_reasoning_cache_policy_and_sort_tools() {
     let (code, _, err) = run_code(&["serve", "--models-config", bad_config]);
     assert_eq!(code, Some(2));
     assert!(err.contains("reasoning_cache_policy: expected off, rehydrate, excise, or auto, got \"unknown\""));
+    fs::write(&model_config, r#"{"models":[{"path":"dummy.gguf","sort_tools":"yes"}]}"#).unwrap();
+    let (code, _, err) = run_code(&["serve", "--models-config", bad_config]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("\"sort_tools\" must be a boolean"));
+
+    let (code, _, err) = run_code(&["serve", "--models-config", bad_config, "--reasoning-cache-policy", "off", "--sort-tools"]);
+    assert_eq!(code, Some(1));
+    for (flag, key) in [("--reasoning-cache-policy", "reasoning_cache_policy"), ("--sort-tools", "sort_tools")] {
+        assert!(err.contains(&format!(r#"{flag} (set \"{key}\" in the file, per model or under \"defaults\")"#)), "{err}");
+    }
+
+    let (code, out, err) = run_with_xdg(
+        &dir,
+        &["daemon", "start", "--dry-run", MISSING, "--", "--reasoning-cache-policy", "excise", "--sort-tools"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("--reasoning-cache-policy") && out.contains("excise") && out.contains("--sort-tools"), "{out}");
 }

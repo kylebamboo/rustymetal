@@ -144,7 +144,7 @@ fn admit_onto_slot(
         0
     };
     let break_info = if reuse_ok && let Some(layout) = job.cache.layout.as_ref() {
-        let slots = st.slots.iter().filter(|slot| slot.lora.key == job.lora).map(crate::serve::radix::prefix_diag::reusable_cached_tokens);
+        let slots = st.slots[..ctx.sched.num_slots].iter().filter(|slot| slot.lora.key == job.lora).map(crate::serve::radix::prefix_diag::reusable_cached_tokens);
         let candidates = slots.chain(st.radix.diagnostic_prefixes(&job.lora));
         ctx.sched.prefixes.lock().map_or_else(|_| Default::default(), |history| {
             history.classify(&job.prompt_tokens, &job.lora, layout, candidates)
@@ -161,7 +161,7 @@ fn admit_onto_slot(
         0
     };
     let prev_lcp = slot_lcp.max(radix_lcp).max(peer_lcp);
-    let reused = match restore_prefix_kv(ctx, &mut st.radix, st.clock, slot, &job, max_reuse, peer_lcp) {
+    let reused = match if job.is_aux() { Ok(0) } else { restore_prefix_kv(ctx, &mut st.radix, st.clock, slot, &job, max_reuse, peer_lcp) } {
         Ok(n) => n,
         Err(e) => {
             let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });

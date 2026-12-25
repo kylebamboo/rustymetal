@@ -383,7 +383,12 @@ pub(super) fn run_router_loop(
         if !any_work {
             // An idle router must not park the multi-GiB prefill scratch.
             crate::alloc::clear_prefill_scratch();
-            router.wait_for_wake(&mut wake_seq, IDLE_WAIT);
+            let wait = slots.iter()
+                .filter(|slot| slot.is_live() && slot.draining.is_none())
+                .filter_map(|slot| slot.runtime.as_ref()?.sched.background_retry())
+                .min()
+                .map_or(IDLE_WAIT, |at| at.saturating_duration_since(Instant::now()).min(IDLE_WAIT));
+            router.wait_for_wake(&mut wake_seq, wait);
             continue;
         }
 

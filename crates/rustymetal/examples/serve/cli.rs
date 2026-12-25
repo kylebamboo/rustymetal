@@ -44,6 +44,19 @@ chat, sampling & multimodal options:
   --pooling auto|mean|cls|last|none Default pooling mode for /v1/embeddings (default: auto)
   --image-min-tokens N / --image-max-tokens N  Token budget per image (default: the projector's; cap 8192)
 
+prompt cache options:
+  --reasoning-cache-policy <off|rehydrate|excise|auto>
+                                   Policy for assistant reasoning in cached turns (default: auto)
+  --sort-tools                     Sort tools by name and sort schema property keys
+  --rewind-slots N                 Per-slot turn-end rewind ring depth 0..=16 (default: 4; --low-mem: 1; 0 = off)
+  --rewind-budget-mib MIB          Pageable host-RAM budget for rewind rings in MiB (default: 512; --low-mem: 128; 0 = off)
+  --slot-save-path DIR             Enable POST /slots/{id}?action=save|restore|erase (files in DIR)
+  --cache-disk DIR                 Persistent prompt cache across restarts (prefix KV files in DIR)
+  --cache-disk-max-size BYTES      LRU bound of --cache-disk (K/M/G suffixes; default 0 = unbounded)
+  --cache-disk-min-tokens N        Smallest prefix written to --cache-disk (default: 1024)
+  --[no-]context-shift             On reaching ctx-size, drop half of the non-kept tokens and continue (default: off)
+  --keep N                         Prompt tokens kept by --context-shift (default: 0; -1 = whole prompt)
+
 advanced / research options:
   --models-config FILE             Multi-model router JSON config (per-model slots, ctx, prefill_chunk, weight, pinned, preload)
   --memory-budget BYTES            Total unified memory budget for multi-model router (e.g. 48G)
@@ -73,18 +86,6 @@ advanced / research options:
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
-Prompt Cache:
-  --reasoning-cache-policy <off|rehydrate|excise|auto>
-                                   Policy for assistant reasoning in cached turns (default: auto)
-  --sort-tools                     Sort tools by name and sort schema property keys
-  --rewind-slots N                 Per-slot turn-end rewind ring depth 0..=16 (default: 4; --low-mem: 1; 0 = off)
-  --rewind-budget-mib MIB          Pageable host-RAM budget for rewind rings in MiB (default: 512; --low-mem: 128; 0 = off)
-  --slot-save-path DIR             Enable POST /slots/{id}?action=save|restore|erase (files in DIR)
-  --cache-disk DIR                 Persistent prompt cache across restarts (prefix KV files in DIR)
-  --cache-disk-max-size BYTES      LRU bound of --cache-disk (K/M/G suffixes; default 0 = unbounded)
-  --cache-disk-min-tokens N        Smallest prefix written to --cache-disk (default: 1024)
-  --[no-]context-shift             On reaching ctx-size, drop half of the non-kept tokens and continue (default: off)
-  --keep N                         Prompt tokens kept by --context-shift (default: 0; -1 = whole prompt)
   --mtp[=K], --no-mtp              MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 heads
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
   --mtp-p-min P                    Stop an MTP draft before a token whose top-1 probability is below P

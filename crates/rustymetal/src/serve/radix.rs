@@ -513,10 +513,11 @@ pub(super) fn step_slot(
                 ],
             );
             let end = if model.whole_images_per_forward() { crate::vision::media::whole_image_end(&act.job.prompt_tokens, act.prefill_pos, end) } else { end };
-            if act.prefill_pos == 0 && allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
+            let generation_end = prompt_len.saturating_add(act.job.max_new).min(sched.ctx_size);
+            if allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
                 && let Some(turn) = act.job.cache.reasoning.as_mut()
             {
-                turn.capture(slot, &[], None, ring_cfg, sched.num_slots);
+                turn.capture(slot, &act.job.prompt_tokens[..act.prefill_pos], slot.mtp_last_hc.as_ref(), ring_cfg, sched, model, generation_end);
             }
             let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
             let logits = model.forward(chunk, &mut slot.cache, true)?;
@@ -542,7 +543,7 @@ pub(super) fn step_slot(
             if allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
                 && let Some(turn) = act.job.cache.reasoning.as_mut()
             {
-                turn.capture(slot, &act.job.prompt_tokens[..end], new_last_hc.as_ref(), ring_cfg, sched.num_slots);
+                turn.capture(slot, &act.job.prompt_tokens[..end], new_last_hc.as_ref(), ring_cfg, sched, model, generation_end);
             }
             super::batch_prefill::finish_prefill_chunk(
                 slot,

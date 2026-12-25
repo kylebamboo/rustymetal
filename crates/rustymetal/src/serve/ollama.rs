@@ -5,13 +5,13 @@ use super::chat::{
     ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults,
 };
 use super::embed::EmbedJob;
-use super::engine::{GenerationJob, JobEvent, SharedScheduler};
+use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_ndjson, write_json, write_ndjson_line};
 use super::params::{ParsedGenOpts, parse_gen_opts};
 use super::sampling::SamplingContext;
 use super::tools::{
     ParsedToolCall, ToolChoice, ToolFamily, compile_tool_grammar_with, parse_parallel_tool_calls,
-    parse_tools_and_choice,
+    parse_tools_and_choice_sorted,
 };
 use crate::embed::EmbedOptions;
 use crate::grammar::{
@@ -233,7 +233,7 @@ pub fn handle_chat(
 
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tool_defs, tool_choice) =
-        parse_tools_and_choice(&root).map_err(|e| (400u16, e.to_string()))?;
+        parse_tools_and_choice_sorted(&root, sched.chat_render.sort_tools).map_err(|e| (400u16, e.to_string()))?;
     let active_tools = !tool_defs.is_empty() && tool_choice != ToolChoice::None;
     let grammar_pair = match opts.grammar {
         Some(g) => Some((g, GrammarActivation::OnAnswerStart)),
@@ -273,6 +273,8 @@ pub fn handle_chat(
     if !images.is_empty() && enc.tokens.len() != n_prompt {
         return Err((400u16, format!("prompt with images ({n_prompt} tokens) exceeds context length ({})", sched.ctx_size)));
     }
+    let mut cache = GenerationCache::default();
+    cache.reasoning = enc.reasoning_turn.take().filter(|_| enc.tokens.len() == n_prompt);
     let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist());
     let model_name = root
         .get("model")
@@ -286,7 +288,7 @@ pub fn handle_chat(
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
-            cache: Default::default(),
+            cache,
             req_id,
             prompt_tokens: enc.tokens,
             system_prefix_len: enc.system_prefix_len,

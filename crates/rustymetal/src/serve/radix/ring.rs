@@ -247,6 +247,7 @@ pub(in crate::serve) fn insert_checkpoint_global(
     max_host_bytes: usize,
     sched: Option<&SharedScheduler>,
 ) -> Option<String> {
+    let max_host_bytes = max_host_bytes.saturating_sub(sched.map_or(0, |s| s.metrics.replay_bytes() as usize));
     if !slots[target_idx].rewind_ring.is_enabled() || max_host_bytes == 0 {
         return None;
     }
@@ -323,6 +324,18 @@ pub(in crate::serve) fn insert_checkpoint_global(
             continue;
         }
         break;
+    }
+
+    if sched.is_some_and(|s| s.metrics.replay_bytes() > 0)
+        && effective_live.saturating_add(new_bytes) > max_host_bytes
+    {
+        if let Some(sc) = sched {
+            sc.metrics.set_rewind_bytes(slots.iter().map(|s| s.rewind_ring.live_bytes() as u64).sum());
+            sc.metrics.add_rewind_evictions(peer_evicted as u64);
+        }
+        return Some(format!(
+            "[slot {target_id}] rewind ring: snapshot dropped (live replay reservations leave insufficient host budget)"
+        ));
     }
 
     let (cache_gen, lora) = (slots[target_idx].cache_gen, slots[target_idx].lora.key.clone());

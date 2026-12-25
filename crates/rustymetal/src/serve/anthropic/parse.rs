@@ -150,7 +150,7 @@ pub(super) fn parse_anthropic_messages(
                             let name = b.get("name").and_then(Json::as_str).unwrap_or("tool");
                             let input_json = b
                                 .get("input")
-                                .map(serialize_json)
+                                .map(Json::to_canonical_sorted_string)
                                 .unwrap_or_else(|| "{}".into());
                             let kimi_id = format!("functions.{name}:{}", calls_so_far + msg_calls.len());
                             match b.get("id").and_then(Json::as_str) {

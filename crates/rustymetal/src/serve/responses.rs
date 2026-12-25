@@ -453,7 +453,7 @@ pub(super) fn handle_responses(
                 };
                 let usage = Usage {
                     input: prompt_tokens, cached: reused_tokens, output: completion_tokens, reasoning: reasoning_tokens,
-                    prefix_break: (opts.stream && opts.include_usage).then_some(admission.info),
+                    prefix_break: opts.stream.then_some(admission.info),
                 };
                 let body = asm.finish(finish_reason, &tool_calls, usage);
                 if opts.stream {

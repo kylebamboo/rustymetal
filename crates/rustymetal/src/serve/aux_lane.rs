@@ -59,6 +59,15 @@ fn matches_aux_preamble(root: &Json) -> bool {
             })
 }
 
+impl QueueInner {
+    pub(super) fn background_ready(&mut self, now: Instant) -> bool {
+        if self.pending_bg.is_empty() || self.bg_retry.is_some_and(|at| now >= at) {
+            self.bg_retry = None;
+        }
+        !self.pending_bg.is_empty() && self.bg_retry.is_none()
+    }
+}
+
 pub(super) fn pop_generation(
     g: &mut QueueInner,
     mut idle_slots: usize,
@@ -67,7 +76,7 @@ pub(super) fn pop_generation(
     let mut admit = Vec::with_capacity(idle_slots + usize::from(scratch_idle));
     while idle_slots > 0 || scratch_idle {
         let now = Instant::now();
-        let bg_ready = scratch_idle && g.bg_retry.is_none_or(|after| now >= after);
+        let bg_ready = g.background_ready(now) && scratch_idle;
         let aged = bg_ready
             && g.pending_bg
                 .front()
@@ -253,6 +262,35 @@ mod tests {
             let root = crate::json::parse(body).unwrap();
             assert_eq!(matches_aux_preamble(&root), aux);
         }
+    }
+
+    #[test]
+    fn router_auxiliary_retry_is_idle_until_its_deadline() {
+        let tok = crate::tokenizer::Tokenizer::from_json(&crate::json::parse(
+            r#"{"model":{"type":"BPE","vocab":{"a":0},"merges":[]},"pre_tokenizer":{"type":"ByteLevel"},"decoder":{"type":"ByteLevel"}}"#,
+        ).unwrap()).unwrap();
+        let render = crate::serve::chat::ChatRenderConfig::build(&tok, false, false, None, None).unwrap();
+        let sched = crate::serve::engine::SharedScheduler::new(
+            "test".into(), 64, 1, 8, false, None, false, crate::ExecMode::Exact, std::sync::Arc::new(render),
+        );
+        let now = Instant::now();
+        let retry = now + Duration::from_secs(1);
+        let mut job = crate::serve::radix::reuse::tests::dummy_job(vec![1]);
+        job.cache.lane = RequestLane::Aux;
+        {
+            let mut g = sched.inner.lock().unwrap();
+            g.pending_bg.push_back((job, now));
+            g.bg_retry = Some(retry);
+        }
+        assert!(!sched.has_queued_work());
+        assert_eq!(sched.background_retry(), Some(retry));
+        let mut g = sched.inner.lock().unwrap();
+        assert!(g.background_ready(retry));
+        assert!(g.bg_retry.is_none());
+        g.pending_bg.clear();
+        g.bg_retry = Some(retry);
+        assert!(!g.background_ready(now));
+        assert!(g.bg_retry.is_none());
     }
 
     #[test]

@@ -4,18 +4,19 @@
 //! `forward_batch_tokens_selected` pass as `B - 1` active decoding slots (`1 + forced_run` tokens
 //! each), so all decoding slots ride for free on the prefill chunk's single model-weight read.
 
+use super::engine::tick::EngineCtx;
 use super::engine::{JobEvent, SharedScheduler, pick_next_prefill_slot};
 use super::profile::CoopChunkPolicy;
 use super::radix::{
     ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, RadixPrefixCache,
-    RewindRingConfig, capture_slot_checkpoint, late_bind_radix_prefix, next_prefill_end,
+    capture_slot_checkpoint, late_bind_radix_prefix, next_prefill_end,
     publish_completed_anchors,
 };
 use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
 use crate::mtp::{MtpHeadRef, MtpState};
 use crate::{Array, Error, Result};
-use std::sync::mpsc;
+use std::sync::{atomic::Ordering, mpsc};
 use std::time::Instant;
 
 /// Prefill chunk selected to piggyback onto a batched decode forward pass.
@@ -55,7 +56,14 @@ pub(super) fn select_piggyback_prefill(
 ) -> Option<PiggybackPrefill> {
     let chosen = pick_next_prefill_slot(fallback_slots.iter().filter_map(|&idx| {
         let slot = &slots[idx];
-        let act = slot.active.as_ref().filter(|act| !act.job.needs_slot_step())?;
+        let act = slot.active.as_ref()?;
+        if act.job.needs_slot_step()
+            || (allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
+                && act.job.cache.reasoning.as_ref().and_then(|turn| turn.anchor)
+                    .is_some_and(|anchor| act.prefill_pos < anchor || anchor == 0 && act.prefill_pos == 0))
+        {
+            return None;
+        }
         let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
         Some((idx, rem, act.started_at, slot.id))
     }))?;
@@ -259,43 +267,60 @@ pub(super) fn finish_prefill_chunk(
     Ok((PrefillOutcome::ReadyToDecode, pin_anchor))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Phase 5b (done): log request throughput, publish completed anchors, capture turn-end ring
+/// checkpoint, and mark the slot idle.
 pub(super) fn complete_slot(
-    slots: &mut [EngineSlot], idx: usize, act: &ActiveJob, radix: &mut RadixPrefixCache,
-    sched: &SharedScheduler, allow_prefix_reuse: bool, ring_cfg: RewindRingConfig, clock: &mut u64,
+    ctx: &EngineCtx<'_>, radix: &mut RadixPrefixCache, clock: &mut u64,
+    slots: &mut [EngineSlot], slot_idx: usize, act: &mut ActiveJob,
 ) {
     let elapsed = act.started_at.elapsed().as_secs_f64().max(1e-6);
     let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
     let n_gen = act.completion_tokens;
-    let slot_id = slots[idx].id;
+    let slot_id = slots[slot_idx].id;
     eprintln!(
         "[slot {slot_id}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{}{})",
-        act.job.req_id, act.job.prompt_tokens.len(), act.reused_tokens, n_gen, elapsed,
-        n_gen.saturating_sub(1) as f64 / dec_s, act.mtp_stats.log_suffix(), act.spec_stats.log_suffix()
+        act.job.req_id,
+        act.job.prompt_tokens.len(),
+        act.reused_tokens,
+        n_gen,
+        elapsed,
+        n_gen.saturating_sub(1) as f64 / dec_s,
+        act.mtp_stats.log_suffix(),
+        act.spec_stats.log_suffix()
     );
-    sched.metrics.record_completion(act);
+    ctx.sched.metrics.record_completion(act);
     *clock += 1;
-    slots[idx].last_used = *clock;
-    publish_completed_anchors(
-        &slots[idx], radix, act.job.prompt_tokens.len(), allow_prefix_reuse && act.job.cache_prompt, *clock,
-    );
-    if !act.job.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = capture_slot_checkpoint(
-            slots,
-            idx,
-            false,
-            allow_prefix_reuse,
-            act.job.cache_prompt,
-            ring_cfg,
+    slots[slot_idx].last_used = *clock;
+    let excised = crate::serve::chat::render::reasoning_cache::finish_turn(ctx, radix, &mut slots[slot_idx], act, *clock);
+    if excised {
+        act.spec_stats.sidecar = None;
+    } else {
+        publish_completed_anchors(
+            &slots[slot_idx],
+            radix,
+            act.job.prompt_tokens.len(),
+            ctx.allow_prefix_reuse && act.job.cache_prompt,
             *clock,
-            Some(sched),
         );
     }
-    if allow_prefix_reuse {
-        super::radix::prefix_diag::record_finished(sched, &slots[idx], act, false);
+    if !act.job.cancelled.load(Ordering::Relaxed) {
+        let _ = capture_slot_checkpoint(
+            slots,
+            slot_idx,
+            false,
+            ctx.allow_prefix_reuse,
+            act.job.cache_prompt,
+            ctx.rewind_ring,
+            *clock,
+            Some(ctx.sched),
+        );
     }
-    sched.update_slot(slot_id, false, None, slots[idx].cached_tokens.len(), n_gen);
-    sched.update_slot_rewind(slot_id, slots[idx].rewind_ring.status());
+    ctx.sched.update_slot(slot_id, false, None, slots[slot_idx].cached_tokens.len(), n_gen);
+    ctx.sched.update_slot_rewind(slot_id, slots[slot_idx].rewind_ring.status());
+    crate::serve::radix::prefix_diag::record_finished(ctx.sched, &slots[slot_idx], act, excised);
+    if let Some(done) = act.job.cache.completion.take() {
+        let _ = act.job.tx.send(done);
+    }
 }
 
 pub(super) fn fail_slot(

@@ -3,20 +3,17 @@
 #[path = "reasoning_builtin.rs"]
 mod builtin;
 pub(super) use builtin::BuiltinHistory;
+#[path = "reasoning_replay.rs"]
+mod replay;
+use replay::ReplayAnchor;
+pub(in crate::serve) use replay::finish_turn;
 
 use super::encode_rendered_cached;
 use crate::json::{self, Json};
-use crate::kvcache::KvSharedPrefix;
-use crate::kvcache::rewind::{
-    RingInsertOutcome, TurnCheckpoint, TurnRewindRing, capture_turn_checkpoint, hash_tokens,
-    restore_checkpoint_into_cache,
-};
-use crate::mtp::MtpState;
+use crate::nn::LlamaModel;
 use crate::serve::chat::canonicalize::inline_assistant_calls;
-use crate::serve::engine::tick::EngineCtx;
-use crate::serve::radix::{
-    ActiveJob, EngineSlot, RadixPrefixCache, RewindRingConfig, SlotRewindRing,
-};
+use crate::serve::engine::SharedScheduler;
+use crate::serve::radix::{EngineSlot, RewindRingConfig};
 use crate::serve::tools::ToolFamily;
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::jinja::{ChatTemplate, Value};
@@ -264,10 +261,7 @@ impl ReasoningState {
         }
         let prefix = history_prefix(tok, tmpl, &base, &history)?;
         let anchor = if policy == ReasoningCachePolicy::Excise {
-            let mut stub = history.clone();
-            stub.push(message("assistant", "", "", Vec::new()));
-            render_with_msgs(tmpl, &base, &stub, false)
-                .ok()
+            historical_turn(tmpl, &base, &history, "", &[], raw_arguments)
                 .and_then(|rendered| encode_rendered_cached(tok, &rendered).ok())
                 .map(|tokens| rewind_anchor(prompt, &tokens))
         } else {
@@ -287,14 +281,7 @@ impl ReasoningState {
                     .map(|(key, value)| (key.clone(), Value::from_json(value)))
                     .collect();
                 let render = |content: &str, calls: &[ParsedToolCall], raw| {
-                    let mut history = prior.clone();
-                    history.push(message(
-                        "assistant",
-                        content,
-                        "",
-                        calls.iter().map(|call| jinja_call(call, raw)).collect(),
-                    ));
-                    render_with_msgs(&template, &base, &history, false).ok()
+                    historical_turn(&template, &base, &prior, content, calls, raw)
                 };
                 let rendered = if let Some((family, first)) = inline_tools {
                     render(
@@ -321,6 +308,65 @@ impl ReasoningState {
         turn.inline_tools = inline_tools;
         Some(turn)
     }
+}
+
+fn historical_turn(
+    tmpl: &ChatTemplate,
+    base: &HashMap<String, Value>,
+    prior: &[Value],
+    content: &str,
+    calls: &[ParsedToolCall],
+    raw: bool,
+) -> Option<String> {
+    const USER_PROBE: &str = "rustymetal-user-continuation";
+    let mut history = prior.to_vec();
+    let user = message("user", USER_PROBE, "", Vec::new());
+    let assistant = |thought| {
+        message("assistant", content, thought, calls.iter().map(|c| jinja_call(c, raw)).collect())
+    };
+
+    // Isolate the transport framing of a trailing user message independently of the
+    // assistant. A valid alternating-role template can reject two consecutive users.
+    let suffix = |prior: &[Value]| -> Option<String> {
+        let before = render_with_msgs(tmpl, base, prior, false).ok()?;
+        let mut after = prior.to_vec();
+        after.push(user.clone());
+        let after = render_with_msgs(tmpl, base, &after, false).ok()?;
+        after.strip_prefix(&before).filter(|s| s.contains(USER_PROBE)).map(str::to_owned)
+    };
+    let user_suffix = suffix(prior).or_else(|| suffix(&[]));
+    history.push(assistant(""));
+    history.push(user);
+    let continued = render_with_msgs(tmpl, base, &history, false).ok()?;
+    let clean = user_suffix.as_deref().and_then(|s| continued.strip_suffix(s)).map(str::to_owned)
+        .or_else(|| {
+            let last = render_with_msgs(tmpl, base, &history[..history.len() - 1], false).ok()?;
+            continued.strip_prefix(&last).filter(|s| s.contains(USER_PROBE))?;
+            Some(last)
+        })?;
+
+    if let Some(call) = calls.last() {
+        const TOOL_PROBE: &str = "rustymetal-tool-continuation";
+        const THOUGHT: &str = "rustymetal-tool-reasoning";
+        let mut tool = message("tool", TOOL_PROBE, "", Vec::new());
+        if let Value::Map(fields) = &mut tool {
+            fields.push(("tool_call_id".into(), Value::Str(call.id.clone())));
+            fields.push(("name".into(), Value::Str(call.name.clone())));
+        }
+        let assistant_idx = history.len() - 2;
+        history[assistant_idx] = assistant(THOUGHT);
+        history.pop();
+        history.push(tool);
+        let with_thought = render_with_msgs(tmpl, base, &history, false).ok()?;
+        history[assistant_idx] = assistant("");
+        let without_thought = render_with_msgs(tmpl, base, &history, false).ok()?;
+        if with_thought != without_thought
+            || !without_thought.strip_prefix(&clean).is_some_and(|s| s.contains(TOOL_PROBE))
+        {
+            return None;
+        }
+    }
+    Some(clean)
 }
 
 fn history_prefix(
@@ -480,13 +526,16 @@ impl ReasoningTurn {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::serve) fn capture(
         &mut self,
         slot: &EngineSlot,
         tokens: &[u32],
         hidden: Option<&Array>,
         cfg: RewindRingConfig,
-        slots: usize,
+        sched: &SharedScheduler,
+        model: &LlamaModel,
+        generation_end: usize,
     ) {
         if self.anchor != Some(tokens.len())
             || self.rewind.is_some()
@@ -496,7 +545,7 @@ impl ReasoningTurn {
         {
             return;
         }
-        self.rewind = ReplayAnchor::capture(slot, tokens, hidden, cfg, slots).ok();
+        self.rewind = ReplayAnchor::capture(slot, tokens, hidden, cfg, sched, model, generation_end).ok();
     }
 
     pub(in crate::serve) fn clean_tokens(
@@ -517,209 +566,3 @@ impl ReasoningTurn {
 #[cfg(test)]
 #[path = "reasoning_cache_tests.rs"]
 mod tests;
-
-/// The full-history planes retain their exact COW prefix, including the unsealed tail.
-/// The turn rewind ring owns the short-lived SWA and recurrent snapshot.
-struct ReplayAnchor {
-    prefix: KvSharedPrefix,
-    ring: TurnRewindRing,
-    mtp: Option<MtpState>,
-    hidden: Option<Array>,
-}
-
-impl ReplayAnchor {
-    fn capture(
-        slot: &EngineSlot,
-        tokens: &[u32],
-        hidden: Option<&Array>,
-        cfg: RewindRingConfig,
-        slots: usize,
-    ) -> Result<Self> {
-        let mut ring = TurnRewindRing::new(1, cfg.max_host_bytes / slots.max(1));
-        let cache = &slot.cache;
-        if cache.len() != tokens.len() {
-            return Err(Error::Internal(
-                "reasoning rewind anchor does not match the KV cursor".into(),
-            ));
-        }
-        let cp = if cache.has_recurrent_state() || cache.has_swa_rings() {
-            capture_turn_checkpoint(
-                cache,
-                tokens,
-                hidden,
-                cfg.arch_fingerprint,
-                cfg.kv_quant_tag,
-            )?
-        } else {
-            // For attention-only slots the COW prefix owns all KV data. The ring pins its exact
-            // token/position boundary using a checkpoint with no recurrent blobs.
-            let layer_count = cache.linear.len();
-            let mut cp = TurnCheckpoint {
-                arch_fingerprint: cfg.arch_fingerprint,
-                kv_quant_tag: cfg.kv_quant_tag,
-                layer_count,
-                layer_mask: 0,
-                token_len: tokens.len(),
-                mm_pos: cache.mm_prefix(tokens.len()),
-                prefix_hash: hash_tokens(tokens),
-                tokens: Arc::from(tokens),
-                host_bytes: 0,
-                linear: vec![None; layer_count],
-                qwen4_ple_conv: vec![None; layer_count],
-                qwen4_prev_tokens: Vec::new(),
-                inkling2_conv: vec![None; layer_count],
-                mtp_last_hc: None,
-            };
-            cp.host_bytes = cp.compute_host_bytes();
-            cp
-        };
-        if !matches!(
-            ring.insert(Arc::new(cp), true),
-            RingInsertOutcome::Inserted { .. }
-        ) {
-            return Err(Error::Unsupported(
-                "reasoning rewind snapshot exceeds its host budget".into(),
-            ));
-        }
-        Ok(Self {
-            prefix: slot.cache.export_shared_prefix()?,
-            ring,
-            mtp: slot.mtp_state.clone(),
-            hidden: hidden.cloned(),
-        })
-    }
-}
-
-pub(in crate::serve) fn finish_turn(
-    ctx: &EngineCtx<'_>,
-    radix: &mut RadixPrefixCache,
-    slot: &mut EngineSlot,
-    act: &ActiveJob,
-    clock: u64,
-) -> bool {
-    use std::sync::atomic::Ordering;
-    let Some(turn) = act
-        .job
-        .cache
-        .reasoning
-        .as_ref()
-        .filter(|turn| turn.anchor.is_some())
-    else {
-        return false;
-    };
-    if act.job.cancelled.load(Ordering::Acquire) {
-        return false;
-    }
-    let calls = act.tool_parser.completed_calls();
-    let clean = if act.job.cache_prompt
-        && ctx.allow_prefix_reuse
-        && slot.shifted_keep.is_none()
-        && ctx.kv_cfg.window.is_none()
-        && act.job.media.is_empty()
-    {
-        turn.clean_tokens(ctx.tok, calls)
-    } else {
-        None
-    };
-    if let Some(clean) = clean
-        && let Some(anchor) = turn.anchor
-        && let Some(snapshot) = &turn.rewind
-        && clean.len() <= ctx.sched.ctx_size
-        && let Some(delta) = clean.get(anchor..)
-        && act.job.prompt_tokens.get(..anchor) == Some(&clean[..anchor])
-        && let Ok(mut replay) = replay_delta(ctx, slot, snapshot, anchor, delta)
-        && let Ok(prefix) = replay.cache.export_shared_prefix()
-    {
-        let mtp = replay
-            .mtp_state
-            .as_ref()
-            .map(|state| (state.clone(), replay.mtp_last_hc.clone()));
-        radix.insert(clean.clone(), prefix, mtp, clock, &slot.lora.key);
-        std::mem::swap(&mut slot.cache, &mut replay.cache);
-        slot.mtp_state = replay.mtp_state;
-        slot.mtp_last_hc = replay.mtp_last_hc;
-        if let (Some(draft), Some(state)) = (ctx.spec.draft, slot.draft.as_mut()) {
-            state.reset(draft, act.job.req_id);
-        }
-        slot.cached_tokens = clean;
-        let freed = slot
-            .rewind_ring
-            .prune_after_rewind(&slot.cached_tokens, anchor);
-        ctx.sched.metrics.sub_rewind_bytes(freed as u64);
-        slot.system_anchor = None;
-        slot.shared_anchor = None;
-        slot.body_anchor = None;
-        slot.prompt_anchor = None;
-        return true;
-    }
-    turn.remember(calls);
-    false
-}
-
-fn replay_delta(
-    ctx: &EngineCtx<'_>,
-    slot: &EngineSlot,
-    snapshot: &ReplayAnchor,
-    anchor: usize,
-    delta: &[u32],
-) -> Result<EngineSlot> {
-    let mut cache = ctx.model.new_cache_with(ctx.kv_cfg)?;
-    cache.set_radix_owner_id(ctx.sched.radix_owner_id());
-    cache.import_shared_prefix(&snapshot.prefix)?;
-    let cp = snapshot
-        .ring
-        .pinned_anchor()
-        .ok_or_else(|| Error::Internal("reasoning rewind anchor is missing".into()))?;
-    restore_checkpoint_into_cache(
-        &mut cache,
-        cp,
-        ctx.rewind_ring.arch_fingerprint,
-        ctx.rewind_ring.kv_quant_tag,
-        ctx.model.device,
-    )
-    .map_err(|err| Error::Internal(format!("reasoning rewind snapshot rejected: {err:?}")))?;
-    let sidecar = ctx.spec.sidecar.is_some();
-    cache.set_mtp_capture(snapshot.mtp.is_some() || sidecar);
-    let mut replay = EngineSlot {
-        id: slot.id,
-        cache,
-        mtp_state: snapshot.mtp.clone(),
-        mtp_last_hc: snapshot.hidden.clone(),
-        draft: None,
-        cached_tokens: Vec::new(),
-        system_anchor: None,
-        shared_anchor: None,
-        body_anchor: None,
-        prompt_anchor: None,
-        last_used: 0,
-        active: None,
-        shifted_keep: None,
-        lora: slot.lora.clone(),
-        cache_gen: slot.cache_gen,
-        rewind_ring: SlotRewindRing::new(slot.id, RewindRingConfig::default()),
-    };
-    let _lora = slot.lora.override_guard();
-    let mut position = anchor;
-    for chunk in delta.chunks(ctx.chunk_policy.prefill_chunk.max(1)) {
-        ctx.model.forward(chunk, &mut replay.cache, true)?;
-        let hidden = replay.cache.take_mtp_hidden();
-        replay.mtp_last_hc = if sidecar {
-            crate::serve::spec_sidecar::last_hidden(hidden, ctx.model.config.hidden_size, None)?
-        } else {
-            crate::serve::batch_prefill::advance_prefill_mtp(
-                ctx.model,
-                ctx.model.mtp_head(),
-                &mut replay,
-                position,
-                chunk,
-                hidden,
-            )?
-        };
-        let mut roots = replay.cache.arrays();
-        roots.extend(replay.mtp_state.iter().flat_map(MtpState::arrays));
-        roots.extend(replay.mtp_last_hc.iter());
-        crate::eval(&roots)?;
-        position += chunk.len();
-    }
-    Ok(replay)
-}

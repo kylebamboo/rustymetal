@@ -506,6 +506,10 @@ fn stream_and_json_expose_prefix_break_and_anthropic_cache_creation() {
         r#"{"model":"alpha","messages":[{"role":"user","content":"other"}],"max_tokens":1,"stream":true,"stream_options":{"include_usage":true}}"#);
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("\"prefix_break\":"), "{body}");
+    let (code, _, body) = raw_http_headers(addr, "POST", "/v1/responses", "",
+        r#"{"model":"alpha","input":"another prompt","max_output_tokens":1,"stream":true}"#);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("\"prefix_break\":"), "{body}");
     let (code, _, metrics) = raw_http_headers(addr, "GET", "/metrics", "", "");
     assert_eq!(code, 200, "{metrics}");
     assert!(metrics.contains("rustymetal_prefix_breaks_total{reason=\"system\"} "), "{metrics}");

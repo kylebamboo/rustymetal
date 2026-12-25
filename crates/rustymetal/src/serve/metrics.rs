@@ -7,6 +7,7 @@ use super::radix::ActiveJob;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Monotonic server counters updated by the engine thread on request completion.
@@ -32,6 +33,7 @@ pub struct ServeMetrics {
     rewind_ring_misses: AtomicU64,
     rewind_ring_evictions: AtomicU64,
     rewind_ring_bytes: AtomicU64,
+    replay_bytes: Arc<AtomicU64>,
     piggyback_steps: AtomicU64,
     piggyback_prefill_tokens: AtomicU64,
     piggyback_tile_capped: AtomicU64,
@@ -82,6 +84,18 @@ pub struct ModelMetricsSnapshot {
     pub radix_trunk_resident_bytes: u64,
 }
 
+/// A reservation in the same host budget as the persistent rewind rings.
+pub(super) struct ReplayHostBytes {
+    bytes: u64,
+    reserved: Arc<AtomicU64>,
+}
+
+impl Drop for ReplayHostBytes {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 impl ServeMetrics {
     pub(super) fn record_prefix_break(&self, reason: PrefixBreakReason) {
         self.prefix_breaks[reason as usize].fetch_add(1, Ordering::Relaxed);
@@ -123,6 +137,27 @@ impl ServeMetrics {
     /// Record `n` turn-rewind ring evictions.
     pub(super) fn add_rewind_evictions(&self, n: u64) {
         self.rewind_ring_evictions.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(super) fn reserve_replay(&self, bytes: usize, limit: usize) -> Option<ReplayHostBytes> {
+        let bytes = bytes as u64;
+        let available = (limit as u64).saturating_sub(self.rewind_ring_bytes.load(Ordering::Relaxed));
+        let mut reserved = self.replay_bytes.load(Ordering::Relaxed);
+        loop {
+            let total = reserved.checked_add(bytes).filter(|&total| total <= available)?;
+            match self.replay_bytes.compare_exchange_weak(reserved, total, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some(ReplayHostBytes { bytes, reserved: Arc::clone(&self.replay_bytes) }),
+                Err(next) => reserved = next,
+            }
+        }
+    }
+
+    pub(super) fn replay_bytes(&self) -> u64 {
+        self.replay_bytes.load(Ordering::Relaxed)
+    }
+
+    fn rewind_bytes(&self) -> u64 {
+        self.rewind_ring_bytes.load(Ordering::Relaxed).saturating_add(self.replay_bytes())
     }
 
     /// Set the current live pageable host bytes held by this model's rewind rings.
@@ -250,7 +285,7 @@ impl ServeMetrics {
             rewind_ring_hits: ld(&self.rewind_ring_hits),
             rewind_ring_misses: ld(&self.rewind_ring_misses),
             rewind_ring_evictions: ld(&self.rewind_ring_evictions),
-            rewind_ring_bytes: ld(&self.rewind_ring_bytes),
+            rewind_ring_bytes: self.rewind_bytes(),
             piggyback_steps: ld(&self.piggyback_steps),
             piggyback_prefill_tokens: ld(&self.piggyback_prefill_tokens),
             piggyback_tile_capped: ld(&self.piggyback_tile_capped),
@@ -366,7 +401,7 @@ fn render(sched: &SharedScheduler) -> String {
         ld(&m.rewind_ring_hits),
         ld(&m.rewind_ring_misses),
         ld(&m.rewind_ring_evictions),
-        ld(&m.rewind_ring_bytes),
+        m.rewind_bytes(),
         ld(&m.piggyback_steps),
         ld(&m.piggyback_prefill_tokens),
         ld(&m.piggyback_tile_capped),

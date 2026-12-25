@@ -445,3 +445,19 @@ fn two_loaded_models_scope_radix_trunk_metrics_per_owner() {
     }
     assert_eq!(s_alpha.metrics.snapshot(&s_alpha).radix_trunk_resident_bytes, 0);
 }
+
+#[test]
+fn reasoning_replay_reservations_share_the_rewind_budget_and_gauge() -> Result<(), &'static str> {
+    let metrics = ServeMetrics::default();
+    metrics.set_rewind_bytes(30);
+    let first = metrics.reserve_replay(40, 100).ok_or("first reservation failed")?;
+    assert!(metrics.reserve_replay(31, 100).is_none());
+    let second = metrics.reserve_replay(30, 100).ok_or("second reservation failed")?;
+    assert_eq!(metrics.rewind_bytes(), 100);
+    metrics.set_rewind_bytes(25);
+    drop(first);
+    assert_eq!(metrics.rewind_bytes(), 55);
+    drop(second);
+    assert_eq!(metrics.rewind_bytes(), 25);
+    Ok(())
+}

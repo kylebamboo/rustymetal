@@ -114,7 +114,7 @@ impl GenerationJob {
     pub(super) fn is_aux(&self) -> bool { self.cache.lane == aux_lane::RequestLane::Aux }
     pub(super) fn allow_spec(&self) -> bool { !self.is_aux() }
 
-    pub(super) fn needs_slot_step(&self) -> bool { self.is_aux() || self.cache.reasoning.as_ref().is_some_and(|turn| turn.anchor.is_some()) }
+    pub(super) fn needs_slot_step(&self) -> bool { self.is_aux() }
 
     pub(super) fn max_prefix_reuse(&self) -> usize {
         let end = self.prompt_tokens.len().saturating_sub(1);
@@ -665,13 +665,18 @@ impl SharedScheduler {
 
     /// Whether this scheduler has any queued work waiting to be popped.
     pub(crate) fn has_queued_work(&self) -> bool {
-        self.inner.lock().is_ok_and(|g| {
+        self.inner.lock().is_ok_and(|mut g| {
+            let bg_ready = g.background_ready(Instant::now());
             !g.pending.is_empty()
-                || !g.pending_bg.is_empty()
+                || bg_ready
                 || !g.pending_embed.is_empty()
                 || !g.pending_rerank.is_empty()
                 || !g.pending_slot_ops.is_empty()
         })
+    }
+
+    pub(super) fn background_retry(&self) -> Option<Instant> {
+        self.inner.lock().ok().and_then(|g| g.bg_retry)
     }
 
     pub fn is_shutdown(&self) -> bool {

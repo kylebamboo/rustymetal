@@ -91,6 +91,8 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
         (cfg.persist.slot_save_path.is_some(), "--slot-save-path"),
         (cfg.persist.cache_disk.is_some(), "--cache-disk"),
         (cfg.persist.context_shift, "--context-shift"),
+        (cfg.reasoning_cache_policy != Default::default(), "--reasoning-cache-policy"),
+        (cfg.sort_tools, "--sort-tools"),
         (cfg.rewind_slots.is_some() || cfg.rewind_budget_mib.is_some(), "--rewind-*"),
         (cfg.profile != super::ServeProfile::Auto || cfg.coop_prefill_chunk.is_some(), "--profile / --coop-prefill-chunk"),
         (!cfg.arch_sampling_defaults, "--no-arch-sampling-defaults"),
@@ -613,6 +615,19 @@ mod tests {
                 matches!(err, Error::InvalidArgument(ref m) if m == "--rewind-* does not apply to a bidirectional encoder model"),
                 "{err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn refuses_explicit_reasoning_policy_and_tool_sorting() {
+        use crate::serve::chat::render::ReasoningCachePolicy;
+        for (cfg, flag) in [
+            (ServeConfig { reasoning_cache_policy: ReasoningCachePolicy::Off, ..ServeConfig::default() }, "--reasoning-cache-policy"),
+            (ServeConfig { sort_tools: true, ..ServeConfig::default() }, "--sort-tools"),
+        ] {
+            let err = refuse_decoder_options(&cfg).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument(ref message)
+                if message == &format!("{flag} does not apply to a bidirectional encoder model")));
         }
     }
 

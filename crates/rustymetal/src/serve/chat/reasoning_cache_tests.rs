@@ -44,13 +44,18 @@ fn reasoning_lru_enforces_entry_and_byte_caps() {
 }
 
 fn byte_tokenizer() -> Tokenizer {
-    let mut vocab: Vec<_> = (32u8..127)
-        .map(|byte| {
-            let ch = if byte == b' ' { 'Ġ' } else { char::from(byte) };
-            (ch.to_string(), Json::from_u64(u64::from(byte) - 32))
-        })
-        .collect();
-    vocab.push(("Ċ".into(), Json::from_u64(vocab.len() as u64)));
+    let mut fallback = 256;
+    let vocab = (0u8..=255).map(|byte| {
+        let code = match byte {
+            33..=126 | 161..=172 | 174..=255 => u32::from(byte),
+            _ => {
+                let code = fallback;
+                fallback += 1;
+                code
+            }
+        };
+        (char::from_u32(code).unwrap().to_string(), Json::from_u64(u64::from(byte)))
+    }).collect();
     let mut root = json::parse(
         r#"{
         "model":{"type":"BPE","merges":[]},
@@ -64,37 +69,105 @@ fn byte_tokenizer() -> Tokenizer {
     {
         model.push(("vocab".into(), Json::Object(vocab)));
     }
+    if let Json::Object(fields) = &mut root {
+        let added = ["<|im_end|>", "<think>", "<turn|>", "<|channel>", "<|end_message|>", "<|content_thinking|>"]
+            .into_iter().enumerate().map(|(i, token)| Json::Object(vec![
+                ("id".into(), Json::from_u64(256 + i as u64)),
+                ("content".into(), Json::String(token.into())),
+                ("special".into(), Json::Bool(true)),
+            ])).collect();
+        fields.push(("added_tokens".into(), Json::Array(added)));
+    }
     Tokenizer::from_json(&root).unwrap()
 }
 
 #[test]
 fn reasoning_anchor_is_the_first_divergent_token_for_each_thought_protocol() {
-    for (live, historical, expected) in [
-        (
-            "user assistant <think>",
-            "user assistant <think>  </think>",
-            "user assistant <think>",
-        ),
-        (
-            "User Assistant <think>",
-            "User Assistant EOS",
-            "User Assistant ",
-        ),
-        ("model <|channel>thought", "model <turn|>", "model <"),
-        (
-            "<|message_model|><|content_thinking|>",
-            "<|message_model|><|content_text|>",
-            "<|message_model|><|content_t",
-        ),
+    use crate::tokenizer::jinja::presets::{PRESET_DEEPSEEK_R1, PRESET_GEMMA4};
+    // Qwen 3/3.5's last_query_index branch. The assistant immediately after the
+    // last real user keeps its think frame even when reasoning_content is absent.
+    const QWEN_HISTORY: &str = concat!(
+        "{%- set ns = namespace(last_query_index=-1) -%}",
+        "{%- for m in messages -%}{%- if m.role == 'user' -%}",
+        "{%- set ns.last_query_index = loop.index0 -%}{%- endif -%}{%- endfor -%}",
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}{{ '\n' }}",
+        "{%- if m.role == 'assistant' and loop.index0 > ns.last_query_index -%}",
+        "<think>{{ '\n' }}{{ m.reasoning_content or '' }}</think>{{ '\n\n' }}",
+        "{%- endif -%}{{ m.content }}<|im_end|>{{ '\n' }}{%- endfor -%}",
+        "{%- if add_generation_prompt -%}<|im_start|>assistant{{ '\n' }}<think>{{ '\n' }}{%- endif -%}",
+    );
+    // Inkling 2's historical strip and its generation-only thinking opener.
+    const INKLING_STRIP: &str = concat!(
+        "{%- for m in messages -%}",
+        "<|message_{{ 'model' if m.role == 'assistant' else m.role }}|><|content_text|>",
+        "{{ m.content }}<|end_message|>{%- endfor -%}",
+        "{%- if add_generation_prompt -%}<|message_model|><|content_thinking|>{%- endif -%}",
+    );
+    let tok = byte_tokenizer();
+    let state = ReasoningState::default();
+    for (source, opener) in [
+        (QWEN_HISTORY, "<think>"),
+        (PRESET_DEEPSEEK_R1, "<think>"),
+        (PRESET_GEMMA4, "<|channel>thought"),
+        (INKLING_STRIP, "<|content_thinking|>"),
     ] {
-        let tok = byte_tokenizer();
-        let live = tok.encode(live, false).unwrap();
-        let historical = tok.encode(historical, false).unwrap();
-        let expected = tok.encode(expected, false).unwrap();
-        assert!(!expected.is_empty());
-        assert_eq!(rewind_anchor(&live, &historical), expected.len());
-        assert_eq!(&live[..expected.len()], expected);
+        let tpl = ChatTemplate::parse(source).unwrap();
+        let base = HashMap::from([("bos_token".into(), Value::Str(String::new()))]);
+        let user = message("user", "question", "", Vec::new());
+        let live = render_with_msgs(&tpl, &base, std::slice::from_ref(&user), true).unwrap();
+        let prompt = encode_rendered_cached(&tok, &live).unwrap();
+        let mut turn = state.plan(
+            ReasoningCachePolicy::Excise, &tok, &tpl, base.clone(), vec![user.clone()],
+            &prompt, false, None,
+        ).unwrap();
+        // The empty historical turn and opener can share punctuation bytes. Compare against
+        // the real historical stub in its continued position to locate the first divergence.
+        let historical_stub = render_with_msgs(&tpl, &base, &[
+            user.clone(), message("assistant", "", "", Vec::new()),
+            message("user", "next", "", Vec::new()),
+        ], true).unwrap();
+        let stub = encode_rendered_cached(&tok, &historical_stub).unwrap();
+        let anchor = turn.anchor.unwrap();
+        assert_eq!(anchor, rewind_anchor(&prompt, &stub), "{opener}");
+        assert!(anchor < prompt.len(), "{opener}");
+        if source == QWEN_HISTORY {
+            assert!(!historical_stub.contains("<think>\n</think>"));
+            assert_eq!(anchor, tok.encode(live.split_once(opener).unwrap().0, false).unwrap().len());
+        }
+        turn.observe("thought", "answer", false);
+        let clean = turn.clean_tokens(&tok, &[]).unwrap();
+        let next = render_with_msgs(&tpl, &base, &[
+            user, message("assistant", "answer", "", Vec::new()),
+            message("user", "next", "", Vec::new()),
+        ], true).unwrap();
+        let next = encode_rendered_cached(&tok, &next).unwrap();
+        assert!(next.starts_with(&clean), "{opener}: {}", tok.decode(&clean, false).unwrap());
+        assert_eq!(&prompt[..anchor], &clean[..anchor], "{opener}");
     }
+}
+
+#[test]
+fn historical_tool_turn_that_preserves_reasoning_falls_back() {
+    let tok = byte_tokenizer();
+    let tpl = ChatTemplate::parse(concat!(
+        "{%- for m in messages -%}{{ m.role }}:{{ m.content }}",
+        "{%- if m.role == 'assistant' -%}",
+        "{%- if messages[-1].role == 'tool' -%}{{ m.reasoning_content or '' }}{%- endif -%}",
+        "{%- for c in m.tool_calls -%}{{ c.function.name }}{%- endfor -%}",
+        "{%- endif -%};{%- endfor -%}",
+        "{%- if add_generation_prompt -%}assistant:<think>{%- endif -%}",
+    )).unwrap();
+    let prior = vec![message("user", "question", "", Vec::new())];
+    let base = HashMap::new();
+    let prompt = encode_rendered_cached(&tok, &render_with_msgs(&tpl, &base, &prior, true).unwrap()).unwrap();
+    let state = ReasoningState::default();
+    let mut turn = state.plan(ReasoningCachePolicy::Excise, &tok, &tpl, base, prior, &prompt, false, None).unwrap();
+    let call = ParsedToolCall { id: "call-1".into(), name: "read".into(), arguments_json: "{}".into() };
+    turn.observe("thought", "answer", false);
+    assert!(turn.clean_tokens(&tok, std::slice::from_ref(&call)).is_none());
+    turn.remember(std::slice::from_ref(&call));
+    let key = visible_hash("answer", [(call.name, Json::String(call.arguments_json))]);
+    assert_eq!(state.cache.get(turn.prefix, key).as_deref(), Some("thought"));
 }
 
 #[test]
@@ -127,9 +200,68 @@ fn reasoning_interleaved_after_tool_uses_rehydrate_fallback() {
 }
 
 #[test]
+fn reasoning_jobs_batch_decode_and_publish_clean_cache_before_done() -> Result<()> {
+    use crate::serve::chat::ChatRenderConfig;
+    use crate::serve::engine::tick::{EngineCtx, EngineState, run_admit_phase, step_one_prefill};
+    use crate::serve::engine::{JobEvent, SharedScheduler};
+    use crate::serve::profile::ServeProfile;
+    use crate::serve::radix::reuse::tests::dummy_job;
+
+    let tok = byte_tokenizer();
+    let model = crate::serve::disk_cache::tests::tiny_gqa_model_64();
+    let render = Arc::new(ChatRenderConfig::build(&tok, false, false, None, None)?);
+    let sched = SharedScheduler::new(
+        "test".into(), 64, 2, 8, false, None, false, crate::ExecMode::Exact, render,
+    );
+    let ctx = EngineCtx::new(
+        &model, &tok, &sched, Default::default(), 8, ServeProfile::Auto, None, 0, 0.0, 0.0,
+    )?;
+    let mut state = EngineState::new(&ctx)?;
+    let mut jobs = Vec::new();
+    let mut receivers = Vec::new();
+    for id in 0..2 {
+        let mut job = dummy_job(vec![id + 1, 8, 9, 10, 11]);
+        job.req_id = u64::from(id + 1);
+        job.max_new = 3;
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.tx = tx;
+        let clean = vec![id + 1, 8, 9, 28, 29];
+        let expected = clean.clone();
+        let mut turn = ReasoningTurn::new(
+            Arc::default(), prefix_hash(&job.prompt_tokens), Some(3),
+            Some(Box::new(move |_, _, _| Some(clean.clone()))),
+        );
+        turn.observe("thought", "", false);
+        job.cache.reasoning = Some(turn);
+        jobs.push((job, std::time::Instant::now()));
+        receivers.push((rx, expected));
+    }
+    run_admit_phase(&ctx, &mut state, Vec::new(), jobs);
+    for _ in 0..4 {
+        assert!(step_one_prefill(&ctx, &mut state, None) > 0);
+    }
+    assert!(state.slots.iter().all(|slot| slot.active.as_ref().is_some_and(|act| {
+        act.job.cache.reasoning.as_ref().is_some_and(|turn| turn.rewind.is_some())
+    })));
+    for _ in 0..3 {
+        let (fallback, _) = crate::serve::batch_step::step_ready_decode_batch(
+            &ctx, state.vocab_trie.as_ref(), 0, false, &mut state.radix, &mut state.clock, &mut state.slots,
+        );
+        assert!(fallback.is_empty(), "reasoning jobs must stay in the batch");
+    }
+    for (rx, expected) in receivers {
+        assert!(rx.try_iter().any(|ev| matches!(ev, JobEvent::Done { completion_tokens: 3, .. })));
+        assert!(state.slots.iter().any(|slot| slot.active.is_none() && slot.cached_tokens == expected));
+    }
+    Ok(())
+}
+
+#[test]
 fn reasoning_replay_gqa_swa_sealed_tq4_gdn_and_shortconv_match_fresh_next_turn_0_ulp() -> Result<()>
 {
+    use super::replay::replay_delta;
     use crate::kvcache::{KvCacheConfig, KvQuant};
+    use crate::serve::engine::tick::EngineCtx;
     use crate::serve::chat::ChatRenderConfig;
     use crate::serve::engine::SharedScheduler;
     use crate::serve::engine::tick::EngineState;
@@ -214,12 +346,13 @@ fn reasoning_replay_gqa_swa_sealed_tq4_gdn_and_shortconv_match_fresh_next_turn_0
         model.forward(&prefix, &mut slot.cache, true)?;
         assert_eq!(slot.cache.has_swa_rings(), swa);
         assert_eq!(slot.cache.has_recurrent_state(), shortconv || gdn);
-        let anchor = ReplayAnchor::capture(slot, &prefix, None, ctx.rewind_ring, 1)?;
+        let anchor = ReplayAnchor::capture(slot, &prefix, None, ctx.rewind_ring, &sched, &model, prefix.len() + thought.len() + answer.len())?;
         model.forward(&thought, &mut slot.cache, true)?;
         model.forward(&answer, &mut slot.cache, true)?;
-        let mut replay = replay_delta(&ctx, slot, &anchor, prefix.len(), &answer)?;
-        assert_eq!(replay.cache.len(), prefix.len() + answer.len());
-        let restored = model.forward(&next, &mut replay.cache, false)?.to_bits()?;
+        replay_delta(&ctx, slot, anchor, prefix.len(), &answer)?;
+        assert_eq!(sched.metrics.replay_bytes(), 0);
+        assert_eq!(slot.cache.len(), prefix.len() + answer.len());
+        let restored = model.forward(&next, &mut slot.cache, false)?.to_bits()?;
 
         let mut fresh = model.new_cache_with(cfg)?;
         model.forward(&prefix, &mut fresh, true)?;

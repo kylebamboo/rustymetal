@@ -79,7 +79,7 @@ pub(super) fn handle_apply_template(
     let root = parse_json_body(req)?;
     let raw_messages: Vec<ChatMessage> = parse_messages(&root).map_err(|e| bad(e.to_string()))?;
     let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
-    let (tool_defs, tool_choice) = tools::parse_tools_and_choice(&root).map_err(|e| bad(e.to_string()))?;
+    let (tool_defs, tool_choice) = tools::parse_tools_and_choice_sorted(&root, sched.chat_render.sort_tools).map_err(|e| bad(e.to_string()))?;
     let enc = sched
         .chat_render
         .encode_openai_request(tok, &root, &raw_messages, &tool_defs, &tool_choice, family, thinking_disabled(&root))
