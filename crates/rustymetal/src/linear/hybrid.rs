@@ -4,7 +4,11 @@
 use crate::array::Array;
 use crate::kvcache::{KvCacheConfig, KvDims, KvEstimate, KvUse};
 use crate::nn::Linear;
-use crate::{Dtype, Result};
+use crate::{Device, Dtype, Result};
+use kernels::metal::PAGE_SIZE;
+
+// Same output lifetime bound as the standard KV growth estimate.
+const EVAL_FLUSH_BYTES: usize = 2 * (256 << 20);
 
 impl crate::kvcache::KvEstimate {
     /// Adds the linear-attention layers' recurrent states: `bytes` stored (constant in the
@@ -35,13 +39,41 @@ impl crate::kvcache::KvEstimate {
         let ring = crate::kvcache::swa_ring_rows(window, cfg.prefill_chunk);
         let mut est = estimate(dims, prompt.min(ring), context.min(ring), reserve.min(ring), cfg, usage);
         if est.rows > ring {
-            let store = |rows: usize| crate::alloc::bucket(dims.kv_heads.saturating_mul(rows)
-                .saturating_mul(cfg.row_bytes(dims.head_dim, dims.dt)));
-            let bytes = store(ring).saturating_mul(dims.layers).saturating_mul(2);
-            est.peak_bytes = est.peak_bytes.saturating_sub(est.bytes).saturating_add(bytes);
-            est.bytes = bytes;
+            let store = |rows: usize| dims.kv_heads.saturating_mul(rows)
+                .saturating_mul(cfg.row_bytes(dims.head_dim, dims.dt));
+            let planes = dims.layers.saturating_mul(2);
+            if est.growth_bytes > 0 {
+                let alive = |rows| EVAL_FLUSH_BYTES.div_ceil(store(rows).max(1)).min(planes);
+                let old_plane = est.growth_bytes / alive(est.rows);
+                est.growth_bytes = old_plane.saturating_mul(alive(ring));
+            }
+            est.bytes = crate::alloc::bucket(store(ring)).saturating_mul(planes);
             est.rows = ring;
         }
+        if usage == KvUse::MultiTurn
+            && let Some(chunk) = cfg.chunk()
+            && let Some(last_start) = context.checked_sub(chunk.saturating_add(1))
+            && last_start >= prompt.max(1)
+        {
+            let rollback = match dims.device {
+                Device::Cpu => est.bytes,
+                Device::Gpu => {
+                    // A chunked call starting nearest to the first wrap saves the most rows
+                    // from its checkpoint. Copies can straddle one extra chunk.
+                    let start = ring.clamp(prompt.max(1), last_start);
+                    let saved = start.min(ring).min(context.saturating_sub(start.max(ring)));
+                    let buffers = if saved == 0 { 0 } else {
+                        dims.layers.saturating_mul(saved.div_ceil(chunk.max(1)) + 1)
+                    };
+                    est.bytes_per_token.saturating_mul(saved)
+                        .saturating_add(buffers.saturating_mul(PAGE_SIZE))
+                }
+            };
+            est.checkpoint_bytes = est.checkpoint_bytes.saturating_add(rollback);
+        }
+        est.peak_bytes = est.bytes.saturating_add(est.growth_bytes)
+            .saturating_add(est.checkpoint_bytes).saturating_add(est.transient_bytes)
+            .saturating_add(est.attention_scratch_bytes);
         est
     }
 
@@ -153,7 +185,7 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     if let Some(ds) = &m.deepseek2 {
         crate::deepseek2::adjust_kv_estimate(&mut est, ds, dt, context, config);
     }
-    m.adjust_glm5_kv_estimate(&mut est, dt, context, reserve, config, usage);
+    m.adjust_glm5_kv_estimate(&mut est, prompt, context, reserve, config, usage);
     if let Some(nc) = &m.nemochonk {
         crate::nemochonk::adjust_kv_estimate(&mut est, nc, c, dt, prompt, context, config, usage);
     }
