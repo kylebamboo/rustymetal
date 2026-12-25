@@ -686,6 +686,22 @@ mod swa_tests {
     }
 
     #[test]
+    fn rel_sink_exact_full_tile_ring_seams_gpu_cpu_flat_bitwise() {
+        for (hkv, d) in [(1, 33), (52, 33), (52, 129)] {
+            for dtypes in [(Dtype::F32, Dtype::F32), (Dtype::BF16, Dtype::BF16), (Dtype::F32, Dtype::BF16)] {
+                for (ring, window, first_row) in [
+                    (128, 96, 75), // power-of-2 ring, mid-tile seam (`window % 32 == 0`)
+                    (128, 96, 96), // power-of-2 ring, exact 32-boundary seam
+                    (100, 64, 75), // non-power-of-2 ring, mid-tile seam (`window % 32 == 0`)
+                    (100, 64, 68), // non-power-of-2 ring, exact 32-boundary seam
+                ] {
+                    check_exact_ring_parity((ring, window, first_row, 5, hkv, d), dtypes, (ring - 1, ring));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rel_sink_same_dtype_cached_backward_matches_flat_across_seam() {
         let (hkv, h, d, tq) = (2, 4, 8, 3);
         let dev = Device::Gpu;

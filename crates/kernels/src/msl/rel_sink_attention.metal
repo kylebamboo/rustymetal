@@ -20,7 +20,9 @@ struct RxRelSinkAttnParams {
 };
 
 inline uint rx_rel_sink_row(uint pos, uint ring) {
-    return ring == 0u ? pos : pos % ring;
+    if (ring == 0u) return pos;
+    if ((ring & (ring - 1u)) == 0u) return pos & (ring - 1u);
+    return pos % ring;
 }
 
 struct RxRelSinkVis {
@@ -83,22 +85,33 @@ template <typename T, typename KV>
     if (sg_l0 >= vis.n_vis) return; // uniform over simdgroup `sg`
     const uint sg_rem = vis.n_vis - sg_l0;
     const bool valid_l = l < vis.n_vis;
-    const uint pk = valid_l ? (vis.w0 + l) : P.tk;
-    const uint phys_pk = valid_l ? rx_rel_sink_row(pk, P.ring) : 0u;
+    const uint vis_span = vis.pq - vis.w0;
+    const uint sg_row0 = rx_rel_sink_row(vis.w0 + sg_l0, P.ring);
+    const bool sg_linear = (P.ring == 0u || P.ring - sg_row0 >= RX_SIMD);
     device const typename KV::bits* k_base = K + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
+    device const typename KV::bits* k_sg = k_base + ulong(sg_row0) * P.d;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const uint sub_k = lane >> 4;
     const uint sub_d = lane & 15u;
     for (uint dd0 = 0u; dd0 < P.d; dd0 += 16u) {
         const uint d_chunk = min(16u, P.d - dd0);
-        _Pragma("unroll") for (uint step = 0u; step < 16u; ++step) {
-            const uint k0 = simd_shuffle(phys_pk, ushort(2u * step));
-            const uint k1 = simd_shuffle(phys_pk, ushort(2u * step + 1u));
-            const uint phys_k = sub_k == 0u ? k0 : k1;
-            const uint lane_k = 2u * step + sub_k;
-            kt[sg][lane_k][sub_d] = (lane_k < sg_rem && sub_d < d_chunk)
-                ? k_base[ulong(phys_k) * P.d + dd0 + sub_d]
-                : typename KV::bits(0);
+        if (sg_linear) {
+            _Pragma("unroll") for (uint step = 0u; step < 16u; ++step) {
+                const uint lane_k = 2u * step + sub_k;
+                kt[sg][lane_k][sub_d] = (lane_k < sg_rem && sub_d < d_chunk)
+                    ? k_sg[ulong(lane_k) * P.d + dd0 + sub_d]
+                    : typename KV::bits(0);
+            }
+        } else {
+            _Pragma("unroll") for (uint step = 0u; step < 16u; ++step) {
+                const uint lane_k = 2u * step + sub_k;
+                const uint phys_k = (P.ring >= RX_SIMD)
+                    ? ((sg_row0 + lane_k >= P.ring) ? (sg_row0 + lane_k - P.ring) : (sg_row0 + lane_k))
+                    : rx_rel_sink_row(sg_row0 + lane_k, P.ring);
+                kt[sg][lane_k][sub_d] = (lane_k < sg_rem && sub_d < d_chunk)
+                    ? k_base[ulong(phys_k) * P.d + dd0 + sub_d]
+                    : typename KV::bits(0);
+            }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (valid_l) {
@@ -124,7 +137,7 @@ template <typename T, typename KV>
     }
     if (!valid_l) return;
     const float scale = as_type<float>(P.scale_bits);
-    const uint dist = vis.pq - pk;
+    const uint dist = vis_span - l;
     const uint bucket = dist < P.extent ? dist : P.extent;
     const uint rt_width = P.extent + 1u;
     _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
@@ -209,52 +222,71 @@ template <typename T, typename KV>
         return;
     }
     device const typename KV::bits* v_head = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
-    uint row_seg = rx_rel_sink_row(vis.w0, P.ring);
-    uint l_seg = 0u;
+    uint row_tile = rx_rel_sink_row(vis.w0, P.ring);
     const ulong p_stride = ulong(P.q_c) * P.max_vis;
     device const float* p0 = S + ((ulong(b) * P.h + hk * G + g_base) * P.q_c + il) * P.max_vis;
-    // Segment bounds are threadgroup-uniform. Each segment keeps the linear loads
-    // and the accumulator carries across seams in increasing logical key order.
+    // Tile bounds are threadgroup-uniform: linear tiles keep pre-ring pointer loads, while
+    // seam-crossing tiles preserve the same prefetch depth in increasing logical key order.
     if (gc_cur == 1u) {
         float acc0 = 0.0f;
-        while (l_seg < vis.n_vis) {
-            const uint rem = vis.n_vis - l_seg;
-            const uint seg_len = (P.ring == 0u) ? rem : min(rem, P.ring - row_seg);
-            device const typename KV::bits* v_seg = v_head + ulong(row_seg) * P.d;
-            device const float* p_seg = p0 + l_seg;
-            for (uint l0 = 0u; l0 < seg_len; l0 += RX_SIMD) {
-                const uint l_lane = l0 + lane;
-                const float p0_lane = l_lane < seg_len ? p_seg[l_lane] : 0.0f;
-                const uint chunk = min(uint(RX_SIMD), seg_len - l0);
-                if (chunk == RX_SIMD) {
-                    _Pragma("unroll") for (uint half_c = 0u; half_c < 2u; ++half_c) {
-                        float p_b[16];
-                        _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
-                            p_b[u] = simd_shuffle(p0_lane, ushort(half_c * 16u + u));
-                        }
-                        if (dd < P.d) {
-                            float vv_b[16];
-                            const ulong base_row = ulong(l0 + half_c * 16u);
-                            _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
-                                vv_b[u] = KV::load(v_seg[(base_row + u) * P.d + dd]);
-                            }
-                            _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
-                                acc0 = fma(p_b[u], vv_b[u], acc0);
-                            }
-                        }
+        for (uint l0 = 0u; l0 < vis.n_vis; l0 += RX_SIMD) {
+            const uint l_lane = l0 + lane;
+            const float p0_lane = l_lane < vis.n_vis ? p0[l_lane] : 0.0f;
+            const uint chunk = min(uint(RX_SIMD), vis.n_vis - l0);
+            if (chunk == RX_SIMD && (P.ring == 0u || P.ring - row_tile >= RX_SIMD)) {
+                device const typename KV::bits* v_tile = v_head + ulong(row_tile) * P.d;
+                _Pragma("unroll") for (uint half_c = 0u; half_c < 2u; ++half_c) {
+                    float p_b[16];
+                    _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                        p_b[u] = simd_shuffle(p0_lane, ushort(half_c * 16u + u));
                     }
-                } else {
-                    for (uint u = 0u; u < chunk; ++u) {
-                        const float p0_u = simd_shuffle(p0_lane, ushort(u));
-                        if (dd < P.d) {
-                            const float vv = KV::load(v_seg[ulong(l0 + u) * P.d + dd]);
-                            acc0 = fma(p0_u, vv, acc0);
+                    if (dd < P.d) {
+                        float vv_b[16];
+                        const ulong base_row = ulong(half_c * 16u);
+                        _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                            vv_b[u] = KV::load(v_tile[(base_row + u) * P.d + dd]);
+                        }
+                        _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                            acc0 = fma(p_b[u], vv_b[u], acc0);
                         }
                     }
                 }
+                row_tile += RX_SIMD;
+                if (P.ring != 0u && row_tile == P.ring) row_tile = 0u;
+            } else if (chunk == RX_SIMD) {
+                uint r_batch = row_tile;
+                _Pragma("unroll") for (uint half_c = 0u; half_c < 2u; ++half_c) {
+                    float p_b[16];
+                    _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                        p_b[u] = simd_shuffle(p0_lane, ushort(half_c * 16u + u));
+                    }
+                    if (dd < P.d) {
+                        float vv_b[16];
+                        uint r = r_batch;
+                        _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                            vv_b[u] = KV::load(v_head[ulong(r) * P.d + dd]);
+                            r = (r + 1u == P.ring) ? 0u : (r + 1u);
+                        }
+                        _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
+                            acc0 = fma(p_b[u], vv_b[u], acc0);
+                        }
+                    }
+                    r_batch = (P.ring >= 16u)
+                        ? ((r_batch + 16u >= P.ring) ? (r_batch + 16u - P.ring) : (r_batch + 16u))
+                        : rx_rel_sink_row(r_batch + 16u, P.ring);
+                }
+                row_tile = r_batch;
+            } else {
+                uint r = row_tile;
+                for (uint u = 0u; u < chunk; ++u) {
+                    const float p0_u = simd_shuffle(p0_lane, ushort(u));
+                    if (dd < P.d) {
+                        const float vv = KV::load(v_head[ulong(r) * P.d + dd]);
+                        acc0 = fma(p0_u, vv, acc0);
+                    }
+                    r = (P.ring != 0u && r + 1u == P.ring) ? 0u : (r + 1u);
+                }
             }
-            l_seg += seg_len;
-            row_seg = 0u;
         }
         if (dd < P.d) {
             const uint h = hk * G + g_base;
@@ -263,54 +295,74 @@ template <typename T, typename KV>
         return;
     }
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    while (l_seg < vis.n_vis) {
-        const uint rem = vis.n_vis - l_seg;
-        const uint seg_len = (P.ring == 0u) ? rem : min(rem, P.ring - row_seg);
-        device const typename KV::bits* v_seg = v_head + ulong(row_seg) * P.d;
-        device const float* p_seg = p0 + l_seg;
-        for (uint l0 = 0u; l0 < seg_len; l0 += RX_SIMD) {
-            const uint l_lane = l0 + lane;
-            float p_lane[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            if (l_lane < seg_len) {
-                _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
-                    if (g < gc_cur) p_lane[g] = p_seg[ulong(g) * p_stride + l_lane];
-                }
-            }
-            const uint chunk = min(uint(RX_SIMD), seg_len - l0);
-            if (chunk == RX_SIMD) {
-                _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
-                    float vv_b[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                    if (dd < P.d) {
-                        const ulong base_row = ulong(l0 + batch * 8u);
-                        _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
-                            vv_b[u] = KV::load(v_seg[(base_row + u) * P.d + dd]);
-                        }
-                    }
-                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
-                        const ushort sl = ushort(batch * 8u + u);
-                        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
-                            const float pg = g < gc_cur ? simd_shuffle(p_lane[g], sl) : 0.0f;
-                            if (dd < P.d && g < gc_cur) acc[g] = fma(pg, vv_b[u], acc[g]);
-                        }
-                    }
-                }
-            } else {
-                for (uint u = 0u; u < chunk; ++u) {
-                    float p_u[8];
-                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
-                        p_u[g] = g < gc_cur ? simd_shuffle(p_lane[g], ushort(u)) : 0.0f;
-                    }
-                    if (dd < P.d) {
-                        const float vv = KV::load(v_seg[ulong(l0 + u) * P.d + dd]);
-                        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
-                            if (g < gc_cur) acc[g] = fma(p_u[g], vv, acc[g]);
-                        }
-                    }
-                }
+    for (uint l0 = 0u; l0 < vis.n_vis; l0 += RX_SIMD) {
+        const uint l_lane = l0 + lane;
+        float p_lane[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (l_lane < vis.n_vis) {
+            _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                if (g < gc_cur) p_lane[g] = p0[ulong(g) * p_stride + l_lane];
             }
         }
-        l_seg += seg_len;
-        row_seg = 0u;
+        const uint chunk = min(uint(RX_SIMD), vis.n_vis - l0);
+        if (chunk == RX_SIMD && (P.ring == 0u || P.ring - row_tile >= RX_SIMD)) {
+            device const typename KV::bits* v_tile = v_head + ulong(row_tile) * P.d;
+            _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
+                float vv_b[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                if (dd < P.d) {
+                    const ulong base_row = ulong(batch * 8u);
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        vv_b[u] = KV::load(v_tile[(base_row + u) * P.d + dd]);
+                    }
+                }
+                _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                    const ushort sl = ushort(batch * 8u + u);
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        const float pg = g < gc_cur ? simd_shuffle(p_lane[g], sl) : 0.0f;
+                        if (dd < P.d && g < gc_cur) acc[g] = fma(pg, vv_b[u], acc[g]);
+                    }
+                }
+            }
+            row_tile += RX_SIMD;
+            if (P.ring != 0u && row_tile == P.ring) row_tile = 0u;
+        } else if (chunk == RX_SIMD) {
+            uint r_batch = row_tile;
+            _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
+                float vv_b[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                if (dd < P.d) {
+                    uint r = r_batch;
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        vv_b[u] = KV::load(v_head[ulong(r) * P.d + dd]);
+                        r = (r + 1u == P.ring) ? 0u : (r + 1u);
+                    }
+                }
+                _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                    const ushort sl = ushort(batch * 8u + u);
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        const float pg = g < gc_cur ? simd_shuffle(p_lane[g], sl) : 0.0f;
+                        if (dd < P.d && g < gc_cur) acc[g] = fma(pg, vv_b[u], acc[g]);
+                    }
+                }
+                r_batch = (P.ring >= 8u)
+                    ? ((r_batch + 8u >= P.ring) ? (r_batch + 8u - P.ring) : (r_batch + 8u))
+                    : rx_rel_sink_row(r_batch + 8u, P.ring);
+            }
+            row_tile = r_batch;
+        } else {
+            uint r = row_tile;
+            for (uint u = 0u; u < chunk; ++u) {
+                float p_u[8];
+                _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                    p_u[g] = g < gc_cur ? simd_shuffle(p_lane[g], ushort(u)) : 0.0f;
+                }
+                if (dd < P.d) {
+                    const float vv = KV::load(v_head[ulong(r) * P.d + dd]);
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        if (g < gc_cur) acc[g] = fma(p_u[g], vv, acc[g]);
+                    }
+                }
+                r = (P.ring != 0u && r + 1u == P.ring) ? 0u : (r + 1u);
+            }
+        }
     }
     if (dd < P.d) {
         _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
@@ -396,49 +448,69 @@ template <typename T, typename KV>
         return;
     }
     device const typename KV::bits* v_head = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
-    uint row_seg = rx_rel_sink_row(vis.w0, P.ring);
-    uint l_seg = 0u;
+    uint row_tile = rx_rel_sink_row(vis.w0, P.ring);
     const ulong p_stride = ulong(P.q_c) * P.max_vis;
     device const float* p0 = S + ((ulong(b) * P.h + hk * G + g_base) * P.q_c + il) * P.max_vis;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    while (l_seg < vis.n_vis) {
-        const uint rem = vis.n_vis - l_seg;
-        const uint seg_len = (P.ring == 0u) ? rem : min(rem, P.ring - row_seg);
-        device const typename KV::bits* v_seg = v_head + ulong(row_seg) * P.d;
-        device const float* p_seg = p0 + l_seg;
-        for (uint l0 = 0u; l0 < seg_len; l0 += RX_SIMD) {
-            const uint l_lane = l0 + lane;
-            if (sg < gc_cur) p_s[sg][lane] = l_lane < seg_len ? p_seg[ulong(sg) * p_stride + l_lane] : 0.0f;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint chunk = min(uint(RX_SIMD), seg_len - l0);
+    for (uint l0 = 0u; l0 < vis.n_vis; l0 += RX_SIMD) {
+        const uint l_lane = l0 + lane;
+        if (sg < gc_cur) p_s[sg][lane] = l_lane < vis.n_vis ? p0[ulong(sg) * p_stride + l_lane] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint chunk = min(uint(RX_SIMD), vis.n_vis - l0);
+        if (chunk == RX_SIMD && (P.ring == 0u || P.ring - row_tile >= RX_SIMD)) {
             if (dd < P.d) {
-                if (chunk == RX_SIMD) {
-                    _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
-                        float vv_b[8];
-                        const ulong base_row = ulong(l0 + batch * 8u);
-                        _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
-                            vv_b[u] = KV::load(v_seg[(base_row + u) * P.d + dd]);
-                        }
-                        _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
-                            const uint mu = batch * 8u + u;
-                            _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
-                                if (g < gc_cur) acc[g] = fma(p_s[g][mu], vv_b[u], acc[g]);
-                            }
-                        }
+                device const typename KV::bits* v_tile = v_head + ulong(row_tile) * P.d;
+                _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
+                    float vv_b[8];
+                    const ulong base_row = ulong(batch * 8u);
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        vv_b[u] = KV::load(v_tile[(base_row + u) * P.d + dd]);
                     }
-                } else {
-                    for (uint u = 0u; u < chunk; ++u) {
-                        const float vv = KV::load(v_seg[ulong(l0 + u) * P.d + dd]);
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        const uint mu = batch * 8u + u;
                         _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
-                            if (g < gc_cur) acc[g] = fma(p_s[g][u], vv, acc[g]);
+                            if (g < gc_cur) acc[g] = fma(p_s[g][mu], vv_b[u], acc[g]);
                         }
                     }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            row_tile += RX_SIMD;
+            if (P.ring != 0u && row_tile == P.ring) row_tile = 0u;
+        } else if (chunk == RX_SIMD) {
+            uint r_batch = row_tile;
+            _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
+                if (dd < P.d) {
+                    float vv_b[8];
+                    uint r = r_batch;
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        vv_b[u] = KV::load(v_head[ulong(r) * P.d + dd]);
+                        r = (r + 1u == P.ring) ? 0u : (r + 1u);
+                    }
+                    _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
+                        const uint mu = batch * 8u + u;
+                        _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                            if (g < gc_cur) acc[g] = fma(p_s[g][mu], vv_b[u], acc[g]);
+                        }
+                    }
+                }
+                r_batch = (P.ring >= 8u)
+                    ? ((r_batch + 8u >= P.ring) ? (r_batch + 8u - P.ring) : (r_batch + 8u))
+                    : rx_rel_sink_row(r_batch + 8u, P.ring);
+            }
+            row_tile = r_batch;
+        } else {
+            uint r = row_tile;
+            for (uint u = 0u; u < chunk; ++u) {
+                if (dd < P.d) {
+                    const float vv = KV::load(v_head[ulong(r) * P.d + dd]);
+                    _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
+                        if (g < gc_cur) acc[g] = fma(p_s[g][u], vv, acc[g]);
+                    }
+                }
+                r = (P.ring != 0u && r + 1u == P.ring) ? 0u : (r + 1u);
+            }
         }
-        l_seg += seg_len;
-        row_seg = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (dd < P.d) {
         _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
