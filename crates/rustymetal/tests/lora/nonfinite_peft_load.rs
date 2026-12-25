@@ -353,6 +353,68 @@ fn moe_switch_mlp_and_per_expert_refuse_nonfinite() {
     );
 }
 
+/// Mixed-layout MoE IA³ checkpoints containing both packed `switch_mlp` and complete `experts.N`
+/// `ia3_l` tensors must still refuse a non-finite packed tensor (leaving any live model state
+/// bit-identical on `load_into`) while preserving per-expert precedence for all-finite mixed files.
+#[test]
+fn moe_ia3_mixed_layout_validates_overwritten_packed_tensor() {
+    let (f, ne) = (64usize, 2usize);
+    let packed_name = "base_model.model.model.layers.0.mlp.switch_mlp.gate_proj.ia3_l";
+    let exp0_name = "base_model.model.model.layers.0.mlp.experts.0.gate_proj.ia3_l";
+    let exp1_name = "base_model.model.model.layers.0.mlp.experts.1.gate_proj.ia3_l";
+
+    for dev in [Device::Cpu, Device::Gpu] {
+        let mut model = tiny_moe_model(dev);
+        let base_logits = logits(&model, &TOKENS);
+        let live_cfg = Ia3Config {
+            target_modules: rustymetal::lora::Targets::Modules(vec!["switch_mlp.gate_proj".into()]),
+            feedforward_modules: vec![],
+            ..Ia3Config::default()
+        };
+        let mut live_ad = LoraAdapter::new_ia3(&model, live_cfg).unwrap();
+        let live_w = Array::from_slice(&vec![1.75f32; ne * f], &[ne, f, 1], dev).unwrap();
+        live_ad.set_params(vec![live_w]).unwrap();
+        live_ad.install_into(&mut model).unwrap();
+        let live_logits = logits(&model, &TOKENS);
+        assert_ne!(live_logits, base_logits, "live MoE IA3 control must alter logits");
+        let live_params = param_bits(&model);
+
+        let dir = TmpPath::dir("peft-load", &format!("nonfinite-moe-ia3-mixed-{dev:?}"));
+        fs::write(
+            dir.join(CONFIG),
+            br#"{"peft_type":"IA3","target_modules":["switch_mlp.gate_proj"],"feedforward_modules":[]}"#,
+        )
+        .unwrap();
+
+        let exp0 = Array::from_slice(&vec![0.5f32; f], &[f, 1], dev).unwrap();
+        let exp1 = Array::from_slice(&vec![0.75f32; f], &[f, 1], dev).unwrap();
+
+        for val in NONFINITE {
+            let bad_packed = arr_with(ne * f, &[ne, f, 1], f + 5, val, Dtype::F32, dev);
+            save_st(&dir, &[(packed_name, &bad_packed), (exp0_name, &exp0), (exp1_name, &exp1)]);
+            assert_format_nonfinite(
+                LoraAdapter::load_into(&dir, &mut model),
+                "switch_mlp.gate_proj.ia3_l",
+                &format!("mixed MoE IA3 packed {val} {dev:?}"),
+            );
+            assert_eq!(param_bits(&model), live_params, "MoE IA3 params drifted after mixed refusal");
+            assert_eq!(logits(&model, &TOKENS), live_logits, "MoE IA3 logits drifted after mixed refusal");
+        }
+
+        // Finite mixed-layout control succeeds and preserves per-expert precedence (0-ULP).
+        let finite_packed = Array::from_slice(&vec![2.0f32; ne * f], &[ne, f, 1], dev).unwrap();
+        save_st(&dir, &[(packed_name, &finite_packed), (exp0_name, &exp0), (exp1_name, &exp1)]);
+        LoraAdapter::load_into(&dir, &mut model).expect("finite mixed-layout MoE IA3 should load");
+        let mut expected_bits = vec![0.5f32.to_bits(); f];
+        expected_bits.extend(vec![0.75f32.to_bits(); f]);
+        assert_eq!(
+            bits(&model.adapter.as_ref().unwrap().params()[0]),
+            expected_bits,
+            "finite mixed-layout MoE IA3 must preserve per-expert precedence"
+        );
+    }
+}
+
 fn gguf_tensor_f32(name: &str, dims: [u64; 2], idx: usize, val: f32) -> T {
     let n = (dims[0] * dims[1]) as usize;
     let mut vals = vec![0.25f32; n];
