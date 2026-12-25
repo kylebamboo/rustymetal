@@ -152,30 +152,6 @@ pub fn has_modules_to_save(dir: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::resolve_api_key;
-
-    #[test]
-    fn serve_api_key_cli_precedence_and_empty_env_ignored() {
-        assert_eq!(resolve_api_key(None, None), None);
-        assert_eq!(resolve_api_key(None, Some(String::new())), None);
-        assert_eq!(
-            resolve_api_key(None, Some("env-secret".into())),
-            Some("env-secret".into())
-        );
-        assert_eq!(
-            resolve_api_key(Some("cli-secret".into()), Some("env-secret".into())),
-            Some("cli-secret".into())
-        );
-        assert_eq!(
-            resolve_api_key(Some("cli-secret".into()), None),
-            Some("cli-secret".into())
-        );
-    }
-}
-
-
 /// Per-model flags that can override both a models file and a cached tune entry.
 pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::ExplicitServeOverrides> {
     use rustymetal::serve::config::ExplicitServeOverrides as Explicit;
@@ -225,4 +201,27 @@ pub fn apply_model_cli_overrides(
         entry.serve.profile = cli.profile;
     }
     entry.serve.explicit_tune_overrides.insert(mask);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_api_key;
+
+    #[test]
+    fn serve_api_key_cli_precedence_and_empty_env_ignored() {
+        assert_eq!(resolve_api_key(None, None), None);
+        assert_eq!(resolve_api_key(None, Some(String::new())), None);
+        assert_eq!(
+            resolve_api_key(None, Some("env-secret".into())),
+            Some("env-secret".into())
+        );
+        assert_eq!(
+            resolve_api_key(Some("cli-secret".into()), Some("env-secret".into())),
+            Some("cli-secret".into())
+        );
+        assert_eq!(
+            resolve_api_key(Some("cli-secret".into()), None),
+            Some("cli-secret".into())
+        );
+    }
 }
