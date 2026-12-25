@@ -10,6 +10,7 @@ pub(crate) mod moe_synth;
 
 mod bit_exact;
 mod models_and_guards;
+mod persistence_boundaries;
 
 use moe_synth::TmpPath;
 use reference::dtype::Dtype;
