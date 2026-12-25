@@ -90,18 +90,20 @@ pub fn estimate_memory_for(
     shape: TrainShape,
 ) -> Result<LoraMemoryEstimate> {
     let c = &model.config;
+    let ac = model.adapter_config();
+    let ac = &*ac;
     crate::lora::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
-    config.validate(c)?;
+    config.validate(ac)?;
     let saved_kinds = saved::resolve(&config.modules_to_save, model)?;
     let mut lora_elems = 0usize;
-    for i in 0..c.num_layers {
+    for i in 0..ac.num_layers {
         for m in Module::ALL {
-            if !config.targets_at(c, i, m) || !m.exists(c, i) {
+            if !config.targets_at(ac, i, m) || !m.exists(ac, i) {
                 continue;
             }
-            let (r, _) = config.rank_alpha_at(c, i, m);
-            let (fin, fout) = m.dims_at(c, i);
-            let mult = if m.is_moe_expert(c, i) { c.moe.as_ref().map_or(1, |mc| mc.num_experts) } else { 1 };
+            let (r, _) = config.rank_alpha_at(ac, i, m);
+            let (fin, fout) = m.dims_for_model(model, i);
+            let mult = if m.is_moe_expert(ac, i) { ac.moe.as_ref().map_or(1, |mc| mc.num_experts) } else { 1 };
             let ab_elems = mult.saturating_mul(r).saturating_mul(fin.saturating_add(fout));
             let dora_elems = if config.use_dora
                 && !(config.dora_skip_normed && crate::lora::dora::is_rmsnorm_followed(model, i, m))
@@ -296,7 +298,10 @@ impl LlamaModel {
         let mut has_gguf = self.qwen4.is_some()
             || self.llama4.is_some()
             || self.inkling2.is_some()
-            || self.muse.is_some();
+            || self.muse.is_some()
+            || self.gpt_oss.is_some()
+            || self.nanbeige.is_some()
+            || self.arch_id() == crate::nn::ArchId::MiniCpm5;
         let mut mlx_bits: Option<u32> = None;
         let mut dense_dt: Option<Dtype> = None;
         inspect_lin(&self.embed.0, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
@@ -395,6 +400,17 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
     }
     if model.muse.is_some() {
         return Err(Error::Unsupported("LoRA merge_into does not support Muse-Glimmer GGUF models".into()));
+    }
+    if model.arch_id() == crate::nn::ArchId::MiniCpm5 {
+        return Err(Error::Unsupported(
+            "LoRA merge_into does not support MiniCPM 5 GGUF gated-attention models (attn_q / attn_gate un-interleaving is not yet implemented)".into(),
+        ));
+    }
+    if model.gpt_oss.is_some() {
+        return Err(Error::Unsupported("LoRA merge_into does not support gpt-oss GGUF models".into()));
+    }
+    if model.nanbeige.is_some() {
+        return Err(Error::Unsupported("LoRA merge_into does not support looped Nanbeige GGUF models".into()));
     }
     let check_lin = |l: &Linear, what: &str| -> Result<()> {
         match l {

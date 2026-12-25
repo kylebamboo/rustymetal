@@ -175,11 +175,79 @@ pub(crate) fn forward_hidden_tapped(
     rope_len: Option<u64>,
     tap: Option<(usize, &[bool], bool)>,
 ) -> Result<(Array, Vec<Option<Array>>)> {
+    let (x, env) = prepare_env(model, l4, tokens, b, cache.as_deref(), rope_len)?;
+    let c = &model.config;
+    let n = model.layers.len();
+    let stop_at = tap.map_or(n.saturating_sub(1), |(s, _, _)| s);
+    let pre_mlp = tap.is_some_and(|(_, _, p)| p);
+    let mut x = x;
+
+    steer::check(&model.steer, n, b)?;
+
+    let mut new_kv = Vec::with_capacity(n);
+    let new_lin = vec![None; n];
+    let mut captured: Vec<Option<Array>> = vec![None; n];
+
+    for i in 0..=stop_at.min(n.saturating_sub(1)) {
+        if pre_mlp {
+            let (x_mid, hm) = llama4_attn_and_norm(model, l4, &env, &x, i, cache.as_deref(), &mut new_kv, true)?;
+            if let Some((_, mask, _)) = tap
+                && mask[i]
+            {
+                captured[i] = Some(hm.try_reshape(&[env.b * env.t, c.hidden_size])?);
+            }
+            if i == stop_at {
+                break;
+            }
+            let yd = crate::lora::feed_forward(model, i, &model.layers[i], &hm)?;
+            x = x_mid.try_binary(&yd, BinaryOp::Add)?;
+            x = steer::hook(&model.steer, i, x, env.offset, env.end)?;
+        } else {
+            x = llama4_layer(model, l4, &env, &x, i, cache.as_deref(), &mut new_kv, true)?;
+            if let Some((_, mask, false)) = tap
+                && mask[i]
+            {
+                captured[i] = Some(x.try_reshape(&[env.b * env.t, c.hidden_size])?);
+            }
+        }
+    }
+    if let Some(ca) = cache {
+        ca.commit(new_kv, new_lin, env.t);
+    }
+    Ok((x.try_reshape(&[env.b * env.t, c.hidden_size])?, captured))
+}
+
+/// Environment shared by the Llama 4 forward loop and activation-checkpoint chunk replay.
+#[derive(Clone)]
+pub(crate) struct Llama4Env {
+    pub b: usize,
+    pub t: usize,
+    pub offset: usize,
+    pub need: usize,
+    pub end: usize,
+    pub cos: Array,
+    pub sin: Array,
+    pub scale: f32,
+    pub causal_mask: AttnMask,
+    pub dt: Dtype,
+    pub unit_qk: Array,
+    pub temp_arr: Option<Array>,
+}
+
+/// Validate Llama 4 mode constraints, embed tokens, and build the shared [`Llama4Env`].
+pub(crate) fn prepare_env(
+    model: &LlamaModel,
+    l4: &Llama4Extra,
+    tokens: &[u32],
+    b: usize,
+    cache: Option<&KvCache>,
+    rope_len: Option<u64>,
+) -> Result<(Array, Llama4Env)> {
     if l4.config.attn_chunk_size > 0 {
         if model.attn_impl == AttnImpl::Flash {
             return Err(Error::Unsupported("Llama 4 chunked iRoPE does not support AttnImpl::Flash".into()));
         }
-        if let Some(ca) = cache.as_deref()
+        if let Some(ca) = cache
             && (ca.config().window.is_some() || ca.config().quant.is_some())
         {
             return Err(Error::Unsupported("Llama 4 chunked iRoPE does not support sliding-window or quantised KV cache modes".into()));
@@ -187,10 +255,7 @@ pub(crate) fn forward_hidden_tapped(
     }
     let c = &model.config;
     let t = tokens.len() / b;
-    let n = model.layers.len();
-    let stop_at = tap.map_or(n.saturating_sub(1), |(s, _, _)| s);
-    let pre_mlp = tap.is_some_and(|(_, _, p)| p);
-    let offset = cache.as_deref().map_or(0, KvCache::len);
+    let offset = cache.map_or(0, KvCache::len);
     let need = offset + t;
     let dev = model.device;
     let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
@@ -199,7 +264,7 @@ pub(crate) fn forward_hidden_tapped(
     let scale = 1.0 / (c.head_dim as f32).sqrt();
     let causal_mask = AttnMask::Causal { offset: off32, window: 0 };
 
-    let mut x = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
+    let x = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
     let dt = x.dtype();
     let unit_qk = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[c.head_dim])?;
     let temp_arr = if l4.config.no_rope_layer_step > 0 && l4.config.attn_temp_floor_scale > 0 && need >= l4.config.attn_temp_floor_scale {
@@ -208,102 +273,130 @@ pub(crate) fn forward_hidden_tapped(
     } else {
         None
     };
+    let env = Llama4Env {
+        b,
+        t,
+        offset,
+        need,
+        end: end as usize,
+        cos,
+        sin,
+        scale,
+        causal_mask,
+        dt,
+        unit_qk,
+        temp_arr,
+    };
+    Ok((x, env))
+}
 
-    let mut new_kv = Vec::with_capacity(n);
-    let new_lin = vec![None; n];
-    let mut captured: Vec<Option<Array>> = vec![None; n];
-    steer::check(&model.steer, n, b)?;
-    let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
+/// Attention + residual + `post_attn_norm` of one Llama 4 block (`(x_mid, hm)`).
+#[allow(clippy::too_many_arguments)]
+fn llama4_attn_and_norm(
+    model: &LlamaModel,
+    l4: &Llama4Extra,
+    env: &Llama4Env,
+    x: &Array,
+    i: usize,
+    cache: Option<&KvCache>,
+    new_kv: &mut crate::kvcache::NewKv,
+    allow_fast: bool,
+) -> Result<(Array, Array)> {
+    let c = &model.config;
+    let layer = &model.layers[i];
+    let (b, t, offset, need, dt) = (env.b, env.t, env.offset, env.need, env.dt);
+    let lora_ad = model.active_adapter();
+    let lora = |m: crate::lora::Module| lora_ad.get(i, m);
+    use crate::lora::Module as M;
+    let Mixer::Attention(a) = &layer.mixer else {
+        return Err(Error::Internal("Llama 4 layer has non-attention mixer".into()));
+    };
+    let mm = if !allow_fast || crate::grad::is_tracing() {
+        crate::MatmulImpl::Exact
+    } else {
+        model.effective_matmul()
+    };
+    let h = layer.input_norm.forward(x)?;
+    let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, mm)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+    let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
 
-    for (i, layer) in model.layers.iter().enumerate().take(stop_at + 1) {
-        let lora_ad = model.active_adapter();
-        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
-        use crate::lora::Module as M;
-        let Mixer::Attention(a) = &layer.mixer else {
-            return Err(Error::Internal("Llama 4 layer has non-attention mixer".into()));
+    let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+        let y = y.try_reshape(&[b, t, nh, c.head_dim])?;
+        let y = match norm {
+            Some(nm) => nm.forward(&y)?,
+            None => y,
         };
-        let h = layer.input_norm.forward(&x)?;
-        let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, model.effective_matmul())?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-        let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
+        y.try_transpose(&[0, 2, 1, 3])
+    };
+    let mut q = heads(yq, c.num_heads, &a.q_norm)?;
+    let mut k = heads(yk, c.num_kv_heads, &a.k_norm)?;
+    let v = heads(yv, c.num_kv_heads, &None)?;
 
-        let heads = |y: &Array, nh: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-            let y = y.try_reshape(&[b, t, nh, c.head_dim])?;
-            let y = match norm {
-                Some(nm) => nm.forward(&y)?,
-                None => y,
-            };
-            y.try_transpose(&[0, 2, 1, 3])
-        };
-        let mut q = heads(yq, c.num_heads, &a.q_norm)?;
-        let mut k = heads(yk, c.num_kv_heads, &a.k_norm)?;
-        let v = heads(yv, c.num_kv_heads, &None)?;
-
-        let use_rope = l4.config.no_rope_layer_step == 0 || !(i + 1).is_multiple_of(l4.config.no_rope_layer_step);
-        if use_rope {
-            q = q.try_rope(&cos, &sin, true)?;
-            k = k.try_rope(&cos, &sin, true)?;
-            if l4.config.use_qk_norm {
-                q = q.try_rms_norm(&unit_qk, c.rms_norm_eps)?;
-                k = k.try_rms_norm(&unit_qk, c.rms_norm_eps)?;
-            }
-        } else if let Some(tp) = &temp_arr {
-            q = q.try_binary(tp, BinaryOp::Mul)?;
+    let use_rope = l4.config.no_rope_layer_step == 0 || !(i + 1).is_multiple_of(l4.config.no_rope_layer_step);
+    if use_rope {
+        q = q.try_rope(&env.cos, &env.sin, true)?;
+        k = k.try_rope(&env.cos, &env.sin, true)?;
+        if l4.config.use_qk_norm {
+            q = q.try_rms_norm(&env.unit_qk, c.rms_norm_eps)?;
+            k = k.try_rms_norm(&env.unit_qk, c.rms_norm_eps)?;
         }
-
-        let fast_attn = model.exec_mode == crate::ExecMode::Fast;
-        let chunk_sz = if use_rope { l4.config.attn_chunk_size } else { 0 };
-        let o = if chunk_sz > 0 && need > chunk_sz {
-            match cache.as_deref() {
-                None => attend_disjoint_chunks(&q, &k, &v, scale, offset, chunk_sz, dt, fast_attn)?,
-                Some(ca) => {
-                    if ca.poisoned {
-                        return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
-                    }
-                    let target = ca.rows_at(need);
-                    let (kn, vn) = (ca.store_rows(&k)?, ca.store_rows(&v)?);
-                    let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
-                    let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
-                    let o = attend_disjoint_chunks(&q, &kb, &vb, scale, offset, chunk_sz, dt, fast_attn)?;
-                    new_kv.push(Some((crate::kvcache::KvPlane::Single(kb), crate::kvcache::KvPlane::Single(vb))));
-                    o
-                }
-            }
-        } else {
-            match cache.as_deref() {
-                None => AttnImpl::Exact.attend(&q, &k, &v, scale, causal_mask)?,
-                Some(ca) => {
-                    let (o, kv) = ca.attend_mode(i, &q, &k, &v, scale, model.attn_impl, fast_attn)?;
-                    new_kv.push(Some(kv));
-                    o
-                }
-            }
-        };
-
-        let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
-        let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), model.effective_matmul())?;
-        x = add(&x, &yo)?;
-        let hm = layer.post_attn_norm.forward(&x)?;
-        if pre_mlp {
-            if let Some((_, mask, _)) = tap
-                && mask[i]
-            {
-                captured[i] = Some(hm.try_reshape(&[b * t, c.hidden_size])?);
-            }
-            if i == stop_at {
-                break;
-            }
-        }
-        let yd = crate::lora::feed_forward(model, i, layer, &hm)?;
-        x = add(&x, &yd)?;
-        x = steer::hook(&model.steer, i, x, offset, end as usize)?;
-        if let Some((_, mask, false)) = tap
-            && mask[i]
-        {
-            captured[i] = Some(x.try_reshape(&[b * t, c.hidden_size])?);
-        }
+    } else if let Some(tp) = &env.temp_arr {
+        q = q.try_binary(tp, BinaryOp::Mul)?;
     }
-    if let Some(ca) = cache {
-        ca.commit(new_kv, new_lin, t);
-    }
-    Ok((x.try_reshape(&[b * t, c.hidden_size])?, captured))
+
+    let fast_attn = allow_fast && !crate::grad::is_tracing() && model.exec_mode == crate::ExecMode::Fast;
+    let chunk_sz = if use_rope { l4.config.attn_chunk_size } else { 0 };
+    let o = if chunk_sz > 0 && need > chunk_sz {
+        match cache {
+            None => attend_disjoint_chunks(&q, &k, &v, env.scale, offset, chunk_sz, dt, fast_attn)?,
+            Some(ca) => {
+                if ca.poisoned {
+                    return Err(Error::Unsupported("this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into()));
+                }
+                let target = ca.rows_at(need);
+                let (kn, vn) = (ca.store_rows(&k)?, ca.store_rows(&v)?);
+                let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
+                let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
+                let o = attend_disjoint_chunks(&q, &kb, &vb, env.scale, offset, chunk_sz, dt, fast_attn)?;
+                new_kv.push(Some((crate::kvcache::KvPlane::Single(kb), crate::kvcache::KvPlane::Single(vb))));
+                o
+            }
+        }
+    } else {
+        match cache {
+            None => AttnImpl::Exact.attend(&q, &k, &v, env.scale, env.causal_mask)?,
+            Some(ca) => {
+                let (o, kv) = ca.attend_mode(i, &q, &k, &v, env.scale, model.attn_impl, fast_attn)?;
+                new_kv.push(Some(kv));
+                o
+            }
+        }
+    };
+
+    let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
+    let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
+    let x_mid = x.try_binary(&yo, BinaryOp::Add)?;
+    let hm = layer.post_attn_norm.forward(&x_mid)?;
+    Ok((x_mid, hm))
+}
+
+/// Opaque KV-write accumulator for [`llama4_layer`] so callers outside M2 need not name `kvcache`.
+pub(crate) type Llama4KvBuf = Vec<Option<(crate::kvcache::KvPlane, crate::kvcache::KvPlane)>>;
+
+/// One full Llama 4 decoder block (attention + FFN + steering hook).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn llama4_layer(
+    model: &LlamaModel,
+    l4: &Llama4Extra,
+    env: &Llama4Env,
+    x: &Array,
+    i: usize,
+    cache: Option<&KvCache>,
+    new_kv: &mut Llama4KvBuf,
+    allow_fast: bool,
+) -> Result<Array> {
+    let (x_mid, hm) = llama4_attn_and_norm(model, l4, env, x, i, cache, new_kv, allow_fast)?;
+    let yd = crate::lora::feed_forward(model, i, &model.layers[i], &hm)?;
+    let x = x_mid.try_binary(&yd, BinaryOp::Add)?;
+    steer::hook(&model.steer, i, x, env.offset, env.end)
 }

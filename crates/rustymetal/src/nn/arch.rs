@@ -209,11 +209,23 @@ impl ArchId {
         };
         let surgery = SurgeryAxis {
             lora_support: match self {
-                Self::Standard | Self::Qwen35Hybrid | Self::Qwen4 | Self::Llama4 | Self::Inkling2 | Self::MuseGlimmer | Self::Gemma4 => Ls::Full,
-                Self::DeepSeek2 | Self::Glm5 | Self::GptOss => Ls::RefusedAtForward,
-                Self::MiniCpm5 | Self::NemotronH | Self::Lfm2 | Self::NemoChonk | Self::Nanbeige => Ls::RefusedAtBuild,
+                Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Qwen4 | Self::Llama4
+                | Self::Inkling2 | Self::MuseGlimmer | Self::Gemma4 | Self::GptOss | Self::Nanbeige => Ls::Full,
+                Self::DeepSeek2 | Self::Glm5 => Ls::RefusedAtForward,
+                Self::NemotronH | Self::Lfm2 | Self::NemoChonk => Ls::RefusedAtBuild,
             },
-            supports_grad_checkpoint: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Inkling2 | Self::MuseGlimmer | Self::Gemma4),
+            supports_grad_checkpoint: matches!(
+                self,
+                Self::Standard
+                    | Self::Qwen35Hybrid
+                    | Self::MiniCpm5
+                    | Self::Llama4
+                    | Self::Inkling2
+                    | Self::MuseGlimmer
+                    | Self::Gemma4
+                    | Self::GptOss
+                    | Self::Nanbeige
+            ),
             supports_wsp: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Inkling2 | Self::Gemma4 | Self::DeepSeek2 | Self::Glm5),
             supports_steer: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Llama4 | Self::MuseGlimmer | Self::Gemma4 | Self::DeepSeek2 | Self::GptOss),
             supports_tap: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Llama4 | Self::MuseGlimmer | Self::Gemma4 | Self::GptOss),

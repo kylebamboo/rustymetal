@@ -210,7 +210,8 @@ impl LoraAdapter {
             return super::ia3::load_ia3(dir, &parsed_json, model, allow_saved);
         }
         let config = LoraConfig::from_json(&parsed_json)?;
-        let c = &model.config;
+        let c = model.adapter_config();
+        let c = &*c;
         super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
         config.validate(c)?;
         let saved_kinds = saved::resolve(&config.modules_to_save, model)?;
@@ -263,7 +264,7 @@ impl LoraAdapter {
                     )));
                 }
                 let (r, _) = config.rank_alpha_at(c, layer, m);
-                let (fin, fout) = m.dims_at(c, layer);
+                let (fin, fout) = m.dims_for_model(model, layer);
                 let want: Vec<usize> = match which {
                     0 => vec![r, fin],
                     1 => vec![fout, r],
@@ -309,7 +310,7 @@ impl LoraAdapter {
                 return Err(Error::Unsupported(format!("{WEIGHTS_FILE}: tensor {name:?}: layer {layer} has no {}.{}", m.parent(), m.name())));
             }
             let (r, _) = config.rank_alpha_at(c, layer, m);
-            let (fin, fout) = m.dims_at(c, layer);
+            let (fin, fout) = m.dims_for_model(model, layer);
             let want: Vec<usize> = match (is_expert, which) {
                 (true, 0) => vec![num_experts, r, fin],
                 (true, 1) => vec![num_experts, fout, r],
@@ -413,7 +414,7 @@ impl LoraAdapter {
                 }
             }
         }
-        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix, id })
+        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix, id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
     }
 }
 

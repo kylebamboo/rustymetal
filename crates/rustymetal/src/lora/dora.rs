@@ -585,7 +585,8 @@ pub fn is_rmsnorm_followed(model: &LlamaModel, layer_idx: usize, module: Module)
 /// Deduplicated module names (in [`Module::ALL`] order) of targeted projections on `model` that
 /// are directly followed by an RMSNorm.
 pub fn dora_rmsnorm_followed_targets(model: &LlamaModel, config: &LoraConfig) -> Vec<&'static str> {
-    let c = &model.config;
+    let c = model.adapter_config();
+    let c = &*c;
     let mut out = Vec::new();
     for m in Module::ALL {
         let hit = (0..c.num_layers)

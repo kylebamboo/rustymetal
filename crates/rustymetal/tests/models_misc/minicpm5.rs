@@ -39,7 +39,7 @@ fn tiny_model_matches_torch_reference() {
         let step: Vec<f32> = toks.iter().flat_map(|&t| m.forward(&[t], &mut c, false).unwrap().to_vec().unwrap()).collect();
         let worst = reference::check::max_abs_diff(&all, &step);
         assert!(worst < 2e-4, "{dev:?}: cached prefill vs decode differ by {worst}");
-        assert!(m.adapter_unsupported_arch().is_some_and(|a| a.contains("MiniCPM5")));
+        assert_eq!(m.adapter_unsupported_arch(), None);
         got.push(all);
     }
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -163,11 +163,15 @@ fn minicpm_cdata_round_trips_hostile_values() {
     assert_eq!(p.completed_calls()[0].arguments_json, args);
 }
 
-/// Building an adapter fails up front, naming the architecture.
+/// Building an adapter succeeds with doubled `Module::Q` output width, while GGUF `merge_into`
+/// stays fail-closed until `attn_q` / `attn_gate` un-interleaving is implemented.
 #[test]
-fn adapters_are_refused_up_front() {
+fn adapters_build_with_doubled_q_width_and_refuse_merge() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let m = Gguf::open(fixture("model.gguf"), Device::Cpu).unwrap().load_model().unwrap();
-    let e = rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default()).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("MiniCPM5"), "{e}");
+    let mut m = Gguf::open(fixture("model.gguf"), Device::Cpu).unwrap().load_model().unwrap();
+    let ad = rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default()).unwrap();
+    let q_b = &ad.get(0, rustymetal::lora::Module::Q).unwrap().b;
+    assert_eq!(q_b.shape()[0], 2 * m.config.num_heads * m.config.head_dim);
+    let err = ad.merge_into(&mut m, None).unwrap_err();
+    assert!(matches!(err, rustymetal::Error::Unsupported(ref msg) if msg.contains("MiniCPM 5")), "{err:?}");
 }

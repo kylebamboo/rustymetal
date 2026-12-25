@@ -371,28 +371,28 @@ fn swiglu_oai_and_selected_softmax_match_hand_values() {
     }
 }
 
-/// gpt-oss does not apply LoRA adapters: a per-request adapter override (serve's multi-LoRA) is
-/// refused rather than silently ignored.
+/// gpt-oss applies LoRA adapters (including per-request adapter overrides and LoRA / DPO trainers)
+/// while preserving 0-ULP B = 0 identity.
 #[test]
-fn gpt_oss_refuses_an_adapter_override() {
+fn gpt_oss_applies_adapter_override_and_builds_trainers() {
     let dir = TmpPath::dir("rustymetal_gpt_oss", "lora");
     let path = dir.join("gpt_oss.gguf");
     write_synth(&path);
     let mut m = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
-    assert_eq!(m.adapter_unsupported_arch(), Some("gpt-oss"));
+    assert_eq!(m.adapter_unsupported_arch(), None);
+    let toks = [3u32, 17, 40];
+    let base = m.hidden_states(&toks).unwrap().to_bits().unwrap();
     let ad = rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default()).unwrap();
     {
-        let _g = rustymetal::lora::override_adapter(Some(std::sync::Arc::new(rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default()).unwrap())));
-        let err = m.hidden_states(&[3, 17, 40]).unwrap_err().to_string();
-        assert!(err.contains("not yet supported on gpt-oss"), "{err}");
+        let _g = rustymetal::lora::override_adapter(Some(std::sync::Arc::new(
+            rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default()).unwrap(),
+        )));
+        let got = m.hidden_states(&toks).unwrap().to_bits().unwrap();
+        assert_eq!(got, base, "B = 0 override adapter must preserve gpt-oss logits 0-ULP");
     }
-    // training is refused when the trainer is built, naming the architecture
     m.adapter = Some(ad);
-    let lora = rustymetal::lora::LoraTrainer::new(&m, 1e-3, 0.0).err().map(|e| e.to_string()).unwrap_or_default();
-    let dpo = rustymetal::dpo::DpoTrainer::new(&m, rustymetal::dpo::DpoConfig::orpo(0.1), 1e-3, 0.0).err().map(|e| e.to_string()).unwrap_or_default();
-    for e in [lora, dpo] {
-        assert!(e.contains("training is not supported on gpt-oss"), "{e:?}");
-    }
+    assert!(rustymetal::lora::LoraTrainer::new(&m, 1e-3, 0.0).is_ok());
+    assert!(rustymetal::dpo::DpoTrainer::new(&m, rustymetal::dpo::DpoConfig::orpo(0.1), 1e-3, 0.0).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

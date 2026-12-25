@@ -39,6 +39,9 @@ pub struct LoraAdapter {
     pub(super) prefix: String,
     /// Unique per-adapter identity used to scope thread-local training dropout.
     pub(super) id: u64,
+    /// Physical block count for looped weight-tied architectures (Nanbeige), so `ActiveAdapter::get`
+    /// wraps logical layer indices `i % phys` across passes.
+    pub(super) looped_phys: Option<usize>,
 }
 
 /// A clone is a new adapter (its own dropout scope) that is installed nowhere: its
@@ -63,7 +66,7 @@ impl Clone for LoraAdapter {
             })
             .collect();
         let saved = self.saved.iter().map(|s| SavedModule { installed: None, inherited: s.installed.clone().or_else(|| s.inherited.clone()), ..s.clone() }).collect();
-        LoraAdapter { config: self.config.clone(), ia3_cfg: self.ia3_cfg.clone(), layers, saved, prefix: self.prefix.clone(), id }
+        LoraAdapter { config: self.config.clone(), ia3_cfg: self.ia3_cfg.clone(), layers, saved, prefix: self.prefix.clone(), id, looped_phys: self.looped_phys }
     }
 }
 
@@ -92,7 +95,8 @@ impl LoraAdapter {
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA is not supported on --f32-residual models (inference-only; reload without --f32-residual)".into()));
         }
-        let c = &model.config;
+        let c = model.adapter_config();
+        let c = &*c;
         super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
         config.validate(c)?;
         let dev = model.device;
@@ -108,7 +112,7 @@ impl LoraAdapter {
                 }
                 let (r, alpha) = config.rank_alpha_at(c, i, m);
                 let scale = LoraConfig::scale(r, alpha, config.use_rslora)?;
-                let (fin, fout) = m.dims_at(c, i);
+                let (fin, fout) = m.dims_for_model(model, i);
                 let bound = (1.0 / (fin as f64).sqrt()) as f32;
                 let s = |v: f32| Array::scalar(v, dev);
                 let (a_shape, b_shape): (Vec<usize>, Vec<usize>) = if m.is_moe_expert(c, i) {
@@ -164,7 +168,7 @@ impl LoraAdapter {
                 }
             }
         }
-        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix: peft_prefix(model), id })
+        Ok(LoraAdapter { config, ia3_cfg: None, layers, saved, prefix: peft_prefix(model), id, looped_phys: model.nanbeige.map(|nb| nb.phys_layers) })
     }
 
     /// The adapter of `module` in block `layer`, if any.
@@ -339,6 +343,7 @@ impl LoraAdapter {
             saved: self.saved.clone(),
             prefix: self.prefix.clone(),
             id: self.id,
+            looped_phys: self.looped_phys,
         }
     }
 

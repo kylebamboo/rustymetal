@@ -551,6 +551,9 @@ impl LlamaModel {
                 .map(Some);
         }
         if let Some(l4) = &self.llama4 {
+            if cache.is_none() && crate::checkpoint::enabled(self) {
+                return self.hidden_llama4_checkpointed(l4, tokens, b, rope_len).map(Some);
+            }
             return crate::llama4::forward_hidden(self, l4, tokens, b, cache.take(), rope_len)
                 .map(Some);
         }
@@ -587,8 +590,7 @@ impl LlamaModel {
             return crate::nemochonk::forward_hidden(self, nc, tokens, b, cache.take(), pad_mask).map(Some);
         }
         if let Some(go) = &self.gpt_oss {
-            return crate::gpt_oss::forward_hidden(self, go, tokens, b, cache.take(), rope_len)
-                .map(Some);
+            return self.forward_gpt_oss_adapted(go, tokens, b, cache.take(), rope_len).map(Some);
         }
         if let Some(g5) = &self.glm5 {
             if self.steer.is_some() {
@@ -649,5 +651,75 @@ impl LlamaModel {
         }
         .try_reshape(&[1, t, c.hidden_size])?;
         self.hidden_after_embed(x, 1, t, None, None)
+    }
+
+    fn hidden_llama4_checkpointed(&self, l4: &crate::llama4::Llama4Extra, tokens: &[u32], b: usize, rope_len: Option<u64>) -> Result<Array> {
+        self.check_replay_supported()?;
+        let (mut x, env) = crate::llama4::prepare_env(self, l4, tokens, b, None, rope_len)?;
+        let (n, every) = (self.layers.len(), self.checkpoint_every.max(1));
+        crate::steer::check(&self.steer, n, b)?;
+        let mut lo = 0;
+        while lo < n {
+            let hi = (lo + every).min(n);
+            let (x_in, mut xc, mut dummy) = (x.clone(), x, Vec::new());
+            for i in lo..hi { xc = crate::llama4::llama4_layer(self, l4, &env, &xc, i, None, &mut dummy, false)?; }
+            let env_c = env.clone();
+            crate::checkpoint::register_chunk(self, lo, hi, &x_in, &xc, move |snap, xin| {
+                let l4c = snap.llama4.as_deref().ok_or_else(|| Error::Internal("checkpoint replay lost Llama 4 extra".into()))?;
+                let (mut y, mut dummy) = (xin.clone(), Vec::new());
+                for i in lo..hi { y = crate::llama4::llama4_layer(snap, l4c, &env_c, &y, i, None, &mut dummy, false)?; }
+                Ok(y)
+            })?;
+            (x, lo) = (xc, hi);
+        }
+        x.try_reshape(&[env.b * env.t, self.config.hidden_size])
+    }
+
+    fn forward_gpt_oss_adapted(&self, go: &crate::gpt_oss::GptOssExtra, tokens: &[u32], b: usize, cache: Option<&mut KvCache>, rope_len: Option<u64>) -> Result<Array> {
+        let (mut x, env) = crate::gpt_oss::prepare_env(self, go, tokens, b, cache.as_deref(), rope_len)?;
+        let n = self.layers.len();
+        crate::steer::check(&self.steer, n, b)?;
+        let run_layer = |m: &LlamaModel, g: &crate::gpt_oss::GptOssExtra, e: &crate::gpt_oss::GptOssEnv, h: &Array, i: usize, ca: Option<&KvCache>, nk: &mut crate::gpt_oss::GptOssKvBuf, allow_fast: bool| -> Result<Array> {
+            use crate::lora::Module as M;
+            let ad = m.active_adapter();
+            let lo = |md: M| ad.get(i, md);
+            let exp_ads = [lo(M::Gate), lo(M::Up), lo(M::Down)];
+            crate::gpt_oss::layer_with(
+                m, g, e, h, i, ca, nk, allow_fast, exp_ads.map(|o| o.is_some()),
+                |base, inp| crate::lora::adapt_all(base, inp, &[lo(M::Q), lo(M::K), lo(M::V)]),
+                |lin, inp, mm| crate::lora::linear_adapted(lin, inp, lo(M::O), mm),
+                |act, idx| crate::lora::scale_input_gathered(act, idx, exp_ads[2]),
+                |slot, ex, inp, idx, bias, mm| {
+                    let base = ex.forward_with(inp, idx, mm)?;
+                    match exp_ads[slot] {
+                        None => crate::gpt_oss::add_expert_bias(&base, bias, idx),
+                        Some(l) if l.magnitude().is_some() => crate::gpt_oss::add_expert_bias(&l.apply_gathered(&inp.try_astype(crate::Dtype::F32)?, idx, &base)?, bias, idx),
+                        Some(l) => l.apply_gathered(&inp.try_astype(crate::Dtype::F32)?, idx, &crate::gpt_oss::add_expert_bias(&base, bias, idx)?),
+                    }
+                },
+            )
+        };
+        if cache.is_none() && crate::checkpoint::enabled(self) {
+            self.check_replay_supported()?;
+            let (every, mut lo) = (self.checkpoint_every.max(1), 0);
+            while lo < n {
+                let hi = (lo + every).min(n);
+                let (x_in, mut xc, mut dummy) = (x.clone(), x, Vec::new());
+                for i in lo..hi { xc = run_layer(self, go, &env, &xc, i, None, &mut dummy, false)?; }
+                let env_c = env.clone();
+                crate::checkpoint::register_chunk(self, lo, hi, &x_in, &xc, move |snap, xin| {
+                    let goc = snap.gpt_oss.as_deref().ok_or_else(|| Error::Internal("checkpoint replay lost gpt-oss extra".into()))?;
+                    let (mut y, mut dummy) = (xin.clone(), Vec::new());
+                    for i in lo..hi { y = run_layer(snap, goc, &env_c, &y, i, None, &mut dummy, false)?; }
+                    Ok(y)
+                })?;
+                (x, lo) = (xc, hi);
+            }
+            return x.try_reshape(&[env.b * env.t, self.config.hidden_size]);
+        }
+        let mut new_kv = Vec::with_capacity(n);
+        for i in 0..n { x = run_layer(self, go, &env, &x, i, cache.as_deref(), &mut new_kv, true)?; }
+        if let Some(ca) = cache { crate::gpt_oss::commit_kv(ca, new_kv, n, env.t); }
+        x.try_reshape(&[env.b * env.t, self.config.hidden_size])
     }
 }

@@ -38,6 +38,14 @@ where
     if let Some(ad) = model.adapter.as_ref() {
         inputs.extend(ad.chunk_leaves(model, lo, hi)?);
     }
+    let mut seen: HashSet<*const crate::array::Node> = HashSet::with_capacity(inputs.len());
+    for a in &inputs {
+        if !seen.insert(a.ptr_id()) {
+            return Err(Error::Internal(format!(
+                "checkpoint: duplicate input node in chunk [{lo}, {hi})"
+            )));
+        }
+    }
     let n_in = inputs.len();
     let primals = inputs.clone();
     let snap = model.replay_snapshot()?;
@@ -112,13 +120,24 @@ where
 }
 
 impl LlamaModel {
-    /// A forward-only replica of this model for checkpoint replay: the same `Array` handles
-    /// (same leaf identities and values), the same adapter identity/dropout slots (fresh `-B`
-    /// caches), and the same architecture extras. Only the replay-capable architectures (Gemma 4,
-    /// Muse-Glimmer, Inkling 2 / Inkling 2 Loop, and the generic decoder) can be snapshotted.
-    pub(crate) fn replay_snapshot(&self) -> Result<LlamaModel> {
+    /// Fail-closed upfront check that `self` supports activation-checkpoint replay (architecture
+    /// capability, non-multimodal, and no `Experts::Offloaded` layers).
+    pub(crate) fn check_replay_supported(&self) -> Result<()> {
         if !self.arch_caps().surgery.supports_grad_checkpoint || self.media.is_some() {
             return Err(Error::Unsupported("activation checkpoint replay is not supported on this architecture".into()));
+        }
+        if self.layers.iter().any(|l| {
+            matches!(
+                &l.mlp,
+                crate::nn::FeedForward::Moe(m)
+                    if matches!(m.gate, Experts::Offloaded(_))
+                        || matches!(m.up, Experts::Offloaded(_))
+                        || matches!(m.down, Experts::Offloaded(_))
+            )
+        }) {
+            return Err(Error::Unsupported(
+                "checkpoint: activation checkpointing is not supported with offloaded MoE experts".into(),
+            ));
         }
         if let Some(ink) = self.inkling2.as_deref()
             && ink.layers.iter().any(|l| {
@@ -129,6 +148,16 @@ impl LlamaModel {
                 "checkpoint: activation checkpointing is not supported with offloaded MoE experts".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// A forward-only replica of this model for checkpoint replay: the same `Array` handles
+    /// (same leaf identities and values), the same adapter identity/dropout slots (fresh `-B`
+    /// caches), and the same architecture extras. Only the replay-capable architectures (Gemma 4,
+    /// Muse-Glimmer, Inkling 2 / Inkling 2 Loop, Llama 4, gpt-oss, Nanbeige, MiniCPM 5, and the
+    /// generic decoder) can be snapshotted.
+    pub(crate) fn replay_snapshot(&self) -> Result<LlamaModel> {
+        self.check_replay_supported()?;
         Ok(LlamaModel {
             config: self.config.clone(),
             embed: self.embed.clone(),
@@ -145,16 +174,16 @@ impl LlamaModel {
             decoder_prefix: self.decoder_prefix.clone(),
             lm_head_prefix: self.lm_head_prefix.clone(),
             qwen4: None,
-            llama4: None,
+            llama4: self.llama4.clone(),
             inkling2: self.inkling2.clone(),
             muse: self.muse.clone(),
             gemma4: self.gemma4.clone(),
             deepseek2: None,
             glm5: None,
-            gpt_oss: None,
+            gpt_oss: self.gpt_oss.clone(),
             nemotron_h: None,
             nemochonk: None,
-            nanbeige: None,
+            nanbeige: self.nanbeige,
             f32_residual: self.f32_residual,
             media: None,
             sampling_arch: self.sampling_arch,
@@ -193,9 +222,10 @@ pub(crate) struct GenericEnv {
 pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: usize, allow_fast: bool) -> Result<Array> {
     let c = &model.config;
     let dev = model.device;
-    let layer = &model.layers[i % model.layers.len()];
+    let phys_i = i % model.layers.len();
+    let layer = &model.layers[phys_i];
     let lora_ad = model.active_adapter();
-    let lora = |m: crate::lora::Module| lora_ad.get(i, m);
+    let lora = |m: crate::lora::Module| lora_ad.get(phys_i, m);
     use crate::lora::Module as M;
     let fast = allow_fast && model.exec_mode == crate::ExecMode::Fast;
     let norm_fast_ok = |x: &Array, norm: &RmsNorm| -> bool {
@@ -222,9 +252,9 @@ pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: 
             let (y, _st, _steps, _lazy) = la.forward_adapted_spec(&h, None, &ads, model.effective_matmul(), false)?;
             let (x_next, hn) = fast_or_unfused(x, &y, &layer.post_attn_norm)?;
             let x = if allow_fast {
-                crate::lora::feed_forward_add(model, i, layer, &hn, &x_next)?
+                crate::lora::feed_forward_add(model, phys_i, layer, &hn, &x_next)?
             } else {
-                let yd = crate::lora::feed_forward(model, i, layer, &hn)?;
+                let yd = crate::lora::feed_forward(model, phys_i, layer, &hn)?;
                 x_next.try_binary(&yd, BinaryOp::Add)?
             };
             return crate::steer::hook(&model.steer, i, x, env.offset, env.end);
@@ -296,21 +326,86 @@ pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: 
         (s, h)
     };
     let x = if allow_fast {
-        crate::lora::feed_forward_add(model, i, layer, &hn, &x_next)?
+        crate::lora::feed_forward_add(model, phys_i, layer, &hn, &x_next)?
     } else {
-        let yd = crate::lora::feed_forward(model, i, layer, &hn)?;
+        let yd = crate::lora::feed_forward(model, phys_i, layer, &hn)?;
         x_next.try_binary(&yd, BinaryOp::Add)?
     };
     crate::steer::hook(&model.steer, i, x, env.offset, env.end)
 }
 
 /// Uncached generic decoder loop (`cache.is_none()`, non-checkpointed): preserves Fast QKV/norm/
-/// residual dispatches and applies Nanbeige's inter-pass norm on attention mixers only.
+/// residual dispatches (outside reverse-mode tracing), routes looped Nanbeige passes with
+/// `dropout_pass_guard(pass)` and pass-clamped checkpointing when enabled, and applies Nanbeige's
+/// inter-pass norm on attention mixers only.
 pub(crate) fn hidden_uncached(model: &LlamaModel, mut x: Array, env: &GenericEnv, n: usize) -> Result<Array> {
+    if let Some(nb) = model.nanbeige {
+        let phys = nb.phys_layers;
+        if phys != model.layers.len() || n != nb.logical_layers() {
+            return Err(Error::Internal("Nanbeige loop layer count mismatch".into()));
+        }
+        if enabled(model) {
+            return hidden_nanbeige_checkpointed(model, x, env, phys, nb.loops);
+        }
+        let allow_fast = !crate::grad::is_tracing();
+        for pass in 0..nb.loops {
+            let pass32 = u32::try_from(pass).map_err(|_| Error::Unsupported("loop pass exceeds u32".into()))?;
+            let _pass_guard = crate::lora::dropout_pass_guard(pass32);
+            for p in 0..phys {
+                let i = pass * phys + p;
+                x = generic_layer(model, env, &x, i, allow_fast)?;
+                if nb.norm_after(i) && matches!(&model.layers[p].mixer, Mixer::Attention(_)) {
+                    x = model.norm.forward(&x)?;
+                }
+            }
+        }
+        return x.try_reshape(&[env.b * env.t, model.config.hidden_size]);
+    }
+    let allow_fast = !crate::grad::is_tracing();
     for i in 0..n {
-        x = generic_layer(model, env, &x, i, true)?;
-        if model.nanbeige.is_some_and(|nb| nb.norm_after(i))
-            && matches!(&model.layers[i % model.layers.len()].mixer, Mixer::Attention(_))
+        x = generic_layer(model, env, &x, i, allow_fast)?;
+    }
+    x.try_reshape(&[env.b * env.t, model.config.hidden_size])
+}
+
+/// Looped Nanbeige activation checkpointing: clamps every `register_chunk` strictly within a
+/// single pass `[0, phys)` so weight-tied physical leaves appear at most once per chunk (unique
+/// `ptr_id()` invariant) and wraps each pass in `dropout_pass_guard(pass)` so `DropoutCtx`
+/// snapshots and replays bit-identical per-pass Philox masks. The inter-pass `model.norm` runs
+/// outside the chunk so any `modules_to_save` `FinalNorm` leaf keeps its gradient.
+fn hidden_nanbeige_checkpointed(
+    model: &LlamaModel,
+    mut x: Array,
+    env: &GenericEnv,
+    phys: usize,
+    loops: usize,
+) -> Result<Array> {
+    let every = model.checkpoint_every.max(1);
+    for pass in 0..loops {
+        let pass32 = u32::try_from(pass).map_err(|_| Error::Unsupported("loop pass exceeds u32".into()))?;
+        let _pass_guard = crate::lora::dropout_pass_guard(pass32);
+        let mut p_lo = 0;
+        while p_lo < phys {
+            let p_hi = (p_lo + every).min(phys);
+            let x_in = x;
+            let mut xc = x_in.clone();
+            for p in p_lo..p_hi {
+                xc = generic_layer(model, env, &xc, pass * phys + p, false)?;
+            }
+            let env_c = env.clone();
+            register_chunk(model, p_lo, p_hi, &x_in, &xc, move |snap, xin| {
+                let mut y = xin.clone();
+                for p in p_lo..p_hi {
+                    y = generic_layer(snap, &env_c, &y, pass * phys + p, false)?;
+                }
+                Ok(y)
+            })?;
+            x = xc;
+            p_lo = p_hi;
+        }
+        if phys > 0
+            && model.nanbeige.is_some_and(|nb| nb.norm_after(pass * phys + phys - 1))
+            && matches!(&model.layers[phys - 1].mixer, Mixer::Attention(_))
         {
             x = model.norm.forward(&x)?;
         }
@@ -322,6 +417,7 @@ pub(crate) fn hidden_uncached(model: &LlamaModel, mut x: Array, env: &GenericEnv
 /// `[lo, hi)` is replayed from its input residual and registered as a custom VJP, then the final
 /// residual is reshaped to `[b * t, hidden]`.
 pub(crate) fn hidden_generic(model: &LlamaModel, mut x: Array, env: &GenericEnv, n: usize) -> Result<Array> {
+    model.check_replay_supported()?;
     let every = model.checkpoint_every.max(1);
     let mut lo = 0;
     while lo < n {

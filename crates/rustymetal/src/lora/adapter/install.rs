@@ -197,31 +197,40 @@ impl LoraAdapter {
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA adapters are not supported with --f32-residual".into()));
         }
-        if self.layers.len() != model.config.num_layers {
-            return Err(Error::InvalidArgument(format!("adapter has {} layers, model {}", self.layers.len(), model.config.num_layers)));
+        let c = model.adapter_config();
+        let c = &*c;
+        if self.layers.len() != c.num_layers {
+            return Err(Error::InvalidArgument(format!("adapter has {} layers, model {}", self.layers.len(), c.num_layers)));
+        }
+        let want_loop = model.nanbeige.map(|nb| nb.phys_layers);
+        if self.looped_phys != want_loop {
+            return Err(Error::InvalidArgument(format!(
+                "adapter looped physical layer layout ({:?}) does not match model ({want_loop:?})",
+                self.looped_phys
+            )));
         }
         for (i, l) in self.layers.iter().enumerate() {
             for m in Module::ALL {
                 if let Some(x) = &l[m.index()] {
-                    if !m.exists(&model.config, i) {
+                    if !m.exists(c, i) {
                         return Err(Error::InvalidArgument(format!("{}: the adapter has this module, but layer {i} of the model does not (another layer layout)", m.path(i))));
                     }
                     if let Some(ia3_st) = &x.ia3 {
-                        let want = ia3::want_ia3_shape(&model.config, i, m, ia3_st.is_feedforward);
+                        let want = ia3::want_ia3_shape(model, i, m, ia3_st.is_feedforward);
                         if ia3_st.l.shape() != want.as_slice() || ia3_st.l.device() != model.device {
                             return Err(Error::InvalidArgument(format!(
                                 "{}: IA3 vector {:?} does not fit {want:?} on {:?}",
-                                m.path_at(&model.config, i),
+                                m.path_at(c, i),
                                 ia3_st.l.shape(),
                                 model.device
                             )));
                         }
                         continue;
                     }
-                    let (fin, fout) = m.dims_at(&model.config, i);
+                    let (fin, fout) = m.dims_for_model(model, i);
                     let r = x.rank();
-                    let (want_a, want_b): (Vec<usize>, Vec<usize>) = if m.is_moe_expert(&model.config, i) {
-                        let e = model.config.moe.as_ref().map_or(0, |mc| mc.num_experts);
+                    let (want_a, want_b): (Vec<usize>, Vec<usize>) = if m.is_moe_expert(c, i) {
+                        let e = c.moe.as_ref().map_or(0, |mc| mc.num_experts);
                         (vec![e, r, fin], vec![e, fout, r])
                     } else {
                         (vec![r, fin], vec![fout, r])
@@ -229,15 +238,15 @@ impl LoraAdapter {
                     if x.a.shape() != want_a.as_slice() || x.b.shape() != want_b.as_slice() || x.a.device() != model.device || x.b.device() != model.device {
                         return Err(Error::InvalidArgument(format!(
                             "{}: adapter A {:?}, B {:?} do not fit A {want_a:?}, B {want_b:?} on {:?}",
-                            m.path_at(&model.config, i),
+                            m.path_at(c, i),
                             x.a.shape(),
                             x.b.shape(),
                             model.device
                         )));
                     }
                     if let Some(d) = &x.dora {
-                        let want_m: Vec<usize> = if m.is_moe_expert(&model.config, i) {
-                            let e = model.config.moe.as_ref().map_or(0, |mc| mc.num_experts);
+                        let want_m: Vec<usize> = if m.is_moe_expert(c, i) {
+                            let e = c.moe.as_ref().map_or(0, |mc| mc.num_experts);
                             vec![e, fout]
                         } else {
                             vec![fout]
@@ -245,7 +254,7 @@ impl LoraAdapter {
                         if d.m.shape() != want_m.as_slice() || d.norm.shape() != want_m.as_slice() || d.m.device() != model.device {
                             return Err(Error::InvalidArgument(format!(
                                 "{}: DoRA magnitude {:?} does not fit {want_m:?} on {:?}",
-                                m.path_at(&model.config, i),
+                                m.path_at(c, i),
                                 d.m.shape(),
                                 model.device
                             )));

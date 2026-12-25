@@ -80,6 +80,16 @@ pub fn check_rank1_lora_supported(model: &LlamaModel) -> Result<()> {
             "to_rank1_lora is not supported on Qwen4, Inkling 2, Gemma 4, or Muse models (post-sublayer norm / hyper-connection breaks direct residual-write projection)".into(),
         ));
     }
+    if model.nanbeige.is_some() {
+        return Err(Error::Unsupported(
+            "to_rank1_lora is not supported on Nanbeige (looped shared layers) models".into(),
+        ));
+    }
+    if model.gpt_oss.is_some() {
+        return Err(Error::Unsupported(
+            "to_rank1_lora is not supported on gpt-oss models".into(),
+        ));
+    }
     Ok(())
 }
 
