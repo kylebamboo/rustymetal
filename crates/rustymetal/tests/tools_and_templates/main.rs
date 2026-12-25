@@ -159,3 +159,4 @@ mod tool_call_open;
 mod tool_messages;
 mod tool_parity;
 mod tool_reference;
+mod tokenizer_codec_boundaries;
