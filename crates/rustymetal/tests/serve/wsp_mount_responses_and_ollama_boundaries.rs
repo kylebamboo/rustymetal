@@ -179,18 +179,25 @@ fn wsp_mount_refusals_leave_a_base_model_available_for_mount_and_remount() {
     );
 
     let invalid = dir.join("invalid.safetensors");
-    write_edit(&invalid, 999, in_f, out_f);
+    let glm = model.glm5.as_ref().unwrap();
+    assert!(glm.mtp.is_none());
+    write_edit(&invalid, glm.layers.len(), in_f, out_f);
+    let mut require_mtp_target = mount_config(&model_path, &invalid, 0.0);
+    // Explicitly disabling MTP permits the overlay to omit targets for unloaded blocks.
+    require_mtp_target.mtp_draft_k = None;
     assert_startup_refused(
         &model,
-        mount_config(&model_path, &invalid, 0.0),
-        "out of range",
+        require_mtp_target,
+        "requires loaded GLM-5 MTP block 0",
     );
     write_edit(&invalid, 0, in_f + 1, out_f);
-    assert_startup_refused(
-        &model,
-        mount_config(&model_path, &invalid, 1.0),
-        "do not fit model",
-    );
+    for gain in [0.0, 1.0] {
+        assert_startup_refused(
+            &model,
+            mount_config(&model_path, &invalid, gain),
+            "do not fit model",
+        );
+    }
 
     for (base_model, cfg, mounted) in [
         (model, mount_config(&model_path, &link, 0.5), true),
