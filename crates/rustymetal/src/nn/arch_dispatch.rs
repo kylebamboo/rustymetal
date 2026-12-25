@@ -590,7 +590,7 @@ impl LlamaModel {
             return crate::nemochonk::forward_hidden(self, nc, tokens, b, cache.take(), pad_mask).map(Some);
         }
         if let Some(go) = &self.gpt_oss {
-            return self.forward_gpt_oss_adapted(go, tokens, b, cache.take(), rope_len).map(Some);
+            return self.forward_gpt_oss_tapped(go, tokens, b, cache.take(), rope_len, None).map(|(x, _)| Some(x));
         }
         if let Some(g5) = &self.glm5 {
             if self.steer.is_some() {
@@ -675,7 +675,16 @@ impl LlamaModel {
         x.try_reshape(&[env.b * env.t, self.config.hidden_size])
     }
 
-    fn forward_gpt_oss_adapted(&self, go: &crate::gpt_oss::GptOssExtra, tokens: &[u32], b: usize, cache: Option<&mut KvCache>, rope_len: Option<u64>) -> Result<Array> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_gpt_oss_tapped(
+        &self,
+        go: &crate::gpt_oss::GptOssExtra,
+        tokens: &[u32],
+        b: usize,
+        cache: Option<&mut KvCache>,
+        rope_len: Option<u64>,
+        tap: Option<(usize, &[bool])>,
+    ) -> Result<(Array, Vec<Option<Array>>)> {
         let (mut x, env) = crate::gpt_oss::prepare_env(self, go, tokens, b, cache.as_deref(), rope_len)?;
         let n = self.layers.len();
         crate::steer::check(&self.steer, n, b)?;
@@ -699,7 +708,7 @@ impl LlamaModel {
                 },
             )
         };
-        if cache.is_none() && crate::checkpoint::enabled(self) {
+        if tap.is_none() && cache.is_none() && crate::checkpoint::enabled(self) {
             self.check_replay_supported()?;
             let (every, mut lo) = (self.checkpoint_every.max(1), 0);
             while lo < n {
@@ -715,11 +724,20 @@ impl LlamaModel {
                 })?;
                 (x, lo) = (xc, hi);
             }
-            return x.try_reshape(&[env.b * env.t, self.config.hidden_size]);
+            return Ok((x.try_reshape(&[env.b * env.t, self.config.hidden_size])?, Vec::new()));
         }
         let mut new_kv = Vec::with_capacity(n);
-        for i in 0..n { x = run_layer(self, go, &env, &x, i, cache.as_deref(), &mut new_kv, true)?; }
+        let stop_at = tap.map_or(n.saturating_sub(1), |(s, _)| s);
+        let mut captured: Vec<Option<Array>> = if tap.is_some() { vec![None; n] } else { Vec::new() };
+        if n > 0 {
+            for i in 0..=stop_at.min(n - 1) {
+                x = run_layer(self, go, &env, &x, i, cache.as_deref(), &mut new_kv, true)?;
+                if let Some((_, mask)) = tap && mask[i] {
+                    captured[i] = Some(x.try_reshape(&[env.b * env.t, self.config.hidden_size])?);
+                }
+            }
+        }
         if let Some(ca) = cache { crate::gpt_oss::commit_kv(ca, new_kv, n, env.t); }
-        x.try_reshape(&[env.b * env.t, self.config.hidden_size])
+        Ok((x.try_reshape(&[env.b * env.t, self.config.hidden_size])?, captured))
     }
 }
