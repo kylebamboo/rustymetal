@@ -469,17 +469,15 @@ fn nanbeige_looped_peft_checkpoint_parity_dropout_pass_and_fd() {
             "Nanbeige SFT ck=2 != ck=0 updated params ({dev:?})"
         );
 
-        // DPO checkpoint parity:
-        // - ck=1 vs ck=2 (both sequential DPO backward): 0-ULP on loss, grad_norm, and every updated param.
-        // - ck=2 vs ck=0 (sequential vs joint on 2-pass weight-tied leaves): 0-ULP on loss; joint folds
-        //   `(((g_{l,1}+g_{l,0})+g_{w,1})+g_{w,0})` while sequential folds `(g_{l,1}+g_{l,0})+(g_{w,1}+g_{w,0})`,
-        //   a pure FP addition reassociation bounded within <= 4 ULP on every updated param.
+        // DPO checkpoint parity (with nonzero dropout to also lock Philox pass/side keys):
+        // strict 0-ULP across ck=0, 1, 2 for loss, grad_norm, and every updated adapter param.
         let pair = PreferencePair::new(2, tokens.to_vec(), vec![2, 9, 3, 14, 28, 6, 19, 35]).unwrap();
         let mut m0 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
         let mut m1 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
         let mut m2 = Gguf::open(&gguf_path, dev).unwrap().load_model().unwrap();
         for mx in [&mut m0, &mut m1, &mut m2] {
-            mx.adapter = Some(LoraAdapter::new(mx, LoraConfig { r: 2, alpha: 4.0, seed: 83, ..LoraConfig::default() }).unwrap());
+            mx.adapter = Some(LoraAdapter::new(mx, LoraConfig { r: 2, alpha: 4.0, dropout: 0.2, seed: 83, ..LoraConfig::default() }).unwrap());
+            perturb_adapter(mx, 205, 0.12);
         }
         m0.checkpoint_every = 0;
         m1.checkpoint_every = 1;
@@ -490,27 +488,16 @@ fn nanbeige_looped_peft_checkpoint_parity_dropout_pass_and_fd() {
         let s0 = tr0.step_pair(&mut m0, pair.clone()).unwrap();
         let s1 = tr1.step_pair(&mut m1, pair.clone()).unwrap();
         let s2 = tr2.step_pair(&mut m2, pair).unwrap();
+        assert!(s0.grad_norm > 0.0, "Nanbeige DPO grad_norm must be nonzero ({dev:?})");
         assert_eq!(s1.loss.to_bits(), s0.loss.to_bits(), "Nanbeige DPO ck=1 != ck=0 loss ({dev:?})");
         assert_eq!(s2.loss.to_bits(), s0.loss.to_bits(), "Nanbeige DPO ck=2 != ck=0 loss ({dev:?})");
-        assert_eq!(s2.grad_norm.to_bits(), s1.grad_norm.to_bits(), "Nanbeige DPO ck=2 != ck=1 grad_norm ({dev:?})");
+        assert_eq!(s1.grad_norm.to_bits(), s0.grad_norm.to_bits(), "Nanbeige DPO ck=1 != ck=0 grad_norm ({dev:?})");
+        assert_eq!(s2.grad_norm.to_bits(), s0.grad_norm.to_bits(), "Nanbeige DPO ck=2 != ck=0 grad_norm ({dev:?})");
         let p0: Vec<Vec<u32>> = m0.adapter.as_ref().unwrap().params().iter().map(bits).collect();
         let p1: Vec<Vec<u32>> = m1.adapter.as_ref().unwrap().params().iter().map(bits).collect();
         let p2: Vec<Vec<u32>> = m2.adapter.as_ref().unwrap().params().iter().map(bits).collect();
-        assert_eq!(p2, p1, "Nanbeige DPO ck=2 != ck=1 updated params ({dev:?})");
-        let ulp_diff = |a: u32, b: u32| -> u32 {
-            let ord = |u: u32| if u & 0x8000_0000 != 0 { !u } else { u ^ 0x8000_0000 };
-            ord(a).abs_diff(ord(b))
-        };
-        assert!(ulp_diff(s2.grad_norm.to_bits(), s0.grad_norm.to_bits()) <= 4, "Nanbeige DPO ck=2 vs ck=0 grad_norm ULP ({dev:?})");
-        for (pi, (a, b)) in p2.iter().zip(&p0).enumerate() {
-            for (ei, (&ua, &ub)) in a.iter().zip(b).enumerate() {
-                assert!(
-                    ulp_diff(ua, ub) <= 4,
-                    "Nanbeige DPO ck=2 vs ck=0 param {pi}[{ei}] ULP diff {} > 4 ({dev:?})",
-                    ulp_diff(ua, ub)
-                );
-            }
-        }
+        assert_eq!(p1, p0, "Nanbeige DPO ck=1 != ck=0 updated params ({dev:?})");
+        assert_eq!(p2, p0, "Nanbeige DPO ck=2 != ck=0 updated params ({dev:?})");
     }
 
     // Finite-difference check on weight-tied shared leaves (verifies NO 2x double-counting & exact pass accumulation!)

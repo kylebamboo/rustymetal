@@ -295,12 +295,14 @@ impl DpoTrainer {
         let rewards_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
         let cfg = self.config;
         let step = self.dropout_step;
-        if model.checkpoint_every > 0 {
-            // Sequential checkpointed backward (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §4):
+        if model.checkpoint_every > 0 || model.nanbeige.is_some_and(|nb| nb.loops > 1) {
+            // Sequential chosen-then-rejected backward (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §4):
             // (a) forward-only NLL sums (no boundaries saved), (b) scalar-only objective backward
             // for `(g_w, g_l)` (`F32 [B]` each), (c) chosen `vjp` with `g_w` evaluated deepest-layer
             // first (drops the chosen boundaries), (d) rejected `vjp` with `g_l`, summing in the
-            // same leaf add order as `grad.rs::backward` (0-ULP vs the joint path).
+            // same leaf add order as `grad.rs::backward` (0-ULP vs the joint path). Looped
+            // shared-leaf models (`nanbeige.loops > 1`) always take this path so `ck = 0, 1, 2`
+            // share the exact same leaf reduction tree (`(g_{l,1}+g_{l,0})+(g_{w,1}+g_{w,0})`).
             let (nll_w, nll_l) = pair_nll_sums(model, batch, Some((step, mb_idx)))?;
             crate::eval(&[&nll_w, &nll_l])?;
             let (loss_sum, d_nlls) = value_and_grad(
