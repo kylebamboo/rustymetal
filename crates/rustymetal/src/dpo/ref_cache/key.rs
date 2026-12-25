@@ -6,7 +6,9 @@ use crate::json::{self, Json};
 use crate::sha256::{STREAM_CHUNK_BYTES, Sha256, format_hex};
 use crate::{Error, Result};
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Pinned `__metadata__.format` string.
 pub const FORMAT: &str = "rustymetal.dpo-ref-nll";
@@ -18,6 +20,76 @@ pub const PI_REF_BASE: &str = "base";
 pub const PI_REF_INIT_ADAPTER: &str = "init_adapter";
 /// Sentinel for an absent init adapter or WSP patch.
 pub const NONE_SHA256: &str = "none";
+
+const INIT_ADAPTER_FILES: [&str; 2] = ["adapter_config.json", "adapter_model.safetensors"];
+
+/// Private, temporary copy of the exact init-adapter files bound to a cache key.
+#[derive(Debug)]
+pub struct InitAdapterSnapshot {
+    path: PathBuf,
+    sha256: String,
+}
+
+impl InitAdapterSnapshot {
+    /// Capture and verify the adapter files before loading the adapter from [`Self::path`].
+    pub fn capture(dir: &Path) -> Result<Self> {
+        Self::capture_inner(
+            dir,
+            #[cfg(test)]
+            |_| {},
+        )
+    }
+
+    pub(super) fn capture_inner(
+        dir: &Path,
+        #[cfg(test)] after_config_copy: impl FnOnce(&Path),
+    ) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let before_sha = init_adapter_sha256(Some(dir))?;
+        let tmp = std::env::temp_dir();
+        let path = loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = tmp.join(format!("rustymetal-dpo-init-{}-{seq}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::Io(format!("{}: {e}", path.display()))),
+            }
+        };
+        let mut snapshot = Self { path, sha256: String::new() };
+        let copy = |name| {
+            let src = dir.join(name);
+            std::fs::copy(&src, snapshot.path.join(name))
+                .map_err(|e| Error::Io(format!("{}: cannot snapshot init adapter: {e}", src.display())))
+        };
+        let [config, weights] = INIT_ADAPTER_FILES;
+        copy(config)?;
+        #[cfg(test)]
+        after_config_copy(snapshot.path());
+        copy(weights)?;
+        snapshot.sha256 = init_adapter_sha256(Some(snapshot.path()))?;
+        if snapshot.sha256 != before_sha {
+            return Err(Error::Io(format!("{}: init adapter changed during snapshot capture", dir.display())));
+        }
+        Ok(snapshot)
+    }
+
+    /// Directory containing the copied adapter config and weights, valid until drop.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Content digest of the copied adapter files.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+impl Drop for InitAdapterSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// Complete fail-closed provenance key for a DPO reference NLL cache file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,8 +152,13 @@ impl RefCacheKey {
 
     pub(super) fn validate_ref_mode(&self) -> Result<()> {
         validate_pi_ref(&self.pi_ref)?;
-        if self.pi_ref == PI_REF_INIT_ADAPTER && self.init_adapter_sha256 == NONE_SHA256 {
+        if self.pi_ref == PI_REF_INIT_ADAPTER
+            && (self.init_adapter_sha256.is_empty() || self.init_adapter_sha256 == NONE_SHA256)
+        {
             return Err(Error::InvalidArgument("pi_ref init_adapter requires an init_adapter_sha256 digest".into()));
+        }
+        if self.wsp_patch_sha256.is_empty() {
+            return Err(Error::InvalidArgument("wsp_patch_sha256 must be a digest or \"none\"".into()));
         }
         Ok(())
     }
@@ -392,7 +469,7 @@ pub fn init_adapter_sha256(init_adapter: Option<&Path>) -> Result<String> {
     let mut h = Sha256::new();
     h.update_len_prefixed(b"rustymetal.dpo-ref-nll.init-adapter.v1");
     h.update_u64_le(2);
-    for rel_name in ["adapter_config.json", "adapter_model.safetensors"] {
+    for rel_name in INIT_ADAPTER_FILES {
         stream_framed_file(&mut h, rel_name, &dir.join(rel_name))?;
     }
     Ok(h.finalize_hex())

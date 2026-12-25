@@ -1,5 +1,6 @@
 use crate::finetune::{DenseKind, TOKENS, build_dense, cfg_json, logits, tmp_dir};
 use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
+use rustymetal::dpo::ref_cache::{NONE_SHA256, init_adapter_sha256, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
     DpoConfig, PreferenceBatch, PreferencePair, RefCacheKey, load_ref_cache, preference_batch_loss,
     ref_pair_nll_sums, save_ref_cache_atomic,
@@ -15,6 +16,69 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+
+fn write_fake_model_dir(dir: &Path, sharded: bool) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("config.json"), b"{\"model_type\":\"qwen3\"}").unwrap();
+    fs::write(dir.join("tokenizer.json"), b"{\"version\":\"1.0\"}").unwrap();
+    if sharded {
+        fs::write(dir.join("model-00001-of-00002.safetensors"), b"shard-one-bytes").unwrap();
+        fs::write(dir.join("model-00002-of-00002.safetensors"), b"shard-two-bytes").unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            br#"{"weight_map":{"a":"model-00002-of-00002.safetensors","b":"model-00001-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+    } else {
+        fs::write(dir.join("model.safetensors"), b"single-model-bytes").unwrap();
+    }
+}
+
+#[test]
+fn model_hashing_is_content_only_and_covers_shards_gguf_and_init_adapter() {
+    let root = tmp_dir("ref-cache-hash");
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("moved_dir_b");
+    write_fake_model_dir(&dir_a, true);
+    write_fake_model_dir(&dir_b, true);
+    let (bm_a, tk_a) = model_and_tokenizer_sha256(&dir_a).unwrap();
+    let (bm_b, tk_b) = model_and_tokenizer_sha256(&dir_b).unwrap();
+    assert_eq!(bm_a, bm_b, "moving a model dir must not change base_model_sha256");
+    assert_eq!(tk_a, tk_b, "moving a model dir must not change tokenizer_sha256");
+
+    // Mutating one shard byte changes base_model_sha256 but keeps tokenizer_sha256
+    fs::write(dir_b.join("model-00002-of-00002.safetensors"), b"shard-two-BYTEx").unwrap();
+    let (bm_b2, tk_b2) = model_and_tokenizer_sha256(&dir_b).unwrap();
+    assert_ne!(bm_a, bm_b2);
+    assert_eq!(tk_a, tk_b2);
+
+    // Mutating tokenizer.json changes both
+    fs::write(dir_b.join("tokenizer.json"), b"{\"version\":\"1.1\"}").unwrap();
+    let (bm_b3, tk_b3) = model_and_tokenizer_sha256(&dir_b).unwrap();
+    assert_ne!(bm_b2, bm_b3);
+    assert_ne!(tk_b2, tk_b3);
+
+    // GGUF single-file content-only hashing
+    let g1 = root.join("first.gguf");
+    let g2 = root.join("renamed.gguf");
+    fs::write(&g1, b"GGUF-fake-payload-12345").unwrap();
+    fs::write(&g2, b"GGUF-fake-payload-12345").unwrap();
+    assert_eq!(model_and_tokenizer_sha256(&g1).unwrap(), model_and_tokenizer_sha256(&g2).unwrap());
+    fs::write(&g2, b"GGUF-fake-payload-12346").unwrap();
+    assert_ne!(model_and_tokenizer_sha256(&g1).unwrap(), model_and_tokenizer_sha256(&g2).unwrap());
+
+    // --init-adapter hashing: None -> "none", Some -> 64-hex sensitive to both files
+    assert_eq!(init_adapter_sha256(None).unwrap(), NONE_SHA256);
+    let ad1 = root.join("ad1");
+    fs::create_dir_all(&ad1).unwrap();
+    fs::write(ad1.join("adapter_config.json"), b"{\"r\":4}").unwrap();
+    fs::write(ad1.join("adapter_model.safetensors"), b"weights-v1").unwrap();
+    let h1 = init_adapter_sha256(Some(&ad1)).unwrap();
+    assert_eq!(h1.len(), 64);
+    assert_ne!(h1, NONE_SHA256);
+    fs::write(ad1.join("adapter_model.safetensors"), b"weights-v2").unwrap();
+    assert_ne!(h1, init_adapter_sha256(Some(&ad1)).unwrap());
+}
 
 fn cache_key() -> RefCacheKey {
     let pairs = [
@@ -425,12 +489,7 @@ fn dpo_cli_attached_cache_checks_step0_before_training_or_export() {
     let model = build_dense(kind, Device::Cpu);
     save_safetensors(&model, &model_dir).unwrap();
     fs::write(model_dir.join("config.json"), cfg_json(kind)).unwrap();
-    fs::write(
-        model_dir.join("tokenizer.json"),
-        r#"{"version":"1.0","model":{"type":"BPE","vocab":{"<unk>":0,"a":1,"b":2,"c":3,"d":4,"e":5,"f":6},"merges":[]},
-            "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false},
-            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false},"added_tokens":[]}"#,
-    ).unwrap();
+    write_dpo_cli_tokenizer(&model_dir);
     fs::write(&data_path, concat!(
         "{\"prompt\":\"ab\",\"chosen\":\"c\",\"rejected\":\"de\"}\n",
         "{\"prompt\":\"de\",\"chosen\":\"f\",\"rejected\":\"ac\"}\n",
@@ -495,4 +554,74 @@ fn dpo_cli_attached_cache_checks_step0_before_training_or_export() {
     replace_nlls();
     let (ok, log) = run(&[]);
     assert!(ok && log.contains("ref logprobs: cache hit"), "{log}");
+}
+
+fn write_dpo_cli_tokenizer(model_dir: &Path) {
+    fs::write(
+        model_dir.join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"BPE","vocab":{"<unk>":0,"a":1,"b":2,"c":3,"d":4,"e":5,"f":6},"merges":[]},
+            "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false},
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false},"added_tokens":[]}"#,
+    ).unwrap();
+}
+
+#[test]
+fn dpo_cli_checks_dynamic_ntk_schedule_before_accessing_cache() {
+    let root = tmp_dir("dpo-cli-dynamic-ntk");
+    let model_dir = root.join("model");
+    let init_dir = root.join("init");
+    let cache = root.join("refs.safetensors");
+    let data = root.join("prefs.jsonl");
+    let out = root.join("out");
+    let kind = DenseKind::TiedBf16;
+    let model = build_dense(kind, Device::Cpu);
+    save_safetensors(&model, &model_dir).unwrap();
+    let config = cfg_json(kind);
+    let config = format!(
+        r#"{},"max_position_embeddings":3,"rope_scaling":{{"rope_type":"dynamic","factor":2.0}}}}"#,
+        config.trim_end_matches('}'),
+    );
+    fs::write(model_dir.join("config.json"), config).unwrap();
+    write_dpo_cli_tokenizer(&model_dir);
+    LoraAdapter::new(&model, LoraConfig::all_linear()).unwrap().save(&init_dir).unwrap();
+
+    let write_data = |chosen_a, chosen_b| {
+        fs::write(&data, format!(
+            "{{\"prompt\":\"ab\",\"chosen\":\"{chosen_a}\",\"rejected\":\"de\"}}\n\
+             {{\"prompt\":\"de\",\"chosen\":\"{chosen_b}\",\"rejected\":\"ac\"}}\n",
+        )).unwrap();
+    };
+    let run = |batch, extra: &[&str]| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .args(["dpo-train", "--cpu", "--raw", "--steps", "1", "--batch", batch, "--skip-preflight"])
+            .arg("--init-adapter").arg(&init_dir)
+            .arg("--cache-ref-logprobs").arg(&cache)
+            .arg("--data").arg(&data)
+            .arg("--out").arg(&out)
+            .arg(&model_dir).args(extra).output().unwrap();
+        (result.status.success(), String::from_utf8(result.stderr).unwrap())
+    };
+    let refusal = "--cache-ref-logprobs with Dynamic NTK: step 0, micro-batch 0, chosen widths \
+                   2..=4 exceed max_position_embeddings=3 in a ragged batch. Use --batch 1";
+    write_data("c", "abc");
+    let (ok, log) = run("2", &["--ref-from-init-adapter"]);
+    assert!(!ok && log.contains(refusal), "{log}");
+    assert!(!cache.exists());
+    assert!(!out.exists());
+
+    fs::write(&cache, b"invalid existing cache").unwrap();
+    let (ok, log) = run("2", &[]);
+    assert!(!ok && log.contains(refusal), "{log}");
+    assert_eq!(fs::read(&cache).unwrap(), b"invalid existing cache");
+    fs::remove_file(&cache).unwrap();
+
+    for (batch, chosen_a, chosen_b) in [("1", "c", "abc"), ("2", "cde", "abc"), ("2", "c", "ab")] {
+        write_data(chosen_a, chosen_b);
+        let (ok, log) = run(batch, &["--ref-from-init-adapter"]);
+        assert!(ok && log.contains("pi_ref = init_adapter"), "{log}");
+        assert!(cache.is_file());
+        assert!(out.join("adapter_model.safetensors").is_file());
+        fs::remove_file(&cache).unwrap();
+        fs::remove_dir_all(&out).unwrap();
+    }
 }

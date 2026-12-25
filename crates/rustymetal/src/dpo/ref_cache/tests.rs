@@ -3,80 +3,18 @@
 use super::*;
 use crate::dpo::chat::ChatDelimiters;
 use crate::dpo::{DpoConfig, preference_batch_loss};
-use crate::lora::{LoraAdapter, LoraConfig};
+use crate::lora::{LoraAdapter, LoraConfig, override_adapter};
 use crate::nn::{Config, Weights};
 use crate::tmp_path::TmpPath;
 use reference::rng::Rng;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn sample_pairs() -> Vec<PreferencePair> {
     vec![
         PreferencePair::new(1, vec![1, 5, 9], vec![1, 2, 3, 4]).unwrap(),
         PreferencePair::new(2, vec![7, 8, 10, 11], vec![7, 8, 12]).unwrap(),
     ]
-}
-
-fn write_fake_model_dir(dir: &Path, sharded: bool) {
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("config.json"), b"{\"model_type\":\"qwen3\"}").unwrap();
-    std::fs::write(dir.join("tokenizer.json"), b"{\"version\":\"1.0\"}").unwrap();
-    if sharded {
-        std::fs::write(dir.join("model-00001-of-00002.safetensors"), b"shard-one-bytes").unwrap();
-        std::fs::write(dir.join("model-00002-of-00002.safetensors"), b"shard-two-bytes").unwrap();
-        std::fs::write(
-            dir.join("model.safetensors.index.json"),
-            br#"{"weight_map":{"a":"model-00002-of-00002.safetensors","b":"model-00001-of-00002.safetensors"}}"#,
-        )
-        .unwrap();
-    } else {
-        std::fs::write(dir.join("model.safetensors"), b"single-model-bytes").unwrap();
-    }
-}
-
-#[test]
-fn model_hashing_is_content_only_and_covers_shards_gguf_and_init_adapter() {
-    let root = TmpPath::dir("ref-cache-hash", "root");
-    let dir_a = root.join("dir_a");
-    let dir_b = root.join("moved_dir_b");
-    write_fake_model_dir(&dir_a, true);
-    write_fake_model_dir(&dir_b, true);
-    let (bm_a, tk_a) = model_and_tokenizer_sha256(&dir_a).unwrap();
-    let (bm_b, tk_b) = model_and_tokenizer_sha256(&dir_b).unwrap();
-    assert_eq!(bm_a, bm_b, "moving a model dir must not change base_model_sha256");
-    assert_eq!(tk_a, tk_b, "moving a model dir must not change tokenizer_sha256");
-
-    // Mutating one shard byte changes base_model_sha256 but keeps tokenizer_sha256
-    std::fs::write(dir_b.join("model-00002-of-00002.safetensors"), b"shard-two-BYTEx").unwrap();
-    let (bm_b2, tk_b2) = model_and_tokenizer_sha256(&dir_b).unwrap();
-    assert_ne!(bm_a, bm_b2);
-    assert_eq!(tk_a, tk_b2);
-
-    // Mutating tokenizer.json changes both
-    std::fs::write(dir_b.join("tokenizer.json"), b"{\"version\":\"1.1\"}").unwrap();
-    let (bm_b3, tk_b3) = model_and_tokenizer_sha256(&dir_b).unwrap();
-    assert_ne!(bm_b2, bm_b3);
-    assert_ne!(tk_b2, tk_b3);
-
-    // GGUF single-file content-only hashing
-    let g1 = root.join("first.gguf");
-    let g2 = root.join("renamed.gguf");
-    std::fs::write(&g1, b"GGUF-fake-payload-12345").unwrap();
-    std::fs::write(&g2, b"GGUF-fake-payload-12345").unwrap();
-    assert_eq!(model_and_tokenizer_sha256(&g1).unwrap(), model_and_tokenizer_sha256(&g2).unwrap());
-    std::fs::write(&g2, b"GGUF-fake-payload-12346").unwrap();
-    assert_ne!(model_and_tokenizer_sha256(&g1).unwrap(), model_and_tokenizer_sha256(&g2).unwrap());
-
-    // --init-adapter hashing: None -> "none", Some -> 64-hex sensitive to both files
-    assert_eq!(init_adapter_sha256(None).unwrap(), NONE_SHA256);
-    let ad1 = root.join("ad1");
-    std::fs::create_dir_all(&ad1).unwrap();
-    std::fs::write(ad1.join("adapter_config.json"), b"{\"r\":4}").unwrap();
-    std::fs::write(ad1.join("adapter_model.safetensors"), b"weights-v1").unwrap();
-    let h1 = init_adapter_sha256(Some(&ad1)).unwrap();
-    assert_eq!(h1.len(), 64);
-    assert_ne!(h1, NONE_SHA256);
-    std::fs::write(ad1.join("adapter_model.safetensors"), b"weights-v2").unwrap();
-    assert_ne!(h1, init_adapter_sha256(Some(&ad1)).unwrap());
 }
 
 #[test]
@@ -308,6 +246,16 @@ fn reference_cache_isolates_policy_mode_and_wsp_patch() {
     let root = TmpPath::dir("dpo-ref-mode", "root");
     let path = root.join("refs.safetensors");
     let refs = Array::from_slice(&[1.0, 2.0], &[2], Device::Cpu).unwrap();
+    assert!(matches!(
+        init_adapter_key(&pairs, String::new()).with_ref_mode(RefPolicyMode::AttachedInitAdapter),
+        Err(Error::InvalidArgument(msg)) if msg == "pi_ref init_adapter requires an init_adapter_sha256 digest"
+    ));
+    let empty_patch = attached.clone().with_wsp_patch_sha256(String::new());
+    assert!(matches!(
+        save_ref_cache_atomic(&path, &refs, &refs, &empty_patch, Device::Cpu),
+        Err(Error::InvalidArgument(msg)) if msg == "wsp_patch_sha256 must be a digest or \"none\""
+    ));
+    assert!(!path.exists());
     for (key, wrong) in [(&base, &attached), (&attached, &base)] {
         save_ref_cache_atomic(&path, &refs, &refs, key, Device::Cpu).unwrap();
         assert_eq!(load_ref_cache(&path, key, Device::Cpu).unwrap().0.to_bits().unwrap(), refs.to_bits().unwrap());
@@ -422,18 +370,105 @@ fn attached_cache_keeps_the_initial_adapter_anchor_after_replacement() {
     LoraAdapter::load_into(&init_dir, &mut model).unwrap();
     let refs = compute_ref_nlls_with_mode(&mut model, &pairs, 0, mode).unwrap();
     let init_bits = reference_bits(&refs);
-    let key_for = |dir: &Path| {
-        init_adapter_key(&pairs, init_adapter_sha256(Some(dir)).unwrap()).with_ref_mode(mode).unwrap()
-    };
-    let key = key_for(&init_dir);
+    let key_for = |digest| init_adapter_key(&pairs, digest).with_ref_mode(mode).unwrap();
+    let init_sha = init_adapter_sha256(Some(&init_dir)).unwrap();
+    let snapshot = InitAdapterSnapshot::capture(&init_dir).unwrap();
+    let snap_path = snapshot.path().to_owned();
+    assert_eq!(snapshot.sha256(), init_sha);
+    std::fs::rename(&init_dir, root.join("previous")).unwrap();
+    std::fs::rename(&later_dir, &init_dir).unwrap();
+
     LoraAdapter::detach_from(&mut model).unwrap();
-    LoraAdapter::load_into(&later_dir, &mut model).unwrap();
+    LoraAdapter::load_into(snapshot.path(), &mut model).unwrap();
+    let refs = compute_ref_nlls_with_mode(&mut model, &pairs, 0, mode).unwrap();
+    assert_eq!(reference_bits(&refs), init_bits);
+    let key = key_for(snapshot.sha256().to_string());
+
+    LoraAdapter::detach_from(&mut model).unwrap();
+    LoraAdapter::load_into(&init_dir, &mut model).unwrap();
     assert_ne!(reference_bits(&compute_ref_nlls_with_mode(&mut model, &pairs, 0, mode).unwrap()), init_bits);
     assert_eq!(reference_bits(&refs), init_bits);
     save_ref_cache_atomic(&path, &refs.0, &refs.1, &key, Device::Cpu).unwrap();
     assert_eq!(reference_bits(&load_ref_cache(&path, &key, Device::Cpu).unwrap()), init_bits);
     assert!(matches!(
-        load_ref_cache(&path, &key_for(&later_dir), Device::Cpu),
+        load_ref_cache(&path, &key_for(init_adapter_sha256(Some(&init_dir)).unwrap()), Device::Cpu),
         Err(Error::InvalidArgument(msg)) if msg.contains("cache key mismatch on init_adapter_sha256")
     ));
+    drop(snapshot);
+    assert!(!snap_path.exists());
+}
+
+#[test]
+fn init_adapter_snapshot_refuses_mid_capture_replacement_and_cleans_up() {
+    let root = TmpPath::dir("dpo-ref-torn", "root");
+    let dir = root.join("init");
+    let later = root.join("later");
+    let model = tiny_reference_model();
+    let weights = "adapter_model.safetensors";
+    nonzero_adapter(&model, 0.0, 42).save(&dir).unwrap();
+    nonzero_adapter(&model, 0.0, 43).save(&later).unwrap();
+    let mut snap_path = PathBuf::new();
+    let result = InitAdapterSnapshot::capture_inner(&dir, |path| {
+        snap_path = path.to_owned();
+        assert!(path.join("adapter_config.json").is_file());
+        assert!(!path.join(weights).exists());
+        std::fs::rename(later.join(weights), dir.join(weights)).unwrap();
+    });
+    assert!(matches!(result, Err(Error::Io(msg)) if msg.ends_with("init adapter changed during snapshot capture")));
+    assert!(!snap_path.exists());
+}
+
+#[test]
+fn reference_modes_ignore_outer_adapter_override_and_restore_it_on_error() {
+    use super::super::loss::pair_nll_sums;
+
+    let mut model = tiny_reference_model();
+    nonzero_adapter(&model, 0.0, 42).install_into(&mut model).unwrap();
+    let other = Arc::new(nonzero_adapter(&model, 0.75, 43));
+    let batch = PreferenceBatch::single(sample_pairs().remove(0)).unwrap();
+    let invalid = PreferenceBatch::single(PreferencePair::new(1, vec![1, 16], vec![1, 3]).unwrap()).unwrap();
+    let check_override = |model: &LlamaModel| {
+        let active = model.active_adapter();
+        assert!(std::ptr::eq(active.adapter().unwrap(), other.as_ref()));
+    };
+    for mode in [RefPolicyMode::BaseDetached, RefPolicyMode::AttachedInitAdapter] {
+        let expected = reference_bits(&policy_pair_nll_sums(&mut model, &batch, mode).unwrap());
+        let _override = override_adapter(Some(Arc::clone(&other)));
+        let undropped = reference_bits(&pair_nll_sums(&model, &batch, None).unwrap());
+        other.with_active_dropout(7, 0, || {
+            let dropped = reference_bits(&pair_nll_sums(&model, &batch, None)?);
+            assert_ne!(dropped, undropped);
+            assert_ne!(dropped, expected);
+            assert_eq!(reference_bits(&policy_pair_nll_sums(&mut model, &batch, mode)?), expected);
+            check_override(&model);
+            assert!(matches!(policy_pair_nll_sums(&mut model, &invalid, mode),
+                Err(Error::InvalidArgument(msg)) if msg.contains("target token id 16")));
+            check_override(&model);
+            assert_eq!(reference_bits(&pair_nll_sums(&model, &batch, None)?), dropped);
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn cached_dynamic_ntk_schedule_checks_wrapped_micro_batches_on_both_sides() {
+    let mut model = tiny_reference_model();
+    model.config.rope_scaling = Scaling::Dynamic { factor: 2.0, max_position_embeddings: 2.0 };
+    let pairs = sample_pairs();
+    assert!(matches!(check_cached_dynamic_ntk_schedule(&model, &pairs, 5, 1, 1),
+        Err(Error::Unsupported(msg)) if msg.contains("step 0, micro-batch 0, chosen widths 2..=3")));
+
+    let mut rejected = vec![pairs[0].clone(), pairs[0].clone(), pairs[1].clone()];
+    rejected[2].chosen_tokens.pop();
+    assert!(check_cached_dynamic_ntk_schedule(&model, &rejected, 2, 1, 1).is_ok());
+    for (accum, step_and_micro) in [(1, "step 1, micro-batch 0"), (2, "step 0, micro-batch 1")] {
+        assert!(matches!(check_cached_dynamic_ntk_schedule(&model, &rejected, 2, accum, 2),
+            Err(Error::Unsupported(msg)) if msg.contains(step_and_micro) && msg.contains("rejected widths 2..=3")));
+    }
+    assert!(check_cached_dynamic_ntk_schedule(&model, &rejected, 1, 2, 10).is_ok());
+    assert!(check_cached_dynamic_ntk_schedule(&model, &rejected, 2, 2, 0).is_ok());
+    assert!(check_cached_dynamic_ntk_schedule(&model, &rejected[..2], 2, 2, usize::MAX).is_ok());
+
+    model.config.rope_scaling = Scaling::Dynamic { factor: 2.0, max_position_embeddings: 3.0 };
+    assert!(check_cached_dynamic_ntk_schedule(&model, &rejected, 2, 2, 10).is_ok());
 }

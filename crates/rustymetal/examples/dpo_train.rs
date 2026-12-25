@@ -3,9 +3,11 @@
 //! DoRA, QDoRA, and LoRA+ adapters (`docs/FP_CONTRACT_DPO.md`).
 
 use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
+use rustymetal::dpo::ref_cache::{NONE_SHA256, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
-    DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind, RefCacheKey, RefPolicyMode,
-    compute_ref_nlls_with_mode, load_ref_cache, preference_batch_loss, save_ref_cache_atomic,
+    DpoConfig, DpoTrainer, InitAdapterSnapshot, PreferenceBatch, PreferenceLossKind, RefCacheKey,
+    RefPolicyMode, check_cached_dynamic_ntk_schedule, compute_ref_nlls_with_mode, load_ref_cache,
+    preference_batch_loss, save_ref_cache_atomic,
 };
 use rustymetal::lora::{
     Ia3Config, LoraAdapter, LoraConfig, TrainShape, estimate_memory, estimate_memory_for,
@@ -450,8 +452,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         ));
     }
 
-    if let Some(init_dir) = &init_adapter {
-        LoraAdapter::load_into(init_dir, &mut model)?;
+    let init_dir = init_adapter.as_deref().map(std::path::Path::new);
+    let init_snapshot = if cache_ref_logprobs.is_some() {
+        init_dir.map(InitAdapterSnapshot::capture).transpose()?
+    } else {
+        None
+    };
+    if let Some(load_dir) = init_snapshot.as_ref().map(InitAdapterSnapshot::path).or(init_dir) {
+        LoraAdapter::load_into(load_dir, &mut model)?;
     } else {
         if let Some(spec) = &layers_spec {
             let ls = parse_layers(spec, model.config.num_layers).map_err(Error::InvalidArgument)?;
@@ -543,10 +551,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
     let mut step0_refs = None;
     if let Some(cache_path_str) = &cache_ref_logprobs {
+        check_cached_dynamic_ntk_schedule(&model, &pairs, batch, accum, steps)?;
         let cache_path = std::path::Path::new(cache_path_str);
-        let init_dir = init_adapter.as_deref().map(std::path::Path::new);
         let mode = if ref_from_init_adapter { RefPolicyMode::AttachedInitAdapter } else { RefPolicyMode::BaseDetached };
-        let key = RefCacheKey::from_model_path(&pairs, &delim, raw_mode, path, init_dir, pad)?.with_ref_mode(mode)?;
+        let (base_sha, tok_sha) = model_and_tokenizer_sha256(path)?;
+        let init_sha = init_snapshot.as_ref().map_or(NONE_SHA256, InitAdapterSnapshot::sha256);
+        let key = RefCacheKey::from_parts(&pairs, &delim, raw_mode, tok_sha, base_sha, init_sha.into(), pad)?
+            .with_ref_mode(mode)?;
         let existed = cache_path.symlink_metadata().is_ok();
         let (ref_w, ref_l) = if existed && !rewrite_ref_logprobs {
             let loaded = load_ref_cache(cache_path, &key, device)?;

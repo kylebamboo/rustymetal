@@ -10,6 +10,7 @@ use super::{PreferenceBatch, PreferencePair, RefPolicyMode, policy_pair_nll_sums
 use crate::nn::LlamaModel;
 use crate::safetensors::{self, SafeTensors};
 use crate::{Array, Device, Dtype, Error, Result};
+use reference::rope::Scaling;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -17,8 +18,8 @@ mod key;
 
 use key::{validate_pi_ref, words_to_hex};
 pub use key::{
-    FORMAT, NONE_SHA256, PI_REF_BASE, PI_REF_INIT_ADAPTER, RefCacheKey, VERSION, delimiters_sha256,
-    init_adapter_sha256, model_and_tokenizer_sha256, pair_digest, pair_digest_words,
+    FORMAT, InitAdapterSnapshot, NONE_SHA256, PI_REF_BASE, PI_REF_INIT_ADAPTER, RefCacheKey, VERSION,
+    delimiters_sha256, init_adapter_sha256, model_and_tokenizer_sha256, pair_digest, pair_digest_words,
 };
 
 const REQUIRED_META_KEYS: [&str; 13] = [
@@ -38,6 +39,68 @@ const REQUIRED_META_KEYS: [&str; 13] = [
 ];
 
 const REQUIRED_TENSORS: [&str; 3] = ["ref_nll_w", "ref_nll_l", "pair_sha256"];
+
+/// Reject scheduled padded batches whose Dynamic NTK RoPE differs from the singleton cache pass.
+pub fn check_cached_dynamic_ntk_schedule(
+    model: &LlamaModel,
+    pairs: &[PreferencePair],
+    batch: usize,
+    accum: usize,
+    steps: usize,
+) -> Result<()> {
+    let Scaling::Dynamic { max_position_embeddings, .. } = model.config.rope_scaling else {
+        return Ok(());
+    };
+    let n = pairs.len();
+    if batch <= 1 || steps == 0 || accum == 0 || n <= 1 {
+        return Ok(());
+    }
+
+    let widths = |tokens: fn(&PreferencePair) -> &[u32]| {
+        pairs.iter().map(|p| tokens(p).len().saturating_sub(1)).collect::<Vec<_>>()
+    };
+    for (side, widths) in [
+        ("chosen", widths(|p| &p.chosen_tokens)),
+        ("rejected", widths(|p| &p.rejected_tokens)),
+    ] {
+        // A ragged window crossing the cutoff has an adjacent change involving an above-cutoff
+        // width. Count those changes with a circular prefix sum for O(1) checks per offset.
+        let mut prefix = Vec::with_capacity(n + 1);
+        let mut count = 0;
+        prefix.push(count);
+        for (&a, &b) in widths.iter().zip(widths.iter().cycle().skip(1)) {
+            count += usize::from(a != b && a.max(b) as f64 > max_position_embeddings);
+            prefix.push(count);
+        }
+
+        let window = batch.min(n);
+        let mut start = 0;
+        for micro in 0..steps.saturating_mul(accum) {
+            let end = start + window - 1;
+            let changes = if end < n {
+                prefix[end] - prefix[start]
+            } else {
+                (prefix[n] - prefix[start]) + prefix[end - n]
+            };
+            if changes != 0 {
+                let first = widths[start];
+                let (min_w, max_w) = widths.iter().cycle().skip(start).take(window)
+                    .fold((first, first), |(lo, hi), &w| (lo.min(w), hi.max(w)));
+                return Err(Error::Unsupported(format!(
+                    "--cache-ref-logprobs with Dynamic NTK: step {}, micro-batch {}, {side} widths \
+                     {min_w}..={max_w} exceed max_position_embeddings={max_position_embeddings} \
+                     in a ragged batch. Use --batch 1",
+                    micro / accum, micro % accum,
+                )));
+            }
+            start = (start + batch % n) % n;
+            if start == 0 {
+                break; // The deterministic schedule now repeats the same offsets.
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Evaluate frozen base-model reference NLL sums `(ref_nll_w, ref_nll_l)` (`F32 [N]` each) over
 /// `pairs` (`DetachedRefGuard`, `pi_ref = base`, `no_grad`, 0-ULP).

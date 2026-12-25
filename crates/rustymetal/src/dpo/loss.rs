@@ -174,12 +174,13 @@ impl Drop for AttachedRefGuard<'_> {
 }
 
 /// Evaluate and materialize the frozen policy's reference NLL sums (`F32 [B]` each).
-/// Call outside gradient tracing. Both modes score with dropout off.
+/// Call outside gradient tracing. Both modes ignore thread-local adapter overrides and score with dropout off.
 pub fn policy_pair_nll_sums(
     model: &mut LlamaModel,
     batch: &PreferenceBatch,
     mode: RefPolicyMode,
 ) -> Result<(Array, Array)> {
+    let _clear_override = crate::lora::clear_adapter_override();
     let evaluate = |model: &LlamaModel| {
         let (rw, rl) = pair_nll_sums(model, batch, None)?;
         crate::eval(&[&rw, &rl])?;

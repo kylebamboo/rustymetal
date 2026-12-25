@@ -181,8 +181,9 @@ init adapter and its saved modules. Both modes include any edits already applied
 3. **Compute and atomic write.** `compute_ref_nlls` runs `ref_pair_nll_sums` per pair (`DetachedRefGuard`,
    `no_grad`, §1). `compute_ref_nlls_with_mode` also supports `AttachedInitAdapter`. It requires
    an installed adapter and temporarily disables activation checkpointing with a guard that
-   restores the previous interval on exit. Both modes run the same NLL operations with no
-   dropout context and materialize each pair before moving to the next. A non-finite sum
+   restores the previous interval on exit. Both modes clear any thread-local adapter override
+   until the NLLs are materialized, then restore it on success or error. Both run the same NLL
+   operations with no dropout context and materialize each pair before moving to the next. A non-finite sum
    returns `Error::Format`. `save_ref_cache_atomic` validates
    both NLL arrays as finite `F32 [N]` before creating a temporary file. Non-finite input returns
    `Error::InvalidArgument` with the tensor name and index, preserving any existing cache. The write
@@ -218,13 +219,23 @@ init adapter and its saved modules. Both modes include any edits already applied
    (`accum == 1`) or `step_accum_indexed`. Cache hit / computation reports a key short id
    (`RefCacheKey::short_id`, 16 hex) and `pi_ref`.
 7. **Attached init adapter.** `--ref-from-init-adapter` requires DPO, `--init-adapter DIR`
-   and `--cache-ref-logprobs FILE`. The CLI installs the init adapter and binds the cache
-   before optimizer updates. For a fresh run with dropout and label smoothing both zero,
-   before the first optimizer update it evaluates the policy loss on the first micro-batch
-   with the corresponding cached reference rows. The loss must satisfy
+   and `--cache-ref-logprobs FILE`. Whenever both an init adapter and a cache are requested,
+   the CLI loads the adapter from a private snapshot of its config and weights and uses the
+   same snapshot's digest for the cache key. A digest mismatch during capture returns `Error::Io`.
+   Before accessing a cache for either reference mode, the CLI checks the scheduled micro-batches
+   when `--batch > 1`, steps are nonzero, and RoPE uses Dynamic NTK scaling. For each side,
+   an input width is the token count minus one. If the maximum width exceeds
+   `max_position_embeddings` and the minimum width is smaller, the padded training forward
+   can use a different RoPE table from the singleton reference forward. The CLI returns
+   `Error::Unsupported` and suggests `--batch 1`.
+
+   For a fresh run with dropout and label smoothing both zero, before the first optimizer
+   update the CLI evaluates the policy loss on the first micro-batch with the corresponding
+   cached reference rows. The loss must be finite and satisfy
    `abs(loss0 - f32::consts::LN_2) <= 5e-3`. A mismatch returns `Error::Internal` before
-   training or adapter export. The CPU parity fixture uses `< 1e-4` for the attached reference
-   and verifies the detached reference differs from `ln(2)` by `> 0.05`.
+   training or adapter export. The CPU fixture asserts `< 1e-4` for the attached reference
+   and verifies the detached reference differs from `ln(2)` by `> 0.05`. T2 CPU/GPU parity
+   for the same scoring schedule compares NLL bits (0 ULP).
 
 Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
 `crates/rustymetal/tests/cli_suite/refusals.rs`) pin a 0-ULP live → save → load round trip and GPU ↔ CPU load, 3-step
