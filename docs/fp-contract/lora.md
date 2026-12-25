@@ -50,19 +50,21 @@ on both streams by construction. These definitions pin the graph.
   any character, as in the regex) and an optional leading `^`; other regex syntax is refused.
 - **PEFT load order.** The loader parses and validates `adapter_config.json` against the model
   before opening `adapter_model.safetensors`. It checks tensor shapes, float dtypes, and required
-  A/B pairs and DoRA magnitude vectors before installation. See the
+  A/B pairs and DoRA magnitude vectors before installation. It converts to F32 and evaluates
+  LoRA A/B, DoRA magnitude vectors and `modules_to_save` masters before checking finiteness.
+  The checks cover packed experts and tensors assembled from per-expert entries. A NaN or
+  either infinity returns `Error::Format` with the tensor label and flat index, before DoRA norm
+  computation or installation. See the
   [installation and restoration contract](../FP_CONTRACT_MODULES_TO_SAVE.md#peft-files-and-fail-closed-loading).
 - **GGUF loading and scale.** `LoraAdapter::load_gguf` requires `general.type = "adapter"` and
   `adapter.type = "lora"`. Each adapted projection needs both tensors shaped `[r, in]` and
   `[out, r]` after conversion, with `r >= 1`. A rank-one A tensor read as `[in]` is reshaped
   to `[1, in]`. Missing, non-float, or ±0 `adapter.lora.alpha` gives exactly `1.0f32`. For
   other F32 or F64 values, widen F32 alpha to f64 exactly, divide by the rank in f64, and round
-  once to f32 (round to nearest, ties to even). The contract requires `Error::Format` if
-  nonzero alpha is negative or non-finite, or if the rounded scale fails the positive normal
-  f32 requirement.
-  **Known implementation deviation (`fix-lora-load-nonfinite-weights`).**
-  `crates/rustymetal/src/lora/gguf.rs:109` computes the scale without these checks and can
-  admit negative, zero, subnormal, or non-finite scales.
+  once to f32 (round to nearest, ties to even). The loader returns `Error::Format` for negative
+  or non-finite alpha, or if the rounded scale for nonzero alpha fails the positive normal
+  f32 requirement. After evaluating the converted F32 A/B tensors, it rejects NaN and either
+  infinity with `Error::Format`, identifying the tensor and flat index.
 - **Initialisation.** `B = +0` everywhere. `A = mul(sub(mul(u, 2), 1), bound)` with
   `u = random::uniform(key, [r, in])`, `key = Key::new(seed).fold_in(layer).fold_in(m)`, and m the
   module's index in (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj) = 0..6.

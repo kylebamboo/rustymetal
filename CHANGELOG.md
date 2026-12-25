@@ -89,6 +89,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Eligible Fast dense GGUF prefill uses `mm32` for F16 and BF16 output with
+  1–512 batch-inclusive coarse tiles when split-K is not selected.
+  [GGUF dispatch contract](docs/fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill)
 - `rustymetal --help`, `generate --help`, and `serve --help` group commands and flags.
   Positive `--kv-sinks` requires `--kv-window` in generate and serve, with equivalent
   validation for router JSON. [CLI reference](docs/CLI_REFERENCE.md)
@@ -235,6 +238,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Fixed
 
+- PEFT LoRA, DoRA and IA³ loading rejects non-finite weights, including saved modules.
+  Mixed-layout MoE IA³ also checks packed weights before per-expert weights replace them.
+  GGUF LoRA loading rejects non-finite weights, negative or non-finite alpha, and nonzero
+  alpha that produces a scale outside the positive normal F32 range.
+  [Adapter loading contract](docs/fp-contract/lora.md)
 - MoE SSD offload frees superseded prefill slots while preserving the replacement expert lookup. [Offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md#62-moeslotdirectory-determinism--two-phase-atomic-rollback)
 - GGUF loading reports the one-based shard number without overflow when `split.no` is `usize::MAX` and `split.count` is absent. [Split GGUF loading](docs/MAPPED_WEIGHTS.md#opening-split-gguf)
 - WSP Safetensors checkpoint export refuses sessions with host-only `PleTable` edits. Discovery preflight and runtime account for Phase 2 signed weights and the retained Pass 1 eigenvalues. [WSP contract](docs/FP_CONTRACT_WSP.md)

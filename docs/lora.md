@@ -210,6 +210,13 @@ are refused fail-closed with `Unsupported`: `"PREFIX_TUNING"`, `fan_in_fan_out`,
 `init_lora_weights`, unsupported `modules_to_save` (`embed_tokens`, tied/quantised `lm_head`,
 zero-centred norms), adapters on the embedding or `lm_head`, and bias modes other than `"none"`.
 
+Loading returns `Error::Format` for NaN or infinity in LoRA matrices, DoRA magnitudes,
+IA³ vectors or saved module weights. For MoE IA³, a complete set of per-expert vectors
+takes precedence for its projection after the loader checks any packed vector for finiteness.
+The GGUF LoRA loader also requires finite weights. Missing, non-float or zero GGUF alpha
+gives unit scale. A nonzero float alpha must be finite and positive and yield a positive
+normal F32 scale after division by rank. [LoRA loading contract](fp-contract/lora.md)
+
 Moving adapters between rustymetal and Unsloth or PEFT is covered in [unsloth.md](unsloth.md). The
 underlying PEFT and Unsloth facts, with sources, are in [LORA_INTEROP.md](LORA_INTEROP.md). On MoE
 models adapters attach to attention and packed experts (`mlp.switch_mlp.{gate,up,down}_proj`,

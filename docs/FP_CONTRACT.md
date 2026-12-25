@@ -143,8 +143,10 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   drain two `8 × 32` strips each through scratch that aliases the staging arrays.
   [GGUF `mm32` contract](fp-contract/quant.md#t1-dense-gguf-mm32-prefill)
 - **Fast dense GGUF `mm64` (`BK = 32`) and fused `mm64_act` prefill (`gguf_mm64_t1.metal`):**
-  Eligible Fast dense GGUF matmuls use `mm64` at or above `t1_gemm_mm64_min_m`
-  (32 rows by default) when split-K is not selected.
+  For eligible tiled Fast dense GGUF matmuls, split-K has first priority. From
+  `t1_gemm_mm64_min_m` rows (32 by default), the single-dispatch path uses `mm32`
+  for F16 or BF16 output with 1–512 batch-inclusive `64 × 64` tiles and `mm64`
+  for the remaining shapes.
   The kernel runs `BM=64, BN=64, BK=32, NSG=4` with 128 threads, 10,240 B of unioned SRAM, and two
   warp-local `16×32` epilogue passes. Eligible `FastGgufAct` dispatches route `M = 1..=4`
   to `qmv_act`, then to `t1_gguf_mm16_act` below `t1_gguf_act_mm64_min_rows`
@@ -351,8 +353,10 @@ Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains,
 
 ## LoRA (`rustymetal::lora`)
 
-The [LoRA contract](fp-contract/lora.md) covers PEFT config and tensor
-validation, GGUF adapter geometry and scale, and the conditions for the `B = 0` identity.
+The [LoRA contract](fp-contract/lora.md) covers PEFT config and finite tensor validation,
+GGUF adapter geometry, finite weights and scale refusals, and the conditions for the `B = 0` identity.
+The [IA³ contract](FP_CONTRACT_DORA.md#3-ia³-peft_type--ia3-and-explicit-prefix_tuning-refusal)
+covers validation when per-expert tensors replace packed weights.
 [Architecture-specific adapter behavior](fp-contract/lora.md#architecture-specific-adapter-behavior)
 covers the MiniCPM5 query gate, Nanbeige physical block reuse, and gpt-oss expert bias and Fast fusion guards.
 

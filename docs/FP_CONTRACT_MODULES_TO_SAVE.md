@@ -49,6 +49,8 @@ and an f32 master weight `master` stored in `LoraAdapter`:
   (`docs/LORA_INTEROP.md`): `base_model.model.{prefix}layers.{i}.input_layernorm.weight`,
   `...post_attention_layernorm.weight`, `...self_attn.q_norm.weight`, `...self_attn.k_norm.weight`,
   `base_model.model.{prefix}norm.weight`, and `base_model.model.lm_head.weight`.
+  The PEFT LoRA, DoRA and IA³ loaders evaluate the F32 masters and reject NaN and either
+  infinity with `Error::Format` before installation.
 - **Fail-closed installation and restoration:** `LoraAdapter::load_into(dir, &mut model)` loads the
   new adapter and prepares its installation before detaching the current adapter. A load or
   preparation error leaves the attached adapter and model weights in place. Detachment restores

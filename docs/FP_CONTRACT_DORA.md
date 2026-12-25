@@ -209,6 +209,12 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
      and initialized to `1.0_f32` when `init_ia3_weights == true` (`0.0_f32` when `false`):
      - Non-feedforward (`is_feedforward == false`): shape **`[out, 1]`** (or **`[E, out, 1]`**).
      - Feedforward (`is_feedforward == true`): shape **`[1, in]`** (or **`[E, 1, in]`**).
+   - Loading evaluates the F32 vectors and `modules_to_save` masters, then returns
+     `Error::Format` for NaN or either infinity with the tensor label and flat index.
+     When a projection supplies both packed and per-expert vectors, the loader requires
+     a complete set of experts, checks the packed vector for finiteness, then replaces it
+     with the concatenated per-expert vectors in expert index order. Those vectors are
+     checked as part of the final validation before installation.
 3. **IA³ T2 forward & dense `merge_into`:**
    - **Output-scaled (`!is_feedforward`):** `y = R_{base.dtype}(mul(f32(base), l.reshape([out])))`
      (scaling `(x @ W^T + bias) * l`, matching PEFT `ia3/layer.py`; gathered via `take_rows` on 3-D MoE).
