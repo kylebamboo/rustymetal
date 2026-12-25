@@ -42,6 +42,7 @@ pub(super) fn decode_primary(profile: ServeProfile) -> bool {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ModelKnobBounds {
     pub has_mtp: bool,
+    pub max_spec_k: usize,
     pub has_rmvf_table: bool,
     pub tq4_supported: bool,
     pub mtp_eval_wired: bool,
@@ -58,6 +59,7 @@ impl Default for ModelKnobBounds {
     fn default() -> Self {
         Self {
             has_mtp: false,
+            max_spec_k: SPEC_K_CANDIDATES[SPEC_K_CANDIDATES.len() - 1],
             has_rmvf_table: false,
             tq4_supported: false,
             mtp_eval_wired: false,
@@ -128,7 +130,7 @@ pub(super) fn candidates_for(
             moves!(
                 SPEC_K_CANDIDATES
                     .into_iter()
-                    .filter(|&v| v == 0 || serve.kv_quant != "tq4"),
+                    .filter(|&v| v <= bounds.max_spec_k && (v == 0 || serve.kv_quant != "tq4")),
                 serve,
                 spec_k
             );
@@ -198,5 +200,5 @@ fn effective_decode_m(serve: &ServeKnobs, bounds: ModelKnobBounds) -> usize {
     } else {
         1
     };
-    batch.saturating_mul(serve.spec_k.saturating_add(1))
+    batch.saturating_mul(serve.spec_k.min(bounds.max_spec_k).saturating_add(1))
 }

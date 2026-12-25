@@ -247,8 +247,14 @@ fn long_ctx_switch_and_automatic_probe_respect_context_budget() {
         parse_args(&["--ctx=512".into(), "--steps=504".into()]).unwrap_err(),
         "tune: --ctx must leave room for --steps and 8 reserved tokens"
     );
+    assert_eq!(
+        parse_args(&["--ctx=2600".into(), "--steps=32".into(), "--long-ctx".into()]).unwrap_err(),
+        "tune: --long-ctx requires more than 2560 prompt tokens after --steps and 8 reserved tokens"
+    );
+    assert!(parse_args(&["--ctx=2601".into(), "--steps=32".into(), "--long-ctx".into()]).is_ok());
     let panel = |ctx, steps, deep| build_multi_length_panel(&[3; 4], &[7], ctx, steps, 8, deep);
     assert_eq!(panel(4096, 32, false).long.len(), 2560);
+    assert_eq!(panel(3072, 32, false).long.len(), 2560);
     assert_eq!(panel(512, 32, false).long.len(), 472);
     assert_eq!(panel(16383, 32, false).deep, None);
     assert_eq!(panel(16384, 32, false).deep.map(|p| p.len()), Some(8192));

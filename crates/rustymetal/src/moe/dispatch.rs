@@ -50,6 +50,7 @@ pub(crate) fn encode_gpu(
     ins: &[Arc<Storage>],
     out: &Storage,
     bucket: MoeBucket<'_>,
+    t1: crate::T1Thresholds,
 ) -> Result<usize> {
     let dt = node.dtype();
     match prim {
@@ -132,12 +133,12 @@ pub(crate) fn encode_gpu(
             let mut p = gather_params(x, idx, e, n, k)?;
             p.w_es = gguf_expert_rows(&inputs[2])?;
             if let Some(d) = super::fast_dispatch::try_encode_act(
-                ctx, enc, fmt, is_geglu, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows,
+                ctx, enc, fmt, is_geglu, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows, t1,
             )? {
                 return Ok(d);
             }
             let fallback = if is_geglu { Prim::GatherGgufGeglu(fmt) } else { Prim::GatherGgufSwiGlu(fmt) };
-            encode_gpu((ctx, enc), fallback, node, inputs, ins, out, bucket)
+            encode_gpu((ctx, enc), fallback, node, inputs, ins, out, bucket, t1)
         }
         Prim::FastGatherGgufSwiGluOai { fmt, alpha_bits, limit_bits } => {
             let (x, idx) = (&inputs[0], &inputs[1]);
@@ -146,7 +147,7 @@ pub(crate) fn encode_gpu(
             let mut p = gather_params(x, idx, e, n, k)?;
             p.w_es = gguf_expert_rows(&inputs[2])?;
             super::fast_dispatch::encode_oai(
-                ctx, enc, fmt, alpha_bits, limit_bits, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows,
+                ctx, enc, fmt, alpha_bits, limit_bits, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows, t1,
             )
         }
         Prim::FastGatherGgufMatmulBias(fmt) => {
@@ -156,7 +157,7 @@ pub(crate) fn encode_gpu(
             let mut p = gather_params(x, idx, e, n, k)?;
             p.w_es = gguf_expert_rows(&inputs[2])?;
             super::fast_dispatch::encode_qmv_bias(
-                ctx, enc, fmt, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows,
+                ctx, enc, fmt, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows, t1,
             )
         }
         Prim::GatherGgufSwiGlu(fmt) | Prim::GatherGgufGeglu(fmt) => {
@@ -265,7 +266,7 @@ pub(crate) fn encode_gpu(
                     enc.set_buffer(j - 1, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
                 }
             };
-            let fast_bucket = super::is_fast_gather(prim) && use_fast_bucketed_moe(rows, e);
+            let fast_bucket = super::is_fast_gather(prim) && super::bucketed(rows, e, t1.t1_moe_mm_min_rows);
             let fast_dense_bucket = prim == Prim::FastGatherMatmul && ctx.caps.simdgroup_f16_f32 && fast_bucket;
             if matches!(prim, Prim::GatherMatmul | Prim::FastGatherMatmul)
                 && !fast_dense_bucket
@@ -317,7 +318,7 @@ pub(crate) fn encode_gpu(
             }
             if let Prim::FastGatherGgufMatmul(fmt) | Prim::FastGatherGgufClampedRelu2 { fmt, .. } = prim
                 && !fast_bucket
-                && super::fast_dispatch::try_encode_qmv(ctx, enc, fmt, dt, inputs, ins, out, &p, n, k, rows)?
+                && super::fast_dispatch::try_encode_qmv(ctx, enc, fmt, dt, inputs, ins, out, &p, n, k, rows, t1)?
             {
                 return Ok(1);
             }
@@ -326,7 +327,7 @@ pub(crate) fn encode_gpu(
             }
             if let Prim::GatherGgufMatmul(fmt) | Prim::FastGatherGgufMatmul(fmt) = prim
                 && !(matches!(prim, Prim::FastGatherGgufMatmul(_))
-                    && super::use_fast_gguf_bucketed(fmt, rows, e, k, ctx.caps.simdgroup_f16_f32))
+                    && super::use_fast_gguf_bucketed(fmt, rows, e, k, ctx.caps.simdgroup_f16_f32, t1))
                 && rows <= GATHER_QMV_MAX_ROWS
             {
                 let use_n8 = n > 0 && rows <= 16 && n.div_ceil(32) * rows < 160;
@@ -369,7 +370,7 @@ pub(crate) fn encode_gpu(
             }
             // bucket the rows by expert (deterministic counting sort), then one tile per
             // (expert, up to bm rows) and TILE_N columns
-            let bm = super::moe_bucket_tile_m(prim, rows, e, k, ctx.caps.simdgroup_f16_f32);
+            let bm = super::moe_bucket_tile_m(prim, rows, e, k, ctx.caps.simdgroup_f16_f32, t1);
             let small = bm != MatmulParams::TILE_M;
             let max_items = rows.div_ceil(bm) + e + 1;
             if max_items > 65535 {

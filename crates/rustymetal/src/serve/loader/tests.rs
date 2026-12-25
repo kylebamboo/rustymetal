@@ -38,7 +38,7 @@ fn looped_model_kv_budget_counts_every_loop() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn router_load_keeps_slots_kv_and_t1_from_admission_snapshot() -> Result<()> {
+fn router_load_keeps_slots_kv_t1_and_attention_from_admission_snapshot() -> Result<()> {
     use crate::gguf::{ArrayValue, Value, parse_header_from_file};
     use crate::gguf_write::{GgufWriter, TensorSpec};
     use crate::json::Json;
@@ -68,32 +68,39 @@ fn router_load_keeps_slots_kv_and_t1_from_admission_snapshot() -> Result<()> {
     let temp = crate::tmp_path::TmpPath::dir("router-tune-snapshot", "model");
     let model = temp.join("model.gguf");
     std::fs::write(&model, writer.finish()?).map_err(|e| Error::Io(e.to_string()))?;
-    let cfg = ModelEntryConfig::from_serve("snapshot", Some(model.clone()), ServeConfig {
+    let mut cfg = ModelEntryConfig::from_serve("snapshot", Some(model.clone()), ServeConfig {
         slots: 1, ctx_size: 64, prefill_chunk: 16,
         kv_config: KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() },
         ..Default::default()
     });
+    cfg.draft_path = Some(model.clone());
     let inv = ModelByteInventory::from_path(&model)?;
     let key = Json::Object(current_tune_profile_key(&inv, cfg.serve.profile).json_fields()).to_json();
     let identity = key.trim_end_matches('}');
     let profile = temp.join("tune_profile.json");
-    let write = |slots, threshold, kv| std::fs::write(&profile, format!(
-        r#"{{"schema_version":2,"entries":[{identity},"t1_thresholds":{{"t1_gemm_min_m":{threshold}}},"serve_knobs":{{"slots":{slots}{kv}}}}}]}}"#
+    let write = |slots, threshold, knobs| std::fs::write(&profile, format!(
+        r#"{{"schema_version":2,"entries":[{identity},"t1_thresholds":{{"t1_gemm_min_m":{threshold}}},"serve_knobs":{{"slots":{slots}{knobs}}}}}]}}"#
     )).map_err(|e| Error::Io(e.to_string()));
-    write(2, 12, "")?;
+    write(2, 12, r#","attn":"flash""#)?;
     let (reserved, snapshot) = estimate_model_bytes(&cfg, Some(&profile))?;
     let weights = estimate_path_weight_bytes(&model)?;
-    assert_eq!(reserved, weights + estimate_path_kv_bytes(&model, 64, 2, &cfg.serve.kv_config));
+    let estimate_pair = |slots, kv: KvCacheConfig| {
+        2 * weights + estimate_path_kv_bytes(&model, 64, slots, &kv)
+            + estimate_path_kv_bytes(&model, 64, slots, &kv.for_draft())
+    };
+    assert_eq!(reserved, estimate_pair(2, cfg.serve.kv_config));
 
     write(4, 16, r#","kv_quant":"none""#)?;
     let (new_reservation, new_snapshot) = estimate_model_bytes(&cfg, Some(&profile))?;
     let f16 = KvCacheConfig { quant: None, ..cfg.serve.kv_config };
-    assert_eq!(new_reservation, weights + estimate_path_kv_bytes(&model, 64, 4, &f16));
+    assert_eq!(new_reservation, estimate_pair(4, f16));
     assert_eq!(new_snapshot.serve_knobs.and_then(|knobs| knobs.kv_quant), Some(KvChoice::F16));
     let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}))?;
     assert_eq!(loaded.sched.slot_snapshots().len(), 2);
     assert_eq!(loaded.kv_config.quant, Some(KvQuant::Q8));
     assert_eq!(loaded.serve_config.t1_thresholds.t1_gemm_min_m, 12);
+    assert_eq!(loaded.model.attn_impl, crate::AttnImpl::Flash);
+    assert_eq!(loaded.draft.as_ref().map(|draft| draft.attn_impl), Some(crate::AttnImpl::Flash));
     Ok(())
 }
 

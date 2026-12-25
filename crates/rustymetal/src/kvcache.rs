@@ -408,7 +408,8 @@ impl KvCache {
     }
 
     /// The stores of every layer (to evaluate them, e.g. between prefill chunks).
-    pub(crate) fn arrays(&self) -> Vec<&Array> {
+    #[doc(hidden)]
+    pub fn arrays(&self) -> Vec<&Array> {
         let mut out = Vec::with_capacity(self.layers.len() * 4);
         for (k, v) in self.layers.iter().flatten() {
             k.push_arrays(&mut out);

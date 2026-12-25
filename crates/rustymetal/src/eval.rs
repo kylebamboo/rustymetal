@@ -344,6 +344,7 @@ fn run_submit(
     submit_dispatches: usize,
 ) -> Result<EvalTicket> {
     let ctx = match ctx { Some(c) => c, None => crate::context()? };
+    let t1 = active_t1_thresholds();
     // Storage for nodes computed during this eval but not yet committed to Ready.
     let mut resolved: Resolved = HashMap::default();
     let mut donated_pools: HashSet<*const Storage> = HashSet::new();
@@ -494,7 +495,7 @@ fn run_submit(
                 };
                 // Bucketed MoE gathers (`gate`, `up`, `down`, and MoE backward VJPs) over
                 // the same `idx` tensor share one deterministic `moe_bucket` dispatch + buffer.
-                let moe_bucket = match if node.size() > 0 { crate::moe::bucket_spec(prim, &node, &inputs, ctx.caps.simdgroup_f16_f32)? } else { None } {
+                let moe_bucket = match if node.size() > 0 { crate::moe::bucket_spec(prim, &node, &inputs, ctx.caps.simdgroup_f16_f32, t1)? } else { None } {
                     Some(spec) => {
                         let idx_off = inputs[1].offset();
                         let found = batch
@@ -545,8 +546,12 @@ fn run_submit(
                     let enc = open.node_encoder()?;
                     let res_refs = resident.as_ref().map(|(sc, bd)| (&**sc, &**bd));
                     let deq_ref = dequant.as_deref();
-                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, res_refs, deq_ref, mb_arg, &mut batch.keep_alive)?;
+                    #[cfg(test)]
+                    crate::moe::before_bucket_encode(mb_arg)?;
+                    let claimed = encode_gpu((ctx, &enc), prim, &node, &inputs, &ins, &out, res_refs, deq_ref, mb_arg, t1, &mut batch.keep_alive)?;
                     let k = enc.dispatch_count();
+                    #[cfg(test)]
+                    crate::moe::after_bucket_encode(mb_arg, k);
                     if k != claimed {
                         return Err(Error::Internal(format!("{prim:?}: encoded {k} dispatches but reported {claimed}")));
                     }

@@ -94,6 +94,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   | `t1_gemm_min_m` | 8 | 5–16 |
   | `t1_gemm_mm64_min_m` | 32 | 24–64 |
   | `t1_gguf_act_mm64_min_rows` | 32 | 24–64 |
+  | `t1_moe_mm_min_rows` | 32 | 4–32 |
   | `flash_decode_splitk_target_tgs` | 256 | 128–512 |
   | `slc_strip_budget_mib` | 0 | 0–0 |
 

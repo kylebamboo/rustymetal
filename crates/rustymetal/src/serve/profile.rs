@@ -212,6 +212,11 @@ pub fn apply_serve_tune_profile_with_attn(
 /// Whether the model and resolved KV configuration admit the Flash attention implementation.
 pub fn supports_flash_attention(model: &LlamaModel, kv: &KvCacheConfig) -> bool {
     model.qwen4.is_none()
+        && model.deepseek2.is_none()
+        && model.glm5.is_none()
+        && model.nemochonk.is_none()
+        && model.inkling2.is_none()
+        && model.gpt_oss.is_none()
         && !model.llama4.as_ref().is_some_and(|l4| l4.config.attn_chunk_size > 0)
         && model.config.head_dim <= crate::flash::MAX_D
         && !model.gemma4.as_ref().is_some_and(|g| {

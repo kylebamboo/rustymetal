@@ -166,6 +166,18 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     if let Some(knobs) = tune.serve_knobs.as_ref() {
         apply_generate_tuned_kv(&model, &mut parsed, knobs, &mut applied_knobs);
+        if let Some(tuned) = knobs.attn
+            && !parsed.low_mem
+            && !parsed.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN)
+            && (tuned == rustymetal::AttnImpl::Exact
+                || rustymetal::serve::profile::supports_flash_attention(
+                    &model, &rustymetal::kvcache::resolve_kv_config(&model, parsed.kv).0,
+                ))
+        {
+            parsed.attn = Some(tuned);
+            let name = if tuned == rustymetal::AttnImpl::Exact { "exact" } else { "flash" };
+            applied_knobs.push(format!("attn={name}"));
+        }
     }
     if tune.applied {
         let t1 = if tune.t1_thresholds == rustymetal::T1Thresholds::DEFAULT { "default" } else { "custom" };

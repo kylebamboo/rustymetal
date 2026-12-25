@@ -97,3 +97,95 @@ fn live_tune_verifies_inline_mtp_with_full_and_pruned_draft_heads() -> rustymeta
     }
     Ok(())
 }
+
+#[path = "../../../../../tests/serve/qwen4_mtp_fixture.rs"]
+mod qwen4_fixture;
+
+#[test]
+fn live_tune_batches_qwen4_mtp_and_rolls_back_each_slot_independently() -> rustymetal::Result<()> {
+    let path = tmp_path::TmpPath::new("rustymetal-tune-qwen4-mtp", "model.gguf");
+    qwen4_fixture::write_qwen4_mtp_gguf(&path);
+    let model = rustymetal::gguf::Gguf::open(&path, Device::Cpu)?.load_model()?;
+    assert!(model.supports_batch_decode());
+    assert!(matches!(model.mtp_head(), Some(rustymetal::mtp::MtpHeadRef::Qwen4(_))));
+    let live = evaluator(model, &path)?;
+    let model = &live.model;
+    let mut cfg = TuneConfig::default();
+    cfg.serve.spec_k = 4;
+    let mut bounds = super::super::ModelKnobBounds::default();
+    live.refine_seed(&mut cfg, &mut bounds);
+    assert_eq!(cfg.serve.spec_k, 3);
+    let candidates: Vec<_> = super::super::candidates_for("spec_k", &cfg, bounds)
+        .iter().map(|candidate| candidate.config.serve.spec_k).collect();
+    assert_eq!(candidates, [0, 1, 2]);
+
+    let kv = KvCacheConfig::default();
+    let plain = decode::Decoder::new(model, 0, None)?;
+    let anchor_prompt = &[97, 98, 99, 100];
+    let other_prompt = &[109, 110, 111, 112];
+    let mut missing_state = plain.prefill_slots(anchor_prompt, kv, 2)?;
+    let decoder = decode::Decoder::new(model, cfg.serve.spec_k, None)?;
+    assert!(matches!(
+        decoder.run(&mut missing_state, 4, |_, _| {}),
+        Err(rustymetal::Error::Internal(message)) if message == "tune: MTP slot missing matching draft state"
+    ));
+
+    // Identical prompts commit an accepted draft in both slots on the same tick.
+    // With a different sibling prompt, only slot 0 accepts on that tick.
+    for (sibling, sync_width, verify_counts) in [
+        (anchor_prompt, 2, [(0, 1, 1), (1, 1, 1)]),
+        (other_prompt, 1, [(0, 1, 1), (1, 0, 2)]),
+    ] {
+        let mut slots = [plain.prefill(anchor_prompt, kv)?, plain.prefill(sibling, kv)?];
+        let mut expected = [Vec::new(), Vec::new()];
+        plain.run(&mut slots, 12, |slot, tok| expected[slot].push(tok))?;
+
+        let decoder = decode::Decoder::new(model, cfg.serve.spec_k, None)?;
+        let mut slots = [decoder.prefill(anchor_prompt, kv)?, decoder.prefill(sibling, kv)?];
+        let mut actual = [Vec::new(), Vec::new()];
+        decoder.run(&mut slots, 12, |slot, tok| actual[slot].push(tok))?;
+        assert_eq!(actual, expected);
+        assert_eq!(decoder.widest_forward.get(), (2, 8));
+        assert_eq!(decoder.widest_mtp_batch.get(), (2, sync_width));
+        let counts = decoder.verify_counts.borrow();
+        assert_eq!(counts.get(18..20), Some(verify_counts.as_slice()), "{counts:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn flash_attention_support_excludes_deepseek2_and_admits_qwen3_gqa() -> rustymetal::Result<()> {
+    use rustymetal::nn::{Config, Weights};
+    use std::collections::HashMap;
+
+    let bytes = fixture::build_synthetic_deepseek2_mtp_gguf("deepseek2", 1, true, false, 64)?;
+    let deepseek = fixture::load("tune-flash-support", &bytes, Device::Cpu, GgufLoadOptions::default())?;
+    let kv = KvCacheConfig::default();
+    assert!(deepseek.deepseek2.is_some());
+    assert!(!supports_flash_attention(&deepseek, &kv));
+
+    let config = Config::from_json(&json::parse(r#"{
+        "model_type":"qwen3","hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,
+        "num_key_value_heads":1,"head_dim":4,"intermediate_size":16,"vocab_size":8,
+        "tie_word_embeddings":true,"rope_theta":10000.0,"rms_norm_eps":1e-6
+    }"#)?)?;
+    let mut weights = HashMap::new();
+    for (name, shape) in [
+        ("model.embed_tokens.weight", &[8, 8][..]),
+        ("model.norm.weight", &[8]),
+        ("model.layers.0.input_layernorm.weight", &[8]),
+        ("model.layers.0.post_attention_layernorm.weight", &[8]),
+        ("model.layers.0.self_attn.q_proj.weight", &[8, 8]),
+        ("model.layers.0.self_attn.k_proj.weight", &[4, 8]),
+        ("model.layers.0.self_attn.v_proj.weight", &[4, 8]),
+        ("model.layers.0.self_attn.o_proj.weight", &[8, 8]),
+        ("model.layers.0.mlp.gate_proj.weight", &[16, 8]),
+        ("model.layers.0.mlp.up_proj.weight", &[16, 8]),
+        ("model.layers.0.mlp.down_proj.weight", &[8, 16]),
+    ] {
+        weights.insert(name.into(), rustymetal::Array::from_slice(&vec![0.0; shape.iter().product()], shape, Device::Cpu)?);
+    }
+    let gqa = LlamaModel::from_weights(config, &Weights::from_arrays(weights), Device::Cpu)?;
+    assert!(supports_flash_attention(&gqa, &kv));
+    Ok(())
+}

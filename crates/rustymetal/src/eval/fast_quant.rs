@@ -653,11 +653,11 @@ mod tests {
         for p in qmv_prims {
             for cap in [false, true] {
                 let (out, ins) = mk_inputs(8, 8, 32, 64);
-                assert!(crate::moe::bucket_spec(p, &out, &ins, cap).unwrap().is_none());
+                assert!(crate::moe::bucket_spec(p, &out, &ins, cap, crate::T1Thresholds::DEFAULT).unwrap().is_none());
                 let (out_mtp, ins_mtp) = mk_inputs(32, 256, 32, 64);
-                assert!(crate::moe::bucket_spec(p, &out_mtp, &ins_mtp, cap).unwrap().is_none());
+                assert!(crate::moe::bucket_spec(p, &out_mtp, &ins_mtp, cap, crate::T1Thresholds::DEFAULT).unwrap().is_none());
                 let (out_b, ins_b) = mk_inputs(32, 8, 32, 64);
-                let spec = crate::moe::bucket_spec(p, &out_b, &ins_b, cap).unwrap().unwrap();
+                let spec = crate::moe::bucket_spec(p, &out_b, &ins_b, cap, crate::T1Thresholds::DEFAULT).unwrap().unwrap();
                 let want_bm = if matches!(p, Prim::FastGatherGgufAct { .. }) {
                     MatmulParams::T1_MOE_MM16_BM
                 } else {
@@ -675,6 +675,7 @@ mod tests {
                     &out_u,
                     &ins_u,
                     cap,
+                    crate::T1Thresholds::DEFAULT,
                 )
                 .unwrap()
                 .is_none()
@@ -686,31 +687,31 @@ mod tests {
         let gg = Prim::FastGatherGgufMatmul(GgufFormat::Q4_0);
         for cap in [false, true] {
             let (out1, ins1) = mk_inputs(8, 8, 32, 64);
-            assert!(crate::moe::bucket_spec(gg, &out1, &ins1, cap).unwrap().is_none());
+            assert!(crate::moe::bucket_spec(gg, &out1, &ins1, cap, crate::T1Thresholds::DEFAULT).unwrap().is_none());
             let (out2, ins2) = mk_inputs(40, 256, 32, 64);
-            assert!(crate::moe::bucket_spec(gg, &out2, &ins2, cap).unwrap().is_none());
+            assert!(crate::moe::bucket_spec(gg, &out2, &ins2, cap, crate::T1Thresholds::DEFAULT).unwrap().is_none());
             let (out3, ins3) = mk_inputs(32, 8, 96, 160);
-            let spec = crate::moe::bucket_spec(gg, &out3, &ins3, cap).unwrap().unwrap();
+            let spec = crate::moe::bucket_spec(gg, &out3, &ins3, cap, crate::T1Thresholds::DEFAULT).unwrap().unwrap();
             assert_eq!(spec.bm, MatmulParams::T1_MOE_MM16_BM);
             assert_eq!(spec.gx, [12, 20, 2, 3]); // mm16 (BN=64): [96/8, 160/8, ceil(96/64), ceil(160/64)]
-            assert!(crate::moe::use_fast_gguf_bucketed(GgufFormat::Q4_0, 32, 8, 160, cap));
+            assert!(crate::moe::use_fast_gguf_bucketed(GgufFormat::Q4_0, 32, 8, 160, cap, crate::T1Thresholds::DEFAULT));
             let (out5, ins5) = mk_inputs(64, 4, 96, 160);
-            assert!(crate::moe::bucket_spec(gg, &out5, &ins5, cap).unwrap().is_some());
+            assert!(crate::moe::bucket_spec(gg, &out5, &ins5, cap, crate::T1Thresholds::DEFAULT).unwrap().is_some());
             // Large bucket (`rows > e * 256` -> `mm64`, `BN = T1_MM64_BN = 64`): `gx[2..4]` holds `div_ceil(64)`.
             let (out_big, ins_big) = mk_inputs(520, 2, 96, 160);
-            let spec_big = crate::moe::bucket_spec(gg, &out_big, &ins_big, cap).unwrap().unwrap();
+            let spec_big = crate::moe::bucket_spec(gg, &out_big, &ins_big, cap, crate::T1Thresholds::DEFAULT).unwrap().unwrap();
             assert_eq!(spec_big.bm, MatmulParams::TILE_M);
             assert_eq!(spec_big.gx, [12, 20, 2, 3]); // [96/8, 160/8, ceil(96/64), ceil(160/64)]
         }
         let (out_ns32, ins_ns32) = mk_inputs(32, 4, 32, 64);
-        assert!(crate::moe::bucket_spec(gg, &out_ns32, &ins_ns32, true).unwrap().is_some());
-        assert!(crate::moe::bucket_spec(gg, &out_ns32, &ins_ns32, false).unwrap().is_none());
-        assert!(!crate::moe::use_fast_gguf_bucketed(GgufFormat::Q4_0, 32, 4, 64, false));
+        assert!(crate::moe::bucket_spec(gg, &out_ns32, &ins_ns32, true, crate::T1Thresholds::DEFAULT).unwrap().is_some());
+        assert!(crate::moe::bucket_spec(gg, &out_ns32, &ins_ns32, false, crate::T1Thresholds::DEFAULT).unwrap().is_none());
+        assert!(!crate::moe::use_fast_gguf_bucketed(GgufFormat::Q4_0, 32, 4, 64, false, crate::T1Thresholds::DEFAULT));
 
         // FastGatherMatmul (dense simdgroup_matrix, KEEP): cap-dependent at rows == 32, bucketed at rows > 32.
-        assert!(crate::moe::bucket_spec(Prim::FastGatherMatmul, &out_ns32, &ins_ns32, true).unwrap().is_some());
-        assert!(crate::moe::bucket_spec(Prim::FastGatherMatmul, &out_ns32, &ins_ns32, false).unwrap().is_none());
+        assert!(crate::moe::bucket_spec(Prim::FastGatherMatmul, &out_ns32, &ins_ns32, true, crate::T1Thresholds::DEFAULT).unwrap().is_some());
+        assert!(crate::moe::bucket_spec(Prim::FastGatherMatmul, &out_ns32, &ins_ns32, false, crate::T1Thresholds::DEFAULT).unwrap().is_none());
         let (out_d64, ins_d64) = mk_inputs(64, 4, 32, 64);
-        assert!(crate::moe::bucket_spec(Prim::FastGatherMatmul, &out_d64, &ins_d64, false).unwrap().is_some());
+        assert!(crate::moe::bucket_spec(Prim::FastGatherMatmul, &out_d64, &ins_d64, false, crate::T1Thresholds::DEFAULT).unwrap().is_some());
     }
 }

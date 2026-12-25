@@ -70,8 +70,9 @@ pub(crate) fn use_fast_gguf_bucketed(
     e: usize,
     k: usize,
     has_simdgroup_f16: bool,
+    t1: crate::T1Thresholds,
 ) -> bool {
-    use_fast_bucketed_moe(rows, e)
+    bucketed(rows, e, t1.t1_moe_mm_min_rows)
         && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
         && k > 0
         && (has_simdgroup_f16
@@ -92,12 +93,12 @@ pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 256;
 
 /// Bucket tile height `BM` (`16`, `32`, or `64`) shared by [`bucket_spec`], `dispatch`, and `fast_dispatch`.
 #[inline]
-pub(crate) fn moe_bucket_tile_m(prim: Prim, rows: usize, e: usize, k: usize, has_simdgroup_f16: bool) -> usize {
+pub(crate) fn moe_bucket_tile_m(prim: Prim, rows: usize, e: usize, k: usize, has_simdgroup_f16: bool, t1: crate::T1Thresholds) -> usize {
     match prim {
         Prim::FastGatherGgufAct { .. } => MatmulParams::T1_MOE_MM16_BM,
         Prim::FastGatherGgufSwiGluOai { .. } | Prim::FastGatherGgufMatmulBias(_) => MatmulParams::SMALL_TILE_M,
         Prim::FastGatherGgufMatmul(fmt) | Prim::FastGatherGgufClampedRelu2 { fmt, .. }
-            if use_fast_gguf_bucketed(fmt, rows, e, k, has_simdgroup_f16)
+            if use_fast_gguf_bucketed(fmt, rows, e, k, has_simdgroup_f16, t1)
                 && rows <= e.saturating_mul(GATHER_MM16_ROWS_PER_EXPERT) =>
         {
             MatmulParams::T1_MOE_MM16_BM
@@ -162,6 +163,7 @@ pub(crate) fn bucket_spec(
     node: &Array,
     inputs: &[Array],
     has_simdgroup_f16: bool,
+    t1: crate::T1Thresholds,
 ) -> Result<Option<MoeBucketSpec>> {
     if matches!(prim, Prim::FastMoePermGguf { .. }) {
         return fast_perm::bucket_spec_perm(inputs);
@@ -191,11 +193,11 @@ pub(crate) fn bucket_spec(
         Prim::GatherMatmulDw { e } => e as usize,
         _ => inputs[2].shape()[0],
     };
-    let fast_bucket = is_fast_gather(prim) && use_fast_bucketed_moe(rows, e);
+    let fast_bucket = is_fast_gather(prim) && bucketed(rows, e, t1.t1_moe_mm_min_rows);
     let is_fast_bucketed = match prim {
         Prim::FastGatherMatmul => has_simdgroup_f16 && fast_bucket,
         Prim::FastGatherGgufMatmul(fmt) => {
-            use_fast_gguf_bucketed(fmt, rows, e, k, has_simdgroup_f16)
+            use_fast_gguf_bucketed(fmt, rows, e, k, has_simdgroup_f16, t1)
         }
         Prim::FastGatherGgufAct { fmt, .. }
         | Prim::FastGatherGgufSwiGluOai { fmt, .. }
@@ -243,7 +245,7 @@ pub(crate) fn bucket_spec(
     {
         return Ok(None);
     }
-    let bm = moe_bucket_tile_m(prim, rows, e, k, has_simdgroup_f16);
+    let bm = moe_bucket_tile_m(prim, rows, e, k, has_simdgroup_f16, t1);
     let max_items = rows.div_ceil(bm) + e + 1;
     if max_items > 65535 {
         return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
@@ -429,7 +431,7 @@ impl Array {
     }
 
     /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: under the approved
-    /// `use_fast_bucketed_moe` decode carve-out (`rows < 32` or sparse MTP) uses direct
+    /// `use_fast_bucketed_moe` decode carve-out (rows below the T1 cutoff or sparse MTP) uses direct
     /// `t1_moe_gguf_qmv_act`; bucketed `rows <= E*4` (or `!simdgroup_f16_f32`) uses
     /// `t1_moe_gguf_bucket_qmv_act`; bucketed `rows > E*4 && simdgroup_f16_f32` uses
     /// `t1_moe_gguf_mm16_act` (`1x4` along `N`, sharing `bm = 16` `moe_bucket`).
@@ -740,3 +742,5 @@ pub fn sigmoid(z: &Array, dt: Dtype) -> Result<Array> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{before_bucket_encode, after_bucket_encode};

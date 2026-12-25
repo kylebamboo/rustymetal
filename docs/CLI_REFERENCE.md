@@ -717,8 +717,9 @@ profile entry. See the [measurement and output rules](SERVE_TUNING.md#generating
 |---|---|---|
 | `-m`, `--model PATH_OR_NAME` | configured `default_model` | Resolve a local model path, name, or catalog slug. A positional model argument is also accepted. |
 | `--models-dir DIR` | resolved config | Override the local models directory. |
-| `--ctx N`, `--ctx-size N` | `4096` | Context length for the panel and passkey checks. Minimum `512`. |
+| `--ctx N`, `--ctx-size N` | `4096` | Context length for the panel and passkey checks. Minimum `512`. Requires `--ctx > --steps + 8`. |
 | `--steps N` | `32` | Decode steps per slot in each timed arm. Minimum `8`. |
+| `--long-ctx` | automatic at `--ctx >= 16384` | Add a second decode probe up to 8192 tokens. An explicit request requires `--ctx - --steps - 8 > 2560` and exits with status 2 if the probe cannot fit. |
 | `--triplets N` | `6` | Number of primary A–B–A triplets to run and the number that must be valid. Minimum `6`. |
 | `--seed U64` | `0x524D5854554E4501` | Bootstrap PRNG seed. Pass an unsigned decimal integer on the command line. |
 | `--profile NAME` | `auto` | Initial serving profile. `interactive` and `desktop` use prefill tok/s as primary and decode tok/s as secondary. `auto`, `code`, `team`, and `batch` use decode tok/s as primary. Deprecated aliases `latency`, `balanced`, and `throughput` map to `interactive`, `auto`, and `batch`. |

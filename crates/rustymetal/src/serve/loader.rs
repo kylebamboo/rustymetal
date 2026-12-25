@@ -414,10 +414,17 @@ pub(crate) fn load_model_bundle(
     let draft = match cfg.draft_path.as_deref() {
         Some(dp) => {
             let (dtok, mut dm) = load_one(dp, cfg.device, cfg.f32_residual, true)?;
-            dm.attn_impl = cfg.attn_impl;
+            let draft_kv = cfg.serve.kv_config.for_draft();
+            dm.attn_impl = if model.attn_impl == crate::AttnImpl::Flash
+                && !super::profile::supports_flash_attention(&dm, &draft_kv)
+            {
+                crate::AttnImpl::Exact
+            } else {
+                model.attn_impl
+            };
             dm.matmul_impl = cfg.matmul_impl;
             dm.exec_mode = cfg.exec_mode;
-            super::spec::check_draft_model(&model, &tok, &dm, Some(&dtok), cfg.serve.kv_config.for_draft())?;
+            super::spec::check_draft_model(&model, &tok, &dm, Some(&dtok), draft_kv)?;
             Some(dm)
         }
         None => None,

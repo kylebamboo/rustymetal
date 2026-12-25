@@ -37,7 +37,7 @@ use profile_io::{
     validate_output_paths, write_tune_profile_atomic,
 };
 use runner::{
-    LiveModelEvaluator, compute_roofline_seed, probe_host_facts,
+    LiveModelEvaluator, PANEL_LONG_TOKS, compute_roofline_seed, probe_host_facts,
     serve_knobs_from_roofline,
 };
 use rustymetal::preflight::autotune::{
@@ -55,6 +55,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const USAGE: &str = "usage: tune --model <PATH|NAME> [OPTIONS]";
 pub const TUNE_EXACT_REFUSAL: &str = "tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)";
 pub const TUNE_DUP_MODEL_REFUSAL: &str = "tune: duplicate model (pass either positional <model> or a single -m/--model)";
+const LONG_CTX_REFUSAL: &str = "tune: --long-ctx requires more than 2560 prompt tokens after --steps and 8 reserved tokens";
 pub const NO_TUNE_PROFILE_NOTE: &str = "tune: ignoring existing tune_profile.json; seeding from static T1 defaults";
 
 const HELP: &str = "\
@@ -443,6 +444,9 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
     if cfg.steps.saturating_add(8) >= cfg.ctx_len {
         return Err("tune: --ctx must leave room for --steps and 8 reserved tokens".into());
     }
+    if cfg.long_ctx && cfg.ctx_len - cfg.steps - 8 <= PANEL_LONG_TOKS {
+        return Err(LONG_CTX_REFUSAL.into());
+    }
     Ok(cfg)
 }
 
@@ -495,6 +499,7 @@ pub fn run_cli(args: Vec<String>) {
     let mut initial = TuneConfig { t1: T1Thresholds::DEFAULT, serve: init_serve };
     let mut bounds = ModelKnobBounds {
         has_mtp: seed.inventory.has_mtp,
+        max_spec_k: ModelKnobBounds::default().max_spec_k,
         has_rmvf_table: seed.has_rmvf_table,
         tq4_supported: seed.inventory.arch_caps.kv_quant_cap.supports_tq4(),
         mtp_eval_wired: seed.inventory.has_mtp,

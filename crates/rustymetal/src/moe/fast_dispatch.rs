@@ -169,21 +169,18 @@ pub(crate) fn is_moe_q40_decode(x: &Array, w: &Array) -> bool {
         && (kk <= 1 || st[1] % 4 == 0)
 }
 
-/// Static eligibility predicate for the 8-lanes-per-super-block Q4_K MoE decode kernels
-/// (`t1_moe_gguf_q4k_qmv_nr{2,4}_sg2_<dt>`, `t1_moe_gguf_q4k_act_nr4_sg2_<dt>`, `msl/fast/moe_q4k_t1.metal`):
-/// `fmt == Q4K`, unbucketed (`rows < 32` and `!use_fast_bucketed_moe`), `K % 256 == 0`,
-/// non-OAI (`aux <= 1`), 16-byte-aligned contiguous activation rows (`vec<T, 4>` loads),
-/// and 16-byte-aligned `QS` byte offsets (`uint4` loads; super-block size is 144 B, `144 % 16 == 0`).
-/// Falls back deterministically to generic `t1_moe_gguf_qmv[_act]` otherwise.
+/// The 8-lane Q4_K decode kernels (`msl/fast/moe_q4k_t1.metal`) require unbucketed
+/// non-OAI rows, `K % 256 == 0`, and 16-byte alignment for activation and QS loads.
 fn use_moe_q4k_il(
     fmt: reference::gguf::GgufFormat,
     p: &GatherParams,
     k: usize,
     rows: usize,
     qs_off_bytes: usize,
+    t1: crate::T1Thresholds,
 ) -> bool {
     fmt == reference::gguf::GgufFormat::Q4K
-        && !use_fast_bucketed_moe(rows, p.e as usize)
+        && !super::bucketed(rows, p.e as usize, t1.t1_moe_mm_min_rows)
         && rows < SPECIALIZED_QMV_EXCLUSIVE_ROWS
         && k > 0
         && k.is_multiple_of(256)
@@ -270,6 +267,7 @@ pub(super) fn try_encode_qmv(
     n: usize,
     k: usize,
     rows: usize,
+    t1: crate::T1Thresholds,
 ) -> Result<bool> {
     if !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Ok(false);
@@ -277,7 +275,7 @@ pub(super) fn try_encode_qmv(
     let qs_off_bytes = inputs[2].offset() * inputs[2].dtype().size();
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
         moe_q40_qmv_schedule(n, k, dt)
-    } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes) {
+    } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes, t1) {
         moe_q4k_qmv_schedule(n, dt)
     } else {
         (format!("t1_moe_gguf_qmv_{}_{}", fmt.name(), dt.name()), 8usize, 128usize)
@@ -343,8 +341,8 @@ pub(crate) enum FastActSchedule {
 }
 
 #[inline]
-pub(crate) fn fast_act_schedule(rows: usize, e: usize, has_simdgroup_f16: bool) -> FastActSchedule {
-    if !use_fast_bucketed_moe(rows, e) {
+pub(crate) fn fast_act_schedule(rows: usize, e: usize, has_simdgroup_f16: bool, t1: crate::T1Thresholds) -> FastActSchedule {
+    if !super::bucketed(rows, e, t1.t1_moe_mm_min_rows) {
         FastActSchedule::DirectQmv
     } else if rows > e.saturating_mul(super::FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT) && has_simdgroup_f16 {
         FastActSchedule::Mm16Act
@@ -372,12 +370,13 @@ pub(super) fn try_encode_act(
     k: usize,
     e: usize,
     rows: usize,
+    t1: crate::T1Thresholds,
 ) -> Result<Option<usize>> {
     if k == 0 || !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Ok(None);
     }
     p.aux = u32::from(is_geglu);
-    match fast_act_schedule(rows, e, ctx.caps.simdgroup_f16_f32) {
+    match fast_act_schedule(rows, e, ctx.caps.simdgroup_f16_f32, t1) {
         FastActSchedule::Mm16Act => {
             let (sc, ind_off, gx, max_items, built) = resolve_bucket(
                 ctx,
@@ -453,7 +452,7 @@ pub(super) fn try_encode_act(
         enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), rows, 1), MTLSize::x(128));
         return Ok(Some(1));
     }
-    if use_moe_q4k_il(fmt, p, k, rows, g_off_bytes | u_off_bytes) {
+    if use_moe_q4k_il(fmt, p, k, rows, g_off_bytes | u_off_bytes, t1) {
         // Measured on M3 Ultra (`v050-perf-q4k-and-moe-q56k`, GLM-4.7-Flash N=1536 K=2048 topk=4):
         // `(4, 2)` (64 threads, 8 cols/TG) reuses `x[8]` across 8 gate+up rows with 0 register spills
         // (+52.4% over `(2, 4)`, 429 vs 281 GB/s med).
@@ -503,6 +502,7 @@ pub(super) fn encode_oai(
     k: usize,
     e: usize,
     rows: usize,
+    t1: crate::T1Thresholds,
 ) -> Result<usize> {
     if !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Err(Error::Unsupported("FastGatherGgufSwiGluOai requires T1 GGUF QMV support".into()));
@@ -512,7 +512,7 @@ pub(super) fn encode_oai(
     p.w_ks = i64::from(limit_bits);
     let gb_off = inputs[6].offset() * inputs[6].dtype().size();
     let ub_off = inputs[7].offset() * inputs[7].dtype().size();
-    if use_fast_bucketed_moe(rows, e) {
+    if super::bucketed(rows, e, t1.t1_moe_mm_min_rows) {
         let (sc, ind_off, gx, max_items, built) = resolve_bucket(
             ctx,
             enc,
@@ -570,13 +570,14 @@ pub(super) fn encode_qmv_bias(
     k: usize,
     e: usize,
     rows: usize,
+    t1: crate::T1Thresholds,
 ) -> Result<usize> {
     if !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Err(Error::Unsupported("FastGatherGgufMatmulBias requires T1 GGUF QMV support".into()));
     }
     p.aux = 1;
     let b_off = inputs[4].offset() * inputs[4].dtype().size();
-    if use_fast_bucketed_moe(rows, e) {
+    if super::bucketed(rows, e, t1.t1_moe_mm_min_rows) {
         let (sc, ind_off, gx, max_items, built) = resolve_bucket(
             ctx,
             enc,
@@ -604,7 +605,7 @@ pub(super) fn encode_qmv_bias(
     let qs_off_bytes = inputs[2].offset() * inputs[2].dtype().size();
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
         moe_q40_qmv_schedule(n, k, dt)
-    } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes) {
+    } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes, t1) {
         moe_q4k_qmv_schedule(n, dt)
     } else {
         (format!("t1_moe_gguf_qmv_{}_{}", fmt.name(), dt.name()), 8usize, 128usize)
@@ -673,7 +674,7 @@ mod tests {
                 x_ts: st[0] as i64, x_js: st[1] as i64, x_cs: st[2] as i64, x_off: x.offset() as i64,
                 t: t as u32, kk: kk as u32, k: k as u32, e: 8, aux, ..Default::default()
             };
-            let il = super::use_moe_q4k_il(GgufFormat::Q4K, &p, k, t * kk, qs_off_bytes);
+            let il = super::use_moe_q4k_il(GgufFormat::Q4K, &p, k, t * kk, qs_off_bytes, crate::active_t1_thresholds());
             assert_eq!(il, want);
             if qs_off_bytes == 0 && aux <= 1 {
                 assert_eq!(super::is_moe_q4k_decode(x, &w, None), want);
@@ -696,7 +697,7 @@ mod tests {
         assert!(!super::is_moe_q4k_decode(&x_ok, &w_4b, None));
         assert!(!super::is_moe_q4k_decode(&x_ok, &w, Some(&w_4b)));
         let p0 = kernels::GatherParams { x_cs: 1, t: 1, kk: 4, k: 256, e: 8, ..Default::default() };
-        assert!(!super::use_moe_q4k_il(GgufFormat::Q8_0, &p0, 256, 4, 0));
+        assert!(!super::use_moe_q4k_il(GgufFormat::Q8_0, &p0, 256, 4, 0, crate::T1Thresholds::DEFAULT));
         assert!(!super::is_moe_q4k_decode(&Array::from_slice(&[0.0f32; 256], &[1, 256], Device::Cpu).unwrap(), &w, None));
     }
 

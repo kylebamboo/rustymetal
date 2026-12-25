@@ -11,12 +11,18 @@ pub(super) struct Slot {
     mtp: Option<(MtpState, Array)>,
 }
 
+type ActiveSlot<'a> = (usize, (&'a mut Slot, &'a mut usize));
+
 pub(super) struct Decoder<'a> {
     model: &'a LlamaModel,
     mtp: Option<(MtpHeadRef<'a>, usize)>,
     pruned: Option<&'a PrunedDraftHead>,
     #[cfg(test)]
     pub(super) widest_forward: std::cell::Cell<(usize, usize)>,
+    #[cfg(test)]
+    pub(super) widest_mtp_batch: std::cell::Cell<(usize, usize)>,
+    #[cfg(test)]
+    pub(super) verify_counts: std::cell::RefCell<Vec<(usize, usize, usize)>>,
 }
 
 impl<'a> Decoder<'a> {
@@ -39,6 +45,10 @@ impl<'a> Decoder<'a> {
             pruned,
             #[cfg(test)]
             widest_forward: std::cell::Cell::new((0, 0)),
+            #[cfg(test)]
+            widest_mtp_batch: std::cell::Cell::new((0, 0)),
+            #[cfg(test)]
+            verify_counts: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -51,7 +61,7 @@ impl<'a> Decoder<'a> {
         (0..slots).map(|_| self.prefill(prompt, kv)).collect()
     }
 
-    fn prefill(&self, prompt: &[u32], kv: KvCacheConfig) -> Result<Slot> {
+    pub(super) fn prefill(&self, prompt: &[u32], kv: KvCacheConfig) -> Result<Slot> {
         if prompt.is_empty() {
             return Err(Error::InvalidArgument(
                 "tune: prefill requires a nonempty prompt".into(),
@@ -129,16 +139,53 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn tick(
-        &self,
-        slots: &mut [(usize, (&mut Slot, &mut usize))],
-        emit: &mut impl FnMut(usize, u32),
-    ) -> Result<()> {
-        let inputs: Vec<Vec<u32>> = slots
+    fn propose(&self, slots: &mut [ActiveSlot<'_>]) -> Result<Vec<Vec<u32>>> {
+        if let Some((MtpHeadRef::Qwen4(head), k)) = self.mtp {
+            let mut hidden = Vec::with_capacity(slots.len());
+            let mut anchors = Vec::with_capacity(slots.len());
+            let mut depths = Vec::with_capacity(slots.len());
+            let mut states = Vec::with_capacity(slots.len());
+            for (_, (slot, remaining)) in slots.iter_mut() {
+                let Some((MtpState::Qwen4(state), last_h)) = slot.mtp.as_mut() else {
+                    return Err(missing_mtp_state());
+                };
+                states.push(state);
+                hidden.push(&*last_h);
+                anchors.push(slot.cursor);
+                depths.push(k.min(remaining.saturating_sub(1)));
+            }
+            let b = states.len();
+            let drafts = head.propose_draft_batch_with_head(
+                self.model,
+                &hidden,
+                &anchors,
+                &mut states,
+                &[],
+                &depths,
+                (0..b).map(|_| None).collect(),
+                self.pruned,
+                &vec![true; b],
+            )?;
+            #[cfg(test)]
+            self.widest_mtp_batch.set((
+                self.widest_mtp_batch
+                    .get()
+                    .0
+                    .max(depths.iter().filter(|&&depth| depth > 0).count()),
+                self.widest_mtp_batch.get().1,
+            ));
+            return Ok(anchors
+                .into_iter()
+                .zip(drafts)
+                .map(|(anchor, draft)| std::iter::once(anchor).chain(draft).collect())
+                .collect());
+        }
+        slots
             .iter_mut()
             .map(|(_, (slot, left))| {
                 let mut input = vec![slot.cursor];
-                if let (Some((head, k)), Some((state, last_h))) = (self.mtp, slot.mtp.as_mut()) {
+                if let Some((head, k)) = self.mtp {
+                    let (state, last_h) = slot.mtp.as_mut().ok_or_else(missing_mtp_state)?;
                     let k = k.min(left.saturating_sub(1));
                     input.extend(head.propose_draft_with_sampling_and_head(
                         self.model,
@@ -155,7 +202,11 @@ impl<'a> Decoder<'a> {
                 }
                 Ok(input)
             })
-            .collect::<Result<_>>()?;
+            .collect()
+    }
+
+    fn tick(&self, slots: &mut [ActiveSlot<'_>], emit: &mut impl FnMut(usize, u32)) -> Result<()> {
+        let inputs = self.propose(slots)?;
         let spans: Vec<_> = inputs.iter().map(Vec::as_slice).collect();
         let all_rows: Vec<_> = spans.iter().map(|span| span.len() > 1).collect();
         let mut caches: Vec<_> = slots
@@ -173,6 +224,7 @@ impl<'a> Decoder<'a> {
         self.widest_forward
             .set(self.widest_forward.get().max((spans.len(), picked.len())));
         let mut row = 0;
+        let mut sync = Vec::new();
         for ((index, (slot, remaining)), input) in slots.iter_mut().zip(&inputs) {
             let next = picked.get(row..row + input.len()).ok_or_else(|| {
                 Error::Internal("tune: target decode returned too few logits rows".into())
@@ -182,12 +234,19 @@ impl<'a> Decoder<'a> {
                 .zip(next)
                 .take_while(|(draft, target)| draft == target)
                 .count();
-            if let (Some((head, _)), Some((state, last_h))) = (self.mtp, slot.mtp.as_mut()) {
+            if let Some((head, _)) = self.mtp {
+                let (state, last_h) = slot.mtp.as_mut().ok_or_else(missing_mtp_state)?;
+                #[cfg(test)]
+                self.verify_counts.borrow_mut().push((
+                    *index,
+                    accepted,
+                    input.len() - 1 - accepted,
+                ));
                 let hidden = take_hidden(&mut slot.cache)?;
                 if input.len() > 1 {
                     if accepted + 1 < input.len() {
                         let keep = slot.cache.len() - (input.len() - 1 - accepted);
-                        slot.cache.truncate_speculative(keep)?;
+                        slot.cache.truncate_speculative_no_eval(keep)?;
                     } else {
                         slot.cache.clear_speculative();
                     }
@@ -195,19 +254,14 @@ impl<'a> Decoder<'a> {
                 // Drafting already committed the cursor in MTP state. Sync accepted drafts
                 // from target hidden states and carry the last verified target row forward.
                 if accepted > 0 {
-                    head.populate_state_only(
-                        self.model,
-                        &hidden.try_slice(1, 0, accepted)?,
-                        &input[1..=accepted],
-                        state,
-                    )?;
+                    let hc = hidden.try_slice(1, 0, accepted)?;
+                    let tokens = &input[1..=accepted];
+                    match state {
+                        MtpState::Qwen4(state) => sync.push((state, hc, tokens)),
+                        _ => head.populate_state_only(self.model, &hc, tokens, state)?,
+                    }
                 }
-                *last_h = hidden
-                    .try_slice(1, accepted, accepted + 1)?
-                    .try_contiguous()?;
-                let mut roots = state.arrays();
-                roots.push(last_h);
-                rustymetal::eval(&roots)?;
+                *last_h = hidden.try_slice(1, accepted, accepted + 1)?.try_copy()?;
             }
             for &token in &input[..=accepted] {
                 emit(*index, token);
@@ -216,8 +270,45 @@ impl<'a> Decoder<'a> {
             **remaining -= accepted + 1;
             row += input.len();
         }
+        if let Some((MtpHeadRef::Qwen4(head), _)) = self.mtp
+            && !sync.is_empty()
+        {
+            let mut states = Vec::with_capacity(sync.len());
+            let mut hidden = Vec::with_capacity(sync.len());
+            let mut tokens = Vec::with_capacity(sync.len());
+            for (state, hc, accepted) in &mut sync {
+                states.push(&mut **state);
+                hidden.push(&*hc);
+                tokens.push(*accepted);
+            }
+            head.populate_state_only_batch(self.model, &hidden, &tokens, &mut states)?;
+            #[cfg(test)]
+            self.widest_mtp_batch.set((
+                self.widest_mtp_batch.get().0,
+                self.widest_mtp_batch.get().1.max(states.len()),
+            ));
+        }
+        // Match serve's lazy verification tail: the next tick consumes live slots' state.
+        if self.mtp.is_some() {
+            let mut roots = Vec::new();
+            for (_, (slot, remaining)) in slots.iter() {
+                if **remaining == 0 {
+                    roots.extend(slot.cache.arrays());
+                    let (state, last_h) = slot.mtp.as_ref().ok_or_else(missing_mtp_state)?;
+                    roots.extend(state.arrays());
+                    roots.push(last_h);
+                }
+            }
+            if !roots.is_empty() {
+                rustymetal::eval(&roots)?;
+            }
+        }
         Ok(())
     }
+}
+
+fn missing_mtp_state() -> Error {
+    Error::Internal("tune: MTP slot missing matching draft state".into())
 }
 
 fn argmax_rows(logits: &Array) -> Result<Vec<u32>> {

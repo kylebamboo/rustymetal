@@ -149,7 +149,7 @@ fn t1_moe_gguf_mm_tile_selection_matches_rows_per_expert_threshold() -> Result<(
         let Some((prim, inputs)) = y.pending() else {
             return Err(Error::Internal("pending FastGatherGgufMatmul node".into()));
         };
-        let Some(spec) = bucket_spec(prim, &y, &inputs, true)? else {
+        let Some(spec) = bucket_spec(prim, &y, &inputs, true, crate::T1Thresholds::DEFAULT)? else {
             return Err(Error::Internal("expected bucketed MoE schedule".into()));
         };
         assert_eq!(spec.bm, want_bm, "fmt={fmt:?} E={e} N={n} K={k} rows={rows}");
@@ -158,7 +158,7 @@ fn t1_moe_gguf_mm_tile_selection_matches_rows_per_expert_threshold() -> Result<(
             "must select mm16/mm32/mm64, not bucket_qmv"
         );
         // Without simdgroup_f16_f32 and rows > E*4, FastGatherGgufMatmul falls back to T2 (bm=32|64, never 16).
-        let Some(no_sg) = bucket_spec(prim, &y, &inputs, false)? else {
+        let Some(no_sg) = bucket_spec(prim, &y, &inputs, false, crate::T1Thresholds::DEFAULT)? else {
             return Err(Error::Internal("expected T2 fallback bucket spec".into()));
         };
         let want_t2 = if rows <= e * GATHER_SMALL_ROWS_PER_EXPERT {
@@ -183,7 +183,7 @@ fn t1_moe_gguf_mm_tile_selection_matches_rows_per_expert_threshold() -> Result<(
             return Err(Error::Internal("expected pending FastGatherGgufAct".into()));
         };
         assert_eq!(prim, Prim::FastGatherGgufAct { fmt: GgufFormat::Q4_0, is_geglu });
-        let Some(spec) = bucket_spec(prim, &act, &inputs, true)? else {
+        let Some(spec) = bucket_spec(prim, &act, &inputs, true, crate::T1Thresholds::DEFAULT)? else {
             return Err(Error::Internal("expected bucketed FastGatherGgufAct".into()));
         };
         assert_eq!(spec.bm, MatmulParams::T1_MOE_MM16_BM);
@@ -236,7 +236,7 @@ fn fast_gather_gguf_act_decode_carveout_and_cap_boundaries() -> Result<()> {
 
     for &(e, rows, cap, want_sched, want_bucket) in cases {
         assert_eq!(
-            fast_act_schedule(rows, e, cap),
+            fast_act_schedule(rows, e, cap, crate::T1Thresholds::DEFAULT),
             want_sched,
             "E={e} rows={rows} cap={cap}"
         );
@@ -252,7 +252,7 @@ fn fast_gather_gguf_act_decode_carveout_and_cap_boundaries() -> Result<()> {
                 return Err(Error::Internal("expected pending FastGatherGgufAct".into()));
             };
             assert_eq!(prim, Prim::FastGatherGgufAct { fmt: GgufFormat::Q4_0, is_geglu });
-            let spec = bucket_spec(prim, &act, &inputs, cap)?;
+            let spec = bucket_spec(prim, &act, &inputs, cap, crate::T1Thresholds::DEFAULT)?;
             assert_eq!(
                 spec.is_some(),
                 want_bucket,
@@ -294,12 +294,12 @@ fn gpt_oss_mxfp4_tile_selection_locks_mm16_at_32_and_mm32_at_64_rows_per_expert(
         let idx = Array::from_indices(&[0u32], &[1, 1], Device::Cpu)?.try_broadcast_to(&[t, slots])?;
         let inputs = vec![x, idx, qs.clone(), mt.clone()];
         let node = Array::op(prim, Dtype::F16, vec![t, slots, n], Device::Cpu, inputs.clone())?;
-        let Some(spec) = bucket_spec(prim, &node, &inputs, true)? else {
+        let Some(spec) = bucket_spec(prim, &node, &inputs, true, crate::T1Thresholds::DEFAULT)? else {
             return Err(Error::Internal("expected bucketed MXFP4 spec".into()));
         };
         assert_eq!(spec.bm, want_bm, "E={e} rows={}", t * slots);
         assert_eq!(spec.gx, [360, 360, 45, 45], "gpt-oss N=2880 K=2880 gx");
-        let Some(no_sg) = bucket_spec(prim, &node, &inputs, false)? else {
+        let Some(no_sg) = bucket_spec(prim, &node, &inputs, false, crate::T1Thresholds::DEFAULT)? else {
             return Err(Error::Internal("expected T2 fallback spec".into()));
         };
         assert_eq!(no_sg.bm, MatmulParams::SMALL_TILE_M, "no-simdgroup fallback must not emit bm=16");
@@ -321,7 +321,7 @@ fn gpt_oss_mxfp4_tile_selection_locks_mm16_at_32_and_mm32_at_64_rows_per_expert(
         let Some((p, ins)) = y.pending() else {
             return Err(Error::Internal("pending FastGatherGgufMatmul".into()));
         };
-        let Some(spec) = bucket_spec(p, &y, &ins, true)? else {
+        let Some(spec) = bucket_spec(p, &y, &ins, true, crate::T1Thresholds::DEFAULT)? else {
             return Err(Error::Internal("expected bucketed spec".into()));
         };
         assert_eq!(spec.bm, want_bm, "MXFP4 E=2 rows={rows}");
@@ -393,7 +393,7 @@ fn t1_mxfp4_moe_mm32_parity_at_gpt_oss_ratio_and_e2_rows160() -> Result<()> {
             let x = x_f32.try_astype(dt)?;
             let fast = x.try_fast_gather_gguf_matmul(&idx_gpu, &w_gpu)?;
             if let Some((prim, ins)) = fast.pending() {
-                let Some(spec) = bucket_spec(prim, &fast, &ins, true)? else {
+                let Some(spec) = bucket_spec(prim, &fast, &ins, true, crate::T1Thresholds::DEFAULT)? else {
                     return Err(Error::Internal("expected bucketed MXFP4 moe_mm32".into()));
                 };
                 assert_eq!(spec.bm, MatmulParams::SMALL_TILE_M, "E={e} rows={rows} K={k} must select mm32");
@@ -610,12 +610,73 @@ fn tuned_moe_cutover_matches_bucket_scratch_and_preserves_exact_bits() -> Result
         let act = x.try_fast_gather_gguf_swiglu(&idx, &w, &w)?;
         let (p, inputs) = act.pending().ok_or_else(|| Error::Internal("expected pending FastGatherGgufAct".into()))?;
         let want_bucket = rows >= min_rows;
-        assert_eq!(bucket_spec(p, &act, &inputs, true)?.is_some(), want_bucket);
-        assert_eq!(fast_act_schedule(rows, e, true), if want_bucket { FastActSchedule::BucketQmv } else { FastActSchedule::DirectQmv });
-        assert_eq!(fast_act_schedule(rows, 256, true), FastActSchedule::DirectQmv);
+        assert_eq!(bucket_spec(p, &act, &inputs, true, crate::active_t1_thresholds())?.is_some(), want_bucket);
+        assert_eq!(fast_act_schedule(rows, e, true, crate::active_t1_thresholds()), if want_bucket { FastActSchedule::BucketQmv } else { FastActSchedule::DirectQmv });
+        assert_eq!(fast_act_schedule(rows, 256, true, crate::T1Thresholds::DEFAULT), FastActSchedule::DirectQmv);
         assert_eq!(x.try_gather_gguf_matmul(&idx, &w)?.to_bits()?, want, "Exact, 0-ULP");
         assert_eq!(x.try_fast_gather_gguf_matmul(&idx, &w)?.to_bits()?, want, "exactly representable T1 fixture");
         assert!(act.to_vec()?.iter().all(|v| v.is_finite()));
     }
+    Ok(())
+}
+
+thread_local! {
+    // Only the regression test's eval observes and intervenes in bucket dispatch.
+    static BUCKET_DISPATCHES: std::cell::RefCell<Option<Vec<(bool, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn before_bucket_encode(bucket: MoeBucket<'_>) -> Result<()> {
+    if matches!(bucket, MoeBucket::Build { .. }) && BUCKET_DISPATCHES.with(|trace| trace.borrow().is_some()) {
+        crate::set_active_t1_thresholds(crate::T1Thresholds { t1_moe_mm_min_rows: 32, ..crate::T1Thresholds::DEFAULT })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn after_bucket_encode(bucket: MoeBucket<'_>, dispatches: usize) {
+    if !matches!(bucket, MoeBucket::None) {
+        BUCKET_DISPATCHES.with(|trace| {
+            if let Some(trace) = trace.borrow_mut().as_mut() {
+                trace.push((matches!(bucket, MoeBucket::Build { .. }), dispatches));
+            }
+        });
+    }
+}
+
+#[test]
+fn gpu_eval_builds_bucket_before_reuse_after_global_cutoff_update() -> Result<()> {
+    let _lock = crate::eval::t1_thresholds::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct RestoreThresholds(crate::T1Thresholds);
+    impl Drop for RestoreThresholds {
+        fn drop(&mut self) {
+            let _ = crate::set_active_t1_thresholds(self.0);
+        }
+    }
+    let _restore = RestoreThresholds(crate::active_t1_thresholds());
+    // Use adjacent cutoffs so unrelated decode shapes keep their default schedule.
+    let (rows, e, n, k) = (31, 8, 32, 32);
+    let x = Array::from_slice(&vec![0.25; rows * k], &[rows, 1, k], Device::Gpu)?;
+    let indices: Vec<u32> = (0..rows as u32).map(|row| row % 2).collect();
+    let idx = Array::from_indices(&indices, &[rows, 1], Device::Gpu)?;
+    let mut raw = Vec::new();
+    for expert in 0..e {
+        let nibble = if expert % 2 == 0 { 0x99 } else { 0xaa };
+        for _ in 0..n {
+            raw.extend_from_slice(&0x3800u16.to_le_bytes());
+            raw.extend_from_slice(&[nibble; 16]);
+        }
+    }
+    let weight = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Gpu)?;
+    let want = x.try_gather_gguf_matmul(&idx, &weight)?.to_bits()?;
+    let a = x.try_fast_gather_gguf_matmul(&idx, &weight)?;
+    let b = x.try_fast_gather_gguf_matmul(&idx, &weight)?;
+    crate::set_active_t1_thresholds(crate::T1Thresholds { t1_moe_mm_min_rows: 31, ..crate::T1Thresholds::DEFAULT })?;
+    BUCKET_DISPATCHES.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+    let result = crate::eval(&[&a, &b]);
+    let trace = BUCKET_DISPATCHES.with(|trace| trace.borrow_mut().take());
+    result?;
+    assert_eq!(crate::active_t1_thresholds().t1_moe_mm_min_rows, 32);
+    assert_eq!(trace.as_deref(), Some(&[(true, 2), (false, 1)][..]), "Build and matmul must precede Reuse");
+    assert_eq!(a.to_bits()?, want, "bucket producer output, 0 ULP");
+    assert_eq!(b.to_bits()?, want, "bucket consumer output, 0 ULP");
     Ok(())
 }

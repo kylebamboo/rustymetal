@@ -571,3 +571,33 @@ fn explicit_serve_knobs_override_tune_cache_in_each_config_mode() {
         assert!(stderr.lines().any(|line| line == want), "{mode}: {stderr}");
     }
 }
+
+#[test]
+fn generate_applies_cached_flash_unless_attention_is_pinned_or_low_mem() {
+    use rustymetal::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
+
+    let root = TmpPath::dir("rmx_cli_boundaries", "generate-attn");
+    let model_path = root.join("model");
+    write_tiny_model(&model_path);
+    let inventory = ModelByteInventory::from_path(&model_path).unwrap();
+    write_tune_profile_atomic(&root.join("cache/rustymetal/tune_profile.json"), &TuneProfileEntry {
+        key: current_tune_profile_key(&inventory, ServeProfile::Auto),
+        t1_thresholds: T1Thresholds::DEFAULT,
+        serve_knobs: ServeKnobs { attn: "flash".into(), ..Default::default() },
+        updated_unix_secs: 1,
+    }).unwrap();
+
+    for (flags, knobs) in [
+        (&[][..], "attn=flash"),
+        (&["--attn", "exact"][..], "none"),
+        (&["--low-mem"][..], "none"),
+    ] {
+        let result = run_with_deadline(isolated_cli(&root)
+            .args(["generate", "--raw", "--no-mtp", "--prefill-chunk=128", "--kv-quant=none"])
+            .args(flags).arg(&model_path).args(["hi", "1"]));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{flags:?}: {stderr}");
+        let want = format!("generate: applied tune_profile.json (t1=default; serve_knobs: {knobs})");
+        assert!(stderr.lines().any(|line| line == want), "{flags:?}: {stderr}");
+    }
+}

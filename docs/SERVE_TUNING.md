@@ -57,6 +57,7 @@ invalidates the matching entry, including its T1 thresholds.
 | `kv_quant` | `none`, `tq4` | Explicit `--kv-quant`, `--kv-dtype`, or `--low-mem` take precedence. TQ4 also requires a compatible cache and is skipped with MLA (DeepSeek2 / GLM-5), context shift, a KV window, active MTP, or an external draft. |
 | `slots` | `1..=4` | Explicit `--slots` (including `auto`) and `--low-mem` take precedence. Gemma 4 with PLE or KV sharing accepts a cached value of `1` only. |
 | `prefill_chunk` | `64`, `128`, `256`, `512`, `1024`, `2048` | Explicit `--prefill-chunk` and `--low-mem` take precedence. |
+| `attn` | `exact`, `flash` | Explicit `--attn` and `--low-mem` take precedence. Flash requires model and resolved KV support. Router draft models inherit the target attention implementation where supported. |
 | `profile` | `auto`, `interactive`, `code`, `desktop`, `team`, `batch` | Explicit `--profile` takes precedence. Cached entries also accept the legacy tune aliases described below. |
 | `pruned_draft_head` | `off`, `256`, `512`, `auto` | Explicit `--pruned-draft-head` takes precedence. Cached values require auto-MTP capability and are skipped with an external draft or TQ4-family KV. Enabled modes also require an RMVF table and MTP depth other than explicit or cached zero. |
 
@@ -77,8 +78,10 @@ memory and passes that same result into the load. Explicit settings from
 own thresholds during setup and coordinator work. See [router admission](SERVE_ROUTER.md).
 
 Fast `generate` uses the matched thresholds and can apply cached
-`prefill_chunk`, `kv_quant`, and positive `spec_k`. Explicit chunk, KV, and
-MTP settings take precedence. `--low-mem` skips cached chunk and KV settings.
+`prefill_chunk`, `kv_quant`, `attn`, and positive `spec_k`. Explicit chunk, KV,
+attention, and MTP settings take precedence. `--low-mem` skips cached chunk, KV,
+and attention settings. Cached Flash requires a supported model and the resolved
+KV configuration after applying tuned KV settings.
 Tuned MTP requires a loaded inline head and is skipped with an adapter, fused
 adapter, external draft, or selected TQ4-family KV. Tuned TQ4 requires a valid
 model cache and is skipped with positive MTP, an external draft, or latent KV bypass.
@@ -102,22 +105,31 @@ decode throughput is secondary. For `auto`, `code`, `team`, and `batch`, decode 
 primary and prefill is secondary. The legacy tune names `latency`, `balanced`, and
 `throughput` map to `interactive`, `auto`, and `batch` respectively and print a
 deprecation note.
-The timed panel uses matched prefixes of 6, 12, and 40 tokens and a long prefix of up to
-1,280 tokens. The long length is capped at `ctx_len - (decode_steps + 8)` with saturating
-arithmetic and a 40-token floor. The six-token prompt targets the eligible GGUF QMV/GEMM
-boundary, so the GGUF search uses `t1_gemm_min_m` candidates `5` and `8`. The
-non-GGUF candidates are `5`, `8`, `12`, and `16`. The GEMM mm64 threshold uses `24`, `32`, `48`, and `64`. For GGUF the
-fused activation mm64 threshold uses the same candidates. The flash decode split-K target uses `128`, `256`,
-and `512`. The SLC strip budget stays at zero.
+The timed panel uses matched prefixes of 6, 12, and 40 tokens and a long prefix
+of up to 2560 tokens. An additional decode probe of up to 8192 tokens runs with
+`--long-ctx` or at `--ctx >= 16384` when it can exceed the long prefix. Probes
+are capped at `ctx_len - decode_steps - 8`. An explicit `--long-ctx` requires
+room for more than 2560 prompt tokens after that reservation.
+The six-token prompt targets the eligible GGUF QMV/GEMM boundary. GGUF candidates
+for `t1_gemm_min_m` are `5` and `8`. The non-GGUF candidates are `5`, `8`, `12`,
+and `16`. The GEMM mm64 threshold uses `24`, `32`, `48`, and `64`. For GGUF
+the fused activation mm64 threshold uses the same candidates. The MoE bucket
+crossover `t1_moe_mm_min_rows` uses `4`, `8`, `16`, and `32` for eligible MoE
+shapes. The flash decode split-K target uses `128`, `256`, and `512`. The SLC
+strip budget stays at zero.
 
 The harness tries eligible KV choices `none` and `tq4`, slots `1`, `2`, and `4`
-within the slot cap, and prefill chunks `64`, `128`, `256`, `512`, `1024`, and `2048`.
-It preallocates a KV cache per active slot, prefills the long prompt in each slot, and
-steps the slots in sequence. Gemma 4 with PLE or KV sharing is pinned to one slot.
-TQ4 candidates require an admitting header KV capability and are excluded when
-the checkpoint has inline MTP or the current depth is positive. The CLI excludes
-`spec_k` and `pruned_draft_head` from the live search because the evaluator has
-no speculative arms. The output entry records the final `t1_thresholds` and `serve_knobs` for startup.
+within the slot cap, and prefill chunks `64`, `128`, `256`, `512`, `1024`, and
+`2048`. It prefills each slot's own KV cache and uses native batched decode where
+available, with per-slot decode on other paths. Gemma 4 with PLE or KV sharing uses
+one slot. The Flash attention candidate requires a compatible architecture and KV
+configuration. TQ4 requires an admitting KV capability and zero active speculative
+depth.
+Eligible inline MTP arms propose drafts, verify them against the target, and track
+each slot's accepted prefix and rollback. Qwen 4 batches both draft proposal and
+accepted-state sync as in serve. Available draft depths respect the loaded head's
+maximum. The pruned-head lever requires a matching RMVF sidecar and positive MTP
+depth. The output entry records the final `t1_thresholds` and `serve_knobs` for startup.
 
 Each candidate must pass the following checks before promotion.
 

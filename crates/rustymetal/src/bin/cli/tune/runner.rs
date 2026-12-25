@@ -96,7 +96,7 @@ pub fn build_multi_length_panel(
         out
     };
     let max_long = ctx_len.saturating_sub(decode_steps.saturating_add(8));
-    let long_target = if ctx_len >= 4096 { PANEL_LONG_TOKS } else { 1280 }.min(max_long);
+    let long_target = PANEL_LONG_TOKS.min(max_long);
     let deep_target = PANEL_DEEP_TOKS.min(max_long);
     MultiLengthPanel {
         micro: make_len(PANEL_MICRO_TOKS.min(max_long)),
@@ -244,7 +244,10 @@ impl LiveModelEvaluator {
             || self.model.inkling2.is_some()
             || self.model.llama4.is_some()
             || self.model.gpt_oss.is_some());
-        bounds.has_mtp = self.model.mtp_head().is_some();
+        let head = self.model.mtp_head();
+        bounds.has_mtp = head.is_some();
+        bounds.max_spec_k = head.map_or(0, rustymetal::mtp::MtpHeadRef::max_k);
+        initial.serve.spec_k = initial.serve.spec_k.min(bounds.max_spec_k);
         let kv = kv_config_for(&self.model, initial);
         bounds.mtp_eval_wired = bounds.has_mtp
             && caps.spec.supports_spec_verify

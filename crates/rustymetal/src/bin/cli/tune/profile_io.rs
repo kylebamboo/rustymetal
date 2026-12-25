@@ -1,7 +1,7 @@
 //! Atomic `tune_profile.json` writer (`schema_version: 2`) and `ledger.jsonl` audit logger.
 //!
 //! `tune_profile.json` matches [`rustymetal::preflight::autotune::resolve_tune_profile`] verbatim:
-//! - Root `{ "schema_version": 1, "entries": [ ... ] }`
+//! - Root `{ "schema_version": 2, "entries": [ ... ] }`
 //! - Strictly keyed by the V2 host, binary, topology, draft and serving profile
 //! - Written atomically via `O_CREAT | O_EXCL` sibling temp file + `sync_all` + `rename`
 //! - Refuses symlinks and enforces `0o700` dir / `0o600` file permissions and the `4 MiB` cap.

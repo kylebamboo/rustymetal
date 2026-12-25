@@ -153,9 +153,10 @@ path.
 (`BM = 16, BK = 32, NSG = 4`, `1 × 4` along `N`, `6,528 B` unioned static threadgroup memory =
 4 TGs/CU); `ExecMode::Exact` (`T2`) schedules and `0-ULP` semantics remain unchanged.
 
-- **Approved decode carve-out & schedule selection:** `use_fast_bucketed_moe(rows, E)`
-  (`rows >= 32 && (rows > 48 || rows * 4 >= E)`) intentionally keeps small decode and sparse MTP
-  batches (`rows < 32`, including `E * 4 < rows < 32` such as `E = 2, rows = 16`, and sparse
+- **Approved decode carve-out & schedule selection:** the Fast predicate is
+  `rows >= t1_moe_mm_min_rows && (rows > 48 || rows * 4 >= E)`. The default cutoff of 32
+  keeps small decode and sparse MTP batches (`rows < 32`, including `E * 4 < rows < 32` such
+  as `E = 2, rows = 16`, and sparse
   `rows <= 48 && rows * 4 < E`) on direct unbucketed QMV (`t1_moe_gguf_{q40,q4k,qmv}[_act]`) with
   `bucket_spec == None`, avoiding bucket-sort and indirect-dispatch overhead. Under
   `use_fast_bucketed_moe` (with `k > 0` and a T1-supported GGUF format):
@@ -169,6 +170,9 @@ path.
     `rows > E * 256`. Without `simdgroup_f16_f32`, the bucketed Fast path requires both
     `rows <= E * 4` and `k % 32 == 0`. Other bucketed gathers fall back to T2
     (`bm = 32` or `64`).
+- GPU eval captures one T1 threshold tuple before dispatch planning. Scratch allocation,
+  the bucket producer, and all consumers use its MoE cutoff and tile selection throughout
+  the eval, including across command-buffer flushes.
 - **Rounding & activation boundary:**
   - `t1_moe_gguf_mm16` (`BN = 64`): short buckets `len < 4` take the zero-barrier K-streaming
     register-dot fast path (`f32` activation × `f32` dequantised weight across 16-element segments,
