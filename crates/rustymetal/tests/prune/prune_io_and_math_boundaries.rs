@@ -336,6 +336,78 @@ fn reap_collect_rejects_late_bad_routes_without_committing_prefix() {
 }
 
 #[test]
+fn reap_collect_refuses_counter_overflow_without_mutating_block() {
+    assert_reap_overflow_leaves_block_unchanged(
+        [2, u64::MAX],
+        9,
+        10,
+        "reap-collect: fire counter overflow at block 3 (expert 1)",
+    );
+}
+
+#[test]
+fn reap_collect_refuses_token_passes_overflow_without_mutating_block() {
+    assert_reap_overflow_leaves_block_unchanged(
+        [2, 7],
+        u64::MAX - 1,
+        10,
+        "reap-collect: token_passes overflow at block 3",
+    );
+}
+
+#[test]
+fn reap_collect_refuses_global_token_offset_overflow_without_mutating_block() {
+    assert_reap_overflow_leaves_block_unchanged(
+        [2, 7],
+        9,
+        u64::MAX,
+        "reap-collect: global_token_offset overflow at block 3",
+    );
+}
+
+fn assert_reap_overflow_leaves_block_unchanged(
+    fire: [u64; 2],
+    token_passes: u64,
+    global_token_offset: u64,
+    message: &str,
+) {
+    let wsum = [-0.0_f64, 6.0];
+    let mut block = ReapBlock {
+        token_passes,
+        fire: fire.to_vec(),
+        wsum: wsum.to_vec(),
+    };
+    let err = accumulate_reap_step_t0(
+        &mut block,
+        3,
+        global_token_offset,
+        2,
+        1,
+        1,
+        2,
+        &[0, 1],
+        &[1.0, 1.0],
+        &[2.0, 3.0],
+        None,
+        ReapNormMode::None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument(msg) if msg == message),
+        "{err}"
+    );
+    assert_eq!(block.token_passes, token_passes);
+    assert_eq!(block.fire, fire);
+    assert!(
+        block
+            .wsum
+            .iter()
+            .map(|value| value.to_bits())
+            .eq(wsum.map(f64::to_bits))
+    );
+}
+
+#[test]
 fn width_ridge_rejects_invalid_ratios_and_saliency_inputs() {
     for ratio in [
         0.0,

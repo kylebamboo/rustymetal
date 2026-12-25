@@ -137,10 +137,15 @@ pub struct VerifyReport {
 
 /// Detect whether `tokens` contains any `ngram`-gram repeated `>= min_repeats` times consecutively.
 pub fn has_repetition_loop(tokens: &[u32], ngram: usize, min_repeats: usize) -> bool {
-    if ngram == 0 || min_repeats <= 1 || tokens.len() < ngram * min_repeats {
+    if ngram == 0 || min_repeats <= 1 {
         return false;
     }
-    let span = ngram * min_repeats;
+    let Some(span) = ngram.checked_mul(min_repeats) else {
+        return false;
+    };
+    if tokens.len() < span {
+        return false;
+    }
     for start in 0..=tokens.len() - span {
         let pat = &tokens[start..start + ngram];
         if (1..min_repeats).all(|r| &tokens[start + r * ngram..start + (r + 1) * ngram] == pat) {
