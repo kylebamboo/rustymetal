@@ -108,11 +108,13 @@ or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation a
 `-mm` / `--mmproj PATH` is repeatable. Each file is classified (`mmproj::classify_and_validate`). Supported vision projectors are `qwen3vl_merger` (Qwen4 / `qwen4exp`, compatible standard causal stacks, and compatible BERT-family encoder embeddings), `gemma4v` (Gemma 4), `muse-glimmer-1.5` (Muse Glimmer 1.5), and `pixtral` (Mistral Small 4 / `mistral4`). The only supported audio projector type is `qwen2.5o`. Any other projector type, or a projection width that is not the model `hidden_size`, is refused at startup. On compatible hosts, startup attaches the configured vision and audio towers. The audio tower feeds the [multimodal embeddings endpoint](#multimodal-embeddings). `--allow-mmproj-mismatch` overrides only a non-structural task / name-tag mismatch; a structural mismatch stays an error. `--image-min-tokens N` / `--image-max-tokens N` override the per-image token budget (defaults as the reference: Qwen 8..2116 merged tokens, Gemma 4 70..280; hard cap `MAX_MEDIA_TOKENS = 8192`, `"--image-max-tokens ({max}) exceeds hard cap (8192)"`). In the multi-model router the projectors are per model: `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`, or JSON `"mmproj"` as a string or an array of strings, plus `"allow_mmproj_mismatch"`, `"image_min_tokens"` / `"image_max_tokens"` ([SERVE_ROUTER.md](SERVE_ROUTER.md)); the global `--mmproj`, `--image-min-tokens` and `--image-max-tokens` flags are refused there. `"mmproj"` is refused under `defaults`. Each routed model has its own media store, projector and image limits; a model without a vision projector still answers image parts with the 400 below. The router estimates idle memory using the projector file bytes plus 256 MiB per modality. At runtime the towers share one 256 MiB projector-output LRU per model.
 
 - **OpenAI** `/v1/chat/completions`: content parts `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`
-  (also bare base64 and `"input_image"`). Remote `http(s)://` and `file://` URLs are refused (the server never
-  fetches; the reference downloads public URLs). A message with images is flattened as the reference does: text
-  parts joined by `\n` except next to an image.
+  (also bare base64 and `"input_image"`). The server trims surrounding whitespace and rejects remote
+  `http(s)://` and `file://` URLs. A `data:` URI needs a comma separator and a header that starts with
+  `image/` and ends with `base64`. The payload must decode to at least one byte. For template rendering,
+  adjacent text parts are joined by `\n` and images become placeholders with no added newline next to them.
 - **Anthropic** `/v1/messages` (and `count_tokens`): `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}`
-  blocks, also inside `tool_result` content. **Ollama** `/api/chat`: `"images": [base64, ...]` on a message,
+  blocks, also inside `tool_result` content. The template input keeps the `tool_result` block and replaces
+  its embedded images with text placeholders. **Ollama** `/api/chat`: `"images": [base64, ...]` on a message,
   `/api/generate`: top-level `"images"` (not with `"raw": true`); the images go before the text.
   **Responses** `/v1/responses`: `input_image` parts. The same image gives the same media ids on every API, so
   its KV is reused across them.
@@ -121,8 +123,11 @@ or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation a
   TGA / PSD / HDR / PIC / PNM refused by name.
 - Limits: the store remembers the handle of at most 4096 distinct image contents (about 100 bytes each; the
   oldest are forgotten first, never one with a held projector entry; a request that already prepared an image keeps its handle): an image seen again after being
-  forgotten gets new media ids, so only its KV prefix reuse is lost. At most 16 images per request; their token counts (from the file headers) must fit the context
-  size before anything is decoded.
+  forgotten gets new media ids, so only its KV prefix reuse is lost. A chat request can carry up to 16
+  images. Their combined token count, planned from the image headers, must fit the context size before
+  pixel decoding starts. When the rendered prompt expands those placeholders into media tokens, the
+  placeholder count must match the image count. Each reusable prefix boundary grows by the extra tokens
+  from images whose placeholders occur strictly before it.
 - Without `--mmproj`, an image part gets HTTP 400 "image input is not supported - hint: if this is unexpected, you
   may need to provide the mmproj" (the reference's text).
 - The image is encoded on the model thread when the request is admitted; each image becomes `nx * ny` media token
@@ -140,6 +145,28 @@ or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation a
 Exposes **OpenAI** `POST /v1/chat/completions`, `POST /v1/completions` (`/completion`), `POST /v1/embeddings` (causal `pooling_type` / `pooling`: `"last"` (also `"eos"`) or `"mean"`; omitted uses the server default from `--pooling` / GGUF `pooling_type`, not a hardcoded last token; over-long input is HTTP 400 `context_length_exceeded`; Matryoshka `dimensions`, `float`|`base64`; [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md)), `POST /v1/rerank` (`Qwen3-Reranker` `yes`/`no` log-softmax with shared-prefix KV reuse), `GET /v1/models`; **Anthropic** `POST /v1/messages` (JSON + SSE + `thinking` + `tool_use`/`tool_result`) & `POST /v1/messages/count_tokens`; **Ollama** `GET /api/version` (a fixed Ollama-compatible `version` plus `rustymetal_version`, the crate version), `GET /api/tags`, `GET /api/ps`, `POST /api/chat` & `POST /api/generate` (NDJSON default streaming + `stream: false` + `"format"`), `POST /api/embed` & `POST /api/embeddings`; and `GET /health`, `GET /props`, `GET /slots`. Also `POST /v1/responses` (+ `/v1/responses/input_tokens`), `POST /tokenize`, `POST /detokenize`, `POST /apply-template`, `GET /metrics`, `GET`/`POST /lora-adapters`, and `POST /slots/{id}?action=save|restore|erase`. With the router (`-m ALIAS=PATH`), also `POST /models/load` and `POST /models/unload`.
 
 Embeddings (`/v1/embeddings`, `/api/embed`, `/api/embeddings`) and `/v1/rerank` run on the loaded causal decoder (`LlamaModel`, e.g. `Qwen3-Embedding` / `Qwen3-Reranker`). Pointing `-m` at a bidirectional encoder (`bert`, `nomic-bert` and the other encoder families) starts the separate encoder server instead, which serves embeddings and cross-encoder rerank (see [Encoder models](#encoder-models) below); encoders are also available through the Rust API ([inference.md](inference.md#bidirectional-embeddings-bert--nomic-bert-rustymetalbert)) and the C / Python bindings ([capi.md](capi.md)).
+
+### HTTP request limits
+
+The HTTP reader caps the request line, each header line, and each chunk-size or trailer line at
+16 KiB per line, including line endings. A request can carry up to 128 header lines. A chunked body
+can carry up to 128 trailer lines. Duplicate `Content-Length` or `Transfer-Encoding` headers are
+rejected case-insensitively, as is a request that supplies both. Framing errors return HTTP 400
+`invalid_request_error`.
+
+The body limit is 32 MiB, measured by `Content-Length` or the accumulated chunk payload size.
+An oversized body returns HTTP 413 `invalid_request_error` before the reader consumes the body or
+chunk that exceeds the limit. The limit includes the JSON and base64 text in image requests. The
+read deadline spans headers and body. Expiry returns HTTP 408 `request_timeout`.
+
+### Anthropic token counting
+
+`POST /v1/messages/count_tokens` renders and tokenizes the prompt using the same message and tool
+parsers as `POST /v1/messages`. It returns `{"input_tokens":N}`, including expanded media tokens
+when images are present. Invalid UTF-8 or JSON (including duplicate keys), empty message content
+arrays, unsupported system or message block types, images without a vision projector, invalid
+`"strict": true` tool schemas, and named tool choices absent from `tools` return HTTP 400 with
+top-level `type: "error"` and `error.type: "invalid_request_error"`.
 
 ## Sampling defaults
 
@@ -238,6 +265,14 @@ See [SERVE_PERSISTENCE.md](SERVE_PERSISTENCE.md): `--slot-save-path DIR` (llama.
 ## LoRA adapters & control vectors
 
 `--lora PATH[,PATH]` (repeatable; `--adapter` alias; PEFT dir or llama.cpp GGUF LoRA: attention, dense MLP and MoE shared-expert `ffn_*_shexp` tensors; packed routed experts refused), `--lora-scaled PATH:S`, `--lora-init-without-apply` load adapters with ids `0,1,..`. Requests choose a set with `"lora": [{"id":0,"scale":0.5}]` (chat/completions/Anthropic/Ollama `options`; unlisted ids = 0; omitted = global scales); `GET /lora-adapters` lists `{id,path,scale}`, `POST /lora-adapters [{id,scale}]` sets global scales. Slots with different sets share a decode tick: one native batched forward per distinct set (weights read once per set, the adapter applied to every row; dense GQA, Qwen4 hybrid incl. the fused Gated DeltaNet batch kernels, and Gemma 4), bit-identical to each slot's single-slot forward; prefix/radix KV is keyed by the set. DoRA/IA³ adapters are not additive: only alone at scale 1; `modules_to_save` adapters attach globally (single `--lora`). MTP drafting is off for slots with an active adapter. `--lora` is refused at startup on architectures that do not apply adapters (gpt-oss, DeepSeek2 / GLM-4.7, GLM-5). A single adapter with `modules_to_save` (scale 1, without `--lora-init-without-apply`) is attached globally, so per-request `"lora"` is unavailable. `--control-vector F`, `--control-vector-scaled F:S`, `--control-vector-layer-range A B` add llama.cpp GGUF `direction.N` vectors to block `N`'s output (global; disables native batched decode). `N` must name a decoder block the forward runs (`1..L`; never a trailing MTP block), checked at load; Qwen4, Inkling 2 and GLM-5 refuse control vectors at load. Several files are summed with their scales; `--control-vector-layer-range` is inclusive and is refused without a control vector. Refused with `-m ALIAS=PATH` or several `-m` models.
+
+`GET` and `POST` also accept `/v1/lora-adapters`. A `POST` replaces the entire global scale set.
+Send an array of objects with loaded non-negative integer `id` values. An absent or `null` `scale`
+for a listed adapter means `1`. An unlisted adapter gets scale `0`, so `[]` disables all adapters in
+the bank. Numeric scales must be finite after conversion to `f32`. Additive adapters accept negative
+scales. The server validates the full set before applying it and returns `{"success":true}` on
+success. Invalid UTF-8, JSON, or scale sets return HTTP 400 `invalid_request_error` and preserve the
+previous global scales.
 
 ## Tool calling
 
