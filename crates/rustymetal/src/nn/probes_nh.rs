@@ -10,8 +10,7 @@ use crate::nemotron_h::{NemotronHExtra, NhMixer, relu_sq};
 use crate::nn::{FeedForward, Linear, LlamaModel, Projections};
 use crate::steer::{
     AttentionOInputTap, AttentionWeightsTap, MlpActivationKind, MlpActivationTap,
-    check_attn_o_probe_cap, check_attn_probe_cap, compute_key_window, exact_attention_weights,
-    gather_leading_rows, push_mlp_tap_arrays,
+    check_attn_o_probe_cap, check_attn_probe_cap, gather_leading_rows, push_mlp_tap_arrays,
 };
 use crate::wsp::ops::{ColumnTarget, PullbackKind, TargetKey};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, MatmulImpl, Result};
@@ -19,6 +18,12 @@ use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, MatmulImpl, Resul
 /// Pinned refusal for all Nemotron-H routed `NhMixer::Moe.down` edits (even with opt-in).
 pub(crate) const NH_ROUTED_EXPERT_ERR: &str =
     "wsp: routed expert down edits are not supported on Nemotron-H models";
+
+fn nh_offloaded_expert_err(label: &str) -> Error {
+    Error::Unsupported(format!(
+        "wsp: exact pre-down probes are not supported for offloaded {label} experts"
+    ))
+}
 
 pub(crate) fn probe_layer_count(model: &LlamaModel) -> usize {
     if let Some(nh) = &model.nemotron_h { nh.layers.len() } else { super::probes_mla::probe_layer_count(model) }
@@ -45,9 +50,13 @@ pub(crate) fn nh_layer_ffn(model: &LlamaModel, layer: usize) -> Option<&FeedForw
 
 pub(crate) fn nh_num_experts_at_layer(model: &LlamaModel, layer: usize) -> Option<Option<usize>> {
     let nh = model.nemotron_h.as_deref()?;
-    let n = match nh.layers.get(layer).map(|b| &b.mixer) {
-        Some(NhMixer::Moe(_) | NhMixer::Ffn(FeedForward::Moe(_))) if nh.config.num_experts > 0 => Some(nh.config.num_experts),
-        _ => None,
+    let n = if nh.config.lfm2.is_some()
+        && nh.config.num_experts > 0
+        && matches!(nh.layers.get(layer).map(|b| &b.mixer), Some(NhMixer::Ffn(FeedForward::Moe(_))))
+    {
+        Some(nh.config.num_experts)
+    } else {
+        None
     };
     Some(n)
 }
@@ -158,6 +167,12 @@ pub(crate) fn resolve_nh_expert_target(
         let NhMixer::Ffn(FeedForward::Moe(moe)) = &blk.mixer else {
             return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Moe")));
         };
+        if matches!(moe.down, Experts::Offloaded(_))
+            || matches!(moe.gate, Experts::Offloaded(_))
+            || matches!(moe.up, Experts::Offloaded(_))
+        {
+            return Err(nh_offloaded_expert_err(nh.config.label()));
+        }
         Ok((&moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown))
     })())
 }
@@ -242,7 +257,7 @@ pub(crate) fn plan_nh_cov_layers(
                         continue;
                     }
                     if matches!(moe.down, Experts::Offloaded(_)) {
-                        return Err(Error::Unsupported(format!("wsp: exact pre-down probes are not supported for offloaded {} experts", nh.config.label())));
+                        return Err(nh_offloaded_expert_err(nh.config.label()));
                     }
                     let Experts::Dense { w } = &moe.down else {
                         return Err(Error::Unsupported(format!("wsp build-cov: layer {l} MoE down requires float Experts::Dense")));
@@ -259,16 +274,30 @@ pub(crate) fn plan_nh_cov_layers(
     })())
 }
 
-pub(crate) fn resolve_nh_gguf_target(model: &LlamaModel, key: TargetKey, arch: &str) -> Option<Result<String>> {
-    let nh = model.nemotron_h.as_deref()?;
-    let is_lfm2 = nh.config.lfm2.is_some();
-    if is_lfm2 {
+pub(crate) fn validate_nh_gguf_arch(model: &LlamaModel, arch: &str) -> Result<()> {
+    let Some(nh) = model.nemotron_h.as_deref() else {
+        return Ok(());
+    };
+    if nh.config.lfm2.is_some() {
         if !matches!(arch, "lfm2" | "lfm2moe") {
-            return Some(Err(Error::Unsupported(format!("save_patched_gguf_cow: expected LFM2 general.architecture, got {arch:?}"))));
+            return Err(Error::Unsupported(format!(
+                "save_patched_gguf_cow: expected LFM2 general.architecture, got {arch:?}"
+            )));
         }
     } else if !matches!(arch, "nemotron_h" | "nemotron_h_moe") {
-        return Some(Err(Error::Unsupported(format!("save_patched_gguf_cow: expected Nemotron-H general.architecture, got {arch:?}"))));
+        return Err(Error::Unsupported(format!(
+            "save_patched_gguf_cow: expected Nemotron-H general.architecture, got {arch:?}"
+        )));
     }
+    Ok(())
+}
+
+pub(crate) fn resolve_nh_gguf_target(model: &LlamaModel, key: TargetKey, arch: &str) -> Option<Result<String>> {
+    let nh = model.nemotron_h.as_deref()?;
+    if let Err(e) = validate_nh_gguf_arch(model, arch) {
+        return Some(Err(e));
+    }
+    let is_lfm2 = nh.config.lfm2.is_some();
     let b = if is_lfm2 { key.layer() / 2 } else { key.layer() };
     Some(match key {
         TargetKey::AttnOut(_) => Ok(format!("blk.{b}.attn_output.weight")),
@@ -285,6 +314,47 @@ fn nh_probe_dtype(model: &LlamaModel, nh: &NemotronHExtra) -> Dtype {
     if nh.config.lfm2.is_some() { Dtype::F32 } else { model.activation_dtype() }
 }
 
+/// Exact T2 full-key-axis `[H, Q, T]` post-softmax attention weights for NH/LFM2 with additive
+/// causal `+0/-Inf` masking over `[0, T)` (matching `reference::attention::attention_row`).
+fn exact_nh_attention_weights(
+    q: &Array,
+    k: &Array,
+    head_dim: usize,
+    num_kv_heads: usize,
+    scale: f32,
+    query_positions: &[usize],
+    layer: usize,
+) -> Result<AttentionWeightsTap> {
+    let (h, t, d) = (q.shape()[1], q.shape()[2], q.shape()[3]);
+    let (g, dt, dev) = (h / num_kv_heads, q.dtype(), q.device());
+    let (q_len, p_min, p_max) = (query_positions.len(), query_positions[0], query_positions[query_positions.len() - 1]);
+    let q_sub = if p_max - p_min + 1 == q_len {
+        q.try_slice(2, p_min, p_max + 1)?
+    } else {
+        let idx_u32: Vec<u32> = query_positions
+            .iter()
+            .map(|&p| u32::try_from(p).map_err(|_| Error::InvalidArgument(format!("query position {p} beyond u32::MAX"))))
+            .collect::<Result<_>>()?;
+        let idx_arr = Array::from_indices(&idx_u32, &[q_len], dev)?;
+        q.try_transpose(&[0, 2, 1, 3])?
+            .try_reshape(&[t, h * d])?
+            .try_take_rows(&idx_arr)?
+            .try_reshape(&[1, q_len, h, d])?
+            .try_transpose(&[0, 2, 1, 3])?
+    };
+    let q5 = q_sub.try_reshape(&[1, num_kv_heads, g, q_len, d])?;
+    let k5 = k.try_reshape(&[1, num_kv_heads, 1, t, d])?;
+    let sc = Array::scalar(scale, dev)?.try_astype(dt)?;
+    let s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&sc, BinaryOp::Mul)?;
+    let mut mask_vals = vec![f32::NEG_INFINITY; q_len * t];
+    for (qi, &p) in query_positions.iter().enumerate() {
+        mask_vals[qi * t..=qi * t + p].fill(0.0);
+    }
+    let mask_dt = Array::from_slice(&mask_vals, &[q_len, t], dev)?.try_astype(dt)?;
+    let weights = s.try_binary(&mask_dt, BinaryOp::Add)?.try_softmax(-1)?.try_reshape(&[h, q_len, t])?;
+    Ok(AttentionWeightsTap { layer, head_dim, num_kv_heads, key_offset: 0, weights })
+}
+
 pub(crate) fn try_probe_attention_weights(
     model: &LlamaModel, tokens: &[u32], layers: &[usize], query_positions: &[usize], max_layers_per_pass: usize,
 ) -> Option<Result<Vec<Option<AttentionWeightsTap>>>> {
@@ -292,12 +362,11 @@ pub(crate) fn try_probe_attention_weights(
     Some((|| {
         let (c, n, t) = (&model.config, nh.layers.len(), tokens.len());
         let dt_cap = nh_probe_dtype(model, nh);
-        let (key_offset, k_end) = compute_key_window(query_positions, 0);
         let mut tap_mask = vec![false; n];
         let mut stop_at: Option<usize> = None;
         for &l in layers {
             if matches!(nh.layers[l].mixer, NhMixer::Attention(_)) {
-                check_attn_probe_cap(l, c.num_heads, query_positions.len(), k_end - key_offset, dt_cap)?;
+                check_attn_probe_cap(l, c.num_heads, query_positions.len(), t, dt_cap)?;
                 tap_mask[l] = true;
                 stop_at = Some(stop_at.map_or(l, |s| s.max(l)));
             }
@@ -312,7 +381,7 @@ pub(crate) fn try_probe_attention_weights(
                 NhMixer::Attention(a) => {
                     let (q, k, v) = NemotronHExtra::attention_qkv_exact(c, a, &h, rope.as_ref(), mm, nh.config.label())?;
                     if tap_mask[i] {
-                        captured[i] = Some(exact_attention_weights(&q, &k, c.head_dim, c.num_kv_heads, scale, 0, query_positions, i)?);
+                        captured[i] = Some(exact_nh_attention_weights(&q, &k, c.head_dim, c.num_kv_heads, scale, query_positions, i)?);
                         pending.push(i);
                     }
                     if i == stop_at { break; }
@@ -417,11 +486,11 @@ pub(crate) fn try_probe_mlp_activations(
             match &nh.layers[l].mixer {
                 NhMixer::Mlp { .. } | NhMixer::Ffn(FeedForward::Dense(_)) => {}
                 NhMixer::Moe(m) if matches!(m.down, Experts::Offloaded(_)) || matches!(m.up, Experts::Offloaded(_)) => {
-                    return Err(Error::Unsupported(format!("wsp: exact pre-down probes are not supported for offloaded {} experts", nh.config.label())));
+                    return Err(nh_offloaded_expert_err(nh.config.label()));
                 }
                 NhMixer::Moe(_) => {}
                 NhMixer::Ffn(FeedForward::Moe(m)) if matches!(m.down, Experts::Offloaded(_)) || matches!(m.gate, Experts::Offloaded(_)) || matches!(m.up, Experts::Offloaded(_)) => {
-                    return Err(Error::Unsupported(format!("wsp: exact pre-down probes are not supported for offloaded {} experts", nh.config.label())));
+                    return Err(nh_offloaded_expert_err(nh.config.label()));
                 }
                 NhMixer::Ffn(FeedForward::Moe(_)) => {}
                 other => return Err(Error::InvalidArgument(format!("mlp_activations_at: layer {l} is {:?} (no MLP/MoE sublayer)", other.kind()))),
@@ -517,7 +586,7 @@ pub(crate) fn tap_nh_hidden_states(
         stop_at = stop_at.max(l);
     }
     let (mut x, dt, rope) = nh.init_probe_stream(model, tokens)?;
-    let mm = if force_exact { MatmulImpl::Exact } else { model.effective_matmul() };
+    let mm = MatmulImpl::Exact;
     let mut captured: Vec<Option<Array>> = vec![None; n];
     for (i, blk) in nh.layers.iter().enumerate().take(stop_at + 1) {
         let h = blk.norm.forward(&x)?;

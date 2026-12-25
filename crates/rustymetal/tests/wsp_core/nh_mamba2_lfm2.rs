@@ -3,10 +3,14 @@
 //! §10 finite-difference directional slope proofs, 2-direction MGS protection, frozen denylist,
 //! covariance/state guards, and CoW GGUF roundtrip for `wsp-nh-mamba2-lfm2` (Nemotron-H & LFM2).
 
+use crate::nh_mamba2_lfm2_fixtures::{
+    LFM2_OFFLOAD_ERR, MAPPED_REFUSAL, NH_ROUTED_ERR, assert_full_axis_masked_zero,
+    attach_w0_identity, contrast_dir_f64, exact_logits_bits, full_axis_attn_weights_oracle_f32,
+    lin_bits, safe_err, write_lfm2_moe_gguf, write_nh_gguf, write_nh_suffix_poison_gguf,
+};
 use crate::tmp_path::TmpPath;
-use crate::{TELEMETRY_LOCK, err_msg, write_dense_bf16};
-use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Value};
-use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+use crate::{TELEMETRY_LOCK, err_msg};
+use rustymetal::gguf::{Gguf, GgufLoadOptions};
 use rustymetal::nemotron_h::NhMixer;
 use rustymetal::nn::{Linear, LlamaModel};
 use rustymetal::offload::{OffloadMode, OffloadOptions};
@@ -22,219 +26,16 @@ use rustymetal::wsp::{
     save_patched_gguf_cow,
 };
 use rustymetal::{Array, Device, Error, ExecMode};
-use std::path::Path;
-
-const MAPPED_REFUSAL: &str =
-    "WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_wsp_targets before WeightEditSession::new)";
-const NH_ROUTED_ERR: &str = "wsp: routed expert down edits are not supported on Nemotron-H models";
-
-fn safe_err(name: &str) -> String {
-    format!("wsp: target {name} is frozen by default safe-target policy (decay/conv, MLA/DSA, mHC, or routed expert)")
-}
-
-fn lcg(n: usize, seed: &mut u64, scale: f32, offset: f32) -> Vec<f32> {
-    (0..n).map(|_| {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        offset + (2.0 * (((*seed >> 40) as f32) / ((1u64 << 24) as f32)) - 1.0) * scale
-    }).collect()
-}
-
-fn push_f32(out: &mut Vec<(TensorSpec, Vec<u8>)>, name: impl Into<String>, shape: &[usize], vals: &[f32]) {
-    out.push((
-        TensorSpec { name: name.into(), ty: GgmlType::F32, dims: shape.iter().rev().copied().collect() },
-        vals.iter().flat_map(|x| x.to_le_bytes()).collect(),
-    ));
-}
-
-fn write_gguf(path: &Path, md: &[(String, Value)], entries: &[(TensorSpec, Vec<u8>)]) {
-    let specs: Vec<TensorSpec> = entries.iter().map(|(s, _)| s.clone()).collect();
-    let mut w = GgufWriter::new(std::fs::File::create(path).unwrap(), md, specs).unwrap();
-    for (_, b) in entries { w.write_tensor(b).unwrap(); }
-    w.finish().unwrap();
-}
-
-/// Tiny Nemotron-H (`D=32, H=4, P=8, G=2, N=8, K=4, NH=4, NKV=2, HD=8`).
-/// `pattern`: `'M'` Mamba2, `'A'` NoPE Attention, `'F'` dense MLP, `'E'` MoE.
-fn write_nh_gguf(path: &Path, pattern: &str, moe: bool, latent: bool, mut seed: u64, poison: Option<(usize, f32)>) {
-    let (d, h, p, g, n, k, nh, nkv, hd, f, fs, e, topk, v) = (32usize, 4, 8, 2, 8, 4, 4, 2, 8, 24, 20, 4, 2, 32);
-    let (di, cd, lat) = (h * p, h * p + 2 * g * n, 16usize);
-    let arch = if moe { "nemotron_h_moe" } else { "nemotron_h" };
-    let key = |s: &str| format!("{arch}.{s}");
-    let ff: Vec<u32> = pattern.chars().map(|c| if matches!(c, 'F' | 'E') { f as u32 } else { 0 }).collect();
-    let kv: Vec<u32> = pattern.chars().map(|c| if c == 'A' { nkv as u32 } else { 0 }).collect();
-    let mut md = vec![
-        ("general.architecture".into(), Value::String(arch.into())),
-        (key("block_count"), Value::U32(pattern.len() as u32)),
-        (key("context_length"), Value::U32(64)),
-        (key("embedding_length"), Value::U32(d as u32)),
-        (key("feed_forward_length"), Value::Array(ArrayValue::U32(ff))),
-        (key("attention.head_count"), Value::U32(nh as u32)),
-        (key("attention.head_count_kv"), Value::Array(ArrayValue::U32(kv))),
-        (key("attention.key_length"), Value::U32(hd as u32)),
-        (key("attention.value_length"), Value::U32(hd as u32)),
-        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
-        (key("ssm.conv_kernel"), Value::U32(k as u32)),
-        (key("ssm.state_size"), Value::U32(n as u32)),
-        (key("ssm.group_count"), Value::U32(g as u32)),
-        (key("ssm.inner_size"), Value::U32(di as u32)),
-        (key("ssm.time_step_rank"), Value::U32(h as u32)),
-        (key("vocab_size"), Value::U32(v as u32)),
-    ];
-    if moe {
-        md.extend([
-            (key("expert_count"), Value::U32(e as u32)),
-            (key("expert_used_count"), Value::U32(topk as u32)),
-            (key("expert_weights_norm"), Value::Bool(true)),
-            (key("expert_weights_scale"), Value::F32(2.5)),
-        ]);
-    }
-    let mut entries = Vec::new();
-    let mut emb = lcg(v * d, &mut seed, 0.8, 0.0);
-    if let Some((tok, bad)) = poison { for x in &mut emb[tok * d..(tok + 1) * d] { *x = bad; } }
-    push_f32(&mut entries, "token_embd.weight", &[v, d], &emb);
-    push_f32(&mut entries, "output_norm.weight", &[d], &lcg(d, &mut seed, 0.15, 1.0));
-    push_f32(&mut entries, "output.weight", &[v, d], &lcg(v * d, &mut seed, 0.3, 0.0));
-    for (i, ch) in pattern.chars().enumerate() {
-        let pfx = |s: &str| format!("blk.{i}.{s}");
-        push_f32(&mut entries, pfx("attn_norm.weight"), &[d], &lcg(d, &mut seed, 0.15, 1.0));
-        match ch {
-            'M' => {
-                push_f32(&mut entries, pfx("ssm_in.weight"), &[di + cd + h, d], &lcg((di + cd + h) * d, &mut seed, 0.3, 0.0));
-                push_f32(&mut entries, pfx("ssm_conv1d.weight"), &[cd, k], &lcg(cd * k, &mut seed, 0.4, 0.0));
-                push_f32(&mut entries, pfx("ssm_conv1d.bias"), &[cd], &lcg(cd, &mut seed, 0.2, 0.0));
-                push_f32(&mut entries, pfx("ssm_dt.bias"), &[h], &lcg(h, &mut seed, 0.4, -0.4));
-                push_f32(&mut entries, pfx("ssm_a"), &[h, 1], &lcg(h, &mut seed, 0.3, -1.0));
-                push_f32(&mut entries, pfx("ssm_d"), &[h, 1], &lcg(h, &mut seed, 0.2, 1.0));
-                push_f32(&mut entries, pfx("ssm_norm.weight"), &[g, di / g], &lcg(di, &mut seed, 0.15, 1.0));
-                push_f32(&mut entries, pfx("ssm_out.weight"), &[d, di], &lcg(d * di, &mut seed, 0.3, 0.0));
-            }
-            'A' => {
-                push_f32(&mut entries, pfx("attn_q.weight"), &[nh * hd, d], &lcg(nh * hd * d, &mut seed, 0.35, 0.0));
-                push_f32(&mut entries, pfx("attn_k.weight"), &[nkv * hd, d], &lcg(nkv * hd * d, &mut seed, 0.35, 0.0));
-                push_f32(&mut entries, pfx("attn_v.weight"), &[nkv * hd, d], &lcg(nkv * hd * d, &mut seed, 0.35, 0.0));
-                push_f32(&mut entries, pfx("attn_output.weight"), &[d, nh * hd], &lcg(d * nh * hd, &mut seed, 0.3, 0.0));
-            }
-            'F' => {
-                push_f32(&mut entries, pfx("ffn_up.weight"), &[f, d], &lcg(f * d, &mut seed, 0.4, 0.1));
-                push_f32(&mut entries, pfx("ffn_down.weight"), &[d, f], &lcg(d * f, &mut seed, 0.35, 0.0));
-            }
-            _ => {
-                let l_dim = if latent { lat } else { d };
-                push_f32(&mut entries, pfx("ffn_gate_inp.weight"), &[e, d], &lcg(e * d, &mut seed, 0.7, 0.0));
-                push_f32(&mut entries, pfx("exp_probs_b.bias"), &[e], &lcg(e, &mut seed, 0.25, 0.0));
-                if latent {
-                    push_f32(&mut entries, pfx("ffn_latent_down.weight"), &[lat, d], &lcg(lat * d, &mut seed, 0.35, 0.0));
-                    push_f32(&mut entries, pfx("ffn_latent_up.weight"), &[d, lat], &lcg(d * lat, &mut seed, 0.35, 0.0));
-                }
-                push_f32(&mut entries, pfx("ffn_up_exps.weight"), &[e, f, l_dim], &lcg(e * f * l_dim, &mut seed, 0.4, 0.1));
-                push_f32(&mut entries, pfx("ffn_down_exps.weight"), &[e, l_dim, f], &lcg(e * l_dim * f, &mut seed, 0.35, 0.0));
-                push_f32(&mut entries, pfx("ffn_up_shexp.weight"), &[fs, d], &lcg(fs * d, &mut seed, 0.4, 0.15));
-                push_f32(&mut entries, pfx("ffn_down_shexp.weight"), &[d, fs], &lcg(d * fs, &mut seed, 0.35, 0.0));
-            }
-        }
-    }
-    write_gguf(path, &md, &entries);
-}
-
-/// Tiny LFM2-MoE (`0=Conv, 1=Ffn(Dense), 2=Attention, 3=Ffn(Moe)` with `E=4, top_k=2, scale=2.25`).
-fn write_lfm2_moe_gguf(path: &Path, mut seed: u64) {
-    let (d, nh, nkv, hd, k, e, topk, ff, fe, v) = (32usize, 4, 2, 8, 3, 4, 2, 24, 20, 32);
-    let key = |s: &str| format!("lfm2moe.{s}");
-    let md = vec![
-        ("general.architecture".into(), Value::String("lfm2moe".into())),
-        (key("block_count"), Value::U32(2)),
-        (key("context_length"), Value::U32(64)),
-        (key("embedding_length"), Value::U32(d as u32)),
-        (key("feed_forward_length"), Value::U32(ff as u32)),
-        (key("attention.head_count"), Value::U32(nh as u32)),
-        (key("attention.head_count_kv"), Value::Array(ArrayValue::U32(vec![0, nkv as u32]))),
-        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
-        (key("rope.freq_base"), Value::F32(10000.0)),
-        (key("shortconv.l_cache"), Value::U32(k as u32)),
-        (key("vocab_size"), Value::U32(v as u32)),
-        (key("expert_count"), Value::U32(e as u32)),
-        (key("expert_used_count"), Value::U32(topk as u32)),
-        (key("expert_feed_forward_length"), Value::U32(fe as u32)),
-        (key("leading_dense_block_count"), Value::U32(1)),
-        (key("expert_gating_func"), Value::U32(2)),
-        (key("expert_weights_scale"), Value::F32(2.25)),
-    ];
-    let mut entries = Vec::new();
-    push_f32(&mut entries, "token_embd.weight", &[v, d], &lcg(v * d, &mut seed, 0.8, 0.0));
-    push_f32(&mut entries, "token_embd_norm.weight", &[d], &lcg(d, &mut seed, 0.15, 1.0));
-    push_f32(&mut entries, "output.weight", &[v, d], &lcg(v * d, &mut seed, 0.3, 0.0));
-    for i in 0..2usize {
-        let pfx = |s: &str| format!("blk.{i}.{s}");
-        push_f32(&mut entries, pfx("attn_norm.weight"), &[d], &lcg(d, &mut seed, 0.15, 1.0));
-        push_f32(&mut entries, pfx("ffn_norm.weight"), &[d], &lcg(d, &mut seed, 0.15, 1.0));
-        if i == 0 {
-            push_f32(&mut entries, pfx("shortconv.in_proj.weight"), &[3 * d, d], &lcg(3 * d * d, &mut seed, 0.35, 0.0));
-            push_f32(&mut entries, pfx("shortconv.conv.weight"), &[d, k], &lcg(d * k, &mut seed, 0.5, 0.0));
-            push_f32(&mut entries, pfx("shortconv.out_proj.weight"), &[d, d], &lcg(d * d, &mut seed, 0.3, 0.0));
-            push_f32(&mut entries, pfx("ffn_gate.weight"), &[ff, d], &lcg(ff * d, &mut seed, 0.4, 0.1));
-            push_f32(&mut entries, pfx("ffn_up.weight"), &[ff, d], &lcg(ff * d, &mut seed, 0.4, 0.1));
-            push_f32(&mut entries, pfx("ffn_down.weight"), &[d, ff], &lcg(d * ff, &mut seed, 0.35, 0.0));
-        } else {
-            push_f32(&mut entries, pfx("attn_q.weight"), &[nh * hd, d], &lcg(nh * hd * d, &mut seed, 0.35, 0.0));
-            push_f32(&mut entries, pfx("attn_k.weight"), &[nkv * hd, d], &lcg(nkv * hd * d, &mut seed, 0.35, 0.0));
-            push_f32(&mut entries, pfx("attn_v.weight"), &[nkv * hd, d], &lcg(nkv * hd * d, &mut seed, 0.35, 0.0));
-            push_f32(&mut entries, pfx("attn_output.weight"), &[d, nh * hd], &lcg(d * nh * hd, &mut seed, 0.3, 0.0));
-            push_f32(&mut entries, pfx("attn_q_norm.weight"), &[hd], &lcg(hd, &mut seed, 0.2, 1.0));
-            push_f32(&mut entries, pfx("attn_k_norm.weight"), &[hd], &lcg(hd, &mut seed, 0.2, 1.0));
-            push_f32(&mut entries, pfx("ffn_gate_inp.weight"), &[e, d], &lcg(e * d, &mut seed, 0.9, 0.0));
-            push_f32(&mut entries, pfx("exp_probs_b.bias"), &[e], &[0.9, -0.4, 0.25, -0.8]);
-            push_f32(&mut entries, pfx("ffn_gate_exps.weight"), &[e, fe, d], &lcg(e * fe * d, &mut seed, 0.4, 0.1));
-            push_f32(&mut entries, pfx("ffn_up_exps.weight"), &[e, fe, d], &lcg(e * fe * d, &mut seed, 0.4, 0.1));
-            push_f32(&mut entries, pfx("ffn_down_exps.weight"), &[e, d, fe], &lcg(e * d * fe, &mut seed, 0.35, 0.0));
-        }
-    }
-    write_gguf(path, &md, &entries);
-}
-
-fn exact_logits_bits(m: &LlamaModel, toks: &[u32]) -> Vec<u32> {
-    let h = m.hidden_states(toks).unwrap();
-    m.exact_logits_from_hidden(&h).unwrap().to_bits().unwrap()
-}
-
-fn lin_bits(l: &Linear) -> Vec<u32> {
-    let Linear::Dense { w, .. } = l else { unreachable!() };
-    w.to_bits().unwrap()
-}
-
-fn contrast_dir_f64(z: &Array, neg: &[usize], pos: &[usize], d: usize) -> Vec<f64> {
-    let vals = z.to_vec().unwrap();
-    let mean = |idxs: &[usize]| -> Vec<f64> {
-        let mut acc = vec![0.0_f64; d];
-        for &r in idxs { for c in 0..d { acc[c] += f64::from(vals[r * d + c]); } }
-        for x in &mut acc { *x /= idxs.len() as f64; }
-        acc
-    };
-    mean(neg).iter().zip(&mean(pos)).map(|(a, b)| a - b).collect()
-}
-
-fn attach_w0_identity(work: &Path, tag: &str, mut nh_model: LlamaModel) -> LlamaModel {
-    let stub = work.join(format!("stub_{tag}"));
-    let n_layers = nh_model.nemotron_h.as_ref().unwrap().layers.len();
-    write_dense_bf16(&stub, n_layers, 32, 16, 0x5150_0001);
-    let mut base = LlamaModel::load(&stub, Device::Cpu).unwrap();
-    base.config = nh_model.config;
-    base.embed = nh_model.embed;
-    base.layers.clear();
-    base.norm = nh_model.norm;
-    base.lm_head = nh_model.lm_head;
-    base.nemotron_h = nh_model.nemotron_h.take();
-    base
-}
 
 #[test]
 fn nh_probes_taps_and_edits_0ulp() {
     let _g = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-nh-core", "work");
-    let (dense_p, moe_p, lat_p, pois_p) = (work.join("d.gguf"), work.join("e.gguf"), work.join("l.gguf"), work.join("p.gguf"));
+    let (dense_p, moe_p, lat_p, suffix_p) = (work.join("d.gguf"), work.join("e.gguf"), work.join("l.gguf"), work.join("suf.gguf"));
     write_nh_gguf(&dense_p, "MAF", false, false, 0xA101, None);
     write_nh_gguf(&moe_p, "MAE", true, false, 0xA102, None);
     write_nh_gguf(&lat_p, "MAE", true, true, 0xA103, None);
-    write_nh_gguf(&pois_p, "MAF", false, false, 0xA104, Some((19, f32::INFINITY)));
+    let (p_emb, p_norm, p_wq, p_wk) = write_nh_suffix_poison_gguf(&suffix_p);
 
     let mut mg = Gguf::open(&dense_p, Device::Gpu).unwrap().load_model().unwrap();
     let mut mc = Gguf::open(&dense_p, Device::Cpu).unwrap().load_model().unwrap();
@@ -245,8 +46,11 @@ fn nh_probes_taps_and_edits_0ulp() {
     let aw_g = mg.attention_weights_at(&toks, &[2, 1, 0, 1], &qpos, 1).unwrap();
     let aw_c = mc.attention_weights_at(&toks, &[2, 1, 0, 1], &qpos, 4).unwrap();
     assert!(aw_g[0].is_none() && aw_g[2].is_none() && aw_c[0].is_none() && aw_c[2].is_none());
-    assert_eq!(aw_g[1].as_ref().unwrap().weights.to_bits().unwrap(), aw_c[1].as_ref().unwrap().weights.to_bits().unwrap());
-    assert_eq!(aw_g[1].as_ref().unwrap().weights.to_bits().unwrap(), aw_g[3].as_ref().unwrap().weights.to_bits().unwrap());
+    let (aw_g1, aw_c1) = (aw_g[1].as_ref().unwrap(), aw_c[1].as_ref().unwrap());
+    assert_full_axis_masked_zero(aw_g1, 4, &qpos, toks.len());
+    assert_full_axis_masked_zero(aw_c1, 4, &qpos, toks.len());
+    assert_eq!(aw_g1.weights.to_bits().unwrap(), aw_c1.weights.to_bits().unwrap());
+    assert_eq!(aw_g1.weights.to_bits().unwrap(), aw_g[3].as_ref().unwrap().weights.to_bits().unwrap());
 
     let ao_g = mg.attention_o_inputs_at(&toks, &[0, 1, 2], Some(&qpos), 1).unwrap();
     let ao_c = mc.attention_o_inputs_at(&toks, &[0, 1, 2], Some(&qpos), 4).unwrap();
@@ -263,11 +67,17 @@ fn nh_probes_taps_and_edits_0ulp() {
     assert_eq!(err_msg(mc.mlp_activations_at(&toks, &[0], None, 1).err().unwrap()), "mlp_activations_at: layer 0 is Mamba (no MLP/MoE sublayer)");
     assert_eq!(err_msg(mc.mlp_activations_at(&toks, &[1], None, 1).err().unwrap()), "mlp_activations_at: layer 1 is Attention (no MLP/MoE sublayer)");
 
-    // Post-block residual taps (0-ULP GPU == CPU, last == hidden_states, exact Mamba reconstruction) + refusals.
+    // Post-block residual taps (both ordinary & _exact pinned Exact: 0-ULP GPU(Fast) == CPU(Exact)).
+    let hs_g_ord = mg.hidden_states_at(&toks, &[0, 1, 2]).unwrap();
     let hs_g = mg.hidden_states_at_exact(&toks, &[0, 1, 2]).unwrap();
     let hs_c = mc.hidden_states_at_exact(&toks, &[0, 1, 2]).unwrap();
     mg.exec_mode = ExecMode::Exact;
-    for l in 0..3 { assert_eq!(hs_g[l].to_bits().unwrap(), hs_c[l].to_bits().unwrap()); }
+    for l in 0..3 {
+        assert_eq!(hs_g_ord[l].to_bits().unwrap(), hs_c[l].to_bits().unwrap());
+        assert_eq!(hs_g[l].to_bits().unwrap(), hs_c[l].to_bits().unwrap());
+    }
+    assert_eq!(err_msg(mc.hidden_states_at(&[], &[0]).unwrap_err()), "hidden_states_at needs at least one token");
+    assert_eq!(err_msg(mc.hidden_states_at_exact(&[], &[0]).unwrap_err()), "hidden_states_at_exact needs at least one token");
     assert_eq!(hs_c[2].to_bits().unwrap(), mc.hidden_states(&toks).unwrap().to_bits().unwrap());
     let full_o0 = mc.attention_o_inputs_at(&toks, &[0], None, 1).unwrap()[0].clone().unwrap().o_input;
     let m0_out = match &mc.nemotron_h.as_ref().unwrap().layers[0].mixer {
@@ -279,13 +89,29 @@ fn nh_probes_taps_and_edits_0ulp() {
     assert!(err_msg(mc.steerable_layers().unwrap_err()).contains("Nemotron-H"));
     assert!(err_msg(mc.pre_mlp_states_at(&toks, &[2]).unwrap_err()).contains("Nemotron-H"));
 
-    // Special-value propagation on Attention weight tap (+Inf poisoned key): 0-ULP GPU == CPU.
-    let pg = Gguf::open(&pois_p, Device::Gpu).unwrap().load_model().unwrap();
-    let pc = Gguf::open(&pois_p, Device::Cpu).unwrap().load_model().unwrap();
-    assert_eq!(
-        pg.attention_weights_at(&[3, 11, 19], &[1], &[1, 2], 1).unwrap()[0].clone().unwrap().weights.to_bits().unwrap(),
-        pc.attention_weights_at(&[3, 11, 19], &[1], &[1, 2], 1).unwrap()[0].clone().unwrap().weights.to_bits().unwrap()
+    // Suffix +Inf-poisoned key strictly AFTER max(query_positions): independent full-axis oracle
+    // yields canonical NaN words (`0x7fc0_0000`) matching Fast-configured GPU & Exact CPU bitwise.
+    let mut pg = Gguf::open(&suffix_p, Device::Gpu).unwrap().load_model().unwrap();
+    pg.exec_mode = ExecMode::Fast;
+    let pc = Gguf::open(&suffix_p, Device::Cpu).unwrap().load_model().unwrap();
+    let oracle_nan = full_axis_attn_weights_oracle_f32(
+        &p_emb, &p_norm, &p_wq, &p_wk, 32, 4, 2, 8, 1e-5, &[0, 1, 2], &[0, 1], Some(2),
     );
+    assert!(oracle_nan.iter().all(|&b| b == 0x7fc0_0000), "oracle must yield canonical NaN words");
+    let tap_pg = pg.attention_weights_at(&[0, 1, 2], &[0], &[0, 1], 1).unwrap()[0].clone().unwrap();
+    let tap_pc = pc.attention_weights_at(&[0, 1, 2], &[0], &[0, 1], 1).unwrap()[0].clone().unwrap();
+    assert_eq!((tap_pg.key_offset, tap_pc.key_offset), (0, 0));
+    assert_eq!(tap_pg.weights.shape(), &[4, 2, 3]);
+    assert_eq!(tap_pc.weights.shape(), &[4, 2, 3]);
+    assert_eq!(tap_pg.weights.to_bits().unwrap(), oracle_nan);
+    assert_eq!(tap_pc.weights.to_bits().unwrap(), oracle_nan);
+    // Same independent oracle on finite prefix `[0, 1]` confirms exact non-NaN full-axis weights.
+    let oracle_fin = full_axis_attn_weights_oracle_f32(
+        &p_emb, &p_norm, &p_wq, &p_wk, 32, 4, 2, 8, 1e-5, &[0, 1], &[0], None,
+    );
+    let tap_fin_g = pg.attention_weights_at(&[0, 1], &[0], &[0], 1).unwrap()[0].clone().unwrap();
+    assert_full_axis_masked_zero(&tap_fin_g, 4, &[0], 2);
+    assert_eq!(tap_fin_g.weights.to_bits().unwrap(), oracle_fin);
 
     let mut steered = Gguf::open(&dense_p, Device::Cpu).unwrap().load_model().unwrap();
     steered.steer = Some(ResidualSteer::new(0, PositionTarget::All, SteerOp::AddDirection {
@@ -337,16 +163,35 @@ fn nh_probes_taps_and_edits_0ulp() {
     assert_eq!(exact_logits_bits(&mc, &toks), orig_logits);
     assert_eq!(match &mc.nemotron_h.as_ref().unwrap().layers[0].mixer { NhMixer::Mamba(m) => lin_bits(&m.out_proj), _ => unreachable!() }, orig_m0);
 
+    // Resident NH MoE (latent & non-latent): 0-ULP GPU(Fast) == CPU(Exact) on moe_probed_exact
+    // (`idx`, `weights`, `expert_act`, `shared_act`) and post-block residuals, plus routed refusal.
     for p in [&moe_p, &lat_p] {
         let mut m = Gguf::open(p, Device::Cpu).unwrap().load_model().unwrap();
-        let tap = m.mlp_activations_at(&toks, &[2], Some(&qpos), 1).unwrap();
-        assert!(matches!(&tap[0].kind, MlpActivationKind::Moe { shared_act: Some(_), shared_gate: None, .. }));
+        let mut m_gpu = Gguf::open(p, Device::Gpu).unwrap().load_model().unwrap();
+        m_gpu.exec_mode = ExecMode::Fast;
+        let tap_c = m.mlp_activations_at(&toks, &[2], Some(&qpos), 1).unwrap();
+        let tap_g = m_gpu.mlp_activations_at(&toks, &[2], Some(&qpos), 1).unwrap();
+        let (
+            MlpActivationKind::Moe { idx: ic, weights: wc, expert_act: ac, shared_act: Some(sc), shared_gate: None },
+            MlpActivationKind::Moe { idx: ig, weights: wg, expert_act: ag, shared_act: Some(sg), shared_gate: None },
+        ) = (&tap_c[0].kind, &tap_g[0].kind) else { panic!("expected NH Moe tap with shared_act") };
+        assert_eq!(ig.to_bits().unwrap(), ic.to_bits().unwrap());
+        assert_eq!(wg.to_bits().unwrap(), wc.to_bits().unwrap());
+        assert_eq!(ag.to_bits().unwrap(), ac.to_bits().unwrap());
+        assert_eq!(sg.to_bits().unwrap(), sc.to_bits().unwrap());
+        let hs_mc = m.hidden_states_at_exact(&toks, &[0, 1, 2]).unwrap();
+        let hs_mg_ord = m_gpu.hidden_states_at(&toks, &[0, 1, 2]).unwrap();
+        let hs_mg_ex = m_gpu.hidden_states_at_exact(&toks, &[0, 1, 2]).unwrap();
+        for l in 0..3 {
+            assert_eq!(hs_mg_ord[l].to_bits().unwrap(), hs_mc[l].to_bits().unwrap());
+            assert_eq!(hs_mg_ex[l].to_bits().unwrap(), hs_mc[l].to_bits().unwrap());
+        }
         let mut s = WeightEditSession::new(&m).unwrap();
         let op = EditOp::ScaleExpertColumns { layer: 2, target: ExpertTarget::MoeDown, expert: 0, cols: vec![0], scale: 0.5 };
         assert_eq!(err_msg(s.apply(&mut m, &op).unwrap_err()), safe_err("layer.2.moe_down.expert.0"));
         s.set_allow_routed_experts(true);
         assert_eq!(err_msg(s.apply(&mut m, &op).unwrap_err()), NH_ROUTED_ERR);
-        assert_eq!(err_msg(locate_moe_expert_columns(&m, 2, ExpertTarget::MoeDown, &vec![1.0; 32], &tap[0], &tap[0], 2).unwrap_err()), NH_ROUTED_ERR);
+        assert_eq!(err_msg(locate_moe_expert_columns(&m, 2, ExpertTarget::MoeDown, &vec![1.0; 32], &tap_c[0], &tap_c[0], 2).unwrap_err()), NH_ROUTED_ERR);
         s.snapshot();
         s.apply(&mut m, &EditOp::ScaleColumns { layer: 2, target: ColumnTarget::SharedExpert, cols: vec![0, 1], scale: 0.5 }).unwrap();
         assert!(s.rollback(&mut m).unwrap());
@@ -374,6 +219,8 @@ fn lfm2_probes_taps_resident_moe_and_cow_gguf_0ulp() {
     let aw_g = mg.attention_weights_at(&toks, &[0, 1, 2, 3], &qpos, 1).unwrap();
     let aw_c = mc.attention_weights_at(&toks, &[0, 1, 2, 3], &qpos, 4).unwrap();
     assert!(aw_g[0].is_none() && aw_g[1].is_none() && aw_g[3].is_none());
+    assert_full_axis_masked_zero(aw_g[2].as_ref().unwrap(), 4, &qpos, toks.len());
+    assert_full_axis_masked_zero(aw_c[2].as_ref().unwrap(), 4, &qpos, toks.len());
     assert_eq!(aw_g[2].as_ref().unwrap().weights.to_bits().unwrap(), aw_c[2].as_ref().unwrap().weights.to_bits().unwrap());
 
     let ao_g = mg.attention_o_inputs_at(&toks, &[0, 1, 2, 3], Some(&qpos), 1).unwrap();
@@ -395,18 +242,20 @@ fn lfm2_probes_taps_resident_moe_and_cow_gguf_0ulp() {
     assert_eq!(err_msg(mc.mlp_activations_at(&toks, &[0], None, 1).err().unwrap()), "mlp_activations_at: layer 0 is Conv (no MLP/MoE sublayer)");
     assert_eq!(err_msg(mc.mlp_activations_at(&toks, &[2], None, 1).err().unwrap()), "mlp_activations_at: layer 2 is Attention (no MLP/MoE sublayer)");
 
+    // Both `hidden_states_at` and `hidden_states_at_exact` pinned Exact on Fast-configured GPU LFM2-MoE.
+    let hs_g_ord = mg.hidden_states_at(&toks, &[0, 1, 2, 3]).unwrap();
     let hs_g = mg.hidden_states_at_exact(&toks, &[0, 1, 2, 3]).unwrap();
+    let hs_c_ord = mc.hidden_states_at(&toks, &[0, 1, 2, 3]).unwrap();
     let hs_c = mc.hidden_states_at_exact(&toks, &[0, 1, 2, 3]).unwrap();
     mg.exec_mode = ExecMode::Exact;
-    for l in 0..4 { assert_eq!(hs_g[l].to_bits().unwrap(), hs_c[l].to_bits().unwrap()); }
+    for l in 0..4 {
+        assert_eq!(hs_g_ord[l].to_bits().unwrap(), hs_c[l].to_bits().unwrap());
+        assert_eq!(hs_g[l].to_bits().unwrap(), hs_c[l].to_bits().unwrap());
+        assert_eq!(hs_c_ord[l].to_bits().unwrap(), hs_c[l].to_bits().unwrap());
+    }
     assert_eq!(hs_c[3].to_bits().unwrap(), mc.hidden_states(&toks).unwrap().to_bits().unwrap());
     assert!(err_msg(mc.steerable_layers().unwrap_err()).contains("LFM2"));
     assert!(err_msg(mc.pre_mlp_states_at(&toks, &[1]).unwrap_err()).contains("LFM2"));
-
-    let off_lfm = Gguf::open(&lfm_p, Device::Gpu).unwrap().load_model_with_offload(
-        GgufLoadOptions::default(), &OffloadOptions { mode: OffloadMode::Layer, ..Default::default() },
-    ).unwrap();
-    assert_eq!(err_msg(off_lfm.mlp_activations_at(&toks, &[3], None, 1).err().unwrap()), "wsp: exact pre-down probes are not supported for offloaded LFM2 experts");
 
     // Default-frozen routed MoeDown -> opt-in resident LFM2 MoeDown + physical GGUF names + CoW roundtrip.
     let mut sess = WeightEditSession::new(&mc).unwrap();
@@ -419,11 +268,21 @@ fn lfm2_probes_taps_resident_moe_and_cow_gguf_0ulp() {
     assert!(sess.rollback(&mut mc).unwrap());
     assert_eq!(exact_logits_bits(&mc, &toks), orig_logits);
 
+    // Empty / rolled-back session must still enforce CoW `general.architecture` before staging.
+    let sentinel_p = work.join("sentinel.gguf");
+    let sentinel_bytes = b"SENTINEL_EXISTING_OUTPUT_MUST_STAY_BYTE_IDENTICAL";
+    std::fs::write(&sentinel_p, sentinel_bytes).unwrap();
+    assert_eq!(
+        err_msg(save_patched_gguf_cow(&nh_p, &sentinel_p, &mc, &sess).unwrap_err()),
+        "save_patched_gguf_cow: expected LFM2 general.architecture, got \"nemotron_h_moe\"",
+    );
+    assert_eq!(std::fs::read(&sentinel_p).unwrap(), sentinel_bytes);
+
     for op in [
         EditOp::ScaleColumns { layer: 0, target: ColumnTarget::LinearAttnOut, cols: vec![0, 5], scale: 0.5 },
         EditOp::ScaleColumns { layer: 1, target: ColumnTarget::DenseMlp, cols: vec![1, 3], scale: 0.75 },
         EditOp::ScaleAttentionHead { layer: 2, head: 1, scale: 0.5 },
-        moe_op,
+        moe_op.clone(),
     ] {
         sess.apply(&mut mc, &op).unwrap();
     }
@@ -439,8 +298,40 @@ fn lfm2_probes_taps_resident_moe_and_cow_gguf_0ulp() {
     let _rs = WeightEditSession::replay_edits_json_with_routed_experts(&mut mg, None, &edits_text, true).unwrap();
     assert_eq!(exact_logits_bits(&mg, &toks), edited_logits);
 
+    // Offloaded LFM2 fixture: probe, direct opt-in apply, and mixed replay all return pinned error
+    // and mixed replay leaves mapped spine targets untouched (zero detachment before prevalidation fails).
+    let off_gg = Gguf::open(&lfm_p, Device::Gpu).unwrap();
+    let mut off_lfm = off_gg.load_model_with_offload(
+        GgufLoadOptions::default(), &OffloadOptions { mode: OffloadMode::Layer, ..Default::default() },
+    ).unwrap();
+    if let NhMixer::Conv(c) = &mut off_lfm.nemotron_h.as_mut().unwrap().layers[0].mixer {
+        c.out_proj = Linear::Dense { w: off_gg.array("blk.0.shortconv.out_proj.weight").unwrap(), bias: None };
+        assert!(matches!(&c.out_proj, Linear::Dense { w, .. } if w.is_mapped_weight()));
+    }
+    assert_eq!(err_msg(off_lfm.mlp_activations_at(&toks, &[3], None, 1).err().unwrap()), LFM2_OFFLOAD_ERR);
+    let mut off_sess = WeightEditSession::new(&off_lfm).unwrap();
+    off_sess.set_allow_routed_experts(true);
+    assert_eq!(err_msg(off_sess.apply(&mut off_lfm, &moe_op).unwrap_err()), LFM2_OFFLOAD_ERR);
+    drop(off_sess);
+    assert_eq!(
+        err_msg(WeightEditSession::replay_edits_json_with_routed_experts(&mut off_lfm, None, &edits_text, true).err().unwrap()),
+        LFM2_OFFLOAD_ERR,
+    );
+    if let NhMixer::Conv(c) = &off_lfm.nemotron_h.as_ref().unwrap().layers[0].mixer {
+        assert!(matches!(&c.out_proj, Linear::Dense { w, .. } if w.is_mapped_weight()), "mapped spine target must stay mapped after refused replay");
+    }
+
     let mut nh_m = Gguf::open(&nh_p, Device::Cpu).unwrap().load_model().unwrap();
     let mut nh_s = WeightEditSession::new(&nh_m).unwrap();
+    nh_s.snapshot();
+    nh_s.apply(&mut nh_m, &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::LinearAttnOut, cols: vec![0], scale: 0.5 }).unwrap();
+    assert!(nh_s.rollback(&mut nh_m).unwrap());
+    assert_eq!(
+        err_msg(save_patched_gguf_cow(&lfm_p, &sentinel_p, &nh_m, &nh_s).unwrap_err()),
+        "save_patched_gguf_cow: expected Nemotron-H general.architecture, got \"lfm2moe\"",
+    );
+    assert_eq!(std::fs::read(&sentinel_p).unwrap(), sentinel_bytes);
+
     for op in [
         EditOp::ScaleColumns { layer: 0, target: ColumnTarget::LinearAttnOut, cols: vec![0, 2], scale: 0.5 },
         EditOp::ScaleColumns { layer: 1, target: ColumnTarget::AttnOut, cols: vec![1, 4], scale: 0.75 },
@@ -600,7 +491,7 @@ fn nh_frozen_denylist_cov_and_state_guards() {
     write_nh_gguf(&nh_moe_p, "MAE", true, false, 0xD402, None);
     write_lfm2_moe_gguf(&lfm_p, 0xD403);
     let nh_d = attach_w0_identity(&work, "nhd", Gguf::open(&nh_dense_p, Device::Cpu).unwrap().load_model().unwrap());
-    let nh_e = attach_w0_identity(&work, "nhe", Gguf::open(&nh_moe_p, Device::Cpu).unwrap().load_model().unwrap());
+    let mut nh_e = attach_w0_identity(&work, "nhe", Gguf::open(&nh_moe_p, Device::Cpu).unwrap().load_model().unwrap());
     let mut lfm = attach_w0_identity(&work, "lfm", Gguf::open(&lfm_p, Device::Cpu).unwrap().load_model().unwrap());
     let toks = [1u32, 4, 7, 10, 13, 16];
 
@@ -610,11 +501,17 @@ fn nh_frozen_denylist_cov_and_state_guards() {
     assert_eq!(build_cov_cache(&nh_d, &toks, None, &work.join("ok_nh.cov"), &[], &CovBuildConfig { target_mode: CovTargetMode::Auto, layers: None, skip_preflight: true, ..Default::default() }).unwrap().header.entries.len(), 1);
     assert_eq!(build_cov_cache(&lfm, &toks, None, &work.join("ok_lfm.cov"), &[], &CovBuildConfig { target_mode: CovTargetMode::Auto, layers: None, skip_preflight: true, ..Default::default() }).unwrap().header.entries.len(), 5);
 
-    // state.rs `num_experts_at_layer` validation on LFM2-MoE (session.json save/load roundtrip).
+    // state.rs `num_experts_at_layer`: LFM2-MoE accepts `ExpertDown`, Nemotron-H MoE refuses it.
     let mut sess = WeightEditSession::new(&lfm).unwrap();
     sess.set_allow_routed_experts(true);
     let _ = sess.commit_direction(3, TensorTarget::ExpertDown(3), &normalize_f64(&vec![1.0_f64; 32]).unwrap()).unwrap();
     let state_p = work.join("lfm_state.json");
     sess.save_state(&lfm, &state_p).unwrap();
     assert_eq!(WeightEditSession::load_state_with_routed_experts(&mut lfm, &state_p, true).unwrap().edit_count(), 0);
+
+    let mut nh_sess = WeightEditSession::new(&nh_e).unwrap();
+    let _ = nh_sess.commit_direction(2, TensorTarget::ExpertDown(0), &normalize_f64(&vec![1.0_f64; 32]).unwrap()).unwrap();
+    let nh_state_p = work.join("nh_state.json");
+    nh_sess.save_state(&nh_e, &nh_state_p).unwrap();
+    assert!(WeightEditSession::load_state_with_routed_experts(&mut nh_e, &nh_state_p, true).is_err());
 }
