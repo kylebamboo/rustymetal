@@ -132,7 +132,9 @@ Incremental decoding goes through a cache: create one with `rx_cache_new(model, 
 `model.new_cache()`), call `rx_model_forward(model, cache, tokens, n, last_only, &logits)` with the prompt
 and then one token at a time; each call appends its tokens to the cache and returns the logits as an
 `Array` handle (only the last position's row when `last_only`). `rx_model_generate_greedy` runs a whole
-greedy generation on a fresh internal cache and returns token ids.
+greedy generation on a fresh internal cache and returns token ids. Its output
+capacity must be at least `max_new_tokens`, even if generation stops early.
+[Greedy generation ABI](../crates/capi/src/models.rs)
 
 ### Sampled generation
 
@@ -141,7 +143,7 @@ sampler chain (`docs/FP_CONTRACT_SAMPLING_EXT.md`) on a fresh internal cache. `r
 mirrors `SamplerChainParams` field for field (temperature, `top_k`, `top_p`, `min_keep`, `min_p`,
 `typical_p`, `top_n_sigma`, repeat / frequency / presence penalties with `repeat_last_n`, DRY
 multiplier / base / allowed length / `dry_penalty_last_n` / sequence breakers, XTC probability /
-threshold, Mirostat 0 or 2 with `tau` / `eta`), plus `seed`, `max_new_tokens` and stop token ids. `struct_size` above 64 KiB is refused (`RX_ERR_INVALID_ARGUMENT`) in both `rx_sampler_params_default` and `rx_model_generate`. The size query (`out_tokens == NULL`, `capacity == 0`) also resolves the model handle. The
+threshold, Mirostat 0 or 2 with `tau` / `eta`), plus `seed`, `max_new_tokens` and stop token ids. The
 tokens are exactly those of the Rust call
 
 ```rust
@@ -154,12 +156,18 @@ where `breakers` come from `dry_breakers_from_tokenizer(dry_tokenizer, dry_seque
 otherwise. With the defaults (temperature 0) it equals `rx_model_generate_greedy`.
 
 The struct is versioned by its leading `struct_size` field. Always initialise it with
-`rx_sampler_params_default(&p, sizeof p)` before overriding fields. The library refuses a size below
-v1 (144 bytes, `RX_ERR_INVALID_ARGUMENT`), a non-zero `reserved` field, and a larger struct (from a newer
-header) whose bytes past the fields it knows are not zero (`RX_ERR_UNSUPPORTED`). Later versions
-only append fields whose zero value means "default". The output needs `capacity >= max_new_tokens`.
-`out == NULL && capacity == 0` is a size query: it validates the parameters and returns
-`max_new_tokens` in `out_len` without generating.
+`rx_sampler_params_default(&p, sizeof p)` before overriding fields. Both the initializer and
+`rx_model_generate` require a size from 144 through 65,536 bytes, inclusive. Sizes outside this
+range return `RX_ERR_INVALID_ARGUMENT`. The initializer writes the supplied size and zeroes the
+bytes after the v1 layout. Generation returns `RX_ERR_INVALID_ARGUMENT` for a nonzero `reserved`
+field or `RX_ERR_UNSUPPORTED` for a nonzero byte after the v1 layout. Later versions only append
+fields whose zero value means "default".
+
+Generation needs `capacity >= max_new_tokens`. For a size query, pass `out == NULL` and
+`capacity == 0`. The query validates the sampler fields and the prompt and stop-token slices,
+and resolves the model handle and any nonzero `dry_tokenizer` handle. It then returns
+`max_new_tokens` in `out_len` without generating or tokenizing DRY sequence breakers.
+[Sampled generation ABI](../crates/capi/src/generate.rs)
 
 Python: `model.generate(prompt, max_new_tokens, rx.SamplerParams(temperature=0.8, top_k=40, seed=7),
 stop_tokens=..., dry_tokenizer=tok, dry_sequence_breakers=[...])`.
@@ -183,9 +191,9 @@ A path to a single PEFT file (`adapter_model.safetensors`, `adapter_config.json`
 model computes, so a `KvCache` made earlier holds keys and values from the old weights. Every model
 carries an epoch that these changes advance and every cache records the epoch it was created at;
 `rx_model_forward` with an older cache returns `RX_ERR_INVALID_ARGUMENT` ("stale KV cache") and the
-caller frees it and creates a new one with `rx_cache_new`. A cache also only works with the model
-handle it was created for. Setting the same exec mode, or detaching when nothing is attached, does not
-invalidate caches.
+caller frees it and creates a new one with `rx_cache_new`. A cache used with a different model
+handle also returns `RX_ERR_INVALID_ARGUMENT` before forward runs. Setting the same exec mode,
+or detaching when nothing is attached, does not invalidate caches.
 
 **Panics during an update.** If a LoRA load or exec-mode update panics (reported as `RX_ERR_INTERNAL`),
 the model's lock is poisoned and its weights may be half-modified: every call except

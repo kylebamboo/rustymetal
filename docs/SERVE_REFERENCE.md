@@ -159,6 +159,18 @@ An oversized body returns HTTP 413 `invalid_request_error` before the reader con
 chunk that exceeds the limit. The limit includes the JSON and base64 text in image requests. The
 read deadline spans headers and body. Expiry returns HTTP 408 `request_timeout`.
 
+### Ollama request validation
+
+For `/api/chat` and `/api/generate`, a supplied `options` value must be an object
+or `null`. `options.num_predict` accepts a nonnegative integer, `-1` or `-2`. Both
+negative values set the generation limit to the server context size. `think`
+accepts booleans or the case-insensitive levels `low`, `medium`, `high` and
+`max`. `format` accepts `"json"`, an inline JSON Schema object, an empty string,
+or `null`. `/api/embed` accepts a string or a nonempty array of strings in
+`input` (`prompt` is a fallback field). These endpoints return HTTP 400 for
+invalid UTF-8, malformed JSON, or invalid values for these request fields.
+[Ollama request parsers](../crates/rustymetal/src/serve/ollama.rs)
+
 ### Anthropic token counting
 
 `POST /v1/messages/count_tokens` renders and tokenizes the prompt using the same message and tool
@@ -180,7 +192,7 @@ Chat endpoints fill each omitted sampler field from five layers (`crates/rustyme
 
 L2–L4 apply on `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/responses`, and Ollama `POST /api/chat`. `POST /v1/completions` and Ollama `POST /api/generate` use L1 over L5 only. A chat request that sets `temperature` to `0` (including `-0`) does the same for every omitted field, so an explicit greedy request does not inherit a preset `top_p` or penalty. `min_keep`, `top_n_sigma`, `typical_p`, `xtc_*`, `dry_*`, and `mirostat*` stay request-only over L5.
 
-Thinking selects the L4 row and stays on unless turned off. On OpenAI chat, request `chat_template_kwargs` wins, then top-level `enable_thinking`, then top-level `reasoning_effort`, then `--chat-template-kwargs`. A false `enable_thinking`, or `reasoning_effort` / `reasoning_strength` of `off` or `none`, selects the non-thinking row. Anthropic `thinking.type` of `disabled` or `enabled` overrides that. Ollama `/api/chat` uses `think: false` for the non-thinking row and `think: true` or `"low"` / `"medium"` / `"high"` for the thinking row. `--no-arch-sampling-defaults` (`arch_sampling_defaults: false`) drops L3 and L4. L2 still applies.
+Thinking selects the L4 row and stays on unless turned off. On OpenAI chat, request `chat_template_kwargs` wins, then top-level `enable_thinking`, then top-level `reasoning_effort`, then `--chat-template-kwargs`. A false `enable_thinking`, or `reasoning_effort` / `reasoning_strength` of `off` or `none`, selects the non-thinking row. Anthropic `thinking.type` of `disabled` or `enabled` overrides that. Ollama `/api/chat` uses `think: false` for the non-thinking row and `think: true` or any [supported thinking level](#ollama-request-validation) for the thinking row. `--no-arch-sampling-defaults` (`arch_sampling_defaults: false`) drops L3 and L4. L2 still applies.
 
 | `sampling_defaults.arch` | Tag match | Thinking | Non-thinking |
 |---|---|---|---|
@@ -207,6 +219,15 @@ Thinking selects the L4 row and stays on unless turned off. On OpenAI chat, requ
 ## OpenAI Responses API
 
 `POST /v1/responses` (+ `POST /v1/responses/input_tokens`): the request is translated onto the chat path (same rendering, tools, grammar, sampler extras). `input` is a string or `message` / `function_call` / `function_call_output` / `reasoning` items. Also supported: `instructions`, function `tools` (`strict` defaults to false), `tool_choice`, `max_output_tokens`, `text.format` (`text`/`json_object`/`json_schema`), and `reasoning.effort` (`none` disables thinking). Output items are `reasoning` (`reasoning_text`), `message` and `function_call`. Hitting `max_output_tokens` gives `status: "incomplete"`. Streaming sends typed `response.*` SSE events with `sequence_number`, ending in `response.completed`, `response.incomplete` or `response.failed`. Nothing is stored: `store` is reported as false, and `previous_response_id`, `conversation` and `background` return 400.
+
+Both Responses endpoints run the same request preparation. The token count
+endpoint returns `{"object":"response.input_tokens","input_tokens":N}` with the
+rendered prompt length before generation's context-fit checks. A history
+`function_call` takes string `call_id` and `name` fields and string or object
+`arguments`. A `function_call_output` takes a string `call_id` and string or
+array `output`. Invalid history item shapes and a `json_schema` format with no `schema`
+return HTTP 400 `invalid_request_error` on either endpoint.
+[Responses request preparation](../crates/rustymetal/src/serve/responses.rs)
 
 ## Speculative decoding
 

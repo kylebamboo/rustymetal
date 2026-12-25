@@ -111,7 +111,7 @@ MLA latent size included). Once loaded, a model reserves `weights + slots × KV(
 
 | Request | Reply |
 |---|---|
-| `POST /models/load` (`/v1/models/load`) `{"model": "alias"}` | `200 {"status":"loaded","model","memory_bytes"}`; `404 model_not_found`; `507 insufficient_memory` if the model exceeds the budget alone or cannot fit after evicting every unpinned model; `500` if loading fails (the model is then `unhealthy`) |
+| `POST /models/load` (`/v1/models/load`) `{"model": "alias"}` | `200 {"status":"loaded","model","memory_bytes"}`. A missing, empty or non-string `model`, or a failed model memory estimate, returns `400 invalid_request_error`. An unknown alias returns `404 model_not_found`. A model that cannot fit the budget returns `507 insufficient_memory`. A failure during model load or attach returns `500 server_error` and marks the model `unhealthy`. |
 | `POST /models/unload` (`/v1/models/unload`) `{"model": "alias"}` | Drains the model (no new jobs; queued ones are answered), then drops its weights and KV: `200 {"status":"unloaded","model"}`; `409 conflict_error` while it is loading |
 
 When a load does not fit, ready unpinned models loaded from a path are evicted, idle ones first, then
@@ -186,3 +186,8 @@ Slot files and the `--cache-disk` prompt cache are keyed per model: the router s
 persistence identity from the model file and its startup adapters (in-memory Rust API models: their
 alias), so two models of the same shape sharing a directory never reuse each other's KV. See
 [SERVE_PERSISTENCE.md](SERVE_PERSISTENCE.md).
+
+For a model with prefix reuse enabled, failure to open its configured
+`cache_disk` directory during attachment returns HTTP 500 `server_error`.
+Correct the directory and retry the load.
+[Load and eviction](#memory-budget-loading-and-eviction) · [Disk cache validation](SERVE_PERSISTENCE.md#persistent-prompt-cache---cache-disk-dir)

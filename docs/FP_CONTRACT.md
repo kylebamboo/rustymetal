@@ -132,6 +132,10 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
+- **Fast dense GGUF `mm32` prefill (`gguf_mm_t1.metal`):** The `32 × 64` tile uses
+  `BK = 32`, 128 threads, and 7,680 B of static threadgroup SRAM. Four simdgroups
+  drain two `8 × 32` strips each through scratch that aliases the staging arrays.
+  [GGUF `mm32` contract](fp-contract/quant.md#t1-dense-gguf-mm32-prefill)
 - **Fast dense GGUF `mm64` (`BK = 32`) and fused `mm64_act` prefill (`gguf_mm64_t1.metal`):**
   Eligible Fast dense GGUF matmuls use `mm64` at or above `t1_gemm_mm64_min_m`
   (32 rows by default) when split-K is not selected.
@@ -289,7 +293,8 @@ Exact CPU latent KV views and Fast split-K NaN propagation through the vector an
 
 [Fast split-K Radix-Trunk MMA](fp-contract/attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
 covers T1 dispatch, the trunk and tail partials, and the ordered merge. [GLM-5 DSA indexer, looped decoder, and MTP](FP_CONTRACT_GLM5.md)
-covers DeepSeek2 GGUF promotion and indexer validation, query-LoRA inputs, causal top-k, index sharing, loop gates, and streaming conversion.
+covers DeepSeek2 GGUF promotion, DSA geometry and metadata refusals, query-LoRA inputs, causal top-k,
+index sharing, loop gates, and streaming conversion.
 
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
@@ -387,7 +392,8 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
 T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, and zero-KV readout: [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, pre-decode context admission, and modality-specific handles in the shared projector cache. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
-[FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) (§6 MoE placement, §7 lookahead). The numerical statements live in that file.
+[FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) covers MoE placement (§6) and
+lookahead eligibility and scoring (§7).
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
 

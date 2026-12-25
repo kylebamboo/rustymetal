@@ -240,6 +240,9 @@ The dense GGUF `mm64` and fused `mm64_act` use `BK = 32`, 128 threads, and 10,24
 static threadgroup memory per group. Both use the Q6_K 32-wide tile cache alongside the
 GGUF `mm32` kernels. The dense GGUF `mm16`, `mm16_sk`, and `mm16_act` kernels and the
 MoE GGUF `mm64` use the 64-wide cache.
+Dense GGUF `mm32` uses 7,680 B of static threadgroup memory per group. Its
+simdgroup-local output scratch aliases the input staging arrays.
+[GGUF `mm32` contract](fp-contract/quant.md#t1-dense-gguf-mm32-prefill)
 [GGUF matmul contract](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill) · [Q6_K layout](QUANT_LAYOUT.md)
 
 The MoE prefill and Q4_0 decode changes in `25db3751` and `a0fb809f` have kernel timings on M3 Ultra.

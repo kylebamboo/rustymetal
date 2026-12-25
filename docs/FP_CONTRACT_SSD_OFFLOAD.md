@@ -251,6 +251,10 @@ numerical output and `MoeSlotDirectory` state:
     scores under `f64::total_cmp`.
   - `LookaheadRouterWeights::validate()` rejects `num_experts > u16::MAX` fail-closed with:
     `moe_lookahead: num_experts ({n}) exceeds u16::MAX`.
+  - The model attachment path adds a router to the predictor only for a rank-2,
+    row-major dense float weight with at most `u16::MAX` experts. If no router
+    qualifies, it returns without enabling lookahead. Expert offloading can still run.
+    [Router attachment](../crates/rustymetal/src/moe_store/lookahead_attach.rs)
 - **Schedule & Adaptive Throttling:**
   - `resolve_lookahead_target` walks the logical execution schedule up to `max_hop_distance = 2`,
     following the configured core range and pass count for `inkling2_loop` and `glm_loop`

@@ -420,6 +420,22 @@ three dtypes) and the dedicated Q8_0 and NVFP4 QMV, add, and activation pipeline
 [Staging and spill tests](../../crates/kernels/tests/t1_deq_tiles_spill.rs),
 [dense tests](../../crates/rustymetal/tests/fast_t1_gguf/deq_tiles.rs)
 
+### T1 dense GGUF `mm32` prefill
+
+`t1_gguf_mm32` uses 128 threads arranged in a 2 × 2 simdgroup grid for
+`BM = 32, BN = 64, BK = 32`. It stages activations and dequantized weights in
+`half` with a stride of 40 elements and accumulates in `f32` across ascending
+K slices. The two staging arrays use 7,680 B of static threadgroup memory.
+
+Each simdgroup drains its `16 × 32` output in two `8 × 32` strips using
+`Cs_sg[4][8][36]`. The 4,608 B of padded `f32` scratch aliases the staging
+arrays. A simdgroup barrier makes each strip visible before its lanes drain it,
+and another separates the first drain from the second strip's writes. The
+epilogue narrows once. It uses `vec<T, 4>` when the full N tile and current
+eight-row strip fit, and the batch output offset and N stride are multiples
+of four elements. Otherwise it uses bounds-checked scalar stores.
+[Metal implementation](../../crates/kernels/src/msl/fast/gguf_mm_t1.metal)
+
 ### T1 dense GGUF `mm64` and fused `mm64_act` prefill
 
 `gguf_mm64_t1.metal` implements two `ExecMode::Fast`-only (`T1`) `BM = 64, BK = 32, NSG = 4`
@@ -484,5 +500,11 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
   and scalar (`N=37`) epilogues for SwiGLU and GeGLU in `F16` and `BF16`; cross-tier (`T1 Fast`
   vs `T2 Exact`) checks are tolerance-bounded (`tests/fast_t1_gguf/gguf_mm64.rs`,
   `tests/fast_t1_gguf/gguf_mm64_act.rs`, `tests/fast_t1_gguf/gguf_core.rs`).
-  All 132 `t1_gguf_mm64[_act]_*` pipelines lock `static_threadgroup_memory_length == 10,240 B` and
-  `kernelRegisterSpill == 0` (`crates/kernels/tests/t1_mm64_6kib.rs`, `spillcheck --include-gemm`).
+  The dense `mm32` and `mm64` regressions cover all 22 T1 formats in F32, F16 and BF16,
+  including aligned and ragged output tiles, repeat bit equality and tolerance-bounded
+  comparisons against Exact. [Dense and fused regressions](../../crates/rustymetal/tests/fast_t1_gguf/gguf_mm64_act.rs)
+  The pipeline test checks a SIMD width of 32, capacity for a 128-thread launch,
+  `static_threadgroup_memory_length == 10,240 B` and `kernelRegisterSpill == 0` across all
+  132 `t1_gguf_mm64[_act]_*` pipelines. It also checks 7,680 B and zero register spills for
+  the F16 `mm32` pipelines for Q4_K, Q6_K and Q8_0.
+  [Pipeline tests](../../crates/kernels/tests/t1_mm64_6kib.rs)
