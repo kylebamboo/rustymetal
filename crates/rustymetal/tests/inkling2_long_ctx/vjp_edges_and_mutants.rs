@@ -218,6 +218,16 @@ fn rel_sink_attention_vjp_edges_and_pinned_errors() -> Result<()> {
             err.to_string(),
             "invalid argument: rel_sink_attention VJP shape mismatch: Q [1, 2, 1, 16], K [1, 2, 1, 16], V [1, 2, 1, 16], rel_table [1, 2, 1, 3], g [1, 2, 1, 16], tk=2, extent=2"
         );
+
+        let k = Array::from_slice(&[0.1f32; 2 * 128 * 16], &[1, 2, 128, 16], Device::Cpu)?;
+        let v = k.clone();
+        let err = rel_sink_attention_vjp(&q, &k, &v, &rt, &g, 129, 128, 4, 2, [true; 4])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "expected InvalidArgument, got {err:?}");
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: rel_sink_attention VJP shape mismatch: Q [1, 2, 1, 16], K [1, 2, 128, 16], V [1, 2, 128, 16], rel_table [1, 2, 1, 3], g [1, 2, 1, 16], tk=129, extent=2"
+        );
     }
     Ok(())
 }

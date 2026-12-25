@@ -39,6 +39,8 @@ struct TileSpec {
 
 /// Query-row chunked 0-ULP VJP for [`crate::array::Prim::RelSinkAttention`].
 ///
+/// The flat K/V stores must have capacity for all `tk` rows.
+///
 /// `need = [need_q, need_k, need_v, need_rel_table]` gates construction on the autodiff `active`
 /// set so inactive inputs return `None` without allocating dead backward subgraphs.
 #[allow(clippy::too_many_arguments)]
@@ -53,6 +55,24 @@ pub fn rel_sink_attention_vjp(
     window: u32,
     extent: u32,
     need: [bool; 4],
+) -> Result<Vec<Option<Array>>> {
+    rel_sink_attention_vjp_impl(q, k_store, v_store, rel_table, g, tk, offset, window, extent, need, false)
+}
+
+/// Autodiff may pass `allow_ring = true` for a validated `Prim::RelSinkAttention`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rel_sink_attention_vjp_impl(
+    q: &Array,
+    k_store: &Array,
+    v_store: &Array,
+    rel_table: &Array,
+    g: &Array,
+    tk: usize,
+    offset: u32,
+    window: u32,
+    extent: u32,
+    need: [bool; 4],
+    allow_ring: bool,
 ) -> Result<Vec<Option<Array>>> {
     let shape_err = || {
         Error::InvalidArgument(format!(
@@ -75,6 +95,7 @@ pub fn rel_sink_attention_vjp(
     let dt = q.dtype();
     if bk != b
         || dk != d
+        || (!allow_ring && cap < tk)
         || v_store.shape() != [b, hkv, cap, d]
         || rel_table.shape() != [b, h, tq, rt_w]
         || g.shape() != [b, h, tq, d]
