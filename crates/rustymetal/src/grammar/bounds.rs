@@ -1,12 +1,13 @@
 //! Exact, fail-closed GBNF builders for JSON Schema `minLength`/`maxLength` (strings) and
 //! `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum` (integers & integer-endpoint numbers).
 
+use super::decimal_bound::{ExactDecimalBound, parse_exact_decimal};
 use crate::json::Json;
 use crate::{Error, Result};
 use std::fmt::Write as _;
 
 const MAX_STR_BOUND: usize = 65_536;
-const MAX_SAFE_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+const MAX_SAFE_NON_INT_BOUND: u64 = 9_007_199_254_740_992; // 2^53
 
 pub(super) const BOUND_KEYWORDS: &[&str] = &[
     "minLength",
@@ -150,42 +151,34 @@ fn parse_len_bound(schema: &Json, key: &str) -> Result<Option<usize>> {
 }
 
 /// Parse a JSON Schema numeric bound for `"type": "integer"` directly into an exact inclusive
-/// `i64` bound without `f64` precision loss on `|n| >= 2^53`.
+/// `i64` bound.
 fn parse_int_bound(schema: &Json, key: &str, is_min: bool, exclusive: bool) -> Result<Option<i64>> {
     let Some(v) = schema.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    if let Json::Number(n) = v
-        && let Some(i) = n.as_i64()
-    {
-        let eff = match (is_min, exclusive) {
-            (true, true) => i.checked_add(1).ok_or_else(|| {
-                Error::Unsupported(format!("JSON Schema: {key:?} ({i}) overflows i64"))
-            })?,
-            (false, true) => i.checked_sub(1).ok_or_else(|| {
-                Error::Unsupported(format!("JSON Schema: {key:?} ({i}) underflows i64"))
-            })?,
-            _ => i,
-        };
-        return Ok(Some(eff));
-    }
-    let f = v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
-        Error::InvalidArgument(format!("JSON Schema: {key:?} must be a finite number"))
-    })?;
-    if f.abs() >= MAX_SAFE_F64_INT {
-        return Err(Error::Unsupported(format!(
-            "JSON Schema: {key:?} ({f}) exceeds exact i64 precision"
-        )));
-    }
+    let Json::Number(n) = v else {
+        return Err(Error::InvalidArgument(format!("JSON Schema: {key:?} must be a finite number")));
+    };
+    let raw = n.as_str();
+    let i = match n.as_i64() {
+        Some(i) => i,
+        None => match parse_exact_decimal(raw, MAX_SAFE_NON_INT_BOUND) {
+            ExactDecimalBound::Int(i) => i,
+            // Fractional endpoints round the same way for inclusive and exclusive bounds.
+            ExactDecimalBound::Frac { floor, ceil } => return Ok(Some(if is_min { ceil } else { floor })),
+            ExactDecimalBound::OutOfRange => return Err(Error::Unsupported(format!(
+                "JSON Schema: {key:?} ({raw}) exceeds exact i64 precision"
+            ))),
+        },
+    };
     let eff = match (is_min, exclusive) {
-        (true, false) => f.ceil() as i64,
-        (true, true) => (f.floor() as i64).checked_add(1).ok_or_else(|| {
-            Error::Unsupported(format!("JSON Schema: {key:?} overflows i64"))
+        (true, true) => i.checked_add(1).ok_or_else(|| {
+            Error::Unsupported(format!("JSON Schema: {key:?} ({i}) overflows i64"))
         })?,
-        (false, false) => f.floor() as i64,
-        (false, true) => (f.ceil() as i64).checked_sub(1).ok_or_else(|| {
-            Error::Unsupported(format!("JSON Schema: {key:?} underflows i64"))
+        (false, true) => i.checked_sub(1).ok_or_else(|| {
+            Error::Unsupported(format!("JSON Schema: {key:?} ({i}) underflows i64"))
         })?,
+        _ => i,
     };
     Ok(Some(eff))
 }
@@ -196,26 +189,22 @@ fn parse_exact_number_int_bound(schema: &Json, key: &str) -> Result<Option<i64>>
     let Some(v) = schema.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    if let Json::Number(n) = v
-        && let Some(i) = n.as_i64()
-    {
+    let Json::Number(n) = v else {
+        return Err(Error::InvalidArgument(format!("JSON Schema: {key:?} must be a finite number")));
+    };
+    if let Some(i) = n.as_i64() {
         return Ok(Some(i));
     }
-    let f = v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
-        Error::InvalidArgument(format!("JSON Schema: {key:?} must be a finite number"))
-    })?;
-    if f.abs() >= MAX_SAFE_F64_INT {
-        return Err(Error::Unsupported(format!(
-            "JSON Schema: {key:?} ({f}) exceeds supported i64 bound range"
-        )));
+    let raw = n.as_str();
+    match parse_exact_decimal(raw, MAX_SAFE_NON_INT_BOUND) {
+        ExactDecimalBound::Int(i) => Ok(Some(i)),
+        ExactDecimalBound::Frac { .. } => Err(Error::Unsupported(format!(
+            "JSON Schema: non-integer fractional {key:?} ({raw}) on \"number\" is not supported (fail-closed contract)"
+        ))),
+        ExactDecimalBound::OutOfRange => Err(Error::Unsupported(format!(
+            "JSON Schema: {key:?} ({raw}) exceeds supported i64 bound range"
+        ))),
     }
-    let norm = if f == 0.0 { 0.0 } else { f };
-    if norm.fract() != 0.0 {
-        return Err(Error::Unsupported(format!(
-            "JSON Schema: non-integer fractional {key:?} ({norm}) on \"number\" is not supported (fail-closed contract)"
-        )));
-    }
-    Ok(Some(norm as i64))
 }
 
 fn next_name(counter: &mut usize, prefix: &str) -> String {

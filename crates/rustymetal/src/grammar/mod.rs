@@ -5,6 +5,7 @@
 mod bounds;
 pub mod cache;
 pub mod compose;
+mod decimal_bound;
 mod dfa;
 mod dfa_arena;
 mod draft_probe;

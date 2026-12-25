@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use rustymetal::Error;
 use rustymetal::gguf::{ArrayValue, Header, Value};
 use rustymetal::grammar::{ForcedProbe, Grammar, GrammarPdaState, VocabByteTrie, compile_gbnf, compile_json_schema};
 use rustymetal::json;
@@ -167,4 +168,108 @@ fn bounded_string_masks_exact_with_threads_sharing_one_grammar() {
             s.spawn(move || check_trace(g, trie, nv, t.as_bytes()));
         }
     });
+}
+
+fn assert_unsupported_bound(schema: &str, expected: &str) {
+    let err = compile_json_schema(&json::parse(schema).unwrap()).expect_err("schema compiled");
+    assert!(matches!(&err, Error::Unsupported(message) if message == expected), "{schema}: {err}");
+}
+
+fn assert_numeric_bound(schema: &str, accepted: &[&str], rejected: &[&str]) {
+    let grammar = compile_json_schema(&json::parse(schema).unwrap()).unwrap();
+    let start = grammar.start_state().unwrap();
+    for (values, expected) in [(accepted, true), (rejected, false)] {
+        for value in values {
+            let accepting = start.step_bytes(value.as_bytes()).unwrap().is_some_and(|state| state.is_accepting());
+            assert_eq!(accepting, expected, "{schema}: {value}");
+        }
+    }
+}
+
+#[test]
+fn schema_number_refuses_a_fractional_minimum_that_rounds_to_an_integer() {
+    for (key, raw) in [
+        ("minimum", "1.0000000000000001"),
+        ("maximum", "0.99999999999999999"),
+        ("exclusiveMinimum", "-1.0000000000000001"),
+        ("exclusiveMaximum", "1e-400"),
+        ("minimum", "-1e-400"),
+    ] {
+        assert_unsupported_bound(
+            &format!(r#"{{"type":"number","{key}":{raw}}}"#),
+            &format!("JSON Schema: non-integer fractional {key:?} ({raw}) on \"number\" is not supported (fail-closed contract)"),
+        );
+    }
+}
+
+#[test]
+fn schema_number_enforces_exact_integer_valued_decimals() {
+    for (raw, endpoint, below, above) in [
+        ("1.0000000000000000", "1", "0.9", "1.1"),
+        ("-0.0", "0", "-0.1", "0.1"),
+        ("0e9999999999", "0", "-0.1", "0.1"),
+        ("-0.0e-9999999999999999999999999999999999999999", "0", "-0.1", "0.1"),
+        ("1.5e1", "15", "14.9", "15.1"),
+        ("100e-2", "1", "0.9", "1.1"),
+        ("0.00100E+003", "1", "0.9", "1.1"),
+    ] {
+        assert_numeric_bound(
+            &format!(r#"{{"type":"number","minimum":{raw},"maximum":{raw}}}"#),
+            &[endpoint],
+            &[below, above],
+        );
+    }
+}
+
+#[test]
+fn schema_integer_rounds_fractional_bounds_exactly() {
+    for (schema, accepted, rejected) in [
+        (r#"{"type":"integer","minimum":1.0000000000000001,"maximum":2}"#, &["2"][..], &["1"][..]),
+        (r#"{"type":"integer","minimum":0,"maximum":0.99999999999999999}"#, &["0"][..], &["1"][..]),
+        (r#"{"type":"integer","minimum":1e-400,"maximum":1}"#, &["1"][..], &["0"][..]),
+        (r#"{"type":"integer","minimum":-1,"maximum":-1e-400}"#, &["-1"][..], &["0"][..]),
+        (
+            r#"{"type":"integer","minimum":-1,"maximum":-1e-9999999999999999999999999999999999999999}"#,
+            &["-1"][..],
+            &["0"][..],
+        ),
+        (
+            r#"{"type":"integer","exclusiveMinimum":0.99999999999999999,"exclusiveMaximum":2.0000000000000001}"#,
+            &["1", "2"][..],
+            &["0", "3"][..],
+        ),
+        (
+            r#"{"type":"integer","exclusiveMinimum":0.5e1,"exclusiveMaximum":700e-2}"#,
+            &["6"][..],
+            &["5", "7"][..],
+        ),
+        (
+            r#"{"type":"integer","minimum":9007199254740991,"maximum":9007199254740991.99}"#,
+            &["9007199254740991"][..],
+            &["9007199254740992"][..],
+        ),
+    ] {
+        assert_numeric_bound(schema, accepted, rejected);
+    }
+}
+
+#[test]
+fn schema_numeric_bounds_report_exact_out_of_range_text() {
+    for raw in ["9.007199254740992e15", "-9007199254740992.01", "1e99999999999999999999", "1e9999999999999999999999999999999999999999"] {
+        for (ty, reason) in [("number", "supported i64 bound range"), ("integer", "exact i64 precision")] {
+            assert_unsupported_bound(
+                &format!(r#"{{"type":"{ty}","maximum":{raw}}}"#),
+                &format!("JSON Schema: \"maximum\" ({raw}) exceeds {reason}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_numeric_bounds_reject_non_numbers() {
+    for ty in ["integer", "number"] {
+        let schema = json::parse(&format!(r#"{{"type":"{ty}","minimum":"1"}}"#)).unwrap();
+        let err = compile_json_schema(&schema).expect_err("schema compiled");
+        assert!(matches!(&err, Error::InvalidArgument(message) if message == "JSON Schema: \"minimum\" must be a finite number"), "{err}");
+    }
 }
