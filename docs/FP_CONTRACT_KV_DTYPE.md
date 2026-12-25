@@ -11,11 +11,11 @@ stores every cached key and value in a **store dtype**, rounded on write and wid
 read. Activations, queries, scores, probabilities, outputs and every intermediate rounding of
 attention stay f32.
 
-| `KvCacheConfig::store_dtype` (`--kv-dtype`) | f32 activations, unquantised | f32, quantised (Q8/Q4) | bf16 / f16 activations |
-|---|---|---|---|
-| `None` (`default`) | **bf16 (the default)** | packed rows (no store dtype) | the activation dtype |
-| `Some(F32)` (`f32`) | f32: the f32 cache (opt-in) | packed rows | refused |
-| `Some(BF16)` / `Some(F16)` (`bf16` / `f16`) | bf16 / f16 | **refused** (rule below) | the activation dtype if equal, else refused |
+| `KvCacheConfig::store_dtype` (`--kv-dtype`) | f32 activations, unquantised | f32, sealed KV (`SealedTq4`/`TqK4V2`/`TqK3V2`) | f32, affine/legacy quant (`Q8`/`Q4`/`Tq4`/`TqK8V4`) | bf16 / f16 activations |
+|---|---|---|---|---|
+| `None` (`default`) | **bf16 (the default)** | **bf16** (sinks, tail, SWA) | packed rows (no store dtype) | the activation dtype |
+| `Some(F32)` (`f32`) | f32: the f32 cache (opt-in) | **refused** | packed rows | refused |
+| `Some(BF16)` / `Some(F16)` (`bf16` / `f16`) | bf16 / f16 | bf16 / f16 (sinks, tail, SWA) | **refused** (rule below) | the activation dtype if equal, else refused |
 
 - **A documented definition change (2026-12-12).** Before it, the default stored f32 under f32
   activations; now it stores bf16 (`kvcache::DEFAULT_F32_STORE`), so the default logits of an
@@ -32,15 +32,21 @@ attention stay f32.
   with the f32 store (as before), not with the bf16 default.
 - Refused when the cache is created (`LlamaModel::new_cache_with`): a 16-bit store under bf16 or f16
   activations other than the activation dtype (bf16 → f16 and f16 → bf16 are not widenings), f32
-  under 16-bit activations, and an explicit 16-bit store with a quantised cache.
+  under 16-bit activations, f32 with a sealed KV cache (`"sealed KV requires a 16-bit cache store"`),
+  and an explicit 16-bit store with an affine or legacy TQ4 quantised cache.
 
-## Rule: exclusive with quantised storage
+## Rule: quantised storage interaction
 
-An explicit 16-bit store (`store_dtype` f16/bf16 other than the activation dtype) and `quant`
-(Q8, and the Q4 experiment) are **mutually exclusive**: `LlamaModel::new_cache_with` refuses the
+An explicit 16-bit store (`store_dtype` f16/bf16 other than the activation dtype) and non-sealed
+`quant` (affine `Q8`/`Q4` and legacy `Tq4`/`TqK8V4`) are **mutually exclusive**: `LlamaModel::new_cache_with` refuses the
 combination before any token (`KvCacheConfig::check_activation`, which knows the activation dtype).
-With `quant` set, the bf16 default does not apply (`store_dt` is the activation dtype), and
-`store_dtype` equal to the activation dtype combines with `quant` as the default does. Reason: both
+With non-sealed `quant` set, the bf16 default does not apply (`store_dt` is the activation dtype), and
+`store_dtype` equal to the activation dtype combines with `quant` as the default does. By contrast,
+[sealed Block-H64 KV](fp-contract/kvcache.md#sealed-block-h64-global-kv) (`SealedTq4`, `TqK4V2`, `TqK3V2`)
+keeps its 16-row sink plane, 80-row live tail, and lossless SWA rings in a 16-bit store: under f32
+activations `store_dt` defaults to `bf16` (`DEFAULT_F32_STORE`), explicit `bf16` or `f16` is accepted,
+and explicit `f32` is refused (`"sealed KV requires a 16-bit cache store"`, CLI
+`"sealed KV requires --kv-dtype bf16, f16 or default"`). For affine/legacy modes, both
 define the stored representation of a cached (token, KV head) row, one as a 16-bit float per value,
 the other as packed affine codes whose scale and bias are stored in the activation dtype. A row has
 exactly one representation; composing the two (16-bit floats quantised, or codes with 16-bit
@@ -127,7 +133,7 @@ matching prefill row wherever it does with the f32 cache.
 
 Closeness to the f32 cache (measured, docs/inference.md); the default's bits before the 2026-12-12
 change (they are `--kv-dtype f32`'s); f16/bf16 storage under 16-bit activations other than their own
-(refused); an explicit 16-bit store with quantised storage (refused, above); autodiff through
+(refused); an explicit 16-bit store with affine or legacy TQ4 quantised storage (refused, above); an explicit f32 store with sealed KV (refused, above); autodiff through
 attention over a 16-bit store with f32 queries (refused: training uses the cacheless forward).
 
 ## Evidence

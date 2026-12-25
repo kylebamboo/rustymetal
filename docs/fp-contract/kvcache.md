@@ -24,29 +24,42 @@ then load in the activation dtype dt. Positions are u32: `offset + T ≤ 2^32 - 
 | quantised (bits, G) | as full or window | one packed row (below) | no |
 
 `window` W ≥ 1; `sinks` S ≥ 0 (S > 0 needs a window). Quantisation combines with either. The store
-dtype of unquantised rows is dt, except under f32 dt, where it is **bf16 by default** (f32 opt-in;
+dtype of unquantised and sealed-KV rows is dt, except under f32 dt, where it is **bf16 by default** (f32 opt-in for unquantised caches, refused for sealed KV;
 [FP_CONTRACT_KV_DTYPE.md](../FP_CONTRACT_KV_DTYPE.md): rounded on write, widened exactly on read; an
-explicit 16-bit store never with quantisation).
+explicit 16-bit store is refused with affine or legacy TQ4 quantisation).
 
-Block-H64 Stage-1 TurboQuant (`KvQuant::Tq4`, `KvQuant::TqK8V4`) is not this affine packed-row mode.
-`Prim::KvQuantize`, `Prim::KvDequantize`, and the affine `Prim::KvAttention` refuse both with
-`Error::Unsupported` (`"... requires TQ4 SoA ops"`). `flash::kv_supported` accepts a full-cache
+Block-H64 Stage-1 TurboQuant (`KvQuant::Tq4`, `KvQuant::TqK8V4`) and sealed Block-H64 (`KvQuant::SealedTq4`, `KvQuant::TqK4V2`, `KvQuant::TqK3V2`) are not this affine packed-row mode.
+`Prim::KvQuantize`, `Prim::KvDequantize`, and the affine `Prim::KvAttention` refuse all non-affine modes (`Tq4`, `TqK8V4`, `SealedTq4`, `TqK4V2`, `TqK3V2`) with
+`Error::Unsupported` (`"... requires TQ4 SoA ops"`) and refuse unresolved `KvQuant::Auto` via `Quant::check`. `flash::kv_supported` accepts a full-cache
 `Tq4` / `TqK8V4` and refuses a windowed one with `ERR_SWA_WINDOW_SHIFT`
 (`"kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1"`).
 The affine flash encoder in `flash.rs` `encode_with` still returns
 `Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")`. The working full-cache
 flash schedule is `T2FlashPrefillDecoded` in [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §5 (its own T2
-definition, not 0-ULP equal to `T2Exact`). In the legacy v2 layout, `tq4` and `tq-k8v4` use boundary Q8 protection (Slice 3, [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §7): the first and last attention slots use `Q8` when `--kv-tq4-protect-boundaries` is on (default), draft/MTP caches strip TQ4 (`for_draft()`), and `DeepSeek2` / `GLM-5` MLA caches auto-bypass TQ4 with a `stderr` notice (`resolve_kv_config`).
+definition, not 0-ULP equal to `T2Exact`), while sealed planes dispatch directly through `tq4::sealed::attend` (`KvCache::attend` bypasses `flash::kv_supported` for `is_sealed()`). In the legacy v2 layout, `tq4` and `tq-k8v4` use boundary Q8 protection (Slice 3, [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §7): the first and last attention slots use `Q8` when `--kv-tq4-protect-boundaries` is on (default), draft/MTP caches strip TQ4 (`for_draft()`), and `DeepSeek2` / `GLM-5` MLA caches auto-bypass TQ4 with a `stderr` notice (`resolve_kv_config`).
 See [legacy v2 boundary layouts](../FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts) for
 the validation and replay rules for older protected states.
 
 ### Sealed Block-H64 global KV
 
+Eligible architectures (`Standard`, `Qwen35Hybrid`, `MiniCpm5`, `Gemma4`, `MuseGlimmer`,
+and `Inkling2` with at least one global attention slot, `sealed_head_dim in {64, 128, 256, 512}`,
+no external `--kv-window` or uniform model sliding window, and a 16-bit KV store dtype;
+`kvcache/tq4/load.rs` `supports_sealed`) support the three-region sealed format
+(`KvQuant::{SealedTq4, TqK4V2, TqK3V2}`; unresolved `KvQuant::Auto` is refused by
+`KvCache::for_model` until resolved once at load by `offload::cli::resolve_kv_at_load`).
 Only full attention layers use the sealed format. SWA rings retain their lossless 16-bit store.
-The first 16 positions stay in the 16-bit sink plane. The middle region consists of irrevocable
-64-token blocks. The 80-row 16-bit tail holds the remaining rows, including up to 16 speculative
-rows. Verification never seals draft rows. Rejection reduces the visible tail length, and the
-next committed append seals any complete block before it runs out of tail space.
+The first 16 positions stay in the 16-bit sink plane (`SINK_ROWS = 16`). The middle region
+consists of irrevocable 64-token blocks (`SEAL_ROWS = 64`). The 80-row 16-bit tail
+(`TAIL_ROWS = 80`) holds the remaining rows, including up to 16 speculative rows
+(`ERR_SEALED_VERIFY`: `"sealed KV verification supports at most 16 rows"`). Verification never
+seals draft rows (`with_sealed_verify` seals any complete 64-row committed tail block before
+draft rows enter). Rejection reduces the visible tail length, and the next committed append
+seals any complete block before it runs out of tail space. Rewinding to a positive target
+before the sealed boundary (`len != 0 && len.saturating_sub(16) < sealed_len`) is refused with
+`ERR_SEALED_REWIND` (`"KV rewind target precedes the sealed KV tail"`). Non-causal vision spans
+(`ERR_VISION_NONCAUSAL`), `shrink_to` / `shrink_to_fit`, `--context-shift`, and `PagedKvPool`
+(`ERR_SEALED_PAGED`: `"sealed KV is unavailable in paged pools"`) are refused.
 
 For each temporal block, head, side, and channel, sum the 64 stored values in ascending
 token order from positive zero, multiply by exactly `1/64`, and round to F16. Subtract
@@ -83,7 +96,15 @@ block's final position, queries read its packed representation. This keeps the
 block mean from depending on future positions and makes a prefill's seal
 boundary independent of chunking. The cache releases the temporary input view
 when it commits the new planes.
-`T1Tq4FlashPrefill` processes keys in tiles of 64, with one simdgroup per query
+T2 sealing (`Prim::KvSealedMean`, `Prim::KvSealedEncode` → `kv_tq4_seal_mean_{f16,bf16}`,
+`kv_tq4_seal_encode_{f16,bf16}`) and T2 attention (`Prim::KvSealedAttention { fast: false }` →
+`kv_tq4_sealed_attention_{f16,bf16,f32_kvf16,f32_kvbf16}` in `msl/kv_sealed_tq4.metal`,
+`Domain::Tq4Kv`) are bitwise exact (0 ULP) between CPU (`reference::tq4`) and GPU.
+Under `ExecMode::Fast` (`Domain::SealedTq4Fast`, `msl/fast/flash_decode_sealed_tq4_t1.metal`
+and `flash_prefill_tq4_t1.metal`), `select_sealed_dispatch` routes `tq <= 16` to
+`t1_tq4_sealed_decode_d{64,128,256,512}_*` (plus `t1_tq4_sealed_merge_d{64,128,256,512}_*`
+when split) and `tq > 16` to `t1_tq4_sealed_prefill_d{64,128,256,512}_*`.
+`t1_tq4_sealed_prefill` processes keys in tiles of 64, with one simdgroup per query
 row. T1 uses SIMD dot reductions and SIMD H64 transforms. At D=512, decode and
 prefill stage rotated Q in 4 KiB of threadgroup memory per two-query tile.
 The dense accumulator uses 4 KiB of lane-private cells, bringing wide prefill
@@ -91,8 +112,7 @@ to 24 KiB including the packed key tile. Dense sink, tail, fresh-row, and
 block-mean contributions stay unrotated at every width and across split merge.
 A non-finite dense V channel enters only its corresponding output channel.
 T1 uses a base-2 exponential and has maximum absolute
-error `1e-4` versus T2 for finite outputs at D=64, 128, 256, and 512. T2 sealing
-and attention are bitwise exact (0 ULP) between CPU and GPU. The numerical check for the unquantized hoisted-dot identity uses
+error `1e-4` versus T2 for finite outputs at D=64, 128, 256, and 512. The numerical check for the unquantized hoisted-dot identity uses
 maximum absolute error `1e-4`.
 
 Fast decode tiles GQA query rows in groups of four through D=256, or groups of two
@@ -247,7 +267,9 @@ the legacy flat-cache reader.
 
 #### Model-defined SWA memory estimates
 
-For model-defined SWA slots with neither a user KV window nor KV quantization,
+For model-defined SWA slots with neither a user KV window nor non-sealed KV quantization
+(under sealed KV, SWA slots stay lossless 16-bit and use this same ring estimate while global
+slots use `tq4::sealed::estimate`),
 the runtime estimator follows the normal backing growth schedule up to ring
 capacity `R`. Global slots use their full-cache estimate. Gemma 4 counts
 only the donor slots using the separate local and global dimensions.
@@ -330,7 +352,7 @@ once: the old rows, the new rows and zero padding as one concatenation (bit copi
   `0 .. min(len, S + R)` with no unused row below that bound. Eviction does not leave a hole: it is the next write's
   slot.
 - **Shrink contract:** a shrink (`shrink_to_fit` / `shrink_to`) applies only to standard per-attention-layer K/V
-  stores (`KvCache::layers`; MLA latent caches `mla_kv` fail closed with `Error::Unsupported`) and is pure bit
+  stores (`KvCache::layers`; MLA latent caches `mla_kv`, legacy TQ4, and sealed KV caches fail closed with `Error::Unsupported`) and is pure bit
   movement of the stored rows `0 .. result_rows` of each populated layer, with `keep = len` in full mode,
   `keep = min(len, S + R)` in window mode, and `result rows = min(max(rows, keep), layer capacity)`
   (`shrink_to_fit()` passes `rows = 0`; any headroom rows `keep .. result_rows` are copied unchanged and never
@@ -382,7 +404,7 @@ K, V: each lives until eval's next flush).
 **Context shift (`KvCache::shift_context`, `serve --context-shift`).** `shift_context(model, n_keep, n_discard)`
 drops cached positions `n_keep .. n_keep + n_discard`, moves the rest down, and re-rotates their keys by
 `-n_discard` positions (`R(p - d) = R(-d) R(p)`); refused for recurrent/hybrid state, MLA, per-layer/model-wide
-windows, Qwen4 QSA, dynamic NTK, position-dependent temperature, and quantised (including TQ4) caches
+windows, Qwen4 QSA, dynamic NTK, position-dependent temperature, and quantised (including legacy TQ4 and sealed KV) caches
 (`context_shift_unsupported`). When the shifted tail is empty (`n_keep + n_discard == len`), the layer is
 truncated to its kept head slice without calling `rerotate_keys` (kept head keys stay bit-identical; `n_keep == 0`
 clears the layer); when `len == n_discard` the reserve is reset to `0` (`kvcache/shift.rs`).
@@ -423,7 +445,7 @@ require recurrent state.
   longest checkpoint whose tokens are an exact prefix of both the cached tokens and the prompt.
 - **Capture & restore:** capture runs `try_contiguous` + `crate::eval` + `st.buffer().to_vec::<u8>` into
   `Box<[u8]>`; restore validates `(slot_id, cache_gen, lora, arch_fingerprint, kv_quant_tag, layer_count,
-  layer_mask, tensor (dtype, shape, bytes), token_len <= cache.len())` atomically before any mutation, allocates
+  layer_mask, tensor (dtype, shape, bytes), token_len <= cache.len())` atomically before any mutation (`kv_quant_tag` encodes `SealedTq4 = 10`, `TqK4V2 = 11`, `TqK3V2 = 12`, `Auto = 13`, and sealed restore rewinds tail visibility while refusing positive targets before the sealed boundary with `ERR_SEALED_REWIND`), allocates
   fresh pooled `Storage::alloc` + `s.write` + `Array::from_storage`, and clears `qwen4_last_res_hc = None` (also
   cleared by `truncate_stateless` and `restore_prefix`).
 - **Schedule invariant & 0-ULP guarantee:** under `ExecMode::Exact` with matching post-boundary forward call
@@ -456,9 +478,9 @@ that decode-then-inverse-rotate definition (boundary layer 0 is Q8 when `tq4_pro
 space: it is not a numerical bound and not 0-ULP versus the pre-quant activation.
 
 Eligibility (`pool.rs`): a recurrent model returns `"paged_kv: model has recurrent state; paged KV is not supported"`.
-Windowed `Tq4` / `TqK8V4` returns `ERR_SWA_WINDOW_SHIFT`. Affine quantisation, a window, sinks, and a non-full
+Windowed `Tq4` / `TqK8V4` returns `ERR_SWA_WINDOW_SHIFT`. Affine quantisation, sealed KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), unresolved `Auto`, a window, sinks, and a non-full
 model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, chunked Llama 4,
-populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`. `serve` does not
+populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"` (and sealed plane helpers return `ERR_SEALED_PAGED`). `serve` does not
 call the pool.
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,

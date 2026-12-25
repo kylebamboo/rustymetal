@@ -87,7 +87,7 @@ every entry first) and `models` (required, non-empty).
 | `preload` | `true` | Load at startup |
 | `auto_load` | router's `auto_load` | Load on the first request instead of answering `503` |
 | `jinja`, `chat_template`, `chat_template_kwargs`, `reasoning_format` | as `serve` | Chat rendering (`reasoning_format`: `deepseek`, `auto` or `none`) |
-| `kv_dtype`, `kv_quant`, `kv_window`, `kv_sinks`, `attn`, `matmul`, `f32_residual` | as `serve` | KV cache and kernels (positive `kv_sinks` requires `kv_window` after per-model defaults are applied. `attn`: `exact`/`flash`; `matmul`: `exact`/`split-k`) |
+| `kv_dtype`, `kv_quant`, `kv_tq4_protect_boundaries`, `kv_window`, `kv_sinks`, `attn`, `matmul`, `f32_residual` | as `serve` | KV cache and kernels (`kv_quant`: `auto`, `none`, `q8`, `q4`, `tq4`, `tq-k8v4`, `tq-k4v2`, `tq-k3v2`; `kv_tq4_protect_boundaries` applies only to legacy `tq4`/`tq-k8v4` and is refused with sealed `tq4`; positive `kv_sinks` requires `kv_window` after per-model defaults are applied; `attn`: `exact`/`flash`; `matmul`: `exact`/`split-k`) |
 | `exact`, `cpu` | `false`, `false` | `exact: true` selects `ExecMode::Exact`; `cpu: true` runs on the CPU reference (implies exact) |
 | `mtp_draft_k`, `mtp_draft_p_min`, `mtp_min_accept`, `draft_model`, `draft_head` | `3`, `0.0`, `0.12`, none, none | MTP depth; MTP draft top-1 probability cutoff in `[0, 1]` (`0.0` = off, `--mtp-p-min`; not read by the batched `B >= 2` Qwen4 path); per-request MTP/sidecar backoff acceptance threshold in `[0, 1]` (`0.12`, `--mtp-min-accept`); same-vocab draft model path (auto-detects a `rustymetal.draft_head` sidecar); explicit sidecar artifact path (refuses non-sidecar checkpoints, `draft_model`, positive `mtp_draft_k`, and `embeddings: true`) |
 | `spec_max_ctx`, `spec_max_slots` | unlimited, `8` | Upper bounds on per-slot context length and live active slots eligible for speculative verification (further bounded by startup headroom resolution) |
@@ -115,7 +115,7 @@ usable memory (the smaller of the recommended working set and physical RAM minus
 `max(16 GiB, RAM / 5)`) less a 4 GiB activation reserve. Before a load, the router estimates the
 model from file headers without mapping weights: the weight files (all shards, plus the draft
 model or sidecar artifact) plus `slots` × the KV of `ctx_size` tokens (GGUF: layer and KV-head geometry from the header,
-MLA latent size included). Once loaded, a model reserves `weights + slots × KV(ctx_size)` (including
+MLA latent size, and `auto` / sealed KV residency via `ModelByteInventory` included). Once loaded, a model reserves `weights + slots × KV(ctx_size)` (including
 sidecar weights and per-slot sidecar draft ring bytes, which also feed `resolve_spec_headroom`).
 
 | Request | Reply |

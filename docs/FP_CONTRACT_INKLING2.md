@@ -126,7 +126,11 @@ activation dtype (`f32` for quantised-embedding GGUF files or `--f32-residual`; 
      Exact and Fast rel-sink kernels use logical positions for the mask, relative bucket, and
      softmax order. A wrapped load maps logical position `p_k` to physical row `p_k % R`.
      The Metal row helper uses a bitmask for power-of-two capacities and modulo for other
-     capacities. Global slots retain full K/V.
+     capacities. Global slots retain full K/V, or use
+     [sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv) when a sealed
+     `--kv-quant` mode (`tq4`, `tq-k4v2`, `tq-k3v2`, or `auto`) is selected (routing through
+     `tq4::sealed::attend` with the relative score table and zero sink, while local SWA rings stay
+     lossless 16-bit; `--kv-window` and non-sealed `--kv-quant` stay refused).
      - The Exact tiled score pass (`rel_sink_scores`) computes the first physical row once per
        32-key SIMD group. It stages K in 16-column chunks using contiguous addresses where a tile
        fits before the ring seam and wraps addresses for tiles that reach it. The relative bias

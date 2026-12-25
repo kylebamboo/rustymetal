@@ -60,15 +60,17 @@ or renaming fails, the writer attempts to remove its temporary file.
 `"RMXKVST\0"`, `u32` version, kind (`slot`, `prompt`, `prompt-exact`), fingerprint, token
 ids, tagged sections (`kv`, and `mtp` / `mtp_ds2` / `mtp_glm5` for the Qwen4 / DeepSeek2-GLM /
 GLM-5 MTP state; a reader refuses unknown tags), trailing 64-bit checksum
-(corrupt or truncated files are refused). The writer stores version `1` unless the cache quant is
-`Tq4` or `TqK8V4`, in which case it stores version `2` (`state_version_for`). The reader accepts
-`1..=2`; any other version is `"KV state file version {v}, this build reads versions 1..=2"`. A file
+(corrupt or truncated files are refused). The writer (`state_version_for` / `KvCacheConfig::state_version`)
+stores version `3` for sealed Block-H64 KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), version `2` for
+legacy `Tq4` or `TqK8V4`, and version `1` otherwise (`FORMAT_VERSION = 3`). The reader accepts
+`1..=3`; any other version is `"KV state file version {v}, this build reads versions 1..=3"`. A file
 whose version is not the one this cache mode would write is `"KV state file version {v} does not match cache mode (expected version {expected})"`.
-Non-TQ4 fingerprints start `v1;`. A TQ4 fingerprint starts
-`v2;` and appends `;tq4_protect={0|1};tq4_schema=tq4_v1`. `--kv-quant` accepts `tq4` / `tq-k8v4`
-(Slice 3), so a serve started with either selects the version-2 file format; legacy `v1` entries and
-`tq4_protect=0` / `protect=1` entries are isolated by the fingerprint and never cross-match
-([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md) §6–§7). The fingerprint covers the architecture family, layer
+Non-TQ4/non-sealed fingerprints start `v1;`. A legacy TQ4 fingerprint starts
+`v2;` and appends `;tq4_protect={0|1};tq4_schema=tq4_v1`. A sealed KV fingerprint starts
+`v3;` and appends `;tq4_schema=sealed_bms_h64_v1`. `--kv-quant` accepts `auto` / `tq4` / `tq-k8v4` / `tq-k4v2` / `tq-k3v2`
+(resolving `auto`, and upgrading `tq4` to sealed `SealedTq4` on eligible models, once at load), so
+`v1`, legacy `v2` (`tq4_protect=0` vs `1`), and sealed `v3` entries are isolated by the fingerprint and never cross-match
+([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md) §6–§7, [Sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv)). The fingerprint covers the architecture family, layer
 count, hidden / head / KV-head / head dims, FFN size, vocab, RoPE theta, activation dtype, KV
 quantisation, KV store dtype, KV window, the model's own sliding window (Mistral / Mixtral v0.1, when
 set), the LoRA adapter config, a digest of the residual
@@ -87,6 +89,16 @@ missing planes, stores shorter than `min(len, R)` or longer than `R`, and invali
 metadata. Legacy tag `1` stores flat token-order K/V rows. On a ring slot, the reader places
 the retained suffix in modulo-row order.
 [Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings)
+
+Version 3 files store populated sealed global slots with KV plane tag `3` (`TAG_SEALED`), followed by
+`sealed_len`, `tail_len` (`u64` LE), K/V code widths (`u8`), and five trimmed arrays per side (`sinks`
+to `min(len, 16)`, `qs` and `meta` to `sealed_len`, `blk_mean` to `sealed_len / 64`, `tail` to
+`tail_len`). Populated SWA ring slots in v3 use tag `2` and scrub rejected physical rows to zero bytes
+before writing (`scrub_ring_rows`). Hydration checks the v3 version match (`"KV state file version does
+not match sealed KV mode"`), requires tag `3` on sealed slots, validates strict array trim counts and
+plane geometry, and checks every required attention slot against the model's per-layer `(Hkv, D,
+store_dtype)` geometry (`validate_slots`).
+[Sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv)
 
 For protected TQ4 v2 files, restore can recognise older boundary layouts for looped
 Nanbeige, Nemotron-H, and LFM2 when the old and current protected slot pairs differ.
@@ -153,4 +165,5 @@ K and V share one store dtype and one quantisation throughout: `operand_ok` requ
 `v.dtype() == k.dtype()`, and every KV attention kernel (`kv_scores*`, `kv_pv*`, flash KV, the
 T1 Q8 FlashDecode, `kv_dequantize`) is instantiated per single `(activation, kv)` dtype pair.
 Mixed K/V would need a per-operand quant/dtype in `KvCacheConfig`, separate store rows in
-`append_kv_raw`, and new mixed-operand kernel instantiations; use `--kv-dtype` / `--kv-quant`.
+`append_kv_raw`, and new mixed-operand kernel instantiations; use `--kv-dtype` / `--kv-quant`
+(built-in asymmetric presets `tq-k8v4`, `tq-k4v2`, and `tq-k3v2` cover the supported mixed-width K/V combinations).

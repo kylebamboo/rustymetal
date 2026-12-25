@@ -167,7 +167,11 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
      arithmetic. The full-history reference computes `Q·K` before the mask and accumulates
      `P·V` across all softmax entries. A masked NaN, infinity, or overflowing score can therefore
      change the full-history result. T2 Flash slices at the 128-aligned start before wrap and uses
-     the ring layout with absolute positions after wrap. Global slots retain full K/V.
+     the ring layout with absolute positions after wrap. Global slots retain full K/V, or use
+     [sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv) when a sealed
+     `--kv-quant` mode (`tq4`, `tq-k4v2`, `tq-k3v2`, or `auto`) is selected (SWA donor rings stay
+     lossless 16-bit; batched `B > 1` falls back to per-slot forwards; `--kv-window` and non-sealed
+     `--kv-quant` stay refused).
    - A whole-image prefill chunk can exceed the ring's text-chunk cap. SWA donor attention and
      its shared layers use temporary K/V covering the image before the cache commits the suffix.
    - The runtime KV estimate sizes the donor rings and global stores separately. For

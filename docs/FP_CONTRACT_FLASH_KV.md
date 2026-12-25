@@ -14,6 +14,7 @@ Status:
 | flash + window W, sinks S | **implemented** (stage 1) | [Flash + window](#flash--window-and-sinks) |
 | flash + 8-bit quantised full cache | **implemented** (stage 2) | [Flash + quantised](#flash--quantised-cache) |
 | flash + tq4 / tq-k8v4 full cache | **implemented** | [FP_CONTRACT_TQ4.md §5](FP_CONTRACT_TQ4.md#5-encode-poisonzero-norm-guards-decode--attention) |
+| flash + sealed Block-H64 (`tq4` / `tq-k4v2` / `tq-k3v2`) | **implemented** | [fp-contract/kvcache.md](fp-contract/kvcache.md#sealed-block-h64-global-kv) (direct sealed dispatch; windowed refused) |
 | flash + window + quantised | written up only; refused | [The triple](#the-triple-flash--window--quantised) |
 | flash + affine `q4` (full or windowed) | refused (4-bit is an experiment) | none |
 

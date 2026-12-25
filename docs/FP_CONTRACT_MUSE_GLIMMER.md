@@ -85,7 +85,9 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
    - During training (`cache == None`), `AttnImpl::Exact` is always used so forward and
      `unfused_attention` VJP differentiate identically through `window: w_i`.
    - With a `KvCache`, local layers use [model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings)
-     and global layers retain full K/V. User-configured `--kv-window` or `--kv-quant` overrides on a model with
+     and global layers retain full K/V (or [sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv)
+     under sealed `--kv-quant` `tq4` / `tq-k4v2` / `tq-k3v2` / `auto`, including fused gated single-row GPU decode via `tq4::sealed::attend_gated`, while SWA rings stay lossless 16-bit).
+     User-configured `--kv-window` or non-sealed `--kv-quant` (`q8`, `q4`, `tq-k8v4`) overrides on a model with
      per-layer SWA ($W > 0$) are refused fail-closed (`Error::Unsupported`) so intrinsic SWA and
      global layers cannot have their visibility silently altered.
 5. **Pre-`o_proj` sigmoid attention gate** (from pre-attention normed input $h$):

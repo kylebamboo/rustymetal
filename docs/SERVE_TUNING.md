@@ -54,7 +54,7 @@ invalidates the matching entry, including its T1 thresholds.
 | Field | Accepted values | Startup rules |
 |---|---|---|
 | `spec_k` | `0..=4` | Sets configured MTP depth on an auto-MTP-capable base without an attached adapter. Explicit `--mtp` / `--no-mtp` and an external draft take precedence. Positive depth is skipped if TQ4-family KV is already selected. |
-| `kv_quant` | `none`, `tq4` | Explicit `--kv-quant`, `--kv-dtype`, or `--low-mem` take precedence. TQ4 also requires a compatible cache and is skipped with MLA (DeepSeek2 / GLM-5), context shift, a KV window, active MTP, or an external draft. |
+| `kv_quant` | `none`, `tq4` | Explicit `--kv-quant`, `--kv-dtype`, or `--low-mem` take precedence. TQ4 resolves via `tq4_mode_for_model` (sealed `SealedTq4` on eligible architectures, else legacy `Tq4`), requires a compatible cache, and is skipped with MLA (DeepSeek2 / GLM-5), context shift, a KV window, active MTP, or an external draft. |
 | `slots` | `1..=4` | Explicit `--slots` (including `auto`) and `--low-mem` take precedence. Gemma 4 with PLE or KV sharing accepts a cached value of `1` only. |
 | `prefill_chunk` | `64`, `128`, `256`, `512`, `1024`, `2048` | Explicit `--prefill-chunk` and `--low-mem` take precedence. |
 | `attn` | `exact`, `flash` | Explicit `--attn` and `--low-mem` take precedence. Flash requires model and resolved KV support. Router draft models inherit the target attention implementation where supported. |
@@ -204,8 +204,17 @@ F16 is selected immediately if it fits, F16 KV plus runtime overhead takes at mo
 Otherwise the solver may select eligible TQ4 if it fits and either F16 does not fit
 or the KV traffic savings exceed the requested codec overhead. TQ4 requires a raw
 byte estimate, caller support, and an admitting capability when the inventory has
-a topology key. MLA is ineligible. MTP or external drafting requires the explicit
+a topology key (`model_kv_quant_cap` assigns `KvQuantCap::SealedTq4 { supports_spec_verify: true }`
+to `Standard`, `Qwen35Hybrid`, `MiniCpm5`, `Gemma4`, `MuseGlimmer`, and `Inkling2` when they have
+global attention layers and a supported global head dimension). MLA is ineligible. MTP or external drafting requires the explicit
 `SealedTq4 { supports_spec_verify: true }` capability and at most 16 verify rows.
+
+For `--kv-quant auto`, `solve_auto_kv` applies the same pool-budget and traffic thresholds once at
+model load (and in router admission via `ModelByteInventory::auto_kv_candidates`): ineligible and
+MLA models stay lossless (`none`); on sealed-capable models, dense KV stays `none` when its total
+residency is strictly below 75% of the pool budget and F16 decode KV traffic is strictly below 15%
+of model weight-read traffic; otherwise `solve_auto_kv` selects `tq-k4v2` if it fits the pool, else
+`tq-k3v2` if it fits, else fails closed (`preflight: sealed KV does not fit ...`).
 
 Prefill sizing tries `2048`, `1024`, `512`, `256`, `128`, and `64` in descending
 order, accounting for chunk scratch and the chunk-dependent SWA backing. An optional
