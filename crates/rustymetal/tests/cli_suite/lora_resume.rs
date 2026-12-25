@@ -4,7 +4,7 @@
 use crate::{MISSING, TmpPath, assert_refused, run, run_code, run_full, write_tiny_model};
 use rustymetal::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 
-const CF: &str = "(--rank, --alpha, --dora, --dora-skip-normed, --ia3, --feedforward-modules, --rslora, --dropout, --seed, --targets, --mlp, --linear-attn, --layers, --train-norms, --train-lm-head, --modules-to-save, --rank-pattern, --alpha-pattern)";
+const CF: &str = "(--rank, --alpha, --dora, --dora-skip-normed, --ia3, --feedforward-modules, --rslora, --dropout, --seed, --targets, --experts, --expert-mask, --mlp, --linear-attn, --layers, --train-norms, --train-lm-head, --modules-to-save, --rank-pattern, --alpha-pattern)";
 
 #[test]
 fn lora_train_resume_and_init_adapter_preload_refusals() {
@@ -36,6 +36,8 @@ fn lora_train_resume_and_init_adapter_preload_refusals() {
         &["--dropout", "0.0"],
         &["--seed", "0"],
         &["--targets", "attn"],
+        &["--experts", "0"],
+        &["--expert-mask", "/nonexistent/mask.json"],
         &["--mlp"],
         &["--linear-attn"],
         &["--layers", "0"],
