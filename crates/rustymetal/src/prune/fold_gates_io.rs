@@ -6,14 +6,12 @@ use super::safetensors_stream::{
     StreamMixedEntry, StreamPayloadSource, StreamReader, check_not_input_file, copy_atomic_file,
     write_atomic_bytes, write_safetensors_mixed_shard,
 };
-use super::strip_vision::{
-    NewDirGuard, discover_shards_for, format_json_pretty, format_pruned_index, scan_sidecars,
-};
+use super::strip_vision::{NewDirGuard, format_json_pretty, format_pruned_index, scan_sidecars};
 use super::width_ridge_inspect::parse_text_layer_tail;
 use crate::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use crate::gguf_write::{GgufWriter, ReplacingFile, TensorSpec, check_interrupt, check_output};
 use crate::json::{self, Json};
-use crate::nn::{Linear, LlamaModel};
+use crate::nn::{Linear, LlamaModel, Weights};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Device, Dtype, Error, Result};
 use reference::fp::{f32_to_bf16, f32_to_f16};
@@ -31,6 +29,8 @@ pub(super) struct Checkpoint<'a> {
     arch: Architecture,
     device: Device,
     gguf: Option<Gguf>,
+    hf_shards: Vec<PathBuf>,
+    hf_index: Option<Json>,
     inputs: Vec<PathBuf>,
 }
 
@@ -56,7 +56,7 @@ impl<'a> Checkpoint<'a> {
         {
             check_not_input_file(&resolved, &inputs, output)?;
         }
-        let (gguf, arch) = if input.is_dir() {
+        let (gguf, arch, hf_index, hf_shards) = if input.is_dir() {
             let path = input.join(CONFIG);
             let cfg = json::parse_bytes(&std::fs::read(&path).map_err(|e| io(&path, e))?)?;
             let tag = cfg
@@ -64,7 +64,12 @@ impl<'a> Checkpoint<'a> {
                 .and_then(|c| c.get("model_type"))
                 .or_else(|| cfg.get("model_type"))
                 .and_then(Json::as_str);
-            (None, Architecture::parse(tag, false)?)
+            let arch = Architecture::parse(tag, false)?;
+            let (index, shards) = Weights::discover_shards(input)?;
+            for shard in &shards {
+                inputs.push(canonical(shard)?);
+            }
+            (None, arch, index, shards)
         } else {
             let header = Gguf::open_external_header(input)?;
             let arch = Architecture::parse(
@@ -74,7 +79,7 @@ impl<'a> Checkpoint<'a> {
             for path in header.shard_paths() {
                 inputs.push(canonical(path)?);
             }
-            (Some(header), arch)
+            (Some(header), arch, None, Vec::new())
         };
         inputs.push(canonical(calib)?);
         if let Some(output) = output {
@@ -93,6 +98,8 @@ impl<'a> Checkpoint<'a> {
             arch,
             device,
             gguf,
+            hf_shards,
+            hf_index,
             inputs,
         })
     }
@@ -104,10 +111,13 @@ impl<'a> Checkpoint<'a> {
     pub fn load(&self) -> Result<(LlamaModel, Tokenizer)> {
         match &self.gguf {
             Some(g) => Ok((g.load_model()?, Tokenizer::from_gguf(g)?)),
-            None => Ok((
-                LlamaModel::load(self.input, self.device)?,
-                Tokenizer::from_file(self.input.join("tokenizer.json"))?,
-            )),
+            None => {
+                let weights = Weights::open_shards(&self.hf_shards, self.device)?;
+                Ok((
+                    LlamaModel::load_with_weights(self.input, &weights, self.device)?,
+                    Tokenizer::from_file(self.input.join("tokenizer.json"))?,
+                ))
+            }
         }
     }
 
@@ -318,7 +328,6 @@ fn write_hf(
     model: &LlamaModel,
     edits: &BTreeMap<usize, &Array>,
 ) -> Result<()> {
-    let (orig_index, shards) = discover_shards_for(checkpoint.input, COMMAND)?;
     let mut inputs = checkpoint.inputs.clone();
     let sidecars = scan_sidecars(checkpoint.input, &mut inputs)?;
     check_hf_destination(output)?;
@@ -331,8 +340,14 @@ fn write_hf(
     let mut total = 0;
     let mut cursor = 0;
 
-    for shard in shards {
-        let reader = StreamReader::open(checkpoint.input.join(&shard))?;
+    for path in &checkpoint.hf_shards {
+        let shard = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                Error::Format(format!("{COMMAND}: invalid shard path {}", path.display()))
+            })?;
+        let reader = StreamReader::open(path)?;
         let encoded = reader
             .tensors()
             .iter()
@@ -391,7 +406,7 @@ fn write_hf(
                     }
                 }
             };
-            weight_map.push((t.name.clone(), shard.clone()));
+            weight_map.push((t.name.clone(), shard.to_string()));
             entries.push(StreamMixedEntry {
                 out_name: t.name.clone(),
                 dtype,
@@ -401,7 +416,7 @@ fn write_hf(
         }
         if !entries.is_empty() {
             total += write_safetensors_mixed_shard(
-                &stage.join(&shard),
+                &stage.join(shard),
                 reader.metadata(),
                 &entries,
                 &inputs,
@@ -411,14 +426,18 @@ fn write_hf(
         }
     }
     for (name, source) in sidecars {
-        copy_atomic_file(&source, &stage.join(name), &inputs)?;
+        if !checkpoint.hf_shards.contains(&source) {
+            copy_atomic_file(&source, &stage.join(name), &inputs)?;
+        }
     }
     write_hf_config(checkpoint, &stage, model, edits, &inputs)?;
-    if let Some(index) = orig_index {
-        weight_map.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let index = format_pruned_index(&index, &weight_map, total);
-        write_atomic_bytes(&stage.join(INDEX), index.as_bytes(), &inputs)?;
-    }
+    weight_map.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let index = format_pruned_index(
+        checkpoint.hf_index.as_ref().unwrap_or(&Json::Null),
+        &weight_map,
+        total,
+    );
+    write_atomic_bytes(&stage.join(INDEX), index.as_bytes(), &inputs)?;
     check_interrupt()?;
     check_hf_destination(output)?;
     std::fs::rename(&stage, output).map_err(|e| io(output, e))?;

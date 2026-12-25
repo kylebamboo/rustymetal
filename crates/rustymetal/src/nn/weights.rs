@@ -2,7 +2,7 @@ use crate::json::{self, Json};
 use crate::safetensors::SafeTensors;
 use crate::{Array, Device, Error, GgufWeight, Result};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// All tensors of a model directory (one or more safetensors files).
 pub struct Weights {
@@ -20,7 +20,7 @@ impl Weights {
     /// exists and every file it names exists (published indexes can be stale); else
     /// `model.safetensors`; else every `model*.safetensors` (as mlx-lm). Other files
     /// (adapters, consolidated copies) are never mixed in.
-    pub fn open_dir(dir: &Path, device: Device) -> Result<Weights> {
+    pub(crate) fn discover_shards(dir: &Path) -> Result<(Option<Json>, Vec<PathBuf>)> {
         let index_path = dir.join("model.safetensors.index.json");
         let mut from_index = None;
         if index_path.exists() {
@@ -35,29 +35,39 @@ impl Weights {
             }
             let paths: Vec<_> = names.into_iter().map(|n| dir.join(n)).collect();
             if paths.iter().all(|p| p.exists()) {
-                from_index = Some(paths);
+                from_index = Some((j, paths));
             }
         }
-        let mut paths = match from_index {
-            Some(p) => p,
-            None if dir.join("model.safetensors").exists() => vec![dir.join("model.safetensors")],
-            None => std::fs::read_dir(dir)
+        let (index, mut paths) = match from_index {
+            Some((index, paths)) => (Some(index), paths),
+            None if dir.join("model.safetensors").exists() => (None, vec![dir.join("model.safetensors")]),
+            None => (None, std::fs::read_dir(dir)
                 .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
                     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     n.starts_with("model") && n.ends_with(".safetensors")
                 })
-                .collect(),
+                .collect()),
         };
         paths.sort();
         if paths.is_empty() {
             return Err(Error::InvalidArgument(format!("no .safetensors files in {}", dir.display())));
         }
+        Ok((index, paths))
+    }
+
+    /// Open the weight shards selected for this model directory.
+    pub fn open_dir(dir: &Path, device: Device) -> Result<Weights> {
+        let (_, paths) = Self::discover_shards(dir)?;
+        Self::open_shards(&paths, device)
+    }
+
+    pub(crate) fn open_shards(paths: &[PathBuf], device: Device) -> Result<Weights> {
         let mut files = vec![];
         let mut index = HashMap::new();
         for p in paths {
-            let st = SafeTensors::open(&p, device)?;
+            let st = SafeTensors::open(p, device)?;
             for name in st.names() {
                 if index.insert(name.to_string(), files.len()).is_some() {
                     return Err(Error::Format(format!("tensor {name:?} appears in more than one file")));

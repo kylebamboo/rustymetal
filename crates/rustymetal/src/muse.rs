@@ -330,7 +330,7 @@ fn muse_layer(
                 .map_err(|_| Error::Internal("attn_gate yields one output".into()))?;
             Some(g)
         }
-        (None, None) if c.layer_attn.as_ref().is_some_and(|layout| !layout[i].has_attn_gate) => None,
+        (None, None) if c.layer_attn.as_ref().and_then(|layout| layout.get(i)).is_some_and(|l| !l.has_attn_gate) => None,
         (None, None) => return Err(Error::Internal("Muse attn_gate missing".into())),
     };
     // One-row decode in the Fast tier: the gate folds into the split-K reduce (`FastFlashDecodeGated`)
