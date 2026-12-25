@@ -53,7 +53,17 @@ for `T + pos_id_offset` before splicing. See the
   - `BertNormalizer` (`clean_text`: removes `\0`, `U+FFFD`, and `Cc`/`Cf`/`Co` excluding `\t`/`\n`/`\r`, maps `\t`/`\n`/`\r` and `Zs` to `' '`; `handle_chinese_chars`: pads CJK ideographs with spaces; `lowercase`: Unicode lowercase; `strip_accents`: canonical NFD via `nfc_tables` + `Mn` filtering).
   - `BertPreTokenizer`: splits on whitespace and isolates ASCII punctuation/symbols and Unicode `P*` characters.
   - Greedy longest-match-first subword scan (`continuing_subword_prefix`, default `"##"`), rolling back the whole word to `unk_token` on any unmatched suffix or when `chars().count() > max_input_chars_per_word` (default `100`).
+  - Vocabulary and added-token IDs must be unsigned integers below `2^24`. Distinct token
+    strings cannot share an ID. `unk_token` defaults to `"[UNK]"` and must resolve to a
+    vocabulary entry or an added token.
 - **GGUF `LLAMA_VOCAB_TYPE_WPM` (`"tokenizer.ggml.model" = "bert"` / `"wpm"`):**
-  - Matches `llama.cpp`'s `▁` (`U+2581`) phantom-space vocabulary convention (`▁`-prefixed word starters, bare `##`-stripped continuations, verbatim `CONTROL` specials, `[CLS]` default `101`, `[SEP]` default `102` via `tokenizer.ggml.seperator_token_id`).
+  - Matches `llama.cpp`'s `▁` (`U+2581`) phantom-space vocabulary convention (`▁`-prefixed
+    word starters, bare `##`-stripped continuations, verbatim `CONTROL` specials).
+  - `tokenizer.ggml.token_type`, when present, must be an `i32` array with one entry per token.
+    `tokenizer.ggml.add_sep_token` defaults to `true`. The loader uses the first in-range ID
+    from `tokenizer.ggml.seperator_token_id`, `tokenizer.ggml.separator_token_id`, and
+    `tokenizer.ggml.eos_token_id`, in that order, or falls back to `102`. The primary
+    `seperator_token_id` key must fit in `u32` if present. Loading fails when
+    SEP insertion is enabled and the resolved ID is outside the vocabulary. CLS defaults to `101`.
 - **Evidence:** `crates/rustymetal/tests/encoders_suite/bert.rs`; cross-encoder head and encoder `/v1/rerank`: `crates/rustymetal/tests/encoders_suite/cross_encoder_rerank.rs` (BERT and RoBERTa head scores against a manual `f32` reference, GGUF `cls` head matching SafeTensors bit for bit, the `num_labels` refusals, ModernBERT / Gemma / T5 having no head, encoder `/v1/rerank` JSON, `413`, `context_length_exceeded` and no-head `400`); pair layouts: `crates/rustymetal/tests/encoders_suite/encode_pair.rs`.
 - **Serving:** `rustymetal serve -m <bert or nomic-bert model>` starts the encoder server, which serves `/v1/embeddings`, `/api/embed`, and (with a one-label head) cross-encoder `/v1/rerank` / `/rerank` from `BertModel` checkpoints ([SERVE_REFERENCE.md](SERVE_REFERENCE.md#encoder-models), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md)); the Rust API and the C / Python bindings ([capi.md](capi.md)) also embed them.

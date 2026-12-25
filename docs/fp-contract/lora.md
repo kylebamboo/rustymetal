@@ -8,7 +8,7 @@ on both streams by construction. These definitions pin the graph.
 
 - **Adapted layer.** A base linear layer (dense, MLX-quantised or GGUF; frozen) with input `x` and stored
   output `base` (activation dtype `dt`, bias included) gets an adapter `A` [r, in], `B` [out, r] (both
-  f32) and a scale `s` (f32, > 0). Its output is
+  f32) and a scale `s` (positive normal f32). Its output is
   `y = R_dt( sub( f32(base), mul( (f32(x) @ Aᵀ) @ neg(B)ᵀ, s ) ) )`:
   1. `x32 = f32(x)` (exact widening; shared by every adapter on the same input);
   2. `h = x32 @ Aᵀ` [.., r] and `u = h @ neg(B)ᵀ` [.., out]: matmuls (one FMA chain per output, k
@@ -24,7 +24,8 @@ on both streams by construction. These definitions pin the graph.
   differ only in the sign of an output that is exactly zero (for B = 0, PEFT's turns `-0` into `+0`).
   PEFT's own matmuls (BLAS / Metal Performance Shaders) use other accumulation orders, so agreement
   with PEFT is a tolerance, not bits.
-- **B = 0 identity (the reason for the form).** If every entry of B is ±0 and h is finite, then
+- **B = 0 identity (the reason for the form).** If every entry of B is ±0, h is finite, and s is
+  positive and normal, then
   `y == base` bit for bit, so a freshly initialised adapter leaves every logit unchanged. Proof: each
   `u` chain is `acc = +0; acc = fma(h_k, ∓0, acc)`; `h_k·(±0)` is a zero and `+0 + (±0) = +0` (RNE), so
   `u = +0`; `d = +0 · s = +0` (s > 0); `sub(v, +0) = v + (-0) = v` for every v that is not
@@ -37,15 +38,31 @@ on both streams by construction. These definitions pin the graph.
   split into views (bits unchanged, as before), and each adapted part gets its own adapter on its slice.
 - **Frozen base.** Only A and B are parameters. Gradients reach x through quantised layers by the
   x-only rules above; base weights are never updated.
-- **Scale (host, f64, one rounding).** `s = f32(alpha / r)`, or with `use_rslora`
+- **Scale for PEFT and training (host, f64, one rounding).** `s = f32(alpha / r)`, or with `use_rslora`
   `s = f32(alpha / sqrt(r))`. `alpha` and `r` are converted to f64 exactly (r < 2^53), `/` and
   `sqrt` are IEEE f64 (correctly rounded, so `f64::sqrt` is exact to the spec; no libm), and the f64
   result is rounded to f32 once (RNE). This is PEFT's `lora_alpha / r` or `lora_alpha / math.sqrt(r)`
-  in Python floats, then used as an f32 multiplier. `s` must be finite and > 0 (alpha > 0).
+  in Python floats, then used as an f32 multiplier. The scale check requires `r >= 1` and a
+  positive normal f32 result.
   Per-module r and alpha follow PEFT's `rank_pattern` / `alpha_pattern`: the first key in JSON order
   for which `re.match(rf"(.*\.)?({key})$", path)` succeeds, with `path` the module path
   `model.layers.{i}.{self_attn|mlp}.{name}`. Keys are limited to `[A-Za-z0-9_.]` (with `.` matching
   any character, as in the regex) and an optional leading `^`; other regex syntax is refused.
+- **PEFT load order.** The loader parses and validates `adapter_config.json` against the model
+  before opening `adapter_model.safetensors`. It checks tensor shapes, float dtypes, and required
+  A/B pairs and DoRA magnitude vectors before installation. See the
+  [installation and restoration contract](../FP_CONTRACT_MODULES_TO_SAVE.md#peft-files-and-fail-closed-loading).
+- **GGUF loading and scale.** `LoraAdapter::load_gguf` requires `general.type = "adapter"` and
+  `adapter.type = "lora"`. Each adapted projection needs both tensors shaped `[r, in]` and
+  `[out, r]` after conversion, with `r >= 1`. A rank-one A tensor read as `[in]` is reshaped
+  to `[1, in]`. Missing, non-float, or ±0 `adapter.lora.alpha` gives exactly `1.0f32`. For
+  other F32 or F64 values, widen F32 alpha to f64 exactly, divide by the rank in f64, and round
+  once to f32 (round to nearest, ties to even). The contract requires `Error::Format` if
+  nonzero alpha is negative or non-finite, or if the rounded scale fails the positive normal
+  f32 requirement.
+  **Known implementation deviation (`fix-lora-load-nonfinite-weights`).**
+  `crates/rustymetal/src/lora/gguf.rs:109` computes the scale without these checks and can
+  admit negative, zero, subnormal, or non-finite scales.
 - **Initialisation.** `B = +0` everywhere. `A = mul(sub(mul(u, 2), 1), bound)` with
   `u = random::uniform(key, [r, in])`, `key = Key::new(seed).fold_in(layer).fold_in(m)`, and m the
   module's index in (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj) = 0..6.
