@@ -67,7 +67,8 @@ reference's bytes (FNV-1a hashes of the bottle's output in `tests/fixtures/image
   libjpeg-turbo switches to box replication; the reference keeps the triangle filter with clamped edges, and
   so does rustymetal. Arithmetic coding, lossless / hierarchical and 12-bit JPEG are refused.
 - **GIF** first frame: LZW, global / local palette, interlace. The canvas starts black; transparent pixels of
-  the frame stay black; pixels outside the frame take the background colour only when its index is non-zero.
+  the frame and pixels with an out-of-range palette index stay black. A frame outside the canvas is
+  refused. Pixels outside the frame take the global background colour when its index is non-zero and valid.
 - **BMP**: 1/4/8-bit palette, 16/32-bit bit fields (channels widened by bit replication), 24/32-bit; RLE refused.
 - **WebP** (phase 2b, **done**): the reference result depends on the machine's `ffmpeg` (its native VP8
   decoder + swscale to rgb24); without ffmpeg the reference itself cannot decode WebP. So rustymetal's WebP is an
@@ -94,11 +95,21 @@ reference's bytes (FNV-1a hashes of the bottle's output in `tests/fixtures/image
     (7 to 12 levels on smooth libvpx content). Parity with the bottle on lossy WebP is therefore not claimed.
 - **TGA, PSD, HDR, PIC, PNM**: out of scope by decision; detected by magic bytes (TGA by its header fields)
   and refused with `Error::Unsupported` naming the format. Anything else: "unsupported image format".
-- Fuzz safety: bounds-checked readers, no `unwrap`, the size limit (`MAX_PIXELS` = 2^25, 65 536 per edge, or a
-  caller's smaller `decode_with_limit`) is checked before any image-sized allocation, inflate output is capped
-  at the exact expected size, and every Huffman / LZW / zlib table and distance is validated. The test mutates
-  13 fixtures 1 500 times each (no panics); a 330 000-mutation run of every fixture under overflow checks
-  also passed.
+
+### Image admission and decode errors
+
+`image::dimensions` reads the declared width and height for planning. Decoding enforces the image
+allocation limits. A zero dimension is `Error::Format`. An edge over 65,536 pixels or a pixel count
+over `2^25` is `Error::InvalidArgument` before any image-sized allocation. With
+`image::decode_with_limit`, the pixel limit is `min(max_pixels, 2^25)`. For WebP, both header
+inspection and decoding validate the RIFF chunk bounds and VP8 or VP8L frame header.
+
+PNG inflate output must match the row budget exactly, including one filter byte per row in each
+non-empty pass. An output overrun or underrun is `Error::Format`, as are out-of-range PNG and BMP
+palette indices. GIF leaves an out-of-range palette pixel black as described above.
+
+The decoder fuzz test mutates 13 fixtures 1,500 times each and checks for panics. A recorded
+330,000-mutation run of every fixture under overflow checks also passed.
 
 ## 3. Preprocessing (both projectors)
 
