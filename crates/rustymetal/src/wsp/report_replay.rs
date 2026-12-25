@@ -206,15 +206,11 @@ fn check_op_target_in_model(
                     if *layer >= ink.layers.len() {
                         return Err(not_found());
                     }
-                } else if model.nemotron_h.is_some() {
-                    if !is_lfm2 {
-                        return Err(Error::Unsupported(crate::nn::probes_nh::NH_ROUTED_EXPERT_ERR.into()));
-                    }
-                    let Some(ffn) = super::detach::wsp_layer_ffn(model, *layer) else {
-                        return Err(not_found());
-                    };
-                    if !matches!(ffn, FeedForward::Moe(_)) {
-                        return Err(not_found());
+                } else if let Some(res) = crate::nn::probes_nh::resolve_nh_expert_target(model, *layer, 0) {
+                    match res {
+                        Ok(_) => {}
+                        Err(e @ Error::Unsupported(_)) => return Err(e),
+                        Err(_) => return Err(not_found()),
                     }
                 } else {
                     let Some(ffn) = super::detach::wsp_layer_ffn(model, *layer) else {

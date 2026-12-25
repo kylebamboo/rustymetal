@@ -379,6 +379,8 @@ where
         )));
     }
     let data_start = gguf.header().data_start;
+    let arch = gguf.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+    crate::nn::probes_nh::validate_nh_gguf_arch(model, arch)?;
 
     // 3. Deduplicate touched `TargetKey`s and validate every tensor span before writing anything.
     let touched: BTreeSet<TargetKey> = session.applied_edits().iter().map(|e| e.target).collect();
@@ -391,7 +393,6 @@ where
                 "save_patched_gguf_cow: host-only PleTable({id}) cannot be exported into GGUF"
             )));
         }
-        let arch = gguf.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
         let (name, ssm_cfg) = if let Some(res) = crate::nn::probes_nh::resolve_nh_gguf_target(model, key, arch) {
             (res?, None)
         } else if let TargetKey::LinearAttnOut(l) = key {
