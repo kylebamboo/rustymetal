@@ -399,8 +399,10 @@ fn inkling2_swa_short_wrapped_checkpoint_memory_donation_and_estimate() {
     assert_eq!(est_ptd_chunked.checkpoint_bytes, conv_total, "PromptThenDecode chunked prompt holds conv only (no SWA save)");
     let est_ptd = m.kv_estimate(ring, ring + 5, &KvCacheConfig::default(), KvUse::PromptThenDecode);
     assert_eq!(est_ptd.checkpoint_bytes, 0, "PromptThenDecode unchunked holds no rollback copies");
-    // 2. Real wrapped Inkling 2 GPU forward: exclusive write donation + owned_bytes return to baseline + estimate bound.
+    // 2. Real wrapped Inkling 2 GPU forward (serial under TELEMETRY_LOCK): exact owned_bytes delta,
+    //    0 extra command buffers vs pre-wrap, exclusive write donation, and baseline return on Drop/abort.
     let toks = |n: usize, seed: usize| -> Vec<u32> { (0..n).map(|i| ((i * 7 + seed) % v) as u32).collect() };
+    let bad_toks = [0u32, 0, 0, 0, v as u32];
     {
         let mut warm = m.new_cache_with(cfg_c).unwrap();
         m.forward(&toks(ring, 1), &mut warm, true).unwrap().eval().unwrap();
@@ -408,37 +410,62 @@ fn inkling2_swa_short_wrapped_checkpoint_memory_donation_and_estimate() {
     }
     let mut cache = m.new_cache_with(cfg_c).unwrap();
     m.forward(&toks(ring - 5, 3), &mut cache, true).unwrap().eval().unwrap();
-    let own_pre = alloc::owned_bytes();
-    let ip0 = alloc::in_place_writes();
+    // Pre-wrap abort: 0 SWA rows saved -> 0 owned_bytes delta, 0 CBs, exact baseline return.
+    let (own_pa, cb_pa) = (alloc::owned_bytes(), alloc::command_buffers());
+    alloc::reset_peak();
+    assert!(m.forward(&bad_toks, &mut cache, true).is_err());
+    assert_eq!((alloc::peak_owned_bytes() - own_pa, alloc::owned_bytes(), alloc::command_buffers() - cb_pa), (0, own_pa, 0));
+    assert_eq!(cache.len(), ring - 5);
+
+    let (own_pre, ip0, cb0) = (alloc::owned_bytes(), alloc::in_place_writes(), alloc::command_buffers());
     alloc::reset_peak();
     let y_pre = m.forward(&toks(5, 4), &mut cache, true).unwrap();
     y_pre.eval().unwrap();
+    let cb_pre = alloc::command_buffers() - cb0;
     let pre_peak = (alloc::peak_owned_bytes() - own_pre) as usize;
     assert!(alloc::in_place_writes() - ip0 >= 2 * n_layers, "pre-wrap forward must donate KV stores");
     drop(y_pre);
     assert_eq!(alloc::owned_bytes(), own_pre, "pre-wrap forward must return owned_bytes to baseline");
     assert_eq!(cache.len(), ring);
 
-    // 1-run wrapped call (len = ring -> ring + 5): host UMA snapshot saves 5 rows per SWA layer.
-    let own_w1 = alloc::owned_bytes();
-    let ip1 = alloc::in_place_writes();
+    // 1-run wrapped abort (len = ring, t = 5): host UMA snapshot allocates exact sum(bucket(...)) and returns to baseline.
+    let (own_a1, ip_a1) = (alloc::owned_bytes(), alloc::in_place_writes());
+    alloc::reset_peak();
+    assert!(m.forward(&bad_toks, &mut cache, true).is_err());
+    assert_eq!((alloc::peak_owned_bytes() - own_a1) as usize, expected_5, "wrapped 1-run snapshot peak must equal sum(bucket(...))");
+    assert_eq!(alloc::owned_bytes(), own_a1, "wrapped 1-run abort must return owned_bytes to baseline");
+    assert!(alloc::in_place_writes() - ip_a1 >= 2 * n_layers, "wrapped 1-run rollback must donate KV stores");
+    assert_eq!(cache.len(), ring);
+
+    // 1-run wrapped call (len = ring -> ring + 5): host UMA snapshot submits 0 extra CBs vs pre-wrap.
+    let (own_w1, ip1, cb1) = (alloc::owned_bytes(), alloc::in_place_writes(), alloc::command_buffers());
     alloc::reset_peak();
     let y_w1 = m.forward(&toks(5, 5), &mut cache, true).unwrap();
     y_w1.eval().unwrap();
+    let cb_w1 = alloc::command_buffers() - cb1;
     let w1_peak = (alloc::peak_owned_bytes() - own_w1) as usize;
+    assert_eq!(cb_w1, cb_pre, "wrapped 1-run host-snapshot forward must submit 0 extra CBs vs pre-wrap");
     assert!(alloc::in_place_writes() - ip1 >= 2 * n_layers, "wrapped 1-run forward must keep exclusive write donation");
     drop(y_w1);
     assert_eq!(alloc::owned_bytes(), own_w1, "wrapped 1-run forward must return owned_bytes to baseline");
     assert!(w1_peak.saturating_sub(pre_peak) <= est_short.checkpoint_bytes, "wrapped delta {} > estimate {}", w1_peak.saturating_sub(pre_peak), est_short.checkpoint_bytes);
 
-    // Advance to 2-run seam (len = 2 * ring - 2), then run t = 5 overwriting [ring - 2..ring, 0..3].
+    // Advance to 2-run seam (len = 2 * ring - 2), then verify exact snapshot delta on abort and 0 extra CBs on forward.
     let rem = 2 * ring - 2 - cache.len();
     m.forward(&toks(rem, 6), &mut cache, true).unwrap().eval().unwrap();
     assert_eq!(cache.len(), 2 * ring - 2);
-    let own_w2 = alloc::owned_bytes();
-    let ip2 = alloc::in_place_writes();
+    let (own_a2, ip_a2) = (alloc::owned_bytes(), alloc::in_place_writes());
+    alloc::reset_peak();
+    assert!(m.forward(&bad_toks, &mut cache, true).is_err());
+    assert_eq!((alloc::peak_owned_bytes() - own_a2) as usize, expected_5, "wrapped 2-run seam snapshot peak must equal sum(bucket(...))");
+    assert_eq!(alloc::owned_bytes(), own_a2, "wrapped 2-run seam abort must return owned_bytes to baseline");
+    assert!(alloc::in_place_writes() - ip_a2 >= 2 * n_layers, "wrapped 2-run seam rollback must donate KV stores");
+    assert_eq!(cache.len(), 2 * ring - 2);
+
+    let (own_w2, ip2, cb2) = (alloc::owned_bytes(), alloc::in_place_writes(), alloc::command_buffers());
     let y_w2 = m.forward(&toks(5, 7), &mut cache, true).unwrap();
     y_w2.eval().unwrap();
+    assert_eq!(alloc::command_buffers() - cb2, cb_pre, "wrapped 2-run seam host-snapshot forward must submit 0 extra CBs vs pre-wrap");
     assert!(alloc::in_place_writes() - ip2 >= 2 * n_layers, "wrapped 2-run seam forward must keep exclusive write donation");
     drop(y_w2);
     assert_eq!(alloc::owned_bytes(), own_w2, "wrapped 2-run seam forward must return owned_bytes to baseline");

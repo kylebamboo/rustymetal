@@ -164,7 +164,7 @@ type Saved = (Vec<(usize, usize)>, Array);
 
 const HOST_SNAPSHOT_MAX_BYTES: usize = 64 * 1024;
 
-fn try_host_snapshot_swa(k: &Array, v: &Array, runs: &[(usize, usize)]) -> Result<Option<Array>> {
+pub(super) fn try_host_snapshot_swa(k: &Array, v: &Array, runs: &[(usize, usize)]) -> Result<Option<Array>> {
     let dt = k.dtype();
     let &[1, h, c, d] = k.shape() else { return Ok(None); };
     if k.device() != Device::Gpu || v.device() != Device::Gpu || v.dtype() != dt || v.shape() != [1, h, c, d] || !k.donatable(1, 1) || !v.donatable(1, 1) {
