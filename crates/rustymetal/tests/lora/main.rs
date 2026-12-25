@@ -23,6 +23,7 @@ mod deepseek_qwen;
 mod dora;
 mod dropout_targets;
 mod files;
+mod gguf_adapter_and_merge_boundaries;
 mod hybrid;
 mod identity;
 mod io_load_boundaries;

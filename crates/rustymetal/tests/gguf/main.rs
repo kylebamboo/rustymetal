@@ -20,5 +20,6 @@ mod models;
 mod quantised;
 
 mod gguf_tokenizer;
+mod gguf_write_and_safetensors_boundaries;
 mod tokenizer;
 mod tokenizer_load_boundaries;
