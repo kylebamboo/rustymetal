@@ -32,7 +32,7 @@ fn internal(e: &Error) -> (u16, String) {
 fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpReply {
     st.clock += 1;
     let clock = st.clock;
-    let Some(slot) = st.slots.get_mut(op.id) else {
+    let Some(slot) = st.slots[..ctx.sched.num_slots].get_mut(op.id) else {
         return Err((400, format!("slot id {} out of range", op.id)));
     };
     if slot.active.is_some() {

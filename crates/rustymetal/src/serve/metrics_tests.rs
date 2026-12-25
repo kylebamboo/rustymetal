@@ -14,6 +14,7 @@ fn test_scheduler(alias: &str) -> Arc<SharedScheduler> {
         false,
         crate::ExecMode::Exact,
         Arc::new(ChatRenderConfig {
+            sort_tools: false, reasoning_policy: Default::default(), reasoning: Default::default(),
             use_jinja: false,
             default_template: None,
             tool_use_template: None,
@@ -129,6 +130,7 @@ fn last_token_at_excludes_ttft_and_records_decode_stalls_and_piggyback_series() 
     let long_ago = Instant::now().checked_sub(Duration::from_millis(200)).unwrap_or_else(Instant::now);
     let mut act = ActiveJob {
         job: GenerationJob {
+            cache: Default::default(),
             req_id: 1,
             prompt_tokens: vec![0, 1],
             system_prefix_len: 0,

@@ -208,6 +208,10 @@ pub struct ToolCallDelta {
 
 /// Parse OpenAI `tools` and `tool_choice` fields from a chat request JSON object.
 pub fn parse_tools_and_choice(root: &Json) -> Result<(Vec<ToolDef>, ToolChoice)> {
+    parse_tools_and_choice_sorted(root, false)
+}
+
+pub(super) fn parse_tools_and_choice_sorted(root: &Json, sort_tools: bool) -> Result<(Vec<ToolDef>, ToolChoice)> {
     let mut tools = Vec::new();
     if let Some(t_val) = root.get("tools").filter(|v| !v.is_null()) {
         let arr = t_val
@@ -244,7 +248,8 @@ pub fn parse_tools_and_choice(root: &Json) -> Result<(Vec<ToolDef>, ToolChoice)>
                 .get("parameters")
                 .or_else(|| fn_obj.get("input_schema"))
                 .cloned()
-                .unwrap_or_else(|| Json::Object(vec![("type".into(), Json::String("object".into()))]));
+                .unwrap_or_else(|| Json::Object(vec![("type".into(), Json::String("object".into()))]))
+                .canonicalized(Some(sort_tools));
             let strict = fn_obj
                 .get("strict")
                 .and_then(Json::as_bool)
@@ -262,6 +267,9 @@ pub fn parse_tools_and_choice(root: &Json) -> Result<(Vec<ToolDef>, ToolChoice)>
         }
     }
 
+    if sort_tools {
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     let choice = match root.get("tool_choice").filter(|v| !v.is_null()) {
         None => ToolChoice::Auto,
         Some(Json::String(s)) => match s.as_str() {
@@ -360,8 +368,9 @@ fn history_call(tc: &Json) -> (String, String) {
     let fn_obj = tc.get("function").unwrap_or(tc);
     let name = fn_obj.get("name").and_then(Json::as_str).unwrap_or("tool").to_string();
     let args = match fn_obj.get("arguments").or_else(|| fn_obj.get("input")) {
-        Some(Json::String(s)) => s.clone(),
-        Some(other) => serialize_json(other),
+        Some(Json::String(s)) => crate::json::parse(s)
+            .map_or_else(|_| s.clone(), |value| value.to_canonical_sorted_string()),
+        Some(other) => other.to_canonical_sorted_string(),
         None => "{}".into(),
     };
     (name, args)
@@ -379,7 +388,7 @@ pub fn tool_system_block(tools: &[ToolDef], choice: &ToolChoice, family: ToolFam
                 "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}",
                 json_quote(&t.name),
                 json_quote(&t.description),
-                serialize_json(&t.parameters)
+                t.parameters.to_canonical_schema_string(false)
             )
         })
         .collect();

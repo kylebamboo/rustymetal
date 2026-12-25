@@ -4,6 +4,7 @@
 //! into unified memory and shares it across `--slots N` (`-np N`, default `2`) cooperative KV
 //! cache slots on `http://<host>:<port>`.
 
+mod args;
 mod cli;
 mod encoder;
 
@@ -28,12 +29,7 @@ fn main() -> Result<()> {
 }
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
-    let usage = || -> ! {
-        eprintln!(
-            "usage: rustymetal serve [--host ADDR] [--port PORT] [--slots N] [--ctx-size N] [--alias NAME] [OPTIONS] <model-dir-or.gguf>\nRun `rustymetal serve --help` for full option details."
-        );
-        std::process::exit(2)
-    };
+    use args::usage;
 
     let mut cfg = ServeConfig::default();
     let mut alias_opt: Option<String> = None;
@@ -83,11 +79,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         } else if !only_pos && a == "--" {
             only_pos = true;
         } else if only_pos || !a.starts_with('-') {
-            if model_opt.is_some() {
-                eprintln!("unexpected extra positional argument {a:?}");
-                usage();
-            }
-            model_opt = Some(a);
+            args::positional(&mut model_opt, a);
         } else if a == "--cpu" {
             cpu = true;
         } else if a == "--exact" || a == "--t2" {
@@ -119,6 +111,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.spec.ngram = Some(true);
         } else if a == "--no-spec-ngram" {
             cfg.spec.ngram = Some(false);
+        } else if a == "--sort-tools" {
+            cfg.sort_tools = true;
         } else if a == "--context-shift" {
             cfg.persist.context_shift = true;
         } else if a == "--no-context-shift" {
@@ -146,14 +140,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut cfg.kv_config, &mut tq4_protect_explicit) {
             cfg.explicit_tune_overrides.insert(rustymetal::serve::config::ExplicitServeOverrides::TQ4_BOUNDARIES);
         } else {
-            let (name, inline) = match a.split_once('=') {
-                Some((n, v)) => (n.to_string(), Some(v.to_string())),
-                None => (a.clone(), None),
-            };
-            let Some(val) = inline.or_else(|| args.next()) else {
-                eprintln!("{name} needs a value");
-                usage()
-            };
+            let (name, val) = args::option_value(a, &mut args);
             let bad = |what: &str| -> ! {
                 eprintln!("{name}: expected {what}, got {val:?}");
                 usage()
@@ -208,6 +195,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     let tmpl_str = std::fs::read_to_string(&val)
                         .map_err(|e| Error::Io(format!("read --chat-template-file {val}: {e}")))?;
                     cfg.chat_template = Some(tmpl_str);
+                }
+                "--reasoning-cache-policy" => {
+                    cfg.reasoning_cache_policy = val.parse().unwrap_or_else(|_| bad("off, rehydrate, excise, or auto"));
                 }
                 "--chat-template-kwargs" => cfg.chat_template_kwargs = Some(val),
                 "--reasoning-format" => match val.as_str() {

@@ -232,6 +232,8 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--chat-template" | "--chat-template-file" => "chat_template",
         "--chat-template-kwargs" => "chat_template_kwargs",
         "--reasoning-format" => "reasoning_format",
+        "--reasoning-cache-policy" => "reasoning_cache_policy",
+        "--sort-tools" => "sort_tools",
         "-md" | "--model-draft" | "--draft-model" => "draft_model",
         "--draft-head" => "draft_head",
         "--spec-max-ctx" => "spec_max_ctx",
@@ -366,6 +368,12 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_bool(obj, "jinja")? {
         entry.serve.jinja = v;
+    }
+    if let Some(v) = opt_str(obj, "reasoning_cache_policy")? {
+        entry.serve.reasoning_cache_policy = v.parse()?;
+    }
+    if let Some(v) = opt_bool(obj, "sort_tools")? {
+        entry.serve.sort_tools = v;
     }
     if let Some(v) = opt_str(obj, "chat_template")? {
         entry.serve.chat_template = Some(v);
@@ -636,3 +644,16 @@ fn parse_bytes_json(v: &Json, key: &str) -> Result<u64> {
 
 #[cfg(test)]
 mod tests;
+
+impl super::ServeConfig {
+    pub(super) fn build_chat_render(
+        &self, tok: &crate::tokenizer::Tokenizer, is_qwen4: bool,
+    ) -> Result<super::chat::ChatRenderConfig> {
+        let mut render = super::chat::ChatRenderConfig::build(
+            tok, is_qwen4, self.jinja, self.chat_template.as_deref(), self.chat_template_kwargs.as_deref(),
+        )?;
+        render.sort_tools = self.sort_tools;
+        render.reasoning_policy = self.reasoning_cache_policy;
+        Ok(render)
+    }
+}

@@ -44,10 +44,12 @@ pub(in crate::serve) fn reserve_hint(prompt: usize, max_new: usize, ctx_size: us
 
 /// Phase 2: admit popped jobs onto idle slots in order, requeueing the remainder once no slot fits.
 pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, admit_jobs: Vec<(GenerationJob, Instant)>) {
-    let admit_prompts: Vec<Vec<u32>> = admit_jobs.iter().map(|(j, _)| j.prompt_tokens.clone()).collect();
+    let admit_prompts: Vec<Vec<u32>> = admit_jobs.iter().map(|(j, _)| {
+        if j.cache_prompt { j.prompt_tokens.clone() } else { Vec::new() }
+    }).collect();
     let mut admit_iter = admit_jobs.into_iter().enumerate();
     while let Some((admit_i, (mut job, enqueued_at))) = admit_iter.next() {
-        if job.cancelled.load(Ordering::Relaxed) {
+        if job.cancelled.load(Ordering::Acquire) {
             continue;
         }
         // images: run the vision projector for any not held yet (docs/VISION.md §5)
@@ -61,17 +63,36 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
                 continue;
             }
         }
-        let max_reuse = job.prompt_tokens.len().saturating_sub(1);
+        if job.cancelled.load(Ordering::Acquire) {
+            continue;
+        }
+        if (!job.cache_prompt || !ctx.allow_prefix_reuse || !job.media.is_empty())
+            && let Some(turn) = job.cache.reasoning.as_mut()
+        {
+            turn.anchor = None;
+        }
+        let max_reuse = job.max_prefix_reuse();
         let radix_reuse = if ctx.allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
             st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora)
         } else {
             0
         };
-        let Some(slot_idx) = select_idle_slot(&st.slots, &job, ctx.allow_prefix_reuse, radix_reuse) else {
+        if !job.is_aux() && super::aux_lane::serial_scratch_active(ctx, st) {
+            requeue_front(ctx.sched, (job, enqueued_at), admit_iter.map(|(_, j)| j));
+            break;
+        }
+        let slot_idx = if job.is_aux() {
+            let Some((aux, idx)) = super::aux_lane::reserve_slot(ctx, st, job, enqueued_at) else { continue };
+            job = aux;
+            idx
+        } else if let Some(idx) = select_idle_slot(&st.slots[..ctx.sched.num_slots], &job, ctx.allow_prefix_reuse, radix_reuse) {
+            idx
+        } else {
             requeue_front(ctx.sched, (job, enqueued_at), admit_iter.map(|(_, j)| j));
             break;
         };
         admit_onto_slot(ctx, st, job, enqueued_at, slot_idx, max_reuse, admit_i, &admit_prompts);
+        super::aux_lane::release_idle(ctx, st);
     }
 }
 
@@ -80,9 +101,9 @@ fn requeue_front(sched: &SharedScheduler, job: (GenerationJob, Instant), rest: i
     if let Ok(mut g) = sched.inner.lock() {
         let rest: Vec<(GenerationJob, Instant)> = rest.collect();
         for rem in rest.into_iter().rev() {
-            g.pending.push_front(rem);
+            super::aux_lane::requeue(&mut g, rem);
         }
-        g.pending.push_front(job);
+        super::aux_lane::requeue(&mut g, job);
     }
 }
 
@@ -122,6 +143,15 @@ fn admit_onto_slot(
     } else {
         0
     };
+    let break_info = if reuse_ok && let Some(layout) = job.cache.layout.as_ref() {
+        let slots = st.slots.iter().filter(|slot| slot.lora.key == job.lora).map(crate::serve::radix::prefix_diag::reusable_cached_tokens);
+        let candidates = slots.chain(st.radix.diagnostic_prefixes(&job.lora));
+        ctx.sched.prefixes.lock().map_or_else(|_| Default::default(), |history| {
+            history.classify(&job.prompt_tokens, &job.lora, layout, candidates)
+        })
+    } else {
+        Default::default()
+    };
     let slot = &mut st.slots[slot_idx];
     slot.last_used = st.clock;
     let slot_lcp = if reuse_ok { common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse) } else { 0 };
@@ -152,7 +182,9 @@ fn admit_onto_slot(
     // per request, bounded: the prompt plus a small headroom, so the first decode steps never reallocate the stores
     // (the stall of a prompt that lands on a capacity boundary), without sizing a one-line chat's stores for
     // --ctx-size (the slot's cache would zero-fill it and radix entries would share it)
-    ctx.model.reserve_kv(&mut slot.cache, reserve_hint(job.prompt_tokens.len(), job.max_new, ctx.sched.ctx_size));
+    if !job.is_aux() {
+        ctx.model.reserve_kv(&mut slot.cache, reserve_hint(job.prompt_tokens.len(), job.max_new, ctx.sched.ctx_size));
+    }
     let anchors = plan_anchors(ctx, &job, reused, max_reuse, prev_lcp);
     let req_id = job.req_id;
     let prompt_len = job.prompt_tokens.len();
@@ -167,6 +199,11 @@ fn admit_onto_slot(
         "[slot {}] req #{req_id}: start (prompt={} tokens, reused_kv={}, max_new={})",
         slot.id, prompt_len, reused, job.max_new
     );
+    if job.cache.layout.is_some() {
+        let break_info = if reused > break_info.token { Default::default() } else { break_info };
+        ctx.sched.metrics.record_prefix_break(break_info.reason);
+        let _ = job.tx.send(JobEvent::Admitted { reused_tokens: reused, break_info, cache_enabled: reuse_ok });
+    }
     ctx.sched.update_slot(slot.id, true, Some(req_id), reused, 0);
     slot.active = Some(ActiveJob {
         job,

@@ -171,6 +171,7 @@ fn queued_cancellation_preserves_the_slot_and_shutdown_refuses_a_stale_scheduler
         let (tx, rx) = mpsc::channel();
         sched
             .try_enqueue(GenerationJob {
+                cache: Default::default(),
                 req_id: sched.alloc_req_id(),
                 prompt_tokens: b"abc".iter().copied().map(u32::from).collect(),
                 system_prefix_len: 0,
@@ -455,4 +456,57 @@ fn shared_prefix_survives_its_origin_and_releasing_one_borrower() {
         model.forward(&[29], &mut second, false).unwrap().to_bits().unwrap(),
         model.forward(&[29], &mut reference, false).unwrap().to_bits().unwrap()
     );
+}
+
+#[test]
+fn optional_auxiliary_lane_leaves_the_single_foreground_slot_warm() {
+    use crate::fixture::raw_http_headers;
+    let router = start(one_slot());
+    let prompt = "abcdefghijklmnop";
+    assert_eq!(completion(&router, prompt, None, true).1, 0);
+    let before = slots(&router.handle, "alpha");
+    let (status, headers, body) = raw_http_headers(
+        router.handle.local_addr(), "POST", "/v1/chat/completions", "x-rustymetal-lane: aux\r\n",
+        r#"{"model":"alpha","messages":[{"role":"user","content":"title please"}],"max_tokens":1}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(headers.to_ascii_lowercase().contains("x-rustymetal-prefix-break: none"));
+    let after = slots(&router.handle, "alpha");
+    assert_eq!(before[0].n_past, after[0].n_past);
+    assert_eq!(before[0].rewind_ring_entries, after[0].rewind_ring_entries);
+    assert_eq!(before[0].rewind_ring_bytes, after[0].rewind_ring_bytes);
+    assert_eq!(completion(&router, prompt, None, true).1, 15);
+}
+
+#[test]
+fn stream_and_json_expose_prefix_break_and_anthropic_cache_creation() {
+    use crate::fixture::raw_http_headers;
+    let mut cfg = one_slot();
+    cfg.serve.chat_template = Some("qwen3".into());
+    let router = RouterFixture::start(
+        RouterConfig { metrics: true, ..RouterConfig::default() }, vec![preload(cfg, SEED)], vec![],
+    );
+    let addr = router.handle.local_addr();
+    let message = |system| format!(
+        r#"{{"model":"alpha","system":"{system}","messages":[{{"role":"user","content":"explain an idea"}}],"max_tokens":1}}"#
+    );
+    let (code, head, body) = raw_http_headers(addr, "POST", "/v1/messages", "", &message("original"));
+    assert_eq!(code, 200, "{body}");
+    assert!(head.contains("x-rustymetal-prefix-break: none"), "{head}");
+    let first = rustymetal::json::parse(&body).unwrap();
+    let usage = first.get("usage").unwrap();
+    assert_eq!(usage.get("input_tokens"), usage.get("cache_creation_input_tokens"));
+
+    let (code, head, body) = raw_http_headers(addr, "POST", "/v1/messages", "", &message("edited"));
+    assert_eq!(code, 200, "{body}");
+    assert!(head.contains("x-rustymetal-prefix-break: system;token="), "{head}");
+    assert!(head.contains("Access-Control-Expose-Headers: x-rustymetal-prefix-break"), "{head}");
+
+    let (code, _, body) = raw_http_headers(addr, "POST", "/v1/chat/completions", "",
+        r#"{"model":"alpha","messages":[{"role":"user","content":"other"}],"max_tokens":1,"stream":true,"stream_options":{"include_usage":true}}"#);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("\"prefix_break\":"), "{body}");
+    let (code, _, metrics) = raw_http_headers(addr, "GET", "/metrics", "", "");
+    assert_eq!(code, 200, "{metrics}");
+    assert!(metrics.contains("rustymetal_prefix_breaks_total{reason=\"system\"} "), "{metrics}");
 }

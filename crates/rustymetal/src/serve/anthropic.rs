@@ -4,8 +4,9 @@
 use super::chat::{json_quote, thinking_disabled_with_defaults};
 #[cfg(test)]
 use super::chat::ChatMessage;
-use super::engine::{GenerationJob, JobEvent, SharedScheduler};
-use super::http::{HttpRequest, begin_sse, write_json};
+use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
+use super::radix::prefix_diag::AdmissionEvents;
+use super::http::{HttpRequest, begin_sse_prefix, write_json, write_json_prefix};
 use super::params::parse_gen_opts;
 use super::sampling::SamplingContext;
 use super::parse_json_body;
@@ -19,6 +20,10 @@ use std::io::Write as _;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+
+fn cache_creation_tokens(cache_prompt: bool, prompt: usize, reused: usize) -> usize {
+    if cache_prompt { prompt.saturating_sub(reused) } else { 0 }
+}
 
 fn write_anthropic_sse(stream: &mut TcpStream, event: &str, data: &str) -> std::io::Result<()> {
     let payload = format!("event: {event}\ndata: {data}\n\n");
@@ -37,6 +42,7 @@ pub fn write_anthropic_error(stream: &mut TcpStream, code: u16, err_type: &str, 
 
 fn parse_anthropic_tools(
     root: &Json,
+    sort_tools: bool,
 ) -> std::result::Result<(Vec<ToolDef>, ToolChoice), (u16, &'static str, String)> {
     let bad = |m: String| (400u16, "invalid_request_error", m);
     let mut tools = Vec::new();
@@ -66,7 +72,8 @@ fn parse_anthropic_tools(
                 .get("input_schema")
                 .or_else(|| item.get("parameters"))
                 .cloned()
-                .unwrap_or_else(|| Json::Object(vec![("type".into(), Json::String("object".into()))]));
+                .unwrap_or_else(|| Json::Object(vec![("type".into(), Json::String("object".into()))]))
+                .canonicalized(Some(sort_tools));
             let strict = item.get("strict").and_then(Json::as_bool).unwrap_or(false);
             if strict {
                 cached_compile_json_schema(&parameters).map_err(|e| bad(e.to_string()))?;
@@ -80,6 +87,9 @@ fn parse_anthropic_tools(
         }
     }
 
+    if sort_tools {
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     let choice = match root.get("tool_choice").filter(|v| !v.is_null()) {
         None => ToolChoice::Auto,
         Some(Json::String(s)) => match s.as_str() {
@@ -152,7 +162,7 @@ pub fn handle_count_tokens(
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
     let family = ToolFamily::detect(tok, sched.is_qwen4);
-    let (tools, choice) = parse_anthropic_tools(&root)?;
+    let (tools, choice) = parse_anthropic_tools(&root, sched.chat_render.sort_tools)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
     let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
     let disable_think = anthropic_thinking_disabled(&root, &sched.chat_render.default_kwargs);
@@ -203,7 +213,7 @@ pub fn handle_messages(
     }
 
     let family = ToolFamily::detect(tok, sched.is_qwen4);
-    let (tools, choice) = parse_anthropic_tools(&root)?;
+    let (tools, choice) = parse_anthropic_tools(&root, sched.chat_render.sort_tools)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
     let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
     let root = match sched.vision() {
@@ -245,11 +255,13 @@ pub fn handle_messages(
         .to_string();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
+    let cache = GenerationCache::request(req, &root, if choice == ToolChoice::None { &[] } else { &tools }, &mut enc, n_prompt);
     let (tx, rx) = mpsc::channel();
     let prompt_len = enc.tokens.len();
 
     sched
         .try_enqueue(GenerationJob {
+            cache,
             req_id,
             prompt_tokens: enc.tokens,
             system_prefix_len: enc.system_prefix_len,
@@ -291,13 +303,16 @@ pub fn handle_messages(
     let id_q = json_quote(&msg_id);
     let model_q = json_quote(&model_name);
 
+    let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        if begin_sse(stream).is_err() {
+        if begin_sse_prefix(stream, Some(&admission.header())).is_err() {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
+        let cached_at_admission = admission.reused_tokens;
+        let cache_creation = cache_creation_tokens(admission.cache_enabled, prompt_len, cached_at_admission);
         let msg_start = format!(
-            "{{\"type\":\"message_start\",\"message\":{{\"id\":{id_q},\"type\":\"message\",\"role\":\"assistant\",\"model\":{model_q},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":0}}}}}}"
+            "{{\"type\":\"message_start\",\"message\":{{\"id\":{id_q},\"type\":\"message\",\"role\":\"assistant\",\"model\":{model_q},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_len},\"cache_read_input_tokens\":{cached_at_admission},\"cache_creation_input_tokens\":{cache_creation},\"output_tokens\":0}}}}}}"
         );
         if write_anthropic_sse(stream, "message_start", &msg_start).is_err() {
             cancelled.store(true, Ordering::Relaxed);
@@ -327,8 +342,9 @@ pub fn handle_messages(
             true
         };
 
-        while let Ok(ev) = rx.recv() {
+        while let Ok(ev) = admission.recv(&rx) {
             match ev {
+                JobEvent::Admitted { .. } => {}
                 JobEvent::Delta {
                     reasoning,
                     content,
@@ -438,8 +454,10 @@ pub fn handle_messages(
                 } => {
                     let _ = close_cur(stream, &mut cur_block);
                     let sr = map_stop_reason(finish_reason);
+                    let cache_creation = cache_creation_tokens(admission.cache_enabled, prompt_tokens, reused_tokens);
+                    let prefix_break = json_quote(&admission.info.to_string());
                     let md = format!(
-                        "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{},\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{prompt_tokens},\"cache_read_input_tokens\":{reused_tokens},\"output_tokens\":{completion_tokens}}}}}",
+                        "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{},\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{prompt_tokens},\"cache_read_input_tokens\":{reused_tokens},\"cache_creation_input_tokens\":{cache_creation},\"output_tokens\":{completion_tokens},\"prefix_break\":{prefix_break}}}}}",
                         json_quote(sr)
                     );
                     let _ = write_anthropic_sse(stream, "message_delta", &md);
@@ -464,8 +482,9 @@ pub fn handle_messages(
     } else {
         let mut full_reasoning = String::new();
         let mut full_content = String::new();
-        while let Ok(ev) = rx.recv() {
+        while let Ok(ev) = admission.recv(&rx) {
             match ev {
+                JobEvent::Admitted { .. } => {}
                 JobEvent::Delta {
                     reasoning, content, ..
                 } => {
@@ -505,12 +524,13 @@ pub fn handle_messages(
                         ));
                     }
                     let sr = map_stop_reason(finish_reason);
+                    let cache_creation = cache_creation_tokens(admission.cache_enabled, prompt_tokens, reused_tokens);
                     let body = format!(
-                        "{{\"id\":{id_q},\"type\":\"message\",\"role\":\"assistant\",\"model\":{model_q},\"content\":[{}],\"stop_reason\":{},\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_tokens},\"cache_read_input_tokens\":{reused_tokens},\"output_tokens\":{completion_tokens}}}}}",
+                        "{{\"id\":{id_q},\"type\":\"message\",\"role\":\"assistant\",\"model\":{model_q},\"content\":[{}],\"stop_reason\":{},\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_tokens},\"cache_read_input_tokens\":{reused_tokens},\"cache_creation_input_tokens\":{cache_creation},\"output_tokens\":{completion_tokens}}}}}",
                         blocks.join(","),
                         json_quote(sr)
                     );
-                    let _ = write_json(stream, 200, &body);
+                    let _ = write_json_prefix(stream, 200, &body, Some(&admission.header()));
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {

@@ -137,7 +137,7 @@ fn run_decode_chunk(
         let Some(act) = slot.active.as_ref() else { continue };
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
         let max_k = mtp_head.map_or(0, |h| mtp_draft_k.min(h.max_k()).min(spec.cfg.draft_max));
-        let can_mtp = allow_spec_lookup
+        let can_mtp = act.job.allow_spec() && allow_spec_lookup
             && max_k > 0
             && slot.lora.is_additive_or_none()
             && rem_budget > 0
@@ -221,7 +221,8 @@ fn run_decode_chunk(
     // Suppressed on piggyback ticks so `active_decode_rows` stays exact for tile-slack sizing.
     if pb_tokens == 0 && allow_spec_lookup && mtp_head.is_none() && spec.batched_enabled() {
         let pos: Vec<usize> = (0..plans.len())
-            .filter(|&i| plans[i].prefill.is_none() && plans[i].tokens.len() == 1 && !plans[i].mtp_anchor_committed)
+            .filter(|&i| plans[i].prefill.is_none() && plans[i].tokens.len() == 1 && !plans[i].mtp_anchor_committed
+                && slots[plans[i].idx].active.as_ref().is_some_and(|act| act.job.allow_spec()))
             .collect();
         let cands: Vec<(usize, u32)> = pos.iter().map(|&i| (plans[i].idx, plans[i].tokens[0])).collect();
         // Draft-model failures are absorbed inside (empty drafts, that request drafts no more); an
@@ -511,7 +512,7 @@ pub(super) fn step_ready_decode_batch(
     }
     // 1. Cancellation pass across all active slots (unified SSE cancel cleanup).
     for slot in slots.iter_mut() {
-        if slot.active.as_ref().is_some_and(|a| a.job.cancelled.load(Ordering::Relaxed))
+        if slot.active.as_ref().is_some_and(|a| !a.job.needs_slot_step() && a.job.cancelled.load(Ordering::Relaxed))
             && let Some(act) = slot.active.take()
         {
             cancel_active_slot(model, kv_cfg, allow_prefix_reuse, radix, sched, clock, slot, &act);
@@ -526,7 +527,7 @@ pub(super) fn step_ready_decode_batch(
     let mut ready_decode: Vec<ReadySlot> = Vec::new();
     for idx in 0..slots.len() {
         let Some(mut act) = slots[idx].active.take() else { continue };
-        if act.prefill_pos < act.job.prompt_tokens.len() {
+        if act.job.needs_slot_step() || act.prefill_pos < act.job.prompt_tokens.len() {
             slots[idx].active = Some(act);
             fallback_slots.push(idx);
             continue;

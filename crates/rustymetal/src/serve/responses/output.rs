@@ -14,6 +14,7 @@ pub(super) struct Usage {
     pub cached: usize,
     pub output: usize,
     pub reasoning: usize,
+    pub prefix_break: Option<super::super::engine::PrefixBreak>,
 }
 
 /// Static per-response fields echoed into every response object.
@@ -75,8 +76,11 @@ impl RespMeta {
         let usage = usage.map_or_else(
             || "null".to_string(),
             |u| {
+                let prefix = u.prefix_break.map_or_else(String::new, |info| {
+                    format!(",\"prefix_break\":{}", json_quote(&info.to_string()))
+                });
                 format!(
-                    "{{\"input_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{}}},\"output_tokens\":{},\"output_tokens_details\":{{\"reasoning_tokens\":{}}},\"total_tokens\":{}}}",
+                    "{{\"input_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{}}},\"output_tokens\":{},\"output_tokens_details\":{{\"reasoning_tokens\":{}}},\"total_tokens\":{}{prefix}}}",
                     u.input,
                     u.cached,
                     u.output,

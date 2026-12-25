@@ -265,6 +265,8 @@ pub enum ThoughtProtocol {
 
 /// Encoded chat prompt + active [`ThoughtProtocol`] + reusable prefix boundaries.
 pub struct EncodedChat {
+    pub(super) reasoning_turn: Option<render::reasoning_cache::ReasoningTurn>,
+    pub(super) tools_prefix_start: Option<usize>,
     pub tokens: Vec<u32>,
     pub protocol: ThoughtProtocol,
     /// Token count after encoding all contiguous leading `system`/`developer` message(s) (0 if none).

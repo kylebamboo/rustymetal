@@ -52,6 +52,7 @@ fn desktop_stream_priority_on_nonzero_slot_and_code_bounds() {
         let (tx, _rx) = std::sync::mpsc::channel();
         ActiveJob {
             job: GenerationJob {
+                cache: Default::default(),
                 req_id,
                 prompt_tokens: vec![1; prompt_len],
                 system_prefix_len: 0,

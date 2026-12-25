@@ -19,14 +19,47 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Instant;
 
 mod admit;
+#[path = "aux_lane.rs"]
+pub(super) mod aux_lane;
 mod slot_ops;
 pub(in crate::serve) mod tick;
 
 pub use tick::run_engine_loop;
+pub use super::radix::prefix_diag::{PrefixBreak, PrefixBreakReason};
+
+#[derive(Default)]
+pub struct GenerationCache {
+    lane: aux_lane::RequestLane,
+    pub(super) layout: Option<super::radix::prefix_diag::PromptLayout>,
+    pub(super) visible: String,
+    pub(super) thought_seen: bool,
+    pub(super) reasoning: Option<super::chat::render::reasoning_cache::ReasoningTurn>,
+    pub(super) completion: Option<JobEvent>,
+}
+
+impl GenerationCache {
+    pub(super) fn lane_only(req: &super::http::HttpRequest, root: &crate::json::Json) -> Self {
+        Self { lane: aux_lane::classify(req, root), ..Self::default() }
+    }
+
+    pub(super) fn request(
+        req: &super::http::HttpRequest, root: &crate::json::Json, tools: &[ToolDef],
+        encoded: &mut super::chat::EncodedChat, original_len: usize,
+    ) -> Self {
+        let lane = aux_lane::classify(req, root);
+        let reasoning = encoded.reasoning_turn.take()
+            .filter(|_| lane != aux_lane::RequestLane::Aux && encoded.tokens.len() == original_len);
+        let layout = super::radix::prefix_diag::PromptLayout::from_request(root, tools)
+            .with_boundaries(encoded.system_prefix_len, encoded.tools_prefix_start);
+        Self { lane, layout: Some(layout), reasoning, ..Self::default() }
+    }
+}
+
 
 /// Streaming / completion events emitted by a slot to its waiting HTTP connection.
 #[derive(Debug)]
 pub enum JobEvent {
+    Admitted { reused_tokens: usize, break_info: PrefixBreak, cache_enabled: bool },
     Delta {
         reasoning: String,
         content: String,
@@ -49,6 +82,7 @@ pub enum JobEvent {
 
 /// Request queued from an HTTP worker thread onto the GPU scheduler.
 pub struct GenerationJob {
+    pub cache: GenerationCache,
     pub req_id: u64,
     pub prompt_tokens: Vec<u32>,
     pub system_prefix_len: usize,
@@ -74,6 +108,20 @@ pub struct GenerationJob {
     pub media: Vec<crate::vision::media::PendingImage>,
     pub cancelled: Arc<AtomicBool>,
     pub tx: mpsc::Sender<JobEvent>,
+}
+
+impl GenerationJob {
+    pub(super) fn is_aux(&self) -> bool { self.cache.lane == aux_lane::RequestLane::Aux }
+    pub(super) fn allow_spec(&self) -> bool { !self.is_aux() }
+
+    pub(super) fn needs_slot_step(&self) -> bool { self.is_aux() || self.cache.reasoning.as_ref().is_some_and(|turn| turn.anchor.is_some()) }
+
+    pub(super) fn max_prefix_reuse(&self) -> usize {
+        let end = self.prompt_tokens.len().saturating_sub(1);
+        self.cache.reasoning.as_ref().and_then(|turn| turn.anchor).map_or(end, |anchor| {
+            end.min(anchor.saturating_sub(1))
+        })
+    }
 }
 
 /// Public snapshot of one server slot (`GET /slots`).
@@ -184,6 +232,8 @@ impl EnqueueError {
 
 pub(super) struct QueueInner {
     pending: VecDeque<(GenerationJob, Instant)>,
+    pending_bg: VecDeque<(GenerationJob, Instant)>,
+    bg_retry: Option<Instant>,
     pending_embed: VecDeque<EmbedJob>,
     pending_rerank: VecDeque<RerankJob>,
     pending_slot_ops: VecDeque<super::slot_store::SlotOp>,
@@ -209,6 +259,7 @@ pub struct SharedScheduler {
     pub exec_mode: crate::ExecMode,
     pub chat_render: Arc<ChatRenderConfig>,
     pub(crate) metrics: super::metrics::ServeMetrics,
+    pub(super) prefixes: Mutex<super::radix::prefix_diag::PrefixHistory>,
     spec_counters: super::spec::SpecCounters,
     /// KV persistence / context-shift options (set once by `serve_with_listener`).
     persist: std::sync::OnceLock<super::slot_store::PersistConfig>,
@@ -271,6 +322,8 @@ impl SharedScheduler {
         Arc::new(SharedScheduler {
             inner: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
+                pending_bg: VecDeque::new(),
+                bg_retry: None,
                 pending_embed: VecDeque::new(),
                 pending_rerank: VecDeque::new(),
                 pending_slot_ops: VecDeque::new(),
@@ -292,6 +345,7 @@ impl SharedScheduler {
             exec_mode,
             chat_render,
             metrics: super::metrics::ServeMetrics::default(),
+            prefixes: Mutex::default(),
             spec_counters: super::spec::SpecCounters::default(),
             persist: std::sync::OnceLock::new(),
             rewind_options: std::sync::OnceLock::new(),
@@ -491,20 +545,25 @@ impl SharedScheduler {
 
     fn check_queue_limit(&self, g: &QueueInner) -> std::result::Result<(), EnqueueError> {
         let limit = self.max_queue_depth.load(Ordering::Relaxed);
-        if limit > 0 && (g.pending.len() + g.pending_embed.len() + g.pending_rerank.len()) >= limit {
+        if limit > 0 && (g.pending.len() + g.pending_bg.len() + g.pending_embed.len() + g.pending_rerank.len()) >= limit {
             self.metrics.inc_rejected_429();
             return Err(EnqueueError::QueueFull { limit });
         }
         Ok(())
     }
 
-    pub fn try_enqueue(&self, job: GenerationJob) -> std::result::Result<(), EnqueueError> {
+    pub fn try_enqueue(&self, mut job: GenerationJob) -> std::result::Result<(), EnqueueError> {
         let mut g = self.inner.lock().map_err(|_| EnqueueError::Internal("scheduler mutex poisoned".into()))?;
         if g.shutdown {
             return Err(EnqueueError::Shutdown);
         }
         self.check_queue_limit(&g)?;
-        g.pending.push_back((job, Instant::now()));
+        if job.is_aux() {
+            job.cache_prompt = false;
+            g.pending_bg.push_back((job, Instant::now()));
+        } else {
+            g.pending.push_back((job, Instant::now()));
+        }
         drop(g);
         self.notify_engine();
         Ok(())
@@ -567,7 +626,7 @@ impl SharedScheduler {
             }
             self.cv.notify_all();
             (
-                std::mem::take(&mut g.pending),
+                std::mem::take(&mut g.pending).into_iter().chain(std::mem::take(&mut g.pending_bg)),
                 std::mem::take(&mut g.pending_embed),
                 std::mem::take(&mut g.pending_rerank),
                 std::mem::take(&mut g.pending_slot_ops),
@@ -601,13 +660,14 @@ impl SharedScheduler {
     pub(crate) fn total_queue_depth(&self) -> usize {
         self.inner
             .lock()
-            .map_or(0, |g| g.pending.len() + g.pending_embed.len() + g.pending_rerank.len())
+            .map_or(0, |g| g.pending.len() + g.pending_bg.len() + g.pending_embed.len() + g.pending_rerank.len())
     }
 
     /// Whether this scheduler has any queued work waiting to be popped.
     pub(crate) fn has_queued_work(&self) -> bool {
         self.inner.lock().is_ok_and(|g| {
             !g.pending.is_empty()
+                || !g.pending_bg.is_empty()
                 || !g.pending_embed.is_empty()
                 || !g.pending_rerank.is_empty()
                 || !g.pending_slot_ops.is_empty()
@@ -632,7 +692,7 @@ impl SharedScheduler {
     }
 
     pub(super) fn pending_len(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.pending.len())
+        self.inner.lock().map_or(0, |g| g.pending.len() + g.pending_bg.len())
     }
 
     pub(super) fn update_slot(&self, id: usize, is_processing: bool, req_id: Option<u64>, n_past: usize, n_decoded: usize) {

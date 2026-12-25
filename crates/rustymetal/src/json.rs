@@ -388,6 +388,47 @@ impl Json {
         s
     }
 
+    /// Compact JSON with lexicographically sorted object keys at every depth.
+    pub fn to_canonical_sorted_string(&self) -> String {
+        self.canonicalized(None).to_json()
+    }
+
+    /// Compact JSON Schema with sorted keywords and optional sorting of property names.
+    pub fn to_canonical_schema_string(&self, sort_properties: bool) -> String {
+        self.canonicalized(Some(sort_properties)).to_json()
+    }
+
+    pub(crate) fn canonicalized(&self, schema: Option<bool>) -> Json {
+        match self {
+            Json::Object(entries) => {
+                let mut sorted: Vec<_> = entries.iter().collect();
+                sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                Json::Object(sorted.into_iter().map(|(key, value)| {
+                    let value = match (schema, key.as_str(), value) {
+                        (Some(sort), "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas", Json::Object(children)) => {
+                            let mut children: Vec<_> = children.iter().map(|(name, child)| {
+                                (name.clone(), child.canonicalized(Some(sort)))
+                            }).collect();
+                            if sort || key != "properties" {
+                                children.sort_by(|a, b| a.0.cmp(&b.0));
+                            }
+                            Json::Object(children)
+                        }
+                        (Some(sort), "additionalProperties" | "unevaluatedProperties" | "propertyNames"
+                            | "items" | "prefixItems" | "additionalItems" | "unevaluatedItems"
+                            | "contains" | "allOf" | "anyOf" | "oneOf" | "not" | "if" | "then" | "else", _) => {
+                            value.canonicalized(Some(sort))
+                        }
+                        _ => value.canonicalized(None),
+                    };
+                    (key.clone(), value)
+                }).collect())
+            }
+            Json::Array(values) => Json::Array(values.iter().map(|v| v.canonicalized(schema)).collect()),
+            _ => self.clone(),
+        }
+    }
+
     fn write(&self, out: &mut String) {
         match self {
             Json::Null => out.push_str("null"),
@@ -552,4 +593,14 @@ mod tests {
         assert_eq!(q, r#""a\"\\\n\r\t\b\f\u0001""#);
         assert_eq!(ok(&q), Json::String(s.into()));
     }
+
+    #[test]
+    fn canonical_json_sorts_keys_and_preserves_schema_property_order_by_default() {
+        let schema = ok(r#"{"type":"object","properties":{"reasoning":{"type":"string"},"action":{"type":"string"}},"default":{"properties":{"z":1,"a":2}}}"#);
+        assert_eq!(schema.to_canonical_schema_string(false),
+            r#"{"default":{"properties":{"a":2,"z":1}},"properties":{"reasoning":{"type":"string"},"action":{"type":"string"}},"type":"object"}"#);
+        assert_eq!(schema.to_canonical_schema_string(true), schema.to_canonical_sorted_string());
+        assert!(schema.to_json().starts_with(r#"{"type":"object""#));
+    }
+
 }

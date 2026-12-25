@@ -3,6 +3,7 @@
 
 use super::cache::SharedMtpPrefix;
 use super::ring::RewindRingConfig;
+use super::prefix_diag::reusable_cached_tokens;
 use super::{
     ActiveJob, AnchorKind, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, RadixPrefixCache, ReusePlan,
     common_prefix_len,
@@ -136,7 +137,7 @@ pub(in crate::serve) fn late_bind_radix_prefix(
     {
         return None;
     }
-    let (rn, shared_pfx, shared_mtp) = radix.lookup(&act.job.prompt_tokens, prompt_len - 1, clock, &act.job.lora)?;
+    let (rn, shared_pfx, shared_mtp) = radix.lookup(&act.job.prompt_tokens, act.job.max_prefix_reuse(), clock, &act.job.lora)?;
     if rn == 0 {
         return None;
     }
@@ -171,33 +172,6 @@ pub(in crate::serve) fn late_bind_radix_prefix(
     Some(rn)
 }
 
-/// Longest common prefix between `prompt` and any peer prompt (capped at `max_reuse`).
-pub(in crate::serve) fn peer_prefix_lcp(
-    prompt: &[u32],
-    max_reuse: usize,
-    peer_prompts: &[Vec<u32>],
-    self_idx: usize,
-    slots: &[EngineSlot],
-) -> usize {
-    let mut best = 0usize;
-    for (i, other) in peer_prompts.iter().enumerate() {
-        if i != self_idx {
-            best = best.max(common_prefix_len(prompt, other).min(max_reuse));
-        }
-    }
-    for s in slots {
-        if let Some(a) = s.active.as_ref() {
-            best = best.max(common_prefix_len(prompt, &a.job.prompt_tokens).min(max_reuse));
-        }
-    }
-    if best >= MIN_LEARNED_PREFIX_TOKENS { best } else { 0 }
-}
-
-fn reusable_cached_tokens(slot: &EngineSlot) -> &[u32] {
-    let n = slot.shifted_keep.map_or(slot.cached_tokens.len(), |k| k.min(slot.cached_tokens.len()));
-    &slot.cached_tokens[..n]
-}
-
 pub(in crate::serve) fn plan_slot_reuse(
     slot: &EngineSlot,
     job: &GenerationJob,
@@ -212,7 +186,7 @@ pub(in crate::serve) fn plan_slot_reuse(
     {
         return ReusePlan::Fresh;
     }
-    let max_reuse = job.prompt_tokens.len() - 1;
+    let max_reuse = job.max_prefix_reuse();
     if cached.len() <= max_reuse && job.prompt_tokens.starts_with(cached) {
         if cached.len() == slot.cached_tokens.len() {
             return ReusePlan::Continue(cached.len());
@@ -442,7 +416,7 @@ pub(in crate::serve) fn select_idle_slot(
     radix_reuse: usize,
 ) -> Option<usize> {
     if allow_prefix_reuse && job.cache_prompt && job.prompt_tokens.len() > 1 {
-        let max_reuse = job.prompt_tokens.len() - 1;
+        let max_reuse = job.max_prefix_reuse();
         let best_prefix = slots
             .iter()
             .enumerate()
@@ -512,7 +486,7 @@ pub(in crate::serve) fn select_idle_slot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::serve) mod tests {
     use super::*;
     use crate::kvcache::KvCache;
     use crate::kvcache::rewind::{TurnCheckpoint, hash_tokens};
@@ -524,9 +498,10 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
-    fn dummy_job(prompt_tokens: Vec<u32>) -> GenerationJob {
+    pub(in crate::serve) fn dummy_job(prompt_tokens: Vec<u32>) -> GenerationJob {
         let (tx, _rx) = mpsc::channel();
         GenerationJob {
+            cache: Default::default(),
             req_id: 1,
             prompt_tokens,
             system_prefix_len: 0,

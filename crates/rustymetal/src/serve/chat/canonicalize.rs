@@ -4,7 +4,9 @@
 use super::ChatMessage;
 use crate::Result;
 use crate::json::{self, Json};
-use crate::serve::tools::ToolDef;
+use crate::serve::tools::{
+    ToolChoice, ToolDef, ToolFamily, apply_tools_to_messages, merge_system_block, tool_system_block,
+};
 use crate::tokenizer::jinja::Value;
 
 pub(super) fn synth_json_messages(msgs: &[ChatMessage]) -> Vec<Json> {
@@ -27,9 +29,26 @@ pub(super) fn tools_to_jinja_value(raw_tools: Option<&Json>, defs: &[ToolDef]) -
         && !arr.is_empty()
     {
         let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
+        let mut entries: Vec<_> = arr.iter().cloned().map(Some).collect();
+        for def in defs {
+            let Some(item) = entries.iter_mut().find_map(|entry| {
+                let item = entry.as_ref()?;
+                let function = item.get("function").unwrap_or(item);
+                (function.get("name").and_then(Json::as_str) == Some(&def.name)).then(|| entry.take()).flatten()
+            }) else { continue };
+            let mut item = item;
+            if let Json::Object(fields) = &mut item {
+                let function = fields.iter_mut().find_map(|(k, v)| (k == "function").then_some(v));
+                let fields = match function {
+                    Some(Json::Object(function)) => function,
+                    _ => fields,
+                };
+                if let Some((_, schema)) = fields.iter_mut().find(|(k, _)| matches!(k.as_str(), "parameters" | "input_schema")) {
+                    *schema = def.parameters.clone();
+                }
+            }
             if item.get("function").is_some() {
-                let mut v = Value::from_json(item);
+                let mut v = Value::from_json(&item);
                 if let Value::Map(ref mut entries) = v
                     && !entries.iter().any(|(k, _)| k == "type")
                 {
@@ -39,7 +58,7 @@ pub(super) fn tools_to_jinja_value(raw_tools: Option<&Json>, defs: &[ToolDef]) -
             } else {
                 out.push(Value::Map(vec![
                     ("type".into(), Value::Str("function".into())),
-                    ("function".into(), Value::from_json(item)),
+                    ("function".into(), Value::from_json(&item)),
                 ]));
             }
         }
@@ -134,44 +153,40 @@ fn canonicalize_tool_call(tc: &Json, parse_arg_str: bool) -> (Value, bool) {
     let Json::Object(entries) = tc else {
         return (Value::from_json(tc), false);
     };
-    let mut did_parse = false;
-    let mut out = Vec::with_capacity(entries.len());
-    for (k, v) in entries {
-        if k == "function"
-            && let Json::Object(fn_entries) = v
-        {
-            let mut fn_out = Vec::with_capacity(fn_entries.len());
-            for (fk, fv) in fn_entries {
-                if fk == "arguments"
-                    && parse_arg_str
-                    && let Json::String(s) = fv
-                {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        did_parse = true;
-                        fn_out.push(("arguments".into(), Value::Map(Vec::new())));
-                        continue;
-                    } else if let Ok(parsed @ Json::Object(_)) = json::parse(trimmed) {
-                        did_parse = true;
-                        fn_out.push(("arguments".into(), Value::from_json(&parsed)));
-                        continue;
-                    }
-                }
-                fn_out.push((fk.clone(), Value::from_json(fv)));
+    let mut converted = false;
+    let mut argument = |value: &Json| {
+        let owned;
+        let value = match value {
+            Json::String(s) if parse_arg_str && s.trim().is_empty() => {
+                converted = true;
+                return Value::Map(Vec::new());
             }
-            out.push(("function".into(), Value::Map(fn_out)));
-        } else if k == "arguments"
-            && parse_arg_str
-            && let Json::String(s) = v
-            && let Ok(parsed @ Json::Object(_)) = json::parse(s.trim())
-        {
-            did_parse = true;
-            out.push(("arguments".into(), Value::from_json(&parsed)));
+            Json::String(s) => {
+                let Ok(parsed) = json::parse(s) else { return Value::Str(s.clone()) };
+                owned = parsed;
+                &owned
+            }
+            value => value,
+        };
+        if parse_arg_str && matches!(value, Json::Object(_)) {
+            converted = true;
+            Value::from_json(&value.canonicalized(None))
         } else {
-            out.push((k.clone(), Value::from_json(v)));
+            Value::Str(value.to_canonical_sorted_string())
         }
-    }
-    (Value::Map(out), did_parse)
+    };
+    let out = entries.iter().map(|(key, value)| {
+        let value = match (key.as_str(), value) {
+            ("function", Json::Object(fields)) => Value::Map(fields.iter().map(|(key, value)| {
+                let value = if key == "arguments" { argument(value) } else { Value::from_json(value) };
+                (key.clone(), value)
+            }).collect()),
+            ("arguments", value) => argument(value),
+            (_, value) => Value::from_json(value),
+        };
+        (key.clone(), value)
+    }).collect();
+    (Value::Map(out), converted)
 }
 
 /// Convert an Anthropic `/v1/messages` request JSON into canonical OpenAI `messages` (`Vec<Json>`)
@@ -342,4 +357,106 @@ pub(super) fn anthropic_to_openai_messages(root: &Json) -> Result<(Vec<Json>, Ve
     }
 
     Ok((json_out, flat_out))
+}
+
+/// Declare tools for a template that never reads `tools`. DeepSeek templates render native
+/// tool history themselves, so only the declaration block is merged into the system message;
+/// any other template gets the whole conversation rewritten by `apply_tools_to_messages`.
+/// Returns the `(Jinja messages, flat messages)` pair to render.
+pub(super) fn polyfill_tools(
+    json_msgs: &[Json],
+    flat_msgs: &[ChatMessage],
+    raw_messages_json: Option<&Json>,
+    tools: &[ToolDef],
+    choice: &ToolChoice,
+    family: ToolFamily,
+) -> (Vec<Json>, Vec<ChatMessage>) {
+    if family != ToolFamily::DeepSeek {
+        let mutated = apply_tools_to_messages(flat_msgs, raw_messages_json, tools, choice, family);
+        return (synth_json_messages(&mutated), mutated);
+    }
+    let Some(block) = tool_system_block(tools, choice, family) else {
+        return (json_msgs.to_vec(), flat_msgs.to_vec());
+    };
+    let mut flat = flat_msgs.to_vec();
+    merge_system_block(&mut flat, &block);
+    let mut json = json_msgs.to_vec();
+    let sys = json.iter_mut().find(|m| m.get("role").and_then(Json::as_str) == Some("system"));
+    match sys {
+        Some(Json::Object(fields)) => match fields.iter_mut().find(|(k, _)| k == "content") {
+            Some((_, Json::String(c))) => {
+                if !c.is_empty() {
+                    c.push_str("\n\n");
+                }
+                c.push_str(&block);
+            }
+            Some((_, Json::Array(parts))) => parts.push(Json::Object(vec![
+                ("type".into(), Json::String("text".into())),
+                ("text".into(), Json::String(format!("\n\n{block}"))),
+            ])),
+            Some((_, slot)) => *slot = Json::String(block),
+            None => fields.push(("content".into(), Json::String(block))),
+        },
+        _ => json.insert(
+            0,
+            Json::Object(vec![
+                ("role".into(), Json::String("system".into())),
+                ("content".into(), Json::String(block)),
+            ]),
+        ),
+    }
+    (json, flat)
+}
+
+pub(in crate::serve::chat) fn inline_assistant_calls(
+    content: &str, calls: &[crate::serve::tools::ParsedToolCall], family: ToolFamily, first: usize,
+) -> String {
+    let mut text = content.to_owned();
+    if !calls.is_empty() {
+        let pairs: Vec<_> = calls.iter().map(|call| (
+            call.name.clone(),
+            json::parse(&call.arguments_json).map_or_else(|_| call.arguments_json.clone(), |args| args.to_canonical_sorted_string()),
+        )).collect();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&crate::serve::tools::format::render_calls_from(family, &pairs, first));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_argument_object_and_raw_json_have_identical_canonical_forms() {
+        let dict = json::parse(r#"{"function":{"name":"f","arguments":{"z":{"y":1,"a":0},"a":2}}}"#).unwrap();
+        let raw = json::parse(r#"{"function":{"name":"f","arguments":"{ \"a\": 2, \"z\": {\"a\":0,\"y\":1} }"}}"#).unwrap();
+        for parse in [true, false] {
+            let (lhs, _) = canonicalize_tool_call(&dict, parse);
+            let (rhs, _) = canonicalize_tool_call(&raw, parse);
+            assert_eq!(lhs.to_json_with(None, None, false).unwrap(), rhs.to_json_with(None, None, false).unwrap());
+        }
+        let invalid = json::parse(r#"{"arguments":"{oops"}"#).unwrap();
+        let (invalid, _) = canonicalize_tool_call(&invalid, false);
+        assert_eq!(invalid.to_json_with(None, Some((",", ":")), false).unwrap(), r#"{"arguments":"{oops"}"#);
+    }
+
+    #[test]
+    fn sorted_tools_share_schema_order_between_rendering_and_grammar() {
+        let root = json::parse(r#"{"tools":[
+            {"function":{"name":"z","parameters":{"type":"object","properties":{"reasoning":{"type":"string"},"action":{"type":"string"}}}}},
+            {"function":{"name":"a","parameters":{"type":"object"}}}]}"#).unwrap();
+        for sort in [true, false] {
+            let (defs, choice) = crate::serve::tools::parse_tools_and_choice_sorted(&root, sort).unwrap();
+            assert_eq!(defs[0].name, if sort { "a" } else { "z" });
+            let jinja = tools_to_jinja_value(root.get("tools"), &defs).to_json_with(None, Some((",", ":")), false).unwrap();
+            let fallback = tool_system_block(&defs, &choice, ToolFamily::Generic).unwrap();
+            let schema = defs.iter().find(|d| d.name == "z").unwrap().parameters.to_json();
+            assert!(jinja.contains(&schema));
+            assert!(fallback.contains(&schema));
+            assert_eq!(schema.find("action") < schema.find("reasoning"), sort);
+        }
+    }
 }

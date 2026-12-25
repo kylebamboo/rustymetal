@@ -326,6 +326,7 @@ fn complete_opts(
 fn make_job(req_id: u64, prompt_tokens: Vec<u32>, cancelled: Arc<AtomicBool>) -> GenerationJob {
     let (tx, _rx) = mpsc::channel();
     GenerationJob {
+        cache: Default::default(),
         req_id,
         prompt_tokens,
         system_prefix_len: 0,

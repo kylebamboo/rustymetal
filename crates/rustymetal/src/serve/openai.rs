@@ -4,8 +4,9 @@
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 use super::chat::{ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults};
-use super::engine::{GenerationJob, JobEvent, SharedScheduler};
-use super::http::{HttpRequest, begin_sse, write_json, write_sse_data};
+use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
+use super::radix::prefix_diag::AdmissionEvents;
+use super::http::{HttpRequest, begin_sse, begin_sse_prefix, write_json, write_json_prefix, write_sse_data};
 use super::params::parse_gen_opts;
 use super::sampling::SamplingContext;
 use std::net::TcpStream;
@@ -32,7 +33,7 @@ pub(super) fn handle_chat_completions(
     let raw_messages: Vec<ChatMessage> = super::chat::parse_messages_media(&root, media.as_mut())
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
-    let (tool_defs, tool_choice) = tools::parse_tools_and_choice(&root)
+    let (tool_defs, tool_choice) = tools::parse_tools_and_choice_sorted(&root, sched.chat_render.sort_tools)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let root = match sched.vision() {
         Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
@@ -60,13 +61,9 @@ pub(super) fn handle_chat_completions(
         )
             .map_err(|e| (400, "invalid_request_error", e.to_string()))?,
     };
-    let active_tools = if tool_choice == tools::ToolChoice::None || tool_defs.is_empty() {
-        None
-    } else {
-        Some((family, tool_defs))
-    };
-
     let mut enc = enc;
+
+
     let files = media.map(|m| m.files).unwrap_or_default();
     let images = super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let n_prompt = enc.tokens.len();
@@ -88,6 +85,13 @@ pub(super) fn handle_chat_completions(
     let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist());
     let explicit_prefix_len = opts.cache_prefix_tokens.or(enc.cache_control_prefix_len);
 
+    let cache = GenerationCache::request(req, &root, if tool_choice == tools::ToolChoice::None { &[] } else { &tool_defs }, &mut enc, n_prompt);
+    let active_tools = if tool_choice == tools::ToolChoice::None || tool_defs.is_empty() {
+        None
+    } else {
+        Some((family, tool_defs))
+    };
+
     let req_id = sched.alloc_req_id();
     let chat_id = format!("chatcmpl-rx-{req_id}");
     let created = unix_secs();
@@ -97,6 +101,7 @@ pub(super) fn handle_chat_completions(
 
     sched
         .try_enqueue(GenerationJob {
+            cache,
             req_id,
             prompt_tokens: enc.tokens,
             system_prefix_len: enc.system_prefix_len,
@@ -124,8 +129,9 @@ pub(super) fn handle_chat_completions(
     let model_q = json_quote(&sched.alias);
     let id_q = json_quote(&chat_id);
 
+    let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        if begin_sse(stream).is_err() {
+        if begin_sse_prefix(stream, Some(&admission.header())).is_err() {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -136,8 +142,9 @@ pub(super) fn handle_chat_completions(
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        while let Ok(ev) = rx.recv() {
+        while let Ok(ev) = admission.recv(&rx) {
             match ev {
+                JobEvent::Admitted { .. } => {}
                 JobEvent::Delta { reasoning, content, tool_calls, logprobs: lps } => {
                     let mut fields = Vec::new();
                     if !reasoning.is_empty() {
@@ -191,8 +198,9 @@ pub(super) fn handle_chat_completions(
                     let _ = write_sse_data(stream, &end_chunk);
                     // `stream_options.include_usage`: one more chunk with empty `choices`.
                     if opts.include_usage {
+                        let prefix_break = json_quote(&admission.info.to_string());
                         let usage_chunk = format!(
-                            "{{\"id\":{id_q},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_q},\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}}}",
+                            "{{\"id\":{id_q},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_q},\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}},\"prefix_break\":{prefix_break}}}}}",
                             prompt_tokens + completion_tokens
                         );
                         let _ = write_sse_data(stream, &usage_chunk);
@@ -213,8 +221,9 @@ pub(super) fn handle_chat_completions(
         let mut full_reasoning = String::new();
         let mut full_content = String::new();
         let mut all_lps = Vec::new();
-        while let Ok(ev) = rx.recv() {
+        while let Ok(ev) = admission.recv(&rx) {
             match ev {
+                JobEvent::Admitted { .. } => {}
                 JobEvent::Delta { reasoning, content, logprobs: lps, .. } => {
                     full_reasoning.push_str(&reasoning);
                     full_content.push_str(&content);
@@ -257,7 +266,7 @@ pub(super) fn handle_chat_completions(
                         json_quote(finish_reason),
                         prompt_tokens + completion_tokens
                     );
-                    let _ = write_json(stream, 200, &body);
+                    let _ = write_json_prefix(stream, 200, &body, Some(&admission.header()));
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {
@@ -310,6 +319,7 @@ pub(super) fn handle_raw_completions(
 
     sched
         .try_enqueue(GenerationJob {
+            cache: GenerationCache::lane_only(req, &root),
             req_id,
             prompt_tokens: tokens,
             system_prefix_len: 0,
@@ -345,6 +355,7 @@ pub(super) fn handle_raw_completions(
         let mut text_offset = 0usize;
         while let Ok(ev) = rx.recv() {
             match ev {
+                JobEvent::Admitted { .. } => {}
                 JobEvent::Delta { content, logprobs: lps, .. } if !content.is_empty() || !lps.is_empty() => {
                     let cq = json_quote(&content);
                     let (lp_field, probs_field) = raw_logprob_fields(tok, lp_out, &lps, &mut text_offset);
@@ -388,6 +399,7 @@ pub(super) fn handle_raw_completions(
         let mut all_lps = Vec::new();
         while let Ok(ev) = rx.recv() {
             match ev {
+                JobEvent::Admitted { .. } => {}
                 JobEvent::Delta { content, logprobs: lps, .. } => {
                     text_out.push_str(&content);
                     all_lps.extend(lps);

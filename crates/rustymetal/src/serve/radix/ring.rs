@@ -659,6 +659,7 @@ mod tests {
         let sched = SharedScheduler::new(
             "t".into(), 64, 1, 8, false, None, false, crate::ExecMode::Exact,
             Arc::new(crate::serve::chat::ChatRenderConfig {
+                sort_tools: false, reasoning_policy: Default::default(), reasoning: Default::default(),
                 use_jinja: false, default_template: None, tool_use_template: None,
                 default_kwargs: Vec::new(), is_qwen4: false, default_tools_aware: false,
                 default_reads_effort: false, default_small4_effort: false, default_v15_effort: false,
@@ -671,6 +672,7 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let act = ActiveJob {
             job: crate::serve::engine::GenerationJob {
+                cache: Default::default(),
                 req_id: 1, prompt_tokens: vec![10, 20, 30, 40], system_prefix_len: 0,
                 history_calls: 0, explicit_prefix_len: None, cache_prompt: true, stream: true,
                 protocol: crate::serve::chat::ThoughtProtocol::XmlThink { prefilled_open: false },

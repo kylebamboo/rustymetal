@@ -84,3 +84,36 @@ impl DisconnectWatcher {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::net::{Shutdown, TcpListener};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn queued_stream_disconnect_is_seen_before_admission() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let done = AtomicBool::new(false);
+        let watcher = DisconnectWatcher::new().unwrap();
+        let _guard = watcher.watch(&socket, &flag).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| watcher.run_loop(|| done.load(Ordering::Acquire)));
+            let (_queued_tx, queued_rx) = mpsc::channel();
+            let admission = crate::serve::radix::prefix_diag::AdmissionEvents::wait(&queued_rx, true);
+            let closed = client.shutdown(Shutdown::Both);
+            let until = Instant::now() + Duration::from_secs(1);
+            while !flag.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            done.store(true, Ordering::Release);
+            closed.unwrap();
+            assert_eq!(admission.header(), "pending");
+            assert!(flag.load(Ordering::Acquire));
+        });
+    }
+}

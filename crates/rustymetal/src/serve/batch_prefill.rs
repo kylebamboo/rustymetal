@@ -55,7 +55,7 @@ pub(super) fn select_piggyback_prefill(
 ) -> Option<PiggybackPrefill> {
     let chosen = pick_next_prefill_slot(fallback_slots.iter().filter_map(|&idx| {
         let slot = &slots[idx];
-        let act = slot.active.as_ref()?;
+        let act = slot.active.as_ref().filter(|act| !act.job.needs_slot_step())?;
         let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
         Some((idx, rem, act.started_at, slot.id))
     }))?;
@@ -291,6 +291,9 @@ pub(super) fn complete_slot(
             Some(sched),
         );
     }
+    if allow_prefix_reuse {
+        super::radix::prefix_diag::record_finished(sched, &slots[idx], act, false);
+    }
     sched.update_slot(slot_id, false, None, slots[idx].cached_tokens.len(), n_gen);
     sched.update_slot_rewind(slot_id, slots[idx].rewind_ring.status());
 }
@@ -369,6 +372,7 @@ mod tests {
         let sched = SharedScheduler::new(
             "t".into(), 64, 1, 8, false, None, false, crate::ExecMode::Exact,
             Arc::new(crate::serve::chat::ChatRenderConfig {
+                sort_tools: false, reasoning_policy: Default::default(), reasoning: Default::default(),
                 use_jinja: false, default_template: None, tool_use_template: None,
                 default_kwargs: Vec::new(), is_qwen4: false, default_tools_aware: false,
                 default_reads_effort: false, default_small4_effort: false, default_v15_effort: false,

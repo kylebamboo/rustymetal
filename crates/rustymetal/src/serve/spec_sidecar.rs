@@ -40,9 +40,9 @@ pub(super) fn needs_slot_steps(spec: &SpecCtx<'_>, slots: &[EngineSlot]) -> bool
     let active = slots.iter().filter(|slot| slot.active.is_some()).count();
     slots.iter().any(|slot| {
         slot.active.as_ref().is_some_and(|act| {
-            !act.spec_stats.sidecar_checked
+            act.job.allow_spec() && (!act.spec_stats.sidecar_checked
                 || (act.spec_stats.sidecar.is_some()
-                    && spec.depth_cap(spec.cfg.draft_max, slot.cache.len(), active) != 0)
+                    && spec.depth_cap(spec.cfg.draft_max, slot.cache.len(), active) != 0))
         })
     })
 }

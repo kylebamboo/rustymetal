@@ -1,7 +1,6 @@
 //! Pre-load memory estimation (no weight mapping/allocation) and model bundle loading for the
 //! multi-model router.
 
-use super::chat::ChatRenderConfig;
 use super::engine::SharedScheduler;
 use super::lora_set::load_bank_entries;
 use super::router::{LoadedBundle, ModelEntryConfig};
@@ -611,13 +610,7 @@ fn build_loaded_bundle_with_wsp(
             .map_err(|e| Error::Io(format!("--slot-save-path {}: {e}", dir.display())))?;
     }
     let is_qwen4 = model.qwen4.is_some();
-    let chat_render = Arc::new(ChatRenderConfig::build(
-        &tok,
-        is_qwen4,
-        cfg.serve.jinja,
-        cfg.serve.chat_template.as_deref(),
-        cfg.serve.chat_template_kwargs.as_deref(),
-    )?);
+    let chat_render = Arc::new(cfg.serve.build_chat_render(&tok, is_qwen4)?);
     let sched = SharedScheduler::new(
         cfg.alias.clone(),
         cfg.serve.ctx_size,

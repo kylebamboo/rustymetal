@@ -157,6 +157,20 @@ pub fn encode_chat_messages_with(
     disable_thinking: bool,
     effort: Option<&str>,
 ) -> Result<EncodedChat> {
+    encode_chat(tok, messages, is_qwen4, disable_thinking, effort, true)
+}
+
+pub(super) fn encode_history(
+    tok: &Tokenizer, messages: &[ChatMessage], is_qwen4: bool, disable_thinking: bool, effort: Option<&str>,
+) -> Result<Vec<u32>> {
+    Ok(encode_chat(tok, messages, is_qwen4, disable_thinking, effort, false)?.tokens)
+}
+
+fn encode_chat(
+    tok: &Tokenizer, messages: &[ChatMessage], is_qwen4: bool, disable_thinking: bool,
+    effort: Option<&str>, generation_prompt: bool,
+) -> Result<EncodedChat> {
+    let history_end;
     let mut ids = Vec::new();
     let kind = detect_template(tok);
     let mut protocol = ThoughtProtocol::XmlThink { prefilled_open: false };
@@ -196,6 +210,7 @@ pub fn encode_chat_messages_with(
                     system_prefix_len = ids.len();
                 }
             }
+            history_end = ids.len();
             push_tag(tok, &mut ids, "<|im_start|>assistant\n")?;
             if is_qwen4 && has_think_tok {
                 if disable_thinking {
@@ -244,6 +259,7 @@ pub fn encode_chat_messages_with(
                     _ => {}
                 }
             }
+            history_end = ids.len();
             push_tag(tok, &mut ids, "<｜Assistant｜>")?;
             if has_think_tok {
                 if disable_thinking {
@@ -272,6 +288,7 @@ pub fn encode_chat_messages_with(
                     system_prefix_len = ids.len();
                 }
             }
+            history_end = ids.len();
             push_tag(tok, &mut ids, "<|header_start|>assistant<|header_end|>\n\n")?;
         }
         TemplateKind::Llama3 => {
@@ -290,6 +307,7 @@ pub fn encode_chat_messages_with(
                     system_prefix_len = ids.len();
                 }
             }
+            history_end = ids.len();
             push_tag(tok, &mut ids, "<|start_header_id|>assistant<|end_header_id|>\n\n")?;
         }
         TemplateKind::MuseAtem => {
@@ -335,6 +353,7 @@ pub fn encode_chat_messages_with(
                     }
                 }
             }
+            history_end = ids.len();
             if disable_thinking {
                 push_tag(tok, &mut ids, "<|start|>assistant to=user<|message|>")?;
             } else {
@@ -381,6 +400,7 @@ pub fn encode_chat_messages_with(
                     system_prefix_len = ids.len();
                 }
             }
+            history_end = ids.len();
             push_tag(tok, &mut ids, "<|turn>model\n")?;
             let ch_pair = tok.token_to_id("<|channel>").zip(tok.token_to_id("<channel|>"));
             if (disable_thinking || !has_gemma_think)
@@ -456,6 +476,7 @@ pub fn encode_chat_messages_with(
                     }
                 }
             }
+            history_end = ids.len();
             if disable_thinking {
                 push_tag(tok, &mut ids, "<|message_model|><|content_text|>")?;
             } else if let (Some(thought_id), Some(model_id), Some(end_msg_id)) = (
@@ -523,6 +544,7 @@ pub fn encode_chat_messages_with(
                     push_tag(tok, &mut ids, "<|end|>")?;
                 }
             }
+            history_end = ids.len();
             push_tag(tok, &mut ids, "<|start|>assistant")?;
             if let Some(p) = super::harmony_protocol(tok) {
                 protocol = match p {
@@ -555,10 +577,13 @@ pub fn encode_chat_messages_with(
                     system_prefix_len = ids.len();
                 }
             }
+            history_end = ids.len();
             push_body(tok, &mut ids, "assistant: ")?;
         }
     }
-    if ids.is_empty() {
+    if !generation_prompt {
+        ids.truncate(history_end);
+    } else if ids.is_empty() {
         return Err(Error::InvalidArgument("encoded chat prompt has 0 tokens".into()));
     }
     if system_prefix_len >= ids.len() {
@@ -566,6 +591,8 @@ pub fn encode_chat_messages_with(
     }
     let cache_control_prefix_len = cache_tok_len.filter(|&n| n > 0 && n < ids.len());
     Ok(EncodedChat {
+        reasoning_turn: None,
+        tools_prefix_start: None,
         tokens: ids,
         protocol,
         system_prefix_len,

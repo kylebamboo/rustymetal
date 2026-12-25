@@ -73,6 +73,10 @@ advanced / research options:
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
+Prompt Cache:
+  --reasoning-cache-policy <off|rehydrate|excise|auto>
+                                   Policy for assistant reasoning in cached turns (default: auto)
+  --sort-tools                     Sort tools by name and sort schema property keys
   --rewind-slots N                 Per-slot turn-end rewind ring depth 0..=16 (default: 4; --low-mem: 1; 0 = off)
   --rewind-budget-mib MIB          Pageable host-RAM budget for rewind rings in MiB (default: 512; --low-mem: 128; 0 = off)
   --slot-save-path DIR             Enable POST /slots/{id}?action=save|restore|erase (files in DIR)

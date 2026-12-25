@@ -1,6 +1,7 @@
 //! Prometheus-compatible `GET /metrics` (`--metrics`), mirroring llama.cpp's `llamacpp:*` server
 //! metrics under the `rustymetal:` prefix (both prefixes are emitted for drop-in dashboards).
 
+use super::engine::PrefixBreakReason;
 use super::engine::SharedScheduler;
 use super::radix::ActiveJob;
 use std::fmt::Write as _;
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[derive(Debug, Default)]
 pub struct ServeMetrics {
     enabled: AtomicBool,
+    prefix_breaks: [AtomicU64; 5],
     prompt_tokens: AtomicU64,
     prompt_us: AtomicU64,
     predicted_tokens: AtomicU64,
@@ -81,6 +83,10 @@ pub struct ModelMetricsSnapshot {
 }
 
 impl ServeMetrics {
+    pub(super) fn record_prefix_break(&self, reason: PrefixBreakReason) {
+        self.prefix_breaks[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Relaxed);
     }
@@ -258,6 +264,14 @@ impl ServeMetrics {
     }
 }
 
+fn write_prefix_metrics<'a>(out: &mut String, models: impl Iterator<Item = &'a SharedScheduler> + Clone) {
+    let _ = writeln!(out, "# TYPE rustymetal_prefix_breaks_total counter");
+    for reason in PrefixBreakReason::ALL {
+        let count = models.clone().map(|sched| sched.metrics.prefix_breaks[reason as usize].load(Ordering::Relaxed)).sum::<u64>();
+        let _ = writeln!(out, "rustymetal_prefix_breaks_total{{reason=\"{}\"}} {count}", reason.label());
+    }
+}
+
 fn render(sched: &SharedScheduler) -> String {
     let m = &sched.metrics;
     let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -373,7 +387,8 @@ pub(super) fn handle_metrics(stream: &mut TcpStream, sched: &SharedScheduler) {
         let _ = super::http::write_error(stream, 501, "not_supported_error", "metrics are disabled (start the server with --metrics)");
         return;
     }
-    let body = render(sched);
+    let mut body = render(sched);
+    write_prefix_metrics(&mut body, std::iter::once(sched));
     write_prometheus(stream, &body);
 }
 
@@ -411,6 +426,7 @@ fn render_router_metrics(
          # TYPE rustymetal:router_memory_budget_bytes gauge\n\
          rustymetal:router_memory_budget_bytes {memory_budget_bytes}"
     );
+    write_prefix_metrics(&mut out, models.iter().filter_map(|model| model.1));
     let defs: [(&str, &str, &str); 27] = [
         ("model_queue_depth", "gauge", "Pending requests queued for this model."),
         ("model_active_slots", "gauge", "Active processing slots for this model."),

@@ -518,3 +518,28 @@ fn cli_matrix_wsp_tune_loop_help_and_pre_load_validation() {
     assert_eq!(code, Some(1));
     assert_eq!(err.trim(), format!("refusing in-place checkpoint overwrite: out_dir ({alias}) resolves to src_dir ({model})"));
 }
+
+#[test]
+fn cli_matrix_serve_reasoning_cache_policy_and_sort_tools() {
+    let (code, help, _) = run_code(&["serve", "--help"]);
+    assert_eq!(code, Some(0));
+    assert!(help.contains("--reasoning-cache-policy <off|rehydrate|excise|auto>"));
+    assert!(help.contains("--sort-tools"));
+
+    let (code, _, err) = run_code(&["serve", "--reasoning-cache-policy=invalid", MISSING]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("--reasoning-cache-policy: expected off, rehydrate, excise, or auto, got \"invalid\""));
+
+    let dir = TmpPath::dir("serve-cache-cli", "root");
+    let model_config = dir.join("models.json");
+    fs::write(&model_config, r#"{"defaults":{"reasoning_cache_policy":"rehydrate","sort_tools":true},"models":[{"path":"dummy.gguf","alias":"alpha"}]}"#).unwrap();
+    let parsed = rustymetal::serve::load_router_config_file(&model_config).unwrap();
+    assert!(parsed.models[0].serve.sort_tools);
+    assert_eq!(parsed.models[0].serve.reasoning_cache_policy, rustymetal::serve::chat::render::ReasoningCachePolicy::Rehydrate);
+    assert_eq!(rustymetal::serve::ServeConfig::default().reasoning_cache_policy, rustymetal::serve::chat::render::ReasoningCachePolicy::Auto);
+    let bad_config = model_config.to_str().unwrap();
+    fs::write(&model_config, r#"{"models":[{"path":"dummy.gguf","reasoning_cache_policy":"unknown"}]}"#).unwrap();
+    let (code, _, err) = run_code(&["serve", "--models-config", bad_config]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("reasoning_cache_policy: expected off, rehydrate, excise, or auto, got \"unknown\""));
+}

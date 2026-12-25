@@ -2,7 +2,7 @@
 //! serve embed/rerank requests, then step active slots (batched decode + one fallback prefill).
 
 use super::admit::admit_jobs;
-use super::{GenerationJob, JobEvent, SharedScheduler, pick_next_prefill_slot};
+use super::{GenerationJob, JobEvent, SharedScheduler};
 use crate::grammar::VocabByteTrie;
 use crate::kvcache::{KvCache, KvCacheConfig};
 use crate::nn::LlamaModel;
@@ -113,6 +113,7 @@ pub(in crate::serve) fn run_engine_loop_with_pruned_head(
                 ctx.model, ctx.sched.ctx_size, ctx.sched.persist(), Some(ctx.sched), &mut st.slots,
             );
             step_slots(&ctx, &mut st);
+            super::aux_lane::release_idle(&ctx, &mut st);
         }
         if let Some(disk) = st.disk.as_mut() {
             disk.drain_spills(ctx.model, ctx.kv_cfg, st.radix.take_spills());
@@ -260,31 +261,27 @@ impl EngineState {
 /// Admission/prep runs off-mutex afterwards so HTTP `enqueue()` and `GET /slots` never stall behind
 /// vocab scans or radix lookups. Returns `None` on shutdown.
 fn pop_tick_work(sched: &SharedScheduler, slots: &[EngineSlot]) -> Result<Option<TickWork>> {
-    let idle_slots = slots.iter().filter(|s| s.active.is_none()).count();
+    let idle_slots = slots.iter().take(sched.num_slots).filter(|s| s.active.is_none()).count();
     let has_active_slots = idle_slots < slots.len();
     let mut g = sched.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
     while !g.shutdown
         && g.pending.is_empty()
+        && (g.pending_bg.is_empty() || g.bg_retry.is_some_and(|at| at > std::time::Instant::now()))
         && g.pending_embed.is_empty()
         && g.pending_rerank.is_empty()
         && g.pending_slot_ops.is_empty()
         && !has_active_slots
     {
-        g = sched.cv.wait(g).map_err(|_| Error::Internal("scheduler condvar poisoned".into()))?;
+        g = if let Some(at) = g.bg_retry.filter(|_| !g.pending_bg.is_empty()) {
+            sched.cv.wait_timeout(g, at.saturating_duration_since(std::time::Instant::now())).map(|(g, _)| g).map_err(|_| ())
+        } else {
+            sched.cv.wait(g).map_err(|_| ())
+        }.map_err(|_| Error::Internal("scheduler condvar poisoned".into()))?;
     }
     if g.shutdown {
         return Ok(None);
     }
-    let mut admit = Vec::with_capacity(idle_slots);
-    while admit.len() < idle_slots {
-        let Some((job, enq)) = g.pending.pop_front() else {
-            break;
-        };
-        if job.cancelled.load(Ordering::Relaxed) {
-            continue;
-        }
-        admit.push((job, enq));
-    }
+    let admit = super::aux_lane::pop_generation(&mut g, idle_slots, slots.len() == sched.num_slots);
     // Interleave at most 1 embed + 1 rerank job per tick when generation slots are active
     // so bursty embed/rerank traffic never freezes active SSE decode streams.
     let any_gen = has_active_slots || !admit.is_empty();
@@ -385,12 +382,7 @@ fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
     let chosen_prefill = if prefill_stepped {
         None
     } else {
-        pick_next_prefill_slot(fallback_slots.iter().filter_map(|&idx| {
-            let slot = &st.slots[idx];
-            let act = slot.active.as_ref()?;
-            let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
-            Some((idx, rem, act.started_at, slot.id))
-        }))
+        super::aux_lane::pick_prefill(fallback_slots.iter().map(|&idx| (idx, &st.slots[idx])))
     };
     for slot_idx in fallback_slots {
         let is_prefilling = st.slots[slot_idx]
@@ -445,7 +437,7 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
         .saturating_sub(act.reused_tokens.saturating_sub(prev_reused));
     match step_res {
         Ok(true) => {
-            finish_completed_job(ctx, &mut st.radix, &mut st.clock, &mut st.slots, slot_idx, &act);
+            finish_completed_job(ctx, &mut st.radix, &mut st.clock, &mut st.slots, slot_idx, &mut act);
             evaluated
         }
         Ok(false) => {
@@ -480,7 +472,7 @@ fn abort_cancelled_slot(
 /// checkpoint, and mark the slot idle.
 fn finish_completed_job(
     ctx: &EngineCtx<'_>, radix: &mut RadixPrefixCache, clock: &mut u64,
-    slots: &mut [EngineSlot], slot_idx: usize, act: &ActiveJob,
+    slots: &mut [EngineSlot], slot_idx: usize, act: &mut ActiveJob,
 ) {
     let elapsed = act.started_at.elapsed().as_secs_f64().max(1e-6);
     let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
@@ -500,13 +492,18 @@ fn finish_completed_job(
     ctx.sched.metrics.record_completion(act);
     *clock += 1;
     slots[slot_idx].last_used = *clock;
-    publish_completed_anchors(
-        &slots[slot_idx],
-        radix,
-        act.job.prompt_tokens.len(),
-        ctx.allow_prefix_reuse && act.job.cache_prompt,
-        *clock,
-    );
+    let excised = crate::serve::chat::render::reasoning_cache::finish_turn(ctx, radix, &mut slots[slot_idx], act, *clock);
+    if excised {
+        act.spec_stats.sidecar = None;
+    } else {
+        publish_completed_anchors(
+            &slots[slot_idx],
+            radix,
+            act.job.prompt_tokens.len(),
+            ctx.allow_prefix_reuse && act.job.cache_prompt,
+            *clock,
+        );
+    }
     if !act.job.cancelled.load(Ordering::Relaxed) {
         let _ = capture_slot_checkpoint(
             slots,
@@ -521,6 +518,10 @@ fn finish_completed_job(
     }
     ctx.sched.update_slot(slot_id, false, None, slots[slot_idx].cached_tokens.len(), n_gen);
     ctx.sched.update_slot_rewind(slot_id, slots[slot_idx].rewind_ring.status());
+    crate::serve::radix::prefix_diag::record_finished(ctx.sched, &slots[slot_idx], act, excised);
+    if let Some(done) = act.job.cache.completion.take() {
+        let _ = act.job.tx.send(done);
+    }
 }
 
 /// Phase 5b (error): report the error to the client and reset the slot to a fresh, anchor-free cache.
@@ -587,21 +588,12 @@ pub(in crate::serve) fn pop_work_nonblocking(
     allow_admit: bool,
 ) -> Result<AdmitWork> {
     let idle_slots = if allow_admit {
-        slots.iter().filter(|s| s.active.is_none()).count()
+        slots.iter().take(sched.num_slots).filter(|s| s.active.is_none()).count()
     } else {
         0
     };
     let mut g = sched.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
-    let mut admit = Vec::with_capacity(idle_slots);
-    while admit.len() < idle_slots {
-        let Some((job, enq)) = g.pending.pop_front() else {
-            break;
-        };
-        if job.cancelled.load(Ordering::Relaxed) {
-            continue;
-        }
-        admit.push((job, enq));
-    }
+    let admit = super::aux_lane::pop_generation(&mut g, idle_slots, allow_admit && slots.len() == sched.num_slots);
     let slot_ops = g.pending_slot_ops.drain(..).collect();
     Ok(AdmitWork { admit, slot_ops })
 }
@@ -683,23 +675,22 @@ pub(in crate::serve) fn step_decode_pass(
             let _ = step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk);
         }
     }
+    super::aux_lane::release_idle(ctx, st);
     prefill_stepped
 }
 
 /// Phase 2 (prefill pass): step at most ONE prefilling slot by this model's `prefill_chunk`,
 /// capped at `max_chunk` tokens when given. Returns how many prompt tokens were forward-evaluated.
 pub(in crate::serve) fn step_one_prefill(ctx: &EngineCtx<'_>, st: &mut EngineState, max_chunk: Option<usize>) -> usize {
-    let chosen = pick_next_prefill_slot(st.slots.iter().enumerate().filter_map(|(idx, slot)| {
-        let act = slot.active.as_ref()?;
-        let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
-        Some((idx, rem, act.started_at, slot.id))
-    }));
+    let chosen = super::aux_lane::pick_prefill(st.slots.iter().enumerate());
     let Some(slot_idx) = chosen else {
         return 0;
     };
     let step_prefill_chunk = ctx.chunk_policy.chunk_for_slots(&st.slots, ctx.sched.pending_len());
     let chunk = max_chunk.map_or(step_prefill_chunk, |cap| step_prefill_chunk.min(cap));
-    step_fallback_slot(ctx, st, slot_idx, chunk)
+    let tokens = step_fallback_slot(ctx, st, slot_idx, chunk);
+    super::aux_lane::release_idle(ctx, st);
+    tokens
 }
 
 /// Phase 2 (aux): run the popped embedding / rerank jobs for this model.

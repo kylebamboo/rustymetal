@@ -45,7 +45,7 @@ pub(super) fn pre_batch_gpu_sample(slots: &[EngineSlot]) -> Vec<Option<u32>> {
     let mut pending: Vec<(usize, Array)> = Vec::new();
     for (idx, slot) in slots.iter().enumerate() {
         let Some(act) = slot.active.as_ref() else { continue };
-        if act.prefill_pos < act.job.prompt_tokens.len()
+        if act.job.needs_slot_step() || act.prefill_pos < act.job.prompt_tokens.len()
             || act.pending_token.is_some()
             || act.grammar_engaged()
             || act.job.ext.is_active()
@@ -107,7 +107,7 @@ pub(super) fn parallel_pre_sample(
                 return None;
             }
             let act = slot.active.as_ref()?;
-            if act.prefill_pos < act.job.prompt_tokens.len()
+            if act.job.needs_slot_step() || act.prefill_pos < act.job.prompt_tokens.len()
                 || act.pending_token.is_some()
                 || act.next_logits.is_none()
             {

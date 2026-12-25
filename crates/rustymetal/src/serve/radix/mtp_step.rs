@@ -214,6 +214,7 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         ActiveJob {
             job: GenerationJob {
+                cache: Default::default(),
                 req_id,
                 prompt_tokens: vec![1; 4],
                 system_prefix_len: 0,

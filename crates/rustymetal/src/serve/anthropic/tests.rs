@@ -165,3 +165,19 @@ fn tool_use_keeps_block_order_and_id_less_calls_pair_by_position() {
         assert!(all.contains(want), "{want} missing in {all}");
     }
 }
+
+#[test]
+fn ephemeral_tool_cache_control_and_creation_usage() {
+    let root = crate::json::parse(r#"{
+        "tools":[{"name":"f","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],
+        "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":{},"cache_control":{"type":"ephemeral"}}]},
+          {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok","cache_control":{"type":"ephemeral"}}]}]
+    }"#).unwrap();
+    assert_eq!(parse_anthropic_tools(&root, false).unwrap().0[0].name, "f");
+    let (messages, _, _, calls) = parse_anthropic_messages(&root, ToolFamily::QwenJson, None).unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(cache_creation_tokens(true, 20, 12), 8);
+    assert_eq!(cache_creation_tokens(true, 20, 20), 0);
+    assert_eq!(cache_creation_tokens(false, 20, 0), 0);
+}

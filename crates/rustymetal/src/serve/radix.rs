@@ -152,10 +152,12 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 }
 
 mod mtp_step;
-mod reuse;
+pub(super) mod reuse;
+pub(super) mod prefix_diag;
+pub(super) use prefix_diag::peer_prefix_lcp;
 pub(in crate::serve) mod ring;
 pub(super) use reuse::{
-    apply_reuse_plan, import_radix_hit_into_slot, late_bind_radix_prefix, peer_prefix_lcp,
+    apply_reuse_plan, import_radix_hit_into_slot, late_bind_radix_prefix,
     plan_slot_reuse, resume_mtp, select_idle_slot,
 };
 pub(in crate::serve) use ring::{
@@ -315,6 +317,30 @@ fn send_delta(
     tx.send(JobEvent::Delta { reasoning, content, tool_calls, logprobs }).is_ok()
 }
 
+fn observe_turn(act: &mut ActiveJob, reasoning: &str, content: &str, tool_call: bool) {
+    let cache = &mut act.job.cache;
+    if cache.layout.is_some() {
+        cache.thought_seen |= !reasoning.is_empty();
+        if cache.visible.len() + content.len() <= 128 << 10 {
+            cache.visible.push_str(content);
+        }
+    }
+    if let Some(turn) = cache.reasoning.as_mut() {
+        turn.observe(reasoning, content, tool_call);
+    }
+}
+
+fn complete_turn(act: &mut ActiveJob, event: JobEvent) {
+    if let Some(turn) = act.job.cache.reasoning.as_ref() {
+        if turn.anchor.is_some() {
+            act.job.cache.completion = Some(event);
+            return;
+        }
+        turn.remember(act.tool_parser.completed_calls());
+    }
+    let _ = act.job.tx.send(event);
+}
+
 /// Emit one verified token through `act.decoder`, `act.grammar_session`, `act.tool_parser`, and
 /// `act.job.tx`. Returns `Ok(true)` if the job finished (`stop`, `tool_calls`, `max_new`, or
 /// client disconnect), or `Ok(false)` to continue decoding.
@@ -374,19 +400,21 @@ pub(super) fn emit_verified_token(
     };
     let (vis_content, mut tc_deltas) =
         route_answer(act.call_opener.as_mut(), act.grammar_session.as_mut(), &mut act.tool_parser, step);
+    observe_turn(act, &out.reasoning_delta, &vis_content, !tc_deltas.is_empty());
     if !send_delta(&act.job.tx, out.reasoning_delta, vis_content, tc_deltas.split_off(0), lps) {
         act.job.cancelled.store(true, Ordering::Relaxed);
         return Ok(true);
     }
     if out.stopped {
         let (tail_c, tail_tc) = act.tool_parser.finish();
+        observe_turn(act, "", &tail_c, !tail_tc.is_empty());
         let _ = send_delta(&act.job.tx, String::new(), tail_c, tail_tc, Vec::new());
         let reason = if act.tool_parser.has_tool_calls() {
             "tool_calls"
         } else {
             "stop"
         };
-        let _ = act.job.tx.send(JobEvent::Done {
+        complete_turn(act, JobEvent::Done {
             finish_reason: reason,
             prompt_tokens: prompt_len,
             reused_tokens: act.reused_tokens,
@@ -406,11 +434,12 @@ pub(super) fn emit_verified_token(
         let (tail_c, tail_tc) = act.tool_parser.finish();
         tc_f.extend(tail_tc);
         let combined_c = format!("{vis_cf}{tail_c}");
+        observe_turn(act, &rf, &combined_c, !tc_f.is_empty());
         let _ = send_delta(&act.job.tx, rf, combined_c, tc_f, Vec::new());
         // A turn cut by the token budget reports `length` even when calls were parsed: the last
         // call may be truncated.
         let reason = "length";
-        let _ = act.job.tx.send(JobEvent::Done {
+        complete_turn(act, JobEvent::Done {
             finish_reason: reason,
             prompt_tokens: prompt_len,
             reused_tokens: act.reused_tokens,
@@ -447,25 +476,28 @@ pub(super) fn step_slot(
     slot_idx: usize,
     act: &mut ActiveJob,
 ) -> Result<bool> {
-    if let Some(head) = spec.sidecar
+    let allow_spec_lookup = allow_spec_lookup && act.job.allow_spec();
+    let sidecar = act.job.allow_spec() && spec.sidecar.is_some();
+    let allow_prefix_reuse = allow_prefix_reuse && !act.job.is_aux();
+    if let Some(head) = spec.sidecar.filter(|_| act.job.allow_spec())
         && !act.spec_stats.sidecar_checked
     {
         head.check_adapter(model)?;
         act.spec_stats.sidecar_checked = true;
         act.spec_stats.sidecar = Some(Box::default());
     }
-    if spec.sidecar.is_some() {
+    if sidecar {
         slots[slot_idx].cache.set_mtp_capture(true);
     }
     let mtp_head = model
         .mtp_head()
-        .filter(|_| mtp_draft_k > 0 && model.adapter.is_none());
+        .filter(|_| act.job.allow_spec() && mtp_draft_k > 0 && model.adapter.is_none());
     let prompt_len = act.job.prompt_tokens.len();
     if act.prefill_pos < prompt_len {
         let (outcome, pin_anchor) = {
             let slot = &mut slots[slot_idx];
             reuse::late_bind_radix_prefix(model, radix, clock, slot, act, allow_prefix_reuse, Some(sched));
-            if spec.sidecar.is_some() {
+            if sidecar {
                 slot.cache.set_mtp_capture(true);
             }
             let end = next_prefill_end(
@@ -477,13 +509,19 @@ pub(super) fn step_slot(
                     act.shared_anchor_at,
                     act.body_anchor_at,
                     act.prompt_anchor_at,
+                    act.job.cache.reasoning.as_ref().and_then(|turn| turn.anchor),
                 ],
             );
             let end = if model.whole_images_per_forward() { crate::vision::media::whole_image_end(&act.job.prompt_tokens, act.prefill_pos, end) } else { end };
+            if act.prefill_pos == 0 && allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
+                && let Some(turn) = act.job.cache.reasoning.as_mut()
+            {
+                turn.capture(slot, &[], None, ring_cfg, sched.num_slots);
+            }
             let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
             let logits = model.forward(chunk, &mut slot.cache, true)?;
             let ch_hc = slot.cache.qwen4_last_res_hc.take();
-            let new_last_hc = if spec.sidecar.is_some() {
+            let new_last_hc = if sidecar {
                 super::spec_sidecar::last_hidden(ch_hc, model.config.hidden_size, None)?
             } else {
                 super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?
@@ -500,6 +538,11 @@ pub(super) fn step_slot(
                     roots.push(&logits);
                 }
                 crate::eval(&roots)?;
+            }
+            if allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
+                && let Some(turn) = act.job.cache.reasoning.as_mut()
+            {
+                turn.capture(slot, &act.job.prompt_tokens[..end], new_last_hc.as_ref(), ring_cfg, sched.num_slots);
             }
             super::batch_prefill::finish_prefill_chunk(
                 slot,
@@ -587,7 +630,7 @@ pub(super) fn step_slot(
                 batch_in.push(ftok);
             }
             let next = model.forward(&batch_in, &mut slot.cache, true)?;
-            let ff_last_hc = if spec.sidecar.is_some() {
+            let ff_last_hc = if sidecar {
                 super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), model.config.hidden_size, None)?
             } else {
                 match (
@@ -638,7 +681,7 @@ pub(super) fn step_slot(
 
     // Generic speculation (draft model / n-gram lookup); with an MTP head it runs on the steps
     // where MTP did not draft, and the MTP state then follows the committed tokens.
-    if allow_spec_lookup && (spec.sidecar.is_some() || !slot.cache.has_recurrent_state()) && rem_budget > 1 {
+    if allow_spec_lookup && (sidecar || !slot.cache.has_recurrent_state()) && rem_budget > 1 {
         let is_moe = model.config.moe.is_some();
         let n0 = slot.cached_tokens.len();
         if let Some(done) =
@@ -652,7 +695,7 @@ pub(super) fn step_slot(
     }
 
     let next = model.forward(&[sampled], &mut slot.cache, true)?;
-    let single_lhc = if spec.sidecar.is_some() {
+    let single_lhc = if sidecar {
         super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), model.config.hidden_size, None)?
     } else {
         match (
@@ -691,6 +734,6 @@ pub(super) fn step_slot(
     Ok(false)
 }
 
-mod cache;
+pub(super) mod cache;
 pub(crate) use cache::RadixPrefixCache;
 pub(in crate::serve) use cache::default_radix_max_bytes;

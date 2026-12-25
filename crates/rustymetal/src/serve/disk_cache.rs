@@ -257,7 +257,7 @@ impl Drop for DiskPromptCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::serve) mod tests {
     use super::*;
     use crate::kvcache::{ERR_DRAFT_MTP_TQ4, KvQuant};
     use crate::nn::{Config, Weights};
@@ -266,7 +266,7 @@ mod tests {
     use crate::{Device, Dtype, Error};
     use std::collections::HashMap;
 
-    fn tiny_gqa_model_64() -> LlamaModel {
+    pub(in crate::serve) fn tiny_gqa_model_64() -> LlamaModel {
         let j = crate::json::parse(
             r#"{
                 "architectures": ["Qwen3ForCausalLM"],

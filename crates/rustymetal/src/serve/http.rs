@@ -336,6 +336,11 @@ fn status_reason(code: u16) -> &'static str {
 /// Write a complete `application/json` HTTP/1.1 response with permissive local CORS headers.
 /// Every `429` (OpenAI-, Anthropic- and Ollama-format bodies alike) carries `Retry-After: 1`.
 pub fn write_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
+    write_json_prefix(stream, code, body, None)
+}
+
+pub(super) fn write_json_prefix(stream: &mut TcpStream, code: u16, body: &str, prefix: Option<&str>) -> std::io::Result<()> {
+    let prefix = prefix_headers(prefix);
     let reason = status_reason(code);
     let bytes = body.as_bytes();
     let retry_after = if code == 429 { "Retry-After: 1\r\n" } else { "" };
@@ -348,6 +353,7 @@ pub fn write_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Res
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         {prefix}\
          Connection: close\r\n\r\n",
         bytes.len()
     )?;
@@ -381,7 +387,18 @@ pub fn write_error(stream: &mut TcpStream, code: u16, err_type: &str, message: &
 }
 
 /// Begin an HTTP/1.1 Server-Sent Events (`text/event-stream`) stream.
+fn prefix_headers(prefix: Option<&str>) -> String {
+    prefix.map_or_else(String::new, |prefix| format!(
+        "Access-Control-Expose-Headers: x-rustymetal-prefix-break\r\nx-rustymetal-prefix-break: {prefix}\r\n"
+    ))
+}
+
 pub fn begin_sse(stream: &mut TcpStream) -> std::io::Result<()> {
+    begin_sse_prefix(stream, None)
+}
+
+pub(super) fn begin_sse_prefix(stream: &mut TcpStream, prefix: Option<&str>) -> std::io::Result<()> {
+    let prefix = prefix_headers(prefix);
     write!(
         stream,
         "HTTP/1.1 200 OK\r\n\
@@ -391,6 +408,7 @@ pub fn begin_sse(stream: &mut TcpStream) -> std::io::Result<()> {
          Access-Control-Allow-Headers: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          X-Accel-Buffering: no\r\n\
+         {prefix}\
          Connection: close\r\n\r\n"
     )?;
     stream.flush()

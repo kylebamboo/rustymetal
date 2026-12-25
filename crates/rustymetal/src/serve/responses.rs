@@ -9,8 +9,9 @@
 mod output;
 
 use super::chat::{EncodedChat, thinking_disabled_with_defaults};
-use super::engine::{GenerationJob, JobEvent, SharedScheduler};
-use super::http::{HttpRequest, begin_sse, write_json};
+use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
+use super::radix::prefix_diag::AdmissionEvents;
+use super::http::{HttpRequest, begin_sse_prefix, write_json, write_json_prefix};
 use super::params::{ParsedGenOpts, parse_gen_opts};
 use super::sampling::SamplingContext;
 use super::{parse_json_body, tools};
@@ -303,7 +304,7 @@ fn prepare(root: &Json, sched: &SharedScheduler, tok: &Tokenizer) -> Result<Prep
         _ => chat_root,
     };
     let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
-    let (tool_defs, tool_choice) = tools::parse_tools_and_choice(&chat_root).map_err(|e| bad(e.to_string()))?;
+    let (tool_defs, tool_choice) = tools::parse_tools_and_choice_sorted(&chat_root, sched.chat_render.sort_tools).map_err(|e| bad(e.to_string()))?;
     let enc = sched
         .chat_render
         .encode_openai_request(
@@ -385,9 +386,12 @@ pub(super) fn handle_responses(
     let meta = RespMeta::new(&root, &chat_root, format!("resp_{created:x}{req_id:06x}"), created, &sched.alias, opts.params.temperature, opts.params.top_p);
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
+    let declared_tools = tools.as_ref().map_or(&[][..], |(_, tools)| tools.as_slice());
+    let cache = GenerationCache::request(req, &chat_root, declared_tools, &mut enc, n_prompt);
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
+            cache,
             req_id,
             prompt_tokens: enc.tokens,
             system_prefix_len: enc.system_prefix_len,
@@ -413,8 +417,9 @@ pub(super) fn handle_responses(
         .map_err(|e| e.to_http())?;
 
     let mut asm = Assembler::new(meta, opts.stream);
+    let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        if begin_sse(stream).is_err() {
+        if begin_sse_prefix(stream, Some(&admission.header())).is_err() {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -430,8 +435,9 @@ pub(super) fn handle_responses(
     if !flush(&mut asm, &mut *stream) {
         return Ok(());
     }
-    while let Ok(ev) = rx.recv() {
+    while let Ok(ev) = admission.recv(&rx) {
         match ev {
+            JobEvent::Admitted { .. } => {}
             JobEvent::Delta { reasoning, content, tool_calls, .. } => {
                 asm.delta(&reasoning, &content, tool_calls);
                 if !flush(&mut asm, &mut *stream) {
@@ -445,12 +451,15 @@ pub(super) fn handle_responses(
                 } else {
                     tok.encode(&reasoning_text, false).map_or(0, |t| t.len()).min(completion_tokens)
                 };
-                let usage = Usage { input: prompt_tokens, cached: reused_tokens, output: completion_tokens, reasoning: reasoning_tokens };
+                let usage = Usage {
+                    input: prompt_tokens, cached: reused_tokens, output: completion_tokens, reasoning: reasoning_tokens,
+                    prefix_break: (opts.stream && opts.include_usage).then_some(admission.info),
+                };
                 let body = asm.finish(finish_reason, &tool_calls, usage);
                 if opts.stream {
                     let _ = asm.flush_events(stream);
                 } else {
-                    let _ = write_json(stream, 200, &body);
+                    let _ = write_json_prefix(stream, 200, &body, Some(&admission.header()));
                 }
                 return Ok(());
             }

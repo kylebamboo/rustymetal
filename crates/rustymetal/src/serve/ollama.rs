@@ -286,6 +286,7 @@ pub fn handle_chat(
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
+            cache: Default::default(),
             req_id,
             prompt_tokens: enc.tokens,
             system_prefix_len: enc.system_prefix_len,
@@ -422,6 +423,7 @@ pub fn handle_generate(
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
+            cache: Default::default(),
             req_id,
             prompt_tokens,
             system_prefix_len: sys_len,
@@ -465,6 +467,7 @@ fn stream_or_collect_ollama(
         let mut started = false;
         while let Ok(ev) = rx.recv() {
             match ev {
+                JobEvent::Admitted { .. } => {}
                 JobEvent::Delta {
                     reasoning,
                     content,
@@ -555,6 +558,7 @@ fn stream_or_collect_ollama(
     let mut content_acc = String::new();
     while let Ok(ev) = rx.recv() {
         match ev {
+            JobEvent::Admitted { .. } => {}
             JobEvent::Delta {
                 reasoning, content, ..
             } => {

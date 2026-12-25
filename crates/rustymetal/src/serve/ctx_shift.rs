@@ -58,7 +58,7 @@ pub(super) fn shift_full_slots(
         let Some(act) = slot.active.as_ref() else { continue };
         let prompt_len = act.job.prompt_tokens.len();
         let len = slot.cache.len();
-        if act.prefill_pos < prompt_len || len + SHIFT_MARGIN <= ctx_size {
+        if act.job.is_aux() || act.prefill_pos < prompt_len || len + SHIFT_MARGIN <= ctx_size {
             continue;
         }
         let n_keep = keep_for(cfg, prompt_len).min(ctx_size / 2).min(len);

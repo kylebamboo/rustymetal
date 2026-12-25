@@ -87,6 +87,10 @@ impl RadixPrefixCache {
         self.max_bytes
     }
 
+    pub(in crate::serve) fn diagnostic_prefixes<'a>(&'a self, lora: &'a AdapterSetKey) -> impl Iterator<Item = &'a [u32]> {
+        self.entries.iter().filter(move |entry| &entry.lora == lora).map(|entry| entry.tokens.as_slice())
+    }
+
     /// Record published entries for the disk prompt cache from now on.
     pub(in crate::serve) fn enable_spill(&mut self) {
         self.spill.get_or_insert_with(Vec::new);

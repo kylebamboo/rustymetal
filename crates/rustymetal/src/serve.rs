@@ -77,7 +77,7 @@ use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
-use chat::{ChatRenderConfig, json_quote};
+use chat::json_quote;
 use engine::SharedScheduler;
 use http::{DEFAULT_REQUEST_READ_TIMEOUT, HttpRequest, write_error, write_json};
 use ingress::{IngressHandler, IngressSizing, IngressSpec, Lane};
@@ -131,6 +131,8 @@ pub struct ServeConfig {
     pub chat_template: Option<String>,
     /// Optional JSON object of default Jinja2 context kwargs (`--chat-template-kwargs`).
     pub chat_template_kwargs: Option<String>,
+    pub reasoning_cache_policy: chat::render::ReasoningCachePolicy,
+    pub sort_tools: bool,
     /// Expose Prometheus `GET /metrics` (`--metrics`, default off like the reference server).
     pub metrics: bool,
     /// Speculative decoding knobs (`--draft-*`, `--spec-ngram*`); the draft model itself is passed
@@ -201,6 +203,8 @@ impl Default for ServeConfig {
             jinja: true,
             chat_template: None,
             chat_template_kwargs: None,
+            reasoning_cache_policy: Default::default(),
+            sort_tools: false,
             metrics: false,
             spec: SpecConfig::default(),
             draft_head: None,
@@ -375,13 +379,7 @@ pub fn serve_with_listener_spec(
     }
     let addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
     let is_qwen4 = model.qwen4.is_some();
-    let chat_render = Arc::new(ChatRenderConfig::build(
-        tok,
-        is_qwen4,
-        cfg.jinja,
-        cfg.chat_template.as_deref(),
-        cfg.chat_template_kwargs.as_deref(),
-    )?);
+    let chat_render = Arc::new(cfg.build_chat_render(tok, is_qwen4)?);
     let sched = SharedScheduler::new(
         cfg.alias.clone(),
         cfg.ctx_size,
