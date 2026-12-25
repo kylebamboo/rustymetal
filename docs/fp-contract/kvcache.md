@@ -97,7 +97,7 @@ block mean from depending on future positions and makes a prefill's seal
 boundary independent of chunking. The cache releases the temporary input view
 when it commits the new planes.
 T2 sealing (`Prim::KvSealedMean`, `Prim::KvSealedEncode` → `kv_tq4_seal_mean_{f16,bf16}`,
-`kv_tq4_seal_encode_{f16,bf16}`) and T2 attention (`Prim::KvSealedAttention { fast: false }` →
+`kv_tq4_seal_encode_{f16,bf16}`) and T2 attention (`Prim::KvSealedAttention(sealed::Attention { fast: false, .. })` →
 `kv_tq4_sealed_attention_{f16,bf16,f32_kvf16,f32_kvbf16}` in `msl/kv_sealed_tq4.metal`,
 `Domain::Tq4Kv`) are bitwise exact (0 ULP) between CPU (`reference::tq4`) and GPU.
 Under `ExecMode::Fast` (`Domain::SealedTq4Fast`, `msl/fast/flash_decode_sealed_tq4_t1.metal`
@@ -445,7 +445,7 @@ require recurrent state.
   longest checkpoint whose tokens are an exact prefix of both the cached tokens and the prompt.
 - **Capture & restore:** capture runs `try_contiguous` + `crate::eval` + `st.buffer().to_vec::<u8>` into
   `Box<[u8]>`; restore validates `(slot_id, cache_gen, lora, arch_fingerprint, kv_quant_tag, layer_count,
-  layer_mask, tensor (dtype, shape, bytes), token_len <= cache.len())` atomically before any mutation (`kv_quant_tag` encodes `SealedTq4 = 10`, `TqK4V2 = 11`, `TqK3V2 = 12`, `Auto = 13`, and sealed restore rewinds tail visibility while refusing positive targets before the sealed boundary with `ERR_SEALED_REWIND`), allocates
+  layer_mask, tensor (dtype, shape, bytes), token_len <= cache.len())` atomically before any mutation (`kv_quant_tag` encodes `SealedTq4 = 10`, `TqK4V2 = 11`, `TqK3V2 = 12`, `Auto = 13`, and sealed `restore_checkpoint_into_cache` rewinds tail visibility while rejecting positive targets before the sealed boundary via `RestoreRejectReason::CachePoisonedOrShorter`, wrapping `verify_prefix_stores_with_ring_restore` / internal `ERR_SEALED_REWIND`, whereas direct rewinds via `truncate_stateless` / `restore_prefix` surface `ERR_SEALED_REWIND`), allocates
   fresh pooled `Storage::alloc` + `s.write` + `Array::from_storage`, and clears `qwen4_last_res_hc = None` (also
   cleared by `truncate_stateless` and `restore_prefix`).
 - **Schedule invariant & 0-ULP guarantee:** under `ExecMode::Exact` with matching post-boundary forward call
