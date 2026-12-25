@@ -553,11 +553,26 @@ pub fn convert_hf_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Resul
     Ok(c.tensors)
 }
 
-/// The files a conversion of `dir` reads: the safetensors shards, then the JSON / model-card
-/// and SentenceTransformers files (whether or not they exist).
+/// The files a conversion of `dir` reads: the safetensors shards, the shard index, JSON /
+/// tokenizer / chat-template / model-card files, and SentenceTransformers files (whether or not
+/// they exist).
 pub(crate) fn input_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut inputs = shard_paths(dir)?;
-    inputs.extend(["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "README.md"].iter().map(|n| dir.join(n)));
+    inputs.extend(
+        [
+            "model.safetensors.index.json",
+            "config.json",
+            "tokenizer.json",
+            "tokenizer.model",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "chat_template.json",
+            "generation_config.json",
+            "README.md",
+        ]
+        .iter()
+        .map(|n| dir.join(n)),
+    );
     inputs.extend(encoder_st::st_extra_input_files(dir));
     Ok(inputs)
 }
@@ -641,5 +656,34 @@ mod tests {
         assert!(gguf_tensor_name("model.layers.2.mlp.up_proj.weight", HfArch::Llama, 2).is_err());
         assert!(gguf_tensor_name("model.layers.0.self_attn.q_norm.weight", HfArch::Llama, 2).is_err());
         assert!(gguf_tensor_name("vision.patch_embed.weight", HfArch::Qwen3, 2).is_err());
+    }
+
+    #[test]
+    fn input_files_includes_shard_index_tokenizer_and_chat_templates() {
+        let d = crate::tmp_path::TmpPath::dir("rustymetal-input-files", "complete");
+        std::fs::write(d.join("tables.safetensors"), b"").unwrap();
+        std::fs::write(
+            d.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"tables.safetensors"}}"#,
+        )
+        .unwrap();
+        let files = input_files(&d).unwrap();
+        for expected in [
+            "tables.safetensors",
+            "model.safetensors.index.json",
+            "config.json",
+            "tokenizer.json",
+            "tokenizer.model",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "chat_template.json",
+            "generation_config.json",
+            "README.md",
+        ] {
+            assert!(
+                files.contains(&d.join(expected)),
+                "input_files missing {expected}: {files:?}"
+            );
+        }
     }
 }

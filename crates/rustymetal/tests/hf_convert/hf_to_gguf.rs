@@ -603,3 +603,178 @@ fn conversion_never_overwrites_an_input() {
     assert!(matches!(r, Err(Error::InvalidArgument(_))), "{:?}", r.err());
     assert_eq!(std::fs::read(&shard).unwrap(), before, "the shard was modified");
 }
+
+#[test]
+fn conversion_refuses_its_shard_index_as_output() {
+    let dir = TmpPath::dir("hf-convert-index-alias", "checkpoint");
+    let shard = dir.join("tables.safetensors");
+    let index = dir.join("model.safetensors.index.json");
+    let table = Array::from_slice(&[1.0, 2.0], &[1, 2], Device::Cpu).unwrap();
+    rustymetal::safetensors::save(
+        &shard,
+        &[("model.embed_tokens_per_layer.weight", &table)],
+        &[],
+    )
+    .unwrap();
+    let manifest =
+        br#"{"weight_map":{"model.embed_tokens_per_layer.weight":"tables.safetensors"}}"#;
+    std::fs::write(&index, manifest).unwrap();
+    let mut o = ConvertOptions::new(GgmlType::F32);
+    o.ple_export = rustymetal::gguf_write::PleExportMode::PleOnly;
+    convert_hf_dir(&dir, &dir.join("tables.gguf"), &o).unwrap();
+
+    let result = convert_hf_dir(&dir, &index, &o);
+    let expected_msg = format!("output {} is one of the input files", index.display());
+    let index_after = std::fs::read(&index).unwrap();
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(msg)) if msg == &expected_msg)
+            && index_after == manifest,
+        "conversion must refuse its input index and preserve it, got result={result:?}, prefix={:?}",
+        &index_after[..index_after.len().min(4)]
+    );
+}
+
+#[test]
+fn conversion_refuses_tokenizer_model_and_chat_templates_as_output() {
+    let dir = make_dir("tok-tmpl-alias", HfArch::Qwen3, Dtype::F16, true);
+    let o = opts(GgmlType::F16, HfArch::Qwen3);
+
+    // chat_template.jinja (already written by make_dir for Qwen3)
+    let jinja = dir.join("chat_template.jinja");
+    let jinja_before = std::fs::read(&jinja).unwrap();
+    let r = convert_hf_dir(&dir, &jinja, &o);
+    let want = format!("output {} is one of the input files", jinja.display());
+    assert!(
+        matches!(&r, Err(Error::InvalidArgument(msg)) if msg == &want),
+        "expected InvalidArgument({want:?}), got {r:?}"
+    );
+    assert_eq!(std::fs::read(&jinja).unwrap(), jinja_before, "chat_template.jinja was modified");
+
+    // chat_template.json (remove chat_template.jinja so chat_template.json is the active template)
+    std::fs::remove_file(&jinja).unwrap();
+    let ct_json = dir.join("chat_template.json");
+    let ct_json_bytes = br#"{"chat_template": "{% for m in messages %}{{ m['content'] }}{% endfor %}"}"#;
+    std::fs::write(&ct_json, ct_json_bytes).unwrap();
+    convert_hf_dir(&dir, &dir.join("ok-ct-json.gguf"), &o).unwrap();
+    let r = convert_hf_dir(&dir, &ct_json, &o);
+    let want = format!("output {} is one of the input files", ct_json.display());
+    assert!(
+        matches!(&r, Err(Error::InvalidArgument(msg)) if msg == &want),
+        "expected InvalidArgument({want:?}), got {r:?}"
+    );
+    assert_eq!(std::fs::read(&ct_json).unwrap(), ct_json_bytes, "chat_template.json was modified");
+
+    // Symlink pointing at chat_template.json is also refused via canonicalize
+    #[cfg(unix)]
+    {
+        let alias = dir.join("template-link.gguf");
+        std::os::unix::fs::symlink(&ct_json, &alias).unwrap();
+        let r = convert_hf_dir(&dir, &alias, &o);
+        let want = format!("output {} is one of the input files", alias.display());
+        assert!(
+            matches!(&r, Err(Error::InvalidArgument(msg)) if msg == &want),
+            "expected InvalidArgument({want:?}), got {r:?}"
+        );
+        assert_eq!(std::fs::read(&ct_json).unwrap(), ct_json_bytes, "symlink target was modified");
+    }
+
+    // tokenizer.model: refused as input-file alias (InvalidArgument) before tokenizer inspection
+    let tok_model = dir.join("tokenizer.model");
+    let tok_model_bytes = b"sentencepiece-sentinel-bytes";
+    std::fs::write(&tok_model, tok_model_bytes).unwrap();
+    let r = convert_hf_dir(&dir, &tok_model, &o);
+    let want = format!("output {} is one of the input files", tok_model.display());
+    assert!(
+        matches!(&r, Err(Error::InvalidArgument(msg)) if msg == &want),
+        "expected InvalidArgument({want:?}), got {r:?}"
+    );
+    assert_eq!(std::fs::read(&tok_model).unwrap(), tok_model_bytes, "tokenizer.model was modified");
+}
+
+#[test]
+fn nemochonk_conversion_refuses_shard_index_and_config_as_output() {
+    let dir = tmp("nemochonk-alias");
+    let (d, vocab, gdp_h, gdp_dk, gdp_dv) = (16usize, V, 2usize, 8usize, 4usize);
+    let cfg_bytes = format!(
+        r#"{{
+          "model_type": "nemochonk",
+          "architectures": ["NemoChonkForCausalLM"],
+          "dim": {d}, "vocab_size": {vocab}, "max_position_embeddings": 1024,
+          "n_heads": 2, "n_kv_heads": 1, "head_dim": 8, "norm_eps": 1e-5,
+          "hybrid_layer_pattern": "M",
+          "gdp": {{"n_qk_heads": {gdp_h}, "n_v_heads": {gdp_h}, "qk_head_dim": {gdp_dk}, "v_head_dim": {gdp_dv}, "conv_kernel_size": 4, "num_householder": 3}},
+          "residual": {{"wide_residual": {{"num_residuals": 3, "retention": {{"max_forget": 0.1}}}}}}
+        }}"#
+    )
+    .into_bytes();
+    let config_path = dir.join("config.json");
+    std::fs::write(&config_path, &cfg_bytes).unwrap();
+    std::fs::copy(fixtures().join("tokenizer_llama3.json"), dir.join("tokenizer.json")).unwrap();
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        r#"{"tokenizer_class": "PreTrainedTokenizerFast", "bos_token": "<|begin_of_text|>", "eos_token": "<|eot_id|>", "clean_up_tokenization_spaces": true}"#,
+    )
+    .unwrap();
+
+    let zeros = |shape: &[usize]| -> Array {
+        let n: usize = shape.iter().product();
+        Array::from_slice(&vec![0.0f32; n], shape, Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap()
+    };
+    let ones = |shape: &[usize]| -> Array {
+        let n: usize = shape.iter().product();
+        Array::from_slice(&vec![1.0f32; n], shape, Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap()
+    };
+    let tensors: Vec<(&str, Array)> = vec![
+        ("tok_embeddings.weight", zeros(&[vocab, d])),
+        ("norm.weight", ones(&[d])),
+        ("output.weight", zeros(&[vocab, d])),
+        ("wide_residual_readout.read_logit", zeros(&[3])),
+        ("layers.0.attention_norm.weight", ones(&[d])),
+        ("layers.0.attention_connection.reader.read_logit", zeros(&[3])),
+        ("layers.0.attention_connection.writer.write_logit", zeros(&[3])),
+        ("layers.0.attention_connection.writer.discount.retention_logit", zeros(&[3])),
+        ("layers.0.attention.wq.weight", zeros(&[gdp_h * gdp_dk, d])),
+        ("layers.0.attention.wk.weight", zeros(&[3 * gdp_h * gdp_dk, d])),
+        ("layers.0.attention.wv.weight", zeros(&[3 * gdp_h * gdp_dv, d])),
+        ("layers.0.attention.wo_gate.weight", zeros(&[gdp_h * gdp_dv, d])),
+        ("layers.0.attention.wo.weight", zeros(&[d, gdp_h * gdp_dv])),
+        ("layers.0.attention.w_decay.weight", zeros(&[gdp_h, d])),
+        ("layers.0.attention.w_beta.weight", zeros(&[3 * gdp_h, d])),
+        ("layers.0.attention.decay.A_log", zeros(&[gdp_h])),
+        ("layers.0.attention.decay.dt_bias", zeros(&[gdp_h])),
+        ("layers.0.attention.o_norm.weight", ones(&[gdp_h * gdp_dv])),
+        ("layers.0.attention.q_conv1d.weight", ones(&[gdp_h * gdp_dk, 4])),
+        ("layers.0.attention.k_conv1d.weight", ones(&[3 * gdp_h * gdp_dk, 4])),
+        ("layers.0.attention.v_conv1d.weight", ones(&[3 * gdp_h * gdp_dv, 4])),
+    ];
+    let refs: Vec<(&str, &Array)> = tensors.iter().map(|(n, a)| (*n, a)).collect();
+    rustymetal::safetensors::save(dir.join("tables.safetensors"), &refs, &[]).unwrap();
+
+    let wm: Vec<String> = tensors.iter().map(|(n, _)| format!("{n:?}: \"tables.safetensors\"")).collect();
+    let manifest = format!("{{\"weight_map\": {{{}}}}}", wm.join(", ")).into_bytes();
+    let index_path = dir.join("model.safetensors.index.json");
+    std::fs::write(&index_path, &manifest).unwrap();
+
+    let mut nc_opts = ConvertOptions::new(GgmlType::BF16);
+    nc_opts.pre_tokenizer = Some("llama-bpe".into());
+    // Sanity check: converting to a normal output succeeds through nemochonk::convert_dir
+    convert_hf_dir(&dir, &dir.join("ok.gguf"), &nc_opts).unwrap();
+
+    // Refuses model.safetensors.index.json and preserves it byte-for-byte
+    let r = convert_hf_dir(&dir, &index_path, &nc_opts);
+    let want = format!("output {} is one of the input files", index_path.display());
+    assert!(
+        matches!(&r, Err(Error::InvalidArgument(msg)) if msg == &want),
+        "expected InvalidArgument({want:?}), got {r:?}"
+    );
+    assert_eq!(std::fs::read(&index_path).unwrap(), manifest, "nemochonk index was modified");
+
+    // Refuses config.json and preserves it byte-for-byte
+    let r = convert_hf_dir(&dir, &config_path, &nc_opts);
+    let want = format!("output {} is one of the input files", config_path.display());
+    assert!(
+        matches!(&r, Err(Error::InvalidArgument(msg)) if msg == &want),
+        "expected InvalidArgument({want:?}), got {r:?}"
+    );
+    assert_eq!(std::fs::read(&config_path).unwrap(), cfg_bytes, "nemochonk config.json was modified");
+}
