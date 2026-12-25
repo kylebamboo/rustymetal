@@ -68,7 +68,7 @@ fn tiny_moe_with_shared(seed: u64, d: usize, ff: usize, dev: Device) -> Result<F
     })))
 }
 
-fn build_synth_glm_loop_with_mtp(dev: Device) -> Result<LlamaModel> {
+pub(super) fn build_synth_glm_loop_with_mtp(dev: Device) -> Result<LlamaModel> {
     let (vocab, d, q_rank, h, d_nope, d_r, d_c, d_v, ff) = (32usize, 16, 8, 2, 4, 4, 8, 4, 24);
     let (idx_h, idx_d, idx_rd) = (2usize, 8usize, 4usize);
     let lin = |seed: u64, out_f: usize, in_f: usize| -> Result<Linear> {
@@ -246,7 +246,7 @@ fn build_synth_glm_loop_with_mtp(dev: Device) -> Result<LlamaModel> {
     Ok(m)
 }
 
-fn build_test_edit(w0: &str) -> Result<LowRankEditV1> {
+pub(super) fn build_test_edit(w0: &str) -> Result<LowRankEditV1> {
     let r = 2usize;
     let (d, hv, ff) = (16usize, 8usize, 24usize);
     let make = |seed: u64, n: usize| -> Result<Vec<f32>> { det_arr(seed, &[n], 0.25, 0.0, Device::Cpu)?.to_vec() };
@@ -339,7 +339,7 @@ fn to_bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn run_trunk_and_mtp(model: &LlamaModel, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
+pub(super) fn run_trunk_and_mtp(model: &LlamaModel, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
     let mut cache = model.new_cache();
     cache.set_mtp_capture(true);
     let logits = model.forward(tokens, &mut cache, true)?.to_vec()?;

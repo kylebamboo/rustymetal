@@ -150,6 +150,7 @@ mod gpt_oss_template;
 mod grammar_bounded;
 mod grammar_input_boundaries;
 mod jinja_chat;
+mod jinja_template_boundaries;
 mod json_and_tool_parser_boundaries;
 mod mistral4_template;
 mod muse15_template;
