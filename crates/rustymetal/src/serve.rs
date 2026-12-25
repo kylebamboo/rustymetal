@@ -143,6 +143,8 @@ pub struct ServeConfig {
     pub lora_init_without_apply: bool,
     /// Optional read-only `wsp-lowrank-edit-v1` overlay path (`--wsp-patch`).
     pub wsp_patch: Option<std::path::PathBuf>,
+    #[doc(hidden)]
+    pub wsp_model_path: Option<std::path::PathBuf>,
     /// Per-region scale overrides for `.safetensors` `--wsp-patch` overlays.
     pub wsp_scales: crate::wsp::WspScaleArgs,
     /// Per-model bounded scheduler queue depth (`0` = unbounded scheduler queue; default `64`).
@@ -203,6 +205,7 @@ impl Default for ServeConfig {
             lora: Vec::new(),
             lora_init_without_apply: false,
             wsp_patch: None,
+            wsp_model_path: None,
             wsp_scales: crate::wsp::WspScaleArgs::default(),
             max_queue_depth: 64,
             request_read_timeout: None,

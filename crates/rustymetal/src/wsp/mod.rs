@@ -67,7 +67,8 @@ pub use discover::{
 pub use discover_format::{
     DEFAULT_DISCOVER_MAX_RANK, DEFAULT_DISCOVER_RANK, DiscoverRegion, LOWRANK_EDIT_FORMAT_VERSION,
     LowRankEditMetadata, LowRankEditTarget, LowRankEditV1, MAX_DISCOVER_ACCUM_BYTES,
-    load_lowrank_edit_v1, save_lowrank_edit_v1_atomic,
+    load_lowrank_edit_v1, load_lowrank_edit_v1_from_bytes, read_lowrank_edit_bytes,
+    save_lowrank_edit_v1_atomic,
 };
 pub use prelude::{
     PRELUDE_EXEC_MODE, PRELUDE_FORMAT_VERSION, PreludeBundle, PreludeMetadata, PreludeModelSpec,

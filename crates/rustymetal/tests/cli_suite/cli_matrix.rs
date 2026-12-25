@@ -355,6 +355,86 @@ fn cli_matrix_serve_wsp_scale_and_lowrank_edit_interactions() {
         "{err}"
     );
 
+    // 5b. serve --wsp-patch <lowrank> --wsp-scale 1e40 -> pre-load exit 2 with finite diagnostic.
+    let (code, _, err) = run_with_xdg(
+        &xdg,
+        &["serve", "--wsp-patch", edit_s, "--wsp-scale", "1e40", model_str],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("serve: --") && err.contains("must be finite"), "{err}");
+
+    // 5c. serve --wsp-patch <edits.json> --wsp-scale 0.5 -> exit 2 with safetensors-only diagnostic.
+    let json_patch = tmp.join("edits.json");
+    std::fs::write(&json_patch, "{}").unwrap();
+    let json_s = json_patch.to_str().unwrap();
+    let (code, _, err) = run_with_xdg(
+        &xdg,
+        &["serve", "--wsp-patch", json_s, "--wsp-scale", "0.5", model_str],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("serve: --wsp-scale / --wsp-loop-scale / --wsp-coda-scale / --wsp-mtp-scale require a .safetensors --wsp-patch bundle"),
+        "{err}"
+    );
+
+    // 5d. serve --wsp-patch <lowrank> --lora-init-without-apply -> exit 2 with mutex diagnostic.
+    let (code, _, err) = run_with_xdg(
+        &xdg,
+        &["serve", "--wsp-patch", edit_s, "--lora-init-without-apply", model_str],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("serve: wsp-lowrank-edit-v1 --wsp-patch cannot be combined with --lora in this build"),
+        "{err}"
+    );
+
+    // 5e. Single-model serve -m <glm5>.gguf --wsp-patch <lowrank> emits pinned GGUF note on stderr.
+    {
+        use rustymetal::gguf::{ArrayValue, Value, parse_header};
+        use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kimi_linear_tiny/model.gguf");
+        let bytes = std::fs::read(&src).unwrap();
+        let mut header = parse_header(&bytes).unwrap();
+        let vocab = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .unwrap()
+            .dims[1];
+        let tokens = (0..vocab).map(|i| format!("t{i}")).collect();
+        header.metadata.extend([
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(Vec::new()))),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(2)),
+        ]);
+        let specs = header
+            .tensors
+            .iter()
+            .map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() })
+            .collect();
+        let mut writer = GgufWriter::new(Vec::new(), &header.metadata, specs).unwrap();
+        for t in &header.tensors {
+            let start = header.data_start + t.offset;
+            writer.write_tensor(&bytes[start..start + t.nbytes]).unwrap();
+        }
+        let gguf_with_tok = tmp.join("glm5_tok.gguf");
+        std::fs::write(&gguf_with_tok, writer.finish().unwrap()).unwrap();
+        let gguf_s = gguf_with_tok.to_str().unwrap();
+        // `edit_s` has 4x4 shapes vs kimi_linear_tiny dims -> emits GGUF note then exits cleanly on shape mismatch.
+        let (code, _, err) = run_with_xdg(
+            &xdg,
+            &["serve", "--cpu", "--port", "0", "--wsp-patch", edit_s, gguf_s],
+        );
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.contains(rustymetal::wsp::WSP_LOWRANK_GGUF_NOTE),
+            "single-model GGUF serve must emit pinned GGUF note:\n{err}"
+        );
+    }
+
     // 6. daemon start --dry-run forwards --wsp-patch & --wsp-scale cleanly after `--`.
     let (code, out, err) = run_with_xdg(
         &xdg,
