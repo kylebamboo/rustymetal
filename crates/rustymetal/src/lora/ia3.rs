@@ -662,16 +662,20 @@ pub(super) fn load_ia3(dir: &Path, j: &Json, model: &LlamaModel, allow_saved: bo
         *slot = Some(t.try_astype(Dtype::F32)?.try_contiguous()?);
     }
 
+    let prefix = peft_prefix(model);
     for ((layer, m), planes) in per_exp {
         if let Some(miss) = planes.iter().position(Option::is_none) {
             return Err(fmt(format!("layer {layer} mlp.experts.{} missing expert {miss} ia3_l", m.name())));
+        }
+        if let Some(packed) = loaded_l[layer][m.index()].as_ref() {
+            crate::eval(&[packed])?;
+            validate_finite_f32(packed, &format!("{WEIGHTS_FILE}: {PEFT_PREFIX}{}.ia3_l", m.path_in_at(c, &prefix, layer)))?;
         }
         let unwrapped: Vec<Array> = planes.into_iter().flatten().collect();
         let refs: Vec<&Array> = unwrapped.iter().collect();
         loaded_l[layer][m.index()] = Some(Array::try_concatenate(&refs, 0)?.try_contiguous()?);
     }
 
-    let prefix = peft_prefix(model);
     let empty = Array::from_slice(&[], &[0], model.device)?;
     let id = next_adapter_id();
     let mut layers = Vec::with_capacity(c.num_layers);
