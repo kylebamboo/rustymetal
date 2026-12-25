@@ -3,7 +3,7 @@
 use super::loop_core::exec_schedule;
 use super::model::{Glm5Extra, Glm5Mixer};
 use crate::alloc::bucket;
-use crate::kvcache::{KvCacheConfig, KvEstimate, KvUse};
+use crate::kvcache::{KvCacheConfig, KvEstimate, KvUse, rows_before_growth};
 use crate::Dtype;
 
 // Same output lifetime bound as the standard KV growth estimate.
@@ -24,7 +24,7 @@ pub(crate) fn adjust_kv_estimate(
     let latent_width = cfg.mla.kv_lora_rank.saturating_add(cfg.mla.qk_rope_head_dim);
     let mla_row = latent_width.saturating_mul(config.store_dtype.unwrap_or(dt).size());
     let mla_rows = config.rows_at(context.max(reserve));
-    let prev_rows = config.rows_at(prompt.max(reserve));
+    let first = config.chunk().map_or(prompt, |c| prompt.min(c)).clamp(1, context.max(1));
     let backing = bucket(mla_rows.saturating_mul(mla_row));
     let mut mla_stores = 0usize;
     let mut pass2_staging = 0usize;
@@ -76,9 +76,10 @@ pub(crate) fn adjust_kv_estimate(
             }
         }
     }
-    // Replacement concatenations hold the old stores until eval releases their inputs.
-    if context > prompt && prompt > 0 && mla_rows > prev_rows {
-        let alive = EVAL_FLUSH_BYTES.div_ceil(backing).min(mla_stores);
+    // The last growth holds the largest old stores until eval releases their inputs.
+    if config.rows_at(first.max(reserve)) < mla_rows {
+        let prev_rows = rows_before_growth(mla_rows);
+        let alive = EVAL_FLUSH_BYTES.div_ceil(backing.max(1)).min(mla_stores);
         let old = bucket(prev_rows.saturating_mul(mla_row));
         est.growth_bytes = est.growth_bytes.saturating_add(alive.saturating_mul(old));
     }

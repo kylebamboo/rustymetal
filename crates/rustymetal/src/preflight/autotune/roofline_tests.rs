@@ -637,6 +637,31 @@ fn glm_mla_f32_default_matches_store_and_growth_honors_reserve() -> Result<()> {
 }
 
 #[test]
+fn glm_mla_growth_bills_largest_replaced_store_in_decode_and_chunked_prefill() -> Result<()> {
+    let model = glm_model()?;
+    let cfg = KvCacheConfig { store_dtype: Some(Dtype::F16), ..Default::default() };
+    let ctx = 12_289;
+    let usage = KvUse::PromptThenDecode;
+    let old = 12_288 * 576 * 2;
+
+    let decoded = model.kv_estimate(4096, ctx, &cfg, usage);
+    let reserved = model.kv_estimate_reserved(4096, ctx, ctx, &cfg, usage);
+    assert_eq!(decoded.rows, 16_384);
+    assert_eq!(decoded.growth_bytes, old);
+    assert_eq!(reserved.growth_bytes, 0);
+    assert_eq!(decoded.peak_bytes, reserved.peak_bytes + old);
+
+    let chunked = KvCacheConfig { prefill_chunk: Some(4096), ..cfg };
+    let prefill = model.kv_estimate(ctx, ctx, &chunked, usage);
+    let reserved_prefill = model.kv_estimate_reserved(ctx, ctx, ctx, &chunked, usage);
+    assert_eq!(model.kv_estimate(ctx, ctx, &cfg, usage).growth_bytes, 0);
+    assert_eq!(prefill.growth_bytes, old);
+    assert_eq!(reserved_prefill.growth_bytes, 0);
+    assert_eq!(prefill.peak_bytes, reserved_prefill.peak_bytes + old);
+    Ok(())
+}
+
+#[test]
 fn glm_indexer_sharing_bills_only_full_producers() -> Result<()> {
     use crate::glm5::model::Glm5Mixer;
     let mut model = glm_model()?;
