@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import random
 import re
 import socket
@@ -623,7 +622,7 @@ def run_live(args: argparse.Namespace, ctx_lengths: list[int], modes: list[str])
     max_ctx = args.server_ctx_size or max(ctx_lengths) + max(512, args.max_tokens)
 
     all_reports: dict[str, Any] = {
-        "model": args.model,
+        "model": args.model or "local",
         "ctx_lengths": ctx_lengths,
         "modes": {},
     }
@@ -666,7 +665,7 @@ def run_live(args: argparse.Namespace, ctx_lengths: list[int], modes: list[str])
                 print(
                     f"[{mode:8s}] {c.case_id:38s} | match={match_case(c, txt)!s:5s} | "
                     f"exp={c.expected!r:18s} | got={normalize_answer(txt)[:24]!r} | {dt:.2f}s",
-                    flush=True,
+                    file=sys.stderr, flush=True,
                 )
 
             mode_summary = score_results(cases, outputs, headers)
@@ -702,18 +701,22 @@ def run_live(args: argparse.Namespace, ctx_lengths: list[int], modes: list[str])
 def main() -> int:
     ap = argparse.ArgumentParser(description="16K-64K Symbol-Dense Code Q&A, 2x2 1-Char Flip & RULER (VT/CWE) KV Canary.")
     ap.add_argument("--dry-run", action="store_true", help="CPU-only self-test verifying density, bounds, twin symmetry, and scoring.")
-    ap.add_argument("--model", default="", help="Path to GGUF/HF model, or the model alias at --base-url (default alias: local).")
-    ap.add_argument("--base-url", default="", help="Optional existing rustymetal serve URL (skips spawning server).")
-    ap.add_argument("--rustymetal-bin", default="rustymetal", help="Path to the serve binary (default: rustymetal on PATH).")
+    ap.add_argument("--model", help="Path to GGUF/HF model, or the model alias at --base-url (default alias: local).")
+    ap.add_argument("--base-url", help="Optional existing rustymetal serve URL (skips spawning server).")
+    ap.add_argument("--rustymetal-bin", help="Path to the serve binary (default: rustymetal on PATH).")
     ap.add_argument("--ctx-lengths", default="16384,32768,65536", help="Comma-separated context lengths (default: 16384,32768,65536).")
     ap.add_argument("--kv-quants", help="Modes to sweep (default: none,tq4,tq-k4v2,tq-k3v2). With --base-url, require one mode matching that server.")
     ap.add_argument("--server-ctx-size", type=int, help="Override the spawned server context size when tokenization exceeds the estimate.")
-    ap.add_argument("--kv-budget-tokens", type=int, default=0, help="Optional future --kv-budget-tokens cap.")
-    ap.add_argument("--max-tokens", type=int, default=32)
+    ap.add_argument("--kv-budget-tokens", type=int, help="Optional future --kv-budget-tokens cap.")
+    ap.add_argument("--max-tokens", type=int)
     ap.add_argument("--seed", type=int, default=20261225)
     ap.add_argument("--out", type=Path, default=None, help="Output JSON report path.")
     args = ap.parse_args()
-
+    spawn_flags = (args.server_ctx_size, args.kv_budget_tokens, args.rustymetal_bin)
+    if args.dry_run and any(v is not None for v in (*spawn_flags, args.model, args.base_url, args.kv_quants, args.max_tokens)):
+        ap.error("--dry-run cannot be combined with live server flags")
+    if args.base_url is not None and any(v is not None for v in spawn_flags):
+        ap.error("--base-url cannot be combined with --server-ctx-size, --kv-budget-tokens, or --rustymetal-bin")
     try:
         ctx_lengths = [int(x) for x in args.ctx_lengths.split(",")]
     except ValueError:
@@ -729,8 +732,13 @@ def main() -> int:
         ap.error("--kv-quants must contain distinct modes from none,tq4,tq-k4v2,tq-k3v2")
     if args.base_url and len(modes) != 1:
         ap.error("--base-url requires exactly one --kv-quants mode")
-    if args.max_tokens <= 0 or args.kv_budget_tokens < 0 or (args.server_ctx_size is not None and args.server_ctx_size <= 0):
+    if any(v is not None and v <= 0 for v in (args.max_tokens, args.server_ctx_size)) or (
+        args.kv_budget_tokens is not None and args.kv_budget_tokens < 0
+    ):
         ap.error("--max-tokens and --server-ctx-size must be positive and --kv-budget-tokens nonnegative")
+    args.rustymetal_bin = "rustymetal" if args.rustymetal_bin is None else args.rustymetal_bin
+    args.kv_budget_tokens = 0 if args.kv_budget_tokens is None else args.kv_budget_tokens
+    args.max_tokens = 32 if args.max_tokens is None else args.max_tokens
     try:
         return run_live(args, ctx_lengths, modes)
     except (OSError, RuntimeError, ValueError) as exc:

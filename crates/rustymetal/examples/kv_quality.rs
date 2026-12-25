@@ -124,52 +124,93 @@ fn argmax(row: &[u32], dt: Dtype) -> usize {
     best
 }
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = || -> ! {
-        eprintln!("usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--window N --sinks S] [--new N] [--decision-tokens] [--json]");
-        std::process::exit(2)
-    };
+const USAGE: &str = "usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--window N --sinks S] [--new N] [--decision-tokens] [--json]";
+
+struct Args<'a> {
+    dir: &'a str,
+    text: &'a str,
+    n_tok: usize,
+    mode: KvCacheConfig,
+    tq4_protect_explicit: bool,
+    new: usize,
+    decision_tokens: bool,
+    json: bool,
+}
+
+fn parse_count<T: std::str::FromStr>(name: &str, value: &str) -> std::result::Result<T, String> {
+    value.parse().map_err(|_| format!("{name}: expected a nonnegative integer, got {value:?}"))
+}
+
+fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Result<Option<Args<'a>>, String> {
     let mut mode = KvCacheConfig::default();
     let mut tq4_protect_explicit = false;
     let mut new = 100usize;
     let (mut decision_tokens, mut json) = (false, false);
     let mut pos = vec![];
-    let mut it = args.iter();
+    let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        let mut val = || it.next().unwrap_or_else(|| usage()).clone();
-        match a.as_str() {
-            "--quant" | "--kv-quant" => {
-                let v = val();
-                mode.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
-                    eprintln!("{a}: {e}");
-                    std::process::exit(2)
-                });
+        match a {
+            "--" => {
+                pos.extend(it);
+                break;
             }
+            "-h" | "--help" => return Ok(None),
             flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut mode, &mut tq4_protect_explicit) => {}
-            "--window" => mode.window = Some(val().parse().unwrap_or_else(|_| usage())),
-            "--sinks" => mode.sinks = val().parse().unwrap_or_else(|_| usage()),
-            "--new" => new = val().parse().unwrap_or_else(|_| usage()),
             "--decision-tokens" => decision_tokens = true,
             "--json" => json = true,
-            "--group" => {
-                let g = val().parse().unwrap_or_else(|_| usage());
-                let bits = mode.quant.and_then(|q| q.affine_params()).map_or(8, |(b, _)| b);
-                mode.quant = Some(KvQuant::affine(bits, g));
+            _ if a.starts_with('-') => {
+                let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
+                let mut val = || {
+                    inline.or_else(|| it.next().filter(|s| !s.starts_with('-')))
+                        .ok_or_else(|| format!("{flag}: missing value"))
+                };
+                match flag {
+                    "--quant" | "--kv-quant" => {
+                        mode.quant = rustymetal::kvcache::parse_kv_quant(val()?)
+                            .map_err(|e| format!("{flag}: {e}"))?;
+                    }
+                    "--window" => mode.window = Some(parse_count(flag, val()?)?),
+                    "--sinks" => mode.sinks = parse_count(flag, val()?)?,
+                    "--new" => new = parse_count(flag, val()?)?,
+                    "--group" => {
+                        let g = parse_count(flag, val()?)?;
+                        let bits = mode.quant.and_then(|q| q.affine_params()).map_or(8, |(b, _)| b);
+                        mode.quant = Some(KvQuant::affine(bits, g));
+                    }
+                    _ => return Err(format!("unknown flag {a}")),
+                }
             }
-            _ => pos.push(a.clone()),
+            _ => pos.push(a),
         }
     }
-    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&mode, tq4_protect_explicit) {
-        eprintln!("{msg}");
-        std::process::exit(2);
-    }
-    let (Some(dir), Some(text)) = (pos.first(), pos.get(1)) else { usage() };
-    let n_tok: usize = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(4096);
+    rustymetal::offload::cli::validate_kv_cli_flags(&mode, tq4_protect_explicit)?;
+    let (dir, text, n_tok) = match pos.as_slice() {
+        [dir, text] => (*dir, *text, 4096),
+        [dir, text, tokens] => (*dir, *text, parse_count::<usize>("tokens", tokens)?),
+        _ if pos.len() > 3 => return Err("too many positional arguments".into()),
+        _ => return Err("expected <model-dir> and <text-file>".into()),
+    };
+    Ok(Some(Args { dir, text, n_tok, mode, tq4_protect_explicit, new, decision_tokens, json }))
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Args { dir, text, n_tok, mut mode, tq4_protect_explicit, new, decision_tokens, json } =
+        match parse_args(args.iter().map(String::as_str)) {
+            Ok(Some(args)) => args,
+            Ok(None) => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Err(msg) => {
+                eprintln!("{msg}\n{USAGE}");
+                std::process::exit(2);
+            }
+        };
     let chunk = 512;
     mode.prefill_chunk = Some(chunk);
     let full = KvCacheConfig { prefill_chunk: Some(chunk), ..Default::default() };
-    let dir = std::path::Path::new(dir.as_str());
+    let dir = std::path::Path::new(dir);
     let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let m = LlamaModel::load(dir, Device::Gpu)?;
 
@@ -314,6 +355,52 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_args_accepts_reporting_and_value_flags() -> std::result::Result<(), String> {
+        for (flags, quant) in [(["--quant=tq4"], KvQuant::Tq4), (["--kv-quant=tq-k4v2"], KvQuant::TqK4V2)] {
+            let args = parse_args(["model", "text", "--decision-tokens", "--json"].into_iter().chain(flags))?
+                .ok_or("expected parsed arguments")?;
+            assert!(args.decision_tokens && args.json);
+            assert_eq!((args.n_tok, args.new, args.mode.quant), (4096, 100, Some(quant)));
+        }
+        for flags in [
+            &["--quant", "q4", "--group", "32", "--window", "384", "--sinks", "16", "--new", "50"][..],
+            &["--quant=q4", "--group=32", "--window=384", "--sinks=16", "--new=50"],
+        ] {
+            let args = parse_args(flags.iter().copied().chain(["model", "text", "1200"]))?
+                .ok_or("expected parsed arguments")?;
+            assert_eq!((args.n_tok, args.new, args.mode.window, args.mode.sinks), (1200, 50, Some(384), 16));
+            assert_eq!(args.mode.quant, Some(KvQuant::affine(4, 32)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_args_refuses_bad_flags_and_positionals() {
+        for (extra, expected) in [
+            (&["--decision-token"][..], "unknown flag --decision-token"),
+            (&["--json=true"][..], "unknown flag --json=true"),
+            (&["--new"][..], "--new: missing value"),
+            (&["--window=bad"][..], "--window: expected a nonnegative integer, got \"bad\""),
+            (&["4000", "extra"][..], "too many positional arguments"),
+            (&["bogus"][..], "tokens: expected a nonnegative integer, got \"bogus\""),
+        ] {
+            assert_eq!(parse_args(["model", "text"].into_iter().chain(extra.iter().copied())).err().as_deref(), Some(expected));
+        }
+        let bad_quant = parse_args(["model", "text", "--quant=bogus"]).err();
+        assert!(bad_quant.is_some_and(|msg| msg.starts_with("--quant: ") && msg.contains("KV storage \"bogus\"")));
+    }
+
+    #[test]
+    fn parse_args_help_respects_end_of_options() -> std::result::Result<(), String> {
+        for help in ["-h", "--help"] {
+            assert!(parse_args([help])?.is_none());
+            let args = parse_args(["--", help, "-text"])?.ok_or("expected parsed arguments")?;
+            assert_eq!((args.dir, args.text), (help, "-text"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn decision_tokens_classify_comparisons_and_lexical_starts() {
