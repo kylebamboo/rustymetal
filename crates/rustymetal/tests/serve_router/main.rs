@@ -22,6 +22,7 @@ mod disk_cache_boundaries;
 mod fixture;
 mod lifecycle;
 mod scheduling;
+mod tune_admission_boundaries;
 
 use fixture::{
     build_chatml_tokenizer, build_tiny_model, join_router, raw_http, spawn_router, tiny_entry_cfg, wait_until,
