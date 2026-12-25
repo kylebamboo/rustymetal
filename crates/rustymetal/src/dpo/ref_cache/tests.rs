@@ -74,6 +74,39 @@ fn model_hashing_is_content_only_and_covers_shards_gguf_and_init_adapter() {
 }
 
 #[test]
+fn sync_failure_preserves_existing_cache_and_removes_temp_file() {
+    let root = TmpPath::dir("ref-cache-sync-fail", "root");
+    let path = root.join("cache.safetensors");
+    let key = RefCacheKey::from_parts(
+        &sample_pairs(),
+        &ChatDelimiters::raw(),
+        true,
+        "1".repeat(64),
+        "2".repeat(64),
+        NONE_SHA256.to_string(),
+        0,
+    )
+    .unwrap();
+    let rw = Array::from_slice(&[1.25f32, 2.5], &[2], Device::Cpu).unwrap();
+    let rl = Array::from_slice(&[3.75f32, 4.125], &[2], Device::Cpu).unwrap();
+    save_ref_cache_atomic(&path, &rw, &rl, &key, Device::Cpu).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let tmp_path = root.join(format!("cache.safetensors.tmp.{}", std::process::id()));
+
+    let err = save_ref_cache_atomic_with_sync(&path, &rl, &rw, &key, Device::Cpu, |tmp| {
+        assert_eq!(tmp, tmp_path);
+        assert!(tmp.is_file());
+        Err(Error::Io(format!("{}: injected sync failure", tmp.display())))
+    })
+    .unwrap_err();
+
+    assert!(matches!(err, Error::Io(msg) if msg == format!("{}: injected sync failure", tmp_path.display())));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let remaining: Vec<_> = std::fs::read_dir(&*root).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(remaining, [path]);
+}
+
+#[test]
 fn fail_closed_on_every_metadata_schema_dtype_shape_nan_and_pair_digest_mismatch() {
     let root = TmpPath::dir("ref-cache-fail", "root");
     let pairs = sample_pairs();
