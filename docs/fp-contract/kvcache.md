@@ -125,6 +125,20 @@ position table `[T_kv + 1, 1]`. At `D_k = 576`, each padded KV row takes `2.25 K
 The estimate covers neither retained chunk results nor the full-call allocation peak.
 [Two-Bank Sparse MLA](../../crates/rustymetal/src/mla/two_bank.rs) · Evidence: `tests/glm54_loop`.
 
+### Model-defined SWA rings
+
+Gemma 4, Muse Glimmer, and Inkling 2 use a separate sink-free ring for each model-defined
+SWA cache slot. With a positive window width `W`, the physical row count is
+`R = align_up(W + max(prefill_chunk.unwrap_or(0), 1024), 64)`. Logical position `j` maps
+to physical row `j % R`. A normal append can process at most `R - W + 1` query rows.
+
+The cache keeps the highest pre-rewind cursor whose writes can still have evicted rows.
+For a positive rewind to an earlier length `L` without a ring snapshot, the next query's
+window must begin at or after the oldest retained row. Restore refuses the rewind if
+`(L + 1).saturating_sub(W) < ring_end.saturating_sub(R)`, where `ring_end` is the maximum
+of the current length and the saved high-water mark.
+[Version 1 state files](../SERVE_PERSISTENCE.md#file-format-and-fingerprint)
+
 ### Window-mode visible keys
 
 **Visible set and logical order (window mode).** `V(p) = {j ≤ p : j < S} ∪ {j ≤ p : p - j < W}`. A position
@@ -247,14 +261,16 @@ rows depend only on the cache contents and the query position:
   overwrite: at most `W - 1` per layer per call). A one-chunk call is not: the caller evals its rows.
 
 **Turn-boundary host-blob rewind ring (`kvcache::rewind`, `serve::radix::ring`).**
-For full-mode (`config.window.is_none()`) recurrent/hybrid caches (`has_recurrent_state() == true`, canonical
-predicate across `linear`, `qwen4_ple_conv`, `qwen4_prev_tokens`, `inkling2_conv`), [`kvcache::rewind`] captures
-turn-boundary and pinned-prefix checkpoints into pageable host `Box<[u8]>` buffers (`0 B` wired Metal RAM for
-inactive entries, `#![forbid(unsafe_code)]`, zero in-place `MTLBuffer` mutation):
+[`kvcache::rewind`] captures turn-boundary and pinned-prefix checkpoints for caches with recurrent
+state or model-defined SWA rings. Restoration requires `config.window.is_none()`. Checkpoints use
+pageable host `Box<[u8]>` buffers (`0 B` wired Metal RAM for inactive entries). Serve's automatic
+turn checkpoints require recurrent state.
 - **Captured fields:** per-layer `LinearState` (`conv`, `s`), `qwen4_ple_conv`, `qwen4_prev_tokens`,
-  `inkling2_conv`, `mm_pos`, and optional `mtp_last_hc` (`<= 32 KiB`). Zero KV (`layers`, `qwen4_idx_*`, `mla_kv`)
-  or `MtpState` KV handles are held; in-slot rewind reuses intact KV rows `0..token_len` in place (preserving
-  `donatable(2, 2)` and avoiding CoW) and truncates `MtpState` in place to `token_len.saturating_sub(1)`.
+  `inkling2_conv`, `mm_pos`, and optional `mtp_last_hc` (`<= 32 KiB`). Nonempty SWA slots also copy
+  retained K/V rows into host blobs, starting at `max(len.saturating_sub(W), ring_end.saturating_sub(R))`.
+  Restore checks both planes' dtype, shape, and matching row counts before rebuilding the ring.
+  Checkpoints hold no live KV array handles. In-slot rewind reuses intact full-history rows and
+  truncates `MtpState` in place to `token_len.saturating_sub(1)`.
 - **Checkpoint selection.** `TurnRewindRing::best_rewind_match` considers the pinned anchor and recent
   turns. It checks `0 < token_len <= min(max_reuse, cache_len, prompt_tokens.len())` and
   `tokens.len() == token_len` before hashing the prompt prefix. Among hash matches it picks the

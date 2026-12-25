@@ -211,7 +211,7 @@ See the [Fast dispatch thresholds](../FP_CONTRACT.md#dual-mode-execution-policy-
   or query-length checks. [GPU dispatch](../../crates/rustymetal/src/eval/fast_attn.rs) ·
   [Profile labels](../../crates/rustymetal/src/eval/profile.rs)
 - `Prim::FastFlashAttention` can dispatch `t1_attn_flash_decode_mq_d{D}_{dt}` for
-  dense ungated symmetric decode with `Tq in 2..=4`, `Tk > 0`, a common K/V head
+  dense ungated symmetric decode with `Tq in 2..=15`, `Tk > 0`, a common K/V head
   stride, `D in {64, 128, 256, 512}`, nonzero `B`, `H` and `Hkv`, `H % Hkv == 0`,
   and `B * Hkv <= 65535`. A missing multi-query decode pipeline or one unable to run
   128 threads within 32 KiB of threadgroup memory falls back to the existing decode
