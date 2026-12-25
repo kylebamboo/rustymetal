@@ -200,7 +200,8 @@ otherwise. The multi-query path can take precedence. The split-count helper uses
 The count is `clamp(vis_est / min_keys, 1, clamp(ceil(target_tgs / max(rows, 1)), 2, 32))`,
 with integer division for `vis_est / min_keys`. The active
 `flash_decode_splitk_target_tgs` is 256 by default and accepts 128–512 inclusive.
-See the [Fast dispatch thresholds](../FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
+An ungated one-split launch writes output directly without partials or a reducer. Gated decode
+uses the reducer even with one split. See the [Fast dispatch thresholds](../FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
 
 ## Fast multi-query flash decode
 
@@ -221,6 +222,13 @@ See the [Fast dispatch thresholds](../FP_CONTRACT.md#dual-mode-execution-policy-
   The core window is visible to every active row. At the boundaries, each row
   admits its own visible keys before score or value accumulation. A NaN in a
   masked key or value cannot affect that row.
+- With `RT` rows per tile, the base threadgroup count is
+  `groups = B * Hkv * ceil((H / Hkv) * Tq / RT)`. The split count is
+  `clamp(floor(vis_est / min_keys), 1, clamp(floor(target_tgs / max(groups, 1)), 2, 32))`.
+  Here `min_keys = 16` for `D == 512 && groups <= 16` and `64` otherwise.
+- With wrapped dense SWA, the encoder takes `Tk = offset + Tq`. Visibility and split bounds
+  are logical, and K/V loads map retained position `j` to `j % ring`.
+  [Model-defined SWA rings](kvcache.md#model-defined-swa-rings)
 - One split writes the normalized output directly. Multiple splits write
   `f32 (m, l, O[0..D])` and use `t1_attn_flash_decode_reduce`. The reducer checks
   raw f32 bits for NaNs in the split max and normalizer before testing `l > 0`.

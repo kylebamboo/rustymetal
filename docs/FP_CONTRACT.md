@@ -376,6 +376,8 @@ and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` ab
 
 Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), atomic chunked prefill, turn-boundary rewind matching, bit-preserving `KvCache::shrink_to_fit` / `shrink_to`, and speculative state capture with last-row logit selection: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
+[MTP hidden-state capture](fp-contract/kvcache.md#mtp-hidden-state-capture) covers chunked and
+batched forward with selective logits.
 [Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings) cover bounded KV storage,
 logical key order, and rewind for Gemma 4, Muse Glimmer, and Inkling 2.
 [Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk) covers the native-F16 shared prefix and slot-private tails.

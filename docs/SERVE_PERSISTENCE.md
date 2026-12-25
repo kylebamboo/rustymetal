@@ -79,12 +79,13 @@ restore (400, naming the differing fields). Files written before the steering di
 no longer match (cache misses).
 
 Version 1 files use KV plane tag `2` for populated model-defined SWA slots. The tag is
-followed by the ring capacity `R`, the highest possible written endpoint `ring_end`, and
-K/V arrays with `min(len, R)` rows in physical order. Hydration checks that the capacity
-matches the current slot, `ring_end >= len`, and
-`ring_end.saturating_sub(R) <= (len + 1).saturating_sub(W)`. It also refuses missing planes
-and arrays with too few or too many physical rows. Legacy tag `1` stores flat token-order
-K/V rows. On a ring slot, the reader places the retained suffix in modulo-row order.
+followed by the ring capacity `R` and the highest possible written endpoint `ring_end` as
+little-endian `u64` values, then by K/V arrays with `min(len, R)` saved rows in physical
+order. Hydration checks that the capacity matches the current slot, `ring_end >= len`, and
+`ring_end.saturating_sub(R) <= len.saturating_add(1).saturating_sub(W)`. It also refuses
+missing planes, stores shorter than `min(len, R)` or longer than `R`, and invalid trim
+metadata. Legacy tag `1` stores flat token-order K/V rows. On a ring slot, the reader places
+the retained suffix in modulo-row order.
 [Model-defined SWA rings](fp-contract/kvcache.md#model-defined-swa-rings)
 
 For protected TQ4 v2 files, restore can recognise older boundary layouts for looped
