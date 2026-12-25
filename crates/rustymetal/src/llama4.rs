@@ -183,11 +183,7 @@ pub(crate) fn forward_hidden_tapped(
     let stop_at = tap.map_or(n.saturating_sub(1), |(s, _, _)| s);
     let pre_mlp = tap.is_some_and(|(_, _, p)| p);
     let allow_fast = !force_exact;
-    let mm = if !allow_fast || crate::grad::is_tracing() {
-        crate::MatmulImpl::Exact
-    } else {
-        model.effective_matmul()
-    };
+    let ffn_mm = if force_exact { crate::MatmulImpl::Exact } else { model.effective_matmul() };
     let mut x = x;
 
     steer::check(&model.steer, n, b)?;
@@ -207,11 +203,11 @@ pub(crate) fn forward_hidden_tapped(
             if i == stop_at {
                 break;
             }
-            let yd = crate::lora::feed_forward_with(model, i, &model.layers[i], &hm, mm)?;
+            let yd = crate::lora::feed_forward_with(model, i, &model.layers[i], &hm, ffn_mm)?;
             x = x_mid.try_binary(&yd, BinaryOp::Add)?;
             x = steer::hook(&model.steer, i, x, env.offset, env.end)?;
         } else {
-            x = llama4_layer(model, l4, &env, &x, i, cache.as_deref(), &mut new_kv, allow_fast)?;
+            x = llama4_layer_with_ffn_mm(model, l4, &env, &x, i, cache.as_deref(), &mut new_kv, allow_fast, ffn_mm)?;
             if let Some((_, mask, false)) = tap
                 && mask[i]
             {
@@ -391,6 +387,24 @@ fn llama4_attn_and_norm(
 /// Opaque KV-write accumulator for [`llama4_layer`] so callers outside M2 need not name `kvcache`.
 pub(crate) type Llama4KvBuf = Vec<Option<(crate::kvcache::KvPlane, crate::kvcache::KvPlane)>>;
 
+#[allow(clippy::too_many_arguments)]
+fn llama4_layer_with_ffn_mm(
+    model: &LlamaModel,
+    l4: &Llama4Extra,
+    env: &Llama4Env,
+    x: &Array,
+    i: usize,
+    cache: Option<&KvCache>,
+    new_kv: &mut Llama4KvBuf,
+    allow_fast: bool,
+    ffn_mm: crate::MatmulImpl,
+) -> Result<Array> {
+    let (x_mid, hm) = llama4_attn_and_norm(model, l4, env, x, i, cache, new_kv, allow_fast)?;
+    let yd = crate::lora::feed_forward_with(model, i, &model.layers[i], &hm, ffn_mm)?;
+    let x = x_mid.try_binary(&yd, BinaryOp::Add)?;
+    steer::hook(&model.steer, i, x, env.offset, env.end)
+}
+
 /// One full Llama 4 decoder block (attention + FFN + steering hook).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn llama4_layer(
@@ -403,13 +417,5 @@ pub(crate) fn llama4_layer(
     new_kv: &mut Llama4KvBuf,
     allow_fast: bool,
 ) -> Result<Array> {
-    let (x_mid, hm) = llama4_attn_and_norm(model, l4, env, x, i, cache, new_kv, allow_fast)?;
-    let mm = if !allow_fast || crate::grad::is_tracing() {
-        crate::MatmulImpl::Exact
-    } else {
-        model.effective_matmul()
-    };
-    let yd = crate::lora::feed_forward_with(model, i, &model.layers[i], &hm, mm)?;
-    let x = x_mid.try_binary(&yd, BinaryOp::Add)?;
-    steer::hook(&model.steer, i, x, env.offset, env.end)
+    llama4_layer_with_ffn_mm(model, l4, env, x, i, cache, new_kv, allow_fast, model.effective_matmul())
 }

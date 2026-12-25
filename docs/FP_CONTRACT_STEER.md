@@ -262,11 +262,17 @@ several non-nested hooks, each at its own layer, in slice order. `rustymetal ste
   looped Nanbeige, and NemoChonk. Nemotron-H and LFM2 expose read-only Exact
   `hidden_states_at` and `hidden_states_at_exact`. The [architecture table](FP_CONTRACT_ABLITERATE.md#architecture-support)
   lists support for taps, LoRA export, and excision. On Llama 4, gpt-oss, Muse-Glimmer, and
-  Gemma 4, the cacheless post-block tap `hidden_states_at_exact` uses the model's current
-  execution settings. Set `ExecMode::Exact` and `MatmulImpl::Exact` to run these taps in Exact
-  mode. Llama 4 with chunked iRoPE also rejects `AttnImpl::Flash`. Gemma 4's separate
-  `pre_mlp_states_at` path already selects Exact matmuls for PLE and decoder layers and
-  disables Fast norm and MoE fusions.
+  Gemma 4, the cacheless post-block tap `hidden_states_at_exact` — and `pre_mlp_states_at` where
+  supported (Llama 4 and Gemma 4; gpt-oss and Muse-Glimmer refuse `pre_mlp_states_at` with
+  `Error::Unsupported`) — force call-local Exact-tier execution (`MatmulImpl::Exact`,
+  `AttnImpl::Exact`, and disabling Fast-only norm, RoPE, attention, and MoE fusions, while existing
+  bit-exact fusions still apply) regardless of `self.exec_mode` or `self.matmul_impl`. Llama 4 with
+  chunked iRoPE still rejects `AttnImpl::Flash`. On Gemma 4, both `hidden_states_at_exact` and
+  `pre_mlp_states_at` select Exact matmuls for PLE and decoder layers and disable Fast-only norm,
+  RoPE, and MoE fusions; `pre_mlp_states_at` captures the dense FFN input
+  `h_mlp = layer.post_attn_norm(u)` (stopping before the final captured block's FFN), whereas MoE
+  routing reads the post-attention residual `u` (via `LlamaModel::mlp_activations_at` or
+  `Gemma4MoeBranch::route_tokens`).
 - **Block hook & standalone wrapper (`B == 1`):** `LlamaModel` calls the 5-argument hook
   `steer::hook(&self.steer, i, x, offset, abs_end)`, which dispatches to
   `ResidualSteer::apply_to_block_in_call(layer, x, offset, abs_end)` (while standalone

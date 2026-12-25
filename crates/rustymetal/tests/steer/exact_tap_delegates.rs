@@ -135,15 +135,17 @@ fn assert_taps_exact_bit_identical(
 // ================================================================================================
 
 fn build_synth_llama4_q8(path: &Path) {
-    // 2 layers: layer 0 dense Q8_0 MLP, layer 1 MoE Q8_0 MLP; head_dim = 64 & chunk = 16 so T = 20
-    // spans an iRoPE chunk boundary ([0..16), [16..20)) and triggers T1 FastFlashAttention on chunk 0.
+    // 3 layers: layer 0 dense Q8_0 MLP, layer 1 MoE Q8_0 MLP, layer 2 dense Q8_0 MLP (so pre_mlp
+    // capture at layer 2 exercises both a preceding dense FFN and a preceding MoE FFN); head_dim = 64
+    // & chunk = 16 so T = 20 spans an iRoPE chunk boundary ([0..16), [16..20)) and triggers T1
+    // FastFlashAttention on chunk 0.
     let (d, h, hkv, hd, v) = (64usize, 2, 1, 64, 48);
     let (ne, top_e, exp_ff, dense_ff, chunk) = (4usize, 2, 32, 64, 16);
     let mut rng = Rng::new(0x4c34_7a91);
     let u = |x: usize| Value::U32(x as u32);
     let md = vec![
         ("general.architecture".into(), Value::String("llama4".into())),
-        ("llama4.block_count".into(), u(2)),
+        ("llama4.block_count".into(), u(3)),
         ("llama4.embedding_length".into(), u(d)),
         ("llama4.vocab_size".into(), u(v)),
         ("llama4.attention.head_count".into(), u(h)),
@@ -167,7 +169,7 @@ fn build_synth_llama4_q8(path: &Path) {
     push_q8(&mut ts, &mut rng, "token_embd.weight".into(), vec![d, v], 0.4);
     push_f32(&mut ts, &mut rng, "output_norm.weight".into(), vec![d], 0.2, 1.0);
     push_q8(&mut ts, &mut rng, "output.weight".into(), vec![d, v], 0.3);
-    for i in 0..2 {
+    for i in 0..3 {
         let p = |s: &str| format!("blk.{i}.{s}");
         push_f32(&mut ts, &mut rng, p("attn_norm.weight"), vec![d], 0.2, 1.0);
         push_q8(&mut ts, &mut rng, p("attn_q.weight"), vec![d, h * hd], 0.25);
@@ -206,11 +208,11 @@ fn llama4_exact_tap_forces_exact_across_chunk_boundary_and_pre_mlp() {
     me.matmul_impl = MatmulImpl::Exact;
 
     let toks: Vec<u32> = (0..20u32).map(|i| (i * 7 + 3) % 48).collect();
-    let layers = [0usize, 1usize];
+    let layers = [0usize, 1usize, 2usize];
 
     // Positive control: ordinary hidden_states_at under ExecMode::Fast emits FastFlashAttention + FastGguf*
     let ord_taps = mf.hidden_states_at(&toks, &layers).unwrap();
-    let ord_stats = graph_stats(&[&ord_taps[1]]);
+    let ord_stats = graph_stats(&[&ord_taps[2]]);
     assert!(op_count(&ord_stats, "FastFlashAttention") > 0, "Llama 4 positive control missing FastFlashAttention: {ord_stats:?}");
     assert!(op_count(&ord_stats, "FastGgufMatmul") > 0, "Llama 4 positive control missing FastGgufMatmul: {ord_stats:?}");
     assert!(
@@ -218,10 +220,11 @@ fn llama4_exact_tap_forces_exact_across_chunk_boundary_and_pre_mlp() {
         "Llama 4 positive control missing Fast FFN op: {ord_stats:?}"
     );
 
-    // Forced Exact post-block and pre-MLP taps (layer 1 pre-MLP exercises layer 0's FFN + layer 1's chunked attn)
+    // Forced Exact post-block (vs ordinary hidden_states_at on Exact oracle) and pre-MLP taps
+    // (layer 2 pre-MLP exercises both preceding dense layer 0 FFN and preceding MoE layer 1 FFN)
     let (pre_l, pre_d) = capture_cached_forward(&mf, &toks[..18], &toks[18..19]);
     let got_exact = mf.hidden_states_at_exact(&toks, &layers).unwrap();
-    let want_exact = me.hidden_states_at_exact(&toks, &layers).unwrap();
+    let want_exact = me.hidden_states_at(&toks, &layers).unwrap();
     assert_taps_exact_bit_identical(&got_exact, &want_exact, "llama4 base hidden_states_at_exact");
     assert_cached_forward_unchanged(&mf, &toks[..18], &toks[18..19], &pre_l, &pre_d, "llama4 base");
 
@@ -242,14 +245,14 @@ fn llama4_exact_tap_forces_exact_across_chunk_boundary_and_pre_mlp() {
     perturb_adapter(&mut mf, 410, 0.15);
     perturb_adapter(&mut me, 410, 0.15);
     let got_exact_lora = mf.hidden_states_at_exact(&toks, &layers).unwrap();
-    let want_exact_lora = me.hidden_states_at_exact(&toks, &layers).unwrap();
+    let want_exact_lora = me.hidden_states_at(&toks, &layers).unwrap();
     assert_taps_exact_bit_identical(&got_exact_lora, &want_exact_lora, "llama4 lora hidden_states_at_exact");
     let got_pre_lora = mf.pre_mlp_states_at(&toks, &layers).unwrap();
     let want_pre_lora = me.pre_mlp_states_at(&toks, &layers).unwrap();
     assert_taps_exact_bit_identical(&got_pre_lora, &want_pre_lora, "llama4 lora pre_mlp_states_at");
 
     // Cached forward / forward_tapped parity preserved under Fast mode
-    assert_cached_forward_tapped_parity(&mf, &toks[..18], &toks[18..19], 1, "llama4");
+    assert_cached_forward_tapped_parity(&mf, &toks[..18], &toks[18..19], 2, "llama4");
 
     // Existing chunked iRoPE AttnImpl::Flash refusal preserved verbatim
     mf.attn_impl = AttnImpl::Flash;
@@ -338,7 +341,7 @@ fn gpt_oss_exact_tap_forces_exact_sink_attention_and_q8_experts() {
     assert!(op_count(&ord_short_stats, "FastGatherGgufMatmulBias") > 0, "gpt-oss T=2 positive control missing FastGatherGgufMatmulBias: {ord_short_stats:?}");
 
     let got_short = mf.hidden_states_at_exact(&short_toks, &layers).unwrap();
-    let want_short = me.hidden_states_at_exact(&short_toks, &layers).unwrap();
+    let want_short = me.hidden_states_at(&short_toks, &layers).unwrap();
     assert_eq!(op_count(&graph_stats(&[&got_short[1]]), "RelSinkAttention"), 2);
     assert_taps_exact_bit_identical(&got_short, &want_short, "gpt-oss T=2 hidden_states_at_exact");
     me.matmul_impl = MatmulImpl::Fast;
@@ -354,7 +357,7 @@ fn gpt_oss_exact_tap_forces_exact_sink_attention_and_q8_experts() {
     assert!(op_count(&ord_long_stats, "FastMatmul") > 0, "gpt-oss T=16 positive control missing FastMatmul: {ord_long_stats:?}");
 
     let got_long = mf.hidden_states_at_exact(&long_toks, &layers).unwrap();
-    let want_long = me.hidden_states_at_exact(&long_toks, &layers).unwrap();
+    let want_long = me.hidden_states_at(&long_toks, &layers).unwrap();
     assert_eq!(op_count(&graph_stats(&[&got_long[1]]), "RelSinkAttention"), 2);
     assert_taps_exact_bit_identical(&got_long, &want_long, "gpt-oss T=16 hidden_states_at_exact");
 
@@ -444,9 +447,9 @@ fn muse_glimmer_exact_tap_forces_exact_norm_pair_and_ffn() {
     assert!(op_count(&ord_stats, "FastGgufMatmul") > 0, "Muse positive control missing FastGgufMatmul: {ord_stats:?}");
     assert!(op_count(&ord_stats, "FastGgufAct") > 0, "Muse positive control missing FastGgufAct: {ord_stats:?}");
 
-    // Forced Exact (both ExecMode::Fast and ExecMode::Exact + MatmulImpl::Fast)
+    // Forced Exact (both ExecMode::Fast and ExecMode::Exact + MatmulImpl::Fast) vs ordinary Exact oracle
     let got = mf.hidden_states_at_exact(&toks, &layers).unwrap();
-    let want = me.hidden_states_at_exact(&toks, &layers).unwrap();
+    let want = me.hidden_states_at(&toks, &layers).unwrap();
     assert_taps_exact_bit_identical(&got, &want, "muse base hidden_states_at_exact");
     assert_cached_forward_unchanged(&mf, &toks[..3], &toks[3..4], &pre_l, &pre_d, "muse base");
     me.matmul_impl = MatmulImpl::Fast;
@@ -462,7 +465,7 @@ fn muse_glimmer_exact_tap_forces_exact_norm_pair_and_ffn() {
     perturb_adapter(&mut me, 530, 0.15);
     let (pre_lora_l, pre_lora_d) = capture_cached_forward(&mf, &toks[..3], &toks[3..4]);
     let got_lora = mf.hidden_states_at_exact(&toks, &layers).unwrap();
-    let want_lora = me.hidden_states_at_exact(&toks, &layers).unwrap();
+    let want_lora = me.hidden_states_at(&toks, &layers).unwrap();
     assert_taps_exact_bit_identical(&got_lora, &want_lora, "muse lora hidden_states_at_exact");
     assert_cached_forward_unchanged(&mf, &toks[..3], &toks[3..4], &pre_lora_l, &pre_lora_d, "muse lora");
 
@@ -609,7 +612,7 @@ fn gemma4_exact_tap_forces_exact_moe_norms_and_ple() {
     assert!(op_count(&ord_moe_stats, "FastMatmul") > 0, "Gemma4 MoE positive control missing FastMatmul: {ord_moe_stats:?}");
 
     let got_moe_exact = mf.hidden_states_at_exact(&toks, &moe_layers).unwrap();
-    let want_moe_exact = me.hidden_states_at_exact(&toks, &moe_layers).unwrap();
+    let want_moe_exact = me.hidden_states_at(&toks, &moe_layers).unwrap();
     assert_taps_exact_bit_identical(&got_moe_exact, &want_moe_exact, "gemma4 moe hidden_states_at_exact");
 
     let got_moe_pre = mf.pre_mlp_states_at(&toks, &moe_layers).unwrap();
@@ -635,7 +638,7 @@ fn gemma4_exact_tap_forces_exact_moe_norms_and_ple() {
     assert!(op_count(&ord_ple_stats, "FastQkvRmsNormRope") > 0, "Gemma4 PLE positive control missing FastQkvRmsNormRope: {ord_ple_stats:?}");
 
     let got_ple_exact = pf.hidden_states_at_exact(&toks, &ple_layers).unwrap();
-    let want_ple_exact = pe.hidden_states_at_exact(&toks, &ple_layers).unwrap();
+    let want_ple_exact = pe.hidden_states_at(&toks, &ple_layers).unwrap();
     assert_taps_exact_bit_identical(&got_ple_exact, &want_ple_exact, "gemma4 ple hidden_states_at_exact");
     pe.matmul_impl = MatmulImpl::Fast;
     let got_ple_mm_fast = pe.hidden_states_at_exact(&toks, &ple_layers).unwrap();
