@@ -309,7 +309,7 @@ fn flatten_and_splice_preserve_tool_blocks_and_prefix_boundaries() {
 }
 
 pub(super) struct TestServer {
-    handle: ShutdownHandle,
+    pub(super) handle: ShutdownHandle,
     thread: Option<JoinHandle<()>>,
 }
 

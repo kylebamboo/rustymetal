@@ -14,6 +14,7 @@ mod agentic_tests;
 mod autotune_and_rmvf_boundaries;
 mod autotune_v2_boundaries;
 mod encoder_serve;
+mod grammar_and_json_schema_boundaries;
 mod persist;
 mod profile_tune_boundaries;
 mod profiles;
