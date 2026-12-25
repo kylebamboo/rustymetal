@@ -456,6 +456,94 @@ fn dora_zero_rows_use_a_safe_denominator_and_nonfinite_norms_fail_before_install
     Ok(())
 }
 
+fn assert_dora_merge_refuses_nonfinite_norm(value: f32, norm: &str) -> Result<()> {
+    let mut model = build(Kind::DenseF32, Device::Cpu);
+    let cfg = LoraConfig {
+        use_dora: true,
+        ..down_config()
+    };
+    let ad = LoraAdapter::new(&model, cfg)?;
+    ad.clone().install_into(&mut model)?;
+    let before_params = adapter_bits(model.adapter.as_ref().unwrap())?;
+    let shape = down_weight(&model).shape().to_vec();
+    let row = 1;
+    let mut rows = down_weight(&model).to_vec()?;
+    rows[row * shape[1]] = value;
+    set_down_weight(&mut model, Array::from_slice(&rows, &shape, Device::Cpu)?);
+    let before_weights = weights(&model)?;
+    let diagnostic = format!(
+        "DoRA weight row L2 norm ||W + s * B @ A||_2 at row {row} (shape {:?}) is {norm} (expected finite >= 0)",
+        &shape[..1]
+    );
+    for attached in [false, true] {
+        let result = if attached {
+            LoraAdapter::merge_attached(&mut model, Some(Dtype::BF16))
+        } else {
+            ad.merge_into(&mut model, Some(Dtype::BF16))
+        };
+        match result {
+            Err(Error::InvalidArgument(msg)) => assert_eq!(msg, diagnostic),
+            other => panic!("expected DoRA norm refusal, got {other:?}"),
+        }
+        assert_eq!(weights(&model)?, before_weights);
+        assert_eq!(adapter_bits(model.adapter.as_ref().unwrap())?, before_params);
+    }
+    Ok(())
+}
+
+#[test]
+fn dora_dense_merge_refuses_finite_row_with_overflowing_norm() -> Result<()> {
+    assert_dora_merge_refuses_nonfinite_norm(f32::MAX, "inf")
+}
+
+#[test]
+fn dora_dense_merge_refuses_nan_in_merged_row() -> Result<()> {
+    assert_dora_merge_refuses_nonfinite_norm(f32::NAN, "NaN")
+}
+
+#[test]
+fn dora_dense_merge_uses_unit_denominator_for_zero_raw_norm() -> Result<()> {
+    let mut model = build(Kind::DenseF32, Device::Cpu);
+    let shape = down_weight(&model).shape().to_vec();
+    let [out, input] = shape[..] else {
+        panic!("down projection must be 2-D")
+    };
+    let mut rows = vec![0.0; out * input];
+    rows[..2].copy_from_slice(&[3.0, 4.0]);
+    rows[input] = -2.0;
+    // The square underflows to zero, so this nonzero entry exposes the exact divisor.
+    rows[2 * input] = f32::MIN_POSITIVE;
+    set_down_weight(&mut model, Array::from_slice(&rows, &shape, Device::Cpu)?);
+    let cfg = LoraConfig {
+        use_dora: true,
+        ..down_config()
+    };
+    let rank = cfg.r;
+    let mut ad = LoraAdapter::new(&model, cfg)?;
+    let mut a = vec![0.0; rank * input];
+    let mut b = vec![0.0; out * rank];
+    a[0] = 1.0;
+    b[rank] = 2.0; // Cancels the only nonzero entry in the second row.
+    let mut magnitude = vec![0.0; out];
+    magnitude[..3].copy_from_slice(&[10.0, 2.0, 2.0]);
+    ad.set_params(vec![
+        Array::from_slice(&a, &[rank, input], Device::Cpu)?,
+        Array::from_slice(&b, &[out, rank], Device::Cpu)?,
+        Array::from_slice(&magnitude, &[out], Device::Cpu)?,
+    ])?;
+    ad.install_into(&mut model)?;
+    LoraAdapter::merge_attached(&mut model, None)?;
+    rows[..2].copy_from_slice(&[6.0, 8.0]);
+    rows[input] = 0.0;
+    rows[2 * input] = 2.0 * f32::MIN_POSITIVE;
+    assert_eq!(
+        down_weight(&model).to_bits()?,
+        rows.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    );
+    assert!(model.adapter.is_none());
+    Ok(())
+}
+
 #[test]
 fn ia3_enforces_vector_orientation_and_zero_input_scale_merges_to_signed_zero() -> Result<()> {
     let mut model = build(Kind::DenseF32, Device::Cpu);

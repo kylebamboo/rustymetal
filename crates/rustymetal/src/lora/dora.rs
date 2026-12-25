@@ -551,6 +551,8 @@ pub(crate) fn merge_dora_weight(
     let delta = ba.try_binary(&Array::scalar(scale, dev)?, BinaryOp::Mul)?;
     let v = w.try_astype(Dtype::F32)?.try_binary(&delta, BinaryOp::Add)?;
     let raw_norm = v.try_binary(&v, BinaryOp::Mul)?.try_sum(-1)?.try_sqrt()?;
+    crate::eval(&[&raw_norm])?;
+    validate_nonneg_finite(&raw_norm)?;
     let zero = Array::scalar(0.0, dev)?;
     let one = Array::scalar(1.0, dev)?;
     let norm = Array::try_where(&raw_norm.try_compare(&zero, CompareOp::Eq)?, &one, &raw_norm)?;
