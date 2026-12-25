@@ -20,6 +20,7 @@ use std::time::Duration;
 
 const LAYERS: usize = 2;
 const HD: usize = 64;
+pub(super) const TAG_SEALED: u8 = 3;
 
 pub(super) fn tokenizer() -> Tokenizer {
     let vocab = (0..64)
@@ -185,16 +186,41 @@ pub(super) fn field(bytes: &[u8], offset: &mut usize) -> Range<usize> {
     field
 }
 
+pub(super) fn wire_version(bytes: &[u8]) -> u32 {
+    assert_eq!(&bytes[..8], b"RMXKVST\0");
+    u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+}
+
+pub(super) fn skip_wire_array(bytes: &[u8], at: &mut usize) {
+    assert_eq!(bytes[*at], 1, "plane arrays must be present");
+    let rank = bytes[*at + 2] as usize;
+    *at += 3 + 8 * rank + 9; // array header, dimensions, and trim descriptor
+    let size = read_u64(bytes, at);
+    *at += size;
+    assert!(*at <= bytes.len());
+}
+
+pub(super) fn sealed_arrays(bytes: &[u8], tag: usize) -> [usize; 10] {
+    assert_eq!(bytes[tag], TAG_SEALED);
+    let mut at = tag + 1 + 2 * 8 + 2; // tag, sealed/tail lengths, and K/V code widths
+    // K then V, each with sinks, packed codes, scales, block means, and tail.
+    std::array::from_fn(|_| {
+        let start = at;
+        skip_wire_array(bytes, &mut at);
+        start
+    })
+}
+
 #[derive(Debug)]
-struct Layout {
+pub(super) struct Layout {
     kind: Range<usize>,
     fingerprint: Range<usize>,
     layers: usize,
-    first_tag: usize,
+    pub(super) first_tag: usize,
 }
 
-fn layout(bytes: &[u8]) -> Layout {
-    assert_eq!(&bytes[..8], b"RMXKVST\0");
+pub(super) fn layout(bytes: &[u8]) -> Layout {
+    assert!((1..=3).contains(&wire_version(bytes)));
     let mut offset = 12;
     let kind = field(bytes, &mut offset);
     let fingerprint = field(bytes, &mut offset);
@@ -226,14 +252,14 @@ fn flip_checksum(bytes: &mut [u8]) {
 }
 
 #[test]
-fn slot_restore_refuses_malformed_v1_and_v2_states_without_replacing_live_rows() {
+fn slot_restore_refuses_malformed_v1_v2_and_v3_states_without_replacing_live_rows() {
     let _telemetry_guard = crate::TELEMETRY_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     for (quant, version) in [
         (None, 1),
-        (Some(KvQuant::Tq4), 2),
         (Some(KvQuant::TqK8V4), 2),
+        (Some(KvQuant::Tq4), 3),
     ] {
         let dir = TmpPath::dir("kv-persist-boundaries", "slots");
         let kv = KvCacheConfig {
@@ -248,7 +274,7 @@ fn slot_restore_refuses_malformed_v1_and_v2_states_without_replacing_live_rows()
         run_router(vec![entry("alpha", kv, persist)], |addr| {
             assert_eq!(complete(addr, "t1 t2 t3 t4 t5 t6").cached, 0);
             let good = saved(addr, &dir, "good.bin", 6);
-            assert_eq!(&good[8..12], &u32::to_le_bytes(version), "{quant:?}");
+            assert_eq!(wire_version(&good), version, "{quant:?}");
             let wire = layout(&good);
             assert_eq!(&good[wire.kind], b"slot");
 
@@ -276,20 +302,22 @@ fn slot_restore_refuses_malformed_v1_and_v2_states_without_replacing_live_rows()
             };
 
             // Keep the original fingerprint so this exercises the version guard after identity.
-            let wrong_version = 3 - version;
             let mut bad = good.clone();
-            change_version(&mut bad, wrong_version);
-            rejects(
-                &bad,
-                400,
-                &format!(
-                    "version {wrong_version} does not match cache mode (expected version {version})"
-                ),
-            );
+            for wrong_version in (1..=3).filter(|&candidate| candidate != version) {
+                change_version(&mut bad, wrong_version);
+                rejects(
+                    &bad,
+                    400,
+                    &format!(
+                        "version {wrong_version} does not match cache mode (expected version {version})"
+                    ),
+                );
+            }
 
-            bad.clone_from(&good);
-            change_version(&mut bad, 4);
-            rejects(&bad, 400, "this build reads versions 1..=3");
+            for wrong_version in [0, 4] {
+                change_version(&mut bad, wrong_version);
+                rejects(&bad, 400, "this build reads versions 1..=3");
+            }
             rejects(&good[..11], 500, "truncated file");
             bad.clone_from(&good);
             bad[0] = b'X';
@@ -299,9 +327,16 @@ fn slot_restore_refuses_malformed_v1_and_v2_states_without_replacing_live_rows()
             set_u64(&mut bad, wire.layers, 3);
             rejects(&bad, 400, "KV state has 3 layers, this model's cache has 2");
 
-            // The first layer tag is followed by the first K array header. Its first
-            // three fields are presence, dtype, and rank before the u64 dimensions.
-            let k_array = wire.first_tag + 1;
+            let k_array = if version == 3 {
+                let arrays = sealed_arrays(&good, wire.first_tag);
+                bad.clone_from(&good);
+                set_u64(&mut bad, wire.first_tag + 1, 1);
+                rejects(&bad, 400, "invalid sealed profile or plane geometry");
+                arrays[1] // Packed K codes.
+            } else {
+                wire.first_tag + 1
+            };
+            // Presence, dtype, then rank before the u64 dimensions.
             let dims = k_array + 3;
             assert_eq!(good[k_array], 1);
             assert_eq!(good[k_array + 2], 4);
@@ -309,13 +344,18 @@ fn slot_restore_refuses_malformed_v1_and_v2_states_without_replacing_live_rows()
             set_u64(&mut bad, dims, u64::MAX);
             rejects(&bad, 400, "KV state: shape overflow");
 
-            if version == 2 {
-                // U32 K values (split TQ4 or Q8 words) and F32 have the same wire size.
+            if version >= 2 {
+                let diagnostic = if version == 3 {
+                    "invalid sealed profile or plane geometry"
+                } else {
+                    "tq4 layer 0 plane mismatch"
+                };
+                // Packed U32 K words and F32 have the same wire size.
                 // A valid-size F32 array must still fail the quantized plane dtype check.
                 assert_eq!(good[k_array + 1], 3);
                 bad.clone_from(&good);
                 bad[k_array + 1] = 0;
-                rejects(&bad, 400, "tq4 layer 0 plane mismatch");
+                rejects(&bad, 400, diagnostic);
 
                 // Move packed width into the head dimension without changing byte count.
                 let mut word_dim = dims + 24;
@@ -324,7 +364,7 @@ fn slot_restore_refuses_malformed_v1_and_v2_states_without_replacing_live_rows()
                 bad.clone_from(&good);
                 set_u64(&mut bad, dims + 8, u64::try_from(words).unwrap());
                 set_u64(&mut bad, dims + 24, 1);
-                rejects(&bad, 400, "tq4 layer 0 plane mismatch");
+                rejects(&bad, 400, diagnostic);
             }
 
             bad.clone_from(&good);
@@ -481,12 +521,12 @@ fn router_attributes_fresh_and_reloaded_trunks_and_discards_corrupt_disk_entries
 }
 
 #[test]
-fn disk_reload_accepts_v2_for_both_turboquant_modes() {
+fn disk_reload_accepts_sealed_tq4_v3_and_legacy_tqk8v4_v2() {
     let _telemetry_guard = crate::TELEMETRY_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    for quant in [KvQuant::Tq4, KvQuant::TqK8V4] {
-        let dir = TmpPath::dir("kv-persist-boundaries", "disk-v2");
+    for (quant, version, prefix_rows) in [(KvQuant::Tq4, 3, 80), (KvQuant::TqK8V4, 2, 16)] {
+        let dir = TmpPath::dir("kv-persist-boundaries", "disk-tq4");
         let model = || {
             entry(
                 "alpha",
@@ -502,15 +542,22 @@ fn disk_reload_accepts_v2_for_both_turboquant_modes() {
                 },
             )
         };
-        let prompt = format!("{}t3", "t2 ".repeat(16));
+        let prompt = format!("{}t3", "t2 ".repeat(prefix_rows));
         let cold = run_router(vec![model()], |addr| complete(addr, &prompt));
         assert_eq!(cold.cached, 0, "{quant:?}");
         let disk = disk_paths(&dir);
         assert_eq!(disk.len(), 1, "{quant:?}: {disk:?}");
         let file = fs::read(&disk[0]).unwrap();
-        assert_eq!(&file[8..12], &2u32.to_le_bytes(), "{quant:?}");
+        assert_eq!(wire_version(&file), version, "{quant:?}");
+        if version == 3 {
+            let tag = layout(&file).first_tag;
+            sealed_arrays(&file, tag);
+            let mut lengths = tag + 1;
+            assert_eq!(read_u64(&file, &mut lengths), 64);
+            assert_eq!(read_u64(&file, &mut lengths), 0);
+        }
         let warm = run_router(vec![model()], |addr| complete(addr, &prompt));
-        assert_eq!(warm.cached, 16, "{quant:?}");
+        assert_eq!(warm.cached, prefix_rows as u64, "{quant:?}");
         assert_eq!(warm.text, cold.text, "{quant:?}");
     }
 }

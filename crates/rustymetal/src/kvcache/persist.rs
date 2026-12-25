@@ -430,7 +430,7 @@ impl KvCache {
                         w.array(Some(k), keep)?;
                         w.array(Some(v), keep)?;
                     }
-                    (1.., Some((KvPlane::Sealed(k), KvPlane::Sealed(v)))) => super::tq4::persist::write_sealed(w, k, v)?,
+                    (1.., Some((KvPlane::Sealed(k), KvPlane::Sealed(v)))) => super::tq4::persist::write_sealed(w, k, v, len)?,
                     (1.., Some(_)) => {
                         return Err(Error::Internal("legacy v1 write_state encountered TQ4 plane".into()));
                     }

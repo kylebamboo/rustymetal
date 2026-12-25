@@ -276,10 +276,16 @@ pub(crate) fn read_layers_v2<R: Read>(
 
 pub(crate) const TAG_SEALED: u8 = 3;
 
-pub(crate) fn write_sealed<W: Write>(w: &mut StateWriter<W>, k: &super::sealed::SealedPlane, v: &super::sealed::SealedPlane) -> Result<()> {
+pub(crate) fn write_sealed<W: Write>(
+    w: &mut StateWriter<W>, k: &super::sealed::SealedPlane, v: &super::sealed::SealedPlane, len: usize,
+) -> Result<()> {
+    k.verify_prefix(len)?;
+    v.verify_prefix(len)?;
+    // A shared prefix can borrow backing planes from a longer live cache.
+    let tail_len = len.saturating_sub(reference::tq4::SINK_ROWS + k.sealed_len);
     w.u8(TAG_SEALED)?;
     w.usize(k.sealed_len)?;
-    w.usize(k.tail_len)?;
+    w.usize(tail_len)?;
     w.u8(k.width as u8)?;
     w.u8(v.width as u8)?;
     for p in [k, v] {

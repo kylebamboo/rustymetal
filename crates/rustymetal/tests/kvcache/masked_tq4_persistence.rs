@@ -1,4 +1,7 @@
-use super::persist_and_trunk_boundaries::{complete, field, read_u64, run_router, saved, slot, tokenizer};
+use super::persist_and_trunk_boundaries::{
+    TAG_SEALED, complete, field, layout, read_u64, run_router, saved, sealed_arrays,
+    skip_wire_array, slot, tokenizer, wire_version,
+};
 use super::shrink::{dense_model_with_dtype, hybrid_qwen35_model};
 use super::turn_rewind_ring::models_exact::write_lfm2_gguf;
 use crate::tmp_path::TmpPath;
@@ -91,17 +94,13 @@ fn locate_plane(bytes: &[u8], at: &mut usize) -> Range<usize> {
     assert!(arrays <= 2, "v2 plane uses 0, 1, or 2 arrays");
     *at += 1;
     for _ in 0..arrays {
-        assert_eq!(bytes[*at], 1, "plane arrays must be present");
-        let rank = bytes[*at + 2] as usize;
-        *at += 3 + 8 * rank + 9; // dimensions, trim axis, trim length
-        let size = read_u64(bytes, at);
-        *at += size;
+        skip_wire_array(bytes, at);
     }
     start..*at
 }
 
-fn wire_layout(bytes: &[u8]) -> KvWire {
-    assert_eq!(&bytes[..12], b"RMXKVST\0\x02\0\0\0");
+fn wire_layout_v2(bytes: &[u8]) -> KvWire {
+    assert_eq!(wire_version(bytes), 2);
     let mut at = 12;
     assert_eq!(&bytes[field(bytes, &mut at)], b"slot");
     let fingerprint = field(bytes, &mut at);
@@ -117,7 +116,7 @@ fn wire_layout(bytes: &[u8]) -> KvWire {
     KvWire { fingerprint, layers }
 }
 
-// Version 2 files store a little-endian word-mix checksum after the section payload.
+// KV files store a little-endian word-mix checksum after the section payload.
 fn fix_checksum(bytes: &mut [u8]) {
     let (data, tail) = bytes.split_at_mut(bytes.len() - 8);
     let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29) ^ 0xff51_afd7_ed55_8ccd;
@@ -185,8 +184,8 @@ fn hybrid_masked_tq4_refuses_missing_planes_before_legacy_replay() {
             run_router(vec![entry(model(), &dir, quant, true)], |addr| {
                 complete(addr, "t1 t2 t3 t4 t5 t6");
                 let current = saved(addr, &dir, "current.bin", 6);
-                let current_wire = wire_layout(&current);
-                let legacy_wire = wire_layout(&legacy);
+                let current_wire = wire_layout_v2(&current);
+                let legacy_wire = wire_layout_v2(&legacy);
                 assert_eq!(legacy_wire.layers.len(), current_wire.layers.len());
                 for (i, (cur, old)) in current_wire.layers.iter().zip(&legacy_wire.layers).enumerate() {
                     let current_tags = cur.each_ref().map(|r| current[r.start]);
@@ -205,7 +204,7 @@ fn hybrid_masked_tq4_refuses_missing_planes_before_legacy_replay() {
                     current[current_wire.fingerprint].iter().copied(),
                 );
                 fix_checksum(&mut legacy);
-                let legacy_wire = wire_layout(&legacy);
+                let legacy_wire = wire_layout_v2(&legacy);
                 fs::write(dir.join("legacy.bin"), &legacy).unwrap();
 
                 complete(addr, "t7 t8 t9 t10");
@@ -249,29 +248,40 @@ fn hybrid_masked_tq4_refuses_missing_planes_before_legacy_replay() {
 #[test]
 fn qwen35_hybrid_tq4_restores_recurrence_and_refuses_wrong_plane_tags() {
     let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = TmpPath::dir("rmx_masked_tq4", "qwen35");
-    let model = hybrid_qwen35_model(Device::Cpu);
-    assert_eq!(model.arch_id(), ArchId::Qwen35Hybrid);
-    let protected = KvCacheConfig {
-        quant: Some(KvQuant::Tq4),
-        tq4_protect_boundaries: true,
-        ..Default::default()
-    };
-    assert_eq!(model.new_cache_with(protected).unwrap().tq4_boundary(), (1, 1));
-    run_router(vec![entry(model, &dir, KvQuant::Tq4, true)], |addr| {
-        complete(addr, "t1 t2 t3 t4 t5 t6");
-        let current = saved(addr, &dir, "current.bin", 6);
-        let wire = wire_layout(&current);
-        assert_eq!(wire.layers[0].each_ref().map(|r| current[r.start]), [0, 0]);
-        assert_eq!(wire.layers[1].each_ref().map(|r| current[r.start]), [1, 1]);
-        let mut bad = current.clone();
-        bad[wire.layers[1][1].start] = 0xfe;
-        fix_checksum(&mut bad);
+    for (quant, version) in [(KvQuant::Tq4, 3), (KvQuant::TqK8V4, 2)] {
+        let dir = TmpPath::dir("rmx_masked_tq4", "qwen35");
+        let model = hybrid_qwen35_model(Device::Cpu);
+        assert_eq!(model.arch_id(), ArchId::Qwen35Hybrid);
+        let protected = KvCacheConfig {
+            quant: Some(quant),
+            tq4_protect_boundaries: true,
+            ..Default::default()
+        };
+        assert_eq!(model.new_cache_with(protected).unwrap().tq4_boundary(), (1, 1));
+        run_router(vec![entry(model, &dir, quant, true)], |addr| {
+            complete(addr, "t1 t2 t3 t4 t5 t6");
+            let current = saved(addr, &dir, "current.bin", 6);
+            assert_eq!(wire_version(&current), version);
+            let (tag, bad_tag, diagnostic) = if version == 3 {
+                let first = layout(&current).first_tag;
+                assert_eq!(&current[first..first + 2], &[0, TAG_SEALED]);
+                sealed_arrays(&current, first + 1);
+                (first + 1, 1, "sealed layer has a non-sealed plane")
+            } else {
+                let wire = wire_layout_v2(&current);
+                assert_eq!(wire.layers[0].each_ref().map(|r| current[r.start]), [0, 0]);
+                assert_eq!(wire.layers[1].each_ref().map(|r| current[r.start]), [1, 1]);
+                (wire.layers[1][1].start, 0xfe, "unknown plane tag 254 at layer 1")
+            };
+            let mut bad = current.clone();
+            bad[tag] = bad_tag;
+            fix_checksum(&mut bad);
 
-        complete(addr, "t7 t8 t9 t10");
-        let live = saved(addr, &dir, "live.bin", 4);
-        reject_and_compare(addr, &dir, &bad, &live, "unknown plane tag 254 at layer 1");
-        assert_eq!(slot(addr, "restore", "current.bin").0, 200);
-        assert!(saved(addr, &dir, "restored.bin", 6) == current);
-    });
+            complete(addr, "t7 t8 t9 t10");
+            let live = saved(addr, &dir, "live.bin", 4);
+            reject_and_compare(addr, &dir, &bad, &live, diagnostic);
+            assert_eq!(slot(addr, "restore", "current.bin").0, 200);
+            assert!(saved(addr, &dir, "restored.bin", 6) == current);
+        });
+    }
 }
