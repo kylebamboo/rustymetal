@@ -85,7 +85,9 @@ impl LlamaModel {
     }
 
     /// Cacheless Exact-tier post-block activation collection at `layers` (`[T, hidden]`),
-    /// forcing `MatmulImpl::Exact` regardless of `self.exec_mode` (used by `wsp probe-depth`).
+    /// forcing call-local Exact-tier execution (`MatmulImpl::Exact`, `AttnImpl::Exact`, and
+    /// unfused Exact norm/MoE paths) regardless of `self.exec_mode` or `self.matmul_impl`
+    /// (used by `wsp probe-depth` and exact residual probes).
     pub fn hidden_states_at_exact(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>> {
         if self.nemotron_h.is_some() {
             return crate::nn::probes_nh::tap_nh_hidden_states(self, tokens, layers, true);
@@ -220,16 +222,16 @@ impl LlamaModel {
             return Err(Error::Unsupported("pre-MLP residual taps (MoE routing probes) are not supported on gpt-oss models".into()));
         }
         if let Some(l4) = &self.llama4 {
-            return crate::llama4::forward_hidden_tapped(self, l4, tokens, 1, cache, rope_len, Some((stop_at, tap_mask, pre_mlp)));
+            return crate::llama4::forward_hidden_tapped(self, l4, tokens, 1, cache, rope_len, Some((stop_at, tap_mask, pre_mlp)), force_exact);
         }
         if let Some(go) = &self.gpt_oss {
-            return crate::gpt_oss::forward_hidden_tapped(self, go, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)));
+            return crate::gpt_oss::forward_hidden_tapped(self, go, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)), force_exact);
         }
         if let Some(mu) = &self.muse {
-            return crate::muse::forward_hidden_tapped(self, mu, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)));
+            return crate::muse::forward_hidden_tapped(self, mu, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)), force_exact);
         }
         if let Some(g4) = &self.gemma4 {
-            return crate::gemma4::forward_hidden_tapped(self, g4, tokens, 1, cache, rope_len, Some((stop_at, tap_mask, pre_mlp)));
+            return crate::gemma4::forward_hidden_tapped(self, g4, tokens, 1, cache, rope_len, Some((stop_at, tap_mask, pre_mlp)), force_exact);
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;

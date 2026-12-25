@@ -72,9 +72,20 @@ pub(crate) fn feed_forward_direct(
 
 /// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA / DoRA / IA³ adapters.
 pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &Block, h: &Array) -> Result<Array> {
+    feed_forward_with(model, i, layer, h, model.effective_matmul())
+}
+
+/// Block `i`'s feed-forward layer on its normed input `h` under explicit matmul tier `mm`
+/// (allowing call-local Exact taps and checkpoint replay to override `model.effective_matmul()`).
+pub(crate) fn feed_forward_with(
+    model: &LlamaModel,
+    i: usize,
+    layer: &Block,
+    h: &Array,
+    mm: MatmulImpl,
+) -> Result<Array> {
     use Module as M;
     let _reap_blk = crate::prune::reap_collect::enter_block(i);
-    let mm = model.effective_matmul();
     let lora_ad = model.active_adapter();
     let lora = |m: M| lora_ad.get(i, m);
     match &layer.mlp {

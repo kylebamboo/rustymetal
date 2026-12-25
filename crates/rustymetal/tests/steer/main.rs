@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 mod core;
+mod exact_tap_delegates;
 mod models;
 mod mutations;
 mod steer_and_abliterate_boundaries;

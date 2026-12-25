@@ -158,13 +158,14 @@ pub(crate) fn forward_hidden(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
 ) -> Result<Array> {
-    Ok(forward_hidden_tapped(model, l4, tokens, b, cache, rope_len, None)?.0)
+    Ok(forward_hidden_tapped(model, l4, tokens, b, cache, rope_len, None, false)?.0)
 }
 
 /// Llama 4 decoder hidden forward with optional `(stop_at, tap_mask, pre_mlp)` tapping for
 /// [`LlamaModel::hidden_states_at`] and [`LlamaModel::forward_tapped`] (post-block residual), or,
 /// with `pre_mlp`, the MoE routing probes' pre-MLP normed state `post_attn_norm(x_mid)` (the
-/// forward then stops after block `stop_at`'s capture).
+/// forward then stops after block `stop_at`'s capture). `force_exact` forces call-local Exact
+/// attention, projections, and adapted dense/MoE FFN regardless of `model.exec_mode`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_hidden_tapped(
     model: &LlamaModel,
@@ -174,12 +175,19 @@ pub(crate) fn forward_hidden_tapped(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
     tap: Option<(usize, &[bool], bool)>,
+    force_exact: bool,
 ) -> Result<(Array, Vec<Option<Array>>)> {
     let (x, env) = prepare_env(model, l4, tokens, b, cache.as_deref(), rope_len)?;
     let c = &model.config;
     let n = model.layers.len();
     let stop_at = tap.map_or(n.saturating_sub(1), |(s, _, _)| s);
     let pre_mlp = tap.is_some_and(|(_, _, p)| p);
+    let allow_fast = !force_exact;
+    let mm = if !allow_fast || crate::grad::is_tracing() {
+        crate::MatmulImpl::Exact
+    } else {
+        model.effective_matmul()
+    };
     let mut x = x;
 
     steer::check(&model.steer, n, b)?;
@@ -190,7 +198,7 @@ pub(crate) fn forward_hidden_tapped(
 
     for i in 0..=stop_at.min(n.saturating_sub(1)) {
         if pre_mlp {
-            let (x_mid, hm) = llama4_attn_and_norm(model, l4, &env, &x, i, cache.as_deref(), &mut new_kv, true)?;
+            let (x_mid, hm) = llama4_attn_and_norm(model, l4, &env, &x, i, cache.as_deref(), &mut new_kv, allow_fast)?;
             if let Some((_, mask, _)) = tap
                 && mask[i]
             {
@@ -199,11 +207,11 @@ pub(crate) fn forward_hidden_tapped(
             if i == stop_at {
                 break;
             }
-            let yd = crate::lora::feed_forward(model, i, &model.layers[i], &hm)?;
+            let yd = crate::lora::feed_forward_with(model, i, &model.layers[i], &hm, mm)?;
             x = x_mid.try_binary(&yd, BinaryOp::Add)?;
             x = steer::hook(&model.steer, i, x, env.offset, env.end)?;
         } else {
-            x = llama4_layer(model, l4, &env, &x, i, cache.as_deref(), &mut new_kv, true)?;
+            x = llama4_layer(model, l4, &env, &x, i, cache.as_deref(), &mut new_kv, allow_fast)?;
             if let Some((_, mask, false)) = tap
                 && mask[i]
             {
@@ -396,7 +404,12 @@ pub(crate) fn llama4_layer(
     allow_fast: bool,
 ) -> Result<Array> {
     let (x_mid, hm) = llama4_attn_and_norm(model, l4, env, x, i, cache, new_kv, allow_fast)?;
-    let yd = crate::lora::feed_forward(model, i, &model.layers[i], &hm)?;
+    let mm = if !allow_fast || crate::grad::is_tracing() {
+        crate::MatmulImpl::Exact
+    } else {
+        model.effective_matmul()
+    };
+    let yd = crate::lora::feed_forward_with(model, i, &model.layers[i], &hm, mm)?;
     let x = x_mid.try_binary(&yd, BinaryOp::Add)?;
     steer::hook(&model.steer, i, x, env.offset, env.end)
 }

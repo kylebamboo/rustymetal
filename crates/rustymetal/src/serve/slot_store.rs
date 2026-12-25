@@ -640,7 +640,7 @@ mod tests {
 
         // R12: cached Gemma 4 tapped forward with stop_at + 1 < donor layers (2) fails closed verbatim.
         let mut c_tap = mg.new_cache();
-        match crate::gemma4::forward_hidden_tapped(&mg, mg.gemma4.as_ref().unwrap(), &[2, 5], 1, Some(&mut c_tap), None, Some((0, &[true, false, false, false], false))) {
+        match crate::gemma4::forward_hidden_tapped(&mg, mg.gemma4.as_ref().unwrap(), &[2, 5], 1, Some(&mut c_tap), None, Some((0, &[true, false, false, false], false)), false) {
             Err(Error::InvalidArgument(msg)) => assert_eq!(msg, "cached Gemma 4 tapped forward stop_at 0 < donor layers 2"),
             other => panic!("expected R12 InvalidArgument, got {:?}", other.err()),
         }

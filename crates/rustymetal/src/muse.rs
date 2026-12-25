@@ -119,11 +119,12 @@ pub(crate) fn forward_hidden(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
 ) -> Result<Array> {
-    Ok(forward_hidden_tapped(model, mu, tokens, b, cache, rope_len, None)?.0)
+    Ok(forward_hidden_tapped(model, mu, tokens, b, cache, rope_len, None, false)?.0)
 }
 
 /// Muse-Glimmer decoder hidden forward with optional `(stop_at, tap_mask)` residual tapping for
-/// [`LlamaModel::hidden_states_at`] and [`LlamaModel::forward_tapped`].
+/// [`LlamaModel::hidden_states_at`] and [`LlamaModel::forward_tapped`]. `force_exact` selects
+/// call-local Exact matmul tiers and disables Fast norm/attention fusions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_hidden_tapped(
     model: &LlamaModel,
@@ -133,6 +134,7 @@ pub(crate) fn forward_hidden_tapped(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
     tap: Option<(usize, &[bool])>,
+    force_exact: bool,
 ) -> Result<(Array, Vec<Option<Array>>)> {
     let has_swa = mu.config.sliding_window > 0 && mu.config.is_swa.iter().any(|&s| s);
     if has_swa
@@ -186,6 +188,7 @@ pub(crate) fn forward_hidden_tapped(
         swa_w,
         scale,
         dt,
+        allow_fast: !force_exact,
         rope_tables,
     };
     steer::check(&model.steer, n, b)?;
@@ -252,6 +255,7 @@ pub(crate) struct MuseEnv {
     swa_w: u32,
     scale: f32,
     dt: Dtype,
+    allow_fast: bool,
     rope_tables: Option<(Array, Array)>,
 }
 
@@ -274,6 +278,8 @@ fn muse_layer(
     let layer = &model.layers[i];
     let ml = &mu.layers[i];
     let (b, t, offset, dt) = (env.b, env.t, env.offset, env.dt);
+    let fast_mode = env.allow_fast && model.exec_mode == crate::ExecMode::Fast;
+    let mm = if env.allow_fast { model.effective_matmul() } else { crate::MatmulImpl::Exact };
     let lora_ad = model.active_adapter();
     let lora = |m: crate::lora::Module| lora_ad.get(i, m);
     use crate::lora::Module as M;
@@ -284,7 +290,7 @@ fn muse_layer(
         Some(h) => h,
         None => layer.input_norm.forward(x)?,
     };
-    let qkv_raw = a.qkv.forward_with(&h, model.effective_matmul())?;
+    let qkv_raw = a.qkv.forward_with(&h, mm)?;
     let (yq, yk, yv, fused_gate) = if qkv_raw.len() == 4 {
         let mut qkv = crate::lora::adapt_all(qkv_raw, &h, &[lora(M::Q), lora(M::K), lora(M::V), lora(M::AttnGate)])?;
         let g_raw = qkv.pop().ok_or_else(|| Error::Internal("qkv_gate yields four outputs".into()))?;
@@ -325,7 +331,7 @@ fn muse_layer(
     let g_raw = match (fused_gate, &ml.attn_gate) {
         (Some(g), _) => Some(g),
         (None, Some(ag)) => {
-            let [g] = crate::lora::adapt_all(vec![ag.forward_with(&h, model.effective_matmul())?], &h, &[lora(M::AttnGate)])?
+            let [g] = crate::lora::adapt_all(vec![ag.forward_with(&h, mm)?], &h, &[lora(M::AttnGate)])?
                 .try_into()
                 .map_err(|_| Error::Internal("attn_gate yields one output".into()))?;
             Some(g)
@@ -335,7 +341,7 @@ fn muse_layer(
     };
     // One-row decode in the Fast tier: the gate folds into the split-K reduce (`FastFlashDecodeGated`)
     let folded = match (cache, &g_raw) {
-        (Some(ca), Some(g)) if model.exec_mode == crate::ExecMode::Fast && b == 1 && t == 1 && g.dtype() == q.dtype() => {
+        (Some(ca), Some(g)) if fast_mode && b == 1 && t == 1 && g.dtype() == q.dtype() => {
             ca.attend_gated_decode(i, &q, &k, &v, env.scale, window, model.attn_impl, g)?
         }
         _ => None,
@@ -347,7 +353,7 @@ fn muse_layer(
         let o = match cache {
             None => AttnImpl::Exact.attend(&q, &k, &v, env.scale, AttnMask::Causal { offset: env.off32, window })?,
             Some(ca) => {
-                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, env.scale, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
+                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, env.scale, window, model.attn_impl, fast_mode)?;
                 new_kv.push(Some(kv));
                 o
             }
@@ -362,10 +368,15 @@ fn muse_layer(
         }
     };
 
-    let yo = crate::lora::linear_adapted(&a.o, &o_gated, lora(M::O), model.effective_matmul())?;
+    let yo = crate::lora::linear_adapted(&a.o, &o_gated, lora(M::O), mm)?;
     // Pre-FFN norm (`layer.post_attn_norm` holds `blk.{i}.ffn_norm.weight`, eps = 1e-5),
     // SwiGLU FFN, and post-FFN norm (`ml.post_ffn_norm`, eps = 1e-8) (§2.2 step 7)
-    let (x1, h_ffn) = match norm_pair(model, &yo, &ml.post_attn_norm, x, &layer.post_attn_norm)? {
+    let (x1, h_ffn) = match env
+        .allow_fast
+        .then(|| norm_pair(model, &yo, &ml.post_attn_norm, x, &layer.post_attn_norm))
+        .transpose()?
+        .flatten()
+    {
         Some(p) => p,
         None => {
             let x1 = x.try_binary(&ml.post_attn_norm.forward(&yo)?, BinaryOp::Add)?;
@@ -373,9 +384,9 @@ fn muse_layer(
             (x1, h_ffn)
         }
     };
-    let yf = crate::lora::feed_forward(model, i, layer, &h_ffn)?;
+    let yf = crate::lora::feed_forward_with(model, i, layer, &h_ffn, mm)?;
     // the next layer's input norm joins this layer's closing norm and add when nothing reads `x` in between
-    let chain = i + 1 < chain_end && model.steer.is_none();
+    let chain = env.allow_fast && i + 1 < chain_end && model.steer.is_none();
     let x = match chain
         .then(|| norm_pair(model, &yf, &ml.post_ffn_norm, &x1, &model.layers[i + 1].input_norm))
         .transpose()?

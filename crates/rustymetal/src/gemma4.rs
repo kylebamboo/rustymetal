@@ -256,10 +256,11 @@ pub(crate) fn forward_hidden(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
 ) -> Result<Array> {
-    Ok(forward_hidden_tapped(model, g4, tokens, b, cache, rope_len, None)?.0)
+    Ok(forward_hidden_tapped(model, g4, tokens, b, cache, rope_len, None, false)?.0)
 }
 
-/// Gemma 4 decoder hidden forward with optional `(stop_at, tap_mask, pre_mlp)` residual tapping.
+/// Gemma 4 decoder hidden forward with optional `(stop_at, tap_mask, pre_mlp)` residual tapping
+/// and call-local `force_exact` Exact-tier selection (independent of `pre_mlp` capture placement).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_hidden_tapped(
     model: &LlamaModel,
@@ -269,6 +270,7 @@ pub(crate) fn forward_hidden_tapped(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
     tap: Option<(usize, &[bool], bool)>,
+    force_exact: bool,
 ) -> Result<(Array, Vec<Option<Array>>)> {
     let checkpoint = crate::checkpoint::enabled(model);
     if checkpoint && g4.config.has_ple_or_kv_sharing() {
@@ -370,7 +372,7 @@ pub(crate) fn forward_hidden_tapped(
         None => None,
         Some(ple) => {
             let t_all = ple.table.gather_tokens(tokens_in, b, n, ple.dim, Some(ple.s_p), dt, dev)?;
-            let mm_a = if pre_mlp { MatmulImpl::Exact } else { model.effective_matmul() };
+            let mm_a = if force_exact { MatmulImpl::Exact } else { model.effective_matmul() };
             let proj = ple.model_projection.forward_with(&x, mm_a)?.try_reshape(&[b, t, n, ple.dim])?;
             let proj_scaled = proj.try_astype(Dtype::F32)?.try_binary(&Array::scalar(ple.s_ctx, dev)?, BinaryOp::Mul)?.try_astype(dt)?;
             let ctx = ple.projection_norm.forward(&proj_scaled)?;
@@ -385,7 +387,7 @@ pub(crate) fn forward_hidden_tapped(
 
     steer::check(&model.steer, n, b)?;
     let env = Gemma4Env {
-        b, t, offset, off32, need, end: end as usize, swa_w, dt, pre_mlp,
+        b, t, offset, off32, need, end: end as usize, swa_w, dt, force_exact,
         rope_swa, rope_glo, unit_v_swa, unit_v_glo, unit_d_f32, inv_sqrt_d, img_spans, long_image, ple_all,
     };
     if tap.is_none() && cache.is_none() && checkpoint {
@@ -461,8 +463,9 @@ pub(crate) fn forward_hidden_tapped(
 #[derive(Clone)]
 pub(crate) struct Gemma4Env {
     b: usize, t: usize, offset: usize, off32: u32, need: usize, end: usize, swa_w: u32, dt: Dtype,
-    /// `pre_mlp` tap mode (WSP MoE routing probes): Exact matmul tier and unfused post-attn norms.
-    pre_mlp: bool,
+    /// Call-local Exact-tier override (`hidden_states_at_exact` / `pre_mlp_states_at`): forces
+    /// `MatmulImpl::Exact` and unfused QKV/norm/MoE paths independent of `model.exec_mode`.
+    force_exact: bool,
     rope_swa: Option<(Array, Array)>, rope_glo: Option<(Array, Array)>,
     unit_v_swa: Array, unit_v_glo: Array, unit_d_f32: Array, inv_sqrt_d: Array,
     img_spans: Vec<(usize, usize)>, long_image: bool, ple_all: Option<Array>,
@@ -471,7 +474,7 @@ pub(crate) struct Gemma4Env {
 /// One Gemma 4 decoder layer: SWA / global `k_eq_v` attention, post-attention norm pair, dense
 /// GeGLU branch + optional pre-router MoE branch, output scale, and residual steering hook.
 /// Returns `(x_out, h_mlp)` where `h_mlp` is the normed pre-MLP state `post_attn_norm(u)` used by
-/// the `pre_mlp` tap probes; with `env.pre_mlp && stop_pre_mlp` the FFN branch is skipped.
+/// the `pre_mlp` tap probes; with `stop_pre_mlp` the FFN branch is skipped.
 #[allow(clippy::too_many_arguments)]
 fn gemma4_layer(
     model: &LlamaModel,
@@ -489,7 +492,8 @@ fn gemma4_layer(
     let layer = &model.layers[i];
     let gl = &g4.layers[i];
     let (b, t, offset, dt) = (env.b, env.t, env.offset, env.dt);
-    let mm = if env.pre_mlp { MatmulImpl::Exact } else { model.effective_matmul() };
+    let fast = !env.force_exact && model.exec_mode == crate::ExecMode::Fast;
+    let mm = if env.force_exact { MatmulImpl::Exact } else { model.effective_matmul() };
     let lora_ad = model.active_adapter();
     let lora = |m: crate::lora::Module| lora_ad.get(i, m);
     use crate::lora::Module as M;
@@ -511,11 +515,10 @@ fn gemma4_layer(
     let q_norm = a.q_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing q_norm".into()))?;
     let is_shared = i >= g4.topology.cache_layers;
 
-    let fast_qkv = !env.pre_mlp && model.exec_mode == crate::ExecMode::Fast;
     let o = if is_shared {
         let q_only = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q)])?;
         let [yq] = q_only.as_slice() else { return Err(Error::Internal("shared-KV q yields one output".into())) };
-        let q = yq.try_gemma4_q_norm_rope(fast_qkv, &q_norm.weight, q_norm.eps, cos, sin, b, t, c.num_heads, hd)?;
+        let q = yq.try_gemma4_q_norm_rope(fast, &q_norm.weight, q_norm.eps, cos, sin, b, t, c.num_heads, hd)?;
         let donor = g4.topology.kv_slot[i];
         let (kb, vb) = new_kv.get(donor).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("Gemma 4 missing donor KV slot {donor} for shared layer {i}")))?;
         match cache {
@@ -525,7 +528,7 @@ fn gemma4_layer(
                 attend_long_image(model, env, &q, k, v, window)?
             }
             Some(ca) => {
-                let o = ca.attend_readonly(donor as u32, &q, kb, vb, t, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
+                let o = ca.attend_readonly(donor as u32, &q, kb, vb, t, 1.0, window, model.attn_impl, fast)?;
                 if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_from_cache(o, &q, ka, va, ca, donor, env, window)? }
             }
         }
@@ -541,7 +544,7 @@ fn gemma4_layer(
         };
         let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
         let unit_v = if is_swa { &env.unit_v_swa } else { &env.unit_v_glo };
-        let (q, k, v) = yq.try_gemma4_qkv_norm_rope(fast_qkv, &yk, &yv, &q_norm.weight, &k_norm.weight, unit_v, cos, sin, (b, t, c.num_heads, hkv, hd), (q_norm.eps, k_norm.eps, c.rms_norm_eps))?;
+        let (q, k, v) = yq.try_gemma4_qkv_norm_rope(fast, &yk, &yv, &q_norm.weight, &k_norm.weight, unit_v, cos, sin, (b, t, c.num_heads, hkv, hd), (q_norm.eps, k_norm.eps, c.rms_norm_eps))?;
         match cache {
             None => {
                 let o = image_rows_noncausal(AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, &k, &v, &env.img_spans, offset, window)?;
@@ -566,7 +569,7 @@ fn gemma4_layer(
                 o
             }
             Some(ca) => {
-                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
+                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, fast)?;
                 let o = if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(&kv.0, &kv.1)?; image_rows_from_cache(o, &q, ka, va, ca, i, env, window)? };
                 new_kv.push(Some(kv));
                 o
@@ -575,7 +578,6 @@ fn gemma4_layer(
     };
     let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * hd])?;
     let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
-    let fast = !env.pre_mlp && model.exec_mode == crate::ExecMode::Fast;
     let (u, h_mlp, moe_norms) = post_attn_norms(
         model,
         gl,
@@ -584,9 +586,9 @@ fn gemma4_layer(
         x,
         c.rms_norm_eps,
         g4.config.num_experts_per_tok,
-        env.pre_mlp,
+        env.force_exact,
     )?;
-    if env.pre_mlp && stop_pre_mlp {
+    if stop_pre_mlp {
         // `pre_mlp` tap at `stop_at`: return the normed pre-MLP state and skip the FFN branch
         // and steering hook (the caller breaks after capturing `h_mlp`).
         return Ok((u, h_mlp));
@@ -679,7 +681,7 @@ fn image_rows_from_cache(o: Array, q: &Array, k: &Array, v: &Array, ca: &KvCache
 fn attend_long_image(model: &LlamaModel, env: &Gemma4Env, q: &Array, k: &Array, v: &Array, window: u32) -> Result<Array> {
     let offset = k.shape()[2] - env.t;
     let mask = AttnMask::Causal { offset: offset as u32, window };
-    let o = if model.exec_mode == crate::ExecMode::Fast && matches!(q.shape()[3], 64 | 128 | 256 | 512) {
+    let o = if !env.force_exact && model.exec_mode == crate::ExecMode::Fast && matches!(q.shape()[3], 64 | 128 | 256 | 512) {
         crate::eval::fast_attn::check_t1_logical_endpoint(env.need as u64)?;
         Array::try_fast_flash_attention(q, k, v, 1.0, mask)?
     } else {

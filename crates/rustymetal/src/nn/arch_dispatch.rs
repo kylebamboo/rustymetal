@@ -587,7 +587,7 @@ impl LlamaModel {
             return crate::nemochonk::forward_hidden(self, nc, tokens, b, cache.take(), pad_mask).map(Some);
         }
         if let Some(go) = &self.gpt_oss {
-            return self.forward_gpt_oss_tapped(go, tokens, b, cache.take(), rope_len, None).map(|(x, _)| Some(x));
+            return self.forward_gpt_oss_tapped(go, tokens, b, cache.take(), rope_len, None, false).map(|(x, _)| Some(x));
         }
         if let Some(g5) = &self.glm5 {
             if self.steer.is_some() {
@@ -681,6 +681,7 @@ impl LlamaModel {
         cache: Option<&mut KvCache>,
         rope_len: Option<u64>,
         tap: Option<(usize, &[bool])>,
+        force_exact: bool,
     ) -> Result<(Array, Vec<Option<Array>>)> {
         let (mut x, env) = crate::gpt_oss::prepare_env(self, go, tokens, b, cache.as_deref(), rope_len)?;
         let n = self.layers.len();
@@ -728,7 +729,7 @@ impl LlamaModel {
         let mut captured: Vec<Option<Array>> = if tap.is_some() { vec![None; n] } else { Vec::new() };
         if n > 0 {
             for i in 0..=stop_at.min(n - 1) {
-                x = run_layer(self, go, &env, &x, i, cache.as_deref(), &mut new_kv, true)?;
+                x = run_layer(self, go, &env, &x, i, cache.as_deref(), &mut new_kv, !force_exact)?;
                 if let Some((_, mask)) = tap && mask[i] {
                     captured[i] = Some(x.try_reshape(&[env.b * env.t, self.config.hidden_size])?);
                 }

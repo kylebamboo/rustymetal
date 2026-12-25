@@ -64,7 +64,7 @@ pub use dora::{
 };
 pub(crate) use ffn::{
     feed_forward, feed_forward_add, feed_forward_direct, feed_forward_probed,
-    feed_forward_probed_direct, linear_adapted, linear_adapted_add,
+    feed_forward_probed_direct, feed_forward_with, linear_adapted, linear_adapted_add,
 };
 pub use ia3::{Ia3Config, check_ia3_cli_flags};
 pub(crate) use ia3::{scale_input, scale_input_gathered};

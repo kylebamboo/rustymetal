@@ -365,9 +365,9 @@ pub(crate) fn post_attn_norms(
     x: &Array,
     rms_norm_eps: f32,
     top_k: usize,
-    pre_mlp: bool,
+    force_exact: bool,
 ) -> Result<PostAttnNorms> {
-    if !pre_mlp && model.exec_mode == crate::ExecMode::Fast {
+    if !force_exact && model.exec_mode == crate::ExecMode::Fast {
         if let Some(moe) = &gl.moe {
             let d = yo.shape().last().copied().unwrap_or(0);
             let rows = yo.size().checked_div(d).unwrap_or(0);

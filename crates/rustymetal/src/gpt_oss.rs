@@ -324,6 +324,7 @@ pub(crate) fn forward_hidden_tapped(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
     tap: Option<(usize, &[bool])>,
+    force_exact: bool,
 ) -> Result<(Array, Vec<Option<Array>>)> {
-    model.forward_gpt_oss_tapped(go, tokens, b, cache, rope_len, tap)
+    model.forward_gpt_oss_tapped(go, tokens, b, cache, rope_len, tap, force_exact)
 }
