@@ -405,3 +405,7 @@ mod paged_batch_decode;
 mod persist_and_trunk_boundaries;
 mod shrink;
 mod turn_rewind_ring;
+
+#[path = "../support/swa_ring_fixture.rs"]
+mod swa_ring_fixture;
+mod swa_ring_boundaries;
