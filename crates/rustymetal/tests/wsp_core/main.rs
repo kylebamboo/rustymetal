@@ -189,6 +189,7 @@ mod mla_and_kda_boundaries;
 mod mla_and_kda_fixtures;
 mod mla_and_kda_round1_fixes;
 mod mla_and_kda_spine;
+mod nh_lfm2_boundaries;
 mod nh_mamba2_lfm2;
 mod nh_mamba2_lfm2_fixtures;
 mod safety_guards;

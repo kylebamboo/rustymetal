@@ -29,6 +29,7 @@ mod io_load_boundaries;
 mod loss_grad;
 mod modules_to_save;
 mod real;
+mod tier0_io_and_checkpoint_boundaries;
 mod tier0_unlocks;
 mod tier0_unlocks_gpt_oss;
 mod training;
