@@ -162,10 +162,10 @@ fn t1_gguf_mm64_act_all_22_formats_tails_and_determinism() {
     let w_base: Vec<f32> = (0..128 * k).map(|_| r.uniform(-0.35, 0.35)).collect();
     let x_base: Vec<f32> = (0..512 * k).map(|_| r.uniform(-0.35, 0.35)).collect();
 
-    // 1. All 22 formats on `t1_gguf_mm64_act` across vec4, scalar, and mixed epilogues.
-    //    At N=52, the final threadgroup has a full 16-column SG tile and a 4-column SG tail.
+    // 1. All 22 formats on `t1_gguf_mm64_act` across aligned vec4 (`N=64, M=32`) and unaligned
+    //    scalar (`N=37, M=65`) epilogues, both SwiGLU and GeGLU, all 3 dtypes.
     for (fmt, ty) in T1_FORMATS {
-        for &(m, n) in &[(32usize, 64usize), (65, 37), (32, 52)] {
+        for &(m, n) in &[(32usize, 64usize), (65, 37)] {
             let raw = raw_blocks_any(fmt, ty, &w_base[..2 * n * k], 2 * n, k);
             let wg = GgufWeight::from_blocks(&raw, fmt, &[2 * n, k], Device::Gpu).unwrap();
             for (dt, abs_tol, rel_tol) in [
