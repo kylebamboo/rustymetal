@@ -51,8 +51,10 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   before the GEMM paths, and yielding to `t1_dense_mm16_sk` only when `M >= 4`, `ceil(N / 8) * batch < 32` and
   `K >= 2048` (`MV_MR_SPLITK_MAX_TGS` / `MV_MR_SPLITK_MIN_K`). T2 has no split-K except the pinned-segment definitions (quantised
   matmuls, and dense matmuls under the opt-in `--matmul split-k`), and no floating-point atomics.
-  Fast prefill GEMMs that fill few 64 x 64 tiles (M = 33..1024, fewer than 64 tiles, K >= 4096 for GGUF and 1024
-  for dense: Qwen4's hyper-connection mixers, router and shared-expert gate) also use the split-K `mm16_sk` kernels with
+  Fast prefill GEMMs with `32 < M <= 1024` can use split-K `mm16_sk` on narrow
+  outputs. The coarse `64 × 64` tile limit across the batch is inclusive at 64
+  for GGUF (`K >= 4096`) and exclusive for dense float (`K >= 1024`).
+  These kernels use
   f32 partials and a fixed-order reduction (same f32 accumulation and operand staging as the tile kernels, partial sums
   of K slices): the K order differs from Exact, GPU against CPU is not bit-equal there, and a model that amplifies
   reordering (Qwen4: 12-chunk KLD 0.01 from Exact either way) moves within that noise. Measured in
@@ -77,9 +79,11 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   the first key for up to four query rows. Dense ungated calls with `2 <= tq <= 4`
   can use [multi-query flash decode](fp-contract/attention.md#fast-multi-query-flash-decode).
   Single-query, Q8 and gated decode use their existing single-query-per-group schedule.
-- **Fast dispatch thresholds:** `T1Thresholds` is a process-wide tuple installed atomically
-  after validation. `ExecMode::Exact` uses fixed schedules and bypasses the active tuple.
-  Single-model Fast decoder serving can install dispatch thresholds and compatible serving settings from a matching [tune profile](SERVE_TUNING.md#tier-t1-tune-profile).
+- **Fast dispatch thresholds:** `T1Thresholds` is a validated tuple. A thread-local `T1ThresholdsGuard`
+  takes precedence over the atomic process default and restores the prior scope on drop.
+  `ExecMode::Exact` uses fixed schedules. Fast decoder serving binds per-model
+  thresholds for setup and coordinator work. Fast generation binds them for the
+  command. See [tune profile matching and fallback](SERVE_TUNING.md#tier-t1-tune-profile).
   The same tuple controls eligible dense and GGUF tiling and the
   [Fast flash decode split count](fp-contract/attention.md#fast-flash-decode-split-count).
 
@@ -396,7 +400,7 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
 T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, and zero-KV readout: [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, pre-decode context admission, and modality-specific handles in the shared projector cache. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
-[FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) covers MoE placement (§6) and
+[FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) covers MoE placement and WSP offload guards (§6) and
 lookahead eligibility and scoring (§7).
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
@@ -432,7 +436,8 @@ specifies metadata validation and byte re-tiling for Qwen3.5 `ssm_out` checkpoin
 writeback. The [MLA/KDA probe contract](FP_CONTRACT_WSP.md#24-exact-mla-and-kda-readout-probes)
 covers DeepSeek2, non-looped GLM-5 and KimiLinear, including architecture-specific
 KDA writeback and the [mHC directional refusal](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
-The WSP contract covers [session basis validation, pre-detach GLM-5 mHC refusal, and C11 replay admission and cache effects](FP_CONTRACT_WSP.md#112-sessionjson-schema_version-1-0-ulp-bit-semantics--atomic-io-wspstate-wspatomic_io)
+The WSP contract covers [Nemotron-H and LFM2 Exact probes and residual taps](FP_CONTRACT_WSP.md#51-nemotron-h-and-lfm2-exact-probes-and-residual-taps),
+[session basis validation, pre-detach GLM-5 mHC refusal, and C11 replay admission and cache effects](FP_CONTRACT_WSP.md#112-sessionjson-schema_version-1-0-ulp-bit-semantics--atomic-io-wspstate-wspatomic_io)
 and [checkpoint-wide mHC detection before portable export writes](FP_CONTRACT_WSP.md#portable-adapter-export).
 
 See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)

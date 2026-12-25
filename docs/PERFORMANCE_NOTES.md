@@ -245,6 +245,13 @@ simdgroup-local output scratch aliases the input staging arrays.
 [GGUF `mm32` contract](fp-contract/quant.md#t1-dense-gguf-mm32-prefill)
 [GGUF matmul contract](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill) · [Q6_K layout](QUANT_LAYOUT.md)
 
+Run the `bench_gguf_mm` example with positional arguments
+`[M=512] [reps=50] [label-substring] [f32|f16|bf16] [auto|mm32|mm64|act]`.
+`auto` uses Fast dispatch and includes dense fixtures, `mm32` and `mm64` force
+the selected tiled GGUF kernel, and `act` runs fused gate/up. The
+`qwen3-8b down Q4_0` fixture uses `N = 4096` and `K = 12288`.
+[Benchmark source](../crates/rustymetal/examples/bench_gguf_mm.rs)
+
 The MoE prefill and Q4_0 decode changes in `25db3751` and `a0fb809f` have kernel timings on M3 Ultra.
 Regression coverage is in `tests/fast_t1_profiled/moe_q40_and_bucket.rs`. `spillcheck --include-gemm` audits
 the Fast tiled kernels as well as the decode schedules.
@@ -292,7 +299,7 @@ Dense GEMMs sit at 12 to 15 TFLOP/s on this machine; with the dequantisation and
 kernel it still reaches only 17.5, so the matmul kernels are within 15 % of what the 8x8 half `simdgroup_matrix` loop
 delivers here and the gains below come from the cases that did not fill the GPU.
 
-**Split-K for narrow prefill GEMMs.** `[512, 8192] @ [8192, 260]` (the hyper-connection mixers, 80 per forward) fills 40
+**Split-K for narrow prefill GEMMs (original measurements).** `[512, 8192] @ [8192, 260]` (the hyper-connection mixers, 80 per forward) fills 40
 of 80+ cores with 64 x 64 tiles, and `[512, 2048] @ [2048, 1 | 256]` (shared-expert gate, router) 8 to 32. A GEMM with
 `M <= 1024`, `K >= 4096` (dense: 1024) and fewer than 64 such tiles now takes the existing split-K kernels (`mm16_sk` +
 reduce, up to 16 splits for GGUF (4 for the mixers, 16 for an `N = 1` gate), at least 2 for dense): `bench_gguf_mm 512` 613 -> 248 us (GGUF mixer), 232 -> 25 us
@@ -325,6 +332,11 @@ therefore stay on the split path. Other models: the path needs M = 33..1024 with
 Qwen3-8B Q8_0 at 64-token chunks (40 chunks) moved by mean KLD 1e-6 and 100 % same top p against the previous build, the
 same with the new paths switched off; its 512-token prefill (and every dense or GGUF GEMM of 512 or more rows at its
 widths) does not take it.
+
+Current GGUF dispatch includes exactly 64 coarse tiles for eligible `32 < M <= 1024`
+shapes. The profiled regression tests `M = N = 512, K = 4096` at the seam.
+The dense float rule still uses fewer than 64 tiles.
+[GGUF split-K contract](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill)
 
 Mid-width GEMMs (`bench_gguf_mm 64|128|256 mid`, Q8_0, `few_tiles` shapes at M = 33..256, K = 4096 / 8192, N = 512..1920,
 split on against off, min of 40): M = 64 46 to 126 us against 297 to 311 us (N = 512..1920, K = 4096), K = 8192 262 against

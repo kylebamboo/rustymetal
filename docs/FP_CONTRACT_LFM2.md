@@ -42,9 +42,15 @@ count (48 on LFM2-8B-A1B); only the attention blocks hold K/V, only the conv blo
 Refused at load: sliding-window attention (`attention.sliding_window`), the decision-head variants
 (`decision_block_count`), any other gating function, attention layers of different head counts, partial RoPE
 (`rope.dimension_count` below the head size), an unknown tensor name. Not supported on the loaded model (an
-`Unsupported` error naming "LFM2"): LoRA / IA3 adapters and fine-tuning, residual steering and tapping, `excise`,
-WSP weight editing, speculative decoding (`--draft-model`, n-gram lookup) and context shift (the conv state keeps no per-step snapshots).
+`Unsupported` error naming "LFM2"): LoRA / IA3 adapters and fine-tuning, attached residual steering,
+`forward_tapped`, `pre_mlp_states_at`, `excise`, speculative decoding (`--draft-model`, n-gram lookup) and context shift (the conv state keeps no per-step snapshots).
 `lfm2` (dense) is tested on a synthetic file only; no real dense LFM2 file has been run.
+
+The read-only `hidden_states_at` and `hidden_states_at_exact` APIs capture the
+Exact post-mixer or post-FFN residual by expanded block index. Exact WSP probes
+and float edits include the ShortConv output projection and eligible resident
+routed-expert downs with opt-in. See the
+[Nemotron-H and LFM2 WSP contract](FP_CONTRACT_WSP.md#51-nemotron-h-and-lfm2-exact-probes-and-residual-taps).
 
 ## 2. Tokenizer and chat template
 

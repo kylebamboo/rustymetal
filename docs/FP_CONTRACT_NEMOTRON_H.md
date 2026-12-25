@@ -70,9 +70,14 @@ path, max difference below 1e-4; GPU == CPU bit for bit; cached prefill == token
 
 ## 4. Not supported
 
-LoRA adapters, residual steering and tapping, `excise`, speculative decoding (`--draft-model`, n-gram
+LoRA adapters, attached residual steering, `forward_tapped`, `pre_mlp_states_at`, `excise`, speculative decoding (`--draft-model`, n-gram
 lookup, MTP) and context shift are refused on Nemotron-H with an `Unsupported` error: the Mamba2
 layers keep no per-step state snapshots to rewind, and their blocks are not in `model.layers`.
+
+The read-only `hidden_states_at` and `hidden_states_at_exact` APIs capture the
+Exact post-block residual. Exact attention and pre-down probes plus eligible
+float readout edits use the [Nemotron-H and LFM2 WSP contract](FP_CONTRACT_WSP.md#51-nemotron-h-and-lfm2-exact-probes-and-residual-taps).
+Routed expert downs remain outside the Nemotron-H edit surface.
 
 ## 5. Measured
 
