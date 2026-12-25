@@ -470,11 +470,9 @@ impl KvCache {
     /// An empty cache for model `m` in mode `config` (`LlamaModel::new_cache_with`): the mode
     /// validated against the model's head dim and activation dtype.
     pub(crate) fn for_model(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> Result<KvCache> {
-        config.validate(if config.quant.is_some_and(KvQuant::is_sealed) {
-            tq4::load::sealed_head_dim(m)
-        } else {
-            m.config.head_dim
-        })?;
+        if let Some(q @ KvQuant::Auto) = config.quant {
+            q.check(m.config.head_dim).map_err(invalid)?;
+        }
         if m.qwen4.is_some() && (config.window.is_some() || config.quant.is_some()) {
             return Err(crate::Error::Unsupported(
                 "Qwen4 lightning-indexer sparse attention (QSA) does not support sliding-window or quantised KV cache modes".into(),
@@ -520,6 +518,11 @@ impl KvCache {
         if let Some(why) = m.swa_cache_unsupported(&config) {
             return Err(crate::Error::Unsupported(why));
         }
+        config.validate(if config.quant.is_some_and(KvQuant::is_sealed) {
+            tq4::load::sealed_head_dim(m)
+        } else {
+            m.config.head_dim
+        })?;
         if config.quant.is_some_and(KvQuant::is_sealed) && !tq4::load::supports_sealed(m, &config) {
             return Err(Error::Unsupported("sealed KV is unavailable for this model geometry or store dtype".into()));
         }
