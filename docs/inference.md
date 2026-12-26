@@ -18,7 +18,7 @@
   The loader also checks the row count in the mapped-weight and NVFP4 scale paths.
   See the [Unigram contract](FP_CONTRACT_ENCODERS.md#6-tokenizer-extensions) for GGUF score validation.
 - **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF & multi-shard BF16 HF `model_type = "gemma4"` / `"gemma4_text"` safetensors, incl. KV-sharing PLE `E4B` / `E2B` — Per-Layer Embeddings, donor-only KV sharing, `B = 1` / `--slots 1` in this build; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF, and HF safetensors `model_type` `inkling2` / `inkling2_loop` / `inkling2_text` / `inkling2_loop_text` including mixed `NVFP4`/`MXFP8` experts; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §8), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
-  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert` GGUF; `hf-to-gguf` still refuses `eurobert`; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md); see below).
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nemochonk` (Mistral 5 Nano & Flash; [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md)), `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert` GGUF; `hf-to-gguf` still refuses `eurobert`; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md); see below).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -95,6 +95,10 @@ Heads:
   modules with the KPool indexer, including GLM-5.4 query-LoRA, partial RoPE and `index_kpool = 1`
   support. On `glm_loop`, `L` is the physical layer count. Files whose `nextn` tensors were
   stripped load without a head. [GLM-5 contract](FP_CONTRACT_GLM5.md)
+- NemoChonk (`nemochonk`): optional inline `blk.{layers}` (`nextn_predict_layers in {0, 1}`, plain
+  single-stream Sparse-MQA + 2-matrix MoE with REAP-safe MTP expert count, `NEMO_MTP_DEFAULT_K = 3`,
+  `0-ULP` Exact parity with `gdp_with_steps` rollback, and `"mtp_nemochonk"` slot persistence;
+  [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md) §5.1).
 
 DeepSeek-family heads:
 - Module 0 reads `eh_proj([enorm(embed(t_{i+1})); hnorm(h_i)])` with `h_i` the main model's hidden
@@ -118,7 +122,7 @@ DeepSeek-family heads:
 - `generate` decodes without MTP when the cache already holds context, with `--kv-window`, or with
   dynamic-NTK RoPE (the MTP state could not follow the cache).
 
-For Qwen4, DeepSeek2, and GLM-5 `generate`, adaptive depth starts with a 16-verify-step
+For Qwen4, DeepSeek2, GLM-5, and NemoChonk `generate`, adaptive depth starts with a 16-verify-step
 warmup at the configured cap, subject to cache and output limits. It then compares the
 rolling acceptance EMA (`alpha = 0.1`) to `--mtp-min-accept P` (default `0.12`, range
 `[0, 1]`). Below `P`, a backed-off request probes once every 32 undrafted tokens. At or
@@ -138,8 +142,8 @@ same graph as `--draft-model`'s `--draft-p-min`); the comparison is strict, so a
 `P` stays, and a NaN row (all `-inf`, a `+inf`, or NaN) does not stop the draft. Grammar-forced
 tokens have no logits and stay. `P` is in `[0, 1]` (anything else is refused at startup). `0.0`
 skips the probability path, so drafts are identical to not passing it. It applies to the
-single-slot MTP path (Qwen4, DeepSeek2 and GLM-5 heads, through `mtp::pick_draft_token_with_arrays`)
-and the per-slot DeepSeek2 / Glm5Next drafts of a batched `B >= 2` chunk; the batched Qwen4 `B >= 2`
+single-slot MTP path (Qwen4, DeepSeek2, GLM-5, and NemoChonk heads, through `mtp::pick_draft_token_with_arrays`)
+and the per-slot DeepSeek2 / Glm5Next / NemoChonk drafts of a batched `B >= 2` chunk; the batched Qwen4 `B >= 2`
 path (`Qwen4MtpHead::propose_draft_batch_with_head`) does not read it.
 
 ### Target-conditioned sidecar draft heads (`draft-train`, `--draft-head`)

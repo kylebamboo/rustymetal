@@ -22,7 +22,7 @@ documented in §3–§5 and §7.
 - **Header-driven per-block schedule:** The GGUF loader sets `layers = block_count - nextn_predict_layers`
   and requires `layers > 0`. Each trunk block `i in 0..layers` has:
   - Mixer kind: `Gdp` iff `head_count_kv[i] == 0`, else `SparseMqa` (`head_count_kv[i] == 1`,
-    uniform `head_count[i] == num_heads`).
+    uniform positive `head_count[i] == num_heads`; `head_count[i] == 0` or mismatch fails closed).
   - Optional FFN (`Option<NemoChonkFfnKind>`):
     - `None` (mixer-only) when `feed_forward_length[i] == 0 && expert_feed_forward_length[i] == 0`.
     - `Some(Dense(ff))` when `feed_forward_length[i] > 0 && expert_feed_forward_length[i] == 0`.
@@ -31,12 +31,15 @@ documented in §3–§5 and §7.
       `"nemochonk: block {i} invalid FFN schedule: {reason}"`.
   - Inline MTP (`nextn_predict_layers in {0, 1}`): `0` leaves `mtp = None`; `> 1` fails closed with
     `"nemochonk: unsupported nextn_predict_layers {n} (expected 0 or 1)"`. When `1`, `blk.{layers}`
-    must be Sparse-MQA + MoE (`head_count_kv[il] == 1`, `head_count[il] == num_heads`,
-    `feed_forward_length[il] == 0`, `expert_feed_forward_length[il] > 0`), else fails closed with
+    must be Sparse-MQA + MoE (`head_count_kv[il] == 1`, `num_heads > 0`, `num_kv_heads == 1`,
+    `head_count[il] == num_heads`, `feed_forward_length[il] == 0`,
+    `expert_feed_forward_length[il] > 0`), else fails closed with
     `"nemochonk: MTP block {il} must be Sparse-MQA + MoE"`. MTP expert count is derived from
     `blk.{il}.ffn_up_exps.weight` `dims[2]` (cross-checked against `ffn_down_exps`, `ffn_gate_inp`,
     `exp_probs_b.bias`, and optional `nemochonk.mtp.expert_count`, never trunk `expert_count`, for
-    REAP compatibility).
+    REAP compatibility). MTP `expert_used_count` reads per-layer `nemochonk.expert_used_count[il]`
+    directly (falling back to trunk `num_experts_per_tok` only when absent) and fails closed if
+    `mtp_used == 0 || mtp_used > mtp_experts`.
 
 ---
 
@@ -269,6 +272,16 @@ In `ExecMode::Exact` (Tier 2), `NemoChonkMtpHead` forward, chained `depth = 3`, 
 mismatched MTP expert counts, and end-to-end speculative decode (`MtpHeadRef::generate_with_sampler_in`,
 exercising `gdp_with_steps` rollback + MQA/DSA truncation) match CPU and unaccelerated token-by-token
 decode **`0-ULP`** (`to_bits()`).
+
+**Slot persistence (`"mtp_nemochonk"`):** `MtpState::NemoChonk` serializes `len`, optional `K`/`V`,
+and optional `idx_k` under section `"mtp_nemochonk"` (`serve/slot_store.rs` decodes or cleanly drops
+it when `mtp_cfg.is_none()`). `NemoChonkMtpState::read_state` refuses `--kv-window` / `--kv-quant`
+overrides (`Error::Unsupported`) and fails closed with `Error::Format` on any shape/dtype invariant
+violation: `len == 0` must carry neither `kv` nor `idx_k`; `len > 0` requires both `K` and `V` of
+rank 4 with matching shapes `[B >= 1, 1, cap >= len, D > 0]` and matching dtypes, plus `idx_k` of
+rank 3 `F32` with shape `[B, cap >= len, D_idx > 0]` matching batch `B`. Trunk weight accounting
+(`NemoChonkExtra::arrays`) excludes inline MTP weights, which are walked separately by
+`mtp::weights::head_arrays` to avoid double counting.
 
 ---
 

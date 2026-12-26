@@ -16,7 +16,7 @@ Code: `crates/rustymetal/src/serve/{slot_store,disk_cache,ctx_shift}.rs`,
   501 without `--slot-save-path`.
 - Saved: the slot's token ids, its full KV cache (K/V rows exactly as stored, i.e. bf16/f16/f32
   or packed `--kv-quant` rows), recurrent / conv / Qwen4 indexer / MLA states, and the MTP
-  state (Qwen4, DeepSeek2 / GLM, GLM-5). Direct restore preserves the stored KV
+  state (Qwen4, DeepSeek2 / GLM, GLM-5, NemoChonk). Direct restore preserves the stored KV
   bits. For the supported legacy protected TQ4 layouts, restore can rebuild the
   KV cache by replaying the saved tokens using the current layout. A later request
   whose prompt extends the restored tokens can reuse them. Hybrid models also get
@@ -58,8 +58,8 @@ file, and the last successful rename wins when writers target the same destinati
 or renaming fails, the writer attempts to remove its temporary file.
 
 `"RMXKVST\0"`, `u32` version, kind (`slot`, `prompt`, `prompt-exact`), fingerprint, token
-ids, tagged sections (`kv`, and `mtp` / `mtp_ds2` / `mtp_glm5` for the Qwen4 / DeepSeek2-GLM /
-GLM-5 MTP state; a reader refuses unknown tags), trailing 64-bit checksum
+ids, tagged sections (`kv`, and `mtp` / `mtp_ds2` / `mtp_glm5` / `mtp_nemochonk` for the Qwen4 /
+DeepSeek2-GLM / GLM-5 / NemoChonk MTP state; a reader refuses unknown tags), trailing 64-bit checksum
 (corrupt or truncated files are refused). The writer (`state_version_for` / `KvCacheConfig::state_version`)
 stores version `3` for sealed Block-H64 KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), version `2` for
 legacy `Tq4` or `TqK8V4`, and version `1` otherwise (`FORMAT_VERSION = 3`). The reader accepts

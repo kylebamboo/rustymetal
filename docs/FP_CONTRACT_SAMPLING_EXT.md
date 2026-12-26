@@ -287,8 +287,8 @@ chunk limits can reduce or skip a draft further.
   then entries in ascending token ID order. Each entry is a one-byte presence marker
   (`0` absent, `1` present), followed for present entries by the length-prefixed token
   bytes. Each length prefix is a little-endian `u64` byte count.
-- The first `min(count, blocks * 64)` IDs select rows in table order. Qwen4 gathers from
-  the model LM head. DeepSeek2 and GLM-5 gather from the first MTP block's head projection
+- The first `min(count, blocks * 64)` IDs select rows in table order. Qwen4 and NemoChonk gather
+  from the model LM head. DeepSeek2 and GLM-5 gather from the first MTP block's head projection
   when present, otherwise from the model LM head. The gather materializes dense or packed
   quantized planes and optional biases once, without dequantizing or requantizing weights.
 - On eligible greedy draft rows, argmax runs over the projected subset and the index maps
@@ -307,7 +307,7 @@ chunk limits can reduce or skip a draft further.
 
 ## 5. MTP depth in generate
 
-Qwen4, DeepSeek2, and GLM-5 use the single-request rolling acceptance ladder in
+Qwen4, DeepSeek2, GLM-5, and NemoChonk use the single-request rolling acceptance ladder in
 `generate`. The CLI and threshold-aware generation APIs require
 `--mtp-min-accept` in `[0, 1]`. The default is `0.12`.
 

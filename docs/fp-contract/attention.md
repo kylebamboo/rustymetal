@@ -144,7 +144,7 @@ See [the validator and encoder](../../crates/rustymetal/src/eval/fast_qkv_rope.r
   `T >= T1_QKV_NORM_ROPE_MIN_T` (`2`). Shorter sequences use the unfused preparation path.
   The direct `Array::try_fast_qkv_rms_norm_rope` builder accepts `T = 1` for otherwise
   eligible inputs. The generic attention path also requires Q and K norms, no output gate,
-  and no query temperature. Gemma 4 disables this fusion for pre-MLP probes. Its shared-KV
+  no active sparse sealed KV step (`!cache.dyadic_step(t)`), and no query temperature. Gemma 4 disables this fusion for pre-MLP probes. Its shared-KV
   layers fuse Q only, and its non-shared layers fuse Q/K plus unit V RMSNorm.
   The uncached generic decoder also uses eligible Fast QKV preparation and residual
   fusions. Its attention still calls `AttnImpl::Exact`. Generic activation checkpoint

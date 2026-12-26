@@ -205,12 +205,18 @@ and 2048 sealed blocks is at most 16 MiB. The sealed T2 contract above still app
 
 The opt-in `DyadicLayerState::try_decode_metal` API consumes committed GPU
 sealed planes and evaluates the Metal output eagerly. Model-forward integration
-below shares the same encoder without eager evaluation; CLI wiring remains separate. It
+below shares the same encoder without eager evaluation, and CLI / serve / router
+wiring exposes it via `--kv-sparse-top-k N` / `kv_sparse_top_k`
+([CLI reference](../CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)). It
 uses the caller's attention scale for both the
 score and the `0.5 * scale^2` variance factor. The T0 convenience entry point
 uses `rsqrt(D)`; its scaled entry point uses the caller's scale. Both consume
 pre-RoPE queries and the same physical positions, sealed block IDs, and
-sequence-owned metadata.
+sequence-owned metadata. `DyadicLayerState` precomputes the host RoPE pair table
+(`route_rope`) once at construction and caches the packed GPU forest buffer
+(`gpu_moments`, keyed by sealed block count) across non-seal tokens, invalidating
+it when new blocks are sealed or on route reset and accounting for both in
+`heap_bytes()`.
 
 The Metal schedule uses an F32 scale and mass per query head and at most 17
 active summary nodes. Each SIMD group owns one H64 block of channels, with
@@ -218,8 +224,9 @@ two channels per lane. Rotary phases use precise Metal sine and cosine. Selected
 keys score against the query at its physical position, equivalently to relative
 RoPE against pre-RoPE keys. It keeps V means and dyadic summary values in the
 unrotated accumulator and packed V residuals in the H64 accumulator. After
-streaming each node's selected intersection, it subtracts those moments in
-registers. A completely selected node contributes no summary. The final
+streaming each node's selected intersection, it skips Chan subtraction when no
+blocks in the node were selected (`taken == 0u`) and otherwise subtracts those
+moments in registers. A completely selected node contributes no summary. The final
 output inverse-transforms the packed V accumulator once. Any active non-finite
 operand or score poisons that query row with the dtype's canonical NaN.
 
@@ -243,11 +250,14 @@ committed packed planes (`qs`, `meta`, or `blk_mean`), Gemma 4 forwards with non
 `img_spans`, and the default cache (`dyadic_sparse = None`). Hybrid sliding-window layers retain
 their existing 16-bit ring schedule.
 
-Sparse decode routes from pre-RoPE Q. Partial rotary layouts keep their
+Sparse decode routes from pre-RoPE Q (and generic Q/K-norm attention skips
+`try_fast_qkv_rms_norm_rope_if_eligible` when `cache.dyadic_step(t)` is true so
+pre-RoPE queries stay available). Partial rotary layouts keep their
 nonrotary features, YaRN scales rotary Q features by its attention factor,
 and Mistral3 applies its query temperature. Gemma 4 uses its global rotary
 frequencies and unit attention scale. Shared Gemma layers reuse the donor's
-sketches and moments and keep separate route histories. Muse uses NoPE for
+sketches, host forest moments, and cached GPU moments buffer while keeping
+separate route histories. Muse uses NoPE for
 global layers and applies its attention gate after the sparse output (skipping
 fused gated decode on sparse steps).
 
@@ -261,15 +271,16 @@ from checkpoints, the v3 wire format, and `model_fingerprint` (which matches
 `dyadic_sparse = None`). Rollback (`rollback`, `restore_graph_undo`), cache
 reset, `read_state_versioned`, and imported/adopted shared prefixes discard the
 metadata. A positive rewind through the tail (`0 < keep < len`) preserves the
-packed summaries and resets route history; rewinding to `0` discards all
-metadata.
+packed host summaries while resetting route history and clearing `gpu_moments`;
+rewinding to `0` discards all metadata.
 
 **Fail-closed refusals:**
 - Cache creation (`DyadicCache::for_model`, before `KvCacheConfig::validate`): refuses
   Inkling 2 (`Error::Unsupported`: relative-bias attention), non-sealed `quant` or models failing
   `supports_sealed` (`Error::Unsupported`), `exec_mode != ExecMode::Fast || device != Device::Gpu`
   (`Error::Unsupported`), `Scaling::Dynamic` NTK RoPE (`Error::Unsupported`), and non-finite or
-  non-positive rotary attention factors or invalid Gemma 4 global frequency divisors
+  non-positive rotary attention factors, invalid Gemma 4 global frequency divisors, or invalid
+  rotary frequencies/dims validated upfront via `DyadicRope::try_new`
   (`Error::InvalidArgument`); `KvCacheConfig::validate` also requires `top_k >= 1` and a sealed
   `quant`.
 - Forward time (`KvCache::check_dyadic_forward`): refuses `!fast` and `has_mm_positions()`

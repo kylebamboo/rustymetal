@@ -7,6 +7,52 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Stored OpenAI Responses continuations, grammar mask cache, and tool-stream parity:
+  - `POST /v1/responses` (`+ /v1/responses/input_tokens`) supports `previous_response_id` and
+    `store` (default `true`) backed by a model-local bounded in-memory `ResponseStore` (`256`
+    entries / `16 MiB` LRU, 128-bit random `resp_<32-hex>` capability IDs, weak Radix/rewind KV
+    anchors with full transcript re-render fallback when evicted, and delta tokenization on eligible
+    ChatML continuations); unknown/expired IDs return `404`.
+  - Grammar caching adds a 16 MiB FIFO token-mask cache keyed by `(trie.id, grammar.id, state_id,
+    vocab_limit)` (`<= 512` IDs sparse, else bitset), canonical JSON Schema keys (preserving
+    `properties` order unless sorted), order-independent composed alternation keys, a request-level
+    `WeakGrammar` tool grammar cache, and raises `--profile code` / `set_grammar_cache_cap` to `128`.
+  - Tool-stream parity coalesces per-index tool deltas into one chunk entry on OpenAI
+    `/v1/chat/completions` (keeping two-phase start + argument deltas on Anthropic and Responses),
+    drops unclosed buffered calls on `length` truncation (`finish_on_length`), emits `15 s` SSE
+    `: keep-alive\n\n` comments during quiet tool streaming, preserves prompt-end rewind
+    checkpoints, and supports structural interleaved thought re-entry after completed tool calls
+    (Qwen XML, GLM, DeepSeek, plus Gemma 4 special-token `<|channel>` re-entry) while keeping GLM
+    special-token triggers and literal `<think>` prose parity.
+    [Serving reference](docs/SERVE_REFERENCE.md#openai-responses-api) ·
+    [Grammar contract](docs/FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset) ·
+    [Tool calling](docs/SERVE_TOOLS.md)
+- Sparse sealed KV CLI / serve wiring and GPU moments reuse:
+  - `--kv-sparse-top-k N` (`--models-config` integer `"kv_sparse_top_k"`, `null` clears an
+    inherited default) wired across `generate`, `serve`, `bench` (refuses `--share`, appends
+    `+sparse(k=N)` to local KV label), `bench-decode`, `bench-long`, `long-context` (refused by
+    `exact`), `eval-ppl` (requires `--prefill-chunk 1` and `-m`), and `kv_quality` (requires
+    `--fast`), with single-model `serve` validating sealed KV support before draft loading and
+    cache setup (preventing MLA auto-bypass).
+  - `DyadicLayerState` caches the packed GPU forest moments buffer (`gpu_moments`, shared with
+    Gemma consumers) and precomputed host RoPE pair prefix (`route_rope`) across non-seal tokens;
+    `flash_decode_dyadic_tq4_t1.metal` skips Chan subtraction for untouched summary nodes
+    (`taken == 0u`); `DyadicCache::for_model` validates RoPE frequencies upfront; and generic
+    Q/K-norm attention skips Fast QKV fusion on sparse steps (`!cache.dyadic_step(t)`).
+    [CLI reference](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference) ·
+    [KV contract](docs/fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode) ·
+    [TQ4 contract](docs/FP_CONTRACT_TQ4.md#7-slice-3-cli--serve-wiring-load-time-policy-mla-auto-bypass--draftmtp-isolation)
+- NemoChonk inline MTP (`blk.{layers}`), REAP-safe loader, 0-ULP speculative decode, and slot
+  persistence (`NemoChonkMtpHead` / `NemoChonkMtpState`):
+  - Loads optional inline `blk.{layers}` (`nextn_predict_layers in {0, 1}`, plain single-stream
+    Sparse-MQA + 2-matrix MoE with zero `hc_*` and zero GDP state, default `NEMO_MTP_DEFAULT_K = 3`),
+    derives REAP-safe MTP expert counts from `blk.{il}.ffn_up_exps.weight` cross-checked against
+    `nemochonk.mtp.expert_count`, enforces fail-closed head/expert schedule checks, accounts for
+    `+1.5 KiB/tok` KV+DSA in `adjust_kv_estimate` without double-counting trunk weights, and
+    persists/validates section `"mtp_nemochonk"` in `slot_store` (`0-ULP` Exact parity with
+    `gdp_with_steps` rollback).
+    [NemoChonk contract](docs/FP_CONTRACT_NEMOCHONK.md#51-inline-multi-token-prediction-mtp--blklayers) ·
+    [KV persistence](docs/SERVE_PERSISTENCE.md#file-format-and-fingerprint)
 - Model-forward dyadic sparse sealed KV cache integration (`KvCacheConfig::dyadic_sparse`):
   routes eligible single-token global decode through the T1 sparse Metal kernel on `Standard`,
   `Qwen35Hybrid`, `MiniCpm5`, `Gemma4` (sharing donor moments/sketches with independent per-consumer

@@ -140,7 +140,7 @@ replica of the tool's arithmetic and file format, unit-tested by `tests/cli_suit
 ```
 cargo run --release -p rustymetal --example eval_ppl -- (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu]
     [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE]
-    [--kv-dtype f32|bf16|f16|default] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--kv-window N [--kv-sinks S]] [--prefill-chunk N]
+    [--kv-dtype f32|bf16|f16|default] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-window N [--kv-sinks S]] [--prefill-chunk N]
     [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap]
     [--offload auto|none|engram|moe|layer] [--mem-budget BYTES | --mem-budget-mib N] [--moe-cache-mib N] [--pin-moe-layers L0,L1]
     [--ple|--shard PATH] [--engram PATH]
@@ -153,6 +153,7 @@ cargo run --release -p rustymetal --example eval_ppl -- (-m MODEL.gguf | --logit
   Fast-vs-Exact quality figure in the docs is README's (Qwen3-8B `Q4_K_M`, 1 020 tokens:
   `|ΔPPL| = 0.00034`, KLD `7.24e-7`, 100 % same top-1).
 - `--f32-residual`: an F16/BF16 file with an f32 residual stream (see "Open issues").
+- `--kv-sparse-top-k N`: opt-in Fast sparse sealed KV decode (requires `-m` rather than `--logits`, `--prefill-chunk 1`, `--kv-quant tq4|tq-k4v2|tq-k3v2`, non-`f32` `--kv-dtype`, and Fast GPU without `--exact`/`--t2`/`--cpu`).
 
 - Without `--kl-divergence`: PPL, printed as llama does (`[i]ppl,` per chunk, then
   `Final estimate: PPL = … +/- …`). `--kl-divergence-base FILE` additionally **writes llama's base

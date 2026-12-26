@@ -95,14 +95,21 @@ and closing tag bytes and whether the opening tag is optional. JSON Schema keys 
 declared `properties` order unless the request pipeline explicitly sorts the tool schema. Composed
 grammar keys are structural and order-independent for alternation branches.
 
-A separate 16 MiB mask cache keys token legality on the vocabulary trie identity, the compiled
-grammar's full interned PDA configuration (including caller stacks), and the logits vocabulary
-limit. It stores up to 512 allowed IDs as a sorted list and larger sets as a bitset. Cache hits
-produce the same keep mask and forced token as a trie walk.
+A separate 16 MiB FIFO mask cache (`grammar/mask_cache.rs`) keys token legality on the vocabulary
+trie identity, the compiled grammar's full interned PDA configuration (including caller stacks),
+and the logits vocabulary limit. It stores up to 512 allowed IDs as a sorted list and larger sets
+as a bitset (skipping entries whose size exceeds the budget). Cache hits produce the same keep
+mask and forced token as a trie walk.
+
+A request-level tool grammar cache (`serve/tools/grammar_cache.rs`) also caches compiled tool
+grammars and their `GrammarActivation` by `(vocab_hash, family, choice, parallel, sha256(tools))`
+using weak grammar handles (`WeakGrammar`), bounded by the active grammar LRU capacity (with up
+to 128 cached vocabulary hashes), so repeated tool-calling requests reuse compiled programs
+without extending their lifetime beyond the process-wide LRU.
 
 The cache starts at 64 entries. Starting a decoder engine using the `code` profile sets the shared
-capacity to 128, evicts excess LRU entries, and attempts to prewarm the built-in JSON object
-grammar. [Serving profiles](SERVE_REFERENCE.md#serving-profiles)
+capacity to 128 (`set_grammar_cache_cap` clamps to `1..=128`), evicts excess LRU entries, and
+attempts to prewarm the built-in JSON object grammar. [Serving profiles](SERVE_REFERENCE.md#serving-profiles)
 
 ---
 
