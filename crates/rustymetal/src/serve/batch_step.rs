@@ -149,7 +149,8 @@ fn run_decode_chunk(
                     spec.depth_cap(max_k, ctx_len, active_slots), mtp_min_accept, crate::mtp::DEFAULT_MTP_DEPTH_FLOOR,
                 )
             });
-            let kd = slot_k.min(rem_budget);
+            let sealed_cap = slot.cache.as_contiguous().and_then(KvCache::max_sealed_verify_draft).unwrap_or(usize::MAX);
+            let kd = slot_k.min(rem_budget).min(sealed_cap);
             if kd > 0
                 && slot.cache.config_chunk().is_none_or(|c| c > kd)
                 && let Some(prev_hc) = slot.mtp_last_hc.clone()
@@ -210,9 +211,11 @@ fn run_decode_chunk(
         )?;
         for (&ppos, draft) in mtp_plan_pos.iter().zip(drafts) {
             plans[ppos].mtp_anchor_committed = true;
-            if !draft.is_empty() {
-                plans[ppos].draft_len = draft.len();
-                plans[ppos].tokens.extend_from_slice(&draft);
+            let max_d = slots[plans[ppos].idx].cache.as_contiguous().and_then(KvCache::max_sealed_verify_draft).unwrap_or(usize::MAX);
+            let take = draft.len().min(max_d);
+            if take > 0 {
+                plans[ppos].draft_len = take;
+                plans[ppos].tokens.extend_from_slice(&draft[..take]);
             }
         }
     }
@@ -229,7 +232,10 @@ fn run_decode_chunk(
         let drafts = super::spec::propose_batch_drafts(spec, stop_ids, vocab_trie, slots, &cands, active_slots)
             .inspect_err(|e| eprintln!("speculative drafting skipped this step: {e}"))
             .unwrap_or_default();
-        for (i, d) in pos.into_iter().zip(drafts) {
+        for (i, mut d) in pos.into_iter().zip(drafts) {
+            if let Some(max_d) = slots[plans[i].idx].cache.as_contiguous().and_then(KvCache::max_sealed_verify_draft) {
+                d.truncate(max_d);
+            }
             plans[i].draft_len = d.len();
             plans[i].tokens.extend(d);
         }
@@ -245,12 +251,18 @@ fn run_decode_chunk(
     let token_slices: Vec<&[u32]> = plans.iter().map(|p| p.tokens.as_slice()).collect();
     let m_tot: usize = token_slices.iter().map(|s| s.len()).sum();
     let all_rows_per_slot: Vec<bool> = plans.iter().map(|p| p.draft_len > 0).collect();
+    let verify_rows: Vec<usize> = plans
+        .iter()
+        .map(|p| if p.draft_len > 0 { p.tokens.len() } else { 0 })
+        .collect();
     let all_logits = {
         let adapters: Vec<_> = plan_indices.iter().map(|&i| slots[i].lora.clone()).collect();
         let mut chunk_caches = collect_mut_caches(slots, &plan_indices)?;
-        super::lora_set::forward_batch_by_adapter(
-            model, &adapters, &token_slices, &mut chunk_caches, any_spec, &all_rows_per_slot,
-        )?
+        KvCache::try_with_sealed_verify_batch(&mut chunk_caches, &verify_rows, |caches| {
+            super::lora_set::forward_batch_by_adapter(
+                model, &adapters, &token_slices, caches, any_spec, &all_rows_per_slot,
+            )
+        })?
     };
     let mut batch_hcs: Vec<Option<Array>> = Vec::with_capacity(plans.len());
     for p in &plans {

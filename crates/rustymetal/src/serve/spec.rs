@@ -454,7 +454,8 @@ impl SpecCtx<'_> {
             SpecSource::Ngram => (self.cfg.ngram_draft_max, &mut act.spec_stats.ngram_depth),
         };
         let chunk_cap = slot.cache.as_contiguous().and_then(|c| c.forward_chunk()).map_or(usize::MAX, |c| c.saturating_sub(1));
-        let cap = self.depth_cap(requested, slot.cache.len(), active_slots).min(rem - 1).min(chunk_cap);
+        let sealed_cap = slot.cache.as_contiguous().and_then(KvCache::max_sealed_verify_draft).unwrap_or(usize::MAX);
+        let cap = self.depth_cap(requested, slot.cache.len(), active_slots).min(rem - 1).min(chunk_cap).min(sealed_cap);
         let k = depth.effective_depth_with_cap(cap, self.min_accept, crate::mtp::DEFAULT_MTP_DEPTH_FLOOR);
         if k == 0 {
             depth.note_undrafted_token();

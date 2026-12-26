@@ -124,7 +124,7 @@ impl LlamaModel {
             let mut rows = Vec::with_capacity(b);
             for (s, &toks) in slot_tokens.iter().enumerate() {
                 let last_only = all_rows_per_slot.is_some_and(|f| !f[s]);
-                let res = if capture_spec_steps {
+                let res = if capture_spec_steps && !(caches[s].is_sealed() && last_only) {
                     caches[s].forward_speculative_with_last_only(self, toks, last_only)
                 } else {
                     self.forward(toks, caches[s], last_only)

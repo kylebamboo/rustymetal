@@ -9,10 +9,14 @@ use reference::tq4::{BLOCK, CodeWidth, SEAL_ROWS, SINK_ROWS, TAIL_ROWS};
 pub(crate) mod ops;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod verify_tests;
 
 pub(crate) const ERR_SEALED_REWIND: &str = "KV rewind target precedes the sealed KV tail";
 pub(crate) const ERR_SEALED_PAGED: &str = "sealed KV is unavailable in paged pools";
 pub(crate) const ERR_SEALED_VERIFY: &str = "sealed KV verification supports at most 16 rows";
+pub(crate) const SEALED_VERIFY_MAX_ROWS: usize = TAIL_ROWS - SEAL_ROWS;
+const _: () = assert!(SEALED_VERIFY_MAX_ROWS == 16);
 
 /// One RNE 16-bit sink and tail store surrounding append-only sealed SoA planes.
 #[derive(Clone, Debug)]
@@ -204,7 +208,7 @@ pub(crate) fn append(
     if heads == 0 || heads >= 65_536 || rows == 0 {
         return Err(Error::InvalidArgument("sealed KV requires 1..=65535 heads and at least one row".into()));
     }
-    if cache.in_spec_verify && rows > 16 {
+    if cache.in_spec_verify && rows > SEALED_VERIFY_MAX_ROWS {
         return Err(Error::Unsupported(ERR_SEALED_VERIFY.into()));
     }
     let old = cache.layers[i].as_ref();
@@ -401,45 +405,129 @@ impl SealedPlane {
     }
 }
 
+struct SealedVerifyGuard<'a> {
+    cache: &'a mut KvCache,
+    prev: bool,
+}
+
+impl Drop for SealedVerifyGuard<'_> {
+    fn drop(&mut self) {
+        if self.prev {
+            self.cache.in_spec_verify = true;
+        } else {
+            self.cache.exit_sealed_verify();
+        }
+    }
+}
+
+struct SealedVerifyBatchGuard<'a, 'b> {
+    caches: &'a mut [&'b mut KvCache],
+    prev: Vec<bool>,
+}
+
+impl Drop for SealedVerifyBatchGuard<'_, '_> {
+    fn drop(&mut self) {
+        for (cache, prev) in self.caches.iter_mut().zip(self.prev.iter().copied()) {
+            if prev {
+                cache.in_spec_verify = true;
+            } else {
+                cache.exit_sealed_verify();
+            }
+        }
+    }
+}
+
 impl KvCache {
-    pub(in crate::kvcache) fn with_sealed_verify<T>(
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.config().quant.is_some_and(KvQuant::is_sealed)
+    }
+
+    /// Maximum draft tokens per speculative verification pass (`1 + draft_len <= 16` rows) for
+    /// sealed caches; `None` when the cache is unsealed.
+    pub(crate) fn max_sealed_verify_draft(&self) -> Option<usize> {
+        self.is_sealed().then_some(SEALED_VERIFY_MAX_ROWS - 1)
+    }
+
+    /// Validate `rows <= 16`, normalize any committed `>= 64`-row tail block before draft rows are
+    /// appended, and arm `in_spec_verify = true`. Returns `true` when sealed-verify mode was armed.
+    pub(crate) fn enter_sealed_verify(&mut self, rows: usize) -> Result<bool> {
+        if !self.is_sealed() {
+            return Ok(false);
+        }
+        if rows > SEALED_VERIFY_MAX_ROWS {
+            return Err(Error::Unsupported(ERR_SEALED_VERIFY.into()));
+        }
+        // Normalize committed blocks before any draft rows are visible to the cache.
+        let replacements = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, layer)| match layer {
+                Some((KvPlane::Sealed(k), KvPlane::Sealed(v))) if k.logical_tail_len(self.len) >= SEAL_ROWS => {
+                    Some((i, k, v))
+                }
+                _ => None,
+            })
+            .map(|(i, k, v)| -> Result<_> {
+                let (mut k, mut v) = (k.clone(), v.clone());
+                let layer = u32_of(i, "kv_source_layer")?;
+                let kt = k.tail.try_slice(2, 0, k.logical_tail_len(self.len))?;
+                let vt = v.tail.try_slice(2, 0, v.logical_tail_len(self.len))?;
+                k.seal_prefix(self, &kt, SEAL_ROWS, layer, false)?;
+                v.seal_prefix(self, &vt, SEAL_ROWS, layer, true)?;
+                Ok((i, (KvPlane::Sealed(k), KvPlane::Sealed(v))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (i, pair) in replacements {
+            self.layers[i] = Some(pair);
+        }
+        self.in_spec_verify = true;
+        Ok(true)
+    }
+
+    pub(crate) fn exit_sealed_verify(&mut self) {
+        self.in_spec_verify = false;
+    }
+
+    pub(crate) fn with_sealed_verify<T>(
         &mut self,
         rows: usize,
         run: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if self.config().quant.is_some_and(KvQuant::is_sealed) {
-            if rows > 16 {
+        let prev = self.in_spec_verify;
+        let guard = SealedVerifyGuard { cache: self, prev };
+        guard.cache.enter_sealed_verify(rows)?;
+        run(guard.cache)
+    }
+
+    /// Arm sealed-verify mode on every cache whose `verify_rows[i] > 0`, normalizing any committed
+    /// `>= 64`-token tail blocks first, and unconditionally restore `in_spec_verify` on all caches
+    /// when `run` returns, errors, or unwinds.
+    pub(crate) fn try_with_sealed_verify_batch<T>(
+        caches: &mut [&mut KvCache],
+        verify_rows: &[usize],
+        run: impl FnOnce(&mut [&mut KvCache]) -> Result<T>,
+    ) -> Result<T> {
+        if caches.len() != verify_rows.len() {
+            return Err(Error::InvalidArgument(format!(
+                "sealed KV verify batch length mismatch ({}, {})",
+                caches.len(),
+                verify_rows.len()
+            )));
+        }
+        for (cache, &rows) in caches.iter().zip(verify_rows) {
+            if rows > SEALED_VERIFY_MAX_ROWS && cache.is_sealed() {
                 return Err(Error::Unsupported(ERR_SEALED_VERIFY.into()));
             }
-            // Normalize committed blocks before any draft rows are visible to the cache.
-            let replacements = self
-                .layers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, layer)| match layer {
-                    Some((KvPlane::Sealed(k), KvPlane::Sealed(v))) if k.logical_tail_len(self.len) >= SEAL_ROWS => {
-                        Some((i, k, v))
-                    }
-                    _ => None,
-                })
-                .map(|(i, k, v)| -> Result<_> {
-                    let (mut k, mut v) = (k.clone(), v.clone());
-                    let layer = u32_of(i, "kv_source_layer")?;
-                    let kt = k.tail.try_slice(2, 0, k.logical_tail_len(self.len))?;
-                    let vt = v.tail.try_slice(2, 0, v.logical_tail_len(self.len))?;
-                    k.seal_prefix(self, &kt, SEAL_ROWS, layer, false)?;
-                    v.seal_prefix(self, &vt, SEAL_ROWS, layer, true)?;
-                    Ok((i, (KvPlane::Sealed(k), KvPlane::Sealed(v))))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for (i, pair) in replacements {
-                self.layers[i] = Some(pair);
-            }
-            self.in_spec_verify = true;
         }
-        let result = run(self);
-        self.in_spec_verify = false;
-        result
+        let prev: Vec<bool> = caches.iter().map(|c| c.in_spec_verify).collect();
+        let guard = SealedVerifyBatchGuard { caches, prev };
+        for (cache, &rows) in guard.caches.iter_mut().zip(verify_rows) {
+            if rows > 0 {
+                cache.enter_sealed_verify(rows)?;
+            }
+        }
+        run(guard.caches)
     }
 
     pub(in crate::kvcache) fn rewind_sealed_planes(&mut self, keep: usize) {

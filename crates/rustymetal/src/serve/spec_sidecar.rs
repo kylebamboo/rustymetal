@@ -133,7 +133,7 @@ pub(super) fn verify(
         let all_logits = if sidecar.is_some() {
             cache.forward_speculative(model, &verify_in)?
         } else {
-            model.forward(&verify_in, cache, false)?
+            cache.with_sealed_verify(verify_in.len(), |cache| model.forward(&verify_in, cache, false))?
         };
         let hidden = if sidecar.is_some() {
             cache.take_mtp_hidden()

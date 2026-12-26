@@ -19,6 +19,7 @@ mod persist;
 mod profile_tune_boundaries;
 mod profiles;
 mod radix;
+mod sealed_spec;
 mod spec;
 mod tool_families;
 mod tool_messages;
