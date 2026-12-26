@@ -87,7 +87,7 @@ advanced / research options:
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
-  --paged-kv                       Block-paged KV cache scheduler (Exact mode only; dense, tq4, or tq-k8v4)
+  --paged-kv                       Block-paged KV cache scheduler (Fast GPU or Exact/CPU; --attn exact; dense, tq4, or tq-k8v4)
   --mtp[=K], --no-mtp              MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 / NemoChonk heads
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
   --mtp-model PATH                 External NemoChonk MTP sidecar GGUF (mutually exclusive with inline MTP,

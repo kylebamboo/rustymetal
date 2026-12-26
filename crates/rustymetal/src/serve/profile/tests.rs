@@ -284,3 +284,88 @@ fn context_shift_blocks_tuned_tq4() {
     assert!(apply_tuned_serve_knobs(&mut cfg, &knobs, ExplicitServeFlags::default(), caps).is_empty());
     assert_eq!(cfg.kv_config.quant, None);
 }
+
+#[test]
+fn paged_kv_blocks_tuned_flash_attn() {
+    use super::{
+        ExplicitServeFlags, apply_resolved_serve_tune_profile, supports_flash_attention,
+    };
+    use crate::nn::{Config, Embedding, Linear, LlamaModel, RmsNorm};
+    use crate::preflight::autotune::{AppliedServeTuneEntry, TunedServeKnobs};
+    use crate::serve::ServeConfig;
+    use crate::serve::paged::validate_paged_kv_config;
+    use crate::{Array, AttnImpl, Device, Dtype, ExecMode, MatmulImpl, T1Thresholds};
+    use std::path::Path;
+
+    let weight = Array::from_slice(&[0.0f32], &[1, 1], Device::Cpu).unwrap().try_astype(Dtype::F16).unwrap();
+    let mut model = LlamaModel {
+        config: Config {
+            hidden_size: 256, num_layers: 1, num_heads: 4, num_kv_heads: 2, head_dim: 64,
+            intermediate_size: 1, vocab_size: 1, rms_norm_eps: 1e-5, rope_theta: 1e4,
+            rope_scaling: crate::rope::Scaling::None, tie_word_embeddings: Some(true),
+            quantization: None, moe: None, hybrid: None, language_model_prefix: false,
+            layer_attn: None, attn_temp_scale: None, sliding_window: None,
+        },
+        embed: Embedding(Linear::Dense { w: weight.clone(), bias: None }, false),
+        layers: Vec::new(), norm: RmsNorm::new(weight, 1e-5), lm_head: None,
+        device: Device::Gpu, adapter: None, attn_impl: AttnImpl::Exact,
+        matmul_impl: MatmulImpl::Exact, exec_mode: ExecMode::Fast, install_in_progress: false,
+        steer: None, decoder_prefix: "model.".into(), lm_head_prefix: "lm_head".into(),
+        qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None, deepseek2: None,
+        glm5: None, gpt_oss: None, nemotron_h: None, nemochonk: None, nanbeige: None,
+        deepseek41: None, f32_residual: false, checkpoint_every: 0, media: None,
+        sampling_arch: None, source_dir: None, max_position_embeddings: None,
+        pooling_type: None, w0_identity: None, wsp_mutated: false, wsp_patch_digest: None,
+        wsp_edit_epoch: 0,
+    };
+    let mut cfg = ServeConfig { paged_kv: true, ..ServeConfig::default() };
+    let orig_slots = cfg.slots;
+    assert!(
+        supports_flash_attention(&model, &crate::kvcache::resolve_kv_config(&model, cfg.kv_config).0),
+        "test fixture must admit flash attention so the paged_kv guard is genuinely exercised"
+    );
+
+    let custom_t1 = T1Thresholds { t1_gemm_min_m: 12, ..T1Thresholds::DEFAULT };
+    let entry = AppliedServeTuneEntry {
+        t1_thresholds: custom_t1,
+        serve_knobs: Some(TunedServeKnobs {
+            attn: Some(AttnImpl::Flash),
+            slots: Some(8),
+            ..Default::default()
+        }),
+        notice: None,
+        applied: true,
+        bypassed: false,
+    };
+    let notice = apply_resolved_serve_tune_profile(
+        entry.clone(),
+        Path::new("/nonexistent/model.gguf"),
+        &mut model,
+        &mut cfg,
+        ExplicitServeFlags::default(),
+    )
+    .expect("applied tune profile must emit provenance notice");
+
+    assert_eq!(model.attn_impl, AttnImpl::Exact);
+    assert_eq!(cfg.slots, orig_slots);
+    assert_eq!(cfg.t1_thresholds, custom_t1);
+    assert!(notice.contains("t1=custom"), "expected custom t1 in notice: {notice}");
+    assert!(notice.ends_with("serve_knobs: none)"), "expected serve_knobs: none in notice: {notice}");
+    assert!(
+        validate_paged_kv_config(&cfg, model.attn_impl, model.exec_mode, model.device, false, false, false).is_ok()
+    );
+
+    // Positive control: without paged_kv, the same entry applies both slots and flash attn.
+    let mut cfg_contig = ServeConfig::default();
+    let notice_contig = apply_resolved_serve_tune_profile(
+        entry,
+        Path::new("/nonexistent/model.gguf"),
+        &mut model,
+        &mut cfg_contig,
+        ExplicitServeFlags::default(),
+    )
+    .expect("applied tune profile must emit provenance notice");
+    assert_eq!(model.attn_impl, AttnImpl::Flash);
+    assert_eq!(cfg_contig.slots, 8);
+    assert!(notice_contig.contains("attn=flash"), "{notice_contig}");
+}

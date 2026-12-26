@@ -253,6 +253,7 @@ fn apply_resolved_knobs(
         let mut applied = apply_tuned_serve_knobs(cfg, knobs, explicit, caps);
         if let (Some(attn), Some(tuned)) = (attn, knobs.attn)
             && !cfg.embeddings_only
+            && !cfg.paged_kv
             && !explicit.low_mem
             && !cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN)
             && (tuned == AttnImpl::Exact

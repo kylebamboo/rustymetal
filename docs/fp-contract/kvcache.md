@@ -713,8 +713,9 @@ model returns `"paged_kv: model has recurrent state; paged KV is not supported"`
 `ERR_SWA_WINDOW_SHIFT`. Affine quantisation, sealed KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), unresolved `Auto`,
 a window, sinks, and a non-full model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse,
 DeepSeek2, Nanbeige, populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`
-(and sealed plane helpers return `ERR_SEALED_PAGED`). Dense `attend_planes_with_views` requires both
-`AttnImpl::Exact` and `ExecMode::Exact`; paged TQ4 refuses `AttnImpl::Flash` unless `ExecMode::Fast`
+(and sealed plane helpers return `ERR_SEALED_PAGED`). `attend_planes_with_views` supports `ExecMode::Fast` on
+GPU (dense via `FastKvAttentionPaged` below, and paged `Tq4`/`TqK8V4`/boundary-Q8 via the T1 paged path) and
+`ExecMode::Exact` (GPU or CPU); it refuses `AttnImpl::Flash` unless `ExecMode::Fast` on GPU
 (`"paged_kv: attention impl Flash is not supported (exact only)"`). `offload::cli::resolve_kv_at_load_for_paged`
 with `paged_kv = true` refuses `--kv-sparse-top-k` and quant modes outside `{none, tq4, tq-k8v4}` and bypasses
 the automatic `Tq4 -> SealedTq4` upgrade so `PagedKvPool` keeps legacy `Tq4` / `TqK8V4` and honors
@@ -724,8 +725,9 @@ additionally refuse `--embeddings`, `--attn flash`, `--low-mem`, `--context-shif
 residual steering, and bidirectional encoders.
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,
-affine-quantised, hybrid/recurrent, or Fast-tier dense paged KV; 0-ULP of paged `Tq4` / `TqK8V4` attention against
-contiguous attention; 0-ULP of `gather_layer` against the pre-quant activation.
+affine-quantised, or hybrid/recurrent paged KV; Exact/CPU `AttnImpl::Flash` paged KV; 0-ULP of Fast-tier paged
+attention against Exact attention; 0-ULP of paged `Tq4` / `TqK8V4` attention against contiguous attention;
+0-ULP of `gather_layer` against the pre-quant activation.
 
 **Evidence (paged pool):** `rustymetal/tests/kvcache/paged_batch_decode/paged_kv_core.rs` (0-ULP GPU == CPU == contiguous
 `try_kv_attention` with permuted block IDs, CoW forks, NaN tail rows, and non-contiguous index views; ragged batched decode

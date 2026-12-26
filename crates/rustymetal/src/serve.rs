@@ -163,7 +163,7 @@ pub struct ServeConfig {
     pub sampling_defaults: SamplingDefaults,
     /// Causal zero-KV embeddings-only mode (`--embeddings` / `--embedding`).
     pub embeddings_only: bool,
-    /// Block-paged KV cache scheduler (`--paged-kv`, Exact mode only).
+    /// Block-paged KV cache scheduler (`--paged-kv`, Fast GPU or Exact/CPU).
     pub paged_kv: bool,
     #[doc(hidden)]
     pub paged_kv_test_blocks: Option<usize>,
