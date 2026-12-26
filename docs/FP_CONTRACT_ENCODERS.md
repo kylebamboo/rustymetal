@@ -23,8 +23,28 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md) and extends [FP_CONTRACT_BERT.md](FP_CO
 - **ModernBERT (`BertArch::ModernBert`):** Pre-LayerNorm with zero bias (`norm_bias = false`), layer 0 skips `attn_norm` (identity after `embeddings.norm`), `final_norm` after the last layer. Layer `i` uses global attention (`AttnMask::None`, `global_rope_theta`) iff `i % global_attn_every_n_layers == 0`, otherwise local bidirectional SWA (`half_window = local_attention / 2`, `local_rope_theta`). FFN is `GeGlu` (`Wi` `[2*I, D]`, `gate_first = true`: `gelu_erf(first_half) * second_half`).
 - **Jina-BERT v2 (`BertArch::JinaBertV2`):** Post-LayerNorm, symmetric bidirectional ALiBi bias `bias[0, h, i, j] = (-m_h) * |i - j|` (built on the device from the `H` slopes and a `[T, T]` distance table) with standard Press et al. slopes `m_h` (`2^(-8/n * i)` for largest power-of-two `n <= H`, interleaved extra slopes `2^(-4/n * (2k+1))`), and `GeGlu` (`gated_layers` `[2*I, D]`, `gate_first = true`: `gelu(first_half) * second_half`, as `JinaBertGLUMLP`). GGUF (`jina-bert-v2`): `ffn_up` holds the fused `gated_layers`; files that split it carry `ffn_gate` (first half) + `ffn_up` (second half), fused back in that order. GGUF activations use the `tanh` GELU, as every GGUF encoder here.
 - **NeoBERT (`BertArch::NeoBert`):** Pre-RMSNorm (`Prim::RmsNorm`), `final_norm` (`layer_norm`), bidirectional `AttnMask::None`. The fused `qkv` `[3 * D, D]` is split per head as the model code does (`qkv(x).view(B, T, H, 3 * hd).chunk(3, -1)`: rows `[H, 3, hd]`), RoPE rotates adjacent pairs (`view_as_complex` on `reshape(.., -1, 2)`, `rope_interleaved = true`), and the FFN is xformers SwiGLU: `w12` = `[w1; w2]` (or `w1`, `w2` apart), `silu(w1 x) * (w2 x)`, `w3` out. Checkpoints saved from `NeoBERTLMHead` (`model.` prefix, `decoder.*` head) load too. SafeTensors only.
-- **EuroBERT (`BertArch::EuroBert`):** Pre-RMSNorm, NeoX (`rotate_half`) RoPE with GQA, SwiGLU FFN (`gate_proj` / `up_proj` / `down_proj`), `final_norm`, bidirectional `AttnMask::None`. GGUF load (`general.architecture = "eurobert"`, `BertModel::from_gguf`) maps `token_embd` to `embed_tokens` and `output_norm` to `norm`, and layer stems `attn_q` / `attn_k` / `attn_v` / `attn_output` / `ffn_gate` / `ffn_up` / `ffn_down` to `self_attn.{q,k,v,o}_proj` and `mlp.{gate,up,down}_proj`. RMS epsilon is `{arch}.attention.layer_norm_rms_epsilon`, else `layer_norm_epsilon`. RoPE is the NomicBert path with default theta `250_000.0`; `rope.scaling.type` other than `"none"` is refused. `pooling_type` is `0=None`, `1=Mean`, `2=Cls`, `3=Last`; a missing value defaults to `Mean` (Bert / RoBERTa default `Cls`). `hf-to-gguf` still refuses `eurobert`.
+- **EuroBERT (`BertArch::EuroBert`):** Pre-RMSNorm, NeoX (`rotate_half`) RoPE with GQA, SwiGLU FFN (`gate_proj` / `up_proj` / `down_proj`), `final_norm`, bidirectional `AttnMask::None`. GGUF load (`general.architecture = "eurobert"`, `BertModel::from_gguf`) maps `token_embd` to `embed_tokens` and `output_norm` to `norm`, and layer stems `attn_q` / `attn_k` / `attn_v` / `attn_output` / `ffn_gate` / `ffn_up` / `ffn_down` to `self_attn.{q,k,v,o}_proj` and `mlp.{gate,up,down}_proj`. RMS epsilon is `{arch}.attention.layer_norm_rms_epsilon`, else `layer_norm_epsilon`. RoPE is the NomicBert path with default theta `250_000.0`; `rope.scaling.type` other than `"none"` is refused. `pooling_type` is `0=None`, `1=Mean`, `2=Cls`, `3=Last`; a missing value defaults to `Mean` (Bert / RoBERTa default `Cls`).
 - **`nomic-bert`:** a gated SiLU MLP (`fc12` gate, `fc11` up); `activation_function` / `hidden_act` other than `swiglu`, `silu`, `gated-silu` is refused (`Error::Unsupported`).
+
+### Hugging Face to GGUF export
+
+- EuroBERT writes the RMS epsilon (default `1e-6`), full-head NeoX RoPE (default theta
+  `250_000.0`, no scaling), and no token-type table. Jina-BERT v2 writes the LayerNorm epsilon
+  (default `1e-12`), no RoPE metadata, and the fused GeGLU matrix in `ffn_up`. The Jina
+  classification pooler is unused for embeddings and is omitted.
+- Both store norms and biases in `F32` with their original values, with no zero-centred shift.
+  Matrices, including Identity SentenceTransformers projections, use the requested float dtype.
+  Matching dtypes preserve bits and conversions use round-to-nearest, ties-to-even.
+- For homogeneous `F32`, `BF16`, or `F16` checkpoints exported at the matching dtype,
+  `ExecMode::Exact` forward, pooled embeddings, and ragged batch embeddings (including
+  SentenceTransformers Dense projections) agree bit-for-bit (0 ULP) on CPU and Metal.
+  EuroBERT parity assumes a theta exactly representable in `F32`. For Jina-BERT v2,
+  `gelu_new`, `gelu_pytorch_tanh`, and `gelu_fast` use the same tanh GELU on both paths.
+  The HF default and `gelu` select erf GELU, so parity with GGUF requires
+  `BertModel::with_gelu(GeluKind::Tanh)` on the HF model.
+- Export refuses quantized and multimodal checkpoints, reranker or untied MLM heads,
+  non-Identity SentenceTransformers Dense layers, and EuroBERT RoPE scaling. ModernBERT
+  and NeoBERT have no export target.
 
 ## 4. EmbeddingGemma (`rustymetal::gemma_embed::GemmaEncoderModel`)
 
@@ -157,6 +177,10 @@ require a two-dimensional dense float target with an absent or all-zero bias.
   max finite `0x7bff`, while `65520` rounds to infinity and is refused.
 
 ## 9. Evidence
+
+- `crates/rustymetal/tests/hf_convert/hf_to_gguf_encoder_ext.rs` (EuroBERT and Jina-BERT v2
+  SafeTensors → GGUF export, bit-exact CPU and Metal round trips, and refusal cases that
+  preserve the existing output).
 
 - `crates/rustymetal/tests/encoders_suite/encoders.rs` (`0`-ULP `GPU == CPU` across all families, ragged-batch equivalence, mutation checks, and HTTP `/v1/embeddings` server tests).
 - `crates/rustymetal/tests/encoders_suite/` (host `f64` references written from the model code: Jina-v2 GLU order + ALiBi, NeoBERT per-head `qkv` + interleaved RoPE + `w12` / `w1`, `w2`, `w3` SwiGLU; the EmbeddingGemma window edge; the `nomic_bert` activation gate; GGUF vs SafeTensors for T5 with `H == num_buckets` and Jina-v2 fused / split FFN; T2 flash, asymmetric fast flash, and Q8 decode refusing `BidirectionalWindow`, and T1 `try_fast_flash_attention` accepting it).

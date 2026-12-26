@@ -1,5 +1,4 @@
-//! Encoder planner (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `t5encoder`,
-//! `gemma-embedding`) for [`super::convert_hf_dir`].
+//! Encoder planning for [`super::convert_hf_dir`].
 
 use super::encoder_st::discover_st_and_plan_dense;
 use super::encoder_tensors::{check_encoder_completeness, plan_root_tensors};
@@ -41,16 +40,20 @@ pub(super) struct EncParams {
 
 /// Detect a supported encoder architecture from `config.json` (`architectures[0]` first, falling
 /// back to `model_type` when `architectures` is omitted). Unsupported encoder families
-/// (`modernbert`, `neobert`, `eurobert`, `jina-bert-v2`), cross-encoder rerankers, and causal
+/// (`modernbert`, `neobert`), cross-encoder rerankers, and causal
 /// `gemma3_text` fail closed with `Error::Unsupported`; non-encoder configs return `Ok(None)`.
 pub(super) fn detect_encoder_arch(cfg: &Json) -> Result<Option<HfArch>> {
     let has_ce_marker = cfg
         .get("sbert_ce_default_activation_function")
         .is_some_and(|v| !v.is_null());
-    let mt = cfg.get("model_type").and_then(Json::as_str);
-    let check_not_jina_or_unmapped = || -> Result<()> {
-        if let Some(m @ ("modernbert" | "neobert" | "eurobert" | "jina_bert" | "jina-bert-v2")) = mt
-        {
+    let model_type = cfg.get("model_type").filter(|v| !v.is_null());
+    let mt = model_type.and_then(Json::as_str);
+    let jina_model_type = matches!(mt, Some("jina_bert" | "jina-bert-v2"));
+    let jina_bert_config = mt == Some("bert")
+        && (cfg.get("position_embedding_type").and_then(Json::as_str) == Some("alibi")
+            || cfg.get("feed_forward_type").and_then(Json::as_str) == Some("geglu"));
+    let check_absolute_encoder = || -> Result<()> {
+        if let Some(m @ ("modernbert" | "neobert" | "jina_bert" | "jina-bert-v2")) = mt {
             return Err(unsup(format!("encoder model_type {m:?} has no GGUF target")));
         }
         if cfg
@@ -77,13 +80,25 @@ pub(super) fn detect_encoder_arch(cfg: &Json) -> Result<Option<HfArch>> {
             if a.ends_with("ForSequenceClassification") || has_ce_marker {
                 return Err(unsup(format!("reranker / sequence-classification architecture {a:?}")));
             }
+            if mt == Some("eurobert") && !matches!(a, "EuroBertModel" | "EuroBertForMaskedLM") {
+                return Err(unsup(format!("encoder architecture {a:?} has no GGUF target")));
+            }
             return match a {
+                "EuroBertModel" | "EuroBertForMaskedLM" if model_type.is_none() || mt == Some("eurobert") => {
+                    Ok(Some(HfArch::EuroBert))
+                }
+                "JinaBertModel" | "JinaBertForMaskedLM"
+                    if model_type.is_none() || mt == Some("bert") || jina_model_type =>
+                {
+                    Ok(Some(HfArch::JinaBertV2))
+                }
+                "BertModel" if jina_model_type || jina_bert_config => Ok(Some(HfArch::JinaBertV2)),
                 "BertModel" => {
-                    check_not_jina_or_unmapped()?;
+                    check_absolute_encoder()?;
                     Ok(Some(HfArch::Bert))
                 }
                 "RobertaModel" | "XLMRobertaModel" | "CamembertModel" => {
-                    check_not_jina_or_unmapped()?;
+                    check_absolute_encoder()?;
                     Ok(Some(HfArch::Roberta))
                 }
                 "NomicBertModel" => Ok(Some(HfArch::NomicBert)),
@@ -116,12 +131,14 @@ pub(super) fn detect_encoder_arch(cfg: &Json) -> Result<Option<HfArch>> {
         return Err(unsup("cross-encoder reranker checkpoints"));
     }
     match mt {
+        Some("eurobert") => Ok(Some(HfArch::EuroBert)),
+        _ if jina_model_type || jina_bert_config => Ok(Some(HfArch::JinaBertV2)),
         Some("bert") => {
-            check_not_jina_or_unmapped()?;
+            check_absolute_encoder()?;
             Ok(Some(HfArch::Bert))
         }
         Some("roberta" | "xlm-roberta" | "camembert") => {
-            check_not_jina_or_unmapped()?;
+            check_absolute_encoder()?;
             Ok(Some(HfArch::Roberta))
         }
         Some("nomic_bert" | "nomic-bert") => Ok(Some(HfArch::NomicBert)),
@@ -135,7 +152,7 @@ pub(super) fn detect_encoder_arch(cfg: &Json) -> Result<Option<HfArch>> {
                 Err(unsup("gemma3_text without use_bidirectional_attention = true is causal"))
             }
         }
-        Some(m @ ("modernbert" | "neobert" | "eurobert" | "jina_bert" | "jina-bert-v2")) => {
+        Some(m @ ("modernbert" | "neobert")) => {
             Err(unsup(format!("encoder model_type {m:?} has no GGUF target")))
         }
         _ => Ok(None),
@@ -186,13 +203,15 @@ fn parse_pad(cfg: &Json, default_pad: u32) -> Result<u32> {
 }
 
 fn parse_encoder_hparams(cfg: &Json, arch: HfArch) -> Result<EncParams> {
-    for k in ["quantization_config", "quantization", "text_config", "vision_config"] {
+    for k in ["quantization_config", "quantization", "text_config", "vision_config", "audio_config"] {
         if cfg.get(k).is_some_and(|v| !v.is_null()) {
             return Err(unsup("multimodal or quantised checkpoints"));
         }
     }
     match arch {
-        HfArch::Bert | HfArch::Roberta | HfArch::NomicBert => parse_bert_hparams(cfg, arch),
+        HfArch::Bert | HfArch::Roberta | HfArch::NomicBert | HfArch::EuroBert | HfArch::JinaBertV2 => {
+            parse_bert_hparams(cfg, arch)
+        }
         HfArch::T5Encoder => parse_t5_hparams(cfg),
         HfArch::GemmaEmbedding => parse_gemma_hparams(cfg),
         _ => Err(unsup("non-encoder architecture")),
@@ -215,7 +234,31 @@ fn parse_bert_hparams(cfg: &Json, arch: HfArch) -> Result<EncParams> {
     if cfg.get("rotary_emb_scale_base").is_some_and(|v| !v.is_null()) {
         return Err(unsup("XPos rotary_emb_scale_base is not supported"));
     }
-    if matches!(arch, HfArch::Bert | HfArch::Roberta) {
+    if arch == HfArch::JinaBertV2 {
+        if let Some(pos) = cfg.get("position_embedding_type").filter(|v| !v.is_null()) {
+            match pos.as_str() {
+                Some("alibi") => {}
+                Some("absolute") => {
+                    return Err(unsup(r#"jina-bert-v2 requires position_embedding_type "alibi" (got "absolute")"#));
+                }
+                _ => return Err(unsup("non-absolute encoder position_embedding_type")),
+            }
+        }
+        if let Some(ffn) = cfg.get("feed_forward_type").filter(|v| !v.is_null()) {
+            let f = ffn.as_str().ok_or_else(|| ferr("config.json feed_forward_type must be a string"))?;
+            if f != "geglu" {
+                return Err(unsup(format!("encoder feed_forward_type {f:?} is not supported")));
+            }
+        }
+    }
+    if arch == HfArch::EuroBert {
+        if let Some(v) = cfg.get("hidden_act").filter(|v| !v.is_null()) {
+            let act = v.as_str().ok_or_else(|| ferr("config.json hidden_act must be a string"))?;
+            if !matches!(act, "silu" | "swiglu" | "gated-silu") {
+                return Err(unsup(format!("eurobert hidden_act {act:?}")));
+            }
+        }
+    } else if arch != HfArch::NomicBert {
         if let Some(act) = cfg.get("hidden_activation").or_else(|| cfg.get("hidden_act")).filter(|v| !v.is_null()) {
             let s = act.as_str().ok_or_else(|| ferr("config.json hidden_act must be a string"))?;
             if !matches!(s, "gelu" | "gelu_new" | "gelu_pytorch_tanh" | "gelu_fast") {
@@ -246,18 +289,43 @@ fn parse_bert_hparams(cfg: &Json, arch: HfArch) -> Result<EncParams> {
     if !heads.is_multiple_of(kv_heads) {
         return Err(ferr("num_key_value_heads must divide num_attention_heads"));
     }
-    let ff = need_pos(Some(opt_usize(cfg, "intermediate_size")?.or(opt_usize(cfg, "n_inner")?).unwrap_or(4 * hidden)), "intermediate_size")?;
+    let ff = opt_usize(cfg, "intermediate_size")?.or(opt_usize(cfg, "n_inner")?);
+    let ff = need_pos(ff.or_else(|| hidden.checked_mul(4)), "intermediate_size")?;
     let vocab_size = need_pos(opt_usize(cfg, "vocab_size")?, "vocab_size")?;
     let ctx = need_pos(Some(opt_usize(cfg, "max_position_embeddings")?.or(opt_usize(cfg, "n_positions")?).unwrap_or(512)), "max_position_embeddings")?;
-    let type_vocab_size = opt_usize(cfg, "type_vocab_size")?.unwrap_or(if arch == HfArch::Roberta { 1 } else { 2 });
+    let type_vocab_size = match arch {
+        HfArch::EuroBert => 0,
+        HfArch::Roberta => opt_usize(cfg, "type_vocab_size")?.unwrap_or(1),
+        _ => opt_usize(cfg, "type_vocab_size")?.unwrap_or(2),
+    };
     let pad_token_id = parse_pad(cfg, if arch == HfArch::Roberta { 1 } else { 0 })?;
-    let eps = opt_f64(cfg, "norm_eps")?
-        .or(opt_f64(cfg, "rms_norm_eps")?)
-        .or(opt_f64(cfg, "layer_norm_eps")?)
-        .or(opt_f64(cfg, "layer_norm_epsilon")?)
-        .unwrap_or(if arch == HfArch::Roberta { 1e-5 } else { 1e-12 }) as f32;
+    let default_eps = match arch {
+        HfArch::EuroBert => 1e-6,
+        HfArch::Roberta => 1e-5,
+        _ => 1e-12,
+    };
+    let eps = if matches!(arch, HfArch::EuroBert | HfArch::JinaBertV2) {
+        // Match BertConfig's first-key precedence, including an explicit null.
+        let key = ["norm_eps", "rms_norm_eps", "layer_norm_eps", "layer_norm_epsilon"]
+            .into_iter()
+            .find(|key| cfg.get(key).is_some())
+            .unwrap_or("layer_norm_eps");
+        opt_f64(cfg, key)?
+    } else {
+        opt_f64(cfg, "norm_eps")?
+            .or(opt_f64(cfg, "rms_norm_eps")?)
+            .or(opt_f64(cfg, "layer_norm_eps")?)
+            .or(opt_f64(cfg, "layer_norm_epsilon")?)
+    }
+    .unwrap_or(default_eps) as f32;
 
-    let (rotary_dim, rope_theta) = if arch == HfArch::NomicBert {
+    let (rotary_dim, rope_theta) = if arch == HfArch::EuroBert {
+        check_rope_config(cfg, arch)?;
+        if !head_dim.is_multiple_of(2) {
+            return Err(ferr("odd head_dim"));
+        }
+        (head_dim, opt_f64(cfg, "rope_theta")?.unwrap_or(250_000.0))
+    } else if arch == HfArch::NomicBert {
         if opt_bool(cfg, "rotary_emb_interleaved")? == Some(true) {
             return Err(unsup("nomic_bert rotary_emb_interleaved = true"));
         }
@@ -275,15 +343,16 @@ fn parse_bert_hparams(cfg: &Json, arch: HfArch) -> Result<EncParams> {
     } else {
         (0, 10_000.0)
     };
+    let normalize_by_default = matches!(arch, HfArch::NomicBert | HfArch::EuroBert | HfArch::JinaBertV2);
     let default_pooling = match cfg.get("emb_pooler").or_else(|| cfg.get("classifier_pooling")).and_then(Json::as_str) {
         Some("mean") => Pooling::Mean,
         Some("cls") => Pooling::Cls,
-        _ if arch == HfArch::NomicBert => Pooling::Mean,
+        _ if normalize_by_default => Pooling::Mean,
         _ => Pooling::Cls,
     };
     Ok(EncParams {
         arch, layers, ctx, hidden, ff, heads, kv_heads, head_dim, vocab_size, pad_token_id,
-        type_vocab_size, eps, default_pooling, normalize_by_default: arch == HfArch::NomicBert,
+        type_vocab_size, eps, default_pooling, normalize_by_default,
         rotary_dim, rope_theta, rope_theta_swa: 10_000.0, sliding_window: 0, rel_buckets: 0, is_gated_act: false,
     })
 }
@@ -406,15 +475,20 @@ pub(super) fn plan(
     md.push((k("feed_forward_length"), u(hp.ff)));
     md.push((k("attention.head_count"), u(hp.heads)));
     match arch {
-        HfArch::Bert | HfArch::Roberta | HfArch::NomicBert => {
+        HfArch::Bert | HfArch::Roberta | HfArch::NomicBert | HfArch::EuroBert | HfArch::JinaBertV2 => {
             md.push((k("attention.head_count_kv"), u(hp.kv_heads)));
             md.push((k("attention.key_length"), u(hp.head_dim)));
-            md.push((k("attention.layer_norm_epsilon"), Value::F32(hp.eps)));
+            let eps_key = if arch == HfArch::EuroBert {
+                "attention.layer_norm_rms_epsilon"
+            } else {
+                "attention.layer_norm_epsilon"
+            };
+            md.push((k(eps_key), Value::F32(hp.eps)));
             md.push((k("attention.causal"), Value::Bool(false)));
             md.push((k("pooling_type"), Value::U32(pooling_code(hp.default_pooling))));
             md.push((k("normalize_by_default"), Value::Bool(hp.normalize_by_default)));
             md.push((k("vocab_size"), u(hp.vocab_size)));
-            if arch == HfArch::NomicBert {
+            if matches!(arch, HfArch::NomicBert | HfArch::EuroBert) {
                 md.push((k("rope.dimension_count"), u(hp.rotary_dim)));
                 md.push((k("rope.freq_base"), Value::F32(hp.rope_theta as f32)));
                 md.push((k("rope.scaling.type"), Value::String("none".into())));
@@ -450,12 +524,16 @@ pub(super) fn plan(
     };
     md.push(("general.file_type".into(), Value::U32(ftype)));
     md.push(("general.quantization_version".into(), Value::U32(2)));
-    if matches!(arch, HfArch::Bert | HfArch::Roberta | HfArch::NomicBert) && hp.type_vocab_size > 0 {
+    let emit_token_type_count = matches!(arch, HfArch::Bert | HfArch::Roberta | HfArch::NomicBert)
+        || (arch == HfArch::JinaBertV2 && tensors.iter().any(|t| t.name == "token_types.weight"));
+    if emit_token_type_count && hp.type_vocab_size > 0 {
         md.push(("tokenizer.ggml.token_type_count".into(), u(hp.type_vocab_size)));
     }
     let mut tok_md = tokenizer_metadata(dir, arch, hp.vocab_size, cfg, opts.pre_tokenizer.as_deref())?;
     if let Some((_, slot)) = tok_md.iter_mut().find(|(k, _)| k == "tokenizer.ggml.padding_token_id") {
-        if cfg.get("pad_token_id").is_some_and(|v| !v.is_null()) {
+        if matches!(arch, HfArch::EuroBert | HfArch::JinaBertV2)
+            || cfg.get("pad_token_id").is_some_and(|v| !v.is_null())
+        {
             *slot = Value::U32(hp.pad_token_id);
         }
     } else {

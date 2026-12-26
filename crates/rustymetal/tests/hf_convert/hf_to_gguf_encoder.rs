@@ -102,14 +102,14 @@ fn write_unigram_tok(dir: &Path, roberta_pp: bool) {
     std::fs::write(dir.join("tokenizer_config.json"), tc).unwrap();
 }
 
-fn write_roberta_bpe_tok(dir: &Path) {
+fn write_bpe_tok(dir: &Path, post_processor: &str) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut t = json::parse_bytes(&std::fs::read(fixtures.join("tokenizer_qwen.json")).unwrap()).unwrap();
     if let json::Json::Object(o) = &mut t {
         if let Some((_, json::Json::Array(added))) = o.iter_mut().find(|(k, _)| k == "added_tokens") {
             added.retain(|a| a.get("content").and_then(json::Json::as_str) != Some("é"));
         }
-        let pp = json::parse(r#"{"type":"RobertaProcessing","cls":["<|endoftext|>",0],"sep":["<|im_end|>",2]}"#).unwrap();
+        let pp = json::parse(post_processor).unwrap();
         match o.iter_mut().find(|(k, _)| k == "post_processor") {
             Some((_, v)) => *v = pp,
             None => o.push(("post_processor".into(), pp)),
@@ -318,7 +318,10 @@ fn bert_roberta_xlmr_and_nomic_bert_round_trip_zero_ulp() {
         let rob_v = 704usize;
         let rob_cfg = make_bert_cfg(Some("RobertaModel"), "roberta", rob_v, 1, 1, "1e-5", "gelu_pytorch_tanh");
         let rdir = make_bert_dir("roberta", &rob_cfg, "roberta.", 1, rob_v, dt, true);
-        write_roberta_bpe_tok(&rdir);
+        write_bpe_tok(
+            &rdir,
+            r#"{"type":"RobertaProcessing","cls":["<|endoftext|>",0],"sep":["<|im_end|>",2]}"#,
+        );
         let mut ropts = ConvertOptions::new(ot);
         ropts.pre_tokenizer = Some("qwen2".into());
         let rout = rdir.join("roberta.gguf");
@@ -530,8 +533,6 @@ fn encoder_and_sentence_transformers_refusals_fail_closed() {
         ("modern-a", r#"{"architectures":["ModernBertModel"],"model_type":"modernbert"}"#, "no GGUF target"),
         ("modern-m", r#"{"model_type":"modernbert"}"#, "no GGUF target"),
         ("neo-m", r#"{"model_type":"neobert"}"#, "no GGUF target"),
-        ("euro-m", r#"{"model_type":"eurobert"}"#, "no GGUF target"),
-        ("jina", r#"{"model_type":"bert","position_embedding_type":"alibi"}"#, "position_embedding_type"),
         ("rerank1", r#"{"architectures":["BertForSequenceClassification"],"model_type":"bert"}"#, "reranker"),
         ("rerank2", r#"{"model_type":"bert","sbert_ce_default_activation_function":"Sigmoid"}"#, "reranker"),
         ("gemma-c", r#"{"model_type":"gemma3_text"}"#, "causal"),
@@ -609,3 +610,6 @@ fn encoder_and_sentence_transformers_refusals_fail_closed() {
         assert_eq!(std::fs::read(&out).unwrap(), b"keep-me");
     }
 }
+
+#[path = "hf_to_gguf_encoder_ext.rs"]
+mod extensions;

@@ -130,6 +130,8 @@ pub(super) fn prepare_config(root: &Json, text_only: bool) -> Result<(HfArch, Ex
                 HfArch::Bert => "bert",
                 HfArch::Roberta => "roberta",
                 HfArch::NomicBert => "nomic_bert",
+                HfArch::EuroBert => "eurobert",
+                HfArch::JinaBertV2 => "jina-bert-v2",
                 HfArch::T5Encoder => "t5",
                 HfArch::GemmaEmbedding => "gemma3_text",
             };

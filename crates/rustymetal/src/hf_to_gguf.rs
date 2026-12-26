@@ -90,6 +90,8 @@ pub enum HfArch {
     Bert,
     Roberta,
     NomicBert,
+    EuroBert,
+    JinaBertV2,
     T5Encoder,
     GemmaEmbedding,
 }
@@ -112,6 +114,8 @@ impl HfArch {
             HfArch::Bert => "bert",
             HfArch::Roberta => "roberta",
             HfArch::NomicBert => "nomic-bert",
+            HfArch::EuroBert => "eurobert",
+            HfArch::JinaBertV2 => "jina-bert-v2",
             HfArch::T5Encoder => "t5encoder",
             HfArch::GemmaEmbedding => "gemma-embedding",
         }
@@ -124,6 +128,8 @@ impl HfArch {
             HfArch::Bert
                 | HfArch::Roberta
                 | HfArch::NomicBert
+                | HfArch::EuroBert
+                | HfArch::JinaBertV2
                 | HfArch::T5Encoder
                 | HfArch::GemmaEmbedding
         )
@@ -443,6 +449,8 @@ fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Res
         | HfArch::Bert
         | HfArch::Roberta
         | HfArch::NomicBert
+        | HfArch::EuroBert
+        | HfArch::JinaBertV2
         | HfArch::T5Encoder
         | HfArch::GemmaEmbedding => return Err(unsup("architecture has its own planner")),
     };

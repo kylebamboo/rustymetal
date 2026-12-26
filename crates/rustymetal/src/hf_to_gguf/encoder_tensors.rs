@@ -62,15 +62,16 @@ pub(super) fn plan_root_tensors(
 
 /// Map one HF SafeTensors name to `(gguf_name, is_zero_centred_norm)`, or `Ok(None)` for
 /// non-persistent buffers (`embeddings.position_ids`, `.rotary_emb.inv_freq`, and unused
-/// `pooler.dense.{weight,bias}` on BERT/RoBERTa embedding checkpoints).
+/// `pooler.dense.{weight,bias}` on BERT/RoBERTa/Jina-BERT v2 embedding checkpoints).
 fn map_encoder_tensor(hf: &str, hp: &EncParams) -> Result<Option<(String, bool)>> {
-    if hf.ends_with(".rotary_emb.inv_freq") {
+    if hf.ends_with(".rotary_emb.inv_freq") || hf == "rotary_emb.inv_freq" {
         return Ok(None);
     }
     match hp.arch {
-        HfArch::Bert | HfArch::Roberta | HfArch::NomicBert => {
+        HfArch::Bert | HfArch::Roberta | HfArch::NomicBert | HfArch::JinaBertV2 => {
             map_bert_family(hf, hp).map(|o| o.map(|n| (n, false)))
         }
+        HfArch::EuroBert => map_eurobert(hf, hp).map(|n| Some((n, false))),
         HfArch::T5Encoder => map_t5_encoder(hf, hp).map(|o| o.map(|n| (n, false))),
         HfArch::GemmaEmbedding => map_gemma_embedding(hf, hp),
         _ => Err(unsup("non-encoder architecture in encoder planner")),
@@ -79,7 +80,7 @@ fn map_encoder_tensor(hf: &str, hp: &EncParams) -> Result<Option<(String, bool)>
 
 fn strip_bert_prefix(hf: &str, arch: HfArch) -> &str {
     match arch {
-        HfArch::Bert => hf.strip_prefix("bert.").unwrap_or(hf),
+        HfArch::Bert | HfArch::JinaBertV2 => hf.strip_prefix("bert.").unwrap_or(hf),
         HfArch::Roberta => hf
             .strip_prefix("roberta.")
             .or_else(|| hf.strip_prefix("xlm_roberta."))
@@ -104,7 +105,7 @@ fn map_bert_family(hf: &str, hp: &EncParams) -> Result<Option<String>> {
     if s == "embeddings.position_ids" {
         return Ok(None);
     }
-    if matches!(hp.arch, HfArch::Bert | HfArch::Roberta)
+    if matches!(hp.arch, HfArch::Bert | HfArch::Roberta | HfArch::JinaBertV2)
         && matches!(s, "pooler.dense.weight" | "pooler.dense.bias")
     {
         return Ok(None);
@@ -169,16 +170,20 @@ fn map_bert_family(hf: &str, hp: &EncParams) -> Result<Option<String>> {
     let rest = base.strip_prefix("encoder.layer.").ok_or_else(bad)?;
     let (l_str, part) = rest.split_once('.').ok_or_else(bad)?;
     let i = parse_layer(l_str, hp.layers).ok_or_else(bad)?;
+    let jina = hp.arch == HfArch::JinaBertV2;
     let (gg_part, is_ln) = match part {
-        "attention.self.qkv" => ("attn_qkv", false),
+        "attention.self.qkv" if !jina => ("attn_qkv", false),
         "attention.self.query" => ("attn_q", false),
         "attention.self.key" => ("attn_k", false),
         "attention.self.value" => ("attn_v", false),
         "attention.output.dense" => ("attn_output", false),
         "attention.output.LayerNorm" => ("attn_output_norm", true),
-        "intermediate.dense" => ("ffn_up", false),
-        "output.dense" => ("ffn_down", false),
-        "output.LayerNorm" => ("layer_output_norm", true),
+        "intermediate.dense" if !jina => ("ffn_up", false),
+        "output.dense" if !jina => ("ffn_down", false),
+        "output.LayerNorm" if !jina => ("layer_output_norm", true),
+        "mlp.gated_layers" if jina => ("ffn_up", false),
+        "mlp.wo" if jina => ("ffn_down", false),
+        "mlp.layernorm" if jina => ("layer_output_norm", true),
         _ => return Err(bad()),
     };
     let suf = if is_ln {
@@ -189,6 +194,39 @@ fn map_bert_family(hf: &str, hp: &EncParams) -> Result<Option<String>> {
         return Err(bad());
     };
     Ok(Some(format!("blk.{i}.{gg_part}.{suf}")))
+}
+
+fn map_eurobert(hf: &str, hp: &EncParams) -> Result<String> {
+    let bad = || unsup(format!("tensor {hf:?} has no GGUF counterpart for eurobert"));
+    let (base, suf) = hf.rsplit_once('.').ok_or_else(bad)?;
+    if !matches!(suf, "weight" | "bias") {
+        return Err(bad());
+    }
+    if matches!(base, "dense_2" | "dense_3" | "dense_4") {
+        return Ok(hf.into());
+    }
+    let base = base.strip_prefix("model.").unwrap_or(base);
+    match base {
+        "embed_tokens" if suf == "weight" => return Ok("token_embd.weight".into()),
+        "norm" if suf == "weight" => return Ok("output_norm.weight".into()),
+        _ => {}
+    }
+    let rest = base.strip_prefix("layers.").ok_or_else(bad)?;
+    let (l_str, part) = rest.split_once('.').ok_or_else(bad)?;
+    let i = parse_layer(l_str, hp.layers).ok_or_else(bad)?;
+    let gg_part = match part {
+        "input_layernorm" if suf == "weight" => "attn_norm",
+        "post_attention_layernorm" if suf == "weight" => "ffn_norm",
+        "self_attn.q_proj" => "attn_q",
+        "self_attn.k_proj" => "attn_k",
+        "self_attn.v_proj" => "attn_v",
+        "self_attn.o_proj" => "attn_output",
+        "mlp.gate_proj" => "ffn_gate",
+        "mlp.up_proj" => "ffn_up",
+        "mlp.down_proj" => "ffn_down",
+        _ => return Err(bad()),
+    };
+    Ok(format!("blk.{i}.{gg_part}.{suf}"))
 }
 
 fn map_t5_encoder(hf: &str, hp: &EncParams) -> Result<Option<String>> {
@@ -278,6 +316,28 @@ fn parse_layer(s: &str, layers: usize) -> Option<usize> {
 }
 
 fn validate_tensor_shape(hf: &str, gg: &str, shape: &[usize], hp: &EncParams) -> Result<()> {
+    if matches!(hp.arch, HfArch::EuroBert | HfArch::JinaBertV2)
+        && let Some((_, part)) = gg.strip_prefix("blk.").and_then(|rest| rest.split_once('.'))
+        && let Some((stem, suffix)) = part.rsplit_once('.')
+    {
+        let dim = |n: usize, width: usize| n.checked_mul(width).ok_or_else(|| ferr("encoder projection width overflows usize"));
+        let expected = match stem {
+            "attn_q" => Some([dim(hp.heads, hp.head_dim)?, hp.hidden]),
+            "attn_k" | "attn_v" => Some([dim(hp.kv_heads, hp.head_dim)?, hp.hidden]),
+            "attn_output" => Some([hp.hidden, dim(hp.heads, hp.head_dim)?]),
+            "ffn_up" if hp.arch == HfArch::JinaBertV2 => Some([dim(2, hp.ff)?, hp.hidden]),
+            "ffn_up" | "ffn_gate" => Some([hp.ff, hp.hidden]),
+            "ffn_down" => Some([hp.hidden, hp.ff]),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            let expected = if suffix == "bias" { &expected[..1] } else { &expected[..] };
+            if shape != expected {
+                return Err(ferr(format!("tensor {hf:?} has shape {shape:?}, expected {expected:?}")));
+            }
+            return Ok(());
+        }
+    }
     if shape.is_empty() || shape.len() > 2 {
         return Err(unsup(format!("tensor {hf:?} of shape {shape:?}")));
     }
@@ -351,7 +411,7 @@ pub(super) fn check_encoder_completeness(tensors: &[PlannedTensor], hp: &EncPara
 
     req("token_embd.weight")?;
     match hp.arch {
-        HfArch::Bert | HfArch::Roberta | HfArch::NomicBert => {
+        HfArch::Bert | HfArch::Roberta | HfArch::NomicBert | HfArch::JinaBertV2 => {
             req("token_embd_norm.weight")?;
             req("token_embd_norm.bias")?;
             if matches!(hp.arch, HfArch::Bert | HfArch::Roberta) {
@@ -383,6 +443,17 @@ pub(super) fn check_encoder_completeness(tensors: &[PlannedTensor], hp: &EncPara
                 }
                 if hp.arch == HfArch::NomicBert {
                     req(&format!("blk.{i}.ffn_gate.weight"))?;
+                }
+            }
+        }
+        HfArch::EuroBert => {
+            req("output_norm.weight")?;
+            for i in 0..hp.layers {
+                for s in [
+                    "attn_norm", "attn_q", "attn_k", "attn_v", "attn_output",
+                    "ffn_norm", "ffn_gate", "ffn_up", "ffn_down",
+                ] {
+                    req(&format!("blk.{i}.{s}.weight"))?;
                 }
             }
         }
