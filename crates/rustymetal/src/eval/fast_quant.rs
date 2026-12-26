@@ -21,6 +21,7 @@ pub(crate) const fn supports_t1_fused_gguf(fmt: GgufFormat) -> bool {
         fmt,
         F::Q8_0 | F::Q4K | F::Q6K | F::Q4_0 | F::Q4_1 | F::Q5_0 | F::Q5_1 | F::Q2K | F::Q3K | F::Q5K
             | F::IQ4NL | F::IQ4XS | F::IQ2XXS | F::IQ2XS | F::IQ2S | F::IQ3XXS | F::IQ3S
+            | F::IQ1S | F::IQ1M
             | F::MXFP4 | F::NVFP4 | F::Q1_0 | F::Q2_0 | F::PTQ1_0
     )
 }
@@ -184,6 +185,14 @@ pub(super) fn gguf_gemm_tile(p: &MatmulParams, dt: Dtype, mm64_min_m: u32) -> Gg
     }
 }
 
+fn can_encode_t1_gguf(fmt: GgufFormat, p: &MatmulParams, use_gemm: bool, simdgroup_f16_f32: bool) -> bool {
+    supports_t1_fused_gguf(fmt)
+        && p.m != 0
+        && p.k != 0
+        && p.k.is_multiple_of(32)
+        && (!use_gemm || simdgroup_f16_f32)
+}
+
 /// Try to encode `Prim::FastGgufMatmul(fmt)` with a T1 QMV (`p.m < T1_GGUF_MIN_M`) or fused
 /// `simdgroup_matrix` GEMM (`p.m >= T1_GGUF_MIN_M`, requiring `simdgroup_f16_f32`) kernel.
 /// Returns `Ok(dispatches)` (`> 0`) if encoded, or `Ok(0)` to fall back to the T2 path.
@@ -200,7 +209,7 @@ pub(crate) fn try_encode_gpu(
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let (use_gemm, mm64_min_m) = super::params::gguf_gemm_thresholds(p.m);
-    if !supports_t1_fused_gguf(fmt) || p.m == 0 || p.k == 0 || (use_gemm && !ctx.caps.simdgroup_f16_f32) {
+    if !can_encode_t1_gguf(fmt, p, use_gemm, ctx.caps.simdgroup_f16_f32) {
         return Ok(0);
     }
     let gp = T1GgufParams {
@@ -214,9 +223,6 @@ pub(crate) fn try_encode_gpu(
         a_off: p.a_off,
     };
     if !use_gemm {
-        if !p.k.is_multiple_of(32) {
-            return Ok(0);
-        }
         if let Some(il) = il_kernel(fmt).filter(|il| p.m == 1 && p.k.is_multiple_of(il.k_unit as u32) && il_x_ok(&gp)) {
             let (nr, nsg) = (il.schedule)(p.n as usize, p.k as usize, false);
             let kname = format!("t1_gguf_{}_qmv_nr{nr}_sg{nsg}_{}", il.tag, node.dtype().name());
@@ -534,6 +540,19 @@ mod tests {
     use crate::{Array, Device, Dtype, GgufWeight};
     use kernels::MatmulParams;
     use reference::gguf::GgufFormat;
+
+    #[test]
+    fn iq1_t1_shape_and_simdgroup_fallback() {
+        for fmt in [GgufFormat::IQ1S, GgufFormat::IQ1M] {
+            let mut p = MatmulParams { m: 16, k: 256, ..Default::default() };
+            assert!(super::can_encode_t1_gguf(fmt, &p, true, true));
+            assert!(!super::can_encode_t1_gguf(fmt, &p, true, false));
+            assert!(super::can_encode_t1_gguf(fmt, &p, false, false));
+            p.k = 255;
+            assert!(!super::can_encode_t1_gguf(fmt, &p, true, true));
+            assert!(!super::can_encode_t1_gguf(fmt, &p, false, true));
+        }
+    }
 
     #[test]
     fn q40_schedule_locks_static_rules() {

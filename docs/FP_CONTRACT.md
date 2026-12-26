@@ -369,6 +369,19 @@ Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llam
 The [T1 GGUF tile contract](fp-contract/quant.md#t1-gguf-tile-staging) pins half-operand staging
 for dense and MoE matmul, including the Q5_K rounding order and MXFP4's lookup and single f32
 scale multiply, with signed half zero for exponent bytes below two.
+Fast GGUF and MoE support `IQ1_S` and `IQ1_M` through the shared Metal GEMM and QMV
+families. Each 16-weight word uses two lookups into the T1 IQ1 grid. GEMM computes
+`(g + delta) * (d * (2s + 1))` in F32 and narrows once to half at tile staging.
+QMV decodes weights in F32. Dense dispatch silently uses Exact on CPU, with
+`K % 32 != 0`, or when GEMM lacks `simdgroup_f16_f32`. MoE dispatch uses the
+existing QMV and GEMM capability checks. Identical Fast evaluations on the same
+device and software stack are repeatable at 0 ULP.
+The IQ1 bucketed gate/up QMV processes at most two activation rows per pass.
+On M3 Ultra the four-row variant reports lane-register spills for F32 and BF16.
+Dense GEMM uses `abs_tol + rel_tol * abs(exact)` with `(1e-2, 5e-3)` for
+F32/F16 and `(3e-2, 2.5e-2)` for BF16. Dense QMV uses `2e-5`, `2e-3`, and
+`1.6e-2` respectively, times `max(1e-3, sum(abs(x * w)))`. The MoE absolute
+bounds for the same dtypes are `1e-2`, `2e-2`, and `4e-2`.
 [Dedicated Q8_0 and NVFP4 Fast matvecs](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs)
 and [Factored half2 E2M1 Fast QMV for dense MXFP4 and MoE FP4](fp-contract/quant.md#factored-half2-e2m1-fast-qmv-for-dense-mxfp4-and-moe-fp4)
 cover the Fast FP4 and Q8_0 decode schedules, scaling rules, and tolerances.

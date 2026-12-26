@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Tier T1 fused `t1_gguf_mm64_act` (`BM=64, BN=32` gate+up, `BK=32, NSG=4`, `10,240 B` SRAM,
-//! 2-pass `c_sg.{g,u}[4][8][36]`): all-22 format parity/tails/determinism, directed bit-exact
+//! 2-pass `c_sg.{g,u}[4][8][36]`): all-format parity/tails/determinism, directed bit-exact
 //! single-store F32-retention regressions, special-value & `-80.0` threshold boundary locks,
 //! error/autodiff refusals, and real `nn::Mlp` prefill fusion.
 
@@ -40,6 +40,9 @@ fn nan_poisoned_2d(vals: &[f32], m: usize, k: usize, r_off: usize, c_off: usize,
 }
 
 fn raw_blocks_any(fmt: GgufFormat, ty: GgmlType, w_f32: &[f32], n: usize, k: usize) -> Vec<u8> {
+    if matches!(fmt, GgufFormat::IQ1S | GgufFormat::IQ1M) {
+        return super::iq1_blocks::iq1_blocks(fmt, n * (k / 256), 0x64ac_7121);
+    }
     if let Ok(raw) = rustymetal::gguf_quantize::encode(ty, w_f32, k, 1, None) {
         return raw;
     }
@@ -85,7 +88,7 @@ fn exact_act(x: &Array, wg: &GgufWeight, n: usize, is_geglu: bool) -> Vec<f32> {
     y.to_vec().unwrap()
 }
 
-const T1_FORMATS: [(GgufFormat, GgmlType); 22] = [
+const T1_FORMATS: [(GgufFormat, GgmlType); 24] = [
     (GgufFormat::Q8_0, GgmlType::Q8_0),
     (GgufFormat::Q4K, GgmlType::Q4_K),
     (GgufFormat::Q6K, GgmlType::Q6_K),
@@ -103,6 +106,8 @@ const T1_FORMATS: [(GgufFormat, GgmlType); 22] = [
     (GgufFormat::IQ2S, GgmlType::IQ2_S),
     (GgufFormat::IQ3XXS, GgmlType::IQ3_XXS),
     (GgufFormat::IQ3S, GgmlType::IQ3_S),
+    (GgufFormat::IQ1S, GgmlType::IQ1_S),
+    (GgufFormat::IQ1M, GgmlType::IQ1_M),
     (GgufFormat::MXFP4, GgmlType::MXFP4),
     (GgufFormat::NVFP4, GgmlType::NVFP4),
     (GgufFormat::Q1_0, GgmlType::Q1_0),
@@ -111,7 +116,7 @@ const T1_FORMATS: [(GgufFormat, GgmlType); 22] = [
 ];
 
 #[test]
-fn t1_gguf_mm32_and_mm64_all_22_formats_match_t2_exact() {
+fn t1_gguf_mm32_and_mm64_all_formats_match_t2_exact() {
     let mut rng = reference::rng::Rng::new(0x6432_7022);
     let x_vals: Vec<f32> = (0..65 * 256).map(|_| rng.uniform(-0.35, 0.35)).collect();
     let w_vals: Vec<f32> = (0..128 * 256).map(|_| rng.uniform(-0.35, 0.35)).collect();
@@ -151,18 +156,18 @@ fn t1_gguf_mm32_and_mm64_all_22_formats_match_t2_exact() {
     }
 }
 
-/// Fused `t1_gguf_mm64_act` (`BM=64, BN=32`, `BK=32, NSG=4`, `10,240 B` SRAM) across all 22 T1
+/// Fused `t1_gguf_mm64_act` (`BM=64, BN=32`, `BK=32, NSG=4`, `10,240 B` SRAM) across all T1
 /// GGUF formats, `F32`/`F16`/`BF16`, SwiGLU & GeGLU, aligned (`N=64` vec4) & unaligned (`N=37`
 /// scalar) epilogues, all Lock 2 tail shapes `M in {4, 5, 16, 17, 31, 32, 63, 64, 65, 512}`,
 /// `NaN`-poisoned guard bands, `0-ULP` repeat determinism, and error/autodiff refusals.
 #[test]
-fn t1_gguf_mm64_act_all_22_formats_tails_and_determinism() {
+fn t1_gguf_mm64_act_all_formats_tails_and_determinism() {
     let mut r = reference::rng::Rng::new(0x64ac_7022);
     let k = 256usize;
     let w_base: Vec<f32> = (0..128 * k).map(|_| r.uniform(-0.35, 0.35)).collect();
     let x_base: Vec<f32> = (0..512 * k).map(|_| r.uniform(-0.35, 0.35)).collect();
 
-    // 1. All 22 formats on `t1_gguf_mm64_act` across aligned vec4 (`N=64, M=32`) and unaligned
+    // 1. All formats on `t1_gguf_mm64_act` across aligned vec4 (`N=64, M=32`) and unaligned
     //    scalar (`N=37, M=65`) epilogues, both SwiGLU and GeGLU, all 3 dtypes.
     for (fmt, ty) in T1_FORMATS {
         for &(m, n) in &[(32usize, 64usize), (65, 37)] {

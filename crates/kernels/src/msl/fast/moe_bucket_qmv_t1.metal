@@ -223,6 +223,25 @@ static inline float t1_moe_apply_act(
     return act * u;
 }
 
+template <typename F>
+struct T1BucketActDecode {
+    static constant constexpr uint ROW_CHUNK = 4u;
+
+    static inline float4 deq(uint w, uint e, typename F::Meta m) {
+        return float4(F::deq(w, e, m), F::deq(w, e + 1u, m), F::deq(w, e + 2u, m), F::deq(w, e + 3u, m));
+    }
+};
+
+// On M3 Ultra, the four-row IQ1 gate/up loop spills for F32 and BF16.
+// Decode a quartet together and keep at most two activation rows live per pass.
+template <uint TAG>
+struct T1BucketActDecode<T1GgufIQ1<TAG>> {
+    typedef T1GgufIQ1<TAG> F;
+    static constant constexpr uint ROW_CHUNK = 2u;
+
+    static inline float4 deq(uint w, uint e, typename F::Meta m) { return F::deq4(w, e, m); }
+};
+
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_bucket_qmv_act(
     device const T*               X      [[buffer(0)]],
@@ -242,6 +261,7 @@ template <typename T, typename F>
     constexpr uint NR = 2u;
     constexpr uint W_PER_SEG = 16u / F::PER;
     constexpr uint Q_PER_W = F::PER / 4u;
+    constexpr uint ROW_CHUNK = T1BucketActDecode<F>::ROW_CHUNK;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     if (n_base >= P.n) return;
 
@@ -277,7 +297,7 @@ template <typename T, typename F>
     const float oai_alpha = is_oai ? as_type<float>(uint(P.w_ns)) : 0.0f;
     const float oai_limit = is_oai ? as_type<float>(uint(P.w_ks)) : 0.0f;
 
-    for (uint m_off = 0u; m_off < len; m_off += 4u) {
+    for (uint m_off = 0u; m_off < len; m_off += ROW_CHUNK) {
         const uint rem = len - m_off;
         const uint r0_id = rows[m_off];
         const long xr0 = P.x_off + long(r0_id / P.kk) * P.x_ts + long(r0_id % P.kk) * P.x_js;
@@ -308,21 +328,13 @@ template <typename T, typename F>
                     _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
                         const uint ko = k0 + j * F::PER + (q << 2);
                         const float4 xv = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
-                        const float4 dg0 = float4(
-                            F::deq(wg0, (q << 2) + 0u, mwg0), F::deq(wg0, (q << 2) + 1u, mwg0),
-                            F::deq(wg0, (q << 2) + 2u, mwg0), F::deq(wg0, (q << 2) + 3u, mwg0));
-                        const float4 du0 = float4(
-                            F::deq(wu0, (q << 2) + 0u, mwu0), F::deq(wu0, (q << 2) + 1u, mwu0),
-                            F::deq(wu0, (q << 2) + 2u, mwu0), F::deq(wu0, (q << 2) + 3u, mwu0));
+                        const float4 dg0 = T1BucketActDecode<F>::deq(wg0, q << 2u, mwg0);
+                        const float4 du0 = T1BucketActDecode<F>::deq(wu0, q << 2u, mwu0);
                         g0 += dot(xv, dg0);
                         u0 += dot(xv, du0);
                         if (has_c1) {
-                            const float4 dg1 = float4(
-                                F::deq(wg1, (q << 2) + 0u, mwg1), F::deq(wg1, (q << 2) + 1u, mwg1),
-                                F::deq(wg1, (q << 2) + 2u, mwg1), F::deq(wg1, (q << 2) + 3u, mwg1));
-                            const float4 du1 = float4(
-                                F::deq(wu1, (q << 2) + 0u, mwu1), F::deq(wu1, (q << 2) + 1u, mwu1),
-                                F::deq(wu1, (q << 2) + 2u, mwu1), F::deq(wu1, (q << 2) + 3u, mwu1));
+                            const float4 dg1 = T1BucketActDecode<F>::deq(wg1, q << 2u, mwg1);
+                            const float4 du1 = T1BucketActDecode<F>::deq(wu1, q << 2u, mwu1);
                             g1 += dot(xv, dg1);
                             u1 += dot(xv, du1);
                         }
@@ -337,15 +349,17 @@ template <typename T, typename F>
                 if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg1, su1, P.aux, gb1, ub1, oai_alpha, oai_limit));
             }
         } else {
+            const bool has_r2 = ROW_CHUNK > 2u && rem > 2u;
+            const bool has_r3 = ROW_CHUNK > 3u && rem > 3u;
             const uint r1_id = rows[m_off + 1u];
             const long xr1 = P.x_off + long(r1_id / P.kk) * P.x_ts + long(r1_id % P.kk) * P.x_js;
             const bool al1 = contig && ((xr1 & 3l) == 0l);
-            const uint r2_id = (rem > 2u) ? rows[m_off + 2u] : r0_id;
-            const long xr2 = (rem > 2u) ? (P.x_off + long(r2_id / P.kk) * P.x_ts + long(r2_id % P.kk) * P.x_js) : xr0;
-            const bool al2 = (rem > 2u) && contig && ((xr2 & 3l) == 0l);
-            const uint r3_id = (rem > 3u) ? rows[m_off + 3u] : r0_id;
-            const long xr3 = (rem > 3u) ? (P.x_off + long(r3_id / P.kk) * P.x_ts + long(r3_id % P.kk) * P.x_js) : xr0;
-            const bool al3 = (rem > 3u) && contig && ((xr3 & 3l) == 0l);
+            const uint r2_id = (has_r2) ? rows[m_off + 2u] : r0_id;
+            const long xr2 = (has_r2) ? (P.x_off + long(r2_id / P.kk) * P.x_ts + long(r2_id % P.kk) * P.x_js) : xr0;
+            const bool al2 = (has_r2) && contig && ((xr2 & 3l) == 0l);
+            const uint r3_id = (has_r3) ? rows[m_off + 3u] : r0_id;
+            const long xr3 = (has_r3) ? (P.x_off + long(r3_id / P.kk) * P.x_ts + long(r3_id % P.kk) * P.x_js) : xr0;
+            const bool al3 = (has_r3) && contig && ((xr3 & 3l) == 0l);
 
             float4 g0 = float4(0.0f), u0 = float4(0.0f);
             float4 g1 = float4(0.0f), u1 = float4(0.0f);
@@ -366,39 +380,31 @@ template <typename T, typename F>
                         const uint ko = k0 + j * F::PER + (q << 2);
                         const float4 x0 = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
                         const float4 x1 = t1_moe_load4(X, xr1, ko, P.x_cs, al1, contig);
-                        const float4 x2 = (rem > 2u) ? t1_moe_load4(X, xr2, ko, P.x_cs, al2, contig) : float4(0.0f);
-                        const float4 x3 = (rem > 3u) ? t1_moe_load4(X, xr3, ko, P.x_cs, al3, contig) : float4(0.0f);
-                        const float4 dg0 = float4(
-                            F::deq(wg0, (q << 2) + 0u, mwg0), F::deq(wg0, (q << 2) + 1u, mwg0),
-                            F::deq(wg0, (q << 2) + 2u, mwg0), F::deq(wg0, (q << 2) + 3u, mwg0));
-                        const float4 du0 = float4(
-                            F::deq(wu0, (q << 2) + 0u, mwu0), F::deq(wu0, (q << 2) + 1u, mwu0),
-                            F::deq(wu0, (q << 2) + 2u, mwu0), F::deq(wu0, (q << 2) + 3u, mwu0));
+                        const float4 x2 = (has_r2) ? t1_moe_load4(X, xr2, ko, P.x_cs, al2, contig) : float4(0.0f);
+                        const float4 x3 = (has_r3) ? t1_moe_load4(X, xr3, ko, P.x_cs, al3, contig) : float4(0.0f);
+                        const float4 dg0 = T1BucketActDecode<F>::deq(wg0, q << 2u, mwg0);
+                        const float4 du0 = T1BucketActDecode<F>::deq(wu0, q << 2u, mwu0);
                         g0.x += dot(x0, dg0); u0.x += dot(x0, du0);
                         g0.y += dot(x1, dg0); u0.y += dot(x1, du0);
-                        if (rem > 2u) { g0.z += dot(x2, dg0); u0.z += dot(x2, du0); }
-                        if (rem > 3u) { g0.w += dot(x3, dg0); u0.w += dot(x3, du0); }
+                        if (has_r2) { g0.z += dot(x2, dg0); u0.z += dot(x2, du0); }
+                        if (has_r3) { g0.w += dot(x3, dg0); u0.w += dot(x3, du0); }
                         if (has_c1) {
-                            const float4 dg1 = float4(
-                                F::deq(wg1, (q << 2) + 0u, mwg1), F::deq(wg1, (q << 2) + 1u, mwg1),
-                                F::deq(wg1, (q << 2) + 2u, mwg1), F::deq(wg1, (q << 2) + 3u, mwg1));
-                            const float4 du1 = float4(
-                                F::deq(wu1, (q << 2) + 0u, mwu1), F::deq(wu1, (q << 2) + 1u, mwu1),
-                                F::deq(wu1, (q << 2) + 2u, mwu1), F::deq(wu1, (q << 2) + 3u, mwu1));
+                            const float4 dg1 = T1BucketActDecode<F>::deq(wg1, q << 2u, mwg1);
+                            const float4 du1 = T1BucketActDecode<F>::deq(wu1, q << 2u, mwu1);
                             g1.x += dot(x0, dg1); u1.x += dot(x0, du1);
                             g1.y += dot(x1, dg1); u1.y += dot(x1, du1);
-                            if (rem > 2u) { g1.z += dot(x2, dg1); u1.z += dot(x2, du1); }
-                            if (rem > 3u) { g1.w += dot(x3, dg1); u1.w += dot(x3, du1); }
+                            if (has_r2) { g1.z += dot(x2, dg1); u1.z += dot(x2, du1); }
+                            if (has_r3) { g1.w += dot(x3, dg1); u1.w += dot(x3, du1); }
                         }
                     }
                 }
             }
             const float sg00 = simd_sum(g0.x), su00 = simd_sum(u0.x), sg01 = simd_sum(g1.x), su01 = simd_sum(u1.x);
             const float sg10 = simd_sum(g0.y), su10 = simd_sum(u0.y), sg11 = simd_sum(g1.y), su11 = simd_sum(u1.y);
-            const float sg20 = (rem > 2u) ? simd_sum(g0.z) : 0.0f, su20 = (rem > 2u) ? simd_sum(u0.z) : 0.0f;
-            const float sg21 = (rem > 2u) ? simd_sum(g1.z) : 0.0f, su21 = (rem > 2u) ? simd_sum(u1.z) : 0.0f;
-            const float sg30 = (rem > 3u) ? simd_sum(g0.w) : 0.0f, su30 = (rem > 3u) ? simd_sum(u0.w) : 0.0f;
-            const float sg31 = (rem > 3u) ? simd_sum(g1.w) : 0.0f, su31 = (rem > 3u) ? simd_sum(u1.w) : 0.0f;
+            const float sg20 = (has_r2) ? simd_sum(g0.z) : 0.0f, su20 = (has_r2) ? simd_sum(u0.z) : 0.0f;
+            const float sg21 = (has_r2) ? simd_sum(g1.z) : 0.0f, su21 = (has_r2) ? simd_sum(u1.z) : 0.0f;
+            const float sg30 = (has_r3) ? simd_sum(g0.w) : 0.0f, su30 = (has_r3) ? simd_sum(u0.w) : 0.0f;
+            const float sg31 = (has_r3) ? simd_sum(g1.w) : 0.0f, su31 = (has_r3) ? simd_sum(u1.w) : 0.0f;
             if (lane == 0u) {
                 const ulong y0 = ulong(r0_id) * P.n, y1 = ulong(r1_id) * P.n;
                 Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg00, su00, P.aux, gb0, ub0, oai_alpha, oai_limit));
@@ -407,12 +413,12 @@ template <typename T, typename F>
                     Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg01, su01, P.aux, gb1, ub1, oai_alpha, oai_limit));
                     Y[y1 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg11, su11, P.aux, gb1, ub1, oai_alpha, oai_limit));
                 }
-                if (rem > 2u) {
+                if (has_r2) {
                     const ulong y2 = ulong(r2_id) * P.n;
                     Y[y2 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg20, su20, P.aux, gb0, ub0, oai_alpha, oai_limit));
                     if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg21, su21, P.aux, gb1, ub1, oai_alpha, oai_limit));
                 }
-                if (rem > 3u) {
+                if (has_r3) {
                     const ulong y3 = ulong(r3_id) * P.n;
                     Y[y3 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg30, su30, P.aux, gb0, ub0, oai_alpha, oai_limit));
                     if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg31, su31, P.aux, gb1, ub1, oai_alpha, oai_limit));
@@ -454,6 +460,8 @@ RX_T1_MOE_BQMV_FMT(iq4_xs, T1GgufIQ4XS)
 RX_T1_MOE_BQMV_FMT(iq2_xxs, T1GgufIQ2XXS)
 RX_T1_MOE_BQMV_FMT(iq2_xs, T1GgufIQ2XS)
 RX_T1_MOE_BQMV_FMT(iq2_s, T1GgufIQ2S)
+RX_T1_MOE_BQMV_FMT(iq1_s, T1GgufIQ1S)
+RX_T1_MOE_BQMV_FMT(iq1_m, T1GgufIQ1M)
 RX_T1_MOE_BQMV_FMT(iq3_xxs, T1GgufIQ3XXS)
 RX_T1_MOE_BQMV_FMT(iq3_s, T1GgufIQ3S)
 RX_T1_MOE_BQMV_FMT(mxfp4, T1GgufMXFP4)

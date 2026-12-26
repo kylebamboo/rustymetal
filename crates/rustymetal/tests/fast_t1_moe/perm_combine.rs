@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 #![deny(unsafe_code)]
 //! Lock 3b (`prefill-s3b-moe-perm-combine`) integration tests:
-//! 1. All 99 new `moe_perm_t1.metal` pipelines report `kernelRegisterSpill == 0` and exact SRAM
+//! 1. All `moe_perm_t1.metal` pipelines report `kernelRegisterSpill == 0` and exact SRAM
 //!    budgets (`6,400 B` for `mm16_act_perm` / `mm16_perm` = 4 TGs/core, `0 B` for `perm_gather`
 //!    and `combine_perm[_sigmoid]`).
 //! 2. `SparseMoe` layer-level parity, `0-ULP` repeat determinism, split `[E, 2I, D]` views,
@@ -24,9 +24,9 @@ use rustymetal::moe::{Experts, SharedExpert, SparseMoe, V3RoutingConfig};
 use rustymetal::nn::{Linear, Mlp, Projections};
 use rustymetal::{Array, Device, GgufFormat, GgufWeight, MatmulImpl};
 
-const GGUF_FORMATS: [&str; 22] = [
+const GGUF_FORMATS: [&str; 24] = [
     "q8_0", "q4_k", "q6_k", "q4_0", "q4_1", "q5_0", "q5_1", "q2_k", "q3_k", "q5_k", "iq4_nl", "iq4_xs",
-    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0",
+    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0",
 ];
 const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
 
@@ -54,7 +54,7 @@ fn dense_linear(r: &mut Rng, out_f: usize, in_f: usize, dt: Dtype, dev: Device) 
 }
 
 #[test]
-fn t1_moe_perm_all_99_pipelines_zero_register_spill_and_sram_budget() {
+fn t1_moe_perm_all_pipelines_zero_register_spill_and_sram_budget() {
     let ctx = Context::new().unwrap();
     let moe_lib = ctx.compile_domain_for("t1_moe_perm_gather_f16").unwrap();
     let mut checked = 0usize;
@@ -96,7 +96,7 @@ fn t1_moe_perm_all_99_pipelines_zero_register_spill_and_sram_budget() {
         checked += 1;
     }
 
-    assert_eq!(checked, 99);
+    assert_eq!(checked, 107);
 }
 
 #[test]

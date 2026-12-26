@@ -5,7 +5,7 @@
 use rustymetal::gguf::GgmlType;
 use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight};
 
-fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &str) {
+pub(super) fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
     let mut max_abs = 0.0f32;
     let mut max_rel = 0.0f32;

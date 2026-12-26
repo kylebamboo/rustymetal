@@ -9,5 +9,8 @@ mod gguf_core;
 mod gguf_mm64;
 mod gguf_mm64_act;
 mod gguf_mm64x32;
+mod iq1;
+#[path = "../support/iq1.rs"]
+mod iq1_blocks;
 mod mm_6kib;
 mod norm;

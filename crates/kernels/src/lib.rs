@@ -662,6 +662,14 @@ mod tests {
             (Domain::FastAttn, "t1_mla_kv_prep_f32_f32"),
             (Domain::FastMoe, "t1_moe_combine_sigmoid_add_f32_f32"),
             (Domain::FastMoe, "t1_moe_gguf_q40_qmv_nr4_sg2_f32"),
+            (Domain::FastGguf, "t1_gguf_mm32_iq1_s_f32"),
+            (Domain::FastGguf, "t1_gguf_mm64_iq1_m_f16"),
+            (Domain::FastGguf, "t1_gguf_qmv_m1_iq1_s_bf16"),
+            (Domain::FastMoe, "t1_moe_gguf_mm64_iq1_s_f16"),
+            (Domain::FastMoe, "t1_moe_gguf_mm16_iq1_m_f32"),
+            (Domain::FastMoe, "t1_moe_gguf_mm16_perm_iq1_s_bf16"),
+            (Domain::FastMoe, "t1_moe_gguf_qmv_iq1_m_f32"),
+            (Domain::FastMoe, "t1_moe_gguf_bucket_qmv_iq1_s_f16"),
             (Domain::MoeAndGgufMoe, "moe_bucket_sram"),
         ] {
             assert_eq!(Domain::for_kernel(k), dom, "domain routing for {k}");
