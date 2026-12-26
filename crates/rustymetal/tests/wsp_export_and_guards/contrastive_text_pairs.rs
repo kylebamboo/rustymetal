@@ -609,14 +609,14 @@ fn text_pairs_cli_refusals_lcp_empty_divergence_and_domain_buckets() {
     let ink_s = ink_dir.to_str().unwrap();
     let r_ip = run_wsp(&[
         "edit", "--model", ink_s, "--contrastive-pairs", pairs_5.to_str().unwrap(),
-        "--no-default-protect-spans", "--target", "attention", "--layer", "1",
+        "--no-default-protect-spans", "--target", "attention", "--layer", "1", "--allow-looped-layer",
         "--min-domain-consistency", "0.0", "--budget", "60", "--max-kl", "10.0",
         "--out", out_ink_p.to_str().unwrap(), "--cpu",
     ]);
     assert!(r_ip.status.success(), "Inkling 2 --contrastive-pairs failed: {}", String::from_utf8_lossy(&r_ip.stderr));
     let r_is = run_wsp(&[
         "edit", "--model", ink_s, "--contrastive-spans", ink_spans_path.to_str().unwrap(),
-        "--target", "attention", "--layer", "1",
+        "--target", "attention", "--layer", "1", "--allow-looped-layer",
         "--min-domain-consistency", "0.0", "--budget", "60", "--max-kl", "10.0",
         "--out", out_ink_s.to_str().unwrap(), "--cpu",
     ]);
