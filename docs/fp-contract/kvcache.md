@@ -116,20 +116,41 @@ Under `ExecMode::Fast` (`Domain::SealedTq4Fast`, `msl/fast/flash_decode_sealed_t
 and `flash_prefill_tq4_t1.metal`), `select_sealed_dispatch` routes `tq <= 16` to
 `t1_tq4_sealed_decode_d{64,128,256,512}_*` (plus `t1_tq4_sealed_merge_d{64,128,256,512}_*`
 when split) and `tq > 16` to `t1_tq4_sealed_prefill_d{64,128,256,512}_*`.
-Prefill uses FP32 8×8 SIMD-group matrix multiply over 32-row query tiles at D=64 and D=128
-(128 threads at D=64; 256 threads at D=128 in four eight-row waves) and 8-row query tiles at
-D=256 and D=512 (128 threads at D=256; 256 threads at D=512), with one SIMD group per
-H64 channel block for each group of eight query rows. It shares staged K/V
-tiles across query rows and distributes the value products across SIMD groups.
+Prefill streams H64 channel tiles with F32 8×8 SIMD-group matrix accumulators.
+Packed products use half operands for F16 queries and bfloat operands for BF16
+queries on Apple9 or newer. Apple7 and Apple8 use half operands for BF16 queries.
+F32 queries and dense products keep F32 operands. Query tiles have 32 rows at
+D=64 and D=128 and 8 rows at D=256 and D=512. Groups share the staged K/V
+tiles across query rows and distribute score and value fragments across SIMD groups.
+Each query tile rotates once. D=64 retains it in threadgroup memory. Wider
+queries use one preparatory dispatch and one activation-sized scratch buffer
+shared by the prefill threadgroups. At D=256 and D=512 a threadgroup computes
+up to 128 output channels while using the full query and key width for scores.
 Each row chooses the fresh or packed representation
 at the original seal boundary. Future non-finite K and V rows are masked out before softmax
 and PV; a causal tile containing non-finite values uses
 scalar PV over its visible keys, and visible non-finite scores or poisoned meta scales produce
-canonical NaN (`0x7fc00000` F32 / `0x7e00` F16 / `0x7fc0` BF16). Prefill inverse-rotates each packed block's
-weighted value sum before adding it to the unrotated accumulator. Dense sink,
+canonical NaN (`0x7fc00000` F32 / `0x7e00` F16 / `0x7fc0` BF16). Prefill
+inverse-rotates the packed weighted residual sum in the epilogue. Dense sink,
 tail, fresh-row, and block-mean contributions stay unrotated at every width and
 across decode split merge. Elementwise rescaling and causal masking preserve
 the dense sink isolation check at 0 ULP.
+For Gemma 4 Fast global attention with shared K/V projection, equal-width
+codes, and H64-aligned rotary segments, a sealed row stores the rotated key
+segments, common unrotated value channels, and rotated-channel values before
+RoPE. At D=512 with 128 rotary channels this uses 640 packed channels instead
+of 1024, before allocation rounding and accounting for the dense sink and tail.
+With zero rotary channels the packed row width is D. On shared unrotated
+channels the query is multiplied by the key-norm weight in F32 before the
+H64 transform and the block-center dot product. Dense rows keep their original
+K/V inputs. Exact mode uses the independent K/V format. High-position
+(`pos >= 2048`) shared-plane logit differences against independent Fast planes
+are bounded by `1e-3` for F16 and `1e-2` for BF16.
+Sparse routing, asymmetric codecs and misaligned rotary segments use independent
+packed planes. A shared v3 persisted layer
+marks the V codec byte's high bit and stores the rotary half-width before
+the planes. The V payload then contains its dense sink and tail, and restore
+aliases the packed arrays from K.
 T1 uses a base-2 exponential and has maximum absolute error versus T2 of
 `1e-4` for F32 queries, `1e-3` for F16, and `1e-2` for BF16. Repeated T1
 runs on the same inputs are bitwise identical. The numerical check for the
@@ -151,12 +172,16 @@ both inputs to the new maximum, and inverse-rotates once after the merge. Muse a
 its sigmoid gate after rounding the attention result and gate to activation
 dtype, before the final store. All 44 `t1_tq4_sealed_{decode,prefill,merge}` pipelines have
 zero register spills (`kernelRegisterSpill == false`) and stay within static threadgroup memory
-limits (`20 KiB` for decode/merge, `26 KiB` for prefill). GPU dispatch fails closed with
+limits (`20 KiB` for decode/merge, `16 KiB` for prefill). The prefill query
+rotation pipelines use zero static threadgroup bytes and require zero spills.
+GPU dispatch fails closed with
 `Error::Unsupported` if required threadgroup threads exceed the pipeline maximum
 (`"{name}: {threads} threads per threadgroup, pipeline max {max_threads}"`) or if the split
 partial buffer `rows * splits * 8 * (d + 1)` overflows or exceeds `max_buffer_length`
 (`"sealed attention split buffer exceeds Metal allocation limit"`), and with `Error::Internal`
 if K/V packed or mean capacities disagree (`"sealed KV K/V capacities disagree"`).
+The prefill encoder validates the rotated-query buffer against the Metal
+allocation limit (`"sealed prefill rotated query exceeds Metal allocation limit"`).
 
 The F32 split-K gated output check uses maximum absolute error `1e-4`
 against single-stream attention. The 20-turn coherence check uses mean
@@ -197,6 +222,20 @@ retains its existing dispatch; opt-in model-forward routing is defined under
   `m * exp(logit - max)`. Its scaled score includes
   `min(delta_max, (0.5 * scale^2) * sum(q_rel^2 * max(M2/m, 0)))` (unit variance gain),
   with `delta_max = 8` by default. Values and value means stay unrotated.
+  `DyadicDeltaMode::Off` sets this correction to zero.
+  `DiagClamped` retains the diagonal correction above.
+  `PhaseSmooth` adds `0.5 * (1 - gamma^2) * (k0^2 + k0_mate^2)` to
+  the population variance before the query-weighted reduction. Here `gamma`
+  is the pair's Dirichlet attenuation and `k0` is the undamped residual
+  summary mean. Unrotated channels add zero.
+- `PhaseSmooth` snapshots the online softmax maximum and mass after sinks and
+  tail. For each summary, let `s1 = scale * dot + log(kept)` and
+  `m_ref = max(m_anchor, s1)`. In that frame the summary mass fraction is
+  `w0 = exp(s1 - m_ref) / (l_anchor * exp(m_anchor - m_ref) + exp(s1 - m_ref) + 1e-20)`.
+  Multiply the phase-aware correction by `w0 / (w0 + tau_mass)` with
+  finite positive `tau_mass` (default `0.01`). Selected blocks do not influence
+  the anchor, regardless of the split count. The overflow fixture allows a
+  summary more than 90 nats above the anchor and requires finite output.
 - The same low-frequency pair mask (`theta * 63 < pi/2`) and signed H64 transform
   apply to keys and queries. Packed sign agreement uses the maximum signed dot across
   the KV head's query group. Ties favor the earlier physical block. The per-head LRU
@@ -254,10 +293,15 @@ The T1-to-T0 maximum absolute bounds are `1e-4` F32, `1e-3` F16, and
 `1e-2` BF16. Full selection has the same F32 and F16 bounds against dense
 sealed T1. All 36 dyadic pipelines require zero register spill. The 12 routing
 pipelines use at most 12 KiB of threadgroup memory and the 16 attend pipelines
-use at most 3.5 KiB. Block-moments scratch is checked against the Metal
+use at most 3.1 KiB. Split zero reuses the query tile's memory to stage the
+undamped key means for phase variance. Block-moments scratch is checked against the Metal
 allocation limit. The sparse cache config requires a positive block budget,
 sealed KV, and Fast execution. Default sealed dispatch keeps its existing FP
 contract.
+
+The teacher-forced `kv_quality --decode-after` ablation feeds individual tokens
+after the prefill boundary. Its sparse modes target an absolute difference of
+at most `0.0005` in mean decision-token KL and `0.005` in perplexity against T2.
 
 ### Model-forward sparse sealed KV
 

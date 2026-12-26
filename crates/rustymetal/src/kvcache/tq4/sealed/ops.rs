@@ -1,7 +1,7 @@
 //! Lazy graph operations and CPU/Metal dispatch for sealed KV.
 
 use super::super::dyadic::{metal_ops, route_ops};
-use super::u32_of;
+use super::{keqv, u32_of};
 use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
 use crate::layout::{Win, span, strided_offset};
@@ -20,7 +20,9 @@ pub(crate) fn seal_64(
     let &[1, h, n, d] = x.shape() else {
         return Err(invalid("seal_64 requires [1, Hkv, T, D]".into()));
     };
-    tq4::check_head_dim(d).map_err(Error::Unsupported)?;
+    if d == 0 || !d.is_multiple_of(BLOCK) || d > 1024 {
+        return Err(invalid("seal_64 requires 1..=16 H64 groups".into()));
+    }
     if h == 0
         || n == 0
         || !n.is_multiple_of(SEAL_ROWS)
@@ -108,6 +110,9 @@ pub(crate) fn run_cpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
 ) -> Result<Vec<u32>> {
+    if matches!(prim, Prim::KvSealedAttention(p) if p.rotary_half_plus_one != 0) {
+        return Err(Error::Unsupported("shared-plane sealed KV requires Fast Gemma 4 attention".into()));
+    }
     if matches!(prim, Prim::KvSealedAttention(_)) && matches!(inputs.len(), metal_ops::INPUT_COUNT | route_ops::ROUTE_INPUT_COUNT) {
         return Err(Error::Unsupported("dyadic sparse Metal decode requires a GPU".into()));
     }
@@ -389,7 +394,7 @@ pub(crate) fn encode_gpu(
             {
                 return Err(Error::Internal("sealed KV K/V capacities disagree".into()));
             }
-            if inputs.len() == metal_ops::INPUT_COUNT {
+            if p.rotary_half_plus_one == 0 && inputs.len() == metal_ops::INPUT_COUNT {
                 return metal_ops::encode((ctx, enc), p, inputs, ins, out, capacities, scratch);
             }
             let kv = &inputs[1];
@@ -408,6 +413,35 @@ pub(crate) fn encode_gpu(
             } else {
                 None
             };
+            let prefill = p.fast && n > 16;
+            let output_groups = if prefill { (d / 128).max(1) } else { splits };
+            let weight = if p.rotary_half_plus_one == 0 { 0 } else { keqv::weight_index(p) };
+            let rel = if p.relative { u32_of(inputs[11].shape()[3], "relative extent")? } else { 0 };
+            let params = bytes([
+                dims[0], dims[1], dims[2], u32_of(hkv, "kv heads")?,
+                p.offset, p.sealed, p.layer, p.scale, p.k_width as u32, p.v_width as u32, rel,
+                u32_of(capacities[0], "sealed capacity")?, u32_of(capacities[1], "sealed mean capacity")?,
+                tile as u32, u32::from(p.gated), u32_of(splits, "sealed splits")?,
+                u32_of(split_rows, "sealed split rows")?, p.fresh_start, p.rotary_half_plus_one,
+            ]);
+            let qrot = if prefill && d >= 128 {
+                let size = x.size().checked_mul(x.dtype().size())
+                    .filter(|&n| n <= ctx.max_buffer_length)
+                    .ok_or_else(|| Error::Unsupported("sealed prefill rotated query exceeds Metal allocation limit".into()))?;
+                let rows4 = x.size() / 4;
+                u32_of(rows4, "sealed prefill query grid")?;
+                let qrot = Arc::new(Storage::alloc(size)?);
+                let pso = ctx.pipeline(&format!("t1_tq4_sealed_qrot_d{d}_{}", x.dtype().name()))?;
+                enc.set_pipeline(&pso);
+                bind(0);
+                enc.set_buffer(1, ins[weight].buffer(), inputs[weight].offset() * inputs[weight].dtype().size());
+                enc.set_buffer(2, qrot.buffer(), 0);
+                enc.set_bytes(3, &params);
+                enc.dispatch_threads(MTLSize::x(rows4), MTLSize::x(128));
+                Some(qrot)
+            } else {
+                None
+            };
             enc.set_pipeline(&pso);
             for i in 0..12 {
                 bind(i);
@@ -420,48 +454,30 @@ pub(crate) fn encode_gpu(
                     inputs[i].offset() * inputs[i].dtype().size(),
                 );
             }
+            if p.fast {
+                enc.set_buffer(17, ins[weight].buffer(), inputs[weight].offset() * inputs[weight].dtype().size());
+            }
             enc.set_buffer(12, out.buffer(), 0);
-            let rel = if p.relative {
-                u32_of(inputs[11].shape()[3], "relative extent")?
-            } else {
-                0
-            };
             let partial = if splits > 1 {
                 let bytes = sealed_split_bytes(h * n, splits, d, ctx.max_buffer_length)?;
                 Some(Arc::new(Storage::alloc(bytes)?))
             } else {
                 None
             };
-            enc.set_buffer(14, partial.as_deref().unwrap_or(out).buffer(), 0);
-            let params = bytes([
-                dims[0],
-                dims[1],
-                dims[2],
-                u32_of(hkv, "kv heads")?,
-                p.offset,
-                p.sealed,
-                p.layer,
-                p.scale,
-                p.k_width as u32,
-                p.v_width as u32,
-                rel,
-                u32_of(capacities[0], "sealed capacity")?,
-                u32_of(capacities[1], "sealed mean capacity")?,
-                tile as u32,
-                u32::from(p.gated),
-                u32_of(splits, "sealed splits")?,
-                u32_of(split_rows, "sealed split rows")?,
-                p.fresh_start,
-            ]);
+            enc.set_buffer(14, qrot.as_deref().or(partial.as_deref()).unwrap_or(out).buffer(), 0);
             enc.set_bytes(13, &params);
             enc.dispatch_threadgroups(
-                MTLSize::new((h / hkv * n).div_ceil(tile), hkv, splits),
+                MTLSize::new((h / hkv * n).div_ceil(tile), hkv, output_groups),
                 MTLSize::x(threads),
             );
             if let (Some(partial), Some(merge)) = (partial, merge) {
                 let i = if p.gated { 11 } else { 0 };
                 encode_sealed_merge(enc, &merge, (&partial, out), (&inputs[i], &ins[i]), &params, h * n);
                 scratch.push(partial);
+                return Ok(2);
+            }
+            if let Some(qrot) = qrot {
+                scratch.push(qrot);
                 return Ok(2);
             }
         }

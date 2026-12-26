@@ -6,6 +6,7 @@ use crate::kvcache::{KvCache, KvCacheConfig, KvDims, KvEstimate, KvQuant, KvUse}
 use crate::{Dtype, Error, Result};
 use reference::tq4::{BLOCK, CodeWidth, SEAL_ROWS, SINK_ROWS, TAIL_ROWS};
 
+pub(crate) mod keqv;
 pub(crate) mod ops;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ pub struct SealedPlane {
     pub(crate) tail_len: usize,
     pub(crate) width: CodeWidth,
     pub(crate) fresh: Option<Array>,
+    pub(crate) rotary_half: Option<usize>,
 }
 
 impl SealedPlane {
@@ -57,21 +59,34 @@ impl SealedPlane {
     }
 
     fn empty(x: &Array, width: CodeWidth) -> Result<Self> {
+        Self::empty_packed(x, width, x.shape()[3])
+    }
+
+    fn empty_packed(x: &Array, width: CodeWidth, packed: usize) -> Result<Self> {
         let d = x.shape()[3];
         Ok(Self {
             sinks: zeros(x, x.dtype(), SINK_ROWS, d)?,
-            qs: zeros(x, Dtype::U32, SEAL_ROWS, d * width as usize / 32)?,
-            meta: zeros(x, Dtype::F16, SEAL_ROWS, d / BLOCK)?,
-            blk_mean: zeros(x, Dtype::F16, 1, d)?,
+            qs: zeros(x, Dtype::U32, SEAL_ROWS, packed * width as usize / 32)?,
+            meta: zeros(x, Dtype::F16, SEAL_ROWS, packed / BLOCK)?,
+            blk_mean: zeros(x, Dtype::F16, 1, packed)?,
             tail: zeros(x, x.dtype(), TAIL_ROWS, d)?,
             sealed_len: 0,
             tail_len: 0,
             width,
             fresh: None,
+            rotary_half: None,
         })
     }
 
     fn append(&self, cache: &KvCache, x: &Array, layer: u32, is_v: bool) -> Result<Self> {
+        let (mut next, seal) = self.append_pending(cache, x)?;
+        if let Some((live, rows)) = seal {
+            next.seal_prefix(cache, &live, rows, layer, is_v)?;
+        }
+        Ok(next)
+    }
+
+    fn append_pending(&self, cache: &KvCache, x: &Array) -> Result<(Self, Option<(Array, usize)>)> {
         let mut next = self.clone();
         next.fresh = None;
         let offset = cache.len();
@@ -82,7 +97,7 @@ impl SealedPlane {
                 Array::try_write_slice(&self.sinks, &x.try_slice(2, 0, take_sinks)?, 2, offset)?;
         }
         if take_sinks == x.shape()[2] {
-            return Ok(next);
+            return Ok((next, None));
         }
         let incoming = x.try_slice(2, take_sinks, x.shape()[2])?;
         let kept_tail = offset.saturating_sub(SINK_ROWS + self.sealed_len);
@@ -93,7 +108,7 @@ impl SealedPlane {
             }
             next.tail = Array::try_write_slice(&self.tail, &incoming, 2, kept_tail)?;
             next.tail_len = total;
-            return Ok(next);
+            return Ok((next, None));
         }
         let to_seal = total / SEAL_ROWS * SEAL_ROWS;
         if to_seal == 0 {
@@ -104,13 +119,13 @@ impl SealedPlane {
             } else {
                 Array::try_concatenate(&[&self.tail.try_slice(2, 0, kept_tail)?, &incoming], 2)?
             };
-            next.seal_prefix(cache, &live, to_seal, layer, is_v)?;
-            if offset + 1 < SINK_ROWS + next.sealed_len {
+            if offset + 1 < SINK_ROWS + self.sealed_len + to_seal {
                 next.fresh = Some(live.try_slice(2, 0, to_seal)?.try_contiguous()?);
             }
+            return Ok((next, Some((live, to_seal))));
         }
         next.tail_len = total - to_seal;
-        Ok(next)
+        Ok((next, None))
     }
 
     fn seal_prefix(
@@ -121,8 +136,12 @@ impl SealedPlane {
         layer: u32,
         is_v: bool,
     ) -> Result<()> {
-        let (qs, meta, means) =
-            ops::seal_64(&live.try_slice(2, 0, rows)?, layer, is_v, self.width)?;
+        let packed = ops::seal_64(&live.try_slice(2, 0, rows)?, layer, is_v, self.width)?;
+        self.install_seal(cache, rows, packed)?;
+        self.finish_seal(live, rows)
+    }
+
+    fn install_seal(&mut self, cache: &KvCache, rows: usize, (qs, meta, means): (Array, Array, Array)) -> Result<()> {
         let end = self.sealed_len + rows;
         let cap = cache
             .config()
@@ -136,6 +155,10 @@ impl SealedPlane {
             cap / SEAL_ROWS,
         )?;
         self.sealed_len = end;
+        Ok(())
+    }
+
+    fn finish_seal(&mut self, live: &Array, rows: usize) -> Result<()> {
         let tail = zeros(live, live.dtype(), TAIL_ROWS, live.shape()[3])?;
         let total = live.shape()[2];
         self.tail = if rows == total {
@@ -215,7 +238,7 @@ pub(crate) fn append(
     let write = |x: &Array, old: Option<&KvPlane>, width, is_v| {
         let x = cache.store_rows(x)?;
         let current = match old {
-            Some(KvPlane::Sealed(p)) => p.clone(),
+            Some(KvPlane::Sealed(p)) if p.rotary_half.is_none() => p.clone(),
             None if cache.is_empty() => SealedPlane::empty(&x, width)?,
             _ => {
                 return Err(Error::Internal(
@@ -243,6 +266,7 @@ pub(crate) struct Attention {
     pub(crate) relative: bool,
     pub(crate) gated: bool,
     pub(crate) fast: bool,
+    pub(crate) rotary_half_plus_one: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -294,6 +318,14 @@ fn attend_with_extra(
     relative: Option<&Array>,
     gate: Option<&Array>,
 ) -> Result<Array> {
+    attend_impl(q, k, v, layer, offset, scale, fast, relative, gate, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_impl(
+    q: &Array, k: &SealedPlane, v: &SealedPlane, layer: u32, offset: usize, scale: f32,
+    fast: bool, relative: Option<&Array>, gate: Option<&Array>, key_weight: Option<&Array>,
+) -> Result<Array> {
     let &[1, h, tq, d] = q.shape() else {
         return Err(Error::InvalidArgument(
             "sealed KV attention requires [1, H, T, D] queries".into(),
@@ -318,6 +350,11 @@ fn attend_with_extra(
         ));
     }
     k.verify_prefix(end)?;
+    let rotary_half_plus_one = match (k.rotary_half, key_weight) {
+        (None, None) => 0,
+        (Some(half), Some(_)) if fast => u32_of(half / BLOCK + 1, "shared rotary half extent")?,
+        _ => return Err(Error::Unsupported("shared-plane sealed KV requires Fast Gemma 4 attention".into())),
+    };
     let mut inputs = vec![q.try_contiguous()?];
     for p in k.arrays().into_iter().chain(v.arrays()) {
         inputs.push(p.try_contiguous()?);
@@ -342,6 +379,9 @@ fn attend_with_extra(
         )?;
         inputs.extend([kf.clone(), vf.clone()]);
     }
+    if let Some(weight) = key_weight {
+        inputs.push(weight.try_astype(Dtype::F32)?.try_contiguous()?);
+    }
     let params = Attention {
         scale: scale.to_bits(),
         layer,
@@ -353,6 +393,7 @@ fn attend_with_extra(
         relative: relative.is_some(),
         gated: gate.is_some(),
         fast,
+        rotary_half_plus_one,
     };
     Array::op(
         Prim::KvSealedAttention(params),
@@ -473,8 +514,12 @@ impl KvCache {
                 let layer = u32_of(i, "kv_source_layer")?;
                 let kt = k.tail.try_slice(2, 0, k.logical_tail_len(self.len))?;
                 let vt = v.tail.try_slice(2, 0, v.logical_tail_len(self.len))?;
-                k.seal_prefix(self, &kt, SEAL_ROWS, layer, false)?;
-                v.seal_prefix(self, &vt, SEAL_ROWS, layer, true)?;
+                if let Some(half) = k.rotary_half {
+                    keqv::seal_pair(self, (&mut k, &mut v), (&kt, &vt), SEAL_ROWS, layer, half)?;
+                } else {
+                    k.seal_prefix(self, &kt, SEAL_ROWS, layer, false)?;
+                    v.seal_prefix(self, &vt, SEAL_ROWS, layer, true)?;
+                }
                 Ok((i, (KvPlane::Sealed(k), KvPlane::Sealed(v))))
             })
             .collect::<Result<Vec<_>>>()?;

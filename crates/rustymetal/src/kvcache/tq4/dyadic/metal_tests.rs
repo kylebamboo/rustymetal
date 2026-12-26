@@ -69,7 +69,7 @@ fn dyadic_metal_pipelines_have_zero_register_spill_and_fit_threadgroups() -> Res
             if flags.register_spill { spills.push(name.clone()); }
             let pipeline = ctx.pipeline(&name)?;
             assert!(pipeline.max_total_threads_per_threadgroup() >= ATTEND_THREADS);
-            assert!(pipeline.static_threadgroup_memory_length() <= 3_584, "{name} SRAM");
+            assert!(pipeline.static_threadgroup_memory_length() <= 3_174, "{name} SRAM");
         }
     }
     assert!(spills.is_empty(), "{} must have kernelRegisterSpill=0", spills.join(", "));
@@ -112,6 +112,43 @@ fn dyadic_metal_matches_t0_widths_codecs_gqa_and_budgets() -> Result<()> {
                     "D={dim}, {mode:?}, {qd:?}/{kd:?}, GQA={group}, k={top_k}, blocks={blocks}: {error}"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dyadic_delta_modes_match_t0_with_one_two_and_four_splits() -> Result<()> {
+    let d = 64;
+    for (blocks, top_k, splits) in [(0, 1, 1), (7, 1, 2), (7, 3, 4)] {
+        let len = SINK_ROWS + SEAL_ROWS * blocks + 5;
+        let shape = [1, 1, len, d];
+        let rotary = rope(d, false)?;
+        let mut k = vec![0.0; len * d];
+        for (pos, row) in k.chunks_exact_mut(d).enumerate().skip(SINK_ROWS).take(SEAL_ROWS * blocks) {
+            row[0] = 0.5;
+            row[16] = -0.25;
+            row[63] = 100.0;
+            rotary.rotate(row, pos as f32);
+        }
+        let v = sample(k.len(), 43);
+        let cpu = cache(KvQuant::SealedTq4, Device::Cpu, Dtype::F16, &shape, &k, &v)?;
+        let gpu = cache(KvQuant::SealedTq4, Device::Gpu, Dtype::F16, &shape, &k, &v)?;
+        let mut query = vec![0.0; d];
+        query[0] = 1.0;
+        query[16] = -0.5;
+        query[63] = 1.0;
+        let q = array(&query, &[1, 1, 1, d], Device::Gpu, Dtype::F32)?;
+        assert_eq!(tile_splits(d, top_k.min(blocks)).1, splits);
+        for mode in [DyadicDeltaMode::Off, DyadicDeltaMode::DiagClamped, DyadicDeltaMode::PhaseSmooth] {
+            let cfg = DyadicSparseConfig::new(top_k).with_delta_mode(mode).try_with_tau_mass(0.02)?;
+            let mut t0 = DyadicLayerState::try_new(cfg, 0, 1, rope(d, false)?)?;
+            let mut t1 = DyadicLayerState::try_new(cfg, 0, 1, rope(d, false)?)?;
+            let (kc, vc) = planes(&cpu)?;
+            let pos = (len - 1) as u32;
+            let want = t0.try_decode_scaled(kc, vc, pos, &query, 1.0)?;
+            let got = t1.try_decode_metal(planes(&gpu)?, &q, pos, 1.0, ExecMode::Fast)?.to_vec()?;
+            reference::check::assert_max_diff_le(&want, &got, 1e-4, "dyadic mode and split parity");
         }
     }
     Ok(())
@@ -282,7 +319,7 @@ fn route_params(blocks: usize) -> crate::kvcache::tq4::sealed::Attention {
     use reference::tq4::CodeWidth::Four;
     crate::kvcache::tq4::sealed::Attention {
         scale: 0, layer: 0, offset: 0, sealed: blocks as u32, fresh_start: 0,
-        k_width: Four, v_width: Four, relative: false, gated: false, fast: true,
+        k_width: Four, v_width: Four, relative: false, gated: false, fast: true, rotary_half_plus_one: 0,
     }
 }
 

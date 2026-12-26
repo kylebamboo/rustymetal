@@ -335,11 +335,16 @@ pub(crate) fn write_sealed<W: Write>(
     w.usize(k.sealed_len)?;
     w.usize(tail_len)?;
     w.u8(k.width as u8)?;
-    w.u8(v.width as u8)?;
+    w.u8(v.width as u8 | if k.rotary_half.is_some() { 0x80 } else { 0 })?;
+    if let Some(half) = k.rotary_half {
+        w.usize(half)?;
+    }
     let rows = [len.min(SINK_ROWS), k.sealed_len, k.sealed_len, k.sealed_len / SEAL_ROWS, tail_len];
-    for p in [k, v] {
-        for (a, rows) in p.arrays().into_iter().zip(rows) {
-            w.array(Some(a), Some((2, rows)))?;
+    for (side, p) in [k, v].into_iter().enumerate() {
+        for (i, (a, rows)) in p.arrays().into_iter().zip(rows).enumerate() {
+            if side == 0 || k.rotary_half.is_none() || i == 0 || i == 4 {
+                w.array(Some(a), Some((2, rows)))?;
+            }
         }
     }
     Ok(())
@@ -354,32 +359,47 @@ pub(crate) fn read_sealed<R: Read>(
     let (sealed_len, tail_len) = (r.usize()?, r.usize()?);
     if !sealed_len.is_multiple_of(SEAL_ROWS) || tail_len > TAIL_ROWS
         || sealed_len.checked_add(tail_len) != Some(len.saturating_sub(SINK_ROWS))
-        || r.u8()? != kw as u8 || r.u8()? != vw as u8
+        || r.u8()? != kw as u8
     {
         return Err(bad());
     }
-    let mut take = |width: reference::tq4::CodeWidth| -> Result<super::sealed::SealedPlane> {
+    let value_tag = r.u8()?;
+    let rotary_half = match value_tag {
+        tag if tag == vw as u8 => None,
+        tag if tag == vw as u8 | 0x80 && kw == vw => Some(r.usize()?),
+        _ => return Err(bad()),
+    };
+    let mut take = |width: reference::tq4::CodeWidth, alias: Option<&super::sealed::SealedPlane>|
+        -> Result<super::sealed::SealedPlane> {
         let mut read = |rows| r.sealed_array(device, rows)?.ok_or_else(bad);
         let sinks = read(len.min(SINK_ROWS))?;
-        let qs = read(sealed_len)?;
-        let meta = read(sealed_len)?;
-        let blk_mean = read(sealed_len / SEAL_ROWS)?;
+        let (qs, meta, blk_mean) = match alias {
+            Some(k) => (k.qs.clone(), k.meta.clone(), k.blk_mean.clone()),
+            None => (read(sealed_len)?, read(sealed_len)?, read(sealed_len / SEAL_ROWS)?),
+        };
         let tail = read(tail_len)?;
         let &[1, h, SINK_ROWS, d] = sinks.shape() else { return Err(bad()); };
         let &[1, _, rows, _] = qs.shape() else { return Err(bad()); };
-        if h == 0 || reference::tq4::check_head_dim(d).is_err() || rows < sealed_len
+        if reference::tq4::check_head_dim(d).is_err()
+            || rotary_half.is_some_and(|half| !super::sealed::keqv::valid_geometry(d, half))
+        {
+            return Err(bad());
+        }
+        let packed_d = d + 2 * rotary_half.unwrap_or(0);
+        if h == 0 || rows < sealed_len
             || rows == 0 || !rows.is_multiple_of(SEAL_ROWS)
-            || qs.shape() != [1, h, rows, d * width as usize / 32] || qs.dtype() != Dtype::U32
-            || meta.shape() != [1, h, rows, d / BLOCK] || meta.dtype() != Dtype::F16
-            || blk_mean.shape() != [1, h, rows / SEAL_ROWS, d] || blk_mean.dtype() != Dtype::F16
+            || qs.shape() != [1, h, rows, packed_d * width as usize / 32] || qs.dtype() != Dtype::U32
+            || meta.shape() != [1, h, rows, packed_d / BLOCK] || meta.dtype() != Dtype::F16
+            || blk_mean.shape() != [1, h, rows / SEAL_ROWS, packed_d] || blk_mean.dtype() != Dtype::F16
             || tail.shape() != [1, h, TAIL_ROWS, d] || tail.dtype() != sinks.dtype()
             || !matches!(sinks.dtype(), Dtype::F16 | Dtype::BF16)
         {
             return Err(bad());
         }
-        Ok(super::sealed::SealedPlane { sinks, qs, meta, blk_mean, tail, sealed_len, tail_len, width, fresh: None })
+        Ok(super::sealed::SealedPlane { sinks, qs, meta, blk_mean, tail, sealed_len, tail_len, width, fresh: None, rotary_half })
     };
-    let (k, v) = (take(kw)?, take(vw)?);
+    let k = take(kw, None)?;
+    let v = take(vw, rotary_half.map(|_| &k))?;
     if k.sinks.shape() != v.sinks.shape() || k.sinks.dtype() != v.sinks.dtype() || k.qs.shape()[2] != v.qs.shape()[2] {
         return Err(bad());
     }

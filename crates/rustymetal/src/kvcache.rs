@@ -62,7 +62,7 @@ pub use store::{
 };
 pub(crate) mod tq4;
 pub use tq4::KvPlane;
-pub use tq4::dyadic::{DyadicLayerState, DyadicRope, DyadicSparseConfig};
+pub use tq4::dyadic::{DyadicDeltaMode, DyadicLayerState, DyadicRope, DyadicSparseConfig};
 pub(crate) use tq4::{KvLayer, encode_gpu as encode_gpu_tq4, run_cpu as run_cpu_tq4};
 pub use estimate::{
     KvDims, KvEstimate, KvUse, ShrinkEstimate, WORKING_SET_FRACTION, check_memory, estimate,

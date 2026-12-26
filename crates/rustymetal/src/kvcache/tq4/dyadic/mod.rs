@@ -22,18 +22,60 @@ pub use attention::DyadicRope;
 pub(crate) use cache::DyadicCache;
 use moments::DyadicSummaryNode;
 
+/// Additive logit correction for a residual summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DyadicDeltaMode {
+    /// Use only the damped key mean.
+    Off = 0,
+    /// Cap the diagonal Welford variance correction at `delta_max`.
+    DiagClamped = 1,
+    /// Add rotational phase variance and smoothly gate by the summary's mass.
+    PhaseSmooth = 2,
+}
+
 /// Per-layer sparse decode settings. A zero budget uses only summaries for sealed rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DyadicSparseConfig {
     /// Number of sealed blocks read exactly per KV head and decode step.
     pub top_k: usize,
     delta_max_bits: u32,
+    delta_mode: DyadicDeltaMode,
+    tau_mass_bits: u32,
 }
 
 impl DyadicSparseConfig {
     /// Use the default variance correction limit of 8.
     pub fn new(top_k: usize) -> Self {
-        Self { top_k, delta_max_bits: 8.0_f32.to_bits() }
+        Self {
+            top_k,
+            delta_max_bits: 8.0_f32.to_bits(),
+            delta_mode: DyadicDeltaMode::DiagClamped,
+            tau_mass_bits: 0.01_f32.to_bits(),
+        }
+    }
+
+    /// Select the summary logit correction.
+    pub fn with_delta_mode(self, delta_mode: DyadicDeltaMode) -> Self {
+        Self { delta_mode, ..self }
+    }
+
+    /// Set the positive floor-mass scale for `PhaseSmooth`.
+    pub fn try_with_tau_mass(self, tau_mass: f32) -> Result<Self> {
+        if !tau_mass.is_finite() || tau_mass <= 0.0 {
+            return Err(Error::InvalidArgument("dyadic tau_mass must be finite and positive".into()));
+        }
+        Ok(Self { tau_mass_bits: tau_mass.to_bits(), ..self })
+    }
+
+    /// Active summary logit correction.
+    pub fn delta_mode(self) -> DyadicDeltaMode {
+        self.delta_mode
+    }
+
+    /// Floor-mass scale for `PhaseSmooth`.
+    pub fn tau_mass(self) -> f32 {
+        f32::from_bits(self.tau_mass_bits)
     }
 
     /// Set the maximum additive score correction from a summary's diagonal variance.

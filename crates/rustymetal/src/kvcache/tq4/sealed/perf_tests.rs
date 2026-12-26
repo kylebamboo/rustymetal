@@ -310,6 +310,7 @@ fn sealed_t1_chunk_parity_and_repeatability() -> Result<()> {
 #[test]
 fn sealed_pipeline_geometry_and_dispatch_limits() -> Result<()> {
     let ctx = kernels::Context::new()?;
+    let lib = ctx.compile_domain_for("t1_tq4_sealed_prefill_d128_f32_kvf16")?;
     for d in WIDTHS {
         for (stage, suffixes, threads) in [
             (
@@ -332,7 +333,7 @@ fn sealed_pipeline_geometry_and_dispatch_limits() -> Result<()> {
                     "{name}, threads={threads}"
                 );
                 let scratch_limit = if stage == "prefill" {
-                    26 * 1024
+                    16 * 1024
                 } else {
                     20 * 1024
                 };
@@ -340,6 +341,16 @@ fn sealed_pipeline_geometry_and_dispatch_limits() -> Result<()> {
                     pipeline.static_threadgroup_memory_length() <= scratch_limit,
                     "{name}, scratch limit {scratch_limit}"
                 );
+            }
+        }
+        if d >= 128 {
+            for dt in [Dtype::F16, Dtype::BF16, Dtype::F32] {
+                let name = format!("t1_tq4_sealed_qrot_d{d}_{}", dt.name());
+                let pso = ctx.pipeline(&name)?;
+                assert!(pso.max_total_threads_per_threadgroup() >= 128, "{name}");
+                assert_eq!(pso.static_threadgroup_memory_length(), 0, "{name}");
+                let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+                assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
             }
         }
     }

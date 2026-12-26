@@ -4,6 +4,7 @@
 //! and custom pre-router MoE branch (`docs/FP_CONTRACT_GEMMA4.md`).
 
 mod batch_decode;
+mod kv;
 mod kv_estimate;
 mod probes;
 pub(crate) mod safetensors;
@@ -527,7 +528,7 @@ fn gemma4_layer(
                 attend_long_image(model, env, &q, k, v, window)?
             }
             (Some(ca), _) => {
-                let o = ca.attend_readonly(donor as u32, &q, kb, vb, t, 1.0, window, model.attn_impl, fast)?;
+                let o = kv::attend_donor(model, ca, donor, &q, (kb, vb), (t, window), fast)?;
                 if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_from_cache(o, &q, ka, va, ca, donor, env, window)? }
             }
         }
@@ -567,10 +568,7 @@ fn gemma4_layer(
                 o
             }
             Some(ca) => {
-                let (o, kv) = match pre {
-                    Some(p) => ca.attend_dyadic_append(i, &p, &q, &k, &v, 1.0, model.attn_impl, fast),
-                    None => ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, fast),
-                }?;
+                let (o, kv) = kv::append_donor(model, g4, env, ca, i, (&q, &k, &v), pre, &k_norm.weight, window, fast)?;
                 let o = if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(&kv.0, &kv.1)?; image_rows_from_cache(o, &q, ka, va, ca, i, env, window)? };
                 new_kv.push(Some(kv));
                 o

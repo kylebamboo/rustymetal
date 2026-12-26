@@ -1,10 +1,10 @@
 use super::moments::{DyadicSummaryNode, Moments};
 use super::routing::{LruRouteState, sketch};
-use super::{DyadicLayerState, route_ops};
+use super::{DyadicDeltaMode, DyadicLayerState, DyadicSparseConfig, route_ops};
 use crate::kvcache::KvPlane;
 use crate::kvcache::tq4::sealed::SealedPlane;
 use crate::{Array, Device, Error, Result};
-use reference::math::exp_f32;
+use reference::math::{exp_f32, log_f32};
 use reference::ops::{add, div, fma, mul, rsqrt, sub};
 use reference::rope::{SIN_COS_MAX_ARG, sin_cos_f64};
 use reference::tq4::{self, BLOCK, QS_WORDS_PER_BLOCK, SEAL_ROWS, SINK_ROWS};
@@ -275,26 +275,34 @@ struct DecodeHead<'a> {
     rope: &'a DyadicRope,
     position: u32,
     scale: f32,
-    delta_max: f32,
+    config: DyadicSparseConfig,
     queries: &'a [f32],
     acc: Vec<Softmax>,
+    anchors: Vec<(f32, f32)>,
     rotated: Vec<f32>,
 }
 
 impl DecodeHead<'_> {
     fn attend(&mut self, key: &[f32], value: &[f32], position: f32, mass: usize, variance: &[f32]) -> Result<()> {
         let dim = self.rope.dim;
-        for (q, acc) in self.queries.chunks_exact(dim).zip(&mut self.acc) {
+        for (i, (q, acc)) in self.queries.chunks_exact(dim).zip(&mut self.acc).enumerate() {
             self.rotated.copy_from_slice(q);
             self.rope.rotate(&mut self.rotated, sub(self.position as f32, position));
             let dot = self.rotated.iter().zip(key).fold(0.0, |sum, (&q, &k)| fma(q, k, sum));
-            let variance_sum = self
-                .rotated
-                .iter()
-                .zip(variance)
-                .fold(0.0, |sum, (&q, &m2)| fma(mul(q, q), div(m2.max(0.0), mass as f32), sum));
-            let delta = mul(mul(0.5, mul(self.scale, self.scale)), variance_sum).clamp(0.0, self.delta_max);
-            acc.push(add(mul(dot, self.scale), delta), mass, value)?;
+            let score = mul(dot, self.scale);
+            let mut delta = 0.0;
+            if !variance.is_empty() {
+                let variance_sum = self.rotated.iter().zip(variance)
+                    .fold(0.0, |sum, (&q, &var)| fma(mul(q, q), var, sum));
+                let correction = mul(mul(0.5, mul(self.scale, self.scale)), variance_sum);
+                delta = match self.config.delta_mode() {
+                    DyadicDeltaMode::Off => 0.0,
+                    DyadicDeltaMode::DiagClamped => correction.clamp(0.0, self.config.delta_max()),
+                    DyadicDeltaMode::PhaseSmooth => mul(correction,
+                        floor_mass_gate(self.anchors[i], add(score, log_f32(mass as f32)), self.config.tau_mass())),
+                };
+            }
+            acc.push(add(score, delta), mass, value)?;
         }
         Ok(())
     }
@@ -313,13 +321,34 @@ impl DecodeHead<'_> {
     }
 
     fn summary(&mut self, mut m: Moments) -> Result<()> {
+        let mode = self.config.delta_mode();
+        if mode != DyadicDeltaMode::Off {
+            for var in &mut m.key_m2 {
+                *var = div(var.max(0.0), m.mass as f32);
+            }
+        }
         for (a, b, theta) in self.rope.pairs() {
             let damping = dirichlet(m.mass, theta);
+            if mode == DyadicDeltaMode::PhaseSmooth && theta != 0.0 {
+                let energy = add(mul(m.key[a], m.key[a]), mul(m.key[b], m.key[b]));
+                let extra = mul(mul(0.5, sub(1.0, mul(damping, damping)).max(0.0)), energy);
+                m.key_m2[a] = add(m.key_m2[a], extra);
+                m.key_m2[b] = add(m.key_m2[b], extra);
+            }
             m.key[a] = mul(m.key[a], damping);
             m.key[b] = mul(m.key[b], damping);
         }
-        self.attend(&m.key, &m.value, m.position, m.mass, &m.key_m2)
+        let variance = if mode == DyadicDeltaMode::Off { &[][..] } else { &m.key_m2 };
+        self.attend(&m.key, &m.value, m.position, m.mass, variance)
     }
+}
+
+fn floor_mass_gate((anchor_max, anchor_mass): (f32, f32), s1: f32, tau_mass: f32) -> f32 {
+    let m_ref = anchor_max.max(s1);
+    let e_anc = mul(anchor_mass, exp_f32(sub(anchor_max, m_ref)));
+    let e_sum = exp_f32(sub(s1, m_ref));
+    let w0 = div(e_sum, add(add(e_anc, e_sum), 1e-20));
+    div(w0, add(w0, tau_mass))
 }
 
 impl DyadicLayerState {
@@ -416,12 +445,17 @@ impl DyadicLayerState {
                 rope: &self.rope,
                 position,
                 scale,
-                delta_max: self.config.delta_max(),
+                config: self.config,
                 queries,
                 acc: queries.chunks_exact(dim).map(|_| Softmax::new(dim)).collect(),
+                anchors: Vec::new(),
                 rotated: vec![0.0; dim],
             };
             decode.dense(&rows, head, false, 0, len.min(SINK_ROWS))?;
+            decode.dense(&rows, head, true, Self::block_start(blocks), rows.k.tail_len)?;
+            if self.config.delta_mode() == DyadicDeltaMode::PhaseSmooth {
+                decode.anchors.extend(decode.acc.iter().map(|a| (a.max, a.mass)));
+            }
             let mut remaining = selected.as_slice();
             for node in &self.nodes {
                 let take = remaining.partition_point(|&b| b < node.start + node.blocks);
@@ -441,7 +475,6 @@ impl DyadicLayerState {
                     decode.summary(residual)?;
                 }
             }
-            decode.dense(&rows, head, true, Self::block_start(blocks), rows.k.tail_len)?;
             for out in decode.acc {
                 result.extend(out.value.into_iter().map(|v| div(v, out.mass)));
             }

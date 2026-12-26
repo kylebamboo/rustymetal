@@ -87,6 +87,7 @@ impl DyadicLayerState {
             relative: false,
             gated: false,
             fast: true,
+            rotary_half_plus_one: 0,
         };
         let route = self.next_route(&q, prior, rows.k.blk_mean.shape()[2], params)?;
         params.sealed = u32_of(rows.k.sealed_len, "dyadic sealed rows")?;
@@ -124,11 +125,13 @@ impl DyadicLayerState {
         {
             return Ok(layout.clone());
         }
-        let mut layout = Vec::with_capacity(3 + 2 * self.nodes.len());
+        let mut layout = Vec::with_capacity(5 + 2 * self.nodes.len());
         layout.extend([
             u32_of(self.nodes.len(), "dyadic nodes")?,
             u32_of(k, "dyadic selected blocks")?,
             self.config.delta_max().to_bits(),
+            self.config.delta_mode() as u32,
+            self.config.tau_mass().to_bits(),
         ]);
         for node in &self.nodes {
             layout.extend([
@@ -231,11 +234,11 @@ pub(in crate::kvcache::tq4) fn encode(
         let bytes = ops::sealed_split_bytes(heads, splits, dim, ctx.max_buffer_length)?;
         let partial = Arc::new(Storage::alloc(bytes)?);
         let merge = ops::sealed_merge_pipeline(ctx, dim, inputs[0].dtype())?;
-        // RxSealedAttn's merge reads only h, tq, hkv, layer, gated and splits.
+        // The sealed merge also reads the shared-plane selector, which is zero for dyadic.
         let params = ops::bytes([
             u32_of(heads, "heads")?, 1, u32_of(dim, "head dim")?, u32_of(hkv, "kv heads")?,
             p.offset, p.sealed, p.layer, p.scale, p.k_width as u32, p.v_width as u32,
-            0, 0, 0, 0, 0, u32_of(splits, "sealed splits")?, 0, 0,
+            0, 0, 0, 0, 0, u32_of(splits, "sealed splits")?, 0, 0, 0,
         ]);
         Some((partial, merge, params))
     } else {

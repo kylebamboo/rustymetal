@@ -17,10 +17,11 @@
 //! Host-side statistics are f64 diagnostics, not part of any contract.
 
 use rustymetal::json::json_quote;
-use rustymetal::kvcache::{KvCacheConfig, KvQuant};
+use rustymetal::kvcache::{DyadicDeltaMode, KvCacheConfig, KvQuant};
 use rustymetal::nn::LlamaModel;
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Device, Dtype, Result};
+use rustymetal::{Device, Dtype, ExecMode, Result};
+use std::time::{Duration, Instant};
 
 const TAIL_START: usize = 1024;
 
@@ -124,7 +125,11 @@ fn argmax(row: &[u32], dt: Dtype) -> usize {
     best
 }
 
-const USAGE: &str = "usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--fast] [--kv-sparse-top-k N] [--window N --sinks S] [--new N] [--decision-tokens] [--json]";
+const USAGE: &str = "usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--fast|--exact] [--kv-sparse-top-k N] [--window N --sinks S] [--new N] [--decision-tokens] [--json]\n\
+    --decode-after <pos>  Teacher-force one token at a time after prefill\n\
+    --kv-sparse-delta <off|diag|phase-smooth>  Summary correction (default diag)\n\
+    --kv-sparse-tau-mass <f32>  Positive floor-mass scale (default 0.01)\n\
+    --compare-exact  Compare decision-token KL and perplexity with T2";
 
 struct Args<'a> {
     dir: &'a str,
@@ -136,6 +141,8 @@ struct Args<'a> {
     decision_tokens: bool,
     json: bool,
     fast: bool,
+    decode_after: Option<usize>,
+    compare_exact: bool,
 }
 
 fn parse_count<T: std::str::FromStr>(name: &str, value: &str) -> std::result::Result<T, String> {
@@ -147,6 +154,8 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
     let mut tq4_protect_explicit = false;
     let mut new = 100usize;
     let (mut decision_tokens, mut json, mut fast) = (false, false, false);
+    let (mut decode_after, mut delta, mut tau_mass) = (None, None, None);
+    let mut compare_exact = false;
     let mut pos = vec![];
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -160,6 +169,8 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
             "--decision-tokens" => decision_tokens = true,
             "--json" => json = true,
             "--fast" => fast = true,
+            "--exact" => fast = false,
+            "--compare-exact" => compare_exact = true,
             _ if a.starts_with('-') => {
                 let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
                 let mut val = || {
@@ -175,6 +186,18 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
                         mode.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(
                             inline.or_else(|| it.next()).unwrap_or_default(),
                         )?);
+                    }
+                    "--decode-after" => decode_after = Some(parse_count(flag, val()?)?),
+                    "--kv-sparse-delta" => {
+                        delta = Some(match val()? {
+                            "off" => DyadicDeltaMode::Off,
+                            "diag" => DyadicDeltaMode::DiagClamped,
+                            "phase-smooth" => DyadicDeltaMode::PhaseSmooth,
+                            _ => return Err("--kv-sparse-delta: expected off, diag, or phase-smooth".into()),
+                        });
+                    }
+                    "--kv-sparse-tau-mass" => {
+                        tau_mass = Some(val()?.parse::<f32>().map_err(|_| "--kv-sparse-tau-mass: expected a finite positive f32")?);
                     }
                     "--window" => mode.window = Some(parse_count(flag, val()?)?),
                     "--sinks" => mode.sinks = parse_count(flag, val()?)?,
@@ -194,18 +217,34 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
     if mode.dyadic_sparse.is_some() && !fast {
         return Err("kv_quality: --kv-sparse-top-k requires --fast".into());
     }
+    if delta.is_some() || tau_mass.is_some() {
+        let mut sparse = mode.dyadic_sparse.ok_or("kv_quality: sparse ablation flags require --kv-sparse-top-k")?;
+        if let Some(delta) = delta {
+            sparse = sparse.with_delta_mode(delta);
+        }
+        if let Some(tau) = tau_mass {
+            sparse = sparse.try_with_tau_mass(tau)
+                .map_err(|_| "--kv-sparse-tau-mass: expected a finite positive f32")?;
+        }
+        mode.dyadic_sparse = Some(sparse);
+    }
     let (dir, text, n_tok) = match pos.as_slice() {
         [dir, text] => (*dir, *text, 4096),
         [dir, text, tokens] => (*dir, *text, parse_count::<usize>("tokens", tokens)?),
         _ if pos.len() > 3 => return Err("too many positional arguments".into()),
         _ => return Err("expected <model-dir> and <text-file>".into()),
     };
-    Ok(Some(Args { dir, text, n_tok, mode, tq4_protect_explicit, new, decision_tokens, json, fast }))
+    Ok(Some(Args { dir, text, n_tok, mode, tq4_protect_explicit, new, decision_tokens, json, fast, decode_after, compare_exact }))
+}
+
+fn teacher_batches(ids: &[u32], chunk: usize, decode_after: Option<usize>) -> impl Iterator<Item = &[u32]> {
+    let (prefill, decode) = ids.split_at(decode_after.unwrap_or(ids.len()).min(ids.len()));
+    prefill.chunks(chunk).chain(decode.chunks(1))
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Args { dir, text, n_tok, mut mode, tq4_protect_explicit, new, decision_tokens, json, fast } =
+    let Args { dir, text, n_tok, mut mode, tq4_protect_explicit, new, decision_tokens, json, fast, decode_after, compare_exact } =
         match parse_args(args.iter().map(String::as_str)) {
             Ok(Some(args)) => args,
             Ok(None) => {
@@ -224,7 +263,7 @@ fn main() -> Result<()> {
     let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let mut m = LlamaModel::load(dir, Device::Gpu)?;
     if fast {
-        m.exec_mode = rustymetal::ExecMode::Fast;
+        m.exec_mode = ExecMode::Fast;
     }
 
     // the logits' dtype: the activations', i.e. the embedding's (not the final norm weight's,
@@ -240,24 +279,51 @@ fn main() -> Result<()> {
     let mode = rustymetal::offload::cli::resolve_kv_at_load(
         "kv-quality", &m, mode, Some(dir), ids.len().saturating_add(new), 1, tq4_protect_explicit,
     )?;
-    let decisions = if decision_tokens { Some(decision_mask(&tok, ids)?) } else { None };
+    let decisions = if decision_tokens || compare_exact { Some(decision_mask(&tok, ids)?) } else { None };
     if !json {
         println!("mode {mode:?} vs full; text {} tokens", ids.len());
     }
 
     // 1. teacher-forced
     let (mut ca, mut cb) = (m.new_cache_with(full)?, m.new_cache_with(mode)?);
+    let exec_mode = m.exec_mode;
+    let exact = if compare_exact {
+        m.exec_mode = ExecMode::Exact;
+        let exact_mode = KvCacheConfig { dyadic_sparse: None, ..mode };
+        let caches = (m.new_cache_with(full)?, m.new_cache_with(exact_mode)?);
+        m.exec_mode = exec_mode;
+        Some(caches)
+    } else {
+        None
+    };
+    let mut exact = exact;
+    let (mut exact_decision, mut exact_nll) = (KlStats::default(), 0.0);
     let (mut overall, mut tail) = (KlStats::default(), KlStats::default());
     let (mut decision, mut bulk) = (KlStats::default(), KlStats::default());
     let (mut nll_a, mut nll_b) = (0.0, 0.0);
     let mut worst: Vec<(f64, usize)> = vec![];
-    for (c, part) in ids.chunks(chunk).enumerate() {
-        let (ya, yb) = (m.forward(part, &mut ca, false)?, m.forward(part, &mut cb, false)?);
+    let (mut offset, mut timed_tokens, mut elapsed) = (0, 0, Duration::ZERO);
+    for part in teacher_batches(ids, chunk, decode_after) {
+        let ya = m.forward(part, &mut ca, false)?;
         assert_eq!(ya.dtype(), dt, "logits dtype");
-        let (la, lb) = (ya.to_bits()?, yb.to_bits()?);
+        let la = ya.to_bits()?;
+        let start = Instant::now();
+        let lb = m.forward(part, &mut cb, false)?.to_bits()?;
+        if decode_after.is_none_or(|pos| offset >= pos) {
+            elapsed += start.elapsed();
+            timed_tokens += part.len();
+        }
+        let exact_bits = if let Some((ea, eb)) = &mut exact {
+            m.exec_mode = ExecMode::Exact;
+            let bits = (m.forward(part, ea, false)?.to_bits()?, m.forward(part, eb, false)?.to_bits()?);
+            m.exec_mode = exec_mode;
+            Some(bits)
+        } else {
+            None
+        };
         let v = la.len() / part.len();
         for i in 0..part.len() {
-            let p = c * chunk + i;
+            let p = offset + i;
             if p + 1 >= ids.len() {
                 break;
             }
@@ -285,11 +351,29 @@ fn main() -> Result<()> {
             let next = ids[p + 1] as usize;
             nll_a -= a[next];
             nll_b -= b[next];
+            if let Some((a, b)) = &exact_bits {
+                let range = i * v..(i + 1) * v;
+                let b = log_softmax(&b[range.clone()], dt);
+                exact_nll -= b[next];
+                if p >= TAIL_START && decisions.as_ref().is_some_and(|mask| mask[p + 1]) {
+                    let a = log_softmax(&a[range], dt);
+                    exact_decision.add(a.iter().zip(&b).map(|(x, y)| x.exp() * (x - y)).sum(), false);
+                }
+            }
         }
+        offset += part.len();
     }
     let n = overall.count;
     let (ppl_full, ppl_mode) = ((nll_a / n as f64).exp(), (nll_b / n as f64).exp());
+    let tok_per_sec = timed_tokens as f64 / elapsed.as_secs_f64();
+    let tier = if fast { "fast" } else { "exact" };
+    let delta_kl = (decision.sum / decision.count as f64 - exact_decision.sum / exact_decision.count as f64).abs();
+    let delta_ppl = (ppl_mode - (exact_nll / n as f64).exp()).abs();
     if !json {
+        println!("{tier} teacher-forced throughput {tok_per_sec:.2} tok/s");
+        if compare_exact {
+            println!("|Δ Decision-Token KL| {delta_kl:.6e}, |Δ PPL| {delta_ppl:.6e} vs. T2");
+        }
         println!(
         "teacher-forced over {n} positions: KL mean {:.3e} nats (positions >= 1024: {:.3e}), max {:.3e}; argmax agreement {:.2}%; perplexity full {:.4}, mode {:.4}",
             overall.sum / n as f64,
@@ -342,6 +426,11 @@ fn main() -> Result<()> {
     let prefix = same_prefix as f64 / prompts.len() as f64;
     let greedy_agree = 100.0 * match_pos as f64 / total.max(1) as f64;
     if json {
+        let comparison = if compare_exact {
+            format!(r#", "delta_decision_token_kl":{}, "delta_ppl":{}"#, json_float(delta_kl), json_float(delta_ppl))
+        } else {
+            String::new()
+        };
         let groups = if decision_tokens {
             format!(r#", "decision_tokens":{}, "bulk_syntax_tokens":{}"#, decision.json(), bulk.json())
         } else {
@@ -349,11 +438,11 @@ fn main() -> Result<()> {
         };
         println!(
             concat!(
-                r#"{{"mode":{}, "text_tokens":{}, "teacher_forced":{}, "tail_start_pos":{}, "tail":{}{}, "#,
+                r#"{{"mode":{}, "exec_mode":"{}", "tok/s":{}, "text_tokens":{}, "teacher_forced":{}, "tail_start_pos":{}, "tail":{}{}{}, "#,
                 r#""perplexity_full":{}, "perplexity_mode":{}, "greedy":{{"prompts":{}, "new_tokens":{}, "#,
                 r#""mean_identical_prefix":{}, "argmax_agree_pct":{}}}}}"#,
             ),
-            json_quote(&format!("{mode:?}")), ids.len(), overall.json(), TAIL_START, tail.json(), groups,
+            json_quote(&format!("{mode:?}")), tier, json_float(tok_per_sec), ids.len(), overall.json(), TAIL_START, tail.json(), groups, comparison,
             json_float(ppl_full), json_float(ppl_mode), prompts.len(), new, prefix, greedy_agree,
         );
     } else {
@@ -368,6 +457,47 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_ablation_selects_delta_and_single_token_batches() -> std::result::Result<(), String> {
+        let base = ["model", "text", "--fast", "--quant=tq4", "--kv-sparse-top-k=32"];
+        for (mode, expected) in [
+            ("off", DyadicDeltaMode::Off), ("diag", DyadicDeltaMode::DiagClamped),
+            ("phase-smooth", DyadicDeltaMode::PhaseSmooth),
+        ] {
+            let args = parse_args(base.into_iter().chain([
+                "--decode-after=3", "--kv-sparse-delta", mode, "--kv-sparse-tau-mass=0.02", "--compare-exact",
+            ]))?.ok_or("expected parsed arguments")?;
+            let sparse = args.mode.dyadic_sparse.ok_or("expected sparse config")?;
+            assert_eq!(sparse.delta_mode(), expected);
+            assert_eq!(sparse.tau_mass().to_bits(), 0.02_f32.to_bits());
+            assert!(args.compare_exact && args.fast);
+            assert_eq!(teacher_batches(&[0, 1, 2, 3, 4], 2, args.decode_after).map(<[u32]>::len).collect::<Vec<_>>(), [2, 1, 1, 1]);
+        }
+        let args = parse_args(base)?.ok_or("expected defaults")?;
+        assert_eq!(args.mode.dyadic_sparse.ok_or("expected sparse defaults")?.tau_mass().to_bits(), 0.01_f32.to_bits());
+        assert!(parse_args(["model", "text", "--fast", "--exact"])?.is_some_and(|a| !a.fast));
+        for flag in ["--decode-after <pos>", "--kv-sparse-delta <off|diag|phase-smooth>", "--kv-sparse-tau-mass <f32>", "--compare-exact"] {
+            assert!(USAGE.contains(flag));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_ablation_refuses_invalid_settings() {
+        let base = ["model", "text", "--fast", "--quant=tq4", "--kv-sparse-top-k=32"];
+        for (flags, error) in [
+            (&["--decode-after"][..], "--decode-after: missing value"),
+            (&["--decode-after=bad"][..], "--decode-after: expected a nonnegative integer, got \"bad\""),
+            (&["--kv-sparse-delta=bad"][..], "--kv-sparse-delta: expected off, diag, or phase-smooth"),
+            (&["--kv-sparse-tau-mass=NaN"][..], "--kv-sparse-tau-mass: expected a finite positive f32"),
+            (&["--kv-sparse-tau-mass=0"][..], "--kv-sparse-tau-mass: expected a finite positive f32"),
+        ] {
+            assert_eq!(parse_args(base.into_iter().chain(flags.iter().copied())).err().as_deref(), Some(error));
+        }
+        let missing_top_k = parse_args(["model", "text", "--fast", "--kv-sparse-delta=off"]).err();
+        assert_eq!(missing_top_k.as_deref(), Some("kv_quality: sparse ablation flags require --kv-sparse-top-k"));
+    }
 
     #[test]
     fn sparse_kv_quality_requires_fast_and_accepts_both_value_forms() -> std::result::Result<(), String> {

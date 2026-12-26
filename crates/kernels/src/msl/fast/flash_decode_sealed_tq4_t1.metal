@@ -4,6 +4,7 @@ struct RxSealedAttn {
     uint h, tq, d, hkv, offset, sealed, layer;
     float scale;
     uint kb, vb, rel_width, capacity, mean_capacity, tile, gated, splits, split_rows, fresh_start;
+    uint shared;
 };
 
 constant uint T1_SEAL_L2[] = {0xbe3fff2du, 0xbd677c23u, 0x3d677c23u, 0x3e3fff2du};
@@ -67,6 +68,31 @@ static inline float4 t1_seal_load4(device const T* x, ulong at) {
     return float4(*reinterpret_cast<device const packed_vec<T, 4>*>(x + at));
 }
 
+static inline uint t1_seal_groups(uint groups, uint shared) {
+    return groups + (shared == 0u ? 0u : 2u * (shared - 1u));
+}
+
+static inline bool t1_seal_common(uint g, uint groups, uint shared) {
+    return shared != 0u && g % max(groups / 2u, 1u) >= shared - 1u;
+}
+
+static inline uint t1_seal_kgroup(uint g, uint groups, uint shared) {
+    if (shared <= 1u) return g;
+    const uint half_groups = groups / 2u, rotary = shared - 1u;
+    const uint side = uint(g >= half_groups), local = g - side * half_groups;
+    return local < rotary ? local + side * rotary : local + rotary + side * (half_groups - rotary);
+}
+
+static inline uint t1_seal_vgroup(uint g, uint groups, uint shared) {
+    if (shared == 0u) return g;
+    if (t1_seal_common(g, groups, shared)) return t1_seal_kgroup(g, groups, shared);
+    return groups + (g < groups / 2u ? g : g - groups / 2u + shared - 1u);
+}
+
+static inline float4 t1_seal_fold(float4 q, device const float* wk, uint g, uint sub, uint groups, uint shared) {
+    return t1_seal_common(g, groups, shared) ? q * t1_seal_load4(wk, g * 64u + sub * 4u) : q;
+}
+
 static inline bool t1_seal_finite(float x) {
     return (as_type<uint>(x) & 0x7fffffffu) < 0x7f800000u;
 }
@@ -111,7 +137,7 @@ static inline void t1_sealed_decode(
     device const half* kmean, device const T* kt, device const T* vs, device const uint* vq,
     device const half* vm, device const half* vmean, device const T* vt, device const float* rel,
     device Q* y, constant RxSealedAttn& p, device float* partial, device const T* fresh_k,
-    device const T* fresh_v, uint3 tg, uint sg, uint lane, threadgroup float4* queries,
+    device const T* fresh_v, device const float* wk, uint3 tg, uint sg, uint lane, threadgroup float4* queries,
     threadgroup float4* dense, threadgroup float4* rotated, threadgroup float* scores,
     threadgroup float4* stats, threadgroup float2* scales
 ) {
@@ -128,15 +154,16 @@ static inline void t1_sealed_decode(
     ulong tile_stop = p.offset;
     for (uint r = 0; r < nr; ++r) tile_stop = max(tile_stop, ulong(p.offset) + (slot0 + r) % p.tq + 1ul);
     end = min(end, tile_stop);
-    const uint kw = D * p.kb / 32u, vw = D * p.vb / 32u;
+    const uint packed_groups = t1_seal_groups(G, p.shared), packed_dim = packed_groups * 64u;
     if (sg < nr && lane == 0u) stats[sg] = float4(0.0f, p.rel_width != 0u && tg.z == 0u ? 1.0f : 0.0f, 0.0f, 0.0f);
     for (uint r = 0; r < nr; ++r) {
         #pragma unroll
         for (uint i = 0; i < V4; ++i) {
             const uint g = D == 64u ? 0u : 2u * i + half_sg, c = g * 16u + sub;
             if (worker == 0u) {
-                queries[r * cols + c] = t1_seal_rotate(t1_seal_load4(q, (row0 + r) * D + c * 4u),
-                    sub, t1_seal_mask(p.layer, kv, g, false), false);
+                const float4 qr = t1_seal_load4(q, (row0 + r) * D + c * 4u);
+                queries[r * cols + c] = t1_seal_rotate(t1_seal_fold(qr, wk, g, sub, G, p.shared),
+                    sub, t1_seal_mask(p.layer, kv, t1_seal_kgroup(g, G, p.shared), false), false);
             }
             const uint cell = (worker * RT + r) * cols + c;
             dense[cell] = rotated[cell] = float4(0.0f);
@@ -149,7 +176,7 @@ static inline void t1_sealed_decode(
         const bool sink = block == 0ul;
         const ulong stop = t1_seal_block_stop(block);
         const uint count = uint(min(end, stop) - block);
-        const ulong mean = packed ? (ulong(kv) * p.mean_capacity + (block - 16ul) / 64ul) * D : 0ul;
+        const ulong mean = packed ? (ulong(kv) * p.mean_capacity + (block - 16ul) / 64ul) * packed_dim : 0ul;
         for (uint pass = 0; pass < (fresh ? 2u : 1u); ++pass) {
             const bool raw = fresh && pass == 0u, use_packed = packed && !raw;
             const auto pos = [&](uint r) { return ulong(p.offset) + (slot0 + r) % p.tq; };
@@ -166,7 +193,10 @@ static inline void t1_sealed_decode(
                         #pragma clang loop unroll(disable)
                         for (uint i = 0; i < V4; ++i) {
                             const uint g = D == 64u ? 0u : 2u * i + half_sg, c = g * 64u + sub * 4u;
-                            f += dot(t1_seal_load4(q, (row0 + r) * D + c), t1_seal_load4(kmean, mean + c));
+                            const float4 qr = t1_seal_load4(q, (row0 + r) * D + c);
+                            const uint kg = t1_seal_kgroup(g, G, p.shared);
+                            f += dot(t1_seal_fold(qr, wk, g, sub, G, p.shared),
+                                t1_seal_load4(kmean, mean + kg * 64u + sub * 4u));
                         }
                         bias[r] = t1_seal_sum<D>(f);
                     }
@@ -185,8 +215,9 @@ static inline void t1_sealed_decode(
                     float sk = 1.0f;
                     if (k < count && use_packed) {
                         const ulong row = ulong(kv) * p.capacity + j - 16ul;
-                        key = t1_seal_codes(kq + row * kw + g * (2u * p.kb), sub, p.kb);
-                        sk = float(km[row * G + g]);
+                        const ulong cell = row * packed_groups + t1_seal_kgroup(g, G, p.shared);
+                        key = t1_seal_codes(kq + cell * (2u * p.kb), sub, p.kb);
+                        sk = float(km[cell]);
                     } else if (k < count) {
                         const ulong row = t1_seal_dense_row(j, kv, raw, p);
                         key = t1_seal_load4(raw ? fresh_k : (sink ? ks : kt), row * D + c);
@@ -244,7 +275,10 @@ static inline void t1_sealed_decode(
                         dense[cell] *= sc.x;
                         rotated[cell] *= sc.x;
                     }
-                    if (use_packed && worker == 0u) dense[cell] += sc.y * t1_seal_load4(vmean, mean + c);
+                    if (use_packed && worker == 0u) {
+                        const uint vg = t1_seal_vgroup(g, G, p.shared);
+                        dense[cell] += sc.y * t1_seal_load4(vmean, mean + vg * 64u + sub * 4u);
+                    }
                 }
             }
             // V is decoded once for every visible key and shared across the active rows.
@@ -257,8 +291,9 @@ static inline void t1_sealed_decode(
                     float sv = 1.0f;
                     if (use_packed) {
                         const ulong row = ulong(kv) * p.capacity + j - 16ul;
-                        val = t1_seal_codes(vq + row * vw + g * (2u * p.vb), sub, p.vb);
-                        sv = float(vm[row * G + g]);
+                        const ulong cell = row * packed_groups + t1_seal_vgroup(g, G, p.shared);
+                        val = t1_seal_codes(vq + cell * (2u * p.vb), sub, p.vb);
+                        sv = float(vm[cell]);
                     } else {
                         const ulong row = t1_seal_dense_row(j, kv, raw, p);
                         val = t1_seal_load4(raw ? fresh_v : (sink ? vs : vt), row * D + c);
@@ -298,7 +333,8 @@ static inline void t1_sealed_decode(
                     *reinterpret_cast<device packed_float4*>(partial + dst + 2ul + c) = packed_float4(od);
                     *reinterpret_cast<device packed_float4*>(partial + dst + 2ul + D + c) = packed_float4(orot);
                 } else {
-                    const float4 unr = t1_seal_rotate(orot, sub, t1_seal_mask(p.layer, kv, g, true), true);
+                    const uint vg = t1_seal_vgroup(g, G, p.shared);
+                    const float4 unr = t1_seal_rotate(orot, sub, t1_seal_mask(p.layer, kv, vg, p.shared == 0u), true);
                     const float4 out = st.z != 0.0f ? float4(as_type<float>(0x7fc00000u)) : (od + unr) / st.y;
                     #pragma unroll
                     for (uint e = 0; e < 4u; ++e) t1_seal_store(y, rel, row * D + c + e, out[e], p.gated != 0u);
@@ -317,7 +353,7 @@ static inline void t1_sealed_decode(
     device const T* vt [[buffer(10)]], device const float* rel [[buffer(11)]], \
     device Q* y [[buffer(12)]], constant RxSealedAttn& p [[buffer(13)]], \
     device float* part [[buffer(14)]], device const T* fresh_k [[buffer(15)]], \
-    device const T* fresh_v [[buffer(16)]], uint3 tg [[threadgroup_position_in_grid]], \
+    device const T* fresh_v [[buffer(16)]], device const float* wk [[buffer(17)]], uint3 tg [[threadgroup_position_in_grid]], \
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 
 #define RX_T1_SEALED_WIDTH(NAME, D) \
@@ -342,7 +378,7 @@ static inline void t1_sealed_decode(
     threadgroup float scores[RT * 64]; \
     threadgroup float4 stats[RT]; \
     threadgroup float2 scales[RT]; \
-    t1_sealed_decode<Q, T, D, RT>(q, ks, kq, km, kmean, kt, vs, vq, vm, vmean, vt, rel, y, p, part, fresh_k, fresh_v, tg, sg, lane, queries, dense, rotated, scores, stats, scales); \
+    t1_sealed_decode<Q, T, D, RT>(q, ks, kq, km, kmean, kt, vs, vq, vm, vmean, vt, rel, y, p, part, fresh_k, fresh_v, wk, tg, sg, lane, queries, dense, rotated, scores, stats, scales); \
 }
 RX_T1_SEALED_ALL(RX_T1_SEALED_DECODE)
 
@@ -392,7 +428,8 @@ template <typename Q, uint D>
     #pragma unroll
     for (uint i = 0; i < V4; ++i) {
         const uint g = G == 1u ? 0u : 2u * i + half_sg;
-        const float4 rot = t1_seal_rotate(rotated[i], sub, t1_seal_mask(p.layer, kv, g, true), true);
+        const uint vg = t1_seal_vgroup(g, G, p.shared);
+        const float4 rot = t1_seal_rotate(rotated[i], sub, t1_seal_mask(p.layer, kv, vg, p.shared == 0u), true);
         const float4 out = bad ? float4(as_type<float>(0x7fc00000u)) : (dense[i] + rot) / norm;
         if (G != 1u || half_sg == 0u) {
             #pragma unroll
