@@ -7,6 +7,12 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Python `ctypes` Inkling 2 loop-depth probe (`LlamaModel.inkling2_loop_depth_nlls(tokens, mask=None)`)
+  and exported `rustymetal.Status` `IntEnum` mirroring `rx_status_t` (`0..=7`): wraps C11
+  `rx_inkling2_loop_depth_nlls` with truthy `bool | int` mask conversion and single auto-grow retry up
+  to `num_passes <= 1024`, while honoring `rx_model_exec_mode` in the decoder and keeping the output head
+  on exact chunked F32 projection.
+  [C ABI](docs/capi.md#inkling-2-loop-depth-probe)
 - Apple M5 Metal 4.0 T1 tensor-ops GEMM backend (`Domain::FastM5Tensor`,
   `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`, `CompileOptions::metal4_t1()`, archive
   tag `|v4.0-m5-tensor-t1-s8|`): lazy `mpp::tensor_ops::matmul2d` (`64 × 64`, `f32`
@@ -29,7 +35,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   LoRA dropout off via RAII `lora::dropout_eval_guard()`.
   [Inkling 2 contract](docs/FP_CONTRACT_INKLING2.md#9-cacheless-eval-only-per-depth-loop-exit-nll-probe-inkling2_loop_depth_nlls) ·
   [LoRA dropout contract](docs/FP_CONTRACT_LORA_DROPOUT.md) ·
-  [C ABI](docs/capi.md#inkling-2-loop-depth-nll-probe)
+  [C ABI](docs/capi.md#inkling-2-loop-depth-probe)
 - Long-context code KV canary (`scripts/eval_kv_code_canary.py`, pure Python 3 stdlib:
   `--dry-run` self-test and live `16K–64K` symbol-dense code Q&A, paired `2x2` logic flips,
   RULER VT/CWE, and 3-hop trace quads over `none` / `tq4` / `tq-k4v2` / `tq-k3v2`) plus

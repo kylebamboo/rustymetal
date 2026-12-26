@@ -39,7 +39,7 @@ directory, then `target/{release,debug}` and `deps` when the package path has a 
 ## FFI safety model
 
 1. **Generation-safe opaque handles (`uint64_t`):** Rust objects (`Array`, `Tokenizer`, `LlamaModel`, `KvCache`, `BertModel`) never cross the FFI boundary as raw pointers. They reside in process-wide `Mutex<HashMap<u64, _>>` registries keyed by monotonically increasing non-zero `u64` IDs (`1, 2, ...`). Passing `0`, a forged ID, or an already-freed handle returns `RX_ERR_INVALID_HANDLE` (`6`) deterministically instead of causing use-after-free UB.
-2. **No unwinding across `extern "C"`:** Every exported entry point wraps its body in `std::panic::catch_unwind` and returns an `rx_status` code (`RX_OK = 0`, `RX_ERR_INVALID_ARGUMENT = 1`, `RX_ERR_FORMAT = 2`, `RX_ERR_IO = 3`, `RX_ERR_UNSUPPORTED = 4`, `RX_ERR_INTERNAL = 5`, `RX_ERR_INVALID_HANDLE = 6`, `RX_ERR_BUDGET_EXCEEDED = 7`, raised by the weight-edit session when its forward budget is spent).
+2. **No unwinding across `extern "C"`:** Every exported entry point wraps its body in `std::panic::catch_unwind` and returns an `rx_status_t` code (`RX_OK = 0`, `RX_ERR_INVALID_ARGUMENT = 1`, `RX_ERR_FORMAT = 2`, `RX_ERR_IO = 3`, `RX_ERR_UNSUPPORTED = 4`, `RX_ERR_INTERNAL = 5`, `RX_ERR_INVALID_HANDLE = 6`, `RX_ERR_BUDGET_EXCEEDED = 7`, raised by the weight-edit session when its forward budget is spent; mirrored in Python as `rustymetal.Status` matching `RustyMetalError.status`).
 3. **Pointer checks and diagnostics.** Required typed output pointers must be non-null and aligned
    for their C type. Invalid pointers of either kind return `RX_ERR_INVALID_ARGUMENT`. A size
    query may pass a null buffer where the function documents it, with a valid length output
@@ -273,10 +273,14 @@ Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
 evaluates cacheless eval-only per-depth mean next-token NLLs across every loop depth `k = 1..num_passes`
 in one shared-prelude pass (the decoder honors `rx_model_exec_mode`, while the output head always uses
 exact chunked F32 projection; LoRA dropout is forced off and active LoRA adapters and in-place WSP edits
-are respected). `mask` aligns to the `tokens_len - 1` next-token targets (`tokens[i + 1]` predicted from
-hidden row `i`); pass `mask == NULL` and `mask_len == 0` to score all positions. Non-Inkling2 and
-non-looped models return `RX_ERR_UNSUPPORTED`. Python:
-`model.inkling2_loop_depth_nlls(tokens, mask=None) -> list[float]`.
+are respected). `tokens_len` must be at least `2`, and `mask` aligns to the `tokens_len - 1` next-token
+targets (`tokens[i + 1]` predicted from hidden row `i`): pass `mask == NULL` and `mask_len == 0` to score
+all positions, or a non-null `mask` of length `tokens_len - 1` with at least one non-zero byte. Both
+`out_nlls` and `out_len` must be non-null with `out_cap >= num_passes` (no null-buffer size query);
+invalid arguments return `RX_ERR_INVALID_ARGUMENT`, and non-Inkling2 or non-looped models return
+`RX_ERR_UNSUPPORTED`. Python: `model.inkling2_loop_depth_nlls(tokens, mask=None) -> list[float]` maps any
+truthy `bool | int` mask entry to `1`, starts with a 16-entry buffer and auto-retries once for
+`16 < num_passes <= 1024`, and raises `RustyMetalError` with a `rustymetal.Status` code on failure.
 
 ### Execution mode
 
