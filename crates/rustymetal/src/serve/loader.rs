@@ -427,9 +427,8 @@ pub(crate) fn load_model_bundle(
     } else {
         super::wsp_mount::MountedWspPatch { overlay: None, lowrank_tag: None }
     };
-    model.attn_impl = cfg.attn_impl;
-    model.matmul_impl = cfg.matmul_impl;
-    model.exec_mode = cfg.exec_mode;
+    if let Some(p) = cfg.serve.loop_passes { model.set_loop_passes(p)?; }
+    model.attn_impl = cfg.attn_impl; model.matmul_impl = cfg.matmul_impl; model.exec_mode = cfg.exec_mode;
     let mmproj_bytes = mmproj_file_bytes(cfg)?;
     if !cfg.mmproj.is_empty() {
         let meta = crate::mmproj::read_model_metadata(path, model.config.hidden_size);

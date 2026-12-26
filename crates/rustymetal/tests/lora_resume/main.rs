@@ -29,6 +29,7 @@ mod parity;
 mod security_and_mutants;
 mod wsp_patch;
 mod wsp_provenance;
+mod yield_and_loop_guards;
 
 /// Process-global allocator counters (`live_bytes`, `owned_bytes`, `mapped_view_bytes`,
 /// `peak_owned_bytes`) are shared across threads: serialize tests in this binary so T3 leak

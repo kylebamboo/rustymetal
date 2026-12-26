@@ -188,6 +188,12 @@ impl DpoTrainer {
         }
     }
 
+    pub fn dropout_step(&self) -> u32 { self.dropout_step }
+    pub(super) fn ensure_no_pending(&self) -> Result<()> { self.no_pending() }
+    pub(super) fn from_restored(opt: AdamW, config: DpoConfig, loraplus_lr_ratio: f32, dropout_step: u32) -> Self {
+        DpoTrainer { opt, config, loraplus_lr_ratio, delta_norm_clamp: None, accum: None, dropout_step, ref_cache: None }
+    }
+
     pub fn discard(&mut self) {
         self.accum = None;
     }

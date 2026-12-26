@@ -3,7 +3,7 @@
 use super::{EditKind, HELP, TargetKind, die_usage, next_val};
 use rustymetal::wsp::miner::{ContrastiveTextPair, LabeledContrastiveSpan};
 use rustymetal::wsp::{KvAxiomRecord, NullSpaceHyperparams};
-use rustymetal::inkling2::Inkling2LoopConfig;
+use rustymetal::nn::LoopedSpan;
 use rustymetal::{Device, Error, Result};
 use std::path::PathBuf;
 
@@ -138,29 +138,25 @@ pub(super) fn parse_edit_args(args: &[String]) -> EditArgs {
 }
 
 pub(super) fn check_looped_layer_preflight(
-    inkling: Option<&Inkling2LoopConfig>,
-    loops: usize,
+    spans: &[LoopedSpan],
     target_layer: usize,
     n_layers: usize,
     allow_looped_layer: bool,
 ) -> Result<Option<String>> {
-    let looped = if let Some(cfg) = inkling
-        && cfg.num_passes > 1 && (cfg.core_start..cfg.core_end).contains(&target_layer)
-    {
-        let (start, end, passes) = (cfg.core_start, cfg.core_end, cfg.num_passes);
-        let core = format!("{passes}x-looped core L{start}..L{}", end - 1);
-        let hint = if end < n_layers {
-            format!("target unlooped coda L{end}..L{} or pass", n_layers - 1)
+    let Some(span) = spans.iter().find(|s| s.num_passes > 1 && (s.start..s.end_excl).contains(&target_layer)) else {
+        return Ok(None);
+    };
+    let (region, hint) = if span.start == 0 && span.end_excl == n_layers {
+        (format!("{}x-looped stack", span.num_passes), "pass".into())
+    } else {
+        let core = format!("{}x-looped core L{}..L{}", span.num_passes, span.start, span.end_excl - 1);
+        let hint = if span.end_excl < n_layers {
+            format!("target unlooped coda L{}..L{} or pass", span.end_excl, n_layers - 1)
         } else {
             "pass".into()
         };
         (core, hint)
-    } else if loops > 1 {
-        (format!("{loops}x-looped stack"), "pass".into())
-    } else {
-        return Ok(None);
     };
-    let (region, hint) = looped;
     if !allow_looped_layer {
         return Err(Error::InvalidArgument(format!(
             "refusing --layer {target_layer} inside {region}; {hint} --allow-looped-layer"
@@ -232,22 +228,22 @@ mod tests {
 
     #[test]
     fn inkling_loop_core_requires_opt_in_at_both_boundaries() -> Result<()> {
-        let cfg = Inkling2LoopConfig { core_start: 6, core_end: 18, num_passes: 3, gate_rank: 8 };
+        let spans = [LoopedSpan { start: 6, end_excl: 18, num_passes: 3 }];
         for layer in [6, 17] {
             assert!(matches!(
-                check_looped_layer_preflight(Some(&cfg), 1, layer, 24, false),
+                check_looped_layer_preflight(&spans, layer, 24, false),
                 Err(Error::InvalidArgument(message)) if message == format!(
                     "refusing --layer {layer} inside 3x-looped core L6..L17; target unlooped coda L18..L23 or pass --allow-looped-layer"
                 )
             ));
             assert_eq!(
-                check_looped_layer_preflight(Some(&cfg), 1, layer, 24, true)?,
+                check_looped_layer_preflight(&spans, layer, 24, true)?,
                 Some(format!("warning: wsp edit: --layer {layer} is inside 3x-looped core L6..L17; recurrent amplification may occur"))
             );
         }
         for layer in [5, 18, 23] {
             for allow in [false, true] {
-                assert_eq!(check_looped_layer_preflight(Some(&cfg), 1, layer, 24, allow)?, None);
+                assert_eq!(check_looped_layer_preflight(&spans, layer, 24, allow)?, None);
             }
         }
         Ok(())
@@ -255,21 +251,35 @@ mod tests {
 
     #[test]
     fn inkling_loop_without_coda_gives_override_hint() -> Result<()> {
-        let mut cfg = Inkling2LoopConfig { core_start: 6, core_end: 18, num_passes: 3, gate_rank: 8 };
-        assert!(matches!(check_looped_layer_preflight(Some(&cfg), 1, 17, 18, false),
+        let mut span = LoopedSpan { start: 6, end_excl: 18, num_passes: 3 };
+        assert!(matches!(check_looped_layer_preflight(&[span], 17, 18, false),
             Err(Error::InvalidArgument(msg)) if msg == "refusing --layer 17 inside 3x-looped core L6..L17; pass --allow-looped-layer"));
-        cfg.num_passes = 1;
-        assert_eq!(check_looped_layer_preflight(Some(&cfg), 1, 17, 18, false)?, None);
+        span.num_passes = 1;
+        assert_eq!(check_looped_layer_preflight(&[span], 17, 18, false)?, None);
         Ok(())
     }
 
     #[test]
-    fn nanbeige_loop_stack_requires_opt_in() -> Result<()> {
-        assert!(matches!(check_looped_layer_preflight(None, 2, 0, 24, false),
+    fn nanbeige_and_glm54_loop_spans_require_opt_in() -> Result<()> {
+        let nb = [LoopedSpan { start: 0, end_excl: 24, num_passes: 2 }];
+        assert!(matches!(check_looped_layer_preflight(&nb, 0, 24, false),
             Err(Error::InvalidArgument(msg)) if msg == "refusing --layer 0 inside 2x-looped stack; pass --allow-looped-layer"));
-        assert_eq!(check_looped_layer_preflight(None, 2, 0, 24, true)?,
+        assert_eq!(check_looped_layer_preflight(&nb, 0, 24, true)?,
             Some("warning: wsp edit: --layer 0 is inside 2x-looped stack; recurrent amplification may occur".into()));
-        assert_eq!(check_looped_layer_preflight(None, 1, 0, 24, true)?, None);
+        assert_eq!(check_looped_layer_preflight(&[], 0, 24, true)?, None);
+
+        let glm = [LoopedSpan { start: 26, end_excl: 54, num_passes: 2 }];
+        for layer in [26, 53] {
+            assert!(matches!(check_looped_layer_preflight(&glm, layer, 78, false),
+                Err(Error::InvalidArgument(msg)) if msg == format!(
+                    "refusing --layer {layer} inside 2x-looped core L26..L53; target unlooped coda L54..L77 or pass --allow-looped-layer"
+                )));
+            assert_eq!(check_looped_layer_preflight(&glm, layer, 78, true)?,
+                Some(format!("warning: wsp edit: --layer {layer} is inside 2x-looped core L26..L53; recurrent amplification may occur")));
+        }
+        for layer in [25, 54, 77] {
+            assert_eq!(check_looped_layer_preflight(&glm, layer, 78, false)?, None);
+        }
         Ok(())
     }
 

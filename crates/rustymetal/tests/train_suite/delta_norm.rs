@@ -481,7 +481,7 @@ fn delta_norm_cli_rejects_loaded_ia3_before_training_or_export() {
             model,
         ];
         if command == "dpo-train" {
-            args.extend(["--cache-ref-logprobs", cache.to_str().unwrap()]);
+            args.extend(["--allow-base-ref", "--cache-ref-logprobs", cache.to_str().unwrap()]);
         }
         let output = cmd(command, &args);
         let log = String::from_utf8_lossy(&output.stderr);

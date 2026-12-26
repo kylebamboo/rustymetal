@@ -421,3 +421,97 @@ pub fn batch_nll_sum(model: &LlamaModel, batch: &Batch) -> Result<Array> {
 pub fn batch_loss(model: &LlamaModel, batch: &Batch) -> Result<Array> {
     batch_nll_sum(model, batch)?.try_binary(&Array::scalar(batch.targets() as f32, model.device)?, BinaryOp::Div)
 }
+
+/// Validate `--loop-aux-exit-weight` (`0.0 <= w <= 0.5`) and, when `w > 0.0`, enforce the
+/// single-span `num_passes >= 2` preflight guard (`Ok(Some(P))` when active, `Ok(None)` when `0.0`).
+pub fn validate_loop_aux_exit_weight(model: &LlamaModel, weight: f32) -> Result<Option<usize>> {
+    if !weight.is_finite() || !(0.0..=0.5).contains(&weight) {
+        return Err(Error::InvalidArgument(format!(
+            "lora-train: --loop-aux-exit-weight must be finite in [0.0, 0.5], got {weight}"
+        )));
+    }
+    if weight == 0.0 {
+        return Ok(None);
+    }
+    let spans = model.looped_layer_spans();
+    if spans.len() != 1 || spans[0].num_passes < 2 {
+        return Err(Error::InvalidArgument(format!(
+            "lora-train: --loop-aux-exit-weight {weight} requires a single-span looped model with num_passes >= 2 (found {} span(s))",
+            spans.len()
+        )));
+    }
+    Ok(Some(spans[0].num_passes))
+}
+
+/// Deterministically sample an early exit pass `k in 1..=num_passes - 1` from
+/// `(seed, global_step, micro_idx)` so `exit 75` yield-resume stays `0-ULP` bit-identical.
+pub fn sample_aux_exit_pass(seed: u64, global_step: u32, micro_idx: u32, num_passes: usize) -> Result<usize> {
+    if num_passes < 2 {
+        return Err(Error::InvalidArgument(format!(
+            "sample_aux_exit_pass requires num_passes >= 2, got {num_passes}"
+        )));
+    }
+    let mut z = seed
+        .wrapping_add(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((u64::from(global_step) << 32) | u64::from(micro_idx));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let range = (num_passes - 1) as u64;
+    Ok(1 + (z % range) as usize)
+}
+
+/// Sum of next-token NLLs `(total_nll_sum, main_nll_sum, aux_nll_sum)` for `batch` with an
+/// auxiliary early exit at pass `aux_pass` (`1..=P - 1`) weighted by `aux_weight`, where
+/// `total_nll_sum = main_nll_sum + aux_weight * aux_nll_sum` and both terms reuse the
+/// unmasked-row `LOSS_CHUNK_ROWS = 128` chunked-CE custom VJP.
+pub fn batch_nll_sum_with_aux(
+    model: &LlamaModel,
+    batch: &Batch,
+    aux_pass: usize,
+    aux_weight: f32,
+) -> Result<(Array, Array, Array)> {
+    let w = batch.width();
+    if w == 0 {
+        return Err(Error::InvalidArgument("the batch has no token to predict from".into()));
+    }
+    let tr = batch.target_rows();
+    let n = tr.len();
+    let dev = model.device;
+    let v = model.head_post().vocab_slice.unwrap_or(model.config.vocab_size);
+    if let Some(&(_, bad)) = tr.iter().find(|&&(_, id)| id as usize >= v) {
+        return Err(Error::InvalidArgument(format!("target token id {bad} >= vocabulary size {v}")));
+    }
+    let to_u32 = |val: usize| u32::try_from(val).map_err(|_| Error::Unsupported("batch beyond 2^32 rows".into()));
+    let rows: Vec<u32> = tr.iter().map(|&(r, _)| to_u32(r)).collect::<Result<_>>()?;
+    let ids: Vec<u32> = tr.iter().map(|&(_, id)| id).collect();
+    let b = batch.len();
+    let pad = batch.pad_mask().map(|m| Array::from_indices(&m, &[b, w], dev)).transpose()?;
+    let (x_main, x_aux_opt) = model.hidden_states_batch_with_aux_exit(&batch.input_ids(), b, pad.as_ref(), Some(aux_pass))?;
+    let x_aux = x_aux_opt.ok_or_else(|| Error::Internal("missing auxiliary hidden states".into()))?;
+    let rows_arr = Array::from_indices(&rows, &[n], dev)?;
+    let d = model.config.hidden_size;
+    let xm = x_main.try_reshape(&[b * w, d])?.try_take_rows(&rows_arr)?;
+    let xa = x_aux.try_reshape(&[b * w, d])?.try_take_rows(&rows_arr)?;
+    let main_sum = target_nlls(model, &xm, &ids)?.try_sum(-1)?;
+    let aux_sum = target_nlls(model, &xa, &ids)?.try_sum(-1)?;
+    let w_arr = Array::scalar(aux_weight, dev)?;
+    let total_sum = main_sum.try_binary(&aux_sum.try_binary(&w_arr, BinaryOp::Mul)?, BinaryOp::Add)?;
+    Ok((total_sum, main_sum, aux_sum))
+}
+
+/// Mean `(total_loss, main_loss, aux_loss)` for `batch` with auxiliary early-pass exit `aux_pass`.
+pub fn batch_loss_with_aux(
+    model: &LlamaModel,
+    batch: &Batch,
+    aux_pass: usize,
+    aux_weight: f32,
+) -> Result<(Array, Array, Array)> {
+    let (total_sum, main_sum, aux_sum) = batch_nll_sum_with_aux(model, batch, aux_pass, aux_weight)?;
+    let denom = Array::scalar(batch.targets() as f32, model.device)?;
+    Ok((
+        total_sum.try_binary(&denom, BinaryOp::Div)?,
+        main_sum.try_binary(&denom, BinaryOp::Div)?,
+        aux_sum.try_binary(&denom, BinaryOp::Div)?,
+    ))
+}

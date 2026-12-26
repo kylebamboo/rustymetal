@@ -322,6 +322,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--wsp-coda-scale" => "wsp_coda_scale",
         "--wsp-mtp-scale" => "wsp_mtp_scale",
         "--allow-routed-experts" => "wsp_allow_routed_experts",
+        "--loop-passes" => "loop_passes",
         _ => return None,
     })
 }
@@ -555,6 +556,9 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_bool(obj, "f32_residual")? {
         entry.f32_residual = v;
+    }
+    if let Some(v) = opt_usize(obj, "loop_passes")? {
+        entry.serve.loop_passes = Some(v);
     }
     if let Some(v) = opt_usize(obj, "mtp_draft_k")? {
         entry.serve.mtp_draft_k = Some(v);

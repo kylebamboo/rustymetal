@@ -216,6 +216,27 @@ impl RefCacheKey {
         let hex = h.finalize_hex();
         hex[..16].to_string()
     }
+
+    /// 16-hex content digest prefix of the tokenized dataset (`dataset_sha256`).
+    pub fn data_sha16(&self) -> &str {
+        &self.dataset_sha256[..self.dataset_sha256.len().min(16)]
+    }
+
+    /// 16-hex content digest of the reference anchor (`pi_ref`, base model, init adapter, WSP patch, `pad_id`).
+    pub fn ref_anchor_sha16(&self) -> String {
+        let mut h = Sha256::new();
+        h.update_len_prefixed(b"rustymetal.dpo-ref-nll.ref-anchor.v1");
+        for s in [
+            self.pi_ref.as_str(),
+            self.base_model_sha256.as_str(),
+            self.init_adapter_sha256.as_str(),
+            self.wsp_patch_sha256.as_str(),
+        ] {
+            h.update_len_prefixed(s.as_bytes());
+        }
+        h.update_u32_le(self.pad_id);
+        h.finalize_hex()[..16].to_string()
+    }
 }
 
 pub(super) fn validate_pi_ref(pi_ref: &str) -> Result<()> {

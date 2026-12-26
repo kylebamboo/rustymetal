@@ -58,11 +58,13 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
     super::common::check_gguf_wsp_patch(&args.model, args.wsp_patch.as_deref(), offload);
     let (mut model, tok_opt) = open_wsp_model(&args.model, args.device, need_tok, offload)?;
     let num_layers = physical_num_layers(&model);
-    let loop_cfg = model.inkling2.as_ref().and_then(|ink| ink.config.loop_cfg.as_ref());
-    let loops = model.nanbeige.map_or(1, |nb| nb.loops);
-    if let Some(warning) = check_looped_layer_preflight(
-        None, loops, args.layer.unwrap_or(num_layers / 2), num_layers, args.allow_looped_layer,
-    )? {
+    let loop_spans = model.looped_layer_spans();
+    let full_stack_loop = loop_spans.iter().any(|s| s.start == 0 && s.end_excl == num_layers);
+    if full_stack_loop
+        && let Some(warning) = check_looped_layer_preflight(
+            &loop_spans, args.layer.unwrap_or(num_layers / 2), num_layers, args.allow_looped_layer,
+        )?
+    {
         eprintln!("{warning}");
     }
     rustymetal::wsp::check_wsp_supported(&model)?;
@@ -93,9 +95,11 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
     let (eff_target, eff_top_cols) =
         resolve_target_and_top_cols(&model, args.target, args.top_cols)?;
     let target_layer = resolve_target_layer(&model, args.layer, eff_target)?;
-    if let Some(warning) = check_looped_layer_preflight(
-        loop_cfg, 1, target_layer, num_layers, args.allow_looped_layer,
-    )? {
+    if !full_stack_loop
+        && let Some(warning) = check_looped_layer_preflight(
+            &loop_spans, target_layer, num_layers, args.allow_looped_layer,
+        )?
+    {
         eprintln!("{warning}");
     }
 

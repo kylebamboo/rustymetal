@@ -357,7 +357,7 @@ pub(crate) fn forward_batch_tokens_selected(
     }
     model.check_active_adapter()?;
     if let Some(lc) = &g5.config.loop_cfg {
-        lc.validate(g5.layers.len(), g5.config.hc_mult, Some(g5.loop_gates.len()))?;
+        lc.validate_exec(g5.layers.len(), g5.config.hc_mult, g5.loop_gates.len())?;
     }
     let (flat, spans) = build_spans(model, g5, slot_tokens, caches)?;
     let c = &model.config;

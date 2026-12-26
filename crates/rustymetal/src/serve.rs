@@ -175,6 +175,8 @@ pub struct ServeConfig {
     pub explicit_tune_overrides: config::ExplicitServeOverrides,
     /// Resolved thresholds for this model's inference.
     pub t1_thresholds: crate::T1Thresholds,
+    /// Optional clamped loop-pass count `1..=P` for looped decoders (`--loop-passes`).
+    pub loop_passes: Option<usize>,
 }
 
 impl Default for ServeConfig {
@@ -225,6 +227,7 @@ impl Default for ServeConfig {
             no_tune_profile: false,
             explicit_tune_overrides: config::ExplicitServeOverrides::default(),
             t1_thresholds: crate::T1Thresholds::DEFAULT,
+            loop_passes: None,
         }
     }
 }
@@ -245,6 +248,9 @@ impl ServeConfig {
         }
         if self.coop_prefill_chunk == Some(0) {
             return Err(Error::InvalidArgument("--coop-prefill-chunk must be >= 1".into()));
+        }
+        if self.loop_passes == Some(0) {
+            return Err(Error::InvalidArgument("--loop-passes must be >= 1".into()));
         }
         if !(0.0..=1.0).contains(&self.mtp_draft_p_min) {
             return Err(Error::InvalidArgument("--mtp-p-min must be in [0, 1]".into()));

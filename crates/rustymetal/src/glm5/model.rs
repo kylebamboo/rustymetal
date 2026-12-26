@@ -406,7 +406,7 @@ fn forward_hidden_until(
     let c = &model.config;
     let cfg = &g5.config;
     if let Some(lc) = &cfg.loop_cfg {
-        lc.validate(g5.layers.len(), cfg.hc_mult, Some(g5.loop_gates.len()))?;
+        lc.validate_exec(g5.layers.len(), cfg.hc_mult, g5.loop_gates.len())?;
     }
     let n_slots = cfg.cache_slots(g5.layers.len());
     if let Some(ca) = cache.as_deref() {

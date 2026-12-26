@@ -50,7 +50,7 @@ fn encode_tensor(vals: &[f32], ty: GgmlType) -> Vec<u8> {
     }
 }
 
-fn write_synth_inkling2_loop_gguf(path: &Path) {
+pub(crate) fn write_synth_inkling2_loop_gguf(path: &Path) {
     let arch = "inkling2_loop";
     let (d, h, hkv, hd) = (32usize, 4usize, 2usize, 8usize);
     let (d_rel, rel_ext, swa_w) = (4usize, 8usize, 4usize);

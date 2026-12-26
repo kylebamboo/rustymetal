@@ -2,19 +2,27 @@
 
 use super::{DeltaNormClamp, DeltaNormSummary};
 pub(super) use super::batch::LOSS_CHUNK_ROWS;
-use super::batch::{Batch, batch_loss, batch_nll_sum, loss};
+use super::batch::{
+    Batch, batch_loss, batch_loss_with_aux, batch_nll_sum, batch_nll_sum_with_aux, loss,
+    sample_aux_exit_pass, validate_loop_aux_exit_weight,
+};
 use crate::array::NodeIds;
 use crate::grad::value_and_grad;
 use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
+use std::cell::RefCell;
 
 /// What one training step measured (both evaluated with the update).
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct StepStats {
-    /// The loss before the update (the mean over all targets of the step).
+    /// The total optimized loss before the update (`L_P` when auxiliary exit is off, else `L_P + w * L_k`).
     pub loss: f32,
+    /// The final-pass main CE loss `L_P` before the update (equal to `loss` when `w == 0.0`).
+    pub loss_main: f32,
+    /// The sampled early-pass auxiliary CE loss `L_k` (`Some` when `--loop-aux-exit-weight > 0`).
+    pub loss_aux: Option<f32>,
     /// [`crate::optim::grad_norm`] of the adapter gradients the update used, in parameter order
     /// (with accumulation: of the accumulated, scaled gradient).
     pub grad_norm: f32,
@@ -35,6 +43,8 @@ struct Accum {
     grads: Vec<Array>,
     /// `S_1 + ... + S_k`.
     nll_sum: Array,
+    /// Running `(main_nll_sum, aux_nll_sum)` when `--loop-aux-exit-weight > 0`.
+    aux_sums: Option<(Array, Array)>,
     targets: usize,
     micro_batches: usize,
     /// Identities of the trainable parameters and installed weights the gradients were taken at:
@@ -51,6 +61,7 @@ pub struct LoraTrainer {
     pub opt: AdamW,
     loraplus_lr_ratio: f32,
     delta_norm_clamp: Option<DeltaNormClamp>,
+    loop_aux_exit_weight: f32,
     accum: Option<Accum>,
     /// Completed optimizer steps (key component for deterministic LoRA dropout).
     dropout_step: u32,
@@ -124,7 +135,25 @@ impl LoraTrainer {
         if lr_mults.iter().any(|&c| c != 1.0) {
             opt.set_lr_mults(lr_mults)?;
         }
-        Ok(LoraTrainer { opt, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, accum: None, dropout_step: 0 })
+        Ok(LoraTrainer { opt, loraplus_lr_ratio: 1.0, delta_norm_clamp: None, loop_aux_exit_weight: 0.0, accum: None, dropout_step: 0 })
+    }
+
+    /// Configure stochastic early-pass auxiliary loss weight (`0.0..=0.5`; `0.0` = disabled, 0 extra ops).
+    pub fn set_loop_aux_exit_weight(&mut self, model: &LlamaModel, weight: f32) -> Result<()> {
+        let _ = validate_loop_aux_exit_weight(model, weight)?;
+        self.loop_aux_exit_weight = weight;
+        Ok(())
+    }
+
+    /// Builder form of [`LoraTrainer::set_loop_aux_exit_weight`].
+    pub fn with_loop_aux_exit_weight(mut self, model: &LlamaModel, weight: f32) -> Result<Self> {
+        self.set_loop_aux_exit_weight(model, weight)?;
+        Ok(self)
+    }
+
+    /// Current auxiliary early-pass exit weight (`0.0` = disabled).
+    pub fn loop_aux_exit_weight(&self) -> f32 {
+        self.loop_aux_exit_weight
     }
 
     /// Configure an optional symmetric low-rank delta clamp.
@@ -192,8 +221,12 @@ impl LoraTrainer {
         self.no_pending()
     }
 
-    pub(super) fn from_restored(opt: AdamW, loraplus_lr_ratio: f32, dropout_step: u32) -> Self {
-        LoraTrainer { opt, loraplus_lr_ratio, delta_norm_clamp: None, accum: None, dropout_step }
+    pub(crate) fn from_restored(opt: AdamW, loraplus_lr_ratio: f32, dropout_step: u32) -> Self {
+        LoraTrainer { opt, loraplus_lr_ratio, delta_norm_clamp: None, loop_aux_exit_weight: 0.0, accum: None, dropout_step }
+    }
+
+    pub(crate) fn into_parts(self) -> (AdamW, f32, u32) {
+        (self.opt, self.loraplus_lr_ratio, self.dropout_step)
     }
 
     fn no_pending(&self) -> Result<()> {
@@ -207,7 +240,15 @@ impl LoraTrainer {
     /// plan-cached `eval`). The optimizer advances on a copy that replaces the trainer's only
     /// after the evaluation succeeded, so a failed step leaves no trace; then the model's
     /// adapter parameters (and any `modules_to_save` weights) are replaced atomically.
-    fn update(&mut self, model: &mut LlamaModel, t: &Trainable, loss: &Array, grads: &[Array], targets: usize) -> Result<StepStats> {
+    fn update(
+        &mut self,
+        model: &mut LlamaModel,
+        t: &Trainable,
+        loss: &Array,
+        aux_pair: Option<(&Array, &Array)>,
+        grads: &[Array],
+        targets: usize,
+    ) -> Result<StepStats> {
         let next_step = self.dropout_step.checked_add(1).ok_or_else(|| Error::Unsupported("more than 2^32 optimizer steps".into()))?;
         let mask = if let Some(ad) = &model.adapter {
             super::routed::validate_and_mask(model, &ad.config)?
@@ -243,12 +284,19 @@ impl LoraTrainer {
         let mut all: Vec<&Array> = new_lora.iter().rev()
             .chain(new_saved_masters.iter().rev()).chain(new_model_ws.iter().rev()).collect();
         all.extend([loss, &norm]);
+        if let Some((lm, la)) = aux_pair {
+            all.extend([lm, la]);
+        }
         all.extend(opt.state());
         all.extend(delta.roots());
         crate::eval(&all)?;
         let loss = scalar_value(loss)?;
         let grad_norm = scalar_value(&norm)?;
-        if !loss.is_finite() || !grad_norm.is_finite() {
+        let (loss_main, loss_aux) = match aux_pair {
+            Some((lm, la)) => (scalar_value(lm)?, Some(scalar_value(la)?)),
+            None => (loss, None),
+        };
+        if !loss.is_finite() || !grad_norm.is_finite() || !loss_main.is_finite() || loss_aux.is_some_and(|v| !v.is_finite()) {
             return Err(Error::Internal(format!(
                 "lora_train: non-finite loss or grad_norm (loss={}, grad_norm={})",
                 loss, grad_norm
@@ -257,6 +305,8 @@ impl LoraTrainer {
         let (max_lora_frob, max_lora_rms_frob, clamped_lora_modules) = delta.resolve(&mut new_lora)?;
         let stats = StepStats {
             loss,
+            loss_main,
+            loss_aux,
             grad_norm,
             targets,
             max_lora_frob,
@@ -276,6 +326,9 @@ impl LoraTrainer {
     /// adapter (and `modules_to_save`) gradients and their norm, an AdamW update; all evaluated
     /// together (fused, plan-cached `eval`). Replaces the model's trainable parameters.
     pub fn step(&mut self, model: &mut LlamaModel, tokens: &[u32], mask: &[bool]) -> Result<StepStats> {
+        if self.loop_aux_exit_weight > 0.0 {
+            return self.step_batch(model, &Batch::single(tokens, mask)?);
+        }
         self.no_pending()?;
         let t = trainable(model)?;
         let (l, grads) = {
@@ -284,7 +337,7 @@ impl LoraTrainer {
         };
         let grads = widen_saved_grads(grads, t.n_lora)?;
         let n = mask.iter().skip(1).filter(|&&b| b).count();
-        self.update(model, &t, &l, &grads, n)
+        self.update(model, &t, &l, None, &grads, n)
     }
 
     /// One step on a padded batch: the gradient of [`batch_loss`] (the mean over all of the
@@ -293,12 +346,34 @@ impl LoraTrainer {
     pub fn step_batch(&mut self, model: &mut LlamaModel, batch: &Batch) -> Result<StepStats> {
         self.no_pending()?;
         let t = trainable(model)?;
+        let aux_w = self.loop_aux_exit_weight;
+        if aux_w == 0.0 {
+            let (l, grads) = {
+                let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(self.dropout_step, 0)).transpose()?;
+                value_and_grad(|_| batch_loss(model, batch), &t.leaves)?
+            };
+            let grads = widen_saved_grads(grads, t.n_lora)?;
+            return self.update(model, &t, &l, None, &grads, batch.targets());
+        }
+        let num_passes = validate_loop_aux_exit_weight(model, aux_w)?
+            .ok_or_else(|| Error::Internal("nonzero aux weight missing num_passes".into()))?;
+        let seed = model.adapter.as_ref().map_or(0, |a| a.config.seed);
+        let aux_k = sample_aux_exit_pass(seed, self.dropout_step, 0, num_passes)?;
+        let aux_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
         let (l, grads) = {
             let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(self.dropout_step, 0)).transpose()?;
-            value_and_grad(|_| batch_loss(model, batch), &t.leaves)?
+            value_and_grad(
+                |_| {
+                    let (tot, main_l, aux_l) = batch_loss_with_aux(model, batch, aux_k, aux_w)?;
+                    *aux_slot.borrow_mut() = Some((main_l, aux_l));
+                    Ok(tot)
+                },
+                &t.leaves,
+            )?
         };
+        let (main_l, aux_l) = aux_slot.into_inner().ok_or_else(|| Error::Internal("missing aux loss terms".into()))?;
         let grads = widen_saved_grads(grads, t.n_lora)?;
-        self.update(model, &t, &l, &grads, batch.targets())
+        self.update(model, &t, &l, Some((&main_l, &aux_l)), &grads, batch.targets())
     }
 
     /// Add one micro-batch to the pending accumulation: the gradient of its NLL sum (no
@@ -316,25 +391,56 @@ impl LoraTrainer {
             }
         }
         let mb = u32::try_from(self.accum.as_ref().map_or(0, |a| a.micro_batches)).map_err(|_| Error::Unsupported("more than 2^32 accumulated micro-batches".into()))?;
-        let (s, g) = {
-            let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(self.dropout_step, mb)).transpose()?;
-            value_and_grad(|_| batch_nll_sum(model, batch), &t.leaves)?
+        let aux_w = self.loop_aux_exit_weight;
+        let (s, aux_mb, g) = if aux_w == 0.0 {
+            let (s, g) = {
+                let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(self.dropout_step, mb)).transpose()?;
+                value_and_grad(|_| batch_nll_sum(model, batch), &t.leaves)?
+            };
+            (s, None, g)
+        } else {
+            let num_passes = validate_loop_aux_exit_weight(model, aux_w)?
+                .ok_or_else(|| Error::Internal("nonzero aux weight missing num_passes".into()))?;
+            let seed = model.adapter.as_ref().map_or(0, |a| a.config.seed);
+            let aux_k = sample_aux_exit_pass(seed, self.dropout_step, mb, num_passes)?;
+            let aux_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
+            let (s, g) = {
+                let _guard = model.adapter.as_ref().map(|ad| ad.dropout_guard(self.dropout_step, mb)).transpose()?;
+                value_and_grad(
+                    |_| {
+                        let (tot, ms, as_) = batch_nll_sum_with_aux(model, batch, aux_k, aux_w)?;
+                        *aux_slot.borrow_mut() = Some((ms, as_));
+                        Ok(tot)
+                    },
+                    &t.leaves,
+                )?
+            };
+            let pair = aux_slot.into_inner().ok_or_else(|| Error::Internal("missing aux nll sums".into()))?;
+            (s, Some(pair), g)
         };
         let g = widen_saved_grads(g, t.n_lora)?;
         let next = match &self.accum {
-            None => Accum { grads: g, nll_sum: s, targets: batch.targets(), micro_batches: 1, params: ids },
+            None => Accum { grads: g, nll_sum: s, aux_sums: aux_mb, targets: batch.targets(), micro_batches: 1, params: ids },
             Some(a) => {
                 if a.grads.len() != g.len() || a.grads.iter().zip(&g).any(|(x, y)| x.shape() != y.shape() || x.device() != y.device()) {
                     return Err(Error::InvalidArgument("the adapter changed during accumulation".into()));
                 }
                 let grads = a.grads.iter().zip(&g).map(|(x, y)| x.try_binary(y, BinaryOp::Add)).collect::<Result<Vec<_>>>()?;
-                Accum { grads, nll_sum: a.nll_sum.try_binary(&s, BinaryOp::Add)?, targets: a.targets + batch.targets(), micro_batches: a.micro_batches + 1, params: a.params.clone() }
+                let aux_sums = match (&a.aux_sums, aux_mb) {
+                    (Some((pm, pa)), Some((cm, ca))) => Some((pm.try_binary(&cm, BinaryOp::Add)?, pa.try_binary(&ca, BinaryOp::Add)?)),
+                    (None, None) => None,
+                    _ => return Err(Error::InvalidArgument("loop_aux_exit_weight changed during accumulation".into())),
+                };
+                Accum { grads, nll_sum: a.nll_sum.try_binary(&s, BinaryOp::Add)?, aux_sums, targets: a.targets + batch.targets(), micro_batches: a.micro_batches + 1, params: a.params.clone() }
             }
         };
         // Reverse (deepest-layer-first) root order so each layer's checkpoint replay is
         // evaluated and freed before the next (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
         let mut all: Vec<&Array> = next.grads.iter().rev().collect();
         all.push(&next.nll_sum);
+        if let Some((ms, as_)) = &next.aux_sums {
+            all.extend([ms, as_]);
+        }
         crate::eval(&all)?;
         self.accum = Some(next);
         Ok(())
@@ -360,7 +466,17 @@ impl LoraTrainer {
             return Err(Error::InvalidArgument("the adapter's weights changed during accumulation (accumulate all micro-batches, then apply)".into()));
         }
         let (grads, l, targets) = self.accumulated()?;
-        let stats = self.update(model, &t, &l, &grads, targets)?;
+        let aux_scaled = if let Some(a) = &self.accum
+            && let Some((ms, as_)) = &a.aux_sums
+        {
+            let dev = ms.device();
+            let c = Array::scalar(1.0, dev)?.try_binary(&Array::scalar(targets as f32, dev)?, BinaryOp::Div)?;
+            Some((ms.try_binary(&c, BinaryOp::Mul)?, as_.try_binary(&c, BinaryOp::Mul)?))
+        } else {
+            None
+        };
+        let aux_ref = aux_scaled.as_ref().map(|(m, a)| (m, a));
+        let stats = self.update(model, &t, &l, aux_ref, &grads, targets)?;
         self.accum = None;
         Ok(stats)
     }

@@ -310,6 +310,7 @@ mod adapters;
 mod depth_probe;
 mod grad_checkpoint;
 mod loop_and_refusals;
+mod loop_aux_and_guards;
 mod primitives;
 
 mod hf_mixed;

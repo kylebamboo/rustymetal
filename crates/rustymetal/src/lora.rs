@@ -56,13 +56,18 @@ mod draft_train;
 pub use draft_train::train_draft_head;
 mod saved;
 mod train;
+pub mod yield_ctl;
 pub use active::{
     ActiveAdapter, AdapterOverrideGuard, LowRankOverlay, MtpLoraOverlay, MtpModule,
     clear_adapter_override, override_adapter, override_lowrank_overlay,
 };
 pub use adapter::*;
 pub(crate) use batch::target_nlls;
-pub use batch::{Batch, LOSS_CHUNK_ROWS, LOSS_CHUNK_ROWS_FORCE, LossChunkRowsForce, batch_loss, batch_nll_sum, completion_mask, loss, loss_with_dropout};
+pub use batch::{
+    Batch, LOSS_CHUNK_ROWS, LOSS_CHUNK_ROWS_FORCE, LossChunkRowsForce, batch_loss,
+    batch_loss_with_aux, batch_nll_sum, batch_nll_sum_with_aux, completion_mask, loss,
+    loss_with_dropout, sample_aux_exit_pass, validate_loop_aux_exit_weight,
+};
 pub use config::*;
 pub use delta_norm::{DeltaNormClamp, DeltaNormMode};
 pub(crate) use delta_norm::DeltaNormSummary;

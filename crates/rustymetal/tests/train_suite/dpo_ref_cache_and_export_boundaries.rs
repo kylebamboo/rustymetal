@@ -464,7 +464,7 @@ fn dpo_cli_ref_from_init_adapter_rejects_invalid_flag_combinations() {
         (&["--loss", "simpo"][..], "--ref-from-init-adapter is only valid with --loss dpo"),
         (&["--loss", "orpo"][..], "--ref-from-init-adapter is only valid with --loss dpo"),
         (&["--cache-ref-logprobs", "/nonexistent/refs"][..], "--ref-from-init-adapter requires --init-adapter <dir>"),
-        (&["--init-adapter", "/nonexistent/adapter"][..], "--ref-from-init-adapter requires --cache-ref-logprobs <file>"),
+        (&["--init-adapter", "/nonexistent/adapter", "--no-ref-cache"][..], "--ref-from-init-adapter cannot be combined with --no-ref-cache"),
     ] {
         let result = run(args);
         let error = String::from_utf8_lossy(&result.stderr);

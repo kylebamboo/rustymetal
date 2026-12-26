@@ -13,16 +13,19 @@ use crate::lora::{Batch, completion_mask};
 use crate::{Error, Result};
 
 pub mod chat;
+mod checkpoint;
 mod loss;
 pub mod ref_cache;
 #[cfg(test)]
 mod tests;
 mod trainer;
 
+pub use checkpoint::LoadedDpoCheckpoint;
 pub use loss::{RefPolicyMode, log_sigmoid_f32, log1mexp_neg_f32, policy_pair_nll_sums, preference_batch_loss, ref_pair_nll_sums};
 pub use ref_cache::{
-    InitAdapterSnapshot, PI_REF_INIT_ADAPTER, RefCacheKey, check_cached_dynamic_ntk_schedule,
-    compute_ref_nlls, compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic,
+    InitAdapterSnapshot, PI_REF_INIT_ADAPTER, RefCacheKey, auto_ref_cache_path,
+    check_cached_dynamic_ntk_schedule, check_dpo_init_adapter_anchor, compute_ref_nlls,
+    compute_ref_nlls_with_mode, load_ref_cache, save_ref_cache_atomic,
 };
 pub use trainer::DpoTrainer;
 

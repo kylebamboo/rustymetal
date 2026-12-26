@@ -42,7 +42,7 @@ const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed,
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--experts LIST | --expert-mask JSON] [--ple PATH] [--offload auto|engram|none] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--yield-on-file PATH] [--min-hold-secs N] [--loop-depth-eval-jsonl FILE] [--loop-depth-eval-every N] [--loop-depth-ref K1,K2,...] [--loop-depth-max-drift F] [--loop-depth-min-final-gain F] [--loop-aux-exit-weight W] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--experts LIST | --expert-mask JSON] [--ple PATH] [--offload auto|engram|none] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -62,7 +62,15 @@ training, resume & optimiser options:
   --max-steps-this-run K           Run at most K optimiser steps in this invocation (K >= 1; stops at min(--steps, start + K);
                                    auto-implies --save-trainer-state so the next slice can --resume bit-identically)
   --save-trainer-state             Persist optimizer_state.safetensors + trainer_state.json alongside PEFT files
-                                   (off by default on single-shot runs; auto-implied by --resume and --max-steps-this-run)
+                                   (off by default on single-shot runs; auto-implied by --resume, --max-steps-this-run, and --yield-on-file)
+  --yield-on-file PATH             Poll PATH (existing file or non-empty dir) at completed step boundaries; flush checkpoint and exit 75
+  --min-hold-secs N                Minimum wall-clock seconds before honoring --yield-on-file (default: 300; 0 for immediate test yields)
+  --loop-depth-eval-jsonl FILE     Periodic Inkling-2 loop-depth probe JSONL (writes loop_depth_history.jsonl / loop_depth_abort.json)
+  --loop-depth-eval-every N        Evaluate --loop-depth-eval-jsonl every N optimizer steps (N >= 1)
+  --loop-depth-ref K1,K2,...       Explicit comma-separated baseline NLL tuple (default: recorded at step 0)
+  --loop-depth-max-drift F         Max early-pass (k < P) NLL drift in nats before abort (default: 0.025)
+  --loop-depth-min-final-gain F    Min final-pass NLL gain (NLL_{P-1} - NLL_P) in nats before abort (default: 0.38)
+  --loop-aux-exit-weight W         Stochastic early-pass auxiliary CE weight in [0.0, 0.5] for looped models (default: 0.0)
   --data FILE.jsonl                JSONL {\"prompt\": ..., \"response\": ..., \"append_eos\"?: bool} dataset (default: 3 built-in pairs)
   --raw                            Encode prompt/response verbatim without a chat template
   --no-append-eos                  Omit trailing ChatDelimiters.turn_close (\"\" under --raw; per-row \"append_eos\" overrides)
@@ -193,6 +201,9 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut max_lora_frob, mut frob_mode) = (None, None);
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let (mut experts, mut expert_mask) = (None, None);
+    let mut yield_cfg = support::yield_ctl::YieldConfig::default();
+    let mut loop_depth_cfg = support::loop_guard::LoopDepthConfig::default();
+    let mut loop_aux_exit_weight = 0.0_f32;
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         if a.starts_with("--") {
@@ -237,6 +248,25 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--init-adapter" => init_adapter = Some(val("an adapter directory")),
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
+            "--yield-on-file" => yield_cfg.yield_on_file = Some(std::path::PathBuf::from(val("a path"))),
+            "--min-hold-secs" => yield_cfg.min_hold_secs = int(val("seconds")),
+            "--loop-depth-eval-jsonl" => loop_depth_cfg.eval_jsonl = Some(val("a JSONL file")),
+            "--loop-depth-eval-every" => loop_depth_cfg.eval_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
+            "--loop-depth-ref" => loop_depth_cfg.ref_nlls = Some(support::loop_guard::parse_loop_depth_ref(&val("comma-separated NLLs"))?),
+            "--loop-depth-max-drift" => {
+                loop_depth_cfg.max_drift = num(val("a non-negative float")) as f32;
+                loop_depth_cfg.max_drift_set = true;
+            }
+            "--loop-depth-min-final-gain" => {
+                loop_depth_cfg.min_final_gain = num(val("a finite float")) as f32;
+                loop_depth_cfg.min_final_gain_set = true;
+            }
+            "--loop-aux-exit-weight" => {
+                let raw = val("a float in [0.0, 0.5]");
+                loop_aux_exit_weight = raw.parse::<f32>().map_err(|_| {
+                    Error::InvalidArgument(format!("lora-train: --loop-aux-exit-weight must be finite in [0.0, 0.5], got {raw:?}"))
+                })?;
+            }
             "--raw" => raw_mode = true,
             "--no-append-eos" => no_append_eos = true,
             "--mlp" => mlp = true,
@@ -390,11 +420,20 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         eprintln!("--targets cannot be combined with --mlp or --linear-attn");
         usage();
     }
+    loop_depth_cfg.validate_cli()?;
+    if !loop_aux_exit_weight.is_finite() || !(0.0..=0.5).contains(&loop_aux_exit_weight) {
+        return Err(Error::InvalidArgument(format!(
+            "lora-train: --loop-aux-exit-weight must be finite in [0.0, 0.5], got {loop_aux_exit_weight}"
+        )));
+    }
     support::run(Args {
         cfg,
         offload,
         expert_selection,
         delta_norm_clamp,
+        yield_cfg,
+        loop_depth_cfg,
+        loop_aux_exit_weight,
         steps_opt,
         lr_opt,
         sched_kind_opt,

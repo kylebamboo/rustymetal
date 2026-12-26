@@ -415,6 +415,87 @@ fn hidden_nanbeige_checkpointed(
     x.try_reshape(&[env.b * env.t, model.config.hidden_size])
 }
 
+/// Uncached Nanbeige training forward returning `(main_hidden, aux_hidden)` (`[b*T, D]` each),
+/// capturing the exit state at `aux_pass` (`1..=loops - 1`) before the inter-pass norm so backward
+/// accumulates the fork gradient `g_in^(k)` cleanly (including under activation checkpointing).
+pub(crate) fn hidden_nanbeige_with_aux(
+    model: &LlamaModel,
+    tokens: &[u32],
+    b: usize,
+    aux_pass: usize,
+) -> Result<(Array, Array)> {
+    let Some(nb) = model.nanbeige else {
+        return Err(Error::InvalidArgument("hidden_nanbeige_with_aux requires a Nanbeige looped model".into()));
+    };
+    if aux_pass == 0 || aux_pass >= nb.loops {
+        return Err(Error::InvalidArgument(format!(
+            "auxiliary loop exit pass {aux_pass} out of range 1..={}",
+            nb.loops.saturating_sub(1)
+        )));
+    }
+    let c = &model.config;
+    let phys = nb.phys_layers;
+    if phys != model.layers.len() {
+        return Err(Error::Internal("Nanbeige loop layer count mismatch".into()));
+    }
+    let t = tokens.len() / b;
+    let dev = model.device;
+    let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
+    let (cos, sin) = crate::rope::scaled_tables(0, t, rotary, c.rope_theta, &c.rope_scaling, t as u64, dev)?;
+    let scale = 1.0 / (c.head_dim as f32).sqrt();
+    let mask = AttnMask::Causal { offset: 0, window: model.swa_window()? };
+    let mut x = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
+    let q_temp = crate::nn::attn_temp_scale_array(c.attn_temp_scale, 0, t, x.dtype(), dev)?;
+    let env = GenericEnv { b, t, offset: 0, end: t, cos, sin, scale, mask, q_temp, fast_add_norm_ok: false };
+    let ck = enabled(model);
+    if ck {
+        model.check_replay_supported()?;
+    }
+    let every = model.checkpoint_every.max(1);
+    let mut aux_out: Option<Array> = None;
+    for pass in 0..nb.loops {
+        let pass32 = u32::try_from(pass).map_err(|_| Error::Unsupported("loop pass exceeds u32".into()))?;
+        let _pass_guard = crate::lora::dropout_pass_guard(pass32);
+        if ck {
+            let mut p_lo = 0;
+            while p_lo < phys {
+                let p_hi = (p_lo + every).min(phys);
+                let x_in = x;
+                let mut xc = x_in.clone();
+                for p in p_lo..p_hi {
+                    xc = generic_layer(model, &env, &xc, pass * phys + p, false)?;
+                }
+                let env_c = env.clone();
+                register_chunk(model, p_lo, p_hi, &x_in, &xc, move |snap, xin| {
+                    let mut y = xin.clone();
+                    for p in p_lo..p_hi {
+                        y = generic_layer(snap, &env_c, &y, pass * phys + p, false)?;
+                    }
+                    Ok(y)
+                })?;
+                x = xc;
+                p_lo = p_hi;
+            }
+        } else {
+            for p in 0..phys {
+                x = generic_layer(model, &env, &x, pass * phys + p, false)?;
+            }
+        }
+        if pass + 1 == aux_pass {
+            aux_out = Some(x.try_reshape(&[b * t, c.hidden_size])?);
+        }
+        if phys > 0
+            && nb.norm_after(pass * phys + phys - 1)
+            && matches!(&model.layers[phys - 1].mixer, Mixer::Attention(_))
+        {
+            x = model.norm.forward(&x)?;
+        }
+    }
+    let main_out = x.try_reshape(&[b * t, c.hidden_size])?;
+    let aux_out = aux_out.ok_or_else(|| Error::Internal("missing Nanbeige auxiliary exit output".into()))?;
+    Ok((main_out, aux_out))
+}
+
 /// The generic decoder `hidden` loop with per-`N`-layer activation checkpointing: each chunk
 /// `[lo, hi)` is replayed from its input residual and registered as a custom VJP, then the final
 /// residual is reshaped to `[b * t, hidden]`.

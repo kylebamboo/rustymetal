@@ -386,26 +386,13 @@ fn run_layer(
         let use_blocks_in_attn = has_attn_res && pre_mixed.is_none();
 
         let ffn_inp = run_layer_attn(
-            model,
-            ink,
-            cfg,
-            layer,
-            il,
-            ip,
-            b,
-            t,
-            d,
-            dt,
+            model, ink, cfg, layer, il, ip, b, t, d, dt,
             use_cur_in_attn.then_some(cur),
             if use_pre_normed_in_attn { nb.as_ref() } else { None },
             pre_mixed.as_ref(),
             if use_blocks_in_attn { blocks } else { &[] },
-            messages,
-            loop_layer,
-            tau,
-            None,
-        )?
-        .ffn_inp;
+            messages, loop_layer, tau, None,
+        )?.ffn_inp;
 
         let mut attn_inputs = Vec::new();
         let cur_idx = if use_cur_in_attn {
@@ -514,24 +501,8 @@ fn run_layer(
 
     let _wsp_slot = super::wsp_probe::enter_slot(il, ip);
     let AttnOut { ffn_inp, cur_normed, next_conv: next_conv_attn } = run_layer_attn(
-        model,
-        ink,
-        cfg,
-        layer,
-        il,
-        ip,
-        b,
-        t,
-        d,
-        dt,
-        Some(cur),
-        None,
-        None,
-        blocks,
-        messages,
-        loop_layer,
-        tau,
-        Some(state),
+        model, ink, cfg, layer, il, ip, b, t, d, dt,
+        Some(cur), None, None, blocks, messages, loop_layer, tau, Some(state),
     )?;
     if ip.is_multiple_of(cfg.attn_res_block_size) {
         let nb = match cur_normed {
@@ -541,21 +512,7 @@ fn run_layer(
         blocks.push(nb);
     }
     let (out, next_fp) = run_layer_ffn(
-        model,
-        ink,
-        cfg,
-        layer,
-        il,
-        ip,
-        b,
-        t,
-        d,
-        dt,
-        &ffn_inp,
-        blocks,
-        messages,
-        loop_layer,
-        Some(state),
+        model, ink, cfg, layer, il, ip, b, t, d, dt, &ffn_inp, blocks, messages, loop_layer, Some(state),
     )?;
     if let (Some((next_k, next_v, next_ap)), Some(next_fp)) = (next_conv_attn, next_fp) {
         state.new_conv[il] = Some(Array::try_concatenate(&[&next_k, &next_v, &next_ap, &next_fp], 2)?);
@@ -571,6 +528,42 @@ pub fn forward_hidden(
     b: usize,
     cache: Option<&mut KvCache>,
 ) -> Result<Array> {
+    forward_hidden_inner(model, ink, tokens, b, cache, None).map(|(out, _)| out)
+}
+
+/// Cacheless training forward returning `(main_hidden, aux_hidden)` (`[b*T, D]` each), where
+/// `aux_hidden` routes pass `aux_pass` (`1..=num_passes - 1`) through the coda using the exact
+/// truncated depth-slot rule of [`super::depth_probe`] (zero future-pass leakage; compatible with
+/// `--grad-checkpoint` / `--low-mem` fork-add backward).
+pub(crate) fn forward_hidden_with_aux(
+    model: &LlamaModel,
+    ink: &Inkling2Extra,
+    tokens: &[u32],
+    b: usize,
+    aux_pass: usize,
+) -> Result<(Array, Array)> {
+    let Some(lp) = &ink.config.loop_cfg else {
+        return Err(Error::InvalidArgument("auxiliary loop exit requires a looped Inkling 2 model".into()));
+    };
+    if aux_pass == 0 || aux_pass >= lp.num_passes {
+        return Err(Error::InvalidArgument(format!(
+            "auxiliary loop exit pass {aux_pass} out of range 1..={}",
+            lp.num_passes.saturating_sub(1)
+        )));
+    }
+    let (main_out, aux_opt) = forward_hidden_inner(model, ink, tokens, b, None, Some(aux_pass))?;
+    let aux_out = aux_opt.ok_or_else(|| Error::Internal("missing auxiliary loop exit output".into()))?;
+    Ok((main_out, aux_out))
+}
+
+fn forward_hidden_inner(
+    model: &LlamaModel,
+    ink: &Inkling2Extra,
+    tokens: &[u32],
+    b: usize,
+    cache: Option<&mut KvCache>,
+    aux_pass: Option<usize>,
+) -> Result<(Array, Option<Array>)> {
     let c = &model.config;
     let cfg = &ink.config;
     let probe_exact = super::wsp_probe::is_active();
@@ -615,6 +608,7 @@ pub fn forward_hidden(
         && !crate::prune::reap_collect::is_active()
         && crate::checkpoint::enabled(model);
     let n_phys = ink.layers.len();
+    let mut aux_capture: Option<(Array, Vec<Array>)> = None;
     let coda_start = match &cfg.loop_cfg {
         None => {
             for ip in 0..n_phys {
@@ -656,55 +650,35 @@ pub fn forward_hidden(
                             let n_bank = msg_inputs.len();
                             msg_inputs.push(bank_out_normed.clone());
                             let b_dt = *bank_dt;
-                            crate::checkpoint::register_inkling2_chunk(
-                                model,
-                                "msgs",
-                                ip,
-                                msg_inputs,
-                                &msgs,
-                                move |snap, p| {
-                                    let ink_c = snap.inkling2.as_deref().ok_or_else(|| {
-                                        Error::Internal("checkpoint replay lost Inkling 2 extra".into())
-                                    })?;
-                                    let ll_c = ink_c.loop_layers.get(ll_idx).ok_or_else(|| {
-                                        Error::Internal(format!(
-                                            "checkpoint: invalid Inkling 2 chunk layer ip={ip} for {} physical layers",
-                                            ink_c.layers.len()
-                                        ))
-                                    })?;
-                                    depth_mix_normed(
-                                        &p[..n_bank],
-                                        &p[n_bank],
-                                        b_dt,
-                                        &ll_c.msg_query,
-                                        snap.effective_matmul(),
-                                    )
-                                },
-                            )?;
+                            crate::checkpoint::register_inkling2_chunk(model, "msgs", ip, msg_inputs, &msgs, move |snap, p| {
+                                let ink_c = snap.inkling2.as_deref().ok_or_else(|| Error::Internal("checkpoint replay lost Inkling 2 extra".into()))?;
+                                let ll_c = ink_c.loop_layers.get(ll_idx).ok_or_else(|| {
+                                    Error::Internal(format!("checkpoint: invalid Inkling 2 chunk layer ip={ip} for {} physical layers", ink_c.layers.len()))
+                                })?;
+                                depth_mix_normed(&p[..n_bank], &p[n_bank], b_dt, &ll_c.msg_query, snap.effective_matmul())
+                            })?;
                         }
-                        cur = run_layer(
-                            model,
-                            ink,
-                            cfg,
-                            il,
-                            ip,
-                            &cur,
-                            &mut blocks,
-                            Some(&msgs),
-                            Some(ll_idx),
-                            &tau,
-                            &mut state,
-                            ck,
-                        )?;
+                        cur = run_layer(model, ink, cfg, il, ip, &cur, &mut blocks, Some(&msgs), Some(ll_idx), &tau, &mut state, ck)?;
                     } else {
                         cur = run_layer(model, ink, cfg, il, ip, &cur, &mut blocks, None, None, &tau, &mut state, ck)?;
                     }
+                }
+                if aux_pass == Some(pass + 1) {
+                    aux_capture = Some((cur.clone(), blocks.clone()));
                 }
             }
             lp.core_end
         }
     };
     let out = run_coda_and_output_mix_in(model, ink, coda_start, cur, blocks, &tau, &mut state, ck, top_mm, b, t)?;
+    let aux_out = if let (Some(k), Some((aux_cur, aux_blocks))) = (aux_pass, aux_capture) {
+        let k32 = u32::try_from(k).map_err(|_| Error::Unsupported("loop pass exceeds u32".into()))?;
+        let _aux_guard = crate::lora::dropout_pass_guard(k32);
+        let mut aux_state = SlotState { cache: None, new_kv: Vec::new(), new_conv: Vec::new(), offset: 0, off32: 0 };
+        Some(run_coda_and_output_mix_in(model, ink, coda_start, aux_cur, aux_blocks, &tau, &mut aux_state, ck, top_mm, b, t)?)
+    } else {
+        None
+    };
     let SlotState { new_kv, new_conv, .. } = state;
     if let Some(ca) = cache {
         if ca.capture_spec_steps {
@@ -713,7 +687,7 @@ pub fn forward_hidden(
             ca.commit_inkling2(new_kv, new_conv, t);
         }
     }
-    Ok(out)
+    Ok((out, aux_out))
 }
 
 #[allow(clippy::too_many_arguments)]

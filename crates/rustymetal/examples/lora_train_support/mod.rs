@@ -1,5 +1,8 @@
 //! Runtime support for LoRA training, including dataset encoding and checkpoints.
 
+pub(super) mod loop_guard;
+pub(super) mod yield_ctl;
+
 use super::{phase_b_need, resolve_checkpoint_every, usage};
 use rustymetal::dpo::chat::{ChatDelimiters, LoraRow, parse_lora_jsonl};
 use rustymetal::dpo::ref_cache::model_and_tokenizer_sha256;
@@ -106,6 +109,9 @@ pub(super) struct Args {
     pub(super) offload: rustymetal::offload::OffloadOptions,
     pub(super) expert_selection: Option<ExpertSelection>,
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
+    pub(super) yield_cfg: yield_ctl::YieldConfig,
+    pub(super) loop_depth_cfg: loop_guard::LoopDepthConfig,
+    pub(super) loop_aux_exit_weight: f32,
     pub(super) steps_opt: Option<usize>,
     pub(super) lr_opt: Option<f32>,
     pub(super) sched_kind_opt: Option<LrScheduleKind>,
@@ -152,6 +158,9 @@ pub(super) fn run(args: Args) -> Result<()> {
         offload,
         expert_selection,
         delta_norm_clamp,
+        yield_cfg,
+        loop_depth_cfg,
+        loop_aux_exit_weight,
         steps_opt,
         lr_opt,
         sched_kind_opt,
@@ -289,7 +298,8 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
 
     let pad = pad_token_id(&tok, model.config.vocab_size);
-    let save_trainer_state = save_trainer_state_flag || resume.is_some() || max_steps_this_run.is_some();
+    let save_trainer_state =
+        save_trainer_state_flag || resume.is_some() || max_steps_this_run.is_some() || yield_cfg.is_enabled();
 
     let (
         mut trainer,
@@ -428,6 +438,14 @@ pub(super) fn run(args: Args) -> Result<()> {
     };
 
     trainer.set_delta_norm_clamp(delta_norm_clamp);
+    let _aux_passes = loop_guard::configure_aux_exit(&model, &mut trainer, loop_aux_exit_weight)?;
+    let mut depth_guard = loop_guard::LoopDepthGuard::new(&loop_depth_cfg, &model, Path::new(&out))?;
+    let probe_examples = if let Some(ref pf) = loop_depth_cfg.eval_jsonl {
+        let (pe, _) = encode_dataset(&tok, &Some(pf.clone()), effective_raw, effective_no_eos)?;
+        pe
+    } else {
+        Vec::new()
+    };
     let active_cfg = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?.config.clone();
     let is_ia3 = model.adapter.as_ref().is_some_and(LoraAdapter::is_ia3);
     if is_ia3 && delta_norm_clamp.is_some() {
@@ -475,7 +493,49 @@ pub(super) fn run(args: Args) -> Result<()> {
         Some(k) => total_steps.min(start_step.saturating_add(k)),
         None => total_steps,
     };
-    let run_steps = end_step.saturating_sub(start_step);
+    let save_ckpt = |trainer: &LoraTrainer, model: &LlamaModel, cur_next: usize| -> Result<()> {
+        if save_trainer_state {
+            let (bm_sha, tok_sha, ds_sha) = digests
+                .as_ref()
+                .ok_or_else(|| Error::Internal("missing checkpoint digests".into()))?;
+            let meta = TrainerCheckpointMeta {
+                base_model_sha256: bm_sha.clone(),
+                tokenizer_sha256: tok_sha.clone(),
+                dataset_sha256: ds_sha.clone(),
+                uses_external_data: data.is_some(),
+                raw_mode: effective_raw,
+                no_append_eos: effective_no_eos,
+                peft_experts: effective_peft_experts,
+                batch,
+                accum,
+                next_example_idx: cur_next,
+                dataset_len: examples.len(),
+                schedule: sched,
+            };
+            trainer.save_checkpoint(&out, model, &meta)?;
+        } else if let Some(a) = &model.adapter {
+            save_peft_atomic(Path::new(&out), a, effective_peft_experts)?;
+            if init_adapter.is_some() {
+                unlink_stale_sidecars(Path::new(&out))?;
+            }
+        }
+        Ok(())
+    };
+    if let Some(guard) = depth_guard.as_mut()
+        && start_step == 0
+    {
+        let rep = guard.evaluate_with(0, || loop_guard::eval_inkling2_probe_set(&model, &probe_examples))?;
+        if !rep.passed {
+            let reason = rep.reasons.join("; ");
+            eprintln!("loop-depth guard aborted at step 0: {reason}");
+            return Err(Error::InvalidArgument(format!("loop-depth guard aborted at step 0: {reason}")));
+        }
+        save_ckpt(&trainer, &model, next)?;
+    }
+    let yield_ctl = yield_ctl::YieldController::new(yield_cfg, total_steps);
+    let mut yield_cb = yield_ctl.step_callback(end_step);
+    let mut yielded_at: Option<usize> = None;
+    let mut completed_steps = start_step;
     rustymetal::alloc::reset_peak();
     let tracer = trace_peak_mem.then(rustymetal::preflight::PeakMemTracer::start);
     let t1 = Instant::now();
@@ -494,22 +554,44 @@ pub(super) fn run(args: Args) -> Result<()> {
         let st = if accum == 1 { trainer.step_batch(&mut model, &mbs[0])? } else { trainer.step_accum(&mut model, &mbs)? };
         let dt = ts.elapsed().as_secs_f64();
         total_rows += rows;
-        eprintln!(
-            "step {s:4}  toks {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms  {:6.0} tok/s",
-            st.targets,
-            step_lr,
-            st.loss,
-            st.grad_norm,
-            st.max_lora_frob,
-            st.max_lora_rms_frob,
-            st.clamped_lora_modules,
-            dt * 1e3,
-            rows as f64 / dt
-        );
+        completed_steps = s + 1;
+        if let Some(loss_aux) = st.loss_aux {
+            eprintln!(
+                "step {s:4}  toks {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  loss_main {:8.4}  loss_aux {:8.4}  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms  {:6.0} tok/s",
+                st.targets, step_lr, st.loss, st.loss_main, loss_aux, st.grad_norm,
+                st.max_lora_frob, st.max_lora_rms_frob, st.clamped_lora_modules, dt * 1e3, rows as f64 / dt
+            );
+        } else {
+            eprintln!(
+                "step {s:4}  toks {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms  {:6.0} tok/s",
+                st.targets, step_lr, st.loss, st.grad_norm,
+                st.max_lora_frob, st.max_lora_rms_frob, st.clamped_lora_modules, dt * 1e3, rows as f64 / dt
+            );
+        }
         if s == start_step && let Some(t) = &tracer {
             eprintln!("{}", t.snapshot().summary_line());
         }
+        if let Some(guard) = depth_guard.as_mut()
+            && guard.should_eval(completed_steps)
+        {
+            let rep = guard.evaluate_with(completed_steps, || {
+                loop_guard::eval_inkling2_probe_set(&model, &probe_examples)
+            })?;
+            if !rep.passed {
+                let reason = rep.reasons.join("; ");
+                eprintln!("loop-depth guard aborted at step {completed_steps}: {reason}");
+                return Err(Error::InvalidArgument(format!(
+                    "loop-depth guard aborted at step {completed_steps}: {reason}"
+                )));
+            }
+            save_ckpt(&trainer, &model, next)?;
+        }
+        if yield_ctl::check_step_boundary(completed_steps, &mut yield_cb) {
+            yielded_at = Some(completed_steps);
+            break;
+        }
     }
+    let run_steps = completed_steps.saturating_sub(start_step);
     if let Some(t) = tracer {
         let tr = t.finish();
         if run_steps > 1 {
@@ -518,35 +600,22 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
     let total = t1.elapsed().as_secs_f64();
     eprintln!(
-        "{run_steps} steps ({end_step}/{total_steps}; {batch} x {accum} sequences each) in {total:.2} s, {:.0} computed tok/s (forward tokens incl. pads); peak live buffers {:.0} MiB",
-        total_rows as f64 / total,
+        "{run_steps} steps ({completed_steps}/{total_steps}; {batch} x {accum} sequences each) in {total:.2} s, {:.0} computed tok/s (forward tokens incl. pads); peak live buffers {:.0} MiB",
+        total_rows as f64 / total.max(1e-9),
         rustymetal::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );
 
+    save_ckpt(&trainer, &model, next)?;
     if save_trainer_state {
-        let (bm_sha, tok_sha, ds_sha) = digests.ok_or_else(|| Error::Internal("missing checkpoint digests".into()))?;
-        let meta = TrainerCheckpointMeta {
-            base_model_sha256: bm_sha,
-            tokenizer_sha256: tok_sha,
-            dataset_sha256: ds_sha,
-            uses_external_data: data.is_some(),
-            raw_mode: effective_raw,
-            no_append_eos: effective_no_eos,
-            peft_experts: effective_peft_experts,
-            batch,
-            accum,
-            next_example_idx: next,
-            dataset_len: examples.len(),
-            schedule: sched,
-        };
-        trainer.save_checkpoint(&out, &model, &meta)?;
-        eprintln!("adapter and trainer state saved to {out} ({end_step}/{total_steps} steps)");
-    } else if let Some(a) = &model.adapter {
-        save_peft_atomic(Path::new(&out), a, effective_peft_experts)?;
-        if init_adapter.is_some() {
-            unlink_stale_sidecars(Path::new(&out))?;
-        }
+        eprintln!("adapter and trainer state saved to {out} ({completed_steps}/{total_steps} steps)");
+    } else if model.adapter.is_some() {
         eprintln!("adapter saved to {out}");
+    }
+    if let Some(y_step) = yielded_at {
+        if let Some(p) = yield_ctl.path() {
+            eprintln!("{}", yield_ctl::format_yield_log(y_step, total_steps, p));
+        }
+        std::process::exit(yield_ctl::EXIT_TEMPFAIL);
     }
     if let Some(merged_dir) = &save_merged {
         let Some(ad) = LoraAdapter::detach_from(&mut model)? else {

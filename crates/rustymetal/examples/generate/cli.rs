@@ -90,6 +90,7 @@ advanced / research options:
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
   --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
+  --loop-passes N                  Clamp looped-core passes to 1..=P (Inkling-2, Nanbeige, GLM 5.4; exit 2 out-of-range/non-looped)
   --prefetch                       Read the GGUF weight files into the page cache in the background before use
                                    (sequential readahead; a cold first token otherwise pages weights in on demand)
   --no-mmap                        Read weight files into memory instead of mapping them (the file's size in
@@ -138,6 +139,7 @@ pub struct GenerateArgs {
     pub audio: Vec<String>,
     pub offload: rustymetal::offload::OffloadOptions,
     pub low_mem: bool,
+    pub loop_passes: Option<usize>,
     pub dir: String,
     pub prompt: String,
     pub max_new: usize,
@@ -236,6 +238,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     let mut audio: Vec<String> = Vec::new();
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let mut low_mem = false;
+    let mut loop_passes: Option<usize> = None;
     let mut explicit_tune_overrides = ExplicitServeOverrides::default();
     let mut only_pos = false;
     let mut args = raw_args.into_iter().peekable();
@@ -499,6 +502,14 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                 }
                 "--image" => images.push(take_val()?),
                 "--audio" => audio.push(take_val()?),
+                "--loop-passes" => {
+                    let v = take_val()?;
+                    let n: usize = v.parse().map_err(|_| bad("an integer >= 1", &v))?;
+                    if n == 0 {
+                        return Err(bad("an integer >= 1", &v));
+                    }
+                    loop_passes = Some(n);
+                }
                 _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
                     let v = take_val()?;
                     rustymetal::offload::cli::parse_offload_flag(name.as_str(), &v, &mut offload)
@@ -649,6 +660,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
         audio,
         offload,
         low_mem,
+        loop_passes,
         dir,
         prompt,
         max_new,

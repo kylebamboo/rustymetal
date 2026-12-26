@@ -6,13 +6,13 @@
 //! Any key, schema, version, dtype, shape, finiteness, or digest mismatch fails closed without
 //! silent recompute, live fallback, or overwrite.
 
-use super::{PreferenceBatch, PreferencePair, RefPolicyMode, policy_pair_nll_sums};
+use super::{PreferenceBatch, PreferenceLossKind, PreferencePair, RefPolicyMode, policy_pair_nll_sums};
 use crate::nn::LlamaModel;
 use crate::safetensors::{self, SafeTensors};
 use crate::{Array, Device, Dtype, Error, Result};
 use reference::rope::Scaling;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod key;
 
@@ -39,6 +39,38 @@ const REQUIRED_META_KEYS: [&str; 13] = [
 ];
 
 const REQUIRED_TENSORS: [&str; 3] = ["ref_nll_w", "ref_nll_l", "pair_sha256"];
+
+/// Content-addressed default cache path `<out_dir>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors`.
+pub fn auto_ref_cache_path(out_dir: &Path, key: &RefCacheKey) -> PathBuf {
+    out_dir.join(format!("ref_nlls_{}_{}.safetensors", key.data_sha16(), key.ref_anchor_sha16()))
+}
+
+/// Fail-closed preflight guard at the SFT -> DPO boundary: refuse `--init-adapter` on
+/// `dpo-train --loss dpo` unless either `--ref-from-init-adapter` or explicit `--allow-base-ref`
+/// is supplied (and reject conflicting or out-of-scope combinations).
+pub fn check_dpo_init_adapter_anchor(
+    loss_kind: PreferenceLossKind,
+    has_init_adapter: bool,
+    ref_from_init_adapter: bool,
+    allow_base_ref: bool,
+) -> Result<()> {
+    if allow_base_ref && ref_from_init_adapter {
+        return Err(Error::InvalidArgument(
+            "dpo-train: --allow-base-ref and --ref-from-init-adapter are mutually exclusive".into(),
+        ));
+    }
+    if allow_base_ref && (loss_kind != PreferenceLossKind::Dpo || !has_init_adapter) {
+        return Err(Error::InvalidArgument(
+            "dpo-train: --allow-base-ref requires --loss dpo and --init-adapter <dir>".into(),
+        ));
+    }
+    if loss_kind == PreferenceLossKind::Dpo && has_init_adapter && !ref_from_init_adapter && !allow_base_ref {
+        return Err(Error::InvalidArgument(
+            "dpo-train: --init-adapter with --loss dpo requires --ref-from-init-adapter (recommended for SFT->DPO) or explicit --allow-base-ref".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Reject scheduled padded batches whose Dynamic NTK RoPE differs from the singleton cache pass.
 pub fn check_cached_dynamic_ntk_schedule(

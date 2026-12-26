@@ -117,6 +117,7 @@ advanced / research options:
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
   --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files
+  --loop-passes N                  Clamp looped-core passes to 1..=P (Inkling-2, Nanbeige, GLM 5.4; exit 2 out-of-range/non-looped)
   --prefetch                       Read each GGUF's weights into the page cache in the background at load
                                    (sequential readahead; a cold first request otherwise pages weights in on demand)
   --no-mmap                        Read weight files into memory instead of mapping them (the file's size in
@@ -398,6 +399,15 @@ pub(super) fn precheck_mtp_model_cli(trunk: &Path, sidecar: Option<&Path>) -> ru
     }
 }
 
+pub(super) fn apply_loop_passes_cli(model: &mut rustymetal::nn::LlamaModel, passes: Option<usize>) {
+    if let Some(p) = passes
+        && let Err(e) = model.set_loop_passes(p)
+    {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+}
+
 pub(super) fn build_model_id(
     path: &Path, cfg: &rustymetal::serve::ServeConfig, mmproj: &[std::path::PathBuf], wsp_digest: Option<[u8; 32]>,
 ) -> String {
@@ -411,6 +421,9 @@ pub(super) fn build_model_id(
     }
     if let Some(d) = wsp_digest {
         id.push_str(&format!(";wsp={}", rustymetal::sha256::format_hex(&d)));
+    }
+    if let Some(p) = cfg.loop_passes {
+        id.push_str(&format!(";loop_passes={p}"));
     }
     id
 }

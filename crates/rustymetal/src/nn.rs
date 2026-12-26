@@ -16,6 +16,7 @@ pub mod draft_checkpoint;
 pub(crate) mod encoder_wsp;
 mod generate;
 mod layers;
+mod loop_spans;
 mod mixtral_phi;
 mod model;
 mod paged_forward;
@@ -38,6 +39,7 @@ pub use encoder_wsp::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind};
 pub use layers::{
     Attention, Block, Embedding, FeedForward, Linear, Mixer, Mlp, Projections, RmsNorm,
 };
+pub use loop_spans::LoopedSpan;
 pub use model::LlamaModel;
 pub use weights::Weights;
 use std::collections::HashMap;

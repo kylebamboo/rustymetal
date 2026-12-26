@@ -13,7 +13,7 @@ use rustymetal::gguf::{Arch, Gguf};
 use rustymetal::inkling2::Inkling2LoopConfig;
 use rustymetal::json::{self, Json};
 use rustymetal::moe::Experts;
-use rustymetal::nn::{Config, FeedForward, LlamaModel};
+use rustymetal::nn::{Config, FeedForward, LlamaModel, LoopedSpan};
 use rustymetal::steer::{MlpActivationKind, MlpActivationTap};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::wsp::miner::{DEFAULT_PROTECT_TEXT_PAIRS, LabeledContrastiveSpan};
@@ -135,7 +135,7 @@ pub(super) fn contrastive_probe_coverage(
 /// Inspect only metadata when it gives the same answer as the loaded model. The edit driver
 /// checks the resolved layer and the complete budget again before any forward pass.
 pub(super) fn check_edit_header(args: &EditArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
-    let (layers, inkling, loop_cfg, loops, dense) = if is_gguf_path(&args.model) {
+    let (layers, inkling, spans, dense) = if is_gguf_path(&args.model) {
         let Ok(gguf) = Gguf::open_header_with_offload(&args.model, Device::Cpu, offload) else {
             return Ok(());
         };
@@ -143,37 +143,64 @@ pub(super) fn check_edit_header(args: &EditArgs, offload: &rustymetal::offload::
         let inkling = meta.inkling2.is_some();
         let dense = matches!(meta.arch, Arch::Llama | Arch::Qwen2 | Arch::Qwen3)
             && meta.config.moe.is_none();
-        (meta.config.num_layers, inkling, meta.inkling2.and_then(|ink| ink.loop_cfg),
-            meta.nanbeige.map_or(1, |nb| nb.loops), dense)
+        let mut spans = Vec::new();
+        if let Some(lp) = meta.inkling2.as_ref().and_then(|ink| ink.loop_cfg.as_ref())
+            && lp.num_passes > 1 && lp.core_start < lp.core_end
+        {
+            spans.push(LoopedSpan { start: lp.core_start, end_excl: lp.core_end, num_passes: lp.num_passes });
+        }
+        if let Some(nb) = meta.nanbeige && nb.loops > 1 && nb.phys_layers > 0 {
+            spans.push(LoopedSpan { start: 0, end_excl: nb.phys_layers, num_passes: nb.loops });
+        }
+        if let Some(lc) = meta.glm5.as_ref().and_then(|g| g.loop_cfg.as_ref())
+            && lc.loop_cycles > 1 && lc.loop_start < lc.loop_end
+        {
+            spans.push(LoopedSpan { start: lc.loop_start, end_excl: lc.loop_end, num_passes: lc.loop_cycles });
+        }
+        (meta.config.num_layers, inkling, spans, dense)
     } else {
         if !offload.is_default() {
             return Ok(());
         }
         let Ok(raw) = std::fs::read(args.model.join("config.json")) else { return Ok(()) };
         let Ok(root) = json::parse_bytes(&raw) else { return Ok(()) };
+        let uint = |obj: &Json, key: &str| obj.get(key).and_then(Json::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
         if is_inkling2_hf_config(&root) {
             let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
-            let uint = |obj: &Json, key: &str| obj.get(key).and_then(Json::as_u64)
-                .and_then(|n| usize::try_from(n).ok());
-            let loop_cfg = cfg.get("loop_config").and_then(|lp| {
-                let (start, end) = (uint(lp, "core_start")?, uint(lp, "core_end")?);
-                Some(Inkling2LoopConfig { core_start: start, core_end: end,
-                    num_passes: uint(lp, "num_passes")?, gate_rank: uint(lp, "gate_rank")? })
-            });
-            (uint(cfg, "num_hidden_layers").unwrap_or(0), true, loop_cfg, 1, false)
+            let mut spans = Vec::new();
+            if let Some(lp) = cfg.get("loop_config")
+                && let (Some(start), Some(end_excl), Some(num_passes)) =
+                    (uint(lp, "core_start"), uint(lp, "core_end"), uint(lp, "num_passes"))
+                && num_passes > 1 && start < end_excl
+            {
+                spans.push(LoopedSpan { start, end_excl, num_passes });
+            }
+            (uint(cfg, "num_hidden_layers").unwrap_or(0), true, spans, false)
         } else {
+            let cfg_obj = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
+            let mut spans = Vec::new();
+            if let (Some(start), Some(end_excl), Some(num_passes)) = (
+                uint(cfg_obj, "loop_start"), uint(cfg_obj, "loop_end"), uint(cfg_obj, "loop_cycles"),
+            ) && num_passes > 1 && start < end_excl
+            {
+                spans.push(LoopedSpan { start, end_excl, num_passes });
+            }
             let kind = root.get("model_type").and_then(Json::as_str);
-            let Ok(cfg) = Config::from_json(&root) else { return Ok(()) };
-            let dense = matches!(kind, Some("llama" | "mistral" | "qwen2" | "qwen3"))
-                && cfg.moe.is_none() && cfg.quantization.is_none();
-            (cfg.num_layers, false, None, 1, dense)
+            if let Ok(cfg) = Config::from_json(&root) {
+                let dense = matches!(kind, Some("llama" | "mistral" | "qwen2" | "qwen3"))
+                    && cfg.moe.is_none() && cfg.quantization.is_none();
+                (cfg.num_layers, false, spans, dense)
+            } else {
+                (uint(cfg_obj, "num_hidden_layers").unwrap_or(0), false, spans, false)
+            }
         }
     };
     if !args.allow_looped_layer {
-        // Automatic Inkling 2 selection may depend on the loaded down projections.
-        let target = args.layer.or_else(|| (loops > 1).then_some(layers / 2));
+        let full_stack = spans.iter().any(|s| s.start == 0 && s.end_excl == layers);
+        let target = args.layer.or_else(|| full_stack.then_some(layers / 2));
         if let Some(layer) = target.filter(|&layer| layer < layers) {
-            let _ = check_looped_layer_preflight(loop_cfg.as_ref(), loops, layer, layers, false)?;
+            let _ = check_looped_layer_preflight(&spans, layer, layers, false)?;
         }
     }
     if !args.strict_budget || args.corpus.is_some() || args.layer_chunk > layers

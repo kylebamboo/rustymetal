@@ -290,8 +290,11 @@ impl FullTrainer {
         all.extend([loss, &norm]);
         all.extend(opt.state());
         crate::eval(&all)?;
+        let loss_val = scalar_value(loss)?;
         let stats = StepStats {
-            loss: scalar_value(loss)?,
+            loss: loss_val,
+            loss_main: loss_val,
+            loss_aux: None,
             grad_norm: scalar_value(&norm)?,
             targets,
             max_lora_frob: 0.0,

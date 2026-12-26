@@ -163,6 +163,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
+    if let Some(passes) = parsed.loop_passes
+        && let Err(e) = model.set_loop_passes(passes)
+    {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
     if let Some(ref mp) = parsed.mtp_model {
         rustymetal::nemochonk::mtp_sidecar::attach_mtp_sidecar(&mut model, Path::new(mp))?;
     }

@@ -21,6 +21,7 @@ pub(crate) mod safetensors;
 pub mod wsp_probe;
 pub(crate) use depth_probe::forward_each_loop_depth_hidden;
 pub use forward::forward_hidden;
+pub(crate) use forward::forward_hidden_with_aux;
 pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_fast_rel_sink_attention, try_rel_sink_attention};
 #[doc(hidden)]
 pub use rel_attn::unfused_rel_sink_attention;

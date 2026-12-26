@@ -271,30 +271,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     cvecs.push((p.into(), sc.parse().unwrap_or_else(|_| bad("FILE:SCALE with a numeric scale"))));
                 }
                 "--wsp-patch" => wsp_patch = Some(val),
-                "--wsp-scale" => {
-                    wsp_scales.scale = Some(rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| {
-                        eprintln!("{e}");
-                        std::process::exit(2)
-                    }));
+                "--wsp-scale" | "--wsp-loop-scale" | "--wsp-coda-scale" | "--wsp-mtp-scale" => {
+                    let v = rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+                    match name.as_str() {
+                        "--wsp-scale" => wsp_scales.scale = Some(v),
+                        "--wsp-loop-scale" => wsp_scales.loop_scale = Some(v),
+                        "--wsp-coda-scale" => wsp_scales.coda_scale = Some(v),
+                        _ => wsp_scales.mtp_scale = Some(v),
+                    }
                 }
-                "--wsp-loop-scale" => {
-                    wsp_scales.loop_scale = Some(rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| {
-                        eprintln!("{e}");
-                        std::process::exit(2)
-                    }));
-                }
-                "--wsp-coda-scale" => {
-                    wsp_scales.coda_scale = Some(rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| {
-                        eprintln!("{e}");
-                        std::process::exit(2)
-                    }));
-                }
-                "--wsp-mtp-scale" => {
-                    wsp_scales.mtp_scale = Some(rustymetal::wsp::parse_wsp_scale_f64(&name, &val).unwrap_or_else(|e| {
-                        eprintln!("{e}");
-                        std::process::exit(2)
-                    }));
-                }
+                "--loop-passes" => cfg.loop_passes = Some(val.parse().ok().filter(|&n| n >= 1).unwrap_or_else(|| bad("an integer >= 1"))),
                 "--attn" => {
                     cfg.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
                     attn = Some(val.parse().unwrap_or_else(|_| bad("exact or flash")));
@@ -566,6 +552,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
+    cli::apply_loop_passes_cli(&mut model, cfg.loop_passes);
     if let Some(ref mp) = cfg.mtp_model {
         rustymetal::nemochonk::mtp_sidecar::attach_mtp_sidecar(&mut model, mp)?;
     }

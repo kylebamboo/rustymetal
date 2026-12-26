@@ -46,6 +46,18 @@ impl Glm5LoopConfig {
                 self.loop_cycles
             )));
         }
+        self.validate_common(num_layers, hc_mult, num_gates)
+    }
+
+    /// Runtime execution check allowing `--loop-passes 1..=P` reduced-pass inference.
+    pub(crate) fn validate_exec(&self, num_layers: usize, hc_mult: usize, num_gates: usize) -> Result<()> {
+        if self.loop_cycles == 0 {
+            return Err(Error::InvalidArgument("Glm5LoopConfig: loop_cycles must be >= 1, got 0".into()));
+        }
+        self.validate_common(num_layers, hc_mult, Some(num_gates))
+    }
+
+    fn validate_common(&self, num_layers: usize, hc_mult: usize, num_gates: Option<usize>) -> Result<()> {
         if self.loop_start >= self.loop_end || self.loop_end > num_layers {
             return Err(Error::InvalidArgument(format!(
                 "Glm5LoopConfig: invalid loop range [{}, {}) for {num_layers} layers",
