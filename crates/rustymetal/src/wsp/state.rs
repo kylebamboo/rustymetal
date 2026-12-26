@@ -475,7 +475,9 @@ pub(crate) fn check_w0_identity_match(
         .w0_identity
         .as_ref()
         .ok_or_else(|| Error::Unsupported(MISSING_W0_IDENTITY_ERR.into()))?;
-    if loaded != expected {
+    // PLE provenance is checked separately so differences report the bound shard digest.
+    let base_expected = W0Identity { ple_identity: loaded.ple_identity.clone(), ..expected.clone() };
+    if loaded != &base_expected {
         return Err(Error::InvalidArgument(format!(
             "WSP model identity mismatch: state expects W0 digest {}, loaded model has {}",
             expected.w0_sha256, loaded.w0_sha256

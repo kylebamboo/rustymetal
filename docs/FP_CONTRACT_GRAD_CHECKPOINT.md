@@ -19,7 +19,7 @@ Addendum #6).
 ## 1. Activation Checkpointing
 
 `LlamaModel::checkpoint_every` (`0` = disabled) is read by the Gemma 4, Muse-Glimmer,
-Inkling 2 / Inkling 2 Loop, Llama 4, and gpt-oss decoder paths and by the generic decoder,
+Inkling 2 / Inkling 2 Loop, Llama 4, Qwen4, and gpt-oss decoder paths and by the generic decoder,
 including MiniCPM5 and the pass-bounded Nanbeige loop. It is active when all of the following hold:
 
 - the forward runs **without a KV cache** (`cache.is_none()`, i.e. a training forward);
@@ -46,6 +46,14 @@ forward. In `LoraTrainer::accumulate`, the refusal propagates before the trainer
 replaces its pending gradients, NLL sum, or micro-batch and target counts.
 Pass `--checkpoint-every 0` to train uncheckpointed, including when `--low-mem`
 would otherwise request checkpointing.
+
+Qwen4 `hidden_qwen4` uses Exact matmuls, gathered QSA, and unfused hyper-connections.
+`Qwen4Env` materializes the PLE embedding rows once before the chunk loop. Replay
+holds those rows by shallow clone and performs no additional PLE reads. Each
+boundary is `[B, T, H_c, D]` and is billed at `H_c` times the single-stream
+boundary size. At identical dropout seed and step, interval 1 and interval 0
+produce the same loss and adapter gradients at 0 ULP, including dropout 0.125.
+Steering, Flash attention, and media tokens are refused before building the graph.
 
 Gemma 4, Muse-Glimmer, Llama 4, gpt-oss, and the generic layer-group decoder process active
 checkpointing in contiguous groups `[lo, hi)` with `hi = min(lo + N, n)`. Inkling 2 uses the

@@ -186,6 +186,7 @@ pub fn parse(args: &[String]) -> ImplantArgs {
 pub fn run(args: &ImplantArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
     let (mut model, _) = load_wsp_model(&args.model, args.device, false, offload)?;
     check_predown_axiom_supported(&model)?;
+    super::w0_guards::check_qwen4_axiom_deltas(&model, &args.axioms)?;
     let cov = CovCacheReader::open(&args.load_cov)?;
     let w0_sha = model
         .w0_identity()
@@ -302,7 +303,7 @@ pub fn run(args: &ImplantArgs, offload: &rustymetal::offload::OffloadOptions) ->
     if budget_ok {
         for (rec_idx, ax) in args.axioms.iter().enumerate() {
             let layer = ax.layer;
-            let step_cost = 1 + usize::from(model.qwen4.is_some()) + if ax.v_delta_f64.is_none() { 2 } else { 0 };
+            let step_cost = 1 + if ax.v_delta_f64.is_none() { 2 } else { 0 };
             if !budget.take(step_cost) {
                 budget_ok = false;
                 break;
@@ -336,12 +337,6 @@ pub fn run(args: &ImplantArgs, offload: &rustymetal::offload::OffloadOptions) ->
                 t_row.iter().zip(c_row).map(|(&t, &c)| f64::from(t) - f64::from(c)).collect()
             };
 
-            let delta = if model.qwen4.is_some() {
-                let pulled = rustymetal::qwen4::probe_ffn_pullback(&model, &ax.prompt_tokens, layer, &[ax.key_pos], &delta)?;
-                super::common::mean_vec_f64(&pulled)?
-            } else {
-                delta
-            };
             match &taps[0].kind {
                 MlpActivationKind::Dense { act } => {
                     if args.target == TargetKind::Moe {

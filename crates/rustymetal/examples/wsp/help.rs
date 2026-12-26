@@ -4,7 +4,7 @@ pub const HELP: &str = "\
 usage:
   rustymetal wsp auto-deloop --model <dir|file.gguf> --prompts <file> --budget <10|25|50> [options]
   rustymetal wsp edit --model <dir|file.gguf> (--contrastive-spans <jsonl> | --kv-axioms <jsonl> --load-cov <cov>) [options]
-  rustymetal wsp build-cov --model <dir> --corpus <txt> --save-cov <path.cov> [--target dense|moe|auto] [--layers <spec>] [--layer-chunk <n>] [--ctx 512] [--max-tokens <n>] [--cpu]
+  rustymetal wsp build-cov --model <dir|file.gguf> --corpus <txt> --save-cov <path.cov> [--target dense|moe|auto] [--layers <spec>] [--layer-chunk <n>] [--ctx 512] [--max-tokens <n>] [--cpu]
   rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> (--cov-corpus-sha256 <64-hex> | --retain-corpus <txt> [--cov-ctx 512] [--cov-max-tokens <n>]) [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--allow-routed-experts] [--igd-warn 0.5] [--out <p>] [--cpu]
   rustymetal wsp implant --model <dir|.gguf> --axioms <jsonl> --load-cov <path.cov> [--session-state <p>] [--targets routed-experts|moe|dense|auto] [--max-nll-drift <f>] [--out <dir>] [--cpu]
@@ -60,9 +60,11 @@ edit options:
   --out <dir>                       Output directory for edits.json (default: .)
   --save-checkpoint <dir>           Export patched safetensors checkpoint directory
   --session-state <file>            Resume/persist session.json v1 atomically on accept (mutually exclusive with --wsp-patch)
-  --wsp-patch <file>                Apply read-only edits.json v2/v3 or session.json v1 overlay onto W0 (mutually exclusive with --session-state)
+  --wsp-patch <file>                Apply edits.json v2/v3 or session.json v1 to safetensors or dense Qwen4 GGUF (mutually exclusive with --session-state)
   --ple PATH, --offload auto|engram|none
-                                    Override and stream the Qwen4 PLE table for GGUF model commands
+                                    GGUF PLE override and streaming mode, with either space or equals syntax
+                                    Available for auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edits
+                                    PLE over 8 GiB requires streaming. --cpu conflicts with --offload engram
   --targets routed-experts          Permit only routed expert down-projection edits
   --allow-routed-experts            Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when replaying --wsp-patch/--session-state or editing
   --save-gguf <file>                Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)

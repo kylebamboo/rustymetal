@@ -45,6 +45,9 @@ impl DpoTrainer {
     /// Create a preference trainer for `model`'s installed adapter (`model.adapter`).
     pub fn new(model: &LlamaModel, config: DpoConfig, lr: f32, weight_decay: f32) -> Result<Self> {
         config.validate()?;
+        if model.adapter.as_ref().is_some_and(|ad| ad.config.routed_experts.is_some()) {
+            return Err(Error::Unsupported("DPO training does not support routed-experts adapters".into()));
+        }
         let t = trainable(model)?;
         let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
         let mut opt = AdamW::new(&t.masters, lr, weight_decay)?.with_wd_mults(ad.param_wd_mults())?;

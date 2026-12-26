@@ -372,7 +372,6 @@ impl W0Identity {
         gguf: &crate::gguf::Gguf,
         model: &LlamaModel,
         shards: &[(std::path::PathBuf, usize)],
-        ple_shards: &[&Path],
     ) -> Result<Self> {
         use std::io::Read;
         let mut h = Sha256::new();
@@ -404,10 +403,8 @@ impl W0Identity {
             h.update_u64_le(t.offset as u64);
             h.update_u64_le(t.nbytes as u64);
         }
-        let ple_identity = ple_shards.last().map(|path| {
-            let shard = crate::gguf::Gguf::open_external_header(path)?;
-            crate::ple_store::hash_ple_shard_header(path, shard.header().data_start as u64)
-        }).transpose()?;
+        let ple_identity = super::low_rank::ple_identity_of_model(model)
+            .map(|identity| identity.shard_header_sha256);
         Ok(Self {
             source_kind: "gguf".into(),
             ple_identity,

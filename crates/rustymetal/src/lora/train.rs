@@ -114,6 +114,9 @@ pub(crate) fn scalar_value(a: &Array) -> Result<f32> {
 impl LoraTrainer {
     /// AdamW state for `model`'s adapter (including any `modules_to_save` f32 masters).
     pub fn new(model: &LlamaModel, lr: f32, weight_decay: f32) -> Result<LoraTrainer> {
+        if let Some(ad) = &model.adapter {
+            super::routed::check_training_mode(model, &ad.config)?;
+        }
         let t = trainable(model)?;
         let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
         let mut opt = AdamW::new(&t.masters, lr, weight_decay)?.with_wd_mults(ad.param_wd_mults())?;

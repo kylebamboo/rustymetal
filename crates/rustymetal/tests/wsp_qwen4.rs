@@ -3,6 +3,8 @@
 mod tiny_qwen4;
 #[path = "support/tmp_path.rs"]
 mod tmp_path;
+#[path = "wsp_qwen4/cli.rs"]
+mod cli;
 
 use reference::{dtype::Dtype, ops};
 use rustymetal::gguf::Gguf;
@@ -65,13 +67,49 @@ fn dense_qwen4_large_experts_stay_mapped() -> Result<()> {
 }
 
 #[test]
+fn qwen4_dense_gate_inspects_mtp_indexer_and_experts() -> Result<()> {
+    use rustymetal::nn::Mixer;
+    use rustymetal::qwen4::Qwen4MtpHead;
+    let dense = TmpPath::new("qwen4-dense-mtp", "model.gguf");
+    let quantized = TmpPath::new("qwen4-quantized-mtp", "model.gguf");
+    tiny_qwen4::write_dense(&dense, 4)?;
+    tiny_qwen4::write(&quantized, &[])?;
+    let mut model = load(&dense, Device::Cpu, &Default::default())?;
+    let quant = load(&quantized, Device::Cpu, &Default::default())?;
+    let block = &model.layers[3];
+    let Mixer::Attention(attn) = &block.mixer else { panic!("expected QSA") };
+    let q4 = model.qwen4.as_mut().unwrap();
+    let mut mtp = Box::new(Qwen4MtpHead {
+        enorm: block.input_norm.clone(), hnorm_w: block.input_norm.weight.clone(),
+        eh_proj: attn.o.clone(), hc_attn: q4.layers[3].hc_attn.clone(), attn: attn.clone(),
+        indexer: q4.layers[3].indexer.clone(), hc_ffn: q4.layers[3].hc_ffn.clone(),
+        ffn: block.mlp.clone(), hc_head: q4.head_hc.clone(), eps: 1e-6,
+    });
+    let dense_indexer = mtp.indexer.clone();
+    mtp.indexer.as_mut().unwrap().q_proj = quant.embed.linear().clone();
+    q4.mtp = Some(mtp);
+    assert_eq!(model.weight_kind_summary(), "GGUF");
+    assert!(!model.is_dense_float());
+    assert!(matches!(WeightEditSession::new(&model), Err(rustymetal::Error::Unsupported(s)) if
+        s == "WSP requires dense floating-point Qwen4 trunk weights"));
+    let mtp = model.qwen4.as_mut().unwrap().mtp.as_mut().unwrap();
+    mtp.indexer = dense_indexer;
+    mtp.ffn = quant.layers[3].mlp.clone();
+    assert_eq!(model.weight_kind_summary(), "GGUF");
+    assert!(!model.is_dense_float());
+    assert!(matches!(WeightEditSession::new(&model), Err(rustymetal::Error::Unsupported(s)) if
+        s == "WSP requires dense floating-point Qwen4 trunk weights"));
+    Ok(())
+}
+
+#[test]
 fn qwen4_exact_probes_and_pullback_gpu_cpu_zero_ulp() -> Result<()> {
     let file = TmpPath::new("qwen4-dense-probes", "model.gguf");
     tiny_qwen4::write_dense(&file, 4)?;
     let tokens = [1, 8, 5, 13, 21, 9];
     let mut expected = None;
     for device in [Device::Cpu, Device::Gpu] {
-        let model = load(&file, device, &Default::default())?;
+        let mut model = load(&file, device, &Default::default())?;
         let h = rustymetal::qwen4::probe_hidden_states(&model, &tokens, &[3], None)?;
         assert_eq!(h[0].to_bits()?, model.hidden_states(&tokens)?.to_bits()?);
         let record = rustymetal::wsp::miner::LabeledContrastiveSpan {
@@ -87,27 +125,155 @@ fn qwen4_exact_probes_and_pullback_gpu_cpu_zero_ulp() -> Result<()> {
         }
         mean *= 0.25;
         assert_eq!(report.final_mean_log_prob.to_bits(), mean.to_bits());
-        let taps = rustymetal::qwen4::probe_mlp_activations(&model, &tokens, &[1, 3], Some(&[2, 4]), 1)?;
-        let mut bits = vec![h[0].to_bits()?];
-        for tap in taps {
-            let MlpActivationKind::Moe { idx, weights, expert_act, shared_act: Some(shared), .. } = tap.kind else {
-                panic!("expected routed and gated shared activation");
-            };
-            bits.extend([idx.to_bits()?, weights.to_bits()?, expert_act.to_bits()?, shared.to_bits()?]);
-        }
-        let d = vec![0.125; model.config.hidden_size];
-        let pulled = rustymetal::qwen4::probe_ffn_pullback(&model, &tokens, 3, &[2, 4], &d)?;
-        assert_ne!(pulled.try_slice(0, 0, 1)?.to_bits()?, pulled.try_slice(0, 1, 2)?.to_bits()?);
-        bits.push(pulled.to_bits()?);
-        let (attn, attention_direction) = rustymetal::qwen4::probe_attention_pullback(&model, &tokens, 3, &[2, 4], &d)?;
-        bits.push(attn.o_input.to_bits()?);
-        bits.push(attention_direction.to_bits()?);
+        let bits = qwen4_probe_bits(&model, &tokens)?;
+        model.exec_mode = rustymetal::ExecMode::Fast;
+        assert_eq!(bits, qwen4_probe_bits(&model, &tokens)?);
         if let Some(cpu) = &expected {
             assert_eq!(cpu, &bits);
         } else {
             expected = Some(bits);
         }
     }
+    Ok(())
+}
+
+fn qwen4_probe_bits(model: &LlamaModel, tokens: &[u32]) -> Result<Vec<Vec<u32>>> {
+    use rustymetal::qwen4::{probe_attention_pullback, probe_ffn_pullback, probe_hidden_states, probe_mlp_activations};
+    let taps = probe_mlp_activations(model, tokens, &[1, 3], Some(&[2, 4]), 1)?;
+    let mut bits = vec![probe_hidden_states(model, tokens, &[3], None)?[0].to_bits()?];
+    for tap in taps {
+        let MlpActivationKind::Moe {
+            idx, weights, expert_act, shared_act: Some(shared), shared_gate: Some(gate),
+        } = tap.kind else {
+            panic!("expected routed activations and separate shared-expert gate");
+        };
+        bits.extend([idx.to_bits()?, weights.to_bits()?, expert_act.to_bits()?, shared.to_bits()?, gate.to_bits()?]);
+    }
+    let d = vec![0.125; model.config.hidden_size];
+    let pulled = probe_ffn_pullback(model, tokens, 3, &[2, 4], &d)?;
+    assert_ne!(pulled.try_slice(0, 0, 1)?.to_bits()?, pulled.try_slice(0, 1, 2)?.to_bits()?);
+    bits.push(pulled.to_bits()?);
+    let (attn, attention_direction) = probe_attention_pullback(model, tokens, 3, &[2, 4], &d)?;
+    bits.push(attn.o_input.to_bits()?);
+    bits.push(attention_direction.to_bits()?);
+    Ok(bits)
+}
+
+#[test]
+fn qwen4_cpu_probe_mode_and_checkpoint_interval_are_bit_exact() -> Result<()> {
+    let file = TmpPath::new("qwen4-cpu-exact", "model.gguf");
+    tiny_qwen4::write_dense(&file, 4)?;
+    let mut model = load(&file, Device::Cpu, &Default::default())?;
+    let tokens = [1, 8, 5, 13, 21, 9];
+    let mask = [false, true, true, true, true, true];
+    let exact_probes = qwen4_probe_bits(&model, &tokens)?;
+    model.exec_mode = rustymetal::ExecMode::Fast;
+    assert_eq!(qwen4_probe_bits(&model, &tokens)?, exact_probes);
+    model.exec_mode = rustymetal::ExecMode::Exact;
+    let cfg = LoraConfig {
+        r: 2, alpha: 4.0, dropout: 0.125, routed_experts: Some(vec![0, 2]),
+        target_modules: LoraConfig::parse_targets("routed-experts")?, ..Default::default()
+    };
+    LoraAdapter::new(&model, cfg)?.install_into(&mut model)?;
+    LoraTrainer::new(&model, 0.001, 0.0)?.step(&mut model, &tokens, &mask)?;
+    let uncheckpointed = loss_and_gradient_bits(&model, &tokens, &mask)?;
+    model.checkpoint_every = 1;
+    assert_eq!(loss_and_gradient_bits(&model, &tokens, &mask)?, uncheckpointed);
+    Ok(())
+}
+
+fn loss_and_gradient_bits(model: &LlamaModel, tokens: &[u32], mask: &[bool]) -> Result<(Vec<u32>, Vec<Vec<u32>>)> {
+    let adapter = model.adapter.as_ref().ok_or_else(|| rustymetal::Error::Internal("missing test adapter".into()))?;
+    let (loss, gradients) = rustymetal::grad::value_and_grad(
+        |_| rustymetal::lora::loss_with_dropout(model, tokens, mask, 2, 0),
+        &adapter.params(),
+    )?;
+    Ok((loss.to_bits()?, gradients.iter().map(Array::to_bits).collect::<Result<Vec<_>>>()?))
+}
+
+#[test]
+fn qwen4_f32_locators_match_finite_differences_and_protect_readout() -> Result<()> {
+    use rustymetal::qwen4::{probe_attention_pullback, probe_ffn_pullback, probe_hidden_states, probe_mlp_activations};
+    use rustymetal::wsp::{TensorTarget, locate_qwen4_attention_heads, locate_qwen4_expert_columns};
+    let file = TmpPath::new("qwen4-f32-slope", "model.gguf");
+    tiny_qwen4::write_dense_f32(&file)?;
+    let mut model = load(&file, Device::Cpu, &Default::default())?;
+    let layer = 3;
+    let tokens = [1, 8, 5, 13, 21, 9];
+    let (neg, pos) = ([2], [4]);
+    let direction: Vec<_> = tiny_qwen4::det_vec(91, model.config.hidden_size, 0.5).into_iter().map(f64::from).collect();
+    let protected: Vec<_> = tiny_qwen4::det_vec(47, direction.len(), 0.5).into_iter().map(f64::from).collect();
+    let neg_tap = probe_mlp_activations(&model, &tokens, &[layer], Some(&neg), 1)?;
+    let pos_tap = probe_mlp_activations(&model, &tokens, &[layer], Some(&pos), 1)?;
+    let neg_dir = probe_ffn_pullback(&model, &tokens, layer, &neg, &direction)?;
+    let pos_dir = probe_ffn_pullback(&model, &tokens, layer, &pos, &direction)?;
+    assert_eq!(neg_dir.dtype(), Dtype::F32);
+    let mut expert_scores = Vec::new();
+    for expert in 0..4 {
+        expert_scores.extend(locate_qwen4_expert_columns(
+            &model, layer, expert, (&neg_tap[0], &neg_dir), (&pos_tap[0], &pos_dir), 1,
+        )?);
+    }
+    let top = expert_scores.iter().max_by(|a, b| a.score.total_cmp(&b.score)).unwrap();
+    let expert = top.expert.unwrap();
+    let (neg_attn, neg_adir) = probe_attention_pullback(&model, &tokens, layer, &neg, &direction)?;
+    let (pos_attn, pos_adir) = probe_attention_pullback(&model, &tokens, layer, &pos, &direction)?;
+    let scores = locate_qwen4_attention_heads(&model, layer, (&neg_attn, &neg_adir), (&pos_attn, &pos_adir))?;
+    let head = &scores[0];
+
+    let MlpActivationKind::Moe { idx, expert_act, .. } = &neg_tap[0].kind else { panic!("expected MoE") };
+    let id = idx.to_bits()?[0] as usize;
+    let key = expert_act.to_vec()?;
+    let col = key[..expert_act.shape()[2]].iter().enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs())).unwrap().0;
+    let protected_dir = probe_ffn_pullback(&model, &tokens, layer, &neg, &protected)?;
+    let protected_dir: Vec<_> = protected_dir.to_vec()?.into_iter().map(f64::from).collect();
+    let raw_dir: Vec<_> = neg_dir.to_vec()?.into_iter().map(f64::from).collect();
+
+    rustymetal::wsp::detach_mapped_float_wsp_targets_for(&mut model, Some(&[layer]), true, true)?;
+    let mut session = WeightEditSession::new(&model)?;
+    session.set_allow_routed_experts(true);
+    session.seed_protected_ffn_direction(layer, &protected_dir)?;
+    let delta = session.project_candidate(layer, TensorTarget::ExpertDown(id), &raw_dir)?;
+    let readout = |model: &LlamaModel, pos: &[usize], direction: &[f64]| -> Result<f64> {
+        let h = probe_hidden_states(model, &tokens, &[layer], Some(pos))?[0].to_vec()?;
+        Ok(h.iter().zip(direction).map(|(&h, &d)| f64::from(h) * d).sum())
+    };
+    let eps = 0.002_f32;
+    let mut slope = |op: &dyn Fn(f32) -> EditOp, positive: Option<&[usize]>, direction: &[f64]| -> Result<f64> {
+        let mut values = [0.0; 2];
+        for (value, e) in values.iter_mut().zip([eps, -eps]) {
+            session.snapshot();
+            session.apply(&mut model, &op(e))?;
+            *value = readout(&model, &neg, direction)?;
+            if let Some(pos) = positive {
+                *value -= readout(&model, pos, direction)?;
+            }
+            session.rollback(&mut model)?;
+        }
+        Ok((values[0] - values[1]) / (2.0 * f64::from(eps)))
+    };
+    let expert_slope = slope(&|e| EditOp::ScaleExpertColumns {
+        layer, target: ExpertTarget::MoeDown, expert, cols: vec![top.col], scale: 1.0 + e,
+    }, Some(&pos), &direction)?;
+    let head_slope = slope(&|e| EditOp::ScaleAttentionHead { layer, head: head.head, scale: 1.0 + e },
+        Some(&pos), &direction)?;
+    let unprotected_slope = slope(&|e| EditOp::AddExpertLowRank {
+        layer, target: ExpertTarget::MoeDown, expert: id, cols: Some(vec![col as u32]), rank: 1,
+        u_f64: raw_dir.clone(), v_f64: vec![f64::from(e)],
+    }, None, &protected)?;
+    let protected_slope = slope(&|e| EditOp::AddExpertLowRank {
+        layer, target: ExpertTarget::MoeDown, expert: id, cols: Some(vec![col as u32]), rank: 1,
+        u_f64: delta.clone(), v_f64: vec![f64::from(e)],
+    }, None, &protected)?;
+    for (found, want) in [(expert_slope, top.score), (head_slope, head.score)] {
+        let tolerance = 5e-4 + 0.01 * want.abs();
+        assert!(want > 5e-3 && (found - want).abs() < tolerance, "directional slope {found}, VJP {want}");
+    }
+    assert!(unprotected_slope.abs() > 2e-3, "unprotected slope {unprotected_slope}");
+    assert!(protected_slope.abs() < 5e-4, "protected slope {protected_slope}");
+    let dot: f64 = delta.iter().zip(&protected_dir).map(|(a, b)| a * b).sum();
+    assert!(dot.abs() < 1e-12, "projected direction dot pulled-back protection {dot}");
     Ok(())
 }
 
@@ -153,6 +319,100 @@ fn qwen4_routed_wsp_preserves_trunk_and_rolls_back_ple() -> Result<()> {
 }
 
 #[test]
+fn qwen4_session_replay_checks_bound_ple_and_applies_json_overlay() -> Result<()> {
+    use rustymetal::gguf::{GgmlType, Value};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+    let work = TmpPath::dir("qwen4-session-ple", "work");
+    let base = work.join("base.gguf");
+    let external_ple = work.join("external.gguf");
+    let state = work.join("session.json");
+    tiny_qwen4::write_dense(&base, 4)?;
+    let file = std::fs::File::create(&external_ple).unwrap();
+    let mut writer = GgufWriter::new(file, &[("general.name".into(), Value::String("external PLE".into()))], vec![
+        TensorSpec { name: "per_layer_token_embd.weight".into(), ty: GgmlType::BF16, dims: vec![32, 128] },
+    ])?;
+    writer.write_tensor(&vec![0; 32 * 128 * 2])?;
+    writer.finish()?;
+
+    let mut original = load(&base, Device::Cpu, &Default::default())?;
+    let want = rustymetal::wsp::ple_identity_of_model(&original).unwrap().shard_header_sha256;
+    assert_eq!(original.w0_identity().unwrap().ple_identity.as_deref(), Some(want.as_str()));
+    let mut session = WeightEditSession::new(&original)?;
+    session.set_routed_experts_only(true);
+    session.apply(&mut original, &EditOp::ScaleExpertColumns {
+        layer: 3, target: ExpertTarget::MoeDown, expert: 0, cols: vec![0], scale: 0.5,
+    })?;
+    session.save_state(&original, &state)?;
+
+    let opts = OffloadOptions { mode: OffloadMode::None, ple_shard: Some(external_ple), ..Default::default() };
+    let mut wrong = load(&base, Device::Cpu, &opts)?;
+    let got = rustymetal::wsp::ple_identity_of_model(&wrong).unwrap().shard_header_sha256;
+    assert_ne!(want, got);
+    assert_eq!(wrong.w0_identity().unwrap().ple_identity.as_deref(), Some(got.as_str()));
+    assert_eq!(wrong.w0_identity().unwrap().w0_sha256, original.w0_identity().unwrap().w0_sha256);
+    let old_bits = down(&wrong, 3).to_bits()?;
+    let expected = format!("WSP PLE shard identity mismatch (expected {want}, got {got})");
+    assert!(matches!(WeightEditSession::load_routed_experts_only_state(&mut wrong, &state),
+        Err(rustymetal::Error::InvalidArgument(s)) if s == expected));
+    assert!(matches!(rustymetal::wsp::apply_wsp_routed_experts_only_patch(&mut wrong, &base, &state),
+        Err(rustymetal::Error::InvalidArgument(s)) if s == expected));
+    assert_eq!(down(&wrong, 3).to_bits()?, old_bits);
+
+    let mut replay = load(&base, Device::Cpu, &Default::default())?;
+    let report = rustymetal::wsp::apply_wsp_routed_experts_only_patch(&mut replay, &base, &state)?;
+    assert!(report.from_session_state);
+    assert_eq!(report.ops_applied, 1);
+    assert_eq!(down(&replay, 3).to_bits()?, down(&original, 3).to_bits()?);
+    let spans = work.join("spans.jsonl");
+    std::fs::write(&spans, r#"{"prompt_tokens":[1,8,5,13,21,9],"neg_span":[2,4],"pos_span":[4,6]}"#).unwrap();
+    let probe = || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"));
+        command.args(["wsp", "probe-depth", "--cpu", "--allow-routed-experts", "--layers", "3", "--model"])
+            .arg(&base).arg("--spans").arg(&spans).arg("--wsp-patch").arg(&state);
+        command
+    };
+    assert_success(probe().output().unwrap());
+    let refused = probe().arg("--ple").arg(opts.ple_shard.as_ref().unwrap()).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(&expected));
+    Ok(())
+}
+
+#[test]
+fn qwen4_routed_peft_round_trip_and_fast_inference() -> Result<()> {
+    let work = TmpPath::dir("qwen4-routed-peft", "work");
+    let base = work.join("base.gguf");
+    let peft = work.join("peft");
+    tiny_qwen4::write_dense(&base, 4)?;
+    let mut model = load(&base, Device::Cpu, &Default::default())?;
+    let config = LoraConfig {
+        r: 2, alpha: 4.0, routed_experts: Some(vec![0, 2]),
+        target_modules: LoraConfig::parse_targets("routed-experts")?, ..Default::default()
+    };
+    LoraAdapter::new(&model, config)?.install_into(&mut model)?;
+    let mut trainer = LoraTrainer::new(&model, 0.001, 0.0)?;
+    trainer.step(&mut model, &[1, 8, 5, 13], &[false, true, true, true])?;
+    let adapter = model.adapter.as_ref().unwrap();
+    adapter.save_peft(&peft)?;
+    let bits = |ad: &LoraAdapter| ad.params().iter().map(Array::to_bits).collect::<Result<Vec<_>>>();
+    let mut loaded = load(&base, Device::Cpu, &Default::default())?;
+    loaded.exec_mode = rustymetal::ExecMode::Fast;
+    let from_disk = LoraAdapter::load(&peft, &loaded)?;
+    assert_eq!(bits(adapter)?, bits(&from_disk)?);
+    LoraAdapter::load_into(&peft, &mut loaded)?;
+    assert_eq!(bits(adapter)?, bits(loaded.adapter.as_ref().unwrap())?);
+    assert!(matches!(LoraTrainer::new(&loaded, 0.001, 0.0),
+        Err(rustymetal::Error::InvalidArgument(s)) if s == "lora-train: Qwen4 --targets routed-experts requires ExecMode::Exact"));
+    assert!(matches!(rustymetal::dpo::DpoTrainer::new(&loaded, Default::default(), 0.001, 0.0),
+        Err(rustymetal::Error::Unsupported(s)) if s == "DPO training does not support routed-experts adapters"));
+    LoraAdapter::merge_attached(&mut loaded, None)?;
+    let mut exact = load(&base, Device::Cpu, &Default::default())?;
+    adapter.merge_into(&mut exact, None)?;
+    assert_eq!(down(&loaded, 3).to_bits()?, down(&exact, 3).to_bits()?);
+    Ok(())
+}
+
+#[test]
 fn qwen4_checkpointed_routed_lora_zero_ulp_and_merge_oracle() -> Result<()> {
     let file = TmpPath::new("qwen4-dense-lora", "model.gguf");
     tiny_qwen4::write_dense(&file, 4)?;
@@ -184,17 +444,15 @@ fn qwen4_checkpointed_routed_lora_zero_ulp_and_merge_oracle() -> Result<()> {
                 assert!(arr[e * stride..(e + 1) * stride].iter().all(|&b| b == 0));
             }
         }
-        let hidden = model.hidden_states(&tokens)?;
-        let seed = Array::scalar(1.0, device)?.try_astype(hidden.dtype())?.try_broadcast_to(hidden.shape())?;
-        let (_, gradients) = rustymetal::grad::vjp(
-            |_| Ok(vec![model.hidden_states(&tokens)?]), &ad.params(), &[seed],
-        )?;
-        let gradient_bits = gradients.iter().map(Array::to_bits).collect::<Result<Vec<_>>>()?;
+        let (loss_bits, gradient_bits) = loss_and_gradient_bits(&model, &tokens, &mask)?;
+        model.checkpoint_every = 0;
+        assert_eq!(loss_and_gradient_bits(&model, &tokens, &mask)?, (loss_bits.clone(), gradient_bits.clone()));
         assert!(gradient_bits.iter().flatten().any(|&bits| bits & 0x7fff_ffff != 0));
+        let result = (bits, loss_bits, gradient_bits);
         if let Some(cpu) = &expected {
-            assert_eq!(cpu, &(bits, gradient_bits));
+            assert_eq!(cpu, &result);
         } else {
-            expected = Some((bits, gradient_bits));
+            expected = Some(result);
         }
         let down_lora = ad.get(0, Module::Down).ok_or_else(|| rustymetal::Error::Internal("missing down adapter".into()))?;
         let a = down_lora.a.to_vec()?;
@@ -232,6 +490,39 @@ fn qwen4_checkpointed_routed_lora_zero_ulp_and_merge_oracle() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn qwen4_activation_checkpoint_refuses_flash_steering_and_media() -> Result<()> {
+    use rustymetal::steer::{PositionTarget, ResidualSteer};
+    let file = TmpPath::new("qwen4-checkpoint-refusal", "model.gguf");
+    tiny_qwen4::write_dense(&file, 4)?;
+    let mut model = load(&file, Device::Cpu, &Default::default())?;
+    let cfg = LoraConfig {
+        r: 2, target_modules: LoraConfig::parse_targets("routed-experts")?,
+        routed_experts: Some(vec![0]), ..Default::default()
+    };
+    LoraAdapter::new(&model, cfg)?.install_into(&mut model)?;
+    model.checkpoint_every = 1;
+    let params = model.adapter.as_ref().unwrap().params();
+    let traced = |model: &LlamaModel, tokens: &[u32]| {
+        rustymetal::grad::value_and_grad(
+            |_| model.hidden_states(tokens)?.try_reshape(&[tokens.len() * model.config.hidden_size])?.try_sum(0),
+            &params,
+        )
+    };
+    model.attn_impl = rustymetal::AttnImpl::Flash;
+    assert!(matches!(traced(&model, &[1, 2]), Err(rustymetal::Error::Unsupported(s)) if
+        s == "Qwen4 lightning-indexer sparse attention (QSA) uses its own sparse block mask and does not support AttnImpl::Flash"));
+    model.attn_impl = rustymetal::AttnImpl::Exact;
+    let dir = Array::from_slice(&vec![1.0; model.config.hidden_size], &[model.config.hidden_size], Device::Cpu)?;
+    model.steer = Some(ResidualSteer::add_direction(0, PositionTarget::All, dir, 1.0)?);
+    assert!(matches!(traced(&model, &[1, 2]), Err(rustymetal::Error::Unsupported(s)) if
+        s == "residual steering on Qwen4 multi-stream hyper-connection models is not supported"));
+    model.steer = None;
+    assert!(matches!(traced(&model, &[1, 1 << 31]), Err(rustymetal::Error::Unsupported(s)) if
+        s == "cacheless Qwen4 does not support media tokens"));
+    Ok(())
+}
+
 fn cli(args: &[&std::ffi::OsStr]) -> std::process::Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
         .args(args).output().unwrap_or_else(|e| panic!("start rustymetal: {e}"))
@@ -239,120 +530,6 @@ fn cli(args: &[&std::ffi::OsStr]) -> std::process::Output {
 
 fn assert_success(out: std::process::Output) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-}
-
-#[test]
-fn qwen4_wsp_cli_build_cov_unlearn_implant_and_ple_state() {
-    use std::ffi::OsStr;
-    let work = TmpPath::dir("qwen4-wsp-cli", "work");
-    let model = work.join("base.gguf");
-    tiny_qwen4::write_dense(&model, 4).unwrap();
-    let spans = work.join("spans.jsonl");
-    let axioms = work.join("axioms.jsonl");
-    let cov = work.join("base.cov");
-    let corpus = work.join("retain.txt");
-    let state = work.join("session.json");
-    let unlearn_out = work.join("unlearn");
-    let implant_out = work.join("implant");
-    std::fs::write(&spans, r#"{"prompt_tokens":[1,2,5,4,8,7,9],"neg_span":[2,4],"pos_span":[4,7]}"#).unwrap();
-    let delta: Vec<_> = (0..64).map(|i| format!("\"{:016x}\"", (i as f64 * 1e-6).to_bits())).collect();
-    std::fs::write(&axioms, format!(
-        r#"{{"prompt_tokens":[1,2,5,4,8,7,9],"key_pos":4,"target_prompt_tokens":[1,2,5,4,8,7,9],"target_pos":4,"layer":3,"v_delta_f64_bits_hex":[{}]}}"#,
-        delta.join(","),
-    )).unwrap();
-    std::fs::write(&corpus, "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvw").unwrap();
-
-    let mk = |flags: &[(&str, &Path)], words: &[&str]| {
-        let mut args: Vec<&OsStr> = words.iter().map(OsStr::new).collect();
-        args.extend([OsStr::new("--model"), model.as_os_str(), OsStr::new("--ple"), model.as_os_str(),
-            OsStr::new("--offload"), OsStr::new("engram")]);
-        for &(flag, path) in flags {
-            args.extend([OsStr::new(flag), path.as_os_str()]);
-        }
-        cli(&args)
-    };
-    assert_success(mk(
-        &[("--corpus", &corpus), ("--save-cov", &cov)],
-        &["wsp", "build-cov", "--target", "moe", "--layers", "3", "--layer-chunk", "1"],
-    ));
-    assert_success(mk(
-        &[("--forget-spans", &spans), ("--retain-spans", &spans), ("--retain-corpus", &corpus),
-            ("--load-cov", &cov), ("--session-state", &state), ("--out", &unlearn_out)],
-        &["wsp", "unlearn", "--targets", "routed-experts", "--layer-range", "3..4",
-            "--top-cols", "4", "--ple-damp", "0.5", "--max-kl", "1.0"],
-    ));
-    assert_success(mk(
-        &[("--axioms", &axioms), ("--load-cov", &cov), ("--session-state", &state), ("--out", &implant_out)],
-        &["wsp", "implant", "--targets", "routed-experts", "--top-cols", "4", "--max-kl", "1.0"],
-    ));
-    for (dir, expected) in [(&unlearn_out, "ple_rows_damped"), (&implant_out, "accepted")] {
-        let json = rustymetal::json::parse_bytes(&std::fs::read(dir.join("edits.json")).unwrap()).unwrap();
-        assert!(json.get(expected).is_some());
-    }
-    assert!(state.is_file());
-}
-
-#[test]
-fn qwen4_lora_cli_routed_expert_flags_preflight_and_refusals() {
-    use std::ffi::OsStr;
-    let work = TmpPath::dir("qwen4-lora-cli", "work");
-    let model = work.join("base.gguf");
-    tiny_qwen4::write_dense(&model, 4).unwrap();
-    let data = work.join("train.jsonl");
-    std::fs::write(&data, r#"{"prompt":"abc","response":"def"}"#).unwrap();
-    let mask = work.join("mask.json");
-    std::fs::write(&mask, "[1,0,1,0]").unwrap();
-    let out = work.join("lora");
-
-    let run = |words: &[&str], files: &[(&str, &Path)]| {
-        let mut args: Vec<&OsStr> = words.iter().map(OsStr::new).collect();
-        args.push(model.as_os_str());
-        for &(flag, path) in files {
-            args.extend([OsStr::new(flag), path.as_os_str()]);
-        }
-        cli(&args)
-    };
-    assert_success(run(
-        &["lora-train", "--targets", "routed-experts", "--experts", "0,2", "--grad-checkpoint", "1",
-            "--preflight-only", "--raw", "--no-append-eos", "--offload", "none"],
-        &[("--data", &data), ("--ple", &model)],
-    ));
-    assert_success(run(
-        &["lora-train", "--targets", "routed-experts", "--grad-checkpoint", "--raw", "--no-append-eos",
-            "--steps", "1", "--rank", "2", "--offload", "engram"],
-        &[("--data", &data), ("--expert-mask", &mask), ("--ple", &model), ("--out", &out)],
-    ));
-    assert_success(run(
-        &["lora-merge", "--offload", "engram"], &[("--adapter", &out), ("--ple", &model)],
-    ));
-
-    let refused_merge = run(
-        &["lora-merge", "--dtype", "bf16"], &[("--adapter", &out)],
-    );
-    assert_eq!(refused_merge.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&refused_merge.stderr)
-        .contains("LoRA merge_into with target_dtype conversion is not supported on Qwen4 models (pass target_dtype = None)"));
-
-    for (flags, msg) in [
-        (&["--targets", "routed-experts+attn"][..], "lora-train: --targets routed-experts cannot combine with other targets or trunk modules (routed-experts+attn)"),
-        (&["--targets", "routed-experts", "--train-norms"], "lora-train: --targets routed-experts forbids --train-norms, --train-lm-head, and --modules-to-save"),
-        (&["--targets", "routed-experts", "--checkpoint-every", "0"], "lora-train: Qwen4 requires a positive checkpoint interval"),
-    ] {
-        let mut args = vec!["lora-train", "--raw", "--no-append-eos", "--preflight-only"];
-        args.extend(flags);
-        let result = run(&args, &[("--data", &data)]);
-        assert_eq!(result.status.code(), Some(2), "{}", String::from_utf8_lossy(&result.stderr));
-        assert!(String::from_utf8_lossy(&result.stderr).contains(msg));
-    }
-    let over = run(&[
-        "lora-train", "--preflight-only", "--raw", "--no-append-eos",
-        "--targets", "routed-experts", "--grad-checkpoint", "--rank", "100000000",
-    ], &[("--data", &data)]);
-    assert_eq!(over.status.code(), Some(2), "{}", String::from_utf8_lossy(&over.stderr));
-    assert!(String::from_utf8_lossy(&over.stderr).contains("exceeds 84.00 GiB"));
-    let result = run(&["lora-train", "--preflight-only"], &[("--save-merged", &out)]);
-    assert_eq!(result.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("--save-merged requires a dense safetensors model directory (not a .gguf file)"));
 }
 
 #[test]
@@ -365,40 +542,5 @@ fn qwen4_quantized_experts_and_media_refuse_with_pinned_errors() -> Result<()> {
     let image_token = 1 << 31;
     assert!(matches!(rustymetal::qwen4::probe_hidden_states(&model, &[image_token], &[0], None),
         Err(rustymetal::Error::Unsupported(s)) if s == "wsp probes are not supported on Qwen4 inputs with image tokens"));
-    Ok(())
-}
-
-#[test]
-fn qwen4_large_ple_header_refuses_resident_before_reading_payload() -> Result<()> {
-    use rustymetal::{gguf::GgmlType, gguf_write::{TensorSpec, header_bytes}};
-    use std::io::Write;
-    let base = TmpPath::new("qwen4-ple-limit", "model.gguf");
-    tiny_qwen4::write_dense(&base, 4)?;
-    let ple = TmpPath::new("qwen4-ple-limit", "ple.gguf");
-    let (header, layout) = header_bytes(&[], &[TensorSpec {
-        name: "per_layer_token_embd.weight".into(), ty: GgmlType::BF16, dims: vec![32, (1 << 27) + 1],
-    }])?;
-    let mut f = std::fs::File::create(&ple).unwrap();
-    f.write_all(&header).unwrap();
-    let bytes = layout[0].1;
-    f.set_len((header.len() + bytes) as u64).unwrap();
-    drop(f);
-    let opts = OffloadOptions { mode: OffloadMode::None, ple_shard: Some(ple.to_path_buf()), ..Default::default() };
-    let err = load(&base, Device::Cpu, &opts);
-    assert!(matches!(err, Err(rustymetal::Error::Unsupported(s)) if
-        s == format!("wsp: Qwen4 PLE ({bytes} B) requires StreamedPleStore (--offload engram)")));
-    let output = base.with_extension("cov");
-    let flags: Vec<&std::ffi::OsStr> = ["wsp", "build-cov", "--cpu", "--offload", "none", "--model"]
-        .iter().map(std::ffi::OsStr::new)
-        .chain([base.as_os_str(), std::ffi::OsStr::new("--ple"), ple.as_os_str(),
-            std::ffi::OsStr::new("--corpus"), base.as_os_str(),
-            std::ffi::OsStr::new("--save-cov"), output.as_os_str()])
-        .collect();
-    let refused = cli(&flags);
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains(
-        &format!("wsp: Qwen4 PLE ({bytes} B) requires StreamedPleStore (--offload engram)"),
-    ));
-    assert!(!output.exists());
     Ok(())
 }

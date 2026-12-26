@@ -338,6 +338,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             _ => usage(),
         }
     }
+    if targets_spec.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("routed-experts")) {
+        eprintln!("dpo-train: --targets routed-experts is not supported");
+        std::process::exit(2);
+    }
     let Some(model_path) = model_path else { usage() };
     let out = match out {
         Some(o) => o,

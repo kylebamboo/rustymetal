@@ -104,8 +104,7 @@ fn pad_token_id(tok: &Tokenizer, vocab_size: usize) -> u32 {
 pub(super) struct Args {
     pub(super) cfg: LoraConfig,
     pub(super) offload: rustymetal::offload::OffloadOptions,
-    pub(super) experts: Option<String>,
-    pub(super) expert_mask: Option<String>,
+    pub(super) expert_selection: Option<ExpertSelection>,
     pub(super) delta_norm_clamp: Option<DeltaNormClamp>,
     pub(super) steps_opt: Option<usize>,
     pub(super) lr_opt: Option<f32>,
@@ -151,8 +150,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     let Args {
         mut cfg,
         offload,
-        experts,
-        expert_mask,
+        expert_selection,
         delta_norm_clamp,
         steps_opt,
         lr_opt,
@@ -204,11 +202,16 @@ pub(super) fn run(args: Args) -> Result<()> {
         std::process::exit(2);
     }
     let path = Path::new(&model_path);
-    if wsp_patch.is_some()
-        && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(path)
-    {
-        eprintln!("error: {msg}");
-        std::process::exit(2);
+    let gguf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !gguf && !offload.is_default() {
+        return Err(Error::InvalidArgument("lora-train: --ple and --offload require a GGUF model".into()));
+    }
+    if let Some(wp) = wsp_patch.as_ref() {
+        let header = gguf.then(|| rustymetal::gguf::Gguf::open_header_with_offload(path, device, &offload).ok()).flatten();
+        if let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_path(path, Path::new(wp), header.as_ref()) {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
     }
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     let need_a = rustymetal::preflight::Need {
@@ -218,15 +221,11 @@ pub(super) fn run(args: Args) -> Result<()> {
         activation_bytes: 0,
         pool_bytes: rustymetal::alloc::max_cached_bytes() as u64,
     };
-    let gguf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-    if !gguf && !offload.is_default() {
-        return Err(Error::InvalidArgument("lora-train: --ple and --offload require a GGUF model".into()));
-    }
     if save_merged.is_some() && !path.is_dir() {
         return Err(Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));
     }
     let qwen4_preflight = preflight_only && gguf
-        && rustymetal::gguf::Gguf::open_header_only(path, device)?.model_config()?.qwen4.is_some();
+        && rustymetal::gguf::Gguf::open_header_with_offload(path, device, &offload)?.model_config()?.qwen4.is_some();
     rustymetal::preflight::run_with_facts(&need_a, &facts, skip_preflight, preflight_only && !qwen4_preflight)?;
     if preflight_only && !qwen4_preflight {
         return Ok(());
@@ -244,12 +243,8 @@ pub(super) fn run(args: Args) -> Result<()> {
         if count == 0 || model.gemma4.is_some() {
             return Err(Error::Unsupported("lora-train: --targets routed-experts requires a MoE model with adaptable routed experts".into()));
         }
-        if let Some(spec) = experts {
-            cfg.routed_experts = Some(parse_layers(&spec, count)
-                .map_err(|e| Error::InvalidArgument(format!("--experts: {e}")))?);
-        }
-        if let Some(path) = expert_mask {
-            cfg.routed_experts = Some(read_expert_mask(Path::new(&path), count)?);
+        if let Some(selection) = expert_selection {
+            cfg.routed_experts = Some(selection.resolve(count)?);
         }
     }
     if let Some(ref wp) = wsp_patch {
@@ -259,6 +254,29 @@ pub(super) fn run(args: Args) -> Result<()> {
             Path::new(wp),
             allow_routed_experts,
         )?;
+    }
+    if preflight_only && let Some(dir) = resume.as_ref().or(init_adapter.as_ref()) {
+        let dir = Path::new(dir);
+        let cfg_path = dir.join(rustymetal::lora::CONFIG_FILE);
+        let json = rustymetal::json::parse_bytes(&rustymetal::wsp::read_bounded_file(&cfg_path, 16 << 20)?)?;
+        let adapter_cfg = if json.get("peft_type").and_then(rustymetal::json::Json::as_str) == Some("IA3") {
+            LoraAdapter::load(dir, &model)?.config
+        } else {
+            LoraConfig::from_json(&json)?
+        };
+        let (batch, raw, no_eos) = if resume.is_some() {
+            let state = peek_trainer_state(dir, true)?;
+            if state.uses_external_data && data.is_none() {
+                return Err(Error::InvalidArgument(format!("--resume: checkpoint in {} requires --data <file>", dir.display())));
+            }
+            (state.batch, raw_mode || state.raw_mode, no_append_eos || state.no_append_eos)
+        } else {
+            (batch_opt.unwrap_or(1), raw_mode, no_append_eos)
+        };
+        let (examples, _) = encode_dataset(&tok, &data, raw, no_eos)?;
+        let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+        let need = phase_b_need(&model, &adapter_cfg, checkpoint_every, max_seq, batch)?;
+        return rustymetal::preflight::run_with_facts(&need, &facts, skip_preflight, true);
     }
     if save_merged.is_some() && !model.is_dense_float() {
         return Err(Error::Unsupported(format!(
@@ -540,11 +558,38 @@ pub(super) fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn read_expert_mask(path: &Path, count: usize) -> Result<Vec<usize>> {
-    let raw = rustymetal::wsp::read_bounded_file(path, 1 << 20)?;
-    let json = rustymetal::json::parse_bytes(&raw)?;
-    let invalid = || Error::InvalidArgument(format!("--expert-mask requires a JSON array of {count} binary integers with at least one selected expert"));
-    let values = json.as_array().filter(|v| v.len() == count).ok_or_else(invalid)?;
+pub(super) enum ExpertSelection {
+    Indices(Vec<std::ops::RangeInclusive<usize>>),
+    Mask { count: usize, selected: Vec<usize> },
+}
+
+pub(super) fn parse_expert_selection(indices: Option<&str>, mask: Option<&str>) -> Result<Option<ExpertSelection>> {
+    if let Some(spec) = indices {
+        let index = |s: &str| s.trim().parse::<usize>().map_err(|_| {
+            Error::InvalidArgument(format!("lora-train: --experts invalid expert index {s:?}"))
+        });
+        let ranges = spec.split(',').map(|item| {
+            if let Some((start, end)) = item.split_once("..") {
+                let (start, end) = (index(start)?, index(end)?);
+                if start >= end {
+                    return Err(Error::InvalidArgument(format!("lora-train: --experts empty expert range {item:?}")));
+                }
+                Ok(start..=end - 1)
+            } else {
+                let i = index(item)?;
+                Ok(i..=i)
+            }
+        }).collect::<Result<Vec<_>>>()?;
+        return Ok(Some(ExpertSelection::Indices(ranges)));
+    }
+    let Some(path) = mask else { return Ok(None); };
+    let invalid_file = |e| Error::InvalidArgument(format!("lora-train: --expert-mask {path:?}: {e}"));
+    let raw = rustymetal::wsp::read_bounded_file(Path::new(path), 1 << 20).map_err(invalid_file)?;
+    let json = rustymetal::json::parse_bytes(&raw).map_err(|e| invalid_file(e.into()))?;
+    let invalid = || Error::InvalidArgument(
+        "lora-train: --expert-mask requires a JSON array of binary integers with at least one selected expert".into(),
+    );
+    let values = json.as_array().ok_or_else(invalid)?;
     let mut selected = Vec::new();
     for (i, value) in values.iter().enumerate() {
         match value.as_u64() {
@@ -554,5 +599,25 @@ fn read_expert_mask(path: &Path, count: usize) -> Result<Vec<usize>> {
         }
     }
     if selected.is_empty() { return Err(invalid()); }
-    Ok(selected)
+    Ok(Some(ExpertSelection::Mask { count: values.len(), selected }))
+}
+
+impl ExpertSelection {
+    fn resolve(self, count: usize) -> Result<Vec<usize>> {
+        match self {
+            Self::Indices(ranges) => {
+                if let Some(range) = ranges.iter().find(|r| *r.end() >= count) {
+                    return Err(Error::InvalidArgument(format!(
+                        "lora-train: --experts expert index {} out of range for {count} experts", range.end(),
+                    )));
+                }
+                let mut seen = std::collections::HashSet::new();
+                Ok(ranges.into_iter().flatten().filter(|&i| seen.insert(i)).collect())
+            }
+            Self::Mask { count: present, selected } if present == count => Ok(selected),
+            Self::Mask { count: present, .. } => Err(Error::InvalidArgument(format!(
+                "lora-train: --expert-mask has {present} entries for {count} experts",
+            ))),
+        }
+    }
 }

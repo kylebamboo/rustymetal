@@ -42,7 +42,7 @@ const CREATION_FLAGS_LIST: &str = "(--rank, --alpha, --dora, --dora-skip-normed,
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--resume DIR | --init-adapter DIR] [--steps N] [--max-steps-this-run K] [--save-trainer-state] [--lr X] [--max-lora-frob X] [--max-lora-frob-mode abs|rms] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--ia3] [--feedforward-modules LIST] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--experts LIST | --expert-mask JSON] [--ple PATH] [--offload auto|engram|none] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -87,7 +87,7 @@ training, resume & optimiser options:
 
 preflight (peak-memory check before training):
   --skip-preflight                 Continue even if preflight refuses (prints the override line and guidance)
-  --preflight-only                 Run the pre-load check, print the report and exit without loading weights
+  --preflight-only                 Print the memory report and exit. Qwen4 also estimates the loaded model
   --trace-peak-mem                 Sample Metal allocation + vm_stat every 100 ms; print a summary after first step
 
 adapter rank, targets & PEFT options:
@@ -116,7 +116,7 @@ adapter rank, targets & PEFT options:
 standalone merge & export (dense bf16/f16/f32 base directories only):
   --save-merged DIR                Merge W + (B @ A) * scale after training and export standalone HF checkpoint
   --merged-dtype bf16|f16|f32      Convert dense decoder weights during --save-merged (default: keep base dtype)
-  --wsp-patch FILE                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 before LoRA (refuses --save-merged)
+  --wsp-patch FILE                 Apply a WSP JSON overlay onto dense safetensors or dense Qwen4 GGUF before LoRA (refuses --save-merged)
   --allow-routed-experts           Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when applying --wsp-patch
   -h, --help                       Print this help and exit
 
@@ -193,7 +193,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let (mut max_lora_frob, mut frob_mode) = (None, None);
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let (mut experts, mut expert_mask) = (None, None);
-    let mut args = raw_args.into_iter().peekable();
+    let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         if a.starts_with("--") {
             seen_flags.push(a.clone());
@@ -222,13 +222,14 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--skip-preflight" => skip_preflight = true,
             "--preflight-only" => preflight_only = true,
             "--trace-peak-mem" => trace_peak_mem = true,
-            "--grad-checkpoint" => {
-                grad_checkpoint = true;
-                if args.peek().is_some_and(|s| s == "1") {
-                    args.next();
-                }
+            "--grad-checkpoint" => grad_checkpoint = true,
+            flag if flag.starts_with("--grad-checkpoint=") => return Err(Error::InvalidArgument(
+                "lora-train: --grad-checkpoint is a boolean flag; use --checkpoint-every N to set the interval".into(),
+            )),
+            flag if rustymetal::offload::cli::is_ple_offload_flag(flag) => {
+                rustymetal::offload::cli::parse_ple_offload_flag(flag, || args.next(), &mut offload)
+                    .map_err(|e| Error::InvalidArgument(format!("lora-train: {e}")))?;
             }
-            flag if rustymetal::offload::cli::is_ple_offload_flag(flag) => rustymetal::offload::cli::parse_ple_offload_flag(&a, &val("a value"), &mut offload)?,
             "--experts" => experts = Some(val("expert indices")),
             "--expert-mask" => expert_mask = Some(val("a JSON mask path")),
             "--checkpoint-every" => checkpoint_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
@@ -382,6 +383,9 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if experts.is_some() && expert_mask.is_some() {
         return Err(Error::InvalidArgument("lora-train: --experts and --expert-mask are mutually exclusive".into()));
     }
+    rustymetal::offload::cli::validate_cli_combinations(&offload, false, cpu)
+        .map_err(|e| Error::InvalidArgument(format!("lora-train: {e}")))?;
+    let expert_selection = support::parse_expert_selection(experts.as_deref(), expert_mask.as_deref())?;
     if targets_spec.is_some() && (mlp || linear_attn) {
         eprintln!("--targets cannot be combined with --mlp or --linear-attn");
         usage();
@@ -389,8 +393,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     support::run(Args {
         cfg,
         offload,
-        experts,
-        expert_mask,
+        expert_selection,
         delta_norm_clamp,
         steps_opt,
         lr_opt,

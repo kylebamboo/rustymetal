@@ -16,6 +16,7 @@ use super::report::{
 use super::report_replay::replay_parsed_ops;
 use super::session::WeightEditSession;
 use super::state::{ParsedSessionState, SESSION_JSON_FORMAT, check_w0_identity_match};
+use super::state_ext::check_ple_identity_match;
 use crate::finetune::export::{is_inkling2_hf_config, is_quantized_or_mixed_hf_dir};
 use crate::json::{self, Json};
 use crate::nn::LlamaModel;
@@ -243,6 +244,22 @@ pub fn check_wsp_patch_model_path(model_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Preflight an overlay, allowing JSON on a Qwen4 GGUF header.
+/// The loaded model is checked for dense weights immediately before replay.
+pub fn check_wsp_patch_path(
+    model_path: &Path, patch_path: &Path, gguf_header: Option<&crate::gguf::Gguf>,
+) -> Result<()> {
+    if !is_gguf_ext(model_path) {
+        return check_wsp_patch_model_path(model_path);
+    }
+    if !is_safetensors_ext(patch_path)
+        && gguf_header.is_some_and(|g| g.model_config().is_ok_and(|c| c.qwen4.is_some()))
+    {
+        return Ok(());
+    }
+    Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()))
+}
+
 fn is_session_json(root: &Json) -> bool {
     if root.get("format").and_then(Json::as_str) == Some(SESSION_JSON_FORMAT) {
         return true;
@@ -332,7 +349,14 @@ fn apply_wsp_patch_file_with_policy(
     if is_safetensors_ext(patch_path) && WspPatchKind::detect(patch_path)? == WspPatchKind::LowRankEditV1 {
         return Err(Error::Unsupported(WSP_LOWRANK_INPLACE_REFUSED_ERR.into()));
     }
-    check_wsp_patch_model_path(model_path)?;
+    if is_gguf_ext(model_path) {
+        if is_safetensors_ext(patch_path) || model.qwen4.is_none() {
+            return Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()));
+        }
+        super::mutate::check_wsp_supported(model)?;
+    } else {
+        check_wsp_patch_model_path(model_path)?;
+    }
     if model.inkling2.is_none() && model.config.quantization.is_some() {
         return Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()));
     }
@@ -410,7 +434,8 @@ fn apply_wsp_patch_file_with_policy(
         });
     }
     let text = read_bounded_utf8(patch_path, MAX_WSP_JSON_BYTES)?;
-    apply_wsp_patch_str_with_policy(model, Some(model_path), &text, allow_routed_experts, routed_only)
+    let src_dir = model.source_dir.clone();
+    apply_wsp_patch_str_with_policy(model, src_dir.as_deref(), &text, allow_routed_experts, routed_only)
 }
 
 /// Like [`apply_wsp_patch_file`], operating on an in-memory JSON string (`allow_routed_experts = false`).
@@ -443,6 +468,7 @@ fn apply_wsp_patch_str_with_policy(
     ) = if is_session_json(&root) {
         let state = ParsedSessionState::parse_json(&root)?;
         check_w0_identity_match(model, &state.w0_identity)?;
+        check_ple_identity_match(model, state.ple_identity.as_ref())?;
         (state.ops, Some(state.collinearity_floor), true)
     } else {
         (parse_edits_json_v2(text)?, None, false)

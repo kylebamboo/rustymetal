@@ -314,6 +314,40 @@ impl LlamaModel {
                 }
             }
         }
+        fn inspect_ffn(
+            ffn: &FeedForward,
+            has_gguf: &mut bool,
+            mlx_bits: &mut Option<u32>,
+            dense_dt: &mut Option<Dtype>,
+        ) {
+            match ffn {
+                FeedForward::Dense(m) => {
+                    inspect_proj(&m.gate_up, has_gguf, mlx_bits, dense_dt);
+                    inspect_lin(&m.down, has_gguf, mlx_bits, dense_dt);
+                }
+                FeedForward::Moe(m) => {
+                    inspect_lin(&m.router, has_gguf, mlx_bits, dense_dt);
+                    for ex in [&m.gate, &m.up, &m.down] {
+                        match ex {
+                            Experts::Dense { w } => {
+                                if dense_dt.is_none() {
+                                    *dense_dt = Some(w.dtype());
+                                }
+                            }
+                            Experts::Quantized { bits, .. } => *mlx_bits = Some(*bits),
+                            Experts::Gguf { .. } | Experts::Offloaded(_) => *has_gguf = true,
+                        }
+                    }
+                    if let Some(sh) = &m.shared {
+                        inspect_proj(&sh.mlp.gate_up, has_gguf, mlx_bits, dense_dt);
+                        inspect_lin(&sh.mlp.down, has_gguf, mlx_bits, dense_dt);
+                        if let Some(g) = &sh.gate {
+                            inspect_lin(g, has_gguf, mlx_bits, dense_dt);
+                        }
+                    }
+                }
+            }
+        }
         let mut has_gguf = self.llama4.is_some()
             || self.inkling2.is_some()
             || self.muse.is_some()
@@ -331,6 +365,9 @@ impl LlamaModel {
                 inspect_lin(l, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
                 Ok(())
             }).ok();
+            if let Some(mtp) = &q4.mtp {
+                inspect_ffn(&mtp.ffn, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
+            }
         }
         for (i, b) in self.layers.iter().enumerate() {
             match &b.mixer {
@@ -346,33 +383,7 @@ impl LlamaModel {
                     }
                 }
             }
-            match &b.mlp {
-                FeedForward::Dense(m) => {
-                    inspect_proj(&m.gate_up, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
-                    inspect_lin(&m.down, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
-                }
-                FeedForward::Moe(m) => {
-                    inspect_lin(&m.router, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
-                    for ex in [&m.gate, &m.up, &m.down] {
-                        match ex {
-                            Experts::Dense { w } => {
-                                if dense_dt.is_none() {
-                                    dense_dt = Some(w.dtype());
-                                }
-                            }
-                            Experts::Quantized { bits, .. } => mlx_bits = Some(*bits),
-                            Experts::Gguf { .. } | Experts::Offloaded(_) => has_gguf = true,
-                        }
-                    }
-                    if let Some(sh) = &m.shared {
-                        inspect_proj(&sh.mlp.gate_up, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
-                        inspect_lin(&sh.mlp.down, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
-                        if let Some(g) = &sh.gate {
-                            inspect_lin(g, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
-                        }
-                    }
-                }
-            }
+            inspect_ffn(&b.mlp, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
             // Gemma 4 inspects its actual weight variants (a BF16 safetensors model is dense float;
             // a GGUF model's `Linear::Gguf` / `Experts::Gguf` variants set `has_gguf`).
             if let Some(g) = self.gemma4.as_ref().and_then(|g| g.layers.get(i)) {
@@ -461,8 +472,41 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
         }
         Ok(())
     };
+    let check_ffn = |ffn: &FeedForward, label: &str| -> Result<()> {
+        match ffn {
+            FeedForward::Dense(m) => {
+                check_proj(&m.gate_up, &format!("{label} mlp.gate_up"))?;
+                check_lin(&m.down, &format!("{label} mlp.down_proj"))?;
+            }
+            FeedForward::Moe(m) => {
+                check_lin(&m.router, &format!("{label} mlp.gate"))?;
+                for (en, ex) in [("gate_proj", &m.gate), ("up_proj", &m.up), ("down_proj", &m.down)] {
+                    match ex {
+                        Experts::Dense { w } if w.dtype().is_float() => {}
+                        Experts::Dense { .. } => return Err(Error::Unsupported(format!("{label} experts {en} has non-float weight"))),
+                        _ => {
+                            return Err(Error::Unsupported(format!(
+                                "LoRA merge_into requires dense MoE experts ({label} experts {en} is quantised or GGUF)"
+                            )));
+                        }
+                    }
+                }
+                if let Some(sh) = &m.shared {
+                    check_proj(&sh.mlp.gate_up, &format!("{label} shared_expert.gate_up"))?;
+                    check_lin(&sh.mlp.down, &format!("{label} shared_expert.down_proj"))?;
+                    if let Some(g) = &sh.gate {
+                        check_lin(g, &format!("{label} shared_expert_gate"))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
     if let Some(q4) = &model.qwen4 {
         q4.visit_aux_linears(|l| check_lin(l, "Qwen4 auxiliary projection"))?;
+        if let Some(mtp) = &q4.mtp {
+            check_ffn(&mtp.ffn, "Qwen4 MTP")?;
+        }
     }
     check_lin(&model.embed.0, "embed_tokens")?;
     if matches!(&model.embed.0, Linear::Dense { bias: Some(_), .. }) {
@@ -501,33 +545,7 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
                 }
             }
         }
-        match &b.mlp {
-            FeedForward::Dense(m) => {
-                check_proj(&m.gate_up, &format!("layer {i} mlp.gate_up"))?;
-                check_lin(&m.down, &format!("layer {i} mlp.down_proj"))?;
-            }
-            FeedForward::Moe(m) => {
-                check_lin(&m.router, &format!("layer {i} mlp.gate"))?;
-                for (en, ex) in [("gate_proj", &m.gate), ("up_proj", &m.up), ("down_proj", &m.down)] {
-                    match ex {
-                        Experts::Dense { w } if w.dtype().is_float() => {}
-                        Experts::Dense { .. } => return Err(Error::Unsupported(format!("layer {i} experts {en} has non-float weight"))),
-                        _ => {
-                            return Err(Error::Unsupported(format!(
-                                "LoRA merge_into requires dense MoE experts (layer {i} experts {en} is quantised or GGUF)"
-                            )));
-                        }
-                    }
-                }
-                if let Some(sh) = &m.shared {
-                    check_proj(&sh.mlp.gate_up, &format!("layer {i} shared_expert.gate_up"))?;
-                    check_lin(&sh.mlp.down, &format!("layer {i} shared_expert.down_proj"))?;
-                    if let Some(g) = &sh.gate {
-                        check_lin(g, &format!("layer {i} shared_expert_gate"))?;
-                    }
-                }
-            }
-        }
+        check_ffn(&b.mlp, &format!("layer {i}"))?;
         // Gemma 4: classify from the actual variants. A BF16 safetensors model (dense 31B or
         // dense-expert 26B-A4B parallel MoE) is ordinary dense float; a GGUF model's `Linear::Gguf`
         // / `Experts::Gguf` variants are refused above.

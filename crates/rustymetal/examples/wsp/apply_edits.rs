@@ -309,6 +309,9 @@ fn run_edit_bundle_safetensors_dir(args: &ApplyEditsArgs) -> Result<()> {
 }
 
 pub fn run(args: &ApplyEditsArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
+    if !is_gguf_path(&args.model) && !offload.is_default() {
+        return Err(Error::InvalidArgument("wsp: --ple and --offload require a GGUF model".into()));
+    }
     if is_safetensors_path(&args.edits) {
         if !is_gguf_path(&args.model) {
             return run_edit_bundle_safetensors_dir(args);

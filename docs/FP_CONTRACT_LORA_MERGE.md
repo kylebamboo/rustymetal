@@ -176,6 +176,14 @@ Same-dtype Qwen4 expert merges use the single-rounding oracle of §2.3 at
 0 ULP. Routed-experts-only LoRA leaves the trunk frozen. A static binary
 `[E, 1, 1]` mask selects packed expert slices during initialization and before
 AdamW, and unselected adapter slices have the exact positive-zero bit pattern.
+The mask uses `try_where(mask, value, +0.0)` in the parameter dtype. This
+preserves the selected value bits (including `-0.0`) and replaces unselected
+values with `+0.0`, including `-0.0` and nonfinite values. Merge validates
+unselected stored slices by bit pattern, so stored `-0.0` is refused there.
+For each selected element the Exact F32 rank dot starts at `+0.0` and takes one
+FMA per rank index in ascending order. Scale multiplication and base addition
+are separate F32 operations, followed by one cast to the base dtype. The
+reference F32 operations govern FTZ, signed zeros and nonfinite propagation.
 Cacheless Exact checkpoint replay uses unfused hyper-connections and reuses
 materialized PLE rows from the original forward. Its backward is bit-exact
 across CPU and GPU.

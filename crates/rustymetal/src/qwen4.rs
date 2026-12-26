@@ -200,6 +200,11 @@ impl Qwen4Extra {
             }
             visit(&mtp.eh_proj)?;
             visit(&mtp.attn.o)?;
+            if let Some(idx) = &mtp.indexer {
+                for l in [&idx.q_proj, &idx.k_proj].into_iter().chain(&idx.qk_proj) {
+                    visit(l)?;
+                }
+            }
             match &mtp.attn.qkv {
                 crate::nn::Projections::Fused { layer, .. } => visit(layer)?,
                 crate::nn::Projections::Grouped { groups, .. } => {
@@ -323,6 +328,16 @@ fn gated_attention_output(c: &crate::nn::Config, o: &Array, gate: Option<&Array>
     Ok(o)
 }
 
+fn check_forward_options(model: &LlamaModel) -> Result<()> {
+    if model.steer.is_some() {
+        return Err(Error::Unsupported("residual steering on Qwen4 multi-stream hyper-connection models is not supported".into()));
+    }
+    if model.attn_impl == AttnImpl::Flash {
+        return Err(Error::Unsupported("Qwen4 lightning-indexer sparse attention (QSA) uses its own sparse block mask and does not support AttnImpl::Flash".into()));
+    }
+    Ok(())
+}
+
 /// Qwen4 multi-stream decoder forward returning post-`output_hc` `[b * T, hidden_size]`.
 pub(crate) fn forward_hidden(
     model: &LlamaModel,
@@ -332,12 +347,7 @@ pub(crate) fn forward_hidden(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
 ) -> Result<Array> {
-    if model.steer.is_some() {
-        return Err(Error::Unsupported("residual steering on Qwen4 multi-stream hyper-connection models is not supported".into()));
-    }
-    if model.attn_impl == AttnImpl::Flash {
-        return Err(Error::Unsupported("Qwen4 lightning-indexer sparse attention (QSA) uses its own sparse block mask and does not support AttnImpl::Flash".into()));
-    }
+    check_forward_options(model)?;
     if b == 0 || tokens.is_empty() || !tokens.len().is_multiple_of(b) {
         return Err(Error::InvalidArgument(format!("Qwen4 forward: tokens len {} must be positive and divisible by batch {b}", tokens.len())));
     }

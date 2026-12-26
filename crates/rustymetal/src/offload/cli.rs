@@ -152,11 +152,21 @@ pub fn parse_offload_flag(
 
 /// PLE-only offload options shared by training and surgery commands.
 pub fn is_ple_offload_flag(name: &str) -> bool {
+    let name = name.split_once('=').map_or(name, |(flag, _)| flag);
     matches!(name, "--ple" | "--offload")
 }
 
 /// Parse the PLE-only offload flags accepted by training and weight surgery.
-pub fn parse_ple_offload_flag(name: &str, value: &str, opts: &mut OffloadOptions) -> crate::Result<()> {
+pub fn parse_ple_offload_flag(
+    arg: &str, next: impl FnOnce() -> Option<String>, opts: &mut OffloadOptions,
+) -> crate::Result<()> {
+    let (name, value) = match arg.split_once('=') {
+        Some((name, value)) => (name, value.to_owned()),
+        None => (arg, next().filter(|v| !v.starts_with("--")).ok_or_else(|| {
+            crate::Error::InvalidArgument(format!("{arg} requires a value"))
+        })?),
+    };
+    let value = value.as_str();
     if name == "--offload" && !matches!(value, "auto" | "engram" | "none") {
         return Err(crate::Error::InvalidArgument(format!("{name}: expected auto, engram or none, got {value:?}")));
     }

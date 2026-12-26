@@ -52,6 +52,17 @@ pub fn is_gguf_path(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
+pub fn check_gguf_wsp_patch(
+    model_path: &Path, patch: Option<&Path>, offload: &rustymetal::offload::OffloadOptions,
+) {
+    if let Some(patch) = patch && is_gguf_path(model_path) {
+        let header = Gguf::open_header_with_offload(model_path, Device::Cpu, offload).ok();
+        if let Err(e) = rustymetal::wsp::check_wsp_patch_path(model_path, patch, header.as_ref()) {
+            super::die_usage(&e.to_string());
+        }
+    }
+}
+
 pub fn check_config_not_quantized(model_dir: &Path) -> Result<()> {
     let cfg_path = model_dir.join("config.json");
     if !cfg_path.is_file() {

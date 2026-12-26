@@ -53,6 +53,7 @@ pub fn mine_residual_direction_t0(
     target_layer: usize,
     budget: &mut Budget,
     max_records: usize,
+    protected_target: Option<TargetKind>,
 ) -> Result<(Option<Vec<f64>>, usize)> {
     let mined = mine_labeled_contrastive_spans(records, &MineConfig::default())?;
     let d = model.config.hidden_size;
@@ -60,12 +61,17 @@ pub fn mine_residual_direction_t0(
     let mut sum_pos = vec![0.0_f64; d];
     let (mut n_neg, mut n_pos) = (0usize, 0usize);
     let mut used = 0usize;
+    let protected_target = protected_target.filter(|_| model.qwen4.is_some());
+    let mut protected_records = Vec::new();
 
     for rq in mined.queries.iter().take(max_records.max(1)) {
         let rec = &records[rq.rollout_idx];
-        let cost = if rec.is_paired() { 2 } else { 1 };
+        let cost = if rec.is_paired() { 2 } else { 1 } + 2 * usize::from(protected_target.is_some());
         if !budget.take(cost) {
             break;
+        }
+        if protected_target.is_some() {
+            protected_records.push(rec);
         }
         let tap = |tokens| {
             if model.qwen4.is_some() {
@@ -103,16 +109,35 @@ pub fn mine_residual_direction_t0(
     }
     let inv_neg = 1.0_f64 / (n_neg as f64);
     let inv_pos = 1.0_f64 / (n_pos as f64);
-    Ok((
-        Some(
-            sum_neg
-                .iter()
-                .zip(&sum_pos)
-                .map(|(&n, &p)| n * inv_neg - p * inv_pos)
-                .collect(),
-        ),
-        used,
-    ))
+    let mut direction: Vec<_> = sum_neg.iter().zip(&sum_pos)
+        .map(|(&n, &p)| n * inv_neg - p * inv_pos).collect();
+    if let Some(target) = protected_target {
+        let pullback = |tokens, positions: &[usize]| {
+            if target == TargetKind::Attention {
+                rustymetal::qwen4::probe_attention_pullback(model, tokens, target_layer, positions, &direction)
+                    .map(|(_, pull)| pull)
+            } else {
+                rustymetal::qwen4::probe_ffn_pullback(model, tokens, target_layer, positions, &direction)
+            }
+        };
+        let mut pulled = vec![0.0; d];
+        for rec in protected_records {
+            for (tokens, span, weight) in [
+                (rec.neg_tokens(), rec.neg_span, 0.5 * inv_neg),
+                (rec.pos_tokens(), rec.pos_span, 0.5 * inv_pos),
+            ] {
+                let positions = bounded_positions(span.0, span.1);
+                let values = pullback(tokens, &positions)?.try_astype(Dtype::F32)?.to_vec()?;
+                for row in values.chunks_exact(d) {
+                    for (dst, value) in pulled.iter_mut().zip(row) {
+                        *dst += f64::from(*value) * weight;
+                    }
+                }
+            }
+        }
+        direction = pulled;
+    }
+    Ok((Some(direction), used))
 }
 
 pub type NullSpaceOutcome = DualGuardMetrics;
@@ -640,6 +665,7 @@ pub fn map_path1_cli_err(res: Result<()>) -> Result<()> {
                 || msg.starts_with("wsp-unlearn:")
                 || msg.starts_with("wsp-implant:")
                 || msg.starts_with("wsp-probe:")
+                || msg.starts_with("wsp-nullspace: Qwen4 axioms")
                 || msg.starts_with("wsp-ple:") =>
         {
             super::die_usage(&msg)

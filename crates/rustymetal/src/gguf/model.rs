@@ -175,7 +175,7 @@ impl Gguf {
             && self.tensors().iter().all(|t| t.ty.dtype().is_some_and(Dtype::is_float))
             && model.is_dense_float()
         {
-            model.set_qwen4_gguf_identity(self, &self.shard_files, &offload.ple_shards())?;
+            model.set_qwen4_gguf_identity(self, &self.shard_files)?;
         }
         if let Some(store) = &moe_store {
             crate::moe_store::attach_model_lookahead(store, &model);

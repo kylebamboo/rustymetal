@@ -4,6 +4,25 @@ use super::{LoraAdapter, LoraConfig, LoraLayer, Module, Targets};
 use crate::nn::{Config, LlamaModel};
 use crate::{Array, Error, ExecMode, Result};
 
+fn is_routed_target(path: &str, num_experts: usize) -> bool {
+    let path = super::config::canonical_path(path.strip_prefix('^').unwrap_or(path));
+    let Some((prefix, "gate_proj" | "up_proj" | "down_proj")) = path.rsplit_once('.') else {
+        return false;
+    };
+    prefix == "switch_mlp" || prefix.ends_with(".switch_mlp") || prefix.rsplit_once('.')
+        .is_some_and(|(parent, index)| {
+            (parent == "mlp.experts" || parent.ends_with(".mlp.experts"))
+                && super::io::parse_uint(index).is_some_and(|i| i < num_experts)
+        })
+}
+
+pub(in crate::lora) fn check_training_mode(model: &LlamaModel, cfg: &LoraConfig) -> Result<()> {
+    if cfg.routed_experts.is_some() && model.qwen4.is_some() && model.exec_mode != ExecMode::Exact {
+        return Err(Error::InvalidArgument("lora-train: Qwen4 --targets routed-experts requires ExecMode::Exact".into()));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_and_mask(model: &LlamaModel, cfg: &LoraConfig) -> Result<Option<Array>> {
     let Some(selected) = &cfg.routed_experts else { return Ok(None); };
     if !cfg.modules_to_save.is_empty() {
@@ -11,19 +30,14 @@ pub(super) fn validate_and_mask(model: &LlamaModel, cfg: &LoraConfig) -> Result<
             "lora-train: --targets routed-experts forbids --train-norms, --train-lm-head, and --modules-to-save".into(),
         ));
     }
+    let c = model.adapter_config();
+    let moe = c.moe.as_ref().filter(|_| model.gemma4.is_none()).ok_or_else(no_experts)?;
     if cfg.use_dora || !matches!(&cfg.target_modules, Targets::Modules(paths)
-        if !paths.is_empty() && paths.iter().all(|p|
-            ["switch_mlp.gate_proj", "switch_mlp.up_proj", "switch_mlp.down_proj"].iter()
-                .any(|s| p == *s || p.strip_suffix(s).is_some_and(|prefix| prefix.ends_with('.')))))
+        if !paths.is_empty() && paths.iter().all(|p| is_routed_target(p, moe.num_experts)))
     {
         return Err(Error::InvalidArgument(
             "lora-train: --targets routed-experts cannot combine with other targets or trunk modules (adapter config)".into(),
         ));
-    }
-    let c = model.adapter_config();
-    let moe = c.moe.as_ref().filter(|_| model.gemma4.is_none()).ok_or_else(no_experts)?;
-    if model.qwen4.is_some() && model.exec_mode != ExecMode::Exact {
-        return Err(Error::InvalidArgument("lora-train: Qwen4 --targets routed-experts requires ExecMode::Exact".into()));
     }
     if selected.is_empty() {
         return Ok(None);

@@ -525,6 +525,7 @@ pub fn load_trainer_checkpoint(
 
     // 4. Load adapter read-only (does not mutate `model`), restore `seed`, and validate manifest.
     let mut adapter = LoraAdapter::load_inner(dir, model, true)?;
+    super::routed::check_training_mode(model, &adapter.config)?;
     adapter.set_seed(state.seed);
 
     let actual_peft_type = if adapter.is_ia3() { "IA3" } else { "LORA" };

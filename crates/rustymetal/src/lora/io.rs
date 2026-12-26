@@ -436,7 +436,7 @@ impl LoraAdapter {
     }
 }
 
-fn parse_uint(s: &str) -> Option<usize> {
+pub(super) fn parse_uint(s: &str) -> Option<usize> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return None;
     }

@@ -36,6 +36,10 @@ impl Qwen4Env {
     pub(crate) fn new(
         model: &LlamaModel, q4: &Qwen4Extra, tokens: &[u32], b: usize, rope_len: Option<u64>, stop_at: usize,
     ) -> Result<(Self, Array)> {
+        super::check_forward_options(model)?;
+        if tokens.iter().copied().any(crate::vision::media::is_media) {
+            return Err(Error::Unsupported("cacheless Qwen4 does not support media tokens".into()));
+        }
         if b == 0 || tokens.is_empty() || !tokens.len().is_multiple_of(b) {
             return Err(Error::InvalidArgument("cacheless Qwen4 requires non-empty tokens divisible by batch size".into()));
         }

@@ -104,7 +104,8 @@ pub use patch::{
     WSP_SCALES_REQUIRE_SAFETENSORS_ERR, WspPatchKind, WspPatchReport, WspScaleArgs,
     apply_wsp_patch_file, apply_wsp_patch_file_with_opts, apply_wsp_patch_file_with_routed_experts,
     apply_wsp_patch_file_with_scale, apply_wsp_patch_str, apply_wsp_patch_str_with_routed_experts,
-    apply_wsp_routed_experts_only_patch, check_wsp_patch_model_path, parse_wsp_scale_f64, validate_wsp_patch_and_scales,
+    apply_wsp_routed_experts_only_patch, check_wsp_patch_model_path, check_wsp_patch_path,
+    parse_wsp_scale_f64, validate_wsp_patch_and_scales,
 };
 pub use report::{canonical_ops_digest, canonical_patch_digest};
 pub use state::{

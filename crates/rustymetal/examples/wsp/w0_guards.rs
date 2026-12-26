@@ -486,6 +486,15 @@ pub fn capture_fresh_w0_kv_axioms_baseline(
     }))
 }
 
+pub fn check_qwen4_axiom_deltas(model: &LlamaModel, axioms: &[KvAxiomRecord]) -> Result<()> {
+    if model.qwen4.is_some() && axioms.iter().any(|ax| ax.v_delta_f64.is_none()) {
+        return Err(Error::Unsupported(
+            "wsp-nullspace: Qwen4 axioms require explicit v_delta_f64_bits_hex in pre-hc_combine expert-output space".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Read-only preflight validation shared before `W0` capture and inside `run_kv_axioms_edit`.
 pub fn preflight_kv_axioms(
     model: &LlamaModel,
@@ -494,6 +503,7 @@ pub fn preflight_kv_axioms(
     hp: &NullSpaceHyperparams,
 ) -> Result<CovCacheReader> {
     check_predown_axiom_supported(model)?;
+    check_qwen4_axiom_deltas(model, axioms)?;
     hp.validate()?;
     let cov = CovCacheReader::open(cov_path)?;
     let w0_sha = model

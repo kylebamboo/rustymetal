@@ -53,6 +53,7 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
     }
 
     let need_tok = args.corpus.is_some() || args.contrastive_pairs.is_some();
+    super::common::check_gguf_wsp_patch(&args.model, args.wsp_patch.as_deref(), offload);
     let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, need_tok, offload)?;
     if args.save_gguf.is_some() && model.qwen4.is_some() {
         return Err(Error::Unsupported("wsp: merged Qwen4 GGUF export is not supported".into()));
@@ -357,9 +358,10 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
         };
         // 1. Optional `--protect-spans`: mine protected direction and seed layer-level FFN basis BEFORE locating.
         if let Some(prot_recs) = &args.protect_records {
-            let max_prot = (budget.remaining().saturating_sub(4) / 2).max(1);
+            let cost = if model.qwen4.is_some() { 4 } else { 2 };
+            let max_prot = (budget.remaining().saturating_sub(4) / cost).max(1);
             let (d_opt, p_used) =
-                mine_residual_direction_t0(&model, prot_recs, target_layer, &mut budget, max_prot)?;
+                mine_residual_direction_t0(&model, prot_recs, target_layer, &mut budget, max_prot, Some(eff_target))?;
             protect_records_used = p_used;
             if let Some(d_prot) = d_opt {
                 session.seed_protected_ffn_direction(target_layer, &d_prot)?;
@@ -375,10 +377,11 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
             target_layer,
             &mut budget,
             max_contrast,
+            None,
         )?;
         contrastive_records_used = c_used;
         if let Some(mut d_raw) = d_raw_opt
-            && budget.take(if model.qwen4.is_some() && eff_target == TargetKind::Moe { 4 } else { 2 })
+            && budget.take(if model.qwen4.is_some() && eff_target != TargetKind::Attention { 4 } else { 2 })
         {
             let neg_pos = bounded_positions(ref_rec.neg_span.0, ref_rec.neg_span.1);
             let pos_pos = bounded_positions(ref_rec.pos_span.0, ref_rec.pos_span.1);
@@ -501,6 +504,16 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
                     && args.target == TargetKind::Auto
                     && matches!(model.layers[target_layer].mlp, FeedForward::Dense(_)))
             {
+                if model.qwen4.is_some() {
+                    let neg = rustymetal::qwen4::probe_ffn_pullback(
+                        &model, ref_rec.neg_tokens(), target_layer, &neg_pos, &d_raw,
+                    )?;
+                    let pos = rustymetal::qwen4::probe_ffn_pullback(
+                        &model, ref_rec.pos_tokens(), target_layer, &pos_pos, &d_raw,
+                    )?;
+                    d_raw = mean_vec_f64(&neg)?.into_iter().zip(mean_vec_f64(&pos)?)
+                        .map(|(a, b)| (a + b) * 0.5).collect();
+                }
                 if let Ok(d_unit) =
                     session.project_candidate(target_layer, TensorTarget::SharedDown, &d_raw)
                 {

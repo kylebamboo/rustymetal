@@ -105,6 +105,7 @@ impl LoraAdapter {
         let c = &*c;
         super::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
         config.validate(c)?;
+        super::routed::check_training_mode(model, &config)?;
         let mask = super::routed::validate_and_mask(model, &config)?;
         let dev = model.device;
         let key = Key::new(config.seed);

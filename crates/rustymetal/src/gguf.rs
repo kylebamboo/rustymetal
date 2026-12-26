@@ -511,6 +511,13 @@ impl Gguf {
         split::open_gguf_inner(path.as_ref(), device, max, true, None)
     }
 
+    /// Read the model header and tensor directory, honoring external PLE overrides for split GGUFs.
+    pub fn open_header_with_offload(
+        path: impl AsRef<Path>, device: Device, offload: &crate::offload::OffloadOptions,
+    ) -> Result<Gguf> {
+        split::open_gguf_inner(path.as_ref(), device, 0, true, Some(offload))
+    }
+
     pub(crate) fn open_external_header(path: &Path) -> Result<Gguf> {
         split::open_gguf_inner(path, Device::Cpu, 0, true, None)
     }

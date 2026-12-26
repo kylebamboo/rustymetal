@@ -75,6 +75,7 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
         die_usage("--allow-routed-experts requires --wsp-patch");
     }
     if wsp_patch.is_some()
+        && !super::common::is_gguf_path(&model)
         && let Err(e) = check_wsp_patch_model_path(&model)
     {
         die_usage(&e.to_string());
@@ -98,6 +99,7 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
 }
 
 pub fn run(args: &ProbeDepthArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
+    super::common::check_gguf_wsp_patch(&args.model, args.wsp_patch.as_deref(), offload);
     let (mut model, _) = load_wsp_model(&args.model, args.device, false, offload)?;
     if let Some(wp) = args.wsp_patch.as_deref() {
         let _ = apply_wsp_patch_file_with_routed_experts(

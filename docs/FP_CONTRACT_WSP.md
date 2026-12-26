@@ -1261,7 +1261,7 @@ The loader hashes and parses the same byte buffer from one open file.
   `for_each_exact_logits_chunk` normalizes and projects at most 128 rows per chunk. It scores
   next-token `log_softmax_t0` in natural-log units and refuses negative spans starting at `0`.
   `IGD = mean_mid - mean_final` in T0 `f64` (published with `igd_f64_bits_hex`). The flag
-  is set for finite `IGD >= --igd-warn`. The probe rejects Qwen4 before hidden-state tapping.
+  is set for finite `IGD >= --igd-warn`. Qwen4 uses cacheless Exact probes with the head hyper-connection readout.
   Last layer matches cacheless `Exact` `forward` `0-ULP`. Default mid window: `L / 2 .. (7 * L + 9) / 10`.
 - **Closed-form associative writes (`wsp implant`):** Splits target residual perturbation `δ[j] =
   f64::from(h_target[j]) - f64::from(h_ffn[j])` across active routed experts by frozen router gates
@@ -1274,8 +1274,8 @@ The loader hashes and parses the same byte buffer from one open file.
   The Qwen4 row selector hashes forget-side negative-span positions with `PleAddressResolver`
   (`b = 1`, heads `n = 2` and `n = 3` when `ngram_size >= 3`). It excludes rows hit anywhere
   in the retain span records’ positive token sequences for those heads. `--retain-corpus` text
-  verifies covariance provenance. The current CLI loader refuses Qwen4 before damping,
-  and the `unlearn` parser refuses `--ple` and `--offload`. The overlay uses a bounded host
+  verifies covariance provenance. The CLI loader accepts dense float Qwen4 with
+  `--ple` and `--offload`. The overlay uses a bounded host
   `BTreeMap<(u16, u64), f32>` (`<= 65,536` rows). For an offloaded table, apply and LIFO
   rollback hold the `PleStepTicket` mutex and invalidate affected entries in `PleRowCache2Q`.
   `--ple-damp 0.0` zeroes all PLE dtypes (including `Q8_0` and `F8_E4M3`) to canonical `+0.0`;
@@ -1790,9 +1790,31 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
 
 Qwen4 WSP probes use cacheless Exact attention and unfused hyper-connections.
 The last post-block residual read through `head_hc` matches cacheless forward at
-0 ULP. Probes tap the gated attention input before `o_proj` and the routed
-pre-down activations before routing weights. The WSP readout pulls directions
-through the per-stream HC normalizer and read gate, with post-projection
-contributions weighted by `2 * sigmoid(inject[t,s])`. Raw pre-down activations
-remain the inputs to covariance accumulation. External PLE identifies its
-header separately from W0 and streams above 8 GiB using the bounded 128 MiB cache.
+0 ULP. All Qwen4 probe taps are invariant under the surrounding Fast or Exact
+mode. The attention tap computes the gate sigmoid in F32, casts to the attention
+output dtype and multiplies before `o_proj`. The MLP tap exposes routed pre-down
+activations before routing weights and exposes `shared_act` and `shared_gate`
+separately. The shared locator widens both to F64 before multiplying.
+
+The HC write computes sigmoid in F32, casts to the residual dtype, multiplies
+by two, multiplies the block output by that coefficient and adds
+the input residual. The VJP reverses the unfused graph through the head read
+weights and per-stream grouped RMSNorm, then the HC write. The attention VJP
+also reverses the intervening FFN and its HC read and write. The readout seed is
+rounded to F32 then to the readout dtype before broadcasting over rows. Probe
+arrays use Exact reference arithmetic and its existing rounding, FTZ, and
+NaN rules. Locators widen tap and VJP elements to F64, reject nonfinite
+directions and scores, and accumulate in token order before differencing the
+span means. Protected directions are pulled back through the same
+projection-specific graph before MGS. Regime-2 requires an explicit
+`v_delta_f64_bits_hex` in pre-HC expert-output coordinates and uses those bits
+directly. Raw pre-down activations remain the inputs to covariance accumulation.
+PLE identifies the bound table header separately from W0 and streams above
+8 GiB using the bounded 128 MiB cache.
+
+The synthetic F32 directional-slope test compares centered differences at a
+weight perturbation of `0.002` with the two VJP-based locators at absolute
+`5e-4 + 0.01 * |score|` tolerance. The protected readout slope is below
+`5e-4`, and its F64 inner product with the pulled-back protected direction is
+below `1e-12`. The high-leverage synthetic Regime-2 write verifies each
+coordinate of the realized expert-output delta within `3e-7`.

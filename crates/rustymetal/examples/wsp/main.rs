@@ -582,6 +582,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
         }
     }
     if wsp_patch.is_some()
+        && !is_gguf_path(&model)
         && let Err(e) = check_wsp_patch_model_path(&model)
     {
         match e {
@@ -679,20 +680,25 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(sub) = args.first() else {
         die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, discover, cache-prelude, tune-loop, apply-edits, export, or verify-quant)");
     };
+    let ple_command = matches!(sub.as_str(), "edit" | "auto-deloop" | "build-cov" | "unlearn" | "probe-depth" | "implant" | "apply-edits");
+    if ple_command && args[1..].iter().any(|a| a == "-h" || a == "--help") {
+        println!("{HELP}");
+        return Ok(());
+    }
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let mut filtered = Vec::new();
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
-        if rustymetal::offload::cli::is_ple_offload_flag(arg)
-            && matches!(sub.as_str(), "edit" | "auto-deloop" | "build-cov" | "unlearn" | "probe-depth" | "implant" | "apply-edits")
-        {
-            let value = next_val(&mut rest, arg);
-            rustymetal::offload::cli::parse_ple_offload_flag(arg, value, &mut offload)
+        if ple_command && rustymetal::offload::cli::is_ple_offload_flag(arg) {
+            rustymetal::offload::cli::parse_ple_offload_flag(arg, || rest.next().cloned(), &mut offload)
                 .unwrap_or_else(|e| die_usage(&e.to_string()));
         } else {
             filtered.push(arg.clone());
         }
     }
+    rustymetal::offload::cli::validate_cli_combinations(
+        &offload, false, filtered.iter().any(|arg| arg == "--cpu"),
+    ).unwrap_or_else(|e| die_usage(&e));
     match sub.as_str() {
         "-h" | "--help" => {
             println!("{HELP}");

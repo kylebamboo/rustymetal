@@ -258,9 +258,9 @@ pub(crate) mod probe_types;
 
 impl LlamaModel {
     pub(crate) fn set_qwen4_gguf_identity(
-        &mut self, gguf: &crate::gguf::Gguf, shards: &[(std::path::PathBuf, usize)], ple_shards: &[&std::path::Path],
+        &mut self, gguf: &crate::gguf::Gguf, shards: &[(std::path::PathBuf, usize)],
     ) -> crate::Result<()> {
-        self.w0_identity = Some(crate::wsp::W0Identity::from_qwen4_gguf(gguf, self, shards, ple_shards)?);
+        self.w0_identity = Some(crate::wsp::W0Identity::from_qwen4_gguf(gguf, self, shards)?);
         Ok(())
     }
 

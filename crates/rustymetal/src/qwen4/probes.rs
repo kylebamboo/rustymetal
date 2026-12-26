@@ -2,8 +2,8 @@
 
 use super::{Qwen4Env, Qwen4Extra, hc_combine};
 use crate::nn::LlamaModel;
-use crate::nn::probe_types::{MlpActivationKind, MlpActivationTap, gather_leading_rows, push_mlp_tap_arrays};
-use crate::{Array, BinaryOp, Error, Result};
+use crate::nn::probe_types::{MlpActivationTap, gather_leading_rows, push_mlp_tap_arrays};
+use crate::{Array, Error, Result};
 
 fn validate<'a>(
     model: &'a LlamaModel,
@@ -62,7 +62,7 @@ pub fn probe_hidden_states(
     layers.iter().map(|&i| captures[i].clone().ok_or_else(|| Error::Internal("missing Qwen4 hidden capture".into()))).collect()
 }
 
-/// Cacheless Exact routed pre-down activations and gated shared-expert activations.
+/// Cacheless Exact pre-down activations with a separate shared-expert gate.
 pub fn probe_mlp_activations(
     model: &LlamaModel, tokens: &[u32], layers: &[usize], positions: Option<&[usize]>, max_layers_per_pass: usize,
 ) -> Result<Vec<MlpActivationTap>> {
@@ -75,12 +75,7 @@ pub fn probe_mlp_activations(
     let mut captures = vec![None; stop + 1];
     for i in 0..=stop {
         let (next, tap) = env.probe_layer(model, i, &res, layers.contains(&i), i == stop, positions)?;
-        if let Some(mut tap) = tap {
-            if let MlpActivationKind::Moe { shared_act: Some(act), shared_gate, .. } = &mut tap.kind
-                && let Some(gate) = shared_gate.take()
-            {
-                *act = act.try_binary(&gate, BinaryOp::Mul)?;
-            }
+        if let Some(tap) = tap {
             captures[i] = Some(tap);
         }
         if let Some(next) = next {

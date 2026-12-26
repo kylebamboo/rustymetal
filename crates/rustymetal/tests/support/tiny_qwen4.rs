@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use rustymetal::Result;
+use rustymetal::gguf::GgmlType;
 
 pub fn det_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
@@ -18,10 +19,18 @@ pub fn det_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 }
 
 pub fn write(path: &std::path::Path, extra_md: &[(String, rustymetal::gguf::Value)]) -> Result<()> {
-    write_model(path, extra_md, false, 4)
+    write_model(path, extra_md, None, 4)
 }
 
 pub fn write_dense(path: &std::path::Path, experts: usize) -> Result<()> {
+    write_dense_as(path, experts, GgmlType::BF16)
+}
+
+pub fn write_dense_f32(path: &std::path::Path) -> Result<()> {
+    write_dense_as(path, 4, GgmlType::F32)
+}
+
+fn write_dense_as(path: &std::path::Path, experts: usize, dtype: GgmlType) -> Result<()> {
     use rustymetal::gguf::{ArrayValue, Value};
     let mut tokens: Vec<String> = (b'a'..=b'z').map(|b| char::from(b).to_string()).collect();
     tokens.extend((26..64).map(|i| format!("<unused{i}>")));
@@ -31,11 +40,11 @@ pub fn write_dense(path: &std::path::Path, experts: usize) -> Result<()> {
         ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
         ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(Vec::new()))),
     ];
-    write_model(path, &metadata, true, experts)
+    write_model(path, &metadata, Some(dtype), experts)
 }
 
-fn write_model(path: &std::path::Path, extra_md: &[(String, rustymetal::gguf::Value)], dense: bool, experts: usize) -> Result<()> {
-    use rustymetal::gguf::{ArrayValue, GgmlType, Value};
+fn write_model(path: &std::path::Path, extra_md: &[(String, rustymetal::gguf::Value)], dense: Option<GgmlType>, experts: usize) -> Result<()> {
+    use rustymetal::gguf::{ArrayValue, Value};
     use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 
     struct GT {
@@ -45,7 +54,11 @@ fn write_model(path: &std::path::Path, extra_md: &[(String, rustymetal::gguf::Va
         data: Vec<u8>,
     }
     let gt = |name: &str, v: &[f32], shape: &[usize], ty: GgmlType| -> Result<GT> {
-        let ty = if dense && ty.dtype().is_none() { GgmlType::BF16 } else { ty };
+        let ty = match dense {
+            Some(GgmlType::F32) => GgmlType::F32,
+            Some(float) if ty.dtype().is_none() => float,
+            _ => ty,
+        };
         let last = shape.last().copied().unwrap_or(1);
         let data = match ty {
             GgmlType::F32 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
