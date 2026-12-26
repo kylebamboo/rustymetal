@@ -160,43 +160,140 @@ fn sealed_mma_prefill_modes_widths_dtypes_and_fresh_seams() -> Result<()> {
 
 #[test]
 fn sealed_mma_masks_future_nonfinite_k_and_v() -> Result<()> {
-    let d = 64;
-    for (offset, tq, poison) in [(0, 33, 15), (77, 33, 79), (77, 33, 94)] {
-        let end = offset + tq;
-        let q = Array::from_slice(&vec![0.0; tq * d], &[1, 1, tq, d], Device::Gpu)?;
-        for poison_key in [false, true] {
-            let mut c = cache(KvQuant::TqK3V2);
-            if offset > 0 {
-                let prefix = sample(&[1, 1, offset, d], 27, Dtype::F16)?;
-                append(&mut c, &prefix, &prefix)?;
-            }
-            let clean = sample(&[1, 1, tq, d], 32, Dtype::F16)?;
-            let poisoned =
-                Array::from_bits16(&[0x7e01; 64], &[1, 1, 1, d], Dtype::F16, Device::Gpu)?;
-            let poisoned = Array::try_write_slice(&clean, &poisoned, 2, poison - offset)?;
-            let (k, v) = if poison_key {
-                (&poisoned, &clean)
-            } else {
-                (&clean, &poisoned)
-            };
-            let pair = c.append_kv_layer(0, k, v)?;
-            let (k, v) = sealed_pair((&pair.0, &pair.1));
-            let run = |fast| attend(&q, k, v, 0, offset, 0.125, fast, None);
-            let before = poison - offset;
-            assert_parity(
-                &run(true)?.try_slice(2, 0, before)?,
-                &run(false)?.try_slice(2, 0, before)?,
-                1e-4,
-                "future poison",
-            )?;
-            for fast in [false, true] {
-                let bits = run(fast)?.try_slice(2, before, end - offset)?.to_bits()?;
-                assert!(
-                    bits.iter().all(|&b| b == 0x7fc00000),
-                    "fast={fast}, poison={poison}, K={poison_key}"
-                );
+    for (d, q_dtype, kv_dtype, tol) in [
+        (64, Dtype::F32, Dtype::F16, 1e-4),
+        (512, Dtype::F16, Dtype::F16, 1e-3),
+        (512, Dtype::BF16, Dtype::BF16, 1e-2),
+    ] {
+        for (offset, tq, poison) in [(0, 33, 15), (77, 33, 79), (77, 33, 94)] {
+            let end = offset + tq;
+            let q = Array::from_slice(&vec![0.0; tq * d], &[1, 1, tq, d], Device::Gpu)?.try_astype(q_dtype)?;
+            for poison_key in [false, true] {
+                let mut c = cache(KvQuant::TqK3V2);
+                if offset > 0 {
+                    let prefix = sample(&[1, 1, offset, d], 27, kv_dtype)?;
+                    append(&mut c, &prefix, &prefix)?;
+                }
+                let clean = sample(&[1, 1, tq, d], 32, kv_dtype)?;
+                let poison_bits = kv_dtype.store(f32::NAN) as u16 | 1;
+                let poisoned = Array::from_bits16(
+                    &vec![poison_bits; d], &[1, 1, 1, d], kv_dtype, Device::Gpu,
+                )?;
+                let poisoned = Array::try_write_slice(&clean, &poisoned, 2, poison - offset)?;
+                let (k, v) = if poison_key {
+                    (&poisoned, &clean)
+                } else {
+                    (&clean, &poisoned)
+                };
+                let pair = c.append_kv_layer(0, k, v)?;
+                let (k, v) = sealed_pair((&pair.0, &pair.1));
+                let run = |fast| attend(&q, k, v, 0, offset, 0.125, fast, None);
+                let before = poison - offset;
+                assert_parity(
+                    &run(true)?.try_slice(2, 0, before)?,
+                    &run(false)?.try_slice(2, 0, before)?,
+                    tol,
+                    "future poison",
+                )?;
+                for fast in [false, true] {
+                    let bits = run(fast)?.try_slice(2, before, end - offset)?.to_bits()?;
+                    assert!(
+                        bits.iter().all(|&b| b == q_dtype.store(f32::NAN)),
+                        "fast={fast}, poison={poison}, K={poison_key}"
+                    );
+                }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_plane_rejects_independent_append_and_sparse_decode() -> Result<()> {
+    use crate::kvcache::persist::{StateReader, StateWriter};
+    use crate::kvcache::tq4::persist;
+    use crate::kvcache::{DyadicLayerState, DyadicRope, DyadicSparseConfig};
+    use crate::{AttnImpl, ExecMode};
+
+    let (d, len) = (512, 85);
+    let input = sample(&[1, 1, len, d], 19, Dtype::F16)?;
+    let one = input.try_slice(2, 0, 1)?;
+    let weights = Array::from_slice(&vec![1.0; d], &[d], Device::Gpu)?;
+    let update_needed = "shared-plane sealed KV requires Fast Gemma 4 attention";
+    let sparse_error = "dyadic sparse attention does not support shared-plane sealed KV";
+    for half in [0, 64] {
+        let mut c = cache(KvQuant::SealedTq4);
+        let mut divisors = vec![f32::INFINITY; d / 2];
+        divisors[..half].fill(1.0);
+        let (_, pair) = super::super::keqv::try_append(
+            &c, 0, &input, &input, &input, &weights, Some(&divisors), AttnImpl::Exact, true,
+        )?.ok_or_else(|| Error::Internal("expected shared-plane sealed KV".into()))?;
+        c.commit(vec![Some(pair)], vec![None], len);
+        let (k, v) = c.planes(0).ok_or_else(|| Error::Internal("missing sealed planes".into()))?;
+        assert!(matches!(
+            c.attend_window_mode(0, &one, &one, &one, 1.0, 0, AttnImpl::Exact, false),
+            Err(Error::Unsupported(s)) if s == update_needed
+        ));
+        let mut state = DyadicLayerState::try_new(
+            DyadicSparseConfig::new(1), 0, 1, DyadicRope::try_new(d, vec![], false)?,
+        )?;
+        let pos = (len - 1) as u32;
+        assert!(matches!(
+            state.try_decode_metal((k, v), &one, pos, 1.0, ExecMode::Fast),
+            Err(Error::Unsupported(s)) if s == sparse_error
+        ));
+
+        let (k, v) = sealed_pair((k, v));
+        let mut incompatible = v.clone();
+        incompatible.rotary_half = None;
+        let bad_geometry = |v, w| {
+            super::super::attend_impl(&one, k, v, 0, len - 1, 1.0, true, None, None, Some(w))
+        };
+        for (v, w) in [
+            (&incompatible, &weights),
+            (v, &weights.try_slice(0, 0, d - 1)?),
+            (v, &Array::from_slice(&vec![1.0; d], &[d], Device::Cpu)?),
+        ] {
+            assert!(matches!(
+                bad_geometry(v, w),
+                Err(Error::InvalidArgument(s)) if s == "sealed KV attention shape or dtype mismatch"
+            ));
+        }
+        let limit = crate::eval::fast_attn::T1_LOGICAL_ENDPOINT_MAX;
+        assert!(matches!(
+            super::super::keqv::attend_donor(
+                &one, &KvPlane::Sealed(k.clone()), &KvPlane::Sealed(v.clone()), 0, limit as usize, true, &weights,
+            ),
+            Err(Error::Unsupported(s)) if s == format!("attention logical endpoint {} exceeds T1 limit {limit}", limit + 1)
+        ));
+
+        let mut writer = StateWriter::new(Vec::new());
+        persist::write_sealed(&mut writer, k, v, len)?;
+        let (bytes, _) = writer.finish()?;
+        let mut reader = StateReader::new(bytes.as_slice());
+        assert_eq!(reader.u8()?, persist::TAG_SEALED);
+        let (k, v) = persist::read_sealed(&mut reader, Device::Cpu, Some(KvQuant::SealedTq4), len, false)?;
+        reader.finish()?;
+        assert!(matches!(
+            state.try_decode(&k, &v, pos, &vec![0.0; d]),
+            Err(Error::Unsupported(s)) if s == sparse_error
+        ));
+        if half != 0 {
+            let (k, v) = sealed_pair((&k, &v));
+            let (mut k, mut v) = (k.clone(), v.clone());
+            k.rotary_half = None;
+            v.rotary_half = None;
+            assert!(matches!(
+                state.try_decode(&KvPlane::Sealed(k), &KvPlane::Sealed(v), pos, &vec![0.0; d]),
+                Err(Error::InvalidArgument(s)) if s == "dyadic sealed KV prefix or geometry mismatch"
+            ));
+        }
+        let mut reader = StateReader::new(bytes.as_slice());
+        assert_eq!(reader.u8()?, persist::TAG_SEALED);
+        assert!(matches!(
+            persist::read_sealed(&mut reader, Device::Cpu, Some(KvQuant::SealedTq4), len, true),
+            Err(Error::Format(s)) if s == format!("KV state: {sparse_error}")
+        ));
     }
     Ok(())
 }
@@ -237,33 +334,35 @@ fn sealed_multisplit_ignores_empty_rows_and_canonicalizes_poisoned_meta() -> Res
 
 #[test]
 fn sealed_split_and_mma_preserve_dense_sink_isolation_to_bits() -> Result<()> {
-    let (d, tk) = (512, 600);
-    let zeros = Array::from_slice(&vec![0.0; tk * d], &[1, 1, tk, d], Device::Gpu)?;
-    for first in [8192.0f32, f32::INFINITY] {
-        let mut data = vec![0.0; tk * d];
-        data[0] = first;
-        data[1] = 1.0 / 4096.0;
-        let v = Array::from_slice(&data, zeros.shape(), Device::Gpu)?.try_astype(Dtype::BF16)?;
-        let mut c = cache(KvQuant::TqK4V2);
-        append(&mut c, &zeros.try_astype(Dtype::BF16)?, &v)?;
-        let (k, v) = sealed_pair(
-            c.planes(0)
-                .ok_or_else(|| Error::Internal("missing test planes".into()))?,
-        );
-        for tq in [1, 17, 33] {
-            let q = zeros.try_slice(2, 0, tq)?;
-            let offset = tk - tq;
-            let mut data_rel = vec![0.0; tq * tk];
-            for r in 0..tq {
-                data_rel[r * tk + offset + r] = 150.0;
-            }
-            let rel = Array::from_slice(&data_rel, &[1, 1, tq, tk], Device::Gpu)?;
-            for fast in [false, true] {
-                let got = attend(&q, k, v, 0, offset, 1.0, fast, Some(&rel))?.to_bits()?;
-                let expected = (0..tq)
-                    .flat_map(|_| data[..d].iter().map(|x| x.to_bits()))
-                    .collect::<Vec<_>>();
-                assert_eq!(got, expected, "V[0]={first}, Tq={tq}, fast={fast}");
+    for d in WIDTHS {
+        let tk = 600;
+        let zeros = Array::from_slice(&vec![0.0; tk * d], &[1, 1, tk, d], Device::Gpu)?;
+        for first in [8192.0f32, f32::INFINITY] {
+            let mut data = vec![0.0; tk * d];
+            data[0] = first;
+            data[1] = 1.0 / 4096.0;
+            let v = Array::from_slice(&data, zeros.shape(), Device::Gpu)?.try_astype(Dtype::BF16)?;
+            let mut c = cache(KvQuant::TqK4V2);
+            append(&mut c, &zeros.try_astype(Dtype::BF16)?, &v)?;
+            let (k, v) = sealed_pair(
+                c.planes(0)
+                    .ok_or_else(|| Error::Internal("missing test planes".into()))?,
+            );
+            for tq in [1, 17, 33] {
+                let q = zeros.try_slice(2, 0, tq)?;
+                let offset = tk - tq;
+                let mut data_rel = vec![0.0; tq * tk];
+                for r in 0..tq {
+                    data_rel[r * tk + offset + r] = 150.0;
+                }
+                let rel = Array::from_slice(&data_rel, &[1, 1, tq, tk], Device::Gpu)?;
+                for fast in [false, true] {
+                    let got = attend(&q, k, v, 0, offset, 1.0, fast, Some(&rel))?.to_bits()?;
+                    let expected = (0..tq)
+                        .flat_map(|_| data[..d].iter().map(|x| x.to_bits()))
+                        .collect::<Vec<_>>();
+                    assert_eq!(got, expected, "D={d}, V[0]={first}, Tq={tq}, fast={fast}");
+                }
             }
         }
     }
@@ -316,12 +415,12 @@ fn sealed_pipeline_geometry_and_dispatch_limits() -> Result<()> {
             (
                 "decode",
                 &["f16", "bf16", "f32_kvf16", "f32_kvbf16"][..],
-                sealed_attention_threads(true, d, 16),
+                sealed_attention_threads(true, 16),
             ),
             (
                 "prefill",
                 &["f16", "bf16", "f32_kvf16", "f32_kvbf16"][..],
-                sealed_attention_threads(true, d, 17),
+                sealed_attention_threads(true, 17),
             ),
             ("merge", &["f16", "bf16", "f32"][..], SEALED_MERGE_THREADS),
         ] {
@@ -379,8 +478,8 @@ fn sealed_dispatch_occupancy_static_table() {
         (256, 32, 8, 5, 8191, (decode, 2, 4, 2048)),
         (512, 32, 2, 1, 8191, (decode, 1, 8, 1024)),
         (512, 32, 2, 1, 599, (decode, 1, 5, 128)),
-        (64, 8, 2, 17, 0, (prefill, 32, 1, 256)),
-        (128, 32, 8, 33, 77, (prefill, 32, 1, 256)),
+        (64, 8, 2, 17, 0, (prefill, 16, 1, 256)),
+        (128, 32, 8, 33, 77, (prefill, 16, 1, 256)),
         (256, 32, 8, 64, 0, (prefill, 8, 1, 256)),
         (512, 32, 2, 129, 512, (prefill, 8, 1, 256)),
     ] {

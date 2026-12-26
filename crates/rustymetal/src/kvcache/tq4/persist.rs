@@ -351,7 +351,7 @@ pub(crate) fn write_sealed<W: Write>(
 }
 
 pub(crate) fn read_sealed<R: Read>(
-    r: &mut StateReader<R>, device: Device, quant: Option<KvQuant>, len: usize,
+    r: &mut StateReader<R>, device: Device, quant: Option<KvQuant>, len: usize, dyadic_sparse: bool,
 ) -> Result<KvLayer> {
     use reference::tq4::{SEAL_ROWS, SINK_ROWS, TAIL_ROWS};
     let bad = || Error::Format("KV state: invalid sealed profile or plane geometry".into());
@@ -369,6 +369,9 @@ pub(crate) fn read_sealed<R: Read>(
         tag if tag == vw as u8 | 0x80 && kw == vw => Some(r.usize()?),
         _ => return Err(bad()),
     };
+    if rotary_half.is_some() && dyadic_sparse {
+        return Err(Error::Format("KV state: dyadic sparse attention does not support shared-plane sealed KV".into()));
+    }
     let mut take = |width: reference::tq4::CodeWidth, alias: Option<&super::sealed::SealedPlane>|
         -> Result<super::sealed::SealedPlane> {
         let mut read = |rows| r.sealed_array(device, rows)?.ok_or_else(bad);

@@ -1,7 +1,8 @@
 // Each SIMD group owns an 8x8 score or value tile_id. Stream one H64
 // channel tile at a time, staging K/V once per token tile for all query rows.
 constant uint T1_SEAL_D_TILE = 64u;
-constant uint T1_SEAL_K_TILE = 8u;
+template <typename S, uint BQ>
+constant uint T1_SEAL_QK_KEYS = (BQ == 16u ? 32u : 64u) / (sizeof(S) / 2u);
 
 template <typename S, typename T, uint D, uint NT, uint KT>
 static inline __attribute__((always_inline)) void t1_prefill_stage(
@@ -45,18 +46,29 @@ static inline __attribute__((always_inline)) void t1_prefill_rotate_q(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// Keep QK and PV in separate compiler register-allocation scopes from the output accumulator.
 template <typename S, typename Q, typename T, uint D, uint BQ, uint SG, bool PACKED>
-static inline __attribute__((always_inline)) void t1_prefill_qk(
+static __attribute__((noinline)) void t1_prefill_qk(
     device const Q* q, device const S* query, device const T* dense, device const uint* codes, device const half* meta,
-    threadgroup S* work, threadgroup S* qrot, threadgroup float* scores,
+    threadgroup S* work, threadgroup S* qtile, threadgroup float* scores,
     ulong row_base, uint rows, uint block, uint end, uint kv, bool raw, uint sg,
     uint tid, uint fm, uint fn, constant RxSealedAttn& p
 ) {
     constexpr uint G = D / 64u;
-    constexpr bool LOCAL_Q = D == 64u;
-    constexpr uint K_TILE = sizeof(S) == 2u ? 16u : 8u;
+    constexpr uint K_TILE = T1_SEAL_QK_KEYS<S, BQ>;
     for (uint g = 0; g < G; ++g) {
         const uint kg = PACKED ? t1_seal_kgroup(g, G, p.shared) : g;
+        if (D != 64u) {
+            for (uint i = tid; i < BQ * 16u; i += SG * 32u) {
+                const uint r = i / 16u;
+                const ulong at = (row_base + r) * D + g * 64u + (i % 16u) * 4u;
+                float4 value(0.0f);
+                if (r < rows)
+                    value = PACKED ? t1_seal_load4(query, at) : t1_seal_load4(q, at);
+                reinterpret_cast<threadgroup vec<S, 4>*>(qtile)[i] = vec<S, 4>(value);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         for (uint k0 = 0; block + k0 < end; k0 += K_TILE) {
             t1_prefill_stage<S, T, D, SG * 32u, K_TILE>(work, dense, codes, meta, block + k0,
                 end, kv, p.kb, PACKED, raw, tid, kg, p);
@@ -70,13 +82,8 @@ static inline __attribute__((always_inline)) void t1_prefill_qk(
                 for (uint c = 0; c < 64u; c += 8u) {
                     simdgroup_matrix<S, 8, 8> kmat, qm;
                     simdgroup_load(kmat, work + tile_id % KT * 8u * 64u + c, 64u, ulong2(0, 0), true);
-                    if (PACKED) {
-                        if (LOCAL_Q) simdgroup_load(qm, qrot + r0 * D + g * 64u + c, D);
-                        else {
-                            const ulong at = (row_base + r0 + fm) * D + g * 64u + c + fn;
-                            qm.thread_elements()[0] = r0 + fm < rows ? query[at] : S(0.0f);
-                            qm.thread_elements()[1] = r0 + fm < rows ? query[at + 1ul] : S(0.0f);
-                        }
+                    if (PACKED || D != 64u) {
+                        simdgroup_load(qm, qtile + r0 * 64u + c, 64u);
                     } else {
                         const uint r = r0 + fm;
                         const ulong at = (row_base + r) * D + g * 64u + c + fn;
@@ -120,7 +127,7 @@ static inline __attribute__((always_inline)) simdgroup_float8x8 t1_prefill_pv(
 }
 
 template <typename S, typename T, uint D, uint BQ, uint SG, bool PACKED>
-static inline __attribute__((always_inline)) void t1_prefill_value(
+static __attribute__((noinline)) void t1_prefill_value(
     device const T* dense, device const uint* codes, device const half* meta,
     threadgroup S* work, threadgroup const float* scores, threadgroup const float4* stats,
     uint block, uint end, uint kv, uint group, bool raw, uint sg, uint tid,
@@ -150,166 +157,142 @@ static inline __attribute__((always_inline)) void t1_prefill_value(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <typename Q, typename T, typename S, uint D, uint BR, uint BQ, uint OG>
+template <typename Q, typename T, typename S, uint D, uint BQ>
 static inline void t1_sealed_prefill(
     device const Q* q, device const T* ks, device const uint* kq, device const half* km,
     device const half* kmean, device const T* kt, device const T* vs, device const uint* vq,
     device const half* vm, device const half* vmean, device const T* vt, device const float* rel,
     device Q* y, constant RxSealedAttn& p, device const T* fresh_k, device const T* fresh_v,
     device const float* wk, device const S* query,
-    uint3 tg, uint sg, uint lane, threadgroup float* work, threadgroup S* qrot,
-    threadgroup float* scores, threadgroup float4* stats, threadgroup float2* scales, threadgroup float2* dense_mem, threadgroup float2* rot_mem
+    uint3 tg, uint sg, uint lane, threadgroup float* work, threadgroup float* qtile,
+    threadgroup float* scores, threadgroup float4* stats, threadgroup float2* scales
 ) {
-    constexpr uint G = D / 64u, SG = (BR / 8u) * G, NT = SG * 32u;
+    constexpr uint G = D / 64u, SG = 8u, NT = SG * 32u;
     const uint slots = p.h / p.hkv * p.tq, kv = tg.y, g = sg % G, tid = sg * 32u + lane;
     const uint fm = ((lane >> 4u) & 1u) * 4u + ((lane >> 1u) & 3u);
     const uint fn = ((lane >> 3u) & 1u) * 4u + (lane & 1u) * 2u;
-    const uint r0 = sg / G * 8u, qr = r0 + fm;
-    const uint g0 = G == OG ? 0u : tg.z * OG;
+    const uint qr = sg / G * 8u + fm;
     const uint vg = t1_seal_vgroup(g, G, p.shared), packed_d = t1_seal_groups(G, p.shared) * 64u;
-    constexpr bool LOCAL_Q = D == 64u;
-    for (uint wave = 0; wave < BR; wave += BQ) {
-        const uint slot0 = tg.x * BR + wave;
-        if (slot0 >= slots) break;
-        const uint rows = min(BQ, slots - slot0);
-        const ulong row_base = ulong(kv) * slots + slot0;
-        uint first = p.offset + p.tq, last = p.offset;
-        for (uint r = 0; r < rows; ++r) {
-            const uint at = p.offset + (slot0 + r) % p.tq;
-            first = min(first, at);
-            last = max(last, at);
-        }
-        if (LOCAL_Q)
-            t1_prefill_rotate_q<Q, S, D, BQ, NT>(qrot, q, wk, row_base, rows, kv, tid, 0u, G, p);
-        if (tid < BQ) stats[tid] = float4(0.0f, p.rel_width != 0u ? 1.0f : 0.0f, 0.0f, 0.0f);
-        for (uint i = tid; i < BQ * OG * 32u; i += NT) dense_mem[i] = rot_mem[i] = float2(0.0f);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint block = 0u; block <= last; ) {
-            const bool packed = block >= 16ul && block < 16ul + p.sealed;
-            const bool fresh = packed && p.fresh_start != 0u && block >= p.fresh_start;
-            const uint span = block == 0u ? 16u : 64u;
-            const uint end = block + min(span, (last + 1u) - block);
-            const ulong mean = packed ? (ulong(kv) * p.mean_capacity + (block - 16ul) / 64ul) * packed_d : 0ul;
-            for (uint pass = 0u; pass < (fresh ? 2u : 1u); ++pass) {
-                const bool raw = fresh && pass == 0u, use_packed = packed && !raw;
-                if (fresh && (raw ? first + 1u >= end && end - block == span : end - block < span)) continue;
-                if (use_packed)
-                    t1_prefill_qk<S, Q, T, D, BQ, SG, true>(q, query, kt, kq, km, reinterpret_cast<threadgroup S*>(work),
-                        qrot, scores, row_base, rows, block, end, kv, raw, sg, tid, fm, fn, p);
-                else
-                    t1_prefill_qk<float, Q, T, D, BQ, SG, false>(q, nullptr, raw ? fresh_k : block == 0ul ? ks : kt,
-                        kq, km, work, work, scores, row_base, rows, block, end, kv, raw, sg, tid, fm, fn, p);
-                for (uint r = sg; r < BQ; r += SG) {
-                    const uint at = p.offset + (slot0 + r) % p.tq;
-                    const ulong qrow = row_base + r;
-                    const bool enabled = r < rows && block <= at && (!fresh || raw == (at + 1u - block < span));
-                    const uint len = enabled ? uint(min(at + 1u, end) - block) : 0u;
-                    float4 st = stats[r];
-                    float bias = 0.0f;
-                    if (use_packed && enabled) {
-                        for (uint c = lane * 4u; c < D; c += 128u) {
-                            const float4 qr0 = t1_seal_load4(q, qrow * D + c);
-                            const uint kc = t1_seal_kgroup(c / 64u, G, p.shared) * 64u + c % 64u;
-                            bias += dot(t1_seal_fold(qr0, wk, c / 64u, lane & 15u, G, p.shared),
-                                t1_seal_load4(kmean, mean + kc));
-                        }
-                        bias = simd_sum(bias);
+    const uint slot0 = tg.x * BQ;
+    const uint rows = min(BQ, slots - slot0);
+    const ulong row_base = ulong(kv) * slots + slot0;
+    uint first = p.offset + p.tq, last = p.offset;
+    for (uint r = 0; r < rows; ++r) {
+        const uint at = p.offset + (slot0 + r) % p.tq;
+        first = min(first, at);
+        last = max(last, at);
+    }
+    if (D == 64u)
+        t1_prefill_rotate_q<Q, S, D, BQ, NT>(reinterpret_cast<threadgroup S*>(qtile),
+            q, wk, row_base, rows, kv, tid, 0u, G, p);
+    if (tid < BQ) stats[tid] = float4(0.0f, p.rel_width != 0u ? 1.0f : 0.0f, 0.0f, 0.0f);
+    // A lane owns two elements in each eight-column fragment of its H64 group.
+    float2 out_sum[8];
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) out_sum[i] = float2(0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint block = 0u; block <= last; ) {
+        const bool packed = block >= 16ul && block < 16ul + p.sealed;
+        const bool fresh = packed && p.fresh_start != 0u && block >= p.fresh_start;
+        const uint span = block == 0u ? 16u : 64u;
+        const uint end = block + min(span, (last + 1u) - block);
+        const ulong mean = packed ? (ulong(kv) * p.mean_capacity + (block - 16ul) / 64ul) * packed_d : 0ul;
+        for (uint pass = 0u; pass < (fresh ? 2u : 1u); ++pass) {
+            const bool raw = fresh && pass == 0u, use_packed = packed && !raw;
+            if (fresh && (raw ? first + 1u >= end && end - block == span : end - block < span)) continue;
+            if (use_packed)
+                t1_prefill_qk<S, Q, T, D, BQ, SG, true>(q, query, kt, kq, km, reinterpret_cast<threadgroup S*>(work),
+                    reinterpret_cast<threadgroup S*>(qtile), scores, row_base, rows, block, end, kv, raw, sg, tid, fm, fn, p);
+            else
+                t1_prefill_qk<float, Q, T, D, BQ, SG, false>(q, nullptr, raw ? fresh_k : block == 0ul ? ks : kt,
+                    kq, km, work, qtile, scores, row_base, rows, block, end, kv, raw, sg, tid, fm, fn, p);
+            for (uint r = sg; r < BQ; r += SG) {
+                const uint at = p.offset + (slot0 + r) % p.tq;
+                const ulong qrow = row_base + r;
+                const bool enabled = r < rows && block <= at && (!fresh || raw == (at + 1u - block < span));
+                const uint len = enabled ? uint(min(at + 1u, end) - block) : 0u;
+                float4 st = stats[r];
+                float bias = 0.0f;
+                if (use_packed && enabled) {
+                    for (uint c = lane * 4u; c < D; c += 128u) {
+                        const float4 qr0 = t1_seal_load4(q, qrow * D + c);
+                        const uint kc = t1_seal_kgroup(c / 64u, G, p.shared) * 64u + c % 64u;
+                        bias += dot(t1_seal_fold(qr0, wk, c / 64u, lane & 15u, G, p.shared),
+                            t1_seal_load4(kmean, mean + kc));
                     }
-                    const bool v0 = lane < len, v1 = lane + 32u < len;
-                    const float low = -3.402823466e+38f;
-                    float x = low, z = low;
-                    if (v0) {
-                        x = p.scale * (scores[r * 64u + lane] + bias);
-                        if (p.rel_width != 0u) x += rel[qrow * p.rel_width + min(at - block - lane, p.rel_width - 1u)];
-                    }
-                    if (v1) {
-                        z = p.scale * (scores[r * 64u + lane + 32u] + bias);
-                        if (p.rel_width != 0u) z += rel[qrow * p.rel_width + min(at - block - lane - 32u, p.rel_width - 1u)];
-                    }
-                    const bool bad = st.z != 0.0f || simd_any((v0 && !t1_seal_finite(x)) || (v1 && !t1_seal_finite(z)));
-                    const float peak = simd_max(max(x, z));
-                    const float next = st.y == 0.0f ? peak : max(st.x, peak);
-                    const float a = len == 0u ? 1.0f : st.y == 0.0f ? 0.0f : t1_seal_alpha(st.x, next);
-                    const float w0 = v0 && !bad ? t1_seal_alpha(x, next) : 0.0f;
-                    const float w1 = v1 && !bad ? t1_seal_alpha(z, next) : 0.0f;
-                    scores[r * 64u + lane] = w0;
-                    scores[r * 64u + lane + 32u] = w1;
-                    const float mass = simd_sum(w0 + w1);
-                    if (lane == 0u) {
-                        scales[r] = float2(a, mass);
-                        stats[r] = len == 0u ? float4(st.xyz, 0.0f)
-                            : float4(next, st.y * a + mass, float(bad), bad ? 0.0f : float(len));
-                    }
+                    bias = simd_sum(bias);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint group = g0; group < g0 + OG; ++group) {
-                    if (use_packed)
-                        t1_prefill_value<S, T, D, BQ, SG, true>(vt, vq, vm, reinterpret_cast<threadgroup S*>(work),
-                            scores, stats, block, end, kv, t1_seal_vgroup(group, G, p.shared), raw, sg, tid, fm, fn, p);
-                    else
-                        t1_prefill_value<float, T, D, BQ, SG, false>(raw ? fresh_v : block == 0ul ? vs : vt,
-                            vq, vm, work, scores, stats, block, end, kv, group, raw, sg, tid, fm, fn, p);
-                    if (g == group && qr < rows && stats[qr].w != 0.0f) {
-                        const float2 sc = scales[qr];
-                        #pragma unroll
-                        for (uint i = 0; i < 8u; ++i) {
-                            const uint c = i * 8u + fn;
-                            const float2 v(work[qr * 64u + c], work[qr * 64u + c + 1u]);
-                            const uint cell = (qr * OG + (g - g0)) * 32u + i * 4u + fn / 2u;
-                            float2 dense = dense_mem[cell], rot = rot_mem[cell];
-                            if (sc.x != 1.0f) {
-                                dense *= sc.x;
-                                rot *= sc.x;
-                            }
-                            if (use_packed) {
-                                const ulong m = mean + vg * 64u + c;
-                                dense += sc.y * float2(float(vmean[m]), float(vmean[m + 1ul]));
-                                rot += v;
-                            } else {
-                                dense += v;
-                            }
-                            dense_mem[cell] = dense;
-                            rot_mem[cell] = rot;
-                        }
+                const bool v0 = lane < len, v1 = lane + 32u < len;
+                const float low = -3.402823466e+38f;
+                float x = low, z = low;
+                if (v0) {
+                    x = p.scale * (scores[r * 64u + lane] + bias);
+                    if (p.rel_width != 0u) x += rel[qrow * p.rel_width + min(at - block - lane, p.rel_width - 1u)];
+                }
+                if (v1) {
+                    z = p.scale * (scores[r * 64u + lane + 32u] + bias);
+                    if (p.rel_width != 0u) z += rel[qrow * p.rel_width + min(at - block - lane - 32u, p.rel_width - 1u)];
+                }
+                const bool bad = st.z != 0.0f || simd_any((v0 && !t1_seal_finite(x)) || (v1 && !t1_seal_finite(z)));
+                const float peak = simd_max(max(x, z));
+                const float next = st.y == 0.0f ? peak : max(st.x, peak);
+                const float a = len == 0u ? 1.0f : st.y == 0.0f ? 0.0f : t1_seal_alpha(st.x, next);
+                const float w0 = v0 && !bad ? t1_seal_alpha(x, next) : 0.0f;
+                const float w1 = v1 && !bad ? t1_seal_alpha(z, next) : 0.0f;
+                scores[r * 64u + lane] = w0;
+                scores[r * 64u + lane + 32u] = w1;
+                const float mass = simd_sum(w0 + w1);
+                if (lane == 0u) {
+                    scales[r] = float2(a, mass);
+                    stats[r] = len == 0u ? float4(st.xyz, 0.0f)
+                        : float4(next, st.y * a + mass, float(bad), bad ? 0.0f : float(len));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint group = 0; group < G; ++group) {
+                if (use_packed)
+                    t1_prefill_value<S, T, D, BQ, SG, true>(vt, vq, vm, reinterpret_cast<threadgroup S*>(work),
+                        scores, stats, block, end, kv, t1_seal_vgroup(group, G, p.shared), raw, sg, tid, fm, fn, p);
+                else
+                    t1_prefill_value<float, T, D, BQ, SG, false>(raw ? fresh_v : block == 0ul ? vs : vt,
+                        vq, vm, work, scores, stats, block, end, kv, group, raw, sg, tid, fm, fn, p);
+                if (use_packed) {
+                    const uint vg = t1_seal_vgroup(group, G, p.shared);
+                    for (uint i = tid; i < BQ * 16u; i += NT) {
+                        threadgroup float4& x = reinterpret_cast<threadgroup float4*>(work)[i];
+                        x = t1_seal_rotate(x, lane & 15u, t1_seal_mask(p.layer, kv, vg, p.shared == 0u), true);
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
+                if (g == group && qr < rows && stats[qr].w != 0.0f) {
+                    const float2 sc = scales[qr];
+                    #pragma unroll
+                    for (uint i = 0; i < 8u; ++i) {
+                        const uint c = i * 8u + fn;
+                        const float2 v(work[qr * 64u + c], work[qr * 64u + c + 1u]);
+                        float2 dense = out_sum[i];
+                        if (sc.x != 1.0f) dense *= sc.x;
+                        if (use_packed) {
+                            const ulong m = mean + vg * 64u + c;
+                            dense += sc.y * float2(float(vmean[m]), float(vmean[m + 1ul]));
+                        }
+                        out_sum[i] = dense + v;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            block = end;
         }
-        for (uint group = g0; group < g0 + OG; ++group) {
-            if (g == group && qr < rows) {
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    const uint c = qr * 64u + i * 8u + fn;
-                    const uint cell = (qr * OG + (g - g0)) * 32u + i * 4u + fn / 2u;
-                    const float2 rt = rot_mem[cell];
-                    work[c] = rt.x;
-                    work[c + 1u] = rt.y;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = tid; i < BQ * 16u; i += NT) {
-                threadgroup float4& x = reinterpret_cast<threadgroup float4*>(work)[i];
-                x = t1_seal_rotate(i / 16u < rows ? x : float4(0.0f), lane & 15u,
-                    t1_seal_mask(p.layer, kv, t1_seal_vgroup(group, G, p.shared), p.shared == 0u), true);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (g == group && qr < rows) {
-                const float4 st = stats[qr];
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    const uint c = i * 8u + fn, from = qr * 64u + c;
-                    const ulong at = (row_base + qr) * D + group * 64u + c;
-                    const uint cell = (qr * OG + (g - g0)) * 32u + i * 4u + fn / 2u;
-                    const float2 dense = dense_mem[cell];
-                    const float2 out = st.z != 0.0f ? float2(as_type<float>(0x7fc00000u))
-                        : (dense + float2(work[from], work[from + 1u])) / st.y;
-                    t1_seal_store(y, rel, at, out.x, p.gated != 0u);
-                    t1_seal_store(y, rel, at + 1ul, out.y, p.gated != 0u);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        block = end;
+    }
+    if (qr < rows) {
+        const float4 st = stats[qr];
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            const uint c = i * 8u + fn;
+            const ulong at = (row_base + qr) * D + g * 64u + c;
+            const float2 out = st.z != 0.0f ? float2(as_type<float>(0x7fc00000u)) : out_sum[i] / st.y;
+            t1_seal_store(y, rel, at, out.x, p.gated != 0u);
+            t1_seal_store(y, rel, at + 1ul, out.y, p.gated != 0u);
         }
     }
 }
@@ -353,24 +336,19 @@ RX_T1_SEALED_QROT(512, bfloat, bf16)
 RX_T1_SEALED_QROT(512, float, f32)
 
 #define RX_T1_SEALED_PREFILL(D, Q, T, S) \
-[[kernel, max_total_threads_per_threadgroup(D == 128 || D == 512 ? 256 : 128)]] \
+[[kernel, max_total_threads_per_threadgroup(256)]] \
 void t1_tq4_sealed_prefill_d##D##_##S(RX_T1_SEALED_ARGS(Q, T)) { \
     using Stage = T1SealStage<Q>::type; \
-    constexpr uint BR = D <= 128 ? 32u : 8u; \
-    constexpr uint BQ = 8u; \
-    constexpr uint OG = D == 64 ? 1u : 2u; \
-    constexpr bool LOCAL_Q = D == 64u; \
-    constexpr uint W = BQ > T1_SEAL_K_TILE ? BQ : T1_SEAL_K_TILE; \
+    constexpr uint BQ = D <= 128 ? 16u : 8u; \
+    constexpr uint W = T1_SEAL_QK_KEYS<float, BQ>; \
     threadgroup float4 work[W * 64u / 4u]; \
-    threadgroup vec<Stage, 4> qrot[LOCAL_Q ? BQ * D / 4u : 1u]; \
+    threadgroup float4 qtile[BQ * 64u / 4u]; \
     threadgroup float scores[BQ * 64u]; \
     threadgroup float4 stats[BQ]; \
     threadgroup float2 scales[BQ]; \
-    threadgroup float2 dense_mem[BQ * OG * 32u]; \
-    threadgroup float2 rot_mem[BQ * OG * 32u]; \
-    t1_sealed_prefill<Q, T, Stage, D, BR, BQ, OG>(q, ks, kq, km, kmean, kt, vs, vq, vm, vmean, vt, \
+    t1_sealed_prefill<Q, T, Stage, D, BQ>(q, ks, kq, km, kmean, kt, vs, vq, vm, vmean, vt, \
         rel, y, p, fresh_k, fresh_v, wk, reinterpret_cast<device const Stage*>(part), \
         tg, sg, lane, reinterpret_cast<threadgroup float*>(work), \
-        reinterpret_cast<threadgroup Stage*>(qrot), scores, stats, scales, dense_mem, rot_mem); \
+        reinterpret_cast<threadgroup float*>(qtile), scores, stats, scales); \
 }
 RX_T1_SEALED_ALL(RX_T1_SEALED_PREFILL)

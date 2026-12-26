@@ -104,6 +104,9 @@ impl<'a> Rows<'a> {
         let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (k, v) else {
             return Err(unsupported());
         };
+        if k.rotary_half.is_some() || v.rotary_half.is_some() {
+            return Err(Error::Unsupported("dyadic sparse attention does not support shared-plane sealed KV".into()));
+        }
         if k.sinks.device() != device || v.sinks.device() != device {
             return Err(unsupported());
         }
@@ -111,7 +114,10 @@ impl<'a> Rows<'a> {
             || k.tail_len != v.tail_len
             || !k.sealed_len.is_multiple_of(SEAL_ROWS)
             || len.saturating_sub(SINK_ROWS) != k.sealed_len + k.tail_len
-            || [k, v].iter().any(|p| p.sinks.shape() != [1, state.routes.len(), SINK_ROWS, state.rope.dim])
+            || [k, v].iter().any(|p| {
+                p.sinks.shape() != [1, state.routes.len(), SINK_ROWS, state.rope.dim]
+                    || p.blk_mean.shape().get(3) != Some(&state.rope.dim)
+            })
         {
             return Err(Error::InvalidArgument("dyadic sealed KV prefix or geometry mismatch".into()));
         }

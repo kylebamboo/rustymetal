@@ -531,7 +531,7 @@ impl KvCache {
                 }
                 match tag {
                     super::tq4::persist::TAG_SEALED if version == 3 =>
-                        v.push(Some(super::tq4::persist::read_sealed(r, device, quant, len)?)),
+                        v.push(Some(super::tq4::persist::read_sealed(r, device, quant, len, self.config.dyadic_sparse.is_some())?)),
                     0 if len > 0 && self.slot_layout(i).ring > 0 => {
                         return Err(Error::Format("KV state: missing SWA ring plane".into()));
                     }

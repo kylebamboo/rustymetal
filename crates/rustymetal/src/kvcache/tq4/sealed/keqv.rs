@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn shared_plane_640_channels_matches_two_planes_after_position_2048() -> Result<()> {
-        let (d, prefix, t) = (512, 2064, 33);
+        let (d, prefix, t) = (512, 2112, 33);
         let end = prefix + t;
         let device = Device::Gpu;
         let mut divisors = vec![f32::INFINITY; d / 2];
@@ -212,6 +212,12 @@ mod tests {
                     return Err(Error::Internal("expected sealed pair".into()));
                 };
                 assert_eq!(ks.blk_mean.shape()[3], 640);
+                assert_eq!(ks.fresh.is_some(), rows == t);
+                if rows == t {
+                    let donor = attend_donor(&q, &pair.0, &pair.1, 0, prefix, true, &wk)?
+                        .ok_or_else(|| Error::Internal("expected shared-plane donor attention".into()))?;
+                    assert_eq!(donor.to_bits()?, got.to_bits()?);
+                }
                 assert_eq!(ks.qs.ptr_id(), vs.qs.ptr_id());
                 assert_eq!(ks.meta.ptr_id(), vs.meta.ptr_id());
                 assert_eq!(ks.blk_mean.ptr_id(), vs.blk_mean.ptr_id());
@@ -231,7 +237,7 @@ mod tests {
                 let (bytes, _) = writer.finish()?;
                 let mut reader = StateReader::new(bytes.as_slice());
                 assert_eq!(reader.u8()?, persist::TAG_SEALED);
-                let (k, v) = persist::read_sealed(&mut reader, device, Some(KvQuant::SealedTq4), prefix + rows)?;
+                let (k, v) = persist::read_sealed(&mut reader, device, Some(KvQuant::SealedTq4), prefix + rows, false)?;
                 reader.finish()?;
                 let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (k, v) else {
                     return Err(Error::Internal("expected restored sealed pair".into()));

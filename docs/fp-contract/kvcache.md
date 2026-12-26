@@ -119,19 +119,22 @@ when split) and `tq > 16` to `t1_tq4_sealed_prefill_d{64,128,256,512}_*`.
 Prefill streams H64 channel tiles with F32 8×8 SIMD-group matrix accumulators.
 Packed products use half operands for F16 queries and bfloat operands for BF16
 queries on Apple9 or newer. Apple7 and Apple8 use half operands for BF16 queries.
-F32 queries and dense products keep F32 operands. Query tiles have 32 rows at
-D=64 and D=128 and 8 rows at D=256 and D=512. Groups share the staged K/V
-tiles across query rows and distribute score and value fragments across SIMD groups.
+F32 queries and dense products keep F32 operands. A threadgroup has 16 query
+rows at D=64 and D=128, and 8 at D=256 and D=512. It computes scores and
+softmax once for all output channels. The packed QK token tile has 32 keys
+at D=64 and D=128, and 64 at D=256 and D=512, providing one 8×8 score
+fragment per SIMD group. F32 QK tiles use 16 and 32 keys respectively.
 Each query tile rotates once. D=64 retains it in threadgroup memory. Wider
-queries use one preparatory dispatch and one activation-sized scratch buffer
-shared by the prefill threadgroups. At D=256 and D=512 a threadgroup computes
-up to 128 output channels while using the full query and key width for scores.
+queries use one preparatory dispatch and one activation-sized scratch buffer.
+The QK loop stages each 64-channel query slice in threadgroup memory before
+streaming its key tiles. Each key block updates a single F32 output accumulator
+per query row. Packed PV residuals are inverse-rotated per H64 tile before
+adding to the unrotated contribution.
 Each row chooses the fresh or packed representation
 at the original seal boundary. Future non-finite K and V rows are masked out before softmax
 and PV; a causal tile containing non-finite values uses
 scalar PV over its visible keys, and visible non-finite scores or poisoned meta scales produce
-canonical NaN (`0x7fc00000` F32 / `0x7e00` F16 / `0x7fc0` BF16). Prefill
-inverse-rotates the packed weighted residual sum in the epilogue. Dense sink,
+canonical NaN (`0x7fc00000` F32 / `0x7e00` F16 / `0x7fc0` BF16). Dense sink,
 tail, fresh-row, and block-mean contributions stay unrotated at every width and
 across decode split merge. Elementwise rescaling and causal masking preserve
 the dense sink isolation check at 0 ULP.

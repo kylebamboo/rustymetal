@@ -128,7 +128,7 @@ fn argmax(row: &[u32], dt: Dtype) -> usize {
 const USAGE: &str = "usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--fast|--exact] [--kv-sparse-top-k N] [--window N --sinks S] [--new N] [--decision-tokens] [--json]\n\
     --decode-after <pos>  Teacher-force one token at a time after prefill\n\
     --kv-sparse-delta <off|diag|phase-smooth>  Summary correction (default diag)\n\
-    --kv-sparse-tau-mass <f32>  Positive floor-mass scale (default 0.01)\n\
+    --kv-sparse-tau-mass <f32>  Positive floor-mass scale (phase-smooth only; default 0.01)\n\
     --compare-exact  Compare decision-token KL and perplexity with T2";
 
 struct Args<'a> {
@@ -223,6 +223,9 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
             sparse = sparse.with_delta_mode(delta);
         }
         if let Some(tau) = tau_mass {
+            if sparse.delta_mode() != DyadicDeltaMode::PhaseSmooth {
+                return Err("kv_quality: --kv-sparse-tau-mass requires --kv-sparse-delta phase-smooth".into());
+            }
             sparse = sparse.try_with_tau_mass(tau)
                 .map_err(|_| "--kv-sparse-tau-mass: expected a finite positive f32")?;
         }
@@ -465,12 +468,13 @@ mod tests {
             ("off", DyadicDeltaMode::Off), ("diag", DyadicDeltaMode::DiagClamped),
             ("phase-smooth", DyadicDeltaMode::PhaseSmooth),
         ] {
+            let tau = (expected == DyadicDeltaMode::PhaseSmooth).then_some("--kv-sparse-tau-mass=0.02");
             let args = parse_args(base.into_iter().chain([
-                "--decode-after=3", "--kv-sparse-delta", mode, "--kv-sparse-tau-mass=0.02", "--compare-exact",
-            ]))?.ok_or("expected parsed arguments")?;
+                "--decode-after=3", "--kv-sparse-delta", mode, "--compare-exact",
+            ]).chain(tau))?.ok_or("expected parsed arguments")?;
             let sparse = args.mode.dyadic_sparse.ok_or("expected sparse config")?;
             assert_eq!(sparse.delta_mode(), expected);
-            assert_eq!(sparse.tau_mass().to_bits(), 0.02_f32.to_bits());
+            assert_eq!(sparse.tau_mass().to_bits(), if tau.is_some() { 0.02_f32 } else { 0.01_f32 }.to_bits());
             assert!(args.compare_exact && args.fast);
             assert_eq!(teacher_batches(&[0, 1, 2, 3, 4], 2, args.decode_after).map(<[u32]>::len).collect::<Vec<_>>(), [2, 1, 1, 1]);
         }
@@ -490,10 +494,17 @@ mod tests {
             (&["--decode-after"][..], "--decode-after: missing value"),
             (&["--decode-after=bad"][..], "--decode-after: expected a nonnegative integer, got \"bad\""),
             (&["--kv-sparse-delta=bad"][..], "--kv-sparse-delta: expected off, diag, or phase-smooth"),
-            (&["--kv-sparse-tau-mass=NaN"][..], "--kv-sparse-tau-mass: expected a finite positive f32"),
-            (&["--kv-sparse-tau-mass=0"][..], "--kv-sparse-tau-mass: expected a finite positive f32"),
+            (&["--kv-sparse-delta=phase-smooth", "--kv-sparse-tau-mass=NaN"][..], "--kv-sparse-tau-mass: expected a finite positive f32"),
+            (&["--kv-sparse-delta=phase-smooth", "--kv-sparse-tau-mass=0"][..], "--kv-sparse-tau-mass: expected a finite positive f32"),
         ] {
             assert_eq!(parse_args(base.into_iter().chain(flags.iter().copied())).err().as_deref(), Some(error));
+        }
+        for delta in [None, Some("--kv-sparse-delta=diag"), Some("--kv-sparse-delta=off")] {
+            let args = base.into_iter().chain(delta).chain(["--kv-sparse-tau-mass=0.05"]);
+            assert_eq!(
+                parse_args(args).err().as_deref(),
+                Some("kv_quality: --kv-sparse-tau-mass requires --kv-sparse-delta phase-smooth")
+            );
         }
         let missing_top_k = parse_args(["model", "text", "--fast", "--kv-sparse-delta=off"]).err();
         assert_eq!(missing_top_k.as_deref(), Some("kv_quality: sparse ablation flags require --kv-sparse-top-k"));

@@ -156,7 +156,8 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::KvSealedAttention(_) if inputs.len() == crate::kvcache::tq4::dyadic::route_ops::ROUTE_INPUT_COUNT => {
             "t1_tq4_dyadic_route".into()
         }
-        Prim::KvSealedAttention(_) if inputs.len() == crate::kvcache::tq4::dyadic::metal_ops::INPUT_COUNT => {
+        Prim::KvSealedAttention(p)
+            if p.rotary_half_plus_one == 0 && inputs.len() == crate::kvcache::tq4::dyadic::metal_ops::INPUT_COUNT => {
             "t1_tq4_dyadic_attend".into()
         }
         Prim::KvSealedAttention(p) if p.fast && inputs[0].shape()[2] > 16 => "t1_tq4_sealed_prefill".into(),

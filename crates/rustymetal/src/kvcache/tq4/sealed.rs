@@ -239,6 +239,9 @@ pub(crate) fn append(
         let x = cache.store_rows(x)?;
         let current = match old {
             Some(KvPlane::Sealed(p)) if p.rotary_half.is_none() => p.clone(),
+            Some(KvPlane::Sealed(_)) => {
+                return Err(Error::Unsupported("shared-plane sealed KV requires Fast Gemma 4 attention".into()));
+            }
             None if cache.is_empty() => SealedPlane::empty(&x, width)?,
             _ => {
                 return Err(Error::Internal(
@@ -336,12 +339,17 @@ fn attend_impl(
         .checked_add(tq)
         .ok_or_else(|| Error::Unsupported("sealed KV context overflow".into()))?;
     u32_of(end, "context")?;
+    if fast {
+        crate::eval::fast_attn::check_t1_logical_endpoint(end as u64)?;
+    }
     if h == 0
         || !h.is_multiple_of(hkv)
         || tq == 0
         || d != k.sinks.shape()[3]
         || k.sealed_len != v.sealed_len
         || k.tail_len != v.tail_len
+        || k.rotary_half != v.rotary_half
+        || key_weight.is_some_and(|w| w.size() != d || w.device() != q.device())
         || q.device() != k.sinks.device()
         || !q.dtype().is_float()
     {

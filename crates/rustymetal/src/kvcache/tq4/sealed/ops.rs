@@ -261,7 +261,7 @@ pub(super) fn select_sealed_dispatch(
         return ("kv_tq4_sealed_attention", tile, 1, exact_split_rows);
     }
     if tq > 16 {
-        let tile = if d <= 128 { 32 } else { 8 };
+        let tile = if d <= 128 { 16 } else { 8 };
         return ("t1_tq4_sealed_prefill", tile, 1, exact_split_rows);
     }
     // D=512 uses the single-row specialization to avoid register spills.
@@ -277,8 +277,8 @@ pub(super) fn select_sealed_dispatch(
     ("t1_tq4_sealed_decode", tile, body.div_ceil(split_rows).max(1), split_rows)
 }
 
-fn sealed_attention_threads(fast: bool, d: usize, tq: usize) -> usize {
-    match (fast, tq > 16 && matches!(d, 128 | 512)) {
+fn sealed_attention_threads(fast: bool, tq: usize) -> usize {
+    match (fast, tq > 16) {
         (false, _) => 32,
         (true, false) => 128,
         (true, true) => 256,
@@ -404,7 +404,7 @@ pub(crate) fn encode_gpu(
                 return Ok(0);
             }
             let (family, tile, splits, split_rows) = select_sealed_dispatch(p.fast, d, h, hkv, n, p.offset as usize);
-            let threads = sealed_attention_threads(p.fast, d, n);
+            let threads = sealed_attention_threads(p.fast, n);
             let name = if p.fast { format!("{family}_d{d}_{suffix}") } else { format!("{family}_{suffix}") };
             let pso = ctx.pipeline(&name)?;
             check_sealed_threads(&name, threads, pso.max_total_threads_per_threadgroup())?;
@@ -414,7 +414,6 @@ pub(crate) fn encode_gpu(
                 None
             };
             let prefill = p.fast && n > 16;
-            let output_groups = if prefill { (d / 128).max(1) } else { splits };
             let weight = if p.rotary_half_plus_one == 0 { 0 } else { keqv::weight_index(p) };
             let rel = if p.relative { u32_of(inputs[11].shape()[3], "relative extent")? } else { 0 };
             let params = bytes([
@@ -431,7 +430,9 @@ pub(crate) fn encode_gpu(
                 let rows4 = x.size() / 4;
                 u32_of(rows4, "sealed prefill query grid")?;
                 let qrot = Arc::new(Storage::alloc(size)?);
-                let pso = ctx.pipeline(&format!("t1_tq4_sealed_qrot_d{d}_{}", x.dtype().name()))?;
+                let name = format!("t1_tq4_sealed_qrot_d{d}_{}", x.dtype().name());
+                let pso = ctx.pipeline(&name)?;
+                check_sealed_threads(&name, 128, pso.max_total_threads_per_threadgroup())?;
                 enc.set_pipeline(&pso);
                 bind(0);
                 enc.set_buffer(1, ins[weight].buffer(), inputs[weight].offset() * inputs[weight].dtype().size());
@@ -467,7 +468,7 @@ pub(crate) fn encode_gpu(
             enc.set_buffer(14, qrot.as_deref().or(partial.as_deref()).unwrap_or(out).buffer(), 0);
             enc.set_bytes(13, &params);
             enc.dispatch_threadgroups(
-                MTLSize::new((h / hkv * n).div_ceil(tile), hkv, output_groups),
+                MTLSize::new((h / hkv * n).div_ceil(tile), hkv, splits),
                 MTLSize::x(threads),
             );
             if let (Some(partial), Some(merge)) = (partial, merge) {

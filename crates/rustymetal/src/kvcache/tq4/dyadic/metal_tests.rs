@@ -155,6 +155,37 @@ fn dyadic_delta_modes_match_t0_with_one_two_and_four_splits() -> Result<()> {
 }
 
 #[test]
+fn dyadic_phase_smooth_matches_t0_at_all_widths_with_anchor_mass() -> Result<()> {
+    let len = SINK_ROWS + 4 * SEAL_ROWS + 5;
+    for d in WIDTHS {
+        let rotary = rope(d, false)?;
+        let mut k = vec![0.0; len * d];
+        for (pos, row) in k.chunks_exact_mut(d).enumerate().skip(SINK_ROWS).take(4 * SEAL_ROWS) {
+            row[0] = 0.5;
+            row[d / 2] = -0.25;
+            rotary.rotate(row, pos as f32);
+        }
+        let v = sample(k.len(), 94);
+        let shape = [1, 1, len, d];
+        let cpu = cache(KvQuant::SealedTq4, Device::Cpu, Dtype::F16, &shape, &k, &v)?;
+        let gpu = cache(KvQuant::SealedTq4, Device::Gpu, Dtype::F16, &shape, &k, &v)?;
+        let mut query = vec![0.0; d];
+        query[0] = 1.0;
+        query[d / 2] = -0.5;
+        let q = array(&query, &[1, 1, 1, d], Device::Gpu, Dtype::F32)?;
+        let cfg = DyadicSparseConfig::new(1).with_delta_mode(DyadicDeltaMode::PhaseSmooth);
+        let mut t0 = DyadicLayerState::try_new(cfg, 0, 1, rotary)?;
+        let mut t1 = DyadicLayerState::try_new(cfg, 0, 1, rope(d, false)?)?;
+        let (kc, vc) = planes(&cpu)?;
+        let pos = (len - 1) as u32;
+        let want = t0.try_decode_scaled(kc, vc, pos, &query, 1.0)?;
+        let got = t1.try_decode_metal(planes(&gpu)?, &q, pos, 1.0, ExecMode::Fast)?.to_vec()?;
+        reference::check::assert_max_diff_le(&want, &got, 1e-4, &format!("PhaseSmooth D={d}"));
+    }
+    Ok(())
+}
+
+#[test]
 fn dyadic_metal_full_selection_matches_dense_sealed_t1() -> Result<()> {
     for dim in WIDTHS {
         for (dtype, tol) in [(Dtype::F32, 1e-4), (Dtype::F16, 1e-3)] {
