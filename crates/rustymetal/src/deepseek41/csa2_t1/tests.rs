@@ -180,10 +180,6 @@ fn deepseek41_csa2_wide_values_and_fast_fallback_guards() -> Result<()> {
             Err(Error::Unsupported("FastCsa2Attention scratch size overflow".into()))
         );
     }
-    assert_eq!(
-        [split_count(0), split_count(128), split_count(129), split_count(8192)],
-        [1, 1, 2, 32]
-    );
     let q = input(&[0.0; 8], &[1, 1, 8], Dtype::F32)?;
     let raw = q.try_reshape(&[1, 8])?;
     let sink = Array::from_slice(&[0.0], &[1], dev)?;
@@ -195,6 +191,32 @@ fn deepseek41_csa2_wide_values_and_fast_fallback_guards() -> Result<()> {
     );
     assert!(matches!(grad, Err(Error::Unsupported(m)) if m == "autodiff requires ExecMode::Exact (T2)"));
     Ok(())
+}
+
+#[test]
+fn deepseek41_csa2_split_count_respects_occupancy_and_scratch_limits() {
+    let no_device_limit = usize::MAX;
+    assert_eq!(
+        [0, 31, 32, 128, 256, 4096].map(|slots| split_count(1, 64, 512, slots, no_device_limit)),
+        [1, 1, 2, 8, 16, 32]
+    );
+    assert_eq!(split_count(0, 64, 512, 4096, no_device_limit), 1);
+    assert_eq!(split_count(31, 64, 512, 4096, no_device_limit), 2);
+    for t in [32, 512, 2048, 4096] {
+        assert_eq!(split_count(t, 64, 512, 4096, no_device_limit), 1, "prefill T={t}");
+    }
+
+    let bytes_per_split = 64 * (512 + 3) * size_of::<f32>();
+    assert_eq!(split_count(1, 64, 512, 4096, 4 * bytes_per_split), 4);
+    assert_eq!(split_count(1, 64, 512, 4096, 4 * bytes_per_split - 1), 3);
+    assert_eq!(split_count(1, 64, 512, 4096, 2 * bytes_per_split - 1), 1);
+    assert_eq!(split_count(1, 64, 512, 4096, 0), 1);
+    assert_eq!(split_count(1, 64, usize::MAX, 4096, no_device_limit), 1);
+
+    // Use a synthetic width to hit 64 MiB independently of the occupancy limit.
+    let wide = 32_768 - 3;
+    assert_eq!(scratch_size(1, 64, wide, 8, no_device_limit), Ok(64 << 20));
+    assert_eq!(split_count(1, 64, wide, 4096, no_device_limit), 8);
 }
 
 #[test]
@@ -221,7 +243,14 @@ fn deepseek41_fast_csa2_and_mhc_stay_within_sram_and_lane_registers() -> Result<
         );
     }
     let lib = ctx.compile_domain_for("t1_mhc_dsv4_f32")?;
-    for name in ["t1_mhc_dsv4_f32", "t1_mhc_dsv4_f16", "t1_mhc_dsv4_bf16"] {
+    for name in [
+        "t1_mhc_dsv4_f32",
+        "t1_mhc_dsv4_f16",
+        "t1_mhc_dsv4_bf16",
+        "t1_mhc_sinkhorn_post_f32",
+        "t1_mhc_sinkhorn_post_f16",
+        "t1_mhc_sinkhorn_post_bf16",
+    ] {
         assert!(
             !ctx.device
                 .compute_pipeline_spill_flags(&lib.function(name)?)?

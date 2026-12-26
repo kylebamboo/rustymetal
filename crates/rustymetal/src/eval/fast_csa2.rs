@@ -9,6 +9,8 @@ use crate::{Array, Error, Result};
 
 const HEAD_TILE: usize = 8;
 const THREADS: usize = 256;
+const TARGET_GROUPS: usize = 256;
+const MAX_PARTIAL_BYTES: usize = 64 << 20;
 pub(crate) const SCRATCH_OVERFLOW: &str = "FastCsa2Attention scratch size overflow";
 const GPU_ONLY: &str = "FastCsa2Attention is GPU-only (ExecMode::Fast)";
 
@@ -16,9 +18,17 @@ pub(crate) fn gpu_only() -> Error {
     Error::Unsupported(GPU_ONLY.into())
 }
 
-pub(crate) fn split_count(slots: usize) -> usize {
-    // Fixed partition of at most 128 visible slots per group until the 32-split cap.
-    slots.div_ceil(128).clamp(1, 32)
+pub(crate) fn split_count(t: usize, h: usize, d: usize, slots: usize, max_buffer_length: usize) -> usize {
+    let base_tgs = t.saturating_mul(h.div_ceil(HEAD_TILE));
+    if base_tgs == 0 || base_tgs >= TARGET_GROUPS || slots < 32 {
+        return 1;
+    }
+    let splits = TARGET_GROUPS.div_ceil(base_tgs).min((slots / 16).clamp(1, 32));
+    let limit = MAX_PARTIAL_BYTES.min(max_buffer_length);
+    let Ok(bytes_per_split) = scratch_size(t, h, d, 1, limit) else {
+        return 1;
+    };
+    splits.min(limit / bytes_per_split)
 }
 
 pub(crate) fn scratch_size(t: usize, h: usize, d: usize, splits: usize, limit: usize) -> Result<usize> {
@@ -46,7 +56,7 @@ pub(crate) fn encode(
     } else {
         (0, 0)
     };
-    let splits = split_count(raw.min(window as usize) + picks);
+    let splits = split_count(t, h, d, raw.min(window as usize) + picks, ctx.max_buffer_length);
     let params = [
         h as u32,
         t as u32,
@@ -64,19 +74,15 @@ pub(crate) fn encode(
     for (field, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(params) {
         field.copy_from_slice(&value.to_ne_bytes());
     }
-    let partial = if splits > 1 {
-        Some(Arc::new(Storage::alloc(scratch_size(
-            t,
-            h,
-            d,
-            splits,
-            ctx.max_buffer_length,
-        )?)?))
+    let dt = inputs[0].dtype().name();
+    let split = if splits > 1 {
+        let reduce = ctx.pipeline(&format!("t1_attn_csa2_reduce_{dt}"))?;
+        let partial = Arc::new(Storage::alloc(scratch_size(t, h, d, splits, ctx.max_buffer_length)?)?);
+        Some((partial, reduce))
     } else {
         None
     };
-    let dt = inputs[0].dtype();
-    enc.set_pipeline(&*ctx.pipeline(&format!("t1_attn_csa2_{}", dt.name()))?);
+    enc.set_pipeline(&*ctx.pipeline(&format!("t1_attn_csa2_{dt}"))?);
     for (i, (array, storage)) in inputs.iter().zip(ins).enumerate() {
         // A zero-row operand is never dereferenced. Bind a real buffer as its placeholder.
         let storage = if array.size() == 0 { &ins[2] } else { storage };
@@ -92,11 +98,15 @@ pub(crate) fn encode(
         enc.set_buffer(4, ins[2].buffer(), 0);
     }
     enc.set_buffer(5, out.buffer(), 0);
-    enc.set_buffer(6, partial.as_deref().unwrap_or(out).buffer(), 0);
+    enc.set_buffer(
+        6,
+        split.as_ref().map_or(out, |(partial, _)| partial.as_ref()).buffer(),
+        0,
+    );
     enc.set_bytes(7, &bytes);
     enc.dispatch_threadgroups(MTLSize::new(t, h.div_ceil(HEAD_TILE), splits), MTLSize::x(THREADS));
-    if let Some(partial) = partial {
-        enc.set_pipeline(&*ctx.pipeline(&format!("t1_attn_csa2_reduce_{}", dt.name()))?);
+    if let Some((partial, reduce)) = split {
+        enc.set_pipeline(&reduce);
         enc.set_buffer(0, partial.buffer(), 0);
         enc.set_buffer(1, ins[2].buffer(), inputs[2].offset() * size_of::<f32>());
         enc.set_buffer(2, out.buffer(), 0);

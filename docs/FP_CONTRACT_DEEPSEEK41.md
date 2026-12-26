@@ -110,6 +110,11 @@ KV types, and head widths outside the aligned 8–512 range use the Exact graph.
 The absolute error bounds against Exact before VO-RoPE are 1e-4/2e-3/1e-2
 (F32/F16/BF16) in decode and 2e-2/2e-2/4e-2 in prefill.
 
+Split-K targets 256 threadgroups when the unsplit grid is smaller
+and there are at least 32 slots. The schedule allows one split per 16 slots up to
+32 splits and caps partial storage at the smaller of 64 MiB and the device buffer
+limit. The single-pass path uses no partial storage.
+
 A single split includes the sink logit with a zero value. With multiple splits each
 partial starts at (-infinity, 0), and the merge includes the sink once. No visible keys
 produces positive zero. A -infinity sink contributes zero mass. NaN and +infinity sinks
