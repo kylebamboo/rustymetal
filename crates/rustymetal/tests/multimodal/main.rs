@@ -41,6 +41,8 @@ mod audio_wav_safety;
 mod image_decode;
 mod image_decoder_boundaries;
 mod image_webp;
+mod llama4_fixture;
+mod llama4_vision;
 mod mmproj_safety;
 mod multimodal_embed;
 mod multimodal_embed_wav_boundaries;

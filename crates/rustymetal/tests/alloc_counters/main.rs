@@ -17,3 +17,7 @@ mod load_memory;
 mod paged_batch_zero_leak;
 mod timeline;
 mod tq4_kv_zero_leak;
+
+#[path = "../multimodal/llama4_fixture.rs"]
+mod llama4_fixture;
+mod llama4_mmproj;

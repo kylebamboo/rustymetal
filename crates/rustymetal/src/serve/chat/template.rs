@@ -74,6 +74,20 @@ fn encode_plain_segment(tok: &Tokenizer, seg: &str) -> Result<Vec<u32>> {
 }
 
 fn encode_body(tok: &Tokenizer, body: &str) -> Result<Vec<u32>> {
+    let Some(marker_ids) = crate::vision::llama4_marker_ids(tok) else {
+        return encode_body_text(tok, body);
+    };
+    let mut ids = Vec::new();
+    for (i, part) in body.split(crate::vision::media_marker()).enumerate() {
+        if i > 0 {
+            ids.extend(marker_ids);
+        }
+        ids.extend(encode_body_text(tok, &crate::vision::protect_llama4_markers(part))?);
+    }
+    Ok(ids)
+}
+
+fn encode_body_text(tok: &Tokenizer, body: &str) -> Result<Vec<u32>> {
     if body.is_empty() {
         return Ok(Vec::new());
     }

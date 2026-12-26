@@ -230,6 +230,8 @@ pub struct PendingImage {
     pub handle: u32,
     /// the image already resized to the projector's input size (encoding it does not resize again)
     pub image: RgbImage,
+    /// Original image resized to one tile for a multi-tile Llama 4 canvas.
+    pub thumbnail: Option<RgbImage>,
     pub n_tokens: usize,
     /// set by [`MediaStore::ensure`]; keeps the rows alive while the request runs
     pub entry: Option<Arc<MediaEntry>>,
@@ -466,11 +468,11 @@ impl MediaStore {
         if cfg.tokens_for(tw, th) != n_tokens {
             return Err(Error::Format("image header and pixel data disagree on its size".into()));
         }
-        let image = if (tw, th) == (fw, fh) { full } else { super::preprocess::resize(&full, tw, th, cfg.filter)? };
+        let (image, thumbnail) = super::preprocess::prepare_at(cfg, std::borrow::Cow::Owned(full), tw, th)?;
         let key = crate::sha256::sha256(bytes);
         let handle = self.reserve(key)?;
         let ids = token_ids(handle, n_tokens);
-        Ok((PendingImage { key, handle, image, n_tokens, entry: None }, ids))
+        Ok((PendingImage { key, handle, image, thumbnail, n_tokens, entry: None }, ids))
     }
 
     /// Make sure `p`'s rows are held (encoding the image if needed) and pin them to `p`.
@@ -481,7 +483,7 @@ impl MediaStore {
         let enc = self.encoder.as_ref().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
         let e = self.get_or_encode_as(p.key, Some(p.handle), || {
             let m = enc.lock().map_err(|_| Error::Internal("vision encoder lock poisoned".into()))?;
-            m.encode_sized(&p.image)
+            m.encode_prepared(&p.image, p.thumbnail.as_ref())
         })?;
         if e.handle != p.handle || e.n_tokens() != p.n_tokens {
             return Err(Error::Internal("image handle or token count changed between prepare and encode".into()));

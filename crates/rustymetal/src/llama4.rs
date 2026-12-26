@@ -257,6 +257,10 @@ pub(crate) fn prepare_env(
             return Err(Error::Unsupported("Llama 4 chunked iRoPE does not support sliding-window or quantised KV cache modes".into()));
         }
     }
+    let has_media = tokens.iter().any(|&t| crate::vision::media::is_media(t));
+    if b > 1 && has_media {
+        return Err(Error::Unsupported("llama4: batched (b > 1) multimodal forward is not supported".into()));
+    }
     let c = &model.config;
     let t = tokens.len() / b;
     let offset = cache.map_or(0, KvCache::len);
@@ -268,7 +272,11 @@ pub(crate) fn prepare_env(
     let scale = 1.0 / (c.head_dim as f32).sqrt();
     let causal_mask = AttnMask::Causal { offset: off32, window: 0 };
 
-    let x = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
+    let x = if has_media || model.media.is_some() {
+        crate::qwen4::mm::embed(model, tokens, dev)?
+    } else {
+        model.embed.forward(tokens, dev)?
+    }.try_reshape(&[b, t, c.hidden_size])?;
     let dt = x.dtype();
     let unit_qk = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[c.head_dim])?;
     let temp_arr = if l4.config.no_rope_layer_step > 0 && l4.config.attn_temp_floor_scale > 0 && need >= l4.config.attn_temp_floor_scale {

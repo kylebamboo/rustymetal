@@ -24,6 +24,7 @@ pub const SUPPORTED_VISION_PROJECTORS: &[&str] = &[
     "gemma4v",
     "muse-glimmer-1.5",
     "pixtral",
+    "llama4",
 ];
 
 /// Supported audio `clip.audio.projector_type` / `clip.projector_type` tags.

@@ -190,3 +190,66 @@ pub fn normalize_planar(img: &RgbImage, mean: [f32; 3], std: [f32; 3]) -> Vec<f3
     }
     out
 }
+
+fn transpose_rgb(src: &RgbImage) -> RgbImage {
+    let (w, h) = (src.width as usize, src.height as usize);
+    let mut pixels = vec![0; src.pixels.len()];
+    for y in 0..h {
+        for x in 0..w {
+            pixels[(x * h + y) * 3..(x * h + y + 1) * 3].copy_from_slice(&src.pixels[(y * w + x) * 3..(y * w + x + 1) * 3]);
+        }
+    }
+    RgbImage { width: src.height, height: src.width, pixels }
+}
+
+fn resize_llama4(src: &RgbImage, w: usize, h: usize, filter: Filter) -> Result<RgbImage> {
+    // Shrink the tall axis first when the horizontal pass would create an oversized intermediate.
+    if w * src.height as usize <= crate::image::MAX_PIXELS {
+        resize(src, w, h, filter)
+    } else {
+        Ok(transpose_rgb(&resize(&transpose_rgb(src), h, w, filter)?))
+    }
+}
+
+pub(super) fn prepare_at(
+    c: &super::VisionConfig, image: std::borrow::Cow<'_, RgbImage>, tw: usize, th: usize,
+) -> Result<(RgbImage, Option<RgbImage>)> {
+    let (w, h) = (image.width as usize, image.height as usize);
+    if c.kind != super::ProjectorKind::Llama4 {
+        let image = if (w, h) == (tw, th) { image.into_owned() } else { resize(&image, tw, th, c.filter)? };
+        return Ok((image, None));
+    }
+    let px = super::llama4::canvas_pixels(tw, th)?;
+    if w == 0 || h == 0 || w.checked_mul(h).filter(|&px| px <= crate::image::MAX_PIXELS)
+        .map(|px| px * 3) != Some(image.pixels.len())
+    {
+        return Err(Error::InvalidArgument("image buffer size does not match its dimensions".into()));
+    }
+    let s = c.size.align;
+    let thumbnail = if (tw, th) == (s, s) { None } else { Some(resize_llama4(&image, s, s, c.filter)?) };
+    let (lim_w, lim_h) = (tw.min(w.max(s)), th.min(h.max(s)));
+    let (rw, rh) = if lim_w * h <= lim_h * w {
+        (lim_w, (lim_w * h / w).max(1))
+    } else {
+        ((lim_h * w / h).max(1), lim_h)
+    };
+    let resized = if (rw, rh) == (w, h) { image.into_owned() } else { resize_llama4(&image, rw, rh, c.filter)? };
+    if (rw, rh) == (tw, th) {
+        return Ok((resized, thumbnail));
+    }
+    let mut canvas = vec![0; px * 3];
+    for (row, src) in resized.pixels.chunks_exact(rw * 3).enumerate() {
+        canvas[row * tw * 3..row * tw * 3 + rw * 3].copy_from_slice(src);
+    }
+    Ok((RgbImage { width: tw as u32, height: th as u32, pixels: canvas }, thumbnail))
+}
+
+pub(super) fn crop_tile(canvas: &RgbImage, x: usize, y: usize, side: usize) -> RgbImage {
+    let width = canvas.width as usize;
+    let mut pixels = Vec::with_capacity(side * side * 3);
+    for row in y..y + side {
+        let start = (row * width + x) * 3;
+        pixels.extend_from_slice(&canvas.pixels[start..start + side * 3]);
+    }
+    RgbImage { width: side as u32, height: side as u32, pixels }
+}

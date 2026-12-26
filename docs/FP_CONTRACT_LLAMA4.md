@@ -77,3 +77,26 @@ On sparse MoE layers (`(i + 1) % interleave_moe_layer_step == 0`):
    (`y[:, 0, :]` when `k == 1`).
 5. **Ungated shared expert:** When `shared_expert.{gate,up,down}_proj` is present without
    `shared_expert_gate`, its output `shared_mlp(h)` is added directly: `out = y_routed + shared_mlp(h)`.
+
+## 3. Vision projector (`clip.projector_type = "llama4"`)
+
+The canvas uses the smallest fitting scale, or the greatest scale below one when every
+canvas requires shrinking. Equal scales prefer the smallest area. Bilinear RGB8 resize
+and zero padding on the right and bottom produce square tiles in raster order. Each tile uses
+planar F32 normalization and channel/row/column patch features. Append CLS after the patch
+rows and add the learned position table before the optional pre-LayerNorm.
+
+Each head uses adjacent RoPE pairs. The first `head_dim / 4` pairs use patch X + 1,
+and the second `head_dim / 4` pairs use Y + 1.
+Both axes share the inverse frequencies for a rotary dimension of `head_dim / 2`. CLS uses
+zero on both axes. Pre-LayerNorm blocks use unbiased bidirectional attention and erf GELU
+in the FFN. After optional post-LayerNorm, drop CLS and gather each spatial group as
+`(output_y, output_x, inner_y, inner_x, channel)`. The bias-free projector applies
+`mlp.1 → erf GELU → mlp.2 → erf GELU → fc` and emits F32.
+
+Tiles are evaluated individually. A single tile follows the image separator. Multiple tiles
+use X separators between columns and a Y separator after every row, followed by the image
+separator and a bilinear square thumbnail of the original image. Separator rows are cached
+once from the host token embedding. Spliced image rows advance the language model's regular
+1D positions. Fast attention falls back to T2 at head dimension 88. Exact CPU/Metal and whole-image chunked/one-shot prefill agree at 0 ULP.
+The independent F64 vision oracle uses `max_abs_diff <= 1e-4 * max(max_abs_ref, 1.0)`.

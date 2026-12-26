@@ -2,13 +2,15 @@
 //! encode it into rows of the language model's embedding space (docs/VISION.md).
 //!
 //! Supported projector types: `qwen3vl_merger` (Qwen3-VL / Qwen4 ViT + 2x2 patch merger),
-//! `gemma4v` (Gemma 4 ViT + 3x3 average-pool embedder) and `muse-glimmer-1.5` (Muse Glimmer 1.5
-//! windowed ViT + 2x2 pixel shuffle + GELU adapter). The encoders are built from the T2
+//! `gemma4v` (Gemma 4 ViT + 3x3 average-pool embedder), `muse-glimmer-1.5` (Muse Glimmer 1.5
+//! windowed ViT + 2x2 pixel shuffle + GELU adapter), `pixtral` and `llama4` (tiled ViT).
+//! The encoders are built from the T2
 //! array primitives, so under [`ExecMode::Exact`] the GPU and CPU streams agree bit for bit;
 //! under [`ExecMode::Fast`] the matmuls and attention take the T1 paths.
 
 mod gemma;
 mod glimmer;
+mod llama4;
 mod pixtral;
 pub mod media;
 pub mod preprocess;
@@ -32,6 +34,8 @@ pub enum ProjectorKind {
     MuseGlimmer15,
     /// `pixtral` (Mistral Small 4)
     Pixtral,
+    /// `llama4` (Scout / Maverick)
+    Llama4,
 }
 
 /// The text standing for an image in a Muse Glimmer 1.5 prompt: `<__media_` + 128 random bits + `__>`,
@@ -48,30 +52,58 @@ pub fn media_marker() -> &'static str {
     })
 }
 
-/// `rendered` with [`media_marker`] written as the image start, placeholder and end tokens, when `tok` is
-/// a Muse Glimmer vocabulary; any other text (a literal `<__media__>` included) is returned unchanged.
+/// Llama 4's image markers, identified by its distinct separator vocabulary.
+pub(crate) fn llama4_marker_ids(tok: &crate::tokenizer::Tokenizer) -> Option<[u32; 3]> {
+    if llama4::SEPARATORS.iter().any(|t| tok.token_to_id(t).is_none()) {
+        return None;
+    }
+    let (b, p, e) = ProjectorKind::Llama4.marker_parts();
+    Some([tok.token_to_id(b)?, tok.token_to_id(p)?, tok.token_to_id(e)?])
+}
+
+/// Disarm literal vision controls before introducing trusted marker IDs.
+pub(crate) fn protect_llama4_markers(text: &str) -> std::borrow::Cow<'_, str> {
+    let (b, p, e) = ProjectorKind::Llama4.marker_parts();
+    let mut text = std::borrow::Cow::Borrowed(text);
+    for tag in [b, p, e].into_iter().chain(llama4::SEPARATORS) {
+        if text.contains(tag) {
+            text = std::borrow::Cow::Owned(text.replace(tag, &tag.replacen('<', "<\u{200b}", 1)));
+        }
+    }
+    text
+}
+
+/// Expand the trusted process marker after rendering a Muse Glimmer or Llama 4 prompt.
 pub fn expand_media_marker<'a>(tok: &crate::tokenizer::Tokenizer, rendered: &'a str) -> std::borrow::Cow<'a, str> {
     let (b, p, e) = ProjectorKind::MuseGlimmer15.marker_parts();
-    let marker = media_marker();
-    if !rendered.contains(marker) || [b, p, e].iter().any(|t| tok.added_token_id(t).is_none()) {
+    let text = if llama4_marker_ids(tok).is_some() {
+        protect_llama4_markers(rendered)
+    } else if [b, p, e].iter().all(|t| tok.token_to_id(t).is_some()) {
+        std::borrow::Cow::Borrowed(rendered)
+    } else {
         return std::borrow::Cow::Borrowed(rendered);
+    };
+    let marker = media_marker();
+    if text.contains(marker) {
+        return std::borrow::Cow::Owned(text.replace(marker, &format!("{b}{p}{e}")));
     }
-    std::borrow::Cow::Owned(rendered.replace(marker, &format!("{b}{p}{e}")))
+    text
 }
 
 /// `clip.projector_type` values and their encoders (projector names, not text `model_type`s).
-const PROJECTORS: [(&str, ProjectorKind); 4] = [
+const PROJECTORS: [(&str, ProjectorKind); 5] = [
     ("qwen3vl_merger", ProjectorKind::Qwen3Vl),
     ("gemma4v", ProjectorKind::Gemma4V),
     ("muse-glimmer-1.5", ProjectorKind::MuseGlimmer15),
     ("pixtral", ProjectorKind::Pixtral),
+    ("llama4", ProjectorKind::Llama4),
 ];
 
 impl ProjectorKind {
     /// The text an image becomes in a prompt before the chat template renders it.
     pub fn prompt_marker(self) -> String {
         match self {
-            ProjectorKind::MuseGlimmer15 => media_marker().to_string(),
+            ProjectorKind::MuseGlimmer15 | ProjectorKind::Llama4 => media_marker().to_string(),
             _ => {
                 let (b, p, e) = self.marker_parts();
                 format!("{b}{p}{e}")
@@ -86,7 +118,7 @@ impl ProjectorKind {
         match self {
             ProjectorKind::Qwen3Vl => ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>"),
             ProjectorKind::Gemma4V => ("<|image>", "<|image|>", "<image|>"),
-            ProjectorKind::MuseGlimmer15 => ("<|image_start|>", "<|patch|>", "<|image_end|>"),
+            ProjectorKind::MuseGlimmer15 | ProjectorKind::Llama4 => ("<|image_start|>", "<|patch|>", "<|image_end|>"),
             ProjectorKind::Pixtral => ("", "[IMG]", "[IMG_END]"),
         }
     }
@@ -114,7 +146,8 @@ pub(crate) fn is_standard_causal(model: &crate::nn::LlamaModel) -> bool {
 }
 
 fn finalize_attach_store(
-    vm: VisionModel,
+    mut vm: VisionModel,
+    host: Option<&crate::nn::LlamaModel>,
     hidden_size: usize,
     tok: &crate::tokenizer::Tokenizer,
 ) -> Result<std::sync::Arc<media::MediaStore>> {
@@ -144,6 +177,9 @@ fn finalize_attach_store(
             "embed: delimiter token IDs vis_start and vis_end collide ({b})"
         )));
     }
+    if let (Encoder::Llama4(vit), Some(host)) = (&mut vm.enc, host) {
+        vit.attach(host, tok)?;
+    }
     let store = media::MediaStore::with_encoder(pad_id, DEFAULT_MEDIA_BUDGET, vm)
         .with_marker_ids(ids[0], ids[2]);
     Ok(std::sync::Arc::new(store))
@@ -168,7 +204,7 @@ pub fn load_store_for_encoder(
             vm.config.kind
         )));
     }
-    finalize_attach_store(vm, hidden_size, tok)
+    finalize_attach_store(vm, None, hidden_size, tok)
 }
 
 /// Load the mmproj at `path` and give `model` image input (`model.media`): checks that the
@@ -202,6 +238,7 @@ pub fn attach(
     let fits = match c.kind {
         ProjectorKind::Qwen3Vl => model.qwen4.is_some() || is_standard_causal(model),
         ProjectorKind::Gemma4V => model.gemma4.is_some(),
+        ProjectorKind::Llama4 => model.llama4.is_some(),
         ProjectorKind::MuseGlimmer15 => model.muse.is_some(),
         ProjectorKind::Pixtral => model.deepseek2.as_ref().is_some_and(|d| d.config.mistral4),
     };
@@ -211,7 +248,7 @@ pub fn attach(
     if c.kind == ProjectorKind::Qwen3Vl && model.qwen4.is_some() {
         crate::qwen4::mm::check_sections(model).map_err(|e| Error::Unsupported(format!("--mmproj: {e}")))?;
     }
-    let store = finalize_attach_store(vm, model.config.hidden_size, tok)?;
+    let store = finalize_attach_store(vm, Some(model), model.config.hidden_size, tok)?;
     model.media = Some(store.clone());
     Ok(store)
 }
@@ -233,6 +270,7 @@ pub struct VisionConfig {
     pub n_merge: usize,
     /// Vision RoPE base (`clip.vision.rope_theta`, default 10000; Pixtral).
     pub rope_theta: f64,
+    /// Llama 4 uses tile side as alignment and canvas area as its pixel budget.
     pub size: SizeRule,
     pub filter: Filter,
 }
@@ -246,6 +284,9 @@ impl VisionConfig {
     /// `[IMG_BREAK]` after every row but the last. `--image-min-tokens` / `--image-max-tokens` count
     /// the merged patches only, so a Pixtral image can have up to `rows - 1` more tokens than the cap.
     pub fn tokens_for(&self, tw: usize, th: usize) -> usize {
+        if self.kind == ProjectorKind::Llama4 {
+            return llama4::tokens_for(self, tw, th);
+        }
         let a = self.patch_size * self.n_merge;
         let (nx, ny) = (tw / a, th / a);
         if self.kind == ProjectorKind::Pixtral { (nx * ny + ny).saturating_sub(1) } else { nx * ny }
@@ -254,6 +295,7 @@ impl VisionConfig {
     /// The resized pixel size `(width, height)` of a `w x h` image: the projector's sizing rule.
     pub fn target(&self, w: usize, h: usize) -> Result<(usize, usize)> {
         match self.kind {
+            ProjectorKind::Llama4 => llama4::target(self, w, h),
             ProjectorKind::MuseGlimmer15 => {
                 if w == 0 || h == 0 {
                     return Err(Error::InvalidArgument(format!("cannot size a {w}x{h} image")));
@@ -300,6 +342,7 @@ enum Encoder {
     Gemma(gemma::GemmaVit),
     Glimmer(glimmer::GlimmerVit),
     Pixtral(pixtral::PixtralVit),
+    Llama4(Box<llama4::Llama4Vit>),
 }
 
 fn md(g: &Gguf, key: &str) -> Option<f64> {
@@ -342,6 +385,7 @@ impl VisionModel {
             ProjectorKind::Gemma4V => Encoder::Gemma(gemma::GemmaVit::load(&g, &config)?),
             ProjectorKind::MuseGlimmer15 => Encoder::Glimmer(glimmer::GlimmerVit::load(&g, &config)?),
             ProjectorKind::Pixtral => Encoder::Pixtral(pixtral::PixtralVit::load(&g, &config)?),
+            ProjectorKind::Llama4 => Encoder::Llama4(Box::new(llama4::Llama4Vit::load(&g, &config, device)?)),
         };
         Ok(VisionModel { config, device, exec: ExecMode::Exact, enc })
     }
@@ -368,7 +412,7 @@ impl VisionModel {
             .iter()
             .find(|(name, _)| *name == ptype)
             .map(|&(_, k)| k)
-            .ok_or_else(|| Error::Unsupported(format!("mmproj projector type {ptype:?} is not supported (supported: qwen3vl_merger, gemma4v, muse-glimmer-1.5, pixtral)")))?;
+            .ok_or_else(|| Error::Unsupported(format!("mmproj projector type {ptype:?} is not supported (supported: qwen3vl_merger, gemma4v, muse-glimmer-1.5, pixtral, llama4)")))?;
         let patch_size = md_usize(g, "clip.vision.patch_size")?;
         let n_embd = md_usize(g, "clip.vision.embedding_length")?;
         let n_head = md_usize(g, "clip.vision.attention.head_count")?;
@@ -394,6 +438,7 @@ impl VisionModel {
             return Err(Error::Format("mmproj: inconsistent vision hyper-parameters".into()));
         }
         let (mean, std) = (md_vec3(g, "clip.vision.image_mean")?, md_vec3(g, "clip.vision.image_std")?);
+        let rope_theta = md(g, "clip.vision.rope_theta").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(10_000.0);
         let (n_merge, min_tok, max_tok, round_half_even): (usize, usize, usize, bool) = match kind {
             ProjectorKind::Qwen3Vl => {
                 let m = md_opt_usize(g, "clip.vision.spatial_merge_size")?.unwrap_or(2);
@@ -417,6 +462,11 @@ impl VisionModel {
                 }
                 // 1..4096 tokens, capped by default at 32 x 32 merged tokens
                 (m, 1, 32 * 32, false)
+            }
+            ProjectorKind::Llama4 => {
+                let (n_merge, size) = llama4::sizing(g, patch_size, n_embd / n_head, mean, std)?;
+                let filter = Filter::Bilinear;
+                return Ok(VisionConfig { kind, patch_size, n_embd, n_head, n_ff, n_layer, eps, projection_dim, mean, std, n_merge, rope_theta, size, filter });
             }
             // the reference reads the merge size (default 1) and limits an image to 8..1024 merged patches
             ProjectorKind::Pixtral => {
@@ -475,7 +525,6 @@ impl VisionModel {
             ProjectorKind::Pixtral => Filter::Bilinear,
             _ => Filter::Bicubic,
         };
-        let rope_theta = md(g, "clip.vision.rope_theta").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(10_000.0);
         Ok(VisionConfig { kind, patch_size, n_embd, n_head, n_ff, n_layer, eps, projection_dim, mean, std, n_merge, rope_theta, size, filter })
     }
 
@@ -497,6 +546,9 @@ impl VisionModel {
     pub fn set_token_limits(&mut self, min_tokens: Option<usize>, max_tokens: Option<usize>) -> Result<()> {
         crate::mmproj::validate_image_token_limits(min_tokens, max_tokens)?;
         let c = &mut self.config;
+        if let Encoder::Llama4(vit) = &self.enc {
+            return vit.set_token_limits(c, min_tokens, max_tokens);
+        }
         if c.kind == ProjectorKind::MuseGlimmer15 && min_tokens.is_some_and(|n| n > 1) {
             return Err(Error::Unsupported(
                 "--image-min-tokens is not supported by the muse-glimmer-1.5 projector (its sizing rule has no minimum; use --image-max-tokens)".into(),
@@ -531,23 +583,40 @@ impl VisionModel {
     /// The resized pixel size and token grid `(nx, ny)` of a `w x h` image.
     pub fn grid(&self, w: usize, h: usize) -> Result<((usize, usize), (usize, usize))> {
         let (tw, th) = self.config.target(w, h)?;
+        if self.config.kind == ProjectorKind::Llama4 {
+            return Ok(((tw, th), (self.config.tokens_for(tw, th), 1)));
+        }
         let a = self.config.patch_size * self.config.n_merge;
         Ok(((tw, th), (tw / a, th / a)))
     }
 
     /// Preprocess and encode one image.
     pub fn encode(&self, img: &RgbImage) -> Result<ImageEmbedding> {
-        let c = &self.config;
-        let ((tw, th), _) = self.grid(img.width as usize, img.height as usize)?;
-        let resized = if (tw, th) == (img.width as usize, img.height as usize) { img.clone() } else { preprocess::resize(img, tw, th, c.filter)? };
-        self.encode_sized(&resized)
+        let (tw, th) = self.config.target(img.width as usize, img.height as usize)?;
+        let (image, thumbnail) = preprocess::prepare_at(&self.config, std::borrow::Cow::Borrowed(img), tw, th)?;
+        self.encode_prepared(&image, thumbnail.as_ref())
     }
 
-    /// Encode an image already resized to its projector input size (`MediaStore::prepare`): its
-    /// own size is the grid, no sizing rule runs again (the rule is not idempotent at the
-    /// max-pixels clamp, so re-sizing a resized image could change its token count).
+    /// Encode an already prepared image. Llama 4 requires an attached host for separators,
+    /// and its multi-tile canvas and thumbnail must be prepared together via [Self::encode].
     pub fn encode_sized(&self, img: &RgbImage) -> Result<ImageEmbedding> {
+        self.encode_prepared(img, None)
+    }
+
+    /// Standalone Llama 4 projection of fixed-size RGB tiles in caller-supplied order, without
+    /// host separator rows. Each returned array is evaluated F32 `[tokens_per_tile, width]`.
+    pub fn encode_tiles(&self, tiles: &[RgbImage]) -> Result<Vec<Array>> {
+        let Encoder::Llama4(vit) = &self.enc else {
+            return Err(Error::Unsupported("mmproj: encode_tiles requires a llama4 projector".into()));
+        };
+        vit.encode_tiles(&self.config, tiles, self.device, self.exec)
+    }
+
+    fn encode_prepared(&self, img: &RgbImage, thumbnail: Option<&RgbImage>) -> Result<ImageEmbedding> {
         let c = &self.config;
+        if let Encoder::Llama4(vit) = &self.enc {
+            return vit.encode(c, img, thumbnail, self.device, self.exec);
+        }
         let (tw, th) = (img.width as usize, img.height as usize);
         let a = c.patch_size * c.n_merge;
         if tw == 0 || th == 0 || tw % a != 0 || th % a != 0 {
@@ -559,6 +628,7 @@ impl VisionModel {
             Encoder::Gemma(m) => m.forward(c, &planar, tw, th, self.device, self.exec)?,
             Encoder::Glimmer(m) => m.forward(c, &planar, tw, th, self.device, self.exec)?,
             Encoder::Pixtral(m) => m.forward(c, &planar, tw, th, self.device, self.exec)?,
+            Encoder::Llama4(_) => return Err(Error::Internal("llama4 encoding already handled".into())),
         };
         Ok(if c.kind == ProjectorKind::Pixtral { ImageEmbedding { embeds, nx: c.tokens_for(tw, th), ny: 1 } } else { ImageEmbedding { embeds, nx: tw / a, ny: th / a } })
     }
