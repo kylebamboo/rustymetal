@@ -205,7 +205,7 @@ impl ArchId {
             supports_draft_model: !rec,
             supports_spec_step_capture: !nh && !matches!(self, Self::Inkling2),
             supports_spec_verify: !nh,
-            supports_mtp_head: matches!(self, Self::Qwen4 | Self::DeepSeek2 | Self::Glm5),
+            supports_mtp_head: matches!(self, Self::Qwen4 | Self::DeepSeek2 | Self::Glm5 | Self::NemoChonk),
         };
         let surgery = SurgeryAxis {
             lora_support: match self {

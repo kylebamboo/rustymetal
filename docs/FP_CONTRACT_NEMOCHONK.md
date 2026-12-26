@@ -29,7 +29,14 @@ documented in §3–§5 and §7.
     - `Some(Moe(ff_exp))` when `feed_forward_length[i] == 0 && expert_feed_forward_length[i] > 0`.
     - Both non-zero in the same block is refused fail-closed with
       `"nemochonk: block {i} invalid FFN schedule: {reason}"`.
-  - Inline MTP blocks `blk.{layers..block_count}` are skipped.
+  - Inline MTP (`nextn_predict_layers in {0, 1}`): `0` leaves `mtp = None`; `> 1` fails closed with
+    `"nemochonk: unsupported nextn_predict_layers {n} (expected 0 or 1)"`. When `1`, `blk.{layers}`
+    must be Sparse-MQA + MoE (`head_count_kv[il] == 1`, `head_count[il] == num_heads`,
+    `feed_forward_length[il] == 0`, `expert_feed_forward_length[il] > 0`), else fails closed with
+    `"nemochonk: MTP block {il} must be Sparse-MQA + MoE"`. MTP expert count is derived from
+    `blk.{il}.ffn_up_exps.weight` `dims[2]` (cross-checked against `ffn_down_exps`, `ffn_gate_inp`,
+    `exp_probs_b.bias`, and optional `nemochonk.mtp.expert_count`, never trunk `expert_count`, for
+    REAP compatibility).
 
 ---
 
@@ -236,12 +243,44 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
 
 ---
 
+## 5.1 Inline Multi-Token Prediction (MTP — `blk.{layers}`)
+
+When `nextn_predict_layers == 1` (and not suppressed via `skip_mtp`), `blk.{layers}` runs as a
+plain single-stream Sparse-MQA + 2-matrix MoE draft block (zero `hc_*` hyper-connection tensors,
+zero recurrent GDP state, default depth `NEMO_MTP_DEFAULT_K = 3`):
+
+1. `e = RMSNorm(tok_embd(tokens), nextn.enorm, eps)` (rounded to activation dtype `act_dt`).
+2. `h = RMSNorm(h_in, nextn.hnorm, eps)` (rounded to `act_dt`), where `h_in` is the trunk's
+   post-`output_norm` hidden state (`[1, T, D]` F32) at step `0`, or the previous step's `h_next`
+   (post-`shared_head_norm`) on chained steps `m >= 1`.
+3. `x = F32(nextn.eh_proj(concat([e, h], axis=-1)))` (`[e, h]` order).
+4. `cur = R_act(RMSNorm(x, attn_norm, eps))`.
+5. `residual = add_f32(x, F32(mqa_dsa(cur)))` (1-layer MQA + FP32 DSA indexer cache with `O(1)`
+   rollback/truncation; `--kv-window` / `--kv-quant` refused fail-closed).
+6. `ffn_cur = R_act(RMSNorm(residual, ffn_norm, eps))`.
+7. `routed = R_act(RMSNorm(x, ffn_pre_exp_norm, eps))` if `ffn_pre_exp_norm.weight` is present,
+   else `ffn_cur`.
+8. `out = add_f32(residual, F32(moe(ffn_cur, routed)))` (`blk.{il}.ffn_gate_exps.weight` refused
+   fail-closed with `"nemochonk: block {il} unexpected ffn_gate_exps.weight (2-matrix up/down MoE only)"`).
+9. `h_next = RMSNorm(out, nextn.shared_head_norm, eps)` (`F32`, forwarded to chained step `m + 1`).
+10. Draft logits: `lm_head(h_next)` with `unemb_logits_in_fp32` (no second `output_norm`).
+
+In `ExecMode::Exact` (Tier 2), `NemoChonkMtpHead` forward, chained `depth = 3`, REAP-pruned
+mismatched MTP expert counts, and end-to-end speculative decode (`MtpHeadRef::generate_with_sampler_in`,
+exercising `gdp_with_steps` rollback + MQA/DSA truncation) match CPU and unaccelerated token-by-token
+decode **`0-ULP`** (`to_bits()`).
+
+---
+
 ## 6. Memory Accounting & `hf_to_gguf` Streaming Rules
 
 - **KV + DSA accounting:**
   - Nano (`8` Sparse-MQA layers, `1` KV head, `D = 256`, BF16 store): `8.0 KiB/tok` K+V +
     `4.0 KiB/tok` FP32 shared `idx_k` (`0 B` `idx_pool`) = **`12.0 KiB/tok`** (`12288 B/tok`).
-  - Flash (`12` Sparse-MQA layers): `12.0 KiB/tok` K+V + `6.0 KiB/tok` FP32 `idx_k` = **`18.0 KiB/tok`**.
+    With inline MTP loaded (`+1` Sparse-MQA + FP32 DSA layer = `+1.0 KiB/tok` K+V + `+0.5 KiB/tok`
+    FP32 `idx_k` = **`+1.5 KiB/tok`**, `0 B` GDP state): **`13.5 KiB/tok`** (`13824 B/tok`).
+  - Flash (`12` Sparse-MQA layers): `12.0 KiB/tok` K+V + `6.0 KiB/tok` FP32 `idx_k` = **`18.0 KiB/tok`**
+    (**`19.5 KiB/tok`** with inline MTP loaded).
   - GDP-3 recurrent state (`S` FP32 `[H, 64, 128]` + 3-row `conv` `[3, conv_dim]`):
     **`~27.0 MiB` Nano** (`24.0 MiB` `S` + `~3.0 MiB` `conv`) / **`~56.25 MiB` Flash** (`50.0 MiB` `S`
     + `~6.25 MiB` `conv`).

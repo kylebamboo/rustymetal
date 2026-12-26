@@ -15,6 +15,7 @@ pub mod dsa;
 pub mod forward;
 pub mod gdp;
 pub mod moe;
+pub mod mtp;
 
 pub use config::{
     DEFAULT_RELU_CLAMP, GDP_MAX_DK, MAX_BLOCKS, NemoChonkBlockSpec, NemoChonkConfig,
@@ -28,6 +29,7 @@ pub use forward::{
 };
 pub use gdp::NemoChonkGdpLayer;
 pub use moe::{NemoChonkDenseMlp, NemoChonkMoe, clamped_relu2};
+pub use mtp::{NEMO_MTP_DEFAULT_K, NemoChonkMtpHead, NemoChonkMtpState};
 
 pub(crate) use forward::{adjust_kv_estimate, forward_hidden};
 

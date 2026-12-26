@@ -5,6 +5,7 @@ use super::config::{NemoChonkConfig, WIDE_RESIDUAL_STREAMS};
 use super::dsa::{DSA_SELECT_Q_TILE, DSA_TILE_TK_THRESHOLD, NemoChonkMqaLayer};
 use super::gdp::NemoChonkGdpLayer;
 use super::moe::{NemoChonkDenseMlp, NemoChonkMoe};
+use super::mtp::NemoChonkMtpHead;
 use crate::kvcache::{KvCache, KvCacheConfig, KvEstimate, KvUse};
 use crate::linear::LinearState;
 use crate::nn::{LlamaModel, RmsNorm};
@@ -98,6 +99,8 @@ pub struct NemoChonkExtra {
     /// Final wide-residual readout weights `hc_head_read.weight` `[3]`.
     pub head_read: [f32; WIDE_RESIDUAL_STREAMS],
     pub layers: Vec<NemoChonkBlock>,
+    /// Optional inline Multi-Token Prediction (`blk.{layers}`) head.
+    pub mtp: Option<Box<NemoChonkMtpHead>>,
 }
 
 impl NemoChonkExtra {
@@ -127,6 +130,9 @@ impl NemoChonkExtra {
                     }
                 }
             }
+        }
+        if let Some(mtp) = &self.mtp {
+            mtp.arrays(&mut out);
         }
         out
     }
@@ -240,6 +246,7 @@ pub(crate) fn forward_hidden(
         }
     }
 
+    let head_in = wide_read_fold(&streams, &nc.head_read)?;
     if let Some(kv) = cache {
         kv.commit_qwen4(
             new_kv,
@@ -252,9 +259,11 @@ pub(crate) fn forward_hidden(
             spec_lin,
             Vec::new(),
         );
+        if kv.mtp_capture_enabled() {
+            // MTP reads the main model's hidden after the final `output_norm` (`[B, T, D]`).
+            kv.set_mtp_hidden(model.norm.forward(&head_in)?);
+        }
     }
-
-    let head_in = wide_read_fold(&streams, &nc.head_read)?;
     head_in.try_reshape(&[b * t, c.hidden_size])
 }
 
@@ -284,8 +293,22 @@ pub(crate) fn adjust_kv_estimate(
     let grew = rows > first_rows;
     let prev_rows = if grew { (rows / 2).max(first_rows) } else { 0 };
 
-    // 1. FP32 shared DSA `idx_k` (kpool == 1 => qwen4_idx_pool is None, 0 B).
-    let n_attn = nc.config.attention_block_count();
+    // 1. Optional inline MTP Sparse-MQA K+V store (+1.0 KiB/tok Nano BF16; 0 B GDP state).
+    if nc.mtp.is_some() {
+        let kv_row_b = c.num_kv_heads.saturating_mul(config.row_bytes(c.head_dim, dt));
+        est.bytes_per_token = est.bytes_per_token.saturating_add(2usize.saturating_mul(kv_row_b));
+        est.bytes = est
+            .bytes
+            .saturating_add(2usize.saturating_mul(bucket(rows.saturating_mul(kv_row_b))));
+        if grew {
+            est.growth_bytes = est
+                .growth_bytes
+                .saturating_add(2usize.saturating_mul(bucket(prev_rows.saturating_mul(kv_row_b))));
+        }
+    }
+
+    // 2. FP32 shared DSA `idx_k` (kpool == 1 => qwen4_idx_pool is None, 0 B; +1 layer when MTP loaded).
+    let n_attn = nc.config.attention_block_count() + usize::from(nc.mtp.is_some());
     let dsa = &nc.config.dsa;
     if n_attn > 0 {
         let idx_row_b = dsa.head_dim.saturating_mul(4); // 1 shared FP32 head (512 B/layer -> 4 KiB/tok Nano)
@@ -409,7 +432,7 @@ mod tests {
             lm_head_prefix: "lm_head".into(),
             qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None, deepseek2: None,
             glm5: None, gpt_oss: None, nemotron_h: None,
-            nemochonk: Some(Box::new(NemoChonkExtra { config: nc, head_read: [0.33; 3], layers: Vec::new() })),
+            nemochonk: Some(Box::new(NemoChonkExtra { config: nc, head_read: [0.33; 3], layers: Vec::new(), mtp: None })),
             nanbeige: None, f32_residual: false, media: None, sampling_arch: None, source_dir: None, max_position_embeddings: None, pooling_type: None, w0_identity: None, wsp_mutated: false, wsp_patch_digest: None, wsp_edit_epoch: 0, checkpoint_every: 0,
         };
 

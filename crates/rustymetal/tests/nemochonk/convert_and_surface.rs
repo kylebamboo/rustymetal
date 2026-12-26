@@ -447,18 +447,8 @@ fn hf_to_gguf_refuses_fitq_f8_orphan_qscale_and_consolidated() {
 #[test]
 fn gguf_quantize_plan_nemochonk_4_fixes() {
     let spec = TinyNcSpec { d: 32, latent: 32, ff_dense: 32, ff_exp: 32, include_mtp: true, ..TinyNcSpec::default() };
-    // Add an MTP blk.5.ffn_down_exps.weight to verify ffn_idx allows l < block_count + nextn_predict_layers!
-    let bytes = build_tiny_nemochonk_gguf(
-        &spec,
-        &[],
-        |_, _| {},
-        &[(
-            "blk.5.ffn_down_exps.weight",
-            vec![spec.ff_exp, spec.latent, spec.n_exp],
-            GgmlType::F32,
-            vec![0.1; spec.n_exp * spec.latent * spec.ff_exp],
-        )],
-    );
+    // Inline MTP blk.5.ffn_down_exps.weight is emitted by build_tiny_nemochonk_gguf (verifies ffn_idx allows l < block_count + nextn_predict_layers).
+    let bytes = build_tiny_nemochonk_gguf(&spec, &[], |_, _| {}, &[]);
     let tmp = crate::tmp_path::TmpPath::new("nemochonk-plan", "gguf");
     std::fs::write(&tmp, &bytes).unwrap();
     let g = Gguf::open(&tmp, Device::Cpu).unwrap();

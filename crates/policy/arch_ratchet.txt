@@ -75,6 +75,7 @@ allow upward moe_store -> nn
 allow upward moe_store -> preflight
 allow upward mtp -> deepseek2
 allow upward mtp -> glm5
+allow upward mtp -> nemochonk
 allow upward mtp -> qwen4
 allow upward muse -> checkpoint
 allow upward muse -> lora

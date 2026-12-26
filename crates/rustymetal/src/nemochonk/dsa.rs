@@ -243,6 +243,25 @@ impl NemoChonkMqaLayer {
         mm: crate::MatmulImpl,
         fast: bool,
     ) -> Result<(Array, Option<(Array, Array)>, Option<Array>)> {
+        let prev_kv = cache.and_then(|c| c.stores(layer_idx));
+        let prev_idx_k = cache.and_then(|c| c.qwen4_idx_k.get(layer_idx).and_then(Option::as_ref));
+        let cache_cfg = cache.map(KvCache::config);
+        self.forward_with_kv(x, prev_kv, prev_idx_k, cache_cfg, offset, mm, fast)
+    }
+
+    /// Forward pass against explicit optional KV and FP32 DSA indexer stores (shared by trunk
+    /// blocks and inline MTP `blk.{layers}`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn forward_with_kv(
+        &self,
+        x: &Array,
+        prev_kv: Option<(&Array, &Array)>,
+        prev_idx_k: Option<&Array>,
+        cache_cfg: Option<&KvCacheConfig>,
+        offset: usize,
+        mm: crate::MatmulImpl,
+        fast: bool,
+    ) -> Result<(Array, Option<(Array, Array)>, Option<Array>)> {
         let &[b, t_q, _] = x.shape() else {
             return Err(Error::InvalidArgument(format!(
                 "nemochonk mqa expects [B, T, D], got {:?}",
@@ -261,11 +280,9 @@ impl NemoChonkMqaLayer {
         let k = yk.try_astype(dt)?.try_reshape(&[b, t_q, self.num_kv_heads, self.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
         let v = yv.try_astype(dt)?.try_reshape(&[b, t_q, self.num_kv_heads, self.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
 
-        let prev_idx_k = cache.and_then(|c| c.qwen4_idx_k.get(layer_idx).and_then(Option::as_ref));
-        let cache_cfg = cache.map(KvCache::config);
         let (sel, next_idx_k) = self.indexer.select_keys(x, prev_idx_k, cache_cfg, offset, mm)?;
 
-        let (attn_out, new_kv) = match cache {
+        let (attn_out, new_kv) = match cache_cfg {
             None => {
                 let o = match sel {
                     QsaSelection::AllCausal => {
@@ -277,14 +294,13 @@ impl NemoChonkMqaLayer {
                 };
                 (o, None)
             }
-            Some(c) => {
+            Some(cfg) => {
                 let t_k = offset + t_q;
-                let ks_new = c.store_rows(&k)?;
-                let vs_new = c.store_rows(&v)?;
-                let target = c.config().rows_at(t_k);
-                let (prev_k, prev_v) = c
-                    .stores(layer_idx)
-                    .map_or((None, None), |(pk, pv)| (Some(pk), Some(pv)));
+                let store_dt = cfg.store_dt(k.dtype());
+                let ks_new = k.try_astype(store_dt)?;
+                let vs_new = v.try_astype(store_dt)?;
+                let target = cfg.rows_at(t_k);
+                let (prev_k, prev_v) = prev_kv.map_or((None, None), |(pk, pv)| (Some(pk), Some(pv)));
                 let k_store = append_kv_4d(prev_k, &ks_new, offset, target)?;
                 let v_store = append_kv_4d(prev_v, &vs_new, offset, target)?;
                 let o = sparse_gqa_attention_cached_with(&q, &k_store, &v_store, t_k, scale, &sel, off32, fast)?;

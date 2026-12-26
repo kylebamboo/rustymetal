@@ -34,6 +34,7 @@ use crate::deepseek2::{DEEPSEEK2_MTP_DEFAULT_K, DeepSeek2MtpHead, DeepSeek2MtpSt
 use crate::glm5::{GLM5_MTP_DEFAULT_K, Glm5MtpHead, Glm5MtpState};
 use crate::grammar::{DraftMaskPlan, GrammarDraftProbe, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
+use crate::nemochonk::{NEMO_MTP_DEFAULT_K, NemoChonkMtpHead, NemoChonkMtpState};
 use crate::nn::LlamaModel;
 use crate::qwen4::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain_f32_in_place};
@@ -342,6 +343,7 @@ pub enum MtpState {
     Qwen4(Qwen4MtpState),
     DeepSeek2(DeepSeek2MtpState),
     Glm5(Glm5MtpState),
+    NemoChonk(Box<NemoChonkMtpState>),
 }
 
 impl MtpState {
@@ -351,6 +353,7 @@ impl MtpState {
             Self::Qwen4(s) => s.len(),
             Self::DeepSeek2(s) => s.len(),
             Self::Glm5(s) => s.len(),
+            Self::NemoChonk(s) => s.len(),
         }
     }
 
@@ -364,6 +367,7 @@ impl MtpState {
             Self::Qwen4(s) => s.clear(),
             Self::DeepSeek2(s) => s.clear(),
             Self::Glm5(s) => s.clear(),
+            Self::NemoChonk(s) => s.clear(),
         }
     }
 
@@ -372,13 +376,14 @@ impl MtpState {
             Self::Qwen4(s) => s.truncate(keep),
             Self::DeepSeek2(s) => s.truncate(keep),
             Self::Glm5(s) => s.truncate(keep),
+            Self::NemoChonk(s) => s.truncate(keep),
         }
     }
 
     /// Number of sequential MTP blocks (`nextn_predict_layers`).
     pub fn num_blocks(&self) -> usize {
         match self {
-            Self::Qwen4(_) => 1,
+            Self::Qwen4(_) | Self::NemoChonk(_) => 1,
             Self::DeepSeek2(s) => s.num_blocks(),
             Self::Glm5(s) => s.num_blocks(),
         }
@@ -390,6 +395,7 @@ impl MtpState {
             Self::Qwen4(s) => vec![s.len()],
             Self::DeepSeek2(s) => s.block_lens().to_vec(),
             Self::Glm5(s) => s.block_lens().to_vec(),
+            Self::NemoChonk(s) => vec![s.len()],
         }
     }
 
@@ -397,7 +403,7 @@ impl MtpState {
     /// [`Self::rewind_for_rebuild`] and a re-run of the verified tail restore them).
     pub fn needs_rebuild(&self) -> bool {
         match self {
-            Self::Qwen4(_) => false,
+            Self::Qwen4(_) | Self::NemoChonk(_) => false,
             Self::DeepSeek2(s) => s.needs_rebuild(),
             Self::Glm5(s) => s.needs_rebuild(),
         }
@@ -410,9 +416,12 @@ impl MtpState {
         match self {
             Self::Qwen4(s) => {
                 let ok = s.len() >= start;
-                if ok {
-                    s.truncate(start);
-                }
+                if ok { s.truncate(start); }
+                ok
+            }
+            Self::NemoChonk(s) => {
+                let ok = s.len() >= start;
+                if ok { s.truncate(start); }
                 ok
             }
             Self::DeepSeek2(s) => s.rewind_for_rebuild(start),
@@ -425,6 +434,7 @@ impl MtpState {
             Self::Qwen4(s) => s.arrays(),
             Self::DeepSeek2(s) => s.arrays(),
             Self::Glm5(s) => s.arrays(),
+            Self::NemoChonk(s) => s.arrays(),
         }
     }
 
@@ -447,6 +457,7 @@ impl MtpState {
             Self::Qwen4(_) => "mtp",
             Self::DeepSeek2(_) => "mtp_ds2",
             Self::Glm5(_) => "mtp_glm5",
+            Self::NemoChonk(_) => "mtp_nemochonk",
         }
     }
 
@@ -458,6 +469,7 @@ impl MtpState {
             Self::Qwen4(s) => s.write_state(w),
             Self::DeepSeek2(s) => s.write_state(w),
             Self::Glm5(s) => s.write_state(w),
+            Self::NemoChonk(s) => s.write_state(w),
         }
     }
 
@@ -472,6 +484,7 @@ impl MtpState {
             "mtp" => Ok(Self::Qwen4(Qwen4MtpState::read_state(config, r, device)?)),
             "mtp_ds2" => Ok(Self::DeepSeek2(DeepSeek2MtpState::read_state(config, r, device)?)),
             "mtp_glm5" => Ok(Self::Glm5(Glm5MtpState::read_state(config, r, device)?)),
+            "mtp_nemochonk" => Ok(Self::NemoChonk(Box::new(NemoChonkMtpState::read_state(config, r, device)?))),
             other => Err(Error::Format(format!("unsupported MTP state section {other:?}"))),
         }
     }
@@ -490,6 +503,7 @@ pub enum MtpHeadRef<'a> {
     Qwen4(&'a Qwen4MtpHead),
     DeepSeek2(&'a DeepSeek2MtpHead),
     Glm5(&'a Glm5MtpHead),
+    NemoChonk(&'a NemoChonkMtpHead),
 }
 
 impl<'a> MtpHeadRef<'a> {
@@ -498,6 +512,7 @@ impl<'a> MtpHeadRef<'a> {
             Self::Qwen4(_) => "Qwen4 MTP",
             Self::DeepSeek2(_) => "DeepSeek2 MTP",
             Self::Glm5(_) => "GLM-5 MTP",
+            Self::NemoChonk(_) => "NemoChonk MTP",
         }
     }
 
@@ -506,6 +521,7 @@ impl<'a> MtpHeadRef<'a> {
             Self::Qwen4(_) => QWEN4_MTP_DEFAULT_K,
             Self::DeepSeek2(_) => DEEPSEEK2_MTP_DEFAULT_K,
             Self::Glm5(_) => GLM5_MTP_DEFAULT_K,
+            Self::NemoChonk(_) => NEMO_MTP_DEFAULT_K,
         }
     }
 
@@ -514,6 +530,7 @@ impl<'a> MtpHeadRef<'a> {
             Self::Qwen4(_) => QWEN4_MTP_DEFAULT_K,
             Self::DeepSeek2(h) => h.blocks.len().max(DEEPSEEK2_MTP_DEFAULT_K),
             Self::Glm5(h) => h.blocks.len().max(GLM5_MTP_DEFAULT_K),
+            Self::NemoChonk(_) => NEMO_MTP_DEFAULT_K,
         }
     }
 
@@ -523,6 +540,14 @@ impl<'a> MtpHeadRef<'a> {
             Self::Qwen4(_) => MtpState::Qwen4(Qwen4MtpState::new(config)),
             Self::DeepSeek2(h) => MtpState::DeepSeek2(h.new_state(config)),
             Self::Glm5(h) => MtpState::Glm5(h.new_state(config)),
+            Self::NemoChonk(h) => {
+                if config.window.is_some() || config.quant.is_some() {
+                    return Err(Error::Unsupported(
+                        "NemoChonk Sparse-MQA + DSA does not support --kv-window or --kv-quant cache overrides".into(),
+                    ));
+                }
+                MtpState::NemoChonk(Box::new(h.new_state(config)))
+            }
         })
     }
 
@@ -542,143 +567,54 @@ impl<'a> MtpHeadRef<'a> {
         state: &mut MtpState,
     ) -> Result<Array> {
         match (self, state) {
-            (Self::Qwen4(h), MtpState::Qwen4(s)) => {
-                h.advance_prefill_chunk(model, prev_last_h, chunk_h, chunk_tokens, s)
-            }
-            (Self::DeepSeek2(h), MtpState::DeepSeek2(s)) => {
-                h.advance_prefill_chunk(model, prev_last_h, chunk_h, chunk_tokens, s)
-            }
-            (Self::Glm5(h), MtpState::Glm5(s)) => {
-                h.advance_prefill_chunk(model, prev_last_h, chunk_h, chunk_tokens, s)
-            }
+            (Self::Qwen4(h), MtpState::Qwen4(s)) => h.advance_prefill_chunk(model, prev_last_h, chunk_h, chunk_tokens, s),
+            (Self::DeepSeek2(h), MtpState::DeepSeek2(s)) => h.advance_prefill_chunk(model, prev_last_h, chunk_h, chunk_tokens, s),
+            (Self::Glm5(h), MtpState::Glm5(s)) => h.advance_prefill_chunk(model, prev_last_h, chunk_h, chunk_tokens, s),
+            (Self::NemoChonk(h), MtpState::NemoChonk(s)) => h.advance_prefill_chunk(model, prev_last_h, chunk_h, chunk_tokens, s),
             _ => Err(Error::Internal("MtpHeadRef / MtpState architecture mismatch".into())),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn propose_draft_with_grammar(
-        self,
-        model: &LlamaModel,
-        prev_h: &Array,
-        verified_tok: u32,
-        state: &mut MtpState,
-        stop_ids: &[u32],
-        max_draft: usize,
-        grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
-        p_min: f32,
+        self, model: &LlamaModel, prev_h: &Array, verified_tok: u32, state: &mut MtpState,
+        stop_ids: &[u32], max_draft: usize, grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>, p_min: f32,
     ) -> Result<Vec<u32>> {
-        self.propose_draft_with_sampling(
-            model,
-            prev_h,
-            verified_tok,
-            state,
-            stop_ids,
-            max_draft,
-            grammar,
-            None,
-            p_min,
-        )
+        self.propose_draft_with_sampling(model, prev_h, verified_tok, state, stop_ids, max_draft, grammar, None, p_min)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn propose_draft_with_sampling(
-        self,
-        model: &LlamaModel,
-        prev_h: &Array,
-        verified_tok: u32,
-        state: &mut MtpState,
-        stop_ids: &[u32],
-        max_draft: usize,
-        grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
-        sampling: Option<&DraftSampling<'_>>,
-        p_min: f32,
+        self, model: &LlamaModel, prev_h: &Array, verified_tok: u32, state: &mut MtpState,
+        stop_ids: &[u32], max_draft: usize, grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        sampling: Option<&DraftSampling<'_>>, p_min: f32,
     ) -> Result<Vec<u32>> {
-        self.propose_draft_with_sampling_and_head(
-            model,
-            prev_h,
-            verified_tok,
-            state,
-            stop_ids,
-            max_draft,
-            grammar,
-            sampling,
-            p_min,
-            None,
-        )
+        self.propose_draft_with_sampling_and_head(model, prev_h, verified_tok, state, stop_ids, max_draft, grammar, sampling, p_min, None)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn propose_draft_with_sampling_and_head(
-        self,
-        model: &LlamaModel,
-        prev_h: &Array,
-        verified_tok: u32,
-        state: &mut MtpState,
-        stop_ids: &[u32],
-        max_draft: usize,
-        grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
-        sampling: Option<&DraftSampling<'_>>,
-        p_min: f32,
-        pruned_head: Option<&PrunedDraftHead>,
+        self, model: &LlamaModel, prev_h: &Array, verified_tok: u32, state: &mut MtpState,
+        stop_ids: &[u32], max_draft: usize, grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        sampling: Option<&DraftSampling<'_>>, p_min: f32, pruned_head: Option<&PrunedDraftHead>,
     ) -> Result<Vec<u32>> {
         match (self, state) {
-            (Self::Qwen4(h), MtpState::Qwen4(s)) => h.propose_draft_with_sampling_and_head(
-                model,
-                prev_h,
-                verified_tok,
-                s,
-                stop_ids,
-                max_draft,
-                grammar,
-                sampling,
-                p_min,
-                pruned_head,
-            ),
-            (Self::DeepSeek2(h), MtpState::DeepSeek2(s)) => h.propose_draft_with_sampling_and_head(
-                model,
-                prev_h,
-                verified_tok,
-                s,
-                stop_ids,
-                max_draft,
-                grammar,
-                sampling,
-                p_min,
-                pruned_head,
-            ),
-            (Self::Glm5(h), MtpState::Glm5(s)) => h.propose_draft_with_sampling_and_head(
-                model,
-                prev_h,
-                verified_tok,
-                s,
-                stop_ids,
-                max_draft,
-                grammar,
-                sampling,
-                p_min,
-                pruned_head,
-            ),
+            (Self::Qwen4(h), MtpState::Qwen4(s)) => h.propose_draft_with_sampling_and_head(model, prev_h, verified_tok, s, stop_ids, max_draft, grammar, sampling, p_min, pruned_head),
+            (Self::DeepSeek2(h), MtpState::DeepSeek2(s)) => h.propose_draft_with_sampling_and_head(model, prev_h, verified_tok, s, stop_ids, max_draft, grammar, sampling, p_min, pruned_head),
+            (Self::Glm5(h), MtpState::Glm5(s)) => h.propose_draft_with_sampling_and_head(model, prev_h, verified_tok, s, stop_ids, max_draft, grammar, sampling, p_min, pruned_head),
+            (Self::NemoChonk(h), MtpState::NemoChonk(s)) => h.propose_draft_with_sampling_and_head(model, prev_h, verified_tok, s, stop_ids, max_draft, grammar, sampling, p_min, pruned_head),
             _ => Err(Error::Internal("MtpHeadRef / MtpState architecture mismatch".into())),
         }
     }
 
     pub fn populate_state_only(
-        self,
-        model: &LlamaModel,
-        h_seq: &Array,
-        next_tokens: &[u32],
-        state: &mut MtpState,
+        self, model: &LlamaModel, h_seq: &Array, next_tokens: &[u32], state: &mut MtpState,
     ) -> Result<()> {
         match (self, state) {
-            (Self::Qwen4(h), MtpState::Qwen4(s)) => {
-                h.populate_state_only(model, h_seq, next_tokens, s)
-            }
-            (Self::DeepSeek2(h), MtpState::DeepSeek2(s)) => {
-                h.populate_state_only(model, h_seq, next_tokens, s)
-            }
-            (Self::Glm5(h), MtpState::Glm5(s)) => {
-                h.populate_state_only(model, h_seq, next_tokens, s)
-            }
+            (Self::Qwen4(h), MtpState::Qwen4(s)) => h.populate_state_only(model, h_seq, next_tokens, s),
+            (Self::DeepSeek2(h), MtpState::DeepSeek2(s)) => h.populate_state_only(model, h_seq, next_tokens, s),
+            (Self::Glm5(h), MtpState::Glm5(s)) => h.populate_state_only(model, h_seq, next_tokens, s),
+            (Self::NemoChonk(h), MtpState::NemoChonk(s)) => h.populate_state_only(model, h_seq, next_tokens, s),
             _ => Err(Error::Internal("MtpHeadRef / MtpState architecture mismatch".into())),
         }
     }
@@ -727,6 +663,9 @@ impl LlamaModel {
         }
         if let Some(h) = self.glm5.as_deref().and_then(|g| g.mtp.as_deref()) {
             return Some(MtpHeadRef::Glm5(h));
+        }
+        if let Some(h) = self.nemochonk.as_deref().and_then(|nc| nc.mtp.as_deref()) {
+            return Some(MtpHeadRef::NemoChonk(h));
         }
         None
     }

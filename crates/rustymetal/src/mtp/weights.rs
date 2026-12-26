@@ -170,5 +170,8 @@ pub(crate) fn head_arrays(model: &LlamaModel) -> Vec<Array> {
             head(b.head_norm.as_ref(), b.head_proj.as_ref(), &mut v);
         }
     }
+    if let Some(mtp) = model.nemochonk.as_deref().and_then(|nc| nc.mtp.as_deref()) {
+        mtp.arrays(&mut v);
+    }
     v
 }

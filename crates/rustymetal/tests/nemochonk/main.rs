@@ -6,6 +6,7 @@
 
 mod convert_and_surface;
 mod fp_invariants;
+mod mtp;
 mod safety_and_refusals;
 mod t1_kernels;
 #[path = "../support/tmp_path.rs"]
@@ -72,6 +73,8 @@ pub(crate) struct TinyNcSpec {
     pub(crate) ff_dense: usize,
     pub(crate) ff_exp: usize,
     pub(crate) include_mtp: bool,
+    pub(crate) mtp_n_exp: Option<usize>,
+    pub(crate) mtp_include_pre_exp_norm: bool,
     pub(crate) weight_ty: GgmlType,
 }
 
@@ -96,6 +99,8 @@ impl Default for TinyNcSpec {
             ff_dense: 32,
             ff_exp: 32,
             include_mtp: true,
+            mtp_n_exp: None,
+            mtp_include_pre_exp_norm: true,
             weight_ty: GgmlType::F32,
         }
     }
@@ -127,10 +132,16 @@ pub(crate) fn build_tiny_nemochonk_gguf(
     let mut rng = Rng::new(0x5EED_CAFE_1234);
     let (d, v) = (spec.d, spec.vocab);
     // 5 trunk blocks: [0: GDP only, 1: GDP+Dense, 2: MQA+MoE, 3: GDP only, 4: MQA+MoE]
-    let kv_arr = vec![0u32, 0, spec.hkv_mqa as u32, 0, spec.hkv_mqa as u32];
-    let ff_arr = vec![0u32, spec.ff_dense as u32, 0, 0, 0];
-    let ff_exp_arr = vec![0u32, 0, spec.ff_exp as u32, 0, spec.ff_exp as u32];
+    // plus optional inline MTP blk.5 (Sparse-MQA + MoE, no hc_*).
+    let mut kv_arr = vec![0u32, 0, spec.hkv_mqa as u32, 0, spec.hkv_mqa as u32];
+    let mut ff_arr = vec![0u32, spec.ff_dense as u32, 0, 0, 0];
+    let mut ff_exp_arr = vec![0u32, 0, spec.ff_exp as u32, 0, spec.ff_exp as u32];
     let mtp_layers = usize::from(spec.include_mtp);
+    if spec.include_mtp {
+        kv_arr.push(spec.hkv_mqa as u32);
+        ff_arr.push(0);
+        ff_exp_arr.push(spec.ff_exp as u32);
+    }
     let total_blocks = 5 + mtp_layers;
 
     let mut md: Vec<(String, Value)> = vec![
@@ -256,9 +267,42 @@ pub(crate) fn build_tiny_nemochonk_gguf(
     }
 
     if spec.include_mtp {
-        // Inline blk.5 MTP tensors (skipped in Slice 1).
-        add("blk.5.eh_proj.weight".into(), vec![2 * d, d], GgmlType::F32, vec![0.0; 2 * d * d]);
-        add("blk.5.enorm.weight".into(), vec![d], GgmlType::F32, vec![1.0; d]);
+        // Inline blk.5 MTP block: plain single-stream Sparse-MQA + MoE (no hc_*).
+        let p = |s: &str| format!("blk.5.{s}");
+        let q_out = spec.h_mqa * spec.hd_mqa;
+        let kv_out = spec.hkv_mqa * spec.hd_mqa;
+        let fe = spec.ff_exp;
+        let l = spec.latent;
+        let e = spec.mtp_n_exp.unwrap_or(spec.n_exp);
+        add(p("nextn.enorm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
+        add(p("nextn.hnorm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
+        add(p("nextn.eh_proj.weight"), vec![2 * d, d], wt, rng.vec(d * 2 * d, 0.15));
+        add(p("nextn.shared_head_norm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
+        add(p("attn_norm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
+        add(p("attn_q.weight"), vec![d, q_out], wt, rng.vec(q_out * d, 0.15));
+        add(p("attn_k.weight"), vec![d, kv_out], wt, rng.vec(kv_out * d, 0.15));
+        add(p("attn_v.weight"), vec![d, kv_out], wt, rng.vec(kv_out * d, 0.15));
+        add(p("attn_output.weight"), vec![q_out, d], wt, rng.vec(d * q_out, 0.15));
+        add(p("indexer.q_norm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
+        add(p("indexer.q_norm.bias"), vec![d], GgmlType::F32, rng.vec(d, 0.05));
+        add(p("indexer.k_norm.weight"), vec![spec.dsa_d], GgmlType::F32, rng.pos_vec(spec.dsa_d, 0.9, 0.2));
+        add(p("indexer.k_norm.bias"), vec![spec.dsa_d], GgmlType::F32, rng.vec(spec.dsa_d, 0.05));
+        add(p("indexer.attn_q_b.weight"), vec![d, spec.dsa_h * spec.dsa_d], wt, rng.vec(spec.dsa_h * spec.dsa_d * d, 0.15));
+        add(p("indexer.attn_k.weight"), vec![d, spec.dsa_d], wt, rng.vec(spec.dsa_d * d, 0.15));
+        add(p("indexer.proj.weight"), vec![d, spec.dsa_h], GgmlType::F32, rng.vec(spec.dsa_h * d, 0.15));
+        add(p("ffn_norm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
+        if spec.mtp_include_pre_exp_norm {
+            add(p("ffn_pre_exp_norm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
+        }
+        add(p("ffn_routed_norm.weight"), vec![l], GgmlType::F32, rng.pos_vec(l, 0.9, 0.2));
+        add(p("ffn_gate_inp.weight"), vec![d, e], GgmlType::F32, rng.vec(e * d, 0.15));
+        add(p("exp_probs_b.bias"), vec![e], GgmlType::F32, rng.vec(e, 0.05));
+        add(p("ffn_latent_down.weight"), vec![d, l], wt, rng.vec(l * d, 0.15));
+        add(p("ffn_latent_up.weight"), vec![l, d], wt, rng.vec(d * l, 0.15));
+        add(p("ffn_up_exps.weight"), vec![l, fe, e], wt, rng.vec(e * fe * l, 0.12));
+        add(p("ffn_down_exps.weight"), vec![fe, l, e], wt, rng.vec(e * l * fe, 0.12));
+        add(p("ffn_up_shexp.weight"), vec![d, fe], wt, rng.vec(fe * d, 0.12));
+        add(p("ffn_down_shexp.weight"), vec![fe, d], wt, rng.vec(d * fe, 0.12));
     }
     for (name, dims, ty, data) in extra_tensors {
         add((*name).to_string(), dims.clone(), *ty, data.clone());

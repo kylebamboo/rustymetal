@@ -28,8 +28,8 @@ fn nemochonk_loader_refusals_pinned_strings() {
     let bad_sched = build_tiny_nemochonk_gguf(
         &spec,
         &[
-            ("nemochonk.feed_forward_length", Value::Array(ArrayValue::U32(vec![32, 32, 0, 0, 0]))),
-            ("nemochonk.expert_feed_forward_length", Value::Array(ArrayValue::U32(vec![32, 0, 32, 0, 32]))),
+            ("nemochonk.feed_forward_length", Value::Array(ArrayValue::U32(vec![32, 32, 0, 0, 0, 0]))),
+            ("nemochonk.expert_feed_forward_length", Value::Array(ArrayValue::U32(vec![32, 0, 32, 0, 32, 32]))),
         ],
         |_, _| {},
         &[],
@@ -288,7 +288,7 @@ fn reconfigure_for_accounting(model: &mut LlamaModel, n_blocks: usize, n_attn: u
         quantization: None, moe: None, hybrid: None, language_model_prefix: false,
         layer_attn: None, attn_temp_scale: None, sliding_window: None,
     };
-    model.nemochonk = Some(Box::new(NemoChonkExtra { config: nc, head_read: [0.33; 3], layers: Vec::new() }));
+    model.nemochonk = Some(Box::new(NemoChonkExtra { config: nc, head_read: [0.33; 3], layers: Vec::new(), mtp: None }));
 }
 
 fn build_tiny_pixtral_mmproj(proj_dim: usize) -> crate::tmp_path::TmpPath {

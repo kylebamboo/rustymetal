@@ -182,7 +182,7 @@ fn g1_g8_imatrix_refuses_unsupported_architectures_fail_closed() {
             moe: NemoChonkMoeConfig { num_experts: 4, num_experts_per_tok: 2, latent_size: 8, shared_experts: 1, norm_topk_prob: true, routed_scale: 1.0, router_bias_space: "score".into(), relu_clamp: DEFAULT_RELU_CLAMP },
             unemb_logits_in_fp32: true,
         },
-        head_read: [0.33; 3], layers: vec![],
+        head_read: [0.33; 3], layers: vec![], mtp: None,
     }));
     assert_eq!(collect_imatrix(&m_nc, &tokens, &opts, |_, _| {}).unwrap_err(), Error::Unsupported("imatrix: NemoChonk models are not yet supported".into()));
 }

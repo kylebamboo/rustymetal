@@ -188,7 +188,7 @@ fn nemochonk_mqa_index_and_gdp_inventory_matches_runtime() -> Result<()> {
             },
             unemb_logits_in_fp32: true,
         },
-        head_read: [0.; 3], layers: Vec::new(),
+        head_read: [0.; 3], layers: Vec::new(), mtp: None,
     }));
     assert_eq!(inv.dsa_index_bpt, 512);
     assert_eq!(inv.kv_decode_step_bytes(4096, 1, KvChoice::F16), 512 * (2048 + 4096));
