@@ -670,16 +670,17 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   CoW blocks, and releases only newly allocated CoW/tail blocks on uncommitted drop.
 - [`LlamaModel::forward_batch_tokens_paged`] drives `B >= 1` ragged sequences in one `[1, M_tot, hidden_size]`
   projection/MLP graph and one `eval` via `PagedBatchWriteTx`, returning `[m_s, vocab_size]` when
-  `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible under Slice 2A for
+  `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible for
   `ArchId::Standard | ArchId::MiniCpm5` with `sliding_window == None`, `layer_attn == None`, no recurrent state,
-  no Llama 4, no residual steering, and no multimodal projector, strictly under `ExecMode::Exact` and
-  `AttnImpl::Exact` (dense or eligible `Tq4` / `TqK8V4`), preserving `q_norm`/`k_norm`, `output_gate`,
-  `attn_temp_scale`, and active LoRA adapters. Dense `Exact` matches contiguous `forward` /
-  `forward_batch_tokens_selected` at **0-ULP (`to_bits()`)** on both GPU and CPU; `Tq4` / `TqK8V4` `Exact` is
-  **0-ULP GPU == CPU**. On any error, `pool` and every `seq` stay rolled back to their pre-call state.
+  no Llama 4, no residual steering, and no multimodal projector, under `ExecMode::Exact` (GPU or CPU,
+  `AttnImpl::Exact` only) or `ExecMode::Fast` on GPU (dense or eligible `Tq4` / `TqK8V4`), preserving
+  `q_norm`/`k_norm`, `output_gate`, `attn_temp_scale`, and active LoRA adapters. Dense `Exact` matches
+  contiguous `forward` / `forward_batch_tokens_selected` at **0-ULP (`to_bits()`)** on both GPU and CPU;
+  `Tq4` / `TqK8V4` `Exact` is **0-ULP GPU == CPU**. On any error, `pool` and every `seq` stay rolled back to
+  their pre-call state.
 - `PagedKvPool::bucketed_bytes` and `PagedKvPool::estimate_bucketed_bytes(_for_model)` report the 16 KiB
-  page-bucketed (`alloc::bucket`) backing pool bytes plus score scratch and TQ4 boundary-Q8 gather temporary
-  allowance.
+  page-bucketed (`alloc::bucket`) backing pool bytes plus score scratch, TQ4 boundary-Q8 gather temporary
+  allowance, and (for `Tq4` / `TqK8V4` pools) the `128 MiB` (`KV_PREFILL_SCRATCH`) prefill scratch allowance.
 
 **Serving scheduler integration (Slice 2B; `serve/paged.rs`, `serve/paged/{batch,radix,step}.rs`, `serve/config.rs`):**
 - `rustymetal serve --paged-kv` (router key `paged_kv`, default `false`) allocates one upfront
@@ -719,10 +720,49 @@ GPU (dense via `FastKvAttentionPaged` below, and paged `Tq4`/`TqK8V4`/boundary-Q
 (`"paged_kv: attention impl Flash is not supported (exact only)"`). `offload::cli::resolve_kv_at_load_for_paged`
 with `paged_kv = true` refuses `--kv-sparse-top-k` and quant modes outside `{none, tq4, tq-k8v4}` and bypasses
 the automatic `Tq4 -> SealedTq4` upgrade so `PagedKvPool` keeps legacy `Tq4` / `TqK8V4` and honors
-`tq4_protect_boundaries`. `serve/config.rs::validate_paged_kv_config` and `serve/paged.rs::validate_paged_kv_model`
-additionally refuse `--embeddings`, `--attn flash`, `--low-mem`, `--context-shift`, `--slot-save-path`,
-`--cache-disk`, speculative flags (`--draft-*`, `--spec-ngram`, `--mtp > 0`, `--mtp-model`), `--mmproj`,
-residual steering, and bidirectional encoders.
+`tq4_protect_boundaries`. `serve/paged.rs::validate_paged_kv_config` (re-exported by `serve/config.rs`) and
+`serve/paged.rs::validate_paged_kv_model` additionally refuse `--embeddings`, `--attn flash`, `--low-mem`,
+`--context-shift`, `--slot-save-path`, `--cache-disk`, speculative flags (`--draft-*`, `--spec-ngram`,
+`--mtp > 0`, `--mtp-model`), `--mmproj`, residual steering, and bidirectional encoders;
+`serve/profile.rs::apply_resolved_knobs` skips cached tune-profile `attn` overrides when `paged_kv` is enabled.
+
+### Fast paged dense attention
+
+On Apple7 or newer (`ctx.caps.simdgroup_f16_f32`), Fast GPU paged full-causal
+dense attention (`Prim::FastKvAttentionPaged { scale_bits, block_size, max_tk }`,
+`Array::try_fast_kv_attention_paged`, `prim_code = [63, 0]`, `eval/fast_attn_paged.rs`)
+uses split-K decode (`t1_attn_flash_decode_paged_d{64,128,256,512}_{f32,f16,bf16,f32_kvf16,f32_kvbf16}`
+in `flash_decode_paged_t1.metal`, 128 threads, reusing `t1_attn_flash_decode_reduce_{f32,f16,bf16}`
+when `splits > 1` or writing output directly in 1 dispatch when `splits == 1`) for
+head dimensions 64, 128, 256 and 512 up to 15 queries (`Tq < 16`), including 16 queries
+when the prefill grid `ceil(Tq / br) * (B * H)` (`br = 32` for `D <= 128`, `16` for `D >= 256`)
+has fewer than 64 threadgroups (`select_paged_dense_dispatch`). Other eligible shapes
+use half-staged `simdgroup_matrix` prefill (`t1_attn_flash_prefill_paged_d{64,128}_*` in
+`flash_attn_paged_t1.metal` with `BR = 32, BC = 32`, 128 threads; `t1_attn_flash_prefill_paged_d{256,512}_*`
+in `flash_attn_paged_wide_t1.metal` with `BR = 16`, `BC = 32` / 128 threads at `D = 256` and
+`BC = 64` / 256 threads at `D = 512`). Unsupported head dimensions, non-`simdgroup_f16_f32` devices,
+and pipelines whose `max_total_threads_per_threadgroup() < threads` fall back to exact
+`Prim::KvAttentionPaged` (profile labels `"t1_attn_flash_paged"` vs
+`"t1_attn_flash_paged_t2_fallback"`). CPU evaluation fails closed with
+`"FastKvAttentionPaged is GPU-only (ExecMode::Fast)"` and autodiff refuses with
+`"autodiff requires ExecMode::Exact (T2)"`. Each sequence's visible interval ends at
+`min(seq_len, offset + query_index + 1)`. Both `seq_len` and `offset + Tq` obey the T1 logical
+endpoint limit `u32::MAX - 1024` (`check_t1_logical_endpoint`), with 64-bit pool and partials indexing.
+
+Block-table permutations, copy-on-write, repeat evaluation, and masked stale or
+future KV values preserve output bits. Prefill zero-fills inactive staged rows,
+clamps non-finite staged `half4` lanes to `0.0h` before MMA while tracking the earliest
+non-finite key (`tile_nonfinite`) and per-row non-finite queries (`q_nonfinite`), and
+recomputes only affected rows with visible-only scalar arithmetic so unaffected earlier
+rows preserve MMA bits. Empty or NaN results use the canonical quiet NaN of the output
+dtype (`t1_store_exact<QT>`). Split-K partials are bounded by `min(128 MiB, max_buffer_length)`
+(including `alloc::bucket(part_bytes) <= max_buffer_length`), and all inputs/outputs are checked
+against `max_buffer_length`.
+
+Relative to exact, the dense finite-data bound is
+`abs(got - ref) <= tol + tol * abs(ref)`. Decode uses 1e-4 for F32,
+2e-3 for F16 and F32/kvF16, and 2e-2 for BF16 and F32/kvBF16. With
+half-finite inputs, prefill uses 3e-3, 4e-3 and 2e-2 respectively.
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,
 affine-quantised, or hybrid/recurrent paged KV; Exact/CPU `AttnImpl::Flash` paged KV; 0-ULP of Fast-tier paged
@@ -734,14 +774,17 @@ attention against Exact attention; 0-ULP of paged `Tq4` / `TqK8V4` attention aga
 with forked sequences, 0-ULP vs single-sequence; no full-pool copy / bounded live bytes; RAII drop, `truncate`,
 `fork_prefix`, rollback; refusal strings pinned; live-pool-alias refusal and rollback), `rustymetal/tests/kvcache/paged_batch_decode/paged_forward.rs`
 (`forward_batch_tokens_paged` dense 0-ULP vs contiguous and `Tq4`/`TqK8V4` GPU == CPU parity, CoW fork rollback,
-bucketed byte accounting, refusal guards), `rustymetal/tests/alloc_counters/paged_batch_zero_leak.rs` (zero buffer leak
+bucketed byte accounting, refusal guards), `rustymetal/tests/kvcache/paged_batch_decode/paged_fast.rs` (Slice 3 dense and
+`Tq4`/`TqK8V4`/boundary-Q8 Fast paged decode & prefill parity, 7 `0-ULP` invariants, unsupported-`D` T2 fallback and
+profile labels, CPU/autodiff/endpoint guards, `MiniCpm5` `output_gate` and LoRA under Fast), `rustymetal/tests/alloc_counters/paged_batch_zero_leak.rs` (zero buffer leak
 across `PagedBatchWriteTx` commits and drops), `rustymetal/tests/cli_suite/kv_load_policy_boundaries.rs`
 (`resolve_kv_at_load_for_paged` boundaries), `rustymetal/tests/kvcache/paged_batch_decode/mod.rs`
 (`PagedKvPool` CoW fork, 0-ULP GPU == CPU, ragged batch decode vs single sequence with Fast parity),
-`rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
-`rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs` (Slice 2B serving scheduler,
-CoW radix reuse, 2-tier LRU eviction, HTTP `400`/`503` isolation, CLI/router flags), and the `kvcache::pool`
-unit tests in `kvcache/pool/tests.rs` (including `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings`).
+`rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`, `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
+`rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs`, `serve/profile/tests.rs` (`paged_kv_blocks_tuned_flash_attn`),
+`eval/fast_attn_paged.rs` unit tests, `kernels/tests/tq4_t1.rs` (paged `T1PagedAttnParams`/`T1Tq4DecodeParams` `sizeof`,
+`ulong` `k_end`, canonical qNaN, `Tq = 16` paged decode), `kernels/src/bin/spillcheck.rs` (44 paged decode pipelines),
+and the `kvcache::pool` unit tests in `kvcache/pool/tests.rs` (including `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings`).
 
 Slot and prompt-cache restore use the same stride-span limit as live arrays, including for
 zero-length trimmed payloads. See [KV persistence](../SERVE_PERSISTENCE.md#file-format-and-fingerprint).
@@ -776,24 +819,3 @@ still captures applicable recurrent, PLE, and Inkling 2 shortconv step states fo
 `KvCache::commit_inkling2_speculative`, allowing `truncate_inkling2_speculative` to restore
 the exact shortconv window at any accepted boundary `base_len..=self.len`). The public
 `KvCache::forward_speculative` requests all rows.
-
-### Fast paged dense attention
-
-On Apple7 or newer, Fast GPU paged full-causal attention uses split-K decode for
-head dimensions 64, 128, 256 and 512 up to 15 queries, including 16 queries
-when the prefill grid has fewer than 64 threadgroups. Other eligible shapes
-use half-staged simdgroup prefill. Unsupported head dimensions and devices
-fall back to exact paged attention. Each sequence's visible interval ends at
-`min(seq_len, offset + query_index + 1)`. The T1 logical endpoint limit is
-`u32::MAX - 1024`, with 64-bit pool and partials indexing.
-
-Block-table permutations, copy-on-write, repeat evaluation, and masked stale or
-future KV values preserve output bits. Prefill zero-fills inactive staged rows,
-and uses visible-only scalar arithmetic for rows affected by non-finite KV.
-Empty or NaN results use the canonical quiet NaN of the output dtype.
-Split-K partials are bounded by 128 MiB and the device buffer length.
-
-Relative to exact, the dense finite-data bound is
-`abs(got - ref) <= tol + tol * abs(ref)`. Decode uses 1e-4 for F32,
-2e-3 for F16 and F32/kvF16, and 2e-2 for BF16 and F32/kvBF16. With
-half-finite inputs, prefill uses 3e-3, 4e-3 and 2e-2 respectively.

@@ -180,15 +180,29 @@ and the replay memory ceiling (2,048 tokens on CPU), with a minimum of one token
 
 ### Fast paged quantized attention
 
-Fast GPU paged Tq4 and TqK8V4 use paged split-K decode through 16 query rows,
-with max absolute error against exact of 1e-4 (F32), 5e-3 (F16) and 2.5e-2
-(BF16). The logical lengths and query endpoints obey the T1 limit
-`u32::MAX - 1024`. The reduce pass writes canonical quiet NaNs.
+For head dimensions `D ∈ {64, 128, 256, 512}`, Fast GPU paged `Tq4` and `TqK8V4`
+use paged split-K decode (`Prim::FastTq4FlashDecodePaged`,
+`t1_tq4_flash_decode[_k8v4]_paged_d{64,128,256,512}_{f32,f16,bf16}` in
+`flash_decode_tq4_t1.metal` with `ulong` `k_end = min(Offsets[b] + qi + 1, SeqLens[b])`
+widening, followed by `t1_tq4_flash_decode_reduce_{dt}`) through 16 query rows
+(`Tq <= 16`), with max absolute error against exact of `1e-4` (F32), `5e-3` (F16)
+and `2.5e-2` (BF16). Both `seq_len` and `offset + Tq` obey the T1 logical endpoint
+limit `u32::MAX - 1024` (`check_t1_logical_endpoint`). The reduce pass writes
+canonical quiet NaNs (`t1_store_exact<QT>`). CPU evaluation of
+`FastTq4FlashDecodePaged` refuses with `"FastTq4FlashDecode is GPU-only (ExecMode::Fast)"`.
 
-For longer prefills, gathering and decoding to dense K/V is eligible only
-when the combined dense planes for each sequence fit the 128 MiB prefill
-budget. The path uses T1 dense flash attention in the rotated basis and
-applies the inverse V rotation. Boundary Q8 uses gathered packed decode
-through 15 queries and the same bounded dense prefill thereafter, without a
-rotation. Prefill follows the dense half-finite bounds. Above the cap, the
-corresponding exact paged TQ4 or exact Q8 path is used.
+For longer prefills (`Tq >= 17`) with `D ∈ {64, 128, 256, 512}`, gathering and
+decoding to dense K/V (`kvcache/tq4/mod.rs::paged_attention_layer_tq4`) is
+eligible only when the combined dense K+V planes (`2 * hkv * seq_len * D * dt.size()`)
+for every sequence in the batch fit the `128 MiB` (`KV_PREFILL_SCRATCH`) prefill
+budget (`paged_prefill_fits`). The path runs T1 dense flash attention
+(`Array::try_fast_flash_attention`) in the rotated basis (rotating Q for `Tq4`,
+leaving Q and dequantised Q8 K unrotated for `TqK8V4`) and applies the inverse V
+rotation (`try_kv_tq4_rotate(..., is_v = true, inverse = true)`). Boundary Q8
+uses gathered packed decode (`Array::try_fast_flash_attention_q8`) through 15
+queries (`Tq <= 15`) and checks the same `128 MiB` dense prefill budget per
+sequence for `Tq >= 16` without a rotation. Prefill follows the dense half-finite
+bounds (`abs(got - ref) <= tol + tol * abs(ref)` with `3e-3` F32, `4e-3` F16,
+`2e-2` BF16). Above the cap or for unsupported `D`, the corresponding exact
+paged TQ4 (`try_kv_tq4_attention_paged`) or exact Q8 (`try_kv_attention_with`)
+path is used.

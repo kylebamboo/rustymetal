@@ -57,7 +57,7 @@ invalidates the matching entry, including its T1 thresholds.
 | `kv_quant` | `none`, `tq4` | Explicit `--kv-quant`, `--kv-dtype`, or `--low-mem` take precedence. TQ4 resolves via `tq4_mode_for_model` (sealed `SealedTq4` on eligible architectures, else legacy `Tq4`), requires a compatible cache, and is skipped with MLA (DeepSeek2 / GLM-5), context shift, a KV window, active MTP, or an external draft. |
 | `slots` | `1..=4` | Explicit `--slots` (including `auto`) and `--low-mem` take precedence. Gemma 4 with PLE or KV sharing accepts a cached value of `1` only. |
 | `prefill_chunk` | `64`, `128`, `256`, `512`, `1024`, `2048` | Explicit `--prefill-chunk` and `--low-mem` take precedence. |
-| `attn` | `exact`, `flash` | Explicit `--attn` and `--low-mem` take precedence. Flash requires model and resolved KV support. Router draft models inherit the target attention implementation where supported. |
+| `attn` | `exact`, `flash` | Explicit `--attn` and `--low-mem` take precedence; `--paged-kv` (router `paged_kv: true`) skips cached `attn`. Flash requires model and resolved KV support. Router draft models inherit the target attention implementation where supported. |
 | `profile` | `auto`, `interactive`, `code`, `desktop`, `team`, `batch` | Explicit `--profile` takes precedence. Cached entries also accept the legacy tune aliases described below. |
 | `pruned_draft_head` | `off`, `256`, `512`, `auto` | Explicit `--pruned-draft-head` takes precedence. Cached values require auto-MTP capability and are skipped with an external draft or TQ4-family KV. Enabled modes also require an RMVF table and MTP depth other than explicit or cached zero. |
 
