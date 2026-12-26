@@ -544,8 +544,10 @@ The [plain-text contrastive pair contract](FP_CONTRACT_WSP.md#62-plain-text-cont
 defines full-string tokenization, divergence spans, the KL anchor, and bundled protect records.
 
 The [step and stock W0 guard contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-guards-in-wsp-edit)
-covers dual T0 checks in `wsp edit`, including resumed sessions, in-memory overlays, and
-per-group step refreshes against fixed stock baselines in `--kv-axioms`.
+covers dual T0 checks in `wsp edit`, including resumed sessions, in-memory overlays,
+per-group step refreshes against fixed stock baselines in `--kv-axioms`, looped-layer preflight
+(`--allow-looped-layer` and looped Inkling 2 unlooped-coda/pre-loop default selection), and
+forward-budget coverage preflight (`--strict-budget`).
 
 The [Exact mixer readout probe](FP_CONTRACT_WSP.md#23-llamamodelattention_o_inputs_at) captures
 the Qwen3.5 Gated DeltaNet `out_proj` input in Hugging Face value-head order. The

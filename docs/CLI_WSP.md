@@ -161,7 +161,7 @@ alternative `--kv-axioms` input. Supply exactly one of `--contrastive-spans`,
 | `--protect-spans <jsonl>` | five bundled text anchors with `--contrastive-pairs`, otherwise none | An explicit token-ID spans file replaces the bundled anchors. The protect stage uses the mined residual direction (T0 input-order mean, no bucket vote) to seed a layer-level protected FFN basis via `WeightEditSession::seed_protected_ffn_direction` before locating. Candidate directions are orthogonalized against it. |
 | `--no-default-protect-spans` | off | Disables the bundled anchors for `--contrastive-pairs`. An explicit `--protect-spans` file still applies. |
 | `--layer <n>` | auto (`select_target_layer`) | Optional physical target layer (`--layer must be a non-negative integer, got {raw:?}` at `exit(2)`; `--layer {layer} out of range (model has {num_layers} physical layers)` at `exit(1)`). On looped Inkling 2, automatic selection uses the first eligible unlooped coda layer, then the first eligible pre-loop layer, then the physical midpoint. When targeting MoE, eligible layers require float `Experts::Dense` down projections (`--layer {layer} has quantized or offloaded MoE down_proj (not float Experts::Dense)`, `exit(1)`). Recurrent selections require `--allow-looped-layer`. |
-| `--allow-looped-layer` | off | Allows editing in the recurrent Inkling 2 core or a looped Nanbeige stack and emits a warning about recurrent amplification. Without the flag, a recurrent target exits with status 1 before probing. On Inkling 2, the error names the core and suggests the unlooped coda when one exists. |
+| `--allow-looped-layer` | off | Allows targeting the recurrent Inkling 2 core (and bypasses the looped-stack preflight on looped Nanbeige, which `check_wsp_supported` still refuses) and emits a warning about recurrent amplification (`warning: wsp edit: --layer {layer} is inside ...; recurrent amplification may occur`). Without the flag, a recurrent target exits with status 1 before probing (checked from headers before loading weights when `--layer` is explicit or on a looped Nanbeige stack). On Inkling 2, the refusal names the core and suggests the unlooped coda when one exists. |
 | `--min-domain-consistency <f>` | `0.80` when `domain_bucket` set | Finite fraction in `[0.0, 1.0]` (`--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}`, `exit(2)`). Refused if contrastive records lack `domain_bucket` (`--min-domain-consistency requires domain_bucket on contrastive records`, `exit(2)`). Requires `(yes_buckets as f64) >= min_c * 5.0` across the 5 canonical buckets (`0.80` => 4-of-5 passes, 3-of-5 fails; `0.0` disables only the fraction while still validating all 5 buckets). Currently supported only on Inkling 2 models; non-Inkling-2 models fail closed before running forwards (`wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models`). |
 | `--budget <10..=2000>` | `25` | Hard forward-pass budget in `10..=2000` (`--budget must be in 10..=2000, got {raw:?}`, `exit(2)`). Preflight checks coverage after accounting for guard and verification costs. |
 | `--strict-budget` | off | Requires enough forward passes to cover all edit and protect records. If the budget falls short, the command warns and exits with status 1 before probing. |
@@ -220,10 +220,15 @@ coverage includes the cost of whole axiom groups and any baseline refreshes betw
 If coverage is incomplete, the command emits
 `warning: wsp edit: --budget {budget} covers {kept}/{total} pairs (needs --budget >= {min_required} for full coverage)`.
 With `--strict-budget`, it exits with status 1 after the warning, before probing or writing
-`edits.json`. By default it continues with the available budget. On Inkling 2, truncated
-contrastive probing emits a second warning. With domain buckets, selection cycles through
-the five canonical buckets in UTF-8 order, then scores the selected records in file order.
-The command refuses a selection that leaves any bucket empty.
+`edits.json` (and fails closed from model headers before loading weights when `--corpus` is
+omitted on supported dense `Llama`/`Qwen2`/`Qwen3` or non-dense Inkling 2 inputs where header
+metadata determines exact coverage). By default it continues with the available budget; if zero
+contrastive edit records fit without domain buckets, it skips probing and writes `edits.json`
+with `guards.accepted: false`. On Inkling 2, truncated contrastive probing emits a second
+warning (`warning: wsp edit: --budget {budget} capped contrastive probing to {kept}/{total} records (pass --budget >= {min_required} for full sweep)`).
+With domain buckets, selection cycles through the five canonical buckets in UTF-8 order, then
+scores the selected records in file order. The command refuses a selection that leaves any
+bucket empty (including when zero edit records fit).
 
 The spans JSONL takes one JSON object per non-empty line and uses one schema per file.
 

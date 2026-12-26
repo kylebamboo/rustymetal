@@ -345,6 +345,29 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
   `edits.json` adds the cumulative values to `guards` and keeps the session's edit schema
   version. Guard metrics are updated as checks run, and `accepted` records whether any candidate
   committed during the invocation.
+- **Looped-layer and forward-budget preflight (`examples/wsp/edit_preflight.rs`, `examples/wsp/common.rs`, `examples/wsp/edit_nullspace.rs`):**
+  - `check_looped_layer_preflight` refuses `target_layer` in `cfg.core_start..cfg.core_end`
+    when `cfg.num_passes > 1` (Inkling 2 Loop) or any layer when `loops > 1` (Nanbeige) with
+    `Error::InvalidArgument` unless `--allow-looped-layer` is passed (which emits a stderr
+    amplification warning and continues; Nanbeige remains refused by `check_wsp_supported`).
+    `check_edit_header` runs this check from GGUF/HF headers before loading weights when
+    `--layer` is explicit or `loops > 1`, and `edit::run` re-checks the resolved layer after load.
+  - `select_target_layer` (`select_looped_inkling2_target`) on looped Inkling 2
+    (`cfg.num_passes > 1`) chooses the first eligible physical layer in
+    `(cfg.core_end..num_layers).chain(0..cfg.core_start)` before falling back to `num_layers / 2`,
+    where MoE eligibility requires float `Experts::Dense` down projections.
+  - Before probing, `contrastive_coverage` reserves `overhead` (baselines, stock `W0` capture,
+    locator/pullback taps, and verification sweeps), preserves at least `edit_costs[0]` while
+    prefix-allocating `protect_costs`, and prefix-allocates remaining forwards to `edit_costs`
+    (`min_required = overhead + sum(protect_costs) + sum(edit_costs)`). For `--kv-axioms`,
+    `kv_probe_coverage` accounts for deduplicated stock/step KL and MoE router baselines,
+    per-group axiom probes (`1 + 2 * (v_delta_f64.is_none())`), post-edit group guards, and
+    inter-group step-baseline refreshes across ascending `(layer, Option<expert>)` groups.
+    `check_probe_budget` warns whenever `budget < min_required` and returns `Error::InvalidArgument`
+    under `--strict-budget` before probing or writing `edits.json` (checked header-only when
+    metadata determines exact coverage without `--corpus`, and always checked after load). Without
+    `--strict-budget`, contrastive runs with `coverage.edit == 0` skip probing (`accepted: false`)
+    except domain-bucketed Inkling 2 runs, which fail closed listing all 5 canonical buckets.
 
 ### 6.2 Plain-text contrastive pairs
 
@@ -920,7 +943,9 @@ JSON integers; `applied[]` is a summary and is not the replay source.
 - **Looped `o_proj` cascade guidance:** Because core `o_proj` weights run up to 3x per token,
   chained sequences of 3–5+ edits on looped Inkling 2 `o_proj` should use tighter per-operator KL
   budgets (`--max-kl <= 0.012`), and CLI `--target attention` defaults `--top-cols` to `24` when
-  omitted on Inkling 2.
+  omitted on Inkling 2. Default `wsp edit` layer selection prefers the first eligible unlooped
+  coda (then pre-loop) layer and refuses looped core layers `core_start..core_end` unless
+  `--allow-looped-layer` is passed (§6.1).
 
 ### 9.5 APFS CoW Float-Patch GGUF Export (`wsp::gguf_export`)
 
