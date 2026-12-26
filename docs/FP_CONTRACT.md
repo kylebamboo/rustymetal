@@ -469,7 +469,7 @@ and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` ab
 
 ## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustymetal::kvcache`)
 
-Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, legacy Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), [sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv) (`KvQuant::{SealedTq4, TqK4V2, TqK3V2, Auto}`, `Prim::{KvSealedMean, KvSealedEncode, KvSealedAttention}`, T2 `kv_sealed_tq4.metal` / T1 `Domain::SealedTq4Fast`, RAII sealed speculative verification guards capped at `<= 15` draft tokens / `16` verify rows, and v3 persistence), atomic chunked prefill, turn-boundary rewind matching (including NemoChonk GDP-3 state and 3D/4D single-token `mtp_last_hc`), bit-preserving `KvCache::shrink_to_fit` / `shrink_to`, and speculative state capture with last-row logit selection: [fp-contract/kvcache.md](fp-contract/kvcache.md).
+Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, legacy Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), [sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv) (`KvQuant::{SealedTq4, TqK4V2, TqK3V2, Auto}`, `Prim::{KvSealedMean, KvSealedEncode, KvSealedAttention}`, T2 `kv_sealed_tq4.metal` / T1 `Domain::SealedTq4Fast` incl. streaming H64 prefill with `t1_tq4_sealed_qrot_*` and Gemma 4 Fast shared-plane `k_eq_v`, RAII sealed speculative verification guards capped at `<= 15` draft tokens / `16` verify rows, and v3 persistence), atomic chunked prefill, turn-boundary rewind matching (including NemoChonk GDP-3 state and 3D/4D single-token `mtp_last_hc`), bit-preserving `KvCache::shrink_to_fit` / `shrink_to`, and speculative state capture with last-row logit selection: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
 [MTP hidden-state capture](fp-contract/kvcache.md#mtp-hidden-state-capture) covers chunked and
 batched forward with selective logits.
@@ -489,7 +489,7 @@ covers plane validation and bounded token replay after a protected attention bou
 [Dyadic-Welford sparse sealed KV (T0 reference)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t0-reference),
 [Dyadic-Welford sparse sealed KV (T1 Metal decode)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode), and
 [Model-forward sparse sealed KV](fp-contract/kvcache.md#model-forward-sparse-sealed-kv)
-cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries, `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`), and model-forward cache integration.
+cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries (`DyadicDeltaMode::{Off, DiagClamped, PhaseSmooth}` + `tau_mass`), `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`), and model-forward cache integration.
 Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)

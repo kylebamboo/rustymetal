@@ -142,6 +142,10 @@ weights) call `prepare_weights` and `prepare` (`QK = 256`). For each `256`-weigh
 
 ### Tensor-Mixing Rules (Non-Pure `IQ3S` and `IQ3XXS`)
 
+Both `IQ3S` and `IQ3XXS` are K-mixes (`QuantType::is_k_mix() == true`), requiring
+`{arch}.block_count > 0` and an architecture in `K_MIX_ARCHS`, and applying Inkling 2 `Q8_0`
+promotion (`attn_sink_proj.weight`, `attn_k_conv_proj.weight`, `attn_v_conv_proj.weight`).
+
 1. **`IQ3S` (`MOSTLY_IQ3_S`, `ftype = 26` — 100% whole-file byte-identical to `llama-quantize IQ3_S`):**
    - `Output` or tied `TokenEmbd`: `Q6_K` (`Q8_0` if `K % 256 != 0`).
    - `n_expert == 8`: `AttnK` / `AttnV` -> `Q8_0`, `AttnOut` -> `Q5_K`.
@@ -172,8 +176,10 @@ weights) call `prepare_weights` and `prepare` (`QK = 256`). For each `256`-weigh
 - **Scale overflow (`scale16` / search):**
   `"iq3_xxs: block {b}: d {v:e} is not representable in f16 (input too large)"`,
   `"iq3_xxs: block {b}: the scale search overflowed (input too large)"` (and `iq3_s:` equivalent).
-- **Missing `--imatrix` (`plan.rs`):**
-  `"IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser"`.
+- **Missing `--imatrix` (`PlanOverrides::validate_imatrix` in `plan.rs`):**
+  `"IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser"` (enforced
+  upfront before opening the input file for both `IQ3XXS` and `IQ3XXSPure`, including `--ple-only`
+  runs).
 - **Override `K % 256 != 0` (`gguf_write.rs`):**
   `"GGUF tensor {name:?}: row length {k} is not a multiple of the IQ3_S block size 256"` (and `IQ3_XXS`).
 - **Tolerances:** T0 encoder `0-ULP` deterministic across runs/threads/3-D MoE slabs and

@@ -150,10 +150,16 @@ K/V inputs. Exact mode uses the independent K/V format. High-position
 (`pos >= 2048`) shared-plane logit differences against independent Fast planes
 are bounded by `1e-3` for F16 and `1e-2` for BF16.
 Sparse routing, asymmetric codecs and misaligned rotary segments use independent
-packed planes. A shared v3 persisted layer
+packed planes. Independent `sealed::append`, CPU evaluation, or non-Fast / mismatched-weight
+attention on a shared-plane layer fails closed with `Error::Unsupported`
+(`"shared-plane sealed KV requires Fast Gemma 4 attention"`), and dyadic sparse attention fails
+closed with `Error::Unsupported` (`"dyadic sparse attention does not support shared-plane sealed KV"`).
+A shared v3 persisted layer
 marks the V codec byte's high bit and stores the rotary half-width before
 the planes. The V payload then contains its dense sink and tail, and restore
-aliases the packed arrays from K.
+aliases the packed arrays from K (failing closed with `Error::Format`
+`"KV state: dyadic sparse attention does not support shared-plane sealed KV"` if restored into
+a `dyadic_sparse` cache).
 T1 uses a base-2 exponential and has maximum absolute error versus T2 of
 `1e-4` for F32 queries, `1e-3` for F16, and `1e-2` for BF16. Repeated T1
 runs on the same inputs are bitwise identical. The numerical check for the
@@ -175,8 +181,10 @@ both inputs to the new maximum, and inverse-rotates once after the merge. Muse a
 its sigmoid gate after rounding the attention result and gate to activation
 dtype, before the final store. All 44 `t1_tq4_sealed_{decode,prefill,merge}` pipelines have
 zero register spills (`kernelRegisterSpill == false`) and stay within static threadgroup memory
-limits (`20 KiB` for decode/merge, `16 KiB` for prefill). The prefill query
-rotation pipelines use zero static threadgroup bytes and require zero spills.
+limits (`20 KiB` for decode/merge, `16 KiB` for prefill). The 9 prefill query
+rotation pipelines (`t1_tq4_sealed_qrot_d{128,256,512}_{f16,bf16,f32}`) use zero static threadgroup bytes and require zero spills.
+Fast sealed attention also enforces the T1 logical endpoint cap (`u32::MAX - 1024`,
+`check_t1_logical_endpoint`).
 GPU dispatch fails closed with
 `Error::Unsupported` if required threadgroup threads exceed the pipeline maximum
 (`"{name}: {threads} threads per threadgroup, pipeline max {max_threads}"`) or if the split
@@ -236,7 +244,8 @@ retains its existing dispatch; opt-in model-forward routing is defined under
   `m_ref = max(m_anchor, s1)`. In that frame the summary mass fraction is
   `w0 = exp(s1 - m_ref) / (l_anchor * exp(m_anchor - m_ref) + exp(s1 - m_ref) + 1e-20)`.
   Multiply the phase-aware correction by `w0 / (w0 + tau_mass)` with
-  finite positive `tau_mass` (default `0.01`). Selected blocks do not influence
+  finite positive `tau_mass` (default `0.01`; `try_with_tau_mass` refuses non-finite or `<= 0`
+  with `Error::InvalidArgument("dyadic tau_mass must be finite and positive")`). Selected blocks do not influence
   the anchor, regardless of the split count. The overflow fixture allows a
   summary more than 90 nats above the anchor and requires finite output.
 - The same low-frequency pair mask (`theta * 63 < pi/2`) and signed H64 transform

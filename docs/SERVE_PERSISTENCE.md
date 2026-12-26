@@ -97,7 +97,11 @@ the retained suffix in modulo-row order.
 Version 3 files store populated sealed global slots with KV plane tag `3` (`TAG_SEALED`), followed by
 `sealed_len`, `tail_len` (`u64` LE), K/V code widths (`u8`), and five trimmed arrays per side (`sinks`
 to `min(len, 16)`, `qs` and `meta` to `sealed_len`, `blk_mean` to `sealed_len / 64`, `tail` to
-`tail_len`). Populated SWA ring slots in v3 use tag `2` and scrub rejected physical rows to zero bytes
+`tail_len`). For Gemma 4 Fast shared-plane sealed layers (`rotary_half.is_some()` with equal K/V widths),
+the V code-width byte sets bit `0x80`, `rotary_half` (`u64` LE) follows the widths, the V payload stores
+only `sinks` and `tail` (2 arrays), and restore aliases V's packed arrays (`qs`, `meta`, `blk_mean`) from
+K while refusing to hydrate a shared-plane layer into a `dyadic_sparse` cache (`"KV state: dyadic sparse
+attention does not support shared-plane sealed KV"`). Populated SWA ring slots in v3 use tag `2` and scrub rejected physical rows to zero bytes
 before writing (`scrub_ring_rows`). Hydration checks the v3 version match (`"KV state file version does
 not match sealed KV mode"`), requires tag `3` on sealed slots, validates strict array trim counts and
 plane geometry, and checks every required attention slot against the model's per-layer `(Hkv, D,

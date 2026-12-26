@@ -170,8 +170,15 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
      the ring layout with absolute positions after wrap. Global slots retain full K/V, or use
      [sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv) when a sealed
      `--kv-quant` mode (`tq4`, `tq-k4v2`, `tq-k3v2`, or `auto`) is selected (SWA donor rings stay
-     lossless 16-bit; batched `B > 1` falls back to per-slot forwards; `--kv-window` and non-sealed
-     `--kv-quant` stay refused).
+     lossless 16-bit; batched `B > 1` falls back to per-slot forwards; `--kv-window`, non-sealed
+     `--kv-quant`, and non-empty vision `img_spans` (`ERR_VISION_NONCAUSAL`, checked before append
+     in `gemma4/kv.rs`) stay refused). On Fast GPU `k_eq_v` global layers (`!has_v_proj`,
+     `attention_factor == 1.0`, empty `img_spans`, `dyadic_sparse == None`) with `KvQuant::SealedTq4`
+     and H64-aligned proportional RoPE, donor and shared layers use the shared-plane sealed layout
+     (`keqv::try_append` / `keqv::attend_donor`: `d + 2 * half` packed channels — `640` vs `1024` at
+     `D = 512, half = 64` — multiplying Q by `k_norm` weight in F32 on shared unrotated channels);
+     Exact mode, asymmetric codecs, sparse routing, and misaligned rotary segments stay on
+     independent K/V planes.
    - A whole-image prefill chunk can exceed the ring's text-chunk cap. SWA donor attention and
      its shared layers use temporary K/V covering the image before the cache commits the suffix.
    - The runtime KV estimate sizes the donor rings and global stores separately. For

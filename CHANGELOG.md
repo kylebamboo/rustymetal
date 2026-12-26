@@ -7,6 +7,20 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Native `IQ3_S` (`file_type = 26`, `110 B / 256`) and `IQ3_XXS` (`file_type = 23`, `98 B / 256`, requires `--imatrix`) GGUF encoders (`reference::gguf_quant::{quantize_iq3_s, quantize_iq3_xxs}`, `crates/reference/src/gguf_quant/iq3.rs`, `gguf_quantize.rs`, `gguf_quantize/plan.rs`, `examples/quantize.rs`):
+  - Adds deterministic host T0 encoders (plain and `--imatrix`-weighted) deriving D4-lattice neighbour tables directly from `IQ3XXS_GRID` (`K = 2` tiers) and `IQ3S_GRID` (`K = 3` tiers), byte-identical to Homebrew `llama.cpp` 1.2.0 / `ggml` 1.3.0 (`libggml-base.1.3.0.dylib`).
+  - Exposes `--type iq3_s|iq3_s_pure|iq3_xxs|iq3_xxs_pure` and `--tensor-type ...=iq3_s|iq3_xxs` (`K % 256 != 0` falls back to `IQ4_NL` when `K % 32 == 0`, else `F16`), enforces the `IQ3_XXS` / `IQ3_XXS_pure` `--imatrix` requirement upfront in `PlanOverrides::validate_imatrix` (including `--ple-only` runs before opening the input), and keeps non-8-expert `attn_q`/`attn_k` at `IQ3_XXS` until `IQ2_*` encoders land.
+    [IQ3 encoder contract](docs/FP_CONTRACT_GGUF_QUANT_IQ3.md) ·
+    [Quantize CLI](docs/CLI_QUANTIZE.md#12-rustymetal-quantize--hf---gguf-conversion--llama-quantize-identical-quantiser) ·
+    [Quantiser notes](docs/QUANTIZE.md)
+- Streaming sealed TQ4 prefill, Gemma 4 Fast shared-plane (`k_eq_v`) sealed KV, and dyadic sparse summary ablations (`flash_prefill_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `kvcache/tq4/sealed/{keqv,ops}.rs`, `kvcache/tq4/persist.rs`, `kvcache/tq4/dyadic/{mod,attention,metal_ops}.rs`, `gemma4/kv.rs`, `examples/kv_quality.rs`):
+  - Streams sealed prefill across the full output width in H64 tiles (`<= 16 KiB` prefill SRAM, down from `26 KiB`), adding 9 zero-SRAM / zero-spill `t1_tq4_sealed_qrot_d{128,256,512}_{f16,bf16,f32}` query-rotation pipelines (validated against `max_buffer_length`) and enforcing the T1 logical endpoint cap (`u32::MAX - 1024`) on Fast sealed attention.
+  - Adds Gemma 4 Fast shared-plane sealed KV (`keqv::try_append`, `keqv::attend_donor`) for `k_eq_v` global layers under `KvQuant::SealedTq4` with H64-aligned proportional RoPE (`640` packed channels vs `1024` at `D=512, half=64`, folding `k_norm` into Q on shared unrotated channels), v3 persistence (`0x80` high bit on V width byte + `rotary_half`, aliasing packed planes on restore), and fail-closed refusals on Exact/CPU, independent append, vision spans (`ERR_VISION_NONCAUSAL`), and dyadic sparse decode/restore.
+  - Adds `DyadicDeltaMode::{Off, DiagClamped, PhaseSmooth}` and `try_with_tau_mass` (finite positive `tau_mass`, default `0.01`) with `<= 3.1 KiB` dyadic attend SRAM (down from `3.5 KiB`), plus `kv_quality` flags `--exact`, `--decode-after <pos>`, `--kv-sparse-delta <off|diag|phase-smooth>`, `--kv-sparse-tau-mass <f32>`, and `--compare-exact`.
+    [KV contract](docs/fp-contract/kvcache.md#sealed-block-h64-global-kv) ·
+    [TQ4 contract](docs/FP_CONTRACT_TQ4.md) ·
+    [Gemma 4 contract](docs/FP_CONTRACT_GEMMA4.md#23-per-layer-attention-k_eq_v-parameterless-v-norm-and-scale--10) ·
+    [Persistence](docs/SERVE_PERSISTENCE.md#file-format-and-fingerprint)
 - PyPI binary wheel packaging and OIDC Trusted Publishing CI (`pyproject.toml`, `.github/workflows/pypi.yml`):
   - Configures `maturin` (`maturin>=1.7,<2.0`, `bindings = "bin"`, `strip = true`, `locked = true`, `requires-python = ">=3.9"`) reading dynamic metadata from `crates/rustymetal/Cargo.toml` to package the `rustymetal` CLI binary for `uvx rustymetal`, `uv tool install rustymetal`, and `pip install rustymetal`.
   - Adds `.github/workflows/pypi.yml` building the `aarch64-apple-darwin` wheel on `macos-15` (`MACOSX_DEPLOYMENT_TARGET=14.0`, `PyO3/maturin-action@v1` with `sccache`) on `v*` tags and `workflow_dispatch`, and publishing `dist/*.whl` via `uv publish` (OIDC `environment: pypi`) on `v*` tag pushes.
