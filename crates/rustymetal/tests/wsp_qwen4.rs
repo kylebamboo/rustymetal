@@ -544,3 +544,60 @@ fn qwen4_quantized_experts_and_media_refuse_with_pinned_errors() -> Result<()> {
         Err(rustymetal::Error::Unsupported(s)) if s == "wsp probes are not supported on Qwen4 inputs with image tokens"));
     Ok(())
 }
+
+#[test]
+fn qwen4_routed_patch_refuses_tampered_w0_before_any_edit() -> Result<()> {
+    let work = TmpPath::dir("qwen4-patch-w0", "work");
+    let base = work.join("base.gguf");
+    let state = work.join("session.json");
+    let tampered = work.join("tampered.json");
+    tiny_qwen4::write_dense(&base, 4)?;
+    let mut edited = load(&base, Device::Cpu, &Default::default())?;
+    let w0 = edited.w0_identity().unwrap().w0_sha256.clone();
+    let replacement = if w0.starts_with('0') { "1" } else { "0" };
+    let wrong_w0 = format!("{replacement}{}", &w0[1..]);
+
+    let mut session = WeightEditSession::new(&edited)?;
+    session.set_routed_experts_only(true);
+    session.apply(
+        &mut edited,
+        &EditOp::ScaleExpertColumns {
+            layer: 3,
+            target: ExpertTarget::MoeDown,
+            expert: 2,
+            cols: vec![0],
+            scale: 0.5,
+        },
+    )?;
+    session.save_state(&edited, &state)?;
+    let json = std::fs::read_to_string(&state).unwrap();
+    let key = format!("\"w0_sha256\":\"{w0}\"");
+    assert_eq!(json.matches(&key).count(), 1);
+    std::fs::write(
+        &tampered,
+        json.replace(&key, &format!("\"w0_sha256\":\"{wrong_w0}\"")),
+    )
+    .unwrap();
+
+    let mut target = load(&base, Device::Cpu, &Default::default())?;
+    let before = down(&target, 3).to_bits()?;
+    let epoch = target.wsp_edit_epoch();
+    let err = format!(
+        "WSP model identity mismatch: state expects W0 digest {wrong_w0}, loaded model has {w0}"
+    );
+    assert!(
+        matches!(rustymetal::wsp::apply_wsp_routed_experts_only_patch(&mut target, &base, &tampered),
+        Err(rustymetal::Error::InvalidArgument(message)) if message == err)
+    );
+    assert_eq!(down(&target, 3).to_bits()?, before);
+    assert_eq!(target.wsp_edit_epoch(), epoch);
+    assert_eq!(target.wsp_patch_digest(), None);
+    assert!(!target.wsp_mutated());
+    let restored =
+        rustymetal::wsp::apply_wsp_routed_experts_only_patch(&mut target, &base, &state)?;
+    assert_eq!(restored.ops_applied, 1);
+    let after = down(&target, 3).to_bits()?;
+    assert_ne!(after, before);
+    assert_eq!(after, down(&edited, 3).to_bits()?);
+    Ok(())
+}

@@ -292,3 +292,118 @@ fn qwen4_large_ple_header_refuses_resident_before_reading_payload() -> Result<()
     assert!(!output.exists());
     Ok(())
 }
+
+#[test]
+fn qwen4_routed_lora_resume_and_merge_match_contiguous_across_epoch() -> Result<()> {
+    use rustymetal::lora::checkpoint::peek_trainer_state;
+    use rustymetal::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, WEIGHTS_FILE};
+
+    let work = TmpPath::dir("qwen4-routed-resume", "work");
+    let base = work.join("base.gguf");
+    tiny_qwen4::write_dense(&base, 4)?;
+    let data = work.join("train.jsonl");
+    std::fs::write(
+        &data,
+        "{\"prompt\":\"abc\",\"response\":\"def\"}\n{\"prompt\":\"ghi\",\"response\":\"jkl\"}\n",
+    )
+    .unwrap();
+    let split = work.join("split");
+    let continuous = work.join("continuous");
+    let run = |out: &Path, extra: &[&std::ffi::OsStr]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"));
+        cmd.args([
+            "lora-train",
+            "--cpu",
+            "--grad-checkpoint",
+            "--raw",
+            "--no-append-eos",
+        ])
+        .args(extra)
+        .arg("--data")
+        .arg(&data)
+        .arg("--out")
+        .arg(out)
+        .arg(&base);
+        cmd.output().unwrap()
+    };
+    let mut initial: Vec<_> = [
+        "--targets",
+        "routed-experts",
+        "--experts",
+        "0,2",
+        "--rank",
+        "2",
+        "--steps",
+        "3",
+        "--dropout",
+        "0.125",
+        "--seed",
+        "42",
+        "--save-trainer-state",
+    ]
+    .map(std::ffi::OsStr::new)
+    .into();
+    assert_success(run(&continuous, &initial));
+    initial.extend(["--max-steps-this-run", "2"].map(std::ffi::OsStr::new));
+    assert_success(run(&split, &initial));
+    let state = peek_trainer_state(&split, false)?;
+    assert_eq!(
+        (state.completed_steps, state.next_example_idx, state.epoch),
+        (2, 2, 1)
+    );
+    assert_success(run(
+        &split,
+        &[std::ffi::OsStr::new("--resume"), split.as_os_str()],
+    ));
+    let state = peek_trainer_state(&split, true)?;
+    assert_eq!(
+        (state.completed_steps, state.next_example_idx, state.epoch),
+        (3, 3, 1)
+    );
+    for name in [CONFIG_FILE, WEIGHTS_FILE, OPTIMIZER_STATE_FILE] {
+        assert!(
+            std::fs::read(split.join(name)).unwrap()
+                == std::fs::read(continuous.join(name)).unwrap(),
+            "split training differs from contiguous training in {name}"
+        );
+    }
+
+    let mut resumed = load(&base, Device::Cpu, &Default::default())?;
+    let mut uninterrupted = load(&base, Device::Cpu, &Default::default())?;
+    let original_down = down(&resumed, 3).to_bits()?;
+    LoraAdapter::load_into(&split, &mut resumed)?;
+    LoraAdapter::load_into(&continuous, &mut uninterrupted)?;
+    assert_eq!(
+        resumed
+            .adapter
+            .as_ref()
+            .unwrap()
+            .config
+            .routed_experts
+            .as_deref(),
+        Some(&[0, 2][..])
+    );
+    LoraAdapter::merge_attached(&mut resumed, None)?;
+    LoraAdapter::merge_attached(&mut uninterrupted, None)?;
+    assert!(resumed.adapter.is_none());
+    let base_bits = |model: &LlamaModel| {
+        rustymetal::lora::base_arrays(model)
+            .iter()
+            .map(|a| a.to_bits())
+            .collect::<Result<Vec<_>>>()
+    };
+    assert_eq!(base_bits(&resumed)?, base_bits(&uninterrupted)?);
+    let merged_down = down(&resumed, 3).to_bits()?;
+    let stride = original_down.len() / 4;
+    for e in [1, 3] {
+        assert_eq!(
+            merged_down[e * stride..(e + 1) * stride],
+            original_down[e * stride..(e + 1) * stride]
+        );
+    }
+    assert_ne!(
+        merged_down, original_down,
+        "training must change a selected expert"
+    );
+    Ok(())
+}

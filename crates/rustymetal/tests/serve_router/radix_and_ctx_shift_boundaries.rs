@@ -514,3 +514,62 @@ fn stream_and_json_expose_prefix_break_and_anthropic_cache_creation() {
     assert_eq!(code, 200, "{metrics}");
     assert!(metrics.contains("rustymetal_prefix_breaks_total{reason=\"system\"} "), "{metrics}");
 }
+
+#[test]
+fn concurrent_aux_requests_neither_borrow_nor_publish_foreground_prefixes() {
+    use crate::fixture::raw_http_headers;
+    use std::sync::Barrier;
+
+    let mut cfg = one_slot();
+    cfg.serve.slots = 2;
+    let router = start(cfg);
+    let warm_prompt = "abcdefghijklmnop";
+    let aux_only_prompt = "ZYXWVUTSRQPONMLK";
+    let cold = completion(&router, warm_prompt, Some(12), true);
+    assert_eq!((cold.0, cold.1), (16, 0));
+    let addr = router.handle.local_addr();
+    let barrier = Barrier::new(3);
+    std::thread::scope(|scope| {
+        let aux = |prompt| {
+            barrier.wait();
+            let body = format!(
+                r#"{{"model":"alpha","prompt":"{prompt}","temperature":0,"max_tokens":1,"cache_prompt":true,"cache_prefix_tokens":12}}"#
+            );
+            let (status, _, raw) = raw_http_headers(
+                addr,
+                "POST",
+                "/v1/completions",
+                "x-rustymetal-lane: aux\r\n",
+                &body,
+            );
+            assert_eq!(status, 200, "{raw}");
+            let response = rustymetal::json::parse(&raw).unwrap();
+            let usage = response.get("usage").unwrap();
+            assert_eq!(usage.get("prompt_tokens").and_then(Json::as_u64), Some(16));
+            assert_eq!(
+                usage
+                    .get("prompt_tokens_details")
+                    .unwrap()
+                    .get("cached_tokens")
+                    .and_then(Json::as_u64),
+                Some(0),
+                "auxiliary prompt borrowed foreground KV: {raw}"
+            );
+            response.get("choices").unwrap().as_array().unwrap()[0]
+                .get("text")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let same_prefix = scope.spawn(move || aux(warm_prompt));
+        let private_prefix = scope.spawn(move || aux(aux_only_prompt));
+        barrier.wait();
+        let foreground = completion(&router, warm_prompt, Some(12), true);
+        assert_eq!(foreground, (16, 15, cold.2.clone()));
+        assert_eq!(same_prefix.join().unwrap(), cold.2);
+        let aux_text = private_prefix.join().unwrap();
+        let foreground = completion(&router, aux_only_prompt, Some(12), true);
+        assert_eq!(foreground, (16, 0, aux_text));
+    });
+}
