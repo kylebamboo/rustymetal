@@ -1,16 +1,49 @@
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::Ordering;
+use std::{fs::OpenOptions, path::Path, sync::Mutex, sync::atomic::Ordering};
 
-use rustymetal::{Device, Error, Result, alloc, gguf, gguf_write, live_nodes};
+use rustymetal::{
+    Device, Error, Result, alloc,
+    gguf::{self, GgmlType, Gguf, Value},
+    gguf_write,
+    kvcache::{
+        KvCacheConfig, checkpoints_taken,
+        rewind::{
+            RestoreRejectReason, TurnCheckpoint, capture_turn_checkpoint, compute_arch_fingerprint,
+            hash_tokens, kv_quant_tag, restore_checkpoint_into_cache,
+        },
+    },
+    live_nodes,
+};
 
 #[path = "support/deepseek41.rs"]
 mod fixture;
 #[path = "support/tmp_path.rs"]
 mod tmp_path;
 
+// The leak assertions sample process-wide counters after each case.
+static STORAGE_LOCK: Mutex<()> = Mutex::new(());
+
+fn assert_no_storage(case: &str) {
+    alloc::clear_cache();
+    let (nodes, buffers, host) = live_storage();
+    assert_eq!(nodes, 0, "{case}: live nodes");
+    assert_eq!(buffers, 0, "{case}: live buffers");
+    assert_eq!(alloc::cached_bytes(), 0, "{case}: pooled bytes");
+    assert_eq!(host, 0, "{case}: live host memory");
+}
+
+fn live_storage() -> (isize, isize, isize) {
+    (
+        live_nodes(),
+        alloc::live_buffers(),
+        kernels::metal::HOSTMEM_LIVE.load(Ordering::SeqCst),
+    )
+}
+
 #[test]
 fn deepseek41_loaded_models_are_exact_for_half_dtypes_and_release_all_storage() -> Result<()> {
+    let _serial = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = fixture::fixture("deepseek41-leaks", None, |_| {})?;
     for device in [Device::Gpu, Device::Cpu] {
         let model = gguf::Gguf::open(&*path, device)?.load_model()?;
@@ -27,14 +60,298 @@ fn deepseek41_loaded_models_are_exact_for_half_dtypes_and_release_all_storage() 
         assert_eq!(cpu.activation_dtype(), gpu.activation_dtype());
         assert_eq!(ty.dtype(), Some(gpu.activation_dtype()));
         assert_eq!(
-            cpu.forward(&[1, 2, 3], &mut cpu.new_cache(), false)?.to_bits()?,
-            gpu.forward(&[1, 2, 3], &mut gpu.new_cache(), false)?.to_bits()?,
+            cpu.forward(&[1, 2, 3], &mut cpu.new_cache(), false)?
+                .to_bits()?,
+            gpu.forward(&[1, 2, 3], &mut gpu.new_cache(), false)?
+                .to_bits()?,
         );
     }
-    alloc::clear_cache();
-    assert_eq!(live_nodes(), 0);
-    assert_eq!(alloc::live_buffers(), 0);
-    assert_eq!(alloc::cached_bytes(), 0);
-    assert_eq!(kernels::metal::HOSTMEM_LIVE.load(Ordering::SeqCst), 0);
+    assert_no_storage("successful load and decode");
+    Ok(())
+}
+
+fn assert_load_refused(path: &Path, expected: Error) -> Result<()> {
+    for device in [Device::Cpu, Device::Gpu] {
+        let error = Gguf::open(path, device)?.load_model().err();
+        assert_eq!(error.as_ref(), Some(&expected), "{device:?} load");
+        assert_no_storage(&format!("{device:?} load refused with {expected}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek41_loader_releases_partial_models_on_late_tensor_errors() -> Result<()> {
+    let _serial = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let group = "blk.39.attn_output_a.weight";
+    let sink = "blk.39.attn_sinks.weight";
+    let path = fixture::fixture("deepseek41-missing-group", Some(group), |_| {})?;
+    assert_load_refused(
+        &path,
+        Error::Format(format!(
+            "deepseek41: missing required GGUF tensor {group:?}"
+        )),
+    )?;
+
+    let (meta, tensors) = fixture::fixture_parts(GgmlType::F32, 4, 4, 2, None);
+    // The malformed shape contains the same number of values as the valid tensor.
+    for (name, ty, dims, error) in [
+        (
+            group,
+            GgmlType::F32,
+            &[4, 1, 4][..],
+            Error::Format(format!(
+                "deepseek41: tensor {group:?} has ggml dims [4, 1, 4], expected [4, 2, 2] or [4, 4]"
+            )),
+        ),
+        (
+            group,
+            GgmlType::I8,
+            &[4, 2, 2],
+            Error::Unsupported(format!("deepseek41: unsupported tensor type for {group:?}")),
+        ),
+        (
+            sink,
+            GgmlType::F32,
+            &[1],
+            Error::Format(format!(
+                "deepseek41: tensor {sink:?} has ggml dims [1], expected [2]"
+            )),
+        ),
+    ] {
+        let mut changed = tensors.clone();
+        let spec = changed
+            .iter_mut()
+            .find(|t| t.name == name)
+            .expect("fixture tensor");
+        spec.ty = ty;
+        spec.dims = dims.to_vec();
+        let path = fixture::write_fixture("deepseek41-bad-tensor", &meta, changed, |t| {
+            (t.name == name && t.ty == GgmlType::I8).then(|| vec![0; 16])
+        })?;
+        assert_load_refused(&path, error)?;
+    }
+
+    let path = fixture::write_fixture("deepseek41-nonfinite-sink", &meta, tensors, |t| {
+        (t.name == sink).then(|| [0.0f32, f32::INFINITY].map(f32::to_le_bytes).concat())
+    })?;
+    assert_load_refused(
+        &path,
+        Error::Format(format!("deepseek41: non-finite weight {sink:?}")),
+    )
+}
+
+#[test]
+fn deepseek41_loader_refuses_one_byte_missing_from_group_payload() -> Result<()> {
+    let _serial = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let group = "blk.39.attn_output_a.weight";
+    let (meta, mut tensors) = fixture::fixture_parts(GgmlType::F32, 4, 4, 2, None);
+    let index = tensors
+        .iter()
+        .position(|t| t.name == group)
+        .expect("fixture group");
+    let spec = tensors.remove(index);
+    tensors.push(spec);
+    let path = fixture::write_fixture("deepseek41-short-group", &meta, tensors, |_| None)?;
+    // The final tensor is 64 bytes (a multiple of the writer's 32-byte alignment).
+    // Truncate before opening the fixture so no mapping exists when its file shrinks.
+    let io = |e: std::io::Error| Error::Io(e.to_string());
+    let file = OpenOptions::new().write(true).open(&*path).map_err(io)?;
+    file.set_len(file.metadata().map_err(io)?.len() - 1)
+        .map_err(io)?;
+    drop(file);
+
+    for device in [Device::Cpu, Device::Gpu] {
+        let error = Gguf::open(&*path, device).err();
+        assert!(
+            matches!(&error, Some(Error::Format(msg))
+                if msg.contains(group) && msg.contains("outside the data section")),
+            "{device:?} must refuse a truncated {group}, got {error:?}",
+        );
+        assert_no_storage("truncated group payload");
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek41_loader_refuses_out_of_range_attention_and_hyper_connection_metadata() -> Result<()> {
+    let _serial = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, value, message) in [
+        (
+            "hyper_connection.count",
+            0,
+            "deepseek41: invalid hc_mult=0 (expected 1..=16)",
+        ),
+        (
+            "hyper_connection.count",
+            17,
+            "deepseek41: invalid hc_mult=17 (expected 1..=16)",
+        ),
+        (
+            "hyper_connection.sinkhorn_iterations",
+            0,
+            "deepseek41: invalid mhc.sinkhorn_iters=0 (expected 1..=64)",
+        ),
+        (
+            "hyper_connection.sinkhorn_iterations",
+            65,
+            "deepseek41: invalid mhc.sinkhorn_iters=65 (expected 1..=64)",
+        ),
+        (
+            "attention.key_length",
+            641,
+            "deepseek41: latent dim 641 > 640",
+        ),
+        (
+            "attention.head_count_kv",
+            2,
+            "GGUF metadata: deepseek41 requires one KV head",
+        ),
+        (
+            "attention.head_count",
+            3,
+            "GGUF metadata: deepseek41 invalid attention or hyper-connection geometry",
+        ),
+    ] {
+        let path = fixture::fixture("deepseek41-bad-meta", None, |meta| {
+            let key = format!("deepseek41.{key}");
+            let (_, field) = meta
+                .iter_mut()
+                .find(|(name, _)| *name == key)
+                .expect("fixture metadata");
+            *field = Value::U32(value);
+        })?;
+        assert_load_refused(&path, Error::Format(message.into()))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek41_cache_checkpoint_rollback_rewind_and_reset_are_exact() -> Result<()> {
+    let _serial = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = fixture::fixture("deepseek41-cache-boundaries", None, |_| {})?;
+    let prefix = [1, 2, 3];
+    let tail = [4, 5, 6];
+    let alternate = [0, 5, 2];
+    let mut device_logits = Vec::new();
+    for device in [Device::Cpu, Device::Gpu] {
+        {
+            let model = Gguf::open(&*path, device)?.load_model()?;
+            let mut cache = model.new_cache_with(KvCacheConfig {
+                prefill_chunk: Some(1),
+                ..Default::default()
+            })?;
+            let empty = cache.export_shared_prefix_for_test()?;
+            let prefill = model.forward(&prefix, &mut cache, false)?.to_bits()?;
+            assert_eq!(prefill.len(), prefix.len() * 8);
+            // Three tokens leave a pending ratio-two row and nonempty Engram history.
+            let checkpoint = cache.export_shared_prefix_for_test()?;
+            let bytes = cache.bytes();
+            assert!(bytes > 0);
+
+            // The first chunk completes the pending row. Refusal in the second must undo it.
+            alloc::clear_cache();
+            let before = live_storage();
+            let checkpoints = checkpoints_taken();
+            let error = model.forward(&[tail[0], 7], &mut cache, false).err();
+            assert_eq!(
+                error,
+                Some(Error::Unsupported(
+                    "deepseek41: image_token_id 7 encountered in text-only mode (multimodal input is not supported)".into()
+                )),
+            );
+            assert_eq!(
+                checkpoints_taken() - checkpoints,
+                1,
+                "{device:?} chunked call"
+            );
+            assert_eq!((cache.len(), cache.bytes()), (prefix.len(), bytes));
+
+            let fp = compute_arch_fingerprint(&model, cache.config());
+            let tag = kv_quant_tag(cache.config());
+            assert_eq!(
+                capture_turn_checkpoint(&cache, &prefix, None, fp, tag).err(),
+                Some(Error::Unsupported(
+                    "deepseek41: turn rewind checkpointing unsupported (Slice 1)".into()
+                )),
+            );
+            let layers = model.cache_layers();
+            // An empty turn checkpoint has compatible dimensions and tags but no CSA2 or Engram state.
+            let turn = TurnCheckpoint {
+                arch_fingerprint: fp,
+                kv_quant_tag: tag,
+                layer_count: layers,
+                layer_mask: 0,
+                token_len: 0,
+                mm_pos: Default::default(),
+                prefix_hash: hash_tokens(&[]),
+                tokens: Default::default(),
+                host_bytes: 0,
+                linear: vec![None; layers],
+                qwen4_ple_conv: vec![None; layers],
+                qwen4_prev_tokens: Vec::new(),
+                inkling2_conv: vec![None; layers],
+                mtp_last_hc: None,
+            };
+            assert_eq!(
+                restore_checkpoint_into_cache(&mut cache, &turn, fp, tag, device).err(),
+                Some(RestoreRejectReason::PartialLayerOrShapeMismatch),
+            );
+            assert_eq!(
+                cache.truncate_stateless(0),
+                Err(Error::Unsupported(
+                    "truncate_stateless requires a pure-attention cache without recurrent state"
+                        .into()
+                )),
+            );
+            assert_eq!((cache.len(), cache.bytes()), (prefix.len(), bytes));
+            alloc::clear_cache();
+            assert_eq!(
+                live_storage(),
+                before,
+                "{device:?} live nodes, buffers and host allocations after errors"
+            );
+
+            let mut decoded = Vec::new();
+            for (i, token) in tail.into_iter().enumerate() {
+                decoded.extend(model.forward(&[token], &mut cache, true)?.to_bits()?);
+                assert_eq!(cache.len(), prefix.len() + i + 1);
+            }
+            let full = model
+                .forward(&[prefix, tail].concat(), &mut model.new_cache(), false)?
+                .to_bits()?;
+            assert_eq!(
+                [prefill.as_slice(), decoded.as_slice()].concat(),
+                full,
+                "{device:?} after rollback"
+            );
+
+            // The tail crosses the four-token SWA window. Restore its earlier exact boundary.
+            cache.import_shared_prefix_for_test(&checkpoint)?;
+            assert_eq!((cache.len(), cache.bytes()), (prefix.len(), bytes));
+            let branched = model.forward(&alternate, &mut cache, false)?.to_bits()?;
+            assert_eq!(cache.len(), prefix.len() + alternate.len());
+
+            cache.import_shared_prefix_for_test(&empty)?;
+            assert_eq!((cache.len(), cache.bytes()), (0, 0));
+            let replay = model
+                .forward(&[prefix, alternate].concat(), &mut cache, false)?
+                .to_bits()?;
+            let fresh = model
+                .forward(&[prefix, alternate].concat(), &mut model.new_cache(), false)?
+                .to_bits()?;
+            assert_eq!(replay, fresh, "{device:?} after reset");
+            assert_eq!(
+                [prefill, branched].concat(),
+                fresh,
+                "{device:?} after rewind"
+            );
+            device_logits.push([full, replay].concat());
+        }
+        assert_no_storage(&format!("{device:?} cache lifecycle"));
+    }
+    assert_eq!(
+        device_logits[0], device_logits[1],
+        "CPU/Metal cache logits (0 ULP)"
+    );
     Ok(())
 }
