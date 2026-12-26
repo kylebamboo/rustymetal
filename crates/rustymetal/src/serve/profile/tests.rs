@@ -103,7 +103,7 @@ fn desktop_stream_priority_on_nonzero_slot_and_code_bounds() {
     let make_slot = |id: usize, active: Option<ActiveJob>| -> EngineSlot {
         EngineSlot {
             id,
-            cache: KvCache::new(1, KvCacheConfig::default()),
+            cache: KvCache::new(1, KvCacheConfig::default()).into(),
             mtp_state: None,
             mtp_last_hc: None,
             draft: None,

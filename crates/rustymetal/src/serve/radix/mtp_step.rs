@@ -48,7 +48,7 @@ pub(in crate::serve) fn mtp_verify_step(
     if rem_budget == 0
         || !slot.lora.is_additive_or_none()
         || ms.len() + 1 != slot.cached_tokens.len()
-        || slot.cache.config().chunk().is_some_and(|c| c <= mtp_draft_k.min(mtp.max_k()))
+        || slot.cache.config_chunk().is_some_and(|c| c <= mtp_draft_k.min(mtp.max_k()))
     {
         return Ok(None);
     }
@@ -85,10 +85,11 @@ pub(in crate::serve) fn mtp_verify_step(
     if draft.is_empty() {
         // `propose` already committed `sampled`'s MTP position.
         act.mtp_stats.note_undrafted_token();
-        let next = model.forward(&[sampled], &mut slot.cache, true)?;
-        let nhc = slot.cache.take_mtp_hidden();
+        let cache = slot.cache.require_contiguous_mut()?;
+        let next = model.forward(&[sampled], cache, true)?;
+        let nhc = cache.take_mtp_hidden();
         {
-            let mut roots = slot.cache.arrays();
+            let mut roots = cache.arrays();
             if let Some(ref h) = nhc {
                 roots.push(h);
             }
@@ -104,17 +105,18 @@ pub(in crate::serve) fn mtp_verify_step(
     let mut verify_in = Vec::with_capacity(1 + draft.len());
     verify_in.push(sampled);
     verify_in.extend_from_slice(&draft);
-    let all_logits = slot.cache.forward_speculative(model, &verify_in)?;
-    let batch_hc = slot
-        .cache
-        .take_mtp_hidden()
-        .ok_or_else(|| Error::Internal("MTP verify missing captured hidden state".into()))?;
-    {
-        let mut roots = slot.cache.arrays();
+    let (all_logits, batch_hc) = {
+        let cache = slot.cache.require_contiguous_mut()?;
+        let all_logits = cache.forward_speculative(model, &verify_in)?;
+        let batch_hc = cache
+            .take_mtp_hidden()
+            .ok_or_else(|| Error::Internal("MTP verify missing captured hidden state".into()))?;
+        let mut roots = cache.arrays();
         roots.push(&all_logits);
         roots.push(&batch_hc);
         crate::eval(&roots)?;
-    }
+        (all_logits, batch_hc)
+    };
     slot.cached_tokens.push(sampled);
     let mut step_accepted = 0usize;
     for (i, &d_tok) in draft.iter().enumerate() {
@@ -128,7 +130,7 @@ pub(in crate::serve) fn mtp_verify_step(
         if done || v_tok != d_tok {
             act.mtp_stats.record_step(draft.len(), step_accepted);
             let keep = base_len + 1 + i;
-            slot.cache.truncate_speculative(keep)?;
+            slot.cache.require_contiguous_mut()?.truncate_speculative(keep)?;
             slot.cached_tokens.truncate(keep);
             if i > 0 {
                 let mtp_in = batch_hc.try_slice(1, 0, i)?;
@@ -136,7 +138,7 @@ pub(in crate::serve) fn mtp_verify_step(
             }
             if done {
                 let lhc = batch_hc.try_slice(1, i, i + 1)?.try_contiguous()?;
-                let mut roots = slot.cache.arrays();
+                let mut roots = slot.cache.require_contiguous()?.arrays();
                 if i > 0 {
                     roots.extend(ms.arrays());
                 }
@@ -152,7 +154,7 @@ pub(in crate::serve) fn mtp_verify_step(
         slot.cached_tokens.push(v_tok);
     }
     act.mtp_stats.record_step(draft.len(), step_accepted);
-    slot.cache.clear_speculative();
+    slot.cache.require_contiguous_mut()?.clear_speculative();
     let n_d = draft.len();
     let mtp_in = batch_hc.try_slice(1, 0, n_d)?;
     mtp.populate_state_only(model, &mtp_in, &draft, ms)?;
@@ -170,7 +172,7 @@ pub(in crate::serve) fn sync_mtp_after_spec(
     slot: &mut EngineSlot,
     n0: usize,
 ) -> Result<()> {
-    let captured = slot.cache.take_mtp_hidden();
+    let captured = slot.cache.as_contiguous_mut().and_then(crate::kvcache::KvCache::take_mtp_hidden);
     let Some(ms) = slot.mtp_state.as_mut() else { return Ok(()) };
     let n1 = slot.cached_tokens.len();
     let rows = n1.saturating_sub(n0);
@@ -270,7 +272,7 @@ mod tests {
     fn make_slot(id: usize, active: Option<ActiveJob>) -> EngineSlot {
         EngineSlot {
             id,
-            cache: KvCache::new(1, KvCacheConfig::default()),
+            cache: KvCache::new(1, KvCacheConfig::default()).into(),
             mtp_state: None,
             mtp_last_hc: None,
             draft: None,
@@ -322,10 +324,10 @@ mod tests {
         };
         for source in [SpecSource::Sidecar, SpecSource::DraftModel, SpecSource::Ngram] {
             for (len, expected) in [(32_767, 4), (32_768, 3), (65_536, 2), (131_072, 1), (131_073, 0)] {
-                slot.cache.len = len;
+                slot.cache.as_contiguous_mut().unwrap().len = len;
                 assert_eq!(ctx.k_max(&slot, &mut act, source, 1), expected);
             }
-            slot.cache.len = 65_536;
+            slot.cache.as_contiguous_mut().unwrap().len = 65_536;
             assert_eq!(ctx.k_max(&slot, &mut act, source, 3), 0);
             assert_eq!(ctx.k_max(&slot, &mut act, source, 2), 2);
         }

@@ -374,7 +374,7 @@ fn two_loaded_models_scope_radix_trunk_metrics_per_owner() {
             cache.set_radix_owner_id(owner);
             EngineSlot {
                 id,
-                cache,
+                cache: cache.into(),
                 mtp_state: None,
                 mtp_last_hc: None,
                 draft: None,
@@ -402,9 +402,9 @@ fn two_loaded_models_scope_radix_trunk_metrics_per_owner() {
         )
         .unwrap();
         assert_eq!(reused, 0);
-        assert_eq!(producer.cache.radix_owner_id(), s_alpha.radix_owner_id());
-        model.forward(&prefix, &mut producer.cache, true).unwrap().eval().unwrap();
-        let pfx2 = producer.cache.export_shared_prefix().unwrap();
+        assert_eq!(producer.cache.as_contiguous().unwrap().radix_owner_id(), s_alpha.radix_owner_id());
+        model.forward(&prefix, producer.cache.as_contiguous_mut().unwrap(), true).unwrap().eval().unwrap();
+        let pfx2 = producer.cache.as_contiguous().unwrap().export_shared_prefix().unwrap();
 
         let mut siblings: Vec<EngineSlot> = (0..4)
             .map(|id| {
@@ -419,12 +419,12 @@ fn two_loaded_models_scope_radix_trunk_metrics_per_owner() {
                     ReusePlan::Fresh,
                 )
                 .unwrap();
-                assert_eq!(sl.cache.radix_owner_id(), s_alpha.radix_owner_id());
-                sl.cache.import_shared_prefix(&pfx2).unwrap();
+                assert_eq!(sl.cache.as_contiguous().unwrap().radix_owner_id(), s_alpha.radix_owner_id());
+                sl.cache.as_contiguous_mut().unwrap().import_shared_prefix(&pfx2).unwrap();
                 sl
             })
             .collect();
-        let mut refs: Vec<&mut crate::kvcache::KvCache> = siblings.iter_mut().map(|s| &mut s.cache).collect();
+        let mut refs: Vec<&mut crate::kvcache::KvCache> = siblings.iter_mut().map(|s| s.cache.as_contiguous_mut().unwrap()).collect();
         model.forward_batch_tokens(&[&[5], &[6], &[7], &[8]], &mut refs, false).unwrap().eval().unwrap();
 
         let snap_a2 = s_alpha.metrics.snapshot(&s_alpha);

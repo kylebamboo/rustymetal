@@ -72,11 +72,16 @@ pub(super) fn pop_generation(
     g: &mut QueueInner,
     mut idle_slots: usize,
     mut scratch_idle: bool,
+    paged_kv: bool,
 ) -> Vec<Queued> {
+    if paged_kv {
+        scratch_idle = false;
+    }
     let mut admit = Vec::with_capacity(idle_slots + usize::from(scratch_idle));
     while idle_slots > 0 || scratch_idle {
         let now = Instant::now();
-        let bg_ready = g.background_ready(now) && scratch_idle;
+        let bg_allowed = if paged_kv { idle_slots > 0 } else { scratch_idle };
+        let bg_ready = g.background_ready(now) && bg_allowed;
         let aged = bg_ready
             && g.pending_bg
                 .front()
@@ -93,7 +98,7 @@ pub(super) fn pop_generation(
         if job.cancelled.load(Ordering::Acquire) {
             continue;
         }
-        if job.is_aux() {
+        if job.is_aux() && !paged_kv {
             scratch_idle = false;
         } else {
             idle_slots -= 1;
@@ -193,7 +198,7 @@ pub(super) fn reserve_slot(
     let id = st.slots.len();
     let scratch = EngineSlot {
         id,
-        cache,
+        cache: cache.into(),
         mtp_state: None,
         mtp_last_hc: None,
         draft: None,
@@ -312,14 +317,14 @@ mod tests {
             bg_retry: None,
             shutdown: false,
         };
-        let ready = pop_generation(&mut queues, 1, true);
+        let ready = pop_generation(&mut queues, 1, true, false);
         assert_eq!(ready.len(), 2);
         assert!(!ready[0].0.is_aux());
         assert!(ready[1].0.is_aux());
         let [(foreground, _), (bg, _)] = <[_; 2]>::try_from(ready).ok().unwrap();
         queues.pending.push_back((foreground, now));
         queues.pending_bg.push_back((bg, now - AGING));
-        let ready = pop_generation(&mut queues, 1, true);
+        let ready = pop_generation(&mut queues, 1, true, false);
         assert!(ready[0].0.is_aux());
         assert!(!ready[1].0.is_aux());
     }

@@ -277,6 +277,10 @@ pub struct SharedScheduler {
     sampling: std::sync::OnceLock<super::sampling::ResolvedSamplingConfig>,
     /// Causal zero-KV embeddings-only mode (`--embeddings`).
     embeddings_only: AtomicBool,
+    /// Block-paged KV scheduler mode (`--paged-kv`).
+    paged_kv: AtomicBool,
+    /// Test-only block pool capacity override (`0` = default).
+    paged_kv_test_blocks: AtomicUsize,
     /// Optional model `max_position_embeddings` used to bound `/v1/embeddings` pre-decode (`min(max_pos, ctx_size)`).
     max_pos: std::sync::OnceLock<usize>,
     /// Pre-decode refusal message when the causal host does not support `hidden_from_embeds`.
@@ -357,6 +361,8 @@ impl SharedScheduler {
             audio: std::sync::OnceLock::new(),
             sampling: std::sync::OnceLock::new(),
             embeddings_only: AtomicBool::new(false),
+            paged_kv: AtomicBool::new(false),
+            paged_kv_test_blocks: AtomicUsize::new(0),
             max_pos: std::sync::OnceLock::new(),
             causal_embed_inputs_err: std::sync::OnceLock::new(),
             default_embed_pooling: std::sync::OnceLock::new(),
@@ -366,85 +372,31 @@ impl SharedScheduler {
         })
     }
 
-    /// Opaque owner ID scoping `rustymetal:model_radix_trunk_*` telemetry to this scheduler.
-    pub(crate) fn radix_owner_id(&self) -> u64 {
-        self.radix_owner_id
+    pub(crate) fn radix_owner_id(&self) -> u64 { self.radix_owner_id }
+    pub fn set_embeddings_only(&self, on: bool) { self.embeddings_only.store(on, Ordering::Release); }
+    pub fn embeddings_only(&self) -> bool { self.embeddings_only.load(Ordering::Acquire) }
+    pub fn set_paged_kv(&self, on: bool) { self.paged_kv.store(on, Ordering::Release); }
+    pub fn paged_kv(&self) -> bool { self.paged_kv.load(Ordering::Acquire) }
+    pub(crate) fn set_paged_kv_test_blocks(&self, n: Option<usize>) { self.paged_kv_test_blocks.store(n.unwrap_or(0), Ordering::Release); }
+    pub(crate) fn paged_kv_test_blocks(&self) -> Option<usize> {
+        let n = self.paged_kv_test_blocks.load(Ordering::Acquire);
+        (n > 0).then_some(n)
     }
-
-    /// Enable or disable causal zero-KV embeddings-only mode.
-    pub fn set_embeddings_only(&self, on: bool) {
-        self.embeddings_only.store(on, Ordering::Release);
-    }
-
-    /// Whether the server runs in causal zero-KV `--embeddings` mode.
-    pub fn embeddings_only(&self) -> bool {
-        self.embeddings_only.load(Ordering::Acquire)
-    }
-
-    /// Record the model's `max_position_embeddings` (first call wins) for `/v1/embeddings` bounds.
     pub fn set_max_position_embeddings(&self, max_pos: Option<usize>) {
-        if let Some(m) = max_pos {
-            let _ = self.max_pos.set(m);
-        }
+        if let Some(m) = max_pos { let _ = self.max_pos.set(m); }
     }
-
-    /// Whether the loaded model reported explicit `max_position_embeddings` metadata.
-    pub fn has_max_position_embeddings(&self) -> bool {
-        self.max_pos.get().is_some()
-    }
-
-    /// Record any causal `hidden_from_embeds` host-admission refusal (first call wins).
+    pub fn has_max_position_embeddings(&self) -> bool { self.max_pos.get().is_some() }
     pub fn set_causal_embed_inputs_err(&self, err: Option<String>) {
-        if let Some(msg) = err {
-            let _ = self.causal_embed_inputs_err.set(msg);
-        }
+        if let Some(msg) = err { let _ = self.causal_embed_inputs_err.set(msg); }
     }
-
-    /// Causal `hidden_from_embeds` host-admission refusal message, if this host is unsupported.
-    pub fn causal_embed_inputs_err(&self) -> Option<&str> {
-        self.causal_embed_inputs_err.get().map(String::as_str)
-    }
-
-    /// Effective token limit for `/v1/embeddings`: `min(max_position_embeddings, ctx_size)`.
-    pub fn effective_embed_max_seq(&self) -> usize {
-        self.max_pos.get().copied().map_or(self.ctx_size, |m| m.min(self.ctx_size))
-    }
-
-    /// Set the default causal embedding pooling mode (first call wins).
-    pub fn set_default_embed_pooling(&self, p: crate::embed::EmbedPooling) {
-        let _ = self.default_embed_pooling.set(p);
-    }
-
-    /// Server default causal embedding pooling mode (`Last` when unset).
-    pub fn default_embed_pooling(&self) -> crate::embed::EmbedPooling {
-        self.default_embed_pooling
-            .get()
-            .copied()
-            .unwrap_or(crate::embed::EmbedPooling::Last)
-    }
-
-    /// Record the resolved KV quantisation mode for `GET /props` (first call wins).
-    pub(crate) fn set_kv_quant(&self, q: Option<crate::kvcache::KvQuant>) {
-        let _ = self.kv_quant.set(crate::kvcache::kv_quant_name(q));
-    }
-
-    /// Resolved KV quantisation mode string reported in `GET /props` (`"none"` when unset).
-    pub(crate) fn kv_quant(&self) -> &str {
-        self.kv_quant.get().map_or("none", String::as_str)
-    }
-
-    /// Record the configured serving profile for `GET /props` (first call wins).
-    pub(crate) fn set_profile(&self, p: super::profile::ServeProfile) {
-        let _ = self.profile.set(p);
-    }
-
-    /// Configured serving profile reported in `GET /props` (`ServeProfile::Auto` when unset).
-    pub(crate) fn profile(&self) -> super::profile::ServeProfile {
-        self.profile
-            .get()
-            .copied()
-            .unwrap_or(super::profile::ServeProfile::Auto)
-    }
+    pub fn causal_embed_inputs_err(&self) -> Option<&str> { self.causal_embed_inputs_err.get().map(String::as_str) }
+    pub fn effective_embed_max_seq(&self) -> usize { self.max_pos.get().copied().map_or(self.ctx_size, |m| m.min(self.ctx_size)) }
+    pub fn set_default_embed_pooling(&self, p: crate::embed::EmbedPooling) { let _ = self.default_embed_pooling.set(p); }
+    pub fn default_embed_pooling(&self) -> crate::embed::EmbedPooling { self.default_embed_pooling.get().copied().unwrap_or(crate::embed::EmbedPooling::Last) }
+    pub(crate) fn set_kv_quant(&self, q: Option<crate::kvcache::KvQuant>) { let _ = self.kv_quant.set(crate::kvcache::kv_quant_name(q)); }
+    pub(crate) fn kv_quant(&self) -> &str { self.kv_quant.get().map_or("none", String::as_str) }
+    pub(crate) fn set_profile(&self, p: super::profile::ServeProfile) { let _ = self.profile.set(p); }
+    pub(crate) fn profile(&self) -> super::profile::ServeProfile { self.profile.get().copied().unwrap_or(super::profile::ServeProfile::Auto) }
 
     /// Enable image input (first call wins).
     pub fn set_vision(&self, v: VisionFront) {

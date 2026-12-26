@@ -390,16 +390,16 @@ fn reasoning_replay_gqa_swa_sealed_tq4_gdn_and_shortconv_match_fresh_next_turn_0
         )?;
         let mut st = EngineState::new(&ctx)?;
         let slot = &mut st.slots[0];
-        model.forward(&prefix, &mut slot.cache, true)?;
-        assert_eq!(slot.cache.has_swa_rings(), swa);
+        model.forward(&prefix, slot.cache.require_contiguous_mut()?, true)?;
+        assert_eq!(slot.cache.require_contiguous()?.has_swa_rings(), swa);
         assert_eq!(slot.cache.has_recurrent_state(), shortconv || gdn);
         let anchor = ReplayAnchor::capture(slot, &prefix, None, ctx.rewind_ring, &sched, &model, prefix.len() + thought.len() + answer.len())?;
-        model.forward(&thought, &mut slot.cache, true)?;
-        model.forward(&answer, &mut slot.cache, true)?;
+        model.forward(&thought, slot.cache.require_contiguous_mut()?, true)?;
+        model.forward(&answer, slot.cache.require_contiguous_mut()?, true)?;
         replay_delta(&ctx, slot, anchor, prefix.len(), &answer)?;
         assert_eq!(sched.metrics.replay_bytes(), 0);
         assert_eq!(slot.cache.len(), prefix.len() + answer.len());
-        let restored = model.forward(&next, &mut slot.cache, false)?.to_bits()?;
+        let restored = model.forward(&next, slot.cache.require_contiguous_mut()?, false)?.to_bits()?;
 
         let mut fresh = model.new_cache_with(cfg)?;
         model.forward(&prefix, &mut fresh, true)?;

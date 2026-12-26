@@ -26,9 +26,10 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
     shared_mtp: SharedMtpPrefix,
     sched: Option<&SharedScheduler>,
 ) -> Result<usize> {
-    let capture = slot.cache.qwen4_capture_res_hc || slot.mtp_state.is_some();
-    slot.cache.import_shared_prefix(shared_pfx)?;
-    slot.cache.set_mtp_capture(capture);
+    let cache = slot.cache.require_contiguous_mut()?;
+    let capture = cache.qwen4_capture_res_hc || slot.mtp_state.is_some();
+    cache.import_shared_prefix(shared_pfx)?;
+    cache.set_mtp_capture(capture);
     if slot.mtp_state.is_some() {
         match shared_mtp {
             Some((ms, lhc)) => {
@@ -67,6 +68,7 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
 pub(in crate::serve) fn resume_mtp(model: &LlamaModel, slot: &mut EngineSlot) -> Result<()> {
     let EngineSlot { cache, mtp_state, mtp_last_hc, cached_tokens, lora, shared_anchor, .. } = slot;
     let Some(ms) = mtp_state.as_mut() else { return Ok(()) };
+    let Some(cache) = cache.as_contiguous_mut() else { return Ok(()) };
     let n = cached_tokens.len();
     let have_hc = mtp_last_hc.is_some() && ms.len() + 1 == n;
     if n == 0 || (have_hc && !ms.needs_rebuild()) {
@@ -269,10 +271,13 @@ pub(in crate::serve) fn apply_reuse_plan(
     plan: ReusePlan,
 ) -> Result<usize> {
     let reset_fresh = |slot: &mut EngineSlot| -> Result<()> {
-        let owner = sched.map(|s| s.radix_owner_id()).unwrap_or_else(|| slot.cache.radix_owner_id());
-        slot.cache = model.new_cache_with(kv_cfg)?;
-        slot.cache.set_radix_owner_id(owner);
-        slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
+        let owner = sched
+            .map(|s| s.radix_owner_id())
+            .unwrap_or_else(|| slot.cache.as_contiguous().map_or(0, crate::kvcache::KvCache::radix_owner_id));
+        let mut fresh = model.new_cache_with(kv_cfg)?;
+        fresh.set_radix_owner_id(owner);
+        fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
+        slot.cache = fresh.into();
         if let Some(ms) = slot.mtp_state.as_mut() {
             ms.clear();
         }
@@ -289,7 +294,7 @@ pub(in crate::serve) fn apply_reuse_plan(
             n
         }
         ReusePlan::TruncateStateless(n) => {
-            if slot.cache.truncate_stateless(n).is_ok() {
+            if slot.cache.require_contiguous_mut()?.truncate_stateless(n).is_ok() {
                 slot.cached_tokens.truncate(n);
                 if let Some(ms) = slot.mtp_state.as_mut() {
                     ms.truncate(n.saturating_sub(1));
@@ -309,7 +314,7 @@ pub(in crate::serve) fn apply_reuse_plan(
                 AnchorKind::Prompt => slot.prompt_anchor.as_ref().cloned(),
             };
             if let Some(an) = anch
-                && slot.cache.restore_prefix(&an.snap).is_ok()
+                && slot.cache.require_contiguous_mut()?.restore_prefix(&an.snap).is_ok()
             {
                 slot.cached_tokens.truncate(n);
                 if let Some(ms) = slot.mtp_state.as_mut() {
@@ -341,14 +346,16 @@ pub(in crate::serve) fn apply_reuse_plan(
                 || !slot.cached_tokens.starts_with(&checkpoint.tokens)
             {
                 Err(RestoreRejectReason::PrefixTokenMismatch)
-            } else {
+            } else if let Some(cache) = slot.cache.as_contiguous_mut() {
                 restore_checkpoint_into_cache(
-                    &mut slot.cache,
+                    cache,
                     &checkpoint,
                     ring_cfg.arch_fingerprint,
                     ring_cfg.kv_quant_tag,
                     model.device,
                 )
+            } else {
+                Err(RestoreRejectReason::StaleCacheGen)
             };
             match restore_res {
                 Ok(restored_hc) => {
@@ -537,7 +544,7 @@ pub(in crate::serve) mod tests {
         };
         let mut slot = EngineSlot {
             id,
-            cache,
+            cache: cache.into(),
             mtp_state: None,
             mtp_last_hc: None,
             draft: None,
@@ -557,7 +564,7 @@ pub(in crate::serve) mod tests {
             let conv = Array::from_slice(&[1.0f32, 2.0], &[1, 1, 2], Device::Cpu).unwrap();
             let s = Array::from_slice(&[3.0f32, 4.0], &[1, 1, 1, 2], Device::Cpu).unwrap();
             crate::eval(&[&conv, &s]).unwrap();
-            slot.cache.linear[0] = Some(LinearState { conv, s });
+            slot.cache.as_contiguous_mut().unwrap().linear[0] = Some(LinearState { conv, s });
             let pfx = &tokens[..tokens.len().min(64)];
             let cp = Arc::new(TurnCheckpoint {
                 arch_fingerprint: 0xAA,

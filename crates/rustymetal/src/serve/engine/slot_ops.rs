@@ -39,23 +39,25 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
         return Err((409, format!("slot {} is busy processing a request; retry when it is idle", op.id)));
     }
     sanitize_slot(slot, Some(ctx.sched));
-    let fp = model_fingerprint(ctx.model, &ctx.kv_cfg, &ctx.sched.persist().model_id).map_err(|e| (500, e.to_string()))?;
     let t0 = Instant::now();
     let ms = || t0.elapsed().as_secs_f64() * 1e3;
     let body = match &op.kind {
         SlotOpKind::Save { path, filename } => {
+            let fp = model_fingerprint(ctx.model, &ctx.kv_cfg, &ctx.sched.persist().model_id).map_err(|e| (500, e.to_string()))?;
             // Saved KV must match the server's static model fingerprint (base or server-wide lowrank overlay).
             if !slot.lora.key.is_static_model_key() {
                 return Err((400, format!("slot {} holds KV computed with LoRA adapters; only base-model slots can be saved", op.id)));
             }
             flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref()).map_err(|e| internal(&e))?;
             let mtp = slot.mtp_state.as_ref().map(|ms| (ms, slot.mtp_last_hc.as_ref()));
-            let n = write_atomic(path, |w| encode_state(w, "slot", &fp, &slot.cached_tokens, &slot.cache, mtp).map(|(_, n)| n))
+            let cache = slot.cache.require_contiguous().map_err(|e| internal(&e))?;
+            let n = write_atomic(path, |w| encode_state(w, "slot", &fp, &slot.cached_tokens, cache, mtp).map(|(_, n)| n))
                 .map_err(|e| internal(&e))?;
             eprintln!("[slot {}] saved {} tokens to {} ({n} bytes)", op.id, slot.cached_tokens.len(), path.display());
             save_reply(op.id, filename, slot.cached_tokens.len(), n, ms())
         }
         SlotOpKind::Restore { path, filename } => {
+            let fp = model_fingerprint(ctx.model, &ctx.kv_cfg, &ctx.sched.persist().model_id).map_err(|e| (500, e.to_string()))?;
             let f = std::fs::File::open(path).map_err(|e| (404, format!("open {filename:?}: {e}")))?;
             let mtp_cfg = slot.mtp_state.is_some().then_some(ctx.kv_cfg.for_draft());
             let (state, n) = decode_state(std::io::BufReader::with_capacity(1 << 20, f), &fp, ctx.model, ctx.kv_cfg, mtp_cfg)
@@ -68,8 +70,12 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
         }
         SlotOpKind::Erase => {
             let n = slot.cached_tokens.len();
-            let fresh = ctx.model.new_cache_with(ctx.kv_cfg).map_err(|e| internal(&e))?;
-            reset_slot(slot, fresh, Some(ctx.sched));
+            if slot.cache.is_paged() {
+                crate::serve::paged::reset_paged_slot(slot, Some(ctx.sched));
+            } else {
+                let fresh = ctx.model.new_cache_with(ctx.kv_cfg).map_err(|e| internal(&e))?;
+                reset_slot(slot, fresh, Some(ctx.sched));
+            }
             format!("{{\"id_slot\":{},\"n_erased\":{n}}}", op.id)
         }
     };
@@ -86,7 +92,7 @@ fn reset_slot(
         fresh.set_radix_owner_id(s.radix_owner_id());
     }
     fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
-    slot.cache = fresh;
+    slot.cache = fresh.into();
     if let Some(ms) = slot.mtp_state.as_mut() {
         ms.clear();
     }
@@ -119,9 +125,10 @@ fn install_state(
     }
     slot.cached_tokens = tokens;
     if slot.cache.has_recurrent_state() && !slot.cached_tokens.is_empty() {
+        let cache = slot.cache.require_contiguous()?;
         slot.shared_anchor = Some(PrefixAnchor {
             tokens: slot.cached_tokens.clone(),
-            snap: slot.cache.snapshot_prefix()?,
+            snap: cache.snapshot_prefix()?,
             mtp_last_hc: slot.mtp_last_hc.clone(),
         });
     }

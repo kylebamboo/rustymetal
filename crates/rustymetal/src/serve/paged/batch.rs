@@ -1,0 +1,574 @@
+//! Ragged `B > 1` batched decode + optional piggyback prefill for `rustymetal serve --paged-kv`.
+//!
+//! Partitions ready decoding slots by [`SlotLora`], runs 2-tier LRU reclamation before every
+//! batch, isolates overcommit exhaustion to the single offending slot (HTTP `503`), and executes
+//! strictly via [`LlamaModel::forward_batch_tokens_paged`].
+
+use super::step::{
+    complete_paged_slot, fail_paged_slot_error, fail_paged_slot_with_code,
+    finish_paged_prefill_chunk,
+};
+use super::{PagedEngineState, ensure_free_blocks_for_step, late_bind_paged_radix_prefix};
+use crate::grammar::VocabByteTrie;
+use crate::kvcache::PagedSeq;
+use crate::serve::batch_prefill::{PiggybackPrefill, PrefillOutcome};
+use crate::serve::batch_sample::{parallel_pre_sample, pre_batch_gpu_sample, sample_for_slot};
+use crate::serve::batch_step::MAX_DECODE_BATCH;
+use crate::serve::engine::tick::{EngineCtx, EngineState};
+use crate::serve::engine::pick_next_prefill_slot;
+use crate::serve::lora_set::SlotLora;
+use crate::serve::radix::{EngineSlot, emit_verified_token, next_prefill_end};
+use crate::{Error, Result};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+struct PagedReadySlot {
+    idx: usize,
+    sampled: u32,
+    forced_run: Vec<u32>,
+}
+
+struct PagedChunkPlan {
+    idx: usize,
+    tokens: Vec<u32>,
+    prefill: Option<(usize, usize)>,
+}
+
+fn same_slot_lora(a: &SlotLora, b: &SlotLora) -> bool {
+    match (&a.adapter, &b.adapter) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+fn collect_mut_paged_seqs<'a>(
+    slots: &'a mut [EngineSlot],
+    indices: &[usize],
+) -> Result<Vec<&'a mut PagedSeq>> {
+    let mut out = Vec::with_capacity(indices.len());
+    let (mut rest, mut offset) = (slots, 0usize);
+    for &idx in indices {
+        if idx < offset || idx - offset >= rest.len() {
+            return Err(Error::Internal(
+                "paged batch slot indices not strictly sorted".into(),
+            ));
+        }
+        let (_, tail) = rest.split_at_mut(idx - offset);
+        let (head, next_rest) = tail
+            .split_first_mut()
+            .ok_or_else(|| Error::Internal("paged batch empty tail".into()))?;
+        out.push(head.cache.require_paged_mut()?);
+        rest = next_rest;
+        offset = idx + 1;
+    }
+    Ok(out)
+}
+
+/// Select at most one eligible prefilling paged slot to piggyback onto the active decode batch.
+#[allow(clippy::too_many_arguments)]
+fn select_paged_piggyback(
+    ctx: &EngineCtx<'_>,
+    paged: &mut PagedEngineState,
+    clock: u64,
+    pending_queue: usize,
+    active_decode_rows: usize,
+    any_active_stream_decode: bool,
+    slots: &mut [EngineSlot],
+    fallback_slots: &mut Vec<usize>,
+) -> Option<PiggybackPrefill> {
+    let chosen = pick_next_prefill_slot(fallback_slots.iter().filter_map(|&idx| {
+        let slot = &slots[idx];
+        let act = slot.active.as_ref()?;
+        if act.job.needs_slot_step() {
+            return None;
+        }
+        let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
+        Some((idx, rem, act.started_at, slot.id))
+    }))?;
+    let total_slots = slots.len();
+    let (mut active_slots, mut any_non_stream, mut any_long_prompt) = (0usize, false, false);
+    for s in slots.iter() {
+        if let Some(a) = s.active.as_ref() {
+            active_slots += 1;
+            any_non_stream |= !a.job.stream;
+            any_long_prompt |= a.job.prompt_tokens.len() > 2048;
+        }
+    }
+    let slot = &mut slots[chosen];
+    let mut act = slot.active.take()?;
+    late_bind_paged_radix_prefix(paged, clock, slot, &mut act, ctx.allow_prefix_reuse, None);
+    let prompt_len = act.job.prompt_tokens.len();
+    let start = act.prefill_pos;
+    if start >= prompt_len {
+        slot.active = Some(act);
+        return None;
+    }
+    let step_prefill_chunk = ctx.chunk_policy.chunk_for_tick(
+        true,
+        pending_queue,
+        active_slots,
+        total_slots,
+        any_non_stream,
+        any_long_prompt,
+        active_decode_rows,
+        any_active_stream_decode,
+        None,
+    );
+    let anchors = [
+        act.sys_anchor_at,
+        act.shared_anchor_at,
+        act.body_anchor_at,
+        act.prompt_anchor_at,
+    ];
+    let end = next_prefill_end(start, step_prefill_chunk, prompt_len, &anchors);
+    let ceil = ctx
+        .chunk_policy
+        .prefill_chunk
+        .min(ctx.chunk_policy.mem_ceiling);
+    let uncapped_end = next_prefill_end(start, ceil, prompt_len, &anchors);
+    let tile_capped = ctx.chunk_policy.uses_tile_slack(true) && end < uncapped_end;
+    if end <= start {
+        slot.active = Some(act);
+        return None;
+    }
+    let tokens = act.job.prompt_tokens[start..end].to_vec();
+    slot.active = Some(act);
+    fallback_slots.retain(|&i| i != chosen);
+    Some(PiggybackPrefill { idx: chosen, start, end, tokens, tile_capped })
+}
+
+/// Choose the single offending slot in `group` to abort with HTTP 503 under overcommit exhaustion:
+/// prefer piggyback prefill if present, else highest individual block need, tie-break newest
+/// `started_at` then highest `slot.id`.
+fn pick_offending_slot(
+    paged: &PagedEngineState,
+    slots: &[EngineSlot],
+    group: &[&PagedChunkPlan],
+) -> usize {
+    let mut best = 0usize;
+    let mut best_key: Option<(bool, usize, Instant, usize)> = None;
+    for (pos, p) in group.iter().enumerate() {
+        let is_prefill = p.prefill.is_some();
+        let ind_need = slots[p.idx]
+            .cache
+            .as_paged()
+            .map_or(0, |s| paged.pool.blocks_needed_for_append(&[s], &[p.tokens.len()]));
+        let started = slots[p.idx]
+            .active
+            .as_ref()
+            .map_or_else(Instant::now, |a| a.started_at);
+        let key = (is_prefill, ind_need, started, p.idx);
+        if best_key.is_none_or(|bk| key > bk) {
+            best_key = Some(key);
+            best = pos;
+        }
+    }
+    best
+}
+
+fn run_paged_decode_chunk(
+    ctx: &EngineCtx<'_>,
+    vocab_trie: Option<&VocabByteTrie>,
+    paged: &mut PagedEngineState,
+    clock: &mut u64,
+    slots: &mut [EngineSlot],
+    chunk: &[PagedReadySlot],
+    piggyback: Option<PiggybackPrefill>,
+) {
+    let mut plans: Vec<PagedChunkPlan> = Vec::with_capacity(chunk.len() + 1);
+    for item in chunk {
+        if !item.forced_run.is_empty() {
+            let mut batch_in = Vec::with_capacity(1 + item.forced_run.len());
+            batch_in.push(item.sampled);
+            let mut finished = false;
+            let mut failed_err: Option<Error> = None;
+            {
+                let Some(act) = slots[item.idx].active.as_mut() else {
+                    continue;
+                };
+                let prompt_len = act.job.prompt_tokens.len();
+                for &ftok in &item.forced_run {
+                    if act.job.params.mirostat == 2 {
+                        act.sampler.mirostat_mu = reference::ops::add(
+                            act.sampler.mirostat_mu,
+                            reference::ops::mul(
+                                act.job.params.mirostat_eta,
+                                act.job.params.mirostat_tau,
+                            ),
+                        );
+                    }
+                    act.mtp_stats.forced_tokens += 1;
+                    match emit_verified_token(
+                        ctx.tok,
+                        &ctx.stop_ids,
+                        vocab_trie,
+                        prompt_len,
+                        act,
+                        ftok,
+                        Some(&ctx.sched.metrics),
+                    ) {
+                        Ok(true) => {
+                            finished = true;
+                            break;
+                        }
+                        Ok(false) => batch_in.push(ftok),
+                        Err(e) => {
+                            failed_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = failed_err {
+                if let Some(act) = slots[item.idx].active.take() {
+                    fail_paged_slot_error(
+                        ctx.sched,
+                        &mut slots[item.idx],
+                        act.job.req_id,
+                        &act.job.tx,
+                        &e,
+                    );
+                }
+                continue;
+            }
+            if finished {
+                if let Some(mut act) = slots[item.idx].active.take() {
+                    complete_paged_slot(ctx, paged, clock, &mut slots[item.idx], &mut act);
+                }
+                continue;
+            }
+            plans.push(PagedChunkPlan { idx: item.idx, tokens: batch_in, prefill: None });
+            continue;
+        }
+        if slots[item.idx].active.is_some() {
+            plans.push(PagedChunkPlan {
+                idx: item.idx,
+                tokens: vec![item.sampled],
+                prefill: None,
+            });
+        }
+    }
+    let (pb_tokens, pb_tile_capped) = piggyback
+        .as_ref()
+        .map_or((0usize, false), |pb| (pb.tokens.len(), pb.tile_capped));
+    if let Some(pb) = piggyback {
+        plans.push(PagedChunkPlan {
+            idx: pb.idx,
+            tokens: pb.tokens,
+            prefill: Some((pb.start, pb.end)),
+        });
+    }
+    plans.sort_unstable_by_key(|p| p.idx);
+    if plans.is_empty() {
+        return;
+    }
+
+    ctx.sched.metrics.inc_decode();
+    if pb_tokens > 0 {
+        ctx.sched
+            .metrics
+            .record_piggyback(pb_tokens as u64, pb_tile_capped);
+    }
+
+    // Partition plans by SlotLora so mixed-LoRA batches never leak across adapters.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (pi, p) in plans.iter().enumerate() {
+        match groups
+            .iter_mut()
+            .find(|g| same_slot_lora(&slots[plans[g[0]].idx].lora, &slots[p.idx].lora))
+        {
+            Some(g) => g.push(pi),
+            None => groups.push(vec![pi]),
+        }
+    }
+
+    *clock += 1;
+    let step_clock = *clock;
+
+    for mut g in groups {
+        // 2-tier LRU reclamation + single-offending-slot isolation under overcommit.
+        let indices = loop {
+            if g.is_empty() {
+                break Vec::new();
+            }
+            let idxs: Vec<usize> = g.iter().map(|&pi| plans[pi].idx).collect();
+            let cnts: Vec<usize> = g.iter().map(|&pi| plans[pi].tokens.len()).collect();
+            match ensure_free_blocks_for_step(paged, slots, &idxs, &cnts, ctx.sched) {
+                Ok(()) => break idxs,
+                Err((need, free)) => {
+                    let group_plans: Vec<&PagedChunkPlan> = g.iter().map(|&pi| &plans[pi]).collect();
+                    let victim_pos = pick_offending_slot(paged, slots, &group_plans);
+                    let victim_pi = g.remove(victim_pos);
+                    let v_idx = plans[victim_pi].idx;
+                    let msg = format!("PagedKvPool exhausted (need {need} blocks, {free} free)");
+                    if let Some(act) = slots[v_idx].active.take() {
+                        fail_paged_slot_with_code(
+                            ctx.sched,
+                            &mut slots[v_idx],
+                            act.job.req_id,
+                            &act.job.tx,
+                            503,
+                            &msg,
+                        );
+                    }
+                }
+            }
+        };
+        if indices.is_empty() {
+            continue;
+        }
+        let tok_slices: Vec<&[u32]> = g.iter().map(|&pi| plans[pi].tokens.as_slice()).collect();
+        let all_rows = vec![false; g.len()];
+        let adapter = slots[indices[0]].lora.clone();
+        let fwd_res = {
+            let _lora = adapter.override_guard();
+            match collect_mut_paged_seqs(slots, &indices) {
+                Ok(mut seqs) => ctx.model.forward_batch_tokens_paged(
+                    &mut paged.pool,
+                    &mut seqs,
+                    &tok_slices,
+                    &all_rows,
+                ),
+                Err(e) => Err(e),
+            }
+        };
+        let per_slot_logits = match fwd_res {
+            Ok(v) => v,
+            Err(e) => {
+                for &idx in &indices {
+                    if let Some(act) = slots[idx].active.take() {
+                        fail_paged_slot_error(
+                            ctx.sched,
+                            &mut slots[idx],
+                            act.job.req_id,
+                            &act.job.tx,
+                            &e,
+                        );
+                    }
+                }
+                continue;
+            }
+        };
+        for (&pi, logits) in g.iter().zip(per_slot_logits) {
+            let p = &plans[pi];
+            let slot = &mut slots[p.idx];
+            if let Some((_, pend)) = p.prefill {
+                let Some(mut act) = slot.active.take() else {
+                    continue;
+                };
+                let outcome = finish_paged_prefill_chunk(
+                    slot,
+                    &mut act,
+                    pend,
+                    logits,
+                    ctx.allow_prefix_reuse,
+                    paged,
+                    step_clock,
+                    Some(ctx.sched),
+                );
+                match outcome {
+                    PrefillOutcome::DoneMaxNewZero => {
+                        complete_paged_slot(ctx, paged, clock, slot, &mut act);
+                    }
+                    PrefillOutcome::Intermediate | PrefillOutcome::ReadyToDecode => {
+                        slot.active = Some(act);
+                    }
+                }
+            } else {
+                slot.cached_tokens.extend_from_slice(&p.tokens);
+                let cached_len = slot.cached_tokens.len();
+                if let Some(act) = slot.active.as_mut() {
+                    act.next_logits = Some(logits);
+                    ctx.sched.update_slot(
+                        slot.id,
+                        true,
+                        Some(act.job.req_id),
+                        cached_len,
+                        act.completion_tokens,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn route_to_fallback(
+    slots: &mut [EngineSlot],
+    items: &[PagedReadySlot],
+    fallback: &mut Vec<usize>,
+) {
+    for item in items {
+        if let Some(act) = slots[item.idx].active.as_mut() {
+            act.pending_token = Some(item.sampled);
+        }
+        fallback.push(item.idx);
+    }
+}
+
+/// Ragged `B > 1` batched decode + optional piggyback prefill pass for `--paged-kv`.
+pub(in crate::serve) fn step_ready_decode_batch_paged(
+    ctx: &EngineCtx<'_>,
+    st: &mut EngineState,
+    allow_piggyback: bool,
+) -> (Vec<usize>, bool) {
+    let Some(paged) = st.paged.as_mut() else {
+        return (Vec::new(), false);
+    };
+    // 1. Cancellation pass across all active slots.
+    for slot in st.slots.iter_mut() {
+        if slot
+            .active
+            .as_ref()
+            .is_some_and(|a| a.job.cancelled.load(Ordering::Relaxed))
+            && let Some(act) = slot.active.take()
+        {
+            super::step::cancel_paged_slot(ctx, paged, &mut st.clock, slot, &act);
+        }
+    }
+
+    // 2. Pre-forward sample & partition pass.
+    let pre_sampled = pre_batch_gpu_sample(&st.slots);
+    let mut cpu_pre =
+        parallel_pre_sample(ctx.tok, st.vocab_trie.as_ref(), &mut st.slots, &pre_sampled);
+    let mut fallback_slots = Vec::new();
+    let mut ready_decode: Vec<PagedReadySlot> = Vec::new();
+    for idx in 0..st.slots.len() {
+        let Some(mut act) = st.slots[idx].active.take() else {
+            continue;
+        };
+        if act.job.needs_slot_step() || act.prefill_pos < act.job.prompt_tokens.len() {
+            st.slots[idx].active = Some(act);
+            fallback_slots.push(idx);
+            continue;
+        }
+        let pre_tok = match cpu_pre[idx].take() {
+            Some(Ok(t)) => Some(t),
+            Some(Err(e)) => {
+                fail_paged_slot_error(
+                    ctx.sched,
+                    &mut st.slots[idx],
+                    act.job.req_id,
+                    &act.job.tx,
+                    &e,
+                );
+                continue;
+            }
+            None => pre_sampled[idx],
+        };
+        let sampled = match sample_for_slot(
+            ctx.tok,
+            &ctx.stop_ids,
+            st.vocab_trie.as_ref(),
+            &st.slots[idx],
+            &mut act,
+            pre_tok,
+            Some(&ctx.sched.metrics),
+        ) {
+            Ok(None) => {
+                complete_paged_slot(ctx, paged, &mut st.clock, &mut st.slots[idx], &mut act);
+                continue;
+            }
+            Ok(Some(s)) => s,
+            Err(e) => {
+                fail_paged_slot_error(
+                    ctx.sched,
+                    &mut st.slots[idx],
+                    act.job.req_id,
+                    &act.job.tx,
+                    &e,
+                );
+                continue;
+            }
+        };
+        let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
+        let forced_run = if rem_budget > 0
+            && act.job.stop_strings.is_empty()
+            && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), st.vocab_trie.as_ref())
+        {
+            match gs.peek_forced_run(trie, rem_budget) {
+                Ok(run) => run,
+                Err(e) => {
+                    fail_paged_slot_error(
+                        ctx.sched,
+                        &mut st.slots[idx],
+                        act.job.req_id,
+                        &act.job.tx,
+                        &e,
+                    );
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        st.slots[idx].active = Some(act);
+        ready_decode.push(PagedReadySlot { idx, sampled, forced_run });
+    }
+
+    // 3. Optional piggyback prefill.
+    let piggyback = if allow_piggyback && !ready_decode.is_empty() {
+        let take = ready_decode.len().min(MAX_DECODE_BATCH - 1);
+        let active_decode_rows: usize = ready_decode[..take]
+            .iter()
+            .map(|r| 1 + r.forced_run.len())
+            .sum();
+        let any_active_stream_decode = ready_decode
+            .iter()
+            .any(|r| st.slots[r.idx].active.as_ref().is_some_and(|a| a.job.stream));
+        select_paged_piggyback(
+            ctx,
+            paged,
+            st.clock,
+            ctx.sched.pending_len(),
+            active_decode_rows,
+            any_active_stream_decode,
+            &mut st.slots,
+            &mut fallback_slots,
+        )
+    } else {
+        None
+    };
+
+    if ready_decode.len() + usize::from(piggyback.is_some()) < 2 {
+        route_to_fallback(&mut st.slots, &ready_decode, &mut fallback_slots);
+        fallback_slots.sort_unstable();
+        return (fallback_slots, false);
+    }
+
+    // 4. Execute ragged paged chunks of MAX_DECODE_BATCH.
+    let mut prefill_stepped = false;
+    let mut decode_slice = ready_decode.as_slice();
+    if let Some(pb) = piggyback {
+        prefill_stepped = true;
+        let take = decode_slice.len().min(MAX_DECODE_BATCH - 1);
+        let (first, rest) = decode_slice.split_at(take);
+        decode_slice = rest;
+        run_paged_decode_chunk(
+            ctx,
+            st.vocab_trie.as_ref(),
+            paged,
+            &mut st.clock,
+            &mut st.slots,
+            first,
+            Some(pb),
+        );
+    }
+    for chunk in decode_slice.chunks(MAX_DECODE_BATCH) {
+        if chunk.len() < 2 {
+            route_to_fallback(&mut st.slots, chunk, &mut fallback_slots);
+            continue;
+        }
+        run_paged_decode_chunk(
+            ctx,
+            st.vocab_trie.as_ref(),
+            paged,
+            &mut st.clock,
+            &mut st.slots,
+            chunk,
+            None,
+        );
+    }
+    fallback_slots.sort_unstable();
+    (fallback_slots, prefill_stepped)
+}

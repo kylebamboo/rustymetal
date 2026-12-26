@@ -15,7 +15,7 @@ use super::tools::opener::{CallOpener, TokenText, route_answer};
 use super::tools::{ToolCallDelta, ToolStreamParser};
 use crate::grammar::{GrammarSession, HostMaskStep, VocabByteTrie};
 use crate::kvcache::KvPrefixSnapshot;
-use crate::nn::{KvCache, LlamaModel};
+use crate::nn::LlamaModel;
 use crate::mtp::{MtpRequestStats, MtpState};
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain, sample_chain_f32_in_place};
 use crate::tokenizer::Tokenizer;
@@ -112,7 +112,7 @@ impl ActiveJob {
 
 pub(super) struct EngineSlot {
     pub(super) id: usize,
-    pub(super) cache: KvCache,
+    pub(super) cache: super::paged::SlotKv,
     pub(super) mtp_state: Option<MtpState>,
     pub(super) mtp_last_hc: Option<Array>,
     /// Per-slot `--draft-model` KV state (`None` without a draft model).
@@ -190,6 +190,7 @@ pub(super) fn publish_completed_anchors(
     include_prompt: bool,
     clock: u64,
 ) {
+    let Some(cache) = slot.cache.as_contiguous() else { return };
     if slot.shifted_keep.is_some() {
         return;
     }
@@ -209,9 +210,9 @@ pub(super) fn publish_completed_anchors(
     for anch in [slot.body_anchor.as_ref(), slot.prompt_anchor.as_ref().filter(|_| include_prompt)].into_iter().flatten() {
         let n = anch.tokens.len();
         if n > 0
-            && n <= slot.cache.len()
+            && n <= cache.len()
             && slot.cached_tokens.starts_with(&anch.tokens)
-            && let Ok(shared) = slot.cache.export_shared_from_snapshot(&anch.snap)
+            && let Ok(shared) = cache.export_shared_from_snapshot(&anch.snap)
         {
             radix.insert(
                 anch.tokens.clone(),
@@ -223,10 +224,10 @@ pub(super) fn publish_completed_anchors(
             published_any = true;
         }
     }
-    if !published_any && !slot.cache.has_recurrent_state() && prompt_len > 1 {
-        let n = (prompt_len - 1).min(slot.cache.len()).min(slot.cached_tokens.len());
+    if !published_any && !cache.has_recurrent_state() && prompt_len > 1 {
+        let n = (prompt_len - 1).min(cache.len()).min(slot.cached_tokens.len());
         if n >= MIN_LEARNED_PREFIX_TOKENS
-            && let Ok(shared) = slot.cache.export_shared_stateless_at(n)
+            && let Ok(shared) = cache.export_shared_stateless_at(n)
         {
             radix.insert(slot.cached_tokens[..n].to_vec(), shared, mtp_at(n, None), clock, &slot.lora.key);
         }
@@ -493,7 +494,7 @@ pub(super) fn step_slot(
         act.spec_stats.sidecar = Some(Box::default());
     }
     if sidecar {
-        slots[slot_idx].cache.set_mtp_capture(true);
+        slots[slot_idx].cache.require_contiguous_mut()?.set_mtp_capture(true);
     }
     let mtp_head = model
         .mtp_head()
@@ -504,7 +505,7 @@ pub(super) fn step_slot(
             let slot = &mut slots[slot_idx];
             reuse::late_bind_radix_prefix(model, radix, clock, slot, act, allow_prefix_reuse, Some(sched));
             if sidecar {
-                slot.cache.set_mtp_capture(true);
+                slot.cache.require_contiguous_mut()?.set_mtp_capture(true);
             }
             let end = next_prefill_end(
                 act.prefill_pos,
@@ -526,15 +527,15 @@ pub(super) fn step_slot(
                 turn.capture(slot, &act.job.prompt_tokens[..act.prefill_pos], slot.mtp_last_hc.as_ref(), ring_cfg, sched, model, generation_end);
             }
             let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
-            let logits = model.forward(chunk, &mut slot.cache, true)?;
-            let ch_hc = slot.cache.qwen4_last_res_hc.take();
+            let logits = model.forward(chunk, slot.cache.require_contiguous_mut()?, true)?;
+            let ch_hc = slot.cache.require_contiguous_mut()?.qwen4_last_res_hc.take();
             let new_last_hc = if sidecar {
                 super::spec_sidecar::last_hidden(ch_hc, model.config.hidden_size, None)?
             } else {
                 super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?
             };
             {
-                let mut roots = slot.cache.arrays();
+                let mut roots = slot.cache.require_contiguous()?.arrays();
                 if let Some(ms) = slot.mtp_state.as_ref() {
                     roots.extend(ms.arrays());
                 }
@@ -636,15 +637,15 @@ pub(super) fn step_slot(
                 }
                 batch_in.push(ftok);
             }
-            let next = model.forward(&batch_in, &mut slot.cache, true)?;
+            let next = model.forward(&batch_in, slot.cache.require_contiguous_mut()?, true)?;
             let ff_last_hc = if sidecar {
-                super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), model.config.hidden_size, None)?
+                super::spec_sidecar::last_hidden(slot.cache.require_contiguous_mut()?.take_mtp_hidden(), model.config.hidden_size, None)?
             } else {
                 match (
                     mtp_head,
                     slot.mtp_state.as_mut(),
                     slot.mtp_last_hc.as_ref(),
-                    slot.cache.qwen4_last_res_hc.take(),
+                    slot.cache.require_contiguous_mut()?.qwen4_last_res_hc.take(),
                 ) {
                     (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
                         if ms.len() + 1 == slot.cached_tokens.len() =>
@@ -660,7 +661,7 @@ pub(super) fn step_slot(
                 }
             };
             {
-                let mut roots = slot.cache.arrays();
+                let mut roots = slot.cache.require_contiguous()?.arrays();
                 if let Some(ms) = slot.mtp_state.as_ref() {
                     roots.extend(ms.arrays());
                 }
@@ -701,15 +702,15 @@ pub(super) fn step_slot(
         }
     }
 
-    let next = model.forward(&[sampled], &mut slot.cache, true)?;
+    let next = model.forward(&[sampled], slot.cache.require_contiguous_mut()?, true)?;
     let single_lhc = if sidecar {
-        super::spec_sidecar::last_hidden(slot.cache.take_mtp_hidden(), model.config.hidden_size, None)?
+        super::spec_sidecar::last_hidden(slot.cache.require_contiguous_mut()?.take_mtp_hidden(), model.config.hidden_size, None)?
     } else {
         match (
             mtp_head,
             slot.mtp_state.as_mut(),
             slot.mtp_last_hc.as_ref(),
-            slot.cache.qwen4_last_res_hc.take(),
+            slot.cache.require_contiguous_mut()?.qwen4_last_res_hc.take(),
         ) {
             (Some(mtp), Some(ms), Some(prev), Some(ch_hc))
                 if ms.len() + 1 == slot.cached_tokens.len() =>
@@ -725,7 +726,7 @@ pub(super) fn step_slot(
         }
     };
     {
-        let mut roots = slot.cache.arrays();
+        let mut roots = slot.cache.require_contiguous()?.arrays();
         if let Some(ms) = slot.mtp_state.as_ref() {
             roots.extend(ms.arrays());
         }

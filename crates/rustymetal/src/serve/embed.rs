@@ -205,6 +205,9 @@ pub fn handle_rerank(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let bad = |m: String| (400u16, "invalid_request_error", m);
+    if sched.paged_kv() {
+        return Err(bad(super::paged::ERR_PAGED_RERANK.into()));
+    }
     let root = parse_json_body(req)?;
     let Some(query) = root.get("query").and_then(Json::as_str) else {
         return Err(bad("missing string \"query\" field".into()));

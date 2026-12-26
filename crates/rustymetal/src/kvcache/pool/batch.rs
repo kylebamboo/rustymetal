@@ -339,6 +339,31 @@ impl Drop for PagedBatchWriteTx<'_> {
 }
 
 impl PagedKvPool {
+    /// Count the exact number of free physical blocks (CoW copies for shared partial tails
+    /// `refcount > 1` plus newly allocated tail blocks) required by [`Self::begin_batch_append`]
+    /// for `(seqs, counts)`.
+    pub fn blocks_needed_for_append(&self, seqs: &[&PagedSeq], counts: &[usize]) -> usize {
+        let bs = self.block_size;
+        let alloc = lock_alloc(&self.alloc);
+        let mut total = 0usize;
+        for (seq, &t) in seqs.iter().zip(counts) {
+            if t == 0 {
+                continue;
+            }
+            let off = seq.len;
+            let end = off.saturating_add(t);
+            let first_blk = off / bs;
+            let need_blocks = end.div_ceil(bs);
+            for &id in seq.blocks.iter().take(need_blocks).skip(first_blk) {
+                if alloc.refcount(id) > 1 {
+                    total = total.saturating_add(1);
+                }
+            }
+            total = total.saturating_add(need_blocks.saturating_sub(seq.blocks.len()));
+        }
+        total
+    }
+
     /// Atomically begin a batched append+attend transaction across `B` sequences (`seqs.len() == counts.len()`).
     ///
     /// Reserves CoW blocks (giving distinct CoW copies to every slot sharing a partial tail block

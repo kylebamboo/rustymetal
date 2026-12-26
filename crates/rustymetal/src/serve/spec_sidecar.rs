@@ -128,22 +128,24 @@ pub(super) fn verify(
     verify_in.push(sampled);
     verify_in.extend_from_slice(draft);
     let sidecar = spec.sidecar.filter(|_| src == SpecSource::Sidecar);
-    let all_logits = if sidecar.is_some() {
-        slot.cache.forward_speculative(model, &verify_in)?
-    } else {
-        model.forward(&verify_in, &mut slot.cache, false)?
-    };
-    let hidden = if sidecar.is_some() {
-        slot.cache.take_mtp_hidden()
-    } else {
-        None
-    };
-    {
-        let mut roots = slot.cache.arrays();
+    let (all_logits, hidden) = {
+        let cache = slot.cache.require_contiguous_mut()?;
+        let all_logits = if sidecar.is_some() {
+            cache.forward_speculative(model, &verify_in)?
+        } else {
+            model.forward(&verify_in, cache, false)?
+        };
+        let hidden = if sidecar.is_some() {
+            cache.take_mtp_hidden()
+        } else {
+            None
+        };
+        let mut roots = cache.arrays();
         roots.push(&all_logits);
         roots.extend(hidden.iter());
         crate::eval(&roots)?;
-    }
+        (all_logits, hidden)
+    };
     slot.cached_tokens.push(sampled);
     for (i, &d_tok) in draft.iter().enumerate() {
         let row = all_logits.try_slice(0, i, i + 1)?;
@@ -162,10 +164,10 @@ pub(super) fn verify(
             spec.record(act, src, draft.len(), i + usize::from(v_tok == d_tok));
             let keep = base_len + 1 + i;
             if sidecar.is_some() {
-                slot.cache.truncate_speculative(keep)?;
+                slot.cache.require_contiguous_mut()?.truncate_speculative(keep)?;
                 finish_sidecar(sidecar, model, slot, act, hidden, base_len, &draft[..i])?;
             } else {
-                slot.cache.truncate_stateless(keep)?;
+                slot.cache.require_contiguous_mut()?.truncate_stateless(keep)?;
             }
             slot.cached_tokens.truncate(keep);
             if !done {
@@ -178,7 +180,7 @@ pub(super) fn verify(
     }
     spec.record(act, src, draft.len(), draft.len());
     if sidecar.is_some() {
-        slot.cache.clear_speculative();
+        slot.cache.require_contiguous_mut()?.clear_speculative();
         finish_sidecar(sidecar, model, slot, act, hidden, base_len, draft)?;
     }
     act.pld_miss = false;

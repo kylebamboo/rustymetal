@@ -66,7 +66,8 @@ pub(super) fn shift_full_slots(
         if n_discard == 0 {
             continue;
         }
-        match slot.cache.shift_context(model, n_keep, n_discard) {
+        let Some(cache) = slot.cache.as_contiguous_mut() else { continue };
+        match cache.shift_context(model, n_keep, n_discard) {
             Ok(()) => {
                 slot.cached_tokens.drain(n_keep..n_keep + n_discard);
                 slot.shifted_keep = Some(slot.shifted_keep.map_or(n_keep, |k| k.min(n_keep)));
@@ -85,7 +86,7 @@ pub(super) fn shift_full_slots(
 /// Cut a shifted, idle slot back to the rows that still match a fresh prefill.
 pub(super) fn sanitize_slot(slot: &mut EngineSlot, sched: Option<&SharedScheduler>) {
     let Some(k) = slot.shifted_keep.take() else { return };
-    if slot.cache.truncate_stateless(k).is_ok() {
+    if slot.cache.as_contiguous_mut().is_some_and(|c| c.truncate_stateless(k).is_ok()) {
         slot.cached_tokens.truncate(k);
     } else {
         slot.cached_tokens.clear();

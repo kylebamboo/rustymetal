@@ -564,3 +564,148 @@ fn mtp_model_json_config_mutexes_and_cli_parity() {
     assert!(applied.is_empty(), "SPEC_K override must block spec_k=0 clobber: {applied:?}");
     assert_eq!(cfg.mtp_draft_k, None);
 }
+
+#[test]
+fn paged_kv_models_config_matrix() {
+    // Valid exact GPU and CPU configs (both per-model and inherited via defaults), dense + tq4 + tq-k8v4.
+    let ok = parse_router_config_json(r#"{
+        "defaults": {"paged_kv": true, "exact": true},
+        "models": [
+            {"alias": "dense", "path": "/m/a.gguf"},
+            {"alias": "tq4", "path": "/m/b.gguf", "kv_quant": "tq4", "kv_tq4_protect_boundaries": false},
+            {"alias": "k8v4", "path": "/m/c.gguf", "kv_quant": "tq-k8v4"},
+            {"alias": "cpu_m", "path": "/m/d.gguf", "exact": false, "cpu": true},
+            {"alias": "off", "path": "/m/e.gguf", "paged_kv": false, "exact": false}
+        ]
+    }"#).unwrap();
+    assert!(ok.models[0].serve.paged_kv);
+    assert!(ok.models[0].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::PAGED_KV));
+    assert_eq!(ok.models[1].serve.kv_config.quant, Some(crate::kvcache::KvQuant::Tq4));
+    assert!(!ok.models[1].serve.kv_config.tq4_protect_boundaries);
+    assert!(ok.models[1].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::TQ4_BOUNDARIES));
+    assert_eq!(ok.models[2].serve.kv_config.quant, Some(crate::kvcache::KvQuant::TqK8V4));
+    assert!(ok.models[3].serve.paged_kv);
+    assert_eq!(ok.models[3].device, Device::Cpu);
+    assert!(!ok.models[4].serve.paged_kv);
+
+    // Every incompatible models.json combination fails closed with its pinned refusal string.
+    for (raw, want) in [
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true}]}"#,
+            "--paged-kv requires --exact, --t2, or --cpu (Fast-tier paged KV is not supported)",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"attn":"flash"}]}"#,
+            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_quant":"q8"}]}"#,
+            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_quant":"auto"}]}"#,
+            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_window":128}]}"#,
+            "--paged-kv cannot be combined with --kv-window or --kv-sinks",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_quant":"tq4","kv_sparse_top_k":16}]}"#,
+            "--paged-kv cannot be combined with --kv-sparse-top-k",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"embeddings":true}]}"#,
+            "--embeddings cannot be combined with --paged-kv",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"draft_model":"/m/d.gguf"}]}"#,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"draft_head":"/m/h.gguf"}]}"#,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"mtp_draft_k":2}]}"#,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"mtp_model":"/m/mtp.gguf"}]}"#,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"mmproj":"/m/mm.gguf"}]}"#,
+            "--paged-kv cannot be combined with --mmproj (non-causal vision/audio spans are not supported)",
+        ),
+    ] {
+        let err = parse_router_config_json(raw).unwrap_err();
+        assert_eq!(err, Error::InvalidArgument(want.into()), "{raw}");
+    }
+
+    // Direct `validate_paged_kv_config` coverage for CLI-only persist / low-mem flags.
+    for (mut c, low_mem, want) in [
+        (
+            ServeConfig { paged_kv: true, ..Default::default() },
+            true,
+            "--paged-kv cannot be combined with --low-mem",
+        ),
+        (
+            {
+                let mut s = ServeConfig { paged_kv: true, ..Default::default() };
+                s.persist.context_shift = true;
+                s
+            },
+            false,
+            "--paged-kv cannot be combined with --context-shift",
+        ),
+        (
+            {
+                let mut s = ServeConfig { paged_kv: true, ..Default::default() };
+                s.persist.slot_save_path = Some("/tmp/s".into());
+                s
+            },
+            false,
+            "--paged-kv cannot be combined with --slot-save-path or --cache-disk",
+        ),
+        (
+            {
+                let mut s = ServeConfig { paged_kv: true, ..Default::default() };
+                s.persist.cache_disk = Some("/tmp/c".into());
+                s
+            },
+            false,
+            "--paged-kv cannot be combined with --slot-save-path or --cache-disk",
+        ),
+    ] {
+        c.paged_kv = true;
+        let err = validate_paged_kv_config(&c, AttnImpl::Exact, ExecMode::Exact, Device::Gpu, false, low_mem, false)
+            .unwrap_err();
+        assert_eq!(err, Error::InvalidArgument(want.into()));
+    }
+
+    // CLI `--models-config` refuses `--paged-kv` with the exact JSON field hint.
+    let cli_err = check_models_config_cli_flags(["--paged-kv"]).unwrap_err().to_string();
+    assert!(
+        cli_err.contains("--paged-kv (set \"paged_kv\" in the file, per model or under \"defaults\")"),
+        "{cli_err}"
+    );
+
+    // `apply_tuned_serve_knobs` is a no-op when `paged_kv == true`.
+    let mut cfg = ok.models[0].serve.clone();
+    cfg.slots = 2;
+    let knobs = crate::preflight::autotune::TunedServeKnobs {
+        slots: Some(8),
+        prefill_chunk: Some(512),
+        kv_quant: Some(crate::preflight::autotune::KvChoice::Tq4),
+        ..Default::default()
+    };
+    let applied = super::super::profile::apply_tuned_serve_knobs(
+        &mut cfg,
+        &knobs,
+        Default::default(),
+        Default::default(),
+    );
+    assert!(applied.is_empty(), "paged_kv must bypass tuned serve knobs: {applied:?}");
+    assert_eq!(cfg.slots, 2);
+}

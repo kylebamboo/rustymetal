@@ -420,19 +420,11 @@ pub(in crate::serve) fn capture_slot_checkpoint(
         eprintln!("{msg}");
         return Some(msg);
     }
-    let cp = match capture_turn_checkpoint(
-        &slot.cache,
-        &slot.cached_tokens[..safe],
-        slot.mtp_last_hc.as_ref(),
-        ring_cfg.arch_fingerprint,
-        ring_cfg.kv_quant_tag,
-    ) {
+    let cache = slot.cache.as_contiguous()?;
+    let cp = match capture_turn_checkpoint(cache, &slot.cached_tokens[..safe], slot.mtp_last_hc.as_ref(), ring_cfg.arch_fingerprint, ring_cfg.kv_quant_tag) {
         Ok(cp) => Arc::new(cp),
         Err(err) => {
-            let msg = format!(
-                "[slot {}] rewind ring: snapshot capture failed: {err}; continuing without checkpoint",
-                slot.id
-            );
+            let msg = format!("[slot {}] rewind ring: snapshot capture failed: {err}; continuing without checkpoint", slot.id);
             eprintln!("{msg}");
             return Some(msg);
         }
@@ -471,14 +463,17 @@ pub(in crate::serve) fn cancel_active_slot(
         "[slot {}] req #{}: client disconnected, aborting slot",
         slot.id, act.job.req_id
     );
-    slot.cache.clear_speculative();
-    slot.cache.qwen4_last_res_hc = None;
-    let cache_ok = !slot.cache.poisoned && crate::eval(&slot.cache.arrays()).is_ok();
+    let cache_ok = slot.cache.as_contiguous_mut().is_some_and(|c| {
+        c.clear_speculative();
+        c.qwen4_last_res_hc = None;
+        !c.poisoned && crate::eval(&c.arrays()).is_ok()
+    });
+    if slot.cache.is_paged() { return; }
     if !cache_ok {
         if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
             fresh.set_radix_owner_id(sched.radix_owner_id());
             fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
-            slot.cache = fresh;
+            slot.cache = fresh.into();
         }
         if let Some(ms) = slot.mtp_state.as_mut() {
             ms.clear();
@@ -528,7 +523,7 @@ mod tests {
         cache.linear[0] = Some(LinearState { conv, s });
         cache.len = 4;
         EngineSlot {
-            id, cache, mtp_state: None, mtp_last_hc: None, draft: None,
+            id, cache: cache.into(), mtp_state: None, mtp_last_hc: None, draft: None,
             cached_tokens: vec![10, 20, 30, 40], system_anchor: None, shared_anchor: None,
             body_anchor: None, prompt_anchor: None, last_used: 0, active: None,
             shifted_keep: None, lora: Default::default(), cache_gen: 0,
@@ -542,18 +537,18 @@ mod tests {
             let config = KvCacheConfig { quant: Some(quant), tq4_protect_boundaries: false, ..KvCacheConfig::default() };
             let cfg = RewindRingConfig { cap: 4, max_host_bytes: 1 << 20, arch_fingerprint: 1, kv_quant_tag: crate::kvcache::rewind::kv_quant_tag(&config) };
             let mut slots = [make_slot(0, cfg)];
-            let conv = slots[0].cache.linear[0].take();
-            slots[0].cache = KvCache::new(2, config);
+            let conv = slots[0].cache.as_contiguous_mut().unwrap().linear[0].take();
+            slots[0].cache = KvCache::new(2, config).into();
             let prompt = Array::from_slice(&[0.25f32; 256], &[1, 1, 4, 64], Device::Cpu)?;
             let value = Array::from_slice(&[0.5f32; 256], &[1, 1, 4, 64], Device::Cpu)?;
-            let kv = slots[0].cache.append_kv_layer(0, &prompt, &value)?;
-            slots[0].cache.commit(vec![Some(kv), None], vec![None, conv], 4);
-            crate::eval(&slots[0].cache.arrays())?;
+            let kv = slots[0].cache.as_contiguous_mut().unwrap().append_kv_layer(0, &prompt, &value)?;
+            slots[0].cache.as_contiguous_mut().unwrap().commit(vec![Some(kv), None], vec![None, conv], 4);
+            crate::eval(&slots[0].cache.as_contiguous().unwrap().arrays())?;
             assert!(capture_slot_checkpoint(&mut slots, 0, true, true, true, cfg, 1, None).is_none());
             assert!(capture_slot_checkpoint(&mut slots, 0, false, true, true, cfg, 2, None).is_none());
             assert!(slots[0].rewind_ring.has_pinned_anchor());
             assert_eq!(slots[0].rewind_ring.status().entries, 1);
-            assert!(slots[0].cache.arrays().iter().all(|a| !a.is_shared_beyond(2)));
+            assert!(slots[0].cache.as_contiguous().unwrap().arrays().iter().all(|a| !a.is_shared_beyond(2)));
         }
         Ok(())
     }
@@ -729,19 +724,19 @@ mod tests {
         let mut clock = 1u64;
 
         // 1. Healthy SSE cancel: clears qwen4_last_res_hc, preserves valid pinned anchor, NEVER pushes aborted turn!
-        slots[0].cache.qwen4_last_res_hc = Some(Array::from_slice(&[1.0f32], &[1], Device::Cpu).unwrap());
+        slots[0].cache.as_contiguous_mut().unwrap().qwen4_last_res_hc = Some(Array::from_slice(&[1.0f32], &[1], Device::Cpu).unwrap());
         cancel_active_slot(&model, KvCacheConfig::default(), true, &mut radix, &sched, &mut clock, &mut slots[0], &act);
-        assert!(slots[0].cache.qwen4_last_res_hc.is_none());
+        assert!(slots[0].cache.as_contiguous().unwrap().qwen4_last_res_hc.is_none());
         assert!(slots[0].rewind_ring.has_pinned_anchor());
         assert_eq!(slots[0].rewind_ring.status().entries, 0, "aborted turn must never be pushed");
         assert_eq!(slots[0].cache_gen, 0);
 
         // 2. Poisoned SSE cancel: resets cache, bumps cache_gen, clears ring!
-        slots[0].cache.poisoned = true;
+        slots[0].cache.as_contiguous_mut().unwrap().poisoned = true;
         cancel_active_slot(&model, KvCacheConfig::default(), true, &mut radix, &sched, &mut clock, &mut slots[0], &act);
         assert_eq!(slots[0].cache_gen, 1);
         assert!(slots[0].rewind_ring.is_empty());
-        assert!(!slots[0].cache.poisoned);
+        assert!(!slots[0].cache.as_contiguous().unwrap().poisoned);
         assert_eq!(sched.metrics.snapshot(&sched).rewind_ring_bytes, 0);
     }
 }

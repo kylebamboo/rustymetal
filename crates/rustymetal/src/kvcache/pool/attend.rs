@@ -287,7 +287,7 @@ impl PagedKvPool {
         cfg: &KvCacheConfig,
     ) -> usize {
         let c = &model.config;
-        let dt = cfg.store_dt(model.norm.weight.dtype());
+        let dt = cfg.store_dt(model.activation_dtype());
         Self::estimate_bucketed_bytes(
             c.num_layers,
             num_blocks,

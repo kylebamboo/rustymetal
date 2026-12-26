@@ -293,7 +293,9 @@ impl PagedKvPool {
         Self::check_eligible(model, cfg)?;
         cfg.validate(model.config.head_dim)?;
         let c = &model.config;
-        let dt = cfg.store_dt(model.norm.weight.dtype());
+        let act_dt = model.activation_dtype();
+        cfg.check_activation(act_dt)?;
+        let dt = cfg.store_dt(act_dt);
         Self::new_with_config(
             c.num_layers,
             num_blocks,

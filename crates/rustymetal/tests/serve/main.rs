@@ -19,6 +19,7 @@ mod mistral_think;
 mod muse15;
 mod nemotron_think;
 mod ollama;
+mod paged_kv;
 mod qwen4_mtp;
 mod request_boundaries;
 mod responses;

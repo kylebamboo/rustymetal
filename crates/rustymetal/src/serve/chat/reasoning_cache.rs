@@ -552,7 +552,8 @@ impl ReasoningTurn {
         if self.anchor != Some(tokens.len())
             || self.rewind.is_some()
             || slot.shifted_keep.is_some()
-            || slot.cache.config().window.is_some()
+            || slot.cache.is_windowed()
+            || slot.cache.is_paged()
             || !cfg.is_enabled()
         {
             return;

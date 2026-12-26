@@ -66,14 +66,24 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
         if job.cancelled.load(Ordering::Acquire) {
             continue;
         }
-        if (!job.cache_prompt || !ctx.allow_prefix_reuse || !job.media.is_empty())
+        if (!job.cache_prompt || !ctx.allow_prefix_reuse || !job.media.is_empty() || st.paged.is_some())
             && let Some(turn) = job.cache.reasoning.as_mut()
         {
             turn.anchor = None;
         }
+        if let Some(paged) = st.paged.as_ref()
+            && let Err(msg) = crate::serve::paged::check_prompt_fits_pool(paged, job.prompt_tokens.len())
+        {
+            let _ = job.tx.send(JobEvent::Error { code: 400, message: msg });
+            continue;
+        }
         let max_reuse = job.max_prefix_reuse();
         let radix_reuse = if ctx.allow_prefix_reuse && job.cache_prompt && max_reuse > 0 {
-            st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora)
+            if let Some(paged) = st.paged.as_ref() {
+                paged.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora)
+            } else {
+                st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora)
+            }
         } else {
             0
         };
@@ -82,9 +92,28 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
             break;
         }
         let slot_idx = if job.is_aux() {
-            let Some((aux, idx)) = super::aux_lane::reserve_slot(ctx, st, job, enqueued_at) else { continue };
-            job = aux;
-            idx
+            if st.paged.is_some() {
+                let limit = ctx.sched.ctx_size.min(4096);
+                let prompt = job.prompt_tokens.len();
+                if prompt >= limit {
+                    let _ = job.tx.send(JobEvent::Error {
+                        code: 400,
+                        message: format!("auxiliary prompt must be shorter than {limit} tokens"),
+                    });
+                    continue;
+                }
+                job.max_new = job.max_new.min(limit - prompt);
+                if let Some(idx) = select_idle_slot(&st.slots[..ctx.sched.num_slots], &job, false, 0) {
+                    idx
+                } else {
+                    requeue_front(ctx.sched, (job, enqueued_at), admit_iter.map(|(_, j)| j));
+                    break;
+                }
+            } else {
+                let Some((aux, idx)) = super::aux_lane::reserve_slot(ctx, st, job, enqueued_at) else { continue };
+                job = aux;
+                idx
+            }
         } else if let Some(idx) = select_idle_slot(&st.slots[..ctx.sched.num_slots], &job, ctx.allow_prefix_reuse, radix_reuse) {
             idx
         } else {
@@ -145,9 +174,14 @@ fn admit_onto_slot(
     };
     let break_info = if reuse_ok && let Some(layout) = job.cache.layout.as_ref() {
         let slots = st.slots[..ctx.sched.num_slots].iter().filter(|slot| slot.lora.key == job.lora).map(crate::serve::radix::prefix_diag::reusable_cached_tokens);
-        let candidates = slots.chain(st.radix.diagnostic_prefixes(&job.lora));
         ctx.sched.prefixes.lock().map_or_else(|_| Default::default(), |history| {
-            history.classify(&job.prompt_tokens, &job.lora, layout, candidates)
+            if let Some(paged) = st.paged.as_ref() {
+                let candidates = slots.chain(paged.radix.diagnostic_prefixes(&job.lora));
+                history.classify(&job.prompt_tokens, &job.lora, layout, candidates)
+            } else {
+                let candidates = slots.chain(st.radix.diagnostic_prefixes(&job.lora));
+                history.classify(&job.prompt_tokens, &job.lora, layout, candidates)
+            }
         })
     } else {
         Default::default()
@@ -156,12 +190,31 @@ fn admit_onto_slot(
     slot.last_used = st.clock;
     let slot_lcp = if reuse_ok { common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse) } else { 0 };
     let radix_lcp = if reuse_ok {
-        st.radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
+        if let Some(paged) = st.paged.as_ref() {
+            paged.radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
+        } else {
+            st.radix.best_lcp(&job.prompt_tokens, max_reuse, MIN_LEARNED_PREFIX_TOKENS)
+        }
     } else {
         0
     };
     let prev_lcp = slot_lcp.max(radix_lcp).max(peer_lcp);
-    let reused = match if job.is_aux() { Ok(0) } else { restore_prefix_kv(ctx, &mut st.radix, st.clock, slot, &job, max_reuse, peer_lcp) } {
+    let reused = match if let Some(paged) = st.paged.as_mut() {
+        if job.is_aux() {
+            crate::serve::paged::reset_paged_slot(slot, Some(ctx.sched));
+            Ok(0)
+        } else {
+            let plan = plan_slot_reuse(slot, &job, ctx.allow_prefix_reuse);
+            crate::serve::paged::restore_paged_prefix(
+                paged, st.clock, slot, &job.prompt_tokens, max_reuse, &job.lora,
+                ctx.allow_prefix_reuse, job.cache_prompt, plan, Some(ctx.sched),
+            )
+        }
+    } else if job.is_aux() {
+        Ok(0)
+    } else {
+        restore_prefix_kv(ctx, &mut st.radix, st.clock, slot, &job, max_reuse, peer_lcp)
+    } {
         Ok(n) => n,
         Err(e) => {
             let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
@@ -182,8 +235,8 @@ fn admit_onto_slot(
     // per request, bounded: the prompt plus a small headroom, so the first decode steps never reallocate the stores
     // (the stall of a prompt that lands on a capacity boundary), without sizing a one-line chat's stores for
     // --ctx-size (the slot's cache would zero-fill it and radix entries would share it)
-    if !job.is_aux() {
-        ctx.model.reserve_kv(&mut slot.cache, reserve_hint(job.prompt_tokens.len(), job.max_new, ctx.sched.ctx_size));
+    if !job.is_aux() && let Some(cache) = slot.cache.as_contiguous_mut() {
+        ctx.model.reserve_kv(cache, reserve_hint(job.prompt_tokens.len(), job.max_new, ctx.sched.ctx_size));
     }
     let anchors = plan_anchors(ctx, &job, reused, max_reuse, prev_lcp);
     let req_id = job.req_id;
@@ -257,8 +310,10 @@ fn restore_prefix_kv(
         }
         None => {
             let n = apply_reuse_plan(ctx.model, ctx.kv_cfg, ctx.rewind_ring, Some(ctx.sched), slot, plan)?;
-            if n > 0 && n == max_reuse && peer_lcp == 0 && !slot.cache.has_recurrent_state() {
-                radix.release_exclusive_stateless_entry(&job.prompt_tokens[..n], &slot.cache);
+            if n > 0 && n == max_reuse && peer_lcp == 0 && !slot.cache.has_recurrent_state()
+                && let Some(cache) = slot.cache.as_contiguous()
+            {
+                radix.release_exclusive_stateless_entry(&job.prompt_tokens[..n], cache);
             }
             Ok(n)
         }

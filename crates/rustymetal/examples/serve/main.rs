@@ -133,6 +133,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.arch_sampling_defaults = false;
         } else if a == "--embeddings" || a == "--embedding" {
             cfg.embeddings_only = true;
+        } else if a == "--paged-kv" {
+            cfg.paged_kv = true;
         } else if a == "--allow-mmproj-mismatch" {
             allow_mmproj_mismatch = true;
         } else if a == "--allow-routed-experts" {
@@ -403,6 +405,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return cli::run_router(loaded.router, loaded.models);
     }
 
+    cli::validate_paged_kv_cli(
+        &cfg, attn, cpu, exact_t2, draft_path.is_some(), explicit.low_mem, !mmproj.is_empty(),
+    );
     cli::validate_kv_flags(&cfg, tq4_protect_explicit, cpu || exact_t2);
     cli::validate_sidecar_flags(&mut cfg, draft_path.is_some(), &seen_flags);
     if cfg.mtp_draft_k.is_some_and(|k| k > 0) && draft_path.is_some() {
@@ -465,6 +470,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             e.matmul_impl = matmul;
             e.f32_residual = f32_residual;
             e.mmproj = model_mmproj.into_iter().map(Into::into).collect();
+            cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
             e.allow_mmproj_mismatch = allow_mmproj_mismatch;
             entries.push(e);
         }
@@ -540,7 +546,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
     // MTP blocks are only loaded when MTP can run (`--mtp 0` / `--no-mtp` and `--draft-model` disable it).
-    let skip_mtp = cfg.mtp_draft_k == Some(0) || draft_path.is_some() || cfg.draft_head.is_some();
+    let skip_mtp = cfg.paged_kv || cfg.mtp_draft_k == Some(0) || draft_path.is_some() || cfg.draft_head.is_some();
     let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustymetal::gguf::Gguf::open_with_offload(path, device, &offload)?;
         g.check_arch()?;
@@ -624,7 +630,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let _thresholds = rustymetal::T1ThresholdsGuard::new(cfg.t1_thresholds)?;
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     let sparse_kv = cfg.kv_config.dyadic_sparse.is_some();
-    if !sparse_kv {
+    if !sparse_kv && !cfg.paged_kv {
         cfg.kv_config = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg.kv_config);
     }
 
@@ -640,7 +646,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit,
             )?;
         }
-        if cfg.kv_config.quant != Some(rustymetal::kvcache::KvQuant::Auto) && cfg.kv_config.quant != Some(rustymetal::kvcache::KvQuant::Tq4) {
+        if !cfg.paged_kv && cfg.kv_config.quant != Some(rustymetal::kvcache::KvQuant::Auto) && cfg.kv_config.quant != Some(rustymetal::kvcache::KvQuant::Tq4) {
             let _ = model.new_cache_with(cfg.kv_config)?;
         }
         match &draft_path {
@@ -663,6 +669,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             device,
             weight_gib,
         );
+    } else if cfg.paged_kv {
+        cli::check_paged_startup(&model, &mut cfg, path, tq4_protect_explicit, weight_bytes as u64, explicit.slots_auto, t0.elapsed())?;
     } else {
         if explicit.slots_auto {
             let est = model.kv_estimate(

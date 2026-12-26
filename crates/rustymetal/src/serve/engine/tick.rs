@@ -44,6 +44,7 @@ pub(in crate::serve) struct EngineCtx<'a> {
 /// Mutable scheduler state carried across ticks.
 pub(in crate::serve) struct EngineState {
     pub(in crate::serve) radix: RadixPrefixCache,
+    pub(in crate::serve) paged: Option<crate::serve::paged::PagedEngineState>,
     pub(in crate::serve) clock: u64,
     pub(in crate::serve) slots: Vec<EngineSlot>,
     pub(in crate::serve) rerank_cache: Option<KvCache>,
@@ -102,12 +103,17 @@ pub(in crate::serve) fn run_engine_loop_with_pruned_head(
             // Shutdown: fail active slots with 503 so HTTP handlers report service-unavailable
             // instead of observing a dropped reply channel (500), matching `coordinator.rs`.
             fail_active_slots(ctx.sched, &mut st, 503, "server is shutting down");
+            let was_paged = st.paged.is_some();
+            drop(st);
+            if was_paged {
+                crate::alloc::clear_cache();
+            }
             return Ok(());
         };
         super::slot_ops::run_slot_ops(&ctx, &mut st, work.slot_ops);
         admit_jobs(&ctx, &mut st, work.admit);
         run_embed_jobs(ctx.model, work.embed);
-        run_rerank_jobs(ctx.model, ctx.tok, st.rerank_cache.as_mut(), work.rerank);
+        run_rerank_jobs(ctx.model, ctx.tok, ctx.sched.paged_kv(), st.rerank_cache.as_mut(), work.rerank);
         if !st.slots.is_empty() {
             crate::serve::ctx_shift::shift_full_slots(
                 ctx.model, ctx.sched.ctx_size, ctx.sched.persist(), Some(ctx.sched), &mut st.slots,
@@ -184,6 +190,7 @@ impl EngineState {
         if ctx.sched.embeddings_only() {
             return Ok(EngineState {
                 radix: RadixPrefixCache::new(0),
+                paged: None,
                 clock: 0,
                 slots: Vec::new(),
                 rerank_cache: None,
@@ -192,6 +199,56 @@ impl EngineState {
             });
         }
         let (model, kv_cfg) = (ctx.model, ctx.kv_cfg);
+        if ctx.sched.paged_kv() {
+            if let Some(dfa_cap) = ctx.profile_policy.grammar_dfa_lru_cap {
+                crate::grammar::set_grammar_cache_cap(dfa_cap);
+            }
+            if ctx.profile_policy.prewarm_json_object_grammar {
+                let _ = crate::grammar::cached_compile_json_object_grammar();
+            }
+            let paged = crate::serve::paged::PagedEngineState::new(
+                model,
+                kv_cfg,
+                ctx.sched.num_slots,
+                ctx.sched.ctx_size,
+                ctx.sched.paged_kv_test_blocks(),
+                ctx.profile_policy.radix_cap,
+            )?;
+            let ring_off = RewindRingConfig { cap: 0, ..ctx.rewind_ring };
+            let slots: Vec<EngineSlot> = (0..ctx.sched.num_slots)
+                .map(|id| EngineSlot {
+                    id,
+                    cache: crate::serve::paged::SlotKv::Paged(paged.pool.new_seq()),
+                    mtp_state: None,
+                    mtp_last_hc: None,
+                    draft: None,
+                    cached_tokens: Vec::new(),
+                    system_anchor: None,
+                    shared_anchor: None,
+                    body_anchor: None,
+                    prompt_anchor: None,
+                    last_used: 0,
+                    active: None,
+                    shifted_keep: None,
+                    lora: Default::default(),
+                    cache_gen: 0,
+                    rewind_ring: SlotRewindRing::new(id, ring_off),
+                })
+                .collect();
+            for s in &slots {
+                ctx.sched.update_slot_rewind(s.id, s.rewind_ring.status());
+            }
+            let vocab_trie = VocabByteTrie::build(ctx.tok, &ctx.stop_ids, model.config.vocab_size).ok();
+            return Ok(EngineState {
+                radix: RadixPrefixCache::new(0),
+                paged: Some(paged),
+                clock: 0,
+                slots,
+                rerank_cache: None,
+                vocab_trie,
+                disk: None,
+            });
+        }
         let mtp_head = (ctx.allow_spec_lookup && ctx.mtp_draft_k > 0 && model.adapter.is_none())
             .then(|| model.mtp_head())
             .flatten();
@@ -227,7 +284,7 @@ impl EngineState {
                 cache.set_mtp_capture(use_mtp || ctx.spec.sidecar.is_some());
                 Ok(EngineSlot {
                     id,
-                    cache,
+                    cache: cache.into(),
                     mtp_state: mtp_head.map(|h| h.new_state(kv_cfg.for_draft())).transpose()?,
                     mtp_last_hc: None,
                     draft: ctx.spec.draft.map(|dm| SlotDraftState::new(dm, kv_cfg.for_draft())).transpose()?,
@@ -252,7 +309,7 @@ impl EngineState {
         rerank_cache.set_radix_owner_id(ctx.sched.radix_owner_id());
         let rerank_cache = Some(rerank_cache);
         let vocab_trie = VocabByteTrie::build(ctx.tok, &ctx.stop_ids, model.config.vocab_size).ok();
-        Ok(EngineState { radix, clock: 0, slots, rerank_cache, vocab_trie, disk })
+        Ok(EngineState { radix, paged: None, clock: 0, slots, rerank_cache, vocab_trie, disk })
     }
 }
 
@@ -281,7 +338,7 @@ fn pop_tick_work(sched: &SharedScheduler, slots: &[EngineSlot]) -> Result<Option
     if g.shutdown {
         return Ok(None);
     }
-    let admit = super::aux_lane::pop_generation(&mut g, idle_slots, slots.len() == sched.num_slots);
+    let admit = super::aux_lane::pop_generation(&mut g, idle_slots, slots.len() == sched.num_slots, sched.paged_kv());
     // Interleave at most 1 embed + 1 rerank job per tick when generation slots are active
     // so bursty embed/rerank traffic never freezes active SSE decode streams.
     let any_gen = has_active_slots || !admit.is_empty();
@@ -325,10 +382,15 @@ fn run_embed_jobs(model: &LlamaModel, embed_jobs: Vec<EmbedJob>) {
 }
 
 /// Phase 4: score each popped rerank job on the dedicated rerank cache and reply.
-fn run_rerank_jobs(model: &LlamaModel, tok: &Tokenizer, rerank_cache: Option<&mut KvCache>, rerank_jobs: Vec<RerankJob>) {
+fn run_rerank_jobs(model: &LlamaModel, tok: &Tokenizer, paged_kv: bool, rerank_cache: Option<&mut KvCache>, rerank_jobs: Vec<RerankJob>) {
     let Some(rerank_cache) = rerank_cache else {
+        let msg = if paged_kv {
+            crate::serve::paged::ERR_PAGED_RERANK
+        } else {
+            "server started with --embeddings (use POST /v1/embeddings)"
+        };
         for rj in rerank_jobs {
-            let _ = rj.tx.send(Err((400, "server started with --embeddings (use POST /v1/embeddings)".into())));
+            let _ = rj.tx.send(Err((400, msg.into())));
         }
         return;
     };
@@ -357,15 +419,19 @@ fn run_rerank_jobs(model: &LlamaModel, tok: &Tokenizer, rerank_cache: Option<&mu
 /// (`1x, 2x, 3x, 4x`) instead of stalling every slot to `Nx` TTFT.
 fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
     let step_prefill_chunk = ctx.chunk_policy.chunk_for_slots(&st.slots, ctx.sched.pending_len());
-    let (fallback_slots, prefill_stepped) = crate::serve::batch_step::step_ready_decode_batch(
-        ctx,
-        st.vocab_trie.as_ref(),
-        ctx.sched.pending_len(),
-        true,
-        &mut st.radix,
-        &mut st.clock,
-        &mut st.slots,
-    );
+    let (fallback_slots, prefill_stepped) = if st.paged.is_some() {
+        crate::serve::paged::batch::step_ready_decode_batch_paged(ctx, st, true)
+    } else {
+        crate::serve::batch_step::step_ready_decode_batch(
+            ctx,
+            st.vocab_trie.as_ref(),
+            ctx.sched.pending_len(),
+            true,
+            &mut st.radix,
+            &mut st.clock,
+            &mut st.slots,
+        )
+    };
     let chosen_prefill = if prefill_stepped {
         None
     } else {
@@ -379,7 +445,11 @@ fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
         if is_prefilling && chosen_prefill != Some(slot_idx) {
             continue;
         }
-        let _ = step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk);
+        let _ = if st.paged.is_some() {
+            crate::serve::paged::step::step_fallback_slot_paged(ctx, st, slot_idx, step_prefill_chunk)
+        } else {
+            step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk)
+        };
     }
 }
 
@@ -462,7 +532,7 @@ fn reset_slot_after_error(ctx: &EngineCtx<'_>, slot: &mut EngineSlot, act: &Acti
     if let Ok(mut fresh) = ctx.model.new_cache_with(ctx.kv_cfg) {
         fresh.set_radix_owner_id(ctx.sched.radix_owner_id());
         fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
-        slot.cache = fresh;
+        slot.cache = fresh.into();
     }
     if let Some(ms) = slot.mtp_state.as_mut() {
         ms.clear();
@@ -524,7 +594,7 @@ pub(in crate::serve) fn pop_work_nonblocking(
         0
     };
     let mut g = sched.inner.lock().map_err(|_| Error::Internal("scheduler mutex poisoned".into()))?;
-    let admit = super::aux_lane::pop_generation(&mut g, idle_slots, allow_admit && slots.len() == sched.num_slots);
+    let admit = super::aux_lane::pop_generation(&mut g, idle_slots, allow_admit && slots.len() == sched.num_slots, sched.paged_kv());
     let slot_ops = g.pending_slot_ops.drain(..).collect();
     Ok(AdmitWork { admit, slot_ops })
 }
@@ -574,15 +644,19 @@ pub(in crate::serve) fn step_decode_pass(
     allow_piggyback: bool,
 ) -> bool {
     let step_prefill_chunk = ctx.chunk_policy.chunk_for_slots(&st.slots, ctx.sched.pending_len());
-    let (fallback_slots, prefill_stepped) = crate::serve::batch_step::step_ready_decode_batch(
-        ctx,
-        st.vocab_trie.as_ref(),
-        ctx.sched.pending_len(),
-        allow_piggyback,
-        &mut st.radix,
-        &mut st.clock,
-        &mut st.slots,
-    );
+    let (fallback_slots, prefill_stepped) = if st.paged.is_some() {
+        crate::serve::paged::batch::step_ready_decode_batch_paged(ctx, st, allow_piggyback)
+    } else {
+        crate::serve::batch_step::step_ready_decode_batch(
+            ctx,
+            st.vocab_trie.as_ref(),
+            ctx.sched.pending_len(),
+            allow_piggyback,
+            &mut st.radix,
+            &mut st.clock,
+            &mut st.slots,
+        )
+    };
     // Step only decode-ready fallback slots here; prefilling slots wait for Phase 2.
     for slot_idx in fallback_slots {
         let is_decode = st.slots[slot_idx]
@@ -590,7 +664,11 @@ pub(in crate::serve) fn step_decode_pass(
             .as_ref()
             .is_some_and(|a| a.prefill_pos >= a.job.prompt_tokens.len());
         if is_decode {
-            let _ = step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk);
+            let _ = if st.paged.is_some() {
+                crate::serve::paged::step::step_fallback_slot_paged(ctx, st, slot_idx, step_prefill_chunk)
+            } else {
+                step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk)
+            };
         }
     }
     super::aux_lane::release_idle(ctx, st);
@@ -606,7 +684,11 @@ pub(in crate::serve) fn step_one_prefill(ctx: &EngineCtx<'_>, st: &mut EngineSta
     };
     let step_prefill_chunk = ctx.chunk_policy.chunk_for_slots(&st.slots, ctx.sched.pending_len());
     let chunk = max_chunk.map_or(step_prefill_chunk, |cap| step_prefill_chunk.min(cap));
-    let tokens = step_fallback_slot(ctx, st, slot_idx, chunk);
+    let tokens = if st.paged.is_some() {
+        crate::serve::paged::step::step_fallback_slot_paged(ctx, st, slot_idx, chunk)
+    } else {
+        step_fallback_slot(ctx, st, slot_idx, chunk)
+    };
     super::aux_lane::release_idle(ctx, st);
     tokens
 }
@@ -622,7 +704,7 @@ pub(in crate::serve) fn run_aux_jobs(
         run_embed_jobs(ctx.model, embed);
     }
     if !rerank.is_empty() {
-        run_rerank_jobs(ctx.model, ctx.tok, st.rerank_cache.as_mut(), rerank);
+        run_rerank_jobs(ctx.model, ctx.tok, ctx.sched.paged_kv(), st.rerank_cache.as_mut(), rerank);
     }
 }
 
@@ -639,6 +721,10 @@ pub(in crate::serve) fn fail_active_slots(sched: &SharedScheduler, st: &mut Engi
         if let Some(act) = slot.active.take() {
             let _ = act.job.tx.send(JobEvent::Error { code, message: msg.into() });
         }
-        sched.update_slot(slot.id, false, None, 0, 0);
+        if slot.cache.is_paged() {
+            crate::serve::paged::reset_paged_slot(slot, Some(sched));
+        } else {
+            sched.update_slot(slot.id, false, None, 0, 0);
+        }
     }
 }

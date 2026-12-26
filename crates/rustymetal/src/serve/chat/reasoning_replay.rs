@@ -35,7 +35,7 @@ impl ReplayAnchor {
         model: &LlamaModel,
         generation_end: usize,
     ) -> Result<Self> {
-        let cache = &slot.cache;
+        let cache = slot.cache.require_contiguous()?;
         if cache.len() != tokens.len() {
             return Err(Error::Internal(
                 "reasoning rewind anchor does not match the KV cursor".into(),
@@ -153,7 +153,7 @@ pub(in crate::serve) fn finish_turn(
         && act.job.prompt_tokens.get(..anchor) == Some(&clean[..anchor])
         && let Some(snapshot) = turn.rewind.take()
         && (snapshot.sealed.is_none()
-            || check_replay_memory(ctx.model, &slot.cache, clean.len()).is_ok())
+            || slot.cache.as_contiguous().is_some_and(|c| check_replay_memory(ctx.model, c, clean.len()).is_ok()))
         && !act.job.cancelled.load(Ordering::Acquire)
     {
         if install_clean_turn(
@@ -173,13 +173,13 @@ pub(in crate::serve) fn finish_turn(
 
         // A replay forward can fail after the rewind committed. Invalidate the modified
         // cache and all of its slot-local anchors before normal completion publishes anything.
-        let capture = slot.cache.qwen4_capture_res_hc;
+        let capture = slot.cache.as_contiguous().is_some_and(|c| c.qwen4_capture_res_hc);
         if let Ok(mut fresh) = ctx.model.new_cache_with(ctx.kv_cfg) {
             fresh.set_radix_owner_id(ctx.sched.radix_owner_id());
             fresh.set_mtp_capture(capture);
-            slot.cache = fresh;
-        } else {
-            slot.cache.poisoned = true;
+            slot.cache = fresh.into();
+        } else if let Some(c) = slot.cache.as_contiguous_mut() {
+            c.poisoned = true;
         }
         slot.cached_tokens.clear();
         slot.system_anchor = None;
@@ -209,7 +209,7 @@ fn install_clean_turn(
     clock: u64,
 ) -> Result<()> {
     replay_delta(ctx, slot, snapshot, anchor, &clean[anchor..])?;
-    let prefix = slot.cache.export_shared_prefix()?;
+    let prefix = slot.cache.require_contiguous()?.export_shared_prefix()?;
     let mtp = slot
         .mtp_state
         .as_ref()
@@ -256,11 +256,12 @@ pub(super) fn replay_delta(
     let hidden = if anchor == 0 {
         let mut cache = ctx.model.new_cache_with(ctx.kv_cfg)?;
         cache.set_radix_owner_id(ctx.sched.radix_owner_id());
-        slot.cache = cache;
+        slot.cache = cache.into();
         restore_hidden()?
     } else {
+        let cache = slot.cache.require_contiguous_mut()?;
         if let Some(sealed) = sealed {
-            let mut live = slot.cache.export_shared_layers_at(slot.cache.len())?;
+            let mut live = cache.export_shared_layers_at(cache.len())?;
             for (plane, saved) in live.iter_mut().zip(sealed) {
                 if saved.is_some() {
                     *plane = saved;
@@ -268,11 +269,11 @@ pub(super) fn replay_delta(
             }
             // Replace the generated sealed planes before rewinding and writing the delta.
             // Committing zero tokens leaves the cursor and the live recurrent/SWA shapes intact.
-            slot.cache.commit(live, slot.cache.linear.clone(), 0);
+            cache.commit(live, cache.linear.clone(), 0);
         }
-        if slot.cache.has_recurrent_state() || slot.cache.has_swa_rings() {
+        if cache.has_recurrent_state() || cache.has_swa_rings() {
             restore_checkpoint_into_cache(
-                &mut slot.cache,
+                cache,
                 cp,
                 ctx.rewind_ring.arch_fingerprint,
                 ctx.rewind_ring.kv_quant_tag,
@@ -282,7 +283,7 @@ pub(super) fn replay_delta(
                 Error::Internal(format!("reasoning rewind snapshot rejected: {err:?}"))
             })?
         } else {
-            slot.cache.truncate_stateless(anchor)?;
+            cache.truncate_stateless(anchor)?;
             restore_hidden()?
         }
     };
@@ -290,6 +291,7 @@ pub(super) fn replay_delta(
     drop(host);
     let sidecar = ctx.spec.sidecar.is_some();
     slot.cache
+        .require_contiguous_mut()?
         .set_mtp_capture(slot.mtp_state.is_some() || sidecar);
     slot.mtp_last_hc = hidden;
     if let Some(state) = slot.mtp_state.as_mut() {
@@ -304,8 +306,11 @@ pub(super) fn replay_delta(
     let _lora = slot.lora.override_guard();
     let mut position = anchor;
     for chunk in delta.chunks(ctx.chunk_policy.prefill_chunk.max(1)) {
-        ctx.model.forward(chunk, &mut slot.cache, true)?;
-        let hidden = slot.cache.take_mtp_hidden();
+        let hidden = {
+            let cache = slot.cache.require_contiguous_mut()?;
+            ctx.model.forward(chunk, cache, true)?;
+            cache.take_mtp_hidden()
+        };
         slot.mtp_last_hc = if sidecar {
             crate::serve::spec_sidecar::last_hidden(hidden, ctx.model.config.hidden_size, None)?
         } else {
@@ -318,7 +323,7 @@ pub(super) fn replay_delta(
                 hidden,
             )?
         };
-        let mut roots = slot.cache.arrays();
+        let mut roots = slot.cache.require_contiguous()?.arrays();
         roots.extend(slot.mtp_state.iter().flat_map(MtpState::arrays));
         roots.extend(slot.mtp_last_hc.iter());
         crate::eval(&roots)?;

@@ -1,0 +1,171 @@
+//! CLI flag-interaction and load-time refusal matrix for `rustymetal serve --paged-kv`.
+//! Kept in its own module under `tests/cli_suite/` so `cli_matrix.rs` stays untouched.
+
+use super::run_code;
+use rustymetal::kvcache::{KV_BLOCK_SIZE, KvCacheConfig};
+use rustymetal::nn::ArchId;
+use rustymetal::serve::ServeConfig;
+use rustymetal::serve::paged::{check_paged_pool_budget, validate_paged_kv_model};
+
+#[test]
+fn cli_matrix_serve_paged_kv_interactions() {
+    for (args, want_code, want_msg) in [
+        (
+            &["--paged-kv", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv requires --exact, --t2, or --cpu (Fast-tier paged KV is not supported)",
+        ),
+        (
+            &["--paged-kv", "--exact", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
+        ),
+        (
+            &["--paged-kv", "--exact", "--embeddings", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--embeddings cannot be combined with --paged-kv",
+        ),
+        (
+            &["--paged-kv", "--exact", "--kv-quant", "tq4", "--kv-sparse-top-k", "16", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --kv-sparse-top-k",
+        ),
+        (
+            &["--paged-kv", "--exact", "--kv-quant", "q8", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4",
+        ),
+        (
+            &["--paged-kv", "--exact", "--kv-quant", "auto", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4",
+        ),
+        (
+            &["--paged-kv", "--exact", "--kv-window", "128", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --kv-window or --kv-sinks",
+        ),
+        (
+            &["--paged-kv", "--exact", "--low-mem", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --low-mem",
+        ),
+        (
+            &["--paged-kv", "--exact", "--context-shift", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --context-shift",
+        ),
+        (
+            &["--paged-kv", "--exact", "--slot-save-path", "/tmp/s", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --slot-save-path or --cache-disk",
+        ),
+        (
+            &["--paged-kv", "--exact", "--cache-disk", "/tmp/c", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --slot-save-path or --cache-disk",
+        ),
+        (
+            &["--paged-kv", "--exact", "--draft-model", "/tmp/d.gguf", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            &["--paged-kv", "--exact", "--draft-head", "/tmp/h.gguf", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            &["--paged-kv", "--exact", "--spec-ngram", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            &["--paged-kv", "--exact", "--mtp", "2", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            &["--paged-kv", "--exact", "--mtp-model", "/tmp/mtp.gguf", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0",
+        ),
+        (
+            &["--paged-kv", "--exact", "--mmproj", "/tmp/mm.gguf", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --mmproj (non-causal vision/audio spans are not supported)",
+        ),
+        (
+            &["--models-config", "/tmp/nonexistent.json", "--paged-kv"][..],
+            1,
+            "--paged-kv (set \\\"paged_kv\\\" in the file, per model or under \\\"defaults\\\")",
+        ),
+        // Multi-`-m` inherits `--paged-kv` and enforces per-model mmproj / exact checks.
+        (
+            &["--paged-kv", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
+            2,
+            "--paged-kv requires --exact, --t2, or --cpu (Fast-tier paged KV is not supported)",
+        ),
+        (
+            &["--paged-kv", "--exact", "-m", "a=/tmp/a.gguf,mmproj=/tmp/mm.gguf"][..],
+            2,
+            "--paged-kv cannot be combined with --mmproj (non-causal vision/audio spans are not supported)",
+        ),
+    ] {
+        let mut argv = vec!["serve"];
+        argv.extend_from_slice(args);
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!(code, Some(want_code), "{argv:?}: stderr={stderr}");
+        assert!(stderr.contains(want_msg), "{argv:?}: want {want_msg:?} in {stderr}");
+    }
+}
+
+#[test]
+fn paged_kv_caps_and_model_refusals_and_budget() {
+    // Slice 2A carry-forward: Llama4 reports supports_paged_kv == false to match check_eligible.
+    assert!(!ArchId::Llama4.base_caps().kv.supports_paged_kv);
+    assert!(ArchId::Standard.base_caps().kv.supports_paged_kv);
+    assert!(ArchId::MiniCpm5.base_caps().kv.supports_paged_kv);
+
+    // Budget refusal string check on a tiny synthetic model with tight usable override.
+    let tmp = crate::TmpPath::dir("paged-kv-budget", "m");
+    crate::write_tiny_model(&tmp);
+    let mut model = rustymetal::nn::LlamaModel::load(&tmp, rustymetal::Device::Cpu).unwrap();
+    let cfg = ServeConfig { paged_kv: true, ..ServeConfig::default() };
+    let kv = KvCacheConfig::default();
+    validate_paged_kv_model(&model, &cfg, &kv).unwrap();
+
+    // Residual steering refused with pinned string.
+    let target = rustymetal::Array::from_slice(
+        &vec![0.0f32; model.config.hidden_size],
+        &[model.config.hidden_size],
+        rustymetal::Device::Cpu,
+    )
+    .unwrap();
+    model.steer = Some(rustymetal::steer::ResidualSteer {
+        layer: 0,
+        position: rustymetal::steer::PositionTarget::All,
+        op: rustymetal::steer::SteerOp::BlendTarget { target, alpha: 0.5 },
+    });
+    let err = validate_paged_kv_model(&model, &cfg, &kv).unwrap_err();
+    assert_eq!(
+        err,
+        rustymetal::Error::Unsupported("--paged-kv cannot be combined with residual steering".into())
+    );
+    model.steer = None;
+
+    // Pool budget exceeded reports exact MiB/blocks/KiB/usable format.
+    let err = check_paged_pool_budget(&model, &kv, 4, 0, Some(1)).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            rustymetal::Error::Unsupported(m)
+                if m.starts_with("--paged-kv: pool requires ")
+                    && m.contains(" MiB (4 blocks x ")
+                    && m.contains(" KiB), exceeding usable memory budget ")
+        ),
+        "unexpected budget refusal: {err}"
+    );
+    let bytes = check_paged_pool_budget(&model, &kv, 4, 0, Some(1 << 30)).unwrap();
+    assert!(bytes >= KV_BLOCK_SIZE);
+}

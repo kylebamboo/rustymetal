@@ -404,14 +404,15 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 pub(crate) fn handle_slot_action(
     stream: &mut TcpStream, req: &HttpRequest, sched: &Arc<SharedScheduler>, id_str: &str,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
-    let Some(dir) = sched.persist().slot_save_path.clone() else {
+    let action = query_param(&req.query, "action").unwrap_or("");
+    let dir = sched.persist().slot_save_path.clone();
+    if dir.is_none() && !(sched.paged_kv() && action == "erase") {
         return Err((501, "not_supported_error", "slot save/restore is disabled: start the server with --slot-save-path DIR".into()));
-    };
+    }
     let id: usize = id_str.parse().map_err(|_| (400, "invalid_request_error", format!("invalid slot id {id_str:?}")))?;
     if id >= sched.num_slots {
         return Err((400, "invalid_request_error", format!("slot id {id} out of range (0..{})", sched.num_slots)));
     }
-    let action = query_param(&req.query, "action").unwrap_or("");
     let filename = || -> std::result::Result<String, (u16, &'static str, String)> {
         let root = super::parse_json_body(req)?;
         let name = root
@@ -424,12 +425,14 @@ pub(crate) fn handle_slot_action(
     };
     let kind = match action {
         "save" => {
+            let d = dir.ok_or_else(|| (501, "not_supported_error", "slot save/restore is disabled: start the server with --slot-save-path DIR".into()))?;
             let f = filename()?;
-            SlotOpKind::Save { path: dir.join(&f), filename: f }
+            SlotOpKind::Save { path: d.join(&f), filename: f }
         }
         "restore" => {
+            let d = dir.ok_or_else(|| (501, "not_supported_error", "slot save/restore is disabled: start the server with --slot-save-path DIR".into()))?;
             let f = filename()?;
-            let path = dir.join(&f);
+            let path = d.join(&f);
             if !path.is_file() {
                 return Err((404, "not_found_error", format!("no saved slot file {f:?}")));
             }

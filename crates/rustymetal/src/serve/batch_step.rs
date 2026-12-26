@@ -52,7 +52,7 @@ fn collect_mut_caches<'a>(slots: &'a mut [EngineSlot], indices: &[usize]) -> Res
         let (head, next_rest) = tail
             .split_first_mut()
             .ok_or_else(|| Error::Internal("batch decode empty tail".into()))?;
-        out.push(&mut head.cache);
+        out.push(head.cache.require_contiguous_mut()?);
         rest = next_rest;
         offset = idx + 1;
     }
@@ -151,7 +151,7 @@ fn run_decode_chunk(
             });
             let kd = slot_k.min(rem_budget);
             if kd > 0
-                && slot.cache.config().chunk().is_none_or(|c| c > kd)
+                && slot.cache.config_chunk().is_none_or(|c| c > kd)
                 && let Some(prev_hc) = slot.mtp_last_hc.clone()
             {
                 mtp_plan_pos.push(plans.len());
@@ -254,7 +254,7 @@ fn run_decode_chunk(
     };
     let mut batch_hcs: Vec<Option<Array>> = Vec::with_capacity(plans.len());
     for p in &plans {
-        batch_hcs.push(slots[p.idx].cache.qwen4_last_res_hc.take());
+        batch_hcs.push(slots[p.idx].cache.require_contiguous_mut()?.qwen4_last_res_hc.take());
     }
     let mut prefill_new_hc: Option<(usize, Array)> = None;
     for (pi, p) in plans.iter().enumerate() {
@@ -276,7 +276,7 @@ fn run_decode_chunk(
     {
         let mut roots: Vec<&Array> = Vec::new();
         for (p, hc_opt) in plans.iter().zip(&batch_hcs) {
-            roots.extend(slots[p.idx].cache.arrays());
+            roots.extend(slots[p.idx].cache.require_contiguous()?.arrays());
             if let Some(ms) = slots[p.idx].mtp_state.as_ref() {
                 roots.extend(ms.arrays());
             }
@@ -354,7 +354,7 @@ fn run_decode_chunk(
         }
 
         if p.draft_len == 0 {
-            slot.cache.clear_speculative();
+            slot.cache.require_contiguous_mut()?.clear_speculative();
             // A decode step of an MTP-capable slot without a draft (chunk depth 0, or an empty
             // draft) drives the backed-off re-probe in `slot_batch_mtp_k`.
             if mtp_head.is_some()
@@ -425,7 +425,7 @@ fn run_decode_chunk(
         if outcome.rejected_or_done {
             let i = outcome.stop_idx;
             let keep = p.base_len + 1 + i;
-            slot.cache.truncate_speculative_no_eval(keep)?;
+            slot.cache.require_contiguous_mut()?.truncate_speculative_no_eval(keep)?;
             slot.cached_tokens.truncate(keep);
             if i > 0 && let Some(batch_hc) = mtp_hc.as_ref() {
                 sync_slot_indices.push(p.idx);
@@ -444,7 +444,7 @@ fn run_decode_chunk(
                 }
             }
         } else {
-            slot.cache.clear_speculative();
+            slot.cache.require_contiguous_mut()?.clear_speculative();
             let n_d = draft.len();
             if let Some(batch_hc) = mtp_hc {
                 sync_slot_indices.push(p.idx);
@@ -471,7 +471,7 @@ fn run_decode_chunk(
     if !completed_indices.is_empty() {
         let mut roots: Vec<&Array> = Vec::new();
         for &idx in &completed_indices {
-            roots.extend(slots[idx].cache.arrays());
+            roots.extend(slots[idx].cache.require_contiguous()?.arrays());
             if let Some(ms) = slots[idx].mtp_state.as_ref() {
                 roots.extend(ms.arrays());
             }
@@ -554,7 +554,7 @@ pub(super) fn step_ready_decode_batch(
         // A chunked (window) cache takes at most `chunk` tokens per batched forward: the sampled
         // token plus at most `chunk - 1` forced ones.
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
-        let max_run = slots[idx].cache.config().chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
+        let max_run = slots[idx].cache.config_chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
         let forced_run = if max_run > 0
             && act.job.stop_strings.is_empty()
             && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), vocab_trie)
@@ -571,8 +571,7 @@ pub(super) fn step_ready_decode_batch(
         };
         let special =
             model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::Specialized;
-        let cache_ok = !special
-            || (slots[idx].cache.config().window.is_none() && slots[idx].cache.config().quant.is_none());
+        let cache_ok = !special || (!slots[idx].cache.is_windowed() && !slots[idx].cache.is_quantised());
         if !cache_ok {
             act.pending_token = Some(sampled);
             slots[idx].active = Some(act);

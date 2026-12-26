@@ -85,7 +85,7 @@ pub fn apply_tuned_serve_knobs(
     explicit: ExplicitServeFlags,
     caps: ServeModelCapabilities,
 ) -> Vec<String> {
-    if cfg.embeddings_only {
+    if cfg.embeddings_only || cfg.paged_kv {
         return Vec::new();
     }
     use ExplicitServeOverrides as Explicit;

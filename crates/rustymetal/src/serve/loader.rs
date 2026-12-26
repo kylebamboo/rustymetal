@@ -53,6 +53,10 @@ pub(crate) fn estimate_model_bytes(
     weight_bytes = weight_bytes.saturating_add(mmproj_bytes_budget(!cfg.mmproj.is_empty(), &cfg.mmproj)?);
     let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
         0
+    } else if cfg.serve.paged_kv {
+        let rounded_ctx = cfg.serve.ctx_size.div_ceil(crate::kvcache::KV_BLOCK_SIZE).max(1) * crate::kvcache::KV_BLOCK_SIZE;
+        super::paged::estimate_path_paged_kv_bytes(path, cfg.serve.ctx_size, cfg.serve.slots, &cfg.serve.kv_config)
+            .unwrap_or_else(|| estimate_path_kv_bytes(path, rounded_ctx, cfg.serve.slots, &cfg.serve.kv_config))
     } else {
         // Reserve for either the requested defaults or an applicable cached increase.
         // Keep the larger estimate when a tuned reduction depends on load-time capabilities.
@@ -586,10 +590,16 @@ fn build_loaded_bundle_with_wsp(
         let digest = mounted_wsp.overlay.as_ref().and_then(|(key, _)| key.lowrank()).map(|(sha, _)| sha);
         super::spec_sidecar::load(path, &model, &tok, &cfg.serve, digest).map(Arc::new)
     }).transpose()?;
-    let resolved_kv = crate::offload::cli::resolve_kv_at_load(
+    super::config::validate_paged_kv_config(
+        &cfg.serve, model.attn_impl, model.exec_mode, model.device, draft.is_some(), false,
+        !cfg.mmproj.is_empty() || model.media.is_some(),
+    )?;
+    let resolved_kv = crate::offload::cli::resolve_kv_at_load_for_paged(
         "serve", &model, cfg.serve.kv_config, cfg.path.as_deref(), cfg.serve.ctx_size, effective_slots,
         cfg.serve.explicit_tune_overrides.contains(super::config::ExplicitServeOverrides::TQ4_BOUNDARIES),
+        cfg.serve.paged_kv,
     )?;
+    super::paged::validate_paged_kv_model(&model, &cfg.serve, &resolved_kv)?;
     if let Some(dm) = draft.as_ref() {
         check_draft_arch(&model, dm, resolved_kv.for_draft())?;
     }
@@ -616,6 +626,8 @@ fn build_loaded_bundle_with_wsp(
         chat_render,
     );
     sched.set_embeddings_only(cfg.serve.embeddings_only);
+    sched.set_paged_kv(cfg.serve.paged_kv);
+    sched.set_paged_kv_test_blocks(cfg.serve.paged_kv_test_blocks);
     sched.set_max_position_embeddings(model.max_position_embeddings);
     sched.set_causal_embed_inputs_err(super::embed::causal_embed_inputs_refusal(&model));
     sched.set_default_embed_pooling(super::resolve_causal_default_pooling(cfg.serve.default_pooling, model.pooling_type)?);
@@ -674,6 +686,9 @@ fn build_loaded_bundle_with_wsp(
     }
     let kv_total = if cfg.serve.embeddings_only {
         0
+    } else if cfg.serve.paged_kv {
+        let nb = cfg.serve.paged_kv_test_blocks.unwrap_or_else(|| super::paged::default_pool_blocks(effective_slots, cfg.serve.ctx_size));
+        crate::kvcache::PagedKvPool::estimate_bucketed_bytes_for_model(&model, nb, crate::kvcache::KV_BLOCK_SIZE, &resolved_kv) as u64
     } else {
         let kv_per_slot = model
             .kv_estimate(

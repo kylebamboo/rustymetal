@@ -174,6 +174,48 @@ fn gguf_kv_estimate_reads_the_header() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Paged KV router sizing rounds context rows up to `ceil(ctx_size / 256) * 256` bucketed pool
+/// bytes (rejecting with HTTP 507 under a tight budget) and serves `paged_kv: true` when budgeted.
+#[test]
+fn paged_kv_router_memory_sizing_and_budget() {
+    let dir = temp_dir("router-paged-gguf");
+    let path = dir.join("paged.gguf");
+    let md: Vec<(String, Value)> = vec![
+        ("general.architecture".into(), Value::String("llama".into())),
+        ("llama.block_count".into(), Value::U32(32)),
+        ("llama.embedding_length".into(), Value::U32(4096)),
+        ("llama.attention.head_count".into(), Value::U32(32)),
+        ("llama.attention.head_count_kv".into(), Value::U32(8)),
+    ];
+    GgufWriter::new(std::fs::File::create(&path).unwrap(), &md, vec![]).unwrap().finish().unwrap();
+    let mut m = entry("paged-big", PersistConfig::default());
+    m.path = Some(path);
+    m.exec_mode = rustymetal::ExecMode::Exact;
+    m.serve.paged_kv = true;
+    m.serve.ctx_size = 257; // rounds up to 2 blocks = 512 tokens per slot * 2 slots = 4 blocks
+    m.serve.slots = 2;
+    // 32 layers * 2 (K/V) * 4 blocks * 8 heads * 256 * 128 * 4 B (F32 default) = 256 MiB > 16 MiB budget.
+    let rcfg = RouterConfig { memory_budget_bytes: Some(16 << 20), ..RouterConfig::default() };
+    let (h, jh) = spawn(rcfg, vec![], vec![m]);
+    let (code, body) = http(h.local_addr(), "POST", "/models/load", r#"{"model":"paged-big"}"#);
+    assert_eq!(code, 507, "{body}");
+    stop(h, jh);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Preloaded exact paged model fits within budget and reports `"paged_kv":true` on `GET /props`.
+    let mut pre = preloaded("paged-ok", 7, PersistConfig::default());
+    pre.cfg.exec_mode = rustymetal::ExecMode::Exact;
+    pre.cfg.serve.paged_kv = true;
+    pre.model.exec_mode = rustymetal::ExecMode::Exact;
+    let (h, jh) = spawn(RouterConfig::default(), vec![pre], vec![]);
+    let (pc, pbody) = http(h.local_addr(), "GET", "/props?model=paged-ok", "");
+    assert_eq!(pc, 200, "{pbody}");
+    assert_eq!(json::parse(&pbody).unwrap().get("paged_kv").unwrap().as_bool(), Some(true), "{pbody}");
+    let (text, _) = complete(h.local_addr(), "paged-ok", "alpha bravo charlie");
+    assert!(!text.is_empty());
+    stop(h, jh);
+}
+
 /// Run `rustymetal serve ARGS` (killed after 60 s) and return `(success, stderr)`.
 fn serve_cli(args: &[&str]) -> (bool, String) {
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))

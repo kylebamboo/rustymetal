@@ -42,6 +42,7 @@ mod lora_set;
 pub use lora_set::{AdapterSetKey, LoraSpec};
 pub mod ollama;
 mod openai;
+pub mod paged;
 pub mod params;
 pub(crate) mod radix;
 mod responses;
@@ -115,18 +116,15 @@ pub struct ServeConfig {
     pub mtp_draft_k: Option<usize>,
     /// Optional external NemoChonk MTP sidecar GGUF (`--mtp-model PATH` / `"mtp_model"`).
     pub mtp_model: Option<std::path::PathBuf>,
-    /// Stop an MTP draft before appending a token whose top-1 probability is below this value.
-    /// `0.0` (the default) skips that check, so drafts stay identical. Range `[0, 1]`.
+    /// Stop an MTP draft before appending a token whose top-1 probability is below this value (`[0, 1]`).
     pub mtp_draft_p_min: f32,
-    /// Rolling EMA acceptance-rate threshold below which single-slot MTP backs off to periodic
-    /// one-token re-probing (`--mtp-min-accept`). Default `0.12`. Range `[0, 1]`.
+    /// Rolling EMA acceptance threshold for single-slot MTP backoff (`--mtp-min-accept`, default `0.12`).
     pub mtp_min_accept: f32,
     /// Pruned MTP draft LM head mode (`--pruned-draft-head off|256|512|auto`, default `off`).
     pub pruned_draft_head: crate::mtp::PrunedDraftHeadMode,
-    /// Optional explicit `RMVF` frequency table path (`--pruned-draft-head-table PATH`;
-    /// default `<model_dir>/mtp_vocab_freq.bin`).
+    /// Optional explicit `RMVF` frequency table path (`--pruned-draft-head-table PATH`).
     pub pruned_draft_head_table: Option<std::path::PathBuf>,
-    /// Enable pure-Rust Jinja2 rendering of `tokenizer.chat_template` (default `true`, matching the reference server).
+    /// Enable pure-Rust Jinja2 rendering of `tokenizer.chat_template` (default `true`).
     pub jinja: bool,
     /// Optional Jinja2 template source or preset name override (`--chat-template` / `--chat-template-file`).
     pub chat_template: Option<String>,
@@ -134,10 +132,9 @@ pub struct ServeConfig {
     pub chat_template_kwargs: Option<String>,
     pub reasoning_cache_policy: chat::render::ReasoningCachePolicy,
     pub sort_tools: bool,
-    /// Expose Prometheus `GET /metrics` (`--metrics`, default off like the reference server).
+    /// Expose Prometheus `GET /metrics` (`--metrics`, default off).
     pub metrics: bool,
-    /// Speculative decoding knobs (`--draft-*`, `--spec-ngram*`); the draft model itself is passed
-    /// to [`serve_with_listener_spec`].
+    /// Speculative decoding knobs (`--draft-*`, `--spec-ngram*`).
     pub spec: SpecConfig,
     pub draft_head: Option<std::path::PathBuf>,
     /// Slot save/restore, disk prompt cache and context shift (`slot_store::PersistConfig`).
@@ -152,25 +149,24 @@ pub struct ServeConfig {
     pub wsp_model_path: Option<std::path::PathBuf>,
     /// Per-region scale overrides for `.safetensors` `--wsp-patch` overlays.
     pub wsp_scales: crate::wsp::WspScaleArgs,
-    /// Per-model bounded scheduler queue depth (`0` = unbounded scheduler queue; default `64`).
+    /// Per-model bounded scheduler queue depth (`0` = unbounded; default `64`).
     pub max_queue_depth: usize,
     /// Optional override for the whole-request HTTP read deadline (headers + body).
     pub request_read_timeout: Option<Duration>,
-    /// Explicit override for per-slot turn-end rewind ring depth (`--rewind-slots N`, `0..=16`;
-    /// `None` = effective default `4`, or `1` under `--low-mem`; `Some(0)` disables the ring).
+    /// Explicit override for per-slot turn-end rewind ring depth (`--rewind-slots N`, `0..=16`).
     pub rewind_slots: Option<usize>,
-    /// Explicit override for pageable host-RAM rewind ring budget in MiB (`--rewind-budget-mib MIB`;
-    /// `None` = effective default `512` MiB, or `128` MiB under `--low-mem`; `Some(0)` disables).
+    /// Explicit override for pageable host-RAM rewind ring budget in MiB (`--rewind-budget-mib MIB`).
     pub rewind_budget_mib: Option<u64>,
-    /// Enable model-aware sampling defaults (`generation_config.json` + architecture presets;
-    /// default `true`, `--no-arch-sampling-defaults` disables `L3` and `L4`).
+    /// Enable model-aware sampling defaults (`--no-arch-sampling-defaults` disables `L3` and `L4`).
     pub arch_sampling_defaults: bool,
-    /// Server-level sampling defaults (`L2`: `--temp`, `--top-p`, `--top-k`, `--min-p`,
-    /// `--presence-penalty`, or `"sampling_defaults"` in `--models-config`).
+    /// Server-level sampling defaults (`L2`).
     pub sampling_defaults: SamplingDefaults,
-    /// Causal zero-KV embeddings-only mode (`--embeddings` / `--embedding`): allocates 0 KV slots,
-    /// 0 rerank cache, skips warmup, and refuses generation/rerank endpoints with HTTP 400.
+    /// Causal zero-KV embeddings-only mode (`--embeddings` / `--embedding`).
     pub embeddings_only: bool,
+    /// Block-paged KV cache scheduler (`--paged-kv`, Exact mode only).
+    pub paged_kv: bool,
+    #[doc(hidden)]
+    pub paged_kv_test_blocks: Option<usize>,
     /// Optional server default pooling mode (`--pooling auto|mean|cls|last|none`; `None` = auto).
     pub default_pooling: Option<crate::bert::Pooling>,
     /// Skip `tune_profile.json` and force [`crate::T1Thresholds::DEFAULT`] (`--no-tune-profile`).
@@ -223,6 +219,8 @@ impl Default for ServeConfig {
             arch_sampling_defaults: true,
             sampling_defaults: SamplingDefaults::default(),
             embeddings_only: false,
+            paged_kv: false,
+            paged_kv_test_blocks: None,
             default_pooling: None,
             no_tune_profile: false,
             explicit_tune_overrides: config::ExplicitServeOverrides::default(),
@@ -232,13 +230,8 @@ impl Default for ServeConfig {
 }
 
 impl ServeConfig {
-    pub fn effective_rewind_slots(&self) -> usize {
-        self.rewind_slots.unwrap_or(DEFAULT_REWIND_SLOTS)
-    }
-
-    pub fn effective_rewind_budget_mib(&self) -> u64 {
-        self.rewind_budget_mib.unwrap_or(DEFAULT_REWIND_BUDGET_MIB)
-    }
+    pub fn effective_rewind_slots(&self) -> usize { self.rewind_slots.unwrap_or(DEFAULT_REWIND_SLOTS) }
+    pub fn effective_rewind_budget_mib(&self) -> u64 { self.rewind_budget_mib.unwrap_or(DEFAULT_REWIND_BUDGET_MIB) }
 
     pub fn validate(&self) -> Result<()> {
         if !self.embeddings_only && self.slots == 0 {
@@ -289,15 +282,9 @@ pub struct ShutdownHandle {
 }
 
 impl ShutdownHandle {
-    pub fn local_addr(&self) -> SocketAddr {
-        self.addr
-    }
-
+    pub fn local_addr(&self) -> SocketAddr { self.addr }
     /// Server-wide speculative decoding counters (draft model / n-gram).
-    pub fn spec_counters(&self) -> SpecCountersSnapshot {
-        self.sched.spec_counters()
-    }
-
+    pub fn spec_counters(&self) -> SpecCountersSnapshot { self.sched.spec_counters() }
     pub fn shutdown(&self) {
         self.sched.signal_shutdown();
         ingress::wake_listener(self.addr);
@@ -372,10 +359,16 @@ pub fn serve_with_listener_spec(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
     }
-    let mut kv_cfg = crate::offload::cli::resolve_kv_at_load("serve", model, cfg.kv_config, None, cfg.ctx_size, effective_slots,
+    config::validate_paged_kv_config(
+        &cfg, model.attn_impl, model.exec_mode, model.device, draft.is_some(), false, model.media.is_some(),
+    )?;
+    let mut kv_cfg = crate::offload::cli::resolve_kv_at_load_for_paged(
+        "serve", model, cfg.kv_config, None, cfg.ctx_size, effective_slots,
         cfg.explicit_tune_overrides.contains(config::ExplicitServeOverrides::TQ4_BOUNDARIES),
+        cfg.paged_kv,
     )?;
     kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(cfg.prefill_chunk));
+    paged::validate_paged_kv_model(model, &cfg, &kv_cfg)?;
     if let Some(dm) = draft {
         check_draft_arch(model, dm, kv_cfg.for_draft())?;
     }
@@ -394,6 +387,8 @@ pub fn serve_with_listener_spec(
         chat_render,
     );
     sched.set_embeddings_only(cfg.embeddings_only);
+    sched.set_paged_kv(cfg.paged_kv);
+    sched.set_paged_kv_test_blocks(cfg.paged_kv_test_blocks);
     sched.set_max_position_embeddings(model.max_position_embeddings);
     sched.set_causal_embed_inputs_err(embed::causal_embed_inputs_refusal(model));
     sched.set_default_embed_pooling(resolve_causal_default_pooling(cfg.default_pooling, model.pooling_type)?);
@@ -424,7 +419,7 @@ pub fn serve_with_listener_spec(
 
     let digest = sched.lora.static_slot_lora().key.lowrank().map(|(sha, _)| sha);
     let sidecar = cfg.draft_head.as_deref().map(|path| spec_sidecar::load(path, model, tok, &cfg, digest)).transpose()?;
-    let mtp_k = if draft.is_some() || sidecar.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
+    let mtp_k = if cfg.paged_kv || draft.is_some() || sidecar.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
     let pruned_draft_head = if cfg.pruned_draft_head.is_enabled()
         && !cfg.embeddings_only
         && draft.is_none()
@@ -487,30 +482,12 @@ struct SingleModelIngress<'a> {
 }
 
 impl IngressHandler for SingleModelIngress<'_> {
-    fn is_shutdown(&self) -> bool {
-        self.sched.is_shutdown()
-    }
-
-    fn read_timeout(&self) -> Duration {
-        self.read_timeout
-    }
-
-    fn check_auth(&self, req: &HttpRequest) -> bool {
-        check_auth(req, self.sched.api_key.as_deref())
-    }
-
-    fn classify(&self, method: &str, path: &str) -> Lane {
-        ingress::classify_decoder_lane(method, path)
-    }
-
-    fn handle_control(&self, stream: &mut TcpStream, req: HttpRequest) {
-        handle_control_request(stream, &req, self.sched, self.tok);
-    }
-
-    fn handle_generation(&self, stream: &mut TcpStream, req: HttpRequest) {
-        handle_generation_request(stream, &req, self.sched, self.tok);
-    }
-
+    fn is_shutdown(&self) -> bool { self.sched.is_shutdown() }
+    fn read_timeout(&self) -> Duration { self.read_timeout }
+    fn check_auth(&self, req: &HttpRequest) -> bool { check_auth(req, self.sched.api_key.as_deref()) }
+    fn classify(&self, method: &str, path: &str) -> Lane { ingress::classify_decoder_lane(method, path) }
+    fn handle_control(&self, stream: &mut TcpStream, req: HttpRequest) { handle_control_request(stream, &req, self.sched, self.tok); }
+    fn handle_generation(&self, stream: &mut TcpStream, req: HttpRequest) { handle_generation_request(stream, &req, self.sched, self.tok); }
     fn on_generation_full(&self, stream: &mut TcpStream, req: &HttpRequest) {
         self.sched.metrics.inc_rejected_429();
         ingress::write_lane_full_429(stream, &req.path, "server generation queue is full");

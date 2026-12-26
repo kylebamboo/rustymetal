@@ -1,0 +1,577 @@
+//! Block-paged KV scheduler state, validation, memory sizing, 2-tier LRU reclamation, and
+//! prefix-reuse helpers for `rustymetal serve --paged-kv`.
+
+pub(crate) mod batch;
+pub(crate) mod radix;
+pub(crate) mod step;
+
+use self::radix::PagedRadixCache;
+use super::ServeConfig;
+use super::engine::SharedScheduler;
+use super::radix::{ActiveJob, EngineSlot, ReusePlan};
+use crate::kvcache::{KV_BLOCK_SIZE, KvCache, KvCacheConfig, KvQuant, PagedKvPool, PagedSeq};
+use crate::nn::{Config, LlamaModel};
+use crate::{AttnImpl, Device, Dtype, Error, ExecMode, Result};
+use std::path::Path;
+
+/// Pinned HTTP 400 error message for `/v1/rerank` when `--paged-kv` is active.
+pub(crate) const ERR_PAGED_RERANK: &str = "paged_kv: /v1/rerank is not supported with --paged-kv";
+
+/// Per-slot KV backing store: strictly contiguous OR strictly paged (zero silent fallback).
+pub(in crate::serve) enum SlotKv {
+    Contiguous(Box<KvCache>),
+    Paged(PagedSeq),
+}
+
+impl From<KvCache> for SlotKv {
+    fn from(c: KvCache) -> Self {
+        Self::Contiguous(Box::new(c))
+    }
+}
+
+impl SlotKv {
+    pub(in crate::serve) fn is_paged(&self) -> bool {
+        matches!(self, Self::Paged(_))
+    }
+
+    pub(in crate::serve) fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(c) => c.len(),
+            Self::Paged(s) => s.len(),
+        }
+    }
+
+    pub(in crate::serve) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(in crate::serve) fn has_recurrent_state(&self) -> bool {
+        match self {
+            Self::Contiguous(c) => c.has_recurrent_state(),
+            Self::Paged(_) => false,
+        }
+    }
+
+    pub(in crate::serve) fn as_contiguous(&self) -> Option<&KvCache> {
+        match self {
+            Self::Contiguous(c) => Some(c),
+            Self::Paged(_) => None,
+        }
+    }
+
+    pub(in crate::serve) fn as_contiguous_mut(&mut self) -> Option<&mut KvCache> {
+        match self {
+            Self::Contiguous(c) => Some(c),
+            Self::Paged(_) => None,
+        }
+    }
+
+    pub(in crate::serve) fn as_paged(&self) -> Option<&PagedSeq> {
+        match self {
+            Self::Paged(s) => Some(s),
+            Self::Contiguous(_) => None,
+        }
+    }
+
+    pub(in crate::serve) fn as_paged_mut(&mut self) -> Option<&mut PagedSeq> {
+        match self {
+            Self::Paged(s) => Some(s),
+            Self::Contiguous(_) => None,
+        }
+    }
+
+    pub(in crate::serve) fn require_contiguous(&self) -> Result<&KvCache> {
+        self.as_contiguous()
+            .ok_or_else(|| Error::Internal("expected contiguous KvCache on paged slot".into()))
+    }
+
+    pub(in crate::serve) fn require_contiguous_mut(&mut self) -> Result<&mut KvCache> {
+        self.as_contiguous_mut()
+            .ok_or_else(|| Error::Internal("expected contiguous KvCache on paged slot".into()))
+    }
+
+    pub(in crate::serve) fn require_paged_mut(&mut self) -> Result<&mut PagedSeq> {
+        self.as_paged_mut()
+            .ok_or_else(|| Error::Internal("expected PagedSeq on contiguous slot".into()))
+    }
+
+    pub(in crate::serve) fn config_chunk(&self) -> Option<usize> {
+        match self {
+            Self::Contiguous(c) => c.config().chunk(),
+            Self::Paged(_) => None,
+        }
+    }
+
+    pub(in crate::serve) fn is_windowed(&self) -> bool {
+        match self {
+            Self::Contiguous(c) => c.config().window.is_some(),
+            Self::Paged(_) => false,
+        }
+    }
+
+    pub(in crate::serve) fn is_quantised(&self) -> bool {
+        match self {
+            Self::Contiguous(c) => c.config().quant.is_some(),
+            Self::Paged(_) => false,
+        }
+    }
+}
+
+/// Mutable paged KV pool + CoW [`PagedRadixCache`] owned by `EngineState` when `--paged-kv` is on.
+pub struct PagedEngineState {
+    pub(crate) pool: PagedKvPool,
+    pub(crate) radix: PagedRadixCache,
+    pub(crate) num_blocks: usize,
+}
+
+impl PagedEngineState {
+    /// Test-only hook to override pool block capacity for deterministic overcommit / HTTP 503
+    /// slot-isolation tests without adding any CLI or JSON flag.
+    #[doc(hidden)]
+    pub fn set_test_block_cap(cfg: &mut ServeConfig, num_blocks: usize) {
+        cfg.paged_kv_test_blocks = Some(num_blocks.max(1));
+    }
+
+    /// Construct the paged engine state for `model` after validating eligibility and usable memory.
+    pub(crate) fn new(
+        model: &LlamaModel,
+        kv_cfg: KvCacheConfig,
+        num_slots: usize,
+        ctx_size: usize,
+        test_blocks_override: Option<usize>,
+        radix_cap_override: Option<usize>,
+    ) -> Result<Self> {
+        let num_blocks = test_blocks_override
+            .unwrap_or_else(|| default_pool_blocks(num_slots, ctx_size))
+            .max(1);
+        PagedKvPool::check_eligible(model, &kv_cfg)?;
+        kv_cfg.validate(model.config.head_dim)?;
+        kv_cfg.check_activation(model.activation_dtype())?;
+        check_paged_pool_budget(model, &kv_cfg, num_blocks, model.weight_bytes() as u64, None)?;
+        let pool = PagedKvPool::for_model(model, num_blocks, KV_BLOCK_SIZE, &kv_cfg)?;
+        eprintln!(
+            "rustymetal serve: paged_kv=true (blocks={num_blocks}, block_size={KV_BLOCK_SIZE})"
+        );
+        if matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
+            eprintln!("--paged-kv: prefix reuse disabled for dynamic RoPE scaling");
+        }
+        let radix = PagedRadixCache::new(num_slots, radix_cap_override);
+        Ok(Self { pool, radix, num_blocks })
+    }
+
+    pub(crate) fn num_blocks(&self) -> usize {
+        self.num_blocks
+    }
+}
+
+/// Deadlock-free default pool capacity: `slots * ceil(ctx_size / KV_BLOCK_SIZE)`.
+pub(crate) fn default_pool_blocks(slots: usize, ctx_size: usize) -> usize {
+    slots
+        .max(1)
+        .saturating_mul(ctx_size.div_ceil(KV_BLOCK_SIZE).max(1))
+}
+
+/// Validate `--paged-kv` CLI / `models.json` flag interactions (pre-load, exit `2` in CLI).
+pub fn validate_paged_kv_config(
+    cfg: &ServeConfig,
+    attn: AttnImpl,
+    exec_mode: ExecMode,
+    device: Device,
+    has_draft: bool,
+    low_mem: bool,
+    has_mmproj: bool,
+) -> Result<()> {
+    if !cfg.paged_kv {
+        return Ok(());
+    }
+    if cfg.embeddings_only {
+        return Err(Error::InvalidArgument(
+            "--embeddings cannot be combined with --paged-kv".into(),
+        ));
+    }
+    if cfg.kv_config.dyadic_sparse.is_some() {
+        return Err(Error::InvalidArgument(
+            "--paged-kv cannot be combined with --kv-sparse-top-k".into(),
+        ));
+    }
+    if exec_mode != ExecMode::Exact && device != Device::Cpu {
+        return Err(Error::InvalidArgument(
+            "--paged-kv requires --exact, --t2, or --cpu (Fast-tier paged KV is not supported)".into(),
+        ));
+    }
+    if attn == AttnImpl::Flash {
+        return Err(Error::InvalidArgument(
+            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)".into(),
+        ));
+    }
+    if cfg
+        .kv_config
+        .quant
+        .is_some_and(|q| !matches!(q, KvQuant::Tq4 | KvQuant::TqK8V4))
+    {
+        return Err(Error::InvalidArgument(
+            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4".into(),
+        ));
+    }
+    if cfg.kv_config.window.is_some() || cfg.kv_config.sinks > 0 {
+        return Err(Error::InvalidArgument(
+            "--paged-kv cannot be combined with --kv-window or --kv-sinks".into(),
+        ));
+    }
+    if low_mem {
+        return Err(Error::InvalidArgument(
+            "--paged-kv cannot be combined with --low-mem".into(),
+        ));
+    }
+    if cfg.persist.context_shift {
+        return Err(Error::InvalidArgument(
+            "--paged-kv cannot be combined with --context-shift".into(),
+        ));
+    }
+    if cfg.persist.slot_save_path.is_some() || cfg.persist.cache_disk.is_some() {
+        return Err(Error::InvalidArgument(
+            "--paged-kv cannot be combined with --slot-save-path or --cache-disk".into(),
+        ));
+    }
+    if has_draft
+        || cfg.draft_head.is_some()
+        || cfg.spec.ngram == Some(true)
+        || cfg.mtp_draft_k.is_some_and(|k| k > 0)
+        || cfg.mtp_model.is_some()
+    {
+        return Err(Error::InvalidArgument(
+            "--paged-kv cannot be combined with --draft-model, --draft-head, --spec-ngram, or --mtp K > 0".into(),
+        ));
+    }
+    if has_mmproj {
+        return Err(Error::InvalidArgument(
+            "--paged-kv cannot be combined with --mmproj (non-causal vision/audio spans are not supported)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate load-time model constraints for `--paged-kv` (exit `1` in CLI; zero contiguous fallback).
+pub fn validate_paged_kv_model(
+    model: &LlamaModel,
+    cfg: &ServeConfig,
+    kv_cfg: &KvCacheConfig,
+) -> Result<()> {
+    if !cfg.paged_kv {
+        return Ok(());
+    }
+    if model.media.is_some() {
+        return Err(Error::Unsupported(
+            "--paged-kv cannot be combined with --mmproj (non-causal vision/audio spans are not supported)".into(),
+        ));
+    }
+    if model.steer.is_some() {
+        return Err(Error::Unsupported(
+            "--paged-kv cannot be combined with residual steering".into(),
+        ));
+    }
+    PagedKvPool::check_eligible(model, kv_cfg)?;
+    kv_cfg.validate(model.config.head_dim)?;
+    kv_cfg.check_activation(model.activation_dtype())?;
+    Ok(())
+}
+
+/// Check that the upfront bucketed `PagedKvPool` allocation fits in usable unified memory after
+/// `weight_bytes`. Returns the bucketed pool byte size on success, or the pinned refusal error.
+pub fn check_paged_pool_budget(
+    model: &LlamaModel,
+    kv_cfg: &KvCacheConfig,
+    num_blocks: usize,
+    weight_bytes: u64,
+    usable_override: Option<u64>,
+) -> Result<usize> {
+    let pool_bytes =
+        PagedKvPool::estimate_bucketed_bytes_for_model(model, num_blocks, KV_BLOCK_SIZE, kv_cfg);
+    let usable = usable_override.or_else(|| {
+        let info = crate::device_info().ok();
+        let working_set = info
+            .as_ref()
+            .filter(|_| model.device == Device::Gpu)
+            .map(|i| i.recommended_working_set);
+        let physical = info
+            .as_ref()
+            .and_then(|i| i.physical_memory)
+            .or_else(kernels::metal::sys::physical_memory);
+        super::slots::usable_memory(physical, working_set)
+    });
+    if let Some(budget) = usable {
+        let avail = budget.saturating_sub(weight_bytes);
+        if (pool_bytes as u64) > avail {
+            let pool_mib = pool_bytes as f64 / (1024.0 * 1024.0);
+            let blk_kib = (pool_bytes as f64 / num_blocks.max(1) as f64) / 1024.0;
+            let avail_mib = avail as f64 / (1024.0 * 1024.0);
+            return Err(Error::Unsupported(format!(
+                "--paged-kv: pool requires {pool_mib:.1} MiB ({num_blocks} blocks x {blk_kib:.1} KiB), exceeding usable memory budget {avail_mib:.1} MiB"
+            )));
+        }
+    }
+    Ok(pool_bytes)
+}
+
+/// Pre-load bucketed byte estimate for a paged pool from a safetensors directory or GGUF header
+/// (zero weight allocation), rounding context rows to `ceil(ctx_size / 256) * 256`.
+pub(crate) fn estimate_path_paged_kv_bytes(
+    path: &Path,
+    ctx_size: usize,
+    slots: usize,
+    kv_cfg: &KvCacheConfig,
+) -> Option<u64> {
+    let num_blocks = default_pool_blocks(slots, ctx_size);
+    if path.is_dir()
+        && let Ok(bytes) = std::fs::read(path.join("config.json"))
+        && let Ok(j) = crate::json::parse_bytes(&bytes)
+        && let Ok(c) = Config::from_json(&j)
+    {
+        let act_dt = match j.get("torch_dtype").and_then(crate::json::Json::as_str) {
+            Some("float16") => Dtype::F16,
+            Some("float32") => Dtype::F32,
+            _ => Dtype::BF16,
+        };
+        let dt = kv_cfg.store_dt(act_dt);
+        return Some(PagedKvPool::estimate_bucketed_bytes(
+            c.num_layers,
+            num_blocks,
+            c.num_kv_heads,
+            KV_BLOCK_SIZE,
+            c.head_dim,
+            dt,
+            kv_cfg.quant,
+            kv_cfg.tq4_protect_boundaries,
+        ) as u64);
+    }
+    let g = crate::gguf::Gguf::open_header_only(path, Device::Cpu).ok()?;
+    let arch = g.get("general.architecture")?.as_str()?;
+    let get = |k: &str| g.get(&format!("{arch}.{k}"));
+    let int = |k: &str| get(k).and_then(crate::gguf::Value::as_u64);
+    let layers = usize::try_from(int("block_count")?).ok()?;
+    let heads = usize::try_from(int("attention.head_count")?).ok()?;
+    let kv_heads = int("attention.head_count_kv")
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(heads);
+    let head_dim = usize::try_from(
+        int("attention.key_length")
+            .or_else(|| int("embedding_length").map(|d| d / heads.max(1) as u64))?,
+    )
+    .ok()?;
+    let act_dt = match g.tensors().iter().find(|t| t.name == "token_embd.weight").map(|t| t.ty) {
+        Some(crate::gguf::GgmlType::F16) => Dtype::F16,
+        Some(crate::gguf::GgmlType::BF16) => Dtype::BF16,
+        _ => Dtype::F32,
+    };
+    let dt = kv_cfg.store_dt(act_dt);
+    Some(PagedKvPool::estimate_bucketed_bytes(
+        layers,
+        num_blocks,
+        kv_heads,
+        KV_BLOCK_SIZE,
+        head_dim,
+        dt,
+        kv_cfg.quant,
+        kv_cfg.tq4_protect_boundaries,
+    ) as u64)
+}
+
+/// Reset a paged slot to an empty `PagedSeq` (releasing all its physical blocks back to the pool).
+pub(in crate::serve) fn reset_paged_slot(slot: &mut EngineSlot, sched: Option<&SharedScheduler>) {
+    if let Some(seq) = slot.cache.as_paged_mut() {
+        let _ = seq.release();
+    }
+    slot.cached_tokens.clear();
+    slot.system_anchor = None;
+    slot.shared_anchor = None;
+    slot.body_anchor = None;
+    slot.prompt_anchor = None;
+    slot.shifted_keep = None;
+    slot.lora = sched.map_or_else(Default::default, |s| s.lora.static_slot_lora());
+    slot.invalidate_rewind_ring(sched);
+    if let Some(s) = sched {
+        s.update_slot(slot.id, false, None, 0, 0);
+    }
+}
+
+/// 2-tier LRU reclamation before `begin_batch_append`:
+/// - Tier 1: evict `PagedRadixCache` entries in `(last_used, entry_id)` order.
+/// - Tier 2: evict idle slots holding blocks in `(last_used, slot.id)` order via `seq.release()`.
+///
+/// Returns `Ok(())` once `blocks_needed_for_append <= pool.num_free()`, or
+/// `Err((need, free))` if active slots hold all remaining blocks.
+pub(in crate::serve) fn ensure_free_blocks_for_step(
+    paged: &mut PagedEngineState,
+    slots: &mut [EngineSlot],
+    step_indices: &[usize],
+    counts: &[usize],
+    sched: &SharedScheduler,
+) -> std::result::Result<(), (usize, usize)> {
+    loop {
+        let mut seq_refs: Vec<&PagedSeq> = Vec::with_capacity(step_indices.len());
+        for &idx in step_indices {
+            if let Some(seq) = slots[idx].cache.as_paged() {
+                seq_refs.push(seq);
+            }
+        }
+        let need = paged.pool.blocks_needed_for_append(&seq_refs, counts);
+        let free = paged.pool.num_free();
+        if need <= free {
+            return Ok(());
+        }
+        // Tier 1: evict LRU radix entry.
+        if paged.radix.evict_lru() {
+            continue;
+        }
+        // Tier 2: evict LRU idle slot holding blocks (never touch active slots or `step_indices`).
+        let victim = slots
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                s.active.is_none()
+                    && !step_indices.contains(i)
+                    && s.cache.as_paged().is_some_and(|p| !p.blocks().is_empty())
+            })
+            .min_by_key(|(_, s)| (s.last_used, s.id))
+            .map(|(i, _)| i);
+        if let Some(vi) = victim {
+            reset_paged_slot(&mut slots[vi], Some(sched));
+            continue;
+        }
+        return Err((need, free));
+    }
+}
+
+/// Check if an incoming prompt fits in pool capacity (returns HTTP 400 string if `need > cap`).
+pub(crate) fn check_prompt_fits_pool(paged: &PagedEngineState, prompt_len: usize) -> std::result::Result<(), String> {
+    let need = prompt_len.div_ceil(KV_BLOCK_SIZE);
+    let cap = paged.num_blocks();
+    if need > cap {
+        return Err(format!(
+            "paged_kv: prompt requires {need} blocks, exceeding pool capacity ({cap} blocks)"
+        ));
+    }
+    Ok(())
+}
+
+/// Restore the best reusable prefix onto a paged `slot` (either a zero-copy `PagedRadixCache`
+/// fork if longer than the slot's own prefix, or `seq.truncate(n)` / `seq.release()`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::serve) fn restore_paged_prefix(
+    paged: &mut PagedEngineState,
+    clock: u64,
+    slot: &mut EngineSlot,
+    prompt_tokens: &[u32],
+    max_reuse: usize,
+    lora: &super::lora_set::AdapterSetKey,
+    allow_prefix_reuse: bool,
+    cache_prompt: bool,
+    plan: ReusePlan,
+    sched: Option<&SharedScheduler>,
+) -> Result<usize> {
+    let radix_hit = if allow_prefix_reuse && cache_prompt && max_reuse > 0 {
+        paged.radix.lookup_fork(prompt_tokens, max_reuse, clock, lora)
+    } else {
+        None
+    };
+    if let Some((rn, forked_seq)) = radix_hit.filter(|(rn, _)| *rn > plan.tokens()) {
+        slot.cache = SlotKv::Paged(forked_seq);
+        slot.cached_tokens.clear();
+        slot.cached_tokens.extend_from_slice(&prompt_tokens[..rn]);
+        slot.system_anchor = None;
+        slot.shared_anchor = None;
+        slot.body_anchor = None;
+        slot.prompt_anchor = None;
+        slot.invalidate_rewind_ring(sched);
+        return Ok(rn);
+    }
+    let seq = slot.cache.require_paged_mut()?;
+    let reused = match plan {
+        ReusePlan::Continue(n) => {
+            if seq.len() == n {
+                n
+            } else if n < seq.len() && seq.truncate(n).is_ok() {
+                slot.cached_tokens.truncate(n);
+                n
+            } else {
+                let _ = seq.release();
+                slot.cached_tokens.clear();
+                0
+            }
+        }
+        ReusePlan::TruncateStateless(n) => {
+            if seq.truncate(n).is_ok() {
+                slot.cached_tokens.truncate(n);
+                n
+            } else {
+                let _ = seq.release();
+                slot.cached_tokens.clear();
+                0
+            }
+        }
+        ReusePlan::Fresh | ReusePlan::RestoreAnchor(_, _) | ReusePlan::RestoreRing { .. } => {
+            if !slot.cached_tokens.is_empty() || !seq.is_empty() {
+                let _ = seq.release();
+                slot.cached_tokens.clear();
+                slot.invalidate_rewind_ring(sched);
+            }
+            0
+        }
+    };
+    slot.system_anchor = None;
+    slot.shared_anchor = None;
+    slot.body_anchor = None;
+    slot.prompt_anchor = None;
+    Ok(reused)
+}
+
+/// Late-bind a shared prefix published into `PagedRadixCache` by a sibling slot before `slot`
+/// runs its first prefill chunk (`act.prefill_pos == 0`).
+pub(in crate::serve) fn late_bind_paged_radix_prefix(
+    paged: &mut PagedEngineState,
+    clock: u64,
+    slot: &mut EngineSlot,
+    act: &mut ActiveJob,
+    allow_prefix_reuse: bool,
+    sched: Option<&SharedScheduler>,
+) -> Option<usize> {
+    let prompt_len = act.job.prompt_tokens.len();
+    if act.prefill_pos != 0
+        || act.reused_tokens != 0
+        || !allow_prefix_reuse
+        || !act.job.cache_prompt
+        || prompt_len <= 1
+    {
+        return None;
+    }
+    let max_reuse = act.job.max_prefix_reuse();
+    let (rn, forked_seq) =
+        paged
+            .radix
+            .lookup_fork(&act.job.prompt_tokens, max_reuse, clock, &act.job.lora)?;
+    if rn == 0 {
+        return None;
+    }
+    slot.cache = SlotKv::Paged(forked_seq);
+    slot.cached_tokens.clear();
+    slot.cached_tokens
+        .extend_from_slice(&act.job.prompt_tokens[..rn]);
+    slot.invalidate_rewind_ring(sched);
+    act.reused_tokens = rn;
+    act.prefill_pos = rn;
+    for anch in [
+        &mut act.sys_anchor_at,
+        &mut act.shared_anchor_at,
+        &mut act.body_anchor_at,
+        &mut act.prompt_anchor_at,
+    ] {
+        if anch.is_some_and(|n| n <= rn) {
+            *anch = None;
+        }
+    }
+    eprintln!(
+        "[slot {}] req #{}: late-bound paged radix prefix ({rn} tokens)",
+        slot.id, act.job.req_id
+    );
+    Some(rn)
+}

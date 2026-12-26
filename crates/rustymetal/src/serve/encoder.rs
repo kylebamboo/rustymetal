@@ -98,6 +98,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
         (cfg.profile != super::ServeProfile::Auto || cfg.coop_prefill_chunk.is_some(), "--profile / --coop-prefill-chunk"),
         (!cfg.arch_sampling_defaults, "--no-arch-sampling-defaults"),
         (!cfg.sampling_defaults.is_empty(), "sampling default options (--temp/--top-p/--top-k/--min-p/--presence-penalty)"),
+        (cfg.paged_kv, "--paged-kv"),
         (kv.window.is_some() || kv.sinks != 0 || kv.quant.is_some() || kv.store_dtype.is_some(), "KV cache options (--kv-*)"),
     ] {
         if set {
@@ -665,5 +666,18 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(ref m) if m == WANT), "{err:?}");
+    }
+
+    #[test]
+    fn refuses_paged_kv() {
+        let err = refuse_decoder_options(&ServeConfig {
+            paged_kv: true,
+            ..ServeConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Error::InvalidArgument("--paged-kv does not apply to a bidirectional encoder model".into())
+        );
     }
 }

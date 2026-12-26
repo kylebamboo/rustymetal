@@ -7,6 +7,8 @@ use crate::json::{self, Json};
 use crate::{AttnImpl, Device, Error, ExecMode, MatmulImpl, Result};
 use std::path::{Path, PathBuf};
 
+pub use super::paged::validate_paged_kv_config;
+
 /// Serving choices supplied explicitly by the command line or models config.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExplicitServeOverrides(u16);
@@ -21,6 +23,7 @@ impl ExplicitServeOverrides {
     pub const SPEC_MAX_CTX: Self = Self(1 << 6);
     pub const PROFILE: Self = Self(1 << 7);
     pub const TQ4_BOUNDARIES: Self = Self(1 << 8);
+    pub const PAGED_KV: Self = Self(1 << 9);
 
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
@@ -221,6 +224,15 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         if explicit {
             entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::TQ4_BOUNDARIES);
         }
+        validate_paged_kv_config(
+            &entry.serve,
+            entry.attn_impl,
+            entry.exec_mode,
+            entry.device,
+            entry.draft_path.is_some(),
+            false,
+            !entry.mmproj.is_empty(),
+        )?;
         crate::offload::cli::validate_kv_cli_flags(
             &entry.serve.kv_config,
             explicit || (sparse && (own_tq4_protect || base_tq4_protect)),
@@ -282,6 +294,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--kv-tq4-protect-boundaries" | "--no-kv-tq4-protect-boundaries" => "kv_tq4_protect_boundaries",
         "--kv-window" => "kv_window",
         "--kv-sinks" => "kv_sinks",
+        "--paged-kv" => "paged_kv",
         "--attn" => "attn",
         "--matmul" => "matmul",
         "--exact" | "--t2" => "exact",
@@ -508,6 +521,10 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_usize(obj, "kv_sinks")? {
         entry.serve.kv_config.sinks = v;
+    }
+    if let Some(v) = opt_bool(obj, "paged_kv")? {
+        entry.serve.paged_kv = v;
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::PAGED_KV);
     }
     if let Some(v) = opt_str(obj, "attn")? {
         entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);

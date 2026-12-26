@@ -87,6 +87,7 @@ advanced / research options:
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
+  --paged-kv                       Block-paged KV cache scheduler (Exact mode only; dense, tq4, or tq-k8v4)
   --mtp[=K], --no-mtp              MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 / NemoChonk heads
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
   --mtp-model PATH                 External NemoChonk MTP sidecar GGUF (mutually exclusive with inline MTP,
@@ -178,6 +179,7 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
         "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
         "--attn" => Explicit::ATTN,
         "--profile" => Explicit::PROFILE,
+        "--paged-kv" => Explicit::PAGED_KV,
         _ => return None,
     })
 }
@@ -187,6 +189,57 @@ pub fn parse_kv_sparse_top_k(value: &str) -> rustymetal::kvcache::DyadicSparseCo
         eprintln!("{msg}");
         std::process::exit(2)
     })
+}
+
+pub fn validate_paged_kv_cli(
+    cfg: &rustymetal::serve::ServeConfig,
+    attn: Option<rustymetal::AttnImpl>,
+    cpu: bool,
+    exact_t2: bool,
+    has_draft: bool,
+    low_mem: bool,
+    has_mmproj: bool,
+) {
+    let device = if cpu { rustymetal::Device::Cpu } else { rustymetal::Device::Gpu };
+    let exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    let attn_impl = attn.unwrap_or(rustymetal::AttnImpl::Exact);
+    if let Err(e) = rustymetal::serve::config::validate_paged_kv_config(
+        cfg, attn_impl, exec_mode, device, has_draft, low_mem, has_mmproj,
+    ) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+}
+
+pub fn check_paged_startup(
+    model: &rustymetal::nn::LlamaModel,
+    cfg: &mut rustymetal::serve::ServeConfig,
+    path: &std::path::Path,
+    tq4_protect_explicit: bool,
+    weight_bytes: u64,
+    slots_auto: bool,
+    elapsed: std::time::Duration,
+) -> rustymetal::Result<()> {
+    use rustymetal::kvcache::{KV_BLOCK_SIZE, PagedKvPool};
+    cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load_for_paged(
+        "serve", model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit, true,
+    )?;
+    rustymetal::serve::paged::validate_paged_kv_model(model, cfg, &cfg.kv_config)?;
+    if slots_auto {
+        let blk_per_slot = cfg.ctx_size.div_ceil(KV_BLOCK_SIZE).max(1);
+        let kv_per_slot = PagedKvPool::estimate_bucketed_bytes_for_model(model, blk_per_slot, KV_BLOCK_SIZE, &cfg.kv_config) as u64;
+        let auto = rustymetal::serve::auto_slots(model, weight_bytes, kv_per_slot, Some(0));
+        eprintln!("--slots auto -> {auto}");
+        cfg.slots = auto.slots;
+    }
+    let nb = cfg.slots.max(1).saturating_mul(cfg.ctx_size.div_ceil(KV_BLOCK_SIZE).max(1));
+    let pb = rustymetal::serve::paged::check_paged_pool_budget(model, &cfg.kv_config, nb, weight_bytes, None)?;
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    eprintln!(
+        "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, paged_kv=true (blocks={nb}, block_size={KV_BLOCK_SIZE}), pool {:.2} GiB)",
+        path.display(), elapsed, model.config.num_layers, model.device, weight_bytes as f64 / gib, pb as f64 / gib,
+    );
+    Ok(())
 }
 
 pub fn validate_kv_flags(cfg: &rustymetal::serve::ServeConfig, protect: bool, exact: bool) {

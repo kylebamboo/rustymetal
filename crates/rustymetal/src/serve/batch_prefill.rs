@@ -79,8 +79,7 @@ pub(super) fn select_piggyback_prefill(
     let slot = &mut slots[chosen];
     let special =
         model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::Specialized;
-    let cache_ok = !special
-        || (slot.cache.config().window.is_none() && slot.cache.config().quant.is_none());
+    let cache_ok = !special || (!slot.cache.is_windowed() && !slot.cache.is_quantised());
     if !cache_ok {
         return None;
     }
@@ -93,7 +92,7 @@ pub(super) fn select_piggyback_prefill(
         return None;
     }
     // `forward` splits calls longer than the cache's chunk; the batched forward does not
-    let slot_chunk = slot.cache.config().chunk().map(|c| c.max(1));
+    let slot_chunk = slot.cache.config_chunk().map(|c| c.max(1));
     let step_prefill_chunk = chunk_policy.chunk_for_tick(
         true,
         pending_queue,
@@ -185,42 +184,46 @@ pub(super) fn finish_prefill_chunk(
         }
     };
     if act.sys_anchor_at == Some(end) {
+        let cache = slot.cache.require_contiguous()?;
         slot.system_anchor = Some(PrefixAnchor {
             tokens: slot.cached_tokens.clone(),
-            snap: slot.cache.snapshot_prefix()?,
+            snap: cache.snapshot_prefix()?,
             mtp_last_hc: slot.mtp_last_hc.clone(),
         });
         if allow_prefix_reuse
             && act.job.cache_prompt
-            && let Ok(shared) = slot.cache.export_shared_prefix()
+            && let Ok(shared) = cache.export_shared_prefix()
         {
             radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.lora.key);
         }
     }
     if act.shared_anchor_at == Some(end) {
+        let cache = slot.cache.require_contiguous()?;
         slot.shared_anchor = Some(PrefixAnchor {
             tokens: slot.cached_tokens.clone(),
-            snap: slot.cache.snapshot_prefix()?,
+            snap: cache.snapshot_prefix()?,
             mtp_last_hc: slot.mtp_last_hc.clone(),
         });
         if allow_prefix_reuse
             && act.job.cache_prompt
-            && let Ok(shared) = slot.cache.export_shared_prefix()
+            && let Ok(shared) = cache.export_shared_prefix()
         {
             radix.insert(slot.cached_tokens.clone(), shared, export_mtp(slot), clock, &slot.lora.key);
         }
     }
     if act.body_anchor_at == Some(end) {
+        let cache = slot.cache.require_contiguous()?;
         slot.body_anchor = Some(PrefixAnchor {
             tokens: slot.cached_tokens.clone(),
-            snap: slot.cache.snapshot_prefix()?,
+            snap: cache.snapshot_prefix()?,
             mtp_last_hc: slot.mtp_last_hc.clone(),
         });
     }
     if act.prompt_anchor_at == Some(end) {
+        let cache = slot.cache.require_contiguous()?;
         slot.prompt_anchor = Some(PrefixAnchor {
             tokens: slot.cached_tokens.clone(),
-            snap: slot.cache.snapshot_prefix()?,
+            snap: cache.snapshot_prefix()?,
             mtp_last_hc: slot.mtp_last_hc.clone(),
         });
     }
@@ -341,7 +344,8 @@ fn record_response_anchor(
         && slot.mtp_state.is_none()
         && slot.cached_tokens.starts_with(tokens)
         && radix.weak_prefix(tokens, &slot.lora.key).is_none()
-        && let Ok(shared) = slot.cache.export_shared_stateless_at(tokens.len())
+        && let Some(cache) = slot.cache.as_contiguous()
+        && let Ok(shared) = cache.export_shared_stateless_at(tokens.len())
     {
         // Completion is the first point at which a Responses anchor can be published.
         radix.insert(tokens.to_vec(), shared, None, clock, &slot.lora.key);
@@ -366,7 +370,7 @@ pub(super) fn fail_slot(
     if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
         fresh.set_radix_owner_id(sched.radix_owner_id());
         fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
-        slot.cache = fresh;
+        slot.cache = fresh.into();
     }
     if let Some(ms) = slot.mtp_state.as_mut() {
         ms.clear();
@@ -440,7 +444,7 @@ mod tests {
         );
         let mut slot = EngineSlot {
             id: 0,
-            cache: KvCache::new(1, KvCacheConfig::default()),
+            cache: KvCache::new(1, KvCacheConfig::default()).into(),
             mtp_state: None,
             mtp_last_hc: None,
             draft: None,
