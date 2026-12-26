@@ -6,10 +6,10 @@
 #![allow(clippy::unwrap_used)]
 
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
-use rustymetal::gguf_quantize::{PlanOverrides, QuantImatrix, QuantType, QuantizeOptions, plan_overridden, plan_with, quantize_gguf};
-use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+use rustymetal::gguf_quantize::{PlanOverrides, QuantImatrix, QuantType, QuantizeOptions, plan_overridden, plan_with, quantize, quantize_gguf};
+use rustymetal::gguf_write::{GgufWriter, PleExportMode, TensorSpec};
 use rustymetal::imatrix::{Imatrix, ImatrixEntry, ImatrixFormat};
-use rustymetal::Device;
+use rustymetal::{Device, Error};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -210,6 +210,17 @@ fn iq3_plan_fallbacks_imatrix_gate_overrides_and_gpu_cpu_roundtrip() {
     for qt in [QuantType::IQ3XXS, QuantType::IQ3XXSPure] {
         let msg = format!("{}", plan_with(&g, qt, false).unwrap_err());
         assert!(msg.contains("IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser"), "{qt:?}: {msg}");
+        let ple_out = tmp(&format!("iq3-ple-only-{qt:?}.gguf"));
+        let ple_opts = QuantizeOptions {
+            imatrix: None,
+            ple_export: PleExportMode::PleOnly,
+            ..Default::default()
+        };
+        let err = quantize(&g, &ple_out, qt, &ple_opts).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument(s) if s == "IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser"),
+            "{qt:?} --ple-only: {err:?}"
+        );
     }
     // IQ3_S mix (untied, n_gqa = 4): output -> Q6_K, attn_v -> Q4_K, rest -> IQ3_S.
     let p_s = plan_with(&g, QuantType::IQ3S, false).unwrap();

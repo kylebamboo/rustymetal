@@ -25,8 +25,13 @@ pub struct PlanOverrides {
 }
 
 impl PlanOverrides {
-    /// Validate whether the requested quantization run can use an importance matrix.
+    /// Validate whether the requested quantization run's importance-matrix usage is valid.
     pub fn validate_imatrix(&self, qt: QuantType, has_imatrix: bool) -> Result<()> {
+        if matches!(qt, QuantType::IQ3XXS | QuantType::IQ3XXSPure) && !has_imatrix {
+            return Err(Error::InvalidArgument(
+                "IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser".into(),
+            ));
+        }
         let no_imatrix = match qt {
             QuantType::NVFP4 => Some(("nvfp4", "NVFP4")),
             QuantType::TQ1_0 => Some(("tq1_0", "TQ1_0")),
@@ -264,9 +269,6 @@ pub(super) fn plan_overridden_filtered(
     let n_expert = g.get(&format!("{arch}.expert_count")).and_then(Value::as_u64).unwrap_or(0) as usize;
     if qt == QuantType::Q2KS && !has_imatrix {
         return Err(Error::InvalidArgument("Q2_K_S requires an importance matrix (--imatrix), matching the reference quantiser".into()));
-    }
-    if matches!(qt, QuantType::IQ3XXS | QuantType::IQ3XXSPure) && !has_imatrix {
-        return Err(Error::InvalidArgument("IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser".into()));
     }
     if qt.is_k_mix() {
         if n_layer == 0 {

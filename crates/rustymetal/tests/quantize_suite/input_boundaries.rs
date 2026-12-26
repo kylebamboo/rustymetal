@@ -346,3 +346,61 @@ fn cli_refuses_bad_type_overrides_before_publishing() {
     let gguf = Gguf::open(&out, rustymetal::Device::Cpu).unwrap();
     assert_eq!(gguf.info(TENSOR).unwrap().ty, GgmlType::Q8_0);
 }
+
+#[test]
+fn cli_iq3_flag_value_parity_imatrix_and_hf_outtype_refusals() {
+    let missing = "/nonexistent-rustymetal-iq3-input.gguf";
+    let out = tmp("cli-iq3-output.gguf");
+    let out_str = out.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    for cli_name in ["iq3_s", "iq3_s_pure"] {
+        let space = run(&["quantize", "--type", cli_name, "--input", missing, "--output", out_str]);
+        let eq_type = format!("--type={cli_name}");
+        let eq_in = format!("--input={missing}");
+        let eq_out = format!("--output={out_str}");
+        let equals = run(&["quantize", &eq_type, &eq_in, &eq_out]);
+        assert_eq!(space, equals, "{cli_name}");
+        assert_eq!(space.0, Some(1), "{cli_name}: {}", space.2);
+        assert!(space.2.contains(missing), "{cli_name}: {}", space.2);
+    }
+    let expected_err =
+        "IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser";
+    for cli_name in ["iq3_xxs", "iq3_xxs_pure"] {
+        let eq_type = format!("--type={cli_name}");
+        for extra in [&[][..], &["--ple-only"][..]] {
+            let mut space_args = vec![
+                "quantize", "--type", cli_name, "--input", missing, "--output", "unused.gguf",
+            ];
+            space_args.extend_from_slice(extra);
+            let mut eq_args = vec![
+                "quantize", &eq_type, "--input", missing, "--output", "unused.gguf",
+            ];
+            eq_args.extend_from_slice(extra);
+            let space = run(&space_args);
+            let equals = run(&eq_args);
+            assert_eq!(space, equals, "{cli_name} {extra:?}");
+            assert_eq!(space.0, Some(2), "{cli_name} {extra:?}: {}", space.2);
+            assert_eq!(space.2.trim_end(), expected_err, "{cli_name} {extra:?}");
+        }
+    }
+    for cli_name in ["iq3_s", "iq3_s_pure", "iq3_xxs", "iq3_xxs_pure"] {
+        let outtype = format!("--outtype={cli_name}");
+        let (code, _, stderr) =
+            run(&["hf-to-gguf", &outtype, "--input", missing, "--output", "unused.gguf"]);
+        assert_eq!(code, Some(1), "{cli_name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("--outtype must be f16, bf16 or f32, got \"{cli_name}\"")),
+            "{cli_name}: {stderr}"
+        );
+    }
+}
