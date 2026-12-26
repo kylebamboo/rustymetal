@@ -6,8 +6,8 @@
 //!      stacked `gate/up` (`2` scales), per-row scales (`N` scales), and 3-D MoE (`from_nvfp4_planes`).
 //! 2. Dedicated T1 `M == 1` `il_kernel` (`gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`) and updated
 //!    `T1DeqTile<T1GgufNVFP4, 32u|64u>` / `T1GgufNVFP4::seg`:
-//!    - `qmv` across all schedule regimes (`N < 4096` -> `(2,2)`, `N >= 4096` -> `(4,2)`,
-//!      `N >= 65536` -> `(3,4)`), `qmv_add` (`0-ULP` vs unfused Fast), fused `act` (SwiGLU & GeGLU,
+//!    - `qmv` at `N < 4096`, `4096 <= N < 65536`, and `N >= 65536`,
+//!      `qmv_add` (`0-ULP` vs unfused Fast), fused `act` (SwiGLU & GeGLU,
 //!      distinct gate/up NVFP4 scales), `mm32`/`mm64`/`mm16_sk` (split-K `k_start > 0`), `mm64_act`,
 //!      and gathered MoE (`moe_qmv` & `moe_mm`), plus `0-ULP` repeat determinism and massive-activation
 //!      non-cancellation across `{F32, F16, BF16}`.
@@ -185,13 +185,13 @@ fn nvfp4_compact_meta_t2_exact_zero_ulp_scalar_qkv_gateup_perrow_moe_and_tiny_sc
 fn t1_q80_and_nvfp4_il_qmv_add_act_gemm_splitk_and_moe_parity() {
     let mut rng = Rng::new(0x8844_0002);
 
-    // 1. Q8_0 and NVFP4 across all three M==1 schedule regimes:
-    //    N=17 (odd tail -> (2,2)), N=4097 (odd tail -> (4,2)), plus N=65536 ((3,4) in F16 for speed),
-    //    covering qmv, qmv_add (0-ULP vs unfused Fast), and repeat determinism.
+    // 1. M==1 qmv and qmv_add use (2,2) at N=17 and (3,4) at N=65536 for both formats.
+    //    At N=4097 the odd row tail exercises Q8_0 (4,2) and NVFP4 (2,2).
+    //    Check repeat and unfused Fast add at 0-ULP.
     for fmt in [GgufFormat::Q8_0, GgufFormat::NVFP4] {
         for &(n, k, dtypes) in &[
             (17usize, 128usize, &[Dtype::F32, Dtype::F16, Dtype::BF16][..]),
-            (4097usize, 128usize, &[Dtype::F32, Dtype::BF16][..]),
+            (4097usize, 128usize, &[Dtype::F32, Dtype::F16, Dtype::BF16][..]),
             (65536usize, 64usize, &[Dtype::F16][..]),
         ] {
             let raw = if fmt == GgufFormat::Q8_0 {

@@ -137,11 +137,12 @@ fn q80_schedule(n: usize, _k: usize, act: bool) -> (usize, usize) {
     if act { (2, 4) } else if n >= 65536 { (3, 4) } else if n >= 4096 { (4, 2) } else { (2, 2) }
 }
 
-/// Schedule of `t1_gguf_nvfp4_{qmv,qmv_add,act}` (`gguf_nvfp4_t1.metal`, 64-weight blocks / 32-weight
-/// half-blocks over compact `U32 [N, 1 + K/64]` `META`, 0 spills):
-/// `act -> (2, 4)`, `n >= 65536 -> (3, 4)`, `n >= 4096 -> (4, 2)`, else `(2, 2)`.
+/// NVFP4 uses 16-weight sub-blocks and compact `U32 [N, 1 + K/64]` metadata.
+/// The locked M3 Ultra `bench_muse_decode 80 qwen3 nvfp4` sweep at base `259a17d4a769`
+/// selected `(2, 2)` for `4096 <= n < 65536`. The 36-layer weighted latency was 6504.8 µs
+/// versus 7020.7 µs for `(4, 2)` and 6647.0 µs for `(3, 4)`. See `docs/QUANT_LAYOUT.md`.
 fn nvfp4_schedule(n: usize, _k: usize, act: bool) -> (usize, usize) {
-    if act { (2, 4) } else if n >= 65536 { (3, 4) } else if n >= 4096 { (4, 2) } else { (2, 2) }
+    if act { (2, 4) } else if n >= 65536 { (3, 4) } else { (2, 2) }
 }
 
 pub(super) fn gguf_mm64_tiles(p: &MatmulParams) -> usize {
@@ -544,14 +545,22 @@ mod tests {
         assert_eq!(super::q40_schedule(151936, 4096, false), (3, 4));
         assert_eq!(super::q40_schedule(202048, 6656, false), (3, 4));
         assert_eq!(super::q40_schedule(262144, 2816, false), (3, 4));
-        for sched in [super::q80_schedule, super::nvfp4_schedule] {
-            assert_eq!(sched(12288, 4096, true), (2, 4));
-            assert_eq!(sched(2048, 4096, false), (2, 2));
-            assert_eq!(sched(4095, 4096, false), (2, 2));
-            assert_eq!(sched(4096, 4096, false), (4, 2));
-            assert_eq!(sched(65535, 4096, false), (4, 2));
-            assert_eq!(sched(65536, 4096, false), (3, 4));
-            assert_eq!(sched(151936, 4096, false), (3, 4));
+    }
+
+    #[test]
+    fn q80_and_nvfp4_schedule_locks_static_rules() {
+        for (n, act, q80, nvfp4) in [
+            (12288, true, (2, 4), (2, 4)),
+            (65536, true, (2, 4), (2, 4)),
+            (2048, false, (2, 2), (2, 2)),
+            (4095, false, (2, 2), (2, 2)),
+            (4096, false, (4, 2), (2, 2)),
+            (65535, false, (4, 2), (2, 2)),
+            (65536, false, (3, 4), (3, 4)),
+            (151936, false, (3, 4), (3, 4)),
+        ] {
+            assert_eq!(super::q80_schedule(n, 4096, act), q80, "Q8_0 n={n} act={act}");
+            assert_eq!(super::nvfp4_schedule(n, 4096, act), nvfp4, "NVFP4 n={n} act={act}");
         }
     }
 

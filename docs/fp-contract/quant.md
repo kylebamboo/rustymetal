@@ -392,8 +392,9 @@ NVFP4, unit activation column stride, and a four-element-aligned activation offs
 stride (batch stride is only checked for multiple batches). An eligible QMV schedule with
 incompatible alignment uses the generic QMV kernel. The dedicated kernels reuse 16-weight
 `float4 x[4]` chunks across `NR` rows (`2 * NR` for gate/up in `act`) without threadgroup SRAM.
-Both formats use `(NR, NSG) = (2, 4)` for `act`. For `qmv` and `qmv_add` the schedule is
-`(3, 4)` at `N >= 65536`, `(4, 2)` at `4096 <= N < 65536`, and `(2, 2)` below that.
+Both formats use `(NR, NSG) = (2, 4)` for `act`. For `qmv` and `qmv_add`, both use
+`(3, 4)` at `N >= 65536` and `(2, 2)` below that, except Q8_0 uses `(4, 2)` at
+`4096 <= N < 65536`.
 [Dispatch](../../crates/rustymetal/src/eval/fast_quant.rs)
 
 In safe math, Q8_0 multiplies the widened signed byte by the f16 block scale widened to f32 before

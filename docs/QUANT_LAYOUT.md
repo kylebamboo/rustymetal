@@ -280,9 +280,10 @@ one value per row, or one per expert). Repacking initializes word 0 of each row 
 `1.0f32` and `apply_nvfp4_scales` multiplies that word by the applicable scale. The remaining
 words store four raw UE4M3 bytes per 64-weight block in little-endian order. Each row occupies
 `(4.5 * K + 32)` bits across both planes, or about 4.508 bits per weight at `K = 4096`.
-Both Exact and Fast read these planes directly. The dedicated Fast matvec decodes E2M1 nibble
-pairs into `half2` scaled by 2^-15, computes each 16-weight activation dot, and restores
-`ftz(ue4m3(d) * row_scale_2) * 32768.0f` in safe math. See [dispatch and rounding](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs).
+Both Exact and Fast read these planes directly. The dedicated Fast matvec decodes E2M1 pairs
+into `half2` values scaled by `2^-15`, computes each 16-weight activation dot, and uses safe math
+to multiply the dot by `ftz(ue4m3(d) * row_scale_2) * 32768.0f`.
+See [dispatch and rounding](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs).
 The runtime does not read `<name>.input_scale`.
 Loaders that rebuild expert stacks from raw rows (fused
 `gate_up`, split experts, MiniCPM5's `attn_q` + `attn_gate`) refuse an NVFP4 tensor instead of dropping its scale; a per-row scale vector on rows the loader reorders (Llama / Nanbeige un-permuted `attn_q` / `attn_k`, Qwen3.5 un-tiled rows, pieces of a stacked tensor) is refused too (a scalar is fine), and so is an NVFP4 Gemma 4 `ffn_down_exps` (its own `.scale` is the model's down-projection scale).
@@ -301,6 +302,23 @@ over 80 repetitions on a shared M3 Ultra.
 | Q2_0 | 34.4 | 44.5 | 195.4 | 116.0 | 610.6 |
 | Q1_0 | 59.1 | 25.5 | 113.5 | 67.0 | 610.4 |
 | PTQ1_0 | 58.3 | 44.5 | 113.0 | 67.1 | 610.7 |
+
+**Dedicated NVFP4 decode.** The locked `bench_muse_decode 80 qwen3 nvfp4` sweep on M3 Ultra
+compared schedules at `4096 <= N < 65536` with the factored matvec from `259a17d4a769`.
+Times are minimum GPU microseconds over 80 repetitions with F32 activations and cold weights.
+
+| Qwen3 projection | `(4, 2)` baseline | `(2, 2)` selected | `(3, 4)` |
+|---|---:|---:|---:|
+| qkv 6144x4096 | 35.7 | 24.3 | 25.3 |
+| o 4096x4096 | 18.2 | 17.3 | 18.5 |
+| gate/up+act 2x12288x4096 | 83.7 | 82.6 | 82.4 |
+| down 4096x12288 | 45.0 | 44.1 | 46.0 |
+| lm_head 151936x4096 | 447.1 | 446.0 | 447.8 |
+| 36-layer weighted total | 7,020.7 | 6,504.8 | 6,647.0 |
+
+The weighted total counts each layer projection 36 times and `lm_head` once. The selected
+`(2, 2)` schedule reduces this total by 7.3%. NVFP4 `qmv` and `qmv_add` use `(2, 2)` below
+`N = 65536` and `(3, 4)` at and above that boundary. Fused `act` uses `(2, 4)` at every width.
 
 Prefill goes through the fused `simdgroup_matrix` GEMM (`t1_gguf_mm*_{nvfp4,q1_0,q2_0,ptq1_0}`), within the
 tolerance of the exact tier (`tests/fast_t1_gguf/gguf_core.rs`); the decode kernels do not regroup `sum(q x) - c sum(x)`, so a
