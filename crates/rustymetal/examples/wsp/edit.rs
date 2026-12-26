@@ -29,7 +29,7 @@ use rustymetal::nn::{FeedForward, Mixer};
 use rustymetal::steer::MlpActivationKind;
 use rustymetal::wsp::miner::{tokenize_contrastive_text_pairs, tokenize_default_protect_spans};
 use rustymetal::wsp::{
-    ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
+    CANONICAL_DOMAIN_BUCKETS, ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
     DEFAULT_MIN_DOMAIN_CONSISTENCY, EditOp, ExpertTarget, RouterDriftConfig, TensorTarget,
     WeightEditSession, locate_down_proj_columns,
     locate_moe_expert_columns, select_round_robin_bucket_indices, validate_domain_buckets,
@@ -168,6 +168,32 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
         )
     };
     check_probe_budget(args.budget, &coverage, args.strict_budget, |warning| eprintln!("{warning}"))?;
+    let inkling2_indices = if model.inkling2.is_some() && args.kv_axiom_records.is_empty() {
+        let (kept, total) = (coverage.edit, args.contrastive_records.len());
+        if kept < total {
+            eprintln!(
+                "warning: wsp edit: --budget {} capped contrastive probing to {kept}/{total} records (pass --budget >= {} for full sweep)",
+                args.budget, coverage.min_required,
+            );
+        }
+        let indices = if args.has_domain_buckets && kept < total {
+            if kept == 0 {
+                return Err(Error::InvalidArgument(format!(
+                    "wsp edit: domain consistency requires all 5 canonical buckets, missing {}",
+                    CANONICAL_DOMAIN_BUCKETS.join(", "),
+                )));
+            }
+            let buckets: Vec<_> = args.contrastive_records.iter().map(|r| r.domain_bucket.as_deref()).collect();
+            let indices = select_round_robin_bucket_indices(&buckets, kept)?;
+            let _ = validate_domain_buckets(&indices.iter().map(|&i| buckets[i]).collect::<Vec<_>>())?;
+            indices
+        } else {
+            (0..kept).collect()
+        };
+        Some(indices)
+    } else {
+        None
+    };
     cap_model_pool(args.device);
     let _ = scoped_detach_for_target(&mut model, target_layer, eff_target)?;
     if !args.kv_axiom_records.is_empty() {
@@ -261,7 +287,7 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
         )?;
     } else if coverage.edit == 0 {
         // The complete probe and verification sequence for even one pair cannot fit.
-    } else if model.inkling2.is_some() {
+    } else if let Some(selected_indices) = inkling2_indices {
         let ref_rec = &args.contrastive_records[0];
         let kl_anchor = ref_rec.kl_anchor();
         let (base_logits, base_seq_nlls) =
@@ -276,15 +302,6 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
                 &model, &mut session, prot_recs, coverage.protect, target_layer, eff_target, &mut budget,
             )?;
         }
-        let selected_indices = if args.has_domain_buckets && coverage.edit < args.contrastive_records.len() {
-            let buckets: Vec<_> = args.contrastive_records.iter().map(|r| r.domain_bucket.as_deref()).collect();
-            let indices = select_round_robin_bucket_indices(&buckets, coverage.edit)?;
-            let _ = validate_domain_buckets(&indices.iter().map(|&i| buckets[i]).collect::<Vec<_>>())?;
-            indices
-        } else {
-            (0..coverage.edit).collect()
-        };
-
         if let Some(build) = build_inkling2_candidates_multirecord(
             &model,
             &session,

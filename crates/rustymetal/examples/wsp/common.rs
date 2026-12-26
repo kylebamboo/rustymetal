@@ -170,9 +170,8 @@ pub(super) fn check_edit_header(args: &EditArgs, offload: &rustymetal::offload::
         }
     };
     if !args.allow_looped_layer {
-        let target = args.layer.or_else(|| {
-            (loops > 1 || args.target == TargetKind::Attention).then_some(layers / 2)
-        });
+        // Automatic Inkling 2 selection may depend on the loaded down projections.
+        let target = args.layer.or_else(|| (loops > 1).then_some(layers / 2));
         if let Some(layer) = target.filter(|&layer| layer < layers) {
             let _ = check_looped_layer_preflight(loop_cfg.as_ref(), loops, layer, layers, false)?;
         }
@@ -280,13 +279,12 @@ pub fn resolve_target_layer(
         )));
     }
     if eff_target == TargetKind::Moe {
-        let is_float_exp = |e: &Experts| matches!(e, Experts::Dense { w } if w.dtype().is_float());
         let layer_is_float_moe = if let Some(ink) = &model.inkling2 {
-            is_float_exp(&ink.layers[layer].moe.down)
+            is_float_expert(&ink.layers[layer].moe.down)
         } else if let Some(g4) = &model.gemma4 {
-            g4.layers[layer].moe.as_ref().is_some_and(|m| is_float_exp(&m.down_exps))
+            g4.layers[layer].moe.as_ref().is_some_and(|m| is_float_expert(&m.down_exps))
         } else {
-            matches!(&model.layers[layer].mlp, FeedForward::Moe(m) if is_float_exp(&m.down))
+            matches!(&model.layers[layer].mlp, FeedForward::Moe(m) if is_float_expert(&m.down))
         };
         if !layer_is_float_moe {
             return Err(Error::Unsupported(format!(
@@ -304,22 +302,52 @@ pub fn physical_num_layers(model: &LlamaModel) -> usize {
         .map_or(model.layers.len(), |ink| ink.layers.len())
 }
 
-/// Choose the default physical target layer (`num_layers / 2`, or on heterogeneous Inkling 2
-/// `--target moe` the `Experts::Dense` layer closest to `num_layers / 2`).
+fn is_float_expert(experts: &Experts) -> bool {
+    matches!(experts, Experts::Dense { w } if w.dtype().is_float())
+}
+
+fn select_looped_inkling2_target(
+    cfg: &Inkling2LoopConfig, num_layers: usize, eligible: impl FnMut(&usize) -> bool,
+) -> usize {
+    (cfg.core_end..num_layers).chain(0..cfg.core_start).find(eligible).unwrap_or(num_layers / 2)
+}
+
+/// Prefer the first eligible coda layer, then the first eligible pre-loop layer on looped
+/// Inkling 2. Otherwise use the midpoint (nearest float MoE layer on non-looped Inkling 2 MoE).
 pub fn select_target_layer(model: &LlamaModel, eff_target: TargetKind) -> usize {
-    let mid = physical_num_layers(model) / 2;
+    let num_layers = physical_num_layers(model);
+    let mid = num_layers / 2;
+    if let Some(ink) = &model.inkling2
+        && let Some(cfg) = &ink.config.loop_cfg
+        && cfg.num_passes > 1
+    {
+        return select_looped_inkling2_target(cfg, num_layers, |&layer| {
+            eff_target != TargetKind::Moe || is_float_expert(&ink.layers[layer].moe.down)
+        });
+    }
     if eff_target == TargetKind::Moe
         && let Some(ink) = &model.inkling2
         && let Some((best, _)) = ink
             .layers
             .iter()
             .enumerate()
-            .filter(|(_, l)| matches!(l.moe.down, rustymetal::moe::Experts::Dense { .. }))
+            .filter(|(_, l)| is_float_expert(&l.moe.down))
             .min_by_key(|&(ip, _)| (ip.abs_diff(mid), ip))
     {
         return best;
     }
     mid
+}
+
+#[cfg(test)]
+#[test]
+fn looped_inkling2_default_layer_prefers_eligible_coda_then_prelude() {
+    let cfg = Inkling2LoopConfig { core_start: 6, core_end: 18, num_passes: 3, gate_rank: 8 };
+    assert_eq!(select_looped_inkling2_target(&cfg, 24, |_| true), 18);
+    assert_eq!(select_looped_inkling2_target(&cfg, 24, |l| [0, 12, 20].contains(l)), 20);
+    assert_eq!(select_looped_inkling2_target(&cfg, 24, |l| [1, 12].contains(l)), 1);
+    assert_eq!(select_looped_inkling2_target(&cfg, 18, |_| true), 0);
+    assert_eq!(select_looped_inkling2_target(&cfg, 24, |&l| l == 12), 12);
 }
 
 pub fn effective_vocab_size(model: &LlamaModel) -> usize {

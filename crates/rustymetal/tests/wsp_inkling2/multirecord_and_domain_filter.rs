@@ -266,28 +266,29 @@ fn paired_jsonl_domain_buckets_flags_truncation_and_pool_cap() {
         ));
     }
     std::fs::write(&five_b, &five_lines).unwrap();
-    let r_trunc_fail = run_wsp(&[
-        "edit",
-        "--model",
-        gs,
-        "--contrastive-spans",
-        five_b.to_str().unwrap(),
-        "--target",
-        "attention",
-        "--budget",
-        "10",
-        "--cpu",
-    ]);
-    assert_eq!(r_trunc_fail.status.code(), Some(1));
-    let trunc_err = String::from_utf8_lossy(&r_trunc_fail.stderr);
-    assert!(
-        trunc_err.contains("warning: wsp edit: --budget 10 capped contrastive probing to "),
-        "expected Warn #14, got {trunc_err:?}"
-    );
-    assert!(
-        trunc_err.contains("wsp edit: domain consistency requires all 5 canonical buckets, missing "),
-        "expected missing buckets failure, got {trunc_err:?}"
-    );
+    for (budget, kept) in [("10", 0), ("19", 4)] {
+        let r_trunc_fail = run_wsp(&[
+            "edit",
+            "--model",
+            gs,
+            "--contrastive-spans",
+            five_b.to_str().unwrap(),
+            "--target",
+            "attention",
+            "--budget",
+            budget,
+            "--cpu",
+        ]);
+        assert_eq!(r_trunc_fail.status.code(), Some(1));
+        let trunc_err = String::from_utf8_lossy(&r_trunc_fail.stderr);
+        let upfront = format!("warning: wsp edit: --budget {budget} covers {kept}/5 pairs (needs --budget >= 21 for full coverage)");
+        let capped = format!("warning: wsp edit: --budget {budget} capped contrastive probing to {kept}/5 records (pass --budget >= 21 for full sweep)");
+        let missing = CANONICAL_DOMAIN_BUCKETS[kept..].join(", ");
+        assert!(trunc_err.contains(&format!("{upfront}\n{capped}\n")), "got {trunc_err:?}");
+        assert!(trunc_err.contains(&format!(
+            "wsp edit: domain consistency requires all 5 canonical buckets, missing {missing}"
+        )), "got {trunc_err:?}");
+    }
 
     // Round-robin bucket selection picks 1 per bucket in UTF-8 order before taking second rounds.
     let rr_buckets: Vec<Option<&str>> = vec![
@@ -570,6 +571,7 @@ fn locator_t0_multirecord_5bucket_collinearity_and_e2e_cli() {
         "attention",
         "--layer",
         "2",
+        "--allow-looped-layer",
         "--min-domain-consistency",
         "0.0",
         "--budget",
@@ -585,6 +587,9 @@ fn locator_t0_multirecord_5bucket_collinearity_and_e2e_cli() {
         "paired 5-bucket wsp edit failed:\nstderr: {}",
         String::from_utf8_lossy(&r_e2e.stderr)
     );
+    assert!(String::from_utf8_lossy(&r_e2e.stderr).contains(
+        "warning: wsp edit: --layer 2 is inside 3x-looped core L2..L3; recurrent amplification may occur"
+    ));
     let doc = json::parse_bytes(&std::fs::read(out_e2e.join("edits.json")).unwrap()).unwrap();
     assert_eq!(doc.get("target_layer").and_then(Json::as_u64), Some(2));
     assert_eq!(doc.get("contrastive_records_used").and_then(Json::as_u64), Some(5));
