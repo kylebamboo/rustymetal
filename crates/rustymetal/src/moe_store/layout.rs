@@ -136,6 +136,59 @@ impl ComponentSpec {
     }
 }
 
+/// One appended read-only MoE extent segment (`expert_start..expert_start + expert_count`)
+/// backed by its own `PreadFile` + `F_NOCACHE` blob.
+#[derive(Clone)]
+pub struct VirtualExpertSegment {
+    pub expert_start: usize,
+    pub expert_count: usize,
+    pub source_id: usize,
+    pub tensor_data_offset: u64,
+    pub expert_file_stride_bytes: usize,
+    pub expert_inner_offset_bytes: usize,
+    pub spec: ComponentSpec,
+    pub raw_dense_dtype: Option<Dtype>,
+    pub blob: Arc<dyn RandomAccessBlob>,
+}
+
+impl VirtualExpertSegment {
+    pub fn expert_file_offset(&self, local_expert: usize) -> Option<u64> {
+        if local_expert >= self.expert_count {
+            return None;
+        }
+        let base = (local_expert as u64).checked_mul(self.expert_file_stride_bytes as u64)?;
+        self.tensor_data_offset
+            .checked_add(base)?
+            .checked_add(self.expert_inner_offset_bytes as u64)
+    }
+
+    pub fn needs_dense_cast(&self) -> bool {
+        self.raw_dense_dtype.is_some_and(|rd| OffloadWeightFormat::Dense(rd) != self.spec.format)
+    }
+}
+
+/// Resolved `(blob, source_id, file_offset, local_expert, spec, raw_dense_dtype)` for one virtual
+/// expert ID (`O(1)` Core / `O(log M)` appended extent segments).
+#[derive(Clone, Copy)]
+pub struct ResolvedExpertSource<'a> {
+    pub source_id: usize,
+    pub tensor_data_offset: u64,
+    pub expert_file_stride_bytes: usize,
+    pub expert_inner_offset_bytes: usize,
+    pub local_expert: usize,
+    pub file_offset: u64,
+    pub spec: ComponentSpec,
+    pub nvfp4_scales: Option<&'a Nvfp4Scales>,
+    pub raw_dense_dtype: Option<Dtype>,
+    pub blob: &'a Arc<dyn RandomAccessBlob>,
+}
+
+impl ResolvedExpertSource<'_> {
+    pub fn needs_dense_cast(&self) -> bool {
+        self.raw_dense_dtype.is_some_and(|rd| OffloadWeightFormat::Dense(rd) != self.spec.format)
+    }
+}
+
 #[derive(Clone)]
 pub struct ComponentSource {
     pub role: ComponentRole,
@@ -148,12 +201,100 @@ pub struct ComponentSource {
     /// On-disk float dtype when a dense expert must be cast on load (`None` = identical to `spec.format`).
     pub raw_dense_dtype: Option<Dtype>,
     pub blob: Arc<dyn RandomAccessBlob>,
+    /// Sorted contiguous virtual expert segments appended by mounted `.extent.gguf` sidecars.
+    pub extent_segments: Vec<VirtualExpertSegment>,
 }
 
 impl ComponentSource {
+    /// Number of Core experts preceding the first extent segment (`None` if no extent segments).
+    pub fn core_expert_limit(&self) -> Option<usize> {
+        self.extent_segments.first().map(|s| s.expert_start)
+    }
+
+    /// Resolve virtual expert `expert` in `O(1)` for Core and `O(log M)` for appended extents.
+    pub fn resolve_expert(&self, expert: u16) -> Option<ResolvedExpertSource<'_>> {
+        let e = usize::from(expert);
+        let core_end = self.extent_segments.first().map_or(usize::MAX, |s| s.expert_start);
+        if e < core_end {
+            let base = u64::from(expert).checked_mul(self.expert_file_stride_bytes as u64)?;
+            let file_offset = self
+                .tensor_data_offset
+                .checked_add(base)?
+                .checked_add(self.expert_inner_offset_bytes as u64)?;
+            return Some(ResolvedExpertSource {
+                source_id: self.source_id,
+                tensor_data_offset: self.tensor_data_offset,
+                expert_file_stride_bytes: self.expert_file_stride_bytes,
+                expert_inner_offset_bytes: self.expert_inner_offset_bytes,
+                local_expert: e,
+                file_offset,
+                spec: self.spec,
+                nvfp4_scales: self.nvfp4_scales.as_ref(),
+                raw_dense_dtype: self.raw_dense_dtype,
+                blob: &self.blob,
+            });
+        }
+        let idx = self
+            .extent_segments
+            .binary_search_by(|seg| {
+                if e < seg.expert_start {
+                    std::cmp::Ordering::Greater
+                } else if e >= seg.expert_start.saturating_add(seg.expert_count) {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()?;
+        let seg = &self.extent_segments[idx];
+        let local_expert = e - seg.expert_start;
+        let file_offset = seg.expert_file_offset(local_expert)?;
+        Some(ResolvedExpertSource {
+            source_id: seg.source_id,
+            tensor_data_offset: seg.tensor_data_offset,
+            expert_file_stride_bytes: seg.expert_file_stride_bytes,
+            expert_inner_offset_bytes: seg.expert_inner_offset_bytes,
+            local_expert,
+            file_offset,
+            spec: seg.spec,
+            nvfp4_scales: None,
+            raw_dense_dtype: seg.raw_dense_dtype,
+            blob: &seg.blob,
+        })
+    }
+
     pub fn expert_file_offset(&self, expert: u16) -> Option<u64> {
-        let base = u64::from(expert).checked_mul(self.expert_file_stride_bytes as u64)?;
-        self.tensor_data_offset.checked_add(base)?.checked_add(self.expert_inner_offset_bytes as u64)
+        self.resolve_expert(expert).map(|r| r.file_offset)
+    }
+
+    pub fn append_extent_segment(&mut self, seg: VirtualExpertSegment) -> Result<(), MoeStoreError> {
+        if seg.expert_count == 0 || !seg.spec.validate() {
+            return Err(MoeStoreError::InvalidComponentBytes);
+        }
+        if seg.spec != self.spec {
+            return Err(MoeStoreError::ComponentStrideMismatch {
+                expected_qs: self.spec.arena_qs_expert_bytes,
+                expected_meta: self.spec.arena_meta_expert_bytes,
+            });
+        }
+        let end = seg
+            .expert_start
+            .checked_add(seg.expert_count)
+            .ok_or(MoeStoreError::ArithmeticOverflow)?;
+        if end > crate::moe::MAX_EXPERTS || end > usize::from(u16::MAX) {
+            return Err(MoeStoreError::ArithmeticOverflow);
+        }
+        if let Some(last) = self.extent_segments.last() {
+            let expected_start = last
+                .expert_start
+                .checked_add(last.expert_count)
+                .ok_or(MoeStoreError::ArithmeticOverflow)?;
+            if seg.expert_start != expected_start {
+                return Err(MoeStoreError::InvalidComponentBytes);
+            }
+        }
+        self.extent_segments.push(seg);
+        Ok(())
     }
 
     pub fn needs_dense_cast(&self) -> bool {

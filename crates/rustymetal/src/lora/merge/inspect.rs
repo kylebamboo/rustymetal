@@ -335,7 +335,7 @@ impl LlamaModel {
                                 }
                             }
                             Experts::Quantized { bits, .. } => *mlx_bits = Some(*bits),
-                            Experts::Gguf { .. } | Experts::Offloaded(_) => *has_gguf = true,
+                            Experts::Gguf { .. } | Experts::Offloaded(_) | Experts::Split(_) => *has_gguf = true,
                         }
                     }
                     if let Some(sh) = &m.shared {
@@ -404,7 +404,7 @@ impl LlamaModel {
                                 }
                             }
                             Experts::Quantized { bits, .. } => mlx_bits = Some(*bits),
-                            Experts::Gguf { .. } | Experts::Offloaded(_) => has_gguf = true,
+                            Experts::Gguf { .. } | Experts::Offloaded(_) | Experts::Split(_) => has_gguf = true,
                         }
                     }
                 }

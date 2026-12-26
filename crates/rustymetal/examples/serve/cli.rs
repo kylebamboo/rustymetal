@@ -69,6 +69,9 @@ advanced / research options:
                                    with a `lora` field; see docs/CLI_REFERENCE.md
   --lora-scaled PATH:SCALE[,...]   Load a LoRA adapter with a global default scale
   --lora-init-without-apply        Load all adapters with global scale 0
+  --extent PATH                    Mount a sealed MoE .extent.gguf sidecar (repeatable; single-model only)
+  --extent-dir DIR                 Mount all *.extent.gguf files from DIR in lexical order (repeatable)
+  --mount-staging DIR              Mount a live .extent.open/ staging directory read-only (requires --slots 1)
   --control-vector FILE            Add a llama.cpp GGUF control vector (repeatable)
   --control-vector-scaled FILE:S   Add a control vector scaled by S
   --control-vector-layer-range A B Apply control vectors to layers A..=B only (needs --control-vector*)
@@ -425,6 +428,7 @@ pub(super) fn build_model_id(
     if let Some(p) = cfg.loop_passes {
         id.push_str(&format!(";loop_passes={p}"));
     }
+    rustymetal::serve::extent::fold_extent_identity(&mut id, cfg.mounted_extents.as_ref());
     id
 }
 
@@ -543,6 +547,67 @@ pub(super) fn resolve_sidecar_path(
         cfg.draft_head = draft.take().map(Into::into);
     }
     Ok(())
+}
+
+/// Validate Slice 1 extent CLI conflicts and exit `2` on violation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_extent_cli(
+    args: &rustymetal::extent::ExtentCliArgs,
+    has_mc: bool,
+    has_multi: bool,
+    cfg: &rustymetal::serve::ServeConfig,
+    slots_auto: bool,
+) {
+    if let Err(msg) = rustymetal::extent::cli::validate_serve_conflicts(
+        args, has_mc, has_multi, !cfg.lora.is_empty(), cfg.lora_init_without_apply,
+        cfg.mtp_draft_k, cfg.mtp_model.is_some(), cfg.slots, slots_auto,
+    ) {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
+}
+
+pub(super) fn parse_extent_cli(name: &str, val: String, out: &mut rustymetal::extent::ExtentCliArgs) {
+    if let Err(msg) = rustymetal::extent::cli::parse_extent_flag(name, val, out) {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
+}
+
+pub(super) fn apply_low_mem_defaults(
+    model: &rustymetal::nn::LlamaModel,
+    cfg: &mut rustymetal::serve::ServeConfig,
+    attn: &mut Option<rustymetal::AttnImpl>,
+    explicit_prefill_chunk: bool,
+) {
+    use rustymetal::serve::config::ExplicitServeOverrides;
+    if !explicit_prefill_chunk {
+        cfg.prefill_chunk = 512;
+    }
+    if cfg.rewind_slots.is_none() {
+        cfg.rewind_slots = Some(rustymetal::serve::LOW_MEM_REWIND_SLOTS);
+    }
+    if cfg.rewind_budget_mib.is_none() {
+        cfg.rewind_budget_mib = Some(rustymetal::serve::LOW_MEM_REWIND_BUDGET_MIB);
+    }
+    if attn.is_none() && model.low_mem_flash() {
+        *attn = Some(rustymetal::AttnImpl::Flash);
+    }
+    cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
+    let prelim_attn = attn.unwrap_or(rustymetal::AttnImpl::Exact);
+    if cfg.kv_config.quant.is_none()
+        && cfg.kv_config.store_dtype.is_none()
+        && !cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT)
+        && !(prelim_attn == rustymetal::AttnImpl::Flash && cfg.kv_config.window.is_some())
+    {
+        let probe = rustymetal::kvcache::KvCacheConfig {
+            quant: Some(rustymetal::kvcache::KvQuant::Q8),
+            ..cfg.kv_config
+        };
+        if model.new_cache_with(probe).is_ok() {
+            cfg.kv_config.quant = Some(rustymetal::kvcache::KvQuant::Q8);
+        }
+    }
 }
 
 pub(super) fn run_single_server(

@@ -282,12 +282,12 @@ fn nemochonk_ssd_moe_offload_cpu_refusals_and_overlap() {
             ComponentSource {
                 role: ComponentRole::Up, source_id: 0, tensor_data_offset: 0,
                 expert_file_stride_bytes: 32, expert_inner_offset_bytes: 0,
-                spec: s_short, nvfp4_scales: None, raw_dense_dtype: None, blob: trunc_blob.clone(),
+                spec: s_short, nvfp4_scales: None, raw_dense_dtype: None, blob: trunc_blob.clone(), extent_segments: Vec::new(),
             },
             ComponentSource {
                 role: ComponentRole::Down, source_id: 0, tensor_data_offset: 0,
                 expert_file_stride_bytes: 32, expert_inner_offset_bytes: 0,
-                spec: s_short, nvfp4_scales: None, raw_dense_dtype: None, blob: trunc_blob,
+                spec: s_short, nvfp4_scales: None, raw_dense_dtype: None, blob: trunc_blob, extent_segments: Vec::new(),
             },
         ],
     };
@@ -339,12 +339,12 @@ fn nemochonk_ssd_moe_offload_cpu_refusals_and_overlap() {
                     ComponentSource {
                         role: ComponentRole::Up, source_id: i * 2, tensor_data_offset: 0,
                         expert_file_stride_bytes: s_up.raw_expert_bytes, expert_inner_offset_bytes: 0,
-                        spec: s_up, nvfp4_scales: None, raw_dense_dtype: None, blob: b_up,
+                        spec: s_up, nvfp4_scales: None, raw_dense_dtype: None, blob: b_up, extent_segments: Vec::new(),
                     },
                     ComponentSource {
                         role: ComponentRole::Down, source_id: i * 2 + 1, tensor_data_offset: 0,
                         expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0,
-                        spec: s_dn, nvfp4_scales: None, raw_dense_dtype: None, blob: b_dn,
+                        spec: s_dn, nvfp4_scales: None, raw_dense_dtype: None, blob: b_dn, extent_segments: Vec::new(),
                     },
                 ],
             });

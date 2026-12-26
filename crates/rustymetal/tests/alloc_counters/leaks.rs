@@ -128,9 +128,9 @@ fn graphs_buffers_and_host_memory_are_released() {
                             num_experts: e,
                             top_k,
                             components: vec![
-                                ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-                                ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-                                ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&f_dn), source_id: 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                                ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                                ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                                ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&f_dn), source_id: 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
                             ],
                         })
                         .collect();
@@ -392,4 +392,37 @@ fn multimodal_text_video_audio_20_rounds_zero_leak_and_zero_kv() {
     assert_eq!(alloc::cached_bytes(), 0, "multimodal pooled cache not drained");
     assert_eq!(kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed), 0, "multimodal HostMem leaked");
     assert_eq!(kernels::metal::HOSTMEM_MAPPED_LIVE.load(std::sync::atomic::Ordering::Relaxed), 0, "multimodal mapped HostMem leaked");
+}
+
+#[test]
+fn extent_split_bucket_and_collapse_drop_releases_metal_buffers() {
+    use rustymetal::moe::{Experts, SplitExperts, combine_experts};
+    use rustymetal::{Dtype, MatmulImpl};
+
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    alloc::clear_cache();
+    let base_live_bytes = alloc::live_bytes();
+    {
+        let (e_core, e_ext, n, k, t, top_k) = (4usize, 2usize, 16usize, 32usize, 3usize, 2usize);
+        let core_w = Array::from_slice(&vec![0.05f32; e_core * n * k], &[e_core, n, k], Device::Gpu).unwrap();
+        let ext_f32 = Array::from_slice(&vec![0.07f32; e_ext * n * k], &[e_ext, n, k], Device::Gpu).unwrap();
+        let ext_bf16 = ext_f32.try_astype(Dtype::BF16).unwrap();
+        let x = Array::from_slice(&vec![0.1f32; t * top_k * k], &[t, top_k, k], Device::Gpu).unwrap();
+        let idx = Array::from_indices(&[0u32, 3, 2, 4, 4, 5], &[t, top_k], Device::Gpu).unwrap();
+
+        let split = SplitExperts::new(Experts::Dense { w: core_w.clone() }, Experts::Dense { w: ext_bf16 }, Device::Gpu).unwrap();
+        let y_split = split.forward_with(&x, &idx, MatmulImpl::Exact).unwrap().to_vec().unwrap();
+        assert!(y_split.iter().all(|v| v.is_finite()));
+
+        let (collapsed, ok) = combine_experts(Experts::Dense { w: core_w }, Experts::Dense { w: ext_f32 }, Device::Gpu).unwrap();
+        assert!(ok);
+        let y_one = collapsed.forward_with(&x, &idx, MatmulImpl::Exact).unwrap().to_vec().unwrap();
+        assert!(y_one.iter().all(|v| v.is_finite()));
+    }
+    assert_eq!(live_nodes(), 0, "extent graph nodes leaked");
+    assert_eq!(alloc::live_buffers(), 0, "extent Metal/array buffers leaked");
+    assert_eq!(alloc::live_bytes(), base_live_bytes, "extent live_bytes delta != 0");
+    alloc::clear_cache();
+    assert_eq!(alloc::cached_bytes(), 0, "extent pooled cache not drained");
+    assert_eq!(kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed), 0, "extent HostMem leaked");
 }

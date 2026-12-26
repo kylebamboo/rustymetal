@@ -66,6 +66,7 @@ pub enum Experts {
     Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32 },
     Gguf { w: GgufWeight },
     Offloaded(crate::moe_store::OffloadedExpert),
+    Split(super::SplitExperts),
 }
 
 impl Experts {
@@ -174,11 +175,7 @@ impl Experts {
                 dn.shape()
             )));
         }
-        // A fused tensor mapped from the weight file stays where it is: the gate and up ranges
-        // are zero-copy strided views of the one `[E, 2*I, D]` window (members are row-major
-        // per slice, and `GatherMatmul` forward + VJP accept arbitrary 3-D strides), so the
-        // two `[E, I, D]` arrays cost no anonymous copy. Non-mapped tensors keep the one-shot
-        // contiguous copies.
+        // A fused mapped tensor stays in place as zero-copy strided gate/up views; non-mapped tensors copy once.
         let (gate, up, down) = if gu.is_mapped_weight() && dn.is_mapped_weight() {
             (gu.try_slice(1, 0, im)?, gu.try_slice(1, im, gi2)?, dn.clone())
         } else {
@@ -198,6 +195,7 @@ impl Experts {
             Experts::Quantized { wq, scales, biases, .. } => vec![wq.clone(), scales.clone(), biases.clone()],
             Experts::Gguf { w } => w.distinct_planes().into_iter().cloned().collect(),
             Experts::Offloaded(_) => Vec::new(),
+            Experts::Split(s) => s.arrays(),
         }
     }
 
@@ -207,6 +205,7 @@ impl Experts {
             Experts::Quantized { wq, .. } => wq.shape()[0],
             Experts::Gguf { w } => w.shape()[0],
             Experts::Offloaded(h) => h.num_experts,
+            Experts::Split(s) => s.num_experts(),
         }
     }
 
@@ -216,6 +215,7 @@ impl Experts {
             Experts::Quantized { wq, scales, group, .. } => (wq.shape()[1], scales.shape()[2] * group),
             Experts::Gguf { w } => (w.shape()[1], w.shape()[2]),
             Experts::Offloaded(h) => (h.rows, h.cols),
+            Experts::Split(s) => s.dims(),
         }
     }
 
@@ -233,6 +233,7 @@ impl Experts {
             Experts::Quantized { wq, scales, biases, group, bits } => x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits),
             Experts::Gguf { w } => mm.gather_gguf_matmul(x, idx, w),
             Experts::Offloaded(_) => Err(Error::Internal("offloaded Experts require moe_store dispatch".into())),
+            Experts::Split(s) => s.forward_with(x, idx, mm),
         }
     }
 }
@@ -594,6 +595,7 @@ impl SparseMoe {
         let h = x.try_reshape(&[t, d])?;
         let dt = h.dtype();
         let (logits, sh_gate_raw) = if t <= 64
+            && !crate::grad::is_tracing()
             && let Some(s) = &self.shared
             && let Some(g) = &s.gate
             && let Some(fused) = lookup_router_shared_gate(&self.router, g)

@@ -30,7 +30,11 @@ pub fn fuse_adapter_into(dir: impl AsRef<std::path::Path>, model: &mut LlamaMode
 }
 
 fn inline_mtp_legal(args: &cli::GenerateArgs) -> bool {
-    args.adapter.is_none() && args.fuse_adapter.is_none() && args.draft_model_path.is_none() && args.draft_head_path.is_none()
+    args.adapter.is_none()
+        && args.fuse_adapter.is_none()
+        && args.draft_model_path.is_none()
+        && args.draft_head_path.is_none()
+        && args.extents.is_empty()
 }
 
 fn apply_generate_tuned_spec(args: &mut cli::GenerateArgs, knobs: &TunedServeKnobs) -> (bool, Vec<String>) {
@@ -191,6 +195,20 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             )?;
         }
     }
+    let _mounted_extents = if !parsed.extents.is_empty() {
+        let mounted = rustymetal::extent::mount_extents_onto_model(
+            &mut model, dir, &parsed.extents, 1, None,
+        )?;
+        for w in &mounted.warnings {
+            eprintln!("{w}");
+        }
+        for info in &mounted.infos {
+            eprintln!("{info}");
+        }
+        Some(mounted)
+    } else {
+        None
+    };
     if let Some(a) = &parsed.adapter && (parsed.draft_head_path.is_none() || parsed.wsp_patch.is_none()) {
         rustymetal::lora::LoraAdapter::load_into(a, &mut model)?;
     }

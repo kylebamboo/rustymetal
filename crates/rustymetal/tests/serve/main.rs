@@ -12,6 +12,7 @@ mod api_input_boundaries;
 mod batch_decode;
 mod core;
 mod embed;
+mod extent_props;
 mod harmony;
 mod ingress;
 mod logprobs;

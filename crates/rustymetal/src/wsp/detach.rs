@@ -595,6 +595,10 @@ fn account_experts_quant(
             *logical_quant =
                 logical_quant.saturating_add(shape_product_u64(&[h.num_experts, h.rows, h.cols]));
         }
+        Experts::Split(s) => {
+            account_experts_quant(&s.core, skip_ids, seen_logical, logical_quant);
+            account_experts_quant(&s.extra, skip_ids, seen_logical, logical_quant);
+        }
     }
 }
 

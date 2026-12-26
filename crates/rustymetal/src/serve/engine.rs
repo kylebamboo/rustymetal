@@ -294,6 +294,8 @@ pub struct SharedScheduler {
     kv_quant: std::sync::OnceLock<String>,
     /// Configured serving profile reported by `GET /props`.
     profile: std::sync::OnceLock<super::profile::ServeProfile>,
+    /// Mounted MoE extents / staging summary reported by `GET /props`.
+    mounted_extents: std::sync::OnceLock<crate::extent::MountedExtentSummary>,
     /// Opaque owner ID scoping `rustymetal:model_radix_trunk_*` metrics to this model instance.
     radix_owner_id: u64,
 }
@@ -371,6 +373,7 @@ impl SharedScheduler {
             default_embed_pooling: std::sync::OnceLock::new(),
             kv_quant: std::sync::OnceLock::new(),
             profile: std::sync::OnceLock::new(),
+            mounted_extents: std::sync::OnceLock::new(),
             radix_owner_id: crate::kvcache::next_radix_trunk_owner_id(),
         })
     }
@@ -400,6 +403,10 @@ impl SharedScheduler {
     pub(crate) fn kv_quant(&self) -> &str { self.kv_quant.get().map_or("none", String::as_str) }
     pub(crate) fn set_profile(&self, p: super::profile::ServeProfile) { let _ = self.profile.set(p); }
     pub(crate) fn profile(&self) -> super::profile::ServeProfile { self.profile.get().copied().unwrap_or(super::profile::ServeProfile::Auto) }
+    pub(crate) fn set_mounted_extents(&self, e: Option<crate::extent::MountedExtentSummary>) {
+        if let Some(s) = e { let _ = self.mounted_extents.set(s); }
+    }
+    pub(crate) fn mounted_extents(&self) -> Option<&crate::extent::MountedExtentSummary> { self.mounted_extents.get() }
 
     /// Enable image input (first call wins).
     pub fn set_vision(&self, v: VisionFront) {

@@ -94,20 +94,20 @@ pub fn load_expert_into_slices(
     layer: u16, expert: u16, comp_idx: usize, src: &ComponentSource,
     raw_scratch: &mut Vec<u8>, qs_dst: &mut [u8], meta_dst: &mut [u8],
 ) -> Result<(), MoeStoreError> {
-    let offset = src.expert_file_offset(expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
-    if src.spec.format.is_verbatim_single_plane() && !src.needs_dense_cast() {
-        src.blob
-            .read_exact_at(offset, qs_dst)
-            .map_err(|e| super::map_blob_io_err(src.blob.as_ref(), src.source_id, offset, qs_dst.len(), e))?;
+    let r = src.resolve_expert(expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
+    if r.spec.format.is_verbatim_single_plane() && !r.needs_dense_cast() {
+        r.blob
+            .read_exact_at(r.file_offset, qs_dst)
+            .map_err(|e| super::map_blob_io_err(r.blob.as_ref(), r.source_id, r.file_offset, qs_dst.len(), e))?;
         return Ok(());
     }
-    raw_scratch.resize(src.spec.raw_expert_bytes, 0);
-    src.blob
-        .read_exact_at(offset, raw_scratch)
-        .map_err(|e| super::map_blob_io_err(src.blob.as_ref(), src.source_id, offset, raw_scratch.len(), e))?;
+    raw_scratch.resize(r.spec.raw_expert_bytes, 0);
+    r.blob
+        .read_exact_at(r.file_offset, raw_scratch)
+        .map_err(|e| super::map_blob_io_err(r.blob.as_ref(), r.source_id, r.file_offset, raw_scratch.len(), e))?;
     repack_expert_bytes_with_cast(
-        src.spec, src.raw_dense_dtype, raw_scratch, usize::from(expert),
-        src.nvfp4_scales.as_ref(), qs_dst, meta_dst,
+        r.spec, r.raw_dense_dtype, raw_scratch, r.local_expert,
+        r.nvfp4_scales, qs_dst, meta_dst,
     )
     .map_err(|msg| MoeStoreError::RepackFailure { layer, expert, comp_idx, msg })
 }
@@ -120,22 +120,22 @@ pub fn load_split_gate_up_pair(
     raw_scratch: &mut Vec<u8>, gate_qs: &mut [u8], gate_meta: &mut [u8],
     up_qs: &mut [u8], up_meta: &mut [u8],
 ) -> Result<(), MoeStoreError> {
-    let half = gate_src.spec.raw_expert_bytes;
-    let total = half.checked_add(up_src.spec.raw_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
-    let offset = gate_src.expert_file_offset(expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
+    let g = gate_src.resolve_expert(expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
+    let u = up_src.resolve_expert(expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
+    let half = g.spec.raw_expert_bytes;
+    let total = half.checked_add(u.spec.raw_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
     raw_scratch.resize(total, 0);
-    gate_src
-        .blob
-        .read_exact_at(offset, raw_scratch)
-        .map_err(|e| super::map_blob_io_err(gate_src.blob.as_ref(), gate_src.source_id, offset, raw_scratch.len(), e))?;
+    g.blob
+        .read_exact_at(g.file_offset, raw_scratch)
+        .map_err(|e| super::map_blob_io_err(g.blob.as_ref(), g.source_id, g.file_offset, raw_scratch.len(), e))?;
     repack_expert_bytes_with_cast(
-        gate_src.spec, gate_src.raw_dense_dtype, &raw_scratch[..half], usize::from(expert),
-        gate_src.nvfp4_scales.as_ref(), gate_qs, gate_meta,
+        g.spec, g.raw_dense_dtype, &raw_scratch[..half], g.local_expert,
+        g.nvfp4_scales, gate_qs, gate_meta,
     )
     .map_err(|msg| MoeStoreError::RepackFailure { layer, expert, comp_idx: 0, msg })?;
     repack_expert_bytes_with_cast(
-        up_src.spec, up_src.raw_dense_dtype, &raw_scratch[half..total], usize::from(expert),
-        up_src.nvfp4_scales.as_ref(), up_qs, up_meta,
+        u.spec, u.raw_dense_dtype, &raw_scratch[half..total], u.local_expert,
+        u.nvfp4_scales, up_qs, up_meta,
     )
     .map_err(|msg| MoeStoreError::RepackFailure { layer, expert, comp_idx: 1, msg })
 }

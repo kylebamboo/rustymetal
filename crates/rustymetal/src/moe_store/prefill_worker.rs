@@ -3,8 +3,8 @@
 
 #![deny(unsafe_code)]
 
-use super::format_ops::is_coalesced_split_gate_up;
-use super::layout::{ComponentSource, METAL_BUFFER_OFFSET_ALIGN, PhysicalMoeLayerDesc};
+use super::format_ops::is_coalesced_split_gate_up_resolved;
+use super::layout::{ComponentSource, METAL_BUFFER_OFFSET_ALIGN, PhysicalMoeLayerDesc, ResolvedExpertSource};
 use super::repack::repack_expert_bytes_with_cast;
 use super::MoeStoreError;
 use std::sync::{Arc, Condvar, Mutex};
@@ -72,10 +72,10 @@ pub(super) fn compute_layer_plane_offsets(
 
 #[allow(clippy::too_many_arguments)]
 fn write_expert_into_packed(
-    phys_layer: u16, comp_idx: usize, e: usize, src: &ComponentSource, raw_e: &[u8],
+    phys_layer: u16, comp_idx: usize, e: usize, resolved: &ResolvedExpertSource<'_>, raw_e: &[u8],
     q_off: usize, m_off: usize, dst: &mut [u8],
 ) -> Result<(), MoeStoreError> {
-    let spec = src.spec;
+    let spec = resolved.spec;
     let q0 = q_off + e * spec.arena_qs_expert_bytes;
     let q1 = q0 + spec.arena_qs_expert_bytes;
     if spec.arena_meta_expert_bytes > 0 {
@@ -84,73 +84,122 @@ fn write_expert_into_packed(
         if q1 > dst.len() || m1 > dst.len() { return Err(MoeStoreError::ArenaBufferTooSmall); }
         let (left, right) = dst.split_at_mut(m0);
         repack_expert_bytes_with_cast(
-            spec, src.raw_dense_dtype, raw_e, e, src.nvfp4_scales.as_ref(), &mut left[q0..q1], &mut right[..m1 - m0],
+            spec, resolved.raw_dense_dtype, raw_e, resolved.local_expert, resolved.nvfp4_scales,
+            &mut left[q0..q1], &mut right[..m1 - m0],
         )
     } else {
         if q1 > dst.len() { return Err(MoeStoreError::ArenaBufferTooSmall); }
-        repack_expert_bytes_with_cast(spec, src.raw_dense_dtype, raw_e, e, src.nvfp4_scales.as_ref(), &mut dst[q0..q1], &mut [])
+        repack_expert_bytes_with_cast(
+            spec, resolved.raw_dense_dtype, raw_e, resolved.local_expert, resolved.nvfp4_scales,
+            &mut dst[q0..q1], &mut [],
+        )
     }
     .map_err(|msg| MoeStoreError::RepackFailure { layer: phys_layer, expert: e as u16, comp_idx, msg })
 }
 
-/// Load & repack all `num_experts` of `components` into `dst` at `plane_offsets`.
+fn segment_ranges(src: &ComponentSource, num_experts: usize) -> Vec<(usize, usize)> {
+    let core_end = src.core_expert_limit().unwrap_or(num_experts).min(num_experts);
+    let mut ranges = Vec::with_capacity(1 + src.extent_segments.len());
+    if core_end > 0 {
+        ranges.push((0, core_end));
+    }
+    for seg in &src.extent_segments {
+        let start = seg.expert_start.min(num_experts);
+        let end = seg.expert_start.saturating_add(seg.expert_count).min(num_experts);
+        if start < end {
+            ranges.push((start, end));
+        }
+    }
+    ranges
+}
+
+/// Load & repack all `num_experts` of `components` into `dst` at `plane_offsets`, streaming
+/// `[Core; extent_segments]` per component with per-segment coalesced `gate_up` detection.
 pub(super) fn load_layer_into_packed_buf(
     phys_layer: u16, num_experts: usize, components: &[ComponentSource],
     plane_offsets: &[(usize, usize)], dst: &mut [u8], raw_scratch: &mut Vec<u8>,
 ) -> Result<(), MoeStoreError> {
-    let coalesced_gu = components.len() >= 2 && is_coalesced_split_gate_up(&components[0], &components[1]);
+    let seg_is_coalesced = |start: usize, end: usize| -> bool {
+        if components.len() < 2 || start >= end {
+            return false;
+        }
+        let (Some(g0), Some(u0)) = (components[0].resolve_expert(start as u16), components[1].resolve_expert(start as u16)) else {
+            return false;
+        };
+        let (Some(gl), Some(ul)) = (components[0].resolve_expert((end - 1) as u16), components[1].resolve_expert((end - 1) as u16)) else {
+            return false;
+        };
+        is_coalesced_split_gate_up_resolved(&g0, &u0)
+            && is_coalesced_split_gate_up_resolved(&gl, &ul)
+            && g0.source_id == gl.source_id
+            && g0.tensor_data_offset == gl.tensor_data_offset
+    };
     for (comp_idx, (src, &(q_off, m_off))) in components.iter().zip(plane_offsets).enumerate() {
-        if coalesced_gu && comp_idx == 1 { continue; }
-        if coalesced_gu && comp_idx == 0 {
-            let (g_src, u_src) = (&components[0], &components[1]);
-            let (uq_off, um_off) = plane_offsets[1];
-            let (half, stride) = (g_src.spec.raw_expert_bytes, g_src.expert_file_stride_bytes);
-            let chunk_cap = num_experts.clamp(1, PREFILL_RAW_CHUNK_EXPERTS);
-            let mut exp_base = 0_usize;
-            while exp_base < num_experts {
-                let count = (num_experts - exp_base).min(chunk_cap);
-                let chunk_bytes = count.checked_mul(stride).ok_or(MoeStoreError::ArithmeticOverflow)?;
+        for (seg_start, seg_end) in segment_ranges(src, num_experts) {
+            let coalesced = seg_is_coalesced(seg_start, seg_end);
+            if coalesced && comp_idx == 1 { continue; }
+            if coalesced && comp_idx == 0 {
+                let (g_src, u_src) = (&components[0], &components[1]);
+                let (uq_off, um_off) = plane_offsets[1];
+                let seg_len = seg_end - seg_start;
+                let g0 = g_src.resolve_expert(seg_start as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                let (half, stride) = (g0.spec.raw_expert_bytes, g0.expert_file_stride_bytes);
+                let chunk_cap = seg_len.clamp(1, PREFILL_RAW_CHUNK_EXPERTS);
+                let mut exp_base = seg_start;
+                while exp_base < seg_end {
+                    let count = (seg_end - exp_base).min(chunk_cap);
+                    let chunk_bytes = count.checked_mul(stride).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                    raw_scratch.resize(chunk_bytes, 0);
+                    let gb = g_src.resolve_expert(exp_base as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                    gb.blob.read_exact_at(gb.file_offset, raw_scratch).map_err(|e| {
+                        super::map_blob_io_err(gb.blob.as_ref(), gb.source_id, gb.file_offset, raw_scratch.len(), e)
+                    })?;
+                    for i in 0..count {
+                        let e = exp_base + i;
+                        let base = i * stride;
+                        let gr = g_src.resolve_expert(e as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                        let ur = u_src.resolve_expert(e as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                        write_expert_into_packed(phys_layer, 0, e, &gr, &raw_scratch[base..base + half], q_off, m_off, dst)?;
+                        write_expert_into_packed(phys_layer, 1, e, &ur, &raw_scratch[base + half..base + stride], uq_off, um_off, dst)?;
+                    }
+                    exp_base += count;
+                }
+                continue;
+            }
+            let r0 = src.resolve_expert(seg_start as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
+            let spec = r0.spec;
+            let seg_len = seg_end - seg_start;
+            let contiguous = r0.expert_file_stride_bytes == spec.raw_expert_bytes && r0.expert_inner_offset_bytes == 0;
+            if spec.format.is_verbatim_single_plane() && !r0.needs_dense_cast() && contiguous {
+                let start_off = q_off
+                    .checked_add(seg_start.checked_mul(spec.arena_qs_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?)
+                    .ok_or(MoeStoreError::ArithmeticOverflow)?;
+                let total = seg_len.checked_mul(spec.arena_qs_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                let end = start_off.checked_add(total).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                if end > dst.len() { return Err(MoeStoreError::ArenaBufferTooSmall); }
+                r0.blob.read_exact_at(r0.file_offset, &mut dst[start_off..end]).map_err(|e| {
+                    super::map_blob_io_err(r0.blob.as_ref(), r0.source_id, r0.file_offset, end - start_off, e)
+                })?;
+                continue;
+            }
+            let chunk_cap = if contiguous { seg_len.clamp(1, PREFILL_RAW_CHUNK_EXPERTS) } else { 1 };
+            let mut exp_base = seg_start;
+            while exp_base < seg_end {
+                let count = (seg_end - exp_base).min(chunk_cap);
+                let chunk_bytes = count.checked_mul(spec.raw_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
                 raw_scratch.resize(chunk_bytes, 0);
-                let file_off = g_src.expert_file_offset(exp_base as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
-                g_src.blob.read_exact_at(file_off, raw_scratch).map_err(|e| {
-                    super::map_blob_io_err(g_src.blob.as_ref(), g_src.source_id, file_off, raw_scratch.len(), e)
+                let rb = src.resolve_expert(exp_base as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                rb.blob.read_exact_at(rb.file_offset, raw_scratch).map_err(|e| {
+                    super::map_blob_io_err(rb.blob.as_ref(), rb.source_id, rb.file_offset, raw_scratch.len(), e)
                 })?;
                 for i in 0..count {
                     let e = exp_base + i;
-                    let base = i * stride;
-                    write_expert_into_packed(phys_layer, 0, e, g_src, &raw_scratch[base..base + half], q_off, m_off, dst)?;
-                    write_expert_into_packed(phys_layer, 1, e, u_src, &raw_scratch[base + half..base + stride], uq_off, um_off, dst)?;
+                    let re = src.resolve_expert(e as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
+                    let raw_e = &raw_scratch[i * spec.raw_expert_bytes..(i + 1) * spec.raw_expert_bytes];
+                    write_expert_into_packed(phys_layer, comp_idx, e, &re, raw_e, q_off, m_off, dst)?;
                 }
                 exp_base += count;
             }
-            continue;
-        }
-        let spec = src.spec;
-        let contiguous = src.expert_file_stride_bytes == spec.raw_expert_bytes && src.expert_inner_offset_bytes == 0;
-        if spec.format.is_verbatim_single_plane() && !src.needs_dense_cast() && contiguous {
-            let total = num_experts.checked_mul(spec.arena_qs_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
-            let end = q_off.checked_add(total).ok_or(MoeStoreError::ArithmeticOverflow)?;
-            if end > dst.len() { return Err(MoeStoreError::ArenaBufferTooSmall); }
-            src.blob.read_exact_at(src.tensor_data_offset, &mut dst[q_off..end]).map_err(|e| {
-                super::map_blob_io_err(src.blob.as_ref(), src.source_id, src.tensor_data_offset, end - q_off, e)
-            })?;
-            continue;
-        }
-        let chunk_cap = if contiguous { num_experts.clamp(1, PREFILL_RAW_CHUNK_EXPERTS) } else { 1 };
-        let mut exp_base = 0_usize;
-        while exp_base < num_experts {
-            let count = (num_experts - exp_base).min(chunk_cap);
-            let chunk_bytes = count.checked_mul(spec.raw_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
-            raw_scratch.resize(chunk_bytes, 0);
-            let file_off = src.expert_file_offset(exp_base as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
-            src.blob.read_exact_at(file_off, raw_scratch).map_err(|e| {
-                super::map_blob_io_err(src.blob.as_ref(), src.source_id, file_off, raw_scratch.len(), e)
-            })?;
-            for i in 0..count {
-                let raw_e = &raw_scratch[i * spec.raw_expert_bytes..(i + 1) * spec.raw_expert_bytes];
-                write_expert_into_packed(phys_layer, comp_idx, exp_base + i, src, raw_e, q_off, m_off, dst)?;
-            }
-            exp_base += count;
         }
     }
     Ok(())

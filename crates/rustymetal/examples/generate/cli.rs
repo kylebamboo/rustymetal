@@ -60,6 +60,9 @@ advanced / research options:
                                    (each weight keeps its dtype; refuses quantised bases; not with --adapter or --mtp K > 0)
   --wsp-patch PATH                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 at load
   --allow-routed-experts           Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when applying --wsp-patch
+  --extent PATH                    Mount a sealed MoE .extent.gguf sidecar (repeatable)
+  --extent-dir DIR                 Mount all *.extent.gguf files from DIR in lexical order (repeatable)
+  --mount-staging DIR              Mount a live .extent.open/ staging directory read-only (LOCK_SH)
   --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
   --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
@@ -138,6 +141,7 @@ pub struct GenerateArgs {
     pub images: Vec<String>,
     pub audio: Vec<String>,
     pub offload: rustymetal::offload::OffloadOptions,
+    pub extents: rustymetal::extent::ExtentCliArgs,
     pub low_mem: bool,
     pub loop_passes: Option<usize>,
     pub dir: String,
@@ -237,6 +241,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     let mut images: Vec<String> = Vec::new();
     let mut audio: Vec<String> = Vec::new();
     let mut offload = rustymetal::offload::OffloadOptions::default();
+    let mut extents = rustymetal::extent::ExtentCliArgs::default();
     let mut low_mem = false;
     let mut loop_passes: Option<usize> = None;
     let mut explicit_tune_overrides = ExplicitServeOverrides::default();
@@ -510,6 +515,11 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                     }
                     loop_passes = Some(n);
                 }
+                _ if rustymetal::extent::cli::is_extent_flag(name.as_str()) => {
+                    let v = take_val()?;
+                    rustymetal::extent::cli::parse_extent_flag(name.as_str(), v, &mut extents)
+                        .map_err(|msg| ParseFail::Usage(Some(msg)))?;
+                }
                 _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
                     let v = take_val()?;
                     rustymetal::offload::cli::parse_offload_flag(name.as_str(), &v, &mut offload)
@@ -565,6 +575,15 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                 "--mtp cannot be combined with --draft-model (choose one speculative decoder)".into(),
             )));
         }
+    }
+    if let Err(msg) = rustymetal::extent::cli::validate_generate_conflicts(
+        &extents,
+        adapter.is_some(),
+        fuse_adapter.is_some(),
+        mtp_draft_k,
+        mtp_model.is_some(),
+    ) {
+        return Err(ParseFail::Usage(Some(msg)));
     }
     let cpu = flags.iter().any(|a| a == "--cpu");
     let no_mmap = flags.iter().any(|a| a == "--no-mmap");
@@ -659,6 +678,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
         images,
         audio,
         offload,
+        extents,
         low_mem,
         loop_passes,
         dir,

@@ -620,18 +620,18 @@ fn lookahead_staging_never_mutates_2q_directory_on_false_positives() {
                 let b_gu: Arc<dyn RandomAccessBlob> = Arc::new(MemBlob(raw_gu));
                 let b_dn: Arc<dyn RandomAccessBlob> = Arc::new(MemBlob(synth_bytes(fmt, raw_dt, e, d, inter, 200 + pl as u64)));
                 vec![
-                    ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&b_gu), source_id: pl as usize * 3 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes * 2, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt },
-                    ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: b_gu, source_id: pl as usize * 3 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes * 2, expert_inner_offset_bytes: s_gu.raw_expert_bytes, nvfp4_scales: None, raw_dense_dtype: raw_dt },
-                    ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: b_dn, source_id: pl as usize * 3 + 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt },
+                    ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&b_gu), source_id: pl as usize * 3 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes * 2, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt, extent_segments: Vec::new() },
+                    ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: b_gu, source_id: pl as usize * 3 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes * 2, expert_inner_offset_bytes: s_gu.raw_expert_bytes, nvfp4_scales: None, raw_dense_dtype: raw_dt, extent_segments: Vec::new() },
+                    ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: b_dn, source_id: pl as usize * 3 + 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt, extent_segments: Vec::new() },
                 ]
             } else {
                 let bg: Arc<dyn RandomAccessBlob> = Arc::new(MemBlob(synth_bytes(fmt, raw_dt, e, inter, d, 10 + pl as u64)));
                 let bu: Arc<dyn RandomAccessBlob> = Arc::new(MemBlob(synth_bytes(fmt, raw_dt, e, inter, d, 20 + pl as u64)));
                 let bd: Arc<dyn RandomAccessBlob> = Arc::new(MemBlob(synth_bytes(fmt, raw_dt, e, d, inter, 30 + pl as u64)));
                 vec![
-                    ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: bg, source_id: pl as usize * 3 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt },
-                    ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: bu, source_id: pl as usize * 3 + 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt },
-                    ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: bd, source_id: pl as usize * 3 + 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt },
+                    ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: bg, source_id: pl as usize * 3 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt, extent_segments: Vec::new() },
+                    ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: bu, source_id: pl as usize * 3 + 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt, extent_segments: Vec::new() },
+                    ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: bd, source_id: pl as usize * 3 + 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: raw_dt, extent_segments: Vec::new() },
                 ]
             };
             layers.push(PhysicalMoeLayerDesc { phys_layer: pl, topology: MoeTopologyKind::SplitGateUpDown, visit_count_per_forward: 1, num_experts: e, top_k, components: comps });
@@ -723,7 +723,7 @@ fn lookahead_worker_panic_no_deadlock_and_drop_joins() {
     let spec = ComponentSpec::from_format("p", OffloadWeightFormat::Dense(Dtype::BF16), 8, 8).unwrap();
     let desc_panic = PhysicalMoeLayerDesc {
         phys_layer: 1, topology: MoeTopologyKind::UpDownOnly, visit_count_per_forward: 1, num_experts: 4, top_k: 1,
-        components: vec![ComponentSource { role: ComponentRole::Down, spec, blob: Arc::new(PanicBlob(Arc::clone(&panic_entered))), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None }],
+        components: vec![ComponentSource { role: ComponentRole::Down, spec, blob: Arc::new(PanicBlob(Arc::clone(&panic_entered))), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() }],
     };
     let pool = LookaheadStagingPool::new(8 * 1024 * 1024);
     assert_eq!(pool.stage_predictions(&desc_panic, &[0]), 1);
@@ -752,7 +752,7 @@ fn lookahead_worker_panic_no_deadlock_and_drop_joins() {
     let release = Arc::new(Barrier::new(2));
     let desc_block = PhysicalMoeLayerDesc {
         phys_layer: 2, topology: MoeTopologyKind::UpDownOnly, visit_count_per_forward: 1, num_experts: 4, top_k: 1,
-        components: vec![ComponentSource { role: ComponentRole::Down, spec, blob: Arc::new(BlockingBlob { entered: Arc::clone(&entered), release: Arc::clone(&release) }), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None }],
+        components: vec![ComponentSource { role: ComponentRole::Down, spec, blob: Arc::new(BlockingBlob { entered: Arc::clone(&entered), release: Arc::clone(&release) }), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() }],
     };
     let pool2 = LookaheadStagingPool::new(8 * 1024 * 1024);
     assert_eq!(pool2.stage_predictions(&desc_block, &[0, 2]), 2);

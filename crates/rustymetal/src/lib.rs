@@ -25,6 +25,7 @@ pub mod dpo;
 pub mod embed;
 pub mod encoder;
 mod eval;
+pub mod extent;
 mod filemap;
 pub mod finetune;
 mod flash;

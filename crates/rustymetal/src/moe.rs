@@ -28,6 +28,7 @@ mod layer;
 pub(crate) mod reap_bridge;
 mod route_v3;
 pub(crate) mod router_v4;
+pub mod split;
 mod vjp;
 
 pub(crate) use cpu::{par_map, run_cpu};
@@ -35,6 +36,7 @@ pub(crate) use dispatch::{encode_gpu, try_fast_gather_gguf_clamped_relu2_op};
 pub(crate) use fast_dispatch::{is_moe_q40_decode, is_moe_q4k_decode};
 use fast_dispatch::use_fast_bucketed_moe;
 pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe, V3RoutingConfig};
+pub use split::{SplitExperts, can_collapse_homogeneous, combine_experts, experts_format_label};
 pub use route_v3::route_v3;
 pub(crate) use vjp::vjp;
 

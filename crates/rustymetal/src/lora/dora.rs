@@ -201,6 +201,9 @@ fn from_experts_slice(ex: &Experts, row_offset: usize, row_len: Option<usize>) -
         Experts::Offloaded(_) => Err(Error::Unsupported(
             "offload: DoRA base-weight norm unsupported on Rung 2/3 MoE offload; use --offload none|engram".into(),
         )),
+        Experts::Split(_) => Err(Error::Unsupported(
+            "DoRA base-weight norm is unsupported on split-bucket MoE extents".into(),
+        )),
     }
 }
 

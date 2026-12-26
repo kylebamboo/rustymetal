@@ -454,6 +454,7 @@ fn layer(blob: Arc<dyn RandomAccessBlob>, spec: ComponentSpec) -> PhysicalMoeLay
         spec,
         nvfp4_scales: None,
         raw_dense_dtype: None,
+        extent_segments: Vec::new(),
     };
     PhysicalMoeLayerDesc {
         phys_layer: 3,

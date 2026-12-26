@@ -102,8 +102,8 @@ fn make_bf16_layer(
     PhysicalMoeLayerDesc {
         phys_layer, visit_count_per_forward: 1, topology: MoeTopologyKind::FusedGateUpDown, num_experts: e, top_k,
         components: vec![
-            ComponentSource { role: ComponentRole::GateUp, spec: s_gu, blob: blob_g, source_id: usize::from(phys_layer) * 2 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-            ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: blob_d, source_id: usize::from(phys_layer) * 2 + 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+            ComponentSource { role: ComponentRole::GateUp, spec: s_gu, blob: blob_g, source_id: usize::from(phys_layer) * 2 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+            ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: blob_d, source_id: usize::from(phys_layer) * 2 + 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
         ],
     }
 }
@@ -209,9 +209,9 @@ fn partition_multiplicity_and_coalesced_split_gate_up_io_counts() {
     let desc = PhysicalMoeLayerDesc {
         phys_layer: 0, visit_count_per_forward: 1, topology: MoeTopologyKind::SplitGateUpDown, num_experts: e, top_k,
         components: vec![
-            ComponentSource { role: ComponentRole::Gate, spec, blob: b_gu.clone(), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes * 2, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-            ComponentSource { role: ComponentRole::Up, spec, blob: b_gu.clone(), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes * 2, expert_inner_offset_bytes: spec.raw_expert_bytes, nvfp4_scales: None, raw_dense_dtype: None },
-            ComponentSource { role: ComponentRole::Down, spec, blob: b_dn.clone(), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+            ComponentSource { role: ComponentRole::Gate, spec, blob: b_gu.clone(), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes * 2, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+            ComponentSource { role: ComponentRole::Up, spec, blob: b_gu.clone(), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes * 2, expert_inner_offset_bytes: spec.raw_expert_bytes, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+            ComponentSource { role: ComponentRole::Down, spec, blob: b_dn.clone(), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: spec.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
         ],
     };
 

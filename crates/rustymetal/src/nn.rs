@@ -19,6 +19,7 @@ mod layers;
 mod loop_spans;
 mod mixtral_phi;
 mod model;
+pub(crate) mod moe_access;
 mod paged_forward;
 mod qwen4_checkpoint;
 pub(crate) mod probes_mla;

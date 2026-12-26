@@ -8,6 +8,7 @@ use crate::{Error, Result};
 pub use crate::dir_ops::{
     create_dir_at_private, open_dir_at_nofollow, remove_empty_dir_at, rename_exclusive_at, unlink_at,
 };
+pub use crate::file_lock::{FileLock, FileLockKind, nofile_limit};
 pub use crate::posix_consts::*;
 use core::ffi::{CStr, c_int, c_long, c_void};
 use core::mem::offset_of;

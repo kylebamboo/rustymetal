@@ -41,7 +41,7 @@ pub use layout::{
     ComponentPoolAllocation, ComponentPoolKey, ComponentRole, ComponentSource, ComponentSpec,
     MAX_MOE_BUCKET_SLOTS, METAL_BUFFER_OFFSET_ALIGN, MoeArchKind, MoeTopologyKind,
     PartitionedMoePlan, PhysicalMoeLayerDesc, PoolHardwareCaps, PrefillStagingMode,
-    partition_moe_layers, use_fused_gate_up_arena,
+    ResolvedExpertSource, VirtualExpertSegment, partition_moe_layers, use_fused_gate_up_arena,
 };
 pub use lookahead::{
     AccuracyRegime, DEFAULT_BASE_PREFETCH_K, DEFAULT_BOOST_PREFETCH_K, DEFAULT_MAX_HOP_DISTANCE,

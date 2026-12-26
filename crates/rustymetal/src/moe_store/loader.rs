@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 use super::arena::SharedComponentPlanes;
-use super::format_ops::is_coalesced_split_gate_up;
+use super::format_ops::is_coalesced_split_gate_up_resolved;
 use super::layout::{ComponentPoolKey, ComponentSource, PhysicalMoeLayerDesc};
 use super::repack::{load_expert_into_slices, load_split_gate_up_pair};
 use super::MoeStoreError;
@@ -31,6 +31,7 @@ pub(super) struct DecodeLoadJob {
     pub comp_idx: usize,
     pub slot: usize,
     pub src: ComponentSource,
+    pub source_id: usize,
     pub file_offset: u64,
     pub qs_buf: Vec<u8>,
     pub meta_buf: Vec<u8>,
@@ -59,7 +60,7 @@ pub(super) fn load_decode_jobs_parallel(
     if jobs.is_empty() {
         return Ok(());
     }
-    jobs.sort_by(|a, b| a.src.source_id.cmp(&b.src.source_id).then_with(|| a.file_offset.cmp(&b.file_offset)));
+    jobs.sort_by(|a, b| a.source_id.cmp(&b.source_id).then_with(|| a.file_offset.cmp(&b.file_offset)));
     if jobs.len() == 1 || max_workers <= 1 {
         let mut raw_scratch = Vec::<u8>::new();
         for t in jobs {
@@ -125,19 +126,22 @@ pub fn carve_and_load_misses_lba<P: SharedComponentPlanes>(
             return Err(MoeStoreError::ComponentCountMismatch);
         }
         let coalesced_gu = desc.components.len() >= 2
-            && is_coalesced_split_gate_up(&desc.components[0], &desc.components[1]);
+            && desc.components[0]
+                .resolve_expert(ek.expert)
+                .zip(desc.components[1].resolve_expert(ek.expert))
+                .is_some_and(|(g, u)| is_coalesced_split_gate_up_resolved(&g, &u));
         for (c_idx, src) in desc.components.iter().enumerate() {
             if slot >= arenas[c_idx].total_slots() {
                 return Err(MoeStoreError::SlotOutOfBounds { slot, total_slots: arenas[c_idx].total_slots() });
             }
             let aspec = arenas[c_idx].spec();
-            if src.spec != aspec || !src.spec.validate() {
+            let resolved = src.resolve_expert(ek.expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
+            if resolved.spec != aspec || !resolved.spec.validate() {
                 return Err(MoeStoreError::ComponentStrideMismatch {
                     expected_qs: aspec.arena_qs_expert_bytes, expected_meta: aspec.arena_meta_expert_bytes,
                 });
             }
             if coalesced_gu && c_idx == 1 { continue; }
-            let file_offset = src.expert_file_offset(ek.expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
             let paired_up = if coalesced_gu && c_idx == 0 {
                 let u = &desc.components[1];
                 Some(PairedUpTarget {
@@ -146,10 +150,11 @@ pub fn carve_and_load_misses_lba<P: SharedComponentPlanes>(
                 })
             } else { None };
             jobs.push(DecodeLoadJob {
-                pool_key: src.spec.pool_key(), phys_layer: ek.layer, expert: ek.expert,
-                comp_idx: c_idx, slot, src: src.clone(), file_offset,
-                qs_buf: vec![0_u8; src.spec.arena_qs_expert_bytes],
-                meta_buf: vec![0_u8; src.spec.arena_meta_expert_bytes],
+                pool_key: resolved.spec.pool_key(), phys_layer: ek.layer, expert: ek.expert,
+                comp_idx: c_idx, slot, src: src.clone(), source_id: resolved.source_id,
+                file_offset: resolved.file_offset,
+                qs_buf: vec![0_u8; resolved.spec.arena_qs_expert_bytes],
+                meta_buf: vec![0_u8; resolved.spec.arena_meta_expert_bytes],
                 paired_up,
             });
         }

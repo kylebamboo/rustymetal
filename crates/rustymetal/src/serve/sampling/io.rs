@@ -380,8 +380,9 @@ pub fn format_props_json(sched: &SharedScheduler) -> String {
         None => "null".to_string(),
     };
     let source = sampling.source_label(startup_thinking_disabled);
+    let extents_suffix = crate::serve::extent::format_props_extent_suffix(sched.mounted_extents());
     format!(
-        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"n_predict\":{},\"params\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{},\"kv_quant\":{},\"paged_kv\":{},\"profile\":{},\"sampling_defaults\":{{\"arch\":{arch_json},\"arch_defaults_enabled\":{},\"source\":{},\"thinking\":{},\"non_thinking\":{}}}}}",
+        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"n_predict\":{},\"params\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{},\"kv_quant\":{},\"paged_kv\":{},\"profile\":{},\"sampling_defaults\":{{\"arch\":{arch_json},\"arch_defaults_enabled\":{},\"source\":{},\"thinking\":{},\"non_thinking\":{}}}{extents_suffix}}}",
         sched.ctx_size,
         sched.default_max_tokens,
         format_params_json(&default_params),

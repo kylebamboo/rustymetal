@@ -121,6 +121,7 @@ pub(super) fn scan_moe_layers(
                 expert_file_stride_bytes: spec.raw_expert_bytes.checked_mul(stride_mul).ok_or(MoeStoreError::ArithmeticOverflow)?,
                 expert_inner_offset_bytes: spec.raw_expert_bytes.checked_mul(inner_mul).ok_or(MoeStoreError::ArithmeticOverflow)?,
                 spec, nvfp4_scales, raw_dense_dtype, blob,
+                extent_segments: Vec::new(),
             })
         };
         let (topology, components) = if let Some(gu_info) = g.info(&gu_name) {

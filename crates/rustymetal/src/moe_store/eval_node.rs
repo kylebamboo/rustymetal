@@ -10,7 +10,7 @@ use super::decode_exec::{
 };
 use super::layout::{
     ComponentPoolKey, ComponentRole, ComponentSpec, PartitionedMoePlan, PhysicalMoeLayerDesc,
-    PrefillStagingMode,
+    PrefillStagingMode, VirtualExpertSegment,
 };
 use super::lookahead::{LookaheadConfig, LookaheadStats};
 use super::lookahead_runtime::LookaheadRuntime;
@@ -22,7 +22,7 @@ use crate::offload::{MoeSlotDirectory, OffloadRung, SlotDirSnapshot};
 use crate::{Array, Device, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Cheap clonable handle stored inside [`Experts::Offloaded`] for one offloaded MoE projection.
 #[derive(Clone)]
@@ -47,7 +47,7 @@ struct MoeStoreState {
 pub struct MoeOffloadStore {
     rung: OffloadRung,
     device: Device,
-    layers: BTreeMap<u16, PhysicalMoeLayerDesc>,
+    layers: RwLock<BTreeMap<u16, PhysicalMoeLayerDesc>>,
     offloaded_order: Vec<u16>,
     resident_layers: BTreeSet<u16>,
     pool_specs: Vec<(ComponentPoolKey, usize, ComponentSpec)>,
@@ -97,7 +97,7 @@ impl MoeOffloadStore {
             None => None,
         };
         Ok(Arc::new(Self {
-            rung, device, layers: layer_map, offloaded_order: plan.offloaded_layers.clone(),
+            rung, device, layers: RwLock::new(layer_map), offloaded_order: plan.offloaded_layers.clone(),
             resident_layers: plan.resident_layers.clone(), pool_specs, prefill_mode: plan.prefill_mode,
             has_prefill_staging,
             state: Mutex::new(MoeStoreState { pools, prefill, prefill_step: 0, in_prefill: false, lookahead: la_rt }),
@@ -123,8 +123,52 @@ impl MoeOffloadStore {
     pub const fn should_overlap_decode(&self, t: usize) -> bool {
         matches!(self.rung, OffloadRung::HybridMoePool) && t > 0 && t < 32
     }
-    pub fn is_layer_offloaded(&self, phys_layer: u16) -> bool { !self.resident_layers.contains(&phys_layer) && self.layers.contains_key(&phys_layer) }
+    pub fn is_layer_offloaded(&self, phys_layer: u16) -> bool {
+        let layers = self.layers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !self.resident_layers.contains(&phys_layer) && layers.contains_key(&phys_layer)
+    }
     pub fn offloaded_layer_count(&self) -> usize { self.offloaded_order.len() }
+
+    /// Append read-only virtual extent segments to `phys_layer` (startup mount only).
+    pub fn append_layer_extents(
+        &self,
+        phys_layer: u16,
+        delta_e: usize,
+        segments: &[(ComponentRole, VirtualExpertSegment)],
+    ) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut layers = self.layers.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let desc = layers.get_mut(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
+        let new_total = desc
+            .num_experts
+            .checked_add(delta_e)
+            .ok_or(MoeStoreError::ArithmeticOverflow)?;
+        if new_total > crate::moe::MAX_EXPERTS || new_total > usize::from(u16::MAX) {
+            return Err(MoeStoreError::ArithmeticOverflow.into());
+        }
+        for comp in &mut desc.components {
+            let Some((_, seg)) = segments.iter().find(|(r, _)| *r == comp.role) else {
+                return Err(MoeStoreError::ComponentCountMismatch.into());
+            };
+            if seg.expert_start != desc.num_experts || seg.expert_count != delta_e {
+                return Err(MoeStoreError::InvalidComponentBytes.into());
+            }
+            comp.append_extent_segment(seg.clone())?;
+        }
+        desc.num_experts = new_total;
+        // Drop any cached prefill staging ring so it re-sizes for the updated virtual expert count.
+        st.prefill = None;
+        st.in_prefill = false;
+        st.prefill_step = 0;
+        Ok(())
+    }
+
+    /// Inspect a layer's component specs (used by extent mounting to validate format/shape match).
+    pub fn layer_component_specs(&self, phys_layer: u16) -> Option<(usize, Vec<(ComponentRole, ComponentSpec)>)> {
+        let layers = self.layers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let desc = layers.get(&phys_layer)?;
+        Some((desc.num_experts, desc.components.iter().map(|c| (c.role, c.spec)).collect()))
+    }
 
     /// Stage decode experts for `phys_layer` while the GPU runs an independent mixer command buffer
     /// (zero arena handles bound to `eval_submit`). Returns `Ok(None)` when prefill/chunked fallback
@@ -143,7 +187,8 @@ impl MoeOffloadStore {
         if !self.should_overlap_decode(t) {
             return Ok(None);
         }
-        let desc = self.layers.get(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
+        let layers = self.layers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let desc = layers.get(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
         let idx_u32 = orig_idx.to_bits()?;
         let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.in_prefill || st.prefill.is_some() {
@@ -173,7 +218,8 @@ impl MoeOffloadStore {
 
     pub fn handle_for(self: &Arc<Self>, phys_layer: u16, role: ComponentRole) -> Option<OffloadedExpert> {
         if !self.is_layer_offloaded(phys_layer) { return None; }
-        let desc = self.layers.get(&phys_layer)?;
+        let layers = self.layers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let desc = layers.get(&phys_layer)?;
         let c = desc.components.iter().find(|c| c.role == role)?;
         Some(OffloadedExpert { store: Arc::clone(self), phys_layer, role, num_experts: desc.num_experts, rows: c.spec.rows, cols: c.spec.cols })
     }
@@ -198,7 +244,8 @@ impl MoeOffloadStore {
         roots.push(orig_idx);
         roots.extend_from_slice(eval_deps);
         crate::eval(&roots)?;
-        let desc = self.layers.get(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
+        let layers = self.layers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let desc = layers.get(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
         let &[t, top_k] = orig_idx.shape() else {
             return Err(Error::InvalidArgument(format!("offload: expected 2-D idx [T, k], got {:?}", orig_idx.shape())));
         };
@@ -212,7 +259,7 @@ impl MoeOffloadStore {
             }
             let MoeStoreState { pools, prefill, prefill_step, in_prefill, .. } = &mut *st;
             let ring = prefill.as_mut().ok_or(MoeStoreError::ArenaBufferTooSmall)?;
-            return run_prefill_layer_step(ring, pools, in_prefill, prefill_step, desc, self.next_offloaded_layer(desc.phys_layer), &self.layers, orig_idx, t, &mut run_fn);
+            return run_prefill_layer_step(ring, pools, in_prefill, prefill_step, desc, self.next_offloaded_layer(desc.phys_layer), &layers, orig_idx, t, &mut run_fn);
         }
         if st.in_prefill || st.prefill.is_some() { (st.prefill, st.in_prefill, st.prefill_step) = (None, false, 0); }
         if st.pools.is_empty() && !self.pool_specs.is_empty() { st.pools = self.build_decode_pools()?; }
@@ -238,7 +285,7 @@ impl MoeOffloadStore {
             if refs.len() == 1 { outs.swap_remove(0) } else { Array::try_concatenate(&refs, 0)? }
         };
         if (1..=4).contains(&t) && let (Some(step), Some(la)) = (cur_step, lookahead.as_mut()) {
-            la.dispatch_next_for_decode(step, eval_deps.first().copied(), t, &self.layers, pools);
+            la.dispatch_next_for_decode(step, eval_deps.first().copied(), t, &layers, pools);
         }
         Ok(res)
     }

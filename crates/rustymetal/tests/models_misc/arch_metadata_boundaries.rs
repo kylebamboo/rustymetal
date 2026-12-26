@@ -153,6 +153,7 @@ fn lookahead_rejects_noncontiguous_router_before_attaching_resident_control() {
             expert_inner_offset_bytes: 0,
             nvfp4_scales: None,
             raw_dense_dtype: None,
+            extent_segments: Vec::new(),
         }
     })
     .collect();

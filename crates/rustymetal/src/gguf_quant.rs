@@ -249,6 +249,51 @@ impl GgufWeight {
         GgufWeight::new(format, shape, qs, meta)
     }
 
+    /// Concatenate 3-D `[E_i, N, K]` homogeneous expert weights along axis 0 into a single
+    /// resident `[sum(E_i), N, K]` `GgufWeight` for 1-launch MoE dispatch.
+    pub fn try_concat_experts(weights: &[&GgufWeight]) -> Result<GgufWeight> {
+        let Some(&first) = weights.first() else {
+            return Err(invalid("try_concat_experts requires at least one weight".into()));
+        };
+        let &[_, n, k] = first.shape() else {
+            return Err(invalid(format!("try_concat_experts expects 3-D [E, N, K], got {:?}", first.shape())));
+        };
+        let fmt = first.format();
+        let dev = first.device();
+        let mut e_tot = 0usize;
+        let mut qs_owned = Vec::with_capacity(weights.len());
+        let mut meta_owned = Vec::with_capacity(weights.len());
+        for w in weights {
+            let &[ei, ni, ki] = w.shape() else {
+                return Err(invalid(format!("try_concat_experts expects 3-D [E, N, K], got {:?}", w.shape())));
+            };
+            if w.format() != fmt || w.device() != dev || ni != n || ki != k {
+                return Err(invalid(format!(
+                    "try_concat_experts mismatch: got {:?} [{ei}, {ni}, {ki}] on {:?}, expected {:?} [*, {n}, {k}] on {:?}",
+                    w.format(), w.device(), fmt, dev
+                )));
+            }
+            e_tot = e_tot.checked_add(ei).ok_or_else(|| invalid("try_concat_experts: E overflow".into()))?;
+            let (q, m) = w.try_planes()?;
+            qs_owned.push(q.clone());
+            if !fmt.interleaved() {
+                meta_owned.push(m.clone());
+            }
+        }
+        let qs_refs: Vec<&Array> = qs_owned.iter().collect();
+        let qs = Array::try_concatenate(&qs_refs, 0)?.try_contiguous()?;
+        let meta = if fmt.interleaved() {
+            crate::eval(&[&qs])?;
+            qs.clone()
+        } else {
+            let meta_refs: Vec<&Array> = meta_owned.iter().collect();
+            let meta = Array::try_concatenate(&meta_refs, 0)?.try_contiguous()?;
+            crate::eval(&[&qs, &meta])?;
+            meta
+        };
+        Ok(GgufWeight::from_planes(fmt, vec![e_tot, n, k], qs, meta))
+    }
+
     /// Construct an `NVFP4` weight from validated pre-repacked `U32` planes:
     /// `qs [N, K / 8]` (little-endian E2M1 nibbles in element order) and compact
     /// `meta [N, 1 + K / 64]` (word `0` = `f32` `row_scale_2`, words `1..` = packed 4-byte LE

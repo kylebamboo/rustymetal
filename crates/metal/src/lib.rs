@@ -42,6 +42,7 @@ mod block;
 #[cfg(target_os = "macos")]
 mod clonefile;
 mod dir_ops;
+mod file_lock;
 #[cfg(target_os = "macos")]
 mod file_nocache;
 #[cfg(target_os = "macos")]
@@ -60,6 +61,7 @@ pub mod sys;
 #[path = "sys_linux.rs"]
 pub mod sys;
 
+pub use file_lock::{FileLock, FileLockKind, nofile_limit};
 #[cfg(target_os = "macos")]
 pub use file_nocache::set_file_nocache;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]

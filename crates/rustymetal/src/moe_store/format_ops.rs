@@ -166,3 +166,16 @@ pub fn is_coalesced_split_gate_up(gate: &ComponentSource, up: &ComponentSource) 
         && gate.expert_file_stride_bytes == up.expert_file_stride_bytes
         && gate.expert_file_stride_bytes == gate.spec.raw_expert_bytes.saturating_add(up.spec.raw_expert_bytes)
 }
+
+/// Segment-aware [`is_coalesced_split_gate_up`] over resolved Core or extent sources for one expert.
+pub fn is_coalesced_split_gate_up_resolved(
+    gate: &super::layout::ResolvedExpertSource<'_>,
+    up: &super::layout::ResolvedExpertSource<'_>,
+) -> bool {
+    gate.source_id == up.source_id
+        && gate.tensor_data_offset == up.tensor_data_offset
+        && gate.expert_inner_offset_bytes == 0
+        && up.expert_inner_offset_bytes == gate.spec.raw_expert_bytes
+        && gate.expert_file_stride_bytes == up.expert_file_stride_bytes
+        && gate.expert_file_stride_bytes == gate.spec.raw_expert_bytes.saturating_add(up.spec.raw_expert_bytes)
+}

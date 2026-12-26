@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub mod autotune;
+pub mod extent;
 
 /// Verbatim note emitted on stderr when the peer-process scan is refused with `EPERM`.
 pub const EPERM_NOTE: &str = "preflight: note: peer-process memory scan unavailable (EPERM); check other GPU processes manually (e.g. llama-server, ollama)";
@@ -736,3 +737,9 @@ impl Drop for PeakMemTracer {
         self.shutdown();
     }
 }
+
+/// Extent mount & Stream #4 resident training preflight helpers (`crates/rustymetal/src/preflight/extent.rs`).
+pub use extent::{
+    ExtentFdAccounting, ExtentMemoryInputs, ExtentTrainingInputs, check_nofile_budget,
+    estimate_extent_mount_need, estimate_extent_training_need, stream4_resident_bytes,
+};

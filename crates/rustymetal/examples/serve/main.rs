@@ -52,6 +52,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut no_mmap = false;
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let mut offload_flag_seen: Option<String> = None;
+    let mut extent_args = rustymetal::extent::ExtentCliArgs::default();
     let mut only_pos = false;
     let mut draft_path: Option<String> = None;
     let mut wsp_patch: Option<String> = None;
@@ -328,6 +329,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     });
                     explicit.kv_dtype = true;
                 }
+                _ if rustymetal::extent::cli::is_extent_flag(&name) => cli::parse_extent_cli(&name, val, &mut extent_args),
                 _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
                     rustymetal::offload::cli::parse_offload_flag(name.as_str(), &val, &mut offload)
                         .unwrap_or_else(|what| bad(what));
@@ -356,6 +358,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         usage();
     }
 
+    cli::validate_extent_cli(&extent_args, models_config_path.is_some(), !multi_models.is_empty(), &cfg, explicit.slots_auto);
     if let Some(cfg_path) = models_config_path {
         if model_opt.is_some() {
             return Err(Error::InvalidArgument("with --models-config, list the models in the file's \"models\" array".into()));
@@ -578,6 +581,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             &mut cfg,
         )?;
     }
+    let _ext = rustymetal::serve::extent::attach_extents_to_serve(&mut model, path, &extent_args, &mut cfg, 1)?;
     let model_id = cli::build_model_id(path, &cfg, &mmproj, model.wsp_patch_digest());
     if cfg.lora.len() == 1 && !cfg.lora_init_without_apply && cfg.lora[0].scale == 1.0 && has_modules_to_save(&cfg.lora[0].path) {
         // modules_to_save replaces base weights: only attachable globally (no per-request selection).
@@ -590,33 +594,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     cfg.persist.model_id = model_id;
     if explicit.low_mem {
-        if !explicit.prefill_chunk {
-            cfg.prefill_chunk = 512;
-        }
-        if cfg.rewind_slots.is_none() {
-            cfg.rewind_slots = Some(rustymetal::serve::LOW_MEM_REWIND_SLOTS);
-        }
-        if cfg.rewind_budget_mib.is_none() {
-            cfg.rewind_budget_mib = Some(rustymetal::serve::LOW_MEM_REWIND_BUDGET_MIB);
-        }
-        if attn.is_none() && model.low_mem_flash() {
-            attn = Some(AttnImpl::Flash);
-        }
-        cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
-        let prelim_attn = attn.unwrap_or(AttnImpl::Exact);
-        if cfg.kv_config.quant.is_none()
-            && cfg.kv_config.store_dtype.is_none()
-            && !cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT)
-            && !(prelim_attn == AttnImpl::Flash && cfg.kv_config.window.is_some())
-        {
-            let probe = rustymetal::kvcache::KvCacheConfig {
-                quant: Some(rustymetal::kvcache::KvQuant::Q8),
-                ..cfg.kv_config
-            };
-            if model.new_cache_with(probe).is_ok() {
-                cfg.kv_config.quant = Some(rustymetal::kvcache::KvQuant::Q8);
-            }
-        }
+        cli::apply_low_mem_defaults(&model, &mut cfg, &mut attn, explicit.prefill_chunk);
     }
     model.attn_impl = attn.unwrap_or(AttnImpl::Exact);
     model.matmul_impl = matmul;

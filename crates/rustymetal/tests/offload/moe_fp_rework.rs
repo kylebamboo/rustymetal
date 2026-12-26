@@ -178,8 +178,8 @@ fn parity_0ulp_nonsquare_fused_2arena_gemma4_and_sparse_moe_and_odd_q6k_3arena()
                     phys_layer: 0, visit_count_per_forward: 1, topology: MoeTopologyKind::FusedGateUpDown,
                     num_experts: e, top_k,
                     components: vec![
-                        ComponentSource { role: ComponentRole::GateUp, spec: s_gu, blob: Arc::clone(&p_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-                        ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&p_dn), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                        ComponentSource { role: ComponentRole::GateUp, spec: s_gu, blob: Arc::clone(&p_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                        ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&p_dn), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
                     ],
                 };
                 let bank = desc.aligned_bank_bytes().unwrap();
@@ -233,9 +233,9 @@ fn parity_0ulp_nonsquare_fused_2arena_gemma4_and_sparse_moe_and_odd_q6k_3arena()
         let desc = PhysicalMoeLayerDesc {
             phys_layer: 0, visit_count_per_forward: 1, topology: MoeTopologyKind::SplitGateUpDown, num_experts: e, top_k,
             components: vec![
-                ComponentSource { role: ComponentRole::Gate, spec: s_half, blob: Arc::clone(&p_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_half.raw_expert_bytes * 2, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-                ComponentSource { role: ComponentRole::Up, spec: s_half, blob: Arc::clone(&p_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_half.raw_expert_bytes * 2, expert_inner_offset_bytes: s_half.raw_expert_bytes, nvfp4_scales: None, raw_dense_dtype: None },
-                ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&p_dn), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                ComponentSource { role: ComponentRole::Gate, spec: s_half, blob: Arc::clone(&p_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_half.raw_expert_bytes * 2, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                ComponentSource { role: ComponentRole::Up, spec: s_half, blob: Arc::clone(&p_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_half.raw_expert_bytes * 2, expert_inner_offset_bytes: s_half.raw_expert_bytes, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&p_dn), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
             ],
         };
         let bank = desc.aligned_bank_bytes().unwrap();
@@ -304,9 +304,9 @@ fn parity_0ulp_special_float_inputs_cpu_and_gpu_s1_and_s32() {
                 let desc = PhysicalMoeLayerDesc {
                     phys_layer: 0, visit_count_per_forward: 1, topology: MoeTopologyKind::SplitGateUpDown, num_experts: e, top_k,
                     components: vec![
-                        ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&pg), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-                        ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&pu), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-                        ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&pd), source_id: 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                        ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&pg), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                        ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&pu), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                        ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&pd), source_id: 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
                     ],
                 };
                 let bank = desc.aligned_bank_bytes().unwrap();
@@ -367,8 +367,8 @@ fn parity_0ulp_nvfp4_scalar_per_expert_e_div_rows_and_per_row() {
             let desc = PhysicalMoeLayerDesc {
                 phys_layer: 0, visit_count_per_forward: 1, topology: MoeTopologyKind::UpDownOnly, num_experts: e, top_k,
                 components: vec![
-                    ComponentSource { role: ComponentRole::Up, spec: spec_up, blob: Arc::clone(&p_up), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: spec_up.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: Some(typed_sc.clone()), raw_dense_dtype: None },
-                    ComponentSource { role: ComponentRole::Down, spec: spec_dn, blob: Arc::clone(&p_dn), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: spec_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                    ComponentSource { role: ComponentRole::Up, spec: spec_up, blob: Arc::clone(&p_up), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: spec_up.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: Some(typed_sc.clone()), raw_dense_dtype: None, extent_segments: Vec::new() },
+                    ComponentSource { role: ComponentRole::Down, spec: spec_dn, blob: Arc::clone(&p_dn), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: spec_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
                 ],
             };
             let bank = desc.aligned_bank_bytes().unwrap();
@@ -419,8 +419,8 @@ fn parity_0ulp_dense_float_dtype_cast_f32_bf16_f16() {
             let desc = PhysicalMoeLayerDesc {
                 phys_layer: 0, visit_count_per_forward: 1, topology: MoeTopologyKind::UpDownOnly, num_experts: e, top_k,
                 components: vec![
-                    ComponentSource { role: ComponentRole::Up, spec: s_up, blob: Arc::clone(&p_up), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_up.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: Some(raw_dt) },
-                    ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&p_dn), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: Some(raw_dt) },
+                    ComponentSource { role: ComponentRole::Up, spec: s_up, blob: Arc::clone(&p_up), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_up.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: Some(raw_dt), extent_segments: Vec::new() },
+                    ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&p_dn), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: Some(raw_dt), extent_segments: Vec::new() },
                 ],
             };
             let bank = desc.aligned_bank_bytes().unwrap();
@@ -502,9 +502,9 @@ fn parity_0ulp_two_layer_prefill_opt_a_opt_b_and_rung3() {
                         phys_layer: l as u16, visit_count_per_forward: 1, topology: MoeTopologyKind::SplitGateUpDown,
                         num_experts: e, top_k,
                         components: vec![
-                            ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&blobs[0]), source_id: l * 3 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-                            ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&blobs[1]), source_id: l * 3 + 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
-                            ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&blobs[2]), source_id: l * 3 + 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                            ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&blobs[0]), source_id: l * 3 + 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                            ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&blobs[1]), source_id: l * 3 + 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
+                            ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&blobs[2]), source_id: l * 3 + 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None, extent_segments: Vec::new() },
                         ],
                     }
                 }).collect();

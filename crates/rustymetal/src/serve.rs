@@ -32,6 +32,7 @@ pub use encoder::{
     serve_encoder_with_limits_and_vision, serve_encoder_with_listener, serve_encoder_with_vision,
 };
 pub mod engine;
+pub mod extent;
 pub mod http;
 pub mod ingress;
 mod loader;
@@ -177,6 +178,8 @@ pub struct ServeConfig {
     pub t1_thresholds: crate::T1Thresholds,
     /// Optional clamped loop-pass count `1..=P` for looped decoders (`--loop-passes`).
     pub loop_passes: Option<usize>,
+    /// Mounted read-only MoE extents / staging summary exposed on `GET /props` and KV fingerprints.
+    pub mounted_extents: Option<crate::extent::MountedExtentSummary>,
 }
 
 impl Default for ServeConfig {
@@ -228,6 +231,7 @@ impl Default for ServeConfig {
             explicit_tune_overrides: config::ExplicitServeOverrides::default(),
             t1_thresholds: crate::T1Thresholds::DEFAULT,
             loop_passes: None,
+            mounted_extents: None,
         }
     }
 }
@@ -400,9 +404,11 @@ pub fn serve_with_listener_spec(
     sched.set_default_embed_pooling(resolve_causal_default_pooling(cfg.default_pooling, model.pooling_type)?);
     sched.set_kv_quant(kv_cfg.quant);
     sched.set_profile(cfg.profile);
+    sched.set_mounted_extents(cfg.mounted_extents.clone());
     sched.metrics.set_enabled(cfg.metrics);
     media::attach_front(&sched, model, tok)?;
     let mut persist = cfg.persist.clone();
+    extent::fold_extent_identity(&mut persist.model_id, cfg.mounted_extents.as_ref());
     wsp_mount::install_serve_adapters(&sched, model, &cfg, &mut persist, draft.is_some())?;
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
     if cfg.persist.context_shift

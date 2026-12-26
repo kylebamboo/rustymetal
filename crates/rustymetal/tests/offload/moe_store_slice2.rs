@@ -98,6 +98,7 @@ fn make_layer_desc(
             expert_inner_offset_bytes: inner_off,
             nvfp4_scales: None,
             raw_dense_dtype: None,
+            extent_segments: Vec::new(),
         });
     }
     PhysicalMoeLayerDesc {
@@ -731,6 +732,7 @@ fn lba_sorted_loader_handles_out_of_order_misses_and_coalesced_split_gate_up() {
         expert_inner_offset_bytes: 0,
         nvfp4_scales: None,
         raw_dense_dtype: None,
+        extent_segments: Vec::new(),
     };
     let up_src = ComponentSource {
         role: ComponentRole::Up,
@@ -742,6 +744,7 @@ fn lba_sorted_loader_handles_out_of_order_misses_and_coalesced_split_gate_up() {
         expert_inner_offset_bytes: e_bytes,
         nvfp4_scales: None,
         raw_dense_dtype: None,
+        extent_segments: Vec::new(),
     };
     let (mut raw_buf, mut gq, mut gm, mut uq, mut um) = (
         Vec::new(),

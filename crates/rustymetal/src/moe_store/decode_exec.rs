@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 use super::arena::{MetalComponentPlanes, SharedComponentPlanes};
-use super::format_ops::is_coalesced_split_gate_up;
+use super::format_ops::is_coalesced_split_gate_up_resolved;
 use super::layout::{ComponentPoolKey, ComponentSource, PhysicalMoeLayerDesc};
 use super::loader::{DecodeLoadJob, PairedUpTarget, load_decode_jobs_parallel};
 use super::MoeStoreError;
@@ -59,21 +59,27 @@ fn build_decode_jobs(
     desc: &PhysicalMoeLayerDesc,
     raw_misses: Vec<(ComponentPoolKey, usize, u16, usize)>,
 ) -> core::result::Result<Vec<DecodeLoadJob>, MoeStoreError> {
-    let coalesced = desc.components.len() >= 2
-        && is_coalesced_split_gate_up(&desc.components[0], &desc.components[1]);
+    let is_coalesced = |exp: u16| -> bool {
+        desc.components.len() >= 2
+            && desc.components[0]
+                .resolve_expert(exp)
+                .zip(desc.components[1].resolve_expert(exp))
+                .is_some_and(|(g, u)| is_coalesced_split_gate_up_resolved(&g, &u))
+    };
     let mut up_by_exp: BTreeMap<u16, (ComponentPoolKey, usize)> = BTreeMap::new();
-    if coalesced {
-        for &(key, c_idx, exp, slot) in &raw_misses {
-            if c_idx == 1 { up_by_exp.insert(exp, (key, slot)); }
+    for &(key, c_idx, exp, slot) in &raw_misses {
+        if c_idx == 1 && is_coalesced(exp) {
+            up_by_exp.insert(exp, (key, slot));
         }
     }
     let mut jobs = Vec::with_capacity(raw_misses.len());
     for &(key, c_idx, exp, slot) in &raw_misses {
+        let coalesced = is_coalesced(exp);
         if coalesced && c_idx == 1 && raw_misses.iter().any(|&(_, ci, e, _)| ci == 0 && e == exp) {
             continue;
         }
         let src = &desc.components[c_idx];
-        let file_offset = src.expert_file_offset(exp).ok_or(MoeStoreError::ArithmeticOverflow)?;
+        let resolved = src.resolve_expert(exp).ok_or(MoeStoreError::ArithmeticOverflow)?;
         let paired_up = if coalesced && c_idx == 0 && let Some(&(u_key, u_slot)) = up_by_exp.get(&exp) {
             let u = &desc.components[1];
             Some(PairedUpTarget {
@@ -83,9 +89,9 @@ fn build_decode_jobs(
         } else { None };
         jobs.push(DecodeLoadJob {
             pool_key: key, phys_layer: desc.phys_layer, expert: exp, comp_idx: c_idx, slot,
-            src: src.clone(), file_offset,
-            qs_buf: vec![0_u8; src.spec.arena_qs_expert_bytes],
-            meta_buf: vec![0_u8; src.spec.arena_meta_expert_bytes],
+            src: src.clone(), source_id: resolved.source_id, file_offset: resolved.file_offset,
+            qs_buf: vec![0_u8; resolved.spec.arena_qs_expert_bytes],
+            meta_buf: vec![0_u8; resolved.spec.arena_meta_expert_bytes],
             paired_up,
         });
     }

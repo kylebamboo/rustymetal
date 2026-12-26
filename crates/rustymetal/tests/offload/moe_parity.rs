@@ -175,6 +175,7 @@ fn build_store_layer(
             expert_inner_offset_bytes: 0,
             nvfp4_scales: None,
             raw_dense_dtype: None,
+            extent_segments: Vec::new(),
         });
         let key = spec.pool_key();
         pool_allocs.entry(key).or_insert(ComponentPoolAllocation {

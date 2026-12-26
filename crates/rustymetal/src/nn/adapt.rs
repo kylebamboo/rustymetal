@@ -38,6 +38,10 @@ fn experts_dims(model: &LlamaModel, exp: &crate::moe::Experts) -> Option<(usize,
             .moe
             .as_ref()
             .map(|mc| (mc.moe_intermediate_size, model.config.hidden_size)),
+        crate::moe::Experts::Split(s) => {
+            let (out_f, in_f) = s.dims();
+            Some((in_f, out_f))
+        }
     }
 }
 
