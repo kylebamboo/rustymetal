@@ -83,6 +83,7 @@ advanced / research options:
   --matmul exact|split-k           Dense matmul schedule (default: exact)
   --kv-dtype default|bf16|f16|f32  KV cache store dtype (default: bf16 on f32/GGUF models)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
+  --kv-sparse-top-k N              Read up to N sealed KV blocks exactly per head during Fast decode
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
@@ -170,13 +171,35 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
     Some(match name {
         "-np" | "--slots" | "--parallel" => Explicit::SLOTS,
         "--prefill-chunk" => Explicit::PREFILL_CHUNK,
-        "--kv-quant" | "--kv-dtype" => Explicit::KV_QUANT,
+        "--kv-quant" | "--kv-dtype" | "--kv-sparse-top-k" => Explicit::KV_QUANT,
         "--mtp" | "--no-mtp" => Explicit::SPEC_K,
         "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
         "--attn" => Explicit::ATTN,
         "--profile" => Explicit::PROFILE,
         _ => return None,
     })
+}
+
+pub fn parse_kv_sparse_top_k(value: &str) -> rustymetal::kvcache::DyadicSparseConfig {
+    rustymetal::offload::cli::parse_kv_sparse_top_k(value).unwrap_or_else(|msg| {
+        eprintln!("{msg}");
+        std::process::exit(2)
+    })
+}
+
+pub fn validate_kv_flags(cfg: &rustymetal::serve::ServeConfig, protect: bool, exact: bool) {
+    use rustymetal::offload::cli::{ERR_KV_SPARSE_EMBEDDINGS, validate_kv_cli_flags};
+    let result = validate_kv_cli_flags(&cfg.kv_config, protect, exact).and_then(|()| {
+        if cfg.embeddings_only && cfg.kv_config.dyadic_sparse.is_some() {
+            Err(ERR_KV_SPARSE_EMBEDDINGS)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(msg) = result {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
 }
 
 /// Pre-load CLI gate for `--wsp-patch` / `--wsp-*scale` (exits `2` on usage / incompatible flag

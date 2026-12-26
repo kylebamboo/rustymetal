@@ -68,6 +68,7 @@ flags:
   --attn exact|flash      Attention kernel (default: exact)
   --matmul exact|split-k  Dense matmul kernel (default: exact)
   --quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; alias --kv-quant)
+  --kv-sparse-top-k N              Read up to N sealed KV blocks exactly per head during Fast decode
   --[no-]kv-tq4-protect-boundaries  Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --window N              Sliding-window ring KV capacity >= 1
   --sinks S               Pinned attention sink tokens >= 0 (requires --window)
@@ -89,7 +90,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut pos = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let (flag, inline_quant) = a.split_once('=').filter(|(name, _)| *name == "--kv-quant")
+        let (flag, inline) = a.split_once('=').filter(|(name, _)| matches!(*name, "--kv-quant" | "--kv-sparse-top-k"))
             .map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
         let num = |s: String| s.parse::<usize>().unwrap_or_else(|_| usage());
@@ -97,8 +98,13 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--window" => mode.kv.window = Some(num(val())),
             "--sinks" => mode.kv.sinks = num(val()),
             "--chunk" => mode.kv.prefill_chunk = Some(num(val())),
+            "--kv-sparse-top-k" => {
+                let v = inline.map_or_else(&mut val, str::to_owned);
+                mode.kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(&v)
+                    .unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2) }));
+            }
             "--quant" | "--kv-quant" => {
-                let v = inline_quant.map_or_else(&mut val, str::to_owned);
+                let v = inline.map_or_else(&mut val, str::to_owned);
                 mode.kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
                     eprintln!("{a}: {e}");
                     std::process::exit(2)
@@ -119,7 +125,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             _ => pos.push(a.clone()),
         }
     }
-    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&mode.kv, tq4_protect_explicit) {
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&mode.kv, tq4_protect_explicit, mode.exec_mode == rustymetal::ExecMode::Exact || pos.first().is_some_and(|s| s == "exact")) {
         eprintln!("{msg}");
         std::process::exit(2);
     }
@@ -174,6 +180,9 @@ fn describe(mode: &Mode) -> String {
     if let Some(q) = kv.quant {
         s.push(' ');
         s.push_str(&rustymetal::kvcache::kv_quant_name(Some(q)));
+    }
+    if let Some(sparse) = kv.dyadic_sparse {
+        s.push_str(&format!("+sparse(k={})", sparse.top_k));
     }
     s += &format!(", chunk {}", kv.prefill_chunk.map_or("default".into(), |c| c.to_string()));
     if mode.attn == AttnImpl::Flash {

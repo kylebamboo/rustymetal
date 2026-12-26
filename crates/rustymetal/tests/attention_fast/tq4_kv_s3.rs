@@ -135,15 +135,15 @@ fn cli_and_models_config_tq4_flags_and_refusals() {
     let mut explicit = false;
     assert!(parse_kv_flag("--no-kv-tq4-protect-boundaries", &mut kv, &mut explicit));
     assert!(explicit && !kv.tq4_protect_boundaries);
-    assert_eq!(validate_kv_cli_flags(&kv, explicit).unwrap_err(), ERR_TQ4_PROTECT_REQUIRES_TQ4);
+    assert_eq!(validate_kv_cli_flags(&kv, explicit, false).unwrap_err(), ERR_TQ4_PROTECT_REQUIRES_TQ4);
     kv.quant = parse_kv_quant("tq4").unwrap();
-    assert!(validate_kv_cli_flags(&kv, explicit).is_ok());
+    assert!(validate_kv_cli_flags(&kv, explicit, false).is_ok());
     assert!(parse_kv_flag("--kv-tq4-protect-boundaries", &mut kv, &mut explicit));
     assert!(kv.tq4_protect_boundaries);
     kv.quant = parse_kv_quant("tq-k8v4").unwrap();
-    assert!(validate_kv_cli_flags(&kv, explicit).is_ok());
+    assert!(validate_kv_cli_flags(&kv, explicit, false).is_ok());
     kv.quant = parse_kv_quant("q8").unwrap();
-    assert_eq!(validate_kv_cli_flags(&kv, explicit).unwrap_err(), ERR_TQ4_PROTECT_REQUIRES_TQ4);
+    assert_eq!(validate_kv_cli_flags(&kv, explicit, false).unwrap_err(), ERR_TQ4_PROTECT_REQUIRES_TQ4);
 
     // --models-config JSON parsing & refusal
     let ok_json = parse_router_config_json(

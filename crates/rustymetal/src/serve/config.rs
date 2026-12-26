@@ -110,7 +110,8 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         let mut entry = base.clone();
         let mut own_tq4_protect = false;
         apply_model_fields(&mut entry, item, &mut own_tq4_protect)?;
-        if !entry.serve.kv_config.quant.is_some_and(|q| q.is_tq4()) {
+        let sparse = entry.serve.kv_config.dyadic_sparse.is_some();
+        if !sparse && !entry.serve.kv_config.quant.is_some_and(|q| q.is_tq4()) {
             let bad_default = base_tq4_protect && !base.serve.kv_config.quant.is_some_and(|q| q.is_tq4());
             crate::kvcache::validate_tq4_protect_flag(own_tq4_protect || bad_default, entry.serve.kv_config.quant)?;
             entry.serve.kv_config.tq4_protect_boundaries = true;
@@ -194,8 +195,14 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         if explicit {
             entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::TQ4_BOUNDARIES);
         }
-        crate::offload::cli::validate_kv_cli_flags(&entry.serve.kv_config, explicit)
-            .map_err(|msg| Error::InvalidArgument(msg.into()))?;
+        crate::offload::cli::validate_kv_cli_flags(
+            &entry.serve.kv_config,
+            explicit || (sparse && (own_tq4_protect || base_tq4_protect)),
+            entry.exec_mode == ExecMode::Exact || entry.device == Device::Cpu,
+        ).map_err(|msg| Error::InvalidArgument(msg.into()))?;
+        if sparse && entry.serve.embeddings_only {
+            return Err(Error::InvalidArgument(crate::offload::cli::ERR_KV_SPARSE_EMBEDDINGS.into()));
+        }
         entry.serve.validate()?;
         models.push(entry);
     }
@@ -245,6 +252,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--image-max-tokens" => "image_max_tokens",
         "--kv-dtype" => "kv_dtype",
         "--kv-quant" => "kv_quant",
+        "--kv-sparse-top-k" => "kv_sparse_top_k",
         "--kv-tq4-protect-boundaries" | "--no-kv-tq4-protect-boundaries" => "kv_tq4_protect_boundaries",
         "--kv-window" => "kv_window",
         "--kv-sinks" => "kv_sinks",
@@ -451,6 +459,17 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_str(obj, "kv_quant")? {
         entry.serve.kv_config.quant = crate::kvcache::parse_kv_quant(&v)?;
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
+    }
+    if obj.get("kv_sparse_top_k").is_some() {
+        use crate::offload::cli::ERR_KV_SPARSE_TOP_K;
+        let top_k = opt_usize(obj, "kv_sparse_top_k")
+            .map_err(|_| Error::InvalidArgument(ERR_KV_SPARSE_TOP_K.into()))?;
+        entry.serve.kv_config.dyadic_sparse = match top_k {
+            Some(0) => return Err(Error::InvalidArgument(ERR_KV_SPARSE_TOP_K.into())),
+            Some(n) => Some(crate::kvcache::DyadicSparseConfig::new(n)),
+            None => None,
+        };
         entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
     }
     if let Some(v) = opt_bool(obj, "kv_tq4_protect_boundaries")? {

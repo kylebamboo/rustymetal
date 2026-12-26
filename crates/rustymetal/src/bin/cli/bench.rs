@@ -18,7 +18,7 @@ use crate::cli::scorecard::{self, PublicScoreCard, ScoreCardInput};
 use kernels::metal::{host, sys};
 use rustymetal::gguf::{Gguf, GgufLoadOptions};
 use rustymetal::json::Json;
-use rustymetal::kvcache::{KvCacheConfig, KvQuant};
+use rustymetal::kvcache::KvCacheConfig;
 use rustymetal::nn::LlamaModel;
 use rustymetal::offload::{OffloadMode, OffloadOptions};
 use rustymetal::tokenizer::Tokenizer;
@@ -47,6 +47,7 @@ options:
   --cpu                      Run on pure-Rust CPU reference stream (implies --exact)
   --attn exact|flash         Attention kernel for timing phase (default: exact)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV cache quantisation for timing phase (default: none)
+  --kv-sparse-top-k N        Read up to N sealed KV blocks exactly per head during Fast decode
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
   --kv-dtype default|bf16|f16|f32  KV cache dtype for timing phase
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (local only; never sent to leaderboard)
@@ -71,10 +72,8 @@ struct BenchArgs {
     no_tune_profile: bool,
     cpu: bool,
     attn: AttnImpl,
-    kv_quant: Option<KvQuant>,
-    kv_tq4_protect: bool,
+    kv: KvCacheConfig,
     kv_tq4_protect_explicit: bool,
-    kv_dtype: Option<rustymetal::Dtype>,
     offload: OffloadOptions,
     run_eval: bool,
     share: bool,
@@ -90,7 +89,7 @@ impl Default for BenchArgs {
         Self {
             model: None, ctx_len: 8192, pp_tokens: 512, steps: 64,
             exec_label: "fast", exact: false, no_tune_profile: false, cpu: false, attn: AttnImpl::Exact,
-            kv_quant: None, kv_tq4_protect: true, kv_tq4_protect_explicit: false, kv_dtype: None,
+            kv: KvCacheConfig::default(), kv_tq4_protect_explicit: false,
             offload: OffloadOptions::default(), run_eval: false, share: false,
             dry_run: false, assume_yes: false, as_json: false, as_markdown: false,
             models_dir: None,
@@ -134,8 +133,8 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             "--yes" if inline.is_none() => cfg.assume_yes = true,
             "--json" if inline.is_none() => cfg.as_json = true,
             "--markdown" if inline.is_none() => cfg.as_markdown = true,
-            "--kv-tq4-protect-boundaries" if inline.is_none() => { cfg.kv_tq4_protect = true; cfg.kv_tq4_protect_explicit = true; }
-            "--no-kv-tq4-protect-boundaries" if inline.is_none() => { cfg.kv_tq4_protect = false; cfg.kv_tq4_protect_explicit = true; }
+            "--kv-tq4-protect-boundaries" if inline.is_none() => { cfg.kv.tq4_protect_boundaries = true; cfg.kv_tq4_protect_explicit = true; }
+            "--no-kv-tq4-protect-boundaries" if inline.is_none() => { cfg.kv.tq4_protect_boundaries = false; cfg.kv_tq4_protect_explicit = true; }
             "-m" | "--model" => cfg.model = Some(next_val(inline)),
             "--ctx" | "--ctx-size" => {
                 cfg.ctx_len = next_val(inline).parse().ok().filter(|&n| n >= 64).unwrap_or_else(|| usage());
@@ -149,11 +148,17 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             "--attn" => cfg.attn = next_val(inline).parse().unwrap_or_else(|_| usage()),
             "--kv-quant" => {
                 let v = next_val(inline);
-                cfg.kv_quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| fail_code(&e.to_string(), 2));
+                cfg.kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| fail_code(&e.to_string(), 2));
+            }
+            "--kv-sparse-top-k" => {
+                cfg.kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(
+                    &inline.or_else(|| it.next()).unwrap_or_default(),
+                )
+                    .unwrap_or_else(|msg| fail_code(msg, 2)));
             }
             "--kv-dtype" => {
                 let v = next_val(inline);
-                cfg.kv_dtype = rustymetal::kvcache::parse_kv_dtype(&v).unwrap_or_else(|e| fail_code(&e.to_string(), 2));
+                cfg.kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v).unwrap_or_else(|e| fail_code(&e.to_string(), 2));
             }
             "--models-dir" => cfg.models_dir = Some(next_val(inline)),
             other if rustymetal::offload::cli::is_offload_flag(other) => {
@@ -165,9 +170,11 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             _ => usage(),
         }
     }
-    if rustymetal::kvcache::validate_tq4_protect_flag(cfg.kv_tq4_protect_explicit, cfg.kv_quant).is_err() {
-        fail_code(rustymetal::kvcache::ERR_TQ4_PROTECT_REQUIRES_TQ4, 2);
+    if cfg.share && cfg.kv.dyadic_sparse.is_some() {
+        fail_code("bench: --share cannot be combined with --kv-sparse-top-k", 2);
     }
+    rustymetal::offload::cli::validate_kv_cli_flags(&cfg.kv, cfg.kv_tq4_protect_explicit, cfg.exact)
+        .unwrap_or_else(|msg| fail_code(msg, 2));
     cfg
 }
 
@@ -512,15 +519,13 @@ pub fn run_cli(args: Vec<String>) {
 
     let kv_cfg = rustymetal::offload::cli::resolve_kv_at_load(
         "bench", &model,
-        KvCacheConfig {
-            store_dtype: cfg.kv_dtype,
-            quant: cfg.kv_quant,
-            tq4_protect_boundaries: cfg.kv_tq4_protect,
-            ..Default::default()
-        },
+        cfg.kv,
         Some(&model_path), cfg.ctx_len.max(cfg.pp_tokens.saturating_add(cfg.steps)), 1, cfg.kv_tq4_protect_explicit,
     ).unwrap_or_else(|e| fail_code(&e.to_string(), 1));
-    let resolved_kv_label = rustymetal::kvcache::kv_quant_name(kv_cfg.quant);
+    let mut resolved_kv_label = rustymetal::kvcache::kv_quant_name(kv_cfg.quant);
+    if let Some(sparse) = kv_cfg.dyadic_sparse {
+        resolved_kv_label.push_str(&format!("+sparse(k={})", sparse.top_k));
+    }
     let (prefill_tps, decode_tps, decode_long_tps, hot_ttft_ms) =
         run_timing_phase(&model, kv_cfg, cfg.pp_tokens, cfg.steps, cfg.ctx_len)
             .unwrap_or_else(|e| fail_code(&e, 1));

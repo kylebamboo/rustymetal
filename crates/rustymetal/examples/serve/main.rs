@@ -331,6 +331,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     });
                     explicit.kv_quant = true;
                 }
+                "--kv-sparse-top-k" => cfg.kv_config.dyadic_sparse = Some(cli::parse_kv_sparse_top_k(&val)),
                 "--kv-dtype" => {
                     cfg.kv_config.store_dtype = rustymetal::kvcache::parse_kv_dtype(&val).unwrap_or_else(|e| {
                         eprintln!("{name}: {e}");
@@ -401,10 +402,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return cli::run_router(loaded.router, loaded.models);
     }
 
-    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&cfg.kv_config, tq4_protect_explicit) {
-        eprintln!("{msg}");
-        usage();
-    }
+    cli::validate_kv_flags(&cfg, tq4_protect_explicit, cpu || exact_t2);
     cli::validate_sidecar_flags(&mut cfg, draft_path.is_some(), &seen_flags);
     if cfg.mtp_draft_k.is_some_and(|k| k > 0) && draft_path.is_some() {
         eprintln!("--mtp cannot be combined with --draft-model (choose one speculative decoder)");

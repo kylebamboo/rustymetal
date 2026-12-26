@@ -64,6 +64,7 @@ advanced / research options:
   --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
+  --kv-sparse-top-k N              Read up to N sealed KV blocks exactly per head during Fast decode
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
@@ -168,7 +169,7 @@ pub(super) fn validate_spec_parent(args: &GenerateArgs) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: generate [-m|--model PATH] [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] [<model-dir>] <prompt> [max-tokens]\nRun `rustymetal generate --help` for full option details."
+        "usage: generate [-m|--model PATH] [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] [<model-dir>] <prompt> [max-tokens]\nRun `rustymetal generate --help` for full option details."
     );
     std::process::exit(2)
 }
@@ -396,6 +397,11 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                     kv.quant = rustymetal::kvcache::parse_kv_quant(&v)
                         .map_err(|e| ParseFail::Usage(Some(format!("{name}: {e}"))))?;
                 }
+                "--kv-sparse-top-k" => {
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
+                    kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(&take_val()?)
+                        .map_err(|msg| ParseFail::Usage(Some(msg.into())))?);
+                }
                 "--kv-dtype" => {
                     explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
                     let v = take_val()?;
@@ -532,7 +538,9 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
             "--allow-routed-experts requires --wsp-patch".into(),
         )));
     }
-    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit) {
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(
+        &kv, tq4_protect_explicit, cpu || flags.iter().any(|a| matches!(a.as_str(), "--exact" | "--t2")),
+    ) {
         return Err(ParseFail::Usage(Some(msg.to_string())));
     }
     let is_raw = flags.iter().any(|a| a == "--raw");

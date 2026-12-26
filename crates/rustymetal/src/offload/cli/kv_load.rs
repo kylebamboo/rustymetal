@@ -23,6 +23,11 @@ pub fn resolve_kv_at_load(
     tq4_protect_explicit: bool,
 ) -> Result<KvCacheConfig> {
     let sealed = supports_sealed(model, &cfg);
+    if cfg.dyadic_sparse.is_some() && !sealed {
+        return Err(crate::Error::Unsupported(
+            "--kv-sparse-top-k requires a model supporting sealed KV".into(),
+        ));
+    }
     if cfg.quant != Some(KvQuant::Auto) {
         if cfg.quant == Some(KvQuant::Tq4) && sealed {
             if tq4_protect_explicit {

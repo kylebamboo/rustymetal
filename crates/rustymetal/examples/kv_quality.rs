@@ -124,7 +124,7 @@ fn argmax(row: &[u32], dt: Dtype) -> usize {
     best
 }
 
-const USAGE: &str = "usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--window N --sinks S] [--new N] [--decision-tokens] [--json]";
+const USAGE: &str = "usage: kv_quality <model-dir> <text-file> [tokens] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--fast] [--kv-sparse-top-k N] [--window N --sinks S] [--new N] [--decision-tokens] [--json]";
 
 struct Args<'a> {
     dir: &'a str,
@@ -135,6 +135,7 @@ struct Args<'a> {
     new: usize,
     decision_tokens: bool,
     json: bool,
+    fast: bool,
 }
 
 fn parse_count<T: std::str::FromStr>(name: &str, value: &str) -> std::result::Result<T, String> {
@@ -145,7 +146,7 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
     let mut mode = KvCacheConfig::default();
     let mut tq4_protect_explicit = false;
     let mut new = 100usize;
-    let (mut decision_tokens, mut json) = (false, false);
+    let (mut decision_tokens, mut json, mut fast) = (false, false, false);
     let mut pos = vec![];
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -158,6 +159,7 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
             flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut mode, &mut tq4_protect_explicit) => {}
             "--decision-tokens" => decision_tokens = true,
             "--json" => json = true,
+            "--fast" => fast = true,
             _ if a.starts_with('-') => {
                 let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
                 let mut val = || {
@@ -168,6 +170,11 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
                     "--quant" | "--kv-quant" => {
                         mode.quant = rustymetal::kvcache::parse_kv_quant(val()?)
                             .map_err(|e| format!("{flag}: {e}"))?;
+                    }
+                    "--kv-sparse-top-k" => {
+                        mode.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(
+                            inline.or_else(|| it.next()).unwrap_or_default(),
+                        )?);
                     }
                     "--window" => mode.window = Some(parse_count(flag, val()?)?),
                     "--sinks" => mode.sinks = parse_count(flag, val()?)?,
@@ -183,19 +190,22 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
             _ => pos.push(a),
         }
     }
-    rustymetal::offload::cli::validate_kv_cli_flags(&mode, tq4_protect_explicit)?;
+    rustymetal::offload::cli::validate_kv_cli_flags(&mode, tq4_protect_explicit, false)?;
+    if mode.dyadic_sparse.is_some() && !fast {
+        return Err("kv_quality: --kv-sparse-top-k requires --fast".into());
+    }
     let (dir, text, n_tok) = match pos.as_slice() {
         [dir, text] => (*dir, *text, 4096),
         [dir, text, tokens] => (*dir, *text, parse_count::<usize>("tokens", tokens)?),
         _ if pos.len() > 3 => return Err("too many positional arguments".into()),
         _ => return Err("expected <model-dir> and <text-file>".into()),
     };
-    Ok(Some(Args { dir, text, n_tok, mode, tq4_protect_explicit, new, decision_tokens, json }))
+    Ok(Some(Args { dir, text, n_tok, mode, tq4_protect_explicit, new, decision_tokens, json, fast }))
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Args { dir, text, n_tok, mut mode, tq4_protect_explicit, new, decision_tokens, json } =
+    let Args { dir, text, n_tok, mut mode, tq4_protect_explicit, new, decision_tokens, json, fast } =
         match parse_args(args.iter().map(String::as_str)) {
             Ok(Some(args)) => args,
             Ok(None) => {
@@ -212,7 +222,10 @@ fn main() -> Result<()> {
     let full = KvCacheConfig { prefill_chunk: Some(chunk), ..Default::default() };
     let dir = std::path::Path::new(dir);
     let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
-    let m = LlamaModel::load(dir, Device::Gpu)?;
+    let mut m = LlamaModel::load(dir, Device::Gpu)?;
+    if fast {
+        m.exec_mode = rustymetal::ExecMode::Fast;
+    }
 
     // the logits' dtype: the activations', i.e. the embedding's (not the final norm weight's,
     // which is f32 on Qwen3.5); checked against the first logits below
@@ -355,6 +368,25 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_kv_quality_requires_fast_and_accepts_both_value_forms() -> std::result::Result<(), String> {
+        let base = ["model", "text", "--fast", "--quant=tq-k4v2"];
+        for flags in [&["--kv-sparse-top-k=8"][..], &["--kv-sparse-top-k", "8"][..]] {
+            let args = parse_args(base.into_iter().chain(flags.iter().copied()))?
+                .ok_or("expected parsed arguments")?;
+            assert!(args.fast);
+            assert_eq!(args.mode.dyadic_sparse.map(|s| s.top_k), Some(8));
+        }
+        for (flags, expected) in [
+            (&["--quant=tq-k4v2", "--kv-sparse-top-k=8"][..], "kv_quality: --kv-sparse-top-k requires --fast"),
+            (&["--fast", "--quant=tq-k4v2", "--kv-sparse-top-k=0"], "--kv-sparse-top-k must be >= 1"),
+            (&["--fast", "--quant=q8", "--kv-sparse-top-k=8"], "--kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2"),
+        ] {
+            assert_eq!(parse_args(["model", "text"].into_iter().chain(flags.iter().copied())).err().as_deref(), Some(expected));
+        }
+        Ok(())
+    }
 
     #[test]
     fn parse_args_accepts_reporting_and_value_flags() -> std::result::Result<(), String> {

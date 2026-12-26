@@ -565,3 +565,78 @@ fn cli_matrix_serve_reasoning_cache_policy_and_sort_tools() {
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("--reasoning-cache-policy") && out.contains("excise") && out.contains("--sort-tools"), "{out}");
 }
+
+#[test]
+fn sparse_kv_cli_refuses_invalid_combinations_before_model_io() {
+    let valid = ["--kv-quant=tq4", "--kv-sparse-top-k=8"];
+    let bad_budget = "--kv-sparse-top-k must be >= 1";
+    let bad_quant = "--kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2";
+    let exact = "--kv-sparse-top-k cannot be combined with --exact, --t2, or --cpu";
+    let boundary = "--[no-]kv-tq4-protect-boundaries cannot be combined with --kv-sparse-top-k";
+    let mut cases: Vec<(&[&str], &str)> = vec![
+        (&["generate", MISSING, "hi", "--kv-sparse-top-k=0"], bad_budget),
+        (&["generate", MISSING, "hi", "--kv-sparse-top-k", "-1"], bad_budget),
+        (&["generate", MISSING, "hi", "--kv-sparse-top-k=bad"], bad_budget),
+        (&["serve", MISSING, "--kv-sparse-top-k=8"], bad_quant),
+        (&["serve", MISSING, "--embeddings", "--kv-quant=tq4", "--kv-sparse-top-k=8"],
+            "--embeddings cannot be combined with --kv-sparse-top-k"),
+        (&["bench", MISSING, "--share", "--kv-quant=tq4", "--kv-sparse-top-k=8"],
+            "bench: --share cannot be combined with --kv-sparse-top-k"),
+        (&["long-context", "exact", MISSING, MISSING, "16", "--kv-quant=tq4", "--kv-sparse-top-k=8"], exact),
+        (&["eval-ppl", "-m", MISSING, "-f", MISSING, "--kv-quant=tq4", "--kv-sparse-top-k=8"],
+            "eval_ppl: --kv-sparse-top-k requires --prefill-chunk 1"),
+        (&["eval-ppl", "--logits", MISSING, "--kv-sparse-top-k=8"],
+            "eval_ppl: --kv-sparse-top-k needs a model (-m): --logits takes saved logits"),
+    ];
+    let wrong_quants = ["none", "auto", "q8", "q4", "tq-k8v4"].map(|q| {
+        ["generate", MISSING, "hi", "--kv-sparse-top-k=8", "--kv-quant", q]
+    });
+    cases.extend(wrong_quants.iter().map(|args| (args.as_slice(), bad_quant)));
+    let conflicts = [
+        ("--exact", exact), ("--t2", exact), ("--cpu", exact),
+        ("--kv-dtype=f32", "sealed KV requires --kv-dtype bf16, f16 or default"),
+        ("--kv-tq4-protect-boundaries", boundary), ("--no-kv-tq4-protect-boundaries", boundary),
+        ("--kv-window=256", "kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1"),
+    ].map(|(flag, msg)| (["generate", MISSING, "hi", valid[0], valid[1], flag], msg));
+    cases.extend(conflicts.iter().map(|(args, msg)| (args.as_slice(), *msg)));
+    for (args, msg) in cases {
+        let (code, _, err) = run_code(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(err.lines().any(|line| line == msg), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn sparse_kv_cli_accepts_space_and_equals_and_lists_flag_in_help() {
+    let commands: &[(&[&str], &[&str])] = &[
+        (&["generate"], &[MISSING, "hi"]),
+        (&["serve"], &["-m", MISSING, "--port", "0"]),
+        (&["bench"], &[MISSING]),
+        (&["bench-decode"], &[MISSING]),
+        (&["bench-long"], &[MISSING, "64"]),
+        (&["long-context"], &["bench", MISSING, "64"]),
+        (&["eval-ppl"], &["-m", MISSING, "-f", MISSING, "--prefill-chunk", "1"]),
+    ];
+    for &(command, args) in commands {
+        let (code, help, _) = run_code(&[command, &["--help"]].concat());
+        assert_eq!(code, Some(0), "{command:?}");
+        assert!(help.contains("--kv-sparse-top-k N"), "{command:?}: {help}");
+        for flags in [&["--kv-sparse-top-k=8"][..], &["--kv-sparse-top-k", "8"][..]] {
+            let args = [command, args, &["--kv-quant=tq-k4v2"], flags].concat();
+            let (code, _, err) = run_code(&args);
+            assert_eq!(code, Some(1), "{args:?}: {err}");
+            assert!(err.contains(MISSING), "{args:?}: {err}");
+        }
+    }
+}
+
+#[test]
+fn sparse_kv_daemon_dry_run_forwards_serve_flags() {
+    let xdg = TmpPath::dir("sparse_kv_daemon", "xdg");
+    let (code, out, err) = run_with_xdg(&xdg, &[
+        "daemon", "start", "--dry-run", MISSING, "--",
+        "--kv-quant", "tq-k4v2", "--kv-sparse-top-k", "8",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("--kv-quant tq-k4v2 --kv-sparse-top-k 8"), "{out}");
+}

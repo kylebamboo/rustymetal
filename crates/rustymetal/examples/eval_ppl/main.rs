@@ -59,7 +59,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
-[--kv-dtype f32|bf16|f16|default] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap] \
+[--kv-dtype f32|bf16|f16|default] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap] \
 [--offload auto|none|engram|moe|layer] [--mem-budget BYTES] [--mem-budget-mib N] [--moe-cache-mib N] [--pin-moe-layers L0,L1] [--ple|--shard PATH] [--engram PATH]";
 
 #[derive(Default, Debug)]
@@ -77,6 +77,7 @@ pub struct Args {
     pub per_token: Option<String>,
     pub kv_dtype: Option<String>,
     pub kv_quant: Option<String>,
+    pub kv_sparse: Option<rustymetal::kvcache::DyadicSparseConfig>,
     pub kv_tq4_protect_boundaries: Option<bool>,
     pub kv_window: Option<usize>,
     pub kv_sinks: Option<usize>,
@@ -102,6 +103,7 @@ impl Args {
     pub fn kv_mode(&self) -> Result<Option<(rustymetal::AttnImpl, rustymetal::kvcache::KvCacheConfig)>> {
         if self.kv_dtype.is_none()
             && self.kv_quant.is_none()
+            && self.kv_sparse.is_none()
             && self.kv_tq4_protect_boundaries.is_none()
             && self.kv_window.is_none()
             && self.kv_sinks.is_none()
@@ -128,8 +130,8 @@ impl Args {
                 None => None,
             },
             prefill_chunk: self.prefill_chunk,
+            dyadic_sparse: self.kv_sparse,
             tq4_protect_boundaries: self.kv_tq4_protect_boundaries.unwrap_or(true),
-            ..Default::default()
         };
         Ok(Some((attn, cfg)))
     }
@@ -140,6 +142,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
     let mut a = Args::default();
     let mut it = args.into_iter();
     while let Some(f) = it.next() {
+        if let Some(v) = f.strip_prefix("--kv-sparse-top-k=") {
+            a.kv_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(v)?);
+            continue;
+        }
         if let Some(v) = f.strip_prefix("--kv-quant=") {
             a.kv_quant = Some(v.to_owned());
             continue;
@@ -166,6 +172,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "--per-token" => a.per_token = Some(val()?),
             "--kv-dtype" => a.kv_dtype = Some(val()?),
             "--kv-quant" => a.kv_quant = Some(val()?),
+            "--kv-sparse-top-k" => a.kv_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(&val()?)?),
             "--kv-tq4-protect-boundaries" => a.kv_tq4_protect_boundaries = Some(true),
             "--no-kv-tq4-protect-boundaries" => a.kv_tq4_protect_boundaries = Some(false),
             "--kv-window" => a.kv_window = Some(num(val()?)?),
@@ -197,7 +204,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
     if a.kv_window == Some(0) {
         return Err("--kv-window must be at least 1".into());
     }
-    if a.prefill_chunk == Some(0) {
+    if a.prefill_chunk == Some(0) && a.kv_sparse.is_none() {
         return Err("--prefill-chunk must be at least 1".into());
     }
     if a.kv_sinks.is_some_and(|s| s > 0) && a.kv_window.is_none() {
@@ -209,8 +216,16 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
         Some(q) => rustymetal::kvcache::parse_kv_quant(q).map_err(|e| format!("--kv-quant: {e}"))?,
         None => None,
     };
-    let kv = rustymetal::kvcache::KvCacheConfig { quant: parsed_quant, window: a.kv_window, store_dtype, ..Default::default() };
-    rustymetal::offload::cli::validate_kv_cli_flags(&kv, a.kv_tq4_protect_boundaries.is_some())?;
+    if a.kv_sparse.is_some() && a.logits.is_some() {
+        return Err("--kv-sparse-top-k needs a model (-m): --logits takes saved logits".into());
+    }
+    let kv = rustymetal::kvcache::KvCacheConfig {
+        quant: parsed_quant, window: a.kv_window, store_dtype, dyadic_sparse: a.kv_sparse, ..Default::default()
+    };
+    rustymetal::offload::cli::validate_kv_cli_flags(&kv, a.kv_tq4_protect_boundaries.is_some(), a.cpu || a.exact_t2)?;
+    if a.kv_sparse.is_some() && a.prefill_chunk != Some(1) {
+        return Err("--kv-sparse-top-k requires --prefill-chunk 1".into());
+    }
     if let Some(s) = &a.attn {
         s.parse::<rustymetal::AttnImpl>().map_err(|e| format!("--attn: {e}"))?;
     }

@@ -156,3 +156,73 @@ fn load_time_policy_resolves_auto_and_respects_explicit_dense_and_legacy_choices
         );
     }
 }
+
+#[test]
+fn sparse_kv_models_config_merges_defaults_and_explicit_null() {
+    let loaded = parse_router_config_json(r#"{
+        "defaults":{"kv_quant":"tq4","kv_sparse_top_k":8},
+        "models":[
+            {"path":"inherited.gguf"},
+            {"path":"overridden.gguf","kv_quant":"tq-k4v2","kv_sparse_top_k":16},
+            {"path":"cleared.gguf","kv_quant":"none","kv_sparse_top_k":null,"cpu":true}
+        ]
+    }"#).unwrap();
+    for (entry, top_k) in loaded.models.iter().zip([Some(8), Some(16), None]) {
+        assert_eq!(entry.serve.kv_config.dyadic_sparse.map(|s| s.top_k), top_k);
+        assert!(entry.serve.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT));
+    }
+    let loaded = parse_router_config_json(r#"{
+        "models":[{"path":"default.gguf"},{"path":"explicit.gguf","kv_sparse_top_k":null}]
+    }"#).unwrap();
+    assert!(!loaded.models[0].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT));
+    assert!(loaded.models[1].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT));
+}
+
+#[test]
+fn sparse_kv_models_config_refuses_invalid_effective_policy_before_loading() {
+    let cfg = TmpPath::new("serve-sparse-kv-policy", "models.json");
+    for (fields, expected) in [
+        (r#""kv_sparse_top_k":0"#, "--kv-sparse-top-k must be >= 1"),
+        (r#""kv_sparse_top_k":-1"#, "--kv-sparse-top-k must be >= 1"),
+        (r#""kv_sparse_top_k":1.5"#, "--kv-sparse-top-k must be >= 1"),
+        (r#""kv_sparse_top_k":true"#, "--kv-sparse-top-k must be >= 1"),
+        (r#""kv_sparse_top_k":18446744073709551616"#, "--kv-sparse-top-k must be >= 1"),
+        (r#""kv_sparse_top_k":8,"kv_quant":"q8""#, "--kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2"),
+        (r#""kv_sparse_top_k":8,"exact":true"#, "--kv-sparse-top-k cannot be combined with --exact, --t2, or --cpu"),
+        (r#""kv_sparse_top_k":8,"cpu":true"#, "--kv-sparse-top-k cannot be combined with --exact, --t2, or --cpu"),
+        (r#""kv_sparse_top_k":8,"embeddings":true"#, "--embeddings cannot be combined with --kv-sparse-top-k"),
+        (r#""kv_sparse_top_k":8,"kv_dtype":"f32""#, "sealed KV requires --kv-dtype bf16, f16 or default"),
+        (r#""kv_sparse_top_k":8,"kv_quant":"tq-k3v2","kv_tq4_protect_boundaries":false"#,
+            "--[no-]kv-tq4-protect-boundaries cannot be combined with --kv-sparse-top-k"),
+        (r#""kv_sparse_top_k":8,"kv_window":256"#, "kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1"),
+    ] {
+        let json = format!(r#"{{"defaults":{{"kv_quant":"tq4"}},"models":[{{"path":"{MISSING}",{fields}}}]}}"#);
+        std::fs::write(&cfg, json).unwrap();
+        let (code, _, err) = run_code(&["serve", "--models-config", cfg.to_str().unwrap()]);
+        assert_eq!(code, Some(2), "{fields}: {err}");
+        assert!(err.lines().any(|line| line == expected), "{fields}: {err}");
+    }
+    let (code, _, err) = run_code(&["serve", "--models-config", cfg.to_str().unwrap(), "--kv-sparse-top-k=8"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains(r#"refusing --kv-sparse-top-k (set \"kv_sparse_top_k\""#), "{err}");
+}
+
+#[test]
+fn sparse_kv_load_preserves_budget_and_refuses_models_without_sealed_kv() {
+    let path = TmpPath::new("sparse-kv-load-model", "model.gguf");
+    swa_ring_fixture::write_gemma4_ring_fixture_window(&path, true, 4);
+    let mut model = Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
+    let cfg = KvCacheConfig {
+        quant: Some(KvQuant::Tq4),
+        dyadic_sparse: Some(rustymetal::kvcache::DyadicSparseConfig::new(8)),
+        ..Default::default()
+    };
+    let resolved = resolve_kv_at_load("test", &model, cfg, None, 4096, 1, false).unwrap();
+    assert_eq!(resolved.quant, Some(KvQuant::SealedTq4));
+    assert_eq!(resolved.dyadic_sparse, cfg.dyadic_sparse);
+    assert_eq!(resolved.for_draft().dyadic_sparse, None);
+
+    model.config.sliding_window = Some(256);
+    let err = resolve_kv_at_load("test", &model, cfg, None, 4096, 1, false).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(ref msg) if msg == "--kv-sparse-top-k requires a model supporting sealed KV"));
+}

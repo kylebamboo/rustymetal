@@ -3,7 +3,7 @@
 //! time per token in attention (a profiled step), KV bytes and peak live bytes.
 //!
 //! cargo run --release -p rustymetal --example bench_long -- <model-dir|file.gguf> <context> [steps]
-//!     [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries]
+//!     [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries]
 //!     [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--yarn F]
 //!
 //! `--yarn F`: YaRN RoPE scaling by F over 32768 native positions (Qwen3's documented long-context
@@ -24,12 +24,12 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustymetal bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
+            "usage: rustymetal bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
         );
         return Ok(());
     }
     let usage = || -> ! {
-        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--matmul exact|split-k] [--yarn F]");
+        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--matmul exact|split-k] [--yarn F]");
         std::process::exit(2)
     };
     let mut kv = KvCacheConfig::default();
@@ -42,7 +42,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut exact_t2 = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let (flag, inline_quant) = a.split_once('=').filter(|(name, _)| *name == "--kv-quant")
+        let (flag, inline) = a.split_once('=').filter(|(name, _)| matches!(*name, "--kv-quant" | "--kv-sparse-top-k"))
             .map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
         match flag {
@@ -52,8 +52,13 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--attn" => attn_impl = val().parse().unwrap_or_else(|_| usage()),
             "--matmul" => matmul_impl = val().parse().unwrap_or_else(|_| usage()),
             "--yarn" => yarn = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--kv-sparse-top-k" => {
+                let v = inline.map_or_else(&mut val, str::to_owned);
+                kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(&v)
+                    .unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2) }));
+            }
             "--quant" | "--kv-quant" => {
-                let v = inline_quant.map_or_else(&mut val, str::to_owned);
+                let v = inline.map_or_else(&mut val, str::to_owned);
                 kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
                     eprintln!("{a}: {e}");
                     std::process::exit(2)
@@ -66,7 +71,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             _ => pos.push(a.clone()),
         }
     }
-    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit) {
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit, exact_t2) {
         eprintln!("{msg}");
         std::process::exit(2);
     }
@@ -196,6 +201,9 @@ fn mode(kv: &KvCacheConfig) -> String {
     }
     if let Some(dt) = kv.store_dtype {
         s += &format!(" kv {}", dt.name());
+    }
+    if let Some(sparse) = kv.dyadic_sparse {
+        s.push_str(&format!("+sparse(k={})", sparse.top_k));
     }
     s + &format!(" chunk {}", kv.prefill_chunk.unwrap_or(0))
 }
