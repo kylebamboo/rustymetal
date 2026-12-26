@@ -536,9 +536,8 @@ impl LlamaModel {
         Array::try_concatenate(&refs, 0)
     }
 
-    /// Dispatch specialized architecture stacks (`qwen4`, `llama4`, `inkling2`, `muse`, `gemma4`,
-    /// `deepseek2`, `nemotron_h`, `gpt_oss`, `glm5`), returning `Ok(None)` without consuming
-    /// `cache` when the model uses the generic `self.layers` stack.
+    /// Dispatch specialized architecture stacks. Return `Ok(None)` and leave
+    /// `cache` available for the generic `self.layers` stack.
     pub(super) fn dispatch_arch_hidden(
         &self,
         tokens: &[u32],

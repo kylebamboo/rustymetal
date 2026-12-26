@@ -454,9 +454,8 @@ impl KvCache {
         any
     }
 
-    /// True when any layer holds non-positional recurrent/convolutional state (`GatedDeltaNet`,
-    /// Qwen4 PLE dilated conv / N-gram history, or Inkling 2 shortconv) that cannot be rewound
-    /// arbitrarily without a [`KvPrefixSnapshot`].
+    /// Whether rewinding needs a [`KvPrefixSnapshot`] to restore DeepSeek41
+    /// cache state, linear attention, Qwen4 PLE history, or Inkling 2 shortconv.
     pub fn has_recurrent_state(&self) -> bool {
         self.deepseek41.is_some() || arrays_have_recurrent_state(&self.linear, &self.qwen4_ple_conv, &self.qwen4_prev_tokens, &self.inkling2_conv)
     }

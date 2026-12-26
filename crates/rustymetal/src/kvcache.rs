@@ -386,7 +386,7 @@ impl KvCache {
         self.layers[i] = None;
     }
 
-    /// Rows of storage currently reserved per layer (largest layer capacity if a partial shrink failed).
+    /// Largest layer capacity in rows. DeepSeek41 reports its live length.
     pub fn capacity(&self) -> usize {
         if self.deepseek41.is_some() { return self.len; }
         let tail_cap = self.layers.iter().flatten().map(|(k, _)| k.rows()).max().unwrap_or(0);
