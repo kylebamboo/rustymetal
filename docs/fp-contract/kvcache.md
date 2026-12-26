@@ -51,11 +51,22 @@ no external `--kv-window` or uniform model sliding window, and a 16-bit KV store
 Only full attention layers use the sealed format. SWA rings retain their lossless 16-bit store.
 The first 16 positions stay in the 16-bit sink plane (`SINK_ROWS = 16`). The middle region
 consists of irrevocable 64-token blocks (`SEAL_ROWS = 64`). The 80-row 16-bit tail
-(`TAIL_ROWS = 80`) holds the remaining rows, including up to 16 speculative rows
-(`ERR_SEALED_VERIFY`: `"sealed KV verification supports at most 16 rows"`). Verification never
-seals draft rows (`with_sealed_verify` seals any complete 64-row committed tail block before
-draft rows enter). Rejection reduces the visible tail length, and the next committed append
-seals any complete block before it runs out of tail space. Rewinding to a positive target
+(`TAIL_ROWS = 80`) holds the remaining rows, including up to `SEALED_VERIFY_MAX_ROWS = TAIL_ROWS - SEAL_ROWS = 16`
+speculative rows (`ERR_SEALED_VERIFY`: `"sealed KV verification supports at most 16 rows"`).
+`KvCache::max_sealed_verify_draft()` returns `Some(15)` on sealed caches (`None` when unsealed) so
+speculative passes enforce `1 + draft_len <= 16` rows across `serve/batch_step.rs` (MTP and
+draft-model/n-gram drafts) and `serve/spec.rs`. Verification never seals draft rows: RAII helpers on
+`KvCache` (`kvcache/tq4/sealed.rs`: `enter_sealed_verify`, `exit_sealed_verify`, `with_sealed_verify` /
+`SealedVerifyGuard`, and `try_with_sealed_verify_batch` / `SealedVerifyBatchGuard`) validate
+`rows <= 16`, normalize any complete `>= 64`-row committed tail block before draft rows enter, arm
+`in_spec_verify = true` only for sealed slots being verified, and unconditionally restore each cache's
+prior `in_spec_verify` on return, error, or unwind. `try_with_sealed_verify_batch` checks
+`caches.len() == verify_rows.len()` (`"sealed KV verify batch length mismatch ({}, {})"`), fast-paths
+batches containing no sealed caches without arming any guard, pre-validates `rows <= 16` on all sealed
+caches before mutating any state, and arms only slots with `verify_rows[i] > 0` (`serve/batch_step.rs`,
+while single-slot non-sidecar `serve/spec_sidecar.rs::verify` wraps `model.forward` in
+`with_sealed_verify`). Rejection reduces the visible tail length, and the next committed append seals
+any complete block before it runs out of tail space. Rewinding to a positive target
 before the sealed boundary (`len != 0 && len.saturating_sub(16) < sealed_len`) is refused with
 `ERR_SEALED_REWIND` (`"KV rewind target precedes the sealed KV tail"`). Non-causal vision spans
 (`ERR_VISION_NONCAUSAL`), `shrink_to` / `shrink_to_fit`, `--context-shift`, and `PagedKvPool`
@@ -606,8 +617,11 @@ state or model-defined SWA rings (DeepSeek-V4.1 caches are refused in Slice 1: `
 Checkpoints use pageable host `Box<[u8]>` buffers (`0 B` wired Metal RAM for inactive entries).
 Serve's [automatic turn checkpoints](../SERVE_REFERENCE.md#kv-persistence--context-management)
 require recurrent state.
-- **Captured fields:** per-layer `LinearState` (`conv`, `s`), `qwen4_ple_conv`, `qwen4_prev_tokens`,
-  `inkling2_conv`, `mm_pos`, and optional `mtp_last_hc` (`<= 32 KiB`). Nonempty SWA slots also copy
+- **Captured fields:** per-layer `LinearState` (`conv`, `s`, including NemoChonk GDP-3 recurrent
+  state), `qwen4_ple_conv`, `qwen4_prev_tokens`, `inkling2_conv`, `mm_pos`, and optional single-token
+  `mtp_last_hc` (`<= 32 KiB`, `MTP_LAST_HC_MAX_BYTES`, admitting 3D `[1, 1, d]` with `d > 0` or 4D
+  mHC `[1, 1, s, d]` with `s > 0 && d > 0`; `kvcache/rewind.rs`). `compute_arch_fingerprint` also
+  folds NemoChonk GDP/DSA dimensions and per-block `is_gdp` schedule. Nonempty SWA slots also copy
   retained K/V rows into host blobs, starting at `max(len.saturating_sub(W), ring_end.saturating_sub(R))`.
   Restore checks both planes' dtype, shape, and matching row counts before rebuilding the ring.
   Checkpoints hold no live KV or MTP KV array handles. In-slot rewind reuses intact full-history rows and
@@ -747,9 +761,16 @@ mutation checks listed there.
 `LlamaModel::forward_batch_tokens_selected` emits every logit row for slots with
 `all_rows_per_slot[s] = true` and the last row for slots with it set to `false`, in slot order.
 The single-slot speculative path and per-slot fallback pass that selection to
-`KvCache::forward_speculative_with_last_only`. This still captures applicable recurrent,
-PLE, and Inkling 2 shortconv step states for the full token span (Inkling 2 always enables
-`capture_spec_steps` and records all `t + 1` boundary windows `0..=t` in
+`KvCache::forward_speculative_with_last_only` — except that for sealed KV caches, a slot with
+`all_rows_per_slot[s] = false` (`last_only = true`, both at `B == 1` and in the
+`sealed || !generic_gqa_batch()` per-slot loop in `nn/batch_decode.rs`) bypasses
+`forward_speculative_with_last_only` and calls plain `LlamaModel::forward(..., last_only)` so
+non-speculative sibling slots (such as `> 16`-token forced or piggyback runs) do not spuriously enter
+sealed-verify mode. In multi-adapter `serve` batches (`serve/lora_set.rs` `GroupBatch::run`),
+`group_capture_spec` is likewise scoped per adapter group to
+`self.capture_spec_steps && flags.iter().any(|&f| f)`. Otherwise `forward_speculative_with_last_only`
+still captures applicable recurrent, PLE, and Inkling 2 shortconv step states for the full token span
+(Inkling 2 always enables `capture_spec_steps` and records all `t + 1` boundary windows `0..=t` in
 `KvCache::commit_inkling2_speculative`, allowing `truncate_inkling2_speculative` to restore
 the exact shortconv window at any accepted boundary `base_len..=self.len`). The public
 `KvCache::forward_speculative` requests all rows.

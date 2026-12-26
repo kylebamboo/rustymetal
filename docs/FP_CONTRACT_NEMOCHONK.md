@@ -412,18 +412,21 @@ variants recorded `1/1` on both builds, and no shared pipeline gained either fla
     via `checked_mul(1 << 20)` BEFORE sizing `MoeOffloadStore` `pool_budget` (never
     `.max(total_moe_bytes)`).
   - Pre-mixer overlap (`nemochonk/forward.rs`, `moe_store/eval_node.rs`,
-    `moe_store/dispatch_arch.rs`): routes `shortcut` pre-mixer, submits mixer GPU work via
-    stack-owned `eval_submit` (zero `thread_local!` `EvalTicket`s, zero MoE arena handles bound),
-    stages decode experts via `Arc::get_mut`-checked `pread` + repack on CPU, awaits
-    `mixer_ticket.wait()?`, and dispatches `run_nemochonk_moe_prepared` with `0-ULP` Exact parity
-    to resident NemoChonk.
-  - Pinned `moe_store` safety errors:
-    - Arena in-use (`ArenaInUse`): includes `"moe_arena: attempted CPU write while {n} GPU command buffers hold this arena"`.
-    - Short `pread` (`ShortPread`): `"moe_store: short pread at offset {off}: expected {want} B, got {got} B"`.
+    `moe_store/dispatch_arch.rs`): routes `shortcut` pre-mixer (`NemoChonkMoe::prepare_routed`),
+    submits mixer GPU work via stack-owned `eval_submit` (zero `thread_local!` `EvalTicket`s,
+    zero MoE arena handles bound), stages decode experts via `Arc::get_mut`-checked `pread` +
+    repack on CPU (`stage_decode_layer_overlap`, active when `0 < rows < 32` under
+    `OffloadRung::HybridMoePool`), awaits `mixer_ticket.wait()?`, and dispatches
+    `NemoChonkMoe::finish_routed` -> `moe_store::dispatch_arch::eval_prepared_span` with `0-ULP`
+    Exact parity to resident NemoChonk.
+  - Pinned `moe_store` safety errors (`moe_store/mod.rs`):
+    - Arena in-use (`ArenaInUse`): `"offload: slot arena referenced by live Array or in-flight GPU batch (strong_count={strong_count}); moe_arena: attempted CPU write while {n} GPU command buffers hold this arena"` (`n = strong_count.saturating_sub(1)`).
+    - Short `pread` (`ShortPread`): `"moe_store: short pread at offset {offset}: expected {expected} B, got {got} B ({detail})"`.
 - **`TurnRewindRing` (`kvcache/rewind.rs`, `serve/radix/ring.rs`):**
   - Captures GDP-3 `conv` + `s` (`27.0 MiB` Nano / `56.25 MiB` Flash; `1 + 4` slots = `135`/`281 MiB`
     pageable host `Box<[u8]>` inside the `512 MiB` default host budget) and optional single-token
-    `[1, 1, d_model]` `mtp_last_hc` (`<= 32 KiB`), holding `0 B` wired Metal RAM and `0` KV /
+    3D `[1, 1, d]` (`d > 0`) or 4D mHC `[1, 1, s, d]` (`s > 0 && d > 0`) `mtp_last_hc`
+    (`<= 32 KiB`, `MTP_LAST_HC_MAX_BYTES`), holding `0 B` wired Metal RAM and `0` KV /
     `idx_k` / MTP KV handles (`donatable(1, 1) == true` and `donatable(2, 2) == true` preserved;
     `owned_bytes() == 0` after drop).
   - `compute_arch_fingerprint` folds NemoChonk GDP/DSA dimensions and per-block `is_gdp` schedule.

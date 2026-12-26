@@ -327,19 +327,29 @@ check), `qwen4::mm` unit tests (the position rule, the IMRoPE axis cycle).
   must be prefilled in one chunk.
 - No PLE on this model (`embedding_length_per_layer_input = 0`).
 
-### 5.3b Mistral Small 4 (`pixtral`)
+### 5.3b Mistral Small 4 & NemoChonk (`pixtral`)
 
 Encoder (`vision/pixtral.rs`): a bias-free RMSNorm ViT (14-pixel patch convolution, `v.pre_ln`, SwiGLU
-blocks, 16 heads of 64) with 2-D RoPE over adjacent feature pairs (first 16 pairs rotate by the patch row,
-the last 16 by the column, shifted by `theta^(-2/head_dim)`; the file stores `attn_q` / `attn_k` permuted
-for it), then the projector: RMSNorm (`mm.input_norm`), 2x2 `unfold` (channel-major) + `mm.patch_merger`,
-`mm.1`, tanh GELU, `mm.2`. After every row of merged tokens except the last the `v.token_embd.img_break`
-row follows, so an image is `rows * cols + rows - 1` media tokens (`VisionConfig::tokens_for`). Resize:
-bilinear, edges multiples of 28, 8..1024 merged patches (`--image-min-tokens` / `--image-max-tokens` count the
-patches, not the break rows: a capped image has `rows - 1` more tokens). An `ImageEmbedding` is `nx = tokens, ny = 1`.
-`clip.vision.rope_theta` is read when present (default 10000). Prompt: `[IMG]` x tokens then `[IMG_END]` (no start token).
-The rows replace the embedding in the MLA forward (positions stay 1-D). Checked against transformers on a
-tiny random tower (`tests/multimodal/pixtral_vision.rs`, f32 round-off, GPU == CPU).
+blocks, 16 heads of 64; requires positive `head_dim % 4 == 0`) with 2-D RoPE over adjacent feature pairs
+(first `head_dim / 4` pairs rotate by the patch row, the last `head_dim / 4` by the column, shifted by
+`theta^(-2/head_dim)`; the file stores `attn_q` / `attn_k` permuted for it), then the projector: RMSNorm
+(`mm.input_norm`), 2x2 `unfold` (channel-major) + `mm.patch_merger`, `mm.1` (optional paired bias), tanh
+GELU, `mm.2` (optional paired bias; providing only one of `mm.1.bias`/`mm.2.bias` or a mismatched bias
+shape fails closed with `Error::Format`). After every row of merged tokens except the last the
+`v.token_embd.img_break` row (shape `[projection_dim]`) follows, so an image is `rows * cols + rows - 1`
+media tokens (`VisionConfig::tokens_for`). Resize: bilinear, edges multiples of 28, 8..1024 merged
+patches (`--image-min-tokens` / `--image-max-tokens` count the patches, not the break rows: a capped
+image has `rows - 1` more tokens). An `ImageEmbedding` is `nx = tokens, ny = 1`.
+`clip.vision.rope_theta` is read when present (default 10000). Prompt: `[IMG]` x tokens then `[IMG_END]`
+(no start token). On Mistral Small 4 (`mistral4`), the rows replace the embedding in the MLA forward
+(positions stay 1-D). On NemoChonk (`nemochonk`), `vision::attach` first runs `validate_nemochonk_mmproj`
+to enforce adjacent-pair (`traditional = true`) 2-D rotary metadata (`head_dim % 4 == 0`,
+`clip.vision.rope.dimension_count == head_dim` when present, normal/interleaved `rope_type`, no NeoX
+half-split flags; mismatch fails closed with `"mmproj: pixtral rotary pair layout mismatch for nemochonk"`),
+validates `v.token_embd.img_break` and paired biases, and splices embeddings via `qwen4::mm::embed` in
+`nemochonk::forward` (`qwen4::mm::model_tokens` in `nemochonk::mtp`; [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md) §8).
+Checked against transformers on a tiny random tower (`tests/multimodal/pixtral_vision.rs`, f32 round-off,
+GPU == CPU) and on NemoChonk (`tests/nemochonk/vision_offload_rewind.rs`, `0-ULP` GPU == CPU in Exact).
 
 ### 5.3c Llama 4 (`llama4`)
 

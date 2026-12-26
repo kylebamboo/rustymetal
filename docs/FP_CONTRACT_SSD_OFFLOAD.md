@@ -158,6 +158,9 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
 `Inkling2` always, and on `Gemma 4`/`DeepSeek2`-family (`Mistral 4`) only when dense or (`interleaved()` and
 `(I * qs_per_row(K) * qs_dtype().size()) % 4 == 0`); planar formats and odd-`Q6_K` `I` use 3-arena
 `(gate, up, down)` via one `2*I` read split into `0..I -> gate` and `I..2*I -> up`.
+`MoeArchKind::NemoChonk` scans trunk 2-matrix (`up`/`down`, `UpDownOnly`) Shortcut-MoE blocks
+(`moe_store/gguf_scan.rs`), keeping any inline `blk.{layers}` MTP block resident and refusing
+`ffn_gate_exps.weight` fail-closed.
 
 ### 6.2 `MoeSlotDirectory` Determinism & Two-Phase Atomic Rollback
 - Each slot holds `(key: Option<ExpertKey>, tier: Free|Probation|Protected, last_touch_tick: u64, pinned_step: u64)`.
@@ -208,6 +211,19 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
     `Prefill -> Decode` awaits `ticket_last`, restores decode arenas, and seeds only completed banks
     (`E <= u16::MAX`); mid-prefill `IoFailure` clears `bank_loaded_layer`, clears `MoeSlotDirectory`,
     awaits live `EvalTicket`s, and RAII-joins workers.
+- **NemoChonk pre-mixer `pread` overlap & budget accounting (`gguf/model.rs`, `moe_store/{gguf_load,eval_node,decode_exec,dispatch_arch}.rs`, `nemochonk/forward.rs`):**
+  - Before sizing `MoeOffloadStore`, NemoChonk supplies `arch_kv_override` (true `kv_est.peak_bytes`
+    including FP32 DSA `idx_k`, tiled `QsaSelect` scratch, and GDP-3 state, plus `spec_steps_bytes`
+    via `ModelMemoryFootprint::with_extra_scratch`) and deducts resident trunk + inline MTP
+    (`fixed_backbone_bytes`), `kv_est.peak_bytes`, `engram_bytes`, `spec_steps_bytes`, and the
+    Rung 2 `prefill_staging_reserve` (`max_layer_bytes`) using checked `mib_to_bytes`.
+  - Under `OffloadRung::HybridMoePool` with `should_overlap_decode(rows)` (`0 < rows < 32`),
+    `nemochonk::forward` routes the pre-mixer `shortcut` tensor (`NemoChonkMoe::prepare_routed`),
+    submits the mixer command buffer via stack-owned `eval_submit` (zero MoE arena handles bound),
+    stages decode experts on CPU via `stage_decode_layer_overlap` (enforcing `Arc::get_mut`
+    exclusivity and `ShortPread` detection), awaits `mixer_ticket.wait()?`, and consumes the
+    `PreparedDecodeSpan` through `NemoChonkMoe::finish_routed` -> `dispatch_arch::eval_prepared_span`
+    at `0-ULP` Exact parity with resident NemoChonk ([FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md) §8).
 - **Auto-MTP gating:** When `offloaded_moe_layers > 0` (Rung 2/3), default auto-MTP `draft_num_predict = 0`
   (respecting explicit `--mtp K` CLI override); Rungs 0–1 retain model default MTP depth.
 - **Training & WSP guards:** Reverse-mode autodiff (`vjp`/`value_and_grad`) refuses Rung 2–3 MoE offload
@@ -228,7 +244,8 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
   - `offload: slot stride overflow (bytes_per_expert={b})`
   - `offload: pool exhausted by active step (requested_unique={d}, capacity={p})`
   - `offload: insufficient memory budget for {plan}`
-  - `offload: slot arena referenced by live Array or in-flight GPU batch (strong_count={n})`
+  - `offload: slot arena referenced by live Array or in-flight GPU batch (strong_count={strong_count}); moe_arena: attempted CPU write while {n} GPU command buffers hold this arena` (`n = strong_count.saturating_sub(1)`)
+  - `moe_store: short pread at offset {offset}: expected {expected} B, got {got} B ({detail})`
   - `moe_arena: required active slots ({need}) exceed MAX_EXPERTS (4096)`
   - `offload: training/backward unsupported on Rung 2/3 MoE offload; use --offload none|engram`
   - `offload: WSP unsupported on unpinned offloaded layer {layer}; pin via --pin-moe-layers {layer} or use --offload none|engram`

@@ -7,6 +7,46 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- NemoChonk Slice 3 — Pixtral `--mmproj`, SSD MoE pre-mixer `pread` overlap, and `TurnRewindRing`:
+  - Unlocks `pixtral` vision projectors (`vision.rs`, `vision/pixtral.rs`) for `nemochonk` with
+    upfront adjacent-pair (`traditional = true`) 2-D rotary validation (`validate_nemochonk_mmproj`),
+    `v.token_embd.img_break` shape checks, optional paired `mm.1.bias`/`mm.2.bias`, and
+    `qwen4::mm::{embed,model_tokens}` splicing in `nemochonk::{forward,mtp}`.
+  - Adds `MoeArchKind::NemoChonk` 2-matrix (`up`/`down`, `UpDownOnly`) Shortcut-MoE scanning
+    (`moe_store/gguf_scan.rs`, keeping inline `blk.{layers}` MTP resident and refusing
+    `ffn_gate_exps.weight`), full NemoChonk budget deduction (`arch_kv_override`,
+    `with_extra_scratch`, `prefill_staging_reserve` in `gguf/model.rs` / `moe_store/gguf_load.rs`),
+    Rung 2 pre-mixer `pread` overlap (`should_overlap_decode`, `stage_decode_layer_overlap` ->
+    `NemoChonkMoe::finish_routed` / `dispatch_arch::eval_prepared_span`, `0-ULP` Exact parity),
+    and pinned `ArenaInUse` / `ShortPread` diagnostics (`moe_store/mod.rs`).
+  - Wires `TurnRewindRing` (`kvcache/rewind.rs`) for NemoChonk GDP-3 recurrent state, folds
+    NemoChonk GDP/DSA dimensions and per-block `is_gdp` schedule into `compute_arch_fingerprint`,
+    and admits single-token 3D `[1, 1, d]` (`d > 0`) or 4D mHC `[1, 1, s, d]` (`s > 0 && d > 0`)
+    `mtp_last_hc` tensors up to `32 KiB`.
+    [NemoChonk contract](docs/FP_CONTRACT_NEMOCHONK.md#8-slice-3-pixtral-mmproj-ssd-moe-pre-mixer-overlap--turnrewindring) ·
+    [SSD offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md#63-operation-order-side-tensor-orig_idx-chunking--prefill-double-buffering) ·
+    [Vision notes](docs/VISION.md#53b-mistral-small-4--nemochonk-pixtral)
+- Animated WebP frame decoding for multimodal embeddings and standalone images:
+  - Adds RIFF/ANMF header validation, RFC 9649 §2.7.1 integer RGBA SrcOver compositing + disposal,
+    and VP8L / raw or lossless VP8 `ALPH` plane decoding (`image/webp/anim.rs`, `image.rs`).
+  - Composites frame zero for standalone `image::decode` (`--image`, chat `image_url`), streams
+    ordered full-canvas RGB8 frames (up to 32 frames and `2^25` total canvas pixels) for
+    `rustymetal embed --video-frames` and `/v1/embeddings` `video_frames` (`vision/media_frames.rs`),
+    and enforces expanded frame/token budgets (and HTTP `413` encoder batch-work limits) before
+    pixel or PCM decoding.
+    [Vision notes](docs/VISION.md) ·
+    [Serving reference](docs/SERVE_REFERENCE.md#multimodal-embeddings) ·
+    [CLI reference](docs/CLI_REFERENCE.md#rustymetal-embed)
+- Sealed KV speculative verification guards (`kvcache/tq4/sealed.rs`, `serve/{batch_step,spec,spec_sidecar,lora_set}.rs`, `nn/batch_decode.rs`):
+  - Adds RAII `KvCache` helpers (`enter_sealed_verify`, `exit_sealed_verify`, `with_sealed_verify`,
+    `try_with_sealed_verify_batch`, `max_sealed_verify_draft`), caps sealed speculative drafts to
+    `<= 15` tokens (`1 + draft_len <= 16` rows, `SEALED_VERIFY_MAX_ROWS = TAIL_ROWS - SEAL_ROWS`),
+    fast-paths unsealed batches, arms sealed-verify mode in `serve/batch_step.rs` and
+    `serve/spec_sidecar.rs`, bypasses `forward_speculative_with_last_only` on non-speculative
+    `last_only` sealed slots (both `B == 1` and multi-slot fallback), and scopes
+    `group_capture_spec` per adapter group in `serve/lora_set.rs`.
+    [KV contract](docs/fp-contract/kvcache.md#sealed-block-h64-global-kv) ·
+    [TQ4 contract](docs/FP_CONTRACT_TQ4.md)
 - Llama 4 (`llama4`) tiled vision projector (`--mmproj`):
   - Adds `vision/llama4.rs` (`ProjectorKind::Llama4`, `SUPPORTED_VISION_PROJECTORS` `"llama4"`),
     tiled canvas selection and bilinear RGB8 preprocessing with right/bottom zero-padding and
