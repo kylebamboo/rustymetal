@@ -146,7 +146,8 @@ pub fn compute_arch_fingerprint(model: &LlamaModel, kv: &KvCacheConfig) -> u64 {
         | (u32::from(model.nanbeige.is_some()) << 10)
         | (u32::from(c.hybrid.is_some()) << 11)
         | (u32::from(c.moe.is_some()) << 12)
-        | (u32::from(model.nemochonk.is_some()) << 13);
+        | (u32::from(model.nemochonk.is_some()) << 13)
+        | (u32::from(model.deepseek41.is_some()) << 14);
     for v in [
         u64::from(flags), c.num_layers as u64, model.cache_layers() as u64, c.hidden_size as u64,
         c.num_heads as u64, c.num_kv_heads as u64, c.head_dim as u64, c.intermediate_size as u64,
@@ -245,6 +246,9 @@ pub fn capture_turn_checkpoint(
     arch_fingerprint: u64,
     expected_kv_quant_tag: u8,
 ) -> Result<TurnCheckpoint> {
+    if cache.deepseek41.is_some() {
+        return Err(Error::Unsupported("deepseek41: turn rewind checkpointing unsupported (Slice 1)".into()));
+    }
     if !cache.has_recurrent_state() && !cache.has_swa_rings() {
         return Err(Error::Unsupported("turn rewind checkpoint requires a cache with recurrent state or SWA rings".into()));
     }
@@ -332,6 +336,9 @@ pub fn restore_checkpoint_into_cache(
     }
     if cp.kv_quant_tag != expected_kv_quant_tag || kv_quant_tag(&cache.config) != expected_kv_quant_tag {
         return Err(RestoreRejectReason::KvQuantTagMismatch);
+    }
+    if cache.deepseek41.is_some() {
+        return Err(RestoreRejectReason::PartialLayerOrShapeMismatch);
     }
     if cache.poisoned || cache.config.window.is_some() || cp.token_len > cache.len || cache.verify_prefix_stores_with_ring_restore(cp.token_len, true).is_err() {
         return Err(RestoreRejectReason::CachePoisonedOrShorter);
@@ -586,6 +593,38 @@ mod tests {
             inkling2_conv: vec![None],
             mtp_last_hc: None,
         })
+    }
+
+    #[test]
+    fn deepseek41_turn_checkpoint_capture_is_unsupported() {
+        let mut cache = KvCache::new(1, KvCacheConfig::default());
+        cache.deepseek41 = Some(super::super::deepseek41::DeepSeek41KvState::new(1));
+        assert!(matches!(
+            capture_turn_checkpoint(&cache, &[], None, 0xAA, 0),
+            Err(Error::Unsupported(ref msg)) if msg == "deepseek41: turn rewind checkpointing unsupported (Slice 1)"
+        ));
+    }
+
+    #[test]
+    fn deepseek41_turn_checkpoint_restore_is_atomic_on_rejection() {
+        let mut cache = KvCache::new(1, KvCacheConfig::default());
+        cache.len = 3;
+        let mut cp = fake_cp(&[1], 0, None).as_ref().clone();
+        cp.layer_mask = 0;
+        // This empty checkpoint passed the generic restore checks before the architecture guard.
+        assert!(restore_checkpoint_into_cache(&mut cache, &cp, 0xAA, 0, Device::Cpu).is_ok());
+        assert_eq!(cache.len(), 1);
+
+        cache.len = 3;
+        let mut state = super::super::deepseek41::DeepSeek41KvState::new(1);
+        state.prev = vec![2, 3];
+        cache.deepseek41 = Some(state);
+        assert!(matches!(
+            restore_checkpoint_into_cache(&mut cache, &cp, 0xAA, 0, Device::Cpu),
+            Err(RestoreRejectReason::PartialLayerOrShapeMismatch)
+        ));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.deepseek41.as_ref().map(|s| s.prev.as_slice()), Some([2, 3].as_slice()));
     }
 
     #[test]

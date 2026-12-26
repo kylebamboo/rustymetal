@@ -11,6 +11,8 @@ Queries use the low-rank query projection with RMSNorm between its two weights.
 Apply NeoX RoPE to trailing channels of queries and keys. Uncompressed layers use plain
 RoPE. Compressed layers use the alternate base and unit-amplitude YaRN. The weighted
 value is inverse-rotated before contiguous head-group projection and ascending concatenation.
+The GGUF group projection may store output rows flattened across groups or as an explicit
+group axis. Both layouts use the same consecutive rows for each group.
 
 A ratio-two owner buffers an odd final projected value and gate. Completed blocks cast
 their channel-wise gate to F32, take softmax across the two tokens, multiply the projected
@@ -53,7 +55,7 @@ the gated value to the per-stream residual.
 
 ## Experts
 
-Compute router logits with F32 accumulation and scores as
+Preserve F32 router weights from GGUF and compute router logits with F32 accumulation. Compute scores as
 `sqrt(relu(x) + log(1 + exp(-abs(x))))`. Selection bias only affects selection,
 including the sum of the top two scores per expert group. Gather unbiased scores.
 For normalized routing with more than one chosen expert, divide by

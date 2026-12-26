@@ -118,9 +118,18 @@ impl Shapes {
         if tl.loader.gguf.info(&dormant).is_some() {
             let _ = tl.bias(&dormant, i, e)?;
         }
+        let router_name = p("ffn_gate_inp");
+        let router = if tl.need(&router_name, &[d, e])?.ty == super::GgmlType::F32 {
+            crate::nn::Linear::Dense {
+                w: tl.loader.f32(&router_name)?,
+                bias: None,
+            }
+        } else {
+            tl.linear(&router_name, d, e)?
+        };
         Ok(Ffn {
             norm: tl.norm(&p("ffn_norm"), d)?,
-            router: tl.linear(&p("ffn_gate_inp"), d, e)?,
+            router,
             bias: tl.bias(&format!("blk.{i}.exp_probs_b.bias"), i, e)?,
             gate: tl.experts(&p("ffn_gate_exps"), d, m, e)?,
             up: tl.experts(&p("ffn_up_exps"), d, m, e)?,
@@ -260,7 +269,8 @@ impl Gguf {
             if used.contains(name)
                 || (self.is_nvfp4_scale_of(name)
                     && name
-                        .strip_suffix(".scale")
+                        .strip_suffix(".input_scale")
+                        .or_else(|| name.strip_suffix(".scale"))
                         .is_some_and(|stem| used.contains(&format!("{stem}.weight"))))
             {
                 continue;

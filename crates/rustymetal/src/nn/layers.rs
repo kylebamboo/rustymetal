@@ -10,6 +10,18 @@ pub enum Linear {
 }
 
 impl Linear {
+    pub(crate) fn append_weight_arrays(&self, out: &mut Vec<Array>) {
+        match self {
+            Self::Dense { w, bias } => out.extend(std::iter::once(w.clone()).chain(bias.clone())),
+            Self::Quantized { wq, scales, biases, bias, .. } => {
+                out.extend([wq.clone(), scales.clone(), biases.clone()].into_iter().chain(bias.clone()));
+            }
+            Self::Gguf { w, bias } => {
+                out.extend(w.distinct_planes().into_iter().cloned().chain(bias.clone()));
+            }
+        }
+    }
+
     /// `{name}.weight` (+ `{name}.scales`/`{name}.biases` if quantised, `{name}.bias` if any).
     /// A quantised layer must match its configured (group, bits) exactly.
     pub fn load(w: &Weights, name: &str, quant: Option<&Quantization>) -> Result<Linear> {

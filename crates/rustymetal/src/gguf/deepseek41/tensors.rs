@@ -72,10 +72,35 @@ impl Tensors<'_> {
         self.loader.experts(name)
     }
 
-    pub fn groups(&self, name: &str, input: usize, output: usize, groups: usize) -> Result<Vec<Linear>> {
-        let info = self.need(name, &[input, output, groups])?;
+    pub fn groups(
+        &self,
+        name: &str,
+        input: usize,
+        output: usize,
+        groups: usize,
+    ) -> Result<Vec<Linear>> {
+        let rows = output.checked_mul(groups).ok_or_else(|| {
+            Error::Format(format!(
+                "deepseek41: tensor {name:?} group row count overflows"
+            ))
+        })?;
+        let info = self.loader.gguf.info(name).ok_or_else(|| {
+            Error::Format(format!("deepseek41: missing required GGUF tensor {name:?}"))
+        })?;
+        if info.dims != [input, output, groups] && info.dims != [input, rows] {
+            return Err(Error::Format(format!(
+                "deepseek41: tensor {name:?} has ggml dims {:?}, expected {:?} or {:?}",
+                info.dims,
+                [input, output, groups],
+                [input, rows]
+            )));
+        }
+        self.used.borrow_mut().insert(name.to_owned());
         if info.ty.dtype().is_some() {
-            let w = self.loader.dense_3d(name)?;
+            let w = self
+                .loader
+                .dense(name)?
+                .try_reshape(&[groups, output, input])?;
             return (0..groups)
                 .map(|g| {
                     Ok(Linear::Dense {
@@ -85,16 +110,17 @@ impl Tensors<'_> {
                 })
                 .collect();
         }
-        let format = GgufFormat::from_ggml_type(info.ty.id())
-            .ok_or_else(|| Error::Unsupported(format!("deepseek41: unsupported tensor type for {name:?}")))?;
+        let format = GgufFormat::from_ggml_type(info.ty.id()).ok_or_else(|| {
+            Error::Unsupported(format!("deepseek41: unsupported tensor type for {name:?}"))
+        })?;
         if format == GgufFormat::NVFP4 {
             let gguf = self.loader.gguf;
             let (t, image) = gguf.lookup(name)?;
             let raw = image.slice(t.offset, t.offset + t.nbytes)?;
-            let scales = gguf.tensor_scale(name, output * groups, groups)?;
+            let scales = gguf.tensor_scale(name, rows, groups)?;
             let stride = t.nbytes / groups;
             let group_scales = (scales.len() / groups).max(1);
-            return (0..groups)
+            let weights = (0..groups)
                 .map(|g| {
                     let w = crate::GgufWeight::from_blocks_scaled(
                         &raw[g * stride..(g + 1) * stride],
@@ -109,9 +135,11 @@ impl Tensors<'_> {
                     )?;
                     Ok(Linear::Gguf { w, bias: None })
                 })
-                .collect();
+                .collect::<Result<_>>()?;
+            image.release(t.offset, t.offset + t.nbytes);
+            return Ok(weights);
         }
-        let w = self.loader.gguf.gguf_weight(name, format, &[output * groups, input])?;
+        let w = self.loader.gguf.gguf_weight(name, format, &[rows, input])?;
         (0..groups)
             .map(|g| {
                 Ok(Linear::Gguf {

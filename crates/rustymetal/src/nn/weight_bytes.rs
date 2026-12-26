@@ -42,7 +42,12 @@ impl LlamaModel {
             .as_ref()
             .and_then(|q| q.ple_table.as_ref())
             .map_or(0, |t| t.host_owned_bytes());
-        g4.saturating_add(q4)
+        let ds = self
+            .deepseek41
+            .as_ref()
+            .and_then(|d| d.engram.as_ref())
+            .map_or(0, |e| e.table.host_owned_bytes());
+        g4.saturating_add(q4).saturating_add(ds)
     }
 
     fn count_weight_bytes(&self, include_adapter: bool) -> (usize, usize) {
@@ -78,6 +83,11 @@ impl LlamaModel {
         };
         for a in crate::lora::base_arrays(self) {
             add(a);
+        }
+        if let Some(ds) = &self.deepseek41 {
+            for a in ds.arrays() {
+                add(a);
+            }
         }
         if let Some(q4) = &self.qwen4 {
             add(q4.unit_d.clone());

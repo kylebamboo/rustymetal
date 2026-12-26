@@ -41,6 +41,16 @@ impl DeepSeek41 {
         cache: Option<&mut KvCache>,
         pad_mask: Option<&Array>,
     ) -> Result<Array> {
+        if model.steer.is_some() {
+            return Err(Error::Unsupported(
+                "residual-stream tapping and steering are not supported on DeepSeek-V4.1 multi-stream hyper-connection models".into(),
+            ));
+        }
+        if cache.as_ref().is_some_and(|c| c.poisoned) {
+            return Err(Error::Unsupported(
+                "this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into(),
+            ));
+        }
         if model.media.is_some()
             || cache.as_ref().is_some_and(|c| !c.mm_pos.is_empty())
             || tokens.iter().copied().any(crate::vision::media::is_media)

@@ -11,15 +11,7 @@ use crate::nn::{FeedForward, Linear, LlamaModel, Projections, RmsNorm};
 use crate::Array;
 
 pub(crate) fn lin(l: &Linear, v: &mut Vec<Array>) {
-    match l {
-        Linear::Dense { w, bias } => v.extend(std::iter::once(w.clone()).chain(bias.clone())),
-        Linear::Quantized { wq, scales, biases, bias, .. } => {
-            v.extend([wq.clone(), scales.clone(), biases.clone()].into_iter().chain(bias.clone()));
-        }
-        Linear::Gguf { w, bias } => {
-            v.extend(w.distinct_planes().into_iter().cloned().chain(bias.clone()));
-        }
-    }
+    l.append_weight_arrays(v);
 }
 
 pub(crate) fn proj(p: &Projections, v: &mut Vec<Array>) {

@@ -1,9 +1,63 @@
+use crate::Array;
 use crate::kvcache::{KvCacheConfig, KvEstimate, KvUse};
 use crate::nn::LlamaModel;
 
 use super::DeepSeek41;
 
 impl DeepSeek41 {
+    pub(crate) fn arrays(&self) -> Vec<Array> {
+        let mut out = Vec::new();
+        for layer in &self.layers {
+            let a = &layer.attn;
+            let f = &layer.ffn;
+            for n in [&a.norm, &a.qa_norm, &a.kv_norm, &f.norm] {
+                out.push(n.weight.clone());
+                out.extend(n.zc_raw.clone());
+            }
+            out.extend([a.sinks.clone(), f.bias.clone()]);
+            for w in [
+                &a.qa,
+                &a.qb,
+                &a.kv,
+                &a.out_b,
+                &f.router,
+                &f.shared_gate,
+                &f.shared_up,
+                &f.shared_down,
+            ]
+            .into_iter()
+            .chain(&a.out_a)
+            {
+                w.append_weight_arrays(&mut out);
+            }
+            for e in [&f.gate, &f.up, &f.down] {
+                out.extend(e.arrays());
+            }
+            if let Some(c) = &a.compressor {
+                for n in [&c.norm, &c.index_norm] {
+                    out.push(n.weight.clone());
+                    out.extend(n.zc_raw.clone());
+                }
+                for w in [&c.value, &c.index_k].into_iter().chain(&c.gate) {
+                    w.append_weight_arrays(&mut out);
+                }
+            }
+            if let Some(i) = &a.indexer {
+                i.q.append_weight_arrays(&mut out);
+                i.projection.append_weight_arrays(&mut out);
+            }
+            for hc in [&layer.attn_hc, &layer.ffn_hc] {
+                hc.projection.append_weight_arrays(&mut out);
+                out.extend([hc.base.clone(), hc.scale.clone()]);
+            }
+            if let Some((_, e)) = &layer.engram {
+                e.kv.append_weight_arrays(&mut out);
+                out.push(e.gate.clone());
+            }
+        }
+        out
+    }
+
     pub(crate) fn estimate(
         &self,
         model: &LlamaModel,
