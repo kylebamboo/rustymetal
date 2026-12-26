@@ -33,13 +33,18 @@ pub(super) fn sizing(g: &Gguf, patch: usize, head_dim: usize, mean: [f32; 3], st
     if g.get("clip.use_silu").and_then(|v| v.as_bool()) == Some(true) {
         return Err(Error::Unsupported("mmproj: clip.use_silu=true is not supported for llama4".into()));
     }
-    if g.get("clip.use_gelu").and_then(|v| v.as_bool()) == Some(false) {
+    if g.get("clip.use_gelu").and_then(|v| v.as_bool()) == Some(false)
+        && g.get("clip.use_gelu_erf").and_then(|v| v.as_bool()) != Some(true)
+    {
         return Err(Error::Unsupported("mmproj: QuickGELU (clip.use_gelu=false) is not supported".into()));
     }
     // The bounds above make this at most 16 * 2048².
     let area = sz * sz;
     let tpt = tokens_per_tile(sz, patch, m);
-    check_token_cap(tpt, MAX_MEDIA_TOKENS)?;
+    let min_one = tpt + 1;
+    if min_one > MAX_MEDIA_TOKENS {
+        return Err(Error::Format(format!("mmproj: one llama4 tile needs {min_one} tokens, exceeding MAX_MEDIA_TOKENS ({MAX_MEDIA_TOKENS})")));
+    }
     let cap = tile_cap(t, tpt, MAX_MEDIA_TOKENS);
     let size = preprocess::SizeRule { align: sz, min_pixels: area, max_pixels: cap * area, round_half_even: false };
     Ok((m, size))
@@ -68,7 +73,7 @@ fn tile_cap(max_tiles: usize, tpt: usize, max_tokens: usize) -> usize {
 
 pub(super) fn tokens_for(c: &VisionConfig, tw: usize, th: usize) -> usize {
     let s = c.size.align;
-    if s == 0 || tw == 0 || th == 0 || !tw.is_multiple_of(s) || !th.is_multiple_of(s) {
+    if s == 0 || c.patch_size == 0 || c.n_merge == 0 || tw == 0 || th == 0 || !tw.is_multiple_of(s) || !th.is_multiple_of(s) {
         return 0;
     }
     (tw / s).checked_mul(th / s).and_then(|tiles| token_count(tiles, tokens_per_tile(s, c.patch_size, c.n_merge))).unwrap_or(0)
@@ -87,6 +92,9 @@ pub(super) fn target(c: &VisionConfig, w: usize, h: usize) -> Result<(usize, usi
         return Err(Error::InvalidArgument(format!("cannot size a {w}x{h} image")));
     }
     let s = c.size.align;
+    if s == 0 || c.size.min_pixels == 0 || c.size.max_pixels < c.size.min_pixels {
+        return Err(Error::InvalidArgument("invalid llama4 image sizing rule".into()));
+    }
     let cap = c.size.max_pixels / c.size.min_pixels;
     let mut best = (true, f64::INFINITY, usize::MAX, s, s);
     for ty in 1..=cap {

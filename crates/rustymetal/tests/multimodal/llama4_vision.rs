@@ -3,6 +3,7 @@ use crate::tmp_path::TmpPath;
 use rustymetal::gguf::{ArrayValue, GgmlType as Ty, Value};
 use rustymetal::image::RgbImage;
 use rustymetal::kvcache::KvCacheConfig;
+use rustymetal::mmproj::inspect_header;
 use rustymetal::serve::chat::{ChatMessage, encode_chat_messages, encode_cli_chat_prompt};
 use rustymetal::vision::{self, ProjectorKind, VisionModel};
 use rustymetal::{Device, Dtype, Error, ExecMode, Result};
@@ -144,6 +145,63 @@ fn llama4_vision_config_and_tensor_refusals() -> Result<()> {
     projector(&mm, Ty::F32, &[], &flat)?;
     let vm = VisionModel::load(&mm, Device::Cpu)?;
     assert_eq!(vm.encode_tiles(&[image(S, S)])?[0].shape(), [4, D]);
+    Ok(())
+}
+
+#[test]
+fn llama4_vision_accepts_explicit_erf_gelu() -> Result<()> {
+    let mm = TmpPath::new("llama4-vision", "erf-gelu.gguf");
+    projector(&mm, Ty::F32, &[("clip.use_gelu", Value::Bool(false)), ("clip.use_gelu_erf", Value::Bool(true))], VIT_TENSORS)?;
+    assert_eq!(inspect_header(&mm)?.vision_projector_type.as_deref(), Some("llama4"));
+    VisionModel::load(&mm, Device::Cpu)?;
+    Ok(())
+}
+
+#[test]
+fn llama4_vision_header_refuses_unsupported_activations() -> Result<()> {
+    let mm = TmpPath::new("llama4-vision", "activation-refusals.gguf");
+    let quick_gelu_msg = "mmproj: QuickGELU (clip.use_gelu=false) is not supported";
+    for (overrides, msg) in [
+        (&[("clip.use_silu", Value::Bool(true))][..], "mmproj: clip.use_silu=true is not supported for llama4"),
+        (&[("clip.use_gelu", Value::Bool(false))][..], quick_gelu_msg),
+        (&[("clip.use_gelu", Value::Bool(false)), ("clip.use_gelu_erf", Value::Bool(false))][..], quick_gelu_msg),
+    ] {
+        projector(&mm, Ty::F32, overrides, &[])?;
+        assert!(matches!(inspect_header(&mm), Err(Error::Unsupported(s)) if s == msg));
+    }
+    Ok(())
+}
+
+#[test]
+fn llama4_vision_rejects_oversized_tile_metadata() -> Result<()> {
+    let mm = TmpPath::new("llama4-vision", "oversized-tile.gguf");
+    projector(&mm, Ty::F32, &[("clip.vision.image_size", Value::U32(1024))], &[])?;
+    assert!(matches!(
+        VisionModel::load(&mm, Device::Cpu),
+        Err(Error::Format(s)) if s == "mmproj: one llama4 tile needs 16385 tokens, exceeding MAX_MEDIA_TOKENS (8192)"
+    ));
+    Ok(())
+}
+
+#[test]
+fn llama4_vision_guards_invalid_manual_sizing() -> Result<()> {
+    let mm = TmpPath::new("llama4-vision", "manual-sizing.gguf");
+    projector(&mm, Ty::F32, &[], VIT_TENSORS)?;
+    let vm = VisionModel::load(&mm, Device::Cpu)?;
+    for (patch, merge) in [(0, vm.config.n_merge), (vm.config.patch_size, 0)] {
+        let mut config = vm.config.clone();
+        config.patch_size = patch;
+        config.n_merge = merge;
+        assert_eq!(config.tokens_for(S, S), 0);
+    }
+    let size = vm.config.size;
+    for (align, min_pixels, max_pixels) in [(0, size.min_pixels, size.max_pixels), (size.align, 0, size.max_pixels), (size.align, size.min_pixels, size.min_pixels - 1)] {
+        let mut config = vm.config.clone();
+        config.size.align = align;
+        config.size.min_pixels = min_pixels;
+        config.size.max_pixels = max_pixels;
+        assert!(matches!(config.target(S, S), Err(Error::InvalidArgument(s)) if s == "invalid llama4 image sizing rule"));
+    }
     Ok(())
 }
 

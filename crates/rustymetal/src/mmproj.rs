@@ -215,12 +215,12 @@ pub fn inspect_header(path: &Path) -> Result<ProjectorInfo> {
                 SUPPORTED_VISION_PROJECTORS.join(", ")
             )));
         }
-        if use_silu && ptype == "qwen3vl_merger" {
+        if use_silu && matches!(ptype, "qwen3vl_merger" | "llama4") {
             return Err(Error::Unsupported(format!(
                 "mmproj: clip.use_silu=true is not supported for {ptype}"
             )));
         }
-        if use_gelu == Some(false) && !use_gelu_erf && ptype == "qwen3vl_merger" {
+        if use_gelu == Some(false) && !use_gelu_erf && matches!(ptype, "qwen3vl_merger" | "llama4") {
             return Err(Error::Unsupported(
                 "mmproj: QuickGELU (clip.use_gelu=false) is not supported".into(),
             ));
