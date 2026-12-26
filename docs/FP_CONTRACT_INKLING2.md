@@ -130,7 +130,8 @@ activation dtype (`f32` for quantised-embedding GGUF files or `--f32-residual`; 
      [sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv) when a sealed
      `--kv-quant` mode (`tq4`, `tq-k4v2`, `tq-k3v2`, or `auto`) is selected (routing through
      `tq4::sealed::attend` with the relative score table and zero sink, while local SWA rings stay
-     lossless 16-bit; `--kv-window` and non-sealed `--kv-quant` stay refused).
+     lossless 16-bit; `--kv-window`, non-sealed `--kv-quant`, and dyadic sparse sealed KV stay
+     refused).
      - The Exact tiled score pass (`rel_sink_scores`) computes the first physical row once per
        32-key SIMD group. It stages K in 16-column chunks using contiguous addresses where a tile
        fits before the ring seam and wraps addresses for tiles that reach it. The relative bias
@@ -260,9 +261,13 @@ Total logical cache slots: `N_slot = N_phys + (num_passes - 1) * (core_end - cor
    - If `final_logit_softcapping != 0.0`: `capped = softcap_f32(raw_logits, final_logit_softcapping)`,
      else `raw_logits`.
    - Slice unpadded vocabulary: `logits = capped[:, 0..vocab_size_unpadded]`.
-6. **Training activation checkpointing.** A positive `checkpoint_every` uses phase- and pass-isolated
-   sub-layer chunks and zero-leaf `msgs` chunks on passes `> 0`. The Phase B estimate includes the extra
-   logical slots and message activations from core replays. [Gradient checkpointing contract](FP_CONTRACT_GRAD_CHECKPOINT.md)
+6. **Training activation checkpointing & DPO parity.** A positive `checkpoint_every` uses phase- and
+   pass-isolated sub-layer chunks and zero-leaf `msgs` chunks on passes `> 0`. The Phase B estimate
+   includes the extra logical slots and message activations from core replays. For DPO/SimPO/ORPO
+   training on looped models (`loop_cfg.num_passes > 1`), `DpoTrainer::eval_batch_grad` always
+   selects sequential chosen-then-rejected backward (`requires_sequential_backward`) even at
+   `checkpoint_every = 0`, preserving 0-ULP parity across `checkpoint_every in {0, 1, 2}` and
+   `GPU == CPU`. [Gradient checkpointing contract](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward)
 
 ## 7. Weight-space patching
 

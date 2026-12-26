@@ -461,9 +461,10 @@ covers plane validation and bounded token replay after a protected attention bou
 [Nanbeige](FP_CONTRACT_NANBEIGE.md) describes the inter-pass norm and logical KV slots.
 [Persisted GLM-5 DSA indexer keys](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys) covers the `kpool == 1` layout and hydration checks.
 [GLM-5.4 looped KV storage and Two-Bank Sparse MLA](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla) covers logical slots, bank ordering, and the query-chunk sizing target.
-[Dyadic-Welford sparse sealed KV (T0 reference)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t0-reference) and
-[Dyadic-Welford sparse sealed KV (T1 Metal decode)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode)
-cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries, and `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`).
+[Dyadic-Welford sparse sealed KV (T0 reference)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t0-reference),
+[Dyadic-Welford sparse sealed KV (T1 Metal decode)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode), and
+[Model-forward sparse sealed KV](fp-contract/kvcache.md#model-forward-sparse-sealed-kv)
+cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries, `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`), and model-forward cache integration.
 Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)

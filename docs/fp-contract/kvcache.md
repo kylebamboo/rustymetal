@@ -167,8 +167,9 @@ and is **not** implemented.
 `DyadicLayerState` is an explicit CPU/F32 decode substrate for a committed, append-only
 sealed KV prefix. Its inputs are pre-RoPE F32 queries, reconstructed post-RoPE keys, and
 unrotated values. The caller supplies effective rotary frequencies and the pair layout.
-The model attention path continues to use its existing dispatch, with
-`KvCacheConfig::dyadic_sparse` defaulting to `None`.
+By default, `KvCacheConfig::dyadic_sparse` is `None` and the model attention path
+retains its existing dispatch; opt-in model-forward routing is defined under
+[Model-forward sparse sealed KV](#model-forward-sparse-sealed-kv).
 
 - A binary-carry forest covers the sealed prefix in whole 64-token blocks. Each node keeps
   F32 means of pre-RoPE K, unrotated V, and physical position, plus diagonal K M2. The
@@ -203,7 +204,8 @@ and 2048 sealed blocks is at most 16 MiB. The sealed T2 contract above still app
 ### Dyadic-Welford sparse sealed KV (T1 Metal decode)
 
 The opt-in `DyadicLayerState::try_decode_metal` API consumes committed GPU
-sealed planes. Model-forward and CLI wiring are separate from this API. It
+sealed planes and evaluates the Metal output eagerly. Model-forward integration
+below shares the same encoder without eager evaluation; CLI wiring remains separate. It
 uses the caller's attention scale for both the
 score and the `0.5 * scale^2` variance factor. The T0 convenience entry point
 uses `rsqrt(D)`; its scaled entry point uses the caller's scale. Both consume
@@ -230,28 +232,51 @@ contract.
 
 ### Model-forward sparse sealed KV
 
-An opted-in cache uses the sparse Metal decoder for eligible single-token global
-attention in the Standard, Qwen3.5 hybrid, MiniCPM5, Gemma 4, and Muse-Glimmer
-forward paths. The ordinary sealed kernels handle prefill, speculative
-verification, an empty sealed middle region, and the token that creates the
-next sealed block. Hybrid sliding-window layers retain their existing 16-bit
-ring schedule. The default cache retains its existing dispatch.
+An opted-in cache (`KvCacheConfig::dyadic_sparse = Some(...)`) uses the sparse Metal decoder
+for eligible single-token global attention in the `Standard`, `Qwen35Hybrid`, `MiniCpm5`,
+`Gemma4`, and `MuseGlimmer` forward paths. Eligibility (`KvCache::dyadic_step`) requires
+`t == 1`, no active speculative verification or capture (`!in_spec_verify && !capture_spec_steps`),
+`len >= SINK_ROWS + SEAL_ROWS` (`80`), and `(len - SINK_ROWS + 1) % SEAL_ROWS != 0`. The
+ordinary sealed kernels handle prefill, speculative verification, an empty sealed middle region
+(`old.sealed_len == 0`), a sealing boundary (`old.sealed_len != new.sealed_len`), unevaluated
+committed packed planes (`qs`, `meta`, or `blk_mean`), Gemma 4 forwards with non-empty
+`img_spans`, and the default cache (`dyadic_sparse = None`). Hybrid sliding-window layers retain
+their existing 16-bit ring schedule.
 
 Sparse decode routes from pre-RoPE Q. Partial rotary layouts keep their
 nonrotary features, YaRN scales rotary Q features by its attention factor,
 and Mistral3 applies its query temperature. Gemma 4 uses its global rotary
 frequencies and unit attention scale. Shared Gemma layers reuse the donor's
 sketches and moments and keep separate route histories. Muse uses NoPE for
-global layers and applies its attention gate after the sparse output.
+global layers and applies its attention gate after the sparse output (skipping
+fused gated decode on sparse steps).
 
 Sealing steps build a lazy dense graph so packed writes can donate after the
 graph-undo snapshot drops. Other sparse steps read queries on the host and
-return a pending Metal output. Those reads can evaluate earlier attention
-outputs and incur copy-on-write in the 16-bit tail or sliding-window ring.
-Sparse metadata reads only the committed packed planes. The forest and route history are derived
-state and are absent from checkpoints and the v3 wire format. Rollback, cache
-reset, and imported/restored prefixes discard the metadata. A positive rewind
-through the tail preserves the packed summaries and resets route history.
+return a pending Metal output under the enclosing graph-undo transaction. Those
+reads can evaluate earlier attention outputs and incur copy-on-write in the
+16-bit tail or sliding-window ring. Sparse metadata reads only the committed
+packed planes. The forest and route history are derived state and are absent
+from checkpoints, the v3 wire format, and `model_fingerprint` (which matches
+`dyadic_sparse = None`). Rollback (`rollback`, `restore_graph_undo`), cache
+reset, `read_state_versioned`, and imported/adopted shared prefixes discard the
+metadata. A positive rewind through the tail (`0 < keep < len`) preserves the
+packed summaries and resets route history; rewinding to `0` discards all
+metadata.
+
+**Fail-closed refusals:**
+- Cache creation (`DyadicCache::for_model`, before `KvCacheConfig::validate`): refuses
+  Inkling 2 (`Error::Unsupported`: relative-bias attention), non-sealed `quant` or models failing
+  `supports_sealed` (`Error::Unsupported`), `exec_mode != ExecMode::Fast || device != Device::Gpu`
+  (`Error::Unsupported`), `Scaling::Dynamic` NTK RoPE (`Error::Unsupported`), and non-finite or
+  non-positive rotary attention factors or invalid Gemma 4 global frequency divisors
+  (`Error::InvalidArgument`); `KvCacheConfig::validate` also requires `top_k >= 1` and a sealed
+  `quant`.
+- Forward time (`KvCache::check_dyadic_forward`): refuses `!fast` and `has_mm_positions()`
+  (multi-axis vision RoPE positions) with `Error::Unsupported`.
+- Draft/MTP isolation: `KvCacheConfig::for_draft()` clears `dyadic_sparse` to `None`, and
+  `reject_tq4_draft_or_mtp` rejects any config with `dyadic_sparse.is_some()` with
+  `ERR_DRAFT_MTP_TQ4`.
 
 ### Persisted GLM-5 DSA indexer keys
 

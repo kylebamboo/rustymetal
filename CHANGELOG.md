@@ -7,6 +7,24 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Model-forward dyadic sparse sealed KV cache integration (`KvCacheConfig::dyadic_sparse`):
+  routes eligible single-token global decode through the T1 sparse Metal kernel on `Standard`,
+  `Qwen35Hybrid`, `MiniCpm5`, `Gemma4` (sharing donor moments/sketches with independent per-consumer
+  route histories), and `MuseGlimmer` (NoPE global layers with post-sparse attention gating),
+  keeps sealing boundaries lazy for buffer donation, keeps forest/route metadata derived from
+  committed packed planes (absent from v3 persistence and `model_fingerprint`, invalidated on
+  rollback/restore/reset/shared-prefix adoption, route-reset on positive tail rewind), and fails
+  closed on Inkling 2, non-sealed caches, `ExecMode::Exact`/CPU, Dynamic NTK RoPE, multi-axis
+  vision RoPE positions, and draft/MTP caches.
+  [KV contract](docs/fp-contract/kvcache.md#model-forward-sparse-sealed-kv) ·
+  [TQ4 contract](docs/FP_CONTRACT_TQ4.md#7-slice-3-cli--serve-wiring-load-time-policy-mla-auto-bypass--draftmtp-isolation)
+- Looped Inkling 2 (`loop_cfg.num_passes > 1`) DPO/SimPO/ORPO sequential backward guard
+  (`requires_sequential_backward`): selects the chosen-then-rejected reduction path even at
+  `checkpoint_every = 0`, ensuring 0-ULP bit-identical loss, rewards, gradient norm, and updated
+  adapter weights across `checkpoint_every in {0, 1, 2}` and `GPU == CPU`.
+  [Gradient checkpointing contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward) ·
+  [DPO contract](docs/FP_CONTRACT_DPO.md) ·
+  [Inkling 2 contract](docs/FP_CONTRACT_INKLING2.md#6-looped-core-schedule-inkling2_loop-and-final-output-head)
 - Multi-turn `serve` prompt-cache isolation, reasoning cache policy, and prefix-break diagnostics:
   - `--reasoning-cache-policy off|rehydrate|excise|auto` (default `auto`, router key
     `reasoning_cache_policy`): `auto` probes whether the active template preserves historical

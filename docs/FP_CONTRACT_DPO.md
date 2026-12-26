@@ -17,7 +17,8 @@ optimizer state, or `dropout_step`, aborting on a non-finite Frobenius maximum
 or uncertified clamp; see
 [low-rank delta norm and symmetric clamp](FP_CONTRACT_DORA.md#4-low-rank-delta-norm-and-symmetric-clamp)
 and [trainer commit checks](FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
-With activation checkpointing enabled, or on Nanbeige with `loops > 1`,
+With activation checkpointing enabled, on Nanbeige with `loops > 1`, or on looped Inkling 2
+with `loop_cfg.num_passes > 1` (`requires_sequential_backward`),
 `DpoTrainer::eval_batch_grad` runs the chosen and rejected backwards separately and adds the
 rejected cotangent to the chosen cotangent in that order (`rejected + chosen`). See the
 [sequential reduction schedule](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward).

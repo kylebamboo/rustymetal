@@ -329,8 +329,9 @@ backward are evaluated one after the other (neither sequence's head-row activati
 be live while the other's runs). The preference-loss scalars (`r_w`, `r_l`, the smoothed BCE and
 `sum`) are evaluated on the two reduced `[batch]` row vectors exactly as before.
 
-**Sequential trainer backward.** `DpoTrainer::eval_batch_grad` selects this path when
-`checkpoint_every > 0` or `nanbeige.loops > 1`. It keeps
+**Sequential trainer backward.** `DpoTrainer::eval_batch_grad` selects this path via
+`requires_sequential_backward(model)` when `checkpoint_every > 0`, `nanbeige.loops > 1`, or
+`inkling2.config.loop_cfg.num_passes > 1`. It keeps
 only **one** sequence's `L` checkpoint boundaries live at a time:
 
 1. forward-only `pair_nll_sums` (no tracing, no boundaries saved) + `eval(&[&nll_w, &nll_l])`;
@@ -342,11 +343,14 @@ only **one** sequence's `L` checkpoint boundaries live at a time:
    as `l.try_binary(w, Add)` in the same leaf add order as `grad.rs::backward`, evaluated in
    reversed root order, then `widen_saved_grads`.
 
-For untied decoder layers this preserves the joint trace's reduction order. With two
-Nanbeige passes, the per-leaf sum is `(g_l,1 + g_l,0) + (g_w,1 + g_w,0)`, with each side
-reducing its passes before the final rejected-plus-chosen add. Looping Nanbeige selects that
-side-first order even at `checkpoint_every = 0` to keep checkpoint parity. Other models use
-joint `value_and_grad` when `checkpoint_every = 0`.
+For untied decoder layers this preserves the joint trace's reduction order. With multi-pass looped
+shared-leaf models (`nanbeige.loops > 1` or `inkling2.config.loop_cfg.num_passes > 1`), the
+per-leaf sum reduces each side's passes before the final rejected-plus-chosen add (for two passes,
+`(g_l,1 + g_l,0) + (g_w,1 + g_w,0)`). Both looped Nanbeige and looped Inkling 2 select that
+side-first order even at `checkpoint_every = 0` to keep 0-ULP checkpoint parity across
+`checkpoint_every in {0, 1, 2}` and `GPU == CPU`. Other models (including non-looped or
+single-pass Inkling 2 and `nanbeige.loops <= 1`) use joint `value_and_grad` when
+`checkpoint_every = 0`.
 
 **0-ULP invariant.** Row-wise NLLs are bit-identical to the concatenated call because the head
 projection, `f32` cast, `log_softmax(-1)`, `take_along_last` and `neg` are row-independent and the
