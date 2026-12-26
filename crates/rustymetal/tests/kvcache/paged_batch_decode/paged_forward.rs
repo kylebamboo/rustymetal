@@ -319,13 +319,11 @@ fn paged_forward_tq4_exact_parity() -> Result<()> {
     }
     assert_eq!(pool.num_free(), free_before, "uncommitted batch tx after Flash refusal must roll back");
 
-    // 3. Pinned refusals on `forward_batch_tokens_paged` and `PagedKvPool::check_eligible`:
-    //    ExecMode::Fast, AttnImpl::Flash, Llama4, steer, and SWA/window.
+    // 3. ExecMode::Fast on GPU is now supported; AttnImpl::Flash under Exact/Cpu, Llama4, steer, and SWA stay refused.
     model.exec_mode = ExecMode::Fast;
-    match model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[5]], &[false]) {
-        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: ExecMode::Fast is not supported (exact only)"),
-        other => panic!("expected Fast refusal, got {other:?}"),
-    }
+    let mut seq_fast = seq.fork()?;
+    let fast_out = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq_fast], &[&[5]], &[false])?;
+    assert_eq!(fast_out[0].shape(), &[1, model.config.vocab_size]);
     model.exec_mode = ExecMode::Exact;
 
     model.attn_impl = AttnImpl::Flash;
@@ -334,6 +332,17 @@ fn paged_forward_tq4_exact_parity() -> Result<()> {
         other => panic!("expected Flash refusal, got {other:?}"),
     }
     model.attn_impl = AttnImpl::Exact;
+
+    // CPU + ExecMode::Fast + AttnImpl::Flash is still refused with the pinned Exact-only string.
+    let mut cpu_model = tiny_model_with(3, 64, Dtype::BF16, false, None, Device::Cpu)?;
+    let mut cpu_pool = PagedKvPool::for_model(&cpu_model, 16, 4, &cfg)?;
+    let mut cpu_seq = cpu_pool.new_seq();
+    cpu_model.exec_mode = ExecMode::Fast;
+    cpu_model.attn_impl = AttnImpl::Flash;
+    match cpu_model.forward_batch_tokens_paged(&mut cpu_pool, &mut [&mut cpu_seq], &[&[5]], &[false]) {
+        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: attention impl Flash is not supported (exact only)"),
+        other => panic!("expected CPU Fast+Flash refusal, got {other:?}"),
+    }
 
     model.llama4 = Some(Box::new(Llama4Extra {
         config: Llama4Config {

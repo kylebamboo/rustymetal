@@ -145,6 +145,37 @@ impl Array {
         scale: f32,
         block_size: usize,
     ) -> Result<Array> {
+        Self::build_kv_attention_paged(q, k_pool, v_pool, block_table, seq_lens, offsets, scale, block_size, false)
+    }
+
+    /// Fast full-causal GPU attention over the same validated paged layout as
+    /// [`Self::try_kv_attention_paged`]. Unsupported GPU shapes fall back to exact attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_fast_kv_attention_paged(
+        q: &Array,
+        k_pool: &Array,
+        v_pool: &Array,
+        block_table: &Array,
+        seq_lens: &Array,
+        offsets: &Array,
+        scale: f32,
+        block_size: usize,
+    ) -> Result<Array> {
+        Self::build_kv_attention_paged(q, k_pool, v_pool, block_table, seq_lens, offsets, scale, block_size, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_kv_attention_paged(
+        q: &Array,
+        k_pool: &Array,
+        v_pool: &Array,
+        block_table: &Array,
+        seq_lens: &Array,
+        offsets: &Array,
+        scale: f32,
+        block_size: usize,
+        fast: bool,
+    ) -> Result<Array> {
         q.require_float("kv_attention_paged")?;
         let (qs, ks, vs) = (q.shape(), k_pool.shape(), v_pool.shape());
         let (bts, sls, offs) = (block_table.shape(), seq_lens.shape(), offsets.shape());
@@ -200,6 +231,10 @@ impl Array {
         for s in 0..b {
             let len = sl_vals[s] as usize;
             let offset = off_vals[s] as usize;
+            if fast {
+                crate::eval::fast_attn::check_t1_logical_endpoint(len as u64)?;
+                crate::eval::fast_attn::check_t1_logical_endpoint(offset as u64 + tq as u64)?;
+            }
             if len > max_cap {
                 return Err(Error::InvalidArgument(format!(
                     "paged_kv: seq.len {len} exceeds blocks*block_size {max_cap}"
@@ -228,7 +263,14 @@ impl Array {
 
         let bs32 = u32_of(block_size, "block_size")?;
         let max_tk32 = u32_of(max_tk, "max visible keys")?;
-        u32_of(b * h * tq, "paged attention rows")?;
+        let rows = b.checked_mul(h).and_then(|bh| bh.checked_mul(tq)).ok_or_else(|| {
+            if fast {
+                Error::Unsupported("fast paged KV decode partials size overflow".into())
+            } else {
+                invalid("paged attention rows overflow".into())
+            }
+        })?;
+        u32_of(rows, "paged attention rows")?;
         u32_of(num_blocks, "num_blocks")?;
         u32_of(max_blocks, "max_blocks")?;
         let ins = vec![
@@ -239,13 +281,13 @@ impl Array {
             seq_lens.try_contiguous()?,
             offsets.try_contiguous()?,
         ];
-        Array::op(
-            Prim::KvAttentionPaged { scale_bits: scale.to_bits(), block_size: bs32, max_tk: max_tk32 },
-            q.dtype(),
-            qs.to_vec(),
-            dev,
-            ins,
-        )
+        let scale_bits = scale.to_bits();
+        let prim = if fast {
+            Prim::FastKvAttentionPaged { scale_bits, block_size: bs32, max_tk: max_tk32 }
+        } else {
+            Prim::KvAttentionPaged { scale_bits, block_size: bs32, max_tk: max_tk32 }
+        };
+        Array::op(prim, q.dtype(), qs.to_vec(), dev, ins)
     }
 }
 

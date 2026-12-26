@@ -774,3 +774,24 @@ still captures applicable recurrent, PLE, and Inkling 2 shortconv step states fo
 `KvCache::commit_inkling2_speculative`, allowing `truncate_inkling2_speculative` to restore
 the exact shortconv window at any accepted boundary `base_len..=self.len`). The public
 `KvCache::forward_speculative` requests all rows.
+
+### Fast paged dense attention
+
+On Apple7 or newer, Fast GPU paged full-causal attention uses split-K decode for
+head dimensions 64, 128, 256 and 512 up to 15 queries, including 16 queries
+when the prefill grid has fewer than 64 threadgroups. Other eligible shapes
+use half-staged simdgroup prefill. Unsupported head dimensions and devices
+fall back to exact paged attention. Each sequence's visible interval ends at
+`min(seq_len, offset + query_index + 1)`. The T1 logical endpoint limit is
+`u32::MAX - 1024`, with 64-bit pool and partials indexing.
+
+Block-table permutations, copy-on-write, repeat evaluation, and masked stale or
+future KV values preserve output bits. Prefill zero-fills inactive staged rows,
+and uses visible-only scalar arithmetic for rows affected by non-finite KV.
+Empty or NaN results use the canonical quiet NaN of the output dtype.
+Split-K partials are bounded by 128 MiB and the device buffer length.
+
+Relative to exact, the dense finite-data bound is
+`abs(got - ref) <= tol + tol * abs(ref)`. Decode uses 1e-4 for F32,
+2e-3 for F16 and F32/kvF16, and 2e-2 for BF16 and F32/kvBF16. With
+half-finite inputs, prefill uses 3e-3, 4e-3 and 2e-2 respectively.

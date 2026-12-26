@@ -20,6 +20,7 @@ mod muse15;
 mod nemotron_think;
 mod ollama;
 mod paged_kv;
+mod paged_kv_fast;
 mod qwen4_mtp;
 mod request_boundaries;
 mod responses;

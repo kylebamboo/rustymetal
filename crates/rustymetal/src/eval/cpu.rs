@@ -389,6 +389,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             crate::mla::run_mla_cpu((dv, scale_bits, offset, causal), inputs, ins)?
         }
         Prim::FastMhcPreMix => crate::mhc::fast::run_mhc_pre_cpu(node, inputs, ins)?,
+        Prim::FastKvAttentionPaged { .. } => return Err(Error::Unsupported("FastKvAttentionPaged is GPU-only (ExecMode::Fast)".into())),
         Prim::FastCsa2Attention { .. } => return Err(super::fast_csa2::gpu_only()),
         Prim::FastMhcSinkhornPost { iters, eps_bits, dsv4 } => {
             crate::mhc::fast::run_mhc_sinkhorn_post_cpu((iters, eps_bits, dsv4), node, inputs, ins)?

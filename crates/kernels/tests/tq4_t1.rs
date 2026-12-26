@@ -3,9 +3,9 @@
 //! KV cache (`msl/fast/flash_decode_tq4_t1.metal`, `msl/kv_tq4.metal`).
 
 use kernels::metal::MTLSize;
-use kernels::{Context, KvTq4Params, T1Tq4DecodeParams, THREADGROUP};
+use kernels::{Context, KvTq4Params, T1PagedAttnParams, T1Tq4DecodeParams, THREADGROUP};
 use reference::dtype::Dtype;
-use reference::fp::CANONICAL_NAN_F16;
+use reference::fp::{CANONICAL_NAN_BF16, CANONICAL_NAN_F16, CANONICAL_NAN_F32};
 use reference::kvcache::{Layout, Quant, Spec, dequantize_row, quantize_row};
 use reference::rng::Rng;
 use reference::tq4::{
@@ -351,5 +351,204 @@ fn tq4_f16_overflow_boundary_and_t1_poison_propagation() {
                 "T1 D={d_check} tk={tk} must propagate poisoned {label}=0x7e00 on key 0 to NaN"
             );
         }
+    }
+}
+
+#[test]
+fn t1_paged_params_sizeof_ulong_kend_canonical_qnan_and_tq16() {
+    let ctx = Context::new().unwrap();
+
+    // 1. Struct ABI sizeof parity for both T1PagedAttnParams and T1Tq4DecodeParams.
+    let sz_buf = ctx.empty::<u32>(1).unwrap();
+    for (kname, want) in [
+        ("t1_attn_paged_params_size", T1PagedAttnParams {
+            b: 0, h: 0, hkv: 0, tq: 0, d: 0, num_blocks: 0, block_size: 0, max_blocks: 0, splits: 0, scale: 0.0, vec4: 0,
+        }.to_bytes().len() as u32),
+        ("t1_tq4_params_size", T1Tq4DecodeParams::default().to_bytes().len() as u32),
+    ] {
+        let pso = ctx.pipeline(kname).unwrap();
+        ctx.run(|enc| {
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, &sz_buf, 0);
+            enc.dispatch_threadgroups(MTLSize::x(1), MTLSize::x(1));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sz_buf.to_vec::<u32>(0, 1).unwrap()[0], want, "{kname} sizeof mismatch");
+    }
+
+    // 2. TQ4 paged decode with Offsets[0] = u32::MAX - 2 (would wrap 32-bit Offsets[b] + qi + 1u
+    //    to 0 for qi = 1 without ulong widening!) must still attend to all SeqLens[0] keys.
+    {
+        let (d, seq_len, block_size, num_blocks, tq) = (64usize, 12usize, 8usize, 2usize, 2usize);
+        let n_blk = d / BLOCK;
+        let qs_w = n_blk * QS_WORDS_PER_BLOCK;
+        let q_buf = ctx.buffer(&vec![0.25f32; tq * d]).unwrap();
+        let k_pqs = ctx.buffer(&vec![0u32; num_blocks * block_size * qs_w]).unwrap();
+        let k_pm = ctx.buffer(&vec![0x3c00u16; num_blocks * block_size * n_blk]).unwrap();
+        let v_pqs = ctx.buffer(&vec![0u32; num_blocks * block_size * qs_w]).unwrap();
+        let v_pm = ctx.buffer(&vec![0x3c00u16; num_blocks * block_size * n_blk]).unwrap();
+        let bt = ctx.buffer(&[0u32, 1u32]).unwrap();
+        let sl = ctx.buffer(&[seq_len as u32]).unwrap();
+        let off = ctx.buffer(&[u32::MAX - 2]).unwrap();
+        let partials = ctx.empty::<f32>(tq * (d + 2)).unwrap();
+        let o_buf = ctx.empty::<f32>(tq * d).unwrap();
+        let p = T1Tq4DecodeParams {
+            b: 1, h: 1, hkv: 1, tq: tq as u32, tk: seq_len as u32, d: d as u32,
+            causal: 1, splits: 1, num_blocks: num_blocks as u32, block_size: block_size as u32,
+            max_blocks: 2, scale: 0.125, ..T1Tq4DecodeParams::default()
+        };
+        let pbytes = p.to_bytes();
+        let dec = ctx.pipeline("t1_tq4_flash_decode_paged_d64_f32").unwrap();
+        let red = ctx.pipeline("t1_tq4_flash_decode_reduce_f32").unwrap();
+        ctx.run(|enc| {
+            enc.set_pipeline(&dec);
+            enc.set_buffer(0, &q_buf, 0);
+            enc.set_buffer(1, &k_pqs, 0);
+            enc.set_buffer(2, &k_pm, 0);
+            enc.set_buffer(3, &v_pqs, 0);
+            enc.set_buffer(4, &v_pm, 0);
+            enc.set_buffer(5, &partials, 0);
+            enc.set_bytes(6, &pbytes);
+            enc.set_buffer(7, &bt, 0);
+            enc.set_buffer(8, &sl, 0);
+            enc.set_buffer(9, &off, 0);
+            enc.dispatch_threadgroups(MTLSize::new(1, tq, 1), MTLSize::x(128));
+            enc.set_pipeline(&red);
+            enc.set_buffer(0, &partials, 0);
+            enc.set_buffer(1, &o_buf, 0);
+            enc.set_bytes(2, &pbytes);
+            enc.dispatch_threadgroups(MTLSize::new(1, tq, 1), MTLSize::x(32));
+            Ok(())
+        })
+        .unwrap();
+        let out = o_buf.to_vec::<f32>(0, tq * d).unwrap();
+        assert!(out.iter().all(|v| v.is_finite()), "ulong k_end must not wrap to empty row: {out:?}");
+    }
+
+    // 3. Canonical qNaN bits from t1_tq4_flash_decode_reduce across F32/F16/BF16 + Tq=16 paged decode.
+    let mut rng = Rng::new(0x16_704u64);
+    for (dt, want_qnan, tol) in [
+        (Dtype::F32, CANONICAL_NAN_F32, 1e-4f32),
+        (Dtype::F16, u32::from(CANONICAL_NAN_F16), 5e-3f32),
+        (Dtype::BF16, u32::from(CANONICAL_NAN_BF16), 2.5e-2f32),
+    ] {
+        let (d, tq, seq_len, block_size, num_blocks) = (64usize, 16usize, 24usize, 8usize, 4usize);
+        let n_blk = d / BLOCK;
+        let qs_w = n_blk * QS_WORDS_PER_BLOCK;
+        let red_pso = ctx.pipeline(&format!("t1_tq4_flash_decode_reduce_{}", dt.name())).unwrap();
+        // Empty row (seq_len=0) -> canonical qNaN bits.
+        let dec_pso = ctx.pipeline(&format!("t1_tq4_flash_decode_paged_d64_{}", dt.name())).unwrap();
+        let q_buf = ctx.buffer(&store_f32_as_dt_bytes(&vec![0.1f32; d], dt)).unwrap();
+        let k_pqs = ctx.buffer(&vec![0u32; num_blocks * block_size * qs_w]).unwrap();
+        let k_pm = ctx.buffer(&vec![CANONICAL_NAN_F16; num_blocks * block_size * n_blk]).unwrap();
+        let v_pqs = ctx.buffer(&vec![0u32; num_blocks * block_size * qs_w]).unwrap();
+        let v_pm = ctx.buffer(&vec![CANONICAL_NAN_F16; num_blocks * block_size * n_blk]).unwrap();
+        let bt = ctx.buffer(&[0u32, 1, 2]).unwrap();
+        let sl0 = ctx.buffer(&[0u32]).unwrap();
+        let off0 = ctx.buffer(&[0u32]).unwrap();
+        let partials1 = ctx.empty::<f32>(d + 2).unwrap();
+        let o1 = ctx.empty::<u8>(d * dt.size()).unwrap();
+        let p0 = T1Tq4DecodeParams {
+            b: 1, h: 1, hkv: 1, tq: 1, tk: 0, d: d as u32, causal: 1, splits: 1,
+            num_blocks: num_blocks as u32, block_size: block_size as u32, max_blocks: 3, scale: 0.125,
+            ..T1Tq4DecodeParams::default()
+        };
+        let p0b = p0.to_bytes();
+        ctx.run(|enc| {
+            enc.set_pipeline(&dec_pso);
+            enc.set_buffer(0, &q_buf, 0);
+            enc.set_buffer(1, &k_pqs, 0);
+            enc.set_buffer(2, &k_pm, 0);
+            enc.set_buffer(3, &v_pqs, 0);
+            enc.set_buffer(4, &v_pm, 0);
+            enc.set_buffer(5, &partials1, 0);
+            enc.set_bytes(6, &p0b);
+            enc.set_buffer(7, &bt, 0);
+            enc.set_buffer(8, &sl0, 0);
+            enc.set_buffer(9, &off0, 0);
+            enc.dispatch_threadgroups(MTLSize::new(1, 1, 1), MTLSize::x(128));
+            enc.set_pipeline(&red_pso);
+            enc.set_buffer(0, &partials1, 0);
+            enc.set_buffer(1, &o1, 0);
+            enc.set_bytes(2, &p0b);
+            enc.dispatch_threadgroups(MTLSize::new(1, 1, 1), MTLSize::x(32));
+            Ok(())
+        })
+        .unwrap();
+        let nan_bits = read_dt_bits(&o1, d, dt);
+        assert!(nan_bits.iter().all(|&b| b == want_qnan), "dt={dt:?}: expected canonical qNaN {want_qnan:#x}, got {nan_bits:?}");
+
+        // Tq = 16 paged TQ4 decode accuracy vs reference.
+        let offset = seq_len - tq;
+        let q_raw: Vec<f32> = (0..tq * d).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let k_raw: Vec<f32> = (0..seq_len * d).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let v_raw: Vec<f32> = (0..seq_len * d).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let q_ld: Vec<f32> = q_raw.iter().map(|&x| dt.load(dt.store(x))).collect();
+        let k_ld: Vec<f32> = k_raw.iter().map(|&x| dt.load(dt.store(x))).collect();
+        let v_ld: Vec<f32> = v_raw.iter().map(|&x| dt.load(dt.store(x))).collect();
+        let table = [3u32, 1, 0];
+        let mut kpqs = vec![0u32; num_blocks * block_size * qs_w];
+        let mut kpm = vec![CANONICAL_NAN_F16; num_blocks * block_size * n_blk];
+        let mut vpqs = vec![0u32; num_blocks * block_size * qs_w];
+        let mut vpm = vec![CANONICAL_NAN_F16; num_blocks * block_size * n_blk];
+        let mut khat = vec![vec![0.0f32; d]; seq_len];
+        let mut vhat = vec![vec![0.0f32; d]; seq_len];
+        for j in 0..seq_len {
+            let (kqb, kmb) = encode_row(&k_ld[j * d..][..d], 2, 0, false).unwrap();
+            let (vqb, vmb) = encode_row(&v_ld[j * d..][..d], 2, 0, true).unwrap();
+            khat[j] = decode_row(&kqb, &kmb, d).unwrap();
+            vhat[j] = decode_row(&vqb, &vmb, d).unwrap();
+            let slot = table[j / block_size] as usize * block_size + (j % block_size);
+            kpqs[slot * qs_w..][..qs_w].copy_from_slice(&kqb);
+            kpm[slot * n_blk..][..n_blk].copy_from_slice(&kmb);
+            vpqs[slot * qs_w..][..qs_w].copy_from_slice(&vqb);
+            vpm[slot * n_blk..][..n_blk].copy_from_slice(&vmb);
+        }
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let spec = Spec { d, scale_t: dt.load(dt.store(scale)), layout: Layout::FULL, dt };
+        let mut want = Vec::with_capacity(tq * d);
+        for i in 0..tq {
+            want.extend(attention_row_tq4(&spec, 2, 0, &q_ld[i * d..][..d], |j| &khat[j], |j| &vhat[j], offset + i).unwrap());
+        }
+        let qb = ctx.buffer(&store_f32_as_dt_bytes(&q_raw, dt)).unwrap();
+        let kpqs_b = ctx.buffer(&kpqs).unwrap();
+        let kpm_b = ctx.buffer(&kpm).unwrap();
+        let vpqs_b = ctx.buffer(&vpqs).unwrap();
+        let vpm_b = ctx.buffer(&vpm).unwrap();
+        let bt_b = ctx.buffer(&table).unwrap();
+        let sl_b = ctx.buffer(&[seq_len as u32]).unwrap();
+        let off_b = ctx.buffer(&[offset as u32]).unwrap();
+        let part_b = ctx.empty::<f32>(tq * 2 * (d + 2)).unwrap();
+        let o_b = ctx.empty::<u8>(tq * d * dt.size()).unwrap();
+        let p16 = T1Tq4DecodeParams {
+            b: 1, h: 1, hkv: 1, tq: tq as u32, tk: seq_len as u32, d: d as u32, causal: 1, splits: 2,
+            kv_source_layer: 2, num_blocks: num_blocks as u32, block_size: block_size as u32,
+            max_blocks: 3, scale, ..T1Tq4DecodeParams::default()
+        };
+        let p16b = p16.to_bytes();
+        ctx.run(|enc| {
+            enc.set_pipeline(&dec_pso);
+            enc.set_buffer(0, &qb, 0);
+            enc.set_buffer(1, &kpqs_b, 0);
+            enc.set_buffer(2, &kpm_b, 0);
+            enc.set_buffer(3, &vpqs_b, 0);
+            enc.set_buffer(4, &vpm_b, 0);
+            enc.set_buffer(5, &part_b, 0);
+            enc.set_bytes(6, &p16b);
+            enc.set_buffer(7, &bt_b, 0);
+            enc.set_buffer(8, &sl_b, 0);
+            enc.set_buffer(9, &off_b, 0);
+            enc.dispatch_threadgroups(MTLSize::new(2, tq, 1), MTLSize::x(128));
+            enc.set_pipeline(&red_pso);
+            enc.set_buffer(0, &part_b, 0);
+            enc.set_buffer(1, &o_b, 0);
+            enc.set_bytes(2, &p16b);
+            enc.dispatch_threadgroups(MTLSize::new(1, tq, 1), MTLSize::x(32));
+            Ok(())
+        })
+        .unwrap();
+        let got: Vec<f32> = read_dt_bits(&o_b, tq * d, dt).into_iter().map(|b| dt.load(b)).collect();
+        reference::check::assert_max_diff_le(&got, &want, tol, &format!("tq4 paged Tq=16 dt={dt:?}"));
     }
 }

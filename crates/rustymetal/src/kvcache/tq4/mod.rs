@@ -566,6 +566,37 @@ pub(crate) fn paged_write_layer_planes(
     Ok((write_side(k_plane, k_dt, false)?, write_side(v_plane, v_dt, true)?))
 }
 
+/// Whether gathering and decoding/dequantising one sequence's K+V planes to dense `dt` fits
+/// `KV_PREFILL_SCRATCH` (`128 MiB`).
+pub(crate) fn paged_prefill_fits(hkv: usize, seq_len: usize, d: usize, dt: Dtype) -> bool {
+    seq_len > 0
+        && 2usize
+            .checked_mul(hkv)
+            .and_then(|n| n.checked_mul(seq_len))
+            .and_then(|n| n.checked_mul(d))
+            .and_then(|n| n.checked_mul(dt.size()))
+            .is_some_and(|bytes| bytes <= super::KV_PREFILL_SCRATCH)
+}
+
+fn gather_paged_seq(
+    pool: &Array,
+    seq: &super::PagedSeqView<'_>,
+    num_blocks: usize,
+    block_size: usize,
+    dev: Device,
+) -> Result<Array> {
+    let (hkv, w) = (pool.shape()[1], pool.shape()[3]);
+    let n_blks = seq.len().div_ceil(block_size);
+    let idx = Array::from_indices(&seq.blocks()[..n_blks], &[n_blks], dev)?;
+    pool.try_reshape(&[num_blocks, hkv * block_size * w])?
+        .try_take_rows(&idx)?
+        .try_reshape(&[n_blks, hkv, block_size, w])?
+        .try_transpose(&[1, 0, 2, 3])?
+        .try_contiguous()?
+        .try_reshape(&[1, hkv, n_blks * block_size, w])?
+        .try_slice(2, 0, seq.len())
+}
+
 /// Dispatch paged attention over a TQ4, TqK8V4, or boundary-protected Q8 layer in [`super::PagedKvPool`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paged_attention_layer_tq4(
@@ -584,7 +615,8 @@ pub(crate) fn paged_attention_layer_tq4(
     offsets_slice: &[u32],
     num_blocks: usize,
 ) -> Result<Array> {
-    if attn == AttnImpl::Flash && exec_mode != ExecMode::Fast {
+    let fast = exec_mode == ExecMode::Fast && q.device() == Device::Gpu;
+    if attn == AttnImpl::Flash && !fast {
         return Err(Error::Unsupported(format!(
             "paged_kv: attention impl {attn:?} is not supported (exact only)"
         )));
@@ -593,64 +625,89 @@ pub(crate) fn paged_attention_layer_tq4(
         return Err(invalid(format!("paged_kv: q shape {:?} must be 4-D with batch {}", q.shape(), seqs.len())));
     }
     let layer_u32 = u32_of(layer, "kv_source_layer")?;
+    let (tq, d) = (q.shape()[2], q.shape()[3]);
+    let t1_d = matches!(d, 64 | 128 | 256 | 512);
     match (k_plane, v_plane) {
-        (KvPlane::Tq4 { qs: k_qs, meta: k_meta }, KvPlane::Tq4 { qs: v_qs, meta: v_meta }) => {
-            if attn == AttnImpl::Flash
-                && exec_mode == ExecMode::Fast
-                && q.device() == Device::Gpu
-                && q.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
-            {
+        (KvPlane::Tq4 { qs: k_qs, .. }, KvPlane::Tq4 { qs: v_qs, meta: v_meta })
+        | (KvPlane::Single(k_qs), KvPlane::Tq4 { qs: v_qs, meta: v_meta }) => {
+            let k_q8 = matches!(k_plane, KvPlane::Single(_));
+            let k_meta_opt = match k_plane {
+                KvPlane::Tq4 { meta, .. } => Some(meta),
+                _ => None,
+            };
+            let hkv = v_qs.shape()[1];
+            if fast && t1_d && tq <= 16 {
                 Array::try_fast_tq4_flash_decode_paged(
-                    q, k_qs, Some(k_meta), v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, false,
+                    q, k_qs, k_meta_opt, v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, k_q8,
                 )
+            } else if fast
+                && t1_d
+                && tq >= 17
+                && seqs.iter().all(|s| paged_prefill_fits(hkv, s.len(), d, q.dtype()))
+            {
+                let hkv32 = u32_of(hkv, "kv heads")?;
+                let mut outs = Vec::with_capacity(seqs.len());
+                for (s, (seq, &off)) in seqs.iter().zip(offsets_slice).enumerate() {
+                    let end = (off as u64).saturating_add(tq as u64);
+                    crate::eval::fast_attn::check_t1_logical_endpoint(seq.len() as u64)?;
+                    crate::eval::fast_attn::check_t1_logical_endpoint(end)?;
+                    if end > seq.len() as u64 {
+                        return Err(invalid(format!(
+                            "paged_kv: offset {off} + tq {tq} exceeds seq.len {}",
+                            seq.len()
+                        )));
+                    }
+                    let qs = q.try_slice(0, s, s + 1)?;
+                    let v_qs_s = gather_paged_seq(v_qs, seq, num_blocks, block_size, q.device())?;
+                    let v_meta_s = gather_paged_seq(v_meta, seq, num_blocks, block_size, q.device())?;
+                    let v_dec = Array::try_kv_tq4_decode(&v_qs_s, &v_meta_s, q.dtype())?;
+                    let (q_eff, k_dec) = if let Some(k_meta) = k_meta_opt {
+                        let k_qs_s = gather_paged_seq(k_qs, seq, num_blocks, block_size, q.device())?;
+                        let k_meta_s = gather_paged_seq(k_meta, seq, num_blocks, block_size, q.device())?;
+                        (
+                            Array::try_kv_tq4_rotate(&qs, layer_u32, hkv32, false, false)?,
+                            Array::try_kv_tq4_decode(&k_qs_s, &k_meta_s, q.dtype())?,
+                        )
+                    } else {
+                        let k_q8_s = gather_paged_seq(k_qs, seq, num_blocks, block_size, q.device())?;
+                        (qs, Array::try_kv_dequantize(&k_q8_s, d, KvQuant::Q8, q.dtype())?)
+                    };
+                    let o_tilde = Array::try_fast_flash_attention(
+                        &q_eff, &k_dec, &v_dec, scale, AttnMask::Causal { offset: off, window: 0 },
+                    )?;
+                    outs.push(Array::try_kv_tq4_rotate(&o_tilde, layer_u32, hkv32, true, true)?);
+                }
+                if outs.len() == 1 {
+                    Ok(outs.swap_remove(0))
+                } else {
+                    let refs: Vec<&Array> = outs.iter().collect();
+                    Array::try_concatenate(&refs, 0)
+                }
             } else {
                 Array::try_kv_tq4_attention_paged(
-                    q, k_qs, Some(k_meta), v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, false,
-                )
-            }
-        }
-        (KvPlane::Single(k_q8), KvPlane::Tq4 { qs: v_qs, meta: v_meta }) => {
-            if attn == AttnImpl::Flash
-                && exec_mode == ExecMode::Fast
-                && q.device() == Device::Gpu
-                && q.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
-            {
-                Array::try_fast_tq4_flash_decode_paged(
-                    q, k_q8, None, v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, true,
-                )
-            } else {
-                Array::try_kv_tq4_attention_paged(
-                    q, k_q8, None, v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, true,
+                    q, k_qs, k_meta_opt, v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, k_q8,
                 )
             }
         }
         (KvPlane::Single(k_q8), KvPlane::Single(v_q8)) => {
-            // Boundary-protected Q8 layer inside a TQ4 PagedKvPool: gather active blocks per seq
-            // and attend via exact Q8 KV attention (0-ULP vs contiguous Q8).
+            let hkv = k_q8.shape()[1];
             let mut outs = Vec::with_capacity(seqs.len());
-            let (hkv, rw) = (k_q8.shape()[1], k_q8.shape()[3]);
             for (s, (seq, &off)) in seqs.iter().zip(offsets_slice).enumerate() {
-                let n_blks = seq.len().div_ceil(block_size);
-                let idx = Array::from_indices(&seq.blocks()[..n_blks], &[n_blks], q.device())?;
-                let gather = |pool: &Array| -> Result<Array> {
-                    pool.try_reshape(&[num_blocks, hkv * block_size * rw])?
-                        .try_take_rows(&idx)?
-                        .try_reshape(&[n_blks, hkv, block_size, rw])?
-                        .try_transpose(&[1, 0, 2, 3])?
-                        .try_contiguous()?
-                        .try_reshape(&[1, hkv, n_blks * block_size, rw])?
-                        .try_slice(2, 0, seq.len())
-                };
-                let (ks, vs) = (gather(k_q8)?, gather(v_q8)?);
+                let ks = gather_paged_seq(k_q8, seq, num_blocks, block_size, q.device())?;
+                let vs = gather_paged_seq(v_q8, seq, num_blocks, block_size, q.device())?;
                 let qs = q.try_slice(0, s, s + 1)?;
-                let o = if attn == AttnImpl::Flash
-                    && exec_mode == ExecMode::Fast
-                    && q.device() == Device::Gpu
-                    && qs.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
-                {
+                let o = if fast && t1_d && tq <= crate::eval::params::T1_DECODE_SPLITK_MAX_TQ {
                     Array::try_fast_flash_attention_q8(&qs, &ks, &vs, scale, AttnMask::Causal { offset: off, window: 0 })?
+                } else if fast
+                    && t1_d
+                    && tq >= crate::eval::fast_attn::T1_FLASH_MIN_TQ
+                    && paged_prefill_fits(hkv, seq.len(), d, q.dtype())
+                {
+                    let k_dec = Array::try_kv_dequantize(&ks, d, KvQuant::Q8, q.dtype())?;
+                    let v_dec = Array::try_kv_dequantize(&vs, d, KvQuant::Q8, q.dtype())?;
+                    Array::try_fast_flash_attention(&qs, &k_dec, &v_dec, scale, AttnMask::Causal { offset: off, window: 0 })?
                 } else {
-                    Array::try_kv_attention_with(&qs, &ks, &vs, scale, off, KvLayout::FULL, Some(KvQuant::Q8), attn)?
+                    Array::try_kv_attention_with(&qs, &ks, &vs, scale, off, KvLayout::FULL, Some(KvQuant::Q8), AttnImpl::Exact)?
                 };
                 outs.push(o);
             }

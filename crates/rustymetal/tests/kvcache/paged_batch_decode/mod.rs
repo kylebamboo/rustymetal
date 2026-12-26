@@ -7,6 +7,7 @@ pub(crate) use crate::tmp_path;
 use tmp_path::TmpPath;
 
 mod last_slice;
+mod paged_fast;
 mod paged_forward;
 mod paged_kv_core;
 

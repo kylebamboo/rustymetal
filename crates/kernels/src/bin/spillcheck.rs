@@ -131,6 +131,8 @@ fn domain_group(name: &str) -> &'static str {
         "t1_dense"
     } else if name.starts_with("t1_gguf_") {
         "t1_gguf"
+    } else if name.starts_with("t1_tq4_") {
+        "t1_tq4"
     } else if name.starts_with("t1_attn_")
         || name.starts_with("t1_moe_combine_rms_norm_")
         || name.starts_with("t1_gemma4_")
@@ -152,7 +154,7 @@ fn domain_group(name: &str) -> &'static str {
 
 /// Memo §4 decode-kernel host-name filter (T1 decode only; §5 families excluded).
 fn is_decode_kernel(name: &str) -> bool {
-    const PREFIXES: [&str; 24] = [
+    const PREFIXES: [&str; 25] = [
         "t1_dense_mv_",
         "t1_gguf_qmv_m1_",
         "t1_gguf_qmv_act_",
@@ -162,6 +164,7 @@ fn is_decode_kernel(name: &str) -> bool {
         "t1_moe_route_softmax_",
         "t1_moe_combine_sigmoid_",
         "t1_attn_flash_decode_",
+        "t1_tq4_flash_decode_",
         "t1_attn_radix_trunk_",
         "t1_attn_pv_splitk_",
         "t1_attn_pv_reduce_",
@@ -346,10 +349,12 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
         names.push(format!("t1_moe_combine_sigmoid_add_{ltag}_{dtag}"));
         names.push(format!("t1_moe_route_softmax_{ltag}_{dtag}"));
     }
-    // flash_decode_t1.metal + flash_decode_mq_t1.metal: decode + mq + batch (5 KV dtags x 4 D), q8 (3 x 4), reduce/gated (3)
+    // flash_decode_t1.metal + flash_decode_paged_t1.metal + flash_decode_mq_t1.metal:
+    // decode + paged + mq + batch (5 KV dtags x 4 D), q8 (3 x 4), reduce/gated (3), plus TQ4 paged (2 x 3 x 4)
     for dt in KV_DTYPES {
         for d in FLASH_DECODE_D {
             names.push(format!("t1_attn_flash_decode_d{d}_{dt}"));
+            names.push(format!("t1_attn_flash_decode_paged_d{d}_{dt}"));
             names.push(format!("t1_attn_flash_decode_mq_d{d}_{dt}"));
             names.push(format!("t1_attn_flash_decode_batch_d{d}_{dt}"));
         }
@@ -357,6 +362,8 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
     for dt in DTYPES {
         for d in FLASH_DECODE_D {
             names.push(format!("t1_attn_flash_decode_q8_d{d}_{dt}"));
+            names.push(format!("t1_tq4_flash_decode_paged_d{d}_{dt}"));
+            names.push(format!("t1_tq4_flash_decode_k8v4_paged_d{d}_{dt}"));
         }
         names.push(format!("t1_attn_flash_decode_reduce_{dt}"));
         names.push(format!("t1_attn_flash_decode_reduce_gated_{dt}"));
@@ -541,6 +548,9 @@ mod tests {
             "t1_moe_gguf_bucket_qmv_q6_k_f32",
             "t1_moe_gguf_bucket_qmv_act_mxfp4_bf16",
             "t1_attn_flash_decode_d64_f32",
+            "t1_attn_flash_decode_paged_d128_bf16",
+            "t1_tq4_flash_decode_paged_d128_f16",
+            "t1_tq4_flash_decode_k8v4_paged_d256_f32",
             "t1_attn_flash_decode_mq_d128_f16",
             "t1_attn_flash_decode_q8_d512_bf16",
             "t1_attn_flash_decode_reduce_f32",
@@ -643,7 +653,8 @@ mod tests {
         assert_eq!(count("t1_moe_gguf_bucket_qmv_"), 156);
         assert_eq!(count("t1_moe_gguf_q40_"), 12);
         assert_eq!(count("t1_moe_gguf_q4k_"), 9);
-        assert_eq!(count("t1_attn_flash_decode_"), 78);
+        assert_eq!(count("t1_attn_flash_decode_"), 98);
+        assert_eq!(count("t1_tq4_flash_decode_"), 24);
         assert_eq!(count("t1_attn_radix_trunk_"), 14);
         assert_eq!(count("t1_attn_pv_"), 8);
         assert_eq!(count("t1_attn_mla_decode_mm_"), 4);
@@ -661,10 +672,10 @@ mod tests {
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
         assert_eq!(count("t1_gdp_"), 12);
-        assert_eq!(names.len(), 910);
+        assert_eq!(names.len(), 954);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 908);
+        assert_eq!(no_bf16.len(), 952);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));

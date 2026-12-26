@@ -504,6 +504,9 @@ pub(super) fn encode_gpu(
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;
         }
+        Prim::FastKvAttentionPaged { scale_bits, block_size, max_tk } => {
+            dispatches = super::fast_attn_paged::encode_gpu((ctx, enc), (scale_bits, block_size, max_tk), node, inputs, ins, out, scratch)?;
+        }
         Prim::FastFlashAttention { scale_bits, mask, ring } => {
             dispatches = super::fast_attn::encode_gpu(ctx, enc, scale_bits, (mask, ring), node, inputs, ins, out, scratch)?;
         }

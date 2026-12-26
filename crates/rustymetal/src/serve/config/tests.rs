@@ -588,11 +588,16 @@ fn paged_kv_models_config_matrix() {
     assert_eq!(ok.models[3].device, Device::Cpu);
     assert!(!ok.models[4].serve.paged_kv);
 
+    // Fast-tier default GPU `paged_kv: true` without `exact: true` is accepted.
+    let fast_ok = parse_router_config_json(r#"{"models":[{"path":"/m/a.gguf","paged_kv":true}]}"#).unwrap();
+    assert!(fast_ok.models[0].serve.paged_kv);
+    assert_eq!(fast_ok.models[0].exec_mode, ExecMode::Fast);
+
     // Every incompatible models.json combination fails closed with its pinned refusal string.
     for (raw, want) in [
         (
-            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true}]}"#,
-            "--paged-kv requires --exact, --t2, or --cpu (Fast-tier paged KV is not supported)",
+            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"attn":"flash"}]}"#,
+            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
         ),
         (
             r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"attn":"flash"}]}"#,

@@ -165,7 +165,7 @@ template <typename QT, bool PAGED, bool K_Q8>
     const uint kv_h = h / (P.h / P.hkv);
 
     const uint k_end = PAGED
-        ? min(Offsets[b] + qi + 1u, SeqLens[b])
+        ? uint(min(ulong(Offsets[b]) + qi + 1ul, ulong(SeqLens[b])))
         : ((P.causal != 0u) ? min(P.tk, P.offset + qi + 1u) : P.tk);
     const uint chunk = (k_end + P.splits - 1u) / P.splits;
     const uint k_lo = sp * chunk;
@@ -347,7 +347,7 @@ template <typename QT, uint D, bool PAGED, bool K_Q8>
     const uint kv_h = h / (P.h / P.hkv);
 
     const uint k_end = PAGED
-        ? min(Offsets[b] + qi + 1u, SeqLens[b])
+        ? uint(min(ulong(Offsets[b]) + qi + 1ul, ulong(SeqLens[b])))
         : ((P.causal != 0u) ? min(P.tk, P.offset + qi + 1u) : P.tk);
     const uint chunk = (k_end + P.splits - 1u) / P.splits;
     const uint k_lo = sp * chunk;
@@ -563,10 +563,10 @@ template <typename QT>
     const float4 rot4 = t1_tq4_apply_signs4(t1_tq4_h64_butterfly(o_tilde, sub), mask_v, sub);
     const float4 out4 = any_nan ? float4(as_type<float>(0x7fc00000u)) : rot4;
     const ulong o_off = ulong(row) * P.d + ulong(d0);
-    O[o_off] = t1_from_f32<QT>(out4.x);
-    O[o_off + 1ul] = t1_from_f32<QT>(out4.y);
-    O[o_off + 2ul] = t1_from_f32<QT>(out4.z);
-    O[o_off + 3ul] = t1_from_f32<QT>(out4.w);
+    O[o_off] = t1_store_exact<QT>(out4.x);
+    O[o_off + 1ul] = t1_store_exact<QT>(out4.y);
+    O[o_off + 2ul] = t1_store_exact<QT>(out4.z);
+    O[o_off + 3ul] = t1_store_exact<QT>(out4.w);
 }
 
 #define RX_T1_TQ4_D64(NAME, QT, PAGED, K_Q8)                                                        \

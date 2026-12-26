@@ -3,10 +3,10 @@
 //! `PagedBatchWriteTx` + `LlamaModel::forward_batch_tokens_paged`.
 
 use reference::rng::Rng;
-use rustymetal::alloc::{clear_cache, owned_bytes};
+use rustymetal::alloc::{clear_cache, in_place_writes, owned_bytes};
 use rustymetal::kvcache::{KvCacheConfig, KvPlane, KvQuant, PagedKvPool};
 use rustymetal::nn::{Config, LlamaModel, Weights};
-use rustymetal::{Array, Device, Dtype, Result};
+use rustymetal::{Array, Device, Dtype, ExecMode, Result};
 use std::collections::HashMap;
 
 const PAGE_BYTES: usize = 16 * 1024;
@@ -73,50 +73,60 @@ fn paged_batch_zero_leak() -> Result<()> {
     clear_cache();
     assert_eq!(owned_bytes(), 0);
     {
-        let model = tiny_model(3, 64, Device::Gpu)?;
-        for cfg in [
-            KvCacheConfig::default(),
-            KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() },
-            KvCacheConfig { quant: Some(KvQuant::TqK8V4), tq4_protect_boundaries: true, ..Default::default() },
-            KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: false, ..Default::default() },
-        ] {
-            let before_pool = owned_bytes();
-            let mut pool = PagedKvPool::for_model(&model, 16, 4, &cfg)?;
-            let pool_delta = (owned_bytes() - before_pool) as usize;
-            let exact_planes = sum_plane_buckets(&pool)?;
-            let reported = pool.bucketed_bytes();
-            let estimated = PagedKvPool::estimate_bucketed_bytes_for_model(&model, 16, 4, &cfg);
-            assert_eq!(reported, estimated, "cfg={cfg:?} bucketed_bytes != static estimate");
-            assert!(
-                reported >= exact_planes,
-                "cfg={cfg:?} bucketed_bytes ({reported}) < sum_l bucket(planes) ({exact_planes})"
-            );
-            assert!(
-                reported >= pool_delta,
-                "cfg={cfg:?} bucketed_bytes ({reported}) < actual pool owned_bytes delta ({pool_delta})"
-            );
+        for mode in [ExecMode::Exact, ExecMode::Fast] {
+            let mut model = tiny_model(3, 64, Device::Gpu)?;
+            model.exec_mode = mode;
+            for cfg in [
+                KvCacheConfig::default(),
+                KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() },
+                KvCacheConfig { quant: Some(KvQuant::TqK8V4), tq4_protect_boundaries: true, ..Default::default() },
+                KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: false, ..Default::default() },
+            ] {
+                let before_pool = owned_bytes();
+                let mut pool = PagedKvPool::for_model(&model, 16, 4, &cfg)?;
+                let pool_delta = (owned_bytes() - before_pool) as usize;
+                let exact_planes = sum_plane_buckets(&pool)?;
+                let reported = pool.bucketed_bytes();
+                let estimated = PagedKvPool::estimate_bucketed_bytes_for_model(&model, 16, 4, &cfg);
+                assert_eq!(reported, estimated, "mode={mode:?} cfg={cfg:?} bucketed_bytes != static estimate");
+                assert!(
+                    reported >= exact_planes,
+                    "mode={mode:?} cfg={cfg:?} bucketed_bytes ({reported}) < sum_l bucket(planes) ({exact_planes})"
+                );
+                assert!(
+                    reported >= pool_delta,
+                    "mode={mode:?} cfg={cfg:?} bucketed_bytes ({reported}) < actual pool owned_bytes delta ({pool_delta})"
+                );
 
-            let mut s0 = pool.new_seq();
-            let _ = model.forward_batch_tokens_paged(&mut pool, &mut [&mut s0], &[&[1, 2, 3, 4, 5, 6]], &[false])?;
-            let mut s1 = s0.fork_prefix(6)?;
-            let mut s2 = pool.new_seq();
-            let _ = model.forward_batch_tokens_paged(
-                &mut pool,
-                &mut [&mut s0, &mut s1, &mut s2],
-                &[&[10], &[11, 12, 13], &[20, 21, 22, 23, 24]],
-                &[false, true, false],
-            )?;
-            s1.truncate(4)?;
-            let _ = model.forward_batch_tokens_paged(
-                &mut pool,
-                &mut [&mut s0, &mut s1, &mut s2],
-                &[&[30], &[31], &[32]],
-                &[false, false, false],
-            )?;
-            drop(s2);
-            drop(s1);
-            drop(s0);
-            assert_eq!(pool.num_free(), 16);
+                let ipw_before = in_place_writes();
+                let mut s0 = pool.new_seq();
+                // 18 tokens exercises Fast T1 prefill (Tq >= 16 / >= 17) as well as decode below.
+                let prompt18: Vec<u32> = (1..=18).collect();
+                let _ = model.forward_batch_tokens_paged(&mut pool, &mut [&mut s0], &[&prompt18], &[false])?;
+                let mut s1 = s0.fork_prefix(6)?;
+                let mut s2 = pool.new_seq();
+                let _ = model.forward_batch_tokens_paged(
+                    &mut pool,
+                    &mut [&mut s0, &mut s1, &mut s2],
+                    &[&[10], &[11, 12, 13], &[20, 21, 22, 23, 24]],
+                    &[false, true, false],
+                )?;
+                s1.truncate(4)?;
+                let _ = model.forward_batch_tokens_paged(
+                    &mut pool,
+                    &mut [&mut s0, &mut s1, &mut s2],
+                    &[&[30], &[31], &[32]],
+                    &[false, false, false],
+                )?;
+                assert!(
+                    in_place_writes() > ipw_before,
+                    "mode={mode:?} cfg={cfg:?}: expected in-place pool donation (in_place_writes > 0)"
+                );
+                drop(s2);
+                drop(s1);
+                drop(s0);
+                assert_eq!(pool.num_free(), 16);
+            }
         }
     }
     clear_cache();

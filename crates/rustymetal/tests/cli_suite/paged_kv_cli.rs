@@ -9,11 +9,27 @@ use rustymetal::serve::paged::{check_paged_pool_budget, validate_paged_kv_model}
 
 #[test]
 fn cli_matrix_serve_paged_kv_interactions() {
+    // Default Fast-tier GPU `--paged-kv` (single-model and multi-`-m`) is now allowed and
+    // proceeds past CLI flag validation to model loading (fails on nonexistent file, not Fast refusal).
+    for args in [
+        &["--paged-kv", "/tmp/nonexistent.gguf"][..],
+        &["--paged-kv", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
+    ] {
+        let mut argv = vec!["serve"];
+        argv.extend_from_slice(args);
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!(code, Some(1), "{argv:?}: expected load error (exit 1), stderr={stderr}");
+        assert!(
+            !stderr.contains("Fast-tier paged KV is not supported"),
+            "{argv:?}: Fast-tier refusal should be lifted: {stderr}"
+        );
+    }
+
     for (args, want_code, want_msg) in [
         (
-            &["--paged-kv", "/tmp/nonexistent.gguf"][..],
+            &["--paged-kv", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
             2,
-            "--paged-kv requires --exact, --t2, or --cpu (Fast-tier paged KV is not supported)",
+            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
         ),
         (
             &["--paged-kv", "--exact", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
@@ -100,11 +116,11 @@ fn cli_matrix_serve_paged_kv_interactions() {
             1,
             "--paged-kv (set \\\"paged_kv\\\" in the file, per model or under \\\"defaults\\\")",
         ),
-        // Multi-`-m` inherits `--paged-kv` and enforces per-model mmproj / exact checks.
+        // Multi-`-m` inherits `--paged-kv` and enforces per-model mmproj / attn checks.
         (
-            &["--paged-kv", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
+            &["--paged-kv", "--attn", "flash", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
             2,
-            "--paged-kv requires --exact, --t2, or --cpu (Fast-tier paged KV is not supported)",
+            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
         ),
         (
             &["--paged-kv", "--exact", "-m", "a=/tmp/a.gguf,mmproj=/tmp/mm.gguf"][..],

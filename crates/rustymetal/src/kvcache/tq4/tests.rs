@@ -545,6 +545,10 @@ fn tq4_static_dispatch_and_refusal_strings() -> Result<()> {
     assert_eq!(select_tq4_dispatch(false, Device::Gpu, AttnImpl::Exact, 1, 128), Tq4Dispatch::T2Exact);
     assert_eq!(select_tq4_dispatch(false, Device::Gpu, AttnImpl::Exact, 64, 128), Tq4Dispatch::T2Exact);
     assert_eq!(select_tq4_dispatch(true, Device::Cpu, AttnImpl::Flash, 1, 128), Tq4Dispatch::T2Exact);
+    assert!(!paged_prefill_fits(8, 0, 128, Dtype::BF16));
+    assert!(paged_prefill_fits(8, 32_768, 128, Dtype::BF16)); // exact 128 MiB
+    assert!(!paged_prefill_fits(8, 32_769, 128, Dtype::BF16)); // 128 MiB + 4 KiB
+    assert!(!paged_prefill_fits(usize::MAX, 2, 128, Dtype::F32));
 
     // 2. Distinct Role::Opaque prim codes.
     let codes = [

@@ -175,8 +175,8 @@ pub(crate) fn default_pool_blocks(slots: usize, ctx_size: usize) -> usize {
 pub fn validate_paged_kv_config(
     cfg: &ServeConfig,
     attn: AttnImpl,
-    exec_mode: ExecMode,
-    device: Device,
+    _exec_mode: ExecMode,
+    _device: Device,
     has_draft: bool,
     low_mem: bool,
     has_mmproj: bool,
@@ -192,11 +192,6 @@ pub fn validate_paged_kv_config(
     if cfg.kv_config.dyadic_sparse.is_some() {
         return Err(Error::InvalidArgument(
             "--paged-kv cannot be combined with --kv-sparse-top-k".into(),
-        ));
-    }
-    if exec_mode != ExecMode::Exact && device != Device::Cpu {
-        return Err(Error::InvalidArgument(
-            "--paged-kv requires --exact, --t2, or --cpu (Fast-tier paged KV is not supported)".into(),
         ));
     }
     if attn == AttnImpl::Flash {

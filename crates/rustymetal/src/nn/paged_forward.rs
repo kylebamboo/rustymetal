@@ -5,7 +5,7 @@
 //! `crate::eval` via [`PagedBatchWriteTx`]:
 //! - Supports `ArchId::Standard | ArchId::MiniCpm5` with `sliding_window == None`,
 //!   `layer_attn == None`, no recurrent state, no `Llama4`, no steering, no multimodal projector,
-//!   under `ExecMode::Exact` and `AttnImpl::Exact` (dense or eligible `Tq4` / `TqK8V4`).
+//!   with exact attention or Fast GPU attention (dense or eligible `Tq4` / `TqK8V4`).
 //! - Preserves `q_norm`/`k_norm`, `output_gate`, `attn_temp_scale`, and active LoRA adapters.
 //! - Dense `Exact` matches contiguous `LlamaModel::forward` / `forward_batch_tokens_selected`
 //!   at `0-ULP` (`to_bits()`) on both GPU and CPU; `Tq4`/`TqK8V4` `Exact` is `0-ULP` GPU == CPU.
@@ -17,15 +17,12 @@ use crate::kvcache::{PagedKvPool, PagedSeq, SlotQkv};
 use crate::{Array, AttnImpl, BinaryOp, Error, ExecMode, Result};
 
 impl LlamaModel {
-    /// Validate that `self` and `pool` satisfy the Slice 2 Exact-only paged forward contract.
+    /// Validate that `self` and `pool` satisfy the full-causal paged forward contract.
     fn check_paged_forward_eligible(&self, pool: &PagedKvPool) -> Result<()> {
         self.check_active_adapter()?;
-        if self.exec_mode != ExecMode::Exact {
-            return Err(Error::Unsupported(
-                "paged_kv: ExecMode::Fast is not supported (exact only)".into(),
-            ));
-        }
-        if self.attn_impl != AttnImpl::Exact {
+        if self.attn_impl == AttnImpl::Flash
+            && (self.exec_mode != ExecMode::Fast || self.device != crate::Device::Gpu)
+        {
             return Err(Error::Unsupported(format!(
                 "paged_kv: attention impl {:?} is not supported (exact only)",
                 self.attn_impl

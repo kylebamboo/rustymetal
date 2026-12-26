@@ -177,3 +177,18 @@ and the replay memory ceiling (2,048 tokens on CPU), with a minimum of one token
   key and requires caller support. With MTP or an external draft requested, it
   requires `SealedTq4 { supports_spec_verify: true }` and at most 16 verify rows. See
   [header-only memory sizing](SERVE_TUNING.md#header-only-memory-sizing-api).
+
+### Fast paged quantized attention
+
+Fast GPU paged Tq4 and TqK8V4 use paged split-K decode through 16 query rows,
+with max absolute error against exact of 1e-4 (F32), 5e-3 (F16) and 2.5e-2
+(BF16). The logical lengths and query endpoints obey the T1 limit
+`u32::MAX - 1024`. The reduce pass writes canonical quiet NaNs.
+
+For longer prefills, gathering and decoding to dense K/V is eligible only
+when the combined dense planes for each sequence fit the 128 MiB prefill
+budget. The path uses T1 dense flash attention in the rotated basis and
+applies the inverse V rotation. Boundary Q8 uses gathered packed decode
+through 15 queries and the same bounded dense prefill thereafter, without a
+rotation. Prefill follows the dense half-finite bounds. Above the cap, the
+corresponding exact paged TQ4 or exact Q8 path is used.

@@ -39,6 +39,7 @@ mod cpu;
 #[cfg(test)]
 mod dispatch_tests;
 pub(crate) mod fast_attn;
+mod fast_attn_paged;
 pub(crate) mod fast_csa2;
 pub(crate) mod fast_attn_mq;
 pub(crate) mod fast_rel_sink;

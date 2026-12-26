@@ -12,6 +12,8 @@ mod archive;
 mod domains;
 mod generated;
 mod params;
+mod params_paged;
+pub use params_paged::T1PagedAttnParams;
 pub mod probe;
 use archive::{ArchiveMode, open_pipeline_archive, schedule_background_archive_flush};
 pub use domains::{PRELUDE, SOURCES};

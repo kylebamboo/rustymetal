@@ -23,6 +23,7 @@ fn paged_scratch_allowance(
     head_dim: usize,
     dtype: Dtype,
     has_tq4_boundary_q8: bool,
+    has_tq4: bool,
 ) -> usize {
     let max_tokens = num_blocks.saturating_mul(block_size);
     let score_raw = hkv.saturating_mul(max_tokens).saturating_mul(dtype.size()).min(KV_PREFILL_SCRATCH);
@@ -36,7 +37,8 @@ fn paged_scratch_allowance(
     } else {
         0
     };
-    score_scratch.saturating_add(boundary_gather_temp)
+    let prefill = if has_tq4 { KV_PREFILL_SCRATCH } else { 0 };
+    score_scratch.saturating_add(boundary_gather_temp).saturating_add(prefill)
 }
 
 impl PagedKvPool {
@@ -104,17 +106,11 @@ impl PagedKvPool {
         attn: AttnImpl,
         exec_mode: ExecMode,
     ) -> Result<Array> {
-        if self.quant.is_none() {
-            if attn != AttnImpl::Exact {
-                return Err(Error::Unsupported(format!(
-                    "paged_kv: attention impl {attn:?} is not supported (exact only)"
-                )));
-            }
-            if exec_mode != ExecMode::Exact {
-                return Err(Error::Unsupported(
-                    "paged_kv: ExecMode::Fast is not supported (exact only)".into(),
-                ));
-            }
+        let fast = exec_mode == ExecMode::Fast && q.device() == crate::Device::Gpu;
+        if attn == AttnImpl::Flash && !fast {
+            return Err(Error::Unsupported(format!(
+                "paged_kv: attention impl {attn:?} is not supported (exact only)"
+            )));
         }
         if layer >= self.layers {
             return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.layers)));
@@ -196,7 +192,8 @@ impl PagedKvPool {
         let (Some(kp), Some(vp)) = (k_plane.as_single(), v_plane.as_single()) else {
             return Err(Error::Internal("dense PagedKvPool has non-single plane".into()));
         };
-        Array::try_kv_attention_paged(q, kp, vp, &block_table, &seq_lens, &offsets_arr, scale, bs)
+        let attend = if fast { Array::try_fast_kv_attention_paged } else { Array::try_kv_attention_paged };
+        attend(q, kp, vp, &block_table, &seq_lens, &offsets_arr, scale, bs)
     }
 
     /// Page-bucketed (`alloc::bucket`, 16 KiB-rounded) memory footprint across all `2*L` (dense)
@@ -222,6 +219,7 @@ impl PagedKvPool {
             self.head_dim,
             self.dtype,
             has_tq4_boundary_q8,
+            self.quant.is_some_and(|q| q.is_tq4()),
         ))
     }
 
@@ -276,6 +274,7 @@ impl PagedKvPool {
             head_dim,
             dtype,
             has_tq4_boundary_q8,
+            quant.is_some_and(|q| q.is_tq4()),
         ))
     }
 

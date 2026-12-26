@@ -303,7 +303,10 @@ fn encode_t1_flash_decode(
     let v_idx = if k_q8 { 2 } else { 3 };
     let (v_qs, v_meta) = (&inputs[v_idx], &inputs[v_idx + 1]);
     let hkv = v_qs.shape()[1];
-    let rows = b * h * tq;
+    let rows = b
+        .checked_mul(h)
+        .and_then(|bh| bh.checked_mul(tq))
+        .ok_or_else(|| Error::Unsupported("t1_tq4_flash_decode partials overflow".into()))?;
     crate::alloc::clear_prefill_scratch();
 
     let (tk, qs_hs, meta_hs, k_q8_hs, num_blocks, block_size, max_blocks, bt_idx) = match paged {

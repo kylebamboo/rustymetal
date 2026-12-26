@@ -422,6 +422,10 @@ fn build_paged_tq4_op(
     for s in 0..b {
         let len = sl_vals[s] as usize;
         let off = off_vals[s] as usize;
+        if fast_t1 {
+            crate::eval::fast_attn::check_t1_logical_endpoint(len as u64)?;
+            crate::eval::fast_attn::check_t1_logical_endpoint(off as u64 + tq as u64)?;
+        }
         if len > max_cap {
             return Err(invalid(format!("paged_kv: seq.len {len} exceeds blocks*block_size {max_cap}")));
         }
@@ -443,7 +447,11 @@ fn build_paged_tq4_op(
     }
     let bs32 = u32_of(block_size, "block_size")?;
     let max_tk32 = u32_of(max_tk, "max visible keys")?;
-    u32_of(b * h * tq, "paged attention rows")?;
+    let rows = b
+        .checked_mul(h)
+        .and_then(|bh| bh.checked_mul(tq))
+        .ok_or_else(|| invalid("paged attention rows overflow".into()))?;
+    u32_of(rows, "paged attention rows")?;
     u32_of(num_blocks, "num_blocks")?;
     u32_of(max_blocks, "max_blocks")?;
     let mut ins = vec![q.try_contiguous()?, k_qs.try_contiguous()?];
