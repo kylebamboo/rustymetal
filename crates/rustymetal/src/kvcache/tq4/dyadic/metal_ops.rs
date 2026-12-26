@@ -1,5 +1,5 @@
 use super::attention::Rows;
-use super::{DyadicLayerState, check_scale, routing::sketch};
+use super::{DyadicLayerState, check_scale};
 use crate::alloc::Storage;
 use crate::array::{Array, Prim};
 use crate::eval::NodeEncoder;
@@ -15,8 +15,8 @@ impl DyadicLayerState {
     /// Run a single Fast Metal decode row over committed GPU sealed KV.
     ///
     /// Queries are pre-RoPE in GQA head order. The state belongs to one append-only
-    /// sequence and layer, just as for the CPU reference. Routing and forest updates
-    /// happen on the host, and Metal consumes only the selected IDs and active nodes.
+    /// sequence and layer, just as for the CPU reference. The forest updates from
+    /// committed planes before Metal routes and attends the query.
     pub fn try_decode_metal(
         &mut self,
         planes: (&KvPlane, &KvPlane),
@@ -25,7 +25,13 @@ impl DyadicLayerState {
         scale: f32,
         mode: ExecMode,
     ) -> Result<Array> {
-        self.decode_metal(planes, query, position, scale, mode, None)
+        check_dyadic_mode(mode == ExecMode::Fast)?;
+        let prior = self.route_gpu.clone();
+        let (out, route) =
+            self.decode_metal(planes, query, (position, scale), None, prior.as_ref())?;
+        out.eval()?;
+        self.route_gpu = Some(route);
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -33,12 +39,10 @@ impl DyadicLayerState {
         &mut self,
         planes: (&KvPlane, &KvPlane),
         query: &Array,
-        position: u32,
-        scale: f32,
-        mode: ExecMode,
+        (position, scale): (u32, f32),
         committed: Option<(&KvPlane, &KvPlane)>,
-    ) -> Result<Array> {
-        check_dyadic_mode(mode == ExecMode::Fast)?;
+        prior: Option<&Array>,
+    ) -> Result<(Array, Array)> {
         check_scale(scale)?;
         if self.config.top_k == 0 {
             return Err(Error::InvalidArgument("dyadic sparse top_k must be >= 1".into()));
@@ -59,11 +63,11 @@ impl DyadicLayerState {
             return Err(Error::InvalidArgument("dyadic Metal decode requires [1, H, 1, D] GPU queries".into()));
         }
         let q = query.try_contiguous()?;
-        let mut post = q.to_vec()?;
         let blocks = rows.k.sealed_len / SEAL_ROWS;
         check_node_count(blocks)?;
         if blocks > self.sketches.blocks() {
             self.gpu_moments = None;
+            self.gpu_sketches = None;
         }
         if let Some((k, v)) = committed {
             let committed = Rows::new(self, k, v, position as usize, Device::Gpu)?;
@@ -72,46 +76,11 @@ impl DyadicLayerState {
             self.sync(&rows, blocks, false)?;
         }
         let k = self.config.top_k.min(blocks);
-        let selected: Vec<_> = post
-            .chunks_exact(dim * (heads / hkv))
-            .enumerate()
-            .map(|(head, grouped)| {
-                let signs: Vec<_> = grouped.chunks_exact(dim).map(|row| sketch(&self.rope, row)).collect();
-                self.routes[head].select(&self.sketches, head, &signs, dim, k)
-            })
-            .collect();
-        for row in post.chunks_exact_mut(dim) {
-            self.rope.rotate(row, position as f32);
-        }
-
-        let mut route = Vec::with_capacity(self.route_rope.len() + 2 * self.nodes.len() + hkv * k);
-        route.extend_from_slice(&self.route_rope);
-        for node in &self.nodes {
-            route.extend([u32_of(node.start, "dyadic node start")?, u32_of(node.blocks, "dyadic node blocks")?]);
-        }
-        for &block in selected.iter().flatten() {
-            route.push(u32_of(block, "dyadic selected block")?);
-        }
-
-        let layout = [
-            u32_of(self.nodes.len(), "dyadic nodes")?,
-            u32_of(k, "dyadic selected blocks")?,
-            self.config.delta_max().to_bits(),
-        ];
-        // Keep the sealed plane binding order, followed by sparse-only operands.
-        let mut inputs = vec![q];
-        for p in rows.k.arrays().into_iter().chain(rows.v.arrays()) {
-            inputs.push(p.try_contiguous()?);
-        }
-        inputs.push(Array::from_slice(&post, query.shape(), Device::Gpu)?);
-        inputs.push(Array::from_indices(&layout, &[layout.len()], Device::Gpu)?);
-        inputs.push(Array::from_indices(&route, &[route.len()], Device::Gpu)?);
-        inputs.push(self.moments_on_gpu(blocks)?);
-        let params = Attention {
+        let mut params = Attention {
             scale: scale.to_bits(),
             layer: self.layer,
             offset: position,
-            sealed: u32_of(rows.k.sealed_len, "dyadic sealed rows")?,
+            sealed: u32_of(blocks, "dyadic sealed rows")?,
             fresh_start: 0,
             k_width: rows.k.width,
             v_width: rows.v.width,
@@ -119,17 +88,46 @@ impl DyadicLayerState {
             gated: false,
             fast: true,
         };
-        let out =
-            Array::op(Prim::KvSealedAttention(params), query.dtype(), query.shape().to_vec(), Device::Gpu, inputs)?;
-        // The explicit API completes the command. Model forward returns its
-        // pending result under the enclosing graph-undo transaction.
-        if committed.is_none() {
-            out.eval()?;
+        let route = self.next_route(&q, prior, rows.k.blk_mean.shape()[2], params)?;
+        params.sealed = u32_of(rows.k.sealed_len, "dyadic sealed rows")?;
+        let rope = match &self.gpu_rope {
+            Some(rope) => rope.clone(),
+            None => {
+                let rope = Array::from_indices(&self.route_rope, &[2 * dim], Device::Gpu)?;
+                self.gpu_rope = Some(rope.clone());
+                rope
+            }
+        };
+
+        let mut layout = Vec::with_capacity(3 + 2 * self.nodes.len());
+        layout.extend([
+            u32_of(self.nodes.len(), "dyadic nodes")?,
+            u32_of(k, "dyadic selected blocks")?,
+            self.config.delta_max().to_bits(),
+        ]);
+        for node in &self.nodes {
+            layout.extend([
+                u32_of(node.start, "dyadic node start")?,
+                u32_of(node.blocks, "dyadic node blocks")?,
+            ]);
         }
-        for (state, ids) in self.routes.iter_mut().zip(&selected) {
-            state.record(ids, blocks);
+        // Keep the sealed plane binding order, followed by sparse-only operands.
+        let mut inputs = vec![q];
+        for p in rows.k.arrays().into_iter().chain(rows.v.arrays()) {
+            inputs.push(p.try_contiguous()?);
         }
-        Ok(out)
+        inputs.push(rope);
+        inputs.push(Array::from_indices(&layout, &[layout.len()], Device::Gpu)?);
+        inputs.push(route.clone());
+        inputs.push(self.moments_on_gpu(blocks)?);
+        let out = Array::op(
+            Prim::KvSealedAttention(params),
+            query.dtype(),
+            query.shape().to_vec(),
+            Device::Gpu,
+            inputs,
+        )?;
+        Ok((out, route))
     }
 
     fn moments_on_gpu(&mut self, blocks: usize) -> Result<Array> {
@@ -138,7 +136,8 @@ impl DyadicLayerState {
         {
             return Ok(moments.clone());
         }
-        let mut moments = Vec::new();
+        let mut moments =
+            Vec::with_capacity(self.routes.len() * self.nodes.len() * (1 + 3 * self.rope.dim()));
         for head in 0..self.routes.len() {
             for node in &self.nodes {
                 let m = &node.heads[head];

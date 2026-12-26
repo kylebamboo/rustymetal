@@ -8,6 +8,7 @@ mod metal_tests;
 #[cfg(test)]
 mod model_tests;
 mod moments;
+pub(super) mod route_ops;
 mod routing;
 #[cfg(test)]
 mod tests;
@@ -63,6 +64,9 @@ pub struct DyadicLayerState {
     nodes: Vec<DyadicSummaryNode>,
     route_rope: Vec<u32>,
     gpu_moments: Option<(usize, Array)>,
+    gpu_sketches: Option<(usize, Array)>,
+    gpu_rope: Option<Array>,
+    route_gpu: Option<Array>,
 }
 
 impl DyadicLayerState {
@@ -88,6 +92,9 @@ impl DyadicLayerState {
             nodes: Vec::new(),
             route_rope,
             gpu_moments: None,
+            gpu_sketches: None,
+            gpu_rope: None,
+            route_gpu: None,
         })
     }
 
@@ -101,7 +108,21 @@ impl DyadicLayerState {
             + self.nodes.capacity() * size_of::<DyadicSummaryNode>()
             + self.nodes.iter().map(DyadicSummaryNode::heap_bytes).sum::<usize>()
             + self.route_rope.capacity() * size_of::<u32>()
-            + self.gpu_moments.as_ref().map_or(0, |(_, a)| a.size() * a.dtype().size())
+            + self
+                .gpu_arrays()
+                .map(|a| a.size() * a.dtype().size())
+                .sum::<usize>()
+    }
+
+    fn gpu_arrays(&self) -> impl Iterator<Item = &Array> {
+        [
+            self.gpu_moments.as_ref().map(|(_, a)| a),
+            self.gpu_sketches.as_ref().map(|(_, a)| a),
+            self.gpu_rope.as_ref(),
+            self.route_gpu.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     fn block_start(block: usize) -> usize {

@@ -1,5 +1,6 @@
 use super::moments::{DyadicSummaryNode, Moments};
-use super::{DyadicLayerState, routing::sketch};
+use super::routing::{LruRouteState, sketch};
+use super::{DyadicLayerState, route_ops};
 use crate::kvcache::KvPlane;
 use crate::kvcache::tq4::sealed::SealedPlane;
 use crate::{Array, Device, Error, Result};
@@ -47,14 +48,23 @@ impl DyadicRope {
         Ok(())
     }
 
-    pub(super) fn rotate(&self, row: &mut [f32], offset: f32) {
-        for (a, b, theta) in self.pairs() {
+    fn rotation(&self, offset: f32) -> impl Iterator<Item = (usize, usize, f32, f32)> + '_ {
+        self.pairs().map(move |(a, b, theta)| {
             let (sin, cos) = sin_cos_f64(f64::from(mul(offset, theta)));
-            let (sin, cos) = (sin as f32, cos as f32);
-            let (x, y) = (row[a], row[b]);
-            row[a] = sub(mul(x, cos), mul(y, sin));
-            row[b] = add(mul(y, cos), mul(x, sin));
-        }
+            (a, b, sin as f32, cos as f32)
+        })
+    }
+
+    pub(super) fn rotate(&self, row: &mut [f32], offset: f32) {
+        rotate(row, self.rotation(offset));
+    }
+}
+
+fn rotate(row: &mut [f32], rotation: impl IntoIterator<Item = (usize, usize, f32, f32)>) {
+    for (a, b, sin, cos) in rotation {
+        let (x, y) = (row[a], row[b]);
+        row[a] = sub(mul(x, cos), mul(y, sin));
+        row[b] = add(mul(y, cos), mul(x, sin));
     }
 }
 
@@ -116,7 +126,7 @@ impl<'a> Rows<'a> {
         Ok((read(self.k)?, read(self.v)?))
     }
 
-    fn block(
+    pub(super) fn block(
         &self,
         head: usize,
         block: usize,
@@ -145,6 +155,18 @@ fn reconstruct(plane: &SealedPlane, layer: u32, head: usize, block: usize, is_v:
     let qs = slice(&plane.qs, head, start, SEAL_ROWS)?.to_bits()?;
     let meta = slice(&plane.meta, head, start, SEAL_ROWS)?.to_bits()?;
     let mean = slice(&plane.blk_mean, head, block, 1)?.to_vec()?;
+    unpack(plane, layer, head, is_v, &qs, &meta, &mean)
+}
+
+fn unpack(
+    plane: &SealedPlane,
+    layer: u32,
+    head: usize,
+    is_v: bool,
+    qs: &[u32],
+    meta: &[u32],
+    mean: &[f32],
+) -> Result<Vec<f32>> {
     let groups = mean.len() / BLOCK;
     let words = plane.width.words();
     let mut rows = vec![0.0; SEAL_ROWS * mean.len()];
@@ -162,6 +184,64 @@ fn reconstruct(plane: &SealedPlane, layer: u32, head: usize, block: usize, is_v:
         }
     }
     Ok(rows)
+}
+
+const SLAB_BLOCKS: usize = 256;
+const SLAB_BYTES: usize = 20 * 1024 * 1024;
+
+struct Slab {
+    qs: Vec<u32>,
+    meta: Vec<u32>,
+    means: Vec<f32>,
+    blocks: usize,
+}
+
+impl Slab {
+    fn slices(plane: &SealedPlane, start: usize, end: usize) -> Result<[Array; 3]> {
+        Ok([
+            plane
+                .qs
+                .try_slice(2, start * SEAL_ROWS, end * SEAL_ROWS)?
+                .try_contiguous()?,
+            plane
+                .meta
+                .try_slice(2, start * SEAL_ROWS, end * SEAL_ROWS)?
+                .try_contiguous()?,
+            plane.blk_mean.try_slice(2, start, end)?.try_contiguous()?,
+        ])
+    }
+
+    fn read([qs, meta, means]: &[Array; 3]) -> Result<Self> {
+        Ok(Self {
+            qs: qs.to_bits()?,
+            meta: meta.to_bits()?,
+            means: means.to_vec()?,
+            blocks: means.shape()[2],
+        })
+    }
+
+    fn unpack(
+        &self,
+        plane: &SealedPlane,
+        layer: u32,
+        head: usize,
+        block: usize,
+        is_v: bool,
+    ) -> Result<Vec<f32>> {
+        let dim = plane.blk_mean.shape()[3];
+        let row = head * self.blocks + block;
+        let cells = SEAL_ROWS * dim / BLOCK;
+        let words = cells * plane.width.words();
+        unpack(
+            plane,
+            layer,
+            head,
+            is_v,
+            &self.qs[row * words..(row + 1) * words],
+            &self.meta[row * cells..(row + 1) * cells],
+            &self.means[row * dim..(row + 1) * dim],
+        )
+    }
 }
 
 struct Softmax {
@@ -249,21 +329,47 @@ impl DyadicLayerState {
             return Err(Error::InvalidArgument("dyadic sealed prefix moved backwards".into()));
         }
         let dim = self.rope.dim;
-        for block in old..blocks {
-            let start = Self::block_start(block);
-            let mut heads = Vec::with_capacity(self.routes.len());
-            let mut words = Vec::new();
-            for head in 0..self.routes.len() {
-                let (k, v) = rows.block(head, block, &self.rope, reject_nonfinite)?;
-                let mut m = Moments::empty(dim);
-                for (j, (k, v)) in k.chunks_exact(dim).zip(v.chunks_exact(dim)).enumerate() {
-                    m.push((start + j) as f32, k, v);
+        let hkv = self.routes.len();
+        // Budget for packed readback, compact slices and the temporary raw-bit copy.
+        let block_bytes = hkv * dim * (12 * (rows.k.width.words() + rows.v.width.words() + 2) + 24);
+        let slab_blocks = (SLAB_BYTES / block_bytes).clamp(1, SLAB_BLOCKS);
+        for first in (old..blocks).step_by(slab_blocks) {
+            let end = blocks.min(first + slab_blocks);
+            let keys = Slab::slices(rows.k, first, end)?;
+            let values = Slab::slices(rows.v, first, end)?;
+            let [kq, km, kc] = &keys;
+            let [vq, vm, vc] = &values;
+            crate::eval(&[kq, km, kc, vq, vm, vc])?;
+            let keys = Slab::read(&keys)?;
+            let values = Slab::read(&values)?;
+            for block in first..end {
+                let start = Self::block_start(block);
+                let rotation: Vec<_> = (0..SEAL_ROWS)
+                    .flat_map(|j| self.rope.rotation(-((start + j) as f32)))
+                    .collect();
+                let mut heads = Vec::with_capacity(hkv);
+                let mut words = Vec::with_capacity(hkv * dim.div_ceil(32));
+                for head in 0..hkv {
+                    let mut k = keys.unpack(rows.k, rows.layer, head, block - first, false)?;
+                    let v = values.unpack(rows.v, rows.layer, head, block - first, true)?;
+                    let mut m = Moments::empty(dim);
+                    for (j, (k, v)) in k.chunks_exact_mut(dim).zip(v.chunks_exact(dim)).enumerate()
+                    {
+                        let pairs = self.rope.frequencies.len();
+                        rotate(k, rotation[j * pairs..(j + 1) * pairs].iter().copied());
+                        if reject_nonfinite && k.iter().chain(v).any(|x| !x.is_finite()) {
+                            return Err(Error::InvalidArgument(
+                                "dyadic sealed rows must be finite".into(),
+                            ));
+                        }
+                        m.push((start + j) as f32, k, v);
+                    }
+                    words.extend(sketch(&self.rope, &m.key));
+                    heads.push(m);
                 }
-                words.extend(sketch(&self.rope, &m.key));
-                heads.push(m);
+                DyadicSummaryNode::push_block(&mut self.nodes, block, heads);
+                self.sketches.append(&words);
             }
-            DyadicSummaryNode::push_block(&mut self.nodes, block, heads);
-            self.sketches.append(&words);
         }
         Ok(())
     }
@@ -295,6 +401,12 @@ impl DyadicLayerState {
         }
         let blocks = rows.k.sealed_len / SEAL_ROWS;
         self.sync(&rows, blocks, true)?;
+        // The explicit API can continue the same prefix on either substrate.
+        if let Some(route) = &self.route_gpu {
+            for (state, src) in self.routes.iter_mut().zip(route.to_bits()?.chunks_exact(route.shape()[1])) {
+                *state = LruRouteState::read(&src[..route_ops::HEADER]);
+            }
+        }
         let mut routes = Vec::with_capacity(heads);
         let mut result = Vec::with_capacity(queries.len());
         for (head, queries) in queries.chunks_exact(queries.len() / heads).enumerate() {
@@ -338,6 +450,7 @@ impl DyadicLayerState {
         for (route, selected) in self.routes.iter_mut().zip(routes) {
             route.record(&selected, blocks);
         }
+        self.route_gpu = None;
         Ok(result)
     }
 }

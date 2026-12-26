@@ -8,7 +8,7 @@ use crate::{Array, Device, Dtype, ExecMode};
 use reference::check::max_abs_diff;
 use reference::rng::Rng;
 use reference::rope::Scaling;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 fn config() -> KvCacheConfig {
     KvCacheConfig { quant: Some(KvQuant::TqK4V2), dyadic_sparse: Some(DyadicSparseConfig::new(8)), ..Default::default() }
@@ -246,11 +246,18 @@ fn dyadic_model_reuses_donor_moments_until_seal_or_reset() -> Result<()> {
     let m = model(ArchId::Gemma4, Dtype::F32, Device::Gpu)?;
     let mut c = warm(&m, config(), &vec![7; SINK_ROWS + 2 * SEAL_ROWS - 3])?;
     let moments = |c: &KvCache| c.dyadic.as_ref()?.donor_moments(1);
+    let routes = |c: &KvCache, layer| c.dyadic.as_ref().and_then(|d| d.routing_arrays(1, layer))
+        .ok_or_else(|| Error::Internal("missing Gemma route".into()));
     let step = |c: &mut KvCache| m.forward(&[4], c, true)?.eval();
     step(&mut c)?;
     let Some((1, first)) = moments(&c) else { panic!("missing donor moments for one block") };
     assert_eq!(count(&c), (1, 1));
 
+    let (donor, first_sketch) = routes(&c, 1)?;
+    let (consumer, consumer_sketch) = routes(&c, 2)?;
+    assert!(donor.is_evaluated() && consumer.is_evaluated());
+    assert!(!Arc::ptr_eq(&donor.0, &consumer.0));
+    assert!(Arc::ptr_eq(&first_sketch.0, &consumer_sketch.0));
     let q = Array::from_slice(&[0.0; 4 * 64], &[1, 4, 1, 64], Device::Gpu)?;
     let kv = Array::from_slice(&[0.0; 2 * 64], &[1, 2, 1, 64], Device::Gpu)?;
     let planes = c.append_kv_layer(1, &kv, &kv)?;
@@ -259,6 +266,9 @@ fn dyadic_model_reuses_donor_moments_until_seal_or_reset() -> Result<()> {
         let Some((_, inputs)) = y.pending() else { panic!("expected a pending sparse output") };
         assert_eq!(inputs.len(), metal_ops::INPUT_COUNT);
         assert!(Arc::ptr_eq(&inputs[metal_ops::INPUT_COUNT - 1].0, &first.0));
+        let (route, sketches) = routes(&c, layer)?;
+        assert!(Arc::ptr_eq(&route.0, &inputs[13].0));
+        assert!(Arc::ptr_eq(&sketches.0, &first_sketch.0));
     }
 
     step(&mut c)?;
@@ -271,14 +281,20 @@ fn dyadic_model_reuses_donor_moments_until_seal_or_reset() -> Result<()> {
     step(&mut c)?;
     let Some((2, refreshed)) = moments(&c) else { panic!("missing donor moments for two blocks") };
     assert!(!Arc::ptr_eq(&first.0, &refreshed.0));
+    assert!(!Arc::ptr_eq(&first_sketch.0, &routes(&c, 1)?.1.0));
     c.restore_graph_undo(undo);
     assert!(moments(&c).is_none());
     step(&mut c)?;
     let Some((2, rebuilt)) = moments(&c) else { panic!("missing rebuilt donor moments") };
     assert!(!Arc::ptr_eq(&refreshed.0, &rebuilt.0));
     assert_eq!(refreshed.to_bits()?, rebuilt.to_bits()?);
-    c.reset_dyadic_routes();
-    assert!(moments(&c).is_none());
+    let (_, sketches) = routes(&c, 1)?;
+    c.truncate_stateless(c.len() - 1)?;
+    assert!(routes(&c, 1).is_err() && routes(&c, 2).is_err());
+    let Some((2, preserved)) = moments(&c) else { panic!("missing preserved donor moments") };
+    assert!(Arc::ptr_eq(&preserved.0, &rebuilt.0));
+    step(&mut c)?;
+    assert!(Arc::ptr_eq(&sketches.0, &routes(&c, 1)?.1.0));
     Ok(())
 }
 
@@ -401,5 +417,117 @@ fn dyadic_cross_simdgroup_nonfinite_canonicalizes_entire_row() -> Result<()> {
     let mut state = DyadicLayerState::try_new(DyadicSparseConfig::new(1), 0, 1, DyadicRope::try_new(d, vec![], false)?)?;
     let y = state.try_decode_metal(c.planes(0).unwrap(), &pre, (len - 1) as u32, 0.125, ExecMode::Fast)?;
     assert_eq!(y.to_bits()?, vec![0x7fc00000; d]);
+    Ok(())
+}
+
+#[test]
+fn dyadic_model_clears_pending_routes_and_counts_unique_gpu_bytes() -> Result<()> {
+    let m = model(ArchId::Gemma4, Dtype::F32, Device::Gpu)?;
+    let c = warm(&m, config(), &[7; SINK_ROWS + SEAL_ROWS])?;
+    let (q, kv) = (
+        Array::from_slice(&[0.0; 4 * 64], &[1, 4, 1, 64], Device::Gpu)?,
+        Array::from_slice(&[0.0; 2 * 64], &[1, 2, 1, 64], Device::Gpu)?,
+    );
+    let planes = c.append_kv_layer(1, &kv, &kv)?;
+    let attend = |layer| c.attend_dyadic_shared(1, layer, &q, &q, (&planes.0, &planes.1), 1.0, m.attn_impl, true);
+    let d = c.dyadic.as_ref().ok_or_else(|| Error::Internal("missing dyadic cache".into()))?;
+    let previous = attend(1)?;
+    let (first, _) = d.routing_arrays(1, 1).ok_or_else(|| Error::Internal("missing donor route".into()))?;
+    assert!(!first.is_evaluated());
+    let current = attend(1)?;
+    let (route, _) = d.routing_arrays(1, 1).ok_or_else(|| Error::Internal("missing donor route".into()))?;
+    let (_, inputs) = route.pending().ok_or_else(|| Error::Internal("expected pending route".into()))?;
+    assert_eq!(inputs[2].shape()[1], route_ops::HEADER);
+    assert!(!Arc::ptr_eq(&inputs[2].0, &first.0));
+    drop(previous);
+    drop(inputs);
+
+    current.eval()?;
+    let shared = attend(2)?;
+    let (pending, _) = d.routing_arrays(1, 2).ok_or_else(|| Error::Internal("missing shared route".into()))?;
+    assert!(!pending.is_evaluated());
+    d.drop_pending_routes();
+    assert!(d.routing_arrays(1, 2).is_none());
+    assert!(d.routing_arrays(1, 1).is_some());
+    drop(shared);
+    drop(pending);
+
+    let shared = attend(2)?;
+    let (_, inputs) = shared.pending().ok_or_else(|| Error::Internal("missing attend inputs".into()))?;
+    shared.eval()?;
+    let (share, sketches) = d.routing_arrays(1, 2).ok_or_else(|| Error::Internal("missing shared route".into()))?;
+    let mut seen = HashSet::new();
+    let expected = [route, share, sketches, inputs[11].clone(), inputs[14].clone()].into_iter()
+        .filter_map(|a| a.storage()).map(|s| s.buffer().len()).sum::<usize>();
+    assert!(expected > 0);
+    assert_eq!(d.add_unique_bytes(&mut seen), expected);
+    assert_eq!(seen.len(), 5);
+    assert_eq!(d.add_unique_bytes(&mut seen), 0);
+    Ok(())
+}
+
+#[test]
+fn dyadic_model_packed_tail_and_swa_buffers_can_donate() -> Result<()> {
+    for arch in [ArchId::Gemma4, ArchId::MuseGlimmer] {
+        let m = model(arch, Dtype::F32, Device::Gpu)?;
+        let mut c = warm(&m, config(), &[7; SINK_ROWS + 2 * SEAL_ROWS - 2])?;
+        for seal in [false, true, false] {
+            let len = c.len();
+            let y = m.forward(&[4], &mut c, true)?;
+            let Some((KvPlane::Sealed(k), _)) = c.planes(1) else { panic!("missing packed plane") };
+            assert_eq!(k.sealed_len, if seal || len >= SINK_ROWS + 2 * SEAL_ROWS { 128 } else { 64 });
+            assert!(!k.tail.is_evaluated());
+            y.eval()?;
+            for a in [&k.qs, &k.tail] {
+                assert!(a.donatable(1, 1), "{arch:?} seal={seal} shape={:?}", a.shape());
+            }
+            let (k, v) = c.stores(0).ok_or_else(|| Error::Internal("missing SWA ring".into()))?;
+            assert!(k.donatable(1, 1) && v.donatable(1, 1), "{arch:?} seal={seal}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dyadic_model_releases_gpu_buffers_after_200_steps_and_rewinds() -> Result<()> {
+    const CHILD: &str = "RMX_DYADIC_ALLOC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Storage counters are process-wide. Isolate this test from parallel GPU tests.
+        let exe = std::env::current_exe().map_err(|e| Error::Io(e.to_string()))?;
+        let name = "kvcache::tq4::dyadic::model_tests::dyadic_model_releases_gpu_buffers_after_200_steps_and_rewinds";
+        let output = std::process::Command::new(exe)
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1").output().map_err(|e| Error::Io(e.to_string()))?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&output.stdout));
+    } else {
+        check_gpu_buffer_release()?;
+    }
+    Ok(())
+}
+
+fn check_gpu_buffer_release() -> Result<()> {
+    let m = model(ArchId::Gemma4, Dtype::F32, Device::Gpu)?;
+    let prompt = [7; SINK_ROWS + SEAL_ROWS];
+    let run = || -> Result<()> {
+        let mut c = warm(&m, config(), &prompt)?;
+        let cp = c.checkpoint_chunk(1)?;
+        m.forward(&[4], &mut c, true)?.eval()?;
+        c.rollback(cp);
+        for step in 0..200 {
+            m.forward(&[4], &mut c, true)?.eval()?;
+            if step % SEAL_ROWS == 3 {
+                c.truncate_stateless(c.len() - 1)?;
+            }
+        }
+        c.truncate_stateless(0)?;
+        Ok(())
+    };
+    run()?;
+    crate::alloc::set_max_cached_bytes(0);
+    let bytes = || (crate::alloc::live_bytes(), crate::alloc::owned_bytes());
+    let before = bytes();
+    run()?;
+    assert_eq!(bytes(), before);
     Ok(())
 }

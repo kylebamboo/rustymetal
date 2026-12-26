@@ -39,9 +39,20 @@ static inline float2 t1_dyadic_h64(float2 x, uint lane, ulong mask, bool inverse
     return inverse ? as_type<float2>(as_type<uint2>(x) ^ signs) : x;
 }
 
-static inline float2 t1_dyadic_codes(device const uint* ptr, uint lane, uint bits) {
-    const float4 codes = t1_seal_codes(ptr, lane / 2u, bits);
-    return lane % 2u == 0u ? codes.xy : codes.zw;
+static inline float2 t1_dyadic_codes2(device const uint* ptr, uint lane, uint bits) {
+    if (bits == 4u) {
+        const uint x = reinterpret_cast<device const uchar*>(ptr)[lane];
+        return as_type<float2>(uint2(T1_SEAL_L4[x & 15u], T1_SEAL_L4[x >> 4u]));
+    }
+    if (bits == 2u) {
+        const uint x = (ptr[lane / 8u] >> (4u * (lane % 8u))) & 15u;
+        return as_type<float2>(uint2(T1_SEAL_L2[x & 3u], T1_SEAL_L2[x >> 2u]));
+    }
+    const uint bit = lane * 6u, word = bit / 32u, shift = bit % 32u;
+    uint x = ptr[word] >> shift;
+    // Lane 31 occupies bits 26..31 of word 5.
+    if (shift > 26u) x |= ptr[word + 1u] << (32u - shift);
+    return as_type<float2>(uint2(T1_SEAL_L3[x & 7u], T1_SEAL_L3[(x >> 3u) & 7u]));
 }
 
 static inline float t1_dyadic_dot(float2 a, float2 b) {
@@ -64,7 +75,7 @@ static inline float t1_dyadic_damping(float mass, float theta) {
 
 static inline void t1_dyadic_add(
     float score, float mass, float2 dense, float2 rotated, thread float& m, thread float& norm,
-    threadgroup float2& o_dense, threadgroup float2& o_rot, thread bool& bad
+    thread float2& o_dense, thread float2& o_rot, thread bool& bad
 ) {
     const bool valid = t1_seal_finite(score);
     bad |= !valid || !t1_dyadic_finite2(dense) || !t1_dyadic_finite2(rotated);
@@ -86,7 +97,7 @@ template <typename T, uint D>
 static inline void t1_dyadic_dense(
     device const T* k, device const T* v, ulong start, uint count, uint col, float2 q,
     float scale, uint lane, uint sg, threadgroup float* partial, thread float& m, thread float& norm,
-    threadgroup float2& o_dense, threadgroup float2& o_rot, thread bool& bad
+    thread float2& o_dense, thread float2& o_rot, thread bool& bad
 ) {
     for (uint j = 0u; j < count; ++j) {
         const ulong at = (start + j) * D + col;
@@ -110,7 +121,7 @@ template <typename Q, typename T, uint D>
     device const half* vm [[buffer(8)]],
     device const half* means_v [[buffer(9)]],
     device const T* vt [[buffer(10)]],
-    device const float* post [[buffer(11)]],
+    device const uint* rope [[buffer(11)]],
     device const uint* layout [[buffer(12)]],
     device const uint* route [[buffer(13)]],
     device const float* forest [[buffer(14)]],
@@ -123,28 +134,31 @@ template <typename Q, typename T, uint D>
 ) {
     threadgroup float partial[D / 64u];
     threadgroup float key[D];
-    threadgroup float2 dense_acc[D / 2u], rot_acc[D / 2u];
     const uint sub = lane, g = sg;
     const uint col = 2u * tid, kv = row / p.gqa;
     const ulong kmask = t1_seal_mask(p.layer, kv, g, false);
     const ulong vmask = t1_seal_mask(p.layer, kv, g, true);
     const ulong qbase = ulong(row) * D;
-    const float2 qp = t1_dyadic_load2(post, qbase + col);
-    const float2 packed_q = t1_dyadic_h64(qp, sub, kmask, false);
-    const device uint* pairs = route + 2u * col;
+    const device uint* pairs = rope + 2u * col;
     const uint2 mate = uint2(pairs[0], pairs[2]);
     const float2 theta = as_type<float2>(uint2(pairs[1], pairs[3]));
+    const float2 q0 = t1_dyadic_load2(q, qbase + col);
+    float2 qp;
+    #pragma unroll
+    for (uint c = 0u; c < 2u; ++c) {
+        qp[c] = theta[c] == 0.0f ? q0[c]
+            : t1_dyadic_rotate(q0[c], float(q[qbase + mate[c]]), float(p.offset) * theta[c]);
+    }
+    const float2 packed_q = t1_dyadic_h64(qp, sub, kmask, false);
     const uint nodes = layout[0], selected = layout[1];
     const float delta_max = as_type<float>(layout[2]);
-    const device uint* spans = route + 2u * D;
-    const device uint* ids = spans + 2u * nodes + ulong(kv) * selected;
+    const device uint* spans = layout + 3u;
+    const device uint* ids = route + ulong(kv) * (130ul + selected) + 130ul;
     const device float* node = forest + ulong(kv) * nodes * (1ul + 3ul * D);
     const uint kw = D * p.kb / 32u, vw = D * p.vb / 32u;
-    threadgroup float2& o_dense = dense_acc[tid];
-    threadgroup float2& o_rot = rot_acc[tid];
-    o_dense = o_rot = float2(0.0f);
+    float2 o_dense(0.0f), o_rot(0.0f);
     float m = 0.0f, norm = 0.0f;
-    bool bad = !t1_dyadic_finite2(qp);
+    bool bad = !t1_dyadic_finite2(q0) || !t1_dyadic_finite2(qp);
     const ulong end = ulong(p.offset) + 1ul;
     t1_dyadic_dense<T, D>(ks, vs, ulong(kv) * 16ul, uint(min(16ul, end)), col, qp,
         p.scale, lane, sg, partial, m, norm, o_dense, o_rot, bad);
@@ -168,9 +182,9 @@ template <typename Q, typename T, uint D>
             #pragma clang loop unroll(disable)
             for (uint j = 0u; j < 64u; ++j) {
                 const ulong at = ulong(kv) * p.capacity + b * 64ul + j;
-                const float2 kr = t1_dyadic_codes(kq + at * kw + ulong(g) * (2u * p.kb), sub, p.kb)
+                const float2 kr = t1_dyadic_codes2(kq + at * kw + ulong(g) * (2u * p.kb), sub, p.kb)
                     * float(km[at * (D / 64u) + g]);
-                const float2 vr = t1_dyadic_codes(vq + at * vw + ulong(g) * (2u * p.vb), sub, p.vb)
+                const float2 vr = t1_dyadic_codes2(vq + at * vw + ulong(g) * (2u * p.vb), sub, p.vb)
                     * float(vm[at * (D / 64u) + g]);
                 const float score = p.scale * (center_score
                     + t1_dyadic_sum<D>(t1_dyadic_dot(packed_q, kr), lane, sg, partial));
@@ -217,7 +231,6 @@ template <typename Q, typename T, uint D>
         }
         rk_m2 = max(rk_m2, float2(0.0f));
         const float rel = float(p.offset) - center;
-        const float2 q0 = t1_dyadic_load2(q, qbase + col);
         float2 rq, damped;
         #pragma unroll
         for (uint c = 0u; c < 2u; ++c) {
@@ -248,7 +261,7 @@ template <typename Q, typename T, uint D>
 template [[host_name("t1_tq4_dyadic_d" #D "_" #S)]] kernel void t1_tq4_dyadic<Q, T, D>( \
     device const Q*, device const T*, device const uint*, device const half*, device const half*, \
     device const T*, device const T*, device const uint*, device const half*, device const half*, \
-    device const T*, device const float*, device const uint*, device const uint*, device const float*, \
+    device const T*, device const uint*, device const uint*, device const uint*, device const float*, \
     device Q*, constant RxDyadicAttn&, uint, uint, uint, uint);
 
 #define RX_T1_DYADIC_TYPES(D) \
@@ -261,3 +274,214 @@ RX_T1_DYADIC_TYPES(64)
 RX_T1_DYADIC_TYPES(128)
 RX_T1_DYADIC_TYPES(256)
 RX_T1_DYADIC_TYPES(512)
+
+struct RxDyadicRoute {
+    uint gqa, blocks, capacity, k, prev_stride;
+    uint pi_mask[16];
+};
+
+static inline ulong t1_dyadic_splitmix64(ulong z) {
+    z += 0x9e3779b97f4a7c15ul;
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ul;
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebul;
+    return z ^ (z >> 31u);
+}
+
+static inline uint t1_dyadic_sign(float x) {
+    const uint bits = as_type<uint>(x);
+    return uint(t1_seal_finite(x) && ((bits >> 31u) == 0u || (bits & 0x7fffffffu) == 0u));
+}
+
+static inline bool t1_dyadic_recent(device const uint* prev, threadgroup const uint* bits, uint block) {
+    if (block < 4096u) return (bits[block / 32u] & (1u << (block % 32u))) != 0u;
+    for (uint i = 0u; i < prev[0]; ++i) {
+        if (prev[2u + i] == block) return true;
+    }
+    return false;
+}
+
+static inline uint t1_dyadic_score_key(float score) {
+    const uint bits = as_type<uint>(score);
+    return bits ^ ((bits >> 31u) != 0u ? 0xffffffffu : 0x80000000u);
+}
+
+template <typename Q, uint D>
+static inline void t1_dyadic_sign_tile(
+    device const Q* q, constant RxDyadicRoute& p, uint head, uint qfirst, uint count,
+    uint lane, uint sg, threadgroup uint* signs
+) {
+    // One SIMD group per H64 transform, with two channels per lane.
+    for (uint work = sg; work < count * (D / 64u); work += 4u) {
+        const uint g = work % (D / 64u), r = work / (D / 64u);
+        const ulong row = ulong(head) * p.gqa + qfirst + r;
+        const uint col = g * 64u + lane * 2u;
+        const uint masked = p.pi_mask[col / 32u] >> (col % 32u);
+        float2 x = t1_dyadic_load2(q, row * D + col);
+        if ((masked & 1u) != 0u) x.x = 0.0f;
+        if ((masked & 2u) != 0u) x.y = 0.0f;
+        x = t1_dyadic_h64(x, lane, t1_dyadic_splitmix64(g), false);
+        const uint pair = t1_dyadic_sign(x.x) | (t1_dyadic_sign(x.y) << 1u);
+        const uint lo = simd_or(lane < 16u ? pair << (2u * (lane % 16u)) : 0u);
+        const uint hi = simd_or(lane >= 16u ? pair << (2u * (lane % 16u)) : 0u);
+        if (lane == 0u) {
+            signs[r * (D / 32u) + 2u * g] = lo;
+            signs[r * (D / 32u) + 2u * g + 1u] = hi;
+        }
+    }
+}
+
+static inline bool t1_dyadic_selected(device const uint* ids, uint k, uint id) {
+    uint lo = 0u, hi = k;
+    while (lo < hi) {
+        const uint mid = lo + (hi - lo) / 2u;
+        const uint x = ids[mid];
+        if (x == id) return true;
+        if (x < id) lo = mid + 1u;
+        else hi = mid;
+    }
+    return false;
+}
+
+static inline void t1_dyadic_record(
+    device const uint* prev, device uint* out, uint k, uint blocks, threadgroup const uint* recent_bits
+) {
+    device const uint* ids = out + 130u;
+    const uint limit = min(min(k * 2u, blocks), 128u);
+    const uint incoming = min(limit, k);
+    uint hits = k == blocks && k != 0u ? prev[0] : 0u;
+    if (k < blocks) {
+        for (uint i = 0u; i < k; ++i) hits += uint(t1_dyadic_recent(prev, recent_bits, ids[i]));
+    }
+    uint first = limit - incoming;
+    for (uint j = prev[0]; j > 0u && first > 0u; --j) {
+        const uint id = prev[1u + j];
+        if (!t1_dyadic_selected(ids, incoming, id)) out[2u + --first] = id;
+    }
+    const uint kept = limit - incoming - first;
+    for (uint i = 0u; i < kept; ++i) out[2u + i] = out[2u + first + i];
+    for (uint i = 0u; i < incoming; ++i) out[2u + kept + i] = ids[i];
+    for (uint i = kept + incoming; i < 128u; ++i) out[2u + i] = 0u;
+    const float pi = as_type<float>(prev[1]);
+    out[0] = kept + incoming;
+    out[1] = k == 0u ? prev[1] : as_type<uint>(fma(0.125f, precise::divide(float(hits), float(k)) - pi, pi));
+}
+
+template <typename Q, uint D>
+[[kernel, max_total_threads_per_threadgroup(128)]] void t1_tq4_dyadic_route(
+    device const Q* q [[buffer(0)]],
+    device const uint* sketches [[buffer(1)]],
+    device const uint* prior [[buffer(2)]],
+    device uint* routes [[buffer(3)]],
+    constant RxDyadicRoute& p [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint recent_bits[128], signs[16 * (D / 32u)], scores[2048];
+    threadgroup ulong top[128], winners[4];
+    device const uint* prev = prior + ulong(head) * p.prev_stride;
+    device uint* out = routes + ulong(head) * (130ul + p.k);
+    device uint* ids = out + 130u;
+    if (p.k == p.blocks) {
+        for (uint i = tid; i < p.k; i += 128u) ids[i] = i;
+        threadgroup_barrier(mem_flags::mem_device);
+        if (tid == 0u) t1_dyadic_record(prev, out, p.k, p.blocks, recent_bits);
+        return;
+    }
+    // Each lane owns one word of the 4096-bit membership table.
+    uint recent = 0u;
+    for (uint i = 0u; i < prev[0]; ++i) {
+        const uint id = prev[2u + i];
+        if (id / 32u == tid) recent |= 1u << (id % 32u);
+    }
+    recent_bits[tid] = recent;
+    top[tid] = 0ul;
+    const float bonus = float(D) * (0.25f * (1.0f - as_type<float>(prev[1])));
+    const uint w = D / 32u;
+    for (uint first = 0u; first < p.blocks; first += 2048u) {
+        const uint count = min(2048u, p.blocks - first);
+        for (uint i = tid; i < count; i += 128u) scores[i] = D;
+        for (uint qfirst = 0u; qfirst < p.gqa; qfirst += 16u) {
+            const uint queries = min(16u, p.gqa - qfirst);
+            t1_dyadic_sign_tile<Q, D>(q, p, head, qfirst, queries, lane, sg, signs);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < count; i += 128u) {
+                device const uint* key = sketches + (ulong(head) * p.capacity + first + i) * w;
+                uint distance = scores[i];
+                for (uint r = 0u; r < queries; ++r) {
+                    uint delta = 0u;
+                    #pragma unroll
+                    for (uint word = 0u; word < w; ++word) delta += popcount(key[word] ^ signs[r * w + word]);
+                    distance = min(distance, delta);
+                }
+                scores[i] = distance;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        ulong best = 0ul;
+        for (uint i = tid; i < count; i += 128u) {
+            const uint id = first + i;
+            const float agreement = float(int(D) - 2 * int(scores[i]));
+            const float score = agreement + (t1_dyadic_recent(prev, recent_bits, id) ? bonus : 0.0f);
+            scores[i] = t1_dyadic_score_key(score);
+            best = max(best, (ulong(scores[i]) << 32u) | ulong(~i));
+        }
+        // Merge at most k winners from this chunk into the running top k.
+        for (uint n = 0u; n < min(count, p.k); ++n) {
+            const uint key = uint(best >> 32u);
+            const uint hi = simd_max(key);
+            const uint lo = simd_max(key == hi ? uint(best) : 0u);
+            if (lane == 0u) winners[sg] = (ulong(hi) << 32u) | lo;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const ulong winner = max(max(winners[0], winners[1]), max(winners[2], winners[3]));
+            const uint idx = ~uint(winner);
+            if (tid == 0u) {
+                const ulong entry = (winner & 0xffffffff00000000ul) | ulong(~(first + idx));
+                if (entry > top[p.k - 1u]) {
+                    uint pos = p.k - 1u;
+                    while (pos > 0u && entry > top[pos - 1u]) {
+                        top[pos] = top[pos - 1u];
+                        --pos;
+                    }
+                    top[pos] = entry;
+                }
+            }
+            if (best == winner) {
+                scores[idx] = 0u;
+                best = 0ul;
+                for (uint i = tid; i < count; i += 128u) {
+                    const uint score = scores[i];
+                    if (score != 0u) best = max(best, (ulong(score) << 32u) | ulong(~i));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (tid == 0u) {
+        for (uint i = 0u; i < p.k; ++i) {
+            const uint id = ~uint(top[i]);
+            uint pos = i;
+            while (pos > 0u && id < ids[pos - 1u]) {
+                ids[pos] = ids[pos - 1u];
+                --pos;
+            }
+            ids[pos] = id;
+        }
+        t1_dyadic_record(prev, out, p.k, p.blocks, recent_bits);
+    }
+}
+
+#define RX_T1_DYADIC_ROUTE(D, Q, S) \
+template [[host_name("t1_tq4_dyadic_route_d" #D "_" #S)]] kernel void t1_tq4_dyadic_route<Q, D>( \
+    device const Q*, device const uint*, device const uint*, device uint*, constant RxDyadicRoute&, uint, uint, uint, uint);
+
+#define RX_T1_DYADIC_ROUTE_TYPES(D) \
+    RX_T1_DYADIC_ROUTE(D, half, f16) \
+    RX_T1_DYADIC_ROUTE(D, bfloat, bf16) \
+    RX_T1_DYADIC_ROUTE(D, float, f32)
+
+RX_T1_DYADIC_ROUTE_TYPES(64)
+RX_T1_DYADIC_ROUTE_TYPES(128)
+RX_T1_DYADIC_ROUTE_TYPES(256)
+RX_T1_DYADIC_ROUTE_TYPES(512)

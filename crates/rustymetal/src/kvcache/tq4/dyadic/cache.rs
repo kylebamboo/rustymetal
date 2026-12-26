@@ -4,8 +4,8 @@ use crate::nn::LlamaModel;
 use crate::{Array, AttnImpl, BinaryOp, Device, Error, ExecMode, Result};
 use reference::rope::{Scaling, inv_freq};
 use reference::tq4::{SEAL_ROWS, SINK_ROWS};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 const NEEDS_SEALED: &str = "--kv-sparse-top-k requires a model supporting sealed KV";
 const NEEDS_FAST: &str = "dyadic sparse KV requires ExecMode::Fast";
@@ -16,7 +16,7 @@ const NO_MM: &str = "dyadic sparse KV does not support multi-axis vision RoPE po
 #[derive(Default)]
 struct Runtime {
     donors: HashMap<usize, DyadicLayerState>,
-    shared_routes: HashMap<usize, Vec<LruRouteState>>,
+    shared_routes: HashMap<usize, Option<Array>>,
 }
 
 pub(crate) struct DyadicCache {
@@ -102,7 +102,59 @@ impl DyadicCache {
 
     #[cfg(test)]
     pub(super) fn donor_moments(&self, donor: usize) -> Option<(usize, Array)> {
-        self.runtime.lock().ok()?.donors.get(&donor)?.gpu_moments.clone()
+        self.runtime
+            .lock()
+            .ok()?
+            .donors
+            .get(&donor)?
+            .gpu_moments
+            .clone()
+    }
+
+    // Snapshot and shared-trunk callers are wired in Slice 2B.
+    #[allow(dead_code, reason = "shared-trunk accounting is wired in Slice 2B")]
+    pub(crate) fn add_unique_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        runtime
+            .donors
+            .values()
+            .flat_map(DyadicLayerState::gpu_arrays)
+            .chain(runtime.shared_routes.values().flatten())
+            .filter_map(Array::storage)
+            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+            .fold(0usize, |bytes, s| bytes.saturating_add(s.buffer().len()))
+    }
+
+    #[allow(
+        dead_code,
+        reason = "snapshot and shared-prefix callers are wired in Slice 2B"
+    )]
+    pub(crate) fn drop_pending_routes(&self) {
+        let mut runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for state in runtime.donors.values_mut() {
+            drop_pending(&mut state.route_gpu);
+        }
+        for route in runtime.shared_routes.values_mut() {
+            drop_pending(route);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn routing_arrays(&self, donor: usize, consumer: usize) -> Option<(Array, Array)> {
+        let runtime = self.runtime.lock().ok()?;
+        let state = runtime.donors.get(&donor)?;
+        let route = if donor == consumer {
+            state.route_gpu.as_ref()
+        } else {
+            runtime.shared_routes.get(&consumer)?.as_ref()
+        };
+        Some((route?.clone(), state.gpu_sketches.as_ref()?.1.clone()))
     }
 
     fn runtime_mut(&mut self) -> &mut Runtime {
@@ -142,8 +194,11 @@ impl KvCache {
         if let Some(state) = &mut self.dyadic {
             let runtime = state.runtime_mut();
             for layer in runtime.donors.values_mut() {
-                layer.routes.iter_mut().for_each(|route| *route = LruRouteState::default());
-                layer.gpu_moments = None;
+                layer
+                    .routes
+                    .iter_mut()
+                    .for_each(|route| *route = LruRouteState::default());
+                layer.route_gpu = None;
             }
             runtime.shared_routes.clear();
         }
@@ -207,23 +262,31 @@ impl KvCache {
         };
         let pre = cache.rotary_query(pre)?;
         let position = super::super::u32_of(self.len, "context")?;
-        let decode = |state: &mut DyadicLayerState| {
-            state.decode_metal(planes, &pre, position, scale, ExecMode::Fast, Some((old_k, old_v)))
-        };
+        let args = (position, scale);
         if consumer == donor {
-            return decode(state);
+            drop_pending(&mut state.route_gpu);
+            let prior = state.route_gpu.clone();
+            let (out, route) =
+                state.decode_metal(planes, &pre, args, Some((old_k, old_v)), prior.as_ref())?;
+            state.route_gpu = Some(route);
+            return Ok(out);
         }
-        let routes = shared_routes
-            .entry(consumer)
-            .or_insert_with(|| (0..state.routes.len()).map(|_| LruRouteState::default()).collect());
-        std::mem::swap(&mut state.routes, routes);
-        let result = decode(state);
-        std::mem::swap(&mut state.routes, routes);
-        result
+        let prior = shared_routes.entry(consumer).or_default();
+        drop_pending(prior);
+        let (out, route) =
+            state.decode_metal(planes, &pre, args, Some((old_k, old_v)), prior.as_ref())?;
+        *prior = Some(route);
+        Ok(out)
     }
 }
 
 fn committed_packed(plane: &KvPlane) -> bool {
     let KvPlane::Sealed(p) = plane else { return false };
     [&p.qs, &p.meta, &p.blk_mean].iter().all(|a| a.is_evaluated())
+}
+
+fn drop_pending(route: &mut Option<Array>) {
+    if route.as_ref().is_some_and(|a| !a.is_evaluated()) {
+        *route = None;
+    }
 }

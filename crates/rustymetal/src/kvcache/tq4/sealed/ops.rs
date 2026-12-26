@@ -1,6 +1,6 @@
 //! Lazy graph operations and CPU/Metal dispatch for sealed KV.
 
-use super::super::dyadic::metal_ops;
+use super::super::dyadic::{metal_ops, route_ops};
 use super::u32_of;
 use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
@@ -108,7 +108,7 @@ pub(crate) fn run_cpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
 ) -> Result<Vec<u32>> {
-    if matches!(prim, Prim::KvSealedAttention(_)) && inputs.len() == metal_ops::INPUT_COUNT {
+    if matches!(prim, Prim::KvSealedAttention(_)) && matches!(inputs.len(), metal_ops::INPUT_COUNT | route_ops::ROUTE_INPUT_COUNT) {
         return Err(Error::Unsupported("dyadic sparse Metal decode requires a GPU".into()));
     }
     let views = inputs
@@ -359,6 +359,9 @@ pub(crate) fn encode_gpu(
             enc.dispatch_threadgroups(MTLSize::x(groups.div_ceil(4)), MTLSize::x(64));
         }
         Prim::KvSealedAttention(p) => {
+            if inputs.len() == route_ops::ROUTE_INPUT_COUNT {
+                return route_ops::encode((ctx, enc), p, (node, inputs), ins, out);
+            }
             let capacities = [inputs[2].shape()[2], inputs[4].shape()[2]];
             if [inputs[3].shape()[2], inputs[7].shape()[2], inputs[8].shape()[2]] != [capacities[0]; 3]
                 || inputs[9].shape()[2] != capacities[1] || capacities[0] / SEAL_ROWS != capacities[1]

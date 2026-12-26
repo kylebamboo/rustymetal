@@ -4,32 +4,59 @@ use reference::tq4::{BLOCK, SEAL_ROWS, h64_forward, splitmix64};
 use std::collections::VecDeque;
 use std::mem::size_of;
 
-const MAX_RECENT_BLOCKS: usize = 128;
+pub(super) const MAX_RECENT_BLOCKS: usize = 128;
 
-/// The block-major table stores only packed sign words, with no row padding.
+/// A head-major table of packed block signs. Growth preserves each head's contiguous row.
 pub(super) struct SignSketchTable {
     words: Vec<u32>,
     heads: usize,
     words_per_head: usize,
+    blocks: usize,
+    capacity: usize,
 }
 
 impl SignSketchTable {
     pub fn new(heads: usize, dim: usize) -> Self {
-        Self { words: Vec::new(), heads, words_per_head: dim.div_ceil(32) }
+        Self { words: Vec::new(), heads, words_per_head: dim.div_ceil(32), blocks: 0, capacity: 0 }
     }
 
     pub fn blocks(&self) -> usize {
-        self.words.len() / (self.heads * self.words_per_head)
+        self.blocks
+    }
+
+    pub fn heads(&self) -> usize {
+        self.heads
     }
 
     pub fn append(&mut self, block: &[u32]) {
         debug_assert_eq!(block.len(), self.heads * self.words_per_head);
-        self.words.extend_from_slice(block);
+        if self.blocks == self.capacity {
+            let capacity = (self.capacity * 2).max(1);
+            let stride = capacity * self.words_per_head;
+            let mut words = vec![0; self.heads * stride];
+            for (head, row) in words.chunks_exact_mut(stride).enumerate() {
+                let old = self.head_words(head);
+                row[..old.len()].copy_from_slice(old);
+            }
+            self.words = words;
+            self.capacity = capacity;
+        }
+        let stride = self.capacity * self.words_per_head;
+        let start = self.blocks * self.words_per_head;
+        for (row, sketch) in self.words.chunks_exact_mut(stride).zip(block.chunks_exact(self.words_per_head)) {
+            row[start..start + self.words_per_head].copy_from_slice(sketch);
+        }
+        self.blocks += 1;
+    }
+
+    pub fn head_words(&self, head: usize) -> &[u32] {
+        let start = head * self.capacity * self.words_per_head;
+        &self.words[start..start + self.blocks * self.words_per_head]
     }
 
     pub fn get(&self, block: usize, head: usize) -> &[u32] {
-        let start = (block * self.heads + head) * self.words_per_head;
-        &self.words[start..start + self.words_per_head]
+        let start = block * self.words_per_head;
+        &self.head_words(head)[start..start + self.words_per_head]
     }
 
     pub fn heap_bytes(&self) -> usize {
@@ -53,7 +80,9 @@ pub(super) fn sign_words(row: &[f32]) -> Vec<u32> {
     for (group, chunk) in row.as_chunks::<BLOCK>().0.iter().enumerate() {
         let h = h64_forward(chunk, splitmix64(group as u64));
         for word in h.as_chunks::<32>().0 {
-            let packed = word.iter().enumerate().fold(0, |acc, (bit, &x)| acc | (u32::from(x >= 0.0) << bit));
+            let packed = word.iter().enumerate().fold(0, |acc, (bit, &x)| {
+                acc | (u32::from(x.is_finite() && x >= 0.0) << bit)
+            });
             bits.push(packed);
         }
     }
@@ -87,7 +116,13 @@ impl LruRouteState {
                 let key = table.get(block, head);
                 let distance = queries
                     .iter()
-                    .map(|query| query.iter().zip(key).map(|(q, k)| (q ^ k).count_ones()).sum::<u32>())
+                    .map(|query| {
+                        query
+                            .iter()
+                            .zip(key)
+                            .map(|(q, k)| (q ^ k).count_ones())
+                            .sum::<u32>()
+                    })
                     .min()
                     .unwrap_or(dim as u32);
                 let agreement = dim as i32 - 2 * distance as i32;
@@ -114,6 +149,25 @@ impl LruRouteState {
         self.recent.retain(|block| selected.binary_search(block).is_err());
         self.recent.drain(..self.recent.len().saturating_sub(limit - selected.len()));
         self.recent.extend(selected);
+    }
+
+    pub fn read(packed: &[u32]) -> Self {
+        let (len, pi) = (packed[0] as usize, f32::from_bits(packed[1]));
+        Self {
+            recent: packed[2..2 + len.min(MAX_RECENT_BLOCKS)]
+                .iter()
+                .map(|&id| id as usize)
+                .collect(),
+            pi,
+        }
+    }
+
+    pub fn write(&self, packed: &mut [u32]) {
+        packed[0] = self.recent.len() as u32;
+        packed[1] = self.pi.to_bits();
+        for (dst, &id) in packed[2..].iter_mut().zip(&self.recent) {
+            *dst = id as u32;
+        }
     }
 
     pub fn heap_bytes(&self) -> usize {

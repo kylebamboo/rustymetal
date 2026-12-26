@@ -213,27 +213,30 @@ score and the `0.5 * scale^2` variance factor. The T0 convenience entry point
 uses `rsqrt(D)`; its scaled entry point uses the caller's scale. Both consume
 pre-RoPE queries and the same physical positions, sealed block IDs, and
 sequence-owned metadata. `DyadicLayerState` precomputes the host RoPE pair table
-(`route_rope`) once at construction and caches the packed GPU forest buffer
-(`gpu_moments`, keyed by sealed block count) across non-seal tokens, invalidating
-it when new blocks are sealed or on route reset and accounting for both in
-`heap_bytes()`.
+(`route_rope`) once at construction and uploads it as `gpu_rope`. It caches
+`gpu_sketches` and the packed forest buffer `gpu_moments` across non-seal
+tokens and refreshes them when the sealed block count grows. `memory_bytes()`
+accounts for the host pair table and the cached GPU arrays.
 
 The Metal schedule uses an F32 scale and mass per query head and at most 17
 active summary nodes. Each SIMD group owns one H64 block of channels, with
-two channels per lane. Rotary phases use precise Metal sine and cosine. Selected packed
+two channels per lane. Rotary phases use precise Metal sine and cosine, including
+the query rotation at its physical position. Selected packed
 keys score against the query at its physical position, equivalently to relative
 RoPE against pre-RoPE keys. It keeps V means and dyadic summary values in the
 unrotated accumulator and packed V residuals in the H64 accumulator. After
 streaming each node's selected intersection, it skips Chan subtraction when no
-blocks in the node were selected (`taken == 0u`) and otherwise subtracts those
-moments in registers. A completely selected node contributes no summary. The final
-output inverse-transforms the packed V accumulator once. Any active non-finite
-operand or score poisons that query row with the dtype's canonical NaN.
+blocks in the node were selected (`taken == 0u`) and uses the stored moments
+directly. For a partially selected node it subtracts the selected moments in
+registers. A completely selected node contributes no summary. The final output
+inverse-transforms the packed V accumulator once. Any active non-finite operand
+or score poisons that query row with the dtype's canonical NaN.
 
 The T1-to-T0 maximum absolute bounds are `1e-4` F32, `1e-3` F16, and
 `1e-2` BF16. Full selection has the same F32 and F16 bounds against dense
-sealed T1. All pipelines require zero register spill and at most 32 KiB
-threadgroup memory. The sparse cache config requires a positive block budget,
+sealed T1. The 16 attend pipelines require zero register spill and at most
+6,176 bytes of threadgroup memory. The 12 routing pipelines require zero
+register spill and at most 12 KiB of threadgroup memory. The sparse cache config requires a positive block budget,
 sealed KV, and Fast execution. Default sealed dispatch keeps its existing FP
 contract.
 
@@ -256,23 +259,34 @@ pre-RoPE queries stay available). Partial rotary layouts keep their
 nonrotary features, YaRN scales rotary Q features by its attention factor,
 and Mistral3 applies its query temperature. Gemma 4 uses its global rotary
 frequencies and unit attention scale. Shared Gemma layers reuse the donor's
-sketches, host forest moments, and cached GPU moments buffer while keeping
+sketches, host forest moments, and immutable GPU metadata while keeping
 separate route histories. Muse uses NoPE for
 global layers and applies its attention gate after the sparse output (skipping
 fused gated decode on sparse steps).
 
 Sealing steps build a lazy dense graph so packed writes can donate after the
-graph-undo snapshot drops. Other sparse steps read queries on the host and
-return a pending Metal output under the enclosing graph-undo transaction. Those
-reads can evaluate earlier attention outputs and incur copy-on-write in the
-16-bit tail or sliding-window ring. Sparse metadata reads only the committed
-packed planes. The forest and route history are derived state and are absent
+graph-undo snapshot drops. Other sparse steps use a functional Metal route
+operation over pre-RoPE Q and immutable, head-major sign sketches and return
+a pending Metal output under the enclosing graph-undo transaction. Each step
+produces a fresh route buffer with ascending selected IDs and the next LRU
+state. The routing comparisons preserve the T0 score and block-ID tie break.
+A non-finite H64 component contributes a zero sign bit. Selecting all blocks
+emits their IDs directly. If the effective budget exceeds 128 and selects
+only part of the prefix, routing uses the host reference. The fallback reads
+queries on the host and can evaluate earlier attention outputs and incur
+copy-on-write in the 16-bit tail or sliding-window ring.
+
+The forest is rebuilt from batched reads of the committed packed planes, with
+the key inverse-RoPE coefficients reused across KV heads. Metal reuses the
+uploaded sketches, moments, and pair layout across steps. A pending route
+whose attention graph has yet to evaluate is discarded before the next step.
+The forest and route history are derived state and are absent
 from checkpoints, the v3 wire format, and `model_fingerprint` (which matches
 `dyadic_sparse = None`). Rollback (`rollback`, `restore_graph_undo`), cache
 reset, `read_state_versioned`, and imported/adopted shared prefixes discard the
-metadata. A positive rewind through the tail (`0 < keep < len`) preserves the
-packed host summaries while resetting route history and clearing `gpu_moments`;
-rewinding to `0` discards all metadata.
+metadata. A positive rewind through the tail (`0 < keep < len`) resets route
+history and preserves the packed host summaries and immutable `gpu_sketches`,
+`gpu_moments`, and `gpu_rope` buffers. Rewinding to `0` discards all metadata.
 
 **Fail-closed refusals:**
 - Cache creation (`DyadicCache::for_model`, before `KvCacheConfig::validate`): refuses

@@ -46,6 +46,14 @@ fn dyadic_metal_pipelines_have_zero_register_spill_and_fit_threadgroups() -> Res
     let ctx = kernels::Context::new()?;
     let lib = ctx.compile_domain_for("t1_tq4_dyadic_d64_f16")?;
     for d in WIDTHS {
+        for dtype in [Dtype::F16, Dtype::BF16, Dtype::F32] {
+            let name = route_ops::pipeline_name(d, dtype);
+            let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+            assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
+            let pipeline = ctx.pipeline(&name)?;
+            assert!(pipeline.max_total_threads_per_threadgroup() >= route_ops::THREADS);
+            assert!(pipeline.static_threadgroup_memory_length() <= 12 * 1024, "{name} SRAM");
+        }
         for (q, kv, _) in TYPES {
             let name = pipeline_name(d, q, kv);
             let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
@@ -161,8 +169,13 @@ fn dyadic_metal_canonicalizes_nonfinite_rows() -> Result<()> {
     for (qd, kd, bits) in
         [(Dtype::F32, Dtype::BF16, 0x7fc00000), (Dtype::F16, Dtype::F16, 0x7e00), (Dtype::BF16, Dtype::BF16, 0x7fc0)]
     {
-        for (k_poison, v_poison, q_poison) in
-            [(None, None, true), (None, Some(rows - 1), false), (Some(SINK_ROWS), None, false)]
+        for (k_poison, v_poison, q_poison) in [
+            (None, None, Some(f32::NAN)),
+            (None, None, Some(f32::INFINITY)),
+            (None, None, Some(f32::NEG_INFINITY)),
+            (None, Some(rows - 1), None),
+            (Some(SINK_ROWS), None, None),
+        ]
         {
             let mut k = vec![0.0; rows * d];
             let mut v = k.clone();
@@ -173,8 +186,8 @@ fn dyadic_metal_canonicalizes_nonfinite_rows() -> Result<()> {
             if let Some(row) = v_poison {
                 v[row * d + 9] = f32::INFINITY;
             }
-            if q_poison {
-                q[9] = f32::NAN;
+            if let Some(poison) = q_poison {
+                q[9] = poison;
             }
             let cache = cache(KvQuant::SealedTq4, Device::Gpu, kd, &[1, 1, rows, d], &k, &v)?;
             let q = array(&q, &[1, 1, 1, d], Device::Gpu, qd)?;
@@ -182,6 +195,8 @@ fn dyadic_metal_canonicalizes_nonfinite_rows() -> Result<()> {
             let mut state = DyadicLayerState::try_new(DyadicSparseConfig::new(1), 0, 1, r)?;
             let out = state.try_decode_metal(planes(&cache)?, &q, (rows - 1) as u32, 0.125, ExecMode::Fast)?;
             assert_eq!(out.to_bits()?, vec![bits; d]);
+            let route = state.route_gpu.as_ref().ok_or_else(|| Error::Internal("missing route".into()))?.to_bits()?;
+            assert!(route[route_ops::HEADER] < 2);
         }
     }
     Ok(())
@@ -222,5 +237,122 @@ fn dyadic_config_and_dispatch_fail_closed() -> Result<()> {
                      Err(Error::Unsupported(msg)) if msg == "dyadic sparse attention requires Fast execution"));
     assert!(matches!(state.try_decode_metal(planes(&cache)?, &q, 0, 0.125, ExecMode::Fast),
                      Err(Error::Unsupported(msg)) if msg == "dyadic attention requires GPU sealed KV planes"));
+    Ok(())
+}
+
+fn route_params(blocks: usize) -> crate::kvcache::tq4::sealed::Attention {
+    use reference::tq4::CodeWidth::Four;
+    crate::kvcache::tq4::sealed::Attention {
+        scale: 0, layer: 0, offset: 0, sealed: blocks as u32, fresh_start: 0,
+        k_width: Four, v_width: Four, relative: false, gated: false, fast: true,
+    }
+}
+
+#[test]
+fn dyadic_metal_route_matches_cpu_across_chunks_and_gqa_tiles() -> Result<()> {
+    let hkv = 2;
+    let header = route_ops::HEADER;
+    for dim in WIDTHS {
+        for dtype in [Dtype::F16, Dtype::BF16, Dtype::F32] {
+            for (gqa, blocks, budget) in [
+                (1, 23, 4), (4, 2048, 16), (8, 2061, 32), (20, 4109, 16),
+                (1, 0, 1), (4, 133, 133), (4, 137, 129), (1, 133, 128),
+            ] {
+                let k = budget.min(blocks);
+                let mut state = DyadicLayerState::try_new(DyadicSparseConfig::new(budget), 0, hkv, rope(dim, true)?)?;
+                let mut rng = Rng::new(319);
+                for _ in 0..blocks {
+                    let words: Vec<_> = (0..hkv * dim / 32).map(|_| rng.next_u64() as u32).collect();
+                    state.sketches.append(&words);
+                }
+                let shape = [1, hkv * gqa, 1, dim];
+                let mut history = vec![0; hkv * header];
+                if blocks > 4096 {
+                    for head in history.chunks_exact_mut(header) {
+                        head[0] = 1;
+                        head[2] = (blocks - 1) as u32;
+                    }
+                }
+                let prior = Array::from_indices(&history, &[hkv, header], Device::Gpu)?;
+                let (mut gpu_prior, mut cpu_prior) = (prior.clone(), prior);
+                for seed in [777, 888, 999] {
+                    let q = array(&sample(hkv * gqa * dim, seed), &shape, Device::Gpu, dtype)?;
+                    let got = state.next_route(&q, Some(&gpu_prior), blocks + 4, route_params(blocks))?;
+                    assert_eq!(got.is_evaluated(), k > 128 && k < blocks);
+                    let expected = route_ops::host_route(&q, &cpu_prior, &state.sketches, &state.rope, k)?;
+                    for (got, want) in got.to_bits()?.chunks_exact(header + k)
+                        .zip(expected.to_bits()?.chunks_exact(header + k))
+                    {
+                        assert_eq!(got[0], want[0]);
+                        assert_eq!(&got[2..], &want[2..], "D={dim} {dtype:?} GQA={gqa} blocks={blocks} k={k}");
+                        assert!((f32::from_bits(got[1]) - f32::from_bits(want[1])).abs() <= 1e-6);
+                        assert!(got[header..].windows(2).all(|p| p[0] < p[1]));
+                        assert!(got[header..].iter().all(|&id| (id as usize) < blocks));
+                    }
+                    gpu_prior = got;
+                    cpu_prior = expected;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dyadic_route_rejects_bad_state_and_buffer_sizes() -> Result<()> {
+    for size in [usize::MAX, 256] {
+        assert!(matches!(route_ops::route_words(8, size, 16, 64), Err(Error::Unsupported(msg))
+            if msg == "dyadic routing buffer exceeds Metal allocation limit"));
+    }
+    let dim = 64;
+    let mut state = DyadicLayerState::try_new(DyadicSparseConfig::new(2), 0, 1, rope(dim, false)?)?;
+    let q = array(&[0.0; 64], &[1, 1, 1, dim], Device::Gpu, Dtype::F32)?;
+    let bad = Array::from_indices(&[0; 129], &[1, 129], Device::Gpu)?;
+    assert!(matches!(state.next_route(&q, Some(&bad), 0, route_params(0)), Err(Error::Unsupported(msg))
+        if msg == "dyadic route state shape or dtype mismatch"));
+    let bad = q.try_reshape(&[1, 64])?;
+    bad.eval()?;
+    assert!(matches!(state.next_route(&q, Some(&bad), 0, route_params(0)), Err(Error::Unsupported(msg))
+        if msg == "dyadic route state shape or dtype mismatch"));
+    Ok(())
+}
+
+#[test]
+fn dyadic_metal_slabbed_sync_matches_scalar_reconstruction() -> Result<()> {
+    use super::attention::Rows;
+    use super::moments::{DyadicSummaryNode, Moments};
+
+    let (dim, heads, blocks) = (64, 2, 259);
+    let len = SINK_ROWS + blocks * SEAL_ROWS;
+    let sample = sample(heads * len * dim, 61);
+    let cache = cache(KvQuant::TqK3V2, Device::Gpu, Dtype::BF16, &[1, heads, len, dim], &sample, &sample)?;
+    let (k, v) = planes(&cache)?;
+    let mut state = DyadicLayerState::try_new(DyadicSparseConfig::new(16), 0, heads, rope(dim, true)?)?;
+    let rows = Rows::new(&state, k, v, len, Device::Gpu)?;
+    let mut scalar = Vec::new();
+    for block in 0..blocks {
+        let mut moments = Vec::new();
+        for head in 0..heads {
+            let (k, v) = rows.block(head, block, &state.rope, true)?;
+            let mut m = Moments::empty(dim);
+            for (i, (k, v)) in k.chunks_exact(dim).zip(v.chunks_exact(dim)).enumerate() {
+                m.push((DyadicLayerState::block_start(block) + i) as f32, k, v);
+            }
+            moments.push(m);
+        }
+        DyadicSummaryNode::push_block(&mut scalar, block, moments);
+    }
+    state.sync(&rows, blocks, true)?;
+    assert_eq!(state.sketches.blocks(), blocks);
+    assert_eq!(state.nodes.len(), scalar.len());
+    for (a, b) in state.nodes.iter().zip(&scalar) {
+        assert_eq!((a.start, a.blocks), (b.start, b.blocks));
+        for (a, b) in a.heads.iter().zip(&b.heads) {
+            assert_eq!((a.mass, a.position.to_bits()), (b.mass, b.position.to_bits()));
+            for (a, b) in [(&a.key, &b.key), (&a.value, &b.value), (&a.key_m2, &b.key_m2)] {
+                assert!(a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
     Ok(())
 }
