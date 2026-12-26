@@ -276,7 +276,7 @@ pub fn capture_turn_checkpoint(
     let ink_contig: Vec<Option<Array>> = cache.inkling2_conv.iter().map(|a| a.as_ref().map(Array::try_contiguous).transpose()).collect::<Result<_>>()?;
     let hc_contig: Option<Array> = match mtp_last_hc {
         Some(hc)
-            if (matches!(hc.shape(), [1, 1, d] if *d > 0) || matches!(hc.shape(), [1, 1, 1, d] if *d > 0))
+            if (matches!(hc.shape(), [1, 1, d] if *d > 0) || matches!(hc.shape(), [1, 1, s, d] if *s > 0 && *d > 0))
                 && hc.size().saturating_mul(hc.dtype().size()) <= MTP_LAST_HC_MAX_BYTES =>
         {
             Some(hc.try_contiguous()?)

@@ -581,10 +581,20 @@ fn run_turn_rewind_ring_mtp_and_zero_leak() {
             rustymetal::eval(&roots).unwrap();
         }
 
-        // Multi-token [1, T>1, D] hidden state must NOT be stored in TurnCheckpoint.
+        // Multi-token [1, T>1, D] / [1, T>1, S, D] and > 32 KiB hidden states must NOT enter TurnCheckpoint,
+        // while single-token 4D mHC [1, 1, S>1, D] <= 32 KiB MUST be accepted.
         let multi_hc = Array::from_slice(&vec![0.5f32; 2 * spec.d], &[1, 2, spec.d], Device::Cpu).unwrap();
         let cp_no_multi = capture_turn_checkpoint(&rw_c, &prefix, Some(&multi_hc), fp, qtag).unwrap();
-        assert!(cp_no_multi.mtp_last_hc.is_none(), "multi-token hidden must never enter TurnCheckpoint");
+        assert!(cp_no_multi.mtp_last_hc.is_none(), "multi-token 3D hidden must never enter TurnCheckpoint");
+        let multi_mhc = Array::from_slice(&vec![0.5f32; 2 * 4 * spec.d], &[1, 2, 4, spec.d], Device::Cpu).unwrap();
+        let cp_no_multi_mhc = capture_turn_checkpoint(&rw_c, &prefix, Some(&multi_mhc), fp, qtag).unwrap();
+        assert!(cp_no_multi_mhc.mtp_last_hc.is_none(), "multi-token 4D mHC hidden must never enter TurnCheckpoint");
+        let single_mhc = Array::from_slice(&vec![0.25f32; 4 * spec.d], &[1, 1, 4, spec.d], Device::Cpu).unwrap();
+        let cp_single_mhc = capture_turn_checkpoint(&rw_c, &prefix, Some(&single_mhc), fp, qtag).unwrap();
+        assert_eq!(cp_single_mhc.mtp_last_hc.as_ref().map(|b| b.shape.as_slice()), Some([1, 1, 4, spec.d].as_slice()));
+        let big_mhc = Array::from_slice(&vec![0.1f32; 4 * 2049], &[1, 1, 4, 2049], Device::Cpu).unwrap();
+        let cp_no_big = capture_turn_checkpoint(&rw_c, &prefix, Some(&big_mhc), fp, qtag).unwrap();
+        assert!(cp_no_big.mtp_last_hc.is_none(), "> 32 KiB mHC hidden must never enter TurnCheckpoint");
 
         let owned_before_ring = rustymetal::alloc::owned_bytes();
         let cp = Arc::new(capture_turn_checkpoint(&rw_c, &prefix, Some(&rw_hc_pfx), fp, qtag).unwrap());
