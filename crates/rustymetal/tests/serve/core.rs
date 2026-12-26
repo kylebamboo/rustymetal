@@ -38,13 +38,16 @@ fn gpt2_byte_char(b: u8) -> char {
 }
 
 pub(super) fn build_chatml_tokenizer() -> Tokenizer {
+    let specials = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>", "<pad>", "<extra0>", "<extra1>"];
+    assert_eq!(256 + specials.len(), V);
+    byte_tokenizer(&specials, 257)
+}
+
+fn byte_tokenizer(specials: &[&str], eos: u32) -> Tokenizer {
     let mut tokens: Vec<String> = (0u8..=255).map(|b| gpt2_byte_char(b).to_string()).collect();
+    tokens.extend(specials.iter().map(|&s| s.to_string()));
     let mut types = vec![1i32; 256];
-    for sp in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>", "<pad>", "<extra0>", "<extra1>"] {
-        tokens.push(sp.into());
-        types.push(3);
-    }
-    assert_eq!(tokens.len(), V);
+    types.resize(tokens.len(), 3);
     let h = Header {
         version: 3,
         alignment: 32,
@@ -54,12 +57,31 @@ pub(super) fn build_chatml_tokenizer() -> Tokenizer {
             ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
             ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
             ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
-            ("tokenizer.ggml.eos_token_id".into(), Value::U32(257)),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(eos)),
         ],
         tensors: vec![],
         data_start: 32,
     };
     Tokenizer::from_gguf_header(&h).unwrap()
+}
+
+fn weight_rng(mut state: u64) -> impl FnMut(f32, f32) -> f32 {
+    move |scale: f32, center: f32| -> f32 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let u = ((state >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+        center + (2.0 * u - 1.0) * scale
+    }
+}
+
+fn printable_head(dev: Device, mut next_f32: impl FnMut(f32, f32) -> f32) -> Array {
+    let mut values = Vec::with_capacity(V * D);
+    for row in 0..V {
+        let (scale, center) = if (97..=122).contains(&row) { (0.8, 0.15) } else { (0.05, -0.4) };
+        values.extend((0..D).map(|_| next_f32(scale, center)));
+    }
+    Array::from_slice(&values, &[V, D], dev).unwrap().try_astype(Dtype::BF16).unwrap()
 }
 
 pub(super) fn build_tiny_model(dev: Device) -> LlamaModel {
@@ -80,14 +102,7 @@ pub(super) fn build_tiny_model(dev: Device) -> LlamaModel {
         }}"#
     );
     let cfg = Config::from_json(&json::parse(&cfg_json).unwrap()).unwrap();
-    let mut state = 0x5EED_CAFE_1234_5678u64;
-    let mut next_f32 = |scale: f32, center: f32| -> f32 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let u = ((state >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
-        center + (2.0 * u - 1.0) * scale
-    };
+    let mut next_f32 = weight_rng(0x5EED_CAFE_1234_5678);
     let mut arrays = HashMap::new();
     let mut put = |name: String, shape: &[usize], scale: f32, center: f32| {
         let n: usize = shape.iter().product();
@@ -113,26 +128,20 @@ pub(super) fn build_tiny_model(dev: Device) -> LlamaModel {
     put("model.norm.weight".into(), &[D], 0.1, 1.0);
     // Bias printable ASCII letters ('a'..'z' = token IDs 97..122) higher in `lm_head` so decoded
     // completions are clean multi-token UTF-8 text without premature EOS.
-    let mut head_vals = vec![0.0f32; V * D];
-    for r in 0..V {
-        let boost = if (97..=122).contains(&r) { 0.8 } else { 0.05 };
-        for c in 0..D {
-            head_vals[r * D + c] = next_f32(boost, if (97..=122).contains(&r) { 0.15 } else { -0.4 });
-        }
-    }
-    arrays.insert(
-        "lm_head.weight".into(),
-        Array::from_slice(&head_vals, &[V, D], dev).unwrap().try_astype(Dtype::BF16).unwrap(),
-    );
+    arrays.insert("lm_head.weight".into(), printable_head(dev, next_f32));
     LlamaModel::from_weights(cfg, &Weights::from_parts(arrays, HashMap::new()), dev).unwrap()
 }
 
 fn spawn_test_server(cfg: ServeConfig) -> (ShutdownHandle, std::thread::JoinHandle<()>) {
+    spawn_model_server(cfg, || build_tiny_model(Device::Gpu))
+}
+
+fn spawn_model_server(cfg: ServeConfig, build: impl FnOnce() -> LlamaModel + Send + 'static) -> (ShutdownHandle, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (tx, rx) = mpsc::channel();
     let jh = std::thread::spawn(move || {
         let tok = build_chatml_tokenizer();
-        let model = build_tiny_model(Device::Gpu);
+        let model = build();
         let _ = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
     });
     let handle = rx.recv().unwrap();
@@ -207,118 +216,49 @@ fn think_splitter_and_stop_matcher_handle_byte_by_byte_boundaries() {
     let _ = sm_utf8.step("ab");
     assert_eq!(sm_utf8.step("aé"), (String::new(), false));
 
-    // 4. TokenStreamDecoder across MuseAtem, GemmaChannel, and Inkling2 thought channels.
-    let mut sp_tokens: Vec<String> = (0u8..=255).map(|b| gpt2_byte_char(b).to_string()).collect();
-    let mut sp_types = vec![1i32; 256];
-    let extras = [
-        "<|start|>", "<|message|>", "<|eot|>",
-        "<|channel>", "<channel|>", "<turn|>",
+    // MuseAtem must pass the first eot (to=self) and stop on the second (to=user).
+    let tok = byte_tokenizer(&[
+        "<|start|>", "<|message|>", "<|eot|>", "<|channel>", "<channel|>", "<turn|>",
         "<|message_thought|>", "<|message_model|>", "<|content_text|>", "<|end_message|>", "<|content_model_end_sampling|>",
-    ];
-    for e in extras {
-        sp_tokens.push(e.into());
-        sp_types.push(3);
-    }
-    let tok = Tokenizer::from_gguf_header(&Header {
-        version: 3,
-        alignment: 32,
-        metadata: vec![
-            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
-            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
-            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(sp_tokens))),
-            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(sp_types))),
-            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
-            ("tokenizer.ggml.eos_token_id".into(), Value::U32(258)),
-        ],
-        tensors: vec![],
-        data_start: 32,
-    })
-    .unwrap();
+    ], 258);
     let stops = default_stop_token_ids(&tok);
-
-    // 4a. MuseAtem: `to=self<|message|>plan<|eot|><|start|>assistant to=user<|message|>Hi!<|eot|>`
-    //     Must NOT stop on `to=self`'s `<|eot|>`, routing `"plan"` to reasoning and `"Hi!"` to content.
-    let muse_seq = tok
-        .encode(" to=self<|message|>plan<|eot|><|start|>assistant to=user<|message|>Hi!<|eot|>", false)
-        .unwrap();
-    let mut muse_dec = TokenStreamDecoder::new(
-        ThoughtProtocol::MuseAtem {
-            msg_id: tok.token_to_id("<|message|>").unwrap(),
-            eot_id: tok.token_to_id("<|eot|>").unwrap(),
-            eom_id: tok.token_to_id("<|eom|>"),
-        },
-        true,
-        vec![],
-    );
-    let (mut mr, mut mc, mut m_stopped) = (String::new(), String::new(), false);
-    for id in muse_seq {
-        let step = muse_dec.push_token(&tok, &stops, id).unwrap();
-        mr.push_str(&step.reasoning_delta);
-        mc.push_str(&step.content_delta);
-        if step.stopped {
-            m_stopped = true;
-            break;
-        }
-    }
-    assert!(m_stopped);
-    assert_eq!(mr, "plan");
-    assert_eq!(mc, "Hi!");
-
-    // 4b. GemmaChannel: `<|channel>thought\ndeep<channel|>42<turn|>`
-    let gemma_seq = tok.encode("<|channel>thought\ndeep<channel|>42<turn|>", false).unwrap();
-    let mut gemma_dec = TokenStreamDecoder::new(
-        ThoughtProtocol::GemmaChannel {
-            open_id: tok.token_to_id("<|channel>").unwrap(),
-            close_id: tok.token_to_id("<channel|>").unwrap(),
-        },
-        true,
-        vec![],
-    );
-    let (mut gr, mut gc, mut g_stopped) = (String::new(), String::new(), false);
-    for id in gemma_seq {
-        let step = gemma_dec.push_token(&tok, &stops, id).unwrap();
-        gr.push_str(&step.reasoning_delta);
-        gc.push_str(&step.content_delta);
-        if step.stopped {
-            g_stopped = true;
-            break;
-        }
-    }
-    assert!(g_stopped);
-    assert_eq!(gr, "deep");
-    assert_eq!(gc, "42");
-
-    // 4c. Inkling2: `<|message_thought|><|content_text|>think<|end_message|><|message_model|><|content_text|>ans<|content_model_end_sampling|>`
-    let ink_seq = tok
-        .encode(
-            "<|message_thought|><|content_text|>think<|end_message|><|message_model|><|content_text|>ans<|content_model_end_sampling|>",
-            false,
-        )
-        .unwrap();
-    let mut ink_dec = TokenStreamDecoder::new(
-        ThoughtProtocol::Inkling2 {
-            thought_id: tok.token_to_id("<|message_thought|>").unwrap(),
-            model_id: tok.token_to_id("<|message_model|>").unwrap(),
-            content_id: tok.token_to_id("<|content_text|>"),
-            end_msg_id: tok.token_to_id("<|end_message|>").unwrap(),
+    let id = |token| tok.token_to_id(token).unwrap();
+    for (protocol, input, expected_reasoning, expected_content) in [
+        (ThoughtProtocol::MuseAtem {
+            msg_id: id("<|message|>"), eot_id: id("<|eot|>"), eom_id: tok.token_to_id("<|eom|>"),
+        }, " to=self<|message|>plan<|eot|><|start|>assistant to=user<|message|>Hi!<|eot|>", "plan", "Hi!"),
+        (ThoughtProtocol::GemmaChannel {
+            open_id: id("<|channel>"), close_id: id("<channel|>"),
+        }, "<|channel>thought\ndeep<channel|>42<turn|>", "deep", "42"),
+        (ThoughtProtocol::Inkling2 {
+            thought_id: id("<|message_thought|>"), model_id: id("<|message_model|>"),
+            content_id: tok.token_to_id("<|content_text|>"), end_msg_id: id("<|end_message|>"),
             end_sample_id: tok.token_to_id("<|content_model_end_sampling|>"),
-        },
-        true,
-        vec![],
-    );
-    let (mut ir, mut ic, mut i_stopped) = (String::new(), String::new(), false);
-    for id in ink_seq {
-        let step = ink_dec.push_token(&tok, &stops, id).unwrap();
-        ir.push_str(&step.reasoning_delta);
-        ic.push_str(&step.content_delta);
-        if step.stopped {
-            i_stopped = true;
-            break;
+        }, "<|message_thought|><|content_text|>think<|end_message|><|message_model|><|content_text|>ans<|content_model_end_sampling|>", "think", "ans"),
+    ] {
+        let mut decoder = TokenStreamDecoder::new(protocol, true, vec![]);
+        let (mut reasoning, mut content, mut stopped) = (String::new(), String::new(), false);
+        for id in tok.encode(input, false).unwrap() {
+            let step = decoder.push_token(&tok, &stops, id).unwrap();
+            reasoning.push_str(&step.reasoning_delta);
+            content.push_str(&step.content_delta);
+            if step.stopped {
+                stopped = true;
+                break;
+            }
         }
+        assert!(stopped, "{input}");
+        assert_eq!(reasoning, expected_reasoning, "{input}");
+        assert_eq!(content, expected_content, "{input}");
     }
-    assert!(i_stopped);
-    assert_eq!(ir, "think");
-    assert_eq!(ic, "ans");
+}
+
+fn cached_tokens(reply: &json::Json) -> u64 {
+    reply.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64().unwrap()
+}
+
+fn chat_content(reply: &json::Json) -> &str {
+    reply.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap()
 }
 
 #[test]
@@ -416,17 +356,7 @@ fn multi_slot_http_server_concurrent_chat_sse_prefix_reuse_and_errors() {
     assert!(saw_usage, "SSE stream missing usage chunk: {body_sse}");
 
     let j_resp = json::parse(&body_js).unwrap();
-    let json_text = j_resp
-        .get("choices")
-        .unwrap()
-        .as_array()
-        .unwrap()[0]
-        .get("message")
-        .unwrap()
-        .get("content")
-        .unwrap()
-        .as_str()
-        .unwrap();
+    let json_text = chat_content(&j_resp);
     assert!(!json_text.is_empty());
     assert_eq!(sse_text, json_text, "concurrent 2-slot SSE vs JSON greedy outputs diverged");
 
@@ -439,15 +369,7 @@ fn multi_slot_http_server_concurrent_chat_sse_prefix_reuse_and_errors() {
     let (c_t2, b_t2) = raw_http(addr, "POST", "/v1/chat/completions", Some("secret-key"), &turn2_body);
     assert_eq!(c_t2, 200);
     let j_t2 = json::parse(&b_t2).unwrap();
-    let cached = j_t2
-        .get("usage")
-        .unwrap()
-        .get("prompt_tokens_details")
-        .unwrap()
-        .get("cached_tokens")
-        .unwrap()
-        .as_u64()
-        .unwrap();
+    let cached = cached_tokens(&j_t2);
     assert!(cached > 0, "expected multi-turn prefix cache hit (cached_tokens > 0), got {b_t2}");
 
     // 5. Raw `/v1/completions` SSE with `include_usage: true` + `n_predict: -1` vs negative `max_tokens`.
@@ -489,64 +411,24 @@ fn multi_slot_http_server_concurrent_chat_sse_prefix_reuse_and_errors() {
     let (c_404, _) = raw_http(addr, "GET", "/v1/nonexistent", Some("secret-key"), "");
     assert_eq!(c_404, 404);
 
-    // 7. Shared system-prompt & shared document-prefix KV reuse across independent requests:
-    //    - Request A primes a shared system prompt + "Filing 10-K Corp A".
-    //    - Request B sends the SAME system prompt + "Filing 10-K Corp B" (not a continuation of A!)
-    //      and must reuse the system-prompt KV prefix (`cached_tokens > 0`) while matching a fresh
-    //      `cache_prompt: false` run bit-for-bit.
-    let sys_prompt = "You are an SEC 10-K equity analyst. Extract GAAP figures.";
-    let req_a = format!(
-        "{{\"stream\":false,\"temperature\":0.0,\"max_tokens\":6,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Filing A: revenue 120M\"}}]}}",
-        rustymetal::serve::chat::json_quote(sys_prompt)
-    );
-    let (ca, _) = raw_http(addr, "POST", "/v1/chat/completions", Some("secret-key"), &req_a);
-    assert_eq!(ca, 200);
-
-    let req_b_cached = format!(
-        "{{\"stream\":false,\"temperature\":0.0,\"max_tokens\":6,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Filing B: revenue 95M\"}}]}}",
-        rustymetal::serve::chat::json_quote(sys_prompt)
-    );
-    let (cb, bb) = raw_http(addr, "POST", "/v1/chat/completions", Some("secret-key"), &req_b_cached);
-    assert_eq!(cb, 200);
-    let jb = json::parse(&bb).unwrap();
-    let sys_cached = jb
-        .get("usage")
-        .unwrap()
-        .get("prompt_tokens_details")
-        .unwrap()
-        .get("cached_tokens")
-        .unwrap()
-        .as_u64()
-        .unwrap();
-    assert!(sys_cached > 10, "expected shared system-prompt KV reuse > 10 tokens, got {bb}");
-    let text_b_cached = jb.get("choices").unwrap().as_array().unwrap()[0]
-        .get("message")
-        .unwrap()
-        .get("content")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let req_b_fresh = format!(
-        "{{\"stream\":false,\"cache_prompt\":false,\"temperature\":0.0,\"max_tokens\":6,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Filing B: revenue 95M\"}}]}}",
-        rustymetal::serve::chat::json_quote(sys_prompt)
-    );
-    let (cbf, bbf) = raw_http(addr, "POST", "/v1/chat/completions", Some("secret-key"), &req_b_fresh);
-    assert_eq!(cbf, 200);
-    let jbf = json::parse(&bbf).unwrap();
-    assert_eq!(
-        jbf.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64(),
-        Some(0)
-    );
-    let text_b_fresh = jbf.get("choices").unwrap().as_array().unwrap()[0]
-        .get("message")
-        .unwrap()
-        .get("content")
-        .unwrap()
-        .as_str()
-        .unwrap();
-    assert_eq!(text_b_cached, text_b_fresh, "shared system-prompt reuse changed greedy completion");
+    // Independent requests share system KV and match a cold greedy run.
+    let system = "You are an SEC 10-K equity analyst. Extract GAAP figures.";
+    let system_chat = |user, cache_prompt| {
+        let quote = rustymetal::serve::chat::json_quote;
+        let req = format!(
+            r#"{{"stream":false,"cache_prompt":{cache_prompt},"temperature":0.0,"max_tokens":6,"messages":[{{"role":"system","content":{}}},{{"role":"user","content":{}}}]}}"#,
+            quote(system), quote(user),
+        );
+        let (code, body) = raw_http(addr, "POST", "/v1/chat/completions", Some("secret-key"), &req);
+        assert_eq!(code, 200, "{body}");
+        json::parse(&body).unwrap()
+    };
+    system_chat("Filing A: revenue 120M", true);
+    let warm = system_chat("Filing B: revenue 95M", true);
+    let cold = system_chat("Filing B: revenue 95M", false);
+    assert!(cached_tokens(&warm) > 10, "expected shared system-prompt KV reuse > 10 tokens, got {warm:?}");
+    assert_eq!(cached_tokens(&cold), 0);
+    assert_eq!(chat_content(&warm), chat_content(&cold), "shared system-prompt reuse changed greedy completion");
 
     // 8. Invalid `cache_prefix_tokens` (>= prompt tokens) fails closed with 400.
     let (c_bad_pfx, _) = raw_http(addr, "POST", "/v1/completions", Some("secret-key"), r#"{"prompt":"Hi","cache_prefix_tokens":50,"max_tokens":2}"#);
@@ -585,14 +467,7 @@ fn hybrid_recurrent_server_reuses_system_prompt_cache_control_and_learned_prefix
         }}"#
     );
     let m_cfg = Config::from_json(&json::parse(&cfg_json).unwrap()).unwrap();
-    let mut state = 0x4859_4252_4944_0001u64;
-    let mut next_f32 = |scale: f32, center: f32| -> f32 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let u = ((state >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
-        center + (2.0 * u - 1.0) * scale
-    };
+    let mut next_f32 = weight_rng(0x4859_4252_4944_0001);
     let mut arrays = HashMap::new();
     let mut put = |name: String, shape: &[usize], dt: Dtype, scale: f32, center: f32| {
         let n: usize = shape.iter().product();
@@ -629,81 +504,59 @@ fn hybrid_recurrent_server_reuses_system_prompt_cache_control_and_learned_prefix
     put("model.layers.1.mlp.up_proj.weight".into(), &[F, D], Dtype::BF16, 0.2, 0.0);
     put("model.layers.1.mlp.down_proj.weight".into(), &[D, F], Dtype::BF16, 0.2, 0.0);
     put("model.norm.weight".into(), &[D], Dtype::F32, 0.1, 0.0);
-    let mut head_vals = vec![0.0f32; V * D];
-    for r in 0..V {
-        let boost = if (97..=122).contains(&r) { 0.8 } else { 0.05 };
-        for c in 0..D {
-            head_vals[r * D + c] = next_f32(boost, if (97..=122).contains(&r) { 0.15 } else { -0.4 });
-        }
-    }
-    arrays.insert(
-        "lm_head.weight".into(),
-        Array::from_slice(&head_vals, &[V, D], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap(),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (tx, rx) = mpsc::channel();
-    let jh = std::thread::spawn(move || {
-        let tok = build_chatml_tokenizer();
-        let model = LlamaModel::from_weights(m_cfg, &Weights::from_parts(arrays, HashMap::new()), Device::Gpu).unwrap();
-        let scfg = ServeConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            slots: 1,
-            ctx_size: 256,
-            prefill_chunk: 5,
-            default_max_tokens: 6,
-            alias: "hybrid-test".into(),
-            api_key: None,
-            reasoning_split: false,
-            kv_config: KvCacheConfig::default(), mtp_draft_k: None, ..ServeConfig::default()
-        };
-        let _ = serve_with_listener(listener, &model, &tok, scfg, Some(tx)).unwrap();
+    arrays.insert("lm_head.weight".into(), printable_head(Device::Gpu, next_f32));
+    let cfg = ServeConfig {
+        host: "127.0.0.1".into(), port: 0, slots: 1, ctx_size: 256, prefill_chunk: 5,
+        default_max_tokens: 6, alias: "hybrid-test".into(), reasoning_split: false,
+        ..Default::default()
+    };
+    let (handle, jh) = spawn_model_server(cfg, move || {
+        LlamaModel::from_weights(m_cfg, &Weights::from_parts(arrays, HashMap::new()), Device::Gpu).unwrap()
     });
-    let handle = rx.recv().unwrap();
     let addr = handle.local_addr();
 
     let run_chat = |body: &str| -> (u64, String) {
         let (code, resp) = raw_http(addr, "POST", "/v1/chat/completions", None, body);
         assert_eq!(code, 200, "unexpected HTTP {code}: {resp}");
         let j = json::parse(&resp).unwrap();
-        let cached = j.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64().unwrap();
-        let content = j.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap().to_string();
-        (cached, content)
+        (cached_tokens(&j), chat_content(&j).to_string())
     };
 
-    // 1. Prime Request 1 (`system_anchor` + automatic `prompt_anchor` at `prompt_len - 1`), verify
-    //    same-prompt retry reuses `prompt_len - 1` (`> c2`), then hit `system_anchor` on Request 2.
-    let (c1, out1) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing one long body"}]}"#);
+    let chat = |sys: &str, user: &str, max_tokens, cache_prompt| {
+        let quote = rustymetal::serve::chat::json_quote;
+        run_chat(&format!(
+            r#"{{"cache_prompt":{cache_prompt},"temperature":0.0,"max_tokens":{max_tokens},"messages":[{{"role":"system","content":{}}},{{"role":"user","content":{}}}]}}"#,
+            quote(sys), quote(user),
+        ))
+    };
+    // The prompt retry hits prompt_anchor; a changed body only hits system_anchor.
+    let v1 = "System rubric v1";
+    let (c1, out1) = chat(v1, "Filing one long body", 5, true);
     assert_eq!(c1, 0);
-    let (c1_retry, out1_retry) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing one long body"}]}"#);
+    let (c1_retry, out1_retry) = chat(v1, "Filing one long body", 5, true);
     assert_eq!(out1_retry, out1, "hybrid prompt_anchor retry diverged");
-    let (c2, out2_reused) = run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing two"}]}"#);
+    let (c2, out2_reused) = chat(v1, "Filing two", 5, true);
     assert!(c2 > 10 && c1_retry > c2 + 15, "expected prompt_anchor retry ({c1_retry}) > system_anchor ({c2}) > 10");
-    let (c2_cold, out2_cold) = run_chat(r#"{"cache_prompt":false,"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Filing two"}]}"#);
+    let (c2_cold, out2_cold) = chat(v1, "Filing two", 5, false);
     assert_eq!(c2_cold, 0);
     assert_eq!(out2_reused, out2_cold, "hybrid system_anchor rewind diverged from cold cache");
 
-    // 2. Explicit `cache_control` on a shared 10-K preamble block inside `user` content.
-    let _ = run_chat(
-        r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":[{"type":"text","text":"Item 7 MD&A Consolidated Revenue 2026: ","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Q1?"}]}]}"#,
-    );
-    let (c_cc, out_cc_reused) = run_chat(
-        r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Item 7 MD&A Consolidated Revenue 2026: Q2?"}]}"#,
-    );
+    // cache_control marks a shared preamble inside user content.
+    run_chat(r#"{"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":[{"type":"text","text":"Item 7 MD&A Consolidated Revenue 2026: ","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Q1?"}]}]}"#);
+    let q2 = "Item 7 MD&A Consolidated Revenue 2026: Q2?";
+    let (c_cc, out_cc_reused) = chat(v1, q2, 5, true);
     assert!(c_cc > c2 + 20, "expected cache_control shared_anchor ({c_cc}) > system_anchor ({c2})");
-    let (_, out_cc_cold) = run_chat(
-        r#"{"cache_prompt":false,"temperature":0.0,"max_tokens":5,"messages":[{"role":"system","content":"System rubric v1"},{"role":"user","content":"Item 7 MD&A Consolidated Revenue 2026: Q2?"}]}"#,
-    );
+    let (_, out_cc_cold) = chat(v1, q2, 5, false);
     assert_eq!(out_cc_reused, out_cc_cold, "hybrid cache_control shared_anchor diverged from cold cache");
 
-    // 3. Automatic LCP learning without `cache_control` under a new system prompt ("System rubric v2").
-    let (l1, _) = run_chat(r#"{"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask A"}]}"#);
+    // The new system prompt invalidates the old anchor, then the shared prefix is learned.
+    let v2 = "System rubric v2";
+    let (l1, _) = chat(v2, "Balance Sheet Total Assets 999B: Ask A", 4, true);
     assert_eq!(l1, 0, "new system prompt must not reuse stale v1 anchor");
-    let (l2, _) = run_chat(r#"{"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask B"}]}"#);
-    let (l3, out_l3) = run_chat(r#"{"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask C"}]}"#);
+    let (l2, _) = chat(v2, "Balance Sheet Total Assets 999B: Ask B", 4, true);
+    let (l3, out_l3) = chat(v2, "Balance Sheet Total Assets 999B: Ask C", 4, true);
     assert!(l2 > 10 && l3 > l2 + 20, "expected learned shared_anchor l3 ({l3}) > system_anchor l2 ({l2})");
-    let (_, out_l3_cold) = run_chat(r#"{"cache_prompt":false,"temperature":0.0,"max_tokens":4,"messages":[{"role":"system","content":"System rubric v2"},{"role":"user","content":"Balance Sheet Total Assets 999B: Ask C"}]}"#);
+    let (_, out_l3_cold) = chat(v2, "Balance Sheet Total Assets 999B: Ask C", 4, false);
     assert_eq!(out_l3, out_l3_cold, "hybrid learned shared_anchor diverged from cold cache");
 
     handle.shutdown();
@@ -727,70 +580,138 @@ fn cross_slot_cow_radix_prefix_cache_and_lossless_speculative_verification_are_b
     let (handle, jh) = spawn_test_server(cfg);
     let addr = handle.local_addr();
 
-    // 1. Prime a shared system prompt on Slot 0, then fire 2 SIMULTANEOUS requests sharing that
-    //    system prompt across BOTH Slot 0 and Slot 1! Both slots must hit `cached_tokens > 10`
-    //    via the cross-slot Copy-on-Write `RadixPrefixCache` (without interfering on diverging writes)
-    //    AND match cold `cache_prompt: false` runs bit-for-bit!
+    // Warm a shared prefix, then diverge on two slots with repeated N-grams for prompt lookup.
     let sys = "Shared multi-slot Copy-on-Write RAG system preamble for 2026 GAAP filings.";
-    let prime = format!(
-        "{{\"stream\":false,\"temperature\":0.0,\"max_tokens\":4,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Warmup\"}}]}}",
-        rustymetal::serve::chat::json_quote(sys)
-    );
-    let (cp, _) = raw_http(addr, "POST", "/v1/chat/completions", None, &prime);
-    assert_eq!(cp, 200);
-
-    // Fire 2 concurrent requests with long `max_tokens` so they occupy Slot 0 and Slot 1 simultaneously!
-    // Include repeated N-grams in the prompt (`abcde abcde abcde`) so Prompt-Lookup speculative
-    // verification (`M = K + 1 <= 4`) triggers both draft proposals and lossless rollback/acceptance!
-    let sys1 = sys.to_string();
-    let t0 = std::thread::spawn(move || {
+    let chat = move |user: &str, max_tokens, temperature, seed: Option<u64>, cache_prompt| {
+        let seed_field = seed.map_or_else(String::new, |seed| format!(r#","seed":{seed}"#));
+        let quote = rustymetal::serve::chat::json_quote;
         let req = format!(
-            "{{\"stream\":false,\"temperature\":0.0,\"max_tokens\":14,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Doc A: abcde abcde abcde xyz\"}}]}}",
-            rustymetal::serve::chat::json_quote(&sys1)
+            r#"{{"stream":false,"cache_prompt":{cache_prompt},"temperature":{temperature},"max_tokens":{max_tokens}{seed_field},"messages":[{{"role":"system","content":{}}},{{"role":"user","content":{}}}]}}"#,
+            quote(sys), quote(user),
         );
-        raw_http(addr, "POST", "/v1/chat/completions", None, &req)
-    });
-    let sys2 = sys.to_string();
-    let t1 = std::thread::spawn(move || {
-        let req = format!(
-            "{{\"stream\":false,\"temperature\":0.6,\"seed\":12345,\"max_tokens\":14,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Doc B: pqrst pqrst pqrst uvw\"}}]}}",
-            rustymetal::serve::chat::json_quote(&sys2)
-        );
-        raw_http(addr, "POST", "/v1/chat/completions", None, &req)
-    });
-    let (c0, b0) = t0.join().unwrap();
-    let (c1, b1) = t1.join().unwrap();
-    assert_eq!(c0, 200);
-    assert_eq!(c1, 200);
-
-    let j0 = json::parse(&b0).unwrap();
-    let j1 = json::parse(&b1).unwrap();
-    let cached0 = j0.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64().unwrap();
-    let cached1 = j1.get("usage").unwrap().get("prompt_tokens_details").unwrap().get("cached_tokens").unwrap().as_u64().unwrap();
+        let (status, body) = raw_http(addr, "POST", "/v1/chat/completions", None, &req);
+        assert_eq!(status, 200, "{body}");
+        json::parse(&body).unwrap()
+    };
+    chat("Warmup", 4, 0.0, None, true);
+    let greedy = "Doc A: abcde abcde abcde xyz";
+    let sampled = "Doc B: pqrst pqrst pqrst uvw";
+    let t0 = std::thread::spawn(move || chat(greedy, 14, 0.0, None, true));
+    let t1 = std::thread::spawn(move || chat(sampled, 14, 0.6, Some(12345), true));
+    let (j0, j1) = (t0.join().unwrap(), t1.join().unwrap());
+    let (cached0, cached1) = (cached_tokens(&j0), cached_tokens(&j1));
     assert!(cached0 > 15 && cached1 > 15, "both concurrent slots must hit cross-slot CoW RadixPrefixCache: got ({cached0}, {cached1})");
 
-    let out0 = j0.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap();
-    let out1 = j1.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap();
-
-    // Verify 0-ULP bit-exactness against cold `cache_prompt: false` runs (both greedy AND seeded Philox sampling)!
-    let cold0_req = format!(
-        "{{\"stream\":false,\"cache_prompt\":false,\"temperature\":0.0,\"max_tokens\":14,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Doc A: abcde abcde abcde xyz\"}}]}}",
-        rustymetal::serve::chat::json_quote(sys)
-    );
-    let (_, bc0) = raw_http(addr, "POST", "/v1/chat/completions", None, &cold0_req);
-    let jc0 = json::parse(&bc0).unwrap();
-    let cold_out0 = jc0.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap();
-    assert_eq!(out0, cold_out0, "CoW radix + speculative lookup altered greedy output");
-
-    let cold1_req = format!(
-        "{{\"stream\":false,\"cache_prompt\":false,\"temperature\":0.6,\"seed\":12345,\"max_tokens\":14,\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":\"Doc B: pqrst pqrst pqrst uvw\"}}]}}",
-        rustymetal::serve::chat::json_quote(sys)
-    );
-    let (_, bc1) = raw_http(addr, "POST", "/v1/chat/completions", None, &cold1_req);
-    let jc1 = json::parse(&bc1).unwrap();
-    let cold_out1 = jc1.get("choices").unwrap().as_array().unwrap()[0].get("message").unwrap().get("content").unwrap().as_str().unwrap();
-    assert_eq!(out1, cold_out1, "CoW radix + speculative lookup altered seeded Philox sampled output");
+    let cold0 = chat(greedy, 14, 0.0, None, false);
+    let cold1 = chat(sampled, 14, 0.6, Some(12345), false);
+    assert_eq!(chat_content(&j0), chat_content(&cold0), "CoW radix + speculative lookup altered greedy output");
+    assert_eq!(chat_content(&j1), chat_content(&cold1), "CoW radix + speculative lookup altered seeded Philox sampled output");
 
     handle.shutdown();
     jh.join().unwrap();
+}
+
+fn slot_checksum(data: &[u8]) -> [u8; 8] {
+    let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29) ^ 0xff51_afd7_ed55_8ccd;
+    let (words, rest) = data.as_chunks::<8>();
+    let hash = words.iter().fold(0x9e37_79b9_7f4a_7c15, |h, &w| mix(h, u64::from_le_bytes(w)));
+    let mut tail = [0; 8];
+    tail[..rest.len()].copy_from_slice(rest);
+    mix(mix(hash, u64::from_le_bytes(tail)), data.len() as u64).to_le_bytes()
+}
+
+fn append_slot_array(bytes: &mut Vec<u8>, shape: &[usize], dtype: Dtype) {
+    let tag = match dtype {
+        Dtype::F32 => 0,
+        Dtype::F16 => 1,
+        _ => panic!("unsupported fixture dtype {dtype:?}"),
+    };
+    bytes.extend([1, tag, shape.len() as u8]); // present, dtype, rank
+    for &dim in shape {
+        bytes.extend((dim as u64).to_le_bytes());
+    }
+    bytes.push(u8::MAX); // no trimming
+    bytes.extend(0u64.to_le_bytes());
+    let payload = shape.iter().product::<usize>() * dtype.size();
+    bytes.extend((payload as u64).to_le_bytes());
+    bytes.resize(bytes.len() + payload, 0);
+}
+
+#[test]
+fn slot_restore_checks_nemochonk_mtp_bytes_even_when_mtp_is_disabled() {
+    let dir = crate::tmp_path::TmpPath::dir("serve", "nemochonk-mtp-slot");
+    let cfg = ServeConfig {
+        slots: 1, ctx_size: 128, mtp_draft_k: Some(0),
+        persist: rustymetal::serve::PersistConfig { slot_save_path: Some(dir.to_path_buf()), ..Default::default() },
+        ..Default::default()
+    };
+    let (handle, server) = spawn_model_server(cfg, || build_tiny_model(Device::Cpu));
+    let addr = handle.local_addr();
+    let slot = |action| raw_http(addr, "POST", &format!("/slots/0?action={action}"), None, r#"{"filename":"slot.bin"}"#);
+    let (code, reply) = raw_http(addr, "POST", "/v1/completions", None, r#"{"prompt":"Warm slot","max_tokens":1}"#);
+    assert_eq!(code, 200, "{reply}");
+    let (code, reply) = slot("save");
+    assert_eq!(code, 200, "{reply}");
+    assert!(json::parse(&reply).unwrap().get("n_saved").unwrap().as_u64().unwrap() > 0);
+    let file = dir.join("slot.bin");
+    let trunk = std::fs::read(&file).unwrap();
+    // Locate the section count by walking the saved slot's header (magic, version, kind, fingerprint, tokens).
+    let count_at = [1, 1, 4].into_iter().fold(12, |at, item_width| {
+        let n = u64::from_le_bytes(trunk[at..at + 8].try_into().unwrap()) as usize;
+        at + 8 + n * item_width
+    });
+    assert_eq!(&trunk[count_at..count_at + 8], &1u64.to_le_bytes());
+    let section_at = trunk.len() - 8;
+    let kv = [1, 1, 1, 2];
+    let idx = [1, 1, 2];
+    let with_mtp = |len: u64, v_shape: &[usize], v_dtype, idx_dtype, include_kv| {
+        let mut bytes = trunk[..section_at].to_vec();
+        bytes[count_at..count_at + 8].copy_from_slice(&2u64.to_le_bytes());
+        let name = b"mtp_nemochonk";
+        bytes.extend((name.len() as u64).to_le_bytes());
+        bytes.extend(name);
+        bytes.push(0); // no last hidden residual
+        bytes.extend(len.to_le_bytes());
+        if include_kv {
+            append_slot_array(&mut bytes, &kv, Dtype::F32);
+            append_slot_array(&mut bytes, v_shape, v_dtype);
+        } else {
+            bytes.extend([0, 0]);
+        }
+        append_slot_array(&mut bytes, &idx, idx_dtype);
+        bytes.extend(slot_checksum(&bytes));
+        bytes
+    };
+    let valid = with_mtp(1, &kv, Dtype::F32, Dtype::F32, true);
+    let restore = |bytes: &[u8]| {
+        std::fs::write(&file, bytes).unwrap();
+        slot("restore")
+    };
+    for end in section_at..valid.len() {
+        let (code, reply) = restore(&valid[..end]);
+        assert_eq!(code, 500, "truncation at {end}: {reply}");
+        assert!(reply.contains("truncated file?"), "truncation at {end}: {reply}");
+    }
+    for (bytes, diagnostic) in [
+        (with_mtp(1, &[1, 1, 2, 1], Dtype::F32, Dtype::F32, true), "invalid KV shapes"),
+        (with_mtp(1, &kv, Dtype::F16, Dtype::F32, true), "KV dtype mismatch (F32 vs F16)"),
+        (with_mtp(1, &kv, Dtype::F32, Dtype::F16, true), "invalid indexer idx_k [1, 1, 2] (F16)"),
+        (with_mtp(0, &kv, Dtype::F32, Dtype::F32, true), "len 0 must not carry KV or indexer arrays"),
+        (with_mtp(0, &kv, Dtype::F32, Dtype::F32, false), "len 0 must not carry KV or indexer arrays"),
+    ] {
+        let (code, reply) = restore(&bytes);
+        assert_eq!(code, 400, "{diagnostic}: {reply}");
+        assert!(reply.contains(diagnostic), "expected {diagnostic}, got {reply}");
+    }
+    assert_eq!(slot("save").0, 200);
+    assert_eq!(std::fs::read(&file).unwrap(), trunk, "refusals altered the live slot");
+
+    assert_eq!(slot("erase").0, 200);
+    let (code, reply) = restore(&valid);
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(json::parse(&reply).unwrap().get("n_read").unwrap().as_u64(), Some(valid.len() as u64));
+    assert_eq!(slot("save").0, 200);
+    assert_eq!(std::fs::read(&file).unwrap(), trunk, "restore must retain trunk KV and drop MTP");
+    handle.shutdown();
+    server.join().unwrap();
 }

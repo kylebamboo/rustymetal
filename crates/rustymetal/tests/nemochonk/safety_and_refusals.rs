@@ -2,7 +2,8 @@
 //! true KV + DSA + GDP-3 memory accounting (`12.0/18.0 KiB/tok`, `27.0/56.25 MiB`).
 
 use crate::{TinyNcSpec, build_tiny_nemochonk_gguf, inner_msg};
-use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
+use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Value, parse_header};
+use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::kvcache::{KvCacheConfig, KvQuant, KvUse, PagedKvPool};
 use rustymetal::nemochonk::{
     DEFAULT_RELU_CLAMP, NemoChonkBlockSpec, NemoChonkConfig, NemoChonkDsaConfig, NemoChonkExtra,
@@ -18,6 +19,174 @@ fn load_err(bytes: &[u8]) -> String {
         Ok(_) => panic!("expected load failure"),
         Err(e) => inner_msg(e),
     }
+}
+
+fn load_inline(bytes: &[u8], skip_mtp: bool) -> rustymetal::Result<LlamaModel> {
+    let tmp = crate::tmp_path::TmpPath::new("nemochonk-inline-boundary", "gguf");
+    std::fs::write(&tmp, bytes).unwrap();
+    Gguf::open(&tmp, Device::Cpu)?.load_model_with(GgufLoadOptions { skip_mtp, ..Default::default() })
+}
+
+fn assert_inline_refusal(bytes: &[u8], skip_mtp: bool, expected: &str) {
+    let err = load_inline(bytes, skip_mtp).err().expect("expected inline MTP load refusal");
+    assert_eq!(inner_msg(err), expected, "skip_mtp={skip_mtp}");
+}
+
+fn f32_tensors(bytes: &[u8]) -> Vec<(TensorSpec, &[u8])> {
+    let header = parse_header(bytes).unwrap();
+    header.tensors.into_iter().map(|t| {
+        assert_eq!(t.ty, GgmlType::F32);
+        let start = header.data_start + t.offset;
+        (TensorSpec { name: t.name, ty: t.ty, dims: t.dims }, &bytes[start..start + t.nbytes])
+    }).collect()
+}
+
+fn write_f32_gguf(metadata: &[(String, Value)], tensors: &[(TensorSpec, &[u8])]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut writer = GgufWriter::new(&mut bytes, metadata, tensors.iter().map(|(t, _)| t.clone()).collect()).unwrap();
+    for (tensor, payload) in tensors {
+        writer.write_tensor(&payload[..tensor.nbytes().unwrap()]).unwrap();
+    }
+    writer.finish().unwrap();
+    bytes
+}
+
+#[test]
+fn inline_mtp_reap_expert_counts_and_bias_are_checked_only_when_loading_the_head() {
+    let spec = TinyNcSpec { mtp_n_exp: Some(3), ..Default::default() };
+    let metadata = [("nemochonk.mtp.expert_count", Value::U32(3))];
+    let valid = build_tiny_nemochonk_gguf(&spec, &metadata, |_, _| {}, &[]);
+    let inferred = build_tiny_nemochonk_gguf(&spec, &[], |_, _| {}, &[]);
+    for bytes in [&valid, &inferred] {
+        let model = load_inline(bytes, false).unwrap();
+        let extra = model.nemochonk.as_deref().unwrap();
+        assert_eq!(extra.config.moe.num_experts, spec.n_exp);
+        assert_eq!(extra.mtp.as_deref().unwrap().moe.exp_probs_b.shape(), [3]);
+    }
+
+    let trunk = build_tiny_nemochonk_gguf(&TinyNcSpec { include_mtp: false, ..spec }, &[], |_, _| {}, &[]);
+    let baseline = load_inline(&trunk, false).unwrap();
+    let prompt = [1, 4, 7];
+    let expected_logits = baseline.forward(&prompt, &mut baseline.new_cache(), true).unwrap().to_bits().unwrap();
+    let assert_skip = |bytes: &[u8]| {
+        let skipped = load_inline(bytes, true).unwrap();
+        assert!(skipped.mtp_head().is_none());
+        assert_eq!(skipped.config.num_layers, baseline.config.num_layers);
+        assert_eq!(skipped.weight_bytes(), baseline.weight_bytes());
+        let logits = skipped.forward(&prompt, &mut skipped.new_cache(), true).unwrap();
+        assert_eq!(logits.to_bits().unwrap(), expected_logits, "skip_mtp altered trunk logits");
+    };
+    assert_skip(&valid);
+
+    let header = parse_header(&valid).unwrap();
+    for (suffix, count) in [
+        ("ffn_up_exps.weight", 2),
+        ("ffn_down_exps.weight", 2),
+        ("ffn_gate_inp.weight", 2),
+        ("exp_probs_b.bias", 2),
+    ] {
+        let name = format!("blk.5.{suffix}");
+        let mut tensors = f32_tensors(&valid);
+        let dims = &mut tensors.iter_mut().find(|(t, _)| t.name == name).unwrap().0.dims;
+        *dims.last_mut().unwrap() = count;
+        let expected = if suffix == "ffn_up_exps.weight" {
+            "nemochonk: MTP block 5 expert count mismatch (nemochonk.mtp.expert_count=3, ffn_up_exps=2)".into()
+        } else {
+            format!("nemochonk: MTP block 5 inconsistent expert count in {name:?} (dims {dims:?}, expected 3)")
+        };
+        let bytes = write_f32_gguf(&header.metadata, &tensors);
+        assert_inline_refusal(&bytes, false, &expected);
+        assert_skip(&bytes);
+    }
+
+    let wrong_md = build_tiny_nemochonk_gguf(
+        &spec, &[("nemochonk.mtp.expert_count", Value::U32(spec.n_exp as u32))], |_, _| {}, &[],
+    );
+    assert_inline_refusal(&wrong_md, false, &format!(
+        "nemochonk: MTP block 5 expert count mismatch (nemochonk.mtp.expert_count={}, ffn_up_exps=3)", spec.n_exp,
+    ));
+    assert_skip(&wrong_md);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bytes = build_tiny_nemochonk_gguf(&spec, &metadata, |name, data| {
+            if name == "blk.5.exp_probs_b.bias" {
+                *data.last_mut().unwrap() = bad;
+            }
+        }, &[]);
+        assert_inline_refusal(&bytes, false, "nemochonk: block 5 exp_probs_b contains non-finite weight");
+        assert_skip(&bytes);
+    }
+
+    let bad_trunk = build_tiny_nemochonk_gguf(&spec, &metadata, |name, data| {
+        if name == "blk.2.exp_probs_b.bias" {
+            data[0] = f32::NAN;
+        }
+    }, &[]);
+    for skip_mtp in [false, true] {
+        assert_inline_refusal(&bad_trunk, skip_mtp, "nemochonk: block 2 exp_probs_b contains non-finite weight");
+    }
+}
+
+#[test]
+fn inline_mtp_metadata_and_tensor_inventory_refuse_even_with_skip_mtp() {
+    let spec = TinyNcSpec::default();
+    let per_layer = |values| Value::Array(ArrayValue::U32(values));
+    let sparse_moe = "nemochonk: MTP block 5 must be Sparse-MQA + MoE";
+    let ff_exp = spec.ff_exp as u32;
+    for (metadata, expected) in [
+        (vec![("nemochonk.nextn_predict_layers", Value::U32(2))],
+         "nemochonk: unsupported nextn_predict_layers 2 (expected 0 or 1)"),
+        (vec![("nemochonk.attention.head_count_kv", per_layer(vec![0, 0, 2, 0, 2, 1]))], sparse_moe),
+        (vec![("nemochonk.attention.head_count_kv", per_layer(vec![0, 0, 1, 0, 1, 2]))], sparse_moe),
+        (vec![("nemochonk.attention.head_count_kv", per_layer(vec![0; 6]))], sparse_moe),
+        (vec![
+            ("nemochonk.feed_forward_length", per_layer(vec![0, spec.ff_dense as u32, 0, 0, 0, spec.ff_dense as u32])),
+            ("nemochonk.expert_feed_forward_length", per_layer(vec![0, 0, ff_exp, 0, ff_exp, 0])),
+        ], sparse_moe),
+    ] {
+        let bytes = build_tiny_nemochonk_gguf(&spec, &metadata, |_, _| {}, &[]);
+        for skip_mtp in [false, true] {
+            assert_inline_refusal(&bytes, skip_mtp, expected);
+        }
+    }
+
+    for (suffix, dims, expected) in [
+        ("ffn_gate_exps.weight", vec![spec.latent, spec.ff_exp, spec.n_exp],
+         "nemochonk: block 5 unexpected ffn_gate_exps.weight (2-matrix up/down MoE only)"),
+        ("hc_attn_mix.weight", vec![3, 3],
+         "GGUF tensor \"blk.5.hc_attn_mix.weight\" has no counterpart in nemochonk"),
+        ("hc_moe_read.weight", vec![3],
+         "GGUF tensor \"blk.5.hc_moe_read.weight\" has no counterpart in nemochonk"),
+    ] {
+        let payload = vec![0.0; dims.iter().product()];
+        let bytes = build_tiny_nemochonk_gguf(&spec, &[], |_, _| {}, &[
+            (&format!("blk.5.{suffix}"), dims, GgmlType::F32, payload),
+        ]);
+        for skip_mtp in [false, true] {
+            assert_inline_refusal(&bytes, skip_mtp, expected);
+        }
+    }
+}
+
+#[test]
+fn inline_mtp_supplies_attention_geometry_for_an_all_gdp_trunk() {
+    let spec = TinyNcSpec::default();
+    let donor = build_tiny_nemochonk_gguf(&spec, &[
+        ("nemochonk.attention.head_count_kv", Value::Array(ArrayValue::U32(vec![0, 0, 0, 0, 0, 1]))),
+        ("nemochonk.attention.head_count", Value::Array(ArrayValue::U32(vec![0, 0, 0, 0, 0, spec.h_mqa as u32]))),
+    ], |_, _| {}, &[]);
+    let trunk = build_tiny_nemochonk_gguf(
+        &TinyNcSpec { hkv_mqa: 0, include_mtp: false, ..spec }, &[], |_, _| {}, &[],
+    );
+    let mut tensors = f32_tensors(&trunk);
+    tensors.extend(f32_tensors(&donor).into_iter().filter(|(t, _)| t.name.starts_with("blk.5.")));
+    let bytes = write_f32_gguf(&parse_header(&donor).unwrap().metadata, &tensors);
+    let model = load_inline(&bytes, false).unwrap();
+    let extra = model.nemochonk.as_deref().unwrap();
+    assert_eq!(extra.config.blocks.len(), 5);
+    assert!(extra.config.blocks.iter().all(|b| b.is_gdp));
+    assert_eq!((model.config.num_heads, model.config.num_kv_heads), (spec.h_mqa, 1));
+    assert!(model.mtp_head().is_some());
 }
 
 #[test]
@@ -292,7 +461,6 @@ fn reconfigure_for_accounting(model: &mut LlamaModel, n_blocks: usize, n_attn: u
 }
 
 fn build_tiny_pixtral_mmproj(proj_dim: usize) -> crate::tmp_path::TmpPath {
-    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
     let tmp = crate::tmp_path::TmpPath::new("nemochonk-pixtral", "gguf");
     let (v_d, v_ff, ps) = (16usize, 32usize, 4usize);
     let md = vec![
