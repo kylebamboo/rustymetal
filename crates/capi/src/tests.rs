@@ -292,21 +292,23 @@ fn unaligned_out_ptrs_reject_without_leaking_handles_or_mutating_caller_buffers(
     assert_eq!(arrays().count_where(|a| a.shape() == unique_shape), 0, "leaked array handle");
     assert!(handle_sentinel.iter().all(|&b| b == 0xCC), "handle sentinel modified");
 
-    // Exercise array-to-array constructors with a valid source handle of distinctive shape `[2, 7]`.
-    let op_shape = [2usize, 7];
-    let op_vals = [0.5f32; 14];
+    // Use distinct source and matmul result shapes to isolate leak counts from parallel tests.
+    let op_shape = [3usize, 7];
+    let op_vals = [0.5f32; 21];
     let w_shape = [7usize];
     let w_vals = [1.0f32; 7];
-    let bt_shape = [7usize, 2];
+    let bt_shape = [7usize, 5];
+    let bt_vals = [0.5f32; 35];
+    let mm_shape = [3usize, 5];
     let (mut src, mut bt, mut w) = (0u64, 0u64, 0u64);
     // SAFETY: Valid slices and aligned output pointers.
     unsafe {
-        assert_eq!(rx_array_from_f32(op_vals.as_ptr(), 14, op_shape.as_ptr(), 2, 1, &mut src), RX_OK);
-        assert_eq!(rx_array_from_f32(op_vals.as_ptr(), 14, bt_shape.as_ptr(), 2, 1, &mut bt), RX_OK);
+        assert_eq!(rx_array_from_f32(op_vals.as_ptr(), op_vals.len(), op_shape.as_ptr(), 2, 1, &mut src), RX_OK);
+        assert_eq!(rx_array_from_f32(bt_vals.as_ptr(), bt_vals.len(), bt_shape.as_ptr(), 2, 1, &mut bt), RX_OK);
         assert_eq!(rx_array_from_f32(w_vals.as_ptr(), 7, w_shape.as_ptr(), 1, 1, &mut w), RX_OK);
     }
     let before_op = arrays().count_where(|a| a.shape() == op_shape);
-    let before_mm = arrays().count_where(|a| a.shape() == [2, 2]);
+    assert_eq!(arrays().count_where(|a| a.shape() == mm_shape), 0);
     // SAFETY: Valid input handles; intentionally unaligned `out_handle`.
     unsafe {
         let bad_out = handle_sentinel.as_mut_ptr().add(1).cast::<u64>();
@@ -321,7 +323,7 @@ fn unaligned_out_ptrs_reject_without_leaking_handles_or_mutating_caller_buffers(
         assert_eq!(rx_array_swiglu(src, src, bad_out), RX_ERR_INVALID_ARGUMENT);
     }
     assert_eq!(arrays().count_where(|a| a.shape() == op_shape), before_op, "array op leaked handle");
-    assert_eq!(arrays().count_where(|a| a.shape() == [2, 2]), before_mm, "matmul leaked handle");
+    assert_eq!(arrays().count_where(|a| a.shape() == mm_shape), 0, "matmul leaked handle");
     assert!(handle_sentinel.iter().all(|&b| b == 0xCC), "handle sentinel modified");
     for h in [src, bt, w] {
         assert_eq!(rx_array_free(h), RX_OK);

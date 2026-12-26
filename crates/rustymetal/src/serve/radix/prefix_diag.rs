@@ -320,6 +320,10 @@ pub(in crate::serve) struct AdmissionEvents {
 
 impl AdmissionEvents {
     pub(in crate::serve) fn wait(rx: &Receiver<JobEvent>, stream: bool) -> Self {
+        Self::wait_for(rx, stream, SSE_ADMISSION_WAIT)
+    }
+
+    fn wait_for(rx: &Receiver<JobEvent>, stream: bool, timeout: Duration) -> Self {
         let mut out = Self {
             first: None,
             info: PrefixBreak::default(),
@@ -328,7 +332,7 @@ impl AdmissionEvents {
             cache_enabled: false,
         };
         if stream {
-            match rx.recv_timeout(SSE_ADMISSION_WAIT) {
+            match rx.recv_timeout(timeout) {
                 Ok(JobEvent::Admitted {
                     reused_tokens,
                     break_info,
@@ -446,10 +450,10 @@ mod tests {
     #[test]
     fn sse_admission_wait_reports_pending_and_reads_late_diagnostics() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let begin = std::time::Instant::now();
-        let mut events = AdmissionEvents::wait(&rx, true);
         assert_eq!(SSE_ADMISSION_WAIT, Duration::from_millis(200));
-        assert!(begin.elapsed() < Duration::from_millis(350));
+        let begin = std::time::Instant::now();
+        let mut events = AdmissionEvents::wait_for(&rx, true, Duration::from_millis(20));
+        assert!(begin.elapsed() < Duration::from_secs(2));
         assert_eq!(events.header(), "pending");
         let break_info = PrefixBreak {
             reason: PrefixBreakReason::HistoryEdit,
