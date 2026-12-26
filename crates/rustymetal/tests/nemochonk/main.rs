@@ -317,6 +317,73 @@ pub(crate) fn build_tiny_nemochonk_gguf(
     bytes
 }
 
+/// Build a standalone external NemoChonk MTP sidecar GGUF whose `blk.{blk_idx}.*` weights match
+/// the inline `blk.5.*` tensors of `build_tiny_nemochonk_gguf` bit-for-bit (for 0-ULP parity).
+pub(crate) fn build_tiny_nemochonk_mtp_sidecar_gguf(
+    spec: &TinyNcSpec,
+    blk_idx: usize,
+    extra_md: &[(&str, Value)],
+    extra_tensors: &[(&str, Vec<usize>, GgmlType, Vec<f32>)],
+) -> Vec<u8> {
+    let inline_bytes = build_tiny_nemochonk_gguf(
+        &TinyNcSpec { include_mtp: true, ..*spec },
+        &[],
+        |_, _| {},
+        &[],
+    );
+    let tmp = tmp_path::TmpPath::new("nemochonk-src", "gguf");
+    std::fs::write(&tmp, &inline_bytes).unwrap();
+    let g = Gguf::open(&tmp, Device::Cpu).unwrap();
+
+    let (d, v) = (spec.d, spec.vocab);
+    let e = spec.mtp_n_exp.unwrap_or(spec.n_exp);
+    let mut md: Vec<(String, Value)> = vec![
+        ("general.architecture".into(), Value::String("nemochonk".into())),
+        ("nemochonk.block_count".into(), Value::U32(1)),
+        ("nemochonk.nextn_predict_layers".into(), Value::U32(1)),
+        ("nemochonk.embedding_length".into(), Value::U32(d as u32)),
+        ("nemochonk.vocab_size".into(), Value::U32(v as u32)),
+        ("nemochonk.attention.head_count".into(), Value::U32(spec.h_mqa as u32)),
+        ("nemochonk.attention.head_count_kv".into(), Value::U32(spec.hkv_mqa as u32)),
+        ("nemochonk.attention.key_length".into(), Value::U32(spec.hd_mqa as u32)),
+        ("nemochonk.attention.value_length".into(), Value::U32(spec.hd_mqa as u32)),
+        ("nemochonk.expert_feed_forward_length".into(), Value::U32(spec.ff_exp as u32)),
+        ("nemochonk.expert_count".into(), Value::U32(e as u32)),
+        ("nemochonk.expert_used_count".into(), Value::U32(spec.top_k as u32)),
+        ("nemochonk.expert_shared_count".into(), Value::U32(1)),
+        ("nemochonk.expert_gating_func".into(), Value::U32(2)),
+        ("nemochonk.moe_latent_size".into(), Value::U32(spec.latent as u32)),
+        ("nemochonk.router_bias_space".into(), Value::String("score".into())),
+        ("nemochonk.attention.indexer.head_count".into(), Value::U32(spec.dsa_h as u32)),
+        ("nemochonk.attention.indexer.key_length".into(), Value::U32(spec.dsa_d as u32)),
+        ("nemochonk.attention.indexer.top_k".into(), Value::U32(spec.dsa_topk as u32)),
+    ];
+    for (ek, ev) in extra_md {
+        md.retain(|(k, _)| k != ek);
+        md.push(((*ek).to_string(), ev.clone()));
+    }
+
+    let mut specs: Vec<TensorSpec> = Vec::new();
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    for t in g.tensors() {
+        let Some(rest) = t.name.strip_prefix("blk.5.") else { continue };
+        let vals = g.array(&t.name).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        payloads.push(encode_f32_as(&vals, t.ty));
+        specs.push(TensorSpec { name: format!("blk.{blk_idx}.{rest}"), ty: t.ty, dims: t.dims.clone() });
+    }
+    for (name, dims, ty, data) in extra_tensors {
+        payloads.push(encode_f32_as(data, *ty));
+        specs.push(TensorSpec { name: (*name).to_string(), ty: *ty, dims: dims.clone() });
+    }
+    let mut bytes = Vec::new();
+    let mut w = GgufWriter::new(&mut bytes, &md, specs).unwrap();
+    for p in &payloads {
+        w.write_tensor(p).unwrap();
+    }
+    w.finish().unwrap();
+    bytes
+}
+
 #[test]
 fn clamped_relu2_0ulp_gpu_cpu_reference_and_boundaries() {
     let inputs: Vec<f32> = vec![

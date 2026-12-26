@@ -257,3 +257,66 @@ impl super::ServeConfig {
         }
     }
 }
+
+pub(super) fn check_draft_embeddings(cfg: &super::router::ModelEntryConfig, has_draft: bool) -> Result<()> {
+    if cfg.serve.embeddings_only {
+        if cfg.serve.mtp_model.is_some() {
+            return Err(Error::InvalidArgument(
+                crate::mtp::nemochonk_sidecar::MTP_MODEL_EMBEDDINGS_ERR.into(),
+            ));
+        }
+        if cfg.draft_path.is_some() || has_draft || cfg.serve.draft_head.is_some() {
+            let flag = if cfg.serve.draft_head.is_some() { "--draft-head" } else { "--draft-model" };
+            return Err(Error::InvalidArgument(format!("--embeddings cannot be combined with {flag}")));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_draft_startup(cfg: &super::router::ModelEntryConfig) -> Result<()> {
+    check_draft_embeddings(cfg, false)?;
+    if let Some(head) = cfg.serve.draft_head.as_deref()
+        && !SidecarDraftHead::recognizes(head)?
+    {
+        return Err(Error::InvalidArgument(
+            "--draft-head requires a rustymetal.draft_head sidecar".into(),
+        ));
+    }
+    if let Some(mp) = cfg.serve.mtp_model.as_deref() {
+        crate::mtp::nemochonk_sidecar::check_cli_conflicts(
+            true,
+            cfg.serve.mtp_draft_k,
+            !cfg.serve.lora.is_empty() || cfg.serve.lora_init_without_apply,
+            cfg.draft_path.is_some() || cfg.serve.draft_head.is_some(),
+        )?;
+        if let Some(trunk) = cfg.path.as_deref() {
+            crate::mtp::nemochonk_sidecar::precheck_mtp_model(
+                trunk,
+                mp,
+                crate::encoder::is_encoder_path(trunk),
+            )?;
+        } else if SidecarDraftHead::recognizes(mp).unwrap_or(false) {
+            return Err(Error::InvalidArgument(
+                crate::mtp::nemochonk_sidecar::MTP_MODEL_DRAFT_HEAD_ERR.into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn mtp_model_kv_bytes(cfg: &super::router::ModelEntryConfig, slots: usize) -> u64 {
+    if cfg.serve.mtp_model.is_some() {
+        crate::mtp::nemochonk_sidecar::NEMO_MTP_KV_BYTES_PER_TOKEN
+            .saturating_mul(cfg.serve.ctx_size as u64)
+            .saturating_mul(slots as u64)
+    } else {
+        0
+    }
+}
+
+pub(super) fn attach_mtp_model(model: &mut LlamaModel, cfg: &super::ServeConfig) -> Result<()> {
+    if let Some(mp) = cfg.mtp_model.as_deref() {
+        crate::mtp::nemochonk_sidecar::attach_mtp_sidecar(model, mp)?;
+    }
+    Ok(())
+}

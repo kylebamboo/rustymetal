@@ -645,3 +645,138 @@ fn nemochonk_mtp_q4k_and_q8_0_lm_head_t1_dispatch_and_parity_m1_m4() {
         reference::check::assert_max_diff_le(&fa_m4, &ex_m4, 2e-2, &format!("{fmt:?} verify M=4"));
     }
 }
+
+#[test]
+fn nemochonk_external_mtp_sidecar_0ulp_parity_reap_and_refusals() {
+    use rustymetal::nemochonk::mtp_sidecar::{attach_mtp_sidecar, precheck_mtp_model};
+
+    // 1. Trunk (nextn_predict_layers=0) + external sidecar (both blk.0 and blk.5 layouts) matches
+    //    inline MTP and unaccelerated decode 0-ULP on GPU & CPU, and preserves weight/KV accounting.
+    let spec_inline = TinyNcSpec { include_mtp: true, weight_ty: GgmlType::BF16, ..TinyNcSpec::default() };
+    let spec_trunk = TinyNcSpec { include_mtp: false, weight_ty: GgmlType::BF16, ..TinyNcSpec::default() };
+    let inline_bytes = build_tiny_nemochonk_gguf(&spec_inline, &[], |_, _| {}, &[]);
+    let trunk_bytes = build_tiny_nemochonk_gguf(&spec_trunk, &[], |_, _| {}, &[]);
+    let trunk_path = crate::tmp_path::TmpPath::new("nc-trunk", "trunk.gguf");
+    let inline_path = crate::tmp_path::TmpPath::new("nc-inline", "inline.gguf");
+    std::fs::write(&trunk_path, &trunk_bytes).unwrap();
+    std::fs::write(&inline_path, &inline_bytes).unwrap();
+
+    let m_inline_gpu = load_gguf(&inline_bytes, Device::Gpu, GgufLoadOptions::default()).unwrap();
+    let prompt: &[u32] = &[1, 5, 12, 3, 9];
+    let greedy = SamplerChainParams::default();
+    let sampled = SamplerChainParams { temperature: 0.85, top_k: 16, top_p: 0.9, ..Default::default() };
+
+    for blk_idx in [0usize, 5] {
+        let sc_bytes = crate::build_tiny_nemochonk_mtp_sidecar_gguf(&spec_trunk, blk_idx, &[], &[]);
+        let sc_path = crate::tmp_path::TmpPath::new(&format!("nc-sidecar-b{blk_idx}"), "sidecar.gguf");
+        std::fs::write(&sc_path, &sc_bytes).unwrap();
+        precheck_mtp_model(&trunk_path, &sc_path, false).unwrap();
+
+        let mut m_cpu = Gguf::open(&trunk_path, Device::Cpu).unwrap().load_model_with(GgufLoadOptions::default()).unwrap();
+        let mut m_gpu = Gguf::open(&trunk_path, Device::Gpu).unwrap().load_model_with(GgufLoadOptions::default()).unwrap();
+        assert!(m_gpu.mtp_head().is_none());
+        let base_weights = m_gpu.weight_bytes();
+        attach_mtp_sidecar(&mut m_cpu, &sc_path).unwrap();
+        attach_mtp_sidecar(&mut m_gpu, &sc_path).unwrap();
+        assert!(m_gpu.weight_bytes() > base_weights);
+        assert_eq!(m_gpu.weight_bytes(), m_inline_gpu.weight_bytes(), "external sidecar weight accounting must match inline");
+        assert_eq!(m_gpu.effective_mtp_draft_k(None), NEMO_MTP_DEFAULT_K);
+        assert_eq!(
+            m_gpu.kv_estimate(1, 512, &KvCacheConfig::default(), KvUse::PromptThenDecode).bytes_per_token,
+            m_inline_gpu.kv_estimate(1, 512, &KvCacheConfig::default(), KvUse::PromptThenDecode).bytes_per_token,
+        );
+
+        for params in [&greedy, &sampled] {
+            let key = Key::new(0xBEEF_1234);
+            let mut c_base = m_gpu.new_cache();
+            let mut s_base = SamplerState::new(params, DryBreakers::default(), prompt);
+            let base_toks = m_gpu.generate_with_sampler_in(&mut c_base, prompt, 8, &[], params, &mut s_base, key, &mut |_| {}).unwrap();
+
+            let run_mtp = |m: &rustymetal::nn::LlamaModel| {
+                let head = m.mtp_head().unwrap();
+                let mut c = m.new_cache();
+                let mut st = head.new_state(KvCacheConfig::default()).unwrap();
+                let mut s = SamplerState::new(params, DryBreakers::default(), prompt);
+                let (toks, _, prop) = head.generate_with_sampler_min_accept_in(
+                    m, &mut c, &mut st, prompt, 8, &[], params, &mut s, key, 3, 0.0, &mut |_| {},
+                ).unwrap();
+                assert!(prop > 0);
+                let _ = m.forward(&[*toks.last().unwrap()], &mut c, true).unwrap();
+                let probe = m.forward(&[3], &mut c, true).unwrap().to_bits().unwrap();
+                (toks, probe)
+            };
+            let (gpu_toks, gpu_bits) = run_mtp(&m_gpu);
+            let (cpu_toks, cpu_bits) = run_mtp(&m_cpu);
+            let (inl_toks, inl_bits) = run_mtp(&m_inline_gpu);
+            let base_bits = m_gpu.forward(&[3], &mut c_base, true).unwrap().to_bits().unwrap();
+            assert_eq!(gpu_toks, base_toks);
+            assert_eq!(gpu_toks, cpu_toks);
+            assert_eq!(gpu_toks, inl_toks);
+            assert_eq!(gpu_bits, cpu_bits, "blk.{blk_idx}: external sidecar GPU == CPU 0-ULP");
+            assert_eq!(gpu_bits, inl_bits, "blk.{blk_idx}: external sidecar == inline MTP 0-ULP");
+            assert_eq!(gpu_bits, base_bits, "blk.{blk_idx}: external sidecar == unaccelerated 0-ULP");
+        }
+    }
+
+    // 2. REAP-pruned trunk (4 experts) + external sidecar (6 experts) -> 0-ULP GPU == CPU.
+    let reap_trunk_spec = TinyNcSpec { n_exp: 4, top_k: 2, include_mtp: false, mtp_n_exp: Some(6), ..TinyNcSpec::default() };
+    let reap_trunk_bytes = build_tiny_nemochonk_gguf(&reap_trunk_spec, &[], |_, _| {}, &[]);
+    let reap_trunk_path = crate::tmp_path::TmpPath::new("nc-reap-trunk", "trunk.gguf");
+    std::fs::write(&reap_trunk_path, &reap_trunk_bytes).unwrap();
+    let reap_sc_bytes = crate::build_tiny_nemochonk_mtp_sidecar_gguf(
+        &reap_trunk_spec, 0, &[("nemochonk.mtp.expert_count", Value::U32(6))], &[],
+    );
+    let reap_sc_path = crate::tmp_path::TmpPath::new("nc-reap-sidecar", "sidecar.gguf");
+    std::fs::write(&reap_sc_path, &reap_sc_bytes).unwrap();
+    precheck_mtp_model(&reap_trunk_path, &reap_sc_path, false).unwrap();
+    let mut r_cpu = Gguf::open(&reap_trunk_path, Device::Cpu).unwrap().load_model_with(GgufLoadOptions::default()).unwrap();
+    let mut r_gpu = Gguf::open(&reap_trunk_path, Device::Gpu).unwrap().load_model_with(GgufLoadOptions::default()).unwrap();
+    attach_mtp_sidecar(&mut r_cpu, &reap_sc_path).unwrap();
+    attach_mtp_sidecar(&mut r_gpu, &reap_sc_path).unwrap();
+    let MtpHeadRef::NemoChonk(rh_cpu) = r_cpu.mtp_head().unwrap() else { panic!("expected NemoChonk MTP") };
+    let MtpHeadRef::NemoChonk(rh_gpu) = r_gpu.mtp_head().unwrap() else { panic!("expected NemoChonk MTP") };
+    assert_eq!(r_cpu.moe_geometry(), (4, 2));
+    assert_eq!(rh_cpu.moe.up.num_experts(), 6);
+    let (mut cc, mut cg) = (r_cpu.new_cache(), r_gpu.new_cache());
+    cc.set_mtp_capture(true);
+    cg.set_mtp_capture(true);
+    let _ = r_cpu.forward(&[1, 4, 9], &mut cc, true).unwrap();
+    let _ = r_gpu.forward(&[1, 4, 9], &mut cg, true).unwrap();
+    let (hc, hg) = (cc.take_mtp_hidden().unwrap(), cg.take_mtp_hidden().unwrap());
+    let (_, lc) = rh_cpu.forward_step(&r_cpu, &hc, &[4, 9, 2], Some(&mut rh_cpu.new_state(KvCacheConfig::default())), true).unwrap();
+    let (_, lg) = rh_gpu.forward_step(&r_gpu, &hg, &[4, 9, 2], Some(&mut rh_gpu.new_state(KvCacheConfig::default())), true).unwrap();
+    assert_eq!(lg.unwrap().to_bits().unwrap(), lc.unwrap().to_bits().unwrap(), "REAP external sidecar GPU == CPU 0-ULP");
+
+    // 3. Dual MTP refusal (precheck + attach) & mismatched metadata/shape refusals (Error::Format).
+    let ok_sc_path = crate::tmp_path::TmpPath::new("nc-ok-sc", "sidecar.gguf");
+    std::fs::write(&ok_sc_path, crate::build_tiny_nemochonk_mtp_sidecar_gguf(&spec_trunk, 0, &[], &[])).unwrap();
+    let dual_err = inner_msg(precheck_mtp_model(&inline_path, &ok_sc_path, false).unwrap_err());
+    assert_eq!(dual_err, "nemochonk: inline blk.5 MTP and --mtp-model sidecar are mutually exclusive");
+    let mut m_inl_cpu = load_gguf(&inline_bytes, Device::Cpu, GgufLoadOptions::default()).unwrap();
+    assert_eq!(
+        inner_msg(attach_mtp_sidecar(&mut m_inl_cpu, &ok_sc_path).unwrap_err()),
+        "nemochonk: inline blk.5 MTP and --mtp-model sidecar are mutually exclusive"
+    );
+
+    let mut m_trunk_cpu = Gguf::open(&trunk_path, Device::Cpu).unwrap().load_model_with(GgufLoadOptions::default()).unwrap();
+    for (tag, md, want) in [
+        ("arch", ("general.architecture", Value::String("qwen4".into())), "nemochonk: MTP sidecar mismatch (arch: trunk=nemochonk, sidecar=qwen4)"),
+        ("d_model", ("nemochonk.embedding_length", Value::U32(64)), "nemochonk: MTP sidecar mismatch (d_model: trunk=32, sidecar=64)"),
+        ("vocab", ("nemochonk.vocab_size", Value::U32(128)), "nemochonk: MTP sidecar mismatch (vocab_size: trunk=64, sidecar=128)"),
+        ("dsa_h", ("nemochonk.attention.indexer.head_count", Value::U32(8)), "nemochonk: MTP sidecar mismatch (dsa_num_heads: trunk=4, sidecar=8)"),
+        ("dsa_d", ("nemochonk.attention.indexer.key_length", Value::U32(16)), "nemochonk: MTP sidecar mismatch (dsa_head_dim: trunk=8, sidecar=16)"),
+        ("dsa_k", ("nemochonk.attention.indexer.top_k", Value::U32(8)), "nemochonk: MTP sidecar mismatch (dsa_top_k: trunk=4, sidecar=8)"),
+        ("hkv", ("nemochonk.attention.head_count_kv", Value::U32(2)), "nemochonk: MTP sidecar mismatch (num_kv_heads: trunk=1, sidecar=2)"),
+        ("hd", ("nemochonk.attention.key_length", Value::U32(32)), "nemochonk: MTP sidecar mismatch (head_dim: trunk=16, sidecar=32)"),
+    ] {
+        let bad_bytes = crate::build_tiny_nemochonk_mtp_sidecar_gguf(&spec_trunk, 0, &[md], &[]);
+        let bad_path = crate::tmp_path::TmpPath::new(&format!("nc-bad-{tag}"), "sidecar.gguf");
+        std::fs::write(&bad_path, &bad_bytes).unwrap();
+        let e_pre = precheck_mtp_model(&trunk_path, &bad_path, false).unwrap_err();
+        assert!(matches!(e_pre, rustymetal::Error::Format(_)), "{tag}: expected Error::Format, got {e_pre:?}");
+        assert_eq!(inner_msg(e_pre), want, "{tag} precheck");
+        let e_att = attach_mtp_sidecar(&mut m_trunk_cpu, &bad_path).unwrap_err();
+        assert!(matches!(e_att, rustymetal::Error::Format(_)), "{tag}: expected Error::Format, got {e_att:?}");
+        assert_eq!(inner_msg(e_att), want, "{tag} attach");
+    }
+}

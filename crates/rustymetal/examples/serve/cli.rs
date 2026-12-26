@@ -87,8 +87,10 @@ advanced / research options:
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
-  --mtp[=K], --no-mtp              MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 heads
+  --mtp[=K], --no-mtp              MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 / NemoChonk heads
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
+  --mtp-model PATH                 External NemoChonk MTP sidecar GGUF (mutually exclusive with inline MTP,
+                                   --no-mtp/--mtp 0, --lora/--adapter, --draft-model, --draft-head, --embeddings)
   --mtp-p-min P                    Stop an MTP draft before a token whose top-1 probability is below P
                                    (default: 0.0, off; 0.35 is a starting value; single-slot path)
   --mtp-min-accept P               Rolling EMA acceptance threshold below which single-slot MTP backs off
@@ -172,7 +174,7 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
         "-np" | "--slots" | "--parallel" => Explicit::SLOTS,
         "--prefill-chunk" => Explicit::PREFILL_CHUNK,
         "--kv-quant" | "--kv-dtype" | "--kv-sparse-top-k" => Explicit::KV_QUANT,
-        "--mtp" | "--no-mtp" => Explicit::SPEC_K,
+        "--mtp" | "--no-mtp" | "--mtp-model" => Explicit::SPEC_K,
         "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
         "--attn" => Explicit::ATTN,
         "--profile" => Explicit::PROFILE,
@@ -316,12 +318,72 @@ pub fn load_draft(
     Ok(dm)
 }
 
+pub(super) fn set_mtp_model(slot: &mut Option<std::path::PathBuf>, val: String) {
+    use rustymetal::nemochonk::mtp_sidecar::{MTP_MODEL_DUPLICATE_ERR, MTP_MODEL_NEEDS_VALUE_ERR};
+    if slot.is_some() {
+        eprintln!("{MTP_MODEL_DUPLICATE_ERR}");
+        std::process::exit(2);
+    }
+    if val.is_empty() {
+        eprintln!("{MTP_MODEL_NEEDS_VALUE_ERR}");
+        std::process::exit(2);
+    }
+    *slot = Some(val.into());
+}
+
+pub(super) fn precheck_mtp_model_cli(trunk: &Path, sidecar: Option<&Path>) -> rustymetal::Result<()> {
+    let Some(mp) = sidecar else { return Ok(()); };
+    match rustymetal::nemochonk::mtp_sidecar::precheck_mtp_model(
+        trunk, mp, rustymetal::encoder::is_encoder_path(trunk),
+    ) {
+        Ok(()) => Ok(()),
+        Err(rustymetal::Error::InvalidArgument(msg)) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn build_model_id(
+    path: &Path, cfg: &rustymetal::serve::ServeConfig, mmproj: &[std::path::PathBuf], wsp_digest: Option<[u8; 32]>,
+) -> String {
+    let mut id = rustymetal::serve::slot_store::file_identity(path);
+    for l in &cfg.lora {
+        id.push_str(&format!("+lora:{}@{}", rustymetal::serve::slot_store::file_identity(Path::new(&l.path)), l.scale));
+    }
+    rustymetal::mmproj::fold_mmproj_identities(&mut id, mmproj);
+    if let Some(mp) = cfg.mtp_model.as_deref() {
+        id.push_str(&format!("+mtp:{}", rustymetal::serve::slot_store::file_identity(mp)));
+    }
+    if let Some(d) = wsp_digest {
+        id.push_str(&format!(";wsp={}", rustymetal::sha256::format_hex(&d)));
+    }
+    id
+}
+
 pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, has_draft: bool, seen_flags: &[String]) {
+    if cfg.mtp_model.is_some() {
+        if cfg.embeddings_only {
+            eprintln!("{}", rustymetal::nemochonk::mtp_sidecar::MTP_MODEL_EMBEDDINGS_ERR);
+            std::process::exit(2);
+        }
+        if let Err(rustymetal::Error::InvalidArgument(msg)) = rustymetal::nemochonk::mtp_sidecar::check_cli_conflicts(
+            true,
+            cfg.mtp_draft_k,
+            !cfg.lora.is_empty() || cfg.lora_init_without_apply,
+            has_draft || cfg.draft_head.is_some(),
+        ) {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
     if cfg.draft_head.is_some() && (has_draft || cfg.mtp_draft_k.is_some_and(|k| k > 0)) {
         eprintln!("--draft-head cannot be combined with --mtp K > 0 or --draft-model");
         std::process::exit(2);
     }
-    if cfg.draft_head.is_none() && !has_draft && !cfg.mtp_draft_k.is_some_and(|k| k > 0)
+    let has_mtp = cfg.mtp_draft_k.is_some_and(|k| k > 0) || cfg.mtp_model.is_some();
+    if cfg.draft_head.is_none() && !has_draft && !has_mtp
         && let Some(flag) = seen_flags.iter().find(|f| matches!(
             f.as_str(), "--draft-max" | "--draft-k" | "--draft" | "--draft-n" | "--spec-draft-n-max"
                 | "--draft-p-min" | "--spec-draft-p-min" | "--mtp-min-accept" | "--spec-max-ctx"
@@ -330,7 +392,7 @@ pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, h
         eprintln!("{flag} requires --draft-head, --draft-model or --mtp K > 0");
         std::process::exit(2);
     }
-    if cfg.mtp_draft_k.is_some_and(|k| k > 0)
+    if has_mtp
         && seen_flags.iter().any(|f| matches!(f.as_str(), "--draft-p-min" | "--spec-draft-p-min"))
     {
         cfg.mtp_draft_p_min = cfg.spec.draft_p_min;

@@ -62,7 +62,7 @@ const LAYER_TENSORS: [&str; 38] = [
 
 const EXTRA_LAYER_TENSORS: [&str; 2] = ["ffn_up_shexp.weight", "ffn_down_shexp.weight"];
 
-const MTP_LAYER_TENSORS: [&str; 27] = [
+pub(crate) const MTP_LAYER_TENSORS: [&str; 27] = [
     "nextn.enorm.weight", "nextn.hnorm.weight", "nextn.eh_proj.weight", "nextn.shared_head_norm.weight",
     "attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
     "indexer.q_norm.weight", "indexer.q_norm.bias", "indexer.k_norm.weight", "indexer.k_norm.bias",
@@ -90,7 +90,7 @@ fn is_known_tensor(name: &str, layers: usize, mtp: usize) -> bool {
 }
 
 /// Derive REAP-safe MTP expert count from `blk.{il}` tensors + optional `nemochonk.mtp.expert_count`.
-fn resolve_mtp_experts(g: &Gguf, il: usize) -> Result<usize> {
+pub(crate) fn resolve_mtp_experts(g: &Gguf, il: usize) -> Result<usize> {
     let p = |s: &str| format!("blk.{il}.{s}");
     let up = g.need(&p("ffn_up_exps.weight"))?;
     let Some(&e) = (up.dims.len() == 3).then(|| &up.dims[2]).filter(|&&n| n > 0 && n <= usize::from(u16::MAX)) else {
@@ -170,6 +170,123 @@ fn check_gdp_proj_divisible(g: &Gguf, tensor: &str, heads: usize, r: usize) -> R
         )));
     }
     Ok(())
+}
+
+fn mul_dim(a: usize, b: usize, ctx: &str) -> Result<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| Error::Format(format!("nemochonk: dimension overflow for {ctx}")))
+}
+
+fn load_mqa_block(
+    g: &Gguf, rd: &TensorReader<'_>, blk_idx: usize, c: &Config, nc: &NemoChonkConfig,
+) -> Result<NemoChonkMqaLayer> {
+    let p = |s: &str| format!("blk.{blk_idx}.{s}");
+    let d = c.hidden_size;
+    let dsa = &nc.dsa;
+    let q_out = mul_dim(c.num_heads, c.head_dim, "mqa num_heads * head_dim")?;
+    let kv_out = mul_dim(c.num_kv_heads, c.head_dim, "mqa num_kv_heads * head_dim")?;
+    let idx_q_out = mul_dim(dsa.num_heads, dsa.head_dim, "dsa num_heads * head_dim")?;
+    let lin_f32 = |n: &str, o: usize, i: usize| -> Result<crate::nn::Linear> {
+        if g.need(n)?.ty.dtype().is_some() {
+            Ok(crate::nn::Linear::Dense { w: rd.float(n, &[o, i])?, bias: None })
+        } else {
+            rd.linear(n, o, i)
+        }
+    };
+    let q = rd.linear(&p("attn_q.weight"), q_out, d)?;
+    let kk = rd.linear(&p("attn_k.weight"), kv_out, d)?;
+    let v = rd.linear(&p("attn_v.weight"), kv_out, d)?;
+    let indexer = NemoChonkDsaIndexer {
+        q_input_norm: LayerNorm {
+            weight: rd.float(&p("indexer.q_norm.weight"), &[d])?,
+            bias: rd.float(&p("indexer.q_norm.bias"), &[d])?,
+            eps: dsa.norm_eps,
+        },
+        k_norm: LayerNorm {
+            weight: rd.float(&p("indexer.k_norm.weight"), &[dsa.head_dim])?,
+            bias: rd.float(&p("indexer.k_norm.bias"), &[dsa.head_dim])?,
+            eps: dsa.norm_eps,
+        },
+        wq_b: lin_f32(&p("indexer.attn_q_b.weight"), idx_q_out, d)?,
+        wk: rd.linear(&p("indexer.attn_k.weight"), dsa.head_dim, d)?,
+        weights_proj: lin_f32(&p("indexer.proj.weight"), dsa.num_heads, d)?,
+        num_heads: dsa.num_heads,
+        head_dim: dsa.head_dim,
+        top_k: dsa.top_k,
+    };
+    Ok(NemoChonkMqaLayer {
+        qkv: Projections::new(vec![q, kk, v])?,
+        wo: rd.linear(&p("attn_output.weight"), d, q_out)?,
+        indexer,
+        num_heads: c.num_heads,
+        num_kv_heads: c.num_kv_heads,
+        head_dim: c.head_dim,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_moe_block(
+    g: &Gguf, rd: &TensorReader<'_>, blk_idx: usize, c: &Config, nc: &NemoChonkConfig,
+    e: usize, ff_exp: usize, top_k: usize,
+) -> Result<NemoChonkMoe> {
+    let p = |s: &str| format!("blk.{blk_idx}.{s}");
+    let (d, mc_moe) = (c.hidden_size, &nc.moe);
+    let l_dim = mc_moe.latent_size;
+    let bias_vals = read_f32_vec(g, &p("exp_probs_b.bias"), &[e])?;
+    check_finite(&bias_vals, blk_idx, "exp_probs_b")?;
+    let sh_ff = g.need(&p("ffn_up_shexp.weight"))?.shape().first().copied()
+        .ok_or_else(|| Error::Format(p("ffn_up_shexp.weight")))?;
+    Ok(NemoChonkMoe {
+        router: rd.linear(&p("ffn_gate_inp.weight"), e, d)?,
+        exp_probs_b: rd.float(&p("exp_probs_b.bias"), &[e])?,
+        latent_down: rd.linear(&p("ffn_latent_down.weight"), l_dim, d)?,
+        latent_up: rd.linear(&p("ffn_latent_up.weight"), d, l_dim)?,
+        routed_norm: RmsNorm { weight: rd.float(&p("ffn_routed_norm.weight"), &[l_dim])?, eps: c.rms_norm_eps, zc_raw: None },
+        up: rd.experts(&p("ffn_up_exps.weight"), [e, ff_exp, l_dim])?,
+        down: rd.experts(&p("ffn_down_exps.weight"), [e, l_dim, ff_exp])?,
+        shared_up: rd.linear(&p("ffn_up_shexp.weight"), sh_ff, d)?,
+        shared_down: rd.linear(&p("ffn_down_shexp.weight"), d, sh_ff)?,
+        top_k,
+        norm_topk_prob: mc_moe.norm_topk_prob,
+        scale: mc_moe.routed_scale,
+        relu_clamp: mc_moe.relu_clamp,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_mtp_block_with(
+    g: &Gguf, rd: &TensorReader<'_>, il: usize, c: &Config, nc: &NemoChonkConfig,
+    ff_exp: usize, mtp_experts: usize, mtp_used: usize, from_sidecar: bool,
+) -> Result<NemoChonkMtpHead> {
+    let p = |s: &str| format!("blk.{il}.{s}");
+    let d = c.hidden_size;
+    let rms = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
+    let two_d = mul_dim(2, d, "mtp 2 * hidden_size")?;
+    let ffn_pre_exp_norm = g.info(&p("ffn_pre_exp_norm.weight")).is_some()
+        .then(|| rd.float(&p("ffn_pre_exp_norm.weight"), &[d]).map(rms)).transpose()?;
+    Ok(NemoChonkMtpHead {
+        enorm: rms(rd.float(&p("nextn.enorm.weight"), &[d])?),
+        hnorm: rms(rd.float(&p("nextn.hnorm.weight"), &[d])?),
+        eh_proj: rd.linear(&p("nextn.eh_proj.weight"), d, two_d)?,
+        attn_norm: rms(rd.float(&p("attn_norm.weight"), &[d])?),
+        mqa: Box::new(load_mqa_block(g, rd, il, c, nc)?),
+        ffn_norm: rms(rd.float(&p("ffn_norm.weight"), &[d])?),
+        ffn_pre_exp_norm,
+        moe: Box::new(load_moe_block(g, rd, il, c, nc, mtp_experts, ff_exp, mtp_used)?),
+        shared_head_norm: rms(rd.float(&p("nextn.shared_head_norm.weight"), &[d])?),
+        from_sidecar,
+    })
+}
+
+/// Load a validated external NemoChonk MTP sidecar block `blk.{il}` onto `g.device`.
+pub(crate) fn load_external_mtp_block(
+    g: &Gguf, il: usize, c: &Config, nc: &NemoChonkConfig,
+    ff_exp: usize, mtp_experts: usize, mtp_used: usize,
+) -> Result<NemoChonkMtpHead> {
+    let rd = TensorReader::new(g, None);
+    let head = load_mtp_block_with(g, &rd, il, c, nc, ff_exp, mtp_experts, mtp_used, true)?;
+    rd.finish()?;
+    Ok(head)
 }
 
 impl Gguf {
@@ -449,85 +566,7 @@ impl Gguf {
         let rd = TensorReader::new(self, moe_store);
         let float = |n: &str, s: &[usize]| rd.float(n, s);
         let linear = |n: &str, o: usize, i: usize| rd.linear(n, o, i);
-        let linear_f32_if_dense = |n: &str, o: usize, i: usize| -> Result<crate::nn::Linear> {
-            if self.need(n)?.ty.dtype().is_some() {
-                Ok(crate::nn::Linear::Dense { w: rd.float(n, &[o, i])?, bias: None })
-            } else {
-                rd.linear(n, o, i)
-            }
-        };
-        let experts = |n: &str, s: [usize; 3]| rd.experts(n, s);
-        let mul_dim = |a: usize, b: usize, ctx: &str| -> Result<usize> {
-            a.checked_mul(b)
-                .ok_or_else(|| Error::Format(format!("nemochonk: dimension overflow for {ctx}")))
-        };
         let rms = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
-
-        let (h_mqa, hkv_mqa, hd_mqa) = (c.num_heads, c.num_kv_heads, c.head_dim);
-        let load_mqa = |blk_idx: usize| -> Result<NemoChonkMqaLayer> {
-            let p = |s: &str| format!("blk.{blk_idx}.{s}");
-            let dsa = &nc.dsa;
-            let q_out = mul_dim(h_mqa, hd_mqa, "mqa num_heads * head_dim")?;
-            let kv_out = mul_dim(hkv_mqa, hd_mqa, "mqa num_kv_heads * head_dim")?;
-            let idx_q_out = mul_dim(dsa.num_heads, dsa.head_dim, "dsa num_heads * head_dim")?;
-            let q = linear(&p("attn_q.weight"), q_out, d)?;
-            let kk = linear(&p("attn_k.weight"), kv_out, d)?;
-            let v = linear(&p("attn_v.weight"), kv_out, d)?;
-            let indexer = NemoChonkDsaIndexer {
-                q_input_norm: LayerNorm {
-                    weight: float(&p("indexer.q_norm.weight"), &[d])?,
-                    bias: float(&p("indexer.q_norm.bias"), &[d])?,
-                    eps: dsa.norm_eps,
-                },
-                k_norm: LayerNorm {
-                    weight: float(&p("indexer.k_norm.weight"), &[dsa.head_dim])?,
-                    bias: float(&p("indexer.k_norm.bias"), &[dsa.head_dim])?,
-                    eps: dsa.norm_eps,
-                },
-                wq_b: linear_f32_if_dense(&p("indexer.attn_q_b.weight"), idx_q_out, d)?,
-                wk: linear(&p("indexer.attn_k.weight"), dsa.head_dim, d)?,
-                weights_proj: linear_f32_if_dense(&p("indexer.proj.weight"), dsa.num_heads, d)?,
-                num_heads: dsa.num_heads,
-                head_dim: dsa.head_dim,
-                top_k: dsa.top_k,
-            };
-            Ok(NemoChonkMqaLayer {
-                qkv: Projections::new(vec![q, kk, v])?,
-                wo: linear(&p("attn_output.weight"), d, q_out)?,
-                indexer,
-                num_heads: h_mqa,
-                num_kv_heads: hkv_mqa,
-                head_dim: hd_mqa,
-            })
-        };
-        let load_moe = |blk_idx: usize, e: usize, ff_exp: usize, top_k: usize| -> Result<NemoChonkMoe> {
-            let p = |s: &str| format!("blk.{blk_idx}.{s}");
-            let mc_moe = &nc.moe;
-            let l_dim = mc_moe.latent_size;
-            let bias_vals = read_f32_vec(self, &p("exp_probs_b.bias"), &[e])?;
-            check_finite(&bias_vals, blk_idx, "exp_probs_b")?;
-            let sh_ff = self
-                .need(&p("ffn_up_shexp.weight"))?
-                .shape()
-                .first()
-                .copied()
-                .ok_or_else(|| Error::Format(p("ffn_up_shexp.weight")))?;
-            Ok(NemoChonkMoe {
-                router: linear(&p("ffn_gate_inp.weight"), e, d)?,
-                exp_probs_b: float(&p("exp_probs_b.bias"), &[e])?,
-                latent_down: linear(&p("ffn_latent_down.weight"), l_dim, d)?,
-                latent_up: linear(&p("ffn_latent_up.weight"), d, l_dim)?,
-                routed_norm: rms(float(&p("ffn_routed_norm.weight"), &[l_dim])?),
-                up: experts(&p("ffn_up_exps.weight"), [e, ff_exp, l_dim])?,
-                down: experts(&p("ffn_down_exps.weight"), [e, l_dim, ff_exp])?,
-                shared_up: linear(&p("ffn_up_shexp.weight"), sh_ff, d)?,
-                shared_down: linear(&p("ffn_down_shexp.weight"), d, sh_ff)?,
-                top_k,
-                norm_topk_prob: mc_moe.norm_topk_prob,
-                scale: mc_moe.routed_scale,
-                relu_clamp: mc_moe.relu_clamp,
-            })
-        };
 
         let embed = linear("token_embd.weight", c.vocab_size, d)?;
         let output_norm = rms(float("output_norm.weight", &[d])?);
@@ -589,7 +628,7 @@ impl Gguf {
                     eps: c.rms_norm_eps,
                 }))
             } else {
-                NemoChonkMixer::Mqa(Box::new(load_mqa(i)?))
+                NemoChonkMixer::Mqa(Box::new(load_mqa_block(self, &rd, i, &c, &nc)?))
             };
 
             let ffn = match spec.ffn {
@@ -620,7 +659,7 @@ impl Gguf {
                         write: read_vec3(self, i, &p("hc_ffn_write.weight"), "hc_ffn_write")?,
                         keep: read_diag_mix(self, i, &p("hc_ffn_mix.weight"), "ffn")?,
                     };
-                    let moe = load_moe(i, nc.moe.num_experts, ff_exp, nc.moe.num_experts_per_tok)?;
+                    let moe = load_moe_block(self, &rd, i, &c, &nc, nc.moe.num_experts, ff_exp, nc.moe.num_experts_per_tok)?;
                     Some(NemoChonkFfn::Moe { norm, shortcut_read, shortcut_norm, conn, moe: Box::new(moe) })
                 }
             };
@@ -632,7 +671,6 @@ impl Gguf {
             let il = layers;
             let prefix = format!("blk.{il}.");
             if self.tensors().iter().any(|t| t.name.starts_with(&prefix)) {
-                let p = |s: &str| format!("{prefix}{s}");
                 let name = mc.arch.name();
                 let total_blocks = layers + 1;
                 let ff_exp = self
@@ -650,31 +688,7 @@ impl Gguf {
                         "nemochonk: MTP block {il} expert_used_count {mtp_used} must be in 1..={mtp_experts}"
                     )));
                 }
-                let two_d = mul_dim(2, d, "mtp 2 * hidden_size")?;
-                let enorm = rms(float(&p("nextn.enorm.weight"), &[d])?);
-                let hnorm = rms(float(&p("nextn.hnorm.weight"), &[d])?);
-                let eh_proj = linear(&p("nextn.eh_proj.weight"), d, two_d)?;
-                let attn_norm = rms(float(&p("attn_norm.weight"), &[d])?);
-                let mqa = Box::new(load_mqa(il)?);
-                let ffn_norm = rms(float(&p("ffn_norm.weight"), &[d])?);
-                let ffn_pre_exp_norm = if self.info(&p("ffn_pre_exp_norm.weight")).is_some() {
-                    Some(rms(float(&p("ffn_pre_exp_norm.weight"), &[d])?))
-                } else {
-                    None
-                };
-                let moe = Box::new(load_moe(il, mtp_experts, ff_exp, mtp_used)?);
-                let shared_head_norm = rms(float(&p("nextn.shared_head_norm.weight"), &[d])?);
-                Some(Box::new(NemoChonkMtpHead {
-                    enorm,
-                    hnorm,
-                    eh_proj,
-                    attn_norm,
-                    mqa,
-                    ffn_norm,
-                    ffn_pre_exp_norm,
-                    moe,
-                    shared_head_norm,
-                }))
+                Some(Box::new(load_mtp_block_with(self, &rd, il, &c, &nc, ff_exp, mtp_experts, mtp_used, false)?))
             } else {
                 None
             }

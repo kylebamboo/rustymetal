@@ -65,6 +65,7 @@ fn apply_generate_tuned_kv(
                 KvChoice::Tq4 => (Some(rustymetal::offload::cli::tq4_mode_for_model(model, &args.kv)), "tq4"),
             };
             let can_quantize = args.draft_model_path.is_none() && args.draft_head_path.is_none()
+                && args.mtp_model.is_none()
                 && args.mtp_draft_k.is_none_or(|k| k == 0)
                 && !model.arch_caps().kv.bypass_tq4_to_latent;
             if (quant.is_none() || can_quantize)
@@ -95,6 +96,19 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         parsed.draft_head_path = parsed.draft_model_path.take();
     }
     cli::validate_spec_parent(&parsed);
+    if let Some(ref mp) = parsed.mtp_model {
+        let trunk = Path::new(&parsed.dir);
+        match rustymetal::nemochonk::mtp_sidecar::precheck_mtp_model(
+            trunk, Path::new(mp), rustymetal::encoder::is_encoder_path(trunk),
+        ) {
+            Ok(()) => {}
+            Err(Error::InvalidArgument(msg)) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let cpu = parsed.flags.iter().any(|a| a == "--cpu");
     let no_mmap = parsed.flags.iter().any(|a| a == "--no-mmap");
     let device = if cpu { Device::Cpu } else { Device::Gpu };
@@ -149,6 +163,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
+    if let Some(ref mp) = parsed.mtp_model {
+        rustymetal::nemochonk::mtp_sidecar::attach_mtp_sidecar(&mut model, Path::new(mp))?;
+    }
     if let Some(wp) = &parsed.wsp_patch {
         if parsed.draft_head_path.is_some() {
             rustymetal::wsp::apply_draft_target_patch(
@@ -415,10 +432,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         )?;
         (toks, stats.total_accepted, stats.total_drafted, "Spec")
     } else {
-        match (
-            parsed.mtp_draft_k.filter(|&k| k > 0 && parsed.adapter.is_none() && parsed.fuse_adapter.is_none()),
-            model.mtp_head(),
-        ) {
+        let eff_mtp_k = if parsed.mtp_model.is_some() {
+            Some(model.effective_mtp_draft_k(parsed.mtp_draft_k)).filter(|&k| k > 0)
+        } else {
+            parsed.mtp_draft_k.filter(|&k| k > 0 && parsed.adapter.is_none() && parsed.fuse_adapter.is_none())
+        };
+        match (eff_mtp_k, model.mtp_head()) {
             (Some(k), Some(mtp)) => {
                 let mut mtp_state = mtp.new_state(parsed.kv.for_draft())?;
                 let (toks, acc, prop) = mtp.generate_with_sampler_min_accept_in(

@@ -132,3 +132,11 @@ impl DraftArtifact {
         Ok(artifact)
     }
 }
+
+pub(crate) fn precheck_nemochonk_mtp_gguf(trunk_path: &Path, sidecar_path: &Path) -> Result<()> {
+    crate::gguf::nemochonk_sidecar::precheck_gguf(trunk_path, sidecar_path)
+}
+
+pub(crate) fn attach_nemochonk_mtp_gguf(model: &mut super::LlamaModel, sidecar_path: &Path) -> Result<()> {
+    crate::gguf::nemochonk_sidecar::attach_gguf(model, sidecar_path)
+}

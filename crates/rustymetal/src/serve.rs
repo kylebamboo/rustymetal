@@ -111,9 +111,10 @@ pub struct ServeConfig {
     pub api_key: Option<String>,
     pub reasoning_split: bool,
     pub kv_config: KvCacheConfig,
-    /// Optional NextN/MTP speculative draft depth override for models with an MTP head (Qwen4,
-    /// DeepSeek2 / GLM, GLM-5; `None` = the head's default, `3`; `Some(0)` disables MTP speculation).
+    /// Optional NextN/MTP speculative draft depth override (`None` = default `3`; `Some(0)` disables).
     pub mtp_draft_k: Option<usize>,
+    /// Optional external NemoChonk MTP sidecar GGUF (`--mtp-model PATH` / `"mtp_model"`).
+    pub mtp_model: Option<std::path::PathBuf>,
     /// Stop an MTP draft before appending a token whose top-1 probability is below this value.
     /// `0.0` (the default) skips that check, so drafts stay identical. Range `[0, 1]`.
     pub mtp_draft_p_min: f32,
@@ -196,6 +197,7 @@ impl Default for ServeConfig {
             reasoning_split: true,
             kv_config: KvCacheConfig::default(),
             mtp_draft_k: None,
+            mtp_model: None,
             mtp_draft_p_min: 0.0,
             mtp_min_accept: crate::mtp::DEFAULT_MTP_MIN_ACCEPT,
             pruned_draft_head: crate::mtp::PrunedDraftHeadMode::Off,

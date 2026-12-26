@@ -35,6 +35,7 @@ use crate::glm5::{GLM5_MTP_DEFAULT_K, Glm5MtpHead, Glm5MtpState};
 use crate::grammar::{DraftMaskPlan, GrammarDraftProbe, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
 use crate::nemochonk::{NEMO_MTP_DEFAULT_K, NemoChonkMtpHead, NemoChonkMtpState};
+pub(crate) use crate::nemochonk::mtp_sidecar as nemochonk_sidecar;
 use crate::nn::LlamaModel;
 use crate::qwen4::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain_f32_in_place};

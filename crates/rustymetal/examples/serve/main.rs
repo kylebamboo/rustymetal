@@ -299,6 +299,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 }
                 "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 "--mtp" => { explicit.mtp = true; cfg.mtp_draft_k = Some(val.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))); }
+                "--mtp-model" => cli::set_mtp_model(&mut cfg.mtp_model, val),
                 "--slot-save-path" => cfg.persist.slot_save_path = Some(val.into()),
                 "--cache-disk" => cfg.persist.cache_disk = Some(val.into()),
                 "--cache-disk-max-size" => cfg.persist.cache_disk_max_size = parse_byte_size(&val).unwrap_or_else(|| bad("a byte count (K/M/G suffix allowed)")),
@@ -414,6 +415,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             multi_models.push(m);
         }
         for (set, flag, hint) in [
+            (cfg.mtp_model.is_some(), "--mtp-model", "set \"mtp_model\" per model in a --models-config file"),
             (cfg.draft_head.is_some(), "--draft-head", "set \"draft_head\" per model in a --models-config file"),
             (draft_path.is_some(), "--draft-model", "set \"draft_model\" per model in a --models-config file"),
             (!mmproj.is_empty(), "--mmproj", "name a projector per model: -m ALIAS=PATH,mmproj=PATH"),
@@ -477,6 +479,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let Some(model_str) = model_opt else { usage() };
     let path = Path::new(&model_str);
     cli::resolve_sidecar_path(&mut cfg, &mut draft_path)?;
+    cli::precheck_mtp_model_cli(path, cfg.mtp_model.as_deref())?;
     let wsp_patch_kind = cli::precheck_wsp_patch_cli(
         path,
         wsp_patch.as_deref(),
@@ -557,6 +560,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
+    if let Some(ref mp) = cfg.mtp_model {
+        rustymetal::nemochonk::mtp_sidecar::attach_mtp_sidecar(&mut model, mp)?;
+    }
     if let Some(ref wp) = wsp_patch {
         cli::apply_or_queue_wsp_patch_cli(
             &mut model,
@@ -568,17 +574,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             &mut cfg,
         )?;
     }
-    // Persisted KV (slot files, disk prompt cache) is only valid for the same weights: fold every
-    // loaded adapter (and its startup scale) into the model identity. The per-request adapter set
-    // is handled by the server (only base-set KV is persisted).
-    let mut model_id = rustymetal::serve::slot_store::file_identity(path);
-    for l in &cfg.lora {
-        model_id.push_str(&format!("+lora:{}@{}", rustymetal::serve::slot_store::file_identity(Path::new(&l.path)), l.scale));
-    }
-    rustymetal::mmproj::fold_mmproj_identities(&mut model_id, &mmproj);
-    if let Some(d) = model.wsp_patch_digest() {
-        model_id.push_str(&format!(";wsp={}", rustymetal::sha256::format_hex(&d)));
-    }
+    let model_id = cli::build_model_id(path, &cfg, &mmproj, model.wsp_patch_digest());
     if cfg.lora.len() == 1 && !cfg.lora_init_without_apply && cfg.lora[0].scale == 1.0 && has_modules_to_save(&cfg.lora[0].path) {
         // modules_to_save replaces base weights: only attachable globally (no per-request selection).
         eprintln!("{}: adapter has modules_to_save: attached globally (per-request \"lora\" unavailable)", cfg.lora[0].path);

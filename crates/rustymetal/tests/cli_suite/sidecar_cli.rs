@@ -391,3 +391,217 @@ fn models_config_checks_sidecar_combinations_after_merging_defaults() {
         assert_eq!(decode.serve.spec.max_ctx, cap);
     }
 }
+
+#[test]
+fn sidecar_cli_mtp_model_syntax_mutexes_and_parent_acceptance() {
+    let conflict = "--mtp-model cannot be combined with --no-mtp/--mtp 0, --adapter, or --draft-model";
+    let dup = "duplicate --mtp-model: specify at most one MTP sidecar";
+    let needs_val = "--mtp-model needs a value";
+    for sub in ["serve", "generate"] {
+        // Bare / empty / = empty -> exit 2.
+        for args in [vec!["--mtp-model"], vec!["--mtp-model", ""], vec!["--mtp-model="]] {
+            let mut argv = vec![sub];
+            if args.len() > 1 || args[0].contains('=') {
+                argv.extend(args);
+                argv.extend(if sub == "serve" { &["/tmp/target.gguf"][..] } else { &["/tmp/target.gguf", "hi"][..] });
+            } else {
+                argv.extend(args);
+            }
+            let (code, _, stderr) = run_code(&argv);
+            assert_eq!(code, Some(2), "{argv:?}: {stderr}");
+            assert!(stderr.contains(needs_val), "{argv:?}: {stderr}");
+        }
+        // Duplicate (--mtp-model space and = parity) -> exit 2.
+        for args in [
+            &["--mtp-model", "a.gguf", "--mtp-model", "b.gguf"][..],
+            &["--mtp-model=a.gguf", "--mtp-model=b.gguf"][..],
+        ] {
+            let mut argv = vec![sub];
+            argv.extend(args);
+            argv.extend(if sub == "serve" { &["/tmp/target.gguf"][..] } else { &["/tmp/target.gguf", "hi"][..] });
+            let (code, _, stderr) = run_code(&argv);
+            assert_eq!(code, Some(2), "{argv:?}: {stderr}");
+            assert!(stderr.contains(dup), "{argv:?}: {stderr}");
+        }
+        // Mutexes -> exit 2 with pinned C.
+        let mut cases: Vec<Vec<&str>> = vec![
+            vec!["--mtp-model", "a.gguf", "--no-mtp"],
+            vec!["--mtp-model=a.gguf", "--mtp", "0"],
+            vec!["--mtp-model", "a.gguf", "--mtp=0"],
+            vec!["--mtp-model", "a.gguf", "--adapter", "ad"],
+            vec!["--mtp-model", "a.gguf", "--lora", "ad"],
+            vec!["--mtp-model", "a.gguf", "--draft-model", "d.gguf"],
+            vec!["--mtp-model", "a.gguf", "-md", "d.gguf"],
+            vec!["--mtp-model", "a.gguf", "--model-draft", "d.gguf"],
+            vec!["--mtp-model", "a.gguf", "--draft-head", "h.gguf"],
+        ];
+        if sub == "serve" {
+            cases.push(vec!["--mtp-model", "a.gguf", "--lora-scaled", "ad:0.5"]);
+            cases.push(vec!["--mtp-model", "a.gguf", "--lora-init-without-apply"]);
+        } else {
+            cases.push(vec!["--mtp-model", "a.gguf", "--fuse-adapter", "ad"]);
+        }
+        for args in cases {
+            let mut argv = vec![sub];
+            argv.extend(args);
+            argv.extend(if sub == "serve" { &["/tmp/target.gguf"][..] } else { &["/tmp/target.gguf", "hi"][..] });
+            let (code, _, stderr) = run_code(&argv);
+            assert_eq!(code, Some(2), "{argv:?}: {stderr}");
+            assert!(stderr.contains(conflict), "{argv:?}: {stderr}");
+        }
+    }
+
+    // serve --embeddings + --mtp-model -> exit 2.
+    let (code, _, stderr) = run_code(&["serve", "--embeddings", "--mtp-model", "a.gguf", "/tmp/t.gguf"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("--embeddings cannot be combined with --mtp-model"), "{stderr}");
+
+    // serve -m ALIAS=PATH and multi -m + --mtp-model -> Err (exit 1; main() prints Debug).
+    let want_multi = r#"--mtp-model is not supported with -m ALIAS=PATH or several -m models (set \"mtp_model\" per model in a --models-config file)"#;
+    for argv in [
+        vec!["serve", "-m", "a=/tmp/a.gguf", "--mtp-model", "m.gguf"],
+        vec!["serve", "-m", "/tmp/a.gguf", "-m", "/tmp/b.gguf", "--mtp-model=m.gguf"],
+    ] {
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!(code, Some(1), "{argv:?}: {stderr}");
+        assert!(stderr.contains(want_multi), "{argv:?}: {stderr}");
+    }
+
+    // serve --models-config + CLI --mtp-model -> Err (exit 1; main() prints Debug).
+    let tmp = crate::TmpPath::dir("mtp-cli-cfg", "root");
+    let cfg_path = tmp.join("models.json");
+    std::fs::write(&cfg_path, r#"{"models":[{"path":"/tmp/t.gguf"}]}"#).unwrap();
+    let (code, _, stderr) = run_code(&["serve", "--models-config", cfg_path.to_str().unwrap(), "--mtp-model", "m.gguf"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(r#"refusing --mtp-model (set \"models[].mtp_model\" in the file)"#), "{stderr}");
+
+    // Active MTP parent acceptance: serve accepts --mtp-min-accept / --pruned-draft-head / --spec-max-ctx;
+    // generate accepts --mtp-min-accept and still rejects --draft-k / --draft-max / --draft-p-min.
+    let missing = "/nonexistent/mtp-target.gguf";
+    for extra in [
+        &["--mtp-min-accept", "0.2"][..],
+        &["--pruned-draft-head", "auto"][..],
+        &["--spec-max-ctx", "65536"][..],
+    ] {
+        let mut argv = vec!["serve", "--mtp-model", "/nonexistent/sidecar.gguf"];
+        argv.extend(extra);
+        argv.push(missing);
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!(code, Some(1), "{argv:?}: {stderr}");
+        assert!(stderr.contains(missing), "{argv:?}: {stderr}");
+    }
+    let (code, _, stderr) = run_code(&["generate", "--mtp-model", "/nonexistent/sidecar.gguf", "--mtp-min-accept", "0.2", missing, "hi"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(missing), "{stderr}");
+    for (child, expected) in [
+        (&["--draft-k", "4"][..], "--draft-k / --draft-max requires --draft-head or --draft-model in generate"),
+        (&["--draft-max", "4"][..], "--draft-k / --draft-max requires --draft-head or --draft-model in generate"),
+        (&["--draft-p-min", "0.5"][..], "--draft-p-min requires --draft-head in generate"),
+    ] {
+        let mut argv = vec!["generate", "--mtp-model", "/nonexistent/sidecar.gguf"];
+        argv.extend(child);
+        argv.extend([missing, "hi"]);
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!((code, stderr.trim()), (Some(2), expected), "{argv:?}");
+    }
+
+    // daemon start --dry-run passes --mtp-model through unchanged.
+    let model = tmp.join("target");
+    crate::write_tiny_model(&model);
+    let (code, stdout, stderr) = run_code(&[
+        "daemon", "start", "--dry-run", model.to_str().unwrap(), "--", "--mtp-model", "/tmp/mtp.gguf", "--mtp", "2",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("--mtp-model") && stdout.contains("/tmp/mtp.gguf"), "{stdout}");
+}
+
+#[test]
+fn sidecar_cli_mtp_model_header_prechecks() {
+    use rustymetal::gguf::{GgmlType, Value};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+
+    let tmp = crate::TmpPath::dir("mtp-cli-precheck", "root");
+    let write_gguf = |name: &str, md: Vec<(String, Value)>, tensors: Vec<(&str, Vec<usize>)>| {
+        let p = tmp.join(name);
+        let mut bytes = Vec::new();
+        let specs: Vec<TensorSpec> = tensors
+            .iter()
+            .map(|(n, dims)| TensorSpec { name: (*n).into(), ty: GgmlType::F32, dims: dims.clone() })
+            .collect();
+        let mut w = GgufWriter::new(&mut bytes, &md, specs).unwrap();
+        for (_, dims) in &tensors {
+            let n: usize = dims.iter().product();
+            w.write_tensor(&vec![0u8; n * 4]).unwrap();
+        }
+        w.finish().unwrap();
+        std::fs::write(&p, &bytes).unwrap();
+        p
+    };
+
+    let sf_dir = tmp.join("sf_model");
+    crate::write_tiny_model(&sf_dir);
+    let enc_dir = tmp.join("bert_enc");
+    std::fs::create_dir_all(&enc_dir).unwrap();
+    std::fs::write(enc_dir.join("config.json"), r#"{"model_type":"bert"}"#).unwrap();
+    let llama_gguf = write_gguf(
+        "llama.gguf",
+        vec![("general.architecture".into(), Value::String("llama".into()))],
+        vec![],
+    );
+    let draft_head_gguf = write_gguf(
+        "draft_head.gguf",
+        vec![("general.architecture".into(), Value::String("rustymetal.draft_head".into()))],
+        vec![],
+    );
+    let dual_nc_gguf = write_gguf(
+        "nc_inline.gguf",
+        vec![
+            ("general.architecture".into(), Value::String("nemochonk".into())),
+            ("nemochonk.block_count".into(), Value::U32(6)),
+            ("nemochonk.nextn_predict_layers".into(), Value::U32(1)),
+        ],
+        vec![("blk.5.nextn.enorm.weight", vec![4])],
+    );
+    let dummy_sidecar = tmp.join("dummy_sidecar.gguf");
+    std::fs::write(&dummy_sidecar, b"not-used-before-trunk-fail").unwrap();
+
+    for sub in ["serve", "generate"] {
+        let run_case = |trunk: &std::path::Path, sidecar: &std::path::Path, eq: bool| {
+            let flag = if eq { format!("--mtp-model={}", sidecar.display()) } else { "--mtp-model".into() };
+            let mut argv: Vec<String> = vec![sub.into(), flag];
+            if !eq {
+                argv.push(sidecar.to_string_lossy().into());
+            }
+            argv.push(trunk.to_string_lossy().into());
+            if sub == "generate" {
+                argv.push("hi".into());
+            }
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            run_code(&refs)
+        };
+        for eq in [false, true] {
+            let (c1, _, e1) = run_case(&enc_dir, &dummy_sidecar, eq);
+            assert_eq!((c1, e1.trim()), (Some(2), "--mtp-model does not apply to a bidirectional encoder model"), "{sub} eq={eq}");
+
+            let (c2, _, e2) = run_case(&sf_dir, &dummy_sidecar, eq);
+            assert_eq!((c2, e2.trim()), (Some(2), "--mtp-model is only supported for NemoChonk GGUF checkpoints"), "{sub} eq={eq}");
+
+            let (c3, _, e3) = run_case(&llama_gguf, &dummy_sidecar, eq);
+            assert_eq!((c3, e3.trim()), (Some(2), "--mtp-model is only supported for NemoChonk GGUF checkpoints"), "{sub} eq={eq}");
+
+            let (c4, _, e4) = run_case(&dual_nc_gguf, &draft_head_gguf, eq);
+            assert_eq!(
+                (c4, e4.trim()),
+                (Some(2), "--mtp-model expects a NemoChonk MTP GGUF, not a rustymetal.draft_head sidecar (use --draft-head)"),
+                "{sub} eq={eq}"
+            );
+
+            let (c5, _, e5) = run_case(&dual_nc_gguf, &dummy_sidecar, eq);
+            assert_eq!(
+                (c5, e5.trim()),
+                (Some(2), "nemochonk: inline blk.5 MTP and --mtp-model sidecar are mutually exclusive"),
+                "{sub} eq={eq}"
+            );
+        }
+    }
+}

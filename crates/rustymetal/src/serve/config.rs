@@ -93,6 +93,9 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         if defs.get("mmproj").is_some_and(|v| !v.is_null()) {
             return Err(Error::InvalidArgument("\"mmproj\" is a per-model field: set it on each model, not under \"defaults\"".into()));
         }
+        if defs.get("mtp_model").is_some_and(|v| !v.is_null()) {
+            return Err(Error::InvalidArgument("\"mtp_model\" is a per-model field: set it on each model, not under \"defaults\"".into()));
+        }
         apply_model_fields(&mut base, defs, &mut base_tq4_protect)?;
     }
 
@@ -135,6 +138,13 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         entry.alias = alias.clone();
         entry.serve.alias = alias;
         entry.path = Some(p);
+        if let Some(mtp_path) = opt_str(item, "mtp_model")? {
+            if mtp_path.is_empty() {
+                return Err(Error::InvalidArgument(format!("models[{idx}]: \"mtp_model\" must not be empty")));
+            }
+            entry.serve.mtp_model = Some(PathBuf::from(mtp_path));
+            entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
+        }
         if entry.mmproj.is_empty() {
             if own_limits {
                 return Err(Error::InvalidArgument(format!("models[{idx}]: image_min_tokens / image_max_tokens need \"mmproj\"")));
@@ -170,6 +180,22 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
             }
         }
         let sidecar = entry.serve.draft_head.is_some();
+        if entry.serve.mtp_model.is_some() {
+            if entry.serve.mtp_draft_k == Some(0)
+                || !entry.serve.lora.is_empty()
+                || entry.draft_path.is_some()
+                || sidecar
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"mtp_model\" cannot be combined with \"mtp_draft_k\": 0, \"lora\", \"draft_model\", or \"draft_head\""
+                )));
+            }
+            if entry.serve.embeddings_only {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"embeddings\" cannot be combined with \"mtp_model\""
+                )));
+            }
+        }
         if sidecar && (entry.draft_path.is_some() || entry.serve.mtp_draft_k.is_some_and(|k| k > 0)) {
             return Err(Error::InvalidArgument(format!("models[{idx}]: \"draft_head\" cannot be combined with \"mtp_draft_k\" (> 0) or \"draft_model\"")));
         }
@@ -263,6 +289,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--cpu" => "cpu",
         "--f32-residual" => "f32_residual",
         "--mtp" | "--no-mtp" => "mtp_draft_k",
+        "--mtp-model" => "models[].mtp_model",
         "--mtp-p-min" => "mtp_draft_p_min",
         "--mtp-min-accept" => "mtp_min_accept",
         "--pruned-draft-head" => "pruned_draft_head",

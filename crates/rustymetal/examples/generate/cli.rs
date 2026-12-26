@@ -69,9 +69,11 @@ advanced / research options:
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
   --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
-  --mtp[=K], --mtp K, --no-mtp     MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5; K=1..3;
-                                   0 / --no-mtp disables; the DeepSeek2 / GLM / GLM-5 head is loaded only with K > 0;
+  --mtp[=K], --mtp K, --no-mtp     MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5, NemoChonk; K=1..3;
+                                   0 / --no-mtp disables; the DeepSeek2 / GLM / GLM-5 / NemoChonk head is loaded only with K > 0;
                                    K > 0 is refused with --adapter, --fuse-adapter, or --draft-model)
+  --mtp-model PATH                 External NemoChonk MTP sidecar GGUF (mutually exclusive with inline MTP,
+                                   --no-mtp/--mtp 0, --adapter/--fuse-adapter, --draft-model, --draft-head)
   --mtp-min-accept P               Acceptance floor for adaptive sidecar or inline MTP drafting
                                    to periodic one-token re-probing (range [0, 1], default: 0.12)
   -md, --draft-model, --model-draft PATH  Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
@@ -115,6 +117,7 @@ pub struct GenerateArgs {
     pub attn: Option<rustymetal::AttnImpl>,
     pub matmul: rustymetal::MatmulImpl,
     pub mtp_draft_k: Option<usize>,
+    pub mtp_model: Option<String>,
     pub mtp_min_accept: f32,
     pub draft_model_path: Option<String>,
     pub draft_head_path: Option<String>,
@@ -212,6 +215,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     let mut attn: Option<rustymetal::AttnImpl> = None;
     let mut matmul = rustymetal::MatmulImpl::Exact;
     let mut mtp_draft_k: Option<usize> = None;
+    let mut mtp_model: Option<String> = None;
     let mut mtp_min_accept: f32 = rustymetal::mtp::DEFAULT_MTP_MIN_ACCEPT;
     let mut draft_model_path: Option<String> = None;
     let mut draft_head_path = None;
@@ -424,6 +428,21 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                         v.parse().ok().filter(|k| *k <= 3).ok_or_else(|| bad("0, 1, 2, or 3", &v))?,
                     );
                 }
+                "--mtp-model" => {
+                    if mtp_model.is_some() {
+                        return Err(ParseFail::Usage(Some(
+                            rustymetal::nemochonk::mtp_sidecar::MTP_MODEL_DUPLICATE_ERR.into(),
+                        )));
+                    }
+                    let v = take_val()?;
+                    if v.is_empty() {
+                        return Err(ParseFail::Usage(Some(
+                            rustymetal::nemochonk::mtp_sidecar::MTP_MODEL_NEEDS_VALUE_ERR.into(),
+                        )));
+                    }
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
+                    mtp_model = Some(v);
+                }
                 "--mtp-min-accept" => {
                     spec_children.push("--mtp-min-accept");
                     let v = take_val()?;
@@ -500,7 +519,15 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
             "--fuse-adapter cannot be combined with --adapter (fuse merges one adapter into the weights at load); drop one of them".into(),
         )));
     }
-    let inline_mtp = mtp_draft_k.is_some_and(|k| k > 0);
+    if let Err(Error::InvalidArgument(msg)) = rustymetal::nemochonk::mtp_sidecar::check_cli_conflicts(
+        mtp_model.is_some(),
+        mtp_draft_k,
+        adapter.is_some() || fuse_adapter.is_some(),
+        draft_model_path.is_some() || draft_head_path.is_some(),
+    ) {
+        return Err(ParseFail::Usage(Some(msg)));
+    }
+    let inline_mtp = mtp_draft_k.is_some_and(|k| k > 0) || mtp_model.is_some();
     if draft_head_path.is_some() && (draft_model_path.is_some() || inline_mtp) {
         return Err(ParseFail::Usage(Some("--draft-head cannot be combined with --mtp K > 0 or --draft-model".into())));
     }
@@ -601,6 +628,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
         attn,
         matmul,
         mtp_draft_k,
+        mtp_model,
         mtp_min_accept,
         draft_model_path,
         draft_head_path,

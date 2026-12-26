@@ -229,3 +229,33 @@ fn lowrank_lora_mutex_and_persist_cache_key_folding() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn mtp_model_estimate_and_persist_identity() -> Result<()> {
+    use crate::serve::ServeConfig;
+    let dir = crate::tmp_path::TmpPath::dir("loader-mtp-est", "root");
+    let trunk = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nanbeige_tiny/model.gguf");
+    let sidecar = dir.join("mtp_sidecar.gguf");
+    std::fs::write(&sidecar, vec![0u8; 4096]).map_err(|e| Error::Io(e.to_string()))?;
+
+    let base_cfg = ModelEntryConfig::from_serve("nc", Some(trunk.clone()), ServeConfig {
+        slots: 2,
+        ctx_size: 128,
+        no_tune_profile: true,
+        ..Default::default()
+    });
+    let mut mtp_cfg = base_cfg.clone();
+    mtp_cfg.serve.mtp_model = Some(sidecar.clone());
+
+    let (base_bytes, _) = estimate_model_bytes(&base_cfg, None)?;
+    let (mtp_bytes, _) = estimate_model_bytes(&mtp_cfg, None)?;
+    let expected_delta = estimate_path_weight_bytes(&sidecar)?
+        + crate::nemochonk::mtp_sidecar::NEMO_MTP_KV_BYTES_PER_TOKEN * 128 * 2;
+    assert_eq!(mtp_bytes - base_bytes, expected_delta);
+
+    let p_base = persist_for(&base_cfg, None, None);
+    let p_mtp = persist_for(&mtp_cfg, None, None);
+    let expected_suffix = format!("+mtp:{}", super::super::slot_store::file_identity(&sidecar));
+    assert_eq!(p_mtp.model_id, format!("{}{expected_suffix}", p_base.model_id));
+    Ok(())
+}

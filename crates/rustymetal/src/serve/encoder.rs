@@ -84,6 +84,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
         (!cfg.lora.is_empty() || cfg.lora_init_without_apply, "--lora (LoRA adapters)"),
         (cfg.wsp_patch.is_some() || cfg.wsp_scales.is_any_set(), "WSP patch / scale options"),
         (cfg.mtp_draft_k.is_some(), "--mtp (MTP drafting)"),
+        (cfg.mtp_model.is_some(), "--mtp-model"),
         (
             cfg.pruned_draft_head.is_enabled() || cfg.pruned_draft_head_table.is_some(),
             "--pruned-draft-head (MTP pruned draft head)",
@@ -600,6 +601,19 @@ fn format_f32_array(vec: &[f32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_mtp_model_on_encoder() {
+        let err = refuse_decoder_options(&ServeConfig {
+            mtp_model: Some("/tmp/mtp.gguf".into()),
+            ..ServeConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Error::InvalidArgument("--mtp-model does not apply to a bidirectional encoder model".into())
+        );
+    }
 
     #[test]
     fn refuses_explicit_rewind_allows_default() {

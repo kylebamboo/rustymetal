@@ -49,6 +49,9 @@ pub struct NemoChonkMtpHead {
     pub ffn_pre_exp_norm: Option<RmsNorm>,
     pub moe: Box<NemoChonkMoe>,
     pub shared_head_norm: RmsNorm,
+    /// True when attached from an explicit external `--mtp-model` / `"mtp_model"` sidecar
+    /// (prevents `--offload moe` from defaulting `effective_mtp_draft_k(None)` to `0`).
+    pub from_sidecar: bool,
 }
 
 impl NemoChonkMtpHead {

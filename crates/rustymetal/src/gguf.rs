@@ -44,6 +44,7 @@ mod gemma4;
 mod glm5;
 mod lfm2;
 mod nemochonk;
+pub(crate) mod nemochonk_sidecar;
 mod nemotron_h;
 mod gpt_oss;
 mod hybrid;

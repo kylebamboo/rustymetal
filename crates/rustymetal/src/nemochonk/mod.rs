@@ -16,6 +16,7 @@ pub mod forward;
 pub mod gdp;
 pub mod moe;
 pub mod mtp;
+pub mod mtp_sidecar;
 
 pub use config::{
     DEFAULT_RELU_CLAMP, GDP_MAX_DK, MAX_BLOCKS, NemoChonkBlockSpec, NemoChonkConfig,

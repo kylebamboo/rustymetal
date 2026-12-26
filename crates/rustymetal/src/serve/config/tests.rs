@@ -495,3 +495,72 @@ fn sidecar_models_json_preserves_draft_head_and_budget() {
     let err = parse_router_config_json(r#"{"models":[{"path":"target","draft_head":"sidecar","mtp_draft_k":2}]}"#).unwrap_err();
     assert_eq!(err, Error::InvalidArgument("models[0]: \"draft_head\" cannot be combined with \"mtp_draft_k\" (> 0) or \"draft_model\"".into()));
 }
+
+#[test]
+fn mtp_model_json_config_mutexes_and_cli_parity() {
+    // Valid per-model "mtp_model" sets ServeConfig::mtp_model and SPEC_K override.
+    let ok = parse_router_config_json(r#"{
+        "models": [
+            {"alias": "nc", "path": "/m/trunk.gguf", "mtp_model": "/m/mtp.gguf"},
+            {"alias": "nc2", "path": "/m/trunk2.gguf", "mtp_model": "/m/mtp2.gguf", "mtp_draft_k": 2},
+            {"alias": "plain", "path": "/m/plain.gguf"}
+        ]
+    }"#).unwrap();
+    assert_eq!(ok.models[0].serve.mtp_model.as_deref(), Some(std::path::Path::new("/m/mtp.gguf")));
+    assert!(ok.models[0].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::SPEC_K));
+    assert_eq!(ok.models[0].serve.mtp_draft_k, None);
+    assert_eq!(ok.models[1].serve.mtp_model.as_deref(), Some(std::path::Path::new("/m/mtp2.gguf")));
+    assert_eq!(ok.models[1].serve.mtp_draft_k, Some(2));
+    assert_eq!(ok.models[2].serve.mtp_model, None);
+
+    // Refused under "defaults".
+    let err = parse_router_config_json(r#"{
+        "defaults": {"mtp_model": "/m/mtp.gguf"},
+        "models": [{"path": "/m/trunk.gguf"}]
+    }"#).unwrap_err();
+    assert_eq!(
+        err,
+        Error::InvalidArgument("\"mtp_model\" is a per-model field: set it on each model, not under \"defaults\"".into())
+    );
+
+    // Empty / non-string "mtp_model".
+    let err_empty = parse_router_config_json(r#"{"models":[{"path":"/m/t.gguf","mtp_model":""}]}"#).unwrap_err();
+    assert_eq!(err_empty, Error::InvalidArgument("models[0]: \"mtp_model\" must not be empty".into()));
+    let err_type = parse_router_config_json(r#"{"models":[{"path":"/m/t.gguf","mtp_model":123}]}"#).unwrap_err();
+    assert_eq!(err_type, Error::InvalidArgument("\"mtp_model\" must be a string".into()));
+
+    // Per-model mutexes (both inline and inherited from "defaults").
+    let want_conflict = r#"models[0]: "mtp_model" cannot be combined with "mtp_draft_k": 0, "lora", "draft_model", or "draft_head""#;
+    for raw in [
+        r#"{"models":[{"path":"/m/t.gguf","mtp_model":"/m/m.gguf","mtp_draft_k":0}]}"#,
+        r#"{"defaults":{"mtp_draft_k":0},"models":[{"path":"/m/t.gguf","mtp_model":"/m/m.gguf"}]}"#,
+        r#"{"models":[{"path":"/m/t.gguf","mtp_model":"/m/m.gguf","lora":["/a"]}]}"#,
+        r#"{"models":[{"path":"/m/t.gguf","mtp_model":"/m/m.gguf","draft_model":"/d.gguf"}]}"#,
+        r#"{"models":[{"path":"/m/t.gguf","mtp_model":"/m/m.gguf","draft_head":"/h.gguf"}]}"#,
+    ] {
+        let err = parse_router_config_json(raw).unwrap_err();
+        assert_eq!(err, Error::InvalidArgument(want_conflict.into()), "{raw}");
+    }
+
+    // "embeddings": true + "mtp_model" (inline and via defaults).
+    let want_emb = r#"models[0]: "embeddings" cannot be combined with "mtp_model""#;
+    for raw in [
+        r#"{"models":[{"path":"/m/t.gguf","mtp_model":"/m/m.gguf","embeddings":true}]}"#,
+        r#"{"defaults":{"embeddings":true},"models":[{"path":"/m/t.gguf","mtp_model":"/m/m.gguf"}]}"#,
+    ] {
+        let err = parse_router_config_json(raw).unwrap_err();
+        assert_eq!(err, Error::InvalidArgument(want_emb.into()), "{raw}");
+    }
+
+    // CLI `--models-config` flag refusal points to models[].mtp_model.
+    let cli_err = check_models_config_cli_flags(["--mtp-model"]).unwrap_err().to_string();
+    assert!(cli_err.contains("--mtp-model (set \"models[].mtp_model\" in the file)"), "{cli_err}");
+
+    // tune_profile.json spec_k=0 must not clobber mtp_draft_k when mtp_model set SPEC_K override.
+    let mut cfg = ok.models[0].serve.clone();
+    let knobs = crate::preflight::autotune::TunedServeKnobs { spec_k: Some(0), ..Default::default() };
+    let caps = super::super::profile::ServeModelCapabilities { has_mtp: true, ..Default::default() };
+    let applied = super::super::profile::apply_tuned_serve_knobs(&mut cfg, &knobs, Default::default(), caps);
+    assert!(applied.is_empty(), "SPEC_K override must block spec_k=0 clobber: {applied:?}");
+    assert_eq!(cfg.mtp_draft_k, None);
+}

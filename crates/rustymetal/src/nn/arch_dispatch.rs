@@ -171,13 +171,12 @@ impl LlamaModel {
         (crate::offload::OffloadRung::AllResident, 0)
     }
 
-    /// Resolve effective MTP draft depth (`draft_num_predict`): defaults to `0` on Rung 2/3 when
-    /// `offloaded_moe_layers > 0`, while preserving model default on Rung 0/1 and honoring any
-    /// explicit CLI override (`--mtp` / `--no-mtp`).
+    /// Effective MTP draft depth (`0` on Rung 2/3 offloaded inline heads; external sidecar / CLI overrides kept).
     pub fn effective_mtp_draft_k(&self, explicit_cli: Option<usize>) -> usize {
-        let Some(head) = self.mtp_head() else {
-            return 0;
-        };
+        let Some(head) = self.mtp_head() else { return 0; };
+        if explicit_cli.is_none() && self.nemochonk.as_deref().and_then(|nc| nc.mtp.as_deref()).is_some_and(|h| h.from_sidecar) {
+            return head.default_k();
+        }
         let (rung, offloaded) = self.moe_offload_info();
         crate::offload::effective_mtp_draft_k(explicit_cli, head.default_k(), rung, offloaded)
     }

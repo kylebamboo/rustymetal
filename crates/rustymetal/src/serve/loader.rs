@@ -47,6 +47,9 @@ pub(crate) fn estimate_model_bytes(
     if let Some(draft) = draft {
         weight_bytes = weight_bytes.saturating_add(estimate_path_weight_bytes(draft)?);
     }
+    if let Some(mp) = cfg.serve.mtp_model.as_deref() {
+        weight_bytes = weight_bytes.saturating_add(estimate_path_weight_bytes(mp)?);
+    }
     weight_bytes = weight_bytes.saturating_add(mmproj_bytes_budget(!cfg.mmproj.is_empty(), &cfg.mmproj)?);
     let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
         0
@@ -78,6 +81,7 @@ pub(crate) fn estimate_model_bytes(
         if let Some(draft) = draft {
             total = total.saturating_add(estimate_path_kv_bytes(draft, cfg.serve.ctx_size, slots, &kv_config.for_draft()));
         }
+        total = total.saturating_add(super::spec_sidecar::mtp_model_kv_bytes(cfg, slots));
         total
     };
     Ok((weight_bytes.saturating_add(kv_bytes), tune))
@@ -367,27 +371,11 @@ fn array_sum(a: &crate::gguf::ArrayValue) -> Option<u64> {
     Some(s)
 }
 
-fn check_draft_embeddings(cfg: &ModelEntryConfig, has_draft: bool) -> Result<()> {
-    if cfg.serve.embeddings_only && (cfg.draft_path.is_some() || has_draft || cfg.serve.draft_head.is_some()) {
-        let flag = if cfg.serve.draft_head.is_some() { "--draft-head" } else { "--draft-model" };
-        return Err(Error::InvalidArgument(format!("--embeddings cannot be combined with {flag}")));
-    }
-    Ok(())
-}
-
 impl ModelEntryConfig {
     /// Validate the configured draft source before inspecting target weights.
     #[doc(hidden)]
     pub fn validate_draft_startup(&self) -> Result<()> {
-        check_draft_embeddings(self, false)?;
-        if let Some(head) = self.serve.draft_head.as_deref()
-            && !crate::mtp::sidecar::SidecarDraftHead::recognizes(head)?
-        {
-            return Err(Error::InvalidArgument(
-                "--draft-head requires a rustymetal.draft_head sidecar".into(),
-            ));
-        }
-        Ok(())
+        super::spec_sidecar::validate_draft_startup(self)
     }
 }
 
@@ -421,6 +409,7 @@ pub(crate) fn load_model_bundle(
     // MTP blocks are only loaded when MTP can run (not with `--mtp 0` or a draft model).
     let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some() || cfg.serve.draft_head.is_some();
     let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;
+    super::spec_sidecar::attach_mtp_model(&mut model, &cfg.serve)?;
     let mounted_wsp = if let Some(wp) = cfg.wsp_patch.as_deref() {
         super::wsp_mount::apply_or_mount_wsp_patch(
             &mut model,
@@ -451,6 +440,7 @@ pub(crate) fn load_model_bundle(
     }
     let mut resolved = cfg.clone();
     let explicit = super::profile::ExplicitServeFlags {
+        mtp: cfg.serve.mtp_model.is_some(),
         draft_model: cfg.draft_path.is_some() || cfg.serve.draft_head.is_some(),
         ..Default::default()
     };
@@ -529,6 +519,9 @@ fn persist_for(
                     id.push_str(&format!("+lora:{}@{}", super::slot_store::file_identity(Path::new(&l.path)), l.scale));
                 }
                 crate::mmproj::fold_mmproj_identities(&mut id, &cfg.mmproj);
+                if let Some(mp) = cfg.serve.mtp_model.as_deref() {
+                    id.push_str(&format!("+mtp:{}", super::slot_store::file_identity(mp)));
+                }
                 id
             }
             None => format!("in-memory:{}", cfg.alias),
@@ -580,7 +573,7 @@ fn build_loaded_bundle_with_wsp(
         serve_config.t1_thresholds = crate::T1Thresholds::DEFAULT;
     }
     let _thresholds = crate::T1ThresholdsGuard::new(serve_config.t1_thresholds)?;
-    check_draft_embeddings(cfg, draft.is_some())?;
+    super::spec_sidecar::check_draft_embeddings(cfg, draft.is_some())?;
     let effective_slots = if cfg.serve.embeddings_only { 0 } else { cfg.serve.slots };
     if effective_slots > 1
         && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly
