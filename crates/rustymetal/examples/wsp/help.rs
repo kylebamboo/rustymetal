@@ -50,7 +50,7 @@ edit options:
   --allow-looped-layer              Allow targeting a recurrent layer and warn about amplification
   --min-domain-consistency <f>      Min fraction of 5 canonical buckets voting positive in [0.0, 1.0] (default: 0.80 when domain_bucket set)
   --budget <10..=2000>              Hard forward-pass budget in 10..=2000 (default: 25)
-  --strict-budget                  Require enough forward passes to cover all edit and protect records
+  --strict-budget                   Require enough forward passes to cover all edit and protect records
   --top-cols <n>                    Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
   --max-kl <f>                      Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
   --max-cum-kl <f>                  Max cumulative T0 KL divergence KL(W0 || edited) vs stock W0 (default: 0.06 when --max-kl <= 0.06, else --max-kl; finite >= 0)

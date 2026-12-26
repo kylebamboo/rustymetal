@@ -270,7 +270,7 @@ fn cli_help_documents_every_parsed_long_flag() {
     let dpo_train = read_rel("crates/rustymetal/examples/dpo_train.rs");
     let wsp_help_src = read_rel("crates/rustymetal/examples/wsp/help.rs");
     let wsp_mods: Vec<String> = [
-        "main.rs", "build_cov.rs", "unlearn.rs", "probe_depth.rs",
+        "main.rs", "edit_preflight.rs", "build_cov.rs", "unlearn.rs", "probe_depth.rs",
         "implant.rs", "apply_edits.rs", "export.rs", "verify_quant.rs",
     ]
     .iter()

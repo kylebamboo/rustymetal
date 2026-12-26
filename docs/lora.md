@@ -102,8 +102,8 @@ sidecars on single-shot runs), `--low-mem` (caps the idle Metal buffer pool at 2
 `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
 plus those projections and are mutually exclusive with `--targets`). Pairs
 are taken in file order, cycling; nothing is sorted or bucketed, so a run is reproducible from the
-file alone. Each step prints its rows, target count, learning rate, loss, gradient norm,
-`max_frob`, `rms_frob`, `clamped` count, time and rows/s.
+file alone. Each step prints its token count, target count, learning rate, loss, gradient norm,
+`max_frob`, `rms_frob`, `clamped` count, time and tok/s.
 
 **GPU is required for real-model training.** The CPU stream (`--cpu`, `Device::Cpu`) is the exact
 reference: it gives the same bits as the GPU and is what the tests compare against, on small models.

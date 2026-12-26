@@ -141,9 +141,9 @@ streaming export via `--save-checkpoint`.
 rustymetal wsp edit --model <dir|file.gguf> \
   (--contrastive-spans <spans.jsonl> | --contrastive-pairs <pairs.jsonl>) \
   [--protect-spans <spans.jsonl>] [--no-default-protect-spans] \
-  [--layer <n>] [--min-domain-consistency <f>] \
+  [--layer <n>] [--allow-looped-layer] [--min-domain-consistency <f>] \
   [--session-state <session.json> | --wsp-patch <edits.json|session.json|edit.safetensors>] [--allow-routed-experts] \
-  [--budget <10..=2000>] [--top-cols 64] [--max-kl 0.08] \
+  [--budget <10..=2000>] [--strict-budget] [--top-cols 64] [--max-kl 0.08] \
   [--edit-kind project|scale] [--target dense|attention|moe|auto] [--layer-chunk 2] \
   [--corpus <corpus.txt>] [--seed 0] [--out <dir>] \
   [--save-checkpoint <dir>] [--save-gguf <file.gguf>] [--copy-shards] [--low-mem] [--cpu]
@@ -160,9 +160,11 @@ alternative `--kv-axioms` input. Supply exactly one of `--contrastive-spans`,
 | `--contrastive-pairs <jsonl>` | none | Plain-text pairs in a UTF-8 JSONL file of at most 256 MiB. The CLI validates the records before model load and converts them to paired spans using the model tokenizer. |
 | `--protect-spans <jsonl>` | five bundled text anchors with `--contrastive-pairs`, otherwise none | An explicit token-ID spans file replaces the bundled anchors. The protect stage uses the mined residual direction (T0 input-order mean, no bucket vote) to seed a layer-level protected FFN basis via `WeightEditSession::seed_protected_ffn_direction` before locating. Candidate directions are orthogonalized against it. |
 | `--no-default-protect-spans` | off | Disables the bundled anchors for `--contrastive-pairs`. An explicit `--protect-spans` file still applies. |
-| `--layer <n>` | auto (`select_target_layer`) | Optional physical target layer (`--layer must be a non-negative integer, got {raw:?}` at `exit(2)`; `--layer {layer} out of range (model has {num_layers} physical layers)` at `exit(1)`). When targeting MoE, refuses quantized/offloaded layers (`--layer {layer} has quantized or offloaded MoE down_proj (not float Experts::Dense)`, `exit(1)`). |
+| `--layer <n>` | auto (`select_target_layer`) | Optional physical target layer (`--layer must be a non-negative integer, got {raw:?}` at `exit(2)`; `--layer {layer} out of range (model has {num_layers} physical layers)` at `exit(1)`). On looped Inkling 2, automatic selection uses the first eligible unlooped coda layer, then the first eligible pre-loop layer, then the physical midpoint. When targeting MoE, eligible layers require float `Experts::Dense` down projections (`--layer {layer} has quantized or offloaded MoE down_proj (not float Experts::Dense)`, `exit(1)`). Recurrent selections require `--allow-looped-layer`. |
+| `--allow-looped-layer` | off | Allows editing in the recurrent Inkling 2 core or a looped Nanbeige stack and emits a warning about recurrent amplification. Without the flag, a recurrent target exits with status 1 before probing. On Inkling 2, the error names the core and suggests the unlooped coda when one exists. |
 | `--min-domain-consistency <f>` | `0.80` when `domain_bucket` set | Finite fraction in `[0.0, 1.0]` (`--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}`, `exit(2)`). Refused if contrastive records lack `domain_bucket` (`--min-domain-consistency requires domain_bucket on contrastive records`, `exit(2)`). Requires `(yes_buckets as f64) >= min_c * 5.0` across the 5 canonical buckets (`0.80` => 4-of-5 passes, 3-of-5 fails; `0.0` disables only the fraction while still validating all 5 buckets). Currently supported only on Inkling 2 models; non-Inkling-2 models fail closed before running forwards (`wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models`). |
-| `--budget <10..=2000>` | `25` | Hard forward-pass budget in `10..=2000` (`--budget must be in 10..=2000, got {raw:?}`, `exit(2)`). On Inkling 2, the budget reserves forwards for candidate guards and may limit the number of records probed. See the allocation below. |
+| `--budget <10..=2000>` | `25` | Hard forward-pass budget in `10..=2000` (`--budget must be in 10..=2000, got {raw:?}`, `exit(2)`). Preflight checks coverage after accounting for guard and verification costs. |
+| `--strict-budget` | off | Requires enough forward passes to cover all edit and protect records. If the budget falls short, the command warns and exits with status 1 before probing. |
 | `--top-cols <n>` | `64` (`24` on Inkling 2 attention) | Same default rule as `auto-deloop`. |
 | `--max-kl <f>` | `0.08` | T0 `f64` ceiling for KL from the post-replay baseline to the candidate (finite `>= 0.0`). The Inkling 2 `o_proj` guidance from `auto-deloop` also applies. |
 | `--max-cum-kl <f>` | `max(0.06, max_kl)` | T0 `f64` ceiling for KL from the stock model to the candidate (finite `>= 0.0`, invalid values exit with status 2). |
@@ -210,16 +212,18 @@ capture, the command still loads any prior session or patch, skips new candidate
 `guards.accepted: false`. If a step refresh exceeds the remaining budget, the sweep ends with
 accepted edits still committed.
 
-For Inkling 2, after baseline evaluations, each probe phase reserves
-`min(alphas.len() * (1 + is_paired + has_corpus), remaining.saturating_sub(2))` forwards
-for candidate guards. `available` is the remaining balance after this reservation. With at
-least four available forwards, the protect phase probes at most
-`min(available / 4, protect_records.len(), (available - 2) / 2)` records. The contrastive
-phase recomputes `available` after the protect probes and probes at most
-`min(available / 2, contrastive_records.len())` records. Truncation emits a warning. With
-domain buckets, selection cycles through the five canonical buckets in UTF-8 order and
-then scores the selected records in file order. The command refuses a selection that
-leaves any bucket empty.
+Before probing, `wsp edit` computes the minimum forward budget for full record coverage,
+including baseline, guard, and verification overhead. `contrastive_coverage` reserves that
+overhead, then allocates forwards to protect records while making room for the first edit
+record. It applies the remaining budget to the contrastive records. With `--kv-axioms`,
+coverage includes the cost of whole axiom groups and any baseline refreshes between groups.
+If coverage is incomplete, the command emits
+`warning: wsp edit: --budget {budget} covers {kept}/{total} pairs (needs --budget >= {min_required} for full coverage)`.
+With `--strict-budget`, it exits with status 1 after the warning, before probing or writing
+`edits.json`. By default it continues with the available budget. On Inkling 2, truncated
+contrastive probing emits a second warning. With domain buckets, selection cycles through
+the five canonical buckets in UTF-8 order, then scores the selected records in file order.
+The command refuses a selection that leaves any bucket empty.
 
 The spans JSONL takes one JSON object per non-empty line and uses one schema per file.
 

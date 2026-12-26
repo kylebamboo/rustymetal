@@ -266,6 +266,34 @@ fn paired_jsonl_domain_buckets_flags_truncation_and_pool_cap() {
         ));
     }
     std::fs::write(&five_b, &five_lines).unwrap();
+    let strict_out = dir.join("strict_out");
+    let r_strict = run_wsp(&[
+        "edit",
+        "--model",
+        gs,
+        "--contrastive-spans",
+        five_b.to_str().unwrap(),
+        "--target",
+        "attention",
+        "--budget",
+        "19",
+        "--strict-budget",
+        "--out",
+        strict_out.to_str().unwrap(),
+        "--cpu",
+    ]);
+    let strict_err = String::from_utf8_lossy(&r_strict.stderr);
+    let coverage = "wsp edit: --budget 19 covers 4/5 pairs (needs --budget >= 21 for full coverage)";
+    let upfront = format!("warning: {coverage}");
+    assert_eq!(r_strict.status.code(), Some(1), "{strict_err}");
+    assert!(strict_err.lines().any(|line| line == upfront), "{strict_err}");
+    assert!(
+        strict_err.lines().any(|line| !line.starts_with("warning: ") && line.contains(coverage)),
+        "{strict_err}"
+    );
+    assert!(!strict_err.contains("capped contrastive probing"), "{strict_err}");
+    assert!(!strict_out.join("edits.json").try_exists().unwrap());
+
     for (budget, kept) in [("10", 0), ("19", 4)] {
         let r_trunc_fail = run_wsp(&[
             "edit",
@@ -557,6 +585,31 @@ fn locator_t0_multirecord_5bucket_collinearity_and_e2e_cli() {
         "{\"pos_tokens\":[15,14,13,12,11,10],\"pos_span\":[0,3],\"neg_tokens\":[15,14,13,2,3,4],\"neg_span\":[3,6]}\n",
     )
     .unwrap();
+
+    let looped_out = dir.join("looped_out");
+    let r_looped = run_wsp(&[
+        "edit",
+        "--model",
+        path.to_str().unwrap(),
+        "--contrastive-spans",
+        paired_5.to_str().unwrap(),
+        "--target",
+        "attention",
+        "--layer",
+        "2",
+        "--out",
+        looped_out.to_str().unwrap(),
+        "--cpu",
+    ]);
+    let looped_err = String::from_utf8_lossy(&r_looped.stderr);
+    assert_eq!(r_looped.status.code(), Some(1), "{looped_err}");
+    assert!(
+        looped_err.contains(
+            "refusing --layer 2 inside 3x-looped core L2..L3; target unlooped coda L4..L5 or pass --allow-looped-layer"
+        ),
+        "{looped_err}"
+    );
+    assert!(!looped_out.join("edits.json").try_exists().unwrap());
 
     let out_e2e = dir.join("out_e2e");
     let r_e2e = run_wsp(&[
