@@ -29,6 +29,14 @@ struct DpoAccum {
     params: crate::array::NodeIds,
 }
 
+/// Whether `DpoTrainer` must take the sequential chosen-then-rejected backward path so
+/// activation-checkpointed and looped shared-leaf models share one leaf reduction tree (`0-ULP`).
+pub(super) fn requires_sequential_backward(model: &LlamaModel) -> bool {
+    model.checkpoint_every > 0
+        || model.nanbeige.is_some_and(|nb| nb.loops > 1)
+        || model.inkling2.as_ref().is_some_and(|ik| ik.config.loop_cfg.as_ref().is_some_and(|lc| lc.num_passes > 1))
+}
+
 /// AdamW preference trainer supporting single-pair (`step_pair`), batched (`step_batch`), and
 /// gradient-accumulated (`accumulate` + `apply`, or `step_accum`) updates across DPO, SimPO, and ORPO.
 pub struct DpoTrainer {
@@ -325,14 +333,15 @@ impl DpoTrainer {
         let rewards_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
         let cfg = self.config;
         let step = self.dropout_step;
-        if model.checkpoint_every > 0 || model.nanbeige.is_some_and(|nb| nb.loops > 1) {
+        if requires_sequential_backward(model) {
             // Sequential chosen-then-rejected backward (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §4):
             // (a) forward-only NLL sums (no boundaries saved), (b) scalar-only objective backward
             // for `(g_w, g_l)` (`F32 [B]` each), (c) chosen `vjp` with `g_w` evaluated deepest-layer
             // first (drops the chosen boundaries), (d) rejected `vjp` with `g_l`, summing in the
             // same leaf add order as `grad.rs::backward` (0-ULP vs the joint path). Looped
-            // shared-leaf models (`nanbeige.loops > 1`) always take this path so `ck = 0, 1, 2`
-            // share the exact same leaf reduction tree (`(g_{l,1}+g_{l,0})+(g_{w,1}+g_{w,0})`).
+            // shared-leaf models (`nanbeige.loops > 1`, `inkling2.loop_cfg.num_passes > 1`) always
+            // take this path so `ck = 0, 1, 2` share the exact same leaf reduction tree
+            // (`(g_{l,1}+g_{l,0})+(g_{w,1}+g_{w,0})`).
             let (nll_w, nll_l) = pair_nll_sums(model, batch, Some((step, mb_idx)))?;
             crate::eval(&[&nll_w, &nll_l])?;
             let (loss_sum, d_nlls) = value_and_grad(
