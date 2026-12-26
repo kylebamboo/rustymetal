@@ -610,7 +610,7 @@ fn dpo_cli_checks_dynamic_ntk_schedule_before_accessing_cache() {
     assert!(!out.exists());
 
     fs::write(&cache, b"invalid existing cache").unwrap();
-    let (ok, log) = run("2", &[]);
+    let (ok, log) = run("2", &["--allow-base-ref"]);
     assert!(!ok && log.contains(refusal), "{log}");
     assert_eq!(fs::read(&cache).unwrap(), b"invalid existing cache");
     fs::remove_file(&cache).unwrap();
