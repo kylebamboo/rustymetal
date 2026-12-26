@@ -1,5 +1,6 @@
 //! Lazy graph operations and CPU/Metal dispatch for sealed KV.
 
+use super::super::dyadic::metal_ops;
 use super::u32_of;
 use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
@@ -107,6 +108,9 @@ pub(crate) fn run_cpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
 ) -> Result<Vec<u32>> {
+    if matches!(prim, Prim::KvSealedAttention(_)) && inputs.len() == metal_ops::INPUT_COUNT {
+        return Err(Error::Unsupported("dyadic sparse Metal decode requires a GPU".into()));
+    }
     let views = inputs
         .iter()
         .zip(ins)
@@ -279,7 +283,7 @@ fn sealed_attention_threads(fast: bool, d: usize, tq: usize) -> usize {
 const SEALED_MERGE_THREADS: usize = 128;
 const SEALED_MERGE_ROWS: usize = SEALED_MERGE_THREADS / 32;
 
-fn check_sealed_threads(name: &str, threads: usize, max_threads: usize) -> Result<()> {
+pub(in crate::kvcache::tq4) fn check_sealed_threads(name: &str, threads: usize, max_threads: usize) -> Result<()> {
     if threads > max_threads {
         return Err(Error::Unsupported(format!(
             "{name}: {threads} threads per threadgroup, pipeline max {max_threads}"
@@ -360,6 +364,9 @@ pub(crate) fn encode_gpu(
                 || inputs[9].shape()[2] != capacities[1] || capacities[0] / SEAL_ROWS != capacities[1]
             {
                 return Err(Error::Internal("sealed KV K/V capacities disagree".into()));
+            }
+            if inputs.len() == metal_ops::INPUT_COUNT {
+                return metal_ops::encode((ctx, enc), p, inputs, ins, out, capacities);
             }
             let kv = &inputs[1];
             let suffix = crate::kvcache::store::kernel_dt(x.dtype(), kv.dtype());

@@ -79,6 +79,14 @@ impl KvCacheConfig {
     }
 
     pub fn validate(&self, head_dim: usize) -> Result<()> {
+        if let Some(config) = self.dyadic_sparse {
+            if config.top_k == 0 {
+                return Err(invalid("dyadic sparse top_k must be >= 1".into()));
+            }
+            if !self.quant.is_some_and(KvQuant::is_sealed) {
+                return Err(invalid("dyadic sparse attention requires sealed KV quantization".into()));
+            }
+        }
         if self.window == Some(0) {
             return Err(invalid("KV window must be at least 1".into()));
         }
@@ -194,7 +202,7 @@ impl KvCacheConfig {
             Some(q) if q.is_tq4() || q.is_sealed() || q == KvQuant::Auto => None,
             other => other,
         };
-        Self { quant, tq4_protect_boundaries: false, ..*self }
+        Self { quant, tq4_protect_boundaries: false, dyadic_sparse: None, ..*self }
     }
 
     /// The dtype of a stored K or V value under `act` activations (unquantised cache).

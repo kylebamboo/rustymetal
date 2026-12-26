@@ -183,7 +183,7 @@ The model attention path continues to use its existing dispatch, with
   `sin(m*theta/2)/(m*sin(theta/2))`, with unity for `m <= 1` or
   `abs(m*theta) < 1e-7`. Each summary contributes a softmax mass of
   `m * exp(logit - max)`. Its scaled score includes
-  `min(delta_max, sum(q_rel^2 * max(M2/m, 0))/(2*D))` (unit variance gain),
+  `min(delta_max, (0.5 * scale^2) * sum(q_rel^2 * max(M2/m, 0)))` (unit variance gain),
   with `delta_max = 8` by default. Values and value means stay unrotated.
 - The same low-frequency pair mask (`theta * 63 < pi/2`) and signed H64 transform
   apply to keys and queries. Packed sign agreement uses the maximum signed dot across
@@ -199,6 +199,34 @@ residual mass and matches explicit full-context F32 attention on the same
 reconstructed rows to `< 1e-5`. The phase damping fixture reduces phase error by
 more than 5x. The metadata budget for 36 layers, 8 KV heads, head dimension 128,
 and 2048 sealed blocks is at most 16 MiB. The sealed T2 contract above still applies.
+
+### Dyadic-Welford sparse sealed KV (T1 Metal decode)
+
+The opt-in `DyadicLayerState::try_decode_metal` API consumes committed GPU
+sealed planes. Model-forward and CLI wiring are separate from this API. It
+uses the caller's attention scale for both the
+score and the `0.5 * scale^2` variance factor. The T0 convenience entry point
+uses `rsqrt(D)`; its scaled entry point uses the caller's scale. Both consume
+pre-RoPE queries and the same physical positions, sealed block IDs, and
+sequence-owned metadata.
+
+The Metal schedule uses an F32 scale and mass per query head and at most 17
+active summary nodes. Each SIMD group owns one H64 block of channels, with
+two channels per lane. Rotary phases use precise Metal sine and cosine. Selected packed
+keys score against the query at its physical position, equivalently to relative
+RoPE against pre-RoPE keys. It keeps V means and dyadic summary values in the
+unrotated accumulator and packed V residuals in the H64 accumulator. After
+streaming each node's selected intersection, it subtracts those moments in
+registers. A completely selected node contributes no summary. The final
+output inverse-transforms the packed V accumulator once. Any active non-finite
+operand or score poisons that query row with the dtype's canonical NaN.
+
+The T1-to-T0 maximum absolute bounds are `1e-4` F32, `1e-3` F16, and
+`1e-2` BF16. Full selection has the same F32 and F16 bounds against dense
+sealed T1. All pipelines require zero register spill and at most 32 KiB
+threadgroup memory. The sparse cache config requires a positive block budget,
+sealed KV, and Fast execution. Default sealed dispatch keeps its existing FP
+contract.
 
 ### Persisted GLM-5 DSA indexer keys
 

@@ -1,6 +1,9 @@
 //! CPU reference for sparse attention over committed sealed KV planes.
 
 mod attention;
+pub(super) mod metal_ops;
+#[cfg(test)]
+mod metal_tests;
 mod moments;
 mod routing;
 #[cfg(test)]
@@ -87,4 +90,13 @@ impl DyadicLayerState {
     fn block_start(block: usize) -> usize {
         SINK_ROWS + block * SEAL_ROWS
     }
+}
+
+fn check_scale(scale: f32) -> Result<()> {
+    if !scale.is_finite() || scale < 0.0 || !reference::ops::mul(scale, scale).is_finite() {
+        return Err(Error::InvalidArgument(
+            "dyadic attention scale must be finite, nonnegative, and squareable".into(),
+        ));
+    }
+    Ok(())
 }

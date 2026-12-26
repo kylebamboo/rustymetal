@@ -68,19 +68,34 @@ pub(super) fn dirichlet(mass: usize, theta: f32) -> f32 {
     div(s as f32, mul(mass as f32, den as f32))
 }
 
-struct Rows<'a> {
-    k: &'a SealedPlane,
-    v: &'a SealedPlane,
+pub(super) struct Rows<'a> {
+    pub(super) k: &'a SealedPlane,
+    pub(super) v: &'a SealedPlane,
     layer: u32,
 }
 
 impl<'a> Rows<'a> {
-    fn new(state: &DyadicLayerState, k: &'a KvPlane, v: &'a KvPlane, len: usize) -> Result<Self> {
-        let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (k, v) else {
-            return Err(Error::Unsupported("dyadic attention requires CPU sealed KV planes".into()));
+    pub(super) fn new(
+        state: &DyadicLayerState,
+        k: &'a KvPlane,
+        v: &'a KvPlane,
+        len: usize,
+        device: Device,
+    ) -> Result<Self> {
+        let unsupported = || {
+            Error::Unsupported(
+                match device {
+                    Device::Cpu => "dyadic attention requires CPU sealed KV planes",
+                    Device::Gpu => "dyadic attention requires GPU sealed KV planes",
+                }
+                .into(),
+            )
         };
-        if k.sinks.device() != Device::Cpu || v.sinks.device() != Device::Cpu {
-            return Err(Error::Unsupported("dyadic attention requires CPU sealed KV planes".into()));
+        let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (k, v) else {
+            return Err(unsupported());
+        };
+        if k.sinks.device() != device || v.sinks.device() != device {
+            return Err(unsupported());
         }
         if k.sealed_len != v.sealed_len
             || k.tail_len != v.tail_len
@@ -101,14 +116,20 @@ impl<'a> Rows<'a> {
         Ok((read(self.k)?, read(self.v)?))
     }
 
-    fn block(&self, head: usize, block: usize, rope: &DyadicRope) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn block(
+        &self,
+        head: usize,
+        block: usize,
+        rope: &DyadicRope,
+        reject_nonfinite: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let mut k = reconstruct(self.k, self.layer, head, block, false)?;
         let v = reconstruct(self.v, self.layer, head, block, true)?;
         let start = DyadicLayerState::block_start(block);
         for (j, k) in k.chunks_exact_mut(rope.dim).enumerate() {
             rope.rotate(k, -((start + j) as f32));
         }
-        if k.iter().chain(&v).any(|x| !x.is_finite()) {
+        if reject_nonfinite && k.iter().chain(&v).any(|x| !x.is_finite()) {
             return Err(Error::InvalidArgument("dyadic sealed rows must be finite".into()));
         }
         Ok((k, v))
@@ -192,7 +213,7 @@ impl DecodeHead<'_> {
                 .iter()
                 .zip(variance)
                 .fold(0.0, |sum, (&q, &m2)| fma(mul(q, q), div(m2.max(0.0), mass as f32), sum));
-            let delta = mul(div(0.5, dim as f32), variance_sum).clamp(0.0, self.delta_max);
+            let delta = mul(mul(0.5, mul(self.scale, self.scale)), variance_sum).clamp(0.0, self.delta_max);
             acc.push(add(mul(dot, self.scale), delta), mass, value)?;
         }
         Ok(())
@@ -222,7 +243,7 @@ impl DecodeHead<'_> {
 }
 
 impl DyadicLayerState {
-    fn sync(&mut self, rows: &Rows<'_>, blocks: usize) -> Result<()> {
+    pub(super) fn sync(&mut self, rows: &Rows<'_>, blocks: usize, reject_nonfinite: bool) -> Result<()> {
         let old = self.sketches.blocks();
         if old > blocks {
             return Err(Error::InvalidArgument("dyadic sealed prefix moved backwards".into()));
@@ -233,7 +254,7 @@ impl DyadicLayerState {
             let mut heads = Vec::with_capacity(self.routes.len());
             let mut words = Vec::new();
             for head in 0..self.routes.len() {
-                let (k, v) = rows.block(head, block, &self.rope)?;
+                let (k, v) = rows.block(head, block, &self.rope, reject_nonfinite)?;
                 let mut m = Moments::empty(dim);
                 for (j, (k, v)) in k.chunks_exact(dim).zip(v.chunks_exact(dim)).enumerate() {
                     m.push((start + j) as f32, k, v);
@@ -251,8 +272,21 @@ impl DyadicLayerState {
     /// F32 pre-RoPE rows in GQA head order. The result uses that same head order.
     /// The caller supplies a monotonically extended sealed prefix from this layer.
     pub fn try_decode(&mut self, k: &KvPlane, v: &KvPlane, position: u32, queries: &[f32]) -> Result<Vec<f32>> {
+        self.try_decode_scaled(k, v, position, queries, rsqrt(self.rope.dim as f32))
+    }
+
+    /// Decode with the caller's attention scale, including its square in the variance correction.
+    pub fn try_decode_scaled(
+        &mut self,
+        k: &KvPlane,
+        v: &KvPlane,
+        position: u32,
+        queries: &[f32],
+        scale: f32,
+    ) -> Result<Vec<f32>> {
+        super::check_scale(scale)?;
         let len = position as usize + 1;
-        let rows = Rows::new(self, k, v, len)?;
+        let rows = Rows::new(self, k, v, len, Device::Cpu)?;
         self.rope.check_position(position)?;
         let dim = self.rope.dim;
         let heads = self.routes.len();
@@ -260,7 +294,7 @@ impl DyadicLayerState {
             return Err(Error::InvalidArgument("dyadic attention requires finite F32 GQA queries".into()));
         }
         let blocks = rows.k.sealed_len / SEAL_ROWS;
-        self.sync(&rows, blocks)?;
+        self.sync(&rows, blocks, true)?;
         let mut routes = Vec::with_capacity(heads);
         let mut result = Vec::with_capacity(queries.len());
         for (head, queries) in queries.chunks_exact(queries.len() / heads).enumerate() {
@@ -269,7 +303,7 @@ impl DyadicLayerState {
             let mut decode = DecodeHead {
                 rope: &self.rope,
                 position,
-                scale: rsqrt(dim as f32),
+                scale,
                 delta_max: self.config.delta_max(),
                 queries,
                 acc: queries.chunks_exact(dim).map(|_| Softmax::new(dim)).collect(),
@@ -283,7 +317,7 @@ impl DyadicLayerState {
                 remaining = rest;
                 let mut removed = Moments::empty(dim);
                 for &block in in_node {
-                    let (k, v) = rows.block(head, block, &self.rope)?;
+                    let (k, v) = rows.block(head, block, &self.rope, true)?;
                     let start = Self::block_start(block);
                     for (j, (k, v)) in k.chunks_exact(dim).zip(v.chunks_exact(dim)).enumerate() {
                         let pos = (start + j) as f32;
