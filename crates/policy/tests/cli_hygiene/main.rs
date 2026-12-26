@@ -281,6 +281,8 @@ fn cli_help_documents_every_parsed_long_flag() {
     let wsp_cache = read_rel("crates/rustymetal/examples/wsp_cache_prelude.rs");
     let daemon_code = non_test_code(&read_rel("crates/rustymetal/src/bin/cli/daemon.rs"));
     let launch_code = non_test_code(&read_rel("crates/rustymetal/src/bin/cli/launch.rs"));
+    let quantize = read_rel("crates/rustymetal/examples/quantize.rs");
+    let hf_to_gguf = read_rel("crates/rustymetal/src/bin/cli/hf_to_gguf.rs");
     let tune_src = read_rel("crates/rustymetal/src/bin/cli/tune/mod.rs");
 
     let launch_help = extract_help_consts(&launch_code, &["LAUNCH_HELP"]);
@@ -314,6 +316,8 @@ fn cli_help_documents_every_parsed_long_flag() {
         ("disconnect", &[extract_fn_body(&launch_code, "run_disconnect_cli")], disconnect_help, &[]),
         ("launch/disconnect", &[&launch_code],
          extract_help_consts(&launch_code, &["LAUNCH_HELP", "DISCONNECT_HELP"]), &[]),
+        ("quantize", &[&quantize], extract_help_consts(&non_test_code(&quantize), &["HELP"]), &[]),
+        ("hf-to-gguf", &[&hf_to_gguf], extract_help_consts(&non_test_code(&hf_to_gguf), &["HELP"]), &[]),
         ("tune", &[&tune_src], extract_help_consts(&non_test_code(&tune_src), &["HELP"]), &[]),
     ];
 

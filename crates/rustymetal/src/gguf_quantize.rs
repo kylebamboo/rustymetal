@@ -1,6 +1,6 @@
 //! Quantise a dense GGUF model (F32/F16/BF16 tensors), or a Hugging Face safetensors directory
 //! converted on the fly ([`HfSource`]), to Q8_0, Q6_K, Q5_K_M/S, Q4_K_M/S, Q3_K_L/M/S,
-//! Q2_K/Q2_K_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0 or MXFP4_MOE, optionally with an importance
+//! Q2_K/Q2_K_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0, MXFP4_MOE or NVFP4, optionally with an importance
 //! matrix and per-tensor type overrides.
 //!
 //! The per-row encoder is `reference::gguf_quant` (pinned in `docs/FP_CONTRACT.md`,
@@ -21,6 +21,7 @@ use reference::gguf::GgufFormat;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod nvfp4;
 mod plan;
 mod regex;
 mod source;
@@ -83,6 +84,8 @@ pub enum QuantType {
     /// The GGUF reference's MXFP4_MOE (`ftype = 38`): 3-D expert tensors MXFP4, every other
     /// quantisable tensor (the output included) Q8_0.
     MXFP4MoE,
+    /// Two-level NVFP4 with an F32 companion scale per matrix (file type 39).
+    NVFP4,
 }
 
 impl QuantType {
@@ -97,6 +100,7 @@ impl QuantType {
             "q4_k_s" => Some(QuantType::Q4KS),
             "q3_k_l" => Some(QuantType::Q3KL),
             "mxfp4_moe" => Some(QuantType::MXFP4MoE),
+            "nvfp4" => Some(QuantType::NVFP4),
             "q2_k_pure" => Some(QuantType::Q2KPure),
             "q2_k_s" => Some(QuantType::Q2KS),
             "q2_k" | "q2_k_m" => Some(QuantType::Q2K),
@@ -125,6 +129,7 @@ impl QuantType {
             QuantType::Q3KL => 13,
             QuantType::Q4KS => 14,
             QuantType::MXFP4MoE => 38,
+            QuantType::NVFP4 => 39,
             QuantType::Q8_0 => 7,
             QuantType::Q5_0 => 8,
             QuantType::Q5_1 => 9,
@@ -147,6 +152,7 @@ impl QuantType {
             QuantType::Q4_0 => GgmlType::Q4_0,
             QuantType::Q4_1 => GgmlType::Q4_1,
             QuantType::MXFP4MoE => GgmlType::MXFP4,
+            QuantType::NVFP4 => GgmlType::NVFP4,
             QuantType::Q5_0 => GgmlType::Q5_0,
             QuantType::Q5_1 => GgmlType::Q5_1,
             QuantType::Q2KPure | QuantType::Q2KS | QuantType::Q2K => GgmlType::Q2_K,
@@ -374,6 +380,17 @@ fn encode_rows(
     Ok(out)
 }
 
+// Budget the encoded slab, input and f32 staging, including worker output copies.
+const SLAB_BUDGET: usize = 1536 * 1024 * 1024;
+
+fn uses_imatrix(ty: GgmlType) -> bool {
+    matches!(
+        ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+            | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q4_1
+            | GgmlType::IQ4_NL | GgmlType::IQ4_XS
+    )
+}
+
 /// The importance weights the reference quantiser uses for tensor `t`.
 fn tensor_weights<'a>(values: &'a BTreeMap<String, Vec<f32>>, t: &TensorInfo) -> Result<Option<&'a [f32]>> {
     let Some(v) = values.get(&t.name) else { return Ok(None) };
@@ -391,6 +408,7 @@ fn tensor_weights<'a>(values: &'a BTreeMap<String, Vec<f32>>, t: &TensorInfo) ->
 /// report) in [`reference_order`]: [`quantize`] on the opened file.
 pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &QuantizeOptions) -> Result<Vec<TensorReport>> {
     let _end = crate::gguf_write::InterruptScope::enter();
+    opts.overrides.validate_imatrix(qt, opts.imatrix.is_some())?;
     crate::gguf_write::check_output(output)?;
     quantize(&source::DiskGguf::open(input)?, output, qt, opts)
 }
@@ -403,18 +421,15 @@ pub fn quantize_gguf(input: &Path, output: &Path, qt: QuantType, opts: &Quantize
 pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType, opts: &QuantizeOptions) -> Result<Vec<TensorReport>> {
     // a stop requested before the call is honoured; whatever the outcome, none outlives the run
     let _end = crate::gguf_write::InterruptScope::enter();
-    let out = crate::gguf_write::ReplacingFile::create(output)?;
-    // never truncate an input (inputs are memory-mapped: a truncated mapping faults on read)
-    if src.input_files().iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
-        return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
-    }
+    opts.overrides.validate_imatrix(qt, opts.imatrix.is_some())?;
+    crate::gguf_write::check_output(output)?;
     if opts.ple_export != PleExportMode::PleOnly {
         check_required(src)?;
     }
     let types = if opts.ple_export == PleExportMode::PleOnly {
         plan_ple_only(src, qt, &opts.overrides)?
     } else {
-        plan_overridden(src, qt, opts.imatrix.is_some(), &opts.overrides)?
+        plan::plan_overridden_filtered(src, qt, opts.imatrix.is_some(), &opts.overrides, opts.ple_export == PleExportMode::NoPle)?
     };
     let values = match &opts.imatrix {
         Some(im) => {
@@ -446,15 +461,32 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
             "quantize --ple-only: input contains no PLE table tensors".into(),
         ));
     }
-    let specs: Vec<TensorSpec> = order.iter().map(|&i| TensorSpec { name: src.tensors()[i].name.clone(), ty: types[i], dims: src.tensors()[i].dims.clone() }).collect();
+    let companions = nvfp4::validate_nvfp4_plan(src, &order, &types)?;
+    let mut specs = Vec::with_capacity(order.len());
+    for (&i, companion) in order.iter().zip(&companions) {
+        if let Some(companion) = companion {
+            specs.push(companion.spec.clone());
+        }
+        let t = &src.tensors()[i];
+        specs.push(TensorSpec { name: t.name.clone(), ty: types[i], dims: t.dims.clone() });
+    }
+    let out = crate::gguf_write::ReplacingFile::create(output)?;
+    // never truncate an input (inputs are memory-mapped: a truncated mapping faults on read)
+    if src.input_files().iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
+        return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
+    }
     // written beside `output` and renamed over it on success: a failure midway (a conversion
     // error in a streamed tensor, a full disk) leaves an existing `output` as it was
     out.finish(|file| {
         // the header layout of the pinned reference quantiser (llama.cpp 1.2.0)
         let mut w = GgufWriter::new_padded(std::io::BufWriter::new(file), &md, specs)?;
         let mut report = Vec::with_capacity(types.len());
-        for &i in &order {
+        for (&i, companion) in order.iter().zip(&companions) {
             crate::gguf_write::check_interrupt()?;
+            if let Some(companion) = companion {
+                companion.write(src, i, opts.threads, &mut w, &mut report)?;
+                continue;
+            }
             let (t, ty) = (&src.tensors()[i], types[i]);
             let row_bytes = t.row_bytes().max(1);
             if !t.nbytes.is_multiple_of(row_bytes) {
@@ -462,8 +494,6 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
             }
             let total_rows = t.nbytes / row_bytes;
             let k = t.dims[0];
-            // Budget the encoded slab, input and f32 staging, including worker output copies.
-            const SLAB_BUDGET: usize = 1536 * 1024 * 1024;
             let slab_rows = if t.dims.len() == 3 {
                 let row_budget = k.saturating_mul(24).max(1);
                 if row_budget > SLAB_BUDGET {
@@ -474,12 +504,7 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
                 total_rows
             };
             let weights = if ty == t.ty { None } else { tensor_weights(&values, t)? };
-            let weighted = weights.is_some()
-                && matches!(
-                    ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
-                        | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q4_1
-                        | GgmlType::IQ4_NL | GgmlType::IQ4_XS
-                );
+            let weighted = weights.is_some() && uses_imatrix(ty);
             let nbytes = w.begin_tensor()?;
             let mut first_row = 0;
             src.visit_tensor_slabs(i, slab_rows.max(1), &mut |raw| {

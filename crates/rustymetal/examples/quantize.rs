@@ -1,7 +1,7 @@
 //! Quantise a dense, hybrid or MoE model on the CPU, from a GGUF file or a Hugging Face
 //! safetensors directory, to any type `--help` lists: the K-quant mixes (`q2_k*`, `q3_k_s/m/l`,
 //! `q4_k_s/m`, `q5_k_s/m`), the `*_pure` single types, `iq4_nl`, `iq4_xs`, `q6_k`, `q8_0`, the
-//! legacy `q4_0/q4_1/q5_0/q5_1`, `mxfp4_moe`, or a plain `f16|bf16|f32` conversion.
+//! legacy `q4_0/q4_1/q5_0/q5_1`, `mxfp4_moe`, `nvfp4`, or a plain `f16|bf16|f32` conversion.
 //!
 //! cargo run --release -p rustymetal --example quantize -- --type TYPE --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]
 //!
@@ -59,7 +59,7 @@ usage:
   rustymetal quantize --type <TYPE> --input <model.gguf|hf-dir> --output <out.gguf> [OPTIONS]
 
 options:
-  --type TYPE              q4_k_m (q4_k) | q4_k_s | q4_k_pure | q5_k_m (q5_k) | q5_k_s | q5_k_pure | q3_k_l | q3_k_m (q3_k) | q3_k_s | q3_k_pure | q2_k (q2_k_m) | q2_k_s | q2_k_pure | iq4_nl | iq4_nl_pure | iq4_xs | iq4_xs_pure | q6_k | q8_0 | q5_1 | q5_0 | q4_1 | q4_0 | mxfp4_moe | bf16 | f16 | f32 (required)
+  --type TYPE              q4_k_m (q4_k) | q4_k_s | q4_k_pure | q5_k_m (q5_k) | q5_k_s | q5_k_pure | q3_k_l | q3_k_m (q3_k) | q3_k_s | q3_k_pure | q2_k (q2_k_m) | q2_k_s | q2_k_pure | iq4_nl | iq4_nl_pure | iq4_xs | iq4_xs_pure | q6_k | q8_0 | q5_1 | q5_0 | q4_1 | q4_0 | mxfp4_moe | nvfp4 | bf16 | f16 | f32 (required)
   --input PATH             Dense/hybrid/MoE (.gguf or HF safetensors directory) input model (required)
   --output FILE.gguf       Output .gguf path (required; refuses in-place overwrite)
   --imatrix FILE           Optional rustymetal / reference imatrix (.gguf or legacy .dat) importance matrix (quant types only)
@@ -84,7 +84,7 @@ pub fn run_cli(raw_args: Vec<String>) {
     }
     let usage = || -> ! {
         eprintln!(
-            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_1|q4_0|q4_k_s|q3_k_l|mxfp4_moe|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T] [--no-ple | --ple-only]\n\
+            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_1|q4_0|q4_k_s|q3_k_l|mxfp4_moe|nvfp4|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T] [--no-ple | --ple-only]\n\
              --name NAME: general.name for a directory input. Without it the name comes from the model card, \
              config.json `_name_or_path`, or the directory name as given (as the reference converter does: \
              `--input .` gives none; pass --name or the directory's real path)"
@@ -94,17 +94,23 @@ pub fn run_cli(raw_args: Vec<String>) {
     let (mut ty, mut input, mut output, mut name, mut pre) = (None, None, None, None, None);
     let (mut no_ple, mut ple_only) = (false, false);
     let mut opts = QuantizeOptions::default();
+    let mut imatrix_path = None;
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
-        let mut val = || args.next().unwrap_or_else(|| usage());
-        match a.as_str() {
+        let (flag, inline) = a.split_once('=').map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
+        let mut val = || match inline {
+            Some("") => usage(),
+            Some(v) => v.to_owned(),
+            None => args.next().unwrap_or_else(|| usage()),
+        };
+        match flag {
             "--type" => ty = Some(val().to_ascii_lowercase()),
             "--input" => input = Some(PathBuf::from(val())),
             "--output" => output = Some(PathBuf::from(val())),
             "--name" => name = Some(val()),
             "--pre" => pre = Some(val()),
-            "--no-ple" => no_ple = true,
-            "--ple-only" => ple_only = true,
+            "--no-ple" if inline.is_none() => no_ple = true,
+            "--ple-only" if inline.is_none() => ple_only = true,
             "--threads" => opts.threads = val().parse().ok().filter(|&n| n > 0).unwrap_or_else(|| usage()),
             "--tensor-type" => opts.overrides.push_tensor_type(&val()).unwrap_or_else(|e| fail(e)),
             "--tensor-type-file" => {
@@ -114,15 +120,10 @@ pub fn run_cli(raw_args: Vec<String>) {
                     opts.overrides.push_tensor_type(a).unwrap_or_else(|e| fail(e));
                 }
             }
-            "--leave-output-tensor" => opts.overrides.leave_output_tensor = true,
+            "--leave-output-tensor" if inline.is_none() => opts.overrides.leave_output_tensor = true,
             "--output-tensor-type" => opts.overrides.output_tensor_type = Some(parse_ggml_type(&val()).unwrap_or_else(|e| fail(e))),
             "--token-embedding-type" => opts.overrides.token_embedding_type = Some(parse_ggml_type(&val()).unwrap_or_else(|e| fail(e))),
-            "--imatrix" => {
-                let path = val();
-                let im = QuantImatrix::open(&path).unwrap_or_else(|e| fail(e));
-                println!("imatrix {path}: {} entries, {} chunks, datasets {:?}", im.imatrix.quant_weights().len(), im.imatrix.chunk_count, im.imatrix.datasets);
-                opts.imatrix = Some(im);
-            }
+            "--imatrix" => imatrix_path = Some(val()),
             _ => usage(),
         }
     }
@@ -136,6 +137,19 @@ pub fn run_cli(raw_args: Vec<String>) {
         _ => PleExportMode::All,
     };
     let (Some(ty), Some(input), Some(output)) = (ty, input, output) else { usage() };
+    let quant_type = QuantType::parse(&ty);
+    if let Some(qt) = quant_type
+        && let Err(rustymetal::Error::InvalidArgument(message)) =
+            opts.overrides.validate_imatrix(qt, imatrix_path.is_some())
+    {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+    if let Some(path) = imatrix_path {
+        let im = QuantImatrix::open(&path).unwrap_or_else(|e| fail(e));
+        println!("imatrix {path}: {} entries, {} chunks, datasets {:?}", im.imatrix.quant_weights().len(), im.imatrix.chunk_count, im.imatrix.datasets);
+        opts.imatrix = Some(im);
+    }
     // a directory, a path ending in '/', a missing directory or a file we may not write is
     // refused before any model is read
     rustymetal::gguf_write::check_output(&output).unwrap_or_else(|e| fail(e));
@@ -157,7 +171,7 @@ pub fn run_cli(raw_args: Vec<String>) {
             println!("converted {} tensors from {} ({}) in {:.1} s", plan.len(), input.display(), outtype.name(), t0.elapsed().as_secs_f64());
             return;
         }
-        let qt = QuantType::parse(&ty).unwrap_or_else(|| usage());
+        let qt = quant_type.unwrap_or_else(|| usage());
         let outtype = lossless_outtype(&input).unwrap_or_else(|e| fail(e));
         let src = HfSource::open(&input, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None, ple_export: opts.ple_export }).unwrap_or_else(|e| fail(e));
         println!("converting {} ({}) while quantising", input.display(), outtype.name());
@@ -176,20 +190,27 @@ pub fn run_cli(raw_args: Vec<String>) {
         }
         fail("--type f16/bf16/f32 converts a Hugging Face directory; a GGUF input needs a quantised type");
     }
-    let qt = QuantType::parse(&ty).unwrap_or_else(|| usage());
+    let qt = quant_type.unwrap_or_else(|| usage());
     report(quantize_gguf(&input, &output, qt, &opts).unwrap_or_else(|e| fail_run(e)), t0);
 }
 
 fn report(report: Vec<rustymetal::gguf_quantize::TensorReport>, t0: Instant) {
-    let (mut n_in, mut n_out) = (0usize, 0usize);
+    let companions: std::collections::BTreeSet<_> = report.iter()
+        .filter(|r| r.to == GgmlType::NVFP4 && r.from != r.to)
+        .filter_map(|r| r.name.strip_suffix(".weight"))
+        .collect();
+    let (mut n_in, mut n_out, mut copied) = (0usize, 0usize, 0usize);
     for r in &report {
         n_out += r.nbytes;
+        if r.name.strip_suffix(".scale").is_some_and(|base| companions.contains(base)) {
+            continue;
+        }
+        copied += usize::from(r.from == r.to);
         n_in += r.dims.iter().product::<usize>() / r.from.block_size() * r.from.type_size();
         if r.from != r.to {
             println!("{:<36} {:>16} {:>5} -> {:<5}{}", r.name, format!("{:?}", r.dims), r.from.name(), r.to.name(), if r.imatrix { " (imatrix)" } else { "" });
         }
     }
-    let copied = report.iter().filter(|r| r.from == r.to).count();
     println!(
         "{} tensors ({} copied unchanged), {:.1} MiB -> {:.1} MiB in {:.1} s",
         report.len(),

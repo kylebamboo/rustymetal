@@ -21,6 +21,7 @@ use crate::gguf::GgufFormat;
 use crate::ops::ieee::{add, div, fma, mul, round, sqrt, sub};
 
 mod lowbit;
+mod nvfp4_scaled;
 mod mxfp4;
 mod q2_iq4;
 mod q3_legacy;
@@ -28,6 +29,7 @@ mod weighted;
 #[cfg(test)]
 mod tests;
 
+pub use nvfp4_scaled::{encode_nvfp4_scaled, nvfp4_slice_scale};
 pub use lowbit::{quantize_nvfp4, quantize_ptq1_0, quantize_q1_0, quantize_q2_0};
 pub use mxfp4::quantize_mxfp4;
 pub use q2_iq4::{quantize_iq4_nl, quantize_iq4_xs, quantize_q2_k};

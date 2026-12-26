@@ -384,6 +384,20 @@ Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the t
 | MXFP4 | Read twice E2M1 from the 16-entry `T1_MXFP4` lookup table. Multiply in f32 by `+0.0f` for exponent byte `e < 2` or by `2^(e - 128)` for `e >= 2`, then narrow once to half. Codes `0x0` and `0x8` stage as `0x0000` for every exponent. For `e < 2`, positive entries also stage as `0x0000` and negative entries as `0x8000`. The 32-wide tile caches the second exponent when there are two blocks. |
 | NVFP4 | Use the same nibble decoder. Reload the row's word-0 `f32` `row_scale_2` when `k0 % 256 == 0`. The 32-wide tile caches each 4-byte scale word across both halves of its 64-weight block. Decode the selected byte with `t1_ue4m3_to_f32_half`, multiply by `row_scale_2` in f32, multiply the decoded nibble value by that result in f32, then narrow once to half. |
 
+### Two-level NVFP4 GGUF encoding
+
+`rustymetal quantize` writes a positive F32 companion scale `S` per matrix (one for a
+2-D tensor, one per expert for a 3-D tensor). The maximum absolute finite input in that
+slice determines `S = max(ieee::div(amax, 2688), 2^-126)`. An all-zero slice uses
+`S = 1`. The floor keeps the stored companion scale normal.
+
+Each 16-weight sub-block encodes `ieee::div(amax_sub, ieee::mul(6, S))` in unsigned
+E4M3FN, round to nearest ties to even and saturated to code `0x7e`. The effective
+scale is `ieee::mul(ue4m3_to_f32(code), S)`, where the decoder returns half the
+E4M3FN value. Each E2M1 nibble takes the first code minimizing absolute IEEE
+binary32 error against the source value. Positive and negative zero encode
+identically. This is a separate encoder from the pinned single-level GGUF quantizer.
+
 ### Dedicated Q8_0 and NVFP4 Fast matvecs
 
 The dedicated `qmv` and `qmv_add` paths serve `M == 1`, and the dedicated fused `act` path

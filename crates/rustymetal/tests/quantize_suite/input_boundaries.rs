@@ -281,14 +281,11 @@ fn malformed_type_rules_preserve_prior_rules_and_allow_a_valid_retry() {
         assert!(overrides.tensor_types[0].0.is_match(TENSOR));
         assert_eq!(overrides.tensor_types[0].1, GgmlType::Q8_0);
     }
-    assert!(matches!(
-        overrides.push_tensor_type("attn=nvfp4"),
-        Err(Error::Unsupported(_))
-    ));
-    assert_eq!(overrides.tensor_types.len(), 1);
+    overrides.push_tensor_type("attn=nvfp4").unwrap();
+    assert_eq!(overrides.tensor_types[1].1, GgmlType::NVFP4);
     overrides.push_tensor_type("attn_k=q4_1").unwrap();
-    assert_eq!(overrides.tensor_types.len(), 2);
-    assert_eq!(overrides.tensor_types[1].1, GgmlType::Q4_1);
+    assert_eq!(overrides.tensor_types.len(), 3);
+    assert_eq!(overrides.tensor_types[2].1, GgmlType::Q4_1);
 }
 
 #[test]

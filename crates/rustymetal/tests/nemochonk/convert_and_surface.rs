@@ -159,7 +159,7 @@ fn hf_to_gguf_nemochonk_0ulp_qscale_skip_reorder_and_streaming() {
 
     // 2 trunk blocks: "M*E" -> block 0 = GDP-only, block 1 = MQA + MoE (3 sublayers: 0=M, 1=*, 2=E).
     let (d, vocab, h_mqa, hd_mqa, gdp_h, gdp_dk, gdp_dv, dsa_h, dsa_d, n_exp, latent, ff_exp) =
-        (16usize, 262, 2, 8, 2, 8, 4, 2, 4, 4, 8, 16);
+        (64usize, 262, 2, 8, 2, 8, 4, 2, 4, 4, 64, 64);
     let cfg_json = format!(
         r#"{{
           "model_type": "nemotron_shortcut",
@@ -311,6 +311,16 @@ fn hf_to_gguf_nemochonk_0ulp_qscale_skip_reorder_and_streaming() {
             assert!(slabs > 1);
         }
     }
+
+    use rustymetal::gguf_quantize::{QuantType, QuantizeOptions, quantize, quantize_gguf};
+    let q_hf = crate::tmp_path::TmpPath::new("nemochonk-nvfp4-hf", "gguf");
+    let q_disk = crate::tmp_path::TmpPath::new("nemochonk-nvfp4-disk", "gguf");
+    let one = QuantizeOptions { threads: 1, ..Default::default() };
+    let four = QuantizeOptions { threads: 4, ..Default::default() };
+    let r = quantize(&source, &q_hf, QuantType::NVFP4, &four).unwrap();
+    assert!(r.iter().any(|t| t.name == "blk.1.ffn_up_exps.weight" && t.to == GgmlType::NVFP4));
+    assert_eq!(r, quantize_gguf(&out_gguf, &q_disk, QuantType::NVFP4, &one).unwrap());
+    assert_eq!(std::fs::read(&q_hf).unwrap(), std::fs::read(&q_disk).unwrap());
 
     // Load converted GGUF on both CPU & GPU and verify 0-ULP parity!
     let mc = g.load_model().unwrap();

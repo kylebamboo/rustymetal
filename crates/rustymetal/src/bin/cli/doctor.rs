@@ -185,6 +185,8 @@ pub(crate) fn gguf_file_type_name(ft: u64) -> Option<&'static str> {
         30 => Some("IQ4_XS"),
         31 => Some("IQ1_M"),
         32 => Some("BF16"),
+        38 => Some("MXFP4_MOE"),
+        39 => Some("NVFP4"),
         _ => None,
     }
 }

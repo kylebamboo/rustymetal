@@ -596,3 +596,83 @@ fn nvfp4_and_low_bit_round_trip() {
         }
     }
 }
+
+#[test]
+fn nvfp4_scaled_roundtrips_all_e4m3fn_codes() {
+    use crate::gguf::{KVALUES_MXFP4, ue4m3_to_f32};
+    use crate::ops::ieee::mul;
+    for scale in [1e-4, 1.0, 1e3, f32::MIN_POSITIVE] {
+        for code in 0..=0x7e {
+            let d = mul(ue4m3_to_f32(code), scale);
+            let mut src = [0.0; 64];
+            for (i, x) in src.iter_mut().enumerate() {
+                *x = mul(d, KVALUES_MXFP4[(i % 16 + 1) % 16] as f32);
+            }
+            let mut bytes = [0; 36];
+            encode_nvfp4_scaled(&src, scale, &mut bytes).unwrap();
+            // At the scale floor, IEEE rounding of effective subnormals still preserves the grid.
+            assert_eq!(bytes[..4], [code; 4], "code {code:#x}, scale {scale:e}");
+            for (i, &x) in src.iter().enumerate() {
+                let b = bytes[4 + i / 16 * 8 + i % 8];
+                let nib = if i % 16 < 8 { b & 15 } else { b >> 4 };
+                let want = if x == 0.0 { 0.0 } else { x };
+                assert_eq!(mul(d, KVALUES_MXFP4[nib as usize] as f32).to_bits(), want.to_bits());
+            }
+        }
+    }
+    let mut bytes = [0; 36];
+    let midpoint = 6.0 * (15.0 / 1024.0);
+    encode_nvfp4_scaled(&[midpoint; 64], 1.0, &mut bytes).unwrap();
+    assert_eq!(bytes[..4], [0x08; 4]);
+}
+
+#[test]
+fn nvfp4_scaled_extremes_zero_and_scale_refusals() {
+    use crate::gguf::ue4m3_to_f32;
+    use crate::ops::ieee::mul;
+    let mut out = [255; 36];
+    assert_eq!(nvfp4_slice_scale(0.0).to_bits(), 1.0f32.to_bits());
+    assert_eq!(nvfp4_slice_scale(f32::from_bits(1)).to_bits(), f32::MIN_POSITIVE.to_bits());
+    encode_nvfp4_scaled(&[-0.0; 64], 1.0, &mut out).unwrap();
+    assert_eq!(out, [0; 36]);
+    encode_nvfp4_scaled(&[0.0; 64], 1.0, &mut out).unwrap();
+    assert_eq!(out, [0; 36]);
+
+    let scale = nvfp4_slice_scale(f32::MAX);
+    encode_nvfp4_scaled(&[f32::MAX; 64], scale, &mut out).unwrap();
+    assert_eq!(out[..4], [0x7e; 4]);
+    assert_eq!(out[4..], [0x77; 32]);
+    assert_eq!(mul(12.0, mul(ue4m3_to_f32(0x7e), scale)).to_bits(), f32::MAX.to_bits());
+
+    for scale in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+        assert_eq!(
+            encode_nvfp4_scaled(&[0.0; 64], scale, &mut out).unwrap_err(),
+            format!("nvfp4: scale {scale} must be finite and > 0")
+        );
+    }
+    assert_eq!(
+        encode_nvfp4_scaled(&[0.0; 64], f32::MAX, &mut out).unwrap_err(),
+        format!("nvfp4: scale {:e} overflows encoding range", f32::MAX)
+    );
+}
+
+#[test]
+fn nvfp4_scaled_gaussian_rms_below_point_sixteen() {
+    use crate::gguf::{apply_nvfp4_scales, dequant_f32, repack};
+    let mut rng = Rng::new(0x4e56_f004);
+    let src: Vec<_> = (0..4096).map(|_| {
+        let u = f64::from(rng.uniform(0.001, 1.0));
+        let theta = f64::from(rng.uniform(0.0, 1.0)) * std::f64::consts::TAU;
+        ((-2.0 * u.ln()).sqrt() * theta.cos()) as f32
+    }).collect();
+    let scale = nvfp4_slice_scale(crate::check::max_finite_f32(src.iter().map(|x| x.abs())));
+    let mut bytes = vec![0; src.len() / 64 * 36];
+    encode_nvfp4_scaled(&src, scale, &mut bytes).unwrap();
+    let mut p = repack(GgufFormat::NVFP4, &bytes, 1, src.len()).unwrap();
+    apply_nvfp4_scales(&mut p.meta, 1, src.len(), &[scale]).unwrap();
+    let rms = (src.iter().enumerate().map(|(i, &x)| {
+        let y = dequant_f32(GgufFormat::NVFP4, &p, src.len(), 0, i);
+        (f64::from(x) - f64::from(y)).powi(2)
+    }).sum::<f64>() / src.len() as f64).sqrt();
+    assert!(rms < 0.16, "NVFP4 scaled RMS {rms}");
+}

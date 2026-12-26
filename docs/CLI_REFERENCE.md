@@ -328,7 +328,7 @@ rustymetal full-train --steps 50 --lr 1e-5 --lr-schedule cosine --warmup-steps 5
 
 ## 4. Importance matrices & GGUF quantisation (`rustymetal imatrix` & `rustymetal quantize`)
 
-Moved to [CLI_QUANTIZE.md](CLI_QUANTIZE.md) to keep this file under the size cap: `rustymetal imatrix` (native calibration collector; flags, formats) and `rustymetal quantize` (HF -> GGUF conversion and the `llama-quantize`-identical quantiser; flags, type table, Rust API).
+Moved to [CLI_QUANTIZE.md](CLI_QUANTIZE.md) to keep this file under the size cap: `rustymetal imatrix` (native calibration collector; flags, formats) and `rustymetal quantize` (HF -> GGUF conversion and GGUF quantisation, including two-level `--type nvfp4` with F32 companion scales; flags, type table, Rust API).
 
 ---
 

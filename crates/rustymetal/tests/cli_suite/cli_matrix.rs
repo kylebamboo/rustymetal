@@ -640,3 +640,35 @@ fn sparse_kv_daemon_dry_run_forwards_serve_flags() {
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("--kv-quant tq-k4v2 --kv-sparse-top-k 8"), "{out}");
 }
+
+#[test]
+fn quantize_nvfp4_flag_value_parity_and_empty_value_refusal() {
+    let work = TmpPath::dir("quantize-nvfp4-flags", "root");
+    let out = work.join("out.gguf");
+    let out = out.to_str().unwrap();
+    let space = run_code(&["quantize", "--type", "nvfp4", "--input", MISSING, "--output", out]);
+    let equals = run_code(&[
+        "quantize", "--type=nvfp4", &format!("--input={MISSING}"), &format!("--output={out}"),
+    ]);
+    assert_eq!(space, equals);
+    assert_eq!(space.0, Some(1));
+    assert!(space.2.contains(MISSING), "{}", space.2);
+    let (code, _, stderr) = run_code(&["quantize", "--type=", "--input", MISSING, "--output", out]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("usage: quantize"));
+}
+
+
+#[test]
+fn cli_nvfp4_imatrix_and_hf_outtype_refuse_before_loading() {
+    let (code, _, stderr) = run_code(&[
+        "quantize", "--type=nvfp4", "--imatrix=missing.gguf", "--input", MISSING,
+        "--output", "unused.gguf",
+    ]);
+    assert_eq!(code, Some(2));
+    assert_eq!(stderr.trim_end(), "quantize: --imatrix is not supported with --type nvfp4 (NVFP4 does not use importance weights; pass --imatrix only with a weighted --tensor-type/--output-tensor-type override)");
+    crate::assert_refused(
+        &["hf-to-gguf", "--outtype=nvfp4", "--input", MISSING, "--output", "unused.gguf"],
+        "--outtype must be f16, bf16 or f32, got \"nvfp4\"",
+    );
+}

@@ -597,6 +597,8 @@ mod tests {
         assert_eq!(doctor::gguf_file_type_name(17), Some("Q5_K_M"));
         assert_eq!(doctor::gguf_file_type_name(18), Some("Q6_K"));
         assert_eq!(doctor::gguf_file_type_name(0), Some("F32"));
+        assert_eq!(doctor::gguf_file_type_name(38), Some("MXFP4_MOE"));
+        assert_eq!(doctor::gguf_file_type_name(39), Some("NVFP4"));
         assert_eq!(doctor::gguf_file_type_name(999), None);
     }
 }

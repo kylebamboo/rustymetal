@@ -10,8 +10,9 @@ use crate::{Error, Result};
 #[derive(Clone, Debug, Default)]
 pub struct PlanOverrides {
     /// `--tensor-type PATTERN=TYPE` in order: the first pattern found (regex search) in a tensor's
-    /// name whose type differs from the run's base type replaces the mixing rules for that tensor
-    /// (the row-length fallback still applies). Not with a pure type.
+    /// name whose type differs from the run's base type replaces the mixing rules for that tensor.
+    /// An explicit NVFP4 match also replaces the base NVFP4 plan and requires aligned rows.
+    /// Other types still use the row-length fallback. Not with a pure type.
     pub tensor_types: Vec<(Regex, GgmlType)>,
     /// `--leave-output-tensor`: `output.weight` is copied unchanged.
     pub leave_output_tensor: bool,
@@ -24,6 +25,19 @@ pub struct PlanOverrides {
 }
 
 impl PlanOverrides {
+    /// Validate whether the requested quantization run can use an importance matrix.
+    pub fn validate_imatrix(&self, qt: QuantType, has_imatrix: bool) -> Result<()> {
+        if qt == QuantType::NVFP4 && has_imatrix
+            && !self.tensor_types.iter().map(|&(_, ty)| ty)
+                .chain(self.output_tensor_type)
+                .chain(self.token_embedding_type)
+                .any(super::uses_imatrix)
+        {
+            return Err(Error::InvalidArgument("quantize: --imatrix is not supported with --type nvfp4 (NVFP4 does not use importance weights; pass --imatrix only with a weighted --tensor-type/--output-tensor-type override)".into()));
+        }
+        Ok(())
+    }
+
     /// Parse one `--tensor-type` argument `NAME=TYPE` (the name lower-cased, as the reference
     /// quantiser does; the type a ggml type name, case-insensitive).
     pub fn push_tensor_type(&mut self, arg: &str) -> Result<()> {
@@ -35,12 +49,7 @@ impl PlanOverrides {
 
 /// A ggml type by its name (`q8_0`, `Q4_K`, `bf16`, ...), case-insensitive.
 pub fn parse_ggml_type(s: &str) -> Result<GgmlType> {
-    let ty = (0..64u32).chain([143]).filter_map(GgmlType::from_id).find(|t| t.name().eq_ignore_ascii_case(s)).ok_or_else(|| Error::InvalidArgument(format!("unknown ggml type {s:?}")))?;
-    if ty == GgmlType::NVFP4 {
-        // the blocks are encodable (`encode`), but a GGUF NVFP4 tensor needs the F32 `.scale` tensor next to it, which this tool does not write
-        return Err(Error::Unsupported("quantising to NVFP4: the output would lack the per-tensor scale tensors that NVFP4 files carry".into()));
-    }
-    Ok(ty)
+    (0..64u32).chain([143]).filter_map(GgmlType::from_id).find(|t| t.name().eq_ignore_ascii_case(s)).ok_or_else(|| Error::InvalidArgument(format!("unknown ggml type {s:?}")))
 }
 
 /// The GGUF reference's tensor categories (`tensor_get_category`), the subset its K-quant mixing rules use.
@@ -169,6 +178,13 @@ fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
     })
 }
 
+fn explicit_type(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
+    if ty == GgmlType::NVFP4 {
+        super::nvfp4::validate_inner_dim(&t.name, t.dims[0])?;
+    }
+    Ok(ty)
+}
+
 /// The order in which the reference quantiser visits and writes tensors: its `weights_map` order
 /// (`llama-model-loader.h` `weight_name_comparer`), by layer number (`blk.N.`; -1 for other
 /// names), then by name.
@@ -210,6 +226,13 @@ fn first_u64(v: Option<&Value>) -> Option<u64> {
 
 /// [`plan_with`] with the reference quantiser's per-tensor options ([`PlanOverrides`]).
 pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatrix: bool, ov: &PlanOverrides) -> Result<Vec<GgmlType>> {
+    plan_overridden_filtered(g, qt, has_imatrix, ov, false)
+}
+
+pub(super) fn plan_overridden_filtered(
+    g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatrix: bool, ov: &PlanOverrides, omit_ple: bool,
+) -> Result<Vec<GgmlType>> {
+    ov.validate_imatrix(qt, has_imatrix)?;
     let tensors = g.tensors();
     let arch = g.get("general.architecture").and_then(Value::as_str).unwrap_or("");
     let n_layer = g.get(&format!("{arch}.block_count")).and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -252,7 +275,7 @@ pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatr
     let mut out = vec![GgmlType::F32; tensors.len()];
     for i in order {
         let t = &tensors[i];
-        if !allows_quantization(t, ov.leave_output_tensor) {
+        if (omit_ple && crate::gguf_write::is_ple_table_tensor(&t.name)) || !allows_quantization(t, ov.leave_output_tensor) {
             out[i] = t.ty;
             continue;
         }
@@ -262,7 +285,7 @@ pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatr
         let c = category(&t.name);
         match (c, ov.token_embedding_type, ov.output_tensor_type) {
             (Category::TokenEmbd, Some(ty), _) | (Category::Output, _, Some(ty)) => {
-                out[i] = ty;
+                out[i] = explicit_type(t, ty)?;
                 continue;
             }
             _ => {}
@@ -271,7 +294,7 @@ pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatr
         let manual = if qt.is_pure() {
             None
         } else {
-            ov.tensor_types.iter().find(|(re, q)| re.is_match(&t.name) && *q != ty).map(|&(_, q)| q)
+            ov.tensor_types.iter().find(|(re, q)| re.is_match(&t.name) && (*q != ty || *q == GgmlType::NVFP4)).map(|&(_, q)| q)
         };
         if let Some(m) = manual {
             ty = m;
@@ -416,7 +439,13 @@ pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatr
                 }
             }
         }
-        out[i] = fallback(t, ty)?;
+        out[i] = if ty == GgmlType::NVFP4 && (manual.is_some()
+            || (c == Category::TokenEmbd && tied && ov.output_tensor_type == Some(ty)))
+        {
+            explicit_type(t, ty)?
+        } else {
+            fallback(t, ty)?
+        };
     }
     Ok(out)
 }
@@ -448,7 +477,7 @@ pub fn plan_ple_only(
         if category(&t.name) == Category::TokenEmbd
             && let Some(ty) = ov.token_embedding_type
         {
-            out[i] = ty;
+            out[i] = explicit_type(t, ty)?;
             continue;
         }
         let mut ty = qt.base();
@@ -457,7 +486,7 @@ pub fn plan_ple_only(
         } else {
             ov.tensor_types
                 .iter()
-                .find(|(re, q)| re.is_match(&t.name) && *q != ty)
+                .find(|(re, q)| re.is_match(&t.name) && (*q != ty || *q == GgmlType::NVFP4))
                 .map(|&(_, q)| q)
         };
         if let Some(m) = manual {
@@ -469,7 +498,7 @@ pub fn plan_ple_only(
                 GgmlType::Q8_0
             };
         }
-        out[i] = fallback(t, ty)?;
+        out[i] = if manual == Some(GgmlType::NVFP4) { explicit_type(t, ty)? } else { fallback(t, ty)? };
     }
     Ok(out)
 }
