@@ -5,6 +5,15 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ## [Unreleased]
 
+### Added
+
+- `serve` `/v1/chat/completions` audio input (`input_audio` and `audio_url`, `stream: false | true`, single-model and multi-model router):
+  - Adds `AudioParts` and `parse_messages_multimodal` (`serve/chat.rs`), `flatten_media_with_audio` and `apply_media` / `prepare_audio` / `splice_kind` (`serve/media.rs`), and `GenerationJob.audio` / `has_media` (`serve/engine.rs`, `serve/engine/admit.rs`, `serve/radix.rs`, `serve/batch_prefill.rs`, `serve/chat/reasoning_replay.rs`) supporting `qwen2.5o` 16 kHz WAV clips (up to 4 per request, `<= 30 s`, `<= 16 MiB`, `<= 1500` tokens/clip) alongside images in mixed text + image + audio turns.
+  - Refuses audio without an audio projector (`400 NO_AUDIO_PROJECTOR` before base64 decode, including on deferred `/v1/responses` and `/api/chat`), checks placeholder counts and header-only `plan` / `plan_audio` budgets against `ctx_size` strictly before pixel or PCM decode (including under `--context-shift`), skips disk KV persistence (`--slot-save-path`, `--cache-disk`) and turn-boundary reasoning rewind, and adds `mmproj::classify_and_validate_with_image_limits` refusing `--image-min-tokens` / `--image-max-tokens` when only an audio `--mmproj` is attached across `serve`, `generate`, `embed`, and `bench_omni_embed`.
+    [Serving reference](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj) ·
+    [Audio contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
+
 ## [0.5.2] - 2026-12-26
 
 ### Added

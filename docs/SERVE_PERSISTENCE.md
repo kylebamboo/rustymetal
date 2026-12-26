@@ -146,10 +146,10 @@ with zero bytes per saved row restore without per-row reads. [KV state reader](.
 When a decoding slot reaches `--ctx-size`, the tokens after the first `N` (`--keep`, default 0,
 `-1` = the whole prompt) are halved: the oldest half is discarded and the cached keys of the
 rest are re-rotated by `-n_discard` positions (no recompute). With it on, `max_tokens` is not
-capped at `ctx_size - prompt`, and a prompt of `ctx_size` tokens or more is truncated to its
+capped at `ctx_size - prompt`, and a text-only prompt of `ctx_size` tokens or more is truncated to its
 first `N` tokens plus a tail (llama.cpp's block erase) instead of refused (every generation
 endpoint: `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/responses`,
-`/v1/messages`, `/api/chat`, `/api/generate`). A shifted slot is cut back to `N` rows before any later
+`/v1/messages`, `/api/chat`, `/api/generate`; over-long prompts carrying images or audio are still refused with `400 context_length_exceeded`). A shifted slot is cut back to `N` rows before any later
 reuse, save or prefix publication (its later rows no longer equal a fresh prefill). While `shifted_keep == Some(k)`,
 prefix-reuse planning and idle-slot selection only ever consider `cached_tokens[..k]` (`reusable_cached_tokens`,
 `radix/reuse.rs`; an empty reusable prefix is a `Fresh` plan), a failed request clears `shifted_keep` (`fail_slot`),
