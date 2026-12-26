@@ -27,6 +27,7 @@ const KV: KvCacheConfig = KvCacheConfig {
     window: None,
     sinks: 0,
     tq4_protect_boundaries: true,
+    dyadic_sparse: None,
 };
 
 fn gemma(path: &Path) -> LlamaModel {

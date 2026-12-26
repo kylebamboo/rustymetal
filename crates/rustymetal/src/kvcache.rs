@@ -61,6 +61,7 @@ pub use store::{
 };
 pub(crate) mod tq4;
 pub use tq4::KvPlane;
+pub use tq4::dyadic::{DyadicLayerState, DyadicRope, DyadicSparseConfig};
 pub(crate) use tq4::{KvLayer, encode_gpu as encode_gpu_tq4, run_cpu as run_cpu_tq4};
 pub use estimate::{
     KvDims, KvEstimate, KvUse, ShrinkEstimate, WORKING_SET_FRACTION, check_memory, estimate,
@@ -188,6 +189,8 @@ pub struct KvCacheConfig {
     /// Protect boundary full-attention layers (`min F`, `max F`) with `KvQuant::Q8` when using
     /// `Tq4` or `TqK8V4` (default `true`).
     pub tq4_protect_boundaries: bool,
+    /// Opt-in settings for the CPU Dyadic-Welford reference substrate.
+    pub dyadic_sparse: Option<DyadicSparseConfig>,
 }
 
 impl Default for KvCacheConfig {
@@ -199,6 +202,7 @@ impl Default for KvCacheConfig {
             store_dtype: None,
             prefill_chunk: None,
             tq4_protect_boundaries: true,
+            dyadic_sparse: None,
         }
     }
 }

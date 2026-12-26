@@ -148,6 +148,44 @@ sliding-window semantics. StreamingLLM's variant, which re-positions the cached 
 (rotating at read time, so sinks sit at positions 0..S-1 and window keys right after), is a different model
 and is **not** implemented.
 
+### Dyadic-Welford sparse sealed KV (T0 reference)
+
+`DyadicLayerState` is an explicit CPU/F32 decode substrate for a committed, append-only
+sealed KV prefix. Its inputs are pre-RoPE F32 queries, reconstructed post-RoPE keys, and
+unrotated values. The caller supplies effective rotary frequencies and the pair layout.
+The model attention path continues to use its existing dispatch, with
+`KvCacheConfig::dyadic_sparse` defaulting to `None`.
+
+- A binary-carry forest covers the sealed prefix in whole 64-token blocks. Each node keeps
+  F32 means of pre-RoPE K, unrotated V, and physical position, plus diagonal K M2. The
+  population count is integer. Welford merge is deterministic, and inverse Welford
+  clamps negative residual M2 to zero. Selected blocks contribute temporary moments as
+  they are read for attention. Only the forest and the packed sign sketches persist.
+- The row reader decodes and inverse-Hadamard-rotates packed residuals before adding
+  the block mean, then applies `R(-j)` to K only. The attention score rotates the
+  pre-RoPE query by `R(t-j)` for a row and `R(t-p_bar)` for a summary. This uses
+  physical positions across sinks, selected blocks, residual summaries, and the tail.
+- Summary key means use pairwise Dirichlet attenuation
+  `sin(m*theta/2)/(m*sin(theta/2))`, with unity for `m <= 1` or
+  `abs(m*theta) < 1e-7`. Each summary contributes a softmax mass of
+  `m * exp(logit - max)`. Its scaled score includes
+  `min(delta_max, sum(q_rel^2 * max(M2/m, 0))/(2*D))` (unit variance gain),
+  with `delta_max = 8` by default. Values and value means stay unrotated.
+- The same low-frequency pair mask (`theta * 63 < pi/2`) and signed H64 transform
+  apply to keys and queries. Packed sign agreement uses the maximum signed dot across
+  the KV head's query group. Ties favor the earlier physical block. The per-head LRU
+  keeps up to `2*top_k` blocks, capped at 128. Simultaneous selections favor lower
+  block IDs when the LRU is full. Each step smooths the selected set's hit rate into
+  `pi` with weight `1/8`, and the next step adds `D*(1-pi)/4` to resident blocks
+  after the first selection. Selected rows are consumed in physical order.
+
+Forward moment merge and inverse downdate have absolute test bounds of
+`< 1e-5` and `< 1e-4`, respectively. Selecting all sealed blocks gives zero
+residual mass and matches explicit full-context F32 attention on the same
+reconstructed rows to `< 1e-5`. The phase damping fixture reduces phase error by
+more than 5x. The metadata budget for 36 layers, 8 KV heads, head dimension 128,
+and 2048 sealed blocks is at most 16 MiB. The sealed T2 contract above still applies.
+
 ### Persisted GLM-5 DSA indexer keys
 
 For `kpool > 1` (the GLM-5.3 pool path),

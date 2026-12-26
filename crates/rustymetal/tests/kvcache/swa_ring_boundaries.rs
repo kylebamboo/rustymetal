@@ -27,6 +27,7 @@ const RING_CFG: KvCacheConfig = KvCacheConfig {
     sinks: 0,
     quant: None,
     tq4_protect_boundaries: true,
+    dyadic_sparse: None,
 };
 
 fn model(path: &Path, dev: Device) -> LlamaModel {

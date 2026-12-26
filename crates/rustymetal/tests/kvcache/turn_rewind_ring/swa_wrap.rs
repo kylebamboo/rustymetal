@@ -12,6 +12,7 @@ const CFG: KvCacheConfig = KvCacheConfig {
     sinks: 0,
     quant: None,
     tq4_protect_boundaries: true,
+    dyadic_sparse: None,
 };
 
 fn prefill(model: &LlamaModel, tokens: &[u32], cfg: KvCacheConfig) -> KvCache {

@@ -129,6 +129,7 @@ impl Args {
             },
             prefill_chunk: self.prefill_chunk,
             tq4_protect_boundaries: self.kv_tq4_protect_boundaries.unwrap_or(true),
+            ..Default::default()
         };
         Ok(Some((attn, cfg)))
     }

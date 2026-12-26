@@ -1,0 +1,90 @@
+//! CPU reference for sparse attention over committed sealed KV planes.
+
+mod attention;
+mod moments;
+mod routing;
+#[cfg(test)]
+mod tests;
+
+use crate::{Error, Result};
+use reference::tq4::{SEAL_ROWS, SINK_ROWS, check_head_dim};
+use routing::{LruRouteState, SignSketchTable};
+use std::mem::size_of;
+
+pub use attention::DyadicRope;
+use moments::DyadicSummaryNode;
+
+/// Per-layer sparse decode settings. A zero budget uses only summaries for sealed rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DyadicSparseConfig {
+    /// Number of sealed blocks read exactly per KV head and decode step.
+    pub top_k: usize,
+    delta_max_bits: u32,
+}
+
+impl DyadicSparseConfig {
+    /// Use the default variance correction limit of 8.
+    pub fn new(top_k: usize) -> Self {
+        Self { top_k, delta_max_bits: 8.0_f32.to_bits() }
+    }
+
+    /// Set the maximum additive score correction from a summary's diagonal variance.
+    pub fn try_with_delta_max(self, delta_max: f32) -> Result<Self> {
+        if !delta_max.is_finite() || delta_max < 0.0 {
+            return Err(Error::InvalidArgument("dyadic delta_max must be finite and nonnegative".into()));
+        }
+        Ok(Self { delta_max_bits: delta_max.max(0.0).to_bits(), ..self })
+    }
+
+    /// Maximum additive score correction from summary variance.
+    pub fn delta_max(self) -> f32 {
+        f32::from_bits(self.delta_max_bits)
+    }
+}
+
+/// CPU metadata for one committed, append-only global sealed KV layer.
+///
+/// Keep one state per sequence and layer. Recreate the state when changing prefixes
+/// or resetting the cache. The state holds metadata only and borrows the KV planes
+/// during each call to [`Self::try_decode`].
+pub struct DyadicLayerState {
+    config: DyadicSparseConfig,
+    layer: u32,
+    rope: DyadicRope,
+    sketches: SignSketchTable,
+    routes: Vec<LruRouteState>,
+    nodes: Vec<DyadicSummaryNode>,
+}
+
+impl DyadicLayerState {
+    /// Construct an empty reference state using the layer index used to seal K/V.
+    pub fn try_new(config: DyadicSparseConfig, layer: u32, heads: usize, rope: DyadicRope) -> Result<Self> {
+        check_head_dim(rope.dim()).map_err(Error::InvalidArgument)?;
+        if heads == 0 || heads >= 65_536 {
+            return Err(Error::InvalidArgument("dyadic KV requires 1..=65535 heads".into()));
+        }
+        Ok(Self {
+            config,
+            layer,
+            sketches: SignSketchTable::new(heads, rope.dim()),
+            rope,
+            routes: (0..heads).map(|_| LruRouteState::default()).collect(),
+            nodes: Vec::new(),
+        })
+    }
+
+    /// Count self and allocated metadata capacity in bytes, excluding KV planes and decode scratch.
+    pub fn memory_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.rope.heap_bytes()
+            + self.sketches.heap_bytes()
+            + self.routes.capacity() * size_of::<LruRouteState>()
+            + self.routes.iter().map(LruRouteState::heap_bytes).sum::<usize>()
+            + self.nodes.capacity() * size_of::<DyadicSummaryNode>()
+            + self.nodes.iter().map(DyadicSummaryNode::heap_bytes).sum::<usize>()
+    }
+
+    fn block_start(block: usize) -> usize {
+        SINK_ROWS + block * SEAL_ROWS
+    }
+}
