@@ -34,7 +34,7 @@ pub use arena::{
     HostSharedComponentPlanes, MetalComponentPlanes, SharedComponentPlanes,
     carve_and_load_misses_lba, partition_tokens_by_slot_cap,
 };
-pub(crate) use decode_exec::{handle_for_gguf_tensor, split_gate_up_handles};
+pub(crate) use decode_exec::{PreparedDecodeSpan, handle_for_gguf_tensor, split_gate_up_handles};
 pub use eval_node::{MoeOffloadStore, OffloadedExpert};
 pub use format_ops::{Nvfp4Scales, cast_dense_expert_bytes, classify_nvfp4_scales};
 pub use layout::{
@@ -89,8 +89,28 @@ pub enum MoeStoreError {
     TrainingUnsupported,
     WspUnpinnedLayer { layer: usize },
     WorkerPanicked,
+    ShortPread { offset: u64, expected: usize, got: u64, detail: String },
     IoFailure { source_id: usize, offset: u64, msg: String },
     RepackFailure { layer: u16, expert: u16, comp_idx: usize, msg: String },
+}
+
+pub(super) fn map_blob_io_err(
+    blob: &dyn crate::ple_store::RandomAccessBlob,
+    source_id: usize,
+    offset: u64,
+    expected: usize,
+    err: Error,
+) -> MoeStoreError {
+    let msg = err.to_string();
+    let len = blob.byte_len();
+    let short = msg.contains("truncated read")
+        || len.is_some_and(|l| offset.saturating_add(expected as u64) > l);
+    if short {
+        let got = len.map_or(0, |l| l.saturating_sub(offset).min(expected as u64));
+        MoeStoreError::ShortPread { offset, expected, got, detail: msg }
+    } else {
+        MoeStoreError::IoFailure { source_id, offset, msg }
+    }
 }
 
 impl core::fmt::Display for MoeStoreError {
@@ -144,10 +164,13 @@ impl core::fmt::Display for MoeStoreError {
                 "offload: component stride mismatch (expected qs={expected_qs}, meta={expected_meta})"
             ),
             Self::ArenaBufferTooSmall => write!(f, "offload: slot arena buffer too small"),
-            Self::ArenaInUse { strong_count } => write!(
-                f,
-                "offload: slot arena referenced by live Array or in-flight GPU batch (strong_count={strong_count})"
-            ),
+            Self::ArenaInUse { strong_count } => {
+                let n = strong_count.saturating_sub(1);
+                write!(
+                    f,
+                    "offload: slot arena referenced by live Array or in-flight GPU batch (strong_count={strong_count}); moe_arena: attempted CPU write while {n} GPU command buffers hold this arena"
+                )
+            }
             Self::SlotOffsetUnaligned { name, byte_offset } => {
                 write!(f, "offload: {name:?} slot offset {byte_offset} is not 4-byte aligned")
             }
@@ -164,6 +187,10 @@ impl core::fmt::Display for MoeStoreError {
                 "offload: WSP unsupported on unpinned offloaded layer {layer}; pin via --pin-moe-layers {layer} or use --offload none|engram"
             ),
             Self::WorkerPanicked => write!(f, "offload: moe prefill worker panicked"),
+            Self::ShortPread { offset, expected, got, detail } => write!(
+                f,
+                "moe_store: short pread at offset {offset}: expected {expected} B, got {got} B ({detail})"
+            ),
             Self::IoFailure { source_id, offset, msg } => {
                 write!(f, "offload: MoE shard[{source_id}] read failed at offset {offset}: {msg}")
             }
@@ -178,7 +205,9 @@ impl core::fmt::Display for MoeStoreError {
 impl From<MoeStoreError> for Error {
     fn from(e: MoeStoreError) -> Self {
         match e {
-            MoeStoreError::IoFailure { .. } => Error::Io(e.to_string()),
+            MoeStoreError::IoFailure { .. } | MoeStoreError::ShortPread { .. } => {
+                Error::Io(e.to_string())
+            }
             MoeStoreError::ArenaInUse { .. } | MoeStoreError::WorkerPanicked => {
                 Error::Internal(e.to_string())
             }

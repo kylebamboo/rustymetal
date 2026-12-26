@@ -5,7 +5,9 @@
 #![deny(unsafe_code)]
 
 use super::arena::{MetalComponentPlanes, SharedComponentPlanes, partition_tokens_by_slot_cap};
-use super::decode_exec::{PoolEntry, effective_layer_slot_cap, eval_decode_span};
+use super::decode_exec::{
+    PoolEntry, PreparedDecodeSpan, effective_layer_slot_cap, eval_decode_span, prepare_decode_span,
+};
 use super::layout::{
     ComponentPoolKey, ComponentRole, ComponentSpec, PartitionedMoePlan, PhysicalMoeLayerDesc,
     PrefillStagingMode,
@@ -118,8 +120,56 @@ impl MoeOffloadStore {
     }
 
     pub const fn rung(&self) -> OffloadRung { self.rung }
+    pub const fn should_overlap_decode(&self, t: usize) -> bool {
+        matches!(self.rung, OffloadRung::HybridMoePool) && t > 0 && t < 32
+    }
     pub fn is_layer_offloaded(&self, phys_layer: u16) -> bool { !self.resident_layers.contains(&phys_layer) && self.layers.contains_key(&phys_layer) }
     pub fn offloaded_layer_count(&self) -> usize { self.offloaded_order.len() }
+
+    /// Stage decode experts for `phys_layer` while the GPU runs an independent mixer command buffer
+    /// (zero arena handles bound to `eval_submit`). Returns `Ok(None)` when prefill/chunked fallback
+    /// is required; verifies `Arc::get_mut` exclusivity (`ArenaInUse`) before any CPU write.
+    pub(crate) fn stage_decode_layer_overlap(
+        &self,
+        phys_layer: u16,
+        orig_idx: &Array,
+    ) -> Result<Option<PreparedDecodeSpan>> {
+        if crate::grad::is_tracing() {
+            return Err(MoeStoreError::TrainingUnsupported.into());
+        }
+        let &[t, top_k] = orig_idx.shape() else {
+            return Err(Error::InvalidArgument(format!("offload: expected 2-D idx [T, k], got {:?}", orig_idx.shape())));
+        };
+        if !self.should_overlap_decode(t) {
+            return Ok(None);
+        }
+        let desc = self.layers.get(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
+        let idx_u32 = orig_idx.to_bits()?;
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.in_prefill || st.prefill.is_some() {
+            (st.prefill, st.in_prefill, st.prefill_step) = (None, false, 0);
+        }
+        if st.pools.is_empty() && !self.pool_specs.is_empty() {
+            st.pools = self.build_decode_pools()?;
+        }
+        let eff_cap = effective_layer_slot_cap(desc, &st.pools)?;
+        let uniq: BTreeSet<u32> = idx_u32.iter().copied().filter(|&e| (e as usize) < desc.num_experts).collect();
+        if uniq.len() > eff_cap {
+            return Ok(None);
+        }
+        let MoeStoreState { pools, lookahead, .. } = &mut *st;
+        let prep = prepare_decode_span(
+            self.device,
+            pools,
+            lookahead.as_mut(),
+            desc,
+            &idx_u32,
+            orig_idx,
+            0..t,
+            top_k,
+        )?;
+        Ok(Some(prep))
+    }
 
     pub fn handle_for(self: &Arc<Self>, phys_layer: u16, role: ComponentRole) -> Option<OffloadedExpert> {
         if !self.is_layer_offloaded(phys_layer) { return None; }

@@ -112,8 +112,8 @@ pub(super) fn load_layer_into_packed_buf(
                 let chunk_bytes = count.checked_mul(stride).ok_or(MoeStoreError::ArithmeticOverflow)?;
                 raw_scratch.resize(chunk_bytes, 0);
                 let file_off = g_src.expert_file_offset(exp_base as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
-                g_src.blob.read_exact_at(file_off, raw_scratch).map_err(|e| MoeStoreError::IoFailure {
-                    source_id: g_src.source_id, offset: file_off, msg: e.to_string(),
+                g_src.blob.read_exact_at(file_off, raw_scratch).map_err(|e| {
+                    super::map_blob_io_err(g_src.blob.as_ref(), g_src.source_id, file_off, raw_scratch.len(), e)
                 })?;
                 for i in 0..count {
                     let e = exp_base + i;
@@ -131,8 +131,8 @@ pub(super) fn load_layer_into_packed_buf(
             let total = num_experts.checked_mul(spec.arena_qs_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
             let end = q_off.checked_add(total).ok_or(MoeStoreError::ArithmeticOverflow)?;
             if end > dst.len() { return Err(MoeStoreError::ArenaBufferTooSmall); }
-            src.blob.read_exact_at(src.tensor_data_offset, &mut dst[q_off..end]).map_err(|e| MoeStoreError::IoFailure {
-                source_id: src.source_id, offset: src.tensor_data_offset, msg: e.to_string(),
+            src.blob.read_exact_at(src.tensor_data_offset, &mut dst[q_off..end]).map_err(|e| {
+                super::map_blob_io_err(src.blob.as_ref(), src.source_id, src.tensor_data_offset, end - q_off, e)
             })?;
             continue;
         }
@@ -143,8 +143,8 @@ pub(super) fn load_layer_into_packed_buf(
             let chunk_bytes = count.checked_mul(spec.raw_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
             raw_scratch.resize(chunk_bytes, 0);
             let file_off = src.expert_file_offset(exp_base as u16).ok_or(MoeStoreError::ArithmeticOverflow)?;
-            src.blob.read_exact_at(file_off, raw_scratch).map_err(|e| MoeStoreError::IoFailure {
-                source_id: src.source_id, offset: file_off, msg: e.to_string(),
+            src.blob.read_exact_at(file_off, raw_scratch).map_err(|e| {
+                super::map_blob_io_err(src.blob.as_ref(), src.source_id, file_off, raw_scratch.len(), e)
             })?;
             for i in 0..count {
                 let raw_e = &raw_scratch[i * spec.raw_expert_bytes..(i + 1) * spec.raw_expert_bytes];

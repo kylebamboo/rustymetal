@@ -172,7 +172,12 @@ pub(crate) fn forward_hidden(
     let mm = model.effective_matmul();
     let fast = model.exec_mode == crate::ExecMode::Fast;
 
-    let emb = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
+    let emb = if model.media.is_some() || tokens.iter().copied().any(crate::vision::media::is_media) {
+        crate::qwen4::mm::embed(model, tokens, dev)?
+    } else {
+        model.embed.forward(tokens, dev)?
+    }
+    .try_reshape(&[b, t, c.hidden_size])?;
     let act_dt = model.activation_dtype();
     let emb_f32 = emb.try_astype(Dtype::F32)?;
     let mut streams: [Array; WIDE_RESIDUAL_STREAMS] = [emb_f32.clone(), emb_f32.clone(), emb_f32];
@@ -190,9 +195,25 @@ pub(crate) fn forward_hidden(
     for (i, blk) in nc.layers.iter().enumerate() {
         let cur = wide_read_norm(&streams, &blk.attn_conn.read, &blk.attn_norm, act_dt)?;
         // Pre-mixer Shortcut MoE read happens BEFORE the mixer writes to `streams`.
+        let rows = b * t;
         let shortcut = match &blk.ffn {
             Some(NemoChonkFfn::Moe { shortcut_read, shortcut_norm, .. }) => {
-                Some(wide_read_norm(&streams, shortcut_read, shortcut_norm, act_dt)?)
+                Some(wide_read_norm(&streams, shortcut_read, shortcut_norm, act_dt)?.try_reshape(&[rows, c.hidden_size])?)
+            }
+            _ => None,
+        };
+        let offloaded_pre = match (&blk.ffn, &shortcut) {
+            (Some(NemoChonkFfn::Moe { moe, .. }), Some(sc)) => {
+                if let Some(handle) = moe.offloaded_handle()
+                    && handle.store.should_overlap_decode(rows)
+                {
+                    let pre = moe.prepare_routed(sc, act_dt, mm)?;
+                    // Flush prior-layer graph & compute exact routed expert indices BEFORE submitting mixer.
+                    crate::eval(&[&cur, &streams[0], &streams[1], &streams[2], &pre.idx, &pre.w, &pre.hb])?;
+                    Some((handle, pre))
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -220,10 +241,41 @@ pub(crate) fn forward_hidden(
                 y
             }
         };
+
+        // Pre-mixer `pread` overlap: submit mixer command buffer (0 MoE arena handles bound),
+        // stage this block's 2-matrix MoE experts on CPU (`Arc::get_mut` safe), then await ticket.
+        let overlapped = if let Some((handle, pre)) = offloaded_pre {
+            let mut m_roots: Vec<&Array> = vec![&mixer_out];
+            if let Some(Some((k, v))) = new_kv.last() {
+                m_roots.push(k);
+                m_roots.push(v);
+            }
+            if let Some(Some(st)) = new_lin.last() {
+                m_roots.push(&st.conv);
+                m_roots.push(&st.s);
+            }
+            if let Some(Some(ik)) = new_idx_k.last() {
+                m_roots.push(ik);
+            }
+            for step in &spec_lin {
+                if let Some(Some(st)) = step.last() {
+                    m_roots.push(&st.conv);
+                    m_roots.push(&st.s);
+                }
+            }
+            let mixer_ticket = crate::eval::eval_submit(&m_roots)?;
+            let staged_res = handle.store.stage_decode_layer_overlap(handle.phys_layer, &pre.idx);
+            let wait_res = mixer_ticket.wait();
+            let staged = staged_res?;
+            wait_res?;
+            Some((pre, staged))
+        } else {
+            None
+        };
+
         wide_write_diag(&mut streams, &blk.attn_conn, &mixer_out)?;
 
         if let Some(ffn) = &blk.ffn {
-            let rows = b * t;
             match ffn {
                 NemoChonkFfn::Dense { norm, conn, mlp } => {
                     let h = wide_read_norm(&streams, &conn.read, norm, act_dt)?;
@@ -232,12 +284,17 @@ pub(crate) fn forward_hidden(
                 }
                 NemoChonkFfn::Moe { norm, conn, moe, .. } => {
                     let h = wide_read_norm(&streams, &conn.read, norm, act_dt)?;
-                    let sc = shortcut
-                        .ok_or_else(|| Error::Internal("nemochonk: missing shortcut read".into()))?
-                        .try_reshape(&[rows, c.hidden_size])?;
                     let h2 = h.try_reshape(&[rows, c.hidden_size])?;
                     let _reap_block = crate::moe::reap_bridge::enter_block(i);
-                    let y = moe.forward(&h2, &sc, mm)?.try_reshape(&[b, t, c.hidden_size])?;
+                    let y_2d = match overlapped {
+                        Some((pre, staged)) => moe.finish_routed(&h2, pre, staged, mm)?,
+                        None => {
+                            let sc = shortcut
+                                .ok_or_else(|| Error::Internal("nemochonk: missing shortcut read".into()))?;
+                            moe.forward(&h2, &sc, mm)?
+                        }
+                    };
+                    let y = y_2d.try_reshape(&[b, t, c.hidden_size])?;
                     wide_write_diag(&mut streams, conn, &y)?;
                 }
             }
@@ -265,6 +322,23 @@ pub(crate) fn forward_hidden(
     head_in.try_reshape(&[b * t, c.hidden_size])
 }
 
+/// Byte budget of `T = 4` `KvSpecSteps` intermediate GDP-3 snapshots (`3` steps) when MTP is active.
+pub(crate) fn spec_steps_bytes(nc: &NemoChonkConfig, has_mtp: bool, dt: Dtype) -> usize {
+    if !has_mtp {
+        return 0;
+    }
+    let n_gdp = nc.gdp_block_count();
+    if n_gdp == 0 {
+        return 0;
+    }
+    let bucket = crate::alloc::bucket;
+    let g = &nc.gdp;
+    let s_bytes = g.num_heads.saturating_mul(g.v_head_dim).saturating_mul(g.k_head_dim).saturating_mul(4);
+    let conv_bytes = g.conv_kernel.saturating_sub(1).saturating_mul(g.conv_dim()).saturating_mul(dt.size());
+    let per_step = n_gdp.saturating_mul(bucket(s_bytes).saturating_add(bucket(conv_bytes)));
+    per_step.saturating_mul(super::mtp::NEMO_MTP_DEFAULT_K)
+}
+
 /// Adjust [`KvEstimate`] for NemoChonk's FP32 shared DSA `idx_k` (`kpool = 1`, `0 B` `idx_pool`),
 /// tiled `QsaSelect` (`Tq <= 64` when `Tk > 4096`) scratch, and compact `GDP-3` recurrent + 3-row
 /// conv state (`27.0 MiB` Nano / `56.25 MiB` Flash).
@@ -272,6 +346,21 @@ pub(crate) fn forward_hidden(
 pub(crate) fn adjust_kv_estimate(
     est: &mut KvEstimate,
     nc: &NemoChonkExtra,
+    c: &crate::nn::Config,
+    dt: Dtype,
+    prompt: usize,
+    context: usize,
+    config: &KvCacheConfig,
+    usage: KvUse,
+) {
+    adjust_kv_estimate_cfg(est, &nc.config, nc.mtp.is_some(), c, dt, prompt, context, config, usage);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adjust_kv_estimate_cfg(
+    est: &mut KvEstimate,
+    nc: &NemoChonkConfig,
+    has_mtp: bool,
     c: &crate::nn::Config,
     dt: Dtype,
     prompt: usize,
@@ -292,7 +381,7 @@ pub(crate) fn adjust_kv_estimate(
     let prev_rows = if grew { (rows / 2).max(first_rows) } else { 0 };
 
     // 1. Optional inline MTP Sparse-MQA K+V store (+1.0 KiB/tok Nano BF16; 0 B GDP state).
-    if nc.mtp.is_some() {
+    if has_mtp {
         let kv_row_b = c.num_kv_heads.saturating_mul(config.row_bytes(c.head_dim, dt));
         est.bytes_per_token = est.bytes_per_token.saturating_add(2usize.saturating_mul(kv_row_b));
         est.bytes = est
@@ -306,8 +395,8 @@ pub(crate) fn adjust_kv_estimate(
     }
 
     // 2. FP32 shared DSA `idx_k` (kpool == 1 => qwen4_idx_pool is None, 0 B; +1 layer when MTP loaded).
-    let n_attn = nc.config.attention_block_count() + usize::from(nc.mtp.is_some());
-    let dsa = &nc.config.dsa;
+    let n_attn = nc.attention_block_count() + usize::from(has_mtp);
+    let dsa = &nc.dsa;
     if n_attn > 0 {
         let idx_row_b = dsa.head_dim.saturating_mul(4); // 1 shared FP32 head (512 B/layer -> 4 KiB/tok Nano)
         est.bytes_per_token = est.bytes_per_token.saturating_add(n_attn.saturating_mul(idx_row_b));
@@ -346,10 +435,10 @@ pub(crate) fn adjust_kv_estimate(
         }
     }
 
-    // 2. Compact GDP-3 recurrent state `S` (`[H, Dv, Dk]` F32) + 3-row `conv` (`[K-1, conv_dim]`).
-    let n_gdp = nc.config.gdp_block_count();
+    // 3. Compact GDP-3 recurrent state `S` (`[H, Dv, Dk]` F32) + 3-row `conv` (`[K-1, conv_dim]`).
+    let n_gdp = nc.gdp_block_count();
     if n_gdp > 0 {
-        let g = &nc.config.gdp;
+        let g = &nc.gdp;
         let s_bytes = g.num_heads.saturating_mul(g.v_head_dim).saturating_mul(g.k_head_dim).saturating_mul(4);
         let conv_bytes = g.conv_kernel.saturating_sub(1).saturating_mul(g.conv_dim()).saturating_mul(dt.size());
         let per_layer_stored = bucket(s_bytes).saturating_add(bucket(conv_bytes));
@@ -496,6 +585,67 @@ mod tests {
         };
         let parsed = crate::serve::ollama::parse_body(&req).map_err(|(_, m)| Error::Format(m))?;
         assert_eq!(parsed.get("reasoning_effort").and_then(|v| v.as_str()), Some("max"));
+        Ok(())
+    }
+
+    #[test]
+    fn nemochonk_rewind_donatable_and_zero_leak() -> Result<()> {
+        use crate::kvcache::rewind::{TurnRewindRing, capture_turn_checkpoint, kv_quant_tag, restore_checkpoint_into_cache};
+        use crate::linear::LinearState;
+        use std::sync::Arc;
+
+        {
+            let cfg = KvCacheConfig::default();
+            let qtag = kv_quant_tag(&cfg);
+            let mut c = KvCache::new(2, cfg);
+            let k0 = Array::from_slice(&vec![0.25f32; 32 * 8], &[1, 1, 32, 8], Device::Cpu)?;
+            let v0 = Array::from_slice(&vec![0.5f32; 32 * 8], &[1, 1, 32, 8], Device::Cpu)?;
+            let ik0 = Array::from_slice(&vec![0.75f32; 32 * 8], &[1, 32, 8], Device::Cpu)?;
+            let conv0 = Array::from_slice(&[1.0f32; 3 * 16], &[1, 3, 16], Device::Cpu)?;
+            let s0 = Array::from_slice(&[2.0f32; 2 * 8 * 8], &[1, 2, 8, 8], Device::Cpu)?;
+            let hc0 = Array::from_slice(&[0.1f32; 32], &[1, 1, 32], Device::Cpu)?;
+            crate::eval(&[&k0, &v0, &ik0, &conv0, &s0, &hc0])?;
+            c.commit_qwen4(
+                vec![None, Some((k0, v0))],
+                vec![Some(LinearState { conv: conv0, s: s0 }), None],
+                vec![None, Some(ik0)],
+                vec![None, None],
+                vec![None, None],
+                &[1, 2, 3, 4],
+                0,
+                Vec::new(),
+                Vec::new(),
+            );
+
+            let mut ring = TurnRewindRing::new(4, 512 << 20);
+            for rot in 0..6u32 {
+                let conv_r = Array::from_slice(&[(rot + 1) as f32; 3 * 16], &[1, 3, 16], Device::Cpu)?;
+                let s_r = Array::from_slice(&[(rot + 2) as f32; 2 * 8 * 8], &[1, 2, 8, 8], Device::Cpu)?;
+                crate::eval(&[&conv_r, &s_r])?;
+                c.linear[0] = Some(LinearState { conv: conv_r, s: s_r });
+                c.len = 4 + rot as usize;
+                let toks: Vec<u32> = (1..=(4 + rot)).collect();
+                let cp = Arc::new(capture_turn_checkpoint(&c, &toks, Some(&hc0), 0xBEEF, qtag)?);
+                assert_eq!(cp.mtp_last_hc.as_ref().map(|b| b.shape.as_slice()), Some([1, 1, 32].as_slice()));
+                ring.insert(cp, rot == 0);
+                let (ks, vs) = c.stores(1).ok_or_else(|| Error::Internal("missing kv".into()))?;
+                assert!(ks.donatable(1, 1) && vs.donatable(1, 1));
+                let ik = c.qwen4_idx_k[1].as_ref().ok_or_else(|| Error::Internal("missing idx_k".into()))?;
+                assert!(ik.donatable(1, 1));
+                let lin = c.linear_state(0).ok_or_else(|| Error::Internal("missing gdp".into()))?;
+                assert!(lin.conv.donatable(1, 1) && lin.s.donatable(1, 1));
+            }
+            let anc = ring.pinned_anchor().cloned().ok_or_else(|| Error::Internal("missing anchor".into()))?;
+            let restored = restore_checkpoint_into_cache(&mut c, &anc, 0xBEEF, qtag, Device::Cpu)
+                .map_err(|r| Error::Internal(r.as_str().into()))?;
+            assert_eq!(restored.as_ref().map(Array::shape), Some([1, 1, 32].as_slice()));
+            assert_eq!(c.len(), 4);
+            let (ks, vs) = c.stores(1).ok_or_else(|| Error::Internal("missing kv".into()))?;
+            assert!(ks.donatable(1, 1) && vs.donatable(1, 1));
+            let ik = c.qwen4_idx_k[1].as_ref().ok_or_else(|| Error::Internal("missing idx_k".into()))?;
+            assert!(ik.donatable(1, 1));
+        }
+        crate::alloc::clear_cache();
         Ok(())
     }
 }

@@ -104,13 +104,43 @@ impl Gguf {
         if self.device == Device::Cpu && offload.mode.requires_streaming() {
             return Err(Error::InvalidArgument(format!("--cpu cannot be combined with --offload {}", offload.mode.as_str())));
         }
+        let arch_kv_override = mc.nemochonk.as_ref().map(|nc| {
+            let c = &mc.config;
+            let mtp_prefix = format!("blk.{}.", c.num_layers);
+            let has_mtp = !opts.skip_mtp
+                && mc.mtp_layers > 0
+                && self.tensors().iter().any(|t| t.name.starts_with(&mtp_prefix));
+            let dims = crate::kvcache::KvDims {
+                layers: nc.attention_block_count(),
+                heads: c.num_heads,
+                kv_heads: c.num_kv_heads,
+                head_dim: c.head_dim,
+                dt: Dtype::BF16,
+                device: self.device,
+                attn: crate::AttnImpl::Flash,
+            };
+            let ctx = mc
+                .context_length
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(2048)
+                .clamp(1, 2048);
+            let kv_cfg = crate::kvcache::KvCacheConfig::default();
+            let mut est = crate::kvcache::estimate(&dims, 1, ctx, &kv_cfg, crate::kvcache::KvUse::PromptThenDecode);
+            crate::nemochonk::forward::adjust_kv_estimate_cfg(
+                &mut est, nc, has_mtp, c, Dtype::BF16, 1, ctx, &kv_cfg, crate::kvcache::KvUse::PromptThenDecode,
+            );
+            let spec_b = crate::nemochonk::forward::spec_steps_bytes(nc, has_mtp, Dtype::BF16) as u64;
+            (est, spec_b)
+        });
         let resolved = crate::moe_store::gguf_load::plan_and_build_gguf_offload(
             self,
             &mc,
             opts.f32_residual,
+            opts.skip_mtp,
             offload,
             ple_table_bytes,
             has_ple_or_engram,
+            arch_kv_override,
         )?;
         let planned_rung = resolved.report.rung;
         let free_ram_bytes = resolved.free_ram_bytes;

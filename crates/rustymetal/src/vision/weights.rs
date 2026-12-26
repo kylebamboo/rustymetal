@@ -26,7 +26,19 @@ pub(crate) fn linear(g: &Gguf, name: &str, with_bias: bool) -> Result<Linear> {
     if shape.len() != 2 {
         return Err(Error::Format(format!("mmproj: {wname} has shape {shape:?}, expected a matrix")));
     }
-    let bias = if with_bias { Some(tensor_f32(g, &format!("{name}.bias"))?) } else { None };
+    let bias = if with_bias {
+        let b = tensor_f32(g, &format!("{name}.bias"))?;
+        if b.shape() != [shape[0]] {
+            return Err(Error::Format(format!(
+                "mmproj: {name}.bias has shape {:?}, expected [{}]",
+                b.shape(),
+                shape[0]
+            )));
+        }
+        Some(b)
+    } else {
+        None
+    };
     if info.ty.dtype().is_some() {
         return Ok(Linear::Dense { w: tensor(g, &wname)?, bias });
     }

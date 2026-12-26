@@ -195,3 +195,16 @@ pub fn run_nemotron_h_moe(
         views[1].forward_with(&act, &slots[1], mm)
     })
 }
+
+/// Slice axis 0 of `x` to `span` (zero-copy passthrough when `span == 0..x.shape()[0]`).
+pub(crate) fn slice_span_0(x: &Array, span: &std::ops::Range<usize>) -> Result<Array> {
+    slice_span(x, span)
+}
+
+/// Consume a pre-mixer overlapped [`super::PreparedDecodeSpan`] via caller-supplied MoE closure.
+pub(crate) fn eval_prepared_span<F>(prep: super::PreparedDecodeSpan, mut run_fn: F) -> Result<Array>
+where
+    F: FnMut(&[Experts], &[Array], &Array, std::ops::Range<usize>) -> Result<Array>,
+{
+    run_fn(&prep.views, &prep.slot_arrays, &prep.orig_idx, prep.span)
+}

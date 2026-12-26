@@ -96,15 +96,15 @@ pub fn load_expert_into_slices(
 ) -> Result<(), MoeStoreError> {
     let offset = src.expert_file_offset(expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
     if src.spec.format.is_verbatim_single_plane() && !src.needs_dense_cast() {
-        src.blob.read_exact_at(offset, qs_dst).map_err(|e| MoeStoreError::IoFailure {
-            source_id: src.source_id, offset, msg: e.to_string(),
-        })?;
+        src.blob
+            .read_exact_at(offset, qs_dst)
+            .map_err(|e| super::map_blob_io_err(src.blob.as_ref(), src.source_id, offset, qs_dst.len(), e))?;
         return Ok(());
     }
     raw_scratch.resize(src.spec.raw_expert_bytes, 0);
-    src.blob.read_exact_at(offset, raw_scratch).map_err(|e| MoeStoreError::IoFailure {
-        source_id: src.source_id, offset, msg: e.to_string(),
-    })?;
+    src.blob
+        .read_exact_at(offset, raw_scratch)
+        .map_err(|e| super::map_blob_io_err(src.blob.as_ref(), src.source_id, offset, raw_scratch.len(), e))?;
     repack_expert_bytes_with_cast(
         src.spec, src.raw_dense_dtype, raw_scratch, usize::from(expert),
         src.nvfp4_scales.as_ref(), qs_dst, meta_dst,
@@ -124,9 +124,10 @@ pub fn load_split_gate_up_pair(
     let total = half.checked_add(up_src.spec.raw_expert_bytes).ok_or(MoeStoreError::ArithmeticOverflow)?;
     let offset = gate_src.expert_file_offset(expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
     raw_scratch.resize(total, 0);
-    gate_src.blob.read_exact_at(offset, raw_scratch).map_err(|e| MoeStoreError::IoFailure {
-        source_id: gate_src.source_id, offset, msg: e.to_string(),
-    })?;
+    gate_src
+        .blob
+        .read_exact_at(offset, raw_scratch)
+        .map_err(|e| super::map_blob_io_err(gate_src.blob.as_ref(), gate_src.source_id, offset, raw_scratch.len(), e))?;
     repack_expert_bytes_with_cast(
         gate_src.spec, gate_src.raw_dense_dtype, &raw_scratch[..half], usize::from(expert),
         gate_src.nvfp4_scales.as_ref(), gate_qs, gate_meta,

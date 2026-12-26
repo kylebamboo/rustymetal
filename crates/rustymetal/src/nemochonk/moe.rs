@@ -91,7 +91,7 @@ pub struct NemoChonkMoe {
 }
 
 /// Run `ex` emitting `F32` partials so `combine` runs `dot_chain` in `F32` and rounds ONCE to `dt`.
-fn experts_forward_f32(
+pub(crate) fn experts_forward_f32(
     ex: &Experts,
     x: &Array,
     idx: &Array,
@@ -121,17 +121,37 @@ fn experts_forward_f32(
     }
 }
 
+/// Pre-mixer routed MoE inputs derived strictly from `shortcut` before the token mixer runs.
+pub(crate) struct RoutedPreMixer {
+    pub(crate) idx: Array,
+    pub(crate) w: Array,
+    pub(crate) hb: Array,
+    pub(crate) reap_weights: Option<Array>,
+}
+
 impl NemoChonkMoe {
-    /// Forward pass: `cur` (`[rows, D]`, post-mixer read) feeds the shared expert, while
-    /// `shortcut` (`[rows, D]`, pre-mixer read) feeds the router and routed latent experts.
-    pub fn forward(&self, cur: &Array, shortcut: &Array, mm: crate::MatmulImpl) -> Result<Array> {
-        let &[rows, d] = cur.shape() else {
+    /// Handle to the offloaded 2-matrix MoE store when this block's experts are SSD-offloaded.
+    pub(crate) fn offloaded_handle(&self) -> Option<&crate::moe_store::OffloadedExpert> {
+        match (&self.up, &self.down) {
+            (Experts::Offloaded(h), _) | (_, Experts::Offloaded(h)) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Compute router indices, routing weights, and projected latent inputs from `shortcut`
+    /// (`[rows, D]`) prior to the mixer pass (enabling pre-mixer `pread` overlap on offloaded blocks).
+    pub(crate) fn prepare_routed(
+        &self,
+        shortcut: &Array,
+        dt: Dtype,
+        mm: crate::MatmulImpl,
+    ) -> Result<RoutedPreMixer> {
+        let &[rows, _d] = shortcut.shape() else {
             return Err(Error::InvalidArgument(format!(
                 "nemochonk moe expects 2-D [rows, D], got {:?}",
-                cur.shape()
+                shortcut.shape()
             )));
         };
-        let dt = cur.dtype();
         let logits = lin_forward(&self.router, shortcut, mm)?;
         let cfg = V3RoutingConfig {
             sigmoid_routing: true,
@@ -140,19 +160,11 @@ impl NemoChonkMoe {
             topk_group: 1,
         };
         let (idx, w) = route_v3(&logits, self.top_k, self.norm_topk_prob, &cfg, Some(&self.exp_probs_b), dt)?;
-
         let latent_in = lin_forward(&self.latent_down, shortcut, mm)?.try_astype(dt)?;
         let l_dim = latent_in.shape()[1];
         let hb = latent_in
             .try_reshape(&[rows, 1, l_dim])?
             .try_broadcast_to(&[rows, self.top_k, l_dim])?;
-        let up_out = match (&self.up, mm) {
-            (Experts::Gguf { w }, crate::MatmulImpl::Fast) if self.relu_clamp == super::DEFAULT_RELU_CLAMP => {
-                hb.try_fast_gather_gguf_clamped_relu2(&idx, w, self.relu_clamp)?
-            }
-            _ => clamped_relu2(&self.up.forward_with(&hb, &idx, mm)?, self.relu_clamp)?,
-        };
-        let down_f32 = experts_forward_f32(&self.down, &up_out, &idx, mm)?;
         let reap_weights = if crate::moe::reap_bridge::is_active() {
             Some(if self.norm_topk_prob {
                 w.clone()
@@ -161,6 +173,53 @@ impl NemoChonkMoe {
             })
         } else {
             None
+        };
+        Ok(RoutedPreMixer { idx, w, hb, reap_weights })
+    }
+
+    /// Complete the routed + shared MoE pass given pre-computed routing (`pre`) and an optional
+    /// pre-mixer staged decode span (`prepared`).
+    pub(crate) fn finish_routed(
+        &self,
+        cur: &Array,
+        pre: RoutedPreMixer,
+        prepared: Option<crate::moe_store::PreparedDecodeSpan>,
+        mm: crate::MatmulImpl,
+    ) -> Result<Array> {
+        let &[rows, d] = cur.shape() else {
+            return Err(Error::InvalidArgument(format!(
+                "nemochonk moe expects 2-D [rows, D], got {:?}",
+                cur.shape()
+            )));
+        };
+        let dt = cur.dtype();
+        let RoutedPreMixer { idx, w, hb, reap_weights } = pre;
+        let run_span = |views: &[Experts], slots: &[Array], span: std::ops::Range<usize>| -> Result<Array> {
+            let hb_c = crate::moe_store::dispatch_arch::slice_span_0(&hb, &span)?;
+            let up_out = match (&views[0], mm) {
+                (Experts::Gguf { w }, crate::MatmulImpl::Fast) if self.relu_clamp == super::DEFAULT_RELU_CLAMP => {
+                    hb_c.try_fast_gather_gguf_clamped_relu2(&slots[0], w, self.relu_clamp)?
+                }
+                _ => clamped_relu2(&views[0].forward_with(&hb_c, &slots[0], mm)?, self.relu_clamp)?,
+            };
+            experts_forward_f32(&views[1], &up_out, &slots[1], mm)
+        };
+        let down_f32 = if let Some(prep) = prepared {
+            crate::moe_store::dispatch_arch::eval_prepared_span(prep, |views, slots, _o_idx, span| {
+                run_span(views, slots, span)
+            })?
+        } else if let Some(h_off) = self.offloaded_handle() {
+            h_off.store.eval_layer(h_off.phys_layer, &idx, &[&hb], |views, slots, _o_idx, span| {
+                run_span(views, slots, span)
+            })?
+        } else {
+            let up_out = match (&self.up, mm) {
+                (Experts::Gguf { w }, crate::MatmulImpl::Fast) if self.relu_clamp == super::DEFAULT_RELU_CLAMP => {
+                    hb.try_fast_gather_gguf_clamped_relu2(&idx, w, self.relu_clamp)?
+                }
+                _ => clamped_relu2(&self.up.forward_with(&hb, &idx, mm)?, self.relu_clamp)?,
+            };
+            experts_forward_f32(&self.down, &up_out, &idx, mm)?
         };
 
         // Combine FP32 routed latent partials (dot_chain FMA), rounding ONCE to `dt`, then RMSNorm.
@@ -179,6 +238,13 @@ impl NemoChonkMoe {
         }
         debug_assert_eq!(out.shape(), [rows, d]);
         Ok(out)
+    }
+
+    /// Forward pass: `cur` (`[rows, D]`, post-mixer read) feeds the shared expert, while
+    /// `shortcut` (`[rows, D]`, pre-mixer read) feeds the router and routed latent experts.
+    pub fn forward(&self, cur: &Array, shortcut: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        let pre = self.prepare_routed(shortcut, cur.dtype(), mm)?;
+        self.finish_routed(cur, pre, None, mm)
     }
 
     pub fn arrays(&self, out: &mut Vec<Array>) {

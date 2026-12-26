@@ -401,21 +401,21 @@ fn nemochonk_7_fail_closed_sites_and_memory_accounting() {
         "expected Unsupported check_draft_arch refusal, got {draft_err:?}"
     );
 
-    // Site 7: Pixtral mmproj refused with verbatim Slice 1 error string.
-    let mm_path = build_tiny_pixtral_mmproj(spec.d);
+    // Site 7 (Slice 3): valid Pixtral mmproj attaches cleanly; NeoX rotary mismatch fails closed.
+    let mm_path = build_tiny_pixtral_mmproj(spec.d, None);
     let tok = rustymetal::tokenizer::Tokenizer::from_json(
         &rustymetal::json::parse(r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":false},"decoder":{"type":"ByteLevel"},"model":{"type":"BPE","vocab":{"a":0,"[IMG]":1,"[IMG_END]":2},"merges":[]}}"#).unwrap(),
     )
     .unwrap();
+    let bad_mm = build_tiny_pixtral_mmproj(spec.d, Some(("clip.vision.rope_type", Value::String("neox".into()))));
     let vis_err = inner_msg(
-        rustymetal::vision::attach(&mut model, &tok, &mm_path, rustymetal::ExecMode::Exact, (None, None))
+        rustymetal::vision::attach(&mut model, &tok, &bad_mm, rustymetal::ExecMode::Exact, (None, None))
             .err()
             .unwrap(),
     );
-    assert_eq!(
-        vis_err,
-        "Pixtral vision projector for NemoChonk is not supported until Slice 3 (nemochonk-vision-and-ssd-stream)"
-    );
+    assert_eq!(vis_err, "mmproj: pixtral rotary pair layout mismatch for nemochonk");
+    let store = rustymetal::vision::attach(&mut model, &tok, &mm_path, rustymetal::ExecMode::Exact, (None, None)).unwrap();
+    assert!(store.has_vision() && model.media.is_some());
 
     // True memory accounting: Nano (8 MQA + 32 GDP) = 12.0 KiB/tok & >= 27.0 MiB GDP;
     // Flash (12 MQA + 40 GDP) = 18.0 KiB/tok & >= 56.25 MiB GDP.
@@ -460,10 +460,10 @@ fn reconfigure_for_accounting(model: &mut LlamaModel, n_blocks: usize, n_attn: u
     model.nemochonk = Some(Box::new(NemoChonkExtra { config: nc, head_read: [0.33; 3], layers: Vec::new(), mtp: None }));
 }
 
-fn build_tiny_pixtral_mmproj(proj_dim: usize) -> crate::tmp_path::TmpPath {
+fn build_tiny_pixtral_mmproj(proj_dim: usize, extra_md: Option<(&str, Value)>) -> crate::tmp_path::TmpPath {
     let tmp = crate::tmp_path::TmpPath::new("nemochonk-pixtral", "gguf");
     let (v_d, v_ff, ps) = (16usize, 32usize, 4usize);
-    let md = vec![
+    let mut md = vec![
         ("general.architecture".into(), Value::String("clip".into())),
         ("clip.has_vision_encoder".into(), Value::Bool(true)),
         ("clip.projector_type".into(), Value::String("pixtral".into())),
@@ -478,6 +478,9 @@ fn build_tiny_pixtral_mmproj(proj_dim: usize) -> crate::tmp_path::TmpPath {
         ("clip.vision.image_mean".into(), Value::Array(ArrayValue::F32(vec![0.5, 0.5, 0.5]))),
         ("clip.vision.image_std".into(), Value::Array(ArrayValue::F32(vec![0.5, 0.5, 0.5]))),
     ];
+    if let Some((k, v)) = extra_md {
+        md.push((k.into(), v));
+    }
     let mut specs = Vec::new();
     let mut payloads = Vec::new();
     let mut add = |name: &str, dims: Vec<usize>, val: f32| {
@@ -496,11 +499,11 @@ fn build_tiny_pixtral_mmproj(proj_dim: usize) -> crate::tmp_path::TmpPath {
     add("v.blk.0.ffn_gate.weight", vec![v_d, v_ff], 0.01);
     add("v.blk.0.ffn_up.weight", vec![v_d, v_ff], 0.01);
     add("v.blk.0.ffn_down.weight", vec![v_ff, v_d], 0.01);
+    add("mm.input_norm.weight", vec![v_d], 1.0);
     add("mm.patch_merger.weight", vec![4 * v_d, v_d], 0.01);
     add("mm.1.weight", vec![v_d, proj_dim], 0.01);
-    add("mm.1.bias", vec![proj_dim], 0.0);
-    add("mm.3.weight", vec![proj_dim, proj_dim], 0.01);
-    add("mm.3.bias", vec![proj_dim], 0.0);
+    add("mm.2.weight", vec![proj_dim, proj_dim], 0.01);
+    add("v.token_embd.img_break", vec![proj_dim], 0.05);
 
     let mut bytes = Vec::new();
     let mut w = GgufWriter::new(&mut bytes, &md, specs).unwrap();

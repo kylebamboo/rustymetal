@@ -62,6 +62,10 @@ impl RandomAccessBlob for PreadFile {
             format!("offload: external shard {}: truncated read at offset {offset} (expected {} bytes)", self.path.display(), dst.len())
         } else { format!("offload: external shard {}: {e}", self.path.display()) }))
     }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.file.metadata().ok().map(|m| m.len())
+    }
 }
 
 #[derive(Clone)]

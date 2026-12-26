@@ -19,6 +19,15 @@ pub(super) struct PoolEntry {
     pub arena: MetalComponentPlanes,
 }
 
+/// Pre-staged decode span produced by pre-mixer `pread` overlap (zero duplicate `reserve_layer_batch`
+/// or `pread`s when consumed by `dispatch_arch::run_nemochonk_moe_prepared`).
+pub(crate) struct PreparedDecodeSpan {
+    pub(super) views: Vec<Experts>,
+    pub(super) slot_arrays: Vec<Array>,
+    pub(super) orig_idx: Array,
+    pub(super) span: Range<usize>,
+}
+
 pub(super) const fn virt_layer_id(phys_layer: u16, comp_idx: usize) -> Option<u16> {
     match phys_layer.checked_mul(4) { Some(base) => base.checked_add(comp_idx as u16), None => None }
 }
@@ -84,7 +93,7 @@ fn build_decode_jobs(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn eval_decode_span<F>(
+pub(super) fn prepare_decode_span(
     device: Device,
     pools: &mut BTreeMap<ComponentPoolKey, PoolEntry>,
     lookahead: Option<&mut super::lookahead_runtime::LookaheadRuntime>,
@@ -93,11 +102,7 @@ pub(super) fn eval_decode_span<F>(
     orig_idx: &Array,
     span: Range<usize>,
     top_k: usize,
-    run_fn: &mut F,
-) -> Result<Array>
-where
-    F: FnMut(&[Experts], &[Array], &Array, Range<usize>) -> Result<Array>,
-{
+) -> Result<PreparedDecodeSpan> {
     let mut by_pool: BTreeMap<ComponentPoolKey, Vec<(usize, &ComponentSource)>> = BTreeMap::new();
     for (c_idx, c) in desc.components.iter().enumerate() {
         by_pool.entry(c.spec.pool_key()).or_default().push((c_idx, c));
@@ -169,7 +174,26 @@ where
         slot_arrays.push(Array::from_indices(&mapped, &[span.len(), top_k], device)?);
         views.push(entry.arena.as_experts_view(entry.arena.total_slots())?);
     }
-    run_fn(&views, &slot_arrays, orig_idx, span)
+    Ok(PreparedDecodeSpan { views, slot_arrays, orig_idx: orig_idx.clone(), span })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_decode_span<F>(
+    device: Device,
+    pools: &mut BTreeMap<ComponentPoolKey, PoolEntry>,
+    lookahead: Option<&mut super::lookahead_runtime::LookaheadRuntime>,
+    desc: &PhysicalMoeLayerDesc,
+    idx_u32: &[u32],
+    orig_idx: &Array,
+    span: Range<usize>,
+    top_k: usize,
+    run_fn: &mut F,
+) -> Result<Array>
+where
+    F: FnMut(&[Experts], &[Array], &Array, Range<usize>) -> Result<Array>,
+{
+    let prep = prepare_decode_span(device, pools, lookahead, desc, idx_u32, orig_idx, span, top_k)?;
+    run_fn(&prep.views, &prep.slot_arrays, &prep.orig_idx, prep.span)
 }
 
 /// Resolve a GGUF tensor name (`blk.{i}.ffn_{gate,up,down,gate_up}_exps.weight`) to an offloaded handle.

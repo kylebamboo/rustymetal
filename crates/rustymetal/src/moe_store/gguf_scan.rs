@@ -26,6 +26,7 @@ fn arch_kind(arch: Arch) -> MoeArchKind {
         Arch::Inkling2 | Arch::Inkling2Loop => MoeArchKind::Inkling2,
         Arch::Lfm2 | Arch::Lfm2Moe => MoeArchKind::Lfm2,
         Arch::NemotronH | Arch::NemotronHMoe => MoeArchKind::NemotronH,
+        Arch::NemoChonk => MoeArchKind::NemoChonk,
         Arch::GptOss => MoeArchKind::GptOss,
         _ => MoeArchKind::Generic,
     }
@@ -58,6 +59,7 @@ pub(super) fn scan_moe_layers(
     let top_k = mc.config.moe.as_ref().map(|m| m.num_experts_per_tok)
         .or_else(|| mc.gemma4.as_ref().map(|g4| g4.num_experts_per_tok))
         .or_else(|| mc.nemotron_h.as_ref().map(|nh| nh.num_experts_per_tok))
+        .or_else(|| mc.nemochonk.as_ref().filter(|nc| nc.has_moe()).map(|nc| nc.moe.num_experts_per_tok))
         .unwrap_or(0);
     if top_k == 0 {
         return Ok(Vec::new());
@@ -83,6 +85,11 @@ pub(super) fn scan_moe_layers(
             p("ffn_down_exps.weight"),
         );
         let Some(dn_info) = g.info(&d_name) else { continue };
+        if mc.arch == Arch::NemoChonk && g.info(&g_name).is_some() {
+            return Err(crate::Error::Format(format!(
+                "nemochonk: block {i} unexpected ffn_gate_exps.weight (2-matrix up/down MoE only)"
+            )));
+        }
         let dn_sh = dn_info.shape();
         if dn_sh.len() != 3 { continue; }
         let num_experts = dn_sh[0];

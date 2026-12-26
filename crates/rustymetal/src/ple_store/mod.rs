@@ -36,6 +36,11 @@ use std::sync::Arc;
 /// Single-method random-access byte source for `PlePrefetchPool` (`FileExt::read_exact_at` or test slice).
 pub trait RandomAccessBlob: Send + Sync {
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<()>;
+
+    /// Total byte length of this blob when known (used to report exact `got` bytes on short reads).
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// In-memory [`RandomAccessBlob`] for synthetic and fault-injection tests.
@@ -49,6 +54,10 @@ impl RandomAccessBlob for MemoryBlob {
             Some(s) => { dst.copy_from_slice(s); Ok(()) }
             None => Err(Error::Io(format!("offload: external shard {}: truncated read at offset {offset} (expected {} bytes)", self.label, dst.len()))),
         }
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.data.len() as u64)
     }
 }
 

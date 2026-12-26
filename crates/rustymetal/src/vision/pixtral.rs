@@ -7,11 +7,68 @@
 //! it): the first half of each head rotates by the patch row, the second half by the column,
 //! the second half's frequencies shifted by `theta^(-2 / head_dim)`.
 
-use super::weights::{linear, tensor_f32};
+use super::weights::{has, linear, linear_opt_bias, tensor_f32};
 use super::VisionConfig;
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, Value};
 use crate::nn::Linear;
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
+
+const NEMOCHONK_ROTARY_MISMATCH_ERR: &str = "mmproj: pixtral rotary pair layout mismatch for nemochonk";
+
+/// Validate that a Pixtral mmproj GGUF uses adjacent-pair (`traditional = true`) 2-D rotary
+/// layout matching `PixtralVit` (never NeoX half-split pairs) and carries `v.token_embd.img_break`
+/// and complete projector biases if biased.
+pub(super) fn validate_nemochonk_mmproj(g: &Gguf, c: &VisionConfig) -> Result<()> {
+    let d = c.head_dim();
+    if d == 0 || !d.is_multiple_of(4) {
+        return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
+    }
+    if let Some(rd) = g.get("clip.vision.rope.dimension_count").and_then(Value::as_u64)
+        && usize::try_from(rd).ok() != Some(d)
+    {
+        return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
+    }
+    for key in ["clip.vision.rope_type", "clip.vision.attention.rope_type"] {
+        if let Some(v) = g.get(key) {
+            let ok = if let Some(s) = v.as_str() {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "normal" | "norm" | "interleaved" | "traditional" | "pixtral"
+                )
+            } else {
+                v.as_u64() == Some(0)
+            };
+            if !ok {
+                return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
+            }
+        }
+    }
+    for key in ["clip.vision.rope_neox", "clip.vision.attention.rope_neox", "clip.vision.use_neox_rope"] {
+        if g.get(key).and_then(Value::as_bool) == Some(true) {
+            return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
+        }
+    }
+    for key in ["clip.vision.rope_interleaved", "clip.vision.attention.rope_interleaved"] {
+        if g.get(key).and_then(Value::as_bool) == Some(false) {
+            return Err(Error::Format(NEMOCHONK_ROTARY_MISMATCH_ERR.into()));
+        }
+    }
+    let Some(brk) = g.info("v.token_embd.img_break") else {
+        return Err(Error::Format("mmproj: missing tensor v.token_embd.img_break".into()));
+    };
+    if brk.shape() != [c.projection_dim] {
+        return Err(Error::Format(format!(
+            "mmproj: v.token_embd.img_break has shape {:?}, expected [{}]",
+            brk.shape(),
+            c.projection_dim
+        )));
+    }
+    if has(g, "mm.1.bias") != has(g, "mm.2.bias") {
+        let missing = if has(g, "mm.1.bias") { "mm.2.bias" } else { "mm.1.bias" };
+        return Err(Error::Format(format!("mmproj: missing tensor {missing}")));
+    }
+    Ok(())
+}
 
 struct Layer {
     ln1: Array,
@@ -41,6 +98,9 @@ pub(super) struct PixtralVit {
 impl PixtralVit {
     pub(super) fn load(g: &Gguf, c: &VisionConfig) -> Result<PixtralVit> {
         let p = c.patch_size;
+        if c.head_dim() == 0 || !c.head_dim().is_multiple_of(4) {
+            return Err(Error::Format("mmproj: pixtral head_dim must be a positive multiple of 4".into()));
+        }
         let patch = tensor_f32(g, "v.patch_embd.weight")?;
         if patch.shape() != [c.n_embd, 3, p, p] {
             return Err(Error::Format(format!("mmproj: v.patch_embd.weight has shape {:?}, expected [{}, 3, {p}, {p}]", patch.shape(), c.n_embd)));
@@ -65,8 +125,17 @@ impl PixtralVit {
             layers.push(layer);
         }
         let merger = linear(g, "mm.patch_merger", false)?;
-        let (mm1, mm2) = (linear(g, "mm.1", false)?, linear(g, "mm.2", false)?);
-        if merger.in_features() != c.n_merge * c.n_merge * c.n_embd || merger.out_features() != c.n_embd || mm2.out_features() != c.projection_dim {
+        if has(g, "mm.1.bias") != has(g, "mm.2.bias") {
+            let missing = if has(g, "mm.1.bias") { "mm.2.bias" } else { "mm.1.bias" };
+            return Err(Error::Format(format!("mmproj: missing tensor {missing}")));
+        }
+        let (mm1, mm2) = (linear_opt_bias(g, "mm.1")?, linear_opt_bias(g, "mm.2")?);
+        if merger.in_features() != c.n_merge * c.n_merge * c.n_embd
+            || merger.out_features() != c.n_embd
+            || mm1.in_features() != c.n_embd
+            || mm1.out_features() != mm2.in_features()
+            || mm2.out_features() != c.projection_dim
+        {
             return Err(Error::Format("mmproj: pixtral projector shapes do not match n_embd / spatial_merge_size / projection_dim".into()));
         }
         let img_break = tensor_f32(g, "v.token_embd.img_break")?;

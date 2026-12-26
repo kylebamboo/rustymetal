@@ -226,10 +226,9 @@ pub fn attach(
     }
     if model.nemochonk.is_some() {
         let g = Gguf::open(path, model.device)?;
-        if VisionModel::read_config(&g)?.kind == ProjectorKind::Pixtral {
-            return Err(Error::Unsupported(
-                "Pixtral vision projector for NemoChonk is not supported until Slice 3 (nemochonk-vision-and-ssd-stream)".into(),
-            ));
+        let cfg = VisionModel::read_config(&g)?;
+        if cfg.kind == ProjectorKind::Pixtral {
+            pixtral::validate_nemochonk_mmproj(&g, &cfg)?;
         }
     }
     let mut vm = VisionModel::load(path, model.device)?;
@@ -241,7 +240,7 @@ pub fn attach(
         ProjectorKind::Gemma4V => model.gemma4.is_some(),
         ProjectorKind::Llama4 => model.llama4.is_some(),
         ProjectorKind::MuseGlimmer15 => model.muse.is_some(),
-        ProjectorKind::Pixtral => model.deepseek2.as_ref().is_some_and(|d| d.config.mistral4),
+        ProjectorKind::Pixtral => model.deepseek2.as_ref().is_some_and(|d| d.config.mistral4) || model.nemochonk.is_some(),
     };
     if !fits {
         return Err(Error::Unsupported(format!("--mmproj: a {:?} projector does not belong to this model architecture", c.kind)));

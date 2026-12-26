@@ -386,3 +386,44 @@ It does not measure SRAM usage. The prior M3 Ultra reflection check (macOS build
 `26C62`, candidate `219ebcf0`, baseline `1668c64d`) recorded ordinary/thread-invariant
 flags `0/1` for all 12 GDP pipelines. All three existing MXFP4 bucket-QMV act
 variants recorded `1/1` on both builds, and no shared pipeline gained either flag.
+
+---
+
+## 8. Slice 3: Pixtral `mmproj`, SSD MoE Pre-Mixer Overlap & `TurnRewindRing`
+
+- **Pixtral `mmproj` (`vision.rs`, `vision/pixtral.rs`):**
+  - Unlocked for `model.nemochonk.is_some()` via `vision::attach` and `qwen4::mm::embed`
+    embedding splice in `nemochonk::forward` (`qwen4::mm::model_tokens` in `nemochonk::mtp`).
+  - Validates adjacent-pair (`traditional = true`) 2-D rotary layout (`head_dim % 4 == 0`,
+    `clip.vision.rope.dimension_count == head_dim` when present, `rope_type` normal/interleaved,
+    not NeoX/half-split) before attaching; mismatch fails closed with
+    `"mmproj: pixtral rotary pair layout mismatch for nemochonk"`. Missing
+    `v.token_embd.img_break` or unpaired/wrong-shape projector biases (`mm.1.bias`/`mm.2.bias`)
+    fail closed with `Error::Format`.
+  - Vision encoder parity matches `<= 1e-4 * max(|ref|, 1)` and `0-ULP` GPU == CPU under
+    `ExecMode::Exact`.
+- **SSD MoE Pre-Mixer `pread` Overlap (`moe_store/`, `offload/plan.rs`, `nemochonk/`):**
+  - `moe_store/gguf_scan.rs` scans trunk 2-matrix (`up`/`down`, `UpDownOnly`) Shortcut-MoE
+    blocks (`28` Nano / `36` Flash, never inline `blk.{layers}` MTP, keeping `blk.40` resident)
+    and refuses `ffn_gate_exps.weight` fail-closed.
+  - Budget accounting (`moe_store/gguf_load.rs`) deducts resident trunk + inline `blk.{layers}`
+    MTP (`~1.69 GiB`) + true `kv_est.peak_bytes` (`12.0`–`13.5 KiB/tok` + `Tq <= 64` DSA scratch +
+    `27.0`/`56.25 MiB` GDP-3 state) + `T = 4` `KvSpecSteps` + `PrefillStagingRing` bounce reserve
+    via `checked_mul(1 << 20)` BEFORE sizing `MoeOffloadStore` `pool_budget` (never
+    `.max(total_moe_bytes)`).
+  - Pre-mixer overlap (`nemochonk/forward.rs`, `moe_store/eval_node.rs`,
+    `moe_store/dispatch_arch.rs`): routes `shortcut` pre-mixer, submits mixer GPU work via
+    stack-owned `eval_submit` (zero `thread_local!` `EvalTicket`s, zero MoE arena handles bound),
+    stages decode experts via `Arc::get_mut`-checked `pread` + repack on CPU, awaits
+    `mixer_ticket.wait()?`, and dispatches `run_nemochonk_moe_prepared` with `0-ULP` Exact parity
+    to resident NemoChonk.
+  - Pinned `moe_store` safety errors:
+    - Arena in-use (`ArenaInUse`): includes `"moe_arena: attempted CPU write while {n} GPU command buffers hold this arena"`.
+    - Short `pread` (`ShortPread`): `"moe_store: short pread at offset {off}: expected {want} B, got {got} B"`.
+- **`TurnRewindRing` (`kvcache/rewind.rs`, `serve/radix/ring.rs`):**
+  - Captures GDP-3 `conv` + `s` (`27.0 MiB` Nano / `56.25 MiB` Flash; `1 + 4` slots = `135`/`281 MiB`
+    pageable host `Box<[u8]>` inside the `512 MiB` default host budget) and optional single-token
+    `[1, 1, d_model]` `mtp_last_hc` (`<= 32 KiB`), holding `0 B` wired Metal RAM and `0` KV /
+    `idx_k` / MTP KV handles (`donatable(1, 1) == true` and `donatable(2, 2) == true` preserved;
+    `owned_bytes() == 0` after drop).
+  - `compute_arch_fingerprint` folds NemoChonk GDP/DSA dimensions and per-block `is_gdp` schedule.

@@ -30,13 +30,16 @@ fn mib_to_bytes(mib: u64) -> Result<u64> {
     mib.checked_mul(1 << 20).ok_or_else(|| MoeStoreError::ArithmeticOverflow.into())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_and_build_gguf_offload(
     g: &Gguf,
     mc: &ModelConfig,
     f32_residual: bool,
+    skip_mtp: bool,
     offload: &OffloadOptions,
     ple_table_bytes: u64,
     has_ple_or_engram: bool,
+    arch_kv_override: Option<(crate::kvcache::KvEstimate, u64)>,
 ) -> Result<ResolvedGgufOffload> {
     let facts = if g.device() == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
     let mem_probe = crate::preflight::offload_memory(&facts);
@@ -55,10 +58,15 @@ pub(crate) fn plan_and_build_gguf_offload(
             offload.mode.as_str()
         )));
     }
+    let mtp_prefix = format!("blk.{}.", mc.config.num_layers);
     let total_moe_bytes: u64 = layers0.iter().filter_map(PhysicalMoeLayerDesc::layer_arena_bytes).sum();
     let max_layer_bytes: u64 = layers0.iter().filter_map(PhysicalMoeLayerDesc::aligned_bank_bytes).max().unwrap_or(0);
     let non_ple_bytes: u64 = g.tensors().iter()
-        .filter(|t| !crate::ple_store::is_ple_table_tensor_name(&t.name) && !g.is_nvfp4_scale_of(&t.name))
+        .filter(|t| {
+            !crate::ple_store::is_ple_table_tensor_name(&t.name)
+                && !g.is_nvfp4_scale_of(&t.name)
+                && !(mc.nemochonk.is_some() && skip_mtp && mc.mtp_layers > 0 && t.name.starts_with(&mtp_prefix))
+        })
         .fold(0_u64, |a, t| a.saturating_add(crate::preflight::tensor_repacked_bytes(t)));
     let fixed_backbone_bytes = non_ple_bytes.saturating_sub(total_moe_bytes);
     let budget_bytes = match offload.mem_budget_mib {
@@ -66,7 +74,7 @@ pub(crate) fn plan_and_build_gguf_offload(
         None => mem_probe.usable_budget_bytes.unwrap_or(0),
     };
     let budget_mib = budget_bytes >> 20;
-    let kv_est = estimate_load_kv(mc, g.device());
+    let (kv_est, spec_steps_bytes) = arch_kv_override.unwrap_or_else(|| (estimate_load_kv(mc, g.device()), 0));
     let max_experts = layers0.iter().map(|l| l.num_experts).max().unwrap_or(0);
     let max_top_k = layers0.iter().map(|l| l.top_k).max().unwrap_or(0);
     let max_bpe = layers0.iter().filter_map(PhysicalMoeLayerDesc::total_arena_expert_bytes).max().unwrap_or(0) as u64;
@@ -80,7 +88,8 @@ pub(crate) fn plan_and_build_gguf_offload(
         bytes_per_expert: max_bpe,
         max_layer_bytes: max_layer_bytes.max(fixed_backbone_bytes.min(1 << 20)),
     }
-    .with_kv_estimate(&kv_est);
+    .with_kv_estimate(&kv_est)
+    .with_extra_scratch(spec_steps_bytes);
     let def_engram = if has_ple_or_engram { (crate::ple_store::DEFAULT_PLE_CACHE_BYTES >> 20) as u64 } else { 0 };
     let (rung, enable_nocache, auto_res, engram_mib) = match offload.mode {
         OffloadMode::None => (OffloadRung::AllResident, false, total_moe_layers, 0),
@@ -124,11 +133,26 @@ pub(crate) fn plan_and_build_gguf_offload(
         ..PoolHardwareCaps::default()
     };
     let engram_bytes = mib_to_bytes(engram_mib)?;
+    // NemoChonk deducts resident trunk + inline `blk.40` MTP (`fixed_backbone_bytes`) + true
+    // `kv_est.peak_bytes` (12-13.5 KiB/tok + Tq<=64 DSA scratch + GDP-3 state) + `T=4`
+    // `KvSpecSteps` + `PrefillStagingRing` bounce reserve BEFORE sizing `pool_budget`.
+    let prefill_staging_reserve = if mc.nemochonk.is_some() && rung == OffloadRung::HybridMoePool {
+        max_layer_bytes
+    } else {
+        0
+    };
     let remaining = budget_bytes
         .saturating_sub(fixed_backbone_bytes)
         .saturating_sub(kv_est.peak_bytes as u64)
-        .saturating_sub(engram_bytes);
-    let moe_budget = if offload.moe_cache_mib > 0 { mib_to_bytes(offload.moe_cache_mib)? } else { remaining };
+        .saturating_sub(engram_bytes)
+        .saturating_sub(spec_steps_bytes)
+        .saturating_sub(prefill_staging_reserve);
+    let moe_budget = if offload.moe_cache_mib > 0 {
+        let req = mib_to_bytes(offload.moe_cache_mib)?;
+        if offload.mem_budget_mib.is_some() { req.min(remaining) } else { req }
+    } else {
+        remaining
+    };
     let plan = if rung == OffloadRung::SequentialLayerDoubleBuffer {
         if max_layer_bytes == 0 {
             return Err(Error::InvalidArgument("offload: invalid layer geometry (max_layer_bytes=0)".into()));

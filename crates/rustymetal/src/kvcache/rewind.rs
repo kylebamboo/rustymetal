@@ -157,6 +157,15 @@ pub fn compute_arch_fingerprint(model: &LlamaModel, kv: &KvCacheConfig) -> u64 {
     ] {
         h.update(&v.to_le_bytes());
     }
+    if let Some(nc) = &model.nemochonk {
+        let (g, d) = (&nc.config.gdp, &nc.config.dsa);
+        for v in [g.num_heads, g.k_head_dim, g.v_head_dim, g.conv_kernel, d.head_dim, nc.config.blocks.len()] {
+            h.update(&(v as u64).to_le_bytes());
+        }
+        for b in &nc.config.blocks {
+            h.update(&[u8::from(b.is_gdp)]);
+        }
+    }
     h.update(model.activation_dtype().name().as_bytes());
     h.digest()
 }
@@ -266,7 +275,12 @@ pub fn capture_turn_checkpoint(
     let ple_contig: Vec<Option<Array>> = cache.qwen4_ple_conv.iter().map(|a| a.as_ref().map(Array::try_contiguous).transpose()).collect::<Result<_>>()?;
     let ink_contig: Vec<Option<Array>> = cache.inkling2_conv.iter().map(|a| a.as_ref().map(Array::try_contiguous).transpose()).collect::<Result<_>>()?;
     let hc_contig: Option<Array> = match mtp_last_hc {
-        Some(hc) if hc.size().saturating_mul(hc.dtype().size()) <= MTP_LAST_HC_MAX_BYTES => Some(hc.try_contiguous()?),
+        Some(hc)
+            if (matches!(hc.shape(), [1, 1, d] if *d > 0) || matches!(hc.shape(), [1, 1, 1, d] if *d > 0))
+                && hc.size().saturating_mul(hc.dtype().size()) <= MTP_LAST_HC_MAX_BYTES =>
+        {
+            Some(hc.try_contiguous()?)
+        }
         _ => None,
     };
 

@@ -688,7 +688,10 @@ impl Gguf {
                         "nemochonk: MTP block {il} expert_used_count {mtp_used} must be in 1..={mtp_experts}"
                     )));
                 }
-                Some(Box::new(load_mtp_block_with(self, &rd, il, &c, &nc, ff_exp, mtp_experts, mtp_used, false)?))
+                let mtp_rd = TensorReader::new(self, None);
+                let head = load_mtp_block_with(self, &mtp_rd, il, &c, &nc, ff_exp, mtp_experts, mtp_used, false)?;
+                mtp_rd.finish()?;
+                Some(Box::new(head))
             } else {
                 None
             }

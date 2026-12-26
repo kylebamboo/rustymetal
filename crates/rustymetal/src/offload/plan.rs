@@ -110,6 +110,13 @@ impl ModelMemoryFootprint {
         self.kv_and_scratch_bytes = est.peak_bytes as u64;
         self
     }
+
+    /// Add additional non-KV scratch bytes (e.g. NemoChonk `T = 4` `KvSpecSteps` GDP snapshots)
+    /// to `kv_and_scratch_bytes` with saturating arithmetic.
+    pub fn with_extra_scratch(mut self, extra_bytes: u64) -> Self {
+        self.kv_and_scratch_bytes = self.kv_and_scratch_bytes.saturating_add(extra_bytes);
+        self
+    }
 }
 
 /// Typed planner failures with verbatim contract messages (`docs/FP_CONTRACT_SSD_OFFLOAD.md` §6.4).

@@ -9,6 +9,7 @@ mod fp_invariants;
 mod mtp;
 mod safety_and_refusals;
 mod t1_kernels;
+mod vision_offload_rewind;
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
 

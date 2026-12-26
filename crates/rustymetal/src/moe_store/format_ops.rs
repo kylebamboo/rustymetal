@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoeArchKind {
-    Gemma4, DeepSeek2, Qwen4, Llama4, Inkling2, Lfm2, NemotronH, GptOss, Generic,
+    Gemma4, DeepSeek2, Qwen4, Llama4, Inkling2, Lfm2, NemotronH, NemoChonk, GptOss, Generic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,8 +103,8 @@ pub fn select_expert_nvfp4_scales(
 /// Match each architecture's resident GGUF loader dtype rule for dense float 3-D expert tensors.
 pub fn expected_dense_expert_dtype(arch: Arch, embd_ty: GgmlType, file_dt: Dtype, f32_residual: bool) -> Dtype {
     match arch {
-        // Nemotron-H & LFM2 keep dense expert weights in their native file dtype (`TensorReader::native`).
-        Arch::NemotronH | Arch::NemotronHMoe | Arch::Lfm2 | Arch::Lfm2Moe => file_dt,
+        // Nemotron-H, LFM2, and NemoChonk keep dense expert weights in their native file dtype (`TensorReader::native`).
+        Arch::NemotronH | Arch::NemotronHMoe | Arch::Lfm2 | Arch::Lfm2Moe | Arch::NemoChonk => file_dt,
         // DeepSeek2, GLM-5, Kimi-Linear, and gpt-oss always cast dense experts to `act`.
         Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::GptOss => {
             if f32_residual { Dtype::F32 } else { embd_ty.dtype().unwrap_or(Dtype::F32) }
