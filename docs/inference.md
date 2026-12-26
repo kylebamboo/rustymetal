@@ -18,7 +18,7 @@
   The loader also checks the row count in the mapped-weight and NVFP4 scale paths.
   See the [Unigram contract](FP_CONTRACT_ENCODERS.md#6-tokenizer-extensions) for GGUF score validation.
 - **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF & multi-shard BF16 HF `model_type = "gemma4"` / `"gemma4_text"` safetensors, incl. KV-sharing PLE `E4B` / `E2B` — Per-Layer Embeddings, donor-only KV sharing, `B = 1` / `--slots 1` in this build; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF, and HF safetensors `model_type` `inkling2` / `inkling2_loop` / `inkling2_text` / `inkling2_loop_text` including mixed `NVFP4`/`MXFP8` experts; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §8), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
-  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), DeepSeek V4.1 (`deepseek41` GGUF Exact text decoder Slice 1; [FP_CONTRACT_DEEPSEEK41.md](FP_CONTRACT_DEEPSEEK41.md)), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nemochonk` (Mistral 5 Nano & Flash; [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md)), `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert` GGUF; `hf-to-gguf` still refuses `eurobert`; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md); see below).
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), DeepSeek V4.1 (`deepseek41` GGUF Exact text decoder Slice 1; [FP_CONTRACT_DEEPSEEK41.md](FP_CONTRACT_DEEPSEEK41.md)), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nemochonk` (Mistral 5 Nano & Flash; [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md)), `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert` GGUF and HF→GGUF export; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md); see below).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -63,7 +63,8 @@ it in the generate arguments. See the [generate CLI reference](CLI_REFERENCE.md#
 | `--allow-routed-experts` | opt in to routed-expert operations in JSON replay. Requires `--wsp-patch`. See [WSP replay](CLI_WSP.md#routed-expert-edits-and-replay). |
 | `--adapter DIR`, `--lora DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
-| `--mtp-min-accept P` | acceptance threshold in `[0, 1]` (default `0.12`) for sidecar (`--draft-head`) or inline MTP (`--mtp K > 0`) generation |
+| `--mtp-model PATH` | attach an external NemoChonk MTP sidecar GGUF (REAP-safe; defaults `K = 3`; mutually exclusive with inline MTP, `--no-mtp`/`--mtp 0`, `--adapter`/`--fuse-adapter`, `--draft-model`, `--draft-head`, and encoders) |
+| `--mtp-min-accept P` | acceptance threshold in `[0, 1]` (default `0.12`) for sidecar (`--draft-head`), inline MTP (`--mtp K > 0`), or external `--mtp-model` generation |
 | `--attn flash` | select flash attention explicitly. Fast generation can also select it from a [matching tune profile](SERVE_TUNING.md#tier-t1-tune-profile). |
 | `-md PATH`, `--draft-model PATH`, `--model-draft PATH` | use a same-vocabulary attention-only draft model (or auto-detect a `rustymetal.draft_head` sidecar). Positive `--mtp K` conflicts with an external draft. |
 | `--draft-head PATH` | use a target-conditioned sidecar (`rustymetal.draft_head` from `draft-train`); refuses standalone checkpoints, `--draft-model`, and `--mtp K > 0` |
@@ -95,9 +96,10 @@ Heads:
   modules with the KPool indexer, including GLM-5.4 query-LoRA, partial RoPE and `index_kpool = 1`
   support. On `glm_loop`, `L` is the physical layer count. Files whose `nextn` tensors were
   stripped load without a head. [GLM-5 contract](FP_CONTRACT_GLM5.md)
-- NemoChonk (`nemochonk`): optional inline `blk.{layers}` (`nextn_predict_layers in {0, 1}`, plain
-  single-stream Sparse-MQA + 2-matrix MoE with REAP-safe MTP expert count, `NEMO_MTP_DEFAULT_K = 3`,
-  `0-ULP` Exact parity with `gdp_with_steps` rollback, and `"mtp_nemochonk"` slot persistence;
+- NemoChonk (`nemochonk`): optional inline `blk.{layers}` (`nextn_predict_layers in {0, 1}`) or
+  external `--mtp-model PATH` sidecar GGUF (`mtp_model` in `--models-config`; plain single-stream
+  Sparse-MQA + 2-matrix MoE with REAP-safe MTP expert count, `NEMO_MTP_DEFAULT_K = 3`, `0-ULP` Exact
+  parity with `gdp_with_steps` rollback, and `"mtp_nemochonk"` slot persistence;
   [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md) §5.1).
 
 DeepSeek-family heads:
@@ -282,17 +284,27 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   `tx.commit()`: CoW and tail blocks are allocated up front and written in place (`Prim::PagedKvCopyBlock` /
   `Prim::PagedKvWrite`, no full-pool copy); dropping the transaction (or an allocation fault) frees only the
   newly allocated blocks and leaves `seq` and its siblings bit-identical; a commit refuses while external
-  references to `k_pool` / `v_pool` are live. Attention reads through the block table with
-  `pool.try_attention_layer(layer, &seq, &q, scale, offset, AttnImpl::Exact)` (or
-  `try_attention_layer_batch` over ragged sequences); it is exact only (`AttnImpl::Exact`, no silent
-  fallback to `gather_layer`) and, in full unquantised mode, 0-ULP `GPU == CPU == contiguous try_kv_attention` across dtypes, permuted
-  block IDs, CoW forks and ragged batched decode (`B >= 1`). Full-mode `Tq4` / `TqK8V4` is also eligible
-  (`reference::tq4::check_head_dim`); paged TQ4 attention is not claimed 0-ULP against contiguous attention.
+  references to `k_pool` / `v_pool` are live. For multi-sequence steps, `pool.begin_batch_append(&mut seqs, counts)`
+  returns a `PagedBatchWriteTx` (`PagedSeqView`, `SlotQkv`) that reserves CoW/tail blocks for all `B` sequences
+  atomically, chains per-layer writes linearly and attends strictly off post-write planes in
+  `write_and_attend_layer`, and commits in one `eval` via `commit_with_roots`; `LlamaModel::forward_batch_tokens_paged`
+  wraps this as a single-graph `Exact`-only paged forward bridge for `Standard | MiniCpm5` (0-ULP vs contiguous
+  in dense mode; 0-ULP GPU == CPU in `Tq4`/`TqK8V4`). `pool.bucketed_bytes()` /
+  `PagedKvPool::estimate_bucketed_bytes(_for_model)` report 16 KiB-bucketed pool + scratch bytes. Attention reads
+  through the block table with `pool.try_attention_layer(layer, &seq, &q, scale, offset, AttnImpl::Exact)` (or
+  `try_attention_layer_batch` and the explicit-`ExecMode` `*_with_mode` variants over ragged sequences); dense pools
+  require both `AttnImpl::Exact` and `ExecMode::Exact` (no silent fallback to `gather_layer`) and are 0-ULP
+  `GPU == CPU == contiguous try_kv_attention` across dtypes, permuted block IDs, CoW forks and ragged batched
+  decode (`B >= 1`). Full-mode `Tq4` / `TqK8V4` is also eligible (`reference::tq4::check_head_dim`; paged TQ4
+  refuses `AttnImpl::Flash` unless `ExecMode::Fast`, and `offload::cli::resolve_kv_at_load_for_paged(..., true)`
+  keeps legacy `Tq4`/`TqK8V4` without upgrading to sealed KV while refusing `--kv-sparse-top-k` and other quant
+  modes); paged TQ4 attention is not claimed 0-ULP against contiguous attention.
   `gather_layer` dequantises a Q8 `U32` plane and inverse-rotates a TQ4 plane, 0-ULP against that
   decode-then-unrotate definition, not against the pre-quant activation. Windowed TQ4 returns
-  `kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1`.
+  `kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1`;
+  Llama 4 returns `"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`.
   Affine quantisation, sealed KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), a window, sinks, recurrent state, and the same non-full models (sliding window,
-  per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, chunked Llama 4, populated `mla_kv`)
+  per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, populated `mla_kv`)
   stay refused (`"paged_kv: only full-mode non-quantised KV is supported"`, `"sealed KV is unavailable in paged pools"`, or the recurrent-state string).
   Contract: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 

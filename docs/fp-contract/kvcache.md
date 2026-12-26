@@ -630,7 +630,8 @@ require recurrent state.
 
 
 **Paged full-mode KV pool (`PagedKvPool` ↔ `reference::kvcache::paged_attention` ↔ `kv_paged_*` in `kvcache.metal`).**
-In full unquantised mode, [`PagedKvPool::try_attention_layer`] and [`PagedKvPool::try_attention_layer_batch`]
+In full unquantised mode, [`PagedKvPool::try_attention_layer`] / [`PagedKvPool::try_attention_layer_with_mode`] and
+[`PagedKvPool::try_attention_layer_batch`] / [`PagedKvPool::try_attention_layer_batch_with_mode`]
 (`Prim::KvAttentionPaged`) read keys and values through each sequence's physical block table in ascending logical
 position order `j ∈ 0 .. min(offset + i + 1, seq_len)` (`phys = block_table[j / block_size]`, `in_blk = j % block_size`),
 strictly bounding `j < seq_len` so stale tail rows `[seq_len, n_blocks * block_size)` are never read (Invariant I1).
@@ -643,6 +644,29 @@ That attention claim is full unquantised mode. Full-mode `Tq4` / `TqK8V4` is eli
 (`check_eligible` / `check_cache_eligible` / `for_model`, head dim via `reference::tq4::check_head_dim`);
 this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv_attention`.
 
+**Batched write transaction & paged forward bridge (Slice 2A; `kvcache/pool/{batch,attend}.rs`, `nn/paged_forward.rs`):**
+- [`PagedKvPool::begin_batch_append`] returns a multi-sequence RAII transaction (`PagedBatchWriteTx`, using
+  borrowed `PagedSeqView` block tables and `SlotQkv` per-slot `(q, k, v)` inputs). It reserves CoW blocks
+  (giving distinct copies to every slot sharing a partial tail block with `refcount >= 2`) and new tail blocks
+  across all `B >= 1` sequences atomically under one allocator lock, chains per-layer writes linearly
+  (`pool[l] -> copy_block* -> write(0) -> ... -> write(B-1) = p_final`), attends strictly against `p_final`
+  via post-append views in `write_and_attend_layer` (batching all `Tq == 1` slots into one paged attention call
+  and dispatching `Tq > 1` slots individually, restoring slot order), checks in-place pool donation and
+  evaluates all roots and pending pool planes in one `eval` in `commit_with_roots` before releasing superseded
+  CoW blocks, and releases only newly allocated CoW/tail blocks on uncommitted drop.
+- [`LlamaModel::forward_batch_tokens_paged`] drives `B >= 1` ragged sequences in one `[1, M_tot, hidden_size]`
+  projection/MLP graph and one `eval` via `PagedBatchWriteTx`, returning `[m_s, vocab_size]` when
+  `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible under Slice 2A for
+  `ArchId::Standard | ArchId::MiniCpm5` with `sliding_window == None`, `layer_attn == None`, no recurrent state,
+  no Llama 4, no residual steering, and no multimodal projector, strictly under `ExecMode::Exact` and
+  `AttnImpl::Exact` (dense or eligible `Tq4` / `TqK8V4`), preserving `q_norm`/`k_norm`, `output_gate`,
+  `attn_temp_scale`, and active LoRA adapters. Dense `Exact` matches contiguous `forward` /
+  `forward_batch_tokens_selected` at **0-ULP (`to_bits()`)** on both GPU and CPU; `Tq4` / `TqK8V4` `Exact` is
+  **0-ULP GPU == CPU**. On any error, `pool` and every `seq` stay rolled back to their pre-call state.
+- `PagedKvPool::bucketed_bytes` and `PagedKvPool::estimate_bucketed_bytes(_for_model)` report the 16 KiB
+  page-bucketed (`alloc::bucket`) backing pool bytes plus score scratch and TQ4 boundary-Q8 gather temporary
+  allowance.
+
 `gather_layer` returns `[1, Hkv, seq.len, D]` in `self.dtype`. A `U32` Q8 plane is `try_kv_dequantize`.
 A `Tq4` plane is `try_kv_tq4_decode` then `try_kv_tq4_rotate(..., inverse = true)`.
 `paged_tq4_gather_layer_unrotated_and_dtype_guards` (`kvcache/pool/tests.rs`) locks 0-ULP `to_bits` against
@@ -650,23 +674,33 @@ that decode-then-inverse-rotate definition (boundary layer 0 is Q8 when `tq4_pro
 `max_diff < 0.25` check against the pre-quant tensor is only a smoke check that the result is in unrotated
 space: it is not a numerical bound and not 0-ULP versus the pre-quant activation.
 
-Eligibility (`pool.rs`): a recurrent model returns `"paged_kv: model has recurrent state; paged KV is not supported"`.
-Windowed `Tq4` / `TqK8V4` returns `ERR_SWA_WINDOW_SHIFT`. Affine quantisation, sealed KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), unresolved `Auto`, a window, sinks, and a non-full
-model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, chunked Llama 4,
-populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"` (and sealed plane helpers return `ERR_SEALED_PAGED`). `serve` does not
-call the pool.
+Eligibility & mode guards (`pool.rs`, `pool/attend.rs`, `tq4/mod.rs`, `offload/cli/kv_load.rs`): a recurrent
+model returns `"paged_kv: model has recurrent state; paged KV is not supported"`. Any Llama 4 model returns
+`"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`. Windowed `Tq4` / `TqK8V4` returns
+`ERR_SWA_WINDOW_SHIFT`. Affine quantisation, sealed KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), unresolved `Auto`,
+a window, sinks, and a non-full model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse,
+DeepSeek2, Nanbeige, populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`
+(and sealed plane helpers return `ERR_SEALED_PAGED`). Dense `attend_planes_with_views` requires both
+`AttnImpl::Exact` and `ExecMode::Exact`; paged TQ4 refuses `AttnImpl::Flash` unless `ExecMode::Fast`
+(`"paged_kv: attention impl Flash is not supported (exact only)"`). `offload::cli::resolve_kv_at_load_for_paged`
+with `paged_kv = true` refuses `--kv-sparse-top-k` and quant modes outside `{none, tq4, tq-k8v4}` and bypasses
+the automatic `Tq4 -> SealedTq4` upgrade so `PagedKvPool` keeps legacy `Tq4` / `TqK8V4` and honors
+`tq4_protect_boundaries`. `serve` does not call the pool yet.
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,
-affine-quantised, hybrid/recurrent, or Fast-tier paged KV; 0-ULP of paged `Tq4` / `TqK8V4` attention against
+affine-quantised, hybrid/recurrent, or Fast-tier dense paged KV; 0-ULP of paged `Tq4` / `TqK8V4` attention against
 contiguous attention; 0-ULP of `gather_layer` against the pre-quant activation.
 
 **Evidence (paged pool):** `rustymetal/tests/kvcache/paged_batch_decode/paged_kv_core.rs` (0-ULP GPU == CPU == contiguous
 `try_kv_attention` with permuted block IDs, CoW forks, NaN tail rows, and non-contiguous index views; ragged batched decode
 with forked sequences, 0-ULP vs single-sequence; no full-pool copy / bounded live bytes; RAII drop, `truncate`,
-`fork_prefix`, rollback; refusal strings pinned; live-pool-alias refusal and rollback), `rustymetal/tests/kvcache/paged_batch_decode/mod.rs`
+`fork_prefix`, rollback; refusal strings pinned; live-pool-alias refusal and rollback), `rustymetal/tests/kvcache/paged_batch_decode/paged_forward.rs`
+(`forward_batch_tokens_paged` dense 0-ULP vs contiguous and `Tq4`/`TqK8V4` GPU == CPU parity, CoW fork rollback,
+bucketed byte accounting, refusal guards), `rustymetal/tests/alloc_counters/paged_batch_zero_leak.rs` (zero buffer leak
+across `PagedBatchWriteTx` commits and drops), `rustymetal/tests/cli_suite/kv_load_policy_boundaries.rs`
+(`resolve_kv_at_load_for_paged` boundaries), `rustymetal/tests/kvcache/paged_batch_decode/mod.rs`
 (`PagedKvPool` CoW fork, 0-ULP GPU == CPU, ragged batch decode vs single sequence with Fast parity), and the `kvcache::pool`
-unit test `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings` (injected allocation fault mid-commit rolls back
-and preserves sibling blocks).
+unit tests in `kvcache/pool/tests.rs` (including `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings`).
 
 Slot and prompt-cache restore use the same stride-span limit as live arrays, including for
 zero-length trimmed payloads. See [KV persistence](../SERVE_PERSISTENCE.md#file-format-and-fingerprint).

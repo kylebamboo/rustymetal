@@ -280,8 +280,45 @@ overrides (`Error::Unsupported`) and fails closed with `Error::Format` on any sh
 violation: `len == 0` must carry neither `kv` nor `idx_k`; `len > 0` requires both `K` and `V` of
 rank 4 with matching shapes `[B >= 1, 1, cap >= len, D > 0]` and matching dtypes, plus `idx_k` of
 rank 3 `F32` with shape `[B, cap >= len, D_idx > 0]` matching batch `B`. Trunk weight accounting
-(`NemoChonkExtra::arrays`) excludes inline MTP weights, which are walked separately by
+(`NemoChonkExtra::arrays`) excludes MTP weights, which are walked separately by
 `mtp::weights::head_arrays` to avoid double counting.
+
+### External `--mtp-model` sidecar (`nemochonk::mtp_sidecar`, `gguf::nemochonk_sidecar`, `serve::spec_sidecar`)
+
+A standalone NemoChonk MTP GGUF (`--mtp-model PATH` on `generate`/`serve`; per-model `"mtp_model"` in
+`--models-config`, refused under `"defaults"`) attaches onto `model.nemochonk.mtp` (`from_sidecar = true`)
+and executes the exact same 10-step Sparse-MQA + 2-matrix MoE draft block, `0-ULP` Exact speculative
+decode, and `"mtp_nemochonk"` slot persistence as an inline MTP head.
+
+- **Pre-load header-only validation (`precheck_mtp_model` / `precheck_gguf`):** runs before trunk
+  weight loading (CLI exit `2` on `Error::InvalidArgument`) and refuses:
+  - missing value (`"--mtp-model needs a value"`) or duplicate flag
+    (`"duplicate --mtp-model: specify at most one MTP sidecar"`),
+  - `--no-mtp`/`--mtp 0`, `--adapter`/`--lora*`/`--fuse-adapter`, `--draft-model`, or `--draft-head`
+    (`"--mtp-model cannot be combined with --no-mtp/--mtp 0, --adapter, or --draft-model"`),
+  - `--embeddings` (`"--embeddings cannot be combined with --mtp-model"`),
+  - bidirectional encoders (`"--mtp-model does not apply to a bidirectional encoder model"`),
+  - `rustymetal.draft_head` sidecars
+    (`"--mtp-model expects a NemoChonk MTP GGUF, not a rustymetal.draft_head sidecar (use --draft-head)"`),
+  - non-GGUF or non-`nemochonk` trunks (`"--mtp-model is only supported for NemoChonk GGUF checkpoints"`),
+  - dual inline + external MTP when the trunk already contains `blk.{n}.nextn.*` or `nextn_predict_layers > 0`
+    (`"nemochonk: inline blk.{block_idx} MTP and --mtp-model sidecar are mutually exclusive"`).
+- **Sidecar layout & geometry validation (`validate_sidecar_gguf` / `validate_sidecar_tensors`):**
+  rejects Hadamard-folded weights (`prism.hadamard.*`), requires `general.architecture == "nemochonk"`,
+  `nextn_predict_layers in {0, 1}`, and strictly one `blk.{il}` block whose tensors belong to
+  `MTP_LAYER_TENSORS` (companion NVFP4 `.scale` tensors allowed; `ffn_gate_exps.weight` and missing
+  `blk.{il}.nextn.enorm.weight` refused). Verifies exact agreement with the trunk on `d_model`
+  (including `eh_proj` `[2 * D, D]`), `vocab_size`, `num_heads`, `num_kv_heads`, `head_dim`,
+  `dsa_num_heads`, `dsa_head_dim`, `dsa_top_k`, and `moe_latent_size`, plus
+  `router_bias_space == "score"`, `expert_gating_func == 2`, `expert_shared_count == 1`,
+  `feed_forward_length == 0`, `ff_exp > 0`, REAP-safe `mtp_experts` derived from sidecar tensor dims,
+  and `mtp_used in 1..=mtp_experts`.
+- **Effective depth, sizing & persistence identity:** `LlamaModel::effective_mtp_draft_k` keeps
+  `NEMO_MTP_DEFAULT_K = 3` when `from_sidecar` is true and no explicit `--mtp` override is given
+  (even on Rung 2/3 offloaded trunks), and CLI/config sets `ExplicitServeOverrides::SPEC_K` so a
+  cached `tune_profile.json` `spec_k = 0` cannot disable the sidecar. Router memory estimates charge
+  sidecar weight bytes plus `NEMO_MTP_KV_BYTES_PER_TOKEN = 1536` (`1.5 KiB/tok * ctx * slots`), and
+  persistence folds `+mtp:<file_identity(sidecar)>` into `persist.model_id`.
 
 ---
 

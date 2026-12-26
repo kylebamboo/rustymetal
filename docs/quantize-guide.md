@@ -1,7 +1,8 @@
 # Quantising models
 
 rustymetal writes GGUF files that llama.cpp (and rustymetal) load: the K-quant mixes (Q2_K..Q5_K_M/S/L),
-IQ4_NL/IQ4_XS, Q8_0, Q6_K, the legacy Q4_0/Q4_1/Q5_0/Q5_1, MXFP4_MOE, pure single-type variants, and
+IQ4_NL/IQ4_XS, Q8_0, Q6_K, the legacy Q4_0/Q4_1/Q5_0/Q5_1, MXFP4_MOE, two-level NVFP4 (with F32
+companion `.scale` tensors), pure single-type variants, and
 plain F16/BF16/F32 conversions of Hugging Face checkpoints. The full `--type` list and the per-tensor
 override flags are in [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2; this guide walks through the common ones. On the models measured, the output is
 byte-identical to `convert_hf_to_gguf.py` and `llama-quantize` (pinned: Homebrew llama.cpp 1.2.0, ggml
@@ -34,6 +35,7 @@ rustymetal quantize --type q4_k_m --input model-f16.gguf --output model-Q4_K_M.g
 | `iq4_xs`, `iq4_nl` (and `*_pure`) | IQ4 non-linear 4-bit mixes | `IQ4_XS`, `IQ4_NL` |
 | `q5_1`, `q5_0`, `q4_1`, `q4_0` | legacy 32-value block types | same name |
 | `mxfp4_moe` | 3-D MoE expert tensors MXFP4, the rest Q8_0 | `MXFP4_MOE` |
+| `nvfp4` | two-level NVFP4 weights with companion F32 `<base>.scale` tensors (unaligned `K % 64 != 0` falls back to F16 by default) | — |
 
 The rows above are the common choices; the full list with the bits-per-weight guidance is in
 CLI_QUANTIZE §1.2.
@@ -55,7 +57,7 @@ streamed by `hf_to_gguf/nemochonk.rs`, default pre-tokenizer `tekken`, `consolid
 checkpoints with F16/BF16/F32 safetensors and a `tokenizer.json`
 (byte-level BPE for the gpt2 path, or WordPiece/Unigram for GGUF `"bert"`/`"wpm"`/`"t5"` tokenizer
 metadata matching the GGUF loaders). Bidirectional encoders (`bert`, `roberta` incl. `xlm-roberta`,
-`nomic-bert`, `t5encoder`, `gemma-embedding`) convert too, including SentenceTransformers
+`nomic-bert`, `eurobert`, `jina-bert-v2`, `t5encoder`, `gemma-embedding`) convert too, including SentenceTransformers
 directories (`modules.json`, `1_Pooling`, `2_Dense`..`4_Dense`, `Normalize`); see
 [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md). Inkling 2 mixed-precision directories convert only as float `f16` / `bf16` / `f32` (`hf-to-gguf`, or `quantize --type` of those three; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §8). An Inkling 2 vision tower needs `hf-to-gguf --text-only`. GLM-5.4 `glm_loop` checkpoints also
 take a dedicated float path with either command, including when routed experts use MXFP8.
@@ -107,7 +109,8 @@ differ slightly from llama.cpp's. An imatrix from `llama-imatrix` works too.
 Both the GGUF imatrix and the legacy `.dat` format are read (write `.gguf` for MoE models). The output records the imatrix's file
 name, dataset and counts in `quantize.imatrix.*`, as `llama-quantize` does. `quantize` rejects
 non-finite or strictly negative derived importance weights before encoding. Valid importance
-weights have no effect on Q8_0 or MXFP4 row encoding.
+weights have no effect on Q8_0 or MXFP4 row encoding, and `--type nvfp4 --imatrix` requires a
+weighted per-tensor override.
 
 ## Loading the result
 

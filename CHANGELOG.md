@@ -7,6 +7,69 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Dyadic sealed KV split GQA attention tiles & per-KV-head block-moments dispatch:
+  - `flash_decode_dyadic_tq4_t1.metal` and `kvcache/tq4/dyadic/metal_ops.rs` add 8
+    `t1_tq4_dyadic_block_moments_d{64,128,256,512}_{f16,bf16}` pipelines (skipped on full
+    selection, scratch checked against `max_buffer_length`) and split attend across shared GQA
+    tiles (`tile ∈ {1, 2, 4}`, reusing `t1_tq4_sealed_merge_d{dim}_{dt}`), bringing all 36 dyadic
+    pipelines to zero register spill with `<= 3.5 KiB` SRAM on the 16 attend pipelines (`<= 12 KiB`
+    on the 12 routing pipelines).
+  - Caches GPU node layout (`gpu_layout`), accounts for derived dyadic GPU buffers in
+    `KvCache::add_unique_bytes`, drops pending routes on prefix snapshot/export/restore
+    (`checkpoint.rs`, `shared_trunk.rs`), and adds `t1_tq4_dyadic_route` / `t1_tq4_dyadic_attend`
+    profiler labels (`eval/profile.rs`).
+    [KV contract (Metal decode)](docs/fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode)
+- NemoChonk external `--mtp-model` sidecar and CLI/serve/router integration:
+  - Attaches a standalone single-block NemoChonk MTP GGUF (`--mtp-model PATH` on `generate` /
+    `serve`; per-model `"mtp_model"` in `--models-config`, refused under `"defaults"`) via
+    header-only pre-load validation (`nemochonk::mtp_sidecar::precheck_mtp_model`,
+    `gguf::nemochonk_sidecar`), REAP-safe expert count resolution, and `from_sidecar` default
+    `K = 3` preservation (`ExplicitServeOverrides::SPEC_K`, kept even on Rung 2/3 offloaded trunks).
+  - Charges sidecar weight bytes plus `1.5 KiB/tok * ctx * slots` (`NEMO_MTP_KV_BYTES_PER_TOKEN =
+    1536`) in router sizing, folds `+mtp:<file_identity>` into `persist.model_id`, and refuses
+    dual inline+external MTP, `--no-mtp`/`--mtp 0`, `--adapter`/`--lora*`/`--fuse-adapter`,
+    `--draft-model`, `--draft-head`, `--embeddings`, `rustymetal.draft_head` sidecars, encoders,
+    and non-NemoChonk trunks fail-closed before loading trunk weights.
+    [NemoChonk contract](docs/FP_CONTRACT_NEMOCHONK.md#51-inline-multi-token-prediction-mtp--blklayers) ·
+    [CLI reference](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference) ·
+    [Serving router](docs/SERVE_ROUTER.md)
+- T1 Metal kernels for GGUF `IQ1_S` and `IQ1_M`:
+  - `crates/kernels/src/msl/fast/gguf_iq1_t1.metal` enables dense and MoE Fast Metal GEMM and QMV
+    pipelines for `IQ1_S` and `IQ1_M` (`24` T1 GGUF formats in `spillcheck`, `933` GEMM kernels),
+    caps IQ1 bucketed gate/up QMV at 2 activation rows per pass (`moe_bucket_qmv_t1.metal`) for
+    zero register spills, and guards dense T1 dispatch on `K % 32 == 0` and `simdgroup_f16_f32`
+    (`eval/fast_quant.rs`, falling back to Exact on CPU or unsupported shapes).
+    [FP contract](docs/FP_CONTRACT.md#gguf-quantisation-referencegguf--ggufmetal-gguf_iq1metal-gguf_iq2metal-gguf_iq2smetal-gguf_iq3metal-gguf_fp4metal)
+- Paged KV `PagedBatchWriteTx`, paged forward bridge, and paged TQ4/load guards (Slice 2A):
+  - Adds multi-sequence atomic CoW/tail `PagedBatchWriteTx` (`PagedKvPool::begin_batch_append`,
+    `write_and_attend_layer`, `commit_with_roots`, `PagedSeqView`, `SlotQkv`) and the single-graph
+    Exact-only `LlamaModel::forward_batch_tokens_paged` bridge for `Standard | MiniCpm5` (`0-ULP`
+    vs contiguous in dense mode; `0-ULP` GPU == CPU in `Tq4` / `TqK8V4`).
+  - Adds 16 KiB page-bucketed `PagedKvPool::bucketed_bytes` / `estimate_bucketed_bytes(_for_model)`,
+    explicit-`ExecMode` `try_attention_layer(_batch)_with_mode` and paged TQ4 flash guards, full
+    Llama 4 paged refusal (`"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`), and
+    `offload::cli::resolve_kv_at_load_for_paged` (retaining legacy `Tq4` / `TqK8V4` without
+    upgrading to sealed KV while refusing `--kv-sparse-top-k` and unsupported quant modes).
+    [KV contract](docs/fp-contract/kvcache.md) ·
+    [TQ4 contract](docs/FP_CONTRACT_TQ4.md#7-slice-3-cli--serve-wiring-load-time-policy-mla-auto-bypass--draftmtp-isolation)
+- Two-level `NVFP4` GGUF quantization (`--type nvfp4`):
+  - `reference::gguf_quant::{nvfp4_slice_scale, encode_nvfp4_scaled}` and
+    `rustymetal::gguf_quantize::nvfp4` stream two passes over dense 2-D and packed 3-D expert
+    tensors (from GGUF or HF safetensors) to write positive F32 companion `<base>.scale` tensors
+    (`S = max(ieee::div(amax, 2688), 2^-126)`, `1.0` for all-zero slices) alongside 36-byte
+    64-weight NVFP4 blocks.
+  - Falls back to F16 on unaligned `K % 64 != 0` under the default plan, enforces `K % 64 == 0` on
+    explicit NVFP4 overrides, rejects companion-name collisions and loader-refused sites, and
+    requires a weighted per-tensor override when combined with `--imatrix`.
+    [Quantize CLI](docs/CLI_QUANTIZE.md#12-rustymetal-quantize--hf---gguf-conversion--llama-quantize-identical-quantiser) ·
+    [Quantization contract](docs/fp-contract/quant.md#two-level-nvfp4-gguf-encoding)
+- EuroBERT (`eurobert`) and Jina-BERT v2 (`jina-bert-v2`) Hugging Face → GGUF export:
+  - Extends `hf_to_gguf` (`encoder.rs`, `encoder_tensors.rs`) to export EuroBERT (Pre-RMSNorm,
+    full-head NeoX RoPE, default theta `250_000.0`, no scaling, no token-type table) and
+    Jina-BERT v2 (ALiBi, fused GeGLU in `ffn_up`, unused `pooler.dense.*` omitted) with
+    SentenceTransformers Dense projections and `0-ULP` Exact CPU/Metal round-trip parity.
+    [Encoders contract](docs/FP_CONTRACT_ENCODERS.md#hugging-face-to-gguf-export) ·
+    [Safetensors input](docs/QUANTIZE_SAFETENSORS.md)
 - Sparse sealed KV Metal routing & functional GPU route buffers:
   - `flash_decode_dyadic_tq4_t1.metal` adds 12 zero-spill routing pipelines
     (`t1_tq4_dyadic_route_d{64,128,256,512}_{f16,bf16,f32}`, `<= 12 KiB` SRAM) alongside the 16
