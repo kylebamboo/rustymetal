@@ -627,7 +627,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let _thresholds = rustymetal::T1ThresholdsGuard::new(cfg.t1_thresholds)?;
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
-    cfg.kv_config = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg.kv_config);
+    let sparse_kv = cfg.kv_config.dyadic_sparse.is_some();
+    if !sparse_kv {
+        cfg.kv_config = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg.kv_config);
+    }
 
     let (mmproj_weight_bytes, mmproj_modalities) = encoder::attach_causal_mmproj(
         &mut model, &tok, path, &mmproj, (img_min, img_max), allow_mmproj_mismatch,
@@ -636,6 +639,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let draft = if cfg.embeddings_only {
         None
     } else {
+        if sparse_kv {
+            cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load(
+                "serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit,
+            )?;
+        }
         if cfg.kv_config.quant != Some(rustymetal::kvcache::KvQuant::Auto) && cfg.kv_config.quant != Some(rustymetal::kvcache::KvQuant::Tq4) {
             let _ = model.new_cache_with(cfg.kv_config)?;
         }
@@ -669,7 +677,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             eprintln!("--slots auto -> {auto}");
             cfg.slots = auto.slots;
         }
-        cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load("serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit)?;
+        if !sparse_kv {
+            cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load("serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit)?;
+        }
         let _ = model.new_cache_with(cfg.kv_config)?;
         let est = model.kv_estimate(
             cfg.prefill_chunk.min(cfg.ctx_size), cfg.ctx_size, &cfg.kv_config,

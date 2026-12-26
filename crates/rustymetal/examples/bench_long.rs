@@ -199,11 +199,11 @@ fn mode(kv: &KvCacheConfig) -> String {
         s.push(' ');
         s.push_str(&rustymetal::kvcache::kv_quant_name(Some(q)));
     }
-    if let Some(dt) = kv.store_dtype {
-        s += &format!(" kv {}", dt.name());
-    }
     if let Some(sparse) = kv.dyadic_sparse {
         s.push_str(&format!("+sparse(k={})", sparse.top_k));
+    }
+    if let Some(dt) = kv.store_dtype {
+        s += &format!(" kv {}", dt.name());
     }
     s + &format!(" chunk {}", kv.prefill_chunk.unwrap_or(0))
 }

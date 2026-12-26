@@ -226,3 +226,62 @@ fn sparse_kv_load_preserves_budget_and_refuses_models_without_sealed_kv() {
     let err = resolve_kv_at_load("test", &model, cfg, None, 4096, 1, false).unwrap_err();
     assert!(matches!(err, Error::Unsupported(ref msg) if msg == "--kv-sparse-top-k requires a model supporting sealed KV"));
 }
+
+#[test]
+fn single_model_serve_refuses_sparse_kv_on_mla_before_legacy_bypass() {
+    use crate::gguf_writer::{Md, T, build, strs};
+    use rustymetal::gguf::GgmlType;
+
+    let path = TmpPath::new("sparse-kv-serve-mla", "model.gguf");
+    let tokens: Vec<String> = (0..16).map(|i| format!("t{i}")).collect();
+    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let metadata = [
+        ("general.architecture", Md::Str("deepseek2".into())),
+        ("deepseek2.block_count", Md::U32(1)),
+        ("deepseek2.embedding_length", Md::U32(64)),
+        ("deepseek2.feed_forward_length", Md::U32(64)),
+        ("deepseek2.expert_count", Md::U32(2)),
+        ("deepseek2.expert_used_count", Md::U32(1)),
+        ("deepseek2.attention.head_count", Md::U32(1)),
+        ("deepseek2.attention.head_count_kv", Md::U32(1)),
+        ("deepseek2.attention.key_length", Md::U32(64)),
+        ("deepseek2.attention.value_length", Md::U32(32)),
+        ("deepseek2.attention.kv_lora_rank", Md::U32(16)),
+        ("deepseek2.attention.layer_norm_rms_epsilon", Md::F32(1e-6)),
+        ("deepseek2.rope.dimension_count", Md::U32(32)),
+        ("tokenizer.ggml.model", Md::Str("gpt2".into())),
+        ("tokenizer.ggml.pre", Md::Str("llama-bpe".into())),
+        ("tokenizer.ggml.tokens", strs(&tokens)),
+        ("tokenizer.ggml.merges", strs(&[])),
+    ];
+    let tensors = [
+        ("token_embd.weight", &[64, 16][..]),
+        ("output_norm.weight", &[64]),
+        ("blk.0.attn_norm.weight", &[64]),
+        ("blk.0.attn_q.weight", &[64, 64]),
+        ("blk.0.attn_kv_a_mqa.weight", &[64, 48]),
+        ("blk.0.attn_kv_a_norm.weight", &[16]),
+        ("blk.0.attn_kv_b.weight", &[16, 64]),
+        ("blk.0.attn_output.weight", &[32, 64]),
+        ("blk.0.ffn_norm.weight", &[64]),
+        ("blk.0.ffn_gate.weight", &[64, 64]),
+        ("blk.0.ffn_up.weight", &[64, 64]),
+        ("blk.0.ffn_down.weight", &[64, 64]),
+    ].map(|(name, dims)| T {
+        name: name.into(),
+        ty: GgmlType::F32,
+        dims: dims.to_vec(),
+        data: vec![0; dims.iter().product::<u64>() as usize * 4],
+    });
+    std::fs::write(&path, build(&metadata, &tensors, 32)).unwrap();
+
+    for quant in ["tq4", "tq-k4v2", "tq-k3v2"] {
+        let (code, _, err) = run_code(&[
+            "serve", "-m", path.to_str().unwrap(), "--port", "0", "--no-tune-profile",
+            "--kv-quant", quant, "--kv-sparse-top-k", "8",
+        ]);
+        assert_eq!(code, Some(1), "{quant}: {err}");
+        assert!(err.contains("--kv-sparse-top-k requires a model supporting sealed KV"), "{quant}: {err}");
+        assert!(!err.contains("bypassed on compressed MLA latent cache"), "{quant}: {err}");
+    }
+}
