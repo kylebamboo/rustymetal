@@ -433,6 +433,11 @@ pub fn validate_loop_aux_exit_weight(model: &LlamaModel, weight: f32) -> Result<
     if weight == 0.0 {
         return Ok(None);
     }
+    if model.glm5.is_some() {
+        return Err(Error::InvalidArgument(format!(
+            "lora-train: --loop-aux-exit-weight {weight} is not supported for GLM 5.4 (only Inkling-2 and Nanbeige)"
+        )));
+    }
     let spans = model.looped_layer_spans();
     if spans.len() != 1 || spans[0].num_passes < 2 {
         return Err(Error::InvalidArgument(format!(

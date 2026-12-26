@@ -411,3 +411,49 @@ cacheless, eval-only shared-prelude pass:
      sequence length exceeding `u32::MAX`.
    - `Error::InvalidArgument`: `tokens.len() < 2`, `mask.len() != tokens.len() - 1`, all-false mask
      (`n_scored == 0`), or any token id `>= vocab_size_unpadded`.
+
+---
+
+## 10. Stochastic Early-Pass Auxiliary Exit Loss (`--loop-aux-exit-weight`) & `--loop-passes` Clamping
+
+1. **Preflight & `w = 0.0` identity (`validate_loop_aux_exit_weight`):**
+   - `weight` must be finite in `[0.0, 0.5]`. When `weight == 0.0`, training takes the unmodified
+     `batch_nll_sum` path (`0` extra ops, `0-ULP` identical to the un-flagged baseline).
+   - When `weight > 0.0`, requires a single-span trainable looped model (`Inkling-2` or `Nanbeige`;
+     `GLM 5.4` and non-looped / multi-span / `num_passes < 2` models are refused fail-closed with
+     `Error::InvalidArgument`, checked header-only pre-load in `lora-train`).
+   - `LoraTrainer::set_loop_aux_exit_weight` calls `no_pending()?` so `weight` cannot change across
+     accumulated micro-batches.
+2. **Deterministic early-pass sampling (`sample_aux_exit_pass`):**
+   - Samples `k in 1..=P - 1` deterministically from `(seed, global_step, micro_idx)` via SplitMix64:
+     - `z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_add((u64::from(global_step) << 32) | u64::from(micro_idx))`
+     - `z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)`
+     - `z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)`
+     - `z ^= z >> 31`
+     - `k = 1 + (z % (P - 1) as u64) as usize`
+   - Because `global_step` equals `trainer.dropout_step` (persisted in `trainer_state.json`),
+     cooperative yield (`exit 75`) and `--resume` sample the exact same `k` per micro-batch (`0-ULP`).
+3. **Exact op order, future-pass isolation, and fork-add backward:**
+   - **Inkling-2 (`inkling2::forward_hidden_with_aux`):** captures `(cur, blocks)` at the end of
+     loop pass `k` (`pass + 1 == k`) before pass `k + 1` mutates `blocks`, then runs the coda +
+     `output_res_query` depth mix under `lora::dropout_pass_guard(k as u32)` using only the
+     truncated depth slots `blocks[0..=depth_k]` (matching §9 `inkling2_loop_depth_nlls`, zero
+     future-pass leakage in forward or backward). Main pass `P` continues through the remaining
+     passes and runs the coda under `dropout_pass_guard(0)`.
+   - **Nanbeige (`checkpoint::hidden_nanbeige_with_aux`):** captures `x` at the end of pass `k`
+     (`pass + 1 == k`) before the inter-pass norm.
+   - **Loss & scaling (`batch_nll_sum_with_aux`):** computes `main_sum` and `aux_sum` via the
+     unmasked-row `LOSS_CHUNK_ROWS = 128` chunked-CE custom VJP and forms
+     `total_sum = add(main_sum, mul(aux_sum, f32(w)))`, scaled once at optimizer step commit by
+     `c = div(1.0, f32(total_targets))` (identical across `accum >= 1`). `loss_main` and `loss_aux`
+     are reported separately in `StepStats` and checked for finiteness pre-commit.
+   - **Checkpointing & T2 parity:** Unrolled trunk backward accumulates the fork gradient
+     `g_in^(k) = g_from_pass_{k+1}^(k) + w * dL_k/dh^(k)` at pass `k` identically for `ck = 0` and
+     `ck = 1` (`0-ULP` `ck = 0 == ck = 1` and `0-ULP` `Device::Gpu == Device::Cpu`, verified with
+     `dropout > 0`, unfrozen coda, `accum = 2`, and central finite-difference gradient checks).
+4. **Runtime pass clamping (`LlamaModel::set_loop_passes`, `--loop-passes N`):**
+   - Clamps a single-span looped decoder (`Inkling-2`, `Nanbeige`, `GLM 5.4`) to `N in 1..=P`
+     (syncing `config.num_layers = nb.logical_layers()` on `Nanbeige` and truncating `loop_gates` on
+     `GLM 5.4`). Refused header-only pre-load (`looped_layer_spans_from_path`, `exit 2`) for
+     non-looped models, bidirectional encoders, or `N` outside `1..=P`. Clamped Inkling-2 depth `k`
+     matches §9 `inkling2_loop_depth_nlls` entry `k - 1` to `0 ULP`.

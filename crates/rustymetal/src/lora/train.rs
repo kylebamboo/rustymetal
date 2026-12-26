@@ -140,6 +140,7 @@ impl LoraTrainer {
 
     /// Configure stochastic early-pass auxiliary loss weight (`0.0..=0.5`; `0.0` = disabled, 0 extra ops).
     pub fn set_loop_aux_exit_weight(&mut self, model: &LlamaModel, weight: f32) -> Result<()> {
+        self.no_pending()?;
         let _ = validate_loop_aux_exit_weight(model, weight)?;
         self.loop_aux_exit_weight = weight;
         Ok(())

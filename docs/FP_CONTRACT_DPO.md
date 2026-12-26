@@ -221,16 +221,35 @@ init adapter and its saved modules. Both modes include any edits already applied
    pair rows (`gather_cached_refs`, `pair_indices.len()` must equal the batch length and every index must be
    in range) and `step_batch` / `step_pair` / `accumulate` / `step_accum` fail closed with
    `Error::InvalidArgument`.
-6. **CLI.** `--cache-ref-logprobs FILE` computes and saves on a miss, loads on a hit and never overwrites a
-   mismatch; `--rewrite-ref-logprobs` recomputes and atomically replaces (requires
-   `--cache-ref-logprobs`). Both are refused before load with `--loss simpo|orpo`. When a cache is
-   installed the per-step reference forward is skipped and the loop steps with `step_batch_indexed`
-   (`accum == 1`) or `step_accum_indexed`. Cache hit / computation reports a key short id
-   (`RefCacheKey::short_id`, 16 hex) and `pi_ref`.
-7. **Attached init adapter.** `--ref-from-init-adapter` requires DPO, `--init-adapter DIR`
-   and `--cache-ref-logprobs FILE`. Whenever both an init adapter and a cache are requested,
-   the CLI loads the adapter from a private snapshot of its config and weights and uses the
-   same snapshot's digest for the cache key. A digest mismatch during capture returns `Error::Io`.
+6. **CLI & auto content-addressed cache.** On `--loss dpo`, reference NLL caching is enabled by default
+   unless `--no-ref-cache` is passed: when `--cache-ref-logprobs FILE` is omitted, the CLI resolves
+   `auto_ref_cache_path(out_dir, &key)` (`<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors`, probing
+   `auto_ref_cache_path(resume_dir, &key)` on `--resume` when `--out != --resume`). The cache computes
+   and atomically saves on a miss, loads on a hit, and never overwrites a mismatch;
+   `--rewrite-ref-logprobs` recomputes and atomically replaces an explicit `--cache-ref-logprobs FILE`.
+   `--cache-ref-logprobs`, `--rewrite-ref-logprobs`, and `--no-ref-cache` are refused pre-load with
+   `--loss simpo|orpo`, and `--no-ref-cache` conflicts with `--cache-ref-logprobs` and
+   `--ref-from-init-adapter`. When a cache is installed the per-step reference forward is skipped and
+   the loop steps with `step_batch_indexed` (`accum == 1`) or `step_accum_indexed`. Cache hit /
+   computation reports a key short id (`RefCacheKey::short_id`, 16 hex) and `pi_ref`.
+7. **Attached init adapter & SFT->DPO anchor guard.** On `--loss dpo`, `--init-adapter DIR` fails closed
+   pre-load (`exit 2`, `check_dpo_init_adapter_anchor`) unless either `--ref-from-init-adapter`
+   (recommended for SFT->DPO) or explicit `--allow-base-ref` is supplied (mutually exclusive;
+   `--allow-base-ref` requires `--loss dpo` and `--init-adapter DIR`). `--ref-from-init-adapter`
+   requires DPO and `--init-adapter DIR` and uses either the default auto cache or an explicit
+   `--cache-ref-logprobs FILE` (refusing `--no-ref-cache`). Whenever both an init adapter and caching
+   are active on a fresh run, the CLI loads the adapter from a private snapshot of its config and
+   weights and uses the same snapshot's digest for the cache key. A digest mismatch during capture
+   returns `Error::Io`.
+
+   Resumable DPO checkpoints atomically write `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`)
+   alongside the trainer checkpoint. On `--resume` with `--loss dpo`, `load_dpo_ref_meta` fails closed
+   (`exit 2`) on unreadable or malformed JSON, missing fields, empty/`none` digest for `init_adapter`,
+   or unknown `pi_ref` (returning `None` only on `NotFound`). When the checkpoint is anchored to
+   `pi_ref = "init_adapter"`, `--resume` refuses `--no-ref-cache`, refuses `--rewrite-ref-logprobs`,
+   probes `auto_ref_cache_path(resume_dir, &key)` when `--cache-ref-logprobs` is omitted and
+   `--out != --resume`, and fails closed (`exit 2`, never recomputing from mid-training step-`k`
+   weights) on a cache miss.
 
    With a positive step count and both dropout and label smoothing set to zero, the CLI
    evaluates the policy loss before the first optimizer update on the first micro-batch with the corresponding

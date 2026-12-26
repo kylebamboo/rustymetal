@@ -268,6 +268,7 @@ fn cli_help_documents_every_parsed_long_flag() {
     let lora_train = read_rel("crates/rustymetal/examples/lora_train.rs");
     let draft_train = read_rel("crates/rustymetal/examples/draft_train.rs");
     let dpo_train = read_rel("crates/rustymetal/examples/dpo_train.rs");
+    let full_train = read_rel("crates/rustymetal/examples/full_train.rs");
     let wsp_help_src = read_rel("crates/rustymetal/examples/wsp/help.rs");
     let wsp_mods: Vec<String> = [
         "main.rs", "edit_preflight.rs", "build_cov.rs", "unlearn.rs", "probe_depth.rs",
@@ -296,6 +297,7 @@ fn cli_help_documents_every_parsed_long_flag() {
         ("lora-train", &[&lora_train], extract_help_consts(&non_test_code(&lora_train), &["HELP"]), &[]),
         ("draft-train", &[&draft_train], extract_help_consts(&non_test_code(&draft_train), &["HELP"]), &[]),
         ("dpo-train", &[&dpo_train], extract_help_consts(&non_test_code(&dpo_train), &["HELP"]), &[]),
+        ("full-train", &[&full_train], extract_help_consts(&non_test_code(&full_train), &["HELP"]), &[]),
         ("wsp", &wsp_refs, extract_help_consts(&non_test_code(&wsp_help_src), &["HELP"]),
          &["--no-span-only"]),
         ("wsp-tune-loop", &[&wsp_tune_loop], extract_help_consts(&non_test_code(&wsp_tune_loop), &["HELP"]), &[]),

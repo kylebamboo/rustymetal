@@ -498,13 +498,15 @@ pub(super) fn resolve_spec_headroom(
 
 pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rustymetal::serve::ModelEntryConfig>) -> rustymetal::Result<()> {
     for model in &models {
-        match model.validate_draft_startup() {
-            Ok(()) => {}
-            Err(rustymetal::Error::InvalidArgument(message)) => {
-                eprintln!("{message}");
-                std::process::exit(2);
+        for res in [model.validate_draft_startup(), model.validate_loop_passes_startup()] {
+            match res {
+                Ok(()) => {}
+                Err(rustymetal::Error::InvalidArgument(message) | rustymetal::Error::Unsupported(message)) => {
+                    eprintln!("{message}");
+                    std::process::exit(2);
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
     }
     let sidecar = models.iter().any(|m| {

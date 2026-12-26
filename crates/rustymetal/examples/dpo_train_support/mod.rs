@@ -3,7 +3,7 @@
 
 use super::{phase_b_need, resolve_checkpoint_every, yield_ctl};
 use rustymetal::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
-use rustymetal::dpo::ref_cache::{NONE_SHA256, PI_REF_INIT_ADAPTER, model_and_tokenizer_sha256};
+use rustymetal::dpo::ref_cache::{NONE_SHA256, PI_REF_BASE, PI_REF_INIT_ADAPTER, model_and_tokenizer_sha256};
 use rustymetal::dpo::{
     DpoConfig, DpoTrainer, InitAdapterSnapshot, PreferenceBatch, PreferenceLossKind, RefCacheKey,
     RefPolicyMode, auto_ref_cache_path, check_cached_dynamic_ntk_schedule,
@@ -168,17 +168,43 @@ fn save_dpo_ref_meta_atomic(dir: &Path, pi_ref: &str, init_adapter_sha256: &str)
     res
 }
 
-fn load_dpo_ref_meta(dir: &Path) -> Option<(RefPolicyMode, String)> {
-    let text = std::fs::read_to_string(dir.join(DPO_REF_META_FILE)).ok()?;
-    let j = json::parse(&text).ok()?;
-    let pi_ref = j.get("pi_ref").and_then(Json::as_str)?;
-    let init_sha = j.get("init_adapter_sha256").and_then(Json::as_str)?;
-    let mode = if pi_ref == PI_REF_INIT_ADAPTER {
-        RefPolicyMode::AttachedInitAdapter
-    } else {
-        RefPolicyMode::BaseDetached
+fn load_dpo_ref_meta(dir: &Path) -> Result<Option<(RefPolicyMode, String)>> {
+    let path = dir.join(DPO_REF_META_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::InvalidArgument(format!("dpo-train: failed to read {}: {e}", path.display()))),
     };
-    Some((mode, init_sha.to_string()))
+    let j = json::parse(&text)
+        .map_err(|e| Error::InvalidArgument(format!("dpo-train: malformed {}: {e}", path.display())))?;
+    let pi_ref = j.get("pi_ref").and_then(Json::as_str).ok_or_else(|| {
+        Error::InvalidArgument(format!("dpo-train: malformed {}: missing string \"pi_ref\"", path.display()))
+    })?;
+    let init_sha = j.get("init_adapter_sha256").and_then(Json::as_str).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "dpo-train: malformed {}: missing string \"init_adapter_sha256\"",
+            path.display()
+        ))
+    })?;
+    let mode = match pi_ref {
+        PI_REF_INIT_ADAPTER => {
+            if init_sha.is_empty() || init_sha == NONE_SHA256 {
+                return Err(Error::InvalidArgument(format!(
+                    "dpo-train: malformed {}: pi_ref={PI_REF_INIT_ADAPTER:?} requires non-empty init_adapter_sha256",
+                    path.display()
+                )));
+            }
+            RefPolicyMode::AttachedInitAdapter
+        }
+        PI_REF_BASE => RefPolicyMode::BaseDetached,
+        other => {
+            return Err(Error::InvalidArgument(format!(
+                "dpo-train: unknown pi_ref {other:?} in {}",
+                path.display()
+            )));
+        }
+    };
+    Ok(Some((mode, init_sha.to_string())))
 }
 
 pub(super) fn run(args: DpoArgs) -> Result<()> {
@@ -225,6 +251,27 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         grad_checkpoint,
         checkpoint_every,
     } = args;
+
+    let pre_resumed_ref_meta = if dpo_cfg.kind == PreferenceLossKind::Dpo
+        && let Some(resume_dir) = resume.as_deref()
+    {
+        let meta = load_dpo_ref_meta(Path::new(resume_dir))?;
+        if matches!(meta, Some((RefPolicyMode::AttachedInitAdapter, _))) {
+            if no_ref_cache {
+                return Err(Error::InvalidArgument(
+                    "dpo-train: --no-ref-cache cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter".into(),
+                ));
+            }
+            if rewrite_ref_logprobs {
+                return Err(Error::InvalidArgument(
+                    "dpo-train: --rewrite-ref-logprobs cannot be combined with --resume on a checkpoint anchored to pi_ref = init_adapter".into(),
+                ));
+            }
+        }
+        meta
+    } else {
+        None
+    };
 
     let checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
     if low_mem {
@@ -327,7 +374,7 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
         expect.loraplus_lr_ratio = loraplus_opt;
         let loaded = DpoTrainer::from_checkpoint(rdir, &mut model, dpo_cfg, &expect)?;
         let total_steps = loaded.schedule.total_steps;
-        let ref_meta = load_dpo_ref_meta(rdir);
+        let ref_meta = pre_resumed_ref_meta;
         (
             loaded.trainer,
             loaded.schedule,
@@ -468,7 +515,22 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             .with_ref_mode(mode)?;
         let (cache_path, is_auto) = match &cache_ref_logprobs {
             Some(p) => (PathBuf::from(p), false),
-            None => (auto_ref_cache_path(Path::new(&out), &key), true),
+            None => {
+                let out_cache = auto_ref_cache_path(Path::new(&out), &key);
+                if out_cache.symlink_metadata().is_err()
+                    && let Some(rdir) = resume.as_deref()
+                    && Path::new(rdir) != Path::new(&out)
+                {
+                    let resume_cache = auto_ref_cache_path(Path::new(rdir), &key);
+                    if resume_cache.symlink_metadata().is_ok() {
+                        (resume_cache, true)
+                    } else {
+                        (out_cache, true)
+                    }
+                } else {
+                    (out_cache, true)
+                }
+            }
         };
         let cache_disp = cache_path.display().to_string();
         let existed = cache_path.symlink_metadata().is_ok();
@@ -477,6 +539,11 @@ pub(super) fn run(args: DpoArgs) -> Result<()> {
             eprintln!("ref logprobs: cache hit {cache_disp} ({} pairs, pi_ref = {}, key {}…)", pairs.len(), key.pi_ref, key.short_id());
             loaded
         } else {
+            if resume.is_some() && mode == RefPolicyMode::AttachedInitAdapter {
+                return Err(Error::InvalidArgument(format!(
+                    "dpo-train: cannot recompute pi_ref = init_adapter reference logprobs during --resume (cache missing at {cache_disp}); pass --cache-ref-logprobs <file> pointing to the step-0 cache"
+                )));
+            }
             if is_auto {
                 std::fs::create_dir_all(&out).map_err(|e| Error::Io(format!("{out}: {e}")))?;
             }

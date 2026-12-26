@@ -259,3 +259,21 @@ fn mtp_model_estimate_and_persist_identity() -> Result<()> {
     assert_eq!(p_mtp.model_id, format!("{}{expected_suffix}", p_base.model_id));
     Ok(())
 }
+
+#[test]
+fn persist_for_includes_loop_passes_without_duplication() {
+    use crate::serve::ServeConfig;
+    let trunk = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nanbeige_tiny/model.gguf");
+    let base_cfg = ModelEntryConfig::from_serve("nb", Some(trunk.clone()), ServeConfig::default());
+    let loop_cfg = ModelEntryConfig::from_serve(
+        "nb",
+        Some(trunk),
+        ServeConfig { loop_passes: Some(2), ..ServeConfig::default() },
+    );
+    let p_base = persist_for(&base_cfg, None, None);
+    let p_loop = persist_for(&loop_cfg, None, None);
+    assert_eq!(p_loop.model_id, format!("{};loop_passes=2", p_base.model_id));
+    let mut pretagged = loop_cfg.clone();
+    pretagged.serve.persist.model_id = p_loop.model_id.clone();
+    assert_eq!(persist_for(&pretagged, None, None).model_id, p_loop.model_id);
+}

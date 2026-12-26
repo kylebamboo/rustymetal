@@ -26,14 +26,18 @@ mod tests {
         std::fs::write(dir.join("req"), b"1").unwrap();
         assert!(YieldController::path_signals_yield(&dir));
 
-        let ctl = YieldController::new(YieldConfig { yield_on_file: Some(file.clone()), min_hold_secs: 0 }, 12);
+        let ctl = YieldController::new(YieldConfig { yield_on_file: Some(file.clone()), min_hold_secs: 0, min_hold_secs_set: true }, 12);
         let mut cb = ctl.step_callback(12);
         assert!(check_step_boundary(4, &mut cb));
         assert!(!check_step_boundary(12, &mut cb));
 
-        let held = YieldController::new(YieldConfig { yield_on_file: Some(file.clone()), min_hold_secs: 3600 }, 12);
+        let held = YieldController::new(YieldConfig { yield_on_file: Some(file.clone()), min_hold_secs: 3600, min_hold_secs_set: true }, 12);
         let mut held_cb = held.step_callback(12);
         assert!(!check_step_boundary(4, &mut held_cb));
+
+        let orphan = YieldConfig { yield_on_file: None, min_hold_secs: 0, min_hold_secs_set: true };
+        assert!(orphan.validate_cli("lora-train").is_err());
+        assert!(YieldConfig::default().validate_cli("lora-train").is_ok());
 
         assert_eq!(
             format_yield_log(4, 12, &file),

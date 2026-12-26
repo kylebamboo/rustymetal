@@ -18,17 +18,28 @@ pub const EXIT_TEMPFAIL: i32 = 75;
 pub struct YieldConfig {
     pub yield_on_file: Option<PathBuf>,
     pub min_hold_secs: u64,
+    pub min_hold_secs_set: bool,
 }
 
 impl Default for YieldConfig {
     fn default() -> Self {
-        Self { yield_on_file: None, min_hold_secs: DEFAULT_MIN_HOLD_SECS }
+        Self { yield_on_file: None, min_hold_secs: DEFAULT_MIN_HOLD_SECS, min_hold_secs_set: false }
     }
 }
 
 impl YieldConfig {
     pub fn is_enabled(&self) -> bool {
         self.yield_on_file.is_some()
+    }
+
+    /// Fail-closed pre-load validation: refuse orphan `--min-hold-secs` without `--yield-on-file`.
+    pub fn validate_cli(&self, cmd: &str) -> crate::Result<()> {
+        if self.min_hold_secs_set && self.yield_on_file.is_none() {
+            return Err(crate::Error::InvalidArgument(format!(
+                "{cmd}: --min-hold-secs requires --yield-on-file <path>"
+            )));
+        }
+        Ok(())
     }
 }
 

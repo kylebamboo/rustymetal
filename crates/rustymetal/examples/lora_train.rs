@@ -206,12 +206,31 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     let mut loop_aux_exit_weight = 0.0_f32;
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
-        if a.starts_with("--") {
-            seen_flags.push(a.clone());
+        if a.starts_with("--grad-checkpoint=") {
+            return Err(Error::InvalidArgument(
+                "lora-train: --grad-checkpoint is a boolean flag; use --checkpoint-every N to set the interval".into(),
+            ));
+        }
+        if rustymetal::offload::cli::is_ple_offload_flag(a.as_str()) {
+            let key = a.split_once('=').map_or(a.as_str(), |(k, _)| k);
+            seen_flags.push(key.to_string());
+            rustymetal::offload::cli::parse_ple_offload_flag(a.as_str(), || args.next(), &mut offload)
+                .map_err(|e| Error::InvalidArgument(format!("lora-train: {e}")))?;
+            continue;
+        }
+        let (flag_name, mut inline_val) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        if flag_name.starts_with("--") {
+            seen_flags.push(flag_name.to_string());
         }
         let mut val = |what: &str| -> String {
+            if let Some(v) = inline_val.take() {
+                return v.to_string();
+            }
             args.next().unwrap_or_else(|| {
-                eprintln!("{a} needs {what}");
+                eprintln!("{flag_name} needs {what}");
                 usage()
             })
         };
@@ -227,20 +246,13 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                 usage()
             })
         };
-        match a.as_str() {
+        match flag_name {
             "--cpu" => cpu = true,
             "--low-mem" => low_mem = true,
             "--skip-preflight" => skip_preflight = true,
             "--preflight-only" => preflight_only = true,
             "--trace-peak-mem" => trace_peak_mem = true,
             "--grad-checkpoint" => grad_checkpoint = true,
-            flag if flag.starts_with("--grad-checkpoint=") => return Err(Error::InvalidArgument(
-                "lora-train: --grad-checkpoint is a boolean flag; use --checkpoint-every N to set the interval".into(),
-            )),
-            flag if rustymetal::offload::cli::is_ple_offload_flag(flag) => {
-                rustymetal::offload::cli::parse_ple_offload_flag(flag, || args.next(), &mut offload)
-                    .map_err(|e| Error::InvalidArgument(format!("lora-train: {e}")))?;
-            }
             "--experts" => experts = Some(val("expert indices")),
             "--expert-mask" => expert_mask = Some(val("a JSON mask path")),
             "--checkpoint-every" => checkpoint_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
@@ -249,7 +261,10 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
             "--yield-on-file" => yield_cfg.yield_on_file = Some(std::path::PathBuf::from(val("a path"))),
-            "--min-hold-secs" => yield_cfg.min_hold_secs = int(val("seconds")),
+            "--min-hold-secs" => {
+                yield_cfg.min_hold_secs = int(val("seconds"));
+                yield_cfg.min_hold_secs_set = true;
+            }
             "--loop-depth-eval-jsonl" => loop_depth_cfg.eval_jsonl = Some(val("a JSONL file")),
             "--loop-depth-eval-every" => loop_depth_cfg.eval_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--loop-depth-ref" => loop_depth_cfg.ref_nlls = Some(support::loop_guard::parse_loop_depth_ref(&val("comma-separated NLLs"))?),
@@ -346,8 +361,12 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
             s if s.starts_with('-') => usage(),
-            _ if model_path.is_none() => model_path = Some(a),
+            _ if model_path.is_none() => model_path = Some(a.clone()),
             _ => usage(),
+        }
+        if inline_val.is_some() {
+            eprintln!("{flag_name} does not take a value");
+            usage();
         }
     }
     let Some(model_path) = model_path else { usage() };
@@ -420,6 +439,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
         eprintln!("--targets cannot be combined with --mlp or --linear-attn");
         usage();
     }
+    yield_cfg.validate_cli("lora-train")?;
     loop_depth_cfg.validate_cli()?;
     if !loop_aux_exit_weight.is_finite() || !(0.0..=0.5).contains(&loop_aux_exit_weight) {
         return Err(Error::InvalidArgument(format!(

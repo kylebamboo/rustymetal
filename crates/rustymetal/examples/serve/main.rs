@@ -493,6 +493,17 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         ));
     }
     cfg.validate()?;
+    if let Some(p) = cfg.loop_passes {
+        let check = if rustymetal::encoder::is_encoder_path(path) {
+            rustymetal::serve::refuse_decoder_options(&cfg)
+        } else {
+            rustymetal::nn::precheck_loop_passes_path(path, p)
+        };
+        if let Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) = check {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
 
     // Bind the live TCP listener at t = 0 ms and serve `503 Loading model` until weights and

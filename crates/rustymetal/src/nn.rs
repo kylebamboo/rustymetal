@@ -39,7 +39,10 @@ pub use encoder_wsp::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind};
 pub use layers::{
     Attention, Block, Embedding, FeedForward, Linear, Mixer, Mlp, Projections, RmsNorm,
 };
-pub use loop_spans::LoopedSpan;
+pub use loop_spans::{
+    LoopedHeaderInfo, LoopedSpan, looped_header_from_hf_json, looped_header_from_path,
+    looped_layer_spans_from_path, precheck_loop_passes_path,
+};
 pub use model::LlamaModel;
 pub use weights::Weights;
 use std::collections::HashMap;

@@ -99,6 +99,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
         (!cfg.arch_sampling_defaults, "--no-arch-sampling-defaults"),
         (!cfg.sampling_defaults.is_empty(), "sampling default options (--temp/--top-p/--top-k/--min-p/--presence-penalty)"),
         (cfg.paged_kv, "--paged-kv"),
+        (cfg.loop_passes.is_some(), "--loop-passes"),
         (kv.window.is_some() || kv.sinks != 0 || kv.quant.is_some() || kv.store_dtype.is_some(), "KV cache options (--kv-*)"),
     ] {
         if set {
@@ -678,6 +679,19 @@ mod tests {
         assert_eq!(
             err,
             Error::InvalidArgument("--paged-kv does not apply to a bidirectional encoder model".into())
+        );
+    }
+
+    #[test]
+    fn refuses_loop_passes() {
+        let err = refuse_decoder_options(&ServeConfig {
+            loop_passes: Some(2),
+            ..ServeConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Error::InvalidArgument("--loop-passes does not apply to a bidirectional encoder model".into())
         );
     }
 }

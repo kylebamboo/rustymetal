@@ -13,7 +13,7 @@ use rustymetal::lora::{Batch, completion_mask};
 use rustymetal::nn::LlamaModel;
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Device, Result};
+use rustymetal::{Device, Error, Result};
 use std::time::Instant;
 
 use rustymetal::lora::yield_ctl;
@@ -61,6 +61,16 @@ example:
   rustymetal full-train --lr 1e-5 --weight-decay 0.01 --freeze-embed --accum 8 --steps 50 --data train.jsonl --out ./ft ./Qwen3.5-0.8B";
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
+    match run_cli_inner(raw_args) {
+        Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) if msg.starts_with("full-train:") => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+        result => result,
+    }
+}
+
+fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return Ok(());
@@ -72,9 +82,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut cpu, mut data, mut out, mut model_path) = (false, None::<String>, None::<String>, None::<String>);
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
+        let (flag_name, mut inline_val) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (a.as_str(), None),
+        };
         let mut val = |what: &str| -> String {
+            if let Some(v) = inline_val.take() {
+                return v.to_string();
+            }
             args.next().unwrap_or_else(|| {
-                eprintln!("{a} needs {what}");
+                eprintln!("{flag_name} needs {what}");
                 usage()
             })
         };
@@ -90,7 +107,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 usage()
             })
         };
-        match a.as_str() {
+        match flag_name {
             "--cpu" => cpu = true,
             "--freeze-embed" => cfg.freeze_embed = true,
             "--steps" => steps = usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage()),
@@ -102,15 +119,23 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--batch" => batch = usize::try_from(int(val("a count"))).ok().filter(|&b| b > 0).unwrap_or_else(|| usage()),
             "--accum" => accum = usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage()),
             "--yield-on-file" => yield_cfg.yield_on_file = Some(std::path::PathBuf::from(val("a path"))),
-            "--min-hold-secs" => yield_cfg.min_hold_secs = int(val("seconds")),
+            "--min-hold-secs" => {
+                yield_cfg.min_hold_secs = int(val("seconds"));
+                yield_cfg.min_hold_secs_set = true;
+            }
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
-            s if s.starts_with("--") => usage(),
-            _ if model_path.is_none() => model_path = Some(a),
+            s if s.starts_with('-') => usage(),
+            _ if model_path.is_none() => model_path = Some(a.clone()),
             _ => usage(),
+        }
+        if inline_val.is_some() {
+            eprintln!("{flag_name} does not take a value");
+            usage();
         }
     }
     let (Some(model_path), Some(out)) = (model_path, out) else { usage() };
+    yield_cfg.validate_cli("full-train")?;
     if !cfg.lr.is_finite() || cfg.lr < 0.0 {
         eprintln!("--lr {} must be finite and >= 0", cfg.lr);
         usage();

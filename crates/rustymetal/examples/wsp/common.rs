@@ -164,35 +164,17 @@ pub(super) fn check_edit_header(args: &EditArgs, offload: &rustymetal::offload::
         }
         let Ok(raw) = std::fs::read(args.model.join("config.json")) else { return Ok(()) };
         let Ok(root) = json::parse_bytes(&raw) else { return Ok(()) };
-        let uint = |obj: &Json, key: &str| obj.get(key).and_then(Json::as_u64)
-            .and_then(|n| usize::try_from(n).ok());
-        if is_inkling2_hf_config(&root) {
-            let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
-            let mut spans = Vec::new();
-            if let Some(lp) = cfg.get("loop_config")
-                && let (Some(start), Some(end_excl), Some(num_passes)) =
-                    (uint(lp, "core_start"), uint(lp, "core_end"), uint(lp, "num_passes"))
-                && num_passes > 1 && start < end_excl
-            {
-                spans.push(LoopedSpan { start, end_excl, num_passes });
-            }
-            (uint(cfg, "num_hidden_layers").unwrap_or(0), true, spans, false)
+        let info = rustymetal::nn::looped_header_from_hf_json(&root);
+        if info.is_inkling2 {
+            (info.num_layers, true, info.spans, false)
         } else {
-            let cfg_obj = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
-            let mut spans = Vec::new();
-            if let (Some(start), Some(end_excl), Some(num_passes)) = (
-                uint(cfg_obj, "loop_start"), uint(cfg_obj, "loop_end"), uint(cfg_obj, "loop_cycles"),
-            ) && num_passes > 1 && start < end_excl
-            {
-                spans.push(LoopedSpan { start, end_excl, num_passes });
-            }
             let kind = root.get("model_type").and_then(Json::as_str);
             if let Ok(cfg) = Config::from_json(&root) {
                 let dense = matches!(kind, Some("llama" | "mistral" | "qwen2" | "qwen3"))
                     && cfg.moe.is_none() && cfg.quantization.is_none();
-                (cfg.num_layers, false, spans, dense)
+                (cfg.num_layers, false, info.spans, dense)
             } else {
-                (uint(cfg_obj, "num_hidden_layers").unwrap_or(0), false, spans, false)
+                (info.num_layers, false, info.spans, false)
             }
         }
     };
@@ -323,10 +305,13 @@ pub fn resolve_target_layer(
 }
 
 pub fn physical_num_layers(model: &LlamaModel) -> usize {
-    model
-        .inkling2
-        .as_ref()
-        .map_or(model.layers.len(), |ink| ink.layers.len())
+    if let Some(ink) = model.inkling2.as_deref() {
+        ink.layers.len()
+    } else if let Some(g5) = model.glm5.as_deref() {
+        g5.layers.len()
+    } else {
+        model.layers.len()
+    }
 }
 
 fn is_float_expert(experts: &Experts) -> bool {

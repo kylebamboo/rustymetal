@@ -516,3 +516,227 @@ fn cli_yield_exit_75_preflight_exit_2_and_loop_depth_guard_abort_preservation() 
     assert_eq!(b_norm_sq, 0.0, "step 2 weights overwrote preserved step-0 passing checkpoint!");
     restored.install_into(&mut m_check).unwrap();
 }
+
+#[test]
+fn dpo_init_adapter_yield_resume_fail_closed_and_cli_preload_matrix() {
+    let tmp = TmpPath::dir("rustymetal_yield_cli", "fix-packet");
+    let dense_dir = tmp.join("dense");
+    write_disk_model(&dense_dir, 42);
+    let full_dir = tmp.join("full_chatml");
+    write_disk_model(&full_dir, 42);
+    {
+        let mut vocab = vec![r#""<unk>":0"#.to_string(), r#"" ":1"#.to_string(), r#""\u010a":2"#.to_string()];
+        for (idx, ch) in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456".chars().enumerate() {
+            vocab.push(format!("\"{ch}\":{}", idx + 3));
+        }
+        vocab.push(r#""<|im_start|>":62"#.to_string());
+        vocab.push(r#""<|im_end|>":63"#.to_string());
+        let tok_json = format!(
+            r#"{{"version":"1.0","model":{{"type":"BPE","vocab":{{{}}},"merges":[]}},"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}},"decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}},"added_tokens":[{{"id":62,"content":"<|im_start|>","special":true}},{{"id":63,"content":"<|im_end|>","special":true}}]}}"#,
+            vocab.join(",")
+        );
+        std::fs::write(full_dir.join("tokenizer.json"), tok_json).unwrap();
+    }
+    let data_sft = tmp.join("sft.jsonl");
+    std::fs::write(&data_sft, "{\"prompt\":\"ab\",\"response\":\"cd\"}\n{\"prompt\":\"ef\",\"response\":\"gh\"}\n").unwrap();
+    let data_dpo = tmp.join("dpo.jsonl");
+    std::fs::write(
+        &data_dpo,
+        "{\"prompt\":\"ab\",\"chosen\":\"cd\",\"rejected\":\"ef\"}\n{\"prompt\":\"de\",\"chosen\":\"ac\",\"rejected\":\"bf\"}\n",
+    )
+    .unwrap();
+
+    // 1. DPO `--init-adapter --ref-from-init-adapter` yield (`exit 75`) -> `--resume` 0-ULP parity
+    //    (including `--out != --resume` probing `resume_dir`) + fail-closed `exit 2` matrix.
+    let sft_init = tmp.join("sft_init");
+    let (sc, _, slog) = run_cmd(&[
+        "lora-train", "--cpu", "--raw", "--skip-preflight", "--steps=2", "--rank=2", "--alpha=4",
+        "--lr=5e-3", "--seed=11", "--data", data_sft.to_str().unwrap(),
+        "--out", sft_init.to_str().unwrap(), dense_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(sc, Some(0), "SFT init adapter failed: {slog}");
+
+    let dpo_cont = tmp.join("dpo_init_cont");
+    let (dc, _, dclog) = run_cmd(&[
+        "dpo-train", "--cpu", "--raw", "--skip-preflight", "--loss=dpo", "--steps=4", "--lr=1e-3",
+        "--init-adapter", sft_init.to_str().unwrap(), "--ref-from-init-adapter",
+        "--data", data_dpo.to_str().unwrap(), "--out", dpo_cont.to_str().unwrap(), dense_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(dc, Some(0), "cont dpo init-adapter failed: {dclog}");
+
+    let dpo_split = tmp.join("dpo_init_split");
+    let want = tmp.join("dpo_init.want");
+    std::fs::write(&want, b"1").unwrap();
+    let (dy, dylog) = run_until_yield(
+        &[
+            "dpo-train", "--cpu", "--raw", "--skip-preflight", "--loss=dpo", "--steps=4", "--lr=1e-3",
+            "--init-adapter", sft_init.to_str().unwrap(), "--ref-from-init-adapter",
+            "--yield-on-file", want.to_str().unwrap(), "--min-hold-secs=0",
+            "--data", data_dpo.to_str().unwrap(), "--out", dpo_split.to_str().unwrap(), dense_dir.to_str().unwrap(),
+        ],
+        &want,
+        None,
+    );
+    assert_eq!(dy, Some(75), "expected exit 75 on dpo init-adapter yield: {dylog}");
+    std::fs::remove_file(&want).unwrap();
+
+    // Fail-closed: `--resume` + `--no-ref-cache` on `pi_ref = init_adapter` -> `exit 2`.
+    let (ec, _, err) = run_cmd(&[
+        "dpo-train", "--cpu", "--raw", "--skip-preflight", "--resume", dpo_split.to_str().unwrap(),
+        "--no-ref-cache", "--data", data_dpo.to_str().unwrap(),
+        "--out", dpo_split.to_str().unwrap(), dense_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(ec, Some(2), "resume + --no-ref-cache must exit 2: {err}");
+    assert!(err.contains("--no-ref-cache") && err.contains("init_adapter"), "{err}");
+
+    // Fail-closed: `--resume` + `--rewrite-ref-logprobs` on `pi_ref = init_adapter` -> `exit 2`.
+    let dummy_cache = tmp.join("dummy_ref.safetensors");
+    let (ec, _, err) = run_cmd(&[
+        "dpo-train", "--cpu", "--raw", "--skip-preflight", "--resume", dpo_split.to_str().unwrap(),
+        "--cache-ref-logprobs", dummy_cache.to_str().unwrap(), "--rewrite-ref-logprobs",
+        "--data", data_dpo.to_str().unwrap(),
+        "--out", dpo_split.to_str().unwrap(), dense_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(ec, Some(2), "resume + --rewrite-ref-logprobs must exit 2: {err}");
+    assert!(err.contains("--rewrite-ref-logprobs") && err.contains("init_adapter"), "{err}");
+
+    // Fail-closed: `--resume` with missing auto-cache on `pi_ref = init_adapter` -> `exit 2` (never recomputes step-k!).
+    let split_nocache = tmp.join("dpo_init_nocache");
+    std::fs::create_dir_all(&split_nocache).unwrap();
+    for entry in std::fs::read_dir(&dpo_split).unwrap() {
+        let p = entry.unwrap().path();
+        let name = p.file_name().unwrap().to_str().unwrap();
+        if !name.starts_with("ref_nlls_") {
+            std::fs::copy(&p, split_nocache.join(name)).unwrap();
+        }
+    }
+    let (ec, _, err) = run_cmd(&[
+        "dpo-train", "--cpu", "--raw", "--skip-preflight", "--resume", split_nocache.to_str().unwrap(),
+        "--data", data_dpo.to_str().unwrap(),
+        "--out", split_nocache.to_str().unwrap(), dense_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(ec, Some(2), "resume with missing init_adapter cache must exit 2: {err}");
+    assert!(err.contains("cannot recompute"), "{err}");
+
+    // Fail-closed: corrupt / unknown-pi_ref `dpo_ref_meta.json` -> `exit 2`.
+    let split_corrupt = tmp.join("dpo_init_corrupt");
+    std::fs::create_dir_all(&split_corrupt).unwrap();
+    for entry in std::fs::read_dir(&dpo_split).unwrap() {
+        let p = entry.unwrap().path();
+        std::fs::copy(&p, split_corrupt.join(p.file_name().unwrap())).unwrap();
+    }
+    for bad_meta in ["{not-json", r#"{"pi_ref":"bogus","init_adapter_sha256":"abc"}"#] {
+        std::fs::write(split_corrupt.join("dpo_ref_meta.json"), bad_meta).unwrap();
+        let (ec, _, err) = run_cmd(&[
+            "dpo-train", "--cpu", "--raw", "--skip-preflight", "--resume", split_corrupt.to_str().unwrap(),
+            "--data", data_dpo.to_str().unwrap(),
+            "--out", split_corrupt.to_str().unwrap(), dense_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(ec, Some(2), "corrupt dpo_ref_meta ({bad_meta}) must exit 2: {err}");
+    }
+
+    // Resume into a DIFFERENT `--out` dir: probes `resume_dir` auto-cache -> `0` recomputed forwards + `0-ULP` parity!
+    let dpo_out2 = tmp.join("dpo_init_out2");
+    let (dr, _, drlog) = run_cmd(&[
+        "dpo-train", "--cpu", "--raw", "--skip-preflight", "--resume", dpo_split.to_str().unwrap(),
+        "--data", data_dpo.to_str().unwrap(), "--out", dpo_out2.to_str().unwrap(), dense_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(dr, Some(0), "dpo init-adapter resume into new --out failed: {drlog}");
+    assert!(drlog.contains("ref logprobs: cache hit") && !drlog.contains("ref logprobs: computed"), "{drlog}");
+    assert_eq!(
+        std::fs::read(dpo_cont.join("adapter_model.safetensors")).unwrap(),
+        std::fs::read(dpo_out2.join("adapter_model.safetensors")).unwrap(),
+        "dpo --ref-from-init-adapter yield-resume not 0-ULP identical!"
+    );
+
+    // 2. Zero-weight CLI refusals: orphan `--min-hold-secs`, unknown `-x`, boolean `=value`, and header-only pre-load `exit 2`!
+    let zero_nonloop = tmp.join("zero_nonloop");
+    let zero_encoder = tmp.join("zero_encoder");
+    let zero_glm5 = tmp.join("zero_glm5");
+    let zero_ink3 = tmp.join("zero_ink3");
+    for d in [&zero_nonloop, &zero_encoder, &zero_glm5, &zero_ink3] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(zero_nonloop.join("config.json"), r#"{"model_type":"llama","num_hidden_layers":4,"hidden_size":64}"#).unwrap();
+    std::fs::write(zero_encoder.join("config.json"), r#"{"model_type":"bert","num_hidden_layers":4,"hidden_size":64}"#).unwrap();
+    std::fs::write(zero_glm5.join("config.json"), r#"{"model_type":"glm_loop","num_hidden_layers":78,"hidden_size":64}"#).unwrap();
+    std::fs::write(
+        zero_ink3.join("config.json"),
+        r#"{"model_type":"inkling2_loop","num_hidden_layers":24,"loop_config":{"core_start":6,"core_end":18,"num_passes":3}}"#,
+    )
+    .unwrap();
+
+    for cmd in ["lora-train", "dpo-train", "full-train"] {
+        let (ec, _, err) = run_cmd(&[cmd, "--min-hold-secs=0", "--out", tmp.join("o").to_str().unwrap(), zero_nonloop.to_str().unwrap()]);
+        assert_eq!(ec, Some(2), "{cmd} orphan --min-hold-secs must exit 2: {err}");
+        assert!(err.contains("--min-hold-secs requires --yield-on-file"), "{cmd}: {err}");
+    }
+    let (ec, _, _) = run_cmd(&["full-train", "-x", "--out", tmp.join("o").to_str().unwrap(), zero_nonloop.to_str().unwrap()]);
+    assert_eq!(ec, Some(2), "full-train unknown -x must exit 2");
+    let (ec, _, _) = run_cmd(&["lora-train", "--cpu=1", "--out", tmp.join("o").to_str().unwrap(), zero_nonloop.to_str().unwrap()]);
+    assert_eq!(ec, Some(2), "lora-train boolean --cpu=1 must exit 2");
+
+    // Zero-weight header-only pre-load `exit 2` for generate, serve (single + router + encoder), and lora-train!
+    let (ec, _, _) = run_cmd(&["generate", "--loop-passes=2", zero_nonloop.to_str().unwrap(), "hi", "1"]);
+    assert_eq!(ec, Some(2), "generate zero-weight non-looped --loop-passes must exit 2");
+    let (ec, _, _) = run_cmd(&["serve", "--port", "0", "--loop-passes=2", zero_nonloop.to_str().unwrap()]);
+    assert_eq!(ec, Some(2), "serve zero-weight non-looped --loop-passes must exit 2");
+    let (ec, _, err) = run_cmd(&["serve", "--port", "0", "--loop-passes=2", zero_encoder.to_str().unwrap()]);
+    assert_eq!(ec, Some(2), "serve zero-weight encoder --loop-passes must exit 2: {err}");
+    assert!(err.contains("bidirectional encoder"), "{err}");
+
+    let router_cfg = tmp.join("bad_router.json");
+    std::fs::write(
+        &router_cfg,
+        format!(r#"{{"models":[{{"alias":"e","path":{:?},"loop_passes":2}}]}}"#, zero_encoder.to_str().unwrap()),
+    )
+    .unwrap();
+    let (ec, _, err) = run_cmd(&["serve", "--models-config", router_cfg.to_str().unwrap()]);
+    assert_eq!(ec, Some(2), "serve --models-config encoder loop_passes must exit 2: {err}");
+    assert!(err.contains("bidirectional encoder"), "{err}");
+
+    for bad_args in [
+        vec!["lora-train", "--loop-aux-exit-weight=0.05", "--out", "o", zero_nonloop.to_str().unwrap()],
+        vec!["lora-train", "--loop-aux-exit-weight=0.05", "--out", "o", zero_glm5.to_str().unwrap()],
+        vec!["lora-train", "--loop-depth-eval-jsonl", data_sft.to_str().unwrap(), "--loop-depth-eval-every=1", "--out", "o", zero_nonloop.to_str().unwrap()],
+        vec!["lora-train", "--loop-depth-eval-jsonl", "/nonexistent/probe.jsonl", "--loop-depth-eval-every=1", "--out", "o", zero_ink3.to_str().unwrap()],
+        vec!["lora-train", "--loop-depth-eval-jsonl", data_sft.to_str().unwrap(), "--loop-depth-eval-every=1", "--loop-depth-ref=1.0,2.0", "--out", "o", zero_ink3.to_str().unwrap()],
+    ] {
+        let (ec, _, err) = run_cmd(&bad_args);
+        assert_eq!(ec, Some(2), "expected pre-load exit 2 for {bad_args:?}: {err}");
+    }
+
+    // `--flag=value` smoke check on `full-train` (`lora-train` and `dpo-train` already exercised above).
+    let (fc, _, flog) = run_cmd(&[
+        "full-train", "--cpu", "--steps=1", "--lr=1e-4",
+        &format!("--data={}", data_sft.display()),
+        &format!("--out={}", tmp.join("full_eq").display()),
+        full_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(fc, Some(0), "full-train --flag=value failed: {flog}");
+
+    // 3. `LoopDepthGuard` fails closed on corrupt `loop_depth_history.jsonl` during `--resume`.
+    let loop_gguf = tmp.join("ink_hist.gguf");
+    write_synth_inkling2_loop_gguf(&loop_gguf);
+    let data_ink = tmp.join("ink_sft.jsonl");
+    std::fs::write(
+        &data_ink,
+        "{\"prompt\":\"<|message_user|><|content_text|>\",\"response\":\"<|message_model|><|content_text|><|content_model_end_sampling|>\"}\n",
+    )
+    .unwrap();
+    let hist_dir = tmp.join("hist_resume");
+    let (hc, _, hlog) = run_cmd(&[
+        "lora-train", "--cpu", "--raw", "--skip-preflight", "--steps=4", "--max-steps-this-run=1",
+        "--rank=2", "--alpha=4", "--lr=1e-3",
+        "--data", data_ink.to_str().unwrap(), "--out", hist_dir.to_str().unwrap(), loop_gguf.to_str().unwrap(),
+    ]);
+    assert_eq!(hc, Some(0), "seed ckpt failed: {hlog}");
+    std::fs::write(hist_dir.join("loop_depth_history.jsonl"), "{corrupt-json\n").unwrap();
+    let (ec, _, err) = run_cmd(&[
+        "lora-train", "--cpu", "--raw", "--skip-preflight", "--resume", hist_dir.to_str().unwrap(),
+        "--loop-depth-eval-jsonl", data_ink.to_str().unwrap(), "--loop-depth-eval-every=1",
+        "--data", data_ink.to_str().unwrap(), "--out", hist_dir.to_str().unwrap(), loop_gguf.to_str().unwrap(),
+    ]);
+    assert_eq!(ec, Some(2), "corrupt loop_depth_history.jsonl on --resume must exit 2: {err}");
+    assert!(err.contains("malformed"), "{err}");
+}

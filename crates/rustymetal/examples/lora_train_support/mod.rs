@@ -215,6 +215,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     if !gguf && !offload.is_default() {
         return Err(Error::InvalidArgument("lora-train: --ple and --offload require a GGUF model".into()));
     }
+    loop_guard::precheck_loop_flags_from_path(&loop_depth_cfg, loop_aux_exit_weight, path)?;
     if let Some(wp) = wsp_patch.as_ref() {
         let header = gguf.then(|| rustymetal::gguf::Gguf::open_header_with_offload(path, device, &offload).ok()).flatten();
         if let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_path(path, Path::new(wp), header.as_ref()) {
@@ -439,7 +440,12 @@ pub(super) fn run(args: Args) -> Result<()> {
 
     trainer.set_delta_norm_clamp(delta_norm_clamp);
     let _aux_passes = loop_guard::configure_aux_exit(&model, &mut trainer, loop_aux_exit_weight)?;
-    let mut depth_guard = loop_guard::LoopDepthGuard::new(&loop_depth_cfg, &model, Path::new(&out))?;
+    let mut depth_guard = loop_guard::LoopDepthGuard::new(
+        &loop_depth_cfg,
+        &model,
+        Path::new(&out),
+        resume.as_deref().map(Path::new),
+    )?;
     let probe_examples = if let Some(ref pf) = loop_depth_cfg.eval_jsonl {
         let (pe, _) = encode_dataset(&tok, &Some(pf.clone()), effective_raw, effective_no_eos)?;
         pe

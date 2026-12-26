@@ -166,12 +166,19 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
 
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
-        if a.starts_with("--") {
-            seen_flags.push(a.clone());
+        let (flag_name, mut inline_val) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        if flag_name.starts_with("--") {
+            seen_flags.push(flag_name.to_string());
         }
         let mut val = |what: &str| -> String {
+            if let Some(v) = inline_val.take() {
+                return v.to_string();
+            }
             args.next().unwrap_or_else(|| {
-                eprintln!("{a} needs {what}");
+                eprintln!("{flag_name} needs {what}");
                 usage()
             })
         };
@@ -187,7 +194,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
                 usage()
             })
         };
-        match a.as_str() {
+        match flag_name {
             "--cpu" => cpu = true,
             "--low-mem" => low_mem = true,
             "--skip-preflight" => skip_preflight = true,
@@ -199,7 +206,10 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--max-steps-this-run" => max_steps_this_run = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--save-trainer-state" => save_trainer_state_flag = true,
             "--yield-on-file" => yield_cfg.yield_on_file = Some(std::path::PathBuf::from(val("a path"))),
-            "--min-hold-secs" => yield_cfg.min_hold_secs = int(val("seconds")),
+            "--min-hold-secs" => {
+                yield_cfg.min_hold_secs = int(val("seconds"));
+                yield_cfg.min_hold_secs_set = true;
+            }
             "--raw" => raw_mode = true,
             "--cache-ref-logprobs" => cache_ref_logprobs = Some(val("a .safetensors file")),
             "--rewrite-ref-logprobs" => rewrite_ref_logprobs = true,
@@ -281,8 +291,12 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
             s if s.starts_with('-') => usage(),
-            _ if model_path.is_none() => model_path = Some(a),
+            _ if model_path.is_none() => model_path = Some(a.clone()),
             _ => usage(),
+        }
+        if inline_val.is_some() {
+            eprintln!("{flag_name} does not take a value");
+            usage();
         }
     }
     if targets_spec.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("routed-experts")) {
@@ -341,6 +355,7 @@ fn run_cli_inner(raw_args: Vec<String>) -> Result<()> {
     if merged_dtype.is_some() && save_merged.is_none() {
         return Err(Error::InvalidArgument("--merged-dtype requires --save-merged <dir>".into()));
     }
+    yield_cfg.validate_cli("dpo-train")?;
     if no_ref_cache && loss_kind != PreferenceLossKind::Dpo {
         return Err(Error::InvalidArgument("dpo-train: --no-ref-cache is only valid with --loss dpo".into()));
     }

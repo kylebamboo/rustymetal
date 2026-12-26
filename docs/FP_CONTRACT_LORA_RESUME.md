@@ -154,6 +154,25 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
   unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state
   saving is disabled. Sidecar cleanup refuses symlinks and non-regular files.
+- **Cooperative step-boundary yield (`--yield-on-file PATH`, `--min-hold-secs N`, `exit 75`):**
+  - `YieldConfig::validate_cli` fails closed pre-load (`exit 2`) if `--min-hold-secs` is passed
+    without `--yield-on-file`.
+  - `YieldController::poll_step_boundary` polls `PATH` (existing regular file or non-empty
+    directory) strictly at completed optimizer step boundaries (`completed_steps < end_step`,
+    `elapsed >= min_hold_secs`, default `300 s`, `0` for tests) via `&mut dyn FnMut(usize) -> bool`.
+  - On trigger, `lora-train` and `dpo-train` flush the full 4-file atomic checkpoint (plus
+    `dpo_ref_meta.json` on DPO; auto-implies `--save-trainer-state`), log
+    `[yield] step={s}/{total} yielded cleanly on {path}`, and exit with status `75` (`EX_TEMPFAIL`).
+    Resuming across arbitrary yields (`0->4->8->12`, including `--loop-aux-exit-weight > 0` and
+    DPO auto ref-cache with `0` recomputed ref forwards) is `0-ULP` bit-identical to an
+    uninterrupted run. `full-train` flushes its HF safetensors checkpoint and exits `75`.
+  - For `dpo-train --resume` with `pi_ref = "init_adapter"` (`dpo_ref_meta.json`), `--no-ref-cache`,
+    `--rewrite-ref-logprobs`, corrupt/unknown `dpo_ref_meta.json`, and cache misses all fail closed
+    (`exit 2`, never recomputing `AttachedInitAdapter` from mid-training step-`k` weights).
+  - For `lora-train --resume` with `--loop-depth-eval-jsonl`, `LoopDepthGuard` reloads the step-0
+    baseline from `loop_depth_history.jsonl` (checking `--out`, then `--resume` when
+    `--out != --resume`) only when `--resume` is set, failing closed (`exit 2`) on malformed
+    history or pass-count mismatch.
 
 ## 4. Test Obligations
 

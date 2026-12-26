@@ -139,6 +139,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("error: {msg}");
         std::process::exit(2);
     }
+    if let Some(passes) = parsed.loop_passes
+        && let Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) =
+            rustymetal::nn::precheck_loop_passes_path(dir, passes)
+    {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
 
     let t0 = Instant::now();
     if parsed.low_mem {

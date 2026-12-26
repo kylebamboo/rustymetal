@@ -108,7 +108,12 @@ pub struct LoopDepthGuard {
 }
 
 impl LoopDepthGuard {
-    pub fn new(cfg: &LoopDepthConfig, model: &LlamaModel, out_dir: &Path) -> Result<Option<Self>> {
+    pub fn new(
+        cfg: &LoopDepthConfig,
+        model: &LlamaModel,
+        out_dir: &Path,
+        resume_dir: Option<&Path>,
+    ) -> Result<Option<Self>> {
         if !cfg.is_enabled() { return Ok(None); }
         let spans = model.looped_layer_spans();
         if model.inkling2.is_none() || spans.len() != 1 || spans[0].num_passes < 2 {
@@ -118,7 +123,17 @@ impl LoopDepthGuard {
         if let Some(r) = &cfg.ref_nlls && r.len() != num_passes {
             return Err(Error::InvalidArgument(format!("lora-train: --loop-depth-ref has {} entries, expected {num_passes}", r.len())));
         }
-        let ref_nlls = cfg.ref_nlls.clone().or_else(|| load_baseline_from_history(out_dir, num_passes));
+        let ref_nlls = if let Some(r) = &cfg.ref_nlls {
+            Some(r.clone())
+        } else if let Some(rdir) = resume_dir {
+            match load_baseline_from_history(out_dir, num_passes)? {
+                Some(b) => Some(b),
+                None if rdir != out_dir => load_baseline_from_history(rdir, num_passes)?,
+                None => None,
+            }
+        } else {
+            None
+        };
         Ok(Some(Self {
             eval_every: cfg.eval_every.unwrap_or(1), max_drift: cfg.max_drift,
             min_final_gain: cfg.min_final_gain, num_passes, ref_nlls, out_dir: out_dir.to_path_buf(),
@@ -229,6 +244,53 @@ pub fn eval_inkling2_probe_set(model: &LlamaModel, probe_examples: &[(Vec<u32>, 
     Ok(sums.into_iter().map(|s| (s / (total_targets as f64)) as f32).collect())
 }
 
+/// Header-only pre-load validation (`< 5 ms`, zero weight mapping) for `--loop-aux-exit-weight`
+/// and `--loop-depth-*` flags against the target model path.
+pub fn precheck_loop_flags_from_path(cfg: &LoopDepthConfig, aux_weight: f32, path: &Path) -> Result<()> {
+    if aux_weight == 0.0 && !cfg.is_enabled() {
+        return Ok(());
+    }
+    let header = rustymetal::nn::looped_header_from_path(path)?;
+    if aux_weight > 0.0 {
+        if header.is_glm5 {
+            return Err(Error::InvalidArgument(format!(
+                "lora-train: --loop-aux-exit-weight {aux_weight} is not supported for GLM 5.4 (only Inkling-2 and Nanbeige)"
+            )));
+        }
+        if header.spans.len() != 1 || header.spans[0].num_passes < 2 {
+            return Err(Error::InvalidArgument(format!(
+                "lora-train: --loop-aux-exit-weight {aux_weight} requires a single-span looped model with num_passes >= 2 (found {} span(s))",
+                header.spans.len()
+            )));
+        }
+    }
+    if cfg.is_enabled() {
+        if !header.is_inkling2 || header.spans.len() != 1 || header.spans[0].num_passes < 2 {
+            return Err(Error::InvalidArgument(
+                "lora-train: --loop-depth-eval-jsonl requires a looped Inkling 2 model with num_passes >= 2".into(),
+            ));
+        }
+        if let Some(r) = &cfg.ref_nlls && r.len() != header.spans[0].num_passes {
+            return Err(Error::InvalidArgument(format!(
+                "lora-train: --loop-depth-ref has {} entries, expected {}",
+                r.len(),
+                header.spans[0].num_passes
+            )));
+        }
+        if let Some(pf) = cfg.eval_jsonl.as_deref() {
+            let text = std::fs::read_to_string(pf).map_err(|e| {
+                Error::InvalidArgument(format!("lora-train: --loop-depth-eval-jsonl {pf}: {e}"))
+            })?;
+            if !text.lines().any(|l| !l.trim().is_empty()) {
+                return Err(Error::InvalidArgument(format!(
+                    "lora-train: --loop-depth-eval-jsonl {pf} contains no examples"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Configure `--loop-aux-exit-weight` on `trainer` with strict single-span `num_passes >= 2` preflight.
 pub fn configure_aux_exit(model: &LlamaModel, trainer: &mut LoraTrainer, weight: f32) -> Result<Option<usize>> {
     let passes = validate_loop_aux_exit_weight(model, weight)?;
@@ -236,15 +298,46 @@ pub fn configure_aux_exit(model: &LlamaModel, trainer: &mut LoraTrainer, weight:
     Ok(passes)
 }
 
-fn load_baseline_from_history(out_dir: &Path, expected_passes: usize) -> Option<Vec<f32>> {
-    let text = std::fs::read_to_string(out_dir.join(LOOP_DEPTH_HISTORY_FILE)).ok()?;
-    let first = text.lines().find(|l| !l.trim().is_empty())?;
-    let j = json::parse(first).ok()?;
-    let arr = j.get("ref_nlls").and_then(Json::as_array)?;
+fn load_baseline_from_history(dir: &Path, expected_passes: usize) -> Result<Option<Vec<f32>>> {
+    let path = dir.join(LOOP_DEPTH_HISTORY_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::InvalidArgument(format!("lora-train: failed to read {}: {e}", path.display()))),
+    };
+    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return Err(Error::InvalidArgument(format!("lora-train: malformed {}: file is empty", path.display())));
+    };
+    let j = json::parse(first)
+        .map_err(|e| Error::InvalidArgument(format!("lora-train: malformed {}: {e}", path.display())))?;
+    let arr = j.get("ref_nlls").and_then(Json::as_array).ok_or_else(|| {
+        Error::InvalidArgument(format!("lora-train: malformed {}: missing array \"ref_nlls\"", path.display()))
+    })?;
     if arr.len() != expected_passes {
-        return None;
+        return Err(Error::InvalidArgument(format!(
+            "lora-train: {} ref_nlls has {} entries, expected {expected_passes}",
+            path.display(),
+            arr.len()
+        )));
     }
-    arr.iter().map(|v| v.as_f64().map(|x| x as f32)).collect()
+    let mut out = Vec::with_capacity(expected_passes);
+    for v in arr {
+        let Some(x) = v.as_f64() else {
+            return Err(Error::InvalidArgument(format!(
+                "lora-train: malformed {}: non-numeric entry in \"ref_nlls\"",
+                path.display()
+            )));
+        };
+        let f = x as f32;
+        if !f.is_finite() {
+            return Err(Error::InvalidArgument(format!(
+                "lora-train: malformed {}: non-finite entry in \"ref_nlls\"",
+                path.display()
+            )));
+        }
+        out.push(f);
+    }
+    Ok(Some(out))
 }
 
 fn fmt_f32_array(vals: &[f32]) -> String {

@@ -13,7 +13,10 @@ use rustymetal::lora::{
     sample_aux_exit_pass, validate_loop_aux_exit_weight,
 };
 use rustymetal::nanbeige::NanbeigeLoop;
-use rustymetal::nn::{LoopedSpan, inkling2_loop_depth_nlls};
+use rustymetal::nn::{
+    LoopedSpan, inkling2_loop_depth_nlls, looped_header_from_hf_json, looped_layer_spans_from_path,
+};
+use std::path::Path;
 
 #[test]
 fn frozen_coda_low_mem_finite_diff_gradient_parity_and_zero_future_pass_leakage() {
@@ -249,11 +252,15 @@ fn looped_layer_spans_and_set_loop_passes_cross_arch_and_aux_weight_zero_parity(
     assert!(m_plain.looped_layer_spans().is_empty());
     assert!(m_plain.set_loop_passes(1).is_err());
 
-    // Nanbeige span.
+    // Nanbeige span (verify `config.num_layers == cache_layers()` stays synced on `set_loop_passes`).
     m_plain.nanbeige = Some(NanbeigeLoop::new(4, 2, false).unwrap());
+    m_plain.config.num_layers = 8;
+    assert_eq!(m_plain.config.num_layers, m_plain.cache_layers());
     assert_eq!(m_plain.looped_layer_spans(), vec![LoopedSpan { start: 0, end_excl: 4, num_passes: 2 }]);
     m_plain.set_loop_passes(1).unwrap();
     assert_eq!(m_plain.nanbeige.unwrap().loops, 1);
+    assert_eq!(m_plain.config.num_layers, m_plain.cache_layers());
+    assert_eq!(m_plain.config.num_layers, 4);
     m_plain.nanbeige = None;
 
     // GLM 5.4 span.
@@ -278,10 +285,34 @@ fn looped_layer_spans_and_set_loop_passes_cross_arch_and_aux_weight_zero_parity(
     };
     m_plain.glm5 = Some(Box::new(Glm5Extra { config: g5_cfg, layers: Vec::new(), loop_gates: Vec::new(), mtp: None }));
     assert_eq!(m_plain.looped_layer_spans(), vec![LoopedSpan { start: 1, end_excl: 4, num_passes: 2 }]);
+    // GLM 5.4 is rejected by `validate_loop_aux_exit_weight` (only Inkling-2 and Nanbeige supported).
+    assert!(validate_loop_aux_exit_weight(&m_plain, 0.05).is_err());
     assert!(m_plain.set_loop_passes(0).is_err());
     assert!(m_plain.set_loop_passes(3).is_err());
     m_plain.set_loop_passes(1).unwrap();
     assert_eq!(m_plain.glm5.as_ref().unwrap().config.loop_cfg.as_ref().unwrap().loop_cycles, 1);
+
+    // Header-only HF alias parsing for GLM 5.4 / `glm_loop` (`loop_region_*`, `loop_*_layer`, 78L default).
+    let j_region = rustymetal::json::parse(
+        r#"{"model_type":"glm_loop","num_hidden_layers":60,"loop_region_start":10,"loop_region_end":30,"num_loop_cycles":3}"#,
+    )
+    .unwrap();
+    let h_region = looped_header_from_hf_json(&j_region);
+    assert!(h_region.is_glm5);
+    assert_eq!(h_region.spans, vec![LoopedSpan { start: 10, end_excl: 30, num_passes: 3 }]);
+    let j_layer_alias = rustymetal::json::parse(
+        r#"{"model_type":"glm5","num_hidden_layers":40,"loop_start_layer":8,"loop_end_layer":20,"num_loops":2}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        looped_header_from_hf_json(&j_layer_alias).spans,
+        vec![LoopedSpan { start: 8, end_excl: 20, num_passes: 2 }]
+    );
+    let j_78 = rustymetal::json::parse(r#"{"model_type":"glm_loop","num_hidden_layers":78}"#).unwrap();
+    assert_eq!(
+        looped_header_from_hf_json(&j_78).spans,
+        vec![LoopedSpan { start: 26, end_excl: 54, num_passes: 2 }]
+    );
 
     // 2. `--loop-passes` clamp on 3-pass Inkling-2 matches `inkling2_loop_depth_nlls` depth 2 to 0 ULP.
     let tokens = [3u32, 11, 27, 5, 19, 8];
@@ -331,4 +362,159 @@ fn looped_layer_spans_and_set_loop_passes_cross_arch_and_aux_weight_zero_parity(
     for (p0, p1) in m0.adapter.as_ref().unwrap().params().iter().zip(m1.adapter.as_ref().unwrap().params()) {
         assert_eq!(p0.to_bits().unwrap(), p1.to_bits().unwrap());
     }
+
+    // Changing `loop_aux_exit_weight` with pending accumulated micro-batches fails closed (`no_pending`).
+    t1.accumulate(&m1, &batch).unwrap();
+    assert!(t1.set_loop_aux_exit_weight(&m1, 0.05).is_err());
+    t1.discard();
+    t1.set_loop_aux_exit_weight(&m1, 0.05).unwrap();
+}
+
+#[test]
+fn gpu_vs_cpu_zero_ulp_parity_with_aux_dropout_unfrozen_coda_and_accum2() {
+    let tmp = TmpPath::dir("rustymetal_inkling2", "aux-gpu-t2");
+    let path = tmp.join("loop_t2.gguf");
+    write_synth_inkling_gguf(
+        &path,
+        &SynthInklingOpts { quant_q8: false, weight_bf16: false, loop_passes: 3, ..Default::default() },
+    );
+    let b0 = Batch::single(&[3u32, 11, 27, 5, 19, 8], &completion_mask(2, 6)).unwrap();
+    let b1 = Batch::single(&[7u32, 15, 4, 22, 9, 13, 6], &completion_mask(2, 7)).unwrap();
+    // Unfrozen prelude + looped core + coda (`all_linear`), non-zero dropout, `ck = 1`, `accum = 2`.
+    let lcfg = LoraConfig { r: 2, alpha: 4.0, dropout: 0.1, seed: 53, ..LoraConfig::all_linear() };
+
+    let setup = |dev: Device| {
+        let mut m = Gguf::open(&path, dev).unwrap().load_model().unwrap();
+        let mut ad = LoraAdapter::new(&m, lcfg.clone()).unwrap();
+        let mut ps = ad.params();
+        for (i, p) in ps.iter_mut().enumerate() {
+            if i % 2 == 1 {
+                let vals = synth_vals(p.size(), 1200 + i as u64, 0.05);
+                *p = Array::from_slice(&vals, p.shape(), dev).unwrap();
+            }
+        }
+        ad.set_params(ps).unwrap();
+        ad.install_into(&mut m).unwrap();
+        m.checkpoint_every = 1;
+        m
+    };
+
+    let mut m_cpu = setup(Device::Cpu);
+    let mut m_gpu = setup(Device::Gpu);
+
+    // Direct `batch_loss_with_aux` 0-ULP GPU == CPU parity for k = 1 and k = 2 under `ck = 1`.
+    for aux_k in [1usize, 2usize] {
+        let (tc, mc, ac) = batch_loss_with_aux(&m_cpu, &b0, aux_k, 0.2).unwrap();
+        let (tg, mg, ag) = batch_loss_with_aux(&m_gpu, &b0, aux_k, 0.2).unwrap();
+        assert_eq!(tc.to_bits().unwrap(), tg.to_bits().unwrap(), "k={aux_k}: GPU != CPU total_loss");
+        assert_eq!(mc.to_bits().unwrap(), mg.to_bits().unwrap(), "k={aux_k}: GPU != CPU main_loss");
+        assert_eq!(ac.to_bits().unwrap(), ag.to_bits().unwrap(), "k={aux_k}: GPU != CPU aux_loss");
+    }
+
+    // Full `LoraTrainer::step_accum` (`accum = 2`, `dropout = 0.1`, unfrozen coda, `ck = 1`) 0-ULP GPU == CPU!
+    let mut t_cpu = LoraTrainer::new(&m_cpu, 1e-2, 0.0).unwrap().with_loop_aux_exit_weight(&m_cpu, 0.15).unwrap();
+    let mut t_gpu = LoraTrainer::new(&m_gpu, 1e-2, 0.0).unwrap().with_loop_aux_exit_weight(&m_gpu, 0.15).unwrap();
+    for step in 0..2 {
+        let sc = t_cpu.step_accum(&mut m_cpu, &[b0.clone(), b1.clone()]).unwrap();
+        let sg = t_gpu.step_accum(&mut m_gpu, &[b0.clone(), b1.clone()]).unwrap();
+        assert_eq!(sc.loss.to_bits(), sg.loss.to_bits(), "step {step}: loss GPU != CPU");
+        assert_eq!(sc.loss_main.to_bits(), sg.loss_main.to_bits(), "step {step}: loss_main GPU != CPU");
+        assert_eq!(
+            sc.loss_aux.map(f32::to_bits),
+            sg.loss_aux.map(f32::to_bits),
+            "step {step}: loss_aux GPU != CPU"
+        );
+        assert_eq!(sc.grad_norm.to_bits(), sg.grad_norm.to_bits(), "step {step}: grad_norm GPU != CPU");
+    }
+    for (pc, pg) in m_cpu.adapter.as_ref().unwrap().params().iter().zip(m_gpu.adapter.as_ref().unwrap().params()) {
+        assert_eq!(pc.to_bits().unwrap(), pg.to_bits().unwrap(), "final adapter tensor GPU != CPU");
+    }
+}
+
+#[test]
+fn nanbeige_aux_exit_ck0_ck1_gpu_and_finite_diff_parity() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nanbeige_tiny/model.gguf");
+    assert_eq!(
+        looped_layer_spans_from_path(&fixture).unwrap(),
+        vec![LoopedSpan { start: 0, end_excl: 3, num_passes: 2 }]
+    );
+
+    // Real Nanbeige `set_loop_passes(1)` syncs `config.num_layers == cache_layers()`.
+    let mut m_clamp = Gguf::open(&fixture, Device::Cpu).unwrap().load_model().unwrap();
+    assert_eq!(m_clamp.config.num_layers, 6);
+    assert_eq!(m_clamp.cache_layers(), 6);
+    m_clamp.set_loop_passes(1).unwrap();
+    assert_eq!(m_clamp.config.num_layers, 3);
+    assert_eq!(m_clamp.cache_layers(), 3);
+
+    let tokens = [1u32, 4, 9, 2, 7, 5];
+    let batch = Batch::single(&tokens, &completion_mask(2, tokens.len())).unwrap();
+    let lcfg = LoraConfig { r: 2, alpha: 4.0, seed: 29, ..LoraConfig::all_linear() };
+    let load_nb = |dev: Device, ck: usize| {
+        let mut m = Gguf::open(&fixture, dev).unwrap().load_model().unwrap();
+        let mut ad = LoraAdapter::new(&m, lcfg.clone()).unwrap();
+        let mut ps = ad.params();
+        for (i, p) in ps.iter_mut().enumerate() {
+            if i % 2 == 1 {
+                let vals = synth_vals(p.size(), 1500 + i as u64, 0.06);
+                *p = Array::from_slice(&vals, p.shape(), dev).unwrap();
+            }
+        }
+        ad.set_params(ps).unwrap();
+        ad.install_into(&mut m).unwrap();
+        m.checkpoint_every = ck;
+        m
+    };
+
+    let aux_w = 0.25_f32;
+    let m0 = load_nb(Device::Cpu, 0);
+    let m1 = load_nb(Device::Cpu, 1);
+    let m_gpu = load_nb(Device::Gpu, 1);
+    let leaves0 = m0.adapter.as_ref().unwrap().params();
+    let leaves1 = m1.adapter.as_ref().unwrap().params();
+    let leaves_gpu = m_gpu.adapter.as_ref().unwrap().params();
+    let names = m1.adapter.as_ref().unwrap().param_names();
+
+    let (loss0, grads0) = value_and_grad(|_| Ok(batch_loss_with_aux(&m0, &batch, 1, aux_w)?.0), &leaves0).unwrap();
+    let (loss1, grads1) = value_and_grad(|_| Ok(batch_loss_with_aux(&m1, &batch, 1, aux_w)?.0), &leaves1).unwrap();
+    let (loss_g, grads_g) = value_and_grad(|_| Ok(batch_loss_with_aux(&m_gpu, &batch, 1, aux_w)?.0), &leaves_gpu).unwrap();
+    assert_eq!(loss0.to_bits().unwrap(), loss1.to_bits().unwrap(), "Nanbeige ck=1 loss != ck=0");
+    assert_eq!(loss1.to_bits().unwrap(), loss_g.to_bits().unwrap(), "Nanbeige GPU loss != CPU");
+    for (((name, g0), g1), gg) in names.iter().zip(&grads0).zip(&grads1).zip(&grads_g) {
+        assert_eq!(g0.to_bits().unwrap(), g1.to_bits().unwrap(), "Nanbeige ck=1 grad != ck=0 for {name}");
+        assert_eq!(g1.to_bits().unwrap(), gg.to_bits().unwrap(), "Nanbeige GPU grad != CPU for {name}");
+    }
+
+    // Central finite-difference parity on representative Nanbeige LoRA parameters under `ck = 1`.
+    let (_, grads_main) = value_and_grad(|_| rustymetal::lora::batch_loss(&m1, &batch), &leaves1).unwrap();
+    let mut checked = 0usize;
+    let mut fork_diffs = 0usize;
+    for (p_idx, name) in names.iter().enumerate() {
+        if !(name.contains(".layers.0.self_attn.q_proj.") || name.contains(".layers.2.self_attn.o_proj.")) {
+            continue;
+        }
+        let ana = grads1[p_idx].to_vec().unwrap();
+        let main_g = grads_main[p_idx].to_vec().unwrap();
+        let (elem_idx, _) = ana.iter().enumerate().max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs())).unwrap();
+        if (ana[elem_idx] - main_g[elem_idx]).abs() > 1e-6 {
+            fork_diffs += 1;
+        }
+        let eps = if ana[elem_idx].abs() > 2.0 { 2e-4_f32 } else { 1e-3_f32 };
+        let eval_at = |delta: f32| -> f32 {
+            let mut m = load_nb(Device::Cpu, 1);
+            let mut ps = m.adapter.as_ref().unwrap().params();
+            let mut vals = ps[p_idx].to_vec().unwrap();
+            vals[elem_idx] += delta;
+            ps[p_idx] = Array::from_slice(&vals, ps[p_idx].shape(), Device::Cpu).unwrap();
+            m.adapter.as_mut().unwrap().set_params(ps).unwrap();
+            batch_loss_with_aux(&m, &batch, 1, aux_w).unwrap().0.to_vec().unwrap()[0]
+        };
+        let fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps);
+        let err = (ana[elem_idx] - fd).abs();
+        let scale = ana[elem_idx].abs().max(fd.abs()).max(1e-3);
+        assert!(err <= 2e-2 * scale + 5e-4, "Nanbeige {name}[{elem_idx}]: ana={} fd={} (err={err})", ana[elem_idx], fd);
+        checked += 1;
+    }
+    assert!(checked >= 4, "expected >= 4 checked Nanbeige params, got {checked}");
+    assert!(fork_diffs > 0, "Nanbeige aux exit did not contribute to gradients");
 }

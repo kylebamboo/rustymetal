@@ -378,8 +378,14 @@ fn array_sum(a: &crate::gguf::ArrayValue) -> Option<u64> {
 impl ModelEntryConfig {
     /// Validate the configured draft source before inspecting target weights.
     #[doc(hidden)]
-    pub fn validate_draft_startup(&self) -> Result<()> {
-        super::spec_sidecar::validate_draft_startup(self)
+    pub fn validate_draft_startup(&self) -> Result<()> { super::spec_sidecar::validate_draft_startup(self) }
+
+    /// Header-only pre-load validation for per-model `loop_passes` (and encoder refusal).
+    #[doc(hidden)]
+    pub fn validate_loop_passes_startup(&self) -> Result<()> {
+        let (Some(p), Some(path)) = (self.serve.loop_passes, self.path.as_deref()) else { return Ok(()); };
+        if crate::encoder::is_encoder_path(path) { return super::encoder::refuse_decoder_options(&self.serve); }
+        crate::nn::precheck_loop_passes_path(path, p)
     }
 }
 
@@ -392,6 +398,7 @@ pub(crate) fn load_model_bundle(
     wake_hook: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<LoadedBundle> {
     cfg.validate_draft_startup()?;
+    cfg.validate_loop_passes_startup()?;
     let path = cfg.path.as_deref().ok_or_else(|| {
         Error::InvalidArgument(format!("model {:?} has no path configured", cfg.alias))
     })?;
@@ -400,13 +407,7 @@ pub(crate) fn load_model_bundle(
     let has_lora = (!cfg.serve.lora.is_empty() || cfg.serve.lora_init_without_apply)
         && cfg.serve.draft_head.is_none() && !auto_sidecar;
     if let Some(wp) = cfg.wsp_patch.as_deref() {
-        super::wsp_mount::precheck_serve_wsp_patch(
-            path,
-            wp,
-            &cfg.wsp_scales,
-            cfg.wsp_allow_routed_experts,
-            has_lora,
-        )?;
+        super::wsp_mount::precheck_serve_wsp_patch(path, wp, &cfg.wsp_scales, cfg.wsp_allow_routed_experts, has_lora)?;
     } else if cfg.wsp_scales.is_any_set() {
         return Err(Error::InvalidArgument(crate::wsp::WSP_SCALES_REQUIRE_PATCH_CLI_ERR.into()));
     }
@@ -415,15 +416,7 @@ pub(crate) fn load_model_bundle(
     let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;
     super::spec_sidecar::attach_mtp_model(&mut model, &cfg.serve)?;
     let mounted_wsp = if let Some(wp) = cfg.wsp_patch.as_deref() {
-        super::wsp_mount::apply_or_mount_wsp_patch(
-            &mut model,
-            Some(path),
-            wp,
-            &cfg.wsp_scales,
-            cfg.wsp_allow_routed_experts,
-            has_lora,
-            skip_mtp,
-        )?
+        super::wsp_mount::apply_or_mount_wsp_patch(&mut model, Some(path), wp, &cfg.wsp_scales, cfg.wsp_allow_routed_experts, has_lora, skip_mtp)?
     } else {
         super::wsp_mount::MountedWspPatch { overlay: None, lowrank_tag: None }
     };
@@ -535,10 +528,12 @@ fn persist_for(
             persist.model_id.push_str(&tag);
         }
     }
-    if let Some(tag) = lowrank_tag
-        && !persist.model_id.contains(tag)
-    {
+    if let Some(tag) = lowrank_tag && !persist.model_id.contains(tag) {
         persist.model_id.push_str(tag);
+    }
+    if let Some(p) = cfg.serve.loop_passes {
+        let tag = format!(";loop_passes={p}");
+        if !persist.model_id.contains(&tag) { persist.model_id.push_str(&tag); }
     }
     persist
 }
