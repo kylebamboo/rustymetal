@@ -701,7 +701,7 @@ fn wsp_edit_multistep_kv_axioms_and_inkling2_w0_cumulative_guards() {
     let ink_out2_rej = work.join("ink_out2_rej");
     let ir2_rej = run_wsp(&[
         "edit", "--cpu", "--model", ink_str, "--contrastive-spans", is_str,
-        "--layer", "1", "--target", "attention", "--edit-kind", "scale", "--top-cols", "8",
+        "--layer", "1", "--allow-looped-layer", "--target", "attention", "--edit-kind", "scale", "--top-cols", "8",
         "--max-kl", "10.0", "--max-cum-kl", &format!("{ink_tight:.12}"), "--budget", "25",
         "--session-state", ink_state.to_str().unwrap(),
         "--out", ink_out2_rej.to_str().unwrap(),
@@ -718,7 +718,7 @@ fn wsp_edit_multistep_kv_axioms_and_inkling2_w0_cumulative_guards() {
     let ink_out2_ok = work.join("ink_out2_ok");
     let ir2_ok = run_wsp(&[
         "edit", "--cpu", "--model", ink_str, "--contrastive-spans", is_str,
-        "--layer", "1", "--target", "attention", "--edit-kind", "scale", "--top-cols", "8",
+        "--layer", "1", "--allow-looped-layer", "--target", "attention", "--edit-kind", "scale", "--top-cols", "8",
         "--max-kl", "10.0", "--max-cum-kl", "10.0", "--budget", "25",
         "--session-state", ink_state.to_str().unwrap(),
         "--out", ink_out2_ok.to_str().unwrap(),
