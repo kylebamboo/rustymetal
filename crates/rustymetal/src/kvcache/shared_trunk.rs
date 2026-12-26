@@ -682,6 +682,7 @@ impl KvCache {
             qwen4_idx_pool: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
             mla_kv: if prefix_len == 0 { vec![None; n] } else { self.mla_kv.clone() },
             snap: KvPrefixSnapshot {
+                deepseek41: None,
                 len: prefix_len,
                 mm_pos: self.mm_prefix(prefix_len),
                 linear: vec![None; n],
@@ -703,6 +704,7 @@ impl KvCache {
         if shared.layer_layouts != self.layer_layouts || shared.layers.len() != n || shared.mla_kv.len() != n || shared.snap.linear.len() != n {
             return Err(Error::InvalidArgument("KvSharedPrefix layer count mismatch".into()));
         }
+        self.check_deepseek41(shared.snap.deepseek41.is_some())?;
         shared.verify_prefix_layers(self, shared.snap.len)?;
         if self.try_adopt_shared_trunk(shared) {
             self.invalidate_dyadic();
@@ -716,6 +718,7 @@ impl KvCache {
         self.qwen4_idx_pool = shared.qwen4_idx_pool.clone();
         self.mla_kv = shared.mla_kv.clone();
         self.linear = shared.snap.linear.clone();
+        self.deepseek41 = shared.snap.deepseek41.clone();
         self.qwen4_ple_conv = shared.snap.qwen4_ple_conv.clone();
         self.qwen4_prev_tokens = shared.snap.qwen4_prev_tokens.clone();
         self.inkling2_conv = shared.snap.inkling2_conv.clone();

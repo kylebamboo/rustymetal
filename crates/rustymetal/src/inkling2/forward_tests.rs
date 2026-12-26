@@ -210,6 +210,7 @@ fn build_synth_loop_model(dev: Device, n_phys: usize, core_start: usize, core_en
         nanbeige: None,
         nemotron_h: None,
         nemochonk: None,
+        deepseek41: None,
         media: None,
         sampling_arch: None,
         source_dir: None,

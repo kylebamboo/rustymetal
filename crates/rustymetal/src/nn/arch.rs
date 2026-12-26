@@ -4,12 +4,12 @@
 //! `KimiLinear` (`kimi-linear`) shares [`ArchId::Glm5`] because it executes on the same
 //! `Glm5Extra` decoder (`mla_nope = true`) with identical capability axes.
 
-/// Exhaustive 15-family architecture discriminator matching all 11 specialized `LlamaModel` extras
+/// Exhaustive 16-family architecture discriminator matching all 11 specialized `LlamaModel` extras
 /// plus the 3 generic-stack families (`Standard`, `Qwen35Hybrid`, `MiniCpm5`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ArchId {
     Standard, Qwen35Hybrid, MiniCpm5, Qwen4, Llama4, Inkling2, MuseGlimmer,
-    Gemma4, DeepSeek2, Glm5, GptOss, NemotronH, Lfm2, NemoChonk, Nanbeige,
+    Gemma4, DeepSeek2, Glm5, GptOss, NemotronH, Lfm2, NemoChonk, Nanbeige, DeepSeek41,
 }
 
 /// Logical KV / recurrent state layout of an architecture.
@@ -107,11 +107,11 @@ pub struct ArchCapabilities {
 }
 
 impl ArchId {
-    /// All 15 architecture variants in canonical order.
-    pub const ALL: [ArchId; 15] = [
+    /// All 16 architecture variants in canonical order.
+    pub const ALL: [ArchId; 16] = [
         Self::Standard, Self::Qwen35Hybrid, Self::MiniCpm5, Self::Qwen4, Self::Llama4,
         Self::Inkling2, Self::MuseGlimmer, Self::Gemma4, Self::DeepSeek2, Self::Glm5,
-        Self::GptOss, Self::NemotronH, Self::Lfm2, Self::NemoChonk, Self::Nanbeige,
+        Self::GptOss, Self::NemotronH, Self::Lfm2, Self::NemoChonk, Self::Nanbeige, Self::DeepSeek41,
     ];
 
     /// Canonical display label for diagnostics and tables.
@@ -121,6 +121,7 @@ impl ArchId {
             Self::Qwen4 => "Qwen4", Self::Llama4 => "Llama 4", Self::Inkling2 => "Inkling 2",
             Self::MuseGlimmer => "Muse-Glimmer", Self::Gemma4 => "Gemma 4", Self::DeepSeek2 => "DeepSeek2",
             Self::Glm5 => "GLM-5", Self::GptOss => "gpt-oss", Self::NemotronH => "Nemotron-H",
+            Self::DeepSeek41 => "DeepSeek-V4.1",
             Self::Lfm2 => "LFM2", Self::NemoChonk => "NemoChonk", Self::Nanbeige => "Nanbeige",
         }
     }
@@ -144,6 +145,7 @@ impl ArchId {
             "nemotron_h" | "nemotron_h_moe" => Some(Self::NemotronH),
             "lfm2" | "lfm2moe" => Some(Self::Lfm2),
             "nemochonk" | "nemotron_shortcut" => Some(Self::NemoChonk),
+            "deepseek41" => Some(Self::DeepSeek41),
             "nanbeige" => Some(Self::Nanbeige),
             _ => None,
         }
@@ -152,7 +154,7 @@ impl ArchId {
     /// Static architecture-level capability descriptor (refined per instance in `LlamaModel::arch_caps`).
     pub const fn base_caps(self) -> ArchCapabilities {
         use {DenseExpertDtypePolicy as Dp, DepthKind as Dk, FfnLayout as Fl, KvCacheKind as Kk, LoraSupport as Ls, NativeBatchKind as Nb};
-        let rec = matches!(self, Self::Qwen35Hybrid | Self::Qwen4 | Self::Inkling2 | Self::Glm5 | Self::NemotronH | Self::Lfm2 | Self::NemoChonk);
+        let rec = matches!(self, Self::Qwen35Hybrid | Self::Qwen4 | Self::Inkling2 | Self::Glm5 | Self::NemotronH | Self::Lfm2 | Self::NemoChonk | Self::DeepSeek41);
         let mla = matches!(self, Self::DeepSeek2 | Self::Glm5);
         let nh = matches!(self, Self::NemotronH | Self::Lfm2);
         let kv = KvAxis {
@@ -161,12 +163,12 @@ impl ArchId {
                 Self::Qwen35Hybrid | Self::Qwen4 | Self::Inkling2 | Self::NemotronH | Self::Lfm2 => Kk::HybridRecurrent,
                 Self::DeepSeek2 => Kk::MlaLatent, Self::Glm5 => Kk::HybridMlaRecurrent,
                 Self::MuseGlimmer | Self::Gemma4 | Self::GptOss => Kk::HeterogeneousSwa,
-                Self::NemoChonk => Kk::SparseMqaRecurrent, Self::Nanbeige => Kk::LoopedGqa,
+                Self::NemoChonk | Self::DeepSeek41 => Kk::SparseMqaRecurrent, Self::Nanbeige => Kk::LoopedGqa,
             },
             has_recurrent_state: rec,
-            supports_kv_window_and_quant: !matches!(self, Self::Qwen4 | Self::Inkling2 | Self::Gemma4 | Self::DeepSeek2 | Self::Glm5 | Self::GptOss | Self::NemoChonk),
+            supports_kv_window_and_quant: !matches!(self, Self::Qwen4 | Self::Inkling2 | Self::Gemma4 | Self::DeepSeek2 | Self::Glm5 | Self::GptOss | Self::NemoChonk | Self::DeepSeek41),
             bypass_tq4_to_latent: mla,
-            honors_kv_reserve: !matches!(self, Self::Qwen4 | Self::NemoChonk),
+            honors_kv_reserve: !matches!(self, Self::Qwen4 | Self::NemoChonk | Self::DeepSeek41),
             supports_shared_kv_trunk: matches!(self, Self::Standard | Self::MiniCpm5),
             supports_context_shift: matches!(self, Self::Standard | Self::MiniCpm5 | Self::Nanbeige),
             supports_paged_kv: matches!(self, Self::Standard | Self::MiniCpm5 | Self::Llama4),
@@ -174,11 +176,11 @@ impl ArchId {
         };
         let ffn = FfnAxis {
             ffn_layout: match self {
-                Self::Inkling2 | Self::GptOss => Fl::AlwaysMoe, Self::Gemma4 => Fl::ParallelDensePlusMoe,
+                Self::Inkling2 | Self::GptOss | Self::DeepSeek41 => Fl::AlwaysMoe, Self::Gemma4 => Fl::ParallelDensePlusMoe,
                 Self::NemotronH | Self::Lfm2 => Fl::SingleMixerBlocks, Self::NemoChonk => Fl::ShortcutMoe,
                 _ => Fl::DenseOrMoe,
             },
-            has_moe: matches!(self, Self::MiniCpm5 | Self::Inkling2 | Self::GptOss),
+            has_moe: matches!(self, Self::MiniCpm5 | Self::Inkling2 | Self::GptOss | Self::DeepSeek41),
             moe_geometry: (1, 1),
             supports_fused_gate_up_arena: matches!(self, Self::Inkling2 | Self::Gemma4 | Self::DeepSeek2 | Self::Glm5),
             dense_expert_dtype_policy: match self {
@@ -189,7 +191,7 @@ impl ArchId {
         };
         let depth = DepthAxis {
             depth_kind: match self {
-                Self::Qwen4 | Self::Glm5 | Self::NemoChonk => Dk::MultiStreamHc,
+                Self::Qwen4 | Self::Glm5 | Self::NemoChonk | Self::DeepSeek41 => Dk::MultiStreamHc,
                 Self::Inkling2 => Dk::LoopedCore, Self::Nanbeige => Dk::LoopedFullStack,
                 Self::NemotronH | Self::Lfm2 => Dk::FlatSingleMixer, _ => Dk::UniformStack,
             },
@@ -198,13 +200,13 @@ impl ArchId {
                 Self::Qwen4 | Self::Gemma4 | Self::DeepSeek2 | Self::Glm5 => Nb::Specialized,
                 _ => Nb::FallbackPerSlot,
             },
-            low_mem_flash: !matches!(self, Self::Qwen4 | Self::Inkling2 | Self::Llama4 | Self::Gemma4),
+            low_mem_flash: !matches!(self, Self::Qwen4 | Self::Inkling2 | Self::Llama4 | Self::Gemma4 | Self::DeepSeek41),
             supports_hidden_from_embeds: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Nanbeige),
         };
         let spec = SpecAxis {
             supports_draft_model: !rec,
-            supports_spec_step_capture: !nh && !matches!(self, Self::Inkling2),
-            supports_spec_verify: !nh,
+            supports_spec_step_capture: !nh && !matches!(self, Self::Inkling2 | Self::DeepSeek41),
+            supports_spec_verify: !nh && !matches!(self, Self::DeepSeek41),
             supports_mtp_head: matches!(self, Self::Qwen4 | Self::DeepSeek2 | Self::Glm5 | Self::NemoChonk),
         };
         let surgery = SurgeryAxis {
@@ -213,7 +215,7 @@ impl ArchId {
                 | Self::Inkling2 | Self::MuseGlimmer | Self::Gemma4 | Self::GptOss | Self::Nanbeige
                 | Self::Glm5 => Ls::Full,
                 Self::DeepSeek2 => Ls::RefusedAtForward,
-                Self::NemotronH | Self::Lfm2 | Self::NemoChonk => Ls::RefusedAtBuild,
+                Self::NemotronH | Self::Lfm2 | Self::NemoChonk | Self::DeepSeek41 => Ls::RefusedAtBuild,
             },
             supports_grad_checkpoint: matches!(
                 self,
@@ -243,8 +245,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arch_table_invariants_hold_for_all_15_families() {
-        assert_eq!(ArchId::ALL.len(), 15);
+    fn arch_table_invariants_hold_for_all_16_families() {
+        assert_eq!(ArchId::ALL.len(), 16);
         for &id in &ArchId::ALL {
             let c = id.base_caps();
             assert!(!id.canonical_label().is_empty(), "{id:?} empty label");

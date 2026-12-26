@@ -183,6 +183,7 @@ impl LlamaModel {
             gpt_oss: self.gpt_oss.clone(),
             nemotron_h: None,
             nemochonk: None,
+            deepseek41: None,
             nanbeige: self.nanbeige,
             f32_residual: self.f32_residual,
             media: None,

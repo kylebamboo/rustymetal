@@ -708,6 +708,7 @@ impl Gguf {
             gpt_oss: None,
             nemotron_h: None,
             nemochonk: Some(Box::new(NemoChonkExtra { config: nc, head_read, layers: blocks, mtp })),
+            deepseek41: None,
             nanbeige: None,
             f32_residual: opts.f32_residual,
             media: None,

@@ -12,7 +12,7 @@ pub(super) fn resolve_rope_scaling(arch: Arch, rs: &RopeScaling, context_length:
         let orig = rs.original_context_length.filter(|&n| n > 0).or(context_length.filter(|&n| n > 0)).unwrap_or(4096) as f64;
         let beta_fast = rs.yarn_beta_fast.filter(|&b| b.is_finite() && b > 0.0).unwrap_or(32.0);
         let beta_slow = rs.yarn_beta_slow.filter(|&b| b.is_finite() && b > 0.0).unwrap_or(1.0);
-        let attention_factor = if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next) {
+        let attention_factor = if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::DeepSeek41) {
             1.0
         } else {
             let base_af = match rs.yarn_log_mul.filter(|&v| v.is_finite() && v > 0.0) {

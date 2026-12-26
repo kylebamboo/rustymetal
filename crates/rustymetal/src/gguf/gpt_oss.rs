@@ -207,6 +207,7 @@ impl Gguf {
             nanbeige: None,
             nemotron_h: None,
             nemochonk: None,
+            deepseek41: None,
             f32_residual: opts.f32_residual,
             media: None,
             sampling_arch: None,

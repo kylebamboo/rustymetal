@@ -100,6 +100,9 @@ fn inspect_gguf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
         .and_then(Value::as_str)
         .ok_or_else(|| Error::Format("width-ridge: GGUF missing general.architecture".into()))?
         .to_string();
+    if arch == "deepseek41" {
+        return Err(Error::Unsupported("width-ridge: DeepSeek-V4.1 models are not supported".into()));
+    }
     if arch == "nemochonk" {
         return Err(Error::Unsupported("width-ridge: NemoChonk models are not supported".into()));
     }

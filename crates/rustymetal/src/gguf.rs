@@ -38,6 +38,7 @@ use std::{collections::HashMap, path::Path};
 mod arch_caps;
 mod config;
 mod deepseek2;
+mod deepseek41;
 mod kimi_linear;
 mod gemma4;
 mod glm5;

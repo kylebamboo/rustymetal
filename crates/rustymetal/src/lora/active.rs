@@ -289,9 +289,10 @@ impl LlamaModel {
     /// forward refuse at the first forward or trainer (`adapter_unsupported_arch`).
     pub(crate) fn check_adapters_supported(&self) -> Result<()> {
         use crate::nn::ArchId;
-        let _arch = (&self.nemotron_h, &self.nemochonk, &self.nanbeige, &self.qwen4, &self.llama4, &self.inkling2, &self.muse, &self.gemma4, &self.deepseek2, &self.gpt_oss, &self.glm5);
+        let _arch = (&self.nemotron_h, &self.nemochonk, &self.nanbeige, &self.qwen4, &self.llama4, &self.inkling2, &self.muse, &self.gemma4, &self.deepseek2, &self.deepseek41, &self.gpt_oss, &self.glm5);
         match self.arch_id() {
             ArchId::NemotronH | ArchId::Lfm2 => Err(Error::Unsupported(format!("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on {} models", self.nh_label()))),
+            ArchId::DeepSeek41 => Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on DeepSeek-V4.1 models".into())),
             ArchId::NemoChonk => Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on NemoChonk models".into())),
             ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::MiniCpm5 | ArchId::Qwen4 | ArchId::Llama4
             | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4 | ArchId::Nanbeige
@@ -306,6 +307,7 @@ impl LlamaModel {
         match self.arch_id() {
             ArchId::DeepSeek2 => Some("DeepSeek2/GLM-4.7"),
             ArchId::NemotronH | ArchId::Lfm2 => Some(self.nh_label()),
+            ArchId::DeepSeek41 => Some("DeepSeek-V4.1"),
             ArchId::NemoChonk => Some("NemoChonk"),
             ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::MiniCpm5 | ArchId::Qwen4 | ArchId::Llama4
             | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4 | ArchId::GptOss | ArchId::Nanbeige

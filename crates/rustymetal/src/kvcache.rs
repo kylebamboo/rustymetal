@@ -27,6 +27,7 @@ use crate::{AttnMask, Dtype, Error, Result};
 pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 
 mod checkpoint;
+pub(crate) mod deepseek41;
 mod commit;
 mod encode;
 pub(crate) use encode::encode_gpu;
@@ -238,6 +239,7 @@ pub struct KvCache {
     pub(crate) inkling2_conv: Vec<Option<Array>>,
     /// Per-layer compressed MLA latent KV stores (`[1, 1, cap, d_c + d_r]`).
     pub(crate) mla_kv: Vec<Option<Array>>,
+    pub(crate) deepseek41: Option<deepseek41::DeepSeek41KvState>,
     /// When `true` (`rustymetal serve` / `--mtp`), `qwen4::forward_hidden` records the post-block
     /// multi-stream residual `res_hc` (`[1, T, H_c, D]`) in `qwen4_last_res_hc` for MTP drafting.
     pub(crate) qwen4_capture_res_hc: bool,
@@ -274,6 +276,7 @@ pub(crate) struct KvGraphUndo {
     qwen4_prev_tokens: Vec<u32>,
     inkling2_conv: Vec<Option<Array>>,
     mla_kv: Vec<Option<Array>>,
+    deepseek41: Option<deepseek41::DeepSeek41KvState>,
     spec_steps: Option<checkpoint::KvSpecSteps>,
     pub(crate) len: usize,
 }
@@ -300,6 +303,7 @@ impl KvCache {
             qwen4_prev_tokens: Vec::new(),
             inkling2_conv: (0..layers).map(|_| None).collect(),
             mla_kv: (0..layers).map(|_| None).collect(),
+            deepseek41: None,
             qwen4_capture_res_hc: false,
             qwen4_last_res_hc: None,
             in_spec_verify: false,
@@ -384,6 +388,7 @@ impl KvCache {
 
     /// Rows of storage currently reserved per layer (largest layer capacity if a partial shrink failed).
     pub fn capacity(&self) -> usize {
+        if self.deepseek41.is_some() { return self.len; }
         let tail_cap = self.layers.iter().flatten().map(|(k, _)| k.rows()).max().unwrap_or(0);
         if self.shared_trunk.is_some() {
             return self.trunk_len.saturating_add(tail_cap);
@@ -419,6 +424,7 @@ impl KvCache {
     #[doc(hidden)]
     pub fn arrays(&self) -> Vec<&Array> {
         let mut out = Vec::with_capacity(self.layers.len() * 4);
+        out.extend(self.deepseek41.iter().flat_map(deepseek41::DeepSeek41KvState::arrays));
         for (k, v) in self.layers.iter().flatten() {
             k.push_arrays(&mut out);
             v.push_arrays(&mut out);

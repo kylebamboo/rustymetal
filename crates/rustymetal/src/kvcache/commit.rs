@@ -343,6 +343,7 @@ impl KvCache {
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
             inkling2_conv: self.inkling2_conv.clone(),
             mla_kv: self.mla_kv.clone(),
+            deepseek41: self.deepseek41.clone(),
             spec_steps: self.spec_steps.clone(),
             len: self.len,
         }
@@ -361,6 +362,7 @@ impl KvCache {
         self.qwen4_prev_tokens = undo.qwen4_prev_tokens;
         self.inkling2_conv = undo.inkling2_conv;
         self.mla_kv = undo.mla_kv;
+        self.deepseek41 = undo.deepseek41;
         self.spec_steps = undo.spec_steps;
         self.len = undo.len;
         self.mm_trim();

@@ -248,6 +248,7 @@ impl Gguf {
             nanbeige: None,
             nemotron_h: Some(Box::new(NemotronHExtra { config: nh, layers: blocks })),
             nemochonk: None,
+            deepseek41: None,
             f32_residual: opts.f32_residual,
             media: None,
             sampling_arch: None,

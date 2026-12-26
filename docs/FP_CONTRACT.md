@@ -628,3 +628,6 @@ cargo test --release -- --ignored --nocapture            # exhaustive 2^32 sweep
 ```
 
 Run both on every macOS or Xcode update and on every new chip.
+
+[DeepSeek V4.1 Exact text decoder](FP_CONTRACT_DEEPSEEK41.md) covers compressed MQA,
+unitary VO-RoPE, lagged hyper-connections, Engram and clamped SwiGLU routing.

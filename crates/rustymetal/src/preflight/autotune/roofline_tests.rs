@@ -41,7 +41,7 @@ fn tiny_model(num_layers: usize, heads: usize, kv_heads: usize, head_dim: usize)
         attn_impl: AttnImpl::Exact, matmul_impl: MatmulImpl::Exact, exec_mode: ExecMode::Exact,
         install_in_progress: false, steer: None, decoder_prefix: "model.".into(), lm_head_prefix: "lm_head".into(),
         qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None, deepseek2: None,
-        glm5: None, gpt_oss: None, nemotron_h: None, nemochonk: None, nanbeige: None,
+        glm5: None, gpt_oss: None, nemotron_h: None, nemochonk: None, nanbeige: None, deepseek41: None,
         f32_residual: false, checkpoint_every: 0, media: None, sampling_arch: None,
         source_dir: None, max_position_embeddings: None, pooling_type: None,
         w0_identity: None, wsp_mutated: false, wsp_patch_digest: None, wsp_edit_epoch: 0,

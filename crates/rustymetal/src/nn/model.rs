@@ -48,8 +48,9 @@ pub struct LlamaModel {
     pub muse: Option<Box<crate::muse::MuseExtra>>,
     /// Gemma 4 (`gemma4`) heterogeneous 5:1 SWA / global `k_eq_v` GeGLU (dense or parallel MoE) decoder.
     pub gemma4: Option<Box<crate::gemma4::Gemma4Extra>>,
-    /// DeepSeek-V2 / V3 / R1 & Kimi K2 (`deepseek2` / `kimi_k2`) native MLA decoder.
+    /// DeepSeek-V2 / V3 / R1 & Kimi K2 native MLA decoder.
     pub deepseek2: Option<Box<crate::deepseek2::DeepSeek2Extra>>,
+    pub(crate) deepseek41: Option<Box<crate::deepseek41::DeepSeek41>>,
     /// GLM-5.3 / `Glm5Next` (`glm5next` / `glm5-next`) hybrid 3:1 KDA + DSA + 4-stream mHC decoder.
     pub glm5: Option<Box<crate::glm5::Glm5Extra>>,
     /// gpt-oss (`gpt-oss`) sink attention, alternating SWA / full layers and biased SwiGLU-OAI MoE.
@@ -348,6 +349,7 @@ impl LlamaModel {
             gpt_oss: None,
             nemotron_h: None,
             nemochonk: None,
+            deepseek41: None,
             nanbeige: None,
             media: None,
             sampling_arch: None,
@@ -449,7 +451,8 @@ impl LlamaModel {
             }
             return out;
         }
-        let atomic = t > 1 && self.requires_atomic_multi_token_forward() && matches!(call, Call::Own);
+        let atomic = (self.deepseek41.is_some() || t > 1 && self.requires_atomic_multi_token_forward())
+            && matches!(call, Call::Own);
         if atomic {
             return crate::linear::atomic_call(cache, Some(t), |cache| {
                 let x = self.hidden_with_mtp_capture(tokens, cache, call.rope_len())?;
@@ -536,7 +539,10 @@ impl LlamaModel {
         {
             return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.num_layers(), self.cache_layers())));
         }
-        if let Some(c) = &cache { c.check_dyadic_forward(self.exec_mode == crate::ExecMode::Fast)?; }
+        if let Some(cache) = &cache {
+            cache.check_deepseek41(self.deepseek41.is_some())?;
+            cache.check_dyadic_forward(self.exec_mode == crate::ExecMode::Fast)?;
+        }
         self.check_active_adapter()?;
         if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len, pad_mask)? {
             return Ok(out);

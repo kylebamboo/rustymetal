@@ -687,7 +687,7 @@ impl Gguf {
                 config: g4, topology, ple: ple_model, rope_freqs_global, layers: extra_layers,
             })),
             deepseek2: None, glm5: None, gpt_oss: None, nanbeige: None,
-            nemotron_h: None, nemochonk: None, media: None,
+            nemotron_h: None, nemochonk: None, deepseek41: None, media: None,
             sampling_arch: None, source_dir: None,
             max_position_embeddings: None, pooling_type: None,
             w0_identity: None, wsp_mutated: false, wsp_patch_digest: None, wsp_edit_epoch: 0,

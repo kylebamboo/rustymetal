@@ -317,6 +317,9 @@ pub fn excise_model(model: &mut LlamaModel, bundle: &DirectionBundle, cfg: &Exci
 /// architecture, where the edit is refused, so a caller (the `abliterate --mode excise` CLI) can
 /// refuse before probing or [`super::auto_select`] sweeps.
 pub fn check_excise_supported(model: &LlamaModel, cfg: &ExciseConfig) -> Result<()> {
+    if model.deepseek41.is_some() {
+        return Err(Error::Unsupported("excise_model is not supported on DeepSeek-V4.1 models".into()));
+    }
     let has_moe_sel = !matches!(cfg.moe_experts, ExpertSelection::None);
     if model.adapter.is_some() {
         return Err(Error::Unsupported("detach or merge model.adapter before running excise_model".into()));

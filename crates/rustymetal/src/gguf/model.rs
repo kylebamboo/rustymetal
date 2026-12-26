@@ -48,6 +48,9 @@ impl Gguf {
         // load a different, broken model
         self.reject_hadamard_folded_weights()?;
         let mc = self.model_config()?;
+        if mc.arch == Arch::DeepSeek41 {
+            return self.load_deepseek41_model(&mc, opts, offload);
+        }
         let ple_overrides = crate::ple_store::resolve_external_overrides(offload, Some(self))?;
         if !offload.engram_shards().is_empty() {
             return Err(Error::InvalidArgument(

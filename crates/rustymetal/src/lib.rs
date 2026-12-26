@@ -20,6 +20,7 @@ pub mod audio;
 pub mod bert;
 mod checkpoint;
 pub mod deepseek2;
+mod deepseek41;
 pub mod dpo;
 pub mod embed;
 pub mod encoder;

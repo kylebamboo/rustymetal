@@ -169,6 +169,7 @@ fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpool: usize) -
         nanbeige: None,
         nemotron_h: None,
         nemochonk: None,
+        deepseek41: None,
         media: None,
         sampling_arch: None,
         source_dir: None,

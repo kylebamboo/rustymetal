@@ -44,6 +44,11 @@ impl Gguf {
             return Err(md_err(format!("expert_used_count {used} with {num_experts} experts")));
         }
         let (sigmoid_pre_input, sigmoid_routing) = match self.usize_key(&k("expert_gating_func"))? {
+            Some(4) if arch == Arch::DeepSeek41 => (false, false),
+            Some(g) if arch == Arch::DeepSeek41 => {
+                return Err(Error::Format(format!("GGUF expert_gating_func {g} on deepseek41 (expected sqrtsoftplus=4)")));
+            }
+            None if arch == Arch::DeepSeek41 => return Err(md_err("missing deepseek41.expert_gating_func")),
             Some(1) if !matches!(arch, Arch::Llama4 | Arch::KimiLinear | Arch::MiniCpm5Moe) && !arch.is_inkling2() => (false, false),
             // SOFTMAX_WEIGHT (softmax over the selected logits), applied by crate::gpt_oss
             Some(3) if arch == Arch::GptOss => (false, false),
@@ -58,7 +63,7 @@ impl Gguf {
             None => (arch == Arch::Llama4, false),
         };
         let routed_scaling_factor = match self.f64_key(&k("expert_weights_scale"))? {
-            Some(s) if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::MiniCpm5Moe) && s > 0.0 => s as f32,
+            Some(s) if matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::MiniCpm5Moe | Arch::DeepSeek41) && s > 0.0 => s as f32,
             Some(s) if !arch.is_inkling2() && s != 0.0 && s != 1.0 => {
                 return Err(Error::Unsupported(format!("GGUF expert_weights_scale {s}")));
             }
@@ -66,10 +71,10 @@ impl Gguf {
         };
         let n_group = self.usize_key(&k("expert_group_count"))?.unwrap_or(1).max(1);
         let topk_group = self.usize_key(&k("expert_group_used_count"))?.unwrap_or(1).max(1);
-        if n_group > 1 && !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear) {
+        if n_group > 1 && !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::DeepSeek41) {
             return Err(Error::Unsupported("GGUF grouped expert selection (expert_group_count > 1)".into()));
         }
-        let width_val = if arch.is_inkling2() {
+        let width_val = if arch.is_inkling2() || arch == Arch::DeepSeek41 {
             self.uniform_usize_key(&k("expert_feed_forward_length"), Some(layers))?
         } else {
             self.usize_key(&k("expert_feed_forward_length"))?

@@ -26,6 +26,7 @@ mod fast_route;
 mod layer;
 pub(crate) mod reap_bridge;
 mod route_v3;
+pub(crate) mod router_v4;
 mod vjp;
 
 pub(crate) use cpu::{par_map, run_cpu};

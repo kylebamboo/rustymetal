@@ -80,12 +80,12 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
             "WSP weight editing is not supported on --f32-residual models".into(),
         ));
     }
-    let _arch = (&model.nemotron_h, &model.glm5, &model.nanbeige, &model.qwen4, &model.muse, &model.gpt_oss, &model.llama4, &model.nemochonk, &model.inkling2, &model.deepseek2, &model.gemma4);
+    let _arch = (&model.nemotron_h, &model.glm5, &model.nanbeige, &model.qwen4, &model.muse, &model.gpt_oss, &model.llama4, &model.nemochonk, &model.inkling2, &model.deepseek2, &model.deepseek41, &model.gemma4);
     let refused = match model.arch_id() {
         crate::nn::ArchId::Glm5 if !model.arch_caps().surgery.supports_wsp => Some("GLM-5 looped"),
         crate::nn::ArchId::MuseGlimmer => Some("Muse"),
         id @ (crate::nn::ArchId::Nanbeige | crate::nn::ArchId::GptOss
-            | crate::nn::ArchId::Llama4 | crate::nn::ArchId::NemoChonk) => Some(id.canonical_label()),
+            | crate::nn::ArchId::Llama4 | crate::nn::ArchId::NemoChonk | crate::nn::ArchId::DeepSeek41) => Some(id.canonical_label()),
         crate::nn::ArchId::Standard | crate::nn::ArchId::Qwen35Hybrid | crate::nn::ArchId::MiniCpm5
         | crate::nn::ArchId::Qwen4 | crate::nn::ArchId::Inkling2 | crate::nn::ArchId::Gemma4 | crate::nn::ArchId::DeepSeek2
         | crate::nn::ArchId::Glm5 | crate::nn::ArchId::NemotronH | crate::nn::ArchId::Lfm2 => None,

@@ -54,6 +54,7 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("gemma3_text", 1.0),
     ("gemma-embedding", 1.0),
     ("deepseek2", 1.0),
+    ("deepseek41", 1.0),
     ("kimi_k2", 1.0),
     ("mistral4", 1.0),
     ("glm_moe_dsa", 1.0),

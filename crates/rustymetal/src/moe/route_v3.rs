@@ -14,12 +14,26 @@ pub fn route_v3(
     exp_probs_b: Option<&Array>,
     dt: Dtype,
 ) -> Result<(Array, Array)> {
-    let &[t, e] = logits.shape() else {
+    let &[_, _] = logits.shape() else {
         return Err(Error::InvalidArgument(format!("route_v3: expected [T, E], got {:?}", logits.shape())));
     };
-    let dev = logits.device();
     let l32 = logits.try_astype(Dtype::F32)?;
     let probs = if cfg.sigmoid_routing { sigmoid(&l32, Dtype::F32)? } else { l32.try_softmax(-1)? };
+    route_scored(&probs, top_k, norm_topk_prob, cfg, exp_probs_b, dt)
+}
+
+pub(super) fn route_scored(
+    probs: &Array,
+    top_k: usize,
+    norm_topk_prob: bool,
+    cfg: &V3RoutingConfig,
+    exp_probs_b: Option<&Array>,
+    dt: Dtype,
+) -> Result<(Array, Array)> {
+    let &[t, e] = probs.shape() else {
+        return Err(Error::InvalidArgument(format!("route_v3: expected [T, E], got {:?}", probs.shape())));
+    };
+    let dev = probs.device();
     let mut sel = if let Some(bias) = exp_probs_b {
         if bias.shape() != [e] && bias.shape() != [1, e] {
             return Err(Error::InvalidArgument(format!(

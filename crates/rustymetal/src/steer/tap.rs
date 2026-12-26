@@ -25,6 +25,9 @@ impl LlamaModel {
         if self.inkling2.is_some() {
             return Err(Error::Unsupported("residual-stream tapping and steering are not supported on Inkling 2 looped models".into()));
         }
+        if self.deepseek41.is_some() {
+            return Err(Error::Unsupported("residual-stream tapping and steering are not supported on DeepSeek-V4.1 multi-stream hyper-connection models".into()));
+        }
         if self.nemochonk.is_some() {
             return Err(Error::Unsupported("residual-stream tapping and steering are not supported on NemoChonk models".into()));
         }
@@ -48,6 +51,8 @@ impl LlamaModel {
             Some("looped Nanbeige")
         } else if self.qwen4.is_some() {
             Some("Qwen4 multi-stream hyper-connection")
+        } else if self.deepseek41.is_some() {
+            Some("DeepSeek-V4.1 multi-stream hyper-connection")
         } else if self.nemochonk.is_some() {
             Some("NemoChonk")
         } else {

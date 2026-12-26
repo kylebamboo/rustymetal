@@ -18,6 +18,8 @@ impl LlamaModel {
             ArchId::MuseGlimmer
         } else if self.gemma4.is_some() {
             ArchId::Gemma4
+        } else if self.deepseek41.is_some() {
+            ArchId::DeepSeek41
         } else if self.deepseek2.is_some() {
             ArchId::DeepSeek2
         } else if self.glm5.is_some() {
@@ -211,6 +213,8 @@ impl LlamaModel {
             nb.logical_layers()
         } else if let Some(ink) = &self.inkling2 {
             ink.config.cache_slots()
+        } else if self.deepseek41.is_some() {
+            self.config.num_layers
         } else if let Some(ds) = &self.deepseek2 {
             ds.layers.len()
         } else if let Some(g5) = &self.glm5 {
@@ -452,7 +456,7 @@ impl LlamaModel {
         {
             h = h.try_astype(crate::Dtype::F32)?;
         }
-        let mm = if crate::inkling2::wsp_probe::is_active() {
+        let mm = if self.deepseek41.is_some() || crate::inkling2::wsp_probe::is_active() {
             crate::MatmulImpl::Exact
         } else {
             self.effective_matmul()
@@ -585,6 +589,9 @@ impl LlamaModel {
         if let Some(nh) = &self.nemotron_h {
             return crate::nemotron_h::forward_hidden(self, nh, tokens, b, cache.take(), rope_len)
                 .map(Some);
+        }
+        if let Some(ds) = &self.deepseek41 {
+            return ds.forward_hidden(self, tokens, b, cache.take(), pad_mask).map(Some);
         }
         if let Some(nc) = &self.nemochonk {
             return crate::nemochonk::forward_hidden(self, nc, tokens, b, cache.take(), pad_mask).map(Some);

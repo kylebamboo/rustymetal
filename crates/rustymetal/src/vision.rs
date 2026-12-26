@@ -106,6 +106,7 @@ pub(crate) fn is_standard_causal(model: &crate::nn::LlamaModel) -> bool {
         && model.inkling2.is_none()
         && model.muse.is_none()
         && model.deepseek2.is_none()
+        && model.deepseek41.is_none()
         && model.glm5.is_none()
         && model.gpt_oss.is_none()
         && model.nemotron_h.is_none()

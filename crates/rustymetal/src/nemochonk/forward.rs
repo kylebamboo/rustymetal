@@ -431,6 +431,7 @@ mod tests {
             qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None, deepseek2: None,
             glm5: None, gpt_oss: None, nemotron_h: None,
             nemochonk: Some(Box::new(NemoChonkExtra { config: nc, head_read: [0.33; 3], layers: Vec::new(), mtp: None })),
+            deepseek41: None,
             nanbeige: None, f32_residual: false, media: None, sampling_arch: None, source_dir: None, max_position_embeddings: None, pooling_type: None, w0_identity: None, wsp_mutated: false, wsp_patch_digest: None, wsp_edit_epoch: 0, checkpoint_every: 0,
         };
 

@@ -89,6 +89,7 @@ impl KvCache {
     /// part-way, already-committed layers keep their shrunk stores and remaining layers keep their
     /// original stores (`capacity()` reports the largest layer).
     pub fn shrink_to(&mut self, rows: usize) -> Result<usize> {
+        if self.deepseek41.is_some() { return Err(Error::Unsupported("deepseek41: KV shrink unsupported".into())); }
         if self.poisoned {
             return Err(Error::Unsupported(
                 "this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into(),

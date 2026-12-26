@@ -52,6 +52,9 @@ pub(super) fn run_width_ridge_layers(
             "width-ridge: Gemma 4 PLE / shared-KV models are not supported".into(),
         ));
     }
+    if model.deepseek41.is_some() {
+        return Err(Error::Unsupported("width-ridge: DeepSeek-V4.1 models are not supported".into()));
+    }
     if model.nemochonk.is_some() {
         return Err(Error::Unsupported(
             "width-ridge: NemoChonk models are not supported".into(),

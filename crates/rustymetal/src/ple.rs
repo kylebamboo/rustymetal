@@ -657,6 +657,13 @@ impl PleTable {
             return tkt.finish(dev);
         }
         let (t, row_ids) = self.hash_validated_rows(prev, tokens, b, cfg)?;
+        self.gather_rows(&row_ids, dt, dev)?.try_reshape(&[b, t, cfg.n_heads() * self.cols])
+    }
+
+    pub(crate) fn gather_rows(&self, row_ids: &[usize], dt: Dtype, dev: Device) -> Result<Array> {
+        if let Some(&row) = row_ids.iter().find(|&&row| row >= self.rows) {
+            return Err(Error::Format(format!("PLE N-gram row {row} >= table rows {}", self.rows)));
+        }
         let total = row_ids.len();
         let cols = self.cols;
         let n_elems = total
@@ -677,7 +684,7 @@ impl PleTable {
                 let rb = (cols / fmt.block_elems()) * fmt.block_bytes();
                 let (off, fmt_v, sc_v) = (*offset, *fmt, *scale);
                 if !warm_done.load(Ordering::Relaxed) {
-                    for &r in &row_ids {
+                    for &r in row_ids {
                         data.advise_willneed(off + r * rb, rb);
                     }
                 }
@@ -722,7 +729,7 @@ impl PleTable {
                 }
             }
         }
-        self.apply_host_overlay_to_rows(&row_ids, &mut vals);
-        upload_ple_f32(vals, &[b, t, cfg.n_heads() * cols], dt, dev)
+        self.apply_host_overlay_to_rows(row_ids, &mut vals);
+        upload_ple_f32(vals, &[total, cols], dt, dev)
     }
 }

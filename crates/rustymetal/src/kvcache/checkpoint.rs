@@ -51,6 +51,7 @@ pub(crate) struct Checkpoint {
     inkling2_conv: Vec<Option<Array>>,
     mla_kv_empty: Vec<bool>,
     mla_kv_pre: Vec<Option<Pre>>,
+    deepseek41: Option<super::deepseek41::DeepSeek41KvState>,
 }
 
 /// Lightweight prefix anchor for rewinding a full-mode [`KvCache`] back to a previously
@@ -65,6 +66,7 @@ pub(crate) struct KvPrefixSnapshot {
     pub(super) qwen4_ple_conv: Vec<Option<Array>>,
     pub(super) qwen4_prev_tokens: Vec<u32>,
     pub(super) inkling2_conv: Vec<Option<Array>>,
+    pub(super) deepseek41: Option<super::deepseek41::DeepSeek41KvState>,
 }
 
 /// Intermediate per-position recurrent states captured during a `T = M` (`2 <= M <= 4`)
@@ -113,10 +115,10 @@ impl KvSharedPrefix {
     /// True when this prefix entry carries non-positional recurrent/convolutional state that can
     /// only be restored at its exact `snap.len` boundary (rather than sliced to an arbitrary LCP).
     pub(crate) fn has_recurrent_state(&self) -> bool {
-        arrays_have_recurrent_state(&self.snap.linear, &self.snap.qwen4_ple_conv, &self.snap.qwen4_prev_tokens, &self.snap.inkling2_conv)
+        self.snap.deepseek41.is_some() || arrays_have_recurrent_state(&self.snap.linear, &self.snap.qwen4_ple_conv, &self.snap.qwen4_prev_tokens, &self.snap.inkling2_conv)
     }
 
-    /// Return a pure-attention CoW prefix view truncated to `1 <= prefix_len <= self.snap.len`.
+    /// Truncate a stateless prefix view to `1..=snap.len`.
     pub(crate) fn slice_stateless(&self, prefix_len: usize) -> Option<Self> {
         if self.has_recurrent_state() || prefix_len == 0 || prefix_len > self.snap.len {
             return None;
@@ -154,6 +156,7 @@ impl KvSharedPrefix {
         {
             add(a);
         }
+        for a in self.snap.deepseek41.iter().flat_map(super::deepseek41::DeepSeek41KvState::arrays) { add(a); }
         for st in self.snap.linear.iter().flatten() {
             add(&st.conv);
             add(&st.s);
@@ -248,6 +251,7 @@ impl KvCache {
             inkling2_conv: self.inkling2_conv.clone(),
             mla_kv_empty: self.mla_kv.iter().map(Option::is_none).collect(),
             mla_kv_pre: vec![None; n],
+            deepseek41: self.deepseek41.clone(),
         })
     }
 
@@ -317,6 +321,7 @@ impl KvCache {
         self.invalidate_dyadic();
         self.invalidate_logical_views();
         self.len = ck.len;
+        self.deepseek41 = ck.deepseek41;
         self.ring_highwater = ck.ring_highwater;
         self.shared_trunk = ck.shared_trunk;
         self.trunk_len = ck.trunk_len;
@@ -453,7 +458,7 @@ impl KvCache {
     /// Qwen4 PLE dilated conv / N-gram history, or Inkling 2 shortconv) that cannot be rewound
     /// arbitrarily without a [`KvPrefixSnapshot`].
     pub fn has_recurrent_state(&self) -> bool {
-        arrays_have_recurrent_state(&self.linear, &self.qwen4_ple_conv, &self.qwen4_prev_tokens, &self.inkling2_conv)
+        self.deepseek41.is_some() || arrays_have_recurrent_state(&self.linear, &self.qwen4_ple_conv, &self.qwen4_prev_tokens, &self.inkling2_conv)
     }
 
     pub(super) fn verify_prefix_stores(&self, prefix_len: usize) -> Result<()> {
@@ -521,6 +526,9 @@ impl KvCache {
         self.poisoned = false;
         self.reserve = 0;
         self.len = 0;
+        if let Some(state) = &mut self.deepseek41 {
+            *state = super::deepseek41::DeepSeek41KvState::new(self.layers.len());
+        }
         self.ring_highwater = 0;
         self.mm_trim();
         Ok(())
@@ -576,6 +584,9 @@ impl KvCache {
         last_only: bool,
     ) -> Result<Array> {
         self.spec_steps = None;
+        if model.deepseek41.is_some() {
+            return Err(Error::Unsupported(super::deepseek41::SPEC_ERROR.into()));
+        }
         if model.nemotron_h.is_some() {
             return Err(Error::Unsupported(format!("speculative verification is not supported on {} models (no per-step recurrent state snapshots)", model.nh_label())));
         }
@@ -679,6 +690,7 @@ impl KvCache {
         Ok(KvPrefixSnapshot {
             len: self.len,
             mm_pos: self.mm_prefix(self.len),
+            deepseek41: self.deepseek41.clone(),
             linear: self.linear.clone(),
             qwen4_ple_conv: self.qwen4_ple_conv.clone(),
             qwen4_prev_tokens: self.qwen4_prev_tokens.clone(),
@@ -690,6 +702,7 @@ impl KvCache {
     /// in `self.layers`, `self.qwen4_idx_k`, and `self.qwen4_idx_pool`.
     pub(crate) fn restore_prefix(&mut self, snap: &KvPrefixSnapshot) -> Result<()> {
         let n = self.layers.len();
+        self.check_deepseek41(snap.deepseek41.is_some())?;
         if snap.linear.len() != n || snap.qwen4_ple_conv.len() != n || snap.inkling2_conv.len() != n {
             return Err(Error::InvalidArgument("KvPrefixSnapshot layer count mismatch".into()));
         }
@@ -704,6 +717,7 @@ impl KvCache {
             self.mla_kv.iter_mut().for_each(|l| *l = None);
         }
         self.linear = snap.linear.clone();
+        self.deepseek41 = snap.deepseek41.clone();
         self.qwen4_ple_conv = snap.qwen4_ple_conv.clone();
         self.qwen4_prev_tokens = snap.qwen4_prev_tokens.clone();
         self.inkling2_conv = snap.inkling2_conv.clone();
@@ -719,8 +733,8 @@ impl KvCache {
     }
 }
 
-/// Canonical recurrent-state predicate shared by [`KvCache`] and [`KvSharedPrefix`].
-pub(crate) fn arrays_have_recurrent_state(
+// Shared by live caches and prefix snapshots.
+fn arrays_have_recurrent_state(
     linear: &super::NewLinear,
     qwen4_ple_conv: &[Option<Array>],
     qwen4_prev_tokens: &[u32],

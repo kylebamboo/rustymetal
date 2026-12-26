@@ -478,6 +478,9 @@ impl KvCache {
     /// An empty cache for model `m` in mode `config` (`LlamaModel::new_cache_with`): the mode
     /// validated against the model's head dim and activation dtype.
     pub(crate) fn for_model(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> Result<KvCache> {
+        if m.deepseek41.is_some() && (config.window.is_some() || config.quant.is_some()) {
+            return Err(Error::Unsupported("deepseek41: CSA2 refuses --kv-window or --kv-quant cache overrides".into()));
+        }
         let dyadic = config.dyadic_sparse.map(|_| tq4::dyadic::DyadicCache::for_model(m, &config)).transpose()?;
         if let Some(q @ KvQuant::Auto) = config.quant {
             q.check(m.config.head_dim).map_err(invalid)?;
@@ -546,6 +549,9 @@ impl KvCache {
 
     pub(crate) fn init_model_layout(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> (KvCache, bool) {
         let mut cache = KvCache::new(m.cache_layers(), config);
+        if m.deepseek41.is_some() {
+            cache.deepseek41 = Some(super::deepseek41::DeepSeek41KvState::new(m.cache_layers()));
+        }
         let mut valid = true;
         for (i, slot) in cache.layer_layouts.iter_mut().enumerate() {
             if let Some(window) = slot_swa_window(m, i) {

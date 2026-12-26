@@ -24,6 +24,7 @@ pub enum Arch {
     Gemma4,
     Phi3,
     DeepSeek2,
+    DeepSeek41,
     Glm5Next,
     KimiLinear,
     GptOss,
@@ -38,7 +39,7 @@ pub enum Arch {
 
 /// The GGUF reference's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 33] = [
+const ARCH_NAMES: [(&str, Arch); 34] = [
     ("llama", Arch::Llama),
     ("mistral3", Arch::Llama),
     ("ministral3", Arch::Llama),
@@ -60,6 +61,7 @@ const ARCH_NAMES: [(&str, Arch); 33] = [
     ("mistral4", Arch::DeepSeek2),
     ("glm_moe_dsa", Arch::DeepSeek2),
     ("glm4_moe_lite", Arch::DeepSeek2),
+    ("deepseek41", Arch::DeepSeek41),
     ("glm5next", Arch::Glm5Next),
     ("glm5-next", Arch::Glm5Next),
     ("glm_loop", Arch::Glm5Next),
@@ -119,7 +121,7 @@ impl Arch {
 
     /// Whether the architecture has sparse MoE layers.
     pub fn is_moe(self) -> bool {
-        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::GptOss | Arch::MiniCpm5Moe | Arch::NemoChonk)
+        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::GptOss | Arch::MiniCpm5Moe | Arch::NemoChonk | Arch::DeepSeek41)
     }
 
     /// Whether the architecture is `inkling2` or `inkling2_loop`.
@@ -301,6 +303,14 @@ impl Gguf {
         let hidden_size = need("embedding_length")?;
         let mtp_layers = self.usize_key(&k("nextn_predict_layers"))?.unwrap_or(0);
         let num_layers = need("block_count")?.checked_sub(mtp_layers).filter(|&l| l > 0).ok_or_else(|| md_err("block_count must exceed nextn_predict_layers"))?;
+        if arch == Arch::DeepSeek41 {
+            if num_layers != 40 {
+                return Err(Error::Unsupported(format!("deepseek41: unsupported layer count {num_layers} (expected 40)")));
+            }
+            if mtp_layers != 0 {
+                return Err(Error::Unsupported("deepseek41: nextn prediction is unsupported (Slice 1)".into()));
+            }
+        }
         let num_heads = if arch.is_inkling2() {
             self.uniform_usize_key(&k("attention.head_count"), Some(num_layers))?
                 .ok_or_else(|| md_err(format!("missing {}", k("attention.head_count"))))?
@@ -350,8 +360,16 @@ impl Gguf {
         {
             return Err(Error::Unsupported(format!("value head size {vl} != key head size {head_dim}")));
         }
+        if arch == Arch::DeepSeek41 {
+            if head_dim > 640 {
+                return Err(Error::Format(format!("deepseek41: latent dim {head_dim} > 640")));
+            }
+            if num_kv_heads != 1 {
+                return Err(md_err("deepseek41 requires one KV head"));
+            }
+        }
         let rotary = self.usize_key(&k("rope.dimension_count"))?;
-        if !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear)
+        if !matches!(arch, Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::DeepSeek41)
             && let Some(rd) = rotary
             && rd != head_dim
             && !arch.is_hybrid()
@@ -552,7 +570,7 @@ impl Gguf {
             && !is_looped_glm5
             && !matches!(
                 arch,
-                Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::MuseGlimmer | Arch::Gemma4 | Arch::GptOss
+                Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::MuseGlimmer | Arch::Gemma4 | Arch::GptOss | Arch::DeepSeek41
             )
             && let Some(sw) = self.usize_key(&k("attention.sliding_window"))?.filter(|&w| w > 0)
             && context_length.is_none_or(|ctx| (sw as u64) < ctx)

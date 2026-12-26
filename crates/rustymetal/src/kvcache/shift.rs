@@ -17,6 +17,7 @@ use crate::{Device, Error, Result};
 
 /// Why `model` with cache mode `cfg` cannot context-shift, if it cannot.
 pub(crate) fn context_shift_unsupported(model: &LlamaModel, cfg: &KvCacheConfig) -> Option<&'static str> {
+    if model.deepseek41.is_some() { return Some("deepseek41 cannot be shifted"); }
     let c = &model.config;
     if model.qwen4.is_some()
         || model.llama4.is_some()

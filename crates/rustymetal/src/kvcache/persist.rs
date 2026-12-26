@@ -392,9 +392,9 @@ fn read_opts<R: Read>(r: &mut StateReader<R>, n: usize, device: Device, what: &s
 }
 
 impl KvCache {
-    /// Serialise the cache state at its current length (every store and recurrent state; not
-    /// the transient speculative captures). Full-history caches only.
+    /// Serialise full-history cache stores and persistent recurrent state at the current length.
     pub(crate) fn write_state<W: Write>(&self, w: &mut StateWriter<W>) -> Result<()> {
+        if self.deepseek41.is_some() { return Err(Error::Unsupported(super::deepseek41::PERSIST_ERROR.into())); }
         if self.poisoned {
             return Err(Error::Unsupported("cannot save a poisoned KV cache".into()));
         }
@@ -492,10 +492,9 @@ impl KvCache {
         self.read_state_versioned_with_legacy(version, r, device, expected_dims, None, None).map(|_| ())
     }
 
-    /// Version-aware state hydration with optional pre-fix `legacy_tq4` (`(boundary, attn_mask)`)
-    /// recognition. Returns `Ok(true)` iff `v2` validation failed against the current boundary and
-    /// strictly matched `legacy_tq4` on every layer; in that case no legacy buffers are retained
-    /// in `self` (the caller rebuilds from tokens after stream verification).
+    /// Hydrate versioned state. Return `Ok(true)` when v2 matches only the optional legacy TQ4
+    /// boundary and mask on every layer. The caller then verifies the stream and rebuilds from
+    /// tokens without retaining legacy buffers.
     pub(crate) fn read_state_versioned_with_legacy<R: Read>(
         &mut self,
         version: u32,
@@ -505,6 +504,7 @@ impl KvCache {
         legacy_tq4: Option<((usize, usize), &[bool])>,
         sealed_slots: Option<&[Option<super::tq4::persist::SlotGeometry>]>,
     ) -> Result<bool> {
+        if self.deepseek41.is_some() { return Err(Error::Unsupported(super::deepseek41::PERSIST_ERROR.into())); }
         let len = r.usize()?;
         let n = r.usize()?;
         if n != self.layers.len() {
@@ -666,6 +666,7 @@ impl KvCache {
             })
             .collect::<Result<_>>()?;
         let out = KvCache {
+            deepseek41: None,
             config: self.config, dyadic: None,
             layer_layouts: self.layer_layouts.clone(),
             ring_highwater: self.ring_highwater,

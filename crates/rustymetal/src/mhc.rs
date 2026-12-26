@@ -63,6 +63,38 @@ pub fn sinkhorn_knopp_with_eps(logits: &Array, iters: usize, eps: f32) -> Result
     Ok(m)
 }
 
+/// DeepSeek V4 Sinkhorn schedule for source-by-destination mixing logits.
+pub fn sinkhorn_knopp_dsv4(logits: &Array, iters: usize, eps: f32) -> Result<Array> {
+    if !(eps > 0.0 && eps.is_finite()) || iters == 0 {
+        return Err(Error::InvalidArgument(format!(
+            "mhc_sinkhorn: non-finite logits or invalid eps ({eps})"
+        )));
+    }
+    let shape = logits.shape();
+    let [.., r, c] = shape else {
+        return Err(Error::InvalidArgument(format!(
+            "sinkhorn_knopp: expected rank >= 2 [..., n, n], got {shape:?}"
+        )));
+    };
+    if *r == 0 || r != c {
+        return Err(Error::InvalidArgument(format!(
+            "sinkhorn_knopp: expected square last two dims, got [{r}, {c}]"
+        )));
+    }
+
+    let eps = Array::from_slice(&[eps], &[1], logits.device())?;
+    let normalize = |matrix: &Array, axis| {
+        let divisor = matrix.try_sum_axes(&[axis], true)?.try_binary(&eps, BinaryOp::Add)?;
+        matrix.try_binary(&divisor, BinaryOp::Div)
+    };
+    let shifted = logits.try_astype(Dtype::F32)?.try_softmax(-1)?.try_binary(&eps, BinaryOp::Add)?;
+    let mut matrix = normalize(&shifted, -2)?;
+    for _ in 1..iters {
+        matrix = normalize(&normalize(&matrix, -1)?, -2)?;
+    }
+    Ok(matrix)
+}
+
 /// mHC pre-sublayer stream aggregation: `h_pre @ x_streams` (`[B, T, 1, n] @ [B, T, n, C] -> [B, T, C]`).
 pub fn mhc_pre_mix(x_streams: &Array, h_pre: &Array) -> Result<Array> {
     let &[b, t, n, c] = x_streams.shape() else {

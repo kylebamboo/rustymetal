@@ -679,6 +679,7 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         nanbeige: None,
         nemotron_h: None,
         nemochonk: None,
+        deepseek41: None,
         media: None,
         sampling_arch: None,
         source_dir: None,

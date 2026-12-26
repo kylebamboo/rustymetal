@@ -101,6 +101,9 @@ fn validate_model(model: &LlamaModel) -> Result<()> {
     if model.nemotron_h.is_some() {
         return Err(Error::Unsupported("imatrix: Nemotron-H models are not yet supported".into()));
     }
+    if model.deepseek41.is_some() {
+        return Err(Error::Unsupported("imatrix: DeepSeek-V4.1 models are not yet supported".into()));
+    }
     if model.nemochonk.is_some() {
         return Err(Error::Unsupported("imatrix: NemoChonk models are not yet supported".into()));
     }
