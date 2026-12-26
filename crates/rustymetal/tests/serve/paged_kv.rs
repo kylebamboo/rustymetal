@@ -175,7 +175,7 @@ impl Drop for ServerGuard {
     }
 }
 
-fn http_req(addr: SocketAddr, method: &str, path: &str, extra_headers: &str, body: &str) -> (u16, String) {
+fn start_http(addr: SocketAddr, method: &str, path: &str, extra_headers: &str, body: &str) -> TcpStream {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     write!(
@@ -184,6 +184,11 @@ fn http_req(addr: SocketAddr, method: &str, path: &str, extra_headers: &str, bod
         body.len()
     )
     .unwrap();
+    s
+}
+
+fn http_req(addr: SocketAddr, method: &str, path: &str, extra_headers: &str, body: &str) -> (u16, String) {
+    let mut s = start_http(addr, method, path, extra_headers, body);
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     let (head, payload) = resp.split_once("\r\n\r\n").unwrap();
@@ -417,7 +422,13 @@ fn paged_kv_tq4_exact_and_aux_lane_and_lora_isolation() {
 #[test]
 fn paged_kv_2tier_lru_reclamation_prompt_cap_400_and_overcommit_503() {
     // Pool capped at 2 blocks (= 512 tokens total) across 2 slots (`ctx_size = 512`).
+    let adapter = TmpPath::dir("paged-kv-pressure", "adapter");
+    LoraAdapter::new(&build_model(Device::Cpu), LoraConfig::default())
+        .unwrap()
+        .save(&adapter)
+        .unwrap();
     let mut cfg = base_cfg(2, 512, true);
+    cfg.lora = vec![LoraSpec { path: adapter.to_str().unwrap().into(), scale: 0.0 }];
     PagedEngineState::set_test_block_cap(&mut cfg, 2);
     let srv = ServerGuard::spawn(Device::Cpu, cfg);
     let addr = srv.addr();
@@ -492,4 +503,278 @@ fn paged_kv_2tier_lru_reclamation_prompt_cap_400_and_overcommit_503() {
         *survivor_want,
         "surviving sibling output must be bit-exact after peer 503 abort"
     );
+
+    // Each fresh prompt needs both blocks. Alternate foreground and aux after
+    // the 503 to force repeated reclamation of radix and idle-slot owners.
+    for (i, ch) in ['e', 'f', 'g', 'h', 'i', 'j'].into_iter().enumerate() {
+        let prompt = ch.to_string().repeat(273);
+        let want = ref_out(&prompt);
+        let headers = if i % 2 == 0 { "" } else { "X-Rustymetal-Lane: aux\r\n" };
+        let lora = if i % 2 == 0 { "[{\"id\":0,\"scale\":1.0}]" } else { "[]" };
+        let payload = format!(
+            r#"{{"prompt":"{prompt}","max_tokens":16,"temperature":0,"cache_prompt":true,"lora":{lora}}}"#
+        );
+        let (code, body) = http_req(addr, "POST", "/v1/completions", headers, &payload);
+        assert_eq!(code, 200, "recovery round {i} failed to reclaim both blocks: {body}");
+        assert_eq!(completion_text_and_cached(&body), (want, 0), "recovery round {i}");
+    }
+    for id in 0..2 {
+        let (code, body) = http_req(addr, "POST", &format!("/slots/{id}?action=erase"), "", "");
+        assert_eq!(code, 200, "{body}");
+    }
+    let (code, body) = http_req(addr, "GET", "/slots", "", "");
+    assert_eq!(code, 200, "{body}");
+    let slots = json::parse(&body).unwrap();
+    let slots = slots.as_array().unwrap();
+    assert_eq!(slots.len(), 2, "{body}");
+    for slot in slots {
+        assert_eq!(slot.get("n_past").and_then(json::Json::as_u64), Some(0), "{body}");
+    }
+}
+
+#[test]
+fn paged_kv_cow_forks_survive_peer_disconnect_and_busy_erase() {
+    use rustymetal::serve::slot_store::{SlotOp, SlotOpKind};
+    use rustymetal::serve::{
+        ModelEntryConfig, PreloadedModel, RouterConfig, RouterShutdownHandle,
+        serve_router_preloaded,
+    };
+    use std::io::{BufRead, BufReader};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    struct RouterGuard(RouterShutdownHandle);
+    impl Drop for RouterGuard {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+
+    let mut cfg = base_cfg(2, 512, true);
+    cfg.prefill_chunk = 16;
+    cfg.coop_prefill_chunk = Some(16);
+    PagedEngineState::set_test_block_cap(&mut cfg, 4);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut entry = ModelEntryConfig::from_serve("paged-test", None, cfg);
+        entry.exec_mode = ExecMode::Exact;
+        entry.device = Device::Cpu;
+        let pre = PreloadedModel {
+            cfg: entry,
+            model: build_model(Device::Cpu),
+            draft: None,
+            tok: build_tokenizer(),
+        };
+        serve_router_preloaded(
+            listener,
+            RouterConfig::default(),
+            vec![pre],
+            vec![],
+            Some(tx),
+        )
+        .unwrap()
+        .1
+        .unwrap();
+    });
+    let router = RouterGuard(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    let addr = router.0.local_addr();
+    let model = router.0.router().get_handle("paged-test").unwrap();
+    let sched = model.loaded().unwrap().sched;
+    let prefix = "p".repeat(193);
+    let (code, body) = complete_raw(addr, &format!("{prefix}w"), 1);
+    assert_eq!(code, 200, "{body}");
+    for id in 0..2 {
+        let (code, body) = http_req(addr, "POST", &format!("/slots/{id}?action=erase"), "", "");
+        assert_eq!(code, 200, "{body}");
+    }
+    assert!(sched.slot_snapshots().iter().all(|s| s.n_past == 0));
+
+    // Pause after the first request has appended to the radix fork's partial block,
+    // and again after the sibling has done the same while both are prefilling.
+    let prefix_len = prefix.len();
+    let (paused_tx, paused) = mpsc::channel();
+    let (resume, resume_rx) = mpsc::channel();
+    let phase = Mutex::new((0, resume_rx));
+    let hook_sched = Arc::clone(&sched);
+    router.0.router().set_step_hook(Arc::new(move |_| {
+        let mut phase = phase.lock().unwrap();
+        let active: Vec<_> = hook_sched
+            .slot_snapshots()
+            .into_iter()
+            .filter(|s| s.is_processing && s.n_past > prefix_len && s.n_decoded == 0)
+            .collect();
+        if phase.0 < 2 && active.len() == phase.0 + 1 {
+            phase.0 += 1;
+            if paused_tx.send(active).is_ok() {
+                let _ = phase.1.recv_timeout(Duration::from_secs(15));
+            }
+        }
+    }));
+
+    let victim = format!("{prefix}{}", "v".repeat(260));
+    let sibling = format!("{prefix}{}", "s".repeat(230));
+    let mut sse = BufReader::new(start_http(
+        addr,
+        "POST",
+        "/v1/completions",
+        "",
+        &format!(
+            r#"{{"prompt":"{victim}","max_tokens":8,"temperature":0,"cache_prompt":true,"stream":true}}"#
+        ),
+    ));
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(sse.read_line(&mut line).unwrap(), 0, "{headers}");
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(
+        headers.to_ascii_lowercase().contains("text/event-stream"),
+        "{headers}"
+    );
+    let mid_prefill = paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    let victim_id = mid_prefill[0].id;
+    assert!(mid_prefill[0].n_past < victim.len());
+
+    let wait_queued = || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while model.metrics_snapshot().2.queue_depth != 1 {
+            assert!(Instant::now() < deadline, "request never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let (erase_tx, erase) = mpsc::channel();
+    sched
+        .enqueue_slot_op(SlotOp {
+            id: victim_id,
+            kind: SlotOpKind::Erase,
+            tx: erase_tx,
+        })
+        .unwrap();
+    let other = sibling.clone();
+    let surviving = std::thread::spawn(move || complete_raw(addr, &other, 8));
+    wait_queued();
+    resume.send(()).unwrap();
+    let (code, message) = erase
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(code, 409, "{message}");
+    let both = paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        both.iter()
+            .any(|s| s.id == victim_id && s.n_past < victim.len())
+    );
+    assert!(
+        both.iter()
+            .any(|s| s.id != victim_id && s.n_past < sibling.len())
+    );
+    let aux_prompt = format!("{prefix}aux");
+    let aux_body = format!(
+        r#"{{"prompt":"{aux_prompt}","max_tokens":8,"temperature":0,"cache_prompt":true}}"#
+    );
+    let aux = std::thread::spawn(move || {
+        http_req(
+            addr,
+            "POST",
+            "/v1/completions",
+            "X-Rustymetal-Lane: aux\r\n",
+            &aux_body,
+        )
+    });
+    wait_queued();
+    assert_eq!(
+        sched
+            .slot_snapshots()
+            .iter()
+            .filter(|s| s.is_processing)
+            .count(),
+        2
+    );
+    sse.get_ref().shutdown(std::net::Shutdown::Both).unwrap();
+    drop(sse);
+    resume.send(()).unwrap();
+
+    let (code, body) = surviving.join().unwrap();
+    assert_eq!(code, 200, "{body}");
+    let (from_fork, cached) = completion_text_and_cached(&body);
+    assert_eq!(cached, prefix_len as u64, "{body}");
+    let (code, body) = aux.join().unwrap();
+    assert_eq!(code, 200, "{body}");
+    let (aux_text, aux_cached) = completion_text_and_cached(&body);
+    assert_eq!(aux_cached, 0, "aux request must start cold: {body}");
+    let metrics = model.metrics_snapshot().2;
+    assert_eq!(
+        metrics.requests_completed, 3,
+        "disconnected request completed: {metrics:?}"
+    );
+    let drained = sched.slot_snapshots();
+    assert!(!drained[victim_id].is_processing, "{drained:?}");
+    assert_eq!(drained[victim_id].n_decoded, 0, "{drained:?}");
+    let (code, body) = http_req(
+        addr,
+        "POST",
+        &format!("/slots/{victim_id}?action=erase"),
+        "",
+        "",
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(sched.slot_snapshots()[victim_id].n_past, 0);
+    drop(router);
+    server.join().unwrap();
+
+    let fresh = ServerGuard::spawn(Device::Cpu, base_cfg(1, 512, false));
+    let (code, body) = complete_raw(fresh.addr(), &sibling, 8);
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(from_fork, completion_text_and_cached(&body).0);
+    let (code, body) = complete_raw(fresh.addr(), &aux_prompt, 8);
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(aux_text, completion_text_and_cached(&body).0);
+}
+
+#[test]
+fn paged_kv_pool_recovers_every_block_after_fork_drain() -> rustymetal::Result<()> {
+    use rustymetal::kvcache::{KV_BLOCK_SIZE, PagedKvPool};
+
+    let model = build_model(Device::Cpu);
+    let cap = 4;
+    let mut pool = PagedKvPool::for_model(&model, cap, KV_BLOCK_SIZE, &KvCacheConfig::default())?;
+    for i in 0..6 {
+        let prompt = vec![i + 64; KV_BLOCK_SIZE - 2];
+        let mut root = pool.new_seq();
+        model.forward_batch_tokens_paged(&mut pool, &mut [&mut root], &[&prompt], &[false])?;
+        let mut cancelled = root.fork()?;
+        let mut survivor = root.fork()?;
+        let append = [i + 97; 3];
+        model.forward_batch_tokens_paged(
+            &mut pool,
+            &mut [&mut cancelled, &mut survivor],
+            &[&append[..1], &append],
+            &[false, false],
+        )?;
+        assert_eq!(
+            pool.num_free(),
+            0,
+            "root, two CoW copies and one tail fill the pool"
+        );
+        assert_ne!(cancelled.blocks()[0], survivor.blocks()[0]);
+        cancelled.release()?;
+        assert_eq!(pool.num_free(), 1);
+        drop(root);
+        assert_eq!(pool.num_free(), 2);
+        assert_eq!(survivor.len(), KV_BLOCK_SIZE + 1);
+        survivor.release()?;
+        assert_eq!(
+            pool.num_free(),
+            pool.num_blocks(),
+            "round {i} leaked blocks"
+        );
+    }
+    Ok(())
 }

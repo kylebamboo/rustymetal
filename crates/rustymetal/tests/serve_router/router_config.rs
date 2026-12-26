@@ -331,3 +331,64 @@ fn base64(b: &[u8]) -> String {
         })
         .collect()
 }
+
+#[test]
+fn paged_kv_models_json_types_and_overrides() {
+    use rustymetal::serve::parse_router_config_json;
+    use rustymetal::{Error, ExecMode};
+
+    for bad in ["0", "1", "\"false\"", "[]", "{}"] {
+        for (defaults, model) in [
+            (
+                format!(r#"{{"paged_kv":{bad}}}"#),
+                r#""paged_kv":false"#.to_string(),
+            ),
+            (
+                r#"{"paged_kv":false}"#.to_string(),
+                format!(r#""paged_kv":{bad}"#),
+            ),
+        ] {
+            let input =
+                format!(r#"{{"defaults":{defaults},"models":[{{"path":"model.gguf",{model}}}]}}"#);
+            let err = parse_router_config_json(&input).unwrap_err();
+            assert_eq!(
+                err,
+                Error::InvalidArgument("\"paged_kv\" must be a boolean".into()),
+                "{input}"
+            );
+        }
+    }
+
+    let parsed = parse_router_config_json(r#"{
+        "defaults":{"paged_kv":true,"exact":true,"kv_quant":"tq-k8v4","ctx_size":257},
+        "models":[
+            {"alias":"inherit","path":"inherit.gguf","paged_kv":null},
+            {"alias":"opt-out","path":"opt-out.gguf","paged_kv":false,"exact":false,"kv_quant":"none"},
+            {"alias":"cpu","path":"cpu.gguf","exact":false,"cpu":true,"kv_quant":"none"}
+        ]
+    }"#).unwrap();
+    assert_eq!(parsed.models.len(), 3);
+    let inherited = &parsed.models[0];
+    assert!(inherited.serve.paged_kv);
+    assert_eq!(inherited.serve.ctx_size, 257);
+    assert_eq!(inherited.exec_mode, ExecMode::Exact);
+    assert_eq!(
+        inherited.serve.kv_config.quant,
+        Some(rustymetal::kvcache::KvQuant::TqK8V4)
+    );
+    assert!(!parsed.models[1].serve.paged_kv);
+    assert_eq!(parsed.models[1].exec_mode, ExecMode::Fast);
+    assert!(parsed.models[2].serve.paged_kv);
+    assert_eq!(parsed.models[2].device, Device::Cpu);
+
+    let err = parse_router_config_json(
+        r#"{
+        "defaults":{"paged_kv":true,"exact":true},
+        "models":[{"path":"valid.gguf"},{"path":"invalid.gguf","exact":false,"paged_kv":null}]
+    }"#,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(msg) if msg.contains("--paged-kv") && msg.contains("--exact"))
+    );
+}

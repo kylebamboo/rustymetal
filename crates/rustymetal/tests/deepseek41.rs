@@ -397,3 +397,49 @@ fn deepseek41_fast_prefill_and_decode_greedy_gap_and_exact_bits() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn deepseek41_fast_decode_straddles_csa2_split_threshold() -> Result<()> {
+    let _serial = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut meta, tensors) = fixture::fixture_parts(GgmlType::F32, 40, 33, 16, None);
+    let window = meta
+        .iter_mut()
+        .find(|(key, _)| key == "deepseek41.attention.sliding_window")
+        .unwrap_or_else(|| panic!("fixture must specify a sliding window"));
+    // Two sparse picks extend the configured 31 raw slots to 33. The first
+    // attention layer remains below the 32-slot split threshold.
+    window.1 = Value::U32(31);
+    let path = fixture::write_fixture("deepseek41-fast-split", &meta, tensors, |_| None)?;
+    let exact = Gguf::open(&*path, Device::Gpu)?.load_model()?;
+    let mut fast = Gguf::open(&*path, Device::Gpu)?.load_model()?;
+    fast.exec_mode = rustymetal::ExecMode::Fast;
+    let run = |model: &rustymetal::nn::LlamaModel| -> Result<Vec<Vec<f32>>> {
+        let mut cache = model.new_cache();
+        let tokens: Vec<u32> = (0..33).map(|i| (i * 3 + 2) % 7).collect();
+        let mut logits = vec![model.forward(&tokens, &mut cache, false)?.to_vec()?];
+        for tok in [5, 1, 6] {
+            logits.push(model.forward(&[tok], &mut cache, true)?.to_vec()?);
+        }
+        Ok(logits)
+    };
+    let expected = run(&exact)?;
+    let actual = run(&fast)?;
+    let repeat = run(&fast)?;
+    for (step, ((want, got), repeated)) in expected.iter().zip(&actual).zip(&repeat).enumerate() {
+        let count = if step == 0 { 33 * 8 } else { 8 };
+        assert_eq!(got.len(), count);
+        assert_eq!(want.len(), count);
+        assert_eq!(
+            got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            repeated.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "Fast repeat at step {step}"
+        );
+        for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (a - b).abs() <= 0.025,
+                "step {step}, logit {i}: Fast {a}, Exact {b}"
+            );
+        }
+    }
+    Ok(())
+}

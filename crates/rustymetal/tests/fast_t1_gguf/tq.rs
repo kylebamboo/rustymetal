@@ -225,3 +225,50 @@ fn t1_tq_qmv_retains_small_products_next_to_massive_activation() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn t1_tq_straddles_odd_block_and_output_tile_tails() -> Result<()> {
+    let (n, k) = (65, 768);
+    for fmt in FORMATS {
+        let bytes = fmt.block_bytes();
+        let mut raw = blocks(fmt, (n + 2) * 3, 0x7e08);
+        // Poison both rows outside a nonzero-offset view. Each visible row has three
+        // distinct scales so a stride or K-block error changes the one-hot result.
+        for (i, block) in raw.chunks_exact_mut(bytes).enumerate() {
+            let scale = if i / 3 == 0 || i / 3 == n + 1 {
+                0x7e00
+            } else {
+                [0x3400, 0xb800, 0x3c00][i % 3]
+            };
+            set_scale(block, scale);
+        }
+        assert!(matches!(
+            GgufWeight::from_blocks(&raw, fmt, &[n + 2, k - 1], Device::Gpu),
+            Err(rustymetal::Error::InvalidArgument(msg))
+                if msg.contains("K = 767 must be a positive multiple of 256")
+        ));
+        let w = GgufWeight::from_blocks(&raw, fmt, &[n + 2, k], Device::Gpu)?
+            .try_slice_rows(1, n + 1)?;
+        let weights = w.on(Device::Cpu).try_dequantize(Dtype::F32)?.to_vec()?;
+        let columns = [255, 256, 511, 512, 767];
+        for m in [1, 4, 5, 31, 32, 65] {
+            let mut values = vec![0.0; m * k];
+            for r in 0..m {
+                values[r * k + columns[(r + m) % columns.len()]] = 1.0;
+            }
+            let x = nan_poisoned_2d(&values, m, k, 1, 1, Dtype::F32);
+            let got = x.try_fast_gguf_matmul(&w)?;
+            assert_eq!(got.shape(), [m, n]);
+            let want: Vec<_> = (0..m)
+                .flat_map(|r| {
+                    let col = columns[(r + m) % columns.len()];
+                    weights
+                        .chunks_exact(k)
+                        .map(move |row| (0.0 + row[col]).to_bits())
+                })
+                .collect();
+            assert_eq!(got.to_bits()?, want, "{fmt:?} M={m} N={n} K={k}");
+        }
+    }
+    Ok(())
+}
