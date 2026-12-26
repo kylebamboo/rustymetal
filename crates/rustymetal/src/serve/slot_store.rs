@@ -311,7 +311,7 @@ pub(crate) fn decode_state<R: Read>(
                 )?;
                 saw_kv = true;
             }
-            sec @ ("mtp" | "mtp_ds2" | "mtp_glm5") => {
+            sec @ ("mtp" | "mtp_ds2" | "mtp_glm5" | "mtp_nemochonk") => {
                 let hc = sr.array(model.device)?;
                 let ms = MtpState::read_state(sec, mtp_cfg.unwrap_or_else(|| kv_cfg.for_draft()), &mut sr, model.device)?;
                 if mtp_cfg.is_some() {

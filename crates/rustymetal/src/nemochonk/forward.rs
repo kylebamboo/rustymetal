@@ -108,7 +108,8 @@ impl NemoChonkExtra {
         self.layers.iter().map(|b| matches!(b.ffn, Some(NemoChonkFfn::Moe { .. }))).collect()
     }
 
-    /// Collect all resident weight arrays for memory accounting.
+    /// Collect all resident trunk weight arrays for memory accounting (inline MTP weights are
+    /// walked separately by `crate::mtp::head_arrays`).
     pub fn arrays(&self) -> Vec<Array> {
         let mut out = Vec::new();
         for blk in &self.layers {
@@ -130,9 +131,6 @@ impl NemoChonkExtra {
                     }
                 }
             }
-        }
-        if let Some(mtp) = &self.mtp {
-            mtp.arrays(&mut out);
         }
         out
     }

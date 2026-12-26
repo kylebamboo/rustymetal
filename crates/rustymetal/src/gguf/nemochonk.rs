@@ -215,7 +215,7 @@ impl Gguf {
             |i| (heads[i], kv[i]),
         );
         for (i, b) in blocks.iter().enumerate() {
-            if !b.is_gdp && (heads[i] != h0 || kv[i] != kv0 || kv[i] == 0) {
+            if !b.is_gdp && (heads[i] == 0 || kv[i] == 0 || heads[i] != h0 || kv[i] != kv0) {
                 return Err(Error::Format(format!(
                     "nemochonk: block {i} invalid attention head counts ({} / {}, expected {h0} / {kv0})",
                     heads[i], kv[i]
@@ -224,7 +224,7 @@ impl Gguf {
         }
         if mtp_layers == 1 {
             let il = layers;
-            if kv[il] != 1 || heads[il] != h0 || ff[il] != 0 || ff_exp[il] == 0 {
+            if kv[il] != 1 || h0 == 0 || kv0 != 1 || heads[il] != h0 || ff[il] != 0 || ff_exp[il] == 0 {
                 return Err(Error::Format(format!(
                     "nemochonk: MTP block {il} must be Sparse-MQA + MoE"
                 )));
@@ -644,7 +644,6 @@ impl Gguf {
                 let mtp_used = self
                     .per_layer(&format!("{name}.expert_used_count"), total_blocks)?
                     .and_then(|v| v.get(il).copied())
-                    .filter(|&v| v > 0)
                     .unwrap_or(nc.moe.num_experts_per_tok);
                 if mtp_used == 0 || mtp_used > mtp_experts {
                     return Err(Error::Format(format!(

@@ -458,12 +458,51 @@ fn nemochonk_mtp_fail_closed_refusals_and_accounting() {
     );
     assert!(load_err(&bad_hc).contains("blk.5.hc_attn_read.weight"));
 
+    // 5b. All-GDP trunk with h0 == 0 or kv0 != 1 on MTP block -> refused verbatim.
+    let bad_h0 = build_tiny_nemochonk_gguf(
+        &spec,
+        &[
+            ("nemochonk.attention.head_count", Value::Array(ArrayValue::U32(vec![0, 0, 0, 0, 0, 0]))),
+            ("nemochonk.attention.head_count_kv", Value::Array(ArrayValue::U32(vec![0, 0, 0, 0, 0, 1]))),
+        ],
+        |_, _| {},
+        &[],
+    );
+    assert_eq!(load_err(&bad_h0), "nemochonk: MTP block 5 must be Sparse-MQA + MoE");
+    let bad_kv0 = build_tiny_nemochonk_gguf(
+        &spec,
+        &[
+            ("nemochonk.attention.head_count", Value::Array(ArrayValue::U32(vec![0, 0, 0, 0, 0, 4]))),
+            ("nemochonk.attention.head_count_kv", Value::Array(ArrayValue::U32(vec![0, 0, 0, 0, 0, 2]))),
+        ],
+        |_, _| {},
+        &[],
+    );
+    assert_eq!(load_err(&bad_kv0), "nemochonk: MTP block 5 must be Sparse-MQA + MoE");
+
+    // 5c. Explicit 0 in per-layer expert_used_count[il] fails closed (never falls back to trunk top_k).
+    let bad_used0 = build_tiny_nemochonk_gguf(
+        &spec,
+        &[("nemochonk.expert_used_count", Value::Array(ArrayValue::U32(vec![0, 0, 2, 0, 2, 0])))],
+        |_, _| {},
+        &[],
+    );
+    assert_eq!(
+        load_err(&bad_used0),
+        format!("nemochonk: MTP block 5 expert_used_count 0 must be in 1..={}", spec.n_exp)
+    );
+
     // 6. Resident weight accounting (skip_mtp vs loaded) + MTP cache refusal on window/quant.
     let bytes = build_tiny_nemochonk_gguf(&spec, &[], |_, _| {}, &[]);
     let mut m_mtp = load_gguf(&bytes, Device::Cpu, GgufLoadOptions::default()).unwrap();
     let m_skip = load_gguf(&bytes, Device::Cpu, GgufLoadOptions { skip_mtp: true, ..Default::default() }).unwrap();
     assert!(m_mtp.mtp_head().is_some());
     assert!(m_skip.mtp_head().is_none());
+    assert_eq!(
+        m_mtp.nemochonk.as_ref().unwrap().arrays().len(),
+        m_skip.nemochonk.as_ref().unwrap().arrays().len(),
+        "NemoChonkExtra::arrays() must walk trunk only (MTP arrays walked solely by mtp::head_arrays)"
+    );
     assert!(
         m_mtp.weight_bytes() > m_skip.weight_bytes(),
         "loaded inline MTP weights must be included in weight_bytes ({} vs {})",

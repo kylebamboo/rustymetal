@@ -355,6 +355,48 @@ impl NemoChonkMtpState {
             _ => return Err(Error::Format("NemoChonk MTP state: K without V".into())),
         };
         let idx_k = r.array(device)?;
+        if len == 0 {
+            if kv.is_some() || idx_k.is_some() {
+                return Err(Error::Format(
+                    "NemoChonk MTP state: len 0 must not carry KV or indexer arrays".into(),
+                ));
+            }
+        } else {
+            let Some((k, v)) = kv.as_ref() else {
+                return Err(Error::Format(format!(
+                    "NemoChonk MTP state: len {len} missing KV arrays"
+                )));
+            };
+            let ks = k.shape();
+            if ks.len() != 4 || ks != v.shape() || ks[0] == 0 || ks[1] != 1 || ks[2] < len || ks[3] == 0 {
+                return Err(Error::Format(format!(
+                    "NemoChonk MTP state: invalid KV shapes {:?} / {:?} for len {len}",
+                    ks,
+                    v.shape()
+                )));
+            }
+            if k.dtype() != v.dtype() {
+                return Err(Error::Format(format!(
+                    "NemoChonk MTP state: KV dtype mismatch ({:?} vs {:?})",
+                    k.dtype(),
+                    v.dtype()
+                )));
+            }
+            let Some(ik) = idx_k.as_ref() else {
+                return Err(Error::Format(format!(
+                    "NemoChonk MTP state: len {len} missing indexer idx_k array"
+                )));
+            };
+            let is = ik.shape();
+            if is.len() != 3 || ik.dtype() != Dtype::F32 || is[0] != ks[0] || is[1] < len || is[2] == 0 {
+                return Err(Error::Format(format!(
+                    "NemoChonk MTP state: invalid indexer idx_k {:?} ({:?}) for batch {} len {len}",
+                    is,
+                    ik.dtype(),
+                    ks[0]
+                )));
+            }
+        }
         let mut meta = CascadeMeta::new(1);
         meta.lens[0] = len;
         Ok(Self { config, kv, idx_k, meta })
@@ -429,6 +471,164 @@ mod tests {
         let mut sr2 = StateReader::new(buf.as_slice());
         let bad_cfg = KvCacheConfig { window: Some(8), ..Default::default() };
         assert!(MtpState::read_state("mtp_nemochonk", bad_cfg, &mut sr2, Device::Cpu).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nemochonk_mtp_state_read_state_invariants() -> Result<()> {
+        let decode = |len: usize, kv: Option<(Array, Array)>, idx_k: Option<Array>| -> Result<NemoChonkMtpState> {
+            let mut st = NemoChonkMtpState::new(KvCacheConfig::default());
+            st.meta.lens[0] = len;
+            st.kv = kv;
+            st.idx_k = idx_k;
+            let mut buf = Vec::new();
+            {
+                let mut sw = StateWriter::new(&mut buf);
+                st.write_state(&mut sw)?;
+            }
+            let mut sr = StateReader::new(buf.as_slice());
+            NemoChonkMtpState::read_state(KvCacheConfig::default(), &mut sr, Device::Cpu)
+        };
+
+        let k_ok = Array::from_slice(&[1.0f32; 4], &[1, 1, 2, 2], Device::Cpu)?;
+        let v_ok = Array::from_slice(&[2.0f32; 4], &[1, 1, 2, 2], Device::Cpu)?;
+        let ik_ok = Array::from_slice(&[0.5f32; 4], &[1, 2, 2], Device::Cpu)?;
+
+        // len == 0 valid empty state; non-empty arrays at len == 0 refused.
+        let empty = decode(0, None, None)?;
+        assert!(empty.is_empty() && empty.kv.is_none() && empty.idx_k.is_none());
+        assert!(matches!(decode(0, Some((k_ok.clone(), v_ok.clone())), None), Err(Error::Format(_))));
+        assert!(matches!(decode(0, None, Some(ik_ok.clone())), Err(Error::Format(_))));
+
+        // len > 0 missing kv or idx_k refused.
+        assert!(matches!(decode(2, None, Some(ik_ok.clone())), Err(Error::Format(_))));
+        assert!(matches!(decode(2, Some((k_ok.clone(), v_ok.clone())), None), Err(Error::Format(_))));
+
+        // Bad KV rank, shape mismatch, dtype mismatch, h_kv != 1, cap < len refused.
+        let k_3d = Array::from_slice(&[1.0f32; 4], &[1, 2, 2], Device::Cpu)?;
+        let v_diff = Array::from_slice(&[2.0f32; 6], &[1, 1, 3, 2], Device::Cpu)?;
+        let v_f16 = v_ok.try_astype(Dtype::F16)?;
+        let k_h2 = Array::from_slice(&[1.0f32; 8], &[1, 2, 2, 2], Device::Cpu)?;
+        assert!(matches!(decode(2, Some((k_3d.clone(), k_3d)), Some(ik_ok.clone())), Err(Error::Format(_))));
+        assert!(matches!(decode(2, Some((k_ok.clone(), v_diff)), Some(ik_ok.clone())), Err(Error::Format(_))));
+        assert!(matches!(decode(2, Some((k_ok.clone(), v_f16)), Some(ik_ok.clone())), Err(Error::Format(_))));
+        assert!(matches!(decode(2, Some((k_h2.clone(), k_h2)), Some(ik_ok.clone())), Err(Error::Format(_))));
+        assert!(matches!(decode(3, Some((k_ok.clone(), v_ok.clone())), Some(ik_ok.clone())), Err(Error::Format(_))));
+
+        // Bad idx_k rank, dtype != F32, batch mismatch, cap < len refused.
+        let ik_2d = Array::from_slice(&[0.5f32; 4], &[2, 2], Device::Cpu)?;
+        let ik_f16 = ik_ok.try_astype(Dtype::F16)?;
+        let ik_b2 = Array::from_slice(&[0.5f32; 8], &[2, 2, 2], Device::Cpu)?;
+        let ik_short = Array::from_slice(&[0.5f32; 2], &[1, 1, 2], Device::Cpu)?;
+        assert!(matches!(decode(2, Some((k_ok.clone(), v_ok.clone())), Some(ik_2d)), Err(Error::Format(_))));
+        assert!(matches!(decode(2, Some((k_ok.clone(), v_ok.clone())), Some(ik_f16)), Err(Error::Format(_))));
+        assert!(matches!(decode(2, Some((k_ok.clone(), v_ok.clone())), Some(ik_b2)), Err(Error::Format(_))));
+        assert!(matches!(decode(2, Some((k_ok, v_ok)), Some(ik_short)), Err(Error::Format(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn nemochonk_mtp_slot_store_encode_decode_roundtrip() -> Result<()> {
+        use crate::nemochonk::{
+            DEFAULT_RELU_CLAMP, NemoChonkBlockSpec, NemoChonkConfig, NemoChonkDsaConfig,
+            NemoChonkExtra, NemoChonkFfnKind, NemoChonkGdpConfig, NemoChonkMoeConfig,
+        };
+        use crate::nn::{Config, Embedding};
+        use crate::serve::slot_store::{decode_state, encode_state, model_fingerprint};
+        use crate::{AttnImpl, ExecMode, MatmulImpl};
+
+        let nc = NemoChonkConfig {
+            num_streams: 3,
+            blocks: vec![
+                NemoChonkBlockSpec { is_gdp: true, ffn: Some(NemoChonkFfnKind::Dense(16)) },
+                NemoChonkBlockSpec { is_gdp: false, ffn: Some(NemoChonkFfnKind::Moe(16)) },
+            ],
+            gdp: NemoChonkGdpConfig {
+                num_groups: 2, num_heads: 2, k_head_dim: 4, v_head_dim: 4,
+                conv_kernel: 4, num_householder: 3, decay_min: None,
+            },
+            dsa: NemoChonkDsaConfig { num_heads: 2, head_dim: 4, top_k: 4, norm_eps: 1e-6 },
+            moe: NemoChonkMoeConfig {
+                num_experts: 4, num_experts_per_tok: 2, latent_size: 4, shared_experts: 1,
+                norm_topk_prob: true, routed_scale: 3.16, router_bias_space: "score".into(),
+                relu_clamp: DEFAULT_RELU_CLAMP,
+            },
+            unemb_logits_in_fp32: true,
+        };
+        let emb_w = Array::from_slice(&[0.0f32; 16], &[2, 8], Device::Cpu)?;
+        let nw = Array::from_slice(&[1.0f32; 8], &[8], Device::Cpu)?;
+        let model = LlamaModel {
+            config: Config {
+                hidden_size: 8, num_layers: 2, num_heads: 2, num_kv_heads: 1, head_dim: 4,
+                intermediate_size: 16, vocab_size: 2, rms_norm_eps: 1e-5, rope_theta: 10000.0,
+                rope_scaling: crate::rope::Scaling::None, tie_word_embeddings: Some(false),
+                quantization: None, moe: None, hybrid: None, language_model_prefix: false,
+                layer_attn: None, attn_temp_scale: None, sliding_window: None,
+            },
+            embed: Embedding(Linear::Dense { w: emb_w, bias: None }, false),
+            layers: Vec::new(),
+            norm: RmsNorm { weight: nw, eps: 1e-5, zc_raw: None },
+            lm_head: None,
+            device: Device::Cpu,
+            adapter: None,
+            attn_impl: AttnImpl::Exact,
+            matmul_impl: MatmulImpl::Exact,
+            exec_mode: ExecMode::Exact,
+            install_in_progress: false,
+            steer: None,
+            decoder_prefix: "model.".into(),
+            lm_head_prefix: "lm_head".into(),
+            qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None, deepseek2: None,
+            glm5: None, gpt_oss: None, nemotron_h: None,
+            nemochonk: Some(Box::new(NemoChonkExtra {
+                config: nc, head_read: [0.33; 3], layers: Vec::new(), mtp: None,
+            })),
+            nanbeige: None, f32_residual: false, media: None, sampling_arch: None,
+            source_dir: None, max_position_embeddings: None, pooling_type: None,
+            w0_identity: None, wsp_mutated: false, wsp_patch_digest: None, wsp_edit_epoch: 0,
+            checkpoint_every: 0,
+        };
+
+        let kv_cfg = KvCacheConfig::default();
+        let fp = model_fingerprint(&model, &kv_cfg, "test-nemochonk-mtp")?;
+        let mut cache = model.new_cache_with(kv_cfg)?;
+        cache.len = 2;
+
+        let mut st = NemoChonkMtpState::new(kv_cfg);
+        let k = Array::from_slice(&[1.0f32; 8], &[1, 1, 2, 4], Device::Cpu)?;
+        let v = Array::from_slice(&[2.0f32; 8], &[1, 1, 2, 4], Device::Cpu)?;
+        let idx_k = Array::from_slice(&[0.25f32; 8], &[1, 2, 4], Device::Cpu)?;
+        let h_last = Array::from_slice(&[0.5f32; 8], &[1, 1, 8], Device::Cpu)?;
+        st.kv = Some((k.clone(), v.clone()));
+        st.idx_k = Some(idx_k.clone());
+        st.meta.lens[0] = 2;
+        let ms = MtpState::NemoChonk(Box::new(st));
+
+        // Encode and decode with MTP enabled -> roundtrips section "mtp_nemochonk" bit-exact.
+        let (buf, _) = encode_state(Vec::new(), "slot", &fp, &[0, 1], &cache, Some((&ms, Some(&h_last))))?;
+        let (saved, _) = decode_state(buf.as_slice(), &fp, &model, kv_cfg, Some(kv_cfg))?;
+        assert_eq!(saved.tokens, vec![0, 1]);
+        let Some((MtpState::NemoChonk(rt_st), Some(rt_h))) = saved.mtp else {
+            return Err(Error::Internal("expected decoded MtpState::NemoChonk with h_last".into()));
+        };
+        assert_eq!(rt_st.len(), 2);
+        assert_eq!(rt_st.kv.as_ref().map(|(x, _)| x.to_bits()).transpose()?, Some(k.to_bits()?));
+        assert_eq!(rt_st.kv.as_ref().map(|(_, x)| x.to_bits()).transpose()?, Some(v.to_bits()?));
+        assert_eq!(rt_st.idx_k.as_ref().map(Array::to_bits).transpose()?, Some(idx_k.to_bits()?));
+        assert_eq!(rt_h.to_bits()?, h_last.to_bits()?);
+
+        // Decode with mtp_cfg = None reads and drops "mtp_nemochonk" cleanly.
+        let (dropped, _) = decode_state(buf.as_slice(), &fp, &model, kv_cfg, None)?;
+        assert!(dropped.mtp.is_none());
+
+        // Empty NemoChonkMtpState (len == 0) roundtrips cleanly through slot_store.
+        let empty_ms = MtpState::NemoChonk(Box::new(NemoChonkMtpState::new(kv_cfg)));
+        let (buf_e, _) = encode_state(Vec::new(), "slot", &fp, &[0, 1], &cache, Some((&empty_ms, None)))?;
+        let (saved_e, _) = decode_state(buf_e.as_slice(), &fp, &model, kv_cfg, Some(kv_cfg))?;
+        let Some((MtpState::NemoChonk(rt_empty), None)) = saved_e.mtp else {
+            return Err(Error::Internal("expected empty MtpState::NemoChonk".into()));
+        };
+        assert!(rt_empty.is_empty());
         Ok(())
     }
 }
