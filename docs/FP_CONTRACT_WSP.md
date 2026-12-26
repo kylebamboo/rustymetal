@@ -224,8 +224,8 @@ combine, post-FFN norms, remaining layers, and `lm_head`). `Mixer::Linear` layer
 - **Fail-closed refusals:**
   - `Error::Unsupported`: `check_tappable()` architectures (`deepseek2`, `glm5`, `nemotron_h`,
     `qwen4`, `nanbeige`, `inkling2`), plus `llama4`, `gpt_oss`, `muse`, and Gemma 4 inputs with
-    non-empty `image_spans`. Specialized MLA/KDA and Nemotron-H/LFM2 entry points
-    dispatch before this generic gate. See §2.4 and §5.1.
+    non-empty `image_spans`. Specialized MLA/KDA, Nemotron-H/LFM2, and Qwen4 dense GGUF entry points
+    dispatch before this generic gate. See §2.4, §5.1, and [Qwen4 dense GGUF probes](#qwen4-dense-gguf-probes).
   - `Error::InvalidArgument`: empty `tokens`, `max_layers_per_pass == 0`, any `layer >= num_layers`,
     empty / unsorted / duplicate / `>= T` `query_positions` or `token_positions`, or any requested
     attention tap exceeding `ATTN_PROBE_MAX_BYTES` (512 MiB). For `attention_o_inputs_at`, the
@@ -400,8 +400,16 @@ or a Gemma 4 PLE table. Individual operations also validate their target storage
 - `Error::Unsupported` if `model.adapter` is set (LoRA/IA³), `model.steer` is set (`ResidualSteer`),
   or `model.is_f32_residual()` (`--f32-residual`).
 - `Error::Unsupported` naming the architecture for GLM-5 with `config.loop_cfg.is_some()`
-  (`GLM-5 looped`), `nanbeige` (Nanbeige), `qwen4` (Qwen4),
+  (`GLM-5 looped`), `nanbeige` (Nanbeige),
   `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4), `nemochonk` (NemoChonk).
+- **Dense float Qwen4 GGUF (`mutate.rs`):** `check_wsp_supported` accepts `Qwen4` when every routed
+  MoE expert (`gate`, `up`, `down`) is dense float (`bf16`/`f16`/`f32`, not quantised or offloaded),
+  `qwen4::check_ple_residency` passes (PLE tables over `8 GiB` require streaming), and
+  `model.is_dense_float()` holds (`WSP requires dense floating-point Qwen4 trunk weights`).
+  `W0Identity` records `source_kind = "gguf"` and optional `ple_identity` (checked separately on
+  session replay against the bound PLE shard header). Merged Qwen4 CoW GGUF export is refused
+  (`wsp/gguf_export.rs`: `"wsp: merged Qwen4 GGUF export is not supported"`). See
+  [Qwen4 dense GGUF probes](#qwen4-dense-gguf-probes).
 - `Error::Unsupported` when a standard, DeepSeek2, or GLM-5 trunk layer uses
   `FeedForward::Moe(m)` with `m.sigmoid_pre_input == true`:
   `"WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input"`.

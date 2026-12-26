@@ -28,7 +28,7 @@ GLM-5 refuses LoRA merge. Its supported projection adapters run on the
    - Every weight in `model` must be a dense floating-point tensor (`Linear::Dense` or `Experts::Dense` with
      `Dtype::F32`, `Dtype::BF16`, or `Dtype::F16`).
    - If any weight in `model` is MLX affine-quantised (`Linear::Quantized` / `Experts::Quantized`) or GGUF
-     block-quantised (`Linear::Gguf` / `Experts::Gguf`), if `model` is a Qwen4, Llama 4, Inkling 2,
+     block-quantised (`Linear::Gguf` / `Experts::Gguf`), or if `model` is a Llama 4, Inkling 2,
      Muse-Glimmer, MiniCPM5, gpt-oss, or looped Nanbeige GGUF model (`check_all_dense_for_merge`),
      merging fails with `Error::Unsupported` identifying the offending module or architecture.
      A non-float `target_dtype` returns `Error::Unsupported` identifying the requested dtype.
@@ -36,9 +36,14 @@ GLM-5 refuses LoRA merge. Its supported projection adapters run on the
      `quantised or GGUF` arm, not a distinct string. `precheck_merge_checked` also refuses
      `check_adapters_supported` (Nemotron-H, LFM2 and NemoChonk),
      `--f32-residual` (`LoRA merge is not supported on --f32-residual models (inference-only)`),
+     Qwen4 with `target_dtype.is_some()` (`LoRA merge_into with target_dtype conversion is not supported on Qwen4 models (pass target_dtype = None)`),
      and Gemma 4 PLE with a `target_dtype` (`LoRA merge_into with target_dtype conversion is not supported on Gemma 4 PLE models`).
      A Gemma 4 checkpoint whose `target_dtype` is not the base dtype is refused separately
      (`lora_merge on a multimodal/Gemma 4 checkpoint preserves the base dtype`).
+     Dense float Qwen4 GGUF checkpoints (where `check_all_dense_for_merge` verifies every trunk,
+     auxiliary, and MTP projection is dense float) support same-dtype (`target_dtype == None`)
+     in-memory merge ([below](#dense-qwen4-in-memory-merge)); quantised or offloaded Qwen4 GGUFs
+     fail the dense-weight check.
      Dense BF16 Gemma 4 Hugging Face safetensors models
      ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §2.4) are dense float (`is_dense_float() == true`,
      `weight_kind_summary() == "bf16 dense"`) and **are** mergeable. A Gemma 4 checkpoint whose
@@ -174,8 +179,10 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
 
 Same-dtype Qwen4 expert merges use the single-rounding oracle of §2.3 at
 0 ULP. Routed-experts-only LoRA leaves the trunk frozen. A static binary
-`[E, 1, 1]` mask selects packed expert slices during initialization and before
-AdamW, and unselected adapter slices have the exact positive-zero bit pattern.
+`[E, 1, 1]` mask selects packed expert slices during initialization, on
+gradients before `grad_norm` and `AdamW::step`, and on updated parameters
+after `AdamW::step` (before delta-norm computation), so unselected adapter
+slices keep the exact positive-zero bit pattern.
 The mask uses `try_where(mask, value, +0.0)` in the parameter dtype. This
 preserves the selected value bits (including `-0.0`) and replaces unselected
 values with `+0.0`, including `-0.0` and nonfinite values. Merge validates

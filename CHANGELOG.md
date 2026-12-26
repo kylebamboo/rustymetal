@@ -7,6 +7,61 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Multi-turn `serve` prompt-cache isolation, reasoning cache policy, and prefix-break diagnostics:
+  - `--reasoning-cache-policy off|rehydrate|excise|auto` (default `auto`, router key
+    `reasoning_cache_policy`): `auto` probes whether the active template preserves historical
+    assistant reasoning (`rehydrate` caches up to 64 traces / `1 MiB` LRU and re-injects omitted
+    traces; `excise` captures a pre-turn rewind anchor charged against `--rewind-budget-mib`,
+    rewinds after generation, and replays only the clean visible turn into the slot and RAM Radix
+    cache, falling back to `rehydrate` when historical rendering would rewrite earlier turns such
+    as an active tool loop).
+  - `--sort-tools` (router key `sort_tools`): canonicalizes tool parameter schemas (preserving
+    `properties` order by default; sorting tool names and `properties` keys when enabled) and
+    canonically sorts history `tool_calls` arguments.
+  - Isolated auxiliary generation lane (`x-rustymetal-lane: aux` or non-streaming `### Task:` +
+    `<chat_history>` heuristic with `max_tokens <= 256` and no `tools`): runs on a temporary
+    `min(ctx_size, 4096)`-token scratch slot without prefix reuse or speculative drafting (`18 s`
+    aging timeout -> HTTP 503).
+  - Prefix-break classification (`none`, `system`, `tools`, `reasoning_stripped`, `history_edit`)
+    via HTTP response header `x-rustymetal-prefix-break`, streamed `usage.prefix_break`, and
+    Prometheus `rustymetal_prefix_breaks_total{reason="..."}`; Anthropic `/v1/messages` also
+    reports `cache_creation_input_tokens`. Bidirectional encoders refuse `--reasoning-cache-policy`
+    and `--sort-tools`.
+    [Serving reference](docs/SERVE_REFERENCE.md#prompt-cache-isolation-reasoning-policy--diagnostics) ·
+    [Router](docs/SERVE_ROUTER.md#--models-config-json)
+- Dense float Qwen4 WSP, routed-expert-only LoRA, and Qwen4 activation checkpointing / in-memory
+  merge:
+  - `wsp` (`auto-deloop`, `edit`, `build-cov`, `unlearn`, `probe-depth`, `implant`, `apply-edits`)
+    accepts dense float Qwen4 GGUFs with `--ple PATH` / `--offload auto|engram|none`, cacheless
+    Exact probes (`wsp::probe_mlp_activations`, `wsp::probe_hidden_states`), routed-expert edits
+    (`--targets routed-experts`), PLE damping with separate PLE identity checks (`W0Identity`
+    `source_kind` / `ple_identity`), and in-memory JSON overlay replay (merged Qwen4 CoW GGUF
+    export stays refused).
+  - `lora-train` adds `--targets routed-experts` with optional `--experts SPEC` /
+    `--expert-mask JSON` (persisted as `rustymetal_routed_experts` in `adapter_config.json`,
+    refused by `dpo-train` / `DpoTrainer` and added to pre-load `CREATION_FLAGS`), `--ple` /
+    `--offload`, Qwen4 cacheless Exact activation checkpointing (`hidden_qwen4`, `84.00 GiB` peak
+    cap, `--preflight-only` Phase B including `peek_trainer_state_metadata` without requiring
+    `optimizer_state.safetensors`), and boolean `--grad-checkpoint` enforcement.
+  - `lora-merge` accepts dense float Qwen4 GGUFs (without `--out`, with optional `--ple` /
+    `--offload`) for same-dtype in-memory merge validation (`--dtype` conversion refused).
+    [WSP contract](docs/FP_CONTRACT_WSP.md#qwen4-dense-gguf-probes) ·
+    [MoE LoRA contract](docs/FP_CONTRACT_MOE_LORA.md) ·
+    [Merge contract](docs/FP_CONTRACT_LORA_MERGE.md#dense-qwen4-in-memory-merge) ·
+    [Resume contract](docs/FP_CONTRACT_LORA_RESUME.md) ·
+    [CLI reference](docs/CLI_REFERENCE.md#22-rustymetal-lora-train--rustymetal-dpo-train-cli-flags)
+- Dyadic-Welford sparse sealed KV decode substrate: CPU T0 reference (`DyadicLayerState`,
+  binary-carry block-count forest, symmetric sign sketches, LRU routing, phase-damped rotary
+  summaries) and opt-in T1 Metal decode (`DyadicLayerState::try_decode_metal`,
+  `flash_decode_dyadic_tq4_t1.metal` in `Domain::SealedTq4Fast`, up to 17 active summary nodes,
+  zero register spills).
+  [KV contract](docs/fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t0-reference)
+- Factored half2 E2M1 Fast QMV for dense `MXFP4` and MoE `MXFP4`/`NVFP4` (`T1Fp4Qmv` in
+  `gguf_fp4_t1.metal`, 4-byte `packed_uint2` loads, widen-before-multiply, double-edge E8M0
+  scaling, zero register spills) and retuned mid-width (`4096 <= N < 65536`) dedicated `NVFP4`
+  `qmv`/`qmv_add` dispatch to `(2, 2)`.
+  [GGUF quantization contract](docs/fp-contract/quant.md#factored-half2-e2m1-fast-qmv-for-dense-mxfp4-and-moe-fp4) ·
+  [Quant layout](docs/QUANT_LAYOUT.md)
 - Python `ctypes` Inkling 2 loop-depth probe (`LlamaModel.inkling2_loop_depth_nlls(tokens, mask=None)`)
   and exported `rustymetal.Status` `IntEnum` mirroring `rx_status_t` (`0..=7`): wraps C11
   `rx_inkling2_loop_depth_nlls` with truthy `bool | int` mask conversion and single auto-grow retry up

@@ -23,7 +23,7 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 | **SimPO** (`--loss simpo`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-adapter <model>` |
 | **ORPO** (`--loss orpo`, joint SFT+odds) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss orpo --lambda 0.1 [--dora] --lr 8e-5 --steps 100 --data prefs.jsonl --out orpo-adapter <model>` |
 | **Full-parameter SFT** | Dense `bf16`/`f16`/`f32` dir | `rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-decay 0.01 --freeze-embed --batch 1 --accum 8 --steps 50 --data train.jsonl --out ft-dir <bf16-dir>` |
-| **Adapter merge** (`LoRA`/`DoRA`/`IA³`) | Any adapter -> dense `bf16`/`f16`/`f32` dir | `rustymetal lora-merge --base <bf16-dir> --adapter <adapter-dir> --out <merged-dir> [--dtype bf16]` |
+| **Adapter merge** (`LoRA`/`DoRA`/`IA³`) | Any adapter -> dense `bf16`/`f16`/`f32` dir (or in-memory dense float Qwen4 GGUF) | `rustymetal lora-merge --base <bf16-dir> --adapter <adapter-dir> --out <merged-dir> [--dtype bf16]` |
 | **`imatrix` + GGUF export** | Dense dir or float `.gguf` | `rustymetal imatrix -f calib.txt -o imatrix.gguf <merged-dir> && rustymetal quantize --type q4_k_m --imatrix imatrix.gguf --input <merged-dir> --output model-q4_k_m.gguf` |
 | **Procrustes steering** | Dense, MLX 4/8-bit, or GGUF | `rustymetal steer --mode cross-model --donor <big> --recip <small> --donor-layer 32 --recip-layer 28 --calib prompts.txt --save-map map.safetensors` |
 
@@ -58,9 +58,14 @@ hybrid models, and **attention only** on MoE models (opt in to MoE experts via `
 `--targets experts`, or `--targets all-linear`; pass `--peft-experts` to save 2-D `mlp.experts.{0..E}.*`
 PEFT/Unsloth keys instead of packed 3-D `switch_mlp.*`).
 Flags (full table: [CLI_REFERENCE.md](CLI_REFERENCE.md) §2.2, or `rustymetal lora-train --help`):
-`--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`,
+`--targets SPEC` (`all-linear`, `routed-experts`, `attn`, `mlp`, `attn+mlp`, `experts`,
 `attn+experts`, `shared-expert`, `attn+shared-expert`, `linear-attn`, or comma-separated names like
 `q_proj,v_proj,gate_proj,up_proj,down_proj`),
+`--experts SPEC` / `--expert-mask PATH` (optional routed-expert subset with `--targets routed-experts`;
+exclusive with other targets, trunk modules, DoRA, IA³, and DPO; persists as `rustymetal_routed_experts`
+in `adapter_config.json`),
+`--ple PATH` / `--offload auto|engram|none` (GGUF PLE table override and streaming mode for Qwen4
+in `lora-train` and `lora-merge`; PLE > `8 GiB` requires streaming; `--cpu` conflicts with `--offload engram`),
 `--dora` (DoRA / QDoRA), `--dora-skip-normed` (with `--dora`, keep additive LoRA on RMSNorm-followed
 `Q`/`K`, Gemma 4 `V`/`O`/`Down`, and Muse `O`/`Down`; omitted from `adapter_config.json` when false),
 `--ia3` (IA³ vectors; with `--feedforward-modules LIST`; the rank, alpha,
@@ -80,7 +85,7 @@ IA³; [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md#4-low-rank-delta-norm-and-symmet
 full-rank with f32 master weights, [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md)),
 `--peft-experts` (write 2-D `mlp.experts.{0..E}.*` keys on MoE expert adapters),
 `--wsp-patch FILE` (apply a WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` overlay before LoRA on a
-supported safetensors base. With `--wsp-patch`, pass `--allow-routed-experts` to replay [routed-expert operations](CLI_WSP.md#routed-expert-edits-and-replay) from JSON. Resume requires the checkpoint’s matching WSP patch digest and rejects unverified edit provenance. Refused with `--save-merged`.
+supported safetensors base, or a JSON overlay on a dense float Qwen4 GGUF. With `--wsp-patch`, pass `--allow-routed-experts` to replay [routed-expert operations](CLI_WSP.md#routed-expert-edits-and-replay) from JSON. Resume requires the checkpoint’s matching WSP patch digest and rejects unverified edit provenance. Refused with `--save-merged`.
 See [WSP CLI](CLI_WSP.md) and the [resume contract](FP_CONTRACT_LORA_RESUME.md)),
 `--save-merged DIR` and `--merged-dtype bf16|f16|f32` (merge and export a standalone Hugging Face
 safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)),

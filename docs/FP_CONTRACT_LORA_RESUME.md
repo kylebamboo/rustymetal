@@ -47,7 +47,9 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
 1. **PEFT adapter files (unchanged standard HF PEFT / Unsloth layout):**
    - `adapter_model.safetensors` (`F32` weights, metadata `format = "pt"`, 3-D `switch_mlp.*` or
      2-D `mlp.experts.{0..E}.*` under `--peft-experts`, plus `modules_to_save` `F32` masters).
-   - `adapter_config.json` (standard PEFT `LoraConfig` / `Ia3Config`, zero extra keys).
+   - `adapter_config.json` (standard PEFT `LoraConfig` / `Ia3Config`, plus optional
+     `"rustymetal_routed_experts"` array when routed-experts-only mode is active; PEFT ignores
+     unknown keys).
    - Restored via `LoraAdapter::load_inner` + `install_into` (`LoraAdapter::load_into` semantics),
      so `modules_to_save` installs `R_dt(master)` cleanly while keeping `s.original` pristine for
      `--save-merged` and `detach_from`. DoRA `norm = ||W + s B A||_2` is recomputed deterministically
@@ -139,6 +141,15 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     If an apply can have written weights and fails outside a snapshot, the session loses edit
     lineage. With a snapshot, the session records the earliest failed frame depth to recover
     when a weight or op rollback crosses that depth.
+- **Pre-load creation flags & resume preflight (`lora_train.rs`, `checkpoint/mod.rs`, `checkpoint/fs.rs`):**
+  `CREATION_FLAGS` (20 flags, including `--experts` and `--expert-mask`) are refused pre-load
+  with `--resume` or `--init-adapter`. Full training resume calls `peek_trainer_state` /
+  `check_required_files`, requiring all four checkpoint files (`trainer_state.json`,
+  `optimizer_state.safetensors`, `adapter_config.json`, `adapter_model.safetensors`), and
+  `load_trainer_checkpoint` enforces `routed::check_training_mode` (requiring `ExecMode::Exact`
+  for Qwen4 routed-expert adapters). For Qwen4 `--preflight-only` memory estimation with `--resume`,
+  `peek_trainer_state_metadata` validates directory safety and reads bounded `trainer_state.json`
+  (allowing completed schedules) without requiring `optimizer_state.safetensors`.
 - **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
   `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
   unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state

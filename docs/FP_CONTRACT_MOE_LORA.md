@@ -99,7 +99,22 @@ On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::
   `linear_attn` on hybrids) on MoE models so default adapters remain PEFT/Unsloth-interoperable and
   low-memory, and `"all-linear"` on dense and non-MoE hybrid models. Opt in to MoE shared-expert
   and/or packed routed-expert LoRA with `LoraConfig::parse_targets("attn+shared-expert")`,
-  `"shared-expert"`, `"attn+experts"`, `"experts"`, or `LoraConfig::all_linear()`.
+  `"shared-expert"`, `"attn+experts"`, `"experts"`, `"routed-experts"`, or `LoraConfig::all_linear()`.
+- **Routed-experts-only mode (`LoraConfig::routed_experts`, `--targets routed-experts`):**
+  Restricts adaptation exclusively to packed routed expert projections (`switch_mlp.{gate,up,down}_proj`
+  or `mlp.experts.{e}.{gate,up,down}_proj`), forbidding other targets, trunk modules, `modules_to_save`,
+  DoRA, IA³, Gemma 4, and DPO training (`lora/routed.rs`, `dpo/trainer.rs`). On Qwen4, training requires
+  `ExecMode::Exact` (`routed::check_training_mode`). An optional subset of expert indices
+  (`--experts LIST` with zero-based indices / half-open `a..b` ranges, or `--expert-mask JSON`
+  with one binary `0`/`1` entry per expert and at least one `1`) builds a static binary `[E, 1, 1]`
+  mask applied via `try_where(mask, value, +0.0)` in the parameter dtype at initialization
+  (`LoraAdapter::new`), to gradients before `grad_norm` and `AdamW::step`, and to updated LoRA
+  parameters after `AdamW::step` (`lora/train.rs`). The selection persists in `adapter_config.json`
+  under `"rustymetal_routed_experts"` (empty array = all experts; non-empty = deduplicated indices,
+  validated against duplicates and `num_experts`) and survives `--peft-experts` 2-D export. Before
+  merging, `routed::check_unselected_zero` verifies that every unselected expert slice has the exact
+  all-zero bit pattern (`+0.0`; stored `-0.0` is refused). See
+  [dense Qwen4 in-memory merge](FP_CONTRACT_LORA_MERGE.md#dense-qwen4-in-memory-merge).
 
 ## Saved tensor layout (packed by default, PEFT 2-D on request)
 

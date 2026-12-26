@@ -256,3 +256,25 @@ Multi-Token Prediction (MTP) draft head predicting token $t_{p+2}$ from main-dec
      [Generate MTP depth contract](FP_CONTRACT_SAMPLING_EXT.md#5-mtp-depth-in-generate)
    - In Exact mode, Tier T2 `M`-invariance and causal masking give bit-identical tokens and
      sampler states against single-token non-speculative decoding.
+
+---
+
+## 6. Dense Float Qwen4 Training, Activation Checkpointing, Merge & WSP
+
+- **Activation checkpointing & memory cap:** `hidden_qwen4` supports cacheless Exact activation
+  checkpointing (`--checkpoint-every N` / `--grad-checkpoint`) using unfused hyper-connections and
+  single-materialization PLE rows reused across replay chunks (`0-ULP` parity vs uncheckpointed).
+  Each chunk boundary `[B, T, H_c, D]` is billed at `H_c` times a single-stream boundary; Qwen4
+  `lora-train` requires a positive checkpoint interval, enforces `check_ple_residency` (PLE > `8 GiB`
+  requires `--offload engram`/`auto` streaming), caps estimated peak memory at `84.00 GiB`, and runs
+  Phase B estimation under `--preflight-only`. See [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing).
+- **Routed-expert LoRA & dense in-memory merge:** `--targets routed-experts` (with optional
+  `--experts` / `--expert-mask`) requires `ExecMode::Exact` on Qwen4 ([FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)).
+  All-dense-float Qwen4 GGUFs support same-dtype (`target_dtype = None`) in-memory `LoraAdapter::merge_into` /
+  `merge_attached` (`lora-merge --base <dense-qwen4.gguf> --adapter <dir>` without `--out`);
+  `target_dtype.is_some()` and merged GGUF export are refused ([FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md#dense-qwen4-in-memory-merge)).
+- **Dense float Qwen4 WSP:** `check_wsp_supported` accepts dense float Qwen4 GGUFs (dense float
+  trunk and routed experts, valid PLE residency) for cacheless Exact probes, routed-expert edits,
+  PLE damping (`--ple` / `--offload`), and in-memory JSON overlay replay with separate PLE header
+  identity verification. Merged Qwen4 CoW GGUF export is refused. See
+  [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md#qwen4-dense-gguf-probes).

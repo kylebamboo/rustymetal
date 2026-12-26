@@ -225,6 +225,14 @@ also use the separate MTP output and shared-expert down slots for
   and Exact matmul for gpt-oss layers. During eligible Fast inference, any gate or up adapter
   disables the fused gate/up SwiGLU kernel, and a down adapter disables fused down matmul+bias.
   Expert adapter targets are refused on offloaded gpt-oss experts.
-- **Activation checkpointing:** Llama 4 and gpt-oss replay layer groups with their architecture's
+- **Qwen4:** cacheless Exact activation checkpointing replays layer groups through `hidden_qwen4`
+  with unfused hyper-connections and reused PLE rows (`checkpoint_every >= 1` required in
+  `lora-train`, `84.00 GiB` estimated peak cap, PLE > `8 GiB` requires streaming). Routed-experts-only
+  LoRA (`--targets routed-experts`, optional `--experts` / `--expert-mask`) requires `ExecMode::Exact`
+  and leaves the trunk frozen. All-dense-float Qwen4 GGUFs support same-dtype (`target_dtype = None`)
+  in-memory merge; quantised Qwen4 GGUFs, `target_dtype` conversion, and norm `modules_to_save` are
+  refused. [Qwen4 contract](../FP_CONTRACT_QWEN4.md#6-dense-float-qwen4-training-activation-checkpointing-merge--wsp) ·
+  [Dense Qwen4 merge](../FP_CONTRACT_LORA_MERGE.md#dense-qwen4-in-memory-merge).
+- **Activation checkpointing:** Llama 4, Qwen4, and gpt-oss replay layer groups with their architecture's
   own layer helper. MiniCPM5 uses the generic decoder path. Nanbeige clamps groups to each
   physical pass. [Replay contract](../FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing).

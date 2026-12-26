@@ -21,6 +21,8 @@ With activation checkpointing enabled, or on Nanbeige with `loops > 1`,
 `DpoTrainer::eval_batch_grad` runs the chosen and rejected backwards separately and adds the
 rejected cotangent to the chosen cotangent in that order (`rejected + chosen`). See the
 [sequential reduction schedule](FP_CONTRACT_GRAD_CHECKPOINT.md#4-sequential-dpo-pair-backward).
+`dpo-train` and `DpoTrainer::new` refuse `--targets routed-experts` and any adapter with
+`LoraConfig::routed_experts.is_some()` (`examples/dpo_train.rs`, `dpo/trainer.rs`).
 
 ## 1. Single-Model Zero-Extra-RAM Reference Pass (`DetachedRefGuard`)
 

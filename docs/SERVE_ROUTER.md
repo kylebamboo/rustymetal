@@ -25,7 +25,7 @@ go to that model.
 
 **With several `-m`:** every model gets a copy of the shared flags (`--slots N`, `--ctx-size`,
 `--prefill-chunk`, `--profile`, `--coop-prefill-chunk`, `--max-tokens`, chat-template flags,
-`--reasoning-format`, `--no-arch-sampling-defaults`, `--temp`/`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`/`--pres-penalty`, `--kv-*`, `--mtp`, `--mtp-p-min`, `--mtp-min-accept`, `--pruned-draft-head`, `--pruned-draft-head-table`, `--rewind-slots`, `--rewind-budget-mib`, `--spec-ngram*`, `--spec-max-ctx`, `--draft-max/-min/-p-min`, `--lora*`,
+`--reasoning-format`, `--reasoning-cache-policy`, `--sort-tools`, `--no-arch-sampling-defaults`, `--temp`/`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`/`--pres-penalty`, `--kv-*`, `--mtp`, `--mtp-p-min`, `--mtp-min-accept`, `--pruned-draft-head`, `--pruned-draft-head-table`, `--rewind-slots`, `--rewind-budget-mib`, `--spec-ngram*`, `--spec-max-ctx`, `--draft-max/-min/-p-min`, `--lora*`,
 `--slot-save-path`, `--cache-disk*`, `--context-shift`, `--keep`, `--attn`, `--matmul`,
 `--f32-residual`, `--exact`, `--cpu`). `--slot-save-path DIR` and `--cache-disk DIR` become
 `DIR/<alias>` per model. `--draft-head`, `--draft-model`, `--wsp-patch`, the WSP scale flags, and `--allow-routed-experts` are refused at startup (also with a single
@@ -86,7 +86,7 @@ every entry first) and `models` (required, non-empty).
 | `pinned` | `false` | Never evicted |
 | `preload` | `true` | Load at startup |
 | `auto_load` | router's `auto_load` | Load on the first request instead of answering `503` |
-| `jinja`, `chat_template`, `chat_template_kwargs`, `reasoning_format` | as `serve` | Chat rendering (`reasoning_format`: `deepseek`, `auto` or `none`) |
+| `jinja`, `chat_template`, `chat_template_kwargs`, `reasoning_format`, `reasoning_cache_policy`, `sort_tools` | as `serve` (`auto`, `false` for the last two) | Chat rendering (`reasoning_format`: `deepseek`, `auto` or `none`; `reasoning_cache_policy`: `off`, `rehydrate`, `excise` or `auto`; `sort_tools`: sort tools by name and sort schema property keys; [SERVE_REFERENCE.md](SERVE_REFERENCE.md#prompt-cache-isolation-reasoning-policy--diagnostics)) |
 | `kv_dtype`, `kv_quant`, `kv_tq4_protect_boundaries`, `kv_window`, `kv_sinks`, `attn`, `matmul`, `f32_residual` | as `serve` | KV cache and kernels (`kv_quant`: `auto`, `none`, `q8`, `q4`, `tq4`, `tq-k8v4`, `tq-k4v2`, `tq-k3v2`; `kv_tq4_protect_boundaries` applies only to legacy `tq4`/`tq-k8v4` and is refused with sealed `tq4`; positive `kv_sinks` requires `kv_window` after per-model defaults are applied; `attn`: `exact`/`flash`; `matmul`: `exact`/`split-k`) |
 | `exact`, `cpu` | `false`, `false` | `exact: true` selects `ExecMode::Exact`; `cpu: true` runs on the CPU reference (implies exact) |
 | `mtp_draft_k`, `mtp_draft_p_min`, `mtp_min_accept`, `draft_model`, `draft_head` | `3`, `0.0`, `0.12`, none, none | MTP depth; MTP draft top-1 probability cutoff in `[0, 1]` (`0.0` = off, `--mtp-p-min`; not read by the batched `B >= 2` Qwen4 path); per-request MTP/sidecar backoff acceptance threshold in `[0, 1]` (`0.12`, `--mtp-min-accept`); same-vocab draft model path (auto-detects a `rustymetal.draft_head` sidecar); explicit sidecar artifact path (refuses non-sidecar checkpoints, `draft_model`, positive `mtp_draft_k`, and `embeddings: true`) |
@@ -175,7 +175,7 @@ Resolution: the exact alias; with no model given, `default_model`, else the only
 - `GET /health`: `200 {"status":"ok"}` when a model is ready or none is unhealthy, else `503`; adds
   `models_ready`, `models_unhealthy`, `models_total`.
 - `GET /metrics` (`--metrics`, else `501`): `rustymetal:router_memory_used_bytes`,
-  `rustymetal:router_memory_budget_bytes`, and per model `rustymetal:model_<name>{model="alias"}` for
+  `rustymetal:router_memory_budget_bytes`, `rustymetal_prefix_breaks_total{reason="..."}` (summed across loaded models), and per model `rustymetal:model_<name>{model="alias"}` for
   `queue_depth`, `active_slots`, `ttft_seconds_sum`, `ttft_seconds_count`, `ttft_last_ms`,
   `prompt_tokens_seconds`, `predicted_tokens_seconds`, `prompt_tokens_total`,
   `tokens_predicted_total`, `memory_bytes`, `healthy` (also labelled `state`),

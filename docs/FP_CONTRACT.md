@@ -141,9 +141,9 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `prelude_m5_tensor_t1.metal`, `dense_matmul_t1.metal`,
   `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
-  `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`,
+  `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`, `gguf_fp4_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
-  `flash_decode_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, and the other attention shaders),
+  `flash_decode_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`),
   and are mechanically barred from T2 sources by
@@ -369,6 +369,9 @@ Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llam
 The [T1 GGUF tile contract](fp-contract/quant.md#t1-gguf-tile-staging) pins half-operand staging
 for dense and MoE matmul, including the Q5_K rounding order and MXFP4's lookup and single f32
 scale multiply, with signed half zero for exponent bytes below two.
+[Dedicated Q8_0 and NVFP4 Fast matvecs](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs)
+and [Factored half2 E2M1 Fast QMV for dense MXFP4 and MoE FP4](fp-contract/quant.md#factored-half2-e2m1-fast-qmv-for-dense-mxfp4-and-moe-fp4)
+cover the Fast FP4 and Q8_0 decode schedules, scaling rules, and tolerances.
 
 The [benchmark-only GGUF `mm64x32` contract](fp-contract/quant.md#benchmark-only-t1-gguf-mm64x32-prefill)
 covers the 64 × 32 output tile and its staging and rounding.
@@ -458,6 +461,9 @@ covers plane validation and bounded token replay after a protected attention bou
 [Nanbeige](FP_CONTRACT_NANBEIGE.md) describes the inter-pass norm and logical KV slots.
 [Persisted GLM-5 DSA indexer keys](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys) covers the `kpool == 1` layout and hydration checks.
 [GLM-5.4 looped KV storage and Two-Bank Sparse MLA](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla) covers logical slots, bank ordering, and the query-chunk sizing target.
+[Dyadic-Welford sparse sealed KV (T0 reference)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t0-reference) and
+[Dyadic-Welford sparse sealed KV (T1 Metal decode)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode)
+cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries, and `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`).
 Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)
@@ -525,6 +531,7 @@ writeback. The [MLA/KDA probe contract](FP_CONTRACT_WSP.md#24-exact-mla-and-kda-
 covers DeepSeek2, non-looped GLM-5 and KimiLinear, including architecture-specific
 KDA writeback and the [mHC directional refusal](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
 The WSP contract covers [Nemotron-H and LFM2 Exact probes and residual taps](FP_CONTRACT_WSP.md#51-nemotron-h-and-lfm2-exact-probes-and-residual-taps),
+[Qwen4 dense GGUF probes](FP_CONTRACT_WSP.md#qwen4-dense-gguf-probes),
 [session basis validation, pre-detach GLM-5 mHC refusal, and C11 replay admission and cache effects](FP_CONTRACT_WSP.md#112-sessionjson-schema_version-1-0-ulp-bit-semantics--atomic-io-wspstate-wspatomic_io)
 and [portable export checks for checkpoint-wide mHC and BF16 factor overflow](FP_CONTRACT_WSP.md#portable-adapter-export).
 
