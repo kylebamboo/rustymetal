@@ -232,6 +232,7 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastGatherGgufClampedRelu2 { fmt, .. } => [59, fmt as u8],
         Prim::GatedDeltaProduct => [60, 0],
         Prim::FastGatedDeltaProduct => [61, 0],
+        Prim::FastCsa2Attention { .. } => [62, 0],
         _ => [0xfe, 0],
     }
 }

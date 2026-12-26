@@ -222,6 +222,8 @@ pub(crate) enum Prim {
     QsaAttention { scale_bits: u32 },
     /// Tier T1 fast `simdgroup_matrix` QSA sparse attention (`ExecMode::Fast`).
     FastQsaAttention { scale_bits: u32 },
+    /// Fast shared-KV raw-window and selected compressed-row attention.
+    FastCsa2Attention { scale_bits: u32, offset: u32, raw_start: u32, window: u32, has_comp: bool },
     /// Inkling 2 fused relative-position + dynamic zero-sink + causal/SWA GQA attention
     /// (`docs/FP_CONTRACT_INKLING2.md` §2.3);
     /// inputs `[q [B, H, Tq, D], k [B, Hkv, cap, D], v [B, Hkv, cap, D], rel_table F32 [B, H, Tq, E + 1]]`.
@@ -304,7 +306,7 @@ pub(crate) enum Prim {
     /// Tier T1 fused mHC pre-sublayer `n`-stream aggregation (`ExecMode::Fast`).
     FastMhcPreMix,
     /// Tier T1 fused 20-iter Sinkhorn-Knopp + post-sublayer mHC stream update (`ExecMode::Fast`).
-    FastMhcSinkhornPost { iters: u32 },
+    FastMhcSinkhornPost { iters: u32, eps_bits: u32, dsv4: bool },
     /// Tier T1 fused `float4` coalesced KDA channel-wise diagonal decay recurrence (`ExecMode::Fast`).
     FastKda,
     /// Same storage as the single input, different shape/strides/offset/device.

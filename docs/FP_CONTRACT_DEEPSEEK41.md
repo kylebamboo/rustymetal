@@ -81,8 +81,8 @@ when its own limit is absent. Add the shared output after the routed combination
   `--mem-budget*`), unknown tensors, and non-finite F32 parameter tensors (`attn_sinks`, `hc_*`,
   `engram_gate`, `exp_probs_b`, `per_layer_token_embd.scale`). Optional dormant
   `blk.{i}.exp_probs_b_vl.bias` is validated as finite `F32` and ignored with a `stderr` warning.
-- **Exact execution (`nn/arch_dispatch.rs`):** `logits_from_hidden` forces `MatmulImpl::Exact`
-  whenever `deepseek41` is present, keeping the entire text decoder on T2 Exact.
+- **Exact execution:** T2 uses Exact projections, attention and HC. The explicit
+  `exact_logits_from_hidden` entry point always uses Exact projections.
 - **Runtime and KV lifecycle (`deepseek41/mod.rs`, `kvcache/{deepseek41,checkpoint,persist,pool,rewind,shift,shrink,store}.rs`):**
   Refuses multimodal / `image_token_id` inputs, `pad_mask`, residual steering/tapping, poisoned
   caches, `offset + T > 2^24`, `--kv-window` / `--kv-quant`, `PagedKvPool`, `shrink_to` /
@@ -93,3 +93,31 @@ when its own limit is absent. Add the shared output after the routed combination
   WSP, `excise_model`, `imatrix`, and `prune width-ridge`. Supports atomic chunked rollback
   (`checkpoint_chunk` / `rollback`), graph undo, and exact-boundary `KvSharedPrefix` export/import
   (including reset to an empty prefix). `KvCache::capacity()` reports live `len`.
+
+## Tier T1 (ExecMode::Fast)
+
+Fast uses mode-aware projections. Router logits retain Exact F32 accumulation.
+DSV4.1 gate and up clamping remains in the separate SwiGLU operation.
+The indexer scoring and candidate selection use the existing Exact schedule.
+
+CSA2 groups eight query heads over a single shared K/V plane. The raw window and
+selected compressed rows remain separate operands, including overlaps. Invalid sparse
+indices contribute neither score nor value. VO-RoPE remains a separate inverse rotation.
+F16 uses half matrix tiles. BF16 uses bfloat matrix tiles on Apple9 and later.
+F32 and BF16 on earlier GPUs use F32 staging and F32 dot products. Mixed query and KV
+types widen to F32. CPU, unsupported SIMD-group capability, mismatched raw and compressed
+KV types, and head widths outside the aligned 8–512 range use the Exact graph.
+The absolute error bounds against Exact before VO-RoPE are 1e-4/2e-3/1e-2
+(F32/F16/BF16) in decode and 2e-2/2e-2/4e-2 in prefill.
+
+A single split includes the sink logit with a zero value. With multiple splits each
+partial starts at (-infinity, 0), and the merge includes the sink once. No visible keys
+produces positive zero. A -infinity sink contributes zero mass. NaN and +infinity sinks
+produce canonical NaN when keys are visible. The same nonfinite rule applies to scores.
+
+Fast reuses fused F32 HC pre-mixing and fuses the DSV4 row softmax plus epsilon,
+column-first Sinkhorn, and transposed residual update. The standard mHC Fast kernel
+also shifts logits per row and uses its configured epsilon. Both schedules keep NaN and
++infinity logit propagation inside the affected token. DSV4 post-mix absolute error
+bounds are 1e-4/2e-2/3e-2 (F32/F16/BF16). The synthetic decoder's greedy log-probability
+gap is bounded by 0.025 nats. T0 repeatability and T2 CPU/Metal agreement remain bit-exact.

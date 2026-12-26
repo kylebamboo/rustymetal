@@ -1,8 +1,9 @@
 use crate::kvcache::deepseek41::LayerState;
 use crate::nn::{Config, Linear, RmsNorm};
-use crate::{Array, BinaryOp, Dtype, Error, Result};
+use crate::{Array, BinaryOp, Dtype, Error, MatmulImpl, Result};
 use reference::ops::{div, sqrt};
 
+use super::csa2_t1::{self, Window};
 use super::config::{Candidate, Schedule, Topology};
 
 #[derive(Clone)]
@@ -58,6 +59,7 @@ pub(super) struct Span<'a> {
     pub config: &'a Config,
     pub topology: &'a Topology,
     pub device: crate::Device,
+    pub mm: MatmulImpl,
 }
 
 impl Span<'_> {
@@ -82,8 +84,8 @@ impl Span<'_> {
 
 impl Compressor {
     fn append(&self, cur: &Array, span: &Span<'_>, ratio: usize, store: &mut LayerState) -> Result<()> {
-        let mut v = self.value.forward(cur)?;
-        let mut s = self.gate.as_ref().map(|gate| gate.forward(cur)).transpose()?;
+        let mut v = self.value.forward_with(cur, span.mm)?;
+        let mut s = self.gate.as_ref().map(|gate| gate.forward_with(cur, span.mm)).transpose()?;
         if let Some((prev_v, prev_s)) = store.pending.take() {
             v = append(Some(&prev_v), v)?;
             s = s.map(|s| append(Some(&prev_s), s)).transpose()?;
@@ -120,7 +122,7 @@ impl Compressor {
             None => v,
         };
         let comp = self.norm.forward(&latent)?;
-        let index = self.index_norm.forward(&self.index_k.forward(&comp)?)?;
+        let index = self.index_norm.forward(&self.index_k.forward_with(&comp, span.mm)?)?;
         let (cos, sin) = span.tables(span.offset / ratio, complete, ratio)?;
         let n_rope = span.topology.rope_dim;
         store.compressed = Some(append(store.compressed.as_ref(), rotate(&comp, &cos, &sin, n_rope)?)?);
@@ -215,12 +217,12 @@ impl Indexer {
         let cfg = span.topology;
         let t = span.tokens;
         let (h, d) = (cfg.index_heads, cfg.index_dim);
-        let iq = self.q.forward(qr)?.try_reshape(&[t, h, d])?.try_transpose(&[1, 0, 2])?;
+        let iq = self.q.forward_with(qr, span.mm)?.try_reshape(&[t, h, d])?.try_transpose(&[1, 0, 2])?;
         let iq = rotate(&iq, tables.0, tables.1, cfg.rope_dim)?.try_astype(Dtype::F32)?;
         let scale = Array::scalar(div(1.0, sqrt((d * h) as f32)), span.device)?;
         let iw = self
             .projection
-            .forward(cur)?
+            .forward_with(cur, span.mm)?
             .try_astype(Dtype::F32)?
             .try_binary(&scale, BinaryOp::Mul)?;
         let mut rows = Vec::with_capacity(t);
@@ -272,13 +274,13 @@ impl Attention {
         let span = run.span;
         let (t, h, d) = (span.tokens, span.config.num_heads, span.config.head_dim);
         let cur = self.norm.forward(x)?.try_reshape(&[t, span.config.hidden_size])?;
-        let qr = self.qa_norm.forward(&self.qa.forward(&cur)?)?;
+        let qr = self.qa_norm.forward(&self.qa.forward_with(&cur, span.mm)?)?;
         let q = self
             .qb
-            .forward(&qr)?
+            .forward_with(&qr, span.mm)?
             .try_reshape(&[t, h, d])?
             .try_transpose(&[1, 0, 2])?;
-        let raw = self.kv_norm.forward(&self.kv.forward(&cur)?)?;
+        let raw = self.kv_norm.forward(&self.kv.forward_with(&cur, span.mm)?)?;
         let (cos, sin) = if run.plan.ratio == 0 {
             span.tables(span.offset, t, 0)?
         } else {
@@ -319,35 +321,18 @@ impl Attention {
             )?);
         }
 
-        let mut out = Vec::with_capacity(t);
-        let scale = Array::scalar(div(1.0, sqrt(d as f32)), span.device)?;
-        let sinks = self.sinks.try_reshape(&[h, 1])?;
-        for row in 0..t {
-            let end = span.offset + row + 1;
-            let start = end.saturating_sub(span.topology.window);
-            let raw = all_raw.try_slice(0, start - raw_start, end - raw_start)?;
-            let all = if let (Some(comp), Some(ids)) = (
-                stores[run.plan.kv].compressed.as_ref(),
-                selections[run.plan.index].as_ref(),
-            ) && run.plan.ratio != 0
-                && ids[row].size() > 0
-            {
-                Array::try_concatenate(&[&raw, &comp.try_take_rows(&ids[row])?], 0)?
-            } else {
-                raw
-            };
-            let q = q
-                .try_slice(1, row, row + 1)?
-                .try_reshape(&[h, d])?
-                .try_astype(Dtype::F32)?;
-            let kv = all.try_astype(Dtype::F32)?;
-            out.push(
-                attend(&q, &kv, &sinks, &scale)?
-                    .try_astype(x.dtype())?
-                    .try_reshape(&[h, 1, d])?,
-            );
-        }
-        let out = Array::try_concatenate(&out.iter().collect::<Vec<_>>(), 1)?;
+        let comp = stores[run.plan.kv].compressed.as_ref();
+        let sparse = comp.zip(selections[run.plan.index].as_deref()).filter(|_| run.plan.ratio != 0);
+        let window = Window { offset: span.offset, raw_start, width: span.topology.window };
+        let out = if span.mm == MatmulImpl::Fast
+            && csa2_t1::supported(&q, &all_raw, sparse.map(|(kv, _)| kv))?
+        {
+            let picks = sparse.map(|(_, rows)| pad_selections(rows, span.device)).transpose()?.flatten();
+            csa2_t1::attention(&q, &all_raw, &self.sinks, comp.zip(picks.as_ref()), window)?
+                .try_astype(x.dtype())?
+        } else {
+            attend_exact(&q, &all_raw, &self.sinks, sparse, window, x.dtype())?
+        };
         let out = rotate(&out, &cos, &sin.try_neg()?, rope)?.try_transpose(&[1, 0, 2])?;
         let group = h / self.out_a.len();
         let groups = self
@@ -355,20 +340,64 @@ impl Attention {
             .iter()
             .enumerate()
             .map(|(g, a)| {
-                a.forward(
+                a.forward_with(
                     &out.try_slice(1, g * group, (g + 1) * group)?
                         .try_reshape(&[t, group * d])?,
+                    span.mm,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
         let projected = self
             .out_b
-            .forward(&Array::try_concatenate(&groups.iter().collect::<Vec<_>>(), -1)?)?;
+            .forward_with(&Array::try_concatenate(&groups.iter().collect::<Vec<_>>(), -1)?, span.mm)?;
         projected.try_reshape(&[1, t, span.config.hidden_size])
     }
 }
 
-fn attend(q: &Array, kv: &Array, sinks: &Array, scale: &Array) -> Result<Array> {
+fn pad_selections(rows: &[Array], dev: crate::Device) -> Result<Option<Array>> {
+    let width = rows.iter().map(Array::size).max().unwrap_or(0);
+    if width == 0 {
+        return Ok(None);
+    }
+    let padding = Array::from_indices(&vec![u32::MAX; width], &[width], dev)?;
+    let padded = rows.iter().map(|row| {
+        if row.size() == width {
+            return row.try_reshape(&[1, width]);
+        }
+        if row.size() == 0 {
+            return padding.try_reshape(&[1, width]);
+        }
+        let pad = padding.try_slice(0, 0, width - row.size())?;
+        Array::try_concatenate(&[row, &pad], 0)?.try_reshape(&[1, width])
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(Some(Array::try_concatenate(&padded.iter().collect::<Vec<_>>(), 0)?))
+}
+
+fn attend_exact(
+    q: &Array, raw: &Array, sinks: &Array, sparse: Option<(&Array, &[Array])>, window: Window, dt: Dtype,
+) -> Result<Array> {
+    let [h, t, d] = <[usize; 3]>::try_from(q.shape())
+        .map_err(|_| Error::Internal("deepseek41: invalid query shape".into()))?;
+    let mut out = Vec::with_capacity(t);
+    let scale = Array::scalar(div(1.0, sqrt(d as f32)), q.device())?;
+    let sinks = sinks.try_reshape(&[h, 1])?;
+    for row in 0..t {
+        let end = window.offset + row + 1;
+        let start = end.saturating_sub(window.width);
+        let raw = raw.try_slice(0, start - window.raw_start, end - window.raw_start)?;
+        let all = if let Some((comp, ids)) = sparse && ids[row].size() > 0 {
+            Array::try_concatenate(&[&raw, &comp.try_take_rows(&ids[row])?], 0)?
+        } else {
+            raw
+        };
+        let q = q.try_slice(1, row, row + 1)?.try_reshape(&[h, d])?.try_astype(Dtype::F32)?;
+        let kv = all.try_astype(Dtype::F32)?;
+        out.push(attend(&q, &kv, &sinks, &scale)?.try_astype(dt)?.try_reshape(&[h, 1, d])?);
+    }
+    Array::try_concatenate(&out.iter().collect::<Vec<_>>(), 1)
+}
+
+pub(super) fn attend(q: &Array, kv: &Array, sinks: &Array, scale: &Array) -> Result<Array> {
     let scores = q.try_matmul(&kv.try_t()?)?.try_binary(scale, BinaryOp::Mul)?;
     let probs = Array::try_concatenate(&[&scores, sinks], 1)?
         .try_softmax(-1)?

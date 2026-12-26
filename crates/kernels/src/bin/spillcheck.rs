@@ -81,6 +81,14 @@ fn run() -> kernels::metal::Result<ExitCode> {
         }
     }
     names.extend(d72_prefill_kernel_names());
+    if ctx.caps.simdgroup_f16_f32 {
+        names.extend(["t1_attn_csa2_f32", "t1_attn_csa2_f16"].map(str::to_owned));
+        names.extend(["f32", "f16", "bf16"].map(|dt| format!("t1_attn_csa2_reduce_{dt}")));
+        if ctx.caps.simdgroup_bf16 {
+            names.push("t1_attn_csa2_bf16".into());
+        }
+    }
+    names.extend(["f32", "f16", "bf16"].map(|dt| format!("t1_mhc_dsv4_{dt}")));
     if include_gemm {
         let gemm = gemm_kernel_names();
         for name in &gemm {
@@ -133,6 +141,8 @@ fn domain_group(name: &str) -> &'static str {
         "t1_attn"
     } else if name.starts_with("t1_moe_") {
         "t1_moe"
+    } else if name.starts_with("t1_mhc_") {
+        "t1_glm5"
     } else if name.starts_with("t1_gdp_") {
         "t1_gdp"
     } else {

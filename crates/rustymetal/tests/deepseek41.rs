@@ -355,3 +355,45 @@ fn deepseek41_cache_checkpoint_rollback_rewind_and_reset_are_exact() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn deepseek41_fast_prefill_and_decode_greedy_gap_and_exact_bits() -> Result<()> {
+    fn greedy_logprob(row: [u32; 8]) -> (usize, f64) {
+        let row = row.map(f32::from_bits);
+        assert!(row.iter().all(|x| x.is_finite()), "{row:?}");
+        let (id, &logit) = row.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap_or_else(|| panic!("empty vocabulary"));
+        let mass: f64 = row.iter().map(|&x| (f64::from(x) - f64::from(logit)).exp()).sum();
+        (id, -mass.ln())
+    }
+
+    let _serial = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (meta, tensors) = fixture::fixture_parts(GgmlType::F32, 32, 32, 16, None);
+    let path = fixture::write_fixture("deepseek41-fast-greedy", &meta, tensors, |_| None)?;
+    let cpu = Gguf::open(&*path, Device::Cpu)?.load_model()?;
+    let exact = Gguf::open(&*path, Device::Gpu)?.load_model()?;
+    let mut fast = Gguf::open(&*path, Device::Gpu)?.load_model()?;
+    fast.exec_mode = rustymetal::ExecMode::Fast;
+    let run = |model: &rustymetal::nn::LlamaModel| -> Result<Vec<u32>> {
+        let mut cache = model.new_cache();
+        let tokens: Vec<u32> = (0..16).map(|i| (i * 3 + 2) % 7).collect();
+        let mut bits = model.forward(&tokens, &mut cache, false)?.to_bits()?;
+        for tok in [1, 4, 6] {
+            bits.extend(model.forward(&[tok], &mut cache, true)?.to_bits()?);
+        }
+        Ok(bits)
+    };
+    let t2 = run(&exact)?;
+    assert_eq!(t2, run(&cpu)?, "T2 exact CPU/Metal");
+    let t1 = run(&fast)?;
+    assert_eq!(t1, run(&fast)?, "T0 Fast repeat");
+    assert_eq!(t1.len(), 19 * 8);
+    assert_eq!(t1.len(), t2.len());
+    for (i, (&a, &b)) in t1.as_chunks::<8>().0.iter().zip(t2.as_chunks::<8>().0).enumerate() {
+        let (fast_id, fast_lp) = greedy_logprob(a);
+        let (exact_id, exact_lp) = greedy_logprob(b);
+        assert_eq!(fast_id, exact_id, "token {i}");
+        assert!((fast_lp - exact_lp).abs() <= 0.025, "token {i}: {fast_lp} vs {exact_lp}");
+    }
+    Ok(())
+}

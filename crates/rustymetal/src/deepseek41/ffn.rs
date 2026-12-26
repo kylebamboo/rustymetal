@@ -1,6 +1,6 @@
 use crate::moe::{Experts, MoeConfig, combine, router_v4};
 use crate::nn::{Linear, RmsNorm};
-use crate::{Array, BinaryOp, Dtype, Result};
+use crate::{Array, BinaryOp, Dtype, MatmulImpl, Result};
 
 use super::config::Schedule;
 
@@ -18,7 +18,7 @@ pub(crate) struct Ffn {
 }
 
 impl Ffn {
-    pub(super) fn forward(&self, x: &Array, cfg: &MoeConfig, layer: Schedule) -> Result<Array> {
+    pub(super) fn forward(&self, x: &Array, cfg: &MoeConfig, layer: Schedule, mm: MatmulImpl) -> Result<Array> {
         let shape = x.shape();
         let d = shape[2];
         let x = self.norm.forward(x)?.try_reshape(&[shape[0] * shape[1], d])?;
@@ -29,17 +29,17 @@ impl Ffn {
             .try_reshape(&[x.shape()[0], 1, d])?
             .try_broadcast_to(&[x.shape()[0], k, d])?;
         let routed = router_v4::swiglu(
-            &self.gate.forward(&input, &ids)?,
-            &self.up.forward(&input, &ids)?,
+            &self.gate.forward_with(&input, &ids, mm)?,
+            &self.up.forward_with(&input, &ids, mm)?,
             layer.routed_clamp,
         )?;
-        let routed = combine(&weights, &self.down.forward(&routed, &ids)?)?;
+        let routed = combine(&weights, &self.down.forward_with(&routed, &ids, mm)?)?;
         let shared = router_v4::swiglu(
-            &self.shared_gate.forward(&x)?,
-            &self.shared_up.forward(&x)?,
+            &self.shared_gate.forward_with(&x, mm)?,
+            &self.shared_up.forward_with(&x, mm)?,
             layer.shared_clamp,
         )?;
-        let shared = self.shared_down.forward(&shared)?;
+        let shared = self.shared_down.forward_with(&shared, mm)?;
         routed.try_binary(&shared, BinaryOp::Add)?.try_reshape(shape)
     }
 }

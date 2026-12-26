@@ -1,8 +1,9 @@
-//! DeepSeek V4.1 text-only Exact decoder.
+//! DeepSeek V4.1 text-only decoder.
 #![forbid(unsafe_code)]
 
 pub(crate) mod config;
 pub(crate) mod csa2;
+pub(crate) mod csa2_t1;
 pub(crate) mod engram;
 pub(crate) mod ffn;
 pub(crate) mod hc;
@@ -99,12 +100,14 @@ impl DeepSeek41 {
             .moe
             .as_ref()
             .ok_or_else(|| Error::Internal("deepseek41: missing MoE config".into()))?;
+        let mm = model.effective_matmul();
         let span = Span {
             offset,
             tokens: t,
             config: c,
             topology: topo,
             device: dev,
+            mm,
         };
         let embed = model.embed.forward(tokens, dev)?;
         let mut streams =
@@ -120,11 +123,12 @@ impl DeepSeek41 {
                     &streams,
                     &engram.gather(*module, &state.prev, tokens, &streams)?,
                     c.rms_norm_eps,
+                    mm,
                 )?;
             }
-            let attn_mix = layer.attn_hc.mixes(&streams, topo, c.rms_norm_eps)?;
+            let attn_mix = layer.attn_hc.mixes(&streams, topo, c.rms_norm_eps, mm)?;
             let attn_in = match &prior {
-                Some(pre) => hc::collapse(&streams, pre)?,
+                Some(pre) => hc::collapse(&streams, pre, mm)?,
                 None => streams.try_slice(2, 0, 1)?.try_reshape(&[1, t, c.hidden_size])?,
             };
             let plan = topo.layers[i];
@@ -136,10 +140,10 @@ impl DeepSeek41 {
             let out = layer
                 .attn
                 .forward(&attn_in, &run, &mut state.layers, &mut selected, &mut candidates)?;
-            streams = attn_mix.apply(&streams, &out)?;
-            let ffn_mix = layer.ffn_hc.mixes(&streams, topo, c.rms_norm_eps)?;
-            let ffn_in = hc::collapse(&streams, &attn_mix.pre)?;
-            streams = ffn_mix.apply(&streams, &layer.ffn.forward(&ffn_in, moe, plan)?)?;
+            streams = attn_mix.apply(&streams, &out, topo, mm)?;
+            let ffn_mix = layer.ffn_hc.mixes(&streams, topo, c.rms_norm_eps, mm)?;
+            let ffn_in = hc::collapse(&streams, &attn_mix.pre, mm)?;
+            streams = ffn_mix.apply(&streams, &layer.ffn.forward(&ffn_in, moe, plan, mm)?, topo, mm)?;
             // Bound the graph and finish all cache arrays before they can be committed.
             let mut roots: Vec<&Array> = state.arrays().collect();
             roots.extend([&streams, &ffn_mix.pre]);
@@ -150,7 +154,7 @@ impl DeepSeek41 {
             engram.update_history(&mut state.prev, tokens);
         }
         let pre = prior.ok_or_else(|| Error::Internal("deepseek41: empty decoder".into()))?;
-        let result = hc::collapse(&streams, &pre)?.try_reshape(&[t, c.hidden_size])?;
+        let result = hc::collapse(&streams, &pre, mm)?.try_reshape(&[t, c.hidden_size])?;
         result.eval()?;
         Ok(result)
     }

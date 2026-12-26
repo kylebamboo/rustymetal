@@ -455,7 +455,7 @@ impl LlamaModel {
         {
             h = h.try_astype(crate::Dtype::F32)?;
         }
-        let mm = if self.deepseek41.is_some() || crate::inkling2::wsp_probe::is_active() {
+        let mm = if crate::inkling2::wsp_probe::is_active() {
             crate::MatmulImpl::Exact
         } else {
             self.effective_matmul()

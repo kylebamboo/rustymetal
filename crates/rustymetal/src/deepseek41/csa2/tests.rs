@@ -70,6 +70,7 @@ fn deepseek41_ratio_two_odd_chunk_511_plus_513_and_reference() -> Result<()> {
             config: &config,
             topology: &topology,
             device: dev,
+            mm: MatmulImpl::Exact,
         };
 
         let mut one = LayerState::default();

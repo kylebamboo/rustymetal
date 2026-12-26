@@ -541,6 +541,9 @@ pub(super) fn encode_gpu(
         Prim::QsaAttention { scale_bits } => {
             dispatches = crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch)?;
         }
+        Prim::FastCsa2Attention { scale_bits, offset, raw_start, window, has_comp } => {
+            dispatches = super::fast_csa2::encode((ctx, enc), (scale_bits, offset, raw_start, window, has_comp), (inputs, ins), out, scratch)?;
+        }
         Prim::FastQsaAttention { scale_bits } => {
             dispatches = super::fast_attn::encode_qsa_gpu(ctx, enc, scale_bits, node, inputs, ins, out, scratch)?;
         }
@@ -645,10 +648,10 @@ pub(super) fn encode_gpu(
             )?;
         }
         Prim::FastMhcPreMix => {
-            dispatches = crate::glm5::mhc_t1::encode_mhc_pre_gpu((ctx, enc), node, inputs, ins, out)?;
+            dispatches = crate::mhc::fast::encode_mhc_pre_gpu((ctx, enc), node, inputs, ins, out)?;
         }
-        Prim::FastMhcSinkhornPost { iters } => {
-            dispatches = crate::glm5::mhc_t1::encode_mhc_sinkhorn_post_gpu((ctx, enc), iters, node, inputs, ins, out)?;
+        Prim::FastMhcSinkhornPost { iters, eps_bits, dsv4 } => {
+            dispatches = crate::mhc::fast::encode_mhc_sinkhorn_post_gpu((ctx, enc), (iters, eps_bits, dsv4), node, inputs, ins, out)?;
         }
         Prim::FastKda => {
             dispatches = crate::glm5::mhc_t1::encode_fast_kda_gpu((ctx, enc), inputs, ins, out)?;

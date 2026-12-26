@@ -134,6 +134,8 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastRadixTrunkDecodeBatch { use_mma, .. } => {
             if use_mma { "t1_radix_trunk_mma".into() } else { "t1_radix_trunk_seg".into() }
         }
+        Prim::FastCsa2Attention { .. } => "t1_attn_csa2".into(),
+        Prim::FastMhcSinkhornPost { dsv4: true, .. } => "t1_mhc_dsv4".into(),
         Prim::FastQsaAttention { .. } => "t1_qsa_attn".into(),
         Prim::FastRelSinkAttention { .. } => "t1_rel_sink_attn".into(),
         Prim::FastShortConv { .. } => "t1_shortconv".into(),

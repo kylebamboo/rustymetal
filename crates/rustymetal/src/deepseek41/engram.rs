@@ -1,7 +1,7 @@
 use crate::moe::sigmoid;
 use crate::nn::Linear;
 use crate::ple::PleTable;
-use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
+use crate::{Array, BinaryOp, CompareOp, Dtype, Error, MatmulImpl, Result};
 use reference::ops::{div, sqrt};
 
 use super::hc::unit_norm;
@@ -77,9 +77,9 @@ impl Engram {
 }
 
 impl EngramWeights {
-    pub(super) fn apply(&self, x: &Array, rows: &Array, eps: f32) -> Result<Array> {
+    pub(super) fn apply(&self, x: &Array, rows: &Array, eps: f32, mm: MatmulImpl) -> Result<Array> {
         let (t, hc, d) = (x.shape()[1], x.shape()[2], x.shape()[3]);
-        let kv = self.kv.forward(rows)?.try_reshape(&[1, t, hc + 1, d])?;
+        let kv = self.kv.forward_with(rows, mm)?.try_reshape(&[1, t, hc + 1, d])?;
         let key = kv.try_slice(2, 0, hc)?;
         let value = kv.try_slice(2, hc, hc + 1)?;
         let a = unit_norm(&x.try_astype(Dtype::F32)?, eps, d)?;
@@ -147,7 +147,7 @@ mod tests {
             let gate = Array::from_slice(&[0.0; 2], &[1, 2], dev)?;
             let x = Array::from_slice(&[2.0, 4.0], &[1, 1, 1, 2], dev)?;
             let rows = Array::from_slice(&[1.0], &[1, 1, 1], dev)?;
-            let out = EngramWeights { kv, gate }.apply(&x, &rows, 1e-5)?;
+            let out = EngramWeights { kv, gate }.apply(&x, &rows, 1e-5, MatmulImpl::Exact)?;
             assert_eq!(
                 out.to_bits()?,
                 [add(2.0, exp).to_bits(), add(4.0, mul(2.0, exp)).to_bits()]

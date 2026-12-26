@@ -5,6 +5,8 @@
 //! - [`mhc_pre_mix`]: pre-sublayer `n`-stream aggregation `h_pre @ x_streams`.
 //! - [`mhc_post_mix`]: post-sublayer doubly-stochastic residual update `H_res @ x_l + H_post * sub_out`.
 
+pub(crate) mod fast;
+
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 
 /// Default Sinkhorn-Knopp normalization iterations (DeepSeek mHC uses 20).
@@ -65,6 +67,21 @@ pub fn sinkhorn_knopp_with_eps(logits: &Array, iters: usize, eps: f32) -> Result
 
 /// DeepSeek V4 Sinkhorn schedule for source-by-destination mixing logits.
 pub fn sinkhorn_knopp_dsv4(logits: &Array, iters: usize, eps: f32) -> Result<Array> {
+    validate_sinkhorn_dsv4(logits, iters, eps)?;
+    let eps = Array::from_slice(&[eps], &[1], logits.device())?;
+    let normalize = |matrix: &Array, axis| {
+        let divisor = matrix.try_sum_axes(&[axis], true)?.try_binary(&eps, BinaryOp::Add)?;
+        matrix.try_binary(&divisor, BinaryOp::Div)
+    };
+    let shifted = logits.try_astype(Dtype::F32)?.try_softmax(-1)?.try_binary(&eps, BinaryOp::Add)?;
+    let mut matrix = normalize(&shifted, -2)?;
+    for _ in 1..iters {
+        matrix = normalize(&normalize(&matrix, -1)?, -2)?;
+    }
+    Ok(matrix)
+}
+
+pub(crate) fn validate_sinkhorn_dsv4(logits: &Array, iters: usize, eps: f32) -> Result<()> {
     if !(eps > 0.0 && eps.is_finite()) || iters == 0 {
         return Err(Error::InvalidArgument(format!(
             "mhc_sinkhorn: non-finite logits or invalid eps ({eps})"
@@ -82,17 +99,7 @@ pub fn sinkhorn_knopp_dsv4(logits: &Array, iters: usize, eps: f32) -> Result<Arr
         )));
     }
 
-    let eps = Array::from_slice(&[eps], &[1], logits.device())?;
-    let normalize = |matrix: &Array, axis| {
-        let divisor = matrix.try_sum_axes(&[axis], true)?.try_binary(&eps, BinaryOp::Add)?;
-        matrix.try_binary(&divisor, BinaryOp::Div)
-    };
-    let shifted = logits.try_astype(Dtype::F32)?.try_softmax(-1)?.try_binary(&eps, BinaryOp::Add)?;
-    let mut matrix = normalize(&shifted, -2)?;
-    for _ in 1..iters {
-        matrix = normalize(&normalize(&matrix, -1)?, -2)?;
-    }
-    Ok(matrix)
+    Ok(())
 }
 
 /// mHC pre-sublayer stream aggregation: `h_pre @ x_streams` (`[B, T, 1, n] @ [B, T, n, C] -> [B, T, C]`).

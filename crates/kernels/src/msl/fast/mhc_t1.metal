@@ -7,6 +7,8 @@ struct T1MhcParams {
     uint n;
     uint c;
     uint iters;
+    float eps;
+    uint _pad;
 };
 
 constant uint T1_MHC_TG = 256;
@@ -45,7 +47,7 @@ RX_INSTANTIATE("t1_mhc_pre_mix_bf16", t1_mhc_pre_mix, bfloat)
 // Fused Sinkhorn-Knopp (default 20 iters) + post-sublayer doubly-stochastic stream update:
 //   H_res = sinkhorn_knopp(h_res_logits, iters)
 //   out[tok, s, c] = sum_k H_res[s, k] * x[tok, k, c] + h_post[tok, s] * sub_out[tok, c]
-template <typename T>
+template <typename T, bool DSV4>
 [[kernel]] void t1_mhc_sinkhorn_post(device const T*          x_streams    [[buffer(0)]],
                                      device const T*          sub_out      [[buffer(1)]],
                                      device const float*      h_res_logits [[buffer(2)]],
@@ -62,27 +64,46 @@ template <typename T>
     threadgroup float sh_hres[T1_MHC_MAX_N * T1_MHC_MAX_N];
     threadgroup float sh_hpost[T1_MHC_MAX_N];
 
+    threadgroup uint invalid;
     if (tid == 0) {
         const ulong lbase = ulong(tok) * nn;
-        float mx = h_res_logits[lbase];
-        for (uint idx = 1; idx < nn; ++idx) {
-            mx = max(mx, h_res_logits[lbase + idx]);
+        bool bad = false;
+        for (uint r = 0; r < n; ++r) {
+            const uint row = r * n;
+            float mx = as_type<float>(0xff800000u);
+            for (uint k = 0; k < n; ++k) {
+                const float x = h_res_logits[lbase + row + k];
+                const uint bits = as_type<uint>(x);
+                bad |= bits == 0x7f800000u || (bits & 0x7fffffffu) > 0x7f800000u;
+                mx = max(mx, x);
+            }
+            bad |= as_type<uint>(mx) == 0xff800000u;
+            float sum = 0.0f;
+            for (uint k = 0; k < n; ++k) {
+                const float x = h_res_logits[lbase + row + k];
+                const float e = bad || as_type<uint>(x) == 0xff800000u ? 0.0f : fast::exp(x - mx);
+                sh_hres[row + k] = e;
+                sum += e;
+            }
+            if (DSV4 && !bad) {
+                for (uint k = 0; k < n; ++k) sh_hres[row + k] = sh_hres[row + k] / sum + P.eps;
+            }
         }
-        for (uint idx = 0; idx < nn; ++idx) {
-            sh_hres[idx] = fast::exp(h_res_logits[lbase + idx] - mx);
-        }
-        for (uint it = 0; it < P.iters; ++it) {
-            for (uint r = 0; r < n; ++r) {
-                float rsum = 1e-20f;
-                const uint row = r * n;
-                for (uint k = 0; k < n; ++k) rsum += sh_hres[row + k];
-                const float inv = 1.0f / rsum;
-                for (uint k = 0; k < n; ++k) sh_hres[row + k] *= inv;
+        invalid = uint(bad);
+        for (uint it = 0; !bad && it < P.iters; ++it) {
+            if (!DSV4 || it != 0u) {
+                for (uint r = 0; r < n; ++r) {
+                    float sum = 0.0f;
+                    const uint row = r * n;
+                    for (uint k = 0; k < n; ++k) sum += sh_hres[row + k];
+                    const float inv = 1.0f / (sum + P.eps);
+                    for (uint k = 0; k < n; ++k) sh_hres[row + k] *= inv;
+                }
             }
             for (uint k = 0; k < n; ++k) {
-                float csum = 1e-20f;
-                for (uint r = 0; r < n; ++r) csum += sh_hres[r * n + k];
-                const float inv = 1.0f / csum;
+                float sum = 0.0f;
+                for (uint r = 0; r < n; ++r) sum += sh_hres[r * n + k];
+                const float inv = 1.0f / (sum + P.eps);
                 for (uint r = 0; r < n; ++r) sh_hres[r * n + k] *= inv;
             }
         }
@@ -95,6 +116,10 @@ template <typename T>
     const uint col = tg.x * T1_MHC_TG + tid;
     if (col >= P.c) return;
     const ulong x_base = ulong(tok) * n * P.c + col;
+    if (invalid != 0u) {
+        for (uint s = 0; s < n; ++s) out[x_base + ulong(s) * P.c] = t1_store_exact<T>(as_type<float>(0x7fc00000u));
+        return;
+    }
     const float sv = t1_to_f32(sub_out[ulong(tok) * P.c + col]);
 
     float xv[T1_MHC_MAX_N];
@@ -103,14 +128,16 @@ template <typename T>
     }
     for (uint s = 0; s < n; ++s) {
         float acc = sh_hpost[s] * sv;
-        const uint row = s * n;
         for (uint k = 0; k < n; ++k) {
-            acc = fma(sh_hres[row + k], xv[k], acc);
+            acc = fma(sh_hres[DSV4 ? k * n + s : s * n + k], xv[k], acc);
         }
         out[x_base + ulong(s) * P.c] = t1_from_f32<T>(acc);
     }
 }
 
-RX_INSTANTIATE("t1_mhc_sinkhorn_post_f32",  t1_mhc_sinkhorn_post, float)
-RX_INSTANTIATE("t1_mhc_sinkhorn_post_f16",  t1_mhc_sinkhorn_post, half)
-RX_INSTANTIATE("t1_mhc_sinkhorn_post_bf16", t1_mhc_sinkhorn_post, bfloat)
+RX_INSTANTIATE("t1_mhc_sinkhorn_post_f32",  t1_mhc_sinkhorn_post, float, false)
+RX_INSTANTIATE("t1_mhc_sinkhorn_post_f16",  t1_mhc_sinkhorn_post, half, false)
+RX_INSTANTIATE("t1_mhc_sinkhorn_post_bf16", t1_mhc_sinkhorn_post, bfloat, false)
+RX_INSTANTIATE("t1_mhc_dsv4_f32", t1_mhc_sinkhorn_post, float, true)
+RX_INSTANTIATE("t1_mhc_dsv4_f16", t1_mhc_sinkhorn_post, half, true)
+RX_INSTANTIATE("t1_mhc_dsv4_bf16", t1_mhc_sinkhorn_post, bfloat, true)

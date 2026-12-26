@@ -352,6 +352,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastRadixTrunkDecodeBatch { .. }
         | Prim::FastQsaAttention { .. }
         | Prim::FastRelSinkAttention { .. }
+        | Prim::FastCsa2Attention { .. }
         | Prim::FastShortConv { .. }
         | Prim::FastLfm2ShortConv { .. }
         | Prim::FastNormAddNorm { .. }

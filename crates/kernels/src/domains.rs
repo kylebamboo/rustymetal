@@ -60,6 +60,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("mla_attn_t1.metal", include_str!("msl/fast/mla_attn_t1.metal")),
     ("mla_prefill_t1.metal", include_str!("msl/fast/mla_prefill_t1.metal")),
     ("mla_decode_mm_t1.metal", include_str!("msl/fast/mla_decode_mm_t1.metal")),
+    ("csa2_attn_t1.metal", include_str!("msl/fast/csa2_attn_t1.metal")),
     ("mhc_t1.metal", include_str!("msl/fast/mhc_t1.metal")),
     ("kda_t1.metal", include_str!("msl/fast/kda_t1.metal")),
     ("gdp_t1.metal", include_str!("msl/fast/gdp_t1.metal")),
@@ -346,7 +347,7 @@ impl Domain {
             ),
             Domain::FastAttn => (
                 &[],
-                &["flash_attn_t1.metal", "flash_attn_wide_t1.metal", "flash_attn_mla_t1.metal", "flash_decode_t1.metal", "flash_decode_mq_t1.metal", "radix_trunk_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal", "rel_sink_decode_row_t1.metal", "shortconv_t1.metal", "norm_t1.metal", "qkv_norm_rope_t1.metal", "mla_attn_t1.metal", "mla_prefill_t1.metal", "mla_decode_mm_t1.metal"],
+                &["flash_attn_t1.metal", "flash_attn_wide_t1.metal", "flash_attn_mla_t1.metal", "flash_decode_t1.metal", "flash_decode_mq_t1.metal", "radix_trunk_t1.metal", "decode_pv_splitk_t1.metal", "qsa_attn_t1.metal", "rel_sink_attn_t1.metal", "rel_sink_decode_row_t1.metal", "shortconv_t1.metal", "norm_t1.metal", "qkv_norm_rope_t1.metal", "mla_attn_t1.metal", "mla_prefill_t1.metal", "mla_decode_mm_t1.metal", "csa2_attn_t1.metal"],
             ),
             Domain::MlaAttn => (
                 &["dtype.metal", "math.metal", "reduce.metal"],
