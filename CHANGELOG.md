@@ -172,6 +172,15 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Parallelized T1 sealed Block-H64 KV decode and prefill (`flash_decode_sealed_tq4_t1.metal`,
+  `flash_prefill_tq4_t1.metal`): Fast decode shares decoded K/V across up to 4 GQA query rows at
+  D=64/128, 2 at D=256, and 1 at D=512 across 4 SIMD groups (8 half-SIMD key workers at D=64) with
+  occupancy-aware 64-token split-K and 128-thread 4-row merges; Fast prefill uses staged FP32 8×8
+  SIMD-group matrix multiply (32-row tiles at D=64/128 with 8-row waves at D=128; 8-row tiles at
+  D=256/512) with scalar PV fallback on causal tiles containing non-finite values, zero register
+  spills across all 44 sealed T1 pipelines, and fail-closed threadgroup/buffer-limit dispatch
+  guards. [KV contract](docs/fp-contract/kvcache.md#sealed-block-h64-global-kv)
+
 - Atomic single-chunk hybrid checkpoints stage overwritten GPU model-defined SWA ring rows
   through host UMA when total saved bytes are at most 64 KiB (`try_host_snapshot_swa`), and
   Inkling 2 GPU `MultiTurn` KV estimates bill at least one chunk of SWA rollback storage.

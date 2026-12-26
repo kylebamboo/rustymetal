@@ -99,18 +99,22 @@ when it commits the new planes.
 T2 sealing (`Prim::KvSealedMean`, `Prim::KvSealedEncode` → `kv_tq4_seal_mean_{f16,bf16}`,
 `kv_tq4_seal_encode_{f16,bf16}`) and T2 attention (`Prim::KvSealedAttention(sealed::Attention { fast: false, .. })` →
 `kv_tq4_sealed_attention_{f16,bf16,f32_kvf16,f32_kvbf16}` in `msl/kv_sealed_tq4.metal`,
-`Domain::Tq4Kv`) are bitwise exact (0 ULP) between CPU (`reference::tq4`) and GPU.
+`Domain::Tq4Kv`) are bitwise exact (0 ULP) between CPU (`reference::tq4`) and GPU and across
+prefill chunkings.
 Under `ExecMode::Fast` (`Domain::SealedTq4Fast`, `msl/fast/flash_decode_sealed_tq4_t1.metal`
 and `flash_prefill_tq4_t1.metal`), `select_sealed_dispatch` routes `tq <= 16` to
 `t1_tq4_sealed_decode_d{64,128,256,512}_*` (plus `t1_tq4_sealed_merge_d{64,128,256,512}_*`
 when split) and `tq > 16` to `t1_tq4_sealed_prefill_d{64,128,256,512}_*`.
-Prefill uses FP32 8×8 SIMD-group matrix multiply, with one SIMD group per
+Prefill uses FP32 8×8 SIMD-group matrix multiply over 32-row query tiles at D=64 and D=128
+(128 threads at D=64; 256 threads at D=128 in four eight-row waves) and 8-row query tiles at
+D=256 and D=512 (128 threads at D=256; 256 threads at D=512), with one SIMD group per
 H64 channel block for each group of eight query rows. It shares staged K/V
 tiles across query rows and distributes the value products across SIMD groups.
-D=128 processes its 32-row tile in eight-row waves to keep register spills at
-zero. Each row chooses the fresh or packed representation
-at the original seal boundary. A causal tile containing non-finite values uses
-scalar PV over its visible keys. Prefill inverse-rotates each packed block's
+Each row chooses the fresh or packed representation
+at the original seal boundary. Future non-finite K and V rows are masked out before softmax
+and PV; a causal tile containing non-finite values uses
+scalar PV over its visible keys, and visible non-finite scores or poisoned meta scales produce
+canonical NaN (`0x7fc00000` F32 / `0x7e00` F16 / `0x7fc0` BF16). Prefill inverse-rotates each packed block's
 weighted value sum before adding it to the unrotated accumulator. Dense sink,
 tail, fresh-row, and block-mean contributions stay unrotated at every width and
 across decode split merge. Elementwise rescaling and causal masking preserve
@@ -120,18 +124,28 @@ T1 uses a base-2 exponential and has maximum absolute error versus T2 of
 runs on the same inputs are bitwise identical. The numerical check for the
 unquantized hoisted-dot identity uses maximum absolute error `1e-4`.
 
-Fast decode shares each decoded key and value across up to four GQA query rows
-at D=64 and D=128, and up to two at D=256. D=512 uses one query row to keep
-register spills at zero. Four SIMD groups process keys in parallel and share
+Fast decode runs 128 threads (4 SIMD groups) per threadgroup and shares each decoded key and value
+across up to four GQA query rows at D=64 and D=128, and up to two at D=256. D=512 uses one query
+row to keep register spills at zero. Four SIMD groups process keys in parallel (8 half-SIMD key
+workers at D=64; 4 SIMD-group key workers at D=128, 256, and 512) and share
 a softmax scale within each block. Long contexts use occupancy-aware
-consecutive splits on 64-token block boundaries. The unrotated accumulator is
+consecutive splits on 64-token block boundaries (`max_splits = ceil(256 / max(tg_rows, 1)).clamp(1, 64)`,
+with a minimum of 1 block per split when `D == 512 || tg_rows <= 16`, else 2). The unrotated accumulator is
 rescaled once per packed block and receives the block's weighted value mean.
 Each split retains its maximum, normalizer, and both value accumulators, with
-the optional Inkling 2 zero sink assigned to the first split. Merge nonempty
+the optional Inkling 2 zero sink assigned to the first split. `t1_tq4_sealed_merge` (128 threads,
+4 rows per threadgroup) merges nonempty
 splits in ascending position order, using the T1 base-2 exponential to rescale
-both inputs to the new maximum. Inverse-rotate once after the merge. Muse applies
+both inputs to the new maximum, and inverse-rotates once after the merge. Muse applies
 its sigmoid gate after rounding the attention result and gate to activation
-dtype, before the final store.
+dtype, before the final store. All 44 `t1_tq4_sealed_{decode,prefill,merge}` pipelines have
+zero register spills (`kernelRegisterSpill == false`) and stay within static threadgroup memory
+limits (`20 KiB` for decode/merge, `26 KiB` for prefill). GPU dispatch fails closed with
+`Error::Unsupported` if required threadgroup threads exceed the pipeline maximum
+(`"{name}: {threads} threads per threadgroup, pipeline max {max_threads}"`) or if the split
+partial buffer `rows * splits * 8 * (d + 1)` overflows or exceeds `max_buffer_length`
+(`"sealed attention split buffer exceeds Metal allocation limit"`), and with `Error::Internal`
+if K/V packed or mean capacities disagree (`"sealed KV K/V capacities disagree"`).
 
 The F32 split-K gated output check uses maximum absolute error `1e-4`
 against single-stream attention. The 20-turn coherence check uses mean
