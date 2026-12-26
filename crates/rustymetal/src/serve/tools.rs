@@ -120,6 +120,8 @@ impl ToolFamily {
     pub fn configure_decoder(self, decoder: &mut super::chat::TokenStreamDecoder, multi_message: bool) {
         match self {
             Self::Qwen4Xml | Self::Glm => {
+                // GLM control-token calls within a thought stay in reasoning. Only a
+                // vocabulary lacking that control token uses the textual close fallback.
                 decoder.interleaved_xml(self == Self::Glm);
                 decoder.end_think_at("<tool_call>");
             }

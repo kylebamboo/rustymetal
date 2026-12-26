@@ -60,7 +60,6 @@ impl Trigger {
         match family {
             // Hermes-style JSON calls: the call starts on its own line.
             ToolFamily::QwenJson | ToolFamily::Generic => Self::Text { text: "<tool_call>\n", skip: tag.len() },
-            ToolFamily::Glm => Self::Text { text: tag, skip: tag.len() },
             ToolFamily::LlamaPythonTag => Self::LlamaJson,
             ToolFamily::Harmony => Self::Harmony,
             // A call is the message body, right after `<|message|>`: the tag in prose is no call.
@@ -300,7 +299,7 @@ pub fn route_answer(
         };
         if took {
             if opener.forced && step.unseen && opener.family == ToolFamily::Glm
-                && opener.forced_marker != step.sampled
+                && opener.forced_marker.is_none()
                 && step.content.contains(opener.tag)
                 && let Some(gs) = grammar.as_deref_mut()
             {

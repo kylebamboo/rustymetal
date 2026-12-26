@@ -234,6 +234,18 @@ fn glm_parses_a_spelled_call_that_its_token_trigger_did_not_arm() {
 }
 
 #[test]
+fn glm_without_control_marker_routes_split_call_out_of_thought() {
+    let specials: Vec<_> = SPECIALS.into_iter().filter(|&tag| tag != "<tool_call>").collect();
+    let tok = tok_with(&specials, &[]);
+    let family = ToolFamily::Glm;
+    let seq = ids(&tok, &[Part::Bytes("plan<tool_"), Part::Bytes("call>"), Part::Encode(&body(family))]);
+    for choice in [ToolChoice::Auto, ToolChoice::Required] {
+        let r = run(&tok, family, &choice, true, true, &seq);
+        assert_eq!((r.calls, r.reject_at, r.reasoning.as_str(), r.content.as_str()), (1, None, "plan", ""), "{choice:?}: {r:?}");
+    }
+}
+
+#[test]
 fn forced_calls_parse_with_the_marker_in_any_spelling() {
     let tok = tok_with(&SPECIALS, &[]);
     for fam in [ToolFamily::Qwen4Xml, ToolFamily::Gemma4, ToolFamily::QwenJson] {

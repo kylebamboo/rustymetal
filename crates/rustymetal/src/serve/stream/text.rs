@@ -78,7 +78,7 @@ enum ThinkPhase {
     DetectOpen,
     StripPostOpenNewline,
     InThink,
-    StripPostCloseNewline,
+    StripPostCloseNewline { after_tool: bool },
     InContent,
 }
 
@@ -95,7 +95,6 @@ pub struct ThinkSplitter {
     early_close: Option<&'static str>,
     /// `early_close` occurrences that may end the thought: only those its special token produced.
     early_tokens: usize,
-    textual_early_close: bool,
     interleaved: bool,
     /// The thought ended early: a `</think>` the model still writes right after a call
     /// (`</tool_call>`, then only whitespace) is dropped.
@@ -115,7 +114,7 @@ impl ThinkSplitter {
         } else {
             ThinkPhase::DetectOpen
         };
-        ThinkSplitter { enabled, open: "<think>", close: "</think>", phase, buf: String::new(), early_close: None, early_tokens: 0, textual_early_close: false, interleaved: false, drop_late_close: false, recent: String::new() }
+        ThinkSplitter { enabled, open: "<think>", close: "</think>", phase, buf: String::new(), early_close: None, early_tokens: 0, interleaved: false, drop_late_close: false, recent: String::new() }
     }
 
     /// Split on `open` / `close` instead of `<think>` / `</think>`.
@@ -130,14 +129,17 @@ impl ThinkSplitter {
         self.early_close = Some(tag);
     }
 
-    pub(super) fn allow_interleaved(&mut self, textual_early_close: bool) {
+    pub(super) fn allow_interleaved(&mut self) {
         self.interleaved = true;
-        self.textual_early_close = textual_early_close;
     }
 
     pub(super) fn tool_call_boundary(&mut self) {
-        if self.enabled && self.interleaved && self.phase == ThinkPhase::InContent && self.buf.trim().is_empty() {
-            self.phase = ThinkPhase::DetectOpen;
+        if self.enabled && self.interleaved && self.buf.trim().is_empty() {
+            self.phase = match self.phase {
+                ThinkPhase::InContent => ThinkPhase::DetectOpen,
+                ThinkPhase::StripPostCloseNewline { .. } => ThinkPhase::StripPostCloseNewline { after_tool: true },
+                phase => phase,
+            };
         }
     }
 
@@ -166,7 +168,7 @@ impl ThinkSplitter {
                     if self.drop_late_close && trimmed.starts_with(self.close) {
                         self.buf = trimmed[self.close.len()..].to_string();
                         self.drop_late_close = false;
-                        self.phase = ThinkPhase::StripPostCloseNewline;
+                        self.phase = ThinkPhase::StripPostCloseNewline { after_tool: true };
                         continue;
                     }
                     let open = self.open;
@@ -194,7 +196,7 @@ impl ThinkSplitter {
                 }
                 ThinkPhase::InThink => {
                     let close_tag = self.close;
-                    let early = self.early_close.filter(|_| self.textual_early_close || self.early_tokens > 0).and_then(|t| self.buf.find(t));
+                    let early = self.early_close.filter(|_| self.early_tokens > 0).and_then(|t| self.buf.find(t));
                     let close = self.buf.find(close_tag);
                     if let Some(pos) = early.filter(|&e| close.is_none_or(|c| e < c)) {
                         reasoning.push_str(self.buf.get(..pos).unwrap_or("").trim_end());
@@ -209,7 +211,7 @@ impl ThinkSplitter {
                         reasoning.push_str(self.buf.get(..pos).unwrap_or("").trim_end());
                         self.buf = self.buf.get(pos + close_tag.len()..).unwrap_or("").to_string();
                         self.early_tokens = 0;
-                        self.phase = ThinkPhase::StripPostCloseNewline;
+                        self.phase = ThinkPhase::StripPostCloseNewline { after_tool: false };
                     } else {
                         let early_hold = self.early_close.map_or(0, |t| longest_suffix_prefix(&self.buf, t));
                         // trailing whitespace may be the one before the close tag: hold it back
@@ -224,7 +226,7 @@ impl ThinkSplitter {
                         break;
                     }
                 }
-                ThinkPhase::StripPostCloseNewline => {
+                ThinkPhase::StripPostCloseNewline { after_tool } => {
                     if self.buf.is_empty() {
                         break;
                     }
@@ -233,7 +235,7 @@ impl ThinkSplitter {
                         break;
                     }
                     self.buf = rest.to_string();
-                    self.phase = if self.interleaved { ThinkPhase::DetectOpen } else { ThinkPhase::InContent };
+                    self.phase = if after_tool { ThinkPhase::DetectOpen } else { ThinkPhase::InContent };
                 }
                 ThinkPhase::InContent if self.drop_late_close => {
                     let close_tag = self.close;
@@ -245,7 +247,7 @@ impl ThinkSplitter {
                         self.buf.drain(..close_tag.len());
                         if after_call {
                             self.drop_late_close = false;
-                            self.phase = ThinkPhase::StripPostCloseNewline;
+                            self.phase = ThinkPhase::StripPostCloseNewline { after_tool: false };
                         } else {
                             // Inside a call's arguments or the answer: the tag is text.
                             self.note_emitted(close_tag);
@@ -289,7 +291,7 @@ impl ThinkSplitter {
         let rest = std::mem::take(&mut self.buf);
         match self.phase {
             ThinkPhase::InThink => (rest, String::new()),
-            ThinkPhase::StripPostOpenNewline | ThinkPhase::StripPostCloseNewline => (String::new(), String::new()),
+            ThinkPhase::StripPostOpenNewline | ThinkPhase::StripPostCloseNewline { .. } => (String::new(), String::new()),
             ThinkPhase::DetectOpen | ThinkPhase::InContent => (String::new(), rest),
         }
     }
@@ -307,7 +309,7 @@ impl ThinkSplitter {
     }
 
     pub fn is_stripping_post_close_newline(&self) -> bool {
-        self.enabled && self.phase == ThinkPhase::StripPostCloseNewline
+        self.enabled && matches!(self.phase, ThinkPhase::StripPostCloseNewline { .. })
     }
 }
 
@@ -320,12 +322,14 @@ mod tests {
     fn glm_split_call_marker_and_structural_thought_reentry() {
         let mut splitter = ThinkSplitter::new(true, true);
         splitter.set_early_close("<tool_call>");
-        splitter.allow_interleaved(true);
+        splitter.allow_interleaved();
+        splitter.allow_early_close();
         assert_eq!(splitter.push("plan<tool_"), ("plan".into(), String::new()));
         assert_eq!(splitter.push("call>run<arg_key>key</arg_key></tool_call>"), (
             String::new(), "<tool_call>run<arg_key>key</arg_key></tool_call>".into(),
         ));
         splitter.tool_call_boundary();
+        assert_eq!(splitter.push("</think>\n"), (String::new(), String::new()));
         assert_eq!(splitter.push("<thi"), (String::new(), String::new()));
         assert_eq!(splitter.push("nk>again</think>Visible"), ("again".into(), "Visible".into()));
         let quoted = " example: `<think>` literal";
@@ -335,7 +339,7 @@ mod tests {
     #[test]
     fn block_start_whitespace_is_bounded() {
         let mut splitter = ThinkSplitter::new(true, false);
-        splitter.allow_interleaved(true);
+        splitter.allow_interleaved();
         assert_eq!(splitter.push(&" ".repeat(32)), (String::new(), String::new()));
         assert_eq!(splitter.push(" "), (String::new(), " ".repeat(33)));
         assert_eq!(splitter.push("<think>literal"), (String::new(), "<think>literal".into()));

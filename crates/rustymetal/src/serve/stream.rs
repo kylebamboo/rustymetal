@@ -248,6 +248,7 @@ pub struct TokenStreamDecoder {
     tool_messages: bool,
     /// A special token that ends a channel thought and opens the answer (a call marker).
     thought_end_tag: Option<&'static str>,
+    thought_end_text_only: bool,
     /// The current Muse / Inkling message is a tool call.
     in_tool_message: bool,
     /// The current Muse message is a `to=commentary` aside: user-visible text that ends with
@@ -291,6 +292,7 @@ impl TokenStreamDecoder {
             inkling_saw_content: false,
             tool_messages: false,
             thought_end_tag: None,
+            thought_end_text_only: false,
             in_tool_message: false,
             in_commentary: false,
             after_tool_message: false,
@@ -362,8 +364,9 @@ impl TokenStreamDecoder {
         self.thought_end_tag = Some(tag);
     }
 
-    pub(super) fn interleaved_xml(&mut self, textual_early_close: bool) {
-        self.xml_splitter.allow_interleaved(textual_early_close);
+    pub(super) fn interleaved_xml(&mut self, thought_end_text_only: bool) {
+        self.xml_splitter.allow_interleaved();
+        self.thought_end_text_only = thought_end_text_only;
     }
 
     pub(super) fn tool_call_boundary(&mut self) {
@@ -604,7 +607,7 @@ impl TokenStreamDecoder {
         }
         self.answer_buf.push(tok, sampled)?;
         if let Some(t) = self.thought_end_tag
-            && tok.added_token_id(t).is_none_or(|id| id == sampled)
+            && tok.added_token_id(t).is_none_or(|id| !self.thought_end_text_only && id == sampled)
         {
             self.xml_splitter.allow_early_close();
         }
