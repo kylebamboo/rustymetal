@@ -1,16 +1,22 @@
 //! Shared loader, vocab/layer helpers, T0 KL/NLL evaluation, and output export for `rustymetal wsp`.
 
-use super::TargetKind;
+use super::edit_nullspace::{kv_probe_coverage, residual_probe_cost};
+use super::edit_preflight::{ProbeCoverage, check_looped_layer_preflight, check_probe_budget, contrastive_coverage};
+use super::inkling2_driver::{INKLING2_PROJECT_ALPHAS, INKLING2_SCALE_GRID};
+use super::w0_guards::{has_prior_edits, inkling2_w0_anchors};
+use super::{EditArgs, EditKind, TargetKind};
 use rustymetal::finetune::export::{
     is_inkling2_hf_config, save_patched_safetensors_with_metadata,
 };
 use rustymetal::finetune::PatchOpts;
-use rustymetal::gguf::Gguf;
+use rustymetal::gguf::{Arch, Gguf};
+use rustymetal::inkling2::Inkling2LoopConfig;
 use rustymetal::json::{self, Json};
 use rustymetal::moe::Experts;
-use rustymetal::nn::{FeedForward, LlamaModel};
+use rustymetal::nn::{Config, FeedForward, LlamaModel};
 use rustymetal::steer::{MlpActivationKind, MlpActivationTap};
 use rustymetal::tokenizer::Tokenizer;
+use rustymetal::wsp::miner::{DEFAULT_PROTECT_TEXT_PAIRS, LabeledContrastiveSpan};
 use rustymetal::wsp::{
     WeightEditSession, check_wsp_supported, detach_mapped_float_wsp_targets_for,
     has_any_float_moe_target, save_patched_gguf_cow,
@@ -32,10 +38,6 @@ pub struct Budget {
 impl Budget {
     pub fn new(max: usize) -> Self {
         Self { max, used: 0 }
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.max.saturating_sub(self.used)
     }
 
     pub fn take(&mut self, n: usize) -> bool {
@@ -87,6 +89,116 @@ pub fn check_config_not_quantized(model_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn contrastive_probe_coverage(
+    args: &EditArgs, inkling: bool, qwen4: bool, router: bool, attention: bool, has_corpus: bool,
+) -> Result<ProbeCoverage> {
+    let baseline = 1 + usize::from(has_corpus);
+    let stock = if !has_prior_edits(args) {
+        0
+    } else if inkling {
+        baseline + inkling2_w0_anchors(args)?.len()
+    } else {
+        baseline + usize::from(router)
+    };
+    let overhead = if inkling {
+        let candidates = match args.edit_kind {
+            EditKind::Project => INKLING2_PROJECT_ALPHAS.len(),
+            EditKind::Scale => INKLING2_SCALE_GRID.len(),
+        };
+        let extra_router = args.contrastive_records.first()
+            .is_none_or(|first| first.neg_tokens() != first.pos_tokens());
+        baseline + stock + candidates * (baseline + usize::from(extra_router))
+    } else {
+        // One base and one post-edit verification, plus the primary activation and locator.
+        2 * baseline + stock + usize::from(router) + 2 + 2 * usize::from(attention || qwen4)
+    };
+    let costs = |records: &[LabeledContrastiveSpan], protected| {
+        records.iter().map(|r| {
+            if inkling { 2 } else { residual_probe_cost(r, protected && qwen4) }
+        }).collect::<Vec<_>>()
+    };
+    let edit = if args.contrastive_records.is_empty() {
+        vec![2; args.contrastive_text_pairs.len()]
+    } else {
+        costs(&args.contrastive_records, false)
+    };
+    let protect = match &args.protect_records {
+        Some(records) => costs(records, true),
+        None if args.contrastive_pairs.is_some() && !args.no_default_protect_spans => {
+            vec![2; DEFAULT_PROTECT_TEXT_PAIRS.len()]
+        }
+        None => Vec::new(),
+    };
+    Ok(contrastive_coverage(args.budget, overhead, &protect, &edit))
+}
+
+/// Inspect only metadata when it gives the same answer as the loaded model. The edit driver
+/// checks the resolved layer and the complete budget again before any forward pass.
+pub(super) fn check_edit_header(args: &EditArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
+    let (layers, inkling, loop_cfg, loops, dense) = if is_gguf_path(&args.model) {
+        let Ok(gguf) = Gguf::open_header_with_offload(&args.model, Device::Cpu, offload) else {
+            return Ok(());
+        };
+        let Ok(meta) = gguf.model_config() else { return Ok(()) };
+        let inkling = meta.inkling2.is_some();
+        let dense = matches!(meta.arch, Arch::Llama | Arch::Qwen2 | Arch::Qwen3)
+            && meta.config.moe.is_none();
+        (meta.config.num_layers, inkling, meta.inkling2.and_then(|ink| ink.loop_cfg),
+            meta.nanbeige.map_or(1, |nb| nb.loops), dense)
+    } else {
+        if !offload.is_default() {
+            return Ok(());
+        }
+        let Ok(raw) = std::fs::read(args.model.join("config.json")) else { return Ok(()) };
+        let Ok(root) = json::parse_bytes(&raw) else { return Ok(()) };
+        if is_inkling2_hf_config(&root) {
+            let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
+            let uint = |obj: &Json, key: &str| obj.get(key).and_then(Json::as_u64)
+                .and_then(|n| usize::try_from(n).ok());
+            let loop_cfg = cfg.get("loop_config").and_then(|lp| {
+                let (start, end) = (uint(lp, "core_start")?, uint(lp, "core_end")?);
+                Some(Inkling2LoopConfig { core_start: start, core_end: end,
+                    num_passes: uint(lp, "num_passes")?, gate_rank: uint(lp, "gate_rank")? })
+            });
+            (uint(cfg, "num_hidden_layers").unwrap_or(0), true, loop_cfg, 1, false)
+        } else {
+            let kind = root.get("model_type").and_then(Json::as_str);
+            let Ok(cfg) = Config::from_json(&root) else { return Ok(()) };
+            let dense = matches!(kind, Some("llama" | "mistral" | "qwen2" | "qwen3"))
+                && cfg.moe.is_none() && cfg.quantization.is_none();
+            (cfg.num_layers, false, None, 1, dense)
+        }
+    };
+    if !args.allow_looped_layer {
+        let target = args.layer.or_else(|| {
+            (loops > 1 || args.target == TargetKind::Attention).then_some(layers / 2)
+        });
+        if let Some(layer) = target.filter(|&layer| layer < layers) {
+            let _ = check_looped_layer_preflight(loop_cfg.as_ref(), loops, layer, layers, false)?;
+        }
+    }
+    if !args.strict_budget || args.corpus.is_some() || args.layer_chunk > layers
+        || args.layer.is_some_and(|l| l >= layers)
+    {
+        return Ok(());
+    }
+    let prior = has_prior_edits(args);
+    let coverage = if args.kv_axiom_records.is_empty() {
+        if !(inkling && args.target != TargetKind::Dense
+            || dense && args.target != TargetKind::Moe && !args.has_domain_buckets)
+            || inkling && prior && args.contrastive_records.is_empty()
+        {
+            return Ok(());
+        }
+        contrastive_probe_coverage(args, inkling, false, false, args.target == TargetKind::Attention, false)?
+    } else if dense {
+        kv_probe_coverage(&args.kv_axiom_records, args.budget, prior, false, |_| false)
+    } else {
+        return Ok(());
+    };
+    check_probe_budget(args.budget, &coverage, true, |warning| eprintln!("{warning}"))
+}
+
 /// Load a safetensors directory or `.gguf` model for WSP and validate `check_wsp_supported`.
 /// Does NOT eagerly detach Inkling 2 float weights — callers run [`scoped_detach_for_target`]
 /// (or `replay_edits_json`) once target layers/families are known. Auto-caps the idle Metal
@@ -97,13 +209,22 @@ pub fn load_wsp_model(
     need_tokenizer: bool,
     offload: &rustymetal::offload::OffloadOptions,
 ) -> Result<(LlamaModel, Option<Tokenizer>)> {
-    let (model, tok) = if is_gguf_path(path) {
+    let (model, tok) = open_wsp_model(path, device, need_tokenizer, offload)?;
+    check_wsp_supported(&model)?;
+    cap_model_pool(device);
+    Ok((model, tok))
+}
+
+pub(super) fn open_wsp_model(
+    path: &Path, device: Device, need_tokenizer: bool,
+    offload: &rustymetal::offload::OffloadOptions,
+) -> Result<(LlamaModel, Option<Tokenizer>)> {
+    if is_gguf_path(path) {
         let gguf = Gguf::open_with_offload(path, device, offload)?;
         let tok = if need_tokenizer { Some(Tokenizer::from_gguf(&gguf)?) } else { None };
         let model = gguf.load_model_with_offload(Default::default(), offload)?;
         drop(gguf);
-        check_wsp_supported(&model)?;
-        (model, tok)
+        Ok((model, tok))
     } else {
         if !offload.is_default() {
             return Err(Error::InvalidArgument("wsp: --ple and --offload require a GGUF model".into()));
@@ -118,16 +239,17 @@ pub fn load_wsp_model(
             None
         };
         let model = LlamaModel::load(path, device)?;
-        check_wsp_supported(&model)?;
-        (model, tok)
-    };
+        Ok((model, tok))
+    }
+}
+
+pub(super) fn cap_model_pool(device: Device) {
     if let Some(warn) = rustymetal::wsp::maybe_cap_wsp_metal_pool(
         rustymetal::wsp::metal_wired_headroom_bytes(),
         device,
     ) {
         eprintln!("{warn}");
     }
-    Ok((model, tok))
 }
 
 /// Detach ONLY the targeted float WSP tensor (`o_proj`, `mlp.down`, `moe.down`, or

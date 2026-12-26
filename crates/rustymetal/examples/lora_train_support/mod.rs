@@ -495,7 +495,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         let dt = ts.elapsed().as_secs_f64();
         total_rows += rows;
         eprintln!(
-            "step {s:4}  rows {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms  {:6.0} rows/s",
+            "step {s:4}  toks {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  max_frob {:.4e}  rms_frob {:.4e}  clamped {}  {:6.0} ms  {:6.0} tok/s",
             st.targets,
             step_lr,
             st.loss,
@@ -518,7 +518,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     }
     let total = t1.elapsed().as_secs_f64();
     eprintln!(
-        "{run_steps} steps ({end_step}/{total_steps}; {batch} x {accum} sequences each) in {total:.2} s, {:.0} computed rows/s (forward positions incl. pads); peak live buffers {:.0} MiB",
+        "{run_steps} steps ({end_step}/{total_steps}; {batch} x {accum} sequences each) in {total:.2} s, {:.0} computed tok/s (forward tokens incl. pads); peak live buffers {:.0} MiB",
         total_rows as f64 / total,
         rustymetal::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );

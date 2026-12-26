@@ -10,6 +10,7 @@ mod build_cov;
 mod common;
 mod edit;
 mod edit_nullspace;
+mod edit_preflight;
 mod export;
 mod help;
 mod implant;
@@ -20,14 +21,15 @@ mod verify_quant;
 mod w0_guards;
 
 use common::is_gguf_path;
+use edit_preflight::{EditArgs, parse_edit_args};
 use rustymetal::finetune::export::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_quantized_or_mixed_hf_dir};
 use rustymetal::wsp::miner::{
     ContrastiveTextPair, LabeledContrastiveSpan, parse_contrastive_spans_jsonl,
     parse_contrastive_text_pairs_jsonl,
 };
 use rustymetal::wsp::{
-    DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, KvAxiomRecord,
-    MAX_WSP_JSON_BYTES, NullSpaceHyperparams, WSP_PATCH_SESSION_MUTEX_ERR,
+    DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, MAX_WSP_JSON_BYTES,
+    NullSpaceHyperparams, WSP_PATCH_SESSION_MUTEX_ERR,
     check_wsp_patch_model_path, parse_kv_axioms_jsonl, read_bounded_utf8, validate_domain_buckets,
 };
 use rustymetal::{Device, Error, Result};
@@ -63,44 +65,6 @@ pub struct AutoDeloopArgs {
     pub seed: u64,
     pub out_dir: PathBuf,
     pub save_checkpoint: Option<PathBuf>,
-    pub save_gguf: Option<PathBuf>,
-    pub copy_shards: bool,
-    pub low_mem: bool,
-    pub device: Device,
-}
-
-pub struct EditArgs {
-    pub model: PathBuf,
-    pub contrastive_spans: Option<PathBuf>,
-    pub contrastive_pairs: Option<PathBuf>,
-    pub contrastive_text_pairs: Vec<ContrastiveTextPair>,
-    pub contrastive_records: Vec<LabeledContrastiveSpan>,
-    pub kv_axioms: Option<PathBuf>,
-    pub kv_axiom_records: Vec<KvAxiomRecord>,
-    pub load_cov: Option<PathBuf>,
-    pub nullspace_hp: NullSpaceHyperparams,
-    pub dense_nullspace: bool,
-    pub protect_spans: Option<PathBuf>,
-    pub no_default_protect_spans: bool,
-    pub protect_records: Option<Vec<LabeledContrastiveSpan>>,
-    pub layer: Option<usize>,
-    pub has_domain_buckets: bool,
-    pub min_domain_consistency: Option<f64>,
-    pub budget: usize,
-    pub top_cols: Option<usize>,
-    pub max_kl: f64,
-    pub max_cum_kl: f64,
-    pub edit_kind: EditKind,
-    pub target: TargetKind,
-    pub layer_chunk: usize,
-    pub corpus: Option<PathBuf>,
-    pub seed: u64,
-    pub out_dir: PathBuf,
-    pub save_checkpoint: Option<PathBuf>,
-    pub session_state: Option<PathBuf>,
-    pub wsp_patch: Option<PathBuf>,
-    pub allow_routed_experts: bool,
-    pub routed_experts_only: bool,
     pub save_gguf: Option<PathBuf>,
     pub copy_shards: bool,
     pub low_mem: bool,
@@ -314,207 +278,167 @@ fn load_text_pairs_or_die(flag: &str, path: &std::path::Path) -> Vec<Contrastive
     }
 }
 
-fn parse_edit(args: &[String]) -> EditArgs {
-    let mut model: Option<PathBuf> = None;
-    let mut contrastive_spans: Option<PathBuf> = None;
-    let mut contrastive_pairs: Option<PathBuf> = None;
-    let mut kv_axioms: Option<PathBuf> = None;
-    let mut load_cov: Option<PathBuf> = None;
-    let mut nullspace_hp = NullSpaceHyperparams {
-        lambda_null: DEFAULT_NULL_LAMBDA,
-        lambda2: DEFAULT_RIDGE_LAMBDA,
-        lambda_prev: DEFAULT_PREV_LAMBDA,
-    };
-    let mut dense_nullspace = false;
-    let mut protect_spans: Option<PathBuf> = None;
-    let mut no_default_protect_spans = false;
-    let mut layer: Option<usize> = None;
-    let mut min_domain_consistency: Option<f64> = None;
-    let mut budget: usize = 25;
-    let mut top_cols: Option<usize> = None;
-    let mut max_kl: f64 = 0.08;
-    let mut max_cum_kl: Option<f64> = None;
-    let mut edit_kind = EditKind::Project;
-    let mut target = TargetKind::Auto;
-    let mut layer_chunk: usize = 2;
-    let mut corpus: Option<PathBuf> = None;
-    let mut seed: u64 = 0;
-    let mut out_dir = PathBuf::from(".");
-    let mut save_checkpoint: Option<PathBuf> = None;
-    let mut session_state: Option<PathBuf> = None;
-    let mut wsp_patch: Option<PathBuf> = None;
-    let mut allow_routed_experts = false;
-    let mut routed_experts_only = false;
-    let mut seen_target = false;
-    let mut save_gguf: Option<PathBuf> = None;
-    let mut copy_shards = false;
-    let mut low_mem = false;
-    let mut device = Device::Gpu;
-
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                println!("{HELP}");
-                std::process::exit(0);
-            }
-            "--model" => model = Some(PathBuf::from(next_val(&mut it, "--model"))),
-            "--contrastive-spans" => {
-                contrastive_spans = Some(PathBuf::from(next_val(&mut it, "--contrastive-spans")));
-            }
-            "--contrastive-pairs" => {
-                contrastive_pairs = Some(PathBuf::from(next_val(&mut it, "--contrastive-pairs")));
-            }
-            "--kv-axioms" => {
-                kv_axioms = Some(PathBuf::from(next_val(&mut it, "--kv-axioms")));
-            }
-            "--load-cov" => {
-                load_cov = Some(PathBuf::from(next_val(&mut it, "--load-cov")));
-            }
-            "--null-lambda" => {
-                nullspace_hp.lambda_null = next_val(&mut it, "--null-lambda").parse().unwrap_or(f64::NAN);
-            }
-            "--ridge-lambda" => {
-                nullspace_hp.lambda2 = next_val(&mut it, "--ridge-lambda").parse().unwrap_or(f64::NAN);
-            }
-            "--prev-lambda" => {
-                nullspace_hp.lambda_prev = next_val(&mut it, "--prev-lambda").parse().unwrap_or(f64::NAN);
-            }
-            "--dense-nullspace" => dense_nullspace = true,
-            "--protect-spans" => {
-                protect_spans = Some(PathBuf::from(next_val(&mut it, "--protect-spans")));
-            }
-            "--no-default-protect-spans" => no_default_protect_spans = true,
-            "--layer" => {
-                let raw = next_val(&mut it, "--layer");
-                let l: usize = raw.parse().unwrap_or_else(|_| {
-                    die_usage(&format!("--layer must be a non-negative integer, got {raw:?}"))
-                });
-                layer = Some(l);
-            }
-            "--min-domain-consistency" => {
-                let raw = next_val(&mut it, "--min-domain-consistency");
-                let f: f64 = raw.parse().unwrap_or_else(|_| {
-                    die_usage(&format!(
-                        "--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}"
-                    ))
-                });
-                if !f.is_finite() || !(0.0..=1.0).contains(&f) {
-                    die_usage(&format!(
-                        "--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}"
-                    ));
-                }
-                min_domain_consistency = Some(f);
-            }
-            "--budget" => {
-                let raw = next_val(&mut it, "--budget");
-                let b: usize = raw.parse().unwrap_or_else(|_| {
-                    die_usage(&format!("--budget must be in 10..=2000, got {raw:?}"))
-                });
-                if !(10..=2000).contains(&b) {
-                    die_usage(&format!("--budget must be in 10..=2000, got {raw:?}"));
-                }
-                budget = b;
-            }
-            "--top-cols" => {
-                let raw = next_val(&mut it, "--top-cols");
-                let n: usize = raw.parse().unwrap_or_else(|_| {
-                    die_usage(&format!("--top-cols must be >= 1, got {raw:?}"))
-                });
-                if n == 0 {
-                    die_usage("--top-cols must be >= 1, got 0");
-                }
-                top_cols = Some(n);
-            }
-            "--max-kl" => {
-                let raw = next_val(&mut it, "--max-kl");
-                let f: f64 = raw.parse().unwrap_or_else(|_| {
-                    die_usage(&format!("--max-kl must be finite >= 0, got {raw:?}"))
-                });
-                if !f.is_finite() || f < 0.0 {
-                    die_usage(&format!("--max-kl must be finite >= 0, got {raw:?}"));
-                }
-                max_kl = f;
-            }
-            "--max-cum-kl" => {
-                let raw = next_val(&mut it, "--max-cum-kl");
-                let f: f64 = raw.parse().unwrap_or_else(|_| {
-                    die_usage(&format!("--max-cum-kl must be finite >= 0, got {raw:?}"))
-                });
-                if !f.is_finite() || f < 0.0 {
-                    die_usage(&format!("--max-cum-kl must be finite >= 0, got {raw:?}"));
-                }
-                max_cum_kl = Some(f);
-            }
-            "--edit-kind" => {
-                let raw = next_val(&mut it, "--edit-kind");
-                edit_kind = match raw {
-                    "project" => EditKind::Project,
-                    "scale" => EditKind::Scale,
-                    other => {
-                        die_usage(&format!("--edit-kind must be project or scale, got {other:?}"))
-                    }
-                };
-            }
-            "--targets" | "--target" => {
-                if seen_target { die_usage("wsp: specify --targets only once"); }
-                seen_target = true;
-                let raw = next_val(&mut it, arg);
-                target = match raw {
-                    "routed-experts" => {
-                        routed_experts_only = true;
-                        TargetKind::Moe
-                    }
-                    "dense" => TargetKind::Dense,
-                    "attention" => TargetKind::Attention,
-                    "moe" => TargetKind::Moe,
-                    "auto" => TargetKind::Auto,
-                    other => die_usage(&format!(
-                        "--target must be routed-experts|dense|attention|moe|auto, got {other:?}"
-                    )),
-                };
-            }
-            "--layer-chunk" => {
-                let raw = next_val(&mut it, "--layer-chunk");
-                let n: usize = raw.parse().unwrap_or_else(|_| {
-                    die_usage(&format!("--layer-chunk must be >= 1, got {raw:?}"))
-                });
-                if n == 0 {
-                    die_usage("--layer-chunk must be >= 1, got 0");
-                }
-                layer_chunk = n;
-            }
-            "--corpus" => corpus = Some(PathBuf::from(next_val(&mut it, "--corpus"))),
-            "--seed" => {
-                let raw = next_val(&mut it, "--seed");
-                seed = raw
-                    .parse()
-                    .unwrap_or_else(|_| die_usage(&format!("--seed must be a u64, got {raw:?}")));
-            }
-            "--out" => out_dir = PathBuf::from(next_val(&mut it, "--out")),
-            "--save-checkpoint" => {
-                save_checkpoint = Some(PathBuf::from(next_val(&mut it, "--save-checkpoint")));
-            }
-            "--session-state" => {
-                session_state = Some(PathBuf::from(next_val(&mut it, "--session-state")));
-            }
-            "--wsp-patch" => {
-                wsp_patch = Some(PathBuf::from(next_val(&mut it, "--wsp-patch")));
-            }
-            "--allow-routed-experts" => allow_routed_experts = true,
-            "--save-gguf" => {
-                save_gguf = Some(PathBuf::from(next_val(&mut it, "--save-gguf")));
-            }
-            "--copy-shards" => copy_shards = true,
-            "--low-mem" => low_mem = true,
-            "--cpu" => device = Device::Cpu,
-            other => die_usage(&format!("unknown option {other:?}")),
+impl Default for EditArgs {
+    fn default() -> Self {
+        Self {
+            model: PathBuf::new(),
+            contrastive_spans: None,
+            contrastive_pairs: None,
+            contrastive_text_pairs: Vec::new(),
+            contrastive_records: Vec::new(),
+            kv_axioms: None,
+            kv_axiom_records: Vec::new(),
+            load_cov: None,
+            nullspace_hp: NullSpaceHyperparams {
+                lambda_null: DEFAULT_NULL_LAMBDA,
+                lambda2: DEFAULT_RIDGE_LAMBDA,
+                lambda_prev: DEFAULT_PREV_LAMBDA,
+            },
+            dense_nullspace: false,
+            protect_spans: None,
+            no_default_protect_spans: false,
+            protect_records: None,
+            layer: None,
+            has_domain_buckets: false,
+            min_domain_consistency: None,
+            budget: 25,
+            allow_looped_layer: false,
+            strict_budget: false,
+            top_cols: None,
+            max_kl: 0.08,
+            max_cum_kl: 0.08,
+            edit_kind: EditKind::Project,
+            target: TargetKind::Auto,
+            layer_chunk: 2,
+            corpus: None,
+            seed: 0,
+            out_dir: PathBuf::from("."),
+            save_checkpoint: None,
+            session_state: None,
+            wsp_patch: None,
+            allow_routed_experts: false,
+            routed_experts_only: false,
+            save_gguf: None,
+            copy_shards: false,
+            low_mem: false,
+            device: Device::Gpu,
         }
     }
+}
 
-    let Some(model) = model else {
-        die_usage("edit requires --model and --contrastive-spans");
-    };
+fn parse_edit_guard_or_output(
+    arg: &str,
+    it: &mut std::slice::Iter<'_, String>,
+    parsed: &mut EditArgs,
+    seen_target: &mut bool,
+    max_cum_kl: &mut Option<f64>,
+) {
+    match arg {
+        "--max-kl" => {
+            let raw = next_val(it, "--max-kl");
+            let f: f64 = raw.parse().unwrap_or_else(|_| {
+                die_usage(&format!("--max-kl must be finite >= 0, got {raw:?}"))
+            });
+            if !f.is_finite() || f < 0.0 {
+                die_usage(&format!("--max-kl must be finite >= 0, got {raw:?}"));
+            }
+            parsed.max_kl = f;
+        }
+        "--max-cum-kl" => {
+            let raw = next_val(it, "--max-cum-kl");
+            let f: f64 = raw.parse().unwrap_or_else(|_| {
+                die_usage(&format!("--max-cum-kl must be finite >= 0, got {raw:?}"))
+            });
+            if !f.is_finite() || f < 0.0 {
+                die_usage(&format!("--max-cum-kl must be finite >= 0, got {raw:?}"));
+            }
+            *max_cum_kl = Some(f);
+        }
+        "--edit-kind" => {
+            let raw = next_val(it, "--edit-kind");
+            parsed.edit_kind = match raw {
+                "project" => EditKind::Project,
+                "scale" => EditKind::Scale,
+                other => {
+                    die_usage(&format!("--edit-kind must be project or scale, got {other:?}"))
+                }
+            };
+        }
+        "--targets" | "--target" => {
+            if *seen_target { die_usage("wsp: specify --targets only once"); }
+            *seen_target = true;
+            let raw = next_val(it, arg);
+            parsed.target = match raw {
+                "routed-experts" => {
+                    parsed.routed_experts_only = true;
+                    TargetKind::Moe
+                }
+                "dense" => TargetKind::Dense,
+                "attention" => TargetKind::Attention,
+                "moe" => TargetKind::Moe,
+                "auto" => TargetKind::Auto,
+                other => die_usage(&format!(
+                    "--target must be routed-experts|dense|attention|moe|auto, got {other:?}"
+                )),
+            };
+        }
+        "--layer-chunk" => {
+            let raw = next_val(it, "--layer-chunk");
+            let n: usize = raw.parse().unwrap_or_else(|_| {
+                die_usage(&format!("--layer-chunk must be >= 1, got {raw:?}"))
+            });
+            if n == 0 {
+                die_usage("--layer-chunk must be >= 1, got 0");
+            }
+            parsed.layer_chunk = n;
+        }
+        "--corpus" => parsed.corpus = Some(PathBuf::from(next_val(it, "--corpus"))),
+        "--seed" => {
+            let raw = next_val(it, "--seed");
+            parsed.seed = raw
+                .parse()
+                .unwrap_or_else(|_| die_usage(&format!("--seed must be a u64, got {raw:?}")));
+        }
+        "--out" => parsed.out_dir = PathBuf::from(next_val(it, "--out")),
+        "--save-checkpoint" => {
+            parsed.save_checkpoint = Some(PathBuf::from(next_val(it, "--save-checkpoint")));
+        }
+        "--session-state" => {
+            parsed.session_state = Some(PathBuf::from(next_val(it, "--session-state")));
+        }
+        "--wsp-patch" => {
+            parsed.wsp_patch = Some(PathBuf::from(next_val(it, "--wsp-patch")));
+        }
+        "--allow-routed-experts" => parsed.allow_routed_experts = true,
+        "--save-gguf" => {
+            parsed.save_gguf = Some(PathBuf::from(next_val(it, "--save-gguf")));
+        }
+        "--copy-shards" => parsed.copy_shards = true,
+        "--low-mem" => parsed.low_mem = true,
+        other => die_usage(&format!("unknown option {other:?}")),
+    }
+}
+
+fn finish_edit_args(mut args: EditArgs, max_cum_kl: Option<f64>) -> EditArgs {
+    let EditArgs {
+        model,
+        contrastive_spans,
+        contrastive_pairs,
+        kv_axioms,
+        load_cov,
+        nullspace_hp,
+        protect_spans,
+        min_domain_consistency,
+        max_kl,
+        corpus,
+        out_dir,
+        save_checkpoint,
+        session_state,
+        wsp_patch,
+        save_gguf,
+        copy_shards,
+        ..
+    } = &args;
     if let Err(e) = nullspace_hp.validate() {
         die_usage(&e.to_string());
     }
@@ -582,21 +506,21 @@ fn parse_edit(args: &[String]) -> EditArgs {
         }
     }
     if wsp_patch.is_some()
-        && !is_gguf_path(&model)
-        && let Err(e) = check_wsp_patch_model_path(&model)
+        && !is_gguf_path(model)
+        && let Err(e) = check_wsp_patch_model_path(model)
     {
         match e {
             Error::Unsupported(msg) => die_usage(&msg),
             other => die_usage(&other.to_string()),
         }
     }
-    if save_gguf.is_some() && (save_checkpoint.is_some() || copy_shards) {
+    if save_gguf.is_some() && (save_checkpoint.is_some() || *copy_shards) {
         die_usage("--save-gguf cannot be combined with --save-checkpoint or --copy-shards");
     }
-    if save_gguf.is_some() && !is_gguf_path(&model) {
+    if save_gguf.is_some() && !is_gguf_path(model) {
         die_usage("--save-gguf requires a .gguf --model input");
     }
-    if save_checkpoint.is_some() && !is_gguf_path(&model) && is_quantized_or_mixed_hf_dir(&model) {
+    if save_checkpoint.is_some() && !is_gguf_path(model) && is_quantized_or_mixed_hf_dir(model) {
         die_usage(MIXED_HF_SAVE_CHECKPOINT_ERR);
     }
     let contrastive_records = contrastive_spans
@@ -635,45 +559,14 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let protect_records = protect_spans
         .as_ref()
         .map(|p| load_spans_or_die("--protect-spans", p));
-    let max_cum_kl = w0_guards::resolve_max_cum_kl(max_kl, max_cum_kl);
+    args.max_cum_kl = w0_guards::resolve_max_cum_kl(*max_kl, max_cum_kl);
 
-    EditArgs {
-        model,
-        contrastive_spans,
-        contrastive_pairs,
-        contrastive_text_pairs,
-        contrastive_records,
-        kv_axioms,
-        kv_axiom_records,
-        load_cov,
-        nullspace_hp,
-        dense_nullspace,
-        protect_spans,
-        no_default_protect_spans,
-        protect_records,
-        layer,
-        has_domain_buckets,
-        min_domain_consistency,
-        budget,
-        top_cols,
-        max_kl,
-        max_cum_kl,
-        edit_kind,
-        target,
-        layer_chunk,
-        corpus,
-        seed,
-        out_dir,
-        save_checkpoint,
-        session_state,
-        wsp_patch,
-        allow_routed_experts,
-        routed_experts_only,
-        save_gguf,
-        copy_shards,
-        low_mem,
-        device,
-    }
+    args.contrastive_records = contrastive_records;
+    args.contrastive_text_pairs = contrastive_text_pairs;
+    args.kv_axiom_records = kv_axiom_records;
+    args.has_domain_buckets = has_domain_buckets;
+    args.protect_records = protect_records;
+    args
 }
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
@@ -709,7 +602,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             edit_nullspace::map_path1_cli_err(auto_deloop::run(&parsed, &offload))
         }
         "edit" => {
-            let mut parsed = parse_edit(&filtered);
+            let mut parsed = parse_edit_args(&filtered);
             edit_nullspace::map_path1_cli_err(edit::run(&mut parsed, &offload))
         }
         "build-cov" => {

@@ -191,7 +191,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         let dt = ts.elapsed().as_secs_f64();
         total_rows += rows;
         eprintln!(
-            "step {s:4}  rows {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} rows/s",
+            "step {s:4}  toks {rows:5}  targets {:5}  lr {:8.2e}  loss {:8.4}  grad_norm {:8.4}  {:6.0} ms  {:6.0} tok/s",
             st.targets,
             step_lr,
             st.loss,
@@ -203,7 +203,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let total = t1.elapsed().as_secs_f64();
     let rps = if total > 0.0 { total_rows as f64 / total } else { 0.0 };
     eprintln!(
-        "{steps} steps ({batch} x {accum} sequences each) in {total:.2} s, {rps:.0} computed rows/s; peak live buffers {:.0} MiB",
+        "{steps} steps ({batch} x {accum} sequences each) in {total:.2} s, {rps:.0} computed tok/s; peak live buffers {:.0} MiB",
         rustymetal::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );
     // Free f32 masters and AdamW m/v states before streaming the checkpoint to disk

@@ -663,7 +663,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let total = t1.elapsed().as_secs_f64();
     eprintln!(
-        "{steps} preference steps in {total:.2} s ({:.0} forward rows/s); peak live buffers {:.0} MiB",
+        "{steps} preference steps in {total:.2} s ({:.0} forward tok/s); peak live buffers {:.0} MiB",
         total_rows as f64 / total.max(1e-9),
         rustymetal::alloc::peak_bytes() as f64 / (1u64 << 20) as f64
     );

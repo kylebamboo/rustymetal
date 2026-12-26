@@ -9,6 +9,7 @@ use super::w0_guards::{
     capture_kv_axioms_kl_baselines, check_dual_kl_and_nll, check_dual_moe_router, check_dual_ppl,
     preflight_kv_axioms, refresh_kv_axioms_step_baselines,
 };
+use super::edit_preflight::ProbeCoverage;
 use super::TargetKind;
 use rustymetal::moe::Experts;
 use rustymetal::nn::{FeedForward, Linear, LlamaModel};
@@ -21,7 +22,7 @@ use rustymetal::wsp::{
     solve_regime2_woodbury_t0,
 };
 use rustymetal::{Dtype, Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub fn validate_token_vocab(records: &[LabeledContrastiveSpan], vocab_size: usize) -> Result<()> {
@@ -47,6 +48,10 @@ pub fn validate_token_vocab(records: &[LabeledContrastiveSpan], vocab_size: usiz
 }
 
 /// Mine `mean(h_neg) - mean(h_pos)` at `target_layer` across up to `max_records` labeled records.
+pub(super) fn residual_probe_cost(rec: &LabeledContrastiveSpan, qwen4_protect: bool) -> usize {
+    1 + usize::from(rec.is_paired()) + 2 * usize::from(qwen4_protect)
+}
+
 pub fn mine_residual_direction_t0(
     model: &LlamaModel,
     records: &[LabeledContrastiveSpan],
@@ -55,7 +60,11 @@ pub fn mine_residual_direction_t0(
     max_records: usize,
     protected_target: Option<TargetKind>,
 ) -> Result<(Option<Vec<f64>>, usize)> {
-    let mined = mine_labeled_contrastive_spans(records, &MineConfig::default())?;
+    let cfg = MineConfig {
+        max_query_positions: MineConfig::default().max_query_positions.max(max_records),
+        ..MineConfig::default()
+    };
+    let mined = mine_labeled_contrastive_spans(records, &cfg)?;
     let d = model.config.hidden_size;
     let mut sum_neg = vec![0.0_f64; d];
     let mut sum_pos = vec![0.0_f64; d];
@@ -64,9 +73,9 @@ pub fn mine_residual_direction_t0(
     let protected_target = protected_target.filter(|_| model.qwen4.is_some());
     let mut protected_records = Vec::new();
 
-    for rq in mined.queries.iter().take(max_records.max(1)) {
+    for rq in mined.queries.iter().take(max_records) {
         let rec = &records[rq.rollout_idx];
-        let cost = if rec.is_paired() { 2 } else { 1 } + 2 * usize::from(protected_target.is_some());
+        let cost = residual_probe_cost(rec, protected_target.is_some());
         if !budget.take(cost) {
             break;
         }
@@ -314,6 +323,53 @@ pub fn select_top_key_cols(k1: &[f64], d_ff: usize, rank: usize, top_cols: usize
     cols
 }
 
+type AxiomGroups<'a> = BTreeMap<(usize, Option<usize>), Vec<&'a KvAxiomRecord>>;
+
+fn group_kv_axioms(axioms: &[KvAxiomRecord]) -> AxiomGroups<'_> {
+    let mut groups: AxiomGroups = BTreeMap::new();
+    for ax in axioms {
+        groups.entry((ax.layer, ax.expert)).or_default().push(ax);
+    }
+    groups
+}
+
+fn axiom_probe_cost(ax: &KvAxiomRecord) -> usize {
+    1 + 2 * usize::from(ax.v_delta_f64.is_none())
+}
+
+pub(super) fn kv_probe_coverage(
+    axioms: &[KvAxiomRecord], budget: usize, prior: bool, has_corpus: bool,
+    has_router: impl Fn(usize) -> bool,
+) -> ProbeCoverage {
+    let groups = group_kv_axioms(axioms);
+    let kl = axioms.iter().map(|ax| (ax.prompt_tokens.as_slice(), ax.key_pos)).collect::<BTreeSet<_>>().len();
+    let baseline = kl + usize::from(has_corpus);
+    let stock_routers = if prior || groups.len() > 1 {
+        axioms.iter().filter(|ax| has_router(ax.layer))
+            .map(|ax| (ax.layer, ax.prompt_tokens.as_slice(), ax.key_pos))
+            .collect::<BTreeSet<_>>().len()
+    } else {
+        0
+    };
+    let mut spent = baseline + usize::from(prior) * baseline + stock_routers;
+    let mut kept = 0;
+    for (index, ((layer, _), records)) in groups.iter().enumerate() {
+        let routers = if has_router(*layer) {
+            records.iter().map(|ax| (ax.prompt_tokens.as_slice(), ax.key_pos)).collect::<BTreeSet<_>>().len()
+        } else {
+            0
+        };
+        spent += records.iter().map(|ax| axiom_probe_cost(ax)).sum::<usize>() + baseline + routers;
+        if spent <= budget {
+            kept += records.len();
+        }
+        if index + 1 < groups.len() {
+            spent += baseline; // Refresh step baselines if the group commits.
+        }
+    }
+    ProbeCoverage { protect: 0, edit: kept, total: axioms.len(), min_required: spent }
+}
+
 /// Run Regime-2 `--kv-axioms` closed-form Woodbury editing on `model` inside `session` with
 /// T0 KL / NLL drift / PPL / router guards and LIFO rollback (including `committed_keys`).
 #[allow(clippy::too_many_arguments)]
@@ -337,10 +393,7 @@ pub fn run_kv_axioms_edit(
 
     // Group axioms by (layer, expert) first so fresh multi-group runs anchor stock `W0`
     // baselines before group 0 mutates weights, while single-group runs take zero extra forwards.
-    let mut groups: BTreeMap<(usize, Option<usize>), Vec<&KvAxiomRecord>> = BTreeMap::new();
-    for ax in axioms {
-        groups.entry((ax.layer, ax.expert)).or_default().push(ax);
-    }
+    let groups = group_kv_axioms(axioms);
     let num_groups = groups.len();
 
     // Pin step (`W_{k-1}`) KL/NLL guard baselines across EVERY distinct `(prompt_tokens, key_pos)`.
@@ -399,7 +452,7 @@ pub fn run_kv_axioms_edit(
         let mut budget_ok = true;
 
         for (a, ax) in recs.iter().enumerate() {
-            let step_cost = 1 + if ax.v_delta_f64.is_none() { 2 } else { 0 };
+            let step_cost = axiom_probe_cost(ax);
             if !budget.take(step_cost) {
                 budget_ok = false;
                 break;

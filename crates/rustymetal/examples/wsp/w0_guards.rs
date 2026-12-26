@@ -11,6 +11,7 @@ use super::EditArgs;
 use rustymetal::inkling2::{check_inkling2_router_drift_worst_slot, probe_inkling2_router_only};
 use rustymetal::json::{self, Json};
 use rustymetal::nn::{FeedForward, LlamaModel};
+use rustymetal::wsp::miner::LabeledContrastiveSpan;
 use rustymetal::wsp::{
     CANONICAL_DOMAIN_BUCKETS, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, KvAxiomRecord,
     NullSpaceHyperparams, RouterDriftConfig, WeightEditSession, base_nll_drift_from_slices_t0,
@@ -257,7 +258,6 @@ pub struct W0ContrastiveBaseline {
     pub ppl_nll: Option<f64>,
     pub moe_router: Option<SparseRouterSeq>,
     pub inkling2_routers: Vec<RouterAnchorSnapshot>,
-    pub forwards_used: usize,
 }
 
 impl W0ContrastiveBaseline {
@@ -282,7 +282,6 @@ pub fn capture_w0_contrastive_baseline(
     corpus_ids: Option<&[u32]>,
     budget: &mut Budget,
 ) -> Result<Option<W0ContrastiveBaseline>> {
-    let used_before = budget.used;
     let ref_rec = &args.contrastive_records[0];
     let kl_anchor = ref_rec.kl_anchor();
     if !budget.take(1) {
@@ -302,30 +301,7 @@ pub fn capture_w0_contrastive_baseline(
     let mut moe_router = None;
     let mut inkling2_routers: Vec<RouterAnchorSnapshot> = Vec::new();
     if model.inkling2.is_some() {
-        let mut anchor_indices = vec![0usize];
-        if args.has_domain_buckets {
-            let bucket_refs: Vec<Option<&str>> = args
-                .contrastive_records
-                .iter()
-                .map(|r| r.domain_bucket.as_deref())
-                .collect();
-            let rr = select_round_robin_bucket_indices(&bucket_refs, 1)?;
-            if let Some(&first_rr) = rr.first()
-                && first_rr != 0
-            {
-                anchor_indices.push(first_rr);
-            }
-        }
-        for ri in anchor_indices {
-            let rec = &args.contrastive_records[ri];
-            let neg_pos = bounded_positions(rec.neg_span.0, rec.neg_span.1);
-            if neg_pos.is_empty()
-                || inkling2_routers
-                    .iter()
-                    .any(|a| a.seq.as_slice() == rec.neg_tokens() && a.positions == neg_pos)
-            {
-                continue;
-            }
+        for (rec, neg_pos) in inkling2_w0_anchors(args)? {
             if !budget.take(1) {
                 return Ok(None);
             }
@@ -359,7 +335,6 @@ pub fn capture_w0_contrastive_baseline(
         ppl_nll,
         moe_router,
         inkling2_routers,
-        forwards_used: budget.used.saturating_sub(used_before),
     }))
 }
 
@@ -587,6 +562,34 @@ impl W0Baseline {
     }
 }
 
+pub(super) fn has_prior_edits(args: &EditArgs) -> bool {
+    args.wsp_patch.as_deref().is_some_and(Path::exists)
+        || args.session_state.as_deref().is_some_and(Path::exists)
+}
+
+pub(super) fn inkling2_w0_anchors(args: &EditArgs) -> Result<Vec<(&LabeledContrastiveSpan, Vec<usize>)>> {
+    let records = &args.contrastive_records;
+    let anchor = |i: usize| {
+        let record = &records[i];
+        (record, bounded_positions(record.neg_span.0, record.neg_span.1))
+    };
+    let primary = anchor(0);
+    let mut anchors = Vec::new();
+    if args.has_domain_buckets {
+        let buckets: Vec<_> = records.iter().map(|r| r.domain_bucket.as_deref()).collect();
+        if let Some(&i) = select_round_robin_bucket_indices(&buckets, 1)?.first() {
+            let other = anchor(i);
+            if !other.1.is_empty() && (other.0.neg_tokens() != primary.0.neg_tokens() || other.1 != primary.1) {
+                anchors.push(other);
+            }
+        }
+    }
+    if !primary.1.is_empty() {
+        anchors.insert(0, primary);
+    }
+    Ok(anchors)
+}
+
 /// Capture stock `W0` baselines BEFORE replaying prior `--session-state` or `--wsp-patch`.
 /// Runs zero forward passes when neither an existing `--session-state` nor an existing
 /// `--wsp-patch` is present.
@@ -597,9 +600,7 @@ pub fn capture_w0_baseline_if_prior(
     corpus_ids: Option<&[u32]>,
     budget: &mut Budget,
 ) -> Result<W0Baseline> {
-    let has_prior_edits = args.wsp_patch.as_deref().is_some_and(Path::exists)
-        || args.session_state.as_deref().is_some_and(Path::exists);
-    if !has_prior_edits {
+    if !has_prior_edits(args) {
         return Ok(W0Baseline::None);
     }
     if !args.kv_axiom_records.is_empty() {

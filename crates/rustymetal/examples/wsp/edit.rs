@@ -6,21 +6,22 @@
 
 use super::common::{
     Budget, bounded_positions, effective_vocab_size, eval_kl_and_nlls, eval_mean_nll,
-    export_edited_outputs, extract_router_sparse, is_gguf_path, load_wsp_model, mean_vec_f64,
+    cap_model_pool, check_edit_header, contrastive_probe_coverage, export_edited_outputs, extract_router_sparse, is_gguf_path, mean_vec_f64, open_wsp_model,
     physical_num_layers, resolve_target_and_top_cols, resolve_target_layer,
     scoped_detach_for_target,
 };
 use super::edit_nullspace::{
-    build_regime1_low_rank_op, mine_residual_direction_t0, run_kv_axioms_edit,
+    build_regime1_low_rank_op, kv_probe_coverage, mine_residual_direction_t0, run_kv_axioms_edit,
     validate_token_vocab,
 };
+use super::edit_preflight::{check_looped_layer_preflight, check_probe_budget};
 use super::inkling2_driver::{
-    INKLING2_PROJECT_ALPHAS, INKLING2_SCALE_GRID, build_inkling2_candidates_multirecord,
+    build_inkling2_candidates_multirecord,
     seed_inkling2_protect_multirecord, sweep_inkling2_candidates,
 };
 use super::w0_guards::{
     DualGuardMetrics, build_edit_report_json, capture_w0_baseline_if_prior,
-    check_dual_kl_and_nll, check_dual_moe_router, check_dual_ppl,
+    check_dual_kl_and_nll, check_dual_moe_router, check_dual_ppl, has_prior_edits, layer_has_moe_router,
 };
 use super::{EditArgs, EditKind, TargetKind};
 use rustymetal::finetune::export::check_patched_export_dirs;
@@ -40,9 +41,6 @@ const PROJECT_ALPHAS_PRENORM: &[f32] = &[1.0, 0.7, 0.5, 0.25, 0.1];
 const SCALE_GRID: &[f32] = &[0.5, 0.75, 0.25, 0.0];
 
 pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -> Result<()> {
-    if args.low_mem {
-        rustymetal::alloc::set_max_cached_bytes(256 << 20);
-    }
     if let Some(ckpt_dir) = &args.save_checkpoint {
         if is_gguf_path(&args.model) {
             return Err(Error::InvalidArgument(
@@ -52,9 +50,22 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
         let _ = check_patched_export_dirs(&args.model, ckpt_dir)?;
     }
 
+    check_edit_header(args, offload)?;
+    if args.low_mem {
+        rustymetal::alloc::set_max_cached_bytes(256 << 20);
+    }
     let need_tok = args.corpus.is_some() || args.contrastive_pairs.is_some();
     super::common::check_gguf_wsp_patch(&args.model, args.wsp_patch.as_deref(), offload);
-    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, need_tok, offload)?;
+    let (mut model, tok_opt) = open_wsp_model(&args.model, args.device, need_tok, offload)?;
+    let num_layers = physical_num_layers(&model);
+    let loop_cfg = model.inkling2.as_ref().and_then(|ink| ink.config.loop_cfg.as_ref());
+    let loops = model.nanbeige.map_or(1, |nb| nb.loops);
+    if let Some(warning) = check_looped_layer_preflight(
+        None, loops, args.layer.unwrap_or(num_layers / 2), num_layers, args.allow_looped_layer,
+    )? {
+        eprintln!("{warning}");
+    }
+    rustymetal::wsp::check_wsp_supported(&model)?;
     if args.save_gguf.is_some() && model.qwen4.is_some() {
         return Err(Error::Unsupported("wsp: merged Qwen4 GGUF export is not supported".into()));
     }
@@ -73,7 +84,6 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
             args.protect_records = Some(tokenize_default_protect_spans(tok)?);
         }
     }
-    let num_layers = physical_num_layers(&model);
     if args.layer_chunk == 0 || args.layer_chunk > num_layers {
         return Err(Error::InvalidArgument(format!(
             "--layer-chunk {} must be in 1..={num_layers}",
@@ -83,24 +93,10 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
     let (eff_target, eff_top_cols) =
         resolve_target_and_top_cols(&model, args.target, args.top_cols)?;
     let target_layer = resolve_target_layer(&model, args.layer, eff_target)?;
-    let _ = scoped_detach_for_target(&mut model, target_layer, eff_target)?;
-    if !args.kv_axiom_records.is_empty() {
-        let mut kv_layers: Vec<usize> = args
-            .kv_axiom_records
-            .iter()
-            .map(|r| r.layer)
-            .filter(|&l| l < num_layers)
-            .collect();
-        kv_layers.sort_unstable();
-        kv_layers.dedup();
-        if !kv_layers.is_empty() {
-            let _ = rustymetal::wsp::detach_mapped_float_wsp_targets_for(
-                &mut model,
-                Some(&kv_layers),
-                false,
-                true,
-            )?;
-        }
+    if let Some(warning) = check_looped_layer_preflight(
+        loop_cfg, 1, target_layer, num_layers, args.allow_looped_layer,
+    )? {
+        eprintln!("{warning}");
     }
 
     let v_eff = effective_vocab_size(&model);
@@ -158,6 +154,40 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
         }
         _ => None,
     };
+
+    let coverage = if args.kv_axiom_records.is_empty() {
+        contrastive_probe_coverage(
+            args, model.inkling2.is_some(), model.qwen4.is_some(),
+            layer_has_moe_router(&model, target_layer), eff_target == TargetKind::Attention,
+            corpus_ids.is_some(),
+        )?
+    } else {
+        kv_probe_coverage(
+            &args.kv_axiom_records, args.budget, has_prior_edits(args), corpus_ids.is_some(),
+            |layer| layer_has_moe_router(&model, layer),
+        )
+    };
+    check_probe_budget(args.budget, &coverage, args.strict_budget, |warning| eprintln!("{warning}"))?;
+    cap_model_pool(args.device);
+    let _ = scoped_detach_for_target(&mut model, target_layer, eff_target)?;
+    if !args.kv_axiom_records.is_empty() {
+        let mut kv_layers: Vec<usize> = args
+            .kv_axiom_records
+            .iter()
+            .map(|r| r.layer)
+            .filter(|&l| l < num_layers)
+            .collect();
+        kv_layers.sort_unstable();
+        kv_layers.dedup();
+        if !kv_layers.is_empty() {
+            let _ = rustymetal::wsp::detach_mapped_float_wsp_targets_for(
+                &mut model,
+                Some(&kv_layers),
+                false,
+                true,
+            )?;
+        }
+    }
 
     let mut budget = Budget::new(args.budget);
     let w0_baseline = capture_w0_baseline_if_prior(
@@ -229,6 +259,8 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
             w0_baseline.kv_axioms(),
             &mut budget,
         )?;
+    } else if coverage.edit == 0 {
+        // The complete probe and verification sequence for even one pair cannot fit.
     } else if model.inkling2.is_some() {
         let ref_rec = &args.contrastive_records[0];
         let kl_anchor = ref_rec.kl_anchor();
@@ -239,73 +271,18 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
             Some(c) if budget.take(1) => Some(eval_mean_nll(&model, c)?),
             _ => None,
         };
-        let alphas_len = match args.edit_kind {
-            EditKind::Project => INKLING2_PROJECT_ALPHAS.len(),
-            EditKind::Scale => INKLING2_SCALE_GRID.len(),
-        };
-        let has_corpus = usize::from(corpus_ids.is_some());
-        let is_paired = usize::from(ref_rec.is_paired());
-        let res_raw = alphas_len * (1 + is_paired + has_corpus);
-        let protect_total = args.protect_records.as_ref().map_or(0, Vec::len);
-        let contrastive_total = args.contrastive_records.len();
-
-        if let Some(prot_recs) = &args.protect_records
-            && !prot_recs.is_empty()
-        {
-            let rem = budget.remaining();
-            let res = res_raw.min(rem.saturating_sub(2));
-            let avail = rem.saturating_sub(res);
-            let max_prot = if avail >= 4 {
-                (avail / 4).max(1).min(prot_recs.len()).min((avail - 2) / 2)
-            } else {
-                0
-            };
-            if max_prot > 0 {
-                let (seeded, p_used) = seed_inkling2_protect_multirecord(
-                    &model,
-                    &mut session,
-                    prot_recs,
-                    max_prot,
-                    target_layer,
-                    eff_target,
-                    &mut budget,
-                )?;
-                protected_seeded += seeded;
-                protect_records_used = p_used;
-            }
+        if let Some(prot_recs) = &args.protect_records && coverage.protect > 0 {
+            (protected_seeded, protect_records_used) = seed_inkling2_protect_multirecord(
+                &model, &mut session, prot_recs, coverage.protect, target_layer, eff_target, &mut budget,
+            )?;
         }
-
-        let rem = budget.remaining();
-        let res = res_raw.min(rem.saturating_sub(2));
-        let avail = rem.saturating_sub(res);
-        let max_contrast = (avail / 2).min(contrastive_total);
-
-        let selected_indices: Vec<usize> = if max_contrast < contrastive_total {
-            let w0_fwds = w0_baseline.contrastive().map_or(0, |w| w.forwards_used);
-            let base_fwds = w0_fwds + 1 + has_corpus;
-            let needed = base_fwds
-                + res_raw
-                + (2 * protect_total + 2 * contrastive_total).max(4 * protect_total);
-            eprintln!(
-                "warning: wsp edit: --budget {} capped contrastive probing to {max_contrast}/{contrastive_total} records (pass --budget >= {needed} for full sweep)",
-                budget.max
-            );
-            if args.has_domain_buckets {
-                let bucket_refs: Vec<Option<&str>> = args
-                    .contrastive_records
-                    .iter()
-                    .map(|r| r.domain_bucket.as_deref())
-                    .collect();
-                let indices = select_round_robin_bucket_indices(&bucket_refs, max_contrast)?;
-                let sel_buckets: Vec<Option<&str>> =
-                    indices.iter().map(|&i| bucket_refs[i]).collect();
-                let _ = validate_domain_buckets(&sel_buckets)?;
-                indices
-            } else {
-                (0..max_contrast).collect()
-            }
+        let selected_indices = if args.has_domain_buckets && coverage.edit < args.contrastive_records.len() {
+            let buckets: Vec<_> = args.contrastive_records.iter().map(|r| r.domain_bucket.as_deref()).collect();
+            let indices = select_round_robin_bucket_indices(&buckets, coverage.edit)?;
+            let _ = validate_domain_buckets(&indices.iter().map(|&i| buckets[i]).collect::<Vec<_>>())?;
+            indices
         } else {
-            (0..contrastive_total).collect()
+            (0..coverage.edit).collect()
         };
 
         if let Some(build) = build_inkling2_candidates_multirecord(
@@ -357,11 +334,9 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
             None => None,
         };
         // 1. Optional `--protect-spans`: mine protected direction and seed layer-level FFN basis BEFORE locating.
-        if let Some(prot_recs) = &args.protect_records {
-            let cost = if model.qwen4.is_some() { 4 } else { 2 };
-            let max_prot = (budget.remaining().saturating_sub(4) / cost).max(1);
+        if let Some(prot_recs) = &args.protect_records && coverage.protect > 0 {
             let (d_opt, p_used) =
-                mine_residual_direction_t0(&model, prot_recs, target_layer, &mut budget, max_prot, Some(eff_target))?;
+                mine_residual_direction_t0(&model, prot_recs, target_layer, &mut budget, coverage.protect, Some(eff_target))?;
             protect_records_used = p_used;
             if let Some(d_prot) = d_opt {
                 session.seed_protected_ffn_direction(target_layer, &d_prot)?;
@@ -370,13 +345,12 @@ pub fn run(args: &mut EditArgs, offload: &rustymetal::offload::OffloadOptions) -
         }
 
         // 2. Mine contrastive residual direction & activation taps on primary span within budget.
-        let max_contrast = budget.remaining().saturating_sub(3).max(1);
         let (d_raw_opt, c_used) = mine_residual_direction_t0(
             &model,
             &args.contrastive_records,
             target_layer,
             &mut budget,
-            max_contrast,
+            coverage.edit,
             None,
         )?;
         contrastive_records_used = c_used;
