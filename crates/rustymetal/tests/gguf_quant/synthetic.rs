@@ -504,12 +504,12 @@ fn iq1_and_ternary_match_pinned_reference_dequantize() {
     }
 }
 
-/// The T1 fast matmul (`try_fast_gguf_matmul`) on the formats without T1 shaders falls back to
+/// The T1 fast matmul (`try_fast_gguf_matmul`) on the ternary formats falls back to
 /// the exact T2 kernels: bit-identical for decode and prefill row counts.
 #[test]
-fn fast_matmul_falls_back_exactly_for_iq1_and_ternary() {
+fn fast_matmul_falls_back_exactly_for_ternary() {
     let mut r = Rng::new(31);
-    for fmt in [GgufFormat::IQ1S, GgufFormat::IQ1M, GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
+    for fmt in [GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
         let (n, k) = (40, 512);
         let raw = crate::blocks::blocks(fmt, &mut r, n * k / 256, false);
         let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
