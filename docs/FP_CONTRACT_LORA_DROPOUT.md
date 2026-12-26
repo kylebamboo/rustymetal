@@ -60,7 +60,11 @@ dropout `(p, inv_keep, key)`:
 - **Backward:** standard reverse-mode VJP of `where`, `mul`, and `matmul` (dropped entries get
   zero cotangent; kept entries get `inv_keep`-scaled cotangent; `u` and `keep` are constants).
 - **Inference:** `LlamaModel::forward`, `generate_*`, and plain `lora::loss` / `batch_loss`
-  never apply dropout, matching PEFT's `inference_mode: true`.
+  never apply dropout, matching PEFT's `inference_mode: true`. Eval-only probes such as
+  `nn::inkling2_loop_depth_nlls` (`inkling2::forward_each_loop_depth_hidden`) additionally install
+  RAII `lora::dropout_eval_guard()` (`lora/adapter/layer.rs`) to force thread-local
+  `ACTIVE_DROPOUT` off even if invoked inside an active training dropout scope, restoring the
+  previous state on drop or unwind.
 - **`B = 0` identity:** even with active dropout, `x_drop` is finite whenever `|x| * inv_keep <= f32::MAX`,
   so `h @ neg(0)^T = +0` and `y == base` bit for bit (including `-0` preservation).
 - **Padded batches:** with `p > 0`, `uniform(key, [B, W, in])` indexes linearly across the

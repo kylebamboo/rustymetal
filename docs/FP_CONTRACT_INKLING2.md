@@ -357,3 +357,52 @@ scale:
    - `quantize --type f16|bf16|f32` calls the same converter with `text_only: false`, so a vision
      tower still needs `hf-to-gguf --text-only` (`quantize` has no `--text-only`). A quantised
      `--type` uses `HfSource::open` → `Conversion::plan` and does not take this planner.
+
+---
+
+## 9. Cacheless Eval-Only Per-Depth Loop Exit NLL Probe (`inkling2_loop_depth_nlls`)
+
+`rustymetal::nn::inkling2_loop_depth_nlls(model, tokens, mask)` (`nn/depth_probe.rs`), internal
+`inkling2::forward_each_loop_depth_hidden` (`inkling2/depth_probe.rs`), and the C11 entry point
+`rx_inkling2_loop_depth_nlls` (`crates/capi/src/models.rs`, `include/rustymetal.h`) evaluate
+next-token mean NLL across every loop exit `k = 1..=num_passes` of an `inkling2_loop` model in one
+cacheless, eval-only shared-prelude pass:
+
+1. **Shared-prelude single pass and intermediate-exit isolation:**
+   - Runs embedding + `tok_norm` and prelude layers `0..core_start` once (`cache = None`, `ck = false`),
+     saving `(prelude, prelude_blocks)`.
+   - For each pass `pass in 0..num_passes` (1-based depth `k = pass + 1`), runs core layers
+     `core_start..core_end` (with `pass > 0` resetting to `(prelude, prelude_blocks)` and building
+     cross-pass messages from `blocks[prelude_blocks.len() + 1..]`, logical slot `il = ip` on
+     `pass == 0` and `N_phys + (pass - 1) * (core_end - core_start) + (ip - core_start)` on `pass > 0`),
+     then runs `run_coda_and_output_mix` (`core_end..N_phys` + `output_res_query` depth mix + `[T, D]`
+     reshape) and scores/drops `hidden_k` before pass `k + 1` begins.
+   - Intermediate exits `k = 1..num_passes - 1` pass shallow-cloned `(cur.clone(), blocks.clone())`
+     into the coda so coda block pushes never mutate the `blocks` vector entering pass `k + 1`. The
+     final exit `k = num_passes` moves `(cur, blocks)` directly.
+2. **Eval-only, LoRA dropout isolation, and active overlays:**
+   - Installs RAII `lora::dropout_eval_guard()` (`lora/adapter/layer.rs`) to clear thread-local
+     `ACTIVE_DROPOUT` for the duration of the probe and restore the prior state on drop/unwind.
+   - Respects installed `model.adapter` and thread-local `ActiveAdapter` overrides (validated via
+     `model.check_active_adapter()`) as well as in-place WSP edits.
+3. **Chunked F32 NLL reduction and parity:**
+   - `tokens` has length `T >= 2` (`id < vocab_size_unpadded`); `mask` has length `T - 1`, aligned to
+     next-token targets `target[i] = tokens[i + 1]` predicted from hidden row `i` (`0 <= i < T - 1`).
+   - Slices `hidden_k[0..T - 1]` when every target is scored, or gathers the selected row indices
+     via `try_take_rows`, then streams rows through `LlamaModel::for_each_exact_logits_chunk`
+     (`<= 128` rows per chunk, always `MatmulImpl::Exact`).
+   - Each chunk computes `chunk_logits.try_astype(Dtype::F32)?.try_log_softmax(-1)?.try_take_along_last(&idx)?.try_neg()?`,
+     accumulates `sum_nll += f64::from(v)` in ascending scored-token order, and writes
+     `(sum_nll / (n_scored as f64)) as f32` to output index `k - 1`.
+   - Under `ExecMode::Exact` (the library/C11 default), every depth `k = 1..=num_passes` is `0-ULP`
+     `GPU == CPU` and matches a standalone `num_passes = k` cacheless `forward_hidden` +
+     `for_each_exact_logits_chunk` run. If the model is set to `ExecMode::Fast`, the decoder body
+     follows `model.exec_mode` while the output projection stays `MatmulImpl::Exact`; `k = num_passes`
+     still matches cacheless `forward_hidden` + `for_each_exact_logits_chunk` to `0 ULP`.
+4. **Fail-closed refusals:**
+   - `Error::Unsupported`: non-Inkling2 models, non-looped Inkling 2 (`loop_cfg == None`),
+     `num_passes == 0`, active gradient tracing (`grad::is_tracing()`), active Inkling 2 WSP probe
+     (`wsp_probe::is_active()`), active residual-stream steering (`model.steer.is_some()`), or
+     sequence length exceeding `u32::MAX`.
+   - `Error::InvalidArgument`: `tokens.len() < 2`, `mask.len() != tokens.len() - 1`, all-false mask
+     (`n_scored == 0`), or any token id `>= vocab_size_unpadded`.

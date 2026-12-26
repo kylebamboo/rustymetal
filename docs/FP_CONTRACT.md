@@ -470,7 +470,7 @@ multi-stream hyper-connections, lightning-indexer sparse attention, and N-gram p
 [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md). Llama 4 (`llama4` Scout / Maverick) iRoPE schedule and
 sigmoid pre-input MoE routing: [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md). Inkling 2 (`inkling2` /
 `inkling2_loop`, including `*_text` HF `model_type`s) looped MoE, relative-position + dynamic-sink attention, shortconv, block attention
-residuals, and the mixed-precision HF safetensors loader / streaming `hf-to-gguf` export (§8): [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Muse-Glimmer (`muse-glimmer`) 4-norm sandwich,
+residuals, mixed-precision HF safetensors loader / streaming `hf-to-gguf` export (§8), and cacheless eval-only per-depth loop exit NLL probe (§9): [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Muse-Glimmer (`muse-glimmer`) 4-norm sandwich,
 3:1 SWA + interleaved RoPE / NoPE schedule, pre-`o_proj` attention gate, and scaled softcapped logits / QLoRA:
 [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md). Gemma 4 (`gemma4`) owned `tanh`-GeGLU, heterogeneous
 5:1 SWA / global `k_eq_v` attention, proportional RoPE, parallel Dense + 128E MoE, SPM-BPE merge validation

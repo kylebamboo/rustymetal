@@ -22,6 +22,20 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   after each 16-weight activation dot in safe math (preserving IEEE `0.0 * NaN` and zero register
   spills across all 21 NVFP4 pipelines).
   [GGUF quantization contract](docs/fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs)
+- Inkling 2 Loop cacheless eval-only per-depth NLL probe
+  (`rustymetal::nn::inkling2_loop_depth_nlls`, C11 `rx_inkling2_loop_depth_nlls`): runs the
+  prelude once and evaluates chunked exact F32 mean next-token NLL across every loop exit
+  `k = 1..=num_passes`, respecting active LoRA adapters and in-place WSP edits while forcing
+  LoRA dropout off via RAII `lora::dropout_eval_guard()`.
+  [Inkling 2 contract](docs/FP_CONTRACT_INKLING2.md#9-cacheless-eval-only-per-depth-loop-exit-nll-probe-inkling2_loop_depth_nlls) ·
+  [LoRA dropout contract](docs/FP_CONTRACT_LORA_DROPOUT.md) ·
+  [C ABI](docs/capi.md#inkling-2-loop-depth-nll-probe)
+- Long-context code KV canary (`scripts/eval_kv_code_canary.py`, pure Python 3 stdlib:
+  `--dry-run` self-test and live `16K–64K` symbol-dense code Q&A, paired `2x2` logic flips,
+  RULER VT/CWE, and 3-hop trace quads over `none` / `tq4` / `tq-k4v2` / `tq-k3v2`) plus
+  `examples/kv_quality.rs` `--decision-tokens` (`pos >= 1024` decision vs bulk-syntax KL and
+  argmax agreement), `--json` reporting, and strict CLI argument validation.
+  [Diagnostic tools](docs/CLI_REFERENCE.md#52-benchmark--diagnostic-tools-rustymetal-subcommand--examples)
 - Low-rank Trace-Gram delta norm telemetry (`max_frob`, `rms_frob`, `clamped`) and
   optional symmetric clamping (`--max-lora-frob X`, `--max-lora-frob-mode abs|rms`) on
   `lora-train` and `dpo-train` (`LoraTrainer` / `DpoTrainer` `with_delta_norm_clamp`,
