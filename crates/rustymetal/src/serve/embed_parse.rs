@@ -7,6 +7,7 @@ use super::engine::{AudioFront, VisionFront};
 use super::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES, image_bytes_from_url};
 use crate::audio::{MAX_AUDIO_CLIPS_PER_REQUEST, audio_bytes_from_data_uri, audio_bytes_from_input_audio};
 use crate::embed::{MediaSpan, concat_frame_embeds, expand_media_placeholders};
+use crate::image::{self, Format};
 use crate::json::Json;
 use crate::mmproj::Modality;
 use crate::tokenizer::Tokenizer;
@@ -73,7 +74,7 @@ pub fn image_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
 }
 
 enum RawPart { Text(String), Image(Vec<u8>), Video(Vec<Vec<u8>>), Audio(Vec<u8>) }
-enum MediaBlob { Vision(Vec<Vec<u8>>), Audio(Vec<u8>) }
+enum MediaBlob { Image(Vec<u8>), Video(Vec<Vec<u8>>), Audio(Vec<u8>) }
 
 fn extract_url_field(v: &Json) -> Option<&str> {
     match v { Json::String(s) => Some(s.as_str()), Json::Object(_) => v.get("url").and_then(Json::as_str), _ => None }
@@ -222,18 +223,18 @@ fn plan_parts_item(
                 let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
                 let n = vis.store.plan(&b).map_err(|e| bad(e.to_string()))?;
                 prompt.push_str(&vis.marker);
-                media_blobs.push(MediaBlob::Vision(vec![b]));
+                media_blobs.push(MediaBlob::Image(b));
                 planned.push((Modality::Vision, n));
             }
             RawPart::Video(frames) => {
                 let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
                 let mut span_toks = 0usize;
                 for f in &frames {
-                    let n = vis.store.plan(f).map_err(|e| bad(e.to_string()))?;
+                    let (_, n) = vis.store.plan_frames(f, MAX_VIDEO_FRAMES).map_err(|e| bad(e.to_string()))?;
                     span_toks = span_toks.checked_add(n).ok_or_else(|| bad("multimodal token count overflow"))?;
                 }
                 prompt.push_str(&vis.marker);
-                media_blobs.push(MediaBlob::Vision(frames));
+                media_blobs.push(MediaBlob::Video(frames));
                 planned.push((Modality::Vision, span_toks));
             }
             RawPart::Audio(b) => {
@@ -346,13 +347,8 @@ where
     if standalone_images > MAX_IMAGES_PER_REQUEST {
         return Err(bad(format!("{standalone_images} images in one request (at most {MAX_IMAGES_PER_REQUEST})")));
     }
-    if total_video_frames > MAX_VIDEO_FRAMES {
-        return Err(bad(format!("video input has {total_video_frames} frames (at most {MAX_VIDEO_FRAMES})")));
-    }
-    let total_media = standalone_images.saturating_add(total_video_frames);
-    if total_media > MAX_VIDEO_FRAMES {
-        return Err(bad(format!("{total_media} media frames in one request (at most {MAX_VIDEO_FRAMES})")));
-    }
+    // Reject an oversized list before inspecting any media headers.
+    check_frame_budget(standalone_images, total_video_frames)?;
     if total_audio > MAX_AUDIO_CLIPS_PER_REQUEST {
         return Err(bad(format!("{total_audio} audio clips in one request (at most {MAX_AUDIO_CLIPS_PER_REQUEST})")));
     }
@@ -363,6 +359,25 @@ where
         if guards.missing_model_max_pos {
             return Err(bad("multimodal causal embedding requires positive max_position_embeddings metadata"));
         }
+    }
+    if total_video_frames > 0 {
+        let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
+        if vis.store.config().is_none() {
+            return Err(bad(NO_PROJECTOR));
+        }
+        for item in &raw_items {
+            let RawItem::Parts(parts) = item else { continue };
+            for part in parts {
+                let RawPart::Video(files) = part else { continue };
+                for file in files {
+                    if image::detect(file) == Format::WebP {
+                        let info = image::info(file).map_err(|e| bad(e.to_string()))?;
+                        total_video_frames += info.frame_count - 1;
+                    }
+                }
+            }
+        }
+        check_frame_budget(standalone_images, total_video_frames)?;
     }
     let max_seq = guards.max_seq;
     let mut planned = Vec::with_capacity(raw_items.len());
@@ -393,11 +408,19 @@ where
                 let mut spans = Vec::with_capacity(media_blobs.len());
                 for (blob, (modality, start, end)) in media_blobs.into_iter().zip(span_bounds) {
                     match blob {
-                        MediaBlob::Vision(frames_bytes) => {
+                        MediaBlob::Image(bytes) => {
                             let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
-                            let prepared = frames_bytes.iter().map(|fb| vis.store.prepare(fb).map(|(p, _)| p).map_err(|e| bad(e.to_string())))
-                                .collect::<std::result::Result<Vec<_>, _>>()?;
-                            spans.push(PendingMediaSpan { modality, start, end, frames: prepared, audio: None });
+                            let (frame, _) = vis.store.prepare(&bytes).map_err(|e| bad(e.to_string()))?;
+                            spans.push(PendingMediaSpan { modality, start, end, frames: vec![frame], audio: None });
+                        }
+                        MediaBlob::Video(files) => {
+                            let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
+                            let mut frames = Vec::new();
+                            for file in files {
+                                let prepared = vis.store.prepare_frames(&file, MAX_VIDEO_FRAMES).map_err(|e| bad(e.to_string()))?;
+                                frames.extend(prepared.into_iter().map(|(frame, _)| frame));
+                            }
+                            spans.push(PendingMediaSpan { modality, start, end, frames, audio: None });
                         }
                         MediaBlob::Audio(ab) => {
                             let aud = audio.ok_or_else(|| bad(NO_AUDIO_PROJECTOR))?;
@@ -411,6 +434,17 @@ where
         }
     }
     Ok(out)
+}
+
+fn check_frame_budget(images: usize, video_frames: usize) -> std::result::Result<(), HttpErr> {
+    if video_frames > MAX_VIDEO_FRAMES {
+        return Err(bad(format!("video input has {video_frames} frames (at most {MAX_VIDEO_FRAMES})")));
+    }
+    let total = images + video_frames;
+    if total > MAX_VIDEO_FRAMES {
+        return Err(bad(format!("{total} media frames in one request (at most {MAX_VIDEO_FRAMES})")));
+    }
+    Ok(())
 }
 
 /// One materialized vision/video/audio span tuple `(modality, start, end, embeds)`.

@@ -13,6 +13,7 @@ use rustymetal::embed::{
     expand_media_placeholders, expand_vision_placeholders,
 };
 use rustymetal::encoder::{EncoderModel, is_encoder_path};
+use rustymetal::image::{self, Format};
 use rustymetal::mmproj::Modality;
 use rustymetal::nn::LlamaModel;
 use rustymetal::serve::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES};
@@ -37,7 +38,7 @@ options:
   -t, --text TEXT               Input text to embed (repeatable for batched encoding, or prefix for media)
   -f, --batch-file FILE         Read one input text per non-empty line from FILE
   --image PATH                  Image file to embed (repeatable up to 16; requires vision --mmproj)
-  --video-frames PATH[,PATH..]  Ordered video frame image(s) (repeatable or comma-separated, up to 32)
+  --video-frames PATH[,PATH..]  Ordered images or animated WebP (repeatable or comma-separated, up to 32 frames)
   --audio PATH                  16 kHz WAV audio clip to embed (repeatable up to 4; requires audio --mmproj)
   --embeddings, --embedding     Embeddings mode (default for embed; accepted for CLI parity)
   --pooling MODE                Pooling mode: auto|mean|cls|last|none (default: auto from config)
@@ -387,7 +388,7 @@ fn prepare_causal_cli_media(
 }
 
 /// Build `(expanded_tokens, span_start, span_end, projector_array)` for each `--image` or the
-/// single `--video-frames` sequence. Validates `MediaStore::plan` token budgets before decoding.
+/// single `--video-frames` sequence. Validates frame and token budgets before decoding.
 fn prepare_cli_media_items(
     store: &MediaStore,
     tok: &Tokenizer,
@@ -400,7 +401,8 @@ fn prepare_cli_media_items(
     let cfg = store.config().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
     let marker = cfg.kind.prompt_marker();
     let (_, pad_str, _) = cfg.kind.marker_parts();
-    let groups: Vec<Vec<PathBuf>> = if !video_frames.is_empty() {
+    let is_video = !video_frames.is_empty();
+    let groups: Vec<Vec<PathBuf>> = if is_video {
         vec![video_frames.to_vec()]
     } else {
         images.iter().cloned().map(|p| vec![p]).collect()
@@ -415,14 +417,23 @@ fn prepare_cli_media_items(
     let mut out = Vec::with_capacity(groups.len());
     for (gi, paths) in groups.iter().enumerate() {
         let mut blobs = Vec::with_capacity(paths.len());
-        let mut planned_total = 0usize;
+        let mut frame_count = paths.len();
         for p in paths {
             let bytes = std::fs::read(p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
-            let n = store.plan(&bytes)?;
+            if is_video && image::detect(&bytes) == Format::WebP {
+                frame_count += image::info(&bytes)?.frame_count - 1;
+            }
+            blobs.push(bytes);
+        }
+        if is_video && frame_count > MAX_VIDEO_FRAMES {
+            return Err(Error::InvalidArgument(format!("video input has {frame_count} frames (at most {MAX_VIDEO_FRAMES})")));
+        }
+        let mut planned_total = 0usize;
+        for b in &blobs {
+            let n = if is_video { store.plan_frames(b, MAX_VIDEO_FRAMES)?.1 } else { store.plan(b)? };
             planned_total = planned_total
                 .checked_add(n)
                 .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
-            blobs.push(bytes);
         }
         let prefix = texts.get(gi).or_else(|| texts.first()).map(String::as_str).unwrap_or("");
         let prompt = if prefix.contains(pad_str) {
@@ -433,11 +444,16 @@ fn prepare_cli_media_items(
         let raw = tok.encode(&prompt, add_special)?;
         let (tokens, spans) = expand_vision_placeholders(&raw, store.marker_ids(), &[planned_total], max_seq)?;
         let (start, end) = spans[0];
-        let mut pending = Vec::with_capacity(blobs.len());
+        let mut pending = Vec::with_capacity(frame_count);
         for b in &blobs {
-            let (mut p, _) = store.prepare(b)?;
-            store.ensure(&mut p)?;
-            pending.push(p);
+            if is_video {
+                pending.extend(store.prepare_frames(b, MAX_VIDEO_FRAMES)?.into_iter().map(|(p, _)| p));
+            } else {
+                pending.push(store.prepare(b)?.0);
+            }
+        }
+        for p in &mut pending {
+            store.ensure(p)?;
         }
         let mut refs = Vec::with_capacity(pending.len());
         for p in &pending {
@@ -568,7 +584,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::prepare_causal_cli_media;
+    use super::{prepare_causal_cli_media, prepare_cli_media_items};
     use rustymetal::nn::{Config, LlamaModel, Weights};
     use rustymetal::tokenizer::Tokenizer;
     use rustymetal::vision::media::MediaStore;
@@ -578,6 +594,48 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    fn vision_config(projection_dim: usize) -> VisionConfig {
+        VisionConfig {
+            kind: ProjectorKind::Qwen3Vl, patch_size: 4, n_embd: 8, n_head: 2, n_ff: 16, n_layer: 1,
+            eps: 1e-6, projection_dim, mean: [0.5; 3], std: [0.5; 3], n_merge: 2, rope_theta: 10_000.0,
+            size: SizeRule { align: 8, min_pixels: 64, max_pixels: 4096, round_half_even: true },
+            filter: Filter::Bicubic,
+        }
+    }
+
+    #[test]
+    fn cli_video_refuses_expanded_frame_budget_before_decode() -> Result<()> {
+        let mut riff = b"RIFF\0\0\0\0WEBP".to_vec();
+        let mut chunk = |id: &[u8; 4], data: &[u8]| {
+            riff.extend_from_slice(id);
+            riff.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            riff.extend_from_slice(data);
+        };
+        chunk(b"VP8X", &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        chunk(b"ANIM", &[0; 6]);
+        let mut frame = vec![0; 16];
+        // The VP8L header declares 1x1; the entropy stream is intentionally missing.
+        frame.extend_from_slice(b"VP8L\x05\0\0\0\x2f\0\0\0\0\0");
+        for _ in 0..17 {
+            chunk(b"ANMF", &frame);
+        }
+        let riff_size = (riff.len() - 8) as u32;
+        riff[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| Error::Internal(e.to_string()))?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("rustymetal-cli-video-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| Error::Io(e.to_string()))?;
+        let file = dir.join("frames.webp");
+        std::fs::write(&file, riff).map_err(|e| Error::Io(e.to_string()))?;
+        let json = rustymetal::json::parse(r###"{"version":"1.0","model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0}}}"###)?;
+        let tok = Tokenizer::from_json(&json)?;
+        let store = MediaStore::with_config(11, 1 << 20, vision_config(8));
+        let result = prepare_cli_media_items(&store, &tok, &[], &[], &[file.clone(), file.clone()], 64, true);
+        std::fs::remove_file(&file).and_then(|()| std::fs::remove_dir(dir)).map_err(|e| Error::Io(e.to_string()))?;
+        assert!(matches!(result, Err(Error::InvalidArgument(ref m)) if m == "video input has 34 frames (at most 32)"));
+        Ok(())
+    }
 
     #[test]
     fn causal_cli_media_refuses_none_and_zero_max_pos_before_file_read() -> Result<()> {
@@ -601,13 +659,7 @@ mod tests {
             layer_attn: None, attn_temp_scale: None, sliding_window: None,
         };
         let mut model = LlamaModel::from_weights(cfg, &Weights::from_arrays(map), Device::Cpu)?;
-        let vcfg = VisionConfig {
-            kind: ProjectorKind::Qwen3Vl, patch_size: 4, n_embd: 8, n_head: 2, n_ff: 16, n_layer: 1,
-            eps: 1e-6, projection_dim: d, mean: [0.5; 3], std: [0.5; 3], n_merge: 2, rope_theta: 10_000.0,
-            size: SizeRule { align: 8, min_pixels: 64, max_pixels: 4096, round_half_even: true },
-            filter: Filter::Bicubic,
-        };
-        model.media = Some(Arc::new(MediaStore::with_config(11, 1 << 20, vcfg)));
+        model.media = Some(Arc::new(MediaStore::with_config(11, 1 << 20, vision_config(d))));
         let tok_json = br###"{"version":"1.0","model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0,"hello":1}}}"###;
         let tok = Tokenizer::from_json(&rustymetal::json::parse_bytes(tok_json)?)?;
         let missing_img = [PathBuf::from("/nonexistent/must_not_read_img.bmp")];

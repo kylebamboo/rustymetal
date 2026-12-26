@@ -448,12 +448,16 @@ impl MediaStore {
         if w > crate::image::MAX_DIM || h > crate::image::MAX_DIM || w * h > crate::image::MAX_PIXELS {
             return Err(Error::InvalidArgument(format!("image {w}x{h} exceeds the decoding limit ({} pixels)", crate::image::MAX_PIXELS)));
         }
+        Ok(Self::plan_target(cfg, w, h)?.2)
+    }
+
+    pub(super) fn plan_target(cfg: &VisionConfig, w: usize, h: usize) -> Result<(usize, usize, usize)> {
         let (tw, th) = cfg.target(w, h)?;
         let n_tokens = cfg.tokens_for(tw, th);
         if n_tokens == 0 || n_tokens > MAX_MEDIA_TOKENS {
             return Err(Error::InvalidArgument(format!("an image of {n_tokens} tokens (at most {MAX_MEDIA_TOKENS})")));
         }
-        Ok(n_tokens)
+        Ok((tw, th, n_tokens))
     }
 
     /// Decode an image file, resize it to its projector input size (only that copy is kept), hash
@@ -468,8 +472,14 @@ impl MediaStore {
         if cfg.tokens_for(tw, th) != n_tokens {
             return Err(Error::Format("image header and pixel data disagree on its size".into()));
         }
+        self.prepare_image(cfg, full, (tw, th, n_tokens), crate::sha256::sha256(bytes))
+    }
+
+    pub(super) fn prepare_image(
+        &self, cfg: &VisionConfig, full: RgbImage, target: (usize, usize, usize), key: [u8; 32],
+    ) -> Result<(PendingImage, Vec<u32>)> {
+        let (tw, th, n_tokens) = target;
         let (image, thumbnail) = super::preprocess::prepare_at(cfg, std::borrow::Cow::Owned(full), tw, th)?;
-        let key = crate::sha256::sha256(bytes);
         let handle = self.reserve(key)?;
         let ids = token_ids(handle, n_tokens);
         Ok((PendingImage { key, handle, image, thumbnail, n_tokens, entry: None }, ids))

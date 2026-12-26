@@ -105,7 +105,7 @@ fn encode_24bit_bmp(w: u32, h: u32, seed: u8) -> Vec<u8> {
     out
 }
 
-fn truncated_bmp_header(w: i32, h: i32) -> Vec<u8> {
+pub(super) fn truncated_bmp_header(w: i32, h: i32) -> Vec<u8> {
     let mut hdr = vec![0u8; 54];
     hdr[0..2].copy_from_slice(b"BM");
     hdr[2..6].copy_from_slice(&(54u32 + (w as u32) * (h as u32) * 3).to_le_bytes());
@@ -132,19 +132,19 @@ fn http_req(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) ->
     (code, b.to_string())
 }
 
-fn parse_first_openai_embedding(body: &str) -> Vec<f32> {
+pub(super) fn parse_first_openai_embedding(body: &str) -> Vec<f32> {
     let j = parse(body).unwrap();
     j.get("data").unwrap().as_array().unwrap()[0]
         .get("embedding").unwrap().as_array().unwrap()
         .iter().map(|v| v.as_f64().unwrap() as f32).collect()
 }
 
-fn build_vision_tokenizer() -> Tokenizer {
+pub(super) fn build_vision_tokenizer() -> Tokenizer {
     let j = r###"{"version":"1.0","added_tokens":[{"id":10,"content":"<|vision_start|>","special":true},{"id":11,"content":"<|image_pad|>","special":true},{"id":12,"content":"<|vision_end|>","special":true}],"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[PAD]":0,"[CLS]":1,"[SEP]":2,"[UNK]":3,"hello":4,"world":5,"<|vision_start|>":10,"<|image_pad|>":11,"<|vision_end|>":12}}}"###;
     Tokenizer::from_json(&parse(j).unwrap()).unwrap()
 }
 
-fn write_qwen_vit_gguf(
+pub(super) fn write_qwen_vit_gguf(
     path: &Path,
     (e, heads, ff, patch, side, proj): (usize, usize, usize, usize, usize, usize),
     two_kernel: bool,

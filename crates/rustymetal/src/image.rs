@@ -5,7 +5,7 @@
 //! - JPEG follows libjpeg-turbo's default arithmetic (islow integer IDCT, "fancy" triangle
 //!   chroma upsampling, 16-bit fixed-point YCbCr), which the reference reproduces exactly.
 //! - PNG / GIF / BMP convert to RGB as the reference does: alpha dropped, gray replicated.
-//! - WebP (lossless and lossy, alpha dropped, animation refused) follows libwebp.
+//! - WebP follows libwebp for static RGB8. Animated WebP composites before dropping alpha.
 //! - TGA, PSD, HDR, PIC and PNM are recognised and refused by name.
 //!
 //! Every decoder reads through a bounds-checked [`Reader`], caps the image size before it
@@ -26,6 +26,19 @@ use crate::{Error, Result};
 pub const MAX_DIM: usize = 1 << 16;
 /// Largest accepted pixel count (32 Mi pixels, 96 MiB of RGB).
 pub const MAX_PIXELS: usize = 1 << 25;
+/// Largest number of frames one image can expand to.
+pub const MAX_FRAMES: usize = 32;
+/// Largest total number of decoded pixels in a frame sequence.
+pub const MAX_TOTAL_PIXELS: usize = MAX_PIXELS;
+
+/// Header metadata. Static formats, including the GIF first-frame path, report one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub width: usize,
+    pub height: usize,
+    pub frame_count: usize,
+    pub animated: bool,
+}
 
 /// A decoded image: `width * height` pixels, row-major, 3 bytes (R, G, B) each.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,13 +140,91 @@ pub fn decode_with_limit(b: &[u8], max_pixels: usize) -> Result<RgbImage> {
         Format::Png => png::decode(b, m),
         Format::Gif => gif::decode(b, m),
         Format::Bmp => bmp::decode(b, m),
-        Format::WebP => webp::decode(b, m),
-        f @ (Format::Psd | Format::Hdr | Format::Pic | Format::Pnm | Format::Tga) => Err(Error::Unsupported(format!(
-            "{} images are not supported (supported: JPEG, PNG, GIF, BMP, WebP)",
-            f.name()
-        ))),
-        Format::Unknown => Err(Error::Unsupported("unsupported image format (supported: JPEG, PNG, GIF, BMP, WebP)".into())),
+        Format::WebP => webp::parse(b)?.decode(m),
+        f => Err(unsupported(f)),
     }
+}
+
+fn unsupported(format: Format) -> Error {
+    const SUPPORTED: &str = "(supported: JPEG, PNG, GIF, BMP, WebP)";
+    if format == Format::Unknown {
+        Error::Unsupported(format!("unsupported image format {SUPPORTED}"))
+    } else {
+        Error::Unsupported(format!("{} images are not supported {SUPPORTED}", format.name()))
+    }
+}
+
+/// Read image dimensions and count animation frames without decoding pixels.
+pub fn info(b: &[u8]) -> Result<ImageInfo> {
+    if detect(b) == Format::WebP {
+        return webp::parse(b)?.info();
+    }
+    let (width, height) = dimensions(b)?;
+    Ok(ImageInfo { width, height, frame_count: 1, animated: false })
+}
+
+/// Decode ordered, composited RGB8 frames under the default frame and pixel limits.
+pub fn decode_frames(b: &[u8]) -> Result<Vec<RgbImage>> {
+    decode_frames_with_limits(b, MAX_FRAMES, MAX_PIXELS, MAX_TOTAL_PIXELS)
+}
+
+/// Decode ordered RGB8 frames, clamping the caller's limits to the image decoder's hard caps.
+/// Static inputs (including GIF's first-frame path) return one image.
+pub fn decode_frames_with_limits(b: &[u8], max_frames: usize, max_px_per_frame: usize, max_total_px: usize) -> Result<Vec<RgbImage>> {
+    let mut frames = Vec::new();
+    visit_frames(b, max_frames, max_px_per_frame, max_total_px, |_, frame| {
+        frames.push(frame);
+        Ok(())
+    })?;
+    Ok(frames)
+}
+
+pub(crate) fn visit_frames(
+    b: &[u8],
+    max_frames: usize,
+    max_px_per_frame: usize,
+    max_total_px: usize,
+    mut visit: impl FnMut(usize, RgbImage) -> Result<()>,
+) -> Result<()> {
+    check_max_frames(max_frames)?;
+    let max_px = max_px_per_frame.min(MAX_PIXELS);
+    let max_total = max_total_px.min(MAX_TOTAL_PIXELS);
+    if detect(b) == Format::WebP {
+        return webp::parse(b)?.visit(max_frames.min(MAX_FRAMES), max_px, max_total, visit);
+    }
+    visit(0, decode_with_limit(b, max_px.min(max_total))?)
+}
+
+pub(crate) fn check_max_frames(max_frames: usize) -> Result<()> {
+    if max_frames == 0 {
+        return Err(Error::InvalidArgument("image: max_frames must be at least 1".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_frame_limits(info: &ImageInfo, max_frames: usize, max_px: usize, max_total: usize) -> Result<()> {
+    let ImageInfo { width: w, height: h, frame_count: n, animated } = *info;
+    let limit = max_frames.min(MAX_FRAMES);
+    if n > limit {
+        return Err(Error::InvalidArgument(format!("animated WebP has {n} frames (at most {limit})")));
+    }
+    if !animated {
+        return check_dims(w, h, max_px.min(max_total));
+    }
+    // Validate the canvas edges before multiplying the 24-bit VP8X dimensions.
+    check_dims(w, h, usize::MAX)?;
+    let canvas = w * h;
+    let limit_error = |px, cap| Error::InvalidArgument(format!(
+        "animated WebP {w}x{h} x {n} frames ({px} pixels) exceeds the limit ({cap} pixels)"
+    ));
+    if canvas > max_px {
+        return Err(limit_error(canvas, max_px));
+    }
+    let total = n.checked_mul(canvas);
+    if total.is_none_or(|px| px > max_total) {
+        return Err(limit_error(total.unwrap_or(usize::MAX), max_total));
+    }
+    Ok(())
 }
 
 /// The `(width, height)` an encoded image declares, read from its header without decoding it
@@ -185,8 +276,8 @@ pub fn dimensions(b: &[u8]) -> Result<(usize, usize)> {
                 r.take(len.checked_sub(2).ok_or_else(|| bad("bad JPEG segment length"))?)?;
             }
         }
-        Format::WebP => return webp::dimensions(b),
-        _ => return decode(b).map(|im| (im.width as usize, im.height as usize)),
+        Format::WebP => return webp::parse(b)?.dimensions(),
+        f => return Err(unsupported(f)),
     };
     if w == 0 || h == 0 {
         return Err(bad("zero image dimension"));
@@ -202,7 +293,7 @@ pub(crate) fn check_dims(w: usize, h: usize, max_px: usize) -> Result<()> {
     if w == 0 || h == 0 {
         return Err(bad("zero image dimension"));
     }
-    if w > MAX_DIM || h > MAX_DIM || w * h > max_px {
+    if w > MAX_DIM || h > MAX_DIM || w.checked_mul(h).is_none_or(|px| px > max_px) {
         return Err(Error::InvalidArgument(format!("image {w}x{h} exceeds the limit ({MAX_DIM} pixels per edge, {max_px} pixels)")));
     }
     Ok(())

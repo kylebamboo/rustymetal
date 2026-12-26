@@ -125,7 +125,7 @@ the divisor's sign, including signed zero. A zero divisor raises `modulo by zero
   **Responses** `/v1/responses`: `input_image` parts. The same image gives the same media ids on every API, so
   its KV is reused across them.
 - Formats: JPEG (baseline / progressive), PNG, GIF (first frame), BMP, decoded to the reference's exact pixels;
-  WebP (lossless as the reference's pixels; lossy follows libwebp's decoder, which the reference's ffmpeg route does not match exactly; alpha dropped; animated WebP refused);
+  WebP (lossless matches the reference pixels, lossy follows libwebp, and animated WebP uses its first composited frame);
   TGA / PSD / HDR / PIC / PNM refused by name.
 - Limits: the store remembers the handle of at most 4096 distinct image contents (about 100 bytes each; the
   oldest are forgotten first, never one with a held projector entry; a request that already prepared an image keeps its handle): an image seen again after being
@@ -437,8 +437,10 @@ in its own `content` object or nested array for a batch. Typed text parts accept
 `frames` field.
 
 Each image or frame requires an image base64 data URI. Each video needs at least
-one frame. A request can contain at most 16 standalone images and at most 32
-image-plus-frame entries in total. A separate limit allows four audio clips across
+one frame. An animated WebP entry in `video_frames` expands to its composited frames
+in file order. A request can contain at most 16 standalone images and 32 images
+plus expanded video frames in total. Standalone animated WebP images use the first
+composited frame. A separate limit allows four audio clips across
 the request. `input_audio` takes `{"format":"wav","data":"BASE64_WAV"}` (the format
 is case-insensitive). `audio_url` takes a `data:audio/wav;base64,...` URI string or
 a `{"url":"..."}` object. The URI also accepts `audio/x-wav` and `audio/wave`.
@@ -452,7 +454,8 @@ URLs receive HTTP 400. For causal media requests, an unsupported host or absent
 header planning. The server checks expanded token counts against the server context
 and model limit before pixel or PCM decoding. A sequence over the effective
 limit, including an explicit zero, returns HTTP 400 `context_length_exceeded`.
-Usage counts include expanded media positions.
+On an encoder server, a request over the batch work limit receives HTTP 413 before
+pixel or PCM decoding. Usage counts include expanded media positions.
 
 See [multimodal splicing and pooling](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
 

@@ -318,16 +318,36 @@ pub(super) fn header(d: &[u8]) -> Result<(usize, usize)> {
 pub(super) fn decode(d: &[u8], max_px: usize) -> Result<(usize, usize, Vec<u8>)> {
     let (w, h) = header(d)?;
     check_dims(w, h, max_px)?;
-    let mut br = Bits::new(d);
-    br.skip(40);
-    let mut tf = Vec::new();
-    let mut argb = decode_stream(&mut br, w, h, Some(&mut tf))?;
-    for t in tf.iter().rev() {
-        argb = vp8l_xform::inverse(t, argb)?;
-    }
+    let argb = decode_argb(d, w, h)?;
     let mut rgb = Vec::with_capacity(w * h * 3);
     for p in argb {
         rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
     }
     Ok((w, h, rgb))
+}
+
+/// Decode packed ARGB using dimensions already validated by the caller.
+pub(super) fn decode_argb(d: &[u8], w: usize, h: usize) -> Result<Vec<u32>> {
+    let mut br = Bits::new(d);
+    br.skip(40);
+    decode_transformed(&mut br, w, h)
+}
+
+/// Decode a headerless ALPH lossless stream with dimensions from its enclosing frame.
+pub(super) fn decode_alpha(d: &[u8], w: usize, h: usize) -> Result<Vec<u32>> {
+    let mut br = Bits::new(d);
+    let decoded = decode_transformed(&mut br, w, h);
+    if br.eos {
+        return Err(bad("truncated WebP ALPH data"));
+    }
+    decoded.map_err(|_| bad("bad WebP ALPH chunk"))
+}
+
+fn decode_transformed(br: &mut Bits, w: usize, h: usize) -> Result<Vec<u32>> {
+    let mut tf = Vec::new();
+    let mut argb = decode_stream(br, w, h, Some(&mut tf))?;
+    for t in tf.iter().rev() {
+        argb = vp8l_xform::inverse(t, argb)?;
+    }
+    Ok(argb)
 }

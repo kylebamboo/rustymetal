@@ -13,6 +13,7 @@ mod glimmer;
 mod llama4;
 mod pixtral;
 pub mod media;
+mod media_frames;
 pub mod preprocess;
 mod qwen;
 pub(crate) mod weights;

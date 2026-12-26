@@ -74,9 +74,20 @@ reference's bytes (FNV-1a hashes of the bottle's output in `tests/fixtures/image
   decoder + swscale to rgb24); without ffmpeg the reference itself cannot decode WebP. So rustymetal's WebP is an
   extension, verified against **libwebp 1.6.0** (`dwebp -nodither`, default fancy upsampling; Pillow 13's
   bundled libwebp agrees) rather than against the bottle. `rustymetal::image::webp` (tests: `tests/multimodal/image_webp.rs`, fixtures in `tests/fixtures/images/webp/` with libwebp's hashes; a lossless WebP of `p_rgb.png` is also pinned to the PNG's pixels through the media store):
-  - *Container*: RIFF; `VP8X` (canvas must equal the image size), unknown chunks and `ALPH` skipped, `VP8 ` /
-    `VP8L`. Animation (`VP8X` flag, `ANIM` / `ANMF`) is refused with `Unsupported`. Alpha is dropped like every
-    other format (lossless alpha is ignored, an `ALPH` plane is never decoded: the output is RGB8).
+  - *Container*: RIFF with VP8 or VP8L. A static `VP8X` canvas must match the image dimensions.
+    Static WebP drops lossless alpha and skips top-level `ALPH` chunks.
+  - *Animated WebP*: `image::info` reads the canvas and frame count from the headers.
+    `image::decode` composites frame zero. `image::decode_frames` emits ordered full-canvas RGB8
+    images. Frame rectangles must fit the canvas and agree with their bitstream dimensions.
+    Frame extraction admits at most 32 frames and 2^25 canvas pixels across all emitted frames.
+    Each frame may carry VP8L alpha or a raw or losslessly compressed VP8 `ALPH` plane.
+    Per [RFC 9649 §2.7.1](https://www.rfc-editor.org/rfc/rfc9649.html#section-2.7.1),
+    the RGBA canvas starts at the `ANIM` BGRA color. Frames either overwrite or use integer
+    SrcOver. With source and destination alpha `sa` and `da`, the blend uses
+    `ba = sa*255 + da*(255-sa)`, channel `(sc*sa*255 + dc*da*(255-sa) + ba/2) / ba`,
+    and alpha `(ba+127) / 255`. Zero source alpha preserves the destination, and opaque source
+    or transparent destination takes the source. After emitting RGB8, disposal to background
+    restores the frame rectangle before the next frame.
   - *Lossless VP8L*: prefix codes (normal / simple, one-symbol codes cost zero bits, incomplete or
     over-subscribed codes refused), meta prefix groups, LZ77 with the 120 plane-code shortcuts, colour cache,
     predictor (14 modes) / cross-colour / subtract-green / colour-index transforms (1, 2, 4, 8 bit packing).
