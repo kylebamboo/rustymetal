@@ -55,7 +55,8 @@ pub(crate) fn estimate_model_bytes(
         0
     } else if cfg.serve.paged_kv {
         let rounded_ctx = cfg.serve.ctx_size.div_ceil(crate::kvcache::KV_BLOCK_SIZE).max(1) * crate::kvcache::KV_BLOCK_SIZE;
-        super::paged::estimate_path_paged_kv_bytes(path, cfg.serve.ctx_size, cfg.serve.slots, &cfg.serve.kv_config)
+        super::paged::estimate_path_paged_kv_bytes(path, cfg.serve.ctx_size, cfg.serve.slots, &cfg.serve.kv_config,
+            cfg.exec_mode == crate::ExecMode::Fast && cfg.device == crate::Device::Gpu)
             .unwrap_or_else(|| estimate_path_kv_bytes(path, rounded_ctx, cfg.serve.slots, &cfg.serve.kv_config))
     } else {
         // Reserve for either the requested defaults or an applicable cached increase.

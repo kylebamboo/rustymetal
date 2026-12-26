@@ -4,6 +4,7 @@
 //!
 //!   cargo run --release -p rustymetal-kernels --bin spillcheck
 //!   cargo run --release -p rustymetal-kernels --bin spillcheck -- --include-gemm
+//!   cargo run --release -p rustymetal-kernels --bin spillcheck -- --paged-sealed
 //!
 //! Compiles every listed T1 kernel with `CompileOptions::fast_t1()`, creates its compute
 //! pipeline with a non-null reflection out-pointer, and reads `usageFlags` bit 0
@@ -18,17 +19,20 @@
 
 #![deny(unsafe_code)]
 
-use kernels::metal::{Error, Library, SpillFlags};
+#[path = "spillcheck/reflection.rs"]
+mod reflection;
+
+use kernels::metal::Error;
 use kernels::Context;
-use std::collections::HashMap;
-use std::fmt::Write as _;
+use reflection::reflect;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: spillcheck [--include-gemm]";
+const USAGE: &str = "usage: spillcheck [--include-gemm | --paged-sealed]";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Run { include_gemm: bool },
+    PagedSealed,
     Help,
 }
 
@@ -38,17 +42,24 @@ where
     S: AsRef<str>,
 {
     let mut include_gemm = false;
+    let mut paged = false;
     for raw in args {
         let a = raw.as_ref();
         if a == "-h" || a == "--help" {
             return Ok(CliAction::Help);
         } else if a == "--include-gemm" {
             include_gemm = true;
+        } else if a == "--paged-sealed" {
+            paged = true;
         } else {
             return Err(format!("spillcheck: unknown option {a:?} ({USAGE})"));
         }
     }
-    Ok(CliAction::Run { include_gemm })
+    match (paged, include_gemm) {
+        (false, _) => Ok(CliAction::Run { include_gemm }),
+        (true, false) => Ok(CliAction::PagedSealed),
+        (true, true) => Err("spillcheck: --paged-sealed cannot be combined with --include-gemm".into()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -62,18 +73,22 @@ fn main() -> ExitCode {
 }
 
 fn run() -> kernels::metal::Result<ExitCode> {
-    let include_gemm = match parse_args(std::env::args().skip(1)) {
+    let (include_gemm, paged_only) = match parse_args(std::env::args().skip(1)) {
         Ok(CliAction::Help) => {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        Ok(CliAction::Run { include_gemm }) => include_gemm,
+        Ok(CliAction::Run { include_gemm }) => (include_gemm, false),
+        Ok(CliAction::PagedSealed) => (false, true),
         Err(msg) => {
             eprintln!("{msg}");
             return Ok(ExitCode::from(2));
         }
     };
     let ctx = Context::new()?;
+    if paged_only {
+        return reflect(&ctx, &dyadic_kernel_names().collect::<Vec<_>>());
+    }
     let mut names = decode_kernel_names(ctx.caps.simdgroup_bf16);
     for name in &names {
         if !is_decode_kernel(name) {
@@ -81,6 +96,7 @@ fn run() -> kernels::metal::Result<ExitCode> {
         }
     }
     names.extend(d72_prefill_kernel_names());
+    names.extend(dyadic_kernel_names());
     if ctx.caps.simdgroup_f16_f32 {
         names.extend(["t1_attn_csa2_f32", "t1_attn_csa2_f16"].map(str::to_owned));
         names.extend(["f32", "f16", "bf16"].map(|dt| format!("t1_attn_csa2_reduce_{dt}")));
@@ -103,66 +119,7 @@ fn run() -> kernels::metal::Result<ExitCode> {
         names.extend(gemm);
     }
 
-    // One fresh library per T1 fast domain (no binary archive, no cache).
-    let mut libs: HashMap<&'static str, Library> = HashMap::new();
-    for name in &names {
-        let key = domain_group(name);
-        if !libs.contains_key(key) {
-            libs.insert(key, ctx.compile_domain_for(name)?);
-        }
-    }
-
-    let mut out = String::new();
-    let mut spilling = 0usize;
-    for name in &names {
-        let Some(lib) = libs.get(domain_group(name)) else {
-            return Err(Error::Internal(format!("no library compiled for kernel `{name}`")));
-        };
-        let func = lib.function(name)?;
-        let flags: SpillFlags = ctx.device.compute_pipeline_spill_flags(&func)?;
-        let rs = u8::from(flags.register_spill);
-        let tis = u8::from(flags.thread_invariant_register_spill);
-        let sram = if name.starts_with("t1_mla_dyadic_") {
-            let bytes = ctx.device.new_compute_pipeline(&func)?.static_threadgroup_memory_length();
-            spilling += usize::from(bytes > 16 * 1024);
-            format!(" staticThreadgroupMemoryLength={bytes}")
-        } else {
-            String::new()
-        };
-        spilling += usize::from(rs != 0 || tis != 0);
-        let _ = writeln!(out, "{name} kernelRegisterSpill={rs} kernelThreadInvariantRegisterSpill={tis}{sram}");
-    }
-    print!("{out}");
-    Ok(if spilling == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
-}
-
-/// The T1 fast domain that owns `name` (matches `domains::Domain::for_kernel`).
-fn domain_group(name: &str) -> &'static str {
-    if name.starts_with("t1_m5_") {
-        "t1_m5_tensor"
-    } else if name.starts_with("t1_dense_") {
-        "t1_dense"
-    } else if name.starts_with("t1_gguf_") {
-        "t1_gguf"
-    } else if name.starts_with("t1_tq4_") {
-        "t1_tq4"
-    } else if name.starts_with("t1_attn_")
-        || name.starts_with("t1_moe_combine_rms_norm_")
-        || name.starts_with("t1_gemma4_")
-        || name.starts_with("t1_lfm2_")
-        || name.starts_with("t1_mla_")
-        || name.starts_with("t1_qkv_")
-    {
-        "t1_attn"
-    } else if name.starts_with("t1_moe_") {
-        "t1_moe"
-    } else if name.starts_with("t1_mhc_") {
-        "t1_glm5"
-    } else if name.starts_with("t1_gdp_") {
-        "t1_gdp"
-    } else {
-        "other"
-    }
+    reflect(&ctx, &names)
 }
 
 /// Memo §4 decode-kernel host-name filter (T1 decode only; §5 families excluded).
@@ -252,6 +209,27 @@ const DENSE_MV_DTAGS: [&str; 5] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32"];
 const DENSE_MV_NC_DTAGS: [&str; 7] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32", "f32_w16", "f32_wbf16"];
 const FLASH_DECODE_D: [u32; 4] = [64, 128, 256, 512];
 const REL_SINK_D: [u32; 3] = [64, 128, 256];
+
+fn is_paged_sealed_kernel(name: &str) -> bool {
+    name.starts_with("t1_tq4_paged_dyadic_") || name.starts_with("t1_tq4_paged_sealed_")
+}
+
+fn dyadic_kernel_names() -> impl Iterator<Item = String> {
+    let paged = [64, 80, 128, 256, 512].into_iter().flat_map(|d| {
+        ["f32", "f16", "bf16"].map(|dt| format!("t1_tq4_paged_dyadic_sign_d{d}_{dt}"))
+    });
+    let attend = [64, 128, 256, 512].into_iter().flat_map(|d| {
+        ["attend", "sparse"].into_iter().flat_map(move |mode| {
+            ["f16", "bf16", "f32_kvf16", "f32_kvbf16"].map(|dt| format!("t1_tq4_paged_sealed_{mode}_d{d}_{dt}"))
+        })
+    });
+    paged.chain([
+        "t1_tq4_paged_dyadic_score",
+        "t1_tq4_paged_dyadic_route",
+        "t1_tq4_paged_dyadic_fold",
+        "t1_tq4_paged_dyadic_header",
+    ].map(str::to_owned)).chain(attend)
+}
 
 fn d72_prefill_kernel_names() -> impl Iterator<Item = String> {
     KV_DTYPES.into_iter().map(|dt| format!("t1_attn_flash_prefill_d72_{dt}"))
@@ -481,23 +459,42 @@ fn push_schedules(names: &mut Vec<String>, prefix: &str, kind: &str, schedules: 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{reflection::domain_group, *};
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dyadic_spill_audit_has_zero_spills_and_fits_sram() -> kernels::metal::Result<()> {
+        let ctx = Context::new()?;
+        let lib = ctx.compile_domain_for("t1_tq4_paged_dyadic_fold")?;
+        let mut failures = Vec::new();
+        for name in dyadic_kernel_names() {
+            let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+            let sram = ctx.pipeline(&name)?.static_threadgroup_memory_length();
+            if flags.register_spill || flags.thread_invariant_register_spill || sram > 16 * 1024 {
+                failures.push(format!("{name} {flags:?} SRAM={sram}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    }
     use std::collections::HashSet;
 
     #[test]
     fn parse_args_handles_default_include_gemm_help_and_unknown_flags() {
         assert_eq!(parse_args(std::iter::empty::<&str>()), Ok(CliAction::Run { include_gemm: false }));
         assert_eq!(parse_args(["--include-gemm"]), Ok(CliAction::Run { include_gemm: true }));
+        assert_eq!(parse_args(["--paged-sealed"]), Ok(CliAction::PagedSealed));
+        assert!(parse_args(["--paged-sealed", "--include-gemm"]).is_err());
         assert_eq!(parse_args(["-h"]), Ok(CliAction::Help));
         assert_eq!(parse_args(["--help"]), Ok(CliAction::Help));
         assert_eq!(parse_args(["--include-gemm", "--help"]), Ok(CliAction::Help));
         assert_eq!(
             parse_args(["--bogus"]),
-            Err("spillcheck: unknown option \"--bogus\" (usage: spillcheck [--include-gemm])".to_string())
+            Err(format!("spillcheck: unknown option \"--bogus\" ({USAGE})"))
         );
         assert_eq!(
             parse_args(["--include-gemm", "extra"]),
-            Err("spillcheck: unknown option \"extra\" (usage: spillcheck [--include-gemm])".to_string())
+            Err(format!("spillcheck: unknown option \"extra\" ({USAGE})"))
         );
     }
 

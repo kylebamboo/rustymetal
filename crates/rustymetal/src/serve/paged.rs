@@ -10,6 +10,7 @@ use super::ServeConfig;
 use super::engine::SharedScheduler;
 use super::radix::{ActiveJob, EngineSlot, ReusePlan};
 use crate::kvcache::{KV_BLOCK_SIZE, KvCache, KvCacheConfig, KvQuant, PagedKvPool, PagedSeq};
+use crate::kvcache::tq4::paged_sealed;
 use crate::nn::{Config, LlamaModel};
 use crate::{AttnImpl, Device, Dtype, Error, ExecMode, Result};
 use std::path::Path;
@@ -141,16 +142,23 @@ impl PagedEngineState {
         test_blocks_override: Option<usize>,
         radix_cap_override: Option<usize>,
     ) -> Result<Self> {
+        let sealed = kv_cfg.quant.is_some_and(KvQuant::is_sealed);
+        let block = if sealed { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
         let num_blocks = test_blocks_override
-            .unwrap_or_else(|| default_pool_blocks(num_slots, ctx_size))
+            .unwrap_or_else(|| configured_pool_blocks(num_slots, ctx_size, sealed))
             .max(1);
         PagedKvPool::check_eligible(model, &kv_cfg)?;
-        kv_cfg.validate(model.config.head_dim)?;
+        kv_cfg.validate(PagedKvPool::validation_dim(model.config.head_dim, kv_cfg.quant))?;
         kv_cfg.check_activation(model.activation_dtype())?;
-        check_paged_pool_budget(model, &kv_cfg, num_blocks, model.weight_bytes() as u64, None)?;
-        let pool = PagedKvPool::for_model(model, num_blocks, KV_BLOCK_SIZE, &kv_cfg)?;
+        let raw = if sealed {
+            let radix = radix_cap_override.unwrap_or_else(|| num_slots.saturating_mul(6).clamp(6, 16));
+            paged_sealed::seal_tx::raw_estimate(model.config.num_layers, model.config.num_kv_heads,
+                model.config.head_dim, kv_cfg.dyadic_sparse.is_some(), num_slots.saturating_mul(2).saturating_add(radix))
+        } else { 0 };
+        check_paged_pool_budget(model, &kv_cfg, num_blocks, (model.weight_bytes() as u64).saturating_add(raw as u64), None)?;
+        let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
         eprintln!(
-            "rustymetal serve: paged_kv=true (blocks={num_blocks}, block_size={KV_BLOCK_SIZE})"
+            "rustymetal serve: paged_kv=true (blocks={num_blocks}, block_size={block})"
         );
         if matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
             eprintln!("--paged-kv: prefix reuse disabled for dynamic RoPE scaling");
@@ -171,12 +179,24 @@ pub(crate) fn default_pool_blocks(slots: usize, ctx_size: usize) -> usize {
         .saturating_mul(ctx_size.div_ceil(KV_BLOCK_SIZE).max(1))
 }
 
+fn configured_pool_blocks(slots: usize, ctx: usize, sealed: bool) -> usize {
+    if sealed { slots.max(1).saturating_mul(paged_sealed::pages(ctx).max(1)) }
+    else { default_pool_blocks(slots, ctx) }
+}
+
+/// Physical page count and page size for one serving slot after KV mode resolution.
+pub fn paged_slot_geometry(ctx: usize, quant: Option<KvQuant>) -> (usize, usize) {
+    let sealed = quant.is_some_and(KvQuant::is_sealed);
+    let size = if sealed { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
+    (configured_pool_blocks(1, ctx, sealed), size)
+}
+
 /// Validate `--paged-kv` CLI / `models.json` flag interactions (pre-load, exit `2` in CLI).
 pub fn validate_paged_kv_config(
     cfg: &ServeConfig,
     attn: AttnImpl,
-    _exec_mode: ExecMode,
-    _device: Device,
+    exec_mode: ExecMode,
+    device: Device,
     has_draft: bool,
     low_mem: bool,
     has_mmproj: bool,
@@ -189,25 +209,12 @@ pub fn validate_paged_kv_config(
             "--embeddings cannot be combined with --paged-kv".into(),
         ));
     }
-    if cfg.kv_config.dyadic_sparse.is_some() {
-        return Err(Error::InvalidArgument(
-            "--paged-kv cannot be combined with --kv-sparse-top-k".into(),
-        ));
-    }
     if attn == AttnImpl::Flash {
         return Err(Error::InvalidArgument(
             "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)".into(),
         ));
     }
-    if cfg
-        .kv_config
-        .quant
-        .is_some_and(|q| !matches!(q, KvQuant::Tq4 | KvQuant::TqK8V4))
-    {
-        return Err(Error::InvalidArgument(
-            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4".into(),
-        ));
-    }
+    paged_sealed::validate_mode(&cfg.kv_config, exec_mode == ExecMode::Fast && device == Device::Gpu)?;
     if cfg.kv_config.window.is_some() || cfg.kv_config.sinks > 0 {
         return Err(Error::InvalidArgument(
             "--paged-kv cannot be combined with --kv-window or --kv-sinks".into(),
@@ -266,7 +273,7 @@ pub fn validate_paged_kv_model(
         ));
     }
     PagedKvPool::check_eligible(model, kv_cfg)?;
-    kv_cfg.validate(model.config.head_dim)?;
+    kv_cfg.validate(PagedKvPool::validation_dim(model.config.head_dim, kv_cfg.quant))?;
     kv_cfg.check_activation(model.activation_dtype())?;
     Ok(())
 }
@@ -280,8 +287,8 @@ pub fn check_paged_pool_budget(
     weight_bytes: u64,
     usable_override: Option<u64>,
 ) -> Result<usize> {
-    let pool_bytes =
-        PagedKvPool::estimate_bucketed_bytes_for_model(model, num_blocks, KV_BLOCK_SIZE, kv_cfg);
+    let block = if kv_cfg.quant.is_some_and(KvQuant::is_sealed) { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
+    let pool_bytes = PagedKvPool::estimate_bucketed_bytes_for_model(model, num_blocks, block, kv_cfg);
     let usable = usable_override.or_else(|| {
         let info = crate::device_info().ok();
         let working_set = info
@@ -315,8 +322,26 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     ctx_size: usize,
     slots: usize,
     kv_cfg: &KvCacheConfig,
+    fast_gpu: bool,
 ) -> Option<u64> {
-    let num_blocks = default_pool_blocks(slots, ctx_size);
+    let quant = if fast_gpu && kv_cfg.quant == Some(KvQuant::Tq4) { Some(KvQuant::SealedTq4) } else { kv_cfg.quant };
+    let sealed = quant.is_some_and(KvQuant::is_sealed);
+    let num_blocks = configured_pool_blocks(slots, ctx_size, sealed);
+    let block = if sealed { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
+    let estimate = |layers, heads, dim, dtype| {
+        let bytes = PagedKvPool::estimate_bucketed_bytes(layers, num_blocks, heads, block, dim, dtype,
+            quant, kv_cfg.tq4_protect_boundaries);
+        let sparse = kv_cfg.dyadic_sparse.is_some();
+        if sealed {
+            let raw = slots.saturating_mul(2).saturating_add(slots.saturating_mul(6).clamp(6, 16));
+            let bytes = bytes.saturating_add(paged_sealed::seal_tx::raw_estimate(layers, heads, dim, sparse, raw));
+            if sparse {
+                return bytes.saturating_add(paged_sealed::seal_tx::sparse_pool_estimate(layers, num_blocks, heads, dim)) as u64;
+            }
+            return bytes as u64;
+        }
+        bytes as u64
+    };
     if path.is_dir()
         && let Ok(bytes) = std::fs::read(path.join("config.json"))
         && let Ok(j) = crate::json::parse_bytes(&bytes)
@@ -328,16 +353,7 @@ pub(crate) fn estimate_path_paged_kv_bytes(
             _ => Dtype::BF16,
         };
         let dt = kv_cfg.store_dt(act_dt);
-        return Some(PagedKvPool::estimate_bucketed_bytes(
-            c.num_layers,
-            num_blocks,
-            c.num_kv_heads,
-            KV_BLOCK_SIZE,
-            c.head_dim,
-            dt,
-            kv_cfg.quant,
-            kv_cfg.tq4_protect_boundaries,
-        ) as u64);
+        return Some(estimate(c.num_layers, c.num_kv_heads, c.head_dim, dt));
     }
     let g = crate::gguf::Gguf::open_header_only(path, Device::Cpu).ok()?;
     let arch = g.get("general.architecture")?.as_str()?;
@@ -359,16 +375,7 @@ pub(crate) fn estimate_path_paged_kv_bytes(
         _ => Dtype::F32,
     };
     let dt = kv_cfg.store_dt(act_dt);
-    Some(PagedKvPool::estimate_bucketed_bytes(
-        layers,
-        num_blocks,
-        kv_heads,
-        KV_BLOCK_SIZE,
-        head_dim,
-        dt,
-        kv_cfg.quant,
-        kv_cfg.tq4_protect_boundaries,
-    ) as u64)
+    Some(estimate(layers, kv_heads, head_dim, dt))
 }
 
 /// Reset a paged slot to an empty `PagedSeq` (releasing all its physical blocks back to the pool).
@@ -439,7 +446,7 @@ pub(in crate::serve) fn ensure_free_blocks_for_step(
 
 /// Check if an incoming prompt fits in pool capacity (returns HTTP 400 string if `need > cap`).
 pub(crate) fn check_prompt_fits_pool(paged: &PagedEngineState, prompt_len: usize) -> std::result::Result<(), String> {
-    let need = prompt_len.div_ceil(KV_BLOCK_SIZE);
+    let need = paged.pool.blocks_for_tokens(prompt_len);
     let cap = paged.num_blocks();
     if need > cap {
         return Err(format!(
@@ -483,6 +490,7 @@ pub(in crate::serve) fn restore_paged_prefix(
     let seq = slot.cache.require_paged_mut()?;
     let reused = match plan {
         ReusePlan::Continue(n) => {
+            let n = seq.reusable_prefix(n);
             if seq.len() == n {
                 n
             } else if n < seq.len() && seq.truncate(n).is_ok() {
@@ -495,6 +503,7 @@ pub(in crate::serve) fn restore_paged_prefix(
             }
         }
         ReusePlan::TruncateStateless(n) => {
+            let n = seq.reusable_prefix(n);
             if seq.truncate(n).is_ok() {
                 slot.cached_tokens.truncate(n);
                 n

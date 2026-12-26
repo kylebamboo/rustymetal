@@ -354,13 +354,19 @@ fn paged_kv_keeps_legacy_tq4() {
     }
 
     // Unsupported quant modes fail closed with the pinned paged-kv string.
-    for bad in [KvQuant::Auto, KvQuant::Q8, KvQuant::Q4, KvQuant::TqK4V2, KvQuant::TqK3V2, KvQuant::SealedTq4] {
+    for bad in [KvQuant::Auto, KvQuant::Q8, KvQuant::Q4] {
         let cfg = KvCacheConfig { quant: Some(bad), ..Default::default() };
         let err = resolve_kv_at_load_for_paged("test", &model, cfg, None, 4096, 1, false, true).unwrap_err();
         assert!(
-            matches!(err, Error::InvalidArgument(ref m) if m == "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4"),
+            matches!(err, Error::InvalidArgument(ref m) if m == "--paged-kv supports only --kv-quant none, tq4, tq-k8v4, tq-k4v2, or tq-k3v2"),
             "{bad:?}: {err:?}"
         );
+    }
+    for quant in [KvQuant::TqK4V2, KvQuant::TqK3V2, KvQuant::SealedTq4] {
+        let cfg = KvCacheConfig { quant: Some(quant), ..Default::default() };
+        let err = resolve_kv_at_load_for_paged("test", &model, cfg, None, 4096, 1, false, true).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(ref m)
+            if m == "--paged-kv with sealed KV quantization requires --fast on GPU"), "{err:?}");
     }
 
     // --kv-sparse-top-k fails closed under paged_kv = true.
@@ -371,7 +377,7 @@ fn paged_kv_keeps_legacy_tq4() {
     };
     let err = resolve_kv_at_load_for_paged("test", &model, sparse, None, 4096, 1, false, true).unwrap_err();
     assert!(
-        matches!(err, Error::InvalidArgument(ref m) if m == "--paged-kv cannot be combined with --kv-sparse-top-k"),
+        matches!(err, Error::InvalidArgument(ref m) if m == "--paged-kv with --kv-sparse-top-k requires --fast on GPU"),
         "{err:?}"
     );
 }

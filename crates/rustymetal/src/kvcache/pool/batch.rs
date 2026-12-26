@@ -3,6 +3,7 @@
 use super::super::pool_alloc::lock_alloc;
 use super::super::{KvPlane, u32_of};
 use super::{BlockAllocator, PagedKvPool, PagedSeq};
+use super::paged_sealed::{self, seal_tx::{RawLayer, SealedPool}};
 use crate::{Array, AttnImpl, Dtype, Error, ExecMode, Result};
 use std::sync::{Arc, Mutex};
 
@@ -70,6 +71,8 @@ pub struct PagedBatchWriteTx<'a> {
     new_tail: Vec<u32>,
     pending_k: Vec<KvPlane>,
     pending_v: Vec<KvPlane>,
+    pending_sealed: Option<SealedPool>,
+    pending_raw: Vec<Vec<RawLayer>>,
     written_layers: Vec<bool>,
     committed: bool,
 }
@@ -104,6 +107,13 @@ impl<'a> PagedBatchWriteTx<'a> {
         scale: f32,
         attn: AttnImpl,
         exec_mode: ExecMode,
+    ) -> Result<Vec<Array>> {
+        self.write_and_attend_pre_rope(layer, slot_qkv, None, scale, attn, exec_mode)
+    }
+
+    pub(crate) fn write_and_attend_pre_rope(
+        &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], pre_rope: Option<&[(Array, Array)]>,
+        scale: f32, attn: AttnImpl, exec_mode: ExecMode,
     ) -> Result<Vec<Array>> {
         if layer >= self.pool.layers {
             return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.pool.layers)));
@@ -177,6 +187,41 @@ impl<'a> PagedBatchWriteTx<'a> {
             for &phys in &plan.target_blocks[plan.first_blk..plan.need_blocks] {
                 self.pool.check_writable_block(phys)?;
             }
+        }
+
+        if let Some(sealed) = &mut self.pending_sealed {
+            if exec_mode != ExecMode::Fast || attn != AttnImpl::Exact {
+                return Err(Error::Unsupported(paged_sealed::ERR_MODE.into()));
+            }
+            let mut next_pool = sealed.clone();
+            let mut staged = Vec::with_capacity(b);
+            if pre_rope.is_some_and(|p| p.len() != b) {
+                return Err(Error::InvalidArgument("paged sealed KV pre-RoPE batch size mismatch".into()));
+            }
+            for (s, (&qkv, plan)) in slot_qkv.iter().zip(&self.slots).enumerate() {
+                let pre = pre_rope.map(|p| &p[s]);
+                if pre.is_some_and(|(q, k)| q.shape() != qkv.q.shape() || q.dtype() != qkv.q.dtype() || k.shape() != qkv.k.shape()
+                    || q.device() != qkv.q.device() || k.device() != qkv.k.device())
+                {
+                    return Err(Error::InvalidArgument("paged sealed KV pre-RoPE tensor shape or device mismatch".into()));
+                }
+                let (raw, fresh) = next_pool.write(layer, &self.pending_raw[s][layer],
+                    &plan.target_blocks, plan.start_pos, qkv, pre, self.pool.dtype)?;
+                staged.push((raw, fresh));
+            }
+            let mut out = Vec::with_capacity(b);
+            for (s, ((raw, fresh), plan)) in staged.iter_mut().zip(&self.slots).enumerate() {
+                let pre_q = pre_rope.map(|p| &p[s].0);
+                let o = next_pool.attend(layer, raw, fresh.as_ref(), &plan.target_blocks, plan.start_pos,
+                    slot_qkv[s].q, pre_q, scale)?;
+                out.push(o);
+            }
+            *sealed = next_pool;
+            for (s, (raw, _)) in staged.into_iter().enumerate() {
+                self.pending_raw[s][layer] = raw;
+            }
+            self.written_layers[layer] = true;
+            return Ok(out);
         }
 
         // Chain writes linearly: pool[l] -> copy_block* -> write(0) -> ... -> write(B-1) = p_final.
@@ -284,7 +329,18 @@ impl<'a> PagedBatchWriteTx<'a> {
                 "PagedBatchWriteTx: not all layers written before commit".into(),
             ));
         }
-        if any_writes || !self.cow_new.is_empty() {
+        if let Some(sealed) = &self.pending_sealed {
+            let orig = self.pool.sealed.as_ref().ok_or_else(|| Error::Internal("missing committed sealed pool".into()))?;
+            for (base, pending) in orig.arrays().zip(sealed.arrays()) {
+                if base.ptr_id() != pending.ptr_id() && !base.donatable(2, 1) {
+                    return Err(Error::InvalidArgument(super::super::tq4::ERR_PAGED_DONATION.into()));
+                }
+            }
+            let mut refs = roots.to_vec();
+            refs.extend(sealed.arrays());
+            refs.extend(self.pending_raw.iter().flatten().flat_map(RawLayer::arrays));
+            crate::eval(&refs)?;
+        } else if any_writes || !self.cow_new.is_empty() {
             let don_err = if self.pool.quant.is_some_and(|q| q.is_tq4()) {
                 super::super::tq4::ERR_PAGED_DONATION
             } else {
@@ -308,6 +364,10 @@ impl<'a> PagedBatchWriteTx<'a> {
         }
         self.pool.k_pool = std::mem::take(&mut self.pending_k);
         self.pool.v_pool = std::mem::take(&mut self.pending_v);
+        self.pool.sealed = self.pending_sealed.take();
+        for (seq, raw) in self.seqs.iter_mut().zip(self.pending_raw.drain(..)) {
+            seq.raw = Some(raw);
+        }
         for (seq, plan) in self.seqs.iter_mut().zip(self.slots.iter_mut()) {
             seq.blocks = std::mem::take(&mut plan.target_blocks);
             seq.len = plan.start_pos + plan.t;
@@ -343,7 +403,6 @@ impl PagedKvPool {
     /// `refcount > 1` plus newly allocated tail blocks) required by [`Self::begin_batch_append`]
     /// for `(seqs, counts)`.
     pub fn blocks_needed_for_append(&self, seqs: &[&PagedSeq], counts: &[usize]) -> usize {
-        let bs = self.block_size;
         let alloc = lock_alloc(&self.alloc);
         let mut total = 0usize;
         for (seq, &t) in seqs.iter().zip(counts) {
@@ -352,8 +411,8 @@ impl PagedKvPool {
             }
             let off = seq.len;
             let end = off.saturating_add(t);
-            let first_blk = off / bs;
-            let need_blocks = end.div_ceil(bs);
+            let first_blk = seq.first_write_block(off);
+            let need_blocks = seq.blocks_for_len(end);
             for &id in seq.blocks.iter().take(need_blocks).skip(first_blk) {
                 if alloc.refcount(id) > 1 {
                     total = total.saturating_add(1);
@@ -381,23 +440,22 @@ impl PagedKvPool {
                 "begin_batch_append: seqs and counts must be non-empty and equal length".into(),
             ));
         }
-        let bs = self.block_size;
         let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(b);
         for (seq, &t) in seqs.iter().zip(counts) {
             if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
                 return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
             }
             let off = seq.len;
-            if off > seq.blocks.len().saturating_mul(bs) {
+            if seq.blocks_for_len(off) > seq.blocks.len() {
                 return Err(Error::InvalidArgument(format!(
                     "paged_kv: seq.len {off} exceeds blocks*block_size {}",
-                    seq.blocks.len() * bs
+                    seq.blocks.len() * self.block_size
                 )));
             }
             let end = off
                 .checked_add(t)
                 .ok_or_else(|| Error::InvalidArgument("begin_batch_append: token length overflow".into()))?;
-            ranges.push((off, t, off / bs, end.div_ceil(bs)));
+            ranges.push((off, t, seq.first_write_block(off), seq.blocks_for_len(end)));
         }
 
         // Single allocator lock: inspect CoW targets + extra tails across all B slots atomically.
@@ -493,7 +551,7 @@ impl PagedKvPool {
                 }
             }
             target_blocks.extend_from_slice(&tail);
-            let write_block_ids = if t > 0 {
+            let write_block_ids = if t > 0 && self.sealed.is_none() {
                 let slice = &target_blocks[first_blk..need_blocks];
                 match Array::from_indices(slice, &[slice.len()], self.device) {
                     Ok(a) => Some(a),
@@ -510,7 +568,7 @@ impl PagedKvPool {
 
         let mut pending_k = self.k_pool.clone();
         let mut pending_v = self.v_pool.clone();
-        for &(_, _, old_id, new_id) in &cow_new {
+        for &(_, _, old_id, new_id) in cow_new.iter().filter(|_| self.sealed.is_none()) {
             for l in 0..self.layers {
                 let res = (|| -> Result<()> {
                     pending_k[l] = pending_k[l].paged_copy_block(old_id, new_id)?;
@@ -525,6 +583,8 @@ impl PagedKvPool {
         }
 
         let layers = self.layers;
+        let pending_sealed = self.sealed.clone();
+        let pending_raw = seqs.iter().filter_map(|s| s.raw.clone()).collect();
         let seq_refs: Vec<&'a mut PagedSeq> = seqs.iter_mut().map(|s| &mut **s).collect();
         Ok(PagedBatchWriteTx {
             pool: self,
@@ -534,6 +594,8 @@ impl PagedKvPool {
             new_tail,
             pending_k,
             pending_v,
+            pending_sealed,
+            pending_raw,
             written_layers: vec![false; layers],
             committed: false,
         })

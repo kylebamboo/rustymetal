@@ -27,9 +27,7 @@ pub fn resolve_kv_at_load(
 
 /// Resolve the load-time policy against the requested concurrency, context, and `--paged-kv` mode.
 ///
-/// When `paged_kv` is `true`, bypasses the automatic `Tq4 -> SealedTq4` upgrade on eligible models
-/// so `PagedKvPool` keeps legacy `KvQuant::Tq4` / `KvQuant::TqK8V4` and honors
-/// `tq4_protect_boundaries`, while refusing unsupported quant modes and `--kv-sparse-top-k`.
+/// Fast GPU paging resolves `tq4` to sealed pages. Exact paging retains legacy TQ4.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_kv_at_load_for_paged(
     command: &str,
@@ -41,21 +39,20 @@ pub fn resolve_kv_at_load_for_paged(
     tq4_protect_explicit: bool,
     paged_kv: bool,
 ) -> Result<KvCacheConfig> {
-    if paged_kv && cfg.dyadic_sparse.is_some() {
-        return Err(crate::Error::InvalidArgument(
-            "--paged-kv cannot be combined with --kv-sparse-top-k".into(),
-        ));
-    }
-    if paged_kv
-        && let Some(q) = cfg.quant
-        && !matches!(q, KvQuant::Tq4 | KvQuant::TqK8V4)
-    {
-        return Err(crate::Error::InvalidArgument(
-            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4".into(),
-        ));
-    }
     if paged_kv {
-        return Ok(cfg);
+        let fast = model.exec_mode == crate::ExecMode::Fast && model.device == Device::Gpu;
+        crate::kvcache::tq4::paged_sealed::validate_mode(&cfg, fast)?;
+        let quant = if fast && cfg.quant == Some(KvQuant::Tq4) {
+            Some(KvQuant::SealedTq4)
+        } else {
+            cfg.quant
+        };
+        if quant.is_some_and(KvQuant::is_sealed) && tq4_protect_explicit {
+            return Err(crate::Error::InvalidArgument(
+                "--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4".into(),
+            ));
+        }
+        return Ok(KvCacheConfig { quant, ..cfg });
     }
     if model.deepseek41.is_some() {
         if cfg.quant.is_some() || cfg.window.is_some() {

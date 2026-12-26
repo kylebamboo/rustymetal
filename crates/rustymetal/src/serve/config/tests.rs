@@ -592,6 +592,8 @@ fn paged_kv_models_config_matrix() {
     let fast_ok = parse_router_config_json(r#"{"models":[{"path":"/m/a.gguf","paged_kv":true}]}"#).unwrap();
     assert!(fast_ok.models[0].serve.paged_kv);
     assert_eq!(fast_ok.models[0].exec_mode, ExecMode::Fast);
+    let sparse_ok = parse_router_config_json(r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"kv_quant":"tq-k3v2","kv_sparse_top_k":32}]}"#).unwrap();
+    assert_eq!(sparse_ok.models[0].serve.kv_config.dyadic_sparse.unwrap().top_k, 32);
 
     // Every incompatible models.json combination fails closed with its pinned refusal string.
     for (raw, want) in [
@@ -605,11 +607,11 @@ fn paged_kv_models_config_matrix() {
         ),
         (
             r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_quant":"q8"}]}"#,
-            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4",
+            "--paged-kv supports only --kv-quant none, tq4, tq-k8v4, tq-k4v2, or tq-k3v2",
         ),
         (
             r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_quant":"auto"}]}"#,
-            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4",
+            "--paged-kv supports only --kv-quant none, tq4, tq-k8v4, tq-k4v2, or tq-k3v2",
         ),
         (
             r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_window":128}]}"#,
@@ -617,7 +619,7 @@ fn paged_kv_models_config_matrix() {
         ),
         (
             r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_quant":"tq4","kv_sparse_top_k":16}]}"#,
-            "--paged-kv cannot be combined with --kv-sparse-top-k",
+            "--paged-kv with --kv-sparse-top-k requires --fast on GPU",
         ),
         (
             r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"embeddings":true}]}"#,

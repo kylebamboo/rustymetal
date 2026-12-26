@@ -53,6 +53,8 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("flash_decode_sealed_tq4_t1.metal", include_str!("msl/fast/flash_decode_sealed_tq4_t1.metal")),
     ("flash_prefill_tq4_t1.metal", include_str!("msl/fast/flash_prefill_tq4_t1.metal")),
     ("flash_decode_dyadic_tq4_t1.metal", include_str!("msl/fast/flash_decode_dyadic_tq4_t1.metal")),
+    ("paged_dyadic_route_t1.metal", include_str!("msl/fast/paged_dyadic_route_t1.metal")),
+    ("flash_decode_paged_sealed_tq4_t1.metal", include_str!("msl/fast/flash_decode_paged_sealed_tq4_t1.metal")),
     ("flash_decode_tq4_t1.metal", include_str!("msl/fast/flash_decode_tq4_t1.metal")),
     ("decode_pv_splitk_t1.metal", include_str!("msl/fast/decode_pv_splitk_t1.metal")),
     ("qsa_attn_t1.metal", include_str!("msl/fast/qsa_attn_t1.metal")),
@@ -200,7 +202,11 @@ impl Domain {
             return Domain::FastDense;
         } else if name.starts_with("t1_gguf_") {
             return Domain::FastGguf;
-        } else if name.starts_with("t1_tq4_sealed_") || name.starts_with("t1_tq4_dyadic_") {
+        } else if name.starts_with("t1_tq4_sealed_")
+            || name.starts_with("t1_tq4_dyadic_")
+            || name.starts_with("t1_tq4_paged_dyadic_")
+            || name.starts_with("t1_tq4_paged_sealed_")
+        {
             return Domain::SealedTq4Fast;
         } else if name.starts_with("t1_tq4_") {
             return Domain::FastTq4;
@@ -368,7 +374,7 @@ impl Domain {
             Domain::FastTq4 => (&[], &["flash_decode_tq4_t1.metal"]),
             Domain::SealedTq4Fast => (
                 &[],
-                &["flash_decode_sealed_tq4_t1.metal", "flash_prefill_tq4_t1.metal", "flash_decode_dyadic_tq4_t1.metal"],
+                &["flash_decode_sealed_tq4_t1.metal", "flash_prefill_tq4_t1.metal", "flash_decode_dyadic_tq4_t1.metal", "paged_dyadic_route_t1.metal", "flash_decode_paged_sealed_tq4_t1.metal"],
             ),
             Domain::FastGdp => (&[], &["gdp_t1.metal"]),
             Domain::FastM5Tensor => (

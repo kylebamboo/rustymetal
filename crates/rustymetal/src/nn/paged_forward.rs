@@ -55,7 +55,7 @@ impl LlamaModel {
                 "paged_kv: model has recurrent state; paged KV is not supported".into(),
             ));
         }
-        let is_tq4 = pool.quant().is_some_and(|q| q.is_tq4());
+        let is_tq4 = pool.quant().is_some_and(|q| q.is_tq4() || q.is_sealed());
         if is_tq4 && self.config.sliding_window.is_some() {
             return Err(Error::Unsupported(crate::kvcache::tq4::ERR_SWA_WINDOW_SHIFT.into()));
         }
@@ -164,6 +164,7 @@ impl LlamaModel {
             cursor += m;
         }
 
+        let sparse_paged = pool.has_sparse_metadata();
         let mut tx = pool.begin_batch_append(seqs, &counts)?;
 
         // Shape `[1, M_tot, hidden_size]` so every linear projection and MLP shares one weight read.
@@ -211,27 +212,36 @@ impl LlamaModel {
             let v_heads = yv.try_reshape(&[1, m_tot, c.num_kv_heads, c.head_dim])?;
 
             let mut owned_qkv = Vec::with_capacity(b);
+            let mut pre_rope = Vec::new();
             for (s, &(lo, hi, _)) in spans.iter().enumerate() {
                 let (cos_s, sin_s) = &rope_tables[s];
-                let q_s = q_normed
+                let pre_q = q_normed
                     .try_slice(1, lo, hi)?
-                    .try_transpose(&[0, 2, 1, 3])?
-                    .try_rope(cos_s, sin_s, false)?;
+                    .try_transpose(&[0, 2, 1, 3])?;
+                let q_s = pre_q.try_rope(cos_s, sin_s, false)?;
                 let q_s = match &q_temps[s] {
                     Some(ts) => q_s.try_binary(ts, BinaryOp::Mul)?,
                     None => q_s,
                 };
-                let k_s = k_normed
+                let pre_k = k_normed
                     .try_slice(1, lo, hi)?
-                    .try_transpose(&[0, 2, 1, 3])?
-                    .try_rope(cos_s, sin_s, false)?;
+                    .try_transpose(&[0, 2, 1, 3])?;
+                let k_s = pre_k.try_rope(cos_s, sin_s, false)?;
+                if sparse_paged {
+                    let q0 = match &q_temps[s] {
+                        Some(ts) => pre_q.try_binary(ts, BinaryOp::Mul)?,
+                        None => pre_q,
+                    };
+                    pre_rope.push((q0, pre_k));
+                }
                 let v_s = v_heads.try_slice(1, lo, hi)?.try_transpose(&[0, 2, 1, 3])?;
                 owned_qkv.push((q_s, k_s, v_s));
             }
             let slot_qkv: Vec<SlotQkv<'_>> =
                 owned_qkv.iter().map(|(q, k, v)| SlotQkv { q, k, v }).collect();
             let slot_outs =
-                tx.write_and_attend_layer(i, &slot_qkv, scale, self.attn_impl, self.exec_mode)?;
+                tx.write_and_attend_pre_rope(i, &slot_qkv, sparse_paged.then_some(pre_rope.as_slice()),
+                    scale, self.attn_impl, self.exec_mode)?;
 
             let o = if b == 1 {
                 slot_outs[0]

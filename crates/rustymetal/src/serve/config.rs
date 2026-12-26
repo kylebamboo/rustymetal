@@ -297,7 +297,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--paged-kv" => "paged_kv",
         "--attn" => "attn",
         "--matmul" => "matmul",
-        "--exact" | "--t2" => "exact",
+        "--fast" | "--exact" | "--t2" => "exact",
         "--no-tune-profile" => "no_tune_profile",
         "--cpu" => "cpu",
         "--f32-residual" => "f32_residual",

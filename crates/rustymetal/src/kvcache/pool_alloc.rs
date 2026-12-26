@@ -1,6 +1,7 @@
 //! Reference-counted physical block allocator and RAII [`PagedSeq`] for [`super::PagedKvPool`].
 
 use crate::{Error, Result};
+use super::tq4::paged_sealed::{self, seal_tx::RawLayer};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) fn lock_alloc(alloc: &Mutex<BlockAllocator>) -> MutexGuard<'_, BlockAllocator> {
@@ -114,6 +115,7 @@ pub struct PagedSeq {
     pub(crate) blocks: Vec<u32>,
     pub(crate) len: usize,
     pub(crate) block_size: usize,
+    pub(crate) raw: Option<Vec<RawLayer>>,
 }
 
 /// Backwards-compatible alias for [`PagedSeq`].
@@ -121,7 +123,7 @@ pub type SeqBlocks = PagedSeq;
 
 impl PagedSeq {
     pub(crate) fn empty(alloc: Arc<Mutex<BlockAllocator>>, block_size: usize) -> Self {
-        PagedSeq { alloc, blocks: Vec::new(), len: 0, block_size }
+        PagedSeq { alloc, blocks: Vec::new(), len: 0, block_size, raw: None }
     }
 
     pub fn blocks(&self) -> &[u32] {
@@ -140,6 +142,24 @@ impl PagedSeq {
         self.block_size
     }
 
+    pub(crate) fn reusable_prefix(&self, n: usize) -> usize {
+        if self.raw.is_some() && n > reference::tq4::SINK_ROWS {
+            let page = paged_sealed::complete(n);
+            if page < paged_sealed::complete(self.len) {
+                return paged_sealed::boundary(page);
+            }
+        }
+        n
+    }
+
+    pub(crate) fn blocks_for_len(&self, len: usize) -> usize {
+        if self.raw.is_some() { paged_sealed::pages(len) } else { len.div_ceil(self.block_size) }
+    }
+
+    pub(crate) fn first_write_block(&self, len: usize) -> usize {
+        if self.raw.is_some() { paged_sealed::complete(len) } else { len / self.block_size }
+    }
+
     /// Create a CoW-shared fork of `self`, retaining every physical block in the pool allocator.
     pub fn fork(&self) -> Result<Self> {
         self.fork_prefix(self.len)
@@ -153,7 +173,10 @@ impl PagedSeq {
                 self.len
             )));
         }
-        let keep = n.div_ceil(self.block_size);
+        if self.reusable_prefix(n) != n {
+            return Err(Error::Unsupported(paged_sealed::ERR_REPLAY.into()));
+        }
+        let keep = self.blocks_for_len(n);
         if keep > self.blocks.len() {
             return Err(Error::InvalidArgument(format!(
                 "paged_kv: seq.len {} exceeds blocks*block_size {}",
@@ -177,6 +200,7 @@ impl PagedSeq {
             blocks: retained,
             len: n,
             block_size: self.block_size,
+            raw: self.raw.as_ref().map(|raw| raw.iter().map(|l| l.prefix(n)).collect()),
         })
     }
 
@@ -189,7 +213,10 @@ impl PagedSeq {
                 self.len
             )));
         }
-        let keep = new_len.div_ceil(self.block_size);
+        if self.reusable_prefix(new_len) != new_len {
+            return Err(Error::Unsupported(paged_sealed::ERR_REPLAY.into()));
+        }
+        let keep = self.blocks_for_len(new_len);
         let mut alloc = lock_alloc(&self.alloc);
         let mut first_err = None;
         if keep < self.blocks.len() {
@@ -202,6 +229,11 @@ impl PagedSeq {
             }
         }
         self.len = new_len;
+        if let Some(raw) = &mut self.raw {
+            for layer in raw {
+                *layer = layer.prefix(new_len);
+            }
+        }
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),

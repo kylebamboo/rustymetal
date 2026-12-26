@@ -526,6 +526,12 @@ pub(super) fn encode_gpu(
         Prim::PagedKvCopyBlock { .. } | Prim::PagedKvWrite { .. } | Prim::KvAttentionPaged { .. } => {
             dispatches = crate::kvcache::encode_gpu_paged((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
+        Prim::PagedSealedAttention(params) => {
+            dispatches = crate::kvcache::tq4::paged_sealed::ops::encode((ctx, enc), params, inputs, ins, out, scratch)?;
+        }
+        Prim::PagedDyadicHeader | Prim::PagedDyadicSign | Prim::PagedDyadicFold => {
+            dispatches = crate::kvcache::tq4::paged_sealed::ops::encode_metadata((ctx, enc), prim, inputs, ins, out)?;
+        }
         Prim::KvSealedMean | Prim::KvSealedEncode { .. } | Prim::KvSealedAttention(_) => {
             dispatches = crate::kvcache::tq4::sealed::ops::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }

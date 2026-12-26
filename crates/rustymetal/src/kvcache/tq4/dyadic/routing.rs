@@ -1,5 +1,5 @@
 use super::DyadicRope;
-use reference::ops::{div, fma, mul, sub};
+use reference::ops::{add, div, fma, mul, sub};
 use reference::tq4::{BLOCK, SEAL_ROWS, h64_forward, splitmix64};
 use std::collections::VecDeque;
 use std::mem::size_of;
@@ -76,17 +76,37 @@ pub(super) fn sketch(rope: &DyadicRope, row: &[f32]) -> Vec<u32> {
 }
 
 pub(super) fn sign_words(row: &[f32]) -> Vec<u32> {
-    let mut bits = Vec::with_capacity(row.len().div_ceil(32));
-    for (group, chunk) in row.as_chunks::<BLOCK>().0.iter().enumerate() {
-        let h = h64_forward(chunk, splitmix64(group as u64));
-        for word in h.as_chunks::<32>().0 {
-            let packed = word.iter().enumerate().fold(0, |acc, (bit, &x)| {
+    walsh(row)
+        .chunks(32)
+        .map(|word| {
+            word.iter().enumerate().fold(0, |acc, (bit, &x)| {
                 acc | (u32::from(x.is_finite() && x >= 0.0) << bit)
-            });
-            bits.push(packed);
+            })
+        })
+        .collect()
+}
+
+pub(in crate::kvcache::tq4) fn walsh(row: &[f32]) -> Vec<f32> {
+    let mut transformed = Vec::with_capacity(row.len());
+    for (group, chunk) in row.chunks(BLOCK).enumerate() {
+        let mut padded = [0.0; BLOCK];
+        padded[..chunk.len()].copy_from_slice(chunk);
+        let h = h64_forward(&padded, splitmix64(group as u64));
+        transformed.extend_from_slice(&h[..chunk.len()]);
+    }
+    let groups = row.len() / BLOCK;
+    if groups.is_power_of_two() {
+        for stage in 0..groups.ilog2() {
+            let span = BLOCK << stage;
+            for pair in transformed.chunks_exact_mut(2 * span) {
+                let (low, high) = pair.split_at_mut(span);
+                for (a, b) in low.iter_mut().zip(high) {
+                    (*a, *b) = (add(*a, *b), sub(*a, *b));
+                }
+            }
         }
     }
-    bits
+    transformed
 }
 
 #[derive(Default)]

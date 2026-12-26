@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) mod dyadic;
+pub(crate) mod paged_sealed;
 pub(crate) mod encode;
 pub(crate) mod load;
 pub(crate) mod ops;

@@ -5,7 +5,7 @@
 
 use rustymetal::gguf::{ArrayValue, Header, Value};
 use rustymetal::json;
-use rustymetal::kvcache::{KvCacheConfig, KvQuant};
+use rustymetal::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant, PagedKvPool};
 use rustymetal::nn::{Config, LlamaModel, Weights};
 use rustymetal::serve::{ServeConfig, ShutdownHandle, serve_with_listener};
 use rustymetal::tokenizer::Tokenizer;
@@ -228,4 +228,91 @@ fn paged_kv_serve_fast_gpu_dense_and_tq4_concurrent_and_repeatable() {
         let b = run_once();
         assert_eq!(a, b, "quant={want_q}: Fast paged serve must be repeatable (T0)");
     }
+}
+
+#[test]
+fn paged_kv_serve_fast_gpu_sparse_four_slots_replay_forked_8k_prefix() {
+    let mut cfg = ServeConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        slots: 4,
+        ctx_size: 8448,
+        prefill_chunk: 512,
+        coop_prefill_chunk: Some(512),
+        default_max_tokens: 4,
+        alias: "paged-sparse".into(),
+        reasoning_split: false,
+        paged_kv: true,
+        kv_config: KvCacheConfig { quant: Some(KvQuant::Tq4), dyadic_sparse: Some(DyadicSparseConfig::new(32)),
+            ..KvCacheConfig::default() },
+        ..ServeConfig::default()
+    };
+    cfg.spec.ngram = Some(false);
+    let srv = FastServer::spawn(cfg);
+    let prefix = "a".repeat(8192);
+    let _ = complete(srv.addr(), &format!("{prefix}{}", "X".repeat(81)), 4);
+    let prompts = ["B", "M", "Q", "Z"].map(|suffix| format!("{prefix}{suffix}"));
+    let barrier = Arc::new(Barrier::new(prompts.len()));
+    let addr = srv.addr();
+    let concurrent: Vec<_> = prompts.iter().cloned().map(|prompt| {
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            barrier.wait();
+            complete(addr, &prompt, 4)
+        })
+    }).collect();
+    for (prompt, worker) in prompts.iter().zip(concurrent) {
+        let (text, reused) = worker.join().unwrap();
+        assert!(reused >= 8144, "expected a sealed 8K prefix hit, got {reused}");
+        let (serial, _) = complete(addr, prompt, 4);
+        assert_eq!(text, serial, "concurrent fork differs from serial replay");
+    }
+}
+
+#[test]
+fn paged_sparse_four_slot_batch_preserves_8k_forks_and_releases_pool() {
+    let model = build_fast_model(Device::Gpu);
+    let cfg = KvCacheConfig {
+        quant: Some(KvQuant::SealedTq4),
+        dyadic_sparse: Some(DyadicSparseConfig::new(32)),
+        ..Default::default()
+    };
+    let mut pool = PagedKvPool::for_model(&model, 144, 64, &cfg).unwrap();
+    pool.eval().unwrap();
+    let base_bytes = pool.bucketed_bytes();
+    let mut source = pool.new_seq();
+    let prefix = [12u32; 8192];
+    for chunk in prefix.chunks(512) {
+        model.forward_batch_tokens_paged(&mut pool, &mut [&mut source], &[chunk], &[false]).unwrap();
+    }
+    let baseline_free = pool.num_free();
+    let raw_bytes = pool.owned_bytes();
+    assert!(raw_bytes > 0);
+    let mut run = |tokens: [u32; 4]| {
+        let mut forks = [(); 4].map(|()| source.fork().unwrap());
+        assert_eq!(pool.owned_bytes(), raw_bytes);
+        let mut refs = forks.iter_mut().collect::<Vec<_>>();
+        let input = tokens.each_ref().map(std::slice::from_ref);
+        let first = model.forward_batch_tokens_paged(&mut pool, &mut refs, &input, &[false; 4]).unwrap();
+        let second = model.forward_batch_tokens_paged(&mut pool, &mut refs, &input, &[false; 4]).unwrap();
+        drop(refs);
+        for fork in &forks {
+            let tail = fork.blocks().len() - 1;
+            assert_eq!(fork.blocks()[..tail], source.blocks()[..tail]);
+            assert_ne!(fork.blocks()[tail], source.blocks()[tail]);
+        }
+        assert_eq!(pool.num_free(), baseline_free - 4);
+        assert_eq!(pool.bucketed_bytes(), base_bytes + pool.owned_bytes());
+        drop(forks);
+        assert_eq!(pool.num_free(), baseline_free);
+        assert_eq!(pool.owned_bytes(), raw_bytes);
+        first.iter().zip(&second).map(|(a, b)| (a.to_bits().unwrap(), b.to_bits().unwrap())).collect::<Vec<_>>()
+    };
+    let forward = run([14, 16, 18, 20]);
+    let reverse = run([20, 18, 16, 14]);
+    assert_eq!(forward, reverse.into_iter().rev().collect::<Vec<_>>());
+    source.release().unwrap();
+    assert_eq!(pool.owned_bytes(), 0);
+    assert_eq!(pool.num_free(), pool.num_blocks());
+    assert_eq!(pool.bucketed_bytes(), base_bytes);
 }

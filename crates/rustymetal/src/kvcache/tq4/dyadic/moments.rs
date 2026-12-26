@@ -5,7 +5,7 @@ use reference::tq4::SEAL_ROWS;
 use std::mem::size_of;
 
 #[derive(Clone, Debug)]
-pub(super) struct Moments {
+pub(in crate::kvcache::tq4) struct Moments {
     pub mass: usize,
     pub position: f32,
     pub key: Vec<f32>,
@@ -77,7 +77,7 @@ impl Moments {
     }
 }
 
-pub(super) struct DyadicSummaryNode {
+pub(in crate::kvcache::tq4) struct DyadicSummaryNode {
     pub start: usize,
     pub blocks: usize,
     pub heads: Vec<Moments>,

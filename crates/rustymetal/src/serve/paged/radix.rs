@@ -124,7 +124,7 @@ impl PagedRadixCache {
         self.entries
             .iter()
             .filter(|e| e.lora == *lora)
-            .map(|e| common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse))
+            .map(|e| e.seq.reusable_prefix(common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse)))
             .max()
             .unwrap_or(0)
     }
@@ -143,7 +143,7 @@ impl PagedRadixCache {
         }
         let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate().filter(|(_, e)| e.lora == *lora) {
-            let m = common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse);
+            let m = e.seq.reusable_prefix(common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse));
             if m > 0 && best.is_none_or(|(_, bm)| m > bm) {
                 best = Some((i, m));
             }

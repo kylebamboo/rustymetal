@@ -90,7 +90,8 @@ advanced / research options:
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
-  --paged-kv                       Block-paged KV cache scheduler (Fast GPU or Exact/CPU; --attn exact; dense, tq4, or tq-k8v4)
+  --paged-kv                       Block-paged KV scheduler (--attn exact; dense, tq4, or tq-k8v4)
+                                   Fast GPU also supports tq-k4v2, tq-k3v2, and sealed --kv-sparse-top-k
   --mtp[=K], --no-mtp              MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 / NemoChonk heads
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
   --mtp-model PATH                 External NemoChonk MTP sidecar GGUF (mutually exclusive with inline MTP,
@@ -126,6 +127,7 @@ advanced / research options:
   --no-mmap                        Read weight files into memory instead of mapping them (the file's size in
                                    anonymous memory, nothing read from the file after loading): for a network or
                                    removable volume, where a vanishing mapped file raises SIGBUS
+  --fast                           Tier T1 GPU execution (default)
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
   --no-tune-profile                Ignore tune_profile.json and force default static Tier T1 thresholds
   --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
@@ -224,23 +226,23 @@ pub fn check_paged_startup(
     slots_auto: bool,
     elapsed: std::time::Duration,
 ) -> rustymetal::Result<()> {
-    use rustymetal::kvcache::{KV_BLOCK_SIZE, PagedKvPool};
+    use rustymetal::kvcache::PagedKvPool;
     cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load_for_paged(
         "serve", model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit, true,
     )?;
     rustymetal::serve::paged::validate_paged_kv_model(model, cfg, &cfg.kv_config)?;
+    let (blk_per_slot, block_size) = rustymetal::serve::paged::paged_slot_geometry(cfg.ctx_size, cfg.kv_config.quant);
     if slots_auto {
-        let blk_per_slot = cfg.ctx_size.div_ceil(KV_BLOCK_SIZE).max(1);
-        let kv_per_slot = PagedKvPool::estimate_bucketed_bytes_for_model(model, blk_per_slot, KV_BLOCK_SIZE, &cfg.kv_config) as u64;
+        let kv_per_slot = PagedKvPool::estimate_bucketed_bytes_for_model(model, blk_per_slot, block_size, &cfg.kv_config) as u64;
         let auto = rustymetal::serve::auto_slots(model, weight_bytes, kv_per_slot, Some(0));
         eprintln!("--slots auto -> {auto}");
         cfg.slots = auto.slots;
     }
-    let nb = cfg.slots.max(1).saturating_mul(cfg.ctx_size.div_ceil(KV_BLOCK_SIZE).max(1));
+    let nb = cfg.slots.max(1).saturating_mul(blk_per_slot);
     let pb = rustymetal::serve::paged::check_paged_pool_budget(model, &cfg.kv_config, nb, weight_bytes, None)?;
     let gib = 1024.0 * 1024.0 * 1024.0;
     eprintln!(
-        "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, paged_kv=true (blocks={nb}, block_size={KV_BLOCK_SIZE}), pool {:.2} GiB)",
+        "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, paged_kv=true (blocks={nb}, block_size={block_size}), pool {:.2} GiB)",
         path.display(), elapsed, model.config.num_layers, model.device, weight_bytes as f64 / gib, pb as f64 / gib,
     );
     Ok(())

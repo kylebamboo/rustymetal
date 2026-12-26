@@ -79,6 +79,9 @@ impl PagedKvPool {
                 return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
             }
         }
+        if self.sealed.is_some() {
+            return Err(Error::Unsupported("paged sealed KV attention requires PagedBatchWriteTx".into()));
+        }
         let views: Vec<PagedSeqView<'_>> = seqs.iter().map(|s| s.as_view()).collect();
         self.attend_planes_with_views(
             layer,
@@ -200,6 +203,9 @@ impl PagedKvPool {
     /// or `3*L`/`4*L` (TQ4) backing pool buffers plus score scratch and TQ4 boundary Q8 gather
     /// temporary allowance.
     pub fn bucketed_bytes(&self) -> usize {
+        if let Some(sealed) = &self.sealed {
+            return sealed.bytes();
+        }
         let planes: usize = self
             .k_pool
             .iter()
@@ -235,6 +241,9 @@ impl PagedKvPool {
         quant: Option<KvQuant>,
         tq4_protect_boundaries: bool,
     ) -> usize {
+        if let Some(widths) = quant.and_then(KvQuant::sealed_widths) {
+            return super::paged_sealed::seal_tx::estimate(layers, num_blocks, hkv, head_dim, widths);
+        }
         let cfg = KvCacheConfig { quant, tq4_protect_boundaries, ..Default::default() };
         let blk_rows = num_blocks.saturating_mul(hkv).saturating_mul(block_size);
         let dense_side = crate::alloc::bucket(blk_rows.saturating_mul(head_dim).saturating_mul(dtype.size()));
@@ -287,7 +296,7 @@ impl PagedKvPool {
     ) -> usize {
         let c = &model.config;
         let dt = cfg.store_dt(model.activation_dtype());
-        Self::estimate_bucketed_bytes(
+        let bytes = Self::estimate_bucketed_bytes(
             c.num_layers,
             num_blocks,
             c.num_kv_heads,
@@ -296,6 +305,11 @@ impl PagedKvPool {
             dt,
             cfg.quant,
             cfg.tq4_protect_boundaries,
-        )
+        );
+        if cfg.quant.is_some_and(KvQuant::is_sealed) && cfg.dyadic_sparse.is_some() {
+            bytes.saturating_add(super::paged_sealed::seal_tx::sparse_pool_estimate(
+                c.num_layers, num_blocks, c.num_kv_heads, c.head_dim,
+            ))
+        } else { bytes }
     }
 }

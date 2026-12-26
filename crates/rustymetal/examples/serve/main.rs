@@ -85,6 +85,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cpu = true;
         } else if a == "--exact" || a == "--t2" {
             exact_t2 = true;
+        } else if a == "--fast" {
+            exact_t2 = false;
         } else if a == "--no-tune-profile" {
             cfg.no_tune_profile = true;
         } else if a == "--f32-residual" {

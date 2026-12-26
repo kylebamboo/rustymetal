@@ -383,10 +383,10 @@ static inline uint t1_dyadic_score_key(float score) {
 template <typename Q, uint D>
 static inline void t1_dyadic_sign_tile(
     device const Q* q, constant RxDyadicRoute& p, uint head, uint qfirst, uint count,
-    uint lane, uint sg, threadgroup uint* signs
+    uint lane, uint sg, threadgroup uint* signs, threadgroup float2* butterfly
 ) {
-    for (uint work = sg; work < count * (D / 64u); work += 4u) {
-        const uint g = work % (D / 64u), r = work / (D / 64u);
+    for (uint r = 0u; r < count; ++r) {
+      for (uint g = sg; g < D / 64u; g += 4u) {
         const ulong row = ulong(head) * p.gqa + qfirst + r;
         const uint col = g * 64u + lane * 2u;
         const uint masked = p.pi_mask[col / 32u] >> (col % 32u);
@@ -394,7 +394,20 @@ static inline void t1_dyadic_sign_tile(
         float2 x = float2(q[at], q[at + 1ul]);
         if ((masked & 1u) != 0u) x.x = 0.0f;
         if ((masked & 2u) != 0u) x.y = 0.0f;
-        x = t1_dyadic_h64(x, lane, t1_dyadic_splitmix64(g), false);
+        butterfly[g * 32u + lane] = t1_dyadic_h64(x, lane, t1_dyadic_splitmix64(g), false);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint span = 32u; span < D / 2u; span <<= 1u) {
+        for (uint i = 32u * sg + lane; i < D / 4u; i += 128u) {
+            const uint a = (i / span) * 2u * span + i % span;
+            const float2 lo = butterfly[a], hi = butterfly[a + span];
+            butterfly[a] = lo + hi;
+            butterfly[a + span] = lo - hi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      for (uint g = sg; g < D / 64u; g += 4u) {
+        const float2 x = butterfly[g * 32u + lane];
         const uint pair = t1_dyadic_sign(x.x) | (t1_dyadic_sign(x.y) << 1u);
         const uint lo = simd_or(lane < 16u ? pair << (2u * (lane % 16u)) : 0u);
         const uint hi = simd_or(lane >= 16u ? pair << (2u * (lane % 16u)) : 0u);
@@ -402,6 +415,8 @@ static inline void t1_dyadic_sign_tile(
             signs[r * (D / 32u) + 2u * g] = lo;
             signs[r * (D / 32u) + 2u * g + 1u] = hi;
         }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 static inline bool t1_dyadic_selected(device const uint* ids, uint k, uint id) {
@@ -448,7 +463,8 @@ template <typename Q, uint D>
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup uint recent_bits[128], signs[16 * (D / 32u)], scores[2048];
+    threadgroup uint recent_bits[128], signs[16 * (D / 32u)], scores[1792];
+    threadgroup float2 butterfly[D / 2u];
     threadgroup ulong top[128], winners[4];
     device const uint* prev = prior + ulong(head) * p.prev_stride;
     device uint* out = routes + ulong(head) * (130ul + p.k);
@@ -469,12 +485,12 @@ template <typename Q, uint D>
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float bonus = float(D) * (0.25f * (1.0f - as_type<float>(prev[1])));
     const uint w = D / 32u;
-    for (uint first = 0u; first < p.blocks; first += 2048u) {
-        const uint count = min(2048u, p.blocks - first);
+    for (uint first = 0u; first < p.blocks; first += 1792u) {
+        const uint count = min(1792u, p.blocks - first);
         for (uint i = tid; i < count; i += 128u) scores[i] = D;
         for (uint qfirst = 0u; qfirst < p.gqa; qfirst += 16u) {
             const uint queries = min(16u, p.gqa - qfirst);
-            t1_dyadic_sign_tile<Q, D>(q, p, head, qfirst, queries, lane, sg, signs);
+            t1_dyadic_sign_tile<Q, D>(q, p, head, qfirst, queries, lane, sg, signs, butterfly);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i = tid; i < count; i += 128u) {
                 device const uint* key = sketches + (ulong(head) * p.capacity + first + i) * w;

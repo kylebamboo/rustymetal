@@ -50,6 +50,7 @@ pub mod host;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "host_linux.rs"]
 pub mod host;
+mod neon;
 #[cfg(target_os = "macos")]
 mod objc;
 mod posix_consts;
@@ -62,6 +63,7 @@ pub mod sys;
 pub mod sys;
 
 pub use file_lock::{FileLock, FileLockKind, nofile_limit};
+pub use neon::xor_popcount;
 #[cfg(target_os = "macos")]
 pub use file_nocache::set_file_nocache;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]

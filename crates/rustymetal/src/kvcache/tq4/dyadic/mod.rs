@@ -7,9 +7,9 @@ pub(crate) mod metal_ops;
 mod metal_tests;
 #[cfg(test)]
 mod model_tests;
-mod moments;
+pub(super) mod moments;
 pub(crate) mod route_ops;
-mod routing;
+pub(super) mod routing;
 #[cfg(test)]
 mod tests;
 

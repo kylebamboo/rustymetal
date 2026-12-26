@@ -21,6 +21,7 @@ mod batch;
 pub use batch::{PagedBatchWriteTx, PagedSeqView, SlotQkv};
 
 use super::pool_alloc::lock_alloc;
+use super::tq4::paged_sealed::{self, seal_tx::SealedPool};
 pub use super::pool_alloc::{BlockAllocator, PagedSeq, SeqBlocks};
 use super::{KvPlane, KvQuant, u32_of};
 use crate::{Array, AttnImpl, Device, Dtype, Error, ExecMode, Result};
@@ -178,6 +179,7 @@ pub struct PagedKvPool {
     alloc: Arc<Mutex<BlockAllocator>>,
     k_pool: Vec<KvPlane>,
     v_pool: Vec<KvPlane>,
+    sealed: Option<SealedPool>,
 }
 
 impl PagedKvPool {
@@ -211,10 +213,18 @@ impl PagedKvPool {
             return Err(Error::InvalidArgument("PagedKvPool dimensions must be non-zero".into()));
         }
         let alloc = Arc::new(Mutex::new(BlockAllocator::new(num_blocks)?));
+        if let Some(widths) = quant.and_then(KvQuant::sealed_widths) {
+            if device != Device::Gpu || !matches!(dtype, Dtype::F16 | Dtype::BF16) || block_size != paged_sealed::PAGE_TOKENS {
+                return Err(Error::Unsupported("paged sealed KV requires GPU, 16-bit storage, and 64-token pages".into()));
+            }
+            let sealed = Some(SealedPool::new(layers, num_blocks, hkv, head_dim, widths)?);
+            return Ok(Self { layers, hkv, head_dim, block_size, dtype, device, quant, alloc,
+                k_pool: Vec::new(), v_pool: Vec::new(), sealed });
+        }
         let (k_pool, v_pool) = super::tq4::alloc_paged_planes(
             layers, num_blocks, hkv, block_size, head_dim, dtype, device, quant, tq4_protect_boundaries,
         )?;
-        Ok(PagedKvPool { layers, hkv, head_dim, block_size, dtype, device, quant, alloc, k_pool, v_pool })
+        Ok(PagedKvPool { layers, hkv, head_dim, block_size, dtype, device, quant, alloc, k_pool, v_pool, sealed: None })
     }
 
     /// Check that `model` and `cfg` are eligible for [`PagedKvPool`] (stateless uniform full-causal
@@ -244,7 +254,12 @@ impl PagedKvPool {
             || model.muse.is_some()
             || model.deepseek2.is_some()
             || model.nanbeige.is_some();
-        let is_tq4 = cfg.quant.is_some_and(|q| q.is_tq4());
+        let is_tq4 = cfg.quant.is_some_and(|q| q.is_tq4() || q.is_sealed());
+        if cfg.quant.is_some_and(KvQuant::is_sealed)
+            && (model.exec_mode != ExecMode::Fast || model.device != Device::Gpu)
+        {
+            return Err(Error::Unsupported(paged_sealed::ERR_MODE.into()));
+        }
         if is_tq4 && (cfg.window.is_some() || model.config.sliding_window.is_some()) {
             return Err(Error::Unsupported(super::tq4::ERR_SWA_WINDOW_SHIFT.into()));
         }
@@ -253,7 +268,7 @@ impl PagedKvPool {
                 "paged_kv: only full-mode non-quantised KV is supported".into(),
             ));
         }
-        if is_tq4 {
+        if cfg.quant.is_some_and(|q| q.is_tq4()) {
             reference::tq4::check_head_dim(model.config.head_dim).map_err(Error::Unsupported)?;
         }
         Ok(())
@@ -291,12 +306,12 @@ impl PagedKvPool {
         cfg: &super::KvCacheConfig,
     ) -> Result<Self> {
         Self::check_eligible(model, cfg)?;
-        cfg.validate(model.config.head_dim)?;
+        cfg.validate(Self::validation_dim(model.config.head_dim, cfg.quant))?;
         let c = &model.config;
         let act_dt = model.activation_dtype();
         cfg.check_activation(act_dt)?;
         let dt = cfg.store_dt(act_dt);
-        Self::new_with_config(
+        let mut pool = Self::new_with_config(
             c.num_layers,
             num_blocks,
             c.num_kv_heads,
@@ -306,12 +321,37 @@ impl PagedKvPool {
             model.device,
             cfg.quant,
             cfg.tq4_protect_boundaries,
-        )
+        )?;
+        if let (Some(sealed), Some(config)) = (&mut pool.sealed, cfg.dyadic_sparse) {
+            sealed.enable_sparse(model, config)?;
+        }
+        Ok(pool)
     }
 
     /// Create a new empty RAII [`PagedSeq`] bound to this pool.
     pub fn new_seq(&self) -> PagedSeq {
-        PagedSeq::empty(Arc::clone(&self.alloc), self.block_size)
+        let mut seq = PagedSeq::empty(Arc::clone(&self.alloc), self.block_size);
+        if self.sealed.is_some() {
+            seq.raw = Some(vec![Default::default(); self.layers]);
+        }
+        seq
+    }
+
+    pub(crate) fn validation_dim(dim: usize, quant: Option<KvQuant>) -> usize {
+        if quant.is_some_and(KvQuant::is_sealed) { paged_sealed::seal_tx::padded_dim(dim) } else { dim }
+    }
+
+    pub(crate) fn blocks_for_tokens(&self, len: usize) -> usize {
+        if self.sealed.is_some() { paged_sealed::pages(len) } else { len.div_ceil(self.block_size) }
+    }
+
+    pub(crate) fn has_sparse_metadata(&self) -> bool {
+        self.sealed.as_ref().is_some_and(SealedPool::has_sparse)
+    }
+
+    /// Bucketed bytes currently owned by refcounted sealed sinks and active tails.
+    pub fn owned_bytes(&self) -> usize {
+        self.sealed.as_ref().map_or(0, SealedPool::owned_bytes)
     }
 
     pub fn block_size(&self) -> usize {
@@ -356,7 +396,7 @@ impl PagedKvPool {
 
     /// Total logical byte footprint of K and V pools across all layers and blocks.
     pub fn bytes(&self) -> usize {
-        self.single_block_bytes().saturating_mul(self.num_blocks())
+        self.single_block_bytes().saturating_mul(self.num_blocks()).saturating_add(self.owned_bytes())
     }
 
     pub fn quant(&self) -> Option<KvQuant> {
@@ -365,6 +405,9 @@ impl PagedKvPool {
 
     /// Logical byte footprint of one physical block across K and V and all layers.
     pub fn single_block_bytes(&self) -> usize {
+        if let Some(sealed) = &self.sealed {
+            return sealed.arrays().map(|a| a.size() / a.shape()[0] * a.dtype().size()).sum();
+        }
         self.k_pool
             .iter()
             .zip(&self.v_pool)
@@ -418,6 +461,9 @@ impl PagedKvPool {
     /// new tail blocks, encodes single-block CoW copies, and returns a [`PagedWriteTx`].
     /// Superseded CoW blocks stay retained until [`PagedWriteTx::commit`] finishes `eval()`.
     pub fn begin_append<'a>(&'a mut self, seq: &'a mut PagedSeq, t: usize) -> Result<PagedWriteTx<'a>> {
+        if self.sealed.is_some() {
+            return Err(Error::Unsupported("paged sealed KV writes require PagedBatchWriteTx".into()));
+        }
         if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
             return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
         }
@@ -585,6 +631,9 @@ impl PagedKvPool {
 
     /// Gather `seq`'s active K and V planes (`Single` or split `Tq4 { qs, meta }`) from physical blocks.
     pub fn gather_layer_planes(&self, layer: usize, seq: &PagedSeq) -> Result<(KvPlane, KvPlane)> {
+        if self.sealed.is_some() {
+            return Err(Error::Unsupported("gather_layer_planes does not support paged sealed KV".into()));
+        }
         if layer >= self.layers {
             return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.layers)));
         }
@@ -658,6 +707,9 @@ impl PagedKvPool {
 
     /// Materialize all pending pool buffers.
     pub fn eval(&self) -> Result<()> {
+        if let Some(sealed) = &self.sealed {
+            return crate::eval(&sealed.arrays().collect::<Vec<_>>());
+        }
         let mut refs: Vec<&Array> = Vec::with_capacity(self.layers * 4);
         for l in 0..self.layers {
             self.k_pool[l].push_arrays(&mut refs);

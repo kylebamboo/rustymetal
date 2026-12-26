@@ -135,6 +135,8 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
             if use_mma { "t1_radix_trunk_mma".into() } else { "t1_radix_trunk_seg".into() }
         }
         Prim::FastKvAttentionPaged { .. } => super::fast_attn_paged::take_profile_label().into(),
+        Prim::PagedSealedAttention(p) if p[11] != 0 => "t1_tq4_paged_sealed_sparse".into(),
+        Prim::PagedSealedAttention(_) => "t1_tq4_paged_sealed_attend".into(),
         Prim::FastCsa2Attention { .. } => "t1_attn_csa2".into(),
         Prim::FastMhcSinkhornPost { dsv4: true, .. } => "t1_mhc_dsv4".into(),
         Prim::FastQsaAttention { .. } => "t1_qsa_attn".into(),

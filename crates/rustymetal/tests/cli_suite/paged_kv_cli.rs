@@ -14,6 +14,9 @@ fn cli_matrix_serve_paged_kv_interactions() {
     for args in [
         &["--paged-kv", "/tmp/nonexistent.gguf"][..],
         &["--paged-kv", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
+        &["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-sparse-top-k", "32", "/tmp/nonexistent.gguf"][..],
+        &["--paged-kv", "--fast", "--kv-quant", "tq-k4v2", "/tmp/nonexistent.gguf"][..],
+        &["--paged-kv", "--fast", "--kv-quant", "tq-k3v2", "/tmp/nonexistent.gguf"][..],
     ] {
         let mut argv = vec!["serve"];
         argv.extend_from_slice(args);
@@ -44,17 +47,27 @@ fn cli_matrix_serve_paged_kv_interactions() {
         (
             &["--paged-kv", "--exact", "--kv-quant", "tq4", "--kv-sparse-top-k", "16", "/tmp/nonexistent.gguf"][..],
             2,
-            "--paged-kv cannot be combined with --kv-sparse-top-k",
+            "--paged-kv with --kv-sparse-top-k requires --fast on GPU",
+        ),
+        (
+            &["--paged-kv", "--exact", "--kv-quant", "tq-k4v2", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv with sealed KV quantization requires --fast on GPU",
+        ),
+        (
+            &["--paged-kv", "--cpu", "--kv-quant", "tq-k3v2", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv with sealed KV quantization requires --fast on GPU",
         ),
         (
             &["--paged-kv", "--exact", "--kv-quant", "q8", "/tmp/nonexistent.gguf"][..],
             2,
-            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4",
+            "--paged-kv supports only --kv-quant none, tq4, tq-k8v4, tq-k4v2, or tq-k3v2",
         ),
         (
             &["--paged-kv", "--exact", "--kv-quant", "auto", "/tmp/nonexistent.gguf"][..],
             2,
-            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4",
+            "--paged-kv supports only --kv-quant none, tq4, tq-k8v4, tq-k4v2, or tq-k3v2",
         ),
         (
             &["--paged-kv", "--exact", "--kv-window", "128", "/tmp/nonexistent.gguf"][..],

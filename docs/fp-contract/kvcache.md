@@ -69,8 +69,8 @@ while single-slot non-sidecar `serve/spec_sidecar.rs::verify` wraps `model.forwa
 any complete block before it runs out of tail space. Rewinding to a positive target
 before the sealed boundary (`len != 0 && len.saturating_sub(16) < sealed_len`) is refused with
 `ERR_SEALED_REWIND` (`"KV rewind target precedes the sealed KV tail"`). Non-causal vision spans
-(`ERR_VISION_NONCAUSAL`), `shrink_to` / `shrink_to_fit`, `--context-shift`, and `PagedKvPool`
-(`ERR_SEALED_PAGED`: `"sealed KV is unavailable in paged pools"`) are refused.
+(`ERR_VISION_NONCAUSAL`), `shrink_to` / `shrink_to_fit`, and `--context-shift`
+are refused. Fast GPU paging uses the sealed-page format below.
 
 For each temporal block, head, side, and channel, sum the 64 stored values in ascending
 token order from positive zero, multiply by exactly `1/64`, and round to F16. Subtract
@@ -345,7 +345,12 @@ operation over pre-RoPE Q and immutable, head-major sign sketches and return
 a pending Metal output under the enclosing graph-undo transaction. Each step
 produces a fresh route buffer with ascending selected IDs and the next LRU
 state. The routing comparisons preserve the T0 score and block-ID tie break.
-A non-finite H64 component contributes a zero sign bit. Selecting all blocks
+A non-finite Walsh component contributes a zero sign bit. For routing only,
+the H64 outputs feed a cross-tile Walsh butterfly in ascending stride order
+(zero, one, two or three stages for 64, 128, 256 and 512 channels).
+Each stage computes low + high and low - high. Normalization after these stages
+is unnecessary for the sign predicate. The residual codec keeps its original
+block-local rotation. Selecting all blocks
 emits their IDs directly. If the effective budget exceeds 128 and selects
 only part of the prefix, routing uses the host reference. The fallback reads
 queries on the host and can evaluate earlier attention outputs and incur
@@ -798,8 +803,8 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
 
 **Serving scheduler integration (Slice 2B; `serve/paged.rs`, `serve/paged/{batch,radix,step}.rs`, `serve/config.rs`):**
 - `rustymetal serve --paged-kv` (router key `paged_kv`, default `false`) allocates one upfront
-  `PagedEngineState` sized to `default_pool_blocks(slots, ctx_size) = slots.max(1) * ceil(ctx_size / 256)`
-  blocks (`KV_BLOCK_SIZE = 256`), validates the bucketed pool budget against usable unified memory
+  `PagedEngineState` sized to `slots.max(1) * ceil(ctx_size / 256)` legacy blocks, or
+  `slots.max(1) * max(1, ceil(max(ctx_size - 16, 0) / 64))` sealed pages, validates the bucketed pool budget against usable unified memory
   (`check_paged_pool_budget`), and executes every prefill, ragged decode, and piggyback step strictly
   through `LlamaModel::forward_batch_tokens_paged` (zero silent contiguous fallback). `GET /props`
   reports `"paged_kv": bool`.
@@ -809,7 +814,7 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
 - Before every step, 2-tier deterministic LRU reclamation (`ensure_free_blocks_for_step`) evicts
   `PagedRadixCache` entries by `(last_used, entry_id)` first, then idle paged slots holding blocks by
   `(last_used, slot.id)` via `seq.release()`. Prompts exceeding total pool capacity
-  (`ceil(prompt_len / 256) > pool.num_blocks()`) return HTTP `400`; unrecoverable step exhaustion under
+  (using the active pool's block geometry) return HTTP `400`; unrecoverable step exhaustion under
   overcommit fails and resets only the offending slot with HTTP `503` (`"PagedKvPool exhausted ..."`),
   preserving sibling slots. `POST /slots/{id}?action=erase` is enabled without `--slot-save-path`;
   `aux_lane` requests share idle foreground paged slots; `excise` reasoning rewind capture is skipped
@@ -825,20 +830,56 @@ space: it is not a numerical bound and not 0-ULP versus the pre-quant activation
 Eligibility & mode guards (`pool.rs`, `pool/attend.rs`, `tq4/mod.rs`, `offload/cli/kv_load.rs`): a recurrent
 model returns `"paged_kv: model has recurrent state; paged KV is not supported"`. Any Llama 4 model returns
 `"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`. Windowed `Tq4` / `TqK8V4` returns
-`ERR_SWA_WINDOW_SHIFT`. Affine quantisation, sealed KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), unresolved `Auto`,
+`ERR_SWA_WINDOW_SHIFT`. Affine quantisation, unresolved `Auto`,
 a window, sinks, and a non-full model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse,
 DeepSeek2, Nanbeige, populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`
-(and sealed plane helpers return `ERR_SEALED_PAGED`). `attend_planes_with_views` supports `ExecMode::Fast` on
+for legacy paging. `attend_planes_with_views` supports `ExecMode::Fast` on
 GPU (dense via `FastKvAttentionPaged` below, and paged `Tq4`/`TqK8V4`/boundary-Q8 via the T1 paged path) and
 `ExecMode::Exact` (GPU or CPU); it refuses `AttnImpl::Flash` unless `ExecMode::Fast` on GPU
 (`"paged_kv: attention impl Flash is not supported (exact only)"`). `offload::cli::resolve_kv_at_load_for_paged`
-with `paged_kv = true` refuses `--kv-sparse-top-k` and quant modes outside `{none, tq4, tq-k8v4}` and bypasses
-the automatic `Tq4 -> SealedTq4` upgrade so `PagedKvPool` keeps legacy `Tq4` / `TqK8V4` and honors
-`tq4_protect_boundaries`. `serve/paged.rs::validate_paged_kv_config` (re-exported by `serve/config.rs`) and
+with `paged_kv = true` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`. Fast GPU
+`tq4` resolves to `SealedTq4`; Exact and CPU keep legacy `tq4`. The sealed presets and
+`--kv-sparse-top-k` require Fast GPU. Legacy `tq4` and `tq-k8v4` honor `tq4_protect_boundaries`.
+`serve/paged.rs::validate_paged_kv_config` (re-exported by `serve/config.rs`) and
 `serve/paged.rs::validate_paged_kv_model` additionally refuse `--embeddings`, `--attn flash`, `--low-mem`,
 `--context-shift`, `--slot-save-path`, `--cache-disk`, speculative flags (`--draft-*`, `--spec-ngram`,
 `--mtp > 0`, `--mtp-model`), `--mmproj`, residual steering, and bidirectional encoders;
 `serve/profile.rs::apply_resolved_knobs` skips cached tune-profile `attn` overrides when `paged_kv` is enabled.
+
+### Fast sealed-page routing and moments
+
+Fast GPU sealed paging keeps a lossless 16-row sink and starts its 64-row
+pages at token 16. A page becomes packed at its last token. Earlier queries
+in the same append see only the visible raw rows. The sink and active raw
+tail are shared by reference and copied on append. A radix match inside a
+previously sealed page ends at that page's start and replays the remaining
+tokens. Direct forks and truncations into previously sealed pages fail.
+Dense paged/contiguous maximum absolute bounds are 1e-4 F32, 1e-3 F16 and
+1e-2 BF16 queries. A page sketch projects the page's pre-RoPE key mean.
+An 80-channel attention head uses 128-channel codec storage and returns
+only its 80 activations. Its routing sketch still uses three words.
+
+The Fast sealed-page router uses the same symmetric low-frequency RoPE mask
+and routing-only Walsh transform as contiguous Wave 2C. An incomplete H64
+channel tile uses zero-padded input and emits only its real channels.
+Sketches have `ceil(D / 32)` words and zero high padding bits. Both signed
+zeros set a bit, and non-finite transformed channels clear it. The router
+scores each logical block through its physical page ID, using the maximum
+agreement over the GQA group. It selects the greatest keys
+`((D - popcount(q XOR page)) << 20) | (logical_block & 0xfffff)`,
+preferring newer logical blocks on ties, then emits ascending logical IDs.
+Scalar, NEON and Metal index parity requires zero mismatches. Query projection
+parity is checked where the absolute Walsh component exceeds `1e-5`.
+
+Each physical sparse-page header stores two F32 values per stored key
+channel and KV head, the pre-RoPE key mean and M2. The paged dyadic forest
+folds those headers together with sealed value means in ascending logical page
+order. Each leaf has mass 64. A binary carry joins the older subtree on the
+left with the newer subtree on the right, so at most 16 power-of-two nodes
+remain. The mean position of each node is the midpoint of its logical token
+interval. Selected pages use these same headers for subtraction from the
+forest. The remaining mass is discrete, and non-negative residual M2 is
+the F32 parallel Welford inverse with a zero clamp.
 
 ### Fast paged dense attention
 
