@@ -9,6 +9,7 @@ use reference::check::max_abs_diff;
 use reference::rng::Rng;
 use reference::rope::Scaling;
 use std::collections::HashMap;
+use std::sync::Arc;
 fn config() -> KvCacheConfig {
     KvCacheConfig { quant: Some(KvQuant::TqK4V2), dyadic_sparse: Some(DyadicSparseConfig::new(8)), ..Default::default() }
 }
@@ -182,29 +183,28 @@ fn dyadic_model_fixtures_run_the_dense_cpu_path() -> Result<()> {
 #[test]
 fn dyadic_model_forward_architectures_yarn_mistral_and_seal_boundaries() -> Result<()> {
     let modes = [
-        (ArchId::Standard, Dtype::F32, 1e-4),
-        (ArchId::Standard, Dtype::BF16, 1e-2),
-        (ArchId::Qwen35Hybrid, Dtype::F16, 1e-3),
-        (ArchId::MiniCpm5, Dtype::BF16, 1e-2),
-        (ArchId::Gemma4, Dtype::F32, 1e-4),
-        (ArchId::MuseGlimmer, Dtype::BF16, 1e-2),
+        (ArchId::Standard, Dtype::F32, 1e-4, false),
+        (ArchId::Standard, Dtype::F32, 1e-4, true),
+        (ArchId::Standard, Dtype::BF16, 1e-2, true),
+        (ArchId::Qwen35Hybrid, Dtype::F16, 1e-3, false),
+        (ArchId::MiniCpm5, Dtype::BF16, 1e-2, false),
+        (ArchId::Gemma4, Dtype::F32, 1e-4, false),
+        (ArchId::MuseGlimmer, Dtype::BF16, 1e-2, false),
     ];
     let prompt: Vec<_> = (0..(SINK_ROWS + SEAL_ROWS - 1)).map(|i| (i % 37) as u32).collect();
-    for (arch, dt, tol) in modes {
+    for (arch, dt, tol, yarn) in modes {
         let mut m = model(arch, dt, Device::Gpu)?;
-        if arch == ArchId::Standard {
-            if dt == Dtype::F32 {
-                m.config.attn_temp_scale = Some((0.2, 8));
-            } else {
-                m.config.rope_scaling = Scaling::Yarn {
-                    factor: 2.0,
-                    original_max_position_embeddings: 64.0,
-                    beta_fast: 32.0,
-                    beta_slow: 1.0,
-                    truncate: false,
-                    attention_factor: 1.1,
-                };
-            }
+        if yarn {
+            m.config.rope_scaling = Scaling::Yarn {
+                factor: 2.0,
+                original_max_position_embeddings: 64.0,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                truncate: false,
+                attention_factor: 1.1,
+            };
+        } else if arch == ArchId::Standard {
+            m.config.attn_temp_scale = Some((0.2, 8));
         }
         let mut dense = warm(&m, KvCacheConfig { dyadic_sparse: None, ..config() }, &prompt)?;
         let mut sparse = warm(&m, config(), &prompt)?;
@@ -224,7 +224,7 @@ fn dyadic_model_forward_architectures_yarn_mistral_and_seal_boundaries() -> Resu
         let again = m.forward(&[3], &mut repeat, true)?;
         assert_eq!(got.to_bits()?, again.to_bits()?, "{arch:?}: repeatability");
         let diff = max_abs_diff(&got.to_vec()?, &want);
-        assert!(diff <= tol, "{arch:?} {dt:?}: sparse/dense logit diff {diff} > {tol}");
+        assert!(diff <= tol, "{arch:?} {dt:?} YaRN={yarn}: sparse/dense logit diff {diff} > {tol}");
         let donors = match arch {
             ArchId::Gemma4 => 1,
             ArchId::MuseGlimmer | ArchId::Qwen35Hybrid => 2,
@@ -237,6 +237,63 @@ fn dyadic_model_forward_architectures_yarn_mistral_and_seal_boundaries() -> Resu
             assert_eq!(kd.to_bits()?, ks.to_bits()?);
             assert_eq!(vd.to_bits()?, vs.to_bits()?);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn dyadic_model_reuses_donor_moments_until_seal_or_reset() -> Result<()> {
+    let m = model(ArchId::Gemma4, Dtype::F32, Device::Gpu)?;
+    let mut c = warm(&m, config(), &vec![7; SINK_ROWS + 2 * SEAL_ROWS - 3])?;
+    let moments = |c: &KvCache| c.dyadic.as_ref()?.donor_moments(1);
+    let step = |c: &mut KvCache| m.forward(&[4], c, true)?.eval();
+    step(&mut c)?;
+    let Some((1, first)) = moments(&c) else { panic!("missing donor moments for one block") };
+    assert_eq!(count(&c), (1, 1));
+
+    let q = Array::from_slice(&[0.0; 4 * 64], &[1, 4, 1, 64], Device::Gpu)?;
+    let kv = Array::from_slice(&[0.0; 2 * 64], &[1, 2, 1, 64], Device::Gpu)?;
+    let planes = c.append_kv_layer(1, &kv, &kv)?;
+    for layer in [1, 2] {
+        let y = c.attend_dyadic_shared(1, layer, &q, &q, (&planes.0, &planes.1), 1.0, m.attn_impl, true)?;
+        let Some((_, inputs)) = y.pending() else { panic!("expected a pending sparse output") };
+        assert_eq!(inputs.len(), metal_ops::INPUT_COUNT);
+        assert!(Arc::ptr_eq(&inputs[metal_ops::INPUT_COUNT - 1].0, &first.0));
+    }
+
+    step(&mut c)?;
+    let Some((1, reused)) = moments(&c) else { panic!("missing reused donor moments") };
+    assert!(Arc::ptr_eq(&first.0, &reused.0));
+    step(&mut c)?;
+    let Some((1, at_seal)) = moments(&c) else { panic!("dense seal step touched the moments") };
+    assert!(Arc::ptr_eq(&first.0, &at_seal.0));
+    let undo = c.graph_undo();
+    step(&mut c)?;
+    let Some((2, refreshed)) = moments(&c) else { panic!("missing donor moments for two blocks") };
+    assert!(!Arc::ptr_eq(&first.0, &refreshed.0));
+    c.restore_graph_undo(undo);
+    assert!(moments(&c).is_none());
+    step(&mut c)?;
+    let Some((2, rebuilt)) = moments(&c) else { panic!("missing rebuilt donor moments") };
+    assert!(!Arc::ptr_eq(&refreshed.0, &rebuilt.0));
+    assert_eq!(refreshed.to_bits()?, rebuilt.to_bits()?);
+    c.reset_dyadic_routes();
+    assert!(moments(&c).is_none());
+    Ok(())
+}
+
+#[test]
+fn dyadic_model_rejects_invalid_rope_divisors_at_cache_construction() -> Result<()> {
+    let mut m = model(ArchId::Gemma4, Dtype::F32, Device::Gpu)?;
+    for (divisor, expected) in [
+        (0.0, "invalid dyadic rotary frequency divisors"),
+        (0.125, "dyadic RoPE frequencies or dimensions are invalid"),
+    ] {
+        let Some(divisors) = m.gemma4.as_mut().and_then(|g| g.rope_freqs_global.as_mut()) else {
+            panic!("missing Gemma rotary divisors");
+        };
+        divisors[0] = divisor;
+        assert!(matches!(DyadicCache::for_model(&m, &config()), Err(Error::InvalidArgument(msg)) if msg == expected));
     }
     Ok(())
 }

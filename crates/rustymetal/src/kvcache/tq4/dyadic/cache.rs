@@ -58,6 +58,7 @@ impl DyadicCache {
         if !amp.is_finite() || amp <= 0.0 {
             return Err(Error::InvalidArgument("dyadic rotary attention factor must be finite and positive".into()));
         }
+        DyadicRope::try_new(dim, frequencies.clone(), false)?;
         Ok(Self { dim, frequencies, amp, runtime: Mutex::new(Runtime::default()) })
     }
 
@@ -99,6 +100,11 @@ impl DyadicCache {
         (data.donors.len(), data.shared_routes.len())
     }
 
+    #[cfg(test)]
+    pub(super) fn donor_moments(&self, donor: usize) -> Option<(usize, Array)> {
+        self.runtime.lock().ok()?.donors.get(&donor)?.gpu_moments.clone()
+    }
+
     fn runtime_mut(&mut self) -> &mut Runtime {
         self.runtime.get_mut().unwrap_or_else(|poison| poison.into_inner())
     }
@@ -137,6 +143,7 @@ impl KvCache {
             let runtime = state.runtime_mut();
             for layer in runtime.donors.values_mut() {
                 layer.routes.iter_mut().for_each(|route| *route = LruRouteState::default());
+                layer.gpu_moments = None;
             }
             runtime.shared_routes.clear();
         }

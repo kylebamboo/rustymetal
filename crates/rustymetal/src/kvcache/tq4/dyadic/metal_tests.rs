@@ -52,7 +52,7 @@ fn dyadic_metal_pipelines_have_zero_register_spill_and_fit_threadgroups() -> Res
             assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
             let pipeline = ctx.pipeline(&name)?;
             assert!(pipeline.max_total_threads_per_threadgroup() >= threads(d));
-            assert!(pipeline.static_threadgroup_memory_length() <= 16 * 1024, "{name} SRAM");
+            assert!(pipeline.static_threadgroup_memory_length() <= 6_176, "{name} SRAM");
         }
     }
     Ok(())
@@ -138,16 +138,19 @@ fn dyadic_metal_subtracts_full_node_and_leaves_single_block_residual() -> Result
         cache(KvQuant::SealedTq4, Device::Gpu, Dtype::BF16, &[1, 1, rows, d], &k, &v)?,
     );
     let q = array(&[1.0; 64], &[1, 1, 1, d], Device::Gpu, Dtype::F32)?;
-    let config = DyadicSparseConfig::new(2);
-    let mut t0 = DyadicLayerState::try_new(config, 0, 1, DyadicRope::try_new(d, vec![], false)?)?;
-    let mut t1 = DyadicLayerState::try_new(config, 0, 1, DyadicRope::try_new(d, vec![], false)?)?;
     let (k, v) = planes(&cpu)?;
-    let want = t0.try_decode_scaled(k, v, (rows - 1) as u32, &[1.0; 64], 0.03)?;
-    assert_eq!(t0.nodes.iter().map(|n| n.blocks).collect::<Vec<_>>(), [2, 1]);
-    let selected = LruRouteState::default().select(&t0.sketches, 0, &[sketch(&t0.rope, &[1.0; 64])], d, 2);
-    assert_eq!(selected, [0, 2]);
-    let got = t1.try_decode_metal(planes(&gpu)?, &q, (rows - 1) as u32, 0.03, ExecMode::Fast)?;
-    assert!(max_abs_diff(&got.to_vec()?, &want) <= 1e-4);
+    // Block 2 is an untouched node at k=1 and a fully selected node at k=2.
+    for (budget, expected) in [(1, &[0][..]), (2, &[0, 2][..])] {
+        let config = DyadicSparseConfig::new(budget);
+        let mut t0 = DyadicLayerState::try_new(config, 0, 1, DyadicRope::try_new(d, vec![], false)?)?;
+        let mut t1 = DyadicLayerState::try_new(config, 0, 1, DyadicRope::try_new(d, vec![], false)?)?;
+        let want = t0.try_decode_scaled(k, v, (rows - 1) as u32, &[1.0; 64], 0.03)?;
+        assert_eq!(t0.nodes.iter().map(|n| n.blocks).collect::<Vec<_>>(), [2, 1]);
+        let selected = LruRouteState::default().select(&t0.sketches, 0, &[sketch(&t0.rope, &[1.0; 64])], d, budget);
+        assert_eq!(selected, expected);
+        let got = t1.try_decode_metal(planes(&gpu)?, &q, (rows - 1) as u32, 0.03, ExecMode::Fast)?;
+        assert!(max_abs_diff(&got.to_vec()?, &want) <= 1e-4, "top_k={budget}");
+    }
     Ok(())
 }
 

@@ -650,6 +650,7 @@ impl LlamaModel {
             let (q, k, v, pre) = if self.exec_mode == crate::ExecMode::Fast
                 && dev == Device::Gpu
                 && !a.output_gate
+                && !cache.dyadic_step(t)
                 && q_temp.is_none()
                 && let (Some(qn), Some(kn)) = (&a.q_norm, &a.k_norm)
                 && let Some(qkv_out) = yq.try_fast_qkv_rms_norm_rope_if_eligible(

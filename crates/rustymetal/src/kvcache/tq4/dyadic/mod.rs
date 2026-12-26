@@ -12,7 +12,7 @@ mod routing;
 #[cfg(test)]
 mod tests;
 
-use crate::{Error, Result};
+use crate::{Array, Error, Result};
 use reference::tq4::{SEAL_ROWS, SINK_ROWS, check_head_dim};
 use routing::{LruRouteState, SignSketchTable};
 use std::mem::size_of;
@@ -49,7 +49,7 @@ impl DyadicSparseConfig {
     }
 }
 
-/// CPU metadata for one committed, append-only global sealed KV layer.
+/// Sparse decode metadata for one committed, append-only global sealed KV layer.
 ///
 /// Keep one state per sequence and layer. Recreate the state when changing prefixes
 /// or resetting the cache. The state holds metadata only and borrows the KV planes
@@ -61,6 +61,8 @@ pub struct DyadicLayerState {
     sketches: SignSketchTable,
     routes: Vec<LruRouteState>,
     nodes: Vec<DyadicSummaryNode>,
+    route_rope: Vec<u32>,
+    gpu_moments: Option<(usize, Array)>,
 }
 
 impl DyadicLayerState {
@@ -70,6 +72,13 @@ impl DyadicLayerState {
         if heads == 0 || heads >= 65_536 {
             return Err(Error::InvalidArgument("dyadic KV requires 1..=65535 heads".into()));
         }
+        let mut route_rope = vec![0; 2 * rope.dim()];
+        for (a, b, theta) in rope.pairs() {
+            route_rope[2 * a] = b as u32;
+            route_rope[2 * a + 1] = (-theta).to_bits();
+            route_rope[2 * b] = a as u32;
+            route_rope[2 * b + 1] = theta.to_bits();
+        }
         Ok(Self {
             config,
             layer,
@@ -77,6 +86,8 @@ impl DyadicLayerState {
             rope,
             routes: (0..heads).map(|_| LruRouteState::default()).collect(),
             nodes: Vec::new(),
+            route_rope,
+            gpu_moments: None,
         })
     }
 
@@ -89,6 +100,8 @@ impl DyadicLayerState {
             + self.routes.iter().map(LruRouteState::heap_bytes).sum::<usize>()
             + self.nodes.capacity() * size_of::<DyadicSummaryNode>()
             + self.nodes.iter().map(DyadicSummaryNode::heap_bytes).sum::<usize>()
+            + self.route_rope.capacity() * size_of::<u32>()
+            + self.gpu_moments.as_ref().map_or(0, |(_, a)| a.size() * a.dtype().size())
     }
 
     fn block_start(block: usize) -> usize {

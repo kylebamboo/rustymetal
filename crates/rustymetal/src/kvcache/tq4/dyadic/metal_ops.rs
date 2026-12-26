@@ -62,6 +62,9 @@ impl DyadicLayerState {
         let mut post = q.to_vec()?;
         let blocks = rows.k.sealed_len / SEAL_ROWS;
         check_node_count(blocks)?;
+        if blocks > self.sketches.blocks() {
+            self.gpu_moments = None;
+        }
         if let Some((k, v)) = committed {
             let committed = Rows::new(self, k, v, position as usize, Device::Gpu)?;
             self.sync(&committed, blocks, false)?;
@@ -81,13 +84,8 @@ impl DyadicLayerState {
             self.rope.rotate(row, position as f32);
         }
 
-        let mut route = vec![0; 2 * dim];
-        for (a, b, theta) in self.rope.pairs() {
-            route[2 * a] = b as u32;
-            route[2 * a + 1] = (-theta).to_bits();
-            route[2 * b] = a as u32;
-            route[2 * b + 1] = theta.to_bits();
-        }
+        let mut route = Vec::with_capacity(self.route_rope.len() + 2 * self.nodes.len() + hkv * k);
+        route.extend_from_slice(&self.route_rope);
         for node in &self.nodes {
             route.extend([u32_of(node.start, "dyadic node start")?, u32_of(node.blocks, "dyadic node blocks")?]);
         }
@@ -95,19 +93,6 @@ impl DyadicLayerState {
             route.push(u32_of(block, "dyadic selected block")?);
         }
 
-        let mut moments = Vec::new();
-        for head in 0..hkv {
-            for node in &self.nodes {
-                let m = &node.heads[head];
-                moments.push(m.position);
-                moments.extend_from_slice(&m.key);
-                moments.extend_from_slice(&m.value);
-                moments.extend_from_slice(&m.key_m2);
-            }
-        }
-        if moments.is_empty() {
-            moments.push(0.0);
-        }
         let layout = [
             u32_of(self.nodes.len(), "dyadic nodes")?,
             u32_of(k, "dyadic selected blocks")?,
@@ -121,7 +106,7 @@ impl DyadicLayerState {
         inputs.push(Array::from_slice(&post, query.shape(), Device::Gpu)?);
         inputs.push(Array::from_indices(&layout, &[layout.len()], Device::Gpu)?);
         inputs.push(Array::from_indices(&route, &[route.len()], Device::Gpu)?);
-        inputs.push(Array::from_slice(&moments, &[moments.len()], Device::Gpu)?);
+        inputs.push(self.moments_on_gpu(blocks)?);
         let params = Attention {
             scale: scale.to_bits(),
             layer: self.layer,
@@ -145,6 +130,30 @@ impl DyadicLayerState {
             state.record(ids, blocks);
         }
         Ok(out)
+    }
+
+    fn moments_on_gpu(&mut self, blocks: usize) -> Result<Array> {
+        if let Some((cached_blocks, moments)) = &self.gpu_moments
+            && *cached_blocks == blocks
+        {
+            return Ok(moments.clone());
+        }
+        let mut moments = Vec::new();
+        for head in 0..self.routes.len() {
+            for node in &self.nodes {
+                let m = &node.heads[head];
+                moments.push(m.position);
+                moments.extend_from_slice(&m.key);
+                moments.extend_from_slice(&m.value);
+                moments.extend_from_slice(&m.key_m2);
+            }
+        }
+        if moments.is_empty() {
+            moments.push(0.0);
+        }
+        let array = Array::from_slice(&moments, &[moments.len()], Device::Gpu)?;
+        self.gpu_moments = Some((blocks, array.clone()));
+        Ok(array)
     }
 }
 

@@ -200,15 +200,23 @@ template <typename Q, typename T, uint D>
         }
         if (!residual) continue;
         const float count = float(64u * block_count), kept = count - float(taken);
-        const float weight = float(taken) / kept;
-        const float2 delta = t1_dyadic_load2(node, 1ul + col) - kmean;
-        const float2 removed_v = t1_dyadic_h64(vrot, sub, vmask, true) + vmean;
-        const float2 residual_k = fma(float2(weight), delta, t1_dyadic_load2(node, 1ul + col));
         const float2 full_m2 = t1_dyadic_load2(node, 1ul + 2ul * D + col);
-        const float2 rk_m2 = max(fma(float2(-count * weight), delta * delta, full_m2 - km2), float2(0.0f));
-        const float2 full_v = t1_dyadic_load2(node, 1ul + D + col);
-        const float2 residual_v = fma(float2(weight), full_v - removed_v, full_v);
-        const float rel = float(p.offset) - fma(weight, node[0] - pmean, node[0]);
+        float2 residual_k = t1_dyadic_load2(node, 1ul + col);
+        float2 residual_v = t1_dyadic_load2(node, 1ul + D + col);
+        float2 rk_m2 = full_m2;
+        float center = node[0];
+        // Every lane streams the same selected rows for this node.
+        if (taken != 0u) {
+            const float weight = float(taken) / kept;
+            const float2 delta = residual_k - kmean;
+            const float2 removed_v = t1_dyadic_h64(vrot, sub, vmask, true) + vmean;
+            residual_k = fma(float2(weight), delta, residual_k);
+            rk_m2 = fma(float2(-count * weight), delta * delta, full_m2 - km2);
+            residual_v = fma(float2(weight), residual_v - removed_v, residual_v);
+            center = fma(weight, center - pmean, center);
+        }
+        rk_m2 = max(rk_m2, float2(0.0f));
+        const float rel = float(p.offset) - center;
         const float2 q0 = t1_dyadic_load2(q, qbase + col);
         float2 rq, damped;
         #pragma unroll
