@@ -2,13 +2,13 @@
 
 mod attention;
 mod cache;
-pub(super) mod metal_ops;
+pub(crate) mod metal_ops;
 #[cfg(test)]
 mod metal_tests;
 #[cfg(test)]
 mod model_tests;
 mod moments;
-pub(super) mod route_ops;
+pub(crate) mod route_ops;
 mod routing;
 #[cfg(test)]
 mod tests;
@@ -66,6 +66,7 @@ pub struct DyadicLayerState {
     gpu_moments: Option<(usize, Array)>,
     gpu_sketches: Option<(usize, Array)>,
     gpu_rope: Option<Array>,
+    gpu_layout: Option<(usize, Array)>,
     route_gpu: Option<Array>,
 }
 
@@ -94,6 +95,7 @@ impl DyadicLayerState {
             gpu_moments: None,
             gpu_sketches: None,
             gpu_rope: None,
+            gpu_layout: None,
             route_gpu: None,
         })
     }
@@ -119,6 +121,7 @@ impl DyadicLayerState {
             self.gpu_moments.as_ref().map(|(_, a)| a),
             self.gpu_sketches.as_ref().map(|(_, a)| a),
             self.gpu_rope.as_ref(),
+            self.gpu_layout.as_ref().map(|(_, a)| a),
             self.route_gpu.as_ref(),
         ]
         .into_iter()

@@ -150,6 +150,12 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastGemma4PostAttnNorms { .. } => "t1_gemma4_post_attn_norms".into(),
         Prim::FastGemma4PostFfnNorms { .. } => "t1_gemma4_post_ffn_norms".into(),
         Prim::FastFlashDecodeGated { .. } => "t1_flash_decode_gated".into(),
+        Prim::KvSealedAttention(_) if inputs.len() == crate::kvcache::tq4::dyadic::route_ops::ROUTE_INPUT_COUNT => {
+            "t1_tq4_dyadic_route".into()
+        }
+        Prim::KvSealedAttention(_) if inputs.len() == crate::kvcache::tq4::dyadic::metal_ops::INPUT_COUNT => {
+            "t1_tq4_dyadic_attend".into()
+        }
         Prim::KvSealedAttention(p) if p.fast && inputs[0].shape()[2] > 16 => "t1_tq4_sealed_prefill".into(),
         Prim::KvSealedAttention(p) if p.fast => "t1_tq4_sealed_decode".into(),
         Prim::KvSealedAttention(_) => "kv_tq4_sealed_attention".into(),

@@ -8,7 +8,7 @@ use crate::{Array, Device, Dtype, Error, Result};
 use kernels::metal::MTLSize;
 use std::sync::Arc;
 
-pub(in crate::kvcache::tq4) const ROUTE_INPUT_COUNT: usize = 3;
+pub(crate) const ROUTE_INPUT_COUNT: usize = 3;
 pub(super) const HEADER: usize = 2 + MAX_RECENT_BLOCKS;
 pub(super) const THREADS: usize = 128;
 const MASK_WORDS: usize = 16;
@@ -201,7 +201,8 @@ pub(in crate::kvcache::tq4) fn encode(
         [h, cap, w] if h == heads && cap >= blocks && w == dim / 32 => cap,
         _ => return Err(Error::Unsupported(SHAPE_ERROR.into())),
     };
-    if sketches.dtype() != Dtype::U32
+    if heads == 0 || q.shape()[1] < heads || !q.shape()[1].is_multiple_of(heads)
+        || sketches.dtype() != Dtype::U32
         || sketches.offset() != MASK_WORDS
         || k > blocks
         || (k < blocks && k > MAX_RECENT_BLOCKS)

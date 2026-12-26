@@ -1,4 +1,4 @@
-use super::metal_ops::{check_dyadic_mode, check_node_count, pipeline_name, threads};
+use super::metal_ops::{ATTEND_THREADS, block_moments_bytes, check_dyadic_mode, check_node_count, moments_name, pipeline_name, tile_splits};
 use super::routing::sketch;
 use super::*;
 use crate::kvcache::{KvCache, KvCacheConfig, KvPlane, KvQuant};
@@ -44,12 +44,21 @@ fn planes(cache: &KvCache) -> Result<(&KvPlane, &KvPlane)> {
 #[test]
 fn dyadic_metal_pipelines_have_zero_register_spill_and_fit_threadgroups() -> Result<()> {
     let ctx = kernels::Context::new()?;
-    let lib = ctx.compile_domain_for("t1_tq4_dyadic_d64_f16")?;
+    let lib = ctx.compile_domain_for("t1_tq4_dyadic_attend_d64_f16")?;
+    let mut spills = Vec::new();
     for d in WIDTHS {
+        for dtype in [Dtype::F16, Dtype::BF16] {
+            let name = moments_name(d, dtype);
+            let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+            if flags.register_spill { spills.push(name.clone()); }
+            let pipeline = ctx.pipeline(&name)?;
+            assert!(pipeline.max_total_threads_per_threadgroup() >= d / 4);
+            assert!(pipeline.static_threadgroup_memory_length() <= 3_584, "{name} SRAM");
+        }
         for dtype in [Dtype::F16, Dtype::BF16, Dtype::F32] {
             let name = route_ops::pipeline_name(d, dtype);
             let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
-            assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
+            if flags.register_spill { spills.push(name.clone()); }
             let pipeline = ctx.pipeline(&name)?;
             assert!(pipeline.max_total_threads_per_threadgroup() >= route_ops::THREADS);
             assert!(pipeline.static_threadgroup_memory_length() <= 12 * 1024, "{name} SRAM");
@@ -57,12 +66,13 @@ fn dyadic_metal_pipelines_have_zero_register_spill_and_fit_threadgroups() -> Res
         for (q, kv, _) in TYPES {
             let name = pipeline_name(d, q, kv);
             let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
-            assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
+            if flags.register_spill { spills.push(name.clone()); }
             let pipeline = ctx.pipeline(&name)?;
-            assert!(pipeline.max_total_threads_per_threadgroup() >= threads(d));
-            assert!(pipeline.static_threadgroup_memory_length() <= 6_176, "{name} SRAM");
+            assert!(pipeline.max_total_threads_per_threadgroup() >= ATTEND_THREADS);
+            assert!(pipeline.static_threadgroup_memory_length() <= 3_584, "{name} SRAM");
         }
     }
+    assert!(spills.is_empty(), "{} must have kernelRegisterSpill=0", spills.join(", "));
     Ok(())
 }
 
@@ -71,7 +81,7 @@ fn dyadic_metal_matches_t0_widths_codecs_gqa_and_budgets() -> Result<()> {
     for (di, dim) in WIDTHS.into_iter().enumerate() {
         for (mi, mode) in MODES.into_iter().enumerate() {
             for (ti, (qd, kd, tol)) in TYPES.into_iter().enumerate() {
-                let group = [1, 4, 8][(ti + mi + di) % 3];
+                let group = [1, 2, 3, 4, 8][(ti + 2 * mi + di) % 5];
                 let heads = 2;
                 let blocks = [1, 2, 3, 5, 7, 9, 16, 17, 21, 31, 33, 64][mi * 4 + ti];
                 let top_k = [1, 4, 8, 16][(ti + di) % 4];
@@ -87,6 +97,7 @@ fn dyadic_metal_matches_t0_widths_codecs_gqa_and_budgets() -> Result<()> {
                 let v = sample(k.len(), 91);
                 let cpu = cache(mode, Device::Cpu, kd, &shape, &k, &v)?;
                 let gpu = cache(mode, Device::Gpu, kd, &shape, &k, &v)?;
+                assert!(tile_splits(dim, top_k.min(blocks)).1 > 1);
                 let qshape = [1, heads * group, 1, dim];
                 let q = array(&sample(heads * group * dim, 12), &qshape, Device::Gpu, qd)?;
                 let cfg = DyadicSparseConfig::new(top_k);
@@ -123,10 +134,31 @@ fn dyadic_metal_full_selection_matches_dense_sealed_t1() -> Result<()> {
             let mut state =
                 DyadicLayerState::try_new(DyadicSparseConfig::new(8), 0, hd, DyadicRope::try_new(dim, vec![], false)?)?;
             let got = state.try_decode_metal((kp, vp), &q, (len - 1) as u32, scale, ExecMode::Fast)?;
+            assert_eq!(block_moments_bytes(hd, 4, 4, dim, 0)?, 0);
             let want = super::super::sealed::attend(&q, k, v, 0, len - 1, scale, true, None)?;
             let err = max_abs_diff(&got.to_vec()?, &want.to_vec()?);
             assert!(err <= tol, "D={dim}, {dtype:?}: {err}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn dyadic_metal_empty_middle_matches_dense_without_a_split() -> Result<()> {
+    let (hkv, gqa, len) = (2, 3, SINK_ROWS + 7);
+    for dim in WIDTHS {
+        let data = sample(hkv * len * dim, 868);
+        let c = cache(KvQuant::SealedTq4, Device::Gpu, Dtype::BF16, &[1, hkv, len, dim], &data, &data)?;
+        let (kp, vp) = planes(&c)?;
+        let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (kp, vp) else { panic!("missing sealed KV") };
+        let q = array(&sample(hkv * gqa * dim, 49), &[1, hkv * gqa, 1, dim], Device::Gpu, Dtype::F32)?;
+        let mut state = DyadicLayerState::try_new(
+            DyadicSparseConfig::new(8), 0, hkv, DyadicRope::try_new(dim, vec![], false)?,
+        )?;
+        let got = state.try_decode_metal((kp, vp), &q, (len - 1) as u32, 0.125, ExecMode::Fast)?;
+        let want = super::super::sealed::attend(&q, k, v, 0, len - 1, 0.125, true, None)?;
+        assert_eq!(tile_splits(dim, 0).1, 1);
+        assert!(max_abs_diff(&got.to_vec()?, &want.to_vec()?) <= 1e-4);
     }
     Ok(())
 }
@@ -165,7 +197,8 @@ fn dyadic_metal_subtracts_full_node_and_leaves_single_block_residual() -> Result
 #[test]
 fn dyadic_metal_canonicalizes_nonfinite_rows() -> Result<()> {
     let d = 64;
-    let rows = SINK_ROWS + 2 * SEAL_ROWS + 1;
+    let blocks = 4;
+    let rows = SINK_ROWS + blocks * SEAL_ROWS + 1;
     for (qd, kd, bits) in
         [(Dtype::F32, Dtype::BF16, 0x7fc00000), (Dtype::F16, Dtype::F16, 0x7e00), (Dtype::BF16, Dtype::BF16, 0x7fc0)]
     {
@@ -174,6 +207,7 @@ fn dyadic_metal_canonicalizes_nonfinite_rows() -> Result<()> {
             (None, None, Some(f32::INFINITY)),
             (None, None, Some(f32::NEG_INFINITY)),
             (None, Some(rows - 1), None),
+            (None, Some(SINK_ROWS), None),
             (Some(SINK_ROWS), None, None),
         ]
         {
@@ -192,11 +226,15 @@ fn dyadic_metal_canonicalizes_nonfinite_rows() -> Result<()> {
             let cache = cache(KvQuant::SealedTq4, Device::Gpu, kd, &[1, 1, rows, d], &k, &v)?;
             let q = array(&q, &[1, 1, 1, d], Device::Gpu, qd)?;
             let r = DyadicRope::try_new(d, vec![], false)?;
-            let mut state = DyadicLayerState::try_new(DyadicSparseConfig::new(1), 0, 1, r)?;
+            let budget = if v_poison == Some(SINK_ROWS) { blocks } else { 2 };
+            let mut state = DyadicLayerState::try_new(DyadicSparseConfig::new(budget), 0, 1, r)?;
             let out = state.try_decode_metal(planes(&cache)?, &q, (rows - 1) as u32, 0.125, ExecMode::Fast)?;
             assert_eq!(out.to_bits()?, vec![bits; d]);
             let route = state.route_gpu.as_ref().ok_or_else(|| Error::Internal("missing route".into()))?.to_bits()?;
-            assert!(route[route_ops::HEADER] < 2);
+            let selected = &route[route_ops::HEADER..];
+            assert_eq!(selected.len(), budget);
+            assert!(selected.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(selected.iter().all(|&id| (id as usize) < blocks));
         }
     }
     Ok(())
@@ -269,8 +307,11 @@ fn dyadic_metal_route_matches_cpu_across_chunks_and_gqa_tiles() -> Result<()> {
                 let mut history = vec![0; hkv * header];
                 if blocks > 4096 {
                     for head in history.chunks_exact_mut(header) {
-                        head[0] = 1;
-                        head[2] = (blocks - 1) as u32;
+                        // A malformed length must use the fixed 128-word history on both substrates.
+                        head[0] = u32::MAX;
+                        for (id, dst) in (blocks - 128..blocks).zip(&mut head[2..]) {
+                            *dst = id as u32;
+                        }
                     }
                 }
                 let prior = Array::from_indices(&history, &[hkv, header], Device::Gpu)?;
@@ -314,6 +355,29 @@ fn dyadic_route_rejects_bad_state_and_buffer_sizes() -> Result<()> {
     bad.eval()?;
     assert!(matches!(state.next_route(&q, Some(&bad), 0, route_params(0)), Err(Error::Unsupported(msg))
         if msg == "dyadic route state shape or dtype mismatch"));
+    for q_heads in [1, 3] {
+        let mut state = DyadicLayerState::try_new(DyadicSparseConfig::new(2), 0, 2, rope(dim, false)?)?;
+        let query = array(&vec![0.0; q_heads * dim], &[1, q_heads, 1, dim], Device::Gpu, Dtype::F32)?;
+        let route = state.next_route(&query, None, 0, route_params(0))?;
+        assert!(matches!(route.eval(), Err(Error::Unsupported(msg))
+            if msg == "dyadic route state shape or dtype mismatch"));
+    }
+    Ok(())
+}
+
+#[test]
+fn dyadic_split_schedule_and_block_moments_limits() -> Result<()> {
+    for (dim, tile) in [(64, 4), (128, 4), (256, 2), (512, 1)] {
+        assert_eq!(tile_splits(dim, 0), (tile, 1));
+        assert_eq!(tile_splits(dim, 7), (tile, 8));
+        assert_eq!(tile_splits(dim, 1024), (tile, 256 / tile));
+    }
+    assert_eq!(block_moments_bytes(8, 16, 2048, 128, 196_608)?, 196_608);
+    assert_eq!(block_moments_bytes(8, 16, 16, 128, 0)?, 0);
+    for (heads, cap) in [(usize::MAX, usize::MAX), (8, 196_607)] {
+        assert!(matches!(block_moments_bytes(heads, 16, 2048, 128, cap), Err(Error::Unsupported(msg))
+            if msg == "dyadic block-moments scratch exceeds Metal allocation limit"));
+    }
     Ok(())
 }
 

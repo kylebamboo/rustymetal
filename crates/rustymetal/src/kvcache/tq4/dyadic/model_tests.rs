@@ -261,11 +261,14 @@ fn dyadic_model_reuses_donor_moments_until_seal_or_reset() -> Result<()> {
     let q = Array::from_slice(&[0.0; 4 * 64], &[1, 4, 1, 64], Device::Gpu)?;
     let kv = Array::from_slice(&[0.0; 2 * 64], &[1, 2, 1, 64], Device::Gpu)?;
     let planes = c.append_kv_layer(1, &kv, &kv)?;
+    let mut layout = None;
     for layer in [1, 2] {
         let y = c.attend_dyadic_shared(1, layer, &q, &q, (&planes.0, &planes.1), 1.0, m.attn_impl, true)?;
         let Some((_, inputs)) = y.pending() else { panic!("expected a pending sparse output") };
         assert_eq!(inputs.len(), metal_ops::INPUT_COUNT);
         assert!(Arc::ptr_eq(&inputs[metal_ops::INPUT_COUNT - 1].0, &first.0));
+        let block_layout = layout.get_or_insert_with(|| inputs[12].clone());
+        assert!(Arc::ptr_eq(&inputs[12].0, &block_layout.0));
         let (route, sketches) = routes(&c, layer)?;
         assert!(Arc::ptr_eq(&route.0, &inputs[13].0));
         assert!(Arc::ptr_eq(&sketches.0, &first_sketch.0));
@@ -457,12 +460,31 @@ fn dyadic_model_clears_pending_routes_and_counts_unique_gpu_bytes() -> Result<()
     shared.eval()?;
     let (share, sketches) = d.routing_arrays(1, 2).ok_or_else(|| Error::Internal("missing shared route".into()))?;
     let mut seen = HashSet::new();
-    let expected = [route, share, sketches, inputs[11].clone(), inputs[14].clone()].into_iter()
+    let expected = [route, share, sketches, inputs[11].clone(), inputs[12].clone(), inputs[14].clone()].into_iter()
         .filter_map(|a| a.storage()).map(|s| s.buffer().len()).sum::<usize>();
     assert!(expected > 0);
     assert_eq!(d.add_unique_bytes(&mut seen), expected);
-    assert_eq!(seen.len(), 5);
+    assert_eq!(seen.len(), 6);
     assert_eq!(d.add_unique_bytes(&mut seen), 0);
+    let dense = warm(&m, KvCacheConfig { dyadic_sparse: None, ..config() }, &[7; SINK_ROWS + SEAL_ROWS])?;
+    assert_eq!(c.bytes(), dense.bytes() + expected);
+    assert!(dense.dyadic.is_none());
+
+    let pending = attend(2)?;
+    let snap = c.snapshot_prefix()?;
+    assert!(d.routing_arrays(1, 2).is_none());
+    assert!(d.routing_arrays(1, 1).is_some());
+    drop(pending);
+
+    let pending = attend(2)?;
+    c.export_shared_from_snapshot(&snap)?;
+    assert!(d.routing_arrays(1, 2).is_none());
+    drop(pending);
+
+    let pending = attend(2)?;
+    c.export_shared_stateless_at(c.len())?;
+    assert!(d.routing_arrays(1, 2).is_none());
+    drop(pending);
     Ok(())
 }
 

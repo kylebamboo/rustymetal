@@ -506,9 +506,7 @@ impl KvCache {
         Ok(())
     }
 
-    /// Empty a pure-attention cache without evaluating anything it holds (after a failed forward
-    /// whose graph must not run again): every store and captured residual is dropped, the length is
-    /// 0 and a poisoned cache is usable again (nothing of the inconsistent state is left).
+    /// Empty a pure-attention cache, dropping pending graphs and clearing the poisoned state.
     pub(crate) fn forget_stateless(&mut self) -> Result<()> {
         if self.has_recurrent_state() {
             return Err(Error::Unsupported("forget_stateless requires a pure-attention cache without recurrent state".into()));
@@ -685,6 +683,9 @@ impl KvCache {
     /// Capture recurrent state handles at the current KV boundary.
     pub(crate) fn snapshot_prefix(&self) -> Result<KvPrefixSnapshot> {
         self.verify_prefix_stores(self.len)?;
+        if let Some(dyadic) = &self.dyadic {
+            dyadic.drop_pending_routes();
+        }
         crate::eval(&self.arrays())?;
         Ok(KvPrefixSnapshot {
             len: self.len,

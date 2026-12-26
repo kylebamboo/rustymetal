@@ -389,6 +389,9 @@ impl KvCache {
     /// Export contiguous evaluated `NewKv` layers for `0..prefix_len`, reusing `SharedKvTrunk`
     /// zero-copy when `prefix_len <= trunk_len` and materializing `[trunk, tail]` otherwise.
     pub(crate) fn export_shared_layers_at(&self, prefix_len: usize) -> Result<NewKv> {
+        if let Some(dyadic) = &self.dyadic {
+            dyadic.drop_pending_routes();
+        }
         let n = self.layers.len();
         if prefix_len == 0 {
             return Ok(vec![None; n]);
@@ -466,7 +469,7 @@ impl KvCache {
     /// any `SharedKvTrunk`, private tails, MLA/indexer stores, and recurrent states) into `seen`,
     /// returning the newly counted bytes. Deduplicates shared buffers across caches by `Arc<Storage>`.
     pub fn add_unique_bytes(&self, seen: &mut HashSet<usize>) -> usize {
-        let mut total = 0usize;
+        let mut total = self.dyadic.as_ref().map_or(0, |state| state.add_unique_bytes(seen));
         if let Some(ref tr) = self.shared_trunk {
             total = total.saturating_add(tr.add_unique_bytes(seen));
         }
@@ -649,6 +652,9 @@ impl KvCache {
             return Err(Error::InvalidArgument("KvPrefixSnapshot layer count mismatch".into()));
         }
         self.verify_prefix_stores(snap.len)?;
+        if let Some(dyadic) = &self.dyadic {
+            dyadic.drop_pending_routes();
+        }
         crate::eval(&self.arrays())?;
         let layers = self.export_shared_layers_at(snap.len)?;
         Ok(KvSharedPrefix {
@@ -671,6 +677,9 @@ impl KvCache {
             return Err(Error::Unsupported("export_shared_stateless_at requires a pure-attention cache".into()));
         }
         self.verify_prefix_stores(prefix_len)?;
+        if let Some(dyadic) = &self.dyadic {
+            dyadic.drop_pending_routes();
+        }
         crate::eval(&self.arrays())?;
         let n = self.layers.len();
         let layers = self.export_shared_layers_at(prefix_len)?;

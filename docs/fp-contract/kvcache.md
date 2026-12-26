@@ -215,28 +215,36 @@ pre-RoPE queries and the same physical positions, sealed block IDs, and
 sequence-owned metadata. `DyadicLayerState` precomputes the host RoPE pair table
 (`route_rope`) once at construction and uploads it as `gpu_rope`. It caches
 `gpu_sketches` and the packed forest buffer `gpu_moments` across non-seal
-tokens and refreshes them when the sealed block count grows. `memory_bytes()`
-accounts for the host pair table and the cached GPU arrays.
+tokens and refreshes them when the sealed block count grows. The GPU node layout
+is also reused for a given sealed block count. `memory_bytes()` accounts for the host pair table and the cached GPU arrays.
 
 The Metal schedule uses an F32 scale and mass per query head and at most 17
-active summary nodes. Each SIMD group owns one H64 block of channels, with
-two channels per lane. Rotary phases use precise Metal sine and cosine, including
-the query rotation at its physical position. Selected packed
-keys score against the query at its physical position, equivalently to relative
-RoPE against pre-RoPE keys. It keeps V means and dyadic summary values in the
-unrotated accumulator and packed V residuals in the H64 accumulator. After
-streaming each node's selected intersection, it skips Chan subtraction when no
-blocks in the node were selected (`taken == 0u`) and uses the stored moments
-directly. For a partially selected node it subtracts the selected moments in
-registers. A completely selected node contributes no summary. The final output
-inverse-transforms the packed V accumulator once. Any active non-finite operand
-or score poisons that query row with the dtype's canonical NaN.
+active summary nodes. A selected block's temporary moments are built once per KV
+head in a separate dispatch with its physical midpoint as the position mean.
+The dispatch is skipped for full selection. The attend tile uses four channels
+per lane and shares packed key and value loads across query heads. It uses
+precise Metal sine and cosine for query and summary rotations. Only the
+block-moments dispatch reconstructs the selected keys and applies per-row
+inverse RoPE. Split zero attends the sinks, tail, and residual summaries. An
+untouched node uses its stored moments directly, and a completely selected
+node contributes no summary. Other splits attend disjoint intervals of selected
+blocks in physical order. Each query group owns four channels per lane. For
+tiles with multiple query groups, the producing SIMD groups unpack each packed
+K/V row once and share partial scores and decoded V through threadgroup memory.
+
+Each split keeps four unrotated and four H64 value accumulators per lane in
+registers. It computes the key-center score once per query and block. The existing
+sealed merge combines their F32 softmax maxima, masses, and accumulators before
+inverse-transforming the H64 contribution once. Any active non-finite operand
+or score poisons the query row with the dtype's canonical NaN, including when
+only one split encounters it.
 
 The T1-to-T0 maximum absolute bounds are `1e-4` F32, `1e-3` F16, and
 `1e-2` BF16. Full selection has the same F32 and F16 bounds against dense
-sealed T1. The 16 attend pipelines require zero register spill and at most
-6,176 bytes of threadgroup memory. The 12 routing pipelines require zero
-register spill and at most 12 KiB of threadgroup memory. The sparse cache config requires a positive block budget,
+sealed T1. All 36 dyadic pipelines require zero register spill. The 12 routing
+pipelines use at most 12 KiB of threadgroup memory and the 16 attend pipelines
+use at most 3.5 KiB. Block-moments scratch is checked against the Metal
+allocation limit. The sparse cache config requires a positive block budget,
 sealed KV, and Fast execution. Default sealed dispatch keeps its existing FP
 contract.
 
@@ -279,7 +287,8 @@ copy-on-write in the 16-bit tail or sliding-window ring.
 The forest is rebuilt from batched reads of the committed packed planes, with
 the key inverse-RoPE coefficients reused across KV heads. Metal reuses the
 uploaded sketches, moments, and pair layout across steps. A pending route
-whose attention graph has yet to evaluate is discarded before the next step.
+whose attention graph has yet to evaluate is discarded before the next step
+and when capturing or exporting a prefix.
 The forest and route history are derived state and are absent
 from checkpoints, the v3 wire format, and `model_fingerprint` (which matches
 `dyadic_sparse = None`). Rollback (`rollback`, `restore_graph_undo`), cache

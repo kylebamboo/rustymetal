@@ -242,7 +242,7 @@ pub(crate) fn run_cpu(
     }
 }
 
-fn bytes<const N: usize>(p: [u32; N]) -> Vec<u8> {
+pub(in crate::kvcache::tq4) fn bytes<const N: usize>(p: [u32; N]) -> Vec<u8> {
     p.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
@@ -292,13 +292,34 @@ pub(in crate::kvcache::tq4) fn check_sealed_threads(name: &str, threads: usize, 
     Ok(())
 }
 
-fn sealed_split_bytes(rows: usize, splits: usize, d: usize, max_bytes: usize) -> Result<usize> {
+pub(in crate::kvcache::tq4) fn sealed_split_bytes(rows: usize, splits: usize, d: usize, max_bytes: usize) -> Result<usize> {
     rows.checked_mul(splits)
         .and_then(|x| x.checked_mul(8 * (d + 1)))
         .filter(|&x| x <= max_bytes)
         .ok_or_else(|| Error::Unsupported(
             "sealed attention split buffer exceeds Metal allocation limit".into(),
         ))
+}
+
+pub(in crate::kvcache::tq4) fn sealed_merge_pipeline(
+    ctx: &kernels::Context, dim: usize, dtype: Dtype,
+) -> Result<Arc<kernels::metal::ComputePipeline>> {
+    let name = format!("t1_tq4_sealed_merge_d{dim}_{}", dtype.name());
+    let pipeline = ctx.pipeline(&name)?;
+    check_sealed_threads(&name, SEALED_MERGE_THREADS, pipeline.max_total_threads_per_threadgroup())?;
+    Ok(pipeline)
+}
+
+pub(in crate::kvcache::tq4) fn encode_sealed_merge(
+    enc: &crate::eval::NodeEncoder, merge: &kernels::metal::ComputePipeline,
+    (partial, out): (&Storage, &Storage), (gate, gs): (&Array, &Storage), params: &[u8], rows: usize,
+) {
+    enc.set_pipeline(merge);
+    enc.set_buffer(0, partial.buffer(), 0);
+    enc.set_buffer(1, out.buffer(), 0);
+    enc.set_buffer(2, gs.buffer(), gate.offset() * gate.dtype().size());
+    enc.set_bytes(3, params);
+    enc.dispatch_threadgroups(MTLSize::x(rows.div_ceil(SEALED_MERGE_ROWS)), MTLSize::x(SEALED_MERGE_THREADS));
 }
 
 #[cfg(test)]
@@ -369,7 +390,7 @@ pub(crate) fn encode_gpu(
                 return Err(Error::Internal("sealed KV K/V capacities disagree".into()));
             }
             if inputs.len() == metal_ops::INPUT_COUNT {
-                return metal_ops::encode((ctx, enc), p, inputs, ins, out, capacities);
+                return metal_ops::encode((ctx, enc), p, inputs, ins, out, capacities, scratch);
             }
             let kv = &inputs[1];
             let suffix = crate::kvcache::store::kernel_dt(x.dtype(), kv.dtype());
@@ -383,10 +404,7 @@ pub(crate) fn encode_gpu(
             let pso = ctx.pipeline(&name)?;
             check_sealed_threads(&name, threads, pso.max_total_threads_per_threadgroup())?;
             let merge = if splits > 1 {
-                let name = format!("t1_tq4_sealed_merge_d{d}_{}", x.dtype().name());
-                let pipeline = ctx.pipeline(&name)?;
-                check_sealed_threads(&name, SEALED_MERGE_THREADS, pipeline.max_total_threads_per_threadgroup())?;
-                Some(pipeline)
+                Some(sealed_merge_pipeline(ctx, d, x.dtype())?)
             } else {
                 None
             };
@@ -441,17 +459,8 @@ pub(crate) fn encode_gpu(
                 MTLSize::x(threads),
             );
             if let (Some(partial), Some(merge)) = (partial, merge) {
-                enc.set_pipeline(&merge);
-                enc.set_buffer(0, partial.buffer(), 0);
-                enc.set_buffer(1, out.buffer(), 0);
                 let i = if p.gated { 11 } else { 0 };
-                enc.set_buffer(
-                    2,
-                    ins[i].buffer(),
-                    inputs[i].offset() * inputs[i].dtype().size(),
-                );
-                enc.set_bytes(3, &params);
-                enc.dispatch_threadgroups(MTLSize::x((h * n).div_ceil(SEALED_MERGE_ROWS)), MTLSize::x(SEALED_MERGE_THREADS));
+                encode_sealed_merge(enc, &merge, (&partial, out), (&inputs[i], &ins[i]), &params, h * n);
                 scratch.push(partial);
                 return Ok(2);
             }

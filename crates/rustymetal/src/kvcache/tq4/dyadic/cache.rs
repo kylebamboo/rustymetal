@@ -111,8 +111,6 @@ impl DyadicCache {
             .clone()
     }
 
-    // Snapshot and shared-trunk callers are wired in Slice 2B.
-    #[allow(dead_code, reason = "shared-trunk accounting is wired in Slice 2B")]
     pub(crate) fn add_unique_bytes(&self, seen: &mut HashSet<usize>) -> usize {
         let runtime = self
             .runtime
@@ -128,10 +126,6 @@ impl DyadicCache {
             .fold(0usize, |bytes, s| bytes.saturating_add(s.buffer().len()))
     }
 
-    #[allow(
-        dead_code,
-        reason = "snapshot and shared-prefix callers are wired in Slice 2B"
-    )]
     pub(crate) fn drop_pending_routes(&self) {
         let mut runtime = self
             .runtime
