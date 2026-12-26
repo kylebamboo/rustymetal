@@ -94,7 +94,7 @@ fn tq_zero_blocks_ties_subnormals_overflow_and_errors() {
     }
 
     let unsupported = quantize(GgufFormat::IQ1S, &[0.0; 256], None).unwrap_err();
-    assert!(unsupported.ends_with(", PTQ1_0, TQ1_0, TQ2_0)"), "{unsupported}");
+    assert!(unsupported.ends_with(", PTQ1_0, TQ1_0, TQ2_0, IQ3_XXS, IQ3_S)"), "{unsupported}");
 }
 
 #[test]

@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
-use rustymetal::gguf_quantize::{QuantImatrix, QuantType, QuantizeOptions, plan_with, quantize_gguf};
+use rustymetal::gguf_quantize::{PlanOverrides, QuantImatrix, QuantType, QuantizeOptions, plan_overridden, plan_with, quantize_gguf};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::imatrix::{Imatrix, ImatrixEntry, ImatrixFormat};
 use rustymetal::Device;
@@ -175,6 +175,175 @@ fn q2_k_and_iq4_plan_fallbacks_and_gpu_cpu_roundtrip() {
     assert!(reference::gguf_quant::quantize_iq4_xs(&huge_row, Some(&sparse_w)).is_err());
 }
 
+fn synthetic_imatrix_for(g: &Gguf, path: &std::path::Path) -> QuantImatrix {
+    let mut entries = BTreeMap::new();
+    let mut rng = Rng::new(77);
+    for t in g.tensors() {
+        if t.name != "token_embd.weight" && t.dims.len() >= 2 && !t.name.contains("_norm") {
+            let k = t.dims[0] * t.dims.get(2).copied().unwrap_or(1);
+            let in_sum2: Vec<f32> = rng.vec(k, 0.05, 4.0).into_iter().map(|v| v * 10.0).collect();
+            let n_mat = t.dims.get(2).copied().unwrap_or(1);
+            entries.insert(t.name.clone(), ImatrixEntry { in_sum2, counts: vec![10; n_mat], in_sum: None });
+        }
+    }
+    let im = Imatrix { format: ImatrixFormat::Gguf, entries, chunk_count: 10, chunk_size: 32, datasets: vec!["calib.txt".into()] };
+    std::fs::write(path, im.to_gguf_bytes().unwrap()).unwrap();
+    QuantImatrix::open(path).unwrap()
+}
+
+#[test]
+fn iq3_plan_fallbacks_imatrix_gate_overrides_and_gpu_cpu_roundtrip() {
+    for (s, qt, ftype) in [
+        ("iq3_s", QuantType::IQ3S, 26u32),
+        ("iq3_s_pure", QuantType::IQ3SPure, 26),
+        ("iq3_xxs", QuantType::IQ3XXS, 23),
+        ("iq3_xxs_pure", QuantType::IQ3XXSPure, 23),
+    ] {
+        assert_eq!(QuantType::parse(s), Some(qt));
+        assert_eq!(qt.file_type(), ftype);
+    }
+    let idx = |g: &Gguf, name: &str| g.tensors().iter().position(|t| t.name == name).unwrap();
+    // Missing --imatrix fails closed for IQ3XXS/IQ3XXSPure with verbatim string; IQ3S/IQ3SPure succeed.
+    let src = tmp("iq3-qwen3-512.gguf");
+    write_synthetic_qwen3(&src, 16, 8, 2, 256, 512, false); // n_gqa = 4, untied
+    let g = Gguf::open(&src, Device::Cpu).unwrap();
+    for qt in [QuantType::IQ3XXS, QuantType::IQ3XXSPure] {
+        let msg = format!("{}", plan_with(&g, qt, false).unwrap_err());
+        assert!(msg.contains("IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser"), "{qt:?}: {msg}");
+    }
+    // IQ3_S mix (untied, n_gqa = 4): output -> Q6_K, attn_v -> Q4_K, rest -> IQ3_S.
+    let p_s = plan_with(&g, QuantType::IQ3S, false).unwrap();
+    assert_eq!(p_s[idx(&g, "output.weight")], GgmlType::Q6_K);
+    assert_eq!(p_s[idx(&g, "token_embd.weight")], GgmlType::IQ3_S);
+    assert_eq!(p_s[idx(&g, "blk.0.attn_v.weight")], GgmlType::Q4_K);
+    assert_eq!(p_s[idx(&g, "blk.0.attn_output.weight")], GgmlType::IQ3_S);
+    assert_eq!(p_s[idx(&g, "blk.0.attn_q.weight")], GgmlType::IQ3_S);
+    assert_eq!(p_s[idx(&g, "blk.5.ffn_down.weight")], GgmlType::IQ3_S);
+    // IQ3_XXS mix (untied, n_gqa = 4, has_imatrix = true): output -> Q5_K, token_embd/attn_output -> IQ3_S,
+    // attn_v -> Q4_K, attn_q/attn_k/ffn_down -> IQ3_XXS (Slice 1 Design Lock).
+    let p_xxs = plan_with(&g, QuantType::IQ3XXS, true).unwrap();
+    assert_eq!(p_xxs[idx(&g, "output.weight")], GgmlType::Q5_K);
+    assert_eq!(p_xxs[idx(&g, "token_embd.weight")], GgmlType::IQ3_S);
+    assert_eq!(p_xxs[idx(&g, "blk.0.attn_v.weight")], GgmlType::Q4_K);
+    assert_eq!(p_xxs[idx(&g, "blk.0.attn_output.weight")], GgmlType::IQ3_S);
+    assert_eq!(p_xxs[idx(&g, "blk.0.attn_q.weight")], GgmlType::IQ3_XXS);
+    assert_eq!(p_xxs[idx(&g, "blk.0.attn_k.weight")], GgmlType::IQ3_XXS);
+    assert_eq!(p_xxs[idx(&g, "blk.5.ffn_down.weight")], GgmlType::IQ3_XXS);
+
+    // Non-256 fallback (ff = 288, tied): IQ3_S/IQ3_XXS -> IQ4_NL; tied token_embd -> Q6_K (IQ3_S) / Q5_K (IQ3_XXS).
+    let src288 = tmp("iq3-qwen3-288.gguf");
+    write_synthetic_qwen3(&src288, 16, 8, 2, 256, 288, true);
+    let g288 = Gguf::open(&src288, Device::Cpu).unwrap();
+    for (qt, im, embd_ty) in [
+        (QuantType::IQ3S, false, GgmlType::Q6_K),
+        (QuantType::IQ3SPure, false, GgmlType::IQ3_S),
+        (QuantType::IQ3XXS, true, GgmlType::Q5_K),
+        (QuantType::IQ3XXSPure, true, GgmlType::IQ3_XXS),
+    ] {
+        let p = plan_with(&g288, qt, im).unwrap();
+        assert_eq!(p[idx(&g288, "blk.8.ffn_down.weight")], GgmlType::IQ4_NL, "{qt:?}");
+        assert_eq!(p[idx(&g288, "token_embd.weight")], embd_ty, "{qt:?}");
+    }
+    // K % 32 != 0 fallback -> F16, and explicit K % 256 != 0 override refuses with pinned gguf_write message.
+    let src40 = tmp("iq3-k40.gguf");
+    let md40 = vec![
+        ("general.architecture".into(), Value::String("qwen3".into())),
+        ("qwen3.block_count".into(), Value::U32(1)),
+        ("qwen3.context_length".into(), Value::U32(256)),
+        ("qwen3.embedding_length".into(), Value::U32(40)),
+        ("qwen3.attention.head_count".into(), Value::U32(4)),
+        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+    ];
+    let spec40 = vec![
+        TensorSpec { name: "blk.0.attn_q.weight".into(), ty: GgmlType::F32, dims: vec![40, 2] },
+        TensorSpec { name: "output.weight".into(), ty: GgmlType::F32, dims: vec![288, 2] },
+    ];
+    {
+        let mut f = std::fs::File::create(&src40).unwrap();
+        let mut w = GgufWriter::new(&mut f, &md40, spec40).unwrap();
+        w.write_tensor(&vec![0u8; 40 * 2 * 4]).unwrap();
+        w.write_tensor(&vec![0u8; 288 * 2 * 4]).unwrap();
+        w.finish().unwrap();
+    }
+    let g40 = Gguf::open(&src40, Device::Cpu).unwrap();
+    assert_eq!(plan_with(&g40, QuantType::IQ3SPure, false).unwrap()[0], GgmlType::F16);
+    assert_eq!(plan_with(&g40, QuantType::IQ3XXSPure, true).unwrap()[0], GgmlType::F16);
+    for (ty, label) in [(GgmlType::IQ3_S, "IQ3_S"), (GgmlType::IQ3_XXS, "IQ3_XXS")] {
+        let out_err = tmp(&format!("iq3-ov-err-{label}.gguf"));
+        let opts = QuantizeOptions {
+            overrides: PlanOverrides { output_tensor_type: Some(ty), ..Default::default() },
+            ..Default::default()
+        };
+        let msg = format!("{}", quantize_gguf(&src40, &out_err, QuantType::IQ3SPure, &opts).unwrap_err());
+        assert!(msg.contains(&format!("GGUF tensor \"output.weight\": row length 288 is not a multiple of the {label} block size 256")), "{msg}");
+    }
+    // n_expert == 8: AttnK/AttnV -> Q8_0, AttnOut -> Q5_K for both IQ3S and IQ3XXS.
+    let src_moe = tmp("iq3-moe8.gguf");
+    let md_moe = vec![
+        ("general.architecture".into(), Value::String("qwen3moe".into())),
+        ("qwen3moe.block_count".into(), Value::U32(2)),
+        ("qwen3moe.context_length".into(), Value::U32(256)),
+        ("qwen3moe.embedding_length".into(), Value::U32(256)),
+        ("qwen3moe.attention.head_count".into(), Value::U32(4)),
+        ("qwen3moe.attention.head_count_kv".into(), Value::U32(4)),
+        ("qwen3moe.expert_count".into(), Value::U32(8)),
+        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+    ];
+    let moe_specs = vec![
+        TensorSpec { name: "blk.0.attn_k.weight".into(), ty: GgmlType::F32, dims: vec![256, 256] },
+        TensorSpec { name: "blk.0.attn_v.weight".into(), ty: GgmlType::F32, dims: vec![256, 256] },
+        TensorSpec { name: "blk.0.attn_output.weight".into(), ty: GgmlType::F32, dims: vec![256, 256] },
+        TensorSpec { name: "blk.0.ffn_down_exps.weight".into(), ty: GgmlType::F32, dims: vec![256, 16, 8] },
+    ];
+    {
+        let mut rng = Rng::new(91);
+        let mut f = std::fs::File::create(&src_moe).unwrap();
+        let mut w = GgufWriter::new(&mut f, &md_moe, moe_specs.clone()).unwrap();
+        for s in &moe_specs {
+            let n: usize = s.dims.iter().product();
+            w.write_tensor(&rng.vec(n, -0.3, 0.3).into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let g_moe = Gguf::open(&src_moe, Device::Cpu).unwrap();
+    let im_moe = synthetic_imatrix_for(&g_moe, &tmp("iq3-moe8.imatrix.gguf"));
+    for (qt, exp_ty) in [(QuantType::IQ3S, GgmlType::IQ3_S), (QuantType::IQ3XXS, GgmlType::IQ3_XXS)] {
+        let p = plan_overridden(&g_moe, qt, true, &PlanOverrides::default()).unwrap();
+        assert_eq!(p, vec![GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::Q5_K, exp_ty], "{qt:?}");
+        // 3-D MoE slab determinism across thread counts.
+        let (o1, o3) = (tmp(&format!("moe-{qt:?}-t1.gguf")), tmp(&format!("moe-{qt:?}-t3.gguf")));
+        quantize_gguf(&src_moe, &o1, qt, &QuantizeOptions { threads: 1, imatrix: Some(im_moe.clone()), ..Default::default() }).unwrap();
+        quantize_gguf(&src_moe, &o3, qt, &QuantizeOptions { threads: 3, imatrix: Some(im_moe.clone()), ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read(&o1).unwrap(), std::fs::read(&o3).unwrap(), "{qt:?} MoE thread invariance");
+    }
+
+    // End-to-end 2-layer model quantize + GPU == CPU 0-ULP forward + thread invariance.
+    let tiny = tmp("iq3-qwen3-tiny.gguf");
+    write_synthetic_qwen3(&tiny, 2, 8, 2, 256, 512, true);
+    let gt = Gguf::open(&tiny, Device::Cpu).unwrap();
+    let qim = synthetic_imatrix_for(&gt, &tmp("iq3-tiny.imatrix.gguf"));
+    for (tag, qt, im) in [
+        ("iq3_s", QuantType::IQ3S, None),
+        ("iq3_s_pure", QuantType::IQ3SPure, Some(qim.clone())),
+        ("iq3_xxs", QuantType::IQ3XXS, Some(qim.clone())),
+        ("iq3_xxs_pure", QuantType::IQ3XXSPure, Some(qim.clone())),
+    ] {
+        let (out1, out3) = (tmp(&format!("tiny-{tag}-1.gguf")), tmp(&format!("tiny-{tag}-3.gguf")));
+        let rep = quantize_gguf(&tiny, &out1, qt, &QuantizeOptions { threads: 1, imatrix: im.clone(), ..Default::default() }).unwrap();
+        quantize_gguf(&tiny, &out3, qt, &QuantizeOptions { threads: 3, imatrix: im.clone(), ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read(&out1).unwrap(), std::fs::read(&out3).unwrap(), "{tag}: thread mismatch");
+        if im.is_some() {
+            assert!(rep.iter().any(|r| r.name == "blk.0.attn_q.weight" && r.imatrix), "{tag}: imatrix unused");
+        }
+        let mg = Gguf::open(&out1, Device::Gpu).unwrap().load_model().unwrap();
+        let mc = Gguf::open(&out1, Device::Cpu).unwrap().load_model().unwrap();
+        let (mut cg, mut cc) = (mg.new_cache(), mc.new_cache());
+        let lg = mg.forward(&[3, 7, 11], &mut cg, false).unwrap();
+        let lc = mc.forward(&[3, 7, 11], &mut cc, false).unwrap();
+        assert_eq!(lg.to_bits().unwrap(), lc.to_bits().unwrap(), "GPU != CPU on {tag}");
+    }
+}
+
 #[test]
 #[ignore = "needs RUSTYMETAL_REF_QUANTIZE (the reference quantiser binary)"]
 fn byte_identical_to_llama_quantize() {
@@ -198,28 +367,39 @@ fn byte_identical_to_llama_quantize() {
     std::fs::write(&im_path, im.to_gguf_bytes().unwrap()).unwrap();
     let qim = QuantImatrix::open(&im_path).unwrap();
 
-    for (ref_ty, qt) in [("Q2_K", QuantType::Q2K), ("Q2_K_S", QuantType::Q2KS), ("IQ4_NL", QuantType::IQ4NL), ("IQ4_XS", QuantType::IQ4XS)] {
+    for (ref_ty, pure, qt) in [
+        ("Q2_K", false, QuantType::Q2K),
+        ("Q2_K_S", false, QuantType::Q2KS),
+        ("IQ4_NL", false, QuantType::IQ4NL),
+        ("IQ4_XS", false, QuantType::IQ4XS),
+        ("IQ3_S", false, QuantType::IQ3S),
+        ("IQ3_S", true, QuantType::IQ3SPure),
+        ("IQ3_XXS", true, QuantType::IQ3XXSPure),
+    ] {
         for with_im in [false, true] {
-            if qt == QuantType::Q2KS && !with_im {
-                // Verify both rustymetal and the reference quantiser reject Q2_K_S without --imatrix
-                let ours_p = tmp("ours-Q2_K_S-err.gguf");
+            if matches!(qt, QuantType::Q2KS | QuantType::IQ3XXSPure) && !with_im {
+                let ours_p = tmp(&format!("ours-{ref_ty}-err.gguf"));
                 assert!(quantize_gguf(&src, &ours_p, qt, &QuantizeOptions { threads: 4, imatrix: None, ..Default::default() }).is_err());
                 continue;
             }
-            let ours_p = tmp(&format!("ours-{ref_ty}-{with_im}.gguf"));
-            let theirs_p = tmp(&format!("theirs-{ref_ty}-{with_im}.gguf"));
+            let tag = if pure { format!("{ref_ty}-pure") } else { ref_ty.to_string() };
+            let ours_p = tmp(&format!("ours-{tag}-{with_im}.gguf"));
+            let theirs_p = tmp(&format!("theirs-{tag}-{with_im}.gguf"));
             let opts = QuantizeOptions { threads: 4, imatrix: if with_im { Some(qim.clone()) } else { None }, ..Default::default() };
             quantize_gguf(&src, &ours_p, qt, &opts).unwrap();
             let mut cmd = Command::new(&bin);
+            if pure {
+                cmd.arg("--pure");
+            }
             if with_im {
                 cmd.arg("--imatrix").arg(&im_path);
             }
             let st = cmd.arg(&src).arg(&theirs_p).arg(ref_ty).arg("4").output().unwrap();
-            assert!(st.status.success(), "the reference quantiser {ref_ty} im={with_im} failed: {}", String::from_utf8_lossy(&st.stderr));
+            assert!(st.status.success(), "the reference quantiser {tag} im={with_im} failed: {}", String::from_utf8_lossy(&st.stderr));
             let ours_b = std::fs::read(&ours_p).unwrap();
             let theirs_b = std::fs::read(&theirs_p).unwrap();
-            assert_eq!(ours_b.len(), theirs_b.len(), "file size mismatch on {ref_ty} im={with_im}");
-            assert_eq!(ours_b, theirs_b, "whole-file byte mismatch on {ref_ty} im={with_im}");
+            assert_eq!(ours_b.len(), theirs_b.len(), "file size mismatch on {tag} im={with_im}");
+            assert_eq!(ours_b, theirs_b, "whole-file byte mismatch on {tag} im={with_im}");
         }
     }
 }

@@ -101,7 +101,7 @@ fn encoder_bytes_are_pinned() {
 }
 
 /// Every type the encoder writes, with the harness's name for it.
-const TYPES: [(GgufFormat, &str); 11] = [
+const TYPES: [(GgufFormat, &str); 13] = [
     (GgufFormat::Q8_0, "q8_0"),
     (GgufFormat::Q4K, "q4_K"),
     (GgufFormat::Q6K, "q6_K"),
@@ -113,9 +113,11 @@ const TYPES: [(GgufFormat, &str); 11] = [
     (GgufFormat::Q2K, "q2_K"),
     (GgufFormat::IQ4NL, "iq4_nl"),
     (GgufFormat::IQ4XS, "iq4_xs"),
+    (GgufFormat::IQ3XXS, "iq3_xxs"),
+    (GgufFormat::IQ3S, "iq3_s"),
 ];
 
-const PINNED: [(&str, u64); 11] = [
+const PINNED: [(&str, u64); 13] = [
     ("q8_0", 0xc537_c1cb_052c_bd8d),
     ("q4_K", 0x97e7_258a_c814_becd),
     ("q6_K", 0xd8e8_8326_1003_2378),
@@ -127,6 +129,8 @@ const PINNED: [(&str, u64); 11] = [
     ("q2_K", 0x8e5f_88c1_fc35_8531),
     ("iq4_nl", 0xa1e7_eb9e_cdf4_b9ee),
     ("iq4_xs", 0xe1a4_7356_3664_b3ef),
+    ("iq3_xxs", 0xc49d_4c59_a5cd_6e36),
+    ("iq3_s", 0x83a9_1f40_1fbf_dca9),
 ];
 
 // ---- the weighted (imatrix) path ----------------------------------------------------------
@@ -170,7 +174,7 @@ fn ggml_weighted(harness: &str, ty: &str, x: &[f32], w: &[f32]) -> Vec<u8> {
     out
 }
 
-const WEIGHTED: [(GgufFormat, &str); 11] = TYPES;
+const WEIGHTED: [(GgufFormat, &str); 13] = TYPES;
 
 /// Our weighted encoding of `x` (rows of N_PER_ROW) with one row's weights `w`: row by row, as
 /// the reference quantiser calls `quantize_<type>` (weighted Q5_0's `sigma2` is per row).
@@ -221,7 +225,7 @@ fn weighted_encoder_bytes_are_pinned() {
     assert_eq!(got, PINNED_WEIGHTED);
 }
 
-const PINNED_WEIGHTED: [(&str, u64); 11] = [
+const PINNED_WEIGHTED: [(&str, u64); 13] = [
     ("q8_0", 0xede8_73c2_1f38_446c),
     ("q4_K", 0x8aaa_b407_8cd8_3ba6),
     ("q6_K", 0x8a69_b089_ee94_73be),
@@ -233,6 +237,8 @@ const PINNED_WEIGHTED: [(&str, u64); 11] = [
     ("q2_K", 0xc7dd_0831_ebfe_032d),
     ("iq4_nl", 0x3fed_68b6_4de2_1403),
     ("iq4_xs", 0xdc67_31e8_c608_d6ad),
+    ("iq3_xxs", 0xb79b_9099_978a_dcaf),
+    ("iq3_s", 0xc381_dcbb_662a_0378),
 ];
 
 /// A stress corpus for the GGUF reference's `make_qp_quants` (the weighted 6-bit scale codes): Q4_K

@@ -94,7 +94,6 @@ fn t1_fused_gguf_all_12_formats_match_t2_exact() {
     let (n, k) = (71usize, 256usize);
     let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.137).sin() * 0.8).collect();
     let ms = [1usize, 7, 8, 17, 32, 65, 129];
-
     for (fmt, ty) in formats {
         let raw = raw_blocks_for(fmt, ty, &w_f32, n, k);
         let wg = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
@@ -145,7 +144,7 @@ fn t1_fused_gguf_all_12_formats_match_t2_exact() {
     }
     // Exercise multi-superblock (K=512) load_sb/seg_sb transitions for IQ2/IQ3 formats.
     let (n2, k2) = (37usize, 512usize);
-    let w2_f32 = vec![0.0f32; n2 * k2];
+    let w2_f32: Vec<f32> = (0..n2 * k2).map(|i| ((i as f32) * 0.173).cos() * 0.8).collect();
     for (fmt, ty) in [
         (GgufFormat::IQ2XXS, GgmlType::IQ2_XXS),
         (GgufFormat::IQ2XS, GgmlType::IQ2_XS),

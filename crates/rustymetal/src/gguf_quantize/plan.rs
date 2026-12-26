@@ -167,7 +167,7 @@ pub(super) fn layer_of(name: &str) -> i64 {
 }
 
 /// `tensor_type_fallback` for a row length the target's block size does not divide:
-/// Q6_K -> Q8_0, Q5_K -> Q5_1, Q4_K -> Q5_0, Q3_K / Q2_K -> Q4_0, IQ4_XS -> IQ4_NL,
+/// Q6_K -> Q8_0, Q5_K -> Q5_1, Q4_K -> Q5_0, Q3_K / Q2_K -> Q4_0, IQ4_XS / IQ3_XXS / IQ3_S -> IQ4_NL,
 /// F16 when the fallback does not fit either (or there is none, Q8_0 / IQ4_NL).
 fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
     let nx = t.dims[0];
@@ -179,7 +179,7 @@ fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
         GgmlType::Q5_K if nx.is_multiple_of(32) => GgmlType::Q5_1,
         GgmlType::Q4_K if nx.is_multiple_of(32) => GgmlType::Q5_0,
         GgmlType::Q3_K | GgmlType::Q2_K if nx.is_multiple_of(32) => GgmlType::Q4_0,
-        GgmlType::IQ4_XS if nx.is_multiple_of(32) => GgmlType::IQ4_NL,
+        GgmlType::IQ4_XS | GgmlType::IQ3_XXS | GgmlType::IQ3_S if nx.is_multiple_of(32) => GgmlType::IQ4_NL,
         // The GGUF reference (installed build 1579b02, verified with the reference quantiser): any other target whose
         // row length does not fit its block falls back to F16 ("must use F16 due to unusual
         // shape"), Q8_0 and IQ4_NL included
@@ -265,6 +265,9 @@ pub(super) fn plan_overridden_filtered(
     if qt == QuantType::Q2KS && !has_imatrix {
         return Err(Error::InvalidArgument("Q2_K_S requires an importance matrix (--imatrix), matching the reference quantiser".into()));
     }
+    if matches!(qt, QuantType::IQ3XXS | QuantType::IQ3XXSPure) && !has_imatrix {
+        return Err(Error::InvalidArgument("IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser".into()));
+    }
     if qt.is_k_mix() {
         if n_layer == 0 {
             return Err(Error::Format(format!("{qt:?} needs {arch}.block_count (its layer rules depend on it)")));
@@ -330,6 +333,8 @@ pub(super) fn plan_overridden_filtered(
                     ty = ot;
                 } else if qt == QuantType::MXFP4MoE {
                     ty = GgmlType::Q8_0;
+                } else if qt == QuantType::IQ3XXS {
+                    ty = if !t.dims[0].is_multiple_of(GgmlType::Q5_K.block_size()) { GgmlType::Q8_0 } else { GgmlType::Q5_K };
                 } else if qt != QuantType::Q8_0 {
                     ty = if !t.dims[0].is_multiple_of(GgmlType::Q6_K.block_size()) { GgmlType::Q8_0 } else { GgmlType::Q6_K };
                 }
@@ -346,7 +351,15 @@ pub(super) fn plan_overridden_filtered(
                 // the 8-expert list; the other types (Q3_K_L, Q2_K_S, Q5_K_*, ...) keep the base type
                 if matches!(
                     qt,
-                    QuantType::Q2K | QuantType::Q3KS | QuantType::Q3KM | QuantType::Q4KS | QuantType::Q4KM | QuantType::IQ4NL | QuantType::IQ4XS
+                    QuantType::Q2K
+                        | QuantType::Q3KS
+                        | QuantType::Q3KM
+                        | QuantType::Q4KS
+                        | QuantType::Q4KM
+                        | QuantType::IQ3XXS
+                        | QuantType::IQ3S
+                        | QuantType::IQ4NL
+                        | QuantType::IQ4XS
                 ) {
                     ty = GgmlType::Q5_K;
                 }
@@ -433,6 +446,15 @@ pub(super) fn plan_overridden_filtered(
                             ty = GgmlType::Q4_K;
                         }
                         i_ffn_down += 1;
+                    }
+                    (QuantType::IQ3XXS, Category::TokenEmbd | Category::AttnOut) => {
+                        ty = GgmlType::IQ3_S;
+                    }
+                    (QuantType::IQ3XXS | QuantType::IQ3S, Category::AttnV) => {
+                        if n_gqa >= 4 {
+                            ty = if is_70b { GgmlType::Q5_K } else { GgmlType::Q4_K };
+                        }
+                        i_attn_v += 1;
                     }
                     (QuantType::IQ4NL | QuantType::IQ4XS, Category::AttnV) => {
                         if n_gqa >= 4 {

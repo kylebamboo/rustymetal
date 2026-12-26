@@ -177,7 +177,7 @@ fn non_finite_and_bad_shapes_are_errors() {
     }
     // Every non-Q8_0 format rejects strictly negative weights, keeps -Inf as "not finite",
     // and accepts -0.0 bit-identically to +0.0; Q8_0 ignores weights (including negative).
-    const ALL_NON_Q8_0: [GgufFormat; 18] = [
+    const ALL_NON_Q8_0: [GgufFormat; 20] = [
         GgufFormat::Q4_0,
         GgufFormat::Q4_1,
         GgufFormat::Q5_0,
@@ -189,6 +189,8 @@ fn non_finite_and_bad_shapes_are_errors() {
         GgufFormat::Q6K,
         GgufFormat::IQ4NL,
         GgufFormat::IQ4XS,
+        GgufFormat::IQ3XXS,
+        GgufFormat::IQ3S,
         GgufFormat::MXFP4,
         GgufFormat::NVFP4,
         GgufFormat::Q1_0,
@@ -679,4 +681,55 @@ fn nvfp4_scaled_gaussian_rms_below_point_sixteen() {
         (f64::from(x) - f64::from(y)).powi(2)
     }).sum::<f64>() / src.len() as f64).sqrt();
     assert!(rms < 0.16, "NVFP4 scaled RMS {rms}");
+}
+
+#[test]
+fn iq3_encoders_round_trip_errors_and_determinism() {
+    let x = rows(29, 16);
+    let w = weights_for(&x, 7);
+    for (fmt, name, bsz, rms_max) in [
+        (GgufFormat::IQ3XXS, "iq3_xxs", 98usize, 0.40f64),
+        (GgufFormat::IQ3S, "iq3_s", 110, 0.30),
+    ] {
+        // Zero rows (+0.0 and -0.0) emit all-zero blocks and dequantise to 0.0.
+        assert_eq!(quantize(fmt, &[0.0; 256], None).unwrap(), vec![0u8; bsz]);
+        assert_eq!(quantize(fmt, &[-0.0; 256], None).unwrap(), vec![0u8; bsz]);
+        assert!(dequant(fmt, &vec![0u8; bsz], 256).iter().all(|&v| v == 0.0));
+        // Pinned validation & overflow error strings.
+        assert_eq!(quantize(fmt, &[0.0; 255], None).unwrap_err(), format!("{name}: row of 255 values is not a multiple of 256"));
+        let mut nf = vec![0.25f32; 256];
+        nf[11] = f32::NAN;
+        assert_eq!(quantize(fmt, &nf, None).unwrap_err(), format!("{name}: value NaN at index 11 is not finite"));
+        assert_eq!(quantize(fmt, &[0.25; 256], Some(&[1.0; 3])).unwrap_err(), format!("{name}: 3 weights for 256 values"));
+        let mut huge = vec![0.25f32; 256];
+        huge[0] = 1e25;
+        let mut sparse = vec![1.0f32; 256];
+        sparse[0] = 0.0;
+        assert_eq!(
+            quantize(fmt, &huge, Some(&sparse)).unwrap_err(),
+            format!("{name}: block 0: the scale search overflowed (input too large)")
+        );
+        let big_err = quantize(fmt, &[1e10f32; 256], None).unwrap_err();
+        assert!(big_err.starts_with(&format!("{name}: block 0: d ")) && big_err.contains("is not representable in f16 (input too large)"), "{big_err}");
+        // Determinism + row-separability + round-trip RMS (plain and weighted).
+        for weights in [None, Some(w.as_slice())] {
+            let raw = quantize(fmt, &x, weights).unwrap();
+            assert_eq!(raw.len(), 16 * bsz);
+            let per: Vec<u8> = x
+                .chunks(256)
+                .enumerate()
+                .flat_map(|(i, r)| quantize(fmt, r, weights.map(|ww| &ww[i * 256..(i + 1) * 256])).unwrap())
+                .collect();
+            assert_eq!(raw, per, "{name} separable");
+            let dq = dequant(fmt, &raw, x.len());
+            let (num, den) = x.iter().zip(&dq).fold((0.0f64, 0.0f64), |(n, d), (&a, &b)| {
+                (n + f64::from(a - b).powi(2), d + f64::from(a).powi(2))
+            });
+            let rms = (num / den).sqrt();
+            assert!(rms < rms_max, "{name} RMS {rms} >= {rms_max}");
+        }
+    }
+    // Unsupported format error lists IQ3_XXS and IQ3_S.
+    let err = quantize(GgufFormat::IQ2XXS, &[0.0; 256], None).unwrap_err();
+    assert!(err.ends_with("IQ3_XXS, IQ3_S)"), "{err}");
 }

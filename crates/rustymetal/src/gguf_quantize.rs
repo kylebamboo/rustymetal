@@ -1,10 +1,11 @@
 //! Quantise a dense GGUF model (F32/F16/BF16 tensors), or a Hugging Face safetensors directory
 //! converted on the fly ([`HfSource`]), to Q8_0, Q6_K, Q5_K_M/S, Q4_K_M/S, Q3_K_L/M/S,
-//! Q2_K/Q2_K_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0, MXFP4_MOE, NVFP4, TQ1_0 or TQ2_0, optionally with an importance
+//! Q2_K/Q2_K_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0, MXFP4_MOE, NVFP4, TQ1_0 or TQ2_0, optionally with an importance
 //! matrix and per-tensor type overrides.
 //!
 //! The per-row encoder is `reference::gguf_quant` (pinned in `docs/FP_CONTRACT.md`,
-//! `docs/FP_CONTRACT_GGUF_QUANT_EXT.md`, and `docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`). Tensor-type
+//! `docs/FP_CONTRACT_GGUF_QUANT_EXT.md`, `docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`, and
+//! `docs/FP_CONTRACT_GGUF_QUANT_IQ3.md`). Tensor-type
 //! selection ([`plan`] / [`plan_with`] / [`plan_overridden`]) mirrors the reference quantiser,
 //! copies metadata with original type tags, sets `general.file_type`, `general.quantization_version`,
 //! and `quantize.imatrix.*` keys, and writes tensors in [`reference_order`] via
@@ -67,6 +68,14 @@ pub enum QuantType {
     Q5KM,
     /// Every quantisable tensor Q6_K (the reference quantiser's `Q6_K`).
     Q6K,
+    /// Every quantisable tensor IQ3_XXS, no mixing (`--pure ... IQ3_XXS`; requires `--imatrix`).
+    IQ3XXSPure,
+    /// The GGUF reference's IQ3_XXS mix (`ftype = 23`; requires `--imatrix`).
+    IQ3XXS,
+    /// Every quantisable tensor IQ3_S, no mixing (the reference quantiser's `--pure ... IQ3_S`).
+    IQ3SPure,
+    /// The GGUF reference's IQ3_S mix (`ftype = 26`).
+    IQ3S,
     /// Every quantisable tensor IQ4_NL, no mixing (the reference quantiser's `--pure ... IQ4_NL`).
     IQ4NLPure,
     /// The GGUF reference's IQ4_NL mix (`ftype = 25`).
@@ -119,6 +128,10 @@ impl QuantType {
             "q5_k_s" => Some(QuantType::Q5KS),
             "q5_k" | "q5_k_m" => Some(QuantType::Q5KM),
             "q6_k" => Some(QuantType::Q6K),
+            "iq3_xxs_pure" => Some(QuantType::IQ3XXSPure),
+            "iq3_xxs" => Some(QuantType::IQ3XXS),
+            "iq3_s_pure" => Some(QuantType::IQ3SPure),
+            "iq3_s" => Some(QuantType::IQ3S),
             "iq4_nl_pure" => Some(QuantType::IQ4NLPure),
             "iq4_nl" => Some(QuantType::IQ4NL),
             "iq4_xs_pure" => Some(QuantType::IQ4XSPure),
@@ -149,7 +162,9 @@ impl QuantType {
             QuantType::Q5K | QuantType::Q5KM => 17,
             QuantType::Q6K => 18,
             QuantType::Q2KS => 21,
+            QuantType::IQ3XXSPure | QuantType::IQ3XXS => 23,
             QuantType::IQ4NLPure | QuantType::IQ4NL => 25,
+            QuantType::IQ3SPure | QuantType::IQ3S => 26,
             QuantType::IQ4XSPure | QuantType::IQ4XS => 30,
         }
     }
@@ -170,6 +185,8 @@ impl QuantType {
             QuantType::Q4K | QuantType::Q4KM | QuantType::Q4KS => GgmlType::Q4_K,
             QuantType::Q5K | QuantType::Q5KS | QuantType::Q5KM => GgmlType::Q5_K,
             QuantType::Q6K => GgmlType::Q6_K,
+            QuantType::IQ3XXSPure | QuantType::IQ3XXS => GgmlType::IQ3_XXS,
+            QuantType::IQ3SPure | QuantType::IQ3S => GgmlType::IQ3_S,
             QuantType::IQ4NLPure | QuantType::IQ4NL => GgmlType::IQ4_NL,
             QuantType::IQ4XSPure | QuantType::IQ4XS => GgmlType::IQ4_XS,
         }
@@ -178,7 +195,14 @@ impl QuantType {
     pub(super) fn is_pure(self) -> bool {
         matches!(
             self,
-            QuantType::Q2KPure | QuantType::Q3K | QuantType::Q4K | QuantType::Q5K | QuantType::IQ4NLPure | QuantType::IQ4XSPure
+            QuantType::Q2KPure
+                | QuantType::Q3K
+                | QuantType::Q4K
+                | QuantType::Q5K
+                | QuantType::IQ3XXSPure
+                | QuantType::IQ3SPure
+                | QuantType::IQ4NLPure
+                | QuantType::IQ4XSPure
         )
     }
 
@@ -194,6 +218,8 @@ impl QuantType {
                 | QuantType::Q4KM
                 | QuantType::Q5KS
                 | QuantType::Q5KM
+                | QuantType::IQ3XXS
+                | QuantType::IQ3S
                 | QuantType::IQ4NL
                 | QuantType::IQ4XS
         )
@@ -342,6 +368,8 @@ fn encode_rows(
         GgmlType::Q6_K => GgufFormat::Q6K,
         GgmlType::IQ4_NL => GgufFormat::IQ4NL,
         GgmlType::IQ4_XS => GgufFormat::IQ4XS,
+        GgmlType::IQ3_XXS => GgufFormat::IQ3XXS,
+        GgmlType::IQ3_S => GgufFormat::IQ3S,
         GgmlType::MXFP4 => GgufFormat::MXFP4,
         GgmlType::Q1_0 => GgufFormat::Q1_0,
         GgmlType::Q2_0 => GgufFormat::Q2_0,
@@ -399,6 +427,7 @@ fn uses_imatrix(ty: GgmlType) -> bool {
     matches!(
         ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
             | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q4_1
+            | GgmlType::IQ3_XXS | GgmlType::IQ3_S
             | GgmlType::IQ4_NL | GgmlType::IQ4_XS
     )
 }
