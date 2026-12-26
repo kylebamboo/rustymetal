@@ -104,19 +104,28 @@ Under `ExecMode::Fast` (`Domain::SealedTq4Fast`, `msl/fast/flash_decode_sealed_t
 and `flash_prefill_tq4_t1.metal`), `select_sealed_dispatch` routes `tq <= 16` to
 `t1_tq4_sealed_decode_d{64,128,256,512}_*` (plus `t1_tq4_sealed_merge_d{64,128,256,512}_*`
 when split) and `tq > 16` to `t1_tq4_sealed_prefill_d{64,128,256,512}_*`.
-`t1_tq4_sealed_prefill` processes keys in tiles of 64, with one simdgroup per query
-row. T1 uses SIMD dot reductions and SIMD H64 transforms. At D=512, decode and
-prefill stage rotated Q in 4 KiB of threadgroup memory per two-query tile.
-The dense accumulator uses 4 KiB of lane-private cells, bringing wide prefill
-to 24 KiB including the packed key tile. Dense sink, tail, fresh-row, and
-block-mean contributions stay unrotated at every width and across split merge.
-A non-finite dense V channel enters only its corresponding output channel.
-T1 uses a base-2 exponential and has maximum absolute
-error `1e-4` versus T2 for finite outputs at D=64, 128, 256, and 512. The numerical check for the unquantized hoisted-dot identity uses
-maximum absolute error `1e-4`.
+Prefill uses FP32 8×8 SIMD-group matrix multiply, with one SIMD group per
+H64 channel block for each group of eight query rows. It shares staged K/V
+tiles across query rows and distributes the value products across SIMD groups.
+D=128 processes its 32-row tile in eight-row waves to keep register spills at
+zero. Each row chooses the fresh or packed representation
+at the original seal boundary. A causal tile containing non-finite values uses
+scalar PV over its visible keys. Prefill inverse-rotates each packed block's
+weighted value sum before adding it to the unrotated accumulator. Dense sink,
+tail, fresh-row, and block-mean contributions stay unrotated at every width and
+across decode split merge. Elementwise rescaling and causal masking preserve
+the dense sink isolation check at 0 ULP.
+T1 uses a base-2 exponential and has maximum absolute error versus T2 of
+`1e-4` for F32 queries, `1e-3` for F16, and `1e-2` for BF16. Repeated T1
+runs on the same inputs are bitwise identical. The numerical check for the
+unquantized hoisted-dot identity uses maximum absolute error `1e-4`.
 
-Fast decode tiles GQA query rows in groups of four through D=256, or groups of two
-at D=512. Long contexts use consecutive splits on 64-token block boundaries.
+Fast decode shares each decoded key and value across up to four GQA query rows
+at D=64 and D=128, and up to two at D=256. D=512 uses one query row to keep
+register spills at zero. Four SIMD groups process keys in parallel and share
+a softmax scale within each block. Long contexts use occupancy-aware
+consecutive splits on 64-token block boundaries. The unrotated accumulator is
+rescaled once per packed block and receives the block's weighted value mean.
 Each split retains its maximum, normalizer, and both value accumulators, with
 the optional Inkling 2 zero sink assigned to the first split. Merge nonempty
 splits in ascending position order, using the T1 base-2 exponential to rescale

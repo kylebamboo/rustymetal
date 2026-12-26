@@ -439,7 +439,7 @@ fn check_prefill_chunk_invariance(device: Device) -> Result<()> {
             let qchunk = q.try_slice(2, offset, offset + n)?;
             let kv = rows.try_slice(2, offset + 77, offset + 77 + n)?;
             let (o, pair) =
-                c.attend_mode(0, &qchunk, &kv, &kv, 0.125, crate::AttnImpl::Exact, true)?;
+                c.attend_mode(0, &qchunk, &kv, &kv, 0.125, crate::AttnImpl::Exact, false)?;
             c.commit(vec![Some(pair)], vec![None], n);
             let Some((KvPlane::Sealed(k), KvPlane::Sealed(v))) = &c.layers[0] else {
                 return Err(crate::Error::Internal("test expected sealed KV".into()));
@@ -790,9 +790,9 @@ fn sealed_spec_verify_t2_and_rejected_suffix_replay_are_bit_exact() -> Result<()
 #[test]
 fn sealed_dispatch_locks_verification_prefill_and_split_geometry() {
     use super::ops::select_sealed_dispatch as dispatch;
-    assert_eq!(dispatch(false, 512, 16, 1024), ("kv_tq4_sealed_attention", 2, 1, 256));
-    assert_eq!(dispatch(true, 256, 16, 1024), ("t1_tq4_sealed_decode", 4, 4, 256));
-    assert_eq!(dispatch(true, 512, 17, 1024), ("t1_tq4_sealed_prefill", 2, 1, 256));
-    assert_eq!(dispatch(true, 64, 16, 0), ("t1_tq4_sealed_decode", 4, 1, 256));
-    assert_eq!(dispatch(true, 128, 5, 16384), ("t1_tq4_sealed_decode", 4, 64, 256));
+    assert_eq!(dispatch(false, 512, 16, 2, 16, 1024), ("kv_tq4_sealed_attention", 2, 1, 256));
+    assert_eq!(dispatch(true, 256, 16, 2, 16, 1024), ("t1_tq4_sealed_decode", 2, 2, 512));
+    assert_eq!(dispatch(true, 512, 16, 2, 17, 1024), ("t1_tq4_sealed_prefill", 8, 1, 256));
+    assert_eq!(dispatch(true, 64, 1, 1, 16, 0), ("t1_tq4_sealed_decode", 4, 1, 64));
+    assert_eq!(dispatch(true, 128, 4, 1, 5, 16384), ("t1_tq4_sealed_decode", 4, 52, 320));
 }

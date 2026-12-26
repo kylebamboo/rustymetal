@@ -242,16 +242,64 @@ fn bytes<const N: usize>(p: [u32; N]) -> Vec<u8> {
     p.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
-pub(super) fn select_sealed_dispatch(fast: bool, d: usize, tq: usize, offset: usize) -> (&'static str, usize, usize, usize) {
-    let tile = if d == 512 { 2 } else { 4 };
+pub(super) fn select_sealed_dispatch(
+    fast: bool, d: usize, h: usize, hkv: usize, tq: usize, offset: usize,
+) -> (&'static str, usize, usize, usize) {
     let body = (offset + tq).saturating_sub(SINK_ROWS);
-    let split_rows = body.div_ceil(SEAL_ROWS * 64).max(4) * SEAL_ROWS;
-    match (fast, tq <= 16) {
-        (false, _) => ("kv_tq4_sealed_attention", tile, 1, split_rows),
-        (true, true) => ("t1_tq4_sealed_decode", tile, body.div_ceil(split_rows).max(1), split_rows),
-        (true, false) => ("t1_tq4_sealed_prefill", tile, 1, split_rows),
+    let exact_split_rows = body.div_ceil(SEAL_ROWS * 64).max(4) * SEAL_ROWS;
+    if !fast {
+        let tile = if d == 512 { 2 } else { 4 };
+        return ("kv_tq4_sealed_attention", tile, 1, exact_split_rows);
+    }
+    if tq > 16 {
+        let tile = if d <= 128 { 32 } else { 8 };
+        return ("t1_tq4_sealed_prefill", tile, 1, exact_split_rows);
+    }
+    // D=512 uses the single-row specialization to avoid register spills.
+    let tile = match d {
+        512 => 1,
+        256 => 2,
+        _ => 4,
+    };
+    let tg_rows = hkv * (h / hkv * tq).div_ceil(tile);
+    let max_splits = 256usize.div_ceil(tg_rows.max(1)).clamp(1, 64);
+    let min_blocks = if d == 512 || tg_rows <= 16 { 1 } else { 2 };
+    let split_rows = body.div_ceil(SEAL_ROWS).div_ceil(max_splits).max(min_blocks) * SEAL_ROWS;
+    ("t1_tq4_sealed_decode", tile, body.div_ceil(split_rows).max(1), split_rows)
+}
+
+fn sealed_attention_threads(fast: bool, d: usize, tq: usize) -> usize {
+    match (fast, tq > 16 && matches!(d, 128 | 512)) {
+        (false, _) => 32,
+        (true, false) => 128,
+        (true, true) => 256,
     }
 }
+
+const SEALED_MERGE_THREADS: usize = 128;
+const SEALED_MERGE_ROWS: usize = SEALED_MERGE_THREADS / 32;
+
+fn check_sealed_threads(name: &str, threads: usize, max_threads: usize) -> Result<()> {
+    if threads > max_threads {
+        return Err(Error::Unsupported(format!(
+            "{name}: {threads} threads per threadgroup, pipeline max {max_threads}"
+        )));
+    }
+    Ok(())
+}
+
+fn sealed_split_bytes(rows: usize, splits: usize, d: usize, max_bytes: usize) -> Result<usize> {
+    rows.checked_mul(splits)
+        .and_then(|x| x.checked_mul(8 * (d + 1)))
+        .filter(|&x| x <= max_bytes)
+        .ok_or_else(|| Error::Unsupported(
+            "sealed attention split buffer exceeds Metal allocation limit".into(),
+        ))
+}
+
+#[cfg(test)]
+#[path = "perf_tests.rs"]
+mod perf_tests;
 
 pub(crate) fn encode_gpu(
     (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
@@ -315,9 +363,23 @@ pub(crate) fn encode_gpu(
             }
             let kv = &inputs[1];
             let suffix = crate::kvcache::store::kernel_dt(x.dtype(), kv.dtype());
-            let (family, tile, splits, split_rows) = select_sealed_dispatch(p.fast, d, n, p.offset as usize);
+            let hkv = kv.shape()[1];
+            if node.size() == 0 {
+                return Ok(0);
+            }
+            let (family, tile, splits, split_rows) = select_sealed_dispatch(p.fast, d, h, hkv, n, p.offset as usize);
+            let threads = sealed_attention_threads(p.fast, d, n);
             let name = if p.fast { format!("{family}_d{d}_{suffix}") } else { format!("{family}_{suffix}") };
             let pso = ctx.pipeline(&name)?;
+            check_sealed_threads(&name, threads, pso.max_total_threads_per_threadgroup())?;
+            let merge = if splits > 1 {
+                let name = format!("t1_tq4_sealed_merge_d{d}_{}", x.dtype().name());
+                let pipeline = ctx.pipeline(&name)?;
+                check_sealed_threads(&name, SEALED_MERGE_THREADS, pipeline.max_total_threads_per_threadgroup())?;
+                Some(pipeline)
+            } else {
+                None
+            };
             enc.set_pipeline(&pso);
             for i in 0..12 {
                 bind(i);
@@ -331,25 +393,13 @@ pub(crate) fn encode_gpu(
                 );
             }
             enc.set_buffer(12, out.buffer(), 0);
-            let hkv = u32_of(kv.shape()[1], "kv heads")?;
             let rel = if p.relative {
                 u32_of(inputs[11].shape()[3], "relative extent")?
             } else {
                 0
             };
-            if node.size() == 0 {
-                return Ok(0);
-            }
             let partial = if splits > 1 {
-                let bytes = (h * n)
-                    .checked_mul(splits)
-                    .and_then(|x| x.checked_mul(8 * (d + 1)))
-                    .filter(|&x| x <= ctx.max_buffer_length)
-                    .ok_or_else(|| {
-                        Error::Unsupported(
-                            "sealed attention split buffer exceeds Metal allocation limit".into(),
-                        )
-                    })?;
+                let bytes = sealed_split_bytes(h * n, splits, d, ctx.max_buffer_length)?;
                 Some(Arc::new(Storage::alloc(bytes)?))
             } else {
                 None
@@ -359,7 +409,7 @@ pub(crate) fn encode_gpu(
                 dims[0],
                 dims[1],
                 dims[2],
-                hkv,
+                u32_of(hkv, "kv heads")?,
                 p.offset,
                 p.sealed,
                 p.layer,
@@ -377,11 +427,10 @@ pub(crate) fn encode_gpu(
             ]);
             enc.set_bytes(13, &params);
             enc.dispatch_threadgroups(
-                MTLSize::new((h / hkv as usize * n).div_ceil(tile), hkv as usize, splits),
-                MTLSize::x(if p.fast { 32 * tile } else { 32 }),
+                MTLSize::new((h / hkv * n).div_ceil(tile), hkv, splits),
+                MTLSize::x(threads),
             );
-            if let Some(partial) = partial {
-                let merge = ctx.pipeline(&format!("t1_tq4_sealed_merge_d{d}_{}", x.dtype().name()))?;
+            if let (Some(partial), Some(merge)) = (partial, merge) {
                 enc.set_pipeline(&merge);
                 enc.set_buffer(0, partial.buffer(), 0);
                 enc.set_buffer(1, out.buffer(), 0);
@@ -392,7 +441,7 @@ pub(crate) fn encode_gpu(
                     inputs[i].offset() * inputs[i].dtype().size(),
                 );
                 enc.set_bytes(3, &params);
-                enc.dispatch_threadgroups(MTLSize::x((h * n).div_ceil(tile)), MTLSize::x(tile * 32));
+                enc.dispatch_threadgroups(MTLSize::x((h * n).div_ceil(SEALED_MERGE_ROWS)), MTLSize::x(SEALED_MERGE_THREADS));
                 scratch.push(partial);
                 return Ok(2);
             }
