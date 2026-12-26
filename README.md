@@ -12,7 +12,7 @@ binding** (`crates/capi`).
 
 ## Try it in 5 minutes
 
-**Requirements.** An Apple silicon Mac, macOS 15+ expected (Metal Shading Language 3.2 is required); tested on macOS 27 / M3 Ultra only (an M4 Pro passes the FP-contract check, see the [portability notes](docs/ROADMAP.md#portability-m1-to-m5)), the Xcode Command Line Tools (`xcode-select --install`, for the linker), and the latest stable Rust (rustymetal tracks it and is tested on 1.100.1: run `rustup update` first; `Cargo.toml` enforces the floor, 1.88). Zero external crates; a release build takes about 30 s and gives a 14 MB binary. Shaders compile on the first run of each model, so the first prompt is slow (8 s for an 8B model here) and later runs start in about a second.
+**Requirements.** An Apple silicon Mac, macOS 15+ expected (Metal Shading Language 3.2 is required); tested on macOS 27 / M3 Ultra only (an M4 Pro passes the FP-contract check, see the [portability notes](docs/ROADMAP.md#portability-m1-to-m5)). Installing the prebuilt PyPI wheel needs Python 3.9+ (no Rust toolchain); building from source needs the Xcode Command Line Tools (`xcode-select --install`, for the linker) and the latest stable Rust (rustymetal tracks it and is tested on 1.100.1: run `rustup update` first; `Cargo.toml` enforces the floor, 1.88). Zero external crates; a release build takes about 30 s and gives a 14 MB binary. Shaders compile on the first run of each model, so the first prompt is slow (8 s for an 8B model here) and later runs start in about a second.
 
 ```sh
 # Prebuilt macOS Apple Silicon wheel from PyPI (no Rust toolchain needed):

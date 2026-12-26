@@ -1,8 +1,9 @@
 # Releasing
 
 Checklist for cutting a rustymetal release. The gate is a local run on Apple silicon (hosted macOS runners have no
-Metal). Never push a tag you have not built and tested from a fresh clone. `scripts/sign-release.sh` only packages
-the macOS archive below; it is not CI and it does not run this checklist.
+Metal). Never push a tag you have not built and tested from a fresh clone. Neither `scripts/sign-release.sh` (local
+macOS archive packaging) nor `.github/workflows/pypi.yml` (GitHub Actions PyPI wheel build and publish) runs this
+checklist.
 
 ## Version rule
 
@@ -14,9 +15,11 @@ The version lives in several places; bump them in one commit (`release: vX.Y.Z`)
 
 - `Cargo.toml` (`[workspace.package] version`) and the `version = "..."` of the path dependencies in
   `crates/{capi,kernels,rustymetal}/Cargo.toml`
-- `Cargo.lock` (`cargo update --workspace` or a build rewrites it; commit it)
-- nothing else: the C ABI `rx_version`, its tests and the `rustymetal_version` field of `/api/version` read
-  `CARGO_PKG_VERSION` (the `version` field is a fixed Ollama-compatible string)
+- `Cargo.lock` (`cargo update --workspace` or a build rewrites it; commit it — `pyproject.toml` builds with
+  `locked = true`)
+- nothing else: `pyproject.toml` reads `version`, `description`, `readme`, and `license` dynamically from
+  `crates/rustymetal/Cargo.toml`, and the C ABI `rx_version`, its tests and the `rustymetal_version` field of
+  `/api/version` read `CARGO_PKG_VERSION` (the `version` field is a fixed Ollama-compatible string)
 - not `rust-version`: it is a feature-driven floor (1.88, let-chains) and moves only when the code starts using a newer
   Rust feature; the tested toolchain is stated in the docs, not in the manifest
 
@@ -63,8 +66,11 @@ git switch main && git pull --ff-only          # main must contain everything on
 make check
 git commit -am "release: vX.Y.Z"
 git tag -a vX.Y.Z -m "rustymetal X.Y.Z"           # annotated; tag only the commit that passed make check
-git push origin main && git push origin vX.Y.Z # the only step that publishes
+git push origin main && git push origin vX.Y.Z # the only step that publishes (also triggers PyPI wheel CI)
 ```
+
+Pushing a `v*` tag triggers [`.github/workflows/pypi.yml`](../.github/workflows/pypi.yml), which builds the macOS
+`arm64` CLI wheel and publishes it to PyPI via OIDC Trusted Publishing.
 
 Release notes: copy the matching section of CHANGELOG.md into the GitHub release (`gh release create vX.Y.Z
 --notes-file ...`); add the Verification section and the Known issues.
@@ -102,10 +108,34 @@ dylib must list only `_rx_*` symbols and must include `_rx_abi_version`. Outputs
 `--out-dir`, are `rustymetal-<version>-darwin-arm64.tar.gz`, `.zip` (`ditto -c -k --keepParent`), and `.sha256`
 (`shasum -a 256` of both archives). Notarization is `xcrun notarytool submit <zip> --keychain-profile <name> --wait`.
 
+## PyPI binary wheel (GitHub Actions)
+
+[`pyproject.toml`](../pyproject.toml) packages the stripped `rustymetal` CLI binary as a Python wheel via `maturin`
+(`maturin>=1.7,<2.0`, `bindings = "bin"`, `manifest-path = "crates/rustymetal/Cargo.toml"`,
+`targets = [{ name = "rustymetal", kind = "bin" }]`, `strip = true`, `locked = true`, `requires-python = ">=3.9"`).
+Metadata (`version`, `description`, `readme`, `license`) is read dynamically from `crates/rustymetal/Cargo.toml`.
+The wheel ships only the `rustymetal` CLI executable (usable via `uvx rustymetal`, `uv tool install rustymetal`, or
+`pip install rustymetal`); it does not include `librustymetal_capi` or the `crates/capi/python/rustymetal` `ctypes`
+bindings.
+
+[`.github/workflows/pypi.yml`](../.github/workflows/pypi.yml) (`Publish to PyPI`) runs on `push` for `v*` tags and on
+manual `workflow_dispatch`:
+
+1. **`macos-metal` (`macos-15`)**: installs stable Rust for `aarch64-apple-darwin`, runs `PyO3/maturin-action@v1` with
+   `MACOSX_DEPLOYMENT_TARGET=14.0`, `--release --out dist --compatibility pypi`, and `sccache: "true"`, and uploads
+   `dist/*.whl` as the `wheels-macos-arm64` artifact.
+2. **`publish` (`ubuntu-latest`, `needs: [macos-metal]`, `if: startsWith(github.ref, 'refs/tags/v')`)**: downloads
+   `wheels-*` into `dist`, installs `uv`, and runs `uv publish dist/*.whl` in GitHub Actions `environment: pypi` with
+   `permissions: id-token: write` (OIDC Trusted Publishing).
+
+Triggering the workflow manually via `workflow_dispatch` builds and uploads the wheel artifact without running the
+`publish` job.
+
 ## Rollback
 
 - Before the push: `git tag -d vX.Y.Z` and `git reset --hard HEAD~1` (or amend the release commit).
-- After the push: do not rewrite `main` or move a published tag. Fix forward with `X.Y.(Z+1)` and say in
-  the notes which version is bad. A bad GitHub release can be edited or marked pre-release with `gh release edit`.
+- After the push: do not rewrite `main` or move a published tag. PyPI does not allow re-uploading the same version once
+  `.github/workflows/pypi.yml` publishes it; fix forward with `X.Y.(Z+1)`, yank the bad version on PyPI if needed, and
+  say in the notes which version is bad. A bad GitHub release can be edited or marked pre-release with `gh release edit`.
 - Delete a mistaken tag on the remote only if nobody can have fetched it (minutes, not days):
   `git push origin :refs/tags/vX.Y.Z`.

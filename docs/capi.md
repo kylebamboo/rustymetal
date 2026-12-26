@@ -29,7 +29,8 @@ function declared in `include/rustymetal.h` (C comments stripped, identifiers so
 targets skip that link step. `crates/capi/rustymetal.pc.in` is the pkg-config template
 (`Name: rustymetal`, `Libs: -lrustymetal_capi`, private Metal, Foundation, and Accelerate).
 `scripts/sign-release.sh` fills `@PREFIX@` and `@VERSION@` and stages the archive described in
-[RELEASING.md](RELEASING.md).
+[RELEASING.md](RELEASING.md). (The PyPI `rustymetal` wheel in `pyproject.toml` uses `bindings = "bin"` and
+ships only the `rustymetal` CLI executable, not `librustymetal_capi` or this `ctypes` package.)
 
 Python library search order (`_default_lib_candidates`): `RUSTYMETAL_CAPI_LIB`, the package
 directory, then `target/{release,debug}` and `deps` when the package path has a repo root
