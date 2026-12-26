@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rustymetal"
+dynamic = ["version", "description", "readme", "license"]
+requires-python = ">=3.9"
+keywords = ["llm", "inference", "metal", "gguf", "quantization", "apple-silicon"]
+
+[project.urls]
+Homepage = "https://rustymetal.org"
+Repository = "https://github.com/kylebamboo/rustymetal"
+Changelog = "https://github.com/kylebamboo/rustymetal/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+manifest-path = "crates/rustymetal/Cargo.toml"
+bindings = "bin"
+targets = [{ name = "rustymetal", kind = "bin" }]
+strip = true
+locked = true

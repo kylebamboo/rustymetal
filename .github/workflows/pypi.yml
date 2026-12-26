@@ -1,0 +1,87 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-metal:
+    name: Build macOS arm64 wheel
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        with:
+          target: aarch64-apple-darwin
+          args: --release --out dist --compatibility pypi
+          sccache: "true"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-arm64
+          path: dist/*.whl
+
+  # Post-CUDA Linux wheel job template (enable once the CUDA backend lands):
+  # linux-cuda:
+  #   name: Build Linux x86_64 CUDA wheel
+  #   runs-on: ubuntu-latest
+  #   container:
+  #     image: nvidia/cuda:12.8.0-devel-rockylinux8
+  #   steps:
+  #     - name: Checkout
+  #       uses: actions/checkout@v4
+  #
+  #     - name: Install Rust toolchain
+  #       uses: dtolnay/rust-toolchain@stable
+  #
+  #     - name: Build wheel
+  #       uses: PyO3/maturin-action@v1
+  #       with:
+  #         target: x86_64-unknown-linux-gnu
+  #         manylinux: "2_28"
+  #         args: --release --features cuda --out dist --compatibility pypi
+  #         sccache: "true"
+  #
+  #     - name: Upload wheel
+  #       uses: actions/upload-artifact@v4
+  #       with:
+  #         name: wheels-linux-cuda
+  #         path: dist/*.whl
+
+  publish:
+    name: Publish wheels to PyPI
+    needs: [macos-metal]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Publish wheels (OIDC Trusted Publishing)
+        run: uv publish dist/*.whl
