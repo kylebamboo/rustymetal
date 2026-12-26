@@ -5,8 +5,14 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-26
+
 ### Added
 
+- `wsp edit` looped-core & forward-budget preflight guards and training `tok/s` progress units:
+  - Refuses `--layer` targets inside looped recurrent cores (such as Inkling 2 `L6..L17` when `num_passes > 1`) before GPU probing unless `--allow-looped-layer` is explicitly set, reporting the unlooped coda span.
+  - Unifies upfront `--budget` coverage warnings across both WSP edit paths before GPU probing, adds `--strict-budget` fail-closed exit, and fixes training throughput logs to report `tok/s` instead of `rows/s`.
+    [WSP CLI](docs/CLI_WSP.md)
 - NemoChonk Slice 3 — Pixtral `--mmproj`, SSD MoE pre-mixer `pread` overlap, and `TurnRewindRing`:
   - Unlocks `pixtral` vision projectors (`vision.rs`, `vision/pixtral.rs`) for `nemochonk` with
     upfront adjacent-pair (`traditional = true`) 2-D rotary validation (`validate_nemochonk_mmproj`),
@@ -411,6 +417,11 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - `wsp tune-loop` evaluates GLM Loop, coda and MTP gains from a cached Exact prelude.
   It writes the candidate scores and can publish a checkpoint patched with the
   winning gains. [WSP CLI](docs/CLI_WSP.md#9-cli-rustymetal-wsp-tune-loop)
+
+## [0.5.1] - 2026-12-25
+
+### Added
+
 - `prune fold-gates` folds pre-output attention gates on Muse-Glimmer and MiniCPM5 GGUFs and Qwen3.5 HF Safetensors under Exact per-layer and cumulative KL limits. [Prune CLI](docs/CLI_REFERENCE.md#85-rustymetal-prune-fold-gates)
 - `serve --wsp-patch` mounts `wsp-lowrank-edit-v1` on GLM-5 GGUF and HF Safetensors, including live MTP projection targets. Region gains are configurable and part of the KV namespace. [Serving reference](docs/SERVE_REFERENCE.md#weight-space-patches)
 
@@ -477,6 +488,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - Exact LoRA resume (`8080f1e7`). Use `lora-train --max-steps-this-run K` to split a fixed `--steps N` schedule and `--resume DIR` to restore optimizer moments, step, seed, and data cursor. `--init-adapter DIR` loads PEFT weights and starts a fresh optimizer. [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md)
 - Inkling 2 WSP (`8dfc4aa9`, `8e0455ff`). `wsp edit` supports multi-record T0 scoring, optional five-bucket domain filtering, physical layer selection, and a forward budget of `10..=2000`. Inkling 2 edits detach only the targeted weight family and layer. WSP can edit float targets in mixed HF checkpoints and write `edits.json`. [WSP CLI](docs/CLI_WSP.md)
 - Query-tiled Exact rel-sink attention backward (`4efced76`, `f1eb3696`). The VJP uses 128-row query tiles, including a ragged final tile, and retains 0-ULP parity in the F32 and BF16 regression cases. `GatherLast` backward refuses scatter scratch above 512 MiB or `2^32 - 1` elements. [Gradient checkpointing contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
+## [0.5.0] - 2026-12-23
+
+### Added
+
 - Gemma 4 fused norms (`78d458df`, `ExecMode::Fast` only): `FastMoeCombineRmsNorm`, `FastGemma4PostAttnNorms`, and `FastGemma4PostFfnNorms` run up to `FAST_GEMMA4_NORM_MAX_ROWS = 4096` rows (decode and `pp512`). `FAST_NORM_PAIR_MAX_ROWS` stays 16 for `FastNormAddNorm` / `FastAddRmsNorm`. `has_combine` folds MoE `down_exps_scale`, the `f32` combine, and `post_ffw_norm_2` into post-FFN when `top_k <= 16`. Fused combine+post-FFN is 0-ULP versus the two-dispatch Fast pair. Versus T2 Exact: `BF16`/`F16` at most 3 ULP, or 6 with folded `down_scale`; `F32` at most 16 ULP, or 32 with `has_ds` (`tests/gemma4_fast/fast_norms.rs`). Exact tier unchanged. No new tok/s ([FP_CONTRACT_GEMMA4.md](docs/FP_CONTRACT_GEMMA4.md), [MUSE_DECODE_FUSION.md](docs/MUSE_DECODE_FUSION.md)).
 - TurboQuant KV runtime (`07c2f527`, `081e0c4a`; [FP_CONTRACT_TQ4.md](docs/FP_CONTRACT_TQ4.md), [fp-contract/kvcache.md](docs/fp-contract/kvcache.md)): SoA planes on `KvCache`, full-mode `Tq4` / `TqK8V4` eligible for `PagedKvPool` (`gather_layer` dequantises Q8 and inverse-rotates TQ4, 0-ULP against that definition), and v2 persistence (non-TQ4 files stay version 1 and `v1;` fingerprints). Full-cache flash is `T2FlashPrefillDecoded`. Affine `KvQuantize` / `KvDequantize` / `KvAttention` still refuse (`"... requires TQ4 SoA ops"`). The affine flash encoder still returns `"flash attention over TQ4 KV cache is not wired in Slice 1"`. Windowed flash, SWA, and `--context-shift` use `ERR_SWA_WINDOW_SHIFT`. The later CLI wiring accepts `tq4` and `tq-k8v4`.
 - Multimodal projector and embedding flags (`68574e89`, `e7cb8483`; [FP_CONTRACT_AUDIO_MULTIMODAL.md](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md), [FP_CONTRACT_EMBED_RERANK.md](docs/FP_CONTRACT_EMBED_RERANK.md), [FP_CONTRACT_ENCODERS.md](docs/FP_CONTRACT_ENCODERS.md)): repeatable `-mm` / `--mmproj` on `generate` and `serve`, `--allow-mmproj-mismatch`, `--embeddings` (0 slots), `--pooling auto|mean|cls|last|none`, HTTP 400 `context_length_exceeded` on over-long embeddings, and a draft-model refusal beside `--embeddings`. EuroBERT loads from GGUF (`general.architecture = "eurobert"`); `hf-to-gguf` still refuses it. Host T0 log-mel is implemented in `reference::audio`. Router `"mmproj"` is a string or an array; the idle media budget is 256 MiB times the modality count.
