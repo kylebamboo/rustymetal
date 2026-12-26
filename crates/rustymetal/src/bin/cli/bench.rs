@@ -47,7 +47,7 @@ options:
   --cpu                      Run on pure-Rust CPU reference stream (implies --exact)
   --attn exact|flash         Attention kernel for timing phase (default: exact)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV cache quantisation for timing phase (default: none)
-  --kv-sparse-top-k N        Read up to N sealed KV blocks exactly per head during Fast decode
+  --kv-sparse-top-k N        Read up to N KV blocks exactly per head or MLA head tile during Fast decode
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
   --kv-dtype default|bf16|f16|f32  KV cache dtype for timing phase
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (local only; never sent to leaderboard)

@@ -1,0 +1,252 @@
+#![allow(clippy::unwrap_used)]
+
+use crate::array::NodeIds;
+use crate::kvcache::{DyadicSparseConfig, KvCache, KvCacheConfig};
+use crate::{Device, Result};
+use kernels::metal::MTLSize;
+use reference::rng::Rng;
+
+use super::*;
+
+const ROT: Rotary<'static> = Rotary {
+    theta: 10000.0,
+    scaling: &Scaling::None,
+    interleaved: true,
+    nope: false,
+};
+
+fn values(n: usize, seed: u64) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    (0..n).map(|_| rng.uniform(-0.25, 0.25)).collect()
+}
+
+fn metadata(latent: &Array, blocks: usize, rotary: &Rotary<'_>) -> Result<[Array; 3]> {
+    let mut layer = empty_layer(NodeIds::of([latent]), latent.shape()[0]);
+    tree::refresh(&mut layer, latent, blocks, 0, rotary)?;
+    Ok(layer.uploaded.unwrap())
+}
+
+#[test]
+fn mla_dyadic_routes_match_metal_across_head_tiles_and_128k() -> Result<()> {
+    let ctx = crate::context()?;
+    for (h, blocks, dt, poison) in [
+        (16, 47, Dtype::F32, f32::NAN),
+        (32, 2048, Dtype::F16, f32::INFINITY),
+        (64, 103, Dtype::BF16, f32::NEG_INFINITY),
+        (128, 2048, Dtype::F32, f32::NAN),
+    ] {
+        let h_tile = tile(h);
+        let budget = 11;
+        let mut query = values(h * WIDTH, 35);
+        for head in query.as_chunks_mut::<WIDTH>().0.iter_mut().take(h_tile) {
+            head[13] = poison;
+        }
+        query[h_tile * WIDTH..(h_tile + 1) * WIDTH].fill(-0.0);
+        let q = Array::from_slice(&query, &[h, WIDTH], Device::Cpu)?.try_astype(dt)?;
+        let q_host = q.to_vec()?;
+        let q = match dt {
+            Dtype::F32 => ctx.buffer(&q_host)?,
+            _ => {
+                let bits: Vec<_> = q.to_bits()?.into_iter().map(|v| v as u16).collect();
+                ctx.buffer(&bits)?
+            }
+        };
+        let mut rng = Rng::new(9);
+        let mut sketches: Vec<_> = (0..blocks * route::WORDS).map(|_| rng.next_u32()).collect();
+        sketches.copy_within(0..route::WORDS, route::WORDS);
+        let mut coeff = [0u32; tree::COEFFS];
+        for word in &mut coeff[..route::WORDS] {
+            *word = rng.next_u32();
+        }
+        let device_sketches = ctx.buffer(&sketches)?;
+        let device_coeff = ctx.buffer(&coeff)?;
+        let tile_count = h.div_ceil(h_tile);
+        let keys = ctx.empty::<u32>(blocks * tile_count)?;
+        let ids = ctx.empty::<u32>(budget * tile_count)?;
+        let data: Vec<_> = [h as u32, 0, blocks as u32, budget as u32, 0, h_tile as u32, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        let pso = ctx.pipeline(&format!("t1_mla_dyadic_route_{}_h{h_tile}", dt.name()))?;
+        ctx.run(|enc| {
+            enc.set_pipeline(&pso);
+            for (i, buf) in [&q, &device_sketches, &device_coeff, &keys, &ids]
+                .into_iter()
+                .enumerate()
+            {
+                enc.set_buffer(i, buf, 0);
+            }
+            enc.set_bytes(5, &data);
+            enc.dispatch_threadgroups(MTLSize::new(tile_count, 1, 1), MTLSize::x(128));
+            Ok(())
+        })?;
+        let actual = ids.to_vec::<u32>(0, budget * tile_count)?;
+        for (i, heads) in q_host.chunks(h_tile * WIDTH).enumerate() {
+            let sketches_q: Vec<_> = heads
+                .as_chunks::<WIDTH>()
+                .0
+                .iter()
+                .map(|q| route::sketch(q, &coeff))
+                .collect();
+            if i == 0 {
+                assert!(sketches_q.iter().all(|words| *words == [0; route::WORDS]));
+            } else if i == 1 {
+                assert_eq!(sketches_q[0], [u32::MAX; route::WORDS]);
+            }
+            let expected = route::select(&sketches_q, &sketches, budget);
+            assert_eq!(
+                actual[i * budget..(i + 1) * budget],
+                expected.into_iter().map(|i| i as u32).collect::<Vec<_>>(),
+                "{h} heads, {blocks} blocks, {dt:?}, tile {i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_route_ties_follow_descending_block_key() {
+    let q = [[u32::MAX; route::WORDS]; 8];
+    let pages = [u32::MAX; 7 * route::WORDS];
+    assert_eq!(route::select(&q, &pages, 3), [4, 5, 6]);
+}
+
+#[test]
+fn mla_dyadic_attention_matches_cpu_across_splits_and_dtypes() -> Result<()> {
+    for (q_dt, kv_dt, tolerance) in [
+        (Dtype::F32, Dtype::F32, 1e-4),
+        (Dtype::F32, Dtype::F16, 1e-4),
+        (Dtype::F32, Dtype::BF16, 1e-4),
+        (Dtype::F16, Dtype::F16, 1e-3),
+        (Dtype::BF16, Dtype::BF16, 1e-2),
+    ] {
+        for h in [16, 64] {
+            let (b, blocks) = (2, 12);
+            let rows = SINK + blocks * PAGE + 17;
+            let latent = values(b * (rows + 3) * WIDTH, 74);
+            let query = values(b * h * WIDTH, 63);
+            let run = |dev| -> Result<Vec<Vec<f32>>> {
+                let q = Array::from_slice(&query, &[b, h, 1, WIDTH], dev)?.try_astype(q_dt)?;
+                let kv = Array::from_slice(&latent, &[b, 1, rows + 3, WIDTH], dev)?
+                    .try_astype(kv_dt)?
+                    .try_slice(2, 0, rows)?;
+                let metadata = metadata(&kv, blocks, &ROT)?;
+                [2, 5, 9].into_iter()
+                    .map(|k| build(&q, &kv, &metadata, k, 0.123)?.to_vec())
+                    .collect()
+            };
+            for ((gpu, cpu), n_splits) in run(Device::Gpu)?.iter().zip(run(Device::Cpu)?).zip([1, 2, 4]) {
+                reference::check::assert_max_diff_le(
+                    gpu,
+                    &cpu,
+                    tolerance,
+                    &format!("dyadic MLA {q_dt:?}/{kv_dt:?}, tile {}, {n_splits} splits", tile(h)),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_full_selection_matches_dense_and_reset_releases_cache() -> Result<()> {
+    const CHILD: &str = "RUSTYMETAL_MLA_DYADIC_LEAK_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        check_full_selection_and_release()?;
+    } else {
+        // Allocation counters are process-wide, so isolate the zero-live-bytes check.
+        let executable = std::env::current_exe().map_err(|e| Error::Io(e.to_string()))?;
+        let output = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "mla::dyadic::tests::mla_dyadic_full_selection_matches_dense_and_reset_releases_cache",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .map_err(|e| Error::Io(e.to_string()))?;
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+    Ok(())
+}
+
+fn check_full_selection_and_release() -> Result<()> {
+    crate::alloc::set_max_cached_bytes(0);
+    for (dtype, tolerance) in [(Dtype::F32, 1e-4), (Dtype::F16, 1e-3)] {
+        let blocks = 3;
+        let rows = SINK + blocks * PAGE + 4;
+        let dev = Device::Gpu;
+        let query = Array::from_slice(&values(8 * WIDTH, 55), &[1, 8, 1, WIDTH], dev)?.try_astype(dtype)?;
+        let latent = Array::from_slice(&values(rows * WIDTH, 54), &[1, 1, rows, WIDTH], dev)?.try_astype(dtype)?;
+        let dense = query.try_fast_mla_attention(&latent, CONTENT, 0.125, rows - 1, true)?;
+        let full = build(&query, &latent, &metadata(&latent, blocks, &ROT)?, blocks, 0.125)?;
+        reference::check::assert_max_diff_le(
+            &full.to_vec()?,
+            &dense.to_vec()?,
+            tolerance,
+            "dyadic MLA full selection",
+        );
+        let mut cache = KvCache::new_mla_cache(
+            1,
+            KvCacheConfig {
+                dyadic_sparse: Some(DyadicSparseConfig::new(1)),
+                ..Default::default()
+            },
+        );
+        let (_, store) = cache.mla_append(0, &latent)?;
+        cache.commit_mla(vec![Some(store)], rows)?;
+        for len in [rows, rows + 1] {
+            let (active, next) = cache.mla_append(0, &latent.try_slice(2, 0, 1)?)?;
+            let out = cache
+                .mla_sparse_step(0, &query, (&active, &next), 0.125, &ROT)?
+                .unwrap();
+            cache.commit_mla(vec![Some(next)], 1)?;
+            out.eval()?;
+            assert_eq!(cache.len(), len + 1);
+        }
+        assert_ne!(cache.bytes(), 0);
+        cache.truncate_stateless(0)?;
+        assert_eq!(cache.bytes(), 0);
+        assert!(cache.mla_sparse.lock().unwrap().is_empty());
+    }
+    assert_eq!(crate::alloc::owned_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_residual_mass_and_extreme_summary_score_remain_finite() -> Result<()> {
+    let blocks = 7;
+    let rows = SINK + blocks * PAGE + 1;
+    let mut latent = vec![0.0; rows * WIDTH];
+    for r in SINK..rows - 1 {
+        latent[r * WIDTH] = 100.0;
+    }
+    let latent_a = Array::from_slice(&latent, &[1, 1, rows, WIDTH], Device::Cpu)?;
+    let data = metadata(&latent_a, blocks, &ROT)?;
+    let forest: Vec<_> = data[1].to_bits()?.into_iter().map(f32::from_bits).collect();
+    let coeff = data[2].to_bits()?;
+    let phase = tree::Phase::new(&coeff);
+    let ids = [1, 3, 6];
+    let residual = attention::residuals(&latent, &forest, &ids, &phase);
+    let retained: usize = residual.as_chunks::<MOMENT>().0.iter().map(|m| tree::count(m)).sum();
+    assert_eq!(SINK + 1 + PAGE * ids.len() + retained, rows);
+    let mut q = vec![0.0; WIDTH];
+    q[0] = 1.0;
+    let got = attention::attend(&q, &latent, blocks, &[], &forest, &phase, 1.0);
+    assert!(got.iter().all(|x| x.is_finite()));
+    assert!((got[0] - 100.0).abs() <= 1e-4);
+    // Force high-scoring pages to remain in the residual by routing on equal sketches.
+    let dev = Device::Gpu;
+    let kv = Array::from_slice(&latent, &[1, 1, rows, WIDTH], dev)?;
+    let gpu = metadata(&kv, blocks, &ROT)?;
+    let q = Array::from_slice(&q.repeat(8), &[1, 8, 1, WIDTH], dev)?;
+    let out = build(&q, &kv, &gpu, 1, 1.0)?.to_vec()?;
+    assert!(out.iter().all(|x| x.is_finite()));
+    assert!((out[0] - 100.0).abs() <= 1e-4);
+    Ok(())
+}

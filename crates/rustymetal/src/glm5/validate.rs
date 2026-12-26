@@ -7,6 +7,13 @@ use crate::kvcache::KvCache;
 use crate::{Array, Dtype, Error, Result};
 
 impl Glm5Extra {
+    /// Whether a base-model layer produces or consumes trained DSA indices.
+    pub(crate) fn has_trained_dsa_indexer(&self) -> bool {
+        self.layers.iter().any(|l| {
+            matches!(&l.mixer, Glm5Mixer::Dsa(d) if d.indexer.is_some() || d.share_group.is_some())
+        })
+    }
+
     /// Whether any main or MTP DSA indexer layer uses `kpool == 1` (pre-normalized, pre-rotated
     /// `idx_k` cache representation without `idx_pool`).
     pub(crate) fn has_kpool1_indexer(&self) -> bool {

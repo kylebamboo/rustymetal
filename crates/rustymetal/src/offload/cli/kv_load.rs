@@ -1,6 +1,6 @@
 //! Load-time quantisation policy and provenance.
 
-use crate::kvcache::tq4::load::supports_sealed;
+use crate::kvcache::tq4::load::{is_classic_mla, supports_sealed, validate_mla_sparse};
 use crate::kvcache::{KvCacheConfig, KvQuant, KvUse, kv_quant_name, resolve_kv_config_with_notice};
 use crate::nn::LlamaModel;
 use crate::preflight::autotune::{ArchTuneCaps, KvQuantCap, ModelByteInventory, solve_auto_kv};
@@ -56,6 +56,26 @@ pub fn resolve_kv_at_load_for_paged(
     }
     if paged_kv {
         return Ok(cfg);
+    }
+    if model.deepseek41.is_some() {
+        if cfg.quant.is_some() || cfg.window.is_some() {
+            return Err(crate::Error::Unsupported("deepseek41: CSA2 refuses --kv-window or --kv-quant cache overrides".into()));
+        }
+        if cfg.dyadic_sparse.is_some() {
+            return Err(crate::Error::Unsupported("deepseek41: CSA2 refuses --kv-sparse-top-k".into()));
+        }
+    }
+    if cfg.dyadic_sparse.is_some() {
+        if is_classic_mla(model) {
+            let resolved = resolve_kv_config_with_notice(model, cfg);
+            validate_mla_sparse(model, &resolved)?;
+            return Ok(resolved);
+        }
+        if matches!(cfg.quant, None | Some(KvQuant::TqK8V4)) {
+            return Err(crate::Error::InvalidArgument(
+                "--kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2".into(),
+            ));
+        }
     }
     let sealed = supports_sealed(model, &cfg);
     if cfg.dyadic_sparse.is_some() && !sealed {

@@ -581,7 +581,12 @@ fn forward_hidden_until(
                             ));
                         }
                         (None, None) if fast => {
-                            (q_lat.try_fast_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?, None)
+                            let mut sparse = None;
+                            if let (Some(ca), Some(store)) = (cache.as_deref(), new_mla[slot].as_ref()) {
+                                let rotary = crate::mla::dyadic::Rotary { theta: c.rope_theta, scaling: &c.rope_scaling, interleaved: dc.rope_traditional, nope: cfg.mla_nope };
+                                sparse = ca.mla_sparse_step(slot, &q_lat, (&kv_active, store), dc.attn_scale, &rotary)?;
+                            }
+                            (sparse.map_or_else(|| q_lat.try_fast_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true), Ok)?, None)
                         }
                         (None, None) => {
                             (q_lat.try_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?, None)

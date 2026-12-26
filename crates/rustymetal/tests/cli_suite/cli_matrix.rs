@@ -577,7 +577,6 @@ fn sparse_kv_cli_refuses_invalid_combinations_before_model_io() {
         (&["generate", MISSING, "hi", "--kv-sparse-top-k=0"], bad_budget),
         (&["generate", MISSING, "hi", "--kv-sparse-top-k", "-1"], bad_budget),
         (&["generate", MISSING, "hi", "--kv-sparse-top-k=bad"], bad_budget),
-        (&["serve", MISSING, "--kv-sparse-top-k=8"], bad_quant),
         (&["serve", MISSING, "--embeddings", "--kv-quant=tq4", "--kv-sparse-top-k=8"],
             "--embeddings cannot be combined with --kv-sparse-top-k"),
         (&["bench", MISSING, "--share", "--kv-quant=tq4", "--kv-sparse-top-k=8"],
@@ -588,7 +587,7 @@ fn sparse_kv_cli_refuses_invalid_combinations_before_model_io() {
         (&["eval-ppl", "--logits", MISSING, "--kv-sparse-top-k=8"],
             "eval_ppl: --kv-sparse-top-k needs a model (-m): --logits takes saved logits"),
     ];
-    let wrong_quants = ["none", "auto", "q8", "q4", "tq-k8v4"].map(|q| {
+    let wrong_quants = ["auto", "q8", "q4"].map(|q| {
         ["generate", MISSING, "hi", "--kv-sparse-top-k=8", "--kv-quant", q]
     });
     cases.extend(wrong_quants.iter().map(|args| (args.as_slice(), bad_quant)));
@@ -621,11 +620,14 @@ fn sparse_kv_cli_accepts_space_and_equals_and_lists_flag_in_help() {
         let (code, help, _) = run_code(&[command, &["--help"]].concat());
         assert_eq!(code, Some(0), "{command:?}");
         assert!(help.contains("--kv-sparse-top-k N"), "{command:?}: {help}");
-        for flags in [&["--kv-sparse-top-k=8"][..], &["--kv-sparse-top-k", "8"][..]] {
-            let args = [command, args, &["--kv-quant=tq-k4v2"], flags].concat();
-            let (code, _, err) = run_code(&args);
-            assert_eq!(code, Some(1), "{args:?}: {err}");
-            assert!(err.contains(MISSING), "{args:?}: {err}");
+        let quant: &[&str] = if command == ["generate"] { &["tq-k4v2", "none", "tq-k8v4"] } else { &["tq-k4v2"] };
+        for &mode in quant {
+            for flags in [&["--kv-sparse-top-k=8"][..], &["--kv-sparse-top-k", "8"][..]] {
+                let args = [command, args, &["--kv-quant", mode], flags].concat();
+                let (code, _, err) = run_code(&args);
+                assert_eq!(code, Some(1), "{args:?}: {err}");
+                assert!(err.contains(MISSING), "{args:?}: {err}");
+            }
         }
     }
 }

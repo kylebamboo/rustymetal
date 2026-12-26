@@ -79,11 +79,15 @@ impl KvCacheConfig {
     }
 
     pub fn validate(&self, head_dim: usize) -> Result<()> {
+        self.validate_for_mode(head_dim, false)
+    }
+
+    fn validate_for_mode(&self, head_dim: usize, classic_mla: bool) -> Result<()> {
         if let Some(config) = self.dyadic_sparse {
             if config.top_k == 0 {
                 return Err(invalid("dyadic sparse top_k must be >= 1".into()));
             }
-            if !self.quant.is_some_and(KvQuant::is_sealed) {
+            if !(self.quant.is_some_and(KvQuant::is_sealed) || classic_mla && self.quant.is_none()) {
                 return Err(invalid("dyadic sparse attention requires sealed KV quantization".into()));
             }
         }
@@ -481,7 +485,15 @@ impl KvCache {
         if m.deepseek41.is_some() && (config.window.is_some() || config.quant.is_some()) {
             return Err(Error::Unsupported("deepseek41: CSA2 refuses --kv-window or --kv-quant cache overrides".into()));
         }
-        let dyadic = config.dyadic_sparse.map(|_| tq4::dyadic::DyadicCache::for_model(m, &config)).transpose()?;
+        if m.deepseek41.is_some() && config.dyadic_sparse.is_some() {
+            return Err(Error::Unsupported("deepseek41: CSA2 refuses --kv-sparse-top-k".into()));
+        }
+        let classic_mla = tq4::load::is_classic_mla(m);
+        if classic_mla && config.dyadic_sparse.is_some() {
+            tq4::load::validate_mla_sparse(m, &config)?;
+        }
+        let dyadic = config.dyadic_sparse.filter(|_| !classic_mla)
+            .map(|_| tq4::dyadic::DyadicCache::for_model(m, &config)).transpose()?;
         if let Some(q @ KvQuant::Auto) = config.quant {
             q.check(m.config.head_dim).map_err(invalid)?;
         }
@@ -530,11 +542,11 @@ impl KvCache {
         if let Some(why) = m.swa_cache_unsupported(&config) {
             return Err(crate::Error::Unsupported(why));
         }
-        config.validate(if config.quant.is_some_and(KvQuant::is_sealed) {
+        config.validate_for_mode(if config.quant.is_some_and(KvQuant::is_sealed) {
             tq4::load::sealed_head_dim(m)
         } else {
             m.config.head_dim
-        })?;
+        }, classic_mla)?;
         if config.quant.is_some_and(KvQuant::is_sealed) && !tq4::load::supports_sealed(m, &config) {
             return Err(Error::Unsupported("sealed KV is unavailable for this model geometry or store dtype".into()));
         }

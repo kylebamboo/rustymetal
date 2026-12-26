@@ -663,7 +663,7 @@ impl KvCache {
             .collect::<Result<_>>()?;
         let out = KvCache {
             deepseek41: None,
-            config: self.config, dyadic: None,
+            config: self.config, dyadic: None, mla_sparse: Default::default(),
             layer_layouts: self.layer_layouts.clone(),
             ring_highwater: self.ring_highwater,
             layers,

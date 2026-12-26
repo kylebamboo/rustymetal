@@ -15,7 +15,7 @@ use std::path::PathBuf;
 /// Shared help lines for `--kv-*` cache quantisation & TQ4 boundary-protection flags.
 pub const KV_HELP_FLAGS: &str = "\
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
-  --kv-sparse-top-k N                Read up to N sealed KV blocks exactly per head during Fast decode
+  --kv-sparse-top-k N                Read up to N KV blocks exactly per head or MLA head tile during Fast decode
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)";
 
 pub const ERR_KV_SPARSE_TOP_K: &str = "--kv-sparse-top-k must be >= 1";
@@ -57,7 +57,7 @@ pub fn validate_kv_cli_flags(
 ) -> core::result::Result<(), &'static str> {
     let sparse = kv.dyadic_sparse.is_some();
     if sparse {
-        if !matches!(kv.quant, Some(KvQuant::Tq4 | KvQuant::TqK4V2 | KvQuant::TqK3V2)) {
+        if !matches!(kv.quant, None | Some(KvQuant::Tq4 | KvQuant::TqK4V2 | KvQuant::TqK3V2 | KvQuant::TqK8V4)) {
             return Err("--kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2");
         }
         if exact_or_cpu {
@@ -76,7 +76,10 @@ pub fn validate_kv_cli_flags(
     if kv.window.is_some() && kv.quant.is_some_and(|q| q.is_tq4() || q.is_sealed()) {
         return Err(crate::kvcache::tq4::ERR_SWA_WINDOW_SHIFT);
     }
-    if kv.store_dtype == Some(crate::Dtype::F32) && (sparse || kv.quant.is_some_and(KvQuant::is_sealed)) {
+    if sparse && kv.window.is_some() {
+        return Err("--kv-sparse-top-k cannot be combined with --kv-window");
+    }
+    if kv.store_dtype == Some(crate::Dtype::F32) && (sparse && matches!(kv.quant, Some(KvQuant::Tq4)) || kv.quant.is_some_and(KvQuant::is_sealed)) {
         return Err("sealed KV requires --kv-dtype bf16, f16 or default");
     }
     Ok(())

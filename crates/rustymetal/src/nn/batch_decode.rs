@@ -104,15 +104,16 @@ impl LlamaModel {
                 );
             }
         }
+        let mla_sparse = caches.iter().any(|cache| cache.config().dyadic_sparse.is_some());
         if let Some(ds) = &self.deepseek2
-            && self.steer.is_none()
+            && self.steer.is_none() && !mla_sparse
         {
             return crate::deepseek2::forward_batch_tokens_selected(
                 self, ds, slot_tokens, caches, capture_spec_steps, all_rows_per_slot,
             );
         }
         if let Some(g5) = &self.glm5
-            && self.steer.is_none()
+            && self.steer.is_none() && !mla_sparse
         {
             return crate::glm5::forward_batch_tokens_selected(
                 self, g5, slot_tokens, caches, capture_spec_steps, all_rows_per_slot,

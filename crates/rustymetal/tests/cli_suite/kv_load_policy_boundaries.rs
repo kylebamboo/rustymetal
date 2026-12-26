@@ -228,7 +228,7 @@ fn sparse_kv_load_preserves_budget_and_refuses_models_without_sealed_kv() {
 }
 
 #[test]
-fn single_model_serve_refuses_sparse_kv_on_mla_before_legacy_bypass() {
+fn single_model_serve_validates_sparse_mla_geometry_after_legacy_bypass() {
     use crate::gguf_writer::{Md, T, build, strs};
     use rustymetal::gguf::GgmlType;
 
@@ -275,14 +275,20 @@ fn single_model_serve_refuses_sparse_kv_on_mla_before_legacy_bypass() {
     });
     std::fs::write(&path, build(&metadata, &tensors, 32)).unwrap();
 
-    for quant in ["tq4", "tq-k4v2", "tq-k3v2"] {
+    for (quant, expected, bypassed) in [
+        ("none", "dyadic sparse MLA requires a 512+64 latent cache", false),
+        ("tq4", "dyadic sparse MLA requires a 512+64 latent cache", true),
+        ("tq-k8v4", "dyadic sparse MLA requires a 512+64 latent cache", true),
+        ("tq-k4v2", "mla_append: sliding-window and quantized MLA latent caches are not yet supported", false),
+        ("tq-k3v2", "mla_append: sliding-window and quantized MLA latent caches are not yet supported", false),
+    ] {
         let (code, _, err) = run_code(&[
             "serve", "-m", path.to_str().unwrap(), "--port", "0", "--no-tune-profile",
             "--kv-quant", quant, "--kv-sparse-top-k", "8",
         ]);
         assert_eq!(code, Some(1), "{quant}: {err}");
-        assert!(err.contains("--kv-sparse-top-k requires a model supporting sealed KV"), "{quant}: {err}");
-        assert!(!err.contains("bypassed on compressed MLA latent cache"), "{quant}: {err}");
+        assert!(err.contains(expected), "{quant}: {err}");
+        assert_eq!(err.contains("bypassed on compressed MLA latent cache"), bypassed, "{quant}: {err}");
     }
 }
 
@@ -368,4 +374,40 @@ fn paged_kv_keeps_legacy_tq4() {
         matches!(err, Error::InvalidArgument(ref m) if m == "--paged-kv cannot be combined with --kv-sparse-top-k"),
         "{err:?}"
     );
+}
+
+#[test]
+fn sparse_kv_rejects_unquantised_window_before_opening_model() {
+    const MESSAGE: &str = "--kv-sparse-top-k cannot be combined with --kv-window";
+    for prefix in [&["serve", "-m", MISSING][..], &["generate", MISSING, "prompt"][..]] {
+        for quant in [&[][..], &["--kv-quant=none"][..]] {
+            let args = [prefix, &["--kv-sparse-top-k=8", "--kv-window=256"], quant].concat();
+            let (code, _, err) = run_code(&args);
+            assert_eq!(code, Some(2), "{args:?}: {err}");
+            assert!(err.lines().any(|line| line == MESSAGE), "{args:?}: {err}");
+        }
+    }
+
+    let cfg = TmpPath::new("serve-sparse-unquantised-window", "models.json");
+    for quant in ["", r#","kv_quant":"none""#] {
+        let json = format!(
+            r#"{{"defaults":{{"kv_sparse_top_k":8{quant}}},"models":[{{"path":"{MISSING}","kv_window":256}}]}}"#
+        );
+        std::fs::write(&cfg, &json).unwrap();
+        let (code, _, err) = run_code(&["serve", "--models-config", cfg.to_str().unwrap()]);
+        assert_eq!(code, Some(2), "{json}: {err}");
+        assert!(err.lines().any(|line| line == MESSAGE), "{json}: {err}");
+    }
+}
+
+#[test]
+fn sparse_kv_help_describes_mla_head_tiles() {
+    for command in ["serve", "generate", "bench", "long-context"] {
+        let (code, out, err) = run_code(&[command, "--help"]);
+        assert_eq!(code, Some(0), "{command}: {err}");
+        assert!(
+            out.lines().chain(err.lines()).any(|line| line.contains("--kv-sparse-top-k") && line.contains("MLA head tile")),
+            "{command}: {out}{err}"
+        );
+    }
 }

@@ -26,10 +26,13 @@ use crate::array::Array;
 use crate::{AttnMask, Dtype, Error, Result};
 pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 
+mod accounting;
 mod checkpoint;
 pub(crate) mod deepseek41;
 mod commit;
 mod encode;
+mod mla_sparse;
+pub(crate) use mla_sparse::MlaSparseLayer;
 pub(crate) use encode::encode_gpu;
 pub use checkpoint::checkpoints_taken;
 #[doc(hidden)]
@@ -216,6 +219,7 @@ impl Default for KvCacheConfig {
 pub struct KvCache {
     config: KvCacheConfig,
     pub(crate) dyadic: Option<Box<tq4::dyadic::DyadicCache>>,
+    pub(crate) mla_sparse: std::sync::Mutex<std::collections::HashMap<usize, MlaSparseLayer>>,
     layer_layouts: Vec<LayerLayout>,
     // Highest pre-rewind cursor whose writes may still have evicted ring rows.
     ring_highwater: usize,
@@ -292,6 +296,7 @@ impl KvCache {
         KvCache {
             config,
             dyadic: None,
+            mla_sparse: Default::default(),
             layer_layouts: vec![LayerLayout::Full; layers],
             ring_highwater: 0,
             layers: (0..layers).map(|_| None).collect(),
@@ -401,12 +406,6 @@ impl KvCache {
         } else {
             self.mla_kv.iter().flatten().map(|z| z.shape()[2]).max().unwrap_or(0)
         }
-    }
-
-    /// Bytes of the buffers the cache holds: every layer's K and V stores (including any shared
-    /// trunk, deduplicated by storage buffer) and the linear layers' states, each page-rounded.
-    pub fn bytes(&self) -> usize {
-        self.add_unique_bytes(&mut std::collections::HashSet::new())
     }
 
     /// Layer `i`'s recurrent state, if it is a linear-attention layer that has seen tokens.

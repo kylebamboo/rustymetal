@@ -405,3 +405,142 @@ fn tq4_verify_five_through_sixteen_uses_packed_t1_decode() {
         }
     }
 }
+
+#[test]
+fn classic_mla_sparse_load_decode_and_non_mla_refusal() -> rustymetal::Result<()> {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = ds2_fixture::build_synthetic_deepseek2_latent_gguf(
+        "deepseek2", 1, true, false, V, (16, 512, 64),
+    )?;
+    let mut mla = ds2_fixture::load("dyadic_mla", &bytes, Device::Gpu, GgufLoadOptions::default())?;
+    mla.exec_mode = rustymetal::ExecMode::Fast;
+    let cfg = KvCacheConfig {
+        dyadic_sparse: Some(rustymetal::kvcache::DyadicSparseConfig::new(1)),
+        ..Default::default()
+    };
+    for quant in [None, Some(KvQuant::Tq4), Some(KvQuant::TqK8V4)] {
+        let resolved = rustymetal::offload::cli::resolve_kv_at_load(
+            "test", &mla, KvCacheConfig { quant, ..cfg }, None, 256, 1, false,
+        )?;
+        assert_eq!(resolved.quant, None);
+        assert_eq!(resolved.dyadic_sparse, cfg.dyadic_sparse);
+        assert!(mla.new_cache_with(resolved).is_ok());
+    }
+    let bad = KvCacheConfig { quant: Some(KvQuant::TqK4V2), ..cfg };
+    let err = rustymetal::offload::cli::resolve_kv_at_load("test", &mla, bad, None, 256, 1, false).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(ref e) if e == "mla_append: sliding-window and quantized MLA latent caches are not yet supported"));
+    let zero = KvCacheConfig { dyadic_sparse: Some(rustymetal::kvcache::DyadicSparseConfig::new(0)), ..cfg };
+    let err = mla.new_cache_with(zero).err().unwrap();
+    assert!(matches!(err, Error::InvalidArgument(ref e) if e == "dyadic sparse top_k must be >= 1"));
+    let mtp = mla.mtp_head().unwrap();
+    let err = mtp.new_state(cfg).err().unwrap();
+    assert!(matches!(err, Error::InvalidArgument(ref e) if e == ERR_DRAFT_MTP_TQ4));
+    let gqa = build_gqa_model_64(Device::Cpu, 17, 3);
+    let err = rustymetal::offload::cli::resolve_kv_at_load("test", &gqa, cfg, None, 256, 1, false).unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref e) if e == "--kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2"));
+
+    let mut cache = mla.new_cache_with(cfg)?;
+    mla.forward(&[1; 145], &mut cache, true)?.eval()?;
+    let _ = rustymetal::alloc::kernel_profile();
+    rustymetal::alloc::set_kernel_profile(true);
+    let decode = mla.forward(&[2], &mut cache, true).and_then(|logits| logits.to_vec());
+    rustymetal::alloc::set_kernel_profile(false);
+    assert!(decode?.iter().all(|value| value.is_finite()));
+    let profile = rustymetal::alloc::kernel_profile();
+    assert!(profile.iter().any(|(label, _, _)| label == "t1_mla_dyadic_attn"), "{profile:?}");
+    cache.truncate_stateless(0)?;
+    assert_eq!(cache.bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn classic_mla_sparse_batch_decode_matches_independent_slots() -> rustymetal::Result<()> {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = ds2_fixture::build_synthetic_deepseek2_latent_gguf(
+        "deepseek2", 0, false, false, V, (16, 512, 64),
+    )?;
+    let mut model = ds2_fixture::load("dyadic_mla_batch", &bytes, Device::Gpu, GgufLoadOptions::default())?;
+    model.exec_mode = rustymetal::ExecMode::Fast;
+    let cfg = KvCacheConfig {
+        dyadic_sparse: Some(rustymetal::kvcache::DyadicSparseConfig::new(1)),
+        ..Default::default()
+    };
+    let prefill = |token, len| -> rustymetal::Result<_> {
+        let mut cache = model.new_cache_with(cfg)?;
+        model.forward(&vec![token; len], &mut cache, true)?.eval()?;
+        Ok(cache)
+    };
+    let (mut a, mut b) = (prefill(1, 145)?, prefill(2, 151)?);
+    let mut expected = model.forward(&[3], &mut prefill(1, 145)?, true)?.to_bits()?;
+    expected.extend(model.forward(&[4], &mut prefill(2, 151)?, true)?.to_bits()?);
+    assert_eq!(model.forward_batch_decode(&[3, 4], &mut [&mut a, &mut b])?.to_bits()?, expected);
+    assert_eq!((a.len(), b.len()), (146, 152));
+    Ok(())
+}
+
+#[test]
+fn classic_mla_sparse_glm_refuses_trained_and_looped_attention() -> rustymetal::Result<()> {
+    use rustymetal::gguf::{GgmlType, Gguf};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+    use rustymetal::glm5::{Glm5LoopConfig, model::Glm5Mixer};
+
+    let bytes = ds2_fixture::build_synthetic_deepseek2_latent_gguf(
+        "glm_moe_dsa", 0, false, false, V, (16, 512, 64),
+    )?;
+    let path = ds2_fixture::write_temp_gguf("dyadic_glm_source", &bytes)?;
+    let source = Gguf::open(&path, Device::Cpu)?;
+    let mut md = source.header().metadata.clone();
+    md.extend([
+        ("glm_moe_dsa.attention.index_head_count".into(), Value::U32(1)),
+        ("glm_moe_dsa.attention.index_head_dim".into(), Value::U32(16)),
+    ]);
+    let mut specs: Vec<_> = source.tensors().iter()
+        .map(|t| TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() })
+        .collect();
+    for (name, out) in [("indexer_q", 16), ("indexer_k", 16), ("indexer_weights", 1)] {
+        specs.push(TensorSpec { name: format!("blk.0.{name}.weight"), ty: GgmlType::F32, dims: vec![64, out] });
+    }
+    let mut bytes = Vec::new();
+    let mut writer = GgufWriter::new(&mut bytes, &md, specs)?;
+    for tensor in source.tensors() {
+        writer.write_tensor(&source.raw_bytes(&tensor.name)?)?;
+    }
+    for out in [16, 16, 1] {
+        writer.write_tensor(&vec![0; 64 * out * 4])?;
+    }
+    writer.finish()?;
+
+    let mut model = ds2_fixture::load("dyadic_indexed_glm", &bytes, Device::Gpu, GgufLoadOptions::default())?;
+    model.exec_mode = rustymetal::ExecMode::Fast;
+    let cfg = KvCacheConfig {
+        dyadic_sparse: Some(rustymetal::kvcache::DyadicSparseConfig::new(1)),
+        ..Default::default()
+    };
+    let check = |model: &LlamaModel, want: &str| {
+        let err = rustymetal::offload::cli::resolve_kv_at_load("test", model, cfg, None, 256, 1, false).unwrap_err();
+        assert_eq!(err, Error::Unsupported(want.into()));
+        assert_eq!(model.new_cache_with(cfg).err(), Some(err));
+    };
+    const TRAINED: &str = "dyadic sparse MLA does not support trained DSA indexer attention";
+    check(&model, TRAINED);
+    let glm = model.glm5.as_mut().unwrap();
+    let Glm5Mixer::Dsa(dsa) = &mut glm.layers[0].mixer else { panic!("fixture needs an MLA layer") };
+    assert!(dsa.indexer.take().is_some());
+    dsa.share_group = Some(0);
+    check(&model, TRAINED);
+    let glm = model.glm5.as_mut().unwrap();
+    let Glm5Mixer::Dsa(dsa) = &mut glm.layers[0].mixer else { panic!("fixture needs an MLA layer") };
+    dsa.share_group = None;
+    glm.config.mla_nope = true;
+    glm.config.loop_cfg = Some(Glm5LoopConfig {
+        loop_start: 0,
+        loop_end: 1,
+        loop_cycles: 2,
+        loop_swa_window: 128,
+        loop_gate_norm_cast_bf16: true,
+    });
+    check(&model, "dyadic sparse MLA does not support looped two-bank attention");
+    model.glm5.as_mut().unwrap().config.loop_cfg = None;
+    assert!(model.new_cache_with(cfg).is_ok());
+    Ok(())
+}

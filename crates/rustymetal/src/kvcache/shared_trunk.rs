@@ -212,23 +212,6 @@ pub(crate) fn radix_trunk_resident_bytes_for_owner(owner_id: u64) -> u64 {
     total as u64
 }
 
-fn add_array_unique_bytes(a: &Array, seen: &mut HashSet<usize>) -> usize {
-    let mut cur = a.clone();
-    loop {
-        match (cur.storage(), cur.pending()) {
-            (Some(s), _) => {
-                return if seen.insert(Arc::as_ptr(&s) as usize) {
-                    s.buffer().len()
-                } else {
-                    0
-                };
-            }
-            (None, Some((crate::array::Prim::View, ins))) => cur = ins[0].clone(),
-            _ => return crate::alloc::bucket(cur.size().saturating_mul(cur.dtype().size())),
-        }
-    }
-}
-
 impl KvCache {
     /// True when this cache currently references an immutable zero-copy [`SharedKvTrunk`].
     pub(crate) fn has_shared_trunk(&self) -> bool {
@@ -294,6 +277,7 @@ impl KvCache {
     }
 
     pub(crate) fn clear_shared_trunk(&mut self) {
+        self.clear_mla_sparse();
         self.invalidate_dyadic();
         self.invalidate_logical_views();
         self.shared_trunk = None;
@@ -304,6 +288,7 @@ impl KvCache {
     /// For `prefix_len == 0`, drops the trunk and clears tails. For `1 <= prefix_len <= trunk_len`,
     /// clamps logical `trunk_len = prefix_len` and clears private tails without mutating the `Arc`.
     pub(crate) fn rewind_shared_trunk(&mut self, prefix_len: usize) {
+        if prefix_len < self.len { self.clear_mla_sparse(); }
         self.invalidate_logical_views();
         if self.shared_trunk.is_none() {
             return;
@@ -446,6 +431,7 @@ impl KvCache {
         self.invalidate_logical_views();
         self.poisoned = false;
         self.reserve = 0;
+        self.clear_mla_sparse();
         self.shared_trunk = Some(trunk);
         self.trunk_len = shared.snapshot().len;
         self.layers = vec![None; n];
@@ -464,32 +450,6 @@ impl KvCache {
         self.first_media_pos = shared.snapshot().first_media_pos;
         self.mm_trim();
         true
-    }
-
-    /// Add every distinct underlying storage buffer owned or referenced by this cache (including
-    /// any `SharedKvTrunk`, private tails, MLA/indexer stores, and recurrent states) into `seen`,
-    /// returning the newly counted bytes. Deduplicates shared buffers across caches by `Arc<Storage>`.
-    pub fn add_unique_bytes(&self, seen: &mut HashSet<usize>) -> usize {
-        let mut total = self.dyadic.as_ref().map_or(0, |state| state.add_unique_bytes(seen));
-        if let Some(ref tr) = self.shared_trunk {
-            total = total.saturating_add(tr.add_unique_bytes(seen));
-        }
-        for a in self.arrays() {
-            total = total.saturating_add(add_array_unique_bytes(a, seen));
-        }
-        if let Some(views) = self.logical_views.get() {
-            let mut arrs = Vec::new();
-            for cell in views {
-                if let Some(Some((k, v))) = cell.get() {
-                    k.push_arrays(&mut arrs);
-                    v.push_arrays(&mut arrs);
-                }
-            }
-            for a in arrs {
-                total = total.saturating_add(add_array_unique_bytes(a, seen));
-            }
-        }
-        total
     }
 
     /// Single-slot attention when `self.shared_trunk` is active:

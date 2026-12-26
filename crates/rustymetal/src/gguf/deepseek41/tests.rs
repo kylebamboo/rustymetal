@@ -69,6 +69,21 @@ fn deepseek41_gguf_exact_device_chunk_batch_and_cache_refusals() -> Result<()> {
 }
 
 #[test]
+fn deepseek41_refuses_sparse_kv_at_load_and_cache_creation() -> Result<()> {
+    let path = fixture("deepseek41-sparse-refusal", None, |_| {})?;
+    let model = Gguf::open(&*path, Device::Cpu)?.load_model()?;
+    let cfg = KvCacheConfig {
+        dyadic_sparse: Some(crate::kvcache::DyadicSparseConfig::new(8)),
+        ..Default::default()
+    };
+    let want = Error::Unsupported("deepseek41: CSA2 refuses --kv-sparse-top-k".into());
+    let resolved = crate::offload::cli::resolve_kv_at_load("test", &model, cfg, None, 256, 1, false);
+    assert_eq!(resolved.err(), Some(want.clone()));
+    assert_eq!(model.new_cache_with(cfg).err(), Some(want));
+    Ok(())
+}
+
+#[test]
 fn deepseek41_gguf_surgery_shift_and_persist_guards() -> Result<()> {
     use crate::abliterate::{ExciseConfig, check_excise_supported};
     use crate::kvcache::{

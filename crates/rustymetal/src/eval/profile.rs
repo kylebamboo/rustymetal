@@ -166,6 +166,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastTq4FlashDecode { .. } => "t1_tq4_flash_decode".into(),
         Prim::FastTq4FlashDecodePaged { .. } => "t1_tq4_flash_decode_paged".into(),
         Prim::MlaAttention { .. } => "mla_attn".into(),
+        Prim::FastMlaAttention { .. } if inputs.len() == 5 => "t1_mla_dyadic_attn".into(),
         Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),
         Prim::FastMlaKvPrep { .. } => "t1_mla_kv_prep".into(),
         Prim::FastQkvRmsNormRope { .. } => "t1_qkv_rms_norm_rope".into(),

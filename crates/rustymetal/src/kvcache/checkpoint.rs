@@ -317,6 +317,7 @@ impl KvCache {
     /// reads those rows before they are rewritten. If no evaluated store can be found or a
     /// write-back fails, the cache refuses every later forward.
     pub(crate) fn rollback(&mut self, ck: Checkpoint) {
+        self.clear_mla_sparse();
         self.invalidate_dyadic();
         self.invalidate_logical_views();
         self.len = ck.len;
@@ -627,7 +628,9 @@ impl KvCache {
             return Ok(());
         }
         if self.inkling2_conv.iter().any(Option::is_some) {
-            return self.truncate_inkling2_speculative(keep);
+            self.truncate_inkling2_speculative(keep)?;
+            self.clear_mla_sparse();
+            return Ok(());
         }
         let steps = self.spec_steps.take().ok_or_else(|| {
             Error::InvalidArgument(
@@ -651,6 +654,7 @@ impl KvCache {
         }
         self.ring_highwater = if keep == 0 || !self.has_swa_rings() { 0 } else { self.ring_end() };
         self.rewind_sealed_planes(keep);
+        self.clear_mla_sparse();
         self.len = keep;
         self.mm_trim();
         Ok(())

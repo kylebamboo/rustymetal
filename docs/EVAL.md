@@ -153,7 +153,7 @@ cargo run --release -p rustymetal --example eval_ppl -- (-m MODEL.gguf | --logit
   Fast-vs-Exact quality figure in the docs is README's (Qwen3-8B `Q4_K_M`, 1 020 tokens:
   `|ΔPPL| = 0.00034`, KLD `7.24e-7`, 100 % same top-1).
 - `--f32-residual`: an F16/BF16 file with an f32 residual stream (see "Open issues").
-- `--kv-sparse-top-k N`: opt-in Fast sparse sealed KV decode (requires `-m` rather than `--logits`, `--prefill-chunk 1`, `--kv-quant tq4|tq-k4v2|tq-k3v2`, non-`f32` `--kv-dtype`, and Fast GPU without `--exact`/`--t2`/`--cpu`).
+- `--kv-sparse-top-k N` opts into sparse decode for sealed KV or eligible Classic absorbed MLA with model input via `-m`, `--prefill-chunk 1`, and Fast GPU execution. Sealed KV requires `--kv-quant tq4|tq-k4v2|tq-k3v2` and a non-`f32` `--kv-dtype`. Classic MLA uses its unquantised latent cache, including after the `tq4` / `tq-k8v4` bypass.
 
 - Without `--kl-divergence`: PPL, printed as llama does (`[i]ppl,` per chunk, then
   `Final estimate: PPL = … +/- …`). `--kl-divergence-base FILE` additionally **writes llama's base

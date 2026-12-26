@@ -379,6 +379,59 @@ history and preserves the packed host summaries and immutable `gpu_sketches`,
   `reject_tq4_draft_or_mtp` rejects any config with `dyadic_sparse.is_some()` with
   `ERR_DRAFT_MTP_TQ4`.
 
+### Classic absorbed MLA sparse KV (T0 reference and T1 decode)
+
+`--kv-sparse-top-k N` admits a positive block budget on the unquantised Classic MLA
+latent cache. The Fast decode geometry is one KV head, 512 content channels and 64
+rotary channels. The first 16 rows and the incomplete middle-page remainder plus
+current row are exact. Prefill and verification use ordinary attention.
+`mla_sparse_step` also uses dense attention when the budget covers all middle pages. The MLA `tq4` and `tq-k8v4` load-time bypass preserves the sparse
+budget and the latent storage dtype. GLM layers with trained DSA indexers or
+looped two-bank attention are ineligible. DeepSeek V4.1 CSA2 retains its own indexing.
+
+Only the content mean contributes to the 64-byte page sketch. The signed Walsh
+transform first folds the six within-tile axes and then the three axes across 64-channel
+tiles. A transformed finite value at least zero sets its bit, including `-0.0`.
+A non-finite content input yields an all-zero sketch. Query heads route in
+independent tiles of 8 or 16. A page's score is the largest sign agreement among
+heads in that tile. The descending key is `(matches << 20) | block_id`. Selected pages
+are attended in physical order.
+
+The binary-carry forest keeps F32 means and diagonal M2 of the 512 content
+channels and 64 inverse-rotated positional channels, plus integer mass and F32
+position mean (4,616 bytes of payload per node). The content mean also supplies
+the compressed value. Selected rows are read in ascending physical order and
+their moments are removed from their owning node using inverse Welford. The
+retained mass is exact. Each retained positional mean is rotated at its retained
+position mean and damped by the Dirichlet factor. The supported middle-page
+count is capped at 65,535. Rotary frequencies are stored as two F32 parts in
+cycles. Both tiers recover the rounding residual of the high-part product with
+an explicit FMA and reduce the resulting phase before evaluating trigonometry,
+including the Dirichlet numerator at both harmonics. The rotary score variance includes
+the phase dispersion of the mean at the first and second angular harmonics.
+The diagonal content and positional cumulants add half the scaled variance,
+clipped at eight nats.
+
+Exact sinks and tail establish the softmax score anchor. A summary's mass
+is its retained count times its exponential score and the rational gate
+`w0 / (w0 + 0.01)`, where `w0 = exp(score - anchor)`. The gate is evaluated in
+ratio form with a branch on the sign of the score difference. The accumulator
+uses a running maximum over scores, so a summary more than 90 nats above the
+anchor remains finite. Selected pages and residual summaries conserve each
+visible row's mass exactly, apart from the score-dependent softmax weighting.
+
+The operator rounds the attention scale to the query dtype. Supported
+(query, latent) pairs are (F32, F32), (F32, F16), (F32, BF16), (F16, F16)
+and (BF16, BF16). T1 uses one split for budgets up to 2, two through 8
+and four above 8. Non-finite exact scores or values, retained summary
+values or variances, and non-finite accumulated outputs poison the entire
+query head with canonical NaNs in its output dtype.
+
+T1 routing is index-exact against the scalar reference. The absolute output
+bounds against T0 are 1e-4 in F32, 1e-3 in F16 and 1e-2 in BF16. With all pages selected, the direct five-input sparse operator agrees with
+dense MLA within 1e-4 in F32 and 1e-3 in F16. Derived page and
+forest metadata are absent from the persisted latent cache format.
+
 ### Persisted GLM-5 DSA indexer keys
 
 For `kpool > 1` (the GLM-5.3 pool path),

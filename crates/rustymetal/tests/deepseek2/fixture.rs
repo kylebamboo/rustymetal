@@ -27,13 +27,24 @@ pub fn build_synthetic_deepseek2_mtp_gguf(
     with_shared_head_norm: bool,
     vocab: usize,
 ) -> Result<Vec<u8>> {
+    build_synthetic_deepseek2_latent_gguf(arch_name, mtp_layers, include_mtp_tensors, with_shared_head_norm, vocab, (4, 32, 16))
+}
+
+pub fn build_synthetic_deepseek2_latent_gguf(
+    arch_name: &str,
+    mtp_layers: usize,
+    include_mtp_tensors: bool,
+    with_shared_head_norm: bool,
+    vocab: usize,
+    (h, d_c, d_r): (usize, usize, usize),
+) -> Result<Vec<u8>> {
     let mut r = Rng::new(match (arch_name, mtp_layers) {
         ("deepseek2", 1) => 101,
         ("glm4_moe_lite", _) => 202,
         ("glm_moe_dsa", _) => 303,
         _ => 404,
     });
-    let (d, h, d_c, d_nope, d_r, d_v) = (64usize, 4usize, 32usize, 16usize, 16usize, 16usize);
+    let (d, d_nope, d_v) = (64usize, 16usize, 16usize);
     let q_rank = 32usize;
     let (ff_dense, e, k_used, ff_moe, ff_sh) = (96usize, 8usize, 2usize, 48usize, 48usize);
     let n_layers = 2usize;

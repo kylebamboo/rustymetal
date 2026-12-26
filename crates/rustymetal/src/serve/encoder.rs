@@ -100,7 +100,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
         (!cfg.sampling_defaults.is_empty(), "sampling default options (--temp/--top-p/--top-k/--min-p/--presence-penalty)"),
         (cfg.paged_kv, "--paged-kv"),
         (cfg.loop_passes.is_some(), "--loop-passes"),
-        (kv.window.is_some() || kv.sinks != 0 || kv.quant.is_some() || kv.store_dtype.is_some(), "KV cache options (--kv-*)"),
+        (kv.window.is_some() || kv.sinks != 0 || kv.quant.is_some() || kv.store_dtype.is_some() || kv.dyadic_sparse.is_some(), "KV cache options (--kv-*)"),
     ] {
         if set {
             return Err(Error::InvalidArgument(format!("{what} does not apply to a bidirectional encoder model")));
@@ -603,6 +603,21 @@ fn format_f32_array(vec: &[f32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_sparse_kv_on_encoder() {
+        let cfg = ServeConfig {
+            kv_config: crate::kvcache::KvCacheConfig {
+                dyadic_sparse: Some(crate::kvcache::DyadicSparseConfig::new(8)),
+                ..Default::default()
+            },
+            ..ServeConfig::default()
+        };
+        assert!(matches!(
+            refuse_decoder_options(&cfg),
+            Err(Error::InvalidArgument(msg)) if msg.contains("KV cache options (--kv-*)")
+        ));
+    }
 
     #[test]
     fn refuses_mtp_model_on_encoder() {

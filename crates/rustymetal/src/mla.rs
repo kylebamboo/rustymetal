@@ -12,6 +12,7 @@ use kernels::{MlaAttnParams, THREADGROUP};
 use std::sync::Arc;
 
 mod decode_mm;
+pub(crate) mod dyadic;
 mod fast_kv_prep;
 pub mod two_bank;
 pub(crate) use fast_kv_prep::{can_fast_mla_kv_prep, encode_fast_mla_kv_prep_gpu};
@@ -257,6 +258,9 @@ pub(crate) fn encode_fast_mla_gpu(
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
+    if inputs.len() == 5 {
+        return dyadic::encode((ctx, enc), (scale_bits, offset), inputs, ins, out, scratch);
+    }
     if dv > 512 {
         return encode_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch);
     }
@@ -407,6 +411,9 @@ pub(crate) fn run_mla_cpu(
     inputs: &[Array],
     ins: &[Arc<Storage>],
 ) -> Result<Vec<u32>> {
+    if inputs.len() == 5 {
+        return dyadic::run_cpu((scale_bits, offset), inputs, ins);
+    }
     let &[b, h, tq, dk] = inputs[0].shape() else {
         return Err(Error::Internal("MlaAttention Q is not 4-D".into()));
     };

@@ -276,7 +276,15 @@ pub(crate) fn forward_hidden(
                 None if fast => q_lat.try_fast_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
                 None => q_lat.try_mla_attention(&z_new, d_c, dc.attn_scale, offset, true)?,
                 Some(ca) => {
-                    let (o, st) = ca.mla_attend_mode(i, &q_lat, &z_new, d_c, dc.attn_scale, fast)?;
+                    let (active, st) = ca.mla_append(i, &z_new)?;
+                    let rotary = crate::mla::dyadic::Rotary {
+                        theta: c.rope_theta, scaling: &c.rope_scaling, interleaved: dc.rope_traditional, nope: false,
+                    };
+                    let o = match ca.mla_sparse_step(i, &q_lat, (&active, &st), dc.attn_scale, &rotary)? {
+                        Some(out) => out,
+                        None if fast => q_lat.try_fast_mla_attention(&active, d_c, dc.attn_scale, offset, true)?,
+                        None => q_lat.try_mla_attention(&active, d_c, dc.attn_scale, offset, true)?,
+                    };
                     new_mla.push(Some(st));
                     o
                 }

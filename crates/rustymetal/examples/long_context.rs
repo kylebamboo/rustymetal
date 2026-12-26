@@ -68,7 +68,7 @@ flags:
   --attn exact|flash      Attention kernel (default: exact)
   --matmul exact|split-k  Dense matmul kernel (default: exact)
   --quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; alias --kv-quant)
-  --kv-sparse-top-k N              Read up to N sealed KV blocks exactly per head during Fast decode
+  --kv-sparse-top-k N              Read up to N KV blocks exactly per head or MLA head tile during Fast decode
   --[no-]kv-tq4-protect-boundaries  Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --window N              Sliding-window ring KV capacity >= 1
   --sinks S               Pinned attention sink tokens >= 0 (requires --window)

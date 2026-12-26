@@ -125,3 +125,38 @@ pub(crate) fn supports_sealed(model: &LlamaModel, cfg: &KvCacheConfig) -> bool {
                 | ArchId::Inkling2
         )
 }
+
+pub(crate) fn is_classic_mla(model: &LlamaModel) -> bool {
+    (model.deepseek2.is_some() || model.glm5.is_some()) && model.deepseek41.is_none()
+}
+
+pub(crate) fn validate_mla_sparse(model: &LlamaModel, cfg: &KvCacheConfig) -> Result<()> {
+    if cfg.dyadic_sparse.is_some_and(|sparse| sparse.top_k == 0) {
+        return Err(invalid("dyadic sparse top_k must be >= 1".into()));
+    }
+    if cfg.window.is_some() || cfg.quant.is_some() {
+        return Err(crate::Error::Unsupported(
+            "mla_append: sliding-window and quantized MLA latent caches are not yet supported".into(),
+        ));
+    }
+    if model.exec_mode != crate::ExecMode::Fast || model.device != crate::Device::Gpu {
+        return Err(crate::Error::Unsupported("dyadic sparse KV requires ExecMode::Fast".into()));
+    }
+    let glm = model.glm5.as_ref().map(|glm| &glm.config);
+    if glm.is_some_and(|cfg| cfg.loop_cfg.is_some()) {
+        return Err(crate::Error::Unsupported("dyadic sparse MLA does not support looped two-bank attention".into()));
+    }
+    if model.glm5.as_ref().is_some_and(|g| g.has_trained_dsa_indexer()) {
+        return Err(crate::Error::Unsupported("dyadic sparse MLA does not support trained DSA indexer attention".into()));
+    }
+    let mla = model.deepseek2.as_ref().map(|ds| &ds.config).or_else(|| glm.map(|cfg| &cfg.mla));
+    if mla.is_none_or(|cfg| cfg.kv_lora_rank != 512 || cfg.qk_rope_head_dim != 64) {
+        return Err(crate::Error::Unsupported("dyadic sparse MLA requires a 512+64 latent cache".into()));
+    }
+    if !glm.is_some_and(|cfg| cfg.mla_nope)
+        && matches!(model.config.rope_scaling, reference::rope::Scaling::Dynamic { .. })
+    {
+        return Err(crate::Error::Unsupported("dyadic sparse KV does not support dynamic NTK RoPE scaling".into()));
+    }
+    cfg.check_activation(model.activation_dtype())
+}

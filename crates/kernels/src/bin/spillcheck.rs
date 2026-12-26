@@ -122,8 +122,15 @@ fn run() -> kernels::metal::Result<ExitCode> {
         let flags: SpillFlags = ctx.device.compute_pipeline_spill_flags(&func)?;
         let rs = u8::from(flags.register_spill);
         let tis = u8::from(flags.thread_invariant_register_spill);
+        let sram = if name.starts_with("t1_mla_dyadic_") {
+            let bytes = ctx.device.new_compute_pipeline(&func)?.static_threadgroup_memory_length();
+            spilling += usize::from(bytes > 16 * 1024);
+            format!(" staticThreadgroupMemoryLength={bytes}")
+        } else {
+            String::new()
+        };
         spilling += usize::from(rs != 0 || tis != 0);
-        let _ = writeln!(out, "{name} kernelRegisterSpill={rs} kernelThreadInvariantRegisterSpill={tis}");
+        let _ = writeln!(out, "{name} kernelRegisterSpill={rs} kernelThreadInvariantRegisterSpill={tis}{sram}");
     }
     print!("{out}");
     Ok(if spilling == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -160,7 +167,7 @@ fn domain_group(name: &str) -> &'static str {
 
 /// Memo §4 decode-kernel host-name filter (T1 decode only; §5 families excluded).
 fn is_decode_kernel(name: &str) -> bool {
-    const PREFIXES: [&str; 25] = [
+    const PREFIXES: [&str; 26] = [
         "t1_dense_mv_",
         "t1_gguf_qmv_m1_",
         "t1_gguf_qmv_act_",
@@ -184,6 +191,7 @@ fn is_decode_kernel(name: &str) -> bool {
         "t1_lfm2_shortconv_decode",
         "t1_lfm2_shortconv_prefill",
         "t1_mla_kv_prep_",
+        "t1_mla_dyadic_",
         "t1_qkv_rms_norm_rope_",
         "t1_gdp_",
     ];
@@ -411,6 +419,16 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
         for tag in ["bf16", "f32_bf16"] {
             names.push(format!("t1_attn_mla_decode_mm_{tag}"));
         }
+    }
+    for dt in DTYPES {
+        for tile in [8, 16] {
+            names.push(format!("t1_mla_dyadic_route_{dt}_h{tile}"));
+        }
+        names.push(format!("t1_mla_dyadic_moments_{dt}"));
+        names.push(format!("t1_mla_dyadic_merge_{dt}"));
+    }
+    for pair in ["f32", "f16", "bf16", "f32_f16", "f32_bf16"] {
+        names.push(format!("t1_mla_dyadic_attn_{pair}"));
     }
     // rel_sink_attn_t1.metal + rel_sink_decode_row_t1.metal: decode + decode_row d{64,128,256} (5 KV dtags) + decode_reduce (3)
     for dt in KV_DTYPES {
@@ -683,6 +701,7 @@ mod tests {
         assert_eq!(count("t1_gemma4_post_attn_norms_"), 5);
         assert_eq!(count("t1_gemma4_post_ffn_norms_"), 5);
         assert_eq!(count("t1_mla_kv_prep_"), 5);
+        assert_eq!(count("t1_mla_dyadic_"), 17);
         assert_eq!(count("t1_qkv_rms_norm_rope_"), 9);
         assert_eq!(count("t1_lfm2_shortconv_decode"), 1);
         assert_eq!(count("t1_lfm2_shortconv_prefill"), 1);
@@ -690,10 +709,10 @@ mod tests {
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
         assert_eq!(count("t1_gdp_"), 12);
-        assert_eq!(names.len(), 954);
+        assert_eq!(names.len(), 971);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 952);
+        assert_eq!(no_bf16.len(), 969);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));
