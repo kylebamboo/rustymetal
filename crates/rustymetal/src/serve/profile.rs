@@ -17,7 +17,7 @@ use std::path::Path;
 /// Bounded `RadixPrefixCache` entry cap under `--profile code`.
 pub const CODE_RADIX_CAP: usize = 32;
 /// Bounded grammar DFA LRU cache cap under `--profile code`.
-pub const CODE_GRAMMAR_DFA_LRU_CAP: usize = 32;
+pub const CODE_GRAMMAR_DFA_LRU_CAP: usize = 128;
 /// Minimum byte budget for `RadixPrefixCache` (`128 MiB`).
 pub const RADIX_MIN_BYTES: usize = 128 << 20;
 /// Maximum byte budget for `RadixPrefixCache` (`8 GiB`).
@@ -285,7 +285,7 @@ pub struct ServeProfilePolicy {
     pub radix_cap: Option<usize>,
     /// Optional `RadixPrefixCache` byte budget override (`Code`).
     pub radix_max_bytes: Option<usize>,
-    /// Optional grammar DFA LRU cap override (`Some(32)` on `Code`).
+    /// Optional grammar DFA LRU cap override (`Some(128)` on `Code`).
     pub grammar_dfa_lru_cap: Option<usize>,
     /// Whether to pre-warm `cached_compile_json_object_grammar()` at engine startup (`Code`).
     pub prewarm_json_object_grammar: bool,

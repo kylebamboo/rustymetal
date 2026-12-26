@@ -35,6 +35,7 @@ pub struct GenerationCache {
     pub(super) thought_seen: bool,
     pub(super) reasoning: Option<super::chat::render::reasoning_cache::ReasoningTurn>,
     pub(super) completion: Option<JobEvent>,
+    pub(super) response_anchor: Option<Arc<super::responses::store::PendingAnchor>>,
 }
 
 impl GenerationCache {
@@ -258,6 +259,7 @@ pub struct SharedScheduler {
     pub is_qwen4: bool,
     pub exec_mode: crate::ExecMode,
     pub chat_render: Arc<ChatRenderConfig>,
+    pub(super) responses: super::responses::store::ResponseStore,
     pub(crate) metrics: super::metrics::ServeMetrics,
     pub(super) prefixes: Mutex<super::radix::prefix_diag::PrefixHistory>,
     spec_counters: super::spec::SpecCounters,
@@ -344,6 +346,7 @@ impl SharedScheduler {
             is_qwen4,
             exec_mode,
             chat_render,
+            responses: super::responses::store::ResponseStore::default(),
             metrics: super::metrics::ServeMetrics::default(),
             prefixes: Mutex::default(),
             spec_counters: super::spec::SpecCounters::default(),

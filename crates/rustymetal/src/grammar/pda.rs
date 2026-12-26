@@ -5,7 +5,7 @@ use super::dfa::{ACCEPT_ONLY_STATE, CompiledGrammar, DEAD_STATE, UNCOMPUTED};
 use super::vocab_trie::VocabByteTrie;
 use super::walk::{Miss, two_pass};
 use crate::Result;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Maximum nonterminal call-stack depth (`MAX_DEPTH = 64` per `docs/FP_CONTRACT_GRAMMAR_MASK.md` §4).
 pub const MAX_STACK_DEPTH: usize = 64;
@@ -105,6 +105,18 @@ pub struct Grammar {
     restart: bool,
 }
 
+/// A request-level cache can remember a grammar without extending its compiled program lifetime.
+pub(crate) struct WeakGrammar {
+    inner: Weak<CompiledGrammar>,
+    restart: bool,
+}
+
+impl WeakGrammar {
+    pub(crate) fn upgrade(&self) -> Option<Grammar> {
+        Some(Grammar { inner: self.inner.upgrade()?, restart: self.restart })
+    }
+}
+
 impl std::fmt::Debug for Grammar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Grammar")
@@ -126,6 +138,10 @@ impl PartialEq for Grammar {
 impl Eq for Grammar {}
 
 impl Grammar {
+    pub(crate) fn downgrade(&self) -> WeakGrammar {
+        WeakGrammar { inner: Arc::downgrade(&self.inner), restart: self.restart }
+    }
+
     /// Compile and validate `ops` starting at `root_entry`.
     pub fn new(ops: Vec<PdaOp>, root_entry: u32) -> Result<Self> {
         Ok(Self {

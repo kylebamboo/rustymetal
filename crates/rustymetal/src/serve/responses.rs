@@ -7,6 +7,7 @@
 //! events) is specific to this module; see [`output`].
 
 mod output;
+pub(super) mod store;
 
 use super::chat::{EncodedChat, thinking_disabled_with_defaults};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
@@ -41,6 +42,8 @@ fn jstr(s: &str) -> Json {
 /// Request keys consumed by the translation (never copied verbatim into the chat body).
 const CONSUMED_KEYS: &[&str] = &[
     "input",
+    "previous_response_id",
+    "store",
     "instructions",
     "text",
     "reasoning",
@@ -234,10 +237,11 @@ pub(crate) fn translate_request(root: &Json) -> Result<Json, HttpErr> {
     let Json::Object(entries) = root else {
         return Err(bad("request body must be a JSON object"));
     };
-    for key in ["previous_response_id", "conversation"] {
-        if root.get(key).is_some_and(|v| !v.is_null()) {
-            return Err(bad(format!("{key:?} is not supported (responses are not stored; resend the full input)")));
-        }
+    if root.get("conversation").is_some_and(|v| !v.is_null()) {
+        return Err(bad("\"conversation\" is not supported"));
+    }
+    if root.get("store").is_some_and(|v| !v.is_null() && v.as_bool().is_none()) {
+        return Err(bad("\"store\" must be a boolean"));
     }
     if root.get("background").and_then(Json::as_bool) == Some(true) {
         return Err(bad("\"background\" mode is not supported"));
@@ -288,8 +292,8 @@ struct Prepared {
 }
 
 /// Translate + parse + render: the same pipeline `/v1/chat/completions` runs.
-fn prepare(root: &Json, sched: &SharedScheduler, tok: &Tokenizer) -> Result<Prepared, HttpErr> {
-    let chat_root = translate_request(root)?;
+fn prepare(input: &store::Resolved, sched: &SharedScheduler, tok: &Tokenizer) -> Result<Prepared, HttpErr> {
+    let chat_root = translate_request(&input.root)?;
     let disable_think = thinking_disabled_with_defaults(&chat_root, &sched.chat_render.default_kwargs);
     let opts = parse_gen_opts(&chat_root, sched, SamplingContext::chat(disable_think))?;
     // `logit_bias` applies as on chat; per-token logprobs have no Responses output shape here yet.
@@ -298,32 +302,29 @@ fn prepare(root: &Json, sched: &SharedScheduler, tok: &Tokenizer) -> Result<Prep
     }
     let (ext, _) = super::logprobs::parse_sample_ext(&chat_root, true, tok.vocab_size())?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
-    let raw_messages = super::chat::parse_messages_media(&chat_root, media.as_mut()).map_err(|e| bad(e.to_string()))?;
-    let chat_root = match sched.vision() {
-        Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&chat_root, &v.marker),
-        _ => chat_root,
-    };
     let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
     let (tool_defs, tool_choice) = tools::parse_tools_and_choice_sorted(&chat_root, sched.chat_render.sort_tools).map_err(|e| bad(e.to_string()))?;
-    let enc = sched
-        .chat_render
-        .encode_openai_request(
-            tok,
-            &chat_root,
-            &raw_messages,
-            &tool_defs,
-            &tool_choice,
-            family,
-            disable_think,
-        )
-        .map_err(|e| bad(e.to_string()))?;
-    let mut enc = enc;
+    let mut chat_root = chat_root;
+    let mut enc = if let Some(enc) = store::encode_delta(input, sched, tok, &chat_root, family, disable_think, &opts.lora) {
+        enc
+    } else {
+        let raw_messages = super::chat::parse_messages_media(&chat_root, media.as_mut()).map_err(|e| bad(e.to_string()))?;
+        if let Some(v) = sched.vision()
+            && media.as_ref().is_some_and(|m| !m.files.is_empty())
+        {
+            chat_root = super::media::flatten_media(&chat_root, &v.marker);
+        }
+        sched.chat_render.encode_openai_request(
+            tok, &chat_root, &raw_messages, &tool_defs, &tool_choice, family, disable_think,
+        ).map_err(|e| bad(e.to_string()))?
+    };
     let files = media.map(|m| m.files).unwrap_or_default();
     let images = super::media::apply_images(sched, &files, &mut enc).map_err(|e| bad(e.to_string()))?;
     let mut opts = opts;
     let grammar = match opts.grammar.take() {
         Some(g) => Some((g, GrammarActivation::OnAnswerStart)),
-        None => tools::compile_tool_grammar_with(
+        None => tools::grammar_cache::compile(
+            tok,
             &tool_defs,
             &tool_choice,
             family,
@@ -347,7 +348,8 @@ pub(super) fn handle_input_tokens(
     tok: &Tokenizer,
 ) -> Result<(), HttpErr> {
     let root = parse_json_body(req)?;
-    let p = prepare(&root, sched, tok)?;
+    let linked = store::resolve(&root, &sched.responses)?;
+    let p = prepare(&linked, sched, tok)?;
     let body = format!("{{\"object\":\"response.input_tokens\",\"input_tokens\":{}}}", p.enc.tokens.len());
     let _ = write_json(stream, 200, &body);
     Ok(())
@@ -361,7 +363,8 @@ pub(super) fn handle_responses(
     tok: &Tokenizer,
 ) -> Result<(), HttpErr> {
     let root = parse_json_body(req)?;
-    let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images } = prepare(&root, sched, tok)?;
+    let linked = store::resolve(&root, &sched.responses)?;
+    let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images } = prepare(&linked, sched, tok)?;
     let n_prompt = enc.tokens.len();
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
@@ -383,11 +386,22 @@ pub(super) fn handle_responses(
     let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, prompt_len, sched.ctx_size, sched.persist());
     let req_id = sched.alloc_req_id();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let meta = RespMeta::new(&root, &chat_root, format!("resp_{created:x}{req_id:06x}"), created, &sched.alias, opts.params.temperature, opts.params.top_p);
+    let response_id = store::response_id()?;
+    let persist = root.get("store").and_then(Json::as_bool) != Some(false);
+    let meta = RespMeta::new(&root, &chat_root, response_id.clone(), created, &sched.alias, opts.params.temperature, opts.params.top_p);
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
+    let tool_stream = opts.stream && tools.is_some();
     let declared_tools = tools.as_ref().map_or(&[][..], |(_, tools)| tools.as_slice());
-    let cache = GenerationCache::request(req, &chat_root, declared_tools, &mut enc, n_prompt);
+    let history = if persist && opts.cache_prompt && prompt_len == n_prompt {
+        let family = super::tools::ToolFamily::detect(tok, sched.is_qwen4);
+        let disable_think = thinking_disabled_with_defaults(&chat_root, &sched.chat_render.default_kwargs);
+        store::token_history(sched, tok, &root, family, &enc, disable_think, &opts.lora)
+    } else {
+        None
+    };
+    let mut cache = GenerationCache::request(req, &chat_root, declared_tools, &mut enc, n_prompt);
+    cache.response_anchor = history.as_ref().map(|h| Arc::clone(&h.anchor));
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
@@ -435,7 +449,7 @@ pub(super) fn handle_responses(
     if !flush(&mut asm, &mut *stream) {
         return Ok(());
     }
-    while let Ok(ev) = admission.recv(&rx) {
+    while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
         match ev {
             JobEvent::Admitted { .. } => {}
             JobEvent::Delta { reasoning, content, tool_calls, .. } => {
@@ -456,6 +470,9 @@ pub(super) fn handle_responses(
                     prefix_break: opts.stream.then_some(admission.info),
                 };
                 let body = asm.finish(finish_reason, &tool_calls, usage);
+                if persist && !cancelled.load(Ordering::Relaxed) {
+                    sched.responses.insert(response_id, linked.items, asm.transcript_output(), history);
+                }
                 if opts.stream {
                     let _ = asm.flush_events(stream);
                 } else {
@@ -516,6 +533,11 @@ mod tests {
 
     #[test]
     fn rejects_bad_shapes() {
+        let store = store::ResponseStore::default();
+        for (input, status) in [(r#"{"input":"hi","previous_response_id":2}"#, 400), (r#"{"input":"hi","previous_response_id":"resp_1"}"#, 404)] {
+            let root = json::parse(input).unwrap();
+            assert_eq!(store::resolve(&root, &store).err().map(|e| e.0), Some(status));
+        }
         for body in [
             r#"{}"#,
             r#"{"input":[]}"#,
@@ -523,7 +545,7 @@ mod tests {
             r#"{"input":[{"role":"tool","content":"x"}]}"#,
             r#"{"input":[{"type":"function_call","name":"f"}]}"#,
             r#"{"input":[{"type":"item_reference","id":"x"}]}"#,
-            r#"{"input":"hi","previous_response_id":"resp_1"}"#,
+            r#"{"input":"hi","store":"false"}"#,
             r#"{"input":"hi","tools":[{"type":"web_search"}]}"#,
             r#"{"input":"hi","text":{"format":{"type":"json_schema"}}}"#,
         ] {

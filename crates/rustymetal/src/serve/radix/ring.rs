@@ -505,13 +505,9 @@ pub(in crate::serve) fn cancel_active_slot(
         slot.mtp_last_hc = None;
     }
     *clock += 1;
-    publish_completed_anchors(
-        slot,
-        radix,
-        act.job.prompt_tokens.len(),
-        allow_prefix_reuse && act.job.cache_prompt,
-        *clock,
-    );
+    if allow_prefix_reuse && act.job.cache_prompt {
+        publish_completed_anchors(slot, radix, act.job.prompt_tokens.len(), false, *clock);
+    }
     sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), 0);
     sched.update_slot_rewind(slot.id, slot.rewind_ring.status());
 }
@@ -538,6 +534,28 @@ mod tests {
             shifted_keep: None, lora: Default::default(), cache_gen: 0,
             rewind_ring: SlotRewindRing::new(id, cfg),
         }
+    }
+
+    #[test]
+    fn quantized_prompt_end_checkpoints_keep_global_planes_private() -> crate::Result<()> {
+        for quant in [crate::kvcache::KvQuant::Tq4, crate::kvcache::KvQuant::SealedTq4] {
+            let config = KvCacheConfig { quant: Some(quant), tq4_protect_boundaries: false, ..KvCacheConfig::default() };
+            let cfg = RewindRingConfig { cap: 4, max_host_bytes: 1 << 20, arch_fingerprint: 1, kv_quant_tag: crate::kvcache::rewind::kv_quant_tag(&config) };
+            let mut slots = [make_slot(0, cfg)];
+            let conv = slots[0].cache.linear[0].take();
+            slots[0].cache = KvCache::new(2, config);
+            let prompt = Array::from_slice(&[0.25f32; 256], &[1, 1, 4, 64], Device::Cpu)?;
+            let value = Array::from_slice(&[0.5f32; 256], &[1, 1, 4, 64], Device::Cpu)?;
+            let kv = slots[0].cache.append_kv_layer(0, &prompt, &value)?;
+            slots[0].cache.commit(vec![Some(kv), None], vec![None, conv], 4);
+            crate::eval(&slots[0].cache.arrays())?;
+            assert!(capture_slot_checkpoint(&mut slots, 0, true, true, true, cfg, 1, None).is_none());
+            assert!(capture_slot_checkpoint(&mut slots, 0, false, true, true, cfg, 2, None).is_none());
+            assert!(slots[0].rewind_ring.has_pinned_anchor());
+            assert_eq!(slots[0].rewind_ring.status().entries, 1);
+            assert!(slots[0].cache.arrays().iter().all(|a| !a.is_shared_beyond(2)));
+        }
+        Ok(())
     }
 
     #[test]

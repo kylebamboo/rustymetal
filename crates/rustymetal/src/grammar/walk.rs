@@ -12,6 +12,7 @@
 //! depth in bytes (characters when `utf8_uni`) is within that class's `run`.
 
 use super::dfa::{CompiledGrammar, DEAD_STATE, PdaDfaCache, UNCOMPUTED};
+use super::mask_cache::{self, CachedMask, MaskKey};
 use super::pda::GrammarPdaState;
 use super::vocab_trie::{TrieNode, VocabByteTrie};
 use crate::Result;
@@ -370,6 +371,24 @@ impl GrammarPdaState {
         sparse_ids: &mut Vec<u32>,
         keep_u32: &mut Vec<u32>,
     ) -> Result<AllowedOutcome> {
+        let key = MaskKey { trie: trie.id, grammar: self.compiled().id, state: self.state_id, vocab_limit };
+        if let Some(mask) = mask_cache::get(key) {
+            return Ok(mask.fill(vocab_limit, sparse_ids, keep_u32));
+        }
+        let outcome = self.collect_allowed(trie, vocab_limit, sparse_ids, keep_u32)?;
+        if let Some(mask) = CachedMask::from_walk(outcome, sparse_ids, keep_u32) {
+            mask_cache::insert(key, mask);
+        }
+        Ok(outcome)
+    }
+
+    fn collect_allowed(
+        &self,
+        trie: &VocabByteTrie,
+        vocab_limit: usize,
+        sparse_ids: &mut Vec<u32>,
+        keep_u32: &mut Vec<u32>,
+    ) -> Result<AllowedOutcome> {
         let all_in_bounds = (trie.max_token_id as usize) < vocab_limit;
         let mut dfs = Vec::new();
         let (dense, count, single_tok) = two_pass(self.compiled(), |v| {
@@ -391,7 +410,10 @@ impl GrammarPdaState {
             }
             Ok((sink.dense, sink.count, sink.single_tok))
         })?;
-        if !dense {
+        if dense && count <= SPARSE_ALLOWED_MAX {
+            sparse_ids.extend(keep_u32.iter().enumerate().filter(|&(_, &keep)| keep != 0).map(|(id, _)| id as u32));
+        }
+        if !dense || count <= SPARSE_ALLOWED_MAX {
             sparse_ids.sort_unstable();
             sparse_ids.dedup();
             return Ok(match sparse_ids.len() {

@@ -119,7 +119,11 @@ impl ToolFamily {
     /// on the request) a message that carried a call no longer ends generation.
     pub fn configure_decoder(self, decoder: &mut super::chat::TokenStreamDecoder, multi_message: bool) {
         match self {
-            Self::Qwen4Xml => decoder.end_think_at("<tool_call>"),
+            Self::Qwen4Xml | Self::Glm => {
+                decoder.interleaved_xml(self == Self::Glm);
+                decoder.end_think_at("<tool_call>");
+            }
+            Self::DeepSeek => decoder.interleaved_xml(false),
             Self::Gemma4 => decoder.end_think_at(format::GEMMA_OPEN),
             Self::Mistral { .. } => decoder.end_think_at(format::MISTRAL_CALLS),
             Self::MuseAtem | Self::Inkling if multi_message => decoder.continue_after_tool_message(),
@@ -500,9 +504,11 @@ pub fn apply_tools_to_messages(
 pub mod format;
 pub mod opener;
 mod grammar;
+pub(super) mod grammar_cache;
 pub use grammar::{compile_tool_grammar, compile_tool_grammar_with};
 mod harmony;
 pub(crate) mod lfm2;
 mod parser;
+pub(super) mod stream_delta;
 mod regions;
 pub use parser::ToolStreamParser;

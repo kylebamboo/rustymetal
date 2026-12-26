@@ -91,10 +91,17 @@ The process-wide grammar LRU shares compiled grammars and their memoised DFA tra
 Cache hits refresh recency, and the LRU inserts a grammar only after its build succeeds. Eviction
 leaves existing grammar and PDA state handles usable. GBNF, generic JSON object, plain JSON Schema,
 and tag-wrapped JSON Schema use distinct key prefixes. Tag-wrapped schemas also key on the opening
-and closing tag bytes and whether the opening tag is optional.
+and closing tag bytes and whether the opening tag is optional. JSON Schema keys preserve the
+declared `properties` order unless the request pipeline explicitly sorts the tool schema. Composed
+grammar keys are structural and order-independent for alternation branches.
+
+A separate 16 MiB mask cache keys token legality on the vocabulary trie identity, the compiled
+grammar's full interned PDA configuration (including caller stacks), and the logits vocabulary
+limit. It stores up to 512 allowed IDs as a sorted list and larger sets as a bitset. Cache hits
+produce the same keep mask and forced token as a trie walk.
 
 The cache starts at 64 entries. Starting a decoder engine using the `code` profile sets the shared
-capacity to 32, evicts excess LRU entries, and attempts to prewarm the built-in JSON object
+capacity to 128, evicts excess LRU entries, and attempts to prewarm the built-in JSON object
 grammar. [Serving profiles](SERVE_REFERENCE.md#serving-profiles)
 
 ---

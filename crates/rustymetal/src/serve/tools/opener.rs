@@ -60,6 +60,7 @@ impl Trigger {
         match family {
             // Hermes-style JSON calls: the call starts on its own line.
             ToolFamily::QwenJson | ToolFamily::Generic => Self::Text { text: "<tool_call>\n", skip: tag.len() },
+            ToolFamily::Glm => Self::Text { text: tag, skip: tag.len() },
             ToolFamily::LlamaPythonTag => Self::LlamaJson,
             ToolFamily::Harmony => Self::Harmony,
             // A call is the message body, right after `<|message|>`: the tag in prose is no call.
@@ -119,6 +120,7 @@ pub(super) fn llama_json_start(text: &str) -> Option<(usize, bool)> {
 
 /// Incremental call-open detector for one request.
 pub struct CallOpener {
+    family: ToolFamily,
     trigger: Trigger,
     /// The grammar trigger fired.
     armed: bool,
@@ -149,6 +151,7 @@ impl CallOpener {
     /// [`CallOpener::new`] with the marker's special token given directly.
     pub fn with_token(family: ToolFamily, token: Option<u32>, forced: bool) -> Self {
         Self {
+            family,
             trigger: Trigger::for_family(family, token),
             armed: false,
             generated: Vec::new(),
@@ -296,6 +299,15 @@ pub fn route_answer(
             _ => true,
         };
         if took {
+            if opener.forced && step.unseen && opener.family == ToolFamily::Glm
+                && opener.forced_marker != step.sampled
+                && step.content.contains(opener.tag)
+                && let Some(gs) = grammar.as_deref_mut()
+            {
+                let mut consumed = opener.tag.as_bytes().to_vec();
+                consumed.extend_from_slice(&rest);
+                gs.start_after_unseen(&consumed);
+            }
             opener.armed();
         }
     }

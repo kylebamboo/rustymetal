@@ -11,7 +11,7 @@ use super::params::parse_gen_opts;
 use super::sampling::SamplingContext;
 use super::parse_json_body;
 use super::tools::{
-    ToolChoice, ToolDef, ToolFamily, compile_tool_grammar_with, parse_parallel_tool_calls,
+    ToolChoice, ToolDef, ToolFamily, parse_parallel_tool_calls,
 };
 use crate::grammar::cached_compile_json_schema;
 use crate::json::Json;
@@ -235,7 +235,8 @@ pub fn handle_messages(
     }
     let grammar_pair = match opts.grammar {
         Some(g) => Some((g, crate::grammar::GrammarActivation::OnAnswerStart)),
-        None => compile_tool_grammar_with(
+        None => super::tools::grammar_cache::compile(
+            tok,
             &tools,
             &choice,
             family,
@@ -247,6 +248,7 @@ pub fn handle_messages(
     let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist());
     let explicit_prefix_len = opts.cache_prefix_tokens.or(enc.cache_control_prefix_len);
     let req_id = sched.alloc_req_id();
+    let tool_stream = choice != ToolChoice::None && !tools.is_empty();
     let msg_id = format!("msg_rx_{req_id}");
     let model_name = root
         .get("model")
@@ -342,7 +344,7 @@ pub fn handle_messages(
             true
         };
 
-        while let Ok(ev) = admission.recv(&rx) {
+        while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
             match ev {
                 JobEvent::Admitted { .. } => {}
                 JobEvent::Delta {

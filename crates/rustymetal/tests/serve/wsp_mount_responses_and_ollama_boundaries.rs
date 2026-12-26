@@ -229,14 +229,15 @@ fn wsp_mount_refusals_leave_a_base_model_available_for_mount_and_remount() {
 }
 
 #[test]
-fn responses_validates_history_and_stateless_fields_on_both_routes() {
+fn responses_validates_history_and_state_fields_on_both_routes() {
     let server = server();
     for path in ["/v1/responses", "/v1/responses/input_tokens"] {
+        let (status, reply) = server.request(
+            "POST", path, br#"{"input":"hi","previous_response_id":"resp_unknown"}"#,
+        );
+        assert_eq!(status, 404, "{path}: {reply:?}");
+        assert_error_body(&reply, "\"previous_response_id\"");
         for (body, diagnostic) in [
-            (
-                r#"{"input":"hi","previous_response_id":"resp_unknown"}"#,
-                "\"previous_response_id\"",
-            ),
             (
                 r#"{"input":"hi","previous_response_id":42}"#,
                 "\"previous_response_id\"",

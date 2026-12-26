@@ -112,6 +112,7 @@ pub struct ToolStreamParser {
     region: Option<(Region, &'static str)>,
     /// A call just ended: whitespace up to the next tag is not content.
     after_call: bool,
+    call_boundary: bool,
     /// No content has been emitted since the start or the last call.
     block_start: bool,
     /// A new message block begins with the next text (set by [`Self::start_block`]).
@@ -141,6 +142,7 @@ impl ToolStreamParser {
             buf: String::new(),
             region: None,
             after_call: false,
+            call_boundary: false,
             block_start: true,
             pending_block: false,
             in_section: false,
@@ -171,6 +173,10 @@ impl ToolStreamParser {
         let base = self.base;
         self.confirmed.retain(|&e| e > base);
         self.buf.drain(..n).collect()
+    }
+
+    pub(in crate::serve) fn take_call_boundary(&mut self) -> bool {
+        std::mem::take(&mut self.call_boundary)
     }
 
     pub fn has_tool_calls(&self) -> bool {
@@ -309,6 +315,7 @@ impl ToolStreamParser {
     /// Push newly decoded answer-channel text, holding back any partial call-open tag so raw tool
     /// markup never leaks into `content`.
     fn push_inner(&mut self, text: &str) -> (String, Vec<ToolCallDelta>) {
+        self.call_boundary = false;
         if !self.enabled || text.is_empty() {
             self.base += if self.enabled { 0 } else { text.len() };
             return (text.to_string(), Vec::new());
@@ -321,17 +328,19 @@ impl ToolStreamParser {
         }
         self.buf.push_str(text);
         let mut deltas = Vec::new();
-        loop {
+        let mut boundary = None;
+        while !self.buf.is_empty() {
             if let Some((region, tag)) = self.region {
-                if self.step_region(region, tag, &mut out, &mut deltas).is_some() {
-                    continue;
+                let Some(parsed) = self.step_region(region, tag, &mut out, &mut deltas) else { break };
+                if parsed && !self.in_section {
+                    boundary = Some(out.len());
                 }
-                break;
+                continue;
             }
             let tags = scan_tags(self.family, self.in_section);
             if self.after_call {
                 let ws = self.buf.len() - self.buf.trim_start().len();
-                if ws == self.buf.len() {
+                if ws == self.buf.len() && ws <= 32 {
                     break;
                 }
                 let rest = &self.buf[ws..];
@@ -356,6 +365,7 @@ impl ToolStreamParser {
                 if let Some(call) = regions::json_envelope(&self.buf[..end]).filter(|c| self.declared(c)) {
                     self.take(end);
                     self.emit(vec![call], &mut deltas);
+                    boundary = Some(out.len());
                 } else {
                     out.push_str(&self.take(end));
                 }
@@ -372,7 +382,8 @@ impl ToolStreamParser {
                 }
                 let pre = &self.buf[..pos];
                 // Qwen XML: whitespace between the answer start and the first call is not content
-                let lead_ws = self.family == ToolFamily::Qwen4Xml && self.block_start && pre.trim().is_empty();
+                let lead_ws = self.block_start && pre.trim().is_empty() && (self.family == ToolFamily::Qwen4Xml
+                    || (matches!(self.family, ToolFamily::Glm | ToolFamily::Gemma4) && pre.len() <= 32));
                 if !lead_ws && !(self.family == ToolFamily::Inkling && self.block_start && is_name(pre)) {
                     self.block_start &= pre.is_empty();
                     out.push_str(pre);
@@ -391,6 +402,9 @@ impl ToolStreamParser {
                     Open::SectionEnd => {
                         self.in_section = false;
                         self.after_call = true;
+                        if self.has_tool_calls() {
+                            boundary = Some(out.len());
+                        }
                     }
                 }
                 continue;
@@ -404,6 +418,7 @@ impl ToolStreamParser {
                     ToolFamily::Inkling => head.is_empty() || is_name(head),
                     // a call may follow: whitespace at the start of the answer is not content yet
                     ToolFamily::Qwen4Xml => head.trim().is_empty(),
+                    ToolFamily::Glm | ToolFamily::Gemma4 => head.len() <= 32 && head.trim().is_empty(),
                     _ => false,
                 };
             let hold = if hold_all {
@@ -418,6 +433,7 @@ impl ToolStreamParser {
             out.push_str(&self.take(safe));
             break;
         }
+        self.call_boundary = boundary.is_some_and(|pos| out[pos..].trim().is_empty()) && self.region.is_none();
         (out, deltas)
     }
 
@@ -437,6 +453,24 @@ impl ToolStreamParser {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    pub(in crate::serve) fn is_buffering_call(&self) -> bool {
+        self.enabled && (self.region.is_some() || self.in_section || self.partial_tag_suffix() != 0
+            || (self.family == ToolFamily::LlamaPythonTag && llama_json_start(&self.buf).is_some()))
+    }
+
+    /// A token budget can cut a call after its JSON value but before its closing delimiter.
+    /// Only calls already closed by the streaming parser are eligible at that boundary.
+    pub(in crate::serve) fn finish_on_length(&mut self) -> String {
+        let partial_call = self.is_buffering_call();
+        self.region = None;
+        let rest = self.take(self.buf.len());
+        if partial_call || (self.after_call && rest.trim().is_empty()) {
+            String::new()
+        } else {
+            rest
+        }
     }
 
     /// Flush remaining buffered text on EOS / length termination, parsing an unterminated

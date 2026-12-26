@@ -12,6 +12,7 @@ mod draft_probe;
 pub mod gbnf;
 pub mod json_schema;
 mod keep_mask;
+mod mask_cache;
 pub mod pda;
 mod restart;
 mod run;
@@ -22,7 +23,7 @@ pub use cache::{
     cached_compile_gbnf, cached_compile_json_object_grammar, cached_compile_json_schema,
     cached_wrap_schema_in_tags,
 };
-pub(crate) use cache::set_grammar_cache_cap;
+pub(crate) use cache::{grammar_cache_cap, set_grammar_cache_cap};
 pub use draft_probe::{DraftMaskPlan, GrammarDraftProbe};
 pub use gbnf::compile_gbnf;
 use keep_mask::*;

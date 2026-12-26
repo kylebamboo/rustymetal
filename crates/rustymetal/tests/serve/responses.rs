@@ -167,12 +167,12 @@ fn sse_events(raw: &str) -> Vec<(String, Json)> {
         .collect()
 }
 
-fn start_server() -> (ShutdownHandle, std::thread::JoinHandle<()>) {
+fn start_server(device: Device) -> (ShutdownHandle, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (ready_tx, ready_rx) = mpsc::channel::<ShutdownHandle>();
     let th = std::thread::spawn(move || {
         let tok = build_tokenizer();
-        let model = build_tiny_model(Device::Gpu);
+        let model = build_tiny_model(device);
         let cfg = ServeConfig {
             slots: 2,
             ctx_size: 2048,
@@ -180,6 +180,7 @@ fn start_server() -> (ShutdownHandle, std::thread::JoinHandle<()>) {
             default_max_tokens: 32,
             alias: "qwen3-responses".into(),
             kv_config: KvCacheConfig::default(),
+            reasoning_cache_policy: rustymetal::serve::chat::render::ReasoningCachePolicy::Off,
             ..ServeConfig::default()
         };
         let (_h, res) = serve_with_listener(listener, &model, &tok, cfg, Some(ready_tx)).unwrap();
@@ -193,7 +194,7 @@ const TOOL: &str = r#"{"type":"function","name":"ping_host","description":"Ping 
 
 #[test]
 fn responses_api_end_to_end() {
-    let (handle, th) = start_server();
+    let (handle, th) = start_server(Device::Gpu);
     let addr = handle.local_addr();
 
     // 1. Non-streaming text: shape, status, usage == chat endpoint for the same prompt.
@@ -339,7 +340,6 @@ fn responses_api_end_to_end() {
         r#"{"input":[{"role":"robot","content":"x"}]}"#,
         r#"{"input":[{"type":"function_call","name":"f","arguments":"{}"}]}"#,
         r#"{"input":[{"role":"user","content":[{"type":"input_image","image_url":"x"}]}]}"#,
-        r#"{"input":"hi","previous_response_id":"resp_123"}"#,
         r#"{"input":"hi","tools":[{"type":"web_search_preview"}]}"#,
         r#"{"input":"hi","text":{"format":{"type":"xml"}}}"#,
         r#"{"input":"hi","text":{"format":{"type":"json_schema","schema":{"type":"string","pattern":"^a$"}}}}"#,
@@ -353,4 +353,48 @@ fn responses_api_end_to_end() {
 
     handle.shutdown();
     th.join().unwrap();
+}
+
+
+#[test]
+fn responses_previous_id_after_kv_eviction_and_store_false() {
+    let (handle, server) = start_server(Device::Cpu);
+    let addr = handle.local_addr();
+    let parent = ok_json(addr, "/v1/responses",
+        r#"{"input":"The prefix can be reused.","max_output_tokens":4,"temperature":0}"#);
+    let id = parent.get("id").unwrap();
+    let explicit = format!(
+        r#"{{"input":[{{"role":"user","content":"The prefix can be reused."}},{},{{"role":"user","content":"And now?"}}],"temperature":0,"max_output_tokens":4}}"#,
+        parent.get("output").unwrap().as_array().unwrap()[0].to_json(),
+    );
+    let linked = format!(r#"{{"previous_response_id":{id},"input":"And now?","max_output_tokens":4,"temperature":0}}"#, id = id.to_json());
+    let expected = ok_json(addr, "/v1/responses", &explicit);
+    let cached = ok_json(addr, "/v1/responses", &linked);
+    assert_eq!(cached.get("previous_response_id"), Some(id));
+    assert_eq!(message_text(&cached), message_text(&expected));
+    assert_eq!(u(&cached, &["usage", "input_tokens"]), u(&expected, &["usage", "input_tokens"]));
+    assert!(u(&cached, &["usage", "input_tokens_details", "cached_tokens"]) > 0);
+
+    // A model-local radix holds at most 12 entries with these slots. Publish distinct prompts
+    // so that the parent's KV entry is evicted while its transcript remains available.
+    for i in 0..20 {
+        let pressure = format!(
+            r#"{{"input":"{i:02} {}","max_output_tokens":1,"temperature":0}}"#,
+            "x".repeat(270),
+        );
+        ok_json(addr, "/v1/responses", &pressure);
+    }
+    let evicted = ok_json(addr, "/v1/responses", &linked);
+    assert_eq!(message_text(&evicted), message_text(&expected));
+    assert!(u(&evicted, &["usage", "input_tokens_details", "cached_tokens"])
+        < u(&cached, &["usage", "input_tokens_details", "cached_tokens"]));
+    assert_eq!(u(&evicted, &["usage", "input_tokens"]), u(&expected, &["usage", "input_tokens"]));
+    let ephemeral = ok_json(addr, "/v1/responses",
+        r#"{"input":"Do not keep this.","max_output_tokens":2,"store":false}"#);
+    assert_eq!(ephemeral.get("store").and_then(Json::as_bool), Some(false));
+    let next = format!(r#"{{"previous_response_id":{},"input":"Follow-up"}}"#, ephemeral.get("id").unwrap().to_json());
+    let (status, err) = post(addr, "/v1/responses", &next);
+    assert_eq!(status, 404, "{err}");
+    handle.shutdown();
+    server.join().unwrap();
 }

@@ -362,6 +362,14 @@ impl TokenStreamDecoder {
         self.thought_end_tag = Some(tag);
     }
 
+    pub(super) fn interleaved_xml(&mut self, textual_early_close: bool) {
+        self.xml_splitter.allow_interleaved(textual_early_close);
+    }
+
+    pub(super) fn tool_call_boundary(&mut self) {
+        self.xml_splitter.tool_call_boundary();
+    }
+
     fn route(&self, r: String, c: String) -> (String, String) {
         if self.split_reasoning {
             (r, c)
@@ -504,13 +512,16 @@ impl TokenStreamDecoder {
                 }
                 return Ok(empty());
             }
-            (ThoughtProtocol::GemmaChannel { open_id, .. }, ChannelState::GemmaStart) => {
-                if sampled == open_id {
-                    self.state = ChannelState::GemmaThought;
-                    return Ok(TokenStepOut { reasoning_delta: String::new(), content_delta: String::new(), stopped: false, stopped_by_token: false });
-                }
-                self.state = ChannelState::GemmaAnswer;
+            (ThoughtProtocol::GemmaChannel { open_id, .. }, ChannelState::GemmaStart | ChannelState::GemmaAnswer)
+                if sampled == open_id && (self.state == ChannelState::GemmaStart || tok.is_special_token(sampled)) =>
+            {
+                self.state = ChannelState::GemmaThought;
+                self.reason_buf = IncrementalTokenText::new(false);
+                self.reason_emitted = 0;
+                self.gemma_stripped_header = false;
+                return Ok(empty());
             }
+            (ThoughtProtocol::GemmaChannel { .. }, ChannelState::GemmaStart) => self.state = ChannelState::GemmaAnswer,
             (ThoughtProtocol::GemmaChannel { close_id, .. }, ChannelState::GemmaThought) => {
                 if sampled == close_id {
                     self.state = ChannelState::GemmaAnswer;

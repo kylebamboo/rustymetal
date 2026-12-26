@@ -360,8 +360,15 @@ impl AdmissionEvents {
         &mut self,
         rx: &Receiver<JobEvent>,
     ) -> Result<JobEvent, std::sync::mpsc::RecvError> {
+        self.recv_with(|| rx.recv())
+    }
+
+    pub(in crate::serve) fn recv_with(
+        &mut self,
+        mut receive: impl FnMut() -> Result<JobEvent, std::sync::mpsc::RecvError>,
+    ) -> Result<JobEvent, std::sync::mpsc::RecvError> {
         loop {
-            let event = self.first.take().map_or_else(|| rx.recv(), Ok)?;
+            let event = self.first.take().map_or_else(&mut receive, Ok)?;
             if let JobEvent::Admitted {
                 reused_tokens,
                 break_info,

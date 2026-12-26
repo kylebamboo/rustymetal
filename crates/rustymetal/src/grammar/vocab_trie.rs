@@ -132,6 +132,7 @@ pub const HARMONY_HEADER_BYTES: &[(&str, u8)] = &[("<|channel|>", 1), ("<|messag
 
 /// Byte trie mapping every non-empty, non-stop token ID `0..vocab_size` to its decoded byte sequence.
 pub struct VocabByteTrie {
+    pub(super) id: u64,
     pub vocab_size: usize,
     pub max_token_id: u32,
     pub nodes: Vec<TrieNode>,
@@ -288,6 +289,7 @@ impl VocabByteTrie {
         }
 
         Ok(Self {
+            id: super::mask_cache::next_identity(),
             vocab_size,
             max_token_id,
             nodes,

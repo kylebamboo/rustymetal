@@ -58,12 +58,14 @@ impl RespMeta {
             },
         );
         let echo = format!(
-            "\"instructions\":{},\"max_output_tokens\":{},\"metadata\":{},\"parallel_tool_calls\":{},\"previous_response_id\":null,\"reasoning\":{},\"store\":false,\"temperature\":{},\"text\":{},\"tool_choice\":{},\"tools\":{tools},\"top_p\":{},\"truncation\":\"disabled\"",
+            "\"instructions\":{},\"max_output_tokens\":{},\"metadata\":{},\"parallel_tool_calls\":{},\"previous_response_id\":{},\"reasoning\":{},\"store\":{},\"temperature\":{},\"text\":{},\"tool_choice\":{},\"tools\":{tools},\"top_p\":{},\"truncation\":\"disabled\"",
             field("instructions", "null"),
             field("max_output_tokens", "null"),
             field("metadata", "{}"),
             field("parallel_tool_calls", "true"),
+            field("previous_response_id", "null"),
             field("reasoning", "{\"effort\":null,\"summary\":null}"),
+            field("store", "true"),
             num(temperature),
             field("text", "{\"format\":{\"type\":\"text\"}}"),
             field("tool_choice", "\"auto\""),
@@ -316,6 +318,10 @@ impl Assembler {
 
     fn output_json(&self) -> Vec<String> {
         self.items.iter().map(Item::json).collect()
+    }
+
+    pub(super) fn transcript_output(&self) -> Vec<Json> {
+        self.output_json().iter().filter_map(|item| crate::json::parse(item).ok()).collect()
     }
 
     /// Close everything, emit `response.completed` / `response.incomplete`, return the response.

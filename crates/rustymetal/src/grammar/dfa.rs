@@ -76,6 +76,7 @@ pub(super) struct PdaDfaCache {
 }
 
 pub(super) struct CompiledGrammar {
+    pub(super) id: u64,
     pub(super) ops: Vec<PdaOp>,
     pub(super) root_entry: u32,
     pub(super) terms: Vec<TermOp>,
@@ -234,6 +235,7 @@ impl CompiledGrammar {
         eps_offsets.push(eps_actions.len() as u32);
 
         let mut cg = Self {
+            id: super::mask_cache::next_identity(),
             ops,
             root_entry,
             terms,

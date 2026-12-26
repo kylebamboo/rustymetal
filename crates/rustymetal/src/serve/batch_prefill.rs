@@ -294,12 +294,12 @@ pub(super) fn complete_slot(
     let excised = crate::serve::chat::render::reasoning_cache::finish_turn(ctx, radix, &mut slots[slot_idx], act, *clock);
     if excised {
         act.spec_stats.sidecar = None;
-    } else {
+    } else if ctx.allow_prefix_reuse && act.job.cache_prompt {
         publish_completed_anchors(
             &slots[slot_idx],
             radix,
             act.job.prompt_tokens.len(),
-            ctx.allow_prefix_reuse && act.job.cache_prompt,
+            true,
             *clock,
         );
     }
@@ -318,8 +318,42 @@ pub(super) fn complete_slot(
     ctx.sched.update_slot(slot_id, false, None, slots[slot_idx].cached_tokens.len(), n_gen);
     ctx.sched.update_slot_rewind(slot_id, slots[slot_idx].rewind_ring.status());
     crate::serve::radix::prefix_diag::record_finished(ctx.sched, &slots[slot_idx], act, excised);
+    if let Some(anchor) = &act.job.cache.response_anchor {
+        record_response_anchor(&slots[slot_idx], radix, act, anchor, *clock, ctx.allow_prefix_reuse);
+    }
     if let Some(done) = act.job.cache.completion.take() {
         let _ = act.job.tx.send(done);
+    }
+}
+
+fn record_response_anchor(
+    slot: &EngineSlot, radix: &mut RadixPrefixCache, act: &ActiveJob,
+    anchor: &super::responses::store::PendingAnchor, clock: u64, allow_prefix_reuse: bool,
+) {
+    use super::responses::store::WeakKvAnchor;
+    if slot.shifted_keep.is_some() || !allow_prefix_reuse || !act.job.cache_prompt
+        || act.job.cancelled.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let tokens = &act.job.prompt_tokens[..anchor.token_len];
+    if !slot.cache.has_recurrent_state()
+        && slot.mtp_state.is_none()
+        && slot.cached_tokens.starts_with(tokens)
+        && radix.weak_prefix(tokens, &slot.lora.key).is_none()
+        && let Ok(shared) = slot.cache.export_shared_stateless_at(tokens.len())
+    {
+        // Completion is the first point at which a Responses anchor can be published.
+        radix.insert(tokens.to_vec(), shared, None, clock, &slot.lora.key);
+    }
+    let handle = radix.weak_prefix(tokens, &slot.lora.key).map(WeakKvAnchor::Radix).or_else(|| {
+        slot.rewind_ring.best_match(
+            slot.id, slot.cache_gen, &slot.lora.key, &slot.cached_tokens,
+            tokens, tokens.len(), slot.cache.len(),
+        ).filter(|checkpoint| checkpoint.token_len == tokens.len()).map(|checkpoint| WeakKvAnchor::Turn(std::sync::Arc::downgrade(&checkpoint)))
+    });
+    if let Some(handle) = handle {
+        let _ = anchor.handle.set(handle);
     }
 }
 

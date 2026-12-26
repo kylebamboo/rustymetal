@@ -153,10 +153,59 @@ pub fn compile_composed(node: &GNode) -> Result<Grammar> {
     Grammar::new(b.ops, entry)
 }
 
-/// [`compile_composed`] through the process-wide LRU grammar cache (keyed by the node's
-/// structural debug form), so repeated requests share one memoised subset-DFA.
+/// Fetch a compiled program by structural key, sharing memoized subset-DFA states.
 pub fn cached_compile_composed(node: &GNode) -> Result<Grammar> {
-    let mut buf = b"composed\0".to_vec();
-    buf.extend_from_slice(format!("{node:?}").as_bytes());
-    get_or_compile(crate::sha256::sha256(&buf), || compile_composed(node))
+    get_or_compile(structural_key(node), || compile_composed(node))
+}
+
+fn structural_key(node: &GNode) -> [u8; 32] {
+    let mut bytes = b"composed\0".to_vec();
+    bytes.push(match node {
+        GNode::Lit(_) => 0,
+        GNode::Class(_) => 1,
+        GNode::Schema(_) => 2,
+        GNode::Gbnf(_) => 3,
+        GNode::Seq(_) => 4,
+        GNode::Alt(_) => 5,
+        GNode::Star(_) => 6,
+        GNode::Opt(_) => 7,
+    });
+    match node {
+        GNode::Lit(s) | GNode::Gbnf(s) => bytes.extend_from_slice(s.as_bytes()),
+        GNode::Class(set) => {
+            for word in set.0 {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        GNode::Schema(schema) => bytes.extend_from_slice(schema.to_canonical_schema_string(false).as_bytes()),
+        GNode::Seq(nodes) | GNode::Alt(nodes) => {
+            let mut keys: Vec<_> = nodes.iter().map(structural_key).collect();
+            if matches!(node, GNode::Alt(_)) {
+                keys.sort_unstable();
+            }
+            bytes.extend(keys.into_iter().flatten());
+        }
+        GNode::Star(inner) | GNode::Opt(inner) => bytes.extend_from_slice(&structural_key(inner)),
+    }
+    crate::sha256::sha256(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_schema_and_alternation_share_programs() -> Result<()> {
+        let first = crate::json::parse(r#"{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"additionalProperties":false}"#)?;
+        let permuted = crate::json::parse(r#"{"additionalProperties":false,"properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"type":"object"}"#)?;
+        let reversed = crate::json::parse(r#"{"type":"object","properties":{"b":{"type":"boolean"},"a":{"type":"boolean"}},"additionalProperties":false}"#)?;
+        assert!(cached_compile_json_schema(&first)?.ptr_eq(&cached_compile_json_schema(&permuted)?));
+        assert!(!cached_compile_json_schema(&first)?.ptr_eq(&cached_compile_json_schema(&reversed)?));
+        assert!(cached_compile_json_schema(&first.canonicalized(Some(true)))?
+            .ptr_eq(&cached_compile_json_schema(&reversed.canonicalized(Some(true)))?));
+        let first_node = GNode::Alt(vec![GNode::Schema(first), GNode::lit("other")]);
+        let permuted_node = GNode::Alt(vec![GNode::lit("other"), GNode::Schema(permuted)]);
+        assert!(cached_compile_composed(&first_node)?.ptr_eq(&cached_compile_composed(&permuted_node)?));
+        Ok(())
+    }
 }

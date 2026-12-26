@@ -59,7 +59,7 @@ any cooperative chunk override. Decoder `GET /props` reports the configured `pro
 When a decoder engine starts with `code`, its RAM Radix cache can hold 32 entries with
 a byte budget of one quarter of estimated headroom, capped at 8 GiB and floored at 128 MiB.
 Below 8 GiB of headroom the ordinary Radix budget also caps the value before the floor
-is applied. Startup sets the process-wide grammar LRU capacity to 32 (initially 64) and
+is applied. Startup sets the process-wide grammar LRU capacity to 128 (initially 64) and
 attempts to prewarm the built-in `json_object` grammar. The drafting paths use their usual
 configuration for every profile.
 
@@ -223,7 +223,11 @@ Thinking selects the L4 row and stays on unless turned off. On OpenAI chat, requ
 
 ## OpenAI Responses API
 
-`POST /v1/responses` (+ `POST /v1/responses/input_tokens`): the request is translated onto the chat path (same rendering, tools, grammar, sampler extras). `input` is a string or `message` / `function_call` / `function_call_output` / `reasoning` items. Also supported: `instructions`, function `tools` (`strict` defaults to false), `tool_choice`, `max_output_tokens`, `text.format` (`text`/`json_object`/`json_schema`), and `reasoning.effort` (`none` disables thinking). Output items are `reasoning` (`reasoning_text`), `message` and `function_call`. Hitting `max_output_tokens` gives `status: "incomplete"`. Streaming sends typed `response.*` SSE events with `sequence_number`, ending in `response.completed`, `response.incomplete` or `response.failed`. Nothing is stored: `store` is reported as false, and `previous_response_id`, `conversation` and `background` return 400.
+`POST /v1/responses` (+ `POST /v1/responses/input_tokens`): the request is translated onto the chat path (same rendering, tools, grammar, sampler extras). `input` is a string or `message` / `function_call` / `function_call_output` / `reasoning` items. Also supported: `instructions`, function `tools` (`strict` defaults to false), `tool_choice`, `max_output_tokens`, `text.format` (`text`/`json_object`/`json_schema`), and `reasoning.effort` (`none` disables thinking). Output items are `reasoning` (`reasoning_text`), `message` and `function_call`. Hitting `max_output_tokens` gives `status: "incomplete"`. Streaming sends typed `response.*` SSE events with `sequence_number`, ending in `response.completed`, `response.incomplete` or `response.failed`. Use `previous_response_id` to continue a response from the same loaded model. The server retains
+response history in a bounded in-memory cache by default. `store: false` disables storage for that
+response. If the KV cache has evicted its prefix, serving renders the saved transcript again.
+Instructions apply to the current request. Unknown or expired response IDs return 404.
+`conversation` and `background: true` return 400.
 
 Both Responses endpoints run the same request preparation. The token count
 endpoint returns `{"object":"response.input_tokens","input_tokens":N}` with the

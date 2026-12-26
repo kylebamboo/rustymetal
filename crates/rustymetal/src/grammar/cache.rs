@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const DEFAULT_GRAMMAR_CACHE_CAP: usize = 64;
+const MAX_GRAMMAR_CACHE_CAP: usize = 128;
 static GRAMMAR_CACHE_CAP: AtomicUsize = AtomicUsize::new(DEFAULT_GRAMMAR_CACHE_CAP);
 type CacheQueue = VecDeque<([u8; 32], Grammar)>;
 
@@ -20,9 +21,9 @@ fn grammar_cache() -> &'static Mutex<CacheQueue> {
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(DEFAULT_GRAMMAR_CACHE_CAP)))
 }
 
-/// Set the process-wide grammar DFA LRU cap (`1..=64`), evicting tail entries immediately if needed.
+/// Set the process-wide grammar DFA LRU cap (`1..=128`), evicting tail entries immediately if needed.
 pub(crate) fn set_grammar_cache_cap(cap: usize) {
-    let cap = cap.clamp(1, DEFAULT_GRAMMAR_CACHE_CAP);
+    let cap = cap.clamp(1, MAX_GRAMMAR_CACHE_CAP);
     GRAMMAR_CACHE_CAP.store(cap, Ordering::Relaxed);
     if let Ok(mut guard) = grammar_cache().lock() {
         while guard.len() > cap {
@@ -32,7 +33,6 @@ pub(crate) fn set_grammar_cache_cap(cap: usize) {
 }
 
 /// Current process-wide grammar DFA LRU cap.
-#[allow(dead_code)]
 pub(crate) fn grammar_cache_cap() -> usize {
     GRAMMAR_CACHE_CAP.load(Ordering::Relaxed)
 }
@@ -69,37 +69,6 @@ fn push_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn write_canonical_json(j: &Json, out: &mut Vec<u8>) {
-    match j {
-        Json::Null => out.push(0),
-        Json::Bool(false) => out.push(1),
-        Json::Bool(true) => out.push(2),
-        Json::Number(n) => {
-            out.push(3);
-            push_len_bytes(out, n.as_str().as_bytes());
-        }
-        Json::String(s) => {
-            out.push(4);
-            push_len_bytes(out, s.as_bytes());
-        }
-        Json::Array(items) => {
-            out.push(5);
-            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
-            for it in items {
-                write_canonical_json(it, out);
-            }
-        }
-        Json::Object(entries) => {
-            out.push(6);
-            out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-            for (k, v) in entries {
-                push_len_bytes(out, k.as_bytes());
-                write_canonical_json(v, out);
-            }
-        }
-    }
-}
-
 /// Compile or fetch an LRU-cached [`Grammar`] for a GBNF source string.
 pub fn cached_compile_gbnf(src: &str) -> Result<Grammar> {
     let mut buf = Vec::with_capacity(8 + src.len());
@@ -119,9 +88,9 @@ pub fn cached_compile_json_object_grammar() -> Result<Grammar> {
 pub fn cached_compile_json_schema(schema: &Json) -> Result<Grammar> {
     let mut buf = Vec::with_capacity(128);
     buf.extend_from_slice(b"json_schema\0");
-    write_canonical_json(schema, &mut buf);
+    buf.extend_from_slice(schema.to_canonical_schema_string(false).as_bytes());
     let key = sha256(&buf);
-    get_or_compile(key, || compile_json_schema(schema))
+    get_or_compile(key, || compile_json_schema(&schema.canonicalized(Some(false))))
 }
 
 /// Compile or fetch an LRU-cached tag-wrapped JSON Schema [`Grammar`] (used for forced tool calls).
@@ -136,7 +105,7 @@ pub fn cached_wrap_schema_in_tags(
     buf.push(u8::from(optional_open));
     push_len_bytes(&mut buf, open_tag.as_bytes());
     push_len_bytes(&mut buf, close_tag.as_bytes());
-    write_canonical_json(schema, &mut buf);
+    buf.extend_from_slice(schema.to_canonical_schema_string(false).as_bytes());
     let key = sha256(&buf);
     get_or_compile(key, || {
         let inner = cached_compile_json_schema(schema)?;

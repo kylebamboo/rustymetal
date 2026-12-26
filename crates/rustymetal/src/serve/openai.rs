@@ -53,7 +53,8 @@ pub(super) fn handle_chat_completions(
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let grammar_pair = match opts.grammar {
         Some(g) => Some((g, crate::grammar::GrammarActivation::OnAnswerStart)),
-        None => tools::compile_tool_grammar_with(
+        None => tools::grammar_cache::compile(
+            tok,
             &tool_defs,
             &tool_choice,
             family,
@@ -93,6 +94,7 @@ pub(super) fn handle_chat_completions(
     };
 
     let req_id = sched.alloc_req_id();
+    let tool_stream = active_tools.is_some();
     let chat_id = format!("chatcmpl-rx-{req_id}");
     let created = unix_secs();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -142,7 +144,7 @@ pub(super) fn handle_chat_completions(
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        while let Ok(ev) = admission.recv(&rx) {
+        while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
             match ev {
                 JobEvent::Admitted { .. } => {}
                 JobEvent::Delta { reasoning, content, tool_calls, logprobs: lps } => {
@@ -154,6 +156,7 @@ pub(super) fn handle_chat_completions(
                         fields.push(format!("\"content\":{}", json_quote(&content)));
                     }
                     if !tool_calls.is_empty() {
+                        let tool_calls = coalesce_tool_deltas(tool_calls);
                         let mut tc_items = Vec::with_capacity(tool_calls.len());
                         for tc in tool_calls {
                             let mut fn_fields = Vec::new();
@@ -442,4 +445,67 @@ fn raw_logprob_fields(
         String::new()
     };
     (lp, probs)
+}
+
+
+/// The parser sends start and arguments separately for Anthropic and Responses. Chat Completions
+/// puts at most one delta for each index in a chunk.
+fn coalesce_tool_deltas(
+    deltas: Vec<super::tools::ToolCallDelta>,
+) -> Vec<super::tools::ToolCallDelta> {
+    let mut merged: Vec<super::tools::ToolCallDelta> = Vec::with_capacity(deltas.len());
+    for delta in deltas {
+        if let Some(previous) = merged.last_mut().filter(|last| last.index == delta.index) {
+            previous.arguments_delta.push_str(&delta.arguments_delta);
+        } else {
+            merged.push(delta);
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::tools::{ToolChoice, ToolFamily, ToolStreamParser};
+
+    #[test]
+    fn openai_coalesces_two_tool_starts_and_arguments_by_index() -> Result<(), (u16, &'static str, String)> {
+        let tools = crate::json::parse(r#"{"tools":[{"type":"function","function":{"name":"f"}},{"type":"function","function":{"name":"g"}}]}"#)
+            .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+        let (tools, choice) = crate::serve::tools::parse_tools_and_choice_sorted(&tools, false)
+            .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+        assert_eq!(choice, ToolChoice::Auto);
+        let mut parser = ToolStreamParser::new(true, ToolFamily::QwenJson, tools, 7);
+        let pieces = ["<tool_", "call>", r#"{"name":"f","arguments":{"a":1}}"#, "</tool_call>",
+            "<tool", "_call>", r#"{"name":"g","arguments":{"b":2}}"#, "</tool_call>"];
+        let mut deltas = Vec::new();
+        for text in pieces {
+            let (content, events) = parser.push(text);
+            assert!(content.is_empty());
+            deltas.extend(events);
+        }
+        // Anthropic and Responses read the unmodified two-phase deltas.
+        assert_eq!(deltas.len(), 4);
+        assert!(deltas[0].name.is_some() && deltas[0].arguments_delta.is_empty());
+        assert!(deltas[1].name.is_none() && deltas[1].id.is_none());
+        let merged = coalesce_tool_deltas(deltas);
+        assert_eq!(merged.len(), 2);
+        for (index, name) in ["f", "g"].into_iter().enumerate() {
+            assert_eq!(merged[index].index, index);
+            assert_eq!(merged[index].name.as_deref(), Some(name));
+            assert!(merged[index].id.is_some());
+            assert!(!merged[index].arguments_delta.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn length_drops_unclosed_call_even_with_complete_json() {
+        let mut parser = ToolStreamParser::new(true, ToolFamily::Generic, Vec::new(), 7);
+        let (content, deltas) = parser.push(r#"<tool_call>{"name":"f","arguments":{}}"#);
+        assert!(content.is_empty() && deltas.is_empty());
+        assert!(parser.finish_on_length().is_empty());
+        assert!(parser.completed_calls().is_empty());
+    }
 }

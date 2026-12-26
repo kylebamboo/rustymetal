@@ -187,10 +187,10 @@ pub(super) fn publish_completed_anchors(
     slot: &EngineSlot,
     radix: &mut RadixPrefixCache,
     prompt_len: usize,
-    enabled: bool,
+    include_prompt: bool,
     clock: u64,
 ) {
-    if !enabled || slot.shifted_keep.is_some() {
+    if slot.shifted_keep.is_some() {
         return;
     }
     // The MTP state cut to `n` tokens, with the hidden state at `n - 1` when the anchor kept it
@@ -206,7 +206,7 @@ pub(super) fn publish_completed_anchors(
         Some((ms_sub, lhc.cloned()))
     };
     let mut published_any = false;
-    for anch in [&slot.body_anchor, &slot.prompt_anchor].into_iter().flatten() {
+    for anch in [slot.body_anchor.as_ref(), slot.prompt_anchor.as_ref().filter(|_| include_prompt)].into_iter().flatten() {
         let n = anch.tokens.len();
         if n > 0
             && n <= slot.cache.len()
@@ -331,6 +331,10 @@ fn observe_turn(act: &mut ActiveJob, reasoning: &str, content: &str, tool_call: 
 }
 
 fn complete_turn(act: &mut ActiveJob, event: JobEvent) {
+    if act.job.cache.response_anchor.is_some() {
+        act.job.cache.completion = Some(event);
+        return;
+    }
     if let Some(turn) = act.job.cache.reasoning.as_ref() {
         if turn.anchor.is_some() {
             act.job.cache.completion = Some(event);
@@ -398,14 +402,17 @@ pub(super) fn emit_verified_token(
         unseen,
         message_end,
     };
-    let (vis_content, mut tc_deltas) =
+    let (vis_content, tc_deltas) =
         route_answer(act.call_opener.as_mut(), act.grammar_session.as_mut(), &mut act.tool_parser, step);
     observe_turn(act, &out.reasoning_delta, &vis_content, !tc_deltas.is_empty());
-    if !send_delta(&act.job.tx, out.reasoning_delta, vis_content, tc_deltas.split_off(0), lps) {
+    if act.tool_parser.take_call_boundary() {
+        act.decoder.tool_call_boundary();
+    }
+    if !send_delta(&act.job.tx, out.reasoning_delta, vis_content, tc_deltas, lps) {
         act.job.cancelled.store(true, Ordering::Relaxed);
         return Ok(true);
     }
-    if out.stopped {
+    if out.stopped && (act.completion_tokens < act.job.max_new || !act.tool_parser.is_buffering_call()) {
         let (tail_c, tail_tc) = act.tool_parser.finish();
         observe_turn(act, "", &tail_c, !tail_tc.is_empty());
         let _ = send_delta(&act.job.tx, String::new(), tail_c, tail_tc, Vec::new());
@@ -425,14 +432,13 @@ pub(super) fn emit_verified_token(
     }
     if act.completion_tokens >= act.job.max_new {
         let (rf, cf) = act.decoder.finish_on_length(tok)?;
-        let (vis_cf, mut tc_f) = route_answer(
+        let (vis_cf, tc_f) = route_answer(
             act.call_opener.as_mut(),
             None,
             &mut act.tool_parser,
             TokenText { reasoning: &rf, content: &cf, ..TokenText::default() },
         );
-        let (tail_c, tail_tc) = act.tool_parser.finish();
-        tc_f.extend(tail_tc);
+        let tail_c = act.tool_parser.finish_on_length();
         let combined_c = format!("{vis_cf}{tail_c}");
         observe_turn(act, &rf, &combined_c, !tc_f.is_empty());
         let _ = send_delta(&act.job.tx, rf, combined_c, tc_f, Vec::new());
@@ -557,11 +563,11 @@ pub(super) fn step_slot(
                 None,
             )?
         };
-        if pin_anchor {
+        if pin_anchor || outcome != super::batch_prefill::PrefillOutcome::Intermediate {
             let _ = capture_slot_checkpoint(
                 slots,
                 slot_idx,
-                true,
+                pin_anchor,
                 allow_prefix_reuse,
                 act.job.cache_prompt,
                 ring_cfg,

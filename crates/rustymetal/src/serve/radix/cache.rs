@@ -36,6 +36,7 @@ struct RadixEntry {
     prefix: KvSharedPrefix,
     mtp: SharedMtpPrefix,
     last_used: u64,
+    lifetime: std::sync::Arc<()>,
 }
 
 /// Cross-slot LRU prefix cache of evaluated Copy-on-Write [`KvSharedPrefix`] checkpoints
@@ -191,6 +192,14 @@ impl RadixPrefixCache {
             .unwrap_or(0)
     }
 
+    pub(in crate::serve) fn weak_prefix(
+        &self, tokens: &[u32], lora: &AdapterSetKey,
+    ) -> Option<std::sync::Weak<()>> {
+        self.entries.iter().find(|entry| &entry.lora == lora
+            && Self::entry_match_len(entry, tokens, tokens.len()) == tokens.len())
+            .map(|entry| std::sync::Arc::downgrade(&entry.lifetime))
+    }
+
     /// Longest cached prefix `p` of `prompt_tokens` with `1 <= p.len() <= max_reuse`.
     pub(crate) fn lookup(
         &mut self,
@@ -277,6 +286,7 @@ impl RadixPrefixCache {
             prefix,
             mtp,
             last_used: clock,
+            lifetime: std::sync::Arc::new(()),
         });
         self.total_bytes = self.distinct_entry_bytes();
         while self.entries.len() > 1

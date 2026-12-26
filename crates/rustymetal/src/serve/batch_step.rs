@@ -342,9 +342,9 @@ fn run_decode_chunk(
             );
             slot.active = Some(act);
             let (outcome, pin_anchor) = out?;
-            if pin_anchor {
+            if pin_anchor || outcome != super::batch_prefill::PrefillOutcome::Intermediate {
                 let _ = capture_slot_checkpoint(
-                    slots, p.idx, true, allow_prefix_reuse, cache_prompt, ring_cfg, *clock, Some(sched),
+                    slots, p.idx, pin_anchor, allow_prefix_reuse, cache_prompt, ring_cfg, *clock, Some(sched),
                 );
             }
             if matches!(outcome, super::batch_prefill::PrefillOutcome::DoneMaxNewZero) {
