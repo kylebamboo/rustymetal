@@ -261,6 +261,7 @@ fn read_rel(path: &str) -> String {
 #[test]
 fn cli_help_documents_every_parsed_long_flag() {
     let offload_cli = read_rel("crates/rustymetal/src/offload/cli.rs");
+    let extent_cli = read_rel("crates/rustymetal/src/extent/cli.rs");
     let serve_main = read_rel("crates/rustymetal/examples/serve/main.rs");
     let serve_cli = read_rel("crates/rustymetal/examples/serve/cli.rs");
     let gen_cli = read_rel("crates/rustymetal/examples/generate/cli.rs");
@@ -291,9 +292,9 @@ fn cli_help_documents_every_parsed_long_flag() {
     let wsp_refs: Vec<&str> = wsp_mods.iter().map(String::as_str).collect();
 
     let specs: &[(&str, &[&str], String, &[&str])] = &[
-        ("serve", &[&serve_main, &offload_cli], extract_help_consts(&non_test_code(&serve_cli), &["HELP"]),
+        ("serve", &[&serve_main, &offload_cli, &extent_cli], extract_help_consts(&non_test_code(&serve_cli), &["HELP"]),
          &["--draft", "--draft-n", "--draft-n-min", "--spec-draft-n-min", "--spec-draft-p-min"]),
-        ("generate", &[&gen_cli, &gen_main, &offload_cli], extract_help_consts(&non_test_code(&gen_cli), &["HELP"]), &[]),
+        ("generate", &[&gen_cli, &gen_main, &offload_cli, &extent_cli], extract_help_consts(&non_test_code(&gen_cli), &["HELP"]), &[]),
         ("lora-train", &[&lora_train], extract_help_consts(&non_test_code(&lora_train), &["HELP"]), &[]),
         ("draft-train", &[&draft_train], extract_help_consts(&non_test_code(&draft_train), &["HELP"]), &[]),
         ("dpo-train", &[&dpo_train], extract_help_consts(&non_test_code(&dpo_train), &["HELP"]), &[]),

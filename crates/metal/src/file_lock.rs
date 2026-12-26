@@ -4,7 +4,7 @@
 //! coordinating `.extent.open/.lock` (`LOCK_EX | LOCK_NB` for writers, `LOCK_SH | LOCK_NB` for
 //! `--mount-staging` readers) and checking macOS `RLIMIT_NOFILE` in preflight.
 
-use crate::posix_consts::{O_CLOEXEC, O_NOFOLLOW};
+use crate::posix_consts::{O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK};
 use core::ffi::c_int;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -102,17 +102,17 @@ impl FileLock {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
             .open(path)?;
         Self::try_lock_file(file, FileLockKind::Exclusive)
     }
 
-    /// Open `path` read-only (`O_NOFOLLOW | O_CLOEXEC`) — creating it (`0o600`) only if missing —
+    /// Open `path` read-only (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`) — creating it (`0o600`) only if missing —
     /// and acquire a non-blocking shared lock (`LOCK_SH | LOCK_NB`). Refuses symlinks and non-regular files.
     pub fn try_lock_shared(path: &Path) -> io::Result<Self> {
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
             .open(path)
         {
             Ok(f) => f,
@@ -122,7 +122,7 @@ impl FileLock {
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
-                .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+                .custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
                 .open(path)?,
             Err(e) => return Err(e),
         };

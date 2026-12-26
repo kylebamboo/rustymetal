@@ -1,25 +1,33 @@
 //! Fail-closed virtual MoE extent mounting onto [`LlamaModel`] (resident 1-launch collapse,
 //! OOB-`NaN`-safe 2-bucket split dispatch, and offloaded `VirtualExpertSegment` registration).
+//!
+//! Strictly 2-phase atomic: all headers, FDs, router buffer caps, control tensors (`F32` +
+//! `is_finite()`), shapes, sidecars, offloaded segments, and batched concatenations are validated
+//! and built BEFORE mutating any layer of `LlamaModel` or `MoeOffloadStore`.
 
 use super::cli::ExtentCliArgs;
 use super::format::{ExtentTensorKind, ParsedExtentHeader, ParsedExtentTensor, inspect_extent_gguf};
-use super::preflight::{ExtentFdAccounting, check_nofile_budget};
+use super::mount_io::{
+    CoreLayerSnapshot, build_offloaded_gguf_segments, check_sidecar_compatibility,
+    extend_opt_vec_f32_many, extend_router_many, invalid_mount, precheck_layers,
+    read_gguf_array_f32, read_gguf_experts, read_gguf_gate_up_split, record_split_info,
+    snapshot_core_layer, validate_resident_expert_dims, validate_staging_control_f32,
+    validate_staging_experts,
+};
+pub use super::mount_io::{estimate_core_fds, precheck_extent_paths_and_fds};
+use super::preflight::{ExtentFdAccounting, check_nofile_budget, router_wired_bytes};
 use super::staging::{OpenStagingRead, StagingDir};
 use super::{
-    core_fingerprint_sha256, extents_fingerprint_tag, open_nofollow_regular, read_exact_at_file,
-    scan_extent_dir,
+    core_fingerprint_sha256, extents_fingerprint_tag, open_nofollow_regular, scan_extent_dir,
 };
-use crate::gguf::GgmlType;
-use crate::moe::{Experts, MAX_EXPERTS, combine_experts, experts_format_label};
-use crate::moe_store::{ComponentRole, ComponentSpec, VirtualExpertSegment};
+use crate::moe::{Experts, combine_experts_many};
+use crate::moe_store::{ComponentRole, VirtualExpertSegment};
 use crate::nn::{Linear, LlamaModel};
-use crate::offload::OffloadWeightFormat;
 use crate::ple_store::{PreadFile, RandomAccessBlob};
 use crate::safetensors::SafeTensors;
-use crate::{Array, Device, Dtype, Error, GgufWeight, Result};
+use crate::{Array, Device, Error, Result};
 use kernels::metal::sys::FileLock;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,379 +67,44 @@ pub struct MountedExtents {
     _locks: Vec<FileLock>,
 }
 
-fn linear_to_f32_parts(lin: &Linear) -> Result<(Array, Option<Array>)> {
-    let (w, b) = match lin {
-        Linear::Dense { w, bias } => (w.try_astype(Dtype::F32)?, bias.clone()),
-        Linear::Gguf { w, bias } => (w.try_dequantize(Dtype::F32)?, bias.clone()),
-        Linear::Quantized { wq, scales, biases, group, bits, bias } => (
-            Array::try_dequantize(wq, scales, biases, *group, *bits)?.try_astype(Dtype::F32)?,
-            bias.clone(),
-        ),
-    };
-    let b32 = match b {
-        Some(a) => Some(a.try_astype(Dtype::F32)?),
-        None => None,
-    };
-    Ok((w, b32))
+/// Staged per-layer updates collected across all sealed extents and optional staging.
+struct PendingLayer {
+    e_cursor: usize,
+    delta_es: Vec<usize>,
+    router_ws: Vec<Array>,
+    router_bs: Vec<Option<Array>>,
+    scales: Vec<Option<Array>>,
+    epbs: Vec<Option<Array>>,
+    gates: Vec<Experts>,
+    ups: Vec<Experts>,
+    downs: Vec<Experts>,
+    offload_batches: Vec<(usize, Vec<(ComponentRole, VirtualExpertSegment)>)>,
 }
 
-fn extend_router(
-    router: &mut Linear,
-    ext_w: &Array,
-    ext_b: Option<&Array>,
-    dev: Device,
-) -> Result<()> {
-    let (core_w, core_b) = linear_to_f32_parts(router)?;
-    let e_core = core_w.shape()[0];
-    let delta_e = ext_w.shape()[0];
-    let ext_w32 = ext_w.try_astype(Dtype::F32)?;
-    let w_cat = Array::try_concatenate(&[&core_w, &ext_w32], 0)?.try_contiguous()?;
-    let bias = match (core_b, ext_b) {
-        (None, None) => None,
-        (Some(cb), Some(eb)) => {
-            let eb32 = eb.try_astype(Dtype::F32)?;
-            let bc = Array::try_concatenate(&[&cb, &eb32], 0)?.try_contiguous()?;
-            crate::eval(&[&bc])?;
-            Some(bc)
-        }
-        (Some(cb), None) => {
-            let z = Array::from_slice(&vec![0.0f32; delta_e], &[delta_e], dev)?;
-            let bc = Array::try_concatenate(&[&cb, &z], 0)?.try_contiguous()?;
-            crate::eval(&[&bc])?;
-            Some(bc)
-        }
-        (None, Some(eb)) => {
-            let z = Array::from_slice(&vec![0.0f32; e_core], &[e_core], dev)?;
-            let eb32 = eb.try_astype(Dtype::F32)?;
-            let bc = Array::try_concatenate(&[&z, &eb32], 0)?.try_contiguous()?;
-            crate::eval(&[&bc])?;
-            Some(bc)
-        }
-    };
-    crate::eval(&[&w_cat])?;
-    *router = Linear::Dense { w: w_cat, bias };
-    Ok(())
-}
-
-fn extend_opt_vec_f32(
-    slot: &mut Option<Array>,
-    e_core: usize,
-    delta_e: usize,
-    ext: Option<&Array>,
-    default_fill: f32,
-    dev: Device,
-) -> Result<()> {
-    let next = match (slot.as_ref(), ext) {
-        (None, None) => return Ok(()),
-        (Some(c), Some(e)) => {
-            let c32 = c.try_astype(Dtype::F32)?;
-            let e32 = e.try_astype(Dtype::F32)?;
-            Array::try_concatenate(&[&c32, &e32], 0)?.try_contiguous()?
-        }
-        (Some(c), None) => {
-            let c32 = c.try_astype(Dtype::F32)?;
-            let pad = Array::from_slice(&vec![default_fill; delta_e], &[delta_e], dev)?;
-            Array::try_concatenate(&[&c32, &pad], 0)?.try_contiguous()?
-        }
-        (None, Some(e)) => {
-            let pad = Array::from_slice(&vec![default_fill; e_core], &[e_core], dev)?;
-            let e32 = e.try_astype(Dtype::F32)?;
-            Array::try_concatenate(&[&pad, &e32], 0)?.try_contiguous()?
-        }
-    };
-    crate::eval(&[&next])?;
-    *slot = Some(next);
-    Ok(())
-}
-
-fn extend_layer_sidecars(
-    view: &mut crate::nn::moe_access::SparseMoeLayerView<'_>,
-    e_core: usize,
-    delta_e: usize,
-    ext_scale: Option<&Array>,
-    ext_epb: Option<&Array>,
-    dev: Device,
-) -> Result<()> {
-    if let Some(sc_slot) = view.down_exps_scale.as_deref_mut() {
-        extend_opt_vec_f32(sc_slot, e_core, delta_e, ext_scale, 1.0, dev)?;
-    }
-    if let Some(epb_slot) = view.exp_probs_b_opt.as_deref_mut() {
-        extend_opt_vec_f32(epb_slot, e_core, delta_e, ext_epb, 0.0, dev)?;
-    }
-    if let Some(epb_req) = view.exp_probs_b_req.as_deref_mut() {
-        let mut opt = Some(epb_req.clone());
-        extend_opt_vec_f32(&mut opt, e_core, delta_e, ext_epb, 0.0, dev)?;
-        if let Some(updated) = opt {
-            *epb_req = updated;
-        }
-    }
-    Ok(())
-}
-
-fn read_gguf_array_f32(f: &mut File, t: &ParsedExtentTensor, dev: Device, path: &Path) -> Result<Array> {
-    let mut raw = vec![0u8; t.nbytes];
-    read_exact_at_file(f, t.file_offset, &mut raw, path)?;
-    let vals: Vec<f32> = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect();
-    let shape: Vec<usize> = t.dims.iter().rev().copied().collect();
-    Array::from_slice(&vals, &shape, dev)
-}
-
-fn read_gguf_experts(f: &mut File, t: &ParsedExtentTensor, dev: Device, path: &Path) -> Result<Experts> {
-    let mut raw = vec![0u8; t.nbytes];
-    read_exact_at_file(f, t.file_offset, &mut raw, path)?;
-    let shape: Vec<usize> = t.dims.iter().rev().copied().collect();
-    match t.ty {
-        GgmlType::F32 => {
-            let vals: Vec<f32> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            Ok(Experts::Dense { w: Array::from_slice(&vals, &shape, dev)? })
-        }
-        GgmlType::F16 | GgmlType::BF16 => {
-            let dt = if t.ty == GgmlType::F16 { Dtype::F16 } else { Dtype::BF16 };
-            let bits: Vec<u16> = raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            Ok(Experts::Dense { w: Array::from_bits16(&bits, &shape, dt, dev)? })
-        }
-        other => {
-            let Some(OffloadWeightFormat::Gguf(fmt)) = OffloadWeightFormat::from_ggml_type(other) else {
-                return Err(Error::Format(format!(
-                    "extent: REFUSED: invalid extent '{}': unsupported expert tensor type {}",
-                    path.display(),
-                    other.name()
-                )));
-            };
-            Ok(Experts::Gguf { w: GgufWeight::from_blocks(&raw, fmt, &shape, dev)? })
+impl PendingLayer {
+    fn new(e_core: usize) -> Self {
+        Self {
+            e_cursor: e_core,
+            delta_es: Vec::new(),
+            router_ws: Vec::new(),
+            router_bs: Vec::new(),
+            scales: Vec::new(),
+            epbs: Vec::new(),
+            gates: Vec::new(),
+            ups: Vec::new(),
+            downs: Vec::new(),
+            offload_batches: Vec::new(),
         }
     }
 }
 
-fn read_gguf_gate_up_split(
-    f: &mut File,
-    t: &ParsedExtentTensor,
-    dev: Device,
-    path: &Path,
-) -> Result<(Experts, Experts)> {
-    let shape: Vec<usize> = t.dims.iter().rev().copied().collect();
-    let (e, n2, k) = (shape[0], shape[1], shape[2]);
-    if !n2.is_multiple_of(2) {
-        return Err(Error::Format(format!(
-            "extent: REFUSED: invalid extent '{}': fused gate_up dim {n2} not even",
-            path.display()
-        )));
-    }
-    let half_n = n2 / 2;
-    let fused = read_gguf_experts(f, t, dev, path)?;
-    match fused {
-        Experts::Dense { w } => {
-            let g = w.try_slice(1, 0, half_n)?.try_contiguous()?;
-            let u = w.try_slice(1, half_n, n2)?.try_contiguous()?;
-            crate::eval(&[&g, &u])?;
-            Ok((Experts::Dense { w: g }, Experts::Dense { w: u }))
-        }
-        Experts::Gguf { w } => {
-            let mut parts = w.try_split_expert_rows(&[half_n, half_n])?;
-            let u = parts.pop().ok_or_else(|| Error::Internal("split_expert_rows missing up".into()))?;
-            let g = parts.pop().ok_or_else(|| Error::Internal("split_expert_rows missing gate".into()))?;
-            let (gq, gm) = g.try_planes()?;
-            let (uq, um) = u.try_planes()?;
-            let g_w = GgufWeight::from_planes(w.format(), vec![e, half_n, k], gq.clone(), gm.clone());
-            let u_w = GgufWeight::from_planes(w.format(), vec![e, half_n, k], uq.clone(), um.clone());
-            Ok((Experts::Gguf { w: g_w }, Experts::Gguf { w: u_w }))
-        }
-        _ => Err(Error::Format(format!(
-            "extent: REFUSED: invalid extent '{}': unsupported fused gate_up variant",
-            path.display()
-        ))),
-    }
-}
-
-fn merge_expert_slot(
-    slot: &mut Experts,
-    ext: Experts,
-    dev: Device,
-    infos: &mut Vec<String>,
-) -> Result<()> {
-    let core_fmt = experts_format_label(slot);
-    let ext_fmt = experts_format_label(&ext);
-    let prev = std::mem::replace(slot, Experts::Dense { w: Array::scalar(0.0, dev)? });
-    let (combined, collapsed) = combine_experts(prev, ext, dev)?;
-    *slot = combined;
-    if !collapsed {
-        let msg = format!(
-            "extent: info: format mismatch (core={core_fmt}, extent={ext_fmt}); using deterministic split-bucket MoE dispatch"
-        );
-        if !infos.contains(&msg) {
-            infos.push(msg);
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_offloaded_gguf_layer(
-    layer_id: u16,
-    e_core: usize,
-    delta_e: usize,
-    path: &Path,
-    source_id: usize,
-    blob: &Arc<dyn RandomAccessBlob>,
-    by_kind: &BTreeMap<ExtentTensorKind, &ParsedExtentTensor>,
-    view: &mut crate::nn::moe_access::SparseMoeLayerView<'_>,
-) -> Result<()> {
-    let Experts::Offloaded(h) = &*view.down else {
-        return Err(Error::Internal("expected offloaded down expert handle".into()));
-    };
-    let store = Arc::clone(&h.store);
-    let Some((_, core_specs)) = store.layer_component_specs(layer_id) else {
-        return Err(Error::Format(format!(
-            "extent: REFUSED: invalid extent '{}': offloaded layer {layer_id} missing from MoeOffloadStore",
-            path.display()
-        )));
-    };
-    let mut segs: Vec<(ComponentRole, VirtualExpertSegment)> = Vec::with_capacity(core_specs.len());
-    for (role, core_spec) in core_specs {
-        let (t, stride_mul, inner_mul) = match role {
-            ComponentRole::GateUp => (
-                by_kind.get(&ExtentTensorKind::GateUpExps).copied().ok_or_else(|| {
-                    Error::Format(format!("extent: REFUSED: invalid extent '{}': missing fused gate_up at layer {layer_id}", path.display()))
-                })?,
-                1usize,
-                0usize,
-            ),
-            ComponentRole::Gate => {
-                if let Some(t) = by_kind.get(&ExtentTensorKind::GateExps).copied() {
-                    (t, 1, 0)
-                } else if let Some(t) = by_kind.get(&ExtentTensorKind::GateUpExps).copied() {
-                    (t, 2, 0)
-                } else {
-                    return Err(Error::Format(format!("extent: REFUSED: invalid extent '{}': missing gate at layer {layer_id}", path.display())));
-                }
-            }
-            ComponentRole::Up => {
-                if let Some(t) = by_kind.get(&ExtentTensorKind::UpExps).copied() {
-                    (t, 1, 0)
-                } else if let Some(t) = by_kind.get(&ExtentTensorKind::GateUpExps).copied() {
-                    (t, 2, 1)
-                } else {
-                    return Err(Error::Format(format!("extent: REFUSED: invalid extent '{}': missing up at layer {layer_id}", path.display())));
-                }
-            }
-            ComponentRole::Down => (
-                by_kind.get(&ExtentTensorKind::DownExps).copied().ok_or_else(|| {
-                    Error::Format(format!("extent: REFUSED: invalid extent '{}': missing down at layer {layer_id}", path.display()))
-                })?,
-                1,
-                0,
-            ),
-        };
-        let raw_fmt = OffloadWeightFormat::from_ggml_type(t.ty).ok_or_else(|| {
-            Error::Format(format!("extent: REFUSED: invalid extent '{}': unsupported format {}", path.display(), t.ty.name()))
-        })?;
-        let (spec, raw_dense_dtype) = match (raw_fmt, core_spec.format) {
-            (OffloadWeightFormat::Dense(file_dt), OffloadWeightFormat::Dense(target_dt)) => {
-                let s = ComponentSpec::from_dense_cast(&t.name, file_dt, target_dt, core_spec.rows, core_spec.cols)?;
-                (s, (file_dt != target_dt).then_some(file_dt))
-            }
-            _ => (ComponentSpec::from_format(&t.name, raw_fmt, core_spec.rows, core_spec.cols)?, None),
-        };
-        segs.push((
-            role,
-            VirtualExpertSegment {
-                expert_start: e_core,
-                expert_count: delta_e,
-                source_id,
-                tensor_data_offset: t.file_offset,
-                expert_file_stride_bytes: spec.raw_expert_bytes.saturating_mul(stride_mul),
-                expert_inner_offset_bytes: spec.raw_expert_bytes.saturating_mul(inner_mul),
-                spec,
-                raw_dense_dtype,
-                blob: Arc::clone(blob),
-            },
-        ));
-    }
-    store.append_layer_extents(layer_id, delta_e, &segs)?;
-    if let Some(Experts::Offloaded(g)) = view.gate.as_deref_mut() {
-        g.num_experts = e_core + delta_e;
-    }
-    if let Experts::Offloaded(u) = view.up {
-        u.num_experts = e_core + delta_e;
-    }
-    if let Experts::Offloaded(d) = view.down {
-        d.num_experts = e_core + delta_e;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn precheck_layers(
-    model: &mut LlamaModel,
-    src_display: &Path,
-    extent_id: &str,
-    expected_fp: &str,
-    core_fp: &str,
-    doc_sha256s: &[String],
-    target_layers: &[u32],
-    experts_added: &[u32],
-    seen_ids: &mut BTreeMap<String, String>,
-    seen_docs: &mut BTreeMap<String, String>,
-    added_per_layer: &mut BTreeMap<usize, usize>,
-) -> Result<()> {
-    let src_label = src_display.display().to_string();
-    if expected_fp != core_fp {
-        return Err(Error::InvalidArgument(format!(
-            "extent: REFUSED: core fingerprint mismatch for '{extent_id}' (expected {expected_fp}, core {core_fp})"
-        )));
-    }
-    if let Some(prev) = seen_ids.insert(extent_id.to_owned(), src_label.clone()) {
-        return Err(Error::InvalidArgument(format!(
-            "extent: REFUSED: duplicate extent.id '{extent_id}' from '{prev}' and '{src_label}'"
-        )));
-    }
-    for d in doc_sha256s {
-        if let Some(prev) = seen_docs.insert(d.clone(), extent_id.to_owned()) {
-            return Err(Error::InvalidArgument(format!(
-                "extent: REFUSED: duplicate doc_sha256 {d} already present in {prev}"
-            )));
-        }
-    }
-    for (&l, &de) in target_layers.iter().zip(experts_added) {
-        let lu = l as usize;
-        let Some(view) = model.sparse_moe_layer_mut(lu) else {
-            return Err(Error::Format(format!(
-                "extent: REFUSED: invalid extent '{}': layer {lu} is not a sparse MoE layer",
-                src_display.display()
-            )));
-        };
-        if view.n_group > 1 && !(de as usize).is_multiple_of(view.n_group) {
-            return Err(Error::Unsupported(format!(
-                "extent: REFUSED: added experts {de} not divisible by v3_routing n_group={} at layer {lu}",
-                view.n_group
-            )));
-        }
-        let e_core = view.num_experts();
-        let entry = added_per_layer.entry(lu).or_insert(0);
-        *entry = entry.saturating_add(de as usize);
-        let total = e_core.saturating_add(*entry);
-        if total > MAX_EXPERTS || total > usize::from(u16::MAX) {
-            return Err(Error::Unsupported(format!(
-                "extent: REFUSED: virtual expert count {total} exceeds MAX_EXPERTS ({MAX_EXPERTS}) at layer {lu}"
-            )));
-        }
-    }
-    Ok(())
+/// Pre-built infallible commit payload for one MoE layer (built in Phase 1, applied in Phase 2).
+struct PreparedLayerCommit {
+    final_num_experts: usize,
+    router: Linear,
+    down_exps_scale: Option<Array>,
+    exp_probs_b: Option<Array>,
+    resident_experts: Option<(Option<Experts>, Experts, Experts)>,
 }
 
 /// Mount sealed `.extent.gguf` files (`--extent` then lex-sorted `--extent-dir`) and optional
@@ -500,10 +173,53 @@ pub fn mount_extents_onto_model(
         )?;
     }
 
+    // Snapshot every touched Core layer (read-only) and verify router buffer length upfront.
+    let mut snapshots: BTreeMap<usize, CoreLayerSnapshot> = BTreeMap::new();
+    let mut pending: BTreeMap<usize, PendingLayer> = BTreeMap::new();
+    for &layer in added_per_layer.keys() {
+        let snap = snapshot_core_layer(model, layer, core_model_path)?;
+        pending.insert(layer, PendingLayer::new(snap.e_core));
+        snapshots.insert(layer, snap);
+    }
+    let max_buf = match model.device {
+        Device::Gpu => crate::context().ok().map(|c| c.max_buffer_length as u64),
+        Device::Cpu => None,
+    };
+    let mut router_spec_rows = Vec::with_capacity(added_per_layer.len());
+    for (&layer, &sum_de) in &added_per_layer {
+        let snap = &snapshots[&layer];
+        let any_bias = snap.has_core_router_bias
+            || snap.has_core_epb
+            || parsed.iter().any(|(_, h)| {
+                h.tensors.iter().any(|t| {
+                    t.layer as usize == layer
+                        && matches!(
+                            t.kind,
+                            ExtentTensorKind::RouterBias | ExtentTensorKind::ExpProbsBias
+                        )
+                })
+            });
+        router_spec_rows.push((snap.e_core, sum_de, snap.d_model, snap.has_core_scale, any_bias));
+    }
+    router_wired_bytes(&router_spec_rows, max_buf)?;
+
+    // Fail closed up front if `--mount-staging` targets any offloaded MoE layer.
+    if let Some(st_read) = staging.as_ref() {
+        for &layer_u32 in &st_read.manifest.target_layers {
+            let layer = layer_u32 as usize;
+            if snapshots[&layer].offload.is_some() {
+                return Err(Error::Unsupported(
+                    "extent: REFUSED: --mount-staging is unsupported on Rung 2/3 offloaded MoE layers".into(),
+                ));
+            }
+        }
+    }
+
     let dev = model.device;
     let mut mounted_info = Vec::with_capacity(parsed.len());
     let mut next_source_id: usize = 10_000;
 
+    // Phase 1a: Load and validate all sealed `.extent.gguf` tensors without mutating `model`.
     for (path, header) in &parsed {
         let mut f = open_nofollow_regular(path)?;
         let mut offloaded_blob: Option<(usize, Arc<dyn RandomAccessBlob>)> = None;
@@ -514,6 +230,10 @@ pub fn mount_extents_onto_model(
             .zip(&header.meta.experts_added_per_layer)
         {
             let (layer, delta_e) = (layer_u32 as usize, delta_u32 as usize);
+            let snap = &snapshots[&layer];
+            let pl = pending
+                .get_mut(&layer)
+                .ok_or_else(|| Error::Internal(format!("missing pending layer {layer}")))?;
             let by_kind: BTreeMap<ExtentTensorKind, &ParsedExtentTensor> = header
                 .tensors
                 .iter()
@@ -521,71 +241,130 @@ pub fn mount_extents_onto_model(
                 .map(|t| (t.kind, t))
                 .collect();
             let rw_t = by_kind.get(&ExtentTensorKind::RouterWeight).copied().ok_or_else(|| {
-                Error::Format(format!("extent: REFUSED: invalid extent '{}': missing router at layer {layer}", path.display()))
+                invalid_mount(path, format!("missing router at layer {layer}"))
             })?;
             let ext_rw = read_gguf_array_f32(&mut f, rw_t, dev, path)?;
-            let ext_rb = by_kind.get(&ExtentTensorKind::RouterBias).copied()
-                .map(|t| read_gguf_array_f32(&mut f, t, dev, path)).transpose()?;
-            let ext_scale = by_kind.get(&ExtentTensorKind::DownExpsScale).copied()
-                .map(|t| read_gguf_array_f32(&mut f, t, dev, path)).transpose()?;
-            let ext_epb = by_kind.get(&ExtentTensorKind::ExpProbsBias).copied()
-                .map(|t| read_gguf_array_f32(&mut f, t, dev, path)).transpose()?;
-
-            let Some(mut view) = model.sparse_moe_layer_mut(layer) else {
-                return Err(Error::Format(format!(
-                    "extent: REFUSED: invalid extent '{}': layer {layer} is not a sparse MoE layer",
-                    path.display()
-                )));
-            };
-            let (e_core, d_model) = (view.num_experts(), view.hidden_size());
-            if ext_rw.shape() != [delta_e, d_model] {
-                return Err(Error::Format(format!(
-                    "extent: REFUSED: invalid extent '{}': router shape {:?} != [{delta_e}, {d_model}] at layer {layer}",
-                    path.display(), ext_rw.shape()
-                )));
+            if ext_rw.shape() != [delta_e, snap.d_model] {
+                return Err(invalid_mount(
+                    path,
+                    format!(
+                        "router shape {:?} != [{delta_e}, {}] at layer {layer}",
+                        ext_rw.shape(),
+                        snap.d_model
+                    ),
+                ));
             }
-            if view.is_offloaded() {
+            let ext_rb = by_kind
+                .get(&ExtentTensorKind::RouterBias)
+                .copied()
+                .map(|t| read_gguf_array_f32(&mut f, t, dev, path))
+                .transpose()?;
+            if let Some(ref rb) = ext_rb
+                && rb.shape() != [delta_e]
+            {
+                return Err(invalid_mount(
+                    path,
+                    format!("router bias shape {:?} != [{delta_e}] at layer {layer}", rb.shape()),
+                ));
+            }
+            let ext_scale = by_kind
+                .get(&ExtentTensorKind::DownExpsScale)
+                .copied()
+                .map(|t| read_gguf_array_f32(&mut f, t, dev, path))
+                .transpose()?;
+            if let Some(ref sc) = ext_scale
+                && sc.shape() != [delta_e]
+            {
+                return Err(invalid_mount(
+                    path,
+                    format!("down_exps.scale shape {:?} != [{delta_e}] at layer {layer}", sc.shape()),
+                ));
+            }
+            let ext_epb = by_kind
+                .get(&ExtentTensorKind::ExpProbsBias)
+                .copied()
+                .map(|t| read_gguf_array_f32(&mut f, t, dev, path))
+                .transpose()?;
+            if let Some(ref epb) = ext_epb
+                && epb.shape() != [delta_e]
+            {
+                return Err(invalid_mount(
+                    path,
+                    format!("exp_probs_b shape {:?} != [{delta_e}] at layer {layer}", epb.shape()),
+                ));
+            }
+            check_sidecar_compatibility(
+                layer,
+                path,
+                snap.has_core_scale,
+                snap.has_core_epb,
+                ext_scale.is_some(),
+                ext_epb.is_some(),
+            )?;
+
+            if let Some(ref off) = snap.offload {
                 let (src_id, blob) = match &offloaded_blob {
                     Some(pair) => pair.clone(),
                     None => {
                         let id = next_source_id;
                         next_source_id += 1;
-                        let pf: Arc<dyn RandomAccessBlob> = Arc::new(PreadFile::open(path, 1, 0)?);
+                        let pf_file = open_nofollow_regular(path)?;
+                        let pf: Arc<dyn RandomAccessBlob> =
+                            Arc::new(PreadFile::from_open_file(pf_file, path.clone(), 1, 0)?);
                         offloaded_blob = Some((id, Arc::clone(&pf)));
                         (id, pf)
                     }
                 };
-                append_offloaded_gguf_layer(layer as u16, e_core, delta_e, path, src_id, &blob, &by_kind, &mut view)?;
+                let segs = build_offloaded_gguf_segments(
+                    off.phys_layer,
+                    layer,
+                    pl.e_cursor,
+                    delta_e,
+                    path,
+                    src_id,
+                    &blob,
+                    &off.core_specs,
+                    &by_kind,
+                )?;
+                pl.offload_batches.push((delta_e, segs));
             } else {
                 let dn_t = by_kind.get(&ExtentTensorKind::DownExps).copied().ok_or_else(|| {
-                    Error::Format(format!("extent: REFUSED: invalid extent '{}': missing down_exps at layer {layer}", path.display()))
+                    invalid_mount(path, format!("missing down_exps at layer {layer}"))
                 })?;
                 let ext_dn = read_gguf_experts(&mut f, dn_t, dev, path)?;
-                if let Some(gate_slot) = view.gate.as_deref_mut() {
+                validate_resident_expert_dims(&ext_dn, delta_e, snap.down_dims, "down", layer, path)?;
+                if let Some(g_dims) = snap.gate_dims {
                     let (ext_g, ext_u) = if let Some(gu_t) = by_kind.get(&ExtentTensorKind::GateUpExps).copied() {
                         read_gguf_gate_up_split(&mut f, gu_t, dev, path)?
                     } else {
                         let gt = by_kind.get(&ExtentTensorKind::GateExps).copied().ok_or_else(|| {
-                            Error::Format(format!("extent: REFUSED: invalid extent '{}': missing gate_exps at layer {layer}", path.display()))
+                            invalid_mount(path, format!("missing gate_exps at layer {layer}"))
                         })?;
                         let ut = by_kind.get(&ExtentTensorKind::UpExps).copied().ok_or_else(|| {
-                            Error::Format(format!("extent: REFUSED: invalid extent '{}': missing up_exps at layer {layer}", path.display()))
+                            invalid_mount(path, format!("missing up_exps at layer {layer}"))
                         })?;
                         (read_gguf_experts(&mut f, gt, dev, path)?, read_gguf_experts(&mut f, ut, dev, path)?)
                     };
-                    merge_expert_slot(gate_slot, ext_g, dev, &mut infos)?;
-                    merge_expert_slot(view.up, ext_u, dev, &mut infos)?;
+                    validate_resident_expert_dims(&ext_g, delta_e, g_dims, "gate", layer, path)?;
+                    validate_resident_expert_dims(&ext_u, delta_e, snap.up_dims, "up", layer, path)?;
+                    pl.gates.push(ext_g);
+                    pl.ups.push(ext_u);
                 } else {
                     let ut = by_kind.get(&ExtentTensorKind::UpExps).copied().ok_or_else(|| {
-                        Error::Format(format!("extent: REFUSED: invalid extent '{}': missing up_exps at layer {layer}", path.display()))
+                        invalid_mount(path, format!("missing up_exps at layer {layer}"))
                     })?;
                     let ext_u = read_gguf_experts(&mut f, ut, dev, path)?;
-                    merge_expert_slot(view.up, ext_u, dev, &mut infos)?;
+                    validate_resident_expert_dims(&ext_u, delta_e, snap.up_dims, "up", layer, path)?;
+                    pl.ups.push(ext_u);
                 }
-                merge_expert_slot(view.down, ext_dn, dev, &mut infos)?;
+                pl.downs.push(ext_dn);
             }
-            extend_router(view.router, &ext_rw, ext_rb.as_ref(), dev)?;
-            extend_layer_sidecars(&mut view, e_core, delta_e, ext_scale.as_ref(), ext_epb.as_ref(), dev)?;
+            pl.e_cursor += delta_e;
+            pl.delta_es.push(delta_e);
+            pl.router_ws.push(ext_rw);
+            pl.router_bs.push(ext_rb);
+            pl.scales.push(ext_scale);
+            pl.epbs.push(ext_epb);
         }
         drop(f);
         mounted_info.push(MountedExtentInfo {
@@ -597,6 +376,7 @@ pub fn mount_extents_onto_model(
         });
     }
 
+    // Phase 1b: Load and strictly validate all `--mount-staging` tensors without mutating `model`.
     let mut locks = Vec::new();
     let staging_fp = if let Some(st_read) = staging {
         let st_tensors = match dev {
@@ -606,42 +386,75 @@ pub fn mount_extents_onto_model(
         let m = &st_read.manifest;
         for (&layer_u32, &delta_u32) in m.target_layers.iter().zip(&m.experts_added_per_layer) {
             let (layer, delta_e) = (layer_u32 as usize, delta_u32 as usize);
-            let ext_rw = st_tensors.get(&ExtentTensorKind::RouterWeight.tensor_name(layer_u32))?;
+            let snap = &snapshots[&layer];
+            let pl = pending
+                .get_mut(&layer)
+                .ok_or_else(|| Error::Internal(format!("missing pending layer {layer}")))?;
+            let ext_rw = validate_staging_control_f32(
+                &st_tensors,
+                &ExtentTensorKind::RouterWeight.tensor_name(layer_u32),
+                &[delta_e, snap.d_model],
+                &st_read.dir,
+            )?;
             let rb_name = ExtentTensorKind::RouterBias.tensor_name(layer_u32);
-            let ext_rb = st_tensors.info(&rb_name).is_some().then(|| st_tensors.get(&rb_name)).transpose()?;
+            let ext_rb = st_tensors
+                .info(&rb_name)
+                .is_some()
+                .then(|| validate_staging_control_f32(&st_tensors, &rb_name, &[delta_e], &st_read.dir))
+                .transpose()?;
             let sc_name = ExtentTensorKind::DownExpsScale.tensor_name(layer_u32);
-            let ext_sc = st_tensors.info(&sc_name).is_some().then(|| st_tensors.get(&sc_name)).transpose()?;
+            let ext_sc = st_tensors
+                .info(&sc_name)
+                .is_some()
+                .then(|| validate_staging_control_f32(&st_tensors, &sc_name, &[delta_e], &st_read.dir))
+                .transpose()?;
             let epb_name = ExtentTensorKind::ExpProbsBias.tensor_name(layer_u32);
-            let ext_epb = st_tensors.info(&epb_name).is_some().then(|| st_tensors.get(&epb_name)).transpose()?;
-            let ext_dn = Experts::Dense { w: st_tensors.get(&ExtentTensorKind::DownExps.tensor_name(layer_u32))? };
-            let Some(mut view) = model.sparse_moe_layer_mut(layer) else {
-                return Err(Error::Format(format!(
-                    "extent: REFUSED: invalid extent '{}': layer {layer} is not a sparse MoE layer",
-                    st_read.dir.display()
-                )));
-            };
-            if view.is_offloaded() {
-                return Err(Error::Unsupported(
-                    "extent: REFUSED: --mount-staging is unsupported on Rung 2/3 offloaded MoE layers".into(),
-                ));
+            let ext_epb = st_tensors
+                .info(&epb_name)
+                .is_some()
+                .then(|| validate_staging_control_f32(&st_tensors, &epb_name, &[delta_e], &st_read.dir))
+                .transpose()?;
+            check_sidecar_compatibility(
+                layer,
+                &st_read.dir,
+                snap.has_core_scale,
+                snap.has_core_epb,
+                ext_sc.is_some(),
+                ext_epb.is_some(),
+            )?;
+
+            if let Some(g_dims) = snap.gate_dims {
+                let g = validate_staging_experts(
+                    &st_tensors,
+                    &ExtentTensorKind::GateExps.tensor_name(layer_u32),
+                    delta_e,
+                    g_dims,
+                    &st_read.dir,
+                )?;
+                pl.gates.push(g);
             }
-            let (e_core, d_model) = (view.num_experts(), view.hidden_size());
-            if ext_rw.shape() != [delta_e, d_model] {
-                return Err(Error::Format(format!(
-                    "extent: REFUSED: invalid extent '{}': router shape {:?} != [{delta_e}, {d_model}] at layer {layer}",
-                    st_read.dir.display(),
-                    ext_rw.shape()
-                )));
-            }
-            if let Some(gate_slot) = view.gate.as_deref_mut() {
-                let g = Experts::Dense { w: st_tensors.get(&ExtentTensorKind::GateExps.tensor_name(layer_u32))? };
-                merge_expert_slot(gate_slot, g, dev, &mut infos)?;
-            }
-            let u = Experts::Dense { w: st_tensors.get(&ExtentTensorKind::UpExps.tensor_name(layer_u32))? };
-            merge_expert_slot(view.up, u, dev, &mut infos)?;
-            merge_expert_slot(view.down, ext_dn, dev, &mut infos)?;
-            extend_router(view.router, &ext_rw, ext_rb.as_ref(), dev)?;
-            extend_layer_sidecars(&mut view, e_core, delta_e, ext_sc.as_ref(), ext_epb.as_ref(), dev)?;
+            let u = validate_staging_experts(
+                &st_tensors,
+                &ExtentTensorKind::UpExps.tensor_name(layer_u32),
+                delta_e,
+                snap.up_dims,
+                &st_read.dir,
+            )?;
+            let dn = validate_staging_experts(
+                &st_tensors,
+                &ExtentTensorKind::DownExps.tensor_name(layer_u32),
+                delta_e,
+                snap.down_dims,
+                &st_read.dir,
+            )?;
+            pl.ups.push(u);
+            pl.downs.push(dn);
+            pl.e_cursor += delta_e;
+            pl.delta_es.push(delta_e);
+            pl.router_ws.push(ext_rw);
+            pl.router_bs.push(ext_rb);
+            pl.scales.push(ext_sc);
+            pl.epbs.push(ext_epb);
         }
         let fp = StagingFingerprintInfo {
             id: m.extent_id.clone(),
@@ -654,6 +467,114 @@ pub fn mount_extents_onto_model(
     } else {
         None
     };
+
+    // Phase 1c: Pre-validate all offloaded layer batches before building or mutating anything.
+    for (&layer, pl) in &pending {
+        if let Some(ref off) = snapshots[&layer].offload
+            && !pl.offload_batches.is_empty()
+        {
+            off.store.validate_layer_extents_batches(off.phys_layer, &pl.offload_batches)?;
+        }
+    }
+
+    // Phase 1d: Batch-build all merged resident weights, routers, and sidecars without mutating `model`.
+    let mut commits: BTreeMap<usize, PreparedLayerCommit> = BTreeMap::new();
+    for (&layer, pl) in &pending {
+        let snap = &snapshots[&layer];
+        let Some(view) = model.sparse_moe_layer_mut(layer) else {
+            return Err(invalid_mount(core_model_path, format!("layer {layer} disappeared")));
+        };
+        let router = extend_router_many(view.router, &pl.router_ws, &pl.router_bs, &pl.delta_es, dev)?;
+        let down_exps_scale = if snap.has_core_scale {
+            let core_sc = view.down_exps_scale.as_deref().and_then(Option::as_ref);
+            extend_opt_vec_f32_many(core_sc, snap.e_core, &pl.scales, &pl.delta_es, 1.0, dev)?
+        } else {
+            None
+        };
+        let exp_probs_b = if snap.has_core_epb {
+            let core_epb = view
+                .exp_probs_b_req
+                .as_deref()
+                .or_else(|| view.exp_probs_b_opt.as_deref().and_then(Option::as_ref));
+            extend_opt_vec_f32_many(core_epb, snap.e_core, &pl.epbs, &pl.delta_es, 0.0, dev)?
+        } else {
+            None
+        };
+        let resident_experts = if snap.offload.is_none() {
+            let gate_out = if snap.has_gate {
+                let g_slot = view
+                    .gate
+                    .as_deref()
+                    .ok_or_else(|| Error::Internal(format!("missing gate slot at layer {layer}")))?;
+                let (merged, collapsed) = combine_experts_many(g_slot.clone(), pl.gates.clone(), dev)?;
+                record_split_info(g_slot, &pl.gates, collapsed, &mut infos);
+                Some(merged)
+            } else {
+                None
+            };
+            let (up_merged, up_col) = combine_experts_many(view.up.clone(), pl.ups.clone(), dev)?;
+            record_split_info(view.up, &pl.ups, up_col, &mut infos);
+            let (dn_merged, dn_col) = combine_experts_many(view.down.clone(), pl.downs.clone(), dev)?;
+            record_split_info(view.down, &pl.downs, dn_col, &mut infos);
+            Some((gate_out, up_merged, dn_merged))
+        } else {
+            None
+        };
+        commits.insert(
+            layer,
+            PreparedLayerCommit {
+                final_num_experts: pl.e_cursor,
+                router,
+                down_exps_scale,
+                exp_probs_b,
+                resident_experts,
+            },
+        );
+    }
+
+    // Phase 2: Commit offloaded segments (already pre-validated) and swap prepared resident tensors.
+    for (&layer, pl) in &pending {
+        if let Some(ref off) = snapshots[&layer].offload
+            && !pl.offload_batches.is_empty()
+        {
+            off.store.append_layer_extents_batches(off.phys_layer, &pl.offload_batches)?;
+        }
+    }
+    for (layer, commit) in commits {
+        let Some(view) = model.sparse_moe_layer_mut(layer) else {
+            return Err(Error::Internal(format!("layer {layer} missing during commit")));
+        };
+        *view.router = commit.router;
+        if let Some(sc) = commit.down_exps_scale
+            && let Some(slot) = view.down_exps_scale
+        {
+            *slot = Some(sc);
+        }
+        if let Some(epb) = commit.exp_probs_b {
+            if let Some(slot) = view.exp_probs_b_opt {
+                *slot = Some(epb);
+            } else if let Some(req) = view.exp_probs_b_req {
+                *req = epb;
+            }
+        }
+        if let Some((gate_opt, up_ex, dn_ex)) = commit.resident_experts {
+            if let (Some(g_slot), Some(g_new)) = (view.gate, gate_opt) {
+                *g_slot = g_new;
+            }
+            *view.up = up_ex;
+            *view.down = dn_ex;
+        } else {
+            if let Some(Experts::Offloaded(g)) = view.gate {
+                g.num_experts = commit.final_num_experts;
+            }
+            if let Experts::Offloaded(u) = view.up {
+                u.num_experts = commit.final_num_experts;
+            }
+            if let Experts::Offloaded(d) = view.down {
+                d.num_experts = commit.final_num_experts;
+            }
+        }
+    }
 
     let fingerprint_tag = extents_fingerprint_tag(&mounted_info, staging_fp.as_ref());
     let summary = MountedExtentSummary {

@@ -37,6 +37,7 @@ pub struct OffloadedExpert {
 
 struct MoeStoreState {
     pools: BTreeMap<ComponentPoolKey, PoolEntry>,
+    prefill_mode: PrefillStagingMode,
     prefill: Option<PrefillStagingRing>,
     prefill_step: usize,
     in_prefill: bool,
@@ -51,7 +52,6 @@ pub struct MoeOffloadStore {
     offloaded_order: Vec<u16>,
     resident_layers: BTreeSet<u16>,
     pool_specs: Vec<(ComponentPoolKey, usize, ComponentSpec)>,
-    prefill_mode: PrefillStagingMode,
     has_prefill_staging: bool,
     state: Mutex<MoeStoreState>,
 }
@@ -98,9 +98,16 @@ impl MoeOffloadStore {
         };
         Ok(Arc::new(Self {
             rung, device, layers: RwLock::new(layer_map), offloaded_order: plan.offloaded_layers.clone(),
-            resident_layers: plan.resident_layers.clone(), pool_specs, prefill_mode: plan.prefill_mode,
+            resident_layers: plan.resident_layers.clone(), pool_specs,
             has_prefill_staging,
-            state: Mutex::new(MoeStoreState { pools, prefill, prefill_step: 0, in_prefill: false, lookahead: la_rt }),
+            state: Mutex::new(MoeStoreState {
+                pools,
+                prefill_mode: plan.prefill_mode,
+                prefill,
+                prefill_step: 0,
+                in_prefill: false,
+                lookahead: la_rt,
+            }),
         }))
     }
 
@@ -129,6 +136,94 @@ impl MoeOffloadStore {
     }
     pub fn offloaded_layer_count(&self) -> usize { self.offloaded_order.len() }
 
+    fn validate_batches_locked(
+        &self,
+        desc: &PhysicalMoeLayerDesc,
+        batches: &[(usize, Vec<(ComponentRole, VirtualExpertSegment)>)],
+    ) -> Result<(usize, u64)> {
+        let mut cursor = desc.num_experts;
+        for (delta_e, segments) in batches {
+            let next_total = cursor
+                .checked_add(*delta_e)
+                .ok_or(MoeStoreError::ArithmeticOverflow)?;
+            if next_total > crate::moe::MAX_EXPERTS || next_total > usize::from(u16::MAX) {
+                return Err(MoeStoreError::ArithmeticOverflow.into());
+            }
+            for comp in &desc.components {
+                let Some((_, seg)) = segments.iter().find(|(r, _)| *r == comp.role) else {
+                    return Err(MoeStoreError::ComponentCountMismatch.into());
+                };
+                if seg.expert_count != *delta_e {
+                    return Err(MoeStoreError::InvalidComponentBytes.into());
+                }
+                comp.validate_append_extent_segment(seg, Some(cursor))?;
+            }
+            cursor = next_total;
+        }
+        let new_bank = desc
+            .aligned_bank_bytes_for(cursor)
+            .ok_or(MoeStoreError::ArithmeticOverflow)?;
+        if self.device == Device::Gpu {
+            let max_buf = crate::context().map_or(usize::MAX, |c| c.max_buffer_length) as u64;
+            if new_bank > max_buf {
+                return Err(Error::Unsupported(format!(
+                    "preflight: REFUSED: offloaded prefill bank {new_bank} B exceeds Metal maxBufferLength {max_buf} B"
+                )));
+            }
+        }
+        Ok((cursor, new_bank))
+    }
+
+    /// Pre-validate a sequence of virtual extent segment batches for `phys_layer` without mutating state.
+    pub fn validate_layer_extents_batches(
+        &self,
+        phys_layer: u16,
+        batches: &[(usize, Vec<(ComponentRole, VirtualExpertSegment)>)],
+    ) -> Result<()> {
+        let layers = self.layers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let desc = layers.get(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
+        self.validate_batches_locked(desc, batches)?;
+        Ok(())
+    }
+
+    /// Atomically append one or more batches of read-only virtual extent segments to `phys_layer`,
+    /// resizing `st.prefill_mode` `bank_bytes` and dropping any cached `PrefillStagingRing`.
+    pub fn append_layer_extents_batches(
+        &self,
+        phys_layer: u16,
+        batches: &[(usize, Vec<(ComponentRole, VirtualExpertSegment)>)],
+    ) -> Result<()> {
+        if batches.is_empty() {
+            return Ok(());
+        }
+        // Acquire `layers.write()` BEFORE `state.lock()` (same lock order as `eval_layer` and
+        // `stage_decode_layer_overlap`, preventing AB-BA lock inversion).
+        let mut layers = self.layers.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let desc = layers.get_mut(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
+        let (new_total, new_bank) = self.validate_batches_locked(desc, batches)?;
+        // All validations succeeded; commit infallibly so partial mutations never leak on error.
+        for (_, segments) in batches {
+            for comp in &mut desc.components {
+                if let Some((_, seg)) = segments.iter().find(|(r, _)| *r == comp.role) {
+                    comp.extent_segments.push(seg.clone());
+                }
+            }
+        }
+        desc.num_experts = new_total;
+        match &mut st.prefill_mode {
+            PrefillStagingMode::OptATwoGpuBanks { bank_bytes }
+            | PrefillStagingMode::OptBOneBankHostBounce { bank_bytes } => {
+                *bank_bytes = (*bank_bytes).max(new_bank);
+            }
+        }
+        // Drop any cached prefill staging ring so it re-sizes for the updated virtual expert count.
+        st.prefill = None;
+        st.in_prefill = false;
+        st.prefill_step = 0;
+        Ok(())
+    }
+
     /// Append read-only virtual extent segments to `phys_layer` (startup mount only).
     pub fn append_layer_extents(
         &self,
@@ -136,31 +231,7 @@ impl MoeOffloadStore {
         delta_e: usize,
         segments: &[(ComponentRole, VirtualExpertSegment)],
     ) -> Result<()> {
-        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut layers = self.layers.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let desc = layers.get_mut(&phys_layer).ok_or(MoeStoreError::UnknownLayer { layer: phys_layer })?;
-        let new_total = desc
-            .num_experts
-            .checked_add(delta_e)
-            .ok_or(MoeStoreError::ArithmeticOverflow)?;
-        if new_total > crate::moe::MAX_EXPERTS || new_total > usize::from(u16::MAX) {
-            return Err(MoeStoreError::ArithmeticOverflow.into());
-        }
-        for comp in &mut desc.components {
-            let Some((_, seg)) = segments.iter().find(|(r, _)| *r == comp.role) else {
-                return Err(MoeStoreError::ComponentCountMismatch.into());
-            };
-            if seg.expert_start != desc.num_experts || seg.expert_count != delta_e {
-                return Err(MoeStoreError::InvalidComponentBytes.into());
-            }
-            comp.append_extent_segment(seg.clone())?;
-        }
-        desc.num_experts = new_total;
-        // Drop any cached prefill staging ring so it re-sizes for the updated virtual expert count.
-        st.prefill = None;
-        st.in_prefill = false;
-        st.prefill_step = 0;
-        Ok(())
+        self.append_layer_extents_batches(phys_layer, &[(delta_e, segments.to_vec())])
     }
 
     /// Inspect a layer's component specs (used by extent mounting to validate format/shape match).
@@ -255,7 +326,7 @@ impl MoeOffloadStore {
             if st.prefill.is_none() {
                 for p in st.pools.values_mut() { p.arena.check_exclusive()?; }
                 st.pools.clear();
-                st.prefill = Some(PrefillStagingRing::new(self.prefill_mode, self.device)?);
+                st.prefill = Some(PrefillStagingRing::new(st.prefill_mode, self.device)?);
             }
             let MoeStoreState { pools, prefill, prefill_step, in_prefill, .. } = &mut *st;
             let ring = prefill.as_mut().ok_or(MoeStoreError::ArenaBufferTooSmall)?;

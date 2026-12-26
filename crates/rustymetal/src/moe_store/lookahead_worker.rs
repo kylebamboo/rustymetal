@@ -3,7 +3,7 @@
 
 #![deny(unsafe_code)]
 
-use super::format_ops::is_coalesced_split_gate_up;
+use super::format_ops::is_coalesced_split_gate_up_resolved;
 use super::layout::PhysicalMoeLayerDesc;
 use super::lookahead_staging::{StagedComponentBytes, StagedExpertPlanes};
 use super::repack::{load_expert_into_slices, load_split_gate_up_pair};
@@ -51,7 +51,10 @@ fn load_staged_expert(
     raw_scratch: &mut Vec<u8>,
 ) -> Result<StagedExpertPlanes, MoeStoreError> {
     let coalesced = desc.components.len() >= 2
-        && is_coalesced_split_gate_up(&desc.components[0], &desc.components[1]);
+        && desc.components[0]
+            .resolve_expert(expert)
+            .zip(desc.components[1].resolve_expert(expert))
+            .is_some_and(|(g, u)| is_coalesced_split_gate_up_resolved(&g, &u));
     let mut comps: Vec<StagedComponentBytes> = desc
         .components
         .iter()

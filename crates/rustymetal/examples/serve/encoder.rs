@@ -72,6 +72,7 @@ pub struct EncoderFlags<'a> {
     pub f32_residual: bool,
     pub attn: Option<AttnImpl>,
     pub offload_flag: Option<&'a str>,
+    pub has_extents: bool,
 }
 
 /// Load and serve a bidirectional [`rustymetal::encoder::EncoderModel`] on `listener`.
@@ -87,6 +88,11 @@ pub fn run_encoder_serve(
     loading: LoadingResponder,
     t0: Instant,
 ) -> Result<()> {
+    if flags.has_extents {
+        return Err(Error::Unsupported(
+            "extent: REFUSED: --extent applies only to sparse MoE decoder models (arch=encoder)".into(),
+        ));
+    }
     for (set, flag) in [
         (flags.has_draft, "--draft-model"),
         (flags.has_cvecs, "--control-vector"),

@@ -118,7 +118,7 @@ pub(crate) fn experts_forward_f32(
             }
         }
         Experts::Offloaded(_) => Err(Error::Internal("offloaded Experts require moe_store dispatch".into())),
-        Experts::Split(s) => crate::moe::split::forward_split_f32(s, x, idx, mm),
+        Experts::Split(s) => s.forward_with_fn(x, idx, |bucket, x, i| experts_forward_f32(bucket, x, i, mm)),
     }
 }
 

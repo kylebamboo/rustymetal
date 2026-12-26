@@ -555,7 +555,7 @@ impl SparseMoe {
         }
         let h = x.try_reshape(&[t, d])?;
         let dt = h.dtype();
-        let logits = self.router.forward(&h)?;
+        let logits = super::split::router_forward_with(&self.router, &h, crate::MatmulImpl::Exact)?;
         if self.sigmoid_pre_input {
             let l32 = logits.try_astype(Dtype::F32)?;
             let idx = l32.try_top_k(self.top_k)?;
@@ -604,7 +604,7 @@ impl SparseMoe {
             let both = fused.forward_with(&h, mm)?;
             (both.try_slice(1, 0, e)?, Some(both.try_slice(1, e, e + 1)?))
         } else {
-            (self.router.forward_with(&h, mm)?, None)
+            (super::split::router_forward_with(&self.router, &h, mm)?, None)
         };
         // Emit shared-expert MLP before routed experts so the concurrent scheduler overlaps it
         // with `RouteTopK`, `RouteWeights`, and `moe_bucket` barriers (`0-ULP` identical).

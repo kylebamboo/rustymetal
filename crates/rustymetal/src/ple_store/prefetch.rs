@@ -39,19 +39,28 @@ impl PreadFile {
         Self::open_with_nocache(path, should_enable_ple_f_nocache(engram_table_bytes, system_free_ram_bytes), false)
     }
 
+    /// Wrap an already-opened regular file (e.g. opened with `O_NOFOLLOW | O_CLOEXEC`) as a `PreadFile`.
+    pub fn from_open_file(file: File, path: PathBuf, engram_table_bytes: u64, system_free_ram_bytes: u64) -> Result<Self> {
+        Self::from_file_with_nocache(file, path, should_enable_ple_f_nocache(engram_table_bytes, system_free_ram_bytes), false)
+    }
+
     pub(super) fn open_with_nocache(path: &Path, prefer: bool, require: bool) -> Result<Self> {
         let file = File::open(path).map_err(|e| Error::Io(format!("offload: external shard {}: {e}", path.display())))?;
+        Self::from_file_with_nocache(file, path.to_path_buf(), prefer, require)
+    }
+
+    fn from_file_with_nocache(file: File, path: PathBuf, prefer: bool, require: bool) -> Result<Self> {
         let f_nocache = if require {
             kernels::metal::sys::set_file_nocache(&file, true)?;
             true
         } else if prefer {
-            let (ok, warn) = try_enable_nocache(&file, path);
+            let (ok, warn) = try_enable_nocache(&file, &path);
             if let Some(w) = warn { eprintln!("{w}"); }
             ok
         } else {
             false
         };
-        Ok(Self { file: Arc::new(file), path: path.to_path_buf(), f_nocache })
+        Ok(Self { file: Arc::new(file), path, f_nocache })
     }
     pub const fn f_nocache(&self) -> bool { self.f_nocache }
 }

@@ -26,10 +26,6 @@ impl SparseMoeLayerView<'_> {
     pub fn hidden_size(&self) -> usize {
         self.router.in_features()
     }
-
-    pub fn is_offloaded(&self) -> bool {
-        matches!(self.down, Experts::Offloaded(_))
-    }
 }
 
 fn view_from_sparse(m: &mut crate::moe::SparseMoe) -> SparseMoeLayerView<'_> {

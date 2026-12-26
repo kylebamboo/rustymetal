@@ -431,11 +431,12 @@ pub fn serve_with_listener_spec(
 
     let digest = sched.lora.static_slot_lora().key.lowrank().map(|(sha, _)| sha);
     let sidecar = cfg.draft_head.as_deref().map(|path| spec_sidecar::load(path, model, tok, &cfg, digest)).transpose()?;
-    let mtp_k = if cfg.paged_kv || draft.is_some() || sidecar.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
+    let mtp_k = if cfg.paged_kv || draft.is_some() || sidecar.is_some() || cfg.mounted_extents.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
     let pruned_draft_head = if cfg.pruned_draft_head.is_enabled()
         && !cfg.embeddings_only
         && draft.is_none()
         && sidecar.is_none()
+        && cfg.mounted_extents.is_none()
         && cfg.mtp_draft_k != Some(0)
     {
         let (head, warn) = crate::mtp::PrunedDraftHead::load_for_model(

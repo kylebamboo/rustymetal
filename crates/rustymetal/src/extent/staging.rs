@@ -13,9 +13,12 @@ use kernels::metal::sys::{
 };
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::io::{Cursor, ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const STAGING_SCHEMA: &str = "rustymetal.extent.open/1";
 
@@ -64,9 +67,9 @@ impl Drop for PartialGuard {
     }
 }
 
-/// Atomically write `bytes` to `dir/rel_name` via `.partial` (`create_new` + `O_NOFOLLOW` +
-/// drop-guard) -> `file.sync_all()` -> `rename` -> `dir.sync_all()`.
-pub fn atomic_write_file(dir: &Path, rel_name: &str, bytes: &[u8]) -> Result<()> {
+/// Stream `reader` atomically into `dir/rel_name` via `.partial` (`create_new` + `O_NOFOLLOW` +
+/// drop-guard) -> `file.sync_all()` -> `rename` -> `dir.sync_all()`. Returns total bytes written.
+fn atomic_write_reader(dir: &Path, rel_name: &str, reader: &mut impl Read) -> Result<u64> {
     let target = dir.join(rel_name);
     validate_safe_rel_name(rel_name, &target)?;
     verify_no_symlink_dir(dir)?;
@@ -75,8 +78,9 @@ pub fn atomic_write_file(dir: &Path, rel_name: &str, bytes: &[u8]) -> Result<()>
     {
         return Err(unsafe_path_err(&target));
     }
+    let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{rel_name}.partial.{}.{:x}",
+        ".{rel_name}.partial.{}.{seq}.{:x}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -91,7 +95,7 @@ pub fn atomic_write_file(dir: &Path, rel_name: &str, bytes: &[u8]) -> Result<()>
         .open(&tmp_path)
         .map_err(|e| Error::Io(format!("extent atomic write {}: {e}", tmp_path.display())))?;
     let mut guard = PartialGuard(Some(tmp_path.clone()));
-    f.write_all(bytes)
+    let copied = std::io::copy(reader, &mut f)
         .map_err(|e| Error::Io(format!("extent atomic write {}: {e}", tmp_path.display())))?;
     f.sync_all()
         .map_err(|e| Error::Io(format!("extent fsync {}: {e}", tmp_path.display())))?;
@@ -109,11 +113,19 @@ pub fn atomic_write_file(dir: &Path, rel_name: &str, bytes: &[u8]) -> Result<()>
     dir_fd
         .sync_all()
         .map_err(|e| Error::Io(format!("extent dir fsync {}: {e}", dir.display())))?;
+    Ok(copied)
+}
+
+/// Atomically write `bytes` to `dir/rel_name` via `.partial` (`create_new` + `O_NOFOLLOW` +
+/// drop-guard) -> `file.sync_all()` -> `rename` -> `dir.sync_all()`.
+pub fn atomic_write_file(dir: &Path, rel_name: &str, bytes: &[u8]) -> Result<()> {
+    let mut cur = Cursor::new(bytes);
+    atomic_write_reader(dir, rel_name, &mut cur)?;
     Ok(())
 }
 
 /// Snapshot `src_path` into `dst_dir/dst_name` via APFS `clone_file_exclusive`, falling back
-/// cleanly to copy + `sync_all()` with the pinned warning when clonefile is unavailable.
+/// cleanly to streaming copy + `sync_all()` with the pinned warning when clonefile is unavailable.
 pub fn snapshot_for_rollback(src_path: &Path, dst_dir: &Path, dst_name: &str) -> Result<Option<String>> {
     let dst_path = dst_dir.join(dst_name);
     validate_safe_rel_name(dst_name, &dst_path)?;
@@ -133,13 +145,9 @@ pub fn snapshot_for_rollback(src_path: &Path, dst_dir: &Path, dst_name: &str) ->
             Err(Error::Io(format!("extent rollback snapshot already exists: {}", dst_path.display())))
         }
         Err(e) => {
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut src, &mut buf)
-                .map_err(|re| Error::Io(format!("extent rollback read {}: {re}", src_path.display())))?;
-            atomic_write_file(dst_dir, dst_name, &buf)?;
+            let copied = atomic_write_reader(dst_dir, dst_name, &mut src)?;
             let warn = format!(
-                "extent: warning: APFS clonefile unavailable ({e}); copied rollback snapshot ({} B)",
-                buf.len()
+                "extent: warning: APFS clonefile unavailable ({e}); copied rollback snapshot ({copied} B)"
             );
             Ok(Some(warn))
         }
@@ -410,6 +418,30 @@ pub struct StagingDir {
     _lock: FileLock,
 }
 
+fn check_rollback_pending(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    let rb_dir = dir.join("rollback");
+    match std::fs::symlink_metadata(&rb_dir) {
+        Ok(sm) => {
+            if sm.file_type().is_symlink() || !sm.file_type().is_dir() {
+                return Err(unsafe_path_err(&rb_dir));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unsafe_path_err(&rb_dir)),
+    }
+    let pending_path = rb_dir.join("pending.json");
+    match std::fs::symlink_metadata(&pending_path) {
+        Ok(sm) => {
+            if sm.file_type().is_symlink() || !sm.file_type().is_file() {
+                return Err(unsafe_path_err(&pending_path));
+            }
+            Ok(Some((rb_dir, pending_path)))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(unsafe_path_err(&pending_path)),
+    }
+}
+
 impl StagingDir {
     /// Open `.extent.open/` read-only with `LOCK_SH | LOCK_NB` for `--mount-staging`.
     pub fn open_shared(dir: &Path) -> Result<OpenStagingRead> {
@@ -417,8 +449,7 @@ impl StagingDir {
         let lock_path = dir.join(".lock");
         let lock = FileLock::try_lock_shared(&lock_path)
             .map_err(|e| map_lock_err(dir, &lock_path, e))?;
-        let pending_path = dir.join("rollback").join("pending.json");
-        if pending_path.exists() {
+        if check_rollback_pending(dir)?.is_some() {
             return Err(Error::Format(format!(
                 "extent: REFUSED: invalid extent '{}': interrupted step pending rollback",
                 dir.display()
@@ -463,9 +494,7 @@ impl StagingDir {
         let lock = FileLock::try_lock_exclusive(&lock_path)
             .map_err(|e| map_lock_err(dir, &lock_path, e))?;
         let mut recovered_msg = None;
-        let rb_dir = dir.join("rollback");
-        let pending_path = rb_dir.join("pending.json");
-        if pending_path.exists() {
+        if let Some((rb_dir, pending_path)) = check_rollback_pending(dir)? {
             let mut pf = open_nofollow_regular(&pending_path)?;
             let mut ptext = String::new();
             std::io::Read::read_to_string(&mut pf, &mut ptext)
@@ -494,13 +523,10 @@ impl StagingDir {
                 )));
             }
             let restored_name = format!("weights.gen-{}.safetensors", pending.from_gen);
-            let mut bytes = Vec::new();
             std::io::Seek::seek(&mut rwf, std::io::SeekFrom::Start(0))
                 .map_err(|e| Error::Io(format!("rollback seek: {e}")))?;
-            std::io::Read::read_to_end(&mut rwf, &mut bytes)
-                .map_err(|e| Error::Io(format!("rollback read: {e}")))?;
+            atomic_write_reader(dir, &restored_name, &mut rwf)?;
             drop(rwf);
-            atomic_write_file(dir, &restored_name, &bytes)?;
 
             let restored_optim = if let Some(ref opt_file) = pending.optim_file {
                 let want_opt_sha = pending.optim_sha256.as_deref().ok_or_else(|| {
@@ -525,14 +551,11 @@ impl StagingDir {
                         "extent: FATAL: rollback verification failed (optim sha256 {got_opt_sha} != {want_opt_sha}); staging left locked for manual recovery"
                     )));
                 }
-                let mut obytes = Vec::new();
                 std::io::Seek::seek(&mut rof, std::io::SeekFrom::Start(0))
                     .map_err(|e| Error::Io(format!("rollback optim seek: {e}")))?;
-                std::io::Read::read_to_end(&mut rof, &mut obytes)
-                    .map_err(|e| Error::Io(format!("rollback optim read: {e}")))?;
-                drop(rof);
                 let out_name = format!("optim.gen-{}.safetensors", pending.from_gen);
-                atomic_write_file(dir, &out_name, &obytes)?;
+                atomic_write_reader(dir, &out_name, &mut rof)?;
+                drop(rof);
                 Some((out_name, want_opt_sha.to_owned()))
             } else {
                 None
@@ -548,12 +571,28 @@ impl StagingDir {
             manifest.generation = pending.from_gen;
             manifest.weights_file = restored_name;
             manifest.weights_sha256 = pending.weights_sha256;
-            if let Some((oname, osha)) = restored_optim {
-                manifest.optim_file = Some(oname);
-                manifest.optim_sha256 = Some(osha);
+            match restored_optim {
+                Some((oname, osha)) => {
+                    manifest.optim_file = Some(oname);
+                    manifest.optim_sha256 = Some(osha);
+                }
+                None => {
+                    manifest.optim_file = None;
+                    manifest.optim_sha256 = None;
+                }
             }
             atomic_write_file(dir, "manifest.json", manifest.to_json().as_bytes())?;
-            let _ = std::fs::remove_file(&pending_path);
+            std::fs::remove_file(&pending_path).map_err(|e| {
+                Error::Io(format!(
+                    "extent rollback remove {}: {e}",
+                    pending_path.display()
+                ))
+            })?;
+            let rb_fd = File::open(&rb_dir)
+                .map_err(|e| Error::Io(format!("extent rollback open dir {}: {e}", rb_dir.display())))?;
+            rb_fd
+                .sync_all()
+                .map_err(|e| Error::Io(format!("extent rollback dir fsync {}: {e}", rb_dir.display())))?;
             recovered_msg = Some(format!(
                 "extent: recovered interrupted step from rollback gen-{}",
                 pending.from_gen

@@ -536,6 +536,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 f32_residual,
                 attn,
                 offload_flag: offload_flag_seen.as_deref(),
+                has_extents: !extent_args.is_empty(),
             },
             listener,
             loading,
@@ -545,17 +546,29 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if explicit.low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
-    // MTP blocks are only loaded when MTP can run (`--mtp 0` / `--no-mtp` and `--draft-model` disable it).
-    let skip_mtp = cfg.paged_kv || cfg.mtp_draft_k == Some(0) || draft_path.is_some() || cfg.draft_head.is_some();
-    let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
+    let extra_fds = (offload.ple_shards().len()
+        + offload.engram_shards().len()
+        + mmproj.len()
+        + usize::from(cfg.mtp_model.is_some())) as u64;
+    let est_core_fds = rustymetal::extent::estimate_core_fds(path, extra_fds);
+    rustymetal::extent::precheck_extent_paths_and_fds(&extent_args, est_core_fds, None)?;
+    // MTP blocks are only loaded when MTP can run (`--mtp 0` / `--no-mtp`, `--draft-model`, or `--extent*` disable it).
+    let skip_mtp = cfg.paged_kv
+        || cfg.mtp_draft_k == Some(0)
+        || draft_path.is_some()
+        || cfg.draft_head.is_some()
+        || !extent_args.is_empty();
+    let (tok, mut model, core_fds) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustymetal::gguf::Gguf::open_with_offload(path, device, &offload)?;
         g.check_arch()?;
+        let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
         (
             Tokenizer::from_gguf(&g)?,
             g.load_model_with_offload(
                 rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
                 &offload,
             )?,
+            gguf_fds,
         )
     } else {
         if f32_residual {
@@ -564,7 +577,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if !offload.is_default() {
             return Err(Error::Unsupported("offload flags apply to .gguf files only".into()));
         }
-        (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
+        (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?, est_core_fds)
     };
     cli::apply_loop_passes_cli(&mut model, cfg.loop_passes);
     if let Some(ref mp) = cfg.mtp_model {
@@ -581,7 +594,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             &mut cfg,
         )?;
     }
-    let _ext = rustymetal::serve::extent::attach_extents_to_serve(&mut model, path, &extent_args, &mut cfg, 1)?;
+    let _ext = rustymetal::serve::extent::attach_extents_to_serve(&mut model, path, &extent_args, &mut cfg, core_fds)?;
     let model_id = cli::build_model_id(path, &cfg, &mmproj, model.wsp_patch_digest());
     if cfg.lora.len() == 1 && !cfg.lora_init_without_apply && cfg.lora[0].scale == 1.0 && has_modules_to_save(&cfg.lora[0].path) {
         // modules_to_save replaces base weights: only attachable globally (no per-request selection).

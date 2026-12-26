@@ -136,7 +136,7 @@ pub fn carve_and_load_misses_lba<P: SharedComponentPlanes>(
             }
             let aspec = arenas[c_idx].spec();
             let resolved = src.resolve_expert(ek.expert).ok_or(MoeStoreError::ArithmeticOverflow)?;
-            if resolved.spec != aspec || !resolved.spec.validate() {
+            if !resolved.spec.arena_compatible(&aspec) || !resolved.spec.validate() {
                 return Err(MoeStoreError::ComponentStrideMismatch {
                     expected_qs: aspec.arena_qs_expert_bytes, expected_meta: aspec.arena_meta_expert_bytes,
                 });

@@ -10,6 +10,7 @@
 pub mod cli;
 pub mod format;
 pub mod mount;
+mod mount_io;
 pub mod preflight;
 pub mod staging;
 
@@ -22,7 +23,7 @@ pub use format::{
 };
 pub use mount::{
     MountedExtentInfo, MountedExtentSummary, MountedExtents, StagingFingerprintInfo,
-    mount_extents_onto_model,
+    estimate_core_fds, mount_extents_onto_model, precheck_extent_paths_and_fds,
 };
 pub use preflight::{
     ExtentFdAccounting, ExtentMemoryInputs, ExtentTrainingInputs, check_nofile_budget,

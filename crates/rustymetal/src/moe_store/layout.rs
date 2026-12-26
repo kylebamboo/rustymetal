@@ -93,6 +93,15 @@ impl ComponentSpec {
         ComponentPoolKey { format: self.format, rows: self.rows, cols: self.cols }
     }
 
+    /// True when `self` and `other` share identical resident arena geometry (`pool_key`,
+    /// `arena_qs_expert_bytes`, `arena_meta_expert_bytes`), even if on-disk `raw_expert_bytes`
+    /// differs due to `from_dense_cast`.
+    pub fn arena_compatible(&self, other: &Self) -> bool {
+        self.pool_key() == other.pool_key()
+            && self.arena_qs_expert_bytes == other.arena_qs_expert_bytes
+            && self.arena_meta_expert_bytes == other.arena_meta_expert_bytes
+    }
+
     /// 3-way validation: verbatim (`qs == raw && meta == 0`, or dense float cast), repacked-interleaved
     /// (`qs > 0 && meta == 0`), or repacked-split (`qs > 0 && meta > 0`).
     pub fn validate(&self) -> bool {
@@ -267,11 +276,15 @@ impl ComponentSource {
         self.resolve_expert(expert).map(|r| r.file_offset)
     }
 
-    pub fn append_extent_segment(&mut self, seg: VirtualExpertSegment) -> Result<(), MoeStoreError> {
+    pub fn validate_append_extent_segment(
+        &self,
+        seg: &VirtualExpertSegment,
+        expected_start_override: Option<usize>,
+    ) -> Result<(), MoeStoreError> {
         if seg.expert_count == 0 || !seg.spec.validate() {
             return Err(MoeStoreError::InvalidComponentBytes);
         }
-        if seg.spec != self.spec {
+        if !seg.spec.arena_compatible(&self.spec) {
             return Err(MoeStoreError::ComponentStrideMismatch {
                 expected_qs: self.spec.arena_qs_expert_bytes,
                 expected_meta: self.spec.arena_meta_expert_bytes,
@@ -284,7 +297,11 @@ impl ComponentSource {
         if end > crate::moe::MAX_EXPERTS || end > usize::from(u16::MAX) {
             return Err(MoeStoreError::ArithmeticOverflow);
         }
-        if let Some(last) = self.extent_segments.last() {
+        if let Some(expected_start) = expected_start_override {
+            if seg.expert_start != expected_start {
+                return Err(MoeStoreError::InvalidComponentBytes);
+            }
+        } else if let Some(last) = self.extent_segments.last() {
             let expected_start = last
                 .expert_start
                 .checked_add(last.expert_count)
@@ -293,6 +310,11 @@ impl ComponentSource {
                 return Err(MoeStoreError::InvalidComponentBytes);
             }
         }
+        Ok(())
+    }
+
+    pub fn append_extent_segment(&mut self, seg: VirtualExpertSegment) -> Result<(), MoeStoreError> {
+        self.validate_append_extent_segment(&seg, None)?;
         self.extent_segments.push(seg);
         Ok(())
     }
@@ -322,13 +344,17 @@ impl PhysicalMoeLayerDesc {
     }
 
     pub fn aligned_bank_bytes(&self) -> Option<u64> {
+        self.aligned_bank_bytes_for(self.num_experts)
+    }
+
+    pub fn aligned_bank_bytes_for(&self, num_experts: usize) -> Option<u64> {
         let mut off = 0_usize;
         for c in &self.components {
             off = off.checked_next_multiple_of(METAL_BUFFER_OFFSET_ALIGN)?;
-            off = off.checked_add(self.num_experts.checked_mul(c.spec.arena_qs_expert_bytes)?)?;
+            off = off.checked_add(num_experts.checked_mul(c.spec.arena_qs_expert_bytes)?)?;
             if c.spec.arena_meta_expert_bytes > 0 {
                 off = off.checked_next_multiple_of(METAL_BUFFER_OFFSET_ALIGN)?;
-                off = off.checked_add(self.num_experts.checked_mul(c.spec.arena_meta_expert_bytes)?)?;
+                off = off.checked_add(num_experts.checked_mul(c.spec.arena_meta_expert_bytes)?)?;
             }
         }
         u64::try_from(off).ok()

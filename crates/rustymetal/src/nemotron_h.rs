@@ -122,7 +122,7 @@ impl NhMoe {
     pub fn forward(&self, h: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         let (rows, d) = (h.shape()[0], h.shape()[1]);
         let dt = h.dtype();
-        let logits = self.router.forward_with(h, mm)?;
+        let logits = crate::moe::split::router_forward_with(&self.router, h, mm)?;
         let cfg = V3RoutingConfig { sigmoid_routing: true, routed_scaling_factor: self.scale, n_group: 1, topk_group: 1 };
         let (idx, w) = route_v3(&logits, self.top_k, self.norm_topk_prob, &cfg, Some(&self.exp_probs_b), dt)?;
         // the shared expert reads the block input; the routed experts the latent when there is one

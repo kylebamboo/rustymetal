@@ -266,15 +266,25 @@ fn validate_tensor_decl(
             kind.expected_ndim()
         ));
     }
+    if dims.contains(&0) {
+        return Err(format!("tensor {name:?} has zero dimension in {dims:?}"));
+    }
     if dims.last().copied() != Some(delta_e) {
         return Err(format!(
             "tensor {name:?} outer dim {:?} != experts_added_per_layer {delta_e} at layer {layer}",
             dims.last()
         ));
     }
-    if kind.is_f32_control() && ty != GgmlType::F32 {
+    if kind.is_f32_control() {
+        if ty != GgmlType::F32 {
+            return Err(format!(
+                "control tensor {name:?} must be F32, got {}",
+                ty.name()
+            ));
+        }
+    } else if crate::offload::OffloadWeightFormat::from_ggml_type(ty).is_none() {
         return Err(format!(
-            "control tensor {name:?} must be F32, got {}",
+            "expert tensor {name:?} has unsupported dtype {}",
             ty.name()
         ));
     }
@@ -343,7 +353,12 @@ pub fn write_extent_gguf(
         if kind.is_f32_control() {
             check_f32_bytes_finite(&t.name, &t.bytes).map_err(|r| invalid_extent(path, r))?;
         }
-        per_layer_kinds.entry(layer).or_default().insert(kind);
+        if !per_layer_kinds.entry(layer).or_default().insert(kind) {
+            return Err(invalid_extent(
+                path,
+                format!("duplicate tensor {:?} for layer {layer}", t.name),
+            ));
+        }
         specs.push(spec);
     }
     for &l in &meta.target_layers {
@@ -358,6 +373,21 @@ pub fn write_extent_gguf(
             return Err(invalid_extent(
                 path,
                 format!("missing required blk.{l}.ffn_down_exps.extent.weight"),
+            ));
+        }
+        let has_gu = kinds.is_some_and(|s| s.contains(&ExtentTensorKind::GateUpExps));
+        let has_up = kinds.is_some_and(|s| s.contains(&ExtentTensorKind::UpExps));
+        let has_gate = kinds.is_some_and(|s| s.contains(&ExtentTensorKind::GateExps));
+        if has_gu == has_up {
+            return Err(invalid_extent(
+                path,
+                format!("layer {l} must provide exactly one of ffn_gate_up_exps or ffn_up_exps"),
+            ));
+        }
+        if has_gu && has_gate {
+            return Err(invalid_extent(
+                path,
+                format!("layer {l} cannot provide both ffn_gate_up_exps and ffn_gate_exps"),
             ));
         }
     }
@@ -417,7 +447,10 @@ pub fn write_extent_gguf(
     }
     writer.finish()?;
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -551,7 +584,12 @@ pub fn inspect_extent_gguf(path: &Path) -> Result<ParsedExtentHeader> {
             read_exact_at_file(&mut f, file_offset, &mut scratch, path)?;
             check_f32_bytes_finite(&t.name, &scratch).map_err(|r| invalid_extent(path, r))?;
         }
-        per_layer_kinds.entry(layer).or_default().insert(kind);
+        if !per_layer_kinds.entry(layer).or_default().insert(kind) {
+            return Err(invalid_extent(
+                path,
+                format!("duplicate tensor {:?} for layer {layer}", t.name),
+            ));
+        }
         tensors.push(ParsedExtentTensor {
             name: t.name.clone(),
             layer,
@@ -574,6 +612,21 @@ pub fn inspect_extent_gguf(path: &Path) -> Result<ParsedExtentHeader> {
             return Err(invalid_extent(
                 path,
                 format!("missing required blk.{l}.ffn_down_exps.extent.weight"),
+            ));
+        }
+        let has_gu = kinds.is_some_and(|s| s.contains(&ExtentTensorKind::GateUpExps));
+        let has_up = kinds.is_some_and(|s| s.contains(&ExtentTensorKind::UpExps));
+        let has_gate = kinds.is_some_and(|s| s.contains(&ExtentTensorKind::GateExps));
+        if has_gu == has_up {
+            return Err(invalid_extent(
+                path,
+                format!("layer {l} must provide exactly one of ffn_gate_up_exps or ffn_up_exps"),
+            ));
+        }
+        if has_gu && has_gate {
+            return Err(invalid_extent(
+                path,
+                format!("layer {l} cannot provide both ffn_gate_up_exps and ffn_gate_exps"),
             ));
         }
     }

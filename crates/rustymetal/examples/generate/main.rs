@@ -151,19 +151,28 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         std::process::exit(2);
     }
 
+    let extra_fds = (parsed.offload.ple_shards().len()
+        + parsed.offload.engram_shards().len()
+        + parsed.mmproj.len()
+        + usize::from(parsed.mtp_model.is_some())) as u64;
+    let est_core_fds = rustymetal::extent::estimate_core_fds(dir, extra_fds);
+    rustymetal::extent::precheck_extent_paths_and_fds(&parsed.extents, est_core_fds, None)?;
+
     let t0 = Instant::now();
     if parsed.low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
-    let (tok, mut model) = if dir.extension().is_some_and(|e| e == "gguf") {
+    let (tok, mut model, core_fds) = if dir.extension().is_some_and(|e| e == "gguf") {
         let g = rustymetal::gguf::Gguf::open_with_offload(dir, device, &parsed.offload)?;
         g.check_arch()?;
+        let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
         (
             Tokenizer::from_gguf(&g)?,
             g.load_model_with_offload(
                 rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
                 &parsed.offload,
             )?,
+            gguf_fds,
         )
     } else {
         if f32_residual {
@@ -172,7 +181,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if !parsed.offload.is_default() {
             return Err(Error::Unsupported("offload flags apply to .gguf files only".into()));
         }
-        (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
+        (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?, est_core_fds)
     };
     if let Some(passes) = parsed.loop_passes
         && let Err(e) = model.set_loop_passes(passes)
@@ -197,7 +206,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     let _mounted_extents = if !parsed.extents.is_empty() {
         let mounted = rustymetal::extent::mount_extents_onto_model(
-            &mut model, dir, &parsed.extents, 1, None,
+            &mut model, dir, &parsed.extents, core_fds, None,
         )?;
         for w in &mounted.warnings {
             eprintln!("{w}");
