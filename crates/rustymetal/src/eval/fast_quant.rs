@@ -17,13 +17,12 @@ use std::sync::Arc;
 /// Formats backed by fused `t1_gguf_mm{32,64}_<fmt>_<dt>` shaders in `gguf_mm_t1.metal`.
 pub(crate) const fn supports_t1_fused_gguf(fmt: GgufFormat) -> bool {
     use GgufFormat as F;
-    matches!(
-        fmt,
+    match fmt {
         F::Q8_0 | F::Q4K | F::Q6K | F::Q4_0 | F::Q4_1 | F::Q5_0 | F::Q5_1 | F::Q2K | F::Q3K | F::Q5K
-            | F::IQ4NL | F::IQ4XS | F::IQ2XXS | F::IQ2XS | F::IQ2S | F::IQ3XXS | F::IQ3S
-            | F::IQ1S | F::IQ1M
-            | F::MXFP4 | F::NVFP4 | F::Q1_0 | F::Q2_0 | F::PTQ1_0
-    )
+        | F::IQ4NL | F::IQ4XS | F::IQ2XXS | F::IQ2XS | F::IQ2S | F::IQ3XXS | F::IQ3S
+        | F::IQ1S | F::IQ1M | F::TQ1_0 | F::TQ2_0
+        | F::MXFP4 | F::NVFP4 | F::Q1_0 | F::Q2_0 | F::PTQ1_0 => true,
+    }
 }
 
 struct T1GgufParams {
@@ -542,15 +541,18 @@ mod tests {
     use reference::gguf::GgufFormat;
 
     #[test]
-    fn iq1_t1_shape_and_simdgroup_fallback() {
-        for fmt in [GgufFormat::IQ1S, GgufFormat::IQ1M] {
-            let mut p = MatmulParams { m: 16, k: 256, ..Default::default() };
+    fn iq1_and_tq_t1_shape_and_simdgroup_fallback() {
+        for fmt in [GgufFormat::IQ1S, GgufFormat::IQ1M, GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
+            assert!(super::il_kernel(fmt).is_none());
+            let p = MatmulParams { m: 16, k: 256, ..Default::default() };
             assert!(super::can_encode_t1_gguf(fmt, &p, true, true));
             assert!(!super::can_encode_t1_gguf(fmt, &p, true, false));
             assert!(super::can_encode_t1_gguf(fmt, &p, false, false));
-            p.k = 255;
-            assert!(!super::can_encode_t1_gguf(fmt, &p, true, true));
-            assert!(!super::can_encode_t1_gguf(fmt, &p, false, true));
+            for invalid in [MatmulParams { m: 0, ..p }, MatmulParams { k: 0, ..p },
+                MatmulParams { k: 16, ..p }, MatmulParams { k: 255, ..p }] {
+                assert!(!super::can_encode_t1_gguf(fmt, &invalid, true, true));
+                assert!(!super::can_encode_t1_gguf(fmt, &invalid, false, true));
+            }
         }
     }
 
@@ -624,7 +626,7 @@ mod tests {
             other => panic!("expected verbatim CPU Unsupported error, got {other:?}"),
         }
 
-        // Direct builder refuses invalid shape, dtype, device, and format with verbatim string.
+        // Direct builder refuses invalid shape, dtype and device with verbatim string.
         const WANT: &str = "fast_gguf_matmul_add: shape/dtype/device unsupported";
         let x_gpu = Array::from_slice(&vec![1.0f32; k], &[1, k], Device::Gpu).unwrap();
         let r_gpu = Array::from_slice(&vec![0.5f32; n], &[1, n], Device::Gpu).unwrap();
@@ -633,9 +635,12 @@ mod tests {
         let r_bad_shape = Array::from_slice(&vec![0.5f32; n + 1], &[1, n + 1], Device::Gpu).unwrap();
         let r_f16 = r_gpu.try_astype(Dtype::F16).unwrap();
         let x_u32 = Array::from_indices(&vec![1u32; k], &[1, k], Device::Gpu).unwrap();
-        let raw_tq = vec![0u8; n * GgufFormat::TQ2_0.block_bytes()];
-        let w_tq = GgufWeight::from_blocks(&raw_tq, GgufFormat::TQ2_0, &[n, 256], Device::Gpu).unwrap();
-        let x_256 = Array::from_slice(&vec![1.0f32; 256], &[1, 256], Device::Gpu).unwrap();
+        let x_256 = Array::from_slice(&[1.0f32; 256], &[1, 256], Device::Gpu).unwrap();
+        for fmt in [GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
+            let raw_tq = vec![0u8; n * fmt.block_bytes()];
+            let w_tq = GgufWeight::from_blocks(&raw_tq, fmt, &[n, 256], Device::Gpu).unwrap();
+            assert!(x_256.try_fast_gguf_matmul_add(&w_tq, &r_gpu).is_ok(), "{fmt:?}");
+        }
         for err in [
             x_cpu.try_fast_gguf_matmul_add(&wc, &r_cpu).unwrap_err(),
             x_gpu.try_fast_gguf_matmul_add(&wg, &r_cpu).unwrap_err(),
@@ -643,7 +648,6 @@ mod tests {
             x_gpu.try_fast_gguf_matmul_add(&wg, &r_bad_shape).unwrap_err(),
             x_gpu.try_fast_gguf_matmul_add(&wg, &r_f16).unwrap_err(),
             x_u32.try_fast_gguf_matmul_add(&wg, &r_gpu).unwrap_err(),
-            x_256.try_fast_gguf_matmul_add(&w_tq, &r_gpu).unwrap_err(),
         ] {
             match err {
                 crate::Error::InvalidArgument(msg) => assert_eq!(msg, WANT),
@@ -697,20 +701,15 @@ mod tests {
                 assert_eq!(spec.bm, want_bm);
             }
         }
-        // Unsupported format falls back without bucket scratch for QMV-only prims.
-        let (out_u, ins_u) = mk_inputs(32, 8, 32, 256);
-        for cap in [false, true] {
-            assert!(
-                crate::moe::bucket_spec(
-                    Prim::FastGatherGgufAct { fmt: GgufFormat::TQ2_0, is_geglu: false },
-                    &out_u,
-                    &ins_u,
-                    cap,
-                    crate::T1Thresholds::DEFAULT,
-                )
-                .unwrap()
-                .is_none()
-            );
+        for fmt in [GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
+            let prim = Prim::FastGatherGgufAct { fmt, is_geglu: false };
+            for cap in [false, true] {
+                for (k, supported) in [(16, false), (256, true)] {
+                    let (out, ins) = mk_inputs(32, 8, 32, k);
+                    let spec = crate::moe::bucket_spec(prim, &out, &ins, cap, crate::T1Thresholds::DEFAULT).unwrap();
+                    assert_eq!(spec.is_some(), supported, "{fmt:?} K={k} simdgroup={cap}");
+                }
+            }
         }
 
         // FastGatherGgufMatmul(Q4_0): unbucketed & sparse MTP -> None; sparse bucketed (rows <= e*4) -> Some

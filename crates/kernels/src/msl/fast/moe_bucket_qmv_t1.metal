@@ -242,6 +242,18 @@ struct T1BucketActDecode<T1GgufIQ1<TAG>> {
     static inline float4 deq(uint w, uint e, typename F::Meta m) { return F::deq4(w, e, m); }
 };
 
+// The four-row ternary gate/up loop spills lane registers for F32 on M3 Ultra.
+template <uint TAG>
+struct T1BucketActDecode<T1GgufTQ<TAG>> {
+    typedef T1GgufTQ<TAG> F;
+    static constant constexpr uint ROW_CHUNK = 2u;
+
+    static inline float4 deq(uint w, uint e, typename F::Meta m) {
+        const uint4 codes = (uint4(w >> (2u * e)) >> uint4(0u, 2u, 4u, 6u)) & 3u;
+        return float4(int4(codes) - 1) * m.a;
+    }
+};
+
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_bucket_qmv_act(
     device const T*               X      [[buffer(0)]],
@@ -469,3 +481,5 @@ RX_T1_MOE_BQMV_FMT(nvfp4, T1GgufNVFP4)
 RX_T1_MOE_BQMV_FMT(q1_0, T1GgufQ1_0)
 RX_T1_MOE_BQMV_FMT(q2_0, T1GgufQ2_0)
 RX_T1_MOE_BQMV_FMT(ptq1_0, T1GgufPTQ1_0)
+RX_T1_MOE_BQMV_FMT(tq1_0,  T1GgufTQ1_0)
+RX_T1_MOE_BQMV_FMT(tq2_0,  T1GgufTQ2_0)

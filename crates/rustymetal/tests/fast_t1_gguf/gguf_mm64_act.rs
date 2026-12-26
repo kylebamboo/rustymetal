@@ -8,7 +8,7 @@ use rustymetal::gguf::GgmlType;
 use rustymetal::nn::{Linear, Mlp, Projections};
 use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight, MatmulImpl};
 
-fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &str) {
+pub(super) fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
     for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
         assert!(g.is_finite(), "{label}[{i}]: non-finite got={g} (want={w})");
@@ -20,7 +20,7 @@ fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &st
     }
 }
 
-fn nan_poisoned_2d(vals: &[f32], m: usize, k: usize, r_off: usize, c_off: usize, dt: Dtype) -> Array {
+pub(super) fn nan_poisoned_2d(vals: &[f32], m: usize, k: usize, r_off: usize, c_off: usize, dt: Dtype) -> Array {
     let mp = m + r_off + 3;
     let kp = k + c_off + 5;
     let mut buf = vec![f32::NAN; mp * kp];
@@ -42,6 +42,9 @@ fn nan_poisoned_2d(vals: &[f32], m: usize, k: usize, r_off: usize, c_off: usize,
 fn raw_blocks_any(fmt: GgufFormat, ty: GgmlType, w_f32: &[f32], n: usize, k: usize) -> Vec<u8> {
     if matches!(fmt, GgufFormat::IQ1S | GgufFormat::IQ1M) {
         return super::iq1_blocks::iq1_blocks(fmt, n * (k / 256), 0x64ac_7121);
+    }
+    if super::tq_blocks::FORMATS.contains(&fmt) {
+        return super::tq_blocks::blocks(fmt, n * (k / 256), 0x64ac_7e21);
     }
     if let Ok(raw) = rustymetal::gguf_quantize::encode(ty, w_f32, k, 1, None) {
         return raw;
@@ -76,7 +79,7 @@ fn raw_blocks_any(fmt: GgufFormat, ty: GgmlType, w_f32: &[f32], n: usize, k: usi
     out
 }
 
-fn exact_act(x: &Array, wg: &GgufWeight, n: usize, is_geglu: bool) -> Vec<f32> {
+pub(super) fn exact_act(x: &Array, wg: &GgufWeight, n: usize, is_geglu: bool) -> Vec<f32> {
     let gu = x.try_gguf_matmul(wg).unwrap().try_astype(Dtype::F32).unwrap();
     let g = gu.try_slice(-1, 0, n).unwrap();
     let u = gu.try_slice(-1, n, 2 * n).unwrap();
@@ -88,7 +91,7 @@ fn exact_act(x: &Array, wg: &GgufWeight, n: usize, is_geglu: bool) -> Vec<f32> {
     y.to_vec().unwrap()
 }
 
-const T1_FORMATS: [(GgufFormat, GgmlType); 24] = [
+const T1_FORMATS: [(GgufFormat, GgmlType); 26] = [
     (GgufFormat::Q8_0, GgmlType::Q8_0),
     (GgufFormat::Q4K, GgmlType::Q4_K),
     (GgufFormat::Q6K, GgmlType::Q6_K),
@@ -113,6 +116,8 @@ const T1_FORMATS: [(GgufFormat, GgmlType); 24] = [
     (GgufFormat::Q1_0, GgmlType::Q1_0),
     (GgufFormat::Q2_0, GgmlType::Q2_0),
     (GgufFormat::PTQ1_0, GgmlType::PTQ1_0),
+    (GgufFormat::TQ1_0, GgmlType::TQ1_0),
+    (GgufFormat::TQ2_0, GgmlType::TQ2_0),
 ];
 
 #[test]
@@ -283,19 +288,15 @@ fn t1_gguf_mm64_act_all_formats_tails_and_determinism() {
     let wc_q8 = GgufWeight::from_blocks(&raw_q8, GgufFormat::Q8_0, &[64, 64], Device::Cpu).unwrap();
     let raw_odd = raw_blocks_any(GgufFormat::Q8_0, GgmlType::Q8_0, &w_base[..33 * 64], 33, 64);
     let wg_odd = GgufWeight::from_blocks(&raw_odd, GgufFormat::Q8_0, &[33, 64], Device::Gpu).unwrap();
-    let raw_tq = vec![0u8; 16 * GgufFormat::TQ2_0.block_bytes()];
-    let wg_tq = GgufWeight::from_blocks(&raw_tq, GgufFormat::TQ2_0, &[16, 256], Device::Gpu).unwrap();
 
     let x_cpu = Array::from_slice(&vec![0.1f32; 64 * 64], &[64, 64], Device::Cpu).unwrap();
     let x_gpu = Array::from_slice(&vec![0.1f32; 64 * 64], &[64, 64], Device::Gpu).unwrap();
     let x_zero = Array::from_slice(&[], &[0, 64], Device::Gpu).unwrap();
-    let x_256 = Array::from_slice(&vec![0.1f32; 64 * 256], &[64, 256], Device::Gpu).unwrap();
     for err in [
         x_cpu.try_fast_gguf_act(&wc_q8, false).unwrap_err(),
         x_gpu.try_fast_gguf_act(&wc_q8, false).unwrap_err(),
         x_gpu.try_fast_gguf_act(&wg_odd, false).unwrap_err(),
         x_zero.try_fast_gguf_act(&wg_q8, false).unwrap_err(),
-        x_256.try_fast_gguf_act(&wg_tq, false).unwrap_err(),
     ] {
         match err {
             rustymetal::Error::InvalidArgument(msg) => assert_eq!(msg, WANT_ERR),

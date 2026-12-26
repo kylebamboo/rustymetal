@@ -557,6 +557,8 @@ RX_T1_MOE_GGUF_INST(nvfp4, T1GgufNVFP4)
 RX_T1_MOE_GGUF_INST(q1_0, T1GgufQ1_0)
 RX_T1_MOE_GGUF_INST(q2_0, T1GgufQ2_0)
 RX_T1_MOE_GGUF_INST(ptq1_0, T1GgufPTQ1_0)
+RX_T1_MOE_GGUF_INST(tq1_0,  T1GgufTQ1_0)
+RX_T1_MOE_GGUF_INST(tq2_0,  T1GgufTQ2_0)
 
 #define RX_T1_MOE_DENSE_INST(TAG, IN_T, OUT_T)                                                     \
     template [[host_name("t1_moe_dense_mm64_" #TAG)]]                                              \

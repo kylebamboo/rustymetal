@@ -504,18 +504,17 @@ fn iq1_and_ternary_match_pinned_reference_dequantize() {
     }
 }
 
-/// The T1 fast matmul (`try_fast_gguf_matmul`) on the ternary formats falls back to
-/// the exact T2 kernels: bit-identical for decode and prefill row counts.
+/// Fast ternary matmul on CPU uses Exact for decode and prefill row counts.
 #[test]
-fn fast_matmul_falls_back_exactly_for_ternary() {
+fn fast_cpu_matmul_falls_back_exactly_for_ternary() {
     let mut r = Rng::new(31);
     for fmt in [GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
         let (n, k) = (40, 512);
         let raw = crate::blocks::blocks(fmt, &mut r, n * k / 256, false);
-        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
+        let w = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Cpu).unwrap();
         for m in [1usize, 9, 40] {
             let xv: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
-            let x = Array::from_slice(&xv, &[m, k], Device::Gpu).unwrap();
+            let x = Array::from_slice(&xv, &[m, k], Device::Cpu).unwrap();
             let fast = x.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap();
             assert_eq!(fast, x.try_gguf_matmul(&w).unwrap().to_bits().unwrap(), "{fmt:?} m={m}");
         }

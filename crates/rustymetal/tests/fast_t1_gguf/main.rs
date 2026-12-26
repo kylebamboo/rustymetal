@@ -14,3 +14,6 @@ mod iq1;
 mod iq1_blocks;
 mod mm_6kib;
 mod norm;
+mod tq;
+#[path = "../support/tq.rs"]
+mod tq_blocks;

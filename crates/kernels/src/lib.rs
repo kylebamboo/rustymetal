@@ -644,17 +644,7 @@ mod tests {
             (Domain::FastM5Tensor, "t1_m5_dense_mm64_nn_f16"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
-        let ctx1 = Context::new().unwrap();
-        let mut active_probes = 0usize;
-        for &(dom, k) in probes {
-            assert_eq!(Domain::for_kernel(k), dom, "domain routing for {k}");
-            if dom.is_metal4() && !ctx1.caps.metal4 {
-                continue;
-            }
-            let _ = ctx1.pipeline(k).unwrap();
-            active_probes += 1;
-        }
-        for &(dom, k) in &[
+        let additional_probes = [
             (Domain::FastGguf, "t1_gguf_qmv_m1_add_q8_0_f32"),
             (Domain::FastGguf, "t1_gguf_q40_qmv_nr3_sg4_f32"),
             (Domain::FastGguf, "t1_gguf_q40_qmv_add_nr3_sg4_f32"),
@@ -670,16 +660,31 @@ mod tests {
             (Domain::FastMoe, "t1_moe_gguf_mm16_perm_iq1_s_bf16"),
             (Domain::FastMoe, "t1_moe_gguf_qmv_iq1_m_f32"),
             (Domain::FastMoe, "t1_moe_gguf_bucket_qmv_iq1_s_f16"),
+            (Domain::FastGguf, "t1_gguf_mm32_tq1_0_f32"),
+            (Domain::FastGguf, "t1_gguf_mm64_tq2_0_f16"),
+            (Domain::FastGguf, "t1_gguf_qmv_m1_tq1_0_bf16"),
+            (Domain::FastMoe, "t1_moe_gguf_mm64_tq1_0_f16"),
+            (Domain::FastMoe, "t1_moe_gguf_mm16_tq2_0_f32"),
+            (Domain::FastMoe, "t1_moe_gguf_mm16_perm_tq1_0_bf16"),
+            (Domain::FastMoe, "t1_moe_gguf_qmv_tq2_0_f32"),
+            (Domain::FastMoe, "t1_moe_gguf_bucket_qmv_tq1_0_f16"),
             (Domain::MoeAndGgufMoe, "moe_bucket_sram"),
-        ] {
+        ];
+        let ctx1 = Context::new().unwrap();
+        let mut active_probes = 0usize;
+        for &(dom, k) in probes.iter().chain(&additional_probes) {
             assert_eq!(Domain::for_kernel(k), dom, "domain routing for {k}");
+            if dom.is_metal4() && !ctx1.caps.metal4 {
+                continue;
+            }
             let _ = ctx1.pipeline(k).unwrap();
+            active_probes += 1;
         }
         ctx1.flush_binary_archive();
         let (h0, _) = ctx1.binary_archive_stats();
 
         let ctx2 = Context::new().unwrap();
-        for &(dom, k) in probes {
+        for &(dom, k) in probes.iter().chain(&additional_probes) {
             if dom.is_metal4() && !ctx2.caps.metal4 {
                 continue;
             }

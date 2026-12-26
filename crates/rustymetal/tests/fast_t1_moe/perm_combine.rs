@@ -24,9 +24,9 @@ use rustymetal::moe::{Experts, SharedExpert, SparseMoe, V3RoutingConfig};
 use rustymetal::nn::{Linear, Mlp, Projections};
 use rustymetal::{Array, Device, GgufFormat, GgufWeight, MatmulImpl};
 
-const GGUF_FORMATS: [&str; 24] = [
+const GGUF_FORMATS: [&str; 26] = [
     "q8_0", "q4_k", "q6_k", "q4_0", "q4_1", "q5_0", "q5_1", "q2_k", "q3_k", "q5_k", "iq4_nl", "iq4_xs",
-    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0",
+    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0", "tq1_0", "tq2_0",
 ];
 const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
 
@@ -96,7 +96,7 @@ fn t1_moe_perm_all_pipelines_zero_register_spill_and_sram_budget() {
         checked += 1;
     }
 
-    assert_eq!(checked, 107);
+    assert_eq!(checked, 115);
 }
 
 #[test]

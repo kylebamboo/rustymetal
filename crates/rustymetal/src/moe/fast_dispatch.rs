@@ -651,7 +651,7 @@ mod tests {
         check(&Array::from_slice(&[0.0f32; 192], &[1, 4, 48], Device::Cpu).unwrap(), false);
         check(&Array::from_slice(&[0.0f32; 512], &[1, 64, 8], Device::Cpu).unwrap().try_transpose(&[0, 2, 1]).unwrap(), false);
         assert!(!super::is_moe_q40_decode(&Array::from_slice(&[0.0f32; 64], &[1, 64], Device::Cpu).unwrap(), &w));
-        let xg = Array::from_slice(&[0.0f32; 64], &[1, 1, 64], Device::Gpu).unwrap();
+        let xg = Array::from_slice(&[0.0f32; 48], &[1, 1, 48], Device::Gpu).unwrap();
         let ig = Array::from_indices(&[0u32], &[1, 1], Device::Gpu).unwrap();
         let qg = Array::from_indices(&[0u32; 16], &[1, 1, 16], Device::Gpu).unwrap();
         let bg = Array::from_slice(&[0.0f32], &[1, 1], Device::Gpu).unwrap();

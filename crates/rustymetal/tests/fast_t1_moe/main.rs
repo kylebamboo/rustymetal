@@ -28,3 +28,6 @@ mod rel_sink;
 
 mod mm16_act;
 mod perm_combine;
+mod tq;
+#[path = "../support/tq.rs"]
+mod tq_blocks;

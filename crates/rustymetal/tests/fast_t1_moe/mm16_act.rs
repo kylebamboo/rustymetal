@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 #![deny(unsafe_code)]
 //! Lock 3a (`prefill-s3a-moe-mm16-act`) regression and parity tests:
-//! 1. All `t1_moe_gguf_mm16_*` and `t1_moe_gguf_mm16_act_*` pipelines (24 formats x 3 dtypes)
+//! 1. All `t1_moe_gguf_mm16_*` and `t1_moe_gguf_mm16_act_*` pipelines (26 formats x 3 dtypes)
 //!    report `kernelRegisterSpill == 0` and exact `6,528 B` static threadgroup SRAM
 //!    (`As[16][40] + Bs[64][40] = 6,400 B` unioned with `Cs` + `row_base[16] = 128 B` -> 4 TGs/core).
 //! 2. `t1_moe_gguf_mm16` and `t1_moe_gguf_mm16_act` (SwiGLU & GeGLU) match T2 Exact across:
@@ -22,9 +22,9 @@ use reference::rng::Rng;
 use rustymetal::gguf::GgmlType;
 use rustymetal::{Array, BinaryOp, Device, GgufFormat, GgufWeight, MatmulImpl};
 
-const GGUF_FORMATS: [&str; 24] = [
+const GGUF_FORMATS: [&str; 26] = [
     "q8_0", "q4_k", "q6_k", "q4_0", "q4_1", "q5_0", "q5_1", "q2_k", "q3_k", "q5_k", "iq4_nl", "iq4_xs",
-    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0",
+    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0", "tq1_0", "tq2_0",
 ];
 const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
 
@@ -94,7 +94,7 @@ fn t1_moe_gguf_mm16_and_mm16_act_zero_register_spill_and_sram_budget() {
             }
         }
     }
-    assert_eq!(checked, 2 * 24 * 3);
+    assert_eq!(checked, 2 * 26 * 3);
 }
 
 #[test]

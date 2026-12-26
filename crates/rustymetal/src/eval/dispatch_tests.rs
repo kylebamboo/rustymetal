@@ -248,27 +248,53 @@ fn fast_gguf_qmv_and_mm_determinism_tolerances_and_t2_fallback() {
         }
     }
 
-    // Unsupported T1 format (TQ2_0) returns Ok(0) from fast_quant::try_encode_gpu -> 0-ULP T2 fallback.
-    let (nt, kt) = (8usize, 256usize);
-    let mut raw_tq = Vec::with_capacity(nt * GgufFormat::TQ2_0.block_bytes());
-    for b in 0..nt {
-        for j in 0..64 {
-            raw_tq.push(((b + j) & 0x55) as u8);
+    // Ternary weights take the Fast GPU path and the Exact CPU path.
+    let (nt, kt) = (9usize, 256usize);
+    for fmt in [GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
+        let block_bytes = fmt.block_bytes();
+        let raw: Vec<u8> = (0..nt).flat_map(|b| {
+            (0..block_bytes - 2).map(move |j| (b * 37 + j * 13) as u8)
+                .chain(0x3400u16.to_le_bytes())
+        }).collect();
+        let w_tqg = GgufWeight::from_blocks(&raw, fmt, &[nt, kt], Device::Gpu).unwrap();
+        let w_tqc = GgufWeight::from_blocks(&raw, fmt, &[nt, kt], Device::Cpu).unwrap();
+        let weights = w_tqc.try_dequantize(crate::Dtype::F32).unwrap().to_vec().unwrap();
+        for m in [1usize, 16] {
+            let xv: Vec<f32> = (0..m * kt).map(|_| rng.uniform(-0.5, 0.5)).collect();
+            let xg = Array::from_slice(&xv, &[m, kt], Device::Gpu).unwrap();
+            let xc = Array::from_slice(&xv, &[m, kt], Device::Cpu).unwrap();
+            let exact = xc.try_gguf_matmul(&w_tqc).unwrap();
+            assert_eq!(xc.try_fast_gguf_matmul(&w_tqc).unwrap().to_bits().unwrap(), exact.to_bits().unwrap());
+            let fast = xg.try_fast_gguf_matmul(&w_tqg).unwrap();
+            assert_eq!(fast.to_bits().unwrap(), xg.try_fast_gguf_matmul(&w_tqg).unwrap().to_bits().unwrap());
+            for (i, (g, w)) in fast.to_vec().unwrap().into_iter().zip(exact.to_vec().unwrap()).enumerate() {
+                let lim = if m == 1 {
+                    let col = &weights[i * kt..(i + 1) * kt];
+                    2e-5 * xv.iter().zip(col).map(|(a, b)| (a * b).abs()).sum::<f32>().max(1e-3)
+                } else {
+                    1.5e-2 + 5e-3 * w.abs()
+                };
+                assert!((g - w).abs() <= lim, "{fmt:?} M={m} [{i}]: {g} vs {w} (lim {lim})");
+            }
         }
-        raw_tq.extend_from_slice(&0x3400u16.to_le_bytes()); // f16 0.25
     }
-    let w_tqg = GgufWeight::from_blocks(&raw_tq, GgufFormat::TQ2_0, &[nt, kt], Device::Gpu).unwrap();
-    let w_tqc = GgufWeight::from_blocks(&raw_tq, GgufFormat::TQ2_0, &[nt, kt], Device::Cpu).unwrap();
-    for m in [1usize, 16] {
-        let xv: Vec<f32> = (0..m * kt).map(|_| rng.uniform(-0.5, 0.5)).collect();
-        let xg = Array::from_slice(&xv, &[m, kt], Device::Gpu).unwrap();
-        let xc = Array::from_slice(&xv, &[m, kt], Device::Cpu).unwrap();
-        assert_eq!(
-            xg.try_fast_gguf_matmul(&w_tqg).unwrap().to_bits().unwrap(),
-            xc.try_gguf_matmul(&w_tqc).unwrap().to_bits().unwrap(),
-            "TQ2_0 M={m} must fall back 0-ULP to Exact T2"
-        );
-    }
+}
+
+#[test]
+fn fast_gather_tq_clamped_relu2_rejects_misaligned_k() {
+    use crate::array::Prim;
+    use crate::{Array, Device, Dtype, Error};
+    use reference::gguf::GgufFormat;
+
+    let x = Array::from_slice(&[0.0f32; 48], &[1, 1, 48], Device::Gpu).unwrap();
+    let idx = Array::from_indices(&[0], &[1, 1], Device::Gpu).unwrap();
+    let plane = Array::from_indices(&[0; 16], &[1, 1, 16], Device::Gpu).unwrap();
+    let y = Array::op(
+        Prim::FastGatherGgufClampedRelu2 { fmt: GgufFormat::TQ2_0, clamp_bits: 7.0f32.to_bits() },
+        Dtype::F32, vec![1, 1, 1], Device::Gpu,
+        vec![x, idx, plane.clone(), plane],
+    ).unwrap();
+    assert!(matches!(y.to_vec(), Err(Error::Unsupported(m)) if m == "FastGatherGgufClampedRelu2 requires T1 GGUF QMV support"));
 }
 
 #[test]

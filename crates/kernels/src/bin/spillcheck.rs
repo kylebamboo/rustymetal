@@ -217,9 +217,9 @@ fn is_gemm_kernel(name: &str) -> bool {
 
 const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
 const KV_DTYPES: [&str; 5] = ["f32", "f16", "bf16", "f32_kvf16", "f32_kvbf16"];
-const GGUF_FORMATS: [&str; 24] = [
+const GGUF_FORMATS: [&str; 26] = [
     "q8_0", "q4_k", "q6_k", "q4_0", "q4_1", "q5_0", "q5_1", "q2_k", "q3_k", "q5_k", "iq4_nl", "iq4_xs",
-    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0",
+    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0", "tq1_0", "tq2_0",
 ];
 const DENSE_MV_DTAGS: [&str; 5] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32"];
 const DENSE_MV_NC_DTAGS: [&str; 7] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32", "f32_w16", "f32_wbf16"];
@@ -287,7 +287,7 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
     for dt in DENSE_MV_DTAGS {
         names.push(format!("t1_dense_mv_kc_{dt}"));
     }
-    // gguf_qmv_t1.metal: m1 (token), m1_add (residual epilogue), and act (T=1 fused epilogue), 24 formats x 3 dtypes
+    // gguf_qmv_t1.metal: m1 (token), m1_add (residual epilogue), and act (T=1 fused epilogue), 26 formats x 3 dtypes
     for fmt in GGUF_FORMATS {
         for dt in DTYPES {
             names.push(format!("t1_gguf_qmv_m1_{fmt}_{dt}"));
@@ -464,20 +464,20 @@ mod tests {
         assert_eq!(count("t1_dense_mm32_"), 5);
         assert_eq!(count("t1_dense_mm16_"), 8); // 5 mm16 + 3 mm16_sk
         assert_eq!(count("t1_dense_sk_reduce_"), 3);
-        assert_eq!(count("t1_gguf_mm64_"), 144); // 72 mm64 + 72 mm64_act
-        assert_eq!(count("t1_gguf_mm64_act_"), 72);
-        assert_eq!(count("t1_gguf_mm64x32_"), 72);
-        assert_eq!(count("t1_gguf_mm32_"), 72);
-        assert_eq!(count("t1_gguf_mm16_"), 216); // 72 mm16 + 72 mm16_sk + 72 mm16_act
+        assert_eq!(count("t1_gguf_mm64_"), 156); // 78 mm64 + 78 mm64_act
+        assert_eq!(count("t1_gguf_mm64_act_"), 78);
+        assert_eq!(count("t1_gguf_mm64x32_"), 78);
+        assert_eq!(count("t1_gguf_mm32_"), 78);
+        assert_eq!(count("t1_gguf_mm16_"), 234); // 78 mm16 + 78 mm16_sk + 78 mm16_act
         assert_eq!(count("t1_gguf_sk_reduce_"), 3);
-        assert_eq!(count("t1_moe_gguf_mm64_"), 72);
-        assert_eq!(count("t1_moe_gguf_mm32_"), 72);
-        assert_eq!(count("t1_moe_gguf_mm16_"), 240); // 72 mm16 + 72 mm16_act + 72 mm16_perm + 24 mm16_act_perm
+        assert_eq!(count("t1_moe_gguf_mm64_"), 78);
+        assert_eq!(count("t1_moe_gguf_mm32_"), 78);
+        assert_eq!(count("t1_moe_gguf_mm16_"), 260); // 78 mm16 + 78 mm16_act + 78 mm16_perm + 26 mm16_act_perm
         assert_eq!(count("t1_moe_perm_gather_"), 3);
         assert_eq!(count("t1_moe_combine_perm_"), 8); // 3 weighted + 5 sigmoid
         assert_eq!(count("t1_moe_dense_mm64_"), 5);
         assert_eq!(count("t1_moe_dense_mm32_"), 5);
-        assert_eq!(gemm.len(), 933);
+        assert_eq!(gemm.len(), 1007);
     }
 
     #[test]
@@ -621,16 +621,16 @@ mod tests {
         }
         let count = |p: &str| names.iter().filter(|n| n.starts_with(p)).count();
         assert_eq!(count("t1_dense_mv_"), 12);
-        assert_eq!(count("t1_gguf_qmv_m1_"), 144);
-        assert_eq!(count("t1_gguf_qmv_act_"), 72);
+        assert_eq!(count("t1_gguf_qmv_m1_"), 156);
+        assert_eq!(count("t1_gguf_qmv_act_"), 78);
         assert_eq!(count("t1_gguf_q4k_"), 27);
         assert_eq!(count("t1_gguf_q5k_"), 9);
         assert_eq!(count("t1_gguf_q6k_"), 9);
         assert_eq!(count("t1_gguf_q40_"), 36);
         assert_eq!(count("t1_gguf_q80_"), 21);
         assert_eq!(count("t1_gguf_nvfp4_"), 21);
-        assert_eq!(count("t1_moe_gguf_qmv_"), 144);
-        assert_eq!(count("t1_moe_gguf_bucket_qmv_"), 144);
+        assert_eq!(count("t1_moe_gguf_qmv_"), 156);
+        assert_eq!(count("t1_moe_gguf_bucket_qmv_"), 156);
         assert_eq!(count("t1_moe_gguf_q40_"), 12);
         assert_eq!(count("t1_moe_gguf_q4k_"), 9);
         assert_eq!(count("t1_attn_flash_decode_"), 78);
@@ -651,10 +651,10 @@ mod tests {
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
         assert_eq!(count("t1_gdp_"), 12);
-        assert_eq!(names.len(), 868);
+        assert_eq!(names.len(), 910);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 866);
+        assert_eq!(no_bf16.len(), 908);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));

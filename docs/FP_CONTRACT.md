@@ -369,6 +369,13 @@ Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llam
 The [T1 GGUF tile contract](fp-contract/quant.md#t1-gguf-tile-staging) pins half-operand staging
 for dense and MoE matmul, including the Q5_K rounding order and MXFP4's lookup and single f32
 scale multiply, with signed half zero for exponent bytes below two.
+Fast GGUF and MoE also support `TQ1_0` and `TQ2_0`. QMV decodes each weight
+as `float(code - 1) * float(d)` from a 2-bit code and its block's half scale.
+GEMM caches the scale per 256 weights and stages the products in half using
+vectorized unpacking. For finite scales and codes 0–2, staging is exact,
+including half subnormals. For the `TQ2_0` code 3, staging overflows to signed
+infinity when `|d| >= 32768`, while the F32 weight in QMV and Exact is finite.
+
 Fast GGUF and MoE support `IQ1_S` and `IQ1_M` through the shared Metal GEMM and QMV
 families. Each 16-weight word uses two lookups into the T1 IQ1 grid. GEMM computes
 `(g + delta) * (d * (2s + 1))` in F32 and narrows once to half at tile staging.
