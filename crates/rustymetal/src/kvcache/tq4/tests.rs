@@ -510,8 +510,8 @@ fn tq4_kvcache_and_paged_parity_t2_and_t1() -> Result<()> {
                 let q_last = Array::from_slice(&q_all, &[1, h, total, d], Device::Gpu)?.try_astype(Dtype::BF16)?.try_slice(2, total - 1, total)?;
                 // Layer 1 is TQ4/TqK8V4; layer 0 is boundary-protected Q8.
                 let o_p_l1 = pool.try_attention_layer(1, &seq, &q_last, scale, (total - 1) as u32, AttnImpl::Exact)?.to_bits()?;
-                let o_p_l1_t1 = pool.try_attention_layer(1, &seq, &q_last, scale, (total - 1) as u32, AttnImpl::Flash)?.to_bits()?;
-                assert_eq!(o_p_l1_t1, pool.try_attention_layer(1, &seq, &q_last, scale, (total - 1) as u32, AttnImpl::Flash)?.to_bits()?);
+                let o_p_l1_t1 = pool.try_attention_layer_with_mode(1, &seq, &q_last, scale, (total - 1) as u32, AttnImpl::Flash, ExecMode::Fast)?.to_bits()?;
+                assert_eq!(o_p_l1_t1, pool.try_attention_layer_with_mode(1, &seq, &q_last, scale, (total - 1) as u32, AttnImpl::Flash, ExecMode::Fast)?.to_bits()?);
                 // Compare layer 1 paged Exact against contiguous KvCache layer 1 (0-ULP!).
                 let mut c_ref = KvCache::new(3, KvCacheConfig { quant: Some(qmode), tq4_protect_boundaries: true, ..Default::default() });
                 let kv_l1 = c_ref.append_kv_layer(1, &k, &v)?;

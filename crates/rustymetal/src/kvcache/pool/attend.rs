@@ -1,0 +1,302 @@
+//! Paged KV attention dispatch over [`PagedSeqView`]s (with explicit [`ExecMode`]) and
+//! page-bucketed memory accounting (`bucketed_bytes` / `estimate_bucketed_bytes`).
+
+use super::super::pool_alloc::lock_alloc;
+use super::super::{KV_PREFILL_SCRATCH, KvCacheConfig, KvPlane, KvQuant};
+use super::{PagedKvPool, PagedSeq, PagedSeqView};
+use crate::{Array, AttnImpl, Dtype, Error, ExecMode, Result};
+use std::sync::Arc;
+
+fn plane_bucketed_bytes(p: &KvPlane) -> usize {
+    let one = |a: &Array| crate::alloc::bucket(a.size().saturating_mul(a.dtype().size()));
+    match p {
+        KvPlane::Single(a) => one(a),
+        KvPlane::Tq4 { qs, meta } => one(qs).saturating_add(one(meta)),
+        KvPlane::Sealed(s) => s.arrays().into_iter().map(one).fold(0, usize::saturating_add),
+    }
+}
+
+fn paged_scratch_allowance(
+    num_blocks: usize,
+    hkv: usize,
+    block_size: usize,
+    head_dim: usize,
+    dtype: Dtype,
+    has_tq4_boundary_q8: bool,
+) -> usize {
+    let max_tokens = num_blocks.saturating_mul(block_size);
+    let score_raw = hkv.saturating_mul(max_tokens).saturating_mul(dtype.size()).min(KV_PREFILL_SCRATCH);
+    let score_scratch = crate::alloc::bucket(score_raw);
+    let boundary_gather_temp = if has_tq4_boundary_q8 {
+        let rw = KvQuant::Q8.row_words(head_dim, dtype);
+        let side = crate::alloc::bucket(
+            hkv.saturating_mul(max_tokens).saturating_mul(rw).saturating_mul(Dtype::U32.size()),
+        );
+        side.saturating_mul(2)
+    } else {
+        0
+    };
+    score_scratch.saturating_add(boundary_gather_temp)
+}
+
+impl PagedKvPool {
+    /// Single-sequence paged attention with explicit [`ExecMode`] (guards T1 TQ4 flash decode on
+    /// `ExecMode::Fast`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_attention_layer_with_mode(
+        &self,
+        layer: usize,
+        seq: &PagedSeq,
+        q: &Array,
+        scale: f32,
+        offset: u32,
+        attn: AttnImpl,
+        exec_mode: ExecMode,
+    ) -> Result<Array> {
+        self.try_attention_layer_batch_with_mode(layer, &[seq], q, scale, &[offset], attn, exec_mode)
+    }
+
+    /// Batched paged attention with explicit [`ExecMode`] (guards T1 TQ4 flash decode on
+    /// `ExecMode::Fast`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_attention_layer_batch_with_mode(
+        &self,
+        layer: usize,
+        seqs: &[&PagedSeq],
+        q: &Array,
+        scale: f32,
+        offsets: &[u32],
+        attn: AttnImpl,
+        exec_mode: ExecMode,
+    ) -> Result<Array> {
+        if layer >= self.layers {
+            return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.layers)));
+        }
+        for seq in seqs {
+            if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
+                return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
+            }
+        }
+        let views: Vec<PagedSeqView<'_>> = seqs.iter().map(|s| s.as_view()).collect();
+        self.attend_planes_with_views(
+            layer,
+            &self.k_pool[layer],
+            &self.v_pool[layer],
+            &views,
+            q,
+            scale,
+            offsets,
+            attn,
+            exec_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attend_planes_with_views(
+        &self,
+        layer: usize,
+        k_plane: &KvPlane,
+        v_plane: &KvPlane,
+        views: &[PagedSeqView<'_>],
+        q: &Array,
+        scale: f32,
+        offsets: &[u32],
+        attn: AttnImpl,
+        exec_mode: ExecMode,
+    ) -> Result<Array> {
+        if self.quant.is_none() {
+            if attn != AttnImpl::Exact {
+                return Err(Error::Unsupported(format!(
+                    "paged_kv: attention impl {attn:?} is not supported (exact only)"
+                )));
+            }
+            if exec_mode != ExecMode::Exact {
+                return Err(Error::Unsupported(
+                    "paged_kv: ExecMode::Fast is not supported (exact only)".into(),
+                ));
+            }
+        }
+        if layer >= self.layers {
+            return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.layers)));
+        }
+        if views.is_empty() || views.len() != offsets.len() {
+            return Err(Error::InvalidArgument(
+                "paged_kv: seqs and offsets must be non-empty and equal length".into(),
+            ));
+        }
+        let bs = self.block_size;
+        let num_blocks = self.num_blocks();
+        let alloc = lock_alloc(&self.alloc);
+        let mut max_blocks = 0usize;
+        for (s, view) in views.iter().enumerate() {
+            if view.len > view.blocks.len().saturating_mul(bs) {
+                return Err(Error::InvalidArgument(format!(
+                    "paged_kv: seq.len {} exceeds blocks*block_size {}",
+                    view.len,
+                    view.blocks.len() * bs
+                )));
+            }
+            let n_blks = view.len.div_ceil(bs);
+            for (bi, &phys) in view.blocks[..n_blks].iter().enumerate() {
+                if (phys as usize) >= num_blocks {
+                    return Err(Error::InvalidArgument(format!(
+                        "PagedAttention: block_table[{s}][{bi}] = {phys} out of bounds (num_blocks={num_blocks})"
+                    )));
+                }
+                if alloc.refcount(phys) == 0 {
+                    return Err(Error::InvalidArgument(format!(
+                        "PagedAttention: block_table[{s}][{bi}] = {phys} is freed (refcount=0)"
+                    )));
+                }
+            }
+            max_blocks = max_blocks.max(n_blks);
+        }
+        drop(alloc);
+
+        let b = views.len();
+        let max_blocks_padded = max_blocks.max(1);
+        let mut bt_host = vec![0u32; b * max_blocks_padded];
+        let mut sl_host = Vec::with_capacity(b);
+        for (s, view) in views.iter().enumerate() {
+            let n_blks = view.len.div_ceil(bs);
+            bt_host[s * max_blocks_padded..s * max_blocks_padded + n_blks]
+                .copy_from_slice(&view.blocks[..n_blks]);
+            let sl = u32::try_from(view.len)
+                .map_err(|_| Error::InvalidArgument(format!("paged_kv: seq.len {} exceeds u32::MAX", view.len)))?;
+            sl_host.push(sl);
+        }
+        let block_table = Array::from_indices(&bt_host, &[b, max_blocks_padded], self.device)?;
+        let seq_lens = Array::from_indices(&sl_host, &[b], self.device)?;
+        let offsets_arr = Array::from_indices(offsets, &[b], self.device)?;
+        if self.quant.is_some() {
+            if q.dtype() != self.dtype {
+                return Err(Error::InvalidArgument(format!(
+                    "paged_kv: query dtype {:?} does not match quantised pool dtype {:?}",
+                    q.dtype(),
+                    self.dtype
+                )));
+            }
+            return super::super::tq4::paged_attention_layer_tq4(
+                layer,
+                k_plane,
+                v_plane,
+                q,
+                &block_table,
+                &seq_lens,
+                &offsets_arr,
+                scale,
+                bs,
+                attn,
+                exec_mode,
+                views,
+                offsets,
+                num_blocks,
+            );
+        }
+        let (Some(kp), Some(vp)) = (k_plane.as_single(), v_plane.as_single()) else {
+            return Err(Error::Internal("dense PagedKvPool has non-single plane".into()));
+        };
+        Array::try_kv_attention_paged(q, kp, vp, &block_table, &seq_lens, &offsets_arr, scale, bs)
+    }
+
+    /// Page-bucketed (`alloc::bucket`, 16 KiB-rounded) memory footprint across all `2*L` (dense)
+    /// or `3*L`/`4*L` (TQ4) backing pool buffers plus score scratch and TQ4 boundary Q8 gather
+    /// temporary allowance.
+    pub fn bucketed_bytes(&self) -> usize {
+        let planes: usize = self
+            .k_pool
+            .iter()
+            .zip(&self.v_pool)
+            .map(|(k, v)| plane_bucketed_bytes(k).saturating_add(plane_bucketed_bytes(v)))
+            .fold(0, usize::saturating_add);
+        let has_tq4_boundary_q8 = self.quant.is_some_and(|q| q.is_tq4())
+            && self
+                .k_pool
+                .iter()
+                .zip(&self.v_pool)
+                .any(|(k, v)| k.as_single().is_some() && v.as_single().is_some());
+        planes.saturating_add(paged_scratch_allowance(
+            self.num_blocks(),
+            self.hkv,
+            self.block_size,
+            self.head_dim,
+            self.dtype,
+            has_tq4_boundary_q8,
+        ))
+    }
+
+    /// Static pre-allocation page-bucketed byte estimate matching [`Self::bucketed_bytes`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_bucketed_bytes(
+        layers: usize,
+        num_blocks: usize,
+        hkv: usize,
+        block_size: usize,
+        head_dim: usize,
+        dtype: Dtype,
+        quant: Option<KvQuant>,
+        tq4_protect_boundaries: bool,
+    ) -> usize {
+        let cfg = KvCacheConfig { quant, tq4_protect_boundaries, ..Default::default() };
+        let blk_rows = num_blocks.saturating_mul(hkv).saturating_mul(block_size);
+        let dense_side = crate::alloc::bucket(blk_rows.saturating_mul(head_dim).saturating_mul(dtype.size()));
+        let q8_side = crate::alloc::bucket(
+            blk_rows
+                .saturating_mul(KvQuant::Q8.row_words(head_dim, dtype))
+                .saturating_mul(Dtype::U32.size()),
+        );
+        let tq4_side = crate::alloc::bucket(
+            blk_rows.saturating_mul(head_dim / 8).saturating_mul(Dtype::U32.size()),
+        )
+        .saturating_add(crate::alloc::bucket(
+            blk_rows.saturating_mul(head_dim / 64).saturating_mul(Dtype::F16.size()),
+        ));
+        let mut planes = 0usize;
+        let mut has_tq4_boundary_q8 = false;
+        for l in 0..layers {
+            let lq = cfg.layer_quant(l, layers);
+            let layer_bytes = match lq {
+                None => dense_side.saturating_mul(2),
+                Some(KvQuant::Affine { .. }) => {
+                    if quant.is_some_and(|q| q.is_tq4()) {
+                        has_tq4_boundary_q8 = true;
+                    }
+                    q8_side.saturating_mul(2)
+                }
+                Some(KvQuant::Tq4) => tq4_side.saturating_mul(2),
+                Some(KvQuant::TqK8V4) => q8_side.saturating_add(tq4_side),
+                _ => dense_side.saturating_mul(2),
+            };
+            planes = planes.saturating_add(layer_bytes);
+        }
+        planes.saturating_add(paged_scratch_allowance(
+            num_blocks,
+            hkv,
+            block_size,
+            head_dim,
+            dtype,
+            has_tq4_boundary_q8,
+        ))
+    }
+
+    /// Convenience wrapper over [`Self::estimate_bucketed_bytes`] for a loaded [`crate::nn::LlamaModel`].
+    pub fn estimate_bucketed_bytes_for_model(
+        model: &crate::nn::LlamaModel,
+        num_blocks: usize,
+        block_size: usize,
+        cfg: &KvCacheConfig,
+    ) -> usize {
+        let c = &model.config;
+        let dt = cfg.store_dt(model.norm.weight.dtype());
+        Self::estimate_bucketed_bytes(
+            c.num_layers,
+            num_blocks,
+            c.num_kv_heads,
+            block_size,
+            c.head_dim,
+            dt,
+            cfg.quant,
+            cfg.tq4_protect_boundaries,
+        )
+    }
+}

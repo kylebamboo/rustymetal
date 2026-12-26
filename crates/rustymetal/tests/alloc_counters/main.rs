@@ -14,5 +14,6 @@ mod grad_checkpoint_memory;
 mod inkling2_grad_checkpoint_zero_leak;
 mod leaks;
 mod load_memory;
+mod paged_batch_zero_leak;
 mod timeline;
 mod tq4_kv_zero_leak;

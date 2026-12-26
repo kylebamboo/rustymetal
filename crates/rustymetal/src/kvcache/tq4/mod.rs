@@ -3,7 +3,7 @@
 
 use super::{KvCache, KvCacheConfig, KvLayout, KvQuant, u32_of};
 use crate::array::{Array, invalid};
-use crate::{AttnImpl, AttnMask, Device, Dtype, Error, Result};
+use crate::{AttnImpl, AttnMask, Device, Dtype, Error, ExecMode, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -579,10 +579,16 @@ pub(crate) fn paged_attention_layer_tq4(
     scale: f32,
     block_size: usize,
     attn: AttnImpl,
-    seqs: &[&super::PagedSeq],
+    exec_mode: ExecMode,
+    seqs: &[super::PagedSeqView<'_>],
     offsets_slice: &[u32],
     num_blocks: usize,
 ) -> Result<Array> {
+    if attn == AttnImpl::Flash && exec_mode != ExecMode::Fast {
+        return Err(Error::Unsupported(format!(
+            "paged_kv: attention impl {attn:?} is not supported (exact only)"
+        )));
+    }
     if q.ndim() != 4 || q.shape()[0] != seqs.len() {
         return Err(invalid(format!("paged_kv: q shape {:?} must be 4-D with batch {}", q.shape(), seqs.len())));
     }
@@ -590,6 +596,7 @@ pub(crate) fn paged_attention_layer_tq4(
     match (k_plane, v_plane) {
         (KvPlane::Tq4 { qs: k_qs, meta: k_meta }, KvPlane::Tq4 { qs: v_qs, meta: v_meta }) => {
             if attn == AttnImpl::Flash
+                && exec_mode == ExecMode::Fast
                 && q.device() == Device::Gpu
                 && q.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
             {
@@ -604,6 +611,7 @@ pub(crate) fn paged_attention_layer_tq4(
         }
         (KvPlane::Single(k_q8), KvPlane::Tq4 { qs: v_qs, meta: v_meta }) => {
             if attn == AttnImpl::Flash
+                && exec_mode == ExecMode::Fast
                 && q.device() == Device::Gpu
                 && q.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
             {
@@ -636,6 +644,7 @@ pub(crate) fn paged_attention_layer_tq4(
                 let (ks, vs) = (gather(k_q8)?, gather(v_q8)?);
                 let qs = q.try_slice(0, s, s + 1)?;
                 let o = if attn == AttnImpl::Flash
+                    && exec_mode == ExecMode::Fast
                     && q.device() == Device::Gpu
                     && qs.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
                 {

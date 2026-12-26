@@ -22,6 +22,38 @@ pub fn resolve_kv_at_load(
     slots: usize,
     tq4_protect_explicit: bool,
 ) -> Result<KvCacheConfig> {
+    resolve_kv_at_load_for_paged(command, model, cfg, path, ctx, slots, tq4_protect_explicit, false)
+}
+
+/// Resolve the load-time policy against the requested concurrency, context, and `--paged-kv` mode.
+///
+/// When `paged_kv` is `true`, bypasses the automatic `Tq4 -> SealedTq4` upgrade on eligible models
+/// so `PagedKvPool` keeps legacy `KvQuant::Tq4` / `KvQuant::TqK8V4` and honors
+/// `tq4_protect_boundaries`, while refusing unsupported quant modes and `--kv-sparse-top-k`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_kv_at_load_for_paged(
+    command: &str,
+    model: &LlamaModel,
+    cfg: KvCacheConfig,
+    path: Option<&Path>,
+    ctx: usize,
+    slots: usize,
+    tq4_protect_explicit: bool,
+    paged_kv: bool,
+) -> Result<KvCacheConfig> {
+    if paged_kv && cfg.dyadic_sparse.is_some() {
+        return Err(crate::Error::InvalidArgument(
+            "--paged-kv cannot be combined with --kv-sparse-top-k".into(),
+        ));
+    }
+    if paged_kv
+        && let Some(q) = cfg.quant
+        && !matches!(q, KvQuant::Tq4 | KvQuant::TqK8V4)
+    {
+        return Err(crate::Error::InvalidArgument(
+            "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4".into(),
+        ));
+    }
     let sealed = supports_sealed(model, &cfg);
     if cfg.dyadic_sparse.is_some() && !sealed {
         return Err(crate::Error::Unsupported(
@@ -29,7 +61,7 @@ pub fn resolve_kv_at_load(
         ));
     }
     if cfg.quant != Some(KvQuant::Auto) {
-        if cfg.quant == Some(KvQuant::Tq4) && sealed {
+        if cfg.quant == Some(KvQuant::Tq4) && sealed && !paged_kv {
             if tq4_protect_explicit {
                 return Err(crate::Error::InvalidArgument(
                     "--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4; sealed KV protects its 16 sinks and 80-row live tail in BF16/F16".into()

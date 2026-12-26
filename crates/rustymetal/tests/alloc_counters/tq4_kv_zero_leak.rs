@@ -4,7 +4,7 @@
 
 use rustymetal::alloc::{clear_cache, owned_bytes};
 use rustymetal::kvcache::{KvQuant, PagedKvPool};
-use rustymetal::{Array, AttnImpl, Device, Dtype, Result};
+use rustymetal::{Array, AttnImpl, Device, Dtype, ExecMode, Result};
 
 #[test]
 fn tq4_paged_pool_owned_bytes_returns_to_zero() -> Result<()> {
@@ -40,7 +40,7 @@ fn tq4_paged_pool_owned_bytes_returns_to_zero() -> Result<()> {
         let q = Array::from_slice(&vec![0.1f32; h * hd], &[1, h, 1, hd], Device::Gpu)?
             .try_astype(Dtype::BF16)?;
         let _ = pool.try_attention_layer(1, &s1, &q, 0.125, 5, AttnImpl::Exact)?.to_bits()?;
-        let _ = pool.try_attention_layer(1, &s1, &q, 0.125, 5, AttnImpl::Flash)?.to_bits()?;
+        let _ = pool.try_attention_layer_with_mode(1, &s1, &q, 0.125, 5, AttnImpl::Flash, ExecMode::Fast)?.to_bits()?;
         drop(s1);
         drop(s0);
         assert_eq!(pool.num_free(), num_blocks);

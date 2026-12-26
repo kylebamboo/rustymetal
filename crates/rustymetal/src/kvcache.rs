@@ -52,7 +52,7 @@ pub(crate) use shared_trunk::{
 };
 pub(crate) use shift::context_shift_unsupported;
 pub mod pool;
-pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedKvPool, PagedSeq, PagedWriteTx, SeqBlocks};
+pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedBatchWriteTx, PagedKvPool, PagedSeq, PagedSeqView, PagedWriteTx, SeqBlocks, SlotQkv};
 pub(crate) use ops::run_cpu;
 pub(crate) mod store;
 pub(crate) use store::{kernel_dt, operand_ok, reject_tq4_draft_or_mtp};
@@ -344,16 +344,13 @@ impl KvCache {
         self.qwen4_last_res_hc.take()
     }
 
-    /// Hint that the cache will hold `tokens` tokens (prompt plus the tokens to generate): the K/V stores (and MLA
-    /// latent stores) are allocated for that many rows (window mode: up to its ring) on the next append instead of
-    /// growing step by step, so the first decode step after a prompt that fills the capacity no longer reallocates
-    /// and copies the whole cache. The hint is per request: each call replaces the last (0 clears it), and
-    /// forgetting the cache, rewinding it to 0, restoring a zero-length prefix or importing a shared prefix clear it.
-    /// [`KvCache::shrink_to`] and [`KvCache::shrink_to_fit`] also clear the hint when `config().rows_at(reserve)`
-    /// exceeds the shrunk target row count.
-    /// It changes no stored value (rows past the length are never read). Stores that size themselves (Qwen4's QSA
-    /// indexer and MTP caches) ignore it ([`crate::nn::LlamaModel::reserve_kv`]). Memory:
-    /// [`crate::kvcache::estimate_reserved`].
+    /// Hint that the cache will hold `tokens` tokens (prompt + generation): K/V and MLA stores
+    /// allocate for that many rows on the next append, avoiding growth copies. Each call replaces
+    /// the last (0 clears it), as do forgetting/rewinding to 0, restoring a zero-length prefix, or
+    /// importing a shared prefix; [`KvCache::shrink_to`] / [`KvCache::shrink_to_fit`] clear it when
+    /// `config().rows_at(reserve)` exceeds the shrunk target. Changes no stored value; self-sized
+    /// stores (Qwen4 QSA/MTP) ignore it ([`crate::nn::LlamaModel::reserve_kv`],
+    /// [`crate::kvcache::estimate_reserved`]).
     pub fn reserve(&mut self, tokens: usize) {
         self.reserve = tokens;
     }

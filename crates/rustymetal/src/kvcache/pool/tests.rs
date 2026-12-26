@@ -247,3 +247,187 @@ fn paged_tq4_gather_layer_unrotated_and_dtype_guards() -> Result<()> {
     }
     Ok(())
 }
+
+/// Slice 2A fault-rollback proof (`approved-spec.md`):
+/// Injecting `fault::fail_after(0)` mid-`B=2` `PagedBatchWriteTx::commit_with_roots()` (with
+/// shared partial-tail CoW + new tail blocks + a third sibling holding the prefix) rolls back
+/// `seq.len()`, `seq.blocks()`, sibling bits, and `pool.num_free()` across both dense and TQ4
+/// pools, and subsequent valid batch steps succeed.
+#[test]
+fn paged_batch_tx_fault_rollback() -> Result<()> {
+    let _guard = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (quant, dt, hd) in [(None, Dtype::F32, 8usize), (Some(KvQuant::Tq4), Dtype::BF16, 64usize)] {
+        let (layers, num_blocks, h, hkv, bs) = (3usize, 20usize, 4usize, 2usize, 4usize);
+        let mut pool = PagedKvPool::new_with_config(
+            layers,
+            num_blocks,
+            hkv,
+            bs,
+            hd,
+            dt,
+            Device::Gpu,
+            quant,
+            quant.is_some(),
+        )?;
+        let mk_arr = |seed: usize, shape: &[usize]| -> Result<Array> {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|i| ((((i + seed) * 19) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let a = Array::from_slice(&v, shape, Device::Gpu)?;
+            if dt == Dtype::F32 { Ok(a) } else { a.try_astype(dt) }
+        };
+        // Seed 6 tokens (1 full block + 2 tokens in partial tail block 1).
+        let mut s_pref = pool.new_seq();
+        let k0 = mk_arr(1, &[1, hkv, 6, hd])?;
+        let v0 = mk_arr(2, &[1, hkv, 6, hd])?;
+        {
+            let mut tx = pool.begin_append(&mut s_pref, 6)?;
+            for l in 0..layers {
+                tx.write_layer(l, &k0, &v0)?;
+            }
+            tx.commit()?;
+        }
+        // Fork into 3 sequences sharing block 0 and partial tail block 1 (refcount == 3).
+        let mut s0 = s_pref.fork()?;
+        let mut s1 = s_pref.fork()?;
+        let sibling = s_pref;
+        let orig_b0 = s0.blocks().to_vec();
+        let orig_b1 = s1.blocks().to_vec();
+        let orig_len = s0.len();
+        let orig_free = pool.num_free();
+        assert_eq!(pool.refcount(orig_b0[1]), 3);
+
+        let snap = |p: &PagedKvPool, seq: &PagedSeq| -> Result<Vec<Vec<u32>>> {
+            let mut out = Vec::with_capacity(layers * 2);
+            for l in 0..layers {
+                let (gk, gv) = p.gather_layer(l, seq)?;
+                out.push(gk.to_bits()?);
+                out.push(gv.to_bits()?);
+            }
+            Ok(out)
+        };
+        let sib_before = snap(&pool, &sibling)?;
+        let s0_before = snap(&pool, &s0)?;
+        let s1_before = snap(&pool, &s1)?;
+
+        // Ragged B=2 step: s0 appends 3 tokens (CoW tail + 1 new block), s1 appends 1 token (CoW tail).
+        let q0 = mk_arr(10, &[1, h, 3, hd])?;
+        let k_a = mk_arr(11, &[1, hkv, 3, hd])?;
+        let v_a = mk_arr(12, &[1, hkv, 3, hd])?;
+        let q1 = mk_arr(20, &[1, h, 1, hd])?;
+        let k_b = mk_arr(21, &[1, hkv, 1, hd])?;
+        let v_b = mk_arr(22, &[1, hkv, 1, hd])?;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        // 1. Live external reference refuses donation and rolls back cleanly.
+        {
+            let held = match pool.k_plane(1)? {
+                KvPlane::Single(a) => a.clone(),
+                KvPlane::Tq4 { meta, .. } => meta.clone(),
+                KvPlane::Sealed(_) => unreachable!(),
+            };
+            let err = (|| -> Result<()> {
+                let mut seqs = [&mut s0, &mut s1];
+                let mut tx = pool.begin_batch_append(&mut seqs, &[3, 1])?;
+                let mut last_outs = Vec::new();
+                for l in 0..layers {
+                    last_outs = tx.write_and_attend_layer(
+                        l,
+                        &[SlotQkv { q: &q0, k: &k_a, v: &v_a }, SlotQkv { q: &q1, k: &k_b, v: &v_b }],
+                        scale,
+                        AttnImpl::Exact,
+                        ExecMode::Exact,
+                    )?;
+                }
+                let refs: Vec<&Array> = last_outs.iter().collect();
+                tx.commit_with_roots(&refs)
+            })()
+            .unwrap_err();
+            drop(held);
+            let want_err = if quant.is_some() {
+                super::super::tq4::ERR_PAGED_DONATION
+            } else {
+                "PagedWriteTx: cannot mutate pool in place while external references to k_pool/v_pool are live"
+            };
+            assert!(
+                matches!(&err, Error::InvalidArgument(m) if m == want_err),
+                "quant={quant:?} unexpected donation error: {err:?}"
+            );
+            assert_eq!(s0.len(), orig_len);
+            assert_eq!(s1.len(), orig_len);
+            assert_eq!(s0.blocks(), orig_b0.as_slice());
+            assert_eq!(s1.blocks(), orig_b1.as_slice());
+            assert_eq!(pool.num_free(), orig_free);
+            assert_eq!(pool.refcount(orig_b0[1]), 3);
+        }
+
+        // 2. Injected `fault::fail_after(0)` mid-`commit_with_roots()` rolls back atomically.
+        let res = (|| -> Result<()> {
+            let mut seqs = [&mut s0, &mut s1];
+            let mut tx = pool.begin_batch_append(&mut seqs, &[3, 1])?;
+            assert!(tx.pool().num_free() < orig_free, "CoW + tail blocks reserved before commit");
+            let mut last_outs = Vec::new();
+            for l in 0..layers {
+                last_outs = tx.write_and_attend_layer(
+                    l,
+                    &[SlotQkv { q: &q0, k: &k_a, v: &v_a }, SlotQkv { q: &q1, k: &k_b, v: &v_b }],
+                    scale,
+                    AttnImpl::Exact,
+                    ExecMode::Exact,
+                )?;
+            }
+            let refs: Vec<&Array> = last_outs.iter().collect();
+            fault::fail_after(0);
+            let r = tx.commit_with_roots(&refs);
+            fault::clear();
+            r
+        })();
+        fault::clear();
+        assert!(res.is_err(), "quant={quant:?} expected injected alloc fault during commit_with_roots");
+        assert_eq!(s0.len(), orig_len, "s0.len must stay unchanged on rollback");
+        assert_eq!(s1.len(), orig_len, "s1.len must stay unchanged on rollback");
+        assert_eq!(s0.blocks(), orig_b0.as_slice(), "s0.blocks must stay unchanged on rollback");
+        assert_eq!(s1.blocks(), orig_b1.as_slice(), "s1.blocks must stay unchanged on rollback");
+        assert_eq!(pool.num_free(), orig_free, "CoW + tail blocks must be freed on rollback");
+        assert_eq!(pool.refcount(orig_b0[1]), 3, "shared tail block refcount must stay retained");
+        assert_eq!(snap(&pool, &sibling)?, sib_before, "sibling corrupted on rollback");
+        assert_eq!(snap(&pool, &s0)?, s0_before, "s0 corrupted on rollback");
+        assert_eq!(snap(&pool, &s1)?, s1_before, "s1 corrupted on rollback");
+
+        // 3. Subsequent valid B=2 batch step succeeds and commits both slots cleanly.
+        {
+            let mut seqs = [&mut s0, &mut s1];
+            let mut tx = pool.begin_batch_append(&mut seqs, &[3, 1])?;
+            let mut last_outs = Vec::new();
+            for l in 0..layers {
+                last_outs = tx.write_and_attend_layer(
+                    l,
+                    &[SlotQkv { q: &q0, k: &k_a, v: &v_a }, SlotQkv { q: &q1, k: &k_b, v: &v_b }],
+                    scale,
+                    AttnImpl::Exact,
+                    ExecMode::Exact,
+                )?;
+            }
+            let refs: Vec<&Array> = last_outs.iter().collect();
+            tx.commit_with_roots(&refs)?;
+            assert_eq!(last_outs[0].shape(), &[1, h, 3, hd]);
+            assert_eq!(last_outs[1].shape(), &[1, h, 1, hd]);
+        }
+        assert_eq!(s0.len(), 9);
+        assert_eq!(s1.len(), 7);
+        assert_eq!(s0.blocks()[0], orig_b0[0]);
+        assert_eq!(s1.blocks()[0], orig_b0[0]);
+        assert_ne!(s0.blocks()[1], orig_b0[1], "s0 must CoW-diverge partial tail");
+        assert_ne!(s1.blocks()[1], orig_b0[1], "s1 must CoW-diverge partial tail");
+        assert_ne!(s0.blocks()[1], s1.blocks()[1], "s0 and s1 must get distinct CoW blocks");
+        assert_eq!(pool.refcount(orig_b0[1]), 1, "old tail retained only by sibling after commit");
+        assert_eq!(snap(&pool, &sibling)?, sib_before, "sibling must remain bit-identical after CoW commit");
+
+        drop(sibling);
+        drop(s0);
+        drop(s1);
+        assert_eq!(pool.num_free(), num_blocks, "all blocks returned after drop");
+    }
+    Ok(())
+}

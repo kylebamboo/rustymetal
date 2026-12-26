@@ -1,0 +1,516 @@
+//! Multi-sequence single-graph paged KV batch write transaction (`PagedBatchWriteTx`).
+
+use super::super::pool_alloc::lock_alloc;
+use super::super::{KvPlane, u32_of};
+use super::{BlockAllocator, PagedKvPool, PagedSeq};
+use crate::{Array, AttnImpl, Dtype, Error, ExecMode, Result};
+use std::sync::{Arc, Mutex};
+
+/// Borrowed view of a sequence's logical-to-physical block table and logical token length
+/// (used both for committed [`PagedSeq`]s and uncommitted post-append batch views).
+#[derive(Copy, Clone, Debug)]
+pub struct PagedSeqView<'a> {
+    pub blocks: &'a [u32],
+    pub len: usize,
+}
+
+impl<'a> PagedSeqView<'a> {
+    pub fn blocks(&self) -> &'a [u32] {
+        self.blocks
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl PagedSeq {
+    /// Borrow this sequence's committed block table and logical length as a [`PagedSeqView`].
+    pub fn as_view(&self) -> PagedSeqView<'_> {
+        PagedSeqView { blocks: &self.blocks, len: self.len }
+    }
+}
+
+/// Per-slot `(q, k, v)` tensors (`[1, H, m_s, D]` / `[1, Hkv, m_s, D]`) passed to
+/// [`PagedBatchWriteTx::write_and_attend_layer`].
+#[derive(Copy, Clone)]
+pub struct SlotQkv<'a> {
+    pub q: &'a Array,
+    pub k: &'a Array,
+    pub v: &'a Array,
+}
+
+struct BatchSlotPlan {
+    start_pos: usize,
+    t: usize,
+    first_blk: usize,
+    need_blocks: usize,
+    target_blocks: Vec<u32>,
+    write_block_ids: Option<Array>,
+}
+
+/// Multi-sequence two-phase RAII write+attend transaction returned by
+/// [`PagedKvPool::begin_batch_append`].
+///
+/// Reserves CoW and tail blocks for all `B` sequences atomically under one allocator lock,
+/// chains per-layer writes linearly (`pool[l] -> copy_block* -> write(0) -> ... -> write(B-1)`),
+/// binds attention strictly to the final post-write plane (`p_final`) using post-append
+/// [`PagedSeqView`]s, and commits pool + sequences + CoW releases only after a single `eval`
+/// in [`PagedBatchWriteTx::commit_with_roots`] succeeds. Dropping uncommitted frees only
+/// newly allocated CoW and tail blocks.
+pub struct PagedBatchWriteTx<'a> {
+    pool: &'a mut PagedKvPool,
+    seqs: Vec<&'a mut PagedSeq>,
+    slots: Vec<BatchSlotPlan>,
+    cow_new: Vec<(usize, usize, u32, u32)>,
+    new_tail: Vec<u32>,
+    pending_k: Vec<KvPlane>,
+    pending_v: Vec<KvPlane>,
+    written_layers: Vec<bool>,
+    committed: bool,
+}
+
+impl<'a> PagedBatchWriteTx<'a> {
+    /// Read-only access to the underlying [`PagedKvPool`] during the transaction.
+    pub fn pool(&self) -> &PagedKvPool {
+        self.pool
+    }
+
+    /// Planned post-append physical block table for `slot`.
+    pub fn target_blocks(&self, slot: usize) -> Option<&[u32]> {
+        self.slots.get(slot).map(|s| s.target_blocks.as_slice())
+    }
+
+    /// Post-append [`PagedSeqView`] for `slot` (visible to attention before commit).
+    pub fn post_view(&self, slot: usize) -> Option<PagedSeqView<'_>> {
+        self.slots.get(slot).map(|s| PagedSeqView {
+            blocks: &s.target_blocks,
+            len: s.start_pos + s.t,
+        })
+    }
+
+    /// Linearly write all `B` slots' `(k, v)` into layer `layer`'s pending pool planes, then
+    /// attend all `B` slots' queries strictly against the final post-write planes (`p_final`):
+    /// batches all `Tq == 1` slots into one paged attention call and dispatches `Tq > 1` slots
+    /// individually, restoring original slot order (`0..B`).
+    pub fn write_and_attend_layer(
+        &mut self,
+        layer: usize,
+        slot_qkv: &[SlotQkv<'_>],
+        scale: f32,
+        attn: AttnImpl,
+        exec_mode: ExecMode,
+    ) -> Result<Vec<Array>> {
+        if layer >= self.pool.layers {
+            return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.pool.layers)));
+        }
+        if self.written_layers[layer] {
+            return Err(Error::InvalidArgument(format!("PagedBatchWriteTx: layer {layer} already written")));
+        }
+        let b = self.slots.len();
+        if slot_qkv.len() != b {
+            return Err(Error::InvalidArgument(format!(
+                "PagedBatchWriteTx::write_and_attend_layer: slot_qkv len {} != batch {b}",
+                slot_qkv.len()
+            )));
+        }
+        // Validate all slots and target block writability before mutating pending planes.
+        let mut expected_h: Option<usize> = None;
+        let mut expected_q_dt: Option<Dtype> = None;
+        for (s, (qkv, plan)) in slot_qkv.iter().zip(&self.slots).enumerate() {
+            if plan.t == 0 {
+                return Err(Error::InvalidArgument(format!(
+                    "PagedBatchWriteTx::write_and_attend_layer: slot[{s}] has 0 tokens"
+                )));
+            }
+            let &[qb, qh, qt, qd] = qkv.q.shape() else {
+                return Err(Error::InvalidArgument(format!(
+                    "write_and_attend_layer: slot[{s}] q {:?} not 4-D",
+                    qkv.q.shape()
+                )));
+            };
+            let &[kb, kh, kt, kd] = qkv.k.shape() else {
+                return Err(Error::InvalidArgument(format!(
+                    "write_and_attend_layer: slot[{s}] k {:?} not 4-D",
+                    qkv.k.shape()
+                )));
+            };
+            if qb != 1
+                || qt != plan.t
+                || qd != self.pool.head_dim
+                || qh == 0
+                || !qh.is_multiple_of(self.pool.hkv)
+                || qkv.q.device() != self.pool.device
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "write_and_attend_layer: slot[{s}] q shape/device mismatch"
+                )));
+            }
+            if kb != 1
+                || kh != self.pool.hkv
+                || kt != plan.t
+                || kd != self.pool.head_dim
+                || qkv.v.shape() != qkv.k.shape()
+                || qkv.k.device() != self.pool.device
+                || qkv.v.device() != self.pool.device
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "write_and_attend_layer: slot[{s}] k/v shape/device mismatch"
+                )));
+            }
+            if let Some(eh) = expected_h
+                && eh != qh
+            {
+                return Err(Error::InvalidArgument("write_and_attend_layer: mismatched query head counts".into()));
+            }
+            expected_h = Some(qh);
+            if let Some(edt) = expected_q_dt
+                && edt != qkv.q.dtype()
+            {
+                return Err(Error::InvalidArgument("write_and_attend_layer: mismatched query dtypes".into()));
+            }
+            expected_q_dt = Some(qkv.q.dtype());
+            for &phys in &plan.target_blocks[plan.first_blk..plan.need_blocks] {
+                self.pool.check_writable_block(phys)?;
+            }
+        }
+
+        // Chain writes linearly: pool[l] -> copy_block* -> write(0) -> ... -> write(B-1) = p_final.
+        for (qkv, plan) in slot_qkv.iter().zip(&self.slots) {
+            let k_dt = if qkv.k.dtype() != self.pool.dtype {
+                qkv.k.try_astype(self.pool.dtype)?
+            } else {
+                qkv.k.clone()
+            };
+            let v_dt = if qkv.v.dtype() != self.pool.dtype {
+                qkv.v.try_astype(self.pool.dtype)?
+            } else {
+                qkv.v.clone()
+            };
+            let bids = plan
+                .write_block_ids
+                .as_ref()
+                .ok_or_else(|| Error::Internal("PagedBatchWriteTx: missing block_ids for non-empty append".into()))?;
+            let (next_k, next_v) = super::super::tq4::paged_write_layer_planes(
+                layer,
+                &self.pending_k[layer],
+                &self.pending_v[layer],
+                &k_dt,
+                &v_dt,
+                bids,
+                self.pool.block_size,
+                plan.start_pos,
+                self.pool.quant,
+            )?;
+            self.pending_k[layer] = next_k;
+            self.pending_v[layer] = next_v;
+        }
+
+        // Attend strictly off p_final using post-append views.
+        let mut post_views = Vec::with_capacity(b);
+        let mut offsets = Vec::with_capacity(b);
+        let mut dec_slots = Vec::new();
+        let mut prefill_slots = Vec::new();
+        for (s, plan) in self.slots.iter().enumerate() {
+            post_views.push(PagedSeqView { blocks: &plan.target_blocks, len: plan.start_pos + plan.t });
+            offsets.push(u32_of(plan.start_pos, "context")?);
+            if plan.t == 1 {
+                dec_slots.push(s);
+            } else {
+                prefill_slots.push(s);
+            }
+        }
+
+        let mut outs: Vec<Option<Array>> = vec![None; b];
+        if !dec_slots.is_empty() {
+            let q_dec = if dec_slots.len() == 1 {
+                slot_qkv[dec_slots[0]].q.clone()
+            } else {
+                let q_refs: Vec<&Array> = dec_slots.iter().map(|&s| slot_qkv[s].q).collect();
+                Array::try_concatenate(&q_refs, 0)?
+            };
+            let dec_views: Vec<PagedSeqView<'_>> = dec_slots.iter().map(|&s| post_views[s]).collect();
+            let dec_offs: Vec<u32> = dec_slots.iter().map(|&s| offsets[s]).collect();
+            let o_dec = self.pool.attend_planes_with_views(
+                layer,
+                &self.pending_k[layer],
+                &self.pending_v[layer],
+                &dec_views,
+                &q_dec,
+                scale,
+                &dec_offs,
+                attn,
+                exec_mode,
+            )?;
+            if dec_slots.len() == 1 {
+                outs[dec_slots[0]] = Some(o_dec);
+            } else {
+                for (k, &s) in dec_slots.iter().enumerate() {
+                    outs[s] = Some(o_dec.try_slice(0, k, k + 1)?);
+                }
+            }
+        }
+        for s in prefill_slots {
+            let o_s = self.pool.attend_planes_with_views(
+                layer,
+                &self.pending_k[layer],
+                &self.pending_v[layer],
+                &[post_views[s]],
+                slot_qkv[s].q,
+                scale,
+                &[offsets[s]],
+                attn,
+                exec_mode,
+            )?;
+            outs[s] = Some(o_s);
+        }
+
+        self.written_layers[layer] = true;
+        outs.into_iter()
+            .map(|o| o.ok_or_else(|| Error::Internal("PagedBatchWriteTx: missing slot attention output".into())))
+            .collect()
+    }
+
+    /// Verify in-place pool donation, evaluate `roots` + all pending pool planes in one `eval`,
+    /// commit pool + all `seq.blocks`/`seq.len`, and only then release superseded CoW blocks.
+    pub fn commit_with_roots(mut self, roots: &[&Array]) -> Result<()> {
+        let any_writes = self.slots.iter().any(|s| s.t > 0);
+        if any_writes && !self.written_layers.iter().all(|&w| w) {
+            return Err(Error::InvalidArgument(
+                "PagedBatchWriteTx: not all layers written before commit".into(),
+            ));
+        }
+        if any_writes || !self.cow_new.is_empty() {
+            let don_err = if self.pool.quant.is_some_and(|q| q.is_tq4()) {
+                super::super::tq4::ERR_PAGED_DONATION
+            } else {
+                "PagedWriteTx: cannot mutate pool in place while external references to k_pool/v_pool are live"
+            };
+            for l in 0..self.pool.layers {
+                if !self.pool.k_pool[l].paged_donatable() || !self.pool.v_pool[l].paged_donatable() {
+                    return Err(Error::InvalidArgument(don_err.into()));
+                }
+            }
+            let mut refs: Vec<&Array> = Vec::with_capacity(roots.len() + self.pool.layers * 4);
+            refs.extend_from_slice(roots);
+            for l in 0..self.pool.layers {
+                self.pending_k[l].push_arrays(&mut refs);
+                self.pending_v[l].push_arrays(&mut refs);
+            }
+            // Waits for InFlight GPU command buffers before returning Ok(()).
+            crate::eval(&refs)?;
+        } else if !roots.is_empty() {
+            crate::eval(roots)?;
+        }
+        self.pool.k_pool = std::mem::take(&mut self.pending_k);
+        self.pool.v_pool = std::mem::take(&mut self.pending_v);
+        for (seq, plan) in self.seqs.iter_mut().zip(self.slots.iter_mut()) {
+            seq.blocks = std::mem::take(&mut plan.target_blocks);
+            seq.len = plan.start_pos + plan.t;
+        }
+        if !self.cow_new.is_empty() {
+            let mut alloc = lock_alloc(&self.pool.alloc);
+            for &(_, _, old_id, _) in &self.cow_new {
+                let _ = alloc.release(old_id);
+            }
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PagedBatchWriteTx<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut alloc = lock_alloc(&self.pool.alloc);
+        for &(_, _, _, new_id) in &self.cow_new {
+            let _ = alloc.release(new_id);
+        }
+        for &nid in &self.new_tail {
+            let _ = alloc.release(nid);
+        }
+    }
+}
+
+impl PagedKvPool {
+    /// Atomically begin a batched append+attend transaction across `B` sequences (`seqs.len() == counts.len()`).
+    ///
+    /// Reserves CoW blocks (giving distinct CoW copies to every slot sharing a partial tail block
+    /// `refcount >= 2`) and new tail blocks under a single allocator lock, encodes single-block
+    /// CoW copies into pending pool planes, and leaves every `seq` untouched until
+    /// [`PagedBatchWriteTx::commit_with_roots`] succeeds.
+    pub fn begin_batch_append<'a>(
+        &'a mut self,
+        seqs: &'a mut [&mut PagedSeq],
+        counts: &[usize],
+    ) -> Result<PagedBatchWriteTx<'a>> {
+        let b = seqs.len();
+        if b == 0 || b != counts.len() {
+            return Err(Error::InvalidArgument(
+                "begin_batch_append: seqs and counts must be non-empty and equal length".into(),
+            ));
+        }
+        let bs = self.block_size;
+        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(b);
+        for (seq, &t) in seqs.iter().zip(counts) {
+            if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
+                return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
+            }
+            let off = seq.len;
+            if off > seq.blocks.len().saturating_mul(bs) {
+                return Err(Error::InvalidArgument(format!(
+                    "paged_kv: seq.len {off} exceeds blocks*block_size {}",
+                    seq.blocks.len() * bs
+                )));
+            }
+            let end = off
+                .checked_add(t)
+                .ok_or_else(|| Error::InvalidArgument("begin_batch_append: token length overflow".into()))?;
+            ranges.push((off, t, off / bs, end.div_ceil(bs)));
+        }
+
+        // Single allocator lock: inspect CoW targets + extra tails across all B slots atomically.
+        let (cow_new, new_tail, slot_tails) = {
+            let mut alloc = lock_alloc(&self.alloc);
+            let mut cow_targets: Vec<(usize, usize, u32)> = Vec::new();
+            let mut extra_per_slot: Vec<usize> = Vec::with_capacity(b);
+            let mut total_extra = 0usize;
+            for (s, (seq, &(_, t, first_blk, need_blocks))) in seqs.iter().zip(&ranges).enumerate() {
+                if t == 0 {
+                    extra_per_slot.push(0);
+                    continue;
+                }
+                for (blk_idx, &id) in seq.blocks.iter().enumerate().take(need_blocks).skip(first_blk) {
+                    let rc = alloc.refcount(id);
+                    if rc == 0 {
+                        return Err(Error::InvalidArgument(format!(
+                            "PagedKvPool: write to shared or freed block {id} (refcount=0)"
+                        )));
+                    }
+                    if rc > 1 {
+                        cow_targets.push((s, blk_idx, id));
+                    }
+                }
+                let extra = need_blocks.saturating_sub(seq.blocks.len());
+                extra_per_slot.push(extra);
+                total_extra = total_extra.saturating_add(extra);
+            }
+            let total_needed = cow_targets.len().saturating_add(total_extra);
+            if total_needed > alloc.num_free() {
+                return Err(Error::Unsupported(format!(
+                    "PagedKvPool exhausted (need {total_needed} blocks, {} free)",
+                    alloc.num_free()
+                )));
+            }
+            let mut cow_new: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(cow_targets.len());
+            let mut new_tail: Vec<u32> = Vec::with_capacity(total_extra);
+            let mut slot_tails: Vec<Vec<u32>> = Vec::with_capacity(b);
+            let rollback = |a: &mut BlockAllocator, cow: &[(usize, usize, u32, u32)], tail: &[u32]| {
+                for &(_, _, _, nid) in cow {
+                    let _ = a.release(nid);
+                }
+                for &nid in tail {
+                    let _ = a.release(nid);
+                }
+            };
+            for &(s, blk_idx, old_id) in &cow_targets {
+                match alloc.alloc() {
+                    Ok(new_id) => cow_new.push((s, blk_idx, old_id, new_id)),
+                    Err(e) => {
+                        rollback(&mut alloc, &cow_new, &new_tail);
+                        return Err(e);
+                    }
+                }
+            }
+            for &extra in &extra_per_slot {
+                let mut st = Vec::with_capacity(extra);
+                for _ in 0..extra {
+                    match alloc.alloc() {
+                        Ok(new_id) => {
+                            new_tail.push(new_id);
+                            st.push(new_id);
+                        }
+                        Err(e) => {
+                            rollback(&mut alloc, &cow_new, &new_tail);
+                            return Err(e);
+                        }
+                    }
+                }
+                slot_tails.push(st);
+            }
+            (cow_new, new_tail, slot_tails)
+        };
+
+        let rollback_on_err = |alloc: &Mutex<BlockAllocator>, cow: &[(usize, usize, u32, u32)], tail: &[u32]| {
+            let mut a = lock_alloc(alloc);
+            for &(_, _, _, nid) in cow {
+                let _ = a.release(nid);
+            }
+            for &nid in tail {
+                let _ = a.release(nid);
+            }
+        };
+
+        let mut slots = Vec::with_capacity(b);
+        for (s, ((seq, &(start_pos, t, first_blk, need_blocks)), tail)) in
+            seqs.iter().zip(&ranges).zip(slot_tails).enumerate()
+        {
+            let mut target_blocks = seq.blocks.clone();
+            for &(cs, blk_idx, _, new_id) in &cow_new {
+                if cs == s {
+                    target_blocks[blk_idx] = new_id;
+                }
+            }
+            target_blocks.extend_from_slice(&tail);
+            let write_block_ids = if t > 0 {
+                let slice = &target_blocks[first_blk..need_blocks];
+                match Array::from_indices(slice, &[slice.len()], self.device) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        rollback_on_err(&self.alloc, &cow_new, &new_tail);
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+            slots.push(BatchSlotPlan { start_pos, t, first_blk, need_blocks, target_blocks, write_block_ids });
+        }
+
+        let mut pending_k = self.k_pool.clone();
+        let mut pending_v = self.v_pool.clone();
+        for &(_, _, old_id, new_id) in &cow_new {
+            for l in 0..self.layers {
+                let res = (|| -> Result<()> {
+                    pending_k[l] = pending_k[l].paged_copy_block(old_id, new_id)?;
+                    pending_v[l] = pending_v[l].paged_copy_block(old_id, new_id)?;
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    rollback_on_err(&self.alloc, &cow_new, &new_tail);
+                    return Err(e);
+                }
+            }
+        }
+
+        let layers = self.layers;
+        let seq_refs: Vec<&'a mut PagedSeq> = seqs.iter_mut().map(|s| &mut **s).collect();
+        Ok(PagedBatchWriteTx {
+            pool: self,
+            seqs: seq_refs,
+            slots,
+            cow_new,
+            new_tail,
+            pending_k,
+            pending_v,
+            written_layers: vec![false; layers],
+            committed: false,
+        })
+    }
+}

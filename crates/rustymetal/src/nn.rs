@@ -18,6 +18,7 @@ mod generate;
 mod layers;
 mod mixtral_phi;
 mod model;
+mod paged_forward;
 mod qwen4_checkpoint;
 pub(crate) mod probes_mla;
 pub(crate) mod probes_nh;

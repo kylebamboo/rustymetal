@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 mod kv_load;
-pub use kv_load::{resolve_kv_at_load, tq4_mode_for_model};
+pub use kv_load::{resolve_kv_at_load, resolve_kv_at_load_for_paged, tq4_mode_for_model};
 
 use super::{OffloadMode, OffloadOptions};
 use crate::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant, KvUse, check_memory};

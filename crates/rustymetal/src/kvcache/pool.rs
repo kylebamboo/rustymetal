@@ -16,10 +16,14 @@
 //!   exact full-mode `Prim::KvAttentionPaged` (0-ULP GPU == CPU == contiguous `try_kv_attention`),
 //!   strictly bounding `j < seq.len` (Invariant I1: stale tail rows are never read).
 
+mod attend;
+mod batch;
+pub use batch::{PagedBatchWriteTx, PagedSeqView, SlotQkv};
+
 use super::pool_alloc::lock_alloc;
 pub use super::pool_alloc::{BlockAllocator, PagedSeq, SeqBlocks};
 use super::{KvPlane, KvQuant, u32_of};
-use crate::{Array, AttnImpl, Device, Dtype, Error, Result};
+use crate::{Array, AttnImpl, Device, Dtype, Error, ExecMode, Result};
 use std::sync::{Arc, Mutex};
 
 /// Default logical tokens per physical KV block (`256`).
@@ -228,14 +232,18 @@ impl PagedKvPool {
                 "paged_kv: model has recurrent state; paged KV is not supported".into(),
             ));
         }
+        if model.llama4.is_some() {
+            return Err(Error::Unsupported(
+                "--paged-kv: Llama 4 decoder is not supported in paged serve yet".into(),
+            ));
+        }
         let non_full_model = model.config.sliding_window.is_some()
             || model.config.layer_attn.is_some()
             || model.gpt_oss.is_some()
             || model.gemma4.is_some()
             || model.muse.is_some()
             || model.deepseek2.is_some()
-            || model.nanbeige.is_some()
-            || model.llama4.as_ref().is_some_and(|l4| l4.config.attn_chunk_size > 0);
+            || model.nanbeige.is_some();
         let is_tq4 = cfg.quant.is_some_and(|q| q.is_tq4());
         if is_tq4 && (cfg.window.is_some() || model.config.sliding_window.is_some()) {
             return Err(Error::Unsupported(super::tq4::ERR_SWA_WINDOW_SHIFT.into()));
@@ -570,91 +578,7 @@ impl PagedKvPool {
         offsets: &[u32],
         attn: AttnImpl,
     ) -> Result<Array> {
-        if self.quant.is_none() && attn != AttnImpl::Exact {
-            return Err(Error::Unsupported(format!(
-                "paged_kv: attention impl {attn:?} is not supported (exact only)"
-            )));
-        }
-        if layer >= self.layers {
-            return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.layers)));
-        }
-        if seqs.is_empty() || seqs.len() != offsets.len() {
-            return Err(Error::InvalidArgument("paged_kv: seqs and offsets must be non-empty and equal length".into()));
-        }
-        let bs = self.block_size;
-        let num_blocks = self.num_blocks();
-        let alloc = lock_alloc(&self.alloc);
-        let mut max_blocks = 0usize;
-        for (s, seq) in seqs.iter().enumerate() {
-            if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
-                return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
-            }
-            if seq.len > seq.blocks.len().saturating_mul(bs) {
-                return Err(Error::InvalidArgument(format!(
-                    "paged_kv: seq.len {} exceeds blocks*block_size {}",
-                    seq.len,
-                    seq.blocks.len() * bs
-                )));
-            }
-            let n_blks = seq.len.div_ceil(bs);
-            for (bi, &phys) in seq.blocks[..n_blks].iter().enumerate() {
-                if (phys as usize) >= num_blocks {
-                    return Err(Error::InvalidArgument(format!(
-                        "PagedAttention: block_table[{s}][{bi}] = {phys} out of bounds (num_blocks={num_blocks})"
-                    )));
-                }
-                if alloc.refcount(phys) == 0 {
-                    return Err(Error::InvalidArgument(format!(
-                        "PagedAttention: block_table[{s}][{bi}] = {phys} is freed (refcount=0)"
-                    )));
-                }
-            }
-            max_blocks = max_blocks.max(n_blks);
-        }
-        drop(alloc);
-
-        let b = seqs.len();
-        let max_blocks_padded = max_blocks.max(1);
-        let mut bt_host = vec![0u32; b * max_blocks_padded];
-        let mut sl_host = Vec::with_capacity(b);
-        for (s, seq) in seqs.iter().enumerate() {
-            let n_blks = seq.len.div_ceil(bs);
-            bt_host[s * max_blocks_padded..s * max_blocks_padded + n_blks].copy_from_slice(&seq.blocks[..n_blks]);
-            let sl = u32::try_from(seq.len)
-                .map_err(|_| Error::InvalidArgument(format!("paged_kv: seq.len {} exceeds u32::MAX", seq.len)))?;
-            sl_host.push(sl);
-        }
-        let block_table = Array::from_indices(&bt_host, &[b, max_blocks_padded], self.device)?;
-        let seq_lens = Array::from_indices(&sl_host, &[b], self.device)?;
-        let offsets_arr = Array::from_indices(offsets, &[b], self.device)?;
-        if self.quant.is_some() {
-            if q.dtype() != self.dtype {
-                return Err(Error::InvalidArgument(format!(
-                    "paged_kv: query dtype {:?} does not match quantised pool dtype {:?}",
-                    q.dtype(),
-                    self.dtype
-                )));
-            }
-            return super::tq4::paged_attention_layer_tq4(
-                layer,
-                &self.k_pool[layer],
-                &self.v_pool[layer],
-                q,
-                &block_table,
-                &seq_lens,
-                &offsets_arr,
-                scale,
-                bs,
-                attn,
-                seqs,
-                offsets,
-                num_blocks,
-            );
-        }
-        let (Some(kp), Some(vp)) = (self.k_pool[layer].as_single(), self.v_pool[layer].as_single()) else {
-            return Err(Error::Internal("dense PagedKvPool has non-single plane".into()));
-        };
-        Array::try_kv_attention_paged(q, kp, vp, &block_table, &seq_lens, &offsets_arr, scale, bs)
+        self.try_attention_layer_batch_with_mode(layer, seqs, q, scale, offsets, attn, ExecMode::Exact)
     }
 
     /// Gather `seq`'s active K and V planes (`Single` or split `Tq4 { qs, meta }`) from physical blocks.

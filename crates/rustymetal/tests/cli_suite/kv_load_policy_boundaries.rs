@@ -2,8 +2,8 @@
 
 use crate::{MISSING, TmpPath, run_code};
 use rustymetal::gguf::Gguf;
-use rustymetal::kvcache::{ERR_TQ4_PROTECT_REQUIRES_TQ4, KvCacheConfig, KvQuant};
-use rustymetal::offload::cli::resolve_kv_at_load;
+use rustymetal::kvcache::{ERR_TQ4_PROTECT_REQUIRES_TQ4, KvCacheConfig, KvQuant, PagedKvPool};
+use rustymetal::offload::cli::{resolve_kv_at_load, resolve_kv_at_load_for_paged};
 use rustymetal::serve::config::{ExplicitServeOverrides, parse_router_config_json};
 use rustymetal::{Device, Dtype, Error};
 
@@ -284,4 +284,88 @@ fn single_model_serve_refuses_sparse_kv_on_mla_before_legacy_bypass() {
         assert!(err.contains("--kv-sparse-top-k requires a model supporting sealed KV"), "{quant}: {err}");
         assert!(!err.contains("bypassed on compressed MLA latent cache"), "{quant}: {err}");
     }
+}
+
+#[test]
+fn paged_kv_keeps_legacy_tq4() {
+    use rustymetal::nn::{Config, LlamaModel, Weights};
+    use rustymetal::Array;
+    use std::collections::HashMap;
+
+    // Build an ArchId::Standard uniform-GQA BF16 model with head_dim=64 (both supports_sealed
+    // and PagedKvPool::for_model eligible).
+    let (d, h, hkv, hd, f, vocab, layers) = (64usize, 2usize, 2usize, 64usize, 64usize, 32usize, 3usize);
+    let cfg_json = format!(
+        r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{vocab},"rms_norm_eps":1e-06,"rope_theta":10000.0,"tie_word_embeddings":false}}"#
+    );
+    let config = Config::from_json(&rustymetal::json::parse(&cfg_json).unwrap()).unwrap();
+    let mut wts = HashMap::new();
+    let mut add = |name: String, shape: &[usize]| {
+        let n: usize = shape.iter().product();
+        wts.insert(
+            name,
+            Array::from_slice(&vec![0.01f32; n], shape, Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap(),
+        );
+    };
+    add("model.embed_tokens.weight".into(), &[vocab, d]);
+    for i in 0..layers {
+        let p = format!("model.layers.{i}");
+        for (n, o, k) in [("q_proj", h * hd, d), ("k_proj", hkv * hd, d), ("v_proj", hkv * hd, d), ("o_proj", d, h * hd)] {
+            add(format!("{p}.self_attn.{n}.weight"), &[o, k]);
+        }
+        add(format!("{p}.mlp.gate_proj.weight"), &[f, d]);
+        add(format!("{p}.mlp.up_proj.weight"), &[f, d]);
+        add(format!("{p}.mlp.down_proj.weight"), &[d, f]);
+        add(format!("{p}.input_layernorm.weight"), &[d]);
+        add(format!("{p}.post_attention_layernorm.weight"), &[d]);
+    }
+    add("model.norm.weight".into(), &[d]);
+    add("lm_head.weight".into(), &[vocab, d]);
+    let model = LlamaModel::from_weights(config, &Weights::from_arrays(wts), Device::Cpu).unwrap();
+
+    // Control: without paged_kv, Tq4 upgrades to SealedTq4 on Standard uniform-GQA models.
+    let tq4_default = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() };
+    let non_paged = resolve_kv_at_load("test", &model, tq4_default, None, 4096, 1, false).unwrap();
+    assert_eq!(non_paged.quant, Some(KvQuant::SealedTq4));
+
+    // With paged_kv = true, Tq4 bypasses SealedTq4 upgrade and honors --[no-]kv-tq4-protect-boundaries.
+    for protect in [true, false] {
+        let cfg = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: protect, ..Default::default() };
+        let resolved = resolve_kv_at_load_for_paged("test", &model, cfg, None, 4096, 1, true, true).unwrap();
+        assert_eq!(resolved.quant, Some(KvQuant::Tq4));
+        assert_eq!(resolved.tq4_protect_boundaries, protect);
+        // Resolved config is accepted by PagedKvPool::for_model (does not hit ERR_SEALED_PAGED).
+        let pool = PagedKvPool::for_model(&model, 4, 256, &resolved).unwrap();
+        assert_eq!(pool.quant(), Some(KvQuant::Tq4));
+    }
+
+    // TqK8V4 and None are preserved under paged_kv = true.
+    for q in [None, Some(KvQuant::TqK8V4)] {
+        let cfg = KvCacheConfig { quant: q, tq4_protect_boundaries: false, ..Default::default() };
+        let resolved = resolve_kv_at_load_for_paged("test", &model, cfg, None, 4096, 1, q.is_some(), true).unwrap();
+        assert_eq!(resolved.quant, q);
+        assert!(!resolved.tq4_protect_boundaries);
+    }
+
+    // Unsupported quant modes fail closed with the pinned paged-kv string.
+    for bad in [KvQuant::Auto, KvQuant::Q8, KvQuant::Q4, KvQuant::TqK4V2, KvQuant::TqK3V2, KvQuant::SealedTq4] {
+        let cfg = KvCacheConfig { quant: Some(bad), ..Default::default() };
+        let err = resolve_kv_at_load_for_paged("test", &model, cfg, None, 4096, 1, false, true).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(ref m) if m == "--paged-kv supports only --kv-quant none, tq4, or tq-k8v4"),
+            "{bad:?}: {err:?}"
+        );
+    }
+
+    // --kv-sparse-top-k fails closed under paged_kv = true.
+    let sparse = KvCacheConfig {
+        quant: Some(KvQuant::Tq4),
+        dyadic_sparse: Some(rustymetal::kvcache::DyadicSparseConfig::new(8)),
+        ..Default::default()
+    };
+    let err = resolve_kv_at_load_for_paged("test", &model, sparse, None, 4096, 1, false, true).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "--paged-kv cannot be combined with --kv-sparse-top-k"),
+        "{err:?}"
+    );
 }
