@@ -4,6 +4,7 @@
 
 mod dense;
 mod deq_tiles;
+mod fp4_qmv;
 mod gguf_core;
 mod gguf_mm64;
 mod gguf_mm64_act;

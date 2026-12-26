@@ -416,6 +416,47 @@ formats across `qmv`, `qmv_add`, and `act`. Fast to Exact tolerances for F32, F1
 are respectively `5e-4 / 3e-3 / 2e-2` for NVFP4 `qmv` and `5e-4 / 6e-3 / 3e-2` for `act`.
 [Q8_0 shader](../../crates/kernels/src/msl/fast/gguf_q80_t1.metal) · [NVFP4 shader](../../crates/kernels/src/msl/fast/gguf_nvfp4_t1.metal) · [Regression tests](../../crates/rustymetal/tests/nvfp4_u8meta_and_q8_il.rs)
 
+### Factored half2 E2M1 Fast QMV for dense MXFP4 and MoE FP4
+
+Dense `MXFP4` QMV (`m1`, `m1_add`, `m4`, `m7`, `act` in `gguf_qmv_t1.metal`, plus `NVFP4` fallback /
+multi-row `m4`/`m7`/`act`) and gathered MoE `MXFP4`/`NVFP4` QMV (`t1_moe_gguf_qmv`, `t1_moe_gguf_qmv_act`
+in `moe_qmv_t1.metal`) share the compile-time `T1Fp4Qmv` trait in `gguf_fp4_t1.metal`. Every non-FP4
+format instantiates the unchanged generic scalar loop (`T1Fp4Qmv<F>::ENABLED == false`), and
+`ExecMode::Exact` (`gguf_fp4.metal`) remains `0-ULP` untouched.
+
+- **Packed loads & activation reuse:** Each 16-weight segment reads two `u32` words via 4-byte-aligned
+  `packed_uint2` (never 16-byte `uint4`), supporting non-power-of-2 row widths such as `K = 2880`.
+  Permuted activation pairs `xe[4]` are loaded once per segment and reused across `NR = 2` output rows
+  (and across `gate` and `up` in fused `act`). For `NVFP4`, each row's `row_scale_2` is hoisted once
+  before the K-loop.
+- **Widen-before-multiply invariant:** `t1_fp4_word_dot` decodes nibble pairs `(0,4)`, `(1,5)`, `(2,6)`,
+  `(3,7)` into `half2` values equal to signed `kvalues_mxfp4 * 2^-15`, then widens each `half2` to
+  `float2` *before* multiplying by `xe`. Multiplying in `half2` first would flush `±0.5` nibbles
+  (`0x0200` = `2^-15`) to zero at small `|x|` (such as `|x| = 5e-4 < 2^-9`) across Apple7–Apple10 GPUs.
+- **MXFP4 E8M0 double-edge scaling (`math_mode(safe)`):** Because `dot16` carries a `2^-15` factor
+  relative to `kvalues_mxfp4`, `t1_mxfp4_apply_scale` restores `2^15 * 2^(e - 128) = 2^(e - 113)`:
+  - For `e <= 240`: `dot16 * as_type<float>((e + 14) << 23)` applies a single normal f32 factor
+    `2^(e - 113)` spanning `2^-113` (`e = 0`) through `2^127` (`e = 240`), immune to FTZ at `e = 0, 1`.
+  - For `e > 240` (`241..=255`): `(dot16 * 32768.0f) * as_type<float>((e - 1) << 23)` applies `2^15`
+    and then normal f32 `2^(e - 128)` (`2^113 .. 2^127`) in two steps so `e + 14 >= 255` never
+    overflows to infinity.
+  - The factoring window is `e in 2..=251` with nonzero `|x| >= 2^-111`; outside it, pre-scale vs
+    post-scale FTZ or overflow can differ (`e < 2` for tiny nibbles with large `|x|`, or `e >= 252`
+    for large nibbles with small `|x|`).
+- **NVFP4 MoE & fallback QMV scaling (`math_mode(safe)`):** Uses `t1_fp4_ue4m3_scale_byte`,
+  `t1_fp4_nvfp4_scale` (FTZ flush of exponent-zero `ue4m3(d) * row_scale_2` before multiplying by
+  `32768.0f`), and safe-math multiplication `dot16 * sc` preserving IEEE `0.0 * NaN`, matching the
+  dedicated `gguf_nvfp4_t1.metal` semantics and factoring window above.
+- **Evidence:** Dense `MXFP4` (`m1`, `m1_add`, `m4`, `m7`, `act`) and MoE `MXFP4`/`NVFP4` (`qmv`,
+  `qmv_act` SwiGLU/GeGLU/oai, optional bias) across `K in {2880, 4096}` and `{F32, F16, BF16}`, plus
+  the 16-nibble `|x| = 5e-4` underflow canary × `e in {0, 1, 2, 127, 240, 241, 254, 255}`, `NVFP4`
+  FTZ parity, `0-ULP` repeat determinism, and `kernelRegisterSpill = 0` in `spillcheck`.
+  [FP4 helpers](../../crates/kernels/src/msl/fast/gguf_fp4_t1.metal) ·
+  [Dense QMV](../../crates/kernels/src/msl/fast/gguf_qmv_t1.metal) ·
+  [MoE QMV](../../crates/kernels/src/msl/fast/moe_qmv_t1.metal) ·
+  [Dense FP4 QMV tests](../../crates/rustymetal/tests/fast_t1_gguf/fp4_qmv.rs) ·
+  [MoE FP4 QMV tests](../../crates/rustymetal/tests/fast_t1_moe/fp4_qmv.rs)
+
 ### Tile staging and spill evidence
 
 The generic `T1GgufLowBit::deq_word_half4` used for Q1_0, Q2_0 and PTQ1_0 extracts four codes

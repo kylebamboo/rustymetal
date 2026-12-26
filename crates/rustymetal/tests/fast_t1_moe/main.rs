@@ -20,6 +20,7 @@ fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &st
 }
 
 mod attention;
+mod fp4_qmv;
 mod kernels;
 mod moe;
 mod rel_sink;

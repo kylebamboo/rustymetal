@@ -26,6 +26,85 @@ static inline void t1_moe_load_seg_words(device const uint* QS, ulong qbase, thr
     T1QRead<F>::template seg_words<W_PER_SEG>(QS, qbase, out);
 }
 
+template <typename T>
+static inline void t1_moe_qmv_load_x16(
+    device const T* X, long base, uint k0, long cs, bool aligned4, bool contig, thread float4* xe
+) {
+    if (aligned4) {
+        device const vec<T, 4>* xp = reinterpret_cast<device const vec<T, 4>*>(X + base + long(k0));
+        t1_fp4_pack_x16(float4(xp[0]), float4(xp[1]), float4(xp[2]), float4(xp[3]), xe);
+    } else {
+        t1_fp4_pack_x16(
+            t1_moe_qmv_load4(X, base, k0 + 0u,  cs, false, contig),
+            t1_moe_qmv_load4(X, base, k0 + 4u,  cs, false, contig),
+            t1_moe_qmv_load4(X, base, k0 + 8u,  cs, false, contig),
+            t1_moe_qmv_load4(X, base, k0 + 12u, cs, false, contig),
+            xe);
+    }
+}
+
+template <typename T, typename F, bool FP4 = T1Fp4Qmv<F>::ENABLED>
+struct T1MoeQmvLoop {
+    static inline void run(
+        device const T* X, device const uint* QS, device const uint* MT,
+        ulong wrow0, ulong wrow1, bool has1, uint n_segs, uint K,
+        long x_row, long x_cs, bool aligned4, bool contig, uint lane,
+        thread float (&acc)[2]
+    ) {
+        constexpr uint W_PER_SEG = 16u / F::PER;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const uint k0 = seg << 4;
+            const typename F::Meta ms0 = F::seg(MT, wrow0, k0, K);
+            const typename F::Meta ms1 = F::seg(MT, wrow1, k0, K);
+            const ulong qbase0 = T1QL<F>::at(wrow0, seg * 16u, K);
+            const ulong qbase1 = T1QL<F>::at(wrow1, seg * 16u, K);
+            uint ws0[W_PER_SEG], ws1[W_PER_SEG];
+            t1_moe_load_seg_words<F, W_PER_SEG>(QS, qbase0, ws0);
+            if (has1) t1_moe_load_seg_words<F, W_PER_SEG>(QS, qbase1, ws1);
+            _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                const uint w0 = ws0[j];
+                const uint w1 = has1 ? ws1[j] : 0u;
+                const typename F::Meta mw0 = F::word(ms0, j);
+                const typename F::Meta mw1 = F::word(ms1, j);
+                _Pragma("unroll") for (uint ex = 0; ex < F::PER; ex += 4u) {
+                    const float4 xv = t1_moe_qmv_load4(X, x_row, k0 + j * F::PER + ex, x_cs, aligned4, contig);
+                    const float4 dw0 = float4(
+                        F::deq(w0, ex, mw0), F::deq(w0, ex + 1u, mw0),
+                        F::deq(w0, ex + 2u, mw0), F::deq(w0, ex + 3u, mw0));
+                    acc[0] += dot(xv, dw0);
+                    if (has1) {
+                        const float4 dw1 = float4(
+                            F::deq(w1, ex, mw1), F::deq(w1, ex + 1u, mw1),
+                            F::deq(w1, ex + 2u, mw1), F::deq(w1, ex + 3u, mw1));
+                        acc[1] += dot(xv, dw1);
+                    }
+                }
+            }
+        }
+    }
+};
+
+template <typename T, typename F>
+struct T1MoeQmvLoop<T, F, true> {
+    static inline void run(
+        device const T* X, device const uint* QS, device const uint* MT,
+        ulong wrow0, ulong wrow1, bool has1, uint n_segs, uint K,
+        long x_row, long x_cs, bool aligned4, bool contig, uint lane,
+        thread float (&acc)[2]
+    ) {
+        const typename T1Fp4Qmv<F>::RowState rs0 = T1Fp4Qmv<F>::init_row(MT, wrow0, K);
+        const typename T1Fp4Qmv<F>::RowState rs1 = has1 ? T1Fp4Qmv<F>::init_row(MT, wrow1, K) : rs0;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            float4 xe[4];
+            t1_moe_qmv_load_x16(X, x_row, seg << 4, x_cs, aligned4, contig, xe);
+            acc[0] += T1Fp4Qmv<F>::dot16(T1Fp4Qmv<F>::load_seg(QS, MT, wrow0, seg, K, rs0), xe);
+            if (has1) {
+                acc[1] += T1Fp4Qmv<F>::dot16(T1Fp4Qmv<F>::load_seg(QS, MT, wrow1, seg, K, rs1), xe);
+            }
+        }
+    }
+};
+
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_qmv(
     device const T*               X    [[buffer(0)]],
@@ -40,7 +119,6 @@ template <typename T, typename F>
     uint                          lane  [[thread_index_in_simdgroup]]
 ) {
     constexpr uint NR = 2;
-    constexpr uint W_PER_SEG = 16u / F::PER;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     const uint row = tg.y;
     const uint rows = P.t * P.kk;
@@ -72,35 +150,7 @@ template <typename T, typename F>
     const ulong wrow0 = e_col_base + n_base;
     const ulong wrow1 = has1 ? (e_col_base + n_base + 1u) : wrow0;
     const bool aligned4 = contig && ((x_row & 3l) == 0l);
-    for (uint seg = lane; seg < n_segs; seg += 32u) {
-        const uint k0 = seg << 4;
-        const typename F::Meta ms0 = F::seg(MT, wrow0, k0, P.k);
-        const typename F::Meta ms1 = F::seg(MT, wrow1, k0, P.k);
-        const ulong qbase0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
-        const ulong qbase1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
-        uint ws0[W_PER_SEG], ws1[W_PER_SEG];
-        t1_moe_load_seg_words<F, W_PER_SEG>(QS, qbase0, ws0);
-        if (has1) t1_moe_load_seg_words<F, W_PER_SEG>(QS, qbase1, ws1);
-        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-            const uint w0 = ws0[j];
-            const uint w1 = has1 ? ws1[j] : 0u;
-            const typename F::Meta mw0 = F::word(ms0, j);
-            const typename F::Meta mw1 = F::word(ms1, j);
-            _Pragma("unroll") for (uint ex = 0; ex < F::PER; ex += 4u) {
-                const float4 xv = t1_moe_qmv_load4(X, x_row, k0 + j * F::PER + ex, P.x_cs, aligned4, contig);
-                const float4 dw0 = float4(
-                    F::deq(w0, ex, mw0), F::deq(w0, ex + 1u, mw0),
-                    F::deq(w0, ex + 2u, mw0), F::deq(w0, ex + 3u, mw0));
-                acc[0] += dot(xv, dw0);
-                if (has1) {
-                    const float4 dw1 = float4(
-                        F::deq(w1, ex, mw1), F::deq(w1, ex + 1u, mw1),
-                        F::deq(w1, ex + 2u, mw1), F::deq(w1, ex + 3u, mw1));
-                    acc[1] += dot(xv, dw1);
-                }
-            }
-        }
-    }
+    T1MoeQmvLoop<T, F>::run(X, QS, MT, wrow0, wrow1, has1, n_segs, P.k, x_row, P.x_cs, aligned4, contig, lane, acc);
 
     const bool has_bias = (P.aux == 1u);
     const bool is_crelu2 = (P.aux == 2u);
@@ -116,6 +166,90 @@ template <typename T, typename F>
         }
     }
 }
+
+template <typename T, typename F, bool FP4 = T1Fp4Qmv<F>::ENABLED>
+struct T1MoeQmvActLoop {
+    static inline void run(
+        device const T* X,
+        device const uint* G_QS, device const uint* G_MT,
+        device const uint* U_QS, device const uint* U_MT,
+        ulong wrow0, ulong wrow1, bool has1, uint n_segs, uint K,
+        long x_row, long x_cs, bool aligned4, bool contig, uint lane,
+        thread float (&acc_g)[2], thread float (&acc_u)[2]
+    ) {
+        constexpr uint W_PER_SEG = 16u / F::PER;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const uint k0 = seg << 4;
+            const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, K);
+            const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, K);
+            const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, K);
+            const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, K);
+            const ulong qbase0 = T1QL<F>::at(wrow0, seg * 16u, K);
+            const ulong qbase1 = T1QL<F>::at(wrow1, seg * 16u, K);
+            uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
+            t1_moe_load_seg_words<F, W_PER_SEG>(G_QS, qbase0, wgs0);
+            t1_moe_load_seg_words<F, W_PER_SEG>(U_QS, qbase0, wus0);
+            if (has1) {
+                t1_moe_load_seg_words<F, W_PER_SEG>(G_QS, qbase1, wgs1);
+                t1_moe_load_seg_words<F, W_PER_SEG>(U_QS, qbase1, wus1);
+            }
+            _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                const uint wg0 = wgs0[j], wu0 = wus0[j];
+                const uint wg1 = has1 ? wgs1[j] : 0u, wu1 = has1 ? wus1[j] : 0u;
+                const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
+                const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
+                _Pragma("unroll") for (uint ex = 0; ex < F::PER; ex += 4u) {
+                    const float4 xv = t1_moe_qmv_load4(X, x_row, k0 + j * F::PER + ex, x_cs, aligned4, contig);
+                    const float4 dg0 = float4(
+                        F::deq(wg0, ex, mwg0), F::deq(wg0, ex + 1u, mwg0),
+                        F::deq(wg0, ex + 2u, mwg0), F::deq(wg0, ex + 3u, mwg0));
+                    const float4 du0 = float4(
+                        F::deq(wu0, ex, mwu0), F::deq(wu0, ex + 1u, mwu0),
+                        F::deq(wu0, ex + 2u, mwu0), F::deq(wu0, ex + 3u, mwu0));
+                    acc_g[0] += dot(xv, dg0);
+                    acc_u[0] += dot(xv, du0);
+                    if (has1) {
+                        const float4 dg1 = float4(
+                            F::deq(wg1, ex, mwg1), F::deq(wg1, ex + 1u, mwg1),
+                            F::deq(wg1, ex + 2u, mwg1), F::deq(wg1, ex + 3u, mwg1));
+                        const float4 du1 = float4(
+                            F::deq(wu1, ex, mwu1), F::deq(wu1, ex + 1u, mwu1),
+                            F::deq(wu1, ex + 2u, mwu1), F::deq(wu1, ex + 3u, mwu1));
+                        acc_g[1] += dot(xv, dg1);
+                        acc_u[1] += dot(xv, du1);
+                    }
+                }
+            }
+        }
+    }
+};
+
+template <typename T, typename F>
+struct T1MoeQmvActLoop<T, F, true> {
+    static inline void run(
+        device const T* X,
+        device const uint* G_QS, device const uint* G_MT,
+        device const uint* U_QS, device const uint* U_MT,
+        ulong wrow0, ulong wrow1, bool has1, uint n_segs, uint K,
+        long x_row, long x_cs, bool aligned4, bool contig, uint lane,
+        thread float (&acc_g)[2], thread float (&acc_u)[2]
+    ) {
+        const typename T1Fp4Qmv<F>::RowState rsg0 = T1Fp4Qmv<F>::init_row(G_MT, wrow0, K);
+        const typename T1Fp4Qmv<F>::RowState rsu0 = T1Fp4Qmv<F>::init_row(U_MT, wrow0, K);
+        const typename T1Fp4Qmv<F>::RowState rsg1 = has1 ? T1Fp4Qmv<F>::init_row(G_MT, wrow1, K) : rsg0;
+        const typename T1Fp4Qmv<F>::RowState rsu1 = has1 ? T1Fp4Qmv<F>::init_row(U_MT, wrow1, K) : rsu0;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            float4 xe[4];
+            t1_moe_qmv_load_x16(X, x_row, seg << 4, x_cs, aligned4, contig, xe);
+            acc_g[0] += T1Fp4Qmv<F>::dot16(T1Fp4Qmv<F>::load_seg(G_QS, G_MT, wrow0, seg, K, rsg0), xe);
+            acc_u[0] += T1Fp4Qmv<F>::dot16(T1Fp4Qmv<F>::load_seg(U_QS, U_MT, wrow0, seg, K, rsu0), xe);
+            if (has1) {
+                acc_g[1] += T1Fp4Qmv<F>::dot16(T1Fp4Qmv<F>::load_seg(G_QS, G_MT, wrow1, seg, K, rsg1), xe);
+                acc_u[1] += T1Fp4Qmv<F>::dot16(T1Fp4Qmv<F>::load_seg(U_QS, U_MT, wrow1, seg, K, rsu1), xe);
+            }
+        }
+    }
+};
 
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_qmv_act(
@@ -134,7 +268,6 @@ template <typename T, typename F>
     uint                          lane   [[thread_index_in_simdgroup]]
 ) {
     constexpr uint NR = 2;
-    constexpr uint W_PER_SEG = 16u / F::PER;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     const uint row = tg.y;
     const uint rows = P.t * P.kk;
@@ -170,49 +303,9 @@ template <typename T, typename F>
     const ulong wrow0 = e_col_base + n_base;
     const ulong wrow1 = has1 ? (e_col_base + n_base + 1u) : wrow0;
     const bool aligned4 = contig && ((x_row & 3l) == 0l);
-    for (uint seg = lane; seg < n_segs; seg += 32u) {
-        const uint k0 = seg << 4;
-        const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, P.k);
-        const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
-        const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
-        const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
-        const ulong qbase0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
-        const ulong qbase1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
-        uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
-        t1_moe_load_seg_words<F, W_PER_SEG>(G_QS, qbase0, wgs0);
-        t1_moe_load_seg_words<F, W_PER_SEG>(U_QS, qbase0, wus0);
-        if (has1) {
-            t1_moe_load_seg_words<F, W_PER_SEG>(G_QS, qbase1, wgs1);
-            t1_moe_load_seg_words<F, W_PER_SEG>(U_QS, qbase1, wus1);
-        }
-        _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-            const uint wg0 = wgs0[j], wu0 = wus0[j];
-            const uint wg1 = has1 ? wgs1[j] : 0u, wu1 = has1 ? wus1[j] : 0u;
-            const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
-            const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
-            _Pragma("unroll") for (uint ex = 0; ex < F::PER; ex += 4u) {
-                const float4 xv = t1_moe_qmv_load4(X, x_row, k0 + j * F::PER + ex, P.x_cs, aligned4, contig);
-                const float4 dg0 = float4(
-                    F::deq(wg0, ex, mwg0), F::deq(wg0, ex + 1u, mwg0),
-                    F::deq(wg0, ex + 2u, mwg0), F::deq(wg0, ex + 3u, mwg0));
-                const float4 du0 = float4(
-                    F::deq(wu0, ex, mwu0), F::deq(wu0, ex + 1u, mwu0),
-                    F::deq(wu0, ex + 2u, mwu0), F::deq(wu0, ex + 3u, mwu0));
-                acc_g[0] += dot(xv, dg0);
-                acc_u[0] += dot(xv, du0);
-                if (has1) {
-                    const float4 dg1 = float4(
-                        F::deq(wg1, ex, mwg1), F::deq(wg1, ex + 1u, mwg1),
-                        F::deq(wg1, ex + 2u, mwg1), F::deq(wg1, ex + 3u, mwg1));
-                    const float4 du1 = float4(
-                        F::deq(wu1, ex, mwu1), F::deq(wu1, ex + 1u, mwu1),
-                        F::deq(wu1, ex + 2u, mwu1), F::deq(wu1, ex + 3u, mwu1));
-                    acc_g[1] += dot(xv, dg1);
-                    acc_u[1] += dot(xv, du1);
-                }
-            }
-        }
-    }
+    T1MoeQmvActLoop<T, F>::run(
+        X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has1, n_segs, P.k,
+        x_row, P.x_cs, aligned4, contig, lane, acc_g, acc_u);
 
     const bool is_oai = (P.aux == 2u);
     const ulong b_base = is_oai ? (ulong(e) * P.n) : 0ul;
