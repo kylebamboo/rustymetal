@@ -1,6 +1,6 @@
 # Vision input (`--mmproj`): design and reference notes
 
-Status: **shipped** (image decode, `--mmproj` for Qwen4, Gemma 4, Mistral Small 4 and Muse Glimmer, end to end in §8, plus [image and ordered frame embeddings](SERVE_REFERENCE.md#multimodal-embeddings)). This document records what the reference does, measured on this machine,
+Status: **shipped** (image decode, `--mmproj` for Qwen4, Gemma 4, Mistral Small 4, Muse Glimmer 1.5 and Llama 4, end to end in §8, plus [image and ordered frame embeddings](SERVE_REFERENCE.md#multimodal-embeddings)). This document records what the reference does, measured on this machine,
 and how rustymetal reproduces it. Later phases update the "Status" lines as pieces land.
 
 Reference: llama.cpp **1.2.0** (Homebrew bottle, build 13368, commit `7b923e60a`), the binary the user's
@@ -13,7 +13,7 @@ difference was measured, not assumed. Harnesses used for the measurements link t
 
 | | Qwen4-35B-A3B `mmproj-BF16.gguf` | Gemma 4 26B-A4B `mmproj-BF16.gguf` |
 |---|---|---|
-| `clip.projector_type` | `qwen3vl_merger` | `gemma4v` (key `clip.vision.projector_type`; Mistral Small 4 writes `pixtral`, §5.3b) |
+| `clip.projector_type` | `qwen3vl_merger` | `gemma4v` (key `clip.vision.projector_type`; Mistral Small 4 writes `pixtral`, §5.3b; Llama 4 writes `llama4`, §5.3c) |
 | tensors | 334 (224 F32, 110 BF16) | 356 (166 F32, 190 BF16) |
 | ViT | 27 blocks, `n_embd` 1152, 16 heads (`d_head` 72), FFN 4304, LayerNorm (w+b), eps 1e-6 | 27 blocks, 1152, 16 heads (72), FFN 4304 (gated), RMSNorm, eps 1e-6 |
 | patch | 16×16, two Conv3D temporal kernels `v.patch_embd.weight{,.1}` F32 `[16,16,3,1152]` + bias | 16×16 conv, no bias |
@@ -329,6 +329,30 @@ patches, not the break rows: a capped image has `rows - 1` more tokens). An `Ima
 `clip.vision.rope_theta` is read when present (default 10000). Prompt: `[IMG]` x tokens then `[IMG_END]` (no start token).
 The rows replace the embedding in the MLA forward (positions stay 1-D). Checked against transformers on a
 tiny random tower (`tests/multimodal/pixtral_vision.rs`, f32 round-off, GPU == CPU).
+
+### 5.3c Llama 4 (`llama4`)
+
+Encoder (`vision/llama4.rs`, [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md) §3): tiled square-canvas ViT
+(`clip.vision.image_size`, default 336; `clip.vision.projector.scale_factor`, default 2;
+`clip.vision.image_max_tiles`, default 16). Canvas selection picks the smallest fitting scale `>= 1`
+(or largest `< 1` when shrinking; ties prefer fewer tiles), bilinearly resizes without upscaling past
+`max(orig, tile_side)`, and zero-pads on the right and bottom; multi-tile images also compute a bilinear
+square thumbnail of the original image. Each tile runs patch projection + trailing `v.class_embd` +
+learned `v.position_embd.weight` + optional `v.pre_ln`, pre-LN bidirectional ViT blocks with adjacent-pair
+2-D RoPE (first `head_dim / 4` pairs by `X + 1`, second by `Y + 1`, CLS at `0`) and erf GELU (`clip.use_silu = true`
+and QuickGELU `clip.use_gelu = false` without `clip.use_gelu_erf = true` are refused), optional `v.post_ln`,
+pixel shuffle `(output_y, output_x, inner_y, inner_x, channel)`, and bias-free `mm.model.mlp.1 -> erf GELU -> mm.model.mlp.2 -> erf GELU -> mm.model.fc` emitting F32.
+
+Host attachment caches F32 embeddings for `<|tile_x_separator|>`, `<|tile_y_separator|>`, and `<|image|>`
+once from the language model (`tpt + 1` tokens for one tile, `(tiles + 1) * (tpt + 1)` for multiple tiles;
+`ImageEmbedding` uses `nx = tokens, ny = 1`). `--image-min-tokens` is refused; `--image-max-tokens`
+must be at least `tpt + 1` and caps the tile budget. Prompt rendering uses the per-process random
+`vision::media_marker()` and disarms literal vision markers/separators with U+200B before expanding to
+`<|image_start|><|patch|><|image_end|>`. Spliced rows advance 1-D positions in the `llama4` forward;
+batched multimodal forward (`b > 1`) is refused, and Fast attention falls back to T2 at head dimension 88.
+Tested on synthetic F32/BF16/Q8_0 fixtures (GPU == CPU 0 ULP, chunked == one-shot prefill, independent F64
+oracle with mutations, and header/sizing/host refusals: `tests/multimodal/llama4_vision.rs`,
+`tests/multimodal/llama4_vision_oracle.rs`).
 
 ### 5.4 Prompt / prefix cache, persistence and request limits
 

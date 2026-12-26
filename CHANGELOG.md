@@ -7,6 +7,23 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Llama 4 (`llama4`) tiled vision projector (`--mmproj`):
+  - Adds `vision/llama4.rs` (`ProjectorKind::Llama4`, `SUPPORTED_VISION_PROJECTORS` `"llama4"`),
+    tiled canvas selection and bilinear RGB8 preprocessing with right/bottom zero-padding and
+    multi-tile square thumbnails (`vision/preprocess.rs`, `PendingImage.thumbnail`), 2-D adjacent
+    RoPE (`X + 1`, `Y + 1`, CLS at `0`), pre-LN bidirectional ViT blocks with erf GELU, pixel
+    shuffle `(output_y, output_x, inner_y, inner_x, channel)`, bias-free `mlp.1 -> erf GELU ->
+    mlp.2 -> erf GELU -> fc` F32 output, and standalone `VisionModel::encode_tiles`.
+  - Attaches host separator embeddings (`<|tile_x_separator|>`, `<|tile_y_separator|>`, `<|image|>`)
+    at `vision::attach`, splices media rows into `llama4` (`prepare_env` via `qwen4::mm::embed`,
+    refusing `b > 1` multimodal forwards), disarms literal vision markers/separators with U+200B in
+    chat templates (`vision::protect_llama4_markers`, `serve::chat::template::encode_body`), and
+    validates activation metadata (`clip.use_silu=true` and QuickGELU `clip.use_gelu=false` without
+    `clip.use_gelu_erf=true` refused in both `mmproj::inspect_header` and `vision/llama4::sizing`,
+    explicit `clip.use_gelu_erf=true` accepted), oversized single tiles (`Error::Format`), manual
+    sizing rules, and `--image-min-tokens` / `--image-max-tokens` limits.
+    [Llama 4 contract](docs/FP_CONTRACT_LLAMA4.md#3-vision-projector-clipprojector_type--llama4) ·
+    [Vision notes](docs/VISION.md#53c-llama-4-llama4)
 - DeepSeek V4.1 (`deepseek41`) Tier T1 (`ExecMode::Fast`) CSA2 attention and hyper-connections:
   - Adds fused shared-KV CSA2 attention (`Prim::FastCsa2Attention`, `deepseek41/csa2_t1.rs`,
     `eval/fast_csa2.rs`, `csa2_attn_t1.metal`) grouping 8 query heads per shared K/V plane with

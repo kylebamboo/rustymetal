@@ -497,8 +497,8 @@ hybrid decoder: `Prim::GatedDeltaRule`, the Gated DeltaNet layer graph, the gate
 zero-centred norms, and the recurrent states in the KV cache). Its gradient and LoRA on hybrids:
 [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md). Qwen4 (`qwen4exp` / `qwen4_moe`)
 multi-stream hyper-connections, lightning-indexer sparse attention, and N-gram per-layer embeddings:
-[FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md). Llama 4 (`llama4` Scout / Maverick) iRoPE schedule and
-sigmoid pre-input MoE routing: [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md). Inkling 2 (`inkling2` /
+[FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md). Llama 4 (`llama4` Scout / Maverick) iRoPE schedule,
+sigmoid pre-input MoE routing, and tiled vision projector (`clip.projector_type = "llama4"`): [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md). Inkling 2 (`inkling2` /
 `inkling2_loop`, including `*_text` HF `model_type`s) looped MoE, relative-position + dynamic-sink attention, shortconv, block attention
 residuals, mixed-precision HF safetensors loader / streaming `hf-to-gguf` export (§8), and cacheless eval-only per-depth loop exit NLL probe (§9): [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Muse-Glimmer (`muse-glimmer`) 4-norm sandwich,
 3:1 SWA + interleaved RoPE / NoPE schedule, pre-`o_proj` attention gate, and scaled softcapped logits / QLoRA:

@@ -80,23 +80,61 @@ On sparse MoE layers (`(i + 1) % interleave_moe_layer_step == 0`):
 
 ## 3. Vision projector (`clip.projector_type = "llama4"`)
 
-The canvas uses the smallest fitting scale, or the greatest scale below one when every
-canvas requires shrinking. Equal scales prefer the smallest area. Bilinear RGB8 resize
-and zero padding on the right and bottom produce square tiles in raster order. Each tile uses
-planar F32 normalization and channel/row/column patch features. Append CLS after the patch
-rows and add the learned position table before the optional pre-LayerNorm.
+Supported only on `llama4` causal hosts (`vision::attach` refuses other decoders and
+`vision::load_store_for_encoder` refuses bidirectional encoders). Header inspection
+(`mmproj::inspect_header`) and projector loading (`vision/llama4.rs`) validate metadata fail-closed:
 
-Each head uses adjacent RoPE pairs. The first `head_dim / 4` pairs use patch X + 1,
-and the second `head_dim / 4` pairs use Y + 1.
-Both axes share the inverse frequencies for a rotary dimension of `head_dim / 2`. CLS uses
-zero on both axes. Pre-LayerNorm blocks use unbiased bidirectional attention and erf GELU
-in the FFN. After optional post-LayerNorm, drop CLS and gather each spatial group as
-`(output_y, output_x, inner_y, inner_x, channel)`. The bias-free projector applies
-`mlp.1 → erf GELU → mlp.2 → erf GELU → fc` and emits F32.
+- **Geometry & normalization bounds:** `clip.vision.image_size` (default `336`, `1..=2048`,
+  divisible by `patch_size`), `clip.vision.projector.scale_factor` (default `2`, `1..=16`, dividing
+  `grid = image_size / patch_size`), `clip.vision.image_max_tiles` (default `16`, `1..=16`),
+  `head_dim = n_embd / n_head` positive and divisible by `4`, and finite `clip.vision.image_mean` /
+  `image_std` with `std > 0`. (By contrast, `clip.vision.rope_theta` is not fail-closed:
+  `vision.rs` silently falls back to `10_000.0` when absent, non-numeric, non-finite, or `<= 0.0`.)
+- **Activation metadata:** `clip.use_silu = true` is refused; `clip.use_gelu = false` without
+  `clip.use_gelu_erf = true` (QuickGELU) is refused; explicit `clip.use_gelu_erf = true` is
+  accepted (even alongside `clip.use_gelu = false`). FFN and projector always evaluate owned erf GELU.
+- **Token counts & limits:** Let `tpt = (grid / scale_factor)^2`. One tile emits `tpt + 1` tokens;
+  `tiles > 1` emits `(tiles + 1) * (tpt + 1)` tokens. A single tile exceeding `MAX_MEDIA_TOKENS`
+  (`tpt + 1 > 8192`) is refused at load as `Error::Format`. `--image-min-tokens` is refused
+  (`Error::Unsupported`); `--image-max-tokens` below `tpt + 1` is refused (`Error::InvalidArgument`)
+  and otherwise caps tiles to `clamp(max_tokens / (tpt + 1) - 1, 1, max_tiles)`. Manual invalid
+  sizing rules (`align == 0`, `min_pixels == 0`, `max_pixels < min_pixels`, or zero `patch_size` /
+  `n_merge`) fail closed (`Error::InvalidArgument` / `0` tokens). Canvas pixel count is capped at
+  `MAX_PIXELS` (`2^25 = 33,554,432`).
 
-Tiles are evaluated individually. A single tile follows the image separator. Multiple tiles
-use X separators between columns and a Y separator after every row, followed by the image
-separator and a bilinear square thumbnail of the original image. Separator rows are cached
-once from the host token embedding. Spliced image rows advance the language model's regular
-1D positions. Fast attention falls back to T2 at head dimension 88. Exact CPU/Metal and whole-image chunked/one-shot prefill agree at 0 ULP.
-The independent F64 vision oracle uses `max_abs_diff <= 1e-4 * max(max_abs_ref, 1.0)`.
+The canvas uses the smallest fitting scale (`scale >= 1.0`), or the greatest scale below one when
+every canvas requires shrinking; equal scales prefer the smallest tile count (`tx * ty`), then
+narrower width. For a source image `(w, h)` inside the chosen canvas `(tw, th)` with tile side `s`,
+the content is fit into `(min(tw, max(w, s)), min(th, max(h, s)))` without upscaling past
+`max(orig, s)` to destination `(rw, rh)` using Pillow-compatible bilinear RGB8 resampling, then
+zero-padded on the right and bottom to produce square tiles in raster order. Both bilinear resizes
+— canvas fit `(dst_w, dst_h) = (rw, rh)` and multi-tile thumbnail `(dst_w, dst_h) = (s, s)` —
+transpose the source before resizing and transpose the result back whenever `dst_w * h > MAX_PIXELS`
+(`vision/preprocess.rs:resize_llama4`). Each tile uses planar
+F32 normalization `(u8 / 255.0 - mean) / std` and channel/row/column patch features (`v.patch_embd`
+as 4-D `[d, 3, p, p]` or flattened `[d, 3*p*p]`, bias-free). Append `v.class_embd` after the patch
+rows and add `v.position_embd.weight` before the optional `v.pre_ln` LayerNorm.
+
+Each head uses adjacent RoPE pairs (`traditional = true`). The first `head_dim / 4` pairs use patch
+`X + 1`, and the second `head_dim / 4` pairs use `Y + 1`. Both axes share the inverse frequencies
+for a rotary dimension of `head_dim / 2`. CLS uses zero on both axes. Pre-LayerNorm blocks
+(optional biases on norms and linear projections) use unbiased bidirectional attention
+(`scale = 1 / sqrt(head_dim)`) and erf GELU in the FFN. After optional `v.post_ln`, drop CLS and
+gather each spatial group as `(output_y, output_x, inner_y, inner_x, channel)`. The bias-free
+projector applies `mm.model.mlp.1 → erf GELU → mm.model.mlp.2 → erf GELU → mm.model.fc` and emits
+F32.
+
+Tiles are evaluated individually. A single tile follows the `<|image|>` separator. Multiple tiles
+use `<|tile_x_separator|>` between columns and `<|tile_y_separator|>` after every row, followed by
+`<|image|>` and a bilinear `s × s` thumbnail of the original image. Separator rows are embedded and
+cached once in F32 from the host token embedding at `vision::attach` (standalone tile projection
+without separators uses `VisionModel::encode_tiles`; `encode_sized` without attachment fails
+closed). Prompt rendering disarms literal occurrences of `<|image_start|>`, `<|patch|>`,
+`<|image_end|>`, `<|tile_x_separator|>`, `<|tile_y_separator|>`, and `<|image|>` with U+200B before
+expanding the trusted per-process media marker (`vision::protect_llama4_markers`,
+`serve::chat::template::encode_body`). Spliced image rows enter via `qwen4::mm::embed` and advance
+the language model's regular 1D positions; batched multimodal forward (`b > 1`) is refused
+(`llama4: batched (b > 1) multimodal forward is not supported`). Fast attention falls back to T2
+(`t1_flash_attn_t2_fallback`) at head dimension 88. Exact CPU/Metal and whole-image chunked/one-shot
+prefill agree at 0 ULP. The independent F64 vision oracle uses
+`max_abs_diff <= 1e-4 * max(max_abs_ref, 1.0)`.
