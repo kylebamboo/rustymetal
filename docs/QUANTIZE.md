@@ -1,7 +1,7 @@
 # GGUF quantiser: research notes and measurements
 
 rustymetal writes GGUF files of every type in the list below (the K-quant mixes, the IQ4 and legacy
-types, MXFP4_MOE, two-level NVFP4 with F32 companion `.scale` tensors, pure single-type variants) from dense, hybrid or MoE F32/F16/BF16 weights in a
+types, MXFP4_MOE, two-level NVFP4 with F32 companion `.scale` tensors, ternary TQ1_0/TQ2_0, pure single-type variants) from dense, hybrid or MoE F32/F16/BF16 weights in a
 GGUF file or a Hugging Face safetensors directory, with or without an importance matrix (usage:
 [quantize-guide.md](quantize-guide.md), flags: [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2):
 
@@ -17,7 +17,7 @@ derivation and measurements are of those; the later types, the other architectur
 and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md).
 
 - `reference::gguf_quant`: the per-row encoder, pinned in FP_CONTRACT.md ("GGUF quantisation (encoder)") and [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) (`Q4_0`, `Q5_1`, `Q3_K`, K-mix rules, and 3-D per-expert imatrix).
-- `rustymetal::gguf_quantize`: the tensor-type rules, per-tensor overrides (`PlanOverrides`) and the file driver. Types: `Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`S`/`pure`, `Q3_K_L`/`M`/`S`/`pure`, `Q2_K`/`S`/`pure`, `IQ4_NL`/`pure`, `IQ4_XS`/`pure`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `MXFP4_MOE`, `NVFP4`; the current flag table is [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2. The sections below record how each rule was derived; the scope list under "Refused or out of scope" is current.
+- `rustymetal::gguf_quantize`: the tensor-type rules, per-tensor overrides (`PlanOverrides`) and the file driver. Types: `Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`S`/`pure`, `Q3_K_L`/`M`/`S`/`pure`, `Q2_K`/`S`/`pure`, `IQ4_NL`/`pure`, `IQ4_XS`/`pure`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `MXFP4_MOE`, `NVFP4`, `TQ1_0`, `TQ2_0`; the current flag table is [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2. The sections below record how each rule was derived; the scope list under "Refused or out of scope" is current.
 - `rustymetal::gguf_write`: the streaming GGUF writer. Header validation rejects dimensions
   above `i64::MAX` and logical dimension products that overflow `usize`, counting each zero
   axis as one for that check. Tensor payload lengths still use the actual dimensions.
@@ -289,12 +289,12 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
   `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `phi3`, `deepseek2`, `kimi_k2`,
   `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`, `gpt-oss`, `mistral3`, `nemochonk`, `inkling2` and `inkling2_loop`, and refused for any other
   `general.architecture` (e.g. falcon). The pure types, `q6_k`, `q8_0`, the legacy types,
-  `mxfp4_moe`, and `nvfp4` (with F32 companion `.scale` tensors; refusing companion-name collisions
-  and loader-refused sites) work for any architecture.
+  `mxfp4_moe`, `nvfp4` (with F32 companion `.scale` tensors; refusing companion-name collisions
+  and loader-refused sites), `tq1_0`, and `tq2_0` work for any architecture.
 - `--include-weights` / `--exclude-weights`.
 - **Encoders.** Written: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4
-  (two-level with companion F32 `<base>.scale` tensors; explicit `--tensor-type` requires `K % 64 == 0`),
-  TQ1_0, TQ2_0, Q1_0, Q2_0, PTQ1_0, F16, BF16, F32.
+  (two-level with companion F32 `<base>.scale` tensors; explicit overrides require `K > 0 && K % 64 == 0`),
+  TQ1_0, TQ2_0 (explicit overrides require `K > 0 && K % 256 == 0`), Q1_0, Q2_0, PTQ1_0, F16, BF16, F32.
   Other types (IQ1/IQ2/IQ3) can be read, not written; a `--tensor-type` naming one is
   refused.
 - **Other llama-quantize options:** `--prune-layers`, `--keep-split`, `--target-bpw`, and

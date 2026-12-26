@@ -7,6 +7,20 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `TQ1_0` and `TQ2_0` GGUF quantization encoders (`--type tq1_0|tq2_0`):
+  - `reference::gguf_quant::{quantize_tq1_0, quantize_tq2_0}` (`lowbit.rs`),
+    `rustymetal::gguf_quantize::QuantType::{TQ1_0, TQ2_0}` (`file_type` `36` / `37`,
+    `54 B / 256` and `66 B / 256` with inline `f16` scale `d = max |x|`), `--tensor-type` /
+    `--output-tensor-type` / `--token-embedding-type` overrides, and
+    `doctor::gguf_file_type_name` (`36 => "TQ1_0"`, `37 => "TQ2_0"`).
+  - Enforces `K > 0 && K % 256 == 0` pre-write on explicit `TQ1_0`/`TQ2_0` overrides while
+    falling back to `F16` on unaligned rows under the default plan, promotes untied
+    `output.weight` and tied `token_embd.weight` to `Q6_K` (`Q8_0` if `K % 256 != 0`), requires
+    a weighted override when combined with `--imatrix`, and produces bit-identical repacked
+    planes (`qs`, `meta`, `dequant_f32`, and `ExecMode::Exact` GPU/CPU matmul/forward) across
+    `TQ1_0` and `TQ2_0`.
+    [Quantize CLI](docs/CLI_QUANTIZE.md#12-rustymetal-quantize--hf---gguf-conversion--llama-quantize-identical-quantiser) ·
+    [Quantization contract](docs/fp-contract/quant.md#tq1_0-and-tq2_0-gguf-encoding)
 - Dyadic sealed KV split GQA attention tiles & per-KV-head block-moments dispatch:
   - `flash_decode_dyadic_tq4_t1.metal` and `kvcache/tq4/dyadic/metal_ops.rs` add 8
     `t1_tq4_dyadic_block_moments_d{64,128,256,512}_{f16,bf16}` pipelines (skipped on full
