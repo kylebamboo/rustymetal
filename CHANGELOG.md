@@ -7,6 +7,21 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Apple M5 Metal 4.0 T1 tensor-ops GEMM backend (`Domain::FastM5Tensor`,
+  `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`, `CompileOptions::metal4_t1()`, archive
+  tag `|v4.0-m5-tensor-t1-s8|`): lazy `mpp::tensor_ops::matmul2d` (`64 × 64`, `f32`
+  accumulation, `relaxed_precision = false`, `MathMode::Safe`) for `ExecMode::Fast` dense
+  (`t1_m5_dense_mm64_{nn,nt}_{f16,bf16,f32,f16_f32,bf16_f32}`) and GGUF
+  (`t1_m5_gguf_mm64_{q4_0,q4_k,q5_k,q6_k,q8_0}_{f16,bf16,f32}`) prefill GEMMs. Opportunistically
+  enabled on `GpuFamily::Apple10 && GpuFamily::Metal4` with process-wide fallback latch on
+  pipeline error, `RUSTYMETAL_NO_M5_TENSOR=1` > `RUSTYMETAL_FORCE_M5_TENSOR=1` precedence, and
+  mechanical isolation from `ExecMode::Exact` (T2).
+  [FP contract](docs/FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact)
+- Accelerated NVFP4 Fast matvec decode (`gguf_nvfp4_t1.metal`): decodes packed E2M1 nibble
+  pairs into `half2` values scaled by 2^-15 and applies `ftz(ue4m3(d) * row_scale_2) * 32768.0f`
+  after each 16-weight activation dot in safe math (preserving IEEE `0.0 * NaN` and zero register
+  spills across all 21 NVFP4 pipelines).
+  [GGUF quantization contract](docs/fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs)
 - Low-rank Trace-Gram delta norm telemetry (`max_frob`, `rms_frob`, `clamped`) and
   optional symmetric clamping (`--max-lora-frob X`, `--max-lora-frob-mode abs|rms`) on
   `lora-train` and `dpo-train` (`LoraTrainer` / `DpoTrainer` `with_delta_norm_clamp`,
@@ -93,7 +108,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - `wsp edit` checks candidates against step and stock-model baselines. Multi-group `--kv-axioms` captures stock baselines before the first edit and refreshes step baselines after an accepted group if another group remains. `--max-cum-kl` sets the stock KL ceiling, and `edits.json` reports cumulative guard metrics. [WSP CLI](docs/CLI_WSP.md#step-and-cumulative-acceptance-guards)
 - Single-model Fast decoder serving accepts a matching `tune_profile.json` with bounded T1 thresholds. `serve`, `generate`, and `bench` accept `--no-tune-profile` to select static thresholds. `preflight::autotune` adds a header-only model inventory and static serving-size solver. [Serving tuning](docs/SERVE_TUNING.md#tier-t1-tune-profile)
 - Fast GPU attention fuses Q/K RMSNorm, RoPE, and the head transpose on eligible layers at sequence lengths of at least two. Gemma 4 also fuses unit V RMSNorm on non-shared layers and uses a Q-only variant on shared-KV layers. [Attention contract](docs/fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose)
-- Q8_0 and NVFP4 have dedicated Fast matvec, residual add, and gated activation kernels. NVFP4 stores packed per-block scale bytes with one F32 scale per row. Both matvec kernels apply weight scales before dot products. [GGUF quantization contract](docs/fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs)
+- Q8_0 and NVFP4 have dedicated Fast matvec, residual add, and gated activation kernels. NVFP4 stores packed per-block scale bytes with one F32 scale per row. Q8_0 applies block scales before activation dots, while NVFP4 decodes 2^-15-scaled `half2` E2M1 pairs and restores `ftz(ue4m3(d) * row_scale_2) * 32768.0f` after each 16-weight dot in safe math. [GGUF quantization contract](docs/fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs)
 - `wsp apply-edits` accepts saved sessions and low-rank `edit.safetensors` bundles. For HF bundles, it patches eligible MXFP8, FP8 or native float targets without GPU initialization and can emit only dirty shards plus a manifest. It publishes the staged shards and sidecars in one directory rename. `wsp export` writes PEFT, GGUF LoRA or edit bundles, and `--wsp-patch` accepts bundles on supported in-memory targets. [WSP CLI](docs/CLI_WSP.md)
 - Fast speculative verification initially added shared K/V reads across dense flash decode rows (`Tq = 2..=4`) and share latent reads in matrix MLA decode (`Tq = 1..=4`). The MLA causal epilogue fences partial stores, and the flash split reducer checks NaNs by raw bits. [Attention contract](docs/fp-contract/attention.md#fast-multi-query-flash-decode)
 

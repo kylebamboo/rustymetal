@@ -476,7 +476,11 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
     fit a nonzero `u32` element count, with room for at least two splits under the shape
     and 4 MiB scratch limits.
 
-    Without split-K, the tiled path selects `t1_gguf_mm16` for `M <= 16`. For `M > 16`,
+    Without split-K, the tiled path first checks `Domain::FastM5Tensor` (`try_encode_gguf_gpu`)
+    when active on eligible `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, and `Q8_0` shapes (`M >= 32`,
+    `N >= 1`, `K >= 32`, `K % 32 == 0`, contiguous non-aliasing `C`, `i32`-tile-stride-safe;
+    [Apple M5 Metal 4.0 backend](../FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact)).
+    Otherwise, it selects `t1_gguf_mm16` for `M <= 16`. For `M > 16`,
     it selects `t1_gguf_mm32` when `M < t1_gemm_mm64_min_m` or when the output dtype is
     F16 or BF16 and the coarse tile count is in `1..=512`. The latter rule has no additional
     K threshold. The remaining tiled shapes use `t1_gguf_mm64` with

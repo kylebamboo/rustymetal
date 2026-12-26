@@ -15,7 +15,7 @@ guarantees are void until this document has been re-checked.
 | T3 | Agreement within a stated tolerance with an independent approximation: every autodiff rule against central finite differences, and statistical checks of samplers | the suite's only tolerance-based tests; always alongside T2, never instead of it |
 
 Naming note: the fast execution path below (`ExecMode::Fast`, `crates/kernels/src/msl/fast/`,
-`*_t1.metal`, `CompileOptions::fast_t1()`) is called "T1" in code and file names. It is outside T2
+`*_t1.metal`, `CompileOptions::fast_t1()` / `CompileOptions::metal4_t1()`) is called "T1" in code and file names. It is outside T2
 and is not a cross-generation guarantee in the sense of the T1 row above: it is deterministic for
 a given chip, OS, and dispatch configuration (T0) and characterised empirically.
 
@@ -23,7 +23,8 @@ a given chip, OS, and dispatch configuration (T0) and characterised empirically.
 
 Production inference CLIs (`serve`, `generate`, `bench`, `bench-prefill`, `bench-decode`, `bench-long`,
 `long-context`, `eval-ppl`) default to **`ExecMode::Fast`** (hardware `simdgroup_matrix` 8×8
-units on Apple7+ GPUs, `math_mode(fast)`, `fp contract(on)`), while **`--exact`** and **`--t2`**
+units on Apple7+ GPUs, `math_mode(fast)`, `fp contract(on)`, plus Apple10/M5 Metal 4.0
+`mpp::tensor_ops::matmul2d` in `Domain::FastM5Tensor` with `math_mode(safe)` on eligible prefill GEMMs), while **`--exact`** and **`--t2`**
 route identically to **`ExecMode::Exact`** (the bit-exact T2 contract below). `bench` timing is Fast;
 `bench --eval` forces **`ExecMode::Exact`**, `AttnImpl::Exact`, and `MatmulImpl::Exact` for the eval-v1
 gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
@@ -102,9 +103,11 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   The runtime packs `t1_moe_mm_min_rows` into bits 56–63 of the atomic T1 tuple.
   A schema-v2 profile that omits the field uses 32.
 
-  In the eligible dense tiled path, `M` must reach `t1_gemm_min_m`. The path selects
-  `t1_dense_mm16` through 16 rows, `t1_dense_mm32` below `t1_gemm_mm64_min_m`, and
-  `t1_dense_mm64` from that threshold. Earlier matvec and split-K paths have their own gates.
+  In the eligible dense tiled path, `M` must reach `t1_gemm_min_m`. After split-K, the
+  single-dispatch path checks `Domain::FastM5Tensor` (`try_encode_dense_gpu`) when active
+  before falling through to `simdgroup_matrix`, which selects `t1_dense_mm16` through 16 rows,
+  `t1_dense_mm32` below `t1_gemm_mm64_min_m`, and `t1_dense_mm64` from that threshold. Earlier
+  matvec and split-K paths have their own gates.
 
   For eligible GGUF dispatch, the GEMM predicate is `M >= t1_gemm_min_m || M > 7`.
   The explicit [tuning command](SERVE_TUNING.md#generating-a-tune-profile) includes a
@@ -152,12 +155,13 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   - *Activation precedence:* `RUSTYMETAL_NO_M5_TENSOR=1` (disabled, even on M5) > `RUSTYMETAL_FORCE_M5_TENSOR=1`
     (forced on whenever `ctx.caps.metal4` is true; fails closed on any pipeline error without silent fallback) >
     default opportunistic auto-enable iff `ctx.caps.metal4_tensor` (`GpuFamily::Apple10 && GpuFamily::Metal4`).
+    Both environment variables are read once per process (`OnceLock`, matching `"1"`).
     In opportunistic mode only, a pipeline creation failure latches a process-wide fallback flag (logging once to stderr)
     and routes cleanly to `simdgroup_matrix`.
   - *Dense prefill (`t1_m5_dense_mm64_{nn,nt}_{f16,bf16,f32,f16_f32,bf16_f32}`):* evaluated on the single-dispatch
     tiled path after earlier split-K selection (split-K may still return first on eligible shapes, including under
-    `RUSTYMETAL_FORCE_M5_TENSOR=1`), for `M >= 32, N >= 32, K >= 32`, `a_cs == 1`, `b_cs == 1` (`nn`) or `b_rs == 1`
-    (`nt`), contiguous non-aliasing `C`, and verified `i32` tile-anchored stride spans (`63 * stride + 63 <= i32::MAX`
+    `RUSTYMETAL_FORCE_M5_TENSOR=1`), for `M >= 32, N >= 32, K >= 32` (`M, N, K <= i32::MAX`, `batch >= 1`), `a_cs == 1`, `b_cs == 1` (`nn`) or `b_rs == 1`
+    (`nt`), contiguous non-aliasing `C` (read-only `A == B` self-products remain eligible), and verified `i32` tile-anchored stride spans (`63 * stride + 63 <= i32::MAX`
     and K-span safe) over tile-anchored 64-bit `ulong` `tensor_inline` views. Epilogue uses `0 B` extra threadgroup
     memory (`cT.store(tC)` for `float`, direct register drain via `t1_from_f32<Out>` for `half`/`bfloat`). Parity
     tuples below are `(absolute, relative)` bounds on finite outputs (`|got - want| <= abs + rel * |want|`). Dense
@@ -165,7 +169,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
     high-mantissa-sensitivity cancellation inputs on both `NN` and `NT` (`F16 (5e-3, 5e-3)`, `BF16 (2e-2, 2e-2)`).
   - *GGUF prefill (`t1_m5_gguf_mm64_{q4_0,q4_k,q5_k,q6_k,q8_0}_{f16,bf16,f32}`):* evaluated on the single-dispatch
     tiled path after earlier split-K selection (split-K may still return first on eligible shapes, including under
-    `RUSTYMETAL_FORCE_M5_TENSOR=1`), for `M >= 32`, `K % 32 == 0`, contiguous non-aliasing `C`, and
+    `RUSTYMETAL_FORCE_M5_TENSOR=1`), for `M >= 32`, `N >= 1`, `K >= 32`, `K % 32 == 0` (`M, N, K <= i32::MAX`, `batch >= 1`), contiguous `C` non-aliasing `A`, `QS`, or `MT`, and
     `i32`-tile-stride-safe operands. Reuses `T1DeqDispatch` (`gguf_deq_tile_t1.metal` unmodified) with homogeneous
     `half` staging (`As[64][40]` + `Bs[64][40]` = `10,240 B`, `3` TGs/core), 2× K-loop threadgroup barriers, tail
     zero-fill against stale NaNs, and `0 B` extra epilogue SRAM; `(absolute, relative)` parity vs T2 Exact on finite
@@ -179,8 +183,9 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   drain two `8 × 32` strips each through scratch that aliases the staging arrays.
   [GGUF `mm32` contract](fp-contract/quant.md#t1-dense-gguf-mm32-prefill)
 - **Fast dense GGUF `mm64` (`BK = 32`) and fused `mm64_act` prefill (`gguf_mm64_t1.metal`):**
-  For eligible tiled Fast dense GGUF matmuls, split-K has first priority. From
-  `t1_gemm_mm64_min_m` rows (32 by default), the single-dispatch path uses `mm32`
+  For eligible tiled Fast dense GGUF matmuls, split-K has first priority, followed by
+  `Domain::FastM5Tensor` (`t1_m5_gguf_mm64_*`) when active on eligible shapes. Otherwise, from
+  `t1_gemm_mm64_min_m` rows (32 by default), the single-dispatch `simdgroup_matrix` path uses `mm32`
   for F16 or BF16 output with 1–512 batch-inclusive `64 × 64` tiles and `mm64`
   for the remaining shapes.
   The kernel runs `BM=64, BN=64, BK=32, NSG=4` with 128 threads, 10,240 B of unioned SRAM, and two
@@ -577,7 +582,7 @@ Changes that deliberately alter output bits (each keeps `GPU == CPU` 0-ULP):
 
 ## Not promised
 
-- The accumulation order of `simdgroup_matrix`. It is undocumented and may change. Any kernel that uses it is an
+- The accumulation order of `simdgroup_matrix` or Metal 4.0 `mpp::tensor_ops::matmul2d`. It is undocumented and may change. Any kernel that uses them is an
   isolated T1 fast path (`crates/kernels/src/msl/fast/`, `ExecMode::Fast`) with its own empirical characterisation, never T2.
 - Any Metal math-library transcendental (`exp`, `log`, `tanh`, ...), even with precise functions enabled.
 - Behaviour under fast or relaxed math, or with contraction enabled.

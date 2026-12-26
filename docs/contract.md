@@ -37,8 +37,9 @@ The GPU (Metal) stream reproduces it exactly. So:
   Exact).
 - **`ExecMode::Fast`** is the default of the inference CLIs `generate`, `serve`, `eval-ppl`,
   `long-context`, `bench`, `bench-decode`, `bench-prefill` and `bench-long`: hardware
-  `simdgroup_matrix` dense / GGUF / MoE / flash-attention kernels whose accumulation order is
-  undocumented, plus split-K decode kernels (MLA, QSA, flash decode, and the relative-sink pair
+  `simdgroup_matrix` dense / GGUF / MoE / flash-attention kernels (plus Apple10/M5 Metal 4.0
+  `mpp::tensor_ops::matmul2d` in `Domain::FastM5Tensor` on eligible dense and GGUF prefill GEMMs)
+  whose accumulation order is undocumented, plus split-K decode kernels (MLA, QSA, flash decode, and the relative-sink pair
   `rel_sink_attn_t1.metal` / `rel_sink_decode_row_t1.metal`). `bench --eval` (eval-v1) always runs
   `ExecMode::Exact`. Pass `--exact` or `--t2` for T2 on the timing CLIs. Its quality is measured,
   not pinned (Qwen3-8B Q4_K_M: `|ΔPPL| = 0.00034`, KLD `7.24e-7`, 100% top-1 vs `--exact`).
@@ -82,10 +83,11 @@ The GPU (Metal) stream reproduces it exactly. So:
   batch-shared weights are now summed as one chain over the flattened batch. Each such change is
   recorded in FP_CONTRACT.md.
 - **Bits of the fast path.** `ExecMode::Fast` results depend on the hardware's undocumented
-  `simdgroup_matrix` order; they are characterised empirically, never T2.
+  `simdgroup_matrix` / Metal 4.0 `mpp::tensor_ops::matmul2d` order; they are characterised empirically, never T2.
 - **Full-precision compute on the fast path.** Training and T2 inference arithmetic is f32 (16-bit
-  weights and KV are widened exactly). The fast path compiles with fast math and contraction on,
-  and several of its `simdgroup_matrix` kernels use `half` (f16) operand tiles; it is the default
+  weights and KV are widened exactly). Most fast kernels compile with fast math and contraction on
+  (`Domain::FastM5Tensor` compiles with `MathMode::Safe` under Metal 4.0), and several `simdgroup_matrix`
+  and M5 GGUF prefill kernels stage operands in `half` (f16) tiles; `ExecMode::Fast` is the default
   only in the inference CLIs listed above, and `--exact` / `--t2` turns it off.
 
 ## Checking a machine

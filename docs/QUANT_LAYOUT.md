@@ -56,7 +56,7 @@ super-block (eliminating `t1_q6k_hi_nibbles` and `simd_shuffle`).
 The T1 tile callers use `T1DeqTile<F, BK>` in `gguf_deq_tile_t1.metal`. The `BK = 64` callers
 are `t1_gguf_mm16`, `t1_gguf_mm16_act`, `t1_gguf_mm16_sk`, and `t1_moe_gguf_mm64`.
 The `BK = 32` callers include `t1_gguf_mm32`, `t1_moe_gguf_mm32`, dense
-`t1_gguf_mm64` and `t1_gguf_mm64_act`, and the standalone and permuted MoE `mm16`
+`t1_gguf_mm64` and `t1_gguf_mm64_act`, `t1_m5_gguf_mm64` (`m5_gguf_mm_t1.metal`), and the standalone and permuted MoE `mm16`
 and `mm16_act` kernels.
 In both widths Q6_K reads the 210-byte super-block once. It reuses quant words and scales at
 `(k0 & 127) == 64` for `BK = 64`, and at `(k0 & 127) ∈ {64, 96}` for `BK = 32`.
@@ -82,7 +82,7 @@ untouched, so every T2 result is bit-identical (pinned below).
 | `GgufWeight` (`from_blocks`, `try_slice_rows`, `try_take_rows`, `from_planes`, `distinct_planes`) | one array; slicing is a row view of it, gather/stack touch it once |
 | `Linear::fuse` (fused QKV, gate/up), MoE expert stacks, DoRA/LoRA merge, abliterate export, MTP weight lists | stack / slice / evaluate `qs` once; row views of `qs` serve both bindings |
 | T2 kernels (`gguf.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant index (4-byte word index for `u32` formats; `ushort` index for verbatim `RxGgufQ6K`, stride 105 `ushort`s); `RxQRead<F>` specialises 2-byte-aligned `packed_ushort2` loads for `RxGgufQ6K`; `RxGgufQ4K` / `Q5K` / `Q6K::meta` and `::seg` read the block header (stride 36 / 44 words, 105 `ushort`s); the fast segment paths `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
-| T1 kernels (`gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ4K / Q5K / Q6K>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats and `packed_ushort2/4` for verbatim 105-`ushort` `T1GgufQ6K`; [T1 tile staging](fp-contract/quant.md#t1-gguf-tile-staging) covers specialized Q4_K, Q6_K, Q5_K, Q8_0, Q4_0, MXFP4 and NVFP4 paths and vectorized generic low-bit unpacking; `T1GgufQ4K / Q5K / Q6K::seg` and `load_sb` read the block header; `gguf_q6k_t1.metal` uses the quarter-per-lane zero-shuffle `packed_ushort4` schedule (`as_type<uint2>` reassembly) |
+| T1 kernels (`gguf_mm_t1`, `m5_gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ4K / Q5K / Q6K>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats and `packed_ushort2/4` for verbatim 105-`ushort` `T1GgufQ6K`; [T1 tile staging](fp-contract/quant.md#t1-gguf-tile-staging) covers specialized Q4_K, Q6_K, Q5_K, Q8_0, Q4_0, MXFP4 and NVFP4 paths and vectorized generic low-bit unpacking; `T1GgufQ4K / Q5K / Q6K::seg` and `load_sb` read the block header; `gguf_q6k_t1.metal` uses the quarter-per-lane zero-shuffle `packed_ushort4` schedule (`as_type<uint2>` reassembly) |
 | CPU executors (`eval/quant.rs`, `moe/cpu.rs`) and the K derivations (`grad.rs`, `moe/vjp.rs`, `array/quant.rs`) | `k_of_qs_row`; the CPU reads the header from `qs` |
 | Other formats | unchanged (planes), see "Types not ported" |
 
@@ -280,8 +280,9 @@ one value per row, or one per expert). Repacking initializes word 0 of each row 
 `1.0f32` and `apply_nvfp4_scales` multiplies that word by the applicable scale. The remaining
 words store four raw UE4M3 bytes per 64-weight block in little-endian order. Each row occupies
 `(4.5 * K + 32)` bits across both planes, or about 4.508 bits per weight at `K = 4096`.
-Both Exact and Fast read these planes directly. The dedicated Fast matvec also applies the scale
-before the activation dot. See [dispatch and rounding](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs).
+Both Exact and Fast read these planes directly. The dedicated Fast matvec decodes E2M1 nibble
+pairs into `half2` scaled by 2^-15, computes each 16-weight activation dot, and restores
+`ftz(ue4m3(d) * row_scale_2) * 32768.0f` in safe math. See [dispatch and rounding](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs).
 The runtime does not read `<name>.input_scale`.
 Loaders that rebuild expert stacks from raw rows (fused
 `gate_up`, split experts, MiniCPM5's `attn_q` + `attn_gate`) refuse an NVFP4 tensor instead of dropping its scale; a per-row scale vector on rows the loader reorders (Llama / Nanbeige un-permuted `attn_q` / `attn_k`, Qwen3.5 un-tiled rows, pieces of a stacked tensor) is refused too (a scalar is fine), and so is an NVFP4 Gemma 4 `ffn_down_exps` (its own `.scale` is the model's down-projection scale).
