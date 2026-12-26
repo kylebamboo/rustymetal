@@ -699,4 +699,15 @@ mod tests {
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_f16"));
     }
+
+    #[test]
+    fn m5_fp4_list_is_unique_45_and_m5_domain() {
+        let names = m5_fp4_kernel_names();
+        assert_eq!(names.len(), 45);
+        let mut seen = HashSet::new();
+        for name in &names {
+            assert!(seen.insert(name.as_str()), "duplicate M5 FP4 kernel name {name}");
+            assert_eq!(domain_group(name), "t1_m5_tensor", "{name} must map to t1_m5_tensor");
+        }
+    }
 }

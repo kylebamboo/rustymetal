@@ -21,15 +21,12 @@ static inline uint t1_part_excl_scan(
     const uint p = simd_prefix_exclusive_sum(v);
     if (lane == T1_PART_SIMD - 1u) sg_sums[sg] = p + v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const uint s = (lane < T1_PART_NSG) ? sg_sums[lane] : 0u;
-        const uint sp = simd_prefix_exclusive_sum(s);
-        if (lane < T1_PART_NSG) sg_sums[lane] = sp;
-        if (lane == T1_PART_NSG - 1u) sg_sums[T1_PART_NSG] = sp + s;
-    }
+    const uint s = (lane < T1_PART_NSG) ? sg_sums[lane] : 0u;
+    const uint sp = simd_prefix_exclusive_sum(s);
+    const uint base = simd_shuffle(sp, ushort(sg));
+    total = simd_shuffle(sp + s, ushort(T1_PART_NSG - 1u));
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    total = sg_sums[T1_PART_NSG];
-    return p + sg_sums[sg];
+    return base + p;
 }
 
 static inline void t1_part_write_ind(device uint* ind, uint4 gx, uint n_tail, uint n_heavy) {
@@ -55,7 +52,7 @@ static inline void t1_part_write_ind(device uint* ind, uint4 gx, uint n_tail, ui
     if (E > T1_PART_SRAM_MAX_E) return;
     threadgroup uint s_cnt[T1_PART_SRAM_MAX_E + 1u];
     threadgroup uint s_hist[T1_PART_NSG][T1_PART_SRAM_MAX_E + 1u];
-    threadgroup uint sg_sums[T1_PART_NSG + 1u];
+    threadgroup uint sg_sums[T1_PART_NSG];
 
     device uint* h_items = sc + 1u;
     device uint* h_order = h_items + 3u * Q.max_heavy;
@@ -68,7 +65,7 @@ static inline void t1_part_write_ind(device uint* ind, uint4 gx, uint n_tail, ui
     for (uint b = lane; b < NB; b += T1_PART_SIMD) s_hist[sg][b] = 0u;
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint r0 = lo; r0 < hi; r0 += T1_PART_SIMD) {
-        const uint r = r0 + lane, b = (r < hi) ? min(idx[Q.idx_off + r], E) : 0xffffffffu;
+        const uint r = r0 + lane, b = (r < hi) ? min(idx[ulong(Q.idx_off) + ulong(r)], E) : 0xffffffffu;
         uint before, same;
         t1_part_step(b, lane, before, same);
         if (r < hi && before + 1u == same) s_hist[sg][b] += same;
@@ -86,7 +83,7 @@ static inline void t1_part_write_ind(device uint* ind, uint4 gx, uint n_tail, ui
     uint t_off_b = 0u, t_it_b = 0u, h_off_b = 0u, h_it_b = 0u;
     for (uint base = 0u; base < NB; base += T1_PART_TG) {
         const uint b = base + tid, c = (b < NB) ? s_cnt[b] : 0u;
-        const bool is_h = (c >= Q.m_cross), is_t = (c > 0u) && !is_h;
+        const bool is_h = (c > 0u) && (c >= Q.m_cross), is_t = (c > 0u) && !is_h;
         uint ct_o = 0u, ct_i = 0u, ch_o = 0u, ch_i = 0u;
         const uint t_off = t_off_b + t1_part_excl_scan(is_t ? c : 0u, lane, sg, sg_sums, ct_o);
         const uint t_it = t_it_b + t1_part_excl_scan(is_t ? 1u : 0u, lane, sg, sg_sums, ct_i);
@@ -115,7 +112,7 @@ static inline void t1_part_write_ind(device uint* ind, uint4 gx, uint n_tail, ui
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint r0 = lo; r0 < hi; r0 += T1_PART_SIMD) {
-        const uint r = r0 + lane, b = (r < hi) ? min(idx[Q.idx_off + r], E) : 0xffffffffu;
+        const uint r = r0 + lane, b = (r < hi) ? min(idx[ulong(Q.idx_off) + ulong(r)], E) : 0xffffffffu;
         uint before, same;
         t1_part_step(b, lane, before, same);
         if (r < hi) {
@@ -148,7 +145,7 @@ static inline void t1_part_write_ind(device uint* ind, uint4 gx, uint n_tail, ui
     for (uint b = lane; b < NB; b += T1_PART_SIMD) hist[b] = 0u;
     simdgroup_barrier(mem_flags::mem_device);
     for (uint r0 = lo; r0 < hi; r0 += T1_PART_SIMD) {
-        const uint r = r0 + lane, b = (r < hi) ? min(idx[Q.idx_off + r], E) : 0xffffffffu;
+        const uint r = r0 + lane, b = (r < hi) ? min(idx[ulong(Q.idx_off) + ulong(r)], E) : 0xffffffffu;
         uint before, same;
         t1_part_step(b, lane, before, same);
         if (r < hi && before + 1u == same) hist[b] += same;
@@ -185,7 +182,7 @@ static inline void t1_part_write_ind(device uint* ind, uint4 gx, uint n_tail, ui
     threadgroup_barrier(mem_flags::mem_device);
 
     for (uint r0 = lo; r0 < hi; r0 += T1_PART_SIMD) {
-        const uint r = r0 + lane, b = (r < hi) ? min(idx[Q.idx_off + r], E) : 0xffffffffu;
+        const uint r = r0 + lane, b = (r < hi) ? min(idx[ulong(Q.idx_off) + ulong(r)], E) : 0xffffffffu;
         uint before, same;
         t1_part_step(b, lane, before, same);
         if (r < hi) {

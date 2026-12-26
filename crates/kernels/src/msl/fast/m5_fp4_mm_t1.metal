@@ -221,13 +221,14 @@ template <typename T, uint TAG>
         if (tid < BN) meta_sram[tid] = (n0 + tid < p.n) ? as_type<uint>(Pol::load_row_s2(MT, ulong(n0 + tid), p.k)) : 0u;
     }
 
-    constexpr auto d_acc = matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    constexpr auto d_mul = matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<d_acc, execution_simdgroups<4>> op_acc;
-    matmul2d<d_mul, execution_simdgroups<4>> op_mul;
+    constexpr auto d_op = matmul2d_descriptor(
+        32, 64, 32, false, true, false,
+        Pol::PER_TILE_E8M0 ? matmul2d_descriptor::mode::multiply : matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<d_op, execution_simdgroups<4>> op;
     auto tAs = tensor(&As[0][0], extents<int, 32, 32>(), array<int, 2>{1, 40});
     auto tBs = tensor(&Bs[0][0], extents<int, 32, 64>(), array<int, 2>{1, 40});
-    auto cT = op_acc.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBs)>, float>();
+    auto cT = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBs)>, float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
@@ -257,13 +258,13 @@ template <typename T, uint TAG>
         Pol::deq16(QS, MT, ulong(n0 + b_n), n0 + b_n < p.n, k0, b_sh, p.k, st, &Bs[b_n][b_sh << 4u], &meta_sram[b_n]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if constexpr (Pol::PER_TILE_E8M0) {
-            auto tileT = op_mul.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBs)>, float>();
-            op_mul.run(tAs, tBs, tileT);
+            auto tileT = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBs)>, float>();
+            op.run(tAs, tBs, tileT);
             #pragma clang loop unroll(full)
             for (uint16_t i = 0; i < tileT.get_capacity(); ++i) {
                 if (tileT.is_valid_element(i)) cT[i] += t1_m5_mxfp4_scale(tileT[i], meta_sram[uint(tileT.get_multidimensional_index(i)[0])]);
             }
-        } else { op_acc.run(tAs, tBs, cT); }
+        } else { op.run(tAs, tBs, cT); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     #pragma clang loop unroll(full)
@@ -305,10 +306,11 @@ template <typename T, uint TAG>
         if (tid < BN) meta_sram[tid] = (n0 + tid < P.n) ? as_type<uint>(Pol::load_row_s2(MT, e_col_base + ulong(n0 + tid), P.k)) : 0u;
     }
 
-    constexpr auto d_acc = matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    constexpr auto d_mul = matmul2d_descriptor(32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<d_acc, execution_simdgroups<4>> op_acc;
-    matmul2d<d_mul, execution_simdgroups<4>> op_mul;
+    constexpr auto d_op = matmul2d_descriptor(
+        32, 64, 32, false, true, false,
+        Pol::PER_TILE_E8M0 ? matmul2d_descriptor::mode::multiply : matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<d_op, execution_simdgroups<4>> op;
     auto tAs = tensor(&As[0][0], extents<int, 32, 32>(), array<int, 2>{1, 40});
     auto tBs = tensor(&Bs[0][0], extents<int, 32, 64>(), array<int, 2>{1, 40});
     const uint b_n = tid >> 1u, b_sh = tid & 1u;
@@ -321,7 +323,7 @@ template <typename T, uint TAG>
             row_base[tid] = P.x_off + long(rid / P.kk) * P.x_ts + long(rid % P.kk) * P.x_js;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto cT = op_acc.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBs)>, float>();
+        auto cT = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBs)>, float>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
@@ -331,13 +333,13 @@ template <typename T, uint TAG>
             Pol::deq16(QS, MT, e_col_base + ulong(n0 + b_n), n0 + b_n < P.n, k0, b_sh, P.k, st, &Bs[b_n][b_sh << 4u], &meta_sram[b_n]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if constexpr (Pol::PER_TILE_E8M0) {
-                auto tileT = op_mul.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBs)>, float>();
-                op_mul.run(tAs, tBs, tileT);
+                auto tileT = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBs)>, float>();
+                op.run(tAs, tBs, tileT);
                 #pragma clang loop unroll(full)
                 for (uint16_t i = 0; i < tileT.get_capacity(); ++i) {
                     if (tileT.is_valid_element(i)) cT[i] += t1_m5_mxfp4_scale(tileT[i], meta_sram[uint(tileT.get_multidimensional_index(i)[0])]);
                 }
-            } else { op_acc.run(tAs, tBs, cT); }
+            } else { op.run(tAs, tBs, cT); }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         #pragma clang loop unroll(full)
@@ -386,10 +388,11 @@ template <typename T, uint TAG>
         }
     }
 
-    constexpr auto d_acc = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    constexpr auto d_mul = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<d_acc, execution_simdgroups<4>> op_acc;
-    matmul2d<d_mul, execution_simdgroups<4>> op_mul;
+    constexpr auto d_op = matmul2d_descriptor(
+        32, 32, 32, false, true, false,
+        Pol::PER_TILE_E8M0 ? matmul2d_descriptor::mode::multiply : matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<d_op, execution_simdgroups<4>> op;
     auto tAs = tensor(&As[0][0], extents<int, 32, 32>(), array<int, 2>{1, 40});
     auto tBg = tensor(&Bs_g[0][0], extents<int, 32, 32>(), array<int, 2>{1, 40});
     auto tBu = tensor(&Bs_u[0][0], extents<int, 32, 32>(), array<int, 2>{1, 40});
@@ -404,8 +407,8 @@ template <typename T, uint TAG>
             row_base[tid] = P.x_off + long(rid / P.kk) * P.x_ts + long(rid % P.kk) * P.x_js;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto cTg = op_acc.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBg)>, float>();
-        auto cTu = op_acc.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBu)>, float>();
+        auto cTg = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBg)>, float>();
+        auto cTu = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBu)>, float>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cTg.get_capacity(); ++i) if (cTg.is_valid_element(i)) { cTg[i] = 0.0f; cTu[i] = 0.0f; }
 
@@ -417,19 +420,19 @@ template <typename T, uint TAG>
             else        Pol::deq16(U_QS, U_MT, e_col_base + ulong(col_l), col_l < P.n, k0, b_sh, P.k, st, &Bs_u[b_n][b_sh << 4u], &meta_u[b_n]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if constexpr (Pol::PER_TILE_E8M0) {
-                auto tG = op_mul.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBg)>, float>();
-                op_mul.run(tAs, tBg, tG);
+                auto tG = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBg)>, float>();
+                op.run(tAs, tBg, tG);
                 #pragma clang loop unroll(full)
                 for (uint16_t i = 0; i < tG.get_capacity(); ++i) {
                     if (tG.is_valid_element(i)) cTg[i] += t1_m5_mxfp4_scale(tG[i], meta_g[uint(tG.get_multidimensional_index(i)[0])]);
                 }
-                auto tU = op_mul.get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBu)>, float>();
-                op_mul.run(tAs, tBu, tU);
+                auto tU = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tAs)>, remove_addrspace_t<decltype(tBu)>, float>();
+                op.run(tAs, tBu, tU);
                 #pragma clang loop unroll(full)
                 for (uint16_t i = 0; i < tU.get_capacity(); ++i) {
                     if (tU.is_valid_element(i)) cTu[i] += t1_m5_mxfp4_scale(tU[i], meta_u[uint(tU.get_multidimensional_index(i)[0])]);
                 }
-            } else { op_acc.run(tAs, tBg, cTg); op_acc.run(tAs, tBu, cTu); }
+            } else { op.run(tAs, tBg, cTg); op.run(tAs, tBu, cTu); }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         #pragma clang loop unroll(full)
