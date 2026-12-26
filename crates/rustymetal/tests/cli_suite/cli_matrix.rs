@@ -672,3 +672,36 @@ fn cli_nvfp4_imatrix_and_hf_outtype_refuse_before_loading() {
         "--outtype must be f16, bf16 or f32, got \"nvfp4\"",
     );
 }
+
+#[test]
+fn quantize_tq1_tq2_flag_value_parity_imatrix_and_hf_outtype_refusals() {
+    let dir = crate::tmp_path::TmpPath::dir("cli-tq-flags", "out");
+    let out_path = dir.join("out.gguf");
+    let out = out_path.to_str().unwrap();
+    for (cli_name, label) in [("tq1_0", "TQ1_0"), ("tq2_0", "TQ2_0")] {
+        let space = run_code(&["quantize", "--type", cli_name, "--input", MISSING, "--output", out]);
+        let equals = run_code(&[
+            "quantize", &format!("--type={cli_name}"), &format!("--input={MISSING}"), &format!("--output={out}"),
+        ]);
+        assert_eq!(space, equals);
+        assert_eq!(space.0, Some(1));
+        assert!(space.2.contains(MISSING), "{}", space.2);
+
+        let (code, _, stderr) = run_code(&[
+            "quantize", &format!("--type={cli_name}"), "--imatrix=missing.gguf",
+            "--input", MISSING, "--output", "unused.gguf",
+        ]);
+        assert_eq!(code, Some(2));
+        assert_eq!(
+            stderr.trim_end(),
+            format!(
+                "quantize: --imatrix is not supported with --type {cli_name} ({label} does not use importance weights; pass --imatrix only with a weighted --tensor-type/--output-tensor-type override)"
+            ),
+        );
+
+        crate::assert_refused(
+            &["hf-to-gguf", &format!("--outtype={cli_name}"), "--input", MISSING, "--output", "unused.gguf"],
+            &format!("--outtype must be f16, bf16 or f32, got \"{cli_name}\""),
+        );
+    }
+}

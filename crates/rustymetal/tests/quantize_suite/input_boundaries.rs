@@ -283,9 +283,13 @@ fn malformed_type_rules_preserve_prior_rules_and_allow_a_valid_retry() {
     }
     overrides.push_tensor_type("attn=nvfp4").unwrap();
     assert_eq!(overrides.tensor_types[1].1, GgmlType::NVFP4);
+    overrides.push_tensor_type("attn=tq1_0").unwrap();
+    assert_eq!(overrides.tensor_types[2].1, GgmlType::TQ1_0);
+    overrides.push_tensor_type("attn=tq2_0").unwrap();
+    assert_eq!(overrides.tensor_types[3].1, GgmlType::TQ2_0);
     overrides.push_tensor_type("attn_k=q4_1").unwrap();
-    assert_eq!(overrides.tensor_types.len(), 3);
-    assert_eq!(overrides.tensor_types[2].1, GgmlType::Q4_1);
+    assert_eq!(overrides.tensor_types.len(), 5);
+    assert_eq!(overrides.tensor_types[4].1, GgmlType::Q4_1);
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::{Error, Result};
 pub struct PlanOverrides {
     /// `--tensor-type PATTERN=TYPE` in order: the first pattern found (regex search) in a tensor's
     /// name whose type differs from the run's base type replaces the mixing rules for that tensor.
-    /// An explicit NVFP4 match also replaces the base NVFP4 plan and requires aligned rows.
+    /// An explicit NVFP4 / TQ1_0 / TQ2_0 match also replaces the base plan and requires aligned rows.
     /// Other types still use the row-length fallback. Not with a pure type.
     pub tensor_types: Vec<(Regex, GgmlType)>,
     /// `--leave-output-tensor`: `output.weight` is copied unchanged.
@@ -27,13 +27,22 @@ pub struct PlanOverrides {
 impl PlanOverrides {
     /// Validate whether the requested quantization run can use an importance matrix.
     pub fn validate_imatrix(&self, qt: QuantType, has_imatrix: bool) -> Result<()> {
-        if qt == QuantType::NVFP4 && has_imatrix
+        let no_imatrix = match qt {
+            QuantType::NVFP4 => Some(("nvfp4", "NVFP4")),
+            QuantType::TQ1_0 => Some(("tq1_0", "TQ1_0")),
+            QuantType::TQ2_0 => Some(("tq2_0", "TQ2_0")),
+            _ => None,
+        };
+        if let Some((cli_name, label)) = no_imatrix
+            && has_imatrix
             && !self.tensor_types.iter().map(|&(_, ty)| ty)
                 .chain(self.output_tensor_type)
                 .chain(self.token_embedding_type)
                 .any(super::uses_imatrix)
         {
-            return Err(Error::InvalidArgument("quantize: --imatrix is not supported with --type nvfp4 (NVFP4 does not use importance weights; pass --imatrix only with a weighted --tensor-type/--output-tensor-type override)".into()));
+            return Err(Error::InvalidArgument(format!(
+                "quantize: --imatrix is not supported with --type {cli_name} ({label} does not use importance weights; pass --imatrix only with a weighted --tensor-type/--output-tensor-type override)"
+            )));
         }
         Ok(())
     }
@@ -178,9 +187,24 @@ fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
     })
 }
 
+fn requires_explicit_inner_dim(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::NVFP4 | GgmlType::TQ1_0 | GgmlType::TQ2_0)
+}
+
 fn explicit_type(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
-    if ty == GgmlType::NVFP4 {
-        super::nvfp4::validate_inner_dim(&t.name, t.dims[0])?;
+    match ty {
+        GgmlType::NVFP4 => super::nvfp4::validate_inner_dim(&t.name, t.dims[0])?,
+        GgmlType::TQ1_0 | GgmlType::TQ2_0 => {
+            let k = t.dims[0];
+            if k == 0 || !k.is_multiple_of(256) {
+                return Err(Error::InvalidArgument(format!(
+                    "quantize {}: tensor {:?} inner dimension K={k} is not a positive multiple of 256",
+                    ty.name(),
+                    t.name
+                )));
+            }
+        }
+        _ => {}
     }
     Ok(ty)
 }
@@ -294,7 +318,7 @@ pub(super) fn plan_overridden_filtered(
         let manual = if qt.is_pure() {
             None
         } else {
-            ov.tensor_types.iter().find(|(re, q)| re.is_match(&t.name) && (*q != ty || *q == GgmlType::NVFP4)).map(|&(_, q)| q)
+            ov.tensor_types.iter().find(|(re, q)| re.is_match(&t.name) && (*q != ty || requires_explicit_inner_dim(*q))).map(|&(_, q)| q)
         };
         if let Some(m) = manual {
             ty = m;
@@ -439,7 +463,7 @@ pub(super) fn plan_overridden_filtered(
                 }
             }
         }
-        out[i] = if ty == GgmlType::NVFP4 && (manual.is_some()
+        out[i] = if requires_explicit_inner_dim(ty) && (manual.is_some()
             || (c == Category::TokenEmbd && tied && ov.output_tensor_type == Some(ty)))
         {
             explicit_type(t, ty)?
@@ -486,7 +510,7 @@ pub fn plan_ple_only(
         } else {
             ov.tensor_types
                 .iter()
-                .find(|(re, q)| re.is_match(&t.name) && (*q != ty || *q == GgmlType::NVFP4))
+                .find(|(re, q)| re.is_match(&t.name) && (*q != ty || requires_explicit_inner_dim(*q)))
                 .map(|&(_, q)| q)
         };
         if let Some(m) = manual {
@@ -498,7 +522,7 @@ pub fn plan_ple_only(
                 GgmlType::Q8_0
             };
         }
-        out[i] = if manual == Some(GgmlType::NVFP4) { explicit_type(t, ty)? } else { fallback(t, ty)? };
+        out[i] = if manual.is_some_and(requires_explicit_inner_dim) { explicit_type(t, ty)? } else { fallback(t, ty)? };
     }
     Ok(out)
 }

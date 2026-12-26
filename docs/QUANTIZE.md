@@ -294,8 +294,8 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
 - `--include-weights` / `--exclude-weights`.
 - **Encoders.** Written: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4
   (two-level with companion F32 `<base>.scale` tensors; explicit `--tensor-type` requires `K % 64 == 0`),
-  Q1_0, Q2_0, PTQ1_0, F16, BF16, F32.
-  Other types (IQ1/IQ2/IQ3, TQ) can be read, not written; a `--tensor-type` naming one is
+  TQ1_0, TQ2_0, Q1_0, Q2_0, PTQ1_0, F16, BF16, F32.
+  Other types (IQ1/IQ2/IQ3) can be read, not written; a `--tensor-type` naming one is
   refused.
 - **Other llama-quantize options:** `--prune-layers`, `--keep-split`, `--target-bpw`, and
   requantising already-quantised inputs (`--allow-requantize`). A quantised input tensor is an

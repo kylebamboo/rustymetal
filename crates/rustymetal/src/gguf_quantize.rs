@@ -1,6 +1,6 @@
 //! Quantise a dense GGUF model (F32/F16/BF16 tensors), or a Hugging Face safetensors directory
 //! converted on the fly ([`HfSource`]), to Q8_0, Q6_K, Q5_K_M/S, Q4_K_M/S, Q3_K_L/M/S,
-//! Q2_K/Q2_K_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0, MXFP4_MOE or NVFP4, optionally with an importance
+//! Q2_K/Q2_K_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0, MXFP4_MOE, NVFP4, TQ1_0 or TQ2_0, optionally with an importance
 //! matrix and per-tensor type overrides.
 //!
 //! The per-row encoder is `reference::gguf_quant` (pinned in `docs/FP_CONTRACT.md`,
@@ -86,6 +86,10 @@ pub enum QuantType {
     MXFP4MoE,
     /// Two-level NVFP4 with an F32 companion scale per matrix (file type 39).
     NVFP4,
+    /// Ternary TQ1_0 (file type 36, 54 B / 256, inline f16 scale).
+    TQ1_0,
+    /// Ternary TQ2_0 (file type 37, 66 B / 256, inline f16 scale).
+    TQ2_0,
 }
 
 impl QuantType {
@@ -101,6 +105,8 @@ impl QuantType {
             "q3_k_l" => Some(QuantType::Q3KL),
             "mxfp4_moe" => Some(QuantType::MXFP4MoE),
             "nvfp4" => Some(QuantType::NVFP4),
+            "tq1_0" => Some(QuantType::TQ1_0),
+            "tq2_0" => Some(QuantType::TQ2_0),
             "q2_k_pure" => Some(QuantType::Q2KPure),
             "q2_k_s" => Some(QuantType::Q2KS),
             "q2_k" | "q2_k_m" => Some(QuantType::Q2K),
@@ -130,6 +136,8 @@ impl QuantType {
             QuantType::Q4KS => 14,
             QuantType::MXFP4MoE => 38,
             QuantType::NVFP4 => 39,
+            QuantType::TQ1_0 => 36,
+            QuantType::TQ2_0 => 37,
             QuantType::Q8_0 => 7,
             QuantType::Q5_0 => 8,
             QuantType::Q5_1 => 9,
@@ -153,6 +161,8 @@ impl QuantType {
             QuantType::Q4_1 => GgmlType::Q4_1,
             QuantType::MXFP4MoE => GgmlType::MXFP4,
             QuantType::NVFP4 => GgmlType::NVFP4,
+            QuantType::TQ1_0 => GgmlType::TQ1_0,
+            QuantType::TQ2_0 => GgmlType::TQ2_0,
             QuantType::Q5_0 => GgmlType::Q5_0,
             QuantType::Q5_1 => GgmlType::Q5_1,
             QuantType::Q2KPure | QuantType::Q2KS | QuantType::Q2K => GgmlType::Q2_K,
@@ -337,6 +347,8 @@ fn encode_rows(
         GgmlType::Q2_0 => GgufFormat::Q2_0,
         GgmlType::PTQ1_0 => GgufFormat::PTQ1_0,
         GgmlType::NVFP4 => GgufFormat::NVFP4,
+        GgmlType::TQ1_0 => GgufFormat::TQ1_0,
+        GgmlType::TQ2_0 => GgufFormat::TQ2_0,
         GgmlType::F16 => return Ok(x.iter().flat_map(|&v| reference::fp::f32_to_f16(v).to_le_bytes()).collect()),
         GgmlType::F32 => return Ok(x.iter().flat_map(|v| v.to_le_bytes()).collect()),
         GgmlType::BF16 => return Ok(x.iter().flat_map(|&v| reference::fp::f32_to_bf16(v).to_le_bytes()).collect()),

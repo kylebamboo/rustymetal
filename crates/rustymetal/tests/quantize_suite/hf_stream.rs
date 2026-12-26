@@ -619,6 +619,8 @@ fn expert_slabs_match_whole_tensor_bytes_across_formats_and_imatrix() {
         (QuantType::Q4K, GgmlType::Q4_K),
         (QuantType::MXFP4MoE, GgmlType::MXFP4),
         (QuantType::NVFP4, GgmlType::NVFP4),
+        (QuantType::TQ1_0, GgmlType::TQ1_0),
+        (QuantType::TQ2_0, GgmlType::TQ2_0),
     ] {
         let opts = QuantizeOptions { imatrix: (qt == QuantType::Q4K).then(|| imatrix.clone()), threads: 3, ..Default::default() };
         let whole = out.join("whole.gguf");
@@ -670,5 +672,49 @@ fn nvfp4_standard_hf_disk_and_thread_parity_with_exact_model_forward() {
             y.to_bits().unwrap()
         };
         assert_eq!(run(Device::Gpu), run(Device::Cpu), "{kind:?}: Exact model forward");
+    }
+}
+
+#[test]
+fn tq1_and_tq2_hf_disk_thread_and_exact_forward_parity() {
+    use rustymetal::{ExecMode, gguf::Gguf};
+    for kind in [Kind::Llama, Kind::Qwen3Mixed, Kind::Qwen3Moe] {
+        let dir = make_dir(kind);
+        let out = tmp("tq-hf");
+        let convert = convert_opts(&dir, kind);
+        let dense = out.join("dense.gguf");
+        convert_hf_dir(&dir, &dense, &convert).unwrap();
+        let source = HfSource::open(&dir, &convert).unwrap();
+        let mut prev_bits: Option<Vec<u32>> = None;
+        for (qt, ty, ftype) in [
+            (QuantType::TQ1_0, GgmlType::TQ1_0, 36u64),
+            (QuantType::TQ2_0, GgmlType::TQ2_0, 37u64),
+        ] {
+            let disk = out.join(format!("{qt:?}-disk.gguf"));
+            let streamed = out.join(format!("{qt:?}-stream.gguf"));
+            let opts = |threads| QuantizeOptions { threads, ..Default::default() };
+            let report = quantize_gguf(&dense, &disk, qt, &opts(1)).unwrap();
+            assert_eq!(report, quantize(&source, &streamed, qt, &opts(4)).unwrap());
+            assert_eq!(std::fs::read(&disk).unwrap(), std::fs::read(&streamed).unwrap());
+            assert!(report.iter().any(|r| r.to == ty && r.dims.len() == if kind.is_moe() { 3 } else { 2 }));
+            let g = Gguf::open(&streamed, Device::Cpu).unwrap();
+            assert_eq!(g.get("general.file_type").and_then(|v| v.as_u64()), Some(ftype));
+            let run = |device| {
+                let mut model = Gguf::open(&streamed, device).unwrap().load_model().unwrap();
+                model.exec_mode = ExecMode::Exact;
+                let y = model.forward(&[3, 7, 11], &mut model.new_cache(), false).unwrap();
+                assert_eq!(y.dtype(), Dtype::F32);
+                assert!(y.to_vec().unwrap().iter().all(|x: &f32| x.is_finite()));
+                y.to_bits().unwrap()
+            };
+            let gpu = run(Device::Gpu);
+            let cpu = run(Device::Cpu);
+            assert_eq!(gpu, cpu, "{kind:?} {qt:?}: Exact GPU == CPU");
+            if let Some(first) = &prev_bits {
+                assert_eq!(&gpu, first, "{kind:?}: TQ1_0 == TQ2_0 Exact forward");
+            } else {
+                prev_bits = Some(gpu);
+            }
+        }
     }
 }

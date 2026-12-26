@@ -1,6 +1,6 @@
-//! GGUF `NVFP4`, `Q1_0`, `Q2_0` and `PTQ1_0` encoders: the GGUF reference's `quantize_row_nvfp4_ref`,
-//! `quantize_row_q1_0_ref`, `quantize_row_q2_0_ref` and `quantize_row_ptq1_0_ref` (the matching
-//! `quantize_*` entry points ignore importance weights, as here).
+//! GGUF `NVFP4`, `Q1_0`, `Q2_0`, `PTQ1_0`, `TQ1_0` and `TQ2_0` encoders: the GGUF reference's
+//! `quantize_row_{nvfp4,q1_0,q2_0,ptq1_0,tq1_0,tq2_0}_ref` (the matching `quantize_*` entry points
+//! ignore importance weights, as here).
 
 use super::{mxfp4::best_index_mxfp4, prepare, prepare_weights, scale16};
 use crate::gguf::{ue4m3_to_f32, GgufFormat};
@@ -113,6 +113,64 @@ pub fn quantize_ptq1_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, 
         for h in 0..2 {
             let q = (0..4).fold(0u32, |q, m| q * 3 + trit(blk[120 + h + m * 2]));
             out.push(ceil243(q * 3));
+        }
+        out.extend_from_slice(&scale16(fmt, amax, b, "scale")?.to_le_bytes());
+    }
+    Ok(out)
+}
+
+#[inline]
+fn tq_trit(v: f32, amax: f32, id: f32) -> u32 {
+    let scaled = if id.is_finite() { mul(v, id) } else { div(v, amax) };
+    (round(scaled) as i32 + 1) as u32
+}
+
+/// `TQ1_0` blocks: 54 bytes per 256 values: `qs[48]`, `qh[4]` (base-3 digits `round(x / d) + 1`,
+/// packed as `ceil(256 * q / 243)`), then `d` = max |x| (f16, unrounded `amax` drives trits).
+pub fn quantize_tq1_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
+    let fmt = GgufFormat::TQ1_0;
+    let _ = prepare_weights(fmt, row, weights)?;
+    let x = prepare(fmt, row)?;
+    let mut out = Vec::with_capacity(x.len() / 256 * 54);
+    let ceil243 = |q: u32| (q * 256).div_ceil(243) as u8;
+    for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
+        let amax = blk.iter().fold(0.0f32, |m, &v| if v.abs() > m { v.abs() } else { m });
+        let id = if amax != 0.0 { div(1.0, amax) } else { 0.0 };
+        let trit = |v: f32| tq_trit(v, amax, id);
+        for (c, base, bytes) in [(32usize, 0usize, 32usize), (16, 160, 16)] {
+            for m in 0..bytes {
+                let q = (0..5).fold(0u32, |q, n| q * 3 + trit(blk[base + m + n * c]));
+                out.push(ceil243(q));
+            }
+        }
+        for h in 0..4 {
+            let q = (0..4).fold(0u32, |q, n| q * 3 + trit(blk[240 + h + n * 4]));
+            out.push(ceil243(q * 3));
+        }
+        out.extend_from_slice(&scale16(fmt, amax, b, "scale")?.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// `TQ2_0` blocks: 66 bytes per 256 values: `qs[64]` (2-bit codes `round(x / d) + 1` in `{0, 1, 2}`
+/// at layout `128*h + 32*t + m`), then `d` = max |x| (f16, unrounded `amax` drives trits).
+pub fn quantize_tq2_0(row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
+    let fmt = GgufFormat::TQ2_0;
+    let _ = prepare_weights(fmt, row, weights)?;
+    let x = prepare(fmt, row)?;
+    let mut out = Vec::with_capacity(x.len() / 256 * 66);
+    for (b, blk) in x.as_chunks::<256>().0.iter().enumerate() {
+        let amax = blk.iter().fold(0.0f32, |m, &v| if v.abs() > m { v.abs() } else { m });
+        let id = if amax != 0.0 { div(1.0, amax) } else { 0.0 };
+        let trit = |v: f32| tq_trit(v, amax, id);
+        for h in 0..2 {
+            for m in 0..32 {
+                let mut byte = 0u8;
+                for t in 0..4 {
+                    byte |= ((trit(blk[128 * h + 32 * t + m]) & 3) as u8) << (2 * t);
+                }
+                out.push(byte);
+            }
         }
         out.extend_from_slice(&scale16(fmt, amax, b, "scale")?.to_le_bytes());
     }

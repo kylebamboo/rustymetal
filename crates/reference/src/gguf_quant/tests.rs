@@ -177,7 +177,7 @@ fn non_finite_and_bad_shapes_are_errors() {
     }
     // Every non-Q8_0 format rejects strictly negative weights, keeps -Inf as "not finite",
     // and accepts -0.0 bit-identically to +0.0; Q8_0 ignores weights (including negative).
-    const ALL_NON_Q8_0: [GgufFormat; 16] = [
+    const ALL_NON_Q8_0: [GgufFormat; 18] = [
         GgufFormat::Q4_0,
         GgufFormat::Q4_1,
         GgufFormat::Q5_0,
@@ -194,6 +194,8 @@ fn non_finite_and_bad_shapes_are_errors() {
         GgufFormat::Q1_0,
         GgufFormat::Q2_0,
         GgufFormat::PTQ1_0,
+        GgufFormat::TQ1_0,
+        GgufFormat::TQ2_0,
     ];
     for fmt in ALL_NON_Q8_0 {
         let k = fmt.block_elems();
@@ -542,6 +544,8 @@ fn nvfp4_and_low_bit_match_pinned_reference_quantize() {
         (GgufFormat::Q1_0, 1152, 0xd867_fac1_8209_2634),
         (GgufFormat::Q2_0, 2304, 0xb0e7_be0a_2ccc_aeb0),
         (GgufFormat::PTQ1_0, 1792, 0x3605_1806_33e0_3e24),
+        (GgufFormat::TQ1_0, 1728, 0xabaf_0666_f238_806a),
+        (GgufFormat::TQ2_0, 2112, 0x31ba_a2ee_036d_0920),
     ] {
         let raw = quantize(fmt, &x, None).unwrap();
         assert_eq!((raw.len(), fnv(&raw)), (len, want), "{fmt:?}");
@@ -563,7 +567,7 @@ fn nvfp4_scale_saturates_like_the_reference() {
 #[test]
 fn nvfp4_and_low_bit_round_trip() {
     let mut r = Rng::new(0x41);
-    for fmt in [GgufFormat::NVFP4, GgufFormat::Q1_0, GgufFormat::Q2_0, GgufFormat::PTQ1_0] {
+    for fmt in [GgufFormat::NVFP4, GgufFormat::Q1_0, GgufFormat::Q2_0, GgufFormat::PTQ1_0, GgufFormat::TQ1_0, GgufFormat::TQ2_0] {
         let be = fmt.block_elems();
         let row: Vec<f32> = (0..4 * be).map(|_| r.uniform(-2.0, 2.0)).collect();
         let raw = quantize(fmt, &row, None).unwrap();

@@ -398,6 +398,38 @@ E4M3FN value. Each E2M1 nibble takes the first code minimizing absolute IEEE
 binary32 error against the source value. Positive and negative zero encode
 identically. This is a separate encoder from the pinned single-level GGUF quantizer.
 
+### TQ1_0 and TQ2_0 GGUF encoding
+
+`reference::gguf_quant::{quantize_tq1_0, quantize_tq2_0}` encode rows of `K` finite `f32`
+values (`K % 256 == 0`) on the host with plain IEEE-754 binary32 (`reference::ops::ieee`,
+subnormals kept), validating optional importance weights via `prepare_weights` (length,
+finiteness, non-negativity; values ignored as in `ggml 1.3.0`) before `prepare`.
+
+For each 256-weight block `b`:
+1. `amax = fold(0.0, |m, v| if |v| > m { |v| } else { m })` in element order.
+2. `id = if amax != 0.0 { ieee::div(1.0, amax) } else { 0.0 }` (unrounded `f32` `amax`
+   drives the trits, not `f16(amax)`).
+3. Each element maps to a ternary code `trit in {0, 1, 2}` (`-1, 0, +1`):
+   `scaled = if id.is_finite() { ieee::mul(v, id) } else { ieee::div(v, amax) }`,
+   `trit = (ieee::round(scaled) as i32 + 1) as u32` (round half away from zero). The
+   `id.is_finite()` branch matches `ggml 1.3.0` byte-for-byte for all `amax == 0.0` and
+   `amax >= 2^-128 + 2^-149` (`0x0020_0001`), while avoiding `+Inf` overflow UB on tiny
+   subnormals `0 < amax <= 2^-128` (`0x0020_0000`, where `d` encodes as `0x0000`).
+4. Block scale `d = f32_to_f16(amax)` via `scale16` (`amax <= 65519` -> `0x7bff`;
+   `amax >= 65520` fails closed with an f16 overflow error).
+5. `TQ1_0` (`54 B/256`: `qs[48]`, `qh[4]`, `d[2]`) packs base-3 digits with
+   `ceil243(q) = (q * 256).div_ceil(243) as u8`: 5 trits/byte across `blk[m + 32*n]`
+   (`qs[0..32]`), 5 trits/byte across `blk[160 + m + 16*n]` (`qs[32..48]`), and 4 trits/byte
+   across `blk[240 + h + 4*n]` as `ceil243(q * 3)` (`qh[0..4]`). `TQ2_0` (`66 B/256`:
+   `qs[64]`, `d[2]`) packs 2-bit codes `qs[32*h + m] = sum_{t=0..4} ((trit(blk[128*h + 32*t + m]) & 3) << (2*t))`
+   and never emits code `3`.
+
+Zero blocks (`+0.0` and `-0.0` identical) encode as `[0x80; 48] + [0x7f; 4] + [0x00, 0x00]`
+for `TQ1_0` and `[0x55; 64] + [0x00, 0x00]` for `TQ2_0`. Because both encoders compute
+identical trits and scales, `repack(TQ1_0, quantize_tq1_0(x))` and
+`repack(TQ2_0, quantize_tq2_0(x))` produce bit-identical planes (`qs`, `meta`, `dequant_f32`,
+and `ExecMode::Exact` GPU/CPU matmul/forward) for every valid finite input `x`.
+
 ### Dedicated Q8_0 and NVFP4 Fast matvecs
 
 The dedicated `qmv` and `qmv_add` paths serve `M == 1`, and the dedicated fused `act` path
