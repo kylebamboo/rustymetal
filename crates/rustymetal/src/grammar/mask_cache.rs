@@ -205,8 +205,8 @@ mod tests {
             );
             assert_eq!(ids.contains(&5), std::ptr::eq(state, &left));
             assert_eq!(ids.contains(&6), std::ptr::eq(state, &right));
-            for id in 0..8 {
-                assert_eq!(ids.contains(&(id as u32)), expected[id] != 0);
+            for (id, &keep) in expected.iter().enumerate().take(8) {
+                assert_eq!(ids.contains(&(id as u32)), keep != 0);
             }
         }
         Ok(())
