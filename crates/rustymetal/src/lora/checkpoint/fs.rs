@@ -2,6 +2,7 @@
 //! checkpoints (`docs/FP_CONTRACT_LORA_RESUME.md`).
 
 use crate::json::{self, Json};
+use crate::lora::{CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, WEIGHTS_FILE};
 use crate::safetensors::{MAX_HEADER_BYTES, dtype_name};
 use crate::sha256::Sha256;
 use crate::{Array, Error, Result};
@@ -38,6 +39,29 @@ pub(super) fn ensure_safe_existing_dir(dir: &Path) -> Result<()> {
     let md = std::fs::symlink_metadata(dir).map_err(|e| io_err(dir, e))?;
     if md.file_type().is_symlink() || !md.is_dir() {
         return Err(unsafe_dir(dir));
+    }
+    Ok(())
+}
+
+/// Require a complete checkpoint directory for training resume.
+pub(super) fn check_required_files(dir: &Path) -> Result<()> {
+    for file in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, CONFIG_FILE, WEIGHTS_FILE] {
+        let path = dir.join(file);
+        match std::fs::symlink_metadata(&path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_file() {
+                    return Err(unsafe_file(&path));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Io(format!(
+                    "--resume: missing {file} in {} (use --init-adapter {} for fresh AdamW)",
+                    dir.display(),
+                    dir.display()
+                )));
+            }
+            Err(e) => return Err(io_err(&path, e)),
+        }
     }
     Ok(())
 }

@@ -218,6 +218,16 @@ fn qwen4_lora_cli_routed_expert_flags_preflight_and_refusals() {
         ));
     }
     assert!(!optimizer.exists());
+    let refused_resume = run(
+        &["lora-train", "--grad-checkpoint", "--raw", "--no-append-eos", "--offload", "engram"],
+        &[("--resume", &out), ("--data", &data), ("--ple", &model), ("--out", &out)],
+    );
+    let stderr = String::from_utf8_lossy(&refused_resume.stderr);
+    assert!(!refused_resume.status.success(), "{stderr}");
+    assert!(stderr.contains(&format!(
+        "--resume: missing optimizer_state.safetensors in {} (use --init-adapter {} for fresh AdamW)",
+        out.display(), out.display(),
+    )), "{stderr}");
 
     let refused_merge = run(
         &["lora-merge", "--dtype", "bf16"], &[("--adapter", &out)],

@@ -4,8 +4,8 @@ use super::{phase_b_need, resolve_checkpoint_every, usage};
 use rustymetal::dpo::chat::{ChatDelimiters, LoraRow, parse_lora_jsonl};
 use rustymetal::dpo::ref_cache::model_and_tokenizer_sha256;
 use rustymetal::lora::checkpoint::{
-    ResumeExpectations, TrainerCheckpointMeta, dataset_sha256, peek_trainer_state, save_peft_atomic,
-    unlink_stale_sidecars,
+    ResumeExpectations, TrainerCheckpointMeta, dataset_sha256, peek_trainer_state,
+    peek_trainer_state_metadata, save_peft_atomic, unlink_stale_sidecars,
 };
 use rustymetal::lora::{
     Batch, DeltaNormClamp, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, estimate_memory_for,
@@ -265,7 +265,7 @@ pub(super) fn run(args: Args) -> Result<()> {
             LoraConfig::from_json(&json)?
         };
         let (batch, raw, no_eos) = if resume.is_some() {
-            let state = peek_trainer_state(dir, true)?;
+            let state = peek_trainer_state_metadata(dir)?;
             if state.uses_external_data && data.is_none() {
                 return Err(Error::InvalidArgument(format!("--resume: checkpoint in {} requires --data <file>", dir.display())));
             }

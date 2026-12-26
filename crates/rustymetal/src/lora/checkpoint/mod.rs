@@ -19,8 +19,8 @@ use crate::nn::LlamaModel;
 use crate::optim::{AdamW, LrSchedule, LrScheduleKind};
 use crate::{Array, Dtype, Error, Result};
 use fs::{
-    StagedGuard, commit_staged_files, ensure_safe_existing_dir, ensure_safe_output_dir, hash_safe_regular_file,
-    read_capped_regular_file,
+    StagedGuard, check_required_files, commit_staged_files, ensure_safe_existing_dir,
+    ensure_safe_output_dir, hash_safe_regular_file, read_capped_regular_file,
 };
 use schema::{compute_checkpoint_id, dtype_str, model_wsp_patch_digest, short16, verify_resume_wsp_patch_digest};
 use std::path::Path;
@@ -130,40 +130,26 @@ fn param_err(what: &str, k: usize, detail: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("lora resume: {what} mismatch at {k} ({detail})"))
 }
 
-fn check_required_files(dir: &Path) -> Result<()> {
-    for file in [TRAINER_STATE_FILE, OPTIMIZER_STATE_FILE, CONFIG_FILE, WEIGHTS_FILE] {
-        let p = dir.join(file);
-        match std::fs::symlink_metadata(&p) {
-            Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_file() {
-                    return Err(Error::InvalidArgument(format!(
-                        "lora checkpoint: REFUSED: unsafe file or symlink at '{}'",
-                        p.display()
-                    )));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::Io(format!(
-                    "--resume: missing {file} in {} (use --init-adapter {} for fresh AdamW)",
-                    dir.display(),
-                    dir.display()
-                )));
-            }
-            Err(e) => return Err(Error::Io(format!("{}: {e}", p.display()))),
-        }
-    }
-    Ok(())
-}
-
 /// Safely inspect `dir/trainer_state.json` (checking directory safety, presence of all 4 files,
 /// 16 MiB cap, strict RFC 8259 schema, and step bounds) before loading tensors or tokenizing data.
 pub fn peek_trainer_state(dir: &Path, allow_completed: bool) -> Result<TrainerState> {
     peek_trainer_state_with_presence(dir, allow_completed).map(|(state, _)| state)
 }
 
+/// Read bounded, validated trainer metadata for memory estimates, including completed runs.
+/// Only `trainer_state.json` is required.
+pub fn peek_trainer_state_metadata(dir: &Path) -> Result<TrainerState> {
+    ensure_safe_existing_dir(dir)?;
+    read_trainer_state(dir, true).map(|(state, _)| state)
+}
+
 fn peek_trainer_state_with_presence(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
     ensure_safe_existing_dir(dir)?;
     check_required_files(dir)?;
+    read_trainer_state(dir, allow_completed)
+}
+
+fn read_trainer_state(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
     let state_path = dir.join(TRAINER_STATE_FILE);
     let bytes = read_capped_regular_file(&state_path, MAX_JSON_BYTES)?;
     let parsed = json::parse_bytes(&bytes)?;
