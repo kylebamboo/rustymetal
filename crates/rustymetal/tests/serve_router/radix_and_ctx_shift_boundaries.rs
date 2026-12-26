@@ -191,6 +191,7 @@ fn queued_cancellation_preserves_the_slot_and_shutdown_refuses_a_stale_scheduler
                 ext: Default::default(),
                 lora: Default::default(),
                 media: vec![],
+                audio: vec![],
                 cancelled: Arc::new(AtomicBool::new(cancelled)),
                 tx,
             })

@@ -72,6 +72,7 @@ fn desktop_stream_priority_on_nonzero_slot_and_code_bounds() {
                 ext: Default::default(),
                 lora: Default::default(),
                 media: Vec::new(),
+                audio: Vec::new(),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 tx,
             },

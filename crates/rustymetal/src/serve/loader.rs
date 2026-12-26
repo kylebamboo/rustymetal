@@ -432,9 +432,8 @@ pub(crate) fn load_model_bundle(
     model.exec_mode = cfg.exec_mode;
     let mmproj_bytes = mmproj_file_bytes(cfg)?;
     if !cfg.mmproj.is_empty() {
-        crate::mmproj::validate_image_token_limits(cfg.image_tokens.0, cfg.image_tokens.1)?;
         let meta = crate::mmproj::read_model_metadata(path, model.config.hidden_size);
-        let classified = crate::mmproj::classify_and_validate(&cfg.mmproj, &meta, cfg.allow_mmproj_mismatch)?;
+        let classified = crate::mmproj::classify_and_validate_with_image_limits(&cfg.mmproj, &meta, cfg.allow_mmproj_mismatch, cfg.image_tokens)?;
         if let Some(vis) = classified.vision {
             crate::vision::attach(&mut model, &tok, &vis.path, cfg.exec_mode, cfg.image_tokens)?;
         }

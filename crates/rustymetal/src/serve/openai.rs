@@ -30,14 +30,18 @@ pub(super) fn handle_chat_completions(
     let opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
     let (ext, lp_out) = logprobs::parse_sample_ext(&root, true, tok.vocab_size())?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
-    let raw_messages: Vec<ChatMessage> = super::chat::parse_messages_media(&root, media.as_mut())
+    let mut audio = sched.audio().map(|a| super::chat::AudioParts { marker: a.marker.clone(), files: Vec::new() });
+    let raw_messages: Vec<ChatMessage> = super::chat::parse_messages_multimodal(&root, media.as_mut(), audio.as_mut())
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
     let (tool_defs, tool_choice) = tools::parse_tools_and_choice_sorted(&root, sched.chat_render.sort_tools)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
-    let root = match sched.vision() {
-        Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
-        _ => root,
+    let img_marker = sched.vision().filter(|_| media.as_ref().is_some_and(|m| !m.files.is_empty())).map(|v| v.marker.as_str());
+    let aud_marker = sched.audio().filter(|_| audio.as_ref().is_some_and(|a| !a.files.is_empty())).map(|a| a.marker.as_str());
+    let root = if img_marker.is_some() || aud_marker.is_some() {
+        super::media::flatten_media_with_audio(&root, img_marker, aud_marker)
+    } else {
+        root
     };
     let enc = sched
         .chat_render
@@ -65,14 +69,16 @@ pub(super) fn handle_chat_completions(
     let mut enc = enc;
 
 
-    let files = media.map(|m| m.files).unwrap_or_default();
-    let images = super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+    let img_files = media.map(|m| m.files).unwrap_or_default();
+    let aud_files = audio.map(|a| a.files).unwrap_or_default();
+    let (images, audio_clips) = super::media::apply_media(sched, &img_files, &aud_files, &mut enc)?;
     let n_prompt = enc.tokens.len();
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
     })?;
-    if !images.is_empty() && enc.tokens.len() != n_prompt {
-        return Err((400, "context_length_exceeded", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
+    if (!images.is_empty() || !audio_clips.is_empty()) && enc.tokens.len() != n_prompt {
+        let kind = if !images.is_empty() { "images" } else { "audio" };
+        return Err((400, "context_length_exceeded", format!("prompt with {kind} ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
     if let Some(cp) = opts.cache_prefix_tokens
         && cp >= enc.tokens.len()
@@ -123,6 +129,7 @@ pub(super) fn handle_chat_completions(
             ext,
             lora: opts.lora,
             media: images,
+            audio: audio_clips,
             cancelled: Arc::clone(&cancelled),
             tx,
         })
@@ -342,6 +349,7 @@ pub(super) fn handle_raw_completions(
             ext,
             lora: opts.lora,
             media: Vec::new(),
+            audio: Vec::new(),
             cancelled: Arc::clone(&cancelled),
             tx,
         })

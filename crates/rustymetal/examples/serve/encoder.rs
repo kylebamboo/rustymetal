@@ -106,9 +106,10 @@ pub fn run_encoder_serve(
     enc_model.set_exec_mode(exec_mode);
     let mut vision_store = None;
     if !flags.mmproj.is_empty() {
-        rustymetal::mmproj::validate_image_token_limits(flags.image_tokens.0, flags.image_tokens.1)?;
         let meta = rustymetal::mmproj::read_model_metadata(path, enc_model.hidden_size());
-        let classified = rustymetal::mmproj::classify_and_validate(flags.mmproj, &meta, flags.allow_mmproj_mismatch)?;
+        let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
+            flags.mmproj, &meta, flags.allow_mmproj_mismatch, flags.image_tokens,
+        )?;
         if let Some(vis) = classified.vision {
             if !matches!(enc_model, rustymetal::encoder::EncoderModel::Bert(_)) {
                 return Err(Error::Unsupported(format!(
@@ -203,9 +204,10 @@ pub fn attach_causal_mmproj(
         }
         return Ok((0, 0));
     }
-    rustymetal::mmproj::validate_image_token_limits(img_min, img_max)?;
     let meta = rustymetal::mmproj::read_model_metadata(path, model.config.hidden_size);
-    let classified = rustymetal::mmproj::classify_and_validate(mmproj, &meta, allow_mmproj_mismatch)?;
+    let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
+        mmproj, &meta, allow_mmproj_mismatch, image_tokens,
+    )?;
     let modalities = classified.modality_count();
     let mut weight_bytes: u64 = 0;
     for p in mmproj {

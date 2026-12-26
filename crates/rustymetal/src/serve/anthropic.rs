@@ -289,6 +289,7 @@ pub fn handle_messages(
             ext: Default::default(),
             lora: opts.lora,
             media: images,
+            audio: Vec::new(),
             cancelled: Arc::clone(&cancelled),
             tx,
         })

@@ -705,3 +705,43 @@ fn quantize_tq1_tq2_flag_value_parity_imatrix_and_hf_outtype_refusals() {
         );
     }
 }
+
+#[test]
+fn audio_mmproj_image_tokens_paged_kv_and_daemon_matrix() {
+    use rustymetal::gguf::Value;
+    use rustymetal::gguf_write::GgufWriter;
+
+    let work = TmpPath::dir("cli_audio_mmproj", "root");
+    let model = work.join("tiny");
+    crate::write_tiny_model(&model);
+    let aud = work.join("audio_mmproj.gguf");
+    let md = vec![
+        ("general.architecture".into(), Value::String("clip".into())),
+        ("clip.has_audio_encoder".into(), Value::Bool(true)),
+        ("clip.audio.projector_type".into(), Value::String("qwen2.5o".into())),
+        ("clip.audio.projection_dim".into(), Value::U32(32)),
+    ];
+    let f = std::io::BufWriter::new(fs::File::create(&aud).unwrap());
+    GgufWriter::new(f, &md, Vec::new()).unwrap().finish().unwrap();
+    let (m_s, a_s) = (model.to_str().unwrap(), aud.to_str().unwrap());
+    let mc = work.join("models.json");
+    fs::write(&mc, format!(
+        r#"{{"host":"127.0.0.1","port":0,"models":[{{"alias":"a","path":"{m_s}","device":"cpu","mmproj":"{a_s}","image_max_tokens":64}}]}}"#
+    )).unwrap();
+    let need_vis = "--image-min-tokens / --image-max-tokens need a vision --mmproj";
+    for args in [
+        &["serve", "--cpu", "--mmproj", a_s, "--image-max-tokens", "64", m_s][..],
+        &["serve", "--models-config", mc.to_str().unwrap()][..],
+        &["generate", "--cpu", "--mmproj", a_s, "--image-min-tokens", "8", m_s, "hi"][..],
+        &["embed", "--cpu", "--mmproj", a_s, "--image-max-tokens", "64", m_s, "--text", "hi"][..],
+    ] {
+        crate::assert_refused(args, need_vis);
+    }
+    let (code, _, err) = run_code(&["serve", "--exact", "--paged-kv", "--mmproj", a_s, MISSING]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("--paged-kv cannot be combined with --mmproj"), "{err}");
+    let xdg = TmpPath::dir("cli_audio_daemon", "xdg");
+    let (code, out, err) = run_with_xdg(&xdg, &["daemon", "start", "--dry-run", MISSING, "--", "--mmproj", a_s]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(&format!("--mmproj {a_s}")), "{out}");
+}

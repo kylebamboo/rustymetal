@@ -52,7 +52,7 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
         if job.cancelled.load(Ordering::Acquire) {
             continue;
         }
-        // images: run the vision projector for any not held yet (docs/VISION.md §5)
+        // images & audio: run the projector(s) for any media not held yet
         if !job.media.is_empty() {
             let res = match ctx.model.media.as_deref() {
                 Some(store) => job.media.iter_mut().try_for_each(|p| store.ensure(p)),
@@ -63,10 +63,23 @@ pub(in crate::serve) fn admit_jobs(ctx: &EngineCtx<'_>, st: &mut EngineState, ad
                 continue;
             }
         }
+        if !job.audio.is_empty() {
+            if job.cancelled.load(Ordering::Acquire) {
+                continue;
+            }
+            let res = match ctx.model.media.as_deref() {
+                Some(store) => job.audio.iter_mut().try_for_each(|p| store.ensure_audio(p)),
+                None => Err(crate::Error::Unsupported(crate::vision::media::NO_AUDIO_PROJECTOR.into())),
+            };
+            if let Err(e) = res {
+                let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
+                continue;
+            }
+        }
         if job.cancelled.load(Ordering::Acquire) {
             continue;
         }
-        if (!job.cache_prompt || !ctx.allow_prefix_reuse || !job.media.is_empty() || st.paged.is_some())
+        if (!job.cache_prompt || !ctx.allow_prefix_reuse || job.has_media() || st.paged.is_some())
             && let Some(turn) = job.cache.reasoning.as_mut()
         {
             turn.anchor = None;

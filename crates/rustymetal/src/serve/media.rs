@@ -2,7 +2,7 @@
 //! expansion of each rendered image placeholder token into the image's media token ids.
 
 use crate::json::Json;
-use crate::vision::media::{MediaStore, PendingImage};
+use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Error, Result};
 
 /// The bytes of an image reference: a `data:image/...;base64,` URI or bare base64. Remote
@@ -43,6 +43,12 @@ pub struct PreparedImages {
     pub ids: Vec<Vec<u32>>,
 }
 
+/// The audio clips of one request and their `AUDIO_BIT` media token ids, prepared on the request thread.
+pub struct PreparedAudio {
+    pub audio: Vec<PendingAudio>,
+    pub ids: Vec<Vec<u32>>,
+}
+
 /// Most images one request may carry.
 pub const MAX_IMAGES_PER_REQUEST: usize = 16;
 /// Most video frames one video input may carry (`video_frames` / `--video-frames`).
@@ -72,13 +78,50 @@ pub fn prepare(store: &MediaStore, files: &[Vec<u8>], max_tokens: usize) -> Resu
     Ok(PreparedImages { images, ids })
 }
 
+/// Prepare a request's audio clips: at most `MAX_AUDIO_CLIPS_PER_REQUEST`, their tokens (read from
+/// WAV headers, before any PCM is decoded) at most `max_tokens` together; each clip is decoded one
+/// at a time.
+pub fn prepare_audio(store: &MediaStore, files: &[Vec<u8>], max_tokens: usize) -> Result<PreparedAudio> {
+    if files.len() > crate::audio::MAX_AUDIO_CLIPS_PER_REQUEST {
+        return Err(Error::InvalidArgument(format!(
+            "{} audio clips in one request (at most {})",
+            files.len(),
+            crate::audio::MAX_AUDIO_CLIPS_PER_REQUEST
+        )));
+    }
+    let mut total = 0usize;
+    for f in files {
+        total += store.plan_audio(f)?;
+        if total > max_tokens {
+            return Err(Error::InvalidArgument(format!(
+                "the request's audio clips need more than {max_tokens} tokens (the context size)"
+            )));
+        }
+    }
+    let mut audio = Vec::with_capacity(files.len());
+    let mut ids = Vec::with_capacity(files.len());
+    for f in files {
+        let (p, t) = store.prepare_audio(f)?;
+        audio.push(p);
+        ids.push(t);
+    }
+    Ok(PreparedAudio { audio, ids })
+}
+
 /// Replace the `i`-th occurrence of `pad` in `tokens` by `ids[i]`, moving every prefix boundary
-/// in `marks` past the rows it covered. The number of `pad` tokens must equal the image count.
-pub fn splice(tokens: &mut Vec<u32>, pad: u32, ids: &[Vec<u32>], marks: &mut [&mut usize]) -> Result<()> {
+/// in `marks` past the rows it covered. The number of `pad` tokens must equal `ids.len()`.
+pub fn splice_kind(
+    tokens: &mut Vec<u32>,
+    pad: u32,
+    ids: &[Vec<u32>],
+    marks: &mut [&mut usize],
+    kind_singular: &str,
+    kind_plural: &str,
+) -> Result<()> {
     let at: Vec<usize> = tokens.iter().enumerate().filter(|&(_, &t)| t == pad).map(|(i, _)| i).collect();
     if at.len() != ids.len() {
         return Err(Error::InvalidArgument(format!(
-            "the prompt holds {} image placeholder tokens for {} images (is the placeholder text in the message?)",
+            "the prompt holds {} {kind_singular} placeholder tokens for {} {kind_plural} (is the placeholder text in the message?)",
             at.len(),
             ids.len()
         )));
@@ -86,9 +129,9 @@ pub fn splice(tokens: &mut Vec<u32>, pad: u32, ids: &[Vec<u32>], marks: &mut [&m
     let extra: usize = ids.iter().map(|v| v.len().saturating_sub(1)).sum();
     let mut out = Vec::with_capacity(tokens.len() + extra);
     let mut prev = 0;
-    for (&i, img) in at.iter().zip(ids) {
+    for (&i, item) in at.iter().zip(ids) {
         out.extend_from_slice(&tokens[prev..i]);
-        out.extend_from_slice(img);
+        out.extend_from_slice(item);
         prev = i + 1;
     }
     out.extend_from_slice(&tokens[prev..]);
@@ -98,6 +141,12 @@ pub fn splice(tokens: &mut Vec<u32>, pad: u32, ids: &[Vec<u32>], marks: &mut [&m
     }
     *tokens = out;
     Ok(())
+}
+
+/// Replace the `i`-th occurrence of `pad` in `tokens` by `ids[i]`, moving every prefix boundary
+/// in `marks` past the rows it covered. The number of `pad` tokens must equal the image count.
+pub fn splice(tokens: &mut Vec<u32>, pad: u32, ids: &[Vec<u32>], marks: &mut [&mut usize]) -> Result<()> {
+    splice_kind(tokens, pad, ids, marks, "image", "images")
 }
 
 /// Turn the image placeholders of an encoded chat prompt into the images' media token ids
@@ -113,15 +162,148 @@ pub(crate) fn apply_images(sched: &super::engine::SharedScheduler, files: &[Vec<
     Ok(p.images)
 }
 
+/// Pending images and audio clips produced by [`apply_media`].
+pub(crate) type AppliedMedia = (Vec<PendingImage>, Vec<PendingAudio>);
+
+/// Verify placeholder counts and header-only token budgets strictly before pixel/PCM decode,
+/// decode & hash images and audio clips, and splice both modalities into `enc`.
+pub(crate) fn apply_media(
+    sched: &super::engine::SharedScheduler,
+    imgs: &[Vec<u8>],
+    auds: &[Vec<u8>],
+    enc: &mut super::chat::EncodedChat,
+) -> std::result::Result<AppliedMedia, super::embed_parse::HttpErr> {
+    let bad = |m: String| (400u16, "invalid_request_error", m);
+    if imgs.is_empty() && auds.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let vis = if !imgs.is_empty() {
+        let v = sched.vision().ok_or_else(|| bad(NO_PROJECTOR.into()))?;
+        if imgs.len() > MAX_IMAGES_PER_REQUEST {
+            return Err(bad(format!("{} images in one request (at most {MAX_IMAGES_PER_REQUEST})", imgs.len())));
+        }
+        Some(v)
+    } else {
+        None
+    };
+    let aud = if !auds.is_empty() {
+        let a = sched.audio().ok_or_else(|| bad(NO_AUDIO_PROJECTOR.into()))?;
+        if auds.len() > crate::audio::MAX_AUDIO_CLIPS_PER_REQUEST {
+            return Err(bad(format!(
+                "{} audio clips in one request (at most {})",
+                auds.len(),
+                crate::audio::MAX_AUDIO_CLIPS_PER_REQUEST
+            )));
+        }
+        Some(a)
+    } else {
+        None
+    };
+    // Strictly before pixel/PCM decode: verify placeholder counts match clip counts.
+    if let Some(v) = vis {
+        let got = enc.tokens.iter().filter(|&&t| t == v.pad_id).count();
+        if got != imgs.len() {
+            return Err(bad(format!(
+                "the prompt holds {got} image placeholder tokens for {} images (is the placeholder text in the message?)",
+                imgs.len()
+            )));
+        }
+    }
+    if let Some(a) = aud {
+        let got = enc.tokens.iter().filter(|&&t| t == a.pad_id).count();
+        if got != auds.len() {
+            return Err(bad(format!(
+                "the prompt holds {got} audio placeholder tokens for {} audio clips (is the placeholder text in the message?)",
+                auds.len()
+            )));
+        }
+    }
+    // Header-only planning (0 pixel/PCM allocation) + per-modality and combined ctx_size checks.
+    let mut planned_img = 0usize;
+    if let Some(v) = vis {
+        for f in imgs {
+            let n = v.store.plan(f).map_err(|e| bad(e.to_string()))?;
+            planned_img = planned_img.saturating_add(n);
+            if planned_img > sched.ctx_size {
+                return Err(bad(format!(
+                    "the request's images need more than {} tokens (the context size)",
+                    sched.ctx_size
+                )));
+            }
+        }
+    }
+    let mut planned_aud = 0usize;
+    if let Some(a) = aud {
+        for f in auds {
+            let n = a.store.plan_audio(f).map_err(|e| bad(e.to_string()))?;
+            planned_aud = planned_aud.saturating_add(n);
+            if planned_aud > sched.ctx_size {
+                return Err(bad(format!(
+                    "the request's audio clips need more than {} tokens (the context size)",
+                    sched.ctx_size
+                )));
+            }
+        }
+    }
+    let base_no_pads = enc.tokens.len().saturating_sub(imgs.len()).saturating_sub(auds.len());
+    let expanded = base_no_pads.saturating_add(planned_img).saturating_add(planned_aud);
+    if expanded >= sched.ctx_size {
+        let kind = if !imgs.is_empty() { "images" } else { "audio" };
+        return Err((
+            400,
+            "context_length_exceeded",
+            format!("prompt with {kind} ({expanded} tokens) exceeds server ctx_size ({})", sched.ctx_size),
+        ));
+    }
+    // Decode + hash + reserve handles, then splice both modalities while shifting prefix marks.
+    let mut images = Vec::with_capacity(imgs.len());
+    let mut img_ids = Vec::with_capacity(imgs.len());
+    if let Some(v) = vis {
+        for f in imgs {
+            let (p, t) = v.store.prepare(f).map_err(|e| bad(e.to_string()))?;
+            images.push(p);
+            img_ids.push(t);
+        }
+    }
+    let mut audio = Vec::with_capacity(auds.len());
+    let mut aud_ids = Vec::with_capacity(auds.len());
+    if let Some(a) = aud {
+        for f in auds {
+            let (p, t) = a.store.prepare_audio(f).map_err(|e| bad(e.to_string()))?;
+            audio.push(p);
+            aud_ids.push(t);
+        }
+    }
+    let mut sys = enc.system_prefix_len;
+    let mut cc = enc.cache_control_prefix_len.unwrap_or(0);
+    if let Some(v) = vis {
+        splice_kind(&mut enc.tokens, v.pad_id, &img_ids, &mut [&mut sys, &mut cc], "image", "images")
+            .map_err(|e| bad(e.to_string()))?;
+    }
+    if let Some(a) = aud {
+        splice_kind(&mut enc.tokens, a.pad_id, &aud_ids, &mut [&mut sys, &mut cc], "audio", "audio clips")
+            .map_err(|e| bad(e.to_string()))?;
+    }
+    enc.system_prefix_len = sys;
+    enc.cache_control_prefix_len = enc.cache_control_prefix_len.map(|_| cc);
+    Ok((images, audio))
+}
+
 /// `root` with every message that carries images rewritten to one text content in which each
 /// image is `marker`, flattened as the reference flattens it (text parts joined by `\n` except
 /// next to an image): OpenAI `image_url` / `input_image` parts, Anthropic `image` blocks, Ollama
 /// `images` (before the message text). The chat template then renders the marker as text.
 pub fn flatten_media(root: &Json, marker: &str) -> Json {
+    flatten_media_with_audio(root, Some(marker), None)
+}
+
+/// [`flatten_media`], rewriting image parts to `img_marker` and/or audio parts (`input_audio`,
+/// `audio_url`) to `aud_marker`.
+pub fn flatten_media_with_audio(root: &Json, img_marker: Option<&str>, aud_marker: Option<&str>) -> Json {
     let Json::Object(fields) = root else { return root.clone() };
     let msgs = |v: &Json| -> Json {
         let Json::Array(items) = v else { return v.clone() };
-        Json::Array(items.iter().map(|m| flatten_message(m, marker)).collect())
+        Json::Array(items.iter().map(|m| flatten_message(m, img_marker, aud_marker)).collect())
     };
     Json::Object(fields.iter().map(|(k, v)| (k.clone(), if k == "messages" { msgs(v) } else { v.clone() })).collect())
 }
@@ -134,22 +316,31 @@ fn is_image_part(p: &Json) -> bool {
     matches!(ptype(p), "image_url" | "input_image" | "image")
 }
 
+fn is_audio_part(p: &Json) -> bool {
+    matches!(ptype(p), "input_audio" | "audio_url")
+}
+
 fn is_text_part(p: &Json) -> bool {
     matches!(ptype(p), "text" | "input_text" | "output_text")
 }
 
-fn has_image(parts: &[Json]) -> bool {
-    parts.iter().any(|p| is_image_part(p) || (ptype(p) == "tool_result" && p.get("content").and_then(Json::as_array).is_some_and(has_image)))
+fn has_media(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&str>) -> bool {
+    parts.iter().any(|p| {
+        (img_marker.is_some() && is_image_part(p))
+            || (aud_marker.is_some() && is_audio_part(p))
+            || (ptype(p) == "tool_result"
+                && p.get("content").and_then(Json::as_array).is_some_and(|s| has_media(s, img_marker, aud_marker)))
+    })
 }
 
 fn text_block(t: String) -> Json {
     Json::Object(vec![("type".into(), Json::String("text".into())), ("text".into(), Json::String(t))])
 }
 
-/// Each run of text / image parts becomes one text part (images as `marker`, texts joined by `\n`
-/// except next to an image); other blocks (tool use / results, thinking) stay in place, a
-/// `tool_result`'s own images becoming `marker` text inside it.
-fn flatten_parts(parts: &[Json], marker: &str) -> Vec<Json> {
+/// Each run of text / image / audio parts becomes one text part (media as markers, texts joined by
+/// `\n` except next to media); other blocks (tool use / results, thinking) stay in place, a
+/// `tool_result`'s own media becoming marker text inside it.
+fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&str>) -> Vec<Json> {
     let mut out = Vec::new();
     let mut group: Option<(String, bool)> = None;
     let flush = |g: &mut Option<(String, bool)>, out: &mut Vec<Json>| {
@@ -158,10 +349,15 @@ fn flatten_parts(parts: &[Json], marker: &str) -> Vec<Json> {
         }
     };
     for p in parts {
-        if is_image_part(p) || is_text_part(p) {
+        let is_img = img_marker.is_some() && is_image_part(p);
+        let is_aud = aud_marker.is_some() && is_audio_part(p);
+        if is_img || is_aud || is_text_part(p) {
             let (t, last_media) = group.get_or_insert((String::new(), false));
-            if is_image_part(p) {
-                t.push_str(marker);
+            if let Some(m) = img_marker.filter(|_| is_img) {
+                t.push_str(m);
+                *last_media = true;
+            } else if let Some(m) = aud_marker.filter(|_| is_aud) {
+                t.push_str(m);
                 *last_media = true;
             } else {
                 if !*last_media && !t.is_empty() {
@@ -174,10 +370,27 @@ fn flatten_parts(parts: &[Json], marker: &str) -> Vec<Json> {
         }
         flush(&mut group, &mut out);
         match (ptype(p), p) {
-            ("tool_result", Json::Object(f)) if p.get("content").and_then(Json::as_array).is_some_and(has_image) => {
+            ("tool_result", Json::Object(f))
+                if p.get("content").and_then(Json::as_array).is_some_and(|s| has_media(s, img_marker, aud_marker)) =>
+            {
                 let sub = p.get("content").and_then(Json::as_array).unwrap_or(&[]);
-                let sub: Vec<Json> = sub.iter().map(|q| if is_image_part(q) { text_block(marker.to_string()) } else { q.clone() }).collect();
-                out.push(Json::Object(f.iter().map(|(k, v)| (k.clone(), if k == "content" { Json::Array(sub.clone()) } else { v.clone() })).collect()));
+                let sub: Vec<Json> = sub
+                    .iter()
+                    .map(|q| {
+                        if let Some(m) = img_marker.filter(|_| is_image_part(q)) {
+                            text_block(m.to_string())
+                        } else if let Some(m) = aud_marker.filter(|_| is_audio_part(q)) {
+                            text_block(m.to_string())
+                        } else {
+                            q.clone()
+                        }
+                    })
+                    .collect();
+                out.push(Json::Object(
+                    f.iter()
+                        .map(|(k, v)| (k.clone(), if k == "content" { Json::Array(sub.clone()) } else { v.clone() }))
+                        .collect(),
+                ));
             }
             _ => out.push(p.clone()),
         }
@@ -186,13 +399,13 @@ fn flatten_parts(parts: &[Json], marker: &str) -> Vec<Json> {
     out
 }
 
-fn flatten_message(m: &Json, marker: &str) -> Json {
+fn flatten_message(m: &Json, img_marker: Option<&str>, aud_marker: Option<&str>) -> Json {
     let Json::Object(fields) = m else { return m.clone() };
-    let n_images = m.get("images").and_then(Json::as_array).map_or(0, |a| a.len());
-    let prefix = marker.repeat(n_images);
+    let n_images = if img_marker.is_some() { m.get("images").and_then(Json::as_array).map_or(0, |a| a.len()) } else { 0 };
+    let prefix = img_marker.map_or(String::new(), |im| im.repeat(n_images));
     let content = match m.get("content") {
-        Some(Json::Array(parts)) if has_image(parts) => {
-            let flat = flatten_parts(parts, marker);
+        Some(Json::Array(parts)) if has_media(parts, img_marker, aud_marker) => {
+            let flat = flatten_parts(parts, img_marker, aud_marker);
             match flat.as_slice() {
                 [only] if ptype(only) == "text" => Json::String(prefix + only.get("text").and_then(Json::as_str).unwrap_or("")),
                 _ if n_images == 0 => Json::Array(flat),

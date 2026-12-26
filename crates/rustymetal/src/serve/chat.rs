@@ -43,14 +43,82 @@ impl MediaParts {
     }
 }
 
-fn extract_content_val(v: Option<&Json>, media: Option<&mut MediaParts>) -> Result<(String, Option<usize>)> {
+/// Audio clips found in a request's content parts: each audio part is replaced in the message text
+/// by `marker` (the projector's audio placeholder text) and its WAV bytes are collected in order.
+pub struct AudioParts {
+    pub marker: String,
+    pub files: Vec<Vec<u8>>,
+}
+
+impl AudioParts {
+    fn check_cap(&self) -> Result<()> {
+        let next = self.files.len() + 1;
+        if next > crate::audio::MAX_AUDIO_CLIPS_PER_REQUEST {
+            return Err(Error::InvalidArgument(format!(
+                "{next} audio clips in one request (at most {})",
+                crate::audio::MAX_AUDIO_CLIPS_PER_REQUEST
+            )));
+        }
+        Ok(())
+    }
+
+    /// Decode an OpenAI `input_audio` part (`{"input_audio": {"data": ..., "format": "wav"}}`).
+    pub fn push_input_audio(&mut self, part: &Json) -> Result<()> {
+        self.check_cap()?;
+        let val = part.get("input_audio").unwrap_or(part);
+        let obj = val.as_object().ok_or_else(|| {
+            Error::InvalidArgument("input_audio must be an object {\"data\": \"<base64>\", \"format\": \"wav\"}".into())
+        })?;
+        let data = obj
+            .iter()
+            .find(|(k, _)| k == "data")
+            .and_then(|(_, x)| x.as_str())
+            .ok_or_else(|| Error::InvalidArgument("input_audio requires string \"data\"".into()))?;
+        let format = obj
+            .iter()
+            .find(|(k, _)| k == "format")
+            .and_then(|(_, x)| x.as_str())
+            .ok_or_else(|| Error::InvalidArgument("input_audio requires string \"format\"".into()))?;
+        self.files.push(crate::audio::audio_bytes_from_input_audio(data, format)?);
+        Ok(())
+    }
+
+    /// Decode an `audio_url` part (`"data:audio/wav;base64,..."` or `{"url": "..."}`).
+    pub fn push_audio_url(&mut self, part: &Json) -> Result<()> {
+        self.check_cap()?;
+        let url = part
+            .get("audio_url")
+            .and_then(|v| match v {
+                Json::String(s) => Some(s.as_str()),
+                Json::Object(_) => v.get("url").and_then(Json::as_str),
+                _ => None,
+            })
+            .or_else(|| part.get("url").and_then(Json::as_str))
+            .ok_or_else(|| Error::InvalidArgument("audio_url part requires \"audio_url\" string or {\"url\": ...}".into()))?;
+        self.files.push(crate::audio::audio_bytes_from_data_uri(url)?);
+        Ok(())
+    }
+}
+
+fn is_image_part(p: &Json) -> bool {
+    matches!(p.get("type").and_then(Json::as_str), Some("image_url" | "input_image"))
+}
+
+fn is_audio_part(p: &Json) -> bool {
+    matches!(p.get("type").and_then(Json::as_str), Some("input_audio" | "audio_url"))
+}
+
+fn extract_content_val(
+    v: Option<&Json>,
+    media: Option<&mut MediaParts>,
+    audio: Option<&mut AudioParts>,
+) -> Result<(String, Option<usize>)> {
     match v {
         None | Some(Json::Null) => Ok((String::new(), None)),
         Some(Json::String(s)) => Ok((s.clone(), None)),
         Some(Json::Array(parts)) => {
-            let is_image = |p: &Json| matches!(p.get("type").and_then(Json::as_str), Some("image_url" | "input_image"));
-            if parts.iter().any(is_image) {
-                return media_content(parts, media);
+            if parts.iter().any(|p| is_image_part(p) || is_audio_part(p)) {
+                return media_content(parts, media, audio);
             }
             let mut out = String::new();
             let mut cache_at = None;
@@ -81,10 +149,19 @@ fn extract_content_val(v: Option<&Json>, media: Option<&mut MediaParts>) -> Resu
     }
 }
 
-/// A content array with images, flattened as the reference server does: text parts joined by
-/// `\n` except next to an image, each image part replaced by the marker.
-fn media_content(parts: &[Json], media: Option<&mut MediaParts>) -> Result<(String, Option<usize>)> {
-    let media = media.ok_or_else(|| Error::Unsupported(crate::vision::media::NO_PROJECTOR.into()))?;
+/// A content array with images and/or audio, flattened as the reference server does: text parts
+/// joined by `\n` except next to media, each image/audio part replaced by its marker.
+fn media_content(
+    parts: &[Json],
+    mut media: Option<&mut MediaParts>,
+    mut audio: Option<&mut AudioParts>,
+) -> Result<(String, Option<usize>)> {
+    if parts.iter().any(is_image_part) && media.is_none() {
+        return Err(Error::Unsupported(crate::vision::media::NO_PROJECTOR.into()));
+    }
+    if parts.iter().any(is_audio_part) && audio.is_none() {
+        return Err(Error::Unsupported(crate::vision::media::NO_AUDIO_PROJECTOR.into()));
+    }
     let mut out = String::new();
     let mut cache_at = None;
     let mut last_was_media = false;
@@ -99,13 +176,26 @@ fn media_content(parts: &[Json], media: Option<&mut MediaParts>) -> Result<(Stri
                 last_was_media = false;
             }
             "image_url" | "input_image" => {
+                let m = media.as_deref_mut().ok_or_else(|| Error::Unsupported(crate::vision::media::NO_PROJECTOR.into()))?;
                 let url = match p.get("image_url") {
                     Some(Json::String(u)) => u.as_str(),
                     Some(o) => o.get("url").and_then(Json::as_str).unwrap_or(""),
                     None => "",
                 };
-                media.push_url(url)?;
-                out.push_str(&media.marker);
+                m.push_url(url)?;
+                out.push_str(&m.marker);
+                last_was_media = true;
+            }
+            "input_audio" => {
+                let a = audio.as_deref_mut().ok_or_else(|| Error::Unsupported(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
+                a.push_input_audio(p)?;
+                out.push_str(&a.marker);
+                last_was_media = true;
+            }
+            "audio_url" => {
+                let a = audio.as_deref_mut().ok_or_else(|| Error::Unsupported(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
+                a.push_audio_url(p)?;
+                out.push_str(&a.marker);
                 last_was_media = true;
             }
             other => return Err(Error::Unsupported(format!("unsupported content part type {other:?}"))),
@@ -117,13 +207,22 @@ fn media_content(parts: &[Json], media: Option<&mut MediaParts>) -> Result<(Stri
     Ok((out, cache_at))
 }
 
-/// Parse OpenAI `messages` array from a `/v1/chat/completions` JSON body (image parts are refused).
+/// Parse OpenAI `messages` array from a `/v1/chat/completions` JSON body (image/audio parts are refused).
 pub fn parse_messages(root: &Json) -> Result<Vec<ChatMessage>> {
     parse_messages_media(root, None)
 }
 
 /// [`parse_messages`], collecting image parts into `media` (when a vision projector is loaded).
-pub fn parse_messages_media(root: &Json, mut media: Option<&mut MediaParts>) -> Result<Vec<ChatMessage>> {
+pub fn parse_messages_media(root: &Json, media: Option<&mut MediaParts>) -> Result<Vec<ChatMessage>> {
+    parse_messages_multimodal(root, media, None)
+}
+
+/// [`parse_messages`], collecting image parts into `media` and audio parts into `audio`.
+pub fn parse_messages_multimodal(
+    root: &Json,
+    mut media: Option<&mut MediaParts>,
+    mut audio: Option<&mut AudioParts>,
+) -> Result<Vec<ChatMessage>> {
     let Some(arr) = root.get("messages").and_then(Json::as_array) else {
         return Err(Error::InvalidArgument("missing or non-array \"messages\" field".into()));
     };
@@ -140,7 +239,7 @@ pub fn parse_messages_media(root: &Json, mut media: Option<&mut MediaParts>) -> 
             "system" | "user" | "assistant" | "tool" => raw_role.to_string(),
             other => return Err(Error::InvalidArgument(format!("messages[{idx}] unsupported role {other:?}"))),
         };
-        let (mut content, part_cache) = extract_content_val(item.get("content"), media.as_deref_mut())?;
+        let (mut content, part_cache) = extract_content_val(item.get("content"), media.as_deref_mut(), audio.as_deref_mut())?;
         // Ollama `"images": [base64, ...]`: each image goes before the message text
         if let Some(imgs) = item.get("images").and_then(Json::as_array).filter(|a| !a.is_empty()) {
             let m = media.as_deref_mut().ok_or_else(|| Error::Unsupported(crate::vision::media::NO_PROJECTOR.into()))?;
@@ -151,7 +250,7 @@ pub fn parse_messages_media(root: &Json, mut media: Option<&mut MediaParts>) -> 
             }
             content = prefix + &content;
         }
-        let (reasoning, _) = extract_content_val(item.get("reasoning_content").or_else(|| item.get("reasoning")), None)?;
+        let (reasoning, _) = extract_content_val(item.get("reasoning_content").or_else(|| item.get("reasoning")), None, None)?;
         let cache_prefix_bytes = if has_cache_control(item) {
             Some(content.len())
         } else {

@@ -150,6 +150,7 @@ fn last_token_at_excludes_ttft_and_records_decode_stalls_and_piggyback_series() 
             ext: Default::default(),
             lora: Default::default(),
             media: Vec::new(),
+            audio: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             tx,
         },

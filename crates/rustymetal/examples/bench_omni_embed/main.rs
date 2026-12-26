@@ -268,9 +268,10 @@ fn main() -> Result<()> {
 
     let (mut target, tok) = load_target(&path, device, exec_mode)?;
     if !mmproj.is_empty() {
-        rustymetal::mmproj::validate_image_token_limits(img_min, img_max)?;
         let meta = rustymetal::mmproj::read_model_metadata(&path, target.hidden_size());
-        let classified = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mismatch)?;
+        let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
+            &mmproj, &meta, allow_mismatch, (img_min, img_max),
+        )?;
         if let Some(vis) = classified.vision {
             target.attach_vision(&tok, &vis.path, exec_mode, (img_min, img_max))?;
         }

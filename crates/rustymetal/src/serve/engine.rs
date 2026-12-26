@@ -107,11 +107,14 @@ pub struct GenerationJob {
     pub lora: super::lora_set::AdapterSetKey,
     /// Images of the prompt (their media ids are in `prompt_tokens`); encoded at admission.
     pub media: Vec<crate::vision::media::PendingImage>,
+    /// Audio clips of the prompt (their `AUDIO_BIT` media ids are in `prompt_tokens`); encoded at admission.
+    pub audio: Vec<crate::vision::media::PendingAudio>,
     pub cancelled: Arc<AtomicBool>,
     pub tx: mpsc::Sender<JobEvent>,
 }
 
 impl GenerationJob {
+    pub fn has_media(&self) -> bool { !self.media.is_empty() || !self.audio.is_empty() }
     pub(super) fn is_aux(&self) -> bool { self.cache.lane == aux_lane::RequestLane::Aux }
     pub(super) fn allow_spec(&self) -> bool { !self.is_aux() }
 

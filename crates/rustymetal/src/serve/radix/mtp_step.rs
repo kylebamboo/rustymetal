@@ -236,6 +236,7 @@ mod tests {
                 ext: Default::default(),
                 lora: Default::default(),
                 media: Vec::new(),
+                audio: Vec::new(),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 tx,
             },

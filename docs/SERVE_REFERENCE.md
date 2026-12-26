@@ -109,15 +109,22 @@ or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation a
 For finite numeric operands, Jinja floating-point `%` returns a remainder with
 the divisor's sign, including signed zero. A zero divisor raises `modulo by zero`.
 
-## Image input (`--mmproj`)
+## Image and audio input (`--mmproj`)
 
-`-mm` / `--mmproj PATH` is repeatable. Each file is classified (`mmproj::classify_and_validate`). Supported vision projectors are `qwen3vl_merger` (Qwen4 / `qwen4exp`, compatible standard causal stacks, and compatible BERT-family encoder embeddings), `gemma4v` (Gemma 4), `muse-glimmer-1.5` (Muse Glimmer 1.5), `pixtral` (Mistral Small 4 / `mistral4` and NemoChonk / `nemochonk`), and `llama4` (Llama 4 Scout / Maverick). The only supported audio projector type is `qwen2.5o`. Any other projector type, or a projection width that is not the model `hidden_size`, is refused at startup. On compatible hosts, startup attaches the configured vision and audio towers. The audio tower feeds the [multimodal embeddings endpoint](#multimodal-embeddings). `--allow-mmproj-mismatch` overrides only a non-structural task / name-tag mismatch; a structural mismatch stays an error. `--image-min-tokens N` / `--image-max-tokens N` override the per-image token budget (defaults as the reference: Qwen 8..2116 merged tokens, Gemma 4 70..280; Llama 4 refuses `--image-min-tokens` and uses `--image-max-tokens >= tokens_per_tile + 1` to cap tiles; hard cap `MAX_MEDIA_TOKENS = 8192`, `"--image-max-tokens ({max}) exceeds hard cap (8192)"`). In the multi-model router the projectors are per model: `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`, or JSON `"mmproj"` as a string or an array of strings, plus `"allow_mmproj_mismatch"`, `"image_min_tokens"` / `"image_max_tokens"` ([SERVE_ROUTER.md](SERVE_ROUTER.md)); the global `--mmproj`, `--image-min-tokens` and `--image-max-tokens` flags are refused there. `"mmproj"` is refused under `defaults`. Each routed model has its own media store, projector and image limits; a model without a vision projector still answers image parts with the 400 below. The router estimates idle memory using the projector file bytes plus 256 MiB per modality. At runtime the towers share one 256 MiB projector-output LRU per model.
+`-mm` / `--mmproj PATH` is repeatable. Each file is classified (`mmproj::classify_and_validate`). Supported vision projectors are `qwen3vl_merger` (Qwen4 / `qwen4exp`, compatible standard causal stacks, and compatible BERT-family encoder embeddings), `gemma4v` (Gemma 4), `muse-glimmer-1.5` (Muse Glimmer 1.5), `pixtral` (Mistral Small 4 / `mistral4` and NemoChonk / `nemochonk`), and `llama4` (Llama 4 Scout / Maverick). The only supported audio projector type is `qwen2.5o` (on compatible standard causal stacks and compatible BERT-family encoders). Any other projector type, or a projection width that is not the model `hidden_size`, is refused at startup. On compatible hosts, startup attaches the configured vision and audio towers. `--allow-mmproj-mismatch` overrides only a non-structural task / name-tag mismatch; a structural mismatch stays an error. `--image-min-tokens N` / `--image-max-tokens N` override the per-image token budget (defaults as the reference: Qwen 8..2116 merged tokens, Gemma 4 70..280; Llama 4 refuses `--image-min-tokens` and uses `--image-max-tokens >= tokens_per_tile + 1` to cap tiles; hard cap `MAX_MEDIA_TOKENS = 8192`, `"--image-max-tokens ({max}) exceeds hard cap (8192)"`) and require a vision `--mmproj` (refused with audio-only `--mmproj` as `"--image-min-tokens / --image-max-tokens need a vision --mmproj"`). In the multi-model router the projectors are per model: `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`, or JSON `"mmproj"` as a string or an array of strings, plus `"allow_mmproj_mismatch"`, `"image_min_tokens"` / `"image_max_tokens"` ([SERVE_ROUTER.md](SERVE_ROUTER.md)); the global `--mmproj`, `--image-min-tokens` and `--image-max-tokens` flags are refused there. `"mmproj"` is refused under `defaults`. Each routed model has its own media store, projector and image limits; a model without the requested projector still answers image or audio parts with HTTP 400 below. The router estimates idle memory using the projector file bytes plus 256 MiB per modality. At runtime the towers share one 256 MiB projector-output LRU per model.
 
-- **OpenAI** `/v1/chat/completions`: content parts `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`
-  (also bare base64 and `"input_image"`). The server trims surrounding whitespace and rejects remote
-  `http(s)://` and `file://` URLs. A `data:` URI needs a comma separator and a header that starts with
-  `image/` and ends with `base64`. The payload must decode to at least one byte. For template rendering,
-  adjacent text parts are joined by `\n` and images become placeholders with no added newline next to them.
+- **OpenAI** `/v1/chat/completions` (`stream: false | true`, single-model and multi-model router):
+  - Images: content parts `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`
+    (also bare base64 and `"input_image"`). The server trims surrounding whitespace and rejects remote
+    `http(s)://` and `file://` URLs. A `data:` URI needs a comma separator and a header that starts with
+    `image/` and ends with `base64`. The payload must decode to at least one byte.
+  - Audio: content parts `{"type":"input_audio","input_audio":{"data":"<base64|data-uri>","format":"wav"}}`
+    (case-insensitive `"wav"`, also flat `data`/`format`) and `{"type":"audio_url","audio_url":"data:audio/wav;base64,..."}`
+    or `{"type":"audio_url","audio_url":{"url":"..."}}` (`audio/wav`, `audio/x-wav`, `audio/wave`).
+    Mixed `text` + image + audio turns are supported when both projectors are attached. Remote
+    `http(s)://` and `file://` URLs and non-WAV codecs are refused with HTTP 400.
+  - For template rendering, adjacent text parts are joined by `\n` and images/audio become their
+    placeholders with no added newline next to them (`--jinja` and `--no-jinja` match).
 - **Anthropic** `/v1/messages` (and `count_tokens`): `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}`
   blocks, also inside `tool_result` content. The template input keeps the `tool_result` block and replaces
   its embedded images with text placeholders. **Ollama** `/api/chat`: `"images": [base64, ...]` on a message,
@@ -127,22 +134,21 @@ the divisor's sign, including signed zero. A zero divisor raises `modulo by zero
 - Formats: JPEG (baseline / progressive), PNG, GIF (first frame), BMP, decoded to the reference's exact pixels;
   WebP (lossless matches the reference pixels, lossy follows libwebp, and animated WebP uses its first composited frame);
   TGA / PSD / HDR / PIC / PNM refused by name.
-- Limits: the store remembers the handle of at most 4096 distinct image contents (about 100 bytes each; the
-  oldest are forgotten first, never one with a held projector entry; a request that already prepared an image keeps its handle): an image seen again after being
+- Limits: the store remembers the handle of at most 4096 distinct media contents (about 100 bytes each; the
+  oldest are forgotten first, never one with a held projector entry; a request that already prepared media keeps its handle): an item seen again after being
   forgotten gets new media ids, so only its KV prefix reuse is lost. A chat request can carry up to 16
-  images. Their combined token count, planned from the image headers, must fit the context size before
-  pixel decoding starts. The [image decoder limits](VISION.md#image-admission-and-decode-errors) apply
-  when the server decodes the pixels. When the rendered prompt expands those placeholders into media
-  tokens, the placeholder count must match the image count. Each reusable prefix boundary grows by the extra tokens
-  from images whose placeholders occur strictly before it.
-- Without `--mmproj`, an image part gets HTTP 400 "image input is not supported - hint: if this is unexpected, you
-  may need to provide the mmproj" (the reference's text).
-- The image is encoded on the model thread when the request is admitted; each image becomes `nx * ny` media token
-  ids derived from the SHA-256 of its bytes, so the prefix cache reuses an image's KV only for the same image in the
-  same place, and two different images never share a prefix. Media ids are valid for one server run, so KV
-  holding images is never saved to disk (`--slot-save-path` refuses, `--cache-disk` skips it), and such caches
-  cannot context-shift. A prefill chunk never splits an image. With `--draft-model`, the draft sees the image
-  placeholder token at image rows.
+  images and up to 4 WAV audio clips (`16 kHz` mono/stereo PCM16/IEEE F32, `<= 30 s`, `<= 16 MiB` raw WAV, `<= 1500` tokens/clip).
+  Placeholder counts and header-only token budgets (`plan` / `plan_audio`, per-modality and combined against `ctx_size`)
+  are verified strictly before pixel or PCM decoding starts. The [image decoder limits](VISION.md#image-admission-and-decode-errors) apply
+  when the server decodes pixels. Each reusable prefix boundary (`system_prefix_len`, `cache_control`) grows by the extra tokens
+  from media whose placeholders occur strictly before it.
+- Without a vision `--mmproj`, an image part gets HTTP 400 `"image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"`. Without an audio `--mmproj` (text-only or vision-only, or on `/v1/responses` / `/api/chat`), an audio part gets HTTP 400 `"audio input is not supported - hint: if this is unexpected, you may need to provide an audio --mmproj"` before base64 decode.
+- Images and audio clips are encoded on the model thread when the request is admitted; each becomes media token
+  ids (`AUDIO_BIT = 1 << 29` for audio) derived from the SHA-256 of its bytes, so the prefix cache reuses KV only for the same content in the
+  same place, and two different items never share a prefix. Media ids are valid for one server run, so KV
+  holding images or audio is never saved to disk (`--slot-save-path` refuses, `--cache-disk` skips it), skips turn-boundary reasoning rewind, and such caches
+  cannot context-shift (`400 context_length_exceeded`). A prefill chunk never splits an image or audio span. With `--draft-model`, the draft sees the
+  placeholder token at media rows.
 - Qwen4 places image tokens with interleaved M-RoPE; MTP drafting still runs (draft positions are approximate
   after an image, verification keeps output exact). Gemma 4 decodes each image block non-causally and keeps
   it in one prefill chunk. Llama 4 tiles images onto a padded square canvas with a square thumbnail and cached
@@ -406,8 +412,8 @@ Streamed calls are emitted when a call closes: OpenAI `/v1/chat/completions` coa
 video frame images, and WAV audio. Attach the projector for each modality with
 `--mmproj`. Compatible standard causal stacks and BERT-family encoders such as
 EuroBERT can use the `qwen3vl_merger` vision and `qwen2.5o` Whisper audio projectors.
-Attachment checks projector width and tokenizer markers. Audio HTTP input uses
-the embeddings endpoint.
+Attachment checks projector width and tokenizer markers. Audio HTTP input is supported on
+both `/v1/embeddings` and `/v1/chat/completions` ([chat audio input](#image-and-audio-input---mmproj)).
 
 ```json
 {

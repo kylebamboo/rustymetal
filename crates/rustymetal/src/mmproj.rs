@@ -420,6 +420,24 @@ pub fn classify_and_validate(
     Ok(out)
 }
 
+/// Validate `--image-min-tokens` / `--image-max-tokens`, classify `--mmproj` files, and refuse
+/// image token limits when no vision projector is present.
+pub fn classify_and_validate_with_image_limits(
+    paths: &[PathBuf],
+    model: &ModelMetadata,
+    allow_mismatch: bool,
+    image_tokens: (Option<usize>, Option<usize>),
+) -> Result<ClassifiedMmproj> {
+    validate_image_token_limits(image_tokens.0, image_tokens.1)?;
+    let classified = classify_and_validate(paths, model, allow_mismatch)?;
+    if classified.vision.is_none() && (image_tokens.0.is_some() || image_tokens.1.is_some()) {
+        return Err(Error::InvalidArgument(
+            "--image-min-tokens / --image-max-tokens need a vision --mmproj".into(),
+        ));
+    }
+    Ok(classified)
+}
+
 /// Append deterministic sorted `file_identity` entries for all attached `--mmproj` paths onto
 /// a persistence `model_id` (`serve::slot_store`).
 pub fn fold_mmproj_identities(model_id: &mut String, mmproj: &[PathBuf]) {

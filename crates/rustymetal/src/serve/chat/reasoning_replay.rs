@@ -126,6 +126,7 @@ pub(in crate::serve) fn finish_turn(
     act: &mut ActiveJob,
     clock: u64,
 ) -> bool {
+    let has_media = act.job.has_media();
     let Some(turn) = act
         .job
         .cache
@@ -143,7 +144,7 @@ pub(in crate::serve) fn finish_turn(
         && ctx.allow_prefix_reuse
         && slot.shifted_keep.is_none()
         && ctx.kv_cfg.window.is_none()
-        && act.job.media.is_empty()
+        && !has_media
         && turn.rewind.is_some();
     if may_replay
         && let Some(clean) = turn.clean_tokens(ctx.tok, calls)

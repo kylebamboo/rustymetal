@@ -12,9 +12,16 @@ projector-output LRU. The handle lookup uses both modality and content digest, s
 audio and vision with the same digest use distinct handles and projected rows.
 Audio handles and continuation IDs carry `AUDIO_BIT = 1 << 29`. KV state with
 media handles is in-memory only.
-`embed` and `generate` accept `--audio FILE`. `/v1/embeddings` accepts
-`input_audio` and `audio_url`. Each request admits up to 4 clips and each clip
-produces up to 1500 projector tokens. [HTTP input formats](SERVE_REFERENCE.md#multimodal-embeddings)
+`embed` and `generate` accept `--audio FILE`. `/v1/embeddings` and
+`/v1/chat/completions` (`stream: false | true`, single-model and multi-model router,
+including mixed text + image + audio turns) accept `input_audio` and `audio_url`.
+Each request admits up to 4 clips and each clip produces up to 1500 projector
+tokens; `/v1/chat/completions` verifies projector presence before base64 decode and
+checks placeholder counts plus header-only `plan` / `plan_audio` budgets against
+`ctx_size` strictly before pixel or PCM decode. Under `ExecMode::Exact`, WAV+mel is
+Tier T0 (`0-ULP`) and `AudioModel` + `LlamaModel` prefill and greedy decode
+(`temperature: 0`) are Tier T2 (`0-ULP` GPU == CPU); `ExecMode::Fast` is Tier T1
+(`< 1e-4` rel. RMS). [HTTP input formats](SERVE_REFERENCE.md#image-and-audio-input---mmproj)
 
 ---
 

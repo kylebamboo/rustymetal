@@ -704,7 +704,7 @@ mod tests {
                 protocol: crate::serve::chat::ThoughtProtocol::XmlThink { prefilled_open: false },
                 split_reasoning: false, max_new: 8, params: Default::default(), custom_dry_breakers: false,
                 seed: 0, stop_strings: Vec::new(), grammar: None, tools: None, ext: Default::default(),
-                lora: Default::default(), media: Vec::new(),
+                lora: Default::default(), media: Vec::new(), audio: Vec::new(),
                 cancelled: Arc::new(std::sync::atomic::AtomicBool::new(true)), tx,
             },
             reused_tokens: 0, prefill_pos: 4, sys_anchor_at: None, shared_anchor_at: None,

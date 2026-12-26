@@ -232,7 +232,9 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let mut vision_store = None;
         if !mmproj.is_empty() {
             let meta = rustymetal::mmproj::read_model_metadata(path, model.hidden_size());
-            let classified = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
+            let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
+                &mmproj, &meta, allow_mmproj_mismatch, (img_min, img_max),
+            )?;
             if let Some(vis) = classified.vision {
                 if !matches!(model, EncoderModel::Bert(_)) {
                     return Err(Error::Unsupported(format!(
@@ -320,7 +322,9 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         model.exec_mode = exec_mode;
         if !mmproj.is_empty() {
             let meta = rustymetal::mmproj::read_model_metadata(path, model.config.hidden_size);
-            let classified = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
+            let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
+                &mmproj, &meta, allow_mmproj_mismatch, (img_min, img_max),
+            )?;
             if let Some(vis) = classified.vision {
                 let _ = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec_mode, (img_min, img_max))?;
             }

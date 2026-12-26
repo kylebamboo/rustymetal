@@ -346,6 +346,7 @@ fn make_job(req_id: u64, prompt_tokens: Vec<u32>, cancelled: Arc<AtomicBool>) ->
         ext: SampleExt::default(),
         lora: AdapterSetKey::default(),
         media: Vec::new(),
+        audio: Vec::new(),
         cancelled,
         tx,
     }

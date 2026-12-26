@@ -242,10 +242,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     // image & audio input: the projector(s), placeholders before the prompt text
     let store = if !parsed.mmproj.is_empty() {
-        rustymetal::mmproj::validate_image_token_limits(parsed.img_min, parsed.img_max)?;
         let mm_paths: Vec<std::path::PathBuf> = parsed.mmproj.iter().map(std::path::PathBuf::from).collect();
         let meta = rustymetal::mmproj::read_model_metadata(dir, model.config.hidden_size);
-        let classified = rustymetal::mmproj::classify_and_validate(&mm_paths, &meta, parsed.allow_mmproj_mismatch)?;
+        let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
+            &mm_paths, &meta, parsed.allow_mmproj_mismatch, (parsed.img_min, parsed.img_max),
+        )?;
         let exec = model.exec_mode;
         let mut s = if let Some(vis) = classified.vision {
             let tm = Instant::now();

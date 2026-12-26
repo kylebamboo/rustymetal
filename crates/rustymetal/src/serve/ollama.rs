@@ -307,7 +307,7 @@ pub fn handle_chat(
             tools: active_tools.then_some((family, tool_defs)),
             ext: Default::default(),
             lora: opts.lora,
-            media: images,
+            media: images, audio: Vec::new(),
             cancelled: Arc::clone(&cancelled),
             tx,
         })
@@ -444,7 +444,7 @@ pub fn handle_generate(
             tools: None,
             ext: Default::default(),
             lora: opts.lora,
-            media: images,
+            media: images, audio: Vec::new(),
             cancelled: Arc::clone(&cancelled),
             tx,
         })

@@ -521,7 +521,7 @@ pub(super) fn step_slot(
             );
             let end = if model.whole_images_per_forward() { crate::vision::media::whole_image_end(&act.job.prompt_tokens, act.prefill_pos, end) } else { end };
             let generation_end = prompt_len.saturating_add(act.job.max_new).min(sched.ctx_size);
-            if allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
+            if allow_prefix_reuse && act.job.cache_prompt && !act.job.has_media()
                 && let Some(turn) = act.job.cache.reasoning.as_mut()
             {
                 turn.capture(slot, &act.job.prompt_tokens[..act.prefill_pos], slot.mtp_last_hc.as_ref(), ring_cfg, sched, model, generation_end);
@@ -547,7 +547,7 @@ pub(super) fn step_slot(
                 }
                 crate::eval(&roots)?;
             }
-            if allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
+            if allow_prefix_reuse && act.job.cache_prompt && !act.job.has_media()
                 && let Some(turn) = act.job.cache.reasoning.as_mut()
             {
                 turn.capture(slot, &act.job.prompt_tokens[..end], new_last_hc.as_ref(), ring_cfg, sched, model, generation_end);

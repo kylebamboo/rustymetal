@@ -425,6 +425,7 @@ pub(super) fn handle_responses(
             ext,
             lora: opts.lora,
             media: images,
+            audio: Vec::new(),
             cancelled: Arc::clone(&cancelled),
             tx,
         })
