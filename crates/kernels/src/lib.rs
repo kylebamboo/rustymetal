@@ -670,6 +670,11 @@ mod tests {
             (Domain::FastMoe, "t1_moe_gguf_mm16_perm_tq1_0_bf16"),
             (Domain::FastMoe, "t1_moe_gguf_qmv_tq2_0_f32"),
             (Domain::FastMoe, "t1_moe_gguf_bucket_qmv_tq1_0_f16"),
+            (Domain::FastMoe, "t1_moe_route_partition_sram"),
+            (Domain::FastMoe, "t1_moe_route_partition"),
+            (Domain::FastM5Tensor, "t1_m5_fp4_mm32_mxfp4_f16"),
+            (Domain::FastM5Tensor, "t1_m5_moe_fp4_mm32_nvfp4_f16"),
+            (Domain::FastM5Tensor, "t1_m5_moe_fp4_mm32_act_q2_0_f16"),
             (Domain::MoeAndGgufMoe, "moe_bucket_sram"),
         ];
         let ctx1 = Context::new().unwrap();

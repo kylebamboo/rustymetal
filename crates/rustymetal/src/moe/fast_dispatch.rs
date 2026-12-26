@@ -323,7 +323,7 @@ pub(super) fn resolve_bucket<'a>(
             (sc, ind_off, gx, 1usize)
         }
         super::MoeBucket::Reuse { sc, ind_off, gx } => (sc, ind_off, gx, 0usize),
-        super::MoeBucket::None => {
+        _ => {
             return Err(Error::Internal(format!("bucketed {what} without moe_bucket scratch")));
         }
     };

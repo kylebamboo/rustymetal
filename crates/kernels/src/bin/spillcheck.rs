@@ -89,6 +89,10 @@ fn run() -> kernels::metal::Result<ExitCode> {
         }
     }
     names.extend(["f32", "f16", "bf16"].map(|dt| format!("t1_mhc_dsv4_{dt}")));
+    names.extend(["t1_moe_route_partition_sram", "t1_moe_route_partition"].map(str::to_owned));
+    if ctx.caps.metal4_tensor {
+        names.extend(m5_fp4_kernel_names());
+    }
     if include_gemm {
         let gemm = gemm_kernel_names();
         for name in &gemm {
@@ -127,7 +131,9 @@ fn run() -> kernels::metal::Result<ExitCode> {
 
 /// The T1 fast domain that owns `name` (matches `domains::Domain::for_kernel`).
 fn domain_group(name: &str) -> &'static str {
-    if name.starts_with("t1_dense_") {
+    if name.starts_with("t1_m5_") {
+        "t1_m5_tensor"
+    } else if name.starts_with("t1_dense_") {
         "t1_dense"
     } else if name.starts_with("t1_gguf_") {
         "t1_gguf"
@@ -241,6 +247,18 @@ const REL_SINK_D: [u32; 3] = [64, 128, 256];
 
 fn d72_prefill_kernel_names() -> impl Iterator<Item = String> {
     KV_DTYPES.into_iter().map(|dt| format!("t1_attn_flash_prefill_d72_{dt}"))
+}
+
+fn m5_fp4_kernel_names() -> Vec<String> {
+    let mut names = Vec::with_capacity(45);
+    for fmt in ["mxfp4", "nvfp4", "q2_0", "tq1_0", "tq2_0"] {
+        for dt in DTYPES {
+            names.push(format!("t1_m5_fp4_mm32_{fmt}_{dt}"));
+            names.push(format!("t1_m5_moe_fp4_mm32_{fmt}_{dt}"));
+            names.push(format!("t1_m5_moe_fp4_mm32_act_{fmt}_{dt}"));
+        }
+    }
+    names
 }
 
 /// Every host name instantiated across `dense_matmul_t1.metal`, `gguf_mm_t1.metal`, and

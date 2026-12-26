@@ -132,6 +132,11 @@ pub(crate) fn encode_gpu(
             let rows = x.shape()[0] * x.shape()[1];
             let mut p = gather_params(x, idx, e, n, k)?;
             p.w_es = gguf_expert_rows(&inputs[2])?;
+            if let Some(d) = super::crossover::try_encode_dual_act(
+                ctx, enc, fmt, is_geglu, dt, inputs, ins, out, bucket, &mut p, n,
+            )? {
+                return Ok(d);
+            }
             if let Some(d) = super::fast_dispatch::try_encode_act(
                 ctx, enc, fmt, is_geglu, dt, inputs, ins, out, bucket, &mut p, n, k, e, rows, t1,
             )? {
@@ -219,7 +224,7 @@ pub(crate) fn encode_gpu(
                     (sc, 1usize)
                 }
                 MoeBucket::Reuse { sc, .. } => (sc, 0usize),
-                MoeBucket::None => return Err(Error::Internal("gather_matmul_dw without moe_bucket scratch".into())),
+                _ => return Err(Error::Internal("gather_matmul_dw without moe_bucket scratch".into())),
             };
             enc.set_pipeline(&*ctx.pipeline(&format!("gather_matmul_dw_{}", dt.name()))?);
             enc.set_buffer(0, ins[2].buffer(), 0);
@@ -371,6 +376,13 @@ pub(crate) fn encode_gpu(
             // bucket the rows by expert (deterministic counting sort), then one tile per
             // (expert, up to bm rows) and TILE_N columns
             let bm = super::moe_bucket_tile_m(prim, rows, e, k, ctx.caps.simdgroup_f16_f32, t1);
+            if let Prim::FastGatherGgufMatmul(fmt) | Prim::FastGatherGgufClampedRelu2 { fmt, .. } = prim
+                && let Some(d) = super::crossover::try_encode_dual_matmul(
+                    ctx, enc, fmt, dt, inputs, ins, out, bucket, &mut p, n, bm,
+                )?
+            {
+                return Ok(d);
+            }
             let small = bm != MatmulParams::TILE_M;
             let max_items = rows.div_ceil(bm) + e + 1;
             if max_items > 65535 {
@@ -389,7 +401,7 @@ pub(crate) fn encode_gpu(
                     (sc, ind_off, gx, 1usize)
                 }
                 MoeBucket::Reuse { sc, ind_off, gx } => (sc, ind_off, gx, 0usize),
-                MoeBucket::None => return Err(Error::Internal("bucketed gather_matmul without moe_bucket scratch".into())),
+                _ => return Err(Error::Internal("bucketed gather_matmul without moe_bucket scratch".into())),
             };
             if super::fast_dispatch::try_encode_bucketed(
                 ctx, enc, prim, node, inputs, ins, out, sc, ind_off, gx, &mut p, n, max_items, bm,

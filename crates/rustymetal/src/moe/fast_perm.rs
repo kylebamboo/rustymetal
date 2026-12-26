@@ -201,6 +201,7 @@ pub(super) fn bucket_spec_perm(inputs: &[Array]) -> Result<Option<MoeBucketSpec>
         bytes: (base_words + 12) * 4,
         ind_off: base_words * 4,
         gx,
+        dual: None,
     }))
 }
 

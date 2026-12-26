@@ -114,7 +114,7 @@ fn shared_moe_bucket_mm16_act_and_down_runs_in_three_dispatches() -> Result<()> 
     let d0 = crate::eval::LOCAL_COUNTS.with(|c| c.get().0);
     crate::eval_with(&[&y], crate::EvalOptions { fuse: false })?;
     let used = crate::eval::LOCAL_COUNTS.with(|c| c.get().0) - d0;
-    assert_eq!(used, 3, "mm16_act + mm16 down on one idx must share 1 moe_bucket (got {used})");
+    assert_eq!(used, 5, "dual-bucket act + down on one idx must share 1 route partition (1 + 2 + 2 = 5, got {used})");
     Ok(())
 }
 
@@ -626,7 +626,9 @@ thread_local! {
 }
 
 pub(crate) fn before_bucket_encode(bucket: MoeBucket<'_>) -> Result<()> {
-    if matches!(bucket, MoeBucket::Build { .. }) && BUCKET_DISPATCHES.with(|trace| trace.borrow().is_some()) {
+    if matches!(bucket, MoeBucket::Build { .. } | MoeBucket::DualBuild { .. })
+        && BUCKET_DISPATCHES.with(|trace| trace.borrow().is_some())
+    {
         crate::set_active_t1_thresholds(crate::T1Thresholds { t1_moe_mm_min_rows: 32, ..crate::T1Thresholds::DEFAULT })?;
     }
     Ok(())
@@ -636,7 +638,7 @@ pub(crate) fn after_bucket_encode(bucket: MoeBucket<'_>, dispatches: usize) {
     if !matches!(bucket, MoeBucket::None) {
         BUCKET_DISPATCHES.with(|trace| {
             if let Some(trace) = trace.borrow_mut().as_mut() {
-                trace.push((matches!(bucket, MoeBucket::Build { .. }), dispatches));
+                trace.push((matches!(bucket, MoeBucket::Build { .. } | MoeBucket::DualBuild { .. }), dispatches));
             }
         });
     }
@@ -675,8 +677,64 @@ fn gpu_eval_builds_bucket_before_reuse_after_global_cutoff_update() -> Result<()
     let trace = BUCKET_DISPATCHES.with(|trace| trace.borrow_mut().take());
     result?;
     assert_eq!(crate::active_t1_thresholds().t1_moe_mm_min_rows, 32);
-    assert_eq!(trace.as_deref(), Some(&[(true, 2), (false, 1)][..]), "Build and matmul must precede Reuse");
+    assert_eq!(trace.as_deref(), Some(&[(true, 3), (false, 2)][..]), "DualBuild (partition+tail+heavy) must precede DualReuse");
     assert_eq!(a.to_bits()?, want, "bucket producer output, 0 ULP");
     assert_eq!(b.to_bits()?, want, "bucket consumer output, 0 ULP");
+    Ok(())
+}
+
+#[test]
+fn crossover_m_cross_static_rules_apple10_vs_apple7_9_and_t1_override() -> Result<()> {
+    use super::crossover::{
+        M_CROSS_APPLE7_9_DEFAULT, M_CROSS_APPLE10_DEFAULT, dual_bucket_layout, resolve_m_cross,
+    };
+    use crate::{M5TensorOverrideGuard, T1Thresholds};
+    let apple10 = kernels::GpuCaps { simdgroup_f16_f32: true, simdgroup_bf16: true, metal4: true, metal4_tensor: true };
+    let apple9 = kernels::GpuCaps { simdgroup_f16_f32: true, simdgroup_bf16: true, metal4: true, metal4_tensor: false };
+    let no_sg = kernels::GpuCaps { simdgroup_f16_f32: false, simdgroup_bf16: false, metal4: false, metal4_tensor: false };
+
+    {
+        let _default_m5 = M5TensorOverrideGuard::with_flags(false, false);
+        assert_eq!(resolve_m_cross(apple10, T1Thresholds::DEFAULT), M_CROSS_APPLE10_DEFAULT);
+        assert_eq!(resolve_m_cross(apple9, T1Thresholds::DEFAULT), M_CROSS_APPLE7_9_DEFAULT);
+    }
+    {
+        let _kill = M5TensorOverrideGuard::disable();
+        assert_eq!(resolve_m_cross(apple10, T1Thresholds::DEFAULT), M_CROSS_APPLE7_9_DEFAULT);
+    }
+    for custom in [4usize, 6, 8, 16, 31] {
+        let t1 = T1Thresholds { t1_moe_mm_min_rows: custom, ..T1Thresholds::DEFAULT };
+        assert_eq!(resolve_m_cross(apple10, t1), custom);
+        assert_eq!(resolve_m_cross(apple9, t1), custom);
+    }
+
+    // Layout checks: E=512 (SRAM, 0 work words) vs E=513 (device fallback) and overflow/cap guards.
+    let l512 = dual_bucket_layout(64, 512, 16, 8)?;
+    let l513 = dual_bucket_layout(64, 513, 16, 8)?;
+    assert_eq!(l512.bytes, l512.work_off_w * 4);
+    assert!(l513.bytes > l513.work_off_w * 4);
+    assert!(dual_bucket_layout(1usize << 31, 8, 16, 8).is_err());
+    assert!(dual_bucket_layout(65536 * 16, 8, 16, 8).is_err());
+
+    // bucket_spec_with_caps selects dual-bucket with m_cross=4 on Apple10, 8 on Apple9, and None on T2/no_sg.
+    let (e, n, k, rows) = (8usize, 64usize, 64usize, 32usize);
+    let x = Array::from_slice(&vec![0.0f32; rows * k], &[rows, 1, k], Device::Cpu)?;
+    let idx = Array::from_indices(&vec![0u32; rows], &[rows, 1], Device::Cpu)?;
+    let raw = vec![0u8; e * n * (k / GgufFormat::Q4_0.block_elems()) * GgufFormat::Q4_0.block_bytes()];
+    let w = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Cpu)?;
+    let fast_y = x.try_fast_gather_gguf_matmul(&idx, &w)?;
+    let (fp, fins) = fast_y.pending().ok_or_else(|| Error::Internal("pending fast gather".into()))?;
+    {
+        let _default_m5 = M5TensorOverrideGuard::with_flags(false, false);
+        let s10 = bucket_spec_with_caps(fp, &fast_y, &fins, apple10, T1Thresholds::DEFAULT)?.unwrap();
+        let s9 = bucket_spec_with_caps(fp, &fast_y, &fins, apple9, T1Thresholds::DEFAULT)?.unwrap();
+        let s_nosg = bucket_spec_with_caps(fp, &fast_y, &fins, no_sg, T1Thresholds::DEFAULT)?.unwrap();
+        assert_eq!(s10.dual.map(|d| d.m_cross), Some(4));
+        assert_eq!(s9.dual.map(|d| d.m_cross), Some(8));
+        assert!(s_nosg.dual.is_none());
+    }
+    let exact_y = x.try_gather_gguf_matmul(&idx, &w)?;
+    let (ep, eins) = exact_y.pending().ok_or_else(|| Error::Internal("pending exact gather".into()))?;
+    assert!(bucket_spec_with_caps(ep, &exact_y, &eins, apple10, T1Thresholds::DEFAULT)?.is_none());
     Ok(())
 }

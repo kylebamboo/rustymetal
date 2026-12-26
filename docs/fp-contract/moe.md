@@ -280,3 +280,49 @@ leaving `ExecMode::Exact` (`T2`), `moe_bucket` / `moe_bucket_sram` scratch layou
   `inv_perm` slot accumulation live in `src/moe/fast_perm/tests.rs`, and all 115 permuted pipelines
   (across all 26 T1 GGUF formats) are audited for `0` register spills in `spillcheck --include-gemm`
   (with `mm16_act.rs` auditing `2 * 26 * 3 = 156` `t1_moe_gguf_mm16[_act]_*` pipelines).
+
+### Zero-sync dual-bucket MoE `QMV <-> QMM` crossover and M5 `W4A16` heavy bucket (T1-only)
+
+`moe_route_partition_t1.metal` (`crates/rustymetal/src/moe/crossover.rs`) and Phase 2 `m5_fp4_mm_t1.metal`
+(`crates/rustymetal/src/eval/fast_m5_moe.rs`, `Domain::FastM5Tensor`) add zero-sync dual-bucket GPU partitioning
+for `ExecMode::Fast` (`T1`) GGUF MoE ops while leaving `ExecMode::Exact` (`T2`), CPU execution, and
+`moe_bucket` / `moe_bucket_sram` unchanged:
+
+- **Static deterministic `m_cross` resolution (no runtime GPU micro-probe, no new CLI flags):**
+  Driven strictly by `active_t1_thresholds()` (`T1Thresholds::t1_moe_mm_min_rows`, tuned offline by `rustymetal tune` /
+  `tune_profile.json` and reset to `DEFAULT` by `--no-tune-profile`):
+  - When `t1_moe_mm_min_rows == T1Thresholds::DEFAULT.t1_moe_mm_min_rows` (32): `m_cross = 4` on `Apple10`
+    (`ctx.caps.metal4_tensor && !RUSTYMETAL_NO_M5_TENSOR=1`), `m_cross = 8` on `Apple7..Apple9`.
+  - When `t1_moe_mm_min_rows` is explicitly customized in `[4..=31]`: `m_cross = t1_moe_mm_min_rows`.
+- **Static direct fast path (`rows < m_cross` or `!bucketed(rows, E, t1_moe_mm_min_rows)`):**
+  Stays on zero-overhead direct `t1_moe_gguf_{q40,q4k,qmv}[_act]` with `0` partition or indirect-buffer overhead.
+- **Zero-sync dual-bucket indirect path (`Prim::FastGatherGgufMatmul`, `Prim::FastGatherGgufClampedRelu2`,
+  `Prim::FastGatherGgufAct` with `simdgroup_f16_f32` and `K % 32 == 0`):**
+  1. One shared `t1_moe_route_partition_sram` (`E <= 512`, `18.1 KiB` SRAM, 0 atomics) or device-memory
+     `t1_moe_route_partition` (`E > 512`) dispatch compacts active experts in deterministic ascending bucket & row order
+     into:
+     - **Tail view** (`0 < m_exp < m_cross`, 1 item per cold expert) + `tail_indirect_args[4]` (`(0, 0, 0)` when empty),
+     - **Heavy view** (`m_exp >= m_cross`, chunked into `bm_heavy`-row tiles) + `heavy_indirect_args[4]` (`(0, 0, 0)` when empty).
+  2. In the **same `MTLComputeCommandEncoder`** (`0` CPU readback, `0` CB splits):
+     - Tail dispatches `t1_moe_gguf_bucket_qmv[_act]` via `tail_indirect_args` (no-op when `tail == 0`).
+     - Heavy dispatches `t1_m5_moe_fp4_mm32[_act]` (when `Domain::FastM5Tensor` is active on `MXFP4` / `NVFP4` / `Q2_0` /
+       `TQ1_0` / `TQ2_0` with `P.aux == 0` for plain or `P.aux <= 1` for fused SwiGLU/GeGLU) or tiled
+       `t1_moe_gguf_{mm16,mm32,mm64}` / `t1_moe_gguf_mm16_act` via `heavy_indirect_args` (no-op when `heavy == 0`).
+  3. Multiple projections sharing the same `idx` (e.g. `gate+up` `FastGatherGgufAct` and `down` `FastGatherGgufMatmul`)
+     reuse one shared partition buffer via `eval`'s `moe_buckets` cache keyed on `(idx, idx_off, rows, E, bm, m_cross)`.
+- **M5 `W4A16` FP4/ternary `matmul2d` semantics (`m5_fp4_mm_t1.metal`):**
+  - Strictly inside lazy `Domain::FastM5Tensor` (`#if __METAL_VERSION__ >= 400`, `LanguageVersion::V4_0`, `MathMode::Safe`,
+    `<= 8.5 KiB` static SRAM `<= 12 KiB` cap, F32 `cooperative_tensor<float>` accumulator, `0 B` extra epilogue SRAM,
+    `ulong` pointer arithmetic).
+  - `MXFP4`: FTZ-safe branchless `half2` `2^-15`-scaled E2M1 bit-pack (preserving `0x0200` `±0.5` under `MathMode::Safe`)
+    with per-`BK = 32` FP32 `E8M0` scale guard (`e <= 240`, `241..254`, `255`, `K = 2880` safe).
+  - `NVFP4`: widen-before-multiply `half2 -> float2` with per-16 `UE4M3` scale into normal `half` range and hoisted
+    post-`matmul2d` FP32 `row_s2` scaling.
+  - `Q2_0` (`BLK = 64`), `TQ1_0` / `TQ2_0` (`BLK = 256`): branchless ternary 2-bit unpack into `half4` × 4.
+  - OOB experts (`e >= P.e`) write canonical quiet NaN (`0x7fc00000` / `0x7e00` / `0x7fc0`) before weight loads.
+- **Tolerances & determinism:**
+  - `0-ULP` (`to_bits()`) repeat bit-identity across 5 runs for fixed `(caps, T1Thresholds)` across mixed, `100%`-tail,
+    and `100%`-heavy indirect grids.
+  - Dual-bucket matches pure-QMV and pure-QMM within `<= 1e-4` (`F32`) / `<= 1e-3` (`F16`) across skewed expert counts
+    `m_exp in {0, 1, 3, 4, 6, 8, 17}` and `K = 2880` `MXFP4`, preserving `±0.5 @ |x| = 5e-4` and
+    `E8M0 in {0, 1, 127, 240, 241, 254, 255}` (`tests/fast_t1_moe/` and `tests/fast_m5_tensor.rs`).

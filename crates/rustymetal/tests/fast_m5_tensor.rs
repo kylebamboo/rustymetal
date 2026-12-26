@@ -660,3 +660,106 @@ fn m5_real_env_var_precedence_child_process() {
         }
     }
 }
+
+#[test]
+fn m5_phase2_fp4_ternary_dense_and_grouped_moe_parity_sram_and_e8m0_edges() {
+    use reference::gguf::KVALUES_MXFP4;
+    use rustymetal::{MatmulImpl, T1Thresholds, T1ThresholdsGuard};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = context().unwrap();
+    if !ctx.caps.metal4 { return; }
+    let _guard = M5TensorOverrideGuard::force();
+    let fmts = [GgufFormat::MXFP4, GgufFormat::NVFP4, GgufFormat::Q2_0, GgufFormat::TQ1_0, GgufFormat::TQ2_0];
+    // 1. Static SRAM <= 12 KiB (12,288 B) across all 45 Phase 2 PSOs.
+    for fmt in fmts {
+        for dt in ["f16", "bf16", "f32"] {
+            for prefix in ["t1_m5_fp4_mm32", "t1_m5_moe_fp4_mm32", "t1_m5_moe_fp4_mm32_act"] {
+                let kname = format!("{prefix}_{}_{dt}", fmt.name());
+                let pso = ctx.pipeline(&kname).unwrap();
+                assert!(pso.static_threadgroup_memory_length() <= 12_288, "{kname}: {} B > 12288 B", pso.static_threadgroup_memory_length());
+            }
+        }
+    }
+    // 2. Dense prefill: M=15 declines M5 FP4, M=16 and M=33 dispatch M5 FP4 across all 5 formats + 5x 0-ULP repeat.
+    let mut rng = reference::rng::Rng::new(0x4d35_0200);
+    for (fi, &fmt) in fmts.iter().enumerate() {
+        let (n, k) = (65usize, 256usize);
+        let w = make_gguf_weight(fmt, n, k, 0x4d35_6000 + fi as u64);
+        let x15 = Array::from_slice(&vec![0.1f32; 15 * k], &[15, k], Device::Gpu).unwrap().try_astype(Dtype::F16).unwrap();
+        let b0 = m5_tensor_dispatch_count();
+        let _ = to_f32_vec(&x15.try_fast_gguf_matmul(&w).unwrap());
+        assert_eq!(m5_tensor_dispatch_count(), b0, "M=15 must decline M5 FP4 for {fmt:?}");
+        for m in [16usize, 33usize] {
+            let xv: Vec<f32> = (0..m * k).map(|_| rng.uniform(-0.3, 0.3)).collect();
+            for dt in [Dtype::F16, Dtype::BF16, Dtype::F32] {
+                let (abs_t, rel_t) = if dt == Dtype::BF16 { (3.5e-2, 2.5e-2) } else { (1.5e-2, 5e-3) };
+                let x = Array::from_slice(&xv, &[m, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                let before = m5_tensor_dispatch_count();
+                let first = raw_bits(&x.try_fast_gguf_matmul(&w).unwrap());
+                assert!(m5_tensor_dispatch_count() > before, "expected M5 FP4 dense {fmt:?} M={m} {dt:?}");
+                for _ in 1..5 { assert_eq!(raw_bits(&x.try_fast_gguf_matmul(&w).unwrap()), first); }
+                check_close(&to_f32_vec(&x.try_fast_gguf_matmul(&w).unwrap()), &to_f32_vec(&x.try_gguf_matmul(&w).unwrap()), abs_t, rel_t, &format!("m5_fp4_dense_{fmt:?}_m{m}_{dt:?}"));
+            }
+        }
+    }
+    // 3. MXFP4 K=2880 dense E8M0 {0,1,127,240,241,254,255} x ±0.5 @ |x| = 5e-4.
+    {
+        let (m, n, k, exps) = (16usize, 16usize, 2880usize, [0u8, 1, 127, 240, 241, 254, 255]);
+        let mut raw = Vec::with_capacity(n * (k / 32) * 17);
+        for row in 0..n {
+            let mut r = vec![0u8; (k / 32) * 17];
+            let base = (2848 / 32) * 17;
+            r[base] = exps[row % exps.len()];
+            r[base + 1 + (row % 16)] = if row % 2 == 0 { 1 } else { 9 };
+            raw.extend_from_slice(&r);
+        }
+        let w = GgufWeight::from_blocks(&raw, GgufFormat::MXFP4, &[n, k], Device::Gpu).unwrap();
+        let mut xv = vec![0.0f32; m * k];
+        for r in 0..m { for j in 2848..2864 { xv[r * k + j] = 5e-4; } }
+        let x = Array::from_slice(&xv, &[m, k], Device::Gpu).unwrap();
+        let before = m5_tensor_dispatch_count();
+        let got = x.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+        assert!(m5_tensor_dispatch_count() > before, "expected M5 MXFP4 K=2880 dispatch");
+        for row in 0..n {
+            let e_byte = exps[row % exps.len()];
+            let kv = KVALUES_MXFP4[if row % 2 == 0 { 1 } else { 9 }];
+            let want_raw = (f64::from(kv) * (2.0f64).powi(i32::from(e_byte) - 128) * 5e-4f64) as f32;
+            let want = if want_raw.abs() < f32::MIN_POSITIVE { 0.0 } else { want_raw };
+            let g = got[row];
+            assert!(g.is_finite(), "M5 MXFP4 K=2880 e={e_byte} row={row} non-finite {g}");
+            let rel = if want == 0.0 { g.abs() } else { (g - want).abs() / want.abs() };
+            assert!(rel <= 2e-3, "M5 MXFP4 K=2880 e={e_byte} row={row}: got={g} want={want} rel={rel}");
+        }
+    }
+    // 4. Grouped MoE heavy bucket (m_exp in {0,1,3,4,6,8,17}, m_cross = 6): plain + SwiGLU + GeGLU.
+    let counts = [0usize, 1, 3, 4, 6, 8, 17];
+    let e = counts.len();
+    let idx_v: Vec<u32> = counts.iter().enumerate().flat_map(|(i, &c)| std::iter::repeat_n(i as u32, c)).collect();
+    let rows = idx_v.len();
+    let idx = Array::from_indices(&idx_v, &[rows, 1], Device::Gpu).unwrap();
+    let _t1g = T1ThresholdsGuard::new(T1Thresholds { t1_moe_mm_min_rows: 6, ..T1Thresholds::DEFAULT }).unwrap();
+    for (fi, &fmt) in fmts.iter().enumerate() {
+        let (n, k) = (65usize, 256usize);
+        let mk_moe = |seed: u64| {
+            let mut r = reference::rng::Rng::new(seed);
+            let wv: Vec<f32> = (0..e * n * k).map(|_| r.uniform(-0.3, 0.3)).collect();
+            GgufWeight::from_blocks(&reference::gguf_quant::quantize(fmt, &wv, None).unwrap(), fmt, &[e, n, k], Device::Gpu).unwrap()
+        };
+        let (wg, wu) = (mk_moe(0x4d35_7000 + fi as u64), mk_moe(0x4d35_8000 + fi as u64));
+        let xv: Vec<f32> = (0..rows * k).map(|_| rng.uniform(-0.25, 0.25)).collect();
+        for dt in [Dtype::F16, Dtype::F32] {
+            let x = Array::from_slice(&xv, &[rows, 1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let b0 = m5_tensor_dispatch_count();
+            let first = raw_bits(&x.try_fast_gather_gguf_matmul(&idx, &wg).unwrap());
+            assert!(m5_tensor_dispatch_count() > b0, "expected M5 MoE plain {fmt:?} {dt:?}");
+            for _ in 1..5 { assert_eq!(raw_bits(&x.try_fast_gather_gguf_matmul(&idx, &wg).unwrap()), first); }
+            check_close(&to_f32_vec(&x.try_fast_gather_gguf_matmul(&idx, &wg).unwrap()), &to_f32_vec(&x.try_gather_gguf_matmul(&idx, &wg).unwrap()), 1.5e-2, 5e-3, &format!("m5_moe_plain_{fmt:?}_{dt:?}"));
+            let b1 = m5_tensor_dispatch_count();
+            let sw = to_f32_vec(&x.try_fast_gather_gguf_swiglu(&idx, &wg, &wu).unwrap());
+            let ge = to_f32_vec(&x.try_gather_gguf_geglu(&idx, &wg, &wu, MatmulImpl::Fast).unwrap());
+            assert!(m5_tensor_dispatch_count() >= b1 + 2, "expected M5 MoE act {fmt:?} {dt:?}");
+            check_close(&sw, &to_f32_vec(&x.try_gather_gguf_swiglu(&idx, &wg, &wu).unwrap()), 2e-2, 1e-2, &format!("m5_moe_sw_{fmt:?}_{dt:?}"));
+            check_close(&ge, &to_f32_vec(&x.try_gather_gguf_geglu(&idx, &wg, &wu, MatmulImpl::Exact).unwrap()), 2e-2, 1e-2, &format!("m5_moe_ge_{fmt:?}_{dt:?}"));
+        }
+    }
+}

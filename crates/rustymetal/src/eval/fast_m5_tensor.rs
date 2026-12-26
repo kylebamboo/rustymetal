@@ -77,11 +77,24 @@ pub(crate) fn resolve_mode(no_env: bool, force_env: bool, caps: kernels::GpuCaps
     }
 }
 
-fn active_mode(caps: kernels::GpuCaps) -> M5TensorMode {
+pub(crate) fn active_mode(caps: kernels::GpuCaps) -> M5TensorMode {
     let (no_env, force_env) = TL_ENV_OVERRIDE
         .with(Cell::get)
         .unwrap_or_else(process_env_flags);
     resolve_mode(no_env, force_env, caps)
+}
+
+#[inline]
+pub(crate) fn is_apple10_m5_default_active(caps: kernels::GpuCaps) -> bool {
+    let (no_env, _) = TL_ENV_OVERRIDE
+        .with(Cell::get)
+        .unwrap_or_else(process_env_flags);
+    caps.metal4_tensor && !no_env
+}
+
+#[inline]
+pub(crate) fn record_m5_dispatch() {
+    M5_TENSOR_DISPATCHES.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Total number of `t1_m5_*` Metal 4 tensor-ops dispatches executed in this process.
@@ -155,7 +168,7 @@ fn acquire_pipeline_with(
     }
 }
 
-fn acquire_pipeline(
+pub(crate) fn acquire_pipeline(
     ctx: &kernels::Context,
     kname: &str,
     mode: M5TensorMode,
@@ -316,7 +329,7 @@ fn dense_params_bytes(p: &MatmulParams) -> [u8; 80] {
     out
 }
 
-fn gguf_params_bytes(p: &MatmulParams) -> [u8; 48] {
+pub(crate) fn gguf_params_bytes(p: &MatmulParams) -> [u8; 48] {
     let mut out = [0u8; 48];
     out[0..4].copy_from_slice(&p.m.to_ne_bytes());
     out[4..8].copy_from_slice(&p.n.to_ne_bytes());
@@ -418,6 +431,9 @@ pub(crate) fn try_encode_gguf_gpu(
     ins: &[Arc<Storage>],
     out: &Storage,
 ) -> Result<Option<usize>> {
+    if super::fast_m5_moe::supports_m5_fp4_gguf(fmt) {
+        return super::fast_m5_moe::try_encode_fp4_dense_gpu(ctx, enc, fmt, p, node, inputs, ins, out);
+    }
     let mode = active_mode(ctx.caps);
     if mode == M5TensorMode::Disabled {
         return Ok(None);

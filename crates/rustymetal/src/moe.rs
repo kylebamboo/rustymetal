@@ -19,6 +19,7 @@ use crate::{BinaryOp, Dtype, Error, Result};
 use kernels::{MatmulParams, THREADGROUP};
 
 mod cpu;
+pub(crate) mod crossover;
 mod dispatch;
 pub(crate) mod fast_dispatch;
 pub(crate) mod fast_perm;
@@ -82,12 +83,7 @@ pub(crate) fn use_fast_gguf_bucketed(
                 && rows <= e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT)))
 }
 
-/// Average rows per expert up to which bucketed T1 GGUF MoE (`Prim::FastGatherGgufMatmul`) uses
-/// 16-row tiles (`t1_moe_gguf_mm16`, `6,528 B` SRAM = 4 TGs/CU) matching `FastGatherGgufAct`
-/// (`<= 32` avg rows/expert); above `E * 32`, unfused `FastGatherGgufMatmul` switches to 32-row
-/// tiles (`t1_moe_gguf_mm32`) so `rows/E == 64` (e.g. `gpt-oss-20b-MXFP4` `pp512`, `E=32, R=2048`)
-/// avoids `mm16`'s 2x K-loop weight-dequant overhead (measured on M3 Ultra by `rmx-profiler`:
-/// `mm32` vs `mm16` saved `18.72 ms` across 72 MXFP4 expert GEMMs, `+6.07%` `pp512` tok/s).
+/// Average rows per expert up to which bucketed T1 GGUF MoE uses `mm16` (`BM=16`), else `mm32`.
 pub(crate) const GATHER_MM16_ROWS_PER_EXPERT: usize = 32;
 
 /// Average rows per expert up to which bucketed prefill uses 32-row tiles (`mm32`) over 64-row (`mm64`).
@@ -115,37 +111,29 @@ pub(crate) fn moe_bucket_tile_m(prim: Prim, rows: usize, e: usize, k: usize, has
 /// two-projection SwiGLU decode kernels bind the second projection's planes in slots 7..=9).
 pub const GATHER_BUFFER_SLOTS: usize = 8;
 
-/// Pre-allocated or reused expert-bucketing scratch (plus indirect-dispatch table metadata) passed
-/// into [`encode_gpu`] by `eval`.
+/// Pre-allocated or reused expert-bucketing scratch passed into [`encode_gpu`] by `eval`.
 #[derive(Copy, Clone)]
 pub(crate) enum MoeBucket<'a> {
     None,
     Build { sc: &'a Storage, ind_off: usize, gx: [u32; 4] },
     Reuse { sc: &'a Storage, ind_off: usize, gx: [u32; 4] },
+    DualBuild { sc: &'a Storage, layout: crossover::DualBucketLayout, gx: [u32; 4] },
+    DualReuse { sc: &'a Storage, layout: crossover::DualBucketLayout, gx: [u32; 4] },
 }
 
-/// Maximum expert count for the threadgroup-SRAM `moe_bucket_sram` kernel
-/// (`RX_MOE_BUCKET_SRAM_MAX_E` in `moe_bucket.metal`). Above this count, dispatch falls back to
-/// the device-memory `moe_bucket` kernel with bit-identical scratch layout and outputs.
+/// Max experts for SRAM `moe_bucket_sram` / `t1_moe_route_partition_sram` (`E > 512` uses device scratch).
 pub(crate) const MOE_BUCKET_SRAM_MAX_E: usize = 512;
 
-/// Deterministic `moe_bucket` kernel selection: SRAM `cnt`/`hist` for `e <= 512`, exact device
-/// fallback for `e > 512`.
+/// Deterministic `moe_bucket` kernel selection (`e <= 512` SRAM, else device).
 #[inline]
 pub(crate) const fn moe_bucket_kernel(e: usize) -> &'static str {
-    if e <= MOE_BUCKET_SRAM_MAX_E {
-        "moe_bucket_sram"
-    } else {
-        "moe_bucket"
-    }
+    if e <= MOE_BUCKET_SRAM_MAX_E { "moe_bucket_sram" } else { "moe_bucket" }
 }
 
 /// Serialize 4 indirect `grid.x` entries as Metal `uint4` (16 little-endian bytes).
 pub(super) fn gx_bytes(gx: [u32; 4]) -> [u8; 16] {
     let mut b = [0u8; 16];
-    for (i, v) in gx.into_iter().enumerate() {
-        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-    }
+    for (i, v) in gx.into_iter().enumerate() { b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes()); }
     b
 }
 
@@ -157,16 +145,22 @@ pub(crate) struct MoeBucketSpec {
     pub bytes: usize,
     pub ind_off: usize,
     pub gx: [u32; 4],
+    pub dual: Option<crossover::DualBucketLayout>,
 }
 
-/// Bucket scratch specification when `prim` runs the bucketed MoE schedule.
+#[cfg(test)]
 pub(crate) fn bucket_spec(
-    prim: Prim,
-    node: &Array,
-    inputs: &[Array],
-    has_simdgroup_f16: bool,
-    t1: crate::T1Thresholds,
+    prim: Prim, node: &Array, inputs: &[Array], has_simdgroup_f16: bool, t1: crate::T1Thresholds,
 ) -> Result<Option<MoeBucketSpec>> {
+    let caps = kernels::GpuCaps { simdgroup_f16_f32: has_simdgroup_f16, simdgroup_bf16: false, metal4: false, metal4_tensor: false };
+    bucket_spec_with_caps(prim, node, inputs, caps, t1)
+}
+
+/// Bucket scratch specification using full `GpuCaps`.
+pub(crate) fn bucket_spec_with_caps(
+    prim: Prim, node: &Array, inputs: &[Array], caps: kernels::GpuCaps, t1: crate::T1Thresholds,
+) -> Result<Option<MoeBucketSpec>> {
+    let has_simdgroup_f16 = caps.simdgroup_f16_f32;
     if matches!(prim, Prim::FastMoePermGguf { .. }) {
         return fast_perm::bucket_spec_perm(inputs);
     }
@@ -248,11 +242,6 @@ pub(crate) fn bucket_spec(
         return Ok(None);
     }
     let bm = moe_bucket_tile_m(prim, rows, e, k, has_simdgroup_f16, t1);
-    let max_items = rows.div_ceil(bm) + e + 1;
-    if max_items > 65535 {
-        return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
-    }
-    let base_words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
     let n = if matches!(prim, Prim::GatherMatmulDw { .. }) { 0 } else { node.shape()[2] };
     let (bn_n, bn_k) = if matches!(prim, Prim::FastGatherGgufAct { .. }) {
         (MatmulParams::T1_MOE_MM16_ACT_BN, MatmulParams::T1_MOE_MM16_BN)
@@ -266,14 +255,17 @@ pub(crate) fn bucket_spec(
         u32::try_from(n.div_ceil(bn_n)).unwrap_or(0),
         u32::try_from(k.div_ceil(bn_k)).unwrap_or(0),
     ];
-    Ok(Some(MoeBucketSpec {
-        rows,
-        e,
-        bm,
-        bytes: (base_words + 12) * 4,
-        ind_off: base_words * 4,
-        gx,
-    }))
+    let m_cross = crossover::resolve_m_cross(caps, t1);
+    if is_fast_bucketed && crossover::is_dual_bucket_prim(prim, k, caps) && rows >= m_cross {
+        let layout = crossover::dual_bucket_layout(rows, e, bm, m_cross)?;
+        return Ok(Some(MoeBucketSpec { rows, e, bm, bytes: layout.bytes, ind_off: layout.ind_off_w * 4, gx, dual: Some(layout) }));
+    }
+    let max_items = rows.div_ceil(bm) + e + 1;
+    if max_items > 65535 {
+        return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
+    }
+    let base_words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
+    Ok(Some(MoeBucketSpec { rows, e, bm, bytes: (base_words + 12) * 4, ind_off: base_words * 4, gx, dual: None }))
 }
 
 impl Array {

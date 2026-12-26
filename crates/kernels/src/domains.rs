@@ -40,6 +40,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("moe_q40_t1.metal", include_str!("msl/fast/moe_q40_t1.metal")),
     ("moe_q4k_t1.metal", include_str!("msl/fast/moe_q4k_t1.metal")),
     ("moe_route_t1.metal", include_str!("msl/fast/moe_route_t1.metal")),
+    ("moe_route_partition_t1.metal", include_str!("msl/fast/moe_route_partition_t1.metal")),
     ("flash_attn_t1.metal", include_str!("msl/fast/flash_attn_t1.metal")),
     ("flash_attn_wide_t1.metal", include_str!("msl/fast/flash_attn_wide_t1.metal")),
     ("flash_attn_mla_t1.metal", include_str!("msl/fast/flash_attn_mla_t1.metal")),
@@ -69,6 +70,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("gdp_t1.metal", include_str!("msl/fast/gdp_t1.metal")),
     ("m5_dense_matmul_t1.metal", include_str!("msl/fast/m5_dense_matmul_t1.metal")),
     ("m5_gguf_mm_t1.metal", include_str!("msl/fast/m5_gguf_mm_t1.metal")),
+    ("m5_fp4_mm_t1.metal", include_str!("msl/fast/m5_fp4_mm_t1.metal")),
 ];
 
 /// Op library sources (concatenated after the prelude into one MTLLibrary).
@@ -346,7 +348,7 @@ impl Domain {
             ),
             Domain::FastMoe => (
                 &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_iq1_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal", "gguf_tq_t1.metal", "gguf_deq_tile_t1.metal"],
-                &["moe_mm_t1.metal", "moe_mm16_t1.metal", "moe_perm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal", "moe_q40_t1.metal", "moe_q4k_t1.metal", "moe_route_t1.metal"],
+                &["moe_mm_t1.metal", "moe_mm16_t1.metal", "moe_perm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal", "moe_q40_t1.metal", "moe_q4k_t1.metal", "moe_route_t1.metal", "moe_route_partition_t1.metal"],
             ),
             Domain::FastAttn => (
                 &[],
@@ -368,8 +370,8 @@ impl Domain {
             ),
             Domain::FastGdp => (&[], &["gdp_t1.metal"]),
             Domain::FastM5Tensor => (
-                &["gguf_policies_t1.metal", "gguf_fp4_t1.metal", "gguf_deq_tile_t1.metal"],
-                &["m5_dense_matmul_t1.metal", "m5_gguf_mm_t1.metal"],
+                &["gguf_policies_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal", "gguf_tq_t1.metal", "gguf_deq_tile_t1.metal"],
+                &["m5_dense_matmul_t1.metal", "m5_gguf_mm_t1.metal", "m5_fp4_mm_t1.metal"],
             ),
         }
     }

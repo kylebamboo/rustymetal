@@ -313,7 +313,10 @@ pub(crate) static COMMAND_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::a
 
 /// Key + strong `idx` storage handle for a cached `moe_bucket` buffer within one `eval`: holding
 /// `Arc<Storage>` for `idx` prevents the pool from recycling `idx`'s address across mid-eval flushes.
-pub(super) type MoeBucketCacheEntry = ((Arc<Storage>, usize, usize, usize, usize), (Arc<Storage>, usize, [u32; 4]));
+pub(super) type MoeBucketCacheEntry = (
+    (Arc<Storage>, usize, usize, usize, usize, usize),
+    (Arc<Storage>, usize, [u32; 4], Option<crate::moe::crossover::DualBucketLayout>),
+);
 
 /// The GPU work since the last flush: the open command buffer and the committed ones not yet
 /// waited for. Owns everything the encoded work touches until it completes.

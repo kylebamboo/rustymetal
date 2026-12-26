@@ -141,10 +141,10 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   The matmul-add contract is in [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `prelude_m5_tensor_t1.metal`, `dense_matmul_t1.metal`,
-  `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`,
+  `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`, `m5_fp4_mm_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`, `gguf_fp4_t1.metal`,
-  `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
+  `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `moe_route_partition_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
   `flash_decode_t1.metal`, `flash_decode_paged_t1.metal`, `flash_attn_paged_t1.metal`, `flash_attn_paged_wide_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`),
@@ -176,8 +176,17 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
     `half` staging (`As[64][40]` + `Bs[64][40]` = `10,240 B`, `3` TGs/core), 2× K-loop threadgroup barriers, tail
     zero-fill against stale NaNs, and `0 B` extra epilogue SRAM; `(absolute, relative)` parity vs T2 Exact on finite
     outputs: `F32/F16 (1.5e-2, 5e-3)`, `BF16 (3.5e-2, 2.5e-2)`.
+  - *FP4 / Ternary dense prefill & grouped MoE (`m5_fp4_mm_t1.metal`, `t1_m5_fp4_mm32_*`, `t1_m5_moe_fp4_mm32[_act]_*`):*
+    extends lazy `Domain::FastM5Tensor` (`#if __METAL_VERSION__ >= 400`, `LanguageVersion::V4_0`, `MathMode::Safe`) to
+    `MXFP4`, `NVFP4`, `Q2_0`, `TQ1_0`, and `TQ2_0` for dense prefill (`M >= 16`, `N >= 1`, `K >= 32`, `K % block_elems == 0`,
+    `BM = 32, BN = 64, BK = 32`, `7,936 B <= 12 KiB` static SRAM) and dual-bucket heavy grouped MoE (`plain` `32 × 64` and
+    fused `gate + up + SwiGLU|GeGLU` `32 × 32`, `8,320 B <= 12 KiB` static SRAM, `0 B` extra epilogue SRAM via direct
+    `cooperative_tensor<float>` drain, `ulong` pointer offsets). `MXFP4` uses the FTZ-safe branchless `half2` `2^-15`-scaled
+    E2M1 bit-pack (preserving `0x0200` `±0.5` under `MathMode::Safe`) with per-K-tile FP32 `E8M0` scaling across
+    `e <= 240`, `241..254`, and `255` (`K = 2880` safe); `NVFP4` widens `half2 -> float2` before multiplying the per-16
+    `UE4M3` scale into normal `half` range and hoists `row_s2` to the post-`matmul2d` FP32 epilogue.
   - *Repeat determinism & verification:* `0 ULP` (`to_bits()`) T0 repeat determinism on the same chip, OS, and dispatch
-    configuration across all 10 dense (`NN`/`NT` × 5 dtype pairs) and 15 GGUF (5 formats × `F16`/`BF16`/`F32`)
+    configuration across all 10 dense (`NN`/`NT` × 5 dtype pairs), 15 Phase-1 GGUF, and 45 Phase-2 FP4/ternary
     specializations, NaN guard-band isolation, T2 Exact isolation, and guard checks verified in
     `crates/rustymetal/tests/fast_m5_tensor.rs`.
 - **Fast dense GGUF `mm32` prefill (`gguf_mm_t1.metal`):** The `32 × 64` tile uses
@@ -199,6 +208,18 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `8×32` passes. It applies fast SwiGLU/GeGLU to the unrounded `f32` gate sum and multiplies
   by the unrounded `f32` up sum before a single narrowing store.
   [fp-contract/quant.md](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill).
+- **Fast MoE dual-bucket `QMV <-> QMM` crossover (`moe_route_partition_t1.metal`, `moe/crossover.rs`):**
+  Bucketed T1 GGUF MoE (`Prim::FastGatherGgufMatmul`, `Prim::FastGatherGgufClampedRelu2`, `Prim::FastGatherGgufAct`
+  with `simdgroup_f16_f32` and `K % 32 == 0`) uses static deterministic crossover `m_cross` driven by
+  `active_t1_thresholds()` (`t1_moe_mm_min_rows`, tuned offline by `rustymetal tune` and reset by `--no-tune-profile`;
+  no runtime GPU micro-probe): default `m_cross = 4` on `Apple10` (`caps.metal4_tensor && !RUSTYMETAL_NO_M5_TENSOR=1`),
+  `m_cross = 8` on `Apple7..Apple9`, or explicit `t1_moe_mm_min_rows` when customized. Rows below `m_cross` (or below
+  the bucket entry threshold) stay on direct unbucketed QMV; eligible bucketed calls run `t1_moe_route_partition[_sram]`
+  to partition active experts into cold tail (`0 < m_exp < m_cross` -> indirect `t1_moe_gguf_bucket_qmv[_act]`) and hot
+  heavy (`m_exp >= m_cross` -> indirect tiled `mm16`/`mm32`/`mm64` or `Apple10` M5 `t1_m5_moe_fp4_mm32[_act]`) in ONE
+  `MTLComputeCommandEncoder` (`0` CPU readback, `0` CB splits, empty bucket `(0, 0, 0)` no-op grid). Repeat runs are
+  `0-ULP` bit-identical (`5/5` runs); dual-bucket matches pure-QMV and pure-QMM within `<= 1e-4` (`F32`) / `<= 1e-3` (`F16`)
+  on finite well-conditioned inputs. [Dual-bucket contract](fp-contract/moe.md#zero-sync-dual-bucket-moe-qmv--qmm-crossover-and-m5-w4a16-heavy-bucket-t1-only).
 - **Fast MoE `mm16` / fused `mm16_act` & permuted combine prefill (`moe_mm16_t1.metal`, `moe_perm_t1.metal`):** Bucketed T1 GGUF MoE prefill
   (`rows >= t1_moe_mm_min_rows && (rows > 48 || rows.saturating_mul(4) >= E)`) stages activations
   and GGUF weights in `half` and accumulates `f32` across ascending `BK=32` slices. The standalone
