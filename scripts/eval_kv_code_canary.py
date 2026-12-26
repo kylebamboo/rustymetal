@@ -37,8 +37,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# Conservative chars-per-token estimate for Rust/Python code (BPE averages ~3.6-4.0 chars/tok)
-CHARS_PER_TOK = 3.8
+# Calibrated chars/tok for hex-tagged Rust/Python code (measured ~2.07-2.13 on Qwen3/Qwen3.5 BPE)
+CHARS_PER_TOK = 2.05
 SINK_GUARD_TOKS = 256
 TAIL_GUARD_TOKS = 256
 DEPTHS = (0.10, 0.35, 0.65, 0.90)
@@ -120,7 +120,7 @@ def build_symbol_dense_haystack(
     Returns `(full_text, inserted_tok_positions, unique_symbol_count)`.
     """
     # Fixed insertion reserve keeps all surrounding filler identical between twin/quad arms.
-    filler_limit = int((target_tokens - 400) * CHARS_PER_TOK)
+    filler_limit = int((target_tokens - 700) * CHARS_PER_TOK)
     min_char = int((SINK_GUARD_TOKS + 32) * CHARS_PER_TOK)
     max_char = filler_limit - int(TAIL_GUARD_TOKS * CHARS_PER_TOK)
 
@@ -619,7 +619,7 @@ def wait_server_health(base_url: str, proc: subprocess.Popen, timeout_s: float =
 
 def run_live(args: argparse.Namespace, ctx_lengths: list[int], modes: list[str]) -> int:
     cases = generate_batteries(ctx_lengths, seed=args.seed)
-    max_ctx = args.server_ctx_size or max(ctx_lengths) + max(512, args.max_tokens)
+    max_ctx = args.server_ctx_size or (max(ctx_lengths) * 5 // 4) + max(512, args.max_tokens)
 
     all_reports: dict[str, Any] = {
         "model": args.model or "local",
