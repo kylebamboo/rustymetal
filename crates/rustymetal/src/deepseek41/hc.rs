@@ -93,8 +93,10 @@ mod tests {
         let logits = [8.0, -2.0, -5.0, 0.0, 1.0, 0.5, -0.5, 2.0, -1.0];
         let eps = 0.03125;
         let mut reference: Vec<f32> = logits
-            .chunks_exact(3)
-            .flat_map(softmax_row)
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|row| softmax_row(row))
             .map(|p| add(p, eps))
             .collect();
         for axis in [0, 1, 0, 1, 0] {
