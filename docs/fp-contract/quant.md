@@ -508,7 +508,13 @@ format instantiates the unchanged generic scalar loop (`T1Fp4Qmv<F>::ENABLED == 
 
 The generic `T1GgufLowBit::deq_word_half4` used for Q1_0, Q2_0 and PTQ1_0 extracts four codes
 with a single shift and mask, converts them to half, subtracts one and multiplies by the half scale.
-[Low-bit implementation](../../crates/kernels/src/msl/fast/gguf_lowbit_t1.metal)
+`T1GgufTQ` (`gguf_tq_t1.metal`, shared by `TQ1_0` and `TQ2_0`) caches the 256-weight block's half
+scale (`load_sb`) and unpacks sixteen 2-bit codes per word with SWAR `half4` arithmetic in
+`deq_word_half4` (with `ROW_CHUNK = 2` in `moe_bucket_qmv_t1.metal` to keep F32 ternary bucketed
+gate/up QMV at zero register spills; dense and MoE parity and spill tests live in
+`tests/fast_t1_gguf/tq.rs` and `tests/fast_t1_moe/tq.rs`).
+[Low-bit implementation](../../crates/kernels/src/msl/fast/gguf_lowbit_t1.metal) ·
+[Ternary implementation](../../crates/kernels/src/msl/fast/gguf_tq_t1.metal)
 
 The [MXFP4 staging regression](../../crates/rustymetal/src/moe/tests.rs) checks all 4,096 exponent
 and nibble pairs against the two-factor path on the host and both Metal tile widths. It also
@@ -549,7 +555,7 @@ once to the output dtype. `spillcheck --include-gemm` includes this kernel famil
 ### T1 dense GGUF `mm64` and fused `mm64_act` prefill
 
 `gguf_mm64_t1.metal` implements two `ExecMode::Fast`-only (`T1`) `BM = 64, BK = 32, NSG = 4`
-(`128`-thread, `10,240 B` static threadgroup SRAM) dense GGUF prefill kernels across all 22
+(`128`-thread, `10,240 B` static threadgroup SRAM) dense GGUF prefill kernels across all 26
 T1-supported GGUF formats and `{F32, F16, BF16}`:
 
 - **Schedule & capability boundary (`eval/fast_quant.rs`, `nn/layers.rs`, `gguf_quant.rs`):**
@@ -618,13 +624,14 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
   and scalar (`N=37`) epilogues for SwiGLU and GeGLU in `F16` and `BF16`; cross-tier (`T1 Fast`
   vs `T2 Exact`) checks are tolerance-bounded (`tests/fast_t1_gguf/gguf_mm64.rs`,
   `tests/fast_t1_gguf/gguf_mm64_act.rs`, `tests/fast_t1_gguf/gguf_core.rs`).
-  Dense tiled regressions exercise all 22 T1 formats in F32, F16 and BF16 on aligned and
+  Dense tiled regressions exercise all 26 T1 formats in F32, F16 and BF16 on aligned and
   ragged output tiles, checking repeat bit equality and tolerances against Exact. The
   profiled Q8_0 cases also check both sides of the F16 and BF16 crossover at 512 and 520
   coarse tiles. [Dense and fused regressions](../../crates/rustymetal/tests/fast_t1_gguf/gguf_mm64_act.rs) ·
   [Profiled cases](../../crates/rustymetal/tests/fast_t1_profiled/gguf_splitk.rs)
   The pipeline test checks a SIMD width of 32, capacity for a 128-thread launch,
-  `static_threadgroup_memory_length == 10,240 B` and `kernelRegisterSpill == 0` across all
-  132 `t1_gguf_mm64[_act]_*` pipelines. It also checks 7,680 B and zero register spills for
-  the F16 `mm32` pipelines for Q4_K, Q6_K and Q8_0.
+  `static_threadgroup_memory_length == 10,240 B` and `kernelRegisterSpill == 0` across 22
+  formats (`132` `t1_gguf_mm64[_act]_*` pipelines; `spillcheck --include-gemm` audits all 26
+  formats, `156` `t1_gguf_mm64[_act]_*` and `78` `t1_gguf_mm64x32_*` pipelines). It also checks
+  7,680 B and zero register spills for the F16 `mm32` pipelines for Q4_K, Q6_K and Q8_0.
   [Pipeline tests](../../crates/kernels/tests/t1_mm64_6kib.rs)

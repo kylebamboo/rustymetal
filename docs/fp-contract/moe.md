@@ -163,7 +163,9 @@ path.
   `use_fast_bucketed_moe` (with `k > 0` and a T1-supported GGUF format):
   - `Prim::FastGatherGgufAct` requires `k % 32 == 0` for the Fast path and emits `bm = 16` (`gx = [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)]`)
     and dispatches `t1_moe_gguf_mm16_act` iff `rows > E * 4 && simdgroup_f16_f32`, else
-    `t1_moe_gguf_bucket_qmv_act` (`rows <= E * 4` or `!simdgroup_f16_f32`).
+    `t1_moe_gguf_bucket_qmv_act` (`rows <= E * 4` or `!simdgroup_f16_f32`; `IQ1_S`/`IQ1_M` and
+    `TQ1_0`/`TQ2_0` cap bucketed gate/up QMV at `ROW_CHUNK = 2` in `moe_bucket_qmv_t1.metal` for
+    zero lane-register spills).
   - `Prim::FastGatherGgufMatmul` emits `bm = 16` for `rows <= E * 32` (sharing one `bm = 16`
     `moe_bucket` with `FastGatherGgufAct`; dispatching `t1_moe_gguf_bucket_qmv` when
     `rows <= E * 4 && k % 32 == 0`, else `t1_moe_gguf_mm16` under `simdgroup_f16_f32`), `bm = 32`
@@ -275,5 +277,6 @@ leaving `ExecMode::Exact` (`T2`), `moe_bucket` / `moe_bucket_sram` scratch layou
   cross-tier (`T1` permuted vs `T2 Exact`) parity and isolation are verified in
   `tests/fast_t1_moe/perm_combine.rs`, directed bit-exact checks for the single-store `f32 -> half`
   `A_perm` activation boundary, F32 `w_route * down_exps_scale` combine fusion, and ascending
-  `inv_perm` slot accumulation live in `src/moe/fast_perm/tests.rs`, and all 99 new kernels are
-  audited for `0` register spills in `spillcheck --include-gemm`.
+  `inv_perm` slot accumulation live in `src/moe/fast_perm/tests.rs`, and all 115 permuted pipelines
+  (across all 26 T1 GGUF formats) are audited for `0` register spills in `spillcheck --include-gemm`
+  (with `mm16_act.rs` auditing `2 * 26 * 3 = 156` `t1_moe_gguf_mm16[_act]_*` pipelines).

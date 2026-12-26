@@ -1,7 +1,8 @@
 # DeepSeek V4.1 text decoder
 
-The Slice 1 decoder uses existing Exact graph operations. CPU and Metal agree bit for bit
-(`0 ULP`). Positions and the visible attention set depend on the absolute token position.
+Under Tier T2 (`ExecMode::Exact`), the decoder uses Exact graph operations where CPU and Metal
+agree bit for bit (`0 ULP`). Eligible GPU calls under Tier T1 (`ExecMode::Fast`) use the fused
+CSA2 and mHC paths below. Positions and the visible attention set depend on the absolute token position.
 Each of the 40 layers processes every token, including during last-logit-only prefill.
 
 ## Attention and compression
@@ -100,29 +101,34 @@ Fast uses mode-aware projections. Router logits retain Exact F32 accumulation.
 DSV4.1 gate and up clamping remains in the separate SwiGLU operation.
 The indexer scoring and candidate selection use the existing Exact schedule.
 
-CSA2 groups eight query heads over a single shared K/V plane. The raw window and
+CSA2 (`Prim::FastCsa2Attention`, `deepseek41/csa2_t1.rs`, `eval/fast_csa2.rs`, `csa2_attn_t1.metal`)
+groups eight query heads over a single shared K/V plane. The raw window and
 selected compressed rows remain separate operands, including overlaps. Invalid sparse
 indices contribute neither score nor value. VO-RoPE remains a separate inverse rotation.
 F16 uses half matrix tiles. BF16 uses bfloat matrix tiles on Apple9 and later.
 F32 and BF16 on earlier GPUs use F32 staging and F32 dot products. Mixed query and KV
 types widen to F32. CPU, unsupported SIMD-group capability, mismatched raw and compressed
-KV types, and head widths outside the aligned 8–512 range use the Exact graph.
+KV types, and head widths outside the aligned 8–512 range use the Exact graph; direct
+`csa2_t1::attention` refuses dimensions or offsets `>= 1 << 30` with `SCRATCH_OVERFLOW`.
 The absolute error bounds against Exact before VO-RoPE are 1e-4/2e-3/1e-2
 (F32/F16/BF16) in decode and 2e-2/2e-2/4e-2 in prefill.
 
-Split-K targets 256 threadgroups when the unsplit grid is smaller
-and there are at least 32 slots. The schedule allows one split per 16 slots up to
-32 splits and caps partial storage at the smaller of 64 MiB and the device buffer
+Split-K (`eval/fast_csa2.rs`) targets 256 threadgroups when the unsplit grid
+`t * ceil(h / 8)` is smaller and `slots = min(raw_rows, window) + picks >= 32`.
+The schedule allows one split per 16 slots up to 32 splits and caps partial storage
+(`t * h * splits * (d + 3) * 4` bytes) at the smaller of 64 MiB and the device buffer
 limit. The single-pass path uses no partial storage.
 
 A single split includes the sink logit with a zero value. With multiple splits each
-partial starts at (-infinity, 0), and the merge includes the sink once. No visible keys
-produces positive zero. A -infinity sink contributes zero mass. NaN and +infinity sinks
-produce canonical NaN when keys are visible. The same nonfinite rule applies to scores.
+partial starts at (-infinity, 0), and the merge (`t1_attn_csa2_reduce_*`) includes the sink once. No visible keys
+produces positive zero. A -infinity sink contributes zero mass. NaN, +infinity, or all-`-infinity`
+effective logits (sink plus visible scores) produce canonical NaN when keys are visible.
 
-Fast reuses fused F32 HC pre-mixing and fuses the DSV4 row softmax plus epsilon,
-column-first Sinkhorn, and transposed residual update. The standard mHC Fast kernel
-also shifts logits per row and uses its configured epsilon. Both schedules keep NaN and
-+infinity logit propagation inside the affected token. DSV4 post-mix absolute error
+Fast reuses fused F32 HC pre-mixing (`Prim::FastMhcPreMix`, `mhc/fast.rs`) and fuses the DSV4 row
+softmax plus epsilon, column-first Sinkhorn, and transposed residual update
+(`Prim::FastMhcSinkhornPost { dsv4: true }`, `t1_mhc_dsv4_*` in `mhc_t1.metal`, requiring `n <= 16`).
+The standard mHC Fast kernel also shifts logits per row and uses its configured epsilon. Both
+schedules keep NaN, +infinity, and all-`-infinity`-row logit propagation inside the affected token
+(emitting canonical NaN). DSV4 post-mix absolute error
 bounds are 1e-4/2e-2/3e-2 (F32/F16/BF16). The synthetic decoder's greedy log-probability
 gap is bounded by 0.025 nats. T0 repeatability and T2 CPU/Metal agreement remain bit-exact.

@@ -667,6 +667,25 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   page-bucketed (`alloc::bucket`) backing pool bytes plus score scratch and TQ4 boundary-Q8 gather temporary
   allowance.
 
+**Serving scheduler integration (Slice 2B; `serve/paged.rs`, `serve/paged/{batch,radix,step}.rs`, `serve/config.rs`):**
+- `rustymetal serve --paged-kv` (router key `paged_kv`, default `false`) allocates one upfront
+  `PagedEngineState` sized to `default_pool_blocks(slots, ctx_size) = slots.max(1) * ceil(ctx_size / 256)`
+  blocks (`KV_BLOCK_SIZE = 256`), validates the bucketed pool budget against usable unified memory
+  (`check_paged_pool_budget`), and executes every prefill, ragged decode, and piggyback step strictly
+  through `LlamaModel::forward_batch_tokens_paged` (zero silent contiguous fallback). `GET /props`
+  reports `"paged_kv": bool`.
+- `PagedRadixCache` stores CoW `PagedSeq` forks (`fork` / `fork_prefix`) keyed by `(tokens, lora)`
+  (default cap `(slots * 6).clamp(6, 16)`) with late-binding before a slot's first prefill chunk
+  (prefix reuse is disabled under Dynamic NTK RoPE).
+- Before every step, 2-tier deterministic LRU reclamation (`ensure_free_blocks_for_step`) evicts
+  `PagedRadixCache` entries by `(last_used, entry_id)` first, then idle paged slots holding blocks by
+  `(last_used, slot.id)` via `seq.release()`. Prompts exceeding total pool capacity
+  (`ceil(prompt_len / 256) > pool.num_blocks()`) return HTTP `400`; unrecoverable step exhaustion under
+  overcommit fails and resets only the offending slot with HTTP `503` (`"PagedKvPool exhausted ..."`),
+  preserving sibling slots. `POST /slots/{id}?action=erase` is enabled without `--slot-save-path`;
+  `aux_lane` requests share idle foreground paged slots; `excise` reasoning rewind capture is skipped
+  on paged slots; `/v1/rerank` answers HTTP `400` (`ERR_PAGED_RERANK`).
+
 `gather_layer` returns `[1, Hkv, seq.len, D]` in `self.dtype`. A `U32` Q8 plane is `try_kv_dequantize`.
 A `Tq4` plane is `try_kv_tq4_decode` then `try_kv_tq4_rotate(..., inverse = true)`.
 `paged_tq4_gather_layer_unrotated_and_dtype_guards` (`kvcache/pool/tests.rs`) locks 0-ULP `to_bits` against
@@ -685,7 +704,10 @@ DeepSeek2, Nanbeige, populated `mla_kv`) still return `"paged_kv: only full-mode
 (`"paged_kv: attention impl Flash is not supported (exact only)"`). `offload::cli::resolve_kv_at_load_for_paged`
 with `paged_kv = true` refuses `--kv-sparse-top-k` and quant modes outside `{none, tq4, tq-k8v4}` and bypasses
 the automatic `Tq4 -> SealedTq4` upgrade so `PagedKvPool` keeps legacy `Tq4` / `TqK8V4` and honors
-`tq4_protect_boundaries`. `serve` does not call the pool yet.
+`tq4_protect_boundaries`. `serve/config.rs::validate_paged_kv_config` and `serve/paged.rs::validate_paged_kv_model`
+additionally refuse `--embeddings`, `--attn flash`, `--low-mem`, `--context-shift`, `--slot-save-path`,
+`--cache-disk`, speculative flags (`--draft-*`, `--spec-ngram`, `--mtp > 0`, `--mtp-model`), `--mmproj`,
+residual steering, and bidirectional encoders.
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,
 affine-quantised, hybrid/recurrent, or Fast-tier dense paged KV; 0-ULP of paged `Tq4` / `TqK8V4` attention against
@@ -699,7 +721,10 @@ with forked sequences, 0-ULP vs single-sequence; no full-pool copy / bounded liv
 bucketed byte accounting, refusal guards), `rustymetal/tests/alloc_counters/paged_batch_zero_leak.rs` (zero buffer leak
 across `PagedBatchWriteTx` commits and drops), `rustymetal/tests/cli_suite/kv_load_policy_boundaries.rs`
 (`resolve_kv_at_load_for_paged` boundaries), `rustymetal/tests/kvcache/paged_batch_decode/mod.rs`
-(`PagedKvPool` CoW fork, 0-ULP GPU == CPU, ragged batch decode vs single sequence with Fast parity), and the `kvcache::pool`
+(`PagedKvPool` CoW fork, 0-ULP GPU == CPU, ragged batch decode vs single sequence with Fast parity),
+`rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
+`rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs` (Slice 2B serving scheduler,
+CoW radix reuse, 2-tier LRU eviction, HTTP `400`/`503` isolation, CLI/router flags), and the `kvcache::pool`
 unit tests in `kvcache/pool/tests.rs` (including `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings`).
 
 Slot and prompt-cache restore use the same stride-span limit as live arrays, including for

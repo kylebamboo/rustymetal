@@ -18,7 +18,7 @@
   The loader also checks the row count in the mapped-weight and NVFP4 scale paths.
   See the [Unigram contract](FP_CONTRACT_ENCODERS.md#6-tokenizer-extensions) for GGUF score validation.
 - **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF & multi-shard BF16 HF `model_type = "gemma4"` / `"gemma4_text"` safetensors, incl. KV-sharing PLE `E4B` / `E2B` — Per-Layer Embeddings, donor-only KV sharing, `B = 1` / `--slots 1` in this build; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF, and HF safetensors `model_type` `inkling2` / `inkling2_loop` / `inkling2_text` / `inkling2_loop_text` including mixed `NVFP4`/`MXFP8` experts; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §8), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
-  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), DeepSeek V4.1 (`deepseek41` GGUF Exact text decoder Slice 1; [FP_CONTRACT_DEEPSEEK41.md](FP_CONTRACT_DEEPSEEK41.md)), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nemochonk` (Mistral 5 Nano & Flash; [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md)), `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert` GGUF and HF→GGUF export; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md); see below).
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), DeepSeek V4.1 (`deepseek41` GGUF text decoder, T2 Exact and eligible T1 Fast paths; [FP_CONTRACT_DEEPSEEK41.md](FP_CONTRACT_DEEPSEEK41.md)), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nemochonk` (Mistral 5 Nano & Flash; [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md)), `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert` GGUF and HF→GGUF export; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md); see below).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -273,9 +273,13 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   stores, and Inkling2 conv stores are constant- or self-sized and untouched. Intended
   for parked caches or after rollback rather than between decode steps (shrinking to `len` triggers
   regrowth on the next appended token).
-- **Paged KV pool (`kvcache::PagedKvPool`):** a library primitive for block-table paged attention.
-  Serving uses per-slot `KvCache` instances and the radix prefix cache, which can share a native-F16
-  trunk across eligible slots with private tails. [Serving reference](SERVE_REFERENCE.md#shared-radix-kv-trunks)
+- **Paged KV pool (`kvcache::PagedKvPool`):** block-table paged attention primitive and opt-in
+  `serve --paged-kv` (router key `paged_kv`) backend. By default, serving uses per-slot contiguous
+  `KvCache` instances and the radix prefix cache, which can share a native-F16 trunk across eligible
+  slots with private tails ([Serving reference](SERVE_REFERENCE.md#shared-radix-kv-trunks)); passing
+  `--paged-kv` under `--exact` / `--t2` or `--cpu` with `--attn exact` runs `PagedKvPool`, CoW
+  `PagedRadixCache`, and 2-tier LRU reclamation on eligible full-causal `Standard | MiniCpm5` models
+  (dense, `tq4`, or `tq-k8v4`; [Serving reference](SERVE_REFERENCE.md#overview--flags)).
   The pool allocates fixed-size physical blocks `[num_blocks, Hkv, block_size, D]` per layer
   (`KV_BLOCK_SIZE = 256`) with refcounted Copy-on-Write sharing across sequences. Each sequence is a
   `PagedSeq` (alias `SeqBlocks`) owning its blocks by RAII: `fork()` / `fork_prefix(n)` share blocks,

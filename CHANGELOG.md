@@ -7,6 +7,43 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- DeepSeek V4.1 (`deepseek41`) Tier T1 (`ExecMode::Fast`) CSA2 attention and hyper-connections:
+  - Adds fused shared-KV CSA2 attention (`Prim::FastCsa2Attention`, `deepseek41/csa2_t1.rs`,
+    `eval/fast_csa2.rs`, `csa2_attn_t1.metal`) grouping 8 query heads per shared K/V plane with
+    separate raw/compressed operands, single-sink merge across split-K (targeting 256 threadgroups
+    for `slots >= 32`, up to `min(slots / 16, 32)` splits, partial storage capped at `min(64 MiB,
+    max_buffer_length)`, reduction pipeline resolved before encoding), and Exact fallback on CPU,
+    missing `simdgroup_f16_f32`, mismatched KV dtypes, or head widths outside aligned `8..=512`.
+  - Refactors shared fused mHC kernels into `rustymetal::mhc::fast` (`mhc_t1.metal`), reusing
+    `Prim::FastMhcPreMix` and adding `Prim::FastMhcSinkhornPost { dsv4: true }` (`t1_mhc_dsv4_*`)
+    for DSV4 row-softmax + epsilon, column-first Sinkhorn, and transposed residual updates while
+    keeping token-isolated canonical NaN propagation and Exact F32 router accumulation.
+  - Switches `deepseek41` projections and `logits_from_hidden` to mode-aware `effective_matmul()`
+    while keeping `exact_logits_from_hidden` and T2 CPU/Metal parity bit-exact.
+    [DeepSeek V4.1 contract](docs/FP_CONTRACT_DEEPSEEK41.md#tier-t1-execmodefast)
+- T1 Metal kernels for GGUF `TQ1_0` and `TQ2_0`:
+  - Adds `crates/kernels/src/msl/fast/gguf_tq_t1.metal` (`T1GgufTQ1_0` / `T1GgufTQ2_0`) sharing
+    256-weight block-scale caching and SWAR `half4` staging across dense and MoE GEMM/QMV kernels
+    (completing all 26 GGUF formats in `supports_t1_fused_gguf` and `spillcheck`: `1,007` GEMM and
+    `910` decode pipelines).
+  - Caps ternary bucketed gate/up QMV at `ROW_CHUNK = 2` (`moe_bucket_qmv_t1.metal`) to keep F32
+    ternary pipelines at `kernelRegisterSpill == 0`.
+    [FP contract](docs/FP_CONTRACT.md#gguf-quantisation-referencegguf--ggufmetal-gguf_iq1metal-gguf_iq2metal-gguf_iq2smetal-gguf_iq3metal-gguf_fp4metal) ·
+    [Quantization contract](docs/fp-contract/quant.md#tile-staging-and-spill-evidence)
+- `serve --paged-kv` Exact block-paged KV scheduler, CoW radix cache, and CLI/router wiring (Slice 2B):
+  - Adds `serve/paged.rs` and `serve/paged/{batch,radix,step}.rs` driving prefill, ragged batched
+    decode, and piggyback prefill strictly through `LlamaModel::forward_batch_tokens_paged`
+    (`KV_BLOCK_SIZE = 256`, upfront deadlock-free pool `slots * ceil(ctx_size / 256)` blocks,
+    budget preflight via `check_paged_pool_budget`, zero silent contiguous fallback).
+  - Adds CoW `PagedRadixCache` (keyed by `(tokens, lora)`, late-binding before chunk 0, disabled
+    for Dynamic NTK RoPE) and 2-tier deterministic LRU reclamation (`ensure_free_blocks_for_step`:
+    radix entries by `(last_used, entry_id)`, then idle slots by `(last_used, slot.id)`), with
+    HTTP `400` prompt-fit and `/v1/rerank` guards, slot-isolated HTTP `503` exhaustion,
+    `POST /slots/{id}?action=erase` without `--slot-save-path`, `aux_lane` on idle foreground paged
+    slots, `"paged_kv"` in `GET /props`, and router `paged_kv` config + bucketed memory sizing.
+    [Serving reference](docs/SERVE_REFERENCE.md#overview--flags) ·
+    [Serving router](docs/SERVE_ROUTER.md) ·
+    [KV contract](docs/fp-contract/kvcache.md)
 - `TQ1_0` and `TQ2_0` GGUF quantization encoders (`--type tq1_0|tq2_0`):
   - `reference::gguf_quant::{quantize_tq1_0, quantize_tq2_0}` (`lowbit.rs`),
     `rustymetal::gguf_quantize::QuantType::{TQ1_0, TQ2_0}` (`file_type` `36` / `37`,

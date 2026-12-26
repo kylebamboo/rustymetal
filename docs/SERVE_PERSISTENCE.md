@@ -13,7 +13,10 @@ Code: `crates/rustymetal/src/serve/{slot_store,disk_cache,ctx_shift}.rs`,
 
 - `filename` is one plain path component (no `/`, `\`, `..`, leading `.`, `:` or control
   characters; 400 otherwise); 404 for a missing file, 409 if the slot is processing a request,
-  501 without `--slot-save-path`.
+  501 without `--slot-save-path` (except `POST /slots/{id}?action=erase`, which is also enabled
+  under `--paged-kv` without `--slot-save-path` to release an idle slot's physical blocks back to
+  the pool; `save` and `restore` still return 501 because `--slot-save-path` cannot be combined
+  with `--paged-kv`).
 - Saved: the slot's token ids, its full KV cache (K/V rows exactly as stored, i.e. bf16/f16/f32
   or packed `--kv-quant` rows), recurrent / conv / Qwen4 indexer / MLA states, and the MTP
   state (Qwen4, DeepSeek2 / GLM, GLM-5, NemoChonk). Direct restore preserves the stored KV
