@@ -34,7 +34,7 @@ GLM-5 refuses LoRA merge. Its supported projection adapters run on the
      A non-float `target_dtype` returns `Error::Unsupported` identifying the requested dtype.
      These checks run before any weights are replaced. `Experts::Offloaded` takes the same
      `quantised or GGUF` arm, not a distinct string. `precheck_merge_checked` also refuses
-     `check_adapters_supported` (Nemotron-H, LFM2 and NemoChonk),
+     `check_adapters_supported` (Nemotron-H, LFM2, DeepSeek-V4.1, and NemoChonk),
      `--f32-residual` (`LoRA merge is not supported on --f32-residual models (inference-only)`),
      Qwen4 with `target_dtype.is_some()` (`LoRA merge_into with target_dtype conversion is not supported on Qwen4 models (pass target_dtype = None)`),
      and Gemma 4 PLE with a `target_dtype` (`LoRA merge_into with target_dtype conversion is not supported on Gemma 4 PLE models`).

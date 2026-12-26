@@ -5,7 +5,7 @@
 Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, Inkling 2, MiniCPM5,
 looped Nanbeige, and gpt-oss). Depending on the model, the frozen base can use dense
 (`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF weights. Both trainers check `adapter_unsupported_arch`
-at construction and refuse DeepSeek2 / Kimi K2 / GLM-4.7, GLM-5, Nemotron-H, LFM2, and NemoChonk.
+at construction and refuse DeepSeek2 / Kimi K2 / GLM-4.7, DeepSeek-V4.1, GLM-5, Nemotron-H, LFM2, and NemoChonk.
 Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 [FP_CONTRACT.md](FP_CONTRACT.md) "LoRA", [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md),
 [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md)).
@@ -273,7 +273,7 @@ recurrence's gradient is pinned in
   checks this on a dense model only; the hybrid steering tests run without an adapter. From the CLI,
   `rustymetal serve --lora DIR --control-vector FILE` (single model) combines them; `rustymetal generate`
   has no steering flag and `rustymetal steer` no adapter flag. Steering itself is refused on Qwen4,
-  Inkling 2, GLM-5, Nemotron-H, LFM2, NemoChonk and looped Nanbeige.
+  Inkling 2, GLM-5, DeepSeek-V4.1, Nemotron-H, LFM2, NemoChonk and looped Nanbeige.
   Training refuses a model with steering attached: `LoraTrainer` and `DpoTrainer` (`lora-train`,
   `dpo-train`; at construction and at every step), `full-train` and `rustymetal imatrix`.
 

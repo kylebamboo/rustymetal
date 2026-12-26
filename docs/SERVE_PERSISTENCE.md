@@ -153,7 +153,7 @@ and a context shift with an empty tail (`n_keep + n_discard == len`) truncates w
 (`kvcache/shift.rs`).
 Context shift requires a full unquantised cache and standard RoPE (no, linear, Llama-3 or YaRN
 scaling). Startup refuses hybrid/recurrent models, Qwen4, Llama 4, Inkling 2, Muse, Gemma 4,
-DeepSeek2, GLM-5, Nemotron-H / LFM2, NemoChonk and gpt-oss. The same check rejects per-layer
+DeepSeek2, DeepSeek-V4.1, GLM-5, Nemotron-H / LFM2, NemoChonk and gpt-oss. The same check rejects per-layer
 attention layouts, a model-level sliding window, position-dependent attention temperature, dynamic
 NTK, `--kv-window` and quantised caches. Looped Nanbeige is subject to the general model and cache
 checks. Shifting a live cache also requires a consistent pure-attention cache without image positions.

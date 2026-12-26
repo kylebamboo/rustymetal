@@ -516,7 +516,7 @@ once: the old rows, the new rows and zero padding as one concatenation (bit copi
   `0 .. min(len, S + R)` with no unused row below that bound. Eviction does not leave a hole: it is the next write's
   slot.
 - **Shrink contract:** a shrink (`shrink_to_fit` / `shrink_to`) applies only to standard per-attention-layer K/V
-  stores (`KvCache::layers`; MLA latent caches `mla_kv`, legacy TQ4, and sealed KV caches fail closed with `Error::Unsupported`) and is pure bit
+  stores (`KvCache::layers`; MLA latent caches `mla_kv`, legacy TQ4, sealed KV caches, and DeepSeek-V4.1 caches fail closed with `Error::Unsupported`) and is pure bit
   movement of the stored rows `0 .. result_rows` of each populated layer, with `keep = len` in full mode,
   `keep = min(len, S + R)` in window mode, and `result rows = min(max(rows, keep), layer capacity)`
   (`shrink_to_fit()` passes `rows = 0`; any headroom rows `keep .. result_rows` are copied unchanged and never
@@ -567,7 +567,7 @@ K, V: each lives until eval's next flush).
 
 **Context shift (`KvCache::shift_context`, `serve --context-shift`).** `shift_context(model, n_keep, n_discard)`
 drops cached positions `n_keep .. n_keep + n_discard`, moves the rest down, and re-rotates their keys by
-`-n_discard` positions (`R(p - d) = R(-d) R(p)`); refused for recurrent/hybrid state, MLA, per-layer/model-wide
+`-n_discard` positions (`R(p - d) = R(-d) R(p)`); refused for recurrent/hybrid state, MLA, DeepSeek-V4.1, per-layer/model-wide
 windows, Qwen4 QSA, dynamic NTK, position-dependent temperature, and quantised (including legacy TQ4 and sealed KV) caches
 (`context_shift_unsupported`). When the shifted tail is empty (`n_keep + n_discard == len`), the layer is
 truncated to its kept head slice without calling `rerotate_keys` (kept head keys stay bit-identical; `n_keep == 0`
@@ -593,7 +593,7 @@ at most `W - 1` per layer per call. For a one-chunk call the caller evaluates th
 
 **Turn-boundary host-blob rewind ring (`kvcache::rewind`, `serve::radix::ring`).**
 [`kvcache::rewind`] captures turn-boundary and pinned-prefix checkpoints for caches with recurrent
-state or model-defined SWA rings. Capture and restoration require `config.window.is_none()`.
+state or model-defined SWA rings (DeepSeek-V4.1 caches are refused in Slice 1: `capture_turn_checkpoint` returns `Error::Unsupported`, and `restore_checkpoint_into_cache` rejects atomically with `RestoreRejectReason::PartialLayerOrShapeMismatch`). Capture and restoration require `config.window.is_none()`.
 Checkpoints use pageable host `Box<[u8]>` buffers (`0 B` wired Metal RAM for inactive entries).
 Serve's [automatic turn checkpoints](../SERVE_REFERENCE.md#kv-persistence--context-management)
 require recurrent state.

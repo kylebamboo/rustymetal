@@ -45,9 +45,9 @@ Layer zero reads stream zero. Each FFN reads the same layer's attention pre mix,
 the next layer's attention reads the preceding FFN pre mix. The final FFN pre mix
 collapses the residual before the decoder's output RMSNorm.
 
-Engram uses the compressed pad ID as a monotonic lag latch for dead tokens and missing
+Engram uses the compressed pad ID (`engram.token_map[engram.pad_token_id]`, required `>= 0`) as a monotonic lag latch for dead tokens and missing
 history. Hash with wrapping U64 multiplication and XOR and bounds-check the row offset.
-Both Engram layers read the same immutable token history. Project the gathered rows
+All configured Engram layers (`deepseek41.ple.layers`, strictly ascending; omitted or empty disables Engram) read the same immutable `ngram - 1`-token history, which updates once after all 40 layers finish. Project the gathered rows
 to HC keys and one value. Multiply unit-gamma RMS-normalized input and key by the gate
 weights, sum over channels and scale by `1 / sqrt(D)`. Compute the magnitude as
 `sqrt(max(abs(dot), 1e-6))` with sign positive for either zero. Apply sigmoid and add
@@ -65,3 +65,31 @@ When a SwiGLU limit exceeds `1e-6`, cap the F32 gate operand above by the limit,
 clamp the up operand symmetrically, compute `(g / (1 + exp(-g))) * u`, and cast
 once to the activation dtype. The ungated shared expert inherits the routed limit
 when its own limit is absent. Add the shared output after the routed combination.
+
+## Loader validation, KV cache, and Slice 1 boundaries
+
+- **GGUF metadata and geometry (`gguf/config.rs`, `gguf/deepseek41/{config,engram,mod,tensors}.rs`, `gguf/moe.rs`):**
+  Requires `general.architecture = "deepseek41"`, `block_count == 40`, `nextn_predict_layers == 0`,
+  `num_kv_heads == 1`, `head_dim <= 640`, `context_length <= 2^24` (`16777216`),
+  `expert_gating_func == 4` (`sqrtsoftplus`), `hyper_connection.count` in `1..=16`,
+  `hyper_connection.sinkhorn_iterations` in `1..=64` (default `20`), finite positive
+  `hyper_connection.epsilon` (default `1e-20`), `hyper_connection.single_pass` true or absent,
+  `attention.compress_ratios[i]` in `{0, 1, 2}`, and RoPE scaling absent, `"none"`, or `"yarn"`
+  without `rope_freqs` or `scale_linear != 1.0`. Refuses multimodal GGUFs (`clip.has_vision_encoder = true`
+  or `v.` / `mm.` / `vision.` / `audio.` / `blk.*.vis_*` tensors), SSD weight offload
+  (`--offload` outside `None`/`Auto`, `--ple`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`,
+  `--mem-budget*`), unknown tensors, and non-finite F32 parameter tensors (`attn_sinks`, `hc_*`,
+  `engram_gate`, `exp_probs_b`, `per_layer_token_embd.scale`). Optional dormant
+  `blk.{i}.exp_probs_b_vl.bias` is validated as finite `F32` and ignored with a `stderr` warning.
+- **Exact execution (`nn/arch_dispatch.rs`):** `logits_from_hidden` forces `MatmulImpl::Exact`
+  whenever `deepseek41` is present, keeping the entire text decoder on T2 Exact.
+- **Runtime and KV lifecycle (`deepseek41/mod.rs`, `kvcache/{deepseek41,checkpoint,persist,pool,rewind,shift,shrink,store}.rs`):**
+  Refuses multimodal / `image_token_id` inputs, `pad_mask`, residual steering/tapping, poisoned
+  caches, `offset + T > 2^24`, `--kv-window` / `--kv-quant`, `PagedKvPool`, `shrink_to` /
+  `shrink_to_fit`, `--context-shift`, KV persistence (`write_state` / `read_state`), turn-rewind
+  checkpoints (`capture_turn_checkpoint` returns `Error::Unsupported`; `restore_checkpoint_into_cache`
+  rejects atomically with `RestoreRejectReason::PartialLayerOrShapeMismatch` without mutating cache),
+  `truncate_stateless`, speculative verification (`--draft-model`), LoRA / IA³ / full fine-tuning,
+  WSP, `excise_model`, `imatrix`, and `prune width-ridge`. Supports atomic chunked rollback
+  (`checkpoint_chunk` / `rollback`), graph undo, and exact-boundary `KvSharedPrefix` export/import
+  (including reset to an empty prefix). `KvCache::capacity()` reports live `len`.

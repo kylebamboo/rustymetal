@@ -7,6 +7,40 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Sparse sealed KV Metal routing & functional GPU route buffers:
+  - `flash_decode_dyadic_tq4_t1.metal` adds 12 zero-spill routing pipelines
+    (`t1_tq4_dyadic_route_d{64,128,256,512}_{f16,bf16,f32}`, `<= 12 KiB` SRAM) alongside the 16
+    attend pipelines (`<= 6,176 B` SRAM) and keeps attention accumulators in registers.
+  - Carries per-head LRU route history in functional GPU buffers (`dyadic/route_ops.rs`,
+    130-word header + ascending selected IDs, falling back to host reference routing when
+    `128 < k < blocks`), shares immutable donor `gpu_sketches`, `gpu_moments`, and `gpu_rope`
+    buffers across Gemma 4 consumers while preserving per-consumer route histories, rebuilds
+    committed summaries in bounded batched slabs (`256` blocks / `20 MiB`) reusing key
+    inverse-RoPE coefficients across KV heads, drops unevaluated pending routes before the next
+    step, and preserves immutable GPU metadata across positive tail rewinds while resetting route
+    history.
+    [KV contract (Metal decode)](docs/fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode) ·
+    [KV contract (model forward)](docs/fp-contract/kvcache.md#model-forward-sparse-sealed-kv)
+- DeepSeek V4.1 (`deepseek41`) Exact text decoder (Slice 1):
+  - GGUF loader (`general.architecture = "deepseek41"`, 40 layers, `num_kv_heads == 1`,
+    `head_dim <= 640`, `context <= 2^24`, `expert_gating_func == 4` `sqrtsoftplus`, grouped
+    `attn_output_a` flattened or explicit 3-D layout, F32 router weight preservation, optional
+    `deepseek41.ple.layers` Engram tables with `engram.token_map` / `pad_token_id`, dormant
+    `exp_probs_b_vl.bias` validated and ignored with a `stderr` warning).
+  - Bit-exact (`0-ULP` CPU == Metal) decoder using Exact graph operations (`logits_from_hidden`
+    forces `MatmulImpl::Exact`): CSA2 compressed MQA (ratio 0/1/2 with pending odd-row buffering,
+    trailing NeoX RoPE with unit-amplitude YaRN on compressed layers, inverse-rotated unitary
+    VO-RoPE, indexer with `+1e30f` newest-block candidate pin, union softmax with per-head sinks),
+    lagged multi-stream hyper-connections (`mhc::sinkhorn_knopp_dsv4` column-first Sinkhorn),
+    Engram hash lookup + signed-sqrt sigmoid gate, and `moe::router_v4` (`sqrtsoftplus`, biased
+    top-2 group selection, clamped SwiGLU).
+  - Fail-closed Slice 1 boundaries: refuses multimodal GGUFs or tokens (`image_token_id`), SSD
+    weight offload, `nextn_predict_layers > 0`, `pad_mask`, `--kv-window`/`--kv-quant`,
+    `PagedKvPool`, `shrink_to`, `--context-shift`, KV persistence (`write_state`/`read_state`),
+    turn rewind checkpoints (`capture_turn_checkpoint`/`restore_checkpoint_into_cache`),
+    `truncate_stateless`, speculative verification (`--draft-model`), LoRA/IA³/full fine-tuning,
+    WSP, residual steering/tapping, `excise_model`, `imatrix`, and `prune width-ridge`.
+    [DeepSeek V4.1 contract](docs/FP_CONTRACT_DEEPSEEK41.md)
 - Stored OpenAI Responses continuations, grammar mask cache, and tool-stream parity:
   - `POST /v1/responses` (`+ /v1/responses/input_tokens`) supports `previous_response_id` and
     `store` (default `true`) backed by a model-local bounded in-memory `ResponseStore` (`256`

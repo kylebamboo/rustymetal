@@ -258,7 +258,7 @@ A model with a shared expert (Qwen2-MoE, Qwen3.5-MoE, and Llama 4 or `qwen4exp` 
 Inkling 2 has no shared expert (its routed experts take `experts` targets); Gemma 4 adapts only
 attention and its dense MLP, so `experts` and `shared-expert` targets are refused there
 ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5). The `deepseek2` family (DeepSeek, Kimi K2,
-GLM-4.7-Flash), GLM-5, Nemotron-H, LFM2, and NemoChonk refuse active adapters
+GLM-4.7-Flash), DeepSeek-V4.1, GLM-5, Nemotron-H, LFM2, and NemoChonk refuse active adapters
 (`LlamaModel::adapter_unsupported_arch`). MiniCPM5 and gpt-oss support expert adapters with
 architecture-specific routing and projection rules.
 [Adapter contract](fp-contract/lora.md#architecture-specific-adapter-behavior).

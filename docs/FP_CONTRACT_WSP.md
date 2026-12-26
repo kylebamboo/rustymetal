@@ -401,7 +401,7 @@ or a Gemma 4 PLE table. Individual operations also validate their target storage
   or `model.is_f32_residual()` (`--f32-residual`).
 - `Error::Unsupported` naming the architecture for GLM-5 with `config.loop_cfg.is_some()`
   (`GLM-5 looped`), `nanbeige` (Nanbeige),
-  `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4), `nemochonk` (NemoChonk).
+  `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4), `nemochonk` (NemoChonk), `deepseek41` (DeepSeek-V4.1).
 - **Dense float Qwen4 GGUF (`mutate.rs`):** `check_wsp_supported` accepts `Qwen4` when every routed
   MoE expert (`gate`, `up`, `down`) is dense float (`bf16`/`f16`/`f32`, not quantised or offloaded),
   `qwen4::check_ple_residency` passes (PLE tables over `8 GiB` require streaming), and

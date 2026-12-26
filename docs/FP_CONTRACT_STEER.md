@@ -259,7 +259,7 @@ several non-nested hooks, each at its own layer, in slice order. `rustymetal ste
 - **Architectures.** The hook runs in the dense / hybrid, Llama 4, Muse, Gemma 4, gpt-oss and
   DeepSeek2-family forwards. `steerable_layers` refuses an attached `steer` on Qwen4, Inkling 2,
   GLM-5, Kimi-Linear (`hybrid_arch_label()` when `mla_nope`), Nemotron-H / LFM2 (`nh_label()`),
-  looped Nanbeige, and NemoChonk. Nemotron-H and LFM2 expose read-only Exact
+  looped Nanbeige, DeepSeek-V4.1, and NemoChonk. Nemotron-H and LFM2 expose read-only Exact
   `hidden_states_at` and `hidden_states_at_exact`. The [architecture table](FP_CONTRACT_ABLITERATE.md#architecture-support)
   lists support for taps, LoRA export, and excision. On Llama 4, gpt-oss, Muse-Glimmer, and
   Gemma 4, the cacheless post-block tap `hidden_states_at_exact` — and `pre_mlp_states_at` where

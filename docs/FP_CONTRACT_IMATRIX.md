@@ -28,7 +28,8 @@ GGUF or legacy `.dat` importance matrices consumed by `rustymetal quantize --ima
      MoE Gemma 4 without that flag are collected below.
    - gpt-oss (`"imatrix: gpt-oss models are not yet supported"`), DeepSeek2 (`"imatrix: DeepSeek2
      models are not yet supported"`), GLM-5 (`"imatrix: GLM-5 models are not yet supported"`),
-     Nemotron-H (`"imatrix: Nemotron-H models are not yet supported"`), and NemoChonk
+     Nemotron-H (`"imatrix: Nemotron-H models are not yet supported"`), DeepSeek-V4.1
+     (`"imatrix: DeepSeek-V4.1 models are not yet supported"`), and NemoChonk
      (`"imatrix: NemoChonk models are not yet supported"`) are refused fail-closed before any
      chunk (`validate_model`, `imatrix/collect.rs`).
    - Sparse MoE routing for v3 / `exp_probs_b` models (`moe.v3_routing.is_active() ||
