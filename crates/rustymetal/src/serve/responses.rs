@@ -365,13 +365,14 @@ pub(super) fn handle_responses(
     let root = parse_json_body(req)?;
     let linked = store::resolve(&root, &sched.responses)?;
     let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images } = prepare(&linked, sched, tok)?;
+    let has_media = !images.is_empty();
     let n_prompt = enc.tokens.len();
+    if has_media && n_prompt >= sched.ctx_size {
+        return Err((400, "context_length_exceeded", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
+    }
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
     })?;
-    if !images.is_empty() && enc.tokens.len() != n_prompt {
-        return Err((400, "context_length_exceeded", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
-    }
     let prompt_len = enc.tokens.len();
     if let Some(cp) = opts.cache_prefix_tokens
         && cp >= prompt_len
@@ -383,7 +384,7 @@ pub(super) fn handle_responses(
     // The Responses API always reports reasoning as a separate output item, unless the client
     // explicitly asks for raw output with `reasoning_format: "none"`.
     let split_reasoning = chat_root.get("reasoning_format").and_then(Json::as_str) != Some("none");
-    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, prompt_len, sched.ctx_size, sched.persist());
+    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, prompt_len, sched.ctx_size, sched.persist(), has_media);
     let req_id = sched.alloc_req_id();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let response_id = store::response_id()?;

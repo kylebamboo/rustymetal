@@ -7,6 +7,9 @@ impl KvCache {
     /// row is text (`[i; 3]`): call after any rewind, so a cache whose image rows were rewound
     /// away is a text cache again (plain RoPE, persistable, context-shiftable).
     pub(crate) fn mm_trim(&mut self) {
+        if self.first_media_pos.is_some_and(|p| p >= self.len) {
+            self.first_media_pos = None;
+        }
         if self.mm_pos.is_empty() {
             return;
         }
@@ -43,6 +46,21 @@ impl KvCache {
         !self.mm_pos.is_empty()
     }
 
+    /// Record a 1-D RoPE media row (image or audio) at cached position `pos`.
+    pub(crate) fn record_media_at(&mut self, pos: usize) {
+        self.first_media_pos = Some(self.first_media_pos.map_or(pos, |cur| cur.min(pos)));
+    }
+
+    /// Earliest 1-D RoPE media row strictly below `len`, if any.
+    pub(crate) fn first_media_prefix(&self, len: usize) -> Option<usize> {
+        self.first_media_pos.filter(|&p| p < len)
+    }
+
+    /// Whether any live row `< len` holds media (M-RoPE image positions or 1-D RoPE image/audio).
+    pub(crate) fn has_media_rows(&self) -> bool {
+        self.has_mm_positions() || self.first_media_pos.is_some_and(|p| p < self.len)
+    }
+
     /// The position the next text row takes: `len` for text-only caches, else one past the
     /// largest component of the last row (an image advances by `max(nx, ny)`).
     pub(crate) fn mm_next_pos(&self) -> u32 {
@@ -65,5 +83,18 @@ impl KvCache {
         let v = std::sync::Arc::make_mut(&mut self.mm_pos);
         v.truncate(self.len);
         v.extend_from_slice(new);
+    }
+}
+
+impl super::KvPrefixSnapshot {
+    /// Trim `mm_pos` and `first_media_pos` to prefix `0..len`.
+    pub(crate) fn trim_media(&mut self, len: usize) {
+        let rows = &self.mm_pos[..self.mm_pos.len().min(len)];
+        self.mm_pos = if rows.iter().enumerate().all(|(i, p)| *p == [i as u32; 3]) {
+            Default::default()
+        } else {
+            std::sync::Arc::new(rows.to_vec())
+        };
+        self.first_media_pos = self.first_media_pos.filter(|&p| p < len);
     }
 }

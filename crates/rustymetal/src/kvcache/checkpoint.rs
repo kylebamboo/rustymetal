@@ -52,16 +52,15 @@ pub(crate) struct Checkpoint {
     mla_kv_empty: Vec<bool>,
     mla_kv_pre: Vec<Option<Pre>>,
     deepseek41: Option<super::deepseek41::DeepSeek41KvState>,
+    first_media_pos: Option<usize>,
 }
 
-/// Lightweight prefix anchor for rewinding a full-mode [`KvCache`] back to a previously
-/// evaluated prefix boundary `len` (e.g. a shared system prompt in `rustymetal serve`) without
-/// copying or holding strong references to the in-place `layers` / `qwen4_idx_*` KV buffers.
+/// Prefix anchor for rewinding a full-mode [`KvCache`] to `len` without holding KV buffers.
 #[derive(Clone)]
 pub(crate) struct KvPrefixSnapshot {
     pub(super) len: usize,
-    /// multi-axis RoPE positions of rows `0 .. len` (empty: text-only)
     pub(super) mm_pos: std::sync::Arc<Vec<[u32; 3]>>,
+    pub(super) first_media_pos: Option<usize>,
     pub(super) linear: super::NewLinear,
     pub(super) qwen4_ple_conv: Vec<Option<Array>>,
     pub(super) qwen4_prev_tokens: Vec<u32>,
@@ -132,8 +131,7 @@ impl KvSharedPrefix {
         super::tq4::sealed::slice_shared_planes(&mut out.layers, prefix_len).ok()?;
         out.snap.len = prefix_len;
         out.shared_trunk = Arc::new(OnceLock::new());
-        let rows = &out.snap.mm_pos[..out.snap.mm_pos.len().min(prefix_len)];
-        out.snap.mm_pos = if rows.iter().enumerate().all(|(i, p)| *p == [i as u32; 3]) { Default::default() } else { std::sync::Arc::new(rows.to_vec()) };
+        out.snap.trim_media(prefix_len);
         Some(out)
     }
 
@@ -252,6 +250,7 @@ impl KvCache {
             mla_kv_empty: self.mla_kv.iter().map(Option::is_none).collect(),
             mla_kv_pre: vec![None; n],
             deepseek41: self.deepseek41.clone(),
+            first_media_pos: self.first_media_pos,
         })
     }
 
@@ -325,6 +324,7 @@ impl KvCache {
         self.ring_highwater = ck.ring_highwater;
         self.shared_trunk = ck.shared_trunk;
         self.trunk_len = ck.trunk_len;
+        self.first_media_pos = ck.first_media_pos;
         self.mm_trim();
         self.linear = ck.linear;
         self.qwen4_ple_conv = ck.qwen4_ple_conv;
@@ -690,6 +690,7 @@ impl KvCache {
         Ok(KvPrefixSnapshot {
             len: self.len,
             mm_pos: self.mm_prefix(self.len),
+            first_media_pos: self.first_media_prefix(self.len),
             deepseek41: self.deepseek41.clone(),
             linear: self.linear.clone(),
             qwen4_ple_conv: self.qwen4_ple_conv.clone(),
@@ -728,6 +729,7 @@ impl KvCache {
         self.rewind_sealed_planes(snap.len);
         self.len = snap.len;
         self.mm_pos = snap.mm_pos.clone();
+        self.first_media_pos = snap.first_media_pos;
         self.mm_trim();
         Ok(())
     }

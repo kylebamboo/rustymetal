@@ -226,13 +226,14 @@ pub fn handle_messages(
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let files = media.map(|m| m.files).unwrap_or_default();
     let images = super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?;
+    let has_media = !images.is_empty();
     let n_prompt = enc.tokens.len();
+    if has_media && n_prompt >= sched.ctx_size {
+        return Err((400, "invalid_request_error", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
+    }
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "invalid_request_error", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
     })?;
-    if !images.is_empty() && enc.tokens.len() != n_prompt {
-        return Err((400, "invalid_request_error", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
-    }
     let grammar_pair = match opts.grammar {
         Some(g) => Some((g, crate::grammar::GrammarActivation::OnAnswerStart)),
         None => super::tools::grammar_cache::compile(
@@ -245,7 +246,7 @@ pub fn handle_messages(
             .map_err(|e| (400, "invalid_request_error", e.to_string()))?,
     };
 
-    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist());
+    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist(), has_media);
     let explicit_prefix_len = opts.cache_prefix_tokens.or(enc.cache_control_prefix_len);
     let req_id = sched.alloc_req_id();
     let tool_stream = choice != ToolChoice::None && !tools.is_empty();

@@ -51,6 +51,8 @@ pub(crate) use shared_trunk::{
     radix_trunk_resident_bytes, radix_trunk_resident_bytes_for_owner,
 };
 pub(crate) use shift::context_shift_unsupported;
+#[cfg(test)]
+pub(crate) use shift::tests::tiny_shift_model;
 pub mod pool;
 pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedBatchWriteTx, PagedKvPool, PagedSeq, PagedSeqView, PagedWriteTx, SeqBlocks, SlotQkv};
 pub(crate) use ops::run_cpu;
@@ -255,6 +257,8 @@ pub struct KvCache {
     /// (docs/VISION.md §5.2); empty while every row is text at position = row. Entries at or past
     /// `len` are stale (left by a rollback) and are overwritten by the next commit.
     pub(crate) mm_pos: std::sync::Arc<Vec<[u32; 3]>>,
+    /// Earliest cached row `< len` holding a 1-D RoPE media token (image or audio).
+    pub(crate) first_media_pos: Option<usize>,
     /// Set when a failed chunked forward could not be rolled back: every later forward is
     /// refused (a retry would otherwise append at wrong positions).
     pub(crate) poisoned: bool,
@@ -278,6 +282,7 @@ pub(crate) struct KvGraphUndo {
     mla_kv: Vec<Option<Array>>,
     deepseek41: Option<deepseek41::DeepSeek41KvState>,
     spec_steps: Option<checkpoint::KvSpecSteps>,
+    first_media_pos: Option<usize>,
     pub(crate) len: usize,
 }
 
@@ -312,6 +317,7 @@ impl KvCache {
             len: 0,
             reserve: 0,
             mm_pos: Default::default(),
+            first_media_pos: None,
             poisoned: false,
         }
     }

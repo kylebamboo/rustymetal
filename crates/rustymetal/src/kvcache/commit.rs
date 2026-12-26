@@ -345,6 +345,7 @@ impl KvCache {
             mla_kv: self.mla_kv.clone(),
             deepseek41: self.deepseek41.clone(),
             spec_steps: self.spec_steps.clone(),
+            first_media_pos: self.first_media_pos,
             len: self.len,
         }
     }
@@ -364,6 +365,7 @@ impl KvCache {
         self.mla_kv = undo.mla_kv;
         self.deepseek41 = undo.deepseek41;
         self.spec_steps = undo.spec_steps;
+        self.first_media_pos = undo.first_media_pos;
         self.len = undo.len;
         self.mm_trim();
     }

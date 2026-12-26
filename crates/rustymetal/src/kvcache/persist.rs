@@ -395,15 +395,10 @@ impl KvCache {
     /// Serialise full-history cache stores and persistent recurrent state at the current length.
     pub(crate) fn write_state<W: Write>(&self, w: &mut StateWriter<W>) -> Result<()> {
         if self.deepseek41.is_some() { return Err(Error::Unsupported(super::deepseek41::PERSIST_ERROR.into())); }
-        if self.poisoned {
-            return Err(Error::Unsupported("cannot save a poisoned KV cache".into()));
-        }
-        if self.config.window.is_some() {
-            return Err(Error::Unsupported("saving a sliding-window (--kv-window) KV cache is not supported".into()));
-        }
-        if self.has_mm_positions() {
-            return Err(Error::Unsupported("saving a KV cache that holds image tokens is not supported".into()));
-        }
+        if self.poisoned { return Err(Error::Unsupported("cannot save a poisoned KV cache".into())); }
+        if self.config.window.is_some() { return Err(Error::Unsupported("saving a sliding-window (--kv-window) KV cache is not supported".into())); }
+        if self.has_mm_positions() { return Err(Error::Unsupported("saving a KV cache that holds image tokens is not supported".into())); }
+        if self.has_media_rows() { return Err(Error::Unsupported("saving a KV cache that holds image or audio tokens is not supported".into())); }
         crate::eval(&self.arrays())?;
         let len = self.len;
         let n = self.layers.len();
@@ -636,6 +631,7 @@ impl KvCache {
         self.len = len;
         self.ring_highwater = if self.has_swa_rings() { ring_highwater } else { 0 };
         self.mm_pos = Default::default();
+        self.first_media_pos = None;
         Ok(legacy_boundary_matched)
     }
 
@@ -692,6 +688,7 @@ impl KvCache {
             len: self.len,
             reserve: self.reserve,
             mm_pos: self.mm_pos.clone(),
+            first_media_pos: self.first_media_pos,
             poisoned: self.poisoned,
         };
         crate::eval(&out.arrays())?;

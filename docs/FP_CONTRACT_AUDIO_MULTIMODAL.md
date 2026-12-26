@@ -21,7 +21,12 @@ checks placeholder counts plus header-only `plan` / `plan_audio` budgets against
 `ctx_size` strictly before pixel or PCM decode. Under `ExecMode::Exact`, WAV+mel is
 Tier T0 (`0-ULP`) and `AudioModel` + `LlamaModel` prefill and greedy decode
 (`temperature: 0`) are Tier T2 (`0-ULP` GPU == CPU); `ExecMode::Fast` is Tier T1
-(`< 1e-4` rel. RMS). [HTTP input formats](SERVE_REFERENCE.md#image-and-audio-input---mmproj)
+(`< 1e-4` rel. RMS). Under `serve --context-shift`, media requests fail closed across
+ingress (`400` pre-truncation for over-long prompts; `max_new <= ctx_size - prompt_len`
+with `finish_reason: "length"`), scheduler (`shift_full_slots` skips media slots), and
+`KvCache` (`first_media_pos` refuses `shift_context` and `write_state` until rewound to
+`len <= first_media_pos`), keeping `ExecMode::Exact` media prefill/decode `0-ULP`
+bit-identical to `--context-shift` off. [HTTP input formats](SERVE_REFERENCE.md#image-and-audio-input---mmproj)
 
 ---
 

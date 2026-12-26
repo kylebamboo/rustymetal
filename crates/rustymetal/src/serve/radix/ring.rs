@@ -625,6 +625,7 @@ mod tests {
                 layer_mask: 1,
                 token_len: toks.len(),
                 mm_pos: Default::default(),
+                first_media_pos: None,
                 prefix_hash: hash_tokens(toks),
                 tokens: Arc::from(toks),
                 host_bytes: bytes,

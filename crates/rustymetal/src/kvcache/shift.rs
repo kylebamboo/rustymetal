@@ -98,6 +98,9 @@ impl KvCache {
         if self.has_mm_positions() {
             return Err(Error::Unsupported("context shift: the cache holds image tokens (multi-axis positions)".into()));
         }
+        if self.has_media_rows() {
+            return Err(Error::Unsupported("context shift: the cache holds image or audio tokens".into()));
+        }
         let len = self.len;
         if n_discard == 0 || n_keep + n_discard > len {
             return Err(Error::InvalidArgument(format!("context shift: keep {n_keep} + discard {n_discard} outside {len} cached tokens")));
@@ -155,8 +158,43 @@ impl KvCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn tiny_shift_model() -> LlamaModel {
+        let cfg_json = r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": true,
+            "rope_theta": 10000.0
+        }"#;
+        let cfg = crate::nn::Config::from_json(&crate::json::parse(cfg_json).unwrap()).unwrap();
+        let mut arrays = std::collections::HashMap::new();
+        let mut put = |name: &str, shape: &[usize], val: f32| {
+            let n: usize = shape.iter().product();
+            arrays.insert(name.to_string(), Array::from_slice(&vec![val; n], shape, Device::Cpu).unwrap());
+        };
+        put("model.embed_tokens.weight", &[32, 16], 0.01);
+        put("model.layers.0.input_layernorm.weight", &[16], 1.0);
+        put("model.layers.0.self_attn.q_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.k_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.v_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.o_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.post_attention_layernorm.weight", &[16], 1.0);
+        put("model.layers.0.mlp.gate_proj.weight", &[32, 16], 0.01);
+        put("model.layers.0.mlp.up_proj.weight", &[32, 16], 0.01);
+        put("model.layers.0.mlp.down_proj.weight", &[16, 32], 0.01);
+        put("model.norm.weight", &[16], 1.0);
+        LlamaModel::from_weights(cfg, &crate::nn::Weights::from_arrays(arrays), Device::Cpu).unwrap()
+    }
 
     /// Re-rotating keys cached at `p` by `-d` equals rotating the raw keys at `p - d` (to f32
     /// rounding of the two-step rotation), for plain and YaRN-style tables, full and partial dims.
@@ -189,38 +227,7 @@ mod tests {
 
     #[test]
     fn shift_context_empty_tail_skips_rerotate_for_keep_gt_zero_and_zero() {
-        let cfg_json = r#"{
-            "architectures": ["LlamaForCausalLM"],
-            "model_type": "llama",
-            "hidden_size": 16,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 8,
-            "intermediate_size": 32,
-            "vocab_size": 32,
-            "rms_norm_eps": 1e-6,
-            "tie_word_embeddings": true,
-            "rope_theta": 10000.0
-        }"#;
-        let cfg = crate::nn::Config::from_json(&crate::json::parse(cfg_json).unwrap()).unwrap();
-        let mut arrays = std::collections::HashMap::new();
-        let mut put = |name: &str, shape: &[usize], val: f32| {
-            let n: usize = shape.iter().product();
-            arrays.insert(name.to_string(), Array::from_slice(&vec![val; n], shape, Device::Cpu).unwrap());
-        };
-        put("model.embed_tokens.weight", &[32, 16], 0.01);
-        put("model.layers.0.input_layernorm.weight", &[16], 1.0);
-        put("model.layers.0.self_attn.q_proj.weight", &[16, 16], 0.01);
-        put("model.layers.0.self_attn.k_proj.weight", &[16, 16], 0.01);
-        put("model.layers.0.self_attn.v_proj.weight", &[16, 16], 0.01);
-        put("model.layers.0.self_attn.o_proj.weight", &[16, 16], 0.01);
-        put("model.layers.0.post_attention_layernorm.weight", &[16], 1.0);
-        put("model.layers.0.mlp.gate_proj.weight", &[32, 16], 0.01);
-        put("model.layers.0.mlp.up_proj.weight", &[32, 16], 0.01);
-        put("model.layers.0.mlp.down_proj.weight", &[16, 32], 0.01);
-        put("model.norm.weight", &[16], 1.0);
-        let model = LlamaModel::from_weights(cfg, &crate::nn::Weights::from_arrays(arrays), Device::Cpu).unwrap();
+        let model = tiny_shift_model();
 
         // Case 1: n_keep > 0 and n_keep + n_discard == len (tail.0 == tail.1)
         let mut cache = model.new_cache();
@@ -249,6 +256,75 @@ mod tests {
         assert_eq!(cache.len(), 0);
         assert!(cache.layers[0].is_none());
         let _ = model.forward(&[8, 9], &mut cache, true).unwrap();
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn shift_context_refuses_1d_media_and_recovers_after_rewind() {
+        let model = tiny_shift_model();
+        let mut cache = model.new_cache();
+        let _ = model.forward(&[1, 2, 3, 4, 5, 6], &mut cache, true).unwrap();
+        cache.record_media_at(3);
+        assert!(cache.has_media_rows());
+        assert!(!cache.has_mm_positions());
+
+        // 1-D RoPE media cache refuses both shift_context and write_state with pinned strings.
+        assert_eq!(
+            cache.shift_context(&model, 1, 2),
+            Err(Error::Unsupported("context shift: the cache holds image or audio tokens".into())),
+        );
+        let mut buf = Vec::new();
+        assert_eq!(
+            cache.write_state(&mut super::super::persist::StateWriter::new(&mut buf)),
+            Err(Error::Unsupported("saving a KV cache that holds image or audio tokens is not supported".into())),
+        );
+
+        // Shared prefix export/slice/import propagates first_media_pos accurately.
+        let shared = cache.export_shared_prefix().unwrap();
+        let mut imported = model.new_cache();
+        imported.import_shared_prefix(&shared).unwrap();
+        assert_eq!(imported.first_media_pos, Some(3));
+        assert_eq!(
+            imported.shift_context(&model, 1, 2),
+            Err(Error::Unsupported("context shift: the cache holds image or audio tokens".into())),
+        );
+        let sliced_text = shared.slice_stateless(3).unwrap();
+        assert_eq!(sliced_text.snapshot().first_media_pos, None);
+        let mut text_imported = model.new_cache();
+        text_imported.import_shared_prefix(&sliced_text).unwrap();
+        assert!(!text_imported.has_media_rows());
+        text_imported.shift_context(&model, 1, 1).unwrap();
+        assert_eq!(text_imported.len(), 2);
+
+        // M-RoPE message remains distinct and unchanged when mm_pos is populated.
+        let mut mrope = model.new_cache();
+        let _ = model.forward(&[1, 2, 3, 4], &mut mrope, true).unwrap();
+        mrope.mm_pos = std::sync::Arc::new(vec![[0; 3], [1; 3], [2, 2, 2], [3; 3]]);
+        assert_eq!(
+            mrope.shift_context(&model, 1, 1),
+            Err(Error::Unsupported("context shift: the cache holds image tokens (multi-axis positions)".into())),
+        );
+        buf.clear();
+        assert_eq!(
+            mrope.write_state(&mut super::super::persist::StateWriter::new(&mut buf)),
+            Err(Error::Unsupported("saving a KV cache that holds image tokens is not supported".into())),
+        );
+
+        // Truncating above first_media_pos still retains the media row; truncating to <= first_media_pos recovers.
+        cache.truncate_stateless(4).unwrap();
+        assert_eq!(cache.first_media_pos, Some(3));
+        assert!(cache.has_media_rows());
+        assert_eq!(
+            cache.shift_context(&model, 1, 1),
+            Err(Error::Unsupported("context shift: the cache holds image or audio tokens".into())),
+        );
+
+        cache.truncate_stateless(3).unwrap();
+        assert_eq!(cache.first_media_pos, None);
+        assert!(!cache.has_media_rows());
+        buf.clear();
+        cache.write_state(&mut super::super::persist::StateWriter::new(&mut buf)).unwrap();
+        cache.shift_context(&model, 1, 1).unwrap();
         assert_eq!(cache.len(), 2);
     }
 }

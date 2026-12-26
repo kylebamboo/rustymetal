@@ -29,9 +29,7 @@ pub struct LlamaModel {
     /// Execution precision tier: `Exact` (T2, default for library/training/tests) or `Fast`
     /// (T1 hardware `simdgroup_matrix`, default for production inference CLIs).
     pub exec_mode: crate::ExecMode,
-    /// `true` while `LoraAdapter::install_into` swaps `modules_to_save` weights into the model and
-    /// has not yet recorded the adapter; a panic in that window leaves it set, meaning the weights
-    /// may be half-swapped with nothing recording which (the C ABI then refuses to recover).
+    /// `true` while `LoraAdapter::install_into` is mid-swap (panic leaves half-swapped weights).
     pub install_in_progress: bool,
     pub steer: Option<steer::ResidualSteer>,
     /// Loaded decoder tensor prefix (e.g. `"model."` or `"model.language_model."`).
@@ -63,9 +61,7 @@ pub struct LlamaModel {
     pub nanbeige: Option<crate::nanbeige::NanbeigeLoop>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
-    /// Per-`N`-layer activation checkpointing interval for training forwards (`0` = disabled;
-    /// `1`/`N` = recompute every `N` decoder layers in backward, 0-ULP vs `0`,
-    /// `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+    /// Per-`N`-layer activation checkpointing interval (`0` = off; `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
     pub checkpoint_every: usize,
     /// Images this model can take as media token ids (`crate::vision::media`; set with a
     /// vision projector, `--mmproj`).
@@ -547,13 +543,15 @@ impl LlamaModel {
         if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len, pad_mask)? {
             return Ok(out);
         }
-        let emb = if self.media.is_some() {
-            crate::qwen4::mm::embed(self, tokens, self.device)?
+        let (emb, mpos) = if self.media.is_some() {
+            let mpos = cache.as_deref().and_then(|c| tokens.iter().position(|&tok| crate::vision::media::is_media(tok)).map(|r| c.len() + r));
+            (crate::qwen4::mm::embed(self, tokens, self.device)?, mpos)
         } else {
-            self.embed.forward(tokens, self.device)?
+            (self.embed.forward(tokens, self.device)?, None)
         };
-        let x = emb.try_reshape(&[b, t, c.hidden_size])?;
-        self.hidden_after_embed(x, b, t, cache, rope_len)
+        let out = self.hidden_after_embed(emb.try_reshape(&[b, t, c.hidden_size])?, b, t, cache.as_deref_mut(), rope_len)?;
+        if let (Some(cache), Some(pos)) = (cache, mpos) { cache.record_media_at(pos); }
+        Ok(out)
     }
 
     pub(super) fn hidden_after_embed(

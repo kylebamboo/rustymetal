@@ -72,14 +72,15 @@ pub(super) fn handle_chat_completions(
     let img_files = media.map(|m| m.files).unwrap_or_default();
     let aud_files = audio.map(|a| a.files).unwrap_or_default();
     let (images, audio_clips) = super::media::apply_media(sched, &img_files, &aud_files, &mut enc)?;
+    let has_media = !images.is_empty() || !audio_clips.is_empty();
     let n_prompt = enc.tokens.len();
-    enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
-        (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
-    })?;
-    if (!images.is_empty() || !audio_clips.is_empty()) && enc.tokens.len() != n_prompt {
+    if has_media && n_prompt >= sched.ctx_size {
         let kind = if !images.is_empty() { "images" } else { "audio" };
         return Err((400, "context_length_exceeded", format!("prompt with {kind} ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
+    enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
+        (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
+    })?;
     if let Some(cp) = opts.cache_prefix_tokens
         && cp >= enc.tokens.len()
     {
@@ -89,7 +90,7 @@ pub(super) fn handle_chat_completions(
             format!("\"cache_prefix_tokens\" ({cp}) must be strictly less than encoded prompt length ({})", enc.tokens.len()),
         ));
     }
-    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist());
+    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist(), has_media);
     let explicit_prefix_len = opts.cache_prefix_tokens.or(enc.cache_control_prefix_len);
 
     let cache = GenerationCache::request(req, &root, if tool_choice == tools::ToolChoice::None { &[] } else { &tool_defs }, &mut enc, n_prompt);
@@ -319,7 +320,7 @@ pub(super) fn handle_raw_completions(
             format!("\"cache_prefix_tokens\" ({cp}) must be strictly less than encoded prompt length ({})", tokens.len()),
         ));
     }
-    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, tokens.len(), sched.ctx_size, sched.persist());
+    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, tokens.len(), sched.ctx_size, sched.persist(), false);
     let req_id = sched.alloc_req_id();
     let cmpl_id = format!("cmpl-rx-{req_id}");
     let created = unix_secs();

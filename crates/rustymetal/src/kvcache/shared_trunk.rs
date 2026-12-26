@@ -461,6 +461,7 @@ impl KvCache {
         self.qwen4_last_res_hc = None;
         self.len = shared.snapshot().len;
         self.mm_pos = shared.snapshot().mm_pos.clone();
+        self.first_media_pos = shared.snapshot().first_media_pos;
         self.mm_trim();
         true
     }
@@ -694,6 +695,7 @@ impl KvCache {
                 deepseek41: None,
                 len: prefix_len,
                 mm_pos: self.mm_prefix(prefix_len),
+                first_media_pos: self.first_media_prefix(prefix_len),
                 linear: vec![None; n],
                 qwen4_ple_conv: vec![None; n],
                 qwen4_prev_tokens: Vec::new(),
@@ -737,6 +739,7 @@ impl KvCache {
         self.len = shared.snap.len;
         self.ring_highwater = if self.len > 0 && self.has_swa_rings() { shared.ring_highwater } else { 0 };
         self.mm_pos = shared.snap.mm_pos.clone();
+        self.first_media_pos = shared.snap.first_media_pos;
         self.mm_trim();
         Ok(())
     }

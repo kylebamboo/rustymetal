@@ -647,7 +647,12 @@ drops cached positions `n_keep .. n_keep + n_discard`, moves the rest down, and 
 windows, Qwen4 QSA, dynamic NTK, position-dependent temperature, and quantised (including legacy TQ4 and sealed KV) caches
 (`context_shift_unsupported`). When the shifted tail is empty (`n_keep + n_discard == len`), the layer is
 truncated to its kept head slice without calling `rerotate_keys` (kept head keys stay bit-identical; `n_keep == 0`
-clears the layer); when `len == n_discard` the reserve is reset to `0` (`kvcache/shift.rs`).
+clears the layer); when `len == n_discard` the reserve is reset to `0` (`kvcache/shift.rs`). Live `shift_context`
+and `write_state` also fail closed when the cache holds media rows (`has_media_rows()`: M-RoPE `mm_pos` or 1-D RoPE
+image/audio rows tracked via `first_media_pos: Option<usize>`). Under `serve --context-shift`, media requests cap
+`max_new` at `ctx_size - prompt_len` and `shift_full_slots` skips media slots silently, keeping unshifted media
+prefill/decode `0-ULP` identical to `--context-shift` off under `ExecMode::Exact`; rewinding to `len <= first_media_pos`
+clears `first_media_pos` in `O(1)` (`mm_trim`) and restores text-only shiftability.
 
 **Chunked prefill.** A model-defined SWA ring can split a forward call at its intrinsic chunk cap
 even when no prefill chunk is configured. For the `Exact` schedules described above, with the

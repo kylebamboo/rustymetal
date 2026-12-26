@@ -218,6 +218,7 @@ pub struct TurnCheckpoint {
     pub layer_mask: u64,
     pub token_len: usize,
     pub mm_pos: Arc<Vec<[u32; 3]>>,
+    pub first_media_pos: Option<usize>,
     pub prefix_hash: u64,
     pub tokens: Arc<[u32]>,
     pub host_bytes: usize,
@@ -323,6 +324,7 @@ pub fn capture_turn_checkpoint(
         layer_mask: cache_recurrent_layer_mask(cache),
         token_len: tokens.len(),
         mm_pos: cache.mm_prefix(tokens.len()),
+        first_media_pos: cache.first_media_prefix(tokens.len()),
         prefix_hash: hash_tokens(tokens),
         tokens: Arc::from(tokens),
         host_bytes: 0,
@@ -429,6 +431,7 @@ pub fn restore_checkpoint_into_cache(
     cache.rewind_sealed_planes(cp.token_len);
     cache.len = cp.token_len;
     cache.mm_pos = cp.mm_pos.clone();
+    cache.first_media_pos = cp.first_media_pos;
     cache.mm_trim();
     Ok(new_mtp_hc)
 }
@@ -598,6 +601,7 @@ mod tests {
             layer_mask: 1,
             token_len: tokens.len(),
             mm_pos: Default::default(),
+            first_media_pos: None,
             prefix_hash: hash_override.unwrap_or_else(|| hash_tokens(tokens)),
             tokens: Arc::from(tokens),
             host_bytes,

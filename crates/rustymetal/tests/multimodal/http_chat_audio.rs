@@ -643,3 +643,86 @@ fn chat_audio_exact_parity() {
     rsh.shutdown();
     rhandle.join().unwrap();
 }
+
+#[test]
+fn chat_media_context_shift_caps_decode_and_never_shifts() {
+    let dir = crate::tmp_path::TmpPath::dir("http_chat_audio", "ctx_shift_fail_closed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let vis_path = dir.join("vis.gguf");
+    let aud_path = dir.join("aud.gguf");
+    write_tiny_vis_gguf(&vis_path, 16);
+    write_audio_gguf(&aud_path, &default_audio_opts(), vec![]);
+    let tok = build_chat_omni_tokenizer();
+
+    let pcm: Vec<f32> = (0..1600).map(|i| ((i as f32) * 0.13).sin() * 0.35).collect(); // 2 audio tokens
+    let wav_b64 = b64_bytes(&encode_pcm16_wav_16k(&pcm));
+    let ctx_size = 32usize;
+    let pad_text = "hello ".repeat(20); // prompt=29 -> 29 + SHIFT_MARGIN > 32, leaves 3 completion tokens
+    let media_req = format!(
+        r#"{{"messages":[{{"role":"user","content":[{{"type":"input_audio","input_audio":{{"data":"{wav_b64}","format":"wav"}}}},{{"type":"text","text":"{pad_text}"}}]}}],"temperature":0,"max_tokens":20,"stream":false}}"#
+    );
+
+    // 1. Baseline server with `--context-shift` OFF (Exact mode).
+    let mut m_off = build_tiny_causal(Device::Cpu, Some(64));
+    m_off.exec_mode = ExecMode::Exact;
+    rustymetal::vision::attach(&mut m_off, &tok, &vis_path, ExecMode::Exact, (None, None)).unwrap();
+    rustymetal::audio::attach(&mut m_off, &tok, &aud_path, ExecMode::Exact).unwrap();
+    let (addr_off, sh_off, h_off) = start_server(
+        m_off,
+        ServeConfig { ctx_size, slots: 1, alias: "cs-off".into(), ..ServeConfig::default() },
+    );
+    let (code_off, body_off) = http_req(addr_off, "POST", "/v1/chat/completions", &media_req);
+    assert_eq!(code_off, 200, "cs-off: {body_off}");
+    let j_off = parse(&body_off).unwrap();
+    let text_off = j_off.get("choices").unwrap().as_array().unwrap()[0]
+        .get("message").unwrap().get("content").unwrap().as_str().unwrap().to_string();
+    sh_off.shutdown();
+    h_off.join().unwrap();
+
+    // 2. Server with `--context-shift` ON (Exact mode): media request caps at ctx_size - prompt_len,
+    //    never shifts, matches `--context-shift` OFF identically, and leaves `n_past <= ctx_size`.
+    let mut m_on = build_tiny_causal(Device::Cpu, Some(64));
+    m_on.exec_mode = ExecMode::Exact;
+    rustymetal::vision::attach(&mut m_on, &tok, &vis_path, ExecMode::Exact, (None, None)).unwrap();
+    rustymetal::audio::attach(&mut m_on, &tok, &aud_path, ExecMode::Exact).unwrap();
+    let mut cs_cfg = ServeConfig { ctx_size, slots: 1, alias: "cs-on".into(), ..ServeConfig::default() };
+    cs_cfg.persist.context_shift = true;
+    cs_cfg.persist.n_keep = 4;
+    let (addr_on, sh_on, h_on) = start_server(m_on, cs_cfg);
+
+    let (code_on, body_on) = http_req(addr_on, "POST", "/v1/chat/completions", &media_req);
+    assert_eq!(code_on, 200, "cs-on media: {body_on}");
+    let j_on = parse(&body_on).unwrap();
+    let choice = &j_on.get("choices").unwrap().as_array().unwrap()[0];
+    let text_on = choice.get("message").unwrap().get("content").unwrap().as_str().unwrap();
+    let finish = choice.get("finish_reason").unwrap().as_str().unwrap();
+    let usage = j_on.get("usage").unwrap();
+    let prompt_toks = usage.get("prompt_tokens").unwrap().as_u64().unwrap() as usize;
+    let comp_toks = usage.get("completion_tokens").unwrap().as_u64().unwrap() as usize;
+    assert!(prompt_toks < ctx_size && prompt_toks + 5 > ctx_size, "expected prompt near ctx_size: {prompt_toks}/{ctx_size}");
+    assert_eq!(finish, "length", "media decode must stop at ctx_size: {body_on}");
+    assert_eq!(comp_toks, ctx_size - prompt_toks, "completion must equal ctx_size - prompt_len: {body_on}");
+    assert_eq!(text_on, text_off, "unshifted Exact media output must match --context-shift OFF");
+
+    let (s_code, s_body) = http_req(addr_on, "GET", "/slots", "");
+    assert_eq!(s_code, 200, "GET /slots: {s_body}");
+    let n_past = parse(&s_body).unwrap().as_array().unwrap()[0].get("n_past").unwrap().as_u64().unwrap() as usize;
+    assert!(n_past <= ctx_size, "media slot must never grow past ctx_size: n_past={n_past}, ctx_size={ctx_size}");
+
+    // 3. Follow-up text-only request on the SAME slot rewinds past media and shifts past `ctx_size`.
+    let text_prompt = "alpha ".repeat(14);
+    let text_req = format!(
+        r#"{{"messages":[{{"role":"user","content":"{text_prompt}"}}],"temperature":0,"max_tokens":20,"stream":false}}"#
+    );
+    let (t_code, t_body) = http_req(addr_on, "POST", "/v1/chat/completions", &text_req);
+    assert_eq!(t_code, 200, "follow-up text-only shift: {t_body}");
+    let j_t = parse(&t_body).unwrap();
+    let t_usage = j_t.get("usage").unwrap();
+    let t_prompt = t_usage.get("prompt_tokens").unwrap().as_u64().unwrap() as usize;
+    let t_comp = t_usage.get("completion_tokens").unwrap().as_u64().unwrap() as usize;
+    assert_eq!(t_comp, 20, "follow-up text-only request must decode full 20 tokens via shift: {t_body}");
+    assert!(t_prompt + t_comp > ctx_size, "expected text-only request to shift past ctx_size ({t_prompt} + {t_comp} <= {ctx_size})");
+
+    sh_on.shutdown();
+    h_on.join().unwrap();
+}

@@ -267,15 +267,16 @@ pub fn handle_chat(
     let mut enc = enc;
     let files = media.map(|m| m.files).unwrap_or_default();
     let images = super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400u16, e.to_string()))?;
+    let has_media = !images.is_empty();
     let n_prompt = enc.tokens.len();
-    enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist())
-        .map_err(|t| (400u16, format!("prompt ({} tokens) exceeds context length ({})", t.len(), sched.ctx_size)))?;
-    if !images.is_empty() && enc.tokens.len() != n_prompt {
+    if has_media && n_prompt >= sched.ctx_size {
         return Err((400u16, format!("prompt with images ({n_prompt} tokens) exceeds context length ({})", sched.ctx_size)));
     }
+    enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist())
+        .map_err(|t| (400u16, format!("prompt ({} tokens) exceeds context length ({})", t.len(), sched.ctx_size)))?;
     let mut cache = GenerationCache::default();
     cache.reasoning = enc.reasoning_turn.take().filter(|_| enc.tokens.len() == n_prompt);
-    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist());
+    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist(), has_media);
     let model_name = root
         .get("model")
         .and_then(Json::as_str)
@@ -406,13 +407,14 @@ pub fn handle_generate(
         (enc.tokens, enc.system_prefix_len, enc.protocol, enc.history_calls)
     };
 
+    let has_media = !images.is_empty();
     let n_prompt = prompt_tokens.len();
-    let prompt_tokens = super::ctx_shift::fit_prompt(prompt_tokens, sched.ctx_size, sched.persist())
-        .map_err(|t| (400u16, format!("prompt ({} tokens) exceeds context length ({})", t.len(), sched.ctx_size)))?;
-    if !images.is_empty() && prompt_tokens.len() != n_prompt {
+    if has_media && n_prompt >= sched.ctx_size {
         return Err((400u16, format!("prompt with images ({n_prompt} tokens) exceeds context length ({})", sched.ctx_size)));
     }
-    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, prompt_tokens.len(), sched.ctx_size, sched.persist());
+    let prompt_tokens = super::ctx_shift::fit_prompt(prompt_tokens, sched.ctx_size, sched.persist())
+        .map_err(|t| (400u16, format!("prompt ({} tokens) exceeds context length ({})", t.len(), sched.ctx_size)))?;
+    let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, prompt_tokens.len(), sched.ctx_size, sched.persist(), has_media);
     let model_name = root
         .get("model")
         .and_then(Json::as_str)

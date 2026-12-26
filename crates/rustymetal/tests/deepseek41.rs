@@ -283,6 +283,7 @@ fn deepseek41_cache_checkpoint_rollback_rewind_and_reset_are_exact() -> Result<(
                 layer_mask: 0,
                 token_len: 0,
                 mm_pos: Default::default(),
+                first_media_pos: None,
                 prefix_hash: hash_tokens(&[]),
                 tokens: Default::default(),
                 host_bytes: 0,

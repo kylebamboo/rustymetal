@@ -150,10 +150,10 @@ with zero bytes per saved row restore without per-row reads. [KV state reader](.
 When a decoding slot reaches `--ctx-size`, the tokens after the first `N` (`--keep`, default 0,
 `-1` = the whole prompt) are halved: the oldest half is discarded and the cached keys of the
 rest are re-rotated by `-n_discard` positions (no recompute). With it on, `max_tokens` is not
-capped at `ctx_size - prompt`, and a text-only prompt of `ctx_size` tokens or more is truncated to its
+capped at `ctx_size - prompt` for text-only requests, and a text-only prompt of `ctx_size` tokens or more is truncated to its
 first `N` tokens plus a tail (llama.cpp's block erase) instead of refused (every generation
 endpoint: `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/responses`,
-`/v1/messages`, `/api/chat`, `/api/generate`; over-long prompts carrying images or audio are still refused with `400 context_length_exceeded`). A shifted slot is cut back to `N` rows before any later
+`/v1/messages`, `/api/chat`, `/api/generate`). Requests carrying images or audio fail closed: over-long media prompts are rejected with HTTP 400 before prompt truncation (zero truncation stderr log), admitted media requests cap `max_new` at `ctx_size - prompt_len` (HTTP 200 finishing with `finish_reason: "length"`, Anthropic `"max_tokens"`, Ollama `"length"`), and `shift_full_slots` skips media slots silently while text-only requests on the same server (including after rewinding past media rows) continue shifting normally. A shifted slot is cut back to `N` rows before any later
 reuse, save or prefix publication (its later rows no longer equal a fresh prefill). While `shifted_keep == Some(k)`,
 prefix-reuse planning and idle-slot selection only ever consider `cached_tokens[..k]` (`reusable_cached_tokens`,
 `radix/reuse.rs`; an empty reusable prefix is a `Fresh` plan), a failed request clears `shifted_keep` (`fail_slot`),
@@ -164,7 +164,7 @@ scaling). Startup refuses hybrid/recurrent models, Qwen4, Llama 4, Inkling 2, Mu
 DeepSeek2, DeepSeek-V4.1, GLM-5, Nemotron-H / LFM2, NemoChonk and gpt-oss. The same check rejects per-layer
 attention layouts, a model-level sliding window, position-dependent attention temperature, dynamic
 NTK, `--kv-window` and quantised caches. Looped Nanbeige is subject to the general model and cache
-checks. Shifting a live cache also requires a consistent pure-attention cache without image positions.
+checks. Shifting or saving a live cache also requires a consistent pure-attention cache without M-RoPE image positions or 1-D RoPE image/audio rows (`has_media_rows`); rewinding to `len <= first_media_pos` clears the marker and restores text-only shiftability.
 [Context-shift implementation](../crates/rustymetal/src/kvcache/shift.rs)
 
 ## Separate K / V cache types (`-ctk` / `-ctv`): not implemented

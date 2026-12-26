@@ -43,8 +43,8 @@ pub(crate) fn fit_prompt(tokens: Vec<u32>, ctx_size: usize, cfg: &PersistConfig)
 }
 
 /// The completion budget for a prompt of `prompt_len` tokens.
-pub(crate) fn max_new_budget(requested: usize, prompt_len: usize, ctx_size: usize, cfg: &PersistConfig) -> usize {
-    if cfg.context_shift { requested } else { requested.min(ctx_size.saturating_sub(prompt_len)) }
+pub(crate) fn max_new_budget(requested: usize, prompt_len: usize, ctx_size: usize, cfg: &PersistConfig, has_media: bool) -> usize {
+    if cfg.context_shift && !has_media { requested } else { requested.min(ctx_size.saturating_sub(prompt_len)) }
 }
 
 /// Shift every decoding slot about to outgrow `ctx_size`.
@@ -58,7 +58,12 @@ pub(super) fn shift_full_slots(
         let Some(act) = slot.active.as_ref() else { continue };
         let prompt_len = act.job.prompt_tokens.len();
         let len = slot.cache.len();
-        if act.job.is_aux() || act.prefill_pos < prompt_len || len + SHIFT_MARGIN <= ctx_size {
+        if act.job.is_aux()
+            || act.job.has_media()
+            || act.prefill_pos < prompt_len
+            || len + SHIFT_MARGIN <= ctx_size
+            || slot.cached_tokens.iter().any(|&t| crate::vision::media::is_media(t))
+        {
             continue;
         }
         let n_keep = keep_for(cfg, prompt_len).min(ctx_size / 2).min(len);
@@ -108,7 +113,111 @@ mod tests {
         assert_eq!(out.last(), Some(&99));
         assert_eq!(fit_prompt(toks.clone(), 32, &PersistConfig::default()).unwrap_err().len(), 100);
         assert_eq!(fit_prompt(toks[..10].to_vec(), 32, &PersistConfig::default()).unwrap().len(), 10);
-        assert_eq!(max_new_budget(500, 10, 32, &cfg), 500);
-        assert_eq!(max_new_budget(500, 10, 32, &PersistConfig::default()), 22);
+        assert_eq!(max_new_budget(500, 10, 32, &cfg, false), 500);
+        assert_eq!(max_new_budget(500, 10, 32, &PersistConfig::default(), false), 22);
+    }
+
+    #[test]
+    fn max_new_budget_caps_media_under_context_shift() {
+        let shift_on = PersistConfig { context_shift: true, n_keep: 4, ..PersistConfig::default() };
+        let shift_off = PersistConfig::default();
+        // Text-only stays uncapped under `--context-shift`, capped when off.
+        assert_eq!(max_new_budget(500, 10, 32, &shift_on, false), 500);
+        assert_eq!(max_new_budget(500, 10, 32, &shift_off, false), 22);
+        // Media is always capped to `ctx_size - prompt_len`, even when `--context-shift` is on.
+        assert_eq!(max_new_budget(500, 10, 32, &shift_on, true), 22);
+        assert_eq!(max_new_budget(5, 10, 32, &shift_on, true), 5);
+        assert_eq!(max_new_budget(500, 32, 32, &shift_on, true), 0);
+        assert_eq!(max_new_budget(500, 40, 32, &shift_on, true), 0);
+        assert_eq!(max_new_budget(500, 10, 32, &shift_off, true), 22);
+    }
+
+    #[test]
+    fn shift_full_slots_skips_media_slots() {
+        use super::super::radix::reuse::tests::dummy_job;
+        use super::super::radix::{ActiveJob, RewindRingConfig, SlotRewindRing};
+        use crate::vision::media::{AUDIO_BIT, MEDIA_BIT};
+
+        let model = crate::kvcache::tiny_shift_model();
+        let cfg = PersistConfig { context_shift: true, n_keep: 2, ..PersistConfig::default() };
+        let ctx_size = 20usize; // len = 18 -> 18 + SHIFT_MARGIN > 20
+
+        let make_slot = |id: usize, cached_tokens: Vec<u32>, mark_1d_media: bool| -> EngineSlot {
+            let mut cache = model.new_cache();
+            let plain_toks: Vec<u32> = (1..=cached_tokens.len() as u32).map(|t| (t % 20) + 1).collect();
+            let _ = model.forward(&plain_toks, &mut cache, true).unwrap();
+            if mark_1d_media {
+                cache.record_media_at(4);
+            }
+            let prompt_len = cached_tokens.len();
+            let act = ActiveJob {
+                job: dummy_job(cached_tokens.clone()),
+                reused_tokens: 0,
+                prefill_pos: prompt_len,
+                sys_anchor_at: None,
+                shared_anchor_at: None,
+                body_anchor_at: None,
+                prompt_anchor_at: None,
+                next_logits: None,
+                pending_token: None,
+                sampler: crate::random::SamplerState::new(&Default::default(), Default::default(), &[]),
+                completion_tokens: 0,
+                decoder: super::super::chat::TokenStreamDecoder::new(
+                    super::super::chat::ThoughtProtocol::XmlThink { prefilled_open: false }, false, Vec::new(),
+                ),
+                emitted_answer: String::new(),
+                grammar_session: None,
+                tool_parser: super::super::tools::ToolStreamParser::new(
+                    false, super::super::tools::ToolFamily::Generic, Vec::new(), 1,
+                ),
+                call_opener: None,
+                enqueued_at: std::time::Instant::now(),
+                started_at: std::time::Instant::now(),
+                prefill_done_at: None,
+                first_token_at: None,
+                last_token_at: None,
+                pld_miss: false,
+                mtp_stats: Default::default(),
+                spec_stats: Default::default(),
+            };
+            EngineSlot {
+                id,
+                cache: cache.into(),
+                mtp_state: None,
+                mtp_last_hc: None,
+                draft: None,
+                cached_tokens,
+                system_anchor: None,
+                shared_anchor: None,
+                body_anchor: None,
+                prompt_anchor: None,
+                last_used: 0,
+                active: Some(act),
+                shifted_keep: None,
+                lora: Default::default(),
+                cache_gen: 0,
+                rewind_ring: SlotRewindRing::new(id, RewindRingConfig { cap: 0, max_host_bytes: 0, arch_fingerprint: 0, kv_quant_tag: 0 }),
+            }
+        };
+
+        let mut media_toks: Vec<u32> = (1..=18).collect();
+        media_toks[4] = MEDIA_BIT | AUDIO_BIT | 1;
+        let text_toks: Vec<u32> = (1..=18).collect();
+        let mut slots = vec![
+            make_slot(0, media_toks.clone(), true),
+            make_slot(1, text_toks.clone(), false),
+        ];
+
+        shift_full_slots(&model, ctx_size, &cfg, None, &mut slots);
+
+        // Slot 0 (media) is skipped untouched.
+        assert_eq!(slots[0].cache.len(), 18);
+        assert_eq!(slots[0].cached_tokens, media_toks);
+        assert_eq!(slots[0].shifted_keep, None);
+
+        // Slot 1 (pure text) shifted under the exact same geometry.
+        assert!(slots[1].cache.len() < 18, "text slot should shift, got len {}", slots[1].cache.len());
+        assert_eq!(slots[1].cached_tokens.len(), slots[1].cache.len());
+        assert_eq!(slots[1].shifted_keep, Some(2));
     }
 }

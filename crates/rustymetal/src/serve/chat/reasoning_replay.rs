@@ -78,6 +78,7 @@ impl ReplayAnchor {
                 layer_mask: 0,
                 token_len: tokens.len(),
                 mm_pos: cache.mm_prefix(tokens.len()),
+                first_media_pos: cache.first_media_prefix(tokens.len()),
                 prefix_hash: hash_tokens(tokens),
                 tokens: Arc::from(tokens),
                 host_bytes: 0,
