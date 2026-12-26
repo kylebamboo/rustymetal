@@ -294,6 +294,7 @@ impl KvCache {
     }
 
     pub(crate) fn clear_shared_trunk(&mut self) {
+        self.invalidate_dyadic();
         self.invalidate_logical_views();
         self.shared_trunk = None;
         self.trunk_len = 0;
@@ -704,6 +705,7 @@ impl KvCache {
         }
         shared.verify_prefix_layers(self, shared.snap.len)?;
         if self.try_adopt_shared_trunk(shared) {
+            self.invalidate_dyadic();
             return Ok(());
         }
         self.clear_shared_trunk();

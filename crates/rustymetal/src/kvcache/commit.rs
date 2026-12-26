@@ -349,6 +349,7 @@ impl KvCache {
     }
 
     pub(crate) fn restore_graph_undo(&mut self, undo: KvGraphUndo) {
+        self.invalidate_dyadic();
         self.invalidate_logical_views();
         self.layers = undo.layers;
         self.shared_trunk = undo.shared_trunk;

@@ -228,6 +228,31 @@ threadgroup memory. The sparse cache config requires a positive block budget,
 sealed KV, and Fast execution. Default sealed dispatch keeps its existing FP
 contract.
 
+### Model-forward sparse sealed KV
+
+An opted-in cache uses the sparse Metal decoder for eligible single-token global
+attention in the Standard, Qwen3.5 hybrid, MiniCPM5, Gemma 4, and Muse-Glimmer
+forward paths. The ordinary sealed kernels handle prefill, speculative
+verification, an empty sealed middle region, and the token that creates the
+next sealed block. Hybrid sliding-window layers retain their existing 16-bit
+ring schedule. The default cache retains its existing dispatch.
+
+Sparse decode routes from pre-RoPE Q. Partial rotary layouts keep their
+nonrotary features, YaRN scales rotary Q features by its attention factor,
+and Mistral3 applies its query temperature. Gemma 4 uses its global rotary
+frequencies and unit attention scale. Shared Gemma layers reuse the donor's
+sketches and moments and keep separate route histories. Muse uses NoPE for
+global layers and applies its attention gate after the sparse output.
+
+Sealing steps build a lazy dense graph so packed writes can donate after the
+graph-undo snapshot drops. Other sparse steps read queries on the host and
+return a pending Metal output. Those reads can evaluate earlier attention
+outputs and incur copy-on-write in the 16-bit tail or sliding-window ring.
+Sparse metadata reads only the committed packed planes. The forest and route history are derived
+state and are absent from checkpoints and the v3 wire format. Rollback, cache
+reset, and imported/restored prefixes discard the metadata. A positive rewind
+through the tail preserves the packed summaries and resets route history.
+
 ### Persisted GLM-5 DSA indexer keys
 
 For `kpool > 1` (the GLM-5.3 pool path),

@@ -41,4 +41,15 @@ impl LlamaModel {
         let w = if cache.config().window.is_some() { 0 } else { self.swa_window()? };
         cache.attend_window_mode(i, q, k, v, scale, w, self.attn_impl, fast)
     }
+    pub(super) fn attend_swa_pre(
+        &self, cache: &KvCache, i: usize, (q, k, v): (&Array, &Array, &Array), pre: Option<&Array>, scale: f32,
+    ) -> Result<(Array, crate::kvcache::KvLayer)> {
+        let fast = self.exec_mode == crate::ExecMode::Fast;
+        if let Some(pre) = pre {
+            cache.attend_dyadic_append(i, pre, q, k, v, scale, self.attn_impl, fast)
+        } else {
+            self.attend_swa(cache, i, q, k, v, scale, fast)
+        }
+    }
+
 }

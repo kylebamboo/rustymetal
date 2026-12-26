@@ -25,6 +25,19 @@ impl DyadicLayerState {
         scale: f32,
         mode: ExecMode,
     ) -> Result<Array> {
+        self.decode_metal(planes, query, position, scale, mode, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_metal(
+        &mut self,
+        planes: (&KvPlane, &KvPlane),
+        query: &Array,
+        position: u32,
+        scale: f32,
+        mode: ExecMode,
+        committed: Option<(&KvPlane, &KvPlane)>,
+    ) -> Result<Array> {
         check_dyadic_mode(mode == ExecMode::Fast)?;
         check_scale(scale)?;
         if self.config.top_k == 0 {
@@ -49,7 +62,12 @@ impl DyadicLayerState {
         let mut post = q.to_vec()?;
         let blocks = rows.k.sealed_len / SEAL_ROWS;
         check_node_count(blocks)?;
-        self.sync(&rows, blocks, false)?;
+        if let Some((k, v)) = committed {
+            let committed = Rows::new(self, k, v, position as usize, Device::Gpu)?;
+            self.sync(&committed, blocks, false)?;
+        } else {
+            self.sync(&rows, blocks, false)?;
+        }
         let k = self.config.top_k.min(blocks);
         let selected: Vec<_> = post
             .chunks_exact(dim * (heads / hkv))
@@ -118,7 +136,11 @@ impl DyadicLayerState {
         };
         let out =
             Array::op(Prim::KvSealedAttention(params), query.dtype(), query.shape().to_vec(), Device::Gpu, inputs)?;
-        out.eval()?;
+        // The explicit API completes the command. Model forward returns its
+        // pending result under the enclosing graph-undo transaction.
+        if committed.is_none() {
+            out.eval()?;
+        }
         for (state, ids) in self.routes.iter_mut().zip(&selected) {
             state.record(ids, blocks);
         }

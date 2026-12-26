@@ -314,6 +314,7 @@ impl KvCache {
     /// reads those rows before they are rewritten. If no evaluated store can be found or a
     /// write-back fails, the cache refuses every later forward.
     pub(crate) fn rollback(&mut self, ck: Checkpoint) {
+        self.invalidate_dyadic();
         self.invalidate_logical_views();
         self.len = ck.len;
         self.ring_highwater = ck.ring_highwater;

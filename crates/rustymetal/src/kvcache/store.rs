@@ -478,6 +478,7 @@ impl KvCache {
     /// An empty cache for model `m` in mode `config` (`LlamaModel::new_cache_with`): the mode
     /// validated against the model's head dim and activation dtype.
     pub(crate) fn for_model(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> Result<KvCache> {
+        let dyadic = config.dyadic_sparse.map(|_| tq4::dyadic::DyadicCache::for_model(m, &config)).transpose()?;
         if let Some(q @ KvQuant::Auto) = config.quant {
             q.check(m.config.head_dim).map_err(invalid)?;
         }
@@ -535,7 +536,8 @@ impl KvCache {
             return Err(Error::Unsupported("sealed KV is unavailable for this model geometry or store dtype".into()));
         }
         config.check_activation(m.activation_dtype())?;
-        let (cache, valid) = Self::init_model_layout(m, config);
+        let (mut cache, valid) = Self::init_model_layout(m, config);
+        cache.dyadic = dyadic.map(Box::new);
         if !valid {
             return Err(Error::Unsupported("SWA ring exceeds 2^32-1 rows".into()));
         }

@@ -443,6 +443,7 @@ impl KvCache {
     }
 
     pub(in crate::kvcache) fn rewind_sealed_planes(&mut self, keep: usize) {
+        if keep == 0 { self.invalidate_dyadic(); } else if keep < self.len { self.reset_dyadic_routes(); }
         for (k, v) in self.layers.iter_mut().flatten() {
             if let (KvPlane::Sealed(k), KvPlane::Sealed(v)) = (k, v) {
                 k.rewind_tail(keep);

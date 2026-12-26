@@ -212,6 +212,7 @@ impl Default for KvCacheConfig {
 /// affine Q8/Q4, or SoA `(qs: U32, meta: F16)` planes for TQ4).
 pub struct KvCache {
     config: KvCacheConfig,
+    pub(crate) dyadic: Option<Box<tq4::dyadic::DyadicCache>>,
     layer_layouts: Vec<LayerLayout>,
     // Highest pre-rewind cursor whose writes may still have evicted ring rows.
     ring_highwater: usize,
@@ -282,6 +283,7 @@ impl KvCache {
     pub(crate) fn new(layers: usize, config: KvCacheConfig) -> KvCache {
         KvCache {
             config,
+            dyadic: None,
             layer_layouts: vec![LayerLayout::Full; layers],
             ring_highwater: 0,
             layers: (0..layers).map(|_| None).collect(),
@@ -592,6 +594,7 @@ impl KvCache {
 
     #[allow(clippy::too_many_arguments)]
     fn attend_over_stores(&self, kv_source_layer: u32, q: &Array, kb: &KvPlane, vb: &KvPlane, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
+        self.check_dyadic_forward(fast_attn)?;
         if fast_attn {
             crate::eval::fast_attn::check_t1_logical_endpoint(self.len as u64 + t as u64)?;
         }

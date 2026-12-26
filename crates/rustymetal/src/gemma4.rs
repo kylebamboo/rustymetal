@@ -367,7 +367,6 @@ pub(crate) fn forward_hidden_tapped(
         x = crate::qwen4::mm::splice_rows(model, tokens_in, &x.try_reshape(&[t, c.hidden_size])?)?.try_reshape(&[b, t, c.hidden_size])?;
     }
 
-    // Stage A Per-Layer Embeddings precomputed once before layer 0 (docs/FP_CONTRACT_GEMMA4.md §3.5.1).
     let ple_all = match &g4.ple {
         None => None,
         Some(ple) => {
@@ -391,8 +390,6 @@ pub(crate) fn forward_hidden_tapped(
         rope_swa, rope_glo, unit_v_swa, unit_v_glo, unit_d_f32, inv_sqrt_d, img_spans, long_image, ple_all,
     };
     if tap.is_none() && cache.is_none() && checkpoint {
-        // Per-N-layer activation checkpointing (docs/FP_CONTRACT_GRAD_CHECKPOINT.md §1): each
-        // chunk replays its Gemma 4 layers from the chunk input residual in backward.
         let every = model.checkpoint_every.max(1);
         let mut lo = 0;
         while lo < n {
@@ -463,18 +460,13 @@ pub(crate) fn forward_hidden_tapped(
 #[derive(Clone)]
 pub(crate) struct Gemma4Env {
     b: usize, t: usize, offset: usize, off32: u32, need: usize, end: usize, swa_w: u32, dt: Dtype,
-    /// Call-local Exact-tier override (`hidden_states_at_exact` / `pre_mlp_states_at`): forces
-    /// `MatmulImpl::Exact` and unfused QKV/norm/MoE paths independent of `model.exec_mode`.
+    /// Overrides the model tier for Exact taps.
     force_exact: bool,
     rope_swa: Option<(Array, Array)>, rope_glo: Option<(Array, Array)>,
     unit_v_swa: Array, unit_v_glo: Array, unit_d_f32: Array, inv_sqrt_d: Array,
     img_spans: Vec<(usize, usize)>, long_image: bool, ple_all: Option<Array>,
 }
 
-/// One Gemma 4 decoder layer: SWA / global `k_eq_v` attention, post-attention norm pair, dense
-/// GeGLU branch + optional pre-router MoE branch, output scale, and residual steering hook.
-/// Returns `(x_out, h_mlp)` where `h_mlp` is the normed pre-MLP state `post_attn_norm(u)` used by
-/// the `pre_mlp` tap probes; with `stop_pre_mlp` the FFN branch is skipped.
 #[allow(clippy::too_many_arguments)]
 fn gemma4_layer(
     model: &LlamaModel,
@@ -507,6 +499,8 @@ fn gemma4_layer(
     };
     let is_swa = g4.config.is_swa[i];
     let window = if is_swa { env.swa_w } else { 0 };
+    if let Some(c) = cache { c.check_dyadic_forward(fast)?; }
+    let sparse = !is_swa && env.img_spans.is_empty() && cache.is_some_and(|c| c.dyadic_step(t));
     let (cos, sin) = if is_swa {
         env.rope_swa.as_ref().ok_or_else(|| Error::Internal("missing SWA RoPE tables".into()))?
     } else {
@@ -518,16 +512,21 @@ fn gemma4_layer(
     let o = if is_shared {
         let q_only = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q)])?;
         let [yq] = q_only.as_slice() else { return Err(Error::Internal("shared-KV q yields one output".into())) };
-        let q = yq.try_gemma4_q_norm_rope(fast, &q_norm.weight, q_norm.eps, cos, sin, b, t, c.num_heads, hd)?;
+        let pre = sparse.then(|| yq.try_gemma4_pre_rope(&q_norm.weight, q_norm.eps, [b,t,c.num_heads,hd])).transpose()?;
+        let q = match &pre {
+            Some(p) => p.try_rope(cos, sin, false)?,
+            None => yq.try_gemma4_q_norm_rope(fast, &q_norm.weight, q_norm.eps, cos, sin, b, t, c.num_heads, hd)?,
+        };
         let donor = g4.topology.kv_slot[i];
         let (kb, vb) = new_kv.get(donor).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("Gemma 4 missing donor KV slot {donor} for shared layer {i}")))?;
-        match cache {
-            None => { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_noncausal(AttnImpl::Exact.attend(&q, ka, va, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, ka, va, &env.img_spans, offset, window)? }
-            Some(ca) if env.long_image && ca.slot_layout(donor).ring > 0 => {
+        match (cache, pre) {
+            (Some(ca), Some(p)) => ca.attend_dyadic_shared(donor, i, &p, &q, (kb, vb), 1.0, model.attn_impl, fast)?,
+            (None, _) => { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_noncausal(AttnImpl::Exact.attend(&q, ka, va, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, ka, va, &env.img_spans, offset, window)? }
+            (Some(ca), _) if env.long_image && ca.slot_layout(donor).ring > 0 => {
                 let (k, v) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?;
                 attend_long_image(model, env, &q, k, v, window)?
             }
-            Some(ca) => {
+            (Some(ca), _) => {
                 let o = ca.attend_readonly(donor as u32, &q, kb, vb, t, 1.0, window, model.attn_impl, fast)?;
                 if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_from_cache(o, &q, ka, va, ca, donor, env, window)? }
             }
@@ -544,7 +543,7 @@ fn gemma4_layer(
         };
         let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
         let unit_v = if is_swa { &env.unit_v_swa } else { &env.unit_v_glo };
-        let (q, k, v) = yq.try_gemma4_qkv_norm_rope(fast, &yk, &yv, &q_norm.weight, &k_norm.weight, unit_v, cos, sin, (b, t, c.num_heads, hkv, hd), (q_norm.eps, k_norm.eps, c.rms_norm_eps))?;
+        let (q, k, v, pre) = yq.try_gemma4_qkv_norm_rope_pre((fast, sparse), &yk, &yv, &q_norm.weight, &k_norm.weight, unit_v, cos, sin, (b, t, c.num_heads, hkv, hd), (q_norm.eps, k_norm.eps, c.rms_norm_eps))?;
         match cache {
             None => {
                 let o = image_rows_noncausal(AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, &k, &v, &env.img_spans, offset, window)?;
@@ -552,7 +551,6 @@ fn gemma4_layer(
                 o
             }
             Some(ca) if env.long_image && ca.slot_layout(i).ring > 0 => {
-                // Keep the whole image available to this layer and every consumer of its donor slot.
                 let start = (offset + 1).saturating_sub(window as usize) & !255;
                 let gather = |old: Option<&Array>, new: &Array| -> Result<Array> {
                     let new = ca.store_rows(new)?;
@@ -569,7 +567,10 @@ fn gemma4_layer(
                 o
             }
             Some(ca) => {
-                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, fast)?;
+                let (o, kv) = match pre {
+                    Some(p) => ca.attend_dyadic_append(i, &p, &q, &k, &v, 1.0, model.attn_impl, fast),
+                    None => ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, fast),
+                }?;
                 let o = if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(&kv.0, &kv.1)?; image_rows_from_cache(o, &q, ka, va, ca, i, env, window)? };
                 new_kv.push(Some(kv));
                 o

@@ -60,10 +60,7 @@ pub fn validate_tq4_protect_flag(explicit: bool, quant: Option<KvQuant>) -> Resu
 
 /// Fail-closed guard for draft-model and MTP cache constructors on `Tq4`/`TqK8V4`.
 pub(crate) fn reject_tq4_draft_or_mtp(cfg: &KvCacheConfig) -> Result<()> {
-    if cfg
-        .quant
-        .is_some_and(|q| q.is_tq4() || q.is_sealed() || q == KvQuant::Auto)
-    {
+    if cfg.dyadic_sparse.is_some() || cfg.quant.is_some_and(|q| q.is_tq4() || q.is_sealed() || q == KvQuant::Auto) {
         return Err(invalid(ERR_DRAFT_MTP_TQ4.into()));
     }
     Ok(())

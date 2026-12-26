@@ -1,9 +1,12 @@
 //! CPU reference for sparse attention over committed sealed KV planes.
 
 mod attention;
+mod cache;
 pub(super) mod metal_ops;
 #[cfg(test)]
 mod metal_tests;
+#[cfg(test)]
+mod model_tests;
 mod moments;
 mod routing;
 #[cfg(test)]
@@ -15,6 +18,7 @@ use routing::{LruRouteState, SignSketchTable};
 use std::mem::size_of;
 
 pub use attention::DyadicRope;
+pub(crate) use cache::DyadicCache;
 use moments::DyadicSummaryNode;
 
 /// Per-layer sparse decode settings. A zero budget uses only summaries for sealed rows.

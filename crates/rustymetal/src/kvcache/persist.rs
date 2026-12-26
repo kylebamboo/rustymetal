@@ -666,7 +666,7 @@ impl KvCache {
             })
             .collect::<Result<_>>()?;
         let out = KvCache {
-            config: self.config,
+            config: self.config, dyadic: None,
             layer_layouts: self.layer_layouts.clone(),
             ring_highwater: self.ring_highwater,
             layers,

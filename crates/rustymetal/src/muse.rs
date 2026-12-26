@@ -320,6 +320,8 @@ fn muse_layer(
 
     let is_swa = mu.config.is_swa[i];
     let window = if is_swa { env.swa_w } else { 0 };
+    if let Some(c) = cache { c.check_dyadic_forward(fast_mode)?; }
+    let sparse = !is_swa && cache.is_some_and(|c| c.dyadic_step(t));
     if is_swa
         && let Some((cos, sin)) = &env.rope_tables
     {
@@ -341,7 +343,7 @@ fn muse_layer(
     };
     // One-row decode in the Fast tier: the gate folds into the split-K reduce (`FastFlashDecodeGated`)
     let folded = match (cache, &g_raw) {
-        (Some(ca), Some(g)) if fast_mode && b == 1 && t == 1 && g.dtype() == q.dtype() => {
+        (Some(ca), Some(g)) if fast_mode && !sparse && b == 1 && t == 1 && g.dtype() == q.dtype() => {
             ca.attend_gated_decode(i, &q, &k, &v, env.scale, window, model.attn_impl, g)?
         }
         _ => None,
@@ -353,7 +355,11 @@ fn muse_layer(
         let o = match cache {
             None => AttnImpl::Exact.attend(&q, &k, &v, env.scale, AttnMask::Causal { offset: env.off32, window })?,
             Some(ca) => {
-                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, env.scale, window, model.attn_impl, fast_mode)?;
+                let (o, kv) = if sparse {
+                    ca.attend_dyadic_append(i, &q, &q, &k, &v, env.scale, model.attn_impl, fast_mode)
+                } else {
+                    ca.attend_window_mode(i, &q, &k, &v, env.scale, window, model.attn_impl, fast_mode)
+                }?;
                 new_kv.push(Some(kv));
                 o
             }

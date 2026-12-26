@@ -394,10 +394,8 @@ impl LlamaModel {
         out
     }
 
-    /// `forward`, as a call of its own or as one chunk of a chunked call ([`Call`]).
     fn forward_in(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, call: Call) -> Result<Array> {
         let t = tokens.len();
-        // a chunk is never re-chunked (one that keeps an image whole may exceed the chunk size)
         if let Some(c) = cache.forward_chunk()
             && t > c
             && matches!(call, Call::Own)
@@ -513,7 +511,6 @@ impl LlamaModel {
     }
 
     /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns
-    /// [b·T, hidden]. `rope_len`: dynamic NTK's L (default: offset + T).
     fn hidden(&self, tokens: &[u32], b: usize, cache: Option<&mut KvCache>, rope_len: Option<u64>) -> Result<Array> {
         self.hidden_with_pad(tokens, b, cache, rope_len, None)
     }
@@ -539,6 +536,7 @@ impl LlamaModel {
         {
             return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.num_layers(), self.cache_layers())));
         }
+        if let Some(c) = &cache { c.check_dyadic_forward(self.exec_mode == crate::ExecMode::Fast)?; }
         self.check_active_adapter()?;
         if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len, pad_mask)? {
             return Ok(out);
@@ -641,7 +639,6 @@ impl LlamaModel {
             };
             let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, self.effective_matmul())?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
             let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
-            // gated attention: per head [query | gate]
             let (yq, gate) = if a.output_gate {
                 let qg = yq.try_reshape(&[b, t, c.num_heads, 2 * c.head_dim])?;
                 let gate = qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
@@ -650,7 +647,7 @@ impl LlamaModel {
                 (yq.clone(), None)
             };
             let yq = &yq;
-            let (q, k, v) = if self.exec_mode == crate::ExecMode::Fast
+            let (q, k, v, pre) = if self.exec_mode == crate::ExecMode::Fast
                 && dev == Device::Gpu
                 && !a.output_gate
                 && q_temp.is_none()
@@ -659,18 +656,20 @@ impl LlamaModel {
                     true, yk, yv, &qn.weight, &kn.weight, &cos, &sin, c.head_dim, (qn.eps, kn.eps, 0.0), false, false,
                 )?
             {
-                qkv_out
+                (qkv_out.0, qkv_out.1, qkv_out.2, None)
             } else {
                 let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
                     let y = y.try_reshape(&[b, t, n, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
                     match norm { Some(nm) => nm.forward(&y), None => Ok(y) }
                 };
-                let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
-                let q = match &q_temp { Some(ts) => q.try_binary(ts, crate::BinaryOp::Mul)?, None => q };
+                let q = heads(yq, c.num_heads, &a.q_norm)?;
+                let temp = |q: Array| match &q_temp { Some(ts) => q.try_binary(ts, crate::BinaryOp::Mul), None => Ok(q) };
+                let pre = cache.dyadic_step(t).then(|| temp(q.clone())).transpose()?;
+                let q = temp(q.try_rope(&cos, &sin, false)?)?;
                 let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
-                (q, k, heads(yv, c.num_kv_heads, &None)?)
+                (q, k, heads(yv, c.num_kv_heads, &None)?, pre)
             };
-            let (o, kv) = self.attend_swa(cache, i, &q, &k, &v, scale, self.exec_mode == crate::ExecMode::Fast)?;
+            let (o, kv) = self.attend_swa_pre(cache, i, (&q, &k, &v), pre.as_ref(), scale)?;
             new_kv.push(Some(kv));
             new_lin.push(None);
             for dst in &mut spec_lin { dst.push(None); }

@@ -323,11 +323,11 @@ impl Array {
             .try_rope(cos, sin, false)
     }
 
-    /// Gemma 4 non-shared layer Q/K/V helper (`q_norm` + `k_norm` + unit `v_norm` + `RoPE` + transpose).
+    /// Gemma 4 donor-layer Q/K/V with optional pre-RoPE query capture for sparse decode.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_gemma4_qkv_norm_rope(
+    pub(crate) fn try_gemma4_qkv_norm_rope_pre(
         &self,
-        fast: bool,
+        (fast, sparse): (bool, bool),
         yk: &Array,
         yv: &Array,
         q_norm_w: &Array,
@@ -337,24 +337,28 @@ impl Array {
         sin: &Array,
         (b, t, num_heads, hkv, hd): (usize, usize, usize, usize, usize),
         eps: (f32, f32, f32),
-    ) -> Result<(Array, Array, Array)> {
-        if let Some(qkv) = self.try_fast_qkv_rms_norm_rope_if_eligible(
+    ) -> Result<(Array, Array, Array, Option<Array>)> {
+        if !sparse && let Some((q, k, v)) = self.try_fast_qkv_rms_norm_rope_if_eligible(
             fast, yk, yv, q_norm_w, k_norm_w, cos, sin, hd, eps, false, true,
         )? {
-            return Ok(qkv);
+            return Ok((q, k, v, None));
         }
-        let q = rms_norm_with_w(&self.try_reshape(&[b, t, num_heads, hd])?, q_norm_w, eps.0)?
-            .try_transpose(&[0, 2, 1, 3])?
-            .try_rope(cos, sin, false)?;
+        let q = self.try_gemma4_pre_rope(q_norm_w, eps.0, [b, t, num_heads, hd])?;
+        let pre = sparse.then(|| q.clone());
+        let q = q.try_rope(cos, sin, false)?;
         let k = rms_norm_with_w(&yk.try_reshape(&[b, t, hkv, hd])?, k_norm_w, eps.1)?
             .try_transpose(&[0, 2, 1, 3])?
             .try_rope(cos, sin, false)?;
-        let v = yv
-            .try_reshape(&[b, t, hkv, hd])?
-            .try_rms_norm(unit_v, eps.2)?
-            .try_transpose(&[0, 2, 1, 3])?;
-        Ok((q, k, v))
+        let v = yv.try_reshape(&[b, t, hkv, hd])?.try_rms_norm(unit_v, eps.2)?.try_transpose(&[0, 2, 1, 3])?;
+        Ok((q, k, v, pre))
     }
+
+    /// Normalized Gemma 4 query in head-major order.
+    pub(crate) fn try_gemma4_pre_rope(&self, w: &Array, eps: f32, shape: [usize; 4]) -> Result<Array> {
+        rms_norm_with_w(&self.try_reshape(&shape)?, w, eps)?.try_transpose(&[0, 2, 1, 3])
+    }
+
+
 }
 
 /// Encode `Prim::FastQkvRmsNormRope` on GPU via `t1_qkv_rms_norm_rope_<dt>_<wt>` (1 simdgroup = 32
