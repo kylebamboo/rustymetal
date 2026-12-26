@@ -59,8 +59,8 @@ pub(super) fn select_piggyback_prefill(
         let act = slot.active.as_ref()?;
         if act.job.needs_slot_step()
             || (allow_prefix_reuse && act.job.cache_prompt && act.job.media.is_empty()
-                && act.job.cache.reasoning.as_ref().and_then(|turn| turn.anchor)
-                    .is_some_and(|anchor| act.prefill_pos < anchor || anchor == 0 && act.prefill_pos == 0))
+                && act.job.cache.reasoning.as_ref()
+                    .is_some_and(|turn| turn.needs_rewind_checkpoint(act.prefill_pos)))
         {
             return None;
         }

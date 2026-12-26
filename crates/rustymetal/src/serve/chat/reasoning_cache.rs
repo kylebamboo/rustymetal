@@ -327,14 +327,17 @@ fn historical_turn(
 
     // Isolate the transport framing of a trailing user message independently of the
     // assistant. A valid alternating-role template can reject two consecutive users.
-    let suffix = |prior: &[Value]| -> Option<String> {
-        let before = render_with_msgs(tmpl, base, prior, false).ok()?;
-        let mut after = prior.to_vec();
+    let prior_rendered = render_with_msgs(tmpl, base, prior, false).ok()?;
+    let suffix = |messages: &[Value], before: &str| -> Option<String> {
+        let mut after = messages.to_vec();
         after.push(user.clone());
         let after = render_with_msgs(tmpl, base, &after, false).ok()?;
-        after.strip_prefix(&before).filter(|s| s.contains(USER_PROBE)).map(str::to_owned)
+        after.strip_prefix(before).filter(|s| s.contains(USER_PROBE)).map(str::to_owned)
     };
-    let user_suffix = suffix(prior).or_else(|| suffix(&[]));
+    let user_suffix = suffix(prior, &prior_rendered).or_else(|| {
+        let empty = render_with_msgs(tmpl, base, &[], false).ok()?;
+        suffix(&[], &empty)
+    });
     history.push(assistant(""));
     history.push(user);
     let continued = render_with_msgs(tmpl, base, &history, false).ok()?;
@@ -344,6 +347,11 @@ fn historical_turn(
             continued.strip_prefix(&last).filter(|s| s.contains(USER_PROBE))?;
             Some(last)
         })?;
+    // A continuation probe can rewrite earlier turns (e.g. Qwen's last_query_index).
+    // Replaying from the resulting divergence would rewind into the active tool loop.
+    if !clean.starts_with(&prior_rendered) {
+        return None;
+    }
 
     if let Some(call) = calls.last() {
         const TOOL_PROBE: &str = "rustymetal-tool-continuation";
@@ -491,6 +499,10 @@ impl ReasoningTurn {
             tool_seen: false,
             overflowed: false,
         }
+    }
+
+    pub(in crate::serve) fn needs_rewind_checkpoint(&self, prefill_pos: usize) -> bool {
+        self.rewind.is_none() && self.anchor.is_some_and(|anchor| prefill_pos <= anchor)
     }
 
     pub(in crate::serve) fn observe(&mut self, reasoning: &str, content: &str, tool_call: bool) {

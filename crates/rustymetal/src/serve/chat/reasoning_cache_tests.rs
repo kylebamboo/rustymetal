@@ -81,21 +81,24 @@ fn byte_tokenizer() -> Tokenizer {
     Tokenizer::from_json(&root).unwrap()
 }
 
+// Qwen 3/3.5's last_query_index branch. The assistant immediately after the
+// last real user keeps its think frame even when reasoning_content is absent.
+const QWEN_HISTORY: &str = concat!(
+    "{%- set ns = namespace(last_query_index=-1) -%}",
+    "{%- for m in messages -%}{%- if m.role == 'user' -%}",
+    "{%- set ns.last_query_index = loop.index0 -%}{%- endif -%}{%- endfor -%}",
+    "{%- for m in messages -%}<|im_start|>{{ m.role }}{{ '\n' }}",
+    "{%- if m.role == 'assistant' and loop.index0 > ns.last_query_index -%}",
+    "<think>{{ '\n' }}{{ m.reasoning_content or '' }}</think>{{ '\n\n' }}",
+    "{%- endif -%}{{ m.content }}",
+    "{%- for c in m.tool_calls -%}<tool_call>{{ c.function.name }}</tool_call>{%- endfor -%}",
+    "<|im_end|>{{ '\n' }}{%- endfor -%}",
+    "{%- if add_generation_prompt -%}<|im_start|>assistant{{ '\n' }}<think>{{ '\n' }}{%- endif -%}",
+);
+
 #[test]
 fn reasoning_anchor_is_the_first_divergent_token_for_each_thought_protocol() {
     use crate::tokenizer::jinja::presets::{PRESET_DEEPSEEK_R1, PRESET_GEMMA4};
-    // Qwen 3/3.5's last_query_index branch. The assistant immediately after the
-    // last real user keeps its think frame even when reasoning_content is absent.
-    const QWEN_HISTORY: &str = concat!(
-        "{%- set ns = namespace(last_query_index=-1) -%}",
-        "{%- for m in messages -%}{%- if m.role == 'user' -%}",
-        "{%- set ns.last_query_index = loop.index0 -%}{%- endif -%}{%- endfor -%}",
-        "{%- for m in messages -%}<|im_start|>{{ m.role }}{{ '\n' }}",
-        "{%- if m.role == 'assistant' and loop.index0 > ns.last_query_index -%}",
-        "<think>{{ '\n' }}{{ m.reasoning_content or '' }}</think>{{ '\n\n' }}",
-        "{%- endif -%}{{ m.content }}<|im_end|>{{ '\n' }}{%- endfor -%}",
-        "{%- if add_generation_prompt -%}<|im_start|>assistant{{ '\n' }}<think>{{ '\n' }}{%- endif -%}",
-    );
     // Inkling 2's historical strip and its generation-only thinking opener.
     const INKLING_STRIP: &str = concat!(
         "{%- for m in messages -%}",
@@ -144,6 +147,35 @@ fn reasoning_anchor_is_the_first_divergent_token_for_each_thought_protocol() {
         assert!(next.starts_with(&clean), "{opener}: {}", tok.decode(&clean, false).unwrap());
         assert_eq!(&prompt[..anchor], &clean[..anchor], "{opener}");
     }
+}
+
+#[test]
+fn qwen_multistep_tool_loop_uses_rehydrate_when_history_changes() {
+    let tok = byte_tokenizer();
+    let tpl = ChatTemplate::parse(QWEN_HISTORY).unwrap();
+    let base = HashMap::new();
+    let call = ParsedToolCall { id: "call-1".into(), name: "read".into(), arguments_json: "{}".into() };
+    let prior = vec![
+        message("user", "question", "", Vec::new()),
+        message("assistant", "", "first thought", vec![jinja_call(&call, false)]),
+        message("tool", "first result", "", Vec::new()),
+    ];
+    let live = render_with_msgs(&tpl, &base, &prior, true).unwrap();
+    assert!(live.contains("<think>\nfirst thought</think>"));
+    assert!(live.contains("<tool_call>read</tool_call>"));
+    let prompt = encode_rendered_cached(&tok, &live).unwrap();
+    let state = ReasoningState::default();
+    let mut turn = state.plan(
+        ReasoningCachePolicy::Excise, &tok, &tpl, base, prior, &prompt, false, None,
+    ).unwrap();
+    assert!(turn.anchor.is_none());
+    turn.observe("second thought", "answer", false);
+    assert!(turn.clean_tokens(&tok, &[]).is_none());
+    turn.remember(&[]);
+    assert_eq!(
+        state.cache.get(turn.prefix, visible_hash("answer", [])).as_deref(),
+        Some("second thought"),
+    );
 }
 
 #[test]
@@ -213,7 +245,7 @@ fn reasoning_jobs_batch_decode_and_publish_clean_cache_before_done() -> Result<(
     let sched = SharedScheduler::new(
         "test".into(), 64, 2, 8, false, None, false, crate::ExecMode::Exact, render,
     );
-    let ctx = EngineCtx::new(
+    let mut ctx = EngineCtx::new(
         &model, &tok, &sched, Default::default(), 8, ServeProfile::Auto, None, 0, 0.0, 0.0,
     )?;
     let mut state = EngineState::new(&ctx)?;
@@ -237,7 +269,22 @@ fn reasoning_jobs_batch_decode_and_publish_clean_cache_before_done() -> Result<(
         receivers.push((rx, expected));
     }
     run_admit_phase(&ctx, &mut state, Vec::new(), jobs);
-    for _ in 0..4 {
+    // Reach the anchor without a rewind checkpoint, as when prefill resumes at that boundary.
+    let rewind_ring = ctx.rewind_ring;
+    ctx.rewind_ring.cap = 0;
+    assert!(step_one_prefill(&ctx, &mut state, None) > 0);
+    ctx.rewind_ring = rewind_ring;
+    let at_anchor = state.slots.iter().position(|slot| slot.active.as_ref().is_some_and(|act| {
+        act.prefill_pos == 3
+            && act.job.cache.reasoning.as_ref().is_some_and(|turn| turn.rewind.is_none())
+    })).unwrap();
+    let mut fallback = vec![at_anchor];
+    assert!(crate::serve::batch_prefill::select_piggyback_prefill(
+        &model, ctx.chunk_policy, 0, 1, false, ctx.allow_prefix_reuse, &mut state.radix,
+        state.clock, &mut state.slots, &mut fallback,
+    ).is_none());
+    assert_eq!(fallback, [at_anchor]);
+    for _ in 0..3 {
         assert!(step_one_prefill(&ctx, &mut state, None) > 0);
     }
     assert!(state.slots.iter().all(|slot| slot.active.as_ref().is_some_and(|act| {
