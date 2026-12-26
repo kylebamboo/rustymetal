@@ -74,7 +74,7 @@ impl LlamaModel {
         }
         if b == 1 {
             let last_only = all_rows_per_slot.is_some_and(|f| !f[0]);
-            return if capture_spec_steps {
+            return if capture_spec_steps && !(caches[0].is_sealed() && last_only) {
                 caches[0].forward_speculative_with_last_only(self, slot_tokens[0], last_only)
             } else {
                 self.forward(slot_tokens[0], caches[0], last_only)

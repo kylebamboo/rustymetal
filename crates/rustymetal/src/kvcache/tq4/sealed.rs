@@ -515,6 +515,9 @@ impl KvCache {
                 verify_rows.len()
             )));
         }
+        if !caches.iter().any(|c| c.is_sealed()) {
+            return run(caches);
+        }
         for (cache, &rows) in caches.iter().zip(verify_rows) {
             if rows > SEALED_VERIFY_MAX_ROWS && cache.is_sealed() {
                 return Err(Error::Unsupported(ERR_SEALED_VERIFY.into()));

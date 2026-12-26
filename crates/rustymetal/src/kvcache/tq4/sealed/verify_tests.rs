@@ -333,6 +333,18 @@ fn sealed_verify_cleanup_on_error_unwind_and_draft_cap() -> Result<()> {
     assert!(batch_panic.is_err());
     assert!(!c0.in_spec_verify && !c1.in_spec_verify);
 
+    // Unsealed batch fast-path: skips sealed-verify guards and never arms `in_spec_verify`.
+    let mut u0 = KvCache::new(1, KvCacheConfig::default());
+    let mut u1 = KvCache::new(1, KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() });
+    let ran = {
+        let mut caches = [&mut u0, &mut u1];
+        KvCache::try_with_sealed_verify_batch(&mut caches, &[20, 0], |caches| {
+            assert!(!caches[0].in_spec_verify && !caches[1].in_spec_verify);
+            Ok(true)
+        })?
+    };
+    assert!(ran && !u0.in_spec_verify && !u1.in_spec_verify);
+
     Ok(())
 }
 
@@ -386,5 +398,29 @@ fn sealed_batch_mixed_spec_and_long_non_spec_slot_zero_ulp() -> Result<()> {
     roots.push(&r1_last);
     crate::eval(&roots)?;
     assert_eq!(out.try_slice(0, 11, 12)?.to_bits()?, r1_last.to_bits()?);
+    assert_eq!(sealed_cursor(&c1), sealed_cursor(&r1));
+
+    // B == 1 regression: direct single-slot call (or 1-slot adapter group in multi-adapter
+    // `serve` chunks) with `capture_spec_steps = true` and `all_rows = [false]` must skip
+    // `with_sealed_verify` so `> 16`-token forced runs succeed with 0-ULP parity and normal sealing.
+    let mut c_single = new_sealed_cache(&model, KvQuant::SealedTq4)?;
+    let p_single = model.forward(&prefix1, &mut c_single, true)?;
+    let mut roots = c_single.arrays();
+    roots.push(&p_single);
+    crate::eval(&roots)?;
+    let out_single = model.forward_batch_tokens_selected(
+        &[forced_toks.as_slice()],
+        &mut [&mut c_single],
+        true,
+        &[false],
+    )?;
+    assert!(!c_single.in_spec_verify);
+    let mut roots = c_single.arrays();
+    roots.push(&out_single);
+    crate::eval(&roots)?;
+    assert_eq!(out_single.shape(), &[1, 96]);
+    assert_eq!(out_single.to_bits()?, r1_last.to_bits()?);
+    assert_eq!(sealed_cursor(&c_single), sealed_cursor(&r1));
+    assert_eq!(sealed_cursor(&c_single), (2 * SEAL_ROWS, 12));
     Ok(())
 }

@@ -467,9 +467,10 @@ impl GroupBatch<'_> {
         for &i in g {
             sub.push(free[i].take().ok_or_else(|| Error::Internal("slot in two adapter groups".into()))?);
         }
+        let group_capture_spec = self.capture_spec_steps && flags.iter().any(|&f| f);
         let out = {
             let _g = adapter.override_guard();
-            self.model.forward_batch_tokens_selected(&toks, &mut sub, self.capture_spec_steps, &flags)?
+            self.model.forward_batch_tokens_selected(&toks, &mut sub, group_capture_spec, &flags)?
         };
         let mut off = 0usize;
         for &i in g {
