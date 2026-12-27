@@ -90,3 +90,48 @@ pub(super) fn resolve_contiguous_kv_and_slots(
     cfg.slots = auto.slots;
     Ok(())
 }
+
+/// Complete contiguous-KV startup checks, memory budgeting, load summary, and GPU warmup.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_contiguous_startup(
+    model: &rustymetal::nn::LlamaModel,
+    cfg: &mut rustymetal::serve::ServeConfig,
+    path: &std::path::Path,
+    weight_bytes: usize,
+    sparse_kv: bool,
+    slots_auto: bool,
+    tq4_protect_explicit: bool,
+    elapsed: std::time::Duration,
+) -> rustymetal::Result<()> {
+    resolve_contiguous_kv_and_slots(
+        model, cfg, path, weight_bytes as u64, sparse_kv, slots_auto, tq4_protect_explicit,
+    )?;
+    let _ = model.new_cache_with(cfg.kv_config)?;
+    let est = model.kv_estimate(
+        cfg.prefill_chunk.min(cfg.ctx_size),
+        cfg.ctx_size,
+        &cfg.kv_config,
+        rustymetal::kvcache::KvUse::MultiTurn,
+    );
+    if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+        return Err(rustymetal::Error::Unsupported(
+            "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
+        ));
+    }
+    let other_slots_kv = est.bytes.saturating_mul(cfg.slots.saturating_sub(1));
+    rustymetal::kvcache::check_memory(weight_bytes.saturating_add(other_slots_kv), &est)?;
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    eprintln!(
+        "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, per-slot KV @ {} ctx = {:.2} GiB x {} slots)",
+        path.display(),
+        elapsed,
+        model.config.num_layers,
+        model.device,
+        weight_bytes as f64 / gib,
+        cfg.ctx_size,
+        est.bytes as f64 / gib,
+        cfg.slots,
+    );
+    super::cli::warm_gpu_pipelines(model, cfg);
+    Ok(())
+}

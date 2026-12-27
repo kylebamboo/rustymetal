@@ -676,34 +676,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     } else if cfg.paged_kv {
         cli::check_paged_startup(&model, &mut cfg, path, tq4_protect_explicit, weight_bytes as u64, explicit.slots_auto, t0.elapsed())?;
     } else {
-        args::resolve_contiguous_kv_and_slots(
-            &model, &mut cfg, path, weight_bytes as u64, sparse_kv, explicit.slots_auto, tq4_protect_explicit,
+        args::check_contiguous_startup(
+            &model, &mut cfg, path, weight_bytes, sparse_kv, explicit.slots_auto, tq4_protect_explicit, t0.elapsed(),
         )?;
-        let _ = model.new_cache_with(cfg.kv_config)?;
-        let est = model.kv_estimate(
-            cfg.prefill_chunk.min(cfg.ctx_size), cfg.ctx_size, &cfg.kv_config,
-            rustymetal::kvcache::KvUse::MultiTurn,
-        );
-        if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
-            return Err(Error::Unsupported(
-                "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
-            ));
-        }
-        let other_slots_kv = est.bytes.saturating_mul(cfg.slots.saturating_sub(1));
-        rustymetal::kvcache::check_memory(weight_bytes.saturating_add(other_slots_kv), &est)?;
-        eprintln!(
-            "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, per-slot KV @ {} ctx = {:.2} GiB x {} slots)",
-            path.display(),
-            t0.elapsed(),
-            model.config.num_layers,
-            device,
-            weight_gib,
-            cfg.ctx_size,
-            est.bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            cfg.slots
-        );
-
-        cli::warm_gpu_pipelines(&model, &cfg);
     }
 
     let local_addr = loading.local_addr();
