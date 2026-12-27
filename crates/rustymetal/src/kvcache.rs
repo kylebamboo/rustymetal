@@ -59,7 +59,7 @@ pub(crate) use shift::context_shift_unsupported;
 #[cfg(test)]
 pub(crate) use shift::tests::tiny_shift_model;
 pub mod pool;
-pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedBatchWriteTx, PagedKvPool, PagedSeq, PagedSeqView, PagedWriteTx, SeqBlocks, SlotQkv};
+pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedBatchWriteTx, PagedKvPool, PagedPoolGeometry, PagedSeq, PagedSeqView, PagedWriteTx, SeqBlocks, SlotQkv, SwaLayerSpec};
 pub(crate) use ops::run_cpu;
 pub(crate) mod store;
 pub mod topology;

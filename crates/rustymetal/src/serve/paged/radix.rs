@@ -188,7 +188,79 @@ impl PagedRadixCache {
     ) -> Option<Weak<()>> {
         self.entries
             .iter()
-            .find(|e| &e.lora == lora && common_prefix_len(&e.tokens, tokens) == tokens.len())
+            .find(|e| {
+                &e.lora == lora
+                    && e.seq.reusable_prefix(common_prefix_len(&e.tokens, tokens)) == tokens.len()
+            })
             .map(|e| Arc::downgrade(&e.lifetime))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kvcache::{KvCacheConfig, PagedKvPool};
+    use crate::linear::LinearState;
+    use crate::{Array, Device, Dtype};
+
+    #[test]
+    fn paged_radix_recurrent_seq_only_hits_exact_anchor() {
+        let mut pool = PagedKvPool::new(1, 4, 1, 4, 8, Dtype::F32, Device::Cpu).unwrap();
+        let mut seq = pool.new_seq();
+        let k = Array::from_slice(&[0.1f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
+        let v = Array::from_slice(&[0.2f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
+        {
+            let mut tx = pool.begin_append(&mut seq, 4).unwrap();
+            tx.write_layer(0, &k, &v).unwrap();
+            tx.commit().unwrap();
+        }
+        let conv = Array::from_slice(&[1.0f32; 8], &[1, 2, 4], Device::Cpu).unwrap();
+        let s = Array::from_slice(&[2.0f32; 4], &[1, 1, 2, 2], Device::Cpu).unwrap();
+        crate::eval(&[&conv, &s]).unwrap();
+        let conv_bits = conv.to_bits().unwrap();
+        let s_bits = s.to_bits().unwrap();
+        seq.linear = Some(vec![Some(LinearState { conv, s })]);
+
+        let lora = AdapterSetKey::default();
+        let mut radix = PagedRadixCache::new(2, Some(4));
+        radix.insert(vec![10, 20, 30, 40], seq, 1, &lora);
+
+        // Partial prefix (len 2 or 3 < 4) must NOT hit or fork recurrent state.
+        assert_eq!(radix.best_prefix_len(&[10, 20, 99, 100], 3, &lora), 0);
+        assert!(radix.lookup_fork(&[10, 20, 30, 99], 3, 2, &lora).is_none());
+        assert!(radix.weak_prefix(&[10, 20], &lora).is_none());
+
+        // Exact anchor hit (len == 4 <= max_reuse) forks cleanly with identical LinearState.
+        assert_eq!(radix.best_prefix_len(&[10, 20, 30, 40, 50], 4, &lora), 4);
+        assert!(radix.weak_prefix(&[10, 20, 30, 40], &lora).is_some());
+        let (matched, forked) = radix.lookup_fork(&[10, 20, 30, 40, 50], 4, 3, &lora).unwrap();
+        assert_eq!(matched, 4);
+        assert!(forked.has_recurrent_state());
+        let st = forked.linear_state(0).unwrap();
+        assert_eq!(st.conv.to_bits().unwrap(), conv_bits);
+        assert_eq!(st.s.to_bits().unwrap(), s_bits);
+    }
+
+    #[test]
+    fn estimate_path_paged_kv_bytes_compacts_qwen35_and_includes_recurrent() {
+        let dir = std::env::temp_dir().join(format!("rmx-est-qwen35-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let hybrid_cfg = r#"{"architectures":["Qwen3_5ForConditionalGeneration"],"model_type":"qwen3_5","tie_word_embeddings":true,
+            "torch_dtype":"bfloat16","text_config":{"model_type":"qwen3_5_text","hidden_size":64,"num_hidden_layers":8,
+            "num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"intermediate_size":128,"vocab_size":64,
+            "rms_norm_eps":1e-6,"attn_output_gate":true,"full_attention_interval":4,
+            "layer_types":["linear_attention","linear_attention","linear_attention","full_attention",
+                           "linear_attention","linear_attention","linear_attention","full_attention"],
+            "linear_conv_kernel_dim":4,"linear_key_head_dim":32,"linear_num_key_heads":2,
+            "linear_num_value_heads":4,"linear_value_head_dim":8,"tie_word_embeddings":true,
+            "rope_parameters":{"rope_type":"default","rope_theta":1000000.0,"partial_rotary_factor":0.5}}}"#;
+        std::fs::write(dir.join("config.json"), hybrid_cfg).unwrap();
+        let kv = KvCacheConfig::default();
+        let est_hybrid = crate::serve::paged::estimate_path_paged_kv_bytes(&dir, 512, 2, &kv, true).unwrap();
+        let est_pool_2l = PagedKvPool::estimate_bucketed_bytes(2, 4, 2, 256, 64, Dtype::BF16, None, true) as u64;
+        let est_pool_8l = PagedKvPool::estimate_bucketed_bytes(8, 4, 2, 256, 64, Dtype::BF16, None, true) as u64;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(est_hybrid > est_pool_2l, "hybrid path estimate must include per-slot/radix recurrent bytes");
+        assert!(est_hybrid < est_pool_8l, "3:1 hybrid path estimate must be compacted vs 8-layer pool");
     }
 }

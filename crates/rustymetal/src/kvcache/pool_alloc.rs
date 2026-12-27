@@ -1,8 +1,14 @@
 //! Reference-counted physical block allocator and RAII [`PagedSeq`] for [`super::PagedKvPool`].
 
+use crate::linear::LinearState;
 use crate::{Error, Result};
 use super::tq4::paged_sealed::{self, seal_tx::RawLayer};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+const ERR_RECURRENT_TRUNCATE: &str =
+    "paged_kv: cannot truncate recurrent PagedSeq to intermediate prefix";
+const ERR_RECURRENT_FORK: &str =
+    "paged_kv: cannot fork recurrent PagedSeq to intermediate prefix";
 
 pub(crate) fn lock_alloc(alloc: &Mutex<BlockAllocator>) -> MutexGuard<'_, BlockAllocator> {
     alloc.lock().unwrap_or_else(|e| e.into_inner())
@@ -142,6 +148,7 @@ pub struct PagedSeq {
     pub(crate) len: usize,
     pub(crate) block_size: usize,
     pub(crate) raw: Option<Vec<RawLayer>>,
+    pub(crate) linear: Option<Vec<Option<LinearState>>>,
 }
 
 /// Backwards-compatible alias for [`PagedSeq`].
@@ -149,7 +156,7 @@ pub type SeqBlocks = PagedSeq;
 
 impl PagedSeq {
     pub(crate) fn empty(alloc: Arc<Mutex<BlockAllocator>>, block_size: usize) -> Self {
-        PagedSeq { alloc, blocks: Vec::new(), len: 0, block_size, raw: None }
+        PagedSeq { alloc, blocks: Vec::new(), len: 0, block_size, raw: None, linear: None }
     }
 
     pub fn blocks(&self) -> &[u32] {
@@ -168,7 +175,26 @@ impl PagedSeq {
         self.block_size
     }
 
+    /// True when this sequence belongs to a recurrent hybrid pool and owns per-layer
+    /// [`LinearState`] slots (`Qwen35Hybrid`, `Lfm2` / `Lfm2Moe`).
+    pub fn has_recurrent_state(&self) -> bool {
+        self.linear.is_some()
+    }
+
+    /// Read-only access to the committed recurrent state of `model_layer`, if present.
+    pub fn linear_state(&self, model_layer: usize) -> Option<&LinearState> {
+        self.linear.as_ref().and_then(|v| v.get(model_layer)).and_then(Option::as_ref)
+    }
+
+    /// Total model-layer slots allocated in [`Self::linear`] (`0` for stateless sequences).
+    pub fn linear_layers(&self) -> usize {
+        self.linear.as_ref().map_or(0, Vec::len)
+    }
+
     pub(crate) fn reusable_prefix(&self, n: usize) -> usize {
+        if self.has_recurrent_state() {
+            return if n == self.len { n } else { 0 };
+        }
         if self.raw.is_some() && n > reference::tq4::SINK_ROWS {
             let page = paged_sealed::complete(n);
             if page < paged_sealed::complete(self.len) {
@@ -199,6 +225,9 @@ impl PagedSeq {
                 self.len
             )));
         }
+        if self.has_recurrent_state() && n > 0 && n < self.len {
+            return Err(Error::Unsupported(ERR_RECURRENT_FORK.into()));
+        }
         if self.reusable_prefix(n) != n {
             return Err(Error::Unsupported(paged_sealed::ERR_REPLAY.into()));
         }
@@ -227,6 +256,10 @@ impl PagedSeq {
             len: n,
             block_size: self.block_size,
             raw: self.raw.as_ref().map(|raw| raw.iter().map(|l| l.prefix(n)).collect()),
+            linear: self
+                .linear
+                .as_ref()
+                .map(|lin| if n == 0 { vec![None; lin.len()] } else { lin.clone() }),
         })
     }
 
@@ -238,6 +271,9 @@ impl PagedSeq {
                 "truncate: new_len {new_len} exceeds seq.len {}",
                 self.len
             )));
+        }
+        if self.has_recurrent_state() && new_len > 0 && new_len < self.len {
+            return Err(Error::Unsupported(ERR_RECURRENT_TRUNCATE.into()));
         }
         if self.reusable_prefix(new_len) != new_len {
             return Err(Error::Unsupported(paged_sealed::ERR_REPLAY.into()));
@@ -258,6 +294,13 @@ impl PagedSeq {
         if let Some(raw) = &mut self.raw {
             for layer in raw {
                 *layer = layer.prefix(new_len);
+            }
+        }
+        if new_len == 0
+            && let Some(lin) = &mut self.linear
+        {
+            for slot in lin {
+                *slot = None;
             }
         }
         match first_err {

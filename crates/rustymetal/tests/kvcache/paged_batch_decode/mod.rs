@@ -10,6 +10,7 @@ mod last_slice;
 mod paged_fast;
 mod paged_flash;
 mod paged_forward;
+mod paged_hybrid_recurrent;
 mod paged_kv_core;
 
 use reference::rng::Rng;

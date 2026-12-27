@@ -18,8 +18,11 @@
 
 mod attend;
 mod batch;
+mod geom;
 pub use batch::{PagedBatchWriteTx, PagedSeqView, SlotQkv};
 pub(crate) use batch::PagedSpillRouteLayer;
+pub use geom::{PagedPoolGeometry, SwaLayerSpec};
+pub(crate) use geom::{gdn_recurrent_bytes, shortconv_recurrent_bytes};
 
 use super::pool_alloc::lock_alloc;
 use super::tq4::paged_sealed::{self, seal_tx::SealedPool};
@@ -177,6 +180,7 @@ pub struct PagedKvPool {
     dtype: Dtype,
     device: Device,
     quant: Option<KvQuant>,
+    geom: PagedPoolGeometry,
     alloc: Arc<Mutex<BlockAllocator>>,
     k_pool: Vec<KvPlane>,
     v_pool: Vec<KvPlane>,
@@ -214,68 +218,26 @@ impl PagedKvPool {
             return Err(Error::InvalidArgument("PagedKvPool dimensions must be non-zero".into()));
         }
         let alloc = Arc::new(Mutex::new(BlockAllocator::new(num_blocks)?));
+        let geom = PagedPoolGeometry::uniform(layers, hkv, head_dim);
         if let Some(widths) = quant.and_then(KvQuant::sealed_widths) {
             if device != Device::Gpu || !matches!(dtype, Dtype::F16 | Dtype::BF16) || block_size != paged_sealed::PAGE_TOKENS {
                 return Err(Error::Unsupported("paged sealed KV requires GPU, 16-bit storage, and 64-token pages".into()));
             }
             let sealed = Some(SealedPool::new(layers, num_blocks, hkv, head_dim, widths)?);
-            return Ok(Self { layers, hkv, head_dim, block_size, dtype, device, quant, alloc,
+            return Ok(Self { layers, hkv, head_dim, block_size, dtype, device, quant, geom, alloc,
                 k_pool: Vec::new(), v_pool: Vec::new(), sealed });
         }
         let (k_pool, v_pool) = super::tq4::alloc_paged_planes(
             layers, num_blocks, hkv, block_size, head_dim, dtype, device, quant, tq4_protect_boundaries,
         )?;
-        Ok(PagedKvPool { layers, hkv, head_dim, block_size, dtype, device, quant, alloc, k_pool, v_pool, sealed: None })
+        Ok(PagedKvPool { layers, hkv, head_dim, block_size, dtype, device, quant, geom, alloc, k_pool, v_pool, sealed: None })
     }
 
-    /// Check that `model` and `cfg` are eligible for [`PagedKvPool`] (stateless uniform full-causal
-    /// GQA, dense or TQ4/TqK8V4). Fails closed with pinned [`Error::Unsupported`] diagnostics.
+    /// Check that `model` and `cfg` are eligible for [`PagedKvPool`] (uniform full-causal GQA,
+    /// including compacted `Qwen35Hybrid` and `Lfm2` / `Lfm2Moe`, dense, `Tq4`/`TqK8V4`, or Fast
+    /// GPU sealed KV). Fails closed with pinned [`Error::Unsupported`] diagnostics.
     pub fn check_eligible(model: &crate::nn::LlamaModel, cfg: &super::KvCacheConfig) -> Result<()> {
-        let has_recurrent = model.qwen4.is_some()
-            || model.inkling2.is_some()
-            || model.glm5.is_some()
-            || model.nemotron_h.is_some()
-            || model.nemochonk.is_some()
-            || model.deepseek41.is_some()
-            || model.layers.iter().any(|l| !matches!(l.mixer, crate::nn::Mixer::Attention(_)));
-        if has_recurrent {
-            return Err(Error::Unsupported(
-                "paged_kv: model has recurrent state; paged KV is not supported".into(),
-            ));
-        }
-        if model.llama4.is_some() {
-            return Err(Error::Unsupported(
-                "--paged-kv: Llama 4 decoder is not supported in paged serve yet".into(),
-            ));
-        }
-        let non_full_model = model.config.sliding_window.is_some()
-            || model.config.layer_attn.is_some()
-            || model.gpt_oss.is_some()
-            || model.gemma4.is_some()
-            || model.muse.is_some()
-            || model.deepseek2.is_some()
-            || model.nanbeige.is_some();
-        if cfg.dyadic_sparse.is_some() && matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
-            return Err(Error::Unsupported("paged sparse KV does not support dynamic RoPE scaling".into()));
-        }
-        let is_tq4 = cfg.quant.is_some_and(|q| q.is_tq4() || q.is_sealed());
-        if cfg.quant.is_some_and(KvQuant::is_sealed)
-            && (model.exec_mode != ExecMode::Fast || model.device != Device::Gpu)
-        {
-            return Err(Error::Unsupported(paged_sealed::ERR_MODE.into()));
-        }
-        if is_tq4 && (cfg.window.is_some() || model.config.sliding_window.is_some()) {
-            return Err(Error::Unsupported(super::tq4::ERR_SWA_WINDOW_SHIFT.into()));
-        }
-        if non_full_model || cfg.window.is_some() || cfg.sinks > 0 || (cfg.quant.is_some() && !is_tq4) {
-            return Err(Error::Unsupported(
-                "paged_kv: only full-mode non-quantised KV is supported".into(),
-            ));
-        }
-        if cfg.quant.is_some_and(|q| q.is_tq4()) {
-            reference::tq4::check_head_dim(model.config.head_dim).map_err(Error::Unsupported)?;
-        }
-        Ok(())
+        PagedPoolGeometry::from_model(model, cfg).map(|_| ())
     }
 
     /// Check that an existing [`super::KvCache`] is eligible for paged KV.
@@ -309,23 +271,23 @@ impl PagedKvPool {
         block_size: usize,
         cfg: &super::KvCacheConfig,
     ) -> Result<Self> {
-        Self::check_eligible(model, cfg)?;
-        cfg.validate(Self::validation_dim(model.config.head_dim, cfg.quant))?;
-        let c = &model.config;
+        let geom = PagedPoolGeometry::from_model(model, cfg)?;
+        cfg.validate(Self::validation_dim(geom.head_dim, cfg.quant))?;
         let act_dt = model.activation_dtype();
         cfg.check_activation(act_dt)?;
         let dt = cfg.store_dt(act_dt);
         let mut pool = Self::new_with_config(
-            c.num_layers,
+            geom.paged_layers,
             num_blocks,
-            c.num_kv_heads,
+            geom.hkv,
             block_size,
-            c.head_dim,
+            geom.head_dim,
             dt,
             model.device,
             cfg.quant,
             cfg.tq4_protect_boundaries,
         )?;
+        pool.geom = geom;
         let is_keqv_shared = model.gemma4.as_ref().is_some_and(|g| g.layers.iter().any(|l| !l.has_v_proj));
         if let Some(sealed) = &mut pool.sealed {
             sealed.set_keqv_shared(is_keqv_shared);
@@ -336,11 +298,24 @@ impl PagedKvPool {
         Ok(pool)
     }
 
+    /// Structural geometry (compacted layer map and recurrent state metadata) of this pool.
+    pub fn geometry(&self) -> &PagedPoolGeometry {
+        &self.geom
+    }
+
+    /// True when this pool was created for a recurrent hybrid model (`Qwen35Hybrid`, `Lfm2`).
+    pub fn has_recurrent_geometry(&self) -> bool {
+        self.geom.has_recurrent
+    }
+
     /// Create a new empty RAII [`PagedSeq`] bound to this pool.
     pub fn new_seq(&self) -> PagedSeq {
         let mut seq = PagedSeq::empty(Arc::clone(&self.alloc), self.block_size);
         if self.sealed.is_some() {
             seq.raw = Some(vec![Default::default(); self.layers]);
+        }
+        if self.geom.has_recurrent {
+            seq.linear = Some(vec![None; self.geom.total_layers()]);
         }
         seq
     }

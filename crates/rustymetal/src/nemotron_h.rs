@@ -20,7 +20,9 @@ use crate::nn::{Attention, FeedForward, LlamaModel, Linear, RmsNorm};
 use crate::{BinaryOp, Result};
 
 mod forward;
+mod paged_forward;
 pub(crate) use forward::{NhUncachedEnv, forward_hidden, prepare_uncached_env, run_uncached_block};
+pub(crate) use paged_forward::forward_batch_tokens_paged_lfm2;
 
 /// The token mixer of a block.
 #[derive(Clone)]
@@ -122,6 +124,31 @@ impl LlamaModel {
 pub struct NemotronHExtra {
     pub config: NemotronHConfig,
     pub layers: Vec<NhBlock>,
+}
+
+impl NemotronHExtra {
+    /// True when this extra represents a Nemotron-H Mamba2 stack (not LFM2).
+    pub(crate) fn is_mamba_stack(&self) -> bool {
+        self.config.lfm2.is_none()
+            || self.config.mamba.is_some()
+            || self.layers.iter().any(|b| matches!(b.mixer, NhMixer::Mamba(_)))
+    }
+
+    /// Number of LFM2 gated short-convolution blocks in this stack.
+    pub(crate) fn conv_layer_count(&self) -> usize {
+        self.layers.iter().filter(|b| matches!(b.mixer, NhMixer::Conv(_))).count()
+    }
+
+    /// Per-slot stored recurrent bytes for LFM2 short-convolution states (`0` when no conv layers).
+    pub(crate) fn lfm2_recurrent_slot_bytes(&self, hidden_size: usize) -> usize {
+        let Some(l) = &self.config.lfm2 else { return 0 };
+        let convs = self.conv_layer_count();
+        if convs == 0 {
+            return 0;
+        }
+        let per_layer = crate::alloc::bucket(l.conv_kernel.saturating_sub(1).saturating_mul(hidden_size).saturating_mul(4));
+        convs.saturating_mul(per_layer).saturating_add(crate::alloc::bucket(4))
+    }
 }
 
 /// `relu(x)^2` of an f32 array (`max(x, 0) * max(x, 0)`, each op rounded).

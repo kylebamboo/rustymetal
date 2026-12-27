@@ -8,7 +8,7 @@ use crate::{BinaryOp, CompareOp, Device, Dtype, Error, Result};
 /// Recurrent state of one linear-attention layer for one batch of sequences: the conv
 /// window (the last K-1 projected inputs, [B, K-1, C], activation dtype) and the delta-rule
 /// state S ([B, Hv, Dv, Dk], f32).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LinearState {
     pub conv: Array,
     pub s: Array,

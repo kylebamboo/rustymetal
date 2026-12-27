@@ -304,21 +304,21 @@ impl PagedKvPool {
         block_size: usize,
         cfg: &KvCacheConfig,
     ) -> usize {
-        let c = &model.config;
+        let (layers, hkv, head_dim) = super::PagedPoolGeometry::estimate_dims(model);
         let dt = cfg.store_dt(model.activation_dtype());
         let bytes = Self::estimate_bucketed_bytes(
-            c.num_layers,
+            layers,
             num_blocks,
-            c.num_kv_heads,
+            hkv,
             block_size,
-            c.head_dim,
+            head_dim,
             dt,
             cfg.quant,
             cfg.tq4_protect_boundaries,
         );
         if cfg.quant.is_some_and(KvQuant::is_sealed) && cfg.dyadic_sparse.is_some() {
             bytes.saturating_add(super::paged_sealed::seal_tx::sparse_pool_estimate(
-                c.num_layers, num_blocks, c.num_kv_heads, c.head_dim,
+                layers, num_blocks, hkv, head_dim,
             ))
         } else { bytes }
     }

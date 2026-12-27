@@ -10,7 +10,8 @@ use self::radix::PagedRadixCache;
 use super::ServeConfig;
 use super::engine::SharedScheduler;
 use super::radix::{ActiveJob, EngineSlot, ReusePlan};
-use crate::kvcache::{KV_BLOCK_SIZE, KvCache, KvCacheConfig, KvQuant, PagedKvPool, PagedSeq};
+use crate::kvcache::pool::{gdn_recurrent_bytes, shortconv_recurrent_bytes};
+use crate::kvcache::{KV_BLOCK_SIZE, KvCache, KvCacheConfig, KvQuant, PagedKvPool, PagedPoolGeometry, PagedSeq};
 use crate::kvcache::tq4::paged_sealed;
 use crate::nn::{Config, LlamaModel};
 use crate::{AttnImpl, Device, Dtype, Error, ExecMode, Result};
@@ -50,7 +51,7 @@ impl SlotKv {
     pub(in crate::serve) fn has_recurrent_state(&self) -> bool {
         match self {
             Self::Contiguous(c) => c.has_recurrent_state(),
-            Self::Paged(_) => false,
+            Self::Paged(s) => s.has_recurrent_state(),
         }
     }
 
@@ -155,15 +156,15 @@ impl PagedEngineState {
         let num_blocks = test_blocks_override
             .unwrap_or_else(|| configured_pool_blocks(num_slots, ctx_size, sealed))
             .max(1);
-        PagedKvPool::check_eligible(model, &kv_cfg)?;
-        kv_cfg.validate(PagedKvPool::validation_dim(model.config.head_dim, kv_cfg.quant))?;
+        let geom = PagedPoolGeometry::from_model(model, &kv_cfg)?;
+        kv_cfg.validate(PagedKvPool::validation_dim(geom.head_dim, kv_cfg.quant))?;
         kv_cfg.check_activation(model.activation_dtype())?;
         let raw = paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override);
         check_paged_pool_budget(model, &kv_cfg, num_blocks, (model.weight_bytes() as u64).saturating_add(raw as u64), None)?;
         let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
         let spill = if kv_spill.enabled() {
             kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
-            let rt = super::spill_arena::PagedSpillRuntime::new(num_slots, model.config.num_layers, kv_spill.clone())?;
+            let rt = super::spill_arena::PagedSpillRuntime::new(num_slots, pool.layers(), kv_spill.clone())?;
             pool.set_on_block_free(rt.arena.invalidation_hook());
             Some(rt)
         } else {
@@ -204,14 +205,20 @@ pub fn paged_slot_geometry(ctx: usize, quant: Option<KvQuant>) -> (usize, usize)
     (configured_pool_blocks(1, ctx, sealed), size)
 }
 
-/// Raw sinks, active tails, and sparse forests reserved for slots and radix entries.
+/// Raw sinks, active tails, sparse forests, and per-slot/radix recurrent states reserved outside
+/// the paged KV block pool.
 pub fn paged_raw_bytes(model: &LlamaModel, kv: &KvCacheConfig, slots: usize, radix_cap: Option<usize>) -> usize {
-    if !kv.quant.is_some_and(KvQuant::is_sealed) {
-        return 0;
-    }
-    let raw = slots.saturating_mul(2).saturating_add(radix_cap.unwrap_or_else(|| slots.saturating_mul(6).clamp(6, 16)));
-    paged_sealed::seal_tx::raw_estimate(model.config.num_layers, model.config.num_kv_heads,
-        model.config.head_dim, kv.dyadic_sparse.is_some(), raw)
+    let radix = radix_cap.unwrap_or_else(|| slots.saturating_mul(6).clamp(6, 16));
+    let (layers, hkv, head_dim) = PagedPoolGeometry::estimate_dims(model);
+    let sealed_raw = if kv.quant.is_some_and(KvQuant::is_sealed) {
+        let raw = slots.saturating_mul(2).saturating_add(radix);
+        paged_sealed::seal_tx::raw_estimate(layers, hkv, head_dim, kv.dyadic_sparse.is_some(), raw)
+    } else {
+        0
+    };
+    let recurrent = PagedPoolGeometry::recurrent_slot_bytes(model)
+        .saturating_mul(slots.saturating_add(radix));
+    sealed_raw.saturating_add(recurrent)
 }
 
 /// Validate `--paged-kv` CLI / `models.json` flag interactions (pre-load, exit `2` in CLI).
@@ -299,14 +306,14 @@ pub fn validate_paged_kv_model(
             "--paged-kv cannot be combined with residual steering".into(),
         ));
     }
-    PagedKvPool::check_eligible(model, kv_cfg)?;
-    if model.attn_impl == AttnImpl::Flash && model.config.head_dim > crate::flash::MAX_D {
+    let geom = PagedPoolGeometry::from_model(model, kv_cfg)?;
+    if model.attn_impl == AttnImpl::Flash && geom.head_dim > crate::flash::MAX_D {
         return Err(Error::Unsupported(format!(
             "paged_kv: --attn flash requires head_dim <= 512 (got {})",
-            model.config.head_dim
+            geom.head_dim
         )));
     }
-    kv_cfg.validate(PagedKvPool::validation_dim(model.config.head_dim, kv_cfg.quant))?;
+    kv_cfg.validate(PagedKvPool::validation_dim(geom.head_dim, kv_cfg.quant))?;
     kv_cfg.check_activation(model.activation_dtype())?;
     Ok(())
 }
@@ -361,19 +368,27 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     let sealed = quant.is_some_and(KvQuant::is_sealed);
     let num_blocks = configured_pool_blocks(slots, ctx_size, sealed);
     let block = if sealed { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
-    let estimate = |layers, heads, dim, dtype| {
+    let radix = slots.saturating_mul(6).clamp(6, 16);
+    let estimate = |layers, heads, dim, dtype, per_slot_rec: usize| {
+        let rec = per_slot_rec.saturating_mul(slots.saturating_add(radix));
+        if layers == 0 {
+            return rec as u64;
+        }
         let bytes = PagedKvPool::estimate_bucketed_bytes(layers, num_blocks, heads, block, dim, dtype,
             quant, kv_cfg.tq4_protect_boundaries);
         let sparse = kv_cfg.dyadic_sparse.is_some();
-        if sealed {
-            let raw = slots.saturating_mul(2).saturating_add(slots.saturating_mul(6).clamp(6, 16));
+        let total = if sealed {
+            let raw = slots.saturating_mul(2).saturating_add(radix);
             let bytes = bytes.saturating_add(paged_sealed::seal_tx::raw_estimate(layers, heads, dim, sparse, raw));
             if sparse {
-                return bytes.saturating_add(paged_sealed::seal_tx::sparse_pool_estimate(layers, num_blocks, heads, dim)) as u64;
+                bytes.saturating_add(paged_sealed::seal_tx::sparse_pool_estimate(layers, num_blocks, heads, dim))
+            } else {
+                bytes
             }
-            return bytes as u64;
-        }
-        bytes as u64
+        } else {
+            bytes
+        };
+        total.saturating_add(rec) as u64
     };
     if path.is_dir()
         && let Ok(bytes) = std::fs::read(path.join("config.json"))
@@ -386,7 +401,17 @@ pub(crate) fn estimate_path_paged_kv_bytes(
             _ => Dtype::BF16,
         };
         let dt = kv_cfg.store_dt(act_dt);
-        return Some(estimate(c.num_layers, c.num_kv_heads, c.head_dim, dt));
+        let (attn_layers, rec_per_slot) = match &c.hybrid {
+            Some(h) => {
+                let attn = h.layer_types.iter().filter(|&&k| k == crate::nn::LayerKind::Full).count();
+                let lin = h.layer_types.iter().filter(|&&k| k == crate::nn::LayerKind::Linear).count();
+                let la = &h.linear;
+                let rec = gdn_recurrent_bytes(lin, la.num_k_heads, la.num_v_heads, la.k_head_dim, la.v_head_dim, la.conv_kernel, act_dt);
+                (attn, rec)
+            }
+            None => (c.num_layers, 0),
+        };
+        return Some(estimate(attn_layers, c.num_kv_heads, c.head_dim, dt, rec_per_slot));
     }
     let g = crate::gguf::Gguf::open_header_only(path, Device::Cpu).ok()?;
     let arch = g.get("general.architecture")?.as_str()?;
@@ -394,21 +419,73 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     let int = |k: &str| get(k).and_then(crate::gguf::Value::as_u64);
     let layers = usize::try_from(int("block_count")?).ok()?;
     let heads = usize::try_from(int("attention.head_count")?).ok()?;
-    let kv_heads = int("attention.head_count_kv")
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(heads);
+    let (attn_layers, kv_heads) = match get("attention.head_count_kv") {
+        Some(crate::gguf::Value::Array(arr)) => {
+            let mut n_attn = 0usize;
+            let mut first_kv = None;
+            if let Some(vals) = arr.to_u64s() {
+                for v in vals {
+                    if let Ok(kh) = usize::try_from(v)
+                        && kh > 0
+                    {
+                        n_attn += 1;
+                        first_kv.get_or_insert(kh);
+                    }
+                }
+            }
+            (n_attn, first_kv.unwrap_or(heads))
+        }
+        v => {
+            let kh = v
+                .and_then(crate::gguf::Value::as_u64)
+                .and_then(|x| usize::try_from(x).ok())
+                .unwrap_or(heads);
+            let n_attn = if matches!(arch, "qwen35" | "qwen35moe") {
+                let interval = int("full_attention_interval")
+                    .and_then(|x| usize::try_from(x).ok())
+                    .unwrap_or(4)
+                    .max(1);
+                layers / interval
+            } else {
+                layers
+            };
+            (n_attn, kh)
+        }
+    };
+    let emb_dim = int("embedding_length").and_then(|x| usize::try_from(x).ok());
     let head_dim = usize::try_from(
         int("attention.key_length")
             .or_else(|| int("embedding_length").map(|d| d / heads.max(1) as u64))?,
     )
     .ok()?;
-    let act_dt = match g.tensors().iter().find(|t| t.name == "token_embd.weight").map(|t| t.ty) {
-        Some(crate::gguf::GgmlType::F16) => Dtype::F16,
-        Some(crate::gguf::GgmlType::BF16) => Dtype::BF16,
-        _ => Dtype::F32,
+    let act_dt = if matches!(arch, "lfm2" | "lfm2moe") {
+        Dtype::F32
+    } else {
+        match g.tensors().iter().find(|t| t.name == "token_embd.weight").map(|t| t.ty) {
+            Some(crate::gguf::GgmlType::F16) => Dtype::F16,
+            Some(crate::gguf::GgmlType::BF16) => Dtype::BF16,
+            _ => Dtype::F32,
+        }
+    };
+    let rec_per_slot = if matches!(arch, "lfm2" | "lfm2moe") {
+        let convs = layers.saturating_sub(attn_layers);
+        let k = int("shortconv.l_cache").and_then(|x| usize::try_from(x).ok()).unwrap_or(3);
+        let d = emb_dim.unwrap_or(heads.saturating_mul(head_dim));
+        shortconv_recurrent_bytes(convs, k, d)
+    } else if matches!(arch, "qwen35" | "qwen35moe") {
+        let lin = layers.saturating_sub(attn_layers);
+        let u = |k: &str| int(k).and_then(|x| usize::try_from(x).ok());
+        match (u("ssm.conv_kernel"), u("ssm.state_size"), u("ssm.group_count"), u("ssm.time_step_rank"), u("ssm.inner_size")) {
+            (Some(k), Some(dk), Some(hk), Some(hv), Some(inner)) if hv > 0 => {
+                gdn_recurrent_bytes(lin, hk, hv, dk, inner / hv, k, act_dt)
+            }
+            _ => 0,
+        }
+    } else {
+        0
     };
     let dt = kv_cfg.store_dt(act_dt);
-    Some(estimate(layers, kv_heads, head_dim, dt))
+    Some(estimate(attn_layers, kv_heads, head_dim, dt, rec_per_slot))
 }
 
 /// Reset a paged slot to an empty `PagedSeq` (releasing all its physical blocks back to the pool).

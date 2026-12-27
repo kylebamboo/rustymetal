@@ -899,15 +899,20 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
 - [`LlamaModel::forward_batch_tokens_paged`] drives `B >= 1` ragged sequences in one `[1, M_tot, hidden_size]`
   projection/MLP graph and one `eval` via `PagedBatchWriteTx`, returning `[m_s, vocab_size]` when
   `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible for
-  `ArchId::Standard | ArchId::MiniCpm5` with `sliding_window == None`, `layer_attn == None`, no recurrent state,
-  no Llama 4, no residual steering, and no multimodal projector, under `ExecMode::Exact` (GPU or CPU,
-  `AttnImpl::Exact` or `AttnImpl::Flash` with `D <= 512`) or `ExecMode::Fast` on GPU (dense, legacy `Tq4` / `TqK8V4`, or sealed
-  `SealedTq4` / `TqK4V2` / `TqK3V2` with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}`), preserving
-  `q_norm`/`k_norm`, `output_gate`, `attn_temp_scale`, and active LoRA adapters. Dense `Exact` matches
-  contiguous `forward` / `forward_batch_tokens_selected` at **0-ULP (`to_bits()`)** on both GPU and CPU
-  (under both `AttnImpl::Exact` and `AttnImpl::Flash`);
-  `Tq4` / `TqK8V4` `Exact` is **0-ULP GPU == CPU**. On any error, `pool` and every `seq` stay rolled back to
-  their pre-call state.
+  `ArchId::Standard | ArchId::MiniCpm5 | ArchId::Qwen35Hybrid | ArchId::Lfm2` with
+  `sliding_window == None`, `layer_attn == None`, no Llama 4, no residual steering, and no multimodal
+  projector, under `ExecMode::Exact` (GPU or CPU, `AttnImpl::Exact` or `AttnImpl::Flash` with `D <= 512`)
+  or `ExecMode::Fast` on GPU (dense, legacy `Tq4` / `TqK8V4`, or sealed `SealedTq4` / `TqK4V2` / `TqK3V2`
+  with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}`), preserving `q_norm`/`k_norm`,
+  `output_gate`, `attn_temp_scale`, and active LoRA adapters (refused on LFM2). `PagedPoolGeometry`
+  (`pool/geom.rs`, derived from `KvModelTopology::from_model`) compacts `PagedKvPool` to `num_attn_layers`
+  (`~75%` fewer pool layers on 3:1 hybrids), while per-sequence recurrent state (`GatedDeltaNet` on
+  `Qwen35Hybrid`, `ShortConv` on `Lfm2` / `Lfm2Moe`) lives in `PagedSeq::linear` and commits atomically via
+  `PagedBatchWriteTx::pending_linear` (keeping `GatedDeltaNet` recurrence exact and `Lfm2`'s `F32` residual
+  stream intact). Dense `Exact` matches contiguous `forward` / `forward_batch_tokens_selected` at
+  **0-ULP (`to_bits()`)** on both GPU and CPU (and **0-ULP `GPU == CPU == contiguous Flash`** under
+  `AttnImpl::Flash`); `Tq4` / `TqK8V4` `Exact` is **0-ULP GPU == CPU**. On any error, `pool` and every
+  `seq` (including `seq.linear`) stay rolled back to their pre-call state.
 - `PagedKvPool::bucketed_bytes` and `PagedKvPool::estimate_bucketed_bytes(_for_model)` report the 16 KiB
   page-bucketed (`alloc::bucket`) backing pool bytes plus score scratch, TQ4 boundary-Q8 gather temporary
   allowance, and (for legacy `Tq4` / `TqK8V4` pools) the `128 MiB` (`KV_PREFILL_SCRATCH`) prefill scratch allowance.
@@ -944,8 +949,16 @@ that decode-then-inverse-rotate definition (boundary layer 0 is Q8 when `tq4_pro
 `max_diff < 0.25` check against the pre-quant tensor is only a smoke check that the result is in unrotated
 space: it is not a numerical bound and not 0-ULP versus the pre-quant activation.
 
-Eligibility & mode guards (`pool.rs`, `pool/attend.rs`, `tq4/mod.rs`, `offload/cli/kv_load.rs`): a recurrent
-model returns `"paged_kv: model has recurrent state; paged KV is not supported"`. Any Llama 4 model returns
+Eligibility & mode guards (`pool/geom.rs`, `pool.rs`, `pool/attend.rs`, `tq4/mod.rs`, `offload/cli/kv_load.rs`):
+non-eligible recurrent models (`Qwen4`, `Inkling2`, `Glm5`, `NemotronH` Mamba2, `NemoChonk`, `DeepSeek41`, or
+zero-attention pure-linear stacks) return `"paged_kv: model has recurrent state; paged KV is not supported"`.
+Uniform full-causal GQA recurrent hybrids (`Qwen35Hybrid`, `Lfm2` / `Lfm2Moe`) are eligible via compacted
+`PagedPoolGeometry` (`paged_layers = num_attn_layers`) and per-sequence `PagedSeq::linear` with exact-anchor
+reuse only (`SlotKv::has_recurrent_state()` delegates to `PagedSeq::has_recurrent_state()`, preventing
+`TruncateStateless`; `PagedSeq::reusable_prefix(n)` returns `n` only for `n == self.len`, else `0`;
+intermediate `truncate`/`fork_prefix` with `0 < n < len` fail closed with
+`"paged_kv: cannot truncate recurrent PagedSeq to intermediate prefix"` /
+`"paged_kv: cannot fork recurrent PagedSeq to intermediate prefix"`). Any Llama 4 model returns
 `"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`. Paged sparse KV refuses dynamic RoPE
 scaling (`"paged sparse KV does not support dynamic RoPE scaling"`, `pool.rs`, `paged_sealed/dyadic_state.rs`).
 Windowed `Tq4` / `TqK8V4` / sealed KV returns `ERR_SWA_WINDOW_SHIFT`. Sealed KV under non-Fast or CPU
@@ -1223,9 +1236,10 @@ reusing `threadgroup uint rw[KC]` (`<= 20.9 KiB` TG SRAM). CPU runs
   (`SealedTq4` / `TqK4V2` / `TqK3V2`) accepts both `Exact` and `Flash`.
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,
-affine-quantised, or hybrid/recurrent paged KV; 0-ULP of Fast-tier paged
-attention against Exact attention; 0-ULP of paged `Tq4` / `TqK8V4` attention against contiguous attention;
-0-ULP of `gather_layer` against the pre-quant activation.
+affine-quantised, or non-eligible recurrent (`NemotronH` Mamba2 / `Qwen4` / `Inkling2` / `Glm5` / `NemoChonk` /
+`DeepSeek41`) paged KV; arbitrary-prefix truncation or fork of recurrent `PagedSeq` (`0 < n < len`); 0-ULP of
+Fast-tier paged attention against Exact attention; 0-ULP of paged `Tq4` / `TqK8V4` attention against contiguous
+attention; 0-ULP of `gather_layer` against the pre-quant activation.
 
 **Evidence (paged pool):** `rustymetal/tests/kvcache/paged_batch_decode/paged_kv_core.rs` (0-ULP GPU == CPU == contiguous
 `try_kv_attention` with permuted block IDs, CoW forks, NaN tail rows, and non-contiguous index views; ragged batched decode

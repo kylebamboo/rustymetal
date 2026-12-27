@@ -281,7 +281,7 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   slots with private tails ([Serving reference](SERVE_REFERENCE.md#shared-radix-kv-trunks)); passing
   `--paged-kv` on Fast GPU (default) or under `--exact` / `--t2` / `--cpu` (with `--attn auto`, `--attn exact`, or `--attn flash` when `head_dim <= 512`) runs
   `PagedKvPool`, CoW `PagedRadixCache`, and 2-tier LRU reclamation on eligible full-causal
-  `Standard | MiniCpm5` models (dense, `tq4`, or `tq-k8v4` in 256-token blocks; Fast GPU also resolves
+  `Standard | MiniCpm5 | Qwen35Hybrid | Lfm2` models (dense, `tq4`, or `tq-k8v4` in 256-token blocks; Fast GPU also resolves
   `tq4` to `SealedTq4` and supports `tq-k4v2`, `tq-k3v2`, and sealed `--kv-sparse-top-k` using a 16-token
   lossless sink and 64-token sealed pages; [Serving reference](SERVE_REFERENCE.md#overview--flags)).
   Legacy dense and TQ4 pools allocate fixed-size physical blocks `[num_blocks, Hkv, block_size, D]` per layer
@@ -299,7 +299,7 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   returns a `PagedBatchWriteTx` (`PagedSeqView`, `SlotQkv`) that reserves CoW/tail blocks for all `B` sequences
   atomically, chains per-layer writes linearly and attends strictly off post-write planes in
   `write_and_attend_layer` / `write_and_attend_pre_rope`, and commits in one `eval` via `commit_with_roots`; `LlamaModel::forward_batch_tokens_paged`
-  wraps this as a single-graph paged forward bridge for `Standard | MiniCpm5` under both Fast GPU and Exact/CPU
+  wraps this as a single-graph paged forward bridge for `Standard | MiniCpm5 | Qwen35Hybrid | Lfm2` under both Fast GPU and Exact/CPU
   (0-ULP vs contiguous in Exact dense mode; 0-ULP GPU == CPU in Exact `Tq4`/`TqK8V4`). `pool.bucketed_bytes()` /
   `PagedKvPool::estimate_bucketed_bytes(_for_model)` report 16 KiB-bucketed pool + scratch bytes (including the
   128 MiB TQ4 prefill scratch allowance on legacy `Tq4`/`TqK8V4` pools, and packed/sparse pool plus live owned raw
@@ -327,7 +327,7 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   decode-then-unrotate definition, not against the pre-quant activation. Windowed TQ4 and sealed KV return
   `kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1`;
   Llama 4 returns `"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`.
-  Affine quantisation, unresolved `Auto`, a window, sinks, recurrent state, dynamic RoPE with paged sparse KV
+  Affine quantisation, unresolved `Auto`, a window, sinks, non-eligible recurrent architectures (Nemotron-H Mamba2, Qwen4, Inkling 2, GLM-5, NemoChonk, DeepSeek-V4.1), dynamic RoPE with paged sparse KV
   (`"paged sparse KV does not support dynamic RoPE scaling"`), non-Fast or CPU sealed KV
   (`"paged sealed KV requires Fast GPU execution"`), and the same non-full models (sliding window,
   per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, populated `mla_kv`)

@@ -13,23 +13,73 @@
 use super::arch::ArchId;
 use super::layers::{Mixer, RmsNorm};
 use super::model::LlamaModel;
-use crate::kvcache::{PagedKvPool, PagedSeq, SlotQkv};
+use crate::kvcache::{PagedKvPool, PagedPoolGeometry, PagedSeq, SlotQkv};
 use crate::{Array, AttnImpl, BinaryOp, Error, Result};
 
+/// Slice hidden `[1, M_tot, hidden_size]` according to `all_rows_per_slot`, run `logits_from_hidden`,
+/// and split into one evaluated-ready logits [`Array`] per batch slot.
+pub(crate) fn slice_and_project_paged_logits(
+    model: &LlamaModel,
+    x: Array,
+    spans: &[(usize, usize, usize)],
+    all_rows_per_slot: &[bool],
+    m_tot: usize,
+) -> Result<Vec<Array>> {
+    let b = spans.len();
+    let hidden = model.config.hidden_size;
+    let mut slot_out_rows = Vec::with_capacity(b);
+    let (head_in, logits_rows) =
+        if all_rows_per_slot.iter().zip(spans).any(|(&all, &(_, _, m))| !all && m > 1) {
+            let mut parts = Vec::with_capacity(b);
+            let mut n_rows = 0usize;
+            for (&all, &(lo, hi, m)) in all_rows_per_slot.iter().zip(spans) {
+                if all || m == 1 {
+                    parts.push(x.try_slice(1, lo, hi)?);
+                    slot_out_rows.push(m);
+                    n_rows += m;
+                } else {
+                    parts.push(x.try_slice(1, hi - 1, hi)?);
+                    slot_out_rows.push(1);
+                    n_rows += 1;
+                }
+            }
+            if parts.len() == 1 {
+                (parts.swap_remove(0), n_rows)
+            } else {
+                let refs: Vec<&Array> = parts.iter().collect();
+                (Array::try_concatenate(&refs, 1)?, n_rows)
+            }
+        } else {
+            for &(_, _, m) in spans {
+                slot_out_rows.push(m);
+            }
+            (x, m_tot)
+        };
+
+    let h_flat = head_in.try_reshape(&[logits_rows, hidden])?;
+    let logits = model.logits_from_hidden(&h_flat)?;
+    if b == 1 {
+        return Ok(vec![logits]);
+    }
+    let mut out = Vec::with_capacity(b);
+    let mut row_cursor = 0usize;
+    for rows in slot_out_rows {
+        out.push(logits.try_slice(0, row_cursor, row_cursor + rows)?);
+        row_cursor += rows;
+    }
+    Ok(out)
+}
+
 impl LlamaModel {
-    /// Validate that `self` and `pool` satisfy the full-causal paged forward contract.
-    fn check_paged_forward_eligible(&self, pool: &PagedKvPool) -> Result<()> {
+    /// Validate that `self` and `pool` satisfy the full-causal paged forward contract
+    /// (deduplicated through [`PagedPoolGeometry::from_model`] / [`PagedKvPool::check_eligible`]).
+    fn check_paged_forward_eligible(&self, pool: &PagedKvPool) -> Result<PagedPoolGeometry> {
         self.check_active_adapter()?;
         if self.attn_impl == AttnImpl::Flash && self.config.head_dim > crate::flash::MAX_D {
             return Err(Error::Unsupported(format!(
                 "paged_kv: --attn flash requires head_dim <= 512 (got {})",
                 self.config.head_dim
             )));
-        }
-        if self.llama4.is_some() {
-            return Err(Error::Unsupported(
-                "--paged-kv: Llama 4 decoder is not supported in paged serve yet".into(),
-            ));
         }
         if self.steer.is_some() {
             return Err(Error::Unsupported(
@@ -41,34 +91,13 @@ impl LlamaModel {
                 "--paged-kv cannot be combined with --mmproj (non-causal vision/audio spans are not supported)".into(),
             ));
         }
-        let has_recurrent = self.qwen4.is_some()
-            || self.inkling2.is_some()
-            || self.glm5.is_some()
-            || self.nemotron_h.is_some()
-            || self.nemochonk.is_some()
-            || self.deepseek41.is_some()
-            || self.layers.iter().any(|l| !matches!(l.mixer, Mixer::Attention(_)));
-        if has_recurrent {
-            return Err(Error::Unsupported(
-                "paged_kv: model has recurrent state; paged KV is not supported".into(),
-            ));
-        }
-        let is_tq4 = pool.quant().is_some_and(|q| q.is_tq4() || q.is_sealed());
-        if is_tq4 && self.config.sliding_window.is_some() {
-            return Err(Error::Unsupported(crate::kvcache::tq4::ERR_SWA_WINDOW_SHIFT.into()));
-        }
-        let arch = self.arch_id();
-        if !matches!(arch, ArchId::Standard | ArchId::MiniCpm5)
-            || self.config.sliding_window.is_some()
-            || self.config.layer_attn.is_some()
-            || (pool.quant().is_some() && !is_tq4)
-        {
-            return Err(Error::Unsupported(
-                "paged_kv: only full-mode non-quantised KV is supported".into(),
-            ));
-        }
-        if pool.quant().is_some_and(|quant| quant.is_tq4()) {
-            reference::tq4::check_head_dim(self.config.head_dim).map_err(Error::Unsupported)?;
+        let cfg = crate::kvcache::KvCacheConfig { quant: pool.quant(), ..Default::default() };
+        let geom = PagedPoolGeometry::from_model(self, &cfg)?;
+        if self.attn_impl == AttnImpl::Flash && geom.head_dim > crate::flash::MAX_D {
+            return Err(Error::Unsupported(format!(
+                "paged_kv: --attn flash requires head_dim <= 512 (got {})",
+                geom.head_dim
+            )));
         }
         if pool.device() != self.device {
             return Err(Error::InvalidArgument(format!(
@@ -77,21 +106,26 @@ impl LlamaModel {
                 self.device
             )));
         }
-        if pool.layers() != self.layers.len()
-            || pool.hkv() != self.config.num_kv_heads
-            || pool.head_dim() != self.config.head_dim
+        if pool.layers() != geom.paged_layers
+            || pool.hkv() != geom.hkv
+            || pool.head_dim() != geom.head_dim
         {
             return Err(Error::InvalidArgument(format!(
                 "forward_batch_tokens_paged: pool geometry (L={}, Hkv={}, D={}) mismatches model (L={}, Hkv={}, D={})",
                 pool.layers(),
                 pool.hkv(),
                 pool.head_dim(),
-                self.layers.len(),
-                self.config.num_kv_heads,
-                self.config.head_dim
+                geom.paged_layers,
+                geom.hkv,
+                geom.head_dim
             )));
         }
-        Ok(())
+        if geom.has_recurrent && !pool.has_recurrent_geometry() {
+            return Err(Error::InvalidArgument(
+                "forward_batch_tokens_paged: recurrent model requires a pool constructed via PagedKvPool::for_model".into(),
+            ));
+        }
+        Ok(geom)
     }
 
     /// Advance `B = slot_tokens.len()` sequences in `pool` by ragged token spans `[m_0, ..., m_{B-1}]`
@@ -120,7 +154,28 @@ impl LlamaModel {
         bypass_sparse: Option<&[bool]>,
         spill_routes: Option<&[Vec<Option<crate::kvcache::pool::PagedSpillRouteLayer>>]>,
     ) -> Result<Vec<Array>> {
-        self.check_paged_forward_eligible(pool)?;
+        let geom = self.check_paged_forward_eligible(pool)?;
+        match self.arch_id() {
+            ArchId::Standard | ArchId::MiniCpm5 => {}
+            ArchId::Qwen35Hybrid => {
+                return super::paged_forward_hybrid::forward_batch_tokens_paged_qwen35(
+                    self, &geom, pool, seqs, slot_tokens, all_rows_per_slot, bypass_sparse, spill_routes,
+                );
+            }
+            ArchId::Lfm2 => {
+                let Some(nh) = self.nemotron_h.as_deref() else {
+                    return Err(Error::Internal("Lfm2 model missing nemotron_h extra".into()));
+                };
+                return crate::nemotron_h::forward_batch_tokens_paged_lfm2(
+                    self, nh, &geom, pool, seqs, slot_tokens, all_rows_per_slot, bypass_sparse, spill_routes,
+                );
+            }
+            _ => {
+                return Err(Error::Unsupported(
+                    "paged_kv: only full-mode non-quantised KV is supported".into(),
+                ));
+            }
+        }
         let b = slot_tokens.len();
         if b == 0 || b != seqs.len() || b != all_rows_per_slot.len() {
             return Err(Error::InvalidArgument(format!(
@@ -283,48 +338,7 @@ impl LlamaModel {
             x = add(&x, &yd)?;
         }
 
-        // Slice hidden rows per `all_rows_per_slot` before final norm + `lm_head`.
-        let mut slot_out_rows = Vec::with_capacity(b);
-        let (head_in, logits_rows) = if all_rows_per_slot.iter().zip(&spans).any(|(&all, &(_, _, m))| !all && m > 1) {
-            let mut parts = Vec::with_capacity(b);
-            let mut n_rows = 0usize;
-            for (&all, &(lo, hi, m)) in all_rows_per_slot.iter().zip(&spans) {
-                if all || m == 1 {
-                    parts.push(x.try_slice(1, lo, hi)?);
-                    slot_out_rows.push(m);
-                    n_rows += m;
-                } else {
-                    parts.push(x.try_slice(1, hi - 1, hi)?);
-                    slot_out_rows.push(1);
-                    n_rows += 1;
-                }
-            }
-            if parts.len() == 1 {
-                (parts.swap_remove(0), n_rows)
-            } else {
-                let refs: Vec<&Array> = parts.iter().collect();
-                (Array::try_concatenate(&refs, 1)?, n_rows)
-            }
-        } else {
-            for &(_, _, m) in &spans {
-                slot_out_rows.push(m);
-            }
-            (x, m_tot)
-        };
-
-        let h_flat = head_in.try_reshape(&[logits_rows, c.hidden_size])?;
-        let logits = self.logits_from_hidden(&h_flat)?;
-        let per_slot = if b == 1 {
-            vec![logits]
-        } else {
-            let mut out = Vec::with_capacity(b);
-            let mut row_cursor = 0usize;
-            for rows in slot_out_rows {
-                out.push(logits.try_slice(0, row_cursor, row_cursor + rows)?);
-                row_cursor += rows;
-            }
-            out
-        };
+        let per_slot = slice_and_project_paged_logits(self, x, &spans, all_rows_per_slot, m_tot)?;
         let root_refs: Vec<&Array> = per_slot.iter().collect();
         tx.commit_with_roots(&root_refs)?;
         Ok(per_slot)

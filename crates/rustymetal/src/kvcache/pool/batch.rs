@@ -4,6 +4,7 @@ use super::super::pool_alloc::lock_alloc;
 use super::super::{KvPlane, u32_of};
 use super::{BlockAllocator, PagedKvPool, PagedSeq};
 use super::paged_sealed::{self, seal_tx::{RawLayer, SealedPool}};
+use crate::linear::LinearState;
 use crate::{Array, AttnImpl, Dtype, Error, ExecMode, Result};
 use std::sync::{Arc, Mutex};
 
@@ -82,6 +83,7 @@ pub struct PagedBatchWriteTx<'a> {
     pending_v: Vec<KvPlane>,
     pending_sealed: Option<SealedPool>,
     pending_raw: Vec<Vec<RawLayer>>,
+    pending_linear: Vec<Option<Vec<Option<LinearState>>>>,
     written_layers: Vec<bool>,
     committed: bool,
 }
@@ -90,6 +92,27 @@ impl<'a> PagedBatchWriteTx<'a> {
     /// Read-only access to the underlying [`PagedKvPool`] during the transaction.
     pub fn pool(&self) -> &PagedKvPool {
         self.pool
+    }
+
+    /// Read-only access to `slot`'s committed pre-step recurrent state at `model_layer`.
+    pub(crate) fn linear_state(&self, slot: usize, model_layer: usize) -> Option<&LinearState> {
+        self.seqs.get(slot).and_then(|s| s.linear_state(model_layer))
+    }
+
+    /// Stage an updated recurrent [`LinearState`] for `(slot, model_layer)` to commit atomically
+    /// with [`Self::commit_with_roots`]. Leaves `seq.linear` untouched on rollback.
+    pub(crate) fn set_linear_state(&mut self, slot: usize, model_layer: usize, state: LinearState) -> Result<()> {
+        let lin = self
+            .pending_linear
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Error::InvalidArgument(format!("PagedBatchWriteTx: slot[{slot}] has no recurrent linear state")))?;
+        let lin_len = lin.len();
+        let dst = lin
+            .get_mut(model_layer)
+            .ok_or_else(|| Error::InvalidArgument(format!("PagedBatchWriteTx: model_layer {model_layer} out of bounds ({lin_len})")))?;
+        *dst = Some(state);
+        Ok(())
     }
 
     /// Planned post-append physical block table for `slot`.
@@ -373,6 +396,12 @@ impl<'a> PagedBatchWriteTx<'a> {
             let mut refs = roots.to_vec();
             refs.extend(sealed.arrays());
             refs.extend(self.pending_raw.iter().flatten().flat_map(RawLayer::arrays));
+            for slot in self.pending_linear.iter().flatten() {
+                for st in slot.iter().flatten() {
+                    refs.push(&st.conv);
+                    refs.push(&st.s);
+                }
+            }
             crate::eval(&refs)?;
         } else if any_writes || !self.cow_new.is_empty() {
             let don_err = if self.pool.quant.is_some_and(|q| q.is_tq4()) {
@@ -391,10 +420,25 @@ impl<'a> PagedBatchWriteTx<'a> {
                 self.pending_k[l].push_arrays(&mut refs);
                 self.pending_v[l].push_arrays(&mut refs);
             }
+            for slot in self.pending_linear.iter().flatten() {
+                for st in slot.iter().flatten() {
+                    refs.push(&st.conv);
+                    refs.push(&st.s);
+                }
+            }
             // Waits for InFlight GPU command buffers before returning Ok(()).
             crate::eval(&refs)?;
-        } else if !roots.is_empty() {
-            crate::eval(roots)?;
+        } else {
+            let mut refs = roots.to_vec();
+            for slot in self.pending_linear.iter().flatten() {
+                for st in slot.iter().flatten() {
+                    refs.push(&st.conv);
+                    refs.push(&st.s);
+                }
+            }
+            if !refs.is_empty() {
+                crate::eval(&refs)?;
+            }
         }
         self.pool.k_pool = std::mem::take(&mut self.pending_k);
         self.pool.v_pool = std::mem::take(&mut self.pending_v);
@@ -402,6 +446,11 @@ impl<'a> PagedBatchWriteTx<'a> {
         if any_writes {
             for (seq, raw) in self.seqs.iter_mut().zip(self.pending_raw.drain(..)) {
                 seq.raw = Some(raw);
+            }
+        }
+        for (seq, lin) in self.seqs.iter_mut().zip(self.pending_linear.drain(..)) {
+            if lin.is_some() {
+                seq.linear = lin;
             }
         }
         for (seq, plan) in self.seqs.iter_mut().zip(self.slots.iter_mut()) {
@@ -480,6 +529,11 @@ impl PagedKvPool {
         for (seq, &t) in seqs.iter().zip(counts) {
             if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
                 return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
+            }
+            if self.geom.has_recurrent && seq.linear.as_ref().is_none_or(|v| v.len() != self.geom.total_layers()) {
+                return Err(Error::InvalidArgument(
+                    "PagedKvPool: recurrent sequence missing matching linear state slots".into(),
+                ));
             }
             let off = seq.len;
             if seq.blocks_for_len(off) > seq.blocks.len() {
@@ -625,6 +679,8 @@ impl PagedKvPool {
         } else {
             Vec::new()
         };
+        let pending_linear: Vec<Option<Vec<Option<LinearState>>>> =
+            seqs.iter().map(|s| s.linear.clone()).collect();
         let seq_refs: Vec<&'a mut PagedSeq> = seqs.iter_mut().map(|s| &mut **s).collect();
         Ok(PagedBatchWriteTx {
             pool: self,
@@ -636,6 +692,7 @@ impl PagedKvPool {
             pending_v,
             pending_sealed,
             pending_raw,
+            pending_linear,
             written_layers: vec![false; layers],
             committed: false,
         })
