@@ -47,6 +47,18 @@ norm uses the same scaling when `skip_loop_final_norm` is false. See
 [Nanbeige replay](FP_CONTRACT_GRAD_CHECKPOINT.md#13-nanbeige-pass-bounded-checkpointing), and
 [preference training](FP_CONTRACT_DPO.md).
 
+Looped Nanbeige (`loops >= 2`) also supports:
+
+- **Runtime pass clamping (`LlamaModel::set_loop_passes`, `--loop-passes N`):** clamps `nb.loops`
+  to `N in 1..=loops` and updates `config.num_layers = nb.logical_layers()` (`nn/loop_spans.rs`),
+  validated header-only pre-load (`exit 2` out-of-range) and folded into `serve` persisted KV
+  `model_id` as `;loop_passes=N`.
+- **Stochastic early-pass auxiliary exit loss (`--loop-aux-exit-weight W` in `[0.0, 0.5]`):**
+  `checkpoint::hidden_nanbeige_with_aux` captures `x` at the end of sampled pass `k in 1..=loops - 1`
+  (`pass + 1 == k`) before the inter-pass norm and shares fork-add backward under both `ck = 0` and
+  `ck = 1` (`0-ULP` `GPU == CPU` and `ck = 0 == ck = 1`;
+  [auxiliary exit contract](FP_CONTRACT_INKLING2.md#10-stochastic-early-pass-auxiliary-exit-loss---loop-aux-exit-weight----loop-passes-clamping)).
+
 ## 3. Tests
 
 `tests/models_misc/nanbeige.rs`: a tiny random model (32 hidden, 4 heads, 2 KV heads, head size 16, 3 blocks, 2 loops;

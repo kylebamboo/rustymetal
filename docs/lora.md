@@ -19,7 +19,7 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 | **LoRA+** ($\eta_B = R\,\eta_A$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal lora-train --loraplus-lr-ratio 16 --lr 5e-5 --lr-schedule cosine --warmup-steps 10 --rank 16 --alpha 32 --steps 100 --data train.jsonl --out adapter <model>` |
 | **DoRA / QDoRA** (`use_dora`) | Dense (`DoRA`) or quantised (`QDoRA`) | `rustymetal lora-train --dora --loraplus-lr-ratio 8 --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out dora-adapter <model>` |
 | **IA³** (`peft_type = "IA3"`) | Dense, MLX 4/8-bit, or GGUF | `rustymetal lora-train --ia3 --lr 1e-3 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out ia3-adapter <model>` |
-| **DPO** (`--loss dpo`, 1-model $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --steps 100 --data prefs.jsonl --out dpo-adapter [--init-adapter sft-adapter] <model>` |
+| **DPO** (`--loss dpo`, 1-model $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --steps 100 --data prefs.jsonl --out dpo-adapter [--init-adapter sft-adapter --ref-from-init-adapter] <model>` |
 | **SimPO** (`--loss simpo`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-adapter <model>` |
 | **ORPO** (`--loss orpo`, joint SFT+odds) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss orpo --lambda 0.1 [--dora] --lr 8e-5 --steps 100 --data prefs.jsonl --out orpo-adapter <model>` |
 | **Full-parameter SFT** | Dense `bf16`/`f16`/`f32` dir | `rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-decay 0.01 --freeze-embed --batch 1 --accum 8 --steps 50 --data train.jsonl --out ft-dir <bf16-dir>` |
@@ -29,9 +29,11 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 
 *(Note: `"peft_type": "PREFIX_TUNING"` is refused fail-closed with `Error::Unsupported` because virtual past-KV prefixes are incompatible with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots.)*
 
-For DPO, `--cache-ref-logprobs FILE` caches reference scores from the frozen
-base by default. To score the frozen SFT adapter instead, combine it with
-`--init-adapter DIR` and `--ref-from-init-adapter`.
+For DPO (`--loss dpo`), reference NLL caching is **enabled by default** via an auto content-addressed
+file `<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors` (override with `--cache-ref-logprobs FILE`,
+or opt out with `--no-ref-cache`). Combining `--init-adapter DIR` with `--loss dpo` fails closed
+(`exit 2`) unless you pass `--ref-from-init-adapter` (recommended for SFT->DPO; scores the frozen
+init adapter and persists `dpo_ref_meta.json` on resumable runs) or explicit `--allow-base-ref`.
 [DPO reference cache contract](FP_CONTRACT_DPO.md#4-reference-nll-cache---cache-ref-logprobs)
 
 ## Quick start
@@ -97,7 +99,13 @@ safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.m
 `--init-adapter DIR` (warm-start from PEFT weights with fresh AdamW, ignoring sidecars),
 `--max-steps-this-run K` (cap one slice at `K >= 1` steps while keeping `--steps N` as the global
 schedule horizon; auto-implies `--save-trainer-state`), `--save-trainer-state` (persist trainer
-sidecars on single-shot runs), `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
+sidecars on single-shot runs), `--yield-on-file PATH` / `--min-hold-secs N` (cooperative
+step-boundary GPU yield flushing the checkpoint and exiting `75`; auto-implies
+`--save-trainer-state`), `--loop-depth-eval-jsonl FILE` / `--loop-depth-eval-every N` /
+`--loop-depth-ref K1,K2,...` / `--loop-depth-max-drift F` / `--loop-depth-min-final-gain F`
+(periodic Inkling-2 loop-depth trajectory guard writing `loop_depth_history.jsonl` /
+`loop_depth_abort.json`), `--loop-aux-exit-weight W` (`0.0..=0.5`, stochastic early-pass auxiliary
+CE loss on single-span `P >= 2` Inkling-2 / Nanbeige models), `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
 `--skip-preflight`, `--preflight-only`, `--trace-peak-mem` (training memory preflight, [below](#training-memory-preflight)),
 `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
 plus those projections and are mutually exclusive with `--targets`). Pairs
@@ -154,9 +162,11 @@ deploy the saved adapter with `generate --adapter` or `serve --lora`. See
 ## Resume a training run
 
 Set the full schedule with `--steps` on the first invocation. Use `--max-steps-this-run`
-to stop after a slice and save the adapter and trainer state. To resume a run created with
-`--data`, pass the training data again. Keep the same base model and activation
-checkpoint interval.
+(or `--yield-on-file PATH` with `--min-hold-secs N`, default `300 s`, exiting `75` at completed
+optimizer step boundaries) to stop cleanly and save the adapter and trainer state on both
+`lora-train` and `dpo-train` (`full-train` also supports `--yield-on-file`, flushing its HF
+safetensors checkpoint and exiting `75`). To resume a run created with `--data`, pass the training
+data again. Keep the same base model and activation checkpoint interval.
 
 ```bash
 rustymetal lora-train --steps 100 --max-steps-this-run 40 --lr-schedule cosine \
@@ -164,10 +174,12 @@ rustymetal lora-train --steps 100 --max-steps-this-run 40 --lr-schedule cosine \
 rustymetal lora-train --resume adapter --data train.jsonl --out adapter model.gguf
 ```
 
-The second invocation continues at step 40 of the original 100-step schedule. To train
-from an existing adapter with a fresh optimizer and schedule, use `--init-adapter DIR`.
-See the [LoRA resume contract](FP_CONTRACT_LORA_RESUME.md) for the files and checks
-used during resume.
+The second invocation continues at step 40 of the original 100-step schedule (`0-ULP` bit-identical
+to an uninterrupted run, including `--loop-aux-exit-weight > 0` and DPO auto ref-cache with zero
+recomputed reference forwards). To train from an existing adapter with a fresh optimizer and
+schedule, use `--init-adapter DIR` (on `dpo-train --loss dpo`, also pass `--ref-from-init-adapter`
+or `--allow-base-ref`). See the [LoRA resume contract](FP_CONTRACT_LORA_RESUME.md) for the files
+and checks used during resume.
 
 ## Batches and gradient accumulation
 

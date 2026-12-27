@@ -257,3 +257,19 @@ a mixed decode tick. [WSP format and rounding](FP_CONTRACT_WSP.md#1131-read-only
 [GLM-5 trunk](../crates/rustymetal/src/glm5/model.rs) ·
 [GLM-5 batched decode](../crates/rustymetal/src/glm5/batch_decode.rs) ·
 [GLM-5 MTP](../crates/rustymetal/src/glm5/mtp.rs).
+
+### Looped-span preflight and `--loop-passes` clamping (`glm_loop`)
+
+- **Header-only looped span (`nn::looped_header_from_path`, `nn/loop_spans.rs`):** recognizes
+  `glm_loop` in GGUF headers and HF `config.json` aliases (`loop_start`/`loop_region_start`/`loop_start_layer`,
+  `loop_end`/`loop_region_end`/`loop_end_layer`, `loop_cycles`/`num_loop_cycles`/`num_loops`, and the
+  78-layer `glm_loop` default `26..54 x 2`). Used by `wsp edit` (`--allow-looped-layer` preflight for
+  explicit `--layer` inside the looped core) and by `--loop-passes` validation.
+- **Runtime pass clamping (`LlamaModel::set_loop_passes`, `--loop-passes N`):** clamps `loop_cycles`
+  to `N in 1..=P` and truncates `g5.loop_gates` to `passes` (`nn/loop_spans.rs`), validated at
+  execution time by `Glm5LoopConfig::validate_exec` (`loop_cycles >= 1`, `glm5/loop_core.rs`) in both
+  single-slot and batched forwards and folded into `serve` persisted KV `model_id` as `;loop_passes=N`.
+- **Training aux-exit refusal:** `lora-train --loop-aux-exit-weight > 0` fails closed pre-load
+  (`exit 2`, `precheck_loop_flags_from_path` in `examples/lora_train_support/loop_guard.rs`) and
+  post-load (`validate_loop_aux_exit_weight` in `lora/batch.rs`) on GLM 5.4 (only trainable
+  Inkling-2 and Nanbeige looped models are accepted).

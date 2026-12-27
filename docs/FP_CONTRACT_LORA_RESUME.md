@@ -1,10 +1,12 @@
 # Floating-Point & Persistence Contract: LoRA Exact Resume (`--resume` & `--init-adapter`)
 
 This document specifies the bit-exact continuation (`1 x N == K x (N / K)` at **0 ULP**) and
-four-file checkpoint persistence and interrupted-write detection for `rustymetal::lora::checkpoint` and
-`rustymetal lora-train --resume` / `--init-adapter` / `--max-steps-this-run` /
-`--save-trainer-state` (`crates/rustymetal/src/lora/checkpoint/`, `src/optim.rs`,
-`examples/lora_train.rs`).
+four-file checkpoint persistence and interrupted-write detection for `rustymetal::lora::checkpoint`,
+`DpoTrainer::{save_checkpoint, from_checkpoint}`, `rustymetal::lora::yield_ctl`, and
+`rustymetal lora-train` / `dpo-train` `--resume` / `--init-adapter` / `--max-steps-this-run` /
+`--save-trainer-state` / `--yield-on-file` (`crates/rustymetal/src/lora/checkpoint/`,
+`src/dpo/checkpoint.rs`, `src/lora/yield_ctl.rs`, `src/optim.rs`,
+`examples/lora_train.rs`, `examples/dpo_train.rs`).
 
 ## 1. Exact Continuation Invariant (0 ULP, No Tolerance Band)
 
@@ -176,7 +178,7 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
 
 ## 4. Test Obligations
 
-- `crates/rustymetal/tests/lora_resume/` (T1–T5):
+- `crates/rustymetal/tests/lora_resume/` (T1–T7):
   - T1: `1x6 == 3x2` (`DIR == --out`, GPU & CPU, `checkpoint_every in {0, 1}`) across LoRA, DoRA
     (`loraplus = 8`), IA³, `modules_to_save`, `rslora`, `--peft-experts`, and non-restarting cursor
     wrap (`len = 7, 3x3 = 9` across epoch boundary).
@@ -193,8 +195,14 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `collinearity_floor` difference, legacy v1 missing-key pristine vs patched, `(true, None)`
     failed rollback & stacked session/replay on save and resume), tamper tests (delete key, set
     `null`, inject hex, substitute hex -> `checkpoint_id mismatch`), and malformed JSON values.
+  - T7 (`yield_and_loop_guards.rs`): cooperative step-boundary yield (`--yield-on-file`,
+    `--min-hold-secs`, `exit 75`) 0-ULP resume parity across `lora-train` (including
+    `--loop-aux-exit-weight > 0`) and `dpo-train` (with auto ref-cache, `dpo_ref_meta.json`, and
+    fail-closed `pi_ref = "init_adapter"` resume guards), clean HF-checkpoint yield (`exit 75` +
+    `config.json`) on `full-train`, plus `LoopDepthGuard` step-0 baseline reload from
+    `loop_depth_history.jsonl`.
 - `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`): pre-load CLI flag refusals +
   end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch` split/resume/refusal/warm-start
   lifecycle, and sidecar lifecycle.
-- `crates/capi/tests/abi/sampling_lora.rs` (T7): C11 `rx_model_lora_load == RX_OK` on an
+- `crates/capi/tests/abi/sampling_lora.rs` (T8): C11 `rx_model_lora_load == RX_OK` on an
   adapter directory containing `optimizer_state.safetensors` and `trainer_state.json`.

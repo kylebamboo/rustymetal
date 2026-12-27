@@ -194,3 +194,13 @@ metadata files under temporary names and renames each one only after the weights
 some metadata files were not updated; a crash between the weight commit and those renames can
 likewise leave the previous `config.json` or tokenizer files beside the new weights. Any other
 `Err` leaves the previous checkpoint as the one that loads.
+
+## Cooperative step-boundary yield (`--yield-on-file`)
+
+`rustymetal full-train` (`examples/full_train.rs`) integrates `lora::yield_ctl::YieldController`
+(`--yield-on-file PATH`, `--min-hold-secs N`, default `300 s`, `0` for tests). `YieldConfig::validate_cli`
+exits `2` pre-load if `--min-hold-secs` is passed without `--yield-on-file`. When `PATH` (existing
+regular file or non-empty directory) is present at a completed optimizer step boundary strictly before
+`--steps` once elapsed time reaches `--min-hold-secs`, `full-train` drops `FullTrainer`, flushes the
+crash-safe HF safetensors checkpoint via `save_checkpoint`, logs
+`[yield] step={s}/{steps} yielded cleanly on {path}`, and exits with status `75` (`EX_TEMPFAIL`).

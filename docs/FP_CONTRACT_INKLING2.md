@@ -442,15 +442,18 @@ cacheless, eval-only shared-prelude pass:
      passes and runs the coda under `dropout_pass_guard(0)`.
    - **Nanbeige (`checkpoint::hidden_nanbeige_with_aux`):** captures `x` at the end of pass `k`
      (`pass + 1 == k`) before the inter-pass norm.
-   - **Loss & scaling (`batch_nll_sum_with_aux`):** computes `main_sum` and `aux_sum` via the
-     unmasked-row `LOSS_CHUNK_ROWS = 128` chunked-CE custom VJP and forms
-     `total_sum = add(main_sum, mul(aux_sum, f32(w)))`, scaled once at optimizer step commit by
-     `c = div(1.0, f32(total_targets))` (identical across `accum >= 1`). `loss_main` and `loss_aux`
-     are reported separately in `StepStats` and checked for finiteness pre-commit.
+   - **Loss & scaling (`batch_nll_sum_with_aux`, `batch_loss_with_aux`):** computes `main_sum` and
+     `aux_sum` via the unmasked-row `LOSS_CHUNK_ROWS = 128` chunked-CE custom VJP and forms
+     `total_sum = add(main_sum, mul(aux_sum, f32(w)))`. Single-batch `step_batch` (`batch_loss_with_aux`)
+     divides each sum by `f32(targets)` (`BinaryOp::Div`), while `accumulate` + `apply` (`step_accum`)
+     multiplies the accumulated sums and gradients once at optimizer step commit by
+     `c = div(1.0, f32(total_targets))` (`BinaryOp::Mul`, matching `batch_loss` vs `accumulate`/`apply`).
+     `loss_main` and `loss_aux` are reported separately in `StepStats` and checked for finiteness pre-commit.
    - **Checkpointing & T2 parity:** Unrolled trunk backward accumulates the fork gradient
      `g_in^(k) = g_from_pass_{k+1}^(k) + w * dL_k/dh^(k)` at pass `k` identically for `ck = 0` and
-     `ck = 1` (`0-ULP` `ck = 0 == ck = 1` and `0-ULP` `Device::Gpu == Device::Cpu`, verified with
-     `dropout > 0`, unfrozen coda, `accum = 2`, and central finite-difference gradient checks).
+     `ck = 1` (`0-ULP` `ck = 0 == ck = 1` and `0-ULP` `Device::Gpu == Device::Cpu`, verified in
+     `crates/rustymetal/tests/inkling2/loop_aux_and_guards.rs` with `dropout > 0`, unfrozen coda,
+     `accum = 2`, and central finite-difference gradient checks).
 4. **Runtime pass clamping (`LlamaModel::set_loop_passes`, `--loop-passes N`):**
    - Clamps a single-span looped decoder (`Inkling-2`, `Nanbeige`, `GLM 5.4`) to `N in 1..=P`
      (syncing `config.num_layers = nb.logical_layers()` on `Nanbeige` and truncating `loop_gates` on

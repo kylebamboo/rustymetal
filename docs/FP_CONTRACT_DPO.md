@@ -242,8 +242,12 @@ init adapter and its saved modules. Both modes include any edits already applied
    weights and uses the same snapshot's digest for the cache key. A digest mismatch during capture
    returns `Error::Io`.
 
-   Resumable DPO checkpoints atomically write `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`)
-   alongside the trainer checkpoint. On `--resume` with `--loss dpo`, `load_dpo_ref_meta` fails closed
+   Resumable DPO checkpoints (`DpoTrainer::save_checkpoint` / `DpoTrainer::from_checkpoint` in
+   `crates/rustymetal/src/dpo/checkpoint.rs`, reusing the 4-file `lora::checkpoint` layout)
+   persist adapter and trainer state; when ref-caching is active, `dpo-train` also atomically
+   writes `dpo_ref_meta.json` (`{"pi_ref": ..., "init_adapter_sha256": ...}`) via
+   `save_dpo_ref_meta_atomic` (`examples/dpo_train_support/mod.rs`) alongside
+   `DpoTrainer::save_checkpoint`. On `--resume` with `--loss dpo`, `load_dpo_ref_meta` fails closed
    (`exit 2`) on unreadable or malformed JSON, missing fields, empty/`none` digest for `init_adapter`,
    or unknown `pi_ref` (returning `None` only on `NotFound`). When the checkpoint is anchored to
    `pi_ref = "init_adapter"`, `--resume` refuses `--no-ref-cache`, refuses `--rewrite-ref-logprobs`,
@@ -269,9 +273,11 @@ init adapter and its saved modules. Both modes include any edits already applied
    `Error::Unsupported` and suggests `--batch 1`.
 
 Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
-`crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`, and
+`crates/rustymetal/tests/train_suite/dpo_ref_cache_and_export_boundaries.rs`,
+`crates/rustymetal/tests/lora_resume/yield_and_loop_guards.rs`, and
 `crates/rustymetal/tests/cli_suite/refusals.rs`) cover the 0-ULP round trip and CPU/GPU load,
-training parity, cache validation, and CLI create/hit/rewrite/corrupt cases.
+training parity, auto ref-cache, SFT->DPO anchor guards, 4-file DPO resume/yield, cache validation,
+and CLI create/hit/rewrite/corrupt cases.
 
 ---
 

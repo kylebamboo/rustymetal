@@ -79,7 +79,7 @@ quantisation, KV store dtype, KV window, the model's own sliding window (Mistral
 set), the LoRA adapter config, a digest of the residual
 steering (control vectors; none = no steering), and the model identity (CLI: canonical path +
 size + mtime of the GGUF or of each file of a model directory, plus each startup adapter's with
-its scale, multimodal projector identities, and `+mtp:<id>` for an external `--mtp-model` sidecar;
+its scale, multimodal projector identities, `+mtp:<id>` for an external `--mtp-model` sidecar, and `;loop_passes=N` when `--loop-passes N` / `"loop_passes": N` is configured;
 the multi-model router sets it the same way per model). Any difference refuses the
 restore (400, naming the differing fields). Files written before the steering digest was added
 no longer match (cache misses).

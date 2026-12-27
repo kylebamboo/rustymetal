@@ -346,12 +346,17 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
   version. Guard metrics are updated as checks run, and `accepted` records whether any candidate
   committed during the invocation.
 - **Looped-layer and forward-budget preflight (`examples/wsp/edit_preflight.rs`, `examples/wsp/common.rs`, `examples/wsp/edit_nullspace.rs`):**
-  - `check_looped_layer_preflight` refuses `target_layer` in `cfg.core_start..cfg.core_end`
-    when `cfg.num_passes > 1` (Inkling 2 Loop) or any layer when `loops > 1` (Nanbeige) with
-    `Error::InvalidArgument` unless `--allow-looped-layer` is passed (which emits a stderr
-    amplification warning and continues; Nanbeige remains refused by `check_wsp_supported`).
-    `check_edit_header` runs this check from GGUF/HF headers before loading weights when
-    `--layer` is explicit or `loops > 1`, and `edit::run` re-checks the resolved layer after load.
+  - `check_looped_layer_preflight` checks unified `nn::LoopedSpan` intervals (`nn/loop_spans.rs`:
+    Inkling 2 Loop `core_start..core_end` with `num_passes > 1`, Nanbeige full-stack `0..phys_layers`
+    with `loops > 1`, and GLM 5.4 / `glm_loop` `loop_start..loop_end` with `loop_cycles > 1`,
+    including HF aliases `loop_start`/`loop_region_start`/`loop_start_layer`,
+    `loop_end`/`loop_region_end`/`loop_end_layer`, `loop_cycles`/`num_loop_cycles`/`num_loops`, and
+    the 78-layer `glm_loop` default `26..54 x 2`) and refuses any `target_layer` inside a looped span
+    with `Error::InvalidArgument` unless `--allow-looped-layer` is passed (which emits a stderr
+    amplification warning and continues; looped Nanbeige and looped GLM-5 remain refused by
+    `check_wsp_supported`). `check_edit_header` runs this check from GGUF/HF headers before loading
+    weights when `--layer` is explicit or a full-stack loop covers all physical layers, and
+    `edit::run` re-checks the resolved layer after load.
   - `select_target_layer` (`select_looped_inkling2_target`) on looped Inkling 2
     (`cfg.num_passes > 1`) chooses the first eligible physical layer in
     `(cfg.core_end..num_layers).chain(0..cfg.core_start)` before falling back to `num_layers / 2`,
