@@ -511,8 +511,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
 
-    // Bind the live TCP listener at t = 0 ms and serve `503 Loading model` until weights and
-    // warmup complete (matches the reference server's readiness probing, avoiding ECONNREFUSED windows).
+    // Bind immediately and serve `503 Loading model` through weight load and warmup.
+    // This matches reference-server readiness probing and avoids ECONNREFUSED.
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| Error::Io(format!("cannot bind {bind_addr}: {e}")))?;
