@@ -358,3 +358,146 @@ fn router_config_parses_and_validates_kv_spill_fields() {
         assert!(parse_router_config_json(bad_json).is_err(), "expected invalid router config: {bad_json}");
     }
 }
+
+#[test]
+fn spill_router_cli_rejects_an_implicit_alias_collision_and_spill_overrides() {
+    let config = super::TmpPath::new("spill-alias-collision", "models.json");
+    std::fs::write(
+        &config,
+        r#"{
+            "defaults":{"paged_kv":true,"kv_quant":"tq4","kv_spill_dir":"slabs","kv_gpu_pages":2},
+            "models":[{"path":"first.gguf","alias":"repeat"},{"path":"repeat-00001-of-00002.gguf"}]
+        }"#,
+    )
+    .unwrap();
+    let config_path = config.to_str().unwrap();
+    let (code, _, err) = run_code(&["serve", "--models-config", config_path]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("duplicate model alias \"repeat\""), "{err}");
+
+    // Use a valid sibling configuration so alias validation cannot mask flag rejection.
+    std::fs::write(
+        &config,
+        r#"{
+            "defaults":{"paged_kv":true,"kv_quant":"tq4","kv_gpu_pages":2},
+            "models":[{"path":"first.gguf"},{"path":"second.gguf"}]
+        }"#,
+    )
+    .unwrap();
+    for (flag, spelling, key) in [
+        ("--kv-spill-dir", "--kv-spill-dir=slabs", "kv_spill_dir"),
+        ("--kv-gpu-pages", "--kv-gpu-pages=2", "kv_gpu_pages"),
+        ("--kv-spill-kappa", "--kv-spill-kappa=3", "kv_spill_kappa"),
+        (
+            "--spill-deterministic",
+            "--spill-deterministic",
+            "spill_deterministic",
+        ),
+        (
+            "--no-spill-deterministic",
+            "--no-spill-deterministic",
+            "spill_deterministic",
+        ),
+        (
+            "--kv-spill-transcode-v2b",
+            "--kv-spill-transcode-v2b",
+            "kv_spill_transcode_v2b",
+        ),
+        (
+            "--no-kv-spill-transcode-v2b",
+            "--no-kv-spill-transcode-v2b",
+            "kv_spill_transcode_v2b",
+        ),
+    ] {
+        let (code, _, err) = run_code(&["serve", "--models-config", config_path, spelling]);
+        assert_eq!(code, Some(1), "{spelling}: {err}");
+        assert!(
+            err.contains(&format!("refusing {flag} (set")) && err.contains(key),
+            "{spelling}: {err}"
+        );
+    }
+}
+
+#[test]
+fn spill_kappa_above_gpu_pages_is_a_prefetch_budget() {
+    use rustymetal::kvcache::lru_dual::{DualLruConfig, LayerDualLru, PagePinTable};
+    use rustymetal::serve::config::parse_router_config_json;
+
+    let missing = super::TmpPath::new("spill-kappa-budget", "missing.gguf");
+    let (code, _, err) = run_code(&[
+        "serve",
+        "--port",
+        "0",
+        "--paged-kv",
+        "--fast",
+        "--kv-quant",
+        "tq4",
+        "--kv-gpu-pages=2",
+        "--kv-spill-kappa=3",
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains(missing.to_str().unwrap()), "{err}");
+
+    let router = parse_router_config_json(
+        r#"{"models":[{"path":"model.gguf","paged_kv":true,"kv_quant":"tq4","kv_gpu_pages":2,"kv_spill_kappa":3}]}"#,
+    )
+    .unwrap();
+    let spill = &router.models[0].serve.persist.kv_spill;
+    assert_eq!((spill.gpu_pages, spill.kappa), (Some(2), 3));
+    let mut lru = LayerDualLru::new(
+        0,
+        DualLruConfig {
+            gpu_pages: spill.gpu_pages.unwrap(),
+            kappa: spill.kappa,
+            ..DualLruConfig::default()
+        },
+        PagePinTable::default(),
+    );
+    let pages = [10, 11, 12, 13, 14];
+    let decision = lru.decision_from_gpu(&pages, &[0], &[1, 2, 3, 4]);
+    assert_eq!(decision.cold_faults, [10]);
+    assert_eq!(decision.deferred_prefetch, [11, 12, 13]);
+    assert_eq!(
+        lru.commit_step_barrier(&pages, &decision, &[10, 11, 12, 13]),
+        [11, 12]
+    );
+    assert_eq!(lru.resident_pages(), [13, 10]);
+}
+
+#[cfg(unix)]
+#[test]
+fn spill_dir_cli_passes_paths_to_the_runtime() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let root = super::TmpPath::dir("spill-cli-paths", "root");
+    let real_dir = root.join("real");
+    fs::create_dir(&real_dir).unwrap();
+    let file = root.join("ordinary-file");
+    fs::write(&file, b"unchanged").unwrap();
+    let link = root.join("spill-dir-link");
+    symlink(&real_dir, &link).unwrap();
+    let missing = root.join("missing.gguf");
+    for spill_path in [link, file.join("slabs")] {
+        let (code, _, err) = run_code(&[
+            "serve",
+            "--port",
+            "0",
+            "--paged-kv",
+            "--fast",
+            "--kv-quant",
+            "tq4",
+            "--kv-spill-dir",
+            spill_path.to_str().unwrap(),
+            missing.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(1), "{spill_path:?}: {err}");
+        assert!(
+            err.contains(missing.to_str().unwrap()),
+            "{spill_path:?}: {err}"
+        );
+    }
+    assert_eq!(fs::read_dir(real_dir).unwrap().count(), 0);
+    assert_eq!(fs::read(file).unwrap(), b"unchanged");
+}

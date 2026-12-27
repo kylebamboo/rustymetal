@@ -613,3 +613,8 @@ fn kv_spill_post_truncate_and_release_never_poisons_reallocated_gen_plus_one() {
     assert_eq!(outs[1], clean_b, "post-truncate Request B diverged from clean run (stale Request A spill faulted in)");
     assert_eq!(outs[3], clean_b, "post-release Request B diverged from clean run (stale payload faulted in)");
 }
+
+#[cfg(unix)]
+mod arena_boundaries;
+#[cfg(target_os = "macos")]
+mod live_sweep;
