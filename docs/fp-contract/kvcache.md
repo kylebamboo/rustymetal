@@ -1147,7 +1147,8 @@ the exact shortconv window at any accepted boundary `base_len..=self.len`). The 
 ### Checkpoint profile KV calibration
 
 The explicit Fast GPU checkpoint calibration (`preflight/autotune/calibrate.rs`,
-`bin/cli/tune/calibration.rs`) primes the 16 unquantised sink rows (`SINK_ROWS`),
+shared `LiveCalibrationModel` / `sparse_probe_eligible` in `serve/profile/unified.rs`,
+used by `tune`, `serve`, `generate`, and `bench`) primes the 16 unquantised sink rows (`SINK_ROWS`),
 prefills three 64-token blocks (`PREFILL = 3 * SEAL_ROWS`, `prefill_chunk = Some(64)`),
 then compares 16 single-token decode logits (`STEPS = 16`, `REQUIRED_CONTEXT = 224`
 checked against `max_position_embeddings`) on the same token trajectory (greedy tokens

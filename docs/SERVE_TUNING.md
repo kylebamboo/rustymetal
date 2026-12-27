@@ -29,7 +29,46 @@ Measured on Apple M3 Ultra (`rustymetal serve --slots 2 --ctx-size 32768`, ~13.5
 
 ## Tier T1 tune profile
 
-Fast decoder `serve` looks for a matching `tune_profile.json` for each model.
+Fast GPU decoders in `serve` (single-model `apply_serve_profile` and router
+`apply_serve_unified_or_legacy`), `generate`, and `bench` (`resolve_bench_profile`)
+check the **unified per-checkpoint profile** (`$XDG_CACHE_HOME/rustymetal/profiles/<fingerprint>.json`,
+fallback `$HOME/.cache/rustymetal/profiles/<fingerprint>.json`, `schema_version: 1`) first via
+`serve::profile::unified::resolve_unified_profile_in`, falling back to legacy schema-v2
+`tune_profile.json` only when no unified profile applies.
+
+Unified profile resolution follows three trigger policies (`CalibrationTrigger`):
+
+- **Default (`CacheOnly`):** reads a valid cached unified profile without blocking on calibration
+  on a cache miss. Corrupt or mismatched files log `profile: ignoring <path> (<error>)` and fall
+  back to legacy `tune_profile.json` (or static defaults).
+- **`--kv-quant auto` (`BestEffortOnMiss`):** on Fast GPU (and non-`--embeddings`, non-`--paged-kv`
+  on `serve`), calibrates on a cache miss and ignores calibration/write failures with
+  `profile: ignoring calibration (<error>)`. If the profile's empirical KL probe rejected sealed
+  TQ4 (`kv_probe_mean_kl` present with `kv_quant: "none"`), `--kv-quant auto` stays dense (`none`).
+- **`--autotune` / `--recalibrate` (`Strict`):** `--autotune` calibrates and caches on a cache
+  miss; `--recalibrate` forces fresh bounded calibration and atomic overwrite (both fail closed on
+  I/O or target errors). Bidirectional encoders refuse `--autotune` and `--recalibrate`
+  (`--autotune / --recalibrate does not apply to a bidirectional encoder model`).
+
+Under `--exact`, `--t2`, `--cpu`, `--no-tune-profile`, or `--no-autotune` (even when combined with
+`--autotune` or `--recalibrate`), unified profile resolution is silently bypassed with **zero disk
+I/O** (`UnifiedProfileMode::enabled() == false`) and static Tier T1 defaults stay active.
+
+When a unified profile applies, stderr prints `profile: hit <path> (...)` or
+`profile: calibrated in <ms> ms -> saved <path>`. `serve` applies `t1_thresholds` and merges
+`kv_quant`, `kv_sparse_top_k`, `kv_sparse_delta`, `attn`, and `slots` via
+`apply_unified_profile_overrides` (plus `spec_k`, `prefill_chunk`, `profile`, and
+`pruned_draft_head` from `serve_knobs`), except under `--embeddings` or `--paged-kv` where only
+`t1_thresholds` apply. `generate` and `bench` apply `t1_thresholds`, KV quant/sparse/delta, and
+`attn` (plus `prefill_chunk` on `generate`). Explicit CLI flags and `--models-config` fields always
+win; `--low-mem` blocks cached KV/sparse/attn/slots/prefill settings, active draft/MTP or
+`--context-shift` blocks auto TQ4 and auto sparse, and explicit `--[no-]kv-tq4-protect-boundaries`
+(or `bench --share`) blocks auto sparse.
+
+### Legacy `tune_profile.json` fallback
+
+When no unified checkpoint profile applies, Fast decoder `serve`, `generate`, and `bench` look for
+a matching legacy `tune_profile.json`.
 The cache path is `$XDG_CACHE_HOME/rustymetal/tune_profile.json`, falling back to
 `$HOME/.cache/rustymetal/tune_profile.json`. The regular JSON file has a 4 MiB
 limit. The root must contain `"schema_version": 2` and an `entries` array.
@@ -69,7 +108,7 @@ A missing file, unavailable checkpoint inventory, or no entry for the topology,
 draft, and requested profile silently selects static thresholds. A host or
 build mismatch for that combination, an invalid matching entry, or a read or
 format error selects static thresholds with `serve: ignoring tune_profile.json entry (…); using default static T1`
-on stderr. `--no-tune-profile`, `--exact` / `--t2`, and `--cpu` bypass lookup.
+on stderr. `--no-tune-profile` / `--no-autotune`, `--exact` / `--t2`, and `--cpu` bypass lookup.
 Bidirectional encoder CLI paths use static thresholds.
 
 Router admission resolves the profile for the individual model before reserving
@@ -144,8 +183,9 @@ and caches one `schema_version: 1` JSON profile (4 MiB limit) per checkpoint fin
   `profile: calibrated in <ms> ms -> saved <path>` on stderr. The library helper
   `apply_unified_profile_overrides` merges a `UnifiedProfile` with explicit CLI flags so
   explicit flags always win and changing `kv_quant` or disabling `kv_sparse_top_k` clears
-  cached dependent sparse settings. (`serve`, `generate`, and `bench` startup currently
-  continue to read schema-v2 `tune_profile.json` via `resolve_checkpoint_tune_profile`.)
+  cached dependent sparse settings. `serve` (single-model and router), `generate`, and
+  `bench` all resolve unified profiles first via `serve::profile::unified` and fall back to
+  legacy schema-v2 `tune_profile.json` only when no unified profile applies.
 
 #### Legacy mode: A–B–A hill-climber (`tune_profile.json`)
 
@@ -292,7 +332,8 @@ ceiling, the solver returns the memory-fitting minimum of 64.
 `rustymetal tune` uses the solver to seed slots, KV format, prefill chunk, and draft
 settings before model load in `--dry-run` and legacy hill-climber mode (and to size
 watchdog limits in checkpoint calibration). The legacy live evaluator uses the requested
-CLI context length. Serving startup loads matching saved schema-v2 `tune_profile.json`
+CLI context length. Serving startup resolves matching unified checkpoint profiles first
+(`profiles/<fingerprint>.json`), falling back to legacy schema-v2 `tune_profile.json`
 entries through the profile reader.
 
 ## Multi-connection profile benchmarks (`scripts/bench_serve_profiles.py`)

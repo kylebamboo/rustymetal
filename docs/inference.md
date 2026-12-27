@@ -65,13 +65,14 @@ it in the generate arguments. See the [generate CLI reference](CLI_REFERENCE.md#
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
 | `--mtp-model PATH` | attach an external NemoChonk MTP sidecar GGUF (REAP-safe; defaults `K = 3`; mutually exclusive with inline MTP, `--no-mtp`/`--mtp 0`, `--adapter`/`--fuse-adapter`, `--draft-model`, `--draft-head`, and encoders) |
 | `--mtp-min-accept P` | acceptance threshold in `[0, 1]` (default `0.12`) for sidecar (`--draft-head`), inline MTP (`--mtp K > 0`), or external `--mtp-model` generation |
-| `--attn flash` | select flash attention explicitly. Fast generation can also select it from a [matching tune profile](SERVE_TUNING.md#tier-t1-tune-profile). |
+| `--attn flash` | select flash attention explicitly. Fast generation can also select it from a [matching checkpoint or tune profile](SERVE_TUNING.md#tier-t1-tune-profile). |
 | `-md PATH`, `--draft-model PATH`, `--model-draft PATH` | use a same-vocabulary attention-only draft model (or auto-detect a `rustymetal.draft_head` sidecar). Positive `--mtp K` conflicts with an external draft. |
 | `--draft-head PATH` | use a target-conditioned sidecar (`rustymetal.draft_head` from `draft-train`); refuses standalone checkpoints, `--draft-model`, and `--mtp K > 0` |
 | `--draft-k N`, `--draft-max N` | set external draft or sidecar depth to `1..=7` (default `4`; requires `--draft-head` or `--draft-model`) |
 | `--draft-p-min P`, `--spec-max-ctx N`, `--pruned-draft-head MODE` | sidecar draft probability floor (default `0.75`), max verified context, and RMVF shortlist (`off\|256\|512\|auto`); require a sidecar (except explicit `--pruned-draft-head off`) |
 | `--mem-budget BYTES`, `--mem-budget-mib N` | override the GGUF offload working-set budget. The byte form takes at least 1 MiB and rounds down to MiB. |
-| `--no-tune-profile` | use the static T1 dispatch thresholds and skip cached generation settings while preserving the selected execution mode. See [tune profiles](SERVE_TUNING.md#tier-t1-tune-profile). |
+| `--no-tune-profile`, `--no-autotune` | ignore cached unified checkpoint profiles and legacy `tune_profile.json` with zero disk I/O and use static T1 dispatch thresholds while preserving the selected execution mode. See [tune profiles](SERVE_TUNING.md#tier-t1-tune-profile). |
+| `--autotune`, `--recalibrate` | `--autotune` calibrates and caches a Fast GPU checkpoint profile on cache miss; `--recalibrate` forces fresh calibration and atomic overwrite (both silently bypassed with zero disk I/O under `--exact`, `--t2`, `--cpu`, `--no-tune-profile`, or `--no-autotune`). |
 | `--cpu` | run on the CPU reference stream |
 
 In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and

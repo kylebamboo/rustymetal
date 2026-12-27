@@ -21,10 +21,15 @@ Rust <-> Python golden vectors for `rustymetal bench --eval [--share]` and `site
      long-context decode prefill `ctx_len - steps` when `--ctx >= 32768`) with exit `2` unless
      `--allow-slow-exact` is explicitly passed; the timing phase also validates peak KV memory
      upfront via `kv_estimate` + `check_memory` and generates vocab-safe synthetic prompts via
-     `offload::cli::synthetic_prompt_tokens`. In `ExecMode::Fast`, timing applies a matching `tune_profile.json`
-     entry scoped to a `T1ThresholdsGuard` (`apply_bench_tune_profile`); `--no-tune-profile`,
-     `--exact`, `--t2`, and `--cpu` force [static T1 thresholds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact),
-     and the guard is dropped and re-bound to `T1Thresholds::DEFAULT` before the `--eval` phase.
+     `offload::cli::synthetic_prompt_tokens`. In `ExecMode::Fast`, timing resolves a matching
+     unified per-checkpoint profile first (`resolve_bench_profile` -> `resolve_unified_profile_in`
+     + `apply_unified_profile_to_kv_and_attn`, supporting `--autotune`, `--recalibrate`, and
+     best-effort miss calibration under `--kv-quant auto`), falling back to legacy `tune_profile.json`
+     (`apply_bench_tune_profile`), with thresholds scoped to a `T1ThresholdsGuard`; `--no-tune-profile`,
+     `--no-autotune`, `--exact`, `--t2`, and `--cpu` force
+     [static T1 thresholds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact)
+     with zero disk I/O (even combined with `--autotune`/`--recalibrate`), and the guard is dropped
+     and re-bound to `T1Thresholds::DEFAULT` before the `--eval` phase.
      The timing execution mode is recorded in `engine.exec_mode` (`"fast"`, `"exact"`, or `"t2"`).
    - **All 4 `eval-v1` correctness gates MUST ALWAYS run in `ExecMode::Exact`** (Tier T2 `0-ULP GPU == CPU`,
      `AttnImpl::Exact`, `MatmulImpl::Exact`), strictly sequential (`batch = 1`, `tq = 1`, `mtp = 0`,

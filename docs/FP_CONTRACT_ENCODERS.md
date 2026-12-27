@@ -90,7 +90,7 @@ error naming the index.
   for text and token IDs as well as expanded media. The bound is
   `min(model.max_seq_len(), cfg.ctx_size)` and may be zero. For BERT,
   `max_seq_len()` deducts `pos_id_offset` with saturating subtraction.
-- Decoder-only options are refused at startup rather than ignored: `--lora`, `--mtp`, `--mtp-model`, `--loop-passes`, `--paged-kv`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--rewind-*`, `--no-arch-sampling-defaults`, sampling defaults (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty`), KV-cache options (`--kv-*`), and in the CLI `--draft-model`, `--control-vector`, `--f32-residual` and `--attn flash`.
+- Decoder-only options are refused at startup rather than ignored (`serve::encoder::refuse_decoder_options`): `--lora`, `--wsp-patch` / WSP scale flags, `--mtp`, `--mtp-model`, `--pruned-draft-head`, `--loop-passes`, `--autotune` / `--recalibrate`, `--paged-kv`, `--kv-spill-*`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--reasoning-cache-policy`, `--sort-tools`, `--rewind-*`, `--profile` / `--coop-prefill-chunk`, `--no-arch-sampling-defaults`, sampling defaults (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty`), KV-cache options (`--kv-*`), and in the CLI `--draft-model`, `--control-vector`, `--f32-residual` and `--attn flash`.
 - Compatible `qwen3vl_merger` vision and `qwen2.5o` audio projectors can attach to
   `EncoderModel::Bert`. Before preparing frame pixels or WAV samples, the HTTP
   worker checks post-expansion sequence lengths against the encoder and server
