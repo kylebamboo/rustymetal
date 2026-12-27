@@ -12,7 +12,7 @@ pub(super) mod store;
 use super::chat::{EncodedChat, thinking_disabled_with_defaults};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
-use super::http::{HttpRequest, begin_sse_prefix, write_json, write_json_prefix};
+use super::http::{HttpRequest, begin_sse_with_headers, write_json, write_json_with_headers};
 use super::params::{ParsedGenOpts, parse_gen_opts};
 use super::sampling::SamplingContext;
 use super::{parse_json_body, tools};
@@ -370,10 +370,42 @@ pub(super) fn handle_responses(
     if has_media && n_prompt >= sched.ctx_size {
         return Err((400, "context_length_exceeded", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
+    let spill_state = Arc::new(super::ctx_shift::RequestSpillState::default());
+    let escalate_exact = root.get("kv_spill_escalate_exact").and_then(Json::as_bool) == Some(true)
+        && linked.previous.is_some();
+    let exact_prompt_tokens = enc.tokens.clone();
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
     })?;
     let prompt_len = enc.tokens.len();
+    if prompt_len < n_prompt {
+        let blk = crate::kvcache::tq4::paged_sealed::PAGE_TOKENS;
+        let dropped = n_prompt - prompt_len;
+        spill_state.record(super::ctx_shift::SpillTelemetry {
+            reason: "ctx_shift",
+            mass: dropped as f32 / n_prompt.max(1) as f32,
+            churn: dropped.div_ceil(blk) as u32,
+            top_k: prompt_len.div_ceil(blk),
+            total_blocks: n_prompt.div_ceil(blk),
+        });
+        sched.metrics.record_kv_spill_event();
+    } else if escalate_exact {
+        let blk = crate::kvcache::tq4::paged_sealed::PAGE_TOKENS;
+        let prior_tokens = root
+            .get("previous_response_id")
+            .and_then(Json::as_str)
+            .and_then(|id| sched.responses.exact_recall_tokens(id))
+            .map_or(0, |t| t.len());
+        let total = prompt_len.max(prior_tokens).div_ceil(blk);
+        spill_state.record(super::ctx_shift::SpillTelemetry {
+            reason: "escalated_exact",
+            mass: 0.0,
+            churn: prior_tokens.div_ceil(blk) as u32,
+            top_k: total,
+            total_blocks: total,
+        });
+        sched.metrics.record_kv_spill_escalated_exact();
+    }
     if let Some(cp) = opts.cache_prefix_tokens
         && cp >= prompt_len
     {
@@ -403,6 +435,7 @@ pub(super) fn handle_responses(
     };
     let mut cache = GenerationCache::request(req, &chat_root, declared_tools, &mut enc, n_prompt);
     cache.response_anchor = history.as_ref().map(|h| Arc::clone(&h.anchor));
+    cache.kv_spill = Some(Arc::clone(&spill_state));
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
@@ -411,8 +444,8 @@ pub(super) fn handle_responses(
             prompt_tokens: enc.tokens,
             system_prefix_len: enc.system_prefix_len,
             history_calls: enc.history_calls,
-            explicit_prefix_len: opts.cache_prefix_tokens.or(enc.cache_control_prefix_len),
-            cache_prompt: opts.cache_prompt,
+            explicit_prefix_len: if escalate_exact { Some(0) } else { opts.cache_prefix_tokens.or(enc.cache_control_prefix_len) },
+            cache_prompt: opts.cache_prompt && !escalate_exact,
             stream: opts.stream,
             protocol: enc.protocol,
             split_reasoning,
@@ -435,7 +468,7 @@ pub(super) fn handle_responses(
     let mut asm = Assembler::new(meta, opts.stream);
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        if begin_sse_prefix(stream, Some(&admission.header())).is_err() {
+        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -473,12 +506,18 @@ pub(super) fn handle_responses(
                 };
                 let body = asm.finish(finish_reason, &tool_calls, usage);
                 if persist && !cancelled.load(Ordering::Relaxed) {
-                    sched.responses.insert(response_id, linked.items, asm.transcript_output(), history);
+                    sched.responses.insert_with_tokens(
+                        response_id,
+                        linked.items,
+                        asm.transcript_output(),
+                        history,
+                        Some(exact_prompt_tokens),
+                    );
                 }
                 if opts.stream {
                     let _ = asm.flush_events(stream);
                 } else {
-                    let _ = write_json_prefix(stream, 200, &body, Some(&admission.header()));
+                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref());
                 }
                 return Ok(());
             }

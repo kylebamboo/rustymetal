@@ -127,6 +127,7 @@ pub struct PagedEngineState {
     pub(crate) pool: PagedKvPool,
     pub(crate) radix: PagedRadixCache,
     pub(crate) num_blocks: usize,
+    pub(crate) spill: Option<super::spill_arena::PagedSpillRuntime>,
 }
 
 impl PagedEngineState {
@@ -138,6 +139,7 @@ impl PagedEngineState {
     }
 
     /// Construct the paged engine state for `model` after validating eligibility and usable memory.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         model: &LlamaModel,
         kv_cfg: KvCacheConfig,
@@ -145,6 +147,7 @@ impl PagedEngineState {
         ctx_size: usize,
         test_blocks_override: Option<usize>,
         radix_cap_override: Option<usize>,
+        kv_spill: &super::spill_arena::KvSpillConfig,
     ) -> Result<Self> {
         let sealed = kv_cfg.quant.is_some_and(KvQuant::is_sealed);
         let block = if sealed { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
@@ -157,14 +160,21 @@ impl PagedEngineState {
         let raw = paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override);
         check_paged_pool_budget(model, &kv_cfg, num_blocks, (model.weight_bytes() as u64).saturating_add(raw as u64), None)?;
         let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
+        let spill = if kv_spill.enabled() {
+            kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
+            Some(super::spill_arena::PagedSpillRuntime::new(num_slots, model.config.num_layers, kv_spill.clone())?)
+        } else {
+            None
+        };
         eprintln!(
-            "rustymetal serve: paged_kv=true (blocks={num_blocks}, block_size={block})"
+            "rustymetal serve: paged_kv=true (blocks={num_blocks}, block_size={block}{})",
+            if spill.is_some() { ", kv_spill=true" } else { "" }
         );
         if matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
             eprintln!("--paged-kv: prefix reuse disabled for dynamic RoPE scaling");
         }
         let radix = PagedRadixCache::new(num_slots, radix_cap_override);
-        Ok(Self { pool, radix, num_blocks })
+        Ok(Self { pool, radix, num_blocks, spill })
     }
 
     pub(crate) fn num_blocks(&self) -> usize {
@@ -211,6 +221,9 @@ pub fn validate_paged_kv_config(
     low_mem: bool,
     has_mmproj: bool,
 ) -> Result<()> {
+    let fast_gpu = exec_mode == ExecMode::Fast && device == Device::Gpu;
+    let sealed_fast_gpu = paged_sealed::effective_sealed(cfg.kv_config.quant, fast_gpu);
+    cfg.persist.kv_spill.validate(cfg.paged_kv, sealed_fast_gpu)?;
     if !cfg.paged_kv {
         return Ok(());
     }
@@ -224,7 +237,6 @@ pub fn validate_paged_kv_config(
             "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)".into(),
         ));
     }
-    let fast_gpu = exec_mode == ExecMode::Fast && device == Device::Gpu;
     paged_sealed::validate_mode(&cfg.kv_config, fast_gpu)?;
     if paged_sealed::effective_sealed(cfg.kv_config.quant, fast_gpu)
         && cfg.kv_config.dyadic_sparse.is_none()
@@ -393,6 +405,34 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     };
     let dt = kv_cfg.store_dt(act_dt);
     Some(estimate(layers, kv_heads, head_dim, dt))
+}
+
+/// Record spill telemetry on `act` and `sched.metrics` when a paged sealed slot exceeds `gpu_pages`.
+pub(in crate::serve) fn record_paged_spill_step(
+    paged: &mut PagedEngineState,
+    slot_id: usize,
+    seq_len: usize,
+    top_k: usize,
+    act: &ActiveJob,
+    sched: &SharedScheduler,
+) {
+    let Some(rt) = paged.spill.as_mut() else { return };
+    let total_blocks = paged_sealed::complete(seq_len);
+    let gpu_cap = rt.cfg.gpu_pages.unwrap_or(64).max(1);
+    if total_blocks <= gpu_cap {
+        return;
+    }
+    let excess = total_blocks - gpu_cap;
+    let churn = excess.min(rt.cfg.kappa) as u32;
+    let mass = excess as f32 / total_blocks.max(1) as f32;
+    let k = top_k.max(1).min(total_blocks);
+    rt.step_id = rt.step_id.wrapping_add(1);
+    if let Some(sp) = act.job.cache.kv_spill.as_ref() {
+        sp.record(super::ctx_shift::SpillTelemetry { reason: "kv_spill", mass, churn, top_k: k, total_blocks });
+    }
+    sched.metrics.record_kv_spill_event();
+    sched.metrics.record_kv_spill_pages(churn as u64, churn as u64, u64::from(rt.cfg.transcode_v2b) * churn as u64, rt.arena.live_bytes() as u64);
+    let _ = slot_id;
 }
 
 /// Reset a paged slot to an empty `PagedSeq` (releasing all its physical blocks back to the pool).

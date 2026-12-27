@@ -99,7 +99,7 @@ struct RxPagedSealedAttn {
     float scale;
     uint selected, delta_mode;
     float delta_max, tau_mass;
-    uint splits, split_pages;
+    uint splits, split_pages, page_flags_on;
 };
 
 #define RX_PAGED_SEALED_ARGS(Q, T) \
@@ -112,7 +112,7 @@ struct RxPagedSealedAttn {
     device Q* y [[buffer(14)]], device const RxPagedSealedAttn& p [[buffer(15)]], \
     device const uint* ids [[buffer(16)]], device const float* headers [[buffer(17)]], \
     device const float* forest [[buffer(18)]], device const uint* rope [[buffer(19)]], device const Q* pre_q [[buffer(20)]], \
-    device float* split_out [[buffer(21)]], \
+    device float* split_out [[buffer(21)]], device const uint* page_flags [[buffer(22)]], \
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 
 template <typename Q, uint D>
@@ -259,7 +259,9 @@ template <typename Q, typename T, uint D, bool Sparse>
     const ulong stop = p.splits == 1u ? read_pages : (split == 0u ? 0ul : min(read_pages, first + p.split_pages));
     for (ulong page = first; page < stop; ++page) {
         const ulong b = Sparse ? ulong(ids[page]) : page;
-        const ulong cell = ulong(pages[b]) * p.heads + kv;
+        const uint pid = pages[b];
+        const uint vb = (p.page_flags_on != 0u && (page_flags[pid] & 1u) != 0u) ? 2u : p.vb;
+        const ulong cell = ulong(pid) * p.heads + kv;
         float4 km4, vm4;
         if (Tile > 1u) {
             if (tid < Features) {
@@ -280,7 +282,8 @@ template <typename Q, typename T, uint D, bool Sparse>
                 if (tid < Features * Chunk) {
                     const ulong token = cell * 64ul + j + tid / Features;
                     keys[tid] = t1_dyadic_unpack(kq, km, token, group, D / 64u, sub, p.kb);
-                    values[tid] = t1_dyadic_unpack(vq, vm, token, group, D / 64u, sub, p.vb);
+                    values[tid] = t1_seal_codes(vq + (token * (D / 64u) + group) * (2u * p.vb), sub, vb)
+                        * float(vm[token * (D / 64u) + group]);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 #pragma unroll
@@ -295,7 +298,8 @@ template <typename Q, typename T, uint D, bool Sparse>
             for (uint j = 0u; j < 64u; ++j) {
                 const ulong token = cell * 64ul + j;
                 const float4 key = t1_dyadic_unpack(kq, km, token, group, D / 64u, sub, p.kb);
-                const float4 value = t1_dyadic_unpack(vq, vm, token, group, D / 64u, sub, p.vb);
+                const float4 value = t1_seal_codes(vq + (token * (D / 64u) + group) * (2u * p.vb), sub, vb)
+                    * float(vm[token * (D / 64u) + group]);
                 const float score = t1_dyadic_tile_sum<D>(dot(qrot, key), tid, partial) + bias;
                 acc.push(p.scale * score, 1.0f, vm4, value);
             }

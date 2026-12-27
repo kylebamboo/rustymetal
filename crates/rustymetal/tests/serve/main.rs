@@ -15,6 +15,7 @@ mod embed;
 mod extent_props;
 mod harmony;
 mod ingress;
+mod kv_spill_lagrangian_lru;
 mod logprobs;
 mod mistral_think;
 mod muse15;

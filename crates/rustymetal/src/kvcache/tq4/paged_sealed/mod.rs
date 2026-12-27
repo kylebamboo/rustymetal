@@ -2,6 +2,7 @@
 
 pub(crate) mod ops;
 mod dyadic_state;
+pub mod lru_dual;
 pub(crate) mod seal_tx;
 #[cfg(test)]
 mod neon_route;

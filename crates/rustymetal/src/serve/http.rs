@@ -340,7 +340,13 @@ pub fn write_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Res
 }
 
 pub(super) fn write_json_prefix(stream: &mut TcpStream, code: u16, body: &str, prefix: Option<&str>) -> std::io::Result<()> {
-    let prefix = prefix_headers(prefix);
+    write_json_with_headers(stream, code, body, prefix, None)
+}
+
+pub(super) fn write_json_with_headers(
+    stream: &mut TcpStream, code: u16, body: &str, prefix: Option<&str>, kv_spill: Option<&str>,
+) -> std::io::Result<()> {
+    let extra = extra_headers(prefix, kv_spill);
     let reason = status_reason(code);
     let bytes = body.as_bytes();
     let retry_after = if code == 429 { "Retry-After: 1\r\n" } else { "" };
@@ -353,7 +359,7 @@ pub(super) fn write_json_prefix(stream: &mut TcpStream, code: u16, body: &str, p
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         {prefix}\
+         {extra}\
          Connection: close\r\n\r\n",
         bytes.len()
     )?;
@@ -387,18 +393,27 @@ pub fn write_error(stream: &mut TcpStream, code: u16, err_type: &str, message: &
 }
 
 /// Begin an HTTP/1.1 Server-Sent Events (`text/event-stream`) stream.
-fn prefix_headers(prefix: Option<&str>) -> String {
-    prefix.map_or_else(String::new, |prefix| format!(
-        "Access-Control-Expose-Headers: x-rustymetal-prefix-break\r\nx-rustymetal-prefix-break: {prefix}\r\n"
-    ))
+fn extra_headers(prefix: Option<&str>, kv_spill: Option<&str>) -> String {
+    let mut expose = Vec::new();
+    let mut out = String::new();
+    if prefix.is_some() { expose.push("x-rustymetal-prefix-break"); }
+    if kv_spill.is_some() { expose.push("X-RustyMetal-Kv-Spill"); }
+    if !expose.is_empty() {
+        out.push_str(&format!("Access-Control-Expose-Headers: {}\r\n", expose.join(", ")));
+    }
+    if let Some(p) = prefix { out.push_str(&format!("x-rustymetal-prefix-break: {p}\r\n")); }
+    if let Some(s) = kv_spill { out.push_str(&format!("X-RustyMetal-Kv-Spill: {s}\r\n")); }
+    out
 }
 
 pub fn begin_sse(stream: &mut TcpStream) -> std::io::Result<()> {
-    begin_sse_prefix(stream, None)
+    begin_sse_with_headers(stream, None, None)
 }
 
-pub(super) fn begin_sse_prefix(stream: &mut TcpStream, prefix: Option<&str>) -> std::io::Result<()> {
-    let prefix = prefix_headers(prefix);
+pub(super) fn begin_sse_with_headers(
+    stream: &mut TcpStream, prefix: Option<&str>, kv_spill: Option<&str>,
+) -> std::io::Result<()> {
+    let extra = extra_headers(prefix, kv_spill);
     write!(
         stream,
         "HTTP/1.1 200 OK\r\n\
@@ -408,7 +423,7 @@ pub(super) fn begin_sse_prefix(stream: &mut TcpStream, prefix: Option<&str>) -> 
          Access-Control-Allow-Headers: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          X-Accel-Buffering: no\r\n\
-         {prefix}\
+         {extra}\
          Connection: close\r\n\r\n"
     )?;
     stream.flush()

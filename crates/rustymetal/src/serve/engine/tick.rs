@@ -213,6 +213,7 @@ impl EngineState {
                 ctx.sched.ctx_size,
                 ctx.sched.paged_kv_test_blocks(),
                 ctx.profile_policy.radix_cap,
+                &ctx.sched.persist().kv_spill,
             )?;
             let ring_off = RewindRingConfig { cap: 0, ..ctx.rewind_ring };
             let slots: Vec<EngineSlot> = (0..ctx.sched.num_slots)

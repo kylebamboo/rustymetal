@@ -251,14 +251,17 @@ fn paged_metal_route_matches_neon_and_scalar_with_shuffled_pages() -> Result<()>
                 for (i, buf) in [&q, &s, &table, &scratch].into_iter().enumerate() {
                     enc.set_buffer(i, buf, 0);
                 }
-                let params = [dim, blocks, k, gqa, heads].map(|n| n as u32);
+                let params = [dim, blocks, k, gqa, heads, 0, 0, 0].map(|n| n as u32);
                 let bytes: Vec<_> = params.into_iter().flat_map(u32::to_ne_bytes).collect();
                 enc.set_bytes(4, &bytes);
+                enc.set_buffer(5, &table, 0);
+                enc.set_buffer(6, &table, 0);
                 enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
                 enc.set_pipeline(&route_pipeline);
                 enc.set_buffer(0, &scratch, 0);
                 enc.set_buffer(1, &output, 0);
                 enc.set_bytes(2, &bytes);
+                enc.set_buffer(3, &output, 0);
                 enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
                 enc.end_encoding();
                 cb.commit_and_wait()?;
@@ -585,5 +588,97 @@ fn paged_raw_tail_donates_only_with_exclusive_ownership() -> Result<()> {
     assert_ne!(storage(&next), storage(&shared));
     drop((raw, shared, next));
     assert_eq!(pool.owned_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn paged_dyadic_metal_lru_route_matches_cpu_and_emits_deferred_prefetch() -> Result<()> {
+    use super::lru_dual::{DualLruConfig, LayerDualLru, PagePinTable, scale_free_z};
+    let ctx = Context::new()?;
+    let score = ctx.pipeline(SCORE)?;
+    let route_pipeline = ctx.pipeline(ROUTE)?;
+    let mut rng = Rng::new(777);
+    let (heads, gqa, blocks, k, kappa) = (1usize, 2usize, 128usize, 16usize, 2usize);
+    for dim in WIDTHS {
+        let words = dim.div_ceil(32);
+        let queries: Vec<u32> = (0..heads * gqa).flat_map(|_| random_sketch(&mut rng, dim)).collect();
+        let sketches: Vec<u32> = (0..256 * heads).flat_map(|_| random_sketch(&mut rng, dim)).collect();
+        let page_ids: Vec<u32> = (0..blocks).map(|i| ((i * 7 + 3) % 256) as u32).collect();
+        let cfg = DualLruConfig { gpu_pages: 32, kappa, ..DualLruConfig::default() };
+        let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
+        for &pid in page_ids.iter().step_by(4).take(32) {
+            lru.insert_resident(pid);
+        }
+        let bitmap = lru.residency_bitmap(256);
+        let lambda = [lru.lambda()];
+        let z_scores: Vec<f32> = page_ids.iter().map(|&pid| {
+            let key = &sketches[pid as usize * words..(pid as usize + 1) * words];
+            let best = (0..gqa).map(|g| xor_popcount(&queries[g * words..(g + 1) * words], key)).min().unwrap_or(dim);
+            scale_free_z(dim, best as u32)
+        }).collect();
+        let cpu_dec = lru.select_step(&page_ids, &z_scores, k)?;
+
+        let q = ctx.buffer(&queries)?;
+        let s = ctx.buffer(&sketches)?;
+        let table = ctx.buffer(&page_ids)?;
+        let scratch = ctx.buffer(&vec![0u32; 2 * heads * blocks])?;
+        let bm_buf = ctx.buffer(&bitmap)?;
+        let lam_buf = ctx.buffer(&lambda)?;
+        let out_sel = ctx.buffer(&vec![u32::MAX; heads * k])?;
+        let out_def = ctx.buffer(&vec![u32::MAX; heads * kappa])?;
+        let params = [dim, blocks, k, gqa, heads, kappa, 3, 0].map(|n| n as u32);
+        let pbytes: Vec<u8> = params.into_iter().flat_map(u32::to_ne_bytes).collect();
+        let cb = ctx.queue.command_buffer()?;
+        let enc = cb.compute_encoder()?;
+        enc.set_pipeline(&score);
+        for (i, buf) in [&q, &s, &table, &scratch].into_iter().enumerate() { enc.set_buffer(i, buf, 0); }
+        enc.set_bytes(4, &pbytes);
+        enc.set_buffer(5, &bm_buf, 0);
+        enc.set_buffer(6, &lam_buf, 0);
+        enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
+        enc.set_pipeline(&route_pipeline);
+        enc.set_buffer(0, &scratch, 0);
+        enc.set_buffer(1, &out_sel, 0);
+        enc.set_bytes(2, &pbytes);
+        enc.set_buffer(3, &out_def, 0);
+        enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
+        enc.end_encoding();
+        cb.commit_and_wait()?;
+        let (mut got_sel, mut got_def) = (vec![0u32; k], vec![0u32; kappa]);
+        out_sel.read(0, &mut got_sel)?;
+        out_def.read(0, &mut got_def)?;
+        assert_eq!(got_sel, cpu_dec.selected, "LRU Metal vs CPU selected mismatch at d={dim}");
+        for &d_blk in got_def.iter().filter(|&&b| b != u32::MAX) {
+            assert!(!got_sel.contains(&d_blk), "deferred block {d_blk} must not be in selected");
+            assert!(!lru.is_resident(page_ids[d_blk as usize]), "deferred block {d_blk} must be non-resident");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn paged_sealed_v_width_2b_page_flag_decodes_without_spills() -> Result<()> {
+    let ctx = Context::new()?;
+    let lib = ctx.compile_domain_for("t1_tq4_paged_sealed_attend_d64_f16")?;
+    for name in [
+        "t1_tq4_paged_sealed_attend_d64_f16", "t1_tq4_paged_sealed_attend_d128_bf16",
+        "t1_tq4_paged_sealed_attend_d256_f32_kvf16", "t1_tq4_paged_sealed_attend_d512_f16",
+        "t1_tq4_paged_sealed_sparse_d128_f16", "t1_tq4_paged_sealed_sparse_d256_f32_kvf16",
+    ] {
+        let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(name)?)?;
+        assert!(!flags.register_spill && !flags.thread_invariant_register_spill, "{name} spilled: {flags:?}");
+    }
+    let mut pool = PagedKvPool::new_with_config(1, 4, 1, 64, 64, Dtype::F16, Device::Gpu, Some(KvQuant::SealedTq4), false)?;
+    assert_eq!(pool.sealed_page_flags(), Some((false, false)));
+    assert!(!pool.sealed_page_v_width_2b(0, 0));
+    pool.set_sealed_page_v_width_2b(0, 0, true)?;
+    assert!(pool.sealed_page_v_width_2b(0, 0));
+    let mut seq = pool.new_seq();
+    let q = zeros([1, 1, 82, 64], Dtype::F16)?;
+    let out1 = append(&mut pool, &mut seq, &q, &q, &q)?.to_bits()?;
+    let mut seq2 = seq.fork_prefix(80)?;
+    let q1 = zeros([1, 1, 2, 64], Dtype::F16)?;
+    let out2 = append(&mut pool, &mut seq2, &q1, &q1, &q1)?.to_bits()?;
+    assert_eq!(&out1[80 * 64..], &out2[..]);
     Ok(())
 }

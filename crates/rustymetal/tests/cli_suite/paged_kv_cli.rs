@@ -255,3 +255,69 @@ fn cli_serve_single_model_paged_sparse_accepts_d80() {
     assert!(stderr.contains("rustymetal serve listening on"), "{stderr}");
     assert!(stderr.contains("paged_kv=true (blocks=16, block_size=64)"), "{stderr}");
 }
+
+#[test]
+fn cli_matrix_serve_kv_spill_flags_fail_closed() {
+    // Valid combination with --paged-kv + sealed KV on Fast GPU proceeds past CLI validation to model load (exit 1).
+    let (code, _, stderr) = run_code(&[
+        "serve", "--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-sparse-top-k", "16",
+        "--kv-spill-dir", "/tmp/rmx-spill-test", "--kv-gpu-pages", "8", "--kv-spill-kappa", "2",
+        "--no-spill-deterministic", "--no-kv-spill-transcode-v2b", "/tmp/nonexistent.gguf",
+    ]);
+    assert_eq!(code, Some(1), "valid spill flags should pass CLI validation: {stderr}");
+
+    for (args, want_msg) in [
+        (&["--kv-gpu-pages", "8", "/tmp/nonexistent.gguf"][..], "KV spill flags (--kv-spill-*) require --paged-kv with sealed KV"),
+        (&["--kv-spill-dir", "/tmp/s", "/tmp/nonexistent.gguf"][..], "KV spill flags (--kv-spill-*) require --paged-kv with sealed KV"),
+        (&["--kv-spill-kappa", "4", "/tmp/nonexistent.gguf"][..], "KV spill flags (--kv-spill-*) require --paged-kv with sealed KV"),
+        (&["--no-spill-deterministic", "/tmp/nonexistent.gguf"][..], "KV spill flags (--kv-spill-*) require --paged-kv with sealed KV"),
+        (&["--no-kv-spill-transcode-v2b", "/tmp/nonexistent.gguf"][..], "KV spill flags (--kv-spill-*) require --paged-kv with sealed KV"),
+        (&["--paged-kv", "--kv-gpu-pages", "8", "/tmp/nonexistent.gguf"][..], "KV spill flags (--kv-spill-*) require --paged-kv with sealed KV"),
+        (&["--paged-kv", "--exact", "--kv-quant", "tq4", "--kv-gpu-pages", "8", "/tmp/nonexistent.gguf"][..], "KV spill flags (--kv-spill-*) require --paged-kv with sealed KV"),
+        (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-gpu-pages", "0", "/tmp/nonexistent.gguf"][..], "--kv-gpu-pages must be >= 1"),
+        (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-spill-kappa", "0", "/tmp/nonexistent.gguf"][..], "--kv-spill-kappa must be >= 1"),
+        (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-spill-dir", "", "/tmp/nonexistent.gguf"][..], "--kv-spill-dir must not be empty"),
+        (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-gpu-pages", "abc", "/tmp/nonexistent.gguf"][..], "--kv-gpu-pages: expected a positive integer"),
+    ] {
+        let mut argv = vec!["serve"];
+        argv.extend_from_slice(args);
+        let (code, _, stderr) = run_code(&argv);
+        assert_eq!(code, Some(2), "{argv:?}: expected exit 2, got {code:?}, stderr={stderr}");
+        assert!(stderr.contains(want_msg), "{argv:?}: want {want_msg:?} in {stderr}");
+    }
+}
+
+#[test]
+fn router_config_parses_and_validates_kv_spill_fields() {
+    use rustymetal::serve::config::parse_router_config_json;
+    use std::path::Path;
+    let ok = parse_router_config_json(r#"{
+        "models": [{
+            "path": "/tmp/a.gguf",
+            "paged_kv": true,
+            "kv_quant": "tq4",
+            "kv_sparse_top_k": 16,
+            "kv_spill_dir": "/tmp/spill-a",
+            "kv_gpu_pages": 32,
+            "kv_spill_kappa": 3,
+            "spill_deterministic": false,
+            "kv_spill_transcode_v2b": false
+        }]
+    }"#).unwrap();
+    let sp = &ok.models[0].serve.persist.kv_spill;
+    assert_eq!(sp.spill_dir.as_deref(), Some(Path::new("/tmp/spill-a")));
+    assert_eq!(sp.gpu_pages, Some(32));
+    assert_eq!(sp.kappa, 3);
+    assert!(!sp.deterministic);
+    assert!(!sp.transcode_v2b);
+
+    for bad_json in [
+        r#"{"models":[{"path":"/tmp/a.gguf","kv_gpu_pages":8}]}"#,
+        r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_gpu_pages":8}]}"#,
+        r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_gpu_pages":0}]}"#,
+        r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_spill_kappa":0}]}"#,
+        r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_spill_dir":""}]}"#,
+    ] {
+        assert!(parse_router_config_json(bad_json).is_err(), "expected invalid router config: {bad_json}");
+    }
+}

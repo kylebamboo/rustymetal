@@ -14,6 +14,44 @@ use super::radix::EngineSlot;
 use super::spec::MAX_SERVE_DRAFT;
 use super::slot_store::PersistConfig;
 use crate::nn::LlamaModel;
+use std::sync::Mutex;
+
+/// Structured payload rendered into `X-RustyMetal-Kv-Spill`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpillTelemetry {
+    pub reason: &'static str,
+    pub mass: f32,
+    pub churn: u32,
+    pub top_k: usize,
+    pub total_blocks: usize,
+}
+
+impl SpillTelemetry {
+    pub fn format_header(&self) -> String {
+        format!(
+            "{};mass={:.6};churn={};top_k={};total_blocks={}",
+            self.reason, self.mass, self.churn, self.top_k, self.total_blocks
+        )
+    }
+}
+
+/// Per-request spill telemetry sink shared between the scheduler loop and HTTP response writer.
+#[derive(Default, Debug)]
+pub struct RequestSpillState {
+    inner: Mutex<Option<SpillTelemetry>>,
+}
+
+impl RequestSpillState {
+    pub fn record(&self, telemetry: SpillTelemetry) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(telemetry);
+        }
+    }
+
+    pub fn header(&self) -> Option<String> {
+        self.inner.lock().ok().and_then(|g| g.as_ref().map(SpillTelemetry::format_header))
+    }
+}
 
 /// Positions kept free below `ctx_size` for one decode step plus its speculative drafts (draft
 /// model / n-gram drafts are capped at `MAX_SERVE_DRAFT`; Qwen4 MTP drafts at most 3).
@@ -81,6 +119,21 @@ pub(super) fn shift_full_slots(
                 slot.body_anchor = None;
                 slot.prompt_anchor = None;
                 slot.invalidate_rewind_ring(sched);
+                if let Some(act) = slot.active.as_ref()
+                    && let Some(sp) = act.job.cache.kv_spill.as_ref()
+                {
+                    let blk = crate::kvcache::tq4::paged_sealed::PAGE_TOKENS;
+                    sp.record(SpillTelemetry {
+                        reason: "ctx_shift",
+                        mass: n_discard as f32 / len.max(1) as f32,
+                        churn: n_discard.div_ceil(blk) as u32,
+                        top_k: len.saturating_sub(n_discard).div_ceil(blk),
+                        total_blocks: len.div_ceil(blk),
+                    });
+                }
+                if let Some(s) = sched {
+                    s.metrics.record_kv_spill_event();
+                }
                 eprintln!("[slot {}] context shift: kept {n_keep}, discarded {n_discard} of {len} tokens", slot.id);
             }
             Err(e) => eprintln!("[slot {}] context shift failed: {e}", slot.id),

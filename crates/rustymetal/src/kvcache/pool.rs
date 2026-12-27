@@ -385,9 +385,13 @@ impl PagedKvPool {
         lock_alloc(&self.alloc).capacity()
     }
 
-    pub fn num_free(&self) -> usize {
-        lock_alloc(&self.alloc).num_free()
+    pub fn num_free(&self) -> usize { lock_alloc(&self.alloc).num_free() }
+    pub fn block_generation(&self, block_id: u32) -> u32 { lock_alloc(&self.alloc).generation(block_id) }
+    pub fn set_sealed_page_v_width_2b(&mut self, layer: usize, page_id: u32, is_2b: bool) -> Result<()> {
+        self.sealed.as_mut().ok_or_else(|| Error::Unsupported("sealed paged pool required".into()))?.set_page_v_width_2b(layer, page_id, is_2b)
     }
+    pub fn sealed_page_v_width_2b(&self, layer: usize, page_id: u32) -> bool { self.sealed.as_ref().is_some_and(|s| s.page_v_width_2b(layer, page_id)) }
+    pub fn sealed_page_flags(&self) -> Option<(bool, bool)> { self.sealed.as_ref().map(|s| { let d = s.desc(); (d.is_keqv_shared, d.v_width_2b) }) }
 
     pub fn used_blocks(&self) -> usize {
         lock_alloc(&self.alloc).used_blocks()

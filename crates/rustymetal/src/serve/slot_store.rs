@@ -55,6 +55,8 @@ pub struct PersistConfig {
     pub n_keep: i64,
     /// Identity of the weights (path + size + mtime, adapter path) folded into the fingerprint.
     pub model_id: String,
+    /// Wave 4 tiered paged sealed KV spill options (`--kv-spill-*`).
+    pub kv_spill: super::spill_arena::KvSpillConfig,
 }
 
 impl Default for PersistConfig {
@@ -67,6 +69,7 @@ impl Default for PersistConfig {
             context_shift: false,
             n_keep: 0,
             model_id: String::new(),
+            kv_spill: super::spill_arena::KvSpillConfig::default(),
         }
     }
 }

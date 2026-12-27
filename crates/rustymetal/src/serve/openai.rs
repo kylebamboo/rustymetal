@@ -6,7 +6,7 @@ use crate::tokenizer::Tokenizer;
 use super::chat::{ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
-use super::http::{HttpRequest, begin_sse, begin_sse_prefix, write_json, write_json_prefix, write_sse_data};
+use super::http::{HttpRequest, begin_sse, begin_sse_with_headers, write_json, write_json_with_headers, write_sse_data};
 use super::params::parse_gen_opts;
 use super::sampling::SamplingContext;
 use std::net::TcpStream;
@@ -78,9 +78,22 @@ pub(super) fn handle_chat_completions(
         let kind = if !images.is_empty() { "images" } else { "audio" };
         return Err((400, "context_length_exceeded", format!("prompt with {kind} ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
+    let spill_state = Arc::new(super::ctx_shift::RequestSpillState::default());
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
     })?;
+    if enc.tokens.len() < n_prompt {
+        let blk = crate::kvcache::tq4::paged_sealed::PAGE_TOKENS;
+        let dropped = n_prompt - enc.tokens.len();
+        spill_state.record(super::ctx_shift::SpillTelemetry {
+            reason: "ctx_shift",
+            mass: dropped as f32 / n_prompt.max(1) as f32,
+            churn: dropped.div_ceil(blk) as u32,
+            top_k: enc.tokens.len().div_ceil(blk),
+            total_blocks: n_prompt.div_ceil(blk),
+        });
+        sched.metrics.record_kv_spill_event();
+    }
     if let Some(cp) = opts.cache_prefix_tokens
         && cp >= enc.tokens.len()
     {
@@ -93,7 +106,8 @@ pub(super) fn handle_chat_completions(
     let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist(), has_media);
     let explicit_prefix_len = opts.cache_prefix_tokens.or(enc.cache_control_prefix_len);
 
-    let cache = GenerationCache::request(req, &root, if tool_choice == tools::ToolChoice::None { &[] } else { &tool_defs }, &mut enc, n_prompt);
+    let mut cache = GenerationCache::request(req, &root, if tool_choice == tools::ToolChoice::None { &[] } else { &tool_defs }, &mut enc, n_prompt);
+    cache.kv_spill = Some(Arc::clone(&spill_state));
     let active_tools = if tool_choice == tools::ToolChoice::None || tool_defs.is_empty() {
         None
     } else {
@@ -141,7 +155,7 @@ pub(super) fn handle_chat_completions(
 
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        if begin_sse_prefix(stream, Some(&admission.header())).is_err() {
+        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -277,7 +291,7 @@ pub(super) fn handle_chat_completions(
                         json_quote(finish_reason),
                         prompt_tokens + completion_tokens
                     );
-                    let _ = write_json_prefix(stream, 200, &body, Some(&admission.header()));
+                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref());
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {

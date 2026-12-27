@@ -47,6 +47,7 @@ pub(super) fn attend(
         inputs.extend([project(&pre, &cfg.mask)?, state.sketches.clone(), state.headers.clone(),
             forest.array.clone(), cfg.rope.clone(), pad(&pre, desc.v_shared_offset)?.try_contiguous()?]);
     }
+    inputs.push(sealed.page_flags_gpu.clone());
     let out = Array::op(Prim::PagedSealedAttention(params), q.dtype(), q.shape().to_vec(), Device::Gpu, inputs)?;
     if out.shape()[3] == desc.dim {
         Ok(out)
@@ -95,7 +96,7 @@ pub(crate) fn encode(
         };
         let keys = alloc(blocks)?;
         let chosen = alloc(k)?;
-        let p = bytes([params[9], params[3], params[11], params[8], params[1]]);
+        let p = bytes([params[9], params[3], params[11], params[8], params[1], 0, 0, 0]);
         let score = ctx.pipeline("t1_tq4_paged_dyadic_score")?;
         super::super::sealed::ops::check_sealed_threads("t1_tq4_paged_dyadic_score", 128, score.max_total_threads_per_threadgroup())?;
         enc.set_pipeline(&score);
@@ -104,6 +105,8 @@ pub(crate) fn encode(
         bind(2, 1);
         enc.set_buffer(3, keys.buffer(), 0);
         enc.set_bytes(4, &p);
+        bind(5, 1);
+        bind(6, 1);
         enc.dispatch_threadgroups(MTLSize::x(h), MTLSize::x(128));
         let route = ctx.pipeline("t1_tq4_paged_dyadic_route")?;
         super::super::sealed::ops::check_sealed_threads("t1_tq4_paged_dyadic_route", 128, route.max_total_threads_per_threadgroup())?;
@@ -111,6 +114,7 @@ pub(crate) fn encode(
         enc.set_buffer(0, keys.buffer(), 0);
         enc.set_buffer(1, chosen.buffer(), 0);
         enc.set_bytes(2, &p);
+        enc.set_buffer(3, chosen.buffer(), 0);
         enc.dispatch_threadgroups(MTLSize::x(h), MTLSize::x(128));
         dispatches += 2;
         scratch.push(keys);
@@ -136,9 +140,11 @@ pub(crate) fn encode(
     let splits = if tq == 1 && read_pages != 0 { 1 + read_pages.div_ceil(split_pages) } else { 1 };
     let splits_u32 = crate::kvcache::u32_of(splits, "paged sealed splits")?;
     let split_pages_u32 = crate::kvcache::u32_of(split_pages, "paged sealed pages per split")?;
-    let mut dispatch_params = [0; 17];
+    let flags_idx = if sparse { 20 } else { 14 };
+    let has_page_flags = inputs.len() > flags_idx;
+    let mut dispatch_params = [0; 18];
     dispatch_params[..15].copy_from_slice(&params);
-    dispatch_params[15..].copy_from_slice(&[splits_u32, split_pages_u32]);
+    dispatch_params[15..].copy_from_slice(&[splits_u32, split_pages_u32, u32::from(has_page_flags)]);
     enc.set_bytes(15, &bytes(dispatch_params));
     let split = if splits > 1 {
         let bytes = sealed_split_bytes(rows, splits, d, ctx.max_buffer_length)?;
@@ -147,6 +153,11 @@ pub(crate) fn encode(
         None
     };
     enc.set_buffer(21, split.as_deref().unwrap_or(out).buffer(), 0);
+    if has_page_flags {
+        bind(22, flags_idx);
+    } else {
+        bind(22, 1);
+    }
     if let Some(chosen) = chosen {
         enc.set_buffer(16, chosen.buffer(), 0);
         for i in 0..4 {

@@ -6,7 +6,7 @@ use super::chat::{json_quote, thinking_disabled_with_defaults};
 use super::chat::ChatMessage;
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
-use super::http::{HttpRequest, begin_sse_prefix, write_json, write_json_prefix};
+use super::http::{HttpRequest, begin_sse_with_headers, write_json, write_json_with_headers};
 use super::params::parse_gen_opts;
 use super::sampling::SamplingContext;
 use super::parse_json_body;
@@ -258,7 +258,21 @@ pub fn handle_messages(
         .to_string();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
-    let cache = GenerationCache::request(req, &root, if choice == ToolChoice::None { &[] } else { &tools }, &mut enc, n_prompt);
+    let spill_state = Arc::new(super::ctx_shift::RequestSpillState::default());
+    let mut cache = GenerationCache::request(req, &root, if choice == ToolChoice::None { &[] } else { &tools }, &mut enc, n_prompt);
+    cache.kv_spill = Some(Arc::clone(&spill_state));
+    if enc.tokens.len() < n_prompt {
+        let blk = crate::kvcache::tq4::paged_sealed::PAGE_TOKENS;
+        let dropped = n_prompt - enc.tokens.len();
+        spill_state.record(super::ctx_shift::SpillTelemetry {
+            reason: "ctx_shift",
+            mass: dropped as f32 / n_prompt.max(1) as f32,
+            churn: dropped.div_ceil(blk) as u32,
+            top_k: enc.tokens.len().div_ceil(blk),
+            total_blocks: n_prompt.div_ceil(blk),
+        });
+        sched.metrics.record_kv_spill_event();
+    }
     let (tx, rx) = mpsc::channel();
     let prompt_len = enc.tokens.len();
 
@@ -309,7 +323,7 @@ pub fn handle_messages(
 
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        if begin_sse_prefix(stream, Some(&admission.header())).is_err() {
+        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -534,7 +548,7 @@ pub fn handle_messages(
                         blocks.join(","),
                         json_quote(sr)
                     );
-                    let _ = write_json_prefix(stream, 200, &body, Some(&admission.header()));
+                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref());
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {

@@ -24,6 +24,7 @@ impl ExplicitServeOverrides {
     pub const PROFILE: Self = Self(1 << 7);
     pub const TQ4_BOUNDARIES: Self = Self(1 << 8);
     pub const PAGED_KV: Self = Self(1 << 9);
+    pub const KV_SPILL: Self = Self(1 << 10);
 
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
@@ -299,6 +300,11 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--kv-window" => "kv_window",
         "--kv-sinks" => "kv_sinks",
         "--paged-kv" => "paged_kv",
+        "--kv-spill-dir" => "kv_spill_dir",
+        "--kv-gpu-pages" => "kv_gpu_pages",
+        "--kv-spill-kappa" => "kv_spill_kappa",
+        "--spill-deterministic" | "--no-spill-deterministic" => "spill_deterministic",
+        "--kv-spill-transcode-v2b" | "--no-kv-spill-transcode-v2b" => "kv_spill_transcode_v2b",
         "--attn" => "attn",
         "--matmul" => "matmul",
         "--fast" | "--exact" | "--t2" => "exact",
@@ -531,6 +537,11 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
         entry.serve.paged_kv = v;
         entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::PAGED_KV);
     }
+    if let Some(v) = opt_str(obj, "kv_spill_dir")? { entry.serve.persist.kv_spill.spill_dir = Some(PathBuf::from(v)); entry.serve.persist.kv_spill.explicit = true; }
+    if let Some(v) = opt_usize(obj, "kv_gpu_pages")? { entry.serve.persist.kv_spill.gpu_pages = Some(v); entry.serve.persist.kv_spill.explicit = true; }
+    if let Some(v) = opt_usize(obj, "kv_spill_kappa")? { entry.serve.persist.kv_spill.kappa = v; entry.serve.persist.kv_spill.explicit = true; }
+    if let Some(v) = opt_bool(obj, "spill_deterministic")? { entry.serve.persist.kv_spill.deterministic = v; entry.serve.persist.kv_spill.explicit = true; }
+    if let Some(v) = opt_bool(obj, "kv_spill_transcode_v2b")? { entry.serve.persist.kv_spill.transcode_v2b = v; entry.serve.persist.kv_spill.explicit = true; }
     if let Some(v) = opt_str(obj, "attn")? {
         if v == "auto" {
             entry.serve.explicit_tune_overrides.remove(ExplicitServeOverrides::ATTN);

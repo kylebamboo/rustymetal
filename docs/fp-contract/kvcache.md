@@ -966,6 +966,50 @@ Operators and guards (`array/prim.rs`, `kvcache/tq4/paged_sealed/{mod,ops,dyadic
   in favor of `PagedBatchWriteTx`, and `validate_paged_kv_config` / `resolve_kv_at_load_for_paged` refuse
   explicit `--[no-]kv-tq4-protect-boundaries` on effective sealed paged modes.
 
+### Tiered sealed-page spilling, Lagrangian dual LRU & V4-to-V2 down-tiering
+
+Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N`, `--kv-spill-kappa K` default `2`,
+`--[no-]spill-deterministic` default `true`, `--[no-]kv-spill-transcode-v2b` default `true`; router JSON keys
+`kv_spill_dir`, `kv_gpu_pages`, `kv_spill_kappa`, `spill_deterministic`, `kv_spill_transcode_v2b`) requires
+`--paged-kv` with Fast GPU sealed KV (`tq4`, `tq-k4v2`, or `tq-k3v2`) and fails closed (exit `2` in CLI,
+`Error::InvalidArgument` in router config) otherwise or on `0`/empty values.
+
+- **Pinned metadata vs. tiered per-layer payloads:** Physical-page 1-bit symmetric-`Pi_B` sign sketches,
+  pre-RoPE page moment headers `moment_hdr`, per-sequence `<= 16`-node dyadic Welford forests, and
+  sink/active-tail pages remain permanently GPU-pinned (`< 0.4%` of KV bytes). Individual
+  `(global_layer_idx, page_id)` sealed 64-token payload pages tier between wired GPU `PagedKvPool` and
+  unwired host memory / `1 MiB`-aligned `F_NOCACHE` NVMe slabs tagged with
+  `(page_id, generation_u32, v_width: u8)` (`kvcache/tq4/paged_sealed/lru_dual.rs`, `serve/spill_arena.rs`).
+  Freeing or recycling a page increments its allocator `generation_u32`, rejecting any stale or aborted
+  in-flight COW prefetch read.
+- **Zero-re-rotation `SealedTq4` (`72*D B`) $\to$ `TqK4V2` (`56*D B`) down-tiering (`transcode_v4_to_v2`):**
+  Gated strictly on `!is_keqv_shared && v_width == CodeWidth::Four` and `--kv-spill-transcode-v2b` (skipping
+  shared `k_eq_v` planes such as Gemma-4). Re-quantizes only already-rotated `V` residuals `4b -> 2b` using
+  `T2[0] = 0x3df9_de36` and optimal least-squares `sigma2 = f16(sigma4 * (sum C4[q4]*C2[q2]) / (sum C2[q2]^2))`
+  via `reference::ops`, preserving `0x0000` zero-blocks and `CANONICAL_NAN_F16` (`0x7e00`) poison semantics
+  with zero `H_64` re-rotation, zero `v_mean` reads, `0-ULP` K-plane / K-logit parity, and exact
+  `72*D -> 56*D` bytes/head-page (`-22.22%` total, `-44.44%` V plane). Faulted-in cold pages set bit 0
+  (`v_width_2b`) in per-layer `page_flags[page_id]` (`PagedSealedPageDesc::v_width_2b`) and decode natively
+  as `TqK4V2` via `t1_seal_codes(..., 2u)`.
+- **Scale-free Lagrangian dual LRU (`DualLruController`):** Normalizes raw Hamming distances across
+  `head_dim in {64, 80, 128, 256, 512}` as
+  `z_{t,l}(b) = max_{g in G_h} (d_eff - 2 * popcnt(q_bits ^ s_p)) / sqrt(float(d_eff))`,
+  scores `score_{t,l}(b) = z_{t,l}(b) + lambda_{t,l} * 1[page(b) in R_{t,l}]` with
+  `lambda_{t,l} = beta + pi_{t,l}` (`beta = 0.15`, `eta = 0.25`, `pi_max = 16.0`), and updates
+  `pi_{t+1,l} = clamp(pi_{t,l} + eta * (float(|B_{t,l} \ R_{t,l}|) - float(kappa)), 0.0, 16.0)`.
+  `paged_dyadic_route_t1.metal` accepts optional `residency_bitmap`, `lambda_per_layer`, and emits up to
+  `kappa` `deferred_prefetch_out` cold candidates (`0` register spills).
+- **`0-ULP` deterministic step-barrier prefetch & telemetry:** Under `--spill-deterministic` (default `true`),
+  async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` commit into
+  `\mathcal{R}_{t+1,l} = LRU_C(\mathcal{R}_{t,l} \cup \mathcal{B}_{t,l} \cup \mathcal{P}_{t,l})` strictly at
+  the step `t -> t+1` barrier in deterministic order, guaranteeing `0-ULP` bit-identical logits, `\pi_{t,l}`,
+  and `\mathcal{R}_{t,l}` across `128` decode steps under injected `0..3 ms` read jitter. Under `C_gpu = 25%`
+  of middle pages, steady-state page-ins/step converge to `<= kappa + 0.15` while `+5 sigma` needles pass
+  through immediately. HTTP responses emit
+  `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>` with Prometheus
+  `rustymetal:kv_spill_*` counters, and `ResponseStore` retains exact `Vec<u32>` turn transcripts for
+  opt-in turn-boundary lossless recall (`escalated_exact`).
+
 ### Fast paged dense attention
 
 On Apple7 or newer (`ctx.caps.simdgroup_f16_f32`), Fast GPU paged full-causal

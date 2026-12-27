@@ -39,6 +39,12 @@ pub struct ServeMetrics {
     piggyback_tile_capped: AtomicU64,
     decode_stalls_gt30ms: AtomicU64,
     decode_stalls_gt50ms: AtomicU64,
+    kv_spill_events: AtomicU64,
+    kv_spill_page_ins: AtomicU64,
+    kv_spill_page_outs: AtomicU64,
+    kv_spill_transcoded_v2b: AtomicU64,
+    kv_spill_escalated_exact: AtomicU64,
+    kv_spill_bytes: AtomicU64,
 }
 
 /// Point-in-time telemetry snapshot for one model (used by `GET /v1/models` and `GET /metrics`).
@@ -82,6 +88,12 @@ pub struct ModelMetricsSnapshot {
     pub radix_trunk_queries_batched: u64,
     pub radix_trunk_kv_bytes_saved: u64,
     pub radix_trunk_resident_bytes: u64,
+    pub kv_spill_events: u64,
+    pub kv_spill_page_ins: u64,
+    pub kv_spill_page_outs: u64,
+    pub kv_spill_transcoded_v2b: u64,
+    pub kv_spill_escalated_exact: u64,
+    pub kv_spill_bytes: u64,
 }
 
 /// A reservation in the same host budget as the persistent rewind rings.
@@ -99,6 +111,22 @@ impl Drop for ReplayHostBytes {
 impl ServeMetrics {
     pub(super) fn record_prefix_break(&self, reason: PrefixBreakReason) {
         self.prefix_breaks[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_kv_spill_event(&self) {
+        self.kv_spill_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_kv_spill_pages(&self, page_ins: u64, page_outs: u64, transcoded_v2b: u64, live_bytes: u64) {
+        self.kv_spill_page_ins.fetch_add(page_ins, Ordering::Relaxed);
+        self.kv_spill_page_outs.fetch_add(page_outs, Ordering::Relaxed);
+        self.kv_spill_transcoded_v2b.fetch_add(transcoded_v2b, Ordering::Relaxed);
+        self.kv_spill_bytes.store(live_bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_kv_spill_escalated_exact(&self) {
+        self.kv_spill_escalated_exact.fetch_add(1, Ordering::Relaxed);
+        self.kv_spill_events.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -295,6 +323,12 @@ impl ServeMetrics {
             radix_trunk_queries_batched: rt.queries_batched,
             radix_trunk_kv_bytes_saved: rt.kv_bytes_saved,
             radix_trunk_resident_bytes: rt_res,
+            kv_spill_events: ld(&self.kv_spill_events),
+            kv_spill_page_ins: ld(&self.kv_spill_page_ins),
+            kv_spill_page_outs: ld(&self.kv_spill_page_outs),
+            kv_spill_transcoded_v2b: ld(&self.kv_spill_transcoded_v2b),
+            kv_spill_escalated_exact: ld(&self.kv_spill_escalated_exact),
+            kv_spill_bytes: ld(&self.kv_spill_bytes),
         }
     }
 }
@@ -397,7 +431,25 @@ fn render(sched: &SharedScheduler) -> String {
          rustymetal:radix_trunk_kv_bytes_saved_total {}\n\
          # HELP rustymetal:radix_trunk_resident_bytes Deduplicated resident bytes held by live shared KV trunks.\n\
          # TYPE rustymetal:radix_trunk_resident_bytes gauge\n\
-         rustymetal:radix_trunk_resident_bytes {}",
+         rustymetal:radix_trunk_resident_bytes {}\n\
+         # HELP rustymetal:kv_spill_events_total Requests or steps emitting X-RustyMetal-Kv-Spill.\n\
+         # TYPE rustymetal:kv_spill_events_total counter\n\
+         rustymetal:kv_spill_events_total {}\n\
+         # HELP rustymetal:kv_spill_page_ins_total Cold sealed KV pages faulted in from host/NVMe spill arena.\n\
+         # TYPE rustymetal:kv_spill_page_ins_total counter\n\
+         rustymetal:kv_spill_page_ins_total {}\n\
+         # HELP rustymetal:kv_spill_page_outs_total Sealed KV pages evicted from GPU to host/NVMe spill arena.\n\
+         # TYPE rustymetal:kv_spill_page_outs_total counter\n\
+         rustymetal:kv_spill_page_outs_total {}\n\
+         # HELP rustymetal:kv_spill_transcoded_v2b_total Evicted SealedTq4 pages transcoded V4->V2 on spill.\n\
+         # TYPE rustymetal:kv_spill_transcoded_v2b_total counter\n\
+         rustymetal:kv_spill_transcoded_v2b_total {}\n\
+         # HELP rustymetal:kv_spill_escalated_exact_total Turn-boundary lossless ResponseStore exact recalls.\n\
+         # TYPE rustymetal:kv_spill_escalated_exact_total counter\n\
+         rustymetal:kv_spill_escalated_exact_total {}\n\
+         # HELP rustymetal:kv_spill_bytes Live bytes held in host/NVMe KV spill arena.\n\
+         # TYPE rustymetal:kv_spill_bytes gauge\n\
+         rustymetal:kv_spill_bytes {}",
         ld(&m.rewind_ring_hits),
         ld(&m.rewind_ring_misses),
         ld(&m.rewind_ring_evictions),
@@ -411,6 +463,12 @@ fn render(sched: &SharedScheduler) -> String {
         rt.queries_batched,
         rt.kv_bytes_saved,
         rt_res,
+        ld(&m.kv_spill_events),
+        ld(&m.kv_spill_page_ins),
+        ld(&m.kv_spill_page_outs),
+        ld(&m.kv_spill_transcoded_v2b),
+        ld(&m.kv_spill_escalated_exact),
+        ld(&m.kv_spill_bytes),
     );
     out
 }
@@ -462,7 +520,7 @@ fn render_router_metrics(
          rustymetal:router_memory_budget_bytes {memory_budget_bytes}"
     );
     write_prefix_metrics(&mut out, models.iter().filter_map(|model| model.1));
-    let defs: [(&str, &str, &str); 27] = [
+    let defs: [(&str, &str, &str); 33] = [
         ("model_queue_depth", "gauge", "Pending requests queued for this model."),
         ("model_active_slots", "gauge", "Active processing slots for this model."),
         ("model_ttft_seconds_sum", "counter", "Cumulative time to first token in seconds."),
@@ -490,6 +548,12 @@ fn render_router_metrics(
         ("model_radix_trunk_queries_batched_total", "counter", "Total GQA query rows batched through Radix-Trunk MMA."),
         ("model_radix_trunk_kv_bytes_saved_total", "counter", "Estimated avoided shared-trunk KV read bytes ((B - 1) * trunk_bytes)."),
         ("model_radix_trunk_resident_bytes", "gauge", "Deduplicated resident bytes held by live shared KV trunks."),
+        ("model_kv_spill_events_total", "counter", "Requests or steps emitting X-RustyMetal-Kv-Spill."),
+        ("model_kv_spill_page_ins_total", "counter", "Cold sealed KV pages faulted in from host/NVMe spill arena."),
+        ("model_kv_spill_page_outs_total", "counter", "Sealed KV pages evicted from GPU to host/NVMe spill arena."),
+        ("model_kv_spill_transcoded_v2b_total", "counter", "Evicted SealedTq4 pages transcoded V4->V2 on spill."),
+        ("model_kv_spill_escalated_exact_total", "counter", "Turn-boundary lossless ResponseStore exact recalls."),
+        ("model_kv_spill_bytes", "gauge", "Live bytes held in host/NVMe KV spill arena."),
     ];
     let snaps: Vec<(String, ModelMetricsSnapshot, &'static str, bool, u64)> = models
         .iter()
@@ -529,6 +593,12 @@ fn render_router_metrics(
                 "model_radix_trunk_queries_batched_total" => s.radix_trunk_queries_batched.to_string(),
                 "model_radix_trunk_kv_bytes_saved_total" => s.radix_trunk_kv_bytes_saved.to_string(),
                 "model_radix_trunk_resident_bytes" => s.radix_trunk_resident_bytes.to_string(),
+                "model_kv_spill_events_total" => s.kv_spill_events.to_string(),
+                "model_kv_spill_page_ins_total" => s.kv_spill_page_ins.to_string(),
+                "model_kv_spill_page_outs_total" => s.kv_spill_page_outs.to_string(),
+                "model_kv_spill_transcoded_v2b_total" => s.kv_spill_transcoded_v2b.to_string(),
+                "model_kv_spill_escalated_exact_total" => s.kv_spill_escalated_exact.to_string(),
+                "model_kv_spill_bytes" => s.kv_spill_bytes.to_string(),
                 _ => "0".into(),
             };
             if name == "model_healthy" {

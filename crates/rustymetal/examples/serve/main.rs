@@ -142,8 +142,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             allow_mmproj_mismatch = true;
         } else if a == "--allow-routed-experts" {
             allow_routed_experts = true;
-        } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut cfg.kv_config, &mut tq4_protect_explicit) {
-            cfg.explicit_tune_overrides.insert(rustymetal::serve::config::ExplicitServeOverrides::TQ4_BOUNDARIES);
+        } else if cli::kv_bool(&a, &mut cfg, &mut tq4_protect_explicit) {
         } else {
             let (name, val) = args::option_value(a, &mut args);
             let bad = |what: &str| -> ! {
@@ -336,6 +335,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     });
                     explicit.kv_dtype = true;
                 }
+                _ if cli::is_spill(&name) => cli::spill_val(&name, val, &mut cfg),
                 _ if rustymetal::extent::cli::is_extent_flag(&name) => cli::parse_extent_cli(&name, val, &mut extent_args),
                 _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
                     rustymetal::offload::cli::parse_offload_flag(name.as_str(), &val, &mut offload)
@@ -460,9 +460,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             let alias = alias.unwrap_or_else(|| default_alias(Path::new(&path_str)));
             let mut model_cfg = cfg.clone();
             // Each model keeps its persisted KV in its own subdirectory.
-            for dir in [&mut model_cfg.persist.slot_save_path, &mut model_cfg.persist.cache_disk].into_iter().flatten() {
-                *dir = dir.join(&alias);
-            }
+            cli::scope_dirs(&mut model_cfg, &alias);
             let mut e = ModelEntryConfig::from_serve(alias, Some(path_str.into()), model_cfg);
             e.device = device;
             e.exec_mode = exec_mode;

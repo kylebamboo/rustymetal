@@ -36,6 +36,7 @@ pub struct GenerationCache {
     pub(super) reasoning: Option<super::chat::render::reasoning_cache::ReasoningTurn>,
     pub(super) completion: Option<JobEvent>,
     pub(super) response_anchor: Option<Arc<super::responses::store::PendingAnchor>>,
+    pub(super) kv_spill: Option<Arc<super::ctx_shift::RequestSpillState>>,
 }
 
 impl GenerationCache {

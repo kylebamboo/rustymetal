@@ -13,6 +13,7 @@ pub(crate) fn lock_alloc(alloc: &Mutex<BlockAllocator>) -> MutexGuard<'_, BlockA
 pub struct BlockAllocator {
     free: Vec<u32>,
     refs: Vec<u32>,
+    generations: Vec<u32>,
 }
 
 impl BlockAllocator {
@@ -22,7 +23,7 @@ impl BlockAllocator {
             .map_err(|_| Error::InvalidArgument(format!("num_blocks {num_blocks} exceeds u32::MAX")))?;
         // Push in reverse so block 0 is allocated first (deterministic).
         let free: Vec<u32> = (0..n).rev().collect();
-        Ok(BlockAllocator { free, refs: vec![0; num_blocks] })
+        Ok(BlockAllocator { free, refs: vec![0; num_blocks], generations: vec![0; num_blocks] })
     }
 
     pub fn capacity(&self) -> usize {
@@ -39,6 +40,11 @@ impl BlockAllocator {
 
     pub fn refcount(&self, block_id: u32) -> u32 {
         self.refs.get(block_id as usize).copied().unwrap_or(0)
+    }
+
+    /// Monotonic generation tag bumped whenever `block_id` returns to the free list (`refcount -> 0`).
+    pub fn generation(&self, block_id: u32) -> u32 {
+        self.generations.get(block_id as usize).copied().unwrap_or(0)
     }
 
     /// Allocate one free block with `refcount = 1`.
@@ -79,6 +85,9 @@ impl BlockAllocator {
         }
         *slot -= 1;
         if *slot == 0 {
+            if let Some(g) = self.generations.get_mut(block_id as usize) {
+                *g = g.wrapping_add(1);
+            }
             self.free.push(block_id);
         }
         Ok(())

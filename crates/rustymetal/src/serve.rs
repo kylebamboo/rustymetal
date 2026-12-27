@@ -58,6 +58,7 @@ pub use sampling::{
     validate_serve_sampling,
 };
 pub mod slot_store;
+pub mod spill_arena;
 pub use slot_store::PersistConfig;
 mod slots;
 mod spec;

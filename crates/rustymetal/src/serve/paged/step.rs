@@ -61,6 +61,7 @@ pub(super) fn cancel_paged_slot(
         slot.id, act.job.req_id
     );
     if act.job.is_aux() || !ctx.allow_prefix_reuse || !act.job.cache_prompt {
+        if let Some(sp) = paged.spill.as_mut() { sp.reset_slot(slot.id); }
         reset_paged_slot(slot, Some(ctx.sched));
         return;
     }
@@ -536,6 +537,8 @@ pub(in crate::serve) fn step_fallback_slot_paged(
     };
     let slot = &mut st.slots[slot_idx];
     slot.cached_tokens.extend_from_slice(&batch_in);
+    let top_k = ctx.kv_cfg.dyadic_sparse.map_or(0, |s| s.top_k);
+    super::record_paged_spill_step(paged, slot.id, slot.cached_tokens.len(), top_k, &act, ctx.sched);
     act.next_logits = Some(next);
     ctx.sched.update_slot(
         slot.id,

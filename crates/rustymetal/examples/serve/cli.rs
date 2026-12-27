@@ -92,6 +92,11 @@ advanced / research options:
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
   --paged-kv                       Block-paged KV scheduler (--attn exact; dense, tq4, or tq-k8v4)
                                    Fast GPU also supports tq-k4v2, tq-k3v2, and sealed --kv-sparse-top-k
+  --kv-spill-dir DIR               NVMe spill slab directory for tiered paged sealed KV (requires --paged-kv + sealed KV)
+  --kv-gpu-pages N                 GPU-resident sealed page cap per layer >= 1 (requires --paged-kv + sealed KV)
+  --kv-spill-kappa N               Target cold page-ins per layer per step >= 1 (default: 2)
+  --[no-]spill-deterministic       Commit async KV spill prefetches at deterministic step barrier (default: on)
+  --[no-]kv-spill-transcode-v2b    Down-tier evicted SealedTq4 V planes 4b->2b on spill (default: on)
   --mtp[=K], --no-mtp              MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 / NemoChonk heads
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
   --mtp-model PATH                 External NemoChonk MTP sidecar GGUF (mutually exclusive with inline MTP,
@@ -185,6 +190,9 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
         "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
         "--profile" => Explicit::PROFILE,
         "--paged-kv" => Explicit::PAGED_KV,
+        "--kv-spill-dir" | "--kv-gpu-pages" | "--kv-spill-kappa"
+        | "--spill-deterministic" | "--no-spill-deterministic"
+        | "--kv-spill-transcode-v2b" | "--no-kv-spill-transcode-v2b" => Explicit::KV_SPILL,
         _ => return None,
     })
 }
@@ -194,6 +202,48 @@ pub fn parse_kv_sparse_top_k(value: &str) -> rustymetal::kvcache::DyadicSparseCo
         eprintln!("{msg}");
         std::process::exit(2)
     })
+}
+
+pub fn kv_bool(arg: &str, cfg: &mut rustymetal::serve::ServeConfig, protect: &mut bool) -> bool {
+    if rustymetal::offload::cli::parse_kv_flag(arg, &mut cfg.kv_config, protect) {
+        cfg.explicit_tune_overrides.insert(rustymetal::serve::config::ExplicitServeOverrides::TQ4_BOUNDARIES);
+        return true;
+    }
+    let sp = &mut cfg.persist.kv_spill;
+    match arg {
+        "--spill-deterministic" => { sp.deterministic = true; sp.explicit = true; true }
+        "--no-spill-deterministic" => { sp.deterministic = false; sp.explicit = true; true }
+        "--kv-spill-transcode-v2b" => { sp.transcode_v2b = true; sp.explicit = true; true }
+        "--no-kv-spill-transcode-v2b" => { sp.transcode_v2b = false; sp.explicit = true; true }
+        _ => false,
+    }
+}
+
+pub fn is_spill(name: &str) -> bool {
+    matches!(name, "--kv-spill-dir" | "--kv-gpu-pages" | "--kv-spill-kappa")
+}
+
+pub fn spill_val(name: &str, val: String, cfg: &mut rustymetal::serve::ServeConfig) {
+    let sp = &mut cfg.persist.kv_spill;
+    sp.explicit = true;
+    match name {
+        "--kv-spill-dir" => sp.spill_dir = Some(val.into()),
+        "--kv-gpu-pages" => sp.gpu_pages = Some(val.parse().unwrap_or_else(|_| {
+            eprintln!("--kv-gpu-pages: expected a positive integer, got {val:?}");
+            std::process::exit(2)
+        })),
+        "--kv-spill-kappa" => sp.kappa = val.parse().unwrap_or_else(|_| {
+            eprintln!("--kv-spill-kappa: expected a positive integer, got {val:?}");
+            std::process::exit(2)
+        }),
+        _ => {}
+    }
+}
+
+pub fn scope_dirs(cfg: &mut rustymetal::serve::ServeConfig, alias: &str) {
+    for d in [&mut cfg.persist.slot_save_path, &mut cfg.persist.cache_disk, &mut cfg.persist.kv_spill.spill_dir].into_iter().flatten() {
+        *d = d.join(alias);
+    }
 }
 
 pub fn validate_paged_kv_cli(

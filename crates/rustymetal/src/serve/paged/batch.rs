@@ -379,6 +379,8 @@ fn run_paged_decode_chunk(
                 slot.cached_tokens.extend_from_slice(&p.tokens);
                 let cached_len = slot.cached_tokens.len();
                 if let Some(act) = slot.active.as_mut() {
+                    let top_k = ctx.kv_cfg.dyadic_sparse.map_or(0, |s| s.top_k);
+                    super::record_paged_spill_step(paged, slot.id, cached_len, top_k, act, ctx.sched);
                     act.next_logits = Some(logits);
                     ctx.sched.update_slot(
                         slot.id,

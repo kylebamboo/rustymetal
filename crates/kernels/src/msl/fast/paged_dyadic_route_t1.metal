@@ -53,6 +53,7 @@ template <typename Q, uint D>
 
 struct RxPagedDyadicRoute {
     uint dim, blocks, k, gqa, heads;
+    uint kappa, spill_flags, _pad;
 };
 
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_tq4_paged_dyadic_score(
@@ -61,12 +62,17 @@ struct RxPagedDyadicRoute {
     device const uint* page_ids [[buffer(2)]],
     device uint* scratch [[buffer(3)]],
     device const RxPagedDyadicRoute& p [[buffer(4)]],
+    device const uint* residency_bitmap [[buffer(5)]],
+    device const float* lambda_per_layer [[buffer(6)]],
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     if (p.k >= p.blocks || p.k == 0u) return;
     threadgroup uint query_tile[128];
     device uint* keys = scratch + ulong(head) * p.blocks;
+    const bool use_lru = (p.spill_flags & 1u) != 0u, emit_def = (p.spill_flags & 2u) != 0u;
+    const float inv_sqrt_d = use_lru ? (1.0f / sqrt(float(p.dim))) : 0.0f, lam = use_lru ? lambda_per_layer[0] : 0.0f;
+    device uint* raw_keys = scratch + ulong(p.heads + head) * p.blocks;
     const uint words = (p.dim + 31u) / 32u;
     device const uint* queries = q_bits + ulong(head) * p.gqa * words;
     for (uint base = 0u; base < p.blocks; base += 128u) {
@@ -86,7 +92,15 @@ struct RxPagedDyadicRoute {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (logical < p.blocks) keys[logical] = ((p.dim - best) << 20u) | (logical & 0xfffffu);
+        if (logical < p.blocks) {
+            if (use_lru) {
+                const uint pid = page_ids[logical], res = (residency_bitmap[pid >> 5u] >> (pid & 31u)) & 1u;
+                const float z = float(int(p.dim) - 2 * int(best)) * inv_sqrt_d;
+                const uint qsc = uint(clamp(rint((z + (res != 0u ? lam : 0.0f) + 24.0f) * 512.0f), 0.0f, 65535.0f));
+                keys[logical] = (qsc << 16u) | (logical & 0xffffu);
+                if (emit_def) raw_keys[logical] = res == 0u ? (((p.dim - best + 1u) << 16u) | (logical & 0xffffu)) : 0u;
+            } else { keys[logical] = ((p.dim - best) << 20u) | (logical & 0xfffffu); }
+        }
     }
 }
 
@@ -95,6 +109,7 @@ struct RxPagedDyadicRoute {
     device const uint* scratch [[buffer(0)]],
     device uint* selected [[buffer(1)]],
     device const RxPagedDyadicRoute& p [[buffer(2)]],
+    device uint* deferred_prefetch_out [[buffer(3)]],
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -104,11 +119,12 @@ struct RxPagedDyadicRoute {
     device uint* out = selected + ulong(head) * p.k;
     if (p.k >= p.blocks || p.k == 0u) {
         for (uint i = tid; i < min(p.k, p.blocks); i += 128u) out[i] = i;
+        if ((p.spill_flags & 2u) != 0u) for (uint i = tid; i < p.kappa; i += 128u) deferred_prefetch_out[ulong(head) * p.kappa + i] = 0xffffffffu;
         return;
     }
     device const uint* keys = scratch + ulong(head) * p.blocks;
     uint threshold = 0u;
-    for (uint bit = 1u << 29u; bit != 0u; bit >>= 1u) {
+    for (uint bit = 1u << 31u; bit != 0u; bit >>= 1u) {
         const uint candidate = threshold | bit;
         uint local = 0u;
         for (uint i = tid; i < p.blocks; i += 128u) local += uint(keys[i] >= candidate);
@@ -131,6 +147,32 @@ struct RxPagedDyadicRoute {
         if (take != 0u) out[at] = i;
         n += totals[0] + totals[1] + totals[2] + totals[3];
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if ((p.spill_flags & 2u) != 0u && p.kappa > 0u) {
+        device const uint* raw_keys = scratch + ulong(p.heads + head) * p.blocks;
+        device uint* def_out = deferred_prefetch_out + ulong(head) * p.kappa;
+        for (uint i = tid; i < p.kappa; i += 128u) def_out[i] = 0xffffffffu;
+        uint p_thresh = 0u, dn = 0u;
+        for (uint bit = 1u << 31u; bit != 0u; bit >>= 1u) {
+            uint local = 0u;
+            for (uint i = tid; i < p.blocks; i += 128u) local += uint(keys[i] < threshold && raw_keys[i] >= (p_thresh | bit));
+            const uint rank = simd_sum(local);
+            if (lane == 0u) totals[sg] = rank;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (totals[0] + totals[1] + totals[2] + totals[3] >= p.kappa) p_thresh |= bit;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint base = 0u; base < p.blocks; base += 128u) {
+            const uint i = base + tid, take = uint(i < p.blocks && keys[i] < threshold && raw_keys[i] > 0u && raw_keys[i] >= p_thresh);
+            const uint count = simd_sum(take);
+            if (lane == 0u) totals[sg] = count;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint at = dn + simd_prefix_exclusive_sum(take);
+            for (uint g = 0u; g < sg; ++g) at += totals[g];
+            if (take != 0u && at < p.kappa) def_out[at] = i;
+            dn += totals[0] + totals[1] + totals[2] + totals[3];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
 

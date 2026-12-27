@@ -68,6 +68,9 @@ pub(super) struct ResponseEntry {
     canonical_items_transcript: Vec<Json>,
     output_start: usize,
     token_history: Option<TokenHistory>,
+    /// Exact lossless `Vec<u32>` turn token transcript retained independently of live KV anchors
+    /// for opt-in turn-boundary `escalated_exact` `O(L)` recall.
+    exact_transcript_tokens: Option<Vec<u32>>,
 }
 
 impl ResponseStore {
@@ -80,12 +83,18 @@ impl ResponseStore {
         Some(items)
     }
 
-    pub(super) fn insert(
+    /// Retrieve the exact lossless `Vec<u32>` turn transcript for turn-boundary `escalated_exact` recall.
+    pub(crate) fn exact_recall_tokens(&self, id: &str) -> Option<Vec<u32>> {
+        self.get(id)?.exact_transcript_tokens.clone()
+    }
+
+    pub(super) fn insert_with_tokens(
         &self,
         id: String,
         mut items: Vec<Json>,
         output: Vec<Json>,
         token_history: Option<TokenHistory>,
+        exact_transcript_tokens: Option<Vec<u32>>,
     ) {
         let output_start = items.len();
         items.extend(output);
@@ -93,7 +102,11 @@ impl ResponseStore {
         let token_bytes = token_history.as_ref().map_or(0, |history| {
             size_of_val(history.tokens.as_slice()) + history.settings.to_json().len()
         });
+        let exact_bytes = exact_transcript_tokens
+            .as_ref()
+            .map_or(0, |toks| size_of_val(toks.as_slice()));
         let bytes = token_bytes
+            + exact_bytes
             + id.len()
             + items
                 .iter()
@@ -118,6 +131,7 @@ impl ResponseStore {
                 canonical_items_transcript: items,
                 output_start,
                 token_history,
+                exact_transcript_tokens,
             }),
             bytes,
         ));
@@ -337,14 +351,16 @@ mod tests {
         let items = resolve(&start, &store)
             .map_err(|e| crate::Error::InvalidArgument(e.2))?
             .items;
-        store.insert(
+        store.insert_with_tokens(
             "resp_parent".into(),
             items,
             vec![crate::json::parse(
                 r#"{"type":"function_call","call_id":"call_1","name":"f","arguments":"{}"}"#,
             )?],
             None,
+            Some(vec![1, 2, 3]),
         );
+        assert_eq!(store.exact_recall_tokens("resp_parent"), Some(vec![1, 2, 3]));
         let tags = ["alpha", "beta"];
         std::thread::scope(|scope| {
             for tag in tags {

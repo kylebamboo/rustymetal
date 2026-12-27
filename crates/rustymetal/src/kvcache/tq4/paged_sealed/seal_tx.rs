@@ -93,13 +93,17 @@ pub(crate) struct PackedLayer {
     pub(super) v: [Array; 3],
     pub(super) widths: [CodeWidth; 2],
     pub(super) sparse: Option<SparseLayer>,
+    pub(crate) page_flags: Vec<u32>,
+    pub(super) page_flags_gpu: Array,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PagedSealedPageDesc {
+pub(crate) struct PagedSealedPageDesc {
     pub dim: usize,
     pub k_channels: usize,
     pub v_shared_offset: usize,
+    pub is_keqv_shared: bool,
+    pub v_width_2b: bool,
 }
 
 #[derive(Clone)]
@@ -129,13 +133,28 @@ impl SealedPool {
         };
         let mut packed = Vec::with_capacity(layers);
         for _ in 0..layers {
-            let layer = PackedLayer { k: side(widths.0)?, v: side(widths.1)?, widths: [widths.0, widths.1], sparse: None };
+            let page_flags = vec![0u32; pages];
+            let page_flags_gpu = Array::from_indices(&page_flags, &[pages], Device::Gpu)?;
+            let layer = PackedLayer {
+                k: side(widths.0)?,
+                v: side(widths.1)?,
+                widths: [widths.0, widths.1],
+                sparse: None,
+                page_flags,
+                page_flags_gpu,
+            };
             crate::eval(&layer.k.iter().chain(&layer.v).collect::<Vec<_>>())?;
             packed.push(layer);
         }
         Ok(Self {
             layers: packed,
-            desc: PagedSealedPageDesc { dim, k_channels: d * 2, v_shared_offset: d },
+            desc: PagedSealedPageDesc {
+                dim,
+                k_channels: d * 2,
+                v_shared_offset: d,
+                is_keqv_shared: false,
+                v_width_2b: widths.1 == CodeWidth::Two,
+            },
             owned: Arc::new(AtomicUsize::new(0)),
             sparse: None,
         })
@@ -167,6 +186,31 @@ impl SealedPool {
 
     pub(crate) fn has_sparse(&self) -> bool {
         self.sparse.is_some()
+    }
+
+    pub(crate) fn set_page_v_width_2b(&mut self, layer: usize, page_id: u32, is_2b: bool) -> Result<()> {
+        let l = self.layers.get_mut(layer)
+            .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds")))?;
+        let slot = l.page_flags.get_mut(page_id as usize)
+            .ok_or_else(|| Error::InvalidArgument(format!("page_id {page_id} out of bounds")))?;
+        if is_2b {
+            *slot |= super::lru_dual::PAGE_FLAG_V_WIDTH_2B;
+        } else {
+            *slot &= !super::lru_dual::PAGE_FLAG_V_WIDTH_2B;
+        }
+        l.page_flags_gpu = Array::from_indices(&l.page_flags, &[l.page_flags.len()], Device::Gpu)?;
+        Ok(())
+    }
+
+    pub(crate) fn page_v_width_2b(&self, layer: usize, page_id: u32) -> bool {
+        self.layers
+            .get(layer)
+            .and_then(|l| l.page_flags.get(page_id as usize))
+            .is_some_and(|&f| (f & super::lru_dual::PAGE_FLAG_V_WIDTH_2B) != 0)
+    }
+
+    pub(crate) fn desc(&self) -> PagedSealedPageDesc {
+        self.desc
     }
 
     pub(crate) fn bytes(&self) -> usize {
