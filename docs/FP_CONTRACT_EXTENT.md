@@ -45,7 +45,8 @@ MoE extent mounting (`--extent`, `--extent-dir`, `--mount-staging`). It is linke
     BK_out=64, NSG=4`, `<= 8,192 B` SRAM, row-major `As`/`Bs` `simdgroup_half8x8 -> float8x8`,
     zero transpose, zero OOB `0*NaN` via tail zero-fill, canonical `NaN` `0x7fc00000` for OOB
     expert rows `e >= E`) strictly for `dX = dY @ W` backward VJPs on `Q4_K` / `Q4_0` / `MXFP4`.
-  - All other formats (e.g. `Q6_K`, `Q8_0` under `--allow-t2-quant-backward`) fall back
+  - All other formats (e.g. `Q6_K`, `Q8_0` under `--allow-t2-quant-backward`), CPU execution,
+    devices without `simdgroup_f16_f32`, or shapes where `K_w % fmt.block_elems() != 0` fall back
     deterministically to T2 `GgufMatmulT` / `GatherGgufMatmulT`.
   - `extent cache-teacher`, `extent exam`, anchor baselines, prefix-cache construction, and T0
     `wsp::guards` exit-30 drift evaluation **always** remain `Exact` / `T0`.
@@ -145,7 +146,8 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
   `λ_router = 0.125_f32` (`0x3e000000`). Finite CLI overrides are echoed in the JSON receipt.
 - `L_LM`: chunked next-token NLL (`LOSS_CHUNK_ROWS = 128`).
 - `L_match`: MSE `mean((f32(h_s) - stop_grad(f32(h_a)))^2)` on the 16 anchor probes at
-  pre-`lm_head` (`Gemma 4`: final RMSNorm before softcap; `LFM2`: `token_embd_norm`).
+  pre-`lm_head` (`model.norm_hidden_for_logits`: final RMSNorm before softcap on `Gemma 4`,
+  `token_embd_norm` on `LFM2`, final RMSNorm on `Qwen4`).
 - `L_router`: `F32` Jensen-Shannon divergence on pre-round combine weights scattered to global
   expert IDs (unselected experts `+0.0`), `p = stop_grad(anchor)`, `m = 0.5 * (p + q)`,
   `JS = 0.5 * KL(p || m) + 0.5 * KL(q || m)` (skipping `p == 0` / `q == 0` terms).
@@ -192,6 +194,12 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
     `b = (f64::from(b) + 0.001_f64 * sign(f64::from(top_k) / f64::from(E_concat) - f64::from(count) / f64::from(T))) as f32`.
     Non-finite output is refused without writing (exit `2`:
     `extent step: exp_probs_b update produced a non-finite bias`).
+- **`Qwen4` (`qwen4exp`, `hc = 4`, `[B, S, 4, D]`):**
+  - Supports softmax-routed (`moe::route`) and `exp_probs_b`-routed (`moe::route_v3`) MoE layers;
+    refuses `sigmoid_pre_input` MoE (`extent: REFUSED: sigmoid_pre_input MoE is unsupported on Qwen4 extent overlay`).
+  - Open router initialization uses the non-selected anchor-logit median `- 2.5_f32` rule (without
+    `down_exps_scale`) when `exp_probs_b` is absent, and the `route_v3` boundary-selection logit
+    rule when `exp_probs_b` is present (`extent/study.rs`).
 
 ## 6. Split-Bucket Custom-VJP Backward, `RMTCACHE` v1, `RMSTREAM` v1 & Seal
 
@@ -268,8 +276,10 @@ sidecar ($1 \le M_L < E_{\text{old}}(L)$) with zero Core edits and zero sibling 
   - Group-routed MoE (`n_group > 1`): both $E_{\text{old}}(L)$ and $M_L$ MUST satisfy
     $\Delta E \bmod n_{\text{group}} = 0$ (refused otherwise).
   - `NVFP4` tensors and decode-only `IQ1..3`/`TQ*` encoders are refused. Mixed-quant inputs across
-    the same `(L, role)` are refused (in `--no-heal`, with
-    `extent compact: --no-heal needs matching GgmlType ({a} vs {b} at blk.{l}.{role})`).
+    the same `(L, role)` are refused in both `--no-heal`
+    (`extent compact: --no-heal needs matching GgmlType ({a} vs {b} at blk.{l}.{role})`) and `--heal`
+    (`extent compact: mixed-quant compaction unsupported ({a} vs {b} at blk.{l}.{role})`), and
+    `--output` cannot overwrite any input file or the Core model.
 - **T2 / T0 `f64` REAP scoring & deterministic ranking:**
   - Forward activation collection runs under `ExecMode::Exact` and `MatmulImpl::Exact` (T2 `0-ULP`
     GPU == CPU), refusing `ExecMode::Fast` with exit `2`:
@@ -285,20 +295,26 @@ sidecar ($1 \le M_L < E_{\text{old}}(L)$) with zero Core edits and zero sibling 
     `wsum[e] / max(token_passes, 1)`) ranks candidates deterministically via
     `b.score.total_cmp(&a.score).then_with(|| a.expert.cmp(&b.expert))` (within each contiguous
     group when `n_group > 1`), then sorts surviving indices in strictly ascending order.
-- **`--no-heal` (default, T0 byte-exact, `0` FP ops, `peak_metal_alloc_bytes == 0`):**
+- **`--no-heal` (default, T0 byte-exact, `0` FP ops in raw slicing; `peak_metal_alloc_bytes == 0` end-to-end with `--scores`):**
   - Slices per-expert raw payload spans `[local_e * stride .. (local_e + 1) * stride]` verbatim for
     all homogeneous non-`NVFP4` `(L, role)` tensors and `F32` control tensors without dequantizing
-    or executing any floating-point operations.
+    or executing any floating-point operations. When paired with precomputed `--scores <file.json>`
+    (`schema: "rustymetal.extent.reap/1"`, `<= 1 MiB`), skips loading Core weights completely
+    (header-only Core check, `peak_metal_alloc_bytes == 0`); without `--scores`, runs T2 `Exact`
+    REAP activation collection above first.
   - Written atomically via `GgufWriter::new` (`general.alignment = 256`, never `new_padded`) +
     `O_NOFOLLOW` + `ReplacingFile` + `sync_all`, populating `extent.compacted_from`.
 - **`--heal` (T2 `Exact` anchor-distillation + local `imatrix` + T0 exit-30 guard):**
   - Dequantizes the kept $M_L$ experts via `dequant_f32 -> BF16` and runs short `ExecMode::Exact`
-    anchor-distillation against frozen `{e_1..e_N}` (65-way sparse KL + pre-head MSE + Core-anchor
-    preservation, left-to-right `F32` summation, `AdamW` with `wd_mult = 0.0` on 1D controls and
-    off-tape LFM2 `exp_probs_b`).
-  - Collects local `ScatterAddRows` `imatrix` under `ExecMode::Exact`, encodes target `--quant`
-    weights, and evaluates T0 `evaluate_core_drift_t0` on the final post-quantization compacted
-    weights before publishing `--output`.
+    anchor-distillation against frozen `{e_1..e_N}` in exact `F32` left-to-right order:
+    `L_dist = L_KL65 + L_mse` when `vocab_size >= 64` (else `L_mse` alone), then
+    `L_total = (L_dist + λ_feat * L_match) + λ_router * L_router`, using `AdamW` with
+    `wd_mult = 0.0` on 1D controls and off-tape LFM2 `exp_probs_b`.
+  - Collects local `ScatterAddRows` `imatrix` under `ExecMode::Exact` by default (`--no-imatrix`
+    disables), encodes target `--quant` weights (`--quant auto` matches the Core GGUF's per-`(L, role)`
+    `GgmlType`, falling back to the input extent's `GgmlType`), and evaluates T0
+    `evaluate_core_drift_t0` on the final post-quantization compacted weights before publishing
+    `--output`.
   - Any breach (`kl > 0.08`, `ppl_rel > 0.01`, `router_tv > 0.10`, `router_jaccard < 0.80`,
     optional `--max-router-js`, or guard `Err`) leaves `--output` untouched, emits
     `extent: ROLLED BACK compact (exit 30): breached [<guards>]` on `stderr`, emits the 1-line

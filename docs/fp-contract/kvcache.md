@@ -986,8 +986,13 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   pre-RoPE page moment headers `moment_hdr`, per-sequence `<= 16`-node dyadic Welford forests, and
   sink/active-tail pages remain permanently GPU-pinned (`< 0.4%` of KV bytes). Individual
   `(global_layer_idx, page_id)` sealed 64-token payload pages tier between wired GPU `PagedKvPool` and
-  unwired host memory / `1 MiB`-aligned `F_NOCACHE` NVMe slabs tagged with
-  `(page_id, generation_u32, v_width: u8)` (`kvcache/tq4/paged_sealed/lru_dual.rs`, `serve/spill_arena.rs`).
+  unwired host memory / `1 MiB`-aligned `F_NOCACHE` NVMe slabs (`MAX_OPEN_SLAB_FDS = 32` bounded open
+  slab descriptors, drained and unlinked on graceful CLI interrupt shutdown via `with_interrupt_shutdown` /
+  `serve_spilling_router`) tagged with `(page_id, generation_u32, v_width: u8)`
+  (`kvcache/tq4/paged_sealed/lru_dual.rs`, `serve/spill_arena.rs`, `examples/serve/cli.rs`).
+  Sealed-page GPU extract/upload transfers batch across evicted/faulted pages (`extract_pages` /
+  `upload_pages` in `kvcache/tq4/paged_sealed/seal_tx.rs`), and per-slot GPU routing buffers are
+  recycled in place once exclusive (`SpillRouteScratch` in `serve/paged/spill.rs`).
   Freeing or recycling a page increments its allocator `generation_u32` and invalidates all spilled entries
   for that `page_id`, rejecting any stale or aborted in-flight COW prefetch read. One shared `PagePinTable`
   spans all slots in `PagedSpillRuntime` so COW-forked slots cannot evict each other's pinned pages.
@@ -1023,10 +1028,14 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   threshold search (`1u << 25u`), and emits up to `kappa` `deferred_prefetch_out` indices in ascending
   logical order (`0` register spills; default-off stays at 30 threshold passes and `page_flags_on = 0`).
 - **`0-ULP` deterministic step-barrier prefetch & telemetry:** Under `--spill-deterministic` (default `true`),
-  async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` commit into
+  async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` run on independent per-slot
+  step streams (`dispatch_slot_prefetch` / `await_slot_step_barrier` / `cancel_slot_prefetch` in
+  `serve/spill_arena.rs`, preserving the unscoped arena watermark and closing staging before shutdown
+  joins the worker) and commit into
   `\mathcal{R}_{t+1,l} = LRU_C(\mathcal{R}_{t,l} \cup \mathcal{B}_{t,l} \cup (\mathcal{P}_{t,l} \cap \text{committed}))`
   strictly at the step `t -> t+1` barrier in deterministic order (never admitting COW-invalidated or failed
-  reads as ghost-resident), guaranteeing `0-ULP` bit-identical GPU attention outputs, `\pi_{t,l}`, and
+  reads as ghost-resident, and retiring outstanding slot prefetch work when requests finish or cancel,
+  when a cached sequence continues or truncates, and at prefill), guaranteeing `0-ULP` bit-identical GPU attention outputs, `\pi_{t,l}`, and
   `\mathcal{R}_{t,l}` across `128` decode steps under injected `0..3 ms` read jitter. Under `C_gpu = 25%`
   of middle pages, steady-state page-ins/step converge to `<= kappa + 0.15` while `+5 sigma` needles pass
   through immediately. HTTP responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,

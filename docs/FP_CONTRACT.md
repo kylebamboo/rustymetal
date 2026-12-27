@@ -33,7 +33,11 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`,
   `draft-train`, `full-train`, `imatrix`), the `steer`, `abliterate`, `wsp`, `prune`, and `extent` CLIs, autodiff (`grad::value_and_grad`),
   and the entire T2 test suite stay strictly on **`ExecMode::Exact` (T2)** by default; `--cpu`
-  always runs exact. Autodiff and training refuse `ExecMode::Fast`. `prune` `reap-collect`, `width-ridge` and `fold-gates`
+  always runs exact. Autodiff and training refuse `ExecMode::Fast` (the sole opt-in GPU-only T1
+  training exception is `extent step --fast-train`, which accelerates `Q4_K`/`Q4_0`/`MXFP4` `dX`
+  VJPs via `Prim::FastGgufMatmulT` / `Prim::FastGatherGgufMatmulT` while keeping prefix caching,
+  anchor baselines, exam, and T0 drift guards strictly `Exact`/`T0`; see
+  [FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md#1-determinism-tiers--scope)). `prune` `reap-collect`, `width-ridge` and `fold-gates`
   require Exact execution. `wsp` loads Exact and its probes force Exact matmul and attention even if the model is Fast.
 - **What Fast changes:** dense / GGUF / MoE matmuls and flash attention on `simdgroup_matrix`
   (several with `half` operand tiles), plus split-K decode kernels (MLA, QSA, flash decode,
@@ -154,9 +158,9 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `prelude_m5_tensor_t1.metal`, `dense_matmul_t1.metal`,
   `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`, `m5_fp4_mm_t1.metal`,
-  `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
+  `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_deq_t_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm_t_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`, `gguf_fp4_t1.metal`,
-  `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `moe_route_partition_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
+  `moe_mm_t1.metal`, `moe_mm_t_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `moe_route_partition_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
   `flash_decode_t1.metal`, `flash_decode_paged_t1.metal`, `flash_attn_paged_t1.metal`, `flash_attn_paged_wide_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `paged_dyadic_route_t1.metal`, `flash_decode_paged_sealed_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, `mla_dyadic_route_t1.metal`, `mla_dyadic_attn_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`),
@@ -401,7 +405,7 @@ Online softmax over 32-key blocks and 128-key segments (`AttnImpl::Flash`; windo
 
 ## Quantised matmul family: f32 weights in the chain, pinned K segments
 
-Pinned `S = 256` (`QSEG`) `f32`-dequantised FMA segment chains folded left-to-right across all MLX affine, GGUF, and MoE gathered matmul kernels: [fp-contract/quant.md](fp-contract/quant.md); their transposed input-gradient (`dx`) kernels for QLoRA: [FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md).
+Pinned `S = 256` (`QSEG`) `f32`-dequantised FMA segment chains folded left-to-right across all MLX affine, GGUF, and MoE gathered matmul kernels: [fp-contract/quant.md](fp-contract/quant.md); their transposed input-gradient (`dx`) kernels for QLoRA and extent training (including opt-in `--fast-train` T1 `FastGgufMatmulT` / `FastGatherGgufMatmulT` for `Q4_K`/`Q4_0`/`MXFP4`): [FP_CONTRACT_QMATMUL_T.md](FP_CONTRACT_QMATMUL_T.md) and [FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md#1-determinism-tiers--scope).
 
 ## Quantised matmul (`reference::quant` ↔ `quant.metal`)
 
@@ -631,8 +635,12 @@ rejects non-null string and numeric bounds on `$ref` nodes and untyped nodes, in
 objects and arrays.
 
 The [Sparse MoE Auto-Extents contract](FP_CONTRACT_EXTENT.md) pins T2 Exact 65-way sparse KL,
-pre-`top-k` LEGO routing margin, LEGO anchor loss, Gemma 4 / LFM2 router & scale initialization,
-`RMTCACHE` v1, `RMSTREAM` v1, split-bucket custom-VJP backward, and T0 Core-drift exit-30 guards.
+pre-`top-k` LEGO routing margin, LEGO anchor loss, Gemma 4 / LFM2 / Qwen4 router & scale initialization,
+quantized Core training (`Q4_K`/`Q4_0`/`MXFP4`, opt-in `--fast-train` T1 `simdgroup_matrix` `dX` VJP,
+and `--allow-t2-quant-backward`), `RMTCACHE` v1, `RMSTREAM` v1 (including Gemma 4 YOCO donor KV / `ple_all`
+and `Qwen4` `hc = 4` prefix caching), `--allow-quant-transfer` (`core_compat_sha256`) + symmetric `s_l R_l`
+router scaling, split-bucket custom-VJP backward, T0 Core-drift exit-30 guards, and Slice 2b REAP-guided
+REM compaction (`extent compact --no-heal` / `--heal`).
 
 ## Intentional bit-changing spec updates
 

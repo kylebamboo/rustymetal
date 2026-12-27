@@ -61,6 +61,20 @@ SHA-256 is unchanged to the bit.
     uses `RxMmSmall` when `T * slots <= E * GATHER_SMALL_ROWS_PER_EXPERT` (`256` rows/expert) and
     `RxMmBig` above (same bits; matching forward `GatherQMatmul` / `GatherGgufMatmul`).
 
+## Opt-in Tier T1 `--fast-train` transposed GGUF backward (`FastGgufMatmulT`, `FastGatherGgufMatmulT`)
+
+When `rustymetal extent step --fast-train` is explicitly enabled on `Device::Gpu`, reverse-mode
+`dX = dY @ W` VJPs for `Q4_K`, `Q4_0`, and `MXFP4` dispatch `Prim::FastGgufMatmulT(fmt)` (profiler
+label `t1_gguf_mm_t`, `t1_gguf_mm_t_{q4_k,q4_0,mxfp4}_{bf16,f16,f32}` in `gguf_mm_t_t1.metal`) and
+`Prim::FastGatherGgufMatmulT(fmt)` (profiler label `t1_moe_gguf_mm_t`,
+`t1_moe_gguf_mm_t_{q4_k,q4_0,mxfp4}_{bf16,f16,f32}` in `moe_mm_t_t1.metal`, sharing the row-major
+transposed dequant helper `gguf_deq_t_t1.metal`). Both kernels use `BM = 32, BN_step = 32,
+BK_out = 64, NSG = 4` (`<= 8,192 B` SRAM, `simdgroup_half8x8 -> float8x8`), emit canonical `NaN`
+(`0x7fc00000`) for OOB expert rows `e >= E`, and fall back deterministically to T2 `GgufMatmulT` /
+`GatherGgufMatmulT` on CPU, without `simdgroup_f16_f32`, for other formats, or when
+`K_w % fmt.block_elems() != 0`. Numerical tolerances and scope rules are pinned in
+[FP_CONTRACT_EXTENT.md §1](FP_CONTRACT_EXTENT.md#1-determinism-tiers--scope).
+
 ## Measured (not part of the contract; M3 Ultra)
 
 Every run produces a **byte-identical** `adapter_model.safetensors` SHA-256 before and after:
