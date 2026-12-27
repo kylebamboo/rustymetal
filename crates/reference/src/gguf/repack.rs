@@ -82,13 +82,13 @@ pub fn repack_into_slices(
                 }
                 qi += 44;
             }
-            GgufFormat::Q6K => {
-                // Verbatim 210-byte super-blocks as 105 little-endian u16 values (zero-extended
-                // in `qs_out`), matching the file mapping's 2-byte-aligned F16 carrier layout.
-                for u in 0..105 {
+            GgufFormat::Q6K | GgufFormat::Q1_0 => {
+                // Zero-extend each verbatim little-endian u16 in the F16 carrier.
+                let words = blk.len() / 2;
+                for u in 0..words {
                     qs_out[qi + u] = le16(&blk[2 * u..]);
                 }
-                qi += 105;
+                qi += words;
             }
             GgufFormat::Q3K => {
                 push_meta(le16(&blk[108..]));
@@ -140,10 +140,9 @@ pub fn repack_into_slices(
                 });
                 qi += 16;
             }
-            GgufFormat::Q1_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => {
+            GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => {
                 let w = &mut qs_out[qi..qi + fmt.block_elems() / 16];
                 push_meta(match fmt {
-                    GgufFormat::Q1_0 => super::lowbit::repack_q1_0(blk, w),
                     GgufFormat::Q2_0 => super::lowbit::repack_q2_0(blk, w),
                     _ => super::lowbit::repack_ptq1_0(blk, w),
                 });

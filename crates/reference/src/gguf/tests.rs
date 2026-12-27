@@ -140,7 +140,6 @@ fn plane_sizes_and_ids() {
             GgufFormat::IQ1M => 10,
             GgufFormat::TQ1_0 => 12,
             GgufFormat::NVFP4 => 4,
-            GgufFormat::Q1_0 => 16,
             GgufFormat::PTQ1_0 => 6,
             GgufFormat::Q5_0
             | GgufFormat::Q4_0 // a lone block takes the 5-word tail row
@@ -195,31 +194,34 @@ fn mxfp4_small_scales_keep_normal_results() {
     assert_eq!(mxfp4_value(255, 3), f32::INFINITY);
 }
 
-/// Q4_K and Q6_K are `verbatim`: the repacked `qs` is the file's bytes (little-endian `u32` words for Q4_K,
-/// little-endian `u16` elements for Q6_K, rows back to back), which is what lets a mapped file serve as the weight;
-/// no other format claims it, and `verbatim` implies `interleaved`.
+/// Verbatim formats keep the file's own bytes and can use mapped weights.
 #[test]
-fn q4k_qs_is_the_files_bytes() {
+fn verbatim_qs_is_the_files_bytes() {
     let raw: Vec<u8> = (0..2 * 144).map(|i| (i * 37 + 11) as u8).collect();
     let p = repack(GgufFormat::Q4K, &raw, 2, 256).unwrap();
     let words: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     assert_eq!(p.qs, words);
     assert!(p.meta.is_empty());
 
-    let raw6: Vec<u8> = (0..3 * 210).map(|i| (i * 53 + 7) as u8).collect();
-    let p6 = repack(GgufFormat::Q6K, &raw6, 3, 256).unwrap();
-    let u16s: Vec<u32> = raw6.as_chunks::<2>().0.iter().map(|c| u32::from(u16::from_le_bytes(*c))).collect();
-    assert_eq!(p6.qs, u16s);
-    assert!(p6.meta.is_empty());
-    assert_eq!(GgufFormat::Q6K.qs_dtype(), Dtype::F16);
-    assert_eq!(GgufFormat::Q6K.k_of_qs_row(105), Some(256));
-    assert_eq!(GgufFormat::Q6K.k_of_qs_row(104), None);
-    assert_eq!(GgufFormat::Q6K.k_of_qs_row(53), None);
+    for (fmt, block_words) in [(GgufFormat::Q6K, 105), (GgufFormat::Q1_0, 9)] {
+        let k = fmt.block_elems() * 2;
+        let raw: Vec<u8> = (0..6 * fmt.block_bytes()).map(|i| (i * 53 + 7) as u8).collect();
+        let p = repack(fmt, &raw, 3, k).unwrap();
+        let u16s: Vec<u32> = raw.as_chunks::<2>().0.iter().map(|c| u32::from(u16::from_le_bytes(*c))).collect();
+        assert_eq!(p.qs, u16s);
+        assert!(p.meta.is_empty());
+        assert_eq!(fmt.qs_per_row(k), 2 * block_words);
+        assert_eq!(fmt.k_of_qs_row(2 * block_words), Some(k));
+        for invalid in [0, block_words - 1, block_words + 1, usize::MAX / block_words * block_words] {
+            assert_eq!(fmt.k_of_qs_row(invalid), None);
+        }
+    }
 
     for f in GgufFormat::ALL {
-        assert_eq!(f.verbatim(), matches!(f, GgufFormat::Q4K | GgufFormat::Q6K), "{f:?}");
+        let raw16 = matches!(f, GgufFormat::Q6K | GgufFormat::Q1_0);
+        assert_eq!(f.verbatim(), raw16 || f == GgufFormat::Q4K, "{f:?}");
         assert!(!f.verbatim() || f.interleaved());
-        assert_eq!(f.qs_dtype(), if f == GgufFormat::Q6K { Dtype::F16 } else { Dtype::U32 }, "{f:?}");
+        assert_eq!(f.qs_dtype(), if raw16 { Dtype::F16 } else { Dtype::U32 }, "{f:?}");
     }
 }
 
@@ -316,4 +318,15 @@ fn nvfp4_and_low_bit_match_pinned_reference_dequantize() {
         }
         assert_eq!(h, want, "{fmt:?}");
     }
+}
+
+#[test]
+fn q1_0_repack_preserves_error_messages() {
+    let fmt = GgufFormat::Q1_0;
+    assert_eq!(repack(fmt, &[], 1, 0).err().unwrap(), "q1_0: K = 0 must be a positive multiple of 128");
+    assert_eq!(repack(fmt, &[0; 17], 1, 128).err().unwrap(), "q1_0: 17 bytes for [1, 128], expected 18");
+    assert_eq!(
+        repack_into_slices(fmt, &[0; 18], 1, 128, &mut [0; 8], None, None).unwrap_err(),
+        "q1_0: qs slice len 8 != 9"
+    );
 }

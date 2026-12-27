@@ -1,8 +1,55 @@
 // Tier T1 GGUF Q1_0 (ggml_type 41), Q2_0 (42) and PTQ1_0 (143) policies for simdgroup_matrix GEMM & coalesced QMV:
-// the TQ planes of `reference::gguf::repack` (QS U32 [N, K/16] of 2-bit codes c in element order, META 16-bit d
-// [N, K/BLK]); w = (c - 1) * d, Q1_0's codes being 0 and 2 (w = -d, +d).
+// Q1_0 keeps the verbatim sign plane. Q2_0 and PTQ1_0 use planar 2-bit codes and a separate scale.
 #ifndef RX_T1_GGUF_LOWBIT_H
 #define RX_T1_GGUF_LOWBIT_H
+
+struct T1GgufQ1_0 {
+    static constant constexpr uint PER = 16;
+    typedef T1GgufAB Meta;
+    T1_GG_SEG_SAME
+    static inline ulong block_at(ulong col, uint k, uint K) {
+        return (col * (K >> 7u) + (k >> 7u)) * 9ul;
+    }
+    static inline half scale(device const uint* M, ulong col, uint k, uint K) {
+        return as_type<half>(((device const ushort*)M)[block_at(col, k, K)]);
+    }
+    static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
+        return Meta{float(scale(M, col, k, K)), 0.0f};
+    }
+    T1_GG_SB_DEFAULT
+    static inline float deq(uint w, uint e, Meta m) {
+        return (((w >> e) & 1u) ? 1.0f : -1.0f) * m.a;
+    }
+    static inline void store_half4(uint w, half d, threadgroup half* dst) {
+        const half4 neg(-d), pos(d);
+        _Pragma("unroll") for (uint i = 0u; i < 16u; i += 4u) {
+            const bool4 sign = (uint4(w >> i) & uint4(1u, 2u, 4u, 8u)) != 0u;
+            *(threadgroup half4*)(dst + i) = select(neg, pos, sign);
+        }
+    }
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        store_half4(w, half(m.a), dst);
+    }
+};
+
+template <>
+struct T1QL<T1GgufQ1_0> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        return T1GgufQ1_0::block_at(col, k, K) + 1ul + ((k & 127u) >> 4u);
+    }
+};
+
+template <>
+struct T1QRead<T1GgufQ1_0> {
+    static inline uint word(device const uint* QS, ulong qbase, uint j) {
+        return uint(((device const ushort*)QS)[qbase + j]);
+    }
+    template <uint W_PER_SEG>
+    static inline void seg_words(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) {
+        static_assert(W_PER_SEG == 1u, "Q1_0 has one ushort per 16 weights");
+        out[0] = word(QS, qbase, 0u);
+    }
+};
 
 template <uint BLK, uint TAG>
 struct T1GgufLowBit {
@@ -30,7 +77,6 @@ struct T1GgufLowBit {
     }
 };
 
-typedef T1GgufLowBit<128, 1> T1GgufQ1_0;
 typedef T1GgufLowBit<64, 2> T1GgufQ2_0;
 typedef T1GgufLowBit<128, 3> T1GgufPTQ1_0;
 

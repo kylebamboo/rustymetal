@@ -7,7 +7,7 @@
 
 use reference::gguf::repack_into_slices;
 use rustymetal::kvcache::{KvCacheConfig, KvDims, KvUse, estimate as estimate_kv};
-use rustymetal::moe_store::repack::load_split_gate_up_pair;
+use rustymetal::moe_store::repack::{load_expert_into_slices, load_split_gate_up_pair};
 use rustymetal::moe_store::{
     ComponentPoolKey, ComponentRole, ComponentSource, ComponentSpec, DirectoryLifecycle,
     GpuFenceTicket, GpuStreamSync, HostSharedComponentPlanes, MAX_MOE_BUCKET_SLOTS,
@@ -395,13 +395,33 @@ fn rx_stats_report_formats_verbatim_plan_line() {
 // ============================================================================
 
 #[test]
+fn q1_0_offload_preads_verbatim_into_the_qs_arena() {
+    let fmt = OffloadWeightFormat::Gguf(GgufFormat::Q1_0);
+    let spec = ComponentSpec::from_format("q1", fmt, 3, 128).unwrap();
+    assert!(fmt.is_verbatim_single_plane());
+    assert_eq!((spec.raw_expert_bytes, spec.arena_qs_expert_bytes, spec.arena_meta_expert_bytes), (54, 54, 0));
+    let raw = fill_pattern(3 * spec.raw_expert_bytes, 0x61);
+    let file = TmpFile::write("verbatim-q1", &raw);
+    let blob = Arc::new(PreadFile::open(&file.0, 0, 0).unwrap());
+    let layer = make_layer_desc(0, MoeTopologyKind::SplitGateUpDown, 3, 1, vec![
+        (ComponentRole::Down, spec, blob, 0, 0),
+    ]);
+    let mut qs = vec![0; spec.arena_qs_expert_bytes];
+    let mut scratch = Vec::new();
+    load_expert_into_slices(0, 1, 0, &layer.components[0], &mut scratch, &mut qs, &mut []).unwrap();
+    assert_eq!(qs, raw[54..108]);
+    assert!(scratch.is_empty());
+}
+
+#[test]
 fn catch_1_dense_qs_meta_planes_and_repack_into_slices() {
     let (rows, cols) = (8usize, 256usize);
-    // Verbatim single-plane (BF16, Q4K, Q6K)
+    // Verbatim single-plane (BF16, Q4K, Q6K, Q1_0)
     for fmt in [
         OffloadWeightFormat::Dense(Dtype::BF16),
         OffloadWeightFormat::Gguf(GgufFormat::Q4K),
         OffloadWeightFormat::Gguf(GgufFormat::Q6K),
+        OffloadWeightFormat::Gguf(GgufFormat::Q1_0),
     ] {
         assert!(fmt.is_verbatim_single_plane(), "{fmt:?}");
         let spec = ComponentSpec::from_format("w", fmt, rows, cols).unwrap();

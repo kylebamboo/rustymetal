@@ -15,8 +15,8 @@ use reference::dtype::Dtype;
 use std::sync::{Arc, OnceLock};
 
 /// A GGUF block-quantised weight, repacked exactly into aligned planes (see
-/// `reference::gguf::repack`; Q4_K as the file's own bytes (which a mapped file serves in place), Q5_K, Q6_K
-/// and pair-interleaved Q4_0 repacked, each into one interleaved array per row, docs/QUANT_LAYOUT.md).
+/// `reference::gguf::repack`). Q4_K, Q6_K and Q1_0 keep the file's bytes for mapping in place.
+/// Those formats, Q5_K and Q4_0 each use one interleaved array per row (docs/QUANT_LAYOUT.md).
 /// Immutable; cheap to clone (the planes are `Array` handles).
 #[derive(Clone)]
 pub struct GgufWeight {
@@ -202,15 +202,15 @@ impl GgufWeight {
     }
 
     /// The aligned planes `(qs [N, qs_per_row(K)], meta [N, meta_per_row(K)])`. `qs` has dtype
-    /// [`GgufFormat::qs_dtype`] (`Dtype::F16` raw 16-bit bit-carrier for verbatim Q6_K; `Dtype::U32`
+    /// [`GgufFormat::qs_dtype`] (`Dtype::F16` raw 16-bit carrier for verbatim Q6_K and Q1_0; `Dtype::U32`
     /// otherwise). For a planar format `qs` is `[N, K/per_word]` and meta is F16 `d` for Q8_0 and
-    /// IQ4_NL (plus 16-bit metadata for MXFP4, IQ1_*, TQ*, Q1_0, Q2_0 and PTQ1_0), U32 words otherwise
+    /// IQ4_NL (plus 16-bit metadata for MXFP4, IQ1_*, TQ*, Q2_0 and PTQ1_0), U32 words otherwise
     /// (layouts: `reference::gguf::repack`).
     ///
-    /// An interleaved format ([`GgufFormat::interleaved`]: Q4_K, Q5_K, Q6_K and Q4_0) has one array per row:
+    /// An interleaved format ([`GgufFormat::interleaved`]: Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0) has one array per row:
     /// `qs` is `[N, qs_per_row(K)]` (Q4_K: 36 `u32` words = the file's 144 bytes verbatim; Q5_K: 12 header +
     /// 32 quant `u32` words = 176 bytes; Q6_K: 105 `u16` elements in a `Dtype::F16` carrier = the file's 210
-    /// bytes verbatim; Q4_0: pair-interleaved 9 words per two 32-element blocks, or 5 words for an odd last
+    /// bytes verbatim; Q1_0: 9 `u16` elements = the file's 18 bytes verbatim; Q4_0: pair-interleaved 9 words per two 32-element blocks, or 5 words for an odd last
     /// block) and the returned `meta` is the same array again (no second copy; kernels bind it as both planes).
     /// Code that transforms the planes row-wise must transform it once and use [`Self::distinct_planes`] for lists.
     ///
@@ -352,7 +352,7 @@ impl GgufWeight {
             let qs3 = q3.try_slice(1, first, first + rows)?;
             first += rows;
             if !(qs3.offset() * qs3.dtype().size()).is_multiple_of(4) {
-                // 2-byte carrier (`Q6_K`) with odd row prefix and odd K/256: fall back to an
+                // A 2-byte carrier with an odd row prefix and odd row width needs an
                 // unconditional owned `Prim::Copy` (`try_contiguous` would no-op when `e == 1`)
                 // so Metal `set_buffer` stays 4-byte aligned.
                 let flat = Array::op(Prim::Copy, qs3.dtype(), qs3.shape().to_vec(), qs3.device(), vec![qs3])?

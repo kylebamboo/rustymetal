@@ -18,7 +18,7 @@
 //!   IQ4_NL: w = R(mul(d, kv[q]));   IQ4_XS: dl = mul(d, ls - 32); w = R(mul(dl, kv[q]))
 //!   TQ1_0, TQ2_0: w = R(mul(c - 1, d));   IQ1_S, IQ1_M: w = R(mul(mul(d, 2s + 1), add(g, +-1/8)))
 //!   NVFP4: w = R(mul(kvalues_mxfp4[q], scale)), scale = ue4m3(d) * tensor scale as f32 (gguf/nvfp4.rs)
-//!   Q1_0, Q2_0, PTQ1_0: as TQ2_0 (2-bit codes c, w = R(mul(c - 1, d)); Q1_0 codes are 0 and 2)
+//!   Q1_0: w = R(mul(bit ? 1 : -1, d));   Q2_0, PTQ1_0: as TQ2_0
 //!   MXFP4: w = R(mul(2^(e - 128), kvalues_mxfp4[q]))   (two exact steps for e < 2: gguf/mxfp4.rs)
 //!
 //! with d, dmin, m widened exactly from f16, the integers converted exactly, and R = one store
@@ -217,7 +217,7 @@ impl GgufFormat {
         }
     }
 
-    /// Weights per packed `qs` u32 word (8-bit: 4; 4-bit low planes: 8; 2-bit / E8 & D4 grid planes: 16).
+    /// Weights per packed `qs` word. Q1_0 has 16 signs per u16 word.
     pub const fn per_word(self) -> usize {
         match self {
             GgufFormat::Q8_0 => 4,
@@ -268,45 +268,37 @@ impl GgufFormat {
         }
     }
 
-    /// Whether the weights are stored interleaved: one `u32` array per row instead of separate `qs` and
-    /// `meta` planes (for Q4_K/Q5_K/Q6_K, per 256-element super-block the [`meta_per_block`](Self::meta_per_block)
-    /// header words followed by the 32 `qs` words — Q4_K: 4 + 32 words = the file's 144 bytes verbatim, Q5_K:
-    /// 12 + 32 = 44 words / 176 bytes repacked, Q6_K: 21 + 32 = 53 words / 212 bytes against the file's 210;
-    /// for Q4_0, pair-interleaved [`Q40_PAIR_WORDS`] (9) words per two 32-element blocks — one word holding both
-    /// f16 `d` then 4 quant words each — plus [`Q40_TAIL_WORDS`] (5) words for an odd trailing block). A kernel
-    /// then streams one address range per output row. Such a weight has no `meta` plane; the `meta`
-    /// binding of its kernels is the same array. Q4_K's words are the file's own little-endian bytes
-    /// ([`verbatim`](Self::verbatim): a mapped file's tensor is the weight; the quants keep the file's nibble order,
-    /// byte `32c + l` of the block's quants being element `64c + l` low, `64c + 32 + l` high); Q5_K, Q6_K and Q4_0
-    /// are repacked into their rows.
+    /// Whether the scales and quant words share one array per row. Kernels bind it as both QS and META.
+    /// Q4_K, Q6_K and Q1_0 keep the file's byte order. Q5_K groups the header and quants per block.
+    /// Q4_0 groups both scales then the quants per pair, with a separate layout for an odd tail.
     pub const fn interleaved(self) -> bool {
-        matches!(self, GgufFormat::Q4K | GgufFormat::Q5K | GgufFormat::Q6K | GgufFormat::Q4_0)
+        matches!(self, GgufFormat::Q4K | GgufFormat::Q5K | GgufFormat::Q6K | GgufFormat::Q4_0 | GgufFormat::Q1_0)
     }
 
     /// Whether the stored elements are the file's own bytes (little-endian `u32` words for Q4_K,
-    /// little-endian `u16` elements for Q6_K, rows back to back), so a mapped file's tensor is the
+    /// little-endian `u16` elements for Q6_K and Q1_0, rows back to back), so a mapped file's tensor is the
     /// weight with no repack. Implies [`interleaved`](Self::interleaved).
     pub const fn verbatim(self) -> bool {
-        matches!(self, GgufFormat::Q4K | GgufFormat::Q6K)
+        matches!(self, GgufFormat::Q4K | GgufFormat::Q6K | GgufFormat::Q1_0)
     }
 
-    /// Dtype of the `qs` plane: `Dtype::F16` as a raw 16-bit bit-carrier for verbatim `Q6_K`
-    /// (210-byte / 105-`u16` super-blocks, never read as floats), `Dtype::U32` for every other format.
+    /// Dtype of the `qs` plane: `Dtype::F16` as a raw 16-bit bit-carrier for verbatim `Q6_K` and `Q1_0`
+    /// (105 and 9 elements per block respectively), `Dtype::U32` for every other format.
     pub const fn qs_dtype(self) -> Dtype {
         match self {
-            GgufFormat::Q6K => Dtype::F16,
+            GgufFormat::Q6K | GgufFormat::Q1_0 => Dtype::F16,
             _ => Dtype::U32,
         }
     }
 
-    /// Elements of the `qs` array per row of K weights (`u16` elements for `Q6_K`, `u32` words
+    /// Elements of the `qs` array per row of K weights (`u16` elements for `Q6_K` and `Q1_0`, `u32` words
     /// otherwise): the plane's `k / per_word`, or for an [`interleaved`](Self::interleaved) format
-    /// the whole row (Q6_K: 105 `u16`s = 210 bytes per 256-element super-block verbatim; Q4_K/Q5_K:
+    /// the whole row (Q6_K and Q1_0: the verbatim block; Q4_K/Q5_K:
     /// header + quants per super-block; Q4_0: `Q40_PAIR_WORDS` (9) words per two 32-element blocks
     /// plus `Q40_TAIL_WORDS` (5) for an odd trailing block).
     pub const fn qs_per_row(self, k: usize) -> usize {
-        if matches!(self, GgufFormat::Q6K) {
-            105 * (k / 256)
+        if matches!(self.qs_dtype(), Dtype::F16) {
+            (self.block_bytes() / 2) * (k / self.block_elems())
         } else if matches!(self, GgufFormat::Q4_0) {
             let nb = k / 32;
             Q40_PAIR_WORDS * (nb / 2) + Q40_TAIL_WORDS * (nb % 2)
@@ -324,11 +316,9 @@ impl GgufFormat {
         if words == 0 {
             return None;
         }
-        if matches!(self, GgufFormat::Q6K) {
-            if !words.is_multiple_of(105) {
-                return None;
-            }
-            return (words / 105).checked_mul(256);
+        if matches!(self.qs_dtype(), Dtype::F16) {
+            let block = self.block_bytes() / 2;
+            return if words.is_multiple_of(block) { (words / block).checked_mul(self.block_elems()) } else { None };
         }
         if matches!(self, GgufFormat::Q4_0) {
             let (pairs, rest) = (words / Q40_PAIR_WORDS, words % Q40_PAIR_WORDS);
@@ -519,8 +509,8 @@ fn k_high_bits_into(out: &mut Vec<u32>, h: &[u8]) {
 /// Q4_K: no meta plane, the file's bytes as little-endian words (per super-block the 16 header bytes as 4
 /// words, then the 128 quant bytes as 32 words, 36 per block: see [`GgufFormat::interleaved`]); Q5_K: the 16
 /// header bytes as 4 words, then 8 high-bit words (interleaved likewise: 12 header words, then the 32 quant
-/// words, 44 per block); Q6_K: interleaved likewise, per super-block the
-/// [`Q6K_META`] header words then the 32 quant words (53 per block); IQ4_XS: `d | scales_h << 16`, `scales_l`.
+/// words, 44 per block); Q6_K and Q1_0: the file's bytes as little-endian u16s, zero-extended in `qs`.
+/// IQ4_XS: `d | scales_h << 16`, `scales_l`.
 pub fn repack(fmt: GgufFormat, raw: &[u8], n: usize, k: usize) -> Result<Planes, String> {
     let len = fmt.raw_len(n, k)?;
     if raw.len() != len {
@@ -554,6 +544,9 @@ fn byte(w: &[u32], i: usize) -> u32 {
 /// weight value of `gguf_matmul` (docs/FP_CONTRACT.md "Quantised matmul family").
 #[inline]
 pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: usize) -> f32 {
+    if fmt == GgufFormat::Q1_0 {
+        return lowbit::dequant_q1_0(p, k_total, n, kk);
+    }
     if fmt == GgufFormat::Q6K {
         // Verbatim 210-byte super-blocks as 105 zero-extended LE u16 elements per 256 weights:
         // ql[0..64] (128 B), qh[64..96] (64 B), scales[96..104] (16 i8), d[104] (f16).
@@ -665,10 +658,10 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
         }
         GgufFormat::IQ4NL => mul(half(m[0]), KVALUES_IQ4NL[nib() as usize] as f32),
         GgufFormat::MXFP4 => mxfp4_value(m[0] as u8, KVALUES_MXFP4[nib() as usize]),
-        GgufFormat::TQ1_0 | GgufFormat::TQ2_0 | GgufFormat::Q1_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => {
+        GgufFormat::TQ1_0 | GgufFormat::TQ2_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => {
             mul((crumb() as i32 - 1) as f32, half(m[0]))
         }
-        GgufFormat::NVFP4 => unreachable!("NVFP4 handled above"),
+        GgufFormat::NVFP4 | GgufFormat::Q1_0 => unreachable!("format handled above"),
         GgufFormat::IQ1S | GgufFormat::IQ1M => {
             let h = e / 8;
             let idx = ((word >> (11 * h)) & 0x7ff) as usize;

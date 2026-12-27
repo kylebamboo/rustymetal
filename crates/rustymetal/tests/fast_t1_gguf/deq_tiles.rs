@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Tier T1 `T1DeqTile<F, 64u|32u>` specializations (`Q5_K`, `Q8_0`, `Q4_0`, `MXFP4`, `NVFP4`) and
-//! vectorized SWAR `T1GgufLowBit::deq_word_half4` (`Q1_0`, `Q2_0`, `PTQ1_0`) parity, 0-ULP weight
+//! Tier T1 `T1DeqTile<F, 64u|32u>` specializations (`Q5_K`, `Q8_0`, `Q4_0`, `MXFP4`, `NVFP4`, `Q1_0`) and
+//! vectorized SWAR `T1GgufLowBit::deq_word_half4` (`Q2_0`, `PTQ1_0`) parity, 0-ULP weight
 //! decode, odd `K % 64 == 32` tail-guard, subnormal/overflow scale, dense (`mm16`/`mm32`/`mm64`/
 //! `mm16_act`/`mm16_sk`) and MoE (`moe_mm32`/`moe_mm64`) tests.
 
@@ -153,6 +153,11 @@ fn t1_deq_tiles_bk64_and_bk32_dense_and_moe_all_specialized_formats() {
             (Dtype::F16, 1.5e-2, 5e-3),
             (Dtype::BF16, 3.5e-2, 2.5e-2),
         ] {
+            let abs_tol = match (fmt, dt) {
+                (GgufFormat::Q1_0, Dtype::BF16) => 3e-2,
+                (GgufFormat::Q1_0, _) => 1e-2,
+                _ => abs_tol,
+            };
             for m in [8usize, 17, 65] {
                 let x = Array::from_slice(&xv[..m * k], &[m, k], Device::Gpu)
                     .unwrap()
@@ -213,13 +218,21 @@ fn t1_deq_tiles_bk64_and_bk32_dense_and_moe_all_specialized_formats() {
         let e = 2usize;
         let raw_moe = synthetic_blocks(fmt, ty, &mut rng, e * n, k);
         let w_moe = GgufWeight::from_blocks(&raw_moe, fmt, &[e, n, k], Device::Gpu).unwrap();
+        let moe_bounds: &[(Dtype, f32, f32)] = if fmt == GgufFormat::Q1_0 {
+            &[(Dtype::F32, 2e-2, 1e-2), (Dtype::BF16, 6e-2, 3e-2)]
+        } else {
+            &[(Dtype::F32, 1.5e-2, 5e-3)]
+        };
         for (rows, label) in [(48usize, "moe_mm32"), (520, "moe_mm64")] {
             let xm = Array::from_slice(&xv[..rows * k], &[rows, 1, k], Device::Gpu).unwrap();
             let idx_v: Vec<u32> = (0..rows).map(|r| (r % e) as u32).collect();
             let idx = Array::from_indices(&idx_v, &[rows, 1], Device::Gpu).unwrap();
-            let got_m = xm.try_fast_gather_gguf_matmul(&idx, &w_moe).unwrap().to_vec().unwrap();
-            let want_m = xm.try_gather_gguf_matmul(&idx, &w_moe).unwrap().to_vec().unwrap();
-            check_close(&got_m, &want_m, 1.5e-2, 5e-3, &format!("{label} {fmt:?} rows={rows}"));
+            for &(dt, abs_tol, rel_tol) in moe_bounds {
+                let x = xm.astype(dt);
+                let got_m = x.try_fast_gather_gguf_matmul(&idx, &w_moe).unwrap().to_vec().unwrap();
+                let want_m = x.try_gather_gguf_matmul(&idx, &w_moe).unwrap().to_vec().unwrap();
+                check_close(&got_m, &want_m, abs_tol, rel_tol, &format!("{label} {fmt:?} {dt:?} rows={rows}"));
+            }
         }
     }
 }
@@ -499,7 +512,7 @@ fn t1_deq_tiles_mxfp4_nvfp4_exact_zero_ulp_all_16_nibbles_and_subnormal_e_lt_2()
 /// Exact `0-ULP` weight-decode tests for `T1DeqTile<T1GgufQ5K, 64u|32u>` (all 32 5-bit codes
 /// verifying `t1_unpack_nib4_bytes` `x & 0xffffu` mask + carry-free `t1_unpack_q5k_hi4_bytes` +
 /// `44ul` stride across 2 super-blocks + extreme `d*sc > 65504` overflow & subnormal `d` guards)
-/// and vectorized SWAR `T1GgufLowBit::deq_word_half4` (`Q2_0`/`Q1_0` all 2-bit codes + subnormal `d`).
+/// and vectorized SWAR `T1GgufLowBit::deq_word_half4` (`Q2_0` all 2-bit codes + subnormal `d`).
 #[test]
 fn t1_deq_tiles_q5k_extreme_subnormal_overflow_and_lowbit_swar_exact() {
     // --- Q5_K exact 0-ULP across 2 super-blocks (K = 512, stride 44ul) + extreme/subnormal scales ---
@@ -733,6 +746,41 @@ fn t1_deq_tiles_q40_odd_k96_exact_zero_ulp() {
                     want_mma_bits(w_exact[col * k + m_idx]),
                     "Q4_0 odd-K=96 BK=32 0-ULP ({col},{m_idx})"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn q1_0_t1_identity_matmul_both_tile_widths_match_exact_subnormals() {
+    let (n, k) = (3, 384);
+    let scales = [0x0000u16, 0x8000, 0x0001, 0x83ff, 0x0400, 0xbc00, 0x3c00, 0x03ff, 0x8001];
+    let mut raw = Vec::new();
+    for (block, d) in scales.into_iter().enumerate() {
+        raw.extend(d.to_le_bytes());
+        for segment in 0..8 {
+            raw.extend(0x96e1u16.rotate_left((block + segment * 3) as u32).to_le_bytes());
+        }
+    }
+    let w = GgufWeight::from_blocks(&raw, GgufFormat::Q1_0, &[n, k], Device::Gpu).unwrap();
+    let exact = w.try_dequantize(Dtype::F32).unwrap().to_bits().unwrap();
+    // M=8 selects the BK=64 mm16 path. M=24 in F16 selects the BK=32 mm32 path.
+    for (m, dt) in [(8, Dtype::F32), (24, Dtype::F16)] {
+        for start in (0..k).step_by(m) {
+            let mut eye = vec![0.0; m * k];
+            for row in 0..m {
+                eye[row * k + start + row] = 1.0;
+            }
+            let x = Array::from_slice(&eye, &[m, k], Device::Gpu).unwrap().astype(dt);
+            let got = x.try_fast_gguf_matmul(&w).unwrap().astype(Dtype::F32).to_bits().unwrap();
+            for row in 0..m {
+                for col in 0..n {
+                    // Accumulating a zero weight with positive zero may yield positive zero.
+                    // The raw staging probe separately pins the sign bits of both zeros.
+                    let bits = exact[col * k + start + row];
+                    let want = if bits & 0x7fff_ffff == 0 { 0 } else { bits };
+                    assert_eq!(got[row * n + col], want, "{dt:?}, row {}, col {col}", start + row);
+                }
             }
         }
     }

@@ -206,8 +206,47 @@ struct RxGgufTQ {
     }
 };
 
-// Q1_0 (ggml_type 41, 128 per f16 d), Q2_0 (42, 64) and PTQ1_0 (143, 128): the TQ planes (2-bit codes c, c - 1
-// scaled by d) with d per BLK weights (16-bit plane [N, K/BLK]); Q1_0's codes are 0 and 2 (w = -d, +d)
+// Q1_0 uses the file's scale and eight sign words per 128 weights.
+struct RxGgufQ1_0 {
+    static constant constexpr uint PER = 16;
+    typedef RxGgufAB Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    RX_GG_SEG_IS_META
+    static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
+        device const ushort* p = (device const ushort*)M;
+        const ulong block = (ulong(col) * (K >> 7u) + (k >> 7u)) * 9ul;
+        return Meta{float(as_type<half>(p[block])), 0.0f};
+    }
+    static inline float deq(uint w, uint e, Meta m) {
+        return (((w >> e) & 1u) ? 1.0f : -1.0f) * m.a;
+    }
+};
+
+template <>
+struct RxQL<RxGgufQ1_0> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        return (col * (K >> 7u) + (k >> 7u)) * 9ul + 1ul + ((k & 127u) >> 4u);
+    }
+};
+
+template <>
+struct RxQRead<RxGgufQ1_0> {
+    static inline uint word(device const uint* QS, ulong wi, uint j) {
+        return uint(((device const ushort*)QS)[wi + j]);
+    }
+    static inline packed_uint2 word2(device const uint* QS, ulong wi) {
+        device const ushort* p = (device const ushort*)QS + wi;
+        const packed_ushort2 v = *(device const packed_ushort2*)p;
+        return packed_uint2(uint(v.x), uint(v.y));
+    }
+    static inline packed_uint4 word4(device const uint* QS, ulong wi) {
+        device const ushort* p = (device const ushort*)QS + wi;
+        const packed_ushort4 v = *(device const packed_ushort4*)p;
+        return packed_uint4(uint(v.x), uint(v.y), uint(v.z), uint(v.w));
+    }
+};
+
+// Q2_0 (42, 64 weights/block) and PTQ1_0 (143, 128 weights/block) use the planar TQ layout.
 template <uint BLK, uint TAG>
 struct RxGgufLowBit {
     static constant constexpr uint PER = 16;
@@ -248,7 +287,6 @@ RX_INST_GGUF(tq1_0, RxGgufTQ<1>, bf16, RxBF16)
 RX_INST_GGUF(tq2_0, RxGgufTQ<2>, f32, RxF32)
 RX_INST_GGUF(tq2_0, RxGgufTQ<2>, f16, RxF16)
 RX_INST_GGUF(tq2_0, RxGgufTQ<2>, bf16, RxBF16)
-typedef RxGgufLowBit<128, 1> RxGgufQ1_0;
 typedef RxGgufLowBit<64, 2> RxGgufQ2_0;
 typedef RxGgufLowBit<128, 3> RxGgufPTQ1_0;
 

@@ -1,33 +1,9 @@
-// Tier T1 cooperative GGUF K-tile dequantizers into flat bank-conflict-free padded SRAM
-// `Bs[BN][STRIDE]` (`STRIDE = BK + 8u`, writing contiguous 16-element rows at `&Bs[b_n][0]`).
-// Shared prerequisite for `gguf_mm_t1.metal` and `moe_mm_t1.metal` (`Domain::FastGguf`,
-// `Domain::FastMoe`).
-//
-// All T1 GGUF GEMM tiles (`mm64` 256T `64x64x64`, `mm32` 128T `32x64x32`, `mm16` 128T `16x32x64`,
-// `moe_mm64` 256T `64x64x64`, `moe_mm32` 128T `32x64x32`) satisfy `BN * BK == NT * 16`
-// (`ACTIVE_T == NT`, 100% thread utilization across every format):
-//   - `T1DeqTile<F, BK>` (generic): 16 elements per thread via `F::load_sb` / `F::seg_sb` /
-//     `F::deq_word_half4` into `bs_row + (b_sh << 4u)`, zeroing all 16 halves on tail.
-//   - `T1DeqTile<T1GgufQ4K, 64u>`: 1.0x `144 B/SB` bandwidth over `BK=64` (`mm64`, `mm16*`,
-//     `moe_mm64`), single-read lo+hi nibbles + exact-f32 `d*sc`/`dmin*m` FMA with single `half4`
-//     narrowing.
-//   - `T1DeqTile<T1GgufQ4K, 32u>`: 1.0x `144 B/SB` bandwidth over `BK=32` (`mm32`, `moe_mm32`),
-//     zero global loads on `(k0 & 32u) != 0u` + exact-f32 FMA with single `half4` narrowing.
-//   - `T1DeqTile<T1GgufQ6K, 64u>`: 1.0x `210 B/SB` bandwidth over `BK=64` (`mm64`, `mm16*`,
-//     `moe_mm64`), zero global loads on `(k0 & 127) == 64`.
-//   - `T1DeqTile<T1GgufQ6K, 32u>`: 1.0x `210 B/SB` bandwidth over `BK=32` (`mm32`, `moe_mm32`),
-//     zero global loads on `(k0 & 127) in {64, 96}`.
-//   - `T1DeqTile<T1GgufQ5K, 64u|32u>`: cached 16 B super-block header (`44ul` stride) + SWAR
-//     nibble/hi-bit unpack + exact-f32 `d*sc`/`dmin*m` FMA with single `half4` narrowing.
-//   - `T1DeqTile<T1GgufQ8_0, 64u|32u>`: native `half4(char4) * ha` (0-ULP exact); `BK=32`
-//     caches `d1` via `packed_ushort2` (0 `MT` reads on odd `k0`).
-//   - `T1DeqTile<T1GgufQ4_0, 64u|32u>`: SWAR nibble unpack + single `t1_q40_pair`; `BK=32`
-//     caches `d1` (0 header loads on odd `k0`); `k_seg < K` odd-32 tail guard.
-//   - `T1DeqTile<T1GgufMXFP4, 64u|32u>`: `ushort*` `MT` (`BK=32` caches `e1` via `packed_ushort2`),
-//     `T1_MXFP4[16]` LUT `t1_decode_mxfp4_x4`, single-scale `t1_mxfp4_scale_half` (0-ULP `half`
-//     parity with two-factor `e < 2u` split, no extra `0.5f`).
-//   - `T1DeqTile<T1GgufNVFP4, 64u|32u>`: compact `MT` (`U32 [N, 1 + K/64]`), caches `row_s2`
-//     (and `d4` on `BK=32`), `t1_ue4m3_to_f32_half(d) * row_s2` + `t1_decode_mxfp4_x4` (no extra `0.5f`).
+// Cooperative T1 GGUF dequantization into `Bs[BN][BK + 8]`: 16 contiguous weights per thread.
+// The generic tile delegates metadata and unpacking to the format policy and zeroes invalid segments.
+// Q4_K and Q6_K reuse packed blocks across steps. Q5_K caches its super-block header.
+// Q8_0, Q4_0 and MXFP4 cache the second scale or exponent at BK=32. NVFP4 caches its row scale
+// and the block's four scale bytes at BK=32. Q1_0 caches its half scale for 128 weights.
+// See docs/fp-contract/quant.md for rounding and tile staging.
 
 #ifndef RX_T1_GGUF_DEQ_TILE_H
 #define RX_T1_GGUF_DEQ_TILE_H
@@ -607,6 +583,28 @@ struct T1DeqTile<T1GgufNVFP4, 32u> {
         } else { t1_zero_half16(bs_row + dst); }
     }
 };
+
+#ifdef RX_T1_GGUF_LOWBIT_H
+template <uint BK>
+struct T1DeqTile<T1GgufQ1_0, BK> {
+    static_assert(BK == 64u || BK == 32u, "Q1_0 staging uses 64- or 32-weight tiles");
+    struct State { half d; };
+    static inline void step(
+        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State& st, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            if ((k0 & 127u) == 0u) st.d = T1GgufQ1_0::scale(MT, col, k0, K);
+            const ulong wi = T1QL<T1GgufQ1_0>::at(col, k_seg, K);
+            const uint w = T1QRead<T1GgufQ1_0>::word(QS, wi, 0u);
+            T1GgufQ1_0::store_half4(w, st.d, bs_row + dst);
+        } else {
+            t1_zero_half16(bs_row + dst);
+        }
+    }
+};
+#endif
 
 // Cooperative 16-elements/thread dispatch into flat bank-conflict-free `Bs[BN][STRIDE]`
 // (`mm64` 256T `64x64`, `mm32` 128T `64x32`, `mm16` 128T `32x64`: `BN * BK == NT * 16`,

@@ -357,3 +357,79 @@ template [[host_name("probe_nvfp4_bk32")]] [[kernel]] void probe_fp4_tile_vs_tab
         assert!(saw0 > 0 && saw8 > 0, "{kname}: expected both nibbles 0x0 and 0x8 to be exercised");
     }
 }
+
+#[test]
+fn q1_0_bk32_and_bk64_stage_raw_half_bits() {
+    let ctx = Context::new().unwrap();
+    let src = concat!(
+        include_str!("../src/msl/fast/prelude_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_policies_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_fp4_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_lowbit_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_deq_tile_t1.metal"), "\n",
+        r#"
+template <uint BK>
+[[kernel]] void probe_q1_0(
+    device const uint* qs [[buffer(0)]],
+    device ushort* out [[buffer(1)]],
+    uint col [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    constexpr uint K = 384u, N = 3u;
+    threadgroup half tile[BK];
+    threadgroup half generic[BK];
+    typename T1DeqTile<T1GgufQ1_0, BK>::State state;
+    const uint dst = lane * 16u;
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        const uint k = k0 + dst;
+        T1DeqTile<T1GgufQ1_0, BK>::step(qs, qs, col, col < N, k0, lane, K, state, tile);
+        if (col < N) {
+            const ulong wi = T1QL<T1GgufQ1_0>::at(col, k, K);
+            const uint w = T1QRead<T1GgufQ1_0>::word(qs, wi, 0u);
+            T1GgufQ1_0::deq_word_half4(w, T1GgufQ1_0::seg(qs, col, k, K), generic + dst);
+        } else {
+            t1_zero_half16(generic + dst);
+        }
+        for (uint i = 0u; i < 16u; ++i) {
+            const uint j = 2u * (col * K + k + i);
+            out[j] = as_type<ushort>(tile[dst + i]);
+            out[j + 1u] = as_type<ushort>(generic[dst + i]);
+        }
+    }
+}
+template [[host_name("probe_q1_0_bk32")]] [[kernel]] void probe_q1_0<32u>(
+    device const uint*, device ushort*, uint, uint);
+template [[host_name("probe_q1_0_bk64")]] [[kernel]] void probe_q1_0<64u>(
+    device const uint*, device ushort*, uint, uint);
+"#
+    );
+    let lib = ctx.library_from(src, &CompileOptions::fast_t1().unwrap()).unwrap();
+    let scales = [0x0000u16, 0x8000, 0x0001, 0x83ff, 0x0400, 0xbc00, 0x3c00, 0x03ff, 0x8001];
+    let mut raw = Vec::new();
+    let mut want = Vec::new();
+    for (block, d) in scales.into_iter().enumerate() {
+        raw.push(d);
+        for segment in 0..8 {
+            let word = 0x96e1u16.rotate_left((block + segment * 3) as u32);
+            raw.push(word);
+            for e in 0..16 {
+                let bits = d ^ (if (word >> e) & 1 == 0 { 0x8000 } else { 0 });
+                want.extend([bits; 2]);
+            }
+        }
+    }
+    want.resize(2 * 4 * 384, 0); // the fourth row tests the invalid-column zero fill
+    let qs = ctx.buffer(&raw).unwrap();
+    for (name, lanes) in [("probe_q1_0_bk32", 2), ("probe_q1_0_bk64", 4)] {
+        let pso = ctx.device.new_compute_pipeline(&lib.function(name).unwrap()).unwrap();
+        let out = ctx.empty::<u16>(want.len()).unwrap();
+        ctx.run(|enc| {
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, &qs, 0);
+            enc.set_buffer(1, &out, 0);
+            enc.dispatch_threadgroups(MTLSize::x(4), MTLSize::x(lanes));
+            Ok(())
+        }).unwrap();
+        assert_eq!(out.to_vec::<u16>(0, want.len()).unwrap(), want, "{name}");
+    }
+}

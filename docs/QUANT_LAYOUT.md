@@ -1,8 +1,8 @@
-# Quantised weight row layout (Q4_K, Q5_K, Q6_K and Q4_0 interleaved)
+# Quantised weight row layout (Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 interleaved)
 
-Q4_K, Q5_K, Q6_K and Q4_0 weights (and only those) are stored as **one array per row** (`u32` for Q4_K / Q5_K / Q4_0;
-raw 16-bit `Dtype::F16` carrier for Q6_K, 2 bytes per element, never passed to float arithmetic): per 256-element
-super-block the file's bytes verbatim for Q4_K and Q6_K, or the header words followed by the 32 quant words for Q5_K:
+Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 weights are stored as **one array per row** (`u32` for Q4_K / Q5_K / Q4_0;
+raw 16-bit `Dtype::F16` carrier for Q6_K and Q1_0). Q4_K and Q6_K store the file's bytes verbatim per
+256-element super-block. Q5_K stores the header words followed by the 32 quant words.
 
 | type | layout per super-block | elements / block | bytes | planar layout it replaces |
 |---|---|---|---|---|
@@ -10,11 +10,11 @@ super-block the file's bytes verbatim for Q4_K and Q6_K, or the header words fol
 | Q5_K | 12 header words (Q4_K header + 8 words of fifth bits), then 32 quant words (`u32`) | 44 `u32` | 176 (the file's) | QS plane + 48-byte META per block |
 | Q6_K | verbatim: `ql[128]`, `qh[64]`, `scales[16]`, `d` (`f16`) as 105 LE `u16`s (`Dtype::F16` raw bit-carrier) | 105 `u16` | 210 (the file's) | QS plane + 84-byte META per block (was 212 B repacked) |
 
-Q4_0 is the exception to "per 256-element super-block": its row is made of pairs of 32-element blocks, 9 words per
-64 elements (see "Q4_0" below). Q6_K's 210-byte (105-`ushort`) block is 2-byte aligned, so its kernels read through
+Q4_0 uses pairs of 32-element blocks, 9 words per 64 elements. Q1_0 uses 128-element blocks.
+Both layouts are described below. Q6_K's 210-byte (105-`ushort`) block is 2-byte aligned, so its kernels read through
 `packed_ushort2/4` (`RxQRead<RxGgufQ6K>` / `T1QRead<T1GgufQ6K>`), while the 4-byte-word formats keep `packed_uint2/4`.
 `GgufFormat::interleaved()` names the single-array property (`GgufFormat::verbatim()`: the stored bytes are the file's
-bytes, Q4_K and Q6_K); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q6_K and `Dtype::U32` for all other formats;
+bytes, Q4_K, Q6_K and Q1_0); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q6_K and Q1_0 and `Dtype::U32` for all other formats;
 `qs_per_row(k)` / `k_of_qs_row(elems)` convert between K and the row width. The `meta` plane does not exist:
 `GgufWeight::planes()` returns `qs` twice (the same `Array`, no second copy) and every kernel binds that one buffer
 as both QS and META.
@@ -257,21 +257,21 @@ packed byte values against Exact in isolated unpack cases, checks `(3, 4)` again
 and odd block count in F32, F16 and BF16, and checks fused `qmv_add` against the unfused Fast sequence.
 `tests/fast_t1_gguf/gguf_core.rs` covers the original Fast Q4_0 paths.
 
-## NVFP4, Q1_0, Q2_0 and PTQ1_0 planar layouts
+## NVFP4, Q1_0, Q2_0 and PTQ1_0 layouts
 
-Four types added after the layouts above, all on the generic planar `qs` / `meta` planes of `reference::gguf::repack`
-(the 16-element-segment policies of `gguf_fp4.metal`, `gguf_iq1.metal`, `fast/gguf_fp4_t1.metal` and
+These formats use 16-weight segments in `reference::gguf::repack` and Metal
+(the policies of `gguf_fp4.metal`, `gguf_iq1.metal`, `fast/gguf_fp4_t1.metal` and
 `fast/gguf_lowbit_t1.metal`; the same kernels serve dense GEMM / matvec and the gathered MoE paths):
 
 | type (ggml id) | file block | planes in memory | per weight (file / memory) |
 |---|---|---|---|
 | NVFP4 (40) | 64 weights, 36 B: `d[4]` UE4M3 per 16 weights, `qs[32]` | `qs`: 8 words of nibbles in element order; `meta` (`U32 [N, 1 + K/64]`): word `0` = `f32` `row_scale_2` per row, words `1..` = packed 4-per-`u32` LE `u8` `UE4M3` block scales | 4.5 / 4.508 bits (`K=4096`) |
-| Q1_0 (41) | 128 weights, 18 B: f16 `d`, 16 B of sign bits | `qs`: 8 words of 2-bit codes (0 or 2); `meta`: f16 `d` | 1.125 / 2.125 |
+| Q1_0 (41) | 128 weights, 18 B: f16 `d`, 16 B of sign bits | `qs`: 9 LE `u16` words, scale then eight sign words | 1.125 / 1.125 |
 | Q2_0 (42) | 64 weights, 18 B: f16 `d`, 16 B of 2-bit `q` | `qs`: 4 words (the file's bytes); `meta`: f16 `d` | 2.25 / 2.25 |
 | PTQ1_0 (143) | 128 weights, 28 B: `qs[24]`, `qh[2]` base-3 digits, f16 `d` | `qs`: 8 words of 2-bit codes (the digits decoded at repack); `meta`: f16 `d` | 1.75 / 2.125 |
 
 NVFP4 computes `kvalues_mxfp4[q] * scale` in f32, where `scale = ue4m3_to_f32(d) * row_scale_2` is computed from the two fields in `meta`.
-Both products can round. For the other three formats, `(c - 1) * d` is exact in f32 for finite `d`.
+Both products can round. Q2_0 and PTQ1_0 compute `(c - 1) * d`. Q1_0 multiplies `d` by `+1` for a set bit and `-1` otherwise. These products are exact in f32 for finite `d`.
 The block tests pin agreement with ggml 1.3.0 using FNV hashes in `reference/src/gguf/tests.rs`
 and `tests/gguf_quant/synthetic.rs`. See [the GGUF contract](fp-contract/quant.md).
 
@@ -288,9 +288,13 @@ The runtime does not read `<name>.input_scale`.
 Loaders that rebuild expert stacks from raw rows (fused
 `gate_up`, split experts, MiniCPM5's `attn_q` + `attn_gate`) refuse an NVFP4 tensor instead of dropping its scale; a per-row scale vector on rows the loader reorders (Llama / Nanbeige un-permuted `attn_q` / `attn_k`, Qwen3.5 un-tiled rows, pieces of a stacked tensor) is refused too (a scalar is fine), and so is an NVFP4 Gemma 4 `ffn_down_exps` (its own `.scale` is the model's down-projection scale).
 
-**Separate decode planes.** These formats use two address streams. Q1_0 stores 2-bit codes
-to fit the 16-element kernels. The following decode measurements predate compact NVFP4 metadata
-and its dedicated matvec. The 2026-12-20 run of `bench_muse_decode 80 qwen3 FMT` used Qwen3-8B
+**Verbatim Q1_0.** Each 128-weight block occupies 18 bytes, down from 34 bytes in the expanded
+layout (47.06% less). The F16 carrier has shape `[N, 9 * (K / 128)]`. Both QS and META bind
+the same buffer. Aligned file windows map in place, and Class 1 SSD offload reads directly
+into the arena. Odd row prefixes that would put a binding at a 2-byte offset use an aligned copy.
+
+The following historical decode measurements used the expanded Q1_0 layout and predate compact
+NVFP4 metadata and its dedicated matvec. The 2026-12-20 run of `bench_muse_decode 80 qwen3 FMT` used Qwen3-8B
 shapes, Fast tier, F32 activations, and cold weights. The table reports minimum GPU microseconds
 over 80 repetitions on a shared M3 Ultra.
 

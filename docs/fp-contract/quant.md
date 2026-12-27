@@ -195,8 +195,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   - **Q1_0** (41, 18 B / 128: f16 `d`, `qs[16]`, element j = bit j mod 8 of byte j / 8), **Q2_0** (42, 18 B / 64:
     `d`, `qs[16]`, element j = bits 2(j mod 4) of byte j / 4), **PTQ1_0** (143, 28 B / 128: `qs[24]`, `qh[2]`, `d`;
     base-3 digits `((b * 3^n mod 256) * 3) >> 8`, five per `qs` byte in a 16-byte stage then an 8-byte stage
-    (element `16n + m` of byte m, then `80 + 8n + m`), four per `qh` byte (element `120 + 2n + h`)). Planes as TQ2_0
-    (PER 16 two-bit codes `c`, 16-bit `d` per block; Q1_0's `c` is 2 for a set bit and 0 otherwise).
+    (element `16n + m` of byte m, then `80 + 8n + m`), four per `qh` byte (element `120 + 2n + h`)).
+    Q2_0 and PTQ1_0 use the TQ2_0 planes (PER 16 two-bit codes `c`, 16-bit `d` per block).
+    Q1_0 uses one verbatim raw 16-bit plane: nine little-endian words per block, with `d` first
+    and one sign word per 16 weights. Its two kernel bindings refer to the same array.
   - **IQ1_S** (19, 50 B: `d`, `qs[32]`, `qh[8]` u16), **IQ1_M** (29, 56 B: `qs[32]`, `qh[16]`, `scales[8]`, f16 `d`
     in the top nibbles of the four scale u16s), **TQ1_0** (34, 54 B: `qs[48]` five base-3 digits per byte,
     `qh[4]` four, `d`), **TQ2_0** (35, 66 B: `qs[64]` 2-bit in Q2_K order, `d`). Planes (PER 16, 16-bit `d`
@@ -228,8 +230,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   - NVFP4: `w = R(mul(i→f32(kvalues_mxfp4[n]), scale))` where `scale = mul(ue4m3_to_f32(d), row_scale_2)`
     is computed in f32 from the row's word-0 `row_scale_2` and the block's packed `u8` byte `d` (`0-ULP` identical
     to the prior expanded `meta` layout). Both f32 products can round with a tensor scale
-    (llama.cpp applies its tensor scale to the matmul result). Q1_0, Q2_0, PTQ1_0: as TQ2_0
-    (`w = +-d` for Q1_0).
+    (llama.cpp applies its tensor scale to the matmul result).
+  - Q1_0: `w = R(mul(bit ? 1.0 : -1.0, f16→f32(d)))`, the same f32 multiplication as the earlier
+    expanded codes. Exact dequantisation pins the bits against the planar layout and the reference,
+    including signed zeros, subnormal scales, infinities and NaNs. Q2_0 and PTQ1_0 dequantise as TQ2_0.
   - TQ1_0, TQ2_0: `w = R(mul(i→f32(c - 1), d))`. IQ1_S, IQ1_M: `w = R(mul(mul(d, u→f32(2s + 1)), add(g, ±0.125)))`
     (llama.cpp: `dl * (grid[j] + delta)`); all exact. Pinned to ggml 1.3.0's `dequantize_row_*` (FNV of the bits, also for NVFP4, Q1_0, Q2_0 and PTQ1_0).
   - MXFP4: `w = R(mul(2^(e - 128), i→f32(kvalues_mxfp4[n])))` (llama.cpp: `x0*d`). The product is exact
@@ -506,8 +510,14 @@ format instantiates the unchanged generic scalar loop (`T1Fp4Qmv<F>::ENABLED == 
 
 ### Tile staging and spill evidence
 
-The generic `T1GgufLowBit::deq_word_half4` used for Q1_0, Q2_0 and PTQ1_0 extracts four codes
-with a single shift and mask, converts them to half, subtracts one and multiplies by the half scale.
+For Q1_0, T1 decode keeps the per-weight f32 multiplication in the same order as T2. The
+`BK = 64` and `BK = 32` tiles cache the half scale at each 128-weight block boundary. Staging selects
+between the scale and its negation by sign bit. Raw half results match bit-for-bit, including
+signed zeros and half subnormals. The existing dense and MoE arithmetic bounds and zero-register-spill
+requirement also cover Q1_0.
+
+`T1GgufLowBit::deq_word_half4` for Q2_0 and PTQ1_0 extracts four codes with a single shift and mask,
+converts them to half, subtracts one and multiplies by the half scale.
 `T1GgufTQ` (`gguf_tq_t1.metal`, shared by `TQ1_0` and `TQ2_0`) caches the 256-weight block's half
 scale (`load_sb`) and unpacks sixteen 2-bit codes per word with SWAR `half4` arithmetic in
 `deq_word_half4` (with `ROW_CHUNK = 2` in `moe_bucket_qmv_t1.metal` to keep F32 ternary bucketed

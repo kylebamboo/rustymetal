@@ -227,11 +227,16 @@ minutes; the run was stopped to not disturb the other work, so no decode number 
 The load itself took 62.7 s (the build before: 201 s), and the model was not refused: `check_memory` counts the
 mapped weights (72.97 GB) against 90 % of the recommended working set (75.1 GB), which leaves 2.1 GB of KV cache.
 
+Q1_0 maps in place through `FileImage::u16_view` using the same raw 16-bit carrier as Q6_K.
+Each 128-weight block uses its original 18 bytes. A tensor outside a single mapping window or
+at a file offset that cannot be bound on a 4-byte boundary is copied. Class 1 SSD offload can
+read the same bytes directly into its arena.
+
 ## What remains
 
 - **Q5_K stays repacked** (checked against the merged interleaved layout of [QUANT_LAYOUT.md](QUANT_LAYOUT.md)): its fifth bits are regrouped into 8 words and its quants nibble-split, so `verbatim()` is false for it. (Q6_K is now verbatim and mapped in place via `FileImage::u16_view`, eliminating the 31 GB `down_exps` copy on Mistral Small 4 and ~87% of owned expert bytes on Qwen4 UD-Q6_K_XL.)
 - **Q8_0 and the other formats** are repacked until their stored bytes are the file's bytes (the same
-  change as Q4_K and Q6_K: `GgufFormat::verbatim()` names it, a format that has it is mapped by `Gguf::mapped_weight`
+  change as Q4_K, Q6_K and Q1_0: `GgufFormat::verbatim()` names it, a format that has it is mapped by `Gguf::mapped_weight`
   with no loader change; `interleaved()` alone, rows in one array but repacked, does not map). Q5_K and Q8_0 hold
   the remaining repacked attention and shared-expert weights of a Mistral Small 4 file.
 - **Fused tensors.** The decode projection fusions (QKV, dense gate/up) copy their parts; an activation or matvec kernel

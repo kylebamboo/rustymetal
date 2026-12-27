@@ -124,3 +124,65 @@ fn mapped_weight_and_gguf_weight_reject_overflowing_shapes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn q1_0_loader_maps_aligned_blocks_and_copies_a_misaligned_tensor() -> Result<()> {
+    use crate::GgufFormat;
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+
+    let tmp = crate::tmp_path::TmpPath::dir("rmx_gguf_q1_0", "test");
+    let path = tmp.join("weight.gguf");
+    let names = ["aligned", "copy_me"];
+    let specs = names.iter().map(|name| TensorSpec {
+        name: (*name).into(), ty: GgmlType::Q1_0, dims: vec![128, 1],
+    }).collect();
+    let file = std::fs::File::create(&path).map_err(|e| Error::Io(e.to_string()))?;
+    let mut writer = GgufWriter::new(file, &[("general.alignment".into(), Value::U32(2))], specs)?;
+    let mut raw = [0xa5; 18];
+    raw[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+    for _ in names {
+        writer.write_tensor(&raw)?;
+    }
+    writer.finish()?;
+
+    for device in [Device::Cpu, Device::Gpu] {
+        let gg = Gguf::open(&path, device)?;
+        assert!(gg.is_mapped());
+        let want: Vec<_> = raw.as_chunks::<2>().0.iter().map(|&b| u32::from(u16::from_le_bytes(b))).collect();
+        for (name, mapped) in names.into_iter().zip([true, false]) {
+            let w = gg.gguf_weight(name, GgufFormat::Q1_0, &[1, 128])?;
+            let (qs, meta) = w.planes();
+            assert_eq!(qs.is_mapped_weight(), mapped, "{name}");
+            assert_eq!(qs.ptr_id(), meta.ptr_id());
+            assert_eq!(qs.to_bits()?, want);
+            let exact: Vec<_> = (0..128).map(|k| {
+                let set = ((0xa5 >> (k % 8)) & 1) == 1;
+                (if set { 1.0f32 } else { -1.0f32 }).to_bits()
+            }).collect();
+            assert_eq!(w.try_dequantize(Dtype::F32)?.to_bits()?, exact);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn q1_0_transpose_preserves_width_and_binding_errors() -> Result<()> {
+    use crate::array::Prim;
+    use crate::GgufFormat;
+
+    let fmt = GgufFormat::Q1_0;
+    for device in [Device::Cpu, Device::Gpu] {
+        let g = Array::from_slice(&[1.0], &[1, 1], device)?;
+        let bad = Array::from_bits16(&[0; 8], &[1, 8], Dtype::F16, device)?;
+        assert!(matches!(g.try_gguf_matmul_t(fmt, &bad, &bad), Err(Error::InvalidArgument(m))
+            if m == "gguf_matmul_t: Q1_0 qs [1, 8] is not a whole number of blocks per row"));
+        let qs = Array::from_bits16(&[0; 9], &[1, 9], Dtype::F16, device)?;
+        let meta = Array::from_bits16(&[0; 9], &[1, 9], Dtype::F16, device)?;
+        assert!(matches!(g.try_gguf_matmul_t(fmt, &qs, &meta), Err(Error::InvalidArgument(m))
+            if m == "gguf_matmul_t: interleaved Q1_0 binds one array as qs and meta, got qs [1, 9] and meta [1, 9]"));
+
+        let malformed = Array::op(Prim::GgufMatmulT(fmt), Dtype::F32, vec![1, 128], device, vec![g, bad.clone(), bad])?;
+        assert!(matches!(malformed.to_bits(), Err(Error::Internal(m)) if m == "Q1_0: qs row width 8"));
+    }
+    Ok(())
+}
