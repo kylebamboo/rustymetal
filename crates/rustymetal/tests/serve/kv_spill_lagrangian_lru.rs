@@ -409,8 +409,14 @@ fn kv_spill_skips_redundant_respills_for_immutable_pages() {
 }
 
 #[cfg(target_os = "macos")]
-fn run_live_spill_checks(redundancy_only: bool) {
-    let spill_dir = TmpPath::dir("kv-spill-live-serve", "slabs");
+#[path = "kv_spill_continue.rs"]
+mod continue_turn;
+
+#[cfg(target_os = "macos")]
+fn start_live_spill_server(
+    spill_dir: &std::path::Path,
+    sparse_routing: bool,
+) -> (u16, rustymetal::serve::ShutdownHandle, std::thread::JoinHandle<()>) {
     let mut model = crate::paged_kv::build_model(Device::Gpu);
     model.exec_mode = ExecMode::Fast;
     model.attn_impl = AttnImpl::Exact;
@@ -427,7 +433,7 @@ fn run_live_spill_checks(redundancy_only: bool) {
         kv_config: KvCacheConfig {
             quant: Some(KvQuant::SealedTq4),
             store_dtype: Some(Dtype::BF16),
-            dyadic_sparse: (!redundancy_only).then(|| DyadicSparseConfig::new(2)),
+            dyadic_sparse: sparse_routing.then(|| DyadicSparseConfig::new(2)),
             ..KvCacheConfig::default()
         },
         ..ServeConfig::default()
@@ -444,6 +450,13 @@ fn run_live_spill_checks(redundancy_only: bool) {
     let (tx, rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || { let _ = serve_with_listener(listener, &m2, &t2, cfg, Some(tx)); });
     let handle = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    (port, handle, server)
+}
+
+#[cfg(target_os = "macos")]
+fn run_live_spill_checks(redundancy_only: bool) {
+    let spill_dir = TmpPath::dir("kv-spill-live-serve", "slabs");
+    let (port, handle, server) = start_live_spill_server(&spill_dir, !redundancy_only);
 
     if redundancy_only {
         let prompt = "alpha beta gamma delta ".repeat(12);

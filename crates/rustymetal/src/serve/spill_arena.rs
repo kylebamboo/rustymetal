@@ -220,8 +220,9 @@ impl ArenaInner {
                 if let Some(s) = self.slabs.get_mut(&lru) { s.file = None; }
             }
             let s = self.slabs.get_mut(&id).ok_or_else(|| Error::Internal("missing active slab".into()))?;
+            let action = if create { "create" } else { "open" };
             let file = OpenOptions::new().read(true).write(true).create_new(create).open(&s.path)
-                .map_err(|e| Error::Io(format!("create slab {}: {e}", s.path.display())))?;
+                .map_err(|e| Error::Io(format!("{action} slab {}: {e}", s.path.display())))?;
             let _ = kernels::metal::sys::set_file_nocache(&file, true);
             s.file = Some(Arc::new(file));
         }

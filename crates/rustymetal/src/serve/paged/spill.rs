@@ -238,6 +238,9 @@ pub(in crate::serve) fn commit_paged_spill_step(
 ) {
     if act.job.cache.escalate_exact { return; }
     let Some(rt) = paged.spill.as_mut() else { return };
+    if is_prefill {
+        rt.cancel_slot_prefetch(slot_id);
+    }
     let Some(slot) = rt.slots.get_mut(slot_id) else { return };
     let total_blocks = paged_sealed::complete(seq.len());
     let page_ids = &seq.blocks()[..total_blocks.min(seq.blocks().len())];

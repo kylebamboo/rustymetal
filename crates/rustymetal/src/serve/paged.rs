@@ -533,17 +533,19 @@ pub(in crate::serve) fn restore_paged_prefix(
     let seq = slot.cache.require_paged_mut()?;
     let reused = match plan {
         ReusePlan::Continue(_) => {
+            if let Some(sp) = paged.spill.as_mut() {
+                sp.cancel_slot_prefetch(slot.id);
+            }
             let n = slot_reusable;
             if seq.len() == n {
                 n
             } else if n < seq.len() && seq.truncate(n).is_ok() {
                 slot.cached_tokens.truncate(n);
-                if let Some(sp) = paged.spill.as_mut() {
-                    sp.cancel_slot_prefetch(slot.id);
-                    if let Some(sl) = sp.slots.get_mut(slot.id) {
-                        let live = crate::kvcache::tq4::paged_sealed::complete(seq.len());
-                        sl.retain_pages(&seq.blocks()[..live.min(seq.blocks().len())]);
-                    }
+                if let Some(sp) = paged.spill.as_mut()
+                    && let Some(sl) = sp.slots.get_mut(slot.id)
+                {
+                    let live = paged_sealed::complete(seq.len());
+                    sl.retain_pages(&seq.blocks()[..live.min(seq.blocks().len())]);
                 }
                 n
             } else {

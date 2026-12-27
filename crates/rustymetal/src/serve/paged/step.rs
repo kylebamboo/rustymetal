@@ -66,6 +66,9 @@ pub(super) fn cancel_paged_slot(
         reset_paged_slot(slot, Some(ctx.sched), paged.spill.as_mut());
         return;
     }
+    if let Some(sp) = paged.spill.as_mut() {
+        sp.cancel_slot_prefetch(slot.id);
+    }
     *clock += 1;
     slot.last_used = *clock;
     if let Some(seq) = slot.cache.as_paged()
@@ -113,21 +116,22 @@ pub(in crate::serve) fn complete_paged_slot(
     slot.last_used = *clock;
     if act.job.is_aux() {
         reset_paged_slot(slot, Some(ctx.sched), paged.spill.as_mut());
-    } else if ctx.allow_prefix_reuse
-        && act.job.cache_prompt
-        && !act.job.cancelled.load(Ordering::Relaxed)
-        && let Some(seq) = slot.cache.as_paged()
-        && !slot.cached_tokens.is_empty()
-        && seq.len() == slot.cached_tokens.len()
-    {
-        if let Ok(forked) = seq.fork() {
+    } else {
+        if let Some(sp) = paged.spill.as_mut() {
+            sp.cancel_slot_prefetch(slot.id);
+        }
+        if ctx.allow_prefix_reuse
+            && act.job.cache_prompt
+            && !act.job.cancelled.load(Ordering::Relaxed)
+            && let Some(seq) = slot.cache.as_paged()
+            && !slot.cached_tokens.is_empty()
+            && seq.len() == slot.cached_tokens.len()
+            && let Ok(forked) = seq.fork()
+        {
             paged
                 .radix
                 .insert(slot.cached_tokens.clone(), forked, *clock, &slot.lora.key);
         }
-        ctx.sched
-            .update_slot(slot_id, false, None, slot.cached_tokens.len(), n_gen);
-    } else {
         ctx.sched
             .update_slot(slot_id, false, None, slot.cached_tokens.len(), n_gen);
     }
