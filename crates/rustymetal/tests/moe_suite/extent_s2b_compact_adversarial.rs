@@ -497,6 +497,7 @@ fn widen_experts(tensors: &mut [Tensor], width: usize) {
 
 #[test]
 fn heal_auto_refuses_quant_types_outside_the_compaction_encoder() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fixture = Fixture::new("heal_auto");
     let base_core = fixture.core.clone();
     let output = fixture.dir.join("out.gguf");
