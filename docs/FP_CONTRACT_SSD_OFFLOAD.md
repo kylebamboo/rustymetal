@@ -278,6 +278,14 @@ component's virtual expert ID space without copying weights into resident RAM:
   Phase 2 calls `append_layer_extents_batches` and updates `OffloadedExpert.num_experts`.
   Mounting live `.extent.open/` staging onto any offloaded MoE layer is refused fail-closed upfront:
   `extent: REFUSED: --mount-staging is unsupported on Rung 2/3 offloaded MoE layers`.
+- **Cold-extent prefetch elision during `extent step` (`moe_store/{eval_node,prefill_ring,prefill_worker,prefill_bank}.rs`):**
+  When `MoeOffloadStore::set_exclude_extent_prefetch(true)` is active, `PrefillStagingRing` omits
+  mounted sealed `extent_segments` from proactive background/sync layer loading (`segment_ranges`
+  loads Core `0..core_end` only). Before binding Metal buffers, `prefill_bank.rs` checks routed
+  `orig_idx` against each `extent_segment`: if zero tokens hit any sealed segment, `view_num_experts`
+  clamps to `core_limit` (issuing `0` `pread` bytes on sealed extent FDs); if any token hits a
+  cold sealed segment, a warning is logged on stderr and `reload_bank_with_extents` demand-loads
+  the layer's full `[Core | extent_segments]` before dispatch.
 
 ## 7. Speculative Cross-Layer MoE Router Lookahead (Slice 3, `moe_store/lookahead*`)
 

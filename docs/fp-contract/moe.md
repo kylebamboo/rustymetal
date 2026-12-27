@@ -358,9 +358,14 @@ under `ExecMode::Exact`:
     `idx_a` and `idx_b` receive `u32::MAX` and emit canonical `NaN`.
   - Forward evaluates `y_a = eval(core, x, idx_a)` and `y_b = eval(extra, x, idx_b)` (casting `y_b`
     to `y_a.dtype()` if dtypes differ) and selects `Array::try_where(&is_ext, &y_b, &y_a)` (`0-ULP`
-    bit-identical across GPU and CPU; autograd VJP is refused in Slice 1a:
-    `"SplitExperts autograd VJP is unsupported in Slice 1a (requires Slice 1b custom VJP)"`, and
-    DoRA base-weight norm extraction is refused in `lora/dora.rs`).
+    bit-identical across GPU and CPU; DoRA base-weight norm extraction is refused in `lora/dora.rs`).
+    During reverse-mode tracing (`grad::is_tracing()`), `SplitExperts::forward_with` registers an
+    OOB-`NaN`-safe custom VJP (`moe/split.rs`) masking incoming cotangents per bucket
+    (`g_A = where(is_ext, 0, g)` with `need_w = false`; `g_B = where(is_ext, g, 0)` with
+    `need_w = true` for `Experts::Dense` Bucket B) and merging `dx = where(is_ext, dx_B, dx_A)`
+    so OOB bucket `NaN`s never poison `dx` or `dW_B`, alongside exact mixed-output `GatherMatmul`
+    VJP (`moe/vjp.rs`, accumulating in `F32` and rounding once to 16-bit input/weight dtypes;
+    [FP_CONTRACT_EXTENT.md](../FP_CONTRACT_EXTENT.md) §6).
 - **2-phase atomic mount, router & sidecar extension (`extent/{format,staging,mount,mount_io}.rs`, `preflight/extent.rs`):**
   - `.extent.gguf` (`adapter.type = "moe_extent"`, `EXTENT_SCHEMA_VERSION = 1`, `EXTENT_ALIGNMENT = 256`
     via `GgufWriter::new`, never `new_padded`) validates `extent.id` (`[a-z0-9_-]{1,64}`),

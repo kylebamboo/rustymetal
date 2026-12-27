@@ -19,14 +19,14 @@ Addendum #6).
 ## 1. Activation Checkpointing
 
 `LlamaModel::checkpoint_every` (`0` = disabled) is read by the Gemma 4, Muse-Glimmer,
-Inkling 2 / Inkling 2 Loop, Llama 4, Qwen4, and gpt-oss decoder paths and by the generic decoder,
+Inkling 2 / Inkling 2 Loop, Llama 4, Qwen4, gpt-oss, and Nemotron-H / LFM2 decoder paths and by the generic decoder,
 including MiniCPM5 and the pass-bounded Nanbeige loop. It is active when all of the following hold:
 
 - the forward runs **without a KV cache** (`cache.is_none()`, i.e. a training forward);
-- reverse-mode autodiff is tracing (`grad::is_tracing()`, so inference never pays for it);
+- reverse-mode autodiff is tracing (`grad::is_tracing()`, so inference never pays for it; suppressed
+  inside `grad::without_tracing` / `checkpoint::without_tracing` `no_grad` scopes);
 - `checkpoint_every > 0`;
-- the model has an installed adapter (`model.adapter.is_some()` — chunks register only adapter
-  leaves, so a base-weight gradient would otherwise be dropped);
+- the model has an installed adapter or open-extent trainable leaves (`model.adapter.is_some() || model.has_extent_trainable_leaves()` — chunks register adapter and/or open-extent leaves, so a base-weight gradient would otherwise be dropped);
 - the model's adapter is the model-owned one (`ActiveAdapter::Model`/`None`, never
   `ActiveAdapter::Shared` — a shared/override adapter has no checkpoint leaf map);
 - for Gemma 4, Muse-Glimmer and gpt-oss: no residual tap (`tap.is_none()`); for Llama 4:
@@ -36,7 +36,9 @@ including MiniCPM5 and the pass-bounded Nanbeige loop. It is active when all of 
 
 `check_replay_supported` refuses architectures without the replay capability, models with
 `media`, and offloaded MoE experts. The offload check covers `gate`, `up`, and `down` in
-`self.layers` and `gate_up` and `down` in Inkling 2.
+`self.layers`, `gate_up` and `down` in Inkling 2, `gate_exps`, `up_exps`, and `down_exps` in
+Gemma 4, and `has_offloaded_nh_experts` on Nemotron-H / LFM2. `replay_snapshot()` also clones
+`nemotron_h` alongside the other replay-capable architecture extras.
 
 Gemma 4 evaluates the checkpoint predicate (positive interval, traced forward, installed
 adapter, and no shared override) before checking the tap or KV cache. When the predicate
@@ -73,13 +75,23 @@ sub-layer schedule in §1.1.
    `lm_head` masters stay outer leaves. The installed model weight handle the layer reads is the
    leaf itself (`F32` saved master, or the `Cast` node of a 16-bit saved master — the same handle
    the unchunked graph uses).
-3. **Custom VJP registration.** `grad::register_custom_vjp(&x_out, [x_in, leaves...], rule)` is
-   registered while tracing. `rule(g, active)`:
-   - if no input is active (`active` contains none of the captured inputs' ids) it returns all
-     `None` — the chunk did not contribute to the loss;
+3. **Custom VJP registration (single- and multi-output).** `checkpoint::register_chunk` /
+   `register_chunk_with_leaves` delegates to `register_chunk_multi_with_leaves` backed by
+   `grad::register_custom_vjp_multi(&x_outs, [x_in, adapter_leaves..., extent_leaves..., extra_leaves...], rule)`
+   while tracing (`checkpoint.rs`, `grad.rs`), rejecting duplicate input or output `ptr_id()`s fail-closed.
+   `rule(cots, active)`:
+   - fires once all reachable outputs of the chunk group have been visited in reverse topological order;
+   - if no input is active (`active` contains none of the captured inputs' ids) or no output received
+     a cotangent, it returns all `None` — the chunk did not contribute to the loss;
    - otherwise it restores the captured **Philox `DropoutCtx`** (`DropoutCtx::snapshot()` at
      registration time, `DropoutCtx::restore()` at replay time), replays the chunk with
-     `grad::vjp(|p| Ok(vec![replay(p[0])]), &captured_inputs, &[g])`, and returns every cotangent.
+     `grad::vjp` over the active output subset and its cotangents, and returns every input cotangent.
+   - For Sparse MoE Auto-Extents (`nn/extent_forward.rs`), `hidden_nemotron_h` checkpoints
+     Nemotron-H / LFM2 in contiguous groups (`checkpoint_every * 2` physical blocks on LFM2's
+     2-block-per-layer layout), and `forward_with_extent_overlay` registers multi-output chunks
+     (`[x_out, raw_logits_f32..., weights_f32...]`) with open-extent leaves (`router_w`, `router_b`,
+     optional `down_exps_scale`, `gate`, `up`, `down`), running frozen prefix layers before the
+     first open layer under `checkpoint::without_tracing` + `stop_grad` ([FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md)).
 
 **Precondition — `ExecMode::Exact`.** Reverse-mode autodiff only runs under `ExecMode::Exact`:
 every fast-domain prim returns `Error::Unsupported("autodiff requires ExecMode::Exact (T2)")`

@@ -72,7 +72,13 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
   - `abs` at 0 and `relu` at 0 use the `x < 0` and `x > 0` branches;
   - norm backward passes compute in f32 and round once to the input dtype;
   - u32 inputs, `compare`, `dequantize` and quantised weights have no gradient (`quantized_matmul`
-    differentiates w.r.t. x only).
+    differentiates w.r.t. x only);
+  - mixed-output `Prim::Matmul` and `Prim::GatherMatmul` (`node.dtype() == F32` with `F16`/`BF16`
+    inputs) accumulate cotangents in `F32` and round once to each active input's 16-bit dtype
+    (`grad.rs`, `moe/vjp.rs`; [FP_CONTRACT_GGUF_F32_RESIDUAL.md](../FP_CONTRACT_GGUF_F32_RESIDUAL.md));
+  - multi-output custom VJP groups (`grad::register_custom_vjp_multi`) fire once all reachable group
+    outputs have been visited in reverse topological order, and `grad::without_tracing` suppresses
+    `is_tracing()` for nested `no_grad` prefix scopes ([FP_CONTRACT_GRAD_CHECKPOINT.md](../FP_CONTRACT_GRAD_CHECKPOINT.md) §1).
 - **Stacked projections.** The x-gradient of a stacked layer (`Linear::fuse`, e.g. q/k/v) is one
   chain over all stacked outputs, `g_stack @ W_stack`, not the sum of per-part chains. So input
   gradients depend on whether a model's projections were stacked. That is decided at load time from

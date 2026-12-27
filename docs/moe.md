@@ -299,5 +299,6 @@ without rewriting the base checkpoint (`crates/rustymetal/src/extent/`, `crates/
   disables auto-MTP, exposes `"extents"` and `"staging_mounted"` in `GET /props`, and folds
   `;extents=<sha256_16>` into `PersistConfig.model_id`.
   [MoE extent contract](fp-contract/moe.md#virtual-moe-extents--oob-nan-safe-2-bucket-splitexperts) ·
+  [Auto-Extents training contract](FP_CONTRACT_EXTENT.md) ·
   [Offloaded extent segments](FP_CONTRACT_SSD_OFFLOAD.md#65-virtual-moe-extent-segments-virtualexpertsegment) ·
-  [CLI reference](CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
+  [CLI reference](CLI_REFERENCE.md#910-rustymetal-extent)

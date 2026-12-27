@@ -21,7 +21,7 @@ MoE extent mounting (`--extent`, `--extent-dir`, `--mount-staging`). It is linke
   - Chunked vocabulary loss (`LOSS_CHUNK_ROWS = 128`) is bit-identical (`0-ULP`) to unchunked
     evaluation ([FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md)).
 - **Tier T0 (host `f64`, cross-machine `0-ULP`):**
-  - `RMTCACHE` v1 tail log-probability (`log_p_tail`), `extent exam` 65-way KL scoring, T0
+  - `RMTCACHE` v1 tail log-probability (`log_p_tail`), `kl65_exam_t0` 65-way KL scoring, T0
     Core-drift exit-30 guards (`kl`, `ppl_rel`, `router_tv`, `router_jaccard`, advisory
     `router_js`), and GGUF block quantization (`reference::gguf_quant::quantize`) use only owned
     `reference::rope::{exp_f64, ln_f64}`, `reference::ops::sqrt_f64`, and plain IEEE `f64`
@@ -46,9 +46,11 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
 - **`cache-teacher` (`ExecMode::Exact`):**
   1. Compute full-vocab `F32` `log_softmax` after the model head (`Gemma 4` applies
      `softcap_f32` `C = 30.0`; `LFM2` uses raw head logits).
-  2. Select the top-`64` token IDs in `top_k` order (`docs/fp-contract/moe.md`: descending value,
-     ascending token ID on ties), rejecting duplicate or out-of-range IDs (`id >= vocab_size`)
-     with exit `2`: `extent cache-teacher: duplicate or out-of-range teacher token id`.
+  2. Select the top-`64` token IDs by descending log-probability with ascending token-ID tie-break
+     (`reference::moe::desc_key`, matching `docs/fp-contract/moe.md`), store `top_ids` sorted in
+     ascending token-ID order (`extent/rmtc.rs`), and reject duplicate or out-of-range IDs
+     (`id >= vocab_size`) with exit `2`:
+     `extent cache-teacher: duplicate or out-of-range teacher token id`.
   3. Narrow each selected log-probability to IEEE `f16` RNE (`LE u16`), requiring finite values
      `<= 0.0`.
   4. On the host in T0 `f64` from the **stored** `f16` values sorted in ascending token-ID order:
@@ -74,11 +76,16 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
   4. Gradient flows through `lse` and the 64 gathered student logits (not discrete IDs), using a
      custom VJP over `LOSS_CHUNK_ROWS = 128` target rows so peak logit memory is
      `O(LOSS_CHUNK_ROWS * vocab_size)` and `0-ULP` identical to unchunked evaluation.
-- **`exam` (host T0 `f64`):**
-  - Same 65-way algebra evaluated on `f64::from(z)` with `exp_f64` / `ln_f64` in ascending index
-    order, clamping `KL < 0.0` to `0.0` here only.
-  - Mandatory adversarial invariant: adding `+10.0` to any student logit **outside** the cached
+- **Host T0 `f64` 65-way KL (`kl65_exam_t0`) & closed-book `extent exam`:**
+  - `kl65_exam_t0` (`extent/loss.rs`) evaluates the same 65-way algebra on `f64::from(z)` with
+    `exp_f64` / `ln_f64` in ascending index order, clamping `KL < 0.0` to `0.0` here only.
+    Mandatory adversarial invariant: adding `+10.0` to any student logit **outside** the cached
     top-64 strictly increases KL.
+  - `rustymetal extent exam` (`extent/exam.rs`) runs closed-book greedy recall (`temp = 0`,
+    `seed = 0`, `ExecMode::Exact`, stopping at EOS or `max_tokens`), scoring each probe via
+    case-insensitive ASCII substring match against `expected.trim()` and passing iff
+    `exam_score >= min_exam_score` (`0.85`) and every document's recall is `>= min_doc_recall`
+    (`0.80`; else exit `20` with `failing_doc_ids`).
 
 ## 3. Pre-`top-k` LEGO Target Routing Margin Loss
 
@@ -125,6 +132,10 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
     `extent init: down_exps_scale median input is non-finite`), NOT `1.0`, and applied post-merge
     as `R_dt(f32(d_exp) * s_e)`.
   - `W`, `b`, and `down_exps_scale.extent` are AdamW parameters; Core `router.scale` is frozen.
+- **Open expert weight initialization (all architectures, `extent/study.rs`):**
+  - `gate` and `up` (`BF16 [ΔE, I, D]`): uniform in `[-scale, scale]` where
+    `scale = reference::ops::div(0.02_f32, reference::ops::sqrt(D as f32))` drawn sequentially from
+    `reference::rng::Rng::new(seed)` and rounded once to `BF16`; `down` (`BF16 [ΔE, D, I]`): `+0.0`.
 - **AdamW weight-decay gauge rule (all architectures):**
   - Decoupled weight decay applies `wd_mult = 0.0` to all 1D parameters (`router_b`,
     `down_exps_scale.extent`) and `wd_mult = 1.0` to all 2D/3D weights (`router_w`, `gate`, `up`,
@@ -154,9 +165,9 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
     (`need_w = true`), `dx = where(is_ext, dx_B, dx_A)`.
 - **`RMTCACHE` v1 (`.extent.open/teacher_cache/<doc_sha256>.rmtc`):**
   `160 B` LE header (`b"RMTCACHE"`, `ver = 1`, `k_top = 64`, `rec_bytes = 392`, `vocab_size`,
-  `flags` bit0=`exact`, `reserved = 0`, `seq_len: u64`, `sup_len: u64`, 32B `core_fp`, 32B
-  `doc_sha256`, 32B `tok_sha256`, 16B zero) -> `tokens: [u32; seq_len]` (8B pad) ->
-  `sup_pos: [u32; sup_len]` (strictly asc `< seq_len`, 8B pad) -> `records[sup_len]`
+  `flags` bit0=`exact`, `reserved = 0`, `seq_len: u64` `>= 2`, `sup_len: u64` `>= 1`, 32B `core_fp`,
+  32B `doc_sha256`, 32B `tok_sha256`, 16B zero) -> `tokens: [u32; seq_len]` (8B pad) ->
+  `sup_pos: [u32; sup_len]` (strictly asc `< seq_len - 1`, 8B pad) -> `records[sup_len]`
   (`top_ids: [u32; 64]`, `top_logprobs: [u16; 64]`, `logsumexp: f32`, `log_p_tail: f32`) ->
   `32 B` trailing SHA-256. Checked-math `file_len` validation runs before allocation.
 - **`RMSTREAM` v1 (`.extent.open/prefix_stream/<key>.rmts`):**
@@ -175,13 +186,20 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
 - **Base-vs-extent router logit temperature symmetry:**
   When mounting a BF16-trained `.extent.gguf` onto a quantized Core whose base router logits are
   cooled by `~1/s_l`, never scale `W_router_extent` alone by `s_l > 1`; either fold `R_l` alone
-  at `extent seal --target-core <gguf>`, or apply `s_l R_l` symmetrically to both base and extent
-  `F32` router buffers in RAM.
+  at quant-transfer seal, or apply `s_l R_l` symmetrically to both base and extent `F32` router
+  buffers in RAM. (In Slice 1, `extent seal --target-core <gguf>` binds `core_fingerprint_sha256`
+  and matches per-`(layer, role)` GGUF quant types for `--quant auto` without folding `R_l`;
+  quant-transfer `R_l` folding and `--allow-quant-transfer` are deferred to Slice 2, §1.)
 - **Local `imatrix` & `--quant auto` seal:**
   Always written via `GgufWriter::new` (`general.alignment = 256`, NEVER `new_padded`). Local
   staging-only `in_sum2` `[ΔE, K]` + `counts` `[ΔE]` is accumulated under `Exact` via
   `ScatterAddRows` + `ops::add` (`count == 0` emits warning and uses unit `1.0`).
-- **T0 Core-drift guards (exit `30` rollback on breach or guard `Err`):**
-  Equality passes; hard rollback triggers on `kl > 0.08`, `ppl_rel > 0.01`, `router_tv > 0.10`,
-  `router_jaccard < 0.80`, optional `--max-router-js` breach, or any non-finite/zero-mass guard
-  error. `router_js` is always computed and emitted in the 1-line JSON receipt.
+- **T0 Core-drift guards (exit `30` rollback on breach or guard `Err`, `extent/exam.rs`):**
+  Evaluated over the 16 anchor probes comparing Core-only vs `[Core | Open]`: `kl` is the maximum
+  per-position `reference::kl::kl_divergence_logits_t0(P_core || Q_open)`,
+  `ppl_rel = (cand_ppl - base_ppl) / base_ppl` via `reference::kl::ppl_from_mean_nll_t0`, and
+  `router_tv`, `router_jaccard`, and `router_js` are the means over all `(probe, target_layer, pos)`
+  via `reference::kl::moe_router_drift_t0`. Equality passes; hard rollback triggers on `kl > 0.08`,
+  `ppl_rel > 0.01`, `router_tv > 0.10`, `router_jaccard < 0.80`, optional `--max-router-js`
+  breach, or any non-finite/zero-mass guard error. `router_js` is always computed and emitted in
+  the 1-line JSON receipt.

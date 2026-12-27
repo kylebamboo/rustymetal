@@ -968,7 +968,8 @@ Operators and guards (`array/prim.rs`, `kvcache/tq4/paged_sealed/{mod,ops,dyadic
 
 ### Tiered sealed-page spilling, Lagrangian dual LRU & V4-to-V2 down-tiering
 
-Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N`, `--kv-spill-kappa K` default `2`,
+Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` default `64` when
+`--kv-spill-dir` is given without `--kv-gpu-pages`, `--kv-spill-kappa K` default `2`,
 `--[no-]spill-deterministic` default `true`, `--[no-]kv-spill-transcode-v2b` default `true`; router JSON keys
 `kv_spill_dir`, `kv_gpu_pages`, `kv_spill_kappa`, `spill_deterministic`, `kv_spill_transcode_v2b`) requires
 `--paged-kv` with Fast GPU sealed KV (`tq4`, `tq-k4v2`, or `tq-k3v2`) and at least one of `--kv-spill-dir` or
@@ -1010,10 +1011,11 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N`, `--kv
   `qsc = clamp(rint(fma(1.0, score, 24.0) * 512.0), 0, 65535)` (`blocks <= 65536`, ties broken by larger
   logical index), and updates
   `pi_{t+1,l} = clamp(pi_{t,l} + eta * (float(|B_{t,l} \ R_{t,l}|) - float(kappa)), 0.0, 16.0)`.
-  `paged_dyadic_route_t1.metal` accepts optional `residency_bitmap`, `lambda_per_layer`, filters deferred
-  cold candidates `P_{t,l}` by `z(b) >= min_{r in B_{t,l} cap R_{t,l}} z(r)`, and emits up to `kappa`
-  `deferred_prefetch_out` indices in ascending logical order (`0` register spills; default-off stays at
-  30 threshold passes and `page_flags_on = 0`).
+  `paged_dyadic_route_t1.metal` accepts optional `residency_bitmap`, `lambda_per_layer`, runs a 32-bit
+  threshold search (`1u << 31u`) when LRU scoring is enabled vs 30-bit (`1u << 29u`) when off, filters
+  deferred cold candidates `P_{t,l}` by `z(b) >= min_{r in B_{t,l} cap R_{t,l}} z(r)` via a 26-bit
+  threshold search (`1u << 25u`), and emits up to `kappa` `deferred_prefetch_out` indices in ascending
+  logical order (`0` register spills; default-off stays at 30 threshold passes and `page_flags_on = 0`).
 - **`0-ULP` deterministic step-barrier prefetch & telemetry:** Under `--spill-deterministic` (default `true`),
   async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` commit into
   `\mathcal{R}_{t+1,l} = LRU_C(\mathcal{R}_{t,l} \cup \mathcal{B}_{t,l} \cup (\mathcal{P}_{t,l} \cap \text{committed}))`
@@ -1023,9 +1025,12 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N`, `--kv
   of middle pages, steady-state page-ins/step converge to `<= kappa + 0.15` while `+5 sigma` needles pass
   through immediately. HTTP responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
   `/v1/responses`) emit `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>`
-  with Prometheus `rustymetal:kv_spill_*` counters, and `ResponseStore` retains full prompt+output `Vec<u32>`
-  turn transcripts for opt-in turn-boundary lossless recall (`kv_spill_escalate_exact: true`, `escalated_exact`,
-  bypassing sparse/spilled KV).
+  (`reason` in `{kv_spill, ctx_shift, escalated_exact}`, exposed via `Access-Control-Expose-Headers`) with
+  Prometheus series `rustymetal:kv_spill_{events_total,page_ins_total,page_outs_total,transcoded_v2b_total,escalated_exact_total,bytes}`
+  (and per-model router `rustymetal:model_kv_spill_*`), and `ResponseStore` retains full prompt+output
+  `Vec<u32>` turn transcripts for opt-in turn-boundary lossless recall on `/v1/responses`
+  (`kv_spill_escalate_exact: true` with `previous_response_id`, emitting `escalated_exact` and bypassing
+  prefix cache and sparse/spilled KV).
 
 ### Fast paged dense attention
 

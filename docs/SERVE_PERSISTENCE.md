@@ -161,7 +161,7 @@ reuse, save or prefix publication (its later rows no longer equal a fresh prefil
 prefix-reuse planning and idle-slot selection only ever consider `cached_tokens[..k]` (`reusable_cached_tokens`,
 `radix/reuse.rs`; an empty reusable prefix is a `Fresh` plan), a failed request clears `shifted_keep` (`fail_slot`),
 and a context shift with an empty tail (`n_keep + n_discard == len`) truncates without re-rotating kept keys
-(`kvcache/shift.rs`).
+(`kvcache/shift.rs`). Both prompt truncation and decode-time context shifting record `X-RustyMetal-Kv-Spill: ctx_shift;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>` on `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, and `/v1/responses` (delaying SSE headers until the first post-admission event when `--context-shift` is enabled) and increment `rustymetal:kv_spill_events_total`.
 Context shift requires a full unquantised cache and standard RoPE (no, linear, Llama-3 or YaRN
 scaling). Startup refuses hybrid/recurrent models, Qwen4, Llama 4, Inkling 2, Muse, Gemma 4,
 DeepSeek2, DeepSeek-V4.1, GLM-5, Nemotron-H / LFM2, NemoChonk and gpt-oss. The same check rejects per-layer
