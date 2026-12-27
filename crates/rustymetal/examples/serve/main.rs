@@ -13,7 +13,7 @@ use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::parse_byte_size;
 use rustymetal::serve::config::ExplicitServeOverrides;
-use rustymetal::serve::profile::{ExplicitServeFlags, apply_serve_tune_profile_with_attn};
+use rustymetal::serve::profile::{ExplicitServeFlags, unified::apply_serve_profile};
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
 };
@@ -61,6 +61,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut mmproj: Vec<std::path::PathBuf> = Vec::new();
     let mut allow_mmproj_mismatch = false;
     let mut tq4_protect_explicit = false;
+    let mut kv_sparse_delta: Option<rustymetal::kvcache::DyadicDeltaMode> = None;
     let (mut img_min, mut img_max): (Option<usize>, Option<usize>) = (None, None);
     // Flag names as given (without `=value`), so router modes can refuse what they do not apply.
     let mut seen_flags: Vec<String> = Vec::new();
@@ -87,8 +88,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             exact_t2 = true;
         } else if a == "--fast" {
             exact_t2 = false;
-        } else if a == "--no-tune-profile" {
+        } else if a == "--no-tune-profile" || a == "--no-autotune" {
             cfg.no_tune_profile = true;
+        } else if a == "--autotune" {
+            cfg.autotune = true;
+        } else if a == "--recalibrate" {
+            cfg.recalibrate = true;
         } else if a == "--f32-residual" {
             f32_residual = true;
         } else if a == "--prefetch" {
@@ -330,6 +335,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     explicit.kv_quant = true;
                 }
                 "--kv-sparse-top-k" => cfg.kv_config.dyadic_sparse = Some(cli::parse_kv_sparse_top_k(&val)),
+                "--kv-sparse-delta" => {
+                    kv_sparse_delta = Some(rustymetal::offload::cli::parse_kv_sparse_delta(&val).unwrap_or_else(|m| {
+                        eprintln!("{m}");
+                        std::process::exit(2)
+                    }));
+                }
                 "--kv-dtype" => {
                     cfg.kv_config.store_dtype = rustymetal::kvcache::parse_kv_dtype(&val).unwrap_or_else(|e| {
                         eprintln!("{name}: {e}");
@@ -403,6 +414,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return cli::run_router(loaded.router, loaded.models);
     }
 
+    if let Some(delta) = kv_sparse_delta {
+        let Some(sparse) = cfg.kv_config.dyadic_sparse else {
+            eprintln!("{}", rustymetal::offload::cli::ERR_KV_SPARSE_DELTA_REQUIRES_TOP_K);
+            std::process::exit(2);
+        };
+        cfg.kv_config.dyadic_sparse = Some(sparse.with_delta_mode(delta));
+    }
     cli::validate_paged_kv_cli(
         &cfg, attn, cpu, exact_t2, draft_path.is_some(), explicit.low_mem, !mmproj.is_empty(),
     );
@@ -470,7 +488,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             e.matmul_impl = matmul;
             e.f32_residual = f32_residual;
             e.mmproj = model_mmproj.into_iter().map(Into::into).collect();
-            cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
+            if let Some(delta) = kv_sparse_delta {
+        let Some(sparse) = cfg.kv_config.dyadic_sparse else {
+            eprintln!("{}", rustymetal::offload::cli::ERR_KV_SPARSE_DELTA_REQUIRES_TOP_K);
+            std::process::exit(2);
+        };
+        cfg.kv_config.dyadic_sparse = Some(sparse.with_delta_mode(delta));
+    }
+    cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
             e.allow_mmproj_mismatch = allow_mmproj_mismatch;
             entries.push(e);
         }
@@ -628,7 +653,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustymetal::serve::profile::resolve_attn_for_model(attn, model.exec_mode, &model, &cfg.kv_config)
     };
     let prof_path = rustymetal::preflight::autotune::default_tune_profile_path();
-    if let Some(msg) = apply_serve_tune_profile_with_attn(prof_path.as_deref(), path, &mut model, &mut cfg, explicit) {
+    if let Some(msg) = apply_serve_profile(prof_path.as_deref(), path, &mut model, Some(&tok), &mut cfg, explicit)? {
         eprintln!("{msg}");
     }
     let _thresholds = rustymetal::T1ThresholdsGuard::new(cfg.t1_thresholds)?;

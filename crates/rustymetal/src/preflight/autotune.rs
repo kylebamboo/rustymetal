@@ -20,7 +20,10 @@ pub use caps::{ArchTuneCaps, KvQuantCap};
 
 pub use headers::detect_model_arch;
 pub use fingerprint::{CheckpointFingerprint, CheckpointProfileIdentity, compute_checkpoint_fingerprint};
-pub use profile_store::{UnifiedProfile, UnifiedProfileKnobs, UnifiedProfileMode, UnifiedProfileStore, apply_unified_profile_overrides};
+pub use profile_store::{
+    ProfileSummary, UnifiedProfile, UnifiedProfileKnobs, UnifiedProfileMode, UnifiedProfileStore,
+    apply_unified_profile_overrides,
+};
 pub use tune_profile::{
     AppliedServeTuneEntry, LoadedTuneProfileEntry, ServeProfile, TUNE_PROFILE_MAX_BYTES,
     TUNE_PROFILE_SCHEMA_VERSION, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey, TuneProfileKeyV2,

@@ -14,7 +14,7 @@ pub use kv_load::{
 };
 
 use super::{OffloadMode, OffloadOptions};
-use crate::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant, KvUse, check_memory};
+use crate::kvcache::{DyadicDeltaMode, DyadicSparseConfig, KvCacheConfig, KvQuant, KvUse, check_memory};
 use crate::nn::{KvCache, LlamaModel};
 use crate::{AttnImpl, Result};
 use std::path::PathBuf;
@@ -26,12 +26,33 @@ pub const KV_HELP_FLAGS: &str = "\
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)";
 
 pub const ERR_KV_SPARSE_TOP_K: &str = "--kv-sparse-top-k must be >= 1";
+pub const ERR_KV_SPARSE_DELTA: &str = "--kv-sparse-delta: expected off, diag, or phase-smooth";
+pub const ERR_KV_SPARSE_DELTA_REQUIRES_TOP_K: &str = "--kv-sparse-delta requires --kv-sparse-top-k";
 pub const ERR_KV_SPARSE_EMBEDDINGS: &str = "--embeddings cannot be combined with --kv-sparse-top-k";
 
 /// Parse the opt-in sealed KV sparse decode budget.
 pub fn parse_kv_sparse_top_k(value: &str) -> core::result::Result<DyadicSparseConfig, &'static str> {
     value.parse::<usize>().ok().filter(|&n| n > 0)
         .map(DyadicSparseConfig::new).ok_or(ERR_KV_SPARSE_TOP_K)
+}
+
+/// Parse the sealed KV sparse summary delta mode (`off|diag|phase-smooth`).
+pub fn parse_kv_sparse_delta(value: &str) -> core::result::Result<DyadicDeltaMode, &'static str> {
+    match value {
+        "off" => Ok(DyadicDeltaMode::Off),
+        "diag" => Ok(DyadicDeltaMode::DiagClamped),
+        "phase-smooth" => Ok(DyadicDeltaMode::PhaseSmooth),
+        _ => Err(ERR_KV_SPARSE_DELTA),
+    }
+}
+
+/// Canonical CLI / profile name for a sealed KV sparse summary delta mode.
+pub const fn kv_sparse_delta_name(mode: DyadicDeltaMode) -> &'static str {
+    match mode {
+        DyadicDeltaMode::Off => "off",
+        DyadicDeltaMode::DiagClamped => "diag",
+        DyadicDeltaMode::PhaseSmooth => "phase-smooth",
+    }
 }
 
 /// Parse a boolean KV CLI flag (`--kv-tq4-protect-boundaries` / `--no-kv-tq4-protect-boundaries`).

@@ -1,10 +1,13 @@
 //! Zero-crate JSON configuration loader (`--models-config models.json`) for the multi-model router.
 
+mod json_io;
+
 use super::profile::ServeProfile;
 use super::router::{ModelEntryConfig, RouterConfig};
 use super::{LoraSpec, ServeConfig};
 use crate::json::{self, Json};
 use crate::{AttnImpl, Device, Error, ExecMode, MatmulImpl, Result};
+use json_io::{opt_bool, opt_f32, opt_str, opt_u64, opt_usize, parse_bytes_json, parse_wsp_scale_json};
 use std::path::{Path, PathBuf};
 
 pub use super::paged::validate_paged_kv_config;
@@ -24,6 +27,13 @@ impl ExplicitServeOverrides {
     pub const PROFILE: Self = Self(1 << 7);
     pub const TQ4_BOUNDARIES: Self = Self(1 << 8);
     pub const PAGED_KV: Self = Self(1 << 9);
+    pub const KV_SPARSE_TOP_K: Self = Self(1 << 10);
+    pub const KV_SPARSE_DELTA: Self = Self(1 << 11);
+    pub const KV_QUANT_EXPLICIT: Self = Self(1 << 12);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
@@ -299,6 +309,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--kv-dtype" => "kv_dtype",
         "--kv-quant" => "kv_quant",
         "--kv-sparse-top-k" => "kv_sparse_top_k",
+        "--kv-sparse-delta" => "kv_sparse_delta",
         "--kv-tq4-protect-boundaries" | "--no-kv-tq4-protect-boundaries" => "kv_tq4_protect_boundaries",
         "--kv-window" => "kv_window",
         "--kv-sinks" => "kv_sinks",
@@ -311,7 +322,9 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--attn" => "attn",
         "--matmul" => "matmul",
         "--fast" | "--exact" | "--t2" => "exact",
-        "--no-tune-profile" => "no_tune_profile",
+        "--no-tune-profile" | "--no-autotune" => "no_tune_profile",
+        "--autotune" => "autotune",
+        "--recalibrate" => "recalibrate",
         "--cpu" => "cpu",
         "--f32-residual" => "f32_residual",
         "--mtp" | "--no-mtp" => "mtp_draft_k",
@@ -509,22 +522,38 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_str(obj, "kv_dtype")? {
         entry.serve.kv_config.store_dtype = crate::kvcache::parse_kv_dtype(&v)?;
-        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT.union(ExplicitServeOverrides::KV_QUANT_EXPLICIT));
     }
     if let Some(v) = opt_str(obj, "kv_quant")? {
         entry.serve.kv_config.quant = crate::kvcache::parse_kv_quant(&v)?;
-        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT.union(ExplicitServeOverrides::KV_QUANT_EXPLICIT));
     }
     if obj.get("kv_sparse_top_k").is_some() {
         use crate::offload::cli::ERR_KV_SPARSE_TOP_K;
         let top_k = opt_usize(obj, "kv_sparse_top_k")
             .map_err(|_| Error::InvalidArgument(ERR_KV_SPARSE_TOP_K.into()))?;
+        let prev_delta = entry.serve.kv_config.dyadic_sparse.map(|s| s.delta_mode());
         entry.serve.kv_config.dyadic_sparse = match top_k {
             Some(0) => return Err(Error::InvalidArgument(ERR_KV_SPARSE_TOP_K.into())),
-            Some(n) => Some(crate::kvcache::DyadicSparseConfig::new(n)),
-            None => None,
+            Some(n) => Some(match prev_delta {
+                Some(d) => crate::kvcache::DyadicSparseConfig::new(n).with_delta_mode(d),
+                None => crate::kvcache::DyadicSparseConfig::new(n),
+            }),
+            None => {
+                entry.serve.explicit_tune_overrides.remove(ExplicitServeOverrides::KV_SPARSE_DELTA);
+                None
+            }
         };
-        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT.union(ExplicitServeOverrides::KV_SPARSE_TOP_K));
+    }
+    if let Some(v) = opt_str(obj, "kv_sparse_delta")? {
+        let mode = crate::offload::cli::parse_kv_sparse_delta(&v)
+            .map_err(|msg| Error::InvalidArgument(msg.into()))?;
+        let sparse = entry.serve.kv_config.dyadic_sparse.ok_or_else(|| {
+            Error::InvalidArgument(crate::offload::cli::ERR_KV_SPARSE_DELTA_REQUIRES_TOP_K.into())
+        })?;
+        entry.serve.kv_config.dyadic_sparse = Some(sparse.with_delta_mode(mode));
+        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::KV_SPARSE_DELTA);
     }
     if let Some(v) = opt_bool(obj, "kv_tq4_protect_boundaries")? {
         entry.serve.kv_config.tq4_protect_boundaries = v;
@@ -570,6 +599,12 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_bool(obj, "no_tune_profile")? {
         entry.serve.no_tune_profile = v;
+    }
+    if let Some(v) = opt_bool(obj, "autotune")? {
+        entry.serve.autotune = v;
+    }
+    if let Some(v) = opt_bool(obj, "recalibrate")? {
+        entry.serve.recalibrate = v;
     }
     if let Some(v) = opt_bool(obj, "cpu")?
         && v
@@ -652,84 +687,6 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
         entry.wsp_scales.mtp_scale = Some(parse_wsp_scale_json(v, "wsp-mtp-scale")?);
     }
     Ok(())
-}
-
-fn parse_wsp_scale_json(v: &Json, flag: &str) -> Result<f64> {
-    if let Some(f) = v.as_f64() {
-        if f.is_finite() {
-            return Ok(f);
-        }
-        return Err(Error::InvalidArgument(format!("serve: --{flag} must be finite, got \"{f}\"")));
-    }
-    if let Some(s) = v.as_str() {
-        return crate::wsp::parse_wsp_scale_f64(flag, s);
-    }
-    Err(Error::InvalidArgument(format!(
-        "serve: --{flag} must be finite, got \"{}\"",
-        v.to_json()
-    )))
-}
-
-fn opt_str(obj: &Json, key: &str) -> Result<Option<String>> {
-    match obj.get(key).filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(|s| Some(s.to_string()))
-            .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a string"))),
-    }
-}
-
-fn opt_bool(obj: &Json, key: &str) -> Result<Option<bool>> {
-    match obj.get(key).filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(v) => v
-            .as_bool()
-            .map(Some)
-            .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a boolean"))),
-    }
-}
-
-fn opt_f32(obj: &Json, key: &str) -> Result<Option<f32>> {
-    match obj.get(key).filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .map(|f| Some(f as f32))
-            .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a number"))),
-    }
-}
-
-fn opt_usize(obj: &Json, key: &str) -> Result<Option<usize>> {
-    match obj.get(key).filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .and_then(|u| usize::try_from(u).ok())
-            .map(Some)
-            .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a non-negative integer"))),
-    }
-}
-
-fn opt_u64(obj: &Json, key: &str) -> Result<Option<u64>> {
-    match obj.get(key).filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a non-negative integer"))),
-    }
-}
-
-fn parse_bytes_json(v: &Json, key: &str) -> Result<u64> {
-    if let Some(u) = v.as_u64() {
-        return Ok(u);
-    }
-    if let Some(s) = v.as_str() {
-        return parse_byte_size(s)
-            .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\": invalid byte size {s:?}")));
-    }
-    Err(Error::InvalidArgument(format!("\"{key}\" must be a byte count or string like \"48G\"")))
 }
 
 #[cfg(test)]

@@ -443,9 +443,9 @@ pub(crate) fn load_model_bundle(
         draft_model: cfg.draft_path.is_some() || cfg.serve.draft_head.is_some(),
         ..Default::default()
     };
-    if let Some(notice) = super::profile::apply_resolved_serve_tune_profile(
-        tune, path, &mut model, &mut resolved.serve, explicit,
-    ) {
+    if let Some(notice) = super::profile::unified::apply_serve_unified_or_legacy(
+        tune, path, &mut model, Some(&tok), &mut resolved.serve, explicit,
+    )? {
         eprintln!("{notice}");
     }
     let _thresholds = crate::T1ThresholdsGuard::new(resolved.serve.t1_thresholds)?;

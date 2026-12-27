@@ -2,6 +2,8 @@
 //! load-time [`ServeProfilePolicy`], and Pillar 3 tile-slack cooperative prefill chunk sizing
 //! ([`CoopChunkPolicy`]).
 
+pub mod unified;
+
 use super::ServeConfig;
 use super::config::ExplicitServeOverrides;
 use super::radix::EngineSlot;
@@ -108,6 +110,7 @@ pub fn apply_tuned_serve_knobs(
     if let Some(choice) = knobs.kv_quant
         && !explicit.kv_quant
         && !mask.contains(Explicit::KV_QUANT)
+        && !mask.contains(Explicit::KV_SPARSE_TOP_K)
         && !explicit.kv_dtype
         && !explicit.low_mem
     {

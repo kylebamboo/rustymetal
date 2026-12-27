@@ -22,7 +22,10 @@ use rustymetal::kvcache::KvCacheConfig;
 use rustymetal::nn::LlamaModel;
 use rustymetal::offload::{OffloadMode, OffloadOptions};
 use rustymetal::preflight::autotune::{
-    ServeProfile, default_tune_profile_path, resolve_checkpoint_tune_profile,
+    ServeProfile, UnifiedProfileMode, default_tune_profile_path, resolve_checkpoint_tune_profile,
+};
+use rustymetal::serve::profile::unified::{
+    CalibrationTrigger, apply_unified_profile_to_kv_and_attn, resolve_unified_profile_in,
 };
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, ExecMode, MatmulImpl, T1Thresholds, T1ThresholdsGuard, preflight};
@@ -47,11 +50,14 @@ options:
   --steps <N>                Decode steps (default: 64)
   --exact, --t2              Run timing phase in ExecMode::Exact (default: Fast; eval-v1 is ALWAYS Exact)
   --allow-slow-exact         Allow prompt length > 4096 under --exact/--t2/--cpu
-  --no-tune-profile          Ignore tune_profile.json and force default static Tier T1 thresholds
+  --no-tune-profile, --no-autotune  Ignore cached profiles with zero disk I/O; force default static Tier T1
+  --autotune                 Calibrate and cache a Fast GPU checkpoint profile on cache miss
+  --recalibrate              Force fresh Fast GPU checkpoint calibration and atomic overwrite
   --cpu                      Run on pure-Rust CPU reference stream (implies --exact)
   --attn exact|flash|auto    Attention kernel for timing phase (default: auto; flash in Fast, exact in --exact/--cpu)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV cache quantisation for timing phase (default: none)
   --kv-sparse-top-k N        Read up to N KV blocks exactly per head or MLA head tile during Fast decode
+  --kv-sparse-delta off|diag|phase-smooth  Summary logit correction for --kv-sparse-top-k (default: diag)
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
   --kv-dtype default|bf16|f16|f32  KV cache dtype for timing phase
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (local only; never sent to leaderboard)
@@ -75,9 +81,14 @@ struct BenchArgs {
     exact: bool,
     allow_slow_exact: bool,
     no_tune_profile: bool,
+    autotune: bool,
+    recalibrate: bool,
     cpu: bool,
     attn: Option<AttnImpl>,
     kv: KvCacheConfig,
+    kv_quant_explicit: bool,
+    kv_sparse_top_k_explicit: bool,
+    kv_sparse_delta_explicit: bool,
     kv_tq4_protect_explicit: bool,
     offload: OffloadOptions,
     run_eval: bool,
@@ -93,8 +104,10 @@ impl Default for BenchArgs {
     fn default() -> Self {
         Self {
             model: None, ctx_len: 8192, pp_tokens: 512, steps: 64,
-            exec_label: "fast", exact: false, allow_slow_exact: false, no_tune_profile: false, cpu: false, attn: None,
-            kv: KvCacheConfig::default(), kv_tq4_protect_explicit: false,
+            exec_label: "fast", exact: false, allow_slow_exact: false, no_tune_profile: false,
+            autotune: false, recalibrate: false, cpu: false, attn: None,
+            kv: KvCacheConfig::default(), kv_quant_explicit: false,
+            kv_sparse_top_k_explicit: false, kv_sparse_delta_explicit: false, kv_tq4_protect_explicit: false,
             offload: OffloadOptions::default(), run_eval: false, share: false,
             dry_run: false, assume_yes: false, as_json: false, as_markdown: false,
             models_dir: None,
@@ -114,6 +127,7 @@ fn fail_code(msg: &str, code: i32) -> ! {
 
 fn parse_args(args: Vec<String>) -> BenchArgs {
     let mut cfg = BenchArgs::default();
+    let mut kv_sparse_delta: Option<rustymetal::kvcache::DyadicDeltaMode> = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         if !arg.starts_with('-') {
@@ -131,7 +145,9 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             "--exact" if inline.is_none() => { cfg.exact = true; cfg.exec_label = "exact"; }
             "--t2" if inline.is_none() => { cfg.exact = true; cfg.exec_label = "t2"; }
             "--allow-slow-exact" if inline.is_none() => cfg.allow_slow_exact = true,
-            "--no-tune-profile" if inline.is_none() => cfg.no_tune_profile = true,
+            "--no-tune-profile" | "--no-autotune" if inline.is_none() => cfg.no_tune_profile = true,
+            "--autotune" if inline.is_none() => cfg.autotune = true,
+            "--recalibrate" if inline.is_none() => cfg.recalibrate = true,
             "--cpu" if inline.is_none() => { cfg.cpu = true; cfg.exact = true; cfg.exec_label = "exact"; }
             "--eval" if inline.is_none() => cfg.run_eval = true,
             "--share" if inline.is_none() => cfg.share = true,
@@ -158,16 +174,27 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             "--kv-quant" => {
                 let v = next_val(inline);
                 cfg.kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| fail_code(&e.to_string(), 2));
+                cfg.kv_quant_explicit = true;
             }
             "--kv-sparse-top-k" => {
                 cfg.kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(
                     &inline.or_else(|| it.next()).unwrap_or_default(),
                 )
                     .unwrap_or_else(|msg| fail_code(msg, 2)));
+                cfg.kv_sparse_top_k_explicit = true;
+            }
+            "--kv-sparse-delta" => {
+                let v = next_val(inline);
+                kv_sparse_delta = Some(
+                    rustymetal::offload::cli::parse_kv_sparse_delta(&v)
+                        .unwrap_or_else(|msg| fail_code(msg, 2)),
+                );
+                cfg.kv_sparse_delta_explicit = true;
             }
             "--kv-dtype" => {
                 let v = next_val(inline);
                 cfg.kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v).unwrap_or_else(|e| fail_code(&e.to_string(), 2));
+                cfg.kv_quant_explicit = true;
             }
             "--models-dir" => cfg.models_dir = Some(next_val(inline)),
             other if rustymetal::offload::cli::is_offload_flag(other) => {
@@ -178,6 +205,12 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             }
             _ => usage(),
         }
+    }
+    if let Some(delta) = kv_sparse_delta {
+        let Some(sparse) = cfg.kv.dyadic_sparse else {
+            fail_code(rustymetal::offload::cli::ERR_KV_SPARSE_DELTA_REQUIRES_TOP_K, 2);
+        };
+        cfg.kv.dyadic_sparse = Some(sparse.with_delta_mode(delta));
     }
     if cfg.share && cfg.kv.dyadic_sparse.is_some() {
         fail_code("bench: --share cannot be combined with --kv-sparse-top-k", 2);
@@ -500,12 +533,63 @@ fn apply_bench_tune_profile(
     Ok((guard, res.t1_thresholds, warn))
 }
 
+fn resolve_bench_profile(
+    profiles_dir: Option<&Path>,
+    legacy_path: Option<&Path>,
+    model_path: &Path,
+    model: &mut LlamaModel,
+    tok: Option<&Tokenizer>,
+    cfg: &mut BenchArgs,
+) -> Result<(T1ThresholdsGuard, Option<String>), String> {
+    let mode = UnifiedProfileMode {
+        exec_mode: model.exec_mode,
+        device: model.device,
+        no_tune_profile: cfg.no_tune_profile,
+        recalibrate: cfg.recalibrate,
+    };
+    let trigger = if cfg.recalibrate || cfg.autotune {
+        CalibrationTrigger::Strict
+    } else if cfg.kv.quant == Some(rustymetal::kvcache::KvQuant::Auto) {
+        CalibrationTrigger::BestEffortOnMiss
+    } else {
+        CalibrationTrigger::CacheOnly
+    };
+    let unified = resolve_unified_profile_in(profiles_dir, model_path, model, tok, mode, trigger)
+        .map_err(|e| format!("bench: {e}"))?;
+    let (guard, notice) = if let Some((profile, summary)) = unified {
+        let attn_explicit = cfg.attn.is_some();
+        apply_unified_profile_to_kv_and_attn(
+            &profile,
+            model,
+            &mut cfg.kv,
+            &mut cfg.attn,
+            cfg.kv_quant_explicit,
+            cfg.kv_sparse_top_k_explicit,
+            cfg.kv_sparse_delta_explicit,
+            attn_explicit,
+            false,
+            false,
+            cfg.share || cfg.kv_tq4_protect_explicit,
+        );
+        let guard = T1ThresholdsGuard::new(profile.t1_thresholds)
+            .map_err(|e| format!("bench: invalid T1 thresholds: {e}"))?;
+        (guard, Some(summary.format(&profile)))
+    } else {
+        let (guard, _, warn) = apply_bench_tune_profile(
+            legacy_path, model_path, model.exec_mode, cfg.cpu, cfg.no_tune_profile,
+        )?;
+        (guard, warn)
+    };
+    model.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(cfg.attn, model.exec_mode, model, &cfg.kv);
+    Ok((guard, notice))
+}
+
 pub fn run_cli(args: Vec<String>) {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return;
     }
-    let cfg = parse_args(args);
+    let mut cfg = parse_args(args);
     if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&cfg.offload, false, cfg.cpu) {
         fail_code(&msg, 2);
     }
@@ -541,10 +625,9 @@ pub fn run_cli(args: Vec<String>) {
     let (mut model, tok, model_info, ssd_overflow) =
         load_model_and_meta(&model_path, device, &cfg.offload).unwrap_or_else(|e| fail_code(&e, 1));
     model.exec_mode = if cfg.exact || cfg.cpu { ExecMode::Exact } else { ExecMode::Fast };
-    model.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(cfg.attn, model.exec_mode, &model, &cfg.kv);
     let prof_path = default_tune_profile_path();
-    let (t1_guard, _, tune_warn) = apply_bench_tune_profile(
-        prof_path.as_deref(), &model_path, model.exec_mode, cfg.cpu, cfg.no_tune_profile,
+    let (t1_guard, tune_warn) = resolve_bench_profile(
+        None, prof_path.as_deref(), &model_path, &mut model, Some(&tok), &mut cfg,
     ).unwrap_or_else(|e| fail_code(&e, 1));
     if let Some(msg) = tune_warn {
         eprintln!("{msg}");
@@ -624,91 +707,5 @@ pub fn run_cli(args: Vec<String>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gguf_file_type_lookup_maps_presets_before_tensor_fallback() {
-        assert_eq!(doctor::gguf_file_type_name(15), Some("Q4_K_M"));
-        assert_eq!(doctor::gguf_file_type_name(17), Some("Q5_K_M"));
-        assert_eq!(doctor::gguf_file_type_name(18), Some("Q6_K"));
-        assert_eq!(doctor::gguf_file_type_name(0), Some("F32"));
-        assert_eq!(doctor::gguf_file_type_name(36), Some("TQ1_0"));
-        assert_eq!(doctor::gguf_file_type_name(37), Some("TQ2_0"));
-        assert_eq!(doctor::gguf_file_type_name(38), Some("MXFP4_MOE"));
-        assert_eq!(doctor::gguf_file_type_name(39), Some("NVFP4"));
-        assert_eq!(doctor::gguf_file_type_name(999), None);
-    }
-
-    #[test]
-    fn bench_parse_args_defaults_attn_auto_and_parses_overrides() {
-        let d = parse_args(vec!["model.gguf".into()]);
-        assert_eq!(d.attn, None);
-        assert!(!d.exact && !d.cpu && !d.no_tune_profile);
-        assert_eq!(parse_args(vec!["--attn=auto".into(), "m".into()]).attn, None);
-        assert_eq!(parse_args(vec!["--attn".into(), "flash".into(), "m".into()]).attn, Some(AttnImpl::Flash));
-        assert_eq!(parse_args(vec!["--attn=exact".into(), "m".into()]).attn, Some(AttnImpl::Exact));
-        let ex = parse_args(vec!["--exact".into(), "m".into()]);
-        assert!(ex.exact && ex.attn.is_none());
-    }
-
-    #[test]
-    fn bench_tune_profile_applies_in_fast_and_skips_on_escape_hatches() {
-        use crate::cli::tune::profile_io::{ServeKnobs, TuneProfileEntry, write_tune_profile_atomic};
-        use rustymetal::gguf::GgmlType;
-        use rustymetal::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
-
-        let dir = std::env::temp_dir().join(format!("rmx-bench-tune-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        // Minimal header-only GGUF so `ModelByteInventory::from_path` succeeds without weights.
-        let model_path = dir.join("tiny.gguf");
-        let md = [
-            ("general.architecture".to_string(), rustymetal::gguf::Value::String("llama".into())),
-            ("llama.block_count".into(), rustymetal::gguf::Value::U32(1)),
-            ("llama.embedding_length".into(), rustymetal::gguf::Value::U32(64)),
-            ("llama.attention.head_count".into(), rustymetal::gguf::Value::U32(2)),
-            ("llama.attention.head_count_kv".into(), rustymetal::gguf::Value::U32(1)),
-        ];
-        let spec = rustymetal::gguf_write::TensorSpec {
-            name: "token_embd.weight".into(),
-            ty: GgmlType::F32,
-            dims: vec![1],
-        };
-        let mut w = rustymetal::gguf_write::GgufWriter::new(fs::File::create(&model_path).unwrap(), &md, vec![spec]).unwrap();
-        w.write_tensor(&1.0f32.to_le_bytes()).unwrap();
-        w.finish().unwrap();
-
-        let inv = ModelByteInventory::from_path(&model_path).unwrap();
-        let custom = T1Thresholds { t1_gemm_min_m: 12, ..T1Thresholds::DEFAULT };
-        let prof_path = dir.join("tune_profile.json");
-        write_tune_profile_atomic(&prof_path, &TuneProfileEntry {
-            key: current_tune_profile_key(&inv, ServeProfile::Auto),
-            t1_thresholds: custom,
-            serve_knobs: ServeKnobs::default(),
-            updated_unix_secs: 1,
-        }).unwrap();
-
-        {
-            let (_guard, got, warn) = apply_bench_tune_profile(Some(&prof_path), &model_path, ExecMode::Fast, false, false).unwrap();
-            assert_eq!(got, custom);
-            assert_eq!(rustymetal::active_t1_thresholds(), custom);
-            assert!(warn.is_none());
-        }
-        // Dropping the guard must restore DEFAULT without mutating process-global state.
-        assert_eq!(rustymetal::active_t1_thresholds(), T1Thresholds::DEFAULT);
-        // Escape hatches (`--no-tune-profile`, `--exact`/`--t2`, `--cpu`) force DEFAULT.
-        for (mode, cpu, no_prof) in [
-            (ExecMode::Fast, false, true),
-            (ExecMode::Exact, false, false),
-            (ExecMode::Fast, true, false),
-        ] {
-            let (_guard, got, warn) = apply_bench_tune_profile(Some(&prof_path), &model_path, mode, cpu, no_prof).unwrap();
-            assert_eq!(got, T1Thresholds::DEFAULT);
-            assert_eq!(rustymetal::active_t1_thresholds(), T1Thresholds::DEFAULT);
-            assert!(warn.is_none());
-        }
-        rustymetal::reset_active_t1_thresholds();
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "bench_tests.rs"]
+mod tests;

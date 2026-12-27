@@ -8,8 +8,14 @@
 mod cli;
 
 use rustymetal::nn::LlamaModel;
-use rustymetal::preflight::autotune::{KvChoice, ServeProfile, TunedServeKnobs, default_tune_profile_path, resolve_checkpoint_tune_profile};
+use rustymetal::preflight::autotune::{
+    KvChoice, ServeProfile, TunedServeKnobs, UnifiedProfileMode, default_tune_profile_path,
+    resolve_checkpoint_tune_profile,
+};
 use rustymetal::serve::config::ExplicitServeOverrides;
+use rustymetal::serve::profile::unified::{
+    CalibrationTrigger, apply_unified_profile_to_kv_and_attn, resolve_unified_profile_in,
+};
 use rustymetal::random::{DryBreakers, Key, SamplerState, dry_breakers_from_tokenizer};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, Error, Result};
@@ -27,6 +33,33 @@ fn main() -> Result<()> {
 pub fn fuse_adapter_into(dir: impl AsRef<std::path::Path>, model: &mut LlamaModel) -> Result<()> {
     rustymetal::lora::LoraAdapter::load_into(dir, model)?;
     rustymetal::lora::LoraAdapter::merge_attached(model, None)
+}
+
+fn validate_spec_parent(args: &cli::GenerateArgs) {
+    if args.draft_head_path.is_some() {
+        return;
+    }
+    let reject = |message: &str| {
+        eprintln!("{message}");
+        std::process::exit(2);
+    };
+    if args.pruned_draft_head.is_some_and(|mode| mode.is_enabled()) {
+        reject("--pruned-draft-head requires --draft-head in generate");
+    }
+    for &flag in &args.spec_children {
+        match flag {
+            "--spec-max-ctx" | "--draft-p-min" => {
+                reject(&format!("{flag} requires --draft-head in generate"));
+            }
+            "--mtp-min-accept" if args.draft_model_path.is_some() => {
+                reject("--mtp-min-accept requires --draft-head or --mtp K > 0 in generate");
+            }
+            "--draft-max" if args.draft_model_path.is_none() => {
+                reject("--draft-k / --draft-max requires --draft-head or --draft-model in generate");
+            }
+            _ => {}
+        }
+    }
 }
 
 fn inline_mtp_legal(args: &cli::GenerateArgs) -> bool {
@@ -63,7 +96,10 @@ fn apply_generate_tuned_kv(
             args.kv.prefill_chunk = Some(chunk);
             applied.push(format!("prefill_chunk={chunk}"));
         }
-        if let Some(choice) = knobs.kv_quant && !mask.contains(ExplicitServeOverrides::KV_QUANT) {
+        if let Some(choice) = knobs.kv_quant
+            && !mask.contains(ExplicitServeOverrides::KV_QUANT)
+            && !mask.contains(ExplicitServeOverrides::KV_SPARSE_TOP_K)
+        {
             let (quant, name) = match choice {
                 KvChoice::F16 => (None, "none"),
                 KvChoice::Tq4 => (Some(rustymetal::offload::cli::tq4_mode_for_model(model, &args.kv)), "tq4"),
@@ -99,7 +135,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     {
         parsed.draft_head_path = parsed.draft_model_path.take();
     }
-    cli::validate_spec_parent(&parsed);
+    validate_spec_parent(&parsed);
     if let Some(ref mp) = parsed.mtp_model {
         let trunk = Path::new(&parsed.dir);
         match rustymetal::nemochonk::mtp_sidecar::precheck_mtp_model(
@@ -121,17 +157,23 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     rustymetal::set_map_weight_files(!no_mmap);
     let exact_t2 = cpu || parsed.flags.iter().any(|a| a == "--exact" || a == "--t2");
     let exec_mode = if exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
-    let no_tune_profile = parsed.flags.iter().any(|a| a == "--no-tune-profile");
+    let no_tune_profile = parsed.flags.iter().any(|a| a == "--no-tune-profile" || a == "--no-autotune");
+    let profile_mode = UnifiedProfileMode {
+        exec_mode,
+        device,
+        no_tune_profile,
+        recalibrate: parsed.recalibrate,
+    };
     let profile_path = default_tune_profile_path();
-    let tune = resolve_checkpoint_tune_profile(
-        profile_path.as_deref(), std::path::Path::new(&parsed.dir),
-        ServeProfile::Auto, exec_mode, cpu, no_tune_profile,
-    );
-    let _thresholds = rustymetal::T1ThresholdsGuard::new(tune.t1_thresholds)?;
-    if let Some(notice) = &tune.notice {
-        eprintln!("{notice}");
-    }
-    let (tuned_spec, mut applied_knobs) = tune.serve_knobs.as_ref().map_or(
+    let tune = if profile_mode.enabled() && parsed.recalibrate {
+        None
+    } else {
+        Some(resolve_checkpoint_tune_profile(
+            profile_path.as_deref(), std::path::Path::new(&parsed.dir),
+            ServeProfile::Auto, exec_mode, cpu, no_tune_profile,
+        ))
+    };
+    let (tuned_spec, mut applied_knobs) = tune.as_ref().and_then(|t| t.serve_knobs.as_ref()).map_or(
         (false, Vec::new()), |knobs| apply_generate_tuned_spec(&mut parsed, knobs),
     );
     let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0) || !inline_mtp_legal(&parsed);
@@ -231,38 +273,88 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             parsed.kv.quant = quant;
         }
     }
-    if tuned_spec {
-        if model.mtp_head().is_some() {
-            applied_knobs.push(format!("spec_k={}", parsed.mtp_draft_k.unwrap_or(0)));
-        } else {
+    model.matmul_impl = parsed.matmul;
+    model.exec_mode = exec_mode;
+    let trigger = if parsed.recalibrate || parsed.autotune {
+        CalibrationTrigger::Strict
+    } else if parsed.kv.quant == Some(rustymetal::kvcache::KvQuant::Auto) {
+        CalibrationTrigger::BestEffortOnMiss
+    } else {
+        CalibrationTrigger::CacheOnly
+    };
+    let unified = resolve_unified_profile_in(None, dir, &model, Some(&tok), profile_mode, trigger)?;
+    let _thresholds = if let Some((profile, summary)) = unified {
+        if tuned_spec {
             parsed.mtp_draft_k = None;
         }
-    }
-    if let Some(knobs) = tune.serve_knobs.as_ref() {
-        apply_generate_tuned_kv(&model, &mut parsed, knobs, &mut applied_knobs);
-        if let Some(tuned) = knobs.attn
-            && !parsed.low_mem
-            && !parsed.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN)
-            && (tuned == rustymetal::AttnImpl::Exact
-                || rustymetal::serve::profile::supports_flash_attention(
-                    &model, &rustymetal::kvcache::resolve_kv_config(&model, parsed.kv).0,
-                ))
+        let mask = parsed.explicit_tune_overrides;
+        if !parsed.low_mem
+            && !mask.contains(ExplicitServeOverrides::PREFILL_CHUNK)
+            && let Some(chunk) = profile.serve_knobs.prefill_chunk
         {
-            parsed.attn = Some(tuned);
-            let name = if tuned == rustymetal::AttnImpl::Exact { "exact" } else { "flash" };
-            applied_knobs.push(format!("attn={name}"));
+            parsed.kv.prefill_chunk = Some(chunk);
         }
-    }
-    if tune.applied {
-        let t1 = if tune.t1_thresholds == rustymetal::T1Thresholds::DEFAULT { "default" } else { "custom" };
-        let knobs = if applied_knobs.is_empty() { "none".into() } else { applied_knobs.join(", ") };
-        eprintln!("generate: applied tune_profile.json (t1={t1}; serve_knobs: {knobs})");
-    }
+        let block_tq4 = parsed.draft_model_path.is_some()
+            || parsed.draft_head_path.is_some()
+            || parsed.mtp_model.is_some()
+            || parsed.mtp_draft_k.is_some_and(|k| k > 0);
+        let kv_quant_explicit = mask.contains(ExplicitServeOverrides::KV_QUANT_EXPLICIT)
+            || (mask.contains(ExplicitServeOverrides::KV_QUANT)
+                && !mask.contains(ExplicitServeOverrides::KV_SPARSE_TOP_K));
+        apply_unified_profile_to_kv_and_attn(
+            &profile,
+            &model,
+            &mut parsed.kv,
+            &mut parsed.attn,
+            kv_quant_explicit,
+            mask.contains(ExplicitServeOverrides::KV_SPARSE_TOP_K),
+            mask.contains(ExplicitServeOverrides::KV_SPARSE_DELTA),
+            mask.contains(ExplicitServeOverrides::ATTN),
+            parsed.low_mem,
+            block_tq4,
+            mask.contains(ExplicitServeOverrides::TQ4_BOUNDARIES),
+        );
+        eprintln!("{}", summary.format(&profile));
+        rustymetal::T1ThresholdsGuard::new(profile.t1_thresholds)?
+    } else {
+        let tune = tune.unwrap_or_else(|| resolve_checkpoint_tune_profile(
+            profile_path.as_deref(), dir, ServeProfile::Auto, exec_mode, cpu, no_tune_profile,
+        ));
+        if let Some(notice) = &tune.notice {
+            eprintln!("{notice}");
+        }
+        if tuned_spec {
+            if model.mtp_head().is_some() {
+                applied_knobs.push(format!("spec_k={}", parsed.mtp_draft_k.unwrap_or(0)));
+            } else {
+                parsed.mtp_draft_k = None;
+            }
+        }
+        if let Some(knobs) = tune.serve_knobs.as_ref() {
+            apply_generate_tuned_kv(&model, &mut parsed, knobs, &mut applied_knobs);
+            if let Some(tuned) = knobs.attn
+                && !parsed.low_mem
+                && !parsed.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN)
+                && (tuned == rustymetal::AttnImpl::Exact
+                    || rustymetal::serve::profile::supports_flash_attention(
+                        &model, &rustymetal::kvcache::resolve_kv_config(&model, parsed.kv).0,
+                    ))
+            {
+                parsed.attn = Some(tuned);
+                let name = if tuned == rustymetal::AttnImpl::Exact { "exact" } else { "flash" };
+                applied_knobs.push(format!("attn={name}"));
+            }
+        }
+        if tune.applied {
+            let t1 = if tune.t1_thresholds == rustymetal::T1Thresholds::DEFAULT { "default" } else { "custom" };
+            let knobs = if applied_knobs.is_empty() { "none".into() } else { applied_knobs.join(", ") };
+            eprintln!("generate: applied tune_profile.json (t1={t1}; serve_knobs: {knobs})");
+        }
+        rustymetal::T1ThresholdsGuard::new(tune.t1_thresholds)?
+    };
 
     let resolved_attn = parsed.attn.unwrap_or(rustymetal::AttnImpl::Exact);
     model.attn_impl = resolved_attn;
-    model.matmul_impl = parsed.matmul;
-    model.exec_mode = exec_mode;
     eprintln!(
         "loaded in {:.2?} ({} layers, {:?}{}{})",
         t0.elapsed(),

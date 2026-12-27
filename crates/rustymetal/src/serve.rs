@@ -171,8 +171,13 @@ pub struct ServeConfig {
     pub paged_kv_test_blocks: Option<usize>,
     /// Optional server default pooling mode (`--pooling auto|mean|cls|last|none`; `None` = auto).
     pub default_pooling: Option<crate::bert::Pooling>,
-    /// Skip `tune_profile.json` and force [`crate::T1Thresholds::DEFAULT`] (`--no-tune-profile`).
+    /// Skip `tune_profile.json` and unified profiles, forcing [`crate::T1Thresholds::DEFAULT`]
+    /// (`--no-tune-profile` / `--no-autotune`).
     pub no_tune_profile: bool,
+    /// Run bounded Fast GPU checkpoint calibration on unified profile cache miss (`--autotune`).
+    pub autotune: bool,
+    /// Force fresh bounded Fast GPU checkpoint calibration and atomic overwrite (`--recalibrate`).
+    pub recalibrate: bool,
     /// Explicit CLI or models-config fields protected from cached serve knobs.
     pub explicit_tune_overrides: config::ExplicitServeOverrides,
     /// Resolved thresholds for this model's inference.
@@ -229,6 +234,8 @@ impl Default for ServeConfig {
             paged_kv_test_blocks: None,
             default_pooling: None,
             no_tune_profile: false,
+            autotune: false,
+            recalibrate: false,
             explicit_tune_overrides: config::ExplicitServeOverrides::default(),
             t1_thresholds: crate::T1Thresholds::DEFAULT,
             loop_passes: None,

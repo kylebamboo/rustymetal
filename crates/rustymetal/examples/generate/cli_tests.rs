@@ -110,3 +110,35 @@ fn generate_speculative_adapter_and_mem_budget_symmetry() {
         assert!(matches!(parse_args_inner(args(argv)), Ok(Some(_))), "{argv:?}");
     }
 }
+
+#[test]
+fn generate_autotune_recalibrate_no_autotune_and_sparse_delta_parsing() {
+    use rustymetal::kvcache::DyadicDeltaMode;
+    use rustymetal::serve::config::ExplicitServeOverrides;
+
+    let Ok(Some(p)) = parse_args_inner(args(&[
+        "--no-autotune", "--autotune", "--recalibrate",
+        "--kv-sparse-delta=off", "--kv-sparse-top-k", "4", "--kv-quant=tq4",
+        "/tmp/m", "hi",
+    ])) else {
+        panic!("expected valid autotune + sparse delta parse");
+    };
+    assert!(p.flags.iter().any(|f| f == "--no-autotune"));
+    assert!(p.autotune && p.recalibrate);
+    assert!(p.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT));
+    assert!(p.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_SPARSE_TOP_K));
+    assert!(p.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_SPARSE_DELTA));
+    let ds = p.kv.dyadic_sparse.expect("dyadic_sparse");
+    assert_eq!(ds.top_k, 4);
+    assert_eq!(ds.delta_mode(), DyadicDeltaMode::Off);
+
+    // `--kv-sparse-delta` requires `--kv-sparse-top-k` and rejects invalid values.
+    assert_eq!(
+        expect_usage(&["--kv-sparse-delta", "off", "/tmp/m", "hi"]).as_deref(),
+        Some("--kv-sparse-delta requires --kv-sparse-top-k"),
+    );
+    assert_eq!(
+        expect_usage(&["--kv-sparse-top-k", "4", "--kv-sparse-delta", "bad", "/tmp/m", "hi"]).as_deref(),
+        Some("--kv-sparse-delta: expected off, diag, or phase-smooth"),
+    );
+}

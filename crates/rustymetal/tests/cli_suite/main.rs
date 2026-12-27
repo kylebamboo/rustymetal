@@ -39,6 +39,7 @@ mod paged_kv_cli;
 mod refusals;
 mod sidecar_cli;
 mod slice2_vocab_and_matrix;
+mod unified_profile_cli;
 
 mod tiny_model;
 

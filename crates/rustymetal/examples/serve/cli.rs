@@ -89,6 +89,7 @@ advanced / research options:
   --kv-dtype default|bf16|f16|f32  KV cache store dtype (default: bf16 on f32/GGUF models)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
   --kv-sparse-top-k N              Read up to N KV blocks exactly per head or MLA head tile during Fast decode
+  --kv-sparse-delta off|diag|phase-smooth  Summary logit correction for --kv-sparse-top-k (default: diag)
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
@@ -136,7 +137,9 @@ advanced / research options:
                                    removable volume, where a vanishing mapped file raises SIGBUS
   --fast                           Tier T1 GPU execution (default)
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
-  --no-tune-profile                Ignore tune_profile.json and force default static Tier T1 thresholds
+  --no-tune-profile, --no-autotune Ignore cached profiles with zero disk I/O; force default static Tier T1
+  --autotune                       Calibrate and cache a Fast GPU checkpoint profile on cache miss
+  --recalibrate                    Force fresh Fast GPU checkpoint calibration and atomic overwrite
   --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
 
 endpoints:
@@ -187,7 +190,9 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
     Some(match name {
         "-np" | "--slots" | "--parallel" => Explicit::SLOTS,
         "--prefill-chunk" => Explicit::PREFILL_CHUNK,
-        "--kv-quant" | "--kv-dtype" | "--kv-sparse-top-k" => Explicit::KV_QUANT,
+        "--kv-quant" | "--kv-dtype" => Explicit::KV_QUANT.union(Explicit::KV_QUANT_EXPLICIT),
+        "--kv-sparse-top-k" => Explicit::KV_QUANT.union(Explicit::KV_SPARSE_TOP_K),
+        "--kv-sparse-delta" => Explicit::KV_SPARSE_DELTA,
         "--mtp" | "--no-mtp" | "--mtp-model" => Explicit::SPEC_K,
         "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
         "--profile" => Explicit::PROFILE,

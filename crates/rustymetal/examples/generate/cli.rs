@@ -69,6 +69,7 @@ advanced / research options:
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
   --kv-sparse-top-k N              Read up to N KV blocks exactly per head or MLA head tile during Fast decode
+  --kv-sparse-delta off|diag|phase-smooth  Summary logit correction for --kv-sparse-top-k (default: diag)
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
@@ -101,7 +102,9 @@ advanced / research options:
                                    anonymous memory, nothing read from the file after loading): for a network or
                                    removable volume, where a vanishing mapped file raises SIGBUS
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
-  --no-tune-profile                Ignore tune_profile.json and force default static Tier T1 thresholds
+  --no-tune-profile, --no-autotune Ignore cached profiles with zero disk I/O; force default static Tier T1
+  --autotune                       Calibrate and cache a Fast GPU checkpoint profile on cache miss
+  --recalibrate                    Force fresh Fast GPU checkpoint calibration and atomic overwrite
   --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
 
 examples:
@@ -144,37 +147,12 @@ pub struct GenerateArgs {
     pub offload: rustymetal::offload::OffloadOptions,
     pub extents: rustymetal::extent::ExtentCliArgs,
     pub low_mem: bool,
+    pub autotune: bool,
+    pub recalibrate: bool,
     pub loop_passes: Option<usize>,
     pub dir: String,
     pub prompt: String,
     pub max_new: usize,
-}
-
-pub(super) fn validate_spec_parent(args: &GenerateArgs) {
-    if args.draft_head_path.is_some() {
-        return;
-    }
-    let reject = |message: &str| {
-        eprintln!("{message}");
-        std::process::exit(2);
-    };
-    if args.pruned_draft_head.is_some_and(|mode| mode.is_enabled()) {
-        reject("--pruned-draft-head requires --draft-head in generate");
-    }
-    for &flag in &args.spec_children {
-        match flag {
-            "--spec-max-ctx" | "--draft-p-min" => {
-                reject(&format!("{flag} requires --draft-head in generate"));
-            }
-            "--mtp-min-accept" if args.draft_model_path.is_some() => {
-                reject("--mtp-min-accept requires --draft-head or --mtp K > 0 in generate");
-            }
-            "--draft-max" if args.draft_model_path.is_none() => {
-                reject("--draft-k / --draft-max requires --draft-head or --draft-model in generate");
-            }
-            _ => {}
-        }
-    }
 }
 
 fn usage() -> ! {
@@ -218,6 +196,7 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     let mut wsp_patch: Option<String> = None;
     let mut allow_routed_experts = false;
     let mut kv = KvCacheConfig::default();
+    let mut kv_sparse_delta: Option<rustymetal::kvcache::DyadicDeltaMode> = None;
     let mut tq4_protect_explicit = false;
     let mut attn: Option<rustymetal::AttnImpl> = None;
     let mut matmul = rustymetal::MatmulImpl::Exact;
@@ -244,6 +223,8 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let mut extents = rustymetal::extent::ExtentCliArgs::default();
     let mut low_mem = false;
+    let mut autotune = false;
+    let mut recalibrate = false;
     let mut loop_passes: Option<usize> = None;
     let mut explicit_tune_overrides = ExplicitServeOverrides::default();
     let mut only_pos = false;
@@ -255,8 +236,12 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
             pos.push(a);
         } else if a == "--" {
             only_pos = true;
-        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" || a == "--no-tune-profile" || a == "--prefetch" || a == "--no-mmap" {
+        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" || a == "--no-tune-profile" || a == "--no-autotune" || a == "--prefetch" || a == "--no-mmap" {
             flags.push(a);
+        } else if a == "--autotune" {
+            autotune = true;
+        } else if a == "--recalibrate" {
+            recalibrate = true;
         } else if a == "--low-mem" {
             low_mem = true;
         } else if a == "--allow-mmproj-mismatch" {
@@ -407,18 +392,24 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
                     kv.prefill_chunk = Some(v.parse().map_err(|_| bad("a positive integer", &v))?);
                 }
                 "--kv-quant" => {
-                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT.union(ExplicitServeOverrides::KV_QUANT_EXPLICIT));
                     let v = take_val()?;
                     kv.quant = rustymetal::kvcache::parse_kv_quant(&v)
                         .map_err(|e| ParseFail::Usage(Some(format!("{name}: {e}"))))?;
                 }
                 "--kv-sparse-top-k" => {
-                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT.union(ExplicitServeOverrides::KV_SPARSE_TOP_K));
                     kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(&take_val()?)
                         .map_err(|msg| ParseFail::Usage(Some(msg.into())))?);
                 }
+                "--kv-sparse-delta" => {
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_SPARSE_DELTA);
+                    let v = take_val()?;
+                    kv_sparse_delta = Some(rustymetal::offload::cli::parse_kv_sparse_delta(&v)
+                        .map_err(|msg| ParseFail::Usage(Some(msg.into())))?);
+                }
                 "--kv-dtype" => {
-                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT);
+                    explicit_tune_overrides.insert(ExplicitServeOverrides::KV_QUANT.union(ExplicitServeOverrides::KV_QUANT_EXPLICIT));
                     let v = take_val()?;
                     kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v)
                         .map_err(|e| ParseFail::Usage(Some(format!("{name}: {e}"))))?;
@@ -598,6 +589,14 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
             "--allow-routed-experts requires --wsp-patch".into(),
         )));
     }
+    if let Some(delta) = kv_sparse_delta {
+        let Some(sparse) = kv.dyadic_sparse else {
+            return Err(ParseFail::Usage(Some(
+                rustymetal::offload::cli::ERR_KV_SPARSE_DELTA_REQUIRES_TOP_K.into(),
+            )));
+        };
+        kv.dyadic_sparse = Some(sparse.with_delta_mode(delta));
+    }
     if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(
         &kv, tq4_protect_explicit, cpu || flags.iter().any(|a| matches!(a.as_str(), "--exact" | "--t2")),
     ) {
@@ -683,6 +682,8 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
         offload,
         extents,
         low_mem,
+        autotune,
+        recalibrate,
         loop_passes,
         dir,
         prompt,
