@@ -6,9 +6,9 @@ static inline bool t1_md_mm_finite(uint4 raw) {
            !any((as_type<ushort4>(raw.zw) & EXP) == EXP);
 }
 
-template <typename T, ushort EXP>
+template <typename QT, typename KVT, ushort EXP>
 [[kernel, max_total_threads_per_threadgroup(288)]] void t1_mla_dyadic_mm(
-    device const T* q [[buffer(0)]], device const T* kv [[buffer(1)]],
+    device const QT* q [[buffer(0)]], device const KVT* kv [[buffer(1)]],
     device const uint* route [[buffer(2)]], device float* partial [[buffer(3)]],
     device const RxMlaDyadic& params [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]
@@ -30,12 +30,12 @@ template <typename T, ushort EXP>
     partial += (row * p.splits + tg.y) * 516ul;
     const ulong row_step = ulong(p.splits) * 516ul;
 
-    alignas(16) threadgroup T slab[9][8u * 72u];
+    alignas(16) threadgroup KVT slab[9][8u * 72u];
     alignas(16) threadgroup float scores[2][9][64];
     alignas(16) threadgroup float probabilities[64];
     threadgroup float alpha[8];
     threadgroup uint poisoned[9];
-    threadgroup T* kst = slab[group];
+    threadgroup KVT* kst = slab[group];
     threadgroup float* qst = reinterpret_cast<threadgroup float*>(kst);
     simdgroup_float8x8 qt[8];
     uint bad_heads = 0;
@@ -71,7 +71,7 @@ template <typename T, ushort EXP>
             const uint nvalid = min(8u, count - start);
             uint4 a = 0, b = 0;
             if (fm < nvalid) {
-                device const T* at = kv + ulong(base + start + fm) * MD_WIDTH + piece * 8u;
+                device const KVT* at = kv + ulong(base + start + fm) * MD_WIDTH + piece * 8u;
                 a = *reinterpret_cast<device const uint4*>(at);
                 b = *reinterpret_cast<device const uint4*>(at + 32u);
                 if (!t1_md_mm_finite<EXP>(a) || !t1_md_mm_finite<EXP>(b)) {
@@ -83,7 +83,7 @@ template <typename T, ushort EXP>
             *reinterpret_cast<threadgroup uint4*>(kst + fm * 72u + piece * 8u + 32u) = b;
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
-            simdgroup_matrix<T, 8, 8> k[8];
+            simdgroup_matrix<KVT, 8, 8> k[8];
             #pragma unroll
             for (uint j = 0; j < 8; ++j) simdgroup_load(k[j], kst + j * 8u, 72u);
             simdgroup_float8x8 s0 = zero, s1 = zero;
@@ -147,9 +147,8 @@ template <typename T, ushort EXP>
         device float* dst = partial + fm * row_step + group * 64u + frag.y;
         #pragma unroll
         for (uint j = 0; j < 8; ++j) {
-            const float x = out[j].thread_elements()[0], y = out[j].thread_elements()[1];
-            if (!t1_md_finite(x) || !t1_md_finite(y)) bad_heads |= 1u << fm;
-            *reinterpret_cast<device float2*>(dst + j * 8u) = float2(x, y);
+            *reinterpret_cast<device float2*>(dst + j * 8u) =
+                float2(out[j].thread_elements()[0], out[j].thread_elements()[1]);
         }
     }
     const uint bad = simd_or(bad_heads);
@@ -168,12 +167,14 @@ template <typename T, ushort EXP>
     }
 }
 
-#define RX_MD_MM(TAG, T, EXP) \
+#define RX_MD_MM(TAG, QT, KVT, EXP) \
     template [[host_name("t1_mla_dyadic_mm_" #TAG)]] \
-    [[kernel]] void t1_mla_dyadic_mm<T, EXP>(device const T*, device const T*, device const uint*, \
+    [[kernel]] void t1_mla_dyadic_mm<QT, KVT, EXP>(device const QT*, device const KVT*, device const uint*, \
         device float*, device const RxMlaDyadic&, uint3, uint, uint);
-RX_MD_MM(f16, half, 0x7c00)
+RX_MD_MM(f16, half, half, 0x7c00)
+RX_MD_MM(f32_f16, float, half, 0x7c00)
 #ifdef RX_T1_BF16_SIMDGROUP
-RX_MD_MM(bf16, bfloat, 0x7f80)
+RX_MD_MM(bf16, bfloat, bfloat, 0x7f80)
+RX_MD_MM(f32_bf16, float, bfloat, 0x7f80)
 #endif
 #undef RX_MD_MM

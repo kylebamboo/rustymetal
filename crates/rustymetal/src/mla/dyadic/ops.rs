@@ -99,7 +99,6 @@ impl Shape {
         &self,
         caps: kernels::GpuCaps,
         pair: &str,
-        q_off: usize,
         kv_off: usize,
     ) -> Gather {
         // Apple9+ is the static cutover for native 16-bit gather. The M3 Ultra
@@ -107,8 +106,9 @@ impl Shape {
         // GLM-4.7-Flash at 32K, k=32. That shape gets 34 splits and 102 groups.
         let mma = caps.simdgroup_f16_f32
             && caps.simdgroup_bf16
-            && matches!(pair, "f16" | "bf16")
-            && [q_off, kv_off, self.kv_bs].iter().all(|n| n.is_multiple_of(8));
+            && matches!(pair, "f16" | "bf16" | "f32_f16" | "f32_bf16")
+            && kv_off.is_multiple_of(8)
+            && self.kv_bs.is_multiple_of(8);
         if mma {
             let heads = self.heads.div_ceil(8);
             let target = (MMA_TARGET_GROUPS / heads.saturating_mul(self.batch)).max(1);
@@ -174,7 +174,7 @@ pub(in crate::mla) fn encode(
 
     let route_pso = pipeline(ctx, format!("t1_mla_dyadic_route_{q}_h{}", p.tile), 128)?;
     let moment_pso = pipeline(ctx, "t1_mla_dyadic_moments", 128)?;
-    let gather = p.gather(ctx.caps, pair, inputs[0].offset(), inputs[1].offset());
+    let gather = p.gather(ctx.caps, pair, inputs[1].offset());
     let attend_pso = pipeline(ctx, &gather.name, gather.threads)?;
     let merge_pso = pipeline(ctx, format!("t1_mla_dyadic_merge_{q}"), 128)?;
     let keys = scratch_array(ctx, &[p.batch, p.tiles, p.blocks])?;
@@ -359,33 +359,32 @@ mod tests {
         };
         let apple9 = kernels::GpuCaps { simdgroup_f16_f32: true, simdgroup_bf16: true, ..Default::default() };
         let pre_apple9 = kernels::GpuCaps { simdgroup_bf16: false, ..apple9 };
-        for (pair, name) in [("f16", "t1_mla_dyadic_mm_f16"), ("bf16", "t1_mla_dyadic_mm_bf16")] {
-            let g = shape.gather(apple9, pair, 8, 16);
-            assert_eq!((g.name.as_str(), g.heads, g.splits, g.threads), (name, 3, 34, 288));
-            for (caps, q, kv) in [(pre_apple9, 0, 0), (apple9, 1, 0), (apple9, 0, 4)] {
-                let g = shape.gather(caps, pair, q, kv);
+        for pair in ["f16", "bf16", "f32_f16", "f32_bf16"] {
+            let g = shape.gather(apple9, pair, 16);
+            assert_eq!(g.name, format!("t1_mla_dyadic_mm_{pair}"));
+            assert_eq!((g.heads, g.splits, g.threads), (3, 34, 288));
+            for (caps, kv) in [(pre_apple9, 0), (apple9, 4)] {
+                let g = shape.gather(caps, pair, kv);
                 assert_eq!(g.name, format!("t1_mla_dyadic_attn_{pair}"));
                 assert_eq!((g.heads, g.splits, g.threads), (20, 4, 128));
             }
+            shape.kv_bs += 1;
+            assert_eq!(shape.gather(apple9, pair, 0).name, format!("t1_mla_dyadic_attn_{pair}"));
+            shape.kv_bs -= 1;
         }
         for (k, n) in [(2, 1), (3, 2), (8, 2), (9, 4)] {
             shape.k = k;
-            for dt in ["f32", "f32_f16", "f32_bf16"] {
-                let g = shape.gather(apple9, dt, 0, 0);
-                assert_eq!(g.name, format!("t1_mla_dyadic_attn_{dt}"));
-                assert_eq!(g.splits, n);
-                assert_eq!(g.threads, 128);
-            }
+            let g = shape.gather(apple9, "f32", 0);
+            assert_eq!(g.name, "t1_mla_dyadic_attn_f32");
+            assert_eq!(g.splits, n);
+            assert_eq!(g.threads, 128);
         }
-        shape.kv_bs += 1;
-        assert_eq!(shape.gather(apple9, "bf16", 0, 0).name, "t1_mla_dyadic_attn_bf16");
-        shape.kv_bs -= 1;
         shape.k = 32;
         shape.heads = 128;
-        let g = shape.gather(apple9, "bf16", 0, 0);
+        let g = shape.gather(apple9, "bf16", 0);
         assert_eq!((g.heads, g.splits), (16, 12));
         shape.batch = 16;
-        assert_eq!(shape.gather(apple9, "bf16", 0, 0).splits, 1);
+        assert_eq!(shape.gather(apple9, "bf16", 0).splits, 1);
     }
 
     #[test]

@@ -310,6 +310,55 @@ static inline float4 t1_md_load4(device const K* row, uint j, bool aligned) {
     return float4(t1_to_f32(row[d]), t1_to_f32(row[d + 1]), t1_to_f32(row[d + 2]), t1_to_f32(row[d + 3])); // lint: allow-scalar-cast (unaligned view)
 }
 
+struct RxMlaExactStripe {
+    RxMlaSparseAcc acc;
+    float anchor = t1_md_empty_peak();
+    float4 value[4] = {};
+    bool input_bad;
+};
+
+template <typename K>
+static inline void t1_md_exact_rows(
+    device const K* kv, device const uint* ids, threadgroup const float4* query,
+    threadgroup const RxMlaDyadic& p, uint lane, uint start, uint step, uint split,
+    bool aligned, thread RxMlaExactStripe& exact
+) {
+#pragma METAL fp math_mode(safe)
+    const uint tail = MD_SINK + p.blocks * MD_PAGE;
+    const uint anchors = split == 0 ? MD_SINK + p.rows - tail : 0u;
+    const uint chunk = (p.budget * MD_PAGE + p.splits - 1) / p.splits;
+    const uint first = split * chunk, end = min(first + chunk, p.budget * MD_PAGE);
+    for (uint i = start; i < anchors + end - first; i += step) {
+        const uint selected = first + i - anchors;
+        const uint r = i < MD_SINK && i < anchors ? i :
+            (i < anchors ? tail + i - MD_SINK : MD_SINK + ids[selected / MD_PAGE] * MD_PAGE + selected % MD_PAGE);
+        device const K* key = kv + ulong(r) * MD_WIDTH;
+        float dot_q = 0.0f;
+        float4 k[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const uint c = lane + j * 32u;
+            k[j] = t1_md_load4(key, c, aligned);
+            exact.input_bad |= !t1_md_finite4(k[j]);
+            dot_q += dot(k[j], query[c]);
+        }
+        if (lane < 16) {
+            const float4 rope = t1_md_load4(key, 128u + lane, aligned);
+            exact.input_bad |= !t1_md_finite4(rope);
+            dot_q += dot(rope, query[128u + lane]);
+        }
+        const float score = p.scale * simd_sum(dot_q);
+        if (!t1_md_finite(score)) {
+            exact.input_bad = true;
+            continue;
+        }
+        if (i < anchors) exact.anchor = max(exact.anchor, score);
+        const float2 f = exact.acc.factors(score, 1.0f);
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) exact.value[j] = fma(k[j], f.y, exact.value[j] * f.x);
+    }
+}
+
 template <typename Q, typename K>
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_attn(
     device const Q* q [[buffer(0)]], device const K* kv [[buffer(1)]],
@@ -321,11 +370,18 @@ template <typename Q, typename K>
     threadgroup RxMlaDyadic p;
     threadgroup float4 query[144], values[4][128], stats[4];
     threadgroup bool stripe_bad[4];
-    if (group == 0 && lane == 0) p = params;
+    const uint stripe = group * 32u + lane;
+    if (stripe == 0) p = params;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const ulong row = ulong(tg.z) * p.heads + tg.x;
     q += p.q_off + row * MD_WIDTH;
-    for (uint j = group * 32u + lane; j < 144; j += 128) query[j] = t1_md_load4(q, j, (p.q_off & 3ul) == 0);
+    RxMlaExactStripe exact;
+    exact.input_bad = false;
+    for (uint j = stripe; j < 144; j += 128) {
+        const float4 v = t1_md_load4(q, j, (p.q_off & 3ul) == 0);
+        query[j] = v;
+        exact.input_bad |= !t1_md_finite4(v);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const ulong kv_start = p.kv_off + ulong(tg.z) * p.kv_bs;
@@ -333,72 +389,50 @@ template <typename Q, typename K>
     const bool aligned = (kv_start & 3ul) == 0;
     const ulong tile_row = ulong(tg.z) * ((p.heads + p.tile - 1) / p.tile) + tg.x / p.tile;
     const device uint* ids = route + tile_row * p.budget;
-    const uint tail = MD_SINK + p.blocks * MD_PAGE;
-    const uint anchors = tg.y == 0 ? MD_SINK + p.rows - tail : 0u;
-    const uint chunk = (p.budget * MD_PAGE + p.splits - 1) / p.splits;
-    const uint first = tg.y * chunk, end = min(first + chunk, p.budget * MD_PAGE);
-    RxMlaSparseAcc a;
-    float anchor = t1_md_empty_peak();
-    float4 value[4] = {};
-    bool bad = false;
-    for (uint i = group; i < anchors + end - first; i += 4u) {
-        const uint exact = first + i - anchors;
-        const uint r = i < MD_SINK && i < anchors ? i :
-            (i < anchors ? tail + i - MD_SINK : MD_SINK + ids[exact / MD_PAGE] * MD_PAGE + exact % MD_PAGE);
-        device const K* key = kv + ulong(r) * MD_WIDTH;
-        float dot_q = 0.0f;
-        float4 k[4];
-        #pragma unroll
-        for (uint j = 0; j < 4; ++j) {
-            const uint c = lane + j * 32u;
-            k[j] = t1_md_load4(key, c, aligned);
-            bad |= !t1_md_finite4(k[j]);
-            dot_q += dot(k[j], query[c]);
-        }
-        if (lane < 16) {
-            const float4 rope = t1_md_load4(key, 128u + lane, aligned);
-            bad |= !t1_md_finite4(rope);
-            dot_q += dot(rope, query[128u + lane]);
-        }
-        const float score = p.scale * simd_sum(dot_q);
-        if (!t1_md_finite(score)) {
-            bad = true;
-            continue;
-        }
-        if (i < anchors) anchor = max(anchor, score);
-        const float2 f = a.factors(score, 1.0f);
-        #pragma unroll
-        for (uint j = 0; j < 4; ++j) value[j] = fma(k[j], f.y, value[j] * f.x);
-    }
-    for (uint j = 0; j < 4; ++j) {
-        bad |= !t1_md_finite4(value[j]);
-        values[group][lane + j * 32u] = value[j];
-    }
-    const bool group_bad = simd_any(bad);
-    if (lane == 0) stats[group] = float4(a.peak, a.weight, anchor, float(group_bad));
+    t1_md_exact_rows(kv, ids, query, p, lane, group, 4, tg.y, aligned, exact);
+    for (uint j = 0; j < 4; ++j) values[group][lane + j * 32u] = exact.value[j];
+    const bool group_bad = simd_any(exact.input_bad);
+    if (lane == 0) stats[group] = float4(exact.acc.peak, exact.acc.weight, exact.anchor, float(group_bad));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device float* part = partial + (row * p.splits + tg.y) * 516ul;
     const float peak = max(max(stats[0].x, stats[1].x), max(stats[2].x, stats[3].x));
+    const bool input_bad = stats[0].w || stats[1].w || stats[2].w || stats[3].w;
     float4 v = 0.0f;
     float weight = 0.0f;
-    const uint stripe = group * 32u + lane;
     for (uint i = 0; i < 4; ++i) {
         if (stats[i].y == 0.0f) continue;
         const float f = t1_md_decay(peak - stats[i].x);
-        v = fma(values[i][stripe], f, v);
+        if (f > 0.0f) v = fma(values[i][stripe], f, v);
         weight = fma(stats[i].y, f, weight);
     }
-    reinterpret_cast<device float4*>(part)[stripe] = v;
-    const bool nonfinite = simd_any(!t1_md_finite4(v));
-    if (lane == 0) stripe_bad[group] = nonfinite;
+
+    const bool overflow = simd_any(!t1_md_finite4(v));
+    if (lane == 0) stripe_bad[group] = overflow;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!input_bad && (stripe_bad[0] || stripe_bad[1] || stripe_bad[2] || stripe_bad[3])) {
+        // Regrouped finite rows can overflow before opposite signs cancel.
+        // Replay the split in the original sinks, tail, selected-page order.
+        if (group == 0) {
+            RxMlaExactStripe replay;
+            replay.input_bad = false;
+            t1_md_exact_rows(kv, ids, query, p, lane, 0, 1, tg.y, aligned, replay);
+            for (uint j = 0; j < 4; ++j) reinterpret_cast<device float4*>(part)[lane + j * 32u] = replay.value[j];
+            if (lane == 0) {
+                part[512] = replay.acc.peak;
+                part[513] = replay.acc.weight;
+                part[514] = replay.anchor;
+                part[515] = 0.0f;
+            }
+        }
+        return;
+    }
+    reinterpret_cast<device float4*>(part)[stripe] = v;
     if (stripe == 0) {
         part[512] = peak;
         part[513] = weight;
         part[514] = max(max(stats[0].z, stats[1].z), max(stats[2].z, stats[3].z));
-        const bool overflow = stripe_bad[0] || stripe_bad[1] || stripe_bad[2] || stripe_bad[3];
-        part[515] = overflow ? 1.0f : max(max(stats[0].w, stats[1].w), max(stats[2].w, stats[3].w));
+        part[515] = float(input_bad);
     }
 }
 
@@ -511,7 +545,8 @@ template <typename Q>
     float4 v = 0.0f;
     for (uint i = 0; i < p.splits; ++i) {
         const float f = split_scale[i];
-        if (f != 0.0f) v = fma(reinterpret_cast<device const float4*>(partial + i * 516u)[tid], f, v);
+        // Arithmetic overflow matters only if this split contributes to the numerator.
+        if (f > 0.0f) v = fma(reinterpret_cast<device const float4*>(partial + i * 516u)[tid], f, v);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < p.nodes; ++i) {

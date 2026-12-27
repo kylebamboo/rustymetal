@@ -451,11 +451,11 @@ fn mla_dyadic_metal_pipelines_have_no_spills_and_fit_threadgroup_memory() -> Res
     for pair in ["f32", "f16", "bf16", "f32_f16", "f32_bf16"] {
         names.push(format!("t1_mla_dyadic_attn_{pair}"));
     }
-    names.push("t1_mla_dyadic_mm_f16".into());
+    names.extend(["t1_mla_dyadic_mm_f16", "t1_mla_dyadic_mm_f32_f16"].map(str::to_owned));
     if ctx.caps.simdgroup_bf16 {
-        names.push("t1_mla_dyadic_mm_bf16".into());
+        names.extend(["t1_mla_dyadic_mm_bf16", "t1_mla_dyadic_mm_f32_bf16"].map(str::to_owned));
     }
-    assert_eq!(names.len(), if ctx.caps.simdgroup_bf16 { 22 } else { 21 });
+    assert_eq!(names.len(), if ctx.caps.simdgroup_bf16 { 24 } else { 22 });
     for name in names {
         let func = lib.function(&name)?;
         let flags = ctx.device.compute_pipeline_spill_flags(&func)?;

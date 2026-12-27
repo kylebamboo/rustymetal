@@ -230,29 +230,98 @@ fn mla_dyadic_nonfinite_exact_and_summary_inputs_produce_canonical_nan() -> Resu
 #[test]
 fn mla_dyadic_matrix_long_context_matches_cpu_and_repeats_bit_exactly() -> Result<()> {
     let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: false, nope: false };
-    for (heads, blocks, tail, dt, tolerance) in [
-        (20, 512, 7, Dtype::F16, 1e-3),
-        (20, 533, 64, Dtype::BF16, 1e-3),
-        (128, 512, 5, Dtype::BF16, 1e-3),
-        (128, 533, 3, Dtype::F32, 1e-4),
+    for (heads, blocks, tail, q_dt, kv_dt, tolerance) in [
+        (20, 512, 7, Dtype::F16, Dtype::F16, 1e-3),
+        (20, 533, 64, Dtype::BF16, Dtype::BF16, 1e-3),
+        (128, 512, 5, Dtype::BF16, Dtype::BF16, 1e-3),
+        (128, 533, 3, Dtype::F32, Dtype::F32, 1e-4),
+        (128, 533, 15, Dtype::F32, Dtype::F16, 1e-3),
+        (20, 512, 7, Dtype::F32, Dtype::BF16, 1e-3),
     ] {
         let rows = SINK + blocks * PAGE + tail;
-        let q = values(heads * WIDTH, 126);
+        let q = values(heads * WIDTH + 1, 126);
         let kv = values((rows + 3) * WIDTH, 727);
         let run = |dev| -> Result<(Array, Array)> {
-            let q = Array::from_slice(&q, &[1, heads, 1, WIDTH], dev)?.try_astype(dt)?;
+            let q = Array::from_slice(&q, &[q.len()], dev)?.try_astype(q_dt)?
+                .try_slice(0, 1, q.len())?.try_reshape(&[1, heads, 1, WIDTH])?;
+            assert_eq!(q.offset(), 1);
             let kv = Array::from_slice(&kv, &[1, 1, rows + 3, WIDTH], dev)?
-                .try_astype(dt)?
+                .try_astype(kv_dt)?
                 .try_slice(2, 0, rows)?;
             let packed = metadata(&kv, blocks, &rotary)?;
             Ok((build(&q, &kv, &packed, 32, 0.125)?, build(&q, &kv, &packed, 32, 0.125)?))
         };
         let (cpu, _) = run(Device::Cpu)?;
         let (gpu, replay) = run(Device::Gpu)?;
-        let label = format!("{heads} heads, {blocks} pages, {tail} tail rows, {dt:?}");
+        let label = format!("{heads} heads, {blocks} pages, {tail} tail rows, {q_dt:?}/{kv_dt:?}");
         assert_max_diff_le(&gpu.to_vec()?, &cpu.to_vec()?, tolerance, &label);
         assert_eq!(gpu.to_bits()?, replay.to_bits()?, "{label}");
     }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_zero_weight_split_ignores_bf16_numerator_overflow_but_propagates_input_poison() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: true };
+    let (heads, blocks) = (20, 3);
+    let rows = SINK + blocks * PAGE + 1;
+    let selected = SINK + 2 * PAGE;
+    let coeff = reference::tq4::sign_mask(0, 0, 0, false).map_err(Error::InvalidArgument)?;
+    let sign = if coeff & 1 == 0 { -1.0 } else { 1.0 };
+    let mut query = vec![0.0; WIDTH];
+    query[0] = sign;
+    let mut latent = vec![0.0; rows * WIDTH];
+    for row in latent[..SINK * WIDTH].as_chunks_mut::<WIDTH>().0 {
+        row[0] = 1024.0 * sign;
+    }
+    for row in latent[selected * WIDTH..(selected + PAGE) * WIDTH].as_chunks_mut::<WIDTH>().0 {
+        row[447] = f32::from_bits(0x7f000000); // 2^127, finite in BF16.
+    }
+    for q_dt in [Dtype::BF16, Dtype::F32] {
+        let run = |dev| -> Result<(Vec<f32>, Vec<u32>)> {
+            let q = Array::from_slice(&query.repeat(heads), &[1, heads, 1, WIDTH], dev)?.try_astype(q_dt)?;
+            let kv = Array::from_slice(&latent, &[1, 1, rows, WIDTH], dev)?.try_astype(Dtype::BF16)?;
+            let packed = metadata(&kv, blocks, &rotary)?;
+            if dev == Device::Cpu {
+                let coeff = packed[2].to_bits()?;
+                assert_eq!(route::select(&[route::sketch(&query, &coeff)], &packed[0].to_bits()?, 1), [2]);
+            }
+            let finite = build(&q, &kv, &packed, 1, 0.125)?.to_vec()?;
+            let mut poisoned = latent.clone();
+            // Keep the sealed sketch so the same zero-scaled split sees a non-finite input.
+            poisoned[selected * WIDTH + 447] = f32::INFINITY;
+            let kv = Array::from_slice(&poisoned, &[1, 1, rows, WIDTH], dev)?.try_astype(Dtype::BF16)?;
+            let bits = build(&q, &kv, &packed, 1, 0.125)?.to_bits()?;
+            Ok((finite, bits))
+        };
+        let (cpu, cpu_poison) = run(Device::Cpu)?;
+        let (gpu, gpu_poison) = run(Device::Gpu)?;
+        assert_max_diff_le(&gpu, &cpu, 1e-3, q_dt.name());
+        for (head, row) in gpu.as_chunks::<CONTENT>().0.iter().enumerate() {
+            assert_eq!(row[0], 1024.0 * sign, "head {head}");
+            assert_eq!(row[447].to_bits(), 0, "head {head}");
+        }
+        let nan = q_dt.canonical_nan().ok_or_else(|| Error::Internal("non-float test dtype".into()))?;
+        assert!(cpu_poison.iter().chain(&gpu_poison).all(|&v| v == nan));
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_scalar_replays_overflowing_simd_groups_in_exact_row_order() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: true };
+    let blocks = 2;
+    let rows = SINK + blocks * PAGE + 1;
+    let q = Array::from_slice(&[0.0; WIDTH], &[1, 1, 1, WIDTH], Device::Cpu)?;
+    let mut latent = vec![0.0; rows * WIDTH];
+    for (r, row) in latent[..SINK * WIDTH].as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+        row[447] = f32::from_bits(0x7e800000 | ((r as u32 & 1) << 31)); // Alternating ±2^126.
+    }
+    let kv = Array::from_slice(&latent, &[1, 1, rows, WIDTH], Device::Cpu)?;
+    let cpu = evaluate(Device::Cpu, &q, &kv, &rotary, blocks, 1)?.to_bits()?;
+    let gpu = evaluate(Device::Gpu, &q, &kv, &rotary, blocks, 1)?.to_bits()?;
+    assert_eq!(cpu, vec![0; CONTENT]);
+    assert_eq!(gpu, cpu);
     Ok(())
 }
 
