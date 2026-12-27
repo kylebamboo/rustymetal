@@ -567,8 +567,8 @@ fn cpu_reference_parallel_crossover() {
             candidates.retain(|&lanes| lanes <= rows.len.min(host_lanes));
             candidates.sort_unstable();
             candidates.dedup();
-            let mut times = vec![[Duration::ZERO; 7]; candidates.len()];
-            for rep in 0..7 {
+            let mut times: [_; 7] = std::array::from_fn(|_| vec![Duration::ZERO; candidates.len()]);
+            for (rep, sample) in times.iter_mut().enumerate() {
                 for step in 0..candidates.len() {
                     let j = (step + rep) % candidates.len();
                     let lanes = candidates[j];
@@ -578,15 +578,16 @@ fn cpu_reference_parallel_crossover() {
                     } else {
                         rows.try_parallel(lanes, || true).unwrap()
                     };
-                    times[j][rep] = start.elapsed();
+                    sample[j] = start.elapsed();
                     assert_eq!(actual, expected);
                 }
             }
-            for (lanes, times) in candidates.into_iter().zip(&mut times) {
+            for (j, lanes) in candidates.into_iter().enumerate() {
+                let mut samples = times.each_ref().map(|sample| sample[j]);
                 println!(
                     "{kind:?} {label} automatic={automatic} lanes={lanes} workers={} median_us={}",
                     lanes - 1,
-                    median(times).as_micros()
+                    median(&mut samples).as_micros()
                 );
             }
         }
