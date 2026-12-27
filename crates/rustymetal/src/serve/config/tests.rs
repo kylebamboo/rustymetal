@@ -606,7 +606,7 @@ fn paged_kv_models_config_matrix() {
         (r#""kv_quant":"tq-k3v2","cpu":true"#, "--paged-kv with sealed KV quantization requires --fast on GPU"),
     ] {
         let raw = format!(r#"{{"models":[{{"path":"/m/a.gguf","paged_kv":true,{fields}}}]}}"#);
-        let err = parse_router_config_json(&raw).err().expect("invalid paged model config");
+        let err = parse_router_config_json(&raw).expect_err("invalid paged model config");
         assert!(err.to_string().contains(want), "{fields}: {err}");
     }
 
