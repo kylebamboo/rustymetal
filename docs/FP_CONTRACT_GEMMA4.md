@@ -169,10 +169,14 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
      change the full-history result. T2 Flash slices at the 128-aligned start before wrap and uses
      the ring layout with absolute positions after wrap. Global slots retain full K/V, or use
      [sealed Block-H64 global KV](fp-contract/kvcache.md#sealed-block-h64-global-kv) when a sealed
-     `--kv-quant` mode (`tq4`, `tq-k4v2`, `tq-k3v2`, or `auto`) is selected (SWA donor rings stay
+     `--kv-quant` mode (`tq4`, `auto`, or — on independent-K/V `has_v_proj = true` checkpoints only —
+     `tq-k4v2` / `tq-k3v2`) is selected (SWA donor rings stay
      lossless 16-bit; batched `B > 1` falls back to per-slot forwards; `--kv-window`, non-sealed
      `--kv-quant`, and non-empty vision `img_spans` (`ERR_VISION_NONCAUSAL`, checked before append
-     in `gemma4/kv.rs`) stay refused). On Fast GPU `k_eq_v` global layers (`!has_v_proj`,
+     in `gemma4/kv.rs`) stay refused). When global layers share `K=V` (`!has_v_proj`),
+     `KvModelTopology` classifies them as `SharedKeQV`, so `resolve_kv_at_load` refuses explicit
+     2-bit value presets (`tq-k4v2`/`tq-k3v2`) fail-closed and `--kv-quant auto` uses
+     `solve_auto_kv_conservative` (`none` or `SealedTq4` only). On Fast GPU `k_eq_v` global layers (`!has_v_proj`,
      `attention_factor == 1.0`, empty `img_spans`, `dyadic_sparse == None`) with `KvQuant::SealedTq4`
      and H64-aligned proportional RoPE, donor and shared layers use the shared-plane sealed layout
      (`keqv::try_append` / `keqv::attend_donor`: `d + 2 * half` packed channels — `640` vs `1024` at

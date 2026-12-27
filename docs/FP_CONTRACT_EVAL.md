@@ -12,9 +12,14 @@ Rust <-> Python golden vectors for `rustymetal bench --eval [--share]` and `site
 1. **Timing phase vs. Eval phase separation:**
    - The `rustymetal bench` throughput timing phase (`pp512`, `hot_ttft_ms`, `tg64`, and optional
      long-context decode when `--ctx >= 32768`) defaults to `ExecMode::Fast` (Tier T1 hardware
-     `simdgroup_matrix`; T0 per chip+OS, not promised identical across GPU generations or batch shapes).
-     Passing `--exact` or `--t2` runs timing in `ExecMode::Exact` (Tier T2 `0-ULP GPU == CPU`).
-     `--no-tune-profile` resets timing to the [static T1 thresholds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
+     `simdgroup_matrix`; T0 per chip+OS, not promised identical across GPU generations or batch shapes)
+     with `--attn auto` (resolved via `serve::profile::resolve_attn_for_model` to `AttnImpl::Flash`
+     in `ExecMode::Fast` when supported, and `AttnImpl::Exact` in `--exact`/`--t2`/`--cpu` or on
+     non-Flash models). Passing `--exact` or `--t2` runs timing in `ExecMode::Exact` (Tier T2
+     `0-ULP GPU == CPU`). In `ExecMode::Fast`, timing applies a matching `tune_profile.json`
+     entry scoped to a `T1ThresholdsGuard` (`apply_bench_tune_profile`); `--no-tune-profile`,
+     `--exact`, `--t2`, and `--cpu` force [static T1 thresholds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact),
+     and the guard is dropped and re-bound to `T1Thresholds::DEFAULT` before the `--eval` phase.
      The timing execution mode is recorded in `engine.exec_mode` (`"fast"`, `"exact"`, or `"t2"`).
    - **All 4 `eval-v1` correctness gates MUST ALWAYS run in `ExecMode::Exact`** (Tier T2 `0-ULP GPU == CPU`,
      `AttnImpl::Exact`, `MatmulImpl::Exact`), strictly sequential (`batch = 1`, `tq = 1`, `mtp = 0`,

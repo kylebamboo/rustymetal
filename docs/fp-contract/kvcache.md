@@ -48,6 +48,31 @@ no external `--kv-window` or uniform model sliding window, and a 16-bit KV store
 `kvcache/tq4/load.rs` `supports_sealed`) support the three-region sealed format
 (`KvQuant::{SealedTq4, TqK4V2, TqK3V2}`; unresolved `KvQuant::Auto` is refused by
 `KvCache::for_model` until resolved once at load by `offload::cli::resolve_kv_at_load`).
+Load-time quantisation and sparse-routing admission (`offload/cli/kv_load.rs`) derive a
+structural [`KvModelTopology`](../../crates/rustymetal/src/kvcache/topology.rs) strictly from
+loaded tensors and layer hyperparameters (`KvSpanKind::{RecurrentState, SlidingWindow, FullGlobal}`,
+`KvPlaneCoupling::{IndependentKV, SharedKeQV, LatentMla}`, `has_trained_indexer`, and
+`GlobalKvBudget`; zero model-family string matching, enforced by `crates/policy/tests/policy.rs::no_model_names_in_kv_policy`):
+- Explicit 2-bit value presets (`tq-k4v2`, `tq-k3v2`) require `KvModelTopology::allows_v2b()`
+  (`global_kv_layers > 0` and every `FullGlobal` layer has `IndependentKV`), failing closed
+  otherwise (`"kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) is unsupported when global layers share K=V planes"`,
+  `"... on compressed MLA latent KV caches"`, or `"... requires global layers with independent K/V planes"`).
+- `--kv-quant auto` resolves to `none` when `!supports_sealed`, `slots == 0`, `has_latent_mla()`,
+  or `global_kv_layers == 0`. Otherwise, when `auto_kv_conservative()` holds
+  (`!allows_v2b()`, `has_trained_indexer()`, or `is_narrow_bottleneck()` where
+  `global_kv_layers > 0 && (global_kv_heads <= 12 || global_kv_dims <= 4_096)`), it calls
+  `preflight::autotune::solve_auto_kv_conservative` (keeping dense `none` when lightweight, else
+  `SealedTq4` if it fits, else dense `none` if dense fits, never auto-downgrading to 2-bit V);
+  wide independent-K/V topologies without trained indexers call `solve_auto_kv` (`none` ->
+  `tq-k4v2` -> `tq-k3v2`).
+- For non-classic-MLA models, `--kv-sparse-top-k` additionally requires
+  `topo.allows_unsupervised_sparse(top_k, sink_blocks, tail_blocks)` (`!has_trained_indexer() &&
+  !has_latent_mla()` and at least one layer not bypassing sparse routing, where `RecurrentState`
+  always bypasses, `FullGlobal` bypasses when `has_trained_indexer`, and `SlidingWindow(W)`
+  bypasses when `W / 64 <= top_k + sinks + tail`), refusing with
+  `"--kv-sparse-top-k requires a model supporting sealed KV"`. DeepSeek V4.1 CSA2 is classified as
+  `LatentMla` and refuses `--kv-window` / `--kv-quant` / `--kv-sparse-top-k` upfront via
+  `validate_csa2_kv_overrides`.
 Only full attention layers use the sealed format. SWA rings retain their lossless 16-bit store.
 The first 16 positions stay in the 16-bit sink plane (`SINK_ROWS = 16`). The middle region
 consists of irrevocable 64-token blocks (`SEAL_ROWS = 64`). The 80-row 16-bit tail
@@ -490,7 +515,8 @@ order. Context shift materialises those rows before rotating and replacing the c
 Looped `Glm5Next` models allocate
 `cache_slots = num_layers + (loop_cycles - 1) * (loop_end - loop_start)` logical KV slots (`106`
 for `78` physical layers with `26..54` looped twice): Prelude `0..26`, Pass 1 `26..54`, Pass 2
-`54..82`, Coda `82..106`. DSA in Pass 2 and later skips the indexer. Each pass reads the paired Pass-1
+`54..82`, Coda `82..106` (`Glm5Config::physical_layer_for_slot` maps each logical slot back to its
+physical layer in lockstep with `glm5::loop_core::exec_schedule`). DSA in Pass 2 and later skips the indexer. Each pass reads the paired Pass-1
 snapshot and appends its own latent rows via `KvCache::mla_append(slot)`. On persisted restore
 (`validate_hydrated_idx_cache`), each later-pass DSA slot must omit `idx_k` and `idx_pool`.
 A populated cache (`len > 0`) must provide `mla_kv` with shape

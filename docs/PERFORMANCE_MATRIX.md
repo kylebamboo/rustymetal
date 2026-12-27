@@ -86,7 +86,7 @@ Since `60688c44` attention is resolved like the K/V dtype: `scripts/bench_matrix
 (it was `flash`), the example resolves it after load to `flash` when `LlamaModel::low_mem_flash` holds and `exact`
 otherwise, and prints the resolved implementation on the `RESULT kind=load` line as `attn=<exact|flash>` (the JSON
 records `attn_resolved`). An explicit `--attn flash` on Qwen4 still fails closed with the QSA `Unsupported` error, and
-without `--attn` the example runs `exact`. The example also drops the `Gguf` handle right after `load_model_with`, so
+without `--attn` the example defaults to `auto`. The example also drops the `Gguf` handle right after `load_model_with`, so
 the file handle and header map are not held for the whole benchmark run.
 
 ## Baseline matrix (rustymetal `4c7528f`) and after rows (`071e971`)

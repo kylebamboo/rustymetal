@@ -17,8 +17,8 @@ Measured on Apple M3 Ultra (`rustymetal serve --slots 2 --ctx-size 32768`, ~13.5
    Structured decoding runs **up to 1.5× faster** than unconstrained prose. It constrains tokens to the [compiled JSON Schema subset](FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-mapping-and-fail-closed-json-schema--gbnf-subset). The output token limit can leave the JSON incomplete. `rustymetal` applies grammar bitmasks directly in unified memory with **0 extra GPU dispatches**, caches compiled schemas across turns and slots via a SHA-256 `GrammarCache`, prunes non-competitive Gumbel draws in `0-ULP`, and batches deterministic schema-forced token chains (`": "`, required keys, closing braces) in a single forward pass without evaluating `lm_head` at intermediate forced tokens.
 2. **Keep `--mtp=3` (default) on Qwen4 for JSON, tools, code, and normal chat (`temp <= 0.8`); pass `--no-mtp` only for ultra-high-temp prose or LoRA:**
    Qwen4's `blk.40` NextN/MTP head populates its 1-layer KV cache with zero prefill penalty (`430–454 tok/s`), coalesces verification state updates, and delivers **+39% to +67%** faster `0-ULP` lossless decoding (`56.3–64.6 tok/s` vs `38.7–40.6 tok/s`). Current serving treats `3` as a configured ceiling and adapts per request to acceptance, context length, and live concurrency. Requests with an active LoRA adapter skip MTP. [MTP serving policy](SERVE_REFERENCE.md#speculative-decoding)
-3. **Use `--attn flash` for long context on every model *except* Qwen4 (`qwen4exp`):**
-   Use `--attn flash` on Gemma 4, Inkling 2, Qwen2.5/3/3.5, Llama 3/4, Mixtral, and Phi-4 to eliminate `O(T^2)` attention score buffers. On **Qwen4**, leave the default `--attn exact`: Qwen4's lightning-indexer sparse attention (QSA) already restricts attention to a sparse block mask natively (and refuses `--attn flash`).
+3. **Leave `--attn auto` (the default) on `serve` (or pass `--attn flash` on `generate`):**
+   `serve` (and `bench`, `bench-{decode,prefill,long}`, `bench_matrix`, and `long-context`) now default to `--attn auto`: in `ExecMode::Fast`, `auto` automatically selects `flash` whenever the model and resolved KV config support it (`supports_flash_attention`, e.g. Gemma 4, Qwen2.5/3/3.5, Mixtral, Phi-4, standard GQA with `head_dim <= 512`) to eliminate `O(T^2)` attention score buffers, and automatically falls back to `exact` under `--exact`/`--t2`/`--cpu`/`--paged-kv` or on architectures whose attention path does not use Flash (Qwen4 QSA, DeepSeek2 / V4.1, GLM-5, NemoChonk, Inkling 2, gpt-oss, chunked-iRoPE Llama 4). Explicit `--attn exact` or `--attn flash` stays fail-closed. (In the historical `--exact`/T2 table above, `--attn flash` was passed explicitly.)
 4. **How to get sub-second (`0.38–0.69 s`) warm TTFT on Stateless vs Hybrid/Recurrent models:**
    - **Stateless KV models (`Gemma 4`, `Qwen2.5/3`, `Llama 3/4`, `Mistral`, `Mixtral`, `Phi-4`):** Zero prompt engineering needed — `RadixPrefixCache` rewinds or imports the exact longest common token prefix across slots at any arbitrary token boundary.
    - **Hybrid / recurrent / looped models (`Qwen4`, `Qwen3.5`, `Inkling 2`, `GLM-5`):** Because recurrent `GatedDeltaNet`, N-gram PLE conv, and looped states cannot be sliced arbitrarily mid-chunk without a checkpoint, place shared RAG documents, filings, or codebase context in the **`system` message** (or mark the boundary with Anthropic `cache_control: {"type": "ephemeral"}` / OpenAI `cache_prefix_tokens`). `rustymetal serve` automatically snapshots the exact recurrent + MTP state at that boundary (plus multi-turn/retry body anchors and learned common prefixes) so every follow-up query across any slot skips prefill in **`19–50 ms`**.
@@ -43,7 +43,7 @@ The first entry matching all eight flat key fields supplies a `t1_thresholds` ob
 | `macos_build`, `rustymetal_git_sha` | Current OS build and binary Git SHA. |
 | `topology_key` | Header-derived architecture and subkind, logical layer count, hidden width, minimum KV heads, maximum head dimension, and dominant weight class by bytes. |
 | `draft_key` | Inventory identity: `none`, `inline_mtp`, or `sidecar:<shortlist>` when a draft-head sidecar is attached to the inventory. |
-| `serve_profile` | Requested serving profile before cached settings apply. `generate` looks up `auto`. |
+| `serve_profile` | Requested serving profile before cached settings apply. `generate` and Fast `bench` timing look up `auto`. |
 
 Omitted threshold fields take their defaults. Known fields take unsigned integers within the
 [dispatch bounds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
@@ -57,7 +57,7 @@ invalidates the matching entry, including its T1 thresholds.
 | `kv_quant` | `none`, `tq4` | Explicit `--kv-quant`, `--kv-dtype`, or `--low-mem` take precedence. TQ4 resolves via `tq4_mode_for_model` (sealed `SealedTq4` on eligible architectures, else legacy `Tq4`), requires a compatible cache, and is skipped with MLA (DeepSeek2 / GLM-5), context shift, a KV window, active MTP, or an external draft. |
 | `slots` | `1..=4` | Explicit `--slots` (including `auto`) and `--low-mem` take precedence. Gemma 4 with PLE or KV sharing accepts a cached value of `1` only. |
 | `prefill_chunk` | `64`, `128`, `256`, `512`, `1024`, `2048` | Explicit `--prefill-chunk` and `--low-mem` take precedence. |
-| `attn` | `exact`, `flash` | Explicit `--attn` and `--low-mem` take precedence; `--paged-kv` (router `paged_kv: true`) skips cached `attn`. Flash requires model and resolved KV support. Router draft models inherit the target attention implementation where supported. |
+| `attn` | `exact`, `flash` | Explicit `--attn exact\|flash` (or JSON `"attn": "exact"\|"flash"`) and `--low-mem` take precedence (`--attn auto` / `"attn": "auto"` clears the explicit override so cached `attn` may still apply); `--paged-kv` (router `paged_kv: true`) skips cached `attn`. Flash requires model and resolved KV support. Draft models inherit the target attention implementation where supported. |
 | `profile` | `auto`, `interactive`, `code`, `desktop`, `team`, `batch` | Explicit `--profile` takes precedence. Cached entries also accept the legacy tune aliases described below. |
 | `pruned_draft_head` | `off`, `256`, `512`, `auto` | Explicit `--pruned-draft-head` takes precedence. Cached values require auto-MTP capability and are skipped with an external draft or TQ4-family KV. Enabled modes also require an RMVF table and MTP depth other than explicit or cached zero. |
 
@@ -211,12 +211,18 @@ to `Standard`, `Qwen35Hybrid`, `MiniCpm5`, `Gemma4`, `MuseGlimmer`, and `Inkling
 global attention layers and a supported global head dimension). MLA is ineligible. MTP or external drafting requires the explicit
 `SealedTq4 { supports_spec_verify: true }` capability and at most 16 verify rows.
 
-For `--kv-quant auto`, `solve_auto_kv` applies the same pool-budget and traffic thresholds once at
-model load (and in router admission via `ModelByteInventory::auto_kv_candidates`): ineligible and
-MLA models stay lossless (`none`); on sealed-capable models, dense KV stays `none` when its total
-residency is strictly below 75% of the pool budget and F16 decode KV traffic is strictly below 15%
-of model weight-read traffic; otherwise `solve_auto_kv` selects `tq-k4v2` if it fits the pool, else
-`tq-k3v2` if it fits, else fails closed (`preflight: sealed KV does not fit ...`).
+For `--kv-quant auto`, load-time resolution (`offload::cli::resolve_kv_at_load`) derives a
+structural [`KvModelTopology`](../crates/rustymetal/src/kvcache/topology.rs) from the loaded model
+(zero model-family string matching) and applies the same 75% pool-budget and 15% decode KV-traffic
+thresholds once at load: ineligible models, MLA caches, and zero-global-layer models stay lossless
+(`none`); on sealed-capable models, dense KV stays `none` when its total residency is strictly below
+75% of the pool budget and F16 decode KV traffic is strictly below 15% of model weight-read traffic;
+otherwise narrow-bottleneck (`global_kv_heads <= 12` or `global_kv_dims <= 4,096`), shared-`K=V`,
+or trained-indexer topologies use `solve_auto_kv_conservative` (selecting 4-bit `SealedTq4` if it
+fits, else dense `none` if dense fits, never auto-downgrading to 2-bit V), while wide independent-K/V
+topologies without trained indexers use `solve_auto_kv` (`tq-k4v2`, else `tq-k3v2`, else failing
+closed with `preflight: sealed KV does not fit ...`). Router pre-load admission estimates `auto`
+residency from headers via `ModelByteInventory::auto_kv_candidates` and `solve_auto_kv`.
 
 Prefill sizing tries `2048`, `1024`, `512`, `256`, `128`, and `64` in descending
 order, accounting for chunk scratch and the chunk-dependent SWA backing. An optional
