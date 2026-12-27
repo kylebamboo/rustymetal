@@ -84,7 +84,7 @@ advanced / research options:
   --wsp-coda-scale F               Coda-region scale for .safetensors --wsp-patch bundles (default: --wsp-scale)
   --wsp-mtp-scale F                MTP-region scale for .safetensors --wsp-patch bundles (default: --wsp-scale)
   --allow-routed-experts           Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when applying --wsp-patch
-  --attn exact|flash|auto          Attention kernel (default: auto; flash in Fast, exact in --exact/--cpu/--paged-kv)
+  --attn exact|flash|auto          Attention kernel (default: auto; flash in Fast when supported, exact in --exact/--cpu)
   --matmul exact|split-k           Dense matmul schedule (default: exact)
   --kv-dtype default|bf16|f16|f32  KV cache store dtype (default: bf16 on f32/GGUF models)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
@@ -93,7 +93,7 @@ advanced / research options:
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
-  --paged-kv                       Block-paged KV scheduler (--attn exact; dense, tq4, or tq-k8v4)
+  --paged-kv                       Block-paged KV scheduler (--attn auto|exact|flash, head_dim <= 512 for flash; dense, tq4, or tq-k8v4)
                                    Fast GPU also supports tq-k4v2, tq-k3v2, and sealed --kv-sparse-top-k
   --kv-spill-dir DIR               NVMe spill slab directory for tiered paged sealed KV (requires --paged-kv + sealed KV)
   --kv-gpu-pages N                 GPU-resident sealed page cap per layer >= 1 (requires --paged-kv + sealed KV)

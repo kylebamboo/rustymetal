@@ -891,15 +891,18 @@ Windowed `Tq4` / `TqK8V4` / sealed KV returns `ERR_SWA_WINDOW_SHIFT`. Sealed KV 
 execution returns `ERR_MODE` (`"paged sealed KV requires Fast GPU execution"`). Affine quantisation, unresolved `Auto`,
 a window, sinks, and a non-full model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse,
 DeepSeek2, Nanbeige, populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`
-for legacy paging. `attend_planes_with_views` supports `ExecMode::Fast` on
-GPU (dense via `FastKvAttentionPaged` below, and paged `Tq4`/`TqK8V4`/boundary-Q8 via the T1 paged path) and
-`ExecMode::Exact` (GPU or CPU); it refuses `AttnImpl::Flash` unless `ExecMode::Fast` on GPU
-(`"paged_kv: attention impl Flash is not supported (exact only)"`). `offload::cli::resolve_kv_at_load_for_paged`
+for legacy paging. `attend_planes_with_views` supports both `AttnImpl::Exact` and `AttnImpl::Flash`
+(with `D <= 512`, else `"paged_kv: --attn flash requires head_dim <= 512 (got {d})"`) across
+`ExecMode::Fast` on GPU (dense via `FastKvAttentionPaged` below, paged `Tq4`/`TqK8V4`/boundary-Q8 via the T1
+paged path, and sealed KV via the Fast sealed path) and `ExecMode::Exact` (GPU or CPU, dense via
+`Prim::FlashAttentionPaged` below and legacy `Tq4`/`TqK8V4` via `T2FlashPrefillDecoded` or
+`KvTq4AttentionPaged`). `offload::cli::resolve_kv_at_load_for_paged`
 with `paged_kv = true` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`. Fast GPU
 `tq4` resolves to `SealedTq4`; Exact and CPU keep legacy `tq4`. The sealed presets and
 `--kv-sparse-top-k` require Fast GPU. Legacy `tq4` and `tq-k8v4` honor `tq4_protect_boundaries`.
 `serve/paged.rs::validate_paged_kv_config` (re-exported by `serve/config.rs`) and
-`serve/paged.rs::validate_paged_kv_model` additionally refuse `--embeddings`, `--attn flash`, `--low-mem`,
+`serve/paged.rs::validate_paged_kv_model` additionally refuse `--embeddings`, `--attn flash` when
+`head_dim > 512` (`"paged_kv: --attn flash requires head_dim <= 512 (got {d})"`), `--low-mem`,
 `--context-shift`, `--slot-save-path`, `--cache-disk`, speculative flags (`--draft-*`, `--spec-ngram`,
 `--mtp > 0`, `--mtp-model`), `--mmproj`, residual steering, and bidirectional encoders;
 `serve/profile.rs::apply_resolved_knobs` skips cached tune-profile `attn` overrides when `paged_kv` is enabled.
