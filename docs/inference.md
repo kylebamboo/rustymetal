@@ -279,43 +279,53 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   slots with private tails ([Serving reference](SERVE_REFERENCE.md#shared-radix-kv-trunks)); passing
   `--paged-kv` on Fast GPU (default) or under `--exact` / `--t2` / `--cpu` with `--attn exact` runs
   `PagedKvPool`, CoW `PagedRadixCache`, and 2-tier LRU reclamation on eligible full-causal
-  `Standard | MiniCpm5` models (dense, `tq4`, or `tq-k8v4`; [Serving reference](SERVE_REFERENCE.md#overview--flags)).
-  The pool allocates fixed-size physical blocks `[num_blocks, Hkv, block_size, D]` per layer
-  (`KV_BLOCK_SIZE = 256`) with refcounted Copy-on-Write sharing across sequences. Each sequence is a
+  `Standard | MiniCpm5` models (dense, `tq4`, or `tq-k8v4` in 256-token blocks; Fast GPU also resolves
+  `tq4` to `SealedTq4` and supports `tq-k4v2`, `tq-k3v2`, and sealed `--kv-sparse-top-k` using a 16-token
+  lossless sink and 64-token sealed pages; [Serving reference](SERVE_REFERENCE.md#overview--flags)).
+  Legacy dense and TQ4 pools allocate fixed-size physical blocks `[num_blocks, Hkv, block_size, D]` per layer
+  (`KV_BLOCK_SIZE = 256`), while Fast GPU sealed pools allocate 64-token packed pages (`PAGE_TOKENS = 64`,
+  `D ∈ {64, 80, 128, 256, 512}`, padding `D = 80` to 128-channel codec storage) plus refcounted raw sinks
+  and active tails, with refcounted Copy-on-Write sharing across sequences. Each sequence is a
   `PagedSeq` (alias `SeqBlocks`) owning its blocks by RAII: `fork()` / `fork_prefix(n)` share blocks,
-  `truncate(new_len)` trims, `Drop` returns every block to the free list. Appending is a two-phase
+  `truncate(new_len)` trims (for sealed pools, direct forks and truncations inside previously sealed pages fail
+  with `ERR_REPLAY`, while radix reuse clamps to the sealed page boundary), `Drop` returns every block to the free list. Appending is a two-phase
   transaction, `pool.begin_append(&mut seq, t)` → `tx.write_layer(layer, &k_new, &v_new)` for every layer →
-  `tx.commit()`: CoW and tail blocks are allocated up front and written in place (`Prim::PagedKvCopyBlock` /
+  `tx.commit()` (for dense and legacy TQ4 pools; sealed pools require `PagedBatchWriteTx`): CoW and tail blocks are allocated up front and written in place (`Prim::PagedKvCopyBlock` /
   `Prim::PagedKvWrite`, no full-pool copy); dropping the transaction (or an allocation fault) frees only the
   newly allocated blocks and leaves `seq` and its siblings bit-identical; a commit refuses while external
   references to `k_pool` / `v_pool` are live. For multi-sequence steps, `pool.begin_batch_append(&mut seqs, counts)`
   returns a `PagedBatchWriteTx` (`PagedSeqView`, `SlotQkv`) that reserves CoW/tail blocks for all `B` sequences
   atomically, chains per-layer writes linearly and attends strictly off post-write planes in
-  `write_and_attend_layer`, and commits in one `eval` via `commit_with_roots`; `LlamaModel::forward_batch_tokens_paged`
+  `write_and_attend_layer` / `write_and_attend_pre_rope`, and commits in one `eval` via `commit_with_roots`; `LlamaModel::forward_batch_tokens_paged`
   wraps this as a single-graph paged forward bridge for `Standard | MiniCpm5` under both Fast GPU and Exact/CPU
   (0-ULP vs contiguous in Exact dense mode; 0-ULP GPU == CPU in Exact `Tq4`/`TqK8V4`). `pool.bucketed_bytes()` /
   `PagedKvPool::estimate_bucketed_bytes(_for_model)` report 16 KiB-bucketed pool + scratch bytes (including the
-  128 MiB TQ4 prefill scratch allowance on `Tq4`/`TqK8V4` pools). Attention reads through the block table with
+  128 MiB TQ4 prefill scratch allowance on legacy `Tq4`/`TqK8V4` pools, and packed/sparse pool plus live owned raw
+  bytes on sealed pools). Attention reads through the block table with
   `pool.try_attention_layer(layer, &seq, &q, scale, offset, AttnImpl::Exact)` (or `try_attention_layer_batch` and
-  the explicit-`ExecMode` `*_with_mode` variants over ragged sequences): under `ExecMode::Exact` or CPU, dense
+  the explicit-`ExecMode` `*_with_mode` variants over ragged sequences for dense and legacy TQ4 pools): under `ExecMode::Exact` or CPU, dense
   pools require `AttnImpl::Exact` (no silent fallback to `gather_layer`) and are 0-ULP
   `GPU == CPU == contiguous try_kv_attention` across dtypes, permuted block IDs, CoW forks and ragged batched
   decode (`B >= 1`); under `ExecMode::Fast` on GPU, dense pools dispatch to `Array::try_fast_kv_attention_paged`
   (`Prim::FastKvAttentionPaged`, split-K decode and half-staged `simdgroup_matrix` prefill for
-  `D ∈ {64, 128, 256, 512}`, falling back to exact paged attention on unsupported shapes/devices), and full-mode
-  `Tq4` / `TqK8V4` / boundary-Q8 pools use Fast paged split-K decode and 128 MiB-capped decoded T1 flash prefill.
-  Full-mode `Tq4` / `TqK8V4` is also eligible (`reference::tq4::check_head_dim`; at the pool API, `AttnImpl::Flash`
-  is refused unless `ExecMode::Fast` on GPU, while `serve --paged-kv` requires `--attn exact`, and
-  `offload::cli::resolve_kv_at_load_for_paged(..., true)` keeps legacy `Tq4`/`TqK8V4` without upgrading to sealed
-  KV while refusing `--kv-sparse-top-k` and other quant modes); Fast paged attention and paged TQ4 attention are
-  not claimed 0-ULP against Exact/contiguous attention.
-  `gather_layer` dequantises a Q8 `U32` plane and inverse-rotates a TQ4 plane, 0-ULP against that
-  decode-then-unrotate definition, not against the pre-quant activation. Windowed TQ4 returns
+  `D ∈ {64, 128, 256, 512}`, falling back to exact paged attention on unsupported shapes/devices), full-mode
+  legacy `Tq4` / `TqK8V4` / boundary-Q8 pools use Fast paged split-K decode and 128 MiB-capped decoded T1 flash prefill,
+  and sealed pools (`SealedTq4`, `TqK4V2`, `TqK3V2`) dispatch through `Prim::PagedSealedAttention` (with optional
+  dyadic sparse routing via `Prim::PagedDyadicHeader` / `PagedDyadicSign` / `PagedDyadicFold`).
+  At the pool API, `AttnImpl::Flash` is refused unless `ExecMode::Fast` on GPU, while `serve --paged-kv` requires
+  `--attn exact`; `offload::cli::resolve_kv_at_load_for_paged(..., true)` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`,
+  resolving Fast GPU `tq4` to `SealedTq4` and admitting sealed presets plus `--kv-sparse-top-k` on Fast GPU while keeping
+  legacy `Tq4` / `TqK8V4` (and refusing sealed presets and `--kv-sparse-top-k`) under Exact and CPU. Fast paged attention,
+  sealed paged attention, and paged TQ4 attention are not claimed 0-ULP against Exact/contiguous attention.
+  `gather_layer` dequantises a Q8 `U32` plane and inverse-rotates a legacy TQ4 plane (refused on sealed pools), 0-ULP against that
+  decode-then-unrotate definition, not against the pre-quant activation. Windowed TQ4 and sealed KV return
   `kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1`;
   Llama 4 returns `"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`.
-  Affine quantisation, sealed KV (`SealedTq4`, `TqK4V2`, `TqK3V2`), a window, sinks, recurrent state, and the same non-full models (sliding window,
+  Affine quantisation, unresolved `Auto`, a window, sinks, recurrent state, dynamic RoPE with paged sparse KV
+  (`"paged sparse KV does not support dynamic RoPE scaling"`), non-Fast or CPU sealed KV
+  (`"paged sealed KV requires Fast GPU execution"`), and the same non-full models (sliding window,
   per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, populated `mla_kv`)
-  stay refused (`"paged_kv: only full-mode non-quantised KV is supported"`, `"sealed KV is unavailable in paged pools"`, or the recurrent-state string).
+  stay refused (`"paged_kv: only full-mode non-quantised KV is supported"` or the mode/recurrent-state strings).
   Contract: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
 ```rust

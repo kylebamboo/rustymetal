@@ -26,8 +26,8 @@ go to that model.
 **With several `-m`:** every model gets a copy of the shared flags (`--slots N`, `--ctx-size`,
 `--prefill-chunk`, `--profile`, `--coop-prefill-chunk`, `--max-tokens`, chat-template flags,
 `--reasoning-format`, `--reasoning-cache-policy`, `--sort-tools`, `--no-arch-sampling-defaults`, `--temp`/`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`/`--pres-penalty`, `--kv-*`, `--mtp`, `--mtp-p-min`, `--mtp-min-accept`, `--pruned-draft-head`, `--pruned-draft-head-table`, `--rewind-slots`, `--rewind-budget-mib`, `--spec-ngram*`, `--spec-max-ctx`, `--draft-max/-min/-p-min`, `--lora*`,
-`--slot-save-path`, `--cache-disk*`, `--context-shift`, `--keep`, `--attn`, `--matmul`,
-`--f32-residual`, `--loop-passes`, `--exact`, `--cpu`). `--slot-save-path DIR` and `--cache-disk DIR` become
+`--slot-save-path`, `--cache-disk*`, `--context-shift`, `--keep`, `--paged-kv`, `--attn`, `--matmul`,
+`--f32-residual`, `--loop-passes`, `--fast`, `--exact`, `--t2`, `--cpu`). `--slot-save-path DIR` and `--cache-disk DIR` become
 `DIR/<alias>` per model. `--mtp-model`, `--draft-head`, `--draft-model`, `--wsp-patch`, the WSP scale flags, and `--allow-routed-experts` are refused at startup (also with a single
 `-m ALIAS=PATH`). Set `mtp_model`, `draft_head`, `draft_model`, `wsp_patch`, and `wsp_allow_routed_experts` in `--models-config`. Other refused flags include `--mmproj` (use `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`),
 `--image-min-tokens` / `--image-max-tokens` (use the

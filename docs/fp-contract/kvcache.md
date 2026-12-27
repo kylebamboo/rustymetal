@@ -799,8 +799,9 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   (giving distinct copies to every slot sharing a partial tail block with `refcount >= 2`) and new tail blocks
   across all `B >= 1` sequences atomically under one allocator lock, chains per-layer writes linearly
   (`pool[l] -> copy_block* -> write(0) -> ... -> write(B-1) = p_final`), attends strictly against `p_final`
-  via post-append views in `write_and_attend_layer` (batching all `Tq == 1` slots into one paged attention call
-  and dispatching `Tq > 1` slots individually, restoring slot order), checks in-place pool donation and
+  via post-append views in `write_and_attend_layer` / `write_and_attend_pre_rope` (batching all `Tq == 1` slots into one paged attention call
+  and dispatching `Tq > 1` slots individually, restoring slot order; sealed pools attend per slot through
+  `SealedPool::write` / `SealedPool::attend`), checks in-place pool donation and
   evaluates all roots and pending pool planes in one `eval` in `commit_with_roots` before releasing superseded
   CoW blocks, and releases only newly allocated CoW/tail blocks on uncommitted drop.
 - [`LlamaModel::forward_batch_tokens_paged`] drives `B >= 1` ragged sequences in one `[1, M_tot, hidden_size]`
@@ -808,14 +809,21 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible for
   `ArchId::Standard | ArchId::MiniCpm5` with `sliding_window == None`, `layer_attn == None`, no recurrent state,
   no Llama 4, no residual steering, and no multimodal projector, under `ExecMode::Exact` (GPU or CPU,
-  `AttnImpl::Exact` only) or `ExecMode::Fast` on GPU (dense or eligible `Tq4` / `TqK8V4`), preserving
+  `AttnImpl::Exact` only) or `ExecMode::Fast` on GPU (dense, legacy `Tq4` / `TqK8V4`, or sealed
+  `SealedTq4` / `TqK4V2` / `TqK3V2` with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}`), preserving
   `q_norm`/`k_norm`, `output_gate`, `attn_temp_scale`, and active LoRA adapters. Dense `Exact` matches
   contiguous `forward` / `forward_batch_tokens_selected` at **0-ULP (`to_bits()`)** on both GPU and CPU;
   `Tq4` / `TqK8V4` `Exact` is **0-ULP GPU == CPU**. On any error, `pool` and every `seq` stay rolled back to
   their pre-call state.
 - `PagedKvPool::bucketed_bytes` and `PagedKvPool::estimate_bucketed_bytes(_for_model)` report the 16 KiB
   page-bucketed (`alloc::bucket`) backing pool bytes plus score scratch, TQ4 boundary-Q8 gather temporary
-  allowance, and (for `Tq4` / `TqK8V4` pools) the `128 MiB` (`KV_PREFILL_SCRATCH`) prefill scratch allowance.
+  allowance, and (for legacy `Tq4` / `TqK8V4` pools) the `128 MiB` (`KV_PREFILL_SCRATCH`) prefill scratch allowance.
+  For sealed pools (`pool/attend.rs`), `bucketed_bytes()` reports `SealedPool::bytes()` (all packed K/V planes,
+  sparse headers/sketches, RoPE/mask config arrays, and live `owned_bytes()` of refcounted sinks, active tails,
+  and forests); `estimate_bucketed_bytes` reports `paged_sealed::seal_tx::estimate`, `estimate_bucketed_bytes_for_model`
+  adds `sparse_pool_estimate` when `dyadic_sparse` is set, and `serve/paged.rs::paged_raw_bytes` /
+  `estimate_path_paged_kv_bytes` separately reserve raw sinks, active tails, and sparse forests for
+  `2 * slots + radix_cap` entries (`radix_cap` defaulting to `(slots * 6).clamp(6, 16)`).
 
 **Serving scheduler integration (Slice 2B; `serve/paged.rs`, `serve/paged/{batch,radix,step}.rs`, `serve/config.rs`):**
 - `rustymetal serve --paged-kv` (router key `paged_kv`, default `false`) allocates one upfront
@@ -845,8 +853,10 @@ space: it is not a numerical bound and not 0-ULP versus the pre-quant activation
 
 Eligibility & mode guards (`pool.rs`, `pool/attend.rs`, `tq4/mod.rs`, `offload/cli/kv_load.rs`): a recurrent
 model returns `"paged_kv: model has recurrent state; paged KV is not supported"`. Any Llama 4 model returns
-`"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`. Windowed `Tq4` / `TqK8V4` returns
-`ERR_SWA_WINDOW_SHIFT`. Affine quantisation, unresolved `Auto`,
+`"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`. Paged sparse KV refuses dynamic RoPE
+scaling (`"paged sparse KV does not support dynamic RoPE scaling"`, `pool.rs`, `paged_sealed/dyadic_state.rs`).
+Windowed `Tq4` / `TqK8V4` / sealed KV returns `ERR_SWA_WINDOW_SHIFT`. Sealed KV under non-Fast or CPU
+execution returns `ERR_MODE` (`"paged sealed KV requires Fast GPU execution"`). Affine quantisation, unresolved `Auto`,
 a window, sinks, and a non-full model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse,
 DeepSeek2, Nanbeige, populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`
 for legacy paging. `attend_planes_with_views` supports `ExecMode::Fast` on
@@ -907,6 +917,29 @@ Other splits consume complete pages. Exact rows plus remaining summary mass
 equal the causal endpoint, with a maximum absolute downdate error below
 1e-3 against the Welford reference.
 
+Operators and guards (`array/prim.rs`, `kvcache/tq4/paged_sealed/{mod,ops,dyadic_state,seal_tx}.rs`,
+`eval/{cpu,gpu,profile}.rs`, `grad.rs`, `domains.rs`, `spillcheck.rs`):
+- **Primitives, shaders & profiler labels:** `Prim::PagedSealedAttention([u32; 15])` (profiler labels
+  `"t1_tq4_paged_sealed_sparse"` when `params[11] != 0`, else `"t1_tq4_paged_sealed_attend"`),
+  `Prim::PagedDyadicHeader`, `Prim::PagedDyadicSign`, and `Prim::PagedDyadicFold { start_block }`
+  dispatch to `paged_dyadic_route_t1.metal` and `flash_decode_paged_sealed_tq4_t1.metal` in
+  `Domain::SealedTq4Fast` (51 pipelines: 15 `t1_tq4_paged_dyadic_sign_d{64,80,128,256,512}_{f32,f16,bf16}`,
+  4 `t1_tq4_paged_dyadic_{score,route,fold,header}`, and 32
+  `t1_tq4_paged_sealed_{attend,sparse}_d{64,128,256,512}_{f16,bf16,f32_kvf16,f32_kvbf16}`), reusing
+  `t1_tq4_sealed_merge_d{64,128,256,512}_{f16,bf16,f32}` when `splits > 1`. All 51 pipelines are audited
+  by `spillcheck` (and standalone `spillcheck --paged-sealed`) for `0` register spills and
+  `staticThreadgroupMemoryLength <= 16 KiB`.
+- **Fail-closed guards:** `PagedKvPool::new_with_config` requires `Device::Gpu`, `Dtype::{F16, BF16}`,
+  `block_size == 64`, and `head_dim ∈ {64, 80, 128, 256, 512}`. All four primitives refuse CPU evaluation
+  with `ERR_MODE` (`"paged sealed KV requires Fast GPU execution"`) and autograd with
+  `"autodiff requires ExecMode::Exact (T2)"`. `ops::attend` validates finite non-negative `scale`,
+  `check_t1_logical_endpoint` (`u32::MAX - 1024`), threadgroup limits, and routing/split scratch against
+  `ctx.max_buffer_length`; `SealedPool::write` refuses `new_pages > 65,535`
+  (`"paged sealed KV exceeds 16 dyadic levels"`). Direct legacy pool APIs (`begin_append`,
+  `try_attention_layer_batch_with_mode`, `k_plane`/`v_plane`, `gather_layer_planes`) refuse sealed pools
+  in favor of `PagedBatchWriteTx`, and `validate_paged_kv_config` / `resolve_kv_at_load_for_paged` refuse
+  explicit `--[no-]kv-tq4-protect-boundaries` on effective sealed paged modes.
+
 ### Fast paged dense attention
 
 On Apple7 or newer (`ctx.caps.simdgroup_f16_f32`), Fast GPU paged full-causal
@@ -964,7 +997,9 @@ across `PagedBatchWriteTx` commits and drops), `rustymetal/tests/cli_suite/kv_lo
 `rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`, `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
 `rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs`, `serve/profile/tests.rs` (`paged_kv_blocks_tuned_flash_attn`),
 `eval/fast_attn_paged.rs` unit tests, `kernels/tests/tq4_t1.rs` (paged `T1PagedAttnParams`/`T1Tq4DecodeParams` `sizeof`,
-`ulong` `k_end`, canonical qNaN, `Tq = 16` paged decode), `kernels/src/bin/spillcheck.rs` (44 paged decode pipelines),
+`ulong` `k_end`, canonical qNaN, `Tq = 16` paged decode), `kernels/src/bin/spillcheck.rs` (44 paged decode pipelines
+plus 51 paged sealed/dyadic pipelines via `--paged-sealed` and `dyadic_spill_audit_has_zero_spills_and_fits_sram`),
+`kvcache/tq4/paged_sealed/{tests,neon_route}.rs`, `crates/metal/src/neon.rs` (`xor_popcount`),
 and the `kvcache::pool` unit tests in `kvcache/pool/tests.rs` (including `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings`).
 
 Slot and prompt-cache restore use the same stride-span limit as live arrays, including for
