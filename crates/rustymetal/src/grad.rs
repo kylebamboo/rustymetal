@@ -20,25 +20,32 @@
 //! do not evaluate inside `f`).
 
 use crate::array::{Prim, ReduceOp, ViewKind};
-use crate::{Array, AttnMask, BinaryOp, CompareOp, Dtype, Error, Result, UnaryOp};
+use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result, UnaryOp};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 type Id = *const crate::array::Node;
-type CustomRule = Box<dyn Fn(&Array, &HashSet<Id>) -> Result<Vec<Option<Array>>>>;
+type MultiRule = Box<dyn Fn(&[Option<Array>], &HashSet<Id>) -> Result<Vec<Option<Array>>>>;
 
 /// Maximum temporary `[g.size(), n]` scatter scratch in `Prim::GatherLast` VJP (512 MiB).
 const GATHER_LAST_VJP_MAX_BYTES: usize = 512 * 1024 * 1024;
 
-struct CustomVjp {
+struct CustomVjpGroup {
+    outputs: Vec<Id>,
     inputs: Vec<Array>,
-    rule: CustomRule,
+    rule: MultiRule,
+}
+
+#[derive(Default)]
+struct TraceFrame {
+    groups: Vec<CustomVjpGroup>,
+    by_out: HashMap<Id, usize>,
 }
 
 thread_local! {
     /// Scoped custom VJP registrations for the active `vjp` / `value_and_grad` forward trace(s).
     /// Empty outside `vjp` / `value_and_grad` so inference never stores anything.
-    static CUSTOM_STACK: RefCell<Vec<HashMap<Id, CustomVjp>>> = const { RefCell::new(vec![]) };
+    static CUSTOM_STACK: RefCell<Vec<TraceFrame>> = const { RefCell::new(vec![]) };
     /// Nesting depth of active `without_tracing` (`no_grad`) scopes on this thread.
     static NO_GRAD_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
@@ -63,13 +70,13 @@ impl TraceGuard {
     fn enter() -> Self {
         let depth = CUSTOM_STACK.with(|s| {
             let mut stack = s.borrow_mut();
-            stack.push(HashMap::new());
+            stack.push(TraceFrame::default());
             stack.len()
         });
         Self(depth)
     }
 
-    fn finish(self) -> HashMap<Id, CustomVjp> {
+    fn finish(self) -> TraceFrame {
         let map = CUSTOM_STACK.with(|s| s.borrow_mut().pop().unwrap_or_default());
         std::mem::forget(self);
         map
@@ -96,7 +103,28 @@ pub(crate) fn is_tracing() -> bool {
 
 #[cfg(test)]
 pub(crate) fn active_custom_vjp_count() -> usize {
-    CUSTOM_STACK.with(|s| s.borrow().last().map_or(0, HashMap::len))
+    CUSTOM_STACK.with(|s| s.borrow().last().map_or(0, |f| f.by_out.len()))
+}
+
+/// Register a multi-output custom reverse-mode VJP group over `inputs` during the active trace.
+pub(crate) fn register_custom_vjp_multi(
+    outs: &[Array],
+    inputs: Vec<Array>,
+    rule: impl Fn(&[Option<Array>], &HashSet<Id>) -> Result<Vec<Option<Array>>> + 'static,
+) {
+    if outs.is_empty() {
+        return;
+    }
+    CUSTOM_STACK.with(|s| {
+        if let Some(top) = s.borrow_mut().last_mut() {
+            let gid = top.groups.len();
+            let outputs: Vec<Id> = outs.iter().map(Array::ptr_id).collect();
+            for &id in &outputs {
+                top.by_out.insert(id, gid);
+            }
+            top.groups.push(CustomVjpGroup { outputs, inputs, rule: Box::new(rule) });
+        }
+    });
 }
 
 /// Register a checkpointed custom reverse-mode VJP rule for `out` over `inputs` during the active
@@ -106,10 +134,12 @@ pub(crate) fn register_custom_vjp(
     inputs: Vec<Array>,
     rule: impl Fn(&Array, &HashSet<Id>) -> Result<Vec<Option<Array>>> + 'static,
 ) {
-    CUSTOM_STACK.with(|s| {
-        if let Some(top) = s.borrow_mut().last_mut() {
-            top.insert(out.ptr_id(), CustomVjp { inputs, rule: Box::new(rule) });
-        }
+    register_custom_vjp_multi(std::slice::from_ref(out), inputs, move |gs, active| {
+        let g = gs
+            .first()
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::Internal("missing custom VJP cotangent".into()))?;
+        rule(g, active)
     });
 }
 
@@ -157,7 +187,7 @@ pub(crate) fn zeros(shape: &[usize], dtype: Dtype, device: crate::Device) -> Res
     constant(0.0, dtype, device)?.try_broadcast_to(shape)
 }
 
-fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &HashMap<Id, CustomVjp>) -> Result<Vec<Array>> {
+fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &TraceFrame) -> Result<Vec<Array>> {
     let primal_ids: HashSet<Id> = primals.iter().map(Array::ptr_id).collect();
     // deterministic post-order DFS from the outputs; stops at primals and evaluated leaves
     let mut order: Vec<Array> = vec![];
@@ -173,8 +203,8 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &Ha
         }
         let inputs = if primal_ids.contains(&a.ptr_id()) {
             None
-        } else if let Some(cv) = custom.get(&a.ptr_id()) {
-            Some(cv.inputs.clone())
+        } else if let Some(&gid) = custom.by_out.get(&a.ptr_id()) {
+            Some(custom.groups[gid].inputs.clone())
         } else {
             a.pending().map(|(_, i)| i)
         };
@@ -189,10 +219,14 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &Ha
     }
     // Nodes that depend on at least one primal (post-order: inputs precede consumers).
     let mut active: HashSet<Id> = HashSet::new();
+    let mut remaining = vec![0usize; custom.groups.len()];
     for node in &order {
         let id = node.ptr_id();
-        let dep = if let Some(cv) = custom.get(&id) {
-            cv.inputs.iter().any(|i| active.contains(&i.ptr_id()))
+        let dep = if let Some(&gid) = custom.by_out.get(&id) {
+            if !primal_ids.contains(&id) {
+                remaining[gid] += 1;
+            }
+            custom.groups[gid].inputs.iter().any(|i| active.contains(&i.ptr_id()))
         } else {
             node.pending().is_some_and(|(_, ins)| ins.iter().any(|i| active.contains(&i.ptr_id())))
         };
@@ -229,18 +263,25 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &Ha
         if primal_ids.contains(&node.ptr_id()) {
             continue;
         }
-        let Some(g) = grads.get(&node.ptr_id()).cloned() else { continue };
-        if let Some(cv) = custom.get(&node.ptr_id()) {
-            let contribs = (cv.rule)(&g, &active)?;
-            for (inp, c) in cv.inputs.iter().zip(contribs) {
-                if let Some(c) = c
-                    && inp.dtype().is_float()
-                {
-                    add(&mut grads, inp, c)?;
+        if let Some(&gid) = custom.by_out.get(&node.ptr_id()) {
+            remaining[gid] -= 1;
+            if remaining[gid] == 0 {
+                let grp = &custom.groups[gid];
+                let cots: Vec<Option<Array>> = grp.outputs.iter().map(|id| grads.get(id).cloned()).collect();
+                if cots.iter().any(Option::is_some) {
+                    let contribs = (grp.rule)(&cots, &active)?;
+                    for (inp, c) in grp.inputs.iter().zip(contribs) {
+                        if let Some(c) = c
+                            && inp.dtype().is_float()
+                        {
+                            add(&mut grads, inp, c)?;
+                        }
+                    }
                 }
             }
             continue;
         }
+        let Some(g) = grads.get(&node.ptr_id()).cloned() else { continue };
         let Some((prim, inputs)) = node.pending() else { continue }; // a leaf (evaluated)
         let contribs = rule(prim, node, &inputs, &g, &active)?;
         for (inp, c) in inputs.iter().zip(contribs) {
@@ -430,8 +471,11 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
                 }
             }
         }
-        Prim::GatherMatmul if node.dtype() != inputs[0].dtype() => {
-            return Err(Error::Unsupported("gradient of mixed-output gather_matmul_f32 (--f32-residual is inference only)".into()));
+        Prim::GatherMatmul
+            if node.dtype() != inputs[0].dtype()
+                && !(node.dtype() == Dtype::F32 && matches!(inputs[0].dtype(), Dtype::F16 | Dtype::BF16)) =>
+        {
+            return Err(Error::Unsupported("gradient of unsupported mixed-output gather_matmul".into()));
         }
         Prim::MoeCombine => {
             let (w, y) = (&inputs[0], &inputs[1]);
@@ -506,20 +550,35 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             let s = gy.try_sum_axes(&[-1], true)?;
             vec![Some(node.try_binary(&g.try_binary(&s, BinaryOp::Sub)?, BinaryOp::Mul)?)]
         }
-        Prim::RmsNorm { eps_bits } => rms_norm_vjp(&inputs[0], &inputs[1], f32::from_bits(eps_bits), g)?,
-        Prim::LayerNorm { eps_bits } => layer_norm_vjp(&inputs[0], &inputs[1], &inputs[2], f32::from_bits(eps_bits), g)?,
-        Prim::Matmul if node.dtype() != inputs[0].dtype() => {
-            return Err(Error::Unsupported("gradient of mixed-output matmul_f32 (--f32-residual is inference only)".into()));
-        }
+        Prim::RmsNorm { eps_bits } => crate::grad_attention::rms_norm_vjp(&inputs[0], &inputs[1], f32::from_bits(eps_bits), g)?,
+        Prim::LayerNorm { eps_bits } => crate::grad_attention::layer_norm_vjp(&inputs[0], &inputs[1], &inputs[2], f32::from_bits(eps_bits), g)?,
         Prim::Matmul => {
             let (a, b) = (&inputs[0], &inputs[1]);
+            let mixed = node.dtype() != a.dtype();
+            if mixed && !(node.dtype() == Dtype::F32 && matches!(a.dtype(), Dtype::F16 | Dtype::BF16)) {
+                return Err(Error::Unsupported("gradient of unsupported mixed-output matmul".into()));
+            }
             let swap = |x: &Array| -> Result<Array> {
                 let n = x.ndim();
                 let mut p: Vec<usize> = (0..n).collect();
                 p.swap(n - 2, n - 1);
                 x.try_transpose(&p)
             };
-            vec![Some(sum_to(g.try_matmul(&swap(b)?)?, a)?), Some(sum_to(swap(a)?.try_matmul(g)?, b)?)]
+            let da = if active.contains(&a.ptr_id()) {
+                let bt = swap(&if mixed { b.try_astype(Dtype::F32)? } else { b.clone() })?;
+                let raw = sum_to(g.try_matmul(&bt)?, a)?;
+                Some(if mixed { raw.try_astype(a.dtype())? } else { raw })
+            } else {
+                None
+            };
+            let db = if active.contains(&b.ptr_id()) {
+                let at = swap(&if mixed { a.try_astype(Dtype::F32)? } else { a.clone() })?;
+                let raw = sum_to(at.try_matmul(g)?, b)?;
+                Some(if mixed { raw.try_astype(b.dtype())? } else { raw })
+            } else {
+                None
+            };
+            vec![da, db]
         }
         Prim::QMatmul { group, bits } => {
             // y = x @ W^T with W = dequantize(...): dx = g @ W read directly from packed weights
@@ -618,80 +677,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
                 true,
             )?
         }
-        Prim::SwiGlu => swiglu_vjp(&inputs[0], &inputs[1], g)?,
+        Prim::SwiGlu => crate::grad_attention::swiglu_vjp(&inputs[0], &inputs[1], g)?,
     })
-}
-
-/// y = (x * r) * w with r = rsqrt(mean(x^2) + eps) per row (last axis); computed in f32.
-fn rms_norm_vjp(x: &Array, w: &Array, eps: f32, g: &Array) -> Result<Vec<Option<Array>>> {
-    let f = Dtype::F32;
-    let (x32, w32, g32) = (x.try_astype(f)?, w.try_astype(f)?, g.try_astype(f)?);
-    let dev = x.device();
-    let r = x32.try_binary(&x32, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?.try_binary(&constant(eps, f, dev)?, BinaryOp::Add)?.try_rsqrt()?;
-    let gw_ = g32.try_binary(&w32, BinaryOp::Mul)?; // g * w
-    // dx = r * (g w) - x * r^3 * mean(g w x)
-    let m = gw_.try_binary(&x32, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?;
-    let r3 = r.try_binary(&r, BinaryOp::Mul)?.try_binary(&r, BinaryOp::Mul)?;
-    let gx = r.try_binary(&gw_, BinaryOp::Mul)?.try_binary(&x32.try_binary(&r3, BinaryOp::Mul)?.try_binary(&m, BinaryOp::Mul)?, BinaryOp::Sub)?;
-    // dw = sum over rows of g * x * r
-    let gw = g32.try_binary(&x32.try_binary(&r, BinaryOp::Mul)?, BinaryOp::Mul)?.try_sum_to_shape(w.shape())?;
-    Ok(vec![Some(gx.try_astype(x.dtype())?), Some(gw.try_astype(w.dtype())?)])
-}
-
-/// y = xhat * w + b, xhat = (x - mean) * rsqrt(var + eps); computed in f32.
-fn layer_norm_vjp(x: &Array, w: &Array, b: &Array, eps: f32, g: &Array) -> Result<Vec<Option<Array>>> {
-    let f = Dtype::F32;
-    let (x32, w32, g32) = (x.try_astype(f)?, w.try_astype(f)?, g.try_astype(f)?);
-    let dev = x.device();
-    let mu = x32.try_mean_axes(&[-1], true)?;
-    let xc = x32.try_binary(&mu, BinaryOp::Sub)?;
-    let var = xc.try_binary(&xc, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?;
-    let r = var.try_binary(&constant(eps, f, dev)?, BinaryOp::Add)?.try_rsqrt()?;
-    let xhat = xc.try_binary(&r, BinaryOp::Mul)?;
-    let gxh = g32.try_binary(&w32, BinaryOp::Mul)?;
-    let t = gxh
-        .try_binary(&gxh.try_mean_axes(&[-1], true)?, BinaryOp::Sub)?
-        .try_binary(&xhat.try_binary(&gxh.try_binary(&xhat, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?, BinaryOp::Mul)?, BinaryOp::Sub)?;
-    let gx = r.try_binary(&t, BinaryOp::Mul)?;
-    let gw = g32.try_binary(&xhat, BinaryOp::Mul)?.try_sum_to_shape(w.shape())?;
-    let gb = g32.try_sum_to_shape(b.shape())?;
-    Ok(vec![Some(gx.try_astype(x.dtype())?), Some(gw.try_astype(w.dtype())?), Some(gb.try_astype(b.dtype())?)])
-}
-
-/// The graph that defines fused attention (docs/FP_CONTRACT.md): softmax((q @ k^T) * scale +
-/// mask) @ v with grouped-query broadcasting; bit-identical to `Array::attention`.
-pub(crate) fn unfused_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
-    let (b, h, tq, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
-    let (hkv, tk) = (k.shape()[1], k.shape()[2]);
-    let gq = h / hkv;
-    let (dt, dev) = (q.dtype(), q.device());
-    let q5 = q.try_reshape(&[b, hkv, gq, tq, d])?;
-    let k5 = k.try_reshape(&[b, hkv, 1, tk, d])?;
-    let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
-    let mut s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&constant(scale, dt, dev)?, BinaryOp::Mul)?;
-    if !matches!(mask, AttnMask::None) {
-        let m: Vec<f32> = (0..tq * tk).map(|e| if mask.visible(e / tk, e % tk).unwrap_or(false) { 0.0 } else { f32::NEG_INFINITY }).collect();
-        s = s.try_binary(&Array::from_slice(&m, &[tq, tk], dev)?.try_astype(dt)?, BinaryOp::Add)?;
-    }
-    s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
-}
-
-/// SwiGLU's derivative in f32, rounded once to each input's dtype (docs/FP_CONTRACT.md,
-/// autodiff): with `x = f32(gate)`, `e = exp(x * -1)`, `d = 1 + e`, `s = 1 / d`:
-/// `d up = g * (x / d)` and `d gate = ((g * f32(up)) * s) * (1 + x * (1 - s))`. Finite for
-/// every finite x: when e overflows, s = +0 and x / d = -0, where differentiating the
-/// defining graph multiplies 0 by e = inf.
-fn swiglu_vjp(gate: &Array, up: &Array, g: &Array) -> Result<Vec<Option<Array>>> {
-    let f = Dtype::F32;
-    let dev = gate.device();
-    let (x, u, gy) = (gate.try_astype(f)?, up.try_astype(f)?, g.try_astype(f)?);
-    let one = constant(1.0, f, dev)?;
-    let e = x.try_binary(&constant(-1.0, f, dev)?, BinaryOp::Mul)?.try_exp()?;
-    let d = one.try_binary(&e, BinaryOp::Add)?;
-    let s = one.try_binary(&d, BinaryOp::Div)?;
-    let du = gy.try_binary(&x.try_binary(&d, BinaryOp::Div)?, BinaryOp::Mul)?;
-    let ds = one.try_binary(&x.try_binary(&one.try_binary(&s, BinaryOp::Sub)?, BinaryOp::Mul)?, BinaryOp::Add)?;
-    let dx = gy.try_binary(&u, BinaryOp::Mul)?.try_binary(&s, BinaryOp::Mul)?.try_binary(&ds, BinaryOp::Mul)?;
-    Ok(vec![Some(dx.try_astype(gate.dtype())?), Some(du.try_astype(up.dtype())?)])
 }
 

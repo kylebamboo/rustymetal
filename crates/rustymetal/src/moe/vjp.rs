@@ -67,7 +67,12 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array, need_x: bool, need_w:
         Prim::GatherMatmul => {
             let dx = if need_x {
                 let wt = inputs[2].try_transpose(&[0, 2, 1])?;
-                Some(g.try_gather_matmul(&inputs[1], &wt)?)
+                if g.dtype() != inputs[0].dtype() {
+                    let wt32 = wt.try_astype(g.dtype())?;
+                    Some(g.try_gather_matmul(&inputs[1], &wt32)?.try_astype(inputs[0].dtype())?)
+                } else {
+                    Some(g.try_gather_matmul(&inputs[1], &wt)?)
+                }
             } else {
                 None
             };
@@ -141,6 +146,7 @@ fn gather_matmul_dw(x: &Array, idx: &Array, w: &Array, g: &Array) -> Result<Arra
     let nk = n.checked_mul(k).ok_or_else(|| invalid("gather_matmul VJP: weight size overflow".into()))?;
     let dev = g.device();
     let dt = w.dtype();
+    let calc_dt = if g.dtype() == Dtype::F32 && dt != Dtype::F32 { Dtype::F32 } else { dt };
     if rows == 0 || nk == 0 || e == 0 {
         return Array::scalar(0.0, dev)?.try_astype(dt)?.try_broadcast_to(&[e, n, k]);
     }
@@ -148,15 +154,16 @@ fn gather_matmul_dw(x: &Array, idx: &Array, w: &Array, g: &Array) -> Result<Arra
     let bm = if small { kernels::MatmulParams::SMALL_TILE_M } else { kernels::MatmulParams::TILE_M };
     let max_items = rows.div_ceil(bm).saturating_add(e).saturating_add(1);
     if max_items <= 65535 && u32::try_from(e).is_ok() && u32::try_from(n).is_ok() && u32::try_from(k).is_ok() {
-        let xg = if x.dtype() == dt { x.clone() } else { x.try_astype(dt)? };
-        let gg = if g.dtype() == dt { g.clone() } else { g.try_astype(dt)? };
-        return Array::op(
+        let xg = if x.dtype() == calc_dt { x.clone() } else { x.try_astype(calc_dt)? };
+        let gg = if g.dtype() == calc_dt { g.clone() } else { g.try_astype(calc_dt)? };
+        let raw = Array::op(
             Prim::GatherMatmulDw { e: e as u32 },
-            dt,
+            calc_dt,
             vec![e, n, k],
             dev,
             vec![xg, idx.try_contiguous()?, gg],
-        );
+        )?;
+        return if calc_dt == dt { Ok(raw) } else { raw.try_astype(dt) };
     }
     gather_matmul_dw_chunked(x, idx, w, g, dw_chunk_rows(e, nk))
 }
@@ -182,11 +189,14 @@ pub(crate) fn gather_matmul_dw_chunked(x: &Array, idx: &Array, w: &Array, g: &Ar
     }
     let dev = g.device();
     let dt = w.dtype();
+    let calc_dt = if g.dtype() == Dtype::F32 && dt != Dtype::F32 { Dtype::F32 } else { dt };
     if m == 0 || nk == 0 || e == 0 {
         return Array::scalar(0.0, dev)?.try_astype(dt)?.try_broadcast_to(&[e, n, k]);
     }
-    let gf = g.try_reshape(&[m, n, 1])?;
-    let xf = x.try_reshape(&[m, 1, k])?;
+    let g_cast = if g.dtype() == calc_dt { g.clone() } else { g.try_astype(calc_dt)? };
+    let x_cast = if x.dtype() == calc_dt { x.clone() } else { x.try_astype(calc_dt)? };
+    let gf = g_cast.try_reshape(&[m, n, 1])?;
+    let xf = x_cast.try_reshape(&[m, 1, k])?;
     let idx_f = idx.try_reshape(&[m])?;
     let mut acc = Array::scalar(0.0, dev)?.try_broadcast_to(&[e, nk])?;
     let mut start = 0usize;
@@ -197,7 +207,7 @@ pub(crate) fn gather_matmul_dw_chunked(x: &Array, idx: &Array, w: &Array, g: &Ar
         let xc = if start == 0 && end == m { xf.clone() } else { xf.try_slice(0, start, end)? };
         let ic = if start == 0 && end == m { idx_f.clone() } else { idx_f.try_slice(0, start, end)? };
         let outer = gc.try_binary(&xc, BinaryOp::Mul)?.try_reshape(&[c, nk])?;
-        let outer_f32 = if dt == Dtype::F32 { outer } else { outer.try_astype(Dtype::F32)? };
+        let outer_f32 = if calc_dt == Dtype::F32 { outer } else { outer.try_astype(Dtype::F32)? };
         acc = Array::try_scatter_add_rows(&acc, &ic, &outer_f32)?;
         start = end;
     }

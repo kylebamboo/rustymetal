@@ -305,6 +305,9 @@ impl RmStreamReader {
         device: Device,
     ) -> Result<Self> {
         let mut f = open_nofollow_regular(path)?;
+        // Set `F_NOCACHE` BEFORE SHA-256 verification so opening a multi-GiB stream never
+        // populates the OS page cache (`approved-spec.md` §8.1).
+        set_file_nocache(&f, true)?;
         let file_len = f
             .metadata()
             .map_err(|e| Error::Io(format!("extent: {}: {e}", path.display())))?
@@ -402,7 +405,6 @@ impl RmStreamReader {
             index.push(ChunkIndexEntry { file_offset, byte_len, n_tok, n_sup });
         }
 
-        set_file_nocache(&f, true)?;
         let b0 = Arc::new(Storage::from_host_mem(HostMem::zeroed(half_buf_bytes)?)?);
         let b1 = Arc::new(Storage::from_host_mem(HostMem::zeroed(half_buf_bytes)?)?);
         Ok(Self {
@@ -474,31 +476,71 @@ impl RmStreamReader {
         if got_idx != chunk_idx || n_tok != entry.n_tok as usize || n_sup != entry.n_sup as usize || tot != byte_len {
             return Err(corrupt_stream(&self.path, format!("chunk {chunk_idx} header mismatch")));
         }
-        let want_h_len = n_tok * (self.header.hc as usize) * (self.header.hidden_size as usize) * self.header.h_dtype.size();
-        if h_off != CHUNK_HEADER_ALIGN || h_len != want_h_len || h_off + h_len > byte_len {
-            return Err(corrupt_stream(&self.path, format!("chunk {chunk_idx} h_bytes out of bounds")));
+        let want_h_len = n_tok
+            .checked_mul(self.header.hc as usize)
+            .and_then(|v| v.checked_mul(self.header.hidden_size as usize))
+            .and_then(|v| v.checked_mul(self.header.h_dtype.size()))
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} h_bytes overflow")))?;
+        let h_end = h_off
+            .checked_add(h_len)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} h_end overflow")))?;
+        let tok_bytes = n_tok
+            .checked_mul(4)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} tok_bytes overflow")))?;
+        let sup_bytes = n_sup
+            .checked_mul(4)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} sup_bytes overflow")))?;
+        let rec_bytes = n_sup
+            .checked_mul(RMTC_REC_BYTES)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} rec_bytes overflow")))?;
+        let tok_end = tok_off
+            .checked_add(tok_bytes)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} tok_end overflow")))?;
+        let sup_end = sup_off
+            .checked_add(sup_bytes)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} sup_end overflow")))?;
+        let rec_end = rec_off
+            .checked_add(rec_bytes)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} rec_end overflow")))?;
+        if h_off != CHUNK_HEADER_ALIGN
+            || h_len != want_h_len
+            || h_end > tok_off
+            || tok_end > sup_off
+            || sup_end > rec_off
+            || rec_end > byte_len
+        {
+            return Err(corrupt_stream(&self.path, format!("chunk {chunk_idx} payload layout out of bounds")));
         }
-        let tok_end = tok_off.saturating_add(n_tok * 4);
-        let sup_end = sup_off.saturating_add(n_sup * 4);
-        let rec_end = rec_off.saturating_add(n_sup * RMTC_REC_BYTES);
-        if tok_end > byte_len || sup_end > byte_len || rec_end > byte_len {
-            return Err(corrupt_stream(&self.path, format!("chunk {chunk_idx} payload truncated")));
-        }
-        let meta_raw = st_mut.buffer().to_vec::<u8>(tok_off, byte_len - tok_off)?;
-        let tokens: Vec<u32> = meta_raw[..(n_tok * 4)]
+        let meta_len = byte_len
+            .checked_sub(tok_off)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} tok_off > byte_len")))?;
+        let meta_raw = st_mut.buffer().to_vec::<u8>(tok_off, meta_len)?;
+        let tokens: Vec<u32> = meta_raw[..tok_bytes]
             .as_chunks::<4>()
             .0
             .iter()
             .map(|c| u32::from_le_bytes(*c))
             .collect();
-        let sup_rel = sup_off - tok_off;
-        let sup_pos: Vec<u32> = meta_raw[sup_rel..sup_rel + n_sup * 4]
+        let sup_rel = sup_off
+            .checked_sub(tok_off)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} sup_off < tok_off")))?;
+        let sup_pos: Vec<u32> = meta_raw[sup_rel..sup_rel + sup_bytes]
             .as_chunks::<4>()
             .0
             .iter()
             .map(|c| u32::from_le_bytes(*c))
             .collect();
-        let rec_rel = rec_off - tok_off;
+        for (i, &pos) in sup_pos.iter().enumerate() {
+            if pos as usize >= n_tok || (i > 0 && pos <= sup_pos[i - 1]) {
+                return Err(corrupt_stream(
+                    &self.path,
+                    format!("chunk {chunk_idx} sup_pos[{i}] = {pos} not strictly ascending < {n_tok}"),
+                ));
+            }
+        }
+        let rec_rel = rec_off
+            .checked_sub(tok_off)
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} rec_off < tok_off")))?;
         let mut records = Vec::with_capacity(n_sup);
         for i in 0..n_sup {
             let r0 = rec_rel + i * RMTC_REC_BYTES;
@@ -533,12 +575,14 @@ impl RmStreamReader {
         let mut prev_ticket: Option<EvalTicket> = None;
         let mut cur = self.load_chunk(0)?;
         for c in 0..n {
-            let roots = on_chunk(cur)?;
-            let cur_ticket = if let Some(ref arrs) = roots {
-                let refs: Vec<&Array> = arrs.iter().collect();
-                Some(eval_submit(&refs)?)
-            } else {
-                None
+            let cur_ticket = {
+                let roots = on_chunk(cur)?;
+                if let Some(ref arrs) = roots {
+                    let refs: Vec<&Array> = arrs.iter().collect();
+                    Some(eval_submit(&refs)?)
+                } else {
+                    None
+                }
             };
             if let Some(t) = prev_ticket.take() {
                 t.wait()?;
@@ -552,6 +596,49 @@ impl RmStreamReader {
                 break;
             }
             prev_ticket = cur_ticket;
+        }
+        Ok(())
+    }
+
+    /// Pipelined stateful epoch driver: builds chunk `c`'s graph via `on_build`, submits it via
+    /// `eval_submit`, overlaps `pread` of chunk `c + 1` into the opposite half-buffer, then awaits
+    /// chunk `c`'s `EvalTicket` and calls `on_done` before building chunk `c + 1`.
+    pub fn stream_epoch_pipelined<C, S, FBuild, FDone>(
+        &mut self,
+        ctx: &mut C,
+        mut on_build: FBuild,
+        mut on_done: FDone,
+    ) -> Result<()>
+    where
+        FBuild: FnMut(&mut C, LoadedRmStreamChunk) -> Result<(Vec<Array>, S)>,
+        FDone: FnMut(&mut C, S) -> Result<()>,
+    {
+        let n = self.index.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let mut cur = self.load_chunk(0)?;
+        for c in 0..n {
+            let (ticket, state) = {
+                let (roots, st) = on_build(ctx, cur)?;
+                let refs: Vec<&Array> = roots.iter().collect();
+                let tk = if refs.is_empty() { None } else { Some(eval_submit(&refs)?) };
+                (tk, st)
+            };
+            let next_chunk = if c + 1 < n {
+                Some(self.load_chunk(c + 1)?)
+            } else {
+                None
+            };
+            if let Some(tk) = ticket {
+                tk.wait()?;
+            }
+            on_done(ctx, state)?;
+            if let Some(nc) = next_chunk {
+                cur = nc;
+            } else {
+                break;
+            }
         }
         Ok(())
     }

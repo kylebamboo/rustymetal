@@ -63,24 +63,42 @@ fn clone_linear(l: &Linear) -> Linear {
     }
 }
 
-/// Prepare ascending-token-ID teacher `ids [c, 64]` (`U32`) and `lp [c, 65]` (`F32`) arrays.
-fn prepare_teacher_chunk(records: &[RmtcRecord], dev: crate::Device) -> Result<(Array, Array)> {
+/// Prepare ascending-token-ID flat gather indices `flat_ids [c * 64]` (`r * vocab + id`, `U32`)
+/// and teacher `lp [c, 65]` (`F32`) arrays. Using flattened `TakeRows` (`[c * V, 1]` -> `[c, 64]`)
+/// keeps backward scatter scratch `O(c * V)` (`32 MiB` LFM2 / `128 MiB` Gemma 4 at `c = 128`)
+/// instead of `Prim::GatherLast`'s `O(c * 64 * V)` scratch (`2–8 GiB`).
+fn prepare_teacher_chunk(records: &[RmtcRecord], vocab: usize, dev: crate::Device) -> Result<(Array, Array)> {
     let c = records.len();
-    let mut ids_flat = Vec::with_capacity(c * RMTC_K_TOP);
+    let total_elems = c
+        .checked_mul(vocab)
+        .ok_or_else(|| Error::InvalidArgument("kl65_per_row_f32: c * vocab overflow".into()))?;
+    if u32::try_from(total_elems).is_err() {
+        return Err(Error::InvalidArgument(format!(
+            "kl65_per_row_f32: flattened logit size {total_elems} exceeds u32::MAX"
+        )));
+    }
+    let mut flat_ids = Vec::with_capacity(c * RMTC_K_TOP);
     let mut lp_flat = Vec::with_capacity(c * (RMTC_K_TOP + 1));
     let mut pairs = [(0u32, 0u16); RMTC_K_TOP];
-    for rec in records {
+    for (r, rec) in records.iter().enumerate() {
         for (slot, (&id, &lp)) in pairs.iter_mut().zip(rec.top_ids.iter().zip(&rec.top_logprobs_f16)) {
             *slot = (id, lp);
         }
         pairs.sort_unstable_by_key(|&(id, _)| id);
+        let row_base = r * vocab;
         for &(id, bits) in &pairs {
-            ids_flat.push(id);
+            let idx = id as usize;
+            if idx >= vocab {
+                return Err(Error::InvalidArgument(
+                    "extent cache-teacher: duplicate or out-of-range teacher token id".into(),
+                ));
+            }
+            flat_ids.push((row_base + idx) as u32);
             lp_flat.push(f16_to_f32(bits));
         }
         lp_flat.push(rec.log_p_tail);
     }
-    let ids = Array::from_indices(&ids_flat, &[c, RMTC_K_TOP], dev)?;
+    let ids = Array::from_indices(&flat_ids, &[c * RMTC_K_TOP], dev)?;
     let lp = Array::from_slice(&lp_flat, &[c, RMTC_K_TOP + 1], dev)?;
     Ok((ids, lp))
 }
@@ -88,7 +106,7 @@ fn prepare_teacher_chunk(records: &[RmtcRecord], dev: crate::Device) -> Result<(
 /// Per-row 65-way sparse KL (`F32 [c]`) from student logits `z [c, V]` (`F32`) and teacher records
 /// (`docs/FP_CONTRACT_EXTENT.md` §2). Does NOT clamp negative F32 training sums.
 pub fn kl65_per_row_f32(z_f32: &Array, records: &[RmtcRecord]) -> Result<Array> {
-    let &[c, _v] = z_f32.shape() else {
+    let &[c, v] = z_f32.shape() else {
         return Err(Error::InvalidArgument(format!(
             "kl65_per_row_f32 expects [C, V], got {:?}",
             z_f32.shape()
@@ -98,7 +116,7 @@ pub fn kl65_per_row_f32(z_f32: &Array, records: &[RmtcRecord]) -> Result<Array> 
         return Err(Error::InvalidArgument("extent step: no scored tokens".into()));
     }
     let dev = z_f32.device();
-    let (ids, lp) = prepare_teacher_chunk(records, dev)?;
+    let (flat_ids, lp) = prepare_teacher_chunk(records, v, dev)?;
     let log_p = lp.try_log_softmax(-1)?;
     let p = log_p.try_exp()?;
 
@@ -106,7 +124,10 @@ pub fn kl65_per_row_f32(z_f32: &Array, records: &[RmtcRecord]) -> Result<Array> 
     let one = Array::scalar(1.0, dev)?;
 
     let lse = z_f32.try_logsumexp(-1)?.try_reshape(&[c, 1])?;
-    let z_top = z_f32.try_gather_last(&ids)?;
+    let z_top = z_f32
+        .try_reshape(&[c * v, 1])?
+        .try_take_rows(&flat_ids)?
+        .try_reshape(&[c, RMTC_K_TOP])?;
     let log_q_top = z_top.try_binary(&lse, BinaryOp::Sub)?;
     let sum_q = log_q_top.try_exp()?.try_sum_axes(&[-1], true)?;
     let gap = one.try_binary(&sum_q, BinaryOp::Sub)?;

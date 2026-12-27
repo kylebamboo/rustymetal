@@ -15,17 +15,24 @@ use crate::{Array, BinaryOp, Device, Dtype, Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) fn flatten_trainable_masters_and_leaves(
+pub type FlattenedOpenLeaves = (Vec<Array>, Vec<Array>, Vec<Dtype>, Vec<f32>);
+
+/// Flatten trainable leaves into `(masters_f32, leaves, leaf_dtypes, wd_mults)`, applying the
+/// repository optimizer gauge rule (`wd_mult = 0.0` for 1D `router_b` & `down_exps_scale`,
+/// `1.0` for 2D/3D `router_w`/`gate`/`up`/`down`; `docs/FP_CONTRACT_EXTENT.md` §5).
+pub fn flatten_trainable_masters_and_leaves(
     layers: &BTreeMap<usize, OpenLayerParams>,
-) -> Result<(Vec<Array>, Vec<Array>, Vec<Dtype>)> {
+) -> Result<FlattenedOpenLeaves> {
     let mut masters = Vec::new();
     let mut leaves = Vec::new();
     let mut dtypes = Vec::new();
+    let mut wd_mults = Vec::new();
     for op in layers.values() {
         let mut lvs = Vec::new();
         op.push_trainable_leaves(&mut lvs);
         for lv in lvs {
             dtypes.push(lv.dtype());
+            wd_mults.push(if lv.ndim() <= 1 { 0.0_f32 } else { 1.0_f32 });
             masters.push(if lv.dtype() == Dtype::F32 {
                 lv.try_copy()?
             } else {
@@ -36,7 +43,7 @@ pub(super) fn flatten_trainable_masters_and_leaves(
     }
     let refs: Vec<&Array> = masters.iter().collect();
     crate::eval(&refs)?;
-    Ok((masters, leaves, dtypes))
+    Ok((masters, leaves, dtypes, wd_mults))
 }
 
 pub(super) fn rebuild_overlay_from_leaves(
@@ -113,6 +120,7 @@ pub(super) fn load_optim_safetensors(
     expected_count: usize,
     lr: f32,
     weight_decay: f32,
+    wd_mults: Vec<f32>,
     device: Device,
 ) -> Result<(AdamW, Vec<Array>)> {
     let st = match device {
@@ -130,16 +138,31 @@ pub(super) fn load_optim_safetensors(
     }
     let refs: Vec<&Array> = masters.iter().chain(&ms).chain(&vs).collect();
     crate::eval(&refs)?;
-    let opt = AdamW::from_state(t, ms, vs, lr, 0.9, 0.999, 1e-8, weight_decay, None, None)?;
+    let opt = AdamW::from_state(t, ms, vs, lr, 0.9, 0.999, 1e-8, weight_decay, None, Some(wd_mults))?;
     Ok((opt, masters))
 }
 
+/// Deferred lazy handles for one optimizer step, allowing `RmStreamReader::stream_epoch_pipelined`
+/// to overlap `eval_submit` of chunk `c` with `pread` of chunk `c + 1` before calling
+/// [`finalize_optim_step`].
+pub(super) struct PendingOptimStep {
+    pub(super) loss_val: Array,
+    pub(super) kl_arr: Array,
+    pub(super) mg_arr: Array,
+    pub(super) an_arr: Array,
+    pub(super) new_masters: Vec<Array>,
+    pub(super) new_leaves: Vec<Array>,
+    pub(super) lfm2_caps: Vec<(usize, usize, usize, Array)>,
+    pub(super) inp_tokens: Vec<u32>,
+    pub(super) sup_idx: Array,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_one_optim_step(
+pub(super) fn build_optim_step(
     model: &LlamaModel,
-    open_layers: &mut BTreeMap<usize, OpenLayerParams>,
-    masters: &mut Vec<Array>,
-    leaves: &mut Vec<Array>,
+    open_layers: &BTreeMap<usize, OpenLayerParams>,
+    masters: &[Array],
+    leaves: &[Array],
     leaf_dtypes: &[Dtype],
     opt: &mut AdamW,
     full_tokens: &[u32],
@@ -151,10 +174,24 @@ pub(super) fn run_one_optim_step(
     anchor_h: &[Array],
     anchor_routes: &[Vec<(Array, Array)>],
     opts: &ExtentStepOptions,
-) -> Result<(f32, f32, f32)> {
+) -> Result<(Vec<Array>, PendingOptimStep)> {
+    if full_tokens.len() < 2 || sup_pos.is_empty() {
+        return Err(Error::Format(
+            "extent: REFUSED: corrupt teacher cache: requires seq_len >= 2 and non-empty sup_pos".into(),
+        ));
+    }
+    let mut tgt_ids = Vec::with_capacity(sup_pos.len());
+    for &p in sup_pos {
+        let Some(&tok) = full_tokens.get(p as usize + 1) else {
+            return Err(Error::Format(format!(
+                "extent: REFUSED: corrupt teacher cache: sup_pos {p} + 1 out of range for seq_len {}",
+                full_tokens.len()
+            )));
+        };
+        tgt_ids.push(tok);
+    }
     let dev = model.device;
     let inp_tokens = &full_tokens[..full_tokens.len() - 1];
-    let tgt_ids: Vec<u32> = sup_pos.iter().map(|&p| full_tokens[p as usize + 1]).collect();
     let sup_idx = Array::from_indices(sup_pos, &[sup_pos.len()], dev)?;
     let template = open_layers.clone();
     let (kl_cell, mg_cell, an_cell, cap_idx_cell) = (
@@ -262,21 +299,49 @@ pub(super) fn run_one_optim_step(
     let mg_arr = mg_cell.into_inner().ok_or_else(|| Error::Internal("missing margin scalar".into()))?;
     let an_arr = an_cell.into_inner().ok_or_else(|| Error::Internal("missing anchor scalar".into()))?;
     let lfm2_caps = cap_idx_cell.into_inner();
-    let mut to_eval: Vec<&Array> = vec![&loss_val, &kl_arr, &mg_arr, &an_arr];
-    to_eval.extend(new_masters.iter());
-    to_eval.extend(new_leaves.iter());
+    let mut to_eval: Vec<Array> = Vec::with_capacity(4 + new_masters.len() + new_leaves.len() + lfm2_caps.len());
+    to_eval.push(loss_val.clone());
+    to_eval.push(kl_arr.clone());
+    to_eval.push(mg_arr.clone());
+    to_eval.push(an_arr.clone());
+    to_eval.extend(new_masters.iter().cloned());
+    to_eval.extend(new_leaves.iter().cloned());
     for (_, _, _, idx) in &lfm2_caps {
-        to_eval.push(idx);
+        to_eval.push(idx.clone());
     }
-    crate::eval(&to_eval)?;
+    Ok((
+        to_eval,
+        PendingOptimStep {
+            loss_val,
+            kl_arr,
+            mg_arr,
+            an_arr,
+            new_masters,
+            new_leaves,
+            lfm2_caps,
+            inp_tokens: inp_tokens.to_vec(),
+            sup_idx,
+        },
+    ))
+}
 
-    let tot_f = loss_val.to_vec()?.first().copied().unwrap_or(f32::NAN);
-    let kl_f = kl_arr.to_vec()?.first().copied().unwrap_or(f32::NAN);
-    let mg_f = mg_arr.to_vec()?.first().copied().unwrap_or(f32::NAN);
-    let an_f = an_arr.to_vec()?.first().copied().unwrap_or(f32::NAN);
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_optim_step(
+    model: &LlamaModel,
+    open_layers: &mut BTreeMap<usize, OpenLayerParams>,
+    masters: &mut Vec<Array>,
+    leaves: &mut Vec<Array>,
+    target_layers: &[usize],
+    pending: PendingOptimStep,
+) -> Result<(f32, f32, f32)> {
+    let dev = model.device;
+    let tot_f = pending.loss_val.to_vec()?.first().copied().unwrap_or(f32::NAN);
+    let kl_f = pending.kl_arr.to_vec()?.first().copied().unwrap_or(f32::NAN);
+    let mg_f = pending.mg_arr.to_vec()?.first().copied().unwrap_or(f32::NAN);
+    let an_f = pending.an_arr.to_vec()?.first().copied().unwrap_or(f32::NAN);
     if !tot_f.is_finite() || !kl_f.is_finite() || !mg_f.is_finite() || !an_f.is_finite() {
         let (h_chk, caps_chk, _) =
-            forward_with_extent_overlay(model, inp_tokens, h_start, open_layers, target_layers, false)?;
+            forward_with_extent_overlay(model, &pending.inp_tokens, None, open_layers, target_layers, false)?;
         for cap in &caps_chk {
             crate::eval(&[&cap.raw_logits_f32])?;
             if cap.raw_logits_f32.to_vec()?.iter().any(|v| !v.is_finite()) {
@@ -285,7 +350,7 @@ pub(super) fn run_one_optim_step(
                 ));
             }
         }
-        let h_sup_chk = model.norm_hidden_for_logits(&h_chk.try_take_rows(&sup_idx)?)?;
+        let h_sup_chk = model.norm_hidden_for_logits(&h_chk.try_take_rows(&pending.sup_idx)?)?;
         let logits_chk = model
             .head_post()
             .apply(&model.head_linear().forward(&h_sup_chk)?)?
@@ -298,19 +363,24 @@ pub(super) fn run_one_optim_step(
         }
         return Err(Error::InvalidArgument("extent step: non-finite loss".into()));
     }
+    for m in &pending.new_masters {
+        if m.to_vec()?.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidArgument("extent step: non-finite loss".into()));
+        }
+    }
 
-    *masters = new_masters;
-    *leaves = new_leaves;
+    *masters = pending.new_masters;
+    *leaves = pending.new_leaves;
     *open_layers = rebuild_overlay_from_leaves(open_layers, leaves)?;
 
     // Post-forward off-tape `exp_probs_b.extent` update on LFM2 (`ΔE > 1` updates; `ΔE == 1` pinned +0.0).
-    for (layer, e_core, top_k, idx) in lfm2_caps {
+    for (layer, e_core, top_k, idx) in pending.lfm2_caps {
         if let Some(op) = open_layers.get_mut(&layer)
             && let Some(ref epb) = op.exp_probs_b
         {
             let cur = epb.try_astype(Dtype::F32)?.to_vec()?;
             let routed = idx.to_bits()?;
-            let next_v = update_lfm2_exp_probs_b_host(&cur, &routed, e_core, top_k, inp_tokens.len())?;
+            let next_v = update_lfm2_exp_probs_b_host(&cur, &routed, e_core, top_k, pending.inp_tokens.len())?;
             let next_arr = Array::from_slice(&next_v, &[next_v.len()], dev)?;
             crate::eval(&[&next_arr])?;
             op.exp_probs_b = Some(next_arr);
@@ -318,6 +388,46 @@ pub(super) fn run_one_optim_step(
     }
 
     Ok((kl_f, mg_f, an_f))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_one_optim_step(
+    model: &LlamaModel,
+    open_layers: &mut BTreeMap<usize, OpenLayerParams>,
+    masters: &mut Vec<Array>,
+    leaves: &mut Vec<Array>,
+    leaf_dtypes: &[Dtype],
+    opt: &mut AdamW,
+    full_tokens: &[u32],
+    h_start: Option<(&Array, usize)>,
+    sup_pos: &[u32],
+    records: &[RmtcRecord],
+    target_layers: &[usize],
+    probe_tokens: &[Vec<u32>],
+    anchor_h: &[Array],
+    anchor_routes: &[Vec<(Array, Array)>],
+    opts: &ExtentStepOptions,
+) -> Result<(f32, f32, f32)> {
+    let (to_eval, pending) = build_optim_step(
+        model,
+        open_layers,
+        masters,
+        leaves,
+        leaf_dtypes,
+        opt,
+        full_tokens,
+        h_start,
+        sup_pos,
+        records,
+        target_layers,
+        probe_tokens,
+        anchor_h,
+        anchor_routes,
+        opts,
+    )?;
+    let refs: Vec<&Array> = to_eval.iter().collect();
+    crate::eval(&refs)?;
+    finalize_optim_step(model, open_layers, masters, leaves, target_layers, pending)
 }
 
 pub(super) fn array_raw_le_bytes(a: &Array) -> Result<Vec<u8>> {

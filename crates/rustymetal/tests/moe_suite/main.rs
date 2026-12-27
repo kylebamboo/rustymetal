@@ -9,6 +9,7 @@ pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 mod extent_s1a;
 mod extent_s1a_extra;
 mod extent_s1b_e2e;
+mod extent_s1b_gpu;
 mod extent_s1b_math;
 mod lora;
 mod lora_gguf;

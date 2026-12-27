@@ -5,9 +5,11 @@
 
 use crate::moe_synth::tmp_path::TmpPath;
 use rustymetal::extent::{
-    DEFAULT_HALF_BUF_BYTES, MARGIN_M, RMTC_FLAG_EXACT, RMTC_HEADER_BYTES, RMTC_K_TOP,
-    RMTC_REC_BYTES, RmStreamChunkInput, RmStreamReader, RmtcHeader, build_rmtc_records_from_logits,
-    check_cold_sealed_hits, combine_total_loss_f32, compute_chunk_max_tok, compute_log_p_tail_t0,
+    CoreDriftThresholds, DEFAULT_HALF_BUF_BYTES, EXIT_ERROR, EXIT_USAGE_OR_FP, MARGIN_M,
+    OpenLayerParams, RMTC_FLAG_EXACT, RMTC_HEADER_BYTES, RMTC_K_TOP, RMTC_REC_BYTES,
+    RmStreamChunkInput, RmStreamReader, RmtcHeader, build_rmtc_records_from_logits,
+    check_cold_sealed_hits, classify_error_exit_code, combine_total_loss_f32,
+    compute_chunk_max_tok, compute_log_p_tail_t0, flatten_trainable_masters_and_leaves,
     kl65_exam_t0, kl65_per_row_f32, lego_anchor_match_loss, lego_anchor_router_js_loss,
     lego_margin_loss, lfm2_open_router_bias_z0, median_f32_t0, prefix_stream_key, read_rmtc_file,
     update_lfm2_exp_probs_b_host, write_rmstream_file, write_rmtc_file,
@@ -198,7 +200,7 @@ fn extent_s1b_lego_margin_tie_break_relu0_anchor_and_combine_0ulp() {
     // Row 1 (relu(0)) & Row 2 (inactive): exact zero grad everywhere.
     assert!(gc_v[6..18].iter().all(|&x| x == 0.0), "relu(0) and inactive rows must have exact 0 grad: {:?}", &gc_v[6..18]);
 
-    // Anchor match + router JS + combine_total_loss_f32: GPU == CPU 0-ULP.
+    // Anchor match + router JS (incl. p==0 / q==0 slots) value AND backward: GPU == CPU 0-ULP.
     let hs = det_vals(4 * 8, 101, 1.0);
     let ha = det_vals(4 * 8, 202, 1.0);
     let idx_s = [0u32, 4, 1, 2, 0, 5, 2, 3];
@@ -209,24 +211,33 @@ fn extent_s1b_lego_margin_tie_break_relu0_anchor_and_combine_0ulp() {
     let run_anchor = |dev: Device| {
         let a_hs = Array::from_slice(&hs, &[4, 8], dev).unwrap();
         let a_ha = Array::from_slice(&ha, &[4, 8], dev).unwrap();
-        let l_m = lego_anchor_match_loss(&a_hs, &a_ha).unwrap();
-        let l_r = lego_anchor_router_js_loss(
-            &Array::from_indices(&idx_s, &[4, 2], dev).unwrap(),
-            &Array::from_slice(&w_s, &[4, 2], dev).unwrap(),
-            &Array::from_indices(&idx_a, &[4, 2], dev).unwrap(),
-            &Array::from_slice(&w_a, &[4, 2], dev).unwrap(),
-            6,
+        let a_idx_s = Array::from_indices(&idx_s, &[4, 2], dev).unwrap();
+        let a_ws = Array::from_slice(&w_s, &[4, 2], dev).unwrap();
+        let a_idx_a = Array::from_indices(&idx_a, &[4, 2], dev).unwrap();
+        let a_wa = Array::from_slice(&w_a, &[4, 2], dev).unwrap();
+        let (l_m, gm) = value_and_grad(|p| lego_anchor_match_loss(&p[0], &a_ha), &[a_hs]).unwrap();
+        let (l_r, gr) = value_and_grad(
+            |p| lego_anchor_router_js_loss(&a_idx_s, &p[0], &a_idx_a, &a_wa, 6),
+            &[a_ws],
         )
         .unwrap();
         let z = Array::scalar(0.25, dev).unwrap();
         let tot = combine_total_loss_f32(&z, &z, &z, &l_m, &l_r, 0.0625, 0.125, 0.125).unwrap();
-        rustymetal::eval(&[&l_m, &l_r, &tot]).unwrap();
-        (l_m.to_vec().unwrap()[0], l_r.to_vec().unwrap()[0], tot.to_vec().unwrap()[0])
+        rustymetal::eval(&[&l_m, &gm[0], &l_r, &gr[0], &tot]).unwrap();
+        (
+            l_m.to_vec().unwrap()[0],
+            bits(&gm[0].to_vec().unwrap()),
+            l_r.to_vec().unwrap()[0],
+            bits(&gr[0].to_vec().unwrap()),
+            tot.to_vec().unwrap()[0],
+        )
     };
-    let (mc0, rc0, tc0) = run_anchor(Device::Cpu);
-    let (mg0, rg0, tg0) = run_anchor(Device::Gpu);
+    let (mc0, gmc, rc0, grc, tc0) = run_anchor(Device::Cpu);
+    let (mg0, gmg, rg0, grg, tg0) = run_anchor(Device::Gpu);
     assert_eq!(mc0.to_bits(), mg0.to_bits(), "anchor match GPU != CPU");
+    assert_eq!(gmc, gmg, "anchor match grad GPU != CPU");
     assert_eq!(rc0.to_bits(), rg0.to_bits(), "anchor router JS GPU != CPU");
+    assert_eq!(grc, grg, "anchor router JS grad GPU != CPU");
     assert_eq!(tc0.to_bits(), tg0.to_bits(), "combine_total_loss GPU != CPU");
     assert!(mc0 > 0.0 && rc0 > 0.0);
 }
@@ -306,6 +317,46 @@ fn extent_s1b_split_experts_custom_vjp_oob_nan_safe_0ulp_and_fd() {
         let fd = (eval_dot(&x_vals, &wp) - eval_dot(&x_vals, &wm)) / (2.0 * eps);
         assert!((fd - dwbc[i]).abs() < 2e-3, "dW_B[{i}] analytic={} fd={fd}", dwbc[i]);
     }
+    // BF16 SplitExperts `dW_B` + F32-residual mixed-output `gather_matmul_f32` VJP: GPU == CPU 0-ULP.
+    let run_bf16 = |dev: Device, f32_res: bool| {
+        let mut x = Array::from_slice(&x_vals, &[t, top_k, d], dev).unwrap();
+        if !f32_res {
+            x = x.try_astype(Dtype::BF16).unwrap();
+        }
+        let w_a = Array::from_slice(&w_a_vals, &[e_core, n_out, d], dev).unwrap().try_astype(Dtype::BF16).unwrap();
+        let w_b = Array::from_slice(&w_b_vals, &[delta_e, n_out, d], dev).unwrap().try_astype(Dtype::BF16).unwrap();
+        let idx = Array::from_indices(&idx_vals, &[t, top_k], dev).unwrap();
+        let mut g = Array::from_slice(&g_vals, &[t, top_k, n_out], dev).unwrap();
+        if !f32_res {
+            g = g.try_astype(Dtype::BF16).unwrap();
+        }
+        let (ys, gs) = vjp(
+            |p| {
+                let sp = SplitExperts::new(
+                    Experts::Dense { w: w_a.clone() },
+                    Experts::Dense { w: p[1].clone() },
+                    dev,
+                )?;
+                Ok(vec![sp.forward_with(&p[0], &idx, MatmulImpl::Exact)?])
+            },
+            &[x, w_b],
+            &[g],
+        )
+        .unwrap();
+        rustymetal::eval(&[&ys[0], &gs[0], &gs[1]]).unwrap();
+        (
+            ys[0].try_astype(Dtype::F32).unwrap().to_bits().unwrap(),
+            gs[0].try_astype(Dtype::F32).unwrap().to_bits().unwrap(),
+            gs[1].try_astype(Dtype::F32).unwrap().to_bits().unwrap(),
+        )
+    };
+    for f32_res in [false, true] {
+        let (yc_b, dxc_b, dwbc_b) = run_bf16(Device::Cpu, f32_res);
+        let (yg_b, dxg_b, dwbg_b) = run_bf16(Device::Gpu, f32_res);
+        assert_eq!(yc_b, yg_b, "BF16 SplitExperts forward f32_res={f32_res} GPU != CPU");
+        assert_eq!(dxc_b, dxg_b, "BF16 SplitExperts dx f32_res={f32_res} GPU != CPU");
+        assert_eq!(dwbc_b, dwbg_b, "BF16 SplitExperts dW_B f32_res={f32_res} GPU != CPU");
+    }
 }
 
 #[test]
@@ -357,17 +408,38 @@ fn extent_s1b_rmtc_roundtrip_t0_tail_and_corruption_refusals() {
     let err_nf = compute_log_p_tail_t0(&ids, &bad_lp, 96).unwrap_err().to_string();
     assert!(err_nf.contains("extent cache-teacher: non-finite top-64 mass"), "{err_nf}");
 
-    // Corrupt magic, SHA-256 tamper, truncation, and tampered log_p_tail refusals.
+    // Corrupt magic, SHA-256 tamper, truncation, valid-SHA tampered log_p_tail, and bad sup_pos/seq_len.
     let raw = std::fs::read(&path).unwrap();
-    for (name, mutated) in [
-        ("bad_magic.rmtc", { let mut b = raw.clone(); b[0] = b'X'; b }),
-        ("bad_sha.rmtc", { let mut b = raw.clone(); let last = b.len() - 1; b[last] ^= 0xff; b }),
-        ("trunc.rmtc", raw[..raw.len() - 10].to_vec()),
+    let rehash = |mut b: Vec<u8>| -> Vec<u8> {
+        let n = b.len();
+        let sha = rustymetal::sha256::sha256(&b[..n - 32]);
+        b[n - 32..].copy_from_slice(&sha);
+        b
+    };
+    let tail_tamper = {
+        let mut b = raw.clone();
+        // Record 0 starts at 160 + 24 (tokens) + 16 (sup_pos) = 200; log_p_tail is at +388..392.
+        let bad_tail = (-9.0_f32).to_le_bytes();
+        b[200 + 388..200 + 392].copy_from_slice(&bad_tail);
+        rehash(b)
+    };
+    let sup_last_tamper = {
+        let mut b = raw.clone();
+        // sup_pos[3] at 160 + 24 + 12 = 196; set to seq_len - 1 = 4 (illegal for next-token target).
+        b[196..200].copy_from_slice(&4u32.to_le_bytes());
+        rehash(b)
+    };
+    for (name, mutated, needle) in [
+        ("bad_magic.rmtc", { let mut b = raw.clone(); b[0] = b'X'; b }, "extent: REFUSED: corrupt teacher cache"),
+        ("bad_sha.rmtc", { let mut b = raw.clone(); let last = b.len() - 1; b[last] ^= 0xff; b }, "extent: REFUSED: corrupt teacher cache"),
+        ("trunc.rmtc", raw[..raw.len() - 10].to_vec(), "extent: REFUSED: corrupt teacher cache"),
+        ("tamper_tail_valid_sha.rmtc", tail_tamper, "log_p_tail bit mismatch"),
+        ("sup_eq_seq_minus_1.rmtc", sup_last_tamper, "extent: REFUSED: corrupt teacher cache"),
     ] {
         let p = dir.join(name);
         std::fs::write(&p, mutated).unwrap();
         let e = read_rmtc_file(&p, Some(&core_fp), Some(&doc_sha), Some(&tok_sha)).unwrap_err().to_string();
-        assert!(e.contains("extent: REFUSED: corrupt teacher cache"), "{name}: {e}");
+        assert!(e.contains(needle), "{name}: expected {needle:?} in {e}");
     }
 }
 
@@ -406,17 +478,19 @@ fn extent_s1b_rmstream_double_buffer_clamp_and_cold_elision() {
     )
     .unwrap();
     let spath = dir.join("s.rmts");
-    let mut reader = RmStreamReader::open(&spath, Some(&core_fp), Some(&skey), 1 << 20, Device::Cpu).unwrap();
-    let mut seen_chunks = 0usize;
-    reader
-        .stream_epoch(|view| {
-            assert_eq!(view.h.shape(), &[1, 3, d]);
-            let y = view.h.try_binary(&Array::scalar(1.0, Device::Cpu)?, rustymetal::BinaryOp::Add)?;
-            seen_chunks += 1;
-            Ok(Some(vec![y]))
-        })
-        .unwrap();
-    assert_eq!(seen_chunks, 3);
+    for dev in [Device::Cpu, Device::Gpu] {
+        let mut reader = RmStreamReader::open(&spath, Some(&core_fp), Some(&skey), 1 << 20, dev).unwrap();
+        let mut seen_chunks = 0usize;
+        reader
+            .stream_epoch(|view| {
+                assert_eq!(view.h.shape(), &[1, 3, d]);
+                let y = view.h.try_binary(&Array::scalar(1.0, dev)?, rustymetal::BinaryOp::Add)?;
+                seen_chunks += 1;
+                Ok(Some(vec![y]))
+            })
+            .unwrap();
+        assert_eq!(seen_chunks, 3, "stream_epoch {dev:?}");
+    }
 
     // Tampered RMSTREAM refused with verbatim §8.4 string.
     let mut bad = std::fs::read(&spath).unwrap();
@@ -534,4 +608,127 @@ fn extent_s1b_router_init_lfm2_epb_and_reference_t0_guards() {
     assert!((tv - 0.5).abs() < 1e-12);
     assert!((jaccard - (1.0 / 3.0)).abs() < 1e-12);
     assert!(js > 0.0 && js.is_finite());
+}
+
+#[test]
+fn extent_s1b_large_vocab_kl65_vjp_topk_v8192_exit_codes_and_wd_mult() {
+    // 1. V = 8192 (> MAX_EXPERTS = 4096) `build_rmtc_records_from_logits` GPU == CPU 0-ULP.
+    let (n8, v8) = (2usize, 8192usize);
+    let l8 = det_vals(n8 * v8, 1234, 3.0);
+    let r8_cpu = build_rmtc_records_from_logits(
+        &Array::from_slice(&l8, &[n8, v8], Device::Cpu).unwrap(),
+        v8 as u32,
+    )
+    .unwrap();
+    let r8_gpu = build_rmtc_records_from_logits(
+        &Array::from_slice(&l8, &[n8, v8], Device::Gpu).unwrap(),
+        v8 as u32,
+    )
+    .unwrap();
+    assert_eq!(r8_cpu, r8_gpu, "V=8192 RMTCACHE records GPU != CPU 0-ULP");
+    assert!(r8_cpu[0].top_ids.iter().any(|&id| id >= 4096));
+
+    // 2. Real LFM2 vocab V = 65_536, c = 128 `kl65_per_row_f32` VJP (formerly blew 512 MiB GatherLast cap).
+    let (c, v) = (128usize, 65_536usize);
+    let rec0 = rustymetal::extent::RmtcRecord {
+        top_ids: std::array::from_fn(|j| (j * 1000) as u32),
+        top_logprobs_f16: [reference::fp::f32_to_f16(-4.5); RMTC_K_TOP],
+        logsumexp: 0.0,
+        log_p_tail: compute_log_p_tail_t0(
+            &std::array::from_fn(|j| (j * 1000) as u32),
+            &[reference::fp::f32_to_f16(-4.5); RMTC_K_TOP],
+            v as u32,
+        )
+        .unwrap(),
+    };
+    let recs = vec![rec0; c];
+    let z_gpu = Array::scalar(0.125, Device::Gpu).unwrap().try_broadcast_to(&[c, v]).unwrap().try_contiguous().unwrap();
+    let (lv, gs) = value_and_grad(|p| kl65_per_row_f32(&p[0], &recs)?.try_mean_axes(&[0], false), &[z_gpu]).unwrap();
+    rustymetal::eval(&[&lv, &gs[0]]).unwrap();
+    let lval = lv.to_vec().unwrap()[0];
+    assert!(lval.is_finite(), "V=65536 c=128 kl65 loss must be finite, got {lval}");
+    let g_first = gs[0].try_slice(0, 0, 1).unwrap().to_vec().unwrap();
+    assert!(g_first.iter().all(|x| x.is_finite()), "V=65536 c=128 kl65 grad must be finite");
+
+    // 3. `classify_error_exit_code` locks every §6 / §8.4 exit-1 and exit-2 error.
+    use rustymetal::Error;
+    for err in [
+        Error::InvalidArgument("extent cache-teacher requires ExecMode::Exact (T2)".into()),
+        Error::InvalidArgument("extent step requires ExecMode::Exact (T2)".into()),
+        Error::InvalidArgument("extent exam requires ExecMode::Exact (T2)".into()),
+        Error::InvalidArgument("extent init: layer 0 has no router (refusing extent on a dense block)".into()),
+        Error::InvalidArgument("extent init: step-0 anchor routing selected an extent expert".into()),
+        Error::InvalidArgument("extent init: top-k covers every core expert; no non-selected anchor logit".into()),
+        Error::InvalidArgument("extent init: down_exps_scale median input is non-finite".into()),
+        Error::InvalidArgument("extent cache-teacher: non-finite top-64 mass".into()),
+        Error::InvalidArgument("extent cache-teacher: duplicate or out-of-range teacher token id".into()),
+        Error::InvalidArgument("extent step: non-finite router logit or lm_head logit".into()),
+        Error::InvalidArgument("extent step: non-finite loss".into()),
+        Error::InvalidArgument("extent step: no scored tokens".into()),
+        Error::InvalidArgument("extent step: exp_probs_b update produced a non-finite bias".into()),
+        Error::InvalidArgument("extent exam: min_doc_recall must be in [0, 1]".into()),
+        Error::InvalidArgument("bad --layers \"foo\"".into()),
+        Error::InvalidArgument("unknown seal --quant type \"bogus\"".into()),
+        Error::InvalidArgument("--mount-staging requires --slots 1 in Slice 1".into()),
+        Error::InvalidArgument("--extent cannot be combined with --adapter in Slice 1".into()),
+        Error::Unsupported("offload: training/backward requires --grad-checkpoint 1".into()),
+    ] {
+        assert_eq!(classify_error_exit_code(&err), EXIT_USAGE_OR_FP, "expected exit 2 for {err}");
+    }
+    for err in [
+        Error::InvalidArgument("extent: REFUSED: duplicate doc_sha256 abc".into()),
+        Error::Format("extent: REFUSED: corrupt teacher cache 'x': bad magic".into()),
+        Error::Format("extent: REFUSED: corrupt prefix stream 'x': bad magic".into()),
+        Error::Unsupported("extent: REFUSED: optimizer state offload/swapping is unsupported (Stream #4 must remain resident)".into()),
+        Error::Unsupported("extent: REFUSED: NVFP4 unsupported (no .scale writer / Gemma 4 scale collision)".into()),
+        Error::Unsupported("extent: REFUSED: Slice 1 training requires BF16 Core weights (layer 2 is Q8_0)".into()),
+        Error::Unsupported("extent: REFUSED: Gemma 4 YOCO boundary violation (L_start=2 splits donor layer 1 from shared layer 3)".into()),
+        Error::InvalidArgument("extent: REFUSED: workspace x has no passing exam for step_seq 1 (pass --allow-unexamined)".into()),
+        Error::Internal("extent: FATAL: rollback verification failed (io); staging left locked for manual recovery".into()),
+        Error::Unsupported("preflight: REFUSED: extent training Stream #4 resident need 99 B exceeds available budget".into()),
+    ] {
+        assert_eq!(classify_error_exit_code(&err), EXIT_ERROR, "expected exit 1 for {err}");
+    }
+
+    // 4. `CoreDriftThresholds::validate` rejects NaN on every threshold field.
+    for bad in [
+        CoreDriftThresholds { max_kl: f64::NAN, ..Default::default() },
+        CoreDriftThresholds { max_ppl_rel: f64::NAN, ..Default::default() },
+        CoreDriftThresholds { max_router_tv: f64::NAN, ..Default::default() },
+        CoreDriftThresholds { min_router_jaccard: f64::NAN, ..Default::default() },
+        CoreDriftThresholds { max_router_js: Some(f64::NAN), ..Default::default() },
+    ] {
+        assert!(bad.validate().is_err(), "NaN drift threshold must fail validation: {bad:?}");
+    }
+
+    // 5. AdamW `wd_mult = 0.0` on 1D `router_b` & `down_exps_scale` vs `1.0` on 2D/3D weights.
+    let mut ov = BTreeMap::new();
+    ov.insert(
+        0usize,
+        OpenLayerParams {
+            layer: 0,
+            delta_e: 1,
+            router_w: Array::from_slice(&[1.0_f32; 4], &[1, 4], Device::Cpu).unwrap(),
+            router_b: Array::from_slice(&[-2.5_f32], &[1], Device::Cpu).unwrap(),
+            down_exps_scale: Some(Array::from_slice(&[0.5_f32], &[1], Device::Cpu).unwrap()),
+            exp_probs_b: None,
+            gate: Array::from_slice(&[1.0_f32; 8], &[1, 2, 4], Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap(),
+            up: Array::from_slice(&[1.0_f32; 8], &[1, 2, 4], Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap(),
+            down: Array::from_slice(&[1.0_f32; 8], &[1, 4, 2], Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap(),
+        },
+    );
+    let (masters, _leaves, _dts, wd_mults) = flatten_trainable_masters_and_leaves(&ov).unwrap();
+    assert_eq!(wd_mults, vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+    let mut opt = rustymetal::optim::AdamW::new(&masters, 0.1, 0.5).unwrap().with_wd_mults(wd_mults).unwrap();
+    let zero_grads: Vec<Array> = masters
+        .iter()
+        .map(|m| Array::scalar(0.0, Device::Cpu).unwrap().try_broadcast_to(m.shape()).unwrap())
+        .collect();
+    let updated = opt.step(&masters, &zero_grads).unwrap();
+    let refs: Vec<&Array> = updated.iter().collect();
+    rustymetal::eval(&refs).unwrap();
+    // 1D router_b & down_exps_scale MUST NOT decay; 2D router_w MUST decay.
+    assert_eq!(updated[1].to_vec().unwrap(), vec![-2.5_f32], "router_b must have wd_mult=0");
+    assert_eq!(updated[2].to_vec().unwrap(), vec![0.5_f32], "down_exps_scale must have wd_mult=0");
+    assert!(updated[0].to_vec().unwrap()[0] < 1.0_f32, "router_w must decay with wd_mult=1");
 }

@@ -112,9 +112,7 @@ fn core_gguf_role_types(path: &Path) -> Result<BTreeMap<(u32, &'static str), Ggm
         return Ok(map);
     }
     let mut f = open_nofollow_regular(path)?;
-    let Ok((hdr, _)) = gguf::parse_header_from_open_file(&mut f, path) else {
-        return Ok(map);
-    };
+    let (hdr, _) = gguf::parse_header_from_open_file(&mut f, path)?;
     for t in &hdr.tensors {
         let Some(rest) = t.name.strip_prefix("blk.") else { continue };
         let Some((l_str, suffix)) = rest.split_once('.') else { continue };
@@ -248,6 +246,13 @@ pub fn seal_extent_workspace(
         warnings.push(msg);
     }
     let m = &staging.manifest;
+    let core_fp = core_fingerprint_sha256(core_model_path)?;
+    if m.core_fingerprint_sha256 != core_fp {
+        return Err(Error::InvalidArgument(format!(
+            "extent: REFUSED: core fingerprint mismatch for '{}' (expected {}, core {core_fp})",
+            m.extent_id, m.core_fingerprint_sha256
+        )));
+    }
     if !opts.allow_unexamined && !(m.exam_passed && m.exam_step_seq == Some(m.step_seq)) {
         return Err(Error::InvalidArgument(format!(
             "extent: REFUSED: workspace {} has no passing exam for step_seq {} (pass --allow-unexamined)",
@@ -255,7 +260,11 @@ pub fn seal_extent_workspace(
         )));
     }
     let target_core = opts.target_core_path.as_deref().unwrap_or(core_model_path);
-    let target_core_fp = core_fingerprint_sha256(target_core)?;
+    let target_core_fp = if opts.target_core_path.is_some() {
+        core_fingerprint_sha256(target_core)?
+    } else {
+        core_fp
+    };
     let core_role_types = core_gguf_role_types(target_core)?;
 
     let weights_path = workspace_dir.join(&m.weights_file);

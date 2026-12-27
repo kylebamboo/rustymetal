@@ -213,7 +213,7 @@ pub(super) fn run_gemma4_layer_with_overlay(
     env: &G4LocalEnv,
     x: &Array,
     i: usize,
-    kv_buf: &mut Vec<Option<(Array, Array)>>,
+    kv_buf: &mut [Option<(Array, Array)>],
     open: Option<&OpenLayerParams>,
     captures: Option<&mut Vec<LayerRouteCapture>>,
     imatrix_taps: Option<&mut Vec<LayerImatrixTap>>,
@@ -265,7 +265,10 @@ pub(super) fn run_gemma4_layer_with_overlay(
         let v = yv.try_reshape(&[1, t, hkv, hd])?.try_rms_norm(unit_v, c.rms_norm_eps)?.try_transpose(&[0, 2, 1, 3])?;
         let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: 0, window })?;
         if g4.config.num_kv_shared_layers > 0 {
-            kv_buf.push(Some((k, v)));
+            let slot = g4.topology.kv_slot[i];
+            if let Some(entry) = kv_buf.get_mut(slot) {
+                *entry = Some((k, v));
+            }
         }
         o
     };

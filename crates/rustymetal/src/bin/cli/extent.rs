@@ -6,11 +6,12 @@
 //! - `1 | 2`: error message on `stderr` only (NO JSON receipt on `stdout`).
 
 use rustymetal::extent::{
-    DEFAULT_MIN_DOC_RECALL, DEFAULT_MIN_EXAM_SCORE, EXIT_ERROR, EXIT_EXAM_FAILED, EXIT_USAGE_OR_FP,
-    ExtentCliArgs, ExtentInitOptions, ExtentSealOptions, ExtentStepOptions, SealQuantPolicy,
-    cache_teacher_doc, classify_error_exit_code, estimate_core_fds, init_extent_workspace,
-    mount_extents_onto_model, parse_exam_probes_jsonl, run_extent_exam, run_extent_step,
-    seal_extent_workspace,
+    ANCHOR_PROBE_COUNT, DEFAULT_MIN_DOC_RECALL, DEFAULT_MIN_EXAM_SCORE, EXIT_ERROR,
+    EXIT_EXAM_FAILED, EXIT_USAGE_OR_FP, ExtentCliArgs, ExtentInitOptions, ExtentSealOptions,
+    ExtentStepOptions, MAX_INDEX_CARD_BYTES, SealQuantPolicy, cache_teacher_doc,
+    classify_error_exit_code, cli::parse_extent_flag, estimate_core_fds, init_extent_workspace,
+    is_valid_extent_id, mount_extents_onto_model, parse_exam_probes_jsonl, run_extent_exam,
+    run_extent_step, seal_extent_workspace,
 };
 use rustymetal::gguf::Gguf;
 use rustymetal::nn::LlamaModel;
@@ -40,10 +41,10 @@ const INIT_HELP: &str = "\
 rustymetal extent init — Initialize a .extent.open/ staging workspace
 
 usage:
-  rustymetal extent init --model <path> --workspace <dir> --layers <L0..L1> --experts-per-layer <N> [options]
+  rustymetal extent init --model <path> --workspace <dir> --layers <L0..L1> [--experts-per-layer <N>] [options]
 
 options:
-  --model <path>              Core BF16 MoE GGUF file or HF safetensors directory (required)
+  -m, --model <path>          Core BF16 MoE GGUF file or HF safetensors directory (required)
   --workspace <dir>           Target .extent.open/ staging workspace directory (required)
   --id <id>                   Extent identifier [a-z0-9_-]{1,64} (default: workspace stem)
   --layers <L0..L1|L0,L1>     Target MoE layer range (inclusive L0..L1 or comma list, required)
@@ -63,12 +64,12 @@ usage:
   rustymetal extent cache-teacher --model <path> --workspace <dir> --doc <file> --doc-id <id> [options]
 
 options:
-  --model <path>              Core MoE model path (required)
+  -m, --model <path>          Core MoE model path (required)
   --workspace <dir>           .extent.open/ staging workspace directory (required)
   --doc <file>                UTF-8 source document file (required)
   --doc-id <id>               Stable document identifier (required)
   --top-k <K>                 Teacher top-K vocabulary entries (must be 64 in v1; default: 64)
-  --ctx <N>                   Optional maximum context tokens per document
+  --ctx <N>                   Optional maximum context tokens per document (>= 1)
   --fast                      Refused: cache-teacher requires ExecMode::Exact (exit 2)
   --cpu                       Run on pure-Rust CPU reference stream
   -h, --help                  Print this help and exit";
@@ -80,7 +81,7 @@ usage:
   rustymetal extent step --model <path> --workspace <dir> [options]
 
 options:
-  --model <path>              Core BF16 MoE model path (required)
+  -m, --model <path>          Core BF16 MoE model path (required)
   --workspace <dir>           .extent.open/ staging workspace directory (required)
   --doc-id <id>               Cached document ID to train on (repeatable; default: all cached)
   --epochs <N>                Epochs per step >= 1 (default: 1)
@@ -101,7 +102,7 @@ options:
   --trace-peak-mem            Sample PeakMemTracer and log summary on stderr
   --offload-optimizer         Refused: Stream #4 optimizer state must remain resident
   --run-exam                  Run closed-book exam immediately after a passing step
-  --probes <file.jsonl>       Probe JSONL file for --run-exam
+  --probes <file.jsonl>       Probe JSONL file for --run-exam (requires --run-exam)
   --min-doc-recall <F>        Per-document recall floor for --run-exam (default: 0.80)
   --min-exam-score <F>        Overall exam score floor for --run-exam (default: 0.85)
   --fast                      Refused: step requires ExecMode::Exact (exit 2)
@@ -115,14 +116,14 @@ usage:
   rustymetal extent exam --model <path> (--workspace <dir> | --extent <file> | --extent-dir <dir>) --probes <file.jsonl> [options]
 
 options:
-  --model <path>              Core MoE model path (required)
+  -m, --model <path>          Core MoE model path (required)
   --workspace <dir>           .extent.open/ staging workspace to evaluate & record exam result
   --extent <file>             Sealed .extent.gguf sidecar to mount (repeatable)
   --extent-dir <dir>          Directory of *.extent.gguf sidecars to mount (repeatable)
   --probes <file.jsonl>       JSONL recall probes file (required)
   --min-doc-recall <F>        Per-document recall floor (default: 0.80)
   --min-exam-score <F>        Overall exam score floor (default: 0.85)
-  --max-tokens <N>            Default max greedy tokens per probe (default: 32)
+  --max-tokens <N>            Default max greedy tokens per probe >= 1 (default: 32)
   --fast                      Refused: exam requires ExecMode::Exact (exit 2)
   --cpu                       Run on pure-Rust CPU reference stream
   -h, --help                  Print this help and exit";
@@ -134,15 +135,33 @@ usage:
   rustymetal extent seal --model <path> --workspace <dir> --output <file.extent.gguf> [options]
 
 options:
-  --model <path>              Core MoE model path (required)
+  -m, --model <path>          Core MoE model path (required)
   --workspace <dir>           .extent.open/ staging workspace directory (required)
   --output <file>             Destination .extent.gguf file path (required)
   --quant <POLICY>            Quant policy: auto|bf16|f16|f32|q8_0|q4_k|q6_k|q4_0|mxfp4 (default: auto)
   --imatrix                   Collect local staging-only ScatterAddRows imatrix under Exact
   --allow-unexamined          Allow sealing without a passing exam for the current step_seq
-  --target-core <gguf>        Optional target Core GGUF for --quant auto type matching
+  --target-core <gguf>        Optional target Core GGUF for --quant auto type matching & core_fingerprint_sha256 binding
   --cpu                       Run on pure-Rust CPU reference stream
   -h, --help                  Print this help and exit";
+
+fn fail_usage(msg: impl AsRef<str>) -> ! {
+    eprintln!("{}", msg.as_ref());
+    std::process::exit(EXIT_USAGE_OR_FP)
+}
+
+fn require_non_empty<'a>(flag: &str, val: &'a str) -> &'a str {
+    if val.is_empty() {
+        fail_usage(format!("{flag} needs a non-empty value"));
+    }
+    val
+}
+
+fn validate_unit_prob(cmd: &str, flag: &str, v: f64) {
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        fail_usage(format!("extent {cmd}: {flag} must be finite in [0, 1]"));
+    }
+}
 
 fn fail_err(e: Error) -> ! {
     if e == Error::Interrupted {
@@ -248,13 +267,13 @@ fn run_init(args: &[String]) {
             None => (arg.as_str(), it.next().map(String::as_str).unwrap_or_else(|| usage())),
         };
         match flag {
-            "--model" => model_path = Some(PathBuf::from(val)),
-            "--workspace" => workspace = Some(PathBuf::from(val)),
-            "--id" => id = Some(val.to_owned()),
-            "--layers" => layers_spec = Some(val.to_owned()),
+            "-m" | "--model" => model_path = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--workspace" => workspace = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--id" => id = Some(require_non_empty(flag, val).to_owned()),
+            "--layers" => layers_spec = Some(require_non_empty(flag, val).to_owned()),
             "--experts-per-layer" => experts_per_layer = val.parse().unwrap_or_else(|_| usage()),
             "--seal-at-docs" => seal_at_docs = val.parse().unwrap_or_else(|_| usage()),
-            "--anchors" => anchors_path = Some(PathBuf::from(val)),
+            "--anchors" => anchors_path = Some(PathBuf::from(require_non_empty(flag, val))),
             "--index-card" => index_card = val.to_owned(),
             "--seed" => seed = val.parse().unwrap_or_else(|_| usage()),
             _ => usage(),
@@ -263,10 +282,32 @@ fn run_init(args: &[String]) {
     let (Some(model_path), Some(workspace), Some(layers_spec)) = (model_path, workspace, layers_spec) else {
         usage()
     };
+    if experts_per_layer == 0 {
+        fail_usage("extent init: --experts-per-layer must be >= 1");
+    }
+    if index_card.len() > MAX_INDEX_CARD_BYTES {
+        fail_usage(format!(
+            "extent init: --index-card exceeds {MAX_INDEX_CARD_BYTES} bytes (got {})",
+            index_card.len()
+        ));
+    }
+    let extent_id = id.unwrap_or_else(|| default_extent_id(&workspace));
+    if !is_valid_extent_id(&extent_id) {
+        fail_usage(format!(
+            "extent init: invalid extent_id {extent_id:?} (expected [a-z0-9_-]{{1,64}})"
+        ));
+    }
     let layers = parse_layers_spec(&layers_spec).unwrap_or_else(|e| fail_err(e));
-    let anchor_probes = if let Some(ap) = anchors_path {
+    let anchor_probes: Vec<String> = if let Some(ap) = anchors_path {
         let text = std::fs::read_to_string(&ap).unwrap_or_else(|e| fail_err(Error::Io(format!("{}: {e}", ap.display()))));
-        text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+        let lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        if lines.len() != ANCHOR_PROBE_COUNT {
+            fail_usage(format!(
+                "extent init: expected {ANCHOR_PROBE_COUNT} anchor probes, got {}",
+                lines.len()
+            ));
+        }
+        lines
     } else {
         Vec::new()
     };
@@ -274,7 +315,7 @@ fn run_init(args: &[String]) {
     let dev = if cpu { Device::Cpu } else { Device::Gpu };
     let (mut model, tok) = load_model_exact(&model_path, dev).unwrap_or_else(|e| fail_err(e));
     let opts = ExtentInitOptions {
-        extent_id: id.unwrap_or_else(|| default_extent_id(&workspace)),
+        extent_id,
         layers,
         experts_per_layer,
         seal_at_docs,
@@ -312,22 +353,23 @@ fn run_cache_teacher(args: &[String]) {
             None => (arg.as_str(), it.next().map(String::as_str).unwrap_or_else(|| usage())),
         };
         match flag {
-            "--model" => model_path = Some(PathBuf::from(val)),
-            "--workspace" => workspace = Some(PathBuf::from(val)),
-            "--doc" => doc_path = Some(PathBuf::from(val)),
-            "--doc-id" => doc_id = Some(val.to_owned()),
+            "-m" | "--model" => model_path = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--workspace" => workspace = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--doc" => doc_path = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--doc-id" => doc_id = Some(require_non_empty(flag, val).to_owned()),
             "--top-k" => top_k = val.parse().unwrap_or_else(|_| usage()),
             "--ctx" => ctx = Some(val.parse().unwrap_or_else(|_| usage())),
             _ => usage(),
         }
     }
     if fast {
-        eprintln!("extent cache-teacher requires ExecMode::Exact (T2)");
-        std::process::exit(EXIT_USAGE_OR_FP);
+        fail_usage("extent cache-teacher requires ExecMode::Exact (T2)");
     }
     if top_k != 64 {
-        eprintln!("extent cache-teacher: --top-k must be 64 in RMTCACHE v1");
-        std::process::exit(EXIT_USAGE_OR_FP);
+        fail_usage("extent cache-teacher: --top-k must be 64 in RMTCACHE v1");
+    }
+    if ctx == Some(0) {
+        fail_usage("extent cache-teacher: --ctx must be >= 1");
     }
     let (Some(model_path), Some(workspace), Some(doc_path), Some(doc_id)) = (model_path, workspace, doc_path, doc_id) else {
         usage()
@@ -356,6 +398,7 @@ fn run_step(args: &[String]) {
     let (mut fast, mut cpu, mut trace_peak_mem, mut run_exam_after) = (false, false, false, false);
     let mut probes_path: Option<PathBuf> = None;
     let (mut min_doc_recall, mut min_exam_score) = (DEFAULT_MIN_DOC_RECALL, DEFAULT_MIN_EXAM_SCORE);
+    let (mut saw_min_doc_recall, mut saw_min_exam_score) = (false, false);
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -374,9 +417,9 @@ fn run_step(args: &[String]) {
             None => (arg.as_str(), it.next().map(String::as_str).unwrap_or_else(|| usage())),
         };
         match flag {
-            "--model" => model_path = Some(PathBuf::from(val)),
-            "--workspace" => workspace = Some(PathBuf::from(val)),
-            "--doc-id" => opts.doc_ids.push(val.to_owned()),
+            "-m" | "--model" => model_path = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--workspace" => workspace = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--doc-id" => opts.doc_ids.push(require_non_empty(flag, val).to_owned()),
             "--epochs" => opts.epochs = val.parse().unwrap_or_else(|_| usage()),
             "--lr" => opts.lr = val.parse().unwrap_or_else(|_| usage()),
             "--weight-decay" => opts.weight_decay = val.parse().unwrap_or_else(|_| usage()),
@@ -390,21 +433,59 @@ fn run_step(args: &[String]) {
             "--max-router-js" => opts.drift.max_router_js = Some(val.parse().unwrap_or_else(|_| usage())),
             "--grad-checkpoint" => opts.grad_checkpoint = val.parse().unwrap_or_else(|_| usage()),
             "--l-start" => opts.l_start_override = Some(val.parse().unwrap_or_else(|_| usage())),
-            "--probes" => probes_path = Some(PathBuf::from(val)),
-            "--min-doc-recall" => min_doc_recall = val.parse().unwrap_or_else(|_| usage()),
-            "--min-exam-score" => min_exam_score = val.parse().unwrap_or_else(|_| usage()),
+            "--probes" => probes_path = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--min-doc-recall" => {
+                min_doc_recall = val.parse().unwrap_or_else(|_| usage());
+                saw_min_doc_recall = true;
+            }
+            "--min-exam-score" => {
+                min_exam_score = val.parse().unwrap_or_else(|_| usage());
+                saw_min_exam_score = true;
+            }
             _ => usage(),
         }
     }
     if fast {
-        eprintln!("extent step requires ExecMode::Exact (T2)");
-        std::process::exit(EXIT_USAGE_OR_FP);
+        fail_usage("extent step requires ExecMode::Exact (T2)");
     }
     if opts.optimizer_offload_requested {
         eprintln!("extent: REFUSED: optimizer state offload/swapping is unsupported (Stream #4 must remain resident)");
         std::process::exit(EXIT_ERROR);
     }
     let (Some(model_path), Some(workspace)) = (model_path, workspace) else { usage() };
+    if opts.epochs == 0 {
+        fail_usage("extent step: --epochs must be >= 1");
+    }
+    for (name, val) in [
+        ("--lr", opts.lr),
+        ("--weight-decay", opts.weight_decay),
+        ("--lambda-margin", opts.lambda_margin),
+        ("--lambda-feat", opts.lambda_feat),
+        ("--lambda-router", opts.lambda_router),
+    ] {
+        if !val.is_finite() || val < 0.0 {
+            fail_usage(format!("extent step: {name} must be finite >= 0"));
+        }
+    }
+    if let Err(e) = opts.drift.validate() {
+        fail_err(e);
+    }
+    if opts.no_prefix_cache && opts.l_start_override.is_some() {
+        fail_usage("extent step: --l-start cannot be combined with --no-prefix-cache");
+    }
+    let pre_parsed_probes = if run_exam_after {
+        let Some(ref pp) = probes_path else {
+            fail_usage("extent step: --run-exam requires --probes <file.jsonl>");
+        };
+        validate_unit_prob("step", "--min-doc-recall", min_doc_recall);
+        validate_unit_prob("step", "--min-exam-score", min_exam_score);
+        Some(parse_exam_probes_jsonl(pp, 32).unwrap_or_else(|e| fail_err(e)))
+    } else {
+        if probes_path.is_some() || saw_min_doc_recall || saw_min_exam_score {
+            fail_usage("extent step: --probes, --min-doc-recall, and --min-exam-score require --run-exam");
+        }
+        None
+    };
     rustymetal::gguf_write::install_interrupt_handler();
     let dev = if cpu { Device::Cpu } else { Device::Gpu };
     let mut tracer = trace_peak_mem.then(PeakMemTracer::start);
@@ -417,11 +498,11 @@ fn run_step(args: &[String]) {
     if let Some(ref rb) = outcome.rollback_stderr {
         eprintln!("{rb}");
     }
-    if !outcome.receipt.rolled_back && run_exam_after {
-        let Some(ref pp) = probes_path else { usage() };
-        let probes = parse_exam_probes_jsonl(pp, 32).unwrap_or_else(|e| fail_err(e));
+    if !outcome.receipt.rolled_back
+        && let Some(ref probes) = pre_parsed_probes
+    {
         let (exam_rec, exam_err) = run_extent_exam(
-            &model, &tok, Some(&workspace), None, &probes, min_doc_recall, min_exam_score,
+            &model, &tok, Some(&workspace), None, probes, min_doc_recall, min_exam_score,
         )
         .unwrap_or_else(|e| fail_err(e));
         if let Some(msg) = exam_err {
@@ -469,11 +550,14 @@ fn run_exam(args: &[String]) {
             None => (arg.as_str(), it.next().map(String::as_str).unwrap_or_else(|| usage())),
         };
         match flag {
-            "--model" => model_path = Some(PathBuf::from(val)),
-            "--workspace" => workspace = Some(PathBuf::from(val)),
-            "--extent" => ext_args.extents.push(PathBuf::from(val)),
-            "--extent-dir" => ext_args.extent_dirs.push(PathBuf::from(val)),
-            "--probes" => probes_path = Some(PathBuf::from(val)),
+            "-m" | "--model" => model_path = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--workspace" => workspace = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--extent" | "--extent-dir" => {
+                if let Err(msg) = parse_extent_flag(flag, val.to_owned(), &mut ext_args) {
+                    fail_usage(msg);
+                }
+            }
+            "--probes" => probes_path = Some(PathBuf::from(require_non_empty(flag, val))),
             "--min-doc-recall" => min_doc_recall = val.parse().unwrap_or_else(|_| usage()),
             "--min-exam-score" => min_exam_score = val.parse().unwrap_or_else(|_| usage()),
             "--max-tokens" => max_tokens = val.parse().unwrap_or_else(|_| usage()),
@@ -481,10 +565,20 @@ fn run_exam(args: &[String]) {
         }
     }
     if fast {
-        eprintln!("extent exam requires ExecMode::Exact (T2)");
-        std::process::exit(EXIT_USAGE_OR_FP);
+        fail_usage("extent exam requires ExecMode::Exact (T2)");
     }
     let (Some(model_path), Some(probes_path)) = (model_path, probes_path) else { usage() };
+    if workspace.is_none() && ext_args.is_empty() {
+        fail_usage("extent exam: requires one of --workspace, --extent, or --extent-dir");
+    }
+    if workspace.is_some() && !ext_args.is_empty() {
+        fail_usage("extent exam: --workspace cannot be combined with --extent or --extent-dir");
+    }
+    if max_tokens == 0 {
+        fail_usage("extent exam: --max-tokens must be >= 1");
+    }
+    validate_unit_prob("exam", "--min-doc-recall", min_doc_recall);
+    validate_unit_prob("exam", "--min-exam-score", min_exam_score);
     let probes = parse_exam_probes_jsonl(&probes_path, max_tokens).unwrap_or_else(|e| fail_err(e));
     rustymetal::gguf_write::install_interrupt_handler();
     let dev = if cpu { Device::Cpu } else { Device::Gpu };
@@ -543,11 +637,11 @@ fn run_seal(args: &[String]) {
             None => (arg.as_str(), it.next().map(String::as_str).unwrap_or_else(|| usage())),
         };
         match flag {
-            "--model" => model_path = Some(PathBuf::from(val)),
-            "--workspace" => workspace = Some(PathBuf::from(val)),
-            "--output" => output = Some(PathBuf::from(val)),
+            "-m" | "--model" => model_path = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--workspace" => workspace = Some(PathBuf::from(require_non_empty(flag, val))),
+            "--output" => output = Some(PathBuf::from(require_non_empty(flag, val))),
             "--quant" => opts.quant = SealQuantPolicy::parse(val).unwrap_or_else(|e| fail_err(e)),
-            "--target-core" => opts.target_core_path = Some(PathBuf::from(val)),
+            "--target-core" => opts.target_core_path = Some(PathBuf::from(require_non_empty(flag, val))),
             _ => usage(),
         }
     }

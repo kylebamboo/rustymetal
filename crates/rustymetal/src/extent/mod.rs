@@ -43,9 +43,13 @@ pub use forward::{
 };
 pub use loss::{
     DEFAULT_LAMBDA_FEAT, DEFAULT_LAMBDA_MARGIN, DEFAULT_LAMBDA_ROUTER, MARGIN_M,
-    combine_total_loss_f32, kl65_exam_t0, kl65_loss_chunked, kl65_per_row_f32,
-    lego_anchor_match_loss, lego_anchor_router_js_loss, lego_margin_loss,
+    combine_total_loss_f32, extent_lm_nll_loss_chunked, kl65_exam_t0, kl65_loss_chunked,
+    kl65_per_row_f32, lego_anchor_match_loss, lego_anchor_router_js_loss, lego_margin_loss,
 };
+#[doc(hidden)]
+pub use crate::checkpoint::checkpoint_replay_count_for_test;
+#[doc(hidden)]
+pub use trainer_io::flatten_trainable_masters_and_leaves;
 pub use mount::{
     MountedExtentInfo, MountedExtentSummary, MountedExtents, StagingFingerprintInfo,
     estimate_core_fds, mount_extents_onto_model, precheck_extent_paths_and_fds,

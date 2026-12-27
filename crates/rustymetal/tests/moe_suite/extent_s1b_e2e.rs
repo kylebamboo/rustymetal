@@ -161,7 +161,7 @@ pub(crate) fn write_synth_lfm2_gguf(path: &Path, expert_ty: GgmlType, top_k: usi
 
 /// Write a tiny synthetic BF16/Q8_0 Gemma 4 MoE GGUF (3 layers: 2 SWA + 1 Global, even E=4
 /// with `down_exps_scale = [0.2, 0.4, 0.6, 0.8]` -> median `0.5 != 1.0`, optional YOCO shared KV).
-fn write_synth_gemma4_gguf(path: &Path, expert_ty: GgmlType, shared_kv_layers: u32) {
+pub(crate) fn write_synth_gemma4_gguf(path: &Path, expert_ty: GgmlType, shared_kv_layers: u32) {
     let (d, im, h, hd_swa, hd_glo, swa_w, n_layers, vocab) = (32usize, 32usize, 2usize, 16usize, 32usize, 3usize, 4usize, 264usize);
     let is_swa = vec![true, false, true, false];
     let hkv_per_layer = vec![2u32, 1, 2, 1];
@@ -272,7 +272,7 @@ fn write_synth_gemma4_gguf(path: &Path, expert_ty: GgmlType, shared_kv_layers: u
     w.finish().unwrap();
 }
 
-fn load_exact(path: &Path, dev: Device) -> (LlamaModel, Tokenizer) {
+pub(crate) fn load_exact(path: &Path, dev: Device) -> (LlamaModel, Tokenizer) {
     let g = Gguf::open(path, dev).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let mut m = g.load_model().unwrap();
@@ -525,7 +525,7 @@ fn extent_s1b_lfm2_full_pipeline_rollback_and_refusals() {
     let gen1_sha = st_dir.manifest.weights_sha256.clone();
     drop(st_dir);
 
-    // 7. Exit-30 rollback on guard breach: cache doc2, set impossible guard (`min_router_jaccard = 1.01`).
+    // 7. Exit-30 rollback on guard breach: cache doc2, use aggressive lr so anchor probe routing shifts and breaches `max_kl = 0.0`.
     cache_teacher_doc(&model, &model_path, &tok, &ws, "doc2", "w20 w21 w22 w23 w24", None, &[]).unwrap();
     let rb = run_extent_step(
         &mut model,
@@ -533,12 +533,12 @@ fn extent_s1b_lfm2_full_pipeline_rollback_and_refusals() {
         &tok,
         &ws,
         &ExtentStepOptions {
-            epochs: 1,
-            lr: 1e-4,
+            epochs: 2,
+            lr: 5.0,
             grad_checkpoint: 1,
             skip_preflight: true,
             drift: CoreDriftThresholds {
-                min_router_jaccard: 1.01,
+                max_kl: 0.0,
                 ..Default::default()
             },
             ..Default::default()
@@ -562,7 +562,7 @@ fn extent_s1b_lfm2_full_pipeline_rollback_and_refusals() {
 
     // 8. Exam fail (exit 20) + Exam pass (exit 0), then Seal (`--allow-unexamined` check + `ΔE=1` mount).
     let probes_fail = dir.join("probes_fail.jsonl");
-    std::fs::write(&probes_fail, "{\"doc_id\":\"doc1\",\"prompt\":\"w10 w11\",\"expected\":\"IMPOSSIBLE_TOKEN_XYZ\",\"max_new_tokens\":2}\n").unwrap();
+    std::fs::write(&probes_fail, "{\"doc_id\":\"doc1\",\"prompt\":\"w10 w11\",\"expected\":\"IMPOSSIBLE_TOKEN_XYZ\",\"max_tokens\":2}\n").unwrap();
     let pf = parse_exam_probes_jsonl(&probes_fail, 2).unwrap();
     let (ex_fail_rcpt, ex_fail_err) = run_extent_exam(
         &model,
@@ -587,7 +587,7 @@ fn extent_s1b_lfm2_full_pipeline_rollback_and_refusals() {
 
     // Pass exam with empty-substring expectation (matches any greedy output -> score 1.0 -> exit 0).
     let probes_pass = dir.join("probes_pass.jsonl");
-    std::fs::write(&probes_pass, "{\"doc_id\":\"doc1\",\"prompt\":\"w10 w11\",\"expected\":\"\",\"max_new_tokens\":2}\n").unwrap();
+    std::fs::write(&probes_pass, "{\"doc_id\":\"doc1\",\"prompt\":\"w10 w11\",\"expected\":\"\",\"max_tokens\":2}\n").unwrap();
     let pp = parse_exam_probes_jsonl(&probes_pass, 2).unwrap();
     let (ex_pass_rcpt, ex_pass_err) = run_extent_exam(
         &model,

@@ -7,6 +7,15 @@ use crate::moe::Experts;
 use crate::nn::{LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CHECKPOINT_REPLAY_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only counter incremented whenever a checkpointed chunk executes reverse-mode replay.
+#[doc(hidden)]
+pub fn checkpoint_replay_count_for_test() -> u64 {
+    CHECKPOINT_REPLAY_COUNT.load(Ordering::Relaxed)
+}
 
 /// Collect trainable open-extent Bucket B dense leaves inside decoder layers `[lo, hi)`
 /// (`docs/FP_CONTRACT_EXTENT.md`).
@@ -44,19 +53,20 @@ pub(crate) fn enabled(model: &LlamaModel) -> bool {
         && !matches!(model.active_adapter(), crate::lora::ActiveAdapter::Shared(..))
 }
 
-/// Register the custom VJP of one checkpointed chunk with optional additional trainable leaves
-/// (e.g. open extent router/scale/expert leaves in `[lo, hi)`).
-pub(crate) fn register_chunk_with_leaves<F>(
+/// Register the custom multi-output VJP of one checkpointed chunk with optional additional
+/// trainable leaves (e.g. open extent router/scale/expert leaves in `[lo, hi)` and captured
+/// per-layer router tensors).
+pub(crate) fn register_chunk_multi_with_leaves<F>(
     model: &LlamaModel,
     lo: usize,
     hi: usize,
     extra_leaves: Vec<Array>,
     x_in: &Array,
-    x_out: &Array,
+    x_outs: &[Array],
     replay: F,
 ) -> Result<()>
 where
-    F: Fn(&LlamaModel, &Array) -> Result<Array> + 'static,
+    F: Fn(&LlamaModel, &Array) -> Result<Vec<Array>> + 'static,
 {
     let mut inputs = vec![x_in.clone()];
     if let Some(ad) = model.adapter.as_ref() {
@@ -76,19 +86,79 @@ where
             )));
         }
     }
+    let mut seen_out: HashSet<*const crate::array::Node> = HashSet::with_capacity(x_outs.len());
+    for o in x_outs {
+        if !seen_out.insert(o.ptr_id()) {
+            return Err(Error::Internal(format!(
+                "checkpoint: duplicate output node in chunk [{lo}, {hi})"
+            )));
+        }
+    }
     let n_in = inputs.len();
     let primals = inputs.clone();
     let snap = model.replay_snapshot()?;
     let ctx = crate::lora::DropoutCtx::snapshot();
-    crate::grad::register_custom_vjp(x_out, inputs, move |g, active| {
+    crate::grad::register_custom_vjp_multi(x_outs, inputs, move |cots, active| {
         if !primals.iter().any(|a| active.contains(&a.ptr_id())) {
             return Ok(vec![None; n_in]);
         }
+        let active_idx: Vec<usize> = cots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.is_some().then_some(i))
+            .collect();
+        if active_idx.is_empty() {
+            return Ok(vec![None; n_in]);
+        }
+        let active_cots: Vec<Array> = active_idx
+            .iter()
+            .filter_map(|&i| cots[i].clone())
+            .collect();
+        CHECKPOINT_REPLAY_COUNT.fetch_add(1, Ordering::Relaxed);
         let _restore = ctx.restore();
-        let (_, grads) = crate::grad::vjp(|p| Ok(vec![replay(&snap, &p[0])?]), &primals, std::slice::from_ref(g))?;
+        let (_, grads) = crate::grad::vjp(
+            |p| {
+                let all = replay(&snap, &p[0])?;
+                active_idx
+                    .iter()
+                    .map(|&i| {
+                        all.get(i).cloned().ok_or_else(|| {
+                            Error::Internal(format!("checkpoint replay output {i} out of range"))
+                        })
+                    })
+                    .collect()
+            },
+            &primals,
+            &active_cots,
+        )?;
         Ok(grads.into_iter().map(Some).collect())
     });
     Ok(())
+}
+
+/// Register the custom VJP of one checkpointed chunk with optional additional trainable leaves
+/// (e.g. open extent router/scale/expert leaves in `[lo, hi)`).
+pub(crate) fn register_chunk_with_leaves<F>(
+    model: &LlamaModel,
+    lo: usize,
+    hi: usize,
+    extra_leaves: Vec<Array>,
+    x_in: &Array,
+    x_out: &Array,
+    replay: F,
+) -> Result<()>
+where
+    F: Fn(&LlamaModel, &Array) -> Result<Array> + 'static,
+{
+    register_chunk_multi_with_leaves(
+        model,
+        lo,
+        hi,
+        extra_leaves,
+        x_in,
+        std::slice::from_ref(x_out),
+        move |snap, xin| Ok(vec![replay(snap, xin)?]),
+    )
 }
 
 /// Register the custom VJP of one checkpointed chunk: `x_out` (the chunk's output residual) is
@@ -189,6 +259,19 @@ impl LlamaModel {
         if let Some(ink) = self.inkling2.as_deref()
             && ink.layers.iter().any(|l| {
                 matches!(l.moe.gate_up, Experts::Offloaded(_)) || matches!(l.moe.down, Experts::Offloaded(_))
+            })
+        {
+            return Err(Error::Unsupported(
+                "checkpoint: activation checkpointing is not supported with offloaded MoE experts".into(),
+            ));
+        }
+        if let Some(g4) = self.gemma4.as_deref()
+            && g4.layers.iter().any(|l| {
+                l.moe.as_ref().is_some_and(|m| {
+                    matches!(m.gate_exps, Experts::Offloaded(_))
+                        || matches!(m.up_exps, Experts::Offloaded(_))
+                        || matches!(m.down_exps, Experts::Offloaded(_))
+                })
             })
         {
             return Err(Error::Unsupported(

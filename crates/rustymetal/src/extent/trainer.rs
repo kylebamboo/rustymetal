@@ -9,7 +9,7 @@ use super::forward::{
     check_gemma4_yoco_boundary, forward_prefix_until, forward_with_extent_overlay,
 };
 use super::loss::{DEFAULT_LAMBDA_FEAT, DEFAULT_LAMBDA_MARGIN, DEFAULT_LAMBDA_ROUTER};
-use super::preflight::{ExtentTrainingInputs, estimate_extent_training_need};
+use super::preflight::{ExtentTrainingInputs, estimate_extent_training_need, router_wired_bytes};
 use super::receipt::{EXIT_OK, EXIT_ROLLED_BACK, EXIT_STAGED, StepReceipt};
 use super::rmstream::{
     DEFAULT_HALF_BUF_BYTES, RmStreamChunkInput, RmStreamReader, compute_chunk_max_tok,
@@ -25,8 +25,8 @@ use super::study::{
     load_open_weights_safetensors, verify_bf16_core_layers,
 };
 use super::trainer_io::{
-    array_raw_le_bytes, encode_optim_safetensors, flatten_trainable_masters_and_leaves,
-    load_optim_safetensors, run_one_optim_step,
+    array_raw_le_bytes, build_optim_step, encode_optim_safetensors, finalize_optim_step,
+    flatten_trainable_masters_and_leaves, load_optim_safetensors, run_one_optim_step,
 };
 use super::{core_fingerprint_sha256, open_nofollow_regular, sha256_open_file};
 use crate::nn::LlamaModel;
@@ -161,6 +161,7 @@ pub fn run_extent_step(
     if opts.epochs == 0 {
         return Err(Error::InvalidArgument("extent step: epochs must be >= 1".into()));
     }
+    opts.drift.validate()?;
     for (name, val) in [
         ("lr", opts.lr),
         ("weight_decay", opts.weight_decay),
@@ -274,9 +275,29 @@ pub fn run_extent_step(
             crate::Device::Gpu => probe(),
             crate::Device::Cpu => probe_cpu(),
         };
+        let mut router_layers = Vec::with_capacity(open_layers.len());
+        let hidden = model.config.hidden_size;
+        for (&l, op) in &open_layers {
+            let e_core = model
+                .sparse_moe_layer_mut(l)
+                .map_or(0, |v| v.num_experts());
+            router_layers.push((
+                e_core,
+                op.delta_e,
+                hidden,
+                op.down_exps_scale.is_some(),
+                op.exp_probs_b.is_some(),
+            ));
+        }
+        let max_buf = (model.device == crate::Device::Gpu)
+            .then(|| crate::context().ok().map(|c| c.max_buffer_length as u64))
+            .flatten();
+        let router_bytes = router_wired_bytes(&router_layers, max_buf)?;
+        let base_weight_bytes = (model.base_weight_bytes() as u64)
+            .saturating_mul(crate::preflight::weight_multiplier());
         let train_in = ExtentTrainingInputs {
-            base_weight_bytes: 0,
-            router_bytes: 0,
+            base_weight_bytes,
+            router_bytes,
             n_bf16_params: n_bf16,
             n_f32_params: n_f32,
             activation_and_prefix_bytes: (opts.half_buf_bytes as u64).saturating_mul(2),
@@ -293,19 +314,20 @@ pub fn run_extent_step(
         }
     }
 
-    let (mut masters, mut leaves, leaf_dtypes) = flatten_trainable_masters_and_leaves(&open_layers)?;
+    let (mut masters, mut leaves, leaf_dtypes, wd_mults) = flatten_trainable_masters_and_leaves(&open_layers)?;
     let mut opt = if let Some(ref opt_file) = staging.manifest.optim_file {
         let (o, restored_m) = load_optim_safetensors(
             &workspace_dir.join(opt_file),
             masters.len(),
             opts.lr,
             opts.weight_decay,
+            wd_mults,
             model.device,
         )?;
         masters = restored_m;
         o
     } else {
-        AdamW::new(&masters, opts.lr, opts.weight_decay)?
+        AdamW::new(&masters, opts.lr, opts.weight_decay)?.with_wd_mults(wd_mults)?
     };
 
     // Pre-step atomic rollback snapshot (`rollback/gen-<G>.*` + `rollback/pending.json`).
@@ -425,45 +447,69 @@ pub fn run_extent_step(
 
     let prev_ck = model.checkpoint_every;
     model.checkpoint_every = opts.grad_checkpoint;
+    // Exclude mounted cold sealed extents from proactive prefill prefetch during training
+    // (`approved-spec.md` §8.1); restored unconditionally below.
+    model.set_moe_exclude_extent_prefetch(true);
     let mut last_kl = 0.0_f32;
     let mut last_margin = 0.0_f32;
     let mut last_anchor = 0.0_f32;
 
     let step_res: Result<()> = (|| {
+        let mut reader_opt = match stream_path {
+            Some((ref spath, skey)) => Some(RmStreamReader::open(
+                spath,
+                Some(&core_fp_bytes),
+                Some(&skey),
+                opts.half_buf_bytes,
+                model.device,
+            )?),
+            None => None,
+        };
         for _epoch in 0..opts.epochs {
-            if let Some((ref spath, skey)) = stream_path {
-                let mut reader = RmStreamReader::open(
-                    spath,
-                    Some(&core_fp_bytes),
-                    Some(&skey),
-                    opts.half_buf_bytes,
-                    model.device,
+            if let Some(ref mut reader) = reader_opt {
+                let mut ctx = (&mut open_layers, &mut masters, &mut leaves, &mut opt);
+                reader.stream_epoch_pipelined(
+                    &mut ctx,
+                    |c, ch| {
+                        let rmtc = rmtcs.get(ch.chunk_idx).ok_or_else(|| {
+                            Error::Format(format!(
+                                "extent: REFUSED: corrupt prefix stream: chunk_idx {} out of range",
+                                ch.chunk_idx
+                            ))
+                        })?;
+                        build_optim_step(
+                            model,
+                            c.0,
+                            c.1,
+                            c.2,
+                            &leaf_dtypes,
+                            c.3,
+                            &rmtc.tokens,
+                            Some((&ch.h, l_start)),
+                            &ch.sup_pos,
+                            &ch.records,
+                            &target_usize,
+                            &probe_tokens,
+                            &anchor_h_pre_head,
+                            &anchor_routes,
+                            opts,
+                        )
+                    },
+                    |c, pending| {
+                        let (kl_v, mg_v, an_v) = finalize_optim_step(
+                            model,
+                            c.0,
+                            c.1,
+                            c.2,
+                            &target_usize,
+                            pending,
+                        )?;
+                        last_kl = kl_v;
+                        last_margin = mg_v;
+                        last_anchor = an_v;
+                        Ok(())
+                    },
                 )?;
-                let n_chunks = reader.index.len();
-                for (ci, rmtc) in rmtcs.iter().enumerate().take(n_chunks) {
-                    let ch = reader.load_chunk(ci)?;
-                    let full_toks = &rmtc.tokens;
-                    let (kl_v, mg_v, an_v) = run_one_optim_step(
-                        model,
-                        &mut open_layers,
-                        &mut masters,
-                        &mut leaves,
-                        &leaf_dtypes,
-                        &mut opt,
-                        full_toks,
-                        Some((&ch.h, l_start)),
-                        &ch.sup_pos,
-                        &ch.records,
-                        &target_usize,
-                        &probe_tokens,
-                        &anchor_h_pre_head,
-                        &anchor_routes,
-                        opts,
-                    )?;
-                    last_kl = kl_v;
-                    last_margin = mg_v;
-                    last_anchor = an_v;
-                }
             } else {
                 for r in &rmtcs {
                     let (kl_v, mg_v, an_v) = run_one_optim_step(
@@ -491,6 +537,7 @@ pub fn run_extent_step(
         }
         Ok(())
     })();
+    model.set_moe_exclude_extent_prefetch(false);
     model.checkpoint_every = prev_ck;
     if let Err(e) = step_res {
         let _ = std::fs::remove_file(rb_dir.join("pending.json"));

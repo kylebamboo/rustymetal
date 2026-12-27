@@ -99,11 +99,21 @@ fn mixed_output_matmul_matvec_and_gather_matmul_gpu_eq_cpu_0_ulp() {
         assert!(yb[4 * n..5 * n].iter().all(|&b| b == 0x7fc0_0000));
     }
 
-    // Fail-closed autodiff through mixed-output matmul_f32 / gather_matmul_f32
-    let a = Array::from_slice(&[1.0f32; 16], &[2, 8], Device::Cpu).unwrap().astype(Dtype::F16);
-    let b = Array::from_slice(&[0.5f32; 24], &[3, 8], Device::Cpu).unwrap().astype(Dtype::F16);
-    let g = Array::from_slice(&[1.0f32; 6], &[2, 3], Device::Cpu).unwrap();
-    assert!(matches!(vjp(|p| Ok(vec![p[0].try_matmul_f32(&p[1].t())?]), &[a, b], &[g]), Err(Error::Unsupported(_))));
+    // Exact mixed-output autodiff VJP through `matmul_f32` (`F16`/`BF16` inputs -> `F32` output,
+    // `docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md` §3 & `docs/FP_CONTRACT_EXTENT.md` §1): GPU == CPU 0-ULP.
+    for dt in [Dtype::F16, Dtype::BF16] {
+        let a_c = Array::from_slice(&[1.0f32; 16], &[2, 8], Device::Cpu).unwrap().astype(dt);
+        let b_c = Array::from_slice(&[0.5f32; 24], &[3, 8], Device::Cpu).unwrap().astype(dt);
+        let g_c = Array::from_slice(&[1.0f32; 6], &[2, 3], Device::Cpu).unwrap();
+        let (_, gs_c) = vjp(|p| Ok(vec![p[0].try_matmul_f32(&p[1].t())?]), &[a_c.clone(), b_c.clone()], std::slice::from_ref(&g_c)).unwrap();
+        let (_, gs_g) = vjp(|p| Ok(vec![p[0].try_matmul_f32(&p[1].t())?]), &[a_c.on(Device::Gpu), b_c.on(Device::Gpu)], &[g_c.on(Device::Gpu)]).unwrap();
+        assert_eq!(gs_c[0].dtype(), dt);
+        assert_eq!(gs_c[1].dtype(), dt);
+        assert_eq!(bits(&gs_c[0]), bits(&gs_g[0]), "matmul_f32 VJP da GPU != CPU for {dt:?}");
+        assert_eq!(bits(&gs_c[1]), bits(&gs_g[1]), "matmul_f32 VJP db GPU != CPU for {dt:?}");
+        assert!(gs_c[0].to_vec().unwrap().iter().all(|&v| v == 1.5), "expected exact da=1.5");
+        assert!(gs_c[1].to_vec().unwrap().iter().all(|&v| v == 2.0), "expected exact db=2.0");
+    }
 }
 
 #[test]

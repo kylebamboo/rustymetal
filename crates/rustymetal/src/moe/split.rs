@@ -400,17 +400,11 @@ pub fn combine_experts_many(
     Ok((cur, all_collapsed))
 }
 
-/// Forward a router linear, widening `h` to `F32` when `router` is dense `F32` (e.g. extended
-/// with virtual MoE extents) and `h` is `BF16`/`F16`. Zero change on unmounted `BF16`/`F16` routers.
-/// Dense expert dispatch (`F32` residual with `BF16`/`F16` weights stays `gather_matmul_f32`
-/// during inference and uses differentiable `gather_matmul` + `try_astype(F32)` while tracing).
+/// Dense expert dispatch (`F32` residual with `BF16`/`F16` weights always uses exact
+/// `gather_matmul_f32`, including under reverse-mode tracing via mixed-output `GatherMatmul` VJP).
 pub(crate) fn dense_forward_with(x: &Array, idx: &Array, w: &Array, mm: MatmulImpl) -> Result<Array> {
     if x.dtype() == Dtype::F32 && matches!(w.dtype(), Dtype::F16 | Dtype::BF16) {
-        if crate::grad::is_tracing() {
-            mm.gather_matmul(&x.try_astype(w.dtype())?, idx, w)?.try_astype(Dtype::F32)
-        } else {
-            mm.gather_matmul_f32(&x.try_astype(w.dtype())?, idx, w)
-        }
+        mm.gather_matmul_f32(&x.try_astype(w.dtype())?, idx, w)
     } else {
         mm.gather_matmul(x, idx, w)
     }

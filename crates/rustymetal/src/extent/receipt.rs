@@ -232,17 +232,37 @@ impl SealReceipt {
     }
 }
 
+fn error_inner_msg(err: &Error) -> Option<&str> {
+    match err {
+        Error::Unsupported(m)
+        | Error::InvalidArgument(m)
+        | Error::Internal(m)
+        | Error::Io(m)
+        | Error::Format(m) => Some(m.as_str()),
+        _ => None,
+    }
+}
+
 /// Classify a library [`Error`] into canonical `extent` exit code `2` (CLI / flag / FP contract)
 /// vs `1` (safety / mount / IO / format / preflight / rollback-fatal) (`approved-spec.md` §6, §8.4).
 pub fn classify_error_exit_code(err: &Error) -> i32 {
-    let msg = err.to_string();
-    if msg.contains("requires ExecMode::Exact (T2)")
-        || msg.starts_with("extent cache-teacher:")
-        || msg.starts_with("extent init:")
-        || msg.starts_with("extent step:")
-        || msg.starts_with("--mount-staging requires --slots 1")
-        || msg.starts_with("--extent cannot be combined with")
-        || msg.starts_with("offload: training/backward requires --grad-checkpoint 1")
+    let inner = error_inner_msg(err).unwrap_or("");
+    if inner.starts_with("extent: REFUSED:")
+        || inner.starts_with("extent: FATAL:")
+        || inner.starts_with("preflight: REFUSED:")
+    {
+        return EXIT_ERROR;
+    }
+    if inner.contains("requires ExecMode::Exact (T2)")
+        || inner.starts_with("extent init:")
+        || inner.starts_with("extent cache-teacher:")
+        || inner.starts_with("extent step:")
+        || inner.starts_with("extent exam:")
+        || inner.starts_with("bad --layers")
+        || inner.starts_with("unknown seal --quant type")
+        || inner.starts_with("--mount-staging requires --slots 1")
+        || inner.starts_with("--extent cannot be combined with")
+        || inner.starts_with("offload: training/backward requires --grad-checkpoint 1")
     {
         EXIT_USAGE_OR_FP
     } else {

@@ -159,6 +159,36 @@ impl LlamaModel {
             })
         })
     }
+
+    /// Toggle proactive cold-extent prefetch elision on any offloaded MoE store attached to `self`.
+    pub(crate) fn set_moe_exclude_extent_prefetch(&self, exclude: bool) {
+        let apply = |ex: &Experts| {
+            if let Experts::Offloaded(h) = ex {
+                h.store.set_exclude_extent_prefetch(exclude);
+            }
+        };
+        for blk in &self.layers {
+            if let FeedForward::Moe(m) = &blk.mlp {
+                apply(&m.down);
+            }
+        }
+        if let Some(g4) = self.gemma4.as_deref() {
+            for gl in &g4.layers {
+                if let Some(m) = &gl.moe {
+                    apply(&m.down_exps);
+                }
+            }
+        }
+        if let Some(nh) = self.nemotron_h.as_deref() {
+            for blk in &nh.layers {
+                match &blk.mixer {
+                    NhMixer::Ffn(FeedForward::Moe(m)) => apply(&m.down),
+                    NhMixer::Moe(m) => apply(&m.down),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 /// Uncached Nemotron-H / LFM2 decoder loop with per-`N`-block activation checkpointing
@@ -247,7 +277,7 @@ pub fn forward_prefix_until(model: &LlamaModel, tokens: &[u32], l_start: usize) 
         check_gemma4_yoco_boundary(model, l_start, false)?;
         let (mut x, env) = prepare_gemma4_env(model, g4, tokens)?;
         let end = l_start.min(model.layers.len());
-        let mut dummy_kv = Vec::new();
+        let mut dummy_kv = vec![None; g4.topology.cache_layers];
         for i in 0..end {
             x = run_gemma4_layer_with_overlay(model, g4, &env, &x, i, &mut dummy_kv, None, None, None)?;
         }
@@ -378,10 +408,11 @@ pub fn forward_with_extent_overlay(
         let n_blk = nh.layers.len();
         let mut x = x0;
         // Run frozen prefix blocks `0..first_open_blk` under `without_tracing` so `--no-prefix-cache`
-        // matches `forward_prefix_until` at 0-ULP on BF16 LFM2 and skips dead autograd graph nodes.
+        // matches `forward_prefix_until` at 0-ULP and skips dead autograd graph nodes.
         if h_start.is_none()
             && checkpoint::is_tracing()
             && let Some(&first_open_l) = overlay.keys().next()
+            && !capture_layers.iter().any(|&l| l < first_open_l)
         {
             let first_open_blk = if nh.config.lfm2.is_some() { first_open_l * 2 } else { first_open_l }.min(n_blk);
             if start_blk < first_open_blk {
@@ -396,10 +427,7 @@ pub fn forward_with_extent_overlay(
                 start_blk = first_open_blk;
             }
         }
-        let ck = model.checkpoint_every > 0
-            && checkpoint::is_tracing()
-            && capture_layers.is_empty()
-            && !collect_imatrix;
+        let ck = model.checkpoint_every > 0 && checkpoint::is_tracing() && !collect_imatrix;
         if ck {
             let step = if nh.config.lfm2.is_some() { model.checkpoint_every * 2 } else { model.checkpoint_every };
             let mut lo = start_blk;
@@ -409,24 +437,55 @@ pub fn forward_with_extent_overlay(
                 let mut xc = x_in.clone();
                 let mut chunk_leaves = Vec::new();
                 let mut chunk_ov = BTreeMap::new();
+                let mut chunk_caps = Vec::new();
+                let mut chunk_cap_blocks = Vec::new();
                 for bi in lo..hi {
                     let l = if nh.config.lfm2.is_some() { bi / 2 } else { bi };
-                    let op = if nh.config.lfm2.is_none() || bi % 2 == 1 { overlay.get(&l) } else { None };
+                    let is_ffn = nh.config.lfm2.is_none() || bi % 2 == 1;
+                    let op = if is_ffn { overlay.get(&l) } else { None };
                     if let Some(o) = op {
                         o.push_trainable_leaves(&mut chunk_leaves);
                         chunk_ov.insert(bi, o.clone());
                     }
-                    xc = run_lfm2_block_with_overlay(model, nh, &env, &xc, bi, op, None, None)?;
-                }
-                let env_c = env.clone();
-                checkpoint::register_chunk_with_leaves(model, lo, hi, chunk_leaves, &x_in, &xc, move |snap, xin| {
-                    let nhc = snap.nemotron_h.as_deref().ok_or_else(|| Error::Internal("lost nh".into()))?;
-                    let mut y = xin.clone();
-                    for bi in lo..hi {
-                        y = run_lfm2_block_with_overlay(snap, nhc, &env_c, &y, bi, chunk_ov.get(&bi), None, None)?;
+                    let cap_this = is_ffn && want_cap(l);
+                    if cap_this {
+                        chunk_cap_blocks.push(bi);
                     }
-                    Ok(y)
-                })?;
+                    let cap_opt = cap_this.then_some(&mut chunk_caps);
+                    xc = run_lfm2_block_with_overlay(model, nh, &env, &xc, bi, op, cap_opt, None)?;
+                }
+                let mut chunk_outs = Vec::with_capacity(1 + chunk_caps.len() * 2);
+                chunk_outs.push(xc.clone());
+                for c in &chunk_caps {
+                    chunk_outs.push(c.raw_logits_f32.clone());
+                    chunk_outs.push(c.weights_f32.clone());
+                }
+                captures.extend(chunk_caps);
+                let env_c = env.clone();
+                checkpoint::register_chunk_multi_with_leaves(
+                    model,
+                    lo,
+                    hi,
+                    chunk_leaves,
+                    &x_in,
+                    &chunk_outs,
+                    move |snap, xin| {
+                        let nhc = snap.nemotron_h.as_deref().ok_or_else(|| Error::Internal("lost nh".into()))?;
+                        let mut y = xin.clone();
+                        let mut rcaps = Vec::new();
+                        for bi in lo..hi {
+                            let cap_opt = chunk_cap_blocks.contains(&bi).then_some(&mut rcaps);
+                            y = run_lfm2_block_with_overlay(snap, nhc, &env_c, &y, bi, chunk_ov.get(&bi), cap_opt, None)?;
+                        }
+                        let mut outs = Vec::with_capacity(1 + rcaps.len() * 2);
+                        outs.push(y);
+                        for c in rcaps {
+                            outs.push(c.raw_logits_f32);
+                            outs.push(c.weights_f32);
+                        }
+                        Ok(outs)
+                    },
+                )?;
                 x = xc;
                 lo = hi;
             }
@@ -453,16 +512,34 @@ pub fn forward_with_extent_overlay(
             }
             None => prepare_gemma4_env(model, g4, tokens)?,
         };
-        let start_l = h_start.map_or(0, |(_, ls)| ls);
+        let mut start_l = h_start.map_or(0, |(_, ls)| ls);
         let n = model.layers.len();
+        let mut x = x0;
+        let mut kv_buf = vec![None; g4.topology.cache_layers];
+        if h_start.is_none()
+            && checkpoint::is_tracing()
+            && g4.config.num_kv_shared_layers == 0
+            && g4.config.hidden_size_per_layer_input == 0
+            && let Some(&first_open_l) = overlay.keys().next()
+            && !capture_layers.iter().any(|&l| l < first_open_l)
+            && start_l < first_open_l
+        {
+            let mut pref_kv = vec![None; g4.topology.cache_layers];
+            x = checkpoint::without_tracing(|| -> Result<Array> {
+                let mut y = x;
+                for i in start_l..first_open_l.min(n) {
+                    y = run_gemma4_layer_with_overlay(model, g4, &env, &y, i, &mut pref_kv, None, None, None)?;
+                }
+                Ok(y)
+            })?;
+            x = checkpoint::stop_grad(&x)?;
+            start_l = first_open_l.min(n);
+        }
         let ck = model.checkpoint_every > 0
             && checkpoint::is_tracing()
             && g4.config.num_kv_shared_layers == 0
             && g4.config.hidden_size_per_layer_input == 0
-            && capture_layers.is_empty()
             && !collect_imatrix;
-        let mut x = x0;
-        let mut kv_buf = Vec::new();
         if ck {
             let mut lo = start_l;
             while lo < n {
@@ -471,24 +548,55 @@ pub fn forward_with_extent_overlay(
                 let mut xc = x_in.clone();
                 let mut chunk_leaves = Vec::new();
                 let mut chunk_ov = BTreeMap::new();
+                let mut chunk_caps = Vec::new();
+                let mut chunk_cap_layers = Vec::new();
                 for i in lo..hi {
                     let op = overlay.get(&i);
                     if let Some(o) = op {
                         o.push_trainable_leaves(&mut chunk_leaves);
                         chunk_ov.insert(i, o.clone());
                     }
-                    xc = run_gemma4_layer_with_overlay(model, g4, &env, &xc, i, &mut kv_buf, op, None, None)?;
-                }
-                let env_c = env.clone();
-                checkpoint::register_chunk_with_leaves(model, lo, hi, chunk_leaves, &x_in, &xc, move |snap, xin| {
-                    let g4c = snap.gemma4.as_deref().ok_or_else(|| Error::Internal("lost g4".into()))?;
-                    let mut y = xin.clone();
-                    let mut dk = Vec::new();
-                    for i in lo..hi {
-                        y = run_gemma4_layer_with_overlay(snap, g4c, &env_c, &y, i, &mut dk, chunk_ov.get(&i), None, None)?;
+                    let cap_this = want_cap(i);
+                    if cap_this {
+                        chunk_cap_layers.push(i);
                     }
-                    Ok(y)
-                })?;
+                    let cap_opt = cap_this.then_some(&mut chunk_caps);
+                    xc = run_gemma4_layer_with_overlay(model, g4, &env, &xc, i, &mut kv_buf, op, cap_opt, None)?;
+                }
+                let mut chunk_outs = Vec::with_capacity(1 + chunk_caps.len() * 2);
+                chunk_outs.push(xc.clone());
+                for c in &chunk_caps {
+                    chunk_outs.push(c.raw_logits_f32.clone());
+                    chunk_outs.push(c.weights_f32.clone());
+                }
+                captures.extend(chunk_caps);
+                let env_c = env.clone();
+                let n_kv = g4.topology.cache_layers;
+                checkpoint::register_chunk_multi_with_leaves(
+                    model,
+                    lo,
+                    hi,
+                    chunk_leaves,
+                    &x_in,
+                    &chunk_outs,
+                    move |snap, xin| {
+                        let g4c = snap.gemma4.as_deref().ok_or_else(|| Error::Internal("lost g4".into()))?;
+                        let mut y = xin.clone();
+                        let mut dk = vec![None; n_kv];
+                        let mut rcaps = Vec::new();
+                        for i in lo..hi {
+                            let cap_opt = chunk_cap_layers.contains(&i).then_some(&mut rcaps);
+                            y = run_gemma4_layer_with_overlay(snap, g4c, &env_c, &y, i, &mut dk, chunk_ov.get(&i), cap_opt, None)?;
+                        }
+                        let mut outs = Vec::with_capacity(1 + rcaps.len() * 2);
+                        outs.push(y);
+                        for c in rcaps {
+                            outs.push(c.raw_logits_f32);
+                            outs.push(c.weights_f32);
+                        }
+                        Ok(outs)
+                    },
+                )?;
                 x = xc;
                 lo = hi;
             }

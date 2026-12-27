@@ -153,8 +153,9 @@ pub fn compute_log_p_tail_t0(
     }
 }
 
-/// Build `RmtcRecord`s from `F32` teacher logits `[N, V]` under `ExecMode::Exact` (T2 `log_softmax`,
-/// `logsumexp`, `top_k(64)` -> stored LE `f16` RNE -> host T0 `log_p_tail`).
+/// Build `RmtcRecord`s from `F32` teacher logits `[N, V]` under `ExecMode::Exact` (chunked at
+/// `LOSS_CHUNK_ROWS = 128`, T2 `log_softmax` + `logsumexp` -> exact `moe_topk` selection order
+/// for arbitrary `V >= 64` -> stored LE `f16` RNE -> host T0 `log_p_tail`).
 pub fn build_rmtc_records_from_logits(logits: &Array, vocab_size: u32) -> Result<Vec<RmtcRecord>> {
     let &[n, v] = logits.shape() else {
         return Err(Error::InvalidArgument(format!(
@@ -170,49 +171,66 @@ pub fn build_rmtc_records_from_logits(logits: &Array, vocab_size: u32) -> Result
     if n == 0 {
         return Ok(Vec::new());
     }
-    let z = if logits.dtype() == Dtype::F32 {
-        logits.clone()
-    } else {
-        logits.try_astype(Dtype::F32)?
-    };
-    let lse_arr = z.try_logsumexp(-1)?;
-    let log_probs = z.try_log_softmax(-1)?;
-    let top_ids_arr = log_probs.try_top_k(RMTC_K_TOP)?;
-    let top_lp_arr = log_probs.try_gather_last(&top_ids_arr)?;
-    crate::eval(&[&lse_arr, &top_ids_arr, &top_lp_arr])?;
-
-    let lse_vec = lse_arr.to_vec()?;
-    let ids_vec = top_ids_arr.to_bits()?;
-    let lp_vec = top_lp_arr.to_vec()?;
-
+    let chunk_rows = super::loss::LOSS_CHUNK_ROWS;
     let mut records = Vec::with_capacity(n);
-    for (row, &lse) in lse_vec.iter().enumerate().take(n) {
-        if !lse.is_finite() {
-            return Err(Error::InvalidArgument(
-                "extent cache-teacher: non-finite top-64 mass".into(),
-            ));
-        }
-        let mut top_ids = [0u32; RMTC_K_TOP];
-        let mut top_logprobs_f16 = [0u16; RMTC_K_TOP];
-        let base = row * RMTC_K_TOP;
-        for j in 0..RMTC_K_TOP {
-            let id = ids_vec[base + j];
-            let lp = lp_vec[base + j];
-            if !lp.is_finite() || lp > 0.0 {
+    let mut id_scratch: Vec<u32> = Vec::with_capacity(v);
+    for lo in (0..n).step_by(chunk_rows) {
+        let hi = (lo + chunk_rows).min(n);
+        let z_slice = if lo == 0 && hi == n {
+            logits.clone()
+        } else {
+            logits.try_slice(0, lo, hi)?
+        };
+        let z = if z_slice.dtype() == Dtype::F32 {
+            z_slice
+        } else {
+            z_slice.try_astype(Dtype::F32)?
+        };
+        let lse_arr = z.try_logsumexp(-1)?;
+        let log_probs = z.try_log_softmax(-1)?;
+        crate::eval(&[&lse_arr, &log_probs])?;
+
+        let lse_vec = lse_arr.to_vec()?;
+        let lp_all = log_probs.to_vec()?;
+        for (row_idx, &lse) in lse_vec.iter().enumerate().take(hi - lo) {
+            if !lse.is_finite() {
                 return Err(Error::InvalidArgument(
                     "extent cache-teacher: non-finite top-64 mass".into(),
                 ));
             }
-            top_ids[j] = id;
-            top_logprobs_f16[j] = f32_to_f16(lp);
+            let row = &lp_all[row_idx * v..(row_idx + 1) * v];
+            id_scratch.clear();
+            id_scratch.extend(0..v as u32);
+            let cmp = |a: &u32, b: &u32| {
+                let ka = reference::moe::desc_key(row[*a as usize]);
+                let kb = reference::moe::desc_key(row[*b as usize]);
+                ka.cmp(&kb).then_with(|| a.cmp(b))
+            };
+            if RMTC_K_TOP < v {
+                id_scratch.select_nth_unstable_by(RMTC_K_TOP, cmp);
+                id_scratch.truncate(RMTC_K_TOP);
+            }
+            id_scratch.sort_unstable();
+            let mut top_ids = [0u32; RMTC_K_TOP];
+            let mut top_logprobs_f16 = [0u16; RMTC_K_TOP];
+            for (j, &id) in id_scratch.iter().enumerate() {
+                let lp = row[id as usize];
+                if !lp.is_finite() || lp > 0.0 {
+                    return Err(Error::InvalidArgument(
+                        "extent cache-teacher: non-finite top-64 mass".into(),
+                    ));
+                }
+                top_ids[j] = id;
+                top_logprobs_f16[j] = f32_to_f16(lp);
+            }
+            let log_p_tail = compute_log_p_tail_t0(&top_ids, &top_logprobs_f16, vocab_size)?;
+            records.push(RmtcRecord {
+                top_ids,
+                top_logprobs_f16,
+                logsumexp: lse,
+                log_p_tail,
+            });
         }
-        let log_p_tail = compute_log_p_tail_t0(&top_ids, &top_logprobs_f16, vocab_size)?;
-        records.push(RmtcRecord {
-            top_ids,
-            top_logprobs_f16,
-            logsumexp: lse,
-            log_p_tail,
-        });
     }
     Ok(records)
 }
@@ -307,10 +325,15 @@ pub fn write_rmtc_file(
             "extent cache-teacher requires ExecMode::Exact (T2)".into(),
         ));
     }
+    if header.seq_len < 2 || header.sup_len == 0 {
+        return Err(Error::InvalidArgument(
+            "RMTCACHE requires seq_len >= 2 and sup_len >= 1".into(),
+        ));
+    }
     for (i, &pos) in sup_pos.iter().enumerate() {
-        if u64::from(pos) >= header.seq_len || (i > 0 && pos <= sup_pos[i - 1]) {
+        if u64::from(pos).saturating_add(1) >= header.seq_len || (i > 0 && pos <= sup_pos[i - 1]) {
             return Err(Error::InvalidArgument(
-                "RMTCACHE sup_pos must be strictly ascending and < seq_len".into(),
+                "RMTCACHE sup_pos must be strictly ascending and < seq_len - 1".into(),
             ));
         }
     }
@@ -485,11 +508,17 @@ pub fn read_rmtc_file(
         .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect();
+    if seq_len < 2 || sup_len == 0 {
+        return Err(corrupt_cache(
+            path,
+            format!("invalid lengths (seq_len={seq_len}, sup_len={sup_len})"),
+        ));
+    }
     for (i, &pos) in sup_pos.iter().enumerate() {
-        if u64::from(pos) >= seq_len || (i > 0 && pos <= sup_pos[i - 1]) {
+        if u64::from(pos).saturating_add(1) >= seq_len || (i > 0 && pos <= sup_pos[i - 1]) {
             return Err(corrupt_cache(
                 path,
-                format!("sup_pos[{i}] = {pos} not strictly ascending < {seq_len}"),
+                format!("sup_pos[{i}] = {pos} not strictly ascending < seq_len - 1 ({seq_len})"),
             ));
         }
     }

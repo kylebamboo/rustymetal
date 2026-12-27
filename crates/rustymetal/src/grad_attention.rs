@@ -6,6 +6,7 @@
 //! cotangents come from `grad::vjp` over the sliced forward. `dQ` chunks are concatenated;
 //! `dK` / `dV` chunks are folded in `F32` and rounded once to the activation dtype.
 
+use crate::grad::constant;
 use crate::{Array, AttnMask, BinaryOp, CompareOp, Device, Dtype, Result};
 
 /// Query rows per attention backward chunk (matches `eval/attention.rs`).
@@ -185,7 +186,7 @@ pub(crate) fn attention_vjp(q: &Array, k: &Array, v: &Array, g: &Array, scale: f
     // Single full-range chunk: literally the unchunked graph (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §2).
     if tq <= ATTN_BWD_CHUNK_ROWS && key_range(mask, 0, tq, tk) == (0, tk) {
         let (_, gs) = crate::grad::vjp(
-            |p| Ok(vec![crate::grad::unfused_attention(&p[0], &p[1], &p[2], scale, mask)?]),
+            |p| Ok(vec![unfused_attention(&p[0], &p[1], &p[2], scale, mask)?]),
             &[q.clone(), k.clone(), v.clone()],
             std::slice::from_ref(g),
         )?;
@@ -236,4 +237,71 @@ pub(crate) fn attention_vjp(q: &Array, k: &Array, v: &Array, g: &Array, scale: f
     let dk = fold_k.finish(tk)?;
     let dv = fold_v.finish(tk)?;
     Ok(vec![Some(dq), Some(dk), Some(dv)])
+}
+
+/// y = (x * r) * w with r = rsqrt(mean(x^2) + eps) per row (last axis); computed in f32.
+pub(crate) fn rms_norm_vjp(x: &Array, w: &Array, eps: f32, g: &Array) -> Result<Vec<Option<Array>>> {
+    let f = Dtype::F32;
+    let (x32, w32, g32) = (x.try_astype(f)?, w.try_astype(f)?, g.try_astype(f)?);
+    let dev = x.device();
+    let r = x32.try_binary(&x32, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?.try_binary(&constant(eps, f, dev)?, BinaryOp::Add)?.try_rsqrt()?;
+    let gw_ = g32.try_binary(&w32, BinaryOp::Mul)?;
+    let m = gw_.try_binary(&x32, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?;
+    let r3 = r.try_binary(&r, BinaryOp::Mul)?.try_binary(&r, BinaryOp::Mul)?;
+    let gx = r.try_binary(&gw_, BinaryOp::Mul)?.try_binary(&x32.try_binary(&r3, BinaryOp::Mul)?.try_binary(&m, BinaryOp::Mul)?, BinaryOp::Sub)?;
+    let gw = g32.try_binary(&x32.try_binary(&r, BinaryOp::Mul)?, BinaryOp::Mul)?.try_sum_to_shape(w.shape())?;
+    Ok(vec![Some(gx.try_astype(x.dtype())?), Some(gw.try_astype(w.dtype())?)])
+}
+
+/// y = xhat * w + b, xhat = (x - mean) * rsqrt(var + eps); computed in f32.
+pub(crate) fn layer_norm_vjp(x: &Array, w: &Array, b: &Array, eps: f32, g: &Array) -> Result<Vec<Option<Array>>> {
+    let f = Dtype::F32;
+    let (x32, w32, g32) = (x.try_astype(f)?, w.try_astype(f)?, g.try_astype(f)?);
+    let dev = x.device();
+    let mu = x32.try_mean_axes(&[-1], true)?;
+    let xc = x32.try_binary(&mu, BinaryOp::Sub)?;
+    let var = xc.try_binary(&xc, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?;
+    let r = var.try_binary(&constant(eps, f, dev)?, BinaryOp::Add)?.try_rsqrt()?;
+    let xhat = xc.try_binary(&r, BinaryOp::Mul)?;
+    let gxh = g32.try_binary(&w32, BinaryOp::Mul)?;
+    let t = gxh
+        .try_binary(&gxh.try_mean_axes(&[-1], true)?, BinaryOp::Sub)?
+        .try_binary(&xhat.try_binary(&gxh.try_binary(&xhat, BinaryOp::Mul)?.try_mean_axes(&[-1], true)?, BinaryOp::Mul)?, BinaryOp::Sub)?;
+    let gx = r.try_binary(&t, BinaryOp::Mul)?;
+    let gw = g32.try_binary(&xhat, BinaryOp::Mul)?.try_sum_to_shape(w.shape())?;
+    let gb = g32.try_sum_to_shape(b.shape())?;
+    Ok(vec![Some(gx.try_astype(x.dtype())?), Some(gw.try_astype(w.dtype())?), Some(gb.try_astype(b.dtype())?)])
+}
+
+/// The graph that defines fused attention (docs/FP_CONTRACT.md): softmax((q @ k^T) * scale +
+/// mask) @ v with grouped-query broadcasting; bit-identical to `Array::attention`.
+pub(crate) fn unfused_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+    let (b, h, tq, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
+    let (hkv, tk) = (k.shape()[1], k.shape()[2]);
+    let gq = h / hkv;
+    let (dt, dev) = (q.dtype(), q.device());
+    let q5 = q.try_reshape(&[b, hkv, gq, tq, d])?;
+    let k5 = k.try_reshape(&[b, hkv, 1, tk, d])?;
+    let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
+    let mut s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&constant(scale, dt, dev)?, BinaryOp::Mul)?;
+    if !matches!(mask, AttnMask::None) {
+        let m: Vec<f32> = (0..tq * tk).map(|e| if mask.visible(e / tk, e % tk).unwrap_or(false) { 0.0 } else { f32::NEG_INFINITY }).collect();
+        s = s.try_binary(&Array::from_slice(&m, &[tq, tk], dev)?.try_astype(dt)?, BinaryOp::Add)?;
+    }
+    s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
+}
+
+/// SwiGLU's derivative in f32, rounded once to each input's dtype (docs/FP_CONTRACT.md, autodiff).
+pub(crate) fn swiglu_vjp(gate: &Array, up: &Array, g: &Array) -> Result<Vec<Option<Array>>> {
+    let f = Dtype::F32;
+    let dev = gate.device();
+    let (x, u, gy) = (gate.try_astype(f)?, up.try_astype(f)?, g.try_astype(f)?);
+    let one = constant(1.0, f, dev)?;
+    let e = x.try_binary(&constant(-1.0, f, dev)?, BinaryOp::Mul)?.try_exp()?;
+    let d = one.try_binary(&e, BinaryOp::Add)?;
+    let s = one.try_binary(&d, BinaryOp::Div)?;
+    let du = gy.try_binary(&x.try_binary(&d, BinaryOp::Div)?, BinaryOp::Mul)?;
+    let ds = one.try_binary(&x.try_binary(&one.try_binary(&s, BinaryOp::Sub)?, BinaryOp::Mul)?, BinaryOp::Add)?;
+    let dx = gy.try_binary(&u, BinaryOp::Mul)?.try_binary(&s, BinaryOp::Mul)?.try_binary(&ds, BinaryOp::Mul)?;
+    Ok(vec![Some(dx.try_astype(gate.dtype())?), Some(du.try_astype(up.dtype())?)])
 }

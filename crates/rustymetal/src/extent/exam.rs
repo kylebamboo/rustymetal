@@ -34,6 +34,31 @@ pub struct CoreDriftThresholds {
     pub max_router_js: Option<f64>,
 }
 
+impl CoreDriftThresholds {
+    /// Fail-closed validation rejecting `NaN` / non-finite / out-of-range drift thresholds so
+    /// a `NaN` CLI flag can never silently disable exit-30 rollback.
+    pub fn validate(&self) -> Result<()> {
+        if !self.max_kl.is_finite() || self.max_kl < 0.0 {
+            return Err(Error::InvalidArgument("extent step: --max-kl must be finite >= 0".into()));
+        }
+        if !self.max_ppl_rel.is_finite() || self.max_ppl_rel < 0.0 {
+            return Err(Error::InvalidArgument("extent step: --max-ppl-rel must be finite >= 0".into()));
+        }
+        if !self.max_router_tv.is_finite() || !(0.0..=1.0).contains(&self.max_router_tv) {
+            return Err(Error::InvalidArgument("extent step: --max-router-tv must be finite in [0, 1]".into()));
+        }
+        if !self.min_router_jaccard.is_finite() || !(0.0..=1.0).contains(&self.min_router_jaccard) {
+            return Err(Error::InvalidArgument("extent step: --min-router-jaccard must be finite in [0, 1]".into()));
+        }
+        if let Some(js) = self.max_router_js
+            && (!js.is_finite() || js < 0.0)
+        {
+            return Err(Error::InvalidArgument("extent step: --max-router-js must be finite >= 0".into()));
+        }
+        Ok(())
+    }
+}
+
 impl Default for CoreDriftThresholds {
     fn default() -> Self {
         Self {
@@ -66,6 +91,7 @@ pub fn evaluate_core_drift_t0(
     probe_tokens: &[Vec<u32>],
     cfg: &CoreDriftThresholds,
 ) -> Result<CoreDriftReport> {
+    cfg.validate()?;
     if probe_tokens.is_empty() {
         return Err(Error::InvalidArgument("evaluate_core_drift_t0: empty probe set".into()));
     }
@@ -134,15 +160,14 @@ pub fn evaluate_core_drift_t0(
         }
     }
 
-    let ppl_rel = if nll_count > 0 {
-        let base_ppl = ppl_from_mean_nll_t0(base_nll_sum / (nll_count as f64))
-            .map_err(Error::InvalidArgument)?;
-        let cand_ppl = ppl_from_mean_nll_t0(cand_nll_sum / (nll_count as f64))
-            .map_err(Error::InvalidArgument)?;
-        (cand_ppl - base_ppl) / base_ppl
-    } else {
-        0.0
-    };
+    if nll_count == 0 {
+        return Err(Error::InvalidArgument("extent step: no scored tokens".into()));
+    }
+    let base_ppl = ppl_from_mean_nll_t0(base_nll_sum / (nll_count as f64))
+        .map_err(Error::InvalidArgument)?;
+    let cand_ppl = ppl_from_mean_nll_t0(cand_nll_sum / (nll_count as f64))
+        .map_err(Error::InvalidArgument)?;
+    let ppl_rel = (cand_ppl - base_ppl) / base_ppl;
 
     let (_toks, mean_jaccard, mean_tv, mean_js) = if !base_routes_all.is_empty() {
         moe_router_drift_t0(&base_routes_all, &cand_routes_all).map_err(Error::InvalidArgument)?
@@ -379,10 +404,17 @@ pub fn run_extent_exam(
     let (status, exit_code, stderr_msg) = if passed {
         ("pass".to_owned(), EXIT_OK, None)
     } else {
-        let msg = format!(
-            "extent exam failed: score {exam_score:.4} < {min_exam_score:.4} (failing_doc_ids=[{}])",
-            failing_doc_ids.join(", ")
-        );
+        let msg = if exam_score < min_exam_score {
+            format!(
+                "extent exam failed: score {exam_score:.4} < {min_exam_score:.4} (failing_doc_ids=[{}])",
+                failing_doc_ids.join(", ")
+            )
+        } else {
+            format!(
+                "extent exam failed: score {exam_score:.4} >= {min_exam_score:.4} but per-doc recall < {min_doc_recall:.4} (failing_doc_ids=[{}])",
+                failing_doc_ids.join(", ")
+            )
+        };
         ("fail".to_owned(), EXIT_EXAM_FAILED, Some(msg))
     };
 

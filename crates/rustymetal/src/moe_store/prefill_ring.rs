@@ -58,9 +58,27 @@ impl PrefillStagingRing {
     }
 
     pub const fn mode(&self) -> PrefillStagingMode { self.mode }
-    pub fn set_exclude_extent_prefetch(&mut self, exclude: bool) { self.exclude_extents = exclude; }
+    pub fn set_exclude_extent_prefetch(&mut self, exclude: bool) {
+        if self.exclude_extents != exclude {
+            self.drain_worker_and_recycle();
+            self.bank_loaded_layer = [None, None];
+            self.exclude_extents = exclude;
+        }
+    }
     pub fn exclude_extent_prefetch(&self) -> bool { self.exclude_extents }
     pub fn bank(&self, bank_idx: usize) -> &GlobalPrefillBank { &self.banks[bank_idx % self.banks.len()] }
+
+    /// Demand-load a layer's full `[Core | extent_segments]` into `bank` on an unexpected hit
+    /// to a cold sealed extent during extent training (`approved-spec.md` §8.1 & §8.4).
+    pub(super) fn reload_bank_with_extents(
+        &mut self,
+        bank: usize,
+        desc: &PhysicalMoeLayerDesc,
+    ) -> Result<Vec<(usize, usize)>> {
+        let offs = self.load_sync_into_bank_filtered(bank, desc, false)?;
+        self.bank_loaded_layer[bank] = Some((desc.phys_layer, desc.num_experts, offs.clone()));
+        Ok(offs)
+    }
 
     pub fn enter_prefill<D: DirectoryLifecycle, S: GpuStreamSync>(
         &mut self, dir: &mut D, sync: &mut S, first_layer: Option<u16>, layers: &BTreeMap<u16, PhysicalMoeLayerDesc>,
@@ -179,6 +197,15 @@ impl PrefillStagingRing {
     }
 
     fn load_sync_into_bank(&mut self, bank: usize, desc: &PhysicalMoeLayerDesc) -> core::result::Result<Vec<(usize, usize)>, MoeStoreError> {
+        self.load_sync_into_bank_filtered(bank, desc, self.exclude_extents)
+    }
+
+    fn load_sync_into_bank_filtered(
+        &mut self,
+        bank: usize,
+        desc: &PhysicalMoeLayerDesc,
+        exclude_extents: bool,
+    ) -> core::result::Result<Vec<(usize, usize)>, MoeStoreError> {
         let (plane_offsets, used_len) = compute_layer_plane_offsets(desc)?;
         let (lock, _, _) = &*self.worker_shared;
         let mut buf = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -187,7 +214,7 @@ impl PrefillStagingRing {
         let mut raw_scratch = Vec::new();
         let res = load_layer_into_packed_buf_filtered(
             desc.phys_layer, desc.num_experts, &desc.components, &plane_offsets, &mut buf[..used_len],
-            &mut raw_scratch, self.exclude_extents,
+            &mut raw_scratch, exclude_extents,
         )
             .and_then(|()| self.banks[bank].write_packed(&buf[..used_len]));
         lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recycle_buf = Some(buf);

@@ -125,6 +125,10 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
     `extent init: down_exps_scale median input is non-finite`), NOT `1.0`, and applied post-merge
     as `R_dt(f32(d_exp) * s_e)`.
   - `W`, `b`, and `down_exps_scale.extent` are AdamW parameters; Core `router.scale` is frozen.
+- **AdamW weight-decay gauge rule (all architectures):**
+  - Decoupled weight decay applies `wd_mult = 0.0` to all 1D parameters (`router_b`,
+    `down_exps_scale.extent`) and `wd_mult = 1.0` to all 2D/3D weights (`router_w`, `gate`, `up`,
+    `down`), matching the repository optimizer gauge rule across fresh and resumed steps.
 - **`LFM2-8B-A1B` (`route_v3`, `leading_dense_block_count = 2`):**
   - Refuse any target layer `< leading_dense_block_count` (exit `2`:
     `extent init: layer {i} has no router (refusing extent on a dense block)`).

@@ -41,6 +41,7 @@ struct MoeStoreState {
     prefill: Option<PrefillStagingRing>,
     prefill_step: usize,
     in_prefill: bool,
+    exclude_extent_prefetch: bool,
     lookahead: Option<LookaheadRuntime>,
 }
 
@@ -106,6 +107,7 @@ impl MoeOffloadStore {
                 prefill,
                 prefill_step: 0,
                 in_prefill: false,
+                exclude_extent_prefetch: false,
                 lookahead: la_rt,
             }),
         }))
@@ -121,6 +123,7 @@ impl MoeOffloadStore {
     /// during `extent train` so cold sealed extents issue `0` `pread` bytes (`approved-spec.md` §8.1).
     pub fn set_exclude_extent_prefetch(&self, exclude: bool) {
         let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.exclude_extent_prefetch = exclude;
         if let Some(ref mut pf) = st.prefill {
             pf.set_exclude_extent_prefetch(exclude);
         }
@@ -335,7 +338,9 @@ impl MoeOffloadStore {
             if st.prefill.is_none() {
                 for p in st.pools.values_mut() { p.arena.check_exclusive()?; }
                 st.pools.clear();
-                st.prefill = Some(PrefillStagingRing::new(st.prefill_mode, self.device)?);
+                let mut ring = PrefillStagingRing::new(st.prefill_mode, self.device)?;
+                ring.set_exclude_extent_prefetch(st.exclude_extent_prefetch);
+                st.prefill = Some(ring);
             }
             let MoeStoreState { pools, prefill, prefill_step, in_prefill, .. } = &mut *st;
             let ring = prefill.as_mut().ok_or(MoeStoreError::ArenaBufferTooSmall)?;

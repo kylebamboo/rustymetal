@@ -822,4 +822,29 @@ profile entry. See the [measurement and output rules](SERVE_TUNING.md#generating
 | `--json` | off | Print the saved profile entry JSON on a successful live run. Dry runs print the text summary. |
 | `-h`, `--help` | off | Print command help and exit. |
 
+### 9.10 `rustymetal extent`
+
+Sparse MoE Auto-Extents workflow for BF16 MoE Cores (`LFM2-8B-A1B`, `Gemma 4 26B-A4B`): initialize a `.extent.open/` staging workspace, cache `ExecMode::Exact` sparse top-64 + tail teacher distributions (`RMTCACHE` v1), run LEGO + 65-way KL + anchor training with `RMSTREAM` v1 prefix caching and T0 Core-drift exit-30 rollback, run closed-book greedy recall exams, and seal into an atomic `.extent.gguf` v1 sidecar.
+
+```sh
+rustymetal extent init          -m <core> --workspace <dir.extent.open> --layers <L0..L1|L0,L1> [--experts-per-layer <N>] [options]
+rustymetal extent cache-teacher -m <core> --workspace <dir.extent.open> --doc <file> --doc-id <id> [options]
+rustymetal extent step          -m <core> --workspace <dir.extent.open> [options]
+rustymetal extent exam          -m <core> (--workspace <dir> | --extent <file> | --extent-dir <dir>) --probes <file.jsonl> [options]
+rustymetal extent seal          -m <core> --workspace <dir.extent.open> --output <file.extent.gguf> [options]
+```
+
+**Exit codes & JSON receipts (`schema: "rustymetal.extent/1"`):**
+
+- Exits **`0`** (ok / ready / pass / sealed), **`10`** (`step` staged: `doc_count < seal_at_docs`), **`20`** (`exam` or `step --run-exam` failed with `failing_doc_ids`), and **`30`** (`step` rolled back on T0 Core-drift breach) emit exactly **one compact JSON line on `stdout`** and all diagnostics/warnings on `stderr`.
+- Exits **`2`** (CLI / flag / pre-load validation / FP-contract faults, including `--fast`) and **`1`** (safety / mount / IO / format / preflight / rollback-fatal refusals, including `--offload-optimizer` and `--quant nvfp4`) emit the error on `stderr` only with **empty `stdout`**.
+
+| Subcommand | Options |
+|---|---|
+| `init` | `-m`/`--model PATH` (required), `--workspace DIR` (required), `--layers L0..L1\|L0,L1` (required), `--id ID` (`[a-z0-9_-]{1,64}`), `--experts-per-layer N` (`>= 1`, default `1`), `--seal-at-docs N` (default `5`), `--anchors FILE` (16 non-empty lines), `--index-card TEXT` (`<= 16 KiB`), `--no-prefix-cache`, `--seed U64` (default `42`), `--cpu`, `-h`/`--help`. |
+| `cache-teacher` | `-m`/`--model PATH` (required), `--workspace DIR` (required), `--doc FILE` (required), `--doc-id ID` (required), `--top-k 64` (must be `64`), `--ctx N` (`>= 1`), `--fast` (refused, exit `2`), `--cpu`, `-h`/`--help`. |
+| `step` | `-m`/`--model PATH` (required), `--workspace DIR` (required), `--doc-id ID` (repeatable), `--epochs N` (`>= 1`, default `1`), `--lr F` (`1e-4`), `--weight-decay F` (`0.0`), `--lambda-margin F` (`0.0625`), `--lambda-feat F` (`0.125`), `--lambda-router F` (`0.125`), `--max-kl F` (`0.08`), `--max-ppl-rel F` (`0.01`), `--max-router-tv F` (`0.10`), `--min-router-jaccard F` (`0.80`), `--max-router-js F` (optional), `--grad-checkpoint N` (`1`), `--l-start L` (conflicts with `--no-prefix-cache`), `--no-prefix-cache`, `--skip-preflight`, `--trace-peak-mem`, `--offload-optimizer` (refused, exit `1`), `--run-exam` (requires `--probes FILE`; `--probes`/`--min-doc-recall`/`--min-exam-score` require `--run-exam`), `--fast` (refused, exit `2`), `--cpu`, `-h`/`--help`. |
+| `exam` | `-m`/`--model PATH` (required), mutually exclusive `--workspace DIR` or `--extent FILE` / `--extent-dir DIR` (repeatable), `--probes FILE` (required), `--min-doc-recall F` (`0.80`), `--min-exam-score F` (`0.85`), `--max-tokens N` (`>= 1`, default `32`), `--fast` (refused, exit `2`), `--cpu`, `-h`/`--help`. |
+| `seal` | `-m`/`--model PATH` (required), `--workspace DIR` (required), `--output FILE` (required), `--quant POLICY` (`auto\|bf16\|f16\|f32\|q8_0\|q4_k\|q6_k\|q4_0\|mxfp4`; `nvfp4` refused with exit `1`; default `auto`), `--imatrix`, `--allow-unexamined`, `--target-core GGUF` (type matching & `core_fingerprint_sha256` binding), `--cpu`, `-h`/`--help`. |
+
 ---

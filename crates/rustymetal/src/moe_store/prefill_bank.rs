@@ -173,10 +173,40 @@ where
             ring.enter_prefill(&mut AllPoolDirs(pools), &mut sync, Some(desc.phys_layer), layers)?;
             (*in_prefill, *prefill_step) = (true, 0);
         }
-        let binding = ring.prepare_step_bank(*prefill_step, desc.phys_layer, layers, &mut AllPoolDirs(pools), &mut sync)?;
+        let mut binding = ring.prepare_step_bank(*prefill_step, desc.phys_layer, layers, &mut AllPoolDirs(pools), &mut sync)?;
+        let mut view_num_experts = binding.num_experts;
+        if ring.exclude_extent_prefetch()
+            && let Some(c0) = desc.components.first()
+            && let Some(core_limit) = c0.core_expert_limit()
+            && core_limit < binding.num_experts
+        {
+            let idx_u32 = orig_idx.to_bits()?;
+            let mut any_ext_hit = false;
+            for seg in &c0.extent_segments {
+                let end = seg.expert_start.saturating_add(seg.expert_count);
+                let hits = idx_u32
+                    .iter()
+                    .filter(|&&e| (e as usize) >= seg.expert_start && (e as usize) < end)
+                    .count();
+                if hits > 0 {
+                    any_ext_hit = true;
+                    eprintln!(
+                        "extent: warning: cold sealed extent 'segment-{}' received {hits} routed tokens at layer {}; demand-loading segment",
+                        seg.source_id, desc.phys_layer
+                    );
+                }
+            }
+            if any_ext_hit {
+                binding.plane_offsets = ring.reload_bank_with_extents(binding.bank_idx, desc)?;
+            } else {
+                // Zero routed hits on sealed extents: clamp view to Core so unwritten recycle_buf
+                // slots beyond `core_limit` are never bound to Metal.
+                view_num_experts = core_limit;
+            }
+        }
         let bank = ring.bank(binding.bank_idx);
         let views: Vec<Experts> = desc.components.iter().zip(&binding.plane_offsets)
-            .map(|(c, &(q_off, m_off))| bank.view_experts(c.spec, binding.num_experts, q_off, m_off))
+            .map(|(c, &(q_off, m_off))| bank.view_experts(c.spec, view_num_experts, q_off, m_off))
             .collect::<Result<_>>()?;
         let out = run_fn(&views, &vec![orig_idx.clone(); desc.components.len()], orig_idx, 0..t)?;
         drop(views);

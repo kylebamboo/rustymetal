@@ -57,11 +57,14 @@ For input `x` (`[..., M, K]` in `T_w`) and weight `w` (`[..., K, N]` in `T_w`) w
 `LoraAdapter::new_ia3` (`IA3 is not supported on --f32-residual models`),
 `FullTrainer::new` (`full fine-tuning is not supported on --f32-residual models (inference-only)`),
 `LoraAdapter::merge_into` (`LoRA merge is not supported on --f32-residual models (inference-only)`),
-`abliterate::excise_model` (`excise_model is not supported on --f32-residual models`),
-WSP `check_wsp_supported` (`WSP weight editing is not supported on --f32-residual models`),
-and reverse-mode autodiff (`grad.rs`) through mixed-output `Prim::Matmul`
-(`gradient of mixed-output matmul_f32 (--f32-residual is inference only)`) and `Prim::GatherMatmul`
-(`gradient of mixed-output gather_matmul_f32 (--f32-residual is inference only)`).
+`abliterate::excise_model` (`excise_model is not supported on --f32-residual models`), and
+WSP `check_wsp_supported` (`WSP weight editing is not supported on --f32-residual models`).
+
+Reverse-mode autodiff (`grad.rs` & `moe/vjp.rs`) supports exact mixed-output `Prim::Matmul` and
+`Prim::GatherMatmul` (`node.dtype() == F32`, `inputs[0].dtype() in {F16, BF16}`): cotangents are
+accumulated in `F32` (`g @ f32(W)`, `f32(X)^T @ g`, and `F32` `GatherMatmulDw`) and rounded once
+to each input's 16-bit dtype (`0-ULP` `GPU == CPU`), preserving `0-ULP` forward parity between
+traced and untraced execution on `F32`-residual BF16 MoE models (`docs/FP_CONTRACT_EXTENT.md`).
 
 For the student loss in `draft-train`, a frozen dense output head consumes the student hidden rows
 cast to the head weight dtype. The projection and bias addition use that dtype, followed by the

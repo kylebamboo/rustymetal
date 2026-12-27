@@ -285,4 +285,58 @@ fn extent_s1b_cli_help_fast_mode_exit_2_and_receipt_contracts() {
     assert!(line.contains("\"schema\":\"rustymetal.extent/1\""));
     assert!(line.contains("\"cmd\":\"init\""));
     assert!(line.contains("\"exit_code\":0"));
+
+    // 5. Zero-weight pre-load exit-2 validation (empty stdout, BEFORE model load) across all 5 subcommands.
+    let tmp = TmpPath::dir("rmx-ext-cli", "preload");
+    let bad_anchors = tmp.join("bad_anchors.txt");
+    std::fs::write(&bad_anchors, "only one line\n").unwrap();
+    let bad_anchors_s = bad_anchors.to_string_lossy().into_owned();
+    let huge_card = "x".repeat(16 * 1024 + 1);
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        // init
+        (vec!["extent", "init", "-m", MISSING, "--workspace", "/tmp/w", "--layers", "bad"], "bad --layers"),
+        (vec!["extent", "init", "--model", MISSING, "--workspace", "/tmp/w", "--layers", "2..3", "--experts-per-layer", "0"], "--experts-per-layer must be >= 1"),
+        (vec!["extent", "init", "--model", MISSING, "--workspace", "/tmp/w", "--layers", "2..3", "--id", "BAD!"], "invalid extent_id"),
+        (vec!["extent", "init", "--model=", "--workspace", "/tmp/w", "--layers", "2..3"], "non-empty value"),
+        (vec!["extent", "init", "-m=", "--workspace", "/tmp/w", "--layers", "2..3"], "non-empty value"),
+        (vec!["extent", "init", "--model", MISSING, "--workspace=", "--layers", "2..3"], "non-empty value"),
+        (vec!["extent", "init", "--model", MISSING, "--workspace", "/tmp/w", "--layers", "2..3", "--index-card", &huge_card], "--index-card exceeds"),
+        (vec!["extent", "init", "--model", MISSING, "--workspace", "/tmp/w", "--layers", "2..3", "--anchors", &bad_anchors_s], "expected 16 anchor probes"),
+        // cache-teacher
+        (vec!["extent", "cache-teacher", "-m", MISSING, "--workspace", "/tmp/w", "--doc", MISSING, "--doc-id", "d1", "--ctx", "0"], "--ctx must be >= 1"),
+        (vec!["extent", "cache-teacher", "--model", MISSING, "--workspace", "/tmp/w", "--doc=", "--doc-id", "d1"], "non-empty value"),
+        (vec!["extent", "cache-teacher", "--model", MISSING, "--workspace", "/tmp/w", "--doc", MISSING, "--doc-id="], "non-empty value"),
+        // step
+        (vec!["extent", "step", "-m", MISSING, "--workspace", "/tmp/w", "--run-exam"], "--run-exam requires --probes"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--probes", MISSING], "require --run-exam"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--min-doc-recall", "0.5"], "require --run-exam"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--min-exam-score", "0.5"], "require --run-exam"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--l-start", "2", "--no-prefix-cache"], "--l-start cannot be combined with --no-prefix-cache"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--max-kl", "nan"], "--max-kl must be finite"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--max-ppl-rel", "nan"], "--max-ppl-rel must be finite"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--max-router-tv", "nan"], "--max-router-tv must be finite"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--min-router-jaccard", "nan"], "--min-router-jaccard must be finite"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--max-router-js", "nan"], "--max-router-js must be finite"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--epochs", "0"], "--epochs must be >= 1"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--lr", "-1"], "--lr must be finite >= 0"),
+        (vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--weight-decay", "-0.1"], "--weight-decay must be finite >= 0"),
+        // exam
+        (vec!["extent", "exam", "-m", MISSING, "--probes", MISSING], "requires one of --workspace, --extent, or --extent-dir"),
+        (vec!["extent", "exam", "--model", MISSING, "--workspace", "/tmp/w", "--extent", "/tmp/a.extent.gguf", "--probes", MISSING], "--workspace cannot be combined with --extent or --extent-dir"),
+        (vec!["extent", "exam", "--model", MISSING, "--extent=", "--probes", MISSING], "--extent needs a non-empty path"),
+        (vec!["extent", "exam", "--model", MISSING, "--extent-dir=", "--probes", MISSING], "--extent-dir needs a non-empty path"),
+        (vec!["extent", "exam", "--model", MISSING, "--workspace", "/tmp/w", "--probes", MISSING, "--min-doc-recall", "2.0"], "--min-doc-recall must be finite in [0, 1]"),
+        (vec!["extent", "exam", "--model", MISSING, "--workspace", "/tmp/w", "--probes", MISSING, "--min-exam-score", "nan"], "--min-exam-score must be finite in [0, 1]"),
+        (vec!["extent", "exam", "--model", MISSING, "--workspace", "/tmp/w", "--probes", MISSING, "--max-tokens", "0"], "--max-tokens must be >= 1"),
+        // seal
+        (vec!["extent", "seal", "-m", MISSING, "--workspace", "/tmp/w", "--output", "/tmp/o.extent.gguf", "--quant", "bogus"], "unknown seal --quant type"),
+        (vec!["extent", "seal", "--model", MISSING, "--workspace", "/tmp/w", "--output="], "non-empty value"),
+        (vec!["extent", "seal", "--model", MISSING, "--workspace", "/tmp/w", "--output", "/tmp/o.extent.gguf", "--target-core="], "non-empty value"),
+    ];
+    for (args, expected) in cases {
+        let (c, o, e) = run_code(&args);
+        assert_eq!(c, Some(2), "expected exit 2 for {args:?}, stdout={o:?} stderr={e:?}");
+        assert!(o.trim().is_empty(), "exit 2 must emit empty stdout for {args:?}, got {o:?}");
+        assert!(e.contains(expected), "expected {expected:?} in stderr for {args:?}, got {e:?}");
+    }
 }

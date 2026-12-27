@@ -1,7 +1,7 @@
 //! `extent init`, `extent cache-teacher`, safetensors staging I/O, and default anchor probes
 //! (`approved-spec.md` §§1, 3.3, 5, 6; `docs/FP_CONTRACT_EXTENT.md` §5).
 
-use super::format::{ANCHOR_PROBE_COUNT, ExtentTensorKind};
+use super::format::{ANCHOR_PROBE_COUNT, ExtentTensorKind, MAX_INDEX_CARD_BYTES};
 use super::forward::{OpenLayerParams, check_gemma4_yoco_boundary, forward_with_extent_overlay};
 use super::receipt::{CacheTeacherReceipt, InitReceipt};
 use super::rmtc::{
@@ -100,12 +100,14 @@ pub fn lfm2_open_router_bias_z0(boundary_kth_score: f32) -> Result<f32> {
     Ok(z0)
 }
 
-/// Canonical `extent.core_arch` tag for Slice 1 models.
+/// Canonical `extent.core_arch` tag for Slice 1 training (`Gemma 4` & `LFM2` BF16 Cores).
 pub fn extent_core_arch_tag(model: &LlamaModel) -> Result<&'static str> {
     match model.arch_id() {
         ArchId::Gemma4 => Ok("gemma4"),
         ArchId::Lfm2 => Ok("lfm2moe"),
-        ArchId::NemotronH => Ok("nemotron_h_moe"),
+        ArchId::NemotronH => Err(Error::Unsupported(
+            "extent: REFUSED: Slice 1 training supports BF16 Gemma 4 and LFM2 Cores only (arch=nemotron_h_moe)".into(),
+        )),
         other => Err(Error::Unsupported(format!(
             "extent: REFUSED: --extent applies only to sparse MoE decoder models (arch={})",
             other.canonical_label()
@@ -360,6 +362,12 @@ pub fn init_extent_workspace(
     if opts.layers.is_empty() || opts.experts_per_layer == 0 {
         return Err(Error::InvalidArgument("extent init: layers and experts_per_layer must be non-empty".into()));
     }
+    if opts.index_card.len() > MAX_INDEX_CARD_BYTES {
+        return Err(Error::InvalidArgument(format!(
+            "extent init: --index-card exceeds {MAX_INDEX_CARD_BYTES} bytes (got {})",
+            opts.index_card.len()
+        )));
+    }
     let mut target_layers = opts.layers.clone();
     target_layers.sort_unstable();
     target_layers.dedup();
@@ -433,9 +441,15 @@ pub fn init_extent_workspace(
                 view.n_group
             )));
         }
-        let top_k = layer_top_k[&l];
-        let logits_all = &core_logits_by_layer[&l];
-        let idx_all = &core_idx_by_layer[&l];
+        let top_k = *layer_top_k
+            .get(&l)
+            .ok_or_else(|| Error::Internal(format!("extent init: missing top_k capture for layer {l}")))?;
+        let logits_all = core_logits_by_layer
+            .get(&l)
+            .ok_or_else(|| Error::Internal(format!("extent init: missing logits capture for layer {l}")))?;
+        let idx_all = core_idx_by_layer
+            .get(&l)
+            .ok_or_else(|| Error::Internal(format!("extent init: missing index capture for layer {l}")))?;
         let n_tok = logits_all.len() / e_core;
 
         if top_k >= e_core {
@@ -475,6 +489,11 @@ pub fn init_extent_workspace(
             for row in 0..n_tok {
                 let row_l = &logits_all[row * e_core..(row + 1) * e_core];
                 for e in 0..e_core {
+                    if !row_l[e].is_finite() || !epb_core[e].is_finite() {
+                        return Err(Error::InvalidArgument(
+                            "extent init: non-finite core router logit".into(),
+                        ));
+                    }
                     let s = reference::ops::div(
                         1.0_f32,
                         reference::ops::add(1.0_f32, reference::math::exp_f32(-row_l[e])),
@@ -517,7 +536,12 @@ pub fn init_extent_workspace(
             crate::eval(&[&cap.idx])?;
             let got = cap.idx.to_bits()?;
             let off = probe_offset_by_layer.entry(cap.layer).or_insert(0);
-            let want = &core_idx_by_layer[&cap.layer][*off..*off + got.len()];
+            let want_all = core_idx_by_layer
+                .get(&cap.layer)
+                .ok_or_else(|| Error::Internal(format!("extent init: missing core_idx for layer {}", cap.layer)))?;
+            let want = want_all
+                .get(*off..*off + got.len())
+                .ok_or_else(|| Error::Internal(format!("extent init: core_idx length mismatch at layer {}", cap.layer)))?;
             *off += got.len();
             if got.iter().any(|&e| (e as usize) >= cap.e_core) || got != want {
                 return Err(Error::InvalidArgument(
@@ -646,12 +670,19 @@ pub fn cache_teacher_doc(
     let sup_pos: Vec<u32> = (0..(tokens.len() - 1) as u32).collect();
     let hidden = model.hidden_states(&tokens[..tokens.len() - 1])?;
     let h_norm = model.norm_hidden_for_logits(&hidden)?;
-    let logits = model
-        .head_post()
-        .apply(&model.head_linear().forward(&h_norm)?)?
-        .try_astype(Dtype::F32)?;
-    let vocab_size = logits.shape().last().copied().unwrap_or(0) as u32;
-    let records = build_rmtc_records_from_logits(&logits, vocab_size)?;
+    let n_sup = sup_pos.len();
+    let vocab_size = model.head_linear().out_features() as u32;
+    let mut records = Vec::with_capacity(n_sup);
+    let chunk_rows = super::loss::LOSS_CHUNK_ROWS;
+    for lo in (0..n_sup).step_by(chunk_rows) {
+        let hi = (lo + chunk_rows).min(n_sup);
+        let hc = h_norm.try_slice(0, lo, hi)?;
+        let logits = model
+            .head_post()
+            .apply(&model.head_linear().forward(&hc)?)?
+            .try_astype(Dtype::F32)?;
+        records.extend(build_rmtc_records_from_logits(&logits, vocab_size)?);
+    }
 
     let tok_sha_hex = crate::sha256::format_hex(&crate::sha256::sha256(
         format!("vocab={}", model.config.vocab_size).as_bytes(),
