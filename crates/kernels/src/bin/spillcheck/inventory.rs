@@ -335,6 +335,10 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
     for pair in ["f32", "f16", "bf16", "f32_f16", "f32_bf16"] {
         names.push(format!("t1_mla_dyadic_attn_{pair}"));
     }
+    names.push("t1_mla_dyadic_mm_f16".into());
+    if simdgroup_bf16 {
+        names.push("t1_mla_dyadic_mm_bf16".into());
+    }
     // rel_sink_attn_t1.metal + rel_sink_decode_row_t1.metal: decode + decode_row d{64,128,256} (5 KV dtags) + decode_reduce (3)
     for dt in KV_DTYPES {
         for d in REL_SINK_D {
@@ -645,7 +649,7 @@ mod tests {
         assert_eq!(count("t1_gemma4_post_attn_norms_"), 5);
         assert_eq!(count("t1_gemma4_post_ffn_norms_"), 5);
         assert_eq!(count("t1_mla_kv_prep_"), 5);
-        assert_eq!(count("t1_mla_dyadic_"), 17);
+        assert_eq!(count("t1_mla_dyadic_"), 19);
         assert_eq!(count("t1_mla_page_moments_"), 3);
         assert_eq!(count("t1_qkv_rms_norm_rope_"), 9);
         assert_eq!(count("t1_lfm2_shortconv_decode"), 1);
@@ -654,10 +658,10 @@ mod tests {
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
         assert_eq!(count("t1_gdp_"), 12);
-        assert_eq!(names.len(), 974);
+        assert_eq!(names.len(), 976);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 972);
+        assert_eq!(no_bf16.len(), 973);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));

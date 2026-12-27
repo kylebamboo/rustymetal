@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use super::{CONTENT, MOMENT, PAGE, SINK, WIDTH, attention, route, splits, tile, tree};
 
+const MMA_TARGET_GROUPS: usize = 192;
+
 struct Shape {
     batch: usize,
     heads: usize,
@@ -15,7 +17,6 @@ struct Shape {
     k: usize,
     tiles: usize,
     tile: usize,
-    splits: usize,
     kv_bs: usize,
     tree_capacity: usize,
 }
@@ -53,10 +54,8 @@ impl Shape {
             || blocks > super::MAX_BLOCKS
             || !q.is_row_major()
             || metadata.iter().any(|a| !a.is_row_major() || a.dtype() != crate::Dtype::U32)
-            || !kv.offset().is_multiple_of(4)
             || kv.strides()[2..] != [WIDTH as isize, 1]
             || (batch > 1 && kv_bs < rows * WIDTH)
-            || !kv_bs.is_multiple_of(4)
         {
             return Err(bad_shape());
         }
@@ -69,13 +68,12 @@ impl Shape {
             k,
             tiles: heads.div_ceil(h_tile),
             tile: h_tile,
-            splits: splits(k),
             kv_bs,
             tree_capacity,
         })
     }
 
-    fn params(&self, scale: u32) -> Vec<u8> {
+    fn params(&self, scale: u32, splits: usize, q_off: usize, kv_off: usize) -> Vec<u8> {
         let mut bytes: Vec<_> = [
             self.heads as u32,
             self.rows as u32,
@@ -83,7 +81,7 @@ impl Shape {
             self.k as u32,
             self.nodes as u32,
             self.tile as u32,
-            self.splits as u32,
+            splits as u32,
             scale,
         ]
         .into_iter()
@@ -92,8 +90,47 @@ impl Shape {
         bytes.extend((self.kv_bs as u64).to_ne_bytes());
         bytes.extend((self.tree_capacity as u32).to_ne_bytes());
         bytes.extend((tree::RECORD as u32).to_ne_bytes());
+        bytes.extend((q_off as u64).to_ne_bytes());
+        bytes.extend((kv_off as u64).to_ne_bytes());
         bytes
     }
+
+    fn gather(
+        &self,
+        caps: kernels::GpuCaps,
+        pair: &str,
+        q_off: usize,
+        kv_off: usize,
+    ) -> Gather {
+        // Apple9+ is the static cutover for native 16-bit gather. The M3 Ultra
+        // scalar baseline at 6a9bccb254e5 was 46.21 ms/token of attention on
+        // GLM-4.7-Flash at 32K, k=32. That shape gets 34 splits and 102 groups.
+        let mma = caps.simdgroup_f16_f32
+            && caps.simdgroup_bf16
+            && matches!(pair, "f16" | "bf16")
+            && [q_off, kv_off, self.kv_bs].iter().all(|n| n.is_multiple_of(8));
+        if mma {
+            let heads = self.heads.div_ceil(8);
+            let target = (MMA_TARGET_GROUPS / heads.saturating_mul(self.batch)).max(1);
+            let pages = self.k + 2;
+            let splits = pages.div_ceil(pages.div_ceil(target));
+            Gather { name: format!("t1_mla_dyadic_mm_{pair}"), heads, splits, threads: 288 }
+        } else {
+            Gather {
+                name: format!("t1_mla_dyadic_attn_{pair}"),
+                heads: self.heads,
+                splits: splits(self.k),
+                threads: 128,
+            }
+        }
+    }
+}
+
+struct Gather {
+    name: String,
+    heads: usize,
+    splits: usize,
+    threads: usize,
 }
 
 pub(super) fn bad_shape() -> Error {
@@ -137,20 +174,22 @@ pub(in crate::mla) fn encode(
 
     let route_pso = pipeline(ctx, format!("t1_mla_dyadic_route_{q}_h{}", p.tile), 128)?;
     let moment_pso = pipeline(ctx, "t1_mla_dyadic_moments", 128)?;
-    let attend_pso = pipeline(ctx, format!("t1_mla_dyadic_attn_{pair}"), 32)?;
-    let merge_pso = pipeline(ctx, format!("t1_mla_dyadic_merge_{q}"), 32)?;
+    let gather = p.gather(ctx.caps, pair, inputs[0].offset(), inputs[1].offset());
+    let attend_pso = pipeline(ctx, &gather.name, gather.threads)?;
+    let merge_pso = pipeline(ctx, format!("t1_mla_dyadic_merge_{q}"), 128)?;
     let keys = scratch_array(ctx, &[p.batch, p.tiles, p.blocks])?;
     let ids = scratch_array(ctx, &[p.batch, p.tiles, p.k])?;
     let residual = scratch_array(ctx, &[p.batch, p.tiles, p.nodes, MOMENT])?;
-    let partial = scratch_array(ctx, &[p.batch, p.heads, p.splits, 516])?;
-    let params = p.params(scale);
+    let factors = scratch_array(ctx, &[p.batch, p.tiles, p.nodes, super::ROTARY / 2, 4])?;
+    let partial = scratch_array(ctx, &[p.batch, p.heads, gather.splits, 516])?;
+    let params = p.params(scale, gather.splits, inputs[0].offset(), inputs[1].offset());
     let input = |i: usize| (ins[i].buffer(), inputs[i].offset() * inputs[i].dtype().size());
 
     enc.set_pipeline(&route_pso);
-    let (qbuf, qoff) = input(0);
+    let qbuf = ins[0].buffer();
     let (tree, off) = input(2);
     let (coeff, coeff_off) = input(3);
-    enc.set_buffer(0, qbuf, qoff);
+    enc.set_buffer(0, qbuf, 0);
     enc.set_buffer(1, tree, off + 2 * WIDTH * 4);
     enc.set_buffer(2, coeff, coeff_off);
     enc.set_buffer(3, keys.buffer(), 0);
@@ -163,27 +202,29 @@ pub(in crate::mla) fn encode(
     enc.set_buffer(1, ids.buffer(), 0);
     enc.set_buffer(2, residual.buffer(), 0);
     enc.set_bytes(3, &params);
+    enc.set_buffer(4, coeff, coeff_off);
+    enc.set_buffer(5, factors.buffer(), 0);
     enc.dispatch_threadgroups(MTLSize::new(WIDTH / 32, p.nodes * p.tiles, p.batch), MTLSize::x(128));
 
     enc.set_pipeline(&attend_pso);
-    let (kbuf, koff) = input(1);
-    enc.set_buffer(0, qbuf, qoff);
-    enc.set_buffer(1, kbuf, koff);
+    enc.set_buffer(0, qbuf, 0);
+    enc.set_buffer(1, ins[1].buffer(), 0);
     enc.set_buffer(2, ids.buffer(), 0);
     enc.set_buffer(3, partial.buffer(), 0);
     enc.set_bytes(4, &params);
-    enc.dispatch_threadgroups(MTLSize::new(p.heads, p.splits, p.batch), MTLSize::x(32));
+    enc.dispatch_threadgroups(MTLSize::new(gather.heads, gather.splits, p.batch), MTLSize::x(gather.threads));
 
     enc.set_pipeline(&merge_pso);
-    enc.set_buffer(0, qbuf, qoff);
+    enc.set_buffer(0, qbuf, 0);
     enc.set_buffer(1, coeff, coeff_off);
     enc.set_buffer(2, residual.buffer(), 0);
     enc.set_buffer(3, partial.buffer(), 0);
     enc.set_buffer(4, out.buffer(), 0);
     enc.set_bytes(5, &params);
-    enc.dispatch_threadgroups(MTLSize::new(p.heads, p.batch, 1), MTLSize::x(32));
+    enc.set_buffer(6, factors.buffer(), 0);
+    enc.dispatch_threadgroups(MTLSize::new(p.heads, p.batch, 1), MTLSize::x(128));
 
-    scratch.extend([keys, ids, residual, partial]);
+    scratch.extend([keys, ids, residual, factors, partial]);
     Ok(4)
 }
 
@@ -304,4 +345,63 @@ pub(in crate::mla) fn run_cpu((scale, budget): (u32, u32), inputs: &[Array], ins
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mla_dyadic_gather_dispatch_is_static_and_bounds_split_count() {
+        let mut shape = Shape {
+            batch: 1, heads: 20, rows: 0, blocks: 512, nodes: 1, k: 32,
+            tiles: 3, tile: 8, kv_bs: 576, tree_capacity: 512,
+        };
+        let apple9 = kernels::GpuCaps { simdgroup_f16_f32: true, simdgroup_bf16: true, ..Default::default() };
+        let pre_apple9 = kernels::GpuCaps { simdgroup_bf16: false, ..apple9 };
+        for (pair, name) in [("f16", "t1_mla_dyadic_mm_f16"), ("bf16", "t1_mla_dyadic_mm_bf16")] {
+            let g = shape.gather(apple9, pair, 8, 16);
+            assert_eq!((g.name.as_str(), g.heads, g.splits, g.threads), (name, 3, 34, 288));
+            for (caps, q, kv) in [(pre_apple9, 0, 0), (apple9, 1, 0), (apple9, 0, 4)] {
+                let g = shape.gather(caps, pair, q, kv);
+                assert_eq!(g.name, format!("t1_mla_dyadic_attn_{pair}"));
+                assert_eq!((g.heads, g.splits, g.threads), (20, 4, 128));
+            }
+        }
+        for (k, n) in [(2, 1), (3, 2), (8, 2), (9, 4)] {
+            shape.k = k;
+            for dt in ["f32", "f32_f16", "f32_bf16"] {
+                let g = shape.gather(apple9, dt, 0, 0);
+                assert_eq!(g.name, format!("t1_mla_dyadic_attn_{dt}"));
+                assert_eq!(g.splits, n);
+                assert_eq!(g.threads, 128);
+            }
+        }
+        shape.kv_bs += 1;
+        assert_eq!(shape.gather(apple9, "bf16", 0, 0).name, "t1_mla_dyadic_attn_bf16");
+        shape.kv_bs -= 1;
+        shape.k = 32;
+        shape.heads = 128;
+        let g = shape.gather(apple9, "bf16", 0, 0);
+        assert_eq!((g.heads, g.splits), (16, 12));
+        shape.batch = 16;
+        assert_eq!(shape.gather(apple9, "bf16", 0, 0).splits, 1);
+    }
+
+    #[test]
+    fn mla_dyadic_layout_scratch_and_resource_errors_keep_their_payloads() -> Result<()> {
+        let ctx = crate::context()?;
+        assert!(matches!(Shape::new(&[], 1), Err(Error::InvalidArgument(s)) if s == "invalid dyadic sparse MLA input layout"));
+        for dims in [[usize::MAX, 2], [ctx.max_buffer_length / 4 + 1, 1]] {
+            assert!(matches!(
+                scratch_array(ctx, &dims),
+                Err(Error::Unsupported(s)) if s == "dyadic sparse MLA scratch exceeds Metal buffer limit"
+            ));
+        }
+        assert!(matches!(
+            pipeline(ctx, "t1_mla_dyadic_moments", usize::MAX),
+            Err(Error::Unsupported(s)) if s == "dyadic sparse MLA pipeline t1_mla_dyadic_moments exceeds threadgroup limits"
+        ));
+        Ok(())
+    }
 }

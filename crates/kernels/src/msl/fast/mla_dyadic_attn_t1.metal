@@ -47,6 +47,10 @@ static inline float t1_md_decay(float gap) {
     return gap > 88.0f ? 0.0f : fast::exp(-gap);
 }
 
+static inline float t1_md_empty_peak() {
+    return as_type<float>(0xff800000u);
+}
+
 static inline uint2 t1_md_pair(uint j, bool interleaved) {
     return interleaved ? uint2(512u + 2u * j, 513u + 2u * j) : uint2(512u + j, 544u + j);
 }
@@ -166,9 +170,21 @@ RX_MLA_SEAL(bf16, bfloat)
     out[MD_WIDTH + d] = fma(float(half_pages * (MD_PAGE / 2u)), delta * delta, left[MD_WIDTH + d] + right[MD_WIDTH + d]);
 }
 
+static inline void t1_md_rotary_factors(
+    device float4* factors, device const uint* coeff, float pos, float mass, uint lane
+) {
+#pragma METAL fp math_mode(safe)
+    const float2 cycles = t1_md_cycles(coeff, lane);
+    const float phi = t1_md_phase(simd_broadcast(pos, 0), cycles);
+    const float d = t1_md_damp(mass, 1.0f, cycles);
+    const float ec = clamp(0.5f * (1.0f + t1_md_damp(mass, 2.0f, cycles)), 0.0f, 1.0f);
+    factors[lane] = float4(precise::cos(phi), precise::sin(phi), d, ec);
+}
+
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_moments(
     device const float* tree [[buffer(0)]], device const uint* route [[buffer(1)]],
     device uint* residual [[buffer(2)]], device const RxMlaDyadic& p [[buffer(3)]],
+    device const uint* coeff [[buffer(4)]], device float4* factors [[buffer(5)]],
     uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint group [[simdgroup_index_in_threadgroup]]
 ) {
@@ -182,17 +198,23 @@ RX_MLA_SEAL(bf16, bfloat)
     tree += ulong(b) * p.tree_capacity * MD_RECORD;
     device const float* whole = tree + t1_md_node_offset(start, pages);
     device const uint* ids = route + (ulong(b) * tiles + tile) * p.budget;
-    device uint* out = residual + ((ulong(b) * tiles + tile) * p.nodes + node) * MD_MOMENT;
+    const ulong record = (ulong(b) * tiles + tile) * p.nodes + node;
+    device uint* out = residual + record * MD_MOMENT;
     const uint first = t1_md_lower(ids, p.budget, start), last = t1_md_lower(ids, p.budget, start + pages);
     const uint selected = last - first, kept = pages - selected;
     const uint d = tg.x * 32u + lane;
     if (d == 0 && group == 0) out[MD_MASS] = kept * MD_PAGE;
     if (kept == 0) return;
+    const uint mass = kept * MD_PAGE;
     if (selected == 0) {
         if (group == 0) {
             out[d] = as_type<uint>(whole[d]);
             out[MD_WIDTH + d] = as_type<uint>(whole[MD_WIDTH + d]);
-            if (d == 0) out[MD_POS] = as_type<uint>(float(MD_SINK + start * MD_PAGE) + float(pages * MD_PAGE - 1u) * 0.5f);
+            if (tg.x == 0) {
+                const float pos = float(MD_SINK + start * MD_PAGE) + float(mass - 1u) * 0.5f;
+                if (lane == 0) out[MD_POS] = as_type<uint>(pos);
+                t1_md_rotary_factors(factors + record * 32ul, coeff, pos, float(mass), lane);
+            }
         }
         return;
     }
@@ -229,14 +251,18 @@ RX_MLA_SEAL(bf16, bfloat)
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mean_sum = (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]);
     const float mean = forward ? precise::divide(mean_sum, float(n)) : mean_sum / float(n);
-    if (d == 0 && group == 0) {
-        const uint index_sum = (positions[0] + positions[1]) + (positions[2] + positions[3]);
-        const uint kept_sum = forward ? index_sum : (pages * (pages - 1u)) / 2u - index_sum;
-        const uint q_pages = kept_sum / kept;
-        const uint r_pages = kept_sum - q_pages * kept;
-        const float pos = fma(precise::divide(float(r_pages), float(kept)), float(MD_PAGE),
-            float(MD_SINK + (start + q_pages) * MD_PAGE) + 31.5f);
-        out[MD_POS] = as_type<uint>(pos);
+    if (tg.x == 0 && group == 0) {
+        float pos = 0.0f;
+        if (lane == 0) {
+            const uint index_sum = (positions[0] + positions[1]) + (positions[2] + positions[3]);
+            const uint kept_sum = forward ? index_sum : (pages * (pages - 1u)) / 2u - index_sum;
+            const uint q_pages = kept_sum / kept;
+            const uint r_pages = kept_sum - q_pages * kept;
+            pos = fma(precise::divide(float(r_pages), float(kept)), float(MD_PAGE),
+                float(MD_SINK + (start + q_pages) * MD_PAGE) + 31.5f);
+            out[MD_POS] = as_type<uint>(pos);
+        }
+        t1_md_rotary_factors(factors + record * 32ul, coeff, pos, float(mass), lane);
     }
 
     float m2 = 0.0f;
@@ -264,104 +290,121 @@ RX_MLA_SEAL(bf16, bfloat)
 }
 
 struct RxMlaSparseAcc {
-    float peak = 0.0f;
+    float peak = t1_md_empty_peak();
     float weight = 0.0f;
-    float4 v[4] = {};
-    bool bad = false;
 
-    inline void factors(float score, float mass, thread float& old_scale, thread float& new_scale) {
-        if (!t1_md_finite(score)) {
-            bad = true;
-            old_scale = 1.0f;
-            new_scale = 0.0f;
-            return;
-        }
-        if (mass == 0.0f) {
-            old_scale = 1.0f;
-            new_scale = 0.0f;
-            return;
-        }
-        if (weight == 0.0f) {
-            peak = score;
-            weight = mass;
-            old_scale = 0.0f;
-            new_scale = 1.0f;
-            return;
-        }
+    inline float2 factors(float score, float mass) {
         const float m = max(peak, score);
-        old_scale = t1_md_decay(m - peak);
-        new_scale = t1_md_decay(m - score);
-        weight = fma(weight, old_scale, mass * new_scale);
+        const float old = weight == 0.0f ? 0.0f : t1_md_decay(m - peak);
+        const float add = mass * t1_md_decay(m - score);
+        weight = fma(weight, old, add);
         peak = m;
+        return float2(old, add);
     }
 };
 
 template <typename K>
-static inline void t1_md_exact(
-    device const vec<K, 4>* row, threadgroup const float4* q, float scale, uint lane,
-    thread RxMlaSparseAcc& a
-) {
-#pragma METAL fp math_mode(safe)
-    float score = 0.0f;
-    #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-        const uint j = lane + i * 32;
-        score += dot(float4(row[j]), q[j]);
-    }
-    if (lane < 16) score += dot(float4(row[128 + lane]), q[128 + lane]);
-    float old_scale, new_scale;
-    a.factors(scale * simd_sum(score), 1.0f, old_scale, new_scale);
-    #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-        const float4 value = float4(row[lane + i * 32]);
-        a.bad |= !t1_md_finite4(value);
-        a.v[i] = fma(value, new_scale, a.v[i] * old_scale);
-    }
+static inline float4 t1_md_load4(device const K* row, uint j, bool aligned) {
+    if (aligned) return float4(reinterpret_cast<device const vec<K, 4>*>(row)[j]);
+    const uint d = 4u * j;
+    return float4(t1_to_f32(row[d]), t1_to_f32(row[d + 1]), t1_to_f32(row[d + 2]), t1_to_f32(row[d + 3])); // lint: allow-scalar-cast (unaligned view)
 }
 
 template <typename Q, typename K>
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_attn(
-    device const vec<Q, 4>* q [[buffer(0)]], device const vec<K, 4>* kv [[buffer(1)]],
+    device const Q* q [[buffer(0)]], device const K* kv [[buffer(1)]],
     device const uint* route [[buffer(2)]], device float* partial [[buffer(3)]],
-    device const RxMlaDyadic& p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    device const RxMlaDyadic& params [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint row = tg.z * p.heads + tg.x;
-    threadgroup float4 query[144];
-    for (uint j = lane; j < 144; j += 32) query[j] = float4(q[ulong(row) * 144 + j]);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    kv += ulong(tg.z) * (p.kv_bs / 4ul);
-    RxMlaSparseAcc a;
-    if (tg.y == 0) {
-        for (uint r = 0; r < MD_SINK; ++r) t1_md_exact(kv + ulong(r) * 144ul, query, p.scale, lane, a);
-        for (uint r = MD_SINK + p.blocks * MD_PAGE; r < p.rows; ++r) {
-            t1_md_exact(kv + ulong(r) * 144ul, query, p.scale, lane, a);
-        }
-    }
-    const float anchor = a.peak;
-    const uint tile_row = tg.z * ((p.heads + p.tile - 1) / p.tile) + tg.x / p.tile;
-    device const uint* ids = route + ulong(tile_row) * p.budget;
+#pragma METAL fp math_mode(safe)
+    threadgroup RxMlaDyadic p;
+    threadgroup float4 query[144], values[4][128], stats[4];
+    threadgroup bool stripe_bad[4];
+    if (group == 0 && lane == 0) p = params;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ulong row = ulong(tg.z) * p.heads + tg.x;
+    q += p.q_off + row * MD_WIDTH;
+    for (uint j = group * 32u + lane; j < 144; j += 128) query[j] = t1_md_load4(q, j, (p.q_off & 3ul) == 0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong kv_start = p.kv_off + ulong(tg.z) * p.kv_bs;
+    kv += kv_start;
+    const bool aligned = (kv_start & 3ul) == 0;
+    const ulong tile_row = ulong(tg.z) * ((p.heads + p.tile - 1) / p.tile) + tg.x / p.tile;
+    const device uint* ids = route + tile_row * p.budget;
+    const uint tail = MD_SINK + p.blocks * MD_PAGE;
+    const uint anchors = tg.y == 0 ? MD_SINK + p.rows - tail : 0u;
     const uint chunk = (p.budget * MD_PAGE + p.splits - 1) / p.splits;
-    for (uint i = tg.y * chunk; i < min((tg.y + 1) * chunk, p.budget * MD_PAGE); ++i) {
-        const uint r = MD_SINK + ids[i / MD_PAGE] * MD_PAGE + i % MD_PAGE;
-        t1_md_exact(kv + ulong(r) * 144ul, query, p.scale, lane, a);
+    const uint first = tg.y * chunk, end = min(first + chunk, p.budget * MD_PAGE);
+    RxMlaSparseAcc a;
+    float anchor = t1_md_empty_peak();
+    float4 value[4] = {};
+    bool bad = false;
+    for (uint i = group; i < anchors + end - first; i += 4u) {
+        const uint exact = first + i - anchors;
+        const uint r = i < MD_SINK && i < anchors ? i :
+            (i < anchors ? tail + i - MD_SINK : MD_SINK + ids[exact / MD_PAGE] * MD_PAGE + exact % MD_PAGE);
+        device const K* key = kv + ulong(r) * MD_WIDTH;
+        float dot_q = 0.0f;
+        float4 k[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const uint c = lane + j * 32u;
+            k[j] = t1_md_load4(key, c, aligned);
+            bad |= !t1_md_finite4(k[j]);
+            dot_q += dot(k[j], query[c]);
+        }
+        if (lane < 16) {
+            const float4 rope = t1_md_load4(key, 128u + lane, aligned);
+            bad |= !t1_md_finite4(rope);
+            dot_q += dot(rope, query[128u + lane]);
+        }
+        const float score = p.scale * simd_sum(dot_q);
+        if (!t1_md_finite(score)) {
+            bad = true;
+            continue;
+        }
+        if (i < anchors) anchor = max(anchor, score);
+        const float2 f = a.factors(score, 1.0f);
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) value[j] = fma(k[j], f.y, value[j] * f.x);
     }
-    device float* part = partial + (ulong(row) * p.splits + tg.y) * 516ul;
-    const bool bad = simd_any(a.bad);
-    if (lane == 0) {
-        part[512] = a.peak;
-        part[513] = a.weight;
-        part[514] = anchor;
-        part[515] = float(bad);
+    for (uint j = 0; j < 4; ++j) {
+        bad |= !t1_md_finite4(value[j]);
+        values[group][lane + j * 32u] = value[j];
     }
+    const bool group_bad = simd_any(bad);
+    if (lane == 0) stats[group] = float4(a.peak, a.weight, anchor, float(group_bad));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* part = partial + (row * p.splits + tg.y) * 516ul;
+    const float peak = max(max(stats[0].x, stats[1].x), max(stats[2].x, stats[3].x));
+    float4 v = 0.0f;
+    float weight = 0.0f;
+    const uint stripe = group * 32u + lane;
     for (uint i = 0; i < 4; ++i) {
-        reinterpret_cast<device float4*>(part)[lane + i * 32] = a.v[i];
+        if (stats[i].y == 0.0f) continue;
+        const float f = t1_md_decay(peak - stats[i].x);
+        v = fma(values[i][stripe], f, v);
+        weight = fma(stats[i].y, f, weight);
+    }
+    reinterpret_cast<device float4*>(part)[stripe] = v;
+    const bool nonfinite = simd_any(!t1_md_finite4(v));
+    if (lane == 0) stripe_bad[group] = nonfinite;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (stripe == 0) {
+        part[512] = peak;
+        part[513] = weight;
+        part[514] = max(max(stats[0].z, stats[1].z), max(stats[2].z, stats[3].z));
+        const bool overflow = stripe_bad[0] || stripe_bad[1] || stripe_bad[2] || stripe_bad[3];
+        part[515] = overflow ? 1.0f : max(max(stats[0].w, stats[1].w), max(stats[2].w, stats[3].w));
     }
 }
 
 template <typename Q>
 static inline float t1_md_summary_score(
-    device const Q* q, device const uint* node, device const uint* coeff, float mass, float scale, uint lane
+    device const Q* q, device const uint* node, device const uint* coeff, float4 rotary, float mass, float scale, uint lane
 ) {
 #pragma METAL fp math_mode(safe)
     float dot_q = 0.0f, variance = 0.0f;
@@ -371,14 +414,10 @@ static inline float t1_md_summary_score(
         variance = fma(x * x, as_type<float>(node[MD_WIDTH + j]) / mass, variance);
     }
     const uint2 ab = t1_md_pair(lane, coeff[MD_INTERLEAVED] != 0);
-    const float2 cycles = t1_md_cycles(coeff, lane);
-    const float phi = t1_md_phase(as_type<float>(node[MD_POS]), cycles);
-    const float c = precise::cos(phi), s = precise::sin(phi);
+    const float c = rotary.x, s = rotary.y, d = rotary.z, ec = rotary.w;
     const float x = t1_to_f32(q[ab.x]), y = t1_to_f32(q[ab.y]), amp = as_type<float>(coeff[MD_AMP]);
     const float qa = amp * fma(y, s, x * c), qb = amp * fma(-x, s, y * c);
     const float a = as_type<float>(node[ab.x]), b = as_type<float>(node[ab.y]);
-    const float d = t1_md_damp(mass, 1.0f, cycles);
-    const float ec = clamp(0.5f * (1.0f + t1_md_damp(mass, 2.0f, cycles)), 0.0f, 1.0f);
     const float es = 1.0f - ec;
     const float z = fma(qb, b, qa * a), ortho = fma(qb, a, -qa * b);
     dot_q = fma(d, z, dot_q);
@@ -397,69 +436,106 @@ template <typename Q>
     device const Q* q [[buffer(0)]], device const uint* coeff [[buffer(1)]],
     device const uint* residual [[buffer(2)]], device const float* partial [[buffer(3)]],
     device vec<Q, 4>* y [[buffer(4)]], device const RxMlaDyadic& params [[buffer(5)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+    device const float4* rotary [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]
 ) {
 #pragma METAL fp math_mode(safe)
-
     threadgroup RxMlaDyadic p;
-    if (lane == 0) p = params;
+    threadgroup float4 exact;
+    threadgroup float split_scale[192]; // Host caps the matrix schedule at 192 groups.
+    threadgroup float2 summaries[16];
+    threadgroup float denominator;
+    threadgroup bool flags[4];
+    const uint tid = group * 32u + lane;
+    if (tid == 0) p = params;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint row = tg.y * p.heads + tg.x, tiles = (p.heads + p.tile - 1) / p.tile;
-    q += ulong(row) * MD_WIDTH;
-    y += ulong(row) * 128ul;
-    partial += ulong(row) * p.splits * 516ul;
-    residual += ulong(tg.y * tiles + tg.x / p.tile) * p.nodes * MD_MOMENT;
-    const float anchor = partial[514];
-    RxMlaSparseAcc a;
-    for (uint i = 0; i < p.splits; ++i) {
-        device const float* part = partial + i * 516;
-        a.bad |= part[515] != 0.0f;
-        if (part[513] == 0.0f) continue;
-        float old_scale, new_scale;
-        a.factors(part[512], part[513], old_scale, new_scale);
-        for (uint j = 0; j < 4; ++j) {
-            a.v[j] = fma(reinterpret_cast<device const float4*>(part)[lane + j * 32], new_scale, a.v[j] * old_scale);
+    const ulong row = ulong(tg.y) * p.heads + tg.x;
+    const uint tiles = (p.heads + p.tile - 1) / p.tile;
+    const ulong record = (ulong(tg.y) * tiles + tg.x / p.tile) * p.nodes;
+    q += p.q_off + row * MD_WIDTH;
+    y += row * 128ul;
+    partial += row * p.splits * 516ul;
+    residual += record * MD_MOMENT;
+    rotary += record * 32ul;
+
+    if (group == 0) {
+        float peak = t1_md_empty_peak(), anchor = t1_md_empty_peak();
+        bool bad = false;
+        for (uint i = lane; i < p.splits; i += 32u) {
+            device const float* part = partial + i * 516u;
+            if (part[513] != 0.0f) peak = max(peak, part[512]);
+            anchor = max(anchor, part[514]);
+            bad |= part[515] != 0.0f;
         }
+        peak = simd_max(peak);
+        anchor = simd_max(anchor);
+        bad = simd_any(bad);
+        float denom = 0.0f;
+        for (uint i = lane; i < p.splits; i += 32u) {
+            device const float* part = partial + i * 516u;
+            const float f = part[513] == 0.0f ? 0.0f : t1_md_decay(peak - part[512]);
+            split_scale[i] = f;
+            denom = fma(f, part[513], denom);
+        }
+        denom = simd_sum(denom);
+        if (lane == 0) exact = float4(peak, denom, anchor, float(bad));
     }
-    for (uint i = 0; i < p.nodes; ++i) {
+    for (uint i = group; i < p.nodes; i += 4u) {
         device const uint* node = residual + i * MD_MOMENT;
         const float mass = float(node[MD_MASS]);
-        if (mass == 0.0f) continue;
-        const float score = t1_md_summary_score(q, node, coeff, mass, p.scale, lane);
-        if (!t1_md_finite(score)) {
-            a.bad = true;
-            continue;
+        const float score = mass == 0.0f ? 0.0f : t1_md_summary_score(q, node, coeff, rotary[i * 32u + lane], mass, p.scale, lane);
+        if (lane == 0) summaries[i] = float2(score, mass);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        RxMlaSparseAcc a;
+        a.peak = exact.x;
+        a.weight = exact.y;
+        bool bad = exact.w != 0.0f;
+        for (uint i = 0; i < p.nodes; ++i) {
+            const float2 sm = summaries[i];
+            const bool finite = t1_md_finite(sm.x);
+            bad |= !finite;
+            float2 f = float2(1.0f, 0.0f);
+            if (finite && sm.y != 0.0f) {
+                const float diff = sm.x - exact.z;
+                const float w = t1_md_decay(abs(diff));
+                const float gated = sm.y * (diff >= 0.0f ? 1.0f / fma(0.01f, w, 1.0f) : w / (w + 0.01f));
+                if (gated != 0.0f) f = a.factors(sm.x, gated);
+            }
+            summaries[i] = f;
         }
-        const float diff = score - anchor;
-        const float w = t1_md_decay(abs(diff));
-        const float gated = mass * (diff >= 0.0f ? 1.0f / fma(0.01f, w, 1.0f) : w / (w + 0.01f));
-        float old_scale, new_scale;
-        a.factors(score, gated, old_scale, new_scale);
-        for (uint j = 0; j < 4; ++j) {
-            const float4 value = as_type<float4>(reinterpret_cast<device const packed_uint4*>(node)[lane + j * 32]);
-            a.bad |= !t1_md_finite4(value);
-            a.v[j] = fma(value, gated * new_scale, a.v[j] * old_scale);
-        }
+        denominator = bad ? as_type<float>(0x7fc00000u) : a.weight;
     }
-    for (uint j = 0; j < 4; ++j) {
-        a.v[j] /= a.weight;
-        a.bad |= !t1_md_finite4(a.v[j]);
+    float4 v = 0.0f;
+    for (uint i = 0; i < p.splits; ++i) {
+        const float f = split_scale[i];
+        if (f != 0.0f) v = fma(reinterpret_cast<device const float4*>(partial + i * 516u)[tid], f, v);
     }
-    const bool bad = simd_any(a.bad);
-    for (uint j = 0; j < 4; ++j) {
-        const float4 v = bad ? float4(as_type<float>(0x7fc00000u)) : a.v[j];
-        y[lane + j * 32] = vec<Q, 4>(t1_store_exact<Q>(v[0]), t1_store_exact<Q>(v[1]), t1_store_exact<Q>(v[2]), t1_store_exact<Q>(v[3]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0; i < p.nodes; ++i) {
+        const float2 f = summaries[i];
+        if (f.y == 0.0f) continue;
+        const auto words = reinterpret_cast<device const packed_uint4*>(residual + i * MD_MOMENT);
+        v = fma(as_type<float4>(words[tid]), f.y, v * f.x);
     }
+    v /= denominator;
+    const bool bad = simd_any(!t1_md_finite4(v));
+    if (lane == 0) flags[group] = bad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (flags[0] || flags[1] || flags[2] || flags[3]) v = float4(as_type<float>(0x7fc00000u));
+    y[tid] = vec<Q, 4>(t1_store_exact<Q>(v[0]), t1_store_exact<Q>(v[1]), t1_store_exact<Q>(v[2]), t1_store_exact<Q>(v[3]));
 }
 
 #define RX_MD_ATTN(PAIR, Q, K) \
     template [[host_name("t1_mla_dyadic_attn_" #PAIR)]] \
-    [[kernel]] void t1_mla_dyadic_attn<Q, K>(device const vec<Q, 4>*, device const vec<K, 4>*, \
-        device const uint*, device float*, device const RxMlaDyadic&, uint3, uint);
+    [[kernel]] void t1_mla_dyadic_attn<Q, K>(device const Q*, device const K*, \
+        device const uint*, device float*, device const RxMlaDyadic&, uint3, uint, uint);
 #define RX_MD_MERGE(T, Q) \
     template [[host_name("t1_mla_dyadic_merge_" #T)]] \
     [[kernel]] void t1_mla_dyadic_merge<Q>(device const Q*, device const uint*, device const uint*, \
-        device const float*, device vec<Q, 4>*, device const RxMlaDyadic&, uint2, uint);
+        device const float*, device vec<Q, 4>*, device const RxMlaDyadic&, device const float4*, uint2, uint, uint);
 RX_MD_ATTN(f32, float, float)
 RX_MD_ATTN(f32_f16, float, half)
 RX_MD_ATTN(f32_bf16, float, bfloat)

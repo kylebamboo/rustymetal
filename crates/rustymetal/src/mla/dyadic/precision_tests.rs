@@ -49,10 +49,13 @@ fn gpu_residuals(tree: &Array, blocks: usize, ids: &[u32]) -> Result<Vec<f32>> {
     let route = ctx.buffer(ids)?;
     let nodes = blocks.count_ones() as usize;
     let output = ctx.empty::<u32>(nodes * MOMENT)?;
+    let coeff = ctx.buffer(&[0u32; tree::COEFFS])?;
+    let factors = ctx.empty::<f32>(nodes * ROTARY / 2 * 4)?;
     let mut params: Vec<_> = [8, (SINK + blocks * PAGE + 1) as u32, blocks as u32, ids.len() as u32, nodes as u32, 8, 1, 0]
         .into_iter().flat_map(u32::to_ne_bytes).collect();
     params.extend(0u64.to_ne_bytes()); // KV stride is unused by the moments pass.
     params.extend([tree.shape()[1] as u32, super::tree::RECORD as u32].into_iter().flat_map(u32::to_ne_bytes));
+    params.extend([0u8; 16]);
     let pso = ctx.pipeline("t1_mla_dyadic_moments")?;
     ctx.run(|enc| {
         enc.set_pipeline(&pso);
@@ -60,6 +63,8 @@ fn gpu_residuals(tree: &Array, blocks: usize, ids: &[u32]) -> Result<Vec<f32>> {
         enc.set_buffer(1, &route, 0);
         enc.set_buffer(2, &output, 0);
         enc.set_bytes(3, &params);
+        enc.set_buffer(4, &coeff, 0);
+        enc.set_buffer(5, &factors, 0);
         enc.dispatch_threadgroups(MTLSize::new(WIDTH / 32, nodes, 1), MTLSize::x(128));
         Ok(())
     })?;
@@ -218,6 +223,159 @@ fn mla_dyadic_nonfinite_exact_and_summary_inputs_produce_canonical_nan() -> Resu
                 assert!(row.iter().all(|&v| v == expected), "{device:?} {dtype:?} head {head}", device = dev);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_matrix_long_context_matches_cpu_and_repeats_bit_exactly() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: false, nope: false };
+    for (heads, blocks, tail, dt, tolerance) in [
+        (20, 512, 7, Dtype::F16, 1e-3),
+        (20, 533, 64, Dtype::BF16, 1e-3),
+        (128, 512, 5, Dtype::BF16, 1e-3),
+        (128, 533, 3, Dtype::F32, 1e-4),
+    ] {
+        let rows = SINK + blocks * PAGE + tail;
+        let q = values(heads * WIDTH, 126);
+        let kv = values((rows + 3) * WIDTH, 727);
+        let run = |dev| -> Result<(Array, Array)> {
+            let q = Array::from_slice(&q, &[1, heads, 1, WIDTH], dev)?.try_astype(dt)?;
+            let kv = Array::from_slice(&kv, &[1, 1, rows + 3, WIDTH], dev)?
+                .try_astype(dt)?
+                .try_slice(2, 0, rows)?;
+            let packed = metadata(&kv, blocks, &rotary)?;
+            Ok((build(&q, &kv, &packed, 32, 0.125)?, build(&q, &kv, &packed, 32, 0.125)?))
+        };
+        let (cpu, _) = run(Device::Cpu)?;
+        let (gpu, replay) = run(Device::Gpu)?;
+        let label = format!("{heads} heads, {blocks} pages, {tail} tail rows, {dt:?}");
+        assert_max_diff_le(&gpu.to_vec()?, &cpu.to_vec()?, tolerance, &label);
+        assert_eq!(gpu.to_bits()?, replay.to_bits()?, "{label}");
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_selected_peak_does_not_replace_sinks_tail_anchor() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: true };
+    let (heads, blocks) = (20, 3);
+    let rows = SINK + blocks * PAGE + 3;
+    let mut q = vec![0.0; WIDTH];
+    q[0] = 8.0;
+    let mut latent = vec![0.0; rows * WIDTH];
+    for (i, row) in latent.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+        let (score, value) = match i {
+            ..SINK => (0.125, 0.0),
+            i if i < SINK + 2 * PAGE => (0.5, 8.0),
+            i if i < rows - 3 => (5.0, 0.0),
+            _ => (1.5, 0.0),
+        };
+        row[0] = score;
+        row[447] = value;
+    }
+    for (dt, tolerance) in [(Dtype::F32, 1e-4), (Dtype::F16, 1e-3), (Dtype::BF16, 1e-3)] {
+        let q = Array::from_slice(&q.repeat(heads), &[1, heads, 1, WIDTH], Device::Cpu)?.try_astype(dt)?;
+        let kv = Array::from_slice(&latent, &[1, 1, rows, WIDTH], Device::Cpu)?.try_astype(dt)?;
+        let packed = metadata(&kv, blocks, &rotary)?;
+        let coeff = packed[2].to_bits()?;
+        assert_eq!(route::select(&[route::sketch(&q.to_vec()?[..WIDTH], &coeff)], &packed[0].to_bits()?, 1), [2]);
+        let cpu = build(&q, &kv, &packed, 1, 0.125)?.to_vec()?;
+        assert!((0.16..0.18).contains(&cpu[447]), "sinks/tail gate probe: {}", cpu[447]);
+        let gpu = evaluate(Device::Gpu, &q, &kv, &rotary, blocks, 1)?.to_vec()?;
+        assert_max_diff_le(&gpu, &cpu, tolerance, "split tail anchor with a higher selected-page score");
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_matrix_tail_poison_canonicalizes_head_without_poisoning_neighbors() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: true };
+    let (heads, blocks) = (20, 7);
+    let rows = SINK + blocks * PAGE + 64;
+    for dt in [Dtype::F16, Dtype::BF16] {
+        let mut q = vec![0.0; 2 * heads * WIDTH];
+        q[(heads - 1) * WIDTH + WIDTH - 1] = f32::INFINITY;
+        let mut kv = vec![0.0; 2 * rows * WIDTH];
+        kv[(2 * rows - 1) * WIDTH + 453] = f32::NEG_INFINITY;
+        let q = Array::from_slice(&q, &[2, heads, 1, WIDTH], Device::Cpu)?.try_astype(dt)?;
+        let kv = Array::from_slice(&kv, &[2, 1, rows, WIDTH], Device::Cpu)?.try_astype(dt)?;
+        let nan = dt.canonical_nan().ok_or_else(|| Error::Internal("non-float test dtype".into()))?;
+        for dev in [Device::Cpu, Device::Gpu] {
+            let bits = evaluate(dev, &q, &kv, &rotary, blocks, 5)?.to_bits()?;
+            for (head, out) in bits.as_chunks::<CONTENT>().0.iter().enumerate() {
+                let expected = if head >= heads - 1 { nan } else { 0 };
+                assert!(out.iter().all(|&bits| bits == expected), "{dev:?} {dt:?} head {head}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_unaligned_native_views_use_scalar_gather_across_batch_stride() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: false };
+    let (heads, blocks) = (20, 12);
+    let rows = SINK + blocks * PAGE + 9;
+    let stride = rows * WIDTH + 1;
+    let latent = values(2 * stride + 1, 982);
+    let query = values(2 * heads * WIDTH + 1, 123);
+    for dt in [Dtype::F16, Dtype::BF16] {
+        let run = |dev| -> Result<Array> {
+            let q = Array::from_slice(&query, &[query.len()], dev)?
+                .try_astype(dt)?
+                .try_slice(0, 1, query.len())?
+                .try_reshape(&[2, heads, 1, WIDTH])?;
+            let kv = Array::from_slice(&latent, &[latent.len()], dev)?.try_astype(dt)?;
+            kv.eval()?;
+            let storage = kv.storage().ok_or_else(|| Error::Internal("missing test KV storage".into()))?;
+            let kv = Array::from_storage_view(
+                storage, dt, vec![2, 1, rows, WIDTH],
+                vec![stride as isize, stride as isize, WIDTH as isize, 1], 1, dev,
+            )?;
+            assert_eq!(q.offset(), 1);
+            assert_eq!(kv.offset(), 1);
+            assert_eq!(kv.strides()[0], stride as isize);
+            build(&q, &kv, &metadata(&kv, blocks, &rotary)?, 9, 0.125)
+        };
+        assert_max_diff_le(&run(Device::Gpu)?.to_vec()?, &run(Device::Cpu)?.to_vec()?, 1e-3, dt.name());
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_merge_propagates_late_stripe_and_empty_split_poison() -> Result<()> {
+    let ctx = crate::context()?;
+    let q = ctx.buffer(&[0.0f32; 3 * WIDTH])?;
+    let coeff = ctx.buffer(&[0u32; tree::COEFFS])?;
+    let residual = ctx.buffer(&[0u32; MOMENT])?;
+    let factors = ctx.buffer(&[f32::NAN; ROTARY / 2 * 4])?;
+    let mut parts = [0.0; 6 * (CONTENT + 4)];
+    for part in parts.as_chunks_mut::<{ CONTENT + 4 }>().0 {
+        part[CONTENT + 1] = 1.0;
+    }
+    parts[CONTENT + 4 + 447] = f32::INFINITY;
+    parts[5 * (CONTENT + 4) + CONTENT + 1] = 0.0;
+    parts[5 * (CONTENT + 4) + CONTENT + 3] = 1.0;
+    let partial = ctx.buffer(&parts)?;
+    let out = ctx.empty::<u32>(3 * CONTENT)?;
+    let params: Vec<_> = [3, 0, 0, 0, 1, 8, 2, 1.0f32.to_bits(), 0, 0, 0, 0, 0, 0, 0, 0]
+        .into_iter().flat_map(u32::to_ne_bytes).collect();
+    let pso = ctx.pipeline("t1_mla_dyadic_merge_f32")?;
+    ctx.run(|enc| {
+        enc.set_pipeline(&pso);
+        for (i, buffer) in [&q, &coeff, &residual, &partial, &out].into_iter().enumerate() {
+            enc.set_buffer(i, buffer, 0);
+        }
+        enc.set_bytes(5, &params);
+        enc.set_buffer(6, &factors, 0);
+        enc.dispatch_threadgroups(MTLSize::x(3), MTLSize::x(128));
+        Ok(())
+    })?;
+    let bits = out.to_vec::<u32>(0, 3 * CONTENT)?;
+    for (head, row) in bits.as_chunks::<CONTENT>().0.iter().enumerate() {
+        let expected = if head == 1 { 0 } else { 0x7fc00000 };
+        assert!(row.iter().all(|&v| v == expected), "head {head}");
     }
     Ok(())
 }

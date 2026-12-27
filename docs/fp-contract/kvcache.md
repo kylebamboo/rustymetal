@@ -505,13 +505,22 @@ Sparse decode uses `Prim::FastMlaAttention` (`dv = 512`, `offset = budget`, prof
 label `t1_mla_dyadic_attn`) and rounds the scale to the query dtype. Its T0 reference
 takes `[q, kv, sketches, forest, coeff]`; T1 takes `[q, kv, packed_tree, coeff]`.
 Supported (query, latent) pairs are (F32, F32), (F32, F16), (F32, BF16), (F16, F16)
-and (BF16, BF16). T1 uses one split for budgets up to 2, two through 8 and four
-above 8. Non-finite exact scores or values, retained summary values or variances,
-and non-finite accumulated outputs poison the entire query head with canonical
-NaNs in its output dtype. All 20 sparse MLA T1 kernels are registered in
+and (BF16, BF16). On Apple9 and newer, T1 uses native matrix gather for
+vector-aligned F16 and BF16 pairs. Each threadgroup owns eight query heads and
+stages eight rows at a time from virtual pages ordered as sinks, selected pages,
+and tail. With `V = budget + 2` and `T = ceil(heads / 8) * batch`, each split
+owns up to `ceil(V / max(1, floor(192 / T)))` virtual pages. The four-SIMD-group
+scalar path uses one split for budgets up to 2, two through 8 and four above 8.
+Both paths reduce the valid sinks and tail peaks across splits, and merge all
+unnormalized exact partials before folding each retained summary into the common
+denominator and dividing once. The moments dispatch computes the centroid's
+rotary factors once per route tile and node using the same phase and damping
+expressions as the per-head summary. Non-finite exact scores or values, retained
+summary values or variances, and non-finite accumulated outputs poison the entire
+query head with canonical NaNs in its output dtype. All 22 sparse MLA T1 kernels are registered in
 `Domain::FastAttn`. Dispatch enforces `staticThreadgroupMemoryLength <= 16 KiB`,
 and `spillcheck` checks the static memory cap and both Metal register-spill flags
-for the 17 `t1_mla_dyadic_*` and three `t1_mla_page_moments_*` kernels. Runtime
+for the 19 `t1_mla_dyadic_*` and three `t1_mla_page_moments_*` kernels. Runtime
 parameters use the device address space. Tree copy and merge, and final attention merge, stage their
 common parameters once per threadgroup to avoid uniform register spills.
 

@@ -32,15 +32,18 @@ pub(super) fn metadata(latent: &Array, blocks: usize, rotary: &Rotary<'_>) -> Re
 #[test]
 fn mla_dyadic_routes_match_metal_across_head_tiles_and_128k() -> Result<()> {
     let ctx = crate::context()?;
-    for (h, blocks, dt, poison) in [
-        (16, 47, Dtype::F32, f32::NAN),
-        (32, 2048, Dtype::F16, f32::INFINITY),
-        (64, 103, Dtype::BF16, f32::NEG_INFINITY),
-        (128, 2048, Dtype::F32, f32::NAN),
+    for (h, blocks, dt, poison, budget, all_ties) in [
+        (16, 47, Dtype::F32, f32::NAN, 11, false),
+        (32, 2048, Dtype::F16, f32::INFINITY, 11, false),
+        (64, 103, Dtype::BF16, f32::NEG_INFINITY, 11, false),
+        (128, 2048, Dtype::F32, f32::NAN, 11, false),
+        (20, 533, Dtype::BF16, f32::NAN, 129, true),
     ] {
         let h_tile = tile(h);
-        let budget = 11;
         let mut query = values(h * WIDTH, 35);
+        if all_ties {
+            query.fill(-0.0);
+        }
         for head in query.as_chunks_mut::<WIDTH>().0.iter_mut().take(h_tile) {
             head[13] = poison;
         }
@@ -57,6 +60,10 @@ fn mla_dyadic_routes_match_metal_across_head_tiles_and_128k() -> Result<()> {
         let mut rng = Rng::new(9);
         let mut sketches: Vec<_> = (0..blocks * route::WORDS).map(|_| rng.next_u32()).collect();
         sketches.copy_within(0..route::WORDS, route::WORDS);
+        if all_ties {
+            // Score 512 for the poisoned tile, score 0 for the signed-zero tiles.
+            sketches.fill(0);
+        }
         let mut coeff = [0u32; tree::COEFFS];
         for word in &mut coeff[..route::WORDS] {
             *word = rng.next_u32();
@@ -66,7 +73,7 @@ fn mla_dyadic_routes_match_metal_across_head_tiles_and_128k() -> Result<()> {
         let tile_count = h.div_ceil(h_tile);
         let keys = ctx.empty::<u32>(blocks * tile_count)?;
         let ids = ctx.empty::<u32>(budget * tile_count)?;
-        let data: Vec<_> = [h as u32, 0, blocks as u32, budget as u32, 0, h_tile as u32, 0, 0, 0, 0, blocks as u32, 16]
+        let data: Vec<_> = [h as u32, 0, blocks as u32, budget as u32, 0, h_tile as u32, 0, 0, 0, 0, blocks as u32, 16, 0, 0, 0, 0]
             .into_iter()
             .flat_map(u32::to_ne_bytes)
             .collect();
@@ -138,12 +145,12 @@ fn mla_dyadic_attention_matches_cpu_across_splits_and_dtypes() -> Result<()> {
                     .map(|k| build(&q, &kv, &metadata, k, 0.123)?.to_vec())
                     .collect()
             };
-            for ((gpu, cpu), n_splits) in run(Device::Gpu)?.iter().zip(run(Device::Cpu)?).zip([1, 2, 4]) {
+            for ((gpu, cpu), budget) in run(Device::Gpu)?.iter().zip(run(Device::Cpu)?).zip([2, 5, 9]) {
                 reference::check::assert_max_diff_le(
                     gpu,
                     &cpu,
                     tolerance,
-                    &format!("dyadic MLA {q_dt:?}/{kv_dt:?}, tile {}, {n_splits} splits", tile(h)),
+                    &format!("dyadic MLA {q_dt:?}/{kv_dt:?}, tile {}, budget {budget}", tile(h)),
                 );
             }
         }
@@ -444,7 +451,11 @@ fn mla_dyadic_metal_pipelines_have_no_spills_and_fit_threadgroup_memory() -> Res
     for pair in ["f32", "f16", "bf16", "f32_f16", "f32_bf16"] {
         names.push(format!("t1_mla_dyadic_attn_{pair}"));
     }
-    assert_eq!(names.len(), 20);
+    names.push("t1_mla_dyadic_mm_f16".into());
+    if ctx.caps.simdgroup_bf16 {
+        names.push("t1_mla_dyadic_mm_bf16".into());
+    }
+    assert_eq!(names.len(), if ctx.caps.simdgroup_bf16 { 22 } else { 21 });
     for name in names {
         let func = lib.function(&name)?;
         let flags = ctx.device.compute_pipeline_spill_flags(&func)?;
