@@ -30,6 +30,9 @@ separate primitive (contraction is off):
   0 × inf gives NaN).
 - Operands may be strided or transposed views (`x.matmul(&w.t())` reads `w` in place). Broadcast batch
   dims are used in place when they collapse to one stride, and copied otherwise.
+- CPU dense matmul schedules independent output elements with scoped workers for eligible calls
+  (`outputs * K >= 131_072`). The K-order chain and final store give 0-ULP parity with serial execution
+  across worker counts and output chunk boundaries.
 - Default dense matmul (`MatmulImpl::Exact`) has no split-K; `simdgroup_matrix` is not part of T2.
   Opt-in `MatmulImpl::SplitK` (`--matmul split-k`) dispatches `Prim::SegMatmul` and `Prim::GatherSegMatmul`
   (pinned `QSEG = 256` segments: [FP_CONTRACT_DENSE_SPLIT_K.md](../FP_CONTRACT_DENSE_SPLIT_K.md)). The

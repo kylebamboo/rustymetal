@@ -9,6 +9,7 @@
 
 use crate::alloc::Storage;
 use crate::array::{Array, AttnMask, Prim, invalid};
+use crate::eval::cpu_attention;
 use crate::layout::{Win, extent, kv_head_stride, span, strided_offset};
 use crate::kvcache::{KvLayout, KvQuant};
 use crate::{Dtype, Error, Result};
@@ -614,15 +615,7 @@ pub(crate) fn run_cpu(p: &AttnParams, mask: AttnMask, node: &Array, inputs: &[Ar
         }
         return Ok(y);
     }
-    let spec = reference::attention::AttnSpec { tk, d, scale_t: p.scale, mask, dt };
-    let mut y = Vec::with_capacity(node.size());
-    for row in 0..(p.b as usize) * h * tq {
-        let (i, hh, bb) = (row % tq, (row / tq) % h, row / (tq * h));
-        let kv = (bb * hkv + hh / (h / hkv)) * tk * d;
-        let o = reference::flash_attention::flash_attention_row(&spec, &q[row * d..(row + 1) * d], &k[kv..kv + tk * d], &v[kv..kv + tk * d], i);
-        y.extend(o.into_iter().map(|x| dt.store(x)));
-    }
-    Ok(y)
+    Ok(cpu_attention::run(p, mask, dt, [&q, &k, &v], cpu_attention::Kind::Flash))
 }
 
 #[cfg(test)]

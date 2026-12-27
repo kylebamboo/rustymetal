@@ -239,9 +239,10 @@ a committed baseline.
 
 None of this needs async runtimes (no Tokio) or external crates.
 
-- **CPU reference speed for large models:** parallelise across the output rows of matmul
-  and attention, keeping each row's operation order fixed. A tiny hand-rolled thread pool,
-  or `std::thread::scope`, is enough. This does not affect the T2 contract.
+- **CPU reference parallelism (done):** dense matmul schedules independent output elements, and
+  default and same-width Exact Flash attention schedule complete query rows with scoped threads.
+  Each output retains its serial operation order. [Matmul contract](fp-contract/ops.md#matmul-referencelinalg--matmulmetal) ·
+  [Attention contract](fp-contract/attention.md#cpu-query-row-scheduling)
 - **Host-side overlap (very late):** double-buffering or multiple command queues, so the
   CPU prepares the next batch while the GPU runs.
 - **Python/C bindings (done in `crates/capi`; [capi.md](capi.md)):** synchronous C11 ABI and

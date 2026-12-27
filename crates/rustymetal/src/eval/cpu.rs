@@ -1,6 +1,6 @@
 //! CPU reference evaluation stream.
 
-use super::{attn_params, matmul_params, quant};
+use super::{attn_params, cpu_attention, matmul_params, quant};
 use crate::alloc::Storage;
 use crate::array::{Array, Prim, ReduceOp};
 use crate::layout::{Win, broadcast_strides, extent, row_major_strides, row_of, span, strided_offset};
@@ -235,16 +235,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 Ok((0..a.size()).map(|e| a.dtype().load(bits[strided_offset(e, a.shape(), a.strides(), a.offset())])).collect())
             };
             let (q, k, v) = (load(0)?, load(1)?, load(2)?);
-            let (h, hkv, tq, tk, d) = (p.h as usize, p.hkv as usize, p.tq as usize, p.tk as usize, p.d as usize);
-            let spec = reference::attention::AttnSpec { tk, d, scale_t: p.scale, mask, dt };
-            let mut y = Vec::with_capacity(n);
-            for row in 0..(p.b as usize) * h * tq {
-                let (i, hh, bb) = (row % tq, (row / tq) % h, row / (tq * h));
-                let kv = (bb * hkv + hh / (h / hkv)) * tk * d;
-                let o = reference::attention::attention_row(&spec, &q[row * d..(row + 1) * d], &k[kv..kv + tk * d], &v[kv..kv + tk * d], i);
-                y.extend(o.into_iter().map(|x| odt.store(x)));
-            }
-            y
+            cpu_attention::run(&p, mask, dt, [&q, &k, &v], cpu_attention::Kind::Default)
         }
         Prim::FastGgufAct { .. } => {
             return Err(Error::Unsupported("FastGgufAct requires Device::Gpu".into()));

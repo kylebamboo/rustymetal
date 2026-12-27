@@ -57,6 +57,8 @@ pub fn par_generate<T: Copy + Default + Send>(
         return (0..total).map(&f).collect();
     }
     let nw = std::thread::available_parallelism().map_or(1, |n| n.get()).min(total);
+    #[cfg(test)]
+    let nw = tests::MATMUL_LANES.with(|lanes| lanes.get().unwrap_or(nw).min(total));
     if nw <= 1 {
         return (0..total).map(&f).collect();
     }
@@ -113,6 +115,62 @@ pub fn matmul_w_t_store(gr: &[f32], w_f32: &[f32], rows: usize, nrows: usize, k_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtype::Dtype;
+    use std::{cell::Cell, collections::HashSet, thread};
+
+    thread_local! {
+        // Each parity run sets this on its own caller thread.
+        pub(super) static MATMUL_LANES: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn dense_matmul_worker_counts_and_serial_oracle_are_bit_identical() {
+        for lanes in [1, 2, 3, 8] {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    MATMUL_LANES.set(Some(lanes));
+                    for (m, k, n) in [(1, 255, 512), (1, 256, 512), (3, 257, 173), (0, 3, 5), (3, 0, 5), (3, 5, 0)] {
+                        let ids: HashSet<_> = par_generate(m * n, k, |_| Some(thread::current().id()))
+                            .into_iter().flatten().collect();
+                        let distinct = if m * n == 0 { 0 } else if m * n * k < PAR_MIN_WORK { 1 } else { lanes };
+                        assert_eq!(ids.len(), distinct);
+                        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+                            let r = |x| dt.load(dt.store(x));
+                            let mut a: Vec<_> = (0..m * k).map(|i| r((i % 23) as f32 - 11.0)).collect();
+                            let mut b: Vec<_> = (0..k * n).map(|i| r((i % 17) as f32 * 0.25)).collect();
+                            if k >= 6 {
+                                let large = if dt == Dtype::F16 { 2048.0 } else { 1e8 };
+                                a[..6].copy_from_slice(&[r(large), 1.0, r(-large), -0.0, r(f32::from_bits(0x8000_0001)), 0.0]);
+                                a[m * k - 1] = r(f32::from_bits(0xffc0_1234));
+                                for kk in 0..k {
+                                    b[kk * n] = if kk < 3 { 1.0 } else { 0.0 };
+                                }
+                                b[1] = f32::INFINITY;
+                                b[n + 2] = f32::NEG_INFINITY;
+                                // Keep the order witness separate from the NaN row.
+                                if m == 1 {
+                                    a[k - 1] = 0.0;
+                                    b[k * n - 1] = r(f32::from_bits(0xffc0_1234));
+                                }
+                            }
+                            let mut oracle = Vec::with_capacity(m * n);
+                            for i in 0..m {
+                                for j in 0..n {
+                                    oracle.push(dot_chain(k, |kk| a[i * k + kk], |kk| b[kk * n + j]).to_bits());
+                                }
+                            }
+                            let got: Vec<_> = matmul(&a, &b, m, k, n).into_iter().map(f32::to_bits).collect();
+                            assert_eq!(got, oracle, "{dt:?} M={m} N={n} K={k}, {lanes} lanes");
+                            if k >= 6 {
+                                let order_witness = if dt == Dtype::F16 { 1.0f32 } else { 0.0 };
+                                assert_eq!(oracle[0], order_witness.to_bits());
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    }
 
     #[test]
     fn small_matmul_and_chain_order() {

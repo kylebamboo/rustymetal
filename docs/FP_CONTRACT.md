@@ -372,6 +372,8 @@ Row-wise fixed-tree softmax, RMSNorm, and two-pass LayerNorm: [fp-contract/ops.m
 
 Single K-order FMA chain (`dot_chain`) across tiled and `matvec` schedules: [fp-contract/ops.md](fp-contract/ops.md) (opt-in segmented dense split-K: [FP_CONTRACT_DENSE_SPLIT_K.md](FP_CONTRACT_DENSE_SPLIT_K.md)).
 
+CPU dense matmul schedules independent output elements. Worker count and chunk boundaries are 0-ULP invariant.
+
 ## RoPE (`reference::rope` ↔ `rope.metal`)
 
 Host `f64` owned sin/cos tables, scaling schemes, and split-half / interleaved rotations: [FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md) and [fp-contract/ops.md](fp-contract/ops.md).
@@ -383,6 +385,9 @@ Exact widening on load, `f32` accumulation, and RNE rounding at unfused tensor b
 ## Attention (`reference::attention` ↔ `attention.metal`)
 
 Exact GQA scaled dot-product attention, causal skip, and bounded decode scratch ([FP_CONTRACT_ATTENTION_SCRATCH.md](FP_CONTRACT_ATTENTION_SCRATCH.md)): [fp-contract/attention.md](fp-contract/attention.md).
+
+Default and same-width Exact Flash attention on CPU schedule complete query rows. Each mode preserves its
+own per-row arithmetic and gives the same stored bits across worker counts and chunk boundaries.
 
 [Inkling 2 Exact relative-sink attention](FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks)
 covers zero-sink softmax, 32-key PV tiles spanning the KV ring seam, and one logical-order FMA chain.

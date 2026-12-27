@@ -35,6 +35,24 @@ including every intermediate rounding R = store-then-load in the dtype:
 For Inkling 2’s Exact tiled relative-sink attention, see the
 [visible key, softmax and ring indexing contract](../FP_CONTRACT_INKLING2.md#2-per-head-l2_clip-log-scale-tau-relative-position-bias-and-dynamic-sinks).
 
+### CPU query-row scheduling
+
+Default and same-width Exact Flash attention gather Q/K/V on the caller before scheduling. Each CPU
+lane computes complete rows in a contiguous range, using the original batch, head, query position
+and GQA mapping. Worker counts and chunk boundaries are 0-ULP invariant, including signed zeros,
+subnormals and canonical NaNs. Default attention retains the full masked score and value arithmetic
+and returns +0 for empty keys. Exact Flash excludes masked terms, merges 128-key segments in
+ascending order and returns canonical NaN for empty keys.
+
+Scheduling is automatic. Calls with fewer than two rows, zero head width, zero keys, or fewer than
+262,144 estimated work units run serially. Default estimates `2 * Tk * D` work units per row. Flash
+estimates `Tk + 2 * D * visible_upper`, where the visibility bound is `Tk` without a mask,
+`min(Tk, offset + Tq)` for unlimited causal attention, and additionally capped by the window
+for windowed causal attention. Larger calls use up to eight execution lanes, bounded by the
+available CPUs, the row count and one lane per 131,072 estimated work units. If a worker cannot
+start, the caller joins any started workers, discards their output and retries serially without
+logging. Output is published only after successful completion.
+
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
 An **opt-in** attention mode (`AttnImpl::Flash`, `generate --attn flash`). It is never the default, and the

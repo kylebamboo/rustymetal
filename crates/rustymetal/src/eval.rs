@@ -36,6 +36,7 @@ mod attention;
 pub(crate) mod fast_attn_batch;
 pub(crate) mod fast_radix_trunk;
 mod cpu;
+pub(crate) mod cpu_attention;
 #[cfg(test)]
 mod dispatch_tests;
 pub(crate) mod fast_attn;
