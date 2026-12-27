@@ -33,6 +33,8 @@ impl PlanOverrides {
             QuantType::IQ2XS | QuantType::IQ2XSPure => Some("IQ2_XS"),
             QuantType::IQ2S | QuantType::IQ2SPure => Some("IQ2_S"),
             QuantType::IQ2M | QuantType::IQ2MPure => Some("IQ2_M"),
+            QuantType::IQ1S | QuantType::IQ1SPure => Some("IQ1_S"),
+            QuantType::IQ1M | QuantType::IQ1MPure => Some("IQ1_M"),
             _ => None,
         };
         if let Some(label) = req_imatrix && !has_imatrix {
@@ -183,7 +185,8 @@ pub(super) fn layer_of(name: &str) -> i64 {
 }
 
 /// `tensor_type_fallback` for a row length the target's block size does not divide:
-/// Q6_K -> Q8_0, Q5_K -> Q5_1, Q4_K -> Q5_0, Q3_K / Q2_K -> Q4_0, IQ4_XS / IQ3_XXS / IQ3_S -> IQ4_NL,
+/// Q6_K -> Q8_0, Q5_K -> Q5_1, Q4_K -> Q5_0, Q3_K / Q2_K -> Q4_0,
+/// IQ4_XS / IQ3_XXS / IQ3_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ1_M -> IQ4_NL,
 /// F16 when the fallback does not fit either (or there is none, Q8_0 / IQ4_NL).
 fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
     let nx = t.dims[0];
@@ -201,6 +204,8 @@ fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
         | GgmlType::IQ2_XXS
         | GgmlType::IQ2_XS
         | GgmlType::IQ2_S
+        | GgmlType::IQ1_S
+        | GgmlType::IQ1_M
             if nx.is_multiple_of(32) => GgmlType::IQ4_NL,
         // The GGUF reference (installed build 1579b02, verified with the reference quantiser): any other target whose
         // row length does not fit its block falls back to F16 ("must use F16 due to unusual
@@ -345,7 +350,15 @@ pub(super) fn plan_overridden_filtered(
         if let Some(m) = manual {
             ty = m;
         } else if !qt.is_pure() {
-            let is_iq2 = matches!(qt, QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ2M);
+            let is_iq12 = matches!(
+                qt,
+                QuantType::IQ1S
+                    | QuantType::IQ1M
+                    | QuantType::IQ2XXS
+                    | QuantType::IQ2XS
+                    | QuantType::IQ2S
+                    | QuantType::IQ2M
+            );
             if c == Category::Output || (c == Category::TokenEmbd && tied) {
                 // only tied token embeddings get here with an output type (an untied output returned
                 // above); unlike that early return, the row-length fallback still applies
@@ -353,7 +366,7 @@ pub(super) fn plan_overridden_filtered(
                     ty = ot;
                 } else if qt == QuantType::MXFP4MoE {
                     ty = GgmlType::Q8_0;
-                } else if qt == QuantType::IQ3XXS || is_iq2 {
+                } else if qt == QuantType::IQ3XXS || is_iq12 {
                     ty = if !t.dims[0].is_multiple_of(GgmlType::Q5_K.block_size()) { GgmlType::Q8_0 } else { GgmlType::Q5_K };
                 } else if qt != QuantType::Q8_0 {
                     ty = if !t.dims[0].is_multiple_of(GgmlType::Q6_K.block_size()) { GgmlType::Q8_0 } else { GgmlType::Q6_K };
@@ -366,7 +379,7 @@ pub(super) fn plan_overridden_filtered(
                 if c == Category::AttnV {
                     i_attn_v += 1;
                 }
-                ty = if is_iq2 { GgmlType::Q4_K } else { GgmlType::Q8_0 };
+                ty = if is_iq12 { GgmlType::Q4_K } else { GgmlType::Q8_0 };
             } else if n_expert == 8 && c == Category::AttnOut {
                 // the 8-expert list; the other types (Q3_K_L, Q2_K_S, Q5_K_*, ...) keep the base type
                 if matches!(
@@ -376,6 +389,8 @@ pub(super) fn plan_overridden_filtered(
                         | QuantType::Q3KM
                         | QuantType::Q4KS
                         | QuantType::Q4KM
+                        | QuantType::IQ1S
+                        | QuantType::IQ1M
                         | QuantType::IQ2XXS
                         | QuantType::IQ2XS
                         | QuantType::IQ2S
@@ -483,13 +498,24 @@ pub(super) fn plan_overridden_filtered(
                         }
                         i_attn_v += 1;
                     }
-                    (QuantType::IQ2XXS | QuantType::IQ2XS, Category::TokenEmbd) => {
+                    (QuantType::IQ1S | QuantType::IQ1M | QuantType::IQ2XXS | QuantType::IQ2XS, Category::TokenEmbd) => {
                         ty = GgmlType::Q2_K;
+                    }
+                    (QuantType::IQ1S | QuantType::IQ1M, Category::AttnOut) => {
+                        ty = GgmlType::IQ2_XXS;
                     }
                     (QuantType::IQ2S | QuantType::IQ2M, Category::TokenEmbd | Category::AttnOut) => {
                         ty = GgmlType::IQ3_S;
                     }
-                    (QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ2M, Category::AttnV) => {
+                    (
+                        QuantType::IQ1S
+                        | QuantType::IQ1M
+                        | QuantType::IQ2XXS
+                        | QuantType::IQ2XS
+                        | QuantType::IQ2S
+                        | QuantType::IQ2M,
+                        Category::AttnV,
+                    ) => {
                         ty = if n_gqa >= 4 || n_expert >= 4 {
                             GgmlType::Q4_K
                         } else if matches!(qt, QuantType::IQ2S | QuantType::IQ2M) {
@@ -499,7 +525,15 @@ pub(super) fn plan_overridden_filtered(
                         };
                         i_attn_v += 1;
                     }
-                    (QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ2M, Category::FfnDown) => {
+                    (
+                        QuantType::IQ1S
+                        | QuantType::IQ1M
+                        | QuantType::IQ2XXS
+                        | QuantType::IQ2XS
+                        | QuantType::IQ2S
+                        | QuantType::IQ2M,
+                        Category::FfnDown,
+                    ) => {
                         if i_ffn_down < n_layer / 8 {
                             ty = if matches!(qt, QuantType::IQ2S | QuantType::IQ2M) {
                                 GgmlType::IQ3_S

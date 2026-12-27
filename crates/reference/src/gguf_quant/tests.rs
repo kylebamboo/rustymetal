@@ -729,7 +729,13 @@ fn iq3_encoders_round_trip_errors_and_determinism() {
             assert!(rms < rms_max, "{name} RMS {rms} >= {rms_max}");
         }
     }
-    // Unsupported format error lists IQ3_* and IQ2_*.
-    let err = quantize(GgufFormat::IQ1S, &[0.0; 256], None).unwrap_err();
-    assert!(err.ends_with("IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S)"), "{err}");
+    // Exhaustive all-26 GgufFormat coverage: every format encodes and repacks cleanly.
+    let one_row = rows(41, 1);
+    let one_w = weights_for(&one_row, 13);
+    assert_eq!(GgufFormat::ALL.len(), 26);
+    for fmt in GgufFormat::ALL {
+        let raw = quantize(fmt, &one_row, Some(&one_w)).unwrap();
+        assert_eq!(raw.len(), fmt.raw_len(1, 256).unwrap(), "{fmt:?} raw_len");
+        assert!(repack(fmt, &raw, 1, 256).is_ok(), "{fmt:?} repack");
+    }
 }

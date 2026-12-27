@@ -519,3 +519,118 @@ fn cli_iq2_help_flag_value_parity_imatrix_hf_outtype_and_prewrite_refusals() {
         assert!(!out_new.exists(), "{ty} created output on pre-write failure");
     }
 }
+
+#[test]
+fn cli_iq1_help_flag_value_parity_imatrix_hf_outtype_and_prewrite_refusals() {
+    let missing = "/nonexistent-rustymetal-iq1-input.gguf";
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let iq1_types = [
+        ("iq1_s", "IQ1_S"),
+        ("iq1_s_pure", "IQ1_S"),
+        ("iq1_m", "IQ1_M"),
+        ("iq1_m_pure", "IQ1_M"),
+    ];
+    // (a) `rustymetal quantize --help` (and exit-2 usage) enumerate all 4 iq1_* names.
+    let (help_code, help_out, help_err) = run(&["quantize", "--help"]);
+    assert_eq!(help_code, Some(0), "{help_err}");
+    let (usage_code, _, usage_err) = run(&["quantize"]);
+    assert_eq!(usage_code, Some(2), "{usage_err}");
+    for (cli_name, _) in iq1_types {
+        assert!(help_out.contains(cli_name), "--help missing {cli_name}");
+        assert!(usage_err.contains(cli_name), "usage missing {cli_name}");
+    }
+    // (b) `--type <t>` and `--type=<t>` (plain and --ple-only) exit 2 upfront without --imatrix.
+    for (cli_name, label) in iq1_types {
+        let expected_err =
+            format!("{label} requires an importance matrix (--imatrix), matching the reference quantiser");
+        let eq_type = format!("--type={cli_name}");
+        for extra in [&[][..], &["--ple-only"][..]] {
+            let mut space_args = vec![
+                "quantize", "--type", cli_name, "--input", missing, "--output", "unused.gguf",
+            ];
+            space_args.extend_from_slice(extra);
+            let mut eq_args = vec![
+                "quantize", &eq_type, "--input", missing, "--output", "unused.gguf",
+            ];
+            eq_args.extend_from_slice(extra);
+            let space = run(&space_args);
+            let equals = run(&eq_args);
+            assert_eq!(space, equals, "{cli_name} {extra:?}");
+            assert_eq!(space.0, Some(2), "{cli_name} {extra:?}: {}", space.2);
+            assert_eq!(space.2.trim_end(), expected_err, "{cli_name} {extra:?}");
+        }
+    }
+    // (c) `rustymetal hf-to-gguf --outtype=<t>` refuses all 4 iq1_* names with exit 1.
+    for (cli_name, _) in iq1_types {
+        let outtype = format!("--outtype={cli_name}");
+        let (code, _, stderr) =
+            run(&["hf-to-gguf", &outtype, "--input", missing, "--output", "unused.gguf"]);
+        assert_eq!(code, Some(1), "{cli_name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("--outtype must be f16, bf16 or f32, got \"{cli_name}\"")),
+            "{cli_name}: {stderr}"
+        );
+    }
+    // (d) Per-tensor override to iq1_s on a later tensor without --imatrix fails before
+    // creating or overwriting output (`previous output` untouched, zero `.rxq-*.partial`).
+    let dir = crate::tmp_path::TmpPath::dir("rustymetal-cli-iq1-prewrite", "dir");
+    let src = dir.join("source.gguf");
+    let out = dir.join("output.gguf");
+    let out_new = dir.join("output-new.gguf");
+    let md = [
+        ("general.architecture".into(), Value::String("llama".into())),
+        ("llama.block_count".into(), Value::U32(1)),
+        ("llama.context_length".into(), Value::U32(256)),
+        ("llama.embedding_length".into(), Value::U32(256)),
+        ("llama.attention.head_count".into(), Value::U32(4)),
+        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+    ];
+    let vals = vec![0.25f32; 256 * 2];
+    fs::write(
+        &src,
+        write_gguf(
+            &md,
+            &[
+                ("blk.0.attn_q.weight", &[256, 2], &vals),
+                ("blk.0.ffn_down.weight", &[256, 2], &vals),
+            ],
+        ),
+    )
+    .unwrap();
+    fs::write(&out, b"previous output").unwrap();
+    let src_str = src.to_str().unwrap();
+    let out_str = out.to_str().unwrap();
+    let out_new_str = out_new.to_str().unwrap();
+    let (code, _, stderr) = run(&[
+        "quantize", "--type", "q4_k_m", "--input", src_str, "--output", out_str,
+        "--tensor-type", "ffn_down=iq1_s",
+    ]);
+    assert_eq!(code, Some(1), "iq1_s: {stderr}");
+    assert!(
+        stderr.contains("tensor \"blk.0.ffn_down.weight\": iq1_s: importance weights are required"),
+        "iq1_s: {stderr}"
+    );
+    assert_eq!(fs::read(&out).unwrap(), b"previous output");
+    let (code_new, _, stderr_new) = run(&[
+        "quantize", "--type", "q4_k_m", "--input", src_str, "--output", out_new_str,
+        "--tensor-type", "ffn_down=iq1_s",
+    ]);
+    assert_eq!(code_new, Some(1), "iq1_s new: {stderr_new}");
+    assert!(!out_new.exists(), "iq1_s created output on pre-write failure");
+    let partials: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".rxq-"))
+        .collect();
+    assert!(partials.is_empty(), "iq1_s left partial files: {partials:?}");
+}

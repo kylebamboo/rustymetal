@@ -20,6 +20,7 @@ use crate::fp::{f16_to_f32, f32_to_f16};
 use crate::gguf::GgufFormat;
 use crate::ops::ieee::{add, div, fma, mul, round, sqrt, sub};
 
+mod iq1;
 mod iq2;
 mod iq2_tables;
 mod iq3;
@@ -30,12 +31,15 @@ mod q2_iq4;
 mod q3_legacy;
 mod weighted;
 #[cfg(test)]
+mod iq1_tests;
+#[cfg(test)]
 mod iq2_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tq_tests;
 
+pub use iq1::{quantize_iq1_m, quantize_iq1_s};
 pub use iq2::{quantize_iq2_s, quantize_iq2_xs, quantize_iq2_xxs};
 pub use iq3::{quantize_iq3_s, quantize_iq3_xxs};
 pub use nvfp4_scaled::{encode_nvfp4_scaled, nvfp4_slice_scale};
@@ -53,9 +57,11 @@ const TENTH: f32 = 0.1;
 /// Quantise `row` (a whole number of blocks; rows may be concatenated) to `fmt`'s GGUF blocks.
 ///
 /// `weights` are optional per-value importance weights (the GGUF reference's `quant_weights`, one per
-/// value of `row`, e.g. an imatrix's per-column values repeated for every row). `None` is the
-/// `_ref` path; `Some` is the weighted `_impl` path for Q4_K and Q6_K, and is ignored for Q8_0
-/// exactly as the GGUF reference's `quantize_q8_0` ignores it. Both paths are pinned in FP_CONTRACT.
+/// value of `row`, e.g. an imatrix's per-column values repeated for every row). All 26 `GgufFormat`
+/// variants are supported: `None` runs the unweighted `_ref` path (except `IQ2_XXS`, `IQ2_XS`, and
+/// `IQ1_S`, which fail closed without importance weights), `Some` runs the weighted path for K-quants,
+/// legacy 4/5-bit, and IQ formats (and is ignored by `Q8_0`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0`,
+/// `PTQ1_0`, `TQ1_0`, and `TQ2_0`). Every format is pinned in `docs/FP_CONTRACT*.md`.
 pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result<Vec<u8>, String> {
     match fmt {
         GgufFormat::Q8_0 => quantize_q8_0(row, weights),
@@ -75,6 +81,8 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::IQ2XXS => quantize_iq2_xxs(row, weights),
         GgufFormat::IQ2XS => quantize_iq2_xs(row, weights),
         GgufFormat::IQ2S => quantize_iq2_s(row, weights),
+        GgufFormat::IQ1S => quantize_iq1_s(row, weights),
+        GgufFormat::IQ1M => quantize_iq1_m(row, weights),
         GgufFormat::MXFP4 => quantize_mxfp4(row, weights),
         GgufFormat::NVFP4 => quantize_nvfp4(row, weights),
         GgufFormat::Q1_0 => quantize_q1_0(row, weights),
@@ -82,11 +90,6 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::PTQ1_0 => quantize_ptq1_0(row, weights),
         GgufFormat::TQ1_0 => quantize_tq1_0(row, weights),
         GgufFormat::TQ2_0 => quantize_tq2_0(row, weights),
-        // the other formats (IQ1) can be read (dequantised) but not yet written
-        other => Err(format!(
-            "quantising to {} is not implemented (supported: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4, Q1_0, Q2_0, PTQ1_0, TQ1_0, TQ2_0, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S)",
-            other.name()
-        )),
     }
 }
 

@@ -93,8 +93,13 @@ fn tq_zero_blocks_ties_subnormals_overflow_and_errors() {
         assert_eq!(quantize(fmt, &[], None).unwrap(), Vec::<u8>::new());
     }
 
-    let unsupported = quantize(GgufFormat::IQ1S, &[0.0; 256], None).unwrap_err();
-    assert!(unsupported.ends_with(", PTQ1_0, TQ1_0, TQ2_0, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S)"), "{unsupported}");
+    // All 26 GgufFormat variants are wired in `gguf_quant::quantize` (weighted succeeds for all).
+    let ones = [1.0f32; 256];
+    assert_eq!(GgufFormat::ALL.len(), 26);
+    for fmt in GgufFormat::ALL {
+        let raw = quantize(fmt, &[0.0; 256], Some(&ones)).unwrap();
+        assert_eq!(raw.len(), fmt.raw_len(1, 256).unwrap(), "{fmt:?}");
+    }
 }
 
 #[test]

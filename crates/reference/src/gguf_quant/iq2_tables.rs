@@ -1,10 +1,11 @@
-//! Lazy `OnceLock` E8-lattice lookup and nearest-neighbour tables for `IQ2_*` (and `IQ1_*`),
+//! Lazy `OnceLock` E8-lattice lookup and nearest-neighbour tables for `IQ2_*` and `IQ1_*`,
 //! derived directly from the pinned decoder grids in `crate::gguf` (zero duplicate grids).
 //!
-//! Pinned in `docs/FP_CONTRACT_GGUF_QUANT_IQ2.md`; mirrors `libggml-base` `iq2xs_init_impl` and
-//! `iq2_find_best_neighbour`.
+//! Pinned in `docs/FP_CONTRACT_GGUF_QUANT_IQ2.md` and `docs/FP_CONTRACT_GGUF_QUANT_IQ1.md`;
+//! mirrors `libggml-base` `iq2xs_init_impl`, `iq2_find_best_neighbour`, and
+//! `iq1_find_best_neighbour2`.
 
-use crate::gguf::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
+use crate::gguf::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
 use crate::ops::ieee::{fma, mul};
 use std::sync::OnceLock;
 
@@ -102,6 +103,53 @@ pub(super) fn iq2_xs_tables() -> &'static Iq2Tables {
 pub(super) fn iq2_s_tables() -> &'static Iq2Tables {
     static TABLES: OnceLock<Iq2Tables> = OnceLock::new();
     TABLES.get_or_init(|| Iq2Tables::from_iq2_grid(&IQ2S_GRID, 1))
+}
+
+pub(super) fn iq1_tables() -> &'static Iq2Tables {
+    static TABLES: OnceLock<Iq2Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let codes: Vec<[u8; 8]> = IQ1S_GRID
+            .iter()
+            .map(|&w| std::array::from_fn(|j| ((w >> (2 * j)) & 3) as u8))
+            .collect();
+        Iq2Tables::from_codes(codes, 3)
+    })
+}
+
+/// `libggml-base` `iq1_find_best_neighbour2`: picks the nearest on-grid candidate in `t.neighbours`
+/// under weighted squared error `sum_{j=0..8} w[j] * (scale * delta_vals[c[j]] - x[j])^2` with
+/// fused `fnmsub` + `fmul` + `fmadd`. Returns `None` if all candidates overflow/NaN.
+#[inline]
+pub(super) fn find_best_neighbour_iq1(
+    t: &Iq2Tables,
+    neg_entry: i32,
+    x8: &[f32],
+    w8: &[f32],
+    scale: f32,
+    delta_vals: &[f32; 3],
+    out: &mut [u8],
+) -> Option<usize> {
+    let pos = (!neg_entry) as usize;
+    let count = usize::from(t.neighbours[pos]);
+    let (mut best_d, mut best_idx) = (f32::MAX, None);
+    for &idx_u16 in &t.neighbours[pos + 1..pos + 1 + count] {
+        let idx = usize::from(idx_u16);
+        let g = t.grid[idx];
+        let mut d = 0.0f32;
+        for j in 0..8 {
+            let q = delta_vals[usize::from((g[j] - 1) >> 1)];
+            let diff = fma(scale, q, -x8[j]);
+            d = fma(mul(w8[j], diff), diff, d);
+        }
+        if d < best_d {
+            (best_d, best_idx) = (d, Some(idx));
+        }
+    }
+    let idx = best_idx?;
+    for (o, &g) in out[..8].iter_mut().zip(&t.grid[idx]) {
+        *o = (g - 1) >> 1;
+    }
+    Some(idx)
 }
 
 /// `libggml-base` `iq2_find_best_neighbour`: picks the nearest on-grid candidate in `t.neighbours`

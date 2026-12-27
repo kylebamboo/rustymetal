@@ -1,6 +1,6 @@
 # GGUF quantiser: research notes and measurements
 
-rustymetal writes GGUF files of every type in the list below (the K-quant mixes, the IQ2/IQ3/IQ4 and legacy
+rustymetal writes GGUF files of every type in the list below (the K-quant mixes, the IQ1/IQ2/IQ3/IQ4 and legacy
 types, MXFP4_MOE, two-level NVFP4 with F32 companion `.scale` tensors, ternary TQ1_0/TQ2_0, pure single-type variants) from dense, hybrid or MoE F32/F16/BF16 weights in a
 GGUF file or a Hugging Face safetensors directory, with or without an importance matrix (usage:
 [quantize-guide.md](quantize-guide.md), flags: [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2):
@@ -15,10 +15,10 @@ This page started with Q8_0, Q4_K, Q6_K and the Q4_K_M mix on dense models, and 
 derivation and measurements are of those; the later types, the other architectures' mix rules and
 3-D per-expert imatrix weighting are pinned in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md),
 [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md), [FP_CONTRACT_GGUF_QUANT_IQ3.md](FP_CONTRACT_GGUF_QUANT_IQ3.md),
-and [FP_CONTRACT_GGUF_QUANT_IQ2.md](FP_CONTRACT_GGUF_QUANT_IQ2.md).
+[FP_CONTRACT_GGUF_QUANT_IQ2.md](FP_CONTRACT_GGUF_QUANT_IQ2.md), and [FP_CONTRACT_GGUF_QUANT_IQ1.md](FP_CONTRACT_GGUF_QUANT_IQ1.md).
 
 - `reference::gguf_quant`: the per-row encoder, pinned in FP_CONTRACT.md ("GGUF quantisation (encoder)") and [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) (`Q4_0`, `Q5_1`, `Q3_K`, K-mix rules, and 3-D per-expert imatrix).
-- `rustymetal::gguf_quantize`: the tensor-type rules, per-tensor overrides (`PlanOverrides`) and the file driver. Types: `Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`S`/`pure`, `Q3_K_L`/`M`/`S`/`pure`, `Q2_K`/`S`/`pure`, `IQ2_XXS`/`pure`, `IQ2_XS`/`pure`, `IQ2_S`/`pure`, `IQ2_M`/`pure`, `IQ3_XXS`/`pure`, `IQ3_S`/`pure`, `IQ4_NL`/`pure`, `IQ4_XS`/`pure`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `MXFP4_MOE`, `NVFP4`, `TQ1_0`, `TQ2_0`; the current flag table is [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2. The sections below record how each rule was derived; the scope list under "Refused or out of scope" is current.
+- `rustymetal::gguf_quantize`: the tensor-type rules, per-tensor overrides (`PlanOverrides`) and the file driver. Types: `Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`S`/`pure`, `Q3_K_L`/`M`/`S`/`pure`, `Q2_K`/`S`/`pure`, `IQ1_S`/`pure`, `IQ1_M`/`pure`, `IQ2_XXS`/`pure`, `IQ2_XS`/`pure`, `IQ2_S`/`pure`, `IQ2_M`/`pure`, `IQ3_XXS`/`pure`, `IQ3_S`/`pure`, `IQ4_NL`/`pure`, `IQ4_XS`/`pure`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `MXFP4_MOE`, `NVFP4`, `TQ1_0`, `TQ2_0`; the current flag table is [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2. The sections below record how each rule was derived; the scope list under "Refused or out of scope" is current.
 - `rustymetal::gguf_write`: the streaming GGUF writer. Header validation rejects dimensions
   above `i64::MAX` and logical dimension products that overflow `usize`, counting each zero
   axis as one for that check. Tensor payload lengths still use the actual dimensions.
@@ -269,7 +269,7 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
 - **Row-length fallbacks** (`tensor_type_fallback`, 487, `fallback_type_for` 461; applied even with
   `--pure`):
   - Q6_K becomes Q8_0, Q4_K becomes **Q5_0**, Q5_K becomes Q5_1, Q3_K and Q2_K become Q4_0,
-    IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, and IQ2_XXS become IQ4_NL (`gguf_quantize::plan` `fallback`).
+    IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, and IQ1_M become IQ4_NL (`gguf_quantize::plan` `fallback`).
   - A type with no 32-block fallback (Q8_0), or a row not divisible by 32, becomes F16.
 - **Metadata** (3316–3318): every key is copied with its type tag.
   - `general.quantization_version = 2` (u32) and `general.file_type` (u32) are set:
@@ -286,21 +286,20 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
 **Refused or out of scope:**
 
 - **K-quant mixes on other architectures.** The mixes (`q2_k`, `q2_k_s`, `q3_k_*`, `q4_k_s`/`m`,
-  `q5_k_s`/`m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, `iq4_nl`, `iq4_xs`) are implemented for `llama`, `llama4`, `qwen2`, `qwen3`,
+  `q5_k_s`/`m`, `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, `iq4_nl`, `iq4_xs`) are implemented for `llama`, `llama4`, `qwen2`, `qwen3`,
   `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `phi3`, `deepseek2`, `kimi_k2`,
   `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`, `gpt-oss`, `mistral3`, `nemochonk`, `inkling2` and `inkling2_loop`, and refused for any other
   `general.architecture` (e.g. falcon). The pure types, `q6_k`, `q8_0`, the legacy types,
   `mxfp4_moe`, `nvfp4` (with F32 companion `.scale` tensors; refusing companion-name collisions
   and loader-refused sites), `tq1_0`, and `tq2_0` work for any architecture.
 - `--include-weights` / `--exclude-weights`.
-- **Encoders.** Written: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4
+- **Encoders.** All 26 `GgufFormat` variants are implemented: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4
   (two-level with companion F32 `<base>.scale` tensors; explicit overrides require `K > 0 && K % 64 == 0`),
   TQ1_0, TQ2_0 (explicit overrides require `K > 0 && K % 256 == 0`), Q1_0, Q2_0, PTQ1_0, F16, BF16, F32.
-  `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, and their `*_pure` variants are whole-file
-  byte-identical to `llama-quantize` (tensors encoded as `IQ2_XXS`/`IQ2_XS` — including default tensors
-  under `iq2_s`/`iq2_s_pure` and explicit overrides — fail closed before writing if per-tensor importance
-  weights are absent). Other types (`IQ1_S`, `IQ1_M`) can be read,
-  not written; a `--tensor-type` naming one is refused.
+  `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, and their `*_pure` variants are whole-file
+  byte-identical to `llama-quantize` (tensors encoded as `IQ1_S`/`IQ2_XXS`/`IQ2_XS` — including default tensors
+  and explicit `--tensor-type` overrides — fail closed before writing if per-tensor importance weights are absent,
+  while `IQ1_M` and `IQ2_S` accept missing per-tensor weights).
 - **Other llama-quantize options:** `--prune-layers`, `--keep-split`, `--target-bpw`, and
   requantising already-quantised inputs (`--allow-requantize`). A quantised input tensor is an
   error. (`--tensor-type`, `--tensor-type-file`, `--leave-output-tensor`, `--output-tensor-type`
