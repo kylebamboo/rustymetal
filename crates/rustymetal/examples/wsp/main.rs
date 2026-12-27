@@ -8,6 +8,7 @@ mod apply_edits;
 mod auto_deloop;
 mod build_cov;
 mod common;
+mod dispatch;
 mod edit;
 mod edit_nullspace;
 mod edit_preflight;
@@ -21,7 +22,7 @@ mod verify_quant;
 mod w0_guards;
 
 use common::is_gguf_path;
-use edit_preflight::{EditArgs, parse_edit_args};
+use edit_preflight::EditArgs;
 use rustymetal::finetune::export::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_quantized_or_mixed_hf_dir};
 use rustymetal::wsp::miner::{
     ContrastiveTextPair, LabeledContrastiveSpan, parse_contrastive_spans_jsonl,
@@ -570,71 +571,7 @@ fn finish_edit_args(mut args: EditArgs, max_cum_kl: Option<f64>) -> EditArgs {
 }
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
-    let Some(sub) = args.first() else {
-        die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, discover, cache-prelude, tune-loop, apply-edits, export, or verify-quant)");
-    };
-    let ple_command = matches!(sub.as_str(), "edit" | "auto-deloop" | "build-cov" | "unlearn" | "probe-depth" | "implant" | "apply-edits");
-    if ple_command && args[1..].iter().any(|a| a == "-h" || a == "--help") {
-        println!("{HELP}");
-        return Ok(());
-    }
-    let mut offload = rustymetal::offload::OffloadOptions::default();
-    let mut filtered = Vec::new();
-    let mut rest = args[1..].iter();
-    while let Some(arg) = rest.next() {
-        if ple_command && rustymetal::offload::cli::is_ple_offload_flag(arg) {
-            rustymetal::offload::cli::parse_ple_offload_flag(arg, || rest.next().cloned(), &mut offload)
-                .unwrap_or_else(|e| die_usage(&e.to_string()));
-        } else {
-            filtered.push(arg.clone());
-        }
-    }
-    rustymetal::offload::cli::validate_cli_combinations(
-        &offload, false, filtered.iter().any(|arg| arg == "--cpu"),
-    ).unwrap_or_else(|e| die_usage(&e));
-    match sub.as_str() {
-        "-h" | "--help" => {
-            println!("{HELP}");
-            Ok(())
-        }
-        "auto-deloop" => {
-            let parsed = parse_auto_deloop(&filtered);
-            edit_nullspace::map_path1_cli_err(auto_deloop::run(&parsed, &offload))
-        }
-        "edit" => {
-            let mut parsed = parse_edit_args(&filtered);
-            edit_nullspace::map_path1_cli_err(edit::run(&mut parsed, &offload))
-        }
-        "build-cov" => {
-            let parsed = build_cov::parse(&filtered);
-            edit_nullspace::map_path1_cli_err(build_cov::run(&parsed, &offload))
-        }
-        "unlearn" => {
-            let parsed = unlearn::parse(&filtered);
-            edit_nullspace::map_path1_cli_err(unlearn::run(&parsed, &offload))
-        }
-        "probe-depth" => {
-            let parsed = probe_depth::parse(&filtered);
-            edit_nullspace::map_path1_cli_err(probe_depth::run(&parsed, &offload))
-        }
-        "implant" => {
-            let parsed = implant::parse(&filtered);
-            edit_nullspace::map_path1_cli_err(implant::run(&parsed, &offload))
-        }
-        "apply-edits" => {
-            let parsed = apply_edits::parse(&filtered);
-            edit_nullspace::map_path1_cli_err(apply_edits::run(&parsed, &offload))
-        }
-        "export" => {
-            let parsed = export::parse(&filtered);
-            export::run(&parsed)
-        }
-        "verify-quant" => {
-            let parsed = verify_quant::parse(&filtered);
-            verify_quant::run(&parsed)
-        }
-        other => die_usage(&format!("unknown wsp subcommand {other:?}")),
-    }
+    dispatch::run_cli(args)
 }
 
 #[allow(dead_code)]

@@ -58,8 +58,14 @@ fn list(args: &[String], flag: &str) -> Option<Vec<String>> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(|s| s.split(',').map(str::to_string).collect())
 }
 
+const USAGE: &str = "usage: bench_attn_stages [tk,list=8192,32768,65536,131072] [--tq N=2048] [--heads H=32] [--kv-heads Hkv=8] [--dim D=128] [--scratch-mib a,b | --rows a,b] [--pv big,small] [--passes N] [--dtype f32|bf16] [-h|--help]";
+
 fn main() -> R<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let num = |flag: &str, d: usize| list(&args, flag).and_then(|v| v[0].parse().ok()).unwrap_or(d);
     let tks: Vec<usize> = args.first().filter(|a| !a.starts_with("--")).map_or_else(|| vec![8192, 32768, 65536, 131072], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
     let (tq, h, hkv, d) = (num("--tq", 2048), num("--heads", 32), num("--kv-heads", 8), num("--dim", 128));
@@ -170,7 +176,7 @@ fn main() -> R<()> {
                             first = Some(bits);
                             "reference".to_string()
                         }
-                        Some(f) => if *f == bits { "identical".into() } else { format!("DIFFERENT ({} elements)", f.iter().zip(&bits).filter(|(a, b)| a != b).count()) },
+                        Some(f) => if *f == bits { "identical".into() } else { format!("DIFFERENT ({} bytes)", f.iter().zip(&bits).filter(|(a, b)| a != b).count()) },
                     }
                 } else {
                     "partial run".into()

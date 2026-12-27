@@ -6,7 +6,7 @@ use rustymetal::serve::config::ExplicitServeOverrides;
 use rustymetal::{Error, Result};
 
 pub const HELP: &str = "\
-rustymetal generate — chat and raw text generation (safetensors dir or .gguf, GPU == CPU bit-exact)
+rustymetal generate — chat and raw text generation (safetensors dir or .gguf; Fast default, --exact for GPU == CPU bit-exact)
 
 usage:
   rustymetal generate [OPTIONS] [--] <model-dir-or.gguf> <prompt> [max-tokens=64]

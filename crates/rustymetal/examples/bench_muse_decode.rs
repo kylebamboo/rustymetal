@@ -100,11 +100,18 @@ fn moe_gather(fmt: GgufFormat, d_offs: &[usize], reps: usize, r: &mut Rng) {
     }
 }
 
+const USAGE: &str = "usage: bench_muse_decode [reps=200] [muse|qwen3|moe] [q4k|q6k|q5k|q8_0|q4_0|q5_0|iq4nl|iq4xs|mxfp4|nvfp4|q1_0|q2_0|ptq1_0|q2k|q3k] [gptoss] [-h|--help]";
+
 fn main() {
-    let reps: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(200).max(1);
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return;
+    }
+    let reps: usize = cli_args.first().and_then(|s| s.parse().ok()).unwrap_or(200).max(1);
     let mut r = Rng::new(7);
-    let (fmt, d_offs) = parse_fmt(&std::env::args().nth(3).unwrap_or_default());
-    if std::env::args().nth(2).as_deref() == Some("moe") {
+    let (fmt, d_offs) = parse_fmt(&cli_args.get(2).cloned().unwrap_or_default());
+    if cli_args.get(1).map(String::as_str) == Some("moe") {
         return moe_gather(fmt, d_offs, reps, &mut r);
     }
     println!("{fmt:?} decode matvec, Fast tier, f32 x, cold weights (ring of distinct copies), min GPU us over {reps} reps");

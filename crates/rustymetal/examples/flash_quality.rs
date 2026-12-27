@@ -29,10 +29,16 @@ fn log_softmax(x: &[f32], vocab: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
+const USAGE: &str = "usage: flash_quality <model-dir|file.gguf> [n=100] [-h|--help]";
+
 fn main() -> rustymetal::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let Some(path) = args.first() else {
-        eprintln!("usage: flash_quality <model-dir|file.gguf> [n]");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     };
     let n: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100);

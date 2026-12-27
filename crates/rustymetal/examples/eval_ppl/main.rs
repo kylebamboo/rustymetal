@@ -389,7 +389,15 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         if model.config.vocab_size < n_vocab {
             return Err(Error::Format(format!("{m}: output has {} rows for {n_vocab} tokens", model.config.vocab_size)));
         }
-        eprintln!("loaded {m} in {:.2?} ({:?}, n_vocab {n_vocab}, add_bos {})", t0.elapsed(), device, bos.is_some());
+        eprintln!(
+            "loaded {m} in {:.2?} ({:?}, exec_mode={:?} attn={:?} kv={:?}, n_vocab {n_vocab}, add_bos {})",
+            t0.elapsed(),
+            device,
+            model.exec_mode,
+            model.attn_impl,
+            kv,
+            bos.is_some()
+        );
         Source::Model { model: Box::new(model), n_vocab, bos, kv }
     } else {
         let p = a.logits.as_deref().unwrap_or_default();

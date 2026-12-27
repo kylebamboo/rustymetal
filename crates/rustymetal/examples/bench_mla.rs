@@ -14,7 +14,13 @@ fn main() -> Result<()> {
     run_cli(std::env::args().skip(1).collect())
 }
 
+const USAGE: &str = "usage: bench_mla [heads=20 dk=576 dv=512] [keys=64,2048,8192,32768] [reps=30] [--tq=1] [-h|--help]";
+
 pub fn run_cli(args: Vec<String>) -> Result<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let mut tq = 1usize;
     let mut pos: Vec<String> = Vec::with_capacity(args.len());
     let mut i = 0;

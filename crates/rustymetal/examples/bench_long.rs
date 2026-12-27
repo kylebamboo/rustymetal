@@ -4,7 +4,7 @@
 //!
 //! cargo run --release -p rustymetal --example bench_long -- <model-dir|file.gguf> <context> [steps]
 //!     [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries]
-//!     [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--yarn F]
+//!     [--kv-dtype f32|bf16|f16|default] [--chunk N] [--attn exact|flash|auto] [--yarn F] [--exact|--t2] [--allow-slow-exact]
 //!
 //! `--yarn F`: YaRN RoPE scaling by F over 32768 native positions (Qwen3's documented long-context
 //! setting; a GGUF carries none), applied after loading.
@@ -16,6 +16,8 @@ use rustymetal::nn::LlamaModel;
 use rustymetal::{Device, Result, alloc};
 use std::time::Instant;
 
+const USAGE: &str = "usage: rustymetal bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--allow-slow-exact] [--window N] [--sinks S] [--quant|--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16|default] [--chunk N=2048] [--attn exact|flash|auto] [--matmul exact|split-k] [--yarn F] [--f32-residual] [-h|--help]";
+
 #[allow(dead_code)]
 fn main() -> Result<()> {
     run_cli(std::env::args().skip(1).collect())
@@ -23,13 +25,14 @@ fn main() -> Result<()> {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!(
-            "usage: rustymetal bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash|auto] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
-        );
+        println!("{USAGE}");
         return Ok(());
     }
-    let usage = || -> ! {
-        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash|auto] [--matmul exact|split-k] [--yarn F]");
+    let die = |msg: &str| -> ! {
+        if !msg.is_empty() {
+            eprintln!("{msg}");
+        }
+        eprintln!("{USAGE}");
         std::process::exit(2)
     };
     let mut kv = KvCacheConfig::default();
@@ -38,48 +41,103 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut attn_impl: Option<rustymetal::AttnImpl> = None;
     let mut matmul_impl = rustymetal::MatmulImpl::Exact;
     let mut yarn: Option<f64> = None;
-    let mut f32_residual = false;
-    let mut exact_t2 = false;
+    let (mut f32_residual, mut exact_t2, mut allow_slow_exact) = (false, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let (flag, inline) = a.split_once('=').filter(|(name, _)| matches!(*name, "--kv-quant" | "--kv-sparse-top-k" | "--attn"))
-            .map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
-        let mut val = || it.next().unwrap_or_else(|| usage()).clone();
-        match flag {
-            "--window" => kv.window = Some(val().parse().unwrap_or_else(|_| usage())),
-            "--sinks" => kv.sinks = val().parse().unwrap_or_else(|_| usage()),
-            "--chunk" => kv.prefill_chunk = Some(val().parse().unwrap_or_else(|_| usage())),
-            "--attn" => {
-                let v = inline.map_or_else(&mut val, str::to_owned);
-                attn_impl = if v == "auto" { None } else { Some(v.parse().unwrap_or_else(|_| usage())) };
+        if !a.starts_with('-') {
+            pos.push(a.clone());
+            continue;
+        }
+        match a.as_str() {
+            "--f32-residual" => { f32_residual = true; continue; }
+            "--exact" | "--t2" => { exact_t2 = true; continue; }
+            "--allow-slow-exact" => { allow_slow_exact = true; continue; }
+            flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut kv, &mut tq4_protect_explicit) => {
+                continue;
             }
-            "--matmul" => matmul_impl = val().parse().unwrap_or_else(|_| usage()),
-            "--yarn" => yarn = Some(val().parse().unwrap_or_else(|_| usage())),
+            _ => {}
+        }
+        let (flag, inline) = a.split_once('=').map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
+        let mut val = || -> String {
+            inline
+                .map(str::to_owned)
+                .or_else(|| it.next().cloned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die(&format!("bench-long: {flag} needs a value")))
+        };
+        match flag {
+            "--window" => {
+                let v = val();
+                kv.window = Some(v.parse::<usize>().ok().filter(|&n| n >= 1)
+                    .unwrap_or_else(|| die(&format!("bench-long: --window expects a positive integer, got {v:?}"))));
+            }
+            "--sinks" => {
+                let v = val();
+                kv.sinks = v.parse::<usize>()
+                    .unwrap_or_else(|_| die(&format!("bench-long: --sinks expects a nonnegative integer, got {v:?}")));
+            }
+            "--chunk" => {
+                let v = val();
+                kv.prefill_chunk = Some(v.parse::<usize>().ok().filter(|&n| n >= 1)
+                    .unwrap_or_else(|| die(&format!("bench-long: --chunk expects a positive integer, got {v:?}"))));
+            }
+            "--attn" => {
+                let v = val();
+                attn_impl = if v == "auto" {
+                    None
+                } else {
+                    Some(v.parse().unwrap_or_else(|e| die(&format!("bench-long: --attn: {e}"))))
+                };
+            }
+            "--matmul" => {
+                let v = val();
+                matmul_impl = v.parse().unwrap_or_else(|e| die(&format!("bench-long: --matmul: {e}")));
+            }
+            "--yarn" => {
+                let v = val();
+                let f = v.parse::<f64>().ok().filter(|&x| x.is_finite() && x > 0.0)
+                    .unwrap_or_else(|| die(&format!("bench-long: --yarn expects a positive float, got {v:?}")));
+                yarn = Some(f);
+            }
             "--kv-sparse-top-k" => {
-                let v = inline.map_or_else(&mut val, str::to_owned);
+                let v = inline.map(str::to_owned).or_else(|| it.next().cloned()).unwrap_or_default();
                 kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(&v)
                     .unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2) }));
             }
             "--quant" | "--kv-quant" => {
-                let v = inline.map_or_else(&mut val, str::to_owned);
+                let v = val();
                 kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
                     eprintln!("{a}: {e}");
                     std::process::exit(2)
                 });
             }
-            flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut kv, &mut tq4_protect_explicit) => {}
-            "--kv-dtype" => kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&val()).unwrap_or_else(|_| usage()),
-            "--f32-residual" => f32_residual = true,
-            "--exact" | "--t2" => exact_t2 = true,
-            _ => pos.push(a.clone()),
+            "--kv-dtype" => {
+                let v = val();
+                kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v)
+                    .unwrap_or_else(|e| die(&format!("bench-long: --kv-dtype: {e}")));
+            }
+            _ => die(&format!("bench-long: unknown flag {a}")),
         }
     }
     if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit, exact_t2) {
         eprintln!("{msg}");
         std::process::exit(2);
     }
-    let (Some(dir), Some(ctx)) = (pos.first(), pos.get(1).and_then(|s| s.parse::<usize>().ok())) else { usage() };
-    let steps: usize = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(32).max(3);
+    if pos.len() > 3 {
+        die("bench-long: too many positional arguments");
+    }
+    let (Some(dir), Some(ctx)) = (pos.first(), pos.get(1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1)) else {
+        die("bench-long: expected <model-dir|file.gguf> <context> (>= 1)")
+    };
+    let steps: usize = match pos.get(2) {
+        None => 32,
+        Some(s) => s.parse::<usize>().ok().filter(|&n| n >= 1)
+            .unwrap_or_else(|| die(&format!("bench-long: steps must be a positive integer, got {s:?}")))
+            .max(3),
+    };
+    if let Err(msg) = rustymetal::offload::cli::check_exact_prompt_len("bench-long", ctx, exact_t2, allow_slow_exact) {
+        die(&msg);
+    }
     if kv.prefill_chunk.is_none() {
         kv.prefill_chunk = Some(2048);
     }
@@ -102,12 +160,16 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         m.config.rope_scaling = rustymetal::rope::scaling_from_config(&json)?;
     }
     kv = rustymetal::offload::cli::resolve_kv_at_load("bench-long", &m, kv, Some(std::path::Path::new(dir)), ctx.saturating_add(steps), 1, tq4_protect_explicit)?;
+    eprintln!(
+        "bench-long: exec_mode={:?} attn={attn_impl:?} kv={}",
+        m.exec_mode,
+        rustymetal::offload::cli::kv_mode_label(&kv)
+    );
     let weights = m.weight_bytes();
     let est = m.kv_estimate(ctx, ctx + steps, &kv, rustymetal::kvcache::KvUse::PromptThenDecode);
     rustymetal::kvcache::check_memory(weights, &est)?;
     let mut cache = m.new_cache_with(kv)?;
-    let vocab = m.config.vocab_size.max(1) as u32;
-    let prompt: Vec<u32> = (0..ctx as u32).map(|i| (1000 + (i.wrapping_mul(7919)) % 50000) % vocab).collect();
+    let prompt = rustymetal::offload::cli::synthetic_prompt_tokens(ctx, m.config.vocab_size);
     alloc::reset_peak();
     // BENCH_PROFILE=1: GPU time per kernel class during the prefill (slower, same bits)
     let profile_prefill = std::env::var_os("BENCH_PROFILE").is_some();
@@ -176,7 +238,8 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let med = ts[ts.len() / 2];
     let gb = |b: f64| b / 1e9;
     println!(
-        "ctx {ctx} {} {attn_impl:?}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms) | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token; estimate {:.2} GB stored, {:.2} GB peak) | peak live {:.2} GB",
+        "ctx {ctx} exec_mode={:?} {} {attn_impl:?}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms) | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token; estimate {:.2} GB stored, {:.2} GB peak) | peak live {:.2} GB",
+        m.exec_mode,
         mode(&kv),
         prefill,
         ctx as f64 / prefill,
@@ -199,10 +262,8 @@ fn mode(kv: &KvCacheConfig) -> String {
         Some(w) => format!("window {w} + {} sinks", kv.sinks),
         None => "full".into(),
     };
-    if let Some(q) = kv.quant {
-        s.push(' ');
-        s.push_str(&rustymetal::kvcache::kv_quant_name(Some(q)));
-    }
+    s.push(' ');
+    s.push_str(&rustymetal::kvcache::kv_quant_name(kv.quant));
     if let Some(sparse) = kv.dyadic_sparse {
         s.push_str(&format!("+sparse(k={})", sparse.top_k));
     }

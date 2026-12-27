@@ -46,6 +46,7 @@ options:
   --pp <N>                   Prefill prompt tokens (default: 512)
   --steps <N>                Decode steps (default: 64)
   --exact, --t2              Run timing phase in ExecMode::Exact (default: Fast; eval-v1 is ALWAYS Exact)
+  --allow-slow-exact         Allow prompt length > 4096 under --exact/--t2/--cpu
   --no-tune-profile          Ignore tune_profile.json and force default static Tier T1 thresholds
   --cpu                      Run on pure-Rust CPU reference stream (implies --exact)
   --attn exact|flash|auto    Attention kernel for timing phase (default: auto; flash in Fast, exact in --exact/--cpu)
@@ -72,6 +73,7 @@ struct BenchArgs {
     steps: usize,
     exec_label: &'static str,
     exact: bool,
+    allow_slow_exact: bool,
     no_tune_profile: bool,
     cpu: bool,
     attn: Option<AttnImpl>,
@@ -91,7 +93,7 @@ impl Default for BenchArgs {
     fn default() -> Self {
         Self {
             model: None, ctx_len: 8192, pp_tokens: 512, steps: 64,
-            exec_label: "fast", exact: false, no_tune_profile: false, cpu: false, attn: None,
+            exec_label: "fast", exact: false, allow_slow_exact: false, no_tune_profile: false, cpu: false, attn: None,
             kv: KvCacheConfig::default(), kv_tq4_protect_explicit: false,
             offload: OffloadOptions::default(), run_eval: false, share: false,
             dry_run: false, assume_yes: false, as_json: false, as_markdown: false,
@@ -128,6 +130,7 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
         match flag.as_str() {
             "--exact" if inline.is_none() => { cfg.exact = true; cfg.exec_label = "exact"; }
             "--t2" if inline.is_none() => { cfg.exact = true; cfg.exec_label = "t2"; }
+            "--allow-slow-exact" if inline.is_none() => cfg.allow_slow_exact = true,
             "--no-tune-profile" if inline.is_none() => cfg.no_tune_profile = true,
             "--cpu" if inline.is_none() => { cfg.cpu = true; cfg.exact = true; cfg.exec_label = "exact"; }
             "--eval" if inline.is_none() => cfg.run_eval = true,
@@ -290,10 +293,10 @@ fn run_timing_phase(
     steps: usize,
     ctx_len: usize,
 ) -> Result<(f64, f64, Option<f64>, Option<f64>), String> {
-    let v_mod = (model.config.vocab_size.max(1)) as u32;
-    let prompt_for = |n: usize| -> Vec<u32> {
-        (0..n).map(|i| (1000 + ((i as u32).wrapping_mul(7919) % 50000)) % v_mod).collect()
-    };
+    let max_prompt = if ctx_len >= 32768 { pp_tokens.max(ctx_len.saturating_sub(steps).max(1)) } else { pp_tokens };
+    let est = model.kv_estimate(max_prompt, max_prompt.saturating_add(steps), &kv_cfg, rustymetal::kvcache::KvUse::PromptThenDecode);
+    rustymetal::kvcache::check_memory(model.weight_bytes(), &est).map_err(|e| format!("bench: {e}"))?;
+    let prompt_for = |n: usize| rustymetal::offload::cli::synthetic_prompt_tokens(n, model.config.vocab_size);
 
     let mut warm_cache = model.new_cache_with(kv_cfg).map_err(|e| format!("bench: cache init: {e}"))?;
     let _ = step_argmax(model, &prompt_for(8), &mut warm_cache)?;
@@ -504,6 +507,10 @@ pub fn run_cli(args: Vec<String>) {
     }
     let cfg = parse_args(args);
     if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&cfg.offload, false, cfg.cpu) {
+        fail_code(&msg, 2);
+    }
+    let max_prompt = if cfg.ctx_len >= 32768 { cfg.pp_tokens.max(cfg.ctx_len.saturating_sub(cfg.steps).max(1)) } else { cfg.pp_tokens };
+    if let Err(msg) = rustymetal::offload::cli::check_exact_prompt_len("bench", max_prompt, cfg.exact || cfg.cpu, cfg.allow_slow_exact) {
         fail_code(&msg, 2);
     }
     if cfg.share && !cfg.run_eval {

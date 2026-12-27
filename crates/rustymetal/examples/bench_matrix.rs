@@ -37,7 +37,7 @@ use rustymetal::kvcache::{KvCacheConfig, KvUse};
 use rustymetal::{AttnImpl, Device, Dtype, Result, alloc};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto] [--chunk 2048] [--reserve] [--profile]";
+const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--chunk 2048] [--reserve] [--profile] [-h|--help]";
 
 /// The store dtype `--kv-dtype auto` resolves to: a 16-bit activation dtype itself (`f16` or
 /// `bf16`), else `f16` (the dtype every f32-activation benchmark ran with).
@@ -88,8 +88,8 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
-fn prompt(n: usize, vocab: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| (1000 + i.wrapping_mul(7919) % 50000) % vocab).collect()
+fn prompt(n: usize, vocab: usize) -> Vec<u32> {
+    rustymetal::offload::cli::synthetic_prompt_tokens(n, vocab)
 }
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
@@ -100,21 +100,39 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let (mut prefill, mut decode, mut steps, mut reps) = (vec![512, 4096], vec![64, 8192, 32768], 256usize, 3usize);
     let (mut attn, mut chunk) = (None, 2048usize);
     let mut kv = KvCacheConfig::default();
+    let mut tq4_protect_explicit = false;
     let mut kv_auto = false;
     let mut path = None;
     let mut reserve = false;
-    let profile = args.iter().any(|a| a == "--profile");
+    let mut profile = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut val = || it.next().unwrap_or_else(|| usage()).clone();
+        if !a.starts_with('-') {
+            path = Some(a.clone());
+            continue;
+        }
         match a.as_str() {
+            "--profile" => { profile = true; continue; }
+            "--reserve" => { reserve = true; continue; }
+            flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut kv, &mut tq4_protect_explicit) => {
+                continue;
+            }
+            _ => {}
+        }
+        let (flag, inline) = a.split_once('=').map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
+        let mut val = || -> String {
+            inline
+                .map(str::to_owned)
+                .or_else(|| it.next().cloned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| usage())
+        };
+        match flag {
             "--prefill" => prefill = list(&val()),
             "--decode" => decode = list(&val()),
             "--steps" => steps = val().parse().unwrap_or_else(|_| usage()),
             "--reps" => reps = val().parse().unwrap_or_else(|_| usage()),
-            "--chunk" => chunk = val().parse().unwrap_or_else(|_| usage()),
-            "--profile" => {}
-            "--reserve" => reserve = true,
+            "--chunk" => chunk = val().parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| usage()),
             "--attn" => {
                 let v = val();
                 attn = if v == "auto" { None } else { Some(v.parse().unwrap_or_else(|_| usage())) };
@@ -126,9 +144,26 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                     kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v).unwrap_or_else(|_| usage());
                 }
             }
-            _ if a.starts_with("--") => usage(),
-            _ => path = Some(a.clone()),
+            "--quant" | "--kv-quant" => {
+                let v = val();
+                kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
+                    eprintln!("{a}: {e}");
+                    std::process::exit(2)
+                });
+            }
+            "--kv-sparse-top-k" => {
+                let v = inline.map(str::to_owned).or_else(|| it.next().cloned()).unwrap_or_default();
+                kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(&v).unwrap_or_else(|msg| {
+                    eprintln!("{msg}");
+                    std::process::exit(2)
+                }));
+            }
+            _ => usage(),
         }
+    }
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit, false) {
+        eprintln!("{msg}");
+        std::process::exit(2);
     }
     let Some(path) = path else { usage() };
     kv.prefill_chunk = Some(chunk);
@@ -143,10 +178,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     if kv_auto {
         kv.store_dtype = Some(auto_kv_dtype(m.activation_dtype()));
     }
+    let longest = prefill.iter().chain(&decode).copied().max().unwrap_or(0);
+    kv = rustymetal::offload::cli::resolve_kv_at_load(
+        "bench-matrix", &m, kv, Some(std::path::Path::new(&path)),
+        longest.saturating_add(steps), 1, tq4_protect_explicit,
+    )?;
     println!("{}", load_result(t.elapsed().as_secs_f64(), kv.store_dtype, attn));
     let weights = m.weight_bytes();
-    let vocab = m.config.vocab_size.max(1) as u32;
-    let longest = prefill.iter().chain(&decode).copied().max().unwrap_or(0);
+    let vocab = m.config.vocab_size.max(1);
     let est = m.kv_estimate(longest, longest + steps, &kv, KvUse::PromptThenDecode);
     rustymetal::kvcache::check_memory(weights, &est)?;
 

@@ -29,6 +29,7 @@ mod consumer_s1;
 mod consumer_s3;
 mod eval_metrics;
 mod eval_ppl;
+mod examples_cli_hygiene;
 mod extent_cli;
 mod fold_gates;
 mod kv_load_policy_boundaries;

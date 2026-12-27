@@ -47,12 +47,6 @@ mod serve;
 mod steer_poc;
 #[path = "../../examples/wsp/main.rs"]
 mod wsp;
-#[path = "../../examples/wsp_cache_prelude.rs"]
-mod wsp_cache_prelude;
-#[path = "../../examples/wsp_discover.rs"]
-mod wsp_discover;
-#[path = "../../examples/wsp_tune_loop.rs"]
-mod wsp_tune_loop;
 
 use rustymetal::Result;
 
@@ -84,7 +78,7 @@ Fine-Tune & Steering:
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
   abliterate                     Contrastive refusal-direction probing & directional residual steering
-  wsp                            Weight-space patching (auto-deloop, edit, discover, cache-prelude, tune-loop, apply-edits, export, verify-quant)
+  wsp                            Weight-space patching (auto-deloop, edit, build-cov, unlearn, probe-depth, implant, discover, cache-prelude, tune-loop, apply-edits, export, verify-quant)
   extent                         Sparse MoE Auto-Extents (init, cache-teacher, step, exam, seal)
 
 Quantize & Prune:
@@ -137,21 +131,7 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "long-context" | "long_context" => long_context::run_cli(rest),
         "steer" | "steer-poc" | "steer_poc" => steer_poc::run_cli(rest),
         "abliterate" => abliterate::run_cli(rest),
-        "wsp" => match rest.first().map(String::as_str) {
-            Some("cache-prelude" | "cache_prelude") => {
-                wsp_cache_prelude::run_cli(rest[1..].to_vec());
-                Ok(())
-            }
-            Some("discover") => {
-                wsp_discover::run_cli(rest[1..].to_vec());
-                Ok(())
-            }
-            Some("tune-loop") => {
-                wsp_tune_loop::run_cli(rest[1..].to_vec());
-                Ok(())
-            }
-            _ => wsp::run_cli(rest),
-        },
+        "wsp" => wsp::run_cli(rest),
         "device-info" | "device_info" | "info" => device_info::run_cli(rest),
         "doctor" => {
             cli::doctor::run_cli(rest);
@@ -223,8 +203,12 @@ fn main() -> Result<()> {
             println!("{HELP}");
             Ok(())
         }
-        "help" => match rest.first() {
-            Some(sub) => dispatch(sub, vec!["--help".into()]),
+        "help" => match rest.split_first() {
+            Some((sub, extra)) => {
+                let mut fwd = extra.to_vec();
+                fwd.push("--help".into());
+                dispatch(sub, fwd)
+            }
             None => {
                 println!("{HELP}");
                 Ok(())

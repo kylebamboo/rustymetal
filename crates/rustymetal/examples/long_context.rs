@@ -77,6 +77,7 @@ flags:
   --yarn-orig N           Original context length for --yarn (default: 32768)
   --f32-residual          F32 residual stream on F16/BF16 GGUF files
   --exact, --t2           Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
+  --allow-slow-exact      Allow prompt length > 4096 under --exact/--t2 or `exact` subcommand
   -h, --help              Print this help and exit";
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
@@ -86,33 +87,52 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     }
     let mut mode = Mode { kv: KvCacheConfig { prefill_chunk: Some(2048), ..KvCacheConfig::default() }, tq4_protect_explicit: false, attn: None, matmul: rustymetal::MatmulImpl::Exact, exec_mode: rustymetal::ExecMode::Fast, yarn: None, f32_residual: false };
     let mut tq4_protect_explicit = false;
-    let (mut depth, mut save, mut no_cpu, mut yarn_orig, mut prompt_only) = (0.1f64, None::<String>, false, 32768u64, false);
+    let (mut depth, mut save, mut no_cpu, mut yarn_orig, mut prompt_only, mut allow_slow_exact) = (0.1f64, None::<String>, false, 32768u64, false, false);
     let mut pos = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let (flag, inline) = a.split_once('=').filter(|(name, _)| matches!(*name, "--kv-quant" | "--kv-sparse-top-k" | "--attn"))
-            .map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
-        let mut val = || it.next().unwrap_or_else(|| usage()).clone();
+        if !a.starts_with('-') {
+            pos.push(a.clone());
+            continue;
+        }
+        match a.as_str() {
+            "--no-cpu" => { no_cpu = true; continue; }
+            "--prompt-only" => { prompt_only = true; continue; }
+            "--f32-residual" => { mode.f32_residual = true; continue; }
+            "--exact" | "--t2" => { mode.exec_mode = rustymetal::ExecMode::Exact; continue; }
+            "--allow-slow-exact" => { allow_slow_exact = true; continue; }
+            flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut mode.kv, &mut tq4_protect_explicit) => {
+                continue;
+            }
+            _ => {}
+        }
+        let (flag, inline) = a.split_once('=').map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
+        let mut val = || -> String {
+            inline
+                .map(str::to_owned)
+                .or_else(|| it.next().cloned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| usage())
+        };
         let num = |s: String| s.parse::<usize>().unwrap_or_else(|_| usage());
         match flag {
             "--window" => mode.kv.window = Some(num(val())),
             "--sinks" => mode.kv.sinks = num(val()),
             "--chunk" => mode.kv.prefill_chunk = Some(num(val())),
             "--kv-sparse-top-k" => {
-                let v = inline.map_or_else(&mut val, str::to_owned);
+                let v = inline.map(str::to_owned).or_else(|| it.next().cloned()).unwrap_or_default();
                 mode.kv.dyadic_sparse = Some(rustymetal::offload::cli::parse_kv_sparse_top_k(&v)
                     .unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2) }));
             }
             "--quant" | "--kv-quant" => {
-                let v = inline.map_or_else(&mut val, str::to_owned);
+                let v = val();
                 mode.kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
                     eprintln!("{a}: {e}");
                     std::process::exit(2)
                 });
             }
-            flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut mode.kv, &mut tq4_protect_explicit) => {}
             "--attn" => {
-                let v = inline.map_or_else(&mut val, str::to_owned);
+                let v = val();
                 mode.attn = if v == "auto" { None } else { Some(v.parse()?) };
             }
             "--matmul" => mode.matmul = val().parse()?,
@@ -120,15 +140,11 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--yarn-orig" => yarn_orig = num(val()) as u64,
             "--depth" => depth = val().parse::<f64>().unwrap_or_else(|_| usage()).clamp(0.0, 1.0),
             "--save-prompt" => save = Some(val()),
-            "--no-cpu" => no_cpu = true,
-            "--prompt-only" => prompt_only = true,
-            "--f32-residual" => mode.f32_residual = true,
-            "--exact" | "--t2" => mode.exec_mode = rustymetal::ExecMode::Exact,
-            _ if a.starts_with("--") => usage(),
-            _ => pos.push(a.clone()),
+            _ => usage(),
         }
     }
-    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&mode.kv, tq4_protect_explicit, mode.exec_mode == rustymetal::ExecMode::Exact || pos.first().is_some_and(|s| s == "exact")) {
+    let is_exact_sub = pos.first().is_some_and(|s| s == "exact");
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&mode.kv, tq4_protect_explicit, mode.exec_mode == rustymetal::ExecMode::Exact || is_exact_sub) {
         eprintln!("{msg}");
         std::process::exit(2);
     }
@@ -138,13 +154,35 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     }
     let p = |i: usize| pos.get(i).cloned().unwrap_or_else(|| usage());
     let n = |i: usize| p(i).parse::<usize>().unwrap_or_else(|_| usage());
+    let guard_exact = |prompt_len: usize, exact_mode: bool| {
+        if let Err(msg) = rustymetal::offload::cli::check_exact_prompt_len("long-context", prompt_len, exact_mode, allow_slow_exact) {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
     match p(0).as_str() {
-        "bench" => bench(&p(1), n(2), pos.get(3).map_or(32, |_| n(3)), &mode),
-        "needle" => needle(&p(1), &p(2), n(3), depth, save.as_deref(), prompt_only, &mode),
-        "profile" => profile(&p(1), n(2), n(3), pos.get(4).map_or(8, |_| n(4)), &mode),
+        "bench" => {
+            let ctx = n(2);
+            guard_exact(ctx, mode.exec_mode == rustymetal::ExecMode::Exact);
+            bench(&p(1), ctx, pos.get(3).map_or(32, |_| n(3)), &mode)
+        }
+        "needle" => {
+            let tokens = n(3);
+            if !prompt_only {
+                guard_exact(tokens, mode.exec_mode == rustymetal::ExecMode::Exact);
+            }
+            needle(&p(1), &p(2), tokens, depth, save.as_deref(), prompt_only, &mode)
+        }
+        "profile" => {
+            let ctx = n(2);
+            guard_exact(ctx, mode.exec_mode == rustymetal::ExecMode::Exact);
+            profile(&p(1), ctx, n(3), pos.get(4).map_or(8, |_| n(4)), &mode)
+        }
         "exact" => {
+            let tokens = n(3);
             mode.exec_mode = rustymetal::ExecMode::Exact;
-            exact(&p(1), &p(2), n(3), pos.get(4).map_or(3, |_| n(4)), !no_cpu, &mode)
+            guard_exact(tokens, true);
+            exact(&p(1), &p(2), tokens, pos.get(4).map_or(3, |_| n(4)), !no_cpu, &mode)
         }
         _ => usage(),
     }
@@ -176,21 +214,17 @@ fn load(path: &str, device: Device, mode: &Mode) -> Result<(Tokenizer, LlamaMode
 
 fn describe(mode: &Mode) -> String {
     let kv = &mode.kv;
-    let mut s = match kv.window {
-        Some(w) => format!("window {w} + {} sinks", kv.sinks),
-        None => "full".into(),
-    };
-    if let Some(q) = kv.quant {
-        s.push(' ');
-        s.push_str(&rustymetal::kvcache::kv_quant_name(Some(q)));
-    }
-    if let Some(sparse) = kv.dyadic_sparse {
-        s.push_str(&format!("+sparse(k={})", sparse.top_k));
+    let mut s = format!(
+        "exec_mode={:?}, attn={:?}, kv={}",
+        mode.exec_mode,
+        mode.attn.unwrap_or(AttnImpl::Exact),
+        rustymetal::offload::cli::kv_mode_label(kv)
+    );
+    match kv.window {
+        Some(w) => s += &format!(", window {w} + {} sinks", kv.sinks),
+        None => s += ", full",
     }
     s += &format!(", chunk {}", kv.prefill_chunk.map_or("default".into(), |c| c.to_string()));
-    if mode.attn == Some(AttnImpl::Flash) {
-        s += ", flash";
-    }
     if let Some((f, o)) = mode.yarn {
         s += &format!(", yarn {f} x {o}");
     }
@@ -201,7 +235,8 @@ fn describe(mode: &Mode) -> String {
 /// a throwaway cache in the same mode), so that the timed calls do not pay pipeline compilation.
 fn warm_up(m: &LlamaModel, mode: &Mode) -> Result<()> {
     let mut cache = m.new_cache_with(mode.kv)?;
-    let mut tok = m.forward(&(1000..1256).collect::<Vec<u32>>(), &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
+    let warm = rustymetal::offload::cli::synthetic_prompt_tokens(256, m.config.vocab_size);
+    let mut tok = m.forward(&warm, &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
     for _ in 0..2 {
         tok = m.forward(&[tok], &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
     }
@@ -269,7 +304,8 @@ fn measure(m: &LlamaModel, prompt: &[u32], steps: usize, stop: &[u32], mode: &Mo
 fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
     let mode = Mode { attn: Some(m.attn_impl), kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), ctx.saturating_add(steps), 1, mode.tq4_protect_explicit)?, ..*mode };
-    let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
+    eprintln!("long-context: {}", describe(&mode));
+    let prompt = rustymetal::offload::cli::synthetic_prompt_tokens(ctx, m.config.vocab_size);
     measure(&m, &prompt, steps.max(3), &[], &mode)?;
     Ok(())
 }
@@ -277,12 +313,13 @@ fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
 fn profile(path: &str, ctx: usize, chunk: usize, samples: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
     let mode = Mode { attn: Some(m.attn_impl), kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), ctx, 1, mode.tq4_protect_explicit)?, ..*mode };
+    eprintln!("long-context: {}", describe(&mode));
     // the calls are `chunk` tokens each: estimate the cache as a chunked prefill
     let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, ..mode };
     check(&m, ctx, 0, &chunked)?;
     warm_up(&m, &mode)?;
     let mut cache = m.new_cache_with(mode.kv)?;
-    let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
+    let prompt = rustymetal::offload::cli::synthetic_prompt_tokens(ctx, m.config.vocab_size);
     let chunk = chunk.max(1);
     let calls = ctx.div_ceil(chunk);
     // `samples` evenly spaced calls, the last one included
@@ -355,6 +392,7 @@ fn needle(path: &str, hay: &str, tokens: usize, depth: f64, save: Option<&str>, 
     }
     let (tok, m) = load(path, Device::Gpu, mode)?;
     let mode = Mode { attn: Some(m.attn_impl), kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &m, mode.kv, Some(std::path::Path::new(path)), tokens.saturating_add(24), 1, mode.tq4_protect_explicit)?, ..*mode };
+    eprintln!("long-context: {}", describe(&mode));
     let hay = std::fs::read_to_string(hay).map_err(|e| Error::Io(format!("{hay}: {e}")))?;
     let prompt = needle_prompt(&tok, &hay, tokens, depth)?;
     if let Some(f) = save {
@@ -405,6 +443,7 @@ fn argmax(bits: &[u32]) -> u32 {
 fn exact(path: &str, text: &str, tokens: usize, steps: usize, cpu: bool, mode: &Mode) -> Result<()> {
     let (tok, gpu) = load(path, Device::Gpu, mode)?;
     let mode = Mode { attn: Some(gpu.attn_impl), kv: rustymetal::offload::cli::resolve_kv_at_load("long-context", &gpu, mode.kv, Some(std::path::Path::new(path)), tokens.saturating_add(steps), 1, mode.tq4_protect_explicit)?, ..*mode };
+    eprintln!("long-context: {}", describe(&mode));
     let text = std::fs::read_to_string(text).map_err(|e| Error::Io(format!("{text}: {e}")))?;
     let ids = tok.encode_with(&text, false, false)?;
     let prompt = &ids[..tokens.min(ids.len())];

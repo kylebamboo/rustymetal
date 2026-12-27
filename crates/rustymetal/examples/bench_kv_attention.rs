@@ -7,10 +7,45 @@
 use rustymetal::kvcache::{KvLayout, KvQuant};
 use rustymetal::{Array, AttnMask, Device, Dtype, Result, alloc};
 
+const USAGE: &str = "usage: bench_kv_attention [N,N,... (>= 517; default 8192,32768)] [reps=30] [-h|--help]";
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let ns: Vec<usize> = args.first().map_or_else(|| vec![8192, 32768], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
-    let reps: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30);
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a.starts_with('-')) || args.len() > 2 {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    }
+    let ns: Vec<usize> = match args.first() {
+        None => vec![8192, 32768],
+        Some(s) => {
+            let mut out = Vec::new();
+            for part in s.split(',') {
+                let n: usize = part.parse().unwrap_or_else(|_| {
+                    eprintln!("bench_kv_attention: invalid N {part:?}\n{USAGE}");
+                    std::process::exit(2);
+                });
+                out.push(n);
+            }
+            out
+        }
+    };
+    let reps: usize = match args.get(1) {
+        None => 30,
+        Some(s) => s.parse::<usize>().ok().filter(|&r| r >= 1).unwrap_or_else(|| {
+            eprintln!("bench_kv_attention: reps must be >= 1, got {s:?}\n{USAGE}");
+            std::process::exit(2);
+        }),
+    };
+    for &n in &ns {
+        if n <= 516 {
+            eprintln!("bench_kv_attention: N must be >= 517 (4 sinks + 512 ring slack + >= 1 window), got {n}");
+            std::process::exit(2);
+        }
+    }
     let (h, hkv, d) = (32, 8, 128);
     let scale = 1.0 / (d as f32).sqrt();
     for n in ns {

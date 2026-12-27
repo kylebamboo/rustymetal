@@ -3,7 +3,11 @@
 
 #![deny(unsafe_code)]
 
+mod bench_guards;
 mod kv_load;
+pub use bench_guards::{
+    EXACT_LONG_PROMPT_LIMIT, check_exact_prompt_len, kv_mode_label, synthetic_prompt_tokens,
+};
 pub use kv_load::{
     resolve_kv_at_load, resolve_kv_at_load_for_paged, resolve_kv_at_load_with_notice,
     tq4_mode_for_model,

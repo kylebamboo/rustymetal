@@ -2,12 +2,14 @@
 //! (`alloc::gpu_seconds`), a hash of the last row's logits bits (must not change when a kernel
 //! is only rescheduled), and optionally a per-kernel-class GPU profile.
 //!
-//! cargo run --release -p rustymetal --example bench_prefill -- <model-dir|file.gguf> [lengths,comma,separated] [reps] [--profile] [--trace] [--timeline] [--chunk N] [--kv-dtype f16|bf16|f32]
+//! cargo run --release -p rustymetal --example bench_prefill -- <model-dir|file.gguf> [lengths,comma,separated] [reps] [--profile] [--trace] [--timeline] [--chunk N] [--kv-dtype f16|bf16|f32|default] [--kv-quant ...] [--kv-sparse-top-k N]
 
-use rustymetal::kvcache::KvCacheConfig;
+use rustymetal::kvcache::{KvCacheConfig, KvUse};
 use rustymetal::nn::LlamaModel;
 use rustymetal::{Device, Result, alloc};
 use std::time::Instant;
+
+const USAGE: &str = "usage: rustymetal bench-prefill [OPTIONS] <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3]\n  options: [--profile] [--trace] [--timeline] [--chunk N] [--kv-dtype f16|bf16|f32|default] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--pool-gib N] [--exact|--t2] [--allow-slow-exact] [--attn exact|flash|auto] [--matmul exact|split-k] [--f32-residual] [-h|--help]";
 
 fn fnv(bits: &[u32]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -24,82 +26,185 @@ fn main() -> Result<()> {
     run_cli(std::env::args().skip(1).collect())
 }
 
-pub fn run_cli(args: Vec<String>) -> Result<()> {
+struct PrefillArgs {
+    dir: String,
+    lengths: Vec<u32>,
+    reps: usize,
+    timeline: bool,
+    trace: bool,
+    profile: bool,
+    f32_residual: bool,
+    exact_t2: bool,
+    attn: Option<rustymetal::AttnImpl>,
+    matmul: rustymetal::MatmulImpl,
+    kv: KvCacheConfig,
+    tq4_protect_explicit: bool,
+    pool_bytes: Option<usize>,
+}
+
+fn parse_args(args: &[String]) -> std::result::Result<Option<PrefillArgs>, String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: rustymetal bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--trace] [--timeline] [--chunk N] [--kv-dtype f16|bf16|f32] [--pool-gib=N] [--exact|--t2] [--attn exact|flash|auto] [--matmul exact|split-k] [--f32-residual]");
-        return Ok(());
+        return Ok(None);
     }
-    let Some(dir) = args.first() else {
-        eprintln!("usage: bench_prefill <model-dir|file.gguf> [lengths] [reps] [--profile]");
-        std::process::exit(2);
+    let (mut timeline, mut trace, mut profile) = (false, false, false);
+    let (mut f32_residual, mut exact_t2, mut allow_slow_exact) = (false, false, false);
+    let mut attn: Option<rustymetal::AttnImpl> = None;
+    let mut matmul = rustymetal::MatmulImpl::Exact;
+    let mut kv = KvCacheConfig::default();
+    let mut tq4_protect_explicit = false;
+    let mut pool_bytes: Option<usize> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if !a.starts_with('-') {
+            pos.push(a.clone());
+            continue;
+        }
+        match a.as_str() {
+            "--timeline" => { timeline = true; continue; }
+            "--trace" => { trace = true; profile = true; continue; }
+            "--profile" => { profile = true; continue; }
+            "--f32-residual" => { f32_residual = true; continue; }
+            "--exact" | "--t2" => { exact_t2 = true; continue; }
+            "--allow-slow-exact" => { allow_slow_exact = true; continue; }
+            flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut kv, &mut tq4_protect_explicit) => {
+                continue;
+            }
+            _ => {}
+        }
+        let (flag, inline) = a.split_once('=').map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
+        let mut take_val = || -> std::result::Result<String, String> {
+            inline
+                .map(str::to_owned)
+                .or_else(|| it.next().cloned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("bench-prefill: {flag} needs a value"))
+        };
+        match flag {
+            "--chunk" => {
+                let v = take_val()?;
+                let n = v.parse::<usize>().ok().filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("bench-prefill: --chunk expects a positive integer, got {v:?}"))?;
+                kv.prefill_chunk = Some(n);
+            }
+            "--kv-dtype" => {
+                let v = take_val()?;
+                kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v)
+                    .map_err(|e| format!("bench-prefill: --kv-dtype: {e}"))?;
+            }
+            "--quant" | "--kv-quant" => {
+                let v = take_val()?;
+                kv.quant = rustymetal::kvcache::parse_kv_quant(&v)
+                    .map_err(|e| format!("bench-prefill: {flag}: {e}"))?;
+            }
+            "--kv-sparse-top-k" => {
+                let v = inline.map(str::to_owned).or_else(|| it.next().cloned()).unwrap_or_default();
+                kv.dyadic_sparse = Some(
+                    rustymetal::offload::cli::parse_kv_sparse_top_k(&v).map_err(str::to_owned)?,
+                );
+            }
+            "--pool-gib" => {
+                let v = take_val()?;
+                let bytes = v.parse::<usize>().ok().and_then(|gib| gib.checked_mul(1 << 30))
+                    .ok_or_else(|| format!("bench-prefill: --pool-gib takes a GiB count that fits in usize, got {v:?}"))?;
+                pool_bytes = Some(bytes);
+            }
+            "--attn" => {
+                let v = take_val()?;
+                attn = if v == "auto" {
+                    None
+                } else {
+                    Some(v.parse().map_err(|e| format!("bench-prefill: --attn: {e}"))?)
+                };
+            }
+            "--matmul" => {
+                let v = take_val()?;
+                matmul = v.parse().map_err(|e| format!("bench-prefill: --matmul: {e}"))?;
+            }
+            _ => return Err(format!("bench-prefill: unknown flag {a}")),
+        }
+    }
+    rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit, exact_t2)
+        .map_err(str::to_owned)?;
+    let Some(dir) = pos.first().cloned() else {
+        return Err("bench-prefill: missing <model-dir|file.gguf>".into());
     };
-    let timeline = args.iter().any(|a| a == "--timeline");
-    let trace = args.iter().any(|a| a == "--trace");
-    let profile = trace || args.iter().any(|a| a == "--profile");
-    // --chunk N: feed the prompt through the KV cache N tokens per forward (the serve default is 2048);
-    // the timing covers all chunks and the profile covers the whole prompt
-    let kv_dtype = args.iter().position(|a| a == "--kv-dtype").and_then(|i| args.get(i + 1)).cloned();
-    let chunk: Option<usize> = args.iter().position(|a| a == "--chunk").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok());
-    let f32_residual = args.iter().any(|a| a == "--f32-residual");
-    let exact_t2 = args.iter().any(|a| a == "--exact" || a == "--t2");
-    let parse_attn = |v: &str| -> Result<Option<rustymetal::AttnImpl>> {
-        if v == "auto" { Ok(None) } else { Ok(Some(v.parse()?)) }
+    if pos.len() > 3 {
+        return Err("bench-prefill: too many positional arguments".into());
+    }
+    let lengths: Vec<u32> = match pos.get(1) {
+        None => vec![512, 2048, 8192],
+        Some(s) => {
+            let mut out = Vec::new();
+            for part in s.split(',') {
+                let n = part.parse::<u32>().ok().filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("bench-prefill: invalid prompt length {part:?}"))?;
+                out.push(n);
+            }
+            out
+        }
     };
-    let attn = match args.iter().position(|a| a == "--attn") {
-        Some(i) => args.get(i + 1).map_or(Err(rustymetal::Error::InvalidArgument("--attn needs exact, flash, or auto".into())), |v| parse_attn(v))?,
-        None => match args.iter().find_map(|a| a.strip_prefix("--attn=")) {
-            Some(v) => parse_attn(v)?,
-            None => None,
-        },
+    let reps: usize = match pos.get(2) {
+        None => 3,
+        Some(s) => s.parse::<usize>().ok().filter(|&n| n >= 1)
+            .ok_or_else(|| format!("bench-prefill: reps must be a positive integer, got {s:?}"))?,
     };
-    let matmul = match args.iter().position(|a| a == "--matmul") {
-        Some(i) => args.get(i + 1).map_or(Err(rustymetal::Error::InvalidArgument("--matmul needs exact or split-k".into())), |v| v.parse())?,
-        None => match args.iter().find_map(|a| a.strip_prefix("--matmul=")) {
-            Some(v) => v.parse()?,
-            None => rustymetal::MatmulImpl::Exact,
-        },
+    let max_len = lengths.iter().copied().max().unwrap_or(0) as usize;
+    rustymetal::offload::cli::check_exact_prompt_len("bench-prefill", max_len, exact_t2, allow_slow_exact)?;
+    Ok(Some(PrefillArgs {
+        dir, lengths, reps, timeline, trace, profile, f32_residual, exact_t2,
+        attn, matmul, kv, tq4_protect_explicit, pool_bytes,
+    }))
+}
+
+pub fn run_cli(args: Vec<String>) -> Result<()> {
+    let parsed = match parse_args(&args) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Err(msg) => {
+            eprintln!("{msg}\n{USAGE}");
+            std::process::exit(2);
+        }
     };
-    // --pool-gib=N: cap on idle pooled buffers (default: rustymetal::alloc::max_cached_bytes(),
-    // min(4 GiB, RAM / 16))
-    if let Some(g) = args.iter().find_map(|a| a.strip_prefix("--pool-gib=")) {
-        let bytes = g.parse::<usize>().ok().and_then(|gib| gib.checked_mul(1 << 30)).unwrap_or_else(|| panic!("--pool-gib takes a GiB count that fits in usize, got {g:?}"));
+    let PrefillArgs {
+        dir, lengths, reps, timeline, trace, profile, f32_residual, exact_t2,
+        attn, matmul, kv, tq4_protect_explicit, pool_bytes,
+    } = parsed;
+    if let Some(bytes) = pool_bytes {
         rustymetal::alloc::set_max_cached_bytes(bytes);
     }
-    let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
-    let matmul_value = args.iter().position(|a| a == "--matmul").map(|i| i + 1);
-    let chunk_value = args.iter().position(|a| a == "--chunk").map(|i| i + 1);
-    let kv_value = args.iter().position(|a| a == "--kv-dtype").map(|i| i + 1);
-    let pos: Vec<&String> = args
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value && Some(i) != matmul_value && Some(i) != chunk_value && Some(i) != kv_value)
-        .map(|(_, a)| a)
-        .collect();
-    let lengths: Vec<u32> = pos.first().map_or_else(|| vec![512, 2048, 8192], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
-    let reps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
     // a model directory, or a single .gguf file
-    let mut m = if std::path::Path::new(dir).extension().is_some_and(|e| e == "gguf") {
-        rustymetal::gguf::Gguf::open(dir, Device::Gpu)?.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, ..Default::default() })?
+    let mut m = if std::path::Path::new(&dir).extension().is_some_and(|e| e == "gguf") {
+        rustymetal::gguf::Gguf::open(&dir, Device::Gpu)?.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, ..Default::default() })?
     } else {
         if f32_residual {
             return Err(rustymetal::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
         }
-        LlamaModel::load(dir, Device::Gpu)?
+        LlamaModel::load(&dir, Device::Gpu)?
     };
-    let kv = match &kv_dtype {
-        Some(d) => KvCacheConfig { prefill_chunk: chunk, store_dtype: rustymetal::kvcache::parse_kv_dtype(d)?, ..Default::default() },
-        None => KvCacheConfig { prefill_chunk: chunk, ..Default::default() },
-    };
-    let new_cache = |m: &LlamaModel| if chunk.is_some() || kv_dtype.is_some() { m.new_cache_with(kv) } else { Ok(m.new_cache()) };
     m.matmul_impl = matmul;
     m.exec_mode = if exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     m.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, m.exec_mode, &m, &kv);
+    let max_len = lengths.iter().copied().max().unwrap_or(8) as usize;
+    let kv = rustymetal::offload::cli::resolve_kv_at_load(
+        "bench-prefill", &m, kv, Some(std::path::Path::new(&dir)), max_len, 1, tq4_protect_explicit,
+    )?;
+    let est = m.kv_estimate(max_len, max_len, &kv, KvUse::PromptThenDecode);
+    rustymetal::kvcache::check_memory(m.weight_bytes(), &est)?;
+    eprintln!(
+        "bench-prefill: exec_mode={:?} attn={:?} kv={}",
+        m.exec_mode, m.attn_impl, rustymetal::offload::cli::kv_mode_label(&kv)
+    );
+    let new_cache = |m: &LlamaModel| m.new_cache_with(kv);
     // warm-up: compile pipelines
     let mut cache = new_cache(&m)?;
-    m.forward(&[1, 2, 3, 4, 5, 6, 7, 8], &mut cache, true)?.to_bits()?;
+    let warm = rustymetal::offload::cli::synthetic_prompt_tokens(8, m.config.vocab_size);
+    m.forward(&warm, &mut cache, true)?.to_bits()?;
     for &len in &lengths {
-        let prompt: Vec<u32> = (0..len).map(|i| 1000 + (i * 7919) % 50000).collect();
+        let prompt = rustymetal::offload::cli::synthetic_prompt_tokens(len as usize, m.config.vocab_size);
         alloc::reset_peak();
         let mut walls = vec![];
         let mut gpus = vec![];
@@ -153,7 +258,6 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                 let ms = |x: f64| x * 1e3;
                 println!("  timeline: wall {:.1} ms = encode until the first commit {:.1} + GPU executing {:.1} + between buffers (host late {:.1}, in time {:.1}) + tail {:.1}; {} command buffers",
                     ms(t1 - t0), ms(first.committed - t0), ms(gpu), ms(starved), ms(latency), ms(t1 - last.times.gpu_end), bufs.len());
-                // the idle GPU gaps between consecutive command buffers, largest first
                 let mut gaps: Vec<(usize, f64, f64, usize)> = bufs
                     .windows(2)
                     .enumerate()
@@ -163,21 +267,19 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                 for (i, gap, late, d) in gaps.iter().take(8) {
                     println!("    gap before cb{i:<3} ({d} dispatches): {:.2} ms idle, committed {:+.2} ms after the previous one ended", ms(*gap), ms(*late));
                 }
-                {
-                    for (i, b) in bufs.iter().enumerate().take(100) {
-                        println!(
-                            "    cb{i:<3} {:>4} disp  commit {:>8.1}  sched {:>8.1}..{:>8.1}  gpu {:>8.1}..{:>8.1} ({:>7.1})  wait {:>8.1}..{:>8.1} ms",
-                            b.dispatches,
-                            ms(b.committed - t0),
-                            ms(b.times.kernel_start - t0),
-                            ms(b.times.kernel_end - t0),
-                            ms(b.times.gpu_start - t0),
-                            ms(b.times.gpu_end - t0),
-                            ms(b.times.gpu_end - b.times.gpu_start),
-                            ms(b.wait_start - t0),
-                            ms(b.wait_end - t0)
-                        );
-                    }
+                for (i, b) in bufs.iter().enumerate().take(100) {
+                    println!(
+                        "    cb{i:<3} {:>4} disp  commit {:>8.1}  sched {:>8.1}..{:>8.1}  gpu {:>8.1}..{:>8.1} ({:>7.1})  wait {:>8.1}..{:>8.1} ms",
+                        b.dispatches,
+                        ms(b.committed - t0),
+                        ms(b.times.kernel_start - t0),
+                        ms(b.times.kernel_end - t0),
+                        ms(b.times.gpu_start - t0),
+                        ms(b.times.gpu_end - t0),
+                        ms(b.times.gpu_end - b.times.gpu_start),
+                        ms(b.wait_start - t0),
+                        ms(b.wait_end - t0)
+                    );
                 }
                 for (tag, t) in &marks {
                     println!("    mark {tag:<12} {:>9.1} ms", ms(*t - t0));
@@ -193,7 +295,6 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             m.forward(&prompt, &mut cache, true)?.to_bits()?;
             alloc::set_kernel_profile(false);
             if trace {
-                // aggregate the dispatch trace by detailed label (class, primitive, shape, dtype)
                 let mut agg: Vec<(String, usize, f64)> = Vec::new();
                 for (detail, t) in alloc::kernel_trace() {
                     match agg.iter_mut().find(|e| e.0 == detail) {

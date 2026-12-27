@@ -8,8 +8,14 @@
 use reference::rng::Rng;
 use rustymetal::{Array, AttnMask, Device, Dtype, alloc::gpu_seconds};
 
+const USAGE: &str = "usage: bench_flash [heads=32] [kv-heads=8] [reps=50] [--depth=8192,32768] [--d=128] [--tq=N] [--dtype=f32|bf16|f16] [--kv-dtype=f32|bf16|f16|all] [--flash-only] [--fast] [--f32] [-h|--help]";
+
 fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return;
+    }
     let mut tq_opt: Option<usize> = None;
     let mut args: Vec<usize> = Vec::new();
     let mut idx = 0;
@@ -31,6 +37,7 @@ fn main() {
     }
     let (h, hkv, reps) = (args.first().copied().unwrap_or(32), args.get(1).copied().unwrap_or(8), args.get(2).copied().unwrap_or(50));
     let fast = all.iter().any(|a| a == "--fast"); // the Fast-tier T1 kernels (Prim::FastFlashAttention)
+    let flash_label = if fast { "fast_flash" } else { "flash" };
     let flash_only = all.iter().any(|a| a == "--flash-only");
     let dt = match all.iter().find_map(|a| a.strip_prefix("--dtype=")) {
         Some("f32") => Dtype::F32,
@@ -86,7 +93,7 @@ fn main() {
                     if rep == 0 && i == 1 && std::env::var_os("BENCH_HASH").is_some() {
                         let g1 = gpu_seconds();
                         let h = y.to_bits().unwrap().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-                        println!("  flash bits hash Tq {tq} Tk {tk}: {h:016x} ({:.0} us)", (g1 - g0) * 1e6);
+                        println!("  {flash_label} bits hash Tq {tq} Tk {tk}: {h:016x} ({:.0} us)", (g1 - g0) * 1e6);
                     }
                     if rep >= 2 {
                         t[i].push((gpu_seconds() - g0) * 1e6);
@@ -103,7 +110,7 @@ fn main() {
             // causal FLOPs of the chunk: 4 D per visible (row, key) pair
             let pairs = (0..tq).map(|i| (tk - tq + i + 1) as f64).sum::<f64>() * h as f64;
             let tflops = |v: &[f64]| v.first().map_or(0.0, |&us| 4.0 * d as f64 * pairs / (us * 1e-6) / 1e12);
-            println!("Tq {tq:5} Tk {tk:6}: exact {}   flash {}   ({:.2} / {:.2} TFLOP/s at min)", s(&mut t[0]), s(&mut t[1]), tflops(&t[0]), tflops(&t[1]));
+            println!("Tq {tq:5} Tk {tk:6}: exact {}   {flash_label} {}   ({:.2} / {:.2} TFLOP/s at min)", s(&mut t[0]), s(&mut t[1]), tflops(&t[0]), tflops(&t[1]));
         }
     }
 }

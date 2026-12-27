@@ -97,9 +97,19 @@ fn report(name: &str, dt: Dtype, ex: &[f64], v1: &[f32], v2: &[f32]) {
     );
 }
 
+const USAGE: &str = "usage: qmm_quality <mlx-quantised-model-dir> [layers=0,17,35] [-h|--help]";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let dir = std::path::Path::new(args.first().expect("usage: qmm_quality <mlx-quantised-model-dir> [layers]"));
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return;
+    }
+    let Some(dir_arg) = args.first() else {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    };
+    let dir = std::path::Path::new(dir_arg);
     let cfg = Config::from_json(&rustymetal::json::parse(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap()).unwrap();
     let quant = cfg.quantization.expect("config.json has no quantization: not an MLX quantised model");
     let layers: Vec<usize> = args.get(1).map_or(vec![0, 17, 35], |s| s.split(',').map(|v| v.parse().unwrap()).collect());
@@ -109,7 +119,10 @@ fn main() {
     let (hidden, dt) = (emb.spec.k, emb.spec.dt);
     let load = |base: String| load(&st, &quant, &base, Some(dt));
     // ROWS spread-out token ids, dequantised to T (the input of the first projections)
-    let toks: Vec<usize> = (0..ROWS).map(|i| 1000 + i * 7919 % 100_000).collect();
+    let toks: Vec<usize> = rustymetal::offload::cli::synthetic_prompt_tokens(ROWS, emb.n)
+        .into_iter()
+        .map(|t| t as usize)
+        .collect();
     let x_emb: Vec<f32> = toks.iter().flat_map(|&t| (0..hidden).map(move |k| (t, k))).map(|(t, k)| dequant_at(&emb.spec, &emb.wq, &emb.s, &emb.b, t, k)).collect();
     println!("errors / RMS of the f64 outputs, v1 ({dt:?} weights, one chain) / v2 (f32 weights, 256-segments); {ROWS} rows, T = {dt:?}");
     for l in layers {
