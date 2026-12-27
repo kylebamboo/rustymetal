@@ -365,6 +365,11 @@ pub fn parse_compact_scores_json(path: &Path) -> Result<BTreeMap<u32, CompactLay
     let mut out = BTreeMap::new();
     for (k, v) in layers_obj {
         let layer: u32 = k.parse().map_err(|_| Error::Format(format!("extent compact: invalid layer key {k:?}")))?;
+        if out.contains_key(&layer) {
+            return Err(Error::Format(format!(
+                "extent compact: duplicate layer {layer} in scores JSON (key {k:?})"
+            )));
+        }
         let token_passes = v.get("token_passes").and_then(Json::as_u64)
             .ok_or_else(|| Error::Format(format!("extent compact: layer {layer} missing token_passes")))?;
         let fire_arr = v.get("fire").and_then(Json::as_array)

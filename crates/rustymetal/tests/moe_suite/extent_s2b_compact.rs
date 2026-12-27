@@ -783,3 +783,18 @@ fn compact_cli_subprocess_exits_receipts_and_fail_closed_flags() {
     assert!(r_pre_heal.stdout.is_empty());
     assert!(String::from_utf8_lossy(&r_pre_heal.stderr).contains("extent compact: mixed-quant compaction unsupported"));
 }
+
+#[test]
+fn compact_scores_reject_duplicate_numeric_layer_ids() {
+    let tmp = TmpPath::dir("extent_s2b", "duplicate_scores");
+    for key in ["02", "+2", "2"] {
+        let json = format!(r#"{{"schema":"rustymetal.extent.reap/1","layers":{{"2":{{"token_passes":1,"fire":[1,1],"wsum":[5,1]}},"{key}":{{"token_passes":1,"fire":[1,1],"wsum":[1,5]}}}}}}"#);
+        fs::write(tmp.join("scores.json"), json).unwrap();
+        let (expected, exit_code) = if key == "2" { (format!("duplicate key {key:?}"), 1) } else { (format!("extent compact: duplicate layer 2 in scores JSON (key {key:?})"), 2) };
+        assert!(matches!(parse_compact_scores_json(&tmp.join("scores.json")), Err(rustymetal::Error::Format(msg)) if msg == expected || (exit_code == 1 && msg.ends_with(&expected))), "key {key:?}");
+        let result = Command::new(env!("CARGO_BIN_EXE_rustymetal")).current_dir(&tmp)
+            .args(["extent", "compact", "--heal", "--cpu", "-m", "missing.gguf", "--extent", "missing.extent.gguf", "--scores", "scores.json", "--keep-experts", "1", "--output", "out.extent.gguf"]).output().unwrap();
+        assert_eq!((result.status.code(), result.stdout.as_slice()), (Some(exit_code), &[][..]));
+        assert!(String::from_utf8_lossy(&result.stderr).trim_end().ends_with(&expected), "key {key:?}, stderr: {}", String::from_utf8_lossy(&result.stderr));
+    }
+}
