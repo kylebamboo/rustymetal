@@ -76,9 +76,10 @@ For each `256`-weight super-block `b` (`blk = &x[256 * b..256 * (b + 1)]`):
      `ax` and toggling `signs`; store `s7[l] = signs & 0x7f`).
    - Zero cutoff: `max = max_of_32(&ax)`; if `max < 1e-15f32` (`0x26901d7d`), set `scales[ib32] = 0.0`
      and continue.
-   - Initial scale via `make_qp::<32>(&ax, &w, 4, &mut best_l)` returning `0.0` when `suml2 <= 0.0`
-     (fail closed on `NaN`). Let `max_est = mul(d_qp, 3.0)`. If `!(max_est > 0.0)` (zero or negative;
-     fail closed on `NaN`), set `scales[ib32] = 0.0` and continue.
+   - Initial scale via `make_qp_or_zero::<32>(&ax, &w, 4, &mut best_l)` (`weighted.rs`) returning
+     `0.0` when `suml2 <= 0.0` (fail closed on `NaN`). Let `max_est = mul(d_qp, 3.0)`. If
+     `!(max_est > 0.0)` (zero or negative; fail closed on `NaN`), set `scales[ib32] = 0.0` and
+     continue.
    - Scale search: initialize `scale = d_qp`, `best = 0.0f32`. For `is in -6..=6`:
      - `id = div(fma(is as f32, 0.1, 5.0), max_est)`, `d_cand = div(1.0, id)`.
      - Quantize all `4` groups of `8`: `c[j] = nearest_int(mul(fma(id, ax8[j], -1.0), 0.5)).clamp(0, 2) as u8`;
@@ -151,9 +152,10 @@ promotion:
    - `AttnV`: `Q4_K` if `n_gqa >= 4 || n_expert >= 4`, else `Q2_K` (`IQ2_XXS`/`IQ2_XS`) or `IQ3_S`
      (`IQ2_S`/`IQ2_M`).
    - `AttnOut`: keeps default (`IQ2_XXS`/`IQ2_XS`) or promotes to `IQ3_S` (`IQ2_S`/`IQ2_M`).
-   - `FfnDown` (raw counter `i_ffn_down < n_layer / 8`, not `get_layer_info` or `use_more_bits`):
-     `Q2_K` (`IQ2_XXS`/`IQ2_XS`) or `IQ3_S` (`IQ2_S`/`IQ2_M`), else default.
-5. **Non-pure `IQ3XXS` (`Category::AttnQ` added):** `AttnQ` and non-8-expert `AttnK` now map to
+5. **`FfnDown` (all `n_expert`, including `n_expert == 8`):** raw counter `i_ffn_down < n_layer / 8`
+   (not `get_layer_info` or `use_more_bits`): `Q2_K` (`IQ2_XXS`/`IQ2_XS`) or `IQ3_S`
+   (`IQ2_S`/`IQ2_M`), else default.
+6. **Non-pure `IQ3XXS` (`Category::AttnQ` added):** `AttnQ` and non-8-expert `AttnK` now map to
    `IQ2_S` (`n_expert == 8` keeps `AttnK`/`AttnV -> Q8_0`, `AttnOut -> Q5_K`, `AttnQ -> IQ2_S`),
    making non-pure `iq3_xxs` whole-file byte-identical to `llama-quantize IQ3_XXS`.
 
@@ -168,7 +170,11 @@ promotion:
   `"{name}: weight {v} at index {i} is not finite"`,
   `"{name}: weight {v} at index {i} is negative"`.
 - **Missing per-tensor weights (`iq2_xxs`, `iq2_xs`):**
-  `"{name}: importance weights are required"`.
+  - Row encoder (`iq2.rs`): `"{name}: importance weights are required"`.
+  - Pre-write gate in `gguf_quantize::quantize` (checked for every quantised `IQ2_XXS` / `IQ2_XS`
+    tensor — including default tensors under `iq2_s` / `iq2_s_pure` and explicit overrides — before
+    `ReplacingFile::create`, so no output or partial file is written):
+    `"tensor {t.name:?}: {name}: importance weights are required"`.
 - **Scale overflow (`scale16` / search):**
   `"{name}: block {b}: d {v:e} is not representable in f16 (input too large)"`,
   `"{name}: block {b}: the scale search overflowed (input too large)"`.

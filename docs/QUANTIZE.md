@@ -297,8 +297,9 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
   (two-level with companion F32 `<base>.scale` tensors; explicit overrides require `K > 0 && K % 64 == 0`),
   TQ1_0, TQ2_0 (explicit overrides require `K > 0 && K % 256 == 0`), Q1_0, Q2_0, PTQ1_0, F16, BF16, F32.
   `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, and their `*_pure` variants are whole-file
-  byte-identical to `llama-quantize` (for `iq2_xxs`/`iq2_xs`, tensors encoded as `IQ2_XXS`/`IQ2_XS`
-  fail closed if per-tensor importance weights are absent). Other types (`IQ1_S`, `IQ1_M`) can be read,
+  byte-identical to `llama-quantize` (tensors encoded as `IQ2_XXS`/`IQ2_XS` — including default tensors
+  under `iq2_s`/`iq2_s_pure` and explicit overrides — fail closed before writing if per-tensor importance
+  weights are absent). Other types (`IQ1_S`, `IQ1_M`) can be read,
   not written; a `--tensor-type` naming one is refused.
 - **Other llama-quantize options:** `--prune-layers`, `--keep-split`, `--target-bpw`, and
   requantising already-quantised inputs (`--allow-requantize`). A quantised input tensor is an

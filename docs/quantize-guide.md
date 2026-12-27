@@ -1,7 +1,7 @@
 # Quantising models
 
 rustymetal writes GGUF files that llama.cpp (and rustymetal) load: the K-quant mixes (Q2_K..Q5_K_M/S/L),
-IQ3_S/IQ3_XXS, IQ4_NL/IQ4_XS, Q8_0, Q6_K, the legacy Q4_0/Q4_1/Q5_0/Q5_1, MXFP4_MOE, two-level NVFP4 (with F32
+IQ2_XXS/IQ2_XS/IQ2_S/IQ2_M, IQ3_S/IQ3_XXS, IQ4_NL/IQ4_XS, Q8_0, Q6_K, the legacy Q4_0/Q4_1/Q5_0/Q5_1, MXFP4_MOE, two-level NVFP4 (with F32
 companion `.scale` tensors), ternary TQ1_0/TQ2_0, pure single-type variants, and
 plain F16/BF16/F32 conversions of Hugging Face checkpoints. The full `--type` list and the per-tensor
 override flags are in [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2; this guide walks through the common ones. On the models measured, the output is
@@ -34,6 +34,7 @@ rustymetal quantize --type q4_k_m --input model-f16.gguf --output model-Q4_K_M.g
 | `q5_k_m` / `q5_k_s`, `q4_k_s`, `q3_k_l` / `q3_k_m` / `q3_k_s`, `q2_k`, `q2_k_s` | the K-quant mixes of the same name (`q2_k_s` needs `--imatrix`, as in `llama-quantize`) | same name |
 | `iq4_xs`, `iq4_nl` (and `*_pure`) | IQ4 non-linear 4-bit mixes | `IQ4_XS`, `IQ4_NL` |
 | `iq3_s`, `iq3_xxs` (and `*_pure`) | IQ3 D4-lattice 3-bit mixes (`iq3_xxs` and `iq3_xxs_pure` require `--imatrix`) | `IQ3_S`, `IQ3_XXS` |
+| `iq2_m`, `iq2_s`, `iq2_xs`, `iq2_xxs` (and `*_pure`) | IQ2 E8-lattice 2-bit mixes (all require `--imatrix`; tensors encoded as `IQ2_XXS`/`IQ2_XS` — including `iq2_s`/`iq2_s_pure` defaults — fail closed before writing if per-tensor importance weights are absent) | `IQ2_M`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS` |
 | `q5_1`, `q5_0`, `q4_1`, `q4_0` | legacy 32-value block types | same name |
 | `mxfp4_moe` | 3-D MoE expert tensors MXFP4, the rest Q8_0 | `MXFP4_MOE` |
 | `nvfp4` | two-level NVFP4 weights with companion F32 `<base>.scale` tensors (unaligned `K % 64 != 0` falls back to F16 by default) | — |
@@ -43,7 +44,7 @@ The rows above are the common choices; the full list with the bits-per-weight gu
 CLI_QUANTIZE §1.2.
 
 Norms and other 1-D tensors are copied. A matrix whose rows are not a multiple of 256 falls back
-as llama.cpp does (Q4_K to Q5_0, Q6_K to Q8_0, IQ4_XS/IQ3_S/IQ3_XXS to IQ4_NL, else F16). The mixes (`q4_k_m` and the other
+as llama.cpp does (Q4_K to Q5_0, Q6_K to Q8_0, IQ4_XS/IQ3_S/IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS to IQ4_NL, else F16). The mixes (`q4_k_m` and the other
 K-quant mixes) know 21 architectures (`K_MIX_ARCHS` in `gguf_quantize/plan.rs`, including `nemochonk`, `inkling2`, `inkling2_loop`; CLI_QUANTIZE §1.2); the uniform types work for any architecture.
 
 ## From a Hugging Face directory
