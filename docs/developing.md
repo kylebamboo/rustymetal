@@ -119,10 +119,23 @@ cargo run --release -p rustymetal-kernels --bin fpcheck -- --full   # FP contrac
 cargo run --release -p rustymetal-kernels --bin spillcheck                  # Audit T1 decode, D=72 flash prefill, and paged/contiguous dyadic TQ4 spills
 cargo run --release -p rustymetal-kernels --bin spillcheck -- --include-gemm  # Include tiled GEMM
 cargo run --release -p rustymetal-kernels --bin spillcheck -- --paged-sealed  # Audit only the 51 paged sealed/dyadic pipelines
+cargo run --release -p rustymetal-kernels --bin spillcheck -- --ratchet crates/kernels/tests/fixtures/spillcheck
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 
 `spillcheck` exits 1 if reflection reports either register spill flag (`kernelRegisterSpill` or `kernelThreadInvariantRegisterSpill`) on any audited kernel, or if any audited MLA dyadic, paged sealed/dyadic, or contiguous dyadic TQ4 pipeline exceeds `16 KiB` static threadgroup memory. The MLA audit covers 17 `t1_mla_dyadic_*` and three `t1_mla_page_moments_*` pipelines.
+
+`make test`, including the release phase of `make check` and Gate #1, runs the default inventory
+through the spill ratchet once on Apple silicon. The ratchet checks both spill bits against the
+fixture for the exact GPU, macOS build, and capability tuple. It also applies the existing
+16,384-byte static threadgroup memory ceiling to the MLA dyadic and page-moments, paged
+sealed/dyadic, and contiguous dyadic TQ4 families. A new bit, a cleared baseline bit, or a
+removed baseline pipeline fails the check. Verify intended baseline edits with two matching raw
+captures under the GPU lock with `RUSTYMETAL_NO_PIPELINE_CACHE=1` and record their provenance in
+the fixture. The debug suite skips the full scan.
+
+An unbaselined profile returns 77 and skips the local integration test. Set
+`RUSTMLX_SPILL_RATCHET_REQUIRED=1` to require a baseline. Gate #1 sets it through `make test`.
 
 ## Architecture capabilities
 

@@ -6,7 +6,7 @@ ASAN_DIR    := target/asan
 
 .PHONY: check lint arch-graph arch-graph-check test mutants test-debug test-debug-full fpcheck fpcheck-full exhaustive test-real asan leaks hooks all
 
-## check: lint + full release test suite + targeted debug/overflow check (~3 min; what pre-commit runs)
+## check: lint + full release suite (including the T1 spill ratchet) + targeted debug/overflow checks
 check: lint test test-debug
 
 ## lint: clippy with every rule denied + source policy checks (no GPU needed); also prunes the macOS GPU shader cache
@@ -23,7 +23,11 @@ arch-graph:
 arch-graph-check:
 	cargo run -q -p policy --bin arch_graph -- --check --strict
 
-## test: all tests incl. bit-exact GPU-vs-reference across parallel workers (needs Apple silicon)
+## test: all release tests including bit-exact GPU-vs-reference and the T1 spill ratchet (needs Apple silicon)
+# The managed gate sets RMX_SKIP_GPU_LOCK while it runs this target under its GPU locks.
+ifeq ($(RMX_SKIP_GPU_LOCK),1)
+test: export RUSTMLX_SPILL_RATCHET_REQUIRED = 1
+endif
 test:
 	cargo run --release -q -p policy --bin run_tests -- --workspace --release --lib --bins --tests
 	cargo test --workspace --release --doc -q
