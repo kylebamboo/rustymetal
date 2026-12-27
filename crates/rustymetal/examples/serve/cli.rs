@@ -82,7 +82,7 @@ advanced / research options:
   --wsp-coda-scale F               Coda-region scale for .safetensors --wsp-patch bundles (default: --wsp-scale)
   --wsp-mtp-scale F                MTP-region scale for .safetensors --wsp-patch bundles (default: --wsp-scale)
   --allow-routed-experts           Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when applying --wsp-patch
-  --attn exact|flash               Attention kernel (default: exact; use flash for long context)
+  --attn exact|flash|auto          Attention kernel (default: auto; flash in Fast, exact in --exact/--cpu/--paged-kv)
   --matmul exact|split-k           Dense matmul schedule (default: exact)
   --kv-dtype default|bf16|f16|f32  KV cache store dtype (default: bf16 on f32/GGUF models)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)

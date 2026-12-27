@@ -666,3 +666,98 @@ fn model_types_the_loaders_accept_have_a_partial_factor() {
     }
     report(v, "every model_type a loader accepts needs a default partial RoPE factor");
 }
+
+/// Extract Rust string literals (`"..."` and raw `r#"..."#`) from comment-stripped source lines.
+fn extract_string_literals(lines: &[(usize, String)]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for &(line_no, ref text) in lines {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'r' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#') {
+                let mut j = i + 1;
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let start = j + 1;
+                    i = start;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && i + hashes < bytes.len()
+                            && bytes[i + 1..=i + hashes].iter().all(|&c| c == b'#')
+                        {
+                            out.push((line_no, text[start..i].to_string()));
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                let mut lit = String::new();
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    i += 1;
+                    if c == b'\\' && i < bytes.len() {
+                        lit.push(bytes[i] as char);
+                        i += 1;
+                    } else if c == b'"' {
+                        break;
+                    } else {
+                        lit.push(c as char);
+                    }
+                }
+                out.push((line_no, lit));
+                continue;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// KV load policy and topology derivation must be strictly structural (tensor/hyperparameter
+/// driven): zero model-family string literals outside comments.
+#[test]
+fn no_model_names_in_kv_policy() {
+    const FORBIDDEN: [&str; 6] = ["qwen", "gemma", "llama", "deepseek", "glm", "mistral"];
+    let scan = |text: &str, label: &str| -> Vec<String> {
+        let mut bad = Vec::new();
+        for (line_no, lit) in extract_string_literals(&strip_comments(text)) {
+            let lower = lit.to_ascii_lowercase();
+            for name in FORBIDDEN {
+                if lower.contains(name) {
+                    bad.push(format!("{label}:{line_no}: forbidden model-family string literal {lit:?} (matched {name:?})"));
+                }
+            }
+        }
+        bad
+    };
+
+    // Non-vacuity: verify the scanner catches every forbidden literal and ignores comments.
+    assert!(scan("// qwen gemma llama deepseek glm mistral\nlet x = \"ok\";", "comment").is_empty());
+    for name in FORBIDDEN {
+        let sample = format!("let s = \"foo-{}-bar\";", name.to_ascii_uppercase());
+        assert!(!scan(&sample, "sample").is_empty(), "scanner missed {name:?}");
+        let raw_sample = format!("let s = r#\"{name}\"#;");
+        assert!(!scan(&raw_sample, "raw").is_empty(), "scanner missed raw {name:?}");
+    }
+
+    let mut violations = Vec::new();
+    for rel_path in [
+        "crates/rustymetal/src/offload/cli/kv_load.rs",
+        "crates/rustymetal/src/kvcache/topology.rs",
+    ] {
+        let full = root().join(rel_path);
+        assert!(full.is_file(), "expected KV policy file {rel_path} to exist");
+        let text = fs::read_to_string(&full).unwrap();
+        violations.extend(scan(&text, rel_path));
+    }
+    report(violations, "no model-family string literals in KV load policy / topology");
+}

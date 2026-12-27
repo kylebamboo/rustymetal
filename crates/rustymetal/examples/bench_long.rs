@@ -24,32 +24,35 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustymetal bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
+            "usage: rustymetal bench-long <model-dir|file.gguf> <context> [steps=32] [--exact|--t2] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N=2048] [--attn exact|flash|auto] [--matmul exact|split-k] [--yarn F] [--f32-residual]"
         );
         return Ok(());
     }
     let usage = || -> ! {
-        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash] [--matmul exact|split-k] [--yarn F]");
+        eprintln!("usage: bench_long <model-dir|file.gguf> <context> [steps] [--window N] [--sinks S] [--quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype f32|bf16|f16] [--chunk N] [--attn exact|flash|auto] [--matmul exact|split-k] [--yarn F]");
         std::process::exit(2)
     };
     let mut kv = KvCacheConfig::default();
     let mut tq4_protect_explicit = false;
     let mut pos = vec![];
-    let mut attn_impl = rustymetal::AttnImpl::Exact;
+    let mut attn_impl: Option<rustymetal::AttnImpl> = None;
     let mut matmul_impl = rustymetal::MatmulImpl::Exact;
     let mut yarn: Option<f64> = None;
     let mut f32_residual = false;
     let mut exact_t2 = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let (flag, inline) = a.split_once('=').filter(|(name, _)| matches!(*name, "--kv-quant" | "--kv-sparse-top-k"))
+        let (flag, inline) = a.split_once('=').filter(|(name, _)| matches!(*name, "--kv-quant" | "--kv-sparse-top-k" | "--attn"))
             .map_or((a.as_str(), None), |(name, value)| (name, Some(value)));
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
         match flag {
             "--window" => kv.window = Some(val().parse().unwrap_or_else(|_| usage())),
             "--sinks" => kv.sinks = val().parse().unwrap_or_else(|_| usage()),
             "--chunk" => kv.prefill_chunk = Some(val().parse().unwrap_or_else(|_| usage())),
-            "--attn" => attn_impl = val().parse().unwrap_or_else(|_| usage()),
+            "--attn" => {
+                let v = inline.map_or_else(&mut val, str::to_owned);
+                attn_impl = if v == "auto" { None } else { Some(v.parse().unwrap_or_else(|_| usage())) };
+            }
             "--matmul" => matmul_impl = val().parse().unwrap_or_else(|_| usage()),
             "--yarn" => yarn = Some(val().parse().unwrap_or_else(|_| usage())),
             "--kv-sparse-top-k" => {
@@ -89,9 +92,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         }
         LlamaModel::load(dir, Device::Gpu)?
     };
-    m.attn_impl = attn_impl;
     m.matmul_impl = matmul_impl;
     m.exec_mode = if exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    let attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn_impl, m.exec_mode, &m, &kv);
+    m.attn_impl = attn_impl;
     if let Some(f) = yarn {
         let cfg = format!(r#"{{"rope_scaling": {{"rope_type": "yarn", "factor": {f}, "original_max_position_embeddings": 32768}}}}"#);
         let json = rustymetal::json::parse(&cfg).map_err(|e| rustymetal::Error::InvalidArgument(format!("--yarn: {e:?}")))?;
@@ -129,10 +133,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                     None => total.push((k.clone(), *n, *secs)),
                 }
             }
-            let attn: f64 = tab.iter().filter(|(k, _, _)| k.contains("ttention") || k.starts_with("Kv")).map(|e| e.2).sum();
-            let all: f64 = tab.iter().map(|e| e.2).sum();
+            let attn: f64 = tab.iter().filter(|(k, _, _)| rustymetal::eval::profile::is_attention_kernel(k)).map(|e| e.2).sum::<f64>() + 0.0_f64;
+            let all: f64 = tab.iter().map(|e| e.2).sum::<f64>() + 0.0_f64;
             let top: Vec<String> = tab.iter().take(4).map(|(k, _, s)| format!("{k} {s:.2}")).collect();
-            println!("  chunk {i:>3} (keys {:>6}): wall {wall:.2} s; gpu attention {attn:.2} s, other {:.2} s [{}]", i * c + chunk.len(), all - attn, top.join(", "));
+            println!("  chunk {i:>3} (keys {:>6}): wall {wall:.2} s; gpu attention {attn:.2} s, other {:.2} s [{}]", i * c + chunk.len(), (all - attn) + 0.0_f64, top.join(", "));
         }
         total.sort_by(|a, b| b.2.total_cmp(&a.2));
         for (k, n, secs) in total.iter().take(8) {
@@ -167,7 +171,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             println!("  decode {k}: {n} nodes, {:.2} ms", secs * 1e3);
         }
     }
-    let attn: f64 = dec_prof.iter().filter(|(k, _, _)| k.contains("ttention")).map(|(_, _, s)| s).sum();
+    let attn: f64 = dec_prof.iter().filter(|(k, _, _)| rustymetal::eval::profile::is_attention_kernel(k)).map(|(_, _, s)| s).sum::<f64>() + 0.0_f64;
     ts.sort_by(f64::total_cmp);
     let med = ts[ts.len() / 2];
     let gb = |b: f64| b / 1e9;

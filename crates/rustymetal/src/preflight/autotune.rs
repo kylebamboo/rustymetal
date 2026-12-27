@@ -657,16 +657,9 @@ pub fn solve_knobs(
     })
 }
 
-/// Apply the sealed policy at the requested endpoint using runtime plane estimates,
-/// including page rounding, fixed sinks/tail and lossless SWA allocations.
-pub(crate) fn solve_auto_kv(
-    inv: &ModelByteInventory, facts: &Facts, ctx: usize, slots: usize, per_slot: [u64; 3], extra_resident_bytes: u64,
-) -> Result<(Option<reference::kvcache::Quant>, u64)> {
-    use reference::kvcache::Quant;
-    let totals = per_slot.map(|n| n.saturating_mul(slots as u64));
-    if !matches!(inv.arch_caps.kv_quant_cap, KvQuantCap::SealedTq4 { .. }) || inv.is_mla {
-        return Ok((None, totals[0]));
-    }
+fn auto_kv_pool_and_dense_ok(
+    inv: &ModelByteInventory, facts: &Facts, ctx: usize, slots: usize, dense_total: u64, extra_resident_bytes: u64,
+) -> Result<(u64, bool)> {
     let req = KnobSolveRequest {
         target_slots: slots,
         target_ctx: ctx.max(2),
@@ -682,9 +675,23 @@ pub(crate) fn solve_auto_kv(
     };
     let f16_step = inv.kv_decode_step_bytes(ctx, slots, KvChoice::F16);
     let base_step = inv.step_weight_read_bytes(slots, false);
-    if u128::from(totals[0]) * 4 < u128::from(pool) * 3
-        && u128::from(f16_step) * 20 < u128::from(base_step) * 3
-    {
+    let dense_ok = u128::from(dense_total) * 4 < u128::from(pool) * 3
+        && u128::from(f16_step) * 20 < u128::from(base_step) * 3;
+    Ok((pool, dense_ok))
+}
+
+/// Apply the sealed policy at the requested endpoint using runtime plane estimates,
+/// including page rounding, fixed sinks/tail and lossless SWA allocations.
+pub(crate) fn solve_auto_kv(
+    inv: &ModelByteInventory, facts: &Facts, ctx: usize, slots: usize, per_slot: [u64; 3], extra_resident_bytes: u64,
+) -> Result<(Option<reference::kvcache::Quant>, u64)> {
+    use reference::kvcache::Quant;
+    let totals = per_slot.map(|n| n.saturating_mul(slots as u64));
+    if !matches!(inv.arch_caps.kv_quant_cap, KvQuantCap::SealedTq4 { .. }) || inv.is_mla {
+        return Ok((None, totals[0]));
+    }
+    let (pool, dense_ok) = auto_kv_pool_and_dense_ok(inv, facts, ctx, slots, totals[0], extra_resident_bytes)?;
+    if dense_ok {
         return Ok((None, totals[0]));
     }
     if totals[1] <= pool {
@@ -692,6 +699,31 @@ pub(crate) fn solve_auto_kv(
     }
     if totals[2] <= pool {
         return Ok((Some(Quant::TqK3V2), totals[2]));
+    }
+    Err(Error::Unsupported(format!(
+        "preflight: sealed KV does not fit for ctx={ctx}, slots={slots} (pool budget {pool} B)"
+    )))
+}
+
+/// Conservative sealed policy for narrow-bottleneck or shared-`K=V` topologies: keeps dense (`None`)
+/// when lightweight, otherwise prefers 4-bit [`Quant::SealedTq4`] and skips 2-bit V (`V2b`).
+pub(crate) fn solve_auto_kv_conservative(
+    inv: &ModelByteInventory, facts: &Facts, ctx: usize, slots: usize, per_slot: [u64; 2], extra_resident_bytes: u64,
+) -> Result<(Option<reference::kvcache::Quant>, u64)> {
+    use reference::kvcache::Quant;
+    let totals = per_slot.map(|n| n.saturating_mul(slots as u64));
+    if !matches!(inv.arch_caps.kv_quant_cap, KvQuantCap::SealedTq4 { .. }) || inv.is_mla {
+        return Ok((None, totals[0]));
+    }
+    let (pool, dense_ok) = auto_kv_pool_and_dense_ok(inv, facts, ctx, slots, totals[0], extra_resident_bytes)?;
+    if dense_ok {
+        return Ok((None, totals[0]));
+    }
+    if totals[1] <= pool {
+        return Ok((Some(Quant::SealedTq4), totals[1]));
+    }
+    if totals[0] <= pool {
+        return Ok((None, totals[0]));
     }
     Err(Error::Unsupported(format!(
         "preflight: sealed KV does not fit for ctx={ctx}, slots={slots} (pool budget {pool} B)"

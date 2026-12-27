@@ -14,6 +14,9 @@ use crate::nn::LlamaModel;
 use std::fmt;
 
 const GIB: u64 = 1 << 30;
+/// Maximum slot count `--slots auto` will select (aligned with [`MAX_DECODE_BATCH`], keeping
+/// per-slot non-KV scratch allocations bounded on high-RAM machines).
+pub const MAX_AUTO_SLOTS: usize = 16;
 /// Rows a split-K quantised matmul accepts (`p.m <= 32` in `eval/fast_quant.rs`).
 const SPLITK_MAX_M: usize = 32;
 /// Kept free for activations, prefill scratch and the buffer pool.
@@ -54,8 +57,8 @@ pub fn auto_slots_from(usable: Option<u64>, weight_bytes: u64, kv_per_slot: u64,
         usize::try_from(free / kv_per_slot.max(1)).unwrap_or(usize::MAX)
     });
     let splitk_cap = SPLITK_MAX_M / mtp_k.saturating_add(1);
-    let batch_cap = if batched { MAX_DECODE_BATCH } else { 2 };
-    let slots = ram_cap.min(splitk_cap).min(batch_cap).max(1);
+    let batch_cap = if batched { MAX_DECODE_BATCH.min(MAX_AUTO_SLOTS) } else { 2 };
+    let slots = ram_cap.min(splitk_cap).min(batch_cap).clamp(1, MAX_AUTO_SLOTS);
     AutoSlots { slots, ram_cap, splitk_cap, batch_cap, mtp_k }
 }
 
@@ -115,7 +118,18 @@ mod tests {
         // No native batched decode: 2.
         assert_eq!(auto_slots_from(None, 0, 1, 0, false).slots, 2);
         // Zero KV per slot does not divide by zero.
-        assert_eq!(auto_slots_from(Some(GIB << 6), 0, 0, 0, true).slots, MAX_DECODE_BATCH);
+        assert_eq!(auto_slots_from(Some(GIB << 6), 0, 0, 0, true).slots, MAX_AUTO_SLOTS);
         assert_eq!(a.to_string(), "16 (ram_cap=96, splitk_cap=32 [mtp_k=0], batch_cap=16)");
+    }
+
+    #[test]
+    fn auto_slots_clamps_high_ram_tiny_kv_to_max_auto_slots() {
+        assert_eq!(MAX_AUTO_SLOTS, MAX_DECODE_BATCH);
+        // 512 GiB unified memory with 0.82 GiB per-slot KV (~450 RAM-fitting slots) clamps to 16.
+        let kv_082_gib = 820u64 * (1 << 20);
+        let a = auto_slots_from(Some(400 * GIB), 18 * GIB, kv_082_gib, 0, true);
+        assert!(a.ram_cap > 300, "expected huge ram_cap, got {}", a.ram_cap);
+        assert_eq!(a.slots, MAX_AUTO_SLOTS);
+        assert_eq!(a.batch_cap, MAX_AUTO_SLOTS);
     }
 }

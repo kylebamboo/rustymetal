@@ -93,6 +93,16 @@ pub struct NemoChonkBlock {
     pub ffn: Option<NemoChonkFfn>,
 }
 
+impl NemoChonkBlock {
+    /// For a Sparse-MQA/DSA block, returns `(h_kv, head_dim, has_trained_indexer)`; `None` for GDP recurrent blocks.
+    pub(crate) fn mqa_kv_info(&self) -> Option<(usize, usize, bool)> {
+        match &self.mixer {
+            NemoChonkMixer::Gdp(_) => None,
+            NemoChonkMixer::Mqa(m) => Some((m.num_kv_heads, m.head_dim, m.indexer.top_k > 0)),
+        }
+    }
+}
+
 /// NemoChonk subsystem attached to [`LlamaModel::nemochonk`].
 pub struct NemoChonkExtra {
     pub config: NemoChonkConfig,

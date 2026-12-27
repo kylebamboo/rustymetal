@@ -124,7 +124,9 @@ fn load_time_policy_resolves_auto_and_respects_explicit_dense_and_legacy_choices
         matches!(model.new_cache_with(auto), Err(Error::InvalidArgument(ref msg))
         if msg.contains("must be resolved before allocating a cache"))
     );
-    assert_eq!(resolve(auto, 1).quant, Some(KvQuant::TqK4V2));
+    // Narrow global KV bottleneck (1 global head, 64 dims) keeps `--kv-quant auto` conservative
+    // (`SealedTq4` instead of aggressive `TqK4V2`/`TqK3V2` V2b auto-downgrade).
+    assert_eq!(resolve(auto, 1).quant, Some(KvQuant::SealedTq4));
     assert_eq!(resolve(auto, 0).quant, None);
     let f32 = KvCacheConfig {
         store_dtype: Some(Dtype::F32),
@@ -416,4 +418,176 @@ fn sparse_kv_help_describes_mla_head_tiles() {
             "{command}: {out}{err}"
         );
     }
+}
+
+#[test]
+fn topology_kv_policy_and_attn_auto_and_two_pass_slots() {
+    use rustymetal::kvcache::{GlobalKvBudget, KvModelTopology, KvPlaneCoupling, KvSpanKind};
+    use rustymetal::nn::{Config, LlamaModel, Weights};
+    use rustymetal::offload::cli::resolve_kv_at_load_with_notice;
+    use rustymetal::serve::profile::resolve_attn_for_model;
+    use rustymetal::{Array, AttnImpl, ExecMode};
+    use std::collections::HashMap;
+
+    // 1. Wide IndependentKV GQA (>12 global KV heads and >4096 global KV dims):
+    //    `--kv-quant auto` under bandwidth/memory pressure resolves to `TqK4V2`, and
+    //    `resolve_attn_for_model` resolves `None -> Flash` in Fast vs `Exact` in Exact.
+    let (d, h, hkv, hd, f, vocab, layers) = (64usize, 4usize, 4usize, 256usize, 64usize, 32usize, 5usize);
+    // 5 layers * 4 kv_heads = 20 global heads (> 12); 20 * 256 = 5120 global dims (> 4096).
+    let cfg_json = format!(
+        r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{vocab},"rms_norm_eps":1e-06,"rope_theta":10000.0,"tie_word_embeddings":false}}"#
+    );
+    let config = Config::from_json(&rustymetal::json::parse(&cfg_json).unwrap()).unwrap();
+    let mut wts = HashMap::new();
+    let mut add = |name: String, shape: &[usize]| {
+        let n: usize = shape.iter().product();
+        wts.insert(
+            name,
+            Array::from_slice(&vec![0.01f32; n], shape, Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap(),
+        );
+    };
+    add("model.embed_tokens.weight".into(), &[vocab, d]);
+    for i in 0..layers {
+        let p = format!("model.layers.{i}");
+        for (n, o, k) in [("q_proj", h * hd, d), ("k_proj", hkv * hd, d), ("v_proj", hkv * hd, d), ("o_proj", d, h * hd)] {
+            add(format!("{p}.self_attn.{n}.weight"), &[o, k]);
+        }
+        add(format!("{p}.mlp.gate_proj.weight"), &[f, d]);
+        add(format!("{p}.mlp.up_proj.weight"), &[f, d]);
+        add(format!("{p}.mlp.down_proj.weight"), &[d, f]);
+        add(format!("{p}.input_layernorm.weight"), &[d]);
+        add(format!("{p}.post_attention_layernorm.weight"), &[d]);
+    }
+    add("model.norm.weight".into(), &[d]);
+    add("lm_head.weight".into(), &[vocab, d]);
+    let wide = LlamaModel::from_weights(config, &Weights::from_arrays(wts), Device::Cpu).unwrap();
+
+    let topo = KvModelTopology::from_model(&wide);
+    assert_eq!(topo.budget, GlobalKvBudget { global_kv_layers: 5, global_kv_heads: 20, global_kv_dims: 5120 });
+    assert!(!topo.budget.is_narrow_bottleneck());
+    assert!(topo.allows_v2b());
+    let auto = KvCacheConfig { quant: Some(KvQuant::Auto), ..Default::default() };
+    let (res1, notice1) = resolve_kv_at_load_with_notice("serve", &wide, auto, None, 4096, 1, false).unwrap();
+    assert_eq!(res1.quant, Some(KvQuant::TqK4V2));
+    assert!(notice1.as_deref().is_some_and(|s| s.contains("slots=1") && s.contains("tq-k4v2")));
+
+    // AttnImpl auto resolution: Fast -> Flash, Exact -> Exact, explicit overrides preserved.
+    let kv_dense = KvCacheConfig::default();
+    assert_eq!(resolve_attn_for_model(None, ExecMode::Fast, &wide, &kv_dense), AttnImpl::Flash);
+    assert_eq!(resolve_attn_for_model(None, ExecMode::Exact, &wide, &kv_dense), AttnImpl::Exact);
+    assert_eq!(resolve_attn_for_model(Some(AttnImpl::Exact), ExecMode::Fast, &wide, &kv_dense), AttnImpl::Exact);
+    assert_eq!(resolve_attn_for_model(Some(AttnImpl::Flash), ExecMode::Exact, &wide, &kv_dense), AttnImpl::Flash);
+
+    // 2. SharedKeQV global layer blocks V2b structurally (both explicit and `--kv-quant auto`).
+    let path = TmpPath::new("kv-load-shared-keqv", "model.gguf");
+    swa_ring_fixture::write_gemma4_ring_fixture_window(&path, true, 4);
+    let mut shared = Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
+    for l in &mut shared.gemma4.as_mut().unwrap().layers {
+        l.has_v_proj = false;
+    }
+    let st = KvModelTopology::from_model(&shared);
+    assert_eq!(st.layers[0].span, KvSpanKind::SlidingWindow(4));
+    assert_eq!(st.layers[1].span, KvSpanKind::FullGlobal);
+    assert_eq!(st.layers[1].coupling, KvPlaneCoupling::SharedKeQV);
+    assert!(!st.allows_v2b());
+    assert_eq!(resolve_kv_at_load("test", &shared, auto, Some(&path), 4096, 1, false).unwrap().quant, Some(KvQuant::SealedTq4));
+    for v2b in [KvQuant::TqK4V2, KvQuant::TqK3V2] {
+        let err = resolve_kv_at_load("test", &shared, KvCacheConfig { quant: Some(v2b), ..Default::default() }, Some(&path), 4096, 1, false).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(ref m) if m.contains("share K=V planes")), "{v2b:?}: {err:?}");
+    }
+
+    // 3. LatentMla topology blocks V2b structurally (explicit refusal, `--kv-quant auto` -> None).
+    let mla_path = TmpPath::new("kv-load-mla-topo", "model.gguf");
+    {
+        use crate::gguf_writer::{Md, T, build, strs};
+        use rustymetal::gguf::GgmlType;
+        let tokens: Vec<String> = (0..16).map(|i| format!("t{i}")).collect();
+        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let metadata = [
+            ("general.architecture", Md::Str("deepseek2".into())),
+            ("deepseek2.block_count", Md::U32(1)),
+            ("deepseek2.embedding_length", Md::U32(64)),
+            ("deepseek2.feed_forward_length", Md::U32(64)),
+            ("deepseek2.expert_count", Md::U32(2)),
+            ("deepseek2.expert_used_count", Md::U32(1)),
+            ("deepseek2.attention.head_count", Md::U32(1)),
+            ("deepseek2.attention.head_count_kv", Md::U32(1)),
+            ("deepseek2.attention.key_length", Md::U32(64)),
+            ("deepseek2.attention.value_length", Md::U32(32)),
+            ("deepseek2.attention.kv_lora_rank", Md::U32(16)),
+            ("deepseek2.attention.layer_norm_rms_epsilon", Md::F32(1e-6)),
+            ("deepseek2.rope.dimension_count", Md::U32(32)),
+            ("tokenizer.ggml.model", Md::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", Md::Str("llama-bpe".into())),
+            ("tokenizer.ggml.tokens", strs(&tokens)),
+            ("tokenizer.ggml.merges", strs(&[])),
+        ];
+        let tensors = [
+            ("token_embd.weight", &[64, 16][..]),
+            ("output_norm.weight", &[64]),
+            ("blk.0.attn_norm.weight", &[64]),
+            ("blk.0.attn_q.weight", &[64, 64]),
+            ("blk.0.attn_kv_a_mqa.weight", &[64, 48]),
+            ("blk.0.attn_kv_a_norm.weight", &[16]),
+            ("blk.0.attn_kv_b.weight", &[16, 64]),
+            ("blk.0.attn_output.weight", &[32, 64]),
+            ("blk.0.ffn_norm.weight", &[64]),
+            ("blk.0.ffn_gate.weight", &[64, 64]),
+            ("blk.0.ffn_up.weight", &[64, 64]),
+            ("blk.0.ffn_down.weight", &[64, 64]),
+        ].map(|(name, dims)| T {
+            name: name.into(),
+            ty: GgmlType::F32,
+            dims: dims.to_vec(),
+            data: vec![0; dims.iter().product::<u64>() as usize * 4],
+        });
+        std::fs::write(&mla_path, build(&metadata, &tensors, 32)).unwrap();
+    }
+    let mla = Gguf::open(&mla_path, Device::Cpu).unwrap().load_model().unwrap();
+    let mla_topo = KvModelTopology::from_model(&mla);
+    assert!(mla_topo.has_latent_mla());
+    assert!(!mla_topo.allows_v2b());
+    assert_eq!(resolve_kv_at_load("test", &mla, auto, Some(&mla_path), 4096, 1, false).unwrap().quant, None);
+    for v2b in [KvQuant::TqK4V2, KvQuant::TqK3V2] {
+        let err = resolve_kv_at_load("test", &mla, KvCacheConfig { quant: Some(v2b), ..Default::default() }, Some(&mla_path), 4096, 1, false).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(ref m) if m.contains("compressed MLA latent")), "{v2b:?}: {err:?}");
+    }
+}
+
+#[test]
+fn serve_slots_auto_with_kv_quant_auto_logs_once_and_clamps_to_max_auto_slots() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let root = TmpPath::dir("serve-slots-auto-kv-auto", "run");
+    let model_dir = root.join("model");
+    crate::write_tiny_model(&model_dir);
+    let log = root.join("serve.log");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args([
+            "serve", "--host", "127.0.0.1", "--port", "0", "--no-tune-profile",
+            "--slots", "auto", "--kv-quant", "auto", "--ctx-size", "256",
+            "--cpu",
+        ])
+        .arg(&model_dir)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        if std::fs::read_to_string(&log).unwrap().contains("listening on http://") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let stderr = std::fs::read_to_string(&log).unwrap();
+    assert!(stderr.contains("--slots auto -> "), "expected --slots auto log: {stderr}");
+    let auto_kv_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("serve: --kv-quant auto resolved to "))
+        .collect();
+    assert_eq!(auto_kv_lines.len(), 1, "expected exactly 1 --kv-quant auto log (no double-logging): {stderr}");
 }

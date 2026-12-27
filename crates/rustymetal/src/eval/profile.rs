@@ -184,10 +184,31 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
     }
 }
 
+/// Whether a kernel-class profile label emitted by [`prim_label`] belongs to an attention kernel
+/// (Exact, Flash, Paged, SealedTq4, Dyadic, CSA2, QSA, RelSink, RadixTrunk, or MLA).
+pub fn is_attention_kernel(tag: &str) -> bool {
+    tag.contains("ttention")
+        || tag.starts_with("t1_flash_attn")
+        || tag.starts_with("t1_flash_decode")
+        || tag.starts_with("t1_radix_trunk")
+        || tag.starts_with("t1_attn_")
+        || tag.starts_with("t1_qsa_attn")
+        || tag.starts_with("t1_rel_sink_attn")
+        || tag.starts_with("t1_tq4_sealed_")
+        || tag.starts_with("t1_tq4_paged_sealed_")
+        || tag.starts_with("t1_tq4_dyadic_")
+        || tag.starts_with("t1_tq4_flash_decode")
+        || tag.starts_with("mla_attn")
+        || tag.starts_with("t1_mla_attn")
+        || tag.starts_with("t1_mla_dyadic")
+        || matches!(tag, "KvSoftmaxDots" | "KvPvFix")
+}
+
 #[cfg(test)]
 mod tests {
+    use super::is_attention_kernel;
     use crate::alloc::{kernel_profile, kernel_trace, set_kernel_profile, set_kernel_trace};
-    use crate::{Array, Device};
+    use crate::{Array, AttnMask, Device};
 
     /// Review finding: profiling recorded a formatted trace line per dispatch that only
     /// `kernel_trace` drained, so profiling without `--trace` grew without bound. Now the trace
@@ -228,6 +249,100 @@ mod tests {
             assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(31)]), "t1_gguf_mm16_act");
             assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(32)]), "t1_gguf_mm64_act");
             assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(512)]), "t1_gguf_mm64_act");
+        }
+    }
+
+    #[test]
+    fn is_attention_kernel_matches_every_prim_label_and_rejects_non_attention() {
+        use crate::array::Prim;
+        use crate::kvcache::tq4::sealed::Attention as SealedAttn;
+        use reference::kvcache::Layout as KvLayout;
+        use reference::tq4::CodeWidth;
+
+        let ctx = crate::context().unwrap();
+        let node = Array::from_slice(&[0.0f32; 4], &[1, 4], Device::Cpu).unwrap();
+        let q1 = Array::from_slice(&[0.0f32; 4], &[1, 1, 1, 4], Device::Cpu).unwrap();
+        let q32 = Array::from_slice(&[0.0f32; 128], &[1, 1, 32, 4], Device::Cpu).unwrap();
+        let mask = AttnMask::Causal { offset: 0, window: 0 };
+        let sealed_base = SealedAttn {
+            scale: 1.0f32.to_bits(),
+            layer: 0,
+            offset: 0,
+            sealed: 0,
+            fresh_start: 0,
+            k_width: CodeWidth::Four,
+            v_width: CodeWidth::Four,
+            relative: false,
+            gated: false,
+            fast: true,
+            rotary_half_plus_one: 0,
+        };
+        let route_ins = vec![q1.clone(); crate::kvcache::tq4::dyadic::route_ops::ROUTE_INPUT_COUNT];
+        let attend_ins = vec![q1.clone(); crate::kvcache::tq4::dyadic::metal_ops::INPUT_COUNT];
+
+        let attn_cases: Vec<(Prim, Vec<Array>)> = vec![
+            (Prim::Attention { scale_bits: 0, mask }, vec![q1.clone()]),
+            (Prim::Attention { scale_bits: 0, mask }, vec![q32.clone()]),
+            (Prim::FlashAttention { scale_bits: 0, mask }, vec![q1.clone()]),
+            (Prim::FastFlashAttention { scale_bits: 0, mask, ring: 0 }, vec![q1.clone()]),
+            (Prim::FastFlashDecodeBatch { scale_bits: 0, num_slots: 2, max_vis: 16 }, vec![q1.clone()]),
+            (Prim::FastFlashDecodeGated { scale_bits: 0, mask, ring: 0 }, vec![q1.clone()]),
+            (Prim::FastRadixTrunkDecodeBatch { scale_bits: 0, num_slots: 2, trunk_len: 16, max_tail_vis: 8, use_mma: true, owner_id: 1 }, vec![q1.clone()]),
+            (Prim::FastRadixTrunkDecodeBatch { scale_bits: 0, num_slots: 2, trunk_len: 16, max_tail_vis: 8, use_mma: false, owner_id: 1 }, vec![q1.clone()]),
+            (Prim::KvAttention { scale_bits: 0, offset: 0, layout: KvLayout::FULL, quant: None, flash: false }, vec![q1.clone()]),
+            (Prim::KvAttention { scale_bits: 0, offset: 0, layout: KvLayout::FULL, quant: None, flash: true }, vec![q1.clone()]),
+            (Prim::KvSoftmaxDots { scale_bits: 0, offset: 0, layout: KvLayout::FULL, shift: 0, tq: 4 }, vec![q1.clone()]),
+            (Prim::KvPvFix { offset: 0, layout: KvLayout::FULL, shift: 0, tq: 4 }, vec![q1.clone()]),
+            (Prim::KvAttentionPaged { scale_bits: 0, block_size: 16, max_tk: 32 }, vec![q1.clone()]),
+            (Prim::FastKvAttentionPaged { scale_bits: 0, block_size: 16, max_tk: 32 }, vec![q1.clone()]),
+            (Prim::PagedSealedAttention([0; 15]), vec![q1.clone()]),
+            (Prim::PagedSealedAttention({ let mut p = [0; 15]; p[11] = 1; p }), vec![q1.clone()]),
+            (Prim::KvSealedAttention(sealed_base), route_ins),
+            (Prim::KvSealedAttention(sealed_base), attend_ins),
+            (Prim::KvSealedAttention(sealed_base), vec![q32.clone()]),
+            (Prim::KvSealedAttention(sealed_base), vec![q1.clone()]),
+            (Prim::KvSealedAttention(SealedAttn { fast: false, ..sealed_base }), vec![q1.clone()]),
+            (Prim::KvTq4Attention { scale_bits: 0, offset: 0, kv_source_layer: 0, k_q8: false, k_q8_group: 64 }, vec![q1.clone()]),
+            (Prim::KvTq4AttentionPaged { scale_bits: 0, block_size: 16, max_tk: 32, kv_source_layer: 0, k_q8: false, k_q8_group: 64 }, vec![q1.clone()]),
+            (Prim::FastTq4FlashDecode { scale_bits: 0, offset: 0, causal: true, kv_source_layer: 0, k_q8: false, k_q8_group: 64 }, vec![q1.clone()]),
+            (Prim::FastTq4FlashDecodePaged { scale_bits: 0, block_size: 16, max_tk: 32, kv_source_layer: 0, k_q8: false, k_q8_group: 64 }, vec![q1.clone()]),
+            (Prim::QsaAttention { scale_bits: 0 }, vec![q1.clone()]),
+            (Prim::FastQsaAttention { scale_bits: 0 }, vec![q1.clone()]),
+            (Prim::FastCsa2Attention { scale_bits: 0, offset: 0, raw_start: 0, window: 64, has_comp: false }, vec![q1.clone()]),
+            (Prim::RelSinkAttention { tk: 16, offset: 0, window: 0, extent: 0 }, vec![q1.clone()]),
+            (Prim::FastRelSinkAttention { tk: 16, offset: 0, window: 0, extent: 0 }, vec![q1.clone()]),
+            (Prim::MlaAttention { dv: 128, scale_bits: 0, offset: 0, causal: true }, vec![q1.clone()]),
+            (Prim::FastMlaAttention { dv: 128, scale_bits: 0, offset: 0, causal: true }, vec![q1.clone(); 5]),
+            (Prim::FastMlaAttention { dv: 128, scale_bits: 0, offset: 0, causal: true }, vec![q1.clone()]),
+        ];
+        for (prim, ins) in attn_cases {
+            let label = super::prim_label(ctx, prim, &node, &ins);
+            assert!(is_attention_kernel(&label), "prim_label {label:?} for {prim:?} must match is_attention_kernel");
+        }
+        for extra in [
+            "t1_flash_attn_t2_fallback",
+            "t1_attn_flash_paged_t2_fallback",
+            "t1_mla_dyadic_route",
+            "t1_mla_dyadic_attend",
+        ] {
+            assert!(is_attention_kernel(extra), "extra attention label {extra:?} must match");
+        }
+        for non_attn in [
+            "elementwise",
+            "t1_gguf_q4k_qmv",
+            "t1_moe_mm",
+            "t1_gemma4_post_attn_norms",
+            "t1_mla_kv_prep",
+            "t1_qkv_rms_norm_rope",
+            "t1_shortconv",
+            "KvQuantize",
+            "KvSealedEncode",
+            "PagedKvWrite",
+            "PagedDyadicHeader",
+            "PagedDyadicSign",
+            "PagedDyadicFold",
+        ] {
+            assert!(!is_attention_kernel(non_attn), "non-attention label {non_attn:?} must not match");
         }
     }
 }

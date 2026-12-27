@@ -88,6 +88,19 @@ impl Glm5Config {
             None => num_layers,
         }
     }
+
+    /// Map a logical KV cache slot back to its physical layer index.
+    pub(crate) fn physical_layer_for_slot(&self, slot: usize, num_layers: usize) -> usize {
+        if slot < num_layers {
+            slot
+        } else if let Some(lc) = &self.loop_cfg
+            && lc.core_len() > 0
+        {
+            lc.loop_start + (slot - num_layers) % lc.core_len()
+        } else {
+            slot % num_layers.max(1)
+        }
+    }
 }
 
 /// Per-sublayer 4-stream mHC mixing weights (`h_pre`, `h_post`, `h_res_logits`).
@@ -270,6 +283,16 @@ pub struct Glm5Layer {
     pub post_attn_norm: RmsNorm,
     pub mlp: FeedForward,
     pub ffn_mhc: Option<Glm5MhcWeights>,
+}
+
+impl Glm5Layer {
+    /// For a DSA/MLA layer, returns `Some(has_trained_indexer)`; returns `None` for KDA recurrent layers.
+    pub(crate) fn dsa_indexer_present(&self) -> Option<bool> {
+        match &self.mixer {
+            Glm5Mixer::Kda(_) => None,
+            Glm5Mixer::Dsa(dsa) => Some(dsa.indexer.is_some()),
+        }
+    }
 }
 
 /// Extra state carried by [`LlamaModel::glm5`].

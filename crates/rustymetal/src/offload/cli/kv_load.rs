@@ -1,10 +1,16 @@
-//! Load-time quantisation policy and provenance.
+//! Load-time quantisation policy and provenance, expressed strictly via [`KvModelTopology`],
+//! [`GlobalKvBudget`], and roofline memory inventory (zero model-family string matching).
 
-use crate::kvcache::tq4::load::{is_classic_mla, supports_sealed, validate_mla_sparse};
+use crate::kvcache::topology::KvModelTopology;
+use crate::kvcache::tq4::load::{
+    is_classic_mla, supports_sealed, validate_csa2_kv_overrides, validate_mla_sparse,
+};
 use crate::kvcache::{KvCacheConfig, KvQuant, KvUse, kv_quant_name, resolve_kv_config_with_notice};
 use crate::nn::LlamaModel;
-use crate::preflight::autotune::{ArchTuneCaps, KvQuantCap, ModelByteInventory, solve_auto_kv};
-use crate::{Device, Result};
+use crate::preflight::autotune::{
+    ArchTuneCaps, KvQuantCap, ModelByteInventory, solve_auto_kv, solve_auto_kv_conservative,
+};
+use crate::{Device, Error, Result};
 use std::path::Path;
 
 /// Concrete mode probed when checking a loaded model for persisted TQ4 tuning.
@@ -25,6 +31,20 @@ pub fn resolve_kv_at_load(
     resolve_kv_at_load_for_paged(command, model, cfg, path, ctx, slots, tq4_protect_explicit, false)
 }
 
+/// Resolve the load-time policy and return any `--kv-quant auto` provenance line instead of
+/// printing it immediately (used by two-pass `--slots auto` sizing so startup logs once).
+pub fn resolve_kv_at_load_with_notice(
+    command: &str,
+    model: &LlamaModel,
+    cfg: KvCacheConfig,
+    path: Option<&Path>,
+    ctx: usize,
+    slots: usize,
+    tq4_protect_explicit: bool,
+) -> Result<(KvCacheConfig, Option<String>)> {
+    resolve_kv_impl(command, model, cfg, path, ctx, slots, tq4_protect_explicit, false)
+}
+
 /// Resolve the load-time policy against the requested concurrency, context, and `--paged-kv` mode.
 ///
 /// Fast GPU paging resolves `tq4` to sealed pages. Exact paging retains legacy TQ4.
@@ -39,6 +59,25 @@ pub fn resolve_kv_at_load_for_paged(
     tq4_protect_explicit: bool,
     paged_kv: bool,
 ) -> Result<KvCacheConfig> {
+    let (resolved, notice) =
+        resolve_kv_impl(command, model, cfg, path, ctx, slots, tq4_protect_explicit, paged_kv)?;
+    if let Some(msg) = notice {
+        eprintln!("{msg}");
+    }
+    Ok(resolved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_kv_impl(
+    command: &str,
+    model: &LlamaModel,
+    cfg: KvCacheConfig,
+    path: Option<&Path>,
+    ctx: usize,
+    slots: usize,
+    tq4_protect_explicit: bool,
+    paged_kv: bool,
+) -> Result<(KvCacheConfig, Option<String>)> {
     if paged_kv {
         let fast = model.exec_mode == crate::ExecMode::Fast && model.device == Device::Gpu;
         crate::kvcache::tq4::paged_sealed::validate_mode(&cfg, fast)?;
@@ -48,51 +87,56 @@ pub fn resolve_kv_at_load_for_paged(
             cfg.quant
         };
         if quant.is_some_and(KvQuant::is_sealed) && tq4_protect_explicit {
-            return Err(crate::Error::InvalidArgument(
+            return Err(Error::InvalidArgument(
                 "--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4".into(),
             ));
         }
-        return Ok(KvCacheConfig { quant, ..cfg });
+        return Ok((KvCacheConfig { quant, ..cfg }, None));
     }
-    if model.deepseek41.is_some() {
-        if cfg.quant.is_some() || cfg.window.is_some() {
-            return Err(crate::Error::Unsupported("deepseek41: CSA2 refuses --kv-window or --kv-quant cache overrides".into()));
-        }
-        if cfg.dyadic_sparse.is_some() {
-            return Err(crate::Error::Unsupported("deepseek41: CSA2 refuses --kv-sparse-top-k".into()));
-        }
-    }
+    validate_csa2_kv_overrides(model, &cfg)?;
     if cfg.dyadic_sparse.is_some() {
         if is_classic_mla(model) {
             let resolved = resolve_kv_config_with_notice(model, cfg);
             validate_mla_sparse(model, &resolved)?;
-            return Ok(resolved);
+            return Ok((resolved, None));
         }
         if matches!(cfg.quant, None | Some(KvQuant::TqK8V4)) {
-            return Err(crate::Error::InvalidArgument(
+            return Err(Error::InvalidArgument(
                 "--kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2".into(),
             ));
         }
     }
+    let topo = KvModelTopology::from_model(model);
     let sealed = supports_sealed(model, &cfg);
-    if cfg.dyadic_sparse.is_some() && !sealed {
-        return Err(crate::Error::Unsupported(
-            "--kv-sparse-top-k requires a model supporting sealed KV".into(),
-        ));
+    if let Some(sparse) = cfg.dyadic_sparse {
+        let sink_blocks = reference::tq4::SINK_ROWS.div_ceil(reference::tq4::SEAL_ROWS);
+        let tail_blocks = reference::tq4::TAIL_ROWS.div_ceil(reference::tq4::SEAL_ROWS);
+        if !sealed || !topo.allows_unsupervised_sparse(sparse.top_k, sink_blocks, tail_blocks) {
+            return Err(Error::Unsupported(
+                "--kv-sparse-top-k requires a model supporting sealed KV".into(),
+            ));
+        }
+    }
+    if matches!(cfg.quant, Some(KvQuant::TqK4V2 | KvQuant::TqK3V2)) && !topo.allows_v2b() {
+        let reason = if topo.has_shared_k_eq_v_global() {
+            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) is unsupported when global layers share K=V planes"
+        } else if topo.has_latent_mla() {
+            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) is unsupported on compressed MLA latent KV caches"
+        } else {
+            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) requires global layers with independent K/V planes"
+        };
+        return Err(Error::Unsupported(reason.into()));
     }
     if cfg.quant != Some(KvQuant::Auto) {
         if cfg.quant == Some(KvQuant::Tq4) && sealed {
             if tq4_protect_explicit {
-                return Err(crate::Error::InvalidArgument(
+                return Err(Error::InvalidArgument(
                     "--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4; sealed KV protects its 16 sinks and 80-row live tail in BF16/F16".into()
                 ));
             }
-            return Ok(KvCacheConfig {
-                quant: Some(KvQuant::SealedTq4),
-                ..cfg
-            });
+            return Ok((KvCacheConfig { quant: Some(KvQuant::SealedTq4), ..cfg }, None));
         }
-        return Ok(resolve_kv_config_with_notice(model, cfg));
+        return Ok((resolve_kv_config_with_notice(model, cfg), None));
     }
     let none = KvCacheConfig { quant: None, ..cfg };
     let estimate = |q: Option<KvQuant>| {
@@ -106,7 +150,11 @@ pub fn resolve_kv_at_load_for_paged(
             .bytes as u64
     };
     let dense = estimate(None);
-    let (quant, total) = if !sealed || slots == 0 {
+    let (quant, total) = if !sealed
+        || slots == 0
+        || topo.has_latent_mla()
+        || topo.budget.global_kv_layers == 0
+    {
         (None, dense.saturating_mul(slots as u64))
     } else {
         let mut inv = if let Some(path) = path.or(model.source_dir.as_deref()) {
@@ -131,23 +179,35 @@ pub fn resolve_kv_at_load_for_paged(
         } else {
             crate::preflight::probe()
         };
-        solve_auto_kv(
-            &inv,
-            &facts,
-            ctx,
-            slots,
-            [
-                dense,
-                estimate(Some(KvQuant::TqK4V2)),
-                estimate(Some(KvQuant::TqK3V2)),
-            ],
-            crate::alloc::max_cached_bytes() as u64,
-        )?
+        let max_cached = crate::alloc::max_cached_bytes() as u64;
+        if topo.auto_kv_conservative() {
+            solve_auto_kv_conservative(
+                &inv,
+                &facts,
+                ctx,
+                slots,
+                [dense, estimate(Some(KvQuant::SealedTq4))],
+                max_cached,
+            )?
+        } else {
+            solve_auto_kv(
+                &inv,
+                &facts,
+                ctx,
+                slots,
+                [
+                    dense,
+                    estimate(Some(KvQuant::TqK4V2)),
+                    estimate(Some(KvQuant::TqK3V2)),
+                ],
+                max_cached,
+            )?
+        }
     };
-    eprintln!(
+    let notice = format!(
         "{command}: --kv-quant auto resolved to {} (ctx={ctx}, slots={slots}, kv_est={:.2} MiB)",
         kv_quant_name(quant),
         total as f64 / (1u64 << 20) as f64
     );
-    Ok(KvCacheConfig { quant, ..none })
+    Ok((KvCacheConfig { quant, ..none }, Some(notice)))
 }

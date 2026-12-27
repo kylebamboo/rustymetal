@@ -67,7 +67,7 @@ pub use spec::{
     check_draft_arch, check_draft_model, fail_batched_draft_steps_for_tests, fail_draft_picks_after_token_for_tests,
     fail_next_draft_cache_resets_for_tests, fail_next_lone_draft_steps_for_tests,
 };
-pub use slots::{AutoSlots, auto_slots, auto_slots_from, usable_memory};
+pub use slots::{AutoSlots, MAX_AUTO_SLOTS, auto_slots, auto_slots_from, usable_memory};
 pub mod stream;
 pub mod tokenize;
 pub mod tools;

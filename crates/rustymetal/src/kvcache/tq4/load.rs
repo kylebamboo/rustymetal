@@ -130,6 +130,20 @@ pub(crate) fn is_classic_mla(model: &LlamaModel) -> bool {
     (model.deepseek2.is_some() || model.glm5.is_some()) && model.deepseek41.is_none()
 }
 
+pub(crate) fn validate_csa2_kv_overrides(model: &LlamaModel, cfg: &KvCacheConfig) -> Result<()> {
+    if model.deepseek41.is_some() {
+        if cfg.quant.is_some() || cfg.window.is_some() {
+            return Err(crate::Error::Unsupported(
+                "deepseek41: CSA2 refuses --kv-window or --kv-quant cache overrides".into(),
+            ));
+        }
+        if cfg.dyadic_sparse.is_some() {
+            return Err(crate::Error::Unsupported("deepseek41: CSA2 refuses --kv-sparse-top-k".into()));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_mla_sparse(model: &LlamaModel, cfg: &KvCacheConfig) -> Result<()> {
     if cfg.dyadic_sparse.is_some_and(|sparse| sparse.top_k == 0) {
         return Err(invalid("dyadic sparse top_k must be >= 1".into()));

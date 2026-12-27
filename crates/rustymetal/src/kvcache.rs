@@ -33,7 +33,8 @@ mod commit;
 mod encode;
 mod mla_sparse;
 pub(crate) use mla_sparse::MlaSparseLayer;
-pub(crate) use encode::encode_gpu;
+pub use encode::{FlashEverySegment, flash_every_segment_for_tests};
+pub(crate) use encode::{encode_gpu, flash_every_segment};
 pub use checkpoint::checkpoints_taken;
 #[doc(hidden)]
 pub use checkpoint::KvSharedPrefix;
@@ -60,6 +61,8 @@ pub mod pool;
 pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedBatchWriteTx, PagedKvPool, PagedSeq, PagedSeqView, PagedWriteTx, SeqBlocks, SlotQkv};
 pub(crate) use ops::run_cpu;
 pub(crate) mod store;
+pub mod topology;
+pub use topology::{GlobalKvBudget, KvLayerTopology, KvModelTopology, KvPlaneCoupling, KvSpanKind};
 pub(crate) use store::{kernel_dt, operand_ok, reject_tq4_draft_or_mtp};
 pub use store::{
     ERR_DRAFT_MTP_TQ4, ERR_TQ4_PROTECT_REQUIRES_TQ4, check_flash_kv, kv_quant_name, parse_kv_dtype,
@@ -103,34 +106,6 @@ static QUERY_CHUNK_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// the default). A schedule knob for tests: results are identical for every value.
 pub fn set_query_chunk_rows(rows: usize) {
     QUERY_CHUNK_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
-}
-
-static FLASH_EVERY_SEGMENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// While the returned guard lives, flash attention over a KV cache runs every key segment
-/// instead of only those holding a key some query row sees (docs/FP_CONTRACT_FLASH_KV.md).
-/// Guards nest (the knob is on while any lives). A process-wide schedule knob for tests: the
-/// skipped segments change nothing, so results are identical either way.
-#[doc(hidden)]
-#[must_use = "the knob is off once the guard drops"]
-pub fn flash_every_segment_for_tests() -> FlashEverySegment {
-    FLASH_EVERY_SEGMENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    FlashEverySegment(())
-}
-
-/// Guard of [`flash_every_segment_for_tests`].
-#[doc(hidden)]
-#[must_use = "the knob is off once the guard drops"]
-pub struct FlashEverySegment(());
-
-impl Drop for FlashEverySegment {
-    fn drop(&mut self) {
-        FLASH_EVERY_SEGMENT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn flash_every_segment() -> bool {
-    FLASH_EVERY_SEGMENT.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
 /// Storage row runs of positions `a .. b` through `layout`'s map, in position order:

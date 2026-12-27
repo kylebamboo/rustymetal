@@ -42,20 +42,20 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     let usage = || -> ! {
         eprintln!(
-            "usage: rustymetal bench-decode [--model PATH | <model-dir|file.gguf>] [--steps N | steps=50] [--context N | context=20] [--tq=N] [--profile] [--trace] [--timeline] [--mem-trace] [--exact|--t2] [--cpu] [--prefetch] [--no-mmap] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--f32-residual] [--offload auto|none|engram|moe|layer] [--mem-budget BYTES] [--mem-budget-mib N] [--moe-cache-mib N] [--ple|--shard PATH] [--engram PATH]"
+            "usage: rustymetal bench-decode [--model PATH | <model-dir|file.gguf>] [--steps N | steps=50] [--context N | context=20] [--tq=N] [--profile] [--trace] [--timeline] [--mem-trace] [--exact|--t2] [--cpu] [--prefetch] [--no-mmap] [--attn exact|flash|auto] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--f32-residual] [--offload auto|none|engram|moe|layer] [--mem-budget BYTES] [--mem-budget-mib N] [--moe-cache-mib N] [--ple|--shard PATH] [--engram PATH]"
         );
         std::process::exit(2)
     };
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustymetal bench-decode [--model PATH | <model-dir|file.gguf>] [--steps N | steps=50] [--context N | context=20] [--tq=N] [--profile] [--trace] [--timeline] [--mem-trace] [--exact|--t2] [--cpu] [--prefetch] [--no-mmap] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--f32-residual]\n{}",
+            "usage: rustymetal bench-decode [--model PATH | <model-dir|file.gguf>] [--steps N | steps=50] [--context N | context=20] [--tq=N] [--profile] [--trace] [--timeline] [--mem-trace] [--exact|--t2] [--cpu] [--prefetch] [--no-mmap] [--attn exact|flash|auto] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--f32-residual]\n{}",
             rustymetal::offload::cli::HELP_FLAGS
         );
         return Ok(());
     }
     let (mut trace, mut timeline, mut profile, mut mem_trace) = (false, false, false, false);
     let (mut f32_residual, mut exact_t2, mut cpu, mut prefetch, mut no_mmap) = (false, false, false, false, false);
-    let mut attn = rustymetal::AttnImpl::Exact;
+    let mut attn: Option<rustymetal::AttnImpl> = None;
     let mut matmul = rustymetal::MatmulImpl::Exact;
     let mut kv_cfg = rustymetal::kvcache::KvCacheConfig::default();
     let mut tq4_protect_explicit = false;
@@ -135,7 +135,13 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             }
             "--steps" => steps_flag = Some(val.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| bad("a positive integer"))),
             "--context" => context_flag = Some(val.parse::<u32>().ok().filter(|&n| n >= 1).unwrap_or_else(|| bad("a positive integer"))),
-            "--attn" => attn = val.parse().unwrap_or_else(|_| bad("exact or flash")),
+            "--attn" => {
+                attn = if val == "auto" {
+                    None
+                } else {
+                    Some(val.parse().unwrap_or_else(|_| bad("exact, flash, or auto")))
+                };
+            }
             "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
             "--kv-dtype" => {
                 kv_cfg.store_dtype = rustymetal::kvcache::parse_kv_dtype(&val).unwrap_or_else(|e| {
@@ -216,9 +222,9 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         }
         loaded
     };
-    m.attn_impl = attn;
     m.matmul_impl = matmul;
     m.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    m.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, m.exec_mode, &m, &kv_cfg);
     kv_cfg.prefill_chunk = std::env::var("BD_CHUNK").ok().map(|v| v.parse().unwrap_or_else(|_| panic!("BD_CHUNK must be a token count, got {v:?}")));
     let kv_cfg = rustymetal::offload::cli::resolve_kv_at_load("bench-decode", &m, kv_cfg, Some(std::path::Path::new(&dir)), (context as usize).saturating_add(steps.saturating_mul(tq)), 1, tq4_protect_explicit)?;
     let mut cache = m.new_cache_with(kv_cfg)?;

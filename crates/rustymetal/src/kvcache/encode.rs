@@ -8,6 +8,35 @@ use crate::{Error, Result};
 use kernels::metal::MTLSize;
 use kernels::{KvParams, THREADGROUP};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static FLASH_EVERY_SEGMENT: AtomicUsize = AtomicUsize::new(0);
+
+/// While the returned guard lives, flash attention over a KV cache runs every key segment
+/// instead of only those holding a key some query row sees (docs/FP_CONTRACT_FLASH_KV.md).
+/// Guards nest (the knob is on while any lives). A process-wide schedule knob for tests: the
+/// skipped segments change nothing, so results are identical either way.
+#[doc(hidden)]
+#[must_use = "the knob is off once the guard drops"]
+pub fn flash_every_segment_for_tests() -> FlashEverySegment {
+    FLASH_EVERY_SEGMENT.fetch_add(1, Ordering::Relaxed);
+    FlashEverySegment(())
+}
+
+/// Guard of [`flash_every_segment_for_tests`].
+#[doc(hidden)]
+#[must_use = "the knob is off once the guard drops"]
+pub struct FlashEverySegment(());
+
+impl Drop for FlashEverySegment {
+    fn drop(&mut self) {
+        FLASH_EVERY_SEGMENT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn flash_every_segment() -> bool {
+    FLASH_EVERY_SEGMENT.load(Ordering::Relaxed) > 0
+}
 
 /// Kernel parameters of a KV attention or dequantise node.
 fn kv_params(q: &[usize], store: &Array, d: usize, offset: u32, layout: KvLayout, quant: Option<KvQuant>, scale: f32) -> Result<KvParams> {

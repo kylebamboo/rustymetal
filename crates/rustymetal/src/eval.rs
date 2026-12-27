@@ -56,7 +56,7 @@ pub(crate) mod matmul;
 mod order;
 pub(crate) mod params;
 mod plan;
-pub(crate) mod profile;
+pub mod profile;
 pub(crate) mod qsa_select;
 pub(crate) mod quant;
 #[cfg(test)]

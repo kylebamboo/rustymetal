@@ -217,6 +217,7 @@ pub fn apply_serve_tune_profile_with_attn(
 pub fn supports_flash_attention(model: &LlamaModel, kv: &KvCacheConfig) -> bool {
     model.qwen4.is_none()
         && model.deepseek2.is_none()
+        && model.deepseek41.is_none()
         && model.glm5.is_none()
         && model.nemochonk.is_none()
         && model.inkling2.is_none()
@@ -227,6 +228,43 @@ pub fn supports_flash_attention(model: &LlamaModel, kv: &KvCacheConfig) -> bool 
             g.config.head_dim_global.max(g.config.head_dim_swa) > crate::flash::MAX_D
         })
         && crate::kvcache::check_flash_kv(kv.window.is_some(), kv.quant).is_ok()
+}
+
+/// Resolve an optional CLI `--attn` override (`None` = `auto`) after `exec_mode` is known.
+///
+/// Explicit `--attn exact` or `--attn flash` is preserved verbatim (keeping fail-closed checks
+/// intact). Under `auto`, `ExecMode::Fast` selects `AttnImpl::Flash` whenever the loaded model
+/// and KV config support it, while `ExecMode::Exact` (`--exact` / `--t2` / `--cpu`) selects
+/// `AttnImpl::Exact`.
+pub fn resolve_attn_for_model(
+    explicit: Option<AttnImpl>,
+    exec_mode: ExecMode,
+    model: &LlamaModel,
+    kv: &KvCacheConfig,
+) -> AttnImpl {
+    if let Some(a) = explicit {
+        return a;
+    }
+    if exec_mode == ExecMode::Fast
+        && supports_flash_attention(model, &crate::kvcache::resolve_kv_config(model, *kv).0)
+    {
+        AttnImpl::Flash
+    } else {
+        AttnImpl::Exact
+    }
+}
+
+/// Resolve router-entry attention once the model is loaded: explicit `--attn` / JSON `"attn"`
+/// stays fail-closed, while auto-selected `Flash` falls back to `Exact` on unsupported models.
+pub(super) fn resolve_router_attn(model: &LlamaModel, requested: AttnImpl, cfg: &ServeConfig) -> AttnImpl {
+    if !cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN)
+        && requested == AttnImpl::Flash
+        && !supports_flash_attention(model, &crate::kvcache::resolve_kv_config(model, cfg.kv_config).0)
+    {
+        AttnImpl::Exact
+    } else {
+        requested
+    }
 }
 
 pub(super) fn apply_resolved_serve_tune_profile(

@@ -285,8 +285,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 }
                 "--loop-passes" => cfg.loop_passes = Some(val.parse().ok().filter(|&n| n >= 1).unwrap_or_else(|| bad("an integer >= 1"))),
                 "--attn" => {
-                    cfg.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
-                    attn = Some(val.parse().unwrap_or_else(|_| bad("exact or flash")));
+                    if val == "auto" {
+                        attn = None;
+                    } else {
+                        cfg.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
+                        attn = Some(val.parse().unwrap_or_else(|_| bad("exact, flash, or auto")));
+                    }
                 }
                 "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 "--mtp" => { explicit.mtp = true; cfg.mtp_draft_k = Some(val.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))); }
@@ -444,7 +448,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         };
         let device = if cpu { Device::Cpu } else { Device::Gpu };
         let exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
-        let attn_impl = attn.unwrap_or(AttnImpl::Exact);
+        let attn_impl = attn.unwrap_or(if exec_mode == rustymetal::ExecMode::Fast && !cfg.paged_kv {
+            AttnImpl::Flash
+        } else {
+            AttnImpl::Exact
+        });
         let mut entries = Vec::with_capacity(multi_models.len());
         for spec in multi_models {
             let (alias, path_str, model_mmproj) = rustymetal::serve::parse_model_spec(&spec);
@@ -611,9 +619,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if explicit.low_mem {
         cli::apply_low_mem_defaults(&model, &mut cfg, &mut attn, explicit.prefill_chunk);
     }
-    model.attn_impl = attn.unwrap_or(AttnImpl::Exact);
     model.matmul_impl = matmul;
     model.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    model.attn_impl = if cfg.paged_kv {
+        attn.unwrap_or(AttnImpl::Exact)
+    } else {
+        rustymetal::serve::profile::resolve_attn_for_model(attn, model.exec_mode, &model, &cfg.kv_config)
+    };
     let prof_path = rustymetal::preflight::autotune::default_tune_profile_path();
     if let Some(msg) = apply_serve_tune_profile_with_attn(prof_path.as_deref(), path, &mut model, &mut cfg, explicit) {
         eprintln!("{msg}");
@@ -663,18 +675,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     } else if cfg.paged_kv {
         cli::check_paged_startup(&model, &mut cfg, path, tq4_protect_explicit, weight_bytes as u64, explicit.slots_auto, t0.elapsed())?;
     } else {
-        if explicit.slots_auto {
-            let est = model.kv_estimate(
-                cfg.prefill_chunk.min(cfg.ctx_size), cfg.ctx_size, &cfg.kv_config,
-                rustymetal::kvcache::KvUse::MultiTurn,
-            );
-            let auto = rustymetal::serve::auto_slots(&model, weight_bytes as u64, est.bytes as u64, cfg.mtp_draft_k);
-            eprintln!("--slots auto -> {auto}");
-            cfg.slots = auto.slots;
-        }
-        if !sparse_kv {
-            cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load("serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit)?;
-        }
+        args::resolve_contiguous_kv_and_slots(
+            &model, &mut cfg, path, weight_bytes as u64, sparse_kv, explicit.slots_auto, tq4_protect_explicit,
+        )?;
         let _ = model.new_cache_with(cfg.kv_config)?;
         let est = model.kv_estimate(
             cfg.prefill_chunk.min(cfg.ctx_size), cfg.ctx_size, &cfg.kv_config,

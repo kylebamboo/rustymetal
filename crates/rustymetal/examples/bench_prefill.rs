@@ -26,7 +26,7 @@ fn main() -> Result<()> {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: rustymetal bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--trace] [--timeline] [--chunk N] [--kv-dtype f16|bf16|f32] [--pool-gib=N] [--exact|--t2] [--matmul exact|split-k] [--f32-residual]");
+        println!("usage: rustymetal bench-prefill <model-dir|file.gguf> [lengths=512,2048,8192] [reps=3] [--profile] [--trace] [--timeline] [--chunk N] [--kv-dtype f16|bf16|f32] [--pool-gib=N] [--exact|--t2] [--attn exact|flash|auto] [--matmul exact|split-k] [--f32-residual]");
         return Ok(());
     }
     let Some(dir) = args.first() else {
@@ -42,6 +42,16 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let chunk: Option<usize> = args.iter().position(|a| a == "--chunk").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok());
     let f32_residual = args.iter().any(|a| a == "--f32-residual");
     let exact_t2 = args.iter().any(|a| a == "--exact" || a == "--t2");
+    let parse_attn = |v: &str| -> Result<Option<rustymetal::AttnImpl>> {
+        if v == "auto" { Ok(None) } else { Ok(Some(v.parse()?)) }
+    };
+    let attn = match args.iter().position(|a| a == "--attn") {
+        Some(i) => args.get(i + 1).map_or(Err(rustymetal::Error::InvalidArgument("--attn needs exact, flash, or auto".into())), |v| parse_attn(v))?,
+        None => match args.iter().find_map(|a| a.strip_prefix("--attn=")) {
+            Some(v) => parse_attn(v)?,
+            None => None,
+        },
+    };
     let matmul = match args.iter().position(|a| a == "--matmul") {
         Some(i) => args.get(i + 1).map_or(Err(rustymetal::Error::InvalidArgument("--matmul needs exact or split-k".into())), |v| v.parse())?,
         None => match args.iter().find_map(|a| a.strip_prefix("--matmul=")) {
@@ -55,6 +65,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let bytes = g.parse::<usize>().ok().and_then(|gib| gib.checked_mul(1 << 30)).unwrap_or_else(|| panic!("--pool-gib takes a GiB count that fits in usize, got {g:?}"));
         rustymetal::alloc::set_max_cached_bytes(bytes);
     }
+    let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
     let matmul_value = args.iter().position(|a| a == "--matmul").map(|i| i + 1);
     let chunk_value = args.iter().position(|a| a == "--chunk").map(|i| i + 1);
     let kv_value = args.iter().position(|a| a == "--kv-dtype").map(|i| i + 1);
@@ -62,7 +73,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|&(i, a)| !a.starts_with("--") && Some(i) != matmul_value && Some(i) != chunk_value && Some(i) != kv_value)
+        .filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value && Some(i) != matmul_value && Some(i) != chunk_value && Some(i) != kv_value)
         .map(|(_, a)| a)
         .collect();
     let lengths: Vec<u32> = pos.first().map_or_else(|| vec![512, 2048, 8192], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
@@ -83,6 +94,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let new_cache = |m: &LlamaModel| if chunk.is_some() || kv_dtype.is_some() { m.new_cache_with(kv) } else { Ok(m.new_cache()) };
     m.matmul_impl = matmul;
     m.exec_mode = if exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    m.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, m.exec_mode, &m, &kv);
     // warm-up: compile pipelines
     let mut cache = new_cache(&m)?;
     m.forward(&[1, 2, 3, 4, 5, 6, 7, 8], &mut cache, true)?.to_bits()?;

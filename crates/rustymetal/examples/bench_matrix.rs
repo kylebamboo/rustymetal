@@ -12,7 +12,7 @@
 //! `--attn auto` resolves to `flash` when the model's decode path supports flash attention
 //! (`LlamaModel::low_mem_flash`: standard GQA up to head_dim 512) and `exact` otherwise (Qwen4 QSA,
 //! Llama 4, Gemma 4, Inkling2); the load line reports the resolved implementation as `attn=`.
-//! Without `--attn` the example runs `exact`; an explicit `flash` on a model that refuses it
+//! Without `--attn` the example defaults to `auto`; an explicit `flash` on a model that refuses it
 //! (Qwen4) fails closed.
 //! `--reserve` reserves each decode repetition's final length (prompt + first step + `--steps`) on its cache before the
 //! prompt, as `generate` and `serve` do: the first step then never grows the cache.
@@ -98,7 +98,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let (mut prefill, mut decode, mut steps, mut reps) = (vec![512, 4096], vec![64, 8192, 32768], 256usize, 3usize);
-    let (mut attn, mut chunk) = (Some(AttnImpl::Exact), 2048usize);
+    let (mut attn, mut chunk) = (None, 2048usize);
     let mut kv = KvCacheConfig::default();
     let mut kv_auto = false;
     let mut path = None;

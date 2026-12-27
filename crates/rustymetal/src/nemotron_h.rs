@@ -42,6 +42,15 @@ pub struct NhBlock {
     pub mixer: NhMixer,
 }
 
+impl NhBlock {
+    pub(crate) fn attn_ref(&self) -> Option<&Attention> {
+        match &self.mixer {
+            NhMixer::Attention(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
 /// Sparse MoE of a Nemotron-H block.
 pub struct NhMoe {
     /// Router `[E, D]` (f32 in the files).
