@@ -9,7 +9,7 @@ use reference::fp::{CANONICAL_NAN_F16, f16_to_f32, f32_to_f16};
 use reference::ops::{add, div, mul};
 use reference::rng::Rng;
 use reference::tq4::{BLOCK, CodeWidth, QS_WORDS_PER_BLOCK, encode_block, lut_c, sign_mask};
-use rustymetal::kvcache::lru_dual::{DEFAULT_BETA, DEFAULT_ETA, DEFAULT_KAPPA, DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, SeqDualLru, scale_free_z};
+use rustymetal::kvcache::lru_dual::{DEFAULT_BETA, DEFAULT_ETA, DEFAULT_KAPPA, DEFAULT_PI_INIT, DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, SeqDualLru, scale_free_z};
 use rustymetal::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant, PagedKvPool, SlotQkv};
 use rustymetal::serve::spill_arena::{KvSpillConfig, RequestSpillState, SealedPagePayload, SpillArena, SpillTelemetry, transcode_v4_to_v2};
 use rustymetal::serve::{ServeConfig, serve_with_listener};
@@ -703,6 +703,7 @@ fn kv_spill_truncate_stateless_resets_pi() {
     let mut rt = rustymetal::serve::spill_arena::PagedSpillRuntime::new(1, 2, KvSpillConfig::default()).unwrap();
     for layer in 0..2 {
         let lru = rt.slots[0].layer_mut(layer).unwrap();
+        assert_eq!(lru.pi().to_bits(), DEFAULT_PI_INIT.to_bits());
         lru.insert_resident(5);
         lru.insert_resident(7);
         lru.set_pi(12.0);
@@ -710,7 +711,7 @@ fn kv_spill_truncate_stateless_resets_pi() {
     rt.truncate_stateless(0, &[5]);
     for layer in 0..2 {
         let lru = rt.slots[0].layer(layer).unwrap();
-        assert_eq!(lru.pi().to_bits(), 0.0f32.to_bits());
+        assert_eq!(lru.pi().to_bits(), DEFAULT_PI_INIT.to_bits());
         assert_eq!(lru.resident_pages(), &[5]);
     }
 }

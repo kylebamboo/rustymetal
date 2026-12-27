@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT_KAPPA: usize = 2;
 pub const DEFAULT_BETA: f32 = 0.15;
 pub const DEFAULT_ETA: f32 = 0.25;
+pub const DEFAULT_PI_INIT: f32 = 2.0;
 pub const PI_MAX: f32 = 3.5;
 pub const DELTA_PI_MAX: f32 = 2.0;
 pub const PAGE_FLAG_V_WIDTH_2B: u32 = 1;
@@ -127,12 +128,26 @@ pub struct LayerDualLru {
     cfg: DualLruConfig,
     resident: Vec<u32>,
     pi: f32,
+    pi_init: f32,
     pins: PagePinTable,
 }
 
 impl LayerDualLru {
     pub fn new(layer: usize, cfg: DualLruConfig, pins: PagePinTable) -> Self {
-        Self { layer, cfg, resident: Vec::with_capacity(cfg.gpu_pages), pi: 0.0, pins }
+        let pi_init = DEFAULT_PI_INIT.clamp(0.0, cfg.pi_max.max(0.0));
+        Self { layer, cfg, resident: Vec::with_capacity(cfg.gpu_pages), pi: pi_init, pi_init, pins }
+    }
+
+    /// Set the current price and the price restored by `reset_pi`.
+    pub fn try_with_pi_init(mut self, pi_init: f32) -> Result<Self> {
+        if !pi_init.is_finite() || !(0.0..=self.cfg.pi_max).contains(&pi_init) {
+            return Err(Error::InvalidArgument(
+                "dual LRU: pi_init must be finite and in [0, pi_max]".into(),
+            ));
+        }
+        self.pi_init = pi_init;
+        self.pi = pi_init;
+        Ok(self)
     }
 
     pub fn pi(&self) -> f32 { self.pi }
@@ -162,7 +177,7 @@ impl LayerDualLru {
         }
     }
 
-    pub fn reset_pi(&mut self) { self.pi = 0.0; }
+    pub fn reset_pi(&mut self) { self.pi = self.pi_init; }
 
     pub fn reset(&mut self) {
         self.resident.clear();
@@ -172,7 +187,7 @@ impl LayerDualLru {
     pub fn retain_pages(&mut self, live: &[u32]) { self.resident.retain(|p| live.contains(p)); }
 
     /// Select top-`min(top_k, b_t)` blocks via `z(b) + lambda * 1[resident]`, pick up to
-    /// `min(kappa, gpu_pages - cold_faults.len())` deferred cold candidates ranked by descending
+    /// `min(kappa, gpu_pages).saturating_sub(cold_faults.len())` deferred cold candidates ranked by descending
     /// `(z, logical)`, and compute step-clamped `pi_{t+1,l}`.
     pub fn select_step(&self, page_ids: &[u32], z_scores: &[f32], top_k: usize) -> Result<DualStepDecision> {
         self.select_step_multihead(page_ids, &[z_scores], top_k)
@@ -246,7 +261,7 @@ impl LayerDualLru {
         }
         let SelectedCold { selected, selected_votes, cold_faults, misses, cold_map } =
             self.collect_selected_and_cold(page_ids, vote_map);
-        let def_budget = self.cfg.kappa.min(self.cfg.gpu_pages.saturating_sub(cold_faults.len()));
+        let def_budget = self.deferred_budget(cold_faults.len());
         let mut deferred_prefetch = Vec::with_capacity(def_budget);
         if def_budget > 0 && !def_agg.is_empty() {
             let mut def_ranked: Vec<(f32, u32, u32)> = def_agg.into_iter().filter_map(|(logical, (max_z, votes))| {
@@ -313,7 +328,7 @@ impl LayerDualLru {
         }
         let SelectedCold { selected, selected_votes, cold_faults, misses, cold_map } =
             self.collect_selected_and_cold(page_ids, vote_map);
-        let def_budget = self.cfg.kappa.min(self.cfg.gpu_pages.saturating_sub(cold_faults.len()));
+        let def_budget = self.deferred_budget(cold_faults.len());
         let mut deferred_prefetch = Vec::with_capacity(def_budget);
         if def_budget > 0 && !deferred_packed.is_empty() {
             let def_per_head = deferred_packed.len() / hkv;
@@ -352,6 +367,10 @@ impl LayerDualLru {
         }
         let next_pi = self.next_pi(misses);
         Ok(DualStepDecision { selected, selected_votes, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
+    }
+
+    fn deferred_budget(&self, cold_faults: usize) -> usize {
+        self.cfg.kappa.saturating_sub(cold_faults).min(self.cfg.gpu_pages.saturating_sub(cold_faults))
     }
 
     fn next_pi(&self, misses: u32) -> f32 {

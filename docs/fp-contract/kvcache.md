@@ -1032,6 +1032,11 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   `raw_delta = mul(eta, sub(M_union as f32, kappa as f32))`,
   `cap = max(mul(eta, kappa as f32), DELTA_PI_MAX)`,
   `pi_{t+1,l} = clamp(add(pi_{t,l}, clamp(raw_delta, -cap, cap)), 0.0, pi_max)`.
+  A fresh layer starts at `pi_init = min(DEFAULT_PI_INIT, pi_max)` for a valid config, with
+  `DEFAULT_PI_INIT = 2.0` (binary32 `0x4000_0000`) and default `lambda_0 = add(beta, pi_init)`.
+  `reset_pi()` restores `pi_init`. `try_with_pi_init` sets both the current price and the reset
+  price, accepting only finite values in `[0, pi_max]`. Invalid values return `Error::InvalidArgument`
+  with `dual LRU: pi_init must be finite and in [0, pi_max]`.
   `paged_dyadic_route_t1.metal` accepts optional `residency_bitmap`, `lambda_per_layer`, runs a 32-bit
   threshold search (`1u << 31u`) when LRU scoring is enabled vs 30-bit (`1u << 29u`) when off, filters
   deferred cold candidates `P_{t,l}` by `z(b) >= min_{r in B_{t,l} cap R_{t,l}} z(r)` via a 26-bit
@@ -1051,7 +1056,10 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   (deduplicating per head by `max(agree)`), aggregate `(max_agree, votes, logical)` across cold non-faulted
   blocks (equivalently `(max_z, votes, logical)` via `f32::total_cmp` in `select_step_multihead`), sort
   descending `Reverse((max_agree, votes, logical))`, and select up to
-  `min(kappa, gpu_pages.saturating_sub(cold_faults.len()))` unique physical pages in descending priority order.
+  `kappa.saturating_sub(cold_faults.len()).min(gpu_pages.saturating_sub(cold_faults.len()))` unique
+  physical pages in descending priority order. Deferred reads consume the remaining admission budget.
+  Only `M_union` drives `next_pi`, so the price can decrease when cold faults are below `kappa`
+  even if deferred prefetch fills the remaining budget.
 - **`0-ULP` deterministic step-barrier prefetch & telemetry:** Under `--spill-deterministic` (default `true`),
   async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` run on independent per-slot
   step streams (`dispatch_slot_prefetch` / `await_slot_step_barrier` / `cancel_slot_prefetch` in
@@ -1068,8 +1076,13 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   when a cached sequence continues or truncates, and at prefill), guaranteeing `0-ULP` bit-identical GPU
   attention outputs, `\pi_{t,l}`, and
   `\mathcal{R}_{t,l}` across `128` decode steps under injected `0..3 ms` read jitter. Under `C_gpu = 25%`
-  of middle pages, steady-state page-ins/step converge to `<= kappa + 0.15` while `+5 sigma` needles pass
-  through immediately even starting at `pi == PI_MAX`. HTTP responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
+  of middle pages, the steady-state targets are `E[M_union] <= kappa + 0.15` and
+  `E[cold_faults.len() + deferred_prefetch.len()] <= kappa + 0.65`. When capacity is sufficient
+  and deferred candidates fill the budget, total page-ins equal `max(M_union, kappa)`. The total
+  can average above `kappa` even when the mean cold-fault count is at `kappa`. In the Step-1
+  recall sweep, `+3.5 sigma` and `+5 sigma` cold needles pass immediately at `DEFAULT_PI_INIT`.
+  `+5 sigma` needles also pass immediately when starting at `pi == PI_MAX`.
+  HTTP responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
   `/v1/responses`) emit `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>`
   (`reason` in `{kv_spill, ctx_shift, escalated_exact}`, exposed via `Access-Control-Expose-Headers`) with
   Prometheus series `rustymetal:kv_spill_{events_total,page_ins_total,page_outs_total,transcoded_v2b_total,escalated_exact_total,bytes}`
