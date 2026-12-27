@@ -132,6 +132,79 @@ pub(super) fn check_contiguous_startup(
         est.bytes as f64 / gib,
         cfg.slots,
     );
-    super::cli::warm_gpu_pipelines(model, cfg);
+    warm_gpu_pipelines(model, cfg);
     Ok(())
+}
+
+/// Warm prefill and decode pipelines on a throwaway cache before serving requests.
+pub(super) fn warm_gpu_pipelines(
+    model: &rustymetal::nn::LlamaModel,
+    cfg: &rustymetal::serve::ServeConfig,
+) {
+    if model.device == rustymetal::Device::Gpu
+        && let Ok(mut warm_cache) = model.new_cache_with(cfg.kv_config)
+    {
+        let warm_tok = 0u32;
+        let warm_prompt = vec![warm_tok; 16.min(cfg.ctx_size.saturating_sub(1)).max(1)];
+        let start = std::time::Instant::now();
+        if let Ok(logits) = model.forward(&warm_prompt, &mut warm_cache, false) {
+            let _ = logits.eval();
+            if let Ok(dec) = model.forward(&[warm_tok], &mut warm_cache, false) {
+                let _ = dec.eval();
+            }
+        }
+        eprintln!("warmed up GPU pipelines in {:.2?}", start.elapsed());
+    }
+}
+
+pub(super) fn resolve_spec_headroom(
+    cfg: &mut rustymetal::serve::ServeConfig,
+    path: &std::path::Path,
+    model: &rustymetal::nn::LlamaModel,
+    draft: Option<&rustymetal::nn::LlamaModel>,
+) {
+    let extra = if let Some(head) = cfg.draft_head.as_deref() {
+        rustymetal::mtp::sidecar::SidecarDraftHead::artifact_bytes(head)
+            .unwrap_or(0)
+            .saturating_add((4 << 20) * cfg.slots as u64)
+    } else {
+        draft.map_or(0, |m| m.weight_bytes() as u64)
+    };
+    cfg.resolve_spec_headroom(path, model, extra);
+}
+
+pub(super) fn apply_low_mem_defaults(
+    model: &rustymetal::nn::LlamaModel,
+    cfg: &mut rustymetal::serve::ServeConfig,
+    attn: &mut Option<rustymetal::AttnImpl>,
+    explicit_prefill_chunk: bool,
+) {
+    use rustymetal::serve::config::ExplicitServeOverrides;
+    if !explicit_prefill_chunk {
+        cfg.prefill_chunk = 512;
+    }
+    if cfg.rewind_slots.is_none() {
+        cfg.rewind_slots = Some(rustymetal::serve::LOW_MEM_REWIND_SLOTS);
+    }
+    if cfg.rewind_budget_mib.is_none() {
+        cfg.rewind_budget_mib = Some(rustymetal::serve::LOW_MEM_REWIND_BUDGET_MIB);
+    }
+    if attn.is_none() && model.low_mem_flash() {
+        *attn = Some(rustymetal::AttnImpl::Flash);
+    }
+    cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
+    let prelim_attn = attn.unwrap_or(rustymetal::AttnImpl::Exact);
+    if cfg.kv_config.quant.is_none()
+        && cfg.kv_config.store_dtype.is_none()
+        && !cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT)
+        && !(prelim_attn == rustymetal::AttnImpl::Flash && cfg.kv_config.window.is_some())
+    {
+        let probe = rustymetal::kvcache::KvCacheConfig {
+            quant: Some(rustymetal::kvcache::KvQuant::Q8),
+            ..cfg.kv_config
+        };
+        if model.new_cache_with(probe).is_ok() {
+            cfg.kv_config.quant = Some(rustymetal::kvcache::KvQuant::Q8);
+        }
+    }
 }

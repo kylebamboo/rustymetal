@@ -636,7 +636,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     cfg.persist.model_id = model_id;
     if explicit.low_mem {
-        cli::apply_low_mem_defaults(&model, &mut cfg, &mut attn, explicit.prefill_chunk);
+        args::apply_low_mem_defaults(&model, &mut cfg, &mut attn, explicit.prefill_chunk);
     }
     model.matmul_impl = matmul;
     model.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
@@ -708,6 +708,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if cfg.draft_head.is_none() && cfg.pruned_draft_head.is_enabled() && cfg.pruned_draft_head_table.is_none() {
         cfg.pruned_draft_head_table = Some(rustymetal::mtp::default_pruned_head_table_path(Some(path)));
     }
-    cli::resolve_spec_headroom(&mut cfg, path, &model, draft.as_ref());
+    args::resolve_spec_headroom(&mut cfg, path, &model, draft.as_ref());
     cli::run_single_server(listener, &model, draft.as_ref(), &tok, cfg)
 }
