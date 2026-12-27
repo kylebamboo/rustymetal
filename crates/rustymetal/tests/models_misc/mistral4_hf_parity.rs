@@ -3,7 +3,7 @@
 //! `original_max_position_embeddings` 16 and the Llama-4 query temperature, so a 40-token prompt
 //! crosses two temperature buckets), saved as bfloat16 with the float32 logits transformers 5.x
 //! computes from those exact weights. The model directory is converted to GGUF by `convert_hf_dir`
-//! and loaded; logits agree to f32 round-off, and GPU == CPU bit-for-bit.
+//! and loaded with f32 KV storage for logit parity, and GPU == CPU bit-for-bit.
 
 #[allow(unused_imports)]
 pub(crate) use crate::tmp_path;
@@ -12,7 +12,7 @@ use tmp_path::TmpPath;
 use rustymetal::gguf::{GgmlType, Gguf};
 use rustymetal::hf_to_gguf::{ConvertOptions, convert_hf_dir};
 use rustymetal::kvcache::KvCacheConfig;
-use rustymetal::{Device, Result};
+use rustymetal::{Device, Dtype, Result};
 use std::path::PathBuf;
 
 fn fixture() -> PathBuf {
@@ -44,7 +44,10 @@ fn tiny_mistral4_logits_match_transformers_and_gpu_equals_cpu() -> Result<()> {
     for dev in [Device::Gpu, Device::Cpu] {
         let m = Gguf::open(&path, dev)?.load_model()?;
         assert_eq!(m.config.attn_temp_scale, Some((0.1, 16)));
-        let mut c = m.new_cache_with(KvCacheConfig::default())?;
+        let mut c = m.new_cache_with(KvCacheConfig {
+            store_dtype: Some(Dtype::F32),
+            ..Default::default()
+        })?;
         let got = m.forward(&ids, &mut c, false)?;
         let v = got.to_vec()?;
         assert_eq!(v.len(), want.len());
@@ -70,7 +73,10 @@ fn tiny_mistral4_decode_after_prefill_matches_one_shot() -> Result<()> {
     let (ids, want) = reference();
     let path = converted("m4_decode", GgmlType::F32)?;
     let m = Gguf::open(&path, Device::Gpu)?.load_model()?;
-    let mut c = m.new_cache_with(KvCacheConfig::default())?;
+    let mut c = m.new_cache_with(KvCacheConfig {
+        store_dtype: Some(Dtype::F32),
+        ..Default::default()
+    })?;
     m.forward(&ids[..37], &mut c, true)?;
     let mut last = Vec::new();
     for (i, &t) in ids[37..].iter().enumerate() {
