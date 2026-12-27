@@ -68,6 +68,10 @@ The conversion is exactly `astype(store_dtype)` of the new rows: no arithmetic, 
 rounded rows are what the cache holds; the f32 rows are not kept. A grown buffer's padding rows
 are +0 in the store dtype (bit copies, as in the f32 cache); attention never reads them.
 
+MLA uses the same store dtype rule for its combined `c_kv` and `k_rope` latent rows. On the
+first append to a restored legacy F32 latent store under the BF16 default, the active prefix
+is rounded with the new rows and derived sparse metadata is rebuilt from the rounded store.
+
 ## Read: exact widening, f32 attention
 
 Every attention path reads a cached value with the exact widening of "Conversions"

@@ -113,11 +113,14 @@ template <typename Q, uint TILE>
     const uint span = (p.blocks + 127u) / 128u;
     const uint begin = min(tid * span, p.blocks), end = min(begin + span, p.blocks);
     for (uint b = begin; b < end; ++b) {
+        uint s[16];
+        #pragma unroll
+        for (uint w = 0; w < 16; ++w) s[w] = sketch[b * p.sketch_stride + w];
         uint best = 0;
         for (uint h = 0; h < count; ++h) {
             uint misses = 0;
             #pragma unroll
-            for (uint w = 0; w < 16; ++w) misses += popcount(signs[h][w] ^ sketch[b * p.sketch_stride + w]);
+            for (uint w = 0; w < 16; ++w) misses += popcount(signs[h][w] ^ s[w]);
             best = max(best, 512u - misses);
         }
         keys[b] = (best << 20u) | b;

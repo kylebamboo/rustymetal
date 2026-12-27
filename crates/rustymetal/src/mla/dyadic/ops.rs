@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::{CONTENT, MOMENT, PAGE, SINK, WIDTH, attention, route, splits, tile, tree};
 
-const MMA_TARGET_GROUPS: usize = 192;
+const MMA_TARGET_GROUPS: usize = 80;
 
 struct Shape {
     batch: usize,
@@ -101,9 +101,9 @@ impl Shape {
         pair: &str,
         kv_off: usize,
     ) -> Gather {
-        // Apple9+ is the static cutover for native 16-bit gather. The M3 Ultra
-        // scalar baseline at 6a9bccb254e5 was 46.21 ms/token of attention on
-        // GLM-4.7-Flash at 32K, k=32. That shape gets 34 splits and 102 groups.
+        // The M3 Ultra GLM-4.7-Flash 32K k=32 run at 279ecf0d1e86 measured
+        // 5.66 ms/token attention with 34 splits and 102 groups. Aim for
+        // one 80-core wave and one SIMD-group iteration in the merge (17 splits, 51 groups).
         let mma = caps.simdgroup_f16_f32
             && caps.simdgroup_bf16
             && matches!(pair, "f16" | "bf16" | "f32_f16" | "f32_bf16")
@@ -111,7 +111,7 @@ impl Shape {
             && self.kv_bs.is_multiple_of(8);
         if mma {
             let heads = self.heads.div_ceil(8);
-            let target = (MMA_TARGET_GROUPS / heads.saturating_mul(self.batch)).max(1);
+            let target = (MMA_TARGET_GROUPS / heads.saturating_mul(self.batch)).clamp(1, 32);
             let pages = self.k + 2;
             let splits = pages.div_ceil(pages.div_ceil(target));
             Gather { name: format!("t1_mla_dyadic_mm_{pair}"), heads, splits, threads: 288 }
@@ -362,7 +362,7 @@ mod tests {
         for pair in ["f16", "bf16", "f32_f16", "f32_bf16"] {
             let g = shape.gather(apple9, pair, 16);
             assert_eq!(g.name, format!("t1_mla_dyadic_mm_{pair}"));
-            assert_eq!((g.heads, g.splits, g.threads), (3, 34, 288));
+            assert_eq!((g.heads, g.splits, g.threads), (3, 17, 288));
             for (caps, kv) in [(pre_apple9, 0), (apple9, 4)] {
                 let g = shape.gather(caps, pair, kv);
                 assert_eq!(g.name, format!("t1_mla_dyadic_attn_{pair}"));
@@ -382,9 +382,13 @@ mod tests {
         shape.k = 32;
         shape.heads = 128;
         let g = shape.gather(apple9, "bf16", 0);
-        assert_eq!((g.heads, g.splits), (16, 12));
+        assert_eq!((g.heads, g.splits), (16, 5));
         shape.batch = 16;
         assert_eq!(shape.gather(apple9, "bf16", 0).splits, 1);
+        shape.batch = 1;
+        shape.heads = 8;
+        shape.k = 62;
+        assert_eq!(shape.gather(apple9, "bf16", 0).splits, 32);
     }
 
     #[test]

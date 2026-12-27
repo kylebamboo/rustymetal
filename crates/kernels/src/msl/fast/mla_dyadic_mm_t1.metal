@@ -1,9 +1,18 @@
 // Eight query heads, one SIMD group per 64 channels. Virtual pages are scheduling units;
-// each eight-row slab is loaded once and its native 16-bit fragments feed both matrix products.
+// each sixteen-row slab loads two native eight-row tiles shared by both matrix products.
 template <ushort EXP>
 static inline bool t1_md_mm_finite(uint4 raw) {
     return !any((as_type<ushort4>(raw.xy) & EXP) == EXP) &&
            !any((as_type<ushort4>(raw.zw) & EXP) == EXP);
+}
+
+template <typename KVT>
+static inline void t1_md_mm_stage(
+    threadgroup KVT* kst, uint fm, uint piece, uint4 a, uint4 b
+) {
+    *reinterpret_cast<threadgroup uint4*>(kst + fm * 72u + piece * 8u) = a;
+    *reinterpret_cast<threadgroup uint4*>(kst + fm * 72u + piece * 8u + 32u) = b;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 template <typename QT, typename KVT, ushort EXP>
@@ -14,6 +23,7 @@ template <typename QT, typename KVT, ushort EXP>
     uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]]
 ) {
 #pragma METAL fp math_mode(safe)
+    constexpr uint BK = 16u, KT = 2u;
     threadgroup RxMlaDyadic p;
     if (group == 0 && lane == 0) p = params;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -31,8 +41,8 @@ template <typename QT, typename KVT, ushort EXP>
     const ulong row_step = ulong(p.splits) * 516ul;
 
     alignas(16) threadgroup KVT slab[9][8u * 72u];
-    alignas(16) threadgroup float scores[2][9][64];
-    alignas(16) threadgroup float probabilities[64];
+    alignas(16) threadgroup float scores[9][8u * BK];
+    alignas(16) threadgroup float probabilities[8u * BK];
     threadgroup float alpha[8];
     threadgroup uint poisoned[9];
     threadgroup KVT* kst = slab[group];
@@ -67,46 +77,57 @@ template <typename QT, typename KVT, ushort EXP>
         const bool is_anchor = page == 0 || page == pages - 1u;
         const uint base = page == 0 ? 0u : (page == pages - 1u ? tail : MD_SINK + ids[page - 1u] * MD_PAGE);
         const uint count = page == 0 ? MD_SINK : (page == pages - 1u ? p.rows - tail : MD_PAGE);
-        for (uint start = 0; start < count; start += 8u) {
-            const uint nvalid = min(8u, count - start);
-            uint4 a = 0, b = 0;
-            if (fm < nvalid) {
-                device const KVT* at = kv + ulong(base + start + fm) * MD_WIDTH + piece * 8u;
-                a = *reinterpret_cast<device const uint4*>(at);
-                b = *reinterpret_cast<device const uint4*>(at + 32u);
-                if (!t1_md_mm_finite<EXP>(a) || !t1_md_mm_finite<EXP>(b)) {
-                    bad_heads |= 0xffu;
-                    a = b = 0;
+        for (uint start = 0; start < count; start += BK) {
+            const uint nvalid = min(BK, count - start);
+            uint4 raw[KT][2];
+            #pragma unroll
+            for (uint kt = 0; kt < KT; ++kt) {
+                raw[kt][0] = raw[kt][1] = 0;
+                const uint key = kt * 8u + fm;
+                if (key < nvalid) {
+                    device const KVT* at = kv + ulong(base + start + key) * MD_WIDTH + piece * 8u;
+                    const uint4 a = *reinterpret_cast<device const uint4*>(at);
+                    const uint4 b = *reinterpret_cast<device const uint4*>(at + 32u);
+                    if (t1_md_mm_finite<EXP>(a) && t1_md_mm_finite<EXP>(b)) {
+                        raw[kt][0] = a;
+                        raw[kt][1] = b;
+                    } else {
+                        bad_heads |= 0xffu;
+                    }
                 }
             }
-            *reinterpret_cast<threadgroup uint4*>(kst + fm * 72u + piece * 8u) = a;
-            *reinterpret_cast<threadgroup uint4*>(kst + fm * 72u + piece * 8u + 32u) = b;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
 
-            simdgroup_matrix<KVT, 8, 8> k[8];
+            // Finish QK with tile zero resident in kst, so only tile one is
+            // still live in registers across softmax. PV consumes rows in order.
             #pragma unroll
-            for (uint j = 0; j < 8; ++j) simdgroup_load(k[j], kst + j * 8u, 72u);
-            simdgroup_float8x8 s0 = zero, s1 = zero;
-            #pragma unroll
-            for (uint j = 0; j < 8; j += 2) {
-                simdgroup_multiply_accumulate(s0, k[j], qt[j], s0);
-                simdgroup_multiply_accumulate(s1, k[j + 1], qt[j + 1], s1);
+            for (uint tile = KT; tile > 0; --tile) {
+                const uint kt = tile - 1u;
+                if (kt * 8u >= nvalid) continue;
+                t1_md_mm_stage(kst, fm, piece, raw[kt][0], raw[kt][1]);
+                simdgroup_float8x8 s0 = zero, s1 = zero;
+                #pragma unroll
+                for (uint j = 0; j < 8; j += 2) {
+                    simdgroup_matrix<KVT, 8, 8> k;
+                    simdgroup_load(k, kst + j * 8u, 72u);
+                    simdgroup_multiply_accumulate(s0, k, qt[j], s0);
+                    simdgroup_load(k, kst + (j + 1u) * 8u, 72u);
+                    simdgroup_multiply_accumulate(s1, k, qt[j + 1], s1);
+                }
+                if (kt > 0u) simdgroup_barrier(mem_flags::mem_threadgroup);
+                s0.thread_elements()[0] += s1.thread_elements()[0];
+                s0.thread_elements()[1] += s1.thread_elements()[1];
+                simdgroup_store(s0, scores[group] + kt * 8u, BK, ulong2(0, 0), true);
             }
-            simdgroup_store(s0, scores[0][group], 8u, ulong2(0, 0), true);
-            simdgroup_store(s1, scores[1][group], 8u, ulong2(0, 0), true);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (group < 8u) {
                 const bool valid = group < heads && lane < nvalid;
                 float score = t1_md_empty_peak();
                 if (valid) {
-                    float sum0 = 0.0f, sum1 = 0.0f;
+                    float sum = 0.0f;
                     #pragma unroll
-                    for (uint sg = 0; sg < 9; ++sg) {
-                        sum0 += scores[0][sg][group * 8u + lane];
-                        sum1 += scores[1][sg][group * 8u + lane];
-                    }
-                    score = (sum0 + sum1) * p.scale;
+                    for (uint sg = 0; sg < 9; ++sg) sum += scores[sg][group * BK + lane];
+                    score = sum * p.scale;
                     if (!t1_md_finite(score)) {
                         bad_heads |= 1u << group;
                         score = t1_md_empty_peak();
@@ -119,27 +140,36 @@ template <typename QT, typename KVT, ushort EXP>
                 const float prob = t1_md_finite(score) ? t1_md_decay(next_peak - score) : 0.0f;
                 weight = fma(weight, retain, simd_sum(prob));
                 peak = next_peak;
-                if (lane < 8u) probabilities[group * 8u + lane] = prob;
+                if (lane < BK) probabilities[group * BK + lane] = prob;
                 if (lane == 0) alpha[group] = retain;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (group < 8u) {
-                simdgroup_float8x8 probs;
-                simdgroup_load(probs, probabilities, 8u);
                 const float retain = alpha[fm];
                 const bool rescale = simd_any(retain != 1.0f);
                 #pragma unroll
-                for (uint j = 0; j < 8; ++j) {
-                    // Scale each head directly so an overflowing head cannot contaminate its neighbors.
-                    if (rescale) {
-                        out[j].thread_elements()[0] *= retain;
-                        out[j].thread_elements()[1] *= retain;
+                for (uint kt = 0; kt < KT; ++kt) {
+                    if (kt * 8u >= nvalid) continue;
+                    simdgroup_float8x8 probs;
+                    simdgroup_load(probs, probabilities + kt * 8u, BK);
+                    if (kt > 0u) t1_md_mm_stage(kst, fm, piece, raw[kt][0], raw[kt][1]);
+                    #pragma unroll
+                    for (uint j = 0; j < 8; ++j) {
+                        simdgroup_matrix<KVT, 8, 8> k;
+                        simdgroup_load(k, kst + j * 8u, 72u);
+                        // Rescale each head at its first PV use to avoid cross-head
+                        // contamination and keep the fold within the register budget.
+                        if (kt == 0u && rescale) {
+                            out[j].thread_elements()[0] *= retain;
+                            out[j].thread_elements()[1] *= retain;
+                        }
+                        simdgroup_multiply_accumulate(out[j], probs, k, out[j]);
                     }
-                    simdgroup_multiply_accumulate(out[j], probs, k[j], out[j]);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // The next QK barrier orders the last probability reads before the next writes.
         }
     }
 

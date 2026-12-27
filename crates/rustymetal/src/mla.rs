@@ -519,7 +519,7 @@ impl crate::kvcache::KvCache {
         if h_kv != 1 {
             return Err(Error::InvalidArgument(format!("mla_append: expected H_kv=1, got {h_kv}")));
         }
-        let store_dt = self.config().store_dtype.unwrap_or_else(|| z_new.dtype());
+        let store_dt = self.config().store_dt(z_new.dtype());
         let z = if z_new.dtype() != store_dt {
             z_new.try_astype(store_dt)?
         } else {
@@ -536,14 +536,16 @@ impl crate::kvcache::KvCache {
             // after `KvGraphUndo` drops). Matching `buf.shape()[2] == target` keeps normal decode
             // on `WriteSlice` while `KvGraphUndo` is live, and shrinks oversized shared prefixes
             // (`buf.shape()[2] > target && buf.is_shared_storage()`) down to `target` on fork.
-            Some(buf) if buf.shape()[2] >= end && (buf.shape()[2] == target || !buf.is_shared_storage()) => {
+            Some(buf) if buf.dtype() == store_dt && buf.shape()[2] >= end
+                && (buf.shape()[2] == target || !buf.is_shared_storage()) => {
                 Array::try_write_slice(buf, &z, 2, off)?
             }
             Some(buf) => {
                 let cap = next_mla_cap(buf.shape()[2], want);
                 let mut parts: Vec<Array> = Vec::with_capacity(3);
                 if off > 0 {
-                    parts.push(buf.try_slice(2, 0, off)?);
+                    // Persisted default MLA prefixes from before the BF16 fix can still be F32.
+                    parts.push(buf.try_slice(2, 0, off)?.try_astype(store_dt)?);
                 }
                 parts.push(z);
                 if cap > end {

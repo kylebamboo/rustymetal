@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::array::NodeIds;
+use crate::kvcache::store::DEFAULT_F32_STORE;
 use crate::kvcache::{DyadicSparseConfig, KvCache, KvCacheConfig};
 use crate::{Device, Result};
 use kernels::metal::MTLSize;
@@ -262,6 +263,55 @@ fn mla_dyadic_residual_mass_and_extreme_summary_score_remain_finite() -> Result<
 }
 
 #[test]
+fn mla_append_defaults_f32_latents_to_bf16_and_honors_explicit_f32() -> Result<()> {
+    let input = [1.001, -2.003];
+    for device in [Device::Cpu, Device::Gpu] {
+        let latent = Array::from_slice(&input, &[1, 1, 1, 2], device)?;
+        let f32_cache = KvCache::new_mla_cache(1, KvCacheConfig { store_dtype: Some(Dtype::F32), ..Default::default() });
+        let (_, legacy_store) = f32_cache.mla_append(0, &latent)?;
+        for (store_dtype, expected) in [(Some(Dtype::F32), Dtype::F32), (None, DEFAULT_F32_STORE)] {
+            let mut cache = KvCache::new_mla_cache(1, KvCacheConfig { store_dtype, ..Default::default() });
+            let (active, store) = cache.mla_append(0, &latent)?;
+            let bits = input.map(|v| expected.store(v));
+            assert_eq!(active.dtype(), expected);
+            assert_eq!(store.dtype(), expected);
+            assert_eq!(active.to_bits()?, bits);
+            // Seed the default cache with the F32 prefix produced by the legacy default.
+            cache.commit_mla(vec![Some(legacy_store.clone())], 1)?;
+            let (active, store) = cache.mla_append(0, &latent)?;
+            assert_eq!(store.dtype(), expected);
+            assert_eq!(active.to_bits()?, bits.repeat(2));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_legacy_f32_prefix_rebuilds_from_bf16_rows() -> Result<()> {
+    let cfg = KvCacheConfig { dyadic_sparse: Some(DyadicSparseConfig::new(1)), ..Default::default() };
+    let rows = SINK + 3 * PAGE;
+    let latents = values((rows + 1) * WIDTH, 307);
+    let queries = values(8 * WIDTH, 342);
+    for dev in [Device::Cpu, Device::Gpu] {
+        let latent = Array::from_slice(&latents, &[1, 1, rows + 1, WIDTH], dev)?;
+        let q = Array::from_slice(&queries, &[1, 8, 1, WIDTH], dev)?;
+        let prefix = latent.try_slice(2, 0, rows)?;
+        let token = latent.try_slice(2, rows, rows + 1)?;
+        let run = |store_dtype| -> Result<Vec<u32>> {
+            let producer = KvCache::new_mla_cache(1, KvCacheConfig { store_dtype, ..cfg });
+            let (_, stored) = producer.mla_append(0, &prefix)?;
+            let mut cache = KvCache::new_mla_cache(1, cfg);
+            cache.commit_mla(vec![Some(stored)], rows)?;
+            let (active, updated) = cache.mla_append(0, &token)?;
+            assert_eq!(active.dtype(), Dtype::BF16);
+            cache.mla_sparse_step(0, &q, (&active, &updated), 0.125, &ROT)?.unwrap().to_bits()
+        };
+        assert_eq!(run(Some(Dtype::F32))?, run(None)?, "{dev:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn mla_dyadic_seals_prefill_and_decode_across_tree_growth_and_reset() -> Result<()> {
     let mut cache = KvCache::new_mla_cache(
         1,
@@ -272,6 +322,7 @@ fn mla_dyadic_seals_prefill_and_decode_across_tree_growth_and_reset() -> Result<
     let data = values(rows * WIDTH, 456);
     let gpu_kv = Array::from_slice(&data, &[1, 1, rows, WIDTH], Device::Gpu)?;
     let cpu_kv = Array::from_slice(&data, &[1, 1, rows, WIDTH], Device::Cpu)?;
+    let stored_kv = cpu_kv.try_astype(DEFAULT_F32_STORE)?;
     // The first prefill closes two pages. The next chunk grows the backing and
     // copies the old tree. Decode closes the fourth page, merging two levels.
     let stops = [SINK + 2 * PAGE, rows - 2, rows - 1, rows];
@@ -299,7 +350,7 @@ fn mla_dyadic_seals_prefill_and_decode_across_tree_growth_and_reset() -> Result<
             states[&0].gpu.as_ref().unwrap()[0].clone()
         };
         assert!(packed.is_evaluated(), "page seal must be part of the forward graph");
-        let cpu_meta = metadata(&cpu_kv, blocks, &ROT)?;
+        let cpu_meta = metadata(&stored_kv, blocks, &ROT)?;
         let sketches = cpu_meta[0].to_bits()?;
         let bits = packed.to_bits()?;
         for (block, sketch) in sketches.as_chunks::<{ route::WORDS }>().0.iter().enumerate() {

@@ -114,14 +114,16 @@ impl KvCache {
         let old = self
             .mla_store(layer)
             .ok_or_else(|| Error::Internal("dyadic sparse MLA missing latent prefix".into()))?;
+        let dtype_changed = old.dtype() != active.dtype();
         let id = NodeIds::of([old]);
         let mut states = self.mla_sparse.lock().unwrap_or_else(|poison| poison.into_inner());
         let state = states.entry(layer).or_insert_with(|| empty_layer(id.clone(), b));
-        if id != state.source || blocks < state.blocks || b != state.forest.len() {
+        if id != state.source || blocks < state.blocks || b != state.forest.len() || dtype_changed {
             *state = empty_layer(id, b);
         }
         if state.uploaded.is_none() || state.blocks != blocks {
-            tree::refresh_cpu(state, old, blocks, layer, rotary)?;
+            let prefix = if dtype_changed { active } else { old };
+            tree::refresh_cpu(state, prefix, blocks, layer, rotary)?;
         }
         let metadata = state
             .uploaded
@@ -150,10 +152,12 @@ impl KvCache {
             return Err(Error::Unsupported("dyadic sparse MLA exceeds 65535 middle blocks".into()));
         }
         let capacity = (updated.shape()[2].saturating_sub(SINK) / PAGE).clamp(blocks, MAX_BLOCKS);
-        let source = NodeIds::of(self.mla_store(layer));
+        let old = self.mla_store(layer);
+        let source = NodeIds::of(old);
         let mut states = self.mla_sparse.lock().unwrap_or_else(|poison| poison.into_inner());
         let state = states.entry(layer).or_insert_with(|| empty_layer(source.clone(), batch));
-        if state.source != source || state.blocks > blocks || state.forest.len() != batch {
+        if state.source != source || state.blocks > blocks || state.forest.len() != batch
+            || old.is_some_and(|old| old.dtype() != active.dtype()) {
             *state = empty_layer(source, batch);
         }
         let changed = state.blocks != blocks;
