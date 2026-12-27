@@ -414,10 +414,14 @@ pub(crate) fn validate_router_entry_conflicts(entry: &ModelEntryConfig, idx: usi
         )));
     }
     if entry.serve.draft_head.is_some() {
-        return Err(Error::InvalidArgument(format!("models[{idx}]: {FUSE_DRAFT_HEAD_ERR}")));
+        return Err(Error::InvalidArgument(format!(
+            "models[{idx}]: \"fuse_adapter\" cannot be combined with \"draft_head\""
+        )));
     }
     if entry.serve.autotune || entry.serve.recalibrate {
-        return Err(Error::InvalidArgument(format!("models[{idx}]: {FUSE_AUTOTUNE_ERR}")));
+        return Err(Error::InvalidArgument(format!(
+            "models[{idx}]: \"fuse_adapter\" cannot be combined with \"autotune\" or \"recalibrate\""
+        )));
     }
     if entry.f32_residual {
         return Err(Error::InvalidArgument(format!(

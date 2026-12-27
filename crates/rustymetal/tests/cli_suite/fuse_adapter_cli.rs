@@ -282,15 +282,15 @@ fn models_config_matrix() {
         ),
         (
             r#"{"models":[{"path":"/tmp/m","fuse_adapter":"/a","draft_head":"/tmp/h.gguf"}]}"#.to_string(),
-            "models[0]: --fuse-adapter cannot be combined with --draft-head",
+            r#"models[0]: "fuse_adapter" cannot be combined with "draft_head""#,
         ),
         (
             r#"{"models":[{"path":"/tmp/m","fuse_adapter":"/a","autotune":true}]}"#.to_string(),
-            "models[0]: --fuse-adapter cannot be combined with --autotune or --recalibrate",
+            r#"models[0]: "fuse_adapter" cannot be combined with "autotune" or "recalibrate""#,
         ),
         (
             r#"{"models":[{"path":"/tmp/m","fuse_adapter":"/a","recalibrate":true}]}"#.to_string(),
-            "models[0]: --fuse-adapter cannot be combined with --autotune or --recalibrate",
+            r#"models[0]: "fuse_adapter" cannot be combined with "autotune" or "recalibrate""#,
         ),
         (
             format!(
