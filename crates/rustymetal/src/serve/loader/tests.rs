@@ -221,9 +221,9 @@ fn lowrank_lora_mutex_and_persist_cache_key_folding() -> Result<()> {
         lora: vec![LoraSpec { path: "/tmp/ignored".into(), scale: 1.0 }],
         ..Default::default()
     });
-    let p0 = persist_for(&entry, None, Some(&tag_0));
-    let ph = persist_for(&entry, None, Some(&tag_half));
-    let pb = persist_for(&entry, None, Some(&tag_b));
+    let p0 = persist_for(&entry, None, None, Some(&tag_0));
+    let ph = persist_for(&entry, None, None, Some(&tag_half));
+    let pb = persist_for(&entry, None, None, Some(&tag_b));
     assert!(p0.model_id.ends_with(&tag_0), "{}", p0.model_id);
     assert_ne!(p0.model_id, ph.model_id);
     assert_ne!(ph.model_id, pb.model_id);
@@ -261,8 +261,8 @@ fn mtp_model_estimate_and_persist_identity() -> Result<()> {
         + crate::nemochonk::mtp_sidecar::NEMO_MTP_KV_BYTES_PER_TOKEN * 128 * 2;
     assert_eq!(mtp_bytes - base_bytes, expected_delta);
 
-    let p_base = persist_for(&base_cfg, None, None);
-    let p_mtp = persist_for(&mtp_cfg, None, None);
+    let p_base = persist_for(&base_cfg, None, None, None);
+    let p_mtp = persist_for(&mtp_cfg, None, None, None);
     let expected_suffix = format!("+mtp:{}", super::super::slot_store::file_identity(&sidecar));
     assert_eq!(p_mtp.model_id, format!("{}{expected_suffix}", p_base.model_id));
     Ok(())
@@ -278,10 +278,10 @@ fn persist_for_includes_loop_passes_without_duplication() {
         Some(trunk),
         ServeConfig { loop_passes: Some(2), ..ServeConfig::default() },
     );
-    let p_base = persist_for(&base_cfg, None, None);
-    let p_loop = persist_for(&loop_cfg, None, None);
+    let p_base = persist_for(&base_cfg, None, None, None);
+    let p_loop = persist_for(&loop_cfg, None, None, None);
     assert_eq!(p_loop.model_id, format!("{};loop_passes=2", p_base.model_id));
     let mut pretagged = loop_cfg.clone();
     pretagged.serve.persist.model_id = p_loop.model_id.clone();
-    assert_eq!(persist_for(&pretagged, None, None).model_id, p_loop.model_id);
+    assert_eq!(persist_for(&pretagged, None, None, None).model_id, p_loop.model_id);
 }
