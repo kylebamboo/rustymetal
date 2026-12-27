@@ -18,6 +18,7 @@ mod extent_s2a_compat;
 mod extent_s2a_guards;
 mod extent_s2a_t1_dx;
 mod extent_s2b_compact;
+mod extent_s2b_compact_adversarial;
 mod lora;
 mod lora_gguf;
 mod model;

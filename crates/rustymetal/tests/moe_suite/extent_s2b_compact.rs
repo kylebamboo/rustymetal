@@ -72,7 +72,7 @@ fn encode_expert_vals(v: &[f32], ty: GgmlType) -> Vec<u8> {
 
 /// Write a valid `.extent.gguf` targeting `layers` (`D=32, I=32`) for synthetic `lfm2moe` or `gemma4`.
 #[allow(clippy::too_many_arguments)]
-fn write_synth_extent(
+pub(super) fn write_synth_extent(
     path: &Path,
     id: &str,
     core_arch: &str,
