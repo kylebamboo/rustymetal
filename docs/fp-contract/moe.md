@@ -161,17 +161,19 @@ path.
   `rows <= 48 && rows * 4 < E`) on direct unbucketed QMV (`t1_moe_gguf_{q40,q4k,qmv}[_act]`) with
   `bucket_spec == None`, avoiding bucket-sort and indirect-dispatch overhead. Under
   `use_fast_bucketed_moe` (with `k > 0` and a T1-supported GGUF format):
-  - `Prim::FastGatherGgufAct` requires `k % 32 == 0` for the Fast path and emits `bm = 16` (`gx = [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)]`)
-    and dispatches `t1_moe_gguf_mm16_act` iff `rows > E * 4 && simdgroup_f16_f32`, else
-    `t1_moe_gguf_bucket_qmv_act` (`rows <= E * 4` or `!simdgroup_f16_f32`; `IQ1_S`/`IQ1_M` and
-    `TQ1_0`/`TQ2_0` cap bucketed gate/up QMV at `ROW_CHUNK = 2` in `moe_bucket_qmv_t1.metal` for
-    zero lane-register spills).
-  - `Prim::FastGatherGgufMatmul` emits `bm = 16` for `rows <= E * 32` (sharing one `bm = 16`
-    `moe_bucket` with `FastGatherGgufAct`; dispatching `t1_moe_gguf_bucket_qmv` when
-    `rows <= E * 4 && k % 32 == 0`, else `t1_moe_gguf_mm16` under `simdgroup_f16_f32`), `bm = 32`
-    (`t1_moe_gguf_mm32`) for `E * 32 < rows <= E * 256`, and `bm = 64` (`t1_moe_gguf_mm64`) for
-    `rows > E * 256`. Without `simdgroup_f16_f32`, the bucketed Fast path requires both
-    `rows <= E * 4` and `k % 32 == 0`. Other bucketed gathers fall back to T2
+  - `Prim::FastGatherGgufAct` requires `k % 32 == 0` for the Fast path and emits `bm = 16` (`gx = [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)]`).
+    With `simdgroup_f16_f32`, it routes through the zero-sync dual-bucket partitioner below
+    (`t1_moe_gguf_bucket_qmv_act` for cold experts `0 < m_exp < m_cross`, `t1_m5_moe_fp4_mm32_act` or
+    `t1_moe_gguf_mm16_act` for heavy experts `m_exp >= m_cross`); without `simdgroup_f16_f32`, it uses single-bucket
+    `moe_bucket` with `t1_moe_gguf_bucket_qmv_act` (`IQ1_S`/`IQ1_M` and `TQ1_0`/`TQ2_0` cap bucketed gate/up QMV at
+    `ROW_CHUNK = 2` in `moe_bucket_qmv_t1.metal` for zero lane-register spills).
+  - `Prim::FastGatherGgufMatmul` (and `Prim::FastGatherGgufClampedRelu2` with `k % 32 == 0`) emits `bm = 16` for
+    `rows <= E * 32` (sharing one `bm = 16` partition/bucket scratch with `FastGatherGgufAct`), `bm = 32` for
+    `E * 32 < rows <= E * 256`, and `bm = 64` for `rows > E * 256`. With `simdgroup_f16_f32` and `k % 32 == 0`,
+    bucketed calls take the dual-bucket partitioner below (`t1_moe_gguf_bucket_qmv` for cold tail + `t1_m5_moe_fp4_mm32`
+    or `t1_moe_gguf_{mm16,mm32,mm64}` for hot heavy); when `!simdgroup_f16_f32` (`rows <= E * 4 && k % 32 == 0`) or
+    when `k % 32 != 0` on `FastGatherGgufMatmul` with `simdgroup_f16_f32`, they use single-bucket `moe_bucket`
+    (`t1_moe_gguf_bucket_qmv` or `t1_moe_gguf_{mm16,mm32,mm64}`). Other bucketed gathers fall back to T2
     (`bm = 32` or `64`).
 - GPU eval captures one T1 threshold tuple before dispatch planning. Scratch allocation,
   the bucket producer, and all consumers use its MoE cutoff and tile selection throughout
@@ -298,7 +300,8 @@ for `ExecMode::Fast` (`T1`) GGUF MoE ops while leaving `ExecMode::Exact` (`T2`),
   Stays on zero-overhead direct `t1_moe_gguf_{q40,q4k,qmv}[_act]` with `0` partition or indirect-buffer overhead.
 - **Zero-sync dual-bucket indirect path (`Prim::FastGatherGgufMatmul`, `Prim::FastGatherGgufClampedRelu2`,
   `Prim::FastGatherGgufAct` with `simdgroup_f16_f32` and `K % 32 == 0`):**
-  1. One shared `t1_moe_route_partition_sram` (`E <= 512`, `18.1 KiB` SRAM, 0 atomics) or device-memory
+  1. One shared `t1_moe_route_partition_sram` (`E <= 512`, `18,500 B` / `18.1 KiB` static SRAM, 0 atomics, WAR-free
+     `simd_shuffle` exclusive scan and `ulong` `idx` indexing) or device-memory
      `t1_moe_route_partition` (`E > 512`) dispatch compacts active experts in deterministic ascending bucket & row order
      into:
      - **Tail view** (`0 < m_exp < m_cross`, 1 item per cold expert) + `tail_indirect_args[4]` (`(0, 0, 0)` when empty),
@@ -306,20 +309,24 @@ for `ExecMode::Fast` (`T1`) GGUF MoE ops while leaving `ExecMode::Exact` (`T2`),
   2. In the **same `MTLComputeCommandEncoder`** (`0` CPU readback, `0` CB splits):
      - Tail dispatches `t1_moe_gguf_bucket_qmv[_act]` via `tail_indirect_args` (no-op when `tail == 0`).
      - Heavy dispatches `t1_m5_moe_fp4_mm32[_act]` (when `Domain::FastM5Tensor` is active on `MXFP4` / `NVFP4` / `Q2_0` /
-       `TQ1_0` / `TQ2_0` with `P.aux == 0` for plain or `P.aux <= 1` for fused SwiGLU/GeGLU) or tiled
-       `t1_moe_gguf_{mm16,mm32,mm64}` / `t1_moe_gguf_mm16_act` via `heavy_indirect_args` (no-op when `heavy == 0`).
+       `TQ1_0` / `TQ2_0` with `K >= 32`, `K % block_elems == 0`, `N, K <= i32::MAX`, non-aliasing output `Y`, and
+       `P.aux == 0` for plain — declining `FastGatherGgufClampedRelu2` `P.aux == 2` to tiled QMM — or `P.aux <= 1` for
+       fused SwiGLU/GeGLU) or tiled `t1_moe_gguf_{mm16,mm32,mm64}` / `t1_moe_gguf_mm16_act` via `heavy_indirect_args`
+       (no-op when `heavy == 0`).
   3. Multiple projections sharing the same `idx` (e.g. `gate+up` `FastGatherGgufAct` and `down` `FastGatherGgufMatmul`)
      reuse one shared partition buffer via `eval`'s `moe_buckets` cache keyed on `(idx, idx_off, rows, E, bm, m_cross)`.
 - **M5 `W4A16` FP4/ternary `matmul2d` semantics (`m5_fp4_mm_t1.metal`):**
   - Strictly inside lazy `Domain::FastM5Tensor` (`#if __METAL_VERSION__ >= 400`, `LanguageVersion::V4_0`, `MathMode::Safe`,
     `<= 8.5 KiB` static SRAM `<= 12 KiB` cap, F32 `cooperative_tensor<float>` accumulator, `0 B` extra epilogue SRAM,
-    `ulong` pointer arithmetic).
+    `ulong` pointer arithmetic, single unified `matmul2d` op selected via `Pol::PER_TILE_E8M0`).
   - `MXFP4`: FTZ-safe branchless `half2` `2^-15`-scaled E2M1 bit-pack (preserving `0x0200` `±0.5` under `MathMode::Safe`)
     with per-`BK = 32` FP32 `E8M0` scale guard (`e <= 240`, `241..254`, `255`, `K = 2880` safe).
   - `NVFP4`: widen-before-multiply `half2 -> float2` with per-16 `UE4M3` scale into normal `half` range and hoisted
     post-`matmul2d` FP32 `row_s2` scaling.
   - `Q2_0` (`BLK = 64`), `TQ1_0` / `TQ2_0` (`BLK = 256`): branchless ternary 2-bit unpack into `half4` × 4.
   - OOB experts (`e >= P.e`) write canonical quiet NaN (`0x7fc00000` / `0x7e00` / `0x7fc0`) before weight loads.
+  - `spillcheck` audits `t1_moe_route_partition_sram`, `t1_moe_route_partition`, and all 45 Phase-2 `t1_m5_*fp4*`
+    pipelines on `metal4_tensor` hosts (`crates/kernels/src/bin/spillcheck.rs`).
 - **Tolerances & determinism:**
   - `0-ULP` (`to_bits()`) repeat bit-identity across 5 runs for fixed `(caps, T1Thresholds)` across mixed, `100%`-tail,
     and `100%`-heavy indirect grids.

@@ -571,8 +571,10 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
     and 4 MiB scratch limits.
 
     Without split-K, the tiled path first checks `Domain::FastM5Tensor` (`try_encode_gguf_gpu`)
-    when active on eligible `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, and `Q8_0` shapes (`M >= 32`,
-    `N >= 1`, `K >= 32`, `K % 32 == 0`, contiguous non-aliasing `C`, `i32`-tile-stride-safe;
+    when active: Phase-1 `t1_m5_gguf_mm64_*` on eligible `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, and `Q8_0`
+    shapes (`M >= 32`, `N >= 1`, `K >= 32`, `K % 32 == 0`, contiguous non-aliasing `C`, `i32`-tile-stride-safe),
+    and Phase-2 `t1_m5_fp4_mm32_*` (`eval/fast_m5_moe.rs`) on eligible `MXFP4`, `NVFP4`, `Q2_0`, `TQ1_0`, and `TQ2_0`
+    shapes (`M >= 16`, `N >= 1`, `K >= 32`, `K % block_elems == 0`, contiguous non-aliasing `C`, `i32`-tile-stride-safe;
     [Apple M5 Metal 4.0 backend](../FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact)).
     Otherwise, it selects `t1_gguf_mm16` for `M <= 16`. For `M > 16`,
     it selects `t1_gguf_mm32` when `M < t1_gemm_mm64_min_m` or when the output dtype is

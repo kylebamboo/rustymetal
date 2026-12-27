@@ -7,6 +7,12 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Zero-sync dual-bucket MoE `QMV <-> QMM` crossover and Phase 2 Apple M5 `W4A16` FP4/ternary `matmul2d` (`moe_route_partition_t1.metal`, `m5_fp4_mm_t1.metal`, `moe/crossover.rs`, `eval/fast_m5_moe.rs`):
+  - Adds single-encoder deterministic GPU route partitioning (`t1_moe_route_partition_sram` for `E <= 512` in `18,500 B` static SRAM with 0 atomics and WAR-free `simd_shuffle` scan + `t1_moe_route_partition` device fallback for `E > 512`, `0` CPU readback) splitting bucketed Fast GGUF MoE experts into indirect tail QMV (`0 < m_exp < m_cross`) and heavy tiled QMM / M5 `matmul2d` (`m_exp >= m_cross`) buckets with `(0, 0, 0)` empty indirect grids, driven by static deterministic `m_cross` (`4` on Apple10 with M5 tensor ops active, `8` on Apple7..Apple9, or explicit `T1Thresholds::t1_moe_mm_min_rows`).
+  - Extends lazy `Domain::FastM5Tensor` (`LanguageVersion::V4_0`, `MathMode::Safe`, `<= 8.5 KiB` static SRAM, unified `matmul2d` op, `0 B` extra epilogue SRAM, `ulong` pointer offsets) with 45 Phase-2 pipelines across `MXFP4`, `NVFP4`, `Q2_0`, `TQ1_0`, and `TQ2_0` for dense prefill (`M >= 16`, `t1_m5_fp4_mm32_*`) and dual-bucket heavy grouped MoE (`t1_m5_moe_fp4_mm32[_act]_*`, plain `32 × 64` and fused SwiGLU/GeGLU `32 × 32`), registered in `domains.rs` and `spillcheck.rs`.
+    [MoE dual-bucket contract](docs/fp-contract/moe.md#zero-sync-dual-bucket-moe-qmv--qmm-crossover-and-m5-w4a16-heavy-bucket-t1-only) ·
+    [FP contract](docs/FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact) ·
+    [Quantization contract](docs/fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill)
 - Cooperative step-boundary GPU yield, DPO auto ref-cache & 4-file resume, unified looped-span guards, `--loop-passes` clamping, in-training loop-depth trajectory gate, and stochastic early-pass auxiliary exit CE loss:
   - Adds `rustymetal::lora::yield_ctl` (`--yield-on-file PATH`, `--min-hold-secs N` default `300`, `exit 75` / `EX_TEMPFAIL`) across `lora-train`, `dpo-train`, and `full-train`, plus 4-file atomic checkpoint `--resume` / `--max-steps-this-run` / `--save-trainer-state` for `dpo-train` (`DpoTrainer::{save_checkpoint, from_checkpoint}`, `dpo_ref_meta.json`, `0-ULP` yield-resume parity).
   - Enables auto content-addressed DPO reference NLL caching by default on `--loss dpo` (`<out>/ref_nlls_<data_sha16>_<ref_sha16>.safetensors`, opt out via `--no-ref-cache`) and adds the fail-closed SFT->DPO anchor guard (`check_dpo_init_adapter_anchor`, requiring `--ref-from-init-adapter` or `--allow-base-ref` when combining `--init-adapter` with `--loss dpo`).
@@ -47,6 +53,15 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     [Serving reference](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj) ·
     [Audio contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md) ·
     [CLI reference](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
+
+### Fixed
+
+- Fail closed on 1-D RoPE media (image and audio) caches under `serve --context-shift` (`kvcache/{mm,shift,persist,checkpoint,commit,rewind,shared_trunk}.rs`, `nn/model.rs`, `serve/{ctx_shift,openai,anthropic,ollama,responses}.rs`):
+  - Tracks `first_media_pos: Option<usize>` across `KvCache` forwards, checkpoints, prefix snapshots, shared-trunk imports, and `TurnCheckpoint` / `ReplayAnchor` captures (`O(1)` cleanup in `mm_trim` when rewound to `len <= first_media_pos`), refusing both `KvCache::shift_context` and `KvCache::write_state` via `has_media_rows()`.
+  - Rejects over-long media prompts before `fit_prompt` truncation (HTTP `400`, zero truncation stderr log), caps admitted media `max_new` to `ctx_size - prompt_len`, and skips media slots silently in `shift_full_slots` while keeping text-only shifting and `ExecMode::Exact` media prefill/decode unchanged.
+    [KV persistence & context shift](docs/SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) ·
+    [KV contract](docs/fp-contract/kvcache.md) ·
+    [Audio contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md)
 
 ## [0.5.2] - 2026-12-26
 

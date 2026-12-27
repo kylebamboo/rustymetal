@@ -150,9 +150,10 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`),
   and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
-- **Apple M5 Metal 4.0 T1 tensor-ops backend (`Domain::FastM5Tensor`, `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`):**
+- **Apple M5 Metal 4.0 T1 tensor-ops backend (`Domain::FastM5Tensor`, `m5_dense_matmul_t1.metal`, `m5_gguf_mm_t1.metal`, `m5_fp4_mm_t1.metal`):**
   Lazy Metal 4.0 (`LanguageVersion::V4_0`, `MathMode::Safe`, `precise = true`, `#pragma METAL fp math_mode(safe)`,
-  archive tag `|v4.0-m5-tensor-t1-s8|`) `mpp::tensor_ops::matmul2d` (`64 × 64`, `execution_simdgroups<4>`, 128 threads/TG,
+  archive tag `|v4.0-m5-tensor-t1-s8|`) `mpp::tensor_ops::matmul2d` (`64 × 64` for dense / Phase-1 GGUF and `32 × 64` / `32 × 32`
+  for Phase-2 FP4/ternary dense & MoE, `execution_simdgroups<4>`, 128 threads/TG,
   `relaxed_precision = false`, `f32` accumulation) for `ExecMode::Fast` ONLY — zero impact on T2 `ExecMode::Exact` or M1–M4 compile cost.
   - *Activation precedence:* `RUSTYMETAL_NO_M5_TENSOR=1` (disabled, even on M5) > `RUSTYMETAL_FORCE_M5_TENSOR=1`
     (forced on whenever `ctx.caps.metal4` is true; fails closed on any pipeline error without silent fallback) >
@@ -178,24 +179,30 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
     outputs: `F32/F16 (1.5e-2, 5e-3)`, `BF16 (3.5e-2, 2.5e-2)`.
   - *FP4 / Ternary dense prefill & grouped MoE (`m5_fp4_mm_t1.metal`, `t1_m5_fp4_mm32_*`, `t1_m5_moe_fp4_mm32[_act]_*`):*
     extends lazy `Domain::FastM5Tensor` (`#if __METAL_VERSION__ >= 400`, `LanguageVersion::V4_0`, `MathMode::Safe`) to
-    `MXFP4`, `NVFP4`, `Q2_0`, `TQ1_0`, and `TQ2_0` for dense prefill (`M >= 16`, `N >= 1`, `K >= 32`, `K % block_elems == 0`,
-    `BM = 32, BN = 64, BK = 32`, `7,936 B <= 12 KiB` static SRAM) and dual-bucket heavy grouped MoE (`plain` `32 × 64` and
-    fused `gate + up + SwiGLU|GeGLU` `32 × 32`, `8,320 B <= 12 KiB` static SRAM, `0 B` extra epilogue SRAM via direct
-    `cooperative_tensor<float>` drain, `ulong` pointer offsets). `MXFP4` uses the FTZ-safe branchless `half2` `2^-15`-scaled
-    E2M1 bit-pack (preserving `0x0200` `±0.5` under `MathMode::Safe`) with per-K-tile FP32 `E8M0` scaling across
-    `e <= 240`, `241..254`, and `255` (`K = 2880` safe); `NVFP4` widens `half2 -> float2` before multiplying the per-16
-    `UE4M3` scale into normal `half` range and hoists `row_s2` to the post-`matmul2d` FP32 epilogue.
+    `MXFP4`, `NVFP4`, `Q2_0`, `TQ1_0`, and `TQ2_0` for dense prefill (evaluated on the single-dispatch tiled path after
+    split-K selection, for `M >= 16`, `N >= 1`, `K >= 32`, `K % block_elems == 0`, `M, N, K <= i32::MAX`, `batch >= 1`,
+    contiguous non-aliasing `C`, `i32`-tile-stride-safe, `BM = 32, BN = 64, BK = 32`, `7,936 B <= 12 KiB` static SRAM)
+    and dual-bucket heavy grouped MoE (`plain` `32 × 64` with `P.aux == 0` and fused `gate + up + SwiGLU|GeGLU` `32 × 32`
+    with `P.aux <= 1`, `8,320 B <= 12 KiB` static SRAM, `0 B` extra epilogue SRAM via direct `cooperative_tensor<float>`
+    drain, `ulong` pointer offsets, single unified `matmul2d` op selected via `Pol::PER_TILE_E8M0`). `MXFP4` uses the
+    FTZ-safe branchless `half2` `2^-15`-scaled E2M1 bit-pack (preserving `0x0200` `±0.5` under `MathMode::Safe`) with
+    per-K-tile FP32 `E8M0` scaling across `e <= 240`, `241..254`, and `255` (`K = 2880` safe); `NVFP4` widens
+    `half2 -> float2` before multiplying the per-16 `UE4M3` scale into normal `half` range and hoists `row_s2` to the
+    post-`matmul2d` FP32 epilogue.
   - *Repeat determinism & verification:* `0 ULP` (`to_bits()`) T0 repeat determinism on the same chip, OS, and dispatch
-    configuration across all 10 dense (`NN`/`NT` × 5 dtype pairs), 15 Phase-1 GGUF, and 45 Phase-2 FP4/ternary
-    specializations, NaN guard-band isolation, T2 Exact isolation, and guard checks verified in
-    `crates/rustymetal/tests/fast_m5_tensor.rs`.
+    configuration across all 10 dense (`NN`/`NT` × 5 dtype pairs), 15 Phase-1 GGUF, and Phase-2 FP4/ternary
+    specializations (15 dense `{F16, BF16, F32}` + 10 grouped MoE plain `{F16, F32}` 5× repeat & parity, 10 grouped MoE
+    SwiGLU/GeGLU `{F16, F32}` parity, and `<= 12 KiB` static SRAM across all 45 Phase-2 PSOs), NaN guard-band isolation,
+    T2 Exact isolation, and guard checks verified in `crates/rustymetal/tests/fast_m5_tensor.rs`; `spillcheck` audits all
+    45 Phase-2 PSOs on `metal4_tensor` hosts (`crates/kernels/src/bin/spillcheck.rs`).
 - **Fast dense GGUF `mm32` prefill (`gguf_mm_t1.metal`):** The `32 × 64` tile uses
   `BK = 32`, 128 threads, and 7,680 B of static threadgroup SRAM. Four simdgroups
   drain two `8 × 32` strips each through scratch that aliases the staging arrays.
   [GGUF `mm32` contract](fp-contract/quant.md#t1-dense-gguf-mm32-prefill)
 - **Fast dense GGUF `mm64` (`BK = 32`) and fused `mm64_act` prefill (`gguf_mm64_t1.metal`):**
   For eligible tiled Fast dense GGUF matmuls, split-K has first priority, followed by
-  `Domain::FastM5Tensor` (`t1_m5_gguf_mm64_*`) when active on eligible shapes. Otherwise, from
+  `Domain::FastM5Tensor` (`t1_m5_gguf_mm64_*` for `Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` at `M >= 32`, or
+  `t1_m5_fp4_mm32_*` for `MXFP4`/`NVFP4`/`Q2_0`/`TQ1_0`/`TQ2_0` at `M >= 16`) when active on eligible shapes. Otherwise, from
   `t1_gemm_mm64_min_m` rows (32 by default), the single-dispatch `simdgroup_matrix` path uses `mm32`
   for F16 or BF16 output with 1–512 batch-inclusive `64 × 64` tiles and `mm64`
   for the remaining shapes.
@@ -223,8 +230,11 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
 - **Fast MoE `mm16` / fused `mm16_act` & permuted combine prefill (`moe_mm16_t1.metal`, `moe_perm_t1.metal`):** Bucketed T1 GGUF MoE prefill
   (`rows >= t1_moe_mm_min_rows && (rows > 48 || rows.saturating_mul(4) >= E)`) stages activations
   and GGUF weights in `half` and accumulates `f32` across ascending `BK=32` slices. The standalone
-  GGUF tiled path uses `mm16` through `E * 32` rows, `mm32` through `E * 256` rows, and `mm64`
-  above that. The bucketed QMV path takes precedence through `E * 4` rows when `K % 32 == 0`. The fused kernel
+  GGUF tiled path selects tile height `mm16` through `E * 32` rows, `mm32` through `E * 256` rows, and `mm64`
+  above that. With `simdgroup_f16_f32` and `K % 32 == 0`, the dual-bucket partitioner above
+  (`t1_moe_route_partition[_sram]`) takes precedence for `FastGatherGgufMatmul`, `FastGatherGgufClampedRelu2`,
+  and `FastGatherGgufAct`; the single-bucket `rows <= E * 4` bucketed QMV path applies when `!simdgroup_f16_f32`
+  or on non-dual-bucket fused bias/OAI ops. The fused kernel
   activates the unrounded `f32` gate sum and multiplies it by the unrounded `f32` up sum before one
   vec4/scalar store. The standalone kernel keeps the `len < 4`
   register-dot path. For layer-level `SparseMoe` and `Gemma4MoeBranch` prefill (`M >= 16`, `rows > E * 4`,

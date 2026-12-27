@@ -125,7 +125,9 @@ paths) times one plus the configured draft depth capped by the head's maximum.
 The GEMM mm64 threshold uses `24`, `32`, `48`, and `64`. For GGUF
 the fused activation mm64 threshold uses the same candidates. The MoE bucket
 crossover `t1_moe_mm_min_rows` uses `4`, `8`, `16`, and `32` for eligible MoE
-shapes. The flash decode split-K target uses `128`, `256`, and `512`. The SLC
+shapes; when tuned away from the default `32`, it also sets the per-expert
+dual-bucket `QMV <-> QMM` crossover `m_cross` directly (otherwise `m_cross`
+defaults to `4` on Apple10/M5 with M5 tensor ops active and `8` on Apple7..Apple9). The flash decode split-K target uses `128`, `256`, and `512`. The SLC
 strip budget stays at zero.
 
 The harness tries eligible KV choices `none` and `tq4`, slots `1`, `2`, and `4`

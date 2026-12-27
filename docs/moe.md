@@ -114,9 +114,14 @@ up run as one node, `gather_gguf_qmatvec_swiglu` (both experts' rows over one st
 the stored values), and the routing after the router as two (`RouteTopK`, `RouteWeights`): 19 dispatches
 per MoE layer and token instead of 24, same bits (FP_CONTRACT.md "Mixture of experts", fused nodes).
 
-In Fast mode, eligible GGUF expert gathers use the bucketed `mm16`, `mm32`, and `mm64`
-schedules. Fused `mm16_act` activates the unrounded gate sum, multiplies by the unrounded up
-sum, and narrows the product once. Small batches can use unbucketed QMV. [Fast MoE prefill dispatch](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only)
+In Fast mode, eligible GGUF expert gathers with `simdgroup_f16_f32` and `K % 32 == 0` use
+the zero-sync dual-bucket route partitioner (`t1_moe_route_partition[_sram]`), dispatching
+cold experts (`0 < m_exp < m_cross`) to indirect bucketed QMV and hot experts (`m_exp >= m_cross`)
+to tiled `mm16`/`mm32`/`mm64` (or Apple10/M5 `W4A16` FP4/ternary `matmul2d` on `MXFP4`/`NVFP4`/`Q2_0`/`TQ1_0`/`TQ2_0`)
+within one compute encoder. Fused `mm16_act` activates the unrounded gate sum, multiplies by
+the unrounded up sum, and narrows the product once. Small batches stay on unbucketed QMV.
+[Fast MoE prefill dispatch](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only) ·
+[Dual-bucket crossover](fp-contract/moe.md#zero-sync-dual-bucket-moe-qmv--qmm-crossover-and-m5-w4a16-heavy-bucket-t1-only)
 
 ### Routing: llama.cpp against the pinned definition
 
