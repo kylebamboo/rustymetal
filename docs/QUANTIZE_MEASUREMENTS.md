@@ -7,8 +7,11 @@ measurements are in [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md).
 These measurements cover the first types (Q8_0, Q4_K, Q6_K, Q5_0, Q5_K and the Q4_K_M mix, dense
 models) and were taken before the other types and mixes were added; they still hold for those
 types. The evidence for the later encoders, mixes and the 3-D imatrix is in
-[FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) and
-[FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md).
+[FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md),
+[FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md),
+[FP_CONTRACT_GGUF_QUANT_IQ3.md](FP_CONTRACT_GGUF_QUANT_IQ3.md),
+[FP_CONTRACT_GGUF_QUANT_IQ2.md](FP_CONTRACT_GGUF_QUANT_IQ2.md), and
+[FP_CONTRACT_GGUF_QUANT_IQ1.md](FP_CONTRACT_GGUF_QUANT_IQ1.md).
 
 ## Measurements
 

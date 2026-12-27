@@ -153,14 +153,14 @@ promotion:
 4. **`n_expert != 8` (`is_70b` ignored on `IQ1_*`):**
    - `AttnV`: `Q4_K` if `n_gqa >= 4 || n_expert >= 4`, else `Q2_K`.
    - `AttnOut`: **`IQ2_XXS`**.
-   - `FfnDown` (raw counter `i_ffn_down < n_layer / 8`, not `get_layer_info` or `use_more_bits`):
-     `Q2_K`, else default (`IQ1_S` / `IQ1_M`).
-5. **Pre-write per-tensor missing-weight guard:** Before `ReplacingFile::create(output)`, any
-   quantised tensor whose planned `GgmlType` is `IQ1_S` (alongside `IQ2_XXS` / `IQ2_XS`) without
-   per-tensor importance weights fails closed with
-   `"tensor {:?}: iq1_s: importance weights are required"` (leaving zero `.rxq-*.partial` and
-   pre-existing outputs untouched). `IQ1_M` accepts missing per-tensor weights (`None`), matching
-   `libggml-base`.
+5. **`FfnDown` (all `n_expert`, including `n_expert == 8`):** raw counter `i_ffn_down < n_layer / 8`
+   (not `get_layer_info` or `use_more_bits`): `Q2_K`, else default (`IQ1_S` / `IQ1_M`).
+6. **Pre-write per-tensor missing-weight guard:** Before `ReplacingFile::create(output)`, any
+   quantised tensor whose planned `GgmlType` is `IQ1_S` (alongside `IQ2_XXS` / `IQ2_XS`, including
+   `AttnOut` promoted to `IQ2_XXS` under non-pure `IQ1_M` when `n_expert != 8`) without per-tensor
+   importance weights fails closed with `"tensor {:?}: {name}: importance weights are required"`
+   (leaving zero `.rxq-*.partial` and pre-existing outputs untouched). Tensors encoded as `IQ1_M`
+   accept missing per-tensor weights (`None`), matching `libggml-base`.
 
 ---
 
