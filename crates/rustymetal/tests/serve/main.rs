@@ -16,6 +16,7 @@ mod extent_props;
 mod harmony;
 mod ingress;
 mod kv_spill_lagrangian_lru;
+mod kv_spill_recall;
 mod logprobs;
 mod mistral_think;
 mod muse15;

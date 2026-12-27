@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT_KAPPA: usize = 2;
 pub const DEFAULT_BETA: f32 = 0.15;
 pub const DEFAULT_ETA: f32 = 0.25;
-pub const PI_MAX: f32 = 16.0;
+pub const PI_MAX: f32 = 3.5;
+pub const DELTA_PI_MAX: f32 = 2.0;
 pub const PAGE_FLAG_V_WIDTH_2B: u32 = 1;
 
 /// Configuration for the per-layer Lagrangian dual LRU controller.
@@ -46,6 +47,12 @@ pub fn scale_free_z(dim: usize, min_hamming_dist: u32) -> f32 {
     div(sub(dim as f32, mul(2.0, min_hamming_dist as f32)), sqrt(dim as f32))
 }
 
+/// Safe upper bound on `lambda = beta + pi` for head dimension `dim`: `0.5 * sqrt(dim)`.
+#[inline]
+pub fn max_safe_lambda(dim: usize) -> f32 {
+    mul(0.5, sqrt(dim as f32))
+}
+
 /// 32-bit sortable key matching `paged_dyadic_route_t1.metal`: `(qsc << 16) | (logical & 0xffff)`.
 #[inline]
 pub fn route_score_key(score: f32, logical: u32) -> u32 {
@@ -53,10 +60,19 @@ pub fn route_score_key(score: f32, logical: u32) -> u32 {
     (qsc << 16) | (logical & 0xffff)
 }
 
+struct SelectedCold {
+    selected: Vec<u32>,
+    selected_votes: Vec<u32>,
+    cold_faults: Vec<u32>,
+    misses: u32,
+    cold_map: HashMap<u32, (u32, u32)>,
+}
+
 /// Output of one routing step before the deterministic `t -> t+1` step-barrier commit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DualStepDecision {
     pub selected: Vec<u32>,
+    pub selected_votes: Vec<u32>,
     pub cold_faults: Vec<u32>,
     pub deferred_prefetch: Vec<u32>,
     pub misses: u32,
@@ -155,89 +171,270 @@ impl LayerDualLru {
 
     pub fn retain_pages(&mut self, live: &[u32]) { self.resident.retain(|p| live.contains(p)); }
 
-    /// Select top-`min(top_k, b_t)` blocks via `z(b) + lambda * 1[resident]`, pick up to `kappa`
-    /// deferred cold candidates ranked by unpenalized `z`, and compute `pi_{t+1,l}`.
+    /// Select top-`min(top_k, b_t)` blocks via `z(b) + lambda * 1[resident]`, pick up to
+    /// `min(kappa, gpu_pages - cold_faults.len())` deferred cold candidates ranked by descending
+    /// `(z, logical)`, and compute step-clamped `pi_{t+1,l}`.
     pub fn select_step(&self, page_ids: &[u32], z_scores: &[f32], top_k: usize) -> Result<DualStepDecision> {
-        if page_ids.len() != z_scores.len() { return Err(Error::InvalidArgument("dual LRU: page_ids and z_scores length mismatch".into())); }
-        if page_ids.len() > 65536 { return Err(Error::InvalidArgument("dual LRU: blocks exceed 16-bit logical ID packing limit (65536)".into())); }
+        self.select_step_multihead(page_ids, &[z_scores], top_k)
+    }
+
+    /// Multi-head CPU reference routing matching Metal `t1_tq4_paged_dyadic_{score,route}` +
+    /// `decision_from_gpu` at `0-ULP` across `H_kv` heads and all supported head dimensions.
+    pub fn select_step_multihead(
+        &self,
+        page_ids: &[u32],
+        z_scores_per_head: &[&[f32]],
+        top_k: usize,
+    ) -> Result<DualStepDecision> {
+        if z_scores_per_head.is_empty() {
+            return Err(Error::InvalidArgument("dual LRU: z_scores_per_head must be non-empty".into()));
+        }
+        for &z_scores in z_scores_per_head {
+            if page_ids.len() != z_scores.len() {
+                return Err(Error::InvalidArgument("dual LRU: page_ids and z_scores length mismatch".into()));
+            }
+        }
+        if page_ids.len() > 65536 {
+            return Err(Error::InvalidArgument("dual LRU: blocks exceed 16-bit logical ID packing limit (65536)".into()));
+        }
         let (k, lambda) = (top_k.min(page_ids.len()), self.lambda());
         if k == 0 {
-            return Ok(DualStepDecision { selected: Vec::new(), cold_faults: Vec::new(), deferred_prefetch: Vec::new(), misses: 0, next_pi: self.pi, lambda_used: lambda });
+            return Ok(DualStepDecision {
+                selected: Vec::new(),
+                selected_votes: Vec::new(),
+                cold_faults: Vec::new(),
+                deferred_prefetch: Vec::new(),
+                misses: 0,
+                next_pi: self.pi,
+                lambda_used: lambda,
+            });
         }
-        let mut ranked: Vec<(u32, u32, bool)> = page_ids.iter().zip(z_scores).enumerate().map(|(b, (&pid, &z))| {
-            let res = self.is_resident(pid);
-            (route_score_key(if res { add(z, lambda) } else { z }, b as u32), b as u32, res)
-        }).collect();
-        ranked.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-        let mut selected: Vec<u32> = ranked[..k].iter().map(|x| x.1).collect();
-        let min_sel_res_z = ranked[..k].iter().filter(|x| x.2).map(|x| z_scores[x.1 as usize]).reduce(f32::min);
-        selected.sort_unstable();
-        let (cold_faults, misses) = self.count_cold_faults(page_ids, &selected);
-        let mut deferred: Vec<(u32, u32, u32)> = Vec::new();
-        if let Some(floor_z) = min_sel_res_z {
-            for &(_, b, res) in &ranked[k..] {
-                if !res && z_scores[b as usize] >= floor_z {
-                    deferred.push((route_score_key(z_scores[b as usize], b), b, page_ids[b as usize]));
+        let mut vote_map: HashMap<u32, u32> = HashMap::new();
+        let mut def_agg: HashMap<u32, (f32, u32)> = HashMap::new();
+        for &z_scores in z_scores_per_head {
+            if k == page_ids.len() {
+                for b in 0..page_ids.len() {
+                    *vote_map.entry(b as u32).or_insert(0) += 1;
+                }
+                continue;
+            }
+            let mut ranked: Vec<(u32, u32, bool)> = page_ids.iter().zip(z_scores).enumerate().map(|(b, (&pid, &z))| {
+                let res = self.is_resident(pid);
+                (route_score_key(if res { add(z, lambda) } else { z }, b as u32), b as u32, res)
+            }).collect();
+            ranked.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            for &(_, b, _) in &ranked[..k] {
+                *vote_map.entry(b).or_insert(0) += 1;
+            }
+            let min_sel_res_z = ranked[..k].iter().filter(|x| x.2).map(|x| z_scores[x.1 as usize]).reduce(f32::min);
+            if let Some(floor_z) = min_sel_res_z {
+                let mut head_def: Vec<(f32, u32)> = ranked[k..].iter().filter_map(|&(_, b, res)| {
+                    let z = z_scores[b as usize];
+                    (!res && z >= floor_z).then_some((z, b))
+                }).collect();
+                head_def.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                head_def.truncate(self.cfg.kappa);
+                for (z, b) in head_def {
+                    def_agg.entry(b)
+                        .and_modify(|(max_z, votes)| {
+                            if z.total_cmp(max_z).is_gt() { *max_z = z; }
+                            *votes += 1;
+                        })
+                        .or_insert((z, 1));
                 }
             }
-            deferred.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         }
-        let mut chosen_def: Vec<(u32, u32)> = Vec::with_capacity(self.cfg.kappa);
-        for (_, b, pid) in deferred {
-            if !cold_faults.contains(&pid) && !chosen_def.iter().any(|&(_, p)| p == pid) {
-                chosen_def.push((b, pid));
-                if chosen_def.len() == self.cfg.kappa { break; }
+        let SelectedCold { selected, selected_votes, cold_faults, misses, cold_map } =
+            self.collect_selected_and_cold(page_ids, vote_map);
+        let def_budget = self.cfg.kappa.min(self.cfg.gpu_pages.saturating_sub(cold_faults.len()));
+        let mut deferred_prefetch = Vec::with_capacity(def_budget);
+        if def_budget > 0 && !def_agg.is_empty() {
+            let mut def_ranked: Vec<(f32, u32, u32)> = def_agg.into_iter().filter_map(|(logical, (max_z, votes))| {
+                let pid = page_ids[logical as usize];
+                (!self.is_resident(pid) && !cold_map.contains_key(&pid)).then_some((max_z, votes, logical))
+            }).collect();
+            def_ranked.sort_unstable_by(|a, b| {
+                b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2))
+            });
+            for (_, _, logical) in def_ranked {
+                let pid = page_ids[logical as usize];
+                if !deferred_prefetch.contains(&pid) {
+                    deferred_prefetch.push(pid);
+                    if deferred_prefetch.len() == def_budget { break; }
+                }
             }
         }
-        chosen_def.sort_unstable_by_key(|&(b, _)| b);
-        let deferred_prefetch = chosen_def.into_iter().map(|(_, pid)| pid).collect();
-        let next_pi = add(self.pi, mul(self.cfg.eta, sub(misses as f32, self.cfg.kappa as f32))).clamp(0.0, self.cfg.pi_max);
-        Ok(DualStepDecision { selected, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
+        let next_pi = self.next_pi(misses);
+        Ok(DualStepDecision { selected, selected_votes, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
     }
 
-    pub fn decision_from_gpu(&self, page_ids: &[u32], selected_logical: &[u32], deferred_logical: &[u32]) -> DualStepDecision {
-        let mut selected: Vec<u32> = selected_logical.iter().copied().filter(|&b| (b as usize) < page_ids.len()).collect();
-        selected.sort_unstable();
-        selected.dedup();
-        let (cold_faults, misses) = self.count_cold_faults(page_ids, &selected);
-        let mut def_b: Vec<u32> = deferred_logical.iter().copied().filter(|&b| (b as usize) < page_ids.len()).collect();
-        def_b.sort_unstable();
-        def_b.dedup();
-        let mut deferred_prefetch = Vec::with_capacity(self.cfg.kappa);
-        for b in def_b {
-            let pid = page_ids[b as usize];
-            if !self.is_resident(pid) && !cold_faults.contains(&pid) && !deferred_prefetch.contains(&pid) {
-                deferred_prefetch.push(pid);
-                if deferred_prefetch.len() == self.cfg.kappa { break; }
+    pub fn decision_from_gpu(
+        &self,
+        page_ids: &[u32],
+        hkv: usize,
+        selected_logical: &[u32],
+        deferred_packed: &[u32],
+    ) -> Result<DualStepDecision> {
+        if hkv == 0 {
+            return Err(Error::InvalidArgument("dual LRU: hkv must be >= 1".into()));
+        }
+        if page_ids.len() > 65536 {
+            return Err(Error::InvalidArgument("dual LRU: blocks exceed 16-bit logical ID packing limit (65536)".into()));
+        }
+        if !selected_logical.len().is_multiple_of(hkv) {
+            return Err(Error::InvalidArgument("dual LRU: selected_logical length must be a multiple of hkv".into()));
+        }
+        if !deferred_packed.len().is_multiple_of(hkv) {
+            return Err(Error::InvalidArgument("dual LRU: deferred_packed length must be a multiple of hkv".into()));
+        }
+        let lambda = self.lambda();
+        if page_ids.is_empty() || selected_logical.is_empty() {
+            return Ok(DualStepDecision {
+                selected: Vec::new(),
+                selected_votes: Vec::new(),
+                cold_faults: Vec::new(),
+                deferred_prefetch: Vec::new(),
+                misses: 0,
+                next_pi: self.pi,
+                lambda_used: lambda,
+            });
+        }
+        let sel_per_head = selected_logical.len() / hkv;
+        let mut vote_map: HashMap<u32, u32> = HashMap::new();
+        let mut head_seen: Vec<u32> = Vec::with_capacity(sel_per_head);
+        for head_slice in selected_logical.chunks_exact(sel_per_head) {
+            head_seen.clear();
+            head_seen.extend(head_slice.iter().copied().filter(|&b| (b as usize) < page_ids.len()));
+            head_seen.sort_unstable();
+            head_seen.dedup();
+            for &b in &head_seen {
+                *vote_map.entry(b).or_insert(0) += 1;
             }
         }
-        let next_pi = add(self.pi, mul(self.cfg.eta, sub(misses as f32, self.cfg.kappa as f32))).clamp(0.0, self.cfg.pi_max);
-        DualStepDecision { selected, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: self.lambda() }
+        let SelectedCold { selected, selected_votes, cold_faults, misses, cold_map } =
+            self.collect_selected_and_cold(page_ids, vote_map);
+        let def_budget = self.cfg.kappa.min(self.cfg.gpu_pages.saturating_sub(cold_faults.len()));
+        let mut deferred_prefetch = Vec::with_capacity(def_budget);
+        if def_budget > 0 && !deferred_packed.is_empty() {
+            let def_per_head = deferred_packed.len() / hkv;
+            let mut def_agg: HashMap<u32, (u32, u32)> = HashMap::new();
+            let mut head_def: HashMap<u32, u32> = HashMap::new();
+            for head_slice in deferred_packed.chunks_exact(def_per_head) {
+                head_def.clear();
+                for &e in head_slice {
+                    if e == u32::MAX || (e & 0x8000_0000) != 0 { continue; }
+                    let logical = e & 0xffff;
+                    let agree = e >> 16;
+                    let Some(&pid) = page_ids.get(logical as usize) else { continue };
+                    if self.is_resident(pid) || cold_map.contains_key(&pid) { continue; }
+                    head_def.entry(logical).and_modify(|a| *a = (*a).max(agree)).or_insert(agree);
+                }
+                for (&logical, &agree) in &head_def {
+                    def_agg.entry(logical)
+                        .and_modify(|(max_agree, votes)| {
+                            *max_agree = (*max_agree).max(agree);
+                            *votes += 1;
+                        })
+                        .or_insert((agree, 1));
+                }
+            }
+            let mut def_ranked: Vec<(u32, u32, u32)> = def_agg.into_iter()
+                .map(|(logical, (max_agree, votes))| (max_agree, votes, logical))
+                .collect();
+            def_ranked.sort_unstable_by_key(|&(max_agree, votes, logical)| std::cmp::Reverse((max_agree, votes, logical)));
+            for (_, _, logical) in def_ranked {
+                let pid = page_ids[logical as usize];
+                if !deferred_prefetch.contains(&pid) {
+                    deferred_prefetch.push(pid);
+                    if deferred_prefetch.len() == def_budget { break; }
+                }
+            }
+        }
+        let next_pi = self.next_pi(misses);
+        Ok(DualStepDecision { selected, selected_votes, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
     }
 
-    fn count_cold_faults(&self, page_ids: &[u32], selected: &[u32]) -> (Vec<u32>, u32) {
-        let (mut cold_faults, mut misses) = (Vec::new(), 0u32);
-        for &b in selected {
+    fn next_pi(&self, misses: u32) -> f32 {
+        let raw_delta = mul(self.cfg.eta, sub(misses as f32, self.cfg.kappa as f32));
+        let cap = mul(self.cfg.eta, self.cfg.kappa as f32).max(DELTA_PI_MAX);
+        add(self.pi, raw_delta.clamp(-cap, cap)).clamp(0.0, self.cfg.pi_max)
+    }
+
+    fn collect_selected_and_cold(&self, page_ids: &[u32], vote_map: HashMap<u32, u32>) -> SelectedCold {
+        let mut sel_pairs: Vec<(u32, u32)> = vote_map.into_iter().collect();
+        sel_pairs.sort_unstable_by_key(|&(b, _)| b);
+        let (mut selected, mut selected_votes) = (Vec::with_capacity(sel_pairs.len()), Vec::with_capacity(sel_pairs.len()));
+        let mut cold_map: HashMap<u32, (u32, u32)> = HashMap::new();
+        for (b, votes) in sel_pairs {
+            selected.push(b);
+            selected_votes.push(votes);
             let pid = page_ids[b as usize];
-            if !self.is_resident(pid) { misses += 1; if !cold_faults.contains(&pid) { cold_faults.push(pid); } }
+            if !self.is_resident(pid) {
+                cold_map.entry(pid)
+                    .and_modify(|(v, max_b)| {
+                        *v = v.saturating_add(votes);
+                        *max_b = (*max_b).max(b);
+                    })
+                    .or_insert((votes, b));
+            }
         }
-        (cold_faults, misses)
+        let misses = cold_map.len() as u32;
+        let mut cold_ranked: Vec<(u32, u32, u32)> = cold_map.iter()
+            .map(|(&pid, &(votes, logical))| (votes, logical, pid))
+            .collect();
+        cold_ranked.sort_unstable_by_key(|&(votes, logical, _)| std::cmp::Reverse((votes, logical)));
+        cold_ranked.truncate(self.cfg.gpu_pages);
+        let cold_faults = cold_ranked.into_iter().map(|(_, _, pid)| pid).collect();
+        SelectedCold { selected, selected_votes, cold_faults, misses, cold_map }
     }
 
     /// Commit `R_{t+1,l} = LRU_C(R_{t,l} U B_{t,l} U P_{t,l})` and `pi_{t+1,l}` at the step barrier.
     pub fn commit_step_barrier(
         &mut self, page_ids: &[u32], decision: &DualStepDecision, committed_prefetch: &[u32],
     ) -> Vec<u32> {
+        let mut res_map: HashMap<u32, (u32, usize)> = HashMap::new();
+        let mut cold_map: HashMap<u32, (u32, u32)> = HashMap::new();
+        for (idx, &b) in decision.selected.iter().enumerate() {
+            let Some(&pid) = page_ids.get(b as usize) else { continue };
+            let votes = decision.selected_votes.get(idx).copied().unwrap_or(1);
+            if let Some(prior_pos) = self.resident.iter().position(|&p| p == pid) {
+                res_map.entry(pid)
+                    .and_modify(|(v, _)| *v = v.saturating_add(votes))
+                    .or_insert((votes, prior_pos));
+            } else if decision.cold_faults.contains(&pid) && committed_prefetch.contains(&pid) {
+                cold_map.entry(pid)
+                    .and_modify(|(v, max_b)| {
+                        *v = v.saturating_add(votes);
+                        *max_b = (*max_b).max(b);
+                    })
+                    .or_insert((votes, b));
+            }
+        }
+        let mut res_selected: Vec<(u32, usize, u32)> = res_map.into_iter()
+            .map(|(pid, (votes, pos))| (votes, pos, pid))
+            .collect();
+        res_selected.sort_unstable_by_key(|&(votes, pos, _)| (votes, pos));
+        for (_, _, pid) in res_selected {
+            self.touch(pid);
+        }
+        let mut cold_committed: Vec<(u32, u32, u32)> = cold_map.into_iter()
+            .map(|(pid, (votes, logical))| (votes, logical, pid))
+            .collect();
+        cold_committed.sort_unstable_by_key(|&(votes, logical, _)| (votes, logical));
+        for &(_, _, pid) in &cold_committed {
+            self.touch(pid);
+        }
         if self.cfg.deterministic {
-            for &pid in &decision.deferred_prefetch {
-                if committed_prefetch.contains(&pid) { self.touch(pid); }
+            for &pid in decision.deferred_prefetch.iter().rev() {
+                if committed_prefetch.contains(&pid) {
+                    self.touch(pid);
+                }
             }
         } else {
-            for &pid in committed_prefetch { self.touch(pid); }
-        }
-        for &b in &decision.selected {
-            if let Some(&pid) = page_ids.get(b as usize) && (self.is_resident(pid) || committed_prefetch.contains(&pid)) {
-                self.touch(pid);
+            for &pid in committed_prefetch {
+                if !cold_committed.iter().any(|&(_, _, cpid)| cpid == pid) {
+                    self.touch(pid);
+                }
             }
         }
         self.pi = decision.next_pi;

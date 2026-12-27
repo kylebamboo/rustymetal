@@ -455,14 +455,22 @@ fn spill_kappa_above_gpu_pages_is_a_prefetch_budget() {
         PagePinTable::default(),
     );
     let pages = [10, 11, 12, 13, 14];
-    let decision = lru.decision_from_gpu(&pages, &[0], &[1, 2, 3, 4]);
+    let decision = lru.decision_from_gpu(&pages, 1, &[0], &[1, 2, 3, 4]).unwrap();
     assert_eq!(decision.cold_faults, [10]);
-    assert_eq!(decision.deferred_prefetch, [11, 12, 13]);
+    assert_eq!(decision.deferred_prefetch, [14]);
     assert_eq!(
-        lru.commit_step_barrier(&pages, &decision, &[10, 11, 12, 13]),
-        [11, 12]
+        lru.commit_step_barrier(&pages, &decision, &[10, 14]),
+        Vec::<u32>::new()
     );
-    assert_eq!(lru.resident_pages(), [13, 10]);
+    assert_eq!(lru.resident_pages(), [10, 14]);
+    let step2 = lru.decision_from_gpu(&pages, 1, &[0], &[1, 2, 3]).unwrap();
+    assert!(step2.cold_faults.is_empty());
+    assert_eq!(step2.deferred_prefetch, [13, 12]);
+    assert_eq!(
+        lru.commit_step_barrier(&pages, &step2, &[13, 12]),
+        [14, 10]
+    );
+    assert_eq!(lru.resident_pages(), [12, 13]);
 }
 
 #[cfg(unix)]

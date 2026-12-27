@@ -75,7 +75,7 @@ fn corrupt_nvme_records_fail_closed_then_recover_with_a_new_generation() {
             PagePinTable::default(),
         );
         let ids = [LIVE, DAMAGED];
-        let decision = lru.decision_from_gpu(&ids, &[1], &[0]);
+        let decision = lru.decision_from_gpu(&ids, 1, &[1], &[0]).unwrap();
         assert_eq!(decision.cold_faults, [DAMAGED]);
         assert_eq!(decision.deferred_prefetch, [LIVE]);
         arena.dispatch_prefetch(1, vec![(0, DAMAGED, GENERATION), (0, LIVE, GENERATION)]);

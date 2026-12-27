@@ -1,0 +1,358 @@
+//! Slice 2 verification tests for multi-head scale-free Lagrangian dual LRU recall,
+//! packed deferred ranking, step-barrier retention, and fail-closed GPU route validation
+//! (`docs/fp-contract/kvcache.md`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use reference::ops::{add, mul, sub};
+use reference::rng::Rng;
+use rustymetal::Error;
+use rustymetal::kvcache::lru_dual::{
+    DEFAULT_BETA, DEFAULT_ETA, DEFAULT_KAPPA, DELTA_PI_MAX, DualLruConfig, LayerDualLru, PI_MAX,
+    PagePinTable, max_safe_lambda, scale_free_z,
+};
+
+#[test]
+fn kv_spill_multihead_5sigma_needle_recall_and_no_pi_lockout() {
+    assert_eq!(PI_MAX.to_bits(), 3.5f32.to_bits());
+    assert_eq!(DELTA_PI_MAX.to_bits(), 2.0f32.to_bits());
+
+    let (n_pages, c_gpu, top_k, kappa) = (239usize, 60usize, 32usize, DEFAULT_KAPPA);
+    let page_ids: Vec<u32> = (0..n_pages as u32).collect();
+
+    for dim in [64usize, 80, 128, 256, 512] {
+        let safe_lam = max_safe_lambda(dim);
+        let lam_max = add(DEFAULT_BETA, PI_MAX);
+        assert!(
+            lam_max < safe_lam,
+            "d={dim}: lambda_max {lam_max} must stay strictly below max_safe_lambda {safe_lam}"
+        );
+
+        for hkv in [1usize, 4, 8] {
+            let cfg = DualLruConfig {
+                gpu_pages: c_gpu,
+                kappa,
+                beta: DEFAULT_BETA,
+                eta: DEFAULT_ETA,
+                pi_max: PI_MAX,
+                deterministic: true,
+            };
+            let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
+            for &pid in &page_ids[..c_gpu] {
+                lru.insert_resident(pid);
+            }
+
+            // Start directly at pi == PI_MAX (worst-case penalty): +5 sigma and 0-Hamming cold
+            // needles must STILL pass through immediately on step 0 with 100% recall.
+            lru.set_pi(PI_MAX);
+            assert_eq!(lru.pi().to_bits(), PI_MAX.to_bits());
+
+            let mut rng = Rng::new(5050 + (dim * 17 + hkv) as u64);
+            let d_half = (dim / 2) as i32;
+            let (mut hits, mut total) = (0usize, 0usize);
+            for step in 0..32usize {
+                let needle_blk = c_gpu + ((step * 13 + 7) % (n_pages - c_gpu));
+                let needle_head = step % hkv;
+                let z_per_head: Vec<Vec<f32>> = (0..hkv)
+                    .map(|h| {
+                        (0..n_pages)
+                            .map(|b| {
+                                if h == needle_head && b == needle_blk {
+                                    // Alternate between exact +5.0 sigma above resident median and 0-Hamming.
+                                    let dist = if step % 2 == 0 {
+                                        0u32
+                                    } else {
+                                        let target = ((dim as f32) - 5.25 * (dim as f32).sqrt()) * 0.5;
+                                        target.max(0.0) as u32
+                                    };
+                                    scale_free_z(dim, dist)
+                                } else {
+                                    // Typical background resident/cold blocks around z in [-0.5, +0.5].
+                                    let jitter = (rng.next_u64() % 3) as i32 - 1;
+                                    let dist = (d_half + jitter).clamp(0, dim as i32) as u32;
+                                    scale_free_z(dim, dist)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let z_refs: Vec<&[f32]> = z_per_head.iter().map(Vec::as_slice).collect();
+                let dec = lru.select_step_multihead(&page_ids, &z_refs, top_k).unwrap();
+                assert_eq!(dec.selected.len(), dec.selected_votes.len());
+                assert!(dec.cold_faults.len() <= c_gpu);
+                assert!(dec.deferred_prefetch.len() <= kappa.min(c_gpu.saturating_sub(dec.cold_faults.len())));
+                total += 1;
+                if dec.selected.contains(&(needle_blk as u32)) {
+                    hits += 1;
+                }
+                let mut committed = dec.cold_faults.clone();
+                committed.extend_from_slice(&dec.deferred_prefetch);
+                lru.commit_step_barrier(&page_ids, &dec, &committed);
+            }
+            assert_eq!(hits, total, "d={dim}, hkv={hkv}: +5 sigma recall {hits}/{total} < 100%");
+        }
+    }
+
+    // Symmetric step clamp + uncapped M_union for next_pi when cold_faults > gpu_pages.
+    let lru_clamp = LayerDualLru::new(
+        0,
+        DualLruConfig { gpu_pages: 4, kappa: 2, beta: DEFAULT_BETA, eta: DEFAULT_ETA, pi_max: PI_MAX, deterministic: true },
+        PagePinTable::default(),
+    );
+    let small_pages: Vec<u32> = (0..32).collect();
+    // 16 distinct cold blocks selected across 4 heads -> M_union = 16, cold_faults capped to gpu_pages = 4.
+    let sel_gpu: Vec<u32> = (0..16).collect();
+    let def_gpu = vec![u32::MAX; 8];
+    let dec = lru_clamp.decision_from_gpu(&small_pages, 4, &sel_gpu, &def_gpu).unwrap();
+    assert_eq!(dec.misses, 16, "misses must record uncapped physical union M_union");
+    assert_eq!(dec.cold_faults.len(), 4, "admitted cold_faults must cap to gpu_pages");
+    assert!(dec.deferred_prefetch.is_empty(), "no deferred budget remains when cold_faults == gpu_pages");
+    let expected_raw = mul(DEFAULT_ETA, sub(16.0, 2.0));
+    let cap = mul(DEFAULT_ETA, 2.0).max(DELTA_PI_MAX);
+    let expected_pi = add(0.0, expected_raw.clamp(-cap, cap)).clamp(0.0, PI_MAX);
+    assert_eq!(dec.next_pi.to_bits(), expected_pi.to_bits());
+    assert_eq!(dec.next_pi.to_bits(), 2.0f32.to_bits(), "step-1 burst must clamp at +DELTA_PI_MAX = 2.0");
+
+    // Verify negative clamp symmetry with large eta/kappa (cap = max(eta * kappa, DELTA_PI_MAX)).
+    let mut lru_decay = LayerDualLru::new(
+        0,
+        DualLruConfig { gpu_pages: 4, kappa: 2, beta: DEFAULT_BETA, eta: 2.0, pi_max: PI_MAX, deterministic: true },
+        PagePinTable::default(),
+    );
+    for &p in &small_pages[..4] {
+        lru_decay.insert_resident(p);
+    }
+    lru_decay.set_pi(PI_MAX);
+    let dec_zero = lru_decay.decision_from_gpu(&small_pages, 1, &[0, 1], &[u32::MAX; 2]).unwrap();
+    assert_eq!(dec_zero.misses, 0);
+    // raw_delta = 2.0 * (0 - 2) = -4.0; cap = max(2.0 * 2.0, 2.0) = 4.0 -> clamp(-4.0, -4.0, 4.0) = -4.0 -> 0.0.
+    assert_eq!(dec_zero.next_pi.to_bits(), 0.0f32.to_bits());
+}
+
+#[test]
+fn kv_spill_barrier_never_instantly_evicts_deferred_or_cold_needle() {
+    // 1. Live canary shape: H_kv = 8, top_k = 32, C_gpu = 60, kappa = 2, N = 239.
+    // All 60 resident pages are selected across 8 heads (|R_t ∩ B_t| == C_gpu = 60),
+    // and two high-agree cold needles (d35 = block 80, d65 = block 155) arrive as packed deferred prefetches.
+    let (hkv, top_k, c_gpu, kappa, n_pages) = (8usize, 32usize, 60usize, 2usize, 239usize);
+    let page_ids: Vec<u32> = (0..n_pages as u32).collect();
+    let cfg = DualLruConfig {
+        gpu_pages: c_gpu,
+        kappa,
+        beta: DEFAULT_BETA,
+        eta: DEFAULT_ETA,
+        pi_max: PI_MAX,
+        deterministic: true,
+    };
+    let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
+    // Insert resident pages in non-monotonic logical order so low-ID block 10 is NEWER (higher prior_lru_pos)
+    // than high-ID block 200 (older, prior_lru_pos = 0).
+    let mut res_init: Vec<u32> = Vec::with_capacity(c_gpu);
+    res_init.push(200); // oldest LRU (pos 0)
+    res_init.push(201); // second oldest LRU (pos 1)
+    for b in 20..76u32 {
+        res_init.push(b);
+    }
+    res_init.push(10); // low logical ID d10, newer LRU (pos 58)
+    res_init.push(11); // low logical ID d11, newest LRU (pos 59)
+    assert_eq!(res_init.len(), c_gpu);
+    for &pid in &res_init {
+        lru.insert_resident(pid);
+    }
+
+    // Build [H_kv, top_k] selected covering ALL 60 resident pages.
+    // Give blocks 200 & 201 only 1 vote each (and oldest prior_lru_pos), and give block 10 1 vote
+    // (same votes as 200/201, but much higher prior_lru_pos -> must NOT suffer low-ID bias!).
+    let mut selected_logical = Vec::with_capacity(hkv * top_k);
+    for h in 0..hkv {
+        let mut head_sel = Vec::with_capacity(top_k);
+        if h == 0 {
+            head_sel.push(200);
+            head_sel.push(201);
+            head_sel.push(10);
+            head_sel.push(11);
+        }
+        let mut cursor = (h * 7) % 56;
+        while head_sel.len() < top_k {
+            let b = res_init[2 + cursor];
+            if !head_sel.contains(&b) {
+                head_sel.push(b);
+            }
+            cursor = (cursor + 1) % 56;
+        }
+        selected_logical.extend_from_slice(&head_sel);
+    }
+
+    // Packed deferred candidates across 8 heads:
+    // - low logical ID filler blocks 0, 1 with low agree=20 across many heads
+    // - d35 needle (block 80) with agree=110 on 1 head
+    // - d65 needle (block 155) with agree=125 on 1 head
+    let pack = |agree: u32, logical: u32| (agree << 16) | (logical & 0xffff);
+    let mut deferred_packed = vec![u32::MAX; hkv * kappa];
+    for h in 0..hkv {
+        deferred_packed[h * kappa] = pack(20, 0);
+        deferred_packed[h * kappa + 1] = pack(20, 1);
+    }
+    deferred_packed[2 * kappa] = pack(110, 80); // rank 2 (d35)
+    deferred_packed[5 * kappa] = pack(125, 155); // rank 1 (d65)
+
+    let dec = lru.decision_from_gpu(&page_ids, hkv, &selected_logical, &deferred_packed).unwrap();
+    assert_eq!(dec.selected.len(), c_gpu);
+    assert!(dec.cold_faults.is_empty());
+    assert_eq!(
+        dec.deferred_prefetch,
+        vec![155, 80],
+        "deferred_prefetch must rank descending by (max_agree, votes, logical)"
+    );
+
+    let evicted = lru.commit_step_barrier(&page_ids, &dec, &dec.deferred_prefetch);
+    assert_eq!(evicted, vec![200, 201], "oldest low-vote resident pages must be evicted, not d10 or deferred needles");
+    assert!(lru.is_resident(10), "newer low-ID block d10 must not suffer ascending-ID eviction bias");
+    assert!(lru.is_resident(80), "rank-2 deferred needle d35 must survive barrier");
+    assert!(lru.is_resident(155), "rank-1 deferred needle d65 must survive barrier");
+    assert_eq!(lru.resident_pages()[c_gpu - 2..], [80, 155], "rank-1 deferred must sit at MRU tail");
+
+    // 2. Tight capacity case: gpu_pages = 2, kappa = 2 with 1 cold needle + 1 deferred candidate.
+    let mut lru_tight = LayerDualLru::new(
+        0,
+        DualLruConfig { gpu_pages: 2, kappa: 2, deterministic: true, ..DualLruConfig::default() },
+        PagePinTable::default(),
+    );
+    let tight_pages = [100u32, 101, 102, 103, 104];
+    lru_tight.insert_resident(100);
+    lru_tight.insert_resident(101);
+    // Head 0 selects resident 0 (page 100) + cold needle 2 (page 102); head 1 selects resident 1 + cold needle 2.
+    let dec_tight = lru_tight
+        .decision_from_gpu(&tight_pages, 2, &[0, 2, 1, 2], &[pack(90, 3), pack(80, 4), u32::MAX, u32::MAX])
+        .unwrap();
+    assert_eq!(dec_tight.cold_faults, vec![102]);
+    assert_eq!(dec_tight.deferred_prefetch, vec![103], "def_budget = min(2, 2 - 1) = 1");
+    let ev_tight = lru_tight.commit_step_barrier(&tight_pages, &dec_tight, &[102, 103]);
+    assert_eq!(ev_tight, vec![100, 101]);
+    assert_eq!(lru_tight.resident_pages(), &[102, 103], "both cold needle and rank-1 deferred must survive");
+
+    // 3. Cold faults == gpu_pages: cold_faults capped to 2, deferred empty, both cold faults survive
+    // ordered ascending by (sel_votes, logical).
+    let mut lru_full_cold = LayerDualLru::new(
+        0,
+        DualLruConfig { gpu_pages: 2, kappa: 2, deterministic: true, ..DualLruConfig::default() },
+        PagePinTable::default(),
+    );
+    lru_full_cold.insert_resident(100);
+    lru_full_cold.insert_resident(101);
+    // 3 cold blocks: logical 2 (2 votes), logical 3 (1 vote), logical 4 (1 vote) -> top 2 are (2 votes, 2) and (1 vote, 4).
+    let dec_fc = lru_full_cold
+        .decision_from_gpu(&tight_pages, 2, &[2, 3, 2, 4], &[pack(120, 3), u32::MAX, u32::MAX, u32::MAX])
+        .unwrap();
+    assert_eq!(dec_fc.misses, 3, "uncapped M_union must remain 3");
+    assert_eq!(dec_fc.cold_faults, vec![102, 104], "ranked by Reverse((head_votes, logical)) capped to gpu_pages=2");
+    assert!(dec_fc.deferred_prefetch.is_empty());
+    let ev_fc = lru_full_cold.commit_step_barrier(&tight_pages, &dec_fc, &[102, 104]);
+    assert_eq!(ev_fc, vec![100, 101]);
+    assert_eq!(lru_full_cold.resident_pages(), &[104, 102], "higher-vote cold fault 102 sits at MRU");
+
+    // 4. Non-deterministic mode: remaining committed_prefetch sits last at MRU tail, no ghost residency.
+    let mut lru_nd = LayerDualLru::new(
+        0,
+        DualLruConfig { gpu_pages: 2, kappa: 2, deterministic: false, ..DualLruConfig::default() },
+        PagePinTable::default(),
+    );
+    lru_nd.insert_resident(100);
+    lru_nd.insert_resident(101);
+    let dec_nd = lru_nd
+        .decision_from_gpu(&tight_pages, 1, &[0, 2], &[pack(95, 3), u32::MAX])
+        .unwrap();
+    let ev_nd = lru_nd.commit_step_barrier(&tight_pages, &dec_nd, &[103, 102]);
+    assert_eq!(ev_nd, vec![101, 100]);
+    assert_eq!(lru_nd.resident_pages(), &[102, 103]);
+}
+
+#[test]
+fn kv_spill_decision_from_gpu_fail_closed_validation() {
+    let lru = LayerDualLru::new(
+        0,
+        DualLruConfig { gpu_pages: 4, kappa: 2, ..DualLruConfig::default() },
+        PagePinTable::default(),
+    );
+    let pages = [10u32, 11, 12, 13, 14];
+
+    // 1. hkv == 0
+    let err = lru.decision_from_gpu(&pages, 0, &[0], &[1]).unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref m) if m == "dual LRU: hkv must be >= 1"), "{err}");
+
+    // 2. selected_logical length not a multiple of hkv
+    let err = lru.decision_from_gpu(&pages, 4, &[0, 1, 2, 3, 4], &[1, 2, 3, 4]).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "dual LRU: selected_logical length must be a multiple of hkv"),
+        "{err}"
+    );
+
+    // 3. deferred_packed length not a multiple of hkv
+    let err = lru.decision_from_gpu(&pages, 4, &[0, 1, 2, 3], &[1, 2, 3]).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "dual LRU: deferred_packed length must be a multiple of hkv"),
+        "{err}"
+    );
+
+    // 4. blocks exceed 16-bit logical ID packing limit (65536) — both decision_from_gpu and select_step_multihead
+    let huge_pages: Vec<u32> = (0..65537u32).collect();
+    let err = lru.decision_from_gpu(&huge_pages, 1, &[0], &[1]).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "dual LRU: blocks exceed 16-bit logical ID packing limit (65536)"),
+        "{err}"
+    );
+    let huge_z = vec![0.0f32; 65537];
+    let err = lru.select_step_multihead(&huge_pages, &[&huge_z], 1).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "dual LRU: blocks exceed 16-bit logical ID packing limit (65536)"),
+        "{err}"
+    );
+
+    // 5. z_scores_per_head empty (plus length mismatch check)
+    let err = lru.select_step_multihead(&pages, &[], 2).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "dual LRU: z_scores_per_head must be non-empty"),
+        "{err}"
+    );
+    let err = lru.select_step_multihead(&pages, &[&[0.0, 1.0]], 2).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "dual LRU: page_ids and z_scores length mismatch"),
+        "{err}"
+    );
+
+    // Sentinel (0xffffffffu), bit-31 set (0x8000_0001u, 0x8020_0002u), and OOB logical IDs are ignored deterministically.
+    let pack = |agree: u32, logical: u32| (agree << 16) | (logical & 0xffff);
+    let dec = lru
+        .decision_from_gpu(
+            &pages,
+            2,
+            &[0, 999, 0, u32::MAX],
+            &[
+                u32::MAX,
+                0x8000_0001,
+                pack(99, 200), // OOB logical 200 >= 5
+                pack(40, 2),   // valid: page 12, agree=40, votes=1
+                0x80ff_0003,   // bit 31 set -> ignored
+                pack(40, 3),   // valid: page 13, agree=40, votes=1 (higher logical 3 > 2)
+                pack(40, 2),   // head 1 also votes for logical 2 -> votes=2 beats logical 3 (votes=1)!
+                pack(80, 4),   // valid: page 14, agree=80 -> highest max_agree wins rank 1!
+            ],
+        )
+        .unwrap();
+    assert_eq!(dec.selected, vec![0]);
+    assert_eq!(dec.selected_votes, vec![2]);
+    assert_eq!(dec.cold_faults, vec![10]);
+    // Rank 1: logical 4 (max_agree=80, votes=1) -> pid 14
+    // Rank 2: logical 2 (max_agree=40, votes=2) -> pid 12 (beats logical 3 which has max_agree=40, votes=1)
+    assert_eq!(dec.deferred_prefetch, vec![14, 12]);
+
+    // Empty page_ids or empty selected_logical returns empty DualStepDecision with unchanged pi.
+    let mut lru_pi = lru.clone();
+    lru_pi.set_pi(1.75);
+    let empty_a = lru_pi.decision_from_gpu(&[], 2, &[], &[]).unwrap();
+    assert!(empty_a.selected.is_empty() && empty_a.deferred_prefetch.is_empty());
+    assert_eq!(empty_a.next_pi.to_bits(), 1.75f32.to_bits());
+    let empty_b = lru_pi.decision_from_gpu(&pages, 2, &[], &[u32::MAX; 4]).unwrap();
+    assert!(empty_b.selected.is_empty() && empty_b.deferred_prefetch.is_empty());
+    assert_eq!(empty_b.next_pi.to_bits(), 1.75f32.to_bits());
+}

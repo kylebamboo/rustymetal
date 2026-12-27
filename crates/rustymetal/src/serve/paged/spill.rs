@@ -193,6 +193,7 @@ fn dispatch_next_step(
     if let Some(layers) = route_layers {
         let roots: Vec<_> = layers.iter().flatten().flat_map(|r| [&r.selected_out, &r.deferred_out]).collect();
         crate::eval(&roots)?;
+        let hkv = pool.hkv();
         for (l, rl) in layers.iter().enumerate().take(num_layers) {
             let (Some(route), Some(lru), Some(scratch)) =
                 (rl, rt.slots[id].layer(l), rt.scratch[id].routes.get_mut(l).and_then(Option::as_mut))
@@ -200,8 +201,10 @@ fn dispatch_next_step(
             read_route(&route.selected_out, &mut scratch.selected)?;
             if scratch.selected.iter().all(|&p| p == u32::MAX) { continue; }
             read_route(&route.deferred_out, &mut scratch.deferred)?;
+            let Ok(dec) = lru.decision_from_gpu(page_ids, hkv, &scratch.selected, &scratch.deferred) else {
+                continue;
+            };
             any_gpu_route = true;
-            let dec = lru.decision_from_gpu(page_ids, &scratch.selected, &scratch.deferred);
             reqs.extend(dec.cold_faults.iter().chain(&dec.deferred_prefetch)
                 .map(|&pid| (l, pid, pool.block_generation(pid))));
             decisions[l] = Some(dec);

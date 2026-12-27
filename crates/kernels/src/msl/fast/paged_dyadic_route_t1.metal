@@ -170,7 +170,7 @@ struct RxPagedDyadicRoute {
             const uint count = simd_sum(take); if (lane == 0u) totals[sg] = count;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             uint at = dn + simd_prefix_exclusive_sum(take); for (uint g = 0u; g < sg; ++g) at += totals[g];
-            if (take != 0u && at < p.kappa) def_out[at] = i;
+            if (take != 0u && at < p.kappa) def_out[at] = rk;
             dn += totals[0] + totals[1] + totals[2] + totals[3];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }

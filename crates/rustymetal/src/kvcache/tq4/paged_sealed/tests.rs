@@ -593,65 +593,90 @@ fn paged_raw_tail_donates_only_with_exclusive_ownership() -> Result<()> {
 
 #[test]
 fn paged_dyadic_metal_lru_route_matches_cpu_and_emits_deferred_prefetch() -> Result<()> {
-    use super::lru_dual::{DualLruConfig, LayerDualLru, PagePinTable, scale_free_z};
+    use super::lru_dual::{DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, scale_free_z};
     let ctx = Context::new()?;
     let score = ctx.pipeline(SCORE)?;
     let route_pipeline = ctx.pipeline(ROUTE)?;
     let mut rng = Rng::new(777);
-    let (heads, gqa, blocks, k, kappa) = (1usize, 2usize, 128usize, 16usize, 2usize);
-    for dim in WIDTHS {
-        let words = dim.div_ceil(32);
-        let queries: Vec<u32> = (0..heads * gqa).flat_map(|_| random_sketch(&mut rng, dim)).collect();
-        let sketches: Vec<u32> = (0..256 * heads).flat_map(|_| random_sketch(&mut rng, dim)).collect();
-        let page_ids: Vec<u32> = (0..blocks).map(|i| ((i * 7 + 3) % 256) as u32).collect();
-        let cfg = DualLruConfig { gpu_pages: 32, kappa, ..DualLruConfig::default() };
-        let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
-        for &pid in page_ids.iter().step_by(4).take(32) {
-            lru.insert_resident(pid);
-        }
-        let bitmap = lru.residency_bitmap(256);
-        let z_scores: Vec<f32> = page_ids.iter().map(|&pid| {
-            let key = &sketches[pid as usize * words..(pid as usize + 1) * words];
-            let best = (0..gqa).map(|g| xor_popcount(&queries[g * words..(g + 1) * words], key)).min().unwrap_or(dim);
-            scale_free_z(dim, best as u32)
-        }).collect();
-        let q = ctx.buffer(&queries)?;
-        let s = ctx.buffer(&sketches)?;
-        let table = ctx.buffer(&page_ids)?;
-        let scratch = ctx.buffer(&vec![0u32; 2 * heads * blocks])?;
-        let bm_buf = ctx.buffer(&bitmap)?;
-        let out_sel = ctx.buffer(&vec![u32::MAX; heads * k])?;
-        let out_def = ctx.buffer(&vec![u32::MAX; heads * kappa])?;
-        let params = [dim, blocks, k, gqa, heads, kappa, 3, 0].map(|n| n as u32);
-        let pbytes: Vec<u8> = params.into_iter().flat_map(u32::to_ne_bytes).collect();
-        for pi_val in [0.0f32, 0.5, 4.0, 16.0] {
-            lru.set_pi(pi_val);
-            let cpu_dec = lru.select_step(&page_ids, &z_scores, k)?;
-            let lam_buf = ctx.buffer(&[lru.lambda()])?;
-            let cb = ctx.queue.command_buffer()?;
-            let enc = cb.compute_encoder()?;
-            enc.set_pipeline(&score);
-            for (i, buf) in [&q, &s, &table, &scratch].into_iter().enumerate() { enc.set_buffer(i, buf, 0); }
-            enc.set_bytes(4, &pbytes);
-            enc.set_buffer(5, &bm_buf, 0);
-            enc.set_buffer(6, &lam_buf, 0);
-            enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
-            enc.set_pipeline(&route_pipeline);
-            enc.set_buffer(0, &scratch, 0);
-            enc.set_buffer(1, &out_sel, 0);
-            enc.set_bytes(2, &pbytes);
-            enc.set_buffer(3, &out_def, 0);
-            enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
-            enc.end_encoding();
-            cb.commit_and_wait()?;
-            let (mut got_sel, mut got_def) = (vec![0u32; k], vec![0u32; kappa]);
-            out_sel.read(0, &mut got_sel)?;
-            out_def.read(0, &mut got_def)?;
-            assert_eq!(got_sel, cpu_dec.selected, "LRU Metal vs CPU selected mismatch at d={dim}, pi={pi_val}");
-            let got_def_pids: Vec<u32> = got_def.iter().copied().filter(|&b| b != u32::MAX).map(|b| page_ids[b as usize]).collect();
-            assert_eq!(got_def_pids, cpu_dec.deferred_prefetch, "LRU Metal vs CPU deferred mismatch at d={dim}, pi={pi_val}");
+    let (gqa, blocks, k, kappa) = (2usize, 128usize, 16usize, 2usize);
+    let mut saw_deferred = false;
+    for heads in [1usize, 4, 8] {
+        for dim in WIDTHS {
+            let words = dim.div_ceil(32);
+            let queries: Vec<u32> = (0..heads * gqa).flat_map(|_| random_sketch(&mut rng, dim)).collect();
+            let sketches: Vec<u32> = (0..256 * heads).flat_map(|_| random_sketch(&mut rng, dim)).collect();
+            let page_ids: Vec<u32> = (0..blocks).map(|i| ((i * 7 + 3) % 256) as u32).collect();
+            let cfg = DualLruConfig { gpu_pages: 48, kappa, ..DualLruConfig::default() };
+            let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
+            for &pid in page_ids.iter().step_by(2).take(48) {
+                lru.insert_resident(pid);
+            }
+            let bitmap = lru.residency_bitmap(256);
+            let z_per_head: Vec<Vec<f32>> = (0..heads).map(|h| {
+                page_ids.iter().map(|&pid| {
+                    let key_base = (pid as usize * heads + h) * words;
+                    let key = &sketches[key_base..key_base + words];
+                    let best = (0..gqa).map(|g| {
+                        let q_base = (h * gqa + g) * words;
+                        xor_popcount(&queries[q_base..q_base + words], key)
+                    }).min().unwrap_or(dim);
+                    scale_free_z(dim, best as u32)
+                }).collect()
+            }).collect();
+            let z_refs: Vec<&[f32]> = z_per_head.iter().map(Vec::as_slice).collect();
+            let q = ctx.buffer(&queries)?;
+            let s = ctx.buffer(&sketches)?;
+            let table = ctx.buffer(&page_ids)?;
+            let scratch = ctx.buffer(&vec![0u32; 2 * heads * blocks])?;
+            let bm_buf = ctx.buffer(&bitmap)?;
+            let out_sel = ctx.buffer(&vec![u32::MAX; heads * k])?;
+            let out_def = ctx.buffer(&vec![u32::MAX; heads * kappa])?;
+            let params = [dim, blocks, k, gqa, heads, kappa, 3, 0].map(|n| n as u32);
+            let pbytes: Vec<u8> = params.into_iter().flat_map(u32::to_ne_bytes).collect();
+            for pi_val in [0.0f32, 0.5, 2.0, PI_MAX] {
+                lru.set_pi(pi_val);
+                let cpu_dec = lru.select_step_multihead(&page_ids, &z_refs, k)?;
+                if heads == 1 {
+                    assert_eq!(lru.select_step(&page_ids, z_refs[0], k)?, cpu_dec);
+                }
+                let lam_buf = ctx.buffer(&[lru.lambda()])?;
+                let cb = ctx.queue.command_buffer()?;
+                let enc = cb.compute_encoder()?;
+                enc.set_pipeline(&score);
+                for (i, buf) in [&q, &s, &table, &scratch].into_iter().enumerate() { enc.set_buffer(i, buf, 0); }
+                enc.set_bytes(4, &pbytes);
+                enc.set_buffer(5, &bm_buf, 0);
+                enc.set_buffer(6, &lam_buf, 0);
+                enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
+                enc.set_pipeline(&route_pipeline);
+                enc.set_buffer(0, &scratch, 0);
+                enc.set_buffer(1, &out_sel, 0);
+                enc.set_bytes(2, &pbytes);
+                enc.set_buffer(3, &out_def, 0);
+                enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
+                enc.end_encoding();
+                cb.commit_and_wait()?;
+                let (mut got_sel, mut got_def) = (vec![0u32; heads * k], vec![0u32; heads * kappa]);
+                out_sel.read(0, &mut got_sel)?;
+                out_def.read(0, &mut got_def)?;
+                for &e in &got_def {
+                    if e != u32::MAX {
+                        assert_eq!(e & 0x8000_0000, 0, "packed deferred bit 31 must be clear: {e:#x}");
+                        let agree = e >> 16;
+                        let logical = e & 0xffff;
+                        assert!((1..=(dim as u32 + 1)).contains(&agree), "packed agree out of range at d={dim}: {agree}");
+                        assert!((logical as usize) < blocks, "packed logical out of range: {logical}");
+                    }
+                }
+                let gpu_dec = lru.decision_from_gpu(&page_ids, heads, &got_sel, &got_def)?;
+                assert_eq!(gpu_dec, cpu_dec, "LRU Metal vs CPU mismatch at hkv={heads}, d={dim}, pi={pi_val}");
+                assert_eq!(gpu_dec.next_pi.to_bits(), cpu_dec.next_pi.to_bits());
+                assert_eq!(gpu_dec.lambda_used.to_bits(), cpu_dec.lambda_used.to_bits());
+                if !gpu_dec.deferred_prefetch.is_empty() { saw_deferred = true; }
+            }
         }
     }
+    assert!(saw_deferred, "expected non-empty packed deferred_prefetch across multi-head sweep");
     Ok(())
 }
 

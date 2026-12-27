@@ -1017,28 +1017,48 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   `head_dim in {64, 80, 128, 256, 512}` as
   `z_{t,l}(b) = max_{g in G_h} precise::divide(float(d_eff - 2 * popcnt(q_bits ^ s_p)), precise::sqrt(float(d_eff)))`,
   scores `score_{t,l}(b) = fma(1.0, z_{t,l}(b), lambda_{t,l} * 1[page(b) in R_{t,l}])` with
-  `lambda_{t,l} = beta + pi_{t,l}` (`beta = 0.15`, `eta = 0.25`, `pi_max = 16.0`), packs
-  `route_score_key(score, logical) = (qsc << 16) | (logical & 0xffff)` where
+  `lambda_{t,l} = beta + pi_{t,l}` (`beta = 0.15`, `eta = 0.25`, `pi_max = 3.5` (`PI_MAX = 3.5`),
+  `DELTA_PI_MAX = 2.0`, `max_safe_lambda(dim) = mul(0.5, sqrt(dim as f32))` so
+  `lambda_max = 3.65 < 4.00 = max_safe_lambda(64) <= max_safe_lambda(D)` across all supported head dims),
+  packs `route_score_key(score, logical) = (qsc << 16) | (logical & 0xffff)` where
   `qsc = clamp(rint(fma(1.0, score, 24.0) * 512.0), 0, 65535)` (`blocks <= 65536`, ties broken by larger
-  logical index), and updates
-  `pi_{t+1,l} = clamp(pi_{t,l} + eta * (float(|B_{t,l} \ R_{t,l}|) - float(kappa)), 0.0, 16.0)`.
+  logical index), and updates `pi` symmetrically against the uncapped physical cold-fault union
+  `M_union = |B_{t,l} \ R_{t,l}|` via `reference::ops::{sub, mul, add}` identically across `select_step`,
+  `select_step_multihead`, and `decision_from_gpu`:
+  `raw_delta = mul(eta, sub(M_union as f32, kappa as f32))`,
+  `cap = max(mul(eta, kappa as f32), DELTA_PI_MAX)`,
+  `pi_{t+1,l} = clamp(add(pi_{t,l}, clamp(raw_delta, -cap, cap)), 0.0, pi_max)`.
   `paged_dyadic_route_t1.metal` accepts optional `residency_bitmap`, `lambda_per_layer`, runs a 32-bit
   threshold search (`1u << 31u`) when LRU scoring is enabled vs 30-bit (`1u << 29u`) when off, filters
   deferred cold candidates `P_{t,l}` by `z(b) >= min_{r in B_{t,l} cap R_{t,l}} z(r)` via a 26-bit
-  threshold search (`1u << 25u`), and emits up to `kappa` `deferred_prefetch_out` indices in ascending
-  logical order (`0` register spills; default-off stays at 30 threshold passes and `page_flags_on = 0`).
+  threshold search (`1u << 25u`), and emits up to `kappa` packed `def_out[at] = rk = ((dim - best + 1u) << 16u) | (logical & 0xffffu)`
+  entries per head (bit 31 = `0`, `<= 0x0201_ffffu`, sentinel `0xffffffffu` for empty slots; `0` register
+  spills across all 51 paged sealed/dyadic PSOs; default-off stays at 30 threshold passes and
+  `page_flags_on = 0`). Multi-head `decision_from_gpu` / `select_step_multihead` track parallel
+  `selected_votes` head occurrence counts, rank `cold_faults` by `Reverse((head_votes, logical))` capped to
+  `gpu_pages` (while using uncapped `M_union` for `next_pi`), decode valid `deferred_packed` entries
+  (`e != u32::MAX`, bit 31 clear, `logical < blocks`) into `(logical = e & 0xffff, agree = e >> 16)`,
+  aggregate `(max_agree, votes, logical)` across cold non-faulted blocks, sort descending
+  `Reverse((max_agree, votes, logical))`, and select up to
+  `min(kappa, gpu_pages.saturating_sub(cold_faults.len()))` unique physical pages in descending priority order.
 - **`0-ULP` deterministic step-barrier prefetch & telemetry:** Under `--spill-deterministic` (default `true`),
   async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` run on independent per-slot
   step streams (`dispatch_slot_prefetch` / `await_slot_step_barrier` / `cancel_slot_prefetch` in
   `serve/spill_arena.rs`, preserving the unscoped arena watermark and closing staging before shutdown
   joins the worker) and commit into
   `\mathcal{R}_{t+1,l} = LRU_C(\mathcal{R}_{t,l} \cup \mathcal{B}_{t,l} \cup (\mathcal{P}_{t,l} \cap \text{committed}))`
-  strictly at the step `t -> t+1` barrier in deterministic order (never admitting COW-invalidated or failed
+  strictly at the step `t -> t+1` barrier before `evict_excess()` in deterministic touch order:
+  (1) resident `\mathcal{R}_{t,l} \cap \mathcal{B}_{t,l}` ascending by `(sel_votes, prior_lru_pos)`,
+  (2) committed `cold_faults` ascending by `(sel_votes, logical)`, and
+  (3) committed `deferred_prefetch` last (MRU tail; `deferred_prefetch.iter().rev()` filtered by
+  `committed_prefetch` in deterministic mode so rank-1 deferred sits at MRU and survives `evict_excess()`,
+  and remaining `committed_prefetch` last in non-deterministic mode; never admitting COW-invalidated or failed
   reads as ghost-resident, and retiring outstanding slot prefetch work when requests finish or cancel,
-  when a cached sequence continues or truncates, and at prefill), guaranteeing `0-ULP` bit-identical GPU attention outputs, `\pi_{t,l}`, and
+  when a cached sequence continues or truncates, and at prefill), guaranteeing `0-ULP` bit-identical GPU
+  attention outputs, `\pi_{t,l}`, and
   `\mathcal{R}_{t,l}` across `128` decode steps under injected `0..3 ms` read jitter. Under `C_gpu = 25%`
   of middle pages, steady-state page-ins/step converge to `<= kappa + 0.15` while `+5 sigma` needles pass
-  through immediately. HTTP responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
+  through immediately even starting at `pi == PI_MAX`. HTTP responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
   `/v1/responses`) emit `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>`
   (`reason` in `{kv_spill, ctx_shift, escalated_exact}`, exposed via `Access-Control-Expose-Headers`) with
   Prometheus series `rustymetal:kv_spill_{events_total,page_ins_total,page_outs_total,transcoded_v2b_total,escalated_exact_total,bytes}`

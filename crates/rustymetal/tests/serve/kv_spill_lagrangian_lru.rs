@@ -171,10 +171,8 @@ fn kv_spill_budget_convergence_and_5sigma_needle_recall() {
             committed.extend_from_slice(&dec.deferred_prefetch);
             lru.commit_step_barrier(&page_ids, &dec, &committed);
             if (step % 80) >= 30 { steady_misses.push(dec.misses as f64); }
-            if (step % 80) >= 30 && lru.pi() < 4.5 {
-                needle_total += 1;
-                if dec.selected.contains(&(needle_blk as u32)) { needle_hits += 1; }
-            }
+            needle_total += 1;
+            if dec.selected.contains(&(needle_blk as u32)) { needle_hits += 1; }
         }
         let avg_page_ins = steady_misses.iter().sum::<f64>() / steady_misses.len() as f64;
         assert!(avg_page_ins <= kappa as f64 + 0.15, "d={dim}: avg_page_ins {avg_page_ins:.3} > {:.2}", kappa as f64 + 0.15);
