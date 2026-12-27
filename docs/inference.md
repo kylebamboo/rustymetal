@@ -476,7 +476,7 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
 [LONG_CONTEXT_BENCH.md](LONG_CONTEXT_BENCH.md) (`examples/long_context.rs`).
 
 **Measured** (M3 Ultra, 4B model; full table, MoE numbers and method in
-[roadmap-history-capabilities.md](roadmap-history-capabilities.md#long-context-v1-kv-cache--q8-quality-log); `examples/bench_long.rs`, `kv_quality.rs`):
+[roadmap-history-capabilities.md](roadmap-history-capabilities.md#long-context-v1-kv-cache--q8-quality-log); `examples/bench_long.rs`, `examples/kv_quality/`):
 
 | Context | full | q8 | window 32k + 4 sinks |
 |---|---|---|---|

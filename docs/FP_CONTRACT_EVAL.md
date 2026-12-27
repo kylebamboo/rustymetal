@@ -16,7 +16,12 @@ Rust <-> Python golden vectors for `rustymetal bench --eval [--share]` and `site
      with `--attn auto` (resolved via `serve::profile::resolve_attn_for_model` to `AttnImpl::Flash`
      in `ExecMode::Fast` when supported, and `AttnImpl::Exact` in `--exact`/`--t2`/`--cpu` or on
      non-Flash models). Passing `--exact` or `--t2` runs timing in `ExecMode::Exact` (Tier T2
-     `0-ULP GPU == CPU`). In `ExecMode::Fast`, timing applies a matching `tune_profile.json`
+     `0-ULP GPU == CPU`). Under `--exact`, `--t2`, or `--cpu`, `offload::cli::check_exact_prompt_len`
+     refuses timing prompt lengths exceeding `EXACT_LONG_PROMPT_LIMIT = 4096` (including the 32K
+     long-context decode prefill `ctx_len - steps` when `--ctx >= 32768`) with exit `2` unless
+     `--allow-slow-exact` is explicitly passed; the timing phase also validates peak KV memory
+     upfront via `kv_estimate` + `check_memory` and generates vocab-safe synthetic prompts via
+     `offload::cli::synthetic_prompt_tokens`. In `ExecMode::Fast`, timing applies a matching `tune_profile.json`
      entry scoped to a `T1ThresholdsGuard` (`apply_bench_tune_profile`); `--no-tune-profile`,
      `--exact`, `--t2`, and `--cpu` force [static T1 thresholds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact),
      and the guard is dropped and re-bound to `T1Thresholds::DEFAULT` before the `--eval` phase.

@@ -99,6 +99,16 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     [Audio contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md) ·
     [CLI reference](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
 
+### Changed
+
+- Benchmark/example CLI hygiene, `> 4096` Exact prompt guards, shared `wsp` dispatch, and `kv_quality` multi-arm sweeps (`offload/cli/bench_guards.rs`, `src/bin/rustymetal.rs`, `src/bin/cli/bench.rs`, `examples/wsp/dispatch.rs`, `examples/kv_quality/{main,metrics,sweep,tests}.rs`, `examples/{bench_decode,bench_prefill,bench_long,bench_matrix,long_context,decode_logits,bench_attn_stages,bench_flash,bench_kv_attention,bench_mla,bench_muse_decode,flash_quality,qmm_quality}.rs`, `examples/eval_ppl/main.rs`, `examples/generate/cli.rs`):
+  - Adds shared `offload::cli` helpers (`EXACT_LONG_PROMPT_LIMIT = 4096`, `check_exact_prompt_len`, vocab-safe `synthetic_prompt_tokens`, `kv_mode_label`), wiring `--allow-slow-exact` (refusing prompt lengths `> 4096` under `--exact`/`--t2`/`--cpu` or `long-context exact` with exit `2` unless overridden), upfront `kv_estimate` + `check_memory`, and `exec_mode`/`attn`/`kv` startup banners across `bench`, `bench-decode` (also adding `--chunk N` ahead of `BD_CHUNK`), `bench-prefill` (adding `--quant`/`--kv-quant`, `--kv-sparse-top-k`, `--[no-]kv-tq4-protect-boundaries`, `--kv-dtype default`, and strict flag validation), `bench-long` (strict unknown-flag exit `2` and `--flag=value` parsing), `bench_matrix` (adding `--quant`/`--kv-quant`, `--kv-sparse-top-k`, `--[no-]kv-tq4-protect-boundaries`), and `long-context`.
+  - Unifies `wsp` subcommand dispatch in `examples/wsp/dispatch.rs` so both `rustymetal wsp` and `cargo run --example wsp` route `discover`, `cache-prelude` (`cache_prelude`), and `tune-loop` (`tune_loop`), lists all 12 `wsp` subcommands in `rustymetal --help`, and forwards extra subcommand args in `rustymetal help <cmd> [subcmd]` before `--help`.
+  - Modularizes `examples/kv_quality.rs` into `examples/kv_quality/{main,metrics,sweep,tests}.rs`, adding repeatable Fast-mode `--arm <quant>[:sparse=<k>[:off|diag|phase-smooth]]` sweeps against a single cached unquantized baseline pass (`LazyStoredLogits` + `std::thread::scope` zero-allocation 2-pass `f64` KL/NLL scoring, `decision_p95_kl`, graceful `"status":"skipped"` for incompatible arms), `--attn exact|flash|auto`, `--t2`, chunked `ExactARunner` for `--compare-exact`, and `-h`/`--help` + strict arg validation across standalone examples (including explicit `<vocab_size>` / `--vocab N` on `decode_logits cmp` and `N >= 517` on `bench_kv_attention`).
+    [CLI reference](docs/CLI_REFERENCE.md#52-benchmark--diagnostic-tools-rustymetal-subcommand--examples) ·
+    [TQ4 contract](docs/FP_CONTRACT_TQ4.md#7-slice-3-cli--serve-wiring-mla-auto-bypass--draftmtp-isolation) ·
+    [Eval contract](docs/FP_CONTRACT_EVAL.md#1-execution-mode--determinism-rule-eval-v1)
+
 ### Fixed
 
 - Contiguous dyadic TQ4 uniform register spills and `spillcheck` audit (`crates/kernels/src/msl/fast/flash_decode_dyadic_tq4_t1.metal`, `crates/kernels/src/bin/spillcheck.rs`, `crates/kernels/src/bin/spillcheck/reflection.rs`):
