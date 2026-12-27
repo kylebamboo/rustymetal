@@ -16,22 +16,31 @@ media handles is in-memory only.
 `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` accept `input_audio`
 and `audio_url`. Generation supports JSON and SSE, including mixed text, image,
 and audio turns on single-model and routed servers. Responses audio requires
-`store: false` and an omitted `previous_response_id`. Token-count routes reject
-audio before preparation.
+explicit `store: false` and an omitted `previous_response_id` (including refusal of a
+`null` field). The Responses and Messages token-count routes reject audio before
+preparation. Responses `function_call_output` and Messages `tool_result` reject
+audio parts.
+
 Each request admits up to 4 clips and each clip produces up to 1500 projector
-tokens. Generation verifies projector presence and applies a request-wide clip
-limit before decoding over-budget clips. Decoded WAV byte length is checked before
-reserving the base64 output buffer. Generation checks placeholder counts and
-header-only `plan` / `plan_audio` budgets against
-`ctx_size` strictly before pixel or PCM decode. Under `ExecMode::Exact`, WAV+mel is
-Tier T0 (`0-ULP`) and `AudioModel` + `LlamaModel` prefill and greedy decode
+tokens. Responses and Messages check projector presence and the request-wide
+clip count before base64 decoding. Chat Completions checks projector presence
+before decoding audio in each message and checks the clip cap before decoding each
+part. The WAV parser scans for decoded length and rejects
+payloads above 16 MiB before reserving the base64 output buffer. Generation checks
+placeholder counts and header-only `plan` / `plan_audio` budgets before pixel or
+PCM decode. The expanded prompt must be strictly shorter than `ctx_size`.
+Under `ExecMode::Exact`, WAV+mel is Tier T0 (`0-ULP`) and `AudioModel` + `LlamaModel` prefill and greedy decode
 (`temperature: 0`) are Tier T2 (`0-ULP` GPU == CPU); `ExecMode::Fast` is Tier T1
 (`< 1e-4` rel. RMS). Under `serve --context-shift`, media requests fail closed across
 ingress (`400` pre-truncation for over-long prompts; `max_new <= ctx_size - prompt_len`
 with `finish_reason: "length"`), scheduler (`shift_full_slots` skips media slots), and
 `KvCache` (`first_media_pos` refuses `shift_context` and `write_state` until rewound to
 `len <= first_media_pos`), keeping `ExecMode::Exact` media prefill/decode `0-ULP`
-bit-identical to `--context-shift` off. [HTTP input formats](SERVE_REFERENCE.md#image-and-audio-input---mmproj)
+bit-identical to `--context-shift` off. The mixed-media Exact serving fixture checks
+bitwise pre-sampling logits and selected token IDs against direct CPU and GPU
+forward with matching call boundaries. It exercises JSON on Chat Completions,
+Responses, and Messages and SSE on Responses and Messages through the router.
+[HTTP input formats](SERVE_REFERENCE.md#image-and-audio-input---mmproj)
 
 ---
 

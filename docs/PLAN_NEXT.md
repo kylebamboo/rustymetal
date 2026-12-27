@@ -303,7 +303,8 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
    (paged attention, continuous batching, defragmentation) is deferred until serving is explicitly
    in scope; the single-sequence KV cache is sufficient (docs/COMPACTION.md). *Superseded:*
    `rustymetal serve` now does multi-slot `B > 1` batched decode over per-slot caches with a CoW radix
-   prefix cache; the block-table pool (`kvcache::PagedKvPool`) exists but serve does not use it yet.
+   prefix cache. `serve --paged-kv` opts into the block-table pool for eligible models, including
+   Qwen3.5 hybrid, LFM2, and LFM2-MoE. See [current serving support](SERVE_REFERENCE.md#overview--flags).
 
 ## Next (decided 2026-12-11)
 1. GGUF MoE (loader mapping + gathered GGUF kernels), with Qwen3.5 GGUF loading.

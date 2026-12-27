@@ -906,10 +906,8 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}`), preserving `q_norm`/`k_norm`,
   `output_gate`, `attn_temp_scale`, and active LoRA adapters (refused on LFM2). `PagedPoolGeometry`
   (`pool/geom.rs`, derived from `KvModelTopology::from_model`) compacts `PagedKvPool` to `num_attn_layers`
-  (`~75%` fewer pool layers on 3:1 hybrids), while per-sequence recurrent state (`GatedDeltaNet` on
-  `Qwen35Hybrid`, `ShortConv` on `Lfm2` / `Lfm2Moe`) lives in `PagedSeq::linear` and commits atomically via
-  `PagedBatchWriteTx::pending_linear` (keeping `GatedDeltaNet` recurrence exact and `Lfm2`'s `F32` residual
-  stream intact). Dense `Exact` matches contiguous `forward` / `forward_batch_tokens_selected` under
+  (`~75%` fewer pool layers on 3:1 hybrids). [Hybrid recurrent paging](#hybrid-recurrent-paging)
+  defines the per-sequence state commit and memory accounting. Dense `Exact` matches contiguous `forward` / `forward_batch_tokens_selected` under
   matched per-slot call segmentation (contiguous `forward` may split prompts on `cache.forward_chunk()`,
   whereas `forward_batch_tokens_paged` executes the caller-supplied slot spans) at
   **0-ULP (`to_bits()`)** on both GPU and CPU (and **0-ULP `GPU == CPU == contiguous Flash`** under
@@ -982,6 +980,37 @@ with `paged_kv = true` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`. Fast GP
 `--context-shift`, `--slot-save-path`, `--cache-disk`, speculative flags (`--draft-*`, `--spec-ngram`,
 `--mtp > 0`, `--mtp-model`), `--mmproj`, residual steering, and bidirectional encoders;
 `serve/profile.rs::apply_resolved_knobs` skips cached tune-profile `attn` overrides when `paged_kv` is enabled.
+
+### Hybrid recurrent paging
+
+`PagedPoolGeometry` maps each uniform full-global attention layer to a compact pool index and
+requires at least one such layer. `PagedSeq::linear` keeps state at model-layer indices
+(`GatedDeltaNet` on Qwen3.5 hybrids, `ShortConv` on LFM2 / LFM2-MoE). The forward pass reads each
+sequence's committed state and stages its replacement with `PagedBatchWriteTx::set_linear_state`.
+The LFM2 path keeps an F32 residual stream. A nonempty append through `PagedKvPool::begin_append`
+on a recurrent pool or sequence returns `"paged_kv: recurrent pool writes require forward_batch_tokens_paged"`.
+`commit_with_roots` requires a staged state for every recurrent layer of each slot that appends
+tokens. It evaluates the state arrays with the logits and KV writes before publishing the new state
+and advancing the sequence length. Slots that append zero tokens keep their committed recurrent
+state.
+
+Serving budgets recurrent storage outside the compact pool in both `paged_raw_bytes` and
+`estimate_path_paged_kv_bytes`. The recurrent term is `(slots + radix_cap) * per_slot_bytes`.
+Let `bucket` round each allocation up to 16 KiB with a one-page minimum. The per-layer estimate
+for one sequence is:
+
+- Qwen3.5 Gated DeltaNet: `bucket(max(K − 1, 0) * (2 * Hk * Dk + Hv * Dv) * activation_bytes)
+  + bucket(4 * Hv * Dv * (Dk + 1))`. The second allocation includes the F32 scan state and
+  one output row.
+- LFM2 ShortConv: `bucket(4 * max(K − 1, 0) * hidden_size) + bucket(4)` for the F32 convolution
+  history and one F32 placeholder.
+
+The GGUF header estimate uses parsed topology when available. The metadata fallback excludes
+`nextn_predict_layers` from the body count. Qwen3.5 uses the Boolean `attention.recurrent_layers`
+mask when long enough, otherwise it counts full layers with `body_layers / full_attention_interval`
+(default 4, minimum 1). LFM2 can count attention layers from positive KV head-count array entries.
+Scalar head-count metadata stays scalar, and the fallback counts periodic Qwen3.5 layers and
+estimates pool bytes without a loop over the layer count.
 
 ### Fast sealed-page routing and moments
 
@@ -1168,6 +1197,13 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   `Vec<u32>` turn transcripts for opt-in turn-boundary lossless recall on `/v1/responses`
   (`kv_spill_escalate_exact: true` with `previous_response_id`, emitting `escalated_exact` and bypassing
   prefix cache and sparse/spilled KV).
+
+The Qwen3.5 and LFM2-MoE serving fixtures compare dense `SealedTq4` lossless NVMe spill
+(`kv_spill_transcode_v2b: false`) against the same paged configuration with spilling disabled.
+Greedy text and returned token log probabilities match at prefill and after an exact-anchor
+continuation that recalls pages. The sparse spill fixtures exercise cold-page routing and check
+the same outputs across independent spill runs. Cold-page routing applies a score penalty, so the
+sparse replay check compares runs with the same spill configuration.
 
 ### Fast paged dense attention
 

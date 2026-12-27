@@ -2,9 +2,9 @@
 
 Part of the floating-point contract ([FP_CONTRACT.md](FP_CONTRACT.md)). It pins flash attention ("Flash
 attention (opt-in)" there) over the opt-in KV cache modes ("KV cache modes" there): a sliding window with
-sinks, and a quantised cache. **Each combination is its own numerical definition**, GPU == CPU bit for bit
-(T2) under that definition. None of them is bit-equal to the exact attention of the same cache mode, and
-none is promised to be close to it; closeness is measured and reported, as for flash vs exact today.
+sinks, and a quantised cache. Each T2 combination has its own numerical definition and matches
+bit for bit on GPU and CPU under that definition. Fast GPU paths follow their respective T1
+contracts. Comparisons against exact attention use the measurements for the specific cache mode.
 
 Status:
 
@@ -15,7 +15,7 @@ Status:
 | flash + 8-bit quantised full cache | **implemented** (stage 2) | [Flash + quantised](#flash--quantised-cache) |
 | flash + tq4 / tq-k8v4 full cache | **implemented** | [FP_CONTRACT_TQ4.md §5](FP_CONTRACT_TQ4.md#5-encode-poisonzero-norm-guards-decode--attention) |
 | flash + sealed Block-H64 (`tq4` / `tq-k4v2` / `tq-k3v2`) | **implemented** | [fp-contract/kvcache.md](fp-contract/kvcache.md#sealed-block-h64-global-kv) (direct sealed dispatch; contiguous & paged Fast GPU; windowed refused) |
-| flash + paged KV (`Standard` / `MiniCpm5` / `Qwen35Hybrid` / `Lfm2`, `D <= 512`) | **implemented** | [fp-contract/kvcache.md](fp-contract/kvcache.md#exact--cpu-paged-flash-attention-primflashattentionpaged) (Fast GPU dense/TQ4/sealed & Exact/CPU `Prim::FlashAttentionPaged`, `0-ULP` GPU == CPU == contiguous `try_flash_attention`) |
+| flash + paged KV (`Standard`, `MiniCpm5`, Qwen3.5 hybrid, LFM2, LFM2-MoE, `D <= 512`) | **implemented** | [Exact/CPU paged flash](fp-contract/kvcache.md#exact--cpu-paged-flash-attention-primflashattentionpaged) (`Prim::FlashAttentionPaged` for dense KV, `0-ULP` GPU == CPU == contiguous `try_flash_attention`). Fast GPU supports dense, TQ4, and sealed paging under the corresponding T1 contracts. |
 | flash + window + quantised | written up only; refused | [The triple](#the-triple-flash--window--quantised) |
 | flash + affine `q4` (full or windowed) | refused (4-bit is an experiment) | none |
 

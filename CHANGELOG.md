@@ -7,6 +7,19 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `serve --paged-kv` and router `paged_kv` support Qwen3.5 hybrid, LFM2, and LFM2-MoE with
+  uniform full-causal attention layers. The page pool holds only attention layers, and each
+  sequence commits its recurrent state with its KV pages. Prefix reuse requires an exact cached
+  anchor. [KV contract](docs/fp-contract/kvcache.md#hybrid-recurrent-paging)
+- `POST /v1/responses` and `POST /v1/messages` accept `input_audio` and `audio_url` WAV parts,
+  including mixed-media prompts and JSON or SSE output. Responses audio requires explicit
+  `store: false` and an omitted `previous_response_id`. Both token-count routes reject audio.
+  [Serving reference](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj)
+- The Apple silicon release suite runs `spillcheck --ratchet`. It checks both Metal register-spill
+  flags against the baseline for the GPU, macOS build, and capability tuple, and enforces the
+  existing static threadgroup memory limit for dyadic and page-moments pipelines.
+  [Developer checks](docs/developing.md#checks)
+
 - `rustymetal serve --fuse-adapter DIR` and router `models[].fuse_adapter` merge one
   PEFT-style LoRA/DoRA adapter into a supported dense float base at load, preserving weight dtypes.
   Decoder `GET /props` reports fused adapter metadata. Slot saves and the disk prompt cache

@@ -15,8 +15,15 @@ for `i < leading_dense_block_count` (all layers on `lfm2`), else MoE.
 
 The decoder runs on the Nemotron-H block machinery ([FP_CONTRACT_NEMOTRON_H.md](FP_CONTRACT_NEMOTRON_H.md)): each layer is
 two single-mixer blocks (operator, then feed-forward), so the cache, the serve prefix cache, `--kv-dtype`, chunked
-prefill and every refusal below apply as they do there. `Config::num_layers` and the cache's slot count are the block
-count (48 on LFM2-8B-A1B); only the attention blocks hold K/V, only the conv blocks a state.
+prefill and the contiguous cache rules apply as they do there. `Config::num_layers` and the
+contiguous cache's layer count are the block count (48 on LFM2-8B-A1B). Attention blocks hold K/V
+and conv blocks hold recurrent state.
+
+`serve --paged-kv` supports LFM2 and LFM2-MoE with uniform full-causal attention blocks. The paged
+forward keeps F32 residuals, uses a compact pool for attention blocks, and stages each sequence's
+ShortConv state at its original block index. Active LoRA adapters and residual steering are
+refused. Prefix reuse requires the complete cached recurrent anchor. See
+[hybrid recurrent paging](fp-contract/kvcache.md#hybrid-recurrent-paging).
 
 - **Short convolution** (`ShortConv`), input `h = RMSNorm(x)`, all in f32 over contracted ops:
   1. `[b | c | x] = in_proj(h)` (three slices of `D`, in that order);

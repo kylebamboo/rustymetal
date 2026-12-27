@@ -281,7 +281,7 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   slots with private tails ([Serving reference](SERVE_REFERENCE.md#shared-radix-kv-trunks)); passing
   `--paged-kv` on Fast GPU (default) or under `--exact` / `--t2` / `--cpu` (with `--attn auto`, `--attn exact`, or `--attn flash` when `head_dim <= 512`) runs
   `PagedKvPool`, CoW `PagedRadixCache`, and 2-tier LRU reclamation on eligible full-causal
-  `Standard | MiniCpm5 | Qwen35Hybrid | Lfm2` models (dense, `tq4`, or `tq-k8v4` in 256-token blocks; Fast GPU also resolves
+  `Standard`, `MiniCpm5`, Qwen3.5 hybrid, LFM2, and LFM2-MoE models (dense, `tq4`, or `tq-k8v4` in 256-token blocks; Fast GPU also resolves
   `tq4` to `SealedTq4` and supports `tq-k4v2`, `tq-k3v2`, and sealed `--kv-sparse-top-k` using a 16-token
   lossless sink and 64-token sealed pages; [Serving reference](SERVE_REFERENCE.md#overview--flags)).
   Legacy dense and TQ4 pools allocate fixed-size physical blocks `[num_blocks, Hkv, block_size, D]` per layer
@@ -290,17 +290,21 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   and active tails, with refcounted Copy-on-Write sharing across sequences. Each sequence is a
   `PagedSeq` (alias `SeqBlocks`) owning its blocks by RAII: `fork()` / `fork_prefix(n)` share blocks,
   `truncate(new_len)` trims (for sealed pools, direct forks and truncations inside previously sealed pages fail
-  with `ERR_REPLAY`, while radix reuse clamps to the sealed page boundary), `Drop` returns every block to the free list. Appending is a two-phase
+  with `ERR_REPLAY`, while stateless radix reuse clamps to the sealed page boundary).
+  Hybrid sequences with recurrent state reuse only the complete committed anchor and refuse
+  intermediate forks and truncation. `Drop` returns every block to the free list. Appending is a two-phase
   transaction, `pool.begin_append(&mut seq, t)` → `tx.write_layer(layer, &k_new, &v_new)` for every layer →
-  `tx.commit()` (for dense and legacy TQ4 pools; sealed pools require `PagedBatchWriteTx`): CoW and tail blocks are allocated up front and written in place (`Prim::PagedKvCopyBlock` /
+  `tx.commit()` (for stateless dense and legacy TQ4 pools; sealed and recurrent pools use `PagedBatchWriteTx`): CoW and tail blocks are allocated up front and written in place (`Prim::PagedKvCopyBlock` /
   `Prim::PagedKvWrite`, no full-pool copy); dropping the transaction (or an allocation fault) frees only the
   newly allocated blocks and leaves `seq` and its siblings bit-identical; a commit refuses while external
   references to `k_pool` / `v_pool` are live. For multi-sequence steps, `pool.begin_batch_append(&mut seqs, counts)`
   returns a `PagedBatchWriteTx` (`PagedSeqView`, `SlotQkv`) that reserves CoW/tail blocks for all `B` sequences
   atomically, chains per-layer writes linearly and attends strictly off post-write planes in
   `write_and_attend_layer` / `write_and_attend_pre_rope`, and commits in one `eval` via `commit_with_roots`; `LlamaModel::forward_batch_tokens_paged`
-  wraps this as a single-graph paged forward bridge for `Standard | MiniCpm5 | Qwen35Hybrid | Lfm2` under both Fast GPU and Exact/CPU
-  (0-ULP vs contiguous in Exact dense mode; 0-ULP GPU == CPU in Exact `Tq4`/`TqK8V4`). `pool.bucketed_bytes()` /
+  wraps this as a single-graph paged forward bridge for the supported architectures under both Fast GPU and Exact/CPU.
+  Hybrid forwards stage every changed recurrent layer's state alongside the attention writes.
+  Dense Exact matches contiguous with the same per-slot forward segmentation (0-ULP). Exact
+  `Tq4`/`TqK8V4` is 0-ULP GPU == CPU. `pool.bucketed_bytes()` /
   `PagedKvPool::estimate_bucketed_bytes(_for_model)` report 16 KiB-bucketed pool + scratch bytes (including the
   128 MiB TQ4 prefill scratch allowance on legacy `Tq4`/`TqK8V4` pools, and packed/sparse pool plus live owned raw
   bytes on sealed pools). Attention reads through the block table with

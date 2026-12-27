@@ -127,10 +127,11 @@ cargo test --release -- --ignored                        # real-model tests (set
 
 `make test`, including the release phase of `make check` and Gate #1, runs the default inventory
 through the spill ratchet once on Apple silicon. The ratchet checks both spill bits against the
-fixture for the exact GPU, macOS build, and capability tuple. It also applies the existing
+fixture for the exact GPU, macOS build, and capability tuple. The fixture lists pipelines with
+nonzero spill bits. An audited name absent from the fixture is expected to have both bits clear. It also applies the existing
 16,384-byte static threadgroup memory ceiling to the MLA dyadic and page-moments, paged
 sealed/dyadic, and contiguous dyadic TQ4 families. A new bit, a cleared baseline bit, or a
-removed baseline pipeline fails the check. Verify intended baseline edits with two matching raw
+removed pipeline with recorded spill bits fails the check. Verify intended baseline edits with two matching raw
 captures under the GPU lock with `RUSTYMETAL_NO_PIPELINE_CACHE=1` and record their provenance in
 the fixture. The debug suite skips the full scan.
 

@@ -114,6 +114,12 @@ for its inference-only Exact and Fast primitives, padding and state stores.
 projections included): [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md). The conv,
 gates and norms are differentiable graphs. Qwen3.5-MoE hybrids (`qwen3_5_moe_text`, `qwen35moe`) load with a sparse MoE in place of the MLP; Qwen3-Next (`qwen3_next`) is refused at load.
 
+**Paged serving.** Qwen3.5 hybrids with uniform full-causal attention use paged KV only for
+their attention layers. The paged forward applies `GatedDeltaNet` to each sequence with its own
+committed `LinearState` and stages the replacement for the KV transaction. The serving scheduler
+can reuse a recurrent sequence only at its complete cached anchor. See
+[hybrid recurrent paging](fp-contract/kvcache.md#hybrid-recurrent-paging).
+
 - **Evidence:** `rustymetal/tests/linear_attention/`: the recurrence GPU == CPU == an independent hand-written
   oracle (HF's [Dk, Dv] state layout, its own lane loops) on random and adversarial inputs (NaN/inf in q, k,
   v and the state, decays 0 and 1, `exp(g)` underflow, β = 0 and 1, subnormals, T up to 300, Dk not a

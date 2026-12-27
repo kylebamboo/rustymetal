@@ -542,9 +542,12 @@ cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries
 [Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
 covers incremental GPU page sealing, direct reduction of small retained page sets, cache
 materialization at prefill and replay boundaries, and packed-tree memory accounting.
+[Hybrid recurrent paging](fp-contract/kvcache.md#hybrid-recurrent-paging) covers the compacted
+attention pool, exact-anchor reuse, recurrent state commit and memory estimates for Qwen3.5
+hybrid and LFM2 / LFM2-MoE.
 [Tiered sealed-page spilling](fp-contract/kvcache.md#tiered-sealed-page-spilling-lagrangian-dual-lru--v4-to-v2-down-tiering)
-specifies the initial and reset price for dual LRU and how selected cold faults reduce the
-deferred-read budget. Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
+specifies the initial and reset price for dual LRU, how selected cold faults reduce the
+deferred-read budget, and the lossless hybrid recall checks. Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)
 
@@ -568,7 +571,7 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 `erf_f32`/`gelu_erf_f32` (and `tanh` GELU for GGUF `bert`), pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizer validation:
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
 T5 encoders, bidirectional sliding-window attention, HF tokenizer post-processor ID validation, and Unigram UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
-[FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, zero-KV readout, and `/v1/chat/completions` audio (`input_audio` / `audio_url`, mixed text + image + audio turns, pre-decode placeholder & header-only budget admission, Exact T2 `0-ULP` prefill/greedy decode): [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, pre-decode context admission, and modality-specific handles in the shared projector cache. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
+[FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, zero-KV readout, and `/v1/chat/completions`, stateless `/v1/responses`, and `/v1/messages` audio (`input_audio` / `audio_url`, mixed text + image + audio turns, pre-decode placeholder and header-only budget admission, Exact T2 `0-ULP` prefill/greedy decode): [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, pre-decode context admission, and modality-specific handles in the shared projector cache. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
 [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) covers MoE placement (including NemoChonk 2-matrix `UpDownOnly` pre-mixer `pread` overlap and budget accounting),
 [expert slot ownership during prefill seeding and decode](FP_CONTRACT_SSD_OFFLOAD.md#62-moeslotdirectory-determinism--two-phase-atomic-rollback),
 [virtual MoE extent segments](FP_CONTRACT_SSD_OFFLOAD.md#65-virtual-moe-extent-segments-virtualexpertsegment) (with resident 1-launch collapse and OOB-`NaN`-safe 2-bucket `SplitExperts` in [fp-contract/moe.md](fp-contract/moe.md#virtual-moe-extents--oob-nan-safe-2-bucket-splitexperts)),

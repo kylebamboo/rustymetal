@@ -73,6 +73,9 @@ path, max difference below 1e-4; GPU == CPU bit for bit; cached prefill == token
 LoRA adapters, attached residual steering, `forward_tapped`, `pre_mlp_states_at`, `excise`, speculative decoding (`--draft-model`, n-gram
 lookup, MTP) and context shift are refused on Nemotron-H with an `Unsupported` error: the Mamba2
 layers keep no per-step state snapshots to rewind, and their blocks are not in `model.layers`.
+`--paged-kv` also refuses the Mamba2 stack with `"paged_kv: model has recurrent state; paged KV is not supported"`.
+The LFM2 ShortConv path through the shared block machinery has its own
+[paged serving contract](FP_CONTRACT_LFM2.md#1-architecture).
 
 The read-only `hidden_states_at` and `hidden_states_at_exact` APIs capture the
 Exact post-block residual. Exact attention and pre-down probes plus eligible

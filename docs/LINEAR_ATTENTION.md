@@ -175,7 +175,9 @@ API: `Array::try_gated_delta_rule(q, k, v, alpha, beta, state) -> (state', y)` (
 { conv, s }`. `Block.mixer` is now `Mixer::{Attention(Attention), Linear(Box<GatedDeltaNet>)}` (with
 `Block::attn()`/`attn_mut()`); `Config.hybrid: Option<HybridConfig>` (`layer_types`, the `linear_*`
 sizes, `rotary_dim`, `attn_output_gate`, `zero_centred_norms`); `KvCache` keeps one `LinearState` per
-linear layer (`KvCache::linear_state(i)`). Qwen3.5's tokenizer pattern (`\p{M}` joined to letters) is
+linear layer (`KvCache::linear_state(i)`). With `serve --paged-kv`, only full attention
+layers occupy pool slots, while each paged sequence keeps its Gated DeltaNet state. See
+[hybrid recurrent paging](fp-contract/kvcache.md#hybrid-recurrent-paging). Qwen3.5's tokenizer pattern (`\p{M}` joined to letters) is
 supported.
 
 What is exact and how it is checked (`tests/linear_attention/`):

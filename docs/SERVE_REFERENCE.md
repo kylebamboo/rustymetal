@@ -148,10 +148,11 @@ the divisor's sign, including signed zero. A zero divisor raises `modulo by zero
   its KV is reused across them.
 - **Responses and Messages audio** accepts both audio wire forms listed above in top-level message
   content (`input[i].content` and `messages[i].content`), with JSON or SSE output. Mixed text, image,
-  and audio retains the content order. Anthropic `cache_control` breakpoints before or after
-  audio are preserved when using Jinja templates. Responses requires an explicit `"store": false`
-  and an omitted `previous_response_id` on audio requests. Both token-count endpoints reject audio.
-  Audio inside tool outputs is unsupported.
+  and audio retain their order. With Jinja rendering, Messages preserves the last non-null
+  `cache_control` marker in each contiguous run of text and media parts, including a marker on an
+  audio block. Responses requires explicit `"store": false` and rejects a present
+  `previous_response_id` field, including `null`. Both token-count endpoints reject audio.
+  Responses `function_call_output` items and Messages `tool_result` blocks reject audio parts.
 - Formats: JPEG (baseline / progressive), PNG, GIF (first frame), BMP, decoded to the reference's exact pixels;
   WebP (lossless matches the reference pixels, lossy follows libwebp, and animated WebP uses its first composited frame);
   TGA / PSD / HDR / PIC / PNM refused by name.
@@ -159,6 +160,7 @@ the divisor's sign, including signed zero. A zero divisor raises `modulo by zero
   oldest are forgotten first, never one with a held projector entry; a request that already prepared media keeps its handle): an item seen again after being
   forgotten gets new media ids, so only its KV prefix reuse is lost. A chat request can carry up to 16
   images and up to 4 WAV audio clips (`16 kHz` mono/stereo PCM16/IEEE F32, `<= 30 s`, `<= 16 MiB` raw WAV, `<= 1500` tokens/clip).
+  Before reserving a base64 decode buffer, the server rejects a decoded WAV length above 16 MiB.
   Placeholder counts and header-only token budgets (`plan` / `plan_audio`, per-modality and combined against `ctx_size`)
   are verified strictly before pixel or PCM decoding starts. The [image decoder limits](VISION.md#image-admission-and-decode-errors) apply
   when the server decodes pixels. Each reusable prefix boundary (`system_prefix_len`, `cache_control`) grows by the extra tokens
