@@ -457,6 +457,8 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastTq4FlashDecode { .. }
         | Prim::FastTq4FlashDecodePaged { .. }
         | Prim::FastMlaAttention { .. }
+        | Prim::MlaDyadicReady
+        | Prim::MlaDyadicSeal { .. }
         | Prim::FastMlaKvPrep { .. }
         | Prim::FastQkvRmsNormRope { .. }
         | Prim::FastMhcPreMix

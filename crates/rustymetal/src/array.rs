@@ -173,6 +173,14 @@ impl Array {
         Ok(a)
     }
 
+    /// Share the attention input's layout once the newly sealed MLA pages are ready.
+    pub(crate) fn with_mla_seal(&self, seal: &Array) -> Result<Array> {
+        Array::new(
+            self.dtype(), self.shape().to_vec(), self.strides().to_vec(), self.offset(), self.device(),
+            State::Pending { prim: Prim::MlaDyadicReady, inputs: vec![self.clone(), seal.clone()] },
+        )
+    }
+
     /// Typed byte-offset view into a packed multi-dtype `ExecMode::Fast` output buffer (e.g.
     /// `Prim::FastGemma4PostAttnNorms`'s `F32` `r_in` sub-buffer or `Prim::FastMoeRouteSoftmax`'s
     /// `U32` `idx` sub-buffer).

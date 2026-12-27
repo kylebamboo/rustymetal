@@ -90,7 +90,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   [Fast sealed-page routing and moments](fp-contract/kvcache.md#fast-sealed-page-routing-and-moments) ·
   [Fast paged quantized attention](FP_CONTRACT_TQ4.md#fast-paged-quantized-attention) ·
   [Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
-  (five-input `Prim::FastMlaAttention` overload via 17 `t1_mla_dyadic_*` kernels in `Domain::FastAttn`, `<= 16 KiB` static SRAM)
+  (`Prim::FastMlaAttention` overload with GPU page sealing and dyadic monoid subtraction in `Domain::FastAttn`, `<= 16 KiB` static SRAM)
 - **Fast dispatch thresholds:** `T1Thresholds` is a validated tuple. A thread-local `T1ThresholdsGuard`
   takes precedence over the atomic process default and restores the prior scope on drop.
   `ExecMode::Exact` uses fixed schedules. Fast decoder serving binds per-model

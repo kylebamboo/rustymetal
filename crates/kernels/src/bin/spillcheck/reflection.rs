@@ -29,7 +29,7 @@ pub(super) fn reflect(ctx: &Context, names: &[String]) -> kernels::metal::Result
         let flags: SpillFlags = ctx.device.compute_pipeline_spill_flags(&func)?;
         let rs = u8::from(flags.register_spill);
         let tis = u8::from(flags.thread_invariant_register_spill);
-        let sram = if name.starts_with("t1_mla_dyadic_") || is_contiguous_dyadic_kernel(name) {
+        let sram = if name.starts_with("t1_mla_dyadic_") || name.starts_with("t1_mla_page_moments_") || is_contiguous_dyadic_kernel(name) {
             let bytes = ctx.device.new_compute_pipeline(&func)?.static_threadgroup_memory_length();
             spilling += usize::from(bytes > 16 * 1024);
             format!(" staticThreadgroupMemoryLength={bytes}")

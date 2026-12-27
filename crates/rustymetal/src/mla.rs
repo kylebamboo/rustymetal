@@ -258,7 +258,7 @@ pub(crate) fn encode_fast_mla_gpu(
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
-    if inputs.len() == 5 {
+    if inputs.len() == 4 {
         return dyadic::encode((ctx, enc), (scale_bits, offset), inputs, ins, out, scratch);
     }
     if dv > 512 {
@@ -447,7 +447,7 @@ pub(crate) fn run_mla_cpu(
 // Compressed latent KV cache methods on `KvCache` (`mla_kv: Vec<Option<Array>>`)
 // ---------------------------------------------------------------------------
 
-const MLA_KV_MIN_CAP: usize = 256;
+pub(crate) const MLA_KV_MIN_CAP: usize = 256;
 
 fn next_mla_cap(cur: usize, need: usize) -> usize {
     let mut cap = cur.max(MLA_KV_MIN_CAP);

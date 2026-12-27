@@ -8,6 +8,7 @@ pub(crate) struct MlaSparseLayer {
     pub blocks: usize,
     pub sketches: Vec<Vec<u32>>,
     pub forest: Vec<Vec<Box<[f32]>>>,
+    pub gpu: Option<[Array; 2]>,
     pub uploaded: Option<[Array; 3]>,
 }
 

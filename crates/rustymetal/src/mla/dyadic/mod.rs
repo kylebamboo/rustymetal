@@ -1,7 +1,7 @@
 //! Sparse decode over the already compressed, unquantised Classic MLA latent.
 use crate::array::NodeIds;
 use crate::kvcache::{KvCache, MlaSparseLayer};
-use crate::{Array, Dtype, Error, Result};
+use crate::{Array, Device, Dtype, Error, Result};
 use reference::rope::Scaling;
 
 mod attention;
@@ -14,6 +14,7 @@ mod tests;
 mod tree;
 
 pub(super) use ops::{encode, run_cpu};
+pub(crate) use ops::encode_seal;
 
 const CONTENT: usize = 512;
 const ROTARY: usize = 64;
@@ -45,7 +46,23 @@ fn splits(k: usize) -> usize {
 }
 
 impl KvCache {
-    /// Return a pending sparse decode from the committed prefix plus the current token.
+    fn mla_sparse_eligible(&self) -> bool {
+        self.config().quant.is_none() && !self.in_spec_verify && !self.capture_spec_steps && !self.has_mm_positions()
+    }
+
+    /// Return a latent view whose GPU graph also seals pages for non-absorbed prefill.
+    pub(crate) fn mla_sparse_prefill(
+        &self, layer: usize, active: &Array, updated: &Array, rotary: &Rotary<'_>,
+    ) -> Result<Option<Array>> {
+        if self.config().dyadic_sparse.is_some() && self.mla_sparse_eligible()
+            && let Some(([tree, _], true)) = self.mla_seal_gpu(layer, active, updated, rotary)?
+        {
+            return Ok(Some(active.with_mla_seal(&tree)?));
+        }
+        Ok(None)
+    }
+
+    /// Return an absorbed prefill with page sealing, or a sparse single-query decode.
     pub(crate) fn mla_sparse_step(
         &self,
         layer: usize,
@@ -60,19 +77,30 @@ impl KvCache {
         if config.top_k == 0 {
             return Err(Error::InvalidArgument("dyadic sparse top_k must be >= 1".into()));
         }
-        let &[b, _, 1, WIDTH] = q.shape() else { return Ok(None) };
-        if self.config().quant.is_some() || self.in_spec_verify || self.capture_spec_steps || self.has_mm_positions() {
+        let &[b, _, queries, WIDTH] = q.shape() else { return Ok(None) };
+        if !self.mla_sparse_eligible() {
             return Ok(None);
         }
+        if queries != 1 {
+            return self.mla_sparse_prefill(layer, active, updated, rotary)?
+                .map(|sealed| q.try_fast_mla_attention(&sealed, CONTENT, scale, self.len(), true))
+                .transpose();
+        }
         let blocks = self.len().saturating_sub(SINK) / PAGE;
+        if active.device() == Device::Gpu {
+            let sealed = self.mla_seal_gpu(layer, active, updated, rotary)?;
+            if blocks <= config.top_k {
+                let dependent = match sealed {
+                    Some(([tree, _], true)) => active.with_mla_seal(&tree)?,
+                    _ => active.clone(),
+                };
+                return Ok(Some(q.try_fast_mla_attention(&dependent, CONTENT, scale, self.len(), true)?));
+            }
+            let (metadata, _) = sealed.ok_or_else(|| Error::Internal("dyadic sparse MLA missing metadata".into()))?;
+            return Ok(Some(build(q, active, &metadata, config.top_k, scale)?));
+        }
         if blocks <= config.top_k {
-            return Ok(Some(q.try_fast_mla_attention(
-                active,
-                CONTENT,
-                scale,
-                self.len(),
-                true,
-            )?));
+            return Ok(Some(q.try_fast_mla_attention(active, CONTENT, scale, self.len(), true)?));
         }
         if blocks > MAX_BLOCKS {
             return Err(Error::Unsupported(
@@ -89,7 +117,7 @@ impl KvCache {
             *state = empty_layer(id, b);
         }
         if state.uploaded.is_none() || state.blocks != blocks {
-            tree::refresh(state, old, blocks, layer, rotary)?;
+            tree::refresh_cpu(state, old, blocks, layer, rotary)?;
         }
         let metadata = state
             .uploaded
@@ -99,7 +127,49 @@ impl KvCache {
         state.source = NodeIds::of([updated]);
         Ok(Some(result))
     }
+
+    fn mla_seal_gpu(
+        &self, layer: usize, active: &Array, updated: &Array, rotary: &Rotary<'_>,
+    ) -> Result<Option<([Array; 2], bool)>> {
+        let &[batch, 1, rows, WIDTH] = active.shape() else { return Ok(None) };
+        if active.device() != Device::Gpu {
+            return Ok(None);
+        }
+        let blocks = rows.saturating_sub(SINK) / PAGE;
+        if blocks == 0 {
+            return Ok(None);
+        }
+        if blocks > MAX_BLOCKS {
+            return Err(Error::Unsupported("dyadic sparse MLA exceeds 65535 middle blocks".into()));
+        }
+        let capacity = (updated.shape()[2].saturating_sub(SINK) / PAGE).clamp(blocks, MAX_BLOCKS);
+        let source = NodeIds::of(self.mla_store(layer));
+        let mut states = self.mla_sparse.lock().unwrap_or_else(|poison| poison.into_inner());
+        let state = states.entry(layer).or_insert_with(|| empty_layer(source.clone(), batch));
+        if state.source != source || state.blocks > blocks || state.forest.len() != batch {
+            *state = empty_layer(source, batch);
+        }
+        let changed = state.blocks != blocks;
+        if changed {
+            state.gpu = Some(tree::seal(state.gpu.as_ref(), (state.blocks, blocks, capacity), active, layer, rotary)?);
+            state.blocks = blocks;
+        }
+        state.source = NodeIds::of([updated]);
+        Ok(state.gpu.clone().map(|metadata| (metadata, changed)))
+    }
+
 }
+
+/// Resident metadata for one latent layer and batch row, including allocator rounding.
+pub(crate) fn metadata_bytes(capacity: usize, context: usize) -> usize {
+    if context < SINK + PAGE {
+        return 0;
+    }
+    let pages = (capacity.saturating_sub(SINK) / PAGE).min(MAX_BLOCKS);
+    crate::alloc::bucket(pages * tree::RECORD * 4) + crate::alloc::bucket(tree::COEFFS * 4)
+}
+
+pub(crate) const METADATA_BYTES_PER_TOKEN: usize = tree::RECORD * 4 / PAGE;
 
 fn empty_layer(source: NodeIds, batch: usize) -> MlaSparseLayer {
     MlaSparseLayer {
@@ -107,11 +177,12 @@ fn empty_layer(source: NodeIds, batch: usize) -> MlaSparseLayer {
         blocks: 0,
         sketches: vec![Vec::new(); batch],
         forest: (0..batch).map(|_| Vec::new()).collect(),
+        gpu: None,
         uploaded: None,
     }
 }
 
-fn build(q: &Array, kv: &Array, metadata: &[Array; 3], k: usize, scale: f32) -> Result<Array> {
+fn build(q: &Array, kv: &Array, metadata: &[Array], k: usize, scale: f32) -> Result<Array> {
     let &[b, h, 1, WIDTH] = q.shape() else {
         return Err(Error::InvalidArgument(
             "dyadic sparse MLA requires [B,H,1,576] Q".into(),
@@ -127,8 +198,10 @@ fn build(q: &Array, kv: &Array, metadata: &[Array; 3], k: usize, scale: f32) -> 
         ));
     }
     let k = u32::try_from(k).map_err(|_| Error::InvalidArgument("dyadic sparse MLA block budget overflow".into()))?;
-    // The five-input overload stores the block budget instead of a position. Its causal
+    // The sparse overloads store the block budget instead of a position. Its causal
     // single query is always at the last visible row of the latent view.
+    let mut inputs = vec![q.try_contiguous()?, kv.clone()];
+    inputs.extend_from_slice(metadata);
     Array::op(
         crate::array::Prim::FastMlaAttention {
             dv: CONTENT as u32,
@@ -139,12 +212,6 @@ fn build(q: &Array, kv: &Array, metadata: &[Array; 3], k: usize, scale: f32) -> 
         dtype,
         vec![b, h, 1, CONTENT],
         q.device(),
-        vec![
-            q.try_contiguous()?,
-            kv.clone(),
-            metadata[0].clone(),
-            metadata[1].clone(),
-            metadata[2].clone(),
-        ],
+        inputs,
     )
 }

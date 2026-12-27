@@ -3,7 +3,7 @@
 //! label (`alloc::kernel_profile`); with tracing also on (`alloc::set_kernel_trace`), it is
 //! recorded in dispatch order with a detailed label (`alloc::kernel_trace`).
 
-use super::{ATTN_DECODE_MAX_TQ, GPU_NANOS, GpuBatch, Resolved, flush, is_qmm_t_small};
+use super::{ATTN_DECODE_MAX_TQ, GpuBatch, Resolved, flush, is_qmm_t_small};
 use crate::array::{Array, Prim};
 use kernels::metal::Result;
 use std::sync::atomic::Ordering::Relaxed;
@@ -23,9 +23,7 @@ pub(super) fn profile_on() -> bool {
 
 /// Flush and attribute the batch's GPU time to `label` (and `detail` in the trace, if tracing).
 pub(super) fn profile_flush(label: &str, detail: Option<String>, batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
-    let t0 = GPU_NANOS.load(Relaxed);
-    flush(batch, resolved)?;
-    let dt = GPU_NANOS.load(Relaxed).saturating_sub(t0) as f64 * 1e-9;
+    let dt = flush(batch, resolved)?;
     let mut tab = PROFILE_TABLE.lock().unwrap_or_else(PoisonError::into_inner);
     match tab.iter_mut().find(|e| e.0 == label) {
         Some(e) => {
@@ -170,8 +168,9 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastTq4FlashDecode { .. } => "t1_tq4_flash_decode".into(),
         Prim::FastTq4FlashDecodePaged { .. } => "t1_tq4_flash_decode_paged".into(),
         Prim::MlaAttention { .. } => "mla_attn".into(),
-        Prim::FastMlaAttention { .. } if inputs.len() == 5 => "t1_mla_dyadic_attn".into(),
+        Prim::FastMlaAttention { .. } if inputs.len() == 4 => "t1_mla_dyadic_attn".into(),
         Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),
+        Prim::MlaDyadicSeal { .. } => "t1_mla_dyadic_seal".into(),
         Prim::FastMlaKvPrep { .. } => "t1_mla_kv_prep".into(),
         Prim::FastQkvRmsNormRope { .. } => "t1_qkv_rms_norm_rope".into(),
         Prim::FastMhcPreMix => "t1_mhc_pre".into(),
@@ -315,7 +314,7 @@ mod tests {
             (Prim::RelSinkAttention { tk: 16, offset: 0, window: 0, extent: 0 }, vec![q1.clone()]),
             (Prim::FastRelSinkAttention { tk: 16, offset: 0, window: 0, extent: 0 }, vec![q1.clone()]),
             (Prim::MlaAttention { dv: 128, scale_bits: 0, offset: 0, causal: true }, vec![q1.clone()]),
-            (Prim::FastMlaAttention { dv: 128, scale_bits: 0, offset: 0, causal: true }, vec![q1.clone(); 5]),
+            (Prim::FastMlaAttention { dv: 128, scale_bits: 0, offset: 0, causal: true }, vec![q1.clone(); 4]),
             (Prim::FastMlaAttention { dv: 128, scale_bits: 0, offset: 0, causal: true }, vec![q1.clone()]),
         ];
         for (prim, ins) in attn_cases {

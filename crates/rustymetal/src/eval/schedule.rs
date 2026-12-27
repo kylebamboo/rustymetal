@@ -239,14 +239,15 @@ pub(super) struct InFlight {
 
 impl InFlight {
     /// Wait for completion; surfaces GPU errors and counts GPU time.
-    pub(super) fn wait(&mut self) -> Result<()> {
+    pub(super) fn wait(&mut self) -> Result<f64> {
         match self.cb.take() {
             Some(cb) => {
                 let r = timeline::waited(self.rec.take(), &cb, || cb.wait());
-                GPU_NANOS.fetch_add((cb.gpu_time() * 1e9).round() as u64, std::sync::atomic::Ordering::Relaxed);
-                r
+                let seconds = cb.gpu_time();
+                GPU_NANOS.fetch_add((seconds * 1e9).round() as u64, std::sync::atomic::Ordering::Relaxed);
+                r.map(|()| seconds)
             }
-            None => Ok(()),
+            None => Ok(0.0),
         }
     }
 }

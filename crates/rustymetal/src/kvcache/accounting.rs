@@ -34,7 +34,7 @@ impl KvCache {
     pub fn add_unique_bytes(&self, seen: &mut HashSet<usize>) -> usize {
         let mut total = self.dyadic.as_ref().map_or(0, |state| state.add_unique_bytes(seen));
         let mla_sparse = self.mla_sparse.lock().unwrap_or_else(|p| p.into_inner());
-        for array in mla_sparse.values().flat_map(|state| state.uploaded.iter().flatten()) {
+        for array in mla_sparse.values().flat_map(|state| state.uploaded.iter().flatten().chain(state.gpu.iter().flatten())) {
             total = total.saturating_add(add_array_unique_bytes(array, seen));
         }
         if let Some(ref tr) = self.shared_trunk {

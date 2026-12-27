@@ -221,6 +221,10 @@ pub(crate) fn forward_hidden(
                 None => z_new,
                 Some(ca) => {
                     let (a, st) = ca.mla_append(i, &z_new)?;
+                    let rotary = crate::mla::dyadic::Rotary {
+                        theta: c.rope_theta, scaling: &c.rope_scaling, interleaved: dc.rope_traditional, nope: false,
+                    };
+                    let a = ca.mla_sparse_prefill(i, &a, &st, &rotary)?.unwrap_or(a);
                     new_mla.push(Some(st));
                     a
                 }
@@ -280,7 +284,12 @@ pub(crate) fn forward_hidden(
                     let rotary = crate::mla::dyadic::Rotary {
                         theta: c.rope_theta, scaling: &c.rope_scaling, interleaved: dc.rope_traditional, nope: false,
                     };
-                    let o = match ca.mla_sparse_step(i, &q_lat, (&active, &st), dc.attn_scale, &rotary)? {
+                    let sparse = if fast || t == 1 {
+                        ca.mla_sparse_step(i, &q_lat, (&active, &st), dc.attn_scale, &rotary)?
+                    } else {
+                        None
+                    };
+                    let o = match sparse {
                         Some(out) => out,
                         None if fast => q_lat.try_fast_mla_attention(&active, d_c, dc.attn_scale, offset, true)?,
                         None => q_lat.try_mla_attention(&active, d_c, dc.attn_scale, offset, true)?,
@@ -343,9 +352,15 @@ pub(crate) fn adjust_kv_estimate(
     let dk = ds.config.kv_lora_rank + ds.config.qk_rope_head_dim;
     let cap = context.max(1).next_power_of_two().max(64);
     let per_layer = crate::alloc::bucket(cap.saturating_mul(dk).saturating_mul(store_dt.size()));
-    let kv_bytes = ds.layers.len().saturating_mul(per_layer);
+    let (metadata, meta_row) = if config.dyadic_sparse.is_some() {
+        let cap = config.rows_at(context).max(crate::mla::MLA_KV_MIN_CAP);
+        (crate::mla::dyadic::metadata_bytes(cap, context), crate::mla::dyadic::METADATA_BYTES_PER_TOKEN)
+    } else {
+        (0, 0)
+    };
+    let kv_bytes = ds.layers.len().saturating_mul(per_layer.saturating_add(metadata));
     let scratch = 32usize * 1024 * 1024;
-    let per_tok = ds.layers.len().saturating_mul(dk).saturating_mul(store_dt.size());
+    let per_tok = ds.layers.len().saturating_mul(dk.saturating_mul(store_dt.size()).saturating_add(meta_row));
     est.bytes_per_token = est.bytes_per_token.saturating_add(per_tok);
     est.bytes = est.bytes.saturating_add(kv_bytes);
     est.transient_bytes = est.transient_bytes.saturating_add(scratch);

@@ -1,10 +1,12 @@
 use crate::kvcache::MlaSparseLayer;
-use crate::{Array, Error, Result};
+use crate::array::Prim;
+use crate::{Array, Dtype, Error, Result};
 use reference::ops::{add, div, fma, mul, sub};
 use reference::rope::{inv_freq, sin_cos_f64};
 
 use super::{CONTENT, MOMENT, PAGE, ROTARY, Rotary, SINK, WIDTH, route};
 
+pub(super) const RECORD: usize = WIDTH * 4 + route::WORDS;
 pub(super) const POS: usize = 2 * WIDTH;
 pub(super) const MASS: usize = POS + 1;
 pub(super) const PAIRS: usize = ROTARY / 2;
@@ -142,13 +144,14 @@ fn coefficients(layer: usize, rotary: &Rotary<'_>) -> Result<Vec<u32>> {
     Ok(coeff)
 }
 
-pub(super) fn refresh(
+pub(super) fn refresh_cpu(
     state: &mut MlaSparseLayer,
     prefix: &Array,
     blocks: usize,
     layer: usize,
     rotary: &Rotary<'_>,
 ) -> Result<()> {
+    debug_assert_eq!(prefix.device(), crate::Device::Cpu);
     let b = state.forest.len();
     let coeff = coefficients(layer, rotary)?;
     let phase = Phase::new(&coeff);
@@ -195,4 +198,32 @@ pub(super) fn refresh(
     state.blocks = blocks;
     state.uploaded = Some(uploaded);
     Ok(())
+}
+
+/// Build the next persistent tree using only the newly closed pages.
+pub(super) fn seal(
+    previous: Option<&[Array; 2]>,
+    (first, blocks, capacity): (usize, usize, usize),
+    prefix: &Array,
+    layer: usize,
+    rotary: &Rotary<'_>,
+) -> Result<[Array; 2]> {
+    let coeff = if let Some([_, coeff]) = previous {
+        coeff.clone()
+    } else {
+        Array::from_indices(&coefficients(layer, rotary)?, &[COEFFS], prefix.device())?
+    };
+    let mut inputs = Vec::with_capacity(3);
+    if let Some([tree, _]) = previous {
+        inputs.push(tree.clone());
+    }
+    inputs.extend([prefix.clone(), coeff.clone()]);
+    let tree = Array::op(
+        Prim::MlaDyadicSeal { first, blocks },
+        Dtype::U32,
+        vec![prefix.shape()[0], capacity, RECORD],
+        prefix.device(),
+        inputs,
+    )?;
+    Ok([tree, coeff])
 }

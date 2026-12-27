@@ -20,10 +20,13 @@ fn values(n: usize, seed: u64) -> Vec<f32> {
     (0..n).map(|_| rng.uniform(-0.25, 0.25)).collect()
 }
 
-fn metadata(latent: &Array, blocks: usize, rotary: &Rotary<'_>) -> Result<[Array; 3]> {
+pub(super) fn metadata(latent: &Array, blocks: usize, rotary: &Rotary<'_>) -> Result<Vec<Array>> {
+    if latent.device() == Device::Gpu {
+        return Ok(tree::seal(None, (0, blocks, blocks), latent, 0, rotary)?.into());
+    }
     let mut layer = empty_layer(NodeIds::of([latent]), latent.shape()[0]);
-    tree::refresh(&mut layer, latent, blocks, 0, rotary)?;
-    Ok(layer.uploaded.unwrap())
+    tree::refresh_cpu(&mut layer, latent, blocks, 0, rotary)?;
+    Ok(layer.uploaded.unwrap().into())
 }
 
 #[test]
@@ -63,7 +66,7 @@ fn mla_dyadic_routes_match_metal_across_head_tiles_and_128k() -> Result<()> {
         let tile_count = h.div_ceil(h_tile);
         let keys = ctx.empty::<u32>(blocks * tile_count)?;
         let ids = ctx.empty::<u32>(budget * tile_count)?;
-        let data: Vec<_> = [h as u32, 0, blocks as u32, budget as u32, 0, h_tile as u32, 0, 0, 0, 0]
+        let data: Vec<_> = [h as u32, 0, blocks as u32, budget as u32, 0, h_tile as u32, 0, 0, 0, 0, blocks as u32, 16]
             .into_iter()
             .flat_map(u32::to_ne_bytes)
             .collect();
@@ -248,5 +251,78 @@ fn mla_dyadic_residual_mass_and_extreme_summary_score_remain_finite() -> Result<
     let out = build(&q, &kv, &gpu, 1, 1.0)?.to_vec()?;
     assert!(out.iter().all(|x| x.is_finite()));
     assert!((out[0] - 100.0).abs() <= 1e-4);
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_seals_prefill_and_decode_across_tree_growth_and_reset() -> Result<()> {
+    let mut cache = KvCache::new_mla_cache(
+        1,
+        KvCacheConfig { dyadic_sparse: Some(DyadicSparseConfig::new(2)), ..Default::default() },
+    );
+    let mut cpu = KvCache::new_mla_cache(1, *cache.config());
+    let rows = SINK + 4 * PAGE;
+    let data = values(rows * WIDTH, 456);
+    let gpu_kv = Array::from_slice(&data, &[1, 1, rows, WIDTH], Device::Gpu)?;
+    let cpu_kv = Array::from_slice(&data, &[1, 1, rows, WIDTH], Device::Cpu)?;
+    // The first prefill closes two pages. The next chunk grows the backing and
+    // copies the old tree. Decode closes the fourth page, merging two levels.
+    let stops = [SINK + 2 * PAGE, rows - 2, rows - 1, rows];
+    let mut start = 0;
+    let mut retained = None;
+    for stop in stops {
+        let n = stop - start;
+        let (active, next) = cache.mla_append(0, &gpu_kv.try_slice(2, start, stop)?)?;
+        let (_, cpu_next) = cpu.mla_append(0, &cpu_kv.try_slice(2, start, stop)?)?;
+        let q = Array::from_slice(&values(8 * n * WIDTH, 123), &[1, 8, n, WIDTH], Device::Gpu)?;
+        // Prefill uses the non-absorbed path's dependency helper. Decode uses
+        // the same state with the absorbed Q, including the page-closing row.
+        if n > 1 {
+            cache.mla_sparse_prefill(0, &active, &next, &ROT)?.unwrap().eval()?;
+        } else {
+            cache.mla_sparse_step(0, &q, (&active, &next), 0.125, &ROT)?.unwrap().eval()?;
+        }
+        cache.commit_mla(vec![Some(next)], n)?;
+        cpu.commit_mla(vec![Some(cpu_next)], n)?;
+
+        let blocks = (stop - SINK) / PAGE;
+        let packed = {
+            let states = cache.mla_sparse.lock().unwrap();
+            assert_eq!(states[&0].blocks, blocks);
+            states[&0].gpu.as_ref().unwrap()[0].clone()
+        };
+        assert!(packed.is_evaluated(), "page seal must be part of the forward graph");
+        let cpu_meta = metadata(&cpu_kv, blocks, &ROT)?;
+        let sketches = cpu_meta[0].to_bits()?;
+        let bits = packed.to_bits()?;
+        for (block, sketch) in sketches.as_chunks::<{ route::WORDS }>().0.iter().enumerate() {
+            let off = block * tree::RECORD + 2 * WIDTH;
+            assert_eq!(&bits[off..off + route::WORDS], sketch, "prefill/decode page {block}");
+        }
+        if start == 0 {
+            retained = Some(packed);
+        }
+        start = stop;
+    }
+    assert_eq!(retained.unwrap().shape()[1], 3);
+    assert!(cache.mla_sparse.lock().unwrap()[&0].gpu.as_ref().unwrap()[0].shape()[1] >= 4);
+
+    let q_data = values(8 * WIDTH, 313);
+    let q = Array::from_slice(&q_data, &[1, 8, 1, WIDTH], Device::Gpu)?;
+    let q_cpu = Array::from_slice(&q_data, &[1, 8, 1, WIDTH], Device::Cpu)?;
+    let (active, next) = cache.mla_append(0, &gpu_kv.try_slice(2, 0, 1)?)?;
+    let (active_cpu, next_cpu) = cpu.mla_append(0, &cpu_kv.try_slice(2, 0, 1)?)?;
+    let sparse = cache.mla_sparse_step(0, &q, (&active, &next), 0.125, &ROT)?.unwrap();
+    let expected = cpu.mla_sparse_step(0, &q_cpu, (&active_cpu, &next_cpu), 0.125, &ROT)?.unwrap();
+    reference::check::assert_max_diff_le(&sparse.to_vec()?, &expected.to_vec()?, 1e-4, "incrementally sealed GPU tree");
+
+    // Drop the uncommitted append, then restore the shorter logical prefix.
+    cache.truncate_stateless(SINK + 2 * PAGE)?;
+    assert!(cache.mla_sparse.lock().unwrap().is_empty());
+    let (active, next) = cache.mla_append(0, &gpu_kv.try_slice(2, 0, 1)?)?;
+    let got = cache.mla_sparse_step(0, &q, (&active, &next), 0.125, &ROT)?.unwrap();
+    let dense = q.try_fast_mla_attention(&active, CONTENT, 0.125, cache.len(), true)?;
+    assert_eq!(got.to_bits()?, dense.to_bits()?);
+    assert_eq!(cache.mla_sparse.lock().unwrap()[&0].blocks, 2);
     Ok(())
 }

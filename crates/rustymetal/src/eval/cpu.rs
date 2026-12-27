@@ -447,7 +447,8 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::FastQkvRmsNormRope { .. } => {
             return Err(Error::Unsupported("FastQkvRmsNormRope is GPU-only (ExecMode::Fast)".into()));
         }
-        Prim::View => return Err(Error::Internal("views are not computed".into())),
+        Prim::MlaDyadicSeal { .. } => return Err(Error::Unsupported("dyadic sparse MLA page sealing requires GPU".into())),
+        Prim::View | Prim::MlaDyadicReady => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)
 }

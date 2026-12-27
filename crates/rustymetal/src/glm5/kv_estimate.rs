@@ -25,6 +25,12 @@ pub(crate) fn adjust_kv_estimate(
     let mla_row = latent_width.saturating_mul(config.store_dtype.unwrap_or(dt).size());
     let mla_rows = config.rows_at(context.max(reserve));
     let first = config.chunk().map_or(prompt, |c| prompt.min(c)).clamp(1, context.max(1));
+    let metadata = if config.dyadic_sparse.is_some() {
+        let cap = mla_rows.max(crate::mla::MLA_KV_MIN_CAP);
+        crate::mla::dyadic::metadata_bytes(cap, context)
+    } else {
+        0
+    };
     let backing = bucket(mla_rows.saturating_mul(mla_row));
     let mut mla_stores = 0usize;
     let mut pass2_staging = 0usize;
@@ -52,7 +58,10 @@ pub(crate) fn adjust_kv_estimate(
                 } else {
                     backing
                 };
-                est.bytes = est.bytes.saturating_add(resident);
+                est.bytes = est.bytes.saturating_add(resident).saturating_add(metadata);
+                if config.dyadic_sparse.is_some() {
+                    est.bytes_per_token = est.bytes_per_token.saturating_add(crate::mla::dyadic::METADATA_BYTES_PER_TOKEN);
+                }
                 // Pass 2 attends to a window but currently appends through the flat MLA
                 // allocator. Include the extra backing in peak until it has a bounded store.
                 est.growth_bytes = est.growth_bytes.saturating_add(backing.saturating_sub(resident));

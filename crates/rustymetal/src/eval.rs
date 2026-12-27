@@ -389,23 +389,19 @@ fn run_submit(
             continue; // computed by its region
         }
 
-        if prim == Prim::View {
-            // Read the source's state ONCE: if it is Ready, share that (final) storage and
-            // commit now; otherwise use this eval's pending storage and commit after the
-            // batch completes. Two separate reads raced with concurrent evals (review).
-            match inputs[0].storage() {
-                Some(ready) => {
-                    resolved.insert(node.ptr_id(), ready);
-                    commit(&node, &mut resolved)?;
-                }
-                None => {
-                    let pending = resolved
-                        .get(&inputs[0].ptr_id())
-                        .cloned()
-                        .ok_or_else(|| Error::Internal("view source used before it was evaluated".into()))?;
-                    resolved.insert(node.ptr_id(), pending);
-                    batch.nodes.push(node);
-                }
+        if matches!(prim, Prim::View | Prim::MlaDyadicReady) {
+            // Read the source's state once. Share its committed storage if ready, or
+            // this eval's pending storage otherwise. A seal-dependent view commits
+            // only when both its source and the associated metadata have completed.
+            let ready = inputs[0].storage();
+            let commit_now = ready.is_some() && inputs.get(1).is_none_or(Array::is_evaluated);
+            let storage = ready.or_else(|| resolved.get(&inputs[0].ptr_id()).cloned())
+                .ok_or_else(|| Error::Internal("view source used before it was evaluated".into()))?;
+            resolved.insert(node.ptr_id(), storage);
+            if commit_now {
+                commit(&node, &mut resolved)?;
+            } else {
+                batch.nodes.push(node);
             }
             continue;
         }
@@ -442,6 +438,9 @@ fn run_submit(
                                 false
                             }
                         }
+                    }
+                    Prim::MlaDyadicSeal { first, .. } if first != 0 && inputs[0].shape() == node.shape() => {
+                        inputs[0].donatable(2, 2) && !batch.binds(&ins[0])
                     }
                     Prim::WriteSlice { .. } => inputs[0].donatable(2, 2) && !batch.binds(&ins[0]),
                     _ => false,
@@ -681,12 +680,13 @@ fn flush_oldest(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
 /// their nodes Ready. After a GPU error, the failed buffer's nodes and every later one's stay
 /// pending (later work may have read its results); all are still waited for before their
 /// inputs are released.
-fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
+fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<f64> {
+    let mut seconds = 0.0;
     batch.submit();
     batch.bytes = 0;
     batch.dispatches = 0;
     for mut f in std::mem::take(&mut batch.inflight) {
-        f.wait()?; // on error, the remaining entries drop here: each waits first
+        seconds += f.wait()?; // on error, the remaining entries drop here: each waits first
         for n in std::mem::take(&mut f.nodes) {
             commit(&n, resolved)?;
         }
@@ -698,7 +698,7 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
         commit(&n, resolved)?;
     }
     batch.keep_alive.clear();
-    Ok(())
+    Ok(seconds)
 }
 
 #[cfg(test)]

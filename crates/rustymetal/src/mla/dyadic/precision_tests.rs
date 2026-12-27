@@ -19,14 +19,9 @@ fn evaluate(
     blocks: usize,
     budget: usize,
 ) -> Result<Array> {
-    let mut layer = empty_layer(NodeIds::of([kv]), kv.shape()[0]);
-    tree::refresh(&mut layer, kv, blocks, 0, rotary)?;
-    let [sketches, forest, coeff] = layer.uploaded.ok_or_else(|| Error::Internal("missing test metadata".into()))?;
-    let metadata = [sketches, forest, coeff].map(|a| Array::from_indices(&a.to_bits()?, a.shape(), dev));
-    let [sketches, forest, coeff] = metadata;
     let q = Array::from_slice(&q.to_vec()?, q.shape(), dev)?.try_astype(q.dtype())?;
     let kv = Array::from_slice(&kv.to_vec()?, kv.shape(), dev)?.try_astype(kv.dtype())?;
-    build(&q, &kv, &[sketches?, forest?, coeff?], budget, 0.125)
+    build(&q, &kv, &super::tests::metadata(&kv, blocks, rotary)?, budget, 0.125)
 }
 
 #[test]

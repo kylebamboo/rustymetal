@@ -216,17 +216,22 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             println!("  prefill {k}: {n} nodes, {secs:.2} s");
         }
     }
-    let mut ts = vec![];
-    for s in 0..steps {
-        let profile = s == steps - 1;
-        alloc::set_kernel_profile(profile);
+    let mut ts = Vec::with_capacity(steps - 1);
+    for _ in 1..steps {
         let t = Instant::now();
         tok = m.forward(&[tok], &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
-        if !profile {
-            ts.push(t.elapsed().as_secs_f64());
-        }
+        ts.push(t.elapsed().as_secs_f64());
     }
+
+    // Per-node command buffers perturb decode. Pair attention with wall time from
+    // the same step and keep the unprofiled median for throughput.
+    let _ = alloc::kernel_profile();
+    alloc::set_kernel_profile(true);
+    let start = Instant::now();
+    let profiled = m.forward(&[tok], &mut cache, true).and_then(|y| y.try_argmax(-1)?.to_bits());
+    let profiled_seconds = start.elapsed().as_secs_f64();
     alloc::set_kernel_profile(false);
+    profiled?;
     let dec_prof = alloc::kernel_profile();
     if profile_prefill {
         for (k, n, secs) in dec_prof.iter().take(12) {
@@ -238,7 +243,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let med = ts[ts.len() / 2];
     let gb = |b: f64| b / 1e9;
     println!(
-        "ctx {ctx} exec_mode={:?} {} {attn_impl:?}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms) | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token; estimate {:.2} GB stored, {:.2} GB peak) | peak live {:.2} GB",
+        "ctx {ctx} exec_mode={:?} {} {attn_impl:?}: prefill {:.1} s ({:.0} tok/s, peak +{:.2} GB) | decode {:.1} tok/s ({:.2} ms median) | profiled decode {:.2} ms | attention {:.2} ms/token | KV {:.2} GB ({} rows/layer, {} B/token; estimate {:.2} GB stored, {:.2} GB peak) | peak live {:.2} GB",
         m.exec_mode,
         mode(&kv),
         prefill,
@@ -246,6 +251,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         gb(prefill_peak as f64),
         1.0 / med,
         med * 1e3,
+        profiled_seconds * 1e3,
         attn * 1e3,
         gb(cache.bytes() as f64),
         cache.capacity(),

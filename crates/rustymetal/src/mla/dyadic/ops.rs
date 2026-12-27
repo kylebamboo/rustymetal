@@ -17,13 +17,12 @@ struct Shape {
     tile: usize,
     splits: usize,
     kv_bs: usize,
+    tree_capacity: usize,
 }
 
 impl Shape {
     fn new(inputs: &[Array], k: u32) -> Result<Self> {
-        let [q, kv, sketches, forest, coeff] = inputs else {
-            return Err(bad_shape());
-        };
+        let [q, kv, metadata @ ..] = inputs else { return Err(bad_shape()) };
         let &[batch, heads, 1, WIDTH] = q.shape() else {
             return Err(bad_shape());
         };
@@ -35,17 +34,25 @@ impl Shape {
         let k = k as usize;
         let h_tile = tile(heads);
         let kv_bs = usize::try_from(kv.strides()[0]).map_err(|_| bad_shape())?;
+        let tree_capacity = match metadata {
+            [tree, coeff] if coeff.shape() == [tree::COEFFS] => match tree.shape() {
+                &[b, capacity, tree::RECORD] if b == batch && capacity >= blocks => capacity,
+                _ => return Err(bad_shape()),
+            },
+            [sketches, forest, coeff]
+                if sketches.shape() == [batch, blocks, route::WORDS]
+                    && forest.shape() == [batch, nodes, MOMENT]
+                    && coeff.shape() == [tree::COEFFS] => 0,
+            _ => return Err(bad_shape()),
+        };
         if b != batch
             || batch == 0
             || heads == 0
             || k == 0
             || k > blocks
             || blocks > super::MAX_BLOCKS
-            || sketches.shape() != [batch, blocks, route::WORDS]
-            || forest.shape() != [batch, nodes, MOMENT]
-            || coeff.shape() != [tree::COEFFS]
             || !q.is_row_major()
-            || [sketches, forest, coeff].iter().any(|a| !a.is_row_major() || a.dtype() != crate::Dtype::U32)
+            || metadata.iter().any(|a| !a.is_row_major() || a.dtype() != crate::Dtype::U32)
             || !kv.offset().is_multiple_of(4)
             || kv.strides()[2..] != [WIDTH as isize, 1]
             || (batch > 1 && kv_bs < rows * WIDTH)
@@ -64,6 +71,7 @@ impl Shape {
             tile: h_tile,
             splits: splits(k),
             kv_bs,
+            tree_capacity,
         })
     }
 
@@ -82,6 +90,8 @@ impl Shape {
         .flat_map(u32::to_ne_bytes)
         .collect();
         bytes.extend((self.kv_bs as u64).to_ne_bytes());
+        bytes.extend((self.tree_capacity as u32).to_ne_bytes());
+        bytes.extend((tree::RECORD as u32).to_ne_bytes());
         bytes
     }
 }
@@ -99,8 +109,9 @@ fn scratch_array(ctx: &kernels::Context, dims: &[usize]) -> Result<Arc<Storage>>
     Ok(Arc::new(Storage::alloc(bytes)?))
 }
 
-fn pipeline(ctx: &kernels::Context, name: String, threads: usize) -> Result<Arc<ComputePipeline>> {
-    let pipeline = ctx.pipeline(&name)?;
+fn pipeline(ctx: &kernels::Context, name: impl AsRef<str>, threads: usize) -> Result<Arc<ComputePipeline>> {
+    let name = name.as_ref();
+    let pipeline = ctx.pipeline(name)?;
     if pipeline.max_total_threads_per_threadgroup() < threads || pipeline.static_threadgroup_memory_length() > 16 * 1024
     {
         return Err(Error::Unsupported(format!(
@@ -122,11 +133,10 @@ pub(in crate::mla) fn encode(
     let q_dt = inputs[0].dtype();
     let kv_dt = inputs[1].dtype();
     let q = super::super::dt_tag(q_dt)?;
-    let kv = super::super::dt_tag(kv_dt)?;
     let pair = super::super::pair_tag(q_dt, kv_dt)?;
 
     let route_pso = pipeline(ctx, format!("t1_mla_dyadic_route_{q}_h{}", p.tile), 128)?;
-    let moment_pso = pipeline(ctx, format!("t1_mla_dyadic_moments_{kv}"), 128)?;
+    let moment_pso = pipeline(ctx, "t1_mla_dyadic_moments", 128)?;
     let attend_pso = pipeline(ctx, format!("t1_mla_dyadic_attn_{pair}"), 32)?;
     let merge_pso = pipeline(ctx, format!("t1_mla_dyadic_merge_{q}"), 32)?;
     let keys = scratch_array(ctx, &[p.batch, p.tiles, p.blocks])?;
@@ -137,27 +147,25 @@ pub(in crate::mla) fn encode(
     let input = |i: usize| (ins[i].buffer(), inputs[i].offset() * inputs[i].dtype().size());
 
     enc.set_pipeline(&route_pso);
-    for (slot, i) in [0, 2, 4].into_iter().enumerate() {
-        let (buf, off) = input(i);
-        enc.set_buffer(slot, buf, off);
-    }
+    let (qbuf, qoff) = input(0);
+    let (tree, off) = input(2);
+    let (coeff, coeff_off) = input(3);
+    enc.set_buffer(0, qbuf, qoff);
+    enc.set_buffer(1, tree, off + 2 * WIDTH * 4);
+    enc.set_buffer(2, coeff, coeff_off);
     enc.set_buffer(3, keys.buffer(), 0);
     enc.set_buffer(4, ids.buffer(), 0);
     enc.set_bytes(5, &params);
     enc.dispatch_threadgroups(MTLSize::new(p.tiles, p.batch, 1), MTLSize::x(128));
 
     enc.set_pipeline(&moment_pso);
-    for (slot, i) in [1, 4, 3].into_iter().enumerate() {
-        let (buf, off) = input(i);
-        enc.set_buffer(slot, buf, off);
-    }
-    enc.set_buffer(3, ids.buffer(), 0);
-    enc.set_buffer(4, residual.buffer(), 0);
-    enc.set_bytes(5, &params);
-    enc.dispatch_threadgroups(MTLSize::new(p.nodes, p.tiles, p.batch), MTLSize::x(128));
+    enc.set_buffer(0, tree, off);
+    enc.set_buffer(1, ids.buffer(), 0);
+    enc.set_buffer(2, residual.buffer(), 0);
+    enc.set_bytes(3, &params);
+    enc.dispatch_threadgroups(MTLSize::new(WIDTH / 32, p.nodes * p.tiles, p.batch), MTLSize::x(128));
 
     enc.set_pipeline(&attend_pso);
-    let (qbuf, qoff) = input(0);
     let (kbuf, koff) = input(1);
     enc.set_buffer(0, qbuf, qoff);
     enc.set_buffer(1, kbuf, koff);
@@ -167,9 +175,8 @@ pub(in crate::mla) fn encode(
     enc.dispatch_threadgroups(MTLSize::new(p.heads, p.splits, p.batch), MTLSize::x(32));
 
     enc.set_pipeline(&merge_pso);
-    let (coeff, off) = input(4);
     enc.set_buffer(0, qbuf, qoff);
-    enc.set_buffer(1, coeff, off);
+    enc.set_buffer(1, coeff, coeff_off);
     enc.set_buffer(2, residual.buffer(), 0);
     enc.set_buffer(3, partial.buffer(), 0);
     enc.set_buffer(4, out.buffer(), 0);
@@ -178,6 +185,70 @@ pub(in crate::mla) fn encode(
 
     scratch.extend([keys, ids, residual, partial]);
     Ok(4)
+}
+
+pub(crate) fn encode_seal(
+    (ctx, enc): (&kernels::Context, &NodeEncoder),
+    (first, blocks): (usize, usize),
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+) -> Result<usize> {
+    let (prefix, coeff, old_capacity) = match inputs {
+        [_, _] if first == 0 => (0, 1, 0),
+        [old, _, _] if first != 0 => (1, 2, old.shape()[1]),
+        _ => return Err(bad_shape()),
+    };
+    let &[batch, capacity, tree::RECORD] = node.shape() else { return Err(bad_shape()) };
+    let kv = &inputs[prefix];
+    let &[b, 1, rows, WIDTH] = kv.shape() else { return Err(bad_shape()) };
+    let kv_bs = usize::try_from(kv.strides()[0]).map_err(|_| bad_shape())?;
+    if batch != b || first >= blocks || blocks > capacity || blocks > super::MAX_BLOCKS
+        || blocks > rows.saturating_sub(SINK) / PAGE || old_capacity < first
+        || kv.strides()[2..] != [WIDTH as isize, 1]
+        || (b > 1 && kv_bs < rows * WIDTH) || inputs[coeff].shape() != [tree::COEFFS]
+    {
+        return Err(bad_shape());
+    }
+    let mut params = (kv_bs as u64).to_ne_bytes().to_vec();
+    params.extend([first as u32, capacity as u32, old_capacity as u32, 0].into_iter().flat_map(u32::to_ne_bytes));
+    let mut dispatches = 1;
+    if first != 0 && !std::ptr::eq(out, &*ins[0]) {
+        let copy = pipeline(ctx, "t1_mla_dyadic_tree_copy", 128)?;
+        enc.set_pipeline(&copy);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        enc.set_buffer(1, out.buffer(), 0);
+        enc.set_bytes(2, &params);
+        enc.dispatch_threadgroups(MTLSize::new((first * tree::RECORD).div_ceil(128), batch, 1), MTLSize::x(128));
+        dispatches += 1;
+    }
+    let dt = super::super::dt_tag(kv.dtype())?;
+    let seal = pipeline(ctx, format!("t1_mla_page_moments_{dt}"), 128)?;
+    enc.set_pipeline(&seal);
+    enc.set_buffer(0, ins[prefix].buffer(), kv.offset() * kv.dtype().size());
+    enc.set_buffer(1, ins[coeff].buffer(), 0);
+    enc.set_buffer(2, out.buffer(), 0);
+    enc.set_bytes(3, &params);
+    enc.dispatch_threadgroups(MTLSize::new(blocks - first, batch, 1), MTLSize::x(128));
+    if first / 2 != blocks / 2 {
+        let merge = pipeline(ctx, "t1_mla_dyadic_tree_merge", 32)?;
+        enc.set_pipeline(&merge);
+        enc.set_buffer(0, out.buffer(), 0);
+        for level in 1..=blocks.ilog2() {
+            let pages = 1 << level;
+            let start = first / pages;
+            let end = blocks / pages;
+            if end == start {
+                break;
+            }
+            let params: Vec<_> = [start as u32, capacity as u32, pages as u32, 0].into_iter().flat_map(u32::to_ne_bytes).collect();
+            enc.set_bytes(1, &params);
+            enc.dispatch_threadgroups(MTLSize::new(WIDTH / 32, end - start, batch), MTLSize::x(32));
+            dispatches += 1;
+        }
+    }
+    Ok(dispatches)
 }
 
 pub(in crate::mla) fn run_cpu((scale, budget): (u32, u32), inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<u32>> {

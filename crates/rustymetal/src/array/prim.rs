@@ -307,6 +307,8 @@ pub(crate) enum Prim {
     MlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
     /// Tier T1 fast Split-K register-resident MLA (`ExecMode::Fast`).
     FastMlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
+    MlaDyadicSeal { first: usize, blocks: usize },
+    MlaDyadicReady,
     /// Tier T1 fused MLA latent KV preparation (`kv_a_norm + RoPE(k_pe) + concat`, `ExecMode::Fast`, GPU-only):
     /// inputs `[kv_raw [B, T, d_c + d_r], w_norm [d_c], cos [T, d_r/2], sin [T, d_r/2]]`, output `[B, 1, T, d_c + d_r]`.
     FastMlaKvPrep { d_c: u32, d_r: u32, eps_bits: u32, traditional: bool },

@@ -125,7 +125,7 @@ fn run() -> kernels::metal::Result<ExitCode> {
 
 /// Memo §4 decode-kernel host-name filter (T1 decode only; §5 families excluded).
 fn is_decode_kernel(name: &str) -> bool {
-    const PREFIXES: [&str; 26] = [
+    const PREFIXES: [&str; 27] = [
         "t1_dense_mv_",
         "t1_gguf_qmv_m1_",
         "t1_gguf_qmv_act_",
@@ -150,6 +150,7 @@ fn is_decode_kernel(name: &str) -> bool {
         "t1_lfm2_shortconv_prefill",
         "t1_mla_kv_prep_",
         "t1_mla_dyadic_",
+        "t1_mla_page_moments_",
         "t1_qkv_rms_norm_rope_",
         "t1_gdp_",
     ];
@@ -412,9 +413,10 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
         for tile in [8, 16] {
             names.push(format!("t1_mla_dyadic_route_{dt}_h{tile}"));
         }
-        names.push(format!("t1_mla_dyadic_moments_{dt}"));
+        names.push(format!("t1_mla_page_moments_{dt}"));
         names.push(format!("t1_mla_dyadic_merge_{dt}"));
     }
+    names.extend(["t1_mla_dyadic_moments", "t1_mla_dyadic_tree_copy", "t1_mla_dyadic_tree_merge"].map(str::to_owned));
     for pair in ["f32", "f16", "bf16", "f32_f16", "f32_bf16"] {
         names.push(format!("t1_mla_dyadic_attn_{pair}"));
     }
@@ -711,6 +713,7 @@ mod tests {
         assert_eq!(count("t1_gemma4_post_ffn_norms_"), 5);
         assert_eq!(count("t1_mla_kv_prep_"), 5);
         assert_eq!(count("t1_mla_dyadic_"), 17);
+        assert_eq!(count("t1_mla_page_moments_"), 3);
         assert_eq!(count("t1_qkv_rms_norm_rope_"), 9);
         assert_eq!(count("t1_lfm2_shortconv_decode"), 1);
         assert_eq!(count("t1_lfm2_shortconv_prefill"), 1);
@@ -718,10 +721,10 @@ mod tests {
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
         assert_eq!(count("t1_gdp_"), 12);
-        assert_eq!(names.len(), 971);
+        assert_eq!(names.len(), 974);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 969);
+        assert_eq!(no_bf16.len(), 972);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));

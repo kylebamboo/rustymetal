@@ -51,72 +51,188 @@ static inline uint2 t1_md_pair(uint j, bool interleaved) {
     return interleaved ? uint2(512u + 2u * j, 513u + 2u * j) : uint2(512u + j, 544u + j);
 }
 
-template <typename K>
-static inline float t1_md_unrotate(device const K* row, uint d, float pos, device const uint* coeff) {
+// Each record holds the leaf's moments and sketch, then one internal node.
+constant uint MD_LEAF = 2u * MD_WIDTH, MD_PARENT = MD_LEAF + 16u;
+constant uint MD_RECORD = MD_PARENT + MD_LEAF;
+
+struct RxMlaSeal {
+    ulong kv_bs;
+    uint first, capacity, old_capacity;
+};
+
+// An internal node spanning [start, start + pages) lives after the leaf
+// at start + pages/2 - 1. Every aligned span has a distinct midpoint.
+static inline uint t1_md_node_offset(uint start, uint pages) {
+    return pages == 1u ? start * MD_RECORD : (start + pages / 2u - 1u) * MD_RECORD + MD_PARENT;
+}
+
+template <typename F>
+static inline void t1_md_welford(F x, float weight, thread F& mean, thread F& m2) {
 #pragma METAL fp math_mode(safe)
-    if (d < MD_VALUE) return t1_to_f32(row[d]);
-    const uint r = d - MD_VALUE;
-    const bool interleaved = coeff[MD_INTERLEAVED] != 0;
-    const uint j = interleaved ? r / 2 : r % 32;
-    const uint2 ab = t1_md_pair(j, interleaved);
-    const float phi = t1_md_phase(pos, t1_md_cycles(coeff, j));
-    const float s = precise::sin(phi), c = precise::cos(phi);
-    const float x = t1_to_f32(row[ab.x]), y = t1_to_f32(row[ab.y]);
-    return (d == ab.x ? fma(y, s, x * c) : fma(-x, s, y * c)) / as_type<float>(coeff[MD_AMP]);
+#pragma METAL fp contract(off)
+    const F delta = x - mean;
+    mean = fma(F(weight), delta, mean);
+    m2 = fma(delta, x - mean, m2);
 }
 
 template <typename K>
-[[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_moments(
+[[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_page_moments(
     device const K* kv [[buffer(0)]], device const uint* coeff [[buffer(1)]],
-    device const uint* forest [[buffer(2)]], device const uint* route [[buffer(3)]],
-    device uint* residual [[buffer(4)]], constant RxMlaDyadic& p [[buffer(5)]],
+    device float* tree [[buffer(2)]], device const RxMlaSeal& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    const uint page = p.first + tg.x, start = MD_SINK + page * MD_PAGE;
+    kv += ulong(tg.y) * p.kv_bs + ulong(start) * MD_WIDTH;
+    device float* leaf = tree + (ulong(tg.y) * p.capacity + page) * MD_RECORD;
+    threadgroup float transform[1024];
+
+    for (uint d = tid; d < MD_VALUE; d += 128) {
+        float mean = 0.0f, m2 = 0.0f;
+        for (uint r = 0; r < MD_PAGE; ++r) {
+            t1_md_welford(t1_to_f32(kv[r * MD_WIDTH + d]), precise::divide(1.0f, float(r + 1)), mean, m2);
+        }
+        leaf[d] = mean;
+        leaf[MD_WIDTH + d] = m2;
+        const uint sign = (coeff[d >> 5] >> (d & 31u)) & 1u;
+        transform[d] = as_type<float>(as_type<uint>(mean) ^ (sign << 31u));
+    }
+
+    if (tid < 32) {
+        const uint2 ab = t1_md_pair(tid, coeff[MD_INTERLEAVED] != 0);
+        const float2 cycles = t1_md_cycles(coeff, tid);
+        const float amp = as_type<float>(coeff[MD_AMP]);
+        float2 mean = float2(0.0f), m2 = float2(0.0f);
+        for (uint r = 0; r < MD_PAGE; ++r) {
+            const uint row = r * MD_WIDTH;
+            const float2 raw = float2(t1_to_f32(kv[row + ab.x]), t1_to_f32(kv[row + ab.y]));
+            const float phi = t1_md_phase(float(start + r), cycles);
+            const float s = precise::sin(phi), c = precise::cos(phi);
+            const float2 x = fma(float2(raw.y, -raw.x), float2(s), raw * c) / amp;
+            t1_md_welford(x, precise::divide(1.0f, float(r + 1)), mean, m2);
+        }
+        leaf[ab.x] = mean.x;
+        leaf[ab.y] = mean.y;
+        leaf[MD_WIDTH + ab.x] = m2.x;
+        leaf[MD_WIDTH + ab.y] = m2.y;
+    }
+    t1_md_walsh(transform, tid);
+    if (tid < 16) reinterpret_cast<device uint*>(leaf)[MD_LEAF + tid] = t1_md_sign_word(transform, tid);
+}
+
+#define RX_MLA_SEAL(T, K) \
+    template [[host_name("t1_mla_page_moments_" #T)]] \
+    [[kernel]] void t1_mla_page_moments<K>(device const K*, device const uint*, device float*, \
+        device const RxMlaSeal&, uint2, uint);
+RX_MLA_SEAL(f32, float)
+RX_MLA_SEAL(f16, half)
+RX_MLA_SEAL(bf16, bfloat)
+#undef RX_MLA_SEAL
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_tree_copy(
+    device const uint* old [[buffer(0)]], device uint* tree [[buffer(1)]], device const RxMlaSeal& params [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    // Stage the common parameters once per threadgroup to avoid uniform spills.
+    threadgroup RxMlaSeal p;
+    if ((gid.x & 127u) == 0) p = params;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n = p.first * MD_RECORD;
+    if (gid.x < n) {
+        tree[ulong(gid.y) * p.capacity * MD_RECORD + gid.x] = old[ulong(gid.y) * p.old_capacity * MD_RECORD + gid.x];
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_tree_merge(
+    device float* tree [[buffer(0)]], device const uint4& params [[buffer(1)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
 #pragma METAL fp math_mode(safe)
-    const uint tiles = (p.heads + p.tile - 1) / p.tile;
-    device const uint* nodes = forest + ulong(tg.z) * p.nodes * MD_MOMENT;
-    device const uint* node = nodes + tg.x * MD_MOMENT;
-    device uint* out = residual + (ulong(tg.z * tiles + tg.y) * p.nodes + tg.x) * MD_MOMENT;
-    device const uint* ids = route + ulong(tg.z * tiles + tg.y) * p.budget;
-    threadgroup uint first, last, total, kept;
-    if (tid == 0) {
-        uint lo = 0;
-        for (uint n = 0; n < tg.x; ++n) lo += nodes[n * MD_MOMENT + MD_MASS] / MD_PAGE;
-        total = node[MD_MASS];
-        first = t1_md_lower(ids, p.budget, lo);
-        last = t1_md_lower(ids, p.budget, lo + total / MD_PAGE);
-        kept = total - MD_PAGE * (last - first);
-        out[MD_MASS] = kept;
-    }
+#pragma METAL fp contract(off)
+
+    threadgroup uint4 p;
+    if (tid == 0) p = params;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint pages = p.z, half_pages = pages / 2u, start = (p.x + tg.y) * pages;
+    const uint d = tg.x * 32u + tid;
+    tree += ulong(tg.z) * p.y * MD_RECORD;
+    device const float* left = tree + t1_md_node_offset(start, half_pages);
+    device const float* right = tree + t1_md_node_offset(start + half_pages, half_pages);
+    device float* out = tree + t1_md_node_offset(start, pages);
+    const float l = left[d], r = right[d], delta = l - r;
+    out[d] = 0.5f * (l + r);
+    out[MD_WIDTH + d] = fma(float(half_pages * (MD_PAGE / 2u)), delta * delta, left[MD_WIDTH + d] + right[MD_WIDTH + d]);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_moments(
+    device const float* tree [[buffer(0)]], device const uint* route [[buffer(1)]],
+    device uint* residual [[buffer(2)]], device const RxMlaDyadic& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]]
+) {
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    const uint tiles = (p.heads + p.tile - 1u) / p.tile;
+    const uint node = tg.y % p.nodes, b = tg.z, tile = tg.y / p.nodes;
+    uint remaining = p.blocks;
+    for (uint i = 0; i < node; ++i) remaining ^= 1u << (31u - clz(remaining));
+    const uint start = p.blocks - remaining, pages = 1u << (31u - clz(remaining));
+    tree += ulong(b) * p.tree_capacity * MD_RECORD;
+    device const float* whole = tree + t1_md_node_offset(start, pages);
+    device const uint* ids = route + (ulong(b) * tiles + tile) * p.budget;
+    device uint* out = residual + ((ulong(b) * tiles + tile) * p.nodes + node) * MD_MOMENT;
+    const uint first = t1_md_lower(ids, p.budget, start), last = t1_md_lower(ids, p.budget, start + pages);
+    const uint selected = last - first, kept = pages - selected;
+    const uint d = tg.x * 32u + lane;
+    if (d == 0 && group == 0) out[MD_MASS] = kept * MD_PAGE;
     if (kept == 0) return;
-    if (first == last) {
-        for (uint d = tid; d < MD_MASS; d += 128) out[d] = node[d];
+    if (selected == 0) {
+        if (group == 0) {
+            out[d] = as_type<uint>(whole[d]);
+            out[MD_WIDTH + d] = as_type<uint>(whole[MD_WIDTH + d]);
+            if (d == 0) out[MD_POS] = as_type<uint>(float(MD_SINK + start * MD_PAGE) + float(pages * MD_PAGE - 1u) * 0.5f);
+        }
         return;
     }
-    const float ratio = float(total - kept) / float(kept);
-    const float cross = float(total) * ratio;
-    kv += ulong(tg.z) * p.kv_bs;
-    for (uint d = tid; d <= MD_WIDTH; d += 128) {
-        float mean = 0.0f, m2 = 0.0f;
-        uint seen = 0;
-        for (uint j = first; j < last; ++j) {
-            const uint start = MD_SINK + ids[j] * MD_PAGE;
-            for (uint r = start; r < start + MD_PAGE; ++r) {
-                const float value = d == MD_WIDTH ? float(r) : t1_md_unrotate(kv + ulong(r) * MD_WIDTH, d, float(r), coeff);
-                const float delta = value - mean;
-                mean = fma(1.0f / float(++seen), delta, mean);
-                m2 = fma(delta, value - mean, m2);
-            }
-        }
-        const uint i = d == MD_WIDTH ? MD_POS : d;
-        const float all = as_type<float>(node[i]);
-        const float delta = all - mean;
-        out[i] = as_type<uint>(fma(ratio, delta, all));
-        if (d < MD_WIDTH) {
-            const float kept_m2 = fma(-cross, delta * delta, as_type<float>(node[MD_WIDTH + d]) - m2);
-            out[MD_WIDTH + d] = t1_md_finite(kept_m2) ? as_type<uint>(max(0.0f, kept_m2)) : 0x7fc00000u;
-        }
+
+    threadgroup float sums[4][32];
+    threadgroup uint positions[4];
+    float sum = 0.0f;
+    uint position = 0;
+    for (uint j = first + group; j < last; j += 4u) {
+        const uint id = ids[j];
+        sum += tree[id * MD_RECORD + d];
+        if (d == 0) position += id - start;
+    }
+    sums[group][lane] = sum;
+    if (d == 0) positions[group] = position;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = ((sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane])) / float(selected);
+    if (d == 0 && group == 0) {
+        const uint removed = (positions[0] + positions[1]) + (positions[2] + positions[3]);
+        const uint kept_sum = (pages * (pages - 1u)) / 2u - removed;
+        const float pos = fma(float(kept_sum) / float(kept), float(MD_PAGE), float(MD_SINK + start * MD_PAGE) + 31.5f);
+        out[MD_POS] = as_type<uint>(pos);
+    }
+
+    float m2 = 0.0f;
+    for (uint j = first + group; j < last; j += 4u) {
+        device const float* page = tree + ids[j] * MD_RECORD;
+        const float delta = page[d] - mean;
+        m2 += fma(float(MD_PAGE), delta * delta, page[MD_WIDTH + d]);
+    }
+    threadgroup float variances[4][32];
+    variances[group][lane] = m2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group == 0) {
+        m2 = (variances[0][lane] + variances[1][lane]) + (variances[2][lane] + variances[3][lane]);
+        const float ratio = float(selected) / float(kept);
+        const float delta = whole[d] - mean;
+        out[d] = as_type<uint>(fma(ratio, delta, whole[d]));
+        const float kept_m2 = fma(-float(pages * MD_PAGE) * ratio, delta * delta, whole[MD_WIDTH + d] - m2);
+        out[MD_WIDTH + d] = t1_md_finite(kept_m2) ? as_type<uint>(max(0.0f, kept_m2)) : 0x7fc00000u;
     }
 }
 
@@ -180,7 +296,7 @@ template <typename Q, typename K>
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_attn(
     device const vec<Q, 4>* q [[buffer(0)]], device const vec<K, 4>* kv [[buffer(1)]],
     device const uint* route [[buffer(2)]], device float* partial [[buffer(3)]],
-    constant RxMlaDyadic& p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    device const RxMlaDyadic& p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint row = tg.z * p.heads + tg.x;
@@ -253,10 +369,14 @@ template <typename Q>
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_mla_dyadic_merge(
     device const Q* q [[buffer(0)]], device const uint* coeff [[buffer(1)]],
     device const uint* residual [[buffer(2)]], device const float* partial [[buffer(3)]],
-    device vec<Q, 4>* y [[buffer(4)]], constant RxMlaDyadic& p [[buffer(5)]],
+    device vec<Q, 4>* y [[buffer(4)]], device const RxMlaDyadic& params [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {
 #pragma METAL fp math_mode(safe)
+
+    threadgroup RxMlaDyadic p;
+    if (lane == 0) p = params;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tg.y * p.heads + tg.x, tiles = (p.heads + p.tile - 1) / p.tile;
     q += ulong(row) * MD_WIDTH;
     y += ulong(row) * 128ul;
@@ -305,21 +425,14 @@ template <typename Q>
     }
 }
 
-#define RX_MD_MOMENTS(T, K) \
-    template [[host_name("t1_mla_dyadic_moments_" #T)]] \
-    [[kernel]] void t1_mla_dyadic_moments<K>(device const K*, device const uint*, device const uint*, \
-        device const uint*, device uint*, constant RxMlaDyadic&, uint3, uint);
 #define RX_MD_ATTN(PAIR, Q, K) \
     template [[host_name("t1_mla_dyadic_attn_" #PAIR)]] \
     [[kernel]] void t1_mla_dyadic_attn<Q, K>(device const vec<Q, 4>*, device const vec<K, 4>*, \
-        device const uint*, device float*, constant RxMlaDyadic&, uint3, uint);
+        device const uint*, device float*, device const RxMlaDyadic&, uint3, uint);
 #define RX_MD_MERGE(T, Q) \
     template [[host_name("t1_mla_dyadic_merge_" #T)]] \
     [[kernel]] void t1_mla_dyadic_merge<Q>(device const Q*, device const uint*, device const uint*, \
-        device const float*, device vec<Q, 4>*, constant RxMlaDyadic&, uint2, uint);
-RX_MD_MOMENTS(f32, float)
-RX_MD_MOMENTS(f16, half)
-RX_MD_MOMENTS(bf16, bfloat)
+        device const float*, device vec<Q, 4>*, device const RxMlaDyadic&, uint2, uint);
 RX_MD_ATTN(f32, float, float)
 RX_MD_ATTN(f32_f16, float, half)
 RX_MD_ATTN(f32_bf16, float, bfloat)
@@ -328,6 +441,5 @@ RX_MD_ATTN(bf16, bfloat, bfloat)
 RX_MD_MERGE(f32, float)
 RX_MD_MERGE(f16, half)
 RX_MD_MERGE(bf16, bfloat)
-#undef RX_MD_MOMENTS
 #undef RX_MD_ATTN
 #undef RX_MD_MERGE
