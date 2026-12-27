@@ -142,8 +142,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             allow_mmproj_mismatch = true;
         } else if a == "--allow-routed-experts" {
             allow_routed_experts = true;
-        } else if cli::kv_bool(&a, &mut cfg, &mut tq4_protect_explicit) {
-        } else if rustymetal::extent::cli::parse_extent_bool_flag(&a, &mut extent_args) {
+        } else if cli::kv_bool(&a, &mut cfg, &mut tq4_protect_explicit)
+            || rustymetal::extent::cli::parse_extent_bool_flag(&a, &mut extent_args)
+        {
         } else {
             let (name, val) = args::option_value(a, &mut args);
             let bad = |what: &str| -> ! {
