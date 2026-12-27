@@ -8,25 +8,49 @@ use crate::nn::{LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 use std::collections::HashSet;
 
+/// Collect trainable open-extent Bucket B dense leaves inside decoder layers `[lo, hi)`
+/// (`docs/FP_CONTRACT_EXTENT.md`).
+pub(crate) fn extent_chunk_leaves(model: &LlamaModel, lo: usize, hi: usize) -> Vec<Array> {
+    model.extent_chunk_leaves(lo, hi)
+}
+
+/// Whether reverse-mode gradient tracing is currently active (re-exported for `nn` / `nemotron_h`
+/// so lower layers do not need a direct cross-layer edge to `grad`).
+pub(crate) fn is_tracing() -> bool {
+    crate::grad::is_tracing()
+}
+
+/// Run `f` with `is_tracing()` temporarily suppressed (`no_grad`) so frozen prefix layers match
+/// `forward_prefix_until` at 0-ULP without adding cross-layer edges from `nn` to `grad`.
+pub(crate) fn without_tracing<T>(f: impl FnOnce() -> T) -> T {
+    crate::grad::without_tracing(f)
+}
+
+/// Lazy stop-gradient (`0-ULP` identity forward, zero cotangent propagated backward).
+pub(crate) fn stop_grad(x: &Array) -> Result<Array> {
+    let out = x.try_copy()?;
+    crate::grad::register_custom_vjp(&out, Vec::new(), |_g, _active| Ok(Vec::new()));
+    Ok(out)
+}
+
 /// Whether activation checkpointing is eligible for this forward: reverse-mode tracing, a
-/// nonzero interval, an installed model-owned adapter (chunks register only adapter leaves, so
-/// base-weight gradients would otherwise be dropped), and no thread-local shared/override
-/// adapter (only the model-owned adapter has a checkpoint leaf map;
-/// `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+/// nonzero interval, an installed model-owned adapter OR open-extent trainable leaves, and no
+/// thread-local shared/override adapter (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1,
+/// `docs/FP_CONTRACT_EXTENT.md`).
 pub(crate) fn enabled(model: &LlamaModel) -> bool {
     model.checkpoint_every > 0
-        && model.adapter.is_some()
+        && (model.adapter.is_some() || model.has_extent_trainable_leaves())
         && crate::grad::is_tracing()
         && !matches!(model.active_adapter(), crate::lora::ActiveAdapter::Shared(..))
 }
 
-/// Register the custom VJP of one checkpointed chunk: `x_out` (the chunk's output residual) is
-/// replaced for backward by a replay through `replay` from the chunk input `x_in` over the
-/// active adapter's chunk leaves, with the captured dropout context restored for the replay.
-pub(crate) fn register_chunk<F>(
+/// Register the custom VJP of one checkpointed chunk with optional additional trainable leaves
+/// (e.g. open extent router/scale/expert leaves in `[lo, hi)`).
+pub(crate) fn register_chunk_with_leaves<F>(
     model: &LlamaModel,
     lo: usize,
     hi: usize,
+    extra_leaves: Vec<Array>,
     x_in: &Array,
     x_out: &Array,
     replay: F,
@@ -37,6 +61,12 @@ where
     let mut inputs = vec![x_in.clone()];
     if let Some(ad) = model.adapter.as_ref() {
         inputs.extend(ad.chunk_leaves(model, lo, hi)?);
+    }
+    inputs.extend(extent_chunk_leaves(model, lo, hi));
+    for leaf in extra_leaves {
+        if !inputs.iter().any(|a| a.ptr_id() == leaf.ptr_id()) {
+            inputs.push(leaf);
+        }
     }
     let mut seen: HashSet<*const crate::array::Node> = HashSet::with_capacity(inputs.len());
     for a in &inputs {
@@ -59,6 +89,23 @@ where
         Ok(grads.into_iter().map(Some).collect())
     });
     Ok(())
+}
+
+/// Register the custom VJP of one checkpointed chunk: `x_out` (the chunk's output residual) is
+/// replaced for backward by a replay through `replay` from the chunk input `x_in` over the
+/// active adapter and open-extent chunk leaves, with the captured dropout context restored.
+pub(crate) fn register_chunk<F>(
+    model: &LlamaModel,
+    lo: usize,
+    hi: usize,
+    x_in: &Array,
+    x_out: &Array,
+    replay: F,
+) -> Result<()>
+where
+    F: Fn(&LlamaModel, &Array) -> Result<Array> + 'static,
+{
+    register_chunk_with_leaves(model, lo, hi, Vec::new(), x_in, x_out, replay)
 }
 
 /// Register a custom multi-input checkpointed chunk for Inkling 2 / Inkling 2 Loop
@@ -148,6 +195,11 @@ impl LlamaModel {
                 "checkpoint: activation checkpointing is not supported with offloaded MoE experts".into(),
             ));
         }
+        if self.has_offloaded_nh_experts() {
+            return Err(Error::Unsupported(
+                "checkpoint: activation checkpointing is not supported with offloaded MoE experts".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -181,7 +233,7 @@ impl LlamaModel {
             deepseek2: None,
             glm5: None,
             gpt_oss: self.gpt_oss.clone(),
-            nemotron_h: None,
+            nemotron_h: self.nemotron_h.clone(),
             nemochonk: None,
             deepseek41: None,
             nanbeige: self.nanbeige,

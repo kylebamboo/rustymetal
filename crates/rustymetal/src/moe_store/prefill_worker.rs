@@ -16,6 +16,7 @@ pub(super) struct PrefetchJob {
     pub phys_layer: u16,
     pub num_experts: usize,
     pub components: Vec<ComponentSource>,
+    pub exclude_extents: bool,
 }
 
 pub(super) struct StagedLayer {
@@ -97,27 +98,31 @@ fn write_expert_into_packed(
     .map_err(|msg| MoeStoreError::RepackFailure { layer: phys_layer, expert: e as u16, comp_idx, msg })
 }
 
-fn segment_ranges(src: &ComponentSource, num_experts: usize) -> Vec<(usize, usize)> {
+fn segment_ranges(src: &ComponentSource, num_experts: usize, exclude_extents: bool) -> Vec<(usize, usize)> {
     let core_end = src.core_expert_limit().unwrap_or(num_experts).min(num_experts);
-    let mut ranges = Vec::with_capacity(1 + src.extent_segments.len());
+    let mut ranges = Vec::with_capacity(1 + usize::from(!exclude_extents) * src.extent_segments.len());
     if core_end > 0 {
         ranges.push((0, core_end));
     }
-    for seg in &src.extent_segments {
-        let start = seg.expert_start.min(num_experts);
-        let end = seg.expert_start.saturating_add(seg.expert_count).min(num_experts);
-        if start < end {
-            ranges.push((start, end));
+    if !exclude_extents {
+        for seg in &src.extent_segments {
+            let start = seg.expert_start.min(num_experts);
+            let end = seg.expert_start.saturating_add(seg.expert_count).min(num_experts);
+            if start < end {
+                ranges.push((start, end));
+            }
         }
     }
     ranges
 }
 
 /// Load & repack all `num_experts` of `components` into `dst` at `plane_offsets`, streaming
-/// `[Core; extent_segments]` per component with per-segment coalesced `gate_up` detection.
-pub(super) fn load_layer_into_packed_buf(
+/// `[Core; extent_segments]` per component (or Core `0..E_core` only when `exclude_extents` is
+/// set for cold-extent elision during `extent train`; `approved-spec.md` §8.1).
+pub(super) fn load_layer_into_packed_buf_filtered(
     phys_layer: u16, num_experts: usize, components: &[ComponentSource],
     plane_offsets: &[(usize, usize)], dst: &mut [u8], raw_scratch: &mut Vec<u8>,
+    exclude_extents: bool,
 ) -> Result<(), MoeStoreError> {
     let seg_is_coalesced = |start: usize, end: usize| -> bool {
         if components.len() < 2 || start >= end {
@@ -135,7 +140,7 @@ pub(super) fn load_layer_into_packed_buf(
             && g0.tensor_data_offset == gl.tensor_data_offset
     };
     for (comp_idx, (src, &(q_off, m_off))) in components.iter().zip(plane_offsets).enumerate() {
-        for (seg_start, seg_end) in segment_ranges(src, num_experts) {
+        for (seg_start, seg_end) in segment_ranges(src, num_experts, exclude_extents) {
             let coalesced = seg_is_coalesced(seg_start, seg_end);
             if coalesced && comp_idx == 1 { continue; }
             if coalesced && comp_idx == 0 {
@@ -227,8 +232,8 @@ pub(super) fn prefill_worker_loop(shared: Arc<(Mutex<PrefetchShared>, Condvar, C
         });
         let outcome = desc_offsets.and_then(|(plane_offsets, used_len)| {
             if buf.len() < used_len { return Err(MoeStoreError::ArenaBufferTooSmall); }
-            load_layer_into_packed_buf(
-                job.phys_layer, job.num_experts, &job.components, &plane_offsets, &mut buf[..used_len], &mut raw_scratch,
+            load_layer_into_packed_buf_filtered(
+                job.phys_layer, job.num_experts, &job.components, &plane_offsets, &mut buf[..used_len], &mut raw_scratch, job.exclude_extents,
             )?;
             Ok((plane_offsets, used_len))
         });

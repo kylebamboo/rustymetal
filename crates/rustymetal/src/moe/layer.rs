@@ -223,13 +223,7 @@ impl Experts {
 
     pub fn forward_with(&self, x: &Array, idx: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         match self {
-            Experts::Dense { w } => {
-                if x.dtype() == Dtype::F32 && matches!(w.dtype(), Dtype::F16 | Dtype::BF16) {
-                    mm.gather_matmul_f32(&x.try_astype(w.dtype())?, idx, w)
-                } else {
-                    mm.gather_matmul(x, idx, w)
-                }
-            }
+            Experts::Dense { w } => super::split::dense_forward_with(x, idx, w, mm),
             Experts::Quantized { wq, scales, biases, group, bits } => x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits),
             Experts::Gguf { w } => mm.gather_gguf_matmul(x, idx, w),
             Experts::Offloaded(_) => Err(Error::Internal("offloaded Experts require moe_store dispatch".into())),

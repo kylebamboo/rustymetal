@@ -57,6 +57,7 @@ impl Mamba2Config {
 }
 
 /// One Mamba2 mixer.
+#[derive(Clone)]
 pub struct Mamba2Layer {
     pub cfg: Mamba2Config,
     /// `[z | x B C | dt]` projection (`ssm_in`).

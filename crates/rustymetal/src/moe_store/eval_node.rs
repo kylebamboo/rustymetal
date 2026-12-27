@@ -117,6 +117,15 @@ impl MoeOffloadStore {
         Ok(())
     }
 
+    /// Exclude mounted sealed `.extent.gguf` segments from proactive `PrefillStagingRing` prefetch
+    /// during `extent train` so cold sealed extents issue `0` `pread` bytes (`approved-spec.md` §8.1).
+    pub fn set_exclude_extent_prefetch(&self, exclude: bool) {
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref mut pf) = st.prefill {
+            pf.set_exclude_extent_prefetch(exclude);
+        }
+    }
+
     pub fn lookahead_stats(&self) -> Option<LookaheadStats> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).lookahead.as_ref().map(LookaheadRuntime::stats)
     }

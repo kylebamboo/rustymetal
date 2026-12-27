@@ -585,8 +585,8 @@ impl LlamaModel {
                 .map(Some);
         }
         if let Some(nh) = &self.nemotron_h {
-            return crate::nemotron_h::forward_hidden(self, nh, tokens, b, cache.take(), rope_len)
-                .map(Some);
+            if cache.is_none() && crate::checkpoint::enabled(self) { return super::extent_forward::hidden_nemotron_h(self, nh, tokens, b).map(Some); }
+            return crate::nemotron_h::forward_hidden(self, nh, tokens, b, cache.take(), rope_len).map(Some);
         }
         if let Some(ds) = &self.deepseek41 {
             return ds.forward_hidden(self, tokens, b, cache.take(), pad_mask).map(Some);

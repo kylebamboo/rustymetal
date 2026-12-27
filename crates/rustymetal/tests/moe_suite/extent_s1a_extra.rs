@@ -315,7 +315,7 @@ fn extent_split_experts_oob_nan_tracing_mixed_dtype_and_prefill_gpu_cpu() {
     let wb = Array::from_slice(&wb_vals, &[e_b, n, k], Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap();
     let split_tr = SplitExperts::new(Experts::Dense { w: wa }, Experts::Dense { w: wb }, Device::Cpu).unwrap();
     let idx_tr = Array::from_indices(&[0u32, 2u32], &[2, 1], Device::Cpu).unwrap();
-    let trace_res = rustymetal::grad::value_and_grad(
+    let (val_tr, gs_tr) = rustymetal::grad::value_and_grad(
         |ins: &[Array]| {
             split_tr
                 .forward_with(&ins[0], &idx_tr, MatmulImpl::Exact)?
@@ -323,9 +323,11 @@ fn extent_split_experts_oob_nan_tracing_mixed_dtype_and_prefill_gpu_cpu() {
                 .try_sum(0)
         },
         &[x_tr],
-    );
-    assert!(trace_res.is_err(), "SplitExperts under grad::is_tracing() must fail closed");
-    assert!(trace_res.unwrap_err().to_string().contains("SplitExperts autograd VJP is unsupported"));
+    )
+    .expect("Slice 1b SplitExperts custom-VJP backward must succeed under grad::is_tracing()");
+    rustymetal::eval(&[&val_tr, &gs_tr[0]]).unwrap();
+    let dx_tr = gs_tr[0].try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+    assert!(dx_tr.iter().all(|v| v.is_finite()), "SplitExperts custom-VJP dx must be OOB-NaN-free: {dx_tr:?}");
 
     // 3. Mixed dtypes: F16 Core + BF16 extent AND Q4K Core (F16 act) + BF16 extent, plus prefill T=40 > 32.
     let run_mixed_f16_bf16 = |dev: Device, t_rows: usize| {

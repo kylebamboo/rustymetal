@@ -31,7 +31,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
 
 - **Default boundary:** Library APIs (`Array`, `LlamaModel::load`, `Gguf::load_model`,
   `BertModel::load`), all training/calibration entry points (`lora-train`, `dpo-train`,
-  `draft-train`, `full-train`, `imatrix`), the `steer`, `abliterate`, `wsp`, and `prune` CLIs, autodiff (`grad::value_and_grad`),
+  `draft-train`, `full-train`, `imatrix`), the `steer`, `abliterate`, `wsp`, `prune`, and `extent` CLIs, autodiff (`grad::value_and_grad`),
   and the entire T2 test suite stay strictly on **`ExecMode::Exact` (T2)** by default; `--cpu`
   always runs exact. Autodiff and training refuse `ExecMode::Fast`. `prune` `reap-collect`, `width-ridge` and `fold-gates`
   require Exact execution. `wsp` loads Exact and its probes force Exact matmul and attention even if the model is Fast.
@@ -619,6 +619,10 @@ The [JSON Schema bounds contract](FP_CONTRACT_GRAMMAR_MASK.md#4-vocabulary-byte-
 specifies exact decimal classification and directed rounding for integer schemas. The compiler
 rejects non-null string and numeric bounds on `$ref` nodes and untyped nodes, including inferred
 objects and arrays.
+
+The [Sparse MoE Auto-Extents contract](FP_CONTRACT_EXTENT.md) pins T2 Exact 65-way sparse KL,
+pre-`top-k` LEGO routing margin, LEGO anchor loss, Gemma 4 / LFM2 router & scale initialization,
+`RMTCACHE` v1, `RMSTREAM` v1, split-bucket custom-VJP backward, and T0 Core-drift exit-30 guards.
 
 ## Intentional bit-changing spec updates
 

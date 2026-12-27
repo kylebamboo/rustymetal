@@ -21,7 +21,7 @@
 
 use crate::array::{Prim, ReduceOp, ViewKind};
 use crate::{Array, AttnMask, BinaryOp, CompareOp, Dtype, Error, Result, UnaryOp};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 type Id = *const crate::array::Node;
@@ -39,6 +39,22 @@ thread_local! {
     /// Scoped custom VJP registrations for the active `vjp` / `value_and_grad` forward trace(s).
     /// Empty outside `vjp` / `value_and_grad` so inference never stores anything.
     static CUSTOM_STACK: RefCell<Vec<HashMap<Id, CustomVjp>>> = const { RefCell::new(vec![]) };
+    /// Nesting depth of active `without_tracing` (`no_grad`) scopes on this thread.
+    static NO_GRAD_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct NoGradGuard;
+impl Drop for NoGradGuard {
+    fn drop(&mut self) {
+        NO_GRAD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Run `f` with `is_tracing()` temporarily suppressed (`no_grad`), preserving any outer trace stack.
+pub(crate) fn without_tracing<T>(f: impl FnOnce() -> T) -> T {
+    NO_GRAD_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let _guard = NoGradGuard;
+    f()
 }
 
 struct TraceGuard(usize);
@@ -75,7 +91,7 @@ impl Drop for TraceGuard {
 /// on the current thread. Inference-only caches (such as `LoraLayer::neg_b`) bypass pre-evaluated
 /// `Ready` nodes while `is_tracing()` is `true` so gradients flow back to primal leaves.
 pub(crate) fn is_tracing() -> bool {
-    CUSTOM_STACK.with(|s| !s.borrow().is_empty())
+    NO_GRAD_DEPTH.with(|d| d.get() == 0) && CUSTOM_STACK.with(|s| !s.borrow().is_empty())
 }
 
 #[cfg(test)]

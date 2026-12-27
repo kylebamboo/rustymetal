@@ -8,18 +8,43 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod exam;
 pub mod format;
+pub mod forward;
+pub mod loss;
 pub mod mount;
 mod mount_io;
 pub mod preflight;
+pub mod receipt;
+pub mod rmstream;
+pub mod rmtc;
+pub mod seal;
 pub mod staging;
+pub mod study;
+pub mod trainer;
+mod trainer_io;
 
 pub use cli::ExtentCliArgs;
+pub use exam::{
+    CoreDriftReport, CoreDriftThresholds, DEFAULT_MAX_KL, DEFAULT_MAX_PPL_REL,
+    DEFAULT_MAX_ROUTER_TV, DEFAULT_MIN_DOC_RECALL, DEFAULT_MIN_EXAM_SCORE,
+    DEFAULT_MIN_ROUTER_JACCARD, ExamProbe, evaluate_core_drift_t0, parse_exam_probes_jsonl,
+    run_extent_exam,
+};
 pub use format::{
     ALLOWED_CORE_ARCHES, ANCHOR_PROBE_COUNT, EXTENT_ALIGNMENT, EXTENT_SCHEMA_VERSION,
     ExtentMetadata, ExtentTensorKind, ExtentTensorPayload, MAX_ANCHOR_PROBES_BYTES,
     MAX_INDEX_CARD_BYTES, ParsedExtentHeader, ParsedExtentTensor, inspect_extent_gguf,
     write_extent_gguf,
+};
+pub use forward::{
+    LayerImatrixTap, LayerRouteCapture, OpenLayerParams, check_gemma4_yoco_boundary,
+    forward_prefix_until, forward_with_extent_overlay,
+};
+pub use loss::{
+    DEFAULT_LAMBDA_FEAT, DEFAULT_LAMBDA_MARGIN, DEFAULT_LAMBDA_ROUTER, MARGIN_M,
+    combine_total_loss_f32, kl65_exam_t0, kl65_loss_chunked, kl65_per_row_f32,
+    lego_anchor_match_loss, lego_anchor_router_js_loss, lego_margin_loss,
 };
 pub use mount::{
     MountedExtentInfo, MountedExtentSummary, MountedExtents, StagingFingerprintInfo,
@@ -29,9 +54,39 @@ pub use preflight::{
     ExtentFdAccounting, ExtentMemoryInputs, ExtentTrainingInputs, check_nofile_budget,
     estimate_extent_mount_need, estimate_extent_training_need, router_wired_bytes,
 };
+pub use receipt::{
+    CacheTeacherReceipt, EXIT_ERROR, EXIT_EXAM_FAILED, EXIT_OK, EXIT_ROLLED_BACK, EXIT_STAGED,
+    EXIT_USAGE_OR_FP, EXTENT_RECEIPT_SCHEMA, ExamReceipt, InitReceipt, PerDocExamScore,
+    SealReceipt, StepReceipt, classify_error_exit_code,
+};
+pub use rmstream::{
+    APFS_PAGE_SIZE, CHUNK_HEADER_ALIGN, ChunkIndexEntry, DEFAULT_HALF_BUF_BYTES,
+    LoadedRmStreamChunk, RMSTREAM_MAGIC, RMSTREAM_MAX_CHUNK_TOK, RMSTREAM_VERSION,
+    RmStreamChunkInput, RmStreamHeader, RmStreamReader, check_cold_sealed_hits,
+    compute_chunk_max_tok, prefix_stream_key, write_rmstream_file,
+};
+pub use rmtc::{
+    RMTC_FLAG_EXACT, RMTC_HEADER_BYTES, RMTC_K_TOP, RMTC_MAGIC, RMTC_REC_BYTES, RMTC_VERSION,
+    RmtcFile, RmtcHeader, RmtcRecord, build_rmtc_records_from_logits, compute_log_p_tail_t0,
+    decode_rmtc_record, encode_rmtc_record, expected_rmtc_file_len, parse_sha256_bytes,
+    read_rmtc_file, write_rmtc_file,
+};
+pub use seal::{
+    ExtentSealOptions, LocalImatrixStats, SealQuantPolicy, collect_local_staging_imatrix,
+    seal_extent_workspace, seal_type_uses_imatrix,
+};
 pub use staging::{
     OpenStagingRead, RollbackPending, STAGING_SCHEMA, StagingDir, StagingManifest,
     atomic_write_file, check_duplicate_doc_sha256, snapshot_for_rollback,
+};
+pub use study::{
+    DEFAULT_ANCHOR_PROBES, ExtentInitOptions, StagingAuxMeta, build_core_compat_meta,
+    cache_teacher_doc, encode_open_weights_safetensors, ensure_exact_mode, extent_core_arch_tag,
+    init_extent_workspace, lfm2_open_router_bias_z0, load_open_weights_safetensors, median_f32_t0,
+    verify_bf16_core_layers,
+};
+pub use trainer::{
+    ExtentStepOptions, StepOutcome, run_extent_step, update_lfm2_exp_probs_b_host,
 };
 
 use crate::sha256::Sha256;

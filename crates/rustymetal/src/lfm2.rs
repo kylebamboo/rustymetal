@@ -23,6 +23,7 @@ pub struct Lfm2Config {
 
 /// The gated short convolution: `y = out_proj(c * conv(b * x))` with `[b | c | x] = in_proj(h)`, `conv` a
 /// depthwise causal convolution (no bias, no activation) over the previous `K - 1` rows of `b * x`.
+#[derive(Clone)]
 pub struct ShortConv {
     /// `[3 * D, D]`: `b`, `c` and `x` stacked.
     pub in_proj: Linear,

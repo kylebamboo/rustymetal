@@ -228,6 +228,8 @@ impl ArchId {
                     | Self::MuseGlimmer
                     | Self::Gemma4
                     | Self::GptOss
+                    | Self::NemotronH
+                    | Self::Lfm2
                     | Self::Nanbeige
             ),
             supports_wsp: matches!(self, Self::Standard | Self::Qwen35Hybrid | Self::MiniCpm5 | Self::Qwen4 | Self::Inkling2 | Self::Gemma4 | Self::DeepSeek2 | Self::Glm5),

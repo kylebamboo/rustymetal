@@ -7,8 +7,6 @@
 use super::loop_detect::LoopReport;
 use crate::{Error, Result};
 use reference::ops::sqrt_f64;
-use reference::rope::{exp_f64, ln_f64};
-use std::cmp::Ordering;
 
 /// Default maximum KL divergence `KL(baseline || edited)` (accepted via `<=`).
 pub const DEFAULT_MAX_KL: f64 = 0.08;
@@ -58,18 +56,7 @@ pub fn check_kl_guard_t0(
 
 /// T0 perplexity `exp_f64(mean_nll)` using owned `reference::rope::exp_f64`.
 pub fn ppl_from_mean_nll_t0(mean_nll: f64) -> Result<f64> {
-    if !mean_nll.is_finite() {
-        return Err(Error::InvalidArgument(format!(
-            "ppl_from_mean_nll_t0: mean_nll must be finite, got {mean_nll}"
-        )));
-    }
-    let ppl = exp_f64(mean_nll);
-    if !ppl.is_finite() || ppl <= 0.0 {
-        return Err(Error::InvalidArgument(format!(
-            "ppl_from_mean_nll_t0: exp_f64({mean_nll}) produced non-finite or non-positive ppl ({ppl})"
-        )));
-    }
-    Ok(ppl)
+    reference::kl::ppl_from_mean_nll_t0(mean_nll).map_err(Error::InvalidArgument)
 }
 
 /// Result of checking T0 perplexity relative change against `max_rel_change`.
@@ -346,72 +333,6 @@ impl RouterDriftStats {
     }
 }
 
-#[inline]
-fn kl_term_nats(p: f64, m: f64) -> f64 {
-    if p > 0.0 && m > 0.0 {
-        let ratio = p / m;
-        if ratio >= f64::MIN_POSITIVE {
-            p * ln_f64(ratio)
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    }
-}
-
-fn normalize_sparse_into(
-    raw: &[(u16, f32)],
-    token_idx: usize,
-    side: &str,
-    buf: &mut Vec<(u16, f64)>,
-) -> Result<()> {
-    buf.clear();
-    for &(expert_id, w) in raw {
-        if !w.is_finite() {
-            return Err(Error::InvalidArgument(format!(
-                "moe_router_drift_t0: non-finite {side} weight at token {token_idx}"
-            )));
-        }
-        if w < 0.0 {
-            return Err(Error::InvalidArgument(format!(
-                "moe_router_drift_t0: negative {side} weight at token {token_idx}"
-            )));
-        }
-        buf.push((expert_id, f64::from(w)));
-    }
-    // Canonical ascending (expert_id, weight_bits) sort with zero heap allocations.
-    buf.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_bits().cmp(&b.1.to_bits())));
-
-    // Merge duplicate expert_ids in ascending order, then drop non-positive (+0.0 / -0.0) mass.
-    let mut write = 0usize;
-    for read in 0..buf.len() {
-        let (id, val) = buf[read];
-        if write > 0 && buf[write - 1].0 == id {
-            buf[write - 1].1 += val;
-        } else {
-            buf[write] = (id, val);
-            write += 1;
-        }
-    }
-    buf.truncate(write);
-    buf.retain(|&(_, val)| val > 0.0);
-
-    let mut mass = 0.0_f64;
-    for &(_, val) in buf.iter() {
-        mass += val;
-    }
-    if mass <= 0.0 || !mass.is_finite() {
-        return Err(Error::InvalidArgument(format!(
-            "moe_router_drift_t0: zero simplex mass at token {token_idx}"
-        )));
-    }
-    for &mut (_, ref mut val) in buf.iter_mut() {
-        *val /= mass;
-    }
-    Ok(())
-}
-
 /// Per-token sparse MoE router drift guard over top-k `(expert_id, weight)` pairs.
 ///
 /// Rejects non-finite and strictly negative (`w < 0.0`) weights, sorts and merges duplicates in
@@ -425,89 +346,13 @@ pub fn moe_router_drift_t0<S: AsRef<[(u16, f32)]>>(
     base_seq: &[S],
     new_seq: &[S],
 ) -> Result<RouterDriftStats> {
-    if base_seq.len() != new_seq.len() {
-        return Err(Error::InvalidArgument(format!(
-            "moe_router_drift_t0: sequence length mismatch ({} vs {})",
-            base_seq.len(),
-            new_seq.len()
-        )));
-    }
-    if base_seq.is_empty() {
-        return Err(Error::InvalidArgument(
-            "moe_router_drift_t0: sequence must be non-empty".into(),
-        ));
-    }
-
-    let max_k = base_seq
-        .iter()
-        .chain(new_seq.iter())
-        .map(|s| s.as_ref().len())
-        .max()
-        .unwrap_or(0);
-    let mut base_buf: Vec<(u16, f64)> = Vec::with_capacity(max_k);
-    let mut new_buf: Vec<(u16, f64)> = Vec::with_capacity(max_k);
-
-    let mut sum_jaccard = 0.0_f64;
-    let mut sum_tv = 0.0_f64;
-    let mut sum_js = 0.0_f64;
-
-    for (t, (b_raw, n_raw)) in base_seq.iter().zip(new_seq.iter()).enumerate() {
-        normalize_sparse_into(b_raw.as_ref(), t, "baseline", &mut base_buf)?;
-        normalize_sparse_into(n_raw.as_ref(), t, "edited", &mut new_buf)?;
-
-        let mut i = 0usize;
-        let mut j = 0usize;
-        let mut union_count = 0usize;
-        let mut inter_count = 0usize;
-        let mut tv = 0.0_f64;
-        let mut js = 0.0_f64;
-
-        while i < base_buf.len() || j < new_buf.len() {
-            let (p, q) = match (base_buf.get(i), new_buf.get(j)) {
-                (Some(&(bi, bp)), Some(&(ni, nq))) => match bi.cmp(&ni) {
-                    Ordering::Less => {
-                        i += 1;
-                        (bp, 0.0)
-                    }
-                    Ordering::Greater => {
-                        j += 1;
-                        (0.0, nq)
-                    }
-                    Ordering::Equal => {
-                        i += 1;
-                        j += 1;
-                        inter_count += 1;
-                        (bp, nq)
-                    }
-                },
-                (Some(&(_, bp)), None) => {
-                    i += 1;
-                    (bp, 0.0)
-                }
-                (None, Some(&(_, nq))) => {
-                    j += 1;
-                    (0.0, nq)
-                }
-                (None, None) => break,
-            };
-            union_count += 1;
-            let m = 0.5 * (p + q);
-            tv += 0.5 * (p - q).abs();
-            js += 0.5 * (kl_term_nats(p, m) + kl_term_nats(q, m));
-        }
-
-        sum_jaccard += (inter_count as f64) / (union_count as f64);
-        sum_tv += tv;
-        sum_js += js;
-    }
-
-    let n = base_seq.len();
-    let inv_n = 1.0_f64 / (n as f64);
+    let (tokens, mean_jaccard, mean_tv, mean_d_js_nats) =
+        reference::kl::moe_router_drift_t0(base_seq, new_seq).map_err(Error::InvalidArgument)?;
     Ok(RouterDriftStats {
-        tokens: n,
-        mean_jaccard: sum_jaccard * inv_n,
-        mean_tv: sum_tv * inv_n,
-        mean_d_js_nats: sum_js * inv_n,
+        tokens,
+        mean_jaccard,
+        mean_tv,
+        mean_d_js_nats,
     })
 }
 

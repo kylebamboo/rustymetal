@@ -8,6 +8,7 @@ pub mod curl;
 pub mod daemon;
 pub mod doctor;
 pub mod eval_gates;
+pub mod extent;
 pub mod hf_to_gguf;
 pub mod http_client;
 pub mod launch;

@@ -9,6 +9,95 @@ use crate::{BinaryOp, Error, Result};
 /// RoPE tables (`cos`, `sin`) of one call.
 type Rope = (Array, Array);
 
+/// Cacheless forward environment shared by [`crate::checkpoint::hidden_nemotron_h`] and
+/// `extent` `0..L_start` prefix-cache splits (`docs/FP_CONTRACT_EXTENT.md`).
+#[derive(Clone)]
+pub(crate) struct NhUncachedEnv {
+    pub b: usize,
+    pub t: usize,
+    pub dt: crate::Dtype,
+    pub rope: Option<Rope>,
+}
+
+/// Prepare initial residual `x` (`[b, t, D]`) and [`NhUncachedEnv`] for cacheless Nemotron-H / LFM2 execution.
+pub(crate) fn prepare_uncached_env(
+    model: &LlamaModel,
+    nh: &NemotronHExtra,
+    tokens: &[u32],
+    b: usize,
+) -> Result<(Array, NhUncachedEnv)> {
+    if model.active_adapter().is_some() {
+        return Err(Error::Unsupported(format!(
+            "LoRA adapters are not yet supported on {} models",
+            nh.config.label()
+        )));
+    }
+    if model.steer.is_some() {
+        return Err(Error::Unsupported(format!(
+            "residual steering is not yet supported on {} models",
+            nh.config.label()
+        )));
+    }
+    let c = &model.config;
+    let (t, dev) = (tokens.len() / b, model.device);
+    let mut x = model.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
+    if nh.config.lfm2.is_some() {
+        x = x.try_astype(crate::Dtype::F32)?;
+    }
+    let dt = x.dtype();
+    let rope = match &nh.config.lfm2 {
+        Some(_) => Some(crate::rope::scaled_tables(
+            0,
+            t,
+            c.head_dim,
+            c.rope_theta,
+            &crate::rope::Scaling::None,
+            t as u64,
+            dev,
+        )?),
+        None => None,
+    };
+    Ok((x, NhUncachedEnv { b, t, dt, rope }))
+}
+
+/// Run one cacheless Nemotron-H / LFM2 block `i` under `Exact` attention/matmul (zero recurrent state).
+pub(crate) fn run_uncached_block(
+    model: &LlamaModel,
+    nh: &NemotronHExtra,
+    env: &NhUncachedEnv,
+    x: &Array,
+    i: usize,
+) -> Result<Array> {
+    let c = &model.config;
+    let blk = &nh.layers[i];
+    let mm = model.effective_matmul();
+    let h = blk.norm.forward(x)?;
+    let out = match &blk.mixer {
+        NhMixer::Mamba(m) => m.forward(&h, None, mm)?.0,
+        NhMixer::Attention(a) => attention(model, a, i, &h, None, env.rope.as_ref())?.0,
+        NhMixer::Mlp { up, down } => {
+            let a = super::relu_sq(&up.forward_with(&h, mm)?)?;
+            down.forward_with(&a, mm)?
+        }
+        NhMixer::Conv(m) => m.forward(&h, None, mm)?.0,
+        NhMixer::Ffn(f) => {
+            let _reap_blk = crate::prune::reap_collect::enter_block(if nh.config.lfm2.is_some() {
+                i / 2
+            } else {
+                i
+            });
+            f.forward_with(&h.try_reshape(&[env.b * env.t, c.hidden_size])?, mm)?
+                .try_reshape(&[env.b, env.t, c.hidden_size])?
+        }
+        NhMixer::Moe(m) => {
+            let _reap_blk = crate::prune::reap_collect::enter_block(i);
+            m.forward(&h.try_reshape(&[env.b * env.t, c.hidden_size])?, mm)?
+                .try_reshape(&[env.b, env.t, c.hidden_size])?
+        }
+    };
+    x.try_binary(&out.try_astype(env.dt)?, BinaryOp::Add)
+}
+
 /// Grouped-query attention of block `i` on the normed input `h` `[B, T, D]`: NoPE on Nemotron-H; on LFM2 the
 /// per-head q / k RMSNorm then RoPE (`rope`) before the cache.
 fn attention(model: &LlamaModel, a: &Attention, i: usize, h: &Array, cache: Option<&KvCache>, rope: Option<&Rope>) -> Result<(Array, Option<crate::kvcache::KvLayer>)> {
@@ -127,7 +216,8 @@ pub(crate) fn forward_hidden(model: &LlamaModel, nh: &NemotronHExtra, tokens: &[
         }
         // A multi-token call evaluates block by block: a lazy graph over all blocks would keep every
         // block's intermediates (about 0.4 of `[t, 2 * inner + ..]` f32 each) alive until its end.
-        if t > 1 {
+        // Never materialize mid-graph during reverse-mode tracing (`docs/FP_CONTRACT_EXTENT.md`).
+        if t > 1 && !crate::nn::extent_forward::is_grad_tracing() {
             let mut roots = vec![&x];
             if let Some(ref nh_h) = next_h {
                 roots.push(nh_h);

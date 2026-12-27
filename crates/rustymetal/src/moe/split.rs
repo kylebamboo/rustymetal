@@ -86,6 +86,15 @@ impl SplitExperts {
         v
     }
 
+    /// Collect trainable Bucket B dense leaf arrays (`extra` when `Experts::Dense` or nested `Split`).
+    pub(crate) fn collect_dense_extra_leaves(&self, out: &mut Vec<Array>) {
+        match self.extra.as_ref() {
+            Experts::Dense { w } => out.push(w.clone()),
+            Experts::Split(inner) => inner.collect_dense_extra_leaves(out),
+            _ => {}
+        }
+    }
+
     /// Map global 2-D `idx [T, k]` into `(is_ext [T, k, 1], idx_a [T, k], idx_b [T, k])` where
     /// any out-of-range `idx >= E_tot` produces `idx_a = u32::MAX`, `idx_b = u32::MAX` so both
     /// buckets emit canonical `NaN`.
@@ -128,8 +137,110 @@ impl SplitExperts {
     }
 
     /// OOB-`NaN`-safe 2-bucket forward: `y = where(is_ext, y_B, y_A)`.
+    ///
+    /// During reverse-mode tracing (`grad::is_tracing()`), registers a custom VJP that masks
+    /// incoming cotangents per bucket (`g_A = where(is_ext, 0, g)` with `need_w = false`,
+    /// `g_B = where(is_ext, g, 0)` with `need_w = true`) and merges `dx = where(is_ext, dx_B, dx_A)`
+    /// so canonical `NaN`s from OOB bucket indices never poison `dx` or `dW_B`
+    /// (`docs/FP_CONTRACT_EXTENT.md` §6).
     pub fn forward_with(&self, x: &Array, idx: &Array, mm: MatmulImpl) -> Result<Array> {
-        self.forward_with_fn(x, idx, |bucket, x, i| eval_bucket(bucket, x, i, mm))
+        if !crate::grad::is_tracing() {
+            return self.forward_with_fn(x, idx, |bucket, x, i| eval_bucket(bucket, x, i, mm));
+        }
+        let (is_ext, idx_a, idx_b) = self.map_indices(idx)?;
+        let y_a = eval_bucket(&self.core, x, &idx_a, mm)?;
+        let y_a_dt = y_a.dtype();
+        let mut y_b = eval_bucket(&self.extra, x, &idx_b, mm)?;
+        if y_b.dtype() != y_a_dt {
+            y_b = y_b.try_astype(y_a_dt)?;
+        }
+        let out = Array::try_where(&is_ext, &y_b, &y_a)?;
+        let w_b = match self.extra.as_ref() {
+            Experts::Dense { w } => Some(w.clone()),
+            _ => None,
+        };
+        let mut custom_ins = vec![x.clone()];
+        if let Some(ref w) = w_b {
+            custom_ins.push(w.clone());
+        }
+        let x_cap = x.clone();
+        let w_b_cap = w_b.clone();
+        let core_cap = (*self.core).clone();
+        let extra_cap = (*self.extra).clone();
+        crate::grad::register_custom_vjp(&out, custom_ins, move |g, active| {
+            let need_x = active.contains(&x_cap.ptr_id());
+            let need_w_b = w_b_cap.as_ref().is_some_and(|w| active.contains(&w.ptr_id()));
+            let n_in = 1 + usize::from(w_b_cap.is_some());
+            if !need_x && !need_w_b {
+                return Ok(vec![None; n_in]);
+            }
+            let zero = Array::scalar(0.0, g.device())?.try_astype(g.dtype())?;
+            let g_a = Array::try_where(&is_ext, &zero, g)?;
+            let g_b = Array::try_where(&is_ext, g, &zero)?;
+
+            let dx_a = if need_x {
+                let core_c = core_cap.clone();
+                let idx_a_c = idx_a.clone();
+                let (_, gs) = crate::grad::vjp(
+                    move |p| Ok(vec![eval_bucket(&core_c, &p[0], &idx_a_c, mm)?]),
+                    std::slice::from_ref(&x_cap),
+                    std::slice::from_ref(&g_a),
+                )?;
+                Some(gs.into_iter().next().ok_or_else(|| Error::Internal("SplitExperts VJP missing dx_A".into()))?)
+            } else {
+                None
+            };
+
+            let (dx_b, dw_b) = if let Some(ref wb) = w_b_cap {
+                let idx_b_c = idx_b.clone();
+                let primals = [x_cap.clone(), wb.clone()];
+                let (_, gs) = crate::grad::vjp(
+                    move |p| {
+                        let ex = Experts::Dense { w: p[1].clone() };
+                        let mut yb = eval_bucket(&ex, &p[0], &idx_b_c, mm)?;
+                        if yb.dtype() != y_a_dt {
+                            yb = yb.try_astype(y_a_dt)?;
+                        }
+                        Ok(vec![yb])
+                    },
+                    &primals,
+                    std::slice::from_ref(&g_b),
+                )?;
+                let mut it = gs.into_iter();
+                (
+                    if need_x { it.next() } else { let _ = it.next(); None },
+                    if need_w_b { it.next() } else { None },
+                )
+            } else if need_x {
+                let extra_c = extra_cap.clone();
+                let idx_b_c = idx_b.clone();
+                let (_, gs) = crate::grad::vjp(
+                    move |p| {
+                        let mut yb = eval_bucket(&extra_c, &p[0], &idx_b_c, mm)?;
+                        if yb.dtype() != y_a_dt {
+                            yb = yb.try_astype(y_a_dt)?;
+                        }
+                        Ok(vec![yb])
+                    },
+                    std::slice::from_ref(&x_cap),
+                    std::slice::from_ref(&g_b),
+                )?;
+                (gs.into_iter().next(), None)
+            } else {
+                (None, None)
+            };
+
+            let dx = match (dx_a, dx_b) {
+                (Some(a), Some(b)) => Some(Array::try_where(&is_ext, &b, &a)?),
+                _ => None,
+            };
+            let mut res = vec![dx];
+            if w_b_cap.is_some() {
+                res.push(dw_b);
+            }
+            Ok(res)
+        });
+        Ok(out)
     }
 }
 
@@ -291,6 +402,20 @@ pub fn combine_experts_many(
 
 /// Forward a router linear, widening `h` to `F32` when `router` is dense `F32` (e.g. extended
 /// with virtual MoE extents) and `h` is `BF16`/`F16`. Zero change on unmounted `BF16`/`F16` routers.
+/// Dense expert dispatch (`F32` residual with `BF16`/`F16` weights stays `gather_matmul_f32`
+/// during inference and uses differentiable `gather_matmul` + `try_astype(F32)` while tracing).
+pub(crate) fn dense_forward_with(x: &Array, idx: &Array, w: &Array, mm: MatmulImpl) -> Result<Array> {
+    if x.dtype() == Dtype::F32 && matches!(w.dtype(), Dtype::F16 | Dtype::BF16) {
+        if crate::grad::is_tracing() {
+            mm.gather_matmul(&x.try_astype(w.dtype())?, idx, w)?.try_astype(Dtype::F32)
+        } else {
+            mm.gather_matmul_f32(&x.try_astype(w.dtype())?, idx, w)
+        }
+    } else {
+        mm.gather_matmul(x, idx, w)
+    }
+}
+
 pub(crate) fn router_forward_with(router: &Linear, h: &Array, mm: MatmulImpl) -> Result<Array> {
     if let Linear::Dense { w, .. } = router
         && w.dtype() == Dtype::F32

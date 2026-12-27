@@ -85,6 +85,7 @@ Fine-Tune & Steering:
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
   abliterate                     Contrastive refusal-direction probing & directional residual steering
   wsp                            Weight-space patching (auto-deloop, edit, discover, cache-prelude, tune-loop, apply-edits, export, verify-quant)
+  extent                         Sparse MoE Auto-Extents (init, cache-teacher, step, exam, seal)
 
 Quantize & Prune:
   imatrix                        Collect bit-exact calibration importance matrices for GGUF quantisation
@@ -126,6 +127,10 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         }
         "prune" => {
             cli::prune::run_cli(rest);
+            Ok(())
+        }
+        "extent" => {
+            cli::extent::run_cli(rest);
             Ok(())
         }
         "eval-ppl" | "eval_ppl" | "ppl" | "perplexity" => eval_ppl::run_cli(rest),

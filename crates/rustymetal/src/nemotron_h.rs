@@ -20,9 +20,10 @@ use crate::nn::{Attention, FeedForward, LlamaModel, Linear, RmsNorm};
 use crate::{BinaryOp, Result};
 
 mod forward;
-pub(crate) use forward::forward_hidden;
+pub(crate) use forward::{NhUncachedEnv, forward_hidden, prepare_uncached_env, run_uncached_block};
 
 /// The token mixer of a block.
+#[derive(Clone)]
 pub enum NhMixer {
     Mamba(Box<Mamba2Layer>),
     /// NoPE grouped-query attention (`q`, `k`, `v` stacked when possible, `o`).
@@ -37,6 +38,7 @@ pub enum NhMixer {
 }
 
 /// One block: the pre-norm (`attn_norm`) and its mixer.
+#[derive(Clone)]
 pub struct NhBlock {
     pub norm: RmsNorm,
     pub mixer: NhMixer,
@@ -52,6 +54,7 @@ impl NhBlock {
 }
 
 /// Sparse MoE of a Nemotron-H block.
+#[derive(Clone)]
 pub struct NhMoe {
     /// Router `[E, D]` (f32 in the files).
     pub router: Linear,
@@ -115,6 +118,7 @@ impl LlamaModel {
 }
 
 /// Nemotron-H configuration and blocks on [`LlamaModel`] (whose own `layers` are empty).
+#[derive(Clone)]
 pub struct NemotronHExtra {
     pub config: NemotronHConfig,
     pub layers: Vec<NhBlock>,

@@ -210,3 +210,79 @@ fn extent_serve_encoder_refusal_daemon_passthrough_and_tune_mtp_gate() {
         "applied must omit spec_k/pruned_draft_head: {applied:?}"
     );
 }
+
+#[test]
+fn extent_s1b_cli_help_fast_mode_exit_2_and_receipt_contracts() {
+    // 1. Top-level and per-subcommand `--help` exit 0.
+    let (code, out, err) = run_code(&["extent", "--help"]);
+    assert_eq!(code, Some(0), "`rustymetal extent --help` failed: {err}");
+    let combined = format!("{out}\n{err}");
+    for sub in ["init", "cache-teacher", "step", "exam", "seal"] {
+        assert!(combined.contains(sub), "extent --help missing {sub}");
+        let (sc, so, se) = run_code(&["extent", sub, "--help"]);
+        assert_eq!(sc, Some(0), "`rustymetal extent {sub} --help` failed: {se}");
+        assert!(!format!("{so}\n{se}").trim().is_empty());
+    }
+
+    // 2. `--fast` refusals on `cache-teacher`, `step`, `exam`: exit 2, EMPTY stdout (no JSON receipt), verbatim stderr.
+    for (args, expected) in [
+        (
+            vec!["extent", "cache-teacher", "--model", MISSING, "--workspace", "/tmp/w", "--doc", MISSING, "--doc-id", "d1", "--fast"],
+            "extent cache-teacher requires ExecMode::Exact (T2)",
+        ),
+        (
+            vec!["extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--fast"],
+            "extent step requires ExecMode::Exact (T2)",
+        ),
+        (
+            vec!["extent", "exam", "--model", MISSING, "--workspace", "/tmp/w", "--probes", MISSING, "--fast"],
+            "extent exam requires ExecMode::Exact (T2)",
+        ),
+        (
+            vec!["extent", "cache-teacher", "--model", MISSING, "--workspace", "/tmp/w", "--doc", MISSING, "--doc-id", "d1", "--top-k", "32"],
+            "extent cache-teacher: --top-k must be 64 in RMTCACHE v1",
+        ),
+    ] {
+        let (c, o, e) = run_code(&args);
+        assert_eq!(c, Some(2), "expected exit 2 for {args:?}, stderr={e}");
+        assert!(o.trim().is_empty(), "exit 2 must emit NO stdout JSON receipt, got: {o:?}");
+        assert!(e.contains(expected), "expected {expected:?} in stderr: {e}");
+    }
+
+    // 3. `extent step --offload-optimizer` & `extent seal --quant nvfp4`: exit 1, EMPTY stdout, verbatim stderr.
+    let (c_opt, o_opt, e_opt) = run_code(&[
+        "extent", "step", "--model", MISSING, "--workspace", "/tmp/w", "--offload-optimizer",
+    ]);
+    assert_eq!(c_opt, Some(1), "expected exit 1 for --offload-optimizer, stderr={e_opt}");
+    assert!(o_opt.trim().is_empty(), "exit 1 must emit NO stdout JSON receipt, got: {o_opt:?}");
+    assert!(
+        e_opt.contains("extent: REFUSED: optimizer state offload/swapping is unsupported (Stream #4 must remain resident)"),
+        "unexpected stderr: {e_opt}"
+    );
+
+    let (c_nv, o_nv, e_nv) = run_code(&[
+        "extent", "seal", "--model", MISSING, "--workspace", "/tmp/w", "--output", "/tmp/out.extent.gguf", "--quant", "nvfp4",
+    ]);
+    assert_eq!(c_nv, Some(1), "expected exit 1 for --quant nvfp4, stderr={e_nv}");
+    assert!(o_nv.trim().is_empty(), "exit 1 must emit NO stdout JSON receipt, got: {o_nv:?}");
+    assert!(
+        e_nv.contains("extent: REFUSED: NVFP4 unsupported (no .scale writer / Gemma 4 scale collision)"),
+        "unexpected stderr: {e_nv}"
+    );
+
+    // 4. Receipt JSON formatting contract: 1-line compact JSON with `"schema":"rustymetal.extent/1"`.
+    let rcpt = rustymetal::extent::InitReceipt {
+        extent_id: "demo".into(),
+        workspace: "/tmp/demo.extent.open".into(),
+        core_arch: "lfm2moe".into(),
+        core_fingerprint_sha256: "a".repeat(64),
+        layers: [2, 3],
+        experts_per_layer: 1,
+        seal_at_docs: 4,
+    };
+    let line = rcpt.to_json_line();
+    assert!(!line.contains('\n'), "receipt must be 1 line");
+    assert!(line.contains("\"schema\":\"rustymetal.extent/1\""));
+    assert!(line.contains("\"cmd\":\"init\""));
+    assert!(line.contains("\"exit_code\":0"));
+}

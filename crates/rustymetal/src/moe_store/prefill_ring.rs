@@ -10,7 +10,7 @@ pub use super::prefill_bank::{
     NoopStreamSync,
 };
 use super::prefill_worker::{
-    PrefetchJob, PrefetchShared, compute_layer_plane_offsets, load_layer_into_packed_buf,
+    PrefetchJob, PrefetchShared, compute_layer_plane_offsets, load_layer_into_packed_buf_filtered,
     prefill_worker_loop,
 };
 use super::MoeStoreError;
@@ -28,6 +28,7 @@ pub struct PrefillStagingRing {
     bank_loaded_layer: [Option<LoadedBankMeta>; 2],
     bank_gpu_reader: [Option<GpuFenceTicket>; 2], last_decode_gpu_ticket: Option<GpuFenceTicket>,
     next_req_id: u64, inflight_prefetch: Option<(u64, u16)>,
+    exclude_extents: bool,
     worker_shared: Arc<(Mutex<PrefetchShared>, Condvar, Condvar)>, worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -52,11 +53,13 @@ impl PrefillStagingRing {
         let handle = thread::spawn(move || prefill_worker_loop(cl));
         Ok(Self {
             mode, banks, phase: ArenaPhase::Idle, bank_loaded_layer: [None, None], bank_gpu_reader: [None, None],
-            last_decode_gpu_ticket: None, next_req_id: 0, inflight_prefetch: None, worker_shared: shared, worker_handle: Some(handle),
+            last_decode_gpu_ticket: None, next_req_id: 0, inflight_prefetch: None, exclude_extents: false, worker_shared: shared, worker_handle: Some(handle),
         })
     }
 
     pub const fn mode(&self) -> PrefillStagingMode { self.mode }
+    pub fn set_exclude_extent_prefetch(&mut self, exclude: bool) { self.exclude_extents = exclude; }
+    pub fn exclude_extent_prefetch(&self) -> bool { self.exclude_extents }
     pub fn bank(&self, bank_idx: usize) -> &GlobalPrefillBank { &self.banks[bank_idx % self.banks.len()] }
 
     pub fn enter_prefill<D: DirectoryLifecycle, S: GpuStreamSync>(
@@ -146,7 +149,10 @@ impl PrefillStagingRing {
         let (lock, work_cv, _) = &*self.worker_shared;
         let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.panicked { return Err(MoeStoreError::WorkerPanicked.into()); }
-        st.pending = Some(PrefetchJob { req_id, phys_layer, num_experts: desc.num_experts, components: desc.components.clone() });
+        st.pending = Some(PrefetchJob {
+            req_id, phys_layer, num_experts: desc.num_experts,
+            components: desc.components.clone(), exclude_extents: self.exclude_extents,
+        });
         self.inflight_prefetch = Some((req_id, phys_layer));
         work_cv.notify_one();
         Ok(())
@@ -179,7 +185,10 @@ impl PrefillStagingRing {
             .recycle_buf.take().unwrap_or_else(|| vec![0_u8; used_len]);
         if buf.len() < used_len { buf.resize(used_len, 0); }
         let mut raw_scratch = Vec::new();
-        let res = load_layer_into_packed_buf(desc.phys_layer, desc.num_experts, &desc.components, &plane_offsets, &mut buf[..used_len], &mut raw_scratch)
+        let res = load_layer_into_packed_buf_filtered(
+            desc.phys_layer, desc.num_experts, &desc.components, &plane_offsets, &mut buf[..used_len],
+            &mut raw_scratch, self.exclude_extents,
+        )
             .and_then(|()| self.banks[bank].write_packed(&buf[..used_len]));
         lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recycle_buf = Some(buf);
         res.map(|()| plane_offsets)
