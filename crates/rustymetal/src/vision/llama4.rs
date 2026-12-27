@@ -50,6 +50,20 @@ pub(super) fn sizing(g: &Gguf, patch: usize, head_dim: usize, mean: [f32; 3], st
     Ok((m, size))
 }
 
+pub(super) fn set_token_limits(c: &mut VisionConfig, max_tiles: usize, min: Option<usize>, max: Option<usize>) -> Result<()> {
+    if min.is_some() {
+        return Err(Error::Unsupported(
+            "--image-min-tokens is not supported by the llama4 projector (tiles use fixed image_size; use --image-max-tokens)".into(),
+        ));
+    }
+    let Some(max) = max else { return Ok(()) };
+    let tpt = tokens_per_tile(c.size.align, c.patch_size, c.n_merge);
+    check_token_cap(tpt, max)?;
+    let cap = tile_cap(max_tiles, tpt, max);
+    c.size.max_pixels = c.size.min_pixels * cap;
+    Ok(())
+}
+
 fn tokens_per_tile(side: usize, patch: usize, merge: usize) -> usize {
     (side / patch / merge).pow(2)
 }
@@ -140,7 +154,7 @@ pub(super) struct Llama4Vit {
     fc: Linear,
     rope: (Array, Array),
     separators: Option<Array>,
-    max_tiles: usize,
+    pub(super) max_tiles: usize,
 }
 
 fn shape_error(name: &str, got: &[usize], want: &[usize]) -> Error {
@@ -249,20 +263,6 @@ impl Llama4Vit {
             separators: None,
             max_tiles: c.size.max_pixels / c.size.min_pixels,
         })
-    }
-
-    pub(super) fn set_token_limits(&self, c: &mut VisionConfig, min: Option<usize>, max: Option<usize>) -> Result<()> {
-        if min.is_some() {
-            return Err(Error::Unsupported(
-                "--image-min-tokens is not supported by the llama4 projector (tiles use fixed image_size; use --image-max-tokens)".into(),
-            ));
-        }
-        let Some(max) = max else { return Ok(()) };
-        let tpt = tokens_per_tile(c.size.align, c.patch_size, c.n_merge);
-        check_token_cap(tpt, max)?;
-        let cap = tile_cap(self.max_tiles, tpt, max);
-        c.size.max_pixels = c.size.min_pixels * cap;
-        Ok(())
     }
 
     pub(super) fn attach(&mut self, model: &crate::nn::LlamaModel, tok: &crate::tokenizer::Tokenizer) -> Result<()> {

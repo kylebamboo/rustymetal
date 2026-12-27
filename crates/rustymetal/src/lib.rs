@@ -85,6 +85,7 @@ pub mod spec;
 pub mod steer;
 pub mod t5;
 pub mod tokenizer;
+pub mod video;
 pub mod vision;
 pub mod wsp;
 /// The tests' temp-file guard (shared with the integration tests).

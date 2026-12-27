@@ -159,7 +159,55 @@ fn finalize_attach_store(
             c.projection_dim, hidden_size
         )));
     }
-    let (beg, pad, end) = c.kind.marker_parts();
+    let (beg, pad_id, end) = marker_ids(c.kind, tok)?;
+    if let (Encoder::Llama4(vit), Some(host)) = (&mut vm.enc, host) {
+        vit.attach(host, tok)?;
+    }
+    let store = media::MediaStore::with_encoder(pad_id, DEFAULT_MEDIA_BUDGET, vm)
+        .with_marker_ids(beg, end);
+    Ok(std::sync::Arc::new(store))
+}
+
+fn set_config_token_limits(c: &mut VisionConfig, max_tiles: usize, min_tokens: Option<usize>, max_tokens: Option<usize>) -> Result<()> {
+    crate::mmproj::validate_image_token_limits(min_tokens, max_tokens)?;
+    if c.kind == ProjectorKind::Llama4 {
+        return llama4::set_token_limits(c, max_tiles, min_tokens, max_tokens);
+    }
+    if c.kind == ProjectorKind::MuseGlimmer15 && min_tokens.is_some_and(|n| n > 1) {
+        return Err(Error::Unsupported(
+            "--image-min-tokens is not supported by the muse-glimmer-1.5 projector (its sizing rule has no minimum; use --image-max-tokens)".into(),
+        ));
+    }
+    let area = c
+        .patch_size
+        .checked_mul(c.patch_size)
+        .and_then(|v| v.checked_mul(c.n_merge))
+        .and_then(|v| v.checked_mul(c.n_merge))
+        .ok_or_else(|| Error::Format("mmproj: patch area overflow".into()))?;
+    let new_max = match max_tokens {
+        Some(n) => n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-max-tokens pixel overflow".into()))?,
+        None => c.size.max_pixels,
+    };
+    let new_min = match min_tokens {
+        Some(n) => n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-min-tokens pixel overflow".into()))?,
+        None => c.size.min_pixels,
+    };
+    if new_min > new_max {
+        let eff_min = min_tokens.unwrap_or_else(|| c.size.min_pixels.div_ceil(area));
+        let eff_max = max_tokens.unwrap_or(c.size.max_pixels / area);
+        return Err(Error::InvalidArgument(format!(
+            "--image-min-tokens ({eff_min}) exceeds --image-max-tokens ({eff_max})"
+        )));
+    }
+    c.size.min_pixels = new_min;
+    c.size.max_pixels = new_max;
+    Ok(())
+}
+
+type MarkerIds = (Option<u32>, u32, Option<u32>);
+
+fn marker_ids(kind: ProjectorKind, tok: &crate::tokenizer::Tokenizer) -> Result<MarkerIds> {
+    let (beg, pad, end) = kind.marker_parts();
     let mut ids = [None, None, None];
     for (slot, t) in ids.iter_mut().zip([beg, pad, end]) {
         if t.is_empty() {
@@ -178,12 +226,19 @@ fn finalize_attach_store(
             "embed: delimiter token IDs vis_start and vis_end collide ({b})"
         )));
     }
-    if let (Encoder::Llama4(vit), Some(host)) = (&mut vm.enc, host) {
-        vit.attach(host, tok)?;
-    }
-    let store = media::MediaStore::with_encoder(pad_id, DEFAULT_MEDIA_BUDGET, vm)
-        .with_marker_ids(ids[0], ids[2]);
-    Ok(std::sync::Arc::new(store))
+    Ok((ids[0], pad_id, ids[2]))
+}
+
+/// Plan media input using a vision projector header and tokenizer, without mapping projector weights.
+pub fn header_only_store(
+    path: &Path, limits: (Option<usize>, Option<usize>), tok: &crate::tokenizer::Tokenizer,
+) -> Result<media::MediaStore> {
+    let g = Gguf::open_header_only(path, Device::Cpu)?;
+    let mut c = VisionModel::read_config(&g)?;
+    let max_tiles = c.size.max_pixels / c.size.min_pixels;
+    set_config_token_limits(&mut c, max_tiles, limits.0, limits.1)?;
+    let (beg, pad, end) = marker_ids(c.kind, tok)?;
+    Ok(media::MediaStore::with_config(pad, 0, c).with_marker_ids(beg, end))
 }
 
 /// Load a vision projector for a bidirectional encoder (`EuroBert`, etc.; 1D sequential host RoPE)
@@ -544,40 +599,8 @@ impl VisionModel {
     /// Override the token budget per image (`--image-min-tokens` / `--image-max-tokens`).
     /// Refused for `muse-glimmer-1.5`, whose sizing rule has no minimum.
     pub fn set_token_limits(&mut self, min_tokens: Option<usize>, max_tokens: Option<usize>) -> Result<()> {
-        crate::mmproj::validate_image_token_limits(min_tokens, max_tokens)?;
-        let c = &mut self.config;
-        if let Encoder::Llama4(vit) = &self.enc {
-            return vit.set_token_limits(c, min_tokens, max_tokens);
-        }
-        if c.kind == ProjectorKind::MuseGlimmer15 && min_tokens.is_some_and(|n| n > 1) {
-            return Err(Error::Unsupported(
-                "--image-min-tokens is not supported by the muse-glimmer-1.5 projector (its sizing rule has no minimum; use --image-max-tokens)".into(),
-            ));
-        }
-        let area = c
-            .patch_size
-            .checked_mul(c.patch_size)
-            .and_then(|v| v.checked_mul(c.n_merge))
-            .and_then(|v| v.checked_mul(c.n_merge))
-            .ok_or_else(|| Error::Format("mmproj: patch area overflow".into()))?;
-        let new_max = match max_tokens {
-            Some(n) => n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-max-tokens pixel overflow".into()))?,
-            None => c.size.max_pixels,
-        };
-        let new_min = match min_tokens {
-            Some(n) => n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-min-tokens pixel overflow".into()))?,
-            None => c.size.min_pixels,
-        };
-        if new_min > new_max {
-            let eff_min = min_tokens.unwrap_or_else(|| c.size.min_pixels.div_ceil(area));
-            let eff_max = max_tokens.unwrap_or(c.size.max_pixels / area);
-            return Err(Error::InvalidArgument(format!(
-                "--image-min-tokens ({eff_min}) exceeds --image-max-tokens ({eff_max})"
-            )));
-        }
-        c.size.min_pixels = new_min;
-        c.size.max_pixels = new_max;
-        Ok(())
+        let max_tiles = if let Encoder::Llama4(vit) = &self.enc { vit.max_tiles } else { 0 };
+        set_config_token_limits(&mut self.config, max_tiles, min_tokens, max_tokens)
     }
 
     /// The resized pixel size and token grid `(nx, ny)` of a `w x h` image.

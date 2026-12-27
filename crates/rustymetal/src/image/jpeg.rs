@@ -7,6 +7,9 @@ use super::jpeg_idct::{idct_islow, upsample, ycc_to_rgb, Plane};
 use super::{bad, check_dims, Reader, Result, RgbImage};
 use crate::Error;
 
+mod baseline;
+pub(crate) use baseline::{baseline_scratch, decode_baseline, validate_baseline};
+
 struct Comp {
     id: u8,
     h: usize,
@@ -102,7 +105,7 @@ pub fn decode(data: &[u8], max_px: usize) -> Result<RgbImage> {
                     return Err(bad("JPEG with more than one frame"));
                 }
                 let len = seg_len(&mut r)?;
-                frame = Some(parse_sof(r.take(len)?, kind == 0xc2, max_px)?);
+                frame = Some(parse_sof(r.take(len)?, kind == 0xc2, max_px, false)?);
             }
             0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
                 return Err(Error::Unsupported("lossless, hierarchical and arithmetic-coded JPEG are not supported".into()));
@@ -144,7 +147,7 @@ fn seg_len(r: &mut Reader) -> Result<usize> {
     Ok(l - 2)
 }
 
-fn parse_sof(b: &[u8], progressive: bool, max_px: usize) -> Result<Frame> {
+fn parse_sof(b: &[u8], progressive: bool, max_px: usize, strict: bool) -> Result<Frame> {
     let mut s = Reader::new(b);
     if s.u8()? != 8 {
         return Err(Error::Unsupported("only 8-bit JPEG is supported".into()));
@@ -159,7 +162,7 @@ fn parse_sof(b: &[u8], progressive: bool, max_px: usize) -> Result<Frame> {
     if !(n == 1 || n == 3 || n == 4) {
         return Err(bad("JPEG must have 1, 3 or 4 components"));
     }
-    let mut comps = Vec::with_capacity(n);
+    let mut comps = super::try_vec(n)?;
     for _ in 0..n {
         let id = s.u8()?;
         let hv = s.u8()?;
@@ -168,7 +171,13 @@ fn parse_sof(b: &[u8], progressive: bool, max_px: usize) -> Result<Frame> {
         if !(1..=4).contains(&hs) || !(1..=4).contains(&vs) || tq > 3 {
             return Err(bad("bad JPEG component sampling / table"));
         }
+        if strict && comps.iter().any(|c: &Comp| c.id == id) {
+            return Err(bad("duplicate JPEG component"));
+        }
         comps.push(Comp { id, h: hs, v: vs, tq, bw: 0, bh: 0, coefs: Vec::new(), dc_tbl: 0, ac_tbl: 0, last_dc: 0 });
+    }
+    if strict && (s.remaining() != 0 || comps.iter().map(|c| c.h * c.v).sum::<usize>() > 10) {
+        return Err(bad("bad baseline JPEG frame"));
     }
     let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
     let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
@@ -179,15 +188,18 @@ fn parse_sof(b: &[u8], progressive: bool, max_px: usize) -> Result<Frame> {
         if hmax % c.h != 0 || vmax % c.v != 0 {
             return Err(Error::Unsupported("JPEG with non-integral chroma sampling ratios is not supported".into()));
         }
-        c.bw = mcux * c.h;
-        c.bh = mcuy * c.v;
-        total += c.bw * c.bh;
+        c.bw = mcux.checked_mul(c.h).ok_or_else(|| bad("JPEG block count overflow"))?;
+        c.bh = mcuy.checked_mul(c.v).ok_or_else(|| bad("JPEG block count overflow"))?;
+        total = c.bw.checked_mul(c.bh).and_then(|n| n.checked_add(total))
+            .ok_or_else(|| bad("JPEG block count overflow"))?;
     }
     if total > (max_px / 64 + mcux * mcuy) * 3 * 16 {
         return Err(bad("JPEG too large"));
     }
-    for c in &mut comps {
-        c.coefs = vec![[0i16; 64]; c.bw * c.bh];
+    if !strict {
+        for c in &mut comps {
+            c.coefs = vec![[0i16; 64]; c.bw * c.bh];
+        }
     }
     Ok(Frame { w, h, progressive, comps, hmax, vmax, mcux, mcuy })
 }
@@ -301,7 +313,7 @@ fn scan(data: &[u8], pos: usize, hdr: &[u8], f: &mut Frame, dcs: &[Option<HuffTa
 
 fn output(f: &Frame, quant: &[[u16; 64]; 4], jfif: bool, adobe: Option<u8>) -> Result<RgbImage> {
     let (w, h) = (f.w, f.h);
-    let mut planes = Vec::with_capacity(f.comps.len());
+    let mut planes = super::try_vec(f.comps.len())?;
     for c in &f.comps {
         let stride = c.bw * 8;
         let mut data = vec![0u8; stride * c.bh * 8];
@@ -312,9 +324,14 @@ fn output(f: &Frame, quant: &[[u16; 64]; 4], jfif: bool, adobe: Option<u8>) -> R
             }
         }
         let plane = Plane { data, stride, w: (w * c.h).div_ceil(f.hmax), h: (h * c.v).div_ceil(f.vmax) };
-        planes.push(upsample(&plane, f.hmax / c.h, f.vmax / c.v, w, h));
+        planes.push(upsample(&plane, f.hmax / c.h, f.vmax / c.v, w, h)?);
     }
-    let mut px = vec![0u8; w * h * 3];
+    rgb(f, &planes, jfif, adobe)
+}
+
+fn rgb(f: &Frame, planes: &[Vec<u8>], jfif: bool, adobe: Option<u8>) -> Result<RgbImage> {
+    let (w, h) = (f.w, f.h);
+    let mut px = super::try_filled(w * h * 3, 0u8)?;
     match planes.len() {
         1 => {
             for (o, &g) in px.as_chunks_mut::<3>().0.iter_mut().zip(&planes[0]) {
@@ -322,13 +339,12 @@ fn output(f: &Frame, quant: &[[u16; 64]; 4], jfif: bool, adobe: Option<u8>) -> R
             }
         }
         3 => {
-            let ids: Vec<u8> = f.comps.iter().map(|c| c.id).collect();
             let rgb = if jfif {
                 false
             } else if let Some(t) = adobe {
                 t == 0
             } else {
-                ids == *b"RGB"
+                f.comps.iter().map(|c| c.id).eq(*b"RGB")
             };
             for (i, o) in px.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let (a, b, c) = (planes[0][i], planes[1][i], planes[2][i]);

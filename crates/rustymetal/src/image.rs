@@ -14,7 +14,7 @@
 mod bmp;
 mod gif;
 mod inflate;
-mod jpeg;
+pub(crate) mod jpeg;
 mod jpeg_huff;
 mod jpeg_idct;
 mod png;
@@ -349,4 +349,46 @@ impl<'a> Reader<'a> {
         let s = self.take(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
+}
+
+/// Allocate an exactly sized decoded/preprocessed buffer with a recoverable OOM.
+pub(crate) fn try_vec<T>(len: usize) -> Result<Vec<T>> {
+    let bytes = len.checked_mul(std::mem::size_of::<T>())
+        .ok_or(crate::Error::Allocation { bytes: usize::MAX })?;
+    #[cfg(test)]
+    BUFFER_ALLOCATION_FAILURE.with(|remaining| {
+        if let Some(left) = remaining.get() {
+            if left == 0 {
+                return Err(crate::Error::Allocation { bytes });
+            }
+            remaining.set(Some(left - 1));
+        }
+        Ok(())
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| crate::Error::Allocation { bytes })?;
+    Ok(out)
+}
+
+pub(crate) fn try_filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>> {
+    let mut out = try_vec(len)?;
+    out.resize(len, value);
+    Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUFFER_ALLOCATION_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_buffer_alloc_failure<T>(after: usize, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUFFER_ALLOCATION_FAILURE.set(self.0);
+        }
+    }
+    let _reset = Reset(BUFFER_ALLOCATION_FAILURE.replace(Some(after)));
+    f()
 }

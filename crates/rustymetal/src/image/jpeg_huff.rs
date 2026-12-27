@@ -21,7 +21,8 @@ fn nat(k: usize) -> usize {
 pub struct HuffTable {
     maxcode: [i32; 18],
     valoffset: [i32; 18],
-    vals: Vec<u8>,
+    vals: [u8; 256],
+    len: usize,
 }
 
 impl HuffTable {
@@ -48,7 +49,9 @@ impl HuffTable {
             code <<= 1;
         }
         maxcode[17] = i32::MAX; // ensures the decode loop terminates
-        Ok(Self { maxcode, valoffset, vals: vals.to_vec() })
+        let mut symbols = [0; 256];
+        symbols[..total].copy_from_slice(vals);
+        Ok(Self { maxcode, valoffset, vals: symbols, len: total })
     }
 }
 
@@ -129,7 +132,7 @@ impl<'a> BitReader<'a> {
             }
         }
         let idx = (code + t.valoffset[l]) as usize;
-        t.vals.get(idx).copied().unwrap_or(0)
+        t.vals[..t.len].get(idx).copied().unwrap_or(0)
     }
 
     /// Discard buffered bits and step over the next RSTn marker (if present) at a restart boundary.
@@ -171,7 +174,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn extend(v: u32, s: u32) -> i32 {
+pub(super) fn extend(v: u32, s: u32) -> i32 {
     if s == 0 {
         return 0;
     }
@@ -298,5 +301,62 @@ pub fn decode_ac_refine(br: &mut BitReader, ac: &HuffTable, ss: usize, se: usize
             k += 1;
         }
         *eobrun -= 1;
+    }
+}
+
+
+/// A baseline scan reader that never synthesizes data at a marker or EOF.
+pub(super) struct StrictBits<'a> {
+    pub(super) rest: &'a [u8],
+    byte: u8,
+    left: u8,
+}
+
+impl<'a> StrictBits<'a> {
+    pub(super) fn new(rest: &'a [u8]) -> Self {
+        Self { rest, byte: 0, left: 0 }
+    }
+
+    pub(super) fn bits(&mut self, n: u8) -> Result<u32> {
+        let mut value = 0;
+        for _ in 0..n {
+            if self.left == 0 {
+                let (&byte, rest) = self.rest.split_first().ok_or_else(|| bad("JPEG entropy underflow"))?;
+                self.rest = if byte == 0xff {
+                    rest.strip_prefix(&[0]).ok_or_else(|| bad("unexpected JPEG marker in scan"))?
+                } else {
+                    rest
+                };
+                self.byte = byte;
+                self.left = 8;
+            }
+            self.left -= 1;
+            value = (value << 1) | u32::from(self.byte >> self.left & 1);
+        }
+        Ok(value)
+    }
+
+    pub(super) fn symbol(&mut self, table: &HuffTable) -> Result<u8> {
+        let mut code = 0;
+        for len in 1..=16 {
+            code = (code << 1) | self.bits(1)? as i32;
+            if code <= table.maxcode[len] {
+                let idx = (code + table.valoffset[len]) as usize;
+                return table.vals[..table.len].get(idx).copied().ok_or_else(|| bad("invalid JPEG Huffman code"));
+            }
+        }
+        Err(bad("invalid JPEG Huffman code"))
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        let mask = ((1u16 << self.left) - 1) as u8;
+        let rest = self.rest;
+        // Marker fill bytes may precede EOI. A stuffed FF belongs to the scan.
+        if self.byte & mask != mask || rest.len() < 2 || rest.last() != Some(&0xd9)
+            || rest[..rest.len() - 1].iter().any(|&b| b != 0xff)
+        {
+            return Err(bad("bad JPEG entropy padding or end marker"));
+        }
+        Ok(())
     }
 }

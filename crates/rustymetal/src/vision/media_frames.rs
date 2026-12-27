@@ -3,9 +3,46 @@
 use super::media::{MediaStore, NO_PROJECTOR, PendingImage};
 use crate::image::{self, MAX_PIXELS, MAX_TOTAL_PIXELS};
 use crate::sha256::sha256;
-use crate::{Error, Result};
+use crate::video::EncodedVideo;
+use crate::{Array, Error, Result};
 
 impl MediaStore {
+    /// Validate the clip's projector sizing and preparation budget without decoding pixels.
+    /// `prompt_ids` is the number of expanded prompt IDs retained during preparation.
+    pub fn plan_encoded_video(&self, clip: &EncodedVideo<'_>, prompt_ids: usize) -> Result<usize> {
+        Ok(self.encoded_video_target(clip, prompt_ids)?.2 * clip.frame_count())
+    }
+
+    fn encoded_video_target(&self, clip: &EncodedVideo<'_>, prompt_ids: usize) -> Result<(usize, usize, usize)> {
+        let cfg = self.config().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
+        let (w, h) = clip.dimensions();
+        let (tw, th, tokens) = Self::plan_target(cfg, w as usize, h as usize)?;
+        let (retained, scratch) = super::preprocess::video_preparation(cfg, w as usize, h as usize, tw, th)?;
+        let staging = (size_of::<PendingImage>() + size_of::<&Array>()) * clip.frame_count();
+        let retained = retained * (clip.frame_count() - 1);
+        let base = prompt_ids.checked_mul(size_of::<u32>())
+            .and_then(|n| n.checked_add(staging + retained))
+            .ok_or_else(crate::video::preparation_error)?;
+        clip.check_preparation(base, scratch)?;
+        Ok((tw, th, tokens))
+    }
+
+    /// Decode and resize all samples before reserving any handles. Raw JPEG sample keys match
+    /// the keys produced by the standalone image path.
+    pub fn prepare_encoded_video(&self, clip: &EncodedVideo<'_>, prompt_ids: usize) -> Result<Vec<PendingImage>> {
+        let cfg = self.config().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
+        let (tw, th, n_tokens) = self.encoded_video_target(clip, prompt_ids)?;
+        let mut staged = image::try_vec(clip.frame_count())?;
+        clip.visit_frames(|i, full| {
+            let (image, thumbnail) = super::preprocess::prepare_at(cfg, std::borrow::Cow::Owned(full), tw, th)?;
+            let key = sha256(clip.samples()[i]);
+            staged.push(PendingImage { key, image, thumbnail, n_tokens, handle: 0, entry: None });
+            Ok(())
+        })?;
+        self.reserve_video_handles(&mut staged)?;
+        Ok(staged)
+    }
+
     /// Header-only plan for an encoded image or animation: (frame count, total projector tokens).
     pub fn plan_frames(&self, bytes: &[u8], max_frames: usize) -> Result<(usize, usize)> {
         let cfg = self.config().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;

@@ -251,7 +251,9 @@ pub fn expand_media_placeholders(
     if expanded_len > max_seq {
         return Err(Error::InvalidArgument(format!("multimodal sequence length {expanded_len} exceeds max_position_embeddings {max_seq}")));
     }
-    let (mut out, mut spans, mut idx) = (Vec::with_capacity(expanded_len), Vec::with_capacity(planned.len()), 0usize);
+    let mut out = crate::image::try_vec(expanded_len)?;
+    let mut spans = crate::image::try_vec(planned.len())?;
+    let mut idx = 0;
     for (i, &tok) in raw_tokens.iter().enumerate() {
         let matched = vis_d.filter(|d| tok == d.1).map(|d| (Modality::Vision, d))
             .or_else(|| aud_d.filter(|d| tok == d.1).map(|d| (Modality::Audio, d)));

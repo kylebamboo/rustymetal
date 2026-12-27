@@ -139,8 +139,8 @@ impl Plane {
 }
 
 /// Upsample `p` by integer factors `(fx, fy)` to `w x h`: triangle filters for 2x1, 1x2 and 2x2, replication otherwise.
-pub fn upsample(p: &Plane, fx: usize, fy: usize, w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![0u8; w * h];
+pub fn upsample(p: &Plane, fx: usize, fy: usize, w: usize, h: usize) -> super::Result<Vec<u8>> {
+    let mut out = super::try_filled(w * h, 0u8)?;
     let row_of = |y: isize| -> usize { y.clamp(0, p.h as isize - 1) as usize };
     match (fx, fy) {
         (1, 1) => {
@@ -149,8 +149,8 @@ pub fn upsample(p: &Plane, fx: usize, fy: usize, w: usize, h: usize) -> Vec<u8> 
             }
         }
         (2, 1) => {
+            let mut line = super::try_filled(2 * p.w + 2, 0u8)?;
             for y in 0..h {
-                let mut line = vec![0u8; 2 * p.w + 2];
                 h2v1_line(|x| p.at(x.min(p.w - 1), y), p.w, &mut line);
                 out[y * w..(y + 1) * w].copy_from_slice(&line[..w]);
             }
@@ -167,11 +167,11 @@ pub fn upsample(p: &Plane, fx: usize, fy: usize, w: usize, h: usize) -> Vec<u8> 
             }
         }
         (2, 2) => {
+            let mut line = super::try_filled(2 * p.w + 2, 0u8)?;
             for y in 0..h {
                 let (iy, v) = (y / 2, y % 2);
                 let near = row_of(iy as isize);
                 let far = row_of(if v == 0 { iy as isize - 1 } else { iy as isize + 1 });
-                let mut line = vec![0u8; 2 * p.w + 2];
                 h2v2_line(|x| p.at(x.min(p.w - 1), near) * 3 + p.at(x.min(p.w - 1), far), p.w, &mut line);
                 out[y * w..(y + 1) * w].copy_from_slice(&line[..w]);
             }
@@ -185,7 +185,7 @@ pub fn upsample(p: &Plane, fx: usize, fy: usize, w: usize, h: usize) -> Vec<u8> 
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn h2v1_line(src: impl Fn(usize) -> i32, dw: usize, out: &mut [u8]) {

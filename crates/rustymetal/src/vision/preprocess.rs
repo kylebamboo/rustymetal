@@ -82,8 +82,7 @@ fn filter_weight(filter: Filter, x: f64) -> f64 {
     }
 }
 
-/// Per output pixel: first input index, count, and `ksize` fixed-point weights.
-fn weights(filter: Filter, in_size: usize, out_size: usize) -> (usize, Vec<(usize, usize)>, Vec<i32>) {
+fn support(filter: Filter, in_size: usize, out_size: usize) -> f64 {
     let support0 = match filter {
         Filter::Bilinear => 1.0,
         Filter::Bicubic => 2.0,
@@ -91,11 +90,20 @@ fn weights(filter: Filter, in_size: usize, out_size: usize) -> (usize, Vec<(usiz
     };
     let scale = in_size as f64 / out_size as f64;
     let filterscale = if scale < 1.0 { 1.0 } else { scale };
-    let support = support0 * filterscale;
+    support0 * filterscale
+}
+
+type Weights = (usize, Vec<(usize, usize)>, Vec<i32>);
+
+/// Per output pixel: first input index, count, and `ksize` fixed-point weights.
+fn weights(filter: Filter, in_size: usize, out_size: usize) -> Result<Weights> {
+    let scale = in_size as f64 / out_size as f64;
+    let filterscale = scale.max(1.0);
+    let support = support(filter, in_size, out_size);
     let ksize = support.ceil() as usize * 2 + 1;
-    let mut bounds = Vec::with_capacity(out_size);
-    let mut kk = vec![0i32; out_size * ksize];
-    let mut pre = vec![0f64; ksize];
+    let mut bounds = crate::image::try_vec(out_size)?;
+    let mut kk = crate::image::try_filled(out_size * ksize, 0i32)?;
+    let mut pre = crate::image::try_filled(ksize, 0f64)?;
     for xx in 0..out_size {
         let center = (xx as f64 + 0.5) * scale;
         let ss = 1.0 / filterscale;
@@ -115,7 +123,7 @@ fn weights(filter: Filter, in_size: usize, out_size: usize) -> (usize, Vec<(usiz
         }
         bounds.push((xmin, cnt));
     }
-    (ksize, bounds, kk)
+    Ok((ksize, bounds, kk))
 }
 
 fn clip8(v: i32) -> u8 {
@@ -132,11 +140,12 @@ pub fn resize(src: &RgbImage, tw: usize, th: usize, filter: Filter) -> Result<Rg
         return Err(Error::InvalidArgument("image buffer size does not match its dimensions".into()));
     }
     let half = 1i32 << (PRECISION_BITS - 1);
-    let mut cur = src.pixels.clone();
+    let mut cur = crate::image::try_vec(src.pixels.len())?;
+    cur.extend_from_slice(&src.pixels);
     let mut cw = w;
     if tw != w {
-        let (k, b, wt) = weights(filter, w, tw);
-        let mut out = vec![0u8; tw * h * 3];
+        let (k, b, wt) = weights(filter, w, tw)?;
+        let mut out = crate::image::try_filled(tw * h * 3, 0u8)?;
         for y in 0..h {
             let row = &cur[y * w * 3..(y + 1) * w * 3];
             for (xx, &(xmin, cnt)) in b.iter().enumerate() {
@@ -157,10 +166,10 @@ pub fn resize(src: &RgbImage, tw: usize, th: usize, filter: Filter) -> Result<Rg
         cw = tw;
     }
     if th != h {
-        let (k, b, wt) = weights(filter, h, th);
+        let (k, b, wt) = weights(filter, h, th)?;
         let row_elems = cw * 3;
-        let mut out = vec![0u8; row_elems * th];
-        let mut acc = vec![0i32; row_elems];
+        let mut out = crate::image::try_filled(row_elems * th, 0u8)?;
+        let mut acc = crate::image::try_filled(row_elems, 0i32)?;
         for (yy, &(ymin, cnt)) in b.iter().enumerate() {
             acc.fill(half);
             for y in 0..cnt {
@@ -191,15 +200,15 @@ pub fn normalize_planar(img: &RgbImage, mean: [f32; 3], std: [f32; 3]) -> Vec<f3
     out
 }
 
-fn transpose_rgb(src: &RgbImage) -> RgbImage {
+fn transpose_rgb(src: &RgbImage) -> Result<RgbImage> {
     let (w, h) = (src.width as usize, src.height as usize);
-    let mut pixels = vec![0; src.pixels.len()];
+    let mut pixels = crate::image::try_filled(src.pixels.len(), 0)?;
     for y in 0..h {
         for x in 0..w {
             pixels[(x * h + y) * 3..(x * h + y + 1) * 3].copy_from_slice(&src.pixels[(y * w + x) * 3..(y * w + x + 1) * 3]);
         }
     }
-    RgbImage { width: src.height, height: src.width, pixels }
+    Ok(RgbImage { width: src.height, height: src.width, pixels })
 }
 
 fn resize_llama4(src: &RgbImage, w: usize, h: usize, filter: Filter) -> Result<RgbImage> {
@@ -207,7 +216,7 @@ fn resize_llama4(src: &RgbImage, w: usize, h: usize, filter: Filter) -> Result<R
     if w * src.height as usize <= crate::image::MAX_PIXELS {
         resize(src, w, h, filter)
     } else {
-        Ok(transpose_rgb(&resize(&transpose_rgb(src), h, w, filter)?))
+        transpose_rgb(&resize(&transpose_rgb(src)?, h, w, filter)?)
     }
 }
 
@@ -227,17 +236,12 @@ pub(super) fn prepare_at(
     }
     let s = c.size.align;
     let thumbnail = if (tw, th) == (s, s) { None } else { Some(resize_llama4(&image, s, s, c.filter)?) };
-    let (lim_w, lim_h) = (tw.min(w.max(s)), th.min(h.max(s)));
-    let (rw, rh) = if lim_w * h <= lim_h * w {
-        (lim_w, (lim_w * h / w).max(1))
-    } else {
-        ((lim_h * w / h).max(1), lim_h)
-    };
+    let (rw, rh) = llama4_inner_size(w, h, tw, th, s);
     let resized = if (rw, rh) == (w, h) { image.into_owned() } else { resize_llama4(&image, rw, rh, c.filter)? };
     if (rw, rh) == (tw, th) {
         return Ok((resized, thumbnail));
     }
-    let mut canvas = vec![0; px * 3];
+    let mut canvas = crate::image::try_filled(px * 3, 0)?;
     for (row, src) in resized.pixels.chunks_exact(rw * 3).enumerate() {
         canvas[row * tw * 3..row * tw * 3 + rw * 3].copy_from_slice(src);
     }
@@ -252,4 +256,65 @@ pub(super) fn crop_tile(canvas: &RgbImage, x: usize, y: usize, side: usize) -> R
         pixels.extend_from_slice(&canvas.pixels[start..start + side * 3]);
     }
     RgbImage { width: side as u32, height: side as u32, pixels }
+}
+
+fn llama4_inner_size(w: usize, h: usize, tw: usize, th: usize, s: usize) -> (usize, usize) {
+    let (lim_w, lim_h) = (tw.min(w.max(s)), th.min(h.max(s)));
+    if lim_w * h <= lim_h * w {
+        (lim_w, (lim_w * h / w).max(1))
+    } else {
+        ((lim_h * w / h).max(1), lim_h)
+    }
+}
+
+// All inputs to this planner are bounded by the AVI edge cap and checked projector sizing.
+fn resize_peak(w: usize, h: usize, tw: usize, th: usize, filter: Filter) -> usize {
+    let weights_bytes = |src, dst| {
+        let taps = 2 * support(filter, src, dst).ceil() as usize + 1;
+        dst * (size_of::<(usize, usize)>() + taps * size_of::<i32>()) + taps * size_of::<f64>()
+    };
+    let clone = w * h * 3;
+    let horizontal = if w != tw { clone + tw * h * 3 + weights_bytes(w, tw) } else { clone };
+    let vertical = if h != th {
+        tw * (h + th) * 3 + tw * 3 * size_of::<i32>() + weights_bytes(h, th)
+    } else {
+        tw * h * 3
+    };
+    // The caller's source remains alive across both passes.
+    clone + horizontal.max(vertical)
+}
+
+/// Retained RGB/thumbnail bytes and maximum live frame scratch (including the source).
+pub(super) fn video_preparation(
+    cfg: &super::VisionConfig, w: usize, h: usize, tw: usize, th: usize,
+) -> Result<(usize, usize)> {
+    use super::ProjectorKind;
+    if cfg.kind != ProjectorKind::Llama4 {
+        if tw > 65536 || th > 65536 {
+            return Err(Error::InvalidArgument(format!("resize target {tw}x{th} is out of range")));
+        }
+        let rgb = tw * th * 3;
+        let peak = if (w, h) == (tw, th) { rgb } else { resize_peak(w, h, tw, th, cfg.filter) };
+        return Ok((rgb, peak));
+    }
+    let rgb = super::llama4::canvas_pixels(tw, th)? * 3;
+    let s = cfg.size.align;
+    let src = w * h * 3;
+    let llama_resize_peak = |x: usize, y: usize| {
+        if x * h <= crate::image::MAX_PIXELS {
+            resize_peak(w, h, x, y, cfg.filter)
+        } else {
+            src + resize_peak(h, w, y, x, cfg.filter).max(2 * x * y * 3)
+        }
+    };
+    let (thumb, thumb_peak) = if (tw, th) == (s, s) { (0, src) } else { (s * s * 3, llama_resize_peak(s, s)) };
+    let (rw, rh) = llama4_inner_size(w, h, tw, th, s);
+    let resize = if (w, h) == (rw, rh) { src } else { llama_resize_peak(rw, rh) };
+    let canvas = if (rw, rh) == (tw, th) {
+        rgb
+    } else {
+        let original = if (rw, rh) == (w, h) { 0 } else { src };
+        original + rgb + rw * rh * 3
+    };
+    Ok((rgb + thumb, thumb_peak.max(thumb + resize.max(canvas))))
 }

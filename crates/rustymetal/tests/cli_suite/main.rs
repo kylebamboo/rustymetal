@@ -27,6 +27,7 @@ mod cli_matrix;
 mod cli_tune_daemon_share_boundaries;
 mod consumer_s1;
 mod consumer_s3;
+mod encoded_video;
 mod eval_metrics;
 mod eval_ppl;
 mod examples_cli_hygiene;

@@ -18,7 +18,11 @@ use rustymetal::mmproj::Modality;
 use rustymetal::nn::LlamaModel;
 use rustymetal::serve::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::vision::media::{MediaStore, NO_PROJECTOR};
+use rustymetal::video::EncodedVideo;
+use rustymetal::vision::media::{MediaStore, NO_PROJECTOR, PendingImage};
+
+#[path = "embed/video.rs"]
+mod video;
 use rustymetal::{Array, Device, Error, ExecMode, Result};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -38,7 +42,7 @@ options:
   -t, --text TEXT               Input text to embed (repeatable for batched encoding, or prefix for media)
   -f, --batch-file FILE         Read one input text per non-empty line from FILE
   --image PATH                  Image file to embed (repeatable up to 16; requires vision --mmproj)
-  --video-frames PATH[,PATH..]  Ordered images or animated WebP (repeatable or comma-separated, up to 32 frames)
+  --video-frames PATH[,PATH..]  One MJPEG AVI or ordered images/animated WebP (up to 32 frames)
   --audio PATH                  16 kHz WAV audio clip to embed (repeatable up to 4; requires audio --mmproj)
   --embeddings, --embedding     Embeddings mode (default for embed; accepted for CLI parity)
   --pooling MODE                Pooling mode: auto|mean|cls|last|none (default: auto from config)
@@ -95,13 +99,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                 let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--image needs a path".into()))?;
                 images.push(PathBuf::from(s));
             }
-            "--video-frames" => {
-                i += 1;
-                let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--video-frames needs one or more paths".into()))?;
-                if s.trim().is_empty() {
-                    return Err(Error::InvalidArgument("--video-frames contains an empty frame path".into()));
-                }
-                for part in s.split(',') {
+            arg if arg == "--video-frames" || arg.starts_with("--video-frames=") => {
+                let paths = if let Some(paths) = arg.strip_prefix("--video-frames=") {
+                    paths
+                } else {
+                    i += 1;
+                    args.get(i).ok_or_else(|| Error::InvalidArgument("--video-frames needs one or more paths".into()))?
+                };
+                for part in paths.split(',') {
                     let trimmed = part.trim();
                     if trimmed.is_empty() {
                         return Err(Error::InvalidArgument("--video-frames contains an empty frame path".into()));
@@ -226,7 +231,13 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let exec_mode = if exact { ExecMode::Exact } else { ExecMode::Fast };
     let t0 = Instant::now();
 
-    let (arch_label, load_ms, embed_ms, rows, dim) = if is_encoder_path(path) {
+    let video_bytes = video::read(&video_frames)?;
+    let clip = video_bytes.as_deref().map(EncodedVideo::parse).transpose()?;
+    let encoder = is_encoder_path(path);
+    if let Some(clip) = &clip {
+        video::preflight(clip, path, encoder, &mmproj, allow_mmproj_mismatch, (img_min, img_max), (&texts, add_special))?;
+    }
+    let (arch_label, load_ms, embed_ms, rows, dim) = if encoder {
         let (mut model, tok) = EncoderModel::load_with_tokenizer(path, device)?;
         model.set_exec_mode(exec_mode);
         let mut vision_store = None;
@@ -276,6 +287,8 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             })?;
             let (modality, prepared) = if has_audio_in {
                 (Modality::Audio, prepare_cli_audio_items(store, &tok, &texts, &audio_files, model.max_seq_len(), add_special)?)
+            } else if let Some(clip) = &clip {
+                (Modality::Vision, video::prepare(store, &tok, &texts, clip, model.max_seq_len(), add_special)?)
             } else {
                 (Modality::Vision, prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, model.max_seq_len(), add_special)?)
             };
@@ -337,7 +350,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let opts = EmbedOptions { pooling: causal_pool, dimensions, normalize: normalize.unwrap_or(true) };
         let t1 = Instant::now();
         let rows = if has_media {
-            let (modality, prepared) = prepare_causal_cli_media(&model, &tok, &texts, &images, &video_frames, &audio_files, add_special)?;
+            let (modality, prepared) = if let Some(clip) = &clip {
+                rustymetal::embed::check_causal_embed_inputs_supported(&model)?;
+                let store = model.media.as_deref().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
+                let max = rustymetal::embed::require_causal_multimodal_max_pos(model.max_position_embeddings)?;
+                (Modality::Vision, video::prepare(store, &tok, &texts, clip, max, add_special)?)
+            } else {
+                prepare_causal_cli_media(&model, &tok, &texts, &images, &video_frames, &audio_files, add_special)?
+            };
             let mut out = Vec::with_capacity(prepared.len());
             for (toks, start, end, arr) in &prepared {
                 let span = [MediaSpan { modality, start: *start, end: *end, embeds: arr }];
@@ -403,8 +423,6 @@ fn prepare_cli_media_items(
     add_special: bool,
 ) -> Result<Vec<PreparedCliMedia>> {
     let cfg = store.config().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
-    let marker = cfg.kind.prompt_marker();
-    let (_, pad_str, _) = cfg.kind.marker_parts();
     let is_video = !video_frames.is_empty();
     let groups: Vec<Vec<PathBuf>> = if is_video {
         vec![video_frames.to_vec()]
@@ -440,12 +458,7 @@ fn prepare_cli_media_items(
                 .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
         }
         let prefix = texts.get(gi).or_else(|| texts.first()).map(String::as_str).unwrap_or("");
-        let prompt = if prefix.contains(pad_str) {
-            prefix.to_string()
-        } else {
-            format!("{prefix}{marker}")
-        };
-        let raw = tok.encode(&prompt, add_special)?;
+        let raw = vision_prompt(tok, cfg, prefix, add_special)?;
         let (tokens, spans) = expand_vision_placeholders(&raw, store.marker_ids(), &[planned_total], max_seq)?;
         let (start, end) = spans[0];
         let mut pending = Vec::with_capacity(frame_count);
@@ -456,17 +469,31 @@ fn prepare_cli_media_items(
                 pending.push(store.prepare(b)?.0);
             }
         }
-        for p in &mut pending {
-            store.ensure(p)?;
-        }
-        let mut refs = Vec::with_capacity(pending.len());
-        for p in &pending {
-            let e = p.entry.as_ref().ok_or_else(|| Error::Internal("missing MediaEntry after ensure".into()))?;
-            refs.push(&e.embeds);
-        }
-        out.push((tokens, start, end, concat_frame_embeds(&refs)?));
+        out.push((tokens, start, end, project_frames(store, pending)?));
     }
     Ok(out)
+}
+
+fn vision_prompt(tok: &Tokenizer, cfg: &rustymetal::vision::VisionConfig, prefix: &str, add_special: bool) -> Result<Vec<u32>> {
+    let (_, pad, _) = cfg.kind.marker_parts();
+    if prefix.contains(pad) {
+        tok.encode(prefix, add_special)
+    } else {
+        tok.encode(&format!("{prefix}{}", cfg.kind.prompt_marker()), add_special)
+    }
+}
+
+fn project_frames(store: &MediaStore, mut pending: Vec<PendingImage>) -> Result<Array> {
+    for p in &mut pending {
+        store.ensure(p)?;
+    }
+    let mut refs = Vec::new();
+    refs.try_reserve_exact(pending.len()).map_err(|_| Error::Allocation { bytes: pending.len() * size_of::<&Array>() })?;
+    for p in &pending {
+        let e = p.entry.as_ref().ok_or_else(|| Error::Internal("missing MediaEntry after ensure".into()))?;
+        refs.push(&e.embeds);
+    }
+    concat_frame_embeds(&refs)
 }
 
 /// Build `(expanded_tokens, span_start, span_end, projector_array)` for each `--audio` WAV file.

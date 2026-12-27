@@ -444,9 +444,15 @@ Use `--text` (repeatable) or `--batch-file` (one input per non-empty line) for t
 
 With media, `--image PATH` can be repeated up to 16 times and produces one embedding
 per image. Animated WebP used with `--image` contributes its first composited frame.
-`--video-frames PATH[,PATH...]` expands each animated WebP in file order and
-produces one embedding for the sequence. The total across all paths is limited
-to 32 frames, checked before pixel decoding. `--audio PATH`
+`--video-frames PATH[,PATH...]` and `--video-frames=PATH[,PATH...]` produce one
+embedding for the ordered sequence. Pass a list of still images or animated WebP
+files, or a single AVI 1.0 file with one baseline Motion JPEG stream. The CLI
+expands WebP canvases in file order and reads AVI samples in physical chunk order.
+Both inputs have a 32-frame limit. For AVI, limits also include 16 MiB encoded,
+4 MiB per sample, 2048 pixels per edge, 2,097,152 pixels per frame, 8,388,608
+pixels per clip, 1024 RIFF chunks, and 64 MiB of live host preparation buffers.
+AVI and projector metadata and the expanded prompt are checked before weight
+mapping. `--audio PATH`
 can be repeated up to four times and yields one embedding per WAV clip. Choose one
 media flag per invocation. Supply no text prefix, one shared prefix, or one prefix per
 media item. Images and frames require a compatible vision projector. WAV requires a
@@ -455,7 +461,7 @@ compatible `qwen2.5o` projector. The `--image-min-tokens` and
 `--mmproj` (`"--image-min-tokens / --image-max-tokens need a vision --mmproj"`
 when only an audio `--mmproj` is passed) and the maximum has a hard cap of 8192. For causal models, the CLI checks host
 support, projector presence, and positive `max_position_embeddings` metadata
-before reading any image, frame, or WAV file.
+before decoding image, frame, or WAV data.
 
 `--pooling auto` uses the model default. Causal overrides are `last` and `mean`.
 `--dimensions N` truncates the vector before optional `--normalize` or

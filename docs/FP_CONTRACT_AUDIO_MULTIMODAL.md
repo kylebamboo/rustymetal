@@ -124,6 +124,14 @@ and decode boundaries as serving.
 
 ## 3. Multimodal `inputs_embeds` Splicing & Post-Splice Readout (Tier T2)
 
+**Local Motion JPEG AVI.** A single-stream AVI 1.0 clip in
+`embed --video-frames` contributes one ordered vision span in physical frame
+order. Each complete baseline JPEG sample uses the standalone JPEG integer
+reconstruction and content digest. RGB8 bytes, projector token counts, and
+frame order match the same samples supplied as separate JPEG files. For each
+backend in Exact mode, the final embedding matches the ordered JPEG list at
+**0 ULP** (`to_bits()`), including a one-frame clip and cold replay.
+
 **Vision planning and frame order.** Each image or frame sequence contributes one
 vision placeholder. The tokenizer must emit exactly one placeholder per media item
 with the opening and closing delimiter immediately adjacent. The delimiter IDs must
