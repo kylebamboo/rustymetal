@@ -490,6 +490,17 @@ pub fn apply_tools_to_messages(
             let (role, content) = format::render_result(family, name, call_id, &m.content);
             let mut patched = m.clone();
             patched.role = role.into();
+            patched.cache_prefix_bytes = m.cache_prefix_bytes.map(|at| {
+                if at >= m.content.len() {
+                    return content.len();
+                }
+                let Some(prefix) = m.content.get(..at) else { return 0 };
+                // ASCII letters are unchanged in each tool-result escaping scheme.
+                // The first differing byte locates the end of the wrapped prefix.
+                let (_, a) = format::render_result(family, name, call_id, &format!("{prefix}A"));
+                let (_, b) = format::render_result(family, name, call_id, &format!("{prefix}B"));
+                a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count()
+            });
             patched.content = content;
             out.push(patched);
             continue;

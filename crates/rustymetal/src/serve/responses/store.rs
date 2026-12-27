@@ -1,6 +1,7 @@
 //! Model-local Responses history. Entries own transcript data and never retain device KV arrays.
 
 use super::super::{chat, engine::SharedScheduler, tools};
+use super::audio_history::{AudioHistory, HISTORY_LIMIT, cloned_items_bytes, history_charge, history_too_large};
 use super::{HttpErr, bad, jstr, obj};
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
@@ -9,7 +10,7 @@ use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// A response ID is a capability on servers shared by multiple clients.
-pub(super) fn response_id() -> Result<String, HttpErr> {
+pub(in crate::serve) fn response_id() -> Result<String, HttpErr> {
     let mut bytes = [0; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -24,7 +25,7 @@ pub(super) fn response_id() -> Result<String, HttpErr> {
 }
 
 const MAX_ENTRIES: usize = 256;
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BYTES: usize = HISTORY_LIMIT;
 
 #[derive(Default)]
 pub(in crate::serve) struct ResponseStore {
@@ -65,7 +66,9 @@ pub(super) struct TokenHistory {
 }
 
 pub(super) struct ResponseEntry {
-    canonical_items_transcript: Vec<Json>,
+    pub(super) canonical_items_transcript: Vec<Json>,
+    pub(super) audio: AudioHistory,
+    pub(super) cloned_items_bytes: Option<usize>,
     output_start: usize,
     token_history: Option<TokenHistory>,
     /// Exact lossless `Vec<u32>` turn token transcript retained independently of live KV anchors
@@ -74,13 +77,30 @@ pub(super) struct ResponseEntry {
 }
 
 impl ResponseStore {
+    #[cfg(test)]
+    pub(super) fn usage(&self) -> (usize, usize) {
+        self.inner.lock().map_or((0, 0), |state| (state.entries.len(), state.bytes))
+    }
+
     fn get(&self, id: &str) -> Option<Arc<ResponseEntry>> {
-        let mut state = self.inner.lock().ok()?;
-        let index = state.entries.iter().position(|(key, _, _)| key == id)?;
-        let entry = state.entries.remove(index)?;
-        let items = Arc::clone(&entry.1);
+        self.snapshot(Some(id), |_| Ok(())).ok()?.0
+    }
+
+    /// Inspect the parent under the LRU lock before cloning its owner or promoting it.
+    pub(super) fn snapshot<T>(
+        &self,
+        id: Option<&str>,
+        admit: impl FnOnce(Option<&ResponseEntry>) -> Result<T, HttpErr>,
+    ) -> Result<(Option<Arc<ResponseEntry>>, T), HttpErr> {
+        let Some(id) = id else { return Ok((None, admit(None)?)) };
+        let missing = || (404, "invalid_request_error", format!("\"previous_response_id\" {id:?} was not found"));
+        let mut state = self.inner.lock().map_err(|_| missing())?;
+        let index = state.entries.iter().position(|(key, _, _)| key == id).ok_or_else(missing)?;
+        let admitted = admit(Some(&state.entries[index].1))?;
+        let entry = state.entries.remove(index).ok_or_else(missing)?;
+        let parent = Arc::clone(&entry.1);
         state.entries.push_front(entry);
-        Some(items)
+        Ok((Some(parent), admitted))
     }
 
     /// Retrieve the exact lossless `Vec<u32>` turn transcript for turn-boundary `escalated_exact` recall.
@@ -91,83 +111,101 @@ impl ResponseStore {
     pub(super) fn insert_with_tokens(
         &self,
         id: String,
-        mut items: Vec<Json>,
+        items: Vec<Json>,
         output: Vec<Json>,
         token_history: Option<TokenHistory>,
         exact_transcript_tokens: Option<Vec<u32>>,
     ) {
         let output_start = items.len();
+        let mut items = items;
         items.extend(output);
         let token_history = token_history.filter(|history| history.anchor.handle.get().is_some());
         let token_bytes = token_history.as_ref().map_or(0, |history| {
             size_of_val(history.tokens.as_slice()) + history.settings.to_json().len()
         });
-        let exact_bytes = exact_transcript_tokens
-            .as_ref()
-            .map_or(0, |toks| size_of_val(toks.as_slice()));
-        let bytes = token_bytes
-            + exact_bytes
-            + id.len()
-            + items
-                .iter()
-                .map(|item| item.to_json().len() + size_of::<Json>())
-                .sum::<usize>();
-        if bytes > MAX_BYTES {
-            return;
+        let exact_bytes = exact_transcript_tokens.as_ref().map_or(0, |toks| size_of_val(toks.as_slice()));
+        let bytes = token_bytes + exact_bytes + id.len()
+            + items.iter().map(|item| item.to_json().len() + size_of::<Json>()).sum::<usize>();
+        if bytes <= MAX_BYTES {
+            let _ = self.insert(id, ResponseEntry {
+                cloned_items_bytes: cloned_items_bytes(&items),
+                canonical_items_transcript: items, output_start, audio: AudioHistory::default(),
+                token_history, exact_transcript_tokens,
+            }, bytes);
         }
-        let Ok(mut state) = self.inner.lock() else {
-            return;
-        };
-        while state.entries.len() >= MAX_ENTRIES || state.bytes + bytes > MAX_BYTES {
-            let Some((_, _, evicted_bytes)) = state.entries.pop_back() else {
-                break;
-            };
-            state.bytes -= evicted_bytes;
+    }
+
+    pub(super) fn insert_audio(
+        &self,
+        id: String,
+        items: Vec<Json>,
+        output: Vec<Json>,
+        audio: AudioHistory,
+    ) -> Result<(), HttpErr> {
+        let output_start = items.len();
+        let mut items = items;
+        items.reserve_exact(output.len());
+        items.extend(output);
+        let bytes = history_charge(&items, &audio, id.capacity()).ok_or_else(history_too_large)?;
+        self.insert(id, ResponseEntry {
+            cloned_items_bytes: cloned_items_bytes(&items),
+                canonical_items_transcript: items, output_start, audio,
+            token_history: None, exact_transcript_tokens: None,
+        }, bytes)
+    }
+
+    fn insert(&self, id: String, entry: ResponseEntry, bytes: usize) -> Result<(), HttpErr> {
+        let entry = Arc::new(entry);
+        let mut evicted = Vec::new();
+        let mut state = self.inner.lock().map_err(|_| (500, "server_error", "response history is unavailable".into()))?;
+        while state.entries.len() >= MAX_ENTRIES || state.bytes > MAX_BYTES - bytes {
+            let Some(old) = state.entries.pop_back() else { break };
+            state.bytes -= old.2;
+            evicted.push(old);
         }
         state.bytes += bytes;
-        state.entries.push_front((
-            id,
-            Arc::new(ResponseEntry {
-                canonical_items_transcript: items,
-                output_start,
-                token_history,
-                exact_transcript_tokens,
-            }),
-            bytes,
-        ));
+        state.entries.push_front((id, entry, bytes));
+        drop(state);
+        drop(evicted);
+        Ok(())
     }
 }
 
+pub(super) fn previous_id(root: &Json) -> Result<Option<&str>, HttpErr> {
+    match root.get("previous_response_id") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(id)) if !id.is_empty() => Ok(Some(id.as_str())),
+        _ => Err(bad("\"previous_response_id\" must be a non-empty string")),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn resolve(root: &Json, store: &ResponseStore) -> Result<Resolved, HttpErr> {
+    let (previous, ()) = store.snapshot(previous_id(root)?, |_| Ok(()))?;
+    resolve_snapshot(root, previous, None)
+}
+
+pub(super) fn resolve_snapshot(
+    root: &Json,
+    previous: Option<Arc<ResponseEntry>>,
+    sanitized: Option<Vec<Json>>,
+) -> Result<Resolved, HttpErr> {
     let Json::Object(entries) = root else {
         return Err(bad("request body must be a JSON object"));
     };
-    let id = match root.get("previous_response_id") {
-        None | Some(Json::Null) => None,
-        Some(Json::String(id)) if !id.is_empty() => Some(id.as_str()),
-        _ => return Err(bad("\"previous_response_id\" must be a non-empty string")),
-    };
-    let previous = id
-        .map(|id| {
-            store.get(id).ok_or_else(|| {
-                (
-                    404,
-                    "invalid_request_error",
-                    format!("\"previous_response_id\" {id:?} was not found"),
-                )
-            })
-        })
-        .transpose()?;
-    let mut items = previous
-        .as_ref()
-        .map_or_else(Vec::new, |entry| entry.canonical_items_transcript.clone());
-    match root.get("input") {
-        Some(Json::String(s)) => items.push(obj(vec![
+    let raw = root.get("input");
+    let prior = previous.as_ref().map_or(&[][..], |entry| entry.canonical_items_transcript.as_slice());
+    let new_len = sanitized.as_ref().map_or_else(|| raw.and_then(Json::as_array).map_or(1, <[Json]>::len), Vec::len);
+    let mut items = Vec::with_capacity(prior.len() + new_len);
+    items.extend_from_slice(prior);
+    match (sanitized, raw) {
+        (Some(new), _) if !new.is_empty() => items.extend(new),
+        (None, Some(Json::String(s))) => items.push(obj(vec![
             ("type", jstr("message")),
             ("role", jstr("user")),
             ("content", jstr(s)),
         ])),
-        Some(Json::Array(new)) if !new.is_empty() => items.extend_from_slice(new),
+        (None, Some(Json::Array(new))) if !new.is_empty() => items.extend_from_slice(new),
         // Keep input validation independent from the presence of a valid parent.
         _ => {
             return Ok(Resolved {

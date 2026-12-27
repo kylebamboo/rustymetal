@@ -6,21 +6,21 @@
 //! submission as `/v1/chat/completions`. Only the response shape (typed output items, typed SSE
 //! events) is specific to this module; see [`output`].
 
+pub(super) mod audio_history;
 mod output;
+mod prepare;
 pub(super) mod store;
 
 use super::audio_parts;
-use super::chat::{AudioParts, EncodedChat, thinking_disabled_with_defaults};
+use super::chat::thinking_disabled_with_defaults;
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
 use super::http::{HttpRequest, begin_sse_with_headers, write_json, write_json_with_headers};
-use super::params::{ParsedGenOpts, parse_gen_opts};
-use super::sampling::SamplingContext;
 use super::{parse_json_body, tools};
-use crate::grammar::{Grammar, GrammarActivation};
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 use output::{Assembler, RespMeta, Usage};
+use prepare::{Prepared, prepare};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -38,26 +38,6 @@ fn obj(entries: Vec<(&str, Json)>) -> Json {
 
 fn jstr(s: &str) -> Json {
     Json::String(s.to_string())
-}
-
-const AUDIO_STORE_ERROR: &str = "audio input on /v1/responses requires store:false and no previous_response_id";
-const AUDIO_OUTPUT_ERROR: &str = "audio input in function_call_output is not supported";
-
-fn input_items(root: &Json) -> &[Json] {
-    root.get("input").and_then(Json::as_array).unwrap_or(&[])
-}
-
-fn has_audio_output(items: &[Json]) -> bool {
-    items.iter().any(|item| {
-        item.get("type").and_then(Json::as_str) == Some("function_call_output")
-            && item.get("output").and_then(Json::as_array).is_some_and(audio_parts::contains_audio)
-    })
-}
-
-fn audio_count(items: &[Json]) -> usize {
-    audio_parts::count_parts(items.iter()
-        .filter(|item| item.get("type").and_then(Json::as_str).unwrap_or("message") == "message")
-        .flat_map(audio_parts::content_parts))
 }
 
 /// Request keys consumed by the translation (never copied verbatim into the chat body).
@@ -303,77 +283,6 @@ pub(crate) fn translate_request(root: &Json) -> Result<Json, HttpErr> {
     Ok(Json::Object(out))
 }
 
-struct Prepared {
-    chat_root: Json,
-    opts: ParsedGenOpts,
-    enc: EncodedChat,
-    grammar: Option<(Grammar, GrammarActivation)>,
-    tools: Option<(tools::ToolFamily, Vec<tools::ToolDef>)>,
-    ext: super::logprobs::SampleExt,
-    images: Vec<crate::vision::media::PendingImage>,
-    audio: Vec<crate::vision::media::PendingAudio>,
-}
-
-/// Translate + parse + render: the same pipeline `/v1/chat/completions` runs.
-fn prepare(
-    root: &Json, linked: Option<&store::Resolved>, sched: &SharedScheduler, tok: &Tokenizer,
-) -> Result<Prepared, HttpErr> {
-    let chat_root = translate_request(linked.map_or(root, |input| &input.root))?;
-    let disable_think = thinking_disabled_with_defaults(&chat_root, &sched.chat_render.default_kwargs);
-    let opts = parse_gen_opts(&chat_root, sched, SamplingContext::chat(disable_think))?;
-    // `logit_bias` applies as on chat; per-token logprobs have no Responses output shape here yet.
-    if chat_root.get("top_logprobs").is_some_and(|v| !v.is_null()) || chat_root.get("logprobs").is_some_and(|v| !v.is_null()) {
-        return Err(bad("\"top_logprobs\"/\"logprobs\" are not supported on /v1/responses"));
-    }
-    let (ext, _) = super::logprobs::parse_sample_ext(&chat_root, true, tok.vocab_size())?;
-    let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
-    let mut audio = sched.audio().filter(|_| linked.is_none()).map(|a| AudioParts { marker: a.marker.clone(), files: Vec::new() });
-    let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
-    let (tool_defs, tool_choice) = tools::parse_tools_and_choice_sorted(&chat_root, sched.chat_render.sort_tools).map_err(|e| bad(e.to_string()))?;
-    let mut chat_root = chat_root;
-    let mut enc = if let Some(enc) = linked.and_then(|input| {
-        store::encode_delta(input, sched, tok, &chat_root, family, disable_think, &opts.lora)
-    }) {
-        enc
-    } else {
-        let raw_messages = super::chat::parse_messages_multimodal(&chat_root, media.as_mut(), audio.as_mut())
-            .map_err(|e| bad(e.to_string()))?;
-        let img_marker = media.as_ref().filter(|m| !m.files.is_empty()).map(|m| m.marker.as_str());
-        let aud_marker = audio.as_ref().filter(|a| !a.files.is_empty()).map(|a| a.marker.as_str());
-        if img_marker.is_some() || aud_marker.is_some() {
-            chat_root = super::media::flatten_media_with_audio(&chat_root, img_marker, aud_marker);
-        }
-        sched.chat_render.encode_openai_request(
-            tok, &chat_root, &raw_messages, &tool_defs, &tool_choice, family, disable_think,
-        ).map_err(|e| bad(e.to_string()))?
-    };
-    let files = media.map(|m| m.files).unwrap_or_default();
-    let clips = audio.map(|a| a.files).unwrap_or_default();
-    let (images, audio) = if clips.is_empty() {
-        (super::media::apply_images(sched, &files, &mut enc).map_err(|e| bad(e.to_string()))?, Vec::new())
-    } else {
-        super::media::apply_media(sched, &files, &clips, &mut enc)?
-    };
-    let mut opts = opts;
-    let grammar = match opts.grammar.take() {
-        Some(g) => Some((g, GrammarActivation::OnAnswerStart)),
-        None => tools::grammar_cache::compile(
-            tok,
-            &tool_defs,
-            &tool_choice,
-            family,
-            tools::parse_parallel_tool_calls(&chat_root).unwrap_or(family.default_parallel()),
-        )
-        .map_err(|e| bad(e.to_string()))?,
-    };
-    let tools = if tool_choice == tools::ToolChoice::None || tool_defs.is_empty() {
-        None
-    } else {
-        Some((family, tool_defs))
-    };
-    Ok(Prepared { chat_root, opts, enc, grammar, tools, ext, images, audio })
-}
-
 /// `POST /v1/responses/input_tokens`: prompt token count after rendering.
 pub(super) fn handle_input_tokens(
     stream: &mut TcpStream,
@@ -382,12 +291,8 @@ pub(super) fn handle_input_tokens(
     tok: &Tokenizer,
 ) -> Result<(), HttpErr> {
     let root = parse_json_body(req)?;
-    let items = input_items(&root);
-    if audio_count(items) != 0 || has_audio_output(items) {
-        return Err(bad(audio_parts::COUNT_ERROR));
-    }
-    let linked = store::resolve(&root, &sched.responses)?;
-    let p = prepare(&root, Some(&linked), sched, tok)?;
+    let linked = audio_history::resolve_for_count(&root, &sched.responses)?;
+    let p = prepare(&linked, &audio_history::AudioHistory::default(), sched, tok)?;
     let body = format!("{{\"object\":\"response.input_tokens\",\"input_tokens\":{}}}", p.enc.tokens.len());
     let _ = write_json(stream, 200, &body);
     Ok(())
@@ -401,32 +306,27 @@ pub(super) fn handle_responses(
     tok: &Tokenizer,
 ) -> Result<(), HttpErr> {
     let root = parse_json_body(req)?;
-    let items = input_items(&root);
-    let count = audio_count(items);
-    if count != 0 && (root.get("store").and_then(Json::as_bool) != Some(false) || root.get("previous_response_id").is_some()) {
-        return Err(bad(AUDIO_STORE_ERROR));
-    }
-    if has_audio_output(items) {
-        return Err(bad(AUDIO_OUTPUT_ERROR));
-    }
-    audio_parts::check_generation(count, sched.audio().is_some())?;
-    // Audio requests are stateless and do not need a cloned canonical transcript.
-    let linked = (count == 0).then(|| store::resolve(&root, &sched.responses)).transpose()?;
-    let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio } = prepare(&root, linked.as_ref(), sched, tok)?;
+    let mut input = audio_history::resolve_for_generation(&root, &sched.responses, sched.audio().is_some())?;
+    let has_audio = !input.audio.is_empty();
+    let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio } =
+        prepare(&input.linked, &input.audio, sched, tok)?;
     let has_media = !images.is_empty() || !audio.is_empty();
     let n_prompt = enc.tokens.len();
     if !images.is_empty() && n_prompt >= sched.ctx_size {
         return Err((400, "context_length_exceeded", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
     let spill_state = Arc::new(super::ctx_shift::RequestSpillState::default());
-    let escalate_req = match root.get("kv_spill_escalate_exact") {
-        None | Some(Json::Null) => false,
-        Some(Json::Bool(b)) => *b,
-        Some(_) => return Err(bad("\"kv_spill_escalate_exact\" must be a boolean")),
-    };
-    let escalate_exact = escalate_req && linked.as_ref().is_some_and(|input| input.previous.is_some());
+    let escalate_exact = audio_parts::spill_requested(&root)? && input.linked.previous.is_some();
     let persist = root.get("store").and_then(Json::as_bool) != Some(false);
-    let exact_prompt_tokens = persist.then(|| enc.tokens.clone());
+    if has_audio {
+        // The replay has consumed the snapshot. Only bindings destined for a new entry survive.
+        input.linked.previous = None;
+        if !persist {
+            input.audio = audio_history::AudioHistory::default();
+            input.active = None;
+        }
+    }
+    let exact_prompt_tokens = (persist && !has_audio).then(|| enc.tokens.clone());
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
     })?;
@@ -478,7 +378,7 @@ pub(super) fn handle_responses(
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let tool_stream = opts.stream && tools.is_some();
     let declared_tools = tools.as_ref().map_or(&[][..], |(_, tools)| tools.as_slice());
-    let history = if persist && opts.cache_prompt && prompt_len == n_prompt {
+    let history = if persist && !has_audio && opts.cache_prompt && prompt_len == n_prompt {
         let family = super::tools::ToolFamily::detect(tok, sched.is_qwen4);
         let disable_think = thinking_disabled_with_defaults(&chat_root, &sched.chat_render.default_kwargs);
         store::token_history(sched, tok, &root, family, &enc, disable_think, &opts.lora)
@@ -556,7 +456,7 @@ pub(super) fn handle_responses(
         match ev {
             JobEvent::Admitted { .. } => {}
             JobEvent::Delta { reasoning, content, tool_calls, .. } => {
-                if persist {
+                if persist && !has_audio {
                     gen_text.push_str(&reasoning);
                     gen_text.push_str(&content);
                 }
@@ -576,26 +476,37 @@ pub(super) fn handle_responses(
                     input: prompt_tokens, cached: reused_tokens, output: completion_tokens, reasoning: reasoning_tokens,
                     prefix_break: opts.stream.then_some(admission.info),
                 };
-                let body = asm.finish(finish_reason, &tool_calls, usage);
-                if persist && !cancelled.load(Ordering::Relaxed)
-                    && let Some(linked) = linked {
-                    let full_tokens = spill_state.take_transcript_tokens().or_else(|| {
-                        let mut toks = exact_prompt_tokens?;
-                        if !gen_text.is_empty()
-                            && let Ok(out_toks) = tok.encode(&gen_text, false)
-                        {
-                            toks.extend(out_toks);
+                asm.close_output(&tool_calls);
+                if persist && !cancelled.load(Ordering::Relaxed) {
+                    let items = std::mem::take(&mut input.linked.items);
+                    let output = asm.transcript_output();
+                    if has_audio {
+                        if let Err(error) = sched.responses.insert_audio(
+                            response_id, items, output, std::mem::take(&mut input.audio),
+                        ) {
+                            drop(input);
+                            if !opts.stream {
+                                return Err(error);
+                            }
+                            asm.fail_with_code(error.1, &error.2);
+                            let _ = asm.flush_events(stream);
+                            return Ok(());
                         }
-                        Some(toks)
-                    });
-                    sched.responses.insert_with_tokens(
-                        response_id,
-                        linked.items,
-                        asm.transcript_output(),
-                        history,
-                        full_tokens,
-                    );
+                    } else {
+                        let full_tokens = spill_state.take_transcript_tokens().or_else(|| {
+                            let mut toks = exact_prompt_tokens?;
+                            if !gen_text.is_empty()
+                                && let Ok(out_toks) = tok.encode(&gen_text, false)
+                            {
+                                toks.extend(out_toks);
+                            }
+                            Some(toks)
+                        });
+                        sched.responses.insert_with_tokens(response_id, items, output, history, full_tokens);
+                    }
                 }
+                drop(input);
+                let body = asm.finish(finish_reason, usage);
                 if opts.stream {
                     let _ = asm.flush_events(stream);
                 } else {

@@ -266,6 +266,8 @@ pub fn plan_wav(bytes: &[u8]) -> Result<WavPlan> {
 /// Stereo channels are averaged to mono via exact T0 `f64` `(l + r) * 0.5` with single RNE store
 /// and subnormal flush (`reference::fp::flush`).
 pub fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
+    #[cfg(test)]
+    PCM_DECODE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let plan = plan_wav(bytes)?;
     let data = &bytes[plan.data_range];
     let mut pcm = Vec::with_capacity(plan.n_samples);
@@ -322,7 +324,16 @@ pub fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(pcm)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PCM_DECODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn decode_bounded_audio_base64(b64: &str) -> Result<Vec<u8>> {
+    decode_audio_base64(b64, audio_base64_len(b64)?)
+}
+
+pub(crate) fn audio_base64_len(b64: &str) -> Result<usize> {
     let invalid = |e| Error::InvalidArgument(format!("Invalid base64 value: {e}"));
     let len = crate::tokenizer::base64_decoded_len(b64).map_err(invalid)?;
     if len == 0 {
@@ -333,7 +344,12 @@ fn decode_bounded_audio_base64(b64: &str) -> Result<Vec<u8>> {
             "audio: input size {len} bytes exceeds limit ({MAX_WAV_BYTES} bytes)"
         )));
     }
-    crate::tokenizer::decode_base64_with_capacity(b64, len).map_err(invalid)
+    Ok(len)
+}
+
+pub(crate) fn decode_audio_base64(b64: &str, len: usize) -> Result<Vec<u8>> {
+    crate::tokenizer::decode_base64_with_capacity(b64, len)
+        .map_err(|e| Error::InvalidArgument(format!("Invalid base64 value: {e}")))
 }
 
 fn reject_audio_url_scheme(input: &str) -> Result<()> {
@@ -357,6 +373,10 @@ fn reject_audio_url_scheme(input: &str) -> Result<()> {
 /// Decode a `data:audio/wav;base64,...` URI for `/v1/embeddings`, refusing `http(s)://`,
 /// `file://`, and non-`data:` strings fail-closed.
 pub fn audio_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
+    decode_bounded_audio_base64(audio_data_uri_payload(url)?)
+}
+
+pub(crate) fn audio_data_uri_payload(url: &str) -> Result<&str> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidArgument("audio_url without a url".into()));
@@ -379,11 +399,15 @@ pub fn audio_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
     if !head.as_bytes().last_chunk::<6>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"base64")) {
         return Err(Error::InvalidArgument("uri must be base64 encoded".into()));
     }
-    decode_bounded_audio_base64(data)
+    Ok(data)
 }
 
 /// Decode an OpenAI `input_audio` payload `{"data": "<base64>", "format": "wav"}`.
 pub fn audio_bytes_from_input_audio(data_b64: &str, format: &str) -> Result<Vec<u8>> {
+    decode_bounded_audio_base64(input_audio_payload(data_b64, format)?)
+}
+
+pub(crate) fn input_audio_payload<'a>(data_b64: &'a str, format: &str) -> Result<&'a str> {
     if !format.eq_ignore_ascii_case("wav") {
         return Err(Error::Unsupported(format!(
             "unsupported input_audio format {format:?} (supported: \"wav\")"
@@ -394,10 +418,10 @@ pub fn audio_bytes_from_input_audio(data_b64: &str, format: &str) -> Result<Vec<
         return Err(Error::InvalidArgument("input_audio \"data\" must not be empty".into()));
     }
     if trimmed.starts_with("data:") {
-        return audio_bytes_from_data_uri(trimmed);
+        return audio_data_uri_payload(trimmed);
     }
     reject_audio_url_scheme(trimmed)?;
-    decode_bounded_audio_base64(trimmed)
+    Ok(trimmed)
 }
 
 /// Encode mono 16 kHz PCM16 WAV bytes (used by deterministic synthetic benchmarks and tests).

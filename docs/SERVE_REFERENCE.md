@@ -146,13 +146,22 @@ the divisor's sign, including signed zero. A zero divisor raises `modulo by zero
   `/api/generate`: top-level `"images"` (not with `"raw": true`); the images go before the text.
   **Responses** `/v1/responses`: `input_image` parts. The same image gives the same media ids on every API, so
   its KV is reused across them.
-- **Responses and Messages audio** accepts both audio wire forms listed above in top-level message
-  content (`input[i].content` and `messages[i].content`), with JSON or SSE output. Mixed text, image,
-  and audio retain their order. With Jinja rendering, Messages preserves the last non-null
-  `cache_control` marker in each contiguous run of text and media parts, including a marker on an
-  audio block. Responses requires explicit `"store": false` and rejects a present
-  `previous_response_id` field, including `null`. Both token-count endpoints reject audio.
-  Responses `function_call_output` items and Messages `tool_result` blocks reject audio parts.
+- **Responses and Messages audio** accepts both WAV wire forms in message content and in
+  Responses `function_call_output.output[]` and Messages `tool_result.content[]`, with JSON or SSE
+  output. Messages renders tool results before the surrounding text and media, and honors nested
+  and enclosing tool-result `cache_control` breakpoints. Jinja prompts must render each image and
+  audio marker once in the same order as the clips are bound.
+- Responses audio requires an explicit boolean `store` on any turn with fresh or inherited clips.
+  `store: true` saves sanitized history and validated WAV bytes in the model-local LRU.
+  `store: false` can read a parent without saving a new turn. Audio continuations render the full
+  transcript, including on text-only follow-ups, and refuse `kv_spill_escalate_exact`.
+  Both token-count routes refuse audio, including inherited audio in Responses.
+- Responses and Messages check the whole transcript before WAV decoding. Each request can use up to
+  four clips, 16 MiB per clip, and 24 MiB combined. Repeated and inherited clips count separately.
+  Audio preparation uses a process-wide 64 MiB active WAV budget (HTTP 429 when full).
+  Responses charges the WAV bytes and transcript metadata to the model's existing 256-entry,
+  16 MiB history limit. An oversized audio history returns HTTP 400, or a terminal
+  `response.failed` event if the SSE stream has started.
 - Formats: JPEG (baseline / progressive), PNG, GIF (first frame), BMP, decoded to the reference's exact pixels;
   WebP (lossless matches the reference pixels, lossy follows libwebp, and animated WebP uses its first composited frame);
   TGA / PSD / HDR / PIC / PNM refused by name.
@@ -245,7 +254,7 @@ Thinking selects the L4 row and stays on unless turned off. On OpenAI chat, requ
 
 `generation_config.json` is used only while L3 is enabled. It must be a regular UTF-8 file of at most 1,048,576 bytes whose root is an object. A missing, oversized, or unreadable file, or a bad field, is skipped with `sampling defaults: ignoring <path>: …` on stderr and does not fail startup. `do_sample: false` drops `temperature`, `top_p`, `min_p`, and `top_k` (penalties are still read) and warns `sampling defaults: ignoring stochastic fields in <path>: do_sample is false`. `repetition_penalty` is read only when `repeat_penalty` is absent. Server and file ranges: `temperature` is `0.0` or a normal value `> 0.0` (a subnormal that flushes to zero is rejected), `top_p` and `min_p` are in `[0.0, 1.0]`, `presence_penalty` and `frequency_penalty` are in `[-2.0, 2.0]`, `repeat_penalty` is finite and above the subnormal flush threshold, `top_k` is a non-negative integer, and `repeat_last_n` is a 32-bit integer. An HTTP request uses the same ranges except `temperature` may be any finite value `>= 0.0` (`400`, `temperature must be finite and in [0.0, inf), got <val>`).
 
-`GET /props` returns the same fields on the single-model server and the router (`?model=` selects the model). Its `kv_quant` field reports the concrete label `none`, `q8`, `q4`, `tq4`, `tq-k8v4`, `tq-k4v2`, or `tq-k3v2`. Both the CLI and `models.json` also accept `auto` and resolve it once at load from structural layer KV topology (`none`/`tq-k4v2`/`tq-k3v2` on wide independent-K/V models, or conservatively `none`/`tq4` on narrow-bottleneck or shared-`K=V` topologies). Eligible Gemma 4, Muse Glimmer, and Inkling 2 models seal global attention KV and keep SWA lossless. The response includes `n_ctx`, `total_slots`, `model_alias`, `exec_mode` (`fast` or `exact`), `paged_kv` (`bool`), `default_generation_settings.n_predict` (the server `--max-tokens`, default `512`), `default_generation_settings.params`, and `sampling_defaults`. When virtual MoE extents or staging are mounted (`--extent`, `--extent-dir`, `--mount-staging`), `GET /props` also includes `"extents": [{"id", "sha256", "layers", "experts_per_layer", "doc_count"}, ...]` and `"staging_mounted": bool` (omitted when none are mounted).
+`GET /props` returns the same fields on the single-model server and the router (`?model=` selects the model). The decoder reports attached projector capabilities in `modalities.vision` and `modalities.audio` (booleans). Its `kv_quant` field reports the concrete label `none`, `q8`, `q4`, `tq4`, `tq-k8v4`, `tq-k4v2`, or `tq-k3v2`. Both the CLI and `models.json` also accept `auto` and resolve it once at load from structural layer KV topology (`none`/`tq-k4v2`/`tq-k3v2` on wide independent-K/V models, or conservatively `none`/`tq4` on narrow-bottleneck or shared-`K=V` topologies). Eligible Gemma 4, Muse Glimmer, and Inkling 2 models seal global attention KV and keep SWA lossless. The response includes `n_ctx`, `total_slots`, `model_alias`, `exec_mode` (`fast` or `exact`), `paged_kv` (`bool`), `default_generation_settings.n_predict` (the server `--max-tokens`, default `512`), `default_generation_settings.params`, and `sampling_defaults`. When virtual MoE extents or staging are mounted (`--extent`, `--extent-dir`, `--mount-staging`), `GET /props` also includes `"extents": [{"id", "sha256", "layers", "experts_per_layer", "doc_count"}, ...]` and `"staging_mounted": bool` (omitted when none are mounted).
 
 A decoder with a fused adapter also reports `"fused_adapter"`. Its fields are `path` (the
 configured directory), `peft_type` (from the adapter config, default `"LORA"`), `sha256`
@@ -264,7 +273,7 @@ configured directory), `peft_type` (from the adapter config, default `"LORA"`), 
 ## OpenAI Responses API
 
 `POST /v1/responses` (+ `POST /v1/responses/input_tokens`): the request is translated onto the chat path (same rendering, tools, grammar, sampler extras). `input` is a string or `message` / `function_call` / `function_call_output` / `reasoning` items. Also supported: `instructions`, function `tools` (`strict` defaults to false), `tool_choice`, `max_output_tokens`, `text.format` (`text`/`json_object`/`json_schema`), `reasoning.effort` (`none` disables thinking), and `kv_spill_escalate_exact` (optional boolean, non-boolean returns HTTP 400; when `true` alongside `previous_response_id`, bypasses prefix cache and sparse/spilled KV for turn-boundary lossless recall, emits `X-RustyMetal-Kv-Spill: escalated_exact;...`, and increments `rustymetal:kv_spill_escalated_exact_total`). Output items are `reasoning` (`reasoning_text`), `message` and `function_call`. Hitting `max_output_tokens` gives `status: "incomplete"`. Streaming sends typed `response.*` SSE events with `sequence_number`, ending in `response.completed`, `response.incomplete` or `response.failed`. Use `previous_response_id` to continue a response from the same loaded model. The server retains
-response history in a bounded model-local in-memory LRU cache (`256` entries / `16 MiB`, keyed by 128-bit random `resp_<32-hex>` capability IDs; entries own transcript data plus full lossless prompt+output `Vec<u32>` turn transcripts for `escalated_exact` recall and hold only weak Radix/rewind KV anchors without retaining GPU KV arrays) by default (`store` defaults to `true`). `store: false` disables storage for that
+response history in a bounded model-local in-memory LRU cache (`256` entries / `16 MiB`, keyed by 128-bit random `resp_<32-hex>` capability IDs; text entries own transcript data plus full lossless prompt+output `Vec<u32>` turn transcripts for `escalated_exact` recall and hold only weak Radix/rewind KV anchors without retaining GPU KV arrays) by default (`store` defaults to `true`). `store: false` disables storage for that
 response. Eligible ChatML continuations with a live KV anchor reuse cached prefix tokens via delta encoding; if the KV cache has evicted its prefix or template/policy rules require it, serving renders the saved transcript again.
 Instructions apply to the current request. Unknown or expired response IDs return 404.
 `conversation` and `background: true` return 400.

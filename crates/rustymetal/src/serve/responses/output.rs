@@ -324,8 +324,7 @@ impl Assembler {
         self.output_json().iter().filter_map(|item| crate::json::parse(item).ok()).collect()
     }
 
-    /// Close everything, emit `response.completed` / `response.incomplete`, return the response.
-    pub(super) fn finish(&mut self, finish_reason: &str, calls: &[ParsedToolCall], usage: Usage) -> String {
+    pub(super) fn close_output(&mut self, calls: &[ParsedToolCall]) {
         // The parser's completed calls are authoritative (same as the chat endpoint).
         let fc_positions: Vec<usize> =
             self.items.iter().enumerate().filter(|(_, it)| it.kind == Kind::FunctionCall).map(|(i, _)| i).collect();
@@ -354,6 +353,10 @@ impl Assembler {
             }
         }
         self.close_open();
+    }
+
+    /// Emit the terminal success event only after any requested history commit.
+    pub(super) fn finish(&mut self, finish_reason: &str, usage: Usage) -> String {
         let (status, extra, event) = if finish_reason == "length" {
             ("incomplete", ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"error\":null", "response.incomplete")
         } else {
@@ -366,10 +369,14 @@ impl Assembler {
 
     /// Engine error mid-stream: close open items and emit `response.failed`.
     pub(super) fn fail(&mut self, message: &str) {
+        self.fail_with_code("server_error", message);
+    }
+
+    pub(super) fn fail_with_code(&mut self, code: &str, message: &str) {
         self.close_open();
         let extra = format!(
-            ",\"incomplete_details\":null,\"error\":{{\"code\":\"server_error\",\"message\":{}}}",
-            json_quote(message)
+            ",\"incomplete_details\":null,\"error\":{{\"code\":{code},\"message\":{}}}",
+            json_quote(message), code = json_quote(code)
         );
         let body = self.meta.render("failed", &self.output_json(), None, &extra);
         self.emit("response.failed", &format!("\"response\":{body}"));

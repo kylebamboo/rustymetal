@@ -298,32 +298,48 @@ pub(super) fn anthropic_to_openai_messages(root: &Json) -> Result<(Vec<Json>, Ve
                                     .and_then(Json::as_str)
                                     .unwrap_or("")
                                     .to_string();
+                                let mut cache = None;
                                 let content_str = match b.get("content") {
                                     Some(Json::String(s)) => s.clone(),
-                                    Some(Json::Array(sub)) => sub
-                                        .iter()
-                                        .filter_map(|sp| sp.get("text").and_then(Json::as_str))
-                                        .collect::<String>(),
+                                    Some(Json::Array(sub)) => {
+                                        let mut text = String::new();
+                                        for part in sub {
+                                            if let Some(t) = part.get("text").and_then(Json::as_str) {
+                                                text.push_str(t);
+                                            }
+                                            if part.get("cache_control").is_some_and(|v| !v.is_null()) {
+                                                cache = Some(text.len());
+                                            }
+                                        }
+                                        text
+                                    }
                                     Some(other) => other.to_json(),
                                     None => String::new(),
                                 };
-                                tool_results.push((tcid, content_str));
+                                if b.get("cache_control").is_some_and(|v| !v.is_null()) {
+                                    cache = Some(content_str.len());
+                                }
+                                tool_results.push((tcid, content_str, cache, b.get("is_error")));
                             }
                             _ => {}
                         }
                     }
 
-                    for (tcid, tr_txt) in tool_results {
-                        json_out.push(Json::Object(vec![
+                    for (tcid, tr_txt, cache_prefix_bytes, is_error) in tool_results {
+                        let mut fields = vec![
                             ("role".into(), Json::String("tool".into())),
                             ("tool_call_id".into(), Json::String(tcid)),
                             ("content".into(), Json::String(tr_txt.clone())),
-                        ]));
+                        ];
+                        if let Some(is_error) = is_error {
+                            fields.push(("is_error".into(), is_error.clone()));
+                        }
+                        json_out.push(Json::Object(fields));
                         flat_out.push(ChatMessage {
                             role: "tool".into(),
                             content: tr_txt,
                             reasoning: String::new(),
-                            cache_prefix_bytes: None,
+                            cache_prefix_bytes,
                         });
                     }
 

@@ -15,15 +15,19 @@ media handles is in-memory only.
 `embed` and `generate` accept `--audio FILE`. `/v1/embeddings` and
 `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` accept `input_audio`
 and `audio_url`. Generation supports JSON and SSE, including mixed text, image,
-and audio turns on single-model and routed servers. Responses audio requires
-explicit `store: false` and an omitted `previous_response_id` (including refusal of a
-`null` field). The Responses and Messages token-count routes reject audio before
-preparation. Responses `function_call_output` and Messages `tool_result` reject
-audio parts.
+and audio turns on single-model and routed servers. Responses audio requires an
+explicit boolean `store` on fresh and inherited audio turns. Stored turns replay
+the original validated WAV bytes through the same full-render and media admission
+path. Responses and Messages accept direct audio parts inside tool-output arrays.
+Their token-count routes refuse audio before preparation.
 
 Each request admits up to 4 clips and each clip produces up to 1500 projector
-tokens. Responses and Messages check projector presence and the request-wide
-clip count before base64 decoding. Chat Completions checks projector presence
+tokens. Responses and Messages check projector presence, the request-wide clip
+count, and a 24 MiB aggregate WAV limit before base64 decoding. Inherited and
+repeated clips each count toward these limits. Media markers in Jinja output
+must occur exactly once in rendered clip order before tokenization. Replay
+preserves bytes and media identity after projector-cache eviction, including
+when the current input is text only. Chat Completions checks projector presence
 before decoding audio in each message and checks the clip cap before decoding each
 part. The WAV parser scans for decoded length and rejects
 payloads above 16 MiB before reserving the base64 output buffer. Generation checks

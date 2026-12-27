@@ -7,6 +7,8 @@
 mod audio_fixture;
 #[path = "fixture.rs"]
 mod fixture;
+#[path = "../http_audio_s2/exact.rs"]
+mod s2;
 
 use self::audio_fixture::{b64_bytes, build_chat_omni_tokenizer, build_tiny_causal, encode_24bit_bmp, http_req};
 use self::fixture::{CHAT, MESSAGES, RESPONSES, Server, assert_error, audio, audio_url, config, model, output_text, request, success};
@@ -23,9 +25,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 #[derive(Debug, PartialEq, Eq)]
-struct Sample {
-    logits: Vec<u32>,
-    token: u32,
+pub(super) struct Sample {
+    pub(super) logits: Vec<u32>,
+    pub(super) token: u32,
 }
 
 thread_local! {

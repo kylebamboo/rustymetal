@@ -2,7 +2,7 @@
 //! Live wire and prefix-cache coverage for the Responses and Messages generation routes.
 
 #[path = "http_audio_apis/fixture.rs"]
-mod fixture;
+pub(crate) mod fixture;
 
 use self::fixture::{
     MESSAGES, RESPONSES, STATELESS, Server, assert_error, assert_error_body, audio, audio_url, config, model,
@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 impl Server {
-    fn start(model: LlamaModel, cfg: ServeConfig) -> Self {
+    pub(crate) fn start(model: LlamaModel, cfg: ServeConfig) -> Self {
         let (addr, shutdown, thread) = start_server(model, cfg);
         Self(addr, Box::new(move || shutdown.shutdown()), Some(thread))
     }
@@ -95,16 +95,23 @@ fn audio_apis_wire_errors() {
         }
     }
 
-    let stateless_guard = "audio input on /v1/responses requires store:false and no previous_response_id";
+    let explicit_store = "audio input on /v1/responses requires explicit store:true or store:false";
     let missing_store = request(RESPONSES, &bad_b64, "").replace(STATELESS, "");
-    assert_error(&audio_server, RESPONSES, &missing_store, "invalid_request_error", stateless_guard);
-    for extra in [r#","store":true"#, r#","store":null"#, r#","previous_response_id":"missing""#, r#","previous_response_id":null"#] {
-        assert_error(&audio_server, RESPONSES, &request(RESPONSES, &bad_b64, extra), "invalid_request_error", stateless_guard);
+    assert_error(&audio_server, RESPONSES, &missing_store, "invalid_request_error", explicit_store);
+    assert_error(&audio_server, RESPONSES, &request(RESPONSES, &bad_b64, r#","store":null"#), "invalid_request_error", explicit_store);
+    for extra in [r#","store":true"#, r#","previous_response_id":null"#] {
+        assert_error(&audio_server, RESPONSES, &request(RESPONSES, &bad_b64, extra), "invalid_request_error",
+            "invalid argument: Invalid base64 value: invalid base64 character");
     }
-    let output = format!(r#"{{"input":[{{"type":"function_call_output","call_id":"call_1","output":[{bad_b64}]}}]}}"#);
-    assert_error(&audio_server, RESPONSES, &output, "invalid_request_error", "audio input in function_call_output is not supported");
+    let output = format!(r#"{{"input":[{{"type":"function_call_output","call_id":"call_1","output":[{bad_b64}]}}],"store":false}}"#);
+    assert_error(&audio_server, RESPONSES, &output, "invalid_request_error",
+        "invalid argument: Invalid base64 value: invalid base64 character");
     let nested = format!(r#"{{"type":"tool_result","tool_use_id":"tool_1","content":[{bad_b64}]}}"#);
-    assert_error(&audio_server, MESSAGES, &request(MESSAGES, &nested, ""), "invalid_request_error", "audio input in tool_result is not supported");
+    assert_error(&audio_server, MESSAGES, &request(MESSAGES, &nested, ""), "invalid_request_error",
+        "invalid argument: Invalid base64 value: invalid base64 character");
+    let singleton = format!(r#"{{"type":"tool_result","tool_use_id":"tool_1","content":{bad_b64}}}"#);
+    assert_error(&audio_server, MESSAGES, &request(MESSAGES, &singleton, ""), "invalid_request_error",
+        "audio input in tool_result is not supported");
     let system = format!(r#","system":[{bad_b64}]"#);
     assert_error(&audio_server, MESSAGES, &request(MESSAGES, &normal, &system), "invalid_request_error", r#"unsupported system block type "input_audio""#);
 }

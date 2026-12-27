@@ -154,18 +154,19 @@ fn anthropic_thinking_disabled(root: &Json, default_kwargs: &[(String, Json)]) -
     }
 }
 
-fn message_parts(root: &Json) -> impl Iterator<Item = &Json> {
+fn messages(root: &Json) -> &[Json] {
     root.get("messages").and_then(Json::as_array).unwrap_or(&[])
-        .iter().flat_map(audio_parts::content_parts)
 }
 
-fn has_tool_result_audio(root: &Json) -> bool {
-    message_parts(root).any(|block| {
+fn audio_leaves(root: &Json) -> impl Iterator<Item = &Json> {
+    messages(root).iter().flat_map(|m| super::media::tags::message_leaves(m, true))
+        .filter(|p| audio_parts::is_audio_part(p))
+}
+
+fn has_singleton_tool_audio(root: &Json) -> bool {
+    messages(root).iter().flat_map(audio_parts::content_parts).any(|block| {
         block.get("type").and_then(Json::as_str) == Some("tool_result")
-            && block.get("content").is_some_and(|content| {
-                audio_parts::is_audio_part(content)
-                    || content.as_array().is_some_and(audio_parts::contains_audio)
-            })
+            && block.get("content").is_some_and(audio_parts::is_audio_part)
     })
 }
 
@@ -177,7 +178,7 @@ pub fn handle_count_tokens(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
-    if message_parts(&root).any(audio_parts::is_audio_part) || has_tool_result_audio(&root)
+    if audio_leaves(&root).next().is_some() || has_singleton_tool_audio(&root)
         || root.get("system").and_then(Json::as_array).is_some_and(audio_parts::contains_audio)
     {
         return Err((400, "invalid_request_error", audio_parts::COUNT_ERROR.into()));
@@ -210,11 +211,19 @@ pub fn handle_messages(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
-    let audio_count = audio_parts::count_parts(message_parts(&root));
-    audio_parts::check_generation(audio_count, sched.audio().is_some())?;
-    if has_tool_result_audio(&root) {
-        return Err((400, "invalid_request_error", "audio input in tool_result is not supported".into()));
+    let audio_count = audio_leaves(&root).count();
+    if audio_count != 0 {
+        audio_parts::check_generation(1, sched.audio().is_some())?;
+        if audio_parts::spill_requested(&root)? {
+            return Err(audio_parts::invalid(audio_parts::SPILL_ERROR));
+        }
+        audio_parts::check_generation(audio_count, true)?;
     }
+    if has_singleton_tool_audio(&root) {
+        return Err(audio_parts::invalid("audio input in tool_result is not supported"));
+    }
+    let wavs = audio_leaves(&root).map(audio_parts::WavPayload::plan).collect::<std::result::Result<Vec<_>, _>>()?;
+    let wav_len = audio_parts::combined_wav_size(wavs.iter().map(|wav| wav.len))?;
     let disable_think = anthropic_thinking_disabled(&root, &sched.chat_render.default_kwargs);
     let mut opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
     // Anthropic `stop_sequences` alias
@@ -241,27 +250,36 @@ pub fn handle_messages(
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root, sched.chat_render.sort_tools)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
-    let mut audio = sched.audio().filter(|_| audio_count != 0).map(|a| super::chat::AudioParts { marker: a.marker.clone(), files: Vec::new() });
-    let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut(), audio.as_mut())?;
-    let img_marker = media.as_ref().filter(|m| !m.files.is_empty()).map(|m| m.marker.as_str());
-    let root = if let Some(a) = audio.as_ref().filter(|a| !a.files.is_empty()) {
-        super::media::flatten_media_anthropic_audio(&root, img_marker, &a.marker)
-    } else if let Some(marker) = img_marker {
-        super::media::flatten_media(&root, marker)
+    let (mut enc, active, clips) = if let Some(a) = sched.audio().filter(|_| !wavs.is_empty()) {
+        let active = audio_parts::ActiveWav::acquire(wav_len)?;
+        let img_marker = sched.vision().map(|v| v.marker.as_str());
+        let tags = super::media::tags::MediaTags::new(
+            &root, true, img_marker, &a.marker, sched.chat_render.has_active_jinja(),
+        )?;
+        let (msgs, extras, _, history_calls) = parse::parse_messages(&root, family, media.as_mut(), None, Some(&tags))?;
+        let flat = super::media::flatten_tagged_media(&root, img_marker, &a.marker, true, &tags);
+        let enc = sched.chat_render.encode_anthropic_media(
+            tok, &flat, &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls, Some(&tags),
+        ).map_err(super::media::tags::render_error)?;
+        let clips = wavs.iter().map(audio_parts::WavPayload::decode).collect::<std::result::Result<Vec<_>, _>>()?;
+        (enc, Some(active), clips)
     } else {
-        root
+        let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut(), None)?;
+        let flat = media.as_ref().filter(|m| !m.files.is_empty())
+            .map(|m| super::media::flatten_media(&root, &m.marker));
+        let enc = sched.chat_render.encode_anthropic_request(
+            tok, flat.as_ref().unwrap_or(&root), &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls,
+        ).map_err(|e| audio_parts::invalid(e.to_string()))?;
+        (enc, None, Vec::new())
     };
-    let mut enc = sched
-        .chat_render
-        .encode_anthropic_request(tok, &root, &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls)
-        .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let files = media.map(|m| m.files).unwrap_or_default();
-    let clips = audio.map(|a| a.files).unwrap_or_default();
     let (images, audio) = if clips.is_empty() {
-        (super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?, Vec::new())
+        (super::media::apply_images(sched, &files, &mut enc).map_err(|e| audio_parts::invalid(e.to_string()))?, Vec::new())
     } else {
         super::media::apply_media(sched, &files, &clips, &mut enc)?
     };
+    drop(clips);
+    drop(active);
     let has_media = !images.is_empty() || !audio.is_empty();
     let n_prompt = enc.tokens.len();
     if !images.is_empty() && n_prompt >= sched.ctx_size {

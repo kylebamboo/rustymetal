@@ -217,3 +217,46 @@ fn audio_cache_breakpoint_survives_jinja_flattening() {
         assert_eq!(enc.cache_control_prefix_len, Some(expected));
     }
 }
+
+#[test]
+fn audio_history_tool_breakpoints_follow_rendered_order() {
+    use crate::serve::media::{flatten_tagged_media, tags::MediaTags};
+    let tok = Tokenizer::from_json(&crate::json::parse(r###"{
+        "pre_tokenizer":{"type":"WhitespaceSplit"},
+        "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
+          "vocab":{"[UNK]":0,"user":1,"tool":2,"audio":3,"tail":4,"assistant":5,
+                   "user:":6,"<tool_response>":7,"</tool_response>":8,"assistant:":9}}
+    }"###).unwrap()).unwrap();
+    let ephemeral = r#","cache_control":{"type":"ephemeral"}"#;
+    for (nested, enclosing) in [(ephemeral, ""), ("", ephemeral)] {
+        let root = crate::json::parse(&format!(r#"{{"messages":[{{"role":"user","content":[
+            {{"type":"input_audio","data":"Yg==","format":"wav"}},
+            {{"type":"tool_result","tool_use_id":"a","content":[
+                {{"type":"input_audio","data":"YQ==","format":"wav"{nested}}},
+                {{"type":"text","text":"tail"}}]{enclosing}}}
+        ]}}]}}"#)).unwrap();
+        for jinja in [false, true] {
+            let render = crate::serve::chat::ChatRenderConfig::build(
+                &tok, false, jinja,
+                Some("{% for m in messages %}{{ m.role }} {{ m.content }}\n{% endfor %}{% if add_generation_prompt %} assistant{% endif %}"),
+                None,
+            ).unwrap();
+            let tags = MediaTags::new(&root, true, None, "audio ", jinja).unwrap();
+            let (msgs, extras, _, history_calls) =
+                parse::parse_messages(&root, ToolFamily::Generic, None, None, Some(&tags)).unwrap();
+            let flat = flatten_tagged_media(&root, None, "audio ", true, &tags);
+            let enc = render.encode_anthropic_media(
+                &tok, &flat, &msgs, &Json::Array(extras), &[], &ToolChoice::Auto, ToolFamily::Generic,
+                false, history_calls, Some(&tags),
+            ).unwrap();
+            let expected = match (jinja, enclosing.is_empty()) {
+                (true, true) => vec![2, 3],
+                (true, false) => vec![2, 3, 4],
+                (false, true) => vec![6, 7, 3],
+                (false, false) => vec![6, 7, 3, 4, 8],
+            };
+            assert_eq!(enc.cache_control_prefix_len, Some(expected.len()), "jinja={jinja} enclosing={enclosing}");
+            assert_eq!(&enc.tokens[..expected.len()], expected, "jinja={jinja} enclosing={enclosing}");
+        }
+    }
+}

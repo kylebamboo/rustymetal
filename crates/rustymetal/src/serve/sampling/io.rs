@@ -383,7 +383,7 @@ pub fn format_props_json(sched: &SharedScheduler) -> String {
     let extents_suffix = crate::serve::extent::format_props_extent_suffix(sched.mounted_extents());
     let fuse_suffix = crate::serve::fuse_adapter::format_props_fuse_suffix(sched.fused_adapter());
     format!(
-        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"n_predict\":{},\"params\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{},\"kv_quant\":{},\"paged_kv\":{},\"profile\":{},\"sampling_defaults\":{{\"arch\":{arch_json},\"arch_defaults_enabled\":{},\"source\":{},\"thinking\":{},\"non_thinking\":{}}}{extents_suffix}{fuse_suffix}}}",
+        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"n_predict\":{},\"params\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{},\"kv_quant\":{},\"paged_kv\":{},\"profile\":{},\"modalities\":{{\"vision\":{},\"audio\":{}}},\"sampling_defaults\":{{\"arch\":{arch_json},\"arch_defaults_enabled\":{},\"source\":{},\"thinking\":{},\"non_thinking\":{}}}{extents_suffix}{fuse_suffix}}}",
         sched.ctx_size,
         sched.default_max_tokens,
         format_params_json(&default_params),
@@ -393,6 +393,8 @@ pub fn format_props_json(sched: &SharedScheduler) -> String {
         json_quote(sched.kv_quant()),
         sched.paged_kv(),
         json_quote(sched.profile().as_str()),
+        sched.vision().is_some(),
+        sched.audio().is_some(),
         sampling.arch_defaults_enabled,
         json_quote(source),
         format_params_json(&thinking_params),

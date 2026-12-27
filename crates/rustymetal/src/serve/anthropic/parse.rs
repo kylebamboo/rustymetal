@@ -3,6 +3,7 @@
 
 use crate::serve::audio_parts;
 use crate::serve::chat::{AudioParts, ChatMessage};
+use crate::serve::media::tags::MediaTags;
 use crate::serve::tools::{ToolFamily, serialize_json};
 use crate::json::Json;
 
@@ -14,8 +15,18 @@ pub(super) type ParsedMessages = (Vec<ChatMessage>, Vec<Json>, bool, usize);
 pub(super) fn parse_anthropic_messages(
     root: &Json,
     family: ToolFamily,
+    media: Option<&mut crate::serve::chat::MediaParts>,
+    audio: Option<&mut AudioParts>,
+) -> std::result::Result<ParsedMessages, (u16, &'static str, String)> {
+    parse_messages(root, family, media, audio, None)
+}
+
+pub(super) fn parse_messages(
+    root: &Json,
+    family: ToolFamily,
     mut media: Option<&mut crate::serve::chat::MediaParts>,
     mut audio: Option<&mut AudioParts>,
+    tags: Option<&MediaTags<'_>>,
 ) -> std::result::Result<ParsedMessages, (u16, &'static str, String)> {
     let bad = |m: String| (400u16, "invalid_request_error", m);
     let mut out = Vec::new();
@@ -101,7 +112,7 @@ pub(super) fn parse_anthropic_messages(
                 let mut text = String::new();
                 let mut reasoning = String::new();
                 let mut cache_at = None;
-                let mut tool_results: Vec<(String, Json)> = Vec::new();
+                let mut tool_results: Vec<(String, Json, Option<usize>)> = Vec::new();
                 // the message's `tool_use` blocks, rendered together as one section at the first one's position (as the
                 // OpenAI path renders a message's `tool_calls`); text after the first block follows the section
                 let mut msg_calls: Vec<(String, String)> = Vec::new();
@@ -128,17 +139,25 @@ pub(super) fn parse_anthropic_messages(
                     match bty {
                         "image" => {
                             msg_srcs.push(image_src(b)?);
-                            text.push_str(marker.as_deref().unwrap_or(""));
+                            if let Some(tagged) = tags.and_then(|tags| tags.marker(b)) {
+                                text.push_str(&tagged);
+                            } else {
+                                text.push_str(marker.as_deref().unwrap_or(""));
+                            }
                             last_was_media = true;
-                            if audio.is_some() && b.get("cache_control").is_some_and(|v| !v.is_null()) {
+                            if (audio.is_some() || tags.is_some()) && b.get("cache_control").is_some_and(|v| !v.is_null()) {
                                 cache_at = Some(text.len());
                             }
                         }
                         "input_audio" | "audio_url" => {
-                            let a = audio.as_deref_mut().ok_or_else(|| bad(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
-                            let result = if bty == "input_audio" { a.push_input_audio(b) } else { a.push_audio_url(b) };
-                            result.map_err(|e| bad(e.to_string()))?;
-                            text.push_str(&a.marker);
+                            if let Some(tagged) = tags.and_then(|tags| tags.marker(b)) {
+                                text.push_str(&tagged);
+                            } else {
+                                let a = audio.as_deref_mut().ok_or_else(|| bad(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
+                                let result = if bty == "input_audio" { a.push_input_audio(b) } else { a.push_audio_url(b) };
+                                result.map_err(|e| bad(e.to_string()))?;
+                                text.push_str(&a.marker);
+                            }
                             last_was_media = true;
                             if b.get("cache_control").is_some_and(|v| !v.is_null()) {
                                 cache_at = Some(text.len());
@@ -178,6 +197,7 @@ pub(super) fn parse_anthropic_messages(
                             msg_calls.push((name.to_string(), input_json));
                         }
                         "tool_result" => {
+                            let mut result_cache = None;
                             let res_txt = match b.get("content") {
                                 Some(Json::String(s)) => s.clone(),
                                 Some(Json::Array(sub)) => {
@@ -185,9 +205,19 @@ pub(super) fn parse_anthropic_messages(
                                     for sp in sub {
                                         if sp.get("type").and_then(Json::as_str) == Some("image") {
                                             tool_srcs.push(image_src(sp)?);
-                                            acc.push_str(marker.as_deref().unwrap_or(""));
+                                            if let Some(tagged) = tags.and_then(|tags| tags.marker(sp)) {
+                                                acc.push_str(&tagged);
+                                            } else {
+                                                acc.push_str(marker.as_deref().unwrap_or(""));
+                                            }
+                                        } else if audio_parts::is_audio_part(sp) {
+                                            let tagged = tags.and_then(|tags| tags.marker(sp)).ok_or_else(|| bad(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
+                                            acc.push_str(&tagged);
                                         } else if let Some(t) = sp.get("text").and_then(Json::as_str) {
                                             acc.push_str(t);
+                                        }
+                                        if tags.is_some() && sp.get("cache_control").is_some_and(|v| !v.is_null()) {
+                                            result_cache = Some(acc.len());
                                         }
                                     }
                                     acc
@@ -204,7 +234,10 @@ pub(super) fn parse_anthropic_messages(
                                     extra.push(("tool_call_id".to_string(), Json::String(kimi_id)));
                                 }
                             }
-                            tool_results.push((res_txt, Json::Object(extra)));
+                            if tags.is_some() && b.get("cache_control").is_some_and(|v| !v.is_null()) {
+                                result_cache = Some(res_txt.len());
+                            }
+                            tool_results.push((res_txt, Json::Object(extra), result_cache));
                         }
                         other => {
                             return Err(bad(format!(
@@ -233,13 +266,13 @@ pub(super) fn parse_anthropic_messages(
                         m.push_url(src).map_err(|e| bad(e.to_string()))?;
                     }
                 }
-                for (tr, extra) in tool_results {
+                for (tr, extra, cache_prefix_bytes) in tool_results {
                     extras.push((out.len(), extra));
                     out.push(ChatMessage {
                         role: "tool".into(),
                         content: tr,
                         reasoning: String::new(),
-                        cache_prefix_bytes: None,
+                        cache_prefix_bytes,
                     });
                 }
                 if !text.is_empty() || !reasoning.is_empty() || out.is_empty() {

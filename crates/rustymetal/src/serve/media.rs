@@ -1,6 +1,8 @@
 //! Image input for chat requests (docs/VISION.md §5.1): image references to file bytes, and the
 //! expansion of each rendered image placeholder token into the image's media token ids.
 
+pub(super) mod tags;
+
 use crate::json::Json;
 use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Error, Result};
@@ -91,7 +93,7 @@ pub fn prepare_audio(store: &MediaStore, files: &[Vec<u8>], max_tokens: usize) -
     }
     let mut total = 0usize;
     for f in files {
-        total += store.plan_audio(f)?;
+        total += store.plan_audio(f.as_ref())?;
         if total > max_tokens {
             return Err(Error::InvalidArgument(format!(
                 "the request's audio clips need more than {max_tokens} tokens (the context size)"
@@ -101,7 +103,7 @@ pub fn prepare_audio(store: &MediaStore, files: &[Vec<u8>], max_tokens: usize) -
     let mut audio = Vec::with_capacity(files.len());
     let mut ids = Vec::with_capacity(files.len());
     for f in files {
-        let (p, t) = store.prepare_audio(f)?;
+        let (p, t) = store.prepare_audio(f.as_ref())?;
         audio.push(p);
         ids.push(t);
     }
@@ -170,7 +172,7 @@ pub(crate) type AppliedMedia = (Vec<PendingImage>, Vec<PendingAudio>);
 pub(crate) fn apply_media(
     sched: &super::engine::SharedScheduler,
     imgs: &[Vec<u8>],
-    auds: &[Vec<u8>],
+    auds: &[impl AsRef<[u8]>],
     enc: &mut super::chat::EncodedChat,
 ) -> std::result::Result<AppliedMedia, super::embed_parse::HttpErr> {
     let bad = |m: String| (400u16, "invalid_request_error", m);
@@ -235,7 +237,7 @@ pub(crate) fn apply_media(
     let mut planned_aud = 0usize;
     if let Some(a) = aud {
         for f in auds {
-            let n = a.store.plan_audio(f).map_err(|e| bad(e.to_string()))?;
+            let n = a.store.plan_audio(f.as_ref()).map_err(|e| bad(e.to_string()))?;
             planned_aud = planned_aud.saturating_add(n);
             if planned_aud > sched.ctx_size {
                 return Err(bad(format!(
@@ -269,7 +271,7 @@ pub(crate) fn apply_media(
     let mut aud_ids = Vec::with_capacity(auds.len());
     if let Some(a) = aud {
         for f in auds {
-            let (p, t) = a.store.prepare_audio(f).map_err(|e| bad(e.to_string()))?;
+            let (p, t) = a.store.prepare_audio(f.as_ref()).map_err(|e| bad(e.to_string()))?;
             audio.push(p);
             aud_ids.push(t);
         }
@@ -300,19 +302,29 @@ pub fn flatten_media(root: &Json, marker: &str) -> Json {
 /// [`flatten_media`], rewriting image parts to `img_marker` and/or audio parts (`input_audio`,
 /// `audio_url`) to `aud_marker`.
 pub fn flatten_media_with_audio(root: &Json, img_marker: Option<&str>, aud_marker: Option<&str>) -> Json {
-    flatten_media_inner(root, img_marker, aud_marker, false)
+    flatten_media_inner(root, img_marker, aud_marker, false, None)
 }
 
 /// Keep Anthropic block cache metadata across flattening for Jinja rendering.
+#[cfg(test)]
 pub(super) fn flatten_media_anthropic_audio(root: &Json, img_marker: Option<&str>, aud_marker: &str) -> Json {
-    flatten_media_inner(root, img_marker, Some(aud_marker), true)
+    flatten_media_inner(root, img_marker, Some(aud_marker), true, None)
 }
 
-fn flatten_media_inner(root: &Json, img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool) -> Json {
+pub(super) fn flatten_tagged_media(
+    root: &Json, img: Option<&str>, aud: &str, anthropic: bool, tags: &tags::MediaTags<'_>,
+) -> Json {
+    flatten_media_inner(root, img, Some(aud), anthropic, Some(tags))
+}
+
+fn flatten_media_inner(
+    root: &Json, img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool,
+    tags: Option<&tags::MediaTags<'_>>,
+) -> Json {
     let Json::Object(fields) = root else { return root.clone() };
     let msgs = |v: &Json| -> Json {
         let Json::Array(items) = v else { return v.clone() };
-        Json::Array(items.iter().map(|m| flatten_message(m, img_marker, aud_marker, preserve_cache)).collect())
+        Json::Array(items.iter().map(|m| flatten_message(m, img_marker, aud_marker, preserve_cache, tags)).collect())
     };
     Json::Object(fields.iter().map(|(k, v)| (k.clone(), if k == "messages" { msgs(v) } else { v.clone() })).collect())
 }
@@ -349,7 +361,10 @@ fn text_block(t: String) -> Json {
 /// Each run of text / image / audio parts becomes one text part (media as markers, texts joined by
 /// `\n` except next to media); other blocks (tool use / results, thinking) stay in place, a
 /// `tool_result`'s own media becoming marker text inside it.
-fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool) -> Vec<Json> {
+fn flatten_parts(
+    parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool,
+    tags: Option<&tags::MediaTags<'_>>,
+) -> Vec<Json> {
     let mut out = Vec::new();
     let mut group: Option<(String, bool)> = None;
     let mut cache = None;
@@ -370,20 +385,22 @@ fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&s
             }
         }
     };
-    for p in parts {
+    let rendered_tool_order = tags.is_some() && preserve_cache;
+    let direct_media = parts.iter().any(|p| {
+        (img_marker.is_some() && is_image_part(p)) || (aud_marker.is_some() && is_audio_part(p))
+    });
+    let is_result = |p: &Json| rendered_tool_order && ptype(p) == "tool_result";
+    for p in parts.iter().filter(|p| is_result(p)).chain(parts.iter().filter(|p| !is_result(p))) {
         let is_img = img_marker.is_some() && is_image_part(p);
         let is_aud = aud_marker.is_some() && is_audio_part(p);
         let implicit_text = preserve_cache && p.get("type").and_then(Json::as_str).is_none();
         if is_img || is_aud || is_text_part(p) || implicit_text {
             let (t, last_media) = group.get_or_insert((String::new(), false));
-            if let Some(m) = img_marker.filter(|_| is_img) {
-                t.push_str(m);
-                *last_media = true;
-            } else if let Some(m) = aud_marker.filter(|_| is_aud) {
-                t.push_str(m);
+            if let Some(m) = img_marker.filter(|_| is_img).or(aud_marker.filter(|_| is_aud)) {
+                t.push_str(&tags.and_then(|tags| tags.marker(p)).unwrap_or_else(|| m.to_string()));
                 *last_media = true;
             } else {
-                if !*last_media && !t.is_empty() {
+                if (!rendered_tool_order || direct_media) && !*last_media && !t.is_empty() {
                     t.push('\n');
                 }
                 t.push_str(p.get("text").and_then(Json::as_str).unwrap_or(""));
@@ -403,13 +420,17 @@ fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&s
                 let sub: Vec<Json> = sub
                     .iter()
                     .map(|q| {
-                        if let Some(m) = img_marker.filter(|_| is_image_part(q)) {
-                            text_block(m.to_string())
-                        } else if let Some(m) = aud_marker.filter(|_| is_audio_part(q)) {
-                            text_block(m.to_string())
-                        } else {
-                            q.clone()
+                        let marker = img_marker.filter(|_| is_image_part(q))
+                            .or(aud_marker.filter(|_| is_audio_part(q)));
+                        let Some(marker) = marker else { return q.clone() };
+                        let mut block = text_block(tags.and_then(|tags| tags.marker(q)).unwrap_or_else(|| marker.to_string()));
+                        if preserve_cache
+                            && let Some(cc) = q.get("cache_control").filter(|cc| !cc.is_null())
+                            && let Json::Object(fields) = &mut block
+                        {
+                            fields.push(("cache_control".into(), cc.clone()));
                         }
+                        block
                     })
                     .collect();
                 out.push(Json::Object(
@@ -425,13 +446,16 @@ fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&s
     out
 }
 
-fn flatten_message(m: &Json, img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool) -> Json {
+fn flatten_message(
+    m: &Json, img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool,
+    tags: Option<&tags::MediaTags<'_>>,
+) -> Json {
     let Json::Object(fields) = m else { return m.clone() };
     let n_images = if img_marker.is_some() { m.get("images").and_then(Json::as_array).map_or(0, |a| a.len()) } else { 0 };
     let prefix = img_marker.map_or(String::new(), |im| im.repeat(n_images));
     let content = match m.get("content") {
         Some(Json::Array(parts)) if has_media(parts, img_marker, aud_marker) => {
-            let flat = flatten_parts(parts, img_marker, aud_marker, preserve_cache);
+            let flat = flatten_parts(parts, img_marker, aud_marker, preserve_cache, tags);
             match flat.as_slice() {
                 [only] if ptype(only) == "text" && only.get("cache_control").is_none() => Json::String(prefix + only.get("text").and_then(Json::as_str).unwrap_or("")),
                 _ if n_images == 0 => Json::Array(flat),

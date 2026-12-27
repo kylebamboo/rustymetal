@@ -530,8 +530,19 @@ fn encode_chat(
                 if m.role == "functions" {
                     let (name, body) = m.content.split_once(HARMONY_FIELD_MARK).unwrap_or(("tool", &m.content));
                     push_tag(tok, &mut ids, &format!("<|start|>functions.{name} to=assistant<|channel|>commentary<|message|>"))?;
-                    push_body(tok, &mut ids, &Value::Str(body.to_string()).to_json_with(None, None, false)?)?;
+                    let quote = |text: &str| Value::Str(text.to_string()).to_json_with(None, None, false);
+                    let quoted = quote(body)?;
+                    let body_at = m.content.len() - body.len();
+                    let bp = m.cache_prefix_bytes.map(|at| {
+                        if at >= m.content.len() { Ok(quoted.len()) }
+                        else { quote(body.get(..at.saturating_sub(body_at)).unwrap_or("")).map(|s| s.len() - 1) }
+                    }).transpose()?;
+                    let message = ChatMessage { content: quoted, cache_prefix_bytes: bp, ..m.clone() };
+                    let mark_after = push_msg_content(tok, &mut ids, &message, &mut cache_tok_len)?;
                     push_tag(tok, &mut ids, "<|end|>")?;
+                    if mark_after {
+                        cache_tok_len = Some(ids.len());
+                    }
                 } else if m.role == "assistant" && m.content.contains(HARMONY_CALL_MARK) {
                     let (text, calls) = m.content.split_once(HARMONY_CALL_MARK).unwrap_or((&m.content, ""));
                     // its analysis message (reasoning, then the text before the call) is dropped once an answer follows

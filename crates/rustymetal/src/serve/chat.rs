@@ -78,6 +78,8 @@ impl AudioParts {
     }
 }
 
+use super::media::tags::MediaTags;
+
 fn is_image_part(p: &Json) -> bool {
     matches!(p.get("type").and_then(Json::as_str), Some("image_url" | "input_image"))
 }
@@ -86,13 +88,14 @@ fn extract_content_val(
     v: Option<&Json>,
     media: Option<&mut MediaParts>,
     audio: Option<&mut AudioParts>,
+    tags: Option<&MediaTags<'_>>,
 ) -> Result<(String, Option<usize>)> {
     match v {
         None | Some(Json::Null) => Ok((String::new(), None)),
         Some(Json::String(s)) => Ok((s.clone(), None)),
         Some(Json::Array(parts)) => {
             if parts.iter().any(|p| is_image_part(p) || is_audio_part(p)) {
-                return media_content(parts, media, audio);
+                return media_content(parts, media, audio, tags);
             }
             let mut out = String::new();
             let mut cache_at = None;
@@ -129,11 +132,12 @@ fn media_content(
     parts: &[Json],
     mut media: Option<&mut MediaParts>,
     mut audio: Option<&mut AudioParts>,
+    tags: Option<&MediaTags<'_>>,
 ) -> Result<(String, Option<usize>)> {
     if parts.iter().any(is_image_part) && media.is_none() {
         return Err(Error::Unsupported(crate::vision::media::NO_PROJECTOR.into()));
     }
-    if parts.iter().any(is_audio_part) && audio.is_none() {
+    if parts.iter().any(is_audio_part) && audio.is_none() && tags.is_none() {
         return Err(Error::Unsupported(crate::vision::media::NO_AUDIO_PROJECTOR.into()));
     }
     let mut out = String::new();
@@ -157,19 +161,17 @@ fn media_content(
                     None => "",
                 };
                 m.push_url(url)?;
-                out.push_str(&m.marker);
+                out.push_str(&tags.and_then(|tags| tags.marker(p)).unwrap_or_else(|| m.marker.clone()));
                 last_was_media = true;
             }
-            "input_audio" => {
-                let a = audio.as_deref_mut().ok_or_else(|| Error::Unsupported(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
-                a.push_input_audio(p)?;
-                out.push_str(&a.marker);
-                last_was_media = true;
-            }
-            "audio_url" => {
-                let a = audio.as_deref_mut().ok_or_else(|| Error::Unsupported(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
-                a.push_audio_url(p)?;
-                out.push_str(&a.marker);
+            "input_audio" | "audio_url" => {
+                if let Some(marker) = tags.and_then(|tags| tags.marker(p)) {
+                    out.push_str(&marker);
+                } else {
+                    let a = audio.as_deref_mut().ok_or_else(|| Error::Unsupported(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
+                    if ty == "input_audio" { a.push_input_audio(p)? } else { a.push_audio_url(p)? }
+                    out.push_str(&a.marker);
+                }
                 last_was_media = true;
             }
             other => return Err(Error::Unsupported(format!("unsupported content part type {other:?}"))),
@@ -194,8 +196,23 @@ pub fn parse_messages_media(root: &Json, media: Option<&mut MediaParts>) -> Resu
 /// [`parse_messages`], collecting image parts into `media` and audio parts into `audio`.
 pub fn parse_messages_multimodal(
     root: &Json,
+    media: Option<&mut MediaParts>,
+    audio: Option<&mut AudioParts>,
+) -> Result<Vec<ChatMessage>> {
+    parse_messages_inner(root, media, audio, None)
+}
+
+pub(super) fn parse_messages_tagged(
+    root: &Json, media: Option<&mut MediaParts>, tags: &MediaTags<'_>,
+) -> Result<Vec<ChatMessage>> {
+    parse_messages_inner(root, media, None, Some(tags))
+}
+
+fn parse_messages_inner(
+    root: &Json,
     mut media: Option<&mut MediaParts>,
     mut audio: Option<&mut AudioParts>,
+    tags: Option<&MediaTags<'_>>,
 ) -> Result<Vec<ChatMessage>> {
     let Some(arr) = root.get("messages").and_then(Json::as_array) else {
         return Err(Error::InvalidArgument("missing or non-array \"messages\" field".into()));
@@ -213,7 +230,7 @@ pub fn parse_messages_multimodal(
             "system" | "user" | "assistant" | "tool" => raw_role.to_string(),
             other => return Err(Error::InvalidArgument(format!("messages[{idx}] unsupported role {other:?}"))),
         };
-        let (mut content, part_cache) = extract_content_val(item.get("content"), media.as_deref_mut(), audio.as_deref_mut())?;
+        let (mut content, part_cache) = extract_content_val(item.get("content"), media.as_deref_mut(), audio.as_deref_mut(), tags)?;
         // Ollama `"images": [base64, ...]`: each image goes before the message text
         if let Some(imgs) = item.get("images").and_then(Json::as_array).filter(|a| !a.is_empty()) {
             let m = media.as_deref_mut().ok_or_else(|| Error::Unsupported(crate::vision::media::NO_PROJECTOR.into()))?;
@@ -224,7 +241,7 @@ pub fn parse_messages_multimodal(
             }
             content = prefix + &content;
         }
-        let (reasoning, _) = extract_content_val(item.get("reasoning_content").or_else(|| item.get("reasoning")), None, None)?;
+        let (reasoning, _) = extract_content_val(item.get("reasoning_content").or_else(|| item.get("reasoning")), None, None, None)?;
         let cache_prefix_bytes = if has_cache_control(item) {
             Some(content.len())
         } else {
