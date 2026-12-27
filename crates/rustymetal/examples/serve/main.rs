@@ -488,14 +488,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             e.matmul_impl = matmul;
             e.f32_residual = f32_residual;
             e.mmproj = model_mmproj.into_iter().map(Into::into).collect();
-            if let Some(delta) = kv_sparse_delta {
-        let Some(sparse) = cfg.kv_config.dyadic_sparse else {
-            eprintln!("{}", rustymetal::offload::cli::ERR_KV_SPARSE_DELTA_REQUIRES_TOP_K);
-            std::process::exit(2);
-        };
-        cfg.kv_config.dyadic_sparse = Some(sparse.with_delta_mode(delta));
-    }
-    cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
+            cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
             e.allow_mmproj_mismatch = allow_mmproj_mismatch;
             entries.push(e);
         }

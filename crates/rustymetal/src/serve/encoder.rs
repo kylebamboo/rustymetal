@@ -101,6 +101,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
         (cfg.paged_kv, "--paged-kv"),
         (cfg.persist.kv_spill.enabled() || cfg.persist.kv_spill.explicit, "KV spill options (--kv-spill-*)"),
         (cfg.loop_passes.is_some(), "--loop-passes"),
+        (cfg.autotune || cfg.recalibrate, "--autotune / --recalibrate"),
         (kv.window.is_some() || kv.sinks != 0 || kv.quant.is_some() || kv.store_dtype.is_some() || kv.dyadic_sparse.is_some(), "KV cache options (--kv-*)"),
     ] {
         if set {
@@ -709,5 +710,18 @@ mod tests {
             err,
             Error::InvalidArgument("--loop-passes does not apply to a bidirectional encoder model".into())
         );
+    }
+
+    #[test]
+    fn refuses_autotune_and_recalibrate() {
+        const WANT: &str = "--autotune / --recalibrate does not apply to a bidirectional encoder model";
+        assert!(refuse_decoder_options(&ServeConfig::default()).is_ok());
+        for cfg in [
+            ServeConfig { autotune: true, ..ServeConfig::default() },
+            ServeConfig { recalibrate: true, ..ServeConfig::default() },
+        ] {
+            let err = refuse_decoder_options(&cfg).unwrap_err();
+            assert_eq!(err, Error::InvalidArgument(WANT.into()));
+        }
     }
 }

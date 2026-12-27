@@ -165,7 +165,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         recalibrate: parsed.recalibrate,
     };
     let profile_path = default_tune_profile_path();
-    let tune = if profile_mode.enabled() && parsed.recalibrate {
+    let tune = if profile_mode.enabled() && (parsed.recalibrate || parsed.autotune) {
         None
     } else {
         Some(resolve_checkpoint_tune_profile(

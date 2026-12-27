@@ -123,6 +123,36 @@ fn cli_escape_hatches_bypass_profiles_with_zero_disk_io_on_fifo_sentinel() {
         assert!(out.status.success(), "bench {extra:?} failed: {stderr}");
         assert!(!stderr.contains("profile: hit") && !stderr.contains("profile: calibrated"), "{extra:?}: {stderr}");
     }
+
+    // 3. `serve --no-autotune --recalibrate` never opens the FIFO sentinel and emits no `profile:` line.
+    let serve_log = root.join("serve_fifo_bypass.log");
+    let mut child = isolated_cmd(&root, &cache)
+        .args([
+            "serve", "--host", "127.0.0.1", "--port", "0", "--ctx-size", "128",
+            "--no-autotune", "--recalibrate",
+        ])
+        .arg(&model)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&serve_log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut listening = false;
+    while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        if fs::read_to_string(&serve_log).unwrap().contains("listening on http://") {
+            listening = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let err_s = fs::read_to_string(&serve_log).unwrap();
+    assert!(listening, "serve --no-autotune --recalibrate did not reach listening state: {err_s}");
+    assert!(
+        !err_s.contains("profile: hit") && !err_s.contains("profile: calibrated"),
+        "serve FIFO bypass emitted unexpected profile line: {err_s}"
+    );
 }
 
 #[cfg(target_os = "macos")]
