@@ -69,20 +69,20 @@ struct T1BucketActDecode<T1GgufTQ<TAG>> {
 
 template <typename T, typename F>
 struct T1BucketQmvRem1 {
-    static inline void run(
+    static inline __attribute__((always_inline)) float2 run(
         device const T* X, device const uint* QS, device const uint* MT,
-        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs, uint K,
-        long xr0, long x_cs, bool al0, bool contig, uint lane,
-        thread float& acc0, thread float& acc1
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs,
+        constant T1MoeGatherParams& P, long xr0, bool al0, bool contig, uint lane
     ) {
         constexpr uint W_PER_SEG = 16u / F::PER;
         constexpr uint Q_PER_W = F::PER / 4u;
+        float acc0 = 0.0f, acc1 = 0.0f;
         for (uint seg = lane; seg < n_segs; seg += 32u) {
             const uint k0 = seg << 4;
-            const typename F::Meta ms0 = F::seg(MT, wrow0, k0, K);
-            const typename F::Meta ms1 = F::seg(MT, wrow1, k0, K);
-            const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, K);
-            const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, K);
+            const typename F::Meta ms0 = F::seg(MT, wrow0, k0, P.k);
+            const typename F::Meta ms1 = F::seg(MT, wrow1, k0, P.k);
+            const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+            const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
             uint ws0[W_PER_SEG], ws1[W_PER_SEG];
             t1_load_seg_words_shared<F, W_PER_SEG>(QS, qb0, ws0);
             if (has_c1) t1_load_seg_words_shared<F, W_PER_SEG>(QS, qb1, ws1);
@@ -93,7 +93,7 @@ struct T1BucketQmvRem1 {
                 const typename F::Meta mw1 = F::word(ms1, j);
                 _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
                     const uint ko = k0 + j * F::PER + (q << 2);
-                    const float4 xv = t1_moe_load4(X, xr0, ko, x_cs, al0, contig);
+                    const float4 xv = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
                     const float4 dw0 = T1BucketActDecode<F>::deq(w0, q << 2u, mw0);
                     acc0 += dot(xv, dw0);
                     if (has_c1) {
@@ -103,43 +103,42 @@ struct T1BucketQmvRem1 {
                 }
             }
         }
+        return float2(acc0, acc1);
     }
 };
 
 template <typename T>
 struct T1BucketQmvRem1<T, T1GgufQ5K> {
-    static inline void run(
+    static inline __attribute__((always_inline)) float2 run(
         device const T* X, device const uint* QS, device const uint* MT,
-        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs, uint K,
-        long xr0, long x_cs, bool al0, bool contig, uint lane,
-        thread float& acc0, thread float& acc1
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs,
+        constant T1MoeGatherParams& P, long xr0, bool al0, bool contig, uint lane
     ) {
         float acc[2] = {0.0f, 0.0f};
-        T1MoeQmvLoop<T, T1GgufQ5K, false>::run(X, QS, MT, wrow0, wrow1, has_c1, n_segs, K, xr0, x_cs, al0, contig, lane, acc);
-        acc0 = acc[0];
-        acc1 = acc[1];
+        T1MoeQmvLoop<T, T1GgufQ5K, false>::run(X, QS, MT, wrow0, wrow1, has_c1, n_segs, P.k, xr0, P.x_cs, al0, contig, lane, acc);
+        return float2(acc[0], acc[1]);
     }
 };
 
 template <typename T, typename F>
 struct T1BucketActRem1 {
-    static inline void run(
+    static inline __attribute__((always_inline)) float4 run(
         device const T* X, device const uint* G_QS, device const uint* G_MT,
         device const uint* U_QS, device const uint* U_MT,
-        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs, uint K,
-        long xr0, long x_cs, bool al0, bool contig, uint lane,
-        thread float& g0, thread float& g1, thread float& u0, thread float& u1
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs,
+        constant T1MoeGatherParams& P, long xr0, bool al0, bool contig, uint lane
     ) {
         constexpr uint W_PER_SEG = 16u / F::PER;
         constexpr uint Q_PER_W = F::PER / 4u;
+        float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
         for (uint seg = lane; seg < n_segs; seg += 32u) {
             const uint k0 = seg << 4;
-            const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, K);
-            const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, K);
-            const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, K);
-            const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, K);
-            const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, K);
-            const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, K);
+            const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, P.k);
+            const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
+            const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
+            const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
+            const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+            const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
             uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
             t1_load_seg_words_shared<F, W_PER_SEG>(G_QS, qb0, wgs0);
             t1_load_seg_words_shared<F, W_PER_SEG>(U_QS, qb0, wus0);
@@ -154,7 +153,7 @@ struct T1BucketActRem1 {
                 const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
                 _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
                     const uint ko = k0 + j * F::PER + (q << 2);
-                    const float4 xv = t1_moe_load4(X, xr0, ko, x_cs, al0, contig);
+                    const float4 xv = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
                     const float4 dg0 = T1BucketActDecode<F>::deq(wg0, q << 2u, mwg0);
                     const float4 du0 = T1BucketActDecode<F>::deq(wu0, q << 2u, mwu0);
                     g0 += dot(xv, dg0);
@@ -168,21 +167,21 @@ struct T1BucketActRem1 {
                 }
             }
         }
+        return float4(g0, g1, u0, u1);
     }
 };
 
 template <typename T>
 struct T1BucketActRem1<T, T1GgufQ5K> {
-    static inline void run(
+    static inline __attribute__((always_inline)) float4 run(
         device const T* X, device const uint* G_QS, device const uint* G_MT,
         device const uint* U_QS, device const uint* U_MT,
-        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs, uint K,
-        long xr0, long x_cs, bool al0, bool contig, uint lane,
-        thread float& g0, thread float& g1, thread float& u0, thread float& u1
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs,
+        constant T1MoeGatherParams& P, long xr0, bool al0, bool contig, uint lane
     ) {
         float ag[2] = {0.0f, 0.0f}, au[2] = {0.0f, 0.0f};
-        T1MoeQmvActLoop<T, T1GgufQ5K, false>::run(X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, K, xr0, x_cs, al0, contig, lane, ag, au);
-        g0 = ag[0]; g1 = ag[1]; u0 = au[0]; u1 = au[1];
+        T1MoeQmvActLoop<T, T1GgufQ5K, false>::run(X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P.k, xr0, P.x_cs, al0, contig, lane, ag, au);
+        return float4(ag[0], ag[1], au[0], au[1]);
     }
 };
 
@@ -242,9 +241,8 @@ template <typename T, typename F>
         const bool al0 = contig && ((xr0 & 3l) == 0l);
 
         if (rem == 1u) {
-            float acc0 = 0.0f, acc1 = 0.0f;
-            T1BucketQmvRem1<T, F>::run(X, QS, MT, wrow0, wrow1, has_c1, n_segs, P.k, xr0, P.x_cs, al0, contig, lane, acc0, acc1);
-            const float s0 = simd_sum(acc0), s1 = simd_sum(acc1);
+            const float2 acc = T1BucketQmvRem1<T, F>::run(X, QS, MT, wrow0, wrow1, has_c1, n_segs, P, xr0, al0, contig, lane);
+            const float s0 = simd_sum(acc.x), s1 = simd_sum(acc.y);
             if (lane == 0u) {
                 const ulong y0 = ulong(rows[m_off]) * P.n;
                 const uint aux = P.aux;
@@ -409,11 +407,10 @@ template <typename T, typename F>
         const bool al0 = contig && ((xr0 & 3l) == 0l);
 
         if (rem == 1u) {
-            float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
-            T1BucketActRem1<T, F>::run(X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P.k, xr0, P.x_cs, al0, contig, lane, g0, g1, u0, u1);
+            const float4 gu = T1BucketActRem1<T, F>::run(X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P, xr0, al0, contig, lane);
             const ulong y0 = ulong(r0_id) * P.n;
-            const float sg0 = simd_sum(g0), su0 = simd_sum(u0);
-            const float sg1 = simd_sum(g1), su1 = simd_sum(u1);
+            const float sg0 = simd_sum(gu.x), su0 = simd_sum(gu.z);
+            const float sg1 = simd_sum(gu.y), su1 = simd_sum(gu.w);
             if (lane == 0u) {
                 Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg0, su0, P.aux, gb0, ub0, oai_alpha, oai_limit));
                 if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg1, su1, P.aux, gb1, ub1, oai_alpha, oai_limit));
