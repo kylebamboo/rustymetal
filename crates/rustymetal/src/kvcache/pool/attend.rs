@@ -254,7 +254,6 @@ impl PagedKvPool {
         if let Some(widths) = quant.and_then(KvQuant::sealed_widths) {
             return super::paged_sealed::seal_tx::estimate(layers, num_blocks, hkv, head_dim, widths);
         }
-        let cfg = KvCacheConfig { quant, tq4_protect_boundaries, ..Default::default() };
         let blk_rows = num_blocks.saturating_mul(hkv).saturating_mul(block_size);
         let dense_side = crate::alloc::bucket(blk_rows.saturating_mul(head_dim).saturating_mul(dtype.size()));
         let q8_side = crate::alloc::bucket(
@@ -268,24 +267,19 @@ impl PagedKvPool {
         .saturating_add(crate::alloc::bucket(
             blk_rows.saturating_mul(head_dim / 64).saturating_mul(Dtype::F16.size()),
         ));
-        let mut planes = 0usize;
-        let mut has_tq4_boundary_q8 = false;
-        for l in 0..layers {
-            let lq = cfg.layer_quant(l, layers);
-            let layer_bytes = match lq {
-                None => dense_side.saturating_mul(2),
-                Some(KvQuant::Affine { .. }) => {
-                    if quant.is_some_and(|q| q.is_tq4()) {
-                        has_tq4_boundary_q8 = true;
-                    }
-                    q8_side.saturating_mul(2)
-                }
-                Some(KvQuant::Tq4) => tq4_side.saturating_mul(2),
-                Some(KvQuant::TqK8V4) => q8_side.saturating_add(tq4_side),
-                _ => dense_side.saturating_mul(2),
-            };
-            planes = planes.saturating_add(layer_bytes);
-        }
+        let interior_bytes = match quant {
+            None => dense_side.saturating_mul(2),
+            Some(KvQuant::Affine { .. }) => q8_side.saturating_mul(2),
+            Some(KvQuant::Tq4) => tq4_side.saturating_mul(2),
+            Some(KvQuant::TqK8V4) => q8_side.saturating_add(tq4_side),
+            _ => dense_side.saturating_mul(2),
+        };
+        let boundary_layers = if quant.is_some_and(|q| q.is_tq4()) && tq4_protect_boundaries { layers.min(2) } else { 0 };
+        let interior_layers = layers.saturating_sub(boundary_layers);
+        let has_tq4_boundary_q8 = boundary_layers > 0;
+        let planes = boundary_layers
+            .saturating_mul(q8_side.saturating_mul(2))
+            .saturating_add(interior_layers.saturating_mul(interior_bytes));
         planes.saturating_add(paged_scratch_allowance(
             num_blocks,
             hkv,

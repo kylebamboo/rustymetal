@@ -409,4 +409,53 @@ mod tests {
             let _ = std::fs::remove_file(&p_q35);
         }
     }
+
+    #[test]
+    fn estimate_path_paged_kv_bytes_oversized_block_count_is_o1_no_alloc() {
+        use crate::gguf::{ArrayValue, GgmlType, Gguf, Value};
+        use crate::gguf_write::{GgufWriter, TensorSpec};
+        use crate::serve::paged::estimate_path_paged_kv_bytes;
+
+        let kv = KvCacheConfig::default();
+        // 1. Oversized scalar `block_count` (`u64::MAX / 2` and `1_000_000_000`) on header-only
+        //    fallback (no `blk.*.ssm_a` -> `model_config()` fails): must neither panic nor
+        //    allocate proportional vectors, using closed-form `layers / interval` and O(1) sizing.
+        for (idx, huge_layers) in [1_000_000_000u64, u64::MAX / 2].into_iter().enumerate() {
+            let p = std::env::temp_dir().join(format!("rmx-est-huge-scalar-{}-{idx}.gguf", std::process::id()));
+            let md = vec![
+                ("general.architecture".into(), Value::String("qwen35".into())),
+                ("qwen35.block_count".into(), Value::U64(huge_layers)),
+                ("qwen35.embedding_length".into(), Value::U32(64)),
+                ("qwen35.attention.head_count".into(), Value::U32(4)),
+                ("qwen35.attention.head_count_kv".into(), Value::U32(2)),
+                ("qwen35.attention.key_length".into(), Value::U32(64)),
+                ("qwen35.full_attention_interval".into(), Value::U32(4)),
+            ];
+            let specs = vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::BF16, dims: vec![64, 16] }];
+            let mut w = GgufWriter::new(std::fs::File::create(&p).unwrap(), &md, specs).unwrap();
+            w.write_tensor(&vec![0u8; 64 * 16 * 2]).unwrap();
+            w.finish().unwrap();
+            assert!(Gguf::open_header_only(&p, Device::Cpu).unwrap().model_config().is_err());
+            let est = estimate_path_paged_kv_bytes(&p, 512, 2, &kv, false);
+            let _ = std::fs::remove_file(&p);
+            assert!(est.is_some_and(|b| b > 0), "expected controlled saturating estimate for block_count={huge_layers}");
+        }
+
+        // 2. Oversized `block_count` paired with a short `attention.head_count_kv` array: must
+        //    reject (`None`) immediately without scanning or allocating `layers` entries.
+        let p_short = std::env::temp_dir().join(format!("rmx-est-huge-shortarr-{}.gguf", std::process::id()));
+        let md_short = vec![
+            ("general.architecture".into(), Value::String("lfm2".into())),
+            ("lfm2.block_count".into(), Value::U64(1_000_000_000)),
+            ("lfm2.embedding_length".into(), Value::U32(64)),
+            ("lfm2.attention.head_count".into(), Value::U32(2)),
+            ("lfm2.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(vec![0, 1, 0, 1]))),
+        ];
+        let specs = vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::F32, dims: vec![64, 16] }];
+        let mut ws = GgufWriter::new(std::fs::File::create(&p_short).unwrap(), &md_short, specs).unwrap();
+        ws.write_tensor(&vec![0u8; 64 * 16 * 4]).unwrap();
+        ws.finish().unwrap();
+        assert!(estimate_path_paged_kv_bytes(&p_short, 512, 2, &kv, false).is_none());
+        let _ = std::fs::remove_file(&p_short);
+    }
 }

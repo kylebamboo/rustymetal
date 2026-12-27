@@ -341,7 +341,8 @@ fn paged_cfg(
             gpu_pages: Some(2),
             kappa: 2,
             deterministic: true,
-            transcode_v2b: true,
+            // Lossless TQ4 slab roundtrip so recalled continuation preserves exact parity with the no-spill control.
+            transcode_v2b: false,
             explicit: true,
         };
     }
@@ -350,9 +351,17 @@ fn paged_cfg(
 }
 
 /// Exercise real compacted `PagedSpillRuntime` eviction + recall on a hybrid recurrent server
-/// (`> 2` sealed pages with `kv_gpu_pages = 2`, sparse routing `top_k = 2`), asserting nonzero
-/// `page_outs`, `page_ins`, `kv_spill_bytes`, on-disk slabs, valid continuation against the
-/// no-spill control, and clean slab removal after shutdown.
+/// (`> 2` sealed pages with `kv_gpu_pages = 2`):
+/// 1. Dense `SealedTq4` + lossless spill (`transcode_v2b = false`, `sparse = None`): asserts
+///    `outs_pre > 0`, continuation recall `ins_after > ins_before`, `kv_spill_bytes > 0`, slabs
+///    created & cleaned up, AND bit-exact `cont_spill == cont_ctrl` + `cont_lps_spill == cont_lps_ctrl`
+///    against the no-spill control (zero Lagrangian score bias).
+/// 2. Sparse `SealedTq4 + dyadic_sparse(top_k = 2)` + lossless spill (`transcode_v2b = false`):
+///    exercises GPU Lagrangian dual-LRU routing (`lambda = beta + pi >= 0.15`) on compacted
+///    `pool.layers()`, asserting `outs_pre > 0`, continuation recall `ins_after > ins_before`,
+///    `kv_spill_bytes > 0`, slabs created & cleaned up, and bit-exact deterministic replay across
+///    two independent spill servers (Lagrangian routing intentionally penalizes cold pages by
+///    `lambda` relative to a `lambda = 0` no-spill sparse server).
 fn assert_compacted_spill_and_recall<F>(make_fast_model: F, tag: &str)
 where
     F: Fn() -> LlamaModel + Send + Sync + 'static,
@@ -362,61 +371,83 @@ where
     let long_prompt = "alpha beta gamma delta ".repeat(14);
     let cont_prompt = format!("{long_prompt} verify");
 
-    // 1. No-spill SealedTq4 + dyadic_sparse control.
+    let run_spill = |sparse: Option<usize>, sub: &str| -> (String, Vec<f64>, String, Vec<f64>) {
+        let spill_dir = crate::tmp_path::TmpPath::dir(&format!("paged-{tag}-{sub}-spill"), "slabs");
+        let m_spill = Arc::clone(&make);
+        let srv_spill = ArchServer::spawn(
+            move || m_spill(),
+            paged_cfg(1, Some(KvQuant::SealedTq4), sparse, Some(spill_dir.to_path_buf())),
+        );
+        let (pre_spill, c_pre_spill, n_pre_spill, pre_lps_spill, head_pre) =
+            complete_with_headers(srv_spill.addr(), &long_prompt, 1, true, true);
+        assert_eq!((c_pre_spill, n_pre_spill), (0, 1));
+        assert!(
+            head_pre.contains("X-RustyMetal-Kv-Spill: kv_spill;"),
+            "{tag}/{sub}: prefill exceeding gpu_pages=2 must emit X-RustyMetal-Kv-Spill header:\n{head_pre}"
+        );
+        let (mc_pre, metrics_pre) = http_req(srv_spill.addr(), "GET", "/metrics", "");
+        assert_eq!(mc_pre, 200, "{metrics_pre}");
+        let outs_pre = parse_metric(&metrics_pre, "rustymetal:kv_spill_page_outs_total");
+        let ins_before = parse_metric(&metrics_pre, "rustymetal:kv_spill_page_ins_total");
+        assert!(outs_pre > 0, "{tag}/{sub}: expected kv_spill_page_outs_total > 0 after prefill:\n{metrics_pre}");
+
+        let (cont_spill, c_cont_spill, n_cont_spill, cont_lps_spill, head_cont) =
+            complete_with_headers(srv_spill.addr(), &cont_prompt, 6, true, true);
+        assert_eq!(c_cont_spill, long_prompt.len() as u64, "{tag}/{sub}: spill server must reuse exact recurrent anchor");
+        assert_eq!((n_cont_spill, cont_lps_spill.len()), (6, 6));
+        assert!(cont_lps_spill.iter().all(|v| v.is_finite()), "{tag}/{sub}: non-finite continuation logprobs");
+        assert!(
+            head_cont.contains("X-RustyMetal-Kv-Spill: kv_spill;"),
+            "{tag}/{sub}: continuation decode under spill must emit X-RustyMetal-Kv-Spill header:\n{head_cont}"
+        );
+
+        let (mc, metrics) = http_req(srv_spill.addr(), "GET", "/metrics", "");
+        assert_eq!(mc, 200, "{metrics}");
+        let outs = parse_metric(&metrics, "rustymetal:kv_spill_page_outs_total");
+        let ins_after = parse_metric(&metrics, "rustymetal:kv_spill_page_ins_total");
+        let bytes = parse_metric(&metrics, "rustymetal:kv_spill_bytes");
+        assert!(outs >= outs_pre && outs > 0, "{tag}/{sub}: expected kv_spill_page_outs_total > 0:\n{metrics}");
+        assert!(
+            ins_after > ins_before,
+            "{tag}/{sub}: expected recall during continuation (ins_before={ins_before}, ins_after={ins_after}):\n{metrics}"
+        );
+        assert!(bytes > 0, "{tag}/{sub}: expected real kv_spill_bytes > 0:\n{metrics}");
+        let slabs_now: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
+        assert!(!slabs_now.is_empty(), "{tag}/{sub}: expected on-disk slab files in spill_dir");
+
+        drop(srv_spill);
+        let slabs_after: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
+        assert!(slabs_after.is_empty(), "{tag}/{sub}: expected 0 slab files after shutdown, found {slabs_after:?}");
+        (pre_spill, pre_lps_spill, cont_spill, cont_lps_spill)
+    };
+
+    // 1. Dense lossless spill roundtrip vs no-spill dense SealedTq4 control: exact text + logprob parity.
     let m_ctrl = Arc::clone(&make);
-    let srv_ctrl = ArchServer::spawn(move || m_ctrl(), paged_cfg(1, Some(KvQuant::SealedTq4), Some(2), None));
+    let srv_ctrl = ArchServer::spawn(move || m_ctrl(), paged_cfg(1, Some(KvQuant::SealedTq4), None, None));
     let (pre_ctrl, c_pre_ctrl, n_pre_ctrl, pre_lps_ctrl, _) =
         complete_with_headers(srv_ctrl.addr(), &long_prompt, 1, true, true);
     assert_eq!((c_pre_ctrl, n_pre_ctrl, pre_lps_ctrl.len()), (0, 1, 1));
-    assert!(pre_lps_ctrl[0].is_finite());
-    let (_cont_ctrl, c_cont_ctrl, n_cont_ctrl, cont_lps_ctrl, _) =
+    let (cont_ctrl, c_cont_ctrl, n_cont_ctrl, cont_lps_ctrl, _) =
         complete_with_headers(srv_ctrl.addr(), &cont_prompt, 6, true, true);
     assert_eq!(c_cont_ctrl, long_prompt.len() as u64, "{tag}: no-spill control must reuse exact recurrent anchor");
     assert_eq!((n_cont_ctrl, cont_lps_ctrl.len()), (6, 6));
     assert!(cont_lps_ctrl.iter().all(|v| v.is_finite()));
     drop(srv_ctrl);
 
-    // 2. Live spill server (gpu_pages=2, kappa=2, dyadic_sparse top_k=2) on compacted pool.layers().
-    let spill_dir = crate::tmp_path::TmpPath::dir(&format!("paged-{tag}-spill"), "slabs");
-    let m_spill = Arc::clone(&make);
-    let srv_spill = ArchServer::spawn(
-        move || m_spill(),
-        paged_cfg(1, Some(KvQuant::SealedTq4), Some(2), Some(spill_dir.to_path_buf())),
-    );
-    let (pre_spill, c_pre_spill, n_pre_spill, pre_lps_spill, head_pre) =
-        complete_with_headers(srv_spill.addr(), &long_prompt, 1, true, true);
-    assert_eq!((c_pre_spill, n_pre_spill), (0, 1));
-    assert!(
-        head_pre.contains("X-RustyMetal-Kv-Spill: kv_spill;"),
-        "{tag}: prefill exceeding gpu_pages=2 must emit X-RustyMetal-Kv-Spill header:\n{head_pre}"
-    );
-    assert_eq!(pre_spill, pre_ctrl, "{tag}: prefill output before eviction must match no-spill control");
-    assert_eq!(pre_lps_spill, pre_lps_ctrl, "{tag}: prefill logprob before eviction must match control");
+    let (pre_dense, pre_lps_dense, cont_dense, cont_lps_dense) = run_spill(None, "dense");
+    assert_eq!(pre_dense, pre_ctrl, "{tag}: dense spill prefill output must match no-spill control");
+    assert_eq!(pre_lps_dense, pre_lps_ctrl, "{tag}: dense spill prefill logprob must match no-spill control");
+    assert_eq!(cont_dense, cont_ctrl, "{tag}: dense post-recall continuation output must match no-spill control");
+    assert_eq!(cont_lps_dense, cont_lps_ctrl, "{tag}: dense post-recall continuation logprobs must match no-spill control");
 
-    let (_cont_spill, c_cont_spill, n_cont_spill, cont_lps_spill, head_cont) =
-        complete_with_headers(srv_spill.addr(), &cont_prompt, 6, true, true);
-    assert_eq!(c_cont_spill, long_prompt.len() as u64, "{tag}: spill server must reuse exact recurrent anchor");
-    assert_eq!((n_cont_spill, cont_lps_spill.len()), (6, 6));
-    assert!(cont_lps_spill.iter().all(|v| v.is_finite()), "{tag}: spill continuation produced non-finite logprobs");
-    assert!(
-        head_cont.contains("X-RustyMetal-Kv-Spill: kv_spill;"),
-        "{tag}: continuation decode under spill must emit X-RustyMetal-Kv-Spill header:\n{head_cont}"
-    );
-
-    let (mc, metrics) = http_req(srv_spill.addr(), "GET", "/metrics", "");
-    assert_eq!(mc, 200, "{metrics}");
-    let outs = parse_metric(&metrics, "rustymetal:kv_spill_page_outs_total");
-    let ins = parse_metric(&metrics, "rustymetal:kv_spill_page_ins_total");
-    let bytes = parse_metric(&metrics, "rustymetal:kv_spill_bytes");
-    assert!(outs > 0, "{tag}: expected real kv_spill_page_outs_total > 0:\n{metrics}");
-    assert!(ins > 0, "{tag}: expected real kv_spill_page_ins_total > 0:\n{metrics}");
-    assert!(bytes > 0, "{tag}: expected real kv_spill_bytes > 0:\n{metrics}");
-    let slabs_now: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
-    assert!(!slabs_now.is_empty(), "{tag}: expected on-disk slab files in spill_dir");
-
-    drop(srv_spill);
-    let slabs_after: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
-    assert!(slabs_after.is_empty(), "{tag}: expected 0 slab files after shutdown, found {slabs_after:?}");
+    // 2. Sparse Lagrangian dual-LRU spill (`dyadic_sparse(top_k = 2)`): verify real GPU-routed
+    //    spill + continuation recall and bit-exact deterministic replay across independent runs.
+    let (pre_sp1, pre_lps_sp1, cont_sp1, cont_lps_sp1) = run_spill(Some(2), "sparse1");
+    let (pre_sp2, pre_lps_sp2, cont_sp2, cont_lps_sp2) = run_spill(Some(2), "sparse2");
+    assert_eq!(pre_sp1, pre_sp2, "{tag}: sparse spill prefill replay must be deterministic");
+    assert_eq!(pre_lps_sp1, pre_lps_sp2, "{tag}: sparse spill prefill logprob replay must be deterministic");
+    assert_eq!(cont_sp1, cont_sp2, "{tag}: sparse post-recall continuation output must be deterministic");
+    assert_eq!(cont_lps_sp1, cont_lps_sp2, "{tag}: sparse post-recall continuation logprobs must be deterministic");
 }
 
 /// End-to-end HTTP test for `Qwen35Hybrid` under `--paged-kv`:

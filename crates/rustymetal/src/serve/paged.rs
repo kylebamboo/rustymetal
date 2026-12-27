@@ -441,30 +441,44 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     let int = |k: &str| get(k).and_then(crate::gguf::Value::as_u64);
     let mtp = int("nextn_predict_layers").and_then(|x| usize::try_from(x).ok()).unwrap_or(0);
     let layers = usize::try_from(int("block_count")?).ok()?.checked_sub(mtp).filter(|&l| l > 0)?;
-    let per_u = |k: &str| -> Option<Vec<usize>> {
+    enum PerLayer { Scalar(usize), Array(Vec<usize>) }
+    impl PerLayer {
+        fn get(&self, i: usize) -> usize {
+            match self { Self::Scalar(x) => *x, Self::Array(v) => v[i] }
+        }
+    }
+    let parse_per = |k: &str| -> Option<PerLayer> {
         let v = get(k)?;
         if let Some(x) = v.as_u64() {
-            return Some(vec![usize::try_from(x).ok()?; layers]);
+            return Some(PerLayer::Scalar(usize::try_from(x).ok()?));
         }
         let vals = v.as_array()?.to_u64s()?;
-        (vals.len() >= layers).then(|| vals[..layers].iter().filter_map(|&x| usize::try_from(x).ok()).collect())
-            .filter(|v: &Vec<usize>| v.len() == layers)
+        let out: Option<Vec<usize>> = (vals.len() >= layers)
+            .then(|| vals[..layers].iter().map(|&x| usize::try_from(x).ok()).collect())?;
+        Some(PerLayer::Array(out?))
     };
-    let heads_vec = per_u("attention.head_count")?;
-    let kv_vec = per_u("attention.head_count_kv").unwrap_or_else(|| heads_vec.clone());
-    let first_attn = (0..layers).find(|&i| kv_vec[i] > 0);
-    let heads = first_attn.map(|i| heads_vec[i]).or_else(|| heads_vec.first().copied())?;
-    let kv_heads = first_attn.map(|i| kv_vec[i]).unwrap_or(heads);
+    let heads_meta = parse_per("attention.head_count")?;
+    let kv_meta = match get("attention.head_count_kv") {
+        Some(_) => Some(parse_per("attention.head_count_kv")?),
+        None => None,
+    };
+    let kv_ref = kv_meta.as_ref().unwrap_or(&heads_meta);
+    let first_attn = match kv_ref {
+        PerLayer::Scalar(kh) => (*kh > 0).then_some(0),
+        PerLayer::Array(v) => v.iter().position(|&kh| kh > 0),
+    };
+    let heads = first_attn.map(|i| heads_meta.get(i)).unwrap_or_else(|| heads_meta.get(0));
+    let kv_heads = first_attn.map(|i| kv_ref.get(i)).unwrap_or(heads);
     let attn_layers = if matches!(arch, "qwen35" | "qwen35moe") {
         match get("attention.recurrent_layers").and_then(crate::gguf::Value::as_array) {
             Some(crate::gguf::ArrayValue::Bool(b)) if b.len() >= layers => b[..layers].iter().filter(|&&r| !r).count(),
             _ => {
                 let interval = int("full_attention_interval").and_then(|x| usize::try_from(x).ok()).unwrap_or(4).max(1);
-                (0..layers).filter(|&i| (i + 1).is_multiple_of(interval)).count()
+                layers / interval
             }
         }
-    } else if matches!(get("attention.head_count_kv"), Some(crate::gguf::Value::Array(_))) {
-        kv_vec.iter().filter(|&&kh| kh > 0).count()
+    } else if let PerLayer::Array(v) = kv_ref {
+        v.iter().filter(|&&kh| kh > 0).count()
     } else {
         layers
     };
