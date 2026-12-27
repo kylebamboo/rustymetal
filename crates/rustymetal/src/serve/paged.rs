@@ -538,8 +538,17 @@ pub(in crate::serve) fn restore_paged_prefix(
                 n
             } else if n < seq.len() && seq.truncate(n).is_ok() {
                 slot.cached_tokens.truncate(n);
+                if let Some(sp) = paged.spill.as_mut()
+                    && let Some(sl) = sp.slots.get_mut(slot.id)
+                {
+                    let live = crate::kvcache::tq4::paged_sealed::complete(seq.len());
+                    sl.retain_pages(&seq.blocks()[..live.min(seq.blocks().len())]);
+                }
                 n
             } else {
+                if let Some(sp) = paged.spill.as_mut() {
+                    sp.reset_slot(slot.id);
+                }
                 let _ = seq.release();
                 slot.cached_tokens.clear();
                 0
@@ -549,8 +558,17 @@ pub(in crate::serve) fn restore_paged_prefix(
             let n = slot_reusable;
             if seq.truncate(n).is_ok() {
                 slot.cached_tokens.truncate(n);
+                if let Some(sp) = paged.spill.as_mut()
+                    && let Some(sl) = sp.slots.get_mut(slot.id)
+                {
+                    let live = crate::kvcache::tq4::paged_sealed::complete(seq.len());
+                    sl.retain_pages(&seq.blocks()[..live.min(seq.blocks().len())]);
+                }
                 n
             } else {
+                if let Some(sp) = paged.spill.as_mut() {
+                    sp.reset_slot(slot.id);
+                }
                 let _ = seq.release();
                 slot.cached_tokens.clear();
                 0

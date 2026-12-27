@@ -146,6 +146,8 @@ impl LayerDualLru {
         self.pi = 0.0;
     }
 
+    pub fn retain_pages(&mut self, live: &[u32]) { self.resident.retain(|p| live.contains(p)); }
+
     /// Select top-`min(top_k, b_t)` blocks via `z(b) + lambda * 1[resident]`, pick up to `kappa`
     /// deferred cold candidates ranked by unpenalized `z`, and compute `pi_{t+1,l}`.
     pub fn select_step(&self, page_ids: &[u32], z_scores: &[f32], top_k: usize) -> Result<DualStepDecision> {
@@ -227,7 +229,9 @@ impl LayerDualLru {
             for &pid in committed_prefetch { self.touch(pid); }
         }
         for &b in &decision.selected {
-            if let Some(&pid) = page_ids.get(b as usize) { self.touch(pid); }
+            if let Some(&pid) = page_ids.get(b as usize) && (self.is_resident(pid) || committed_prefetch.contains(&pid)) {
+                self.touch(pid);
+            }
         }
         self.pi = decision.next_pi;
         self.evict_excess()
@@ -272,4 +276,5 @@ impl SeqDualLru {
     pub fn layer_mut(&mut self, layer: usize) -> Option<&mut LayerDualLru> { self.layers.get_mut(layer) }
     pub fn pins(&self) -> &PagePinTable { &self.pins }
     pub fn reset_all(&mut self) { for layer in &mut self.layers { layer.reset(); } }
+    pub fn retain_pages(&mut self, live: &[u32]) { for layer in &mut self.layers { layer.retain_pages(live); } }
 }

@@ -88,7 +88,7 @@ fn run_128_step_gpu_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<Vec<u32
             scale_free_z(64, dist)
         }).collect();
         let dec = seq_lru.layer(0).unwrap().select_step(&page_ids, &z_scores, 4).unwrap();
-        let reqs: Vec<_> = dec.deferred_prefetch.iter().map(|&pid| (0usize, pid, pool.block_generation(pid))).collect();
+        let reqs: Vec<_> = dec.cold_faults.iter().chain(&dec.deferred_prefetch).map(|&pid| (0usize, pid, pool.block_generation(pid))).collect();
         arena.dispatch_prefetch(step, reqs);
         // Real GPU paged-sealed attention step on forked 1-token query.
         let q1 = gpu_rand_f16(&mut rng, &[1, 1, 1, 64]);
@@ -163,8 +163,9 @@ fn kv_spill_budget_convergence_and_5sigma_needle_recall() {
                 z_scores.push(scale_free_z(dim, dist));
             }
             let dec = lru.select_step(&page_ids, &z_scores, top_k).unwrap();
-            let pref = dec.deferred_prefetch.clone();
-            lru.commit_step_barrier(&page_ids, &dec, &pref);
+            let mut committed = dec.cold_faults.clone();
+            committed.extend_from_slice(&dec.deferred_prefetch);
+            lru.commit_step_barrier(&page_ids, &dec, &committed);
             if (step % 80) >= 30 { steady_misses.push(dec.misses as f64); }
             if (step % 80) >= 30 && lru.pi() < 4.5 {
                 needle_total += 1;
@@ -207,12 +208,13 @@ fn kv_spill_cow_abort_safety_generation_isolation_and_slab_reclaim() {
         drop((g0, g1));
         assert!(!pins.is_pinned(0, 0) && !pins.is_pinned(0, 1));
 
-        // Ghost-residency check: deterministic commit_step_barrier must NOT admit invalidated pages.
+        // Ghost-residency check: commit_step_barrier must NOT admit failed deferred OR failed cold-fault pages.
         let mut lru_det = LayerDualLru::new(0, DualLruConfig { gpu_pages: 2, kappa: 2, deterministic: true, ..DualLruConfig::default() }, pins.clone());
         lru_det.insert_resident(0);
-        let dec = lru_det.select_step(&[0, 1, 2], &[2.0, 2.0, 2.0], 1).unwrap();
-        assert!(!dec.deferred_prefetch.is_empty());
+        let dec = lru_det.select_step(&[0, 1, 2], &[2.0, 2.0, 5.0], 2).unwrap();
+        assert!(dec.cold_faults.contains(&2), "expected cold fault on page 2");
         lru_det.commit_step_barrier(&[0, 1, 2], &dec, &[]);
+        assert!(!lru_det.is_resident(2), "failed cold-fault page 2 must not become ghost-resident");
         for &p in &dec.deferred_prefetch {
             assert!(!lru_det.is_resident(p), "failed/invalidated deferred page {p} must not become ghost-resident");
         }
@@ -476,4 +478,138 @@ fn kv_spill_live_paged_serve_writes_slabs_and_emits_headers() {
     let _ = server.join();
     let slabs_after: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
     assert!(slabs_after.is_empty(), "expected 0 slab files after shutdown, found {slabs_after:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn kv_spill_post_truncate_and_release_never_poisons_reallocated_gen_plus_one() {
+    // Part 1: Direct GPU SealedTq4 pool + SpillArena + SeqDualLru truncate -> retain_pages -> reallocate at g+1.
+    let dir = TmpPath::dir("kv-spill-trunc-gen1", "slabs");
+    let cfg = KvSpillConfig {
+        spill_dir: Some(dir.to_path_buf()),
+        gpu_pages: Some(2),
+        kappa: 2,
+        deterministic: true,
+        transcode_v2b: true,
+        explicit: true,
+    };
+    let arena = SpillArena::new(&cfg).unwrap();
+    let mut pool = PagedKvPool::new_with_config(1, 8, 1, 64, 64, Dtype::F16, Device::Gpu, Some(KvQuant::SealedTq4), false).unwrap();
+    pool.set_on_block_free(arena.invalidation_hook());
+    let lru_cfg = DualLruConfig { gpu_pages: 2, kappa: 2, ..DualLruConfig::default() };
+    let mut slot_a = SeqDualLru::new(1, lru_cfg).unwrap();
+
+    // Request A seals 4 pages (16 + 4*64 = 272 tokens) with positive values.
+    let mut seq_a = pool.new_seq();
+    let pos_a = Array::from_slice(&vec![0.4f32; 272 * 64], &[1, 1, 272, 64], Device::Gpu).unwrap().try_astype(Dtype::F16).unwrap();
+    {
+        let mut seqs = [&mut seq_a];
+        let mut tx = pool.begin_batch_append(&mut seqs, &[272]).unwrap();
+        let o = tx.write_and_attend_layer(0, &[SlotQkv { q: &pos_a, k: &pos_a, v: &pos_a }], 0.125, AttnImpl::Exact, ExecMode::Fast).unwrap();
+        tx.commit_with_roots(&[&o[0]]).unwrap();
+    }
+    let a_pages: Vec<u32> = seq_a.blocks()[..4].to_vec();
+    for &pid in &a_pages {
+        for ev in slot_a.layer_mut(0).unwrap().insert_resident(pid) {
+            let raw = pool.extract_sealed_page(0, ev).unwrap();
+            arena.spill_page(0, ev, pool.block_generation(ev), &raw.into()).unwrap();
+        }
+    }
+    let (p2, p3) = (a_pages[2], a_pages[3]);
+    assert!(slot_a.layer(0).unwrap().is_resident(p2) && slot_a.layer(0).unwrap().is_resident(p3));
+    assert_eq!(pool.block_generation(p2), 0);
+
+    // Truncate Request A to 2 sealed pages (144 tokens): frees p2 & p3 (bumps gen 0 -> 1) and prunes LRU.
+    seq_a.truncate(144).unwrap();
+    let live_a = &seq_a.blocks()[..2];
+    slot_a.retain_pages(live_a);
+    assert_eq!(pool.block_generation(p2), 1);
+    assert_eq!(pool.block_generation(p3), 1);
+    assert!(!slot_a.layer(0).unwrap().is_resident(p2) && !slot_a.layer(0).unwrap().is_resident(p3));
+
+    // Subsequent inserts/evictions on slot_a must NEVER spill freed p2/p3 under post-free gen=1.
+    for &pid in live_a {
+        let evicted = slot_a.layer_mut(0).unwrap().insert_resident(pid);
+        assert!(!evicted.contains(&p2) && !evicted.contains(&p3));
+    }
+    assert!(!arena.has_page(0, p2, 1) && !arena.has_page(0, p3, 1));
+
+    // Request B reallocates freed physical block(s) at gen=1 and seals distinct negative KV data.
+    let mut seq_b = pool.new_seq();
+    let neg_b = Array::from_slice(&vec![-0.4f32; 272 * 64], &[1, 1, 272, 64], Device::Gpu).unwrap().try_astype(Dtype::F16).unwrap();
+    {
+        let mut seqs = [&mut seq_b];
+        let mut tx = pool.begin_batch_append(&mut seqs, &[272]).unwrap();
+        let o = tx.write_and_attend_layer(0, &[SlotQkv { q: &neg_b, k: &neg_b, v: &neg_b }], 0.125, AttnImpl::Exact, ExecMode::Fast).unwrap();
+        tx.commit_with_roots(&[&o[0]]).unwrap();
+    }
+    let reused_pid = seq_b.blocks().iter().copied().find(|&p| p == p2 || p == p3).expect("expected Request B to reallocate a freed block");
+    assert_eq!(pool.block_generation(reused_pid), 1);
+    assert!(!arena.has_page(0, reused_pid, 1), "SpillArena was poisoned at gen=1 by stale Request A page {reused_pid}");
+    assert!(arena.read_page(0, reused_pid, 1).is_none());
+    drop((seq_a, seq_b));
+
+    // Part 2: Live serve_with_listener reproducing restore_paged_prefix truncate & release -> reallocate at g+1.
+    let run_server = |spill_path: &std::path::Path, requests: &[String]| -> Vec<String> {
+        let mut model = crate::paged_kv::build_model(Device::Gpu);
+        model.exec_mode = ExecMode::Fast;
+        model.attn_impl = AttnImpl::Exact;
+        let model = Arc::new(model);
+        let tok = Arc::new(crate::paged_kv::build_tokenizer());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut scfg = ServeConfig {
+            slots: 1,
+            ctx_size: 512,
+            prefill_chunk: 512,
+            paged_kv: true,
+            kv_config: KvCacheConfig {
+                quant: Some(KvQuant::SealedTq4),
+                store_dtype: Some(Dtype::BF16),
+                dyadic_sparse: Some(DyadicSparseConfig::new(2)),
+                ..KvCacheConfig::default()
+            },
+            ..ServeConfig::default()
+        };
+        scfg.persist.kv_spill = KvSpillConfig {
+            spill_dir: Some(spill_path.to_path_buf()),
+            gpu_pages: Some(2),
+            kappa: 2,
+            deterministic: true,
+            transcode_v2b: true,
+            explicit: true,
+        };
+        let (m2, t2) = (Arc::clone(&model), Arc::clone(&tok));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || { let _ = serve_with_listener(listener, &m2, &t2, scfg, Some(tx)); });
+        let handle = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        let mut texts = Vec::with_capacity(requests.len());
+        for prompt in requests {
+            let body = format!(r#"{{"model":"rustymetal","prompt":"{prompt}","max_tokens":4,"temperature":0.0,"stream":false}}"#);
+            let resp = http_raw(port, &format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            let json = rustymetal::json::parse(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let text = json.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first())
+                .and_then(|c| c.get("text")).and_then(rustymetal::json::Json::as_str).unwrap().to_string();
+            texts.push(text);
+        }
+        handle.shutdown();
+        let _ = server.join();
+        texts
+    };
+
+    let shared_prefix = "shared prefix block ".repeat(8); // 160 chars (> 2 sealed pages)
+    let req_a = format!("{shared_prefix}{}", "AAAA alpha one two ".repeat(10));
+    let req_b = format!("{shared_prefix}{}", "ZZZZ omega nine ten ".repeat(10));
+    let req_c = "completely disjoint prompt ".repeat(12);
+
+    let dir_clean = TmpPath::dir("kv-spill-trunc-clean", "slabs");
+    let clean_b = run_server(&dir_clean, std::slice::from_ref(&req_b))[0].clone();
+
+    // Server 2: req_a (fills + spills) -> req_b (truncates shared prefix & reallocates at gen+1)
+    //        -> req_c (releases slot) -> req_b (reallocates at gen+2). Both req_b runs must match clean_b!
+    let dir_reuse = TmpPath::dir("kv-spill-trunc-reuse", "slabs");
+    let outs = run_server(&dir_reuse, &[req_a, req_b.clone(), req_c, req_b]);
+    assert_eq!(outs[1], clean_b, "post-truncate Request B diverged from clean run (stale Request A spill faulted in)");
+    assert_eq!(outs[3], clean_b, "post-release Request B diverged from clean run (stale payload faulted in)");
 }

@@ -67,11 +67,15 @@ pub(crate) fn build_spill_routes(
 fn spill_evicted_page(
     pool: &crate::kvcache::PagedKvPool,
     rt: &PagedSpillRuntime,
+    live_pages: &[u32],
     layer: usize,
     ev_pid: u32,
     page_outs: &mut u64,
     transcoded: &mut u64,
 ) {
+    if !live_pages.contains(&ev_pid) {
+        return;
+    }
     let _pin = rt.pins.pin(layer, ev_pid);
     let blk_gen = pool.block_generation(ev_pid);
     if let Ok(raw) = pool.extract_sealed_page(layer, ev_pid) {
@@ -101,22 +105,24 @@ pub(in crate::serve) fn commit_paged_spill_step(
     }
     let Some(rt) = paged.spill.as_mut() else { return };
     let total_blocks = paged_sealed::complete(seq.len());
+    if slot_id >= rt.slots.len() {
+        return;
+    }
     if total_blocks == 0 {
+        rt.slots[slot_id].retain_pages(&[]);
         return;
     }
     let page_ids = &seq.blocks()[..total_blocks.min(seq.blocks().len())];
     let num_layers = paged.pool.layers();
-    if slot_id >= rt.slots.len() {
-        return;
-    }
     rt.step_id = rt.step_id.wrapping_add(1);
     let step_id = rt.step_id;
     let (mut page_ins, mut page_outs, mut transcoded) = (0u64, 0u64, 0u64);
 
-    // 1. Insert newly sealed / untracked pages into resident set and spill evicted excess pages.
+    // 1. Prune orphaned resident IDs, insert newly sealed pages, and spill evicted excess pages.
     for l in 0..num_layers {
         let mut evicted_all = Vec::new();
         if let Some(lru) = rt.slots[slot_id].layer_mut(l) {
+            lru.retain_pages(page_ids);
             for &pid in page_ids {
                 let blk_gen = paged.pool.block_generation(pid);
                 if !lru.is_resident(pid) && !rt.arena.has_page(l, pid, blk_gen) {
@@ -125,7 +131,7 @@ pub(in crate::serve) fn commit_paged_spill_step(
             }
         }
         for ev_pid in evicted_all {
-            spill_evicted_page(&paged.pool, rt, l, ev_pid, &mut page_outs, &mut transcoded);
+            spill_evicted_page(&paged.pool, rt, page_ids, l, ev_pid, &mut page_outs, &mut transcoded);
         }
     }
 
@@ -201,7 +207,7 @@ pub(in crate::serve) fn commit_paged_spill_step(
                 }
             }
             for ev_pid in evicted_all {
-                spill_evicted_page(&paged.pool, rt, l, ev_pid, &mut page_outs, &mut transcoded);
+                spill_evicted_page(&paged.pool, rt, page_ids, l, ev_pid, &mut page_outs, &mut transcoded);
             }
         }
         let _ = paged.pool.flush_sealed_page_flags();
