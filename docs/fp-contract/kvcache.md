@@ -945,7 +945,7 @@ equal the causal endpoint, with a maximum absolute downdate error below
 
 Operators and guards (`array/prim.rs`, `kvcache/tq4/paged_sealed/{mod,ops,dyadic_state,seal_tx}.rs`,
 `eval/{cpu,gpu,profile}.rs`, `grad.rs`, `domains.rs`, `spillcheck.rs`):
-- **Primitives, shaders & profiler labels:** `Prim::PagedSealedAttention([u32; 15])` (profiler labels
+- **Primitives, shaders & profiler labels:** `Prim::PagedSealedAttention([u32; 17])` (profiler labels
   `"t1_tq4_paged_sealed_sparse"` when `params[11] != 0`, else `"t1_tq4_paged_sealed_attend"`),
   `Prim::PagedDyadicHeader`, `Prim::PagedDyadicSign`, and `Prim::PagedDyadicFold { start_block }`
   dispatch to `paged_dyadic_route_t1.metal` and `flash_decode_paged_sealed_tq4_t1.metal` in

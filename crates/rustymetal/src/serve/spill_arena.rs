@@ -60,6 +60,31 @@ impl KvSpillConfig {
         }
         Ok(())
     }
+
+    pub(crate) fn scope_and_register_dir(
+        &mut self,
+        alias: &str,
+        own_spill_dir: bool,
+        base_has_dir: bool,
+        seen: &mut std::collections::HashSet<PathBuf>,
+        idx: usize,
+    ) -> Result<()> {
+        if !own_spill_dir && base_has_dir
+            && let Some(dir) = &mut self.spill_dir
+            && !dir.as_os_str().is_empty()
+        {
+            *dir = dir.join(alias);
+        }
+        if let Some(dir) = &self.spill_dir
+            && !dir.as_os_str().is_empty()
+            && !seen.insert(dir.clone())
+        {
+            return Err(Error::InvalidArgument(format!(
+                "models[{idx}]: duplicate kv_spill_dir {dir:?} across models"
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub use super::ctx_shift::{RequestSpillState, SpillTelemetry};

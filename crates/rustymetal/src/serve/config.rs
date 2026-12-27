@@ -117,7 +117,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
     let mut models = Vec::with_capacity(arr.len());
     let mut seen = std::collections::HashSet::new();
     let mut seen_spill_dirs = std::collections::HashSet::new();
-    let base_spill_dir = base.serve.persist.kv_spill.spill_dir.clone();
+    let base_has_spill_dir = base.serve.persist.kv_spill.spill_dir.is_some();
     for (idx, item) in arr.iter().enumerate() {
         let mut entry = base.clone();
         let mut own_tq4_protect = false;
@@ -148,13 +148,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         entry.alias = alias.clone();
         entry.serve.alias = alias;
         entry.path = Some(p);
-        if !own_spill_dir && base_spill_dir.is_some()
-            && let Some(dir) = &mut entry.serve.persist.kv_spill.spill_dir
-            && !dir.as_os_str().is_empty() { *dir = dir.join(&entry.alias); }
-        if let Some(dir) = &entry.serve.persist.kv_spill.spill_dir
-            && !dir.as_os_str().is_empty() && !seen_spill_dirs.insert(dir.clone()) {
-            return Err(Error::InvalidArgument(format!("models[{idx}]: duplicate kv_spill_dir {:?} across models", dir)));
-        }
+        entry.serve.persist.kv_spill.scope_and_register_dir(&entry.alias, own_spill_dir, base_has_spill_dir, &mut seen_spill_dirs, idx)?;
         if let Some(mtp_path) = opt_str(item, "mtp_model")? {
             if mtp_path.is_empty() {
                 return Err(Error::InvalidArgument(format!("models[{idx}]: \"mtp_model\" must not be empty")));
