@@ -144,7 +144,7 @@ fn spill_evicted_pages(
 fn commit_prefetch(pool: &mut crate::kvcache::PagedKvPool, rt: &mut PagedSpillRuntime, id: usize) -> Result<()> {
     let Some(scratch) = rt.scratch.get_mut(id) else { return Ok(()); };
     let Some(step) = scratch.pending.take() else { return Ok(()); };
-    let staged = rt.arena.await_step_barrier(step.step_id);
+    let staged = rt.arena.await_slot_step_barrier(id, step.step_id);
     let valid: Vec<_> = staged.iter().filter(|p| {
         step.page_ids.contains(&p.page_id) && pool.block_generation(p.page_id) == p.generation
     }).collect();
@@ -217,7 +217,7 @@ fn dispatch_next_step(
         }
     }
     rt.step_id = rt.step_id.wrapping_add(1);
-    rt.arena.dispatch_prefetch(rt.step_id, reqs);
+    rt.arena.dispatch_slot_prefetch(id, rt.step_id, reqs);
     rt.scratch[id].pending = Some(PendingSpillStep {
         step_id: rt.step_id, page_ids: page_ids.to_vec(), decisions,
     });

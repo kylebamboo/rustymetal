@@ -694,10 +694,10 @@ fn kv_spill_bounded_open_fds_under_stock_ulimit() {
         assert!(arena.open_fd_count() <= 32);
     }
     // A slot can arrive at its barrier before another slot with an older queued step.
-    arena.dispatch_prefetch(1, vec![(0, 0, 0)]);
-    arena.dispatch_prefetch(2, vec![(0, 47, 0)]);
-    assert_eq!(arena.await_step_barrier(2)[0].payload, pages[47]);
-    assert_eq!(arena.await_step_barrier(1)[0].payload, pages[0]);
+    arena.dispatch_slot_prefetch(0, 1, vec![(0, 0, 0)]);
+    arena.dispatch_slot_prefetch(1, 2, vec![(0, 47, 0)]);
+    assert_eq!(arena.await_slot_step_barrier(1, 2)[0].payload, pages[47]);
+    assert_eq!(arena.await_slot_step_barrier(0, 1)[0].payload, pages[0]);
 }
 
 #[test]

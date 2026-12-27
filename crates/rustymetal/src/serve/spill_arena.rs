@@ -8,7 +8,7 @@ use crate::{Error, Result};
 use reference::fp::{CANONICAL_NAN_F16, f16_to_f32, f32_to_f16};
 use reference::ops::{add, div, mul};
 use reference::tq4::{CodeWidth, QS_WORDS_PER_BLOCK, lut_c};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -182,10 +182,36 @@ pub struct StagedPage { pub layer: usize, pub page_id: u32, pub generation: u32,
 struct SlabFile { path: PathBuf, file: Option<Arc<File>>, cursor: usize, live_entries: usize }
 enum Location { Host(Box<[u8]>), Nvme { slab_id: u64, offset: u64, len: usize } }
 struct Entry { generation: u32, v_width: CodeWidth, loc: Location }
-struct PrefetchJob { step_id: u64, reqs: Vec<(usize, u32, u32)> }
+type PrefetchKey = (Option<usize>, u64);
+struct PrefetchJob { stream: Option<usize>, step_id: u64, reqs: Vec<(usize, u32, u32)> }
 enum ReadPlan { Host(CodeWidth, Vec<u8>), Nvme(CodeWidth, Arc<File>, u64, usize) }
 #[derive(Default)]
-struct StagingState { completed_steps: HashMap<u64, Vec<StagedPage>>, in_flight: HashMap<u64, usize>, cancelled: HashSet<u64> }
+struct StagingState {
+    completed_steps: HashMap<PrefetchKey, Vec<StagedPage>>,
+    in_flight: HashMap<PrefetchKey, usize>,
+    retired_step: HashMap<Option<usize>, u64>,
+    shutting_down: bool,
+}
+
+impl StagingState {
+    fn should_discard(&self, (stream, step_id): PrefetchKey) -> bool {
+        self.shutting_down || self.retired_step.get(&stream).is_some_and(|&r| step_id <= r)
+    }
+
+    fn advance_watermark(&mut self, stream: Option<usize>, step_id: u64) {
+        let retired = self.retired_step.entry(stream).or_insert(step_id);
+        *retired = (*retired).max(step_id);
+    }
+
+    fn finish_job(&mut self, key: PrefetchKey) {
+        if let Some(rem) = self.in_flight.get_mut(&key) {
+            *rem = rem.saturating_sub(1);
+            if *rem == 0 {
+                self.in_flight.remove(&key);
+            }
+        }
+    }
+}
 
 struct ArenaInner {
     arena_id: u64, spill_dir: Option<PathBuf>, transcode_v2b: bool, deterministic: bool,
@@ -340,27 +366,28 @@ impl SpillArena {
         let worker = std::thread::Builder::new().name("rmx-kv-spill".into()).spawn(move || {
             let mut rng = 0x9e37_79b9_7f4a_7c15u64;
             while let Ok(job) = rx.recv() {
+                let key = (job.stream, job.step_id);
+                let (lock, cv) = &*ws;
                 let mut out = Vec::with_capacity(job.reqs.len());
                 for (layer, pid, expected_gen) in job.reqs {
-                    if ws.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled.contains(&job.step_id) {
+                    if lock.lock().unwrap_or_else(|e| e.into_inner()).should_discard(key) {
                         break;
                     }
                     let max_us = wj.load(Ordering::Relaxed);
                     if max_us > 0 {
                         rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
                         std::thread::sleep(Duration::from_micros(rng % (max_us + 1)));
+                        if lock.lock().unwrap_or_else(|e| e.into_inner()).should_discard(key) {
+                            break;
+                        }
                     }
                     if let Some(staged) = execute_read_plan(&wi, &worker_read_gate, layer, pid, expected_gen) { out.push(staged); }
                 }
-                let (lock, cv) = &*ws;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !st.cancelled.contains(&job.step_id) {
-                    st.completed_steps.entry(job.step_id).or_default().extend(out);
+                if !st.should_discard(key) {
+                    st.completed_steps.entry(key).or_default().extend(out);
                 }
-                if let Some(rem) = st.in_flight.get_mut(&job.step_id) {
-                    *rem = rem.saturating_sub(1);
-                    if *rem == 0 { st.in_flight.remove(&job.step_id); st.cancelled.remove(&job.step_id); }
-                }
+                st.finish_job(key);
                 cv.notify_all();
             }
         }).map_err(|e| Error::Io(format!("spawn kv spill worker: {e}")))?;
@@ -450,37 +477,62 @@ impl SpillArena {
     pub fn invalidate_page(&self, page_id: u32) -> u32 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).invalidate_page(page_id) }
 
     pub fn dispatch_prefetch(&self, step_id: u64, reqs: Vec<(usize, u32, u32)>) {
+        self.dispatch_prefetch_on(None, step_id, reqs);
+    }
+
+    /// Queue page reads on the slot's independent step sequence.
+    pub fn dispatch_slot_prefetch(&self, slot_id: usize, step_id: u64, reqs: Vec<(usize, u32, u32)>) {
+        self.dispatch_prefetch_on(Some(slot_id), step_id, reqs);
+    }
+
+    fn dispatch_prefetch_on(&self, stream: Option<usize>, step_id: u64, reqs: Vec<(usize, u32, u32)>) {
         if reqs.is_empty() { return; }
         if let Some(tx) = &self.tx {
-            *self.staging.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight.entry(step_id).or_insert(0) += 1;
-            if tx.send(PrefetchJob { step_id, reqs }).is_err() {
-                let (lock, cv) = &*self.staging;
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rem) = st.in_flight.get_mut(&step_id) {
-                    *rem = rem.saturating_sub(1);
-                    if *rem == 0 { st.in_flight.remove(&step_id); }
-                }
+            let (lock, cv) = &*self.staging;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (stream, step_id);
+            if st.should_discard(key) { return; }
+            *st.in_flight.entry(key).or_insert(0) += 1;
+            if tx.send(PrefetchJob { stream, step_id, reqs }).is_err() {
+                st.finish_job(key);
                 cv.notify_all();
             }
         }
     }
 
     pub fn await_step_barrier(&self, step_id: u64) -> Vec<StagedPage> {
+        self.await_step_barrier_on(None, step_id)
+    }
+
+    /// Take this step's staged pages and retire it and all earlier steps for this slot.
+    pub fn await_slot_step_barrier(&self, slot_id: usize, step_id: u64) -> Vec<StagedPage> {
+        self.await_step_barrier_on(Some(slot_id), step_id)
+    }
+
+    fn await_step_barrier_on(&self, stream: Option<usize>, step_id: u64) -> Vec<StagedPage> {
         let deterministic = self.inner.lock().unwrap_or_else(|e| e.into_inner()).deterministic;
         let (lock, cv) = &*self.staging;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while deterministic && st.in_flight.contains_key(&step_id) { st = cv.wait(st).unwrap_or_else(|e| e.into_inner()); }
-        if st.in_flight.contains_key(&step_id) { st.cancelled.insert(step_id); }
-        let mut pages = st.completed_steps.remove(&step_id).unwrap_or_default();
+        let key = (stream, step_id);
+        while deterministic && st.in_flight.contains_key(&key) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.advance_watermark(stream, step_id);
+        let mut pages = st.completed_steps.remove(&key).unwrap_or_default();
+        st.completed_steps.retain(|&(s, k), _| s != stream || k > step_id);
         drop(st);
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         pages.retain(|p| inner.generations.get(&p.page_id).copied().unwrap_or(0) == p.generation);
         pages
     }
-    pub(crate) fn cancel_prefetch(&self, step_id: u64) {
+    pub(crate) fn cancel_slot_prefetch(&self, slot_id: usize, step_id: u64) {
+        self.cancel_prefetch_on(Some(slot_id), step_id);
+    }
+
+    fn cancel_prefetch_on(&self, stream: Option<usize>, step_id: u64) {
         let mut st = self.staging.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.completed_steps.remove(&step_id);
-        if st.in_flight.contains_key(&step_id) { st.cancelled.insert(step_id); }
+        st.advance_watermark(stream, step_id);
+        st.completed_steps.retain(|&(s, k), _| s != stream || k > step_id);
     }
 
 }
@@ -489,8 +541,7 @@ impl Drop for SpillArena {
     fn drop(&mut self) {
         {
             let mut st = self.staging.0.lock().unwrap_or_else(|e| e.into_inner());
-            let StagingState { in_flight, cancelled, .. } = &mut *st;
-            cancelled.extend(in_flight.keys().copied());
+            st.shutting_down = true;
         }
         self.tx.take();
         if let Some(h) = self.worker.take() { let _ = h.join(); }
@@ -549,7 +600,7 @@ impl PagedSpillRuntime {
         if let Some(scratch) = self.scratch.get_mut(slot_id)
             && let Some(pending) = scratch.pending.take()
         {
-            self.arena.cancel_prefetch(pending.step_id);
+            self.arena.cancel_slot_prefetch(slot_id, pending.step_id);
         }
     }
 
