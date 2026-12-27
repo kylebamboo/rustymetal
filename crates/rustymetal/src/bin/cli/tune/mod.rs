@@ -60,7 +60,6 @@ pub const TUNE_EXACT_REFUSAL: &str = "tune: cannot tune under --exact, --t2, or 
 pub const TUNE_DUP_MODEL_REFUSAL: &str = "tune: duplicate model (pass either positional <model> or a single -m/--model)";
 const RECALIBRATE_LEGACY_REFUSAL: &str = "tune: --recalibrate cannot be combined with legacy hill-climber options";
 const LONG_CTX_REFUSAL: &str = "tune: --long-ctx requires more than 2560 prompt tokens after --steps and 8 reserved tokens";
-#[cfg(test)]
 pub const NO_TUNE_PROFILE_NOTE: &str = "tune: ignoring existing tune_profile.json; seeding from static T1 defaults";
 
 const HELP: &str = "\
@@ -80,7 +79,8 @@ options:
   --out <PATH>               Run the legacy hill-climber and write tune_profile.json to PATH
   --ledger <PATH>            Run the legacy hill-climber and log its candidate results to PATH
   --allow-battery            Allow tuning while on battery power (default: AC required)
-  --no-tune-profile, --no-autotune  Bypass profile reads, calibration, and writes
+  --no-tune-profile, --no-autotune  Skip checkpoint calibration and cache I/O, or seed dry runs
+                                   and the legacy hill-climber from static T1 defaults
   --recalibrate              Refresh the checkpoint profile even when the cache has a valid entry
   --exact, --t2              Refused (exit 2): Tier T2 schedule is fixed and cannot be tuned
   --cpu                      Refused (exit 2): CPU mode implies --exact (Tier T2 schedule is fixed)
@@ -469,7 +469,6 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
     Ok(cfg)
 }
 
-#[cfg(test)]
 pub(crate) fn apply_no_tune_profile(no_tune_profile: bool) -> Option<&'static str> {
     no_tune_profile.then(|| { reset_active_t1_thresholds(); NO_TUNE_PROFILE_NOTE })
 }
@@ -478,8 +477,12 @@ pub(crate) fn apply_no_tune_profile(no_tune_profile: bool) -> Option<&'static st
 pub fn run_cli(args: Vec<String>) {
     if args.iter().any(|a| a == "-h" || a == "--help") { println!("{HELP}"); return; }
     let cfg = parse_args(&args).unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2); });
-    if cfg.no_tune_profile { return; }
+    if cfg.no_tune_profile && !cfg.dry_run && !cfg.legacy_search {
+        reset_active_t1_thresholds();
+        return;
+    }
     if let Some(ref note) = cfg.profile_legacy_note { eprintln!("{note}"); }
+    if let Some(note) = apply_no_tune_profile(cfg.no_tune_profile) { eprintln!("{note}"); }
 
     let resolved_cfg = config::load_resolved(&CliOverrides {
         models_dir: cfg.models_dir.clone(),
