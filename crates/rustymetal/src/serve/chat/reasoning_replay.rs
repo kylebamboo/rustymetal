@@ -325,10 +325,9 @@ pub(super) fn replay_delta(
                 hidden,
             )?
         };
-        let mut roots = slot.cache.require_contiguous()?.arrays();
-        roots.extend(slot.mtp_state.iter().flat_map(MtpState::arrays));
-        roots.extend(slot.mtp_last_hc.iter());
-        crate::eval(&roots)?;
+        let mut extra: Vec<_> = slot.mtp_state.iter().flat_map(MtpState::arrays).collect();
+        extra.extend(slot.mtp_last_hc.iter());
+        slot.cache.require_contiguous()?.eval_arrays(&extra)?;
         position += chunk.len();
     }
     Ok(())

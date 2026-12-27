@@ -535,17 +535,17 @@ pub(super) fn step_slot(
                 super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?
             };
             {
-                let mut roots = slot.cache.require_contiguous()?.arrays();
+                let mut extra = Vec::new();
                 if let Some(ms) = slot.mtp_state.as_ref() {
-                    roots.extend(ms.arrays());
+                    extra.extend(ms.arrays());
                 }
                 if let Some(ref lhc) = new_last_hc {
-                    roots.push(lhc);
+                    extra.push(lhc);
                 }
                 if end == prompt_len && act.job.max_new > 0 {
-                    roots.push(&logits);
+                    extra.push(&logits);
                 }
-                crate::eval(&roots)?;
+                slot.cache.require_contiguous()?.eval_arrays(&extra)?;
             }
             if allow_prefix_reuse && act.job.cache_prompt && !act.job.has_media()
                 && let Some(turn) = act.job.cache.reasoning.as_mut()
