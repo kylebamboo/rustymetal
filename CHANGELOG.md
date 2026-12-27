@@ -151,6 +151,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Fixed
 
+- Multi-head Lagrangian dual-LRU recall, packed deferred scores, and step-barrier touch order (`crates/kernels/src/msl/fast/paged_dyadic_route_t1.metal`, `crates/rustymetal/src/kvcache/tq4/paged_sealed/lru_dual.rs`, `crates/rustymetal/src/serve/paged/spill.rs`):
+  - Lowers `PI_MAX` from `16.0` to `3.5` (`lambda_max = 3.65 < 4.00 = max_safe_lambda(64)` via `max_safe_lambda(dim) = 0.5 * sqrt(dim)`), adds symmetric `DELTA_PI_MAX = 2.0` step-clamping on `next_pi` against uncapped physical cold-fault unions `M_union`, emits packed `def_out[at] = ((dim - best + 1u) << 16u) | (logical & 0xffffu)` scores in `paged_dyadic_route_t1.metal`, and adds multi-head vote-weighted `select_step_multihead` / fail-closed `decision_from_gpu(..., hkv, ...) -> Result<DualStepDecision>` ranking for `cold_faults` (capped to `gpu_pages`) and `deferred_prefetch` (capped to `min(kappa, gpu_pages - cold_faults.len())`).
+  - Orders `commit_step_barrier` touches deterministically before `evict_excess()` — resident selected pages ascending by `(sel_votes, prior_lru_pos)`, committed `cold_faults` ascending by `(sel_votes, logical)`, and committed `deferred_prefetch` last at the MRU tail (`deferred_prefetch.iter().rev()` in deterministic mode) — preventing instant barrier eviction of deferred/cold needles and low-ID eviction bias (`tests/serve/kv_spill_recall.rs`).
+    [KV contract](docs/fp-contract/kvcache.md#tiered-sealed-page-spilling-lagrangian-dual-lru--v4-to-v2-down-tiering)
 - `extent compact` duplicate `--scores` layer ID rejection (`crates/rustymetal/src/extent/compact.rs`):
   - Fails closed in `parse_compact_scores_json` when `"layers"` contains duplicate numeric layer IDs (`extent compact: duplicate layer {layer} in scores JSON (key {k:?})`), with adversarial compaction boundary coverage in `tests/moe_suite/extent_s2b_compact_adversarial.rs`.
     [Extent contract](docs/FP_CONTRACT_EXTENT.md#7-rem-compaction-extent-compact-slice-2b)

@@ -1034,12 +1034,19 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   threshold search (`1u << 25u`), and emits up to `kappa` packed `def_out[at] = rk = ((dim - best + 1u) << 16u) | (logical & 0xffffu)`
   entries per head (bit 31 = `0`, `<= 0x0201_ffffu`, sentinel `0xffffffffu` for empty slots; `0` register
   spills across all 51 paged sealed/dyadic PSOs; default-off stays at 30 threshold passes and
-  `page_flags_on = 0`). Multi-head `decision_from_gpu` / `select_step_multihead` track parallel
-  `selected_votes` head occurrence counts, rank `cold_faults` by `Reverse((head_votes, logical))` capped to
+  `page_flags_on = 0`). Multi-head `decision_from_gpu(page_ids, hkv, selected_logical, deferred_packed) -> Result<DualStepDecision>`
+  (called with `pool.hkv()` in `serve/paged/spill.rs`) and `select_step_multihead` fail closed with
+  `Error::InvalidArgument` on `hkv == 0`, `page_ids.len() > 65536`, non-multiple `selected_logical` /
+  `deferred_packed` lengths (`% hkv != 0`), empty `z_scores_per_head`, or `page_ids`/`z_scores` length
+  mismatches (returning an empty decision with unchanged `next_pi = self.pi` when `page_ids`,
+  `selected_logical`, or `k` is empty). Both deduplicate per-head votes before tracking parallel
+  `selected_votes` head occurrence counts (saturating-adding votes and taking `max(logical)` across logical
+  blocks aliasing a physical page), rank `cold_faults` by `Reverse((head_votes, logical))` capped to
   `gpu_pages` (while using uncapped `M_union` for `next_pi`), decode valid `deferred_packed` entries
-  (`e != u32::MAX`, bit 31 clear, `logical < blocks`) into `(logical = e & 0xffff, agree = e >> 16)`,
-  aggregate `(max_agree, votes, logical)` across cold non-faulted blocks, sort descending
-  `Reverse((max_agree, votes, logical))`, and select up to
+  (`e != u32::MAX`, bit 31 clear, `logical < blocks`) into `(logical = e & 0xffff, agree = e >> 16)`
+  (deduplicating per head by `max(agree)`), aggregate `(max_agree, votes, logical)` across cold non-faulted
+  blocks (equivalently `(max_z, votes, logical)` via `f32::total_cmp` in `select_step_multihead`), sort
+  descending `Reverse((max_agree, votes, logical))`, and select up to
   `min(kappa, gpu_pages.saturating_sub(cold_faults.len()))` unique physical pages in descending priority order.
 - **`0-ULP` deterministic step-barrier prefetch & telemetry:** Under `--spill-deterministic` (default `true`),
   async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` run on independent per-slot
