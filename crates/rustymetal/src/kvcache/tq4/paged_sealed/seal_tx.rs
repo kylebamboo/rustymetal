@@ -112,6 +112,15 @@ pub struct RawSealedPage {
     pub is_keqv_shared: bool,
 }
 
+struct SealedPageWrite {
+    layer: usize,
+    page_id: u32,
+    v_width: CodeWidth,
+    ids: Array,
+    k: [Array; 3],
+    v: [Array; 3],
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PagedSealedPageDesc {
     pub dim: usize,
@@ -234,24 +243,44 @@ impl SealedPool {
     }
 
     pub(crate) fn extract_page(&self, layer: usize, page_id: u32) -> Result<RawSealedPage> {
-        let l = self.layers.get(layer)
-            .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds")))?;
-        let pid = page_id as usize;
-        if pid >= l.page_flags.len() {
-            return Err(Error::InvalidArgument(format!("page_id {page_id} out of bounds")));
+        self.extract_pages(&[(layer, page_id)])?.pop()
+            .ok_or_else(|| Error::Internal("missing extracted sealed page".into()))
+    }
+
+    pub(crate) fn extract_pages(&self, reqs: &[(usize, u32)]) -> Result<Vec<RawSealedPage>> {
+        let mut slices = Vec::with_capacity(reqs.len() * 6);
+        for &(layer, page_id) in reqs {
+            let l = self.layers.get(layer)
+                .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds")))?;
+            let pid = page_id as usize;
+            if pid >= l.page_flags.len() {
+                return Err(Error::InvalidArgument(format!("page_id {page_id} out of bounds")));
+            }
+            for plane in l.k.iter().chain(&l.v) {
+                slices.push(plane.try_slice(0, pid, pid + 1)?);
+            }
         }
+        crate::eval(&slices.iter().collect::<Vec<_>>())?;
+        reqs.iter().zip(slices.as_chunks::<6>().0)
+            .map(|(&(layer, page_id), planes)| self.read_page_bits(layer, page_id, planes))
+            .collect()
+    }
+
+    fn read_page_bits(&self, layer: usize, page_id: u32, planes: &[Array]) -> Result<RawSealedPage> {
+        let l = &self.layers[layer];
         let d = self.desc.v_shared_offset;
         let heads = l.k[0].shape()[1];
-        let kq = l.k[0].try_slice(0, pid, pid + 1)?.to_bits()?;
-        let km = l.k[1].try_slice(0, pid, pid + 1)?.to_bits()?;
-        let kmean = l.k[2].try_slice(0, pid, pid + 1)?.to_bits()?;
+        let read = |i: usize| {
+            let a = &planes[i];
+            let storage = a.storage().ok_or_else(|| Error::Internal("evaluated array has no storage".into()))?;
+            storage.read_bits_range(a.dtype(), a.offset(), a.offset() + a.size())
+        };
+        let (kq, km, kmean) = (read(0)?, read(1)?, read(2)?);
         let mut k_plane = Vec::with_capacity(kq.len() * 4 + km.len() * 2 + kmean.len() * 2);
         for w in kq { k_plane.extend_from_slice(&w.to_le_bytes()); }
         for m in km { k_plane.extend_from_slice(&(m as u16).to_le_bytes()); }
         for m in kmean { k_plane.extend_from_slice(&(m as u16).to_le_bytes()); }
-        let vq_raw = l.v[0].try_slice(0, pid, pid + 1)?.to_bits()?;
-        let vm = l.v[1].try_slice(0, pid, pid + 1)?.to_bits()?;
-        let vmean = l.v[2].try_slice(0, pid, pid + 1)?.to_bits()?;
+        let (vq_raw, vm, vmean) = (read(3)?, read(4)?, read(5)?);
         let (v_qs, v_width) = if l.widths[1] == CodeWidth::Four && l.page_v_width_2b(page_id) {
             let blocks = vm.len();
             let mut dense = Vec::with_capacity(blocks * 4);
@@ -275,7 +304,29 @@ impl SealedPool {
     }
 
     pub(crate) fn upload_page(&mut self, layer: usize, page_id: u32, v_width: CodeWidth, payload: &[u8]) -> Result<()> {
-        let l = self.layers.get_mut(layer)
+        let write = self.prepare_upload(layer, page_id, v_width, payload)?;
+        self.apply_uploads(vec![write])
+    }
+
+    pub(crate) fn upload_pages(&mut self, pages: &[(usize, u32, CodeWidth, &[u8])]) -> Result<Vec<bool>> {
+        let mut accepted = Vec::with_capacity(pages.len());
+        let mut writes = Vec::with_capacity(pages.len());
+        for &(layer, page_id, v_width, payload) in pages {
+            match self.prepare_upload(layer, page_id, v_width, payload) {
+                Ok(write) => {
+                    writes.push(write);
+                    accepted.push(true);
+                }
+                Err(Error::InvalidArgument(_)) => accepted.push(false),
+                Err(e) => return Err(e),
+            }
+        }
+        self.apply_uploads(writes)?;
+        Ok(accepted)
+    }
+
+    fn prepare_upload(&self, layer: usize, page_id: u32, v_width: CodeWidth, payload: &[u8]) -> Result<SealedPageWrite> {
+        let l = self.layers.get(layer)
             .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds")))?;
         if (page_id as usize) >= l.page_flags.len() {
             return Err(Error::InvalidArgument(format!("page_id {page_id} out of bounds")));
@@ -333,14 +384,36 @@ impl SealedPool {
             Array::from_bits16(&vm, &[1, h, PAGE_TOKENS, d / BLOCK], Dtype::F16, Device::Gpu)?,
             Array::from_bits16(&vmean, &[1, h, 1, d], Dtype::F16, Device::Gpu)?,
         ];
-        for (p, a) in l.k.iter_mut().zip(k_arrs) {
-            *p = Array::try_paged_kv_write(p, &a, &ids, p.shape()[2], 0)?;
+        Ok(SealedPageWrite { layer, page_id, v_width, ids, k: k_arrs, v: v_arrs })
+    }
+
+    fn apply_uploads(&mut self, writes: Vec<SealedPageWrite>) -> Result<()> {
+        if writes.is_empty() { return Ok(()); }
+        let mut graphs = vec![None; self.layers.len()];
+        for write in &writes {
+            let graph = graphs[write.layer].get_or_insert_with(|| {
+                let l = &self.layers[write.layer];
+                (l.k.clone(), l.v.clone())
+            });
+            for (dst, src) in graph.0.iter_mut().chain(&mut graph.1).zip(write.k.iter().chain(&write.v)) {
+                *dst = Array::try_paged_kv_write(dst, src, &write.ids, dst.shape()[2], 0)?;
+            }
         }
-        for (p, a) in l.v.iter_mut().zip(v_arrs) {
-            *p = Array::try_paged_kv_write(p, &a, &ids, p.shape()[2], 0)?;
+        let mut touched = Vec::new();
+        for (l, graph) in graphs.into_iter().enumerate() {
+            if let Some((k, v)) = graph {
+                (self.layers[l].k, self.layers[l].v) = (k, v);
+                touched.push(l);
+            }
         }
-        crate::eval(&l.k.iter().chain(&l.v).collect::<Vec<_>>())?;
-        l.set_page_v_width_2b(page_id, v_width == CodeWidth::Two)
+        // Keep flags paired with the upload graph even if eval fails and its
+        // idempotent writes have to be retried by the next reader.
+        for write in writes {
+            self.layers[write.layer].set_page_v_width_2b(write.page_id, write.v_width == CodeWidth::Two)?;
+        }
+        self.flush_page_flags()?;
+        let roots = touched.into_iter().flat_map(|l| self.layers[l].k.iter().chain(&self.layers[l].v)).collect::<Vec<_>>();
+        crate::eval(&roots)
     }
 
     pub(crate) fn desc(&self) -> PagedSealedPageDesc {

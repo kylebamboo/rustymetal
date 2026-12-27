@@ -335,6 +335,14 @@ impl PagedKvPool {
             .extract_page(layer, page_id)
     }
 
+    pub fn extract_sealed_pages(&self, reqs: &[(usize, u32)]) -> Result<Vec<super::paged_sealed::seal_tx::RawSealedPage>> {
+        self.sealed.as_ref().ok_or_else(|| Error::Unsupported("sealed paged pool required".into()))?.extract_pages(reqs)
+    }
+
+    pub fn upload_sealed_pages(&mut self, pages: &[(usize, u32, reference::tq4::CodeWidth, &[u8])]) -> Result<Vec<bool>> {
+        self.sealed.as_mut().ok_or_else(|| Error::Unsupported("sealed paged pool required".into()))?.upload_pages(pages)
+    }
+
     pub fn upload_sealed_page(&mut self, layer: usize, page_id: u32, v_width: reference::tq4::CodeWidth, payload: &[u8]) -> Result<()> {
         self.sealed
             .as_mut()

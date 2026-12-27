@@ -1,33 +1,74 @@
-//! Live tiered sealed-page spilling glue for `rustymetal serve --paged-kv`:
-//! builds per-layer GPU LRU routing buffers, spills evicted `(layer, page_id)` payloads via
-//! `SpillArena::spill_page` (with `V4->V2` transcoding), executes async step-barrier prefetch &
-//! stride-aware GPU fault-in upload, and emits real telemetry + Prometheus counters.
+//! Spill sealed pages in batches and stage the next decode step's page-ins off the engine thread.
 
 use super::PagedEngineState;
+use crate::array::State;
 use crate::kvcache::pool::PagedSpillRouteLayer;
-use crate::kvcache::tq4::paged_sealed::{self, lru_dual::DualStepDecision};
+use crate::kvcache::tq4::paged_sealed;
 use crate::kvcache::PagedSeq;
 use crate::serve::ctx_shift::SpillTelemetry;
 use crate::serve::engine::SharedScheduler;
 use crate::serve::radix::ActiveJob;
-use crate::serve::spill_arena::{PagedSpillRuntime, SealedPagePayload};
-use crate::{Array, Device, Result};
+use crate::serve::spill_arena::{
+    PagedSpillRuntime, PendingSpillStep, SealedPagePayload, SpillRouteScratch, SpillStepCounts,
+};
+use crate::{Array, Device, Error, Result};
+use std::sync::Arc;
 
-/// Build per-(slot, layer) GPU LRU routing buffers when spilling & sparse paged KV are active.
+fn refill(array: &mut Array, bits: &[u32]) -> Result<()> {
+    // Only recycle storage after the previous forward and all of its graph readers are gone.
+    if array.ref_count() == 1
+        && let State::Ready(storage) = &mut *array.0.state()
+        && let Some(storage) = Arc::get_mut(storage)
+    {
+        return storage.write(0, bits);
+    }
+    let mut storage = crate::alloc::Storage::alloc(std::mem::size_of_val(bits))?;
+    storage.write(0, bits)?;
+    *array = Array::from_storage(Arc::new(storage), array.dtype(), array.shape(), 0, Device::Gpu)?;
+    Ok(())
+}
+
+impl SpillRouteScratch {
+    fn new(bitmap_words: usize, heads: usize, top_k: usize, kappa: usize) -> Result<Self> {
+        let bitmap = vec![0; bitmap_words];
+        let selected = vec![u32::MAX; heads * top_k];
+        let deferred = vec![u32::MAX; heads * kappa];
+        let route = PagedSpillRouteLayer {
+            kappa,
+            residency_bitmap: Array::from_indices(&bitmap, &[bitmap_words], Device::Gpu)?,
+            lambda_per_layer: Array::from_slice(&[0.0], &[1], Device::Gpu)?,
+            selected_out: Array::from_indices(&selected, &[heads, top_k], Device::Gpu)?,
+            deferred_out: Array::from_indices(&deferred, &[heads, kappa], Device::Gpu)?,
+        };
+        Ok(Self { route, bitmap, selected, deferred })
+    }
+}
+
+fn read_route(array: &Array, into: &mut [u32]) -> Result<()> {
+    let storage = array.storage().ok_or_else(|| Error::Internal("evaluated array has no storage".into()))?;
+    storage.buffer().read(array.offset(), into)?;
+    Ok(())
+}
+
+/// Join each participating slot's previous step before building its next routing inputs.
 pub(crate) fn build_spill_routes(
-    paged: &PagedEngineState,
+    paged: &mut PagedEngineState,
     slot_ids: &[usize],
     seq_lens: &[usize],
     token_counts: &[usize],
     bypass_sparse: &[bool],
     top_k: usize,
 ) -> Result<Option<Vec<Vec<Option<PagedSpillRouteLayer>>>>> {
-    let Some(rt) = paged.spill.as_ref() else { return Ok(None) };
+    let Some(rt) = paged.spill.as_mut() else { return Ok(None) };
+    for (&id, &bypass) in slot_ids.iter().zip(bypass_sparse) {
+        if bypass { rt.cancel_slot_prefetch(id); }
+        else { commit_prefetch(&mut paged.pool, rt, id)?; }
+    }
     if top_k == 0 || !paged.pool.has_sparse_metadata() {
         return Ok(None);
     }
     let layers = paged.pool.layers();
-    let hkv = paged.pool.hkv();
+    let heads = paged.pool.hkv();
     let kappa = rt.cfg.kappa;
     let mut out = Vec::with_capacity(slot_ids.len());
     let mut any = false;
@@ -39,24 +80,34 @@ pub(crate) fn build_spill_routes(
             out.push((0..layers).map(|_| None).collect());
             continue;
         }
-        any = true;
+        let Some(slot) = rt.slots.get(slot_id) else { return Err(Error::Internal("missing spill slot".into())); };
+        let scratch = &mut rt.scratch[slot_id].routes;
+        scratch.resize_with(layers, || None);
         let mut per_layer = Vec::with_capacity(layers);
-        for l in 0..layers {
-            let Some(lru) = rt.slots.get(slot_id).and_then(|sl| sl.layer(l)) else {
+        for (l, entry) in scratch.iter_mut().enumerate() {
+            let Some(lru) = slot.layer(l) else {
                 per_layer.push(None);
                 continue;
             };
-            let bm = lru.residency_bitmap(paged.num_blocks);
-            let residency_bitmap = Array::from_indices(&bm, &[bm.len()], Device::Gpu)?;
-            let lambda_per_layer = Array::from_slice(&[lru.lambda()], &[1], Device::Gpu)?;
-            let selected_out = Array::from_indices(&vec![u32::MAX; hkv * top_k], &[hkv, top_k], Device::Gpu)?;
-            let deferred_out = Array::from_indices(&vec![u32::MAX; hkv * kappa], &[hkv, kappa], Device::Gpu)?;
+            if entry.as_ref().is_none_or(|s| s.route.selected_out.shape() != [heads, top_k]) {
+                *entry = Some(SpillRouteScratch::new(paged.num_blocks.max(1).div_ceil(32), heads, top_k, kappa)?);
+            }
+            let Some(scratch) = entry else { continue };
+            let route = &mut scratch.route;
+            lru.fill_residency_bitmap(&mut scratch.bitmap);
+            refill(&mut route.residency_bitmap, &scratch.bitmap)?;
+            refill(&mut route.lambda_per_layer, &[lru.lambda().to_bits()])?;
+            scratch.selected.fill(u32::MAX);
+            scratch.deferred.fill(u32::MAX);
+            refill(&mut route.selected_out, &scratch.selected)?;
+            refill(&mut route.deferred_out, &scratch.deferred)?;
+            any = true;
             per_layer.push(Some(PagedSpillRouteLayer {
-                residency_bitmap,
-                lambda_per_layer,
                 kappa,
-                selected_out,
-                deferred_out,
+                residency_bitmap: route.residency_bitmap.clone(),
+                lambda_per_layer: route.lambda_per_layer.clone(),
+                selected_out: route.selected_out.clone(),
+                deferred_out: route.deferred_out.clone(),
             }));
         }
         out.push(per_layer);
@@ -64,31 +115,116 @@ pub(crate) fn build_spill_routes(
     Ok(any.then_some(out))
 }
 
-fn spill_evicted_page(
+fn spill_evicted_pages(
     pool: &crate::kvcache::PagedKvPool,
     rt: &PagedSpillRuntime,
     live_pages: &[u32],
-    layer: usize,
-    ev_pid: u32,
-    page_outs: &mut u64,
-    transcoded: &mut u64,
-) {
-    if !live_pages.contains(&ev_pid) {
-        return;
-    }
-    let _pin = rt.pins.pin(layer, ev_pid);
-    let blk_gen = pool.block_generation(ev_pid);
-    if let Ok(raw) = pool.extract_sealed_page(layer, ev_pid) {
-        let payload: SealedPagePayload = raw.into();
-        if let Ok((_, _, did_tr)) = rt.arena.spill_page(layer, ev_pid, blk_gen, &payload) {
-            *page_outs += 1;
-            *transcoded += u64::from(did_tr);
+    evicted: Vec<(usize, u32)>,
+    counts: &mut SpillStepCounts,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let writes: Vec<_> = evicted.into_iter().filter_map(|(layer, pid)| {
+        if !live_pages.contains(&pid) || !seen.insert((layer, pid)) { return None; }
+        let generation = pool.block_generation(pid);
+        (!rt.arena.has_page(layer, pid, generation)).then_some(((layer, pid), generation))
+    }).collect();
+    if writes.is_empty() { return Ok(()); }
+    let reqs: Vec<_> = writes.iter().map(|&(req, _)| req).collect();
+    let _pins: Vec<_> = reqs.iter().map(|&(layer, pid)| rt.pins.pin(layer, pid)).collect();
+    let pages = pool.extract_sealed_pages(&reqs)?;
+    for (((layer, pid), generation), raw) in writes.into_iter().zip(pages) {
+        if let Ok((_, _, transcoded)) = rt.arena.spill_page(layer, pid, generation, &SealedPagePayload::from(raw)) {
+            counts.page_outs += 1;
+            counts.transcoded += u64::from(transcoded);
         }
     }
+    Ok(())
 }
 
-/// Commit real LRU state, spill evicted pages to `SpillArena`, execute async step-barrier
-/// prefetch & stride-aware GPU fault-in upload, and record real telemetry + Prometheus counters.
+fn commit_prefetch(pool: &mut crate::kvcache::PagedKvPool, rt: &mut PagedSpillRuntime, id: usize) -> Result<()> {
+    let Some(scratch) = rt.scratch.get_mut(id) else { return Ok(()); };
+    let Some(step) = scratch.pending.take() else { return Ok(()); };
+    let staged = rt.arena.await_step_barrier(step.step_id);
+    let valid: Vec<_> = staged.iter().filter(|p| {
+        step.page_ids.contains(&p.page_id) && pool.block_generation(p.page_id) == p.generation
+    }).collect();
+    let mut committed = vec![Vec::new(); step.decisions.len()];
+    if !valid.is_empty() {
+        // Worker reads own their slab descriptor. Pin GPU pages only during the
+        // upload, so an idle slot cannot hold another slot's pages pinned.
+        let _pins: Vec<_> = valid.iter().map(|p| rt.pins.pin(p.layer, p.page_id)).collect();
+        let uploads: Vec<_> = valid.iter().map(|p| (p.layer, p.page_id, p.v_width, p.payload.as_slice())).collect();
+        for (page, uploaded) in valid.into_iter().zip(pool.upload_sealed_pages(&uploads)?) {
+            if uploaded {
+                scratch.counts.page_ins += 1;
+                committed[page.layer].push(page.page_id);
+            }
+        }
+    }
+
+    let mut evicted = Vec::new();
+    for (l, (decision, committed)) in step.decisions.into_iter().zip(committed).enumerate() {
+        let Some(lru) = rt.slots[id].layer_mut(l) else { continue };
+        if let Some(dec) = decision {
+            evicted.extend(lru.commit_step_barrier(&step.page_ids, &dec, &committed).into_iter().map(|pid| (l, pid)));
+        } else {
+            for pid in committed {
+                evicted.extend(lru.insert_resident(pid).into_iter().map(|pid| (l, pid)));
+            }
+        }
+    }
+    let mut counts = std::mem::take(&mut rt.scratch[id].counts);
+    let spilled = spill_evicted_pages(pool, rt, &step.page_ids, evicted, &mut counts);
+    rt.scratch[id].counts = counts;
+    spilled
+}
+
+fn dispatch_next_step(
+    pool: &crate::kvcache::PagedKvPool,
+    rt: &mut PagedSpillRuntime,
+    id: usize,
+    page_ids: &[u32],
+    route_layers: Option<&[Option<PagedSpillRouteLayer>]>,
+) -> Result<()> {
+    let num_layers = pool.layers();
+    let mut decisions = vec![None; num_layers];
+    let mut reqs = Vec::new();
+    let mut any_gpu_route = false;
+    if let Some(layers) = route_layers {
+        let roots: Vec<_> = layers.iter().flatten().flat_map(|r| [&r.selected_out, &r.deferred_out]).collect();
+        crate::eval(&roots)?;
+        for (l, rl) in layers.iter().enumerate().take(num_layers) {
+            let (Some(route), Some(lru), Some(scratch)) =
+                (rl, rt.slots[id].layer(l), rt.scratch[id].routes.get_mut(l).and_then(Option::as_mut))
+            else { continue };
+            read_route(&route.selected_out, &mut scratch.selected)?;
+            if scratch.selected.iter().all(|&p| p == u32::MAX) { continue; }
+            read_route(&route.deferred_out, &mut scratch.deferred)?;
+            any_gpu_route = true;
+            let dec = lru.decision_from_gpu(page_ids, &scratch.selected, &scratch.deferred);
+            reqs.extend(dec.cold_faults.iter().chain(&dec.deferred_prefetch)
+                .map(|&pid| (l, pid, pool.block_generation(pid))));
+            decisions[l] = Some(dec);
+        }
+    }
+    if !any_gpu_route {
+        for l in 0..num_layers {
+            let Some(lru) = rt.slots[id].layer(l) else { continue };
+            reqs.extend(page_ids.iter().copied().filter(|&pid| !lru.is_resident(pid))
+                .map(|pid| (l, pid, pool.block_generation(pid)))
+                .filter(|&(l, pid, generation)| rt.arena.has_page(l, pid, generation))
+                .take(rt.cfg.kappa));
+        }
+    }
+    rt.step_id = rt.step_id.wrapping_add(1);
+    rt.arena.dispatch_prefetch(rt.step_id, reqs);
+    rt.scratch[id].pending = Some(PendingSpillStep {
+        step_id: rt.step_id, page_ids: page_ids.to_vec(), decisions,
+    });
+    Ok(())
+}
+
+/// Record completed page movements and queue reads for the next decode step.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::serve) fn commit_paged_spill_step(
     paged: &mut PagedEngineState,
@@ -100,120 +236,35 @@ pub(in crate::serve) fn commit_paged_spill_step(
     act: &ActiveJob,
     sched: &SharedScheduler,
 ) {
-    if act.job.cache.escalate_exact {
-        return;
-    }
+    if act.job.cache.escalate_exact { return; }
     let Some(rt) = paged.spill.as_mut() else { return };
+    let Some(slot) = rt.slots.get_mut(slot_id) else { return };
     let total_blocks = paged_sealed::complete(seq.len());
-    if slot_id >= rt.slots.len() {
-        return;
-    }
-    if total_blocks == 0 {
-        rt.slots[slot_id].retain_pages(&[]);
-        return;
-    }
     let page_ids = &seq.blocks()[..total_blocks.min(seq.blocks().len())];
+    if page_ids.is_empty() {
+        slot.retain_pages(&[]);
+        return;
+    }
     let num_layers = paged.pool.layers();
-    rt.step_id = rt.step_id.wrapping_add(1);
-    let step_id = rt.step_id;
-    let (mut page_ins, mut page_outs, mut transcoded) = (0u64, 0u64, 0u64);
-
-    // 1. Prune orphaned resident IDs, insert newly sealed pages, and spill evicted excess pages.
+    let mut evicted = Vec::new();
     for l in 0..num_layers {
-        let mut evicted_all = Vec::new();
-        if let Some(lru) = rt.slots[slot_id].layer_mut(l) {
+        if let Some(lru) = slot.layer_mut(l) {
             lru.retain_pages(page_ids);
             for &pid in page_ids {
                 let blk_gen = paged.pool.block_generation(pid);
                 if !lru.is_resident(pid) && !rt.arena.has_page(l, pid, blk_gen) {
-                    evicted_all.extend(lru.insert_resident(pid));
+                    evicted.extend(lru.insert_resident(pid).into_iter().map(|ev_pid| (l, ev_pid)));
                 }
             }
         }
-        for ev_pid in evicted_all {
-            spill_evicted_page(&paged.pool, rt, page_ids, l, ev_pid, &mut page_outs, &mut transcoded);
-        }
     }
-
-    // 2. Decode step: collect GPU LRU routing decisions or dense cold-page prefetches, await step barrier.
+    let mut counts = std::mem::take(&mut rt.scratch[slot_id].counts);
+    let _ = spill_evicted_pages(&paged.pool, rt, page_ids, evicted, &mut counts);
     if !is_prefill {
-        let mut decisions: Vec<Option<DualStepDecision>> = vec![None; num_layers];
-        let mut prefetch_reqs: Vec<(usize, u32, u32)> = Vec::new();
-        let mut pin_guards = Vec::new();
-        let mut any_gpu_route = false;
-
-        if let Some(layers) = route_layers {
-            for (l, rl_opt) in layers.iter().enumerate().take(num_layers) {
-                let Some(rl) = rl_opt else { continue };
-                let Ok(sel_bits) = rl.selected_out.to_bits() else { continue };
-                if !sel_bits.iter().any(|&x| x != u32::MAX) {
-                    continue;
-                }
-                any_gpu_route = true;
-                let def_bits = rl.deferred_out.to_bits().unwrap_or_default();
-                let Some(lru) = rt.slots[slot_id].layer(l) else { continue };
-                let dec = lru.decision_from_gpu(page_ids, &sel_bits, &def_bits);
-                for &pid in dec.cold_faults.iter().chain(&dec.deferred_prefetch) {
-                    pin_guards.push(rt.pins.pin(l, pid));
-                    prefetch_reqs.push((l, pid, paged.pool.block_generation(pid)));
-                }
-                decisions[l] = Some(dec);
-            }
-        }
-
-        if !any_gpu_route {
-            let kappa = rt.cfg.kappa;
-            for l in 0..num_layers {
-                let Some(lru) = rt.slots[slot_id].layer(l) else { continue };
-                let mut picked = 0usize;
-                for &pid in page_ids {
-                    let blk_gen = paged.pool.block_generation(pid);
-                    if !lru.is_resident(pid) && rt.arena.has_page(l, pid, blk_gen) {
-                        pin_guards.push(rt.pins.pin(l, pid));
-                        prefetch_reqs.push((l, pid, blk_gen));
-                        picked += 1;
-                        if picked == kappa {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        rt.arena.dispatch_prefetch(step_id, prefetch_reqs);
-        let staged = rt.arena.await_step_barrier(step_id);
-        let mut committed_by_layer: Vec<Vec<u32>> = vec![Vec::new(); num_layers];
-        for st in staged {
-            if st.layer < num_layers
-                && paged.pool.upload_sealed_page(st.layer, st.page_id, st.v_width, &st.payload).is_ok()
-            {
-                page_ins += 1;
-                committed_by_layer[st.layer].push(st.page_id);
-            }
-        }
-        drop(pin_guards);
-
-        for (l, dec_opt) in decisions.into_iter().enumerate() {
-            let mut evicted_all = Vec::new();
-            if let Some(dec) = dec_opt {
-                if let Some(lru) = rt.slots[slot_id].layer_mut(l) {
-                    evicted_all.extend(lru.commit_step_barrier(page_ids, &dec, &committed_by_layer[l]));
-                }
-            } else if !committed_by_layer[l].is_empty()
-                && let Some(lru) = rt.slots[slot_id].layer_mut(l)
-            {
-                for &pid in &committed_by_layer[l] {
-                    evicted_all.extend(lru.insert_resident(pid));
-                }
-            }
-            for ev_pid in evicted_all {
-                spill_evicted_page(&paged.pool, rt, page_ids, l, ev_pid, &mut page_outs, &mut transcoded);
-            }
-        }
-        let _ = paged.pool.flush_sealed_page_flags();
+        let _ = dispatch_next_step(&paged.pool, rt, slot_id, page_ids, route_layers);
     }
 
-    // 3. Emit real telemetry & Prometheus counters when spilling occurred or arena holds live bytes.
+    let SpillStepCounts { page_ins, page_outs, transcoded } = counts;
     let live_bytes = rt.arena.live_bytes();
     if page_ins > 0 || page_outs > 0 || live_bytes > 0 {
         let res_count = rt.slots[slot_id]

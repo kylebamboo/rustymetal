@@ -1,6 +1,7 @@
 //! `rustymetal serve` help text and small argument / path helpers.
 
 use std::path::Path;
+use rustymetal::serve::spill_arena::{serve_spilling_router, with_interrupt_shutdown};
 
 pub const HELP: &str = "\
 rustymetal serve — zero-crate OpenAI-compatible multi-slot HTTP server (safetensors dir or .gguf)
@@ -575,7 +576,16 @@ pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rusty
             rustymetal::mtp::sidecar::SidecarDraftHead::recognizes(path).unwrap_or(false)
         })
     });
-    match rustymetal::serve::serve_router_blocking(cfg, models) {
+    let result = if models.iter().any(|m| m.serve.persist.kv_spill.enabled()) {
+        rustymetal::gguf_write::install_interrupt_handler();
+        with_interrupt_shutdown(
+            |ready| serve_spilling_router(cfg, models, ready),
+            rustymetal::serve::RouterShutdownHandle::shutdown,
+        ).and_then(|(_, result)| result)
+    } else {
+        rustymetal::serve::serve_router_blocking(cfg, models)
+    };
+    match result {
         Err(e) if sidecar => {
             eprintln!("{e}");
             std::process::exit(2);
@@ -672,7 +682,16 @@ pub(super) fn run_single_server(
     tok: &rustymetal::tokenizer::Tokenizer, cfg: rustymetal::serve::ServeConfig,
 ) -> rustymetal::Result<()> {
     let sidecar = cfg.draft_head.is_some();
-    match rustymetal::serve::serve_with_listener_spec(listener, model, draft, tok, cfg, None) {
+    let result = if cfg.persist.kv_spill.enabled() {
+        rustymetal::gguf_write::install_interrupt_handler();
+        with_interrupt_shutdown(
+            |ready| rustymetal::serve::serve_with_listener_spec(listener, model, draft, tok, cfg, Some(ready)),
+            rustymetal::serve::ShutdownHandle::shutdown,
+        )
+    } else {
+        rustymetal::serve::serve_with_listener_spec(listener, model, draft, tok, cfg, None)
+    };
+    match result {
         Err(e) if sidecar => {
             eprintln!("{e}");
             std::process::exit(2);

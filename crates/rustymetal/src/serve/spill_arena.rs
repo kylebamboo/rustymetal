@@ -2,21 +2,23 @@
 //! zero-re-rotation `SealedTq4 -> TqK4V2` transcoding, deterministic step-barrier async prefetch,
 //! and `X-RustyMetal-Kv-Spill` request telemetry (`docs/fp-contract/kvcache.md`).
 
-use crate::kvcache::tq4::paged_sealed::lru_dual::{DEFAULT_KAPPA, DualLruConfig, PagePinTable, SeqDualLru};
+use crate::kvcache::tq4::paged_sealed::lru_dual::{DEFAULT_KAPPA, DualLruConfig, DualStepDecision, PagePinTable, SeqDualLru};
 use crate::kvcache::tq4::paged_sealed::seal_tx::RawSealedPage;
 use crate::{Error, Result};
 use reference::fp::{CANONICAL_NAN_F16, f16_to_f32, f32_to_f16};
 use reference::ops::{add, div, mul};
 use reference::tq4::{CodeWidth, QS_WORDS_PER_BLOCK, lut_c};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const SLAB_ALIGN_BYTES: usize = 1024 * 1024;
+pub const SLAB_FILE_BYTES: usize = 16 * SLAB_ALIGN_BYTES;
+pub const MAX_OPEN_SLAB_FDS: usize = 32;
 const RECORD_MAGIC: u32 = 0x5258_5350;
 const RECORD_HDR_BYTES: usize = 16;
 const T2_THRESH_BITS: u32 = 0x3df9_de36;
@@ -177,61 +179,105 @@ pub fn transcode_v4_to_v2(page: &SealedPagePayload) -> Result<SealedPagePayload>
 
 #[derive(Clone, Debug)]
 pub struct StagedPage { pub layer: usize, pub page_id: u32, pub generation: u32, pub v_width: CodeWidth, pub payload: Vec<u8> }
-struct SlabFile { path: PathBuf, file: Arc<File>, cursor: usize, live_entries: usize }
+struct SlabFile { path: PathBuf, file: Option<Arc<File>>, cursor: usize, live_entries: usize }
 enum Location { Host(Box<[u8]>), Nvme { slab_id: u64, offset: u64, len: usize } }
 struct Entry { generation: u32, v_width: CodeWidth, loc: Location }
 struct PrefetchJob { step_id: u64, reqs: Vec<(usize, u32, u32)> }
 enum ReadPlan { Host(CodeWidth, Vec<u8>), Nvme(CodeWidth, Arc<File>, u64, usize) }
 #[derive(Default)]
-struct StagingState { completed_steps: HashMap<u64, Vec<StagedPage>>, in_flight: HashMap<u64, usize>, retired_step: Option<u64> }
+struct StagingState { completed_steps: HashMap<u64, Vec<StagedPage>>, in_flight: HashMap<u64, usize>, cancelled: HashSet<u64> }
 
 struct ArenaInner {
     arena_id: u64, spill_dir: Option<PathBuf>, transcode_v2b: bool, deterministic: bool,
     entries: HashMap<(usize, u32), Entry>, generations: HashMap<u32, u32>,
     slabs: HashMap<u64, SlabFile>, active_slab: Option<u64>, next_slab_id: u64, live_bytes: usize,
+    open_fds: VecDeque<u64>, retired_fds: Vec<Weak<File>>,
+    slab_file_bytes: usize,
 }
 
 impl ArenaInner {
     fn reclaim_slab(&mut self, slab_id: u64) {
         if self.active_slab == Some(slab_id) { self.active_slab = None; }
-        if let Some(s) = self.slabs.remove(&slab_id) { drop(s.file); let _ = std::fs::remove_file(&s.path); }
-    }
-    fn open_new_slab(&mut self) -> Result<u64> {
-        if let Some(prev) = self.active_slab && self.slabs.get(&prev).is_some_and(|s| s.live_entries == 0) {
-            self.reclaim_slab(prev);
+        if let Some(s) = self.slabs.remove(&slab_id) {
+            self.open_fds.retain(|&id| id != slab_id);
+            if let Some(file) = s.file && Arc::strong_count(&file) > 1 {
+                self.retired_fds.push(Arc::downgrade(&file));
+            }
+            let _ = std::fs::remove_file(&s.path);
         }
+    }
+
+    fn slab_fd(&mut self, id: u64, create: bool) -> Result<Arc<File>> {
+        self.retired_fds.retain(|file| file.strong_count() > 0);
+        if self.slabs.get(&id).is_some_and(|s| s.file.is_none()) {
+            if self.open_fds.len() + self.retired_fds.len() == MAX_OPEN_SLAB_FDS {
+                // One reader and one writer can lease descriptors at a time.
+                let lru = self.open_fds.iter().copied().find(|id| {
+                    self.slabs.get(id).and_then(|s| s.file.as_ref())
+                        .is_some_and(|f| Arc::strong_count(f) == 1)
+                }).ok_or_else(|| Error::Internal("kv spill descriptor cache exhausted".into()))?;
+                self.open_fds.retain(|&id| id != lru);
+                if let Some(s) = self.slabs.get_mut(&lru) { s.file = None; }
+            }
+            let s = self.slabs.get_mut(&id).ok_or_else(|| Error::Internal("missing active slab".into()))?;
+            let file = OpenOptions::new().read(true).write(true).create_new(create).open(&s.path)
+                .map_err(|e| Error::Io(format!("create slab {}: {e}", s.path.display())))?;
+            let _ = kernels::metal::sys::set_file_nocache(&file, true);
+            s.file = Some(Arc::new(file));
+        }
+        let file = self.slabs.get(&id).and_then(|s| s.file.clone())
+            .ok_or_else(|| Error::Internal("missing active slab".into()))?;
+        self.open_fds.retain(|&open| open != id);
+        self.open_fds.push_back(id);
+        Ok(file)
+    }
+
+    fn open_new_slab(&mut self) -> Result<u64> {
         let dir = self.spill_dir.as_ref().ok_or_else(|| Error::Internal("missing spill_dir".into()))?;
         std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("kv spill dir {}: {e}", dir.display())))?;
         let id = self.next_slab_id;
         self.next_slab_id = self.next_slab_id.wrapping_add(1);
         let path = dir.join(format!("kv_spill_slab_p{}_a{}_{id:06}.bin", std::process::id(), self.arena_id));
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)
-            .map_err(|e| Error::Io(format!("create slab {}: {e}", path.display())))?;
-        let _ = kernels::metal::sys::set_file_nocache(&file, true);
-        self.slabs.insert(id, SlabFile { path, file: Arc::new(file), cursor: 0, live_entries: 0 });
+        self.slabs.insert(id, SlabFile { path, file: None, cursor: 0, live_entries: 0 });
+        if let Err(e) = self.slab_fd(id, true) {
+            self.slabs.remove(&id);
+            return Err(e);
+        }
         self.active_slab = Some(id);
         Ok(id)
     }
+
+    fn release_record(&mut self, slab_id: u64) {
+        if let Some(s) = self.slabs.get_mut(&slab_id) {
+            s.live_entries -= 1;
+            if s.live_entries == 0 { self.reclaim_slab(slab_id); }
+        }
+    }
+
     fn remove_entry(&mut self, key: (usize, u32)) {
         let Some(old) = self.entries.remove(&key) else { return };
         match old.loc {
             Location::Host(b) => self.live_bytes = self.live_bytes.saturating_sub(b.len()),
             Location::Nvme { slab_id, len, .. } => {
                 self.live_bytes = self.live_bytes.saturating_sub(len);
-                let empty = self.slabs.get_mut(&slab_id).is_some_and(|s| { s.live_entries = s.live_entries.saturating_sub(1); s.live_entries == 0 });
-                if empty { self.reclaim_slab(slab_id); }
+                self.release_record(slab_id);
             }
         }
     }
-    fn plan_read(&self, layer: usize, page_id: u32, expected_gen: u32) -> Option<ReadPlan> {
+
+    fn plan_read(&mut self, layer: usize, page_id: u32, expected_gen: u32) -> Option<ReadPlan> {
         if self.generations.get(&page_id).copied().unwrap_or(0) != expected_gen { return None; }
         let e = self.entries.get(&(layer, page_id))?;
         if e.generation != expected_gen { return None; }
-        match &e.loc {
-            Location::Host(buf) => Some(ReadPlan::Host(e.v_width, buf.to_vec())),
-            Location::Nvme { slab_id, offset, len } => Some(ReadPlan::Nvme(e.v_width, Arc::clone(&self.slabs.get(slab_id)?.file), *offset, *len)),
+        let vw = e.v_width;
+        match e.loc {
+            Location::Host(ref buf) => Some(ReadPlan::Host(vw, buf.to_vec())),
+            Location::Nvme { slab_id, offset, len } => {
+                Some(ReadPlan::Nvme(vw, self.slab_fd(slab_id, false).ok()?, offset, len))
+            }
         }
     }
+
     fn invalidate_page(&mut self, page_id: u32) -> u32 {
         let g = self.generations.entry(page_id).or_insert(0);
         *g = g.wrapping_add(1);
@@ -241,7 +287,8 @@ impl ArenaInner {
     }
 }
 
-fn execute_read_plan(inner: &Mutex<ArenaInner>, layer: usize, page_id: u32, expected_gen: u32) -> Option<StagedPage> {
+fn execute_read_plan(inner: &Mutex<ArenaInner>, read_gate: &Mutex<()>, layer: usize, page_id: u32, expected_gen: u32) -> Option<StagedPage> {
+    let _reader = read_gate.lock().unwrap_or_else(|e| e.into_inner());
     let plan = inner.lock().unwrap_or_else(|e| e.into_inner()).plan_read(layer, page_id, expected_gen)?;
     let (v_width, payload) = match plan {
         ReadPlan::Host(vw, buf) => (vw, buf),
@@ -252,15 +299,17 @@ fn execute_read_plan(inner: &Mutex<ArenaInner>, layer: usize, page_id: u32, expe
             let pid = u32::from_le_bytes(raw[4..8].try_into().ok()?);
             let rec_gen = u32::from_le_bytes(raw[8..12].try_into().ok()?);
             if magic != RECORD_MAGIC || pid != page_id || rec_gen != expected_gen || raw[12] != vw as u8 { return None; }
-            if inner.lock().unwrap_or_else(|e| e.into_inner()).generations.get(&page_id).copied().unwrap_or(0) != expected_gen { return None; }
             (vw, raw[RECORD_HDR_BYTES..].to_vec())
         }
     };
-    Some(StagedPage { layer, page_id, generation: expected_gen, v_width, payload })
+    let generation = inner.lock().unwrap_or_else(|e| e.into_inner()).generations.get(&page_id).copied().unwrap_or(0);
+    (generation == expected_gen).then_some(StagedPage { layer, page_id, generation, v_width, payload })
 }
 
 pub struct SpillArena {
     inner: Arc<Mutex<ArenaInner>>,
+    read_gate: Arc<Mutex<()>>,
+    write_gate: Mutex<()>,
     staging: Arc<(Mutex<StagingState>, Condvar)>,
     tx: Option<mpsc::Sender<PrefetchJob>>,
     worker: Option<JoinHandle<()>>,
@@ -269,46 +318,63 @@ pub struct SpillArena {
 
 impl SpillArena {
     pub fn new(cfg: &KvSpillConfig) -> Result<Self> {
+        Self::with_slab_capacity(cfg, SLAB_FILE_BYTES)
+    }
+
+    #[doc(hidden)]
+    pub fn with_slab_capacity(cfg: &KvSpillConfig, slab_file_bytes: usize) -> Result<Self> {
         let inner = Arc::new(Mutex::new(ArenaInner {
             arena_id: NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed),
             spill_dir: cfg.spill_dir.clone(), transcode_v2b: cfg.transcode_v2b, deterministic: cfg.deterministic,
             entries: HashMap::new(), generations: HashMap::new(), slabs: HashMap::new(),
-            active_slab: None, next_slab_id: 1, live_bytes: 0,
+            active_slab: None, next_slab_id: 1, live_bytes: 0, slab_file_bytes,
+            open_fds: VecDeque::new(), retired_fds: Vec::new(),
         }));
         let staging = Arc::new((Mutex::new(StagingState::default()), Condvar::new()));
         let test_jitter_us = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel::<PrefetchJob>();
+        let read_gate = Arc::new(Mutex::new(()));
+        let worker_read_gate = Arc::clone(&read_gate);
         let (wi, ws, wj) = (Arc::clone(&inner), Arc::clone(&staging), Arc::clone(&test_jitter_us));
         let worker = std::thread::Builder::new().name("rmx-kv-spill".into()).spawn(move || {
             let mut rng = 0x9e37_79b9_7f4a_7c15u64;
             while let Ok(job) = rx.recv() {
                 let mut out = Vec::with_capacity(job.reqs.len());
                 for (layer, pid, expected_gen) in job.reqs {
+                    if ws.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled.contains(&job.step_id) {
+                        break;
+                    }
                     let max_us = wj.load(Ordering::Relaxed);
                     if max_us > 0 {
                         rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
                         std::thread::sleep(Duration::from_micros(rng % (max_us + 1)));
                     }
-                    if let Some(staged) = execute_read_plan(&wi, layer, pid, expected_gen) { out.push(staged); }
+                    if let Some(staged) = execute_read_plan(&wi, &worker_read_gate, layer, pid, expected_gen) { out.push(staged); }
                 }
                 let (lock, cv) = &*ws;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if st.retired_step.is_none_or(|r| job.step_id > r) {
+                if !st.cancelled.contains(&job.step_id) {
                     st.completed_steps.entry(job.step_id).or_default().extend(out);
                 }
                 if let Some(rem) = st.in_flight.get_mut(&job.step_id) {
                     *rem = rem.saturating_sub(1);
-                    if *rem == 0 { st.in_flight.remove(&job.step_id); }
+                    if *rem == 0 { st.in_flight.remove(&job.step_id); st.cancelled.remove(&job.step_id); }
                 }
                 cv.notify_all();
             }
         }).map_err(|e| Error::Io(format!("spawn kv spill worker: {e}")))?;
-        Ok(Self { inner, staging, tx: Some(tx), worker: Some(worker), test_jitter_us })
+        Ok(Self { inner, read_gate, write_gate: Mutex::new(()), staging, tx: Some(tx), worker: Some(worker), test_jitter_us })
     }
 
     pub fn set_test_jitter_us(&self, max_us: u64) { self.test_jitter_us.store(max_us, Ordering::Relaxed); }
     pub fn live_bytes(&self) -> usize { self.inner.lock().unwrap_or_else(|e| e.into_inner()).live_bytes }
     pub fn slab_count(&self) -> usize { self.inner.lock().unwrap_or_else(|e| e.into_inner()).slabs.len() }
+    pub fn open_fd_count(&self) -> usize {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.retired_fds.retain(|file| file.strong_count() > 0);
+        st.open_fds.len() + st.retired_fds.len()
+    }
+
     pub fn generation(&self, page_id: u32) -> u32 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).generations.get(&page_id).copied().unwrap_or(0) }
     pub fn has_page(&self, layer: usize, page_id: u32, expected_gen: u32) -> bool {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -325,7 +391,12 @@ impl SpillArena {
         let stored = if can_transcode { transcode_v4_to_v2(payload)? } else { payload.clone() };
         let bytes = stored.serialize();
         let len = bytes.len();
+        let _writer = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let need = RECORD_HDR_BYTES + len;
+        if st.spill_dir.is_some() && need > st.slab_file_bytes {
+            return Err(Error::InvalidArgument("kv spill record exceeds slab file capacity".into()));
+        }
         let prev_gen = *st.generations.entry(page_id).or_insert(generation);
         if generation < prev_gen { return Err(Error::InvalidArgument("stale page generation rejected on spill".into())); }
         if generation > prev_gen {
@@ -333,37 +404,47 @@ impl SpillArena {
             let stale: Vec<_> = st.entries.iter().filter(|&(&(_, p), e)| p == page_id && e.generation < generation).map(|(&k, _)| k).collect();
             for k in stale { st.remove_entry(k); }
         }
-        st.remove_entry((layer, page_id));
         let loc = if st.spill_dir.is_some() {
-            let need = RECORD_HDR_BYTES + len;
             let slab_id = match st.active_slab {
-                Some(id) if st.slabs.get(&id).is_some_and(|s| s.cursor + need <= SLAB_ALIGN_BYTES) => id,
+                Some(id) if st.slabs.get(&id).is_some_and(|s| s.cursor + need <= st.slab_file_bytes) => id,
                 _ => st.open_new_slab()?,
             };
-            let (file, off) = {
-                let s = st.slabs.get(&slab_id).ok_or_else(|| Error::Internal("missing active slab".into()))?;
-                (Arc::clone(&s.file), s.cursor as u64)
-            };
+            let file = st.slab_fd(slab_id, false)?;
+            let s = st.slabs.get_mut(&slab_id).ok_or_else(|| Error::Internal("missing active slab".into()))?;
+            let off = s.cursor as u64;
+            s.cursor += need;
+            s.live_entries += 1; // Reserve the record across pwrite, including concurrent invalidation.
+            drop(st);
             let mut rec = Vec::with_capacity(need);
             rec.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
             rec.extend_from_slice(&page_id.to_le_bytes());
             rec.extend_from_slice(&generation.to_le_bytes());
             rec.extend_from_slice(&[stored.v_width as u8, 0, 0, 0]);
             rec.extend_from_slice(&bytes);
-            if let Err(e) = io_at(&file, off, &mut rec, true) {
-                if st.slabs.get(&slab_id).is_some_and(|s| s.live_entries == 0) { st.reclaim_slab(slab_id); }
+            let write_result = io_at(&file, off, &mut rec, true);
+            drop(file);
+            st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let committed = write_result.and_then(|()| {
+                if st.generations.get(&page_id).copied() != Some(generation) {
+                    return Err(Error::InvalidArgument("stale page generation rejected on spill".into()));
+                }
+                Ok(())
+            });
+            if let Err(e) = committed {
+                if let Some(s) = st.slabs.get_mut(&slab_id) { s.cursor = off as usize; }
+                st.release_record(slab_id);
                 return Err(e);
             }
-            if let Some(s) = st.slabs.get_mut(&slab_id) { s.cursor += need; s.live_entries += 1; }
             Location::Nvme { slab_id, offset: off, len }
         } else { Location::Host(bytes.into_boxed_slice()) };
+        st.remove_entry((layer, page_id));
         st.live_bytes = st.live_bytes.saturating_add(len);
         st.entries.insert((layer, page_id), Entry { generation, v_width: stored.v_width, loc });
         Ok((stored.v_width, len, can_transcode))
     }
 
     pub fn read_page(&self, layer: usize, page_id: u32, expected_gen: u32) -> Option<StagedPage> {
-        execute_read_plan(&self.inner, layer, page_id, expected_gen)
+        execute_read_plan(&self.inner, &self.read_gate, layer, page_id, expected_gen)
     }
     pub fn invalidate_page(&self, page_id: u32) -> u32 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).invalidate_page(page_id) }
 
@@ -388,18 +469,28 @@ impl SpillArena {
         let (lock, cv) = &*self.staging;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         while deterministic && st.in_flight.contains_key(&step_id) { st = cv.wait(st).unwrap_or_else(|e| e.into_inner()); }
-        st.retired_step = Some(st.retired_step.map_or(step_id, |r| r.max(step_id)));
+        if st.in_flight.contains_key(&step_id) { st.cancelled.insert(step_id); }
         let mut pages = st.completed_steps.remove(&step_id).unwrap_or_default();
-        st.completed_steps.retain(|&k, _| k > step_id);
         drop(st);
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         pages.retain(|p| inner.generations.get(&p.page_id).copied().unwrap_or(0) == p.generation);
         pages
     }
+    pub(crate) fn cancel_prefetch(&self, step_id: u64) {
+        let mut st = self.staging.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.completed_steps.remove(&step_id);
+        if st.in_flight.contains_key(&step_id) { st.cancelled.insert(step_id); }
+    }
+
 }
 
 impl Drop for SpillArena {
     fn drop(&mut self) {
+        {
+            let mut st = self.staging.0.lock().unwrap_or_else(|e| e.into_inner());
+            let StagingState { in_flight, cancelled, .. } = &mut *st;
+            cancelled.extend(in_flight.keys().copied());
+        }
         self.tx.take();
         if let Some(h) = self.worker.take() { let _ = h.join(); }
         let slabs: Vec<_> = self.inner.lock().unwrap_or_else(|e| e.into_inner()).slabs.drain().map(|(_, s)| s).collect();
@@ -407,16 +498,75 @@ impl Drop for SpillArena {
     }
 }
 
-pub struct PagedSpillRuntime { pub arena: SpillArena, pub cfg: KvSpillConfig, pub pins: PagePinTable, pub slots: Vec<SeqDualLru>, pub step_id: u64 }
+pub(crate) struct PendingSpillStep {
+    pub step_id: u64,
+    pub page_ids: Vec<u32>,
+    pub decisions: Vec<Option<DualStepDecision>>,
+}
+
+#[derive(Default)]
+pub(crate) struct SpillStepCounts {
+    pub page_ins: u64,
+    pub page_outs: u64,
+    pub transcoded: u64,
+}
+
+pub(crate) struct SpillRouteScratch {
+    pub route: crate::kvcache::pool::PagedSpillRouteLayer,
+    pub bitmap: Vec<u32>,
+    pub selected: Vec<u32>,
+    pub deferred: Vec<u32>,
+}
+
+#[derive(Default)]
+pub(crate) struct SpillSlotScratch {
+    pub pending: Option<PendingSpillStep>,
+    pub counts: SpillStepCounts,
+    pub routes: Vec<Option<SpillRouteScratch>>,
+}
+
+pub struct PagedSpillRuntime {
+    pub arena: SpillArena,
+    pub cfg: KvSpillConfig,
+    pub pins: PagePinTable,
+    pub slots: Vec<SeqDualLru>,
+    pub step_id: u64,
+    pub(crate) scratch: Vec<SpillSlotScratch>,
+}
+
 impl PagedSpillRuntime {
     pub fn new(num_slots: usize, num_layers: usize, cfg: KvSpillConfig) -> Result<Self> {
         let arena = SpillArena::new(&cfg)?;
         let pins = PagePinTable::default();
         let lru = DualLruConfig { gpu_pages: cfg.gpu_pages.unwrap_or(64).max(1), kappa: cfg.kappa, deterministic: cfg.deterministic, ..DualLruConfig::default() };
         let slots = (0..num_slots).map(|_| SeqDualLru::new_with_pins(num_layers, lru, pins.clone())).collect::<Result<Vec<_>>>()?;
-        Ok(Self { arena, cfg, pins, slots, step_id: 0 })
+        let scratch = (0..num_slots).map(|_| SpillSlotScratch::default()).collect();
+        Ok(Self { arena, cfg, pins, slots, step_id: 0, scratch })
     }
-    pub fn reset_slot(&mut self, slot_id: usize) { if let Some(s) = self.slots.get_mut(slot_id) { s.reset_all(); } }
+
+    pub(crate) fn cancel_slot_prefetch(&mut self, slot_id: usize) {
+        if let Some(scratch) = self.scratch.get_mut(slot_id)
+            && let Some(pending) = scratch.pending.take()
+        {
+            self.arena.cancel_prefetch(pending.step_id);
+        }
+    }
+
+    pub fn reset_slot(&mut self, slot_id: usize) {
+        self.cancel_slot_prefetch(slot_id);
+        if let Some(s) = self.slots.get_mut(slot_id) {
+            s.reset_all();
+            self.scratch[slot_id].counts = SpillStepCounts::default();
+        }
+    }
+
+    pub fn truncate_stateless(&mut self, slot_id: usize, live: &[u32]) {
+        self.cancel_slot_prefetch(slot_id);
+        if let Some(slot) = self.slots.get_mut(slot_id) {
+            slot.retain_pages(live);
+            slot.reset_pi();
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -432,4 +582,51 @@ fn io_at(file: &File, mut offset: u64, mut buf: &mut [u8], write: bool) -> Resul
         }
     }
     Ok(())
+}
+
+#[doc(hidden)]
+pub fn with_interrupt_shutdown<T: Send>(
+    run: impl FnOnce(std::sync::mpsc::Sender<T>) -> Result<(T, Result<()>)>,
+    shutdown: impl FnOnce(&T) + Send,
+) -> Result<(T, Result<()>)> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = channel();
+        let (stop_tx, stop_rx) = channel::<()>();
+        scope.spawn(move || {
+            if let Ok(handle) = ready_rx.recv() {
+                while !kernels::metal::sys::interrupt_requested() {
+                    if stop_rx.recv_timeout(Duration::from_millis(20)) != Err(RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                }
+                shutdown(&handle);
+            }
+        });
+        let result = run(ready_tx);
+        drop(stop_tx);
+        result
+    })
+}
+
+// Bind and report the same listener as the regular blocking router entry point,
+// while exposing its shutdown handle to the CLI's signal watcher.
+#[doc(hidden)]
+pub fn serve_spilling_router(
+    cfg: super::RouterConfig, models: Vec<super::ModelEntryConfig>,
+    ready: std::sync::mpsc::Sender<super::RouterShutdownHandle>,
+) -> Result<(super::RouterShutdownHandle, Result<()>)> {
+    super::router::check_unique_aliases(&models)?;
+    cfg.validate()?;
+    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = std::net::TcpListener::bind(&bind_addr)
+        .map_err(|e| Error::Io(format!("bind {bind_addr}: {e}")))?;
+    let local = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
+    eprintln!(
+        "rustymetal serve (router) listening on http://{local} (models={}, memory_budget={:.2} GiB, auto_load={})",
+        models.len(), cfg.resolved_memory_budget() as f64 / (1u64 << 30) as f64, cfg.auto_load,
+    );
+    super::serve_router_with_listener(listener, cfg, models, Some(ready))
 }

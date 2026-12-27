@@ -133,17 +133,24 @@ impl LayerDualLru {
 
     pub fn residency_bitmap(&self, max_pages: usize) -> Vec<u32> {
         let mut bm = vec![0u32; max_pages.max(1).div_ceil(32)];
-        for &pid in &self.resident {
-            if let Some(word) = bm.get_mut((pid as usize) >> 5) {
-                *word |= 1u32 << (pid & 31);
-            }
-        }
+        self.fill_residency_bitmap(&mut bm);
         bm
     }
 
+    pub(crate) fn fill_residency_bitmap(&self, bitmap: &mut [u32]) {
+        bitmap.fill(0);
+        for &pid in &self.resident {
+            if let Some(word) = bitmap.get_mut((pid as usize) >> 5) {
+                *word |= 1u32 << (pid & 31);
+            }
+        }
+    }
+
+    pub fn reset_pi(&mut self) { self.pi = 0.0; }
+
     pub fn reset(&mut self) {
         self.resident.clear();
-        self.pi = 0.0;
+        self.reset_pi();
     }
 
     pub fn retain_pages(&mut self, live: &[u32]) { self.resident.retain(|p| live.contains(p)); }
@@ -275,6 +282,7 @@ impl SeqDualLru {
     pub fn layer(&self, layer: usize) -> Option<&LayerDualLru> { self.layers.get(layer) }
     pub fn layer_mut(&mut self, layer: usize) -> Option<&mut LayerDualLru> { self.layers.get_mut(layer) }
     pub fn pins(&self) -> &PagePinTable { &self.pins }
+    pub fn reset_pi(&mut self) { for layer in &mut self.layers { layer.reset_pi(); } }
     pub fn reset_all(&mut self) { for layer in &mut self.layers { layer.reset(); } }
     pub fn retain_pages(&mut self, live: &[u32]) { for layer in &mut self.layers { layer.retain_pages(live); } }
 }
