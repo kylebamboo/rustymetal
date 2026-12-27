@@ -125,11 +125,12 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
                         });
                     }
                     "--kv-sparse-tau-mass" => {
-                        tau_mass = Some(
-                            val()?
-                                .parse::<f32>()
-                                .map_err(|_| "--kv-sparse-tau-mass: expected a finite positive f32")?,
-                        );
+                        let v = val()?
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .ok_or("--kv-sparse-tau-mass: expected a finite positive f32")?;
+                        tau_mass = Some(v);
                     }
                     "--window" => mode.window = Some(parse_count(flag, val()?)?),
                     "--sinks" => mode.sinks = parse_count(flag, val()?)?,
@@ -152,11 +153,22 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
         if !fast {
             return Err("kv_quality: --arm requires --fast".into());
         }
+        if compare_exact {
+            return Err("kv_quality: --arm cannot be combined with --compare-exact".into());
+        }
         if has_single_kv || delta.is_some() {
-            return Err("kv_quality: --arm cannot be combined with --quant/--kv-quant/--kv-sparse-top-k/--kv-sparse-delta".into());
+            return Err("kv_quality: --arm cannot be combined with --quant/--kv-quant/--group/--kv-sparse-top-k/--kv-sparse-delta".into());
+        }
+        if mode.sinks > 0 && mode.window.is_none() {
+            return Err("--kv-sinks requires --kv-window".into());
         }
         for raw in raw_arms {
             arms.push(parse_arm_spec(raw, tau_mass)?);
+        }
+        if tau_mass.is_some()
+            && !arms.iter().any(|a| a.sparse.is_some_and(|s| s.delta_mode() == DyadicDeltaMode::PhaseSmooth))
+        {
+            return Err("kv_quality: --kv-sparse-tau-mass requires an --arm with phase-smooth".into());
         }
     } else {
         rustymetal::offload::cli::validate_kv_cli_flags(&mode, tq4_protect_explicit, false)?;
@@ -220,12 +232,14 @@ impl ExactARunner {
         Ok(Self { cache: cache?, chunk, buf_start: 0, buf_end: 0, buf_bits: Vec::new(), vocab: 0 })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn slice_for<'a>(
         &'a mut self,
         m: &mut LlamaModel,
         ids: &[u32],
         attn: Option<AttnImpl>,
         full: &KvCacheConfig,
+        expected_dt: Dtype,
         offset: usize,
         len: usize,
     ) -> Result<&'a [u32]> {
@@ -234,9 +248,11 @@ impl ExactARunner {
             let saved = (m.exec_mode, m.attn_impl);
             m.exec_mode = ExecMode::Exact;
             m.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, ExecMode::Exact, m, full);
-            let bits = m.forward(&ids[self.buf_end..next_end], &mut self.cache, false)?.to_bits();
+            let out = m.forward(&ids[self.buf_end..next_end], &mut self.cache, false);
             (m.exec_mode, m.attn_impl) = saved;
-            let bits = bits?;
+            let out = out?;
+            assert_eq!(out.dtype(), expected_dt, "exact baseline logits dtype");
+            let bits = out.to_bits()?;
             self.buf_start = self.buf_end;
             self.buf_end = next_end;
             self.vocab = bits.len() / (self.buf_end - self.buf_start);
@@ -325,18 +341,13 @@ fn main() -> Result<()> {
     let (tok, mut m) = load_model_and_tokenizer(dir)?;
     m.exec_mode = if fast { ExecMode::Fast } else { ExecMode::Exact };
 
-    let dt = match m.embed.linear() {
-        rustymetal::nn::Linear::Dense { w, .. } => w.dtype(),
-        rustymetal::nn::Linear::Quantized { scales, .. } => scales.dtype(),
-        rustymetal::nn::Linear::Gguf { .. } => Dtype::F32,
-    };
     let body = std::fs::read_to_string(text).map_err(|e| rustymetal::Error::Io(format!("{text}: {e}")))?;
     let ids = tok.encode(&body, false)?;
     let ids = &ids[..ids.len().min(n_tok)];
 
     if !arms.is_empty() {
         return sweep::run_arm_sweep(
-            &mut m, &tok, dir, ids, dt, chunk, mode, full, tq4_protect_explicit, new, attn,
+            &mut m, &tok, dir, ids, chunk, mode, full, tq4_protect_explicit, new, attn,
             decode_after, json, &arms,
         );
     }
@@ -382,12 +393,16 @@ fn main() -> Result<()> {
     let scored_total = ids.len().saturating_sub(1);
     let kvq_debug = std::env::var_os("KVQ_DEBUG").is_some();
 
+    let mut dt: Option<Dtype> = None;
     for part in teacher_batches(ids, chunk, decode_after) {
         let ya = m.forward(part, &mut ca, false)?;
-        assert_eq!(ya.dtype(), dt, "logits dtype");
+        let chunk_dt = *dt.get_or_insert_with(|| ya.dtype());
+        assert_eq!(ya.dtype(), chunk_dt, "logits dtype");
         let la = ya.to_bits()?;
         let start = Instant::now();
-        let lb = m.forward(part, &mut cb, false)?.to_bits()?;
+        let yb = m.forward(part, &mut cb, false)?;
+        assert_eq!(yb.dtype(), chunk_dt, "mode logits dtype");
+        let lb = yb.to_bits()?;
         if decode_after.is_none_or(|pos| offset >= pos) {
             elapsed += start.elapsed();
             timed_tokens += part.len();
@@ -395,7 +410,7 @@ fn main() -> Result<()> {
         let v = la.len() / part.len();
         let scored = part.len().min(scored_total.saturating_sub(offset));
         let nexts = &ids[offset + 1..offset + 1 + scored];
-        let rows = score_chunk_parallel(&la[..scored * v], &lb[..scored * v], dt, v, nexts);
+        let rows = score_chunk_parallel(&la[..scored * v], &lb[..scored * v], chunk_dt, v, nexts);
         for (i, r) in rows.into_iter().enumerate() {
             let p = offset + i;
             overall.add(r.kl, r.agrees);
@@ -404,8 +419,8 @@ fn main() -> Result<()> {
             }
             if kvq_debug && r.kl > 2.0 {
                 let (ra, rb) = (&la[i * v..(i + 1) * v], &lb[i * v..(i + 1) * v]);
-                let (pa_ta, pa_tb) = row_probs_at(ra, dt, r.argmax_a, r.argmax_b);
-                let (pb_ta, pb_tb) = row_probs_at(rb, dt, r.argmax_a, r.argmax_b);
+                let (pa_ta, pa_tb) = row_probs_at(ra, chunk_dt, r.argmax_a, r.argmax_b);
+                let (pb_ta, pb_tb) = row_probs_at(rb, chunk_dt, r.argmax_a, r.argmax_b);
                 let ctx = tok.decode(&ids[p.saturating_sub(12)..=p], false).unwrap_or_default();
                 eprintln!(
                     "p {p} KL {:.2}: {ctx:?} -> full {:?} {:.3} (mode {:.3}), mode {:?} {:.3} (full {:.3})",
@@ -433,10 +448,13 @@ fn main() -> Result<()> {
         if let Some((ea, eb, exact_mode)) = &mut exact {
             m.exec_mode = ExecMode::Exact;
             m.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, ExecMode::Exact, &m, exact_mode);
-            let eb_bits = m.forward(part, eb, false)?.to_bits()?;
+            let eb_arr = m.forward(part, eb, false);
             m.exec_mode = exec_mode;
             m.attn_impl = mode_attn;
-            let ea_slice = ea.slice_for(&mut m, ids, attn, &full, offset, part.len())?;
+            let eb_arr = eb_arr?;
+            assert_eq!(eb_arr.dtype(), chunk_dt, "exact logits dtype");
+            let eb_bits = eb_arr.to_bits()?;
+            let ea_slice = ea.slice_for(&mut m, ids, attn, &full, chunk_dt, offset, part.len())?;
             if scored > 0 {
                 let need_kl: Vec<bool> = (0..scored)
                     .map(|i| {
@@ -445,7 +463,7 @@ fn main() -> Result<()> {
                     })
                     .collect();
                 let ex_rows = score_exact_chunk_parallel(
-                    &ea_slice[..scored * v], &eb_bits[..scored * v], dt, v, nexts, &need_kl,
+                    &ea_slice[..scored * v], &eb_bits[..scored * v], chunk_dt, v, nexts, &need_kl,
                 );
                 for (ex_nll, ex_kl) in ex_rows {
                     exact_nll += ex_nll;

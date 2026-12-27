@@ -172,8 +172,6 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     g.check_arch()?;
     let mut m = g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual: false, skip_mtp: true })?;
     drop(g);
-    let attn = resolve_attn(attn, m.low_mem_flash());
-    m.attn_impl = attn;
     m.exec_mode = rustymetal::ExecMode::Fast;
     if kv_auto {
         kv.store_dtype = Some(auto_kv_dtype(m.activation_dtype()));
@@ -183,6 +181,8 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         "bench-matrix", &m, kv, Some(std::path::Path::new(&path)),
         longest.saturating_add(steps), 1, tq4_protect_explicit,
     )?;
+    let attn = rustymetal::serve::profile::resolve_attn_for_model(attn, m.exec_mode, &m, &kv);
+    m.attn_impl = attn;
     println!("{}", load_result(t.elapsed().as_secs_f64(), kv.store_dtype, attn));
     let weights = m.weight_bytes();
     let vocab = m.config.vocab_size.max(1);

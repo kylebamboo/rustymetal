@@ -1,6 +1,6 @@
 use super::metrics::{
-    KlStats, StoredLogits, is_decision_token, json_float, parse_arm_spec, percentile,
-    row_kl_nll_f64, row_nll_f64, score_chunk_against_stored, score_chunk_parallel,
+    KlStats, LazyStoredLogits, StoredLogits, is_decision_token, json_float, parse_arm_spec,
+    percentile, row_kl_nll_f64, row_nll_f64, score_chunk_against_stored, score_chunk_parallel,
 };
 use super::*;
 
@@ -73,11 +73,91 @@ fn arm_spec_parsing_and_validation() -> std::result::Result<(), String> {
     assert!(parse_arm_spec("tq4:sparse=0", None).is_err());
     assert!(parse_arm_spec("tq4:sparse=8:bogus", None).is_err());
     assert!(parse_args(["model.gguf", "text", "--arm", "tq4"]).is_err()); // requires --fast
+    assert_eq!(
+        parse_args(["model.gguf", "text", "--fast", "--arm", "tq4", "--compare-exact"]).err().as_deref(),
+        Some("kv_quality: --arm cannot be combined with --compare-exact"),
+    );
+    assert_eq!(
+        parse_args(["model.gguf", "text", "--fast", "--arm", "tq4", "--sinks", "4"]).err().as_deref(),
+        Some("--kv-sinks requires --kv-window"),
+    );
+    assert_eq!(
+        parse_args(["model.gguf", "text", "--fast", "--arm", "tq4", "--group", "64"]).err().as_deref(),
+        Some("kv_quality: --arm cannot be combined with --quant/--kv-quant/--group/--kv-sparse-top-k/--kv-sparse-delta"),
+    );
+    for bad_tau in ["NaN", "0", "-0.1", "inf"] {
+        assert_eq!(
+            parse_args(["model.gguf", "text", "--fast", "--arm", "tq4", &format!("--kv-sparse-tau-mass={bad_tau}")]).err().as_deref(),
+            Some("--kv-sparse-tau-mass: expected a finite positive f32"),
+        );
+    }
+    assert_eq!(
+        parse_args(["model.gguf", "text", "--fast", "--arm", "tq4", "--kv-sparse-tau-mass=0.05"]).err().as_deref(),
+        Some("kv_quality: --kv-sparse-tau-mass requires an --arm with phase-smooth"),
+    );
+    assert_eq!(
+        parse_args(["model.gguf", "text", "--fast", "--arm", "tq4:sparse=16:diag", "--kv-sparse-tau-mass=0.05"]).err().as_deref(),
+        Some("kv_quality: --kv-sparse-tau-mass requires an --arm with phase-smooth"),
+    );
+    let parsed_tau = parse_args([
+        "model.gguf", "text", "--fast", "--arm", "tq4", "--arm", "tq-k4v2:sparse=16:phase-smooth",
+        "--kv-sparse-tau-mass=0.05",
+    ])?.ok_or("expected parsed args")?;
+    assert_eq!(
+        parsed_tau.arms[1].sparse.map(|s| (s.delta_mode(), s.tau_mass().to_bits())),
+        Some((DyadicDeltaMode::PhaseSmooth, 0.05f32.to_bits())),
+    );
     let parsed = parse_args(["model.gguf", "text", "--fast", "--arm", "tq4", "--arm=tq-k4v2:sparse=16:off"])?
         .ok_or("expected parsed args")?;
     assert_eq!(parsed.arms.len(), 2);
     assert_eq!(parsed.arms[1].raw, "tq-k4v2:sparse=16:off");
     Ok(())
+}
+
+#[test]
+fn lazy_stored_logits_captures_f32_on_chunk_zero_and_scores_chunks() {
+    let vocab = 16usize;
+    let row0_a: Vec<u32> = (0..vocab).map(|i| Dtype::F32.store(i as f32 * 0.25 - 2.0)).collect();
+    let row1_a: Vec<u32> = (0..vocab).map(|i| Dtype::F32.store(i as f32 * -0.15 + 3.0)).collect();
+    let row0_b: Vec<u32> = (0..vocab).map(|i| Dtype::F32.store(i as f32 * 0.20 - 1.5)).collect();
+    let row1_b: Vec<u32> = (0..vocab).map(|i| Dtype::F32.store(i as f32 * -0.10 + 2.5)).collect();
+
+    let mut lazy = LazyStoredLogits::new(2 * vocab);
+    assert_eq!(lazy.dtype(), None);
+    assert!(lazy.storage().is_none());
+    lazy.push_chunk(Dtype::F32, &row0_a);
+    assert_eq!(lazy.dtype(), Some(Dtype::F32));
+    assert!(matches!(lazy.storage(), Some(StoredLogits::U32(_))));
+    lazy.push_chunk(Dtype::F32, &row1_a);
+
+    let store = lazy.storage().unwrap_or_else(|| unreachable!("initialized on chunk 0"));
+    let r0 = score_chunk_against_stored(store, 0, &row0_b, Dtype::F32, vocab, &[5]);
+    let r1 = score_chunk_against_stored(store, 1, &row1_b, Dtype::F32, vocab, &[9]);
+    let ref0 = row_kl_nll_f64(&row0_a, &row0_b, Dtype::F32, 5);
+    let ref1 = row_kl_nll_f64(&row1_a, &row1_b, Dtype::F32, 9);
+    assert_eq!(r0[0].kl.to_bits(), ref0.kl.to_bits());
+    assert_eq!(r0[0].nll_b.to_bits(), ref0.nll_b.to_bits());
+    assert_eq!(r1[0].kl.to_bits(), ref1.kl.to_bits());
+    assert_eq!(r1[0].nll_b.to_bits(), ref1.nll_b.to_bits());
+}
+
+#[test]
+#[should_panic(expected = "logits dtype")]
+fn lazy_stored_logits_panics_on_subsequent_dtype_mismatch() {
+    let mut lazy = LazyStoredLogits::new(8);
+    lazy.push_chunk(Dtype::F32, &[Dtype::F32.store(1.0)]);
+    lazy.push_chunk(Dtype::BF16, &[Dtype::BF16.store(1.0)]);
+}
+
+#[test]
+fn flash_arm_skip_reason_skips_incompatible_q4_and_allows_sealed_and_exact() {
+    let q4 = KvCacheConfig { quant: Some(KvQuant::Q4), ..Default::default() };
+    let q8 = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
+    let sealed = KvCacheConfig { quant: Some(KvQuant::TqK4V2), ..Default::default() };
+    assert!(sweep::flash_arm_skip_reason(AttnImpl::Flash, &q4).is_some_and(|m| m.contains("8-bit")));
+    assert!(sweep::flash_arm_skip_reason(AttnImpl::Exact, &q4).is_none());
+    assert!(sweep::flash_arm_skip_reason(AttnImpl::Flash, &q8).is_none());
+    assert!(sweep::flash_arm_skip_reason(AttnImpl::Flash, &sealed).is_none());
 }
 
 #[test]

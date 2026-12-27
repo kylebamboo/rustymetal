@@ -202,6 +202,36 @@ pub enum StoredLogits {
     U32(Vec<u32>),
 }
 
+/// Lazily initialized [`StoredLogits`] that captures the model's actual logits [`Dtype`] from
+/// chunk 0 (rather than guessing from embedding weights) and asserts subsequent chunks match.
+pub struct LazyStoredLogits {
+    capacity_elems: usize,
+    inner: Option<(Dtype, StoredLogits)>,
+}
+
+impl LazyStoredLogits {
+    pub fn new(capacity_elems: usize) -> Self {
+        Self { capacity_elems, inner: None }
+    }
+
+    /// Initialize storage on the first chunk using `dt`, assert subsequent chunks match `dt`, and
+    /// append `bits`.
+    pub fn push_chunk(&mut self, dt: Dtype, bits: &[u32]) {
+        let cap = self.capacity_elems;
+        let (captured, store) = self.inner.get_or_insert_with(|| (dt, StoredLogits::new(dt, cap)));
+        assert_eq!(dt, *captured, "logits dtype");
+        store.push_bits(bits);
+    }
+
+    pub fn dtype(&self) -> Option<Dtype> {
+        self.inner.as_ref().map(|(dt, _)| *dt)
+    }
+
+    pub fn storage(&self) -> Option<&StoredLogits> {
+        self.inner.as_ref().map(|(_, s)| s)
+    }
+}
+
 impl StoredLogits {
     pub fn new(dt: Dtype, capacity_elems: usize) -> Self {
         match dt {
@@ -319,9 +349,7 @@ pub fn score_chunk_parallel(
             }));
         }
         for h in handles {
-            if let Ok(v) = h.join() {
-                parts.push(v);
-            }
+            parts.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         }
     });
     parts.into_iter().flatten().collect()
@@ -368,9 +396,7 @@ pub fn score_chunk_against_stored(
             }));
         }
         for h in handles {
-            if let Ok(v) = h.join() {
-                parts.push(v);
-            }
+            parts.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         }
     });
     parts.into_iter().flatten().collect()
@@ -414,9 +440,7 @@ pub fn score_exact_chunk_parallel(
             handles.push(scope.spawn(move || (r0..r1).map(score_row).collect::<Vec<_>>()));
         }
         for h in handles {
-            if let Ok(v) = h.join() {
-                parts.push(v);
-            }
+            parts.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         }
     });
     parts.into_iter().flatten().collect()

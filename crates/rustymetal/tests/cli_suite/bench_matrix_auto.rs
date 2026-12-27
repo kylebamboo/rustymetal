@@ -21,7 +21,8 @@ pub(crate) use crate::tmp_path;
 use bench_matrix::{attn_name, auto_kv_dtype, load_result, resolve_attn};
 use rustymetal::gguf::{GgmlType, Gguf, GgufLoadOptions, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
-use rustymetal::{AttnImpl, Device, Dtype, Error, Result};
+use rustymetal::kvcache::{KvCacheConfig, KvQuant};
+use rustymetal::{AttnImpl, Device, Dtype, Error, ExecMode, Result};
 use std::io::BufWriter;
 use std::path::Path;
 use tmp_path::TmpPath;
@@ -44,18 +45,22 @@ fn bytes(v: &[f32], ty: GgmlType) -> Vec<u8> {
 /// A one-layer synthetic Qwen3 GGUF (tied embeddings, `q_norm`/`k_norm`) with every tensor in
 /// `ty`: all-BF16 gives a bf16 embedding (bf16 activations), all-F32 gives f32 activations.
 fn write_qwen3(ty: GgmlType, name: &str) -> TmpPath {
+    write_qwen3_hd(ty, D, HD, name)
+}
+
+fn write_qwen3_hd(ty: GgmlType, d: usize, hd: usize, name: &str) -> TmpPath {
     let path = TmpPath::new("rustymetal-bench-kv-auto", name);
     let k = |s: &str| format!("qwen3.{s}");
     let md = vec![
         ("general.architecture".to_string(), Value::String("qwen3".into())),
         (k("block_count"), Value::U32(1)),
         (k("context_length"), Value::U32(4096)),
-        (k("embedding_length"), Value::U32(D as u32)),
+        (k("embedding_length"), Value::U32(d as u32)),
         (k("feed_forward_length"), Value::U32(F as u32)),
         (k("attention.head_count"), Value::U32(H as u32)),
         (k("attention.head_count_kv"), Value::U32(HKV as u32)),
-        (k("attention.key_length"), Value::U32(HD as u32)),
-        (k("attention.value_length"), Value::U32(HD as u32)),
+        (k("attention.key_length"), Value::U32(hd as u32)),
+        (k("attention.value_length"), Value::U32(hd as u32)),
         (k("rope.freq_base"), Value::F32(1_000_000.0)),
         (k("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
         (k("vocab_size"), Value::U32(V as u32)),
@@ -73,19 +78,19 @@ fn write_qwen3(ty: GgmlType, name: &str) -> TmpPath {
             .collect();
         tensors.push((name.to_string(), shape.to_vec(), bytes(&v, ty)));
     };
-    add("token_embd.weight", &[V, D], 0.5, 0.0);
-    add("blk.0.attn_norm.weight", &[D], 0.2, 1.0);
-    add("blk.0.attn_q.weight", &[H * HD, D], 0.2, 0.0);
-    add("blk.0.attn_k.weight", &[HKV * HD, D], 0.2, 0.0);
-    add("blk.0.attn_v.weight", &[HKV * HD, D], 0.2, 0.0);
-    add("blk.0.attn_output.weight", &[D, H * HD], 0.2, 0.0);
-    add("blk.0.attn_q_norm.weight", &[HD], 0.2, 1.0);
-    add("blk.0.attn_k_norm.weight", &[HD], 0.2, 1.0);
-    add("blk.0.ffn_norm.weight", &[D], 0.2, 1.0);
-    add("blk.0.ffn_gate.weight", &[F, D], 0.2, 0.0);
-    add("blk.0.ffn_up.weight", &[F, D], 0.2, 0.0);
-    add("blk.0.ffn_down.weight", &[D, F], 0.2, 0.0);
-    add("output_norm.weight", &[D], 0.2, 1.0);
+    add("token_embd.weight", &[V, d], 0.5, 0.0);
+    add("blk.0.attn_norm.weight", &[d], 0.2, 1.0);
+    add("blk.0.attn_q.weight", &[H * hd, d], 0.2, 0.0);
+    add("blk.0.attn_k.weight", &[HKV * hd, d], 0.2, 0.0);
+    add("blk.0.attn_v.weight", &[HKV * hd, d], 0.2, 0.0);
+    add("blk.0.attn_output.weight", &[d, H * hd], 0.2, 0.0);
+    add("blk.0.attn_q_norm.weight", &[hd], 0.2, 1.0);
+    add("blk.0.attn_k_norm.weight", &[hd], 0.2, 1.0);
+    add("blk.0.ffn_norm.weight", &[d], 0.2, 1.0);
+    add("blk.0.ffn_gate.weight", &[F, d], 0.2, 0.0);
+    add("blk.0.ffn_up.weight", &[F, d], 0.2, 0.0);
+    add("blk.0.ffn_down.weight", &[d, F], 0.2, 0.0);
+    add("output_norm.weight", &[d], 0.2, 1.0);
     let specs: Vec<TensorSpec> = tensors.iter().map(|(n, shape, _)| TensorSpec { name: n.clone(), ty, dims: shape.iter().rev().copied().collect() }).collect();
     let mut w = GgufWriter::new(BufWriter::new(std::fs::File::create(&*path).unwrap()), &md, specs).unwrap();
     for (_, _, data) in &tensors {
@@ -170,6 +175,43 @@ fn run_cli_auto_runs_both_embeddings_and_explicit_f16_still_refuses_bf16() {
     match cli(&bf16, "f16").unwrap_err() {
         Error::InvalidArgument(msg) => assert!(msg.contains("KV store dtype F16 under BF16 activations"), "{msg}"),
         other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+}
+
+#[test]
+fn attn_auto_falls_back_off_flash_for_q4_while_explicit_flash_fails_closed() {
+    let f32_hd64 = write_qwen3_hd(GgmlType::F32, 128, 64, "attn-q4-gqa.gguf");
+    let model = Gguf::open(&f32_hd64, Device::Gpu)
+        .unwrap()
+        .load_model_with(GgufLoadOptions { f32_residual: false, skip_mtp: true })
+        .unwrap();
+    let q4_kv = KvCacheConfig { quant: Some(KvQuant::Q4), ..Default::default() };
+    assert!(model.low_mem_flash());
+    assert_eq!(
+        rustymetal::serve::profile::resolve_attn_for_model(None, ExecMode::Fast, &model, &q4_kv),
+        AttnImpl::Exact,
+        "--attn auto must fall back off Flash for Q4 KV",
+    );
+    assert_eq!(
+        rustymetal::serve::profile::resolve_attn_for_model(Some(AttnImpl::Flash), ExecMode::Fast, &model, &q4_kv),
+        AttnImpl::Flash,
+        "explicit --attn flash must stay fail-closed",
+    );
+    let base_args = |attn_val: &str| {
+        vec![
+            f32_hd64.to_str().unwrap().to_string(),
+            "--prefill".into(), "4".into(),
+            "--decode".into(), "4".into(),
+            "--steps".into(), "1".into(),
+            "--reps".into(), "1".into(),
+            "--kv-quant".into(), "q4".into(),
+            "--attn".into(), attn_val.into(),
+        ]
+    };
+    bench_matrix::run_cli(base_args("auto")).unwrap();
+    match bench_matrix::run_cli(base_args("flash")).unwrap_err() {
+        Error::Unsupported(msg) => assert!(msg.contains("flash attention needs an 8-bit KV cache"), "{msg}"),
+        other => panic!("expected Unsupported for explicit --attn flash + --kv-quant q4, got {other:?}"),
     }
 }
 
