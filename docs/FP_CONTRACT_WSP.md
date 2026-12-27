@@ -1166,6 +1166,8 @@ The loader hashes and parses the same byte buffer from one open file.
   Kimi-Linear). It refuses an F32-residual model, an installed `model.adapter`,
   or a model with WSP mutation or digest provenance. Without `--draft-head`,
   mounting also refuses `--lora` adapters and per-request `lora` selection.
+  Serving preflight refuses this format with `--fuse-adapter` or router
+  `models[].fuse_adapter`. See [serving load-time fusion](FP_CONTRACT_LORA_MERGE.md#serving-load-time-fusion).
   When a sidecar `--draft-head` is active, `serve` (`install_sidecar_lowrank`)
   and `draft-train` / `generate --draft-head` (`wsp::apply_draft_target_patch`)
   allow composing a `wsp-lowrank-edit-v1` overlay additively with additive

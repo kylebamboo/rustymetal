@@ -43,6 +43,7 @@ rustymetal lora-train --steps 60 --out my-adapter <model-dir or .gguf>
 rustymetal generate --adapter my-adapter <model-dir or .gguf> "<prompt>"
 # On a dense float base, merge the adapter into the weights at load (no checkpoint written):
 rustymetal generate --fuse-adapter my-adapter <dense-bf16-f16-f32-dir> "<prompt>"
+rustymetal serve --fuse-adapter my-adapter <dense-bf16-f16-f32-dir>
 # On a dense bf16/f16/f32 safetensors model, optionally merge into a standalone HF checkpoint:
 rustymetal lora-merge --base <model-dir> --adapter my-adapter --out my-merged-model
 ```

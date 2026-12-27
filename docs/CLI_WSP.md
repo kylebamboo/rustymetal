@@ -630,6 +630,7 @@ loop, coda and MTP gains. On HF Safetensors, the W0 digest must match the loaded
 base. On GGUF, serve checks the target shapes against the loaded model.
 Use `--no-mtp`, `--draft-model`, or `--draft-head` to skip loading and validating against live MTP blocks when
 running without inline MTP. The bundle still undergoes file-level factor validation.
+Serving refuses `--fuse-adapter` and per-model `fuse_adapter` with this overlay.
 With `--draft-head`, a mounted low-rank overlay may also compose additively with additive `--lora` adapters (non-additive DoRA/IA³ adapters are refused).
 Use the corresponding `wsp_patch` and `wsp_*scale` fields with
 [`--models-config`](SERVE_ROUTER.md). The generic in-place replay loader rejects

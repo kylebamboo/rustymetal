@@ -493,7 +493,7 @@ the init-adapter snapshot, Dynamic NTK batch checks, and sync-before-rename publ
 [LoRA checkpoint saves](FP_CONTRACT_LORA_RESUME.md#3-streaming-writes-per-file-atomic-replacement--fail-closed-guards)
 reject completed steps above the learning-rate schedule length before staging files.
 
-Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, AdamW step validation and state commit, and low-rank Trace-Gram delta norm telemetry and symmetric clamping: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, PEFT warm-start via `--init-adapter`, and save-time schedule and optimizer checks, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
+Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, AdamW step validation and state commit, and low-rank Trace-Gram delta norm telemetry and symmetric clamping: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). [Serving load-time fusion](FP_CONTRACT_LORA_MERGE.md#serving-load-time-fusion) specifies the same-dtype merge path and the adapter content identity used for KV persistence. Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, PEFT warm-start via `--init-adapter`, and save-time schedule and optimizer checks, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustymetal::random`)
 
@@ -538,7 +538,9 @@ covers plane validation and bounded token replay after a protected attention bou
 [Model-forward sparse sealed KV](fp-contract/kvcache.md#model-forward-sparse-sealed-kv), and
 [Checkpoint profile KV calibration](fp-contract/kvcache.md#checkpoint-profile-kv-calibration)
 cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries (`DyadicDeltaMode::{Off, DiagClamped, PhaseSmooth}` + `tau_mass`), `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`, 36 zero-spill pipelines audited by `spillcheck`), model-forward cache integration, and Fast GPU checkpoint calibration KL gates.
-Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
+[Tiered sealed-page spilling](fp-contract/kvcache.md#tiered-sealed-page-spilling-lagrangian-dual-lru--v4-to-v2-down-tiering)
+specifies the initial and reset price for dual LRU and how selected cold faults reduce the
+deferred-read budget. Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)
 
@@ -620,8 +622,8 @@ Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Tr
 [Exact attention gate folding](FP_CONTRACT_PRUNE.md#6-attention-gate-folding-and-exact-kl-ratchet)
 uses T0 gate statistics and a shifted-log-softmax KL ratchet against the
 original checkpoint. The [GLM-5 WSP serving overlay](FP_CONTRACT_WSP.md#1131-read-only-glm-5-serving-overlay)
-uses additive trunk and MTP adapters and keys KV state by the mounted bundle
-and resolved gains.
+uses additive trunk and MTP adapters, keys KV state by the mounted bundle and resolved
+gains, and refuses load-time adapter fusion.
 
 The [HF bundle directory publication contract](FP_CONTRACT_WSP.md#hf-bundle-directory-publication)
 covers stage sync, the directory rename commit point, and rollback after hard parent

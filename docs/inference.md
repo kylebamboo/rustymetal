@@ -117,11 +117,12 @@ DeepSeek-family heads:
   suffix of that module's first top-k rows when it has at least as many rows as the new query
   span. A shorter saved result triggers fresh selection. Verified state population runs the
   module's own indexer.
-- The MTP blocks are loaded only when MTP can run (`GgufLoadOptions::skip_mtp`: `generate` without
-  `--mtp K > 0`, which it refuses with `--adapter`, `--draft-model`, or `--draft-head`; `serve --mtp 0` /
-  `--draft-model` / `--draft-head`). This covers Qwen4's `blk.<n>.nextn.*` head as well as the DeepSeek-family
-  `nextn` modules (since `60688c44`): `--no-mtp` on a Qwen4 file leaves `qwen4.mtp` unloaded instead
-  of mapping its weights. Loaded blocks count towards `LlamaModel::weight_bytes`.
+- `generate` loads inline MTP blocks only with `--mtp K > 0`, which conflicts with
+  `--adapter`, `--fuse-adapter`, `--draft-model`, and `--draft-head`. Serving skips inline
+  heads with `--mtp 0`, `--draft-model`, `--draft-head`, or
+  [`--fuse-adapter`](SERVE_REFERENCE.md#overview--flags). The loader uses
+  `GgufLoadOptions::skip_mtp` for Qwen4's `blk.<n>.nextn.*` head and the DeepSeek-family
+  `nextn` modules. Loaded blocks count towards `LlamaModel::weight_bytes`.
 - `generate` decodes without MTP when the cache already holds context, with `--kv-window`, or with
   dynamic-NTK RoPE (the MTP state could not follow the cache).
 

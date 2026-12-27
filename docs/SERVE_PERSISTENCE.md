@@ -84,6 +84,12 @@ the multi-model router sets it the same way per model). Any difference refuses t
 restore (400, naming the differing fields). Files written before the steering digest was added
 no longer match (cache misses).
 
+Serving with `--fuse-adapter DIR` or `models[].fuse_adapter` appends `;fuse_adapter=<sha256_16>`
+to the model ID for slot saves and the disk prompt cache. The tag uses the first 16 lowercase hex
+characters of the [adapter content digest](FP_CONTRACT_LORA_MERGE.md#serving-load-time-fusion).
+The digest includes the raw config and weights file bytes. The adapter directory path appears
+in `GET /props` and is excluded from the digest.
+
 Version 1 files use KV plane tag `2` for populated model-defined SWA slots. The tag is
 followed by the ring capacity `R` and the highest possible written endpoint `ring_end` as
 little-endian `u64` values, then by K/V arrays with `min(len, R)` saved rows in physical

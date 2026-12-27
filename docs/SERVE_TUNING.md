@@ -50,6 +50,11 @@ Unified profile resolution follows three trigger policies (`CalibrationTrigger`)
   I/O or target errors). Bidirectional encoders refuse `--autotune` and `--recalibrate`
   (`--autotune / --recalibrate does not apply to a bidirectional encoder model`).
 
+In `serve`, single-model `--fuse-adapter DIR` and router `models[].fuse_adapter` use
+`CacheOnly` even with `kv_quant = auto`. Fusion refuses explicit `--autotune` or
+`--recalibrate` (router `autotune` or `recalibrate` on that model) and suppresses cached
+inline MTP and pruned draft-head settings.
+
 Under `--exact`, `--t2`, `--cpu`, `--no-tune-profile`, or `--no-autotune` (even when combined with
 `--autotune` or `--recalibrate`), unified profile resolution is silently bypassed with **zero disk
 I/O** (`UnifiedProfileMode::enabled() == false`) and static Tier T1 defaults stay active.

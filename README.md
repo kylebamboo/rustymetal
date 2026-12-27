@@ -106,6 +106,7 @@ rustymetal lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warm
 rustymetal generate --adapter adapter model.gguf "Hello!"
 # On a dense bf16/f16/f32 base, merge the adapter into the weights at load (no checkpoint written):
 rustymetal generate --fuse-adapter adapter bf16-model-dir "Hello!"
+rustymetal serve --fuse-adapter adapter bf16-model-dir
 
 # 3. Ordinary LoRA (dense bf16 safetensors) + merge into a standalone Hugging Face checkpoint
 rustymetal lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 \

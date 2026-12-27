@@ -61,6 +61,26 @@ GLM-5 refuses LoRA merge. Its supported projection adapters run on the
    - On success, all updated tensors are installed and `model.adapter` is set to `None`. On any error,
      `model` and `model.adapter` remain completely unchanged.
 
+### Serving load-time fusion
+
+`serve --fuse-adapter DIR` and router `models[].fuse_adapter` call
+`serve::fuse_adapter::apply_fuse_adapter`. It computes the adapter summary, calls
+`LoraAdapter::load_into`, then calls `merge_attached(model, None)`. This uses the dense
+merge arithmetic below with each destination weight's existing dtype. On success
+`model.adapter` is `None`. On merge error, the wrapper calls `detach_from` to restore
+any installed `modules_to_save` weights and propagates the merge error.
+
+For `cfg = adapter_config.json` and `st = adapter_model.safetensors`, the adapter
+digest is `SHA256("rustymetal.fuse_adapter/1\0" || len_le64(cfg) || cfg || len_le64(st) || st)`.
+Each length is an unsigned 64-bit little-endian byte count, followed by the corresponding
+raw file bytes. `GET /props` exposes the full hex digest. Serving folds the first 16 hex
+characters into the [KV persistence model ID](SERVE_PERSISTENCE.md#file-format-and-fingerprint).
+
+The dense serving fixture in `tests/serve/fuse_adapter_serve.rs` checks 0-ULP logits
+against `merge_into`, across CPU and GPU, and against the base for its `B = 0` adapter.
+See the [serving reference](SERVE_REFERENCE.md#overview--flags) for the CLI preflight
+and incompatible options.
+
 ### Checkpoint export preflight
 
 The patched export checks the resolved destination against the source directory and refuses an alias,

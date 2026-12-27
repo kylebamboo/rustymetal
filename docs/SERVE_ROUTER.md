@@ -104,7 +104,16 @@ every entry first) and `models` (required, non-empty).
 | `wsp_scale`, `wsp_loop_scale`, `wsp_coda_scale`, `wsp_mtp_scale` | `1.0` for `wsp_scale`, inherited from `wsp_scale` for each region | Finite numeric gains for Safetensors patch files. Explicit model gains require an effective `wsp_patch`. Models without a patch clear any inherited gains. Low-rank gains must remain finite as F32. |
 | `wsp_allow_routed_experts` | `false` | Allows supported [routed-expert operations](CLI_WSP.md#routed-expert-edits-and-replay) in JSON replay. A model entry with explicit `true` requires an effective `wsp_patch`. A value inherited from `defaults` applies only to entries with an effective patch; a model can override it with `false`. |
 | `lora` | none | Adapter paths, or `{"path", "scale"}` objects, loaded with ids `0, 1, ..` |
-| `fuse_adapter` | none | Per-model-only PEFT/Unsloth/rustymetal adapter directory merged into dense float weights at load (refused under `defaults`, empty/non-string, or combined on the same model with `lora`, `mtp_draft_k > 0`, `mtp_model`, `draft_head`, `autotune`, `recalibrate`, `f32_residual`, or `wsp-lowrank-edit-v1`; cross-model `fuse_adapter` + `lora` works). Validated pre-load (`O_NOFOLLOW`, encoder, quantized HF/GGUF header-only) for every `models[]` entry at startup (including `preload: false`) and re-checked in `estimate_model_bytes` + `load_model_bundle` before evicting siblings; suppresses default/cached MTP (`SPEC_K`), forces `CalibrationTrigger::CacheOnly`, leaves `/lora-adapters` empty (`[]`), exposes optional `GET /props` `"fused_adapter"`, and folds `;fuse_adapter=<sha256_16>` into `persist.model_id`. |
+| `fuse_adapter` | none | Nonempty PEFT-style adapter directory path for one model. Omit or use `null` to disable. A non-null value under `defaults` is refused. On the same model, conflicts with `lora`, positive `mtp_draft_k`, `mtp_model`, `draft_head`, `autotune`, `recalibrate`, `f32_residual`, and `wsp-lowrank-edit-v1`. Another model can use `lora`. |
+
+Router startup checks the adapter directory and base metadata for every configured fusion entry,
+including `preload: false`. For a lazy load, the router repeats those checks during memory
+estimation before it can evict siblings. The loader checks again after any required eviction
+and before loading weights. A `draft_model` path recognized as a target-conditioned sidecar is
+refused by the loader. Fusion disables automatic and cached inline MTP, uses cached tune profiles
+only, and leaves `GET /lora-adapters` empty for that model. Decoder `GET /props` reports the
+[fused adapter summary](SERVE_REFERENCE.md#sampling-defaults). The content tag is part of the
+[KV cache identity](SERVE_PERSISTENCE.md#file-format-and-fingerprint).
 
 A routed causal chat or embedding request uses the selected model's attached vision and/or audio projectors and
 context limit. See [chat image and audio input](SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](SERVE_REFERENCE.md#multimodal-embeddings).

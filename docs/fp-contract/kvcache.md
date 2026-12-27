@@ -1057,8 +1057,10 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   blocks (equivalently `(max_z, votes, logical)` via `f32::total_cmp` in `select_step_multihead`), sort
   descending `Reverse((max_agree, votes, logical))`, and select up to
   `kappa.saturating_sub(cold_faults.len()).min(gpu_pages.saturating_sub(cold_faults.len()))` unique
-  physical pages in descending priority order. Deferred reads consume the remaining admission budget.
-  Only `M_union` drives `next_pi`, so the price can decrease when cold faults are below `kappa`
+  physical pages in descending priority order. Equivalently, the budget is
+  `min(kappa, gpu_pages).saturating_sub(cold_faults.len())`. A selected cold-fault count at
+  or above that minimum leaves zero deferred admissions.
+  Only `M_union` drives `next_pi`, so the price can decrease when `M_union < kappa`
   even if deferred prefetch fills the remaining budget.
 - **`0-ULP` deterministic step-barrier prefetch & telemetry:** Under `--spill-deterministic` (default `true`),
   async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` run on independent per-slot
@@ -1078,9 +1080,10 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   `\mathcal{R}_{t,l}` across `128` decode steps under injected `0..3 ms` read jitter. Under `C_gpu = 25%`
   of middle pages, the steady-state targets are `E[M_union] <= kappa + 0.15` and
   `E[cold_faults.len() + deferred_prefetch.len()] <= kappa + 0.65`. When capacity is sufficient
-  and deferred candidates fill the budget, total page-ins equal `max(M_union, kappa)`. The total
-  can average above `kappa` even when the mean cold-fault count is at `kappa`. In the Step-1
-  recall sweep, `+3.5 sigma` and `+5 sigma` cold needles pass immediately at `DEFAULT_PI_INIT`.
+  and deferred candidates fill the budget, the number of planned admissions is `max(M_union, kappa)`.
+  Planned admissions can average above `kappa` even when the mean cold-fault count is at `kappa`.
+  In the Step-1 recall sweep, `+3.5 sigma` and `+5 sigma` cold needles pass immediately
+  at `DEFAULT_PI_INIT`.
   `+5 sigma` needles also pass immediately when starting at `pi == PI_MAX`.
   HTTP responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
   `/v1/responses`) emit `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>`

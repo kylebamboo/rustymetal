@@ -7,6 +7,13 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `rustymetal serve --fuse-adapter DIR` and router `models[].fuse_adapter` merge one
+  PEFT-style LoRA/DoRA adapter into a supported dense float base at load, preserving weight dtypes.
+  Decoder `GET /props` reports fused adapter metadata. Slot saves and the disk prompt cache
+  include an adapter content tag in their model identity.
+  [Serving reference](docs/SERVE_REFERENCE.md#overview--flags) ·
+  [Router](docs/SERVE_ROUTER.md#--models-config-json)
+
 - Paged KV `--attn flash` across Exact/CPU and Fast GPU (`crates/kernels/src/msl/flash_attention_paged.metal`, `crates/kernels/src/{domains,lib,params_paged}.rs`, `kvcache/{paged_flash,paged_ops,pool/attend,pool/batch,tq4/mod}.rs`, `eval/{cpu,fast_attn_paged,gpu,profile}.rs`, `array/prim.rs`, `fuse/codegen.rs`, `grad.rs`, `nn/paged_forward.rs`, `serve/{paged,profile}.rs`, `examples/serve/{cli,main}.rs`):
   - Adds T2 online-softmax paged FlashAttention (`Prim::FlashAttentionPaged { scale_bits, block_size, max_tk }`, `prim_code = [66, 0]`, `Array::try_flash_attention_paged`, `FlashPagedParams` 44-byte ABI, lazy `Domain::FlashPaged`, 75 pipelines across `f32`, `f16`, `bf16`, `f32_kvf16`, `f32_kvbf16`, `D <= 512`, `0-ULP` GPU == CPU == contiguous `try_flash_attention`) with `Tq <= 4` split-segment decode reusing `flash_combine_{f32,f16,bf16}`, `Tq > 4` register-tiled prefill (`<= 20.9 KiB` SRAM), `reference::flash_attention::flash_row_segments` CPU twin, and fail-closed `D > 512` and autodiff guards.
   - Unlocks `--attn flash` and `--attn auto` (resolving to `flash` on Fast GPU when `head_dim <= 512`, and `exact` under `--exact`/`--t2`/`--cpu`) across `serve --paged-kv`, router `paged_kv`, `LlamaModel::forward_batch_tokens_paged`, and `PagedKvPool`: extends `Prim::FastKvAttentionPaged` with `flash_fallback` (`"t1_attn_flash_paged_t2_flash_fallback"` -> `Prim::FlashAttentionPaged` vs `"t1_attn_flash_paged_t2_fallback"` -> `Prim::KvAttentionPaged`), routes Exact/CPU paged `Tq4`/`TqK8V4` Flash `Tq > 4` within `128 MiB` to `T2FlashPrefillDecoded` (else `KvTq4AttentionPaged`) and forwards `attn` on boundary-Q8 layers, and accepts `Exact` and `Flash` (`head_dim <= 512`) on Fast GPU sealed KV (`SealedTq4`/`TqK4V2`/`TqK3V2`).
@@ -159,7 +166,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 ### Fixed
 
 - Multi-head Lagrangian dual-LRU recall, packed deferred scores, and step-barrier touch order (`crates/kernels/src/msl/fast/paged_dyadic_route_t1.metal`, `crates/rustymetal/src/kvcache/tq4/paged_sealed/lru_dual.rs`, `crates/rustymetal/src/serve/paged/spill.rs`):
-  - Lowers `PI_MAX` from `16.0` to `3.5` (`lambda_max = 3.65 < 4.00 = max_safe_lambda(64)` via `max_safe_lambda(dim) = 0.5 * sqrt(dim)`), adds symmetric `DELTA_PI_MAX = 2.0` step-clamping on `next_pi` against uncapped physical cold-fault unions `M_union`, emits packed `def_out[at] = ((dim - best + 1u) << 16u) | (logical & 0xffffu)` scores in `paged_dyadic_route_t1.metal`, and adds multi-head vote-weighted `select_step_multihead` / fail-closed `decision_from_gpu(..., hkv, ...) -> Result<DualStepDecision>` ranking for `cold_faults` (capped to `gpu_pages`) and `deferred_prefetch` (capped to `min(kappa, gpu_pages - cold_faults.len())`).
+  - Lowers `PI_MAX` from `16.0` to `3.5` (`lambda_max = 3.65 < 4.00 = max_safe_lambda(64)` via `max_safe_lambda(dim) = 0.5 * sqrt(dim)`), adds symmetric `DELTA_PI_MAX = 2.0` step-clamping on `next_pi` against uncapped physical cold-fault unions `M_union`, emits packed `def_out[at] = ((dim - best + 1u) << 16u) | (logical & 0xffffu)` scores in `paged_dyadic_route_t1.metal`, and adds multi-head vote-weighted `select_step_multihead` / fail-closed `decision_from_gpu(..., hkv, ...) -> Result<DualStepDecision>` ranking for `cold_faults` (capped to `gpu_pages`) and `deferred_prefetch`.
+  - Starts and resets each layer at `DEFAULT_PI_INIT = 2.0`, clamped by the configured price maximum.
+    Selected cold faults consume the deferred-read budget first, leaving
+    `min(kappa, gpu_pages).saturating_sub(cold_faults.len())` deferred admissions.
   - Orders `commit_step_barrier` touches deterministically before `evict_excess()` — resident selected pages ascending by `(sel_votes, prior_lru_pos)`, committed `cold_faults` ascending by `(sel_votes, logical)`, and committed `deferred_prefetch` last at the MRU tail (`deferred_prefetch.iter().rev()` in deterministic mode) — preventing instant barrier eviction of deferred/cold needles and low-ID eviction bias (`tests/serve/kv_spill_recall.rs`).
     [KV contract](docs/fp-contract/kvcache.md#tiered-sealed-page-spilling-lagrangian-dual-lru--v4-to-v2-down-tiering)
 - `extent compact` duplicate `--scores` layer ID rejection (`crates/rustymetal/src/extent/compact.rs`):
