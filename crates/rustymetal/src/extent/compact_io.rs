@@ -186,6 +186,7 @@ pub(super) fn prepare_compact_plan(
     output_path: &Path,
     opts: &ExtentCompactOptions,
     model_opt: Option<&mut LlamaModel>,
+    verify_core_fp: bool,
 ) -> Result<CompactPlan> {
     if input_paths.is_empty() {
         return Err(Error::InvalidArgument(
@@ -221,7 +222,6 @@ pub(super) fn prepare_compact_plan(
         }
     }
 
-    let core_fp = core_fingerprint_sha256(core_model_path)?;
     let mut canonical_inputs = Vec::with_capacity(input_paths.len() + 1);
     if let Ok(cp) = std::fs::canonicalize(core_model_path) {
         canonical_inputs.push(cp);
@@ -231,12 +231,6 @@ pub(super) fn prepare_compact_plan(
     let mut all_layers: BTreeSet<u32> = BTreeSet::new();
     for p in input_paths {
         let header = inspect_extent_gguf(p)?;
-        if header.meta.core_fingerprint_sha256 != core_fp {
-            return Err(Error::InvalidArgument(format!(
-                "extent: REFUSED: core fingerprint mismatch for '{}' (expected {}, core {core_fp})",
-                header.meta.id, header.meta.core_fingerprint_sha256
-            )));
-        }
         let label = p.display().to_string();
         if let Some(prev) = seen_ids.insert(header.meta.id.clone(), label.clone()) {
             return Err(Error::InvalidArgument(format!(
@@ -265,6 +259,21 @@ pub(super) fn prepare_compact_plan(
         inputs.push(ValidatedInput { path: p.clone(), header });
     }
     check_output_hygiene(output_path, &canonical_inputs)?;
+
+    let core_fp = if verify_core_fp {
+        let fp = core_fingerprint_sha256(core_model_path)?;
+        for inp in &inputs {
+            if inp.header.meta.core_fingerprint_sha256 != fp {
+                return Err(Error::InvalidArgument(format!(
+                    "extent: REFUSED: core fingerprint mismatch for '{}' (expected {}, core {fp})",
+                    inp.header.meta.id, inp.header.meta.core_fingerprint_sha256
+                )));
+            }
+        }
+        fp
+    } else {
+        inputs[0].header.meta.core_fingerprint_sha256.clone()
+    };
 
     let geom = match model_opt {
         Some(m) => inspect_core_geom_from_model(m, &all_layers)?,

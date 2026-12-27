@@ -286,6 +286,7 @@ fn cli_help_documents_every_parsed_long_flag() {
     let quantize = read_rel("crates/rustymetal/examples/quantize.rs");
     let hf_to_gguf = read_rel("crates/rustymetal/src/bin/cli/hf_to_gguf.rs");
     let tune_src = read_rel("crates/rustymetal/src/bin/cli/tune/mod.rs");
+    let extent_compact_code = non_test_code(&read_rel("crates/rustymetal/src/bin/cli/extent_compact.rs"));
 
     let launch_help = extract_help_consts(&launch_code, &["LAUNCH_HELP"]);
     let disconnect_help = extract_help_consts(&launch_code, &["DISCONNECT_HELP"]);
@@ -330,6 +331,8 @@ fn cli_help_documents_every_parsed_long_flag() {
         ("quantize", &[&quantize], extract_help_consts(&non_test_code(&quantize), &["HELP"]), &[]),
         ("hf-to-gguf", &[&hf_to_gguf], extract_help_consts(&non_test_code(&hf_to_gguf), &["HELP"]), &[]),
         ("tune", &[&tune_src], extract_help_consts(&non_test_code(&tune_src), &["HELP"]), &[]),
+        ("extent compact", &[extract_fn_body(&extent_compact_code, "run_compact")],
+         extract_help_consts(&extent_compact_code, &["COMPACT_HELP"]), &[]),
     ];
 
     let mut v = Vec::new();

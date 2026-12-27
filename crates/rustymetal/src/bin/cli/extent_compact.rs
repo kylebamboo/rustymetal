@@ -9,7 +9,7 @@ use rustymetal::extent::{
     ANCHOR_PROBE_COUNT, CompactCriterion, EXIT_USAGE_OR_FP, ExtentCliArgs, ExtentCompactOptions,
     MAX_INDEX_CARD_BYTES, SealQuantPolicy, classify_error_exit_code, cli::parse_extent_flag,
     compact_extents, compact_extents_no_heal_raw, is_valid_extent_id, open_nofollow_regular,
-    parse_compact_scores_json, scan_extent_dir,
+    parse_compact_scores_json, precheck_compact_headers, scan_extent_dir,
 };
 use rustymetal::gguf::Gguf;
 use rustymetal::nn::LlamaModel;
@@ -136,6 +136,7 @@ pub fn run_compact(args: &[String]) {
     let mut ext_args = ExtentCliArgs::default();
     let mut opts = ExtentCompactOptions::default();
     let (mut saw_heal, mut saw_no_heal) = (false, false);
+    let (mut saw_imatrix, mut saw_no_imatrix) = (false, false);
     let mut heal_only_flag: Option<String> = None;
     let (mut scores_path, mut calib_path, mut anchors_path) =
         (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
@@ -146,8 +147,8 @@ pub fn run_compact(args: &[String]) {
         match arg.as_str() {
             "--heal" => { saw_heal = true; opts.heal = true; continue; }
             "--no-heal" => { saw_no_heal = true; opts.heal = false; continue; }
-            "--imatrix" => { opts.use_imatrix = true; heal_only_flag.get_or_insert_with(|| "--imatrix".into()); continue; }
-            "--no-imatrix" => { opts.use_imatrix = false; heal_only_flag.get_or_insert_with(|| "--no-imatrix".into()); continue; }
+            "--imatrix" => { saw_imatrix = true; opts.use_imatrix = true; heal_only_flag.get_or_insert_with(|| "--imatrix".into()); continue; }
+            "--no-imatrix" => { saw_no_imatrix = true; opts.use_imatrix = false; heal_only_flag.get_or_insert_with(|| "--no-imatrix".into()); continue; }
             "--trace-peak-mem" => { trace_peak_mem = true; continue; }
             "--fast" => { fast = true; continue; }
             "--cpu" => { cpu = true; continue; }
@@ -226,10 +227,16 @@ pub fn run_compact(args: &[String]) {
     if saw_heal && saw_no_heal {
         fail_usage("extent compact: --heal and --no-heal cannot be combined");
     }
+    if saw_imatrix && saw_no_imatrix {
+        fail_usage("extent compact: --imatrix and --no-imatrix cannot be combined");
+    }
     if !opts.heal
         && let Some(ref f) = heal_only_flag
     {
         fail_usage(format!("extent compact: {f} requires --heal"));
+    }
+    if !opts.heal && scores_path.is_some() && calib_path.is_some() {
+        fail_usage("extent compact: --calib cannot be combined with --no-heal and --scores (scores are precomputed)");
     }
     let (Some(model_path), Some(output_path), Some(keep_m)) = (model_path, output_path, keep_experts) else {
         usage()
@@ -270,7 +277,7 @@ pub fn run_compact(args: &[String]) {
                 fail_usage(format!("extent compact: {name} must be finite >= 0"));
             }
         }
-        if let Err(e) = opts.drift.validate() {
+        if let Err(e) = opts.drift.validate_for("compact") {
             fail_err(e);
         }
     }
@@ -324,6 +331,8 @@ pub fn run_compact(args: &[String]) {
         compact_extents_no_heal_raw(&model_path, &input_paths, &output_path, &opts)
             .unwrap_or_else(|e| fail_err(e))
     } else {
+        precheck_compact_headers(&model_path, &input_paths, &output_path, &opts)
+            .unwrap_or_else(|e| fail_err(e));
         let dev = if cpu { Device::Cpu } else { Device::Gpu };
         let (mut model, tok) = load_model_exact(&model_path, dev).unwrap_or_else(|e| fail_err(e));
         compact_extents(&mut model, &model_path, &tok, &input_paths, &output_path, &opts)

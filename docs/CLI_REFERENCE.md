@@ -827,7 +827,7 @@ By default, `rustymetal tune` calibrates or inspects a per-checkpoint Fast GPU p
 
 ### 9.10 `rustymetal extent`
 
-Sparse MoE Auto-Extents workflow for BF16 MoE Cores (`LFM2-8B-A1B`, `Gemma 4 26B-A4B`): initialize a `.extent.open/` staging workspace, cache `ExecMode::Exact` sparse top-64 + tail teacher distributions (`RMTCACHE` v1), run LEGO + 65-way KL + anchor training with `RMSTREAM` v1 prefix caching and T0 Core-drift exit-30 rollback, run closed-book greedy recall exams, and seal into an atomic `.extent.gguf` v1 sidecar. Contract: [FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md).
+Sparse MoE Auto-Extents workflow for BF16 MoE Cores (`LFM2-8B-A1B`, `Gemma 4 26B-A4B`): initialize a `.extent.open/` staging workspace, cache `ExecMode::Exact` sparse top-64 + tail teacher distributions (`RMTCACHE` v1), run LEGO + 65-way KL + anchor training with `RMSTREAM` v1 prefix caching and T0 Core-drift exit-30 rollback, run closed-book greedy recall exams, seal into an atomic `.extent.gguf` v1 sidecar, and run REAP-guided REM compaction (`compact`) across sealed `.extent.gguf` sidecars. Contract: [FP_CONTRACT_EXTENT.md](FP_CONTRACT_EXTENT.md).
 
 ```sh
 rustymetal extent init          -m <core> --workspace <dir.extent.open> --layers <L0..L1|L0,L1> [--experts-per-layer <N>] [options]
@@ -835,12 +835,13 @@ rustymetal extent cache-teacher -m <core> --workspace <dir.extent.open> --doc <f
 rustymetal extent step          -m <core> --workspace <dir.extent.open> [options]
 rustymetal extent exam          -m <core> (--workspace <dir> | --extent <file> | --extent-dir <dir>) --probes <file.jsonl> [options]
 rustymetal extent seal          -m <core> --workspace <dir.extent.open> --output <file.extent.gguf> [options]
+rustymetal extent compact       -m <core> (--extent <file> | --extent-dir <dir>)... --keep-experts <M> --output <file.extent.gguf> [options]
 ```
 
 **Exit codes & JSON receipts (`schema: "rustymetal.extent/1"`):**
 
-- Exits **`0`** (ok / ready / pass / sealed), **`10`** (`step` staged: `doc_count < seal_at_docs`), **`20`** (`exam` or `step --run-exam` failed with `failing_doc_ids`), and **`30`** (`step` rolled back on T0 Core-drift breach) emit exactly **one compact JSON line on `stdout`** and all diagnostics/warnings on `stderr`.
-- Exits **`2`** (CLI / flag / pre-load validation / FP-contract faults, including `--fast`) and **`1`** (safety / mount / IO / format / preflight / rollback-fatal refusals, including `--offload-optimizer` and `--quant nvfp4`) emit the error on `stderr` only with **empty `stdout`**.
+- Exits **`0`** (ok / ready / pass / sealed / compacted), **`10`** (`step` staged: `doc_count < seal_at_docs`), **`20`** (`exam` or `step --run-exam` failed with `failing_doc_ids`), and **`30`** (`step` or `compact --heal` rolled back on T0 Core-drift breach, leaving `--output` untouched) emit exactly **one compact JSON line on `stdout`** and all diagnostics/warnings on `stderr`.
+- Exits **`2`** (CLI / flag / pre-load validation / FP-contract faults, including `--fast`, `--no-heal` `GgmlType` mismatch, and `MAX_EXPERTS`) and **`1`** (safety / mount / IO / format / preflight / rollback-fatal refusals, including `--offload-optimizer`, `--quant nvfp4`, `n_group` divisibility, and symlinks) emit the error on `stderr` only with **empty `stdout`**.
 
 | Subcommand | Options |
 |---|---|
@@ -849,5 +850,6 @@ rustymetal extent seal          -m <core> --workspace <dir.extent.open> --output
 | `step` | `-m`/`--model PATH` (required), `--workspace DIR` (required), `--doc-id ID` (repeatable), `--epochs N` (`>= 1`, default `1`), `--lr F` (`1e-4`), `--weight-decay F` (`0.0`), `--lambda-margin F` (`0.0625`), `--lambda-feat F` (`0.125`), `--lambda-router F` (`0.125`), `--max-kl F` (`0.08`), `--max-ppl-rel F` (`0.01`), `--max-router-tv F` (`0.10`), `--min-router-jaccard F` (`0.80`), `--max-router-js F` (optional), `--grad-checkpoint N` (`0` disables, default `1`), `--l-start L` (conflicts with `--no-prefix-cache`), `--no-prefix-cache`, `--skip-preflight`, `--trace-peak-mem`, `--offload-optimizer` (refused, exit `1`), `--run-exam` (requires `--probes FILE`; default `32` max tokens/probe; `--probes`/`--min-doc-recall`/`--min-exam-score` require `--run-exam`), `--fast` (refused, exit `2`), `--cpu`, `-h`/`--help`. |
 | `exam` | `-m`/`--model PATH` (required), mutually exclusive `--workspace DIR` or `--extent FILE` / `--extent-dir DIR` (repeatable), `--probes FILE` (required), `--min-doc-recall F` (`0.80`), `--min-exam-score F` (`0.85`), `--max-tokens N` (`>= 1`, default `32`), `--fast` (refused, exit `2`), `--cpu`, `-h`/`--help`. |
 | `seal` | `-m`/`--model PATH` (required), `--workspace DIR` (required), `--output FILE` (required), `--quant POLICY` (case-insensitive `auto\|f32\|f16\|bf16\|q8_0\|q4_0\|q4_1\|q5_0\|q5_1\|q2_k\|q3_k\|q4_k\|q4_k_m\|q5_k\|q6_k\|iq4_nl\|iq4_xs\|mxfp4\|q1_0\|q2_0\|ptq1_0`; `nvfp4` refused with exit `1`; default `auto`), `--imatrix`, `--allow-unexamined`, `--target-core GGUF` (type matching & `core_fingerprint_sha256` binding), `--cpu`, `-h`/`--help`. |
+| `compact` | `-m`/`--model PATH` (required), `--extent FILE` / `--extent-dir DIR` (repeatable; at least one required), `--keep-experts M` (`1 <= M < E_old`, required), `--output FILE` (required), `--id ID` (`[a-z0-9_-]{1,64}`), `--no-heal` (default raw-byte homogeneous slice, `0` Metal allocs with `--scores`; conflicts with `--heal`), `--heal` (BF16 dequant, anchor-distill heal vs frozen inputs, local imatrix, GGUF seal, T0 Core-drift exit-30 rollback), `--scores FILE` (precomputed T0 REAP JSON; conflicts with `--calib` under `--no-heal`), `--criterion MODE` (`reap-mean\|reap-mass`, default `reap-mean`), `--calib FILE`, `--anchors FILE` (16 lines), `--index-card TEXT` (`<= 16 KiB`), heal-only flags (`--quant POLICY` with `nvfp4` refused exit `1`, `--imatrix` / `--no-imatrix` mutually exclusive, `--epochs N`, `--lr F`, `--weight-decay F`, `--lambda-feat F`, `--lambda-router F`, `--max-kl F`, `--max-ppl-rel F`, `--max-router-tv F`, `--min-router-jaccard F`, `--max-router-js F`; refused exit `2` without `--heal`), `--trace-peak-mem`, `--fast` (refused, exit `2`), `--cpu`, `-h`/`--help`. |
 
 ---

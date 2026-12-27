@@ -22,12 +22,12 @@ use rustymetal::extent::{
     mount_extents_onto_model, parse_compact_scores_json, select_kept_extent_experts_t0,
     write_extent_gguf,
 };
-use rustymetal::gguf::{GgmlType, Gguf, Value};
+use rustymetal::gguf::{self, GgmlType, Gguf, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::json::{self, Json};
 use rustymetal::preflight::PeakMemTracer;
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Device, ExecMode, MatmulImpl};
+use rustymetal::{Device, Dtype, ExecMode, MatmulImpl};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -58,6 +58,10 @@ fn encode_expert_vals(v: &[f32], ty: GgmlType) -> Vec<u8> {
         GgmlType::BF16 => v
             .iter()
             .flat_map(|&x| (reference::dtype::Dtype::BF16.store(x) as u16).to_le_bytes())
+            .collect(),
+        GgmlType::F16 => v
+            .iter()
+            .flat_map(|&x| (reference::dtype::Dtype::F16.store(x) as u16).to_le_bytes())
             .collect(),
         GgmlType::Q8_0 => {
             reference::gguf_quant::quantize(reference::gguf::GgufFormat::Q8_0, v, None).unwrap()
@@ -162,6 +166,39 @@ fn write_header_only_core_gguf(path: &Path, arch: &str, expert_count: u32, n_gro
     let spec = TensorSpec { name: "dummy.weight".into(), ty: GgmlType::F32, dims: vec![4] };
     let mut w = GgufWriter::new(fs::File::create(path).unwrap(), &md, vec![spec]).unwrap();
     w.write_tensor(&encode_f32s(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+    w.finish().unwrap();
+}
+
+/// Rewrite a BF16 synthetic Core GGUF into an F16 Core GGUF so `model.activation_dtype() == Dtype::F16`.
+fn rewrite_bf16_gguf_to_f16(src: &Path, dst: &Path) {
+    let raw = fs::read(src).unwrap();
+    let hdr = gguf::parse_header(&raw).unwrap();
+    let (mut specs, mut payloads) = (Vec::with_capacity(hdr.tensors.len()), Vec::with_capacity(hdr.tensors.len()));
+    for t in &hdr.tensors {
+        let off = hdr.data_start + t.offset;
+        let dims = t.dims.clone();
+        let nb = TensorSpec { name: t.name.clone(), ty: t.ty, dims: dims.clone() }.nbytes().unwrap();
+        let src_bytes = &raw[off..off + nb];
+        if t.ty == GgmlType::BF16 {
+            let f16_bytes: Vec<u8> = src_bytes
+                .as_chunks::<2>().0
+                .iter()
+                .flat_map(|c| {
+                    let f = reference::dtype::Dtype::BF16.load(u32::from(u16::from_le_bytes(*c)));
+                    (reference::dtype::Dtype::F16.store(f) as u16).to_le_bytes()
+                })
+                .collect();
+            specs.push(TensorSpec { name: t.name.clone(), ty: GgmlType::F16, dims });
+            payloads.push(f16_bytes);
+        } else {
+            specs.push(TensorSpec { name: t.name.clone(), ty: t.ty, dims });
+            payloads.push(src_bytes.to_vec());
+        }
+    }
+    let mut w = GgufWriter::new(fs::File::create(dst).unwrap(), &hdr.metadata, specs).unwrap();
+    for b in &payloads {
+        w.write_tensor(b).unwrap();
+    }
     w.finish().unwrap();
 }
 
@@ -387,6 +424,29 @@ fn live_reap_collection_gpu_equals_cpu_0ulp_and_no_heal_e2e() {
         assert_eq!(r_cpu.kept_per_layer, r_gpu.kept_per_layer);
         assert_eq!(r_cpu.output_sha256, r_gpu.output_sha256, "{arch} GPU vs CPU compacted file must be byte-identical");
     }
+
+    // Regression: F16 Gemma 4 Core (`activation_dtype() == Dtype::F16`) live REAP collection must cast
+    // `tap.act_in` to BF16 before `op.down` and match GPU == CPU at 0-ULP without dtype crash.
+    let f16_core = tmp.join("gemma4_f16.gguf");
+    rewrite_bf16_gguf_to_f16(&tmp.join("gemma4_core.gguf"), &f16_core);
+    let f16_fp = core_fingerprint_sha256(&f16_core).unwrap();
+    let (fa, fb) = (tmp.join("g4f16_a.extent.gguf"), tmp.join("g4f16_b.extent.gguf"));
+    write_synth_extent(&fa, "g4f16_a", "gemma4", &f16_fp, &[1, 2], 2, GgmlType::F16, 303, "fa", 2.0);
+    write_synth_extent(&fb, "g4f16_b", "gemma4", &f16_fp, &[1, 2], 2, GgmlType::F16, 307, "fb", 2.0);
+    let (mut mf_cpu, tf_cpu) = load_exact(&f16_core, Device::Cpu);
+    let (mut mf_gpu, tf_gpu) = load_exact(&f16_core, Device::Gpu);
+    assert_eq!(mf_cpu.activation_dtype(), Dtype::F16);
+    assert_eq!(mf_gpu.activation_dtype(), Dtype::F16);
+    let f16_opts = ExtentCompactOptions { extent_id: "g4f16_cmp".into(), keep_experts: 2, ..ExtentCompactOptions::default() };
+    let rf_cpu = compact_extents(&mut mf_cpu, &f16_core, &tf_cpu, &[fa.clone(), fb.clone()], &tmp.join("f16_cpu.extent.gguf"), &f16_opts).unwrap();
+    let rf_gpu = compact_extents(&mut mf_gpu, &f16_core, &tf_gpu, &[fa, fb], &tmp.join("f16_gpu.extent.gguf"), &f16_opts).unwrap();
+    for l in [1u32, 2] {
+        assert!(rf_cpu.scores_per_layer[&l].fire.iter().sum::<u64>() > 0);
+        let bc: Vec<u64> = rf_cpu.scores_per_layer[&l].wsum.iter().map(|x| x.to_bits()).collect();
+        let bg: Vec<u64> = rf_gpu.scores_per_layer[&l].wsum.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(bc, bg, "F16 Core layer {l} GPU vs CPU REAP wsum must be 0-ULP identical");
+    }
+    assert_eq!(rf_cpu.output_sha256, rf_gpu.output_sha256);
 }
 
 #[test]
@@ -665,4 +725,61 @@ fn compact_cli_subprocess_exits_receipts_and_fail_closed_flags() {
     assert_eq!(rb_rec.get("exit_code").and_then(Json::as_u64), Some(30));
     assert_eq!(rb_rec.get("rolled_back").and_then(Json::as_bool), Some(true));
     assert!(String::from_utf8_lossy(&rb.stderr).contains("extent: ROLLED BACK compact (exit 30): breached ["));
+
+    // 7. Fail-closed CLI matrix: --calib + --no-heal --scores, --imatrix + --no-imatrix, heal-only flags,
+    //    --quant nvfp4, compact drift prefix, and pre-load header/output refusal BEFORE load_model_exact.
+    let calib_p = tmp.join("calib.txt");
+    fs::write(&calib_p, "hello calibration line\n").unwrap();
+    let run_cli = |extra: &[&str]| Command::new(bin).args(["extent", "compact"]).args(extra).output().unwrap();
+    let (cs, eas, ebs, eqs, ss, cals, out_s) = (
+        core_p.to_str().unwrap(), ext_a.to_str().unwrap(), ext_b.to_str().unwrap(), ext_q8.to_str().unwrap(),
+        scores_p.to_str().unwrap(), calib_p.to_str().unwrap(), tmp.join("never2.gguf").to_str().unwrap().to_owned(),
+    );
+    let r_calib = run_cli(&["--no-heal", "--scores", ss, "--calib", cals, "-m", cs, "--extent", eas, "--extent", ebs, "--keep-experts", "2", "--output", &out_s]);
+    assert_eq!(r_calib.status.code(), Some(2));
+    assert!(r_calib.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&r_calib.stderr).contains("extent compact: --calib cannot be combined with --no-heal and --scores (scores are precomputed)"));
+
+    let r_im = run_cli(&["--heal", "--imatrix", "--no-imatrix", "-m", cs, "--extent", eas, "--keep-experts", "1", "--output", &out_s]);
+    assert_eq!(r_im.status.code(), Some(2));
+    assert!(r_im.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&r_im.stderr).contains("extent compact: --imatrix and --no-imatrix cannot be combined"));
+
+    for bad_pair in [["--imatrix", "--no-heal"], ["--quant=q8_0", "--no-heal"], ["--max-kl=0.05", "--no-heal"]] {
+        let r = run_cli(&[bad_pair[0], bad_pair[1], "-m", cs, "--extent", eas, "--keep-experts", "1", "--output", &out_s]);
+        assert_eq!(r.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&r.stderr));
+        assert!(r.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&r.stderr).contains("requires --heal"));
+    }
+
+    let r_nv = run_cli(&["--heal", "--quant", "nvfp4", "-m", cs, "--extent", eas, "--keep-experts", "1", "--output", &out_s]);
+    assert_eq!(r_nv.status.code(), Some(1));
+    assert!(r_nv.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&r_nv.stderr).contains("extent: REFUSED: NVFP4 unsupported (no .scale writer / Gemma 4 scale collision)"));
+
+    let r_kl = run_cli(&["--heal", "--max-kl", "-1", "-m", cs, "--extent", eas, "--keep-experts", "1", "--output", &out_s]);
+    assert_eq!(r_kl.status.code(), Some(2));
+    assert!(r_kl.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&r_kl.stderr).contains("extent compact: --max-kl must be finite >= 0"));
+
+    // Pre-load validation proof: header-only Core GGUF cannot be loaded by `load_model_exact`, so
+    // live `--no-heal` (no `--scores`) and `--heal` MUST fail with exact header/output errors first.
+    let hdr_core = tmp.join("hdr_only.gguf");
+    write_header_only_core_gguf(&hdr_core, "lfm2moe", 4, 1);
+    let h_sym = tmp.join("h_sym.extent.gguf");
+    symlink(&ext_a, &h_sym).unwrap();
+    let r_pre_sym = run_cli(&["-m", hdr_core.to_str().unwrap(), "--extent", eas, "--extent", ebs, "--keep-experts", "2", "--output", h_sym.to_str().unwrap()]);
+    assert_eq!(r_pre_sym.status.code(), Some(1));
+    assert!(r_pre_sym.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&r_pre_sym.stderr).contains("extent: REFUSED: unsafe path or symlink at"));
+
+    let r_pre_mix = run_cli(&["-m", hdr_core.to_str().unwrap(), "--extent", eas, "--extent", eqs, "--keep-experts", "2", "--output", &out_s]);
+    assert_eq!(r_pre_mix.status.code(), Some(2));
+    assert!(r_pre_mix.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&r_pre_mix.stderr).contains("extent compact: --no-heal needs matching GgmlType (BF16 vs Q8_0 at blk.2.gate)"));
+
+    let r_pre_heal = run_cli(&["--heal", "-m", hdr_core.to_str().unwrap(), "--extent", eas, "--extent", eqs, "--keep-experts", "2", "--output", &out_s]);
+    assert_eq!(r_pre_heal.status.code(), Some(2));
+    assert!(r_pre_heal.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&r_pre_heal.stderr).contains("extent compact: mixed-quant compaction unsupported"));
 }

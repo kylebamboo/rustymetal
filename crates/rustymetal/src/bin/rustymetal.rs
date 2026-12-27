@@ -79,7 +79,7 @@ Fine-Tune & Steering:
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
   abliterate                     Contrastive refusal-direction probing & directional residual steering
   wsp                            Weight-space patching (auto-deloop, edit, build-cov, unlearn, probe-depth, implant, discover, cache-prelude, tune-loop, apply-edits, export, verify-quant)
-  extent                         Sparse MoE Auto-Extents (init, cache-teacher, step, exam, seal)
+  extent                         Sparse MoE Auto-Extents (init, cache-teacher, step, exam, seal, compact)
 
 Quantize & Prune:
   imatrix                        Collect bit-exact calibration importance matrices for GGUF quantisation

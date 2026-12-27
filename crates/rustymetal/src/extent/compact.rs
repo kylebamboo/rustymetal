@@ -409,6 +409,22 @@ fn rank_all_layers(
     Ok(kept_per_layer)
 }
 
+/// Lightweight (`< 5 ms`, header-only, no Core SHA-256 or weight mapping) pre-load check
+/// validating output hygiene, `.extent.gguf` headers (`NVFP4`, `GgmlType`, duplicate `extent.id`,
+/// `M < E_old`, `MAX_EXPERTS`, `n_group`), `MAX_ANCHOR_PROBES_BYTES`, and `--scores` structure.
+pub fn precheck_compact_headers(
+    core_model_path: &Path,
+    input_paths: &[PathBuf],
+    output_path: &Path,
+    opts: &ExtentCompactOptions,
+) -> Result<()> {
+    let plan = prepare_compact_plan(core_model_path, input_paths, output_path, opts, None, false)?;
+    if let Some(ref scores) = opts.precomputed_scores {
+        let _ = rank_all_layers(&plan, scores, opts.criterion)?;
+    }
+    Ok(())
+}
+
 /// Pure host `--no-heal` raw-byte compaction from precomputed T0 REAP scores:
 /// **0 FP ops**, **0 Metal allocations** (`peak_metal_alloc_bytes == 0`), header-only Core check.
 pub fn compact_extents_no_heal_raw(
@@ -427,7 +443,7 @@ pub fn compact_extents_no_heal_raw(
             "extent compact: compact_extents_no_heal_raw requires precomputed_scores".into(),
         ));
     };
-    let plan = prepare_compact_plan(core_model_path, input_paths, output_path, opts, None)?;
+    let plan = prepare_compact_plan(core_model_path, input_paths, output_path, opts, None, true)?;
     let kept_per_layer = rank_all_layers(&plan, scores, opts.criterion)?;
     let sha = slice_raw_bytes_no_heal(&plan, &kept_per_layer, output_path, opts)?;
 
@@ -467,7 +483,7 @@ pub fn compact_extents(
 ) -> Result<CompactOutcome> {
     ensure_exact_mode(model, "compact")?;
     if opts.heal {
-        opts.drift.validate()?;
+        opts.drift.validate_for("compact")?;
         if opts.epochs == 0 {
             return Err(Error::InvalidArgument("extent compact: --epochs must be >= 1".into()));
         }
@@ -485,7 +501,7 @@ pub fn compact_extents(
         }
     }
 
-    let plan = prepare_compact_plan(core_model_path, input_paths, output_path, opts, Some(model))?;
+    let plan = prepare_compact_plan(core_model_path, input_paths, output_path, opts, Some(model), true)?;
     let anchor_probes = if opts.anchor_probes.is_empty() {
         plan.inputs[0].header.meta.anchor_probes.clone()
     } else {

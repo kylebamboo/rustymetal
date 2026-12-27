@@ -32,7 +32,7 @@ pub use compact::{
     COMPACT_SCORES_SCHEMA, CompactCriterion, CompactLayerStats, CompactOutcome,
     ExtentCompactOptions, MAX_COMPACT_SCORES_BYTES, accumulate_extent_reap_step_t0,
     compact_extents, compact_extents_no_heal_raw, encode_compact_scores_json,
-    parse_compact_scores_json, select_kept_extent_experts_t0,
+    parse_compact_scores_json, precheck_compact_headers, select_kept_extent_experts_t0,
 };
 pub use exam::{
     CoreDriftReport, CoreDriftThresholds, DEFAULT_MAX_KL, DEFAULT_MAX_PPL_REL,

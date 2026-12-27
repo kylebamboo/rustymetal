@@ -1,4 +1,4 @@
-//! `rustymetal extent` subcommand implementation (`init`, `cache-teacher`, `step`, `exam`, `seal`).
+//! `rustymetal extent` subcommand implementation (`init`, `cache-teacher`, `step`, `exam`, `seal`, `compact`).
 //!
 //! Exit code contract (`approved-spec.md` §0, §5, §6):
 //! - `0 | 10 | 20 | 30`: 1-line compact JSON receipt on `stdout` (`schema: "rustymetal.extent/1"`),
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 const SUB_USAGE: &str = "usage: extent init|cache-teacher|step|exam|seal|compact [options]";
 
 const HELP: &str = "\
-rustymetal extent — Sparse MoE Auto-Extents CLI (Slice 1b)
+rustymetal extent — Sparse MoE Auto-Extents CLI
 
 usage:
   rustymetal extent <subcommand> [options]

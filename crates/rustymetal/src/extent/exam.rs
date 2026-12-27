@@ -38,22 +38,27 @@ impl CoreDriftThresholds {
     /// Fail-closed validation rejecting `NaN` / non-finite / out-of-range drift thresholds so
     /// a `NaN` CLI flag can never silently disable exit-30 rollback.
     pub fn validate(&self) -> Result<()> {
+        self.validate_for("step")
+    }
+
+    /// Same as [`Self::validate`], using `extent <cmd>:` as the diagnostic prefix.
+    pub fn validate_for(&self, cmd: &str) -> Result<()> {
         if !self.max_kl.is_finite() || self.max_kl < 0.0 {
-            return Err(Error::InvalidArgument("extent step: --max-kl must be finite >= 0".into()));
+            return Err(Error::InvalidArgument(format!("extent {cmd}: --max-kl must be finite >= 0")));
         }
         if !self.max_ppl_rel.is_finite() || self.max_ppl_rel < 0.0 {
-            return Err(Error::InvalidArgument("extent step: --max-ppl-rel must be finite >= 0".into()));
+            return Err(Error::InvalidArgument(format!("extent {cmd}: --max-ppl-rel must be finite >= 0")));
         }
         if !self.max_router_tv.is_finite() || !(0.0..=1.0).contains(&self.max_router_tv) {
-            return Err(Error::InvalidArgument("extent step: --max-router-tv must be finite in [0, 1]".into()));
+            return Err(Error::InvalidArgument(format!("extent {cmd}: --max-router-tv must be finite in [0, 1]")));
         }
         if !self.min_router_jaccard.is_finite() || !(0.0..=1.0).contains(&self.min_router_jaccard) {
-            return Err(Error::InvalidArgument("extent step: --min-router-jaccard must be finite in [0, 1]".into()));
+            return Err(Error::InvalidArgument(format!("extent {cmd}: --min-router-jaccard must be finite in [0, 1]")));
         }
         if let Some(js) = self.max_router_js
             && (!js.is_finite() || js < 0.0)
         {
-            return Err(Error::InvalidArgument("extent step: --max-router-js must be finite >= 0".into()));
+            return Err(Error::InvalidArgument(format!("extent {cmd}: --max-router-js must be finite >= 0")));
         }
         Ok(())
     }

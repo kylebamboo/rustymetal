@@ -286,8 +286,13 @@ pub(super) fn collect_extent_reap_scores(
                 .map(|&id| if (id as usize) >= cap.e_core { (id as usize - cap.e_core) as u32 } else { 0 })
                 .collect();
             let local_arr = Array::from_indices(&local_idx, cap.idx.shape(), dev)?;
+            let act_in = if tap.act_in.dtype() != op.down.dtype() && tap.act_in.dtype() != Dtype::F32 {
+                tap.act_in.try_astype(op.down.dtype())?
+            } else {
+                tap.act_in.clone()
+            };
             let y_ext = Experts::Dense { w: op.down.clone() }
-                .forward_with(&tap.act_in, &local_arr, MatmulImpl::Exact)?
+                .forward_with(&act_in, &local_arr, MatmulImpl::Exact)?
                 .try_astype(Dtype::F32)?;
             let w_dt = if act_dt == Dtype::F32 {
                 cap.weights_f32.clone()

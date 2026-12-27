@@ -1,7 +1,7 @@
 # Floating-point contract: Sparse MoE Auto-Extents (`extent`)
 
 This document specifies the floating-point, determinism, binary-format, streaming, and guard
-contracts for `rustymetal extent` (`init`, `cache-teacher`, `step`, `exam`, `seal`) and virtual
+contracts for `rustymetal extent` (`init`, `cache-teacher`, `step`, `exam`, `seal`, `compact`) and virtual
 MoE extent mounting (`--extent`, `--extent-dir`, `--mount-staging`). It is linked from
 [FP_CONTRACT.md](FP_CONTRACT.md).
 
@@ -11,7 +11,7 @@ MoE extent mounting (`--extent`, `--extent-dir`, `--mount-staging`). It is linke
   shaders, reusing BF16 `Matmul` / `GatherMatmul` / `geglu` / `SwiGLU` and per-layer activation
   checkpointing (`--grad-checkpoint`). Quantized Core backward (`--fast-train` T1
   `simdgroup_matrix` `dX`), Gemma 4 YOCO donor prefix caching, Qwen4 HC=4 prefix caching,
-  `--allow-quant-transfer`, `extent compact`, and Metal 4 sparse IO are deferred to Slice 2/3.
+  `--allow-quant-transfer`, and Metal 4 sparse IO are deferred to Slice 2/3.
 - **Tier T2 (`ExecMode::Exact`, `GPU == CPU` `0-ULP` `to_bits()`):**
   - `extent cache-teacher`, `extent step` (Slice 1), `extent exam` forward passes, and local
     staging-only `imatrix` collection run strictly under `ExecMode::Exact` and
