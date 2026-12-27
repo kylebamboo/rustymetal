@@ -29,6 +29,163 @@ static inline float4 t1_moe_load4(
         t1_to_f32(X[x_row + long(ko + 3u) * x_cs]));
 }
 
+template <typename F>
+struct T1BucketActDecode {
+    static constant constexpr uint ROW_CHUNK = 4u;
+
+    static inline float4 deq(uint w, uint e, typename F::Meta m) {
+        return float4(F::deq(w, e, m), F::deq(w, e + 1u, m), F::deq(w, e + 2u, m), F::deq(w, e + 3u, m));
+    }
+};
+
+template <>
+struct T1BucketActDecode<T1GgufQ5K> {
+    static constant constexpr uint ROW_CHUNK = 2u;
+
+    static inline float4 deq(uint w, uint, T1GgufQ5K::Meta m) { return T1GgufQ5K::deq4(w, m); }
+};
+
+// On M3 Ultra, the four-row IQ1 gate/up loop spills for F32 and BF16.
+// Decode a quartet together and keep at most two activation rows live per pass.
+template <uint TAG>
+struct T1BucketActDecode<T1GgufIQ1<TAG>> {
+    typedef T1GgufIQ1<TAG> F;
+    static constant constexpr uint ROW_CHUNK = 2u;
+
+    static inline float4 deq(uint w, uint e, typename F::Meta m) { return F::deq4(w, e, m); }
+};
+
+// The four-row ternary gate/up loop spills lane registers for F32 on M3 Ultra.
+template <uint TAG>
+struct T1BucketActDecode<T1GgufTQ<TAG>> {
+    typedef T1GgufTQ<TAG> F;
+    static constant constexpr uint ROW_CHUNK = 2u;
+
+    static inline float4 deq(uint w, uint e, typename F::Meta m) {
+        const uint4 codes = (uint4(w >> (2u * e)) >> uint4(0u, 2u, 4u, 6u)) & 3u;
+        return float4(int4(codes) - 1) * m.a;
+    }
+};
+
+template <typename T, typename F>
+struct T1BucketQmvRem1 {
+    static inline void run(
+        device const T* X, device const uint* QS, device const uint* MT,
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs, uint K,
+        long xr0, long x_cs, bool al0, bool contig, uint lane,
+        thread float& acc0, thread float& acc1
+    ) {
+        constexpr uint W_PER_SEG = 16u / F::PER;
+        constexpr uint Q_PER_W = F::PER / 4u;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const uint k0 = seg << 4;
+            const typename F::Meta ms0 = F::seg(MT, wrow0, k0, K);
+            const typename F::Meta ms1 = F::seg(MT, wrow1, k0, K);
+            const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, K);
+            const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, K);
+            uint ws0[W_PER_SEG], ws1[W_PER_SEG];
+            t1_load_seg_words_shared<F, W_PER_SEG>(QS, qb0, ws0);
+            if (has_c1) t1_load_seg_words_shared<F, W_PER_SEG>(QS, qb1, ws1);
+            _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                const uint w0 = ws0[j];
+                const uint w1 = has_c1 ? ws1[j] : 0u;
+                const typename F::Meta mw0 = F::word(ms0, j);
+                const typename F::Meta mw1 = F::word(ms1, j);
+                _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                    const uint ko = k0 + j * F::PER + (q << 2);
+                    const float4 xv = t1_moe_load4(X, xr0, ko, x_cs, al0, contig);
+                    const float4 dw0 = T1BucketActDecode<F>::deq(w0, q << 2u, mw0);
+                    acc0 += dot(xv, dw0);
+                    if (has_c1) {
+                        const float4 dw1 = T1BucketActDecode<F>::deq(w1, q << 2u, mw1);
+                        acc1 += dot(xv, dw1);
+                    }
+                }
+            }
+        }
+    }
+};
+
+template <typename T>
+struct T1BucketQmvRem1<T, T1GgufQ5K> {
+    static inline void run(
+        device const T* X, device const uint* QS, device const uint* MT,
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs, uint K,
+        long xr0, long x_cs, bool al0, bool contig, uint lane,
+        thread float& acc0, thread float& acc1
+    ) {
+        float acc[2] = {0.0f, 0.0f};
+        T1MoeQmvLoop<T, T1GgufQ5K, false>::run(X, QS, MT, wrow0, wrow1, has_c1, n_segs, K, xr0, x_cs, al0, contig, lane, acc);
+        acc0 = acc[0];
+        acc1 = acc[1];
+    }
+};
+
+template <typename T, typename F>
+struct T1BucketActRem1 {
+    static inline void run(
+        device const T* X, device const uint* G_QS, device const uint* G_MT,
+        device const uint* U_QS, device const uint* U_MT,
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs, uint K,
+        long xr0, long x_cs, bool al0, bool contig, uint lane,
+        thread float& g0, thread float& g1, thread float& u0, thread float& u1
+    ) {
+        constexpr uint W_PER_SEG = 16u / F::PER;
+        constexpr uint Q_PER_W = F::PER / 4u;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const uint k0 = seg << 4;
+            const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, K);
+            const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, K);
+            const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, K);
+            const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, K);
+            const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, K);
+            const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, K);
+            uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
+            t1_load_seg_words_shared<F, W_PER_SEG>(G_QS, qb0, wgs0);
+            t1_load_seg_words_shared<F, W_PER_SEG>(U_QS, qb0, wus0);
+            if (has_c1) {
+                t1_load_seg_words_shared<F, W_PER_SEG>(G_QS, qb1, wgs1);
+                t1_load_seg_words_shared<F, W_PER_SEG>(U_QS, qb1, wus1);
+            }
+            _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                const uint wg0 = wgs0[j], wu0 = wus0[j];
+                const uint wg1 = has_c1 ? wgs1[j] : 0u, wu1 = has_c1 ? wus1[j] : 0u;
+                const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
+                const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
+                _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                    const uint ko = k0 + j * F::PER + (q << 2);
+                    const float4 xv = t1_moe_load4(X, xr0, ko, x_cs, al0, contig);
+                    const float4 dg0 = T1BucketActDecode<F>::deq(wg0, q << 2u, mwg0);
+                    const float4 du0 = T1BucketActDecode<F>::deq(wu0, q << 2u, mwu0);
+                    g0 += dot(xv, dg0);
+                    u0 += dot(xv, du0);
+                    if (has_c1) {
+                        const float4 dg1 = T1BucketActDecode<F>::deq(wg1, q << 2u, mwg1);
+                        const float4 du1 = T1BucketActDecode<F>::deq(wu1, q << 2u, mwu1);
+                        g1 += dot(xv, dg1);
+                        u1 += dot(xv, du1);
+                    }
+                }
+            }
+        }
+    }
+};
+
+template <typename T>
+struct T1BucketActRem1<T, T1GgufQ5K> {
+    static inline void run(
+        device const T* X, device const uint* G_QS, device const uint* G_MT,
+        device const uint* U_QS, device const uint* U_MT,
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs, uint K,
+        long xr0, long x_cs, bool al0, bool contig, uint lane,
+        thread float& g0, thread float& g1, thread float& u0, thread float& u1
+    ) {
+        float ag[2] = {0.0f, 0.0f}, au[2] = {0.0f, 0.0f};
+        T1MoeQmvActLoop<T, T1GgufQ5K, false>::run(X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, K, xr0, x_cs, al0, contig, lane, ag, au);
+        g0 = ag[0]; g1 = ag[1]; u0 = au[0]; u1 = au[1];
+    }
+};
+
 static inline float t1_moe_bucket_epilogue(float s, float b, uint aux, float clamp_c) {
     if (aux == 2u) return t1_moe_clamped_relu2(s, clamp_c);
     return (aux == 1u) ? (s + b) : s;
@@ -86,36 +243,7 @@ template <typename T, typename F>
 
         if (rem == 1u) {
             float acc0 = 0.0f, acc1 = 0.0f;
-            for (uint seg = lane; seg < n_segs; seg += 32u) {
-                const uint k0 = seg << 4;
-                const typename F::Meta ms0 = F::seg(MT, wrow0, k0, P.k);
-                const typename F::Meta ms1 = F::seg(MT, wrow1, k0, P.k);
-                const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
-                const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
-                uint ws0[W_PER_SEG], ws1[W_PER_SEG];
-                t1_load_seg_words_shared<F, W_PER_SEG>(QS, qb0, ws0);
-                if (has_c1) t1_load_seg_words_shared<F, W_PER_SEG>(QS, qb1, ws1);
-                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                    const uint w0 = ws0[j];
-                    const uint w1 = has_c1 ? ws1[j] : 0u;
-                    const typename F::Meta mw0 = F::word(ms0, j);
-                    const typename F::Meta mw1 = F::word(ms1, j);
-                    _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
-                        const uint ko = k0 + j * F::PER + (q << 2);
-                        const float4 xv = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
-                        const float4 dw0 = float4(
-                            F::deq(w0, (q << 2) + 0u, mw0), F::deq(w0, (q << 2) + 1u, mw0),
-                            F::deq(w0, (q << 2) + 2u, mw0), F::deq(w0, (q << 2) + 3u, mw0));
-                        acc0 += dot(xv, dw0);
-                        if (has_c1) {
-                            const float4 dw1 = float4(
-                                F::deq(w1, (q << 2) + 0u, mw1), F::deq(w1, (q << 2) + 1u, mw1),
-                                F::deq(w1, (q << 2) + 2u, mw1), F::deq(w1, (q << 2) + 3u, mw1));
-                            acc1 += dot(xv, dw1);
-                        }
-                    }
-                }
-            }
+            T1BucketQmvRem1<T, F>::run(X, QS, MT, wrow0, wrow1, has_c1, n_segs, P.k, xr0, P.x_cs, al0, contig, lane, acc0, acc1);
             const float s0 = simd_sum(acc0), s1 = simd_sum(acc1);
             if (lane == 0u) {
                 const ulong y0 = ulong(rows[m_off]) * P.n;
@@ -158,17 +286,13 @@ template <typename T, typename F>
                         const float4 x1 = t1_moe_load4(X, xr1, ko, P.x_cs, al1, contig);
                         const float4 x2 = (rem > 2u) ? t1_moe_load4(X, xr2, ko, P.x_cs, al2, contig) : float4(0.0f);
                         const float4 x3 = (rem > 3u) ? t1_moe_load4(X, xr3, ko, P.x_cs, al3, contig) : float4(0.0f);
-                        const float4 dw0 = float4(
-                            F::deq(w0, (q << 2) + 0u, mw0), F::deq(w0, (q << 2) + 1u, mw0),
-                            F::deq(w0, (q << 2) + 2u, mw0), F::deq(w0, (q << 2) + 3u, mw0));
+                        const float4 dw0 = T1BucketActDecode<F>::deq(w0, q << 2u, mw0);
                         acc0.x += dot(x0, dw0);
                         acc0.y += dot(x1, dw0);
                         if (rem > 2u) acc0.z += dot(x2, dw0);
                         if (rem > 3u) acc0.w += dot(x3, dw0);
                         if (has_c1) {
-                            const float4 dw1 = float4(
-                                F::deq(w1, (q << 2) + 0u, mw1), F::deq(w1, (q << 2) + 1u, mw1),
-                                F::deq(w1, (q << 2) + 2u, mw1), F::deq(w1, (q << 2) + 3u, mw1));
+                            const float4 dw1 = T1BucketActDecode<F>::deq(w1, q << 2u, mw1);
                             acc1.x += dot(x0, dw1);
                             acc1.y += dot(x1, dw1);
                             if (rem > 2u) acc1.z += dot(x2, dw1);
@@ -222,37 +346,6 @@ static inline float t1_moe_apply_act(
     }
     return act * u;
 }
-
-template <typename F>
-struct T1BucketActDecode {
-    static constant constexpr uint ROW_CHUNK = 4u;
-
-    static inline float4 deq(uint w, uint e, typename F::Meta m) {
-        return float4(F::deq(w, e, m), F::deq(w, e + 1u, m), F::deq(w, e + 2u, m), F::deq(w, e + 3u, m));
-    }
-};
-
-// On M3 Ultra, the four-row IQ1 gate/up loop spills for F32 and BF16.
-// Decode a quartet together and keep at most two activation rows live per pass.
-template <uint TAG>
-struct T1BucketActDecode<T1GgufIQ1<TAG>> {
-    typedef T1GgufIQ1<TAG> F;
-    static constant constexpr uint ROW_CHUNK = 2u;
-
-    static inline float4 deq(uint w, uint e, typename F::Meta m) { return F::deq4(w, e, m); }
-};
-
-// The four-row ternary gate/up loop spills lane registers for F32 on M3 Ultra.
-template <uint TAG>
-struct T1BucketActDecode<T1GgufTQ<TAG>> {
-    typedef T1GgufTQ<TAG> F;
-    static constant constexpr uint ROW_CHUNK = 2u;
-
-    static inline float4 deq(uint w, uint e, typename F::Meta m) {
-        const uint4 codes = (uint4(w >> (2u * e)) >> uint4(0u, 2u, 4u, 6u)) & 3u;
-        return float4(int4(codes) - 1) * m.a;
-    }
-};
 
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_bucket_qmv_act(
@@ -317,42 +410,7 @@ template <typename T, typename F>
 
         if (rem == 1u) {
             float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
-            for (uint seg = lane; seg < n_segs; seg += 32u) {
-                const uint k0 = seg << 4;
-                const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, P.k);
-                const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
-                const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
-                const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
-                const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
-                const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
-                uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
-                t1_load_seg_words_shared<F, W_PER_SEG>(G_QS, qb0, wgs0);
-                t1_load_seg_words_shared<F, W_PER_SEG>(U_QS, qb0, wus0);
-                if (has_c1) {
-                    t1_load_seg_words_shared<F, W_PER_SEG>(G_QS, qb1, wgs1);
-                    t1_load_seg_words_shared<F, W_PER_SEG>(U_QS, qb1, wus1);
-                }
-                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                    const uint wg0 = wgs0[j], wu0 = wus0[j];
-                    const uint wg1 = has_c1 ? wgs1[j] : 0u, wu1 = has_c1 ? wus1[j] : 0u;
-                    const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
-                    const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
-                    _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
-                        const uint ko = k0 + j * F::PER + (q << 2);
-                        const float4 xv = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
-                        const float4 dg0 = T1BucketActDecode<F>::deq(wg0, q << 2u, mwg0);
-                        const float4 du0 = T1BucketActDecode<F>::deq(wu0, q << 2u, mwu0);
-                        g0 += dot(xv, dg0);
-                        u0 += dot(xv, du0);
-                        if (has_c1) {
-                            const float4 dg1 = T1BucketActDecode<F>::deq(wg1, q << 2u, mwg1);
-                            const float4 du1 = T1BucketActDecode<F>::deq(wu1, q << 2u, mwu1);
-                            g1 += dot(xv, dg1);
-                            u1 += dot(xv, du1);
-                        }
-                    }
-                }
-            }
+            T1BucketActRem1<T, F>::run(X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P.k, xr0, P.x_cs, al0, contig, lane, g0, g1, u0, u1);
             const ulong y0 = ulong(r0_id) * P.n;
             const float sg0 = simd_sum(g0), su0 = simd_sum(u0);
             const float sg1 = simd_sum(g1), su1 = simd_sum(u1);

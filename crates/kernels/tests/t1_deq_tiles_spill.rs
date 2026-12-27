@@ -85,6 +85,18 @@ fn t1_deq_tiles_all_touched_gemm_pipelines_zero_register_spill() {
         }
     }
     assert_eq!(q5k_il_checked, 9);
+
+    let mut q5k_moe_checked = 0usize;
+    for kind in ["qmv", "qmv_act", "bucket_qmv", "bucket_qmv_act"] {
+        for dt in DTYPES {
+            let name = format!("t1_moe_gguf_{kind}_q5_k_{dt}");
+            let func = moe_lib.function(&name).unwrap();
+            let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
+            assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
+            q5k_moe_checked += 1;
+        }
+    }
+    assert_eq!(q5k_moe_checked, 12);
 }
 
 #[test]

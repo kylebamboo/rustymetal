@@ -1,60 +1,27 @@
 // Tier T1 Q5_K matvec for M == 1 decode (`ExecMode::Fast`, `K % 256 == 0`, contiguous activations)
 // over the verbatim interleaved rows of `reference::gguf` (one u32 array per row: per 256-element
 // super-block 44 words = 176 bytes, the 4 header words `[d | dmin << 16, s0, s1, s2]`, 8 verbatim
-// `qh` words (`qh[32]`: bit `j` of byte `l` is the 5th bit of element `32*j + l`), then 32 verbatim
-// `qs` words in Q4_K nibble order; bound as both QS and META). Lane `l` owns half (`h = j & 1`) of
-// 64-element chunk `c = j >> 1` (`j = l & 7`) of super-block `l >> 3` (16 low-nibble + 16 high-nibble
-// elements = 32 weights per lane); each element evaluates `fma(q, d1, -m1)` before multiplying by `x`
-// (avoiding massive-activation cancellation on zero weights).
+// `qh` words (`qh[32]`: bit `s` of byte `l` is the 5th bit of element `32*s + l`), then 32 verbatim
+// `qs` words in Q4_K nibble order; bound as both QS and META). Lane `l` (`j = l & 7`) owns byte
+// group `4*j..4*j+3` across all 8 sub-blocks of super-block `l >> 3` (32 weights/lane, 100% coalesced
+// `qh`, `qs`, and `x` loads, 8-lane `simd_shuffle` header share via `t1_q5k_row_dot_8lane`, single
+// fused `sb` loop in `t1_q5k_act`); each element evaluates `fma(q, d1, -m1)` before `dot` (avoiding
+// massive-activation cancellation on zero weights).
 // Not the exact tier: the f32 sums reassociate the 256-element chains of the T2 kernel.
 
-// The lane's 32 activations: 16 low-nibble (`x_lo`) + 16 high-nibble (`x_hi`) elements of chunk
-// `c = j >> 1`, half `h = j & 1` (contiguous float4 loads, zero shuffle).
+// The lane's 32 activations: 4 contiguous elements (`float4`) from each of the 8 sub-blocks of
+// super-block `sb` at byte group `j = lane & 7` (8 coalesced `vec<T, 4>` loads across lanes `0..7`).
 template <typename T>
 static inline void t1_q5k_load_x(
     device const vec<T, 4>* a4,
     uint sb,
     uint j,
-    thread float4 (&x_lo)[4],
-    thread float4 (&x_hi)[4]
+    thread float4 (&x)[8]
 ) {
-    device const vec<T, 4>* xp = a4 + (ulong(sb) * 64ul + ulong(j >> 1) * 16ul + ulong(j & 1u) * 4ul);
-    _Pragma("unroll") for (uint w = 0u; w < 4u; ++w) {
-        x_lo[w] = float4(xp[w]);
-        x_hi[w] = float4(xp[8u + w]);
+    device const vec<T, 4>* xp = a4 + (ulong(sb) * 64ul + ulong(j));
+    _Pragma("unroll") for (uint s = 0u; s < 8u; ++s) {
+        x[s] = float4(xp[s * 8u]);
     }
-}
-
-static inline float t1_q5k_row_dot(
-    device const uint* blk,
-    uint j,
-    const thread float4 (&x_lo)[4],
-    const thread float4 (&x_hi)[4]
-) {
-    const uint c = j >> 1;
-    const uint h = j & 1u;
-    const uint4 hdr = *reinterpret_cast<device const uint4*>(blk);
-    const half2 dd = as_type<half2>(hdr.x);
-    const uint sc_w = (c < 2u) ? (hdr.y & 0x3f3f3f3fu) : ((hdr.w & 0x0f0f0f0fu) | ((hdr.y & 0xc0c0c0c0u) >> 2u));
-    const uint mn_w = (c < 2u) ? (hdr.z & 0x3f3f3f3fu) : (((hdr.w >> 4u) & 0x0f0f0f0fu) | ((hdr.z & 0xc0c0c0c0u) >> 2u));
-    const uint sc_sh = (c & 1u) << 4u;
-    const float d1_lo = float(dd.x) * float((sc_w >> sc_sh) & 0xffu);
-    const float d1_hi = float(dd.x) * float((sc_w >> (sc_sh + 8u)) & 0xffu);
-    const float neg_m1_lo = -(float(dd.y) * float((mn_w >> sc_sh) & 0xffu));
-    const float neg_m1_hi = -(float(dd.y) * float((mn_w >> (sc_sh + 8u)) & 0xffu));
-    const uint4 qh  = *reinterpret_cast<device const uint4*>(blk + 4u + h * 4u);
-    const uint4 qs  = *reinterpret_cast<device const uint4*>(blk + 12u + c * 8u + h * 4u);
-    const uint qh_sh = c << 1u;
-    float acc = 0.0f;
-    _Pragma("unroll") for (uint w = 0u; w < 4u; ++w) {
-        const uint qw = qs[w];
-        const uint hw = qh[w];
-        const uint ql = (qw & 0x0f0f0f0fu) | (((hw >> qh_sh) & 0x01010101u) << 4u);
-        const uint qhi = ((qw >> 4u) & 0x0f0f0f0fu) | (((hw >> (qh_sh + 1u)) & 0x01010101u) << 4u);
-        acc += dot(x_lo[w], fma(float4(as_type<uchar4>(ql)), d1_lo, neg_m1_lo))
-             + dot(x_hi[w], fma(float4(as_type<uchar4>(qhi)), d1_hi, neg_m1_hi));
-    }
-    return acc;
 }
 
 template <typename T, uint NR, uint NSG, bool ADD_RES>
@@ -82,26 +49,26 @@ static inline void t1_q5k_qmv_body(
     if (n_base + NR <= p.n) {
         device const uint* base = QS + ulong(n_base) * sb_stride;
         for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
-            float4 x_lo[4], x_hi[4];
-            t1_q5k_load_x<T>(a4, sb, j, x_lo, x_hi);
+            float4 x[8];
+            t1_q5k_load_x<T>(a4, sb, j, x);
             device const uint* blk = base + ulong(sb) * 44ul;
             _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
-                acc[r] += t1_q5k_row_dot(blk, j, x_lo, x_hi);
+                acc[r] += t1_q5k_row_dot_8lane(blk, lane, x);
                 blk += sb_stride;
             }
         }
     } else {
         for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
-            float4 x_lo[4], x_hi[4];
-            t1_q5k_load_x<T>(a4, sb, j, x_lo, x_hi);
+            float4 x[8];
+            t1_q5k_load_x<T>(a4, sb, j, x);
             const ulong sb_off = ulong(sb) * 44ul;
             _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
                 const ulong row_off = ulong(min(n_base + r, p.n - 1u)) * sb_stride + sb_off;
-                acc[r] += t1_q5k_row_dot(QS + row_off, j, x_lo, x_hi);
+                acc[r] += t1_q5k_row_dot_8lane(QS + row_off, lane, x);
             }
         }
     }
-    _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
+    _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
         const float s = simd_sum(acc[r]);
         if (lane == 0u && n_base + r < p.n) {
             const ulong idx = ulong(b) * p.n + n_base + r;
@@ -140,7 +107,7 @@ template <typename T, uint NR, uint NSG>
 }
 
 // Fused dense `[gate; up]` + SwiGLU (p.m == 0) | GeGLU (p.m != 0): rows `0..p.n` of the weight are
-// the gate, rows `p.n..2 * p.n` the up projection; as `t1_gguf_qmv_act` with the Q5_K row schedule.
+// the gate, rows `p.n..2 * p.n` the up projection; single fused `sb` loop sharing `x[8]` across gate+up.
 template <typename T, uint NR, uint NSG>
 [[kernel]] void t1_q5k_act(
     device const T*          A  [[buffer(0)]],
@@ -163,25 +130,31 @@ template <typename T, uint NR, uint NSG>
     const ulong row_stride_u = ulong(p.n) * sb_stride;
     float acc_g[NR], acc_u[NR];
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
-    for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
-        float4 x_lo[4], x_hi[4];
-        t1_q5k_load_x<T>(a4, sb, j, x_lo, x_hi);
-        const ulong sb_off = ulong(sb) * 44ul;
-        _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
-            device const uint* g_blk = QS + ulong(min(n_base + r, p.n - 1u)) * sb_stride + sb_off;
-            acc_g[r] += t1_q5k_row_dot(g_blk, j, x_lo, x_hi);
+    if (n_base + NR <= p.n) {
+        device const uint* base = QS + ulong(n_base) * sb_stride;
+        for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
+            float4 x[8];
+            t1_q5k_load_x<T>(a4, sb, j, x);
+            device const uint* g_blk = base + ulong(sb) * 44ul;
+            _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
+                acc_g[r] += t1_q5k_row_dot_8lane(g_blk, lane, x);
+                acc_u[r] += t1_q5k_row_dot_8lane(g_blk + row_stride_u, lane, x);
+                g_blk += sb_stride;
+            }
+        }
+    } else {
+        for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
+            float4 x[8];
+            t1_q5k_load_x<T>(a4, sb, j, x);
+            const ulong sb_off = ulong(sb) * 44ul;
+            _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
+                device const uint* g_blk = QS + ulong(min(n_base + r, p.n - 1u)) * sb_stride + sb_off;
+                acc_g[r] += t1_q5k_row_dot_8lane(g_blk, lane, x);
+                acc_u[r] += t1_q5k_row_dot_8lane(g_blk + row_stride_u, lane, x);
+            }
         }
     }
-    for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
-        float4 x_lo[4], x_hi[4];
-        t1_q5k_load_x<T>(a4, sb, j, x_lo, x_hi);
-        const ulong sb_off = ulong(sb) * 44ul;
-        _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
-            device const uint* u_blk = QS + ulong(min(n_base + r, p.n - 1u)) * sb_stride + row_stride_u + sb_off;
-            acc_u[r] += t1_q5k_row_dot(u_blk, j, x_lo, x_hi);
-        }
-    }
-    _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
+    _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
         const float g = simd_sum(acc_g[r]);
         const float u = simd_sum(acc_u[r]);
         const uint col = n_base + r;

@@ -105,6 +105,48 @@ struct T1MoeQmvLoop<T, F, true> {
     }
 };
 
+template <typename T>
+struct T1MoeQmvLoop<T, T1GgufQ5K, false> {
+    static inline void run(
+        device const T* X, device const uint* QS, device const uint* MT,
+        ulong wrow0, ulong wrow1, bool has1, uint n_segs, uint K,
+        long x_row, long x_cs, bool aligned4, bool contig, uint lane,
+        thread float (&acc)[2]
+    ) {
+        (void)MT;
+        const ulong nsb = ulong(K >> 8);
+        const ulong row_stride = nsb * 44ul;
+        device const uint* r0 = QS + wrow0 * row_stride;
+        device const uint* r1 = QS + wrow1 * row_stride;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const uint k0 = seg << 4;
+            const ulong sb_off = ulong(seg >> 4) * 44ul;
+            const uint sb_j = (seg & 15u) >> 1;
+            const uint sh_nib = (sb_j & 1u) << 2;
+            const ulong l0 = ulong((seg & 1u) << 2);
+            const ulong qh_off = 4ul + l0;
+            const ulong qs_off = 12ul + ulong((sb_j >> 1) << 3) + l0;
+            device const uint* b0 = r0 + sb_off;
+            device const uint* b1 = r1 + sb_off;
+            const float2 dm0 = t1_q5k_dm_8lane(b0, sb_j);
+            const float2 dm1 = has1 ? t1_q5k_dm_8lane(b1, sb_j) : float2(0.0f);
+            const packed_uint4 qs0 = *reinterpret_cast<device const packed_uint4*>(b0 + qs_off);
+            const packed_uint4 qh0 = *reinterpret_cast<device const packed_uint4*>(b0 + qh_off);
+            const packed_uint4 qs1 = has1 ? *reinterpret_cast<device const packed_uint4*>(b1 + qs_off) : packed_uint4(0u);
+            const packed_uint4 qh1 = has1 ? *reinterpret_cast<device const packed_uint4*>(b1 + qh_off) : packed_uint4(0u);
+            _Pragma("unroll") for (uint w = 0u; w < 4u; ++w) {
+                const float4 xv = t1_moe_qmv_load4(X, x_row, k0 + (w << 2), x_cs, aligned4, contig);
+                const uint q0 = ((qs0[w] >> sh_nib) & 0x0f0f0f0fu) | (((qh0[w] >> sb_j) & 0x01010101u) << 4u);
+                acc[0] += dot(xv, fma(float4(as_type<uchar4>(q0)), dm0.x, dm0.y));
+                if (has1) {
+                    const uint q1 = ((qs1[w] >> sh_nib) & 0x0f0f0f0fu) | (((qh1[w] >> sb_j) & 0x01010101u) << 4u);
+                    acc[1] += dot(xv, fma(float4(as_type<uchar4>(q1)), dm1.x, dm1.y));
+                }
+            }
+        }
+    }
+};
+
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_qmv(
     device const T*               X    [[buffer(0)]],
@@ -246,6 +288,57 @@ struct T1MoeQmvActLoop<T, F, true> {
             if (has1) {
                 acc_g[1] += T1Fp4Qmv<F>::dot16(T1Fp4Qmv<F>::load_seg(G_QS, G_MT, wrow1, seg, K, rsg1), xe);
                 acc_u[1] += T1Fp4Qmv<F>::dot16(T1Fp4Qmv<F>::load_seg(U_QS, U_MT, wrow1, seg, K, rsu1), xe);
+            }
+        }
+    }
+};
+
+template <typename T>
+struct T1MoeQmvActLoop<T, T1GgufQ5K, false> {
+    static inline void run(
+        device const T* X,
+        device const uint* G_QS, device const uint* G_MT,
+        device const uint* U_QS, device const uint* U_MT,
+        ulong wrow0, ulong wrow1, bool has1, uint n_segs, uint K,
+        long x_row, long x_cs, bool aligned4, bool contig, uint lane,
+        thread float (&acc_g)[2], thread float (&acc_u)[2]
+    ) {
+        (void)G_MT;
+        (void)U_MT;
+        const ulong nsb = ulong(K >> 8);
+        const ulong row_stride = nsb * 44ul;
+        device const uint* g0 = G_QS + wrow0 * row_stride;
+        device const uint* u0 = U_QS + wrow0 * row_stride;
+        device const uint* g1 = G_QS + wrow1 * row_stride;
+        device const uint* u1 = U_QS + wrow1 * row_stride;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const uint k0 = seg << 4;
+            const ulong sb_off = ulong(seg >> 4) * 44ul;
+            const uint sb_j = (seg & 15u) >> 1;
+            const uint sh_nib = (sb_j & 1u) << 2;
+            const ulong l0 = ulong((seg & 1u) << 2);
+            const ulong qh_off = 4ul + l0;
+            const ulong qs_off = 12ul + ulong((sb_j >> 1) << 3) + l0;
+            device const uint* bg0 = g0 + sb_off;
+            device const uint* bu0 = u0 + sb_off;
+            device const uint* bg1 = g1 + sb_off;
+            device const uint* bu1 = u1 + sb_off;
+            const float2 dmg0 = t1_q5k_dm_8lane(bg0, sb_j);
+            const float2 dmu0 = t1_q5k_dm_8lane(bu0, sb_j);
+            const float2 dmg1 = has1 ? t1_q5k_dm_8lane(bg1, sb_j) : float2(0.0f);
+            const float2 dmu1 = has1 ? t1_q5k_dm_8lane(bu1, sb_j) : float2(0.0f);
+            _Pragma("unroll") for (uint w = 0u; w < 4u; ++w) {
+                const float4 xv = t1_moe_qmv_load4(X, x_row, k0 + (w << 2), x_cs, aligned4, contig);
+                const uint qg0 = ((bg0[qs_off + w] >> sh_nib) & 0x0f0f0f0fu) | (((bg0[qh_off + w] >> sb_j) & 0x01010101u) << 4u);
+                const uint qu0 = ((bu0[qs_off + w] >> sh_nib) & 0x0f0f0f0fu) | (((bu0[qh_off + w] >> sb_j) & 0x01010101u) << 4u);
+                acc_g[0] += dot(xv, fma(float4(as_type<uchar4>(qg0)), dmg0.x, dmg0.y));
+                acc_u[0] += dot(xv, fma(float4(as_type<uchar4>(qu0)), dmu0.x, dmu0.y));
+                if (has1) {
+                    const uint qg1 = ((bg1[qs_off + w] >> sh_nib) & 0x0f0f0f0fu) | (((bg1[qh_off + w] >> sb_j) & 0x01010101u) << 4u);
+                    const uint qu1 = ((bu1[qs_off + w] >> sh_nib) & 0x0f0f0f0fu) | (((bu1[qh_off + w] >> sb_j) & 0x01010101u) << 4u);
+                    acc_g[1] += dot(xv, fma(float4(as_type<uchar4>(qg1)), dmg1.x, dmg1.y));
+                    acc_u[1] += dot(xv, fma(float4(as_type<uchar4>(qu1)), dmu1.x, dmu1.y));
+                }
             }
         }
     }

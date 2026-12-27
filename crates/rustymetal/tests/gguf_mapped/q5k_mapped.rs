@@ -439,13 +439,17 @@ fn q5k_t1_fast_accuracy_determinism_qmv_add_act_moe_and_non_cancelling() {
     }
 
     // Massive-activation non-cancelling guard on `t1_gguf_q5k_qmv` (M=1):
-    // `q = 16` (`qh = 0xff, qs = 0x00`), `sc = 2`, `mn = 32`, `d = dmin = 1.0` -> `w = 2*16 - 32 = 0.0` exact
-    // everywhere; multiplying by `x = 1e6` stays exact `0.0` (no catastrophic cancellation).
-    let zero_blk = make_q5k_block(0x3c00, 0x3c00, [2; 8], [32; 8], [0xff; 32], [0x00; 128]);
-    let w_zero = GgufWeight::from_blocks(&zero_blk, GgufFormat::Q5K, &[1, 256], d).unwrap();
-    let mut big_x = vec![1.0f32; 256];
-    big_x[7] = 1.0e6;
-    big_x[199] = -1.0e6;
-    let y_zero = Array::from_slice(&big_x, &[1, 256], d).unwrap().try_fast_gguf_matmul(&w_zero).unwrap().to_vec().unwrap();
-    assert_eq!(y_zero, vec![0.0f32], "t1_gguf_q5k_qmv must evaluate fma(q, d1, -m1) before dot");
+    // `sc = 2`, `mn = 32`, `d = dmin = 1.0`: element 0 has `q = 16` (`w = 0.0`, `x = 2^24`),
+    // element 1 has `q = 17` (`w = 2.0`, `x = 1.0`), all other `x = 0`. Per-weight `fma(q, d1, -m1)`
+    // before `dot` yields exact `2.0`, whereas regrouped `d1*dot(q,x) - m1*sum(x)` loses `x[1]` in
+    // `2^24 + 1` and rounds `16*2^24 + 17` to `2^28 + 32`, yielding `64.0`.
+    let mut cancel_qs = [0x00u8; 128];
+    cancel_qs[1] = 0x01;
+    let cancel_blk = make_q5k_block(0x3c00, 0x3c00, [2; 8], [32; 8], [0xff; 32], cancel_qs);
+    let w_cancel = GgufWeight::from_blocks(&cancel_blk, GgufFormat::Q5K, &[1, 256], d).unwrap();
+    let mut big_x = vec![0.0f32; 256];
+    big_x[0] = (1u32 << 24) as f32;
+    big_x[1] = 1.0;
+    let y_cancel = Array::from_slice(&big_x, &[1, 256], d).unwrap().try_fast_gguf_matmul(&w_cancel).unwrap().to_vec().unwrap();
+    assert_eq!(y_cancel, vec![2.0f32], "t1_gguf_q5k_qmv must evaluate fma(q, d1, -m1) before dot");
 }
