@@ -67,14 +67,25 @@ pub(super) fn calibrate_profile(
             })
         },
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(calibration_error)?;
     if let Some((profile, summary)) = resolved {
         eprintln!("{}", summary.format(&profile));
         if cfg.as_json && let Some(store) = document_store {
-            println!("{}", store.document(&profile).map_err(|e| e.to_string())?.to_json());
+            println!("{}", store.document(&profile).map_err(calibration_error)?.to_json());
         }
     }
     Ok(())
+}
+
+pub(super) fn calibration_error(error: Error) -> String {
+    match error {
+        Error::Io(message) | Error::InvalidArgument(message) | Error::Unsupported(message)
+            if message.starts_with("tune: ") =>
+        {
+            message
+        }
+        error => format!("tune: {error}"),
+    }
 }
 
 pub(super) struct LiveCalibrationModel<'a> {
@@ -196,7 +207,8 @@ pub(super) fn sparse_probe_eligible(topology: &KvModelTopology) -> bool {
     let tail = TAIL_ROWS.div_ceil(SEAL_ROWS);
     // The quantised probe arms use four-bit V. Require independent full-global
     // donors for the sparse arm and leave local/state layers on their own paths.
-    topology.allows_unsupervised_sparse(SPARSE_TOP_K, sinks, tail)
+    topology.budget.global_kv_layers > 0
+        && topology.allows_unsupervised_sparse(SPARSE_TOP_K, sinks, tail)
         && topology
             .layers
             .iter()

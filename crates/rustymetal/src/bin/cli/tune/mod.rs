@@ -90,7 +90,8 @@ options:
   -h, --help                 Print this help and exit
 
 The default cache is $XDG_CACHE_HOME/rustymetal/profiles (fallback: ~/.cache/rustymetal/profiles).
---steps, --long-ctx, --triplets, and --seed select the legacy A-B-A hill-climber.";
+--out, --ledger, --steps, --long-ctx, --triplets, --seed, --ctx, --ctx-size, and --profile select
+the legacy A-B-A hill-climber and cannot be combined with --recalibrate.";
 
 
 /// Combined Tier T1 thresholds and `serve` knob configuration evaluated by the hill-climber.
@@ -399,7 +400,11 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| USAGE.to_string())
         };
-        cfg.legacy_search |= matches!(flag, "--out" | "--ledger" | "--steps" | "--long-ctx" | "--triplets" | "--seed");
+        cfg.legacy_search |= matches!(
+            flag,
+            "--out" | "--ledger" | "--steps" | "--long-ctx" | "--triplets" | "--seed"
+                | "--ctx" | "--ctx-size" | "--profile"
+        );
         match flag {
             "--allow-battery" if inline.is_none() => cfg.allow_battery = true,
             "--no-tune-profile" | "--no-autotune" if inline.is_none() => cfg.no_tune_profile = true,
@@ -457,7 +462,7 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
         }
     }
     if cfg.exact || cfg.cpu { return Err(TUNE_EXACT_REFUSAL.into()); }
-    if cfg.recalibrate && cfg.legacy_search && !cfg.no_tune_profile && !cfg.dry_run {
+    if cfg.recalibrate && cfg.legacy_search {
         return Err(RECALIBRATE_LEGACY_REFUSAL.into());
     }
     if cfg.steps.saturating_add(8) >= cfg.ctx_len {

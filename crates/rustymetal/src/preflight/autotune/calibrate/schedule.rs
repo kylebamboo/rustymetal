@@ -16,11 +16,18 @@ enum Lever {
 }
 
 impl Lever {
-    fn rows(self) -> usize {
-        match self {
-            Self::Gemm => 8,
-            Self::Moe => 48,
-            Self::Mm64 | Self::GgufAct => 32,
+    fn rows(self, kind: ScheduleKind) -> Option<usize> {
+        match (self, kind) {
+            (Self::Moe, ScheduleKind::Expert { count }) => {
+                // Enough total rows for the early bucketed dispatch, below
+                // the late cutoff. Larger expert pools need too many rows.
+                let rows = count.div_ceil(4).max(12);
+                (count > 0 && rows < 32).then_some(rows)
+            }
+            (Self::Moe, _) => None,
+            (Self::Gemm, ScheduleKind::Gguf) => Some(6),
+            (Self::Gemm, _) => Some(8),
+            (Self::Mm64 | Self::GgufAct, _) => Some(32),
         }
     }
 
@@ -29,7 +36,7 @@ impl Lever {
             Self::Gemm => t.t1_gemm_min_m = if early { 5 } else { 16 },
             Self::Mm64 => t.t1_gemm_mm64_min_m = if early { 24 } else { 64 },
             Self::GgufAct => t.t1_gguf_act_mm64_min_rows = if early { 24 } else { 64 },
-            Self::Moe => t.t1_moe_mm_min_rows = if early { 4 } else { 16 },
+            Self::Moe => t.t1_moe_mm_min_rows = if early { 4 } else { 32 },
         }
     }
 }
@@ -77,32 +84,31 @@ impl Measurement {
         dtype: Dtype,
     ) -> Result<()> {
         let k = shape.k;
-        let m = match shape.kind {
-            // Keep both arms eligible for bucketed dispatch while giving each
-            // active expert eight routed rows, between the two cutoffs.
-            ScheduleKind::Expert { count } if count >= 6 => 48.max(count.div_ceil(4).min(49)),
-            ScheduleKind::Expert { count } => 8 * count,
-            ScheduleKind::Gguf if matches!(lever, Lever::Gemm) => 6,
-            _ => lever.rows(),
+        let Some(m) = lever.rows(shape.kind) else {
+            return Ok(());
         };
-        if m == 0 || k == 0 {
+        if k == 0 {
             return Ok(());
         }
         let Some(elements) = m.checked_mul(k).filter(|&n| n <= 1 << 20) else {
             return Ok(());
         };
-        let x_shape = [m, 1, k];
-        let dense_dims = [m, k];
-        let dims = if matches!(shape.kind, ScheduleKind::Expert { .. }) {
-            &x_shape[..]
-        } else {
-            &dense_dims
+        let (x, ids) = match shape.kind {
+            ScheduleKind::Expert { count } => {
+                let ids: Vec<_> = (0..m)
+                    .map(|i| (i / 4).min(count.saturating_sub(1)) as u32)
+                    .collect();
+                (
+                    Array::from_slice(&vec![0.25; elements], &[m, 1, k], Device::Gpu)?,
+                    Array::from_indices(&ids, &[m, 1], Device::Gpu)?,
+                )
+            }
+            _ => (
+                Array::from_slice(&vec![0.25; elements], &[m, k], Device::Gpu)?,
+                Array::from_indices(&[0], &[1, 1], Device::Gpu)?,
+            ),
         };
-        let x = Array::from_slice(&vec![0.25; elements], dims, Device::Gpu)?.try_astype(dtype)?;
-        let ids = (0..m)
-            .map(|i| (i / 8).min(m / 8 - 1) as u32)
-            .collect::<Vec<_>>();
-        let ids = Array::from_indices(&ids, &[m, 1], Device::Gpu)?;
+        let x = x.try_astype(dtype)?;
         x.eval()?;
         let run = |early| -> Result<Duration> {
             let mut t = base;
@@ -196,4 +202,65 @@ pub fn probe_schedules(
         .filter(|p| matches!(p.kind, ScheduleKind::FusedAct));
     measure(fused, Lever::GgufAct, &mut t1, dtype, deadline)?;
     Ok((t1, moe.then_some(t1.t1_moe_mm_min_rows)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_probe_straddles_bucketed_dispatch_and_skips_large_pools() -> Result<()> {
+        let lever = Lever::Moe;
+        let mut early = T1Thresholds::DEFAULT;
+        let mut late = early;
+        lever.threshold(&mut early, true);
+        lever.threshold(&mut late, false);
+        early.validate()?;
+        late.validate()?;
+        assert_eq!((early.t1_moe_mm_min_rows, late.t1_moe_mm_min_rows), (4, 32));
+        for count in 1..=124 {
+            let rows = lever.rows(ScheduleKind::Expert { count });
+            assert_eq!(rows, Some(count.div_ceil(4).max(12)));
+            let rows = rows.unwrap_or_else(|| panic!("missing MoE rows for {count} experts"));
+            let uses_buckets = |t1| {
+                crate::moe::use_fast_gguf_bucketed(
+                    reference::gguf::GgufFormat::Q4_0,
+                    rows,
+                    count,
+                    32,
+                    true,
+                    t1,
+                )
+            };
+            assert!(uses_buckets(early));
+            assert!(!uses_buckets(late));
+        }
+        for count in [0, 125, 256] {
+            assert_eq!(lever.rows(ScheduleKind::Expert { count }), None);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gguf_schedule_probes_six_gemm_rows_with_dummy_routing() -> Result<()> {
+        let gemm_ran = std::cell::Cell::new(false);
+        let shape = ScheduleShape {
+            kind: ScheduleKind::Gguf,
+            format: "Q4_0".into(),
+            n: 32,
+            k: 32,
+            run: Box::new(|x, ids| {
+                assert_eq!(ids.shape(), &[1, 1]);
+                if x.shape()[0] == 6 {
+                    assert_eq!(x.shape(), &[6, 32]);
+                    gemm_ran.set(true);
+                }
+                Ok(x.clone())
+            }),
+        };
+        probe_schedules(&[shape], Dtype::F32)?;
+        assert!(gemm_ran.get());
+        Ok(())
+    }
 }

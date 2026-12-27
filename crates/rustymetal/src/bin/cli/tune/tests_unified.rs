@@ -37,12 +37,6 @@ fn tune_refresh_flags_and_legacy_output_parse() {
             .unwrap_or_else(|e| panic!("legacy output: {e}"))
             .legacy_search
     );
-    assert_eq!(
-        parse_args(&["--recalibrate".into(), "--out=legacy.json".into()])
-            .err()
-            .unwrap_or_else(|| panic!("legacy output conflicts with forced refresh")),
-        super::RECALIBRATE_LEGACY_REFUSAL,
-    );
     for flag in ["--recalibrate=false", "--no-autotune=false"] {
         assert_eq!(
             parse_args(&[flag.into()])
@@ -50,6 +44,67 @@ fn tune_refresh_flags_and_legacy_output_parse() {
                 .unwrap_or_else(|| panic!("boolean value must be omitted")),
             super::USAGE
         );
+    }
+}
+
+#[test]
+fn explicit_context_and_profile_select_legacy_search() {
+    for (flag, value) in [
+        ("--profile", "interactive"),
+        ("--ctx", "8192"),
+        ("--ctx-size", "8192"),
+    ] {
+        assert!(
+            parse_args(&[flag.into(), value.into()])
+                .unwrap_or_else(|e| panic!("{flag}: {e}"))
+                .legacy_search
+        );
+    }
+}
+
+#[test]
+fn recalibrate_refuses_legacy_flags_even_with_bypass_or_dry_run() {
+    for mut args in [
+        vec!["--out=legacy.json"],
+        vec!["--out=legacy.json", "--no-tune-profile"],
+        vec!["--out=legacy.json", "--no-autotune"],
+        vec!["--out=legacy.json", "--dry-run"],
+        vec!["--profile=interactive"],
+        vec!["--ctx=8192"],
+        vec!["--ctx-size=8192"],
+    ] {
+        args.push("--recalibrate");
+        let args: Vec<String> = args.into_iter().map(String::from).collect();
+        assert_eq!(
+            parse_args(&args).err().as_deref(),
+            Some(super::RECALIBRATE_LEGACY_REFUSAL),
+            "{args:?}",
+        );
+    }
+}
+
+#[test]
+fn calibration_errors_have_one_tune_prefix() {
+    use rustymetal::Error;
+    for (error, expected) in [
+        (
+            Error::Io("tune: cannot determine profiles path (set XDG_CACHE_HOME or HOME)".into()),
+            "tune: cannot determine profiles path (set XDG_CACHE_HOME or HOME)",
+        ),
+        (
+            Error::InvalidArgument("tune: aborted before start: on battery".into()),
+            "tune: aborted before start: on battery",
+        ),
+        (
+            Error::Unsupported("tune: checkpoint calibration requires Fast GPU execution".into()),
+            "tune: checkpoint calibration requires Fast GPU execution",
+        ),
+        (
+            Error::Format("invalid fingerprint".into()),
+            "tune: malformed input: invalid fingerprint",
+        ),
+    ] {
+        assert_eq!(super::calibration::calibration_error(error), expected);
     }
 }
 
@@ -90,9 +145,15 @@ fn sparse_probe_checks_independent_global_topology_and_trained_indexers() {
             unsupported
         ])));
     }
-    assert!(!sparse_probe_eligible(&KvModelTopology::from_layers(vec![
-        local
-    ])));
+    for span in [128, 320] {
+        let local_only = KvLayerTopology {
+            span: KvSpanKind::SlidingWindow(span),
+            ..eligible
+        };
+        assert!(!sparse_probe_eligible(&KvModelTopology::from_layers(vec![
+            local_only
+        ])));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -101,7 +162,8 @@ fn fast_gpu_calibration_exercises_real_sealed_and_phase_smooth_decode() -> rusty
     use super::calibration::LiveCalibrationModel;
     use rustymetal::nn::{Config, LlamaModel, Weights};
     use rustymetal::preflight::autotune::{
-        KvChoice, UnifiedProfileMode, calibrate::calibrate_checkpoint,
+        KvChoice, UnifiedProfileKnobs, UnifiedProfileMode, apply_unified_profile_overrides,
+        calibrate::calibrate_checkpoint,
     };
     use rustymetal::{
         Array, Device, Dtype, ExecMode, T1Thresholds, T1ThresholdsGuard, active_t1_thresholds,
@@ -199,7 +261,35 @@ fn fast_gpu_calibration_exercises_real_sealed_and_phase_smooth_decode() -> rusty
     assert_eq!(active_t1_thresholds(), prior);
     profile.t1_thresholds.validate()?;
     assert_eq!(profile.serve_knobs.kv_quant, Some(KvChoice::Tq4));
+    assert_eq!(profile.kv_sparse_top_k, None);
     assert_eq!(profile.kv_sparse_delta, Some("phase-smooth"));
+    let defaults = apply_unified_profile_overrides(&profile, UnifiedProfileKnobs::default());
+    assert_eq!(defaults.kv_sparse_top_k, None);
+    assert_eq!(defaults.kv_sparse_delta, None);
+    let sparse = apply_unified_profile_overrides(
+        &profile,
+        UnifiedProfileKnobs {
+            kv_sparse_top_k: Some(Some(4)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(sparse.kv_sparse_top_k, Some(Some(4)));
+    assert_eq!(sparse.kv_sparse_delta, Some("phase-smooth"));
+    for explicit in [
+        UnifiedProfileKnobs {
+            kv_sparse_top_k: Some(None),
+            ..Default::default()
+        },
+        UnifiedProfileKnobs {
+            kv_quant: Some(None),
+            kv_sparse_top_k: Some(Some(4)),
+            ..Default::default()
+        },
+    ] {
+        let merged = apply_unified_profile_overrides(&profile, explicit);
+        assert_eq!(merged.kv_sparse_top_k, explicit.kv_sparse_top_k);
+        assert_eq!(merged.kv_sparse_delta, None);
+    }
     assert!(
         profile
             .kv_probe_mean_kl

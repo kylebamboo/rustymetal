@@ -78,7 +78,6 @@ pub fn calibrate_checkpoint(
                 {
                     profile.kv_probe_mean_kl = Some(kl.mean);
                     if kl.accepted() {
-                        profile.kv_sparse_top_k = Some(SPARSE_TOP_K);
                         profile.kv_sparse_delta = Some("phase-smooth");
                     }
                 }

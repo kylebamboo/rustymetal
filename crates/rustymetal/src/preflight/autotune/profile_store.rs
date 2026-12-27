@@ -19,7 +19,7 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UnifiedProfile {
     pub t1_thresholds: T1Thresholds,
-    /// Measured override for the per-expert MoE crossover, when a supported schedule was probed.
+    /// Measured MoE crossover in total routed rows, when a supported schedule was probed.
     pub moe_crossover: Option<usize>,
     pub serve_knobs: TunedServeKnobs,
     pub kv_sparse_top_k: Option<usize>,
@@ -64,16 +64,17 @@ pub fn apply_unified_profile_overrides(
     });
     let use_cached_sparse = explicit.kv_quant.is_none_or(|q| Some(q) == cached_quant)
         && explicit.kv_sparse_top_k.is_none_or(|k| k.is_some());
+    let kv_sparse_top_k = explicit.kv_sparse_top_k.or_else(|| {
+        use_cached_sparse
+            .then_some(profile.kv_sparse_top_k)
+            .flatten()
+            .map(Some)
+    });
     UnifiedProfileKnobs {
         kv_quant: explicit.kv_quant.or(cached_quant),
-        kv_sparse_top_k: explicit.kv_sparse_top_k.or_else(|| {
-            use_cached_sparse
-                .then_some(profile.kv_sparse_top_k)
-                .flatten()
-                .map(Some)
-        }),
+        kv_sparse_top_k,
         kv_sparse_delta: explicit.kv_sparse_delta.or_else(|| {
-            use_cached_sparse
+            (use_cached_sparse && kv_sparse_top_k.flatten().is_some())
                 .then_some(profile.kv_sparse_delta)
                 .flatten()
         }),
@@ -209,10 +210,10 @@ impl UnifiedProfileStore {
             "phase-smooth" => Some("phase-smooth"),
             _ => None,
         })?;
-        if (kv_sparse_delta.is_some() && kv_sparse_top_k.is_none())
-            || (kv_sparse_top_k.is_some() && serve_knobs.kv_quant != Some(KvChoice::Tq4))
+        if (kv_sparse_delta.is_some() || kv_sparse_top_k.is_some())
+            && serve_knobs.kv_quant != Some(KvChoice::Tq4)
         {
-            return Err("sparse settings require sealed TQ4 and a positive top-k".into());
+            return Err("sparse settings require sealed TQ4".into());
         }
         let kv_probe_mean_kl = optional(doc, "kv_probe_mean_kl", |v| {
             v.as_f64().filter(|k| k.is_finite() && *k >= 0.0)
@@ -233,15 +234,20 @@ impl UnifiedProfileStore {
     }
 
     fn check_directory(&self) -> Result<()> {
-        match fs::symlink_metadata(&self.dir) {
-            Ok(meta) if meta.is_dir() => Ok(()),
-            Ok(_) => Err(Error::Io(format!(
-                "{}: expected a profile directory",
-                self.dir.display()
-            ))),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(io(&self.dir, e)),
+        for ancestor in self.dir.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            match fs::symlink_metadata(ancestor) {
+                Ok(meta) if meta.is_dir() => return Ok(()),
+                Ok(_) => {
+                    return Err(Error::Io(format!(
+                        "{}: expected a profile directory",
+                        ancestor.display()
+                    )));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(ancestor, e)),
+            }
         }
+        Ok(())
     }
 
     fn check_write_target(&self) -> Result<()> {

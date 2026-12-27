@@ -288,6 +288,27 @@ fn profile_refuses_fifo_directory_and_symlink_targets() {
 }
 
 #[test]
+fn profile_refuses_missing_directories_under_a_symlinked_parent() -> crate::Result<()> {
+    let dir = TmpPath::dir("unified-profile", "symlink-parent");
+    let target = dir.join("target");
+    let link = dir.join("link");
+    fs::create_dir(&target).map_err(|e| io(&target, e))?;
+    std::os::unix::fs::symlink(&target, &link).map_err(|e| io(&link, e))?;
+    let mut store = store(&dir);
+    store.dir = link.join("rustymetal/profiles");
+    let error = store
+        .write(&rich_profile())
+        .err()
+        .unwrap_or_else(|| panic!("symlinked parent accepted"));
+    assert_eq!(
+        error.to_string(),
+        format!("I/O error: {}: expected a profile directory", link.display())
+    );
+    assert!(!target.join("rustymetal").exists());
+    Ok(())
+}
+
+#[test]
 fn profile_rejects_oversized_stale_and_out_of_bounds_values() {
     let dir = TmpPath::dir("unified-profile", "validation");
     let store = store(&dir);
@@ -373,6 +394,51 @@ fn profile_rejects_oversized_stale_and_out_of_bounds_values() {
         ..profile
     };
     assert!(store.write(&invalid).is_err());
+}
+
+#[test]
+fn sparse_delta_round_trips_without_turning_on_sparse_routing() -> crate::Result<()> {
+    let dir = TmpPath::dir("unified-profile", "sparse-delta");
+    let store = store(&dir);
+    let mut profile = UnifiedProfile {
+        kv_sparse_top_k: None,
+        ..rich_profile()
+    };
+    store.write(&profile)?;
+    assert_eq!(store.read()?, Some(profile.clone()));
+    let defaults = apply_unified_profile_overrides(&profile, UnifiedProfileKnobs::default());
+    assert_eq!(defaults.kv_sparse_top_k, None);
+    assert_eq!(defaults.kv_sparse_delta, None);
+    for (kv_quant, kv_sparse_top_k, delta) in [
+        (None, Some(Some(8)), Some("phase-smooth")),
+        (None, Some(None), None),
+        (Some(None), Some(Some(8)), None),
+    ] {
+        let merged = apply_unified_profile_overrides(
+            &profile,
+            UnifiedProfileKnobs {
+                kv_quant,
+                kv_sparse_top_k,
+                ..Default::default()
+            },
+        );
+        assert_eq!(merged.kv_sparse_top_k, kv_sparse_top_k);
+        assert_eq!(merged.kv_sparse_delta, delta);
+    }
+    profile.serve_knobs.kv_quant = Some(KvChoice::F16);
+    for (top_k, delta) in [(None, Some("phase-smooth")), (Some(8), None)] {
+        profile.kv_sparse_top_k = top_k;
+        profile.kv_sparse_delta = delta;
+        let err = store
+            .write(&profile)
+            .err()
+            .unwrap_or_else(|| panic!("sparse F16 profile accepted"));
+        assert_eq!(
+            err.to_string(),
+            "malformed input: sparse settings require sealed TQ4"
+        );
+    }
+    Ok(())
 }
 
 #[test]

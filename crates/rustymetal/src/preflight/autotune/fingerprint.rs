@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 const SAMPLE_BYTES: usize = 4096;
 const CONFIG_MAX_BYTES: usize = 16 << 20;
+const GGUF_HEADER_MAX_BYTES: usize = 64 << 20;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct CheckpointFingerprint([u64; 4]);
@@ -90,7 +91,7 @@ pub fn compute_checkpoint_fingerprint(
             let mut file = open_checkpoint(shard)?;
             let len = file.metadata().map_err(|e| io(shard, e))?.len();
             let (start, tensors, _) = crate::safetensors::parse_header_from_fd(&mut file, shard)?;
-            hash_header(&mut hash, &mut file, shard, len, start)?;
+            hash_header(&mut hash, &mut file, shard, len, start, start)?;
             samples.observe(
                 file,
                 shard,
@@ -135,7 +136,16 @@ fn hash_gguf_shard(
     hash: &mut FingerprintHash,
     samples: &mut Samples,
 ) -> Result<()> {
-    hash_header(hash, &mut file, path, len, head.data_start)?;
+    // The GGUF parser caps metadata and descriptors at 64 MiB. Any excess
+    // before data_start is alignment padding.
+    hash_header(
+        hash,
+        &mut file,
+        path,
+        len,
+        head.data_start,
+        head.data_start.min(GGUF_HEADER_MAX_BYTES),
+    )?;
     samples.observe(
         file,
         path,
@@ -165,12 +175,12 @@ fn hash_header(
     path: &Path,
     len: u64,
     start: usize,
+    mut remaining: usize,
 ) -> Result<()> {
     hash.update_u64_le(len);
     hash.update_u64_le(start as u64);
     file.seek(SeekFrom::Start(0)).map_err(|e| io(path, e))?;
     let mut buffer = [0u8; 8192];
-    let mut remaining = start;
     while remaining > 0 {
         let n = remaining.min(buffer.len());
         file.read_exact(&mut buffer[..n]).map_err(|e| io(path, e))?;
