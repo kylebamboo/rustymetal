@@ -1,251 +1,69 @@
 //! Slice 2a (`paged-kv-hybrid-recurrent`) proofs:
 //! - Compacted `PagedPoolGeometry` (`num_attn_layers`, `~75%` fewer layers on 3:1 hybrids)
-//! - Exact `0-ULP` GPU == CPU == contiguous (`AttnImpl::Exact` & `AttnImpl::Flash`) for
-//!   `Qwen35Hybrid` (incl. `output_gate`, partial `rotary_dim`, LoRA) and `Lfm2` / `Lfm2Moe`
-//!   (`F32` residual over `BF16` / `F32` KV, dense + MoE FFN)
-//! - Fast GPU dense / `TqK8V4` / `SealedTq4` repeatability on both architectures
-//! - Recurrent `PagedSeq` fail-closed mid-`truncate` / mid-`fork_prefix` pinned refusal strings,
-//!   exact-anchor `fork()`, `release()`, and atomic `PagedBatchWriteTx` rollback of `LinearState`
+//! - Exact `0-ULP` GPU == CPU == contiguous (`AttnImpl::Exact` & `AttnImpl::Flash`, incl. initial
+//!   prefill logits and committed GDN/ShortConv `LinearState` bits) for `Qwen35Hybrid` and
+//!   `Lfm2` / `Lfm2Moe`
+//! - Fast GPU dense, packed `TqK8V4` (`tq4_protect_boundaries = false` asserting T1 paged kernel
+//!   dispatch + boundary-Q8 case), and `SealedTq4` crossing the 80-token seal boundary (`>= 1`
+//!   packed sealed page created and attended)
+//! - Recurrent `PagedSeq` fail-closed mid-`truncate` / mid-`fork_prefix`, public raw append
+//!   desync refusals (`begin_append` + `begin_batch_append`), and atomic rollback
 //! - Non-eligible recurrent architectures (`NemotronH` Mamba2, `Qwen4`, pure-linear) stay refused.
 
+use super::paged_hybrid_fixtures::{
+    build_qwen35_hybrid, write_tiny_lfm2_gguf, write_tiny_nemotron_h_mamba_gguf,
+};
 use super::{ALLOC_GATE, TmpPath, det_vec, write_tiny_qwen4_gguf};
-use reference::gguf::GgufFormat;
-use reference::rng::Rng;
-use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
-use rustymetal::gguf_write::{GgufWriter, TensorSpec};
-use rustymetal::kvcache::{KvCacheConfig, KvQuant, PagedKvPool, PagedPoolGeometry};
-use rustymetal::nn::{ArchId, Config, LlamaModel, Weights};
+use rustymetal::alloc::{kernel_profile, set_kernel_profile};
+use rustymetal::gguf::Gguf;
+use rustymetal::kvcache::{KvCache, KvCacheConfig, KvQuant, PagedKvPool, PagedPoolGeometry, PagedSeq, SlotQkv};
+use rustymetal::nn::ArchId;
 use rustymetal::serve::ServeConfig;
 use rustymetal::serve::paged::{paged_raw_bytes, validate_paged_kv_model};
 use rustymetal::{Array, AttnImpl, Device, Dtype, Error, ExecMode, Result};
-use std::collections::HashMap;
-use std::fs::File;
-use std::path::Path;
 
-fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+struct ProfileGuard;
+impl ProfileGuard {
+    fn start() -> Self {
+        set_kernel_profile(true);
+        let _ = kernel_profile();
+        Self
+    }
+    fn drain(&self) -> Vec<(String, usize, f64)> {
+        kernel_profile()
+    }
+}
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        set_kernel_profile(false);
+        let _ = kernel_profile();
+    }
 }
 
-/// Build an in-memory synthetic `Qwen35Hybrid` model (`BF16`, `head_dim = 64`,
-/// `partial_rotary_factor = 0.5`, `attn_output_gate = true`) with `kinds[i] == true` for GDN.
-fn build_qwen35_hybrid(kinds: &[bool], dev: Device) -> Result<LlamaModel> {
-    let (v, d, h, hkv, hd, ff) = (80usize, 48usize, 4usize, 2usize, 64usize, 64usize);
-    let (hk, hv, dk, dv, kc) = (2usize, 4usize, 32usize, 8usize, 4usize);
-    let conv_c = 2 * hk * dk + hv * dv;
-    let kinds_json = format!(
-        "[{}]",
-        kinds
-            .iter()
-            .map(|&lin| if lin { "\"linear_attention\"" } else { "\"full_attention\"" })
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let cfg_json = format!(
-        r#"{{"architectures":["Qwen3_5ForConditionalGeneration"],"model_type":"qwen3_5","tie_word_embeddings":true,
-        "text_config":{{"model_type":"qwen3_5_text","hidden_size":{d},"num_hidden_layers":{},"num_attention_heads":{h},
-        "num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{ff},"vocab_size":{v},"rms_norm_eps":1e-6,
-        "attn_output_gate":true,"full_attention_interval":4,"layer_types":{kinds_json},"linear_conv_kernel_dim":{kc},
-        "linear_key_head_dim":{dk},"linear_num_key_heads":{hk},"linear_num_value_heads":{hv},"linear_value_head_dim":{dv},
-        "tie_word_embeddings":true,"rope_parameters":{{"rope_type":"default","rope_theta":1000000.0,"partial_rotary_factor":0.5}}}}}}"#,
-        kinds.len()
-    );
-    let config = Config::from_json(&rustymetal::json::parse(&cfg_json)?)?;
-    let mut r = Rng::new(3501);
-    let mut wts = HashMap::new();
-    let mut add = |name: String, shape: &[usize], lo: f32, hi: f32, dt: Dtype| -> Result<()> {
-        let n: usize = shape.iter().product();
-        let vals: Vec<f32> = (0..n).map(|_| r.uniform(lo, hi)).collect();
-        let a = Array::from_slice(&vals, shape, dev)?;
-        wts.insert(name, if dt == Dtype::F32 { a } else { a.try_astype(dt)? });
-        Ok(())
-    };
-    let p = "model.language_model";
-    add(format!("{p}.embed_tokens.weight"), &[v, d], -0.4, 0.4, Dtype::BF16)?;
-    let s_d = 1.0 / (d as f32).sqrt();
-    for (i, &lin) in kinds.iter().enumerate() {
-        let l = format!("{p}.layers.{i}");
-        if lin {
-            let lp = format!("{l}.linear_attn");
-            add(format!("{lp}.in_proj_qkv.weight"), &[conv_c, d], -s_d, s_d, Dtype::BF16)?;
-            add(format!("{lp}.in_proj_z.weight"), &[hv * dv, d], -s_d, s_d, Dtype::BF16)?;
-            add(format!("{lp}.in_proj_b.weight"), &[hv, d], -2.0 * s_d, 2.0 * s_d, Dtype::BF16)?;
-            add(format!("{lp}.in_proj_a.weight"), &[hv, d], -4.0 * s_d, 4.0 * s_d, Dtype::BF16)?;
-            add(format!("{lp}.conv1d.weight"), &[conv_c, 1, kc], -0.6, 0.6, Dtype::BF16)?;
-            add(format!("{lp}.dt_bias"), &[hv], -0.8, 0.8, Dtype::BF16)?;
-            add(format!("{lp}.A_log"), &[hv], -1.5, 1.5, Dtype::F32)?;
-            add(format!("{lp}.norm.weight"), &[dv], 0.6, 1.4, Dtype::F32)?;
-            add(format!("{lp}.out_proj.weight"), &[d, hv * dv], -0.25, 0.25, Dtype::BF16)?;
-        } else {
-            add(format!("{l}.self_attn.q_proj.weight"), &[h * hd * 2, d], -s_d, s_d, Dtype::BF16)?;
-            add(format!("{l}.self_attn.k_proj.weight"), &[hkv * hd, d], -s_d, s_d, Dtype::BF16)?;
-            add(format!("{l}.self_attn.v_proj.weight"), &[hkv * hd, d], -s_d, s_d, Dtype::BF16)?;
-            add(format!("{l}.self_attn.o_proj.weight"), &[d, h * hd], -0.2, 0.2, Dtype::BF16)?;
-            add(format!("{l}.self_attn.q_norm.weight"), &[hd], -0.2, 0.2, Dtype::BF16)?;
-            add(format!("{l}.self_attn.k_norm.weight"), &[hd], -0.2, 0.2, Dtype::BF16)?;
-        }
-        add(format!("{l}.mlp.gate_proj.weight"), &[ff, d], -s_d, s_d, Dtype::BF16)?;
-        add(format!("{l}.mlp.up_proj.weight"), &[ff, d], -s_d, s_d, Dtype::BF16)?;
-        add(format!("{l}.mlp.down_proj.weight"), &[d, ff], -0.2, 0.2, Dtype::BF16)?;
-        add(format!("{l}.input_layernorm.weight"), &[d], -0.2, 0.2, Dtype::BF16)?;
-        add(format!("{l}.post_attention_layernorm.weight"), &[d], -0.2, 0.2, Dtype::BF16)?;
-    }
-    add(format!("{p}.norm.weight"), &[d], -0.2, 0.2, Dtype::BF16)?;
-    LlamaModel::from_weights(config, &Weights::from_arrays(wts), dev)
+fn profile_count(prof: &[(String, usize, f64)], label: &str) -> usize {
+    prof.iter().filter(|(k, _, _)| k == label).map(|(_, n, _)| *n).sum()
 }
 
-/// Write a tiny synthetic `lfm2` or `lfm2moe` GGUF (`head_dim = 64` for dense + TQ4 + sealed KV).
-fn write_tiny_lfm2_gguf(path: &Path, moe: bool) -> Result<()> {
-    let (d, nh, nkv, hd, k, e, topk, ff, fe, v) = (64usize, 1, 1, 64, 3, 4, 2, 64, 32, 64);
-    let layers = if moe { "CCACA" } else { "CACA" };
-    let arch = if moe { "lfm2moe" } else { "lfm2" };
-    let key = |s: &str| format!("{arch}.{s}");
-    let kv: Vec<u32> = layers.chars().map(|c| if c == 'A' { nkv as u32 } else { 0 }).collect();
-    let mut md = vec![
-        ("general.architecture".into(), Value::String(arch.into())),
-        (key("block_count"), Value::U32(layers.len() as u32)),
-        (key("context_length"), Value::U32(256)),
-        (key("embedding_length"), Value::U32(d as u32)),
-        (key("feed_forward_length"), Value::U32(ff as u32)),
-        (key("attention.head_count"), Value::U32(nh as u32)),
-        (key("attention.head_count_kv"), Value::Array(ArrayValue::U32(kv))),
-        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
-        (key("rope.freq_base"), Value::F32(10000.0)),
-        (key("shortconv.l_cache"), Value::U32(k as u32)),
-        (key("vocab_size"), Value::U32(v as u32)),
-        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String((0..v).map(|i| format!("t{i}")).collect()))),
-    ];
-    if moe {
-        md.extend([
-            (key("expert_count"), Value::U32(e as u32)),
-            (key("expert_used_count"), Value::U32(topk as u32)),
-            (key("expert_feed_forward_length"), Value::U32(fe as u32)),
-            (key("leading_dense_block_count"), Value::U32(2)),
-            (key("expert_gating_func"), Value::U32(2)),
-        ]);
-    }
-    let mut specs = Vec::new();
-    let mut blobs = Vec::new();
-    let mut seed = 700u64;
-    let add = |seed: &mut u64, specs: &mut Vec<TensorSpec>, blobs: &mut Vec<Vec<u8>>, name: String, shape: &[usize], scale: f32, bias: f32| {
-        *seed += 1;
-        let vals: Vec<f32> = det_vec(*seed, shape.iter().product(), scale).into_iter().map(|x| x + bias).collect();
-        blobs.push(f32_bytes(&vals));
-        specs.push(TensorSpec { name, ty: GgmlType::F32, dims: shape.iter().rev().copied().collect() });
-    };
-    add(&mut seed, &mut specs, &mut blobs, "token_embd.weight".into(), &[v, d], 0.4, 0.0);
-    add(&mut seed, &mut specs, &mut blobs, "token_embd_norm.weight".into(), &[d], 0.1, 1.0);
-    if !moe {
-        add(&mut seed, &mut specs, &mut blobs, "output.weight".into(), &[v, d], 0.3, 0.0);
-    }
-    for (i, ch) in layers.chars().enumerate() {
-        let p = |s: &str| format!("blk.{i}.{s}");
-        add(&mut seed, &mut specs, &mut blobs, p("attn_norm.weight"), &[d], 0.1, 1.0);
-        add(&mut seed, &mut specs, &mut blobs, p("ffn_norm.weight"), &[d], 0.1, 1.0);
-        if ch == 'C' {
-            add(&mut seed, &mut specs, &mut blobs, p("shortconv.in_proj.weight"), &[3 * d, d], 0.25, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("shortconv.conv.weight"), &[d, k], 0.5, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("shortconv.out_proj.weight"), &[d, d], 0.2, 0.0);
-        } else {
-            add(&mut seed, &mut specs, &mut blobs, p("attn_q.weight"), &[nh * hd, d], 0.25, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("attn_k.weight"), &[nkv * hd, d], 0.25, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("attn_v.weight"), &[nkv * hd, d], 0.25, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("attn_output.weight"), &[d, nh * hd], 0.2, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("attn_q_norm.weight"), &[hd], 0.1, 1.0);
-            add(&mut seed, &mut specs, &mut blobs, p("attn_k_norm.weight"), &[hd], 0.1, 1.0);
-        }
-        if !moe || i < 2 {
-            add(&mut seed, &mut specs, &mut blobs, p("ffn_gate.weight"), &[ff, d], 0.25, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("ffn_up.weight"), &[ff, d], 0.25, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("ffn_down.weight"), &[d, ff], 0.2, 0.0);
-        } else {
-            add(&mut seed, &mut specs, &mut blobs, p("ffn_gate_inp.weight"), &[e, d], 0.4, 0.0);
-            add(&mut seed, &mut specs, &mut blobs, p("exp_probs_b.bias"), &[e], 0.2, 0.0);
-            for (part, out, inp) in [("gate", fe, d), ("up", fe, d), ("down", d, fe)] {
-                seed += 1;
-                let vals = det_vec(seed, e * out * inp, 0.25);
-                let raw = reference::gguf_quant::quantize(GgufFormat::Q8_0, &vals, None).unwrap();
-                blobs.push(raw);
-                specs.push(TensorSpec { name: p(&format!("ffn_{part}_exps.weight")), ty: GgmlType::Q8_0, dims: vec![inp, out, e] });
+/// Assert 0-ULP parity of every committed `LinearState` (`conv` and `s` bits) between a paged
+/// sequence and its contiguous `KvCache` twin across all `total_layers`.
+fn assert_linear_states_0ulp(seq: &PagedSeq, cache: &KvCache, total_layers: usize, ctx: &str) -> Result<()> {
+    assert_eq!(seq.linear_layers(), total_layers, "{ctx}: linear_layers mismatch");
+    for l in 0..total_layers {
+        match (seq.linear_state(l), cache.linear_state(l)) {
+            (Some(ps), Some(cs)) => {
+                assert_eq!(ps.conv.to_bits()?, cs.conv.to_bits()?, "{ctx}: layer {l} conv bits mismatch");
+                assert_eq!(ps.s.to_bits()?, cs.s.to_bits()?, "{ctx}: layer {l} s bits mismatch");
             }
+            (None, None) => {}
+            (p, c) => panic!("{ctx}: layer {l} presence mismatch (paged={}, contig={})", p.is_some(), c.is_some()),
         }
     }
-    let mut w = GgufWriter::new(File::create(path).map_err(|e| Error::Io(e.to_string()))?, &md, specs)?;
-    for b in &blobs {
-        w.write_tensor(b)?;
-    }
-    w.finish()?;
-    Ok(())
-}
-
-/// Write a tiny synthetic `nemotron_h_moe` (Mamba2) GGUF to confirm it remains refused.
-fn write_tiny_nemotron_h_mamba_gguf(path: &Path) -> Result<()> {
-    let (d, h, ps, g, n, k, nh, nkv, hd, ff, v) = (32, 4, 8, 2, 16, 4, 4, 2, 8, 32, 48);
-    let (di, cd) = (h * ps, h * ps + 2 * g * n);
-    let pat = "MA";
-    let ffs: Vec<u32> = vec![0, 0];
-    let kv: Vec<u32> = vec![0, nkv as u32];
-    let md = vec![
-        ("general.architecture".into(), Value::String("nemotron_h".into())),
-        ("nemotron_h.block_count".into(), Value::U32(2)),
-        ("nemotron_h.context_length".into(), Value::U32(128)),
-        ("nemotron_h.embedding_length".into(), Value::U32(d as u32)),
-        ("nemotron_h.feed_forward_length".into(), Value::Array(ArrayValue::U32(ffs))),
-        ("nemotron_h.attention.head_count".into(), Value::U32(nh as u32)),
-        ("nemotron_h.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(kv))),
-        ("nemotron_h.attention.key_length".into(), Value::U32(hd as u32)),
-        ("nemotron_h.attention.value_length".into(), Value::U32(hd as u32)),
-        ("nemotron_h.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
-        ("nemotron_h.ssm.conv_kernel".into(), Value::U32(k as u32)),
-        ("nemotron_h.ssm.state_size".into(), Value::U32(n as u32)),
-        ("nemotron_h.ssm.group_count".into(), Value::U32(g as u32)),
-        ("nemotron_h.ssm.inner_size".into(), Value::U32(di as u32)),
-        ("nemotron_h.ssm.time_step_rank".into(), Value::U32(h as u32)),
-        ("nemotron_h.vocab_size".into(), Value::U32(v as u32)),
-        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String((0..v).map(|i| format!("t{i}")).collect()))),
-    ];
-    let _ = ff;
-    let mut specs = Vec::new();
-    let mut blobs = Vec::new();
-    let mut seed = 900u64;
-    let mut add = |name: String, shape: &[usize], bias: f32| {
-        seed += 1;
-        let vals: Vec<f32> = det_vec(seed, shape.iter().product(), 0.2).into_iter().map(|x| x + bias).collect();
-        blobs.push(f32_bytes(&vals));
-        specs.push(TensorSpec { name, ty: GgmlType::F32, dims: shape.iter().rev().copied().collect() });
-    };
-    add("token_embd.weight".into(), &[v, d], 0.0);
-    add("output_norm.weight".into(), &[d], 1.0);
-    add("output.weight".into(), &[v, d], 0.0);
-    for (i, ch) in pat.chars().enumerate() {
-        let nm = |s: &str| format!("blk.{i}.{s}");
-        add(nm("attn_norm.weight"), &[d], 1.0);
-        if ch == 'M' {
-            add(nm("ssm_in.weight"), &[di + cd + h, d], 0.0);
-            add(nm("ssm_conv1d.weight"), &[cd, k], 0.0);
-            add(nm("ssm_conv1d.bias"), &[cd], 0.0);
-            add(nm("ssm_dt.bias"), &[h], -0.5);
-            add(nm("ssm_a"), &[h, 1], -1.0);
-            add(nm("ssm_d"), &[h, 1], 1.0);
-            add(nm("ssm_norm.weight"), &[g, di / g], 1.0);
-            add(nm("ssm_out.weight"), &[d, di], 0.0);
-        } else {
-            add(nm("attn_q.weight"), &[nh * hd, d], 0.0);
-            add(nm("attn_k.weight"), &[nkv * hd, d], 0.0);
-            add(nm("attn_v.weight"), &[nkv * hd, d], 0.0);
-            add(nm("attn_output.weight"), &[d, nh * hd], 0.0);
-        }
-    }
-    let mut w = GgufWriter::new(File::create(path).map_err(|e| Error::Io(e.to_string()))?, &md, specs)?;
-    for b in &blobs {
-        w.write_tensor(b)?;
-    }
-    w.finish()?;
     Ok(())
 }
 
 /// T1: `Qwen35Hybrid` 3:1 compacted `PagedKvPool` (`2` vs `8` layers), `0-ULP` GPU == CPU ==
-/// contiguous across `AttnImpl::Exact` & `AttnImpl::Flash`, ragged `B = 2` mixed decode/prefill,
-/// exact-anchor `fork()`, active LoRA adapter, and Fast GPU dense / `TqK8V4` / `SealedTq4`.
+/// contiguous (cold prefill + ragged `B = 2` + decode + `LinearState` bits) across `Exact` & `Flash`,
+/// active LoRA, and Fast GPU dense / packed `TqK8V4` / boundary-Q8 `TqK8V4` / `>= 80`-tok `SealedTq4`.
 #[test]
 fn qwen35_hybrid_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -270,6 +88,7 @@ fn qwen35_hybrid_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> {
             let geom = PagedPoolGeometry::from_model(&model, &cfg)?;
             assert_eq!(geom.paged_layers, 2, "3:1 8-layer hybrid must compact to 2 attention layers");
             assert_eq!(geom.layer_to_pool, vec![None, None, None, Some(0), None, None, None, Some(1)]);
+            assert_eq!(geom.recurrent_layers, vec![0, 1, 2, 4, 5, 6]);
             assert!(geom.has_recurrent);
             assert!(geom.swa_specs.is_empty());
             assert!(PagedPoolGeometry::recurrent_slot_bytes(&model) > 0);
@@ -289,7 +108,9 @@ fn qwen35_hybrid_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> {
             let mut c0 = model.new_cache_with(cfg)?;
             let p_pre = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq_root], &[&prefix], &[true])?;
             let c_pre = model.forward(&prefix, &mut c0, false)?;
-            assert_eq!(p_pre[0].to_bits()?, c_pre.to_bits()?, "Qwen3.5 prefill paged != contiguous ({attn:?}, {dev:?})");
+            let pre_bits = p_pre[0].to_bits()?;
+            assert_eq!(pre_bits, c_pre.to_bits()?, "Qwen3.5 prefill paged != contiguous ({attn:?}, {dev:?})");
+            assert_linear_states_0ulp(&seq_root, &c0, kinds.len(), "Qwen3.5 prefill")?;
 
             // Exact anchor fork at len == 6 clones both blocks and LinearState.
             let mut seq0 = seq_root.fork()?;
@@ -309,6 +130,8 @@ fn qwen35_hybrid_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> {
             let w1_1 = model.forward(&s1_step1, &mut c1, false)?;
             assert_eq!(p1[0].to_bits()?, w0_1.to_bits()?, "Qwen3.5 slot0 step1 ({attn:?}, {dev:?})");
             assert_eq!(p1[1].to_bits()?, w1_1.to_bits()?, "Qwen3.5 slot1 step1 ({attn:?}, {dev:?})");
+            assert_linear_states_0ulp(&seq0, &c0, kinds.len(), "Qwen3.5 slot0 step1")?;
+            assert_linear_states_0ulp(&seq1, &c1, kinds.len(), "Qwen3.5 slot1 step1")?;
 
             // Follow-up B = 2 decode verifies committed LinearState + CoW KV blocks.
             let p2 = model.forward_batch_tokens_paged(
@@ -321,8 +144,12 @@ fn qwen35_hybrid_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> {
             let w1_2 = model.forward(&s1_step2, &mut c1, true)?;
             assert_eq!(p2[0].to_bits()?, w0_2.to_bits()?, "Qwen3.5 slot0 step2 ({attn:?}, {dev:?})");
             assert_eq!(p2[1].to_bits()?, w1_2.to_bits()?, "Qwen3.5 slot1 step2 ({attn:?}, {dev:?})");
+            assert_linear_states_0ulp(&seq0, &c0, kinds.len(), "Qwen3.5 slot0 step2")?;
+            assert_linear_states_0ulp(&seq1, &c1, kinds.len(), "Qwen3.5 slot1 step2")?;
 
-            let mut bits = p1[0].to_bits()?;
+            // Include initial cold prefill + ragged step 1 + decode step 2 in GPU == CPU vector.
+            let mut bits = pre_bits;
+            bits.extend(p1[0].to_bits()?);
             bits.extend(p1[1].to_bits()?);
             bits.extend(p2[0].to_bits()?);
             bits.extend(p2[1].to_bits()?);
@@ -365,29 +192,72 @@ fn qwen35_hybrid_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> {
     assert_eq!(p_out[0].to_bits()?, c_out.to_bits()?, "Qwen3.5 LoRA paged != contiguous");
     drop(_guard);
 
-    // Fast GPU dense (Exact + Flash), TqK8V4, and SealedTq4 repeatability.
-    for (quant, bs, attn) in [
-        (None, 4usize, AttnImpl::Flash),
-        (Some(KvQuant::TqK8V4), 4, AttnImpl::Flash),
-        (Some(KvQuant::SealedTq4), 64, AttnImpl::Flash),
+    // Fast GPU dense, boundary-Q8 TqK8V4, and packed TqK8V4 (tq4_protect_boundaries = false)
+    // asserting packed T1 paged kernel dispatch + repeatability.
+    let mut m_fast = build_qwen35_hybrid(&kinds, Device::Gpu)?;
+    m_fast.exec_mode = ExecMode::Fast;
+    m_fast.attn_impl = AttnImpl::Flash;
+    for (quant, protect_b, expect_packed_v) in [
+        (None, false, false),
+        (Some(KvQuant::TqK8V4), true, false),
+        (Some(KvQuant::TqK8V4), false, true),
     ] {
-        let mut m_fast = build_qwen35_hybrid(&kinds, Device::Gpu)?;
-        m_fast.exec_mode = ExecMode::Fast;
-        m_fast.attn_impl = attn;
-        let kv_cfg = KvCacheConfig { quant, tq4_protect_boundaries: quant.is_some_and(|q| q.is_tq4()), ..Default::default() };
-        let run_fast = || -> Result<Vec<u32>> {
-            let mut p = PagedKvPool::for_model(&m_fast, 8, bs, &kv_cfg)?;
+        let kv_cfg = KvCacheConfig { quant, tq4_protect_boundaries: protect_b, ..Default::default() };
+        let run_fast = |profile: bool| -> Result<Vec<u32>> {
+            let mut p = PagedKvPool::for_model(&m_fast, 8, 4, &kv_cfg)?;
+            if expect_packed_v {
+                assert!(p.v_plane(0)?.as_tq4().is_some(), "expected packed TQ4 V plane on layer 0");
+                assert!(p.v_plane(1)?.as_tq4().is_some(), "expected packed TQ4 V plane on layer 1");
+            }
             let mut s0 = p.new_seq();
             let _ = m_fast.forward_batch_tokens_paged(&mut p, &mut [&mut s0], &[&prefix], &[false])?;
             let mut s1 = s0.fork()?;
-            let out = m_fast.forward_batch_tokens_paged(&mut p, &mut [&mut s0, &mut s1], &[&s0_step1, &s1_step1], &[false, false])?;
+            let pg = profile.then(ProfileGuard::start);
+            let out = m_fast.forward_batch_tokens_paged(
+                &mut p,
+                &mut [&mut s0, &mut s1],
+                &[&s0_step1, &s1_step1],
+                &[false, false],
+            )?;
+            if let Some(g) = pg {
+                let prof = g.drain();
+                if expect_packed_v {
+                    assert!(
+                        profile_count(&prof, "t1_tq4_flash_decode_paged") > 0,
+                        "expected packed T1 TqK8V4 paged decode dispatch, got {prof:?}"
+                    );
+                }
+            }
             let mut bits = out[0].to_bits()?;
             bits.extend(out[1].to_bits()?);
             Ok(bits)
         };
-        let b0 = run_fast()?;
-        assert_eq!(b0, run_fast()?, "Qwen3.5 Fast paged ({quant:?}) not repeatable");
+        let b0 = run_fast(true)?;
+        assert_eq!(b0, run_fast(false)?, "Qwen3.5 Fast paged ({quant:?}, protect={protect_b}) not repeatable");
     }
+
+    // Fast GPU SealedTq4 crossing the 80-token seal boundary (16 sinks + 64-row sealed page + 4 tail)
+    // and decoding from packed sealed KV (asserting sealed page creation, T1 attend dispatch, repeatability).
+    let long_pre: Vec<u32> = (0..84u32).map(|i| (i * 7 + 1) % 79).collect();
+    let sealed_cfg = KvCacheConfig { quant: Some(KvQuant::SealedTq4), ..Default::default() };
+    let run_sealed = |profile: bool| -> Result<Vec<u32>> {
+        let mut p = PagedKvPool::for_model(&m_fast, 8, 64, &sealed_cfg)?;
+        let mut s0 = p.new_seq();
+        let _ = m_fast.forward_batch_tokens_paged(&mut p, &mut [&mut s0], &[&long_pre], &[false])?;
+        assert!(p.used_blocks() >= 1 && !s0.blocks().is_empty(), "expected >= 1 sealed page at len=84");
+        let pg = profile.then(ProfileGuard::start);
+        let out = m_fast.forward_batch_tokens_paged(&mut p, &mut [&mut s0], &[&[5u32]], &[false])?;
+        if let Some(g) = pg {
+            let prof = g.drain();
+            assert!(
+                profile_count(&prof, "t1_tq4_paged_sealed_attend") > 0,
+                "expected T1 paged sealed attend dispatch on Qwen3.5 decode, got {prof:?}"
+            );
+        }
+        out[0].to_bits()
+    };
+    let sb0 = run_sealed(true)?;
+    assert_eq!(sb0, run_sealed(false)?, "Qwen3.5 Fast SealedTq4 (>80 tok) not repeatable");
 
     // Pure-linear Qwen3.5 (0 attention layers) fails closed with pinned recurrent refusal.
     let pure_lin = build_qwen35_hybrid(&[true; 4], Device::Cpu)?;
@@ -399,8 +269,9 @@ fn qwen35_hybrid_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> {
 }
 
 /// T2: `Lfm2` (dense) and `Lfm2Moe` compacted `PagedKvPool` (`2` attention layers), `F32` residual
-/// over `BF16` and `F32` KV stores, `0-ULP` GPU == CPU == contiguous across `Exact` & `Flash`,
-/// ragged `B = 2` decode/prefill, and Fast GPU dense / `SealedTq4`.
+/// over `BF16` and `F32` KV stores, `0-ULP` GPU == CPU == contiguous (cold prefill, ragged step 1,
+/// decode step 2, and ShortConv `LinearState` bits), packed `TqK8V4`
+/// (`tq4_protect_boundaries = false`), and `>= 80`-tok `SealedTq4` decode.
 #[test]
 fn lfm2_and_lfm2_moe_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,6 +281,7 @@ fn lfm2_and_lfm2_moe_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> 
     let s1_step = [19u32, 23, 27];
     let s0_next = [31u32];
     let s1_next = [35u32];
+    let long_pre: Vec<u32> = (0..84u32).map(|i| (i * 5 + 1) % 63).collect();
 
     for (moe, tag, want_total_blocks) in [(false, "lfm2-dense", 8usize), (true, "lfm2-moe", 10usize)] {
         let path = TmpPath::new("rmx-paged-lfm2", &format!("{tag}.gguf"));
@@ -443,7 +315,9 @@ fn lfm2_and_lfm2_moe_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> 
                 let mut c0 = model.new_cache_with(cfg)?;
                 let p_pre = model.forward_batch_tokens_paged(&mut pool, &mut [&mut root], &[&prefix], &[true])?;
                 let c_pre = model.forward(&prefix, &mut c0, false)?;
-                assert_eq!(p_pre[0].to_bits()?, c_pre.to_bits()?, "{tag} prefill ({attn:?}, {store_dt:?}, {dev:?})");
+                let pre_bits = p_pre[0].to_bits()?;
+                assert_eq!(pre_bits, c_pre.to_bits()?, "{tag} prefill ({attn:?}, {store_dt:?}, {dev:?})");
+                assert_linear_states_0ulp(&root, &c0, want_total_blocks, &format!("{tag} prefill"))?;
 
                 let mut seq0 = root.fork()?;
                 let mut seq1 = root.fork()?;
@@ -461,6 +335,8 @@ fn lfm2_and_lfm2_moe_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> 
                 let w1 = model.forward(&s1_step, &mut c1, false)?;
                 assert_eq!(p1[0].to_bits()?, w0.to_bits()?, "{tag} slot0 step1 ({attn:?}, {store_dt:?}, {dev:?})");
                 assert_eq!(p1[1].to_bits()?, w1.to_bits()?, "{tag} slot1 step1 ({attn:?}, {store_dt:?}, {dev:?})");
+                assert_linear_states_0ulp(&seq0, &c0, want_total_blocks, &format!("{tag} slot0 step1"))?;
+                assert_linear_states_0ulp(&seq1, &c1, want_total_blocks, &format!("{tag} slot1 step1"))?;
 
                 let p2 = model.forward_batch_tokens_paged(
                     &mut pool,
@@ -472,8 +348,12 @@ fn lfm2_and_lfm2_moe_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> 
                 let w1_2 = model.forward(&s1_next, &mut c1, true)?;
                 assert_eq!(p2[0].to_bits()?, w0_2.to_bits()?, "{tag} slot0 step2 ({attn:?}, {store_dt:?}, {dev:?})");
                 assert_eq!(p2[1].to_bits()?, w1_2.to_bits()?, "{tag} slot1 step2 ({attn:?}, {store_dt:?}, {dev:?})");
+                assert_linear_states_0ulp(&seq0, &c0, want_total_blocks, &format!("{tag} slot0 step2"))?;
+                assert_linear_states_0ulp(&seq1, &c1, want_total_blocks, &format!("{tag} slot1 step2"))?;
 
-                let mut bits = p1[0].to_bits()?;
+                // Include initial cold prefill + ragged step 1 + decode step 2 in GPU == CPU vector.
+                let mut bits = pre_bits;
+                bits.extend(p1[0].to_bits()?);
                 bits.extend(p1[1].to_bits()?);
                 bits.extend(p2[0].to_bits()?);
                 bits.extend(p2[1].to_bits()?);
@@ -482,33 +362,66 @@ fn lfm2_and_lfm2_moe_paged_0ulp_exact_flash_compaction_and_fast() -> Result<()> 
             assert_eq!(dev_bits[0], dev_bits[1], "{tag} paged GPU != CPU ({attn:?}, {store_dt:?})");
         }
 
-        // Fast GPU dense + SealedTq4 (`f32_kvbf16`) repeatability on LFM2 / LFM2-MoE.
-        for (quant, bs) in [(None, 4usize), (Some(KvQuant::SealedTq4), 64usize)] {
-            let mut m_fast = Gguf::open(&path, Device::Gpu)?.load_model()?;
-            m_fast.exec_mode = ExecMode::Fast;
-            m_fast.attn_impl = AttnImpl::Flash;
+        // Fast GPU dense + packed TqK8V4 (`tq4_protect_boundaries = false`) + `>= 80`-tok SealedTq4.
+        let mut m_fast = Gguf::open(&path, Device::Gpu)?.load_model()?;
+        m_fast.exec_mode = ExecMode::Fast;
+        m_fast.attn_impl = AttnImpl::Flash;
+        for quant in [None, Some(KvQuant::TqK8V4)] {
             let kv_cfg = KvCacheConfig { quant, tq4_protect_boundaries: false, ..Default::default() };
-            let run_once = || -> Result<Vec<u32>> {
-                let mut p = PagedKvPool::for_model(&m_fast, 8, bs, &kv_cfg)?;
+            let run_once = |profile: bool| -> Result<Vec<u32>> {
+                let mut p = PagedKvPool::for_model(&m_fast, 8, 4, &kv_cfg)?;
+                if quant == Some(KvQuant::TqK8V4) {
+                    assert!(p.v_plane(0)?.as_tq4().is_some(), "{tag}: expected packed TQ4 V plane");
+                }
                 let mut s0 = p.new_seq();
                 let _ = m_fast.forward_batch_tokens_paged(&mut p, &mut [&mut s0], &[&prefix], &[false])?;
                 let mut s1 = s0.fork()?;
+                let pg = profile.then(ProfileGuard::start);
                 let out = m_fast.forward_batch_tokens_paged(&mut p, &mut [&mut s0, &mut s1], &[&s0_step, &s1_step], &[false, false])?;
+                if let Some(g) = pg {
+                    let prof = g.drain();
+                    if quant == Some(KvQuant::TqK8V4) {
+                        assert!(
+                            profile_count(&prof, "t1_tq4_flash_decode_paged") > 0,
+                            "{tag}: expected packed T1 TqK8V4 paged decode dispatch, got {prof:?}"
+                        );
+                    }
+                }
                 let mut bits = out[0].to_bits()?;
                 bits.extend(out[1].to_bits()?);
                 Ok(bits)
             };
-            let b0 = run_once()?;
-            assert_eq!(b0, run_once()?, "{tag} Fast ({quant:?}) not repeatable");
+            let b0 = run_once(true)?;
+            assert_eq!(b0, run_once(false)?, "{tag} Fast ({quant:?}) not repeatable");
         }
+
+        let sealed_cfg = KvCacheConfig { quant: Some(KvQuant::SealedTq4), ..Default::default() };
+        let run_sealed = |profile: bool| -> Result<Vec<u32>> {
+            let mut p = PagedKvPool::for_model(&m_fast, 8, 64, &sealed_cfg)?;
+            let mut s0 = p.new_seq();
+            let _ = m_fast.forward_batch_tokens_paged(&mut p, &mut [&mut s0], &[&long_pre], &[false])?;
+            assert!(p.used_blocks() >= 1 && !s0.blocks().is_empty(), "{tag}: expected >= 1 sealed page at len=84");
+            let pg = profile.then(ProfileGuard::start);
+            let out = m_fast.forward_batch_tokens_paged(&mut p, &mut [&mut s0], &[&[3u32]], &[false])?;
+            if let Some(g) = pg {
+                let prof = g.drain();
+                assert!(
+                    profile_count(&prof, "t1_tq4_paged_sealed_attend") > 0,
+                    "{tag}: expected T1 paged sealed attend dispatch, got {prof:?}"
+                );
+            }
+            out[0].to_bits()
+        };
+        let sb0 = run_sealed(true)?;
+        assert_eq!(sb0, run_sealed(false)?, "{tag} Fast SealedTq4 (>80 tok) not repeatable");
         let _ = std::fs::remove_file(&path);
     }
     Ok(())
 }
 
 /// T3: Recurrent `PagedSeq` fails closed on intermediate `truncate`/`fork_prefix` with exact pinned
-/// strings, permits exact-anchor `fork()` and `truncate(0)`/`release()`, and rolls back `LinearState`
-/// atomically on failed `PagedBatchWriteTx::commit_with_roots`.
+/// strings, refuses public raw KV-only `begin_append` & `begin_batch_append` without corrupting
+/// state, permits exact-anchor `fork()` and valid model continuation, and rolls back atomically.
 #[test]
 fn recurrent_paged_seq_refuses_mid_truncate_and_fork_and_atomic_rollback() -> Result<()> {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -517,16 +430,20 @@ fn recurrent_paged_seq_refuses_mid_truncate_and_fork_and_atomic_rollback() -> Re
     let model = build_qwen35_hybrid(&kinds, Device::Gpu)?;
     let mut pool = PagedKvPool::for_model(&model, 16, 4, &KvCacheConfig::default())?;
     let mut seq = pool.new_seq();
+    let mut c_ref = model.new_cache();
     assert!(seq.has_recurrent_state());
     assert_eq!(seq.linear_layers(), 4);
     assert!(seq.linear_state(0).is_none());
 
     let _ = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[1, 2, 3, 4, 5, 6]], &[false])?;
+    let _ = model.forward(&[1, 2, 3, 4, 5, 6], &mut c_ref, true)?.to_bits()?;
     assert_eq!(seq.len(), 6);
     assert!(seq.linear_state(0).is_some());
     assert!(seq.linear_state(1).is_none());
     let conv_before = seq.linear_state(0).unwrap().conv.to_bits()?;
     let s_before = seq.linear_state(0).unwrap().s.to_bits()?;
+    let conv2_before = seq.linear_state(2).unwrap().conv.to_bits()?;
+    let s2_before = seq.linear_state(2).unwrap().s.to_bits()?;
 
     // Intermediate truncate & fork fail closed with pinned strings.
     match seq.truncate(3) {
@@ -541,7 +458,6 @@ fn recurrent_paged_seq_refuses_mid_truncate_and_fork_and_atomic_rollback() -> Re
         }
         other => panic!("expected recurrent mid-fork refusal, got {other:?}"),
     }
-    // Bounds checks still apply first for n > len.
     match seq.truncate(7) {
         Err(Error::InvalidArgument(m)) => assert_eq!(m, "truncate: new_len 7 exceeds seq.len 6"),
         other => panic!("expected truncate OOB, got {other:?}"),
@@ -559,20 +475,67 @@ fn recurrent_paged_seq_refuses_mid_truncate_and_fork_and_atomic_rollback() -> Re
     seq.truncate(6)?;
     assert_eq!(seq.len(), 6);
 
-    // Atomic rollback: holding a live alias to pool.k_pool(0) fails commit and leaves seq.linear intact.
     let orig_blocks = seq.blocks().to_vec();
     let orig_free = pool.num_free();
+
+    // Public raw path 1: begin_append(t > 0) fails closed before mutation on recurrent pool.
+    assert!(
+        matches!(pool.begin_append(&mut seq, 2), Err(Error::Unsupported(_))),
+        "raw begin_append must refuse positive-token writes on recurrent pools"
+    );
+    assert_eq!((seq.len(), seq.blocks(), pool.num_free()), (6, orig_blocks.as_slice(), orig_free));
+    assert_eq!(seq.linear_state(0).unwrap().conv.to_bits()?, conv_before);
+    assert_eq!(seq.linear_state(0).unwrap().s.to_bits()?, s_before);
+    assert_eq!(seq.linear_state(2).unwrap().conv.to_bits()?, conv2_before);
+    assert_eq!(seq.linear_state(2).unwrap().s.to_bits()?, s2_before);
+
+    // Public raw path 2: begin_batch_append + write_and_attend_layer + commit_with_roots fails
+    // closed when recurrent layers were not freshly staged.
+    let (h, hkv, hd) = (model.config.num_heads, model.config.num_kv_heads, model.config.head_dim);
+    let q_raw = Array::from_slice(&det_vec(101, h * 2 * hd, 0.1), &[1, h, 2, hd], Device::Gpu)?.try_astype(Dtype::BF16)?;
+    let k_raw = Array::from_slice(&det_vec(102, hkv * 2 * hd, 0.1), &[1, hkv, 2, hd], Device::Gpu)?.try_astype(Dtype::BF16)?;
+    let v_raw = Array::from_slice(&det_vec(103, hkv * 2 * hd, 0.1), &[1, hkv, 2, hd], Device::Gpu)?.try_astype(Dtype::BF16)?;
+    {
+        let mut seqs = [&mut seq];
+        let mut tx = pool.begin_batch_append(&mut seqs, &[2])?;
+        let mut last = Vec::new();
+        for l in 0..2 {
+            last = tx.write_and_attend_layer(
+                l,
+                &[SlotQkv { q: &q_raw, k: &k_raw, v: &v_raw }],
+                1.0 / (hd as f32).sqrt(),
+                AttnImpl::Exact,
+                ExecMode::Exact,
+            )?;
+        }
+        let refs: Vec<&Array> = last.iter().collect();
+        assert!(
+            matches!(tx.commit_with_roots(&refs), Err(Error::Unsupported(_))),
+            "raw begin_batch_append commit without fresh recurrent staging must fail closed"
+        );
+    }
+    assert_eq!((seq.len(), seq.blocks(), pool.num_free()), (6, orig_blocks.as_slice(), orig_free));
+    assert_eq!(seq.linear_state(0).unwrap().conv.to_bits()?, conv_before);
+    assert_eq!(seq.linear_state(0).unwrap().s.to_bits()?, s_before);
+    assert_eq!(seq.linear_state(2).unwrap().conv.to_bits()?, conv2_before);
+    assert_eq!(seq.linear_state(2).unwrap().s.to_bits()?, s2_before);
+
+    // Atomic rollback: holding a live alias to pool.k_pool(0) fails commit and leaves seq.linear intact.
     let held_k = pool.k_pool(0)?.clone();
     let err = model
         .forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[7, 8, 9]], &[false])
         .unwrap_err();
     drop(held_k);
     assert!(matches!(err, Error::InvalidArgument(_)), "expected donation refusal, got {err:?}");
-    assert_eq!(seq.len(), 6);
-    assert_eq!(seq.blocks(), orig_blocks.as_slice());
-    assert_eq!(pool.num_free(), orig_free);
+    assert_eq!((seq.len(), seq.blocks(), pool.num_free()), (6, orig_blocks.as_slice(), orig_free));
     assert_eq!(seq.linear_state(0).unwrap().conv.to_bits()?, conv_before, "rollback must preserve conv");
     assert_eq!(seq.linear_state(0).unwrap().s.to_bits()?, s_before, "rollback must preserve S");
+
+    // Valid model continuation after refused raw appends & donation rollback stays 0-ULP vs contiguous.
+    let p_cont = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[7, 8, 9]], &[false])?;
+    let c_cont = model.forward(&[7, 8, 9], &mut c_ref, true)?;
+    assert_eq!(p_cont[0].to_bits()?, c_cont.to_bits()?, "continuation after refusals must stay 0-ULP");
+    assert_linear_states_0ulp(&seq, &c_ref, kinds.len(), "continuation after refusals")?;
 
     // fork_prefix(0) and release()/truncate(0) clear linear state cleanly.
     let empty_fork = seq.fork_prefix(0)?;
@@ -600,7 +563,6 @@ fn non_eligible_recurrent_archs_stay_refused() -> Result<()> {
     let serve_cfg = ServeConfig { paged_kv: true, ..ServeConfig::default() };
     let kv_cfg = KvCacheConfig::default();
 
-    // 1. Nemotron-H Mamba2.
     let p_nh = TmpPath::new("rmx-paged-nh-refuse", "nh.gguf");
     write_tiny_nemotron_h_mamba_gguf(&p_nh)?;
     let nh = Gguf::open(&p_nh, Device::Cpu)?.load_model()?;
@@ -617,7 +579,6 @@ fn non_eligible_recurrent_archs_stay_refused() -> Result<()> {
         Error::Unsupported(WANT.into())
     );
 
-    // 2. Qwen4.
     let p_q4 = TmpPath::new("rmx-paged-q4-refuse", "q4.gguf");
     write_tiny_qwen4_gguf(&p_q4)?;
     let q4 = Gguf::open(&p_q4, Device::Cpu)?.load_model()?;

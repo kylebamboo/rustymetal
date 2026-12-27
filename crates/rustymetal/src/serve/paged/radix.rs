@@ -263,4 +263,150 @@ mod tests {
         assert!(est_hybrid > est_pool_2l, "hybrid path estimate must include per-slot/radix recurrent bytes");
         assert!(est_hybrid < est_pool_8l, "3:1 hybrid path estimate must be compacted vs 8-layer pool");
     }
+
+    #[test]
+    fn estimate_path_paged_kv_bytes_gguf_lfm2_head_array_and_qwen35_recurrent_mask() {
+        use crate::gguf::{ArrayValue, GgmlType, Gguf, Value};
+        use crate::gguf_write::{GgufWriter, TensorSpec};
+        use crate::kvcache::KvQuant;
+        use crate::kvcache::pool::{gdn_recurrent_bytes, shortconv_recurrent_bytes};
+        use crate::serve::paged::{estimate_path_paged_kv_bytes, paged_raw_bytes, paged_slot_geometry};
+
+        // 1. LFM2 GGUF with per-layer `attention.head_count` array (`[0, 2, 0, 2]`) and
+        //    `attention.head_count_kv` array (`[0, 1, 0, 1]`): exact parity with loaded model.
+        let p_lfm2 = std::env::temp_dir().join(format!("rmx-est-lfm2-arr-{}.gguf", std::process::id()));
+        let (d, nh, nkv, hd, k, ff, v) = (64usize, 2, 1, 32, 3, 64, 32);
+        let pat = "CACA";
+        let heads_arr: Vec<u32> = pat.chars().map(|c| if c == 'A' { nh as u32 } else { 0 }).collect();
+        let kv_arr: Vec<u32> = pat.chars().map(|c| if c == 'A' { nkv as u32 } else { 0 }).collect();
+        let md_lfm2 = vec![
+            ("general.architecture".into(), Value::String("lfm2".into())),
+            ("lfm2.block_count".into(), Value::U32(pat.len() as u32)),
+            ("lfm2.context_length".into(), Value::U32(256)),
+            ("lfm2.embedding_length".into(), Value::U32(d as u32)),
+            ("lfm2.feed_forward_length".into(), Value::U32(ff as u32)),
+            ("lfm2.attention.head_count".into(), Value::Array(ArrayValue::U32(heads_arr))),
+            ("lfm2.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(kv_arr))),
+            ("lfm2.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
+            ("lfm2.rope.freq_base".into(), Value::F32(10000.0)),
+            ("lfm2.shortconv.l_cache".into(), Value::U32(k as u32)),
+            ("lfm2.vocab_size".into(), Value::U32(v as u32)),
+        ];
+        let mut specs = Vec::new();
+        let mut blobs = Vec::new();
+        let mut add = |name: String, shape: &[usize]| {
+            let n: usize = shape.iter().product();
+            blobs.push(vec![0u8; n * 4]);
+            specs.push(TensorSpec { name, ty: GgmlType::F32, dims: shape.iter().rev().copied().collect() });
+        };
+        add("token_embd.weight".into(), &[v, d]);
+        add("token_embd_norm.weight".into(), &[d]);
+        for (i, ch) in pat.chars().enumerate() {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            add(p("attn_norm.weight"), &[d]);
+            add(p("ffn_norm.weight"), &[d]);
+            if ch == 'C' {
+                add(p("shortconv.in_proj.weight"), &[3 * d, d]);
+                add(p("shortconv.conv.weight"), &[d, k]);
+                add(p("shortconv.out_proj.weight"), &[d, d]);
+            } else {
+                add(p("attn_q.weight"), &[nh * hd, d]);
+                add(p("attn_k.weight"), &[nkv * hd, d]);
+                add(p("attn_v.weight"), &[nkv * hd, d]);
+                add(p("attn_output.weight"), &[d, nh * hd]);
+                add(p("attn_q_norm.weight"), &[hd]);
+                add(p("attn_k_norm.weight"), &[hd]);
+            }
+            add(p("ffn_gate.weight"), &[ff, d]);
+            add(p("ffn_up.weight"), &[ff, d]);
+            add(p("ffn_down.weight"), &[d, ff]);
+        }
+        let mut w = GgufWriter::new(std::fs::File::create(&p_lfm2).unwrap(), &md_lfm2, specs).unwrap();
+        for b in &blobs {
+            w.write_tensor(b).unwrap();
+        }
+        w.finish().unwrap();
+
+        let lfm2_model = Gguf::open(&p_lfm2, Device::Cpu).unwrap().load_model().unwrap();
+        let (ctx, slots) = (512usize, 2usize);
+        let radix = slots.saturating_mul(6).clamp(6, 16);
+        let kv_dense = KvCacheConfig::default();
+        let (per_slot_blk, blk_sz) = paged_slot_geometry(ctx, None);
+        let want_lfm2_dense = PagedKvPool::estimate_bucketed_bytes_for_model(&lfm2_model, slots * per_slot_blk, blk_sz, &kv_dense)
+            .saturating_add(paged_raw_bytes(&lfm2_model, &kv_dense, slots, None)) as u64;
+        let got_lfm2_dense = estimate_path_paged_kv_bytes(&p_lfm2, ctx, slots, &kv_dense, false).unwrap();
+        assert_eq!(got_lfm2_dense, want_lfm2_dense, "LFM2 array head_count dense estimate mismatch");
+        assert_eq!(
+            paged_raw_bytes(&lfm2_model, &kv_dense, slots, None),
+            shortconv_recurrent_bytes(2, k, d) * (slots + radix),
+        );
+        let _ = std::fs::remove_file(&p_lfm2);
+
+        // 2. Qwen3.5 GGUF with `nextn_predict_layers = 1` + nonperiodic `attention.recurrent_layers`
+        //    mask `[true, false, true, true, false]` (5 decoder layers: 2 full attn + 3 linear):
+        //    both `model_config()` path and header-only fallback must match exact compacted+GDN bytes.
+        for with_ssm_tensors in [true, false] {
+            let p_q35 = std::env::temp_dir().join(format!(
+                "rmx-est-q35-mask-{}-{}.gguf",
+                std::process::id(),
+                usize::from(with_ssm_tensors)
+            ));
+            let mask = vec![true, false, true, true, false];
+            let md_q35 = vec![
+                ("general.architecture".into(), Value::String("qwen35".into())),
+                ("qwen35.block_count".into(), Value::U32(6)),
+                ("qwen35.nextn_predict_layers".into(), Value::U32(1)),
+                ("qwen35.embedding_length".into(), Value::U32(64)),
+                ("qwen35.feed_forward_length".into(), Value::U32(128)),
+                ("qwen35.vocab_size".into(), Value::U32(32)),
+                ("qwen35.attention.head_count".into(), Value::U32(4)),
+                ("qwen35.attention.head_count_kv".into(), Value::U32(2)),
+                ("qwen35.attention.key_length".into(), Value::U32(64)),
+                ("qwen35.attention.value_length".into(), Value::U32(64)),
+                ("qwen35.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+                ("qwen35.rope.dimension_count".into(), Value::U32(32)),
+                ("qwen35.full_attention_interval".into(), Value::U32(4)),
+                ("qwen35.attention.recurrent_layers".into(), Value::Array(ArrayValue::Bool(mask))),
+                ("qwen35.ssm.conv_kernel".into(), Value::U32(4)),
+                ("qwen35.ssm.state_size".into(), Value::U32(32)),
+                ("qwen35.ssm.group_count".into(), Value::U32(2)),
+                ("qwen35.ssm.time_step_rank".into(), Value::U32(4)),
+                ("qwen35.ssm.inner_size".into(), Value::U32(32)),
+            ];
+            let mut q_specs = vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::BF16, dims: vec![64, 32] }];
+            let mut q_blobs = vec![vec![0u8; 64 * 32 * 2]];
+            if with_ssm_tensors {
+                for l in [0usize, 2, 3] {
+                    q_specs.push(TensorSpec { name: format!("blk.{l}.ssm_a"), ty: GgmlType::F32, dims: vec![4] });
+                    q_blobs.push(vec![0u8; 16]);
+                }
+            }
+            let mut wq = GgufWriter::new(std::fs::File::create(&p_q35).unwrap(), &md_q35, q_specs).unwrap();
+            for b in &q_blobs {
+                wq.write_tensor(b).unwrap();
+            }
+            wq.finish().unwrap();
+            if with_ssm_tensors {
+                let mc = Gguf::open_header_only(&p_q35, Device::Cpu).unwrap().model_config().unwrap();
+                assert_eq!(mc.config.num_layers, 5);
+                assert_eq!(mc.mtp_layers, 1);
+            }
+            let rec_3l = gdn_recurrent_bytes(3, 2, 4, 32, 8, 4, Dtype::BF16) * (slots + radix);
+            let want_dense = (PagedKvPool::estimate_bucketed_bytes(2, slots * per_slot_blk, 2, blk_sz, 64, Dtype::BF16, None, true) + rec_3l) as u64;
+            let wrong_periodic_1l = (PagedKvPool::estimate_bucketed_bytes(1, slots * per_slot_blk, 2, blk_sz, 64, Dtype::BF16, None, true)
+                + gdn_recurrent_bytes(5, 2, 4, 32, 8, 4, Dtype::BF16) * (slots + radix)) as u64;
+            let got_dense = estimate_path_paged_kv_bytes(&p_q35, ctx, slots, &kv_dense, false).unwrap();
+            assert_eq!(got_dense, want_dense, "Qwen3.5 nonperiodic mask + MTP dense mismatch (with_ssm={with_ssm_tensors})");
+            assert_ne!(got_dense, wrong_periodic_1l);
+
+            let kv_tq4 = KvCacheConfig { quant: Some(KvQuant::Tq4), ..Default::default() };
+            let (s_blk, s_sz) = paged_slot_geometry(ctx, Some(KvQuant::SealedTq4));
+            let want_sealed = (PagedKvPool::estimate_bucketed_bytes(2, slots * s_blk, 2, s_sz, 64, Dtype::BF16, Some(KvQuant::SealedTq4), true)
+                + crate::kvcache::tq4::paged_sealed::seal_tx::raw_estimate(2, 2, 64, false, slots * 2 + radix)
+                + rec_3l) as u64;
+            let got_sealed = estimate_path_paged_kv_bytes(&p_q35, ctx, slots, &kv_tq4, true).unwrap();
+            assert_eq!(got_sealed, want_sealed, "Qwen3.5 nonperiodic mask + MTP sealed mismatch (with_ssm={with_ssm_tensors})");
+            let _ = std::fs::remove_file(&p_q35);
+        }
+    }
 }

@@ -84,6 +84,7 @@ pub struct PagedBatchWriteTx<'a> {
     pending_sealed: Option<SealedPool>,
     pending_raw: Vec<Vec<RawLayer>>,
     pending_linear: Vec<Option<Vec<Option<LinearState>>>>,
+    staged_linear: Vec<Vec<bool>>,
     written_layers: Vec<bool>,
     committed: bool,
 }
@@ -108,10 +109,20 @@ impl<'a> PagedBatchWriteTx<'a> {
             .and_then(Option::as_mut)
             .ok_or_else(|| Error::InvalidArgument(format!("PagedBatchWriteTx: slot[{slot}] has no recurrent linear state")))?;
         let lin_len = lin.len();
+        if !self.pool.geom.recurrent_layers.contains(&model_layer) {
+            return Err(Error::InvalidArgument(format!(
+                "PagedBatchWriteTx: model_layer {model_layer} is not a recurrent layer"
+            )));
+        }
         let dst = lin
             .get_mut(model_layer)
             .ok_or_else(|| Error::InvalidArgument(format!("PagedBatchWriteTx: model_layer {model_layer} out of bounds ({lin_len})")))?;
         *dst = Some(state);
+        if let Some(flags) = self.staged_linear.get_mut(slot)
+            && let Some(flag) = flags.get_mut(model_layer)
+        {
+            *flag = true;
+        }
         Ok(())
     }
 
@@ -386,6 +397,25 @@ impl<'a> PagedBatchWriteTx<'a> {
                 "PagedBatchWriteTx: not all layers written before commit".into(),
             ));
         }
+        if self.pool.geom.has_recurrent {
+            for (s, plan) in self.slots.iter().enumerate() {
+                if plan.t == 0 {
+                    continue;
+                }
+                let staged = self.staged_linear.get(s);
+                for &rl in &self.pool.geom.recurrent_layers {
+                    if !staged.and_then(|v| v.get(rl)).copied().unwrap_or(false) {
+                        return Err(Error::Unsupported(format!(
+                            "PagedBatchWriteTx: slot[{s}] missing staged recurrent state for layer {rl} before commit"
+                        )));
+                    }
+                }
+            }
+        } else if self.slots.iter().zip(&self.seqs).any(|(plan, seq)| plan.t > 0 && seq.has_recurrent_state()) {
+            return Err(Error::Unsupported(
+                "PagedBatchWriteTx: recurrent sequence cannot commit without recurrent pool geometry".into(),
+            ));
+        }
         if let Some(sealed) = &self.pending_sealed {
             let orig = self.pool.sealed.as_ref().ok_or_else(|| Error::Internal("missing committed sealed pool".into()))?;
             for (base, pending) in orig.arrays().zip(sealed.arrays()) {
@@ -448,8 +478,8 @@ impl<'a> PagedBatchWriteTx<'a> {
                 seq.raw = Some(raw);
             }
         }
-        for (seq, lin) in self.seqs.iter_mut().zip(self.pending_linear.drain(..)) {
-            if lin.is_some() {
+        for ((seq, lin), plan) in self.seqs.iter_mut().zip(self.pending_linear.drain(..)).zip(&self.slots) {
+            if plan.t > 0 && lin.is_some() {
                 seq.linear = lin;
             }
         }
@@ -681,6 +711,8 @@ impl PagedKvPool {
         };
         let pending_linear: Vec<Option<Vec<Option<LinearState>>>> =
             seqs.iter().map(|s| s.linear.clone()).collect();
+        let staged_len = if self.geom.has_recurrent { self.geom.total_layers() } else { 0 };
+        let staged_linear = vec![vec![false; staged_len]; seqs.len()];
         let seq_refs: Vec<&'a mut PagedSeq> = seqs.iter_mut().map(|s| &mut **s).collect();
         Ok(PagedBatchWriteTx {
             pool: self,
@@ -693,6 +725,7 @@ impl PagedKvPool {
             pending_sealed,
             pending_raw,
             pending_linear,
+            staged_linear,
             written_layers: vec![false; layers],
             committed: false,
         })

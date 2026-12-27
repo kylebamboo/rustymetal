@@ -909,7 +909,9 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   (`~75%` fewer pool layers on 3:1 hybrids), while per-sequence recurrent state (`GatedDeltaNet` on
   `Qwen35Hybrid`, `ShortConv` on `Lfm2` / `Lfm2Moe`) lives in `PagedSeq::linear` and commits atomically via
   `PagedBatchWriteTx::pending_linear` (keeping `GatedDeltaNet` recurrence exact and `Lfm2`'s `F32` residual
-  stream intact). Dense `Exact` matches contiguous `forward` / `forward_batch_tokens_selected` at
+  stream intact). Dense `Exact` matches contiguous `forward` / `forward_batch_tokens_selected` under
+  matched per-slot call segmentation (contiguous `forward` may split prompts on `cache.forward_chunk()`,
+  whereas `forward_batch_tokens_paged` executes the caller-supplied slot spans) at
   **0-ULP (`to_bits()`)** on both GPU and CPU (and **0-ULP `GPU == CPU == contiguous Flash`** under
   `AttnImpl::Flash`); `Tq4` / `TqK8V4` `Exact` is **0-ULP GPU == CPU**. On any error, `pool` and every
   `seq` (including `seq.linear`) stay rolled back to their pre-call state.

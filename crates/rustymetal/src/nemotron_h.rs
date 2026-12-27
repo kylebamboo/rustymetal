@@ -97,6 +97,14 @@ impl NemotronHConfig {
     pub fn label(&self) -> &'static str {
         if self.lfm2.is_some() { "LFM2" } else { "Nemotron-H" }
     }
+
+    pub(crate) fn attn_layer_count(&self) -> usize {
+        self.kinds.iter().filter(|&&k| k == NhKind::Attention).count()
+    }
+
+    pub(crate) fn conv_layer_count(&self) -> usize {
+        self.kinds.iter().filter(|&&k| k == NhKind::Conv).count()
+    }
 }
 
 /// The mixer kind of a block.
@@ -139,15 +147,19 @@ impl NemotronHExtra {
         self.layers.iter().filter(|b| matches!(b.mixer, NhMixer::Conv(_))).count()
     }
 
+    /// Block indices of LFM2 gated short-convolution layers in this stack.
+    pub(crate) fn conv_layer_indices(&self) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| matches!(b.mixer, NhMixer::Conv(_)).then_some(i))
+            .collect()
+    }
+
     /// Per-slot stored recurrent bytes for LFM2 short-convolution states (`0` when no conv layers).
     pub(crate) fn lfm2_recurrent_slot_bytes(&self, hidden_size: usize) -> usize {
         let Some(l) = &self.config.lfm2 else { return 0 };
-        let convs = self.conv_layer_count();
-        if convs == 0 {
-            return 0;
-        }
-        let per_layer = crate::alloc::bucket(l.conv_kernel.saturating_sub(1).saturating_mul(hidden_size).saturating_mul(4));
-        convs.saturating_mul(per_layer).saturating_add(crate::alloc::bucket(4))
+        crate::kvcache::pool::shortconv_recurrent_bytes(self.conv_layer_count(), l.conv_kernel, hidden_size)
     }
 }
 

@@ -414,43 +414,59 @@ pub(crate) fn estimate_path_paged_kv_bytes(
         return Some(estimate(attn_layers, c.num_kv_heads, c.head_dim, dt, rec_per_slot));
     }
     let g = crate::gguf::Gguf::open_header_only(path, Device::Cpu).ok()?;
+    let emb_dt = || match g.tensors().iter().find(|t| t.name == "token_embd.weight").map(|t| t.ty) {
+        Some(crate::gguf::GgmlType::F16) => Dtype::F16,
+        Some(crate::gguf::GgmlType::BF16) => Dtype::BF16,
+        _ => Dtype::F32,
+    };
+    if let Ok(mc) = g.model_config() {
+        let act_dt = if mc.arch.is_lfm2() { Dtype::F32 } else { emb_dt() };
+        let (attn_layers, rec_per_slot) = if let Some(nh) = &mc.nemotron_h
+            && let Some(lfm2) = &nh.lfm2
+        {
+            (nh.attn_layer_count(), shortconv_recurrent_bytes(nh.conv_layer_count(), lfm2.conv_kernel, mc.config.hidden_size))
+        } else if let Some(h) = &mc.config.hybrid {
+            let attn = h.layer_types.iter().filter(|&&k| k == crate::nn::LayerKind::Full).count();
+            let lin = h.layer_types.iter().filter(|&&k| k == crate::nn::LayerKind::Linear).count();
+            let la = &h.linear;
+            let rec = gdn_recurrent_bytes(lin, la.num_k_heads, la.num_v_heads, la.k_head_dim, la.v_head_dim, la.conv_kernel, act_dt);
+            (attn, rec)
+        } else {
+            (mc.config.num_layers, 0)
+        };
+        return Some(estimate(attn_layers, mc.config.num_kv_heads, mc.config.head_dim, kv_cfg.store_dt(act_dt), rec_per_slot));
+    }
     let arch = g.get("general.architecture")?.as_str()?;
     let get = |k: &str| g.get(&format!("{arch}.{k}"));
     let int = |k: &str| get(k).and_then(crate::gguf::Value::as_u64);
-    let layers = usize::try_from(int("block_count")?).ok()?;
-    let heads = usize::try_from(int("attention.head_count")?).ok()?;
-    let (attn_layers, kv_heads) = match get("attention.head_count_kv") {
-        Some(crate::gguf::Value::Array(arr)) => {
-            let mut n_attn = 0usize;
-            let mut first_kv = None;
-            if let Some(vals) = arr.to_u64s() {
-                for v in vals {
-                    if let Ok(kh) = usize::try_from(v)
-                        && kh > 0
-                    {
-                        n_attn += 1;
-                        first_kv.get_or_insert(kh);
-                    }
-                }
+    let mtp = int("nextn_predict_layers").and_then(|x| usize::try_from(x).ok()).unwrap_or(0);
+    let layers = usize::try_from(int("block_count")?).ok()?.checked_sub(mtp).filter(|&l| l > 0)?;
+    let per_u = |k: &str| -> Option<Vec<usize>> {
+        let v = get(k)?;
+        if let Some(x) = v.as_u64() {
+            return Some(vec![usize::try_from(x).ok()?; layers]);
+        }
+        let vals = v.as_array()?.to_u64s()?;
+        (vals.len() >= layers).then(|| vals[..layers].iter().filter_map(|&x| usize::try_from(x).ok()).collect())
+            .filter(|v: &Vec<usize>| v.len() == layers)
+    };
+    let heads_vec = per_u("attention.head_count")?;
+    let kv_vec = per_u("attention.head_count_kv").unwrap_or_else(|| heads_vec.clone());
+    let first_attn = (0..layers).find(|&i| kv_vec[i] > 0);
+    let heads = first_attn.map(|i| heads_vec[i]).or_else(|| heads_vec.first().copied())?;
+    let kv_heads = first_attn.map(|i| kv_vec[i]).unwrap_or(heads);
+    let attn_layers = if matches!(arch, "qwen35" | "qwen35moe") {
+        match get("attention.recurrent_layers").and_then(crate::gguf::Value::as_array) {
+            Some(crate::gguf::ArrayValue::Bool(b)) if b.len() >= layers => b[..layers].iter().filter(|&&r| !r).count(),
+            _ => {
+                let interval = int("full_attention_interval").and_then(|x| usize::try_from(x).ok()).unwrap_or(4).max(1);
+                (0..layers).filter(|&i| (i + 1).is_multiple_of(interval)).count()
             }
-            (n_attn, first_kv.unwrap_or(heads))
         }
-        v => {
-            let kh = v
-                .and_then(crate::gguf::Value::as_u64)
-                .and_then(|x| usize::try_from(x).ok())
-                .unwrap_or(heads);
-            let n_attn = if matches!(arch, "qwen35" | "qwen35moe") {
-                let interval = int("full_attention_interval")
-                    .and_then(|x| usize::try_from(x).ok())
-                    .unwrap_or(4)
-                    .max(1);
-                layers / interval
-            } else {
-                layers
-            };
-            (n_attn, kh)
-        }
+    } else if matches!(get("attention.head_count_kv"), Some(crate::gguf::Value::Array(_))) {
+        kv_vec.iter().filter(|&&kh| kh > 0).count()
+    } else {
+        layers
     };
     let emb_dim = int("embedding_length").and_then(|x| usize::try_from(x).ok());
     let head_dim = usize::try_from(
@@ -458,20 +474,11 @@ pub(crate) fn estimate_path_paged_kv_bytes(
             .or_else(|| int("embedding_length").map(|d| d / heads.max(1) as u64))?,
     )
     .ok()?;
-    let act_dt = if matches!(arch, "lfm2" | "lfm2moe") {
-        Dtype::F32
-    } else {
-        match g.tensors().iter().find(|t| t.name == "token_embd.weight").map(|t| t.ty) {
-            Some(crate::gguf::GgmlType::F16) => Dtype::F16,
-            Some(crate::gguf::GgmlType::BF16) => Dtype::BF16,
-            _ => Dtype::F32,
-        }
-    };
+    let act_dt = if matches!(arch, "lfm2" | "lfm2moe") { Dtype::F32 } else { emb_dt() };
     let rec_per_slot = if matches!(arch, "lfm2" | "lfm2moe") {
         let convs = layers.saturating_sub(attn_layers);
         let k = int("shortconv.l_cache").and_then(|x| usize::try_from(x).ok()).unwrap_or(3);
-        let d = emb_dim.unwrap_or(heads.saturating_mul(head_dim));
-        shortconv_recurrent_bytes(convs, k, d)
+        shortconv_recurrent_bytes(convs, k, emb_dim.unwrap_or(heads.saturating_mul(head_dim)))
     } else if matches!(arch, "qwen35" | "qwen35moe") {
         let lin = layers.saturating_sub(attn_layers);
         let u = |k: &str| int(k).and_then(|x| usize::try_from(x).ok());
@@ -484,8 +491,7 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     } else {
         0
     };
-    let dt = kv_cfg.store_dt(act_dt);
-    Some(estimate(attn_layers, kv_heads, head_dim, dt, rec_per_slot))
+    Some(estimate(attn_layers, kv_heads, head_dim, kv_cfg.store_dt(act_dt), rec_per_slot))
 }
 
 /// Reset a paged slot to an empty `PagedSeq` (releasing all its physical blocks back to the pool).

@@ -457,6 +457,11 @@ impl PagedKvPool {
         if self.sealed.is_some() {
             return Err(Error::Unsupported("paged sealed KV writes require PagedBatchWriteTx".into()));
         }
+        if t > 0 && (self.geom.has_recurrent || seq.has_recurrent_state()) {
+            return Err(Error::Unsupported(
+                "paged_kv: recurrent pool writes require forward_batch_tokens_paged".into(),
+            ));
+        }
         if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
             return Err(Error::InvalidArgument("PagedKvPool: sequence belongs to a different pool".into()));
         }

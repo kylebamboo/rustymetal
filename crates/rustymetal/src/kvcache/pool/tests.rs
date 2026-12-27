@@ -431,3 +431,220 @@ fn paged_batch_tx_fault_rollback() -> Result<()> {
     }
     Ok(())
 }
+
+/// Item 1 regression: recurrent `PagedKvPool` refuses `begin_append`, refuses `PagedBatchWriteTx`
+/// missing any recurrent layer's fresh `set_linear_state`, and atomically rolls back `seq.linear`
+/// and CoW/tail blocks when `crate::eval` faults inside `commit_with_roots` AFTER staging all
+/// recurrent layers.
+#[test]
+fn paged_batch_tx_recurrent_eval_fault_rolls_back_linear_state() -> Result<()> {
+    let _guard = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (layers, num_blocks, h, hkv, bs, hd) = (2usize, 16usize, 2usize, 2usize, 4usize, 8usize);
+    let mut pool = PagedKvPool::new(layers, num_blocks, hkv, bs, hd, Dtype::F32, Device::Gpu)?;
+    pool.geom = PagedPoolGeometry {
+        paged_layers: 2,
+        hkv,
+        head_dim: hd,
+        layer_to_pool: vec![None, Some(0), None, Some(1)],
+        has_recurrent: true,
+        recurrent_layers: vec![0, 2],
+        swa_specs: Vec::new(),
+    };
+    let mut s0 = pool.new_seq();
+    let q0 = Array::from_slice(&vec![0.1f32; h * 6 * hd], &[1, h, 6, hd], Device::Gpu)?;
+    let k0 = Array::from_slice(&vec![0.25f32; hkv * 6 * hd], &[1, hkv, 6, hd], Device::Gpu)?;
+    let v0 = Array::from_slice(&vec![-0.5f32; hkv * 6 * hd], &[1, hkv, 6, hd], Device::Gpu)?;
+    let mk_lin = |v_conv: f32, v_s: f32| -> Result<crate::linear::LinearState> {
+        Ok(crate::linear::LinearState {
+            conv: Array::from_slice(&[v_conv; 8], &[1, 2, 4], Device::Gpu)?,
+            s: Array::from_slice(&[v_s; 4], &[1, 1, 2, 2], Device::Gpu)?,
+        })
+    };
+    let scale = 1.0 / (hd as f32).sqrt();
+    {
+        let mut seqs = [&mut s0];
+        let mut tx = pool.begin_batch_append(&mut seqs, &[6])?;
+        let mut last = Vec::new();
+        for l in 0..layers {
+            last = tx.write_and_attend_layer(l, &[SlotQkv { q: &q0, k: &k0, v: &v0 }], scale, AttnImpl::Exact, ExecMode::Exact)?;
+        }
+        tx.set_linear_state(0, 0, mk_lin(1.25, 2.5)?)?;
+        tx.set_linear_state(0, 2, mk_lin(-3.5, 4.75)?)?;
+        let refs: Vec<&Array> = last.iter().collect();
+        tx.commit_with_roots(&refs)?;
+    }
+    let sibling = s0.fork()?;
+    let orig_blocks = s0.blocks().to_vec();
+    let orig_free = pool.num_free();
+    let l0_before = (s0.linear_state(0).unwrap().conv.to_bits()?, s0.linear_state(0).unwrap().s.to_bits()?);
+    let l2_before = (s0.linear_state(2).unwrap().conv.to_bits()?, s0.linear_state(2).unwrap().s.to_bits()?);
+    let sib_k_before = pool.gather_layer(1, &sibling)?.0.to_bits()?;
+
+    // 1. Raw positive-token begin_append refused before mutation.
+    assert!(matches!(pool.begin_append(&mut s0, 2), Err(Error::Unsupported(_))));
+    assert_eq!((s0.len(), s0.blocks(), pool.num_free()), (6, orig_blocks.as_slice(), orig_free));
+
+    // 2. Partial recurrent staging (layer 0 staged, layer 2 omitted) fails closed before eval.
+    let q_new = Array::from_slice(&vec![0.2f32; h * 3 * hd], &[1, h, 3, hd], Device::Gpu)?;
+    let k_new = Array::from_slice(&vec![0.75f32; hkv * 3 * hd], &[1, hkv, 3, hd], Device::Gpu)?;
+    let v_new = Array::from_slice(&vec![-0.25f32; hkv * 3 * hd], &[1, hkv, 3, hd], Device::Gpu)?;
+    let one_c = Array::from_slice(&[1.0f32; 8], &[1, 2, 4], Device::Gpu)?;
+    let one_s = Array::from_slice(&[1.0f32; 4], &[1, 1, 2, 2], Device::Gpu)?;
+    crate::eval(&[&q_new, &k_new, &v_new, &one_c, &one_s])?;
+    {
+        let mut seqs = [&mut s0];
+        let mut tx = pool.begin_batch_append(&mut seqs, &[3])?;
+        let mut last = Vec::new();
+        for l in 0..layers {
+            last = tx.write_and_attend_layer(l, &[SlotQkv { q: &q_new, k: &k_new, v: &v_new }], scale, AttnImpl::Exact, ExecMode::Exact)?;
+        }
+        tx.set_linear_state(0, 0, mk_lin(9.0, 9.0)?)?;
+        let refs: Vec<&Array> = last.iter().collect();
+        assert!(matches!(tx.commit_with_roots(&refs), Err(Error::Unsupported(_))));
+    }
+    assert_eq!((s0.len(), s0.blocks(), pool.num_free()), (6, orig_blocks.as_slice(), orig_free));
+    assert_eq!((s0.linear_state(0).unwrap().conv.to_bits()?, s0.linear_state(0).unwrap().s.to_bits()?), l0_before);
+    assert_eq!((s0.linear_state(2).unwrap().conv.to_bits()?, s0.linear_state(2).unwrap().s.to_bits()?), l2_before);
+
+    // 3. Evaluator failure AFTER ALL recurrent layers are staged (lazy unevaluated GPU graphs).
+    let res = (|| -> Result<()> {
+        let mut seqs = [&mut s0];
+        let mut tx = pool.begin_batch_append(&mut seqs, &[3])?;
+        let mut last = Vec::new();
+        for l in 0..layers {
+            last = tx.write_and_attend_layer(l, &[SlotQkv { q: &q_new, k: &k_new, v: &v_new }], scale, AttnImpl::Exact, ExecMode::Exact)?;
+        }
+        for rl in [0usize, 2] {
+            let prev = tx.linear_state(0, rl).unwrap();
+            let next = crate::linear::LinearState {
+                conv: prev.conv.try_binary(&one_c, crate::BinaryOp::Add)?,
+                s: prev.s.try_binary(&one_s, crate::BinaryOp::Add)?,
+            };
+            tx.set_linear_state(0, rl, next)?;
+        }
+        let refs: Vec<&Array> = last.iter().collect();
+        fault::fail_after(0);
+        let r = tx.commit_with_roots(&refs);
+        fault::clear();
+        r
+    })();
+    fault::clear();
+    assert!(res.is_err(), "expected injected alloc fault inside commit_with_roots eval");
+    assert_eq!((s0.len(), s0.blocks(), pool.num_free()), (6, orig_blocks.as_slice(), orig_free));
+    assert_eq!(pool.refcount(orig_blocks[1]), 2, "old CoW block refcount must stay retained");
+    assert_eq!((s0.linear_state(0).unwrap().conv.to_bits()?, s0.linear_state(0).unwrap().s.to_bits()?), l0_before);
+    assert_eq!((s0.linear_state(2).unwrap().conv.to_bits()?, s0.linear_state(2).unwrap().s.to_bits()?), l2_before);
+    assert_eq!(pool.gather_layer(1, &sibling)?.0.to_bits()?, sib_k_before);
+
+    // 4. Subsequent clean commit succeeds and updates both recurrent layers atomically.
+    {
+        let mut seqs = [&mut s0];
+        let mut tx = pool.begin_batch_append(&mut seqs, &[3])?;
+        let mut last = Vec::new();
+        for l in 0..layers {
+            last = tx.write_and_attend_layer(l, &[SlotQkv { q: &q_new, k: &k_new, v: &v_new }], scale, AttnImpl::Exact, ExecMode::Exact)?;
+        }
+        for rl in [0usize, 2] {
+            let prev = tx.linear_state(0, rl).unwrap();
+            let next = crate::linear::LinearState {
+                conv: prev.conv.try_binary(&one_c, crate::BinaryOp::Add)?,
+                s: prev.s.try_binary(&one_s, crate::BinaryOp::Add)?,
+            };
+            tx.set_linear_state(0, rl, next)?;
+        }
+        let refs: Vec<&Array> = last.iter().collect();
+        tx.commit_with_roots(&refs)?;
+    }
+    assert_eq!(s0.len(), 9);
+    assert_ne!(s0.linear_state(0).unwrap().conv.to_bits()?, l0_before.0);
+    assert_ne!(s0.linear_state(2).unwrap().s.to_bits()?, l2_before.1);
+    assert_eq!((sibling.linear_state(0).unwrap().conv.to_bits()?, sibling.linear_state(0).unwrap().s.to_bits()?), l0_before);
+    assert_eq!(pool.gather_layer(1, &sibling)?.0.to_bits()?, sib_k_before);
+    drop(sibling);
+    drop(s0);
+    assert_eq!(pool.num_free(), num_blocks);
+    Ok(())
+}
+
+/// Item 6 regression: `shortconv_recurrent_bytes` / `PagedPoolGeometry::recurrent_slot_bytes`
+/// matches the exact retained GPU `Storage` allocations (both `conv` window and per-layer `s`
+/// scan placeholder) across every `ShortConv` layer on LFM2.
+#[test]
+fn lfm2_shortconv_recurrent_slot_bytes_matches_retained_allocations() -> Result<()> {
+    use crate::gguf::{ArrayValue, GgmlType, Gguf, Value};
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+    let path = std::env::temp_dir().join(format!("rmx-lfm2-rec-bytes-{}.gguf", std::process::id()));
+    let (d, nh, nkv, hd, k, ff, v) = (64usize, 1, 1, 64, 3, 64, 32);
+    let pat = "CCACA"; // 3 ShortConv layers, 2 Attention layers
+    let kv: Vec<u32> = pat.chars().map(|c| if c == 'A' { nkv as u32 } else { 0 }).collect();
+    let md = vec![
+        ("general.architecture".into(), Value::String("lfm2".into())),
+        ("lfm2.block_count".into(), Value::U32(pat.len() as u32)),
+        ("lfm2.context_length".into(), Value::U32(128)),
+        ("lfm2.embedding_length".into(), Value::U32(d as u32)),
+        ("lfm2.feed_forward_length".into(), Value::U32(ff as u32)),
+        ("lfm2.attention.head_count".into(), Value::U32(nh as u32)),
+        ("lfm2.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(kv))),
+        ("lfm2.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
+        ("lfm2.rope.freq_base".into(), Value::F32(10000.0)),
+        ("lfm2.shortconv.l_cache".into(), Value::U32(k as u32)),
+        ("lfm2.vocab_size".into(), Value::U32(v as u32)),
+    ];
+    let mut specs = Vec::new();
+    let mut blobs = Vec::new();
+    let mut add = |name: String, shape: &[usize], val: f32| {
+        let n: usize = shape.iter().product();
+        blobs.push(vec![val; n].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        specs.push(TensorSpec { name, ty: GgmlType::F32, dims: shape.iter().rev().copied().collect() });
+    };
+    add("token_embd.weight".into(), &[v, d], 0.05);
+    add("token_embd_norm.weight".into(), &[d], 1.0);
+    for (i, ch) in pat.chars().enumerate() {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        add(p("attn_norm.weight"), &[d], 1.0);
+        add(p("ffn_norm.weight"), &[d], 1.0);
+        if ch == 'C' {
+            add(p("shortconv.in_proj.weight"), &[3 * d, d], 0.05);
+            add(p("shortconv.conv.weight"), &[d, k], 0.1);
+            add(p("shortconv.out_proj.weight"), &[d, d], 0.05);
+        } else {
+            add(p("attn_q.weight"), &[nh * hd, d], 0.05);
+            add(p("attn_k.weight"), &[nkv * hd, d], 0.05);
+            add(p("attn_v.weight"), &[nkv * hd, d], 0.05);
+            add(p("attn_output.weight"), &[d, nh * hd], 0.05);
+            add(p("attn_q_norm.weight"), &[hd], 1.0);
+            add(p("attn_k_norm.weight"), &[hd], 1.0);
+        }
+        add(p("ffn_gate.weight"), &[ff, d], 0.05);
+        add(p("ffn_up.weight"), &[ff, d], 0.05);
+        add(p("ffn_down.weight"), &[d, ff], 0.05);
+    }
+    let mut w = GgufWriter::new(std::fs::File::create(&path).map_err(|e| Error::Io(e.to_string()))?, &md, specs)?;
+    for b in &blobs {
+        w.write_tensor(b)?;
+    }
+    w.finish()?;
+    let model = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+
+    let cfg = super::super::KvCacheConfig::default();
+    let mut pool = PagedKvPool::for_model(&model, 8, 4, &cfg)?;
+    let mut seq = pool.new_seq();
+    let _ = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[1, 2, 3, 4]], &[false])?;
+
+    let mut seen = std::collections::HashMap::<usize, usize>::new();
+    for l in 0..seq.linear_layers() {
+        if let Some(st) = seq.linear_state(l) {
+            for arr in [&st.conv, &st.s] {
+                let stg = arr.storage().expect("evaluated GPU LinearState must hold Storage");
+                seen.entry(Arc::as_ptr(&stg) as usize).or_insert_with(|| stg.buffer().len());
+            }
+        }
+    }
+    let retained: usize = seen.values().sum();
+    let budgeted = PagedPoolGeometry::recurrent_slot_bytes(&model);
+    assert_eq!(seen.len(), 6, "3 ShortConv layers retain 3 conv windows + 3 scan placeholders");
+    assert_eq!(budgeted, shortconv_recurrent_bytes(3, k, d));
+    assert_eq!(budgeted, retained, "reserved ShortConv budget must equal retained GPU Storage bytes");
+    Ok(())
+}

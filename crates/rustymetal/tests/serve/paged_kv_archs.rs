@@ -13,7 +13,7 @@ use reference::rng::Rng;
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Header, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::json;
-use rustymetal::kvcache::{KvCacheConfig, KvQuant};
+use rustymetal::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant};
 use rustymetal::nn::{Config, LlamaModel, Weights};
 use rustymetal::serve::spill_arena::KvSpillConfig;
 use rustymetal::serve::{ServeConfig, ShutdownHandle, serve_with_listener};
@@ -237,7 +237,7 @@ impl Drop for ArchServer {
     }
 }
 
-fn http_req(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+fn http_req_full(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     write!(
@@ -250,49 +250,87 @@ fn http_req(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Str
     s.read_to_string(&mut resp).unwrap();
     let (head, payload) = resp.split_once("\r\n\r\n").unwrap();
     let code = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (code, payload.to_string())
+    (code, head.to_string(), payload.to_string())
 }
 
-fn complete(addr: SocketAddr, prompt: &str, max_tokens: usize, cache_prompt: bool) -> (String, u64) {
+fn http_req(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    let (code, _, payload) = http_req_full(addr, method, path, body);
+    (code, payload)
+}
+
+fn complete_with_headers(
+    addr: SocketAddr,
+    prompt: &str,
+    max_tokens: usize,
+    cache_prompt: bool,
+    ban_special: bool,
+) -> (String, u64, u64, Vec<f64>, String) {
+    let extra = if ban_special {
+        r#","logprobs":1,"logit_bias":{"256":-100,"257":-100,"258":-100,"259":-100,"260":-100,"261":-100,"262":-100,"263":-100}"#
+    } else {
+        ""
+    };
     let body = format!(
-        r#"{{"prompt":"{prompt}","max_tokens":{max_tokens},"temperature":0,"cache_prompt":{cache_prompt}}}"#
+        r#"{{"prompt":"{prompt}","max_tokens":{max_tokens},"temperature":0,"cache_prompt":{cache_prompt}{extra}}}"#
     );
-    let (code, payload) = http_req(addr, "POST", "/v1/completions", &body);
+    let (code, head, payload) = http_req_full(addr, "POST", "/v1/completions", &body);
     assert_eq!(code, 200, "{payload}");
     let v = json::parse(&payload).unwrap();
-    let text = v.get("choices").unwrap().as_array().unwrap()[0]
-        .get("text")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_string();
-    let cached = v
-        .get("usage")
-        .unwrap()
+    let choice = &v.get("choices").unwrap().as_array().unwrap()[0];
+    let text = choice.get("text").unwrap().as_str().unwrap().to_string();
+    let lps = choice
+        .get("logprobs")
+        .and_then(|lp| lp.get("token_logprobs"))
+        .and_then(|a| a.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect())
+        .unwrap_or_default();
+    let usage = v.get("usage").unwrap();
+    let cached = usage
         .get("prompt_tokens_details")
         .unwrap()
         .get("cached_tokens")
         .unwrap()
         .as_u64()
         .unwrap();
+    let completion_tokens = usage.get("completion_tokens").unwrap().as_u64().unwrap();
+    (text, cached, completion_tokens, lps, head)
+}
+
+fn complete(addr: SocketAddr, prompt: &str, max_tokens: usize, cache_prompt: bool) -> (String, u64) {
+    let (text, cached, _, _, _) = complete_with_headers(addr, prompt, max_tokens, cache_prompt, false);
     (text, cached)
 }
 
-fn paged_cfg(slots: usize, quant: Option<KvQuant>, spill_dir: Option<std::path::PathBuf>) -> ServeConfig {
+fn parse_metric(metrics: &str, name: &str) -> u64 {
+    metrics
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name} ")))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn paged_cfg(
+    slots: usize,
+    quant: Option<KvQuant>,
+    sparse_top_k: Option<usize>,
+    spill_dir: Option<std::path::PathBuf>,
+) -> ServeConfig {
     let mut cfg = ServeConfig {
         host: "127.0.0.1".into(),
         port: 0,
         slots,
         ctx_size: 512,
-        prefill_chunk: 128,
-        coop_prefill_chunk: Some(128),
+        prefill_chunk: 512,
+        coop_prefill_chunk: Some(512),
         default_max_tokens: 6,
+        metrics: true,
         alias: "paged-hybrid".into(),
         reasoning_split: false,
         paged_kv: true,
         kv_config: KvCacheConfig {
             quant,
             tq4_protect_boundaries: quant.is_some_and(|q| q.is_tq4()),
+            dyadic_sparse: sparse_top_k.map(DyadicSparseConfig::new),
             ..KvCacheConfig::default()
         },
         ..ServeConfig::default()
@@ -301,7 +339,7 @@ fn paged_cfg(slots: usize, quant: Option<KvQuant>, spill_dir: Option<std::path::
         cfg.persist.kv_spill = KvSpillConfig {
             spill_dir: Some(dir),
             gpu_pages: Some(2),
-            kappa: 1,
+            kappa: 2,
             deterministic: true,
             transcode_v2b: true,
             explicit: true,
@@ -309,6 +347,76 @@ fn paged_cfg(slots: usize, quant: Option<KvQuant>, spill_dir: Option<std::path::
     }
     cfg.spec.ngram = Some(false);
     cfg
+}
+
+/// Exercise real compacted `PagedSpillRuntime` eviction + recall on a hybrid recurrent server
+/// (`> 2` sealed pages with `kv_gpu_pages = 2`, sparse routing `top_k = 2`), asserting nonzero
+/// `page_outs`, `page_ins`, `kv_spill_bytes`, on-disk slabs, valid continuation against the
+/// no-spill control, and clean slab removal after shutdown.
+fn assert_compacted_spill_and_recall<F>(make_fast_model: F, tag: &str)
+where
+    F: Fn() -> LlamaModel + Send + Sync + 'static,
+{
+    let make = Arc::new(make_fast_model);
+    // Byte-level tokenizer: 322 ASCII bytes -> 322 tokens -> 4 sealed pages (> gpu_pages=2, > top_k=2).
+    let long_prompt = "alpha beta gamma delta ".repeat(14);
+    let cont_prompt = format!("{long_prompt} verify");
+
+    // 1. No-spill SealedTq4 + dyadic_sparse control.
+    let m_ctrl = Arc::clone(&make);
+    let srv_ctrl = ArchServer::spawn(move || m_ctrl(), paged_cfg(1, Some(KvQuant::SealedTq4), Some(2), None));
+    let (pre_ctrl, c_pre_ctrl, n_pre_ctrl, pre_lps_ctrl, _) =
+        complete_with_headers(srv_ctrl.addr(), &long_prompt, 1, true, true);
+    assert_eq!((c_pre_ctrl, n_pre_ctrl, pre_lps_ctrl.len()), (0, 1, 1));
+    assert!(pre_lps_ctrl[0].is_finite());
+    let (_cont_ctrl, c_cont_ctrl, n_cont_ctrl, cont_lps_ctrl, _) =
+        complete_with_headers(srv_ctrl.addr(), &cont_prompt, 6, true, true);
+    assert_eq!(c_cont_ctrl, long_prompt.len() as u64, "{tag}: no-spill control must reuse exact recurrent anchor");
+    assert_eq!((n_cont_ctrl, cont_lps_ctrl.len()), (6, 6));
+    assert!(cont_lps_ctrl.iter().all(|v| v.is_finite()));
+    drop(srv_ctrl);
+
+    // 2. Live spill server (gpu_pages=2, kappa=2, dyadic_sparse top_k=2) on compacted pool.layers().
+    let spill_dir = crate::tmp_path::TmpPath::dir(&format!("paged-{tag}-spill"), "slabs");
+    let m_spill = Arc::clone(&make);
+    let srv_spill = ArchServer::spawn(
+        move || m_spill(),
+        paged_cfg(1, Some(KvQuant::SealedTq4), Some(2), Some(spill_dir.to_path_buf())),
+    );
+    let (pre_spill, c_pre_spill, n_pre_spill, pre_lps_spill, head_pre) =
+        complete_with_headers(srv_spill.addr(), &long_prompt, 1, true, true);
+    assert_eq!((c_pre_spill, n_pre_spill), (0, 1));
+    assert!(
+        head_pre.contains("X-RustyMetal-Kv-Spill: kv_spill;"),
+        "{tag}: prefill exceeding gpu_pages=2 must emit X-RustyMetal-Kv-Spill header:\n{head_pre}"
+    );
+    assert_eq!(pre_spill, pre_ctrl, "{tag}: prefill output before eviction must match no-spill control");
+    assert_eq!(pre_lps_spill, pre_lps_ctrl, "{tag}: prefill logprob before eviction must match control");
+
+    let (_cont_spill, c_cont_spill, n_cont_spill, cont_lps_spill, head_cont) =
+        complete_with_headers(srv_spill.addr(), &cont_prompt, 6, true, true);
+    assert_eq!(c_cont_spill, long_prompt.len() as u64, "{tag}: spill server must reuse exact recurrent anchor");
+    assert_eq!((n_cont_spill, cont_lps_spill.len()), (6, 6));
+    assert!(cont_lps_spill.iter().all(|v| v.is_finite()), "{tag}: spill continuation produced non-finite logprobs");
+    assert!(
+        head_cont.contains("X-RustyMetal-Kv-Spill: kv_spill;"),
+        "{tag}: continuation decode under spill must emit X-RustyMetal-Kv-Spill header:\n{head_cont}"
+    );
+
+    let (mc, metrics) = http_req(srv_spill.addr(), "GET", "/metrics", "");
+    assert_eq!(mc, 200, "{metrics}");
+    let outs = parse_metric(&metrics, "rustymetal:kv_spill_page_outs_total");
+    let ins = parse_metric(&metrics, "rustymetal:kv_spill_page_ins_total");
+    let bytes = parse_metric(&metrics, "rustymetal:kv_spill_bytes");
+    assert!(outs > 0, "{tag}: expected real kv_spill_page_outs_total > 0:\n{metrics}");
+    assert!(ins > 0, "{tag}: expected real kv_spill_page_ins_total > 0:\n{metrics}");
+    assert!(bytes > 0, "{tag}: expected real kv_spill_bytes > 0:\n{metrics}");
+    let slabs_now: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
+    assert!(!slabs_now.is_empty(), "{tag}: expected on-disk slab files in spill_dir");
+
+    drop(srv_spill);
+    let slabs_after: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
+    assert!(slabs_after.is_empty(), "{tag}: expected 0 slab files after shutdown, found {slabs_after:?}");
 }
 
 /// End-to-end HTTP test for `Qwen35Hybrid` under `--paged-kv`:
@@ -322,7 +430,7 @@ fn paged_kv_serve_qwen35_hybrid_exact_reuse_guard_and_fast_spill() {
     let p_div = "hybrid recurrent shared prefix delta epsilon zeta";
     for attn in [AttnImpl::Exact, AttnImpl::Flash] {
         let run_dev = |dev: Device| -> Vec<String> {
-            let srv = ArchServer::spawn(move || build_qwen35_serve_model(dev, ExecMode::Exact, attn), paged_cfg(2, None, None));
+            let srv = ArchServer::spawn(move || build_qwen35_serve_model(dev, ExecMode::Exact, attn), paged_cfg(2, None, None, None));
             let (pc, props) = http_req(srv.addr(), "GET", "/props", "");
             assert_eq!(pc, 200, "{props}");
             assert_eq!(json::parse(&props).unwrap().get("paged_kv").unwrap().as_bool(), Some(true));
@@ -348,7 +456,7 @@ fn paged_kv_serve_qwen35_hybrid_exact_reuse_guard_and_fast_spill() {
     // prefix must NOT truncate recurrent LinearState and must match a fresh cold run verbatim.
     let srv = ArchServer::spawn(
         || build_qwen35_serve_model(Device::Gpu, ExecMode::Exact, AttnImpl::Exact),
-        paged_cfg(1, None, None),
+        paged_cfg(1, None, None, None),
     );
     let (_, c1) = complete(srv.addr(), p_base, 1, true);
     assert_eq!(c1, 0);
@@ -363,17 +471,19 @@ fn paged_kv_serve_qwen35_hybrid_exact_reuse_guard_and_fast_spill() {
     assert_eq!(out_cont, out_cont_cold, "exact continuation must match cold run");
     drop(srv);
 
-    // Fast GPU dense + SealedTq4 with PagedSpillRuntime (verifies pool.layers() == 2 < num_layers).
-    let spill_dir = crate::tmp_path::TmpPath::dir("paged-qwen35-spill", "slabs");
-    for (quant, sdir) in [(None, None), (Some(KvQuant::SealedTq4), Some(spill_dir.to_path_buf()))] {
-        let srv_fast = ArchServer::spawn(
-            || build_qwen35_serve_model(Device::Gpu, ExecMode::Fast, AttnImpl::Flash),
-            paged_cfg(2, quant, sdir),
-        );
-        let (out_a, _) = complete(srv_fast.addr(), p_base, 6, true);
-        let (out_b, _) = complete(srv_fast.addr(), p_div, 6, true);
-        assert!(!out_a.is_empty() && !out_b.is_empty());
-    }
+    // Fast GPU dense + real compacted SealedTq4 spill/recall (`gpu_pages=2`, `dyadic_sparse top_k=2`).
+    let srv_fast = ArchServer::spawn(
+        || build_qwen35_serve_model(Device::Gpu, ExecMode::Fast, AttnImpl::Flash),
+        paged_cfg(2, None, None, None),
+    );
+    let (out_a, _) = complete(srv_fast.addr(), p_base, 6, true);
+    let (out_b, _) = complete(srv_fast.addr(), p_div, 6, true);
+    assert!(!out_a.is_empty() && !out_b.is_empty());
+    drop(srv_fast);
+    assert_compacted_spill_and_recall(
+        || build_qwen35_serve_model(Device::Gpu, ExecMode::Fast, AttnImpl::Flash),
+        "qwen35",
+    );
 }
 
 /// End-to-end HTTP test for `Lfm2Moe` under `--paged-kv`:
@@ -397,7 +507,7 @@ fn paged_kv_serve_lfm2_moe_exact_reuse_guard_and_fast_spill() {
                     m.attn_impl = attn;
                     m
                 },
-                paged_cfg(2, None, None),
+                paged_cfg(2, None, None, None),
             );
             let (pc, props) = http_req(srv.addr(), "GET", "/props", "");
             assert_eq!(pc, 200, "{props}");
@@ -429,7 +539,7 @@ fn paged_kv_serve_lfm2_moe_exact_reuse_guard_and_fast_spill() {
             m.attn_impl = AttnImpl::Exact;
             m
         },
-        paged_cfg(1, None, None),
+        paged_cfg(1, None, None, None),
     );
     let (_, c1) = complete(srv.addr(), p_base, 1, true);
     assert_eq!(c1, 0);
@@ -444,21 +554,29 @@ fn paged_kv_serve_lfm2_moe_exact_reuse_guard_and_fast_spill() {
     assert_eq!(out_cont, out_cont_cold, "LFM2 exact continuation must match cold run");
     drop(srv);
 
-    // Fast GPU dense + SealedTq4 with PagedSpillRuntime (verifies pool.layers() == 2 < num_layers).
-    let spill_dir = crate::tmp_path::TmpPath::dir("paged-lfm2-spill", "slabs");
-    for (quant, sdir) in [(None, None), (Some(KvQuant::SealedTq4), Some(spill_dir.to_path_buf()))] {
-        let path_f = gguf.to_path_buf();
-        let srv_fast = ArchServer::spawn(
-            move || {
-                let mut m = Gguf::open(&path_f, Device::Gpu).unwrap().load_model().unwrap();
-                m.exec_mode = ExecMode::Fast;
-                m.attn_impl = AttnImpl::Flash;
-                m
-            },
-            paged_cfg(2, quant, sdir),
-        );
-        let (out_a, _) = complete(srv_fast.addr(), p_base, 6, true);
-        let (out_b, _) = complete(srv_fast.addr(), p_div, 6, true);
-        assert!(!out_a.is_empty() && !out_b.is_empty());
-    }
+    // Fast GPU dense + real compacted SealedTq4 spill/recall (`gpu_pages=2`, `dyadic_sparse top_k=2`).
+    let path_f = gguf.to_path_buf();
+    let srv_fast = ArchServer::spawn(
+        move || {
+            let mut m = Gguf::open(&path_f, Device::Gpu).unwrap().load_model().unwrap();
+            m.exec_mode = ExecMode::Fast;
+            m.attn_impl = AttnImpl::Flash;
+            m
+        },
+        paged_cfg(2, None, None, None),
+    );
+    let (out_a, _) = complete(srv_fast.addr(), p_base, 6, true);
+    let (out_b, _) = complete(srv_fast.addr(), p_div, 6, true);
+    assert!(!out_a.is_empty() && !out_b.is_empty());
+    drop(srv_fast);
+    let path_s = gguf.to_path_buf();
+    assert_compacted_spill_and_recall(
+        move || {
+            let mut m = Gguf::open(&path_s, Device::Gpu).unwrap().load_model().unwrap();
+            m.exec_mode = ExecMode::Fast;
+            m.attn_impl = AttnImpl::Flash;
+            m
+        },
+        "lfm2",
+    );
 }

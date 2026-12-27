@@ -29,6 +29,9 @@ pub struct PagedPoolGeometry {
     pub head_dim: usize,
     pub layer_to_pool: Vec<Option<usize>>,
     pub has_recurrent: bool,
+    /// Model-layer indices that own recurrent [`crate::linear::LinearState`] (`Mixer::Linear` or
+    /// `NhMixer::Conv`). Used by `PagedBatchWriteTx::commit_with_roots` to require fresh staging.
+    pub recurrent_layers: Vec<usize>,
     pub swa_specs: Vec<SwaLayerSpec>,
 }
 
@@ -41,6 +44,7 @@ impl PagedPoolGeometry {
             head_dim,
             layer_to_pool: (0..layers).map(Some).collect(),
             has_recurrent: false,
+            recurrent_layers: Vec::new(),
             swa_specs: Vec::new(),
         }
     }
@@ -121,8 +125,17 @@ impl PagedPoolGeometry {
         if !swa_specs.is_empty() {
             return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
         }
-        let has_recurrent = model.layers.iter().any(|l| matches!(l.mixer, Mixer::Linear(_)))
-            || model.nemotron_h.as_ref().is_some_and(|nh| nh.conv_layer_count() > 0);
+        let recurrent_layers: Vec<usize> = if let Some(nh) = &model.nemotron_h {
+            nh.conv_layer_indices()
+        } else {
+            model
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| matches!(l.mixer, Mixer::Linear(_)).then_some(i))
+                .collect()
+        };
+        let has_recurrent = !recurrent_layers.is_empty();
         if paged_layers == 0 {
             return Err(Error::Unsupported(ERR_RECURRENT_UNSUPPORTED.into()));
         }
@@ -131,7 +144,7 @@ impl PagedPoolGeometry {
         if cfg.quant.is_some_and(|q| q.is_tq4()) {
             reference::tq4::check_head_dim(head_dim).map_err(Error::Unsupported)?;
         }
-        Ok(Self { paged_layers, hkv, head_dim, layer_to_pool, has_recurrent, swa_specs })
+        Ok(Self { paged_layers, hkv, head_dim, layer_to_pool, has_recurrent, recurrent_layers, swa_specs })
     }
 
     /// Derive `(paged_layers, hkv, head_dim)` for byte estimation without rejecting ineligible
@@ -187,10 +200,13 @@ pub(crate) fn gdn_recurrent_bytes(
 }
 
 /// Stored per-slot LFM2 ShortConv recurrent bytes for `conv_layers` layers.
+/// Each ShortConv layer retains its own `(K - 1) * hidden_size` f32 conv window plus its
+/// 1-element f32 scan placeholder (`ShortConv::zero_state`).
 pub(crate) fn shortconv_recurrent_bytes(conv_layers: usize, conv_kernel: usize, hidden_size: usize) -> usize {
     if conv_layers == 0 {
         return 0;
     }
-    let per_layer = crate::alloc::bucket(conv_kernel.saturating_sub(1).saturating_mul(hidden_size).saturating_mul(4));
-    conv_layers.saturating_mul(per_layer).saturating_add(crate::alloc::bucket(4))
+    let conv = crate::alloc::bucket(conv_kernel.saturating_sub(1).saturating_mul(hidden_size).saturating_mul(4));
+    let placeholder = crate::alloc::bucket(4);
+    conv_layers.saturating_mul(conv.saturating_add(placeholder))
 }
