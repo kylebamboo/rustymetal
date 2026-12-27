@@ -841,10 +841,11 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
   `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible for
   `ArchId::Standard | ArchId::MiniCpm5` with `sliding_window == None`, `layer_attn == None`, no recurrent state,
   no Llama 4, no residual steering, and no multimodal projector, under `ExecMode::Exact` (GPU or CPU,
-  `AttnImpl::Exact` only) or `ExecMode::Fast` on GPU (dense, legacy `Tq4` / `TqK8V4`, or sealed
+  `AttnImpl::Exact` or `AttnImpl::Flash` with `D <= 512`) or `ExecMode::Fast` on GPU (dense, legacy `Tq4` / `TqK8V4`, or sealed
   `SealedTq4` / `TqK4V2` / `TqK3V2` with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}`), preserving
   `q_norm`/`k_norm`, `output_gate`, `attn_temp_scale`, and active LoRA adapters. Dense `Exact` matches
-  contiguous `forward` / `forward_batch_tokens_selected` at **0-ULP (`to_bits()`)** on both GPU and CPU;
+  contiguous `forward` / `forward_batch_tokens_selected` at **0-ULP (`to_bits()`)** on both GPU and CPU
+  (under both `AttnImpl::Exact` and `AttnImpl::Flash`);
   `Tq4` / `TqK8V4` `Exact` is **0-ULP GPU == CPU**. On any error, `pool` and every `seq` stay rolled back to
   their pre-call state.
 - `PagedKvPool::bucketed_bytes` and `PagedKvPool::estimate_bucketed_bytes(_for_model)` report the 16 KiB
@@ -895,8 +896,8 @@ for legacy paging. `attend_planes_with_views` supports both `AttnImpl::Exact` an
 (with `D <= 512`, else `"paged_kv: --attn flash requires head_dim <= 512 (got {d})"`) across
 `ExecMode::Fast` on GPU (dense via `FastKvAttentionPaged` below, paged `Tq4`/`TqK8V4`/boundary-Q8 via the T1
 paged path, and sealed KV via the Fast sealed path) and `ExecMode::Exact` (GPU or CPU, dense via
-`Prim::FlashAttentionPaged` below and legacy `Tq4`/`TqK8V4` via `T2FlashPrefillDecoded` or
-`KvTq4AttentionPaged`). `offload::cli::resolve_kv_at_load_for_paged`
+`Prim::KvAttentionPaged` for `Exact` or `Prim::FlashAttentionPaged` for `Flash` below, and legacy
+`Tq4`/`TqK8V4` via `KvTq4AttentionPaged` or `T2FlashPrefillDecoded` for `Flash` with `Tq > 4` within `128 MiB`). `offload::cli::resolve_kv_at_load_for_paged`
 with `paged_kv = true` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`. Fast GPU
 `tq4` resolves to `SealedTq4`; Exact and CPU keep legacy `tq4`. The sealed presets and
 `--kv-sparse-top-k` require Fast GPU. Legacy `tq4` and `tq-k8v4` honor `tq4_protect_boundaries`.
@@ -1080,8 +1081,9 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
 ### Fast paged dense attention
 
 On Apple7 or newer (`ctx.caps.simdgroup_f16_f32`), Fast GPU paged full-causal
-dense attention (`Prim::FastKvAttentionPaged { scale_bits, block_size, max_tk }`,
-`Array::try_fast_kv_attention_paged`, `prim_code = [63, 0]`, `eval/fast_attn_paged.rs`)
+dense attention (`Prim::FastKvAttentionPaged { scale_bits, block_size, max_tk, flash_fallback }`,
+`Array::try_fast_kv_attention_paged` with `flash_fallback: false` and `Array::try_fast_kv_attention_paged_with`
+setting `flash_fallback = (attn == AttnImpl::Flash)`, `prim_code = [63, 0]`, `eval/fast_attn_paged.rs`)
 uses split-K decode (`t1_attn_flash_decode_paged_d{64,128,256,512}_{f32,f16,bf16,f32_kvf16,f32_kvbf16}`
 in `flash_decode_paged_t1.metal`, 128 threads, reusing `t1_attn_flash_decode_reduce_{f32,f16,bf16}`
 when `splits > 1` or writing output directly in 1 dispatch when `splits == 1`) for
@@ -1120,7 +1122,8 @@ half-finite inputs, prefill uses 3e-3, 4e-3 and 2e-2 respectively.
 ### Exact / CPU paged flash attention (`Prim::FlashAttentionPaged`)
 
 `Array::try_flash_attention_paged` (`Prim::FlashAttentionPaged { scale_bits, block_size, max_tk }`,
-`prim_code = [66, 0]`, `msl/flash_attention_paged.metal`, lazy `Domain::FlashPaged`) implements
+`prim_code = [66, 0]`, `FlashPagedParams` 44-byte ABI checked by `flash_paged_params_layout`,
+`msl/flash_attention_paged.metal`, lazy `Domain::FlashPaged`) implements
 T2 online-softmax flash attention directly over `[num_blocks, Hkv, block_size, D]` paged pools
 for `D <= 512` (`flash::MAX_D`) across all 5 dense KV dtype pairs (`f32`, `f16`, `bf16`,
 `f32_kvf16`, `f32_kvbf16`, 75 T2 pipelines). Each sequence `s` has visible keys
@@ -1128,7 +1131,8 @@ for `D <= 512` (`flash::MAX_D`) across all 5 dense KV dtype pairs (`f32`, `f16`,
 never read). Decode (`Tq <= 4`, 128 threads, grid `(max_nseg, ceil(G * Tq / R), B * Hkv)`)
 skips K/V loads on segments with `js >= seq_lens[s]` (`m = -inf, l = 0`) and merges partials
 via `flash_combine_{f32,f16,bf16}` (`mode = 1` direct output when `max_nseg == 1`); prefill
-(`Tq > 4`) uses the register-tiled 16-row (`D <= 256`) and 8-row (`257 <= D <= 512`) schedules
+(`Tq > 4`, 128 threads for `f32/f32` `D <= 128`, 256 threads otherwise, failing closed if
+`nt > pipe.max_total_threads_per_threadgroup()`) uses the register-tiled 16-row (`D <= 256`) and 8-row (`257 <= D <= 512`) schedules
 reusing `threadgroup uint rw[KC]` (`<= 20.9 KiB` TG SRAM). CPU runs
 `reference::flash_attention::flash_row_segments` per row. Output is strictly **0-ULP**
 `GPU == CPU == contiguous try_flash_attention` (own T2 definition per
@@ -1158,9 +1162,15 @@ profile labels, CPU/autodiff/endpoint guards, `MiniCpm5` `output_gate` and LoRA 
 across `PagedBatchWriteTx` commits and drops), `rustymetal/tests/cli_suite/kv_load_policy_boundaries.rs`
 (`resolve_kv_at_load_for_paged` boundaries), `rustymetal/tests/kvcache/paged_batch_decode/mod.rs`
 (`PagedKvPool` CoW fork, 0-ULP GPU == CPU, ragged batch decode vs single sequence with Fast parity),
-`rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`, `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
-`rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs`, `serve/profile/tests.rs` (`paged_kv_blocks_tuned_flash_attn`),
-`eval/fast_attn_paged.rs` unit tests, `kernels/tests/tq4_t1.rs` (paged `T1PagedAttnParams`/`T1Tq4DecodeParams` `sizeof`,
+`rustymetal/tests/kvcache/paged_batch_decode/paged_flash.rs` (`Prim::FlashAttentionPaged` 0-ULP GPU == CPU ==
+contiguous across all 5 dense dtype pairs, `D <= 512`, ragged/CoW/NaN tails, `D > 512` and autodiff guards,
+Fast `t1_attn_flash_paged_t2_flash_fallback`, Exact/CPU paged `Tq4`/`TqK8V4` `T2FlashPrefillDecoded` + `128 MiB`
+fallback, and Fast GPU sealed Flash), `rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`,
+`rustymetal/tests/serve/paged_kv_flash.rs`, `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
+`rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs`, `serve/profile/tests.rs`
+(`paged_kv_blocks_tuned_flash_attn`, `resolve_router_attn_and_windowed_auto_kv_normalization`),
+`eval/fast_attn_paged.rs` unit tests, `kernels/src/lib.rs` (`flash_paged_params_layout`, `Domain::FlashPaged`),
+`kernels/tests/tq4_t1.rs` (paged `T1PagedAttnParams`/`T1Tq4DecodeParams` `sizeof`,
 `ulong` `k_end`, canonical qNaN, `Tq = 16` paged decode), `kernels/src/bin/spillcheck.rs` (44 paged decode pipelines, 51 paged sealed/dyadic pipelines
 via `--paged-sealed`, and all 36 contiguous dyadic pipelines via `contiguous_dyadic_kernel_names`
 and `dyadic_spill_audit_has_zero_spills_and_fits_sram`),

@@ -399,7 +399,7 @@ index sharing, loop gates, and streaming conversion.
 
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
-Online softmax over 32-key blocks and 128-key segments (`AttnImpl::Flash`; window/quantised KV combinations in [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md)): [fp-contract/attention.md](fp-contract/attention.md).
+Online softmax over 32-key blocks and 128-key segments (`AttnImpl::Flash`; window/quantised/paged KV combinations in [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md)): [fp-contract/attention.md](fp-contract/attention.md). Paged T2 online-softmax flash attention (`Prim::FlashAttentionPaged`, `msl/flash_attention_paged.metal`, lazy `Domain::FlashPaged`, `D <= 512`, `0-ULP` GPU == CPU == contiguous `try_flash_attention`): [Exact / CPU paged flash attention](fp-contract/kvcache.md#exact--cpu-paged-flash-attention-primflashattentionpaged).
 
 [Fast split-K FlashDecoding bounds](FP_CONTRACT_FLASH_KV.md#fast-split-k-flashdecoding-bounds) covers causal window arithmetic and packed Q8 input validation.
 

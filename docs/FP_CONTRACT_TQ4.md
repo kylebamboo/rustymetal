@@ -205,5 +205,11 @@ queries (`Tq <= 15`) and checks the same `128 MiB` dense prefill budget per
 sequence for `Tq >= 16` without a rotation. Prefill follows the dense half-finite
 bounds (`abs(got - ref) <= tol + tol * abs(ref)` with `3e-3` F32, `4e-3` F16,
 `2e-2` BF16). Above the cap or for unsupported `D`, the corresponding exact
-paged TQ4 (`try_kv_tq4_attention_paged`) or exact Q8 (`try_kv_attention_with`)
-path is used.
+paged TQ4 (`try_kv_tq4_attention_paged`) or boundary Q8 (`try_kv_attention_with`, forwarding `attn`)
+path is used. Under `ExecMode::Exact` or CPU with `AttnImpl::Flash` (`D <= 512`, else
+`Error::Unsupported("paged_kv: --attn flash requires head_dim <= 512 (got {d})")`),
+`paged_attention_layer_tq4` routes `Tq > 4` when every sequence fits the same `128 MiB`
+(`paged_prefill_fits`) budget to decoded T2 flash prefill (`Array::try_flash_attention` in the
+rotated basis + inverse V rotation, `T2FlashPrefillDecoded`, `0-ULP` GPU == CPU), falling back to
+`try_kv_tq4_attention_paged` for `Tq <= 4` or above the cap; boundary Q8 layers forward `attn`
+(`Exact` or `Flash`) directly to `Array::try_kv_attention_with(..., Some(KvQuant::Q8), attn)`.

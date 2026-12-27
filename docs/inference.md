@@ -278,7 +278,7 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   `serve --paged-kv` (router key `paged_kv`) backend. By default, serving uses per-slot contiguous
   `KvCache` instances and the radix prefix cache, which can share a native-F16 trunk across eligible
   slots with private tails ([Serving reference](SERVE_REFERENCE.md#shared-radix-kv-trunks)); passing
-  `--paged-kv` on Fast GPU (default) or under `--exact` / `--t2` / `--cpu` with `--attn exact` runs
+  `--paged-kv` on Fast GPU (default) or under `--exact` / `--t2` / `--cpu` (with `--attn auto`, `--attn exact`, or `--attn flash` when `head_dim <= 512`) runs
   `PagedKvPool`, CoW `PagedRadixCache`, and 2-tier LRU reclamation on eligible full-causal
   `Standard | MiniCpm5` models (dense, `tq4`, or `tq-k8v4` in 256-token blocks; Fast GPU also resolves
   `tq4` to `SealedTq4` and supports `tq-k4v2`, `tq-k3v2`, and sealed `--kv-sparse-top-k` using a 16-token
@@ -305,16 +305,20 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   bytes on sealed pools). Attention reads through the block table with
   `pool.try_attention_layer(layer, &seq, &q, scale, offset, AttnImpl::Exact)` (or `try_attention_layer_batch` and
   the explicit-`ExecMode` `*_with_mode` variants over ragged sequences for dense and legacy TQ4 pools): under `ExecMode::Exact` or CPU, dense
-  pools require `AttnImpl::Exact` (no silent fallback to `gather_layer`) and are 0-ULP
-  `GPU == CPU == contiguous try_kv_attention` across dtypes, permuted block IDs, CoW forks and ragged batched
-  decode (`B >= 1`); under `ExecMode::Fast` on GPU, dense pools dispatch to `Array::try_fast_kv_attention_paged`
-  (`Prim::FastKvAttentionPaged`, split-K decode and half-staged `simdgroup_matrix` prefill for
-  `D ∈ {64, 128, 256, 512}`, falling back to exact paged attention on unsupported shapes/devices), full-mode
+  pools support both `AttnImpl::Exact` (`Prim::KvAttentionPaged`, 0-ULP `GPU == CPU == contiguous try_kv_attention`) and
+  `AttnImpl::Flash` (`Prim::FlashAttentionPaged`, `Array::try_flash_attention_paged`, `head_dim <= 512`, 0-ULP
+  `GPU == CPU == contiguous try_flash_attention`) with no silent fallback to `gather_layer`, across dtypes, permuted block IDs,
+  CoW forks and ragged batched decode (`B >= 1`), while legacy `Tq4` / `TqK8V4` under `AttnImpl::Flash` routes `Tq > 4`
+  within `128 MiB` to `T2FlashPrefillDecoded` (`0-ULP` GPU == CPU, else `KvTq4AttentionPaged`) and boundary-Q8 forwards `attn`;
+  under `ExecMode::Fast` on GPU, dense pools dispatch to `Array::try_fast_kv_attention_paged_with`
+  (`Prim::FastKvAttentionPaged { ..., flash_fallback }`, split-K decode and half-staged `simdgroup_matrix` prefill for
+  `D ∈ {64, 128, 256, 512}`, falling back to `Prim::FlashAttentionPaged` when `AttnImpl::Flash` or `Prim::KvAttentionPaged` when `AttnImpl::Exact` on unsupported shapes/devices), full-mode
   legacy `Tq4` / `TqK8V4` / boundary-Q8 pools use Fast paged split-K decode and 128 MiB-capped decoded T1 flash prefill,
-  and sealed pools (`SealedTq4`, `TqK4V2`, `TqK3V2`) dispatch through `Prim::PagedSealedAttention` (with optional
+  and sealed pools (`SealedTq4`, `TqK4V2`, `TqK3V2`) dispatch through `Prim::PagedSealedAttention` (accepting both `Exact` and `Flash` with `head_dim <= 512`, with optional
   dyadic sparse routing via `Prim::PagedDyadicHeader` / `PagedDyadicSign` / `PagedDyadicFold`).
-  At the pool API, `AttnImpl::Flash` is refused unless `ExecMode::Fast` on GPU, while `serve --paged-kv` requires
-  `--attn exact`; `offload::cli::resolve_kv_at_load_for_paged(..., true)` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`,
+  Both the pool API and `serve --paged-kv` accept `AttnImpl::Exact` and `AttnImpl::Flash` (`--attn auto` resolves to `flash`
+  on Fast GPU when `head_dim <= 512` and `exact` under `--exact` / `--t2` / `--cpu`; explicit `--attn flash` refuses `head_dim > 512`);
+  `offload::cli::resolve_kv_at_load_for_paged(..., true)` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`,
   resolving Fast GPU `tq4` to `SealedTq4` and admitting sealed presets plus `--kv-sparse-top-k` on Fast GPU while keeping
   legacy `Tq4` / `TqK8V4` (and refusing sealed presets and `--kv-sparse-top-k`) under Exact and CPU. Fast paged attention,
   sealed paged attention, and paged TQ4 attention are not claimed 0-ULP against Exact/contiguous attention.
