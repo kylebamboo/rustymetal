@@ -11,8 +11,9 @@ including every intermediate rounding R = store-then-load in the dtype:
   with `mask_j ∈ {+0, -inf}`.
 - `p = R(softmax_row(s))`: fixed-tree max with bit-flush, exp, fixed-tree sum, divide.
 - `o_d = dot_chain_j(p_j, v_jd)` in key order, stored once.
-- Visibility: key j is visible to query i iff `j <= offset + i` and, with window w > 0, `(offset + i) - j < w`.
-  A fully masked row is NaN (as softmax of an all -inf row). Tk = 0 gives +0.
+- All keys are visible with `AttnMask::None`. With `Causal`, key j is visible to query i iff
+  `j <= offset + i` and, for window w > 0, `(offset + i) - j < w`. With `BidirectionalWindow`,
+  visibility is `abs(i - j) <= half_window`. A fully masked row is NaN. Tk = 0 gives +0.
 - Kernels (any schedule must give exactly the bits above):
   - Decode (few query rows): three stages, scores, then the softmax tree, then P @ V with each output one chain
     in key order.
@@ -37,21 +38,33 @@ For Inkling 2’s Exact tiled relative-sink attention, see the
 
 ### CPU query-row scheduling
 
-Default and same-width Exact Flash attention gather Q/K/V on the caller before scheduling. Each CPU
-lane computes complete rows in a contiguous range, using the original batch, head, query position
-and GQA mapping. Worker counts and chunk boundaries are 0-ULP invariant, including signed zeros,
-subnormals and canonical NaNs. Default attention retains the full masked score and value arithmetic
-and returns +0 for empty keys. Exact Flash excludes masked terms, merges 128-key segments in
-ascending order and returns canonical NaN for empty keys.
+On CPU, `Prim::Attention` and `Prim::FlashAttention` gather and widen Q/K/V to row-major f32
+on the caller before scheduling. The ring-free CPU fallback for `Prim::FastFlashAttention` also
+uses the Flash scheduler when Q/K and V have the same head width. Its asymmetric-width branch
+computes rows serially.
 
-Scheduling is automatic. Calls with fewer than two rows, zero head width, zero keys, or fewer than
-262,144 estimated work units run serially. Default estimates `2 * Tk * D` work units per row. Flash
-estimates `Tk + 2 * D * visible_upper`, where the visibility bound is `Tk` without a mask,
-`min(Tk, offset + Tq)` for unlimited causal attention, and additionally capped by the window
-for windowed causal attention. Larger calls use up to eight execution lanes, bounded by the
-available CPUs, the row count and one lane per 131,072 estimated work units. If a worker cannot
-start, the caller joins any started workers, discards their output and retries serially without
-logging. Output is published only after successful completion.
+Each lane computes a contiguous range of complete rows in batch–head–query order, using each
+row's original query position and GQA head. The caller computes the first range. The other lanes
+are scoped workers, and any extra rows go to the first lanes, one per lane. Worker counts and
+chunk boundaries preserve the exact stored bits, including signed zeros, subnormals and canonical
+NaNs. Default attention retains all score and value terms, including masked positions, and returns
+`+0` for empty keys. Exact Flash excludes masked keys from the dot products and value accumulation,
+merges 128-key segments in ascending order and returns canonical NaN for empty keys.
+
+Zero head width yields an empty output. Calls with fewer than two rows, zero keys, or fewer than
+262,144 estimated work units run serially. The estimate is `B * H * Tq` times the per-row
+work, using saturating arithmetic.
+
+- Default attention uses `2 * Tk * D` per row.
+- Flash uses `Tk + 2 * D * visible_upper` per row. The visibility bound is `Tk` for no mask and
+  for bidirectional windows on the Fast CPU fallback. For causal attention it is
+  `min(Tk, offset + Tq)`, capped at `window` when `window > 0`.
+
+Eligible calls use the minimum of eight lanes, the available CPU count, the row count, and
+`floor(total_work / 131_072)`, with at least one lane. If a worker cannot start, the scope joins
+any started workers, discards the partial output and retries the whole call serially without logging.
+A worker panic propagates. Output is returned only after successful completion.
+[CPU parity and fallback tests](../../crates/rustymetal/src/eval/cpu_attention/tests.rs)
 
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
@@ -70,8 +83,10 @@ Notation: `R(x)` = store-then-load in the activation dtype. `+ · fma` are `refe
 Constants: **block** B = 32 keys, **segment** S = 128 keys (4 blocks). Block β holds keys `32β .. min(32β+32, Tk)`,
 segment σ holds blocks `4σ .. 4σ+3`. Both are processed in ascending key order.
 
-Per query row (b, h, i), with kv head `h / (H / Hkv)` (GQA) and visibility exactly as in default attention
-(key j visible iff `j ≤ offset + i` and, with window w > 0, `offset + i − j < w`; every key visible without a mask):
+Per query row (b, h, i), with KV head `h / (H / Hkv)` (GQA), every key is visible without a mask.
+With a causal mask, key j is visible iff `j ≤ offset + i` and, with window w > 0,
+`offset + i − j < w`. `Array::try_flash_attention` returns `Error::Unsupported` for
+`AttnMask::BidirectionalWindow` on both CPU and GPU.
 
 1. **Scores.** Visible key j: `s_j = R(dot_chain_d(q, k_j))`, `s_j = R(s_j · R(scale))`, and in masked modes
    `s_j = R(s_j + (+0))`, then flushed by bits (the default's rounding sequence for a visible key). A key that

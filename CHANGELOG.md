@@ -161,6 +161,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- CPU default Exact attention and same-width Exact Flash attention parallelize eligible calls
+  across complete query rows while preserving the serial output bits for each mode.
+  [CPU attention contract](docs/fp-contract/attention.md#cpu-query-row-scheduling)
+
 - Verbatim 1-bit GGUF `Q1_0` storage (`crates/reference/src/gguf.rs`, `crates/reference/src/gguf/{lowbit,repack}.rs`, `crates/kernels/src/msl/gguf_iq1.metal`, `crates/kernels/src/msl/fast/{gguf_lowbit_t1,gguf_deq_tile_t1}.metal`, `crates/rustymetal/src/gguf_quant.rs`):
   - Stores `Q1_0` verbatim as its original 18-byte blocks (`9` little-endian `u16` elements per 128 weights: `f16` scale `d` + 8 sign words, `1.125 bpw`, `-47.06%` vs the prior 34-byte 2-bit planar layout) in a `Dtype::F16` raw 16-bit bit-carrier (`GgufFormat::{interleaved,verbatim}` true, `qs_dtype() == Dtype::F16`, single buffer bound as both `QS` and `META`), enabling in-place `FileImage::u16_view` mapping and Class 1 SSD offload direct `pread` with aligned-copy fallback on `2 mod 4` expert-split offsets.
   - Specializes T2 `RxGgufQ1_0` (`RxQL`/`RxQRead` `ushort`/`packed_ushort2/4`) and T1 `T1GgufQ1_0` / `T1DeqTile<T1GgufQ1_0, 64u|32u>` (caching half `d` per 128-weight block, sign-bit select staging, zero register spills) while pinning `0-ULP` Exact consumer parity against the planar baseline hashes (`tests/quant_layouts/q10_layout.rs`, `crates/kernels/tests/t1_deq_tiles_spill.rs`).
