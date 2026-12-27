@@ -431,7 +431,7 @@ pub(in crate::serve) fn select_idle_slot(
             .filter_map(|(i, s)| {
                 let cached = reusable_cached_tokens(s);
                 let cached_len = cached.len();
-                let slot_n = plan_slot_reuse(s, job, true).tokens();
+                let slot_n = s.cache.reusable_prefix(plan_slot_reuse(s, job, true).tokens());
                 let eff_n = slot_n.max(radix_reuse);
                 let lcp = common_prefix_len(cached, &job.prompt_tokens).min(max_reuse);
                 let protect_hot = (!s.rewind_ring.is_empty() || cached_len >= 1024)

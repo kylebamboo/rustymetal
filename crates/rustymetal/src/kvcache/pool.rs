@@ -254,6 +254,9 @@ impl PagedKvPool {
             || model.muse.is_some()
             || model.deepseek2.is_some()
             || model.nanbeige.is_some();
+        if cfg.dyadic_sparse.is_some() && matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
+            return Err(Error::Unsupported("paged sparse KV does not support dynamic RoPE scaling".into()));
+        }
         let is_tq4 = cfg.quant.is_some_and(|q| q.is_tq4() || q.is_sealed());
         if cfg.quant.is_some_and(KvQuant::is_sealed)
             && (model.exec_mode != ExecMode::Fast || model.device != Device::Gpu)
@@ -431,6 +434,9 @@ impl PagedKvPool {
 
     /// Read-only access to layer `layer`'s backing K [`KvPlane`] (`Single` or `Tq4 { qs, meta }`).
     pub fn k_plane(&self, layer: usize) -> Result<&KvPlane> {
+        if self.sealed.is_some() {
+            return Err(Error::Unsupported("paged sealed KV stores packed block planes".into()));
+        }
         self.k_pool
             .get(layer)
             .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.layers)))
@@ -438,6 +444,9 @@ impl PagedKvPool {
 
     /// Read-only access to layer `layer`'s backing V [`KvPlane`] (`Single` or `Tq4 { qs, meta }`).
     pub fn v_plane(&self, layer: usize) -> Result<&KvPlane> {
+        if self.sealed.is_some() {
+            return Err(Error::Unsupported("paged sealed KV stores packed block planes".into()));
+        }
         self.v_pool
             .get(layer)
             .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.layers)))

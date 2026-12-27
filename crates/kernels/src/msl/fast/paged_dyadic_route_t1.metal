@@ -64,7 +64,7 @@ struct RxPagedDyadicRoute {
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    if (p.k == p.blocks || p.k == 0u) return;
+    if (p.k >= p.blocks || p.k == 0u) return;
     threadgroup uint query_tile[128];
     device uint* keys = scratch + ulong(head) * p.blocks;
     const uint words = (p.dim + 31u) / 32u;
@@ -102,8 +102,8 @@ struct RxPagedDyadicRoute {
 ) {
     threadgroup uint totals[4];
     device uint* out = selected + ulong(head) * p.k;
-    if (p.k == p.blocks || p.k == 0u) {
-        for (uint i = tid; i < p.k; i += 128u) out[i] = i;
+    if (p.k >= p.blocks || p.k == 0u) {
+        for (uint i = tid; i < min(p.k, p.blocks); i += 128u) out[i] = i;
         return;
     }
     device const uint* keys = scratch + ulong(head) * p.blocks;

@@ -30,6 +30,36 @@ fn cli_matrix_serve_paged_kv_interactions() {
 
     for (args, want_code, want_msg) in [
         (
+            &["--paged-kv", "--kv-quant", "tq4", "--kv-dtype", "f32", "/tmp/nonexistent.gguf"][..],
+            2,
+            "sealed KV requires --kv-dtype bf16, f16 or default",
+        ),
+        (
+            &["--paged-kv", "--kv-quant", "tq4", "--no-kv-tq4-protect-boundaries", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4",
+        ),
+        (
+            &["--paged-kv", "--kv-sparse-top-k", "8", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv with --kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2",
+        ),
+        (
+            &["--paged-kv", "--cpu", "--kv-sparse-top-k", "8", "--kv-quant", "tq4", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv with --kv-sparse-top-k requires --fast on GPU",
+        ),
+        (
+            &["--paged-kv", "--cpu", "--kv-quant", "tq-k4v2", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv with sealed KV quantization requires --fast on GPU",
+        ),
+        (
+            &["--paged-kv", "--exact", "--kv-quant", "tq-k3v2", "/tmp/nonexistent.gguf"][..],
+            2,
+            "--paged-kv with sealed KV quantization requires --fast on GPU",
+        ),
+        (
             &["--paged-kv", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
             2,
             "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
@@ -197,4 +227,31 @@ fn paged_kv_caps_and_model_refusals_and_budget() {
     );
     let bytes = check_paged_pool_budget(&model, &kv, 4, 0, Some(1 << 30)).unwrap();
     assert!(bytes >= KV_BLOCK_SIZE);
+}
+
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cli_serve_single_model_paged_sparse_accepts_d80() {
+    use std::{fs, process::{Command, Stdio}, time::{Duration, Instant}};
+    let root = crate::TmpPath::dir("paged-sparse-d80", "model");
+    super::tiny_model::write_tiny_model_with_head_dim(&root, 80);
+    let log = root.join("serve.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args(["serve", "--host", "127.0.0.1", "--port", "0", "--ctx-size", "1024", "--slots", "1",
+            "--paged-kv", "--kv-quant", "tq4", "--kv-sparse-top-k", "8"])
+        .arg(&*root)
+        .stdout(Stdio::null()).stderr(fs::File::create(&log).unwrap()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        if fs::read_to_string(&log).unwrap().contains("rustymetal serve listening on") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+    let stderr = fs::read_to_string(log).unwrap();
+    assert!(stderr.contains("rustymetal serve listening on"), "{stderr}");
+    assert!(stderr.contains("paged_kv=true (blocks=16, block_size=64)"), "{stderr}");
 }

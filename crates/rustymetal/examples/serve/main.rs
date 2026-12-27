@@ -632,7 +632,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let draft = if cfg.embeddings_only {
         None
     } else {
-        if sparse_kv {
+        if sparse_kv && !cfg.paged_kv {
             cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load(
                 "serve", &model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit,
             )?;

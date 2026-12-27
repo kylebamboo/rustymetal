@@ -851,7 +851,8 @@ with `paged_kv = true` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`. Fast GP
 Fast GPU sealed paging keeps a lossless 16-row sink and starts its 64-row
 pages at token 16. A page becomes packed at its last token. Earlier queries
 in the same append see only the visible raw rows. The sink and active raw
-tail are shared by reference and copied on append. A radix match inside a
+tail are shared by reference. Appends to shared storage copy the raw page.
+An exclusive append can write past the committed length in place. A radix match inside a
 previously sealed page ends at that page's start and replays the remaining
 tokens. Direct forks and truncations into previously sealed pages fail.
 Dense paged/contiguous maximum absolute bounds are 1e-4 F32, 1e-3 F16 and
@@ -860,7 +861,8 @@ An 80-channel attention head uses 128-channel codec storage and returns
 only its 80 activations. Its routing sketch still uses three words.
 
 The Fast sealed-page router uses the same symmetric low-frequency RoPE mask
-and routing-only Walsh transform as contiguous Wave 2C. An incomplete H64
+and routing-only Walsh transform as contiguous Wave 2C, including the
+cross-tile butterfly over complete H64 tiles. An incomplete H64
 channel tile uses zero-padded input and emits only its real channels.
 Sketches have `ceil(D / 32)` words and zero high padding bits. Both signed
 zeros set a bit, and non-finite transformed channels clear it. The router
@@ -872,14 +874,22 @@ Scalar, NEON and Metal index parity requires zero mismatches. Query projection
 parity is checked where the absolute Walsh component exceeds `1e-5`.
 
 Each physical sparse-page header stores two F32 values per stored key
-channel and KV head, the pre-RoPE key mean and M2. The paged dyadic forest
+channel and KV head, the pre-RoPE key mean and M2. For YaRN, the query and key rotary channels
+carry the attention factor before projection and moment accumulation. The paged dyadic forest
 folds those headers together with sealed value means in ascending logical page
 order. Each leaf has mass 64. A binary carry joins the older subtree on the
 left with the newer subtree on the right, so at most 16 power-of-two nodes
 remain. The mean position of each node is the midpoint of its logical token
 interval. Selected pages use these same headers for subtraction from the
 forest. The remaining mass is discrete, and non-negative residual M2 is
-the F32 parallel Welford inverse with a zero clamp.
+the F32 parallel Welford inverse with a zero clamp. The forest stores at most
+65,535 complete pages. Sparse attention builds it on first use and extends a
+valid prefix by binary carries. Sparse decode runs only with a nonempty raw
+tail and more complete pages than `top_k`. The decode that seals a page uses
+dense sealed attention. Split 0 accumulates sinks and tail before summaries.
+Other splits consume complete pages. Exact rows plus remaining summary mass
+equal the causal endpoint, with a maximum absolute downdate error below
+1e-3 against the Welford reference.
 
 ### Fast paged dense attention
 

@@ -1,7 +1,7 @@
 // Each thread owns the same channel across all Welford levels. Positions need no
 // storage: a dyadic node covers a contiguous run of logical token positions.
 struct RxPagedDyadicState {
-    uint blocks, heads, dim;
+    uint blocks, heads, dim, start;
 };
 
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_tq4_paged_dyadic_header(
@@ -45,18 +45,30 @@ struct RxPagedDyadicState {
     device const uint* page_ids [[buffer(2)]],
     device float* forest [[buffer(3)]],
     device const RxPagedDyadicState& p [[buffer(4)]],
+    device const float* previous [[buffer(5)]],
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup uint cached_pages[128];
     const uint col = 4u * tid;
     device float* tree = forest + ulong(head) * 16ul * 3ul * p.dim + col;
+    if (p.start != 0u && col < p.dim) {
+        for (uint level = 0u; level < 16u; ++level) {
+            if ((p.start & (1u << level)) == 0u) continue;
+            const ulong slot = ulong(level) * 3ul * p.dim;
+            device const float* src = previous + ulong(head) * 16ul * 3ul * p.dim + col + slot;
+            for (uint side = 0u; side < 3u; ++side) {
+                *reinterpret_cast<device packed_float4*>(tree + slot + side * p.dim) =
+                    packed_float4(t1_seal_load4(src, side * p.dim));
+            }
+        }
+    }
     for (uint base = 0u; base < p.blocks; base += 128u) {
         const uint count = min(128u, p.blocks - base);
         if (tid < count) cached_pages[tid] = page_ids[base + tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (col < p.dim) for (uint i = 0u; i < count; ++i) {
-            const uint logical = base + i;
+            const uint logical = p.start + base + i;
             const ulong page = ulong(cached_pages[i]) * p.heads + head;
             const ulong hdr = page * 2ul * p.dim + col;
             float4 mean = t1_seal_load4(moment_hdr, hdr);
@@ -87,6 +99,7 @@ struct RxPagedSealedAttn {
     float scale;
     uint selected, delta_mode;
     float delta_max, tau_mass;
+    uint splits, split_pages;
 };
 
 #define RX_PAGED_SEALED_ARGS(Q, T) \
@@ -99,7 +112,8 @@ struct RxPagedSealedAttn {
     device Q* y [[buffer(14)]], device const RxPagedSealedAttn& p [[buffer(15)]], \
     device const uint* ids [[buffer(16)]], device const float* headers [[buffer(17)]], \
     device const float* forest [[buffer(18)]], device const uint* rope [[buffer(19)]], device const Q* pre_q [[buffer(20)]], \
-    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+    device float* split_out [[buffer(21)]], \
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 
 template <typename Q, uint D>
 static inline void t1_paged_sealed_summary(
@@ -152,8 +166,8 @@ static inline void t1_paged_sealed_summary(
             }
             acc.bad |= !t1_dyadic_finite4(m2);
             m2 = max(m2, float4(0.0f)) / kept;
-            if (p.delta_mode == 2u && tid < D / 4u)
-                *reinterpret_cast<threadgroup float4*>(pair_key + col) = key;
+            if (p.delta_mode == 2u)
+                *reinterpret_cast<threadgroup packed_float4*>(pair_key + col) = packed_float4(key);
             if (p.delta_mode == 2u) threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint c = 0u; c < 4u; ++c) {
@@ -187,59 +201,128 @@ static inline void t1_paged_sealed_summary(
     }
 }
 
+// Every tile stays within one KV head. The time-major tiles share packed
+// loads even when the final tile spans adjacent prefill positions.
 template <typename Q, typename T, uint D, bool Sparse>
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_tq4_paged_sealed_attend(RX_PAGED_SEALED_ARGS(Q, T)) {
+    constexpr uint Features = D / 4u, Tile = 128u / Features, Chunk = Tile < 4u ? Tile : 4u;
     threadgroup float partial[4];
-    threadgroup float pair_key[Sparse ? D : 1u];
-    threadgroup float4 q_tile[D / 4u];
-    const uint feature = tid % (D / 4u), col = feature * 4u, group = feature / 16u, sub = feature % 16u;
-    const ulong end = ulong(p.offset) + row % p.tq + 1ul;
-    const uint kv = row / (p.tq * p.gqa);
-    if (Sparse) ids += ulong(kv) * p.selected;
-    if (tid < D / 4u) q_tile[tid] = t1_seal_load4(q, ulong(row) * D + col);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float4 query = q_tile[feature];
-    const float4 qrot = t1_seal_rotate(query, sub, t1_seal_mask(p.layer, kv, group, false), false);
-    RxDyadicAccum acc = { float4(0.0f), float4(0.0f), 0.0f, 0.0f, !t1_dyadic_finite4(query) };
-    for (ulong pos = 0ul; pos < min(end, 16ul); ++pos) {
-        t1_dyadic_tile_dense<D>(sink_k, sink_v, ulong(kv) * 16ul + pos, tid, true, p.scale, query, acc, partial);
-    }
+    threadgroup float pair_key[Sparse ? Tile * D : 1u];
+    threadgroup float4 keys[Tile > 1u ? Features * Chunk : 1u];
+    threadgroup float4 values[Tile > 1u ? Features * Chunk : 1u];
+    threadgroup float4 means[Tile > 1u ? 2u * Features : 1u];
+    const uint feature = tid % Features, col = feature * 4u, group = feature / 16u, sub = feature % 16u;
+    const uint item = tg.x * Tile + tid / Features;
+    const uint last = min(p.tq * p.gqa, (tg.x + 1u) * Tile) - 1u;
+    const uint live = min(item, last), kv = tg.y, split = tg.z;
+    const ulong row = ulong(kv * p.gqa + live % p.gqa) * p.tq + live / p.gqa;
+    const ulong end = ulong(p.offset) + live / p.gqa + 1ul;
+    const ulong tile_end = ulong(p.offset) + last / p.gqa + 1ul;
     const ulong body = end > 16ul ? end - 16ul : 0ul;
     const ulong complete_pages = body / 64ul;
-    const ulong read_pages = Sparse ? ulong(p.selected) : complete_pages;
-    for (ulong page = 0ul; page < read_pages; ++page) {
-        const ulong b = Sparse ? ulong(ids[page]) : page;
-        const ulong cell = ulong(pages[b]) * p.heads + kv;
-        const float4 value_mean = t1_seal_load4(mean_v, cell * D + col);
-        const float bias = t1_dyadic_tile_sum<D>(dot(query, t1_seal_load4(mean_k, cell * D + col)), tid, partial);
-        for (uint j = 0u; j < 64u; ++j) {
-            const ulong token = cell * 64ul + j;
-            const float4 key = t1_dyadic_unpack(kq, km, token, group, D / 64u, sub, p.kb);
-            const float4 value = t1_dyadic_unpack(vq, vm, token, group, D / 64u, sub, p.vb);
-            const float score = t1_dyadic_tile_sum<D>(dot(qrot, key), tid, partial) + bias;
-            acc.push(p.scale * score, 1.0f, value_mean, value);
+    if (Sparse) ids += ulong(kv) * p.selected;
+    const float4 query = t1_seal_load4(q, row * D + col);
+    RxDyadicAccum acc = { float4(0.0f), float4(0.0f), 0.0f, 0.0f, !t1_dyadic_finite4(query) };
+    if (split == 0u) {
+        for (ulong pos = 0ul; pos < min(tile_end, 16ul); ++pos) {
+            const ulong at = (ulong(kv) * 16ul + pos) * D + col;
+            const float score = t1_dyadic_tile_sum<D>(dot(query, t1_seal_load4(sink_k, at)), tid, partial);
+            if (pos < end) acc.push(p.scale * score, 1.0f, t1_seal_load4(sink_v, at), float4(0.0f));
         }
-    }
-    if (body % 64ul != 0ul) {
         const bool fresh = complete_pages < p.packed;
+        // Lanes with an empty tail still execute the SIMD reduction. Read a
+        // sink row as a safe placeholder and discard all of its contributions.
         const ulong start = fresh
             ? ulong(kv) * p.fresh_rows + (complete_pages + p.fresh_rows / 64u - p.packed) * 64ul
             : ulong(kv) * 64ul;
-        for (ulong j = 0ul; j < body % 64ul; ++j) {
-            t1_dyadic_tile_dense<D>(fresh ? fresh_k : tail_k, fresh ? fresh_v : tail_v,
-                start + j, tid, true, p.scale, query, acc, partial);
+        const ulong tail = body % 64ul;
+        const ulong first_end = ulong(p.offset) + (tg.x * Tile) / p.gqa + 1ul;
+        const ulong first_body = max(16ul, first_end) - 16ul;
+        const ulong last_body = max(16ul, tile_end) - 16ul;
+        const ulong count = first_body / 64ul == last_body / 64ul ? last_body % 64ul : 63ul;
+        for (ulong j = 0ul; j < count; ++j) {
+            const bool visible = j < tail;
+            const ulong at = visible ? (start + j) * D + col : col;
+            const float4 key = t1_seal_load4(visible ? (fresh ? fresh_k : tail_k) : sink_k, at);
+            const float score = t1_dyadic_tile_sum<D>(dot(query, key), tid, partial);
+            if (visible) {
+                const float4 value = t1_seal_load4(fresh ? fresh_v : tail_v, at);
+                acc.push(p.scale * score, 1.0f, value, float4(0.0f));
+            }
+        }
+        if (Sparse) t1_paged_sealed_summary<Q, D>(pre_q + row * D, ids, headers, mean_v, pages,
+            forest, rope, p, kv, tid, acc, partial, pair_key + (tid / Features) * D);
+    }
+    const float4 qrot = t1_seal_rotate(query, sub, t1_seal_mask(p.layer, kv, group, false), false);
+    const ulong read_pages = Sparse ? ulong(p.selected) : (max(tile_end, 16ul) - 16ul) / 64ul;
+    const ulong first = p.splits == 1u || split == 0u ? 0ul : ulong(split - 1u) * p.split_pages;
+    const ulong stop = p.splits == 1u ? read_pages : (split == 0u ? 0ul : min(read_pages, first + p.split_pages));
+    for (ulong page = first; page < stop; ++page) {
+        const ulong b = Sparse ? ulong(ids[page]) : page;
+        const ulong cell = ulong(pages[b]) * p.heads + kv;
+        float4 km4, vm4;
+        if (Tile > 1u) {
+            if (tid < Features) {
+                means[tid] = t1_seal_load4(mean_k, cell * D + col);
+                means[Features + tid] = t1_seal_load4(mean_v, cell * D + col);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            km4 = means[feature];
+            vm4 = means[Features + feature];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            km4 = t1_seal_load4(mean_k, cell * D + col);
+            vm4 = t1_seal_load4(mean_v, cell * D + col);
+        }
+        const float bias = t1_dyadic_tile_sum<D>(dot(query, km4), tid, partial);
+        if (Tile > 1u) {
+            for (uint j = 0u; j < 64u; j += Chunk) {
+                if (tid < Features * Chunk) {
+                    const ulong token = cell * 64ul + j + tid / Features;
+                    keys[tid] = t1_dyadic_unpack(kq, km, token, group, D / 64u, sub, p.kb);
+                    values[tid] = t1_dyadic_unpack(vq, vm, token, group, D / 64u, sub, p.vb);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint i = 0u; i < Chunk; ++i) {
+                    const uint at = i * Features + feature;
+                    const float score = t1_dyadic_tile_sum<D>(dot(qrot, keys[at]), tid, partial) + bias;
+                    if (b < complete_pages) acc.push(p.scale * score, 1.0f, vm4, values[at]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            for (uint j = 0u; j < 64u; ++j) {
+                const ulong token = cell * 64ul + j;
+                const float4 key = t1_dyadic_unpack(kq, km, token, group, D / 64u, sub, p.kb);
+                const float4 value = t1_dyadic_unpack(vq, vm, token, group, D / 64u, sub, p.vb);
+                const float score = t1_dyadic_tile_sum<D>(dot(qrot, key), tid, partial) + bias;
+                acc.push(p.scale * score, 1.0f, vm4, value);
+            }
         }
     }
-    if (Sparse) t1_paged_sealed_summary<Q, D>(pre_q + ulong(row) * D, ids, headers, mean_v, pages,
-        forest, rope, p, kv, tid, acc, partial, pair_key);
-    const float4 unrot = t1_seal_rotate(acc.rotated, sub, t1_seal_mask(p.layer, kv, group, true), true);
-    const float4 value = (acc.dense + unrot) / acc.norm;
-    const bool bad = acc.bad || !t1_dyadic_finite4(value);
-    const bool poison = t1_dyadic_tile_sum<D>(float(bad), tid, partial) != 0.0f;
-    if (tid < D / 4u) {
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            y[ulong(row) * D + col + i] = t1_store_exact<Q>(poison ? as_type<float>(0x7fc00000u) : value[i]);
+    if (p.splits > 1u) {
+        const bool bad = acc.bad || !t1_dyadic_finite4(acc.dense) || !t1_dyadic_finite4(acc.rotated);
+        const bool poison = t1_dyadic_tile_sum<D>(float(bad), tid, partial) != 0.0f;
+        if (item <= last) {
+            device float* dst = split_out + (row * p.splits + split) * (2ul + 2ul * D);
+            if (feature == 0u) {
+                dst[0] = acc.m;
+                dst[1] = poison ? as_type<float>(0x7fc00000u) : acc.norm;
+            }
+            *reinterpret_cast<device packed_float4*>(dst + 2u + col) = packed_float4(acc.dense);
+            *reinterpret_cast<device packed_float4*>(dst + 2u + D + col) = packed_float4(acc.rotated);
+        }
+    } else {
+        const float4 unrot = t1_seal_rotate(acc.rotated, sub, t1_seal_mask(p.layer, kv, group, true), true);
+        const float4 value = (acc.dense + unrot) / acc.norm;
+        const bool bad = acc.bad || !t1_dyadic_finite4(value);
+        const bool poison = t1_dyadic_tile_sum<D>(float(bad), tid, partial) != 0.0f;
+        if (item <= last) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                y[row * D + col + i] = t1_store_exact<Q>(poison ? as_type<float>(0x7fc00000u) : value[i]);
+            }
         }
     }
 }

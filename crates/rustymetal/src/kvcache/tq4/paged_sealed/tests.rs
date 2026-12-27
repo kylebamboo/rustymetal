@@ -2,7 +2,7 @@ use super::neon_route::route;
 use crate::Result;
 use crate::{Array, AttnImpl, Device, Dtype, ExecMode};
 use crate::kvcache::{KvCache, KvCacheConfig, KvPlane, KvQuant, PagedKvPool, PagedSeq, SlotQkv};
-use super::seal_tx::{RawLayer, SealedPool};
+use super::seal_tx::{RawLayer, SealedPool, zeros};
 use crate::kvcache::tq4::dyadic::moments::{DyadicSummaryNode, Moments};
 use crate::kvcache::tq4::dyadic::routing::walsh;
 use kernels::Context;
@@ -291,6 +291,10 @@ fn paged_metal_query_signs_match_reference_and_zero_padding() -> Result<()> {
         let words = dim.div_ceil(32);
         let mut input: Vec<_> = (0..rows * dim).map(|_| rng.uniform(-1.0, 1.0)).collect();
         input[..dim].fill(-0.0);
+        for (i, x) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY].into_iter().enumerate() {
+            input[(1 + i) * dim] = x; // masked
+            input[(4 + i) * dim + 2] = x; // visible to Walsh
+        }
         // A symmetric mask over the two channels of each chosen interleaved RoPE pair.
         let mask = [0x3333_3333u32; 16];
         let q = ctx.buffer(&input)?;
@@ -313,8 +317,8 @@ fn paged_metal_query_signs_match_reference_and_zero_padding() -> Result<()> {
                 if mask[c / 32] & (1 << (c % 32)) == 0 { x } else { 0.0 }
             }).collect();
             for (c, value) in walsh(&projected).into_iter().enumerate() {
-                if i == 0 || value.abs() > 1e-5 {
-                    assert_eq!((signs[c / 32] >> (c % 32)) & 1, u32::from(value >= 0.0), "d={dim}, row={i}, c={c}");
+                if i == 0 || !value.is_finite() || value.abs() > 1e-5 {
+                    assert_eq!((signs[c / 32] >> (c % 32)) & 1, u32::from(value.is_finite() && value >= 0.0), "d={dim}, row={i}, c={c}");
                 }
             }
             if dim % 32 != 0 {
@@ -347,19 +351,25 @@ fn paged_forest_folds_physical_headers_and_preserves_mass_after_selection() -> R
         let vmean_buf = ctx.buffer(&mean_bits)?;
         let table_buf = ctx.buffer(&table)?;
         let mut forest = vec![0f32; heads * 16 * 3 * dim];
-        let out = ctx.buffer(&forest)?;
-        let cb = ctx.queue.command_buffer()?;
-        let enc = cb.compute_encoder()?;
-        enc.set_pipeline(&pipeline);
-        for (i, buf) in [&header_buf, &vmean_buf, &table_buf, &out].into_iter().enumerate() {
-            enc.set_buffer(i, buf, 0);
+        let mut prior = ctx.buffer(&forest)?;
+        for (start, end) in [(0, 13), (13, blocks)] {
+            let out = ctx.buffer(&forest)?;
+            let cb = ctx.queue.command_buffer()?;
+            let enc = cb.compute_encoder()?;
+            enc.set_pipeline(&pipeline);
+            for (i, buf) in [&header_buf, &vmean_buf, &table_buf, &out].into_iter().enumerate() {
+                enc.set_buffer(i, buf, if i == 2 { start * 4 } else { 0 });
+            }
+            let bytes: Vec<_> = [end - start, heads, dim, start].map(|n| n as u32)
+                .into_iter().flat_map(u32::to_ne_bytes).collect();
+            enc.set_bytes(4, &bytes);
+            enc.set_buffer(5, &prior, 0);
+            enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
+            enc.end_encoding();
+            cb.commit_and_wait()?;
+            prior = out;
         }
-        let bytes: Vec<_> = [blocks, heads, dim].map(|n| n as u32).into_iter().flat_map(u32::to_ne_bytes).collect();
-        enc.set_bytes(4, &bytes);
-        enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
-        enc.end_encoding();
-        cb.commit_and_wait()?;
-        out.read(0, &mut forest)?;
+        prior.read(0, &mut forest)?;
         let leaf = |logical: usize, head: usize| {
             let page_head = table[logical] as usize * heads + head;
             let at = page_head * 2 * dim;
@@ -436,5 +446,144 @@ fn paged_dyadic_router_pipelines_do_not_spill_and_fit_threadgroup_memory() -> Re
         assert!(pso.max_total_threads_per_threadgroup() >= 128, "{name} threads");
     }
     assert!(spills.is_empty(), "{spills:?}");
+    Ok(())
+}
+
+#[test]
+fn paged_sparse_yarn_summary_matches_direct_remaining_rows() -> Result<()> {
+    use crate::kvcache::{DyadicDeltaMode, DyadicSparseConfig};
+    use reference::{math::exp_f32, ops, rope::sin_cos_f64};
+    let amp = 1.1f32;
+    let theta = 0.009f32;
+    let scale = 0.6f32;
+    let trailing = 2;
+    let offset = 16 + 4 * 64 + trailing - 1;
+    let kept = 3 * 64;
+    let table = [3, 0, 4, 2, 1];
+    let q0 = [0.75f32, -0.5];
+    let width = reference::tq4::CodeWidth::Four;
+    let pre_key = |pos, col| {
+        if (16..16 + kept).contains(&pos) && col < 2 {
+            let r = (pos - 16) as f32;
+            if col == 0 { 0.25 + (r % 13.0) / 7.0 } else { -0.5 + (r % 19.0) / 11.0 }
+        } else {
+            0.0
+        }
+    };
+    let mut moment = Moments::empty(2);
+    for pos in 16..16 + kept {
+        moment.merge(&Moments {
+            mass: 1, position: pos as f32, value: vec![0.25; 2],
+            key: (0..2).map(|col| ops::mul(pre_key(pos, col), amp)).collect(),
+            key_m2: vec![0.0; 2],
+        });
+    }
+    let (sin, cos) = sin_cos_f64(f64::from((offset as f32 - moment.position) * theta));
+    let [qa, qb] = q0.map(|x| x * amp);
+    let qr = [qa * cos as f32 - qb * sin as f32, qb * cos as f32 + qa * sin as f32];
+    let (numer, _) = sin_cos_f64(f64::from(0.5 * kept as f32 * theta));
+    let (denom, _) = sin_cos_f64(f64::from(0.5 * theta));
+    let gamma = (numer / (kept as f64 * denom)) as f32;
+    let logit = scale * gamma * (qr[0] * moment.key[0] + qr[1] * moment.key[1]);
+    let exact_mass = (16 + trailing) as f32;
+    let selected_mass = 64.0f32;
+    let base_summary_mass = kept as f32 * exp_f32(logit);
+    let w0 = base_summary_mass / (exact_mass + base_summary_mass);
+    let phase_add = 0.5 * (1.0 - gamma * gamma)
+        * (moment.key[0] * moment.key[0] + moment.key[1] * moment.key[1]);
+    for dim in WIDTHS {
+        let prefill_q = zeros([1, 1, offset, dim], Dtype::F32)?;
+        let mut query = vec![0.0f32; dim];
+        query[..2].copy_from_slice(&q0);
+        let q = Array::from_slice(&query, &[1, 1, 1, dim], Device::Gpu)?;
+        let pre_keys: Vec<_> = (0..offset).flat_map(|i| (0..dim).map(move |c| pre_key(i, c))).collect();
+        let pre_keys = Array::from_slice(&pre_keys, &[1, 1, offset, dim], Device::Gpu)?;
+        let keys = zeros([1, 1, offset, dim], Dtype::F16)?;
+        let v: Vec<_> = (0..offset).flat_map(|pos| {
+            let value = if pos < 16 { 0.0 } else if pos < 16 + kept { 0.25 } else if pos < 16 + 4 * 64 { 0.75 } else { 0.0 };
+            std::iter::repeat_n(value, dim)
+        }).collect();
+        let v = Array::from_slice(&v, &[1, 1, offset, dim], Device::Gpu)?.try_astype(Dtype::F16)?;
+        let zero = zeros([1, 1, 1, dim], Dtype::F16)?;
+        let mut rope = vec![0u32; 2 * super::seal_tx::padded_dim(dim)];
+        rope[..4].copy_from_slice(&[1, (-theta).to_bits(), 0, theta.to_bits()]);
+        for mode in [DyadicDeltaMode::Off, DyadicDeltaMode::DiagClamped, DyadicDeltaMode::PhaseSmooth] {
+            let cfg = DyadicSparseConfig::new(1).with_delta_mode(mode);
+            let mut pool = SealedPool::new(1, 5, 1, dim, (width, width))?;
+            pool.set_sparse(super::dyadic_state::SparseParams {
+                config: cfg, amp, rotary: 2,
+                rope: Array::from_indices(&rope, &[rope.len()], Device::Gpu)?,
+                // Ties select the newest page. Its values are distinct from
+                // the three pages the shader must recover by downdating.
+                mask: Array::from_indices(&[u32::MAX; 16], &[16], Device::Gpu)?,
+            })?;
+            let pref = (prefill_q.clone(), pre_keys.clone());
+            let (mut raw, fresh) = pool.write(0, &RawLayer::default(), &table, 0,
+                SlotQkv { q: &prefill_q, k: &keys, v: &v }, Some(&pref), Dtype::F16)?;
+            let _ = pool.attend(0, &mut raw, fresh.as_ref(), &table, 0, &prefill_q, Some(&pref.0), scale)?;
+            assert!(raw.forest.is_none(), "prefill must not build a forest");
+            let mut roots: Vec<_> = pool.arrays().collect();
+            roots.extend(raw.arrays());
+            crate::eval(&roots)?;
+            let pre = (q.clone(), zero.clone());
+            let (mut next, fresh) = pool.write(0, &raw, &table, offset, SlotQkv { q: &q, k: &zero, v: &zero }, Some(&pre), Dtype::F16)?;
+            let got = pool.attend(0, &mut next, fresh.as_ref(), &table, offset, &q, Some(&pre.0), scale)?.to_vec()?;
+            let delta = match mode {
+                DyadicDeltaMode::Off => 0.0,
+                DyadicDeltaMode::DiagClamped => (0.5 * scale * scale * (0..2).map(|c| qr[c] * qr[c] * moment.key_m2[c] / kept as f32)
+                    .sum::<f32>()).clamp(0.0, cfg.delta_max()),
+                DyadicDeltaMode::PhaseSmooth => 0.5 * scale * scale * (0..2).map(|c| qr[c] * qr[c] * (moment.key_m2[c] / kept as f32 + phase_add))
+                    .sum::<f32>() * w0 / (w0 + cfg.tau_mass()),
+            };
+            let summary_mass = kept as f32 * exp_f32(logit + delta);
+            let want = (0.25 * summary_mass + 0.75 * selected_mass) / (exact_mass + summary_mass + selected_mass);
+            assert!(got.iter().all(|&x| (x - want).abs() <= 1e-4), "d={dim} {mode:?}: got {}, want {want}", got[0]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn paged_tiled_attention_masks_future_poison_and_canonicalizes_visible_poison() -> Result<()> {
+    for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut pool = PagedKvPool::new_with_config(1, 4, 1, 64, 64, Dtype::F16, Device::Gpu, Some(KvQuant::SealedTq4), false)?;
+        let mut seq = pool.new_seq();
+        let mut values = vec![0.0f32; 2 * 64];
+        values[64] = poison;
+        let values = Array::from_slice(&values, &[1, 1, 2, 64], Device::Gpu)?.try_astype(Dtype::F16)?;
+        let q = zeros([1, 1, 2, 64], Dtype::F32)?;
+        let k = q.try_astype(Dtype::F16)?;
+        let bits = append(&mut pool, &mut seq, &q, &k, &values)?.to_bits()?;
+        assert_eq!(&bits[..64], &[0u32; 64]);
+        assert_eq!(&bits[64..], &[0x7fc0_0000; 64]);
+    }
+    Ok(())
+}
+
+#[test]
+fn paged_raw_tail_donates_only_with_exclusive_ownership() -> Result<()> {
+    let width = reference::tq4::CodeWidth::Four;
+    let mut pool = SealedPool::new(1, 2, 1, 64, (width, width))?;
+    let q = zeros([1, 1, 17, 64], Dtype::F16)?;
+    let (raw, _) = pool.write(0, &RawLayer::default(), &[0], 0, SlotQkv { q: &q, k: &q, v: &q }, None, Dtype::F16)?;
+    crate::eval(&raw.arrays().collect::<Vec<_>>())?;
+    let storage = |layer: &RawLayer| {
+        let pair = layer.tail.as_ref().expect("raw tail");
+        std::sync::Arc::as_ptr(&pair.kv[0].storage().expect("ready raw tail"))
+    };
+    let original = storage(&raw);
+    let single = q.try_slice(2, 0, 1)?;
+    let qkv = SlotQkv { q: &single, k: &single, v: &single };
+    let (next, _) = pool.write(0, &raw, &[0], 17, qkv, None, Dtype::F16)?;
+    crate::eval(&next.arrays().collect::<Vec<_>>())?;
+    assert_eq!(storage(&next), original);
+    drop(next);
+
+    let shared = raw.prefix(17);
+    let (next, _) = pool.write(0, &raw, &[0], 17, qkv, None, Dtype::F16)?;
+    crate::eval(&next.arrays().collect::<Vec<_>>())?;
+    assert_ne!(storage(&next), storage(&shared));
+    drop((raw, shared, next));
+    assert_eq!(pool.owned_bytes(), 0);
     Ok(())
 }

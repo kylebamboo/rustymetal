@@ -595,6 +595,21 @@ fn paged_kv_models_config_matrix() {
     let sparse_ok = parse_router_config_json(r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"kv_quant":"tq-k3v2","kv_sparse_top_k":32}]}"#).unwrap();
     assert_eq!(sparse_ok.models[0].serve.kv_config.dyadic_sparse.unwrap().top_k, 32);
 
+    for (fields, want) in [
+        (r#""kv_quant":"tq4","kv_dtype":"f32""#, "sealed KV requires --kv-dtype bf16, f16 or default"),
+        (r#""kv_quant":"tq4","kv_tq4_protect_boundaries":false"#, "--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4"),
+        (r#""kv_sparse_top_k":8"#, "--paged-kv with --kv-sparse-top-k requires --kv-quant tq4, tq-k4v2, or tq-k3v2"),
+        (r#""kv_quant":"tq4","kv_sparse_top_k":8,"cpu":true"#, "--paged-kv with --kv-sparse-top-k requires --fast on GPU"),
+        (r#""kv_quant":"tq-k4v2","exact":true"#, "--paged-kv with sealed KV quantization requires --fast on GPU"),
+        (r#""kv_quant":"tq-k4v2","cpu":true"#, "--paged-kv with sealed KV quantization requires --fast on GPU"),
+        (r#""kv_quant":"tq-k3v2","exact":true"#, "--paged-kv with sealed KV quantization requires --fast on GPU"),
+        (r#""kv_quant":"tq-k3v2","cpu":true"#, "--paged-kv with sealed KV quantization requires --fast on GPU"),
+    ] {
+        let raw = format!(r#"{{"models":[{{"path":"/m/a.gguf","paged_kv":true,{fields}}}]}}"#);
+        let err = parse_router_config_json(&raw).err().expect("invalid paged model config");
+        assert!(err.to_string().contains(want), "{fields}: {err}");
+    }
+
     // Every incompatible models.json combination fails closed with its pinned refusal string.
     for (raw, want) in [
         (

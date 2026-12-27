@@ -28,6 +28,9 @@ pub(super) struct SparseParams {
 
 impl SparseParams {
     pub fn for_model(model: &crate::nn::LlamaModel, desc: PagedSealedPageDesc, config: DyadicSparseConfig) -> Result<Self> {
+        if config.top_k == 0 {
+            return Err(Error::InvalidArgument("dyadic sparse top_k must be >= 1".into()));
+        }
         let c = &model.config;
         if matches!(c.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
             return Err(Error::Unsupported("paged sparse KV does not support dynamic RoPE scaling".into()));
@@ -43,6 +46,9 @@ impl SparseParams {
         let mut mask = [0u32; 16];
         for (a, theta) in freq.into_iter().enumerate() {
             let theta = theta as f32;
+            if !(0.0 < theta && theta < std::f32::consts::TAU) {
+                return Err(Error::InvalidArgument("paged sparse KV received an invalid RoPE frequency".into()));
+            }
             let b = a + rotary / 2;
             rope[2 * a] = b as u32;
             rope[2 * a + 1] = (-theta).to_bits();
@@ -91,11 +97,14 @@ impl SparseLayer {
         Ok(())
     }
 
-    pub fn fold(&self, vmean: &Array, pages: &[u32], owned: &Arc<AtomicUsize>) -> Result<Arc<Forest>> {
-        let ids = Array::from_indices(pages, &[pages.len()], Device::Gpu)?;
+    pub fn fold(&self, vmean: &Array, pages: &[u32], previous: Option<&Forest>, owned: &Arc<AtomicUsize>) -> Result<Arc<Forest>> {
+        let start = previous.map_or(0, |f| f.blocks);
+        let suffix = Array::from_indices(&pages[start..], &[pages.len() - start], Device::Gpu)?;
+        let start_block = crate::kvcache::u32_of(start, "paged dyadic prefix length")?;
+        let prior = previous.map_or(&self.headers, |f| &f.array);
         let array = Array::op(
-            Prim::PagedDyadicFold, Dtype::F32, vec![self.headers.shape()[1], 16, self.headers.shape()[3] / 2 * 3],
-            Device::Gpu, vec![self.headers.clone(), vmean.clone(), ids],
+            Prim::PagedDyadicFold { start_block }, Dtype::F32, vec![self.headers.shape()[1], 16, self.headers.shape()[3] / 2 * 3],
+            Device::Gpu, vec![self.headers.clone(), vmean.clone(), suffix, prior.clone()],
         )?;
         owned.fetch_add(bucket(&array), Ordering::Relaxed);
         Ok(Arc::new(Forest { blocks: pages.len(), array, owned: Arc::clone(owned) }))

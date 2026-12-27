@@ -16,7 +16,7 @@ impl RawLayer {
         Self {
             sink: self.sink.clone().filter(|_| len != 0),
             tail: self.tail.clone().filter(|_| len > boundary(complete(len))),
-            forest: self.forest.clone().filter(|tree| tree.blocks == complete(len)),
+            forest: self.forest.clone().filter(|tree| tree.blocks <= complete(len)),
         }
     }
 
@@ -41,9 +41,43 @@ impl RawPair {
         let [k, v] = kv;
         let kv = [k?, v?];
         let pre_k = pre_k.map(make).transpose()?;
+        Ok(Self::track(kv, pre_k, owned))
+    }
+
+    fn track(kv: [Array; 2], pre_k: Option<Array>, owned: &Arc<AtomicUsize>) -> Arc<Self> {
         let bytes = kv.iter().chain(&pre_k).map(bucket).sum();
         owned.fetch_add(bytes, Ordering::Relaxed);
-        Ok(Arc::new(Self { kv, pre_k, bytes, owned: Arc::clone(owned) }))
+        Arc::new(Self { kv, pre_k, bytes, owned: Arc::clone(owned) })
+    }
+
+    fn append(
+        old: Option<&Arc<Self>>, at: usize, kv: [Array; 2], pre_k: Option<Array>,
+        limit: usize, owned: &Arc<AtomicUsize>,
+    ) -> Result<Arc<Self>> {
+        let Some(old) = old else {
+            return Self::new(kv, pre_k, limit, owned);
+        };
+        // The committed slot must own the page exclusively. A radix entry or
+        // fork shares it. Write only beyond the committed prefix.
+        // An ordinary WriteSlice cannot donate while rollback still owns the base.
+        let block = if Arc::strong_count(old) == 1
+            && old.kv.iter().chain(&old.pre_k).all(|a| a.donatable(1, 1))
+        {
+            Some(Array::from_indices(&[0], &[1], Device::Gpu)?)
+        } else {
+            None
+        };
+        let write = |base: &Array, src: &Array| match &block {
+            Some(ids) => Array::try_paged_kv_write(base, src, ids, limit, at),
+            None => Array::try_write_slice(base, src, 2, at),
+        };
+        let [k, v] = kv;
+        let kv = [write(&old.kv[0], &k)?, write(&old.kv[1], &v)?];
+        let pre_k = pre_k.as_ref().map(|src| {
+            let base = old.pre_k.as_ref().ok_or_else(|| Error::Internal("paged sealed KV pre-RoPE tail is missing".into()))?;
+            write(base, src)
+        }).transpose()?;
+        Ok(Self::track(kv, pre_k, owned))
     }
 }
 
@@ -161,24 +195,35 @@ impl SealedPool {
         let sink = if n_sink == 0 {
             before.sink.clone()
         } else {
-            let sides = join(&kv, (0, n_sink), before.sink.as_deref(), offset)?;
-            Some(RawPair::new(sides, None, SINK_ROWS, &self.owned)?)
+            let sides = slice_rows(&kv, 0, n_sink)?;
+            Some(RawPair::append(before.sink.as_ref(), offset, sides, None, SINK_ROWS, &self.owned)?)
         };
         let old_tail = offset.saturating_sub(boundary(old_pages));
-        let live = join(&kv, (n_sink, end - offset), before.tail.as_deref(), old_tail)?;
-        let pre_k = if self.sparse.is_some() {
+        let pre_k = if let Some(cfg) = &self.sparse {
             let (_, k) = pre_rope.ok_or_else(|| Error::InvalidArgument("paged sparse KV requires pre-RoPE queries and keys".into()))?;
-            let k = pad(k, dim)?.try_astype(Dtype::F32)?.try_slice(2, n_sink, end - offset)?;
-            Some(if old_tail == 0 {
-                k
-            } else {
-                let prev = before.tail.as_ref().and_then(|p| p.pre_k.as_ref())
-                    .ok_or_else(|| Error::Internal("paged sealed KV pre-RoPE tail is missing".into()))?;
-                Array::try_concatenate(&[&prev.try_slice(2, 0, old_tail)?, &k], 2)?
-            })
+            let k = k.try_slice(2, n_sink, end - offset)?.try_astype(Dtype::F32)?;
+            Some(pad(&super::ops::rotary_scale(&k, cfg)?, dim)?)
         } else { None };
         let packed_rows = PAGE_TOKENS * (new_pages - old_pages);
-        let fresh = if packed_rows != 0 {
+        if packed_rows == 0 {
+            let tail = if end - offset == n_sink {
+                None
+            } else {
+                let next = slice_rows(&kv, n_sink, end - offset)?;
+                Some(RawPair::append(before.tail.as_ref(), old_tail, next, pre_k, PAGE_TOKENS, &self.owned)?)
+            };
+            return Ok((RawLayer { sink, tail, forest: before.forest.clone() }, None));
+        }
+        let live = join(&kv, (n_sink, end - offset), before.tail.as_deref(), old_tail)?;
+        let pre_k = match pre_k {
+            Some(k) if old_tail != 0 => {
+                let prev = before.tail.as_ref().and_then(|p| p.pre_k.as_ref())
+                    .ok_or_else(|| Error::Internal("paged sealed KV pre-RoPE tail is missing".into()))?;
+                Some(Array::try_concatenate(&[&prev.try_slice(2, 0, old_tail)?, &k], 2)?)
+            }
+            k => k,
+        };
+        let fresh = {
             let k = live[0].try_slice(2, 0, packed_rows)?;
             let v = live[1].try_slice(2, 0, packed_rows)?;
             let ids = &pages[old_pages..new_pages];
@@ -188,8 +233,6 @@ impl SealedPool {
                 state.seal(cfg, self.desc, &raw_k.try_slice(2, 0, packed_rows)?, &ids)?;
             }
             Some([k.try_contiguous()?, v.try_contiguous()?])
-        } else {
-            None
         };
         let tail = if packed_rows == live[0].shape()[2] {
             None
@@ -199,7 +242,7 @@ impl SealedPool {
             Some(RawPair::new([live[0].try_slice(2, packed_rows, end)?, live[1].try_slice(2, packed_rows, end)?],
                 tail_k, PAGE_TOKENS, &self.owned)?)
         };
-        let forest = before.forest.clone().filter(|f| f.blocks == new_pages);
+        let forest = before.forest.clone();
         Ok((RawLayer { sink, tail, forest }, fresh))
     }
 
@@ -210,8 +253,11 @@ impl SealedPool {
     ) -> Result<Array> {
         let packed = &self.layers[layer];
         let pages = &pages[..complete(offset + q.shape()[2])];
-        if raw.forest.is_none() && !pages.is_empty() && let Some(state) = &packed.sparse {
-            raw.forest = Some(state.fold(&packed.v[2], pages, &self.owned)?);
+        if let Some((state, cfg)) = packed.sparse.as_ref().zip(self.sparse.as_ref())
+            && super::ops::use_sparse(q, fresh, pages, cfg)
+            && raw.forest.as_ref().is_none_or(|tree| tree.blocks != pages.len())
+        {
+            raw.forest = Some(state.fold(&packed.v[2], pages, raw.forest.as_deref(), &self.owned)?);
         }
         super::ops::attend(packed, self.desc, raw, fresh, pages, q, pre_q.zip(self.sparse.as_ref()), offset, layer, scale)
     }
@@ -228,6 +274,10 @@ impl PackedLayer {
         }
         Ok(())
     }
+}
+
+fn slice_rows(kv: &[Array; 2], start: usize, end: usize) -> Result<[Array; 2]> {
+    Ok([kv[0].try_slice(2, start, end)?, kv[1].try_slice(2, start, end)?])
 }
 
 fn join(kv: &[Array; 2], (start, end): (usize, usize), old: Option<&RawPair>, keep: usize) -> Result<[Array; 2]> {

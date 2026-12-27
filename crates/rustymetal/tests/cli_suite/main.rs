@@ -39,4 +39,7 @@ mod refusals;
 mod sidecar_cli;
 mod slice2_vocab_and_matrix;
 
-pub(crate) use refusals::{MISSING, TmpPath, assert_refused, run, run_code, run_full, write_tiny_model};
+mod tiny_model;
+
+pub(crate) use tiny_model::write_tiny_model;
+pub(crate) use refusals::{MISSING, TmpPath, assert_refused, run, run_code, run_full};

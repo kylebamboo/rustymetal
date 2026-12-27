@@ -348,7 +348,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastGatherGgufClampedRelu2 { .. }
         | Prim::FastGatedDeltaProduct
         | Prim::FastKvAttentionPaged { .. } | Prim::PagedSealedAttention(_)
-        | Prim::PagedDyadicHeader | Prim::PagedDyadicSign | Prim::PagedDyadicFold
+        | Prim::PagedDyadicHeader | Prim::PagedDyadicSign | Prim::PagedDyadicFold { .. }
         | Prim::FastFlashAttention { .. }
         | Prim::FastFlashDecodeBatch { .. }
         | Prim::FastRadixTrunkDecodeBatch { .. }

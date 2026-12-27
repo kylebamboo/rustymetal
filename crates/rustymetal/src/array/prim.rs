@@ -202,7 +202,7 @@ pub(crate) enum Prim {
     PagedSealedAttention([u32; 15]),
     PagedDyadicHeader,
     PagedDyadicSign,
-    PagedDyadicFold,
+    PagedDyadicFold { start_block: u32 },
     /// Block-H64 Stage-1 TurboQuant SoA encode (`msl/kv_tq4.metal`, 0-ULP): `[B,Hkv,T,D]` -> packed
     /// `F16` buffer sliced into `(qs: U32 [B,Hkv,T,D/8], meta: F16 [B,Hkv,T,D/64])`.
     KvTq4Encode { kv_source_layer: u32, is_v: bool },

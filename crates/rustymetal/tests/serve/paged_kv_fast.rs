@@ -17,7 +17,6 @@ use std::sync::{Arc, Barrier, mpsc};
 use std::time::Duration;
 
 const V: usize = 264;
-const D: usize = 64;
 const F: usize = 128;
 
 fn gpt2_byte_char(b: u8) -> char {
@@ -53,9 +52,9 @@ fn build_tokenizer() -> Tokenizer {
     Tokenizer::from_gguf_header(&h).unwrap()
 }
 
-fn build_fast_model(dev: Device) -> LlamaModel {
+fn build_fast_model(dev: Device, head_dim: usize) -> LlamaModel {
     let cfg_json = format!(
-        r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{D},"num_hidden_layers":3,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":{D},"intermediate_size":{F},"vocab_size":{V},"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}}"#
+        r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{head_dim},"num_hidden_layers":3,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":{head_dim},"intermediate_size":{F},"vocab_size":{V},"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}}"#
     );
     let cfg = Config::from_json(&json::parse(&cfg_json).unwrap()).unwrap();
     let mut state = 0xFA57_9A6E_D123_4567u64;
@@ -72,23 +71,23 @@ fn build_fast_model(dev: Device) -> LlamaModel {
         let vals: Vec<f32> = (0..n).map(|_| next_f32(scale, center)).collect();
         arrays.insert(name, Array::from_slice(&vals, shape, dev).unwrap().try_astype(Dtype::BF16).unwrap());
     };
-    put("model.embed_tokens.weight".into(), &[V, D], 0.35, 0.0);
+    put("model.embed_tokens.weight".into(), &[V, head_dim], 0.35, 0.0);
     for i in 0..3 {
         let p = format!("model.layers.{i}");
-        put(format!("{p}.input_layernorm.weight"), &[D], 0.1, 1.0);
-        put(format!("{p}.self_attn.q_proj.weight"), &[D, D], 0.2, 0.0);
-        put(format!("{p}.self_attn.k_proj.weight"), &[D, D], 0.2, 0.0);
-        put(format!("{p}.self_attn.v_proj.weight"), &[D, D], 0.2, 0.0);
-        put(format!("{p}.self_attn.o_proj.weight"), &[D, D], 0.2, 0.0);
-        put(format!("{p}.self_attn.q_norm.weight"), &[D], 0.1, 1.0);
-        put(format!("{p}.self_attn.k_norm.weight"), &[D], 0.1, 1.0);
-        put(format!("{p}.post_attention_layernorm.weight"), &[D], 0.1, 1.0);
-        put(format!("{p}.mlp.gate_proj.weight"), &[F, D], 0.2, 0.0);
-        put(format!("{p}.mlp.up_proj.weight"), &[F, D], 0.2, 0.0);
-        put(format!("{p}.mlp.down_proj.weight"), &[D, F], 0.2, 0.0);
+        put(format!("{p}.input_layernorm.weight"), &[head_dim], 0.1, 1.0);
+        put(format!("{p}.self_attn.q_proj.weight"), &[head_dim, head_dim], 0.2, 0.0);
+        put(format!("{p}.self_attn.k_proj.weight"), &[head_dim, head_dim], 0.2, 0.0);
+        put(format!("{p}.self_attn.v_proj.weight"), &[head_dim, head_dim], 0.2, 0.0);
+        put(format!("{p}.self_attn.o_proj.weight"), &[head_dim, head_dim], 0.2, 0.0);
+        put(format!("{p}.self_attn.q_norm.weight"), &[head_dim], 0.1, 1.0);
+        put(format!("{p}.self_attn.k_norm.weight"), &[head_dim], 0.1, 1.0);
+        put(format!("{p}.post_attention_layernorm.weight"), &[head_dim], 0.1, 1.0);
+        put(format!("{p}.mlp.gate_proj.weight"), &[F, head_dim], 0.2, 0.0);
+        put(format!("{p}.mlp.up_proj.weight"), &[F, head_dim], 0.2, 0.0);
+        put(format!("{p}.mlp.down_proj.weight"), &[head_dim, F], 0.2, 0.0);
     }
-    put("model.norm.weight".into(), &[D], 0.1, 1.0);
-    put("lm_head.weight".into(), &[V, D], 0.25, 0.0);
+    put("model.norm.weight".into(), &[head_dim], 0.1, 1.0);
+    put("lm_head.weight".into(), &[V, head_dim], 0.25, 0.0);
     let mut m = LlamaModel::from_weights(cfg, &Weights::from_parts(arrays, HashMap::new()), dev).unwrap();
     m.exec_mode = ExecMode::Fast;
     m
@@ -105,7 +104,7 @@ impl FastServer {
         let (tx, rx) = mpsc::channel();
         let jh = std::thread::spawn(move || {
             let tok = build_tokenizer();
-            let model = build_fast_model(Device::Gpu);
+            let model = build_fast_model(Device::Gpu, 64);
             let (_, res) = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
             res.unwrap();
         });
@@ -271,7 +270,7 @@ fn paged_kv_serve_fast_gpu_sparse_four_slots_replay_forked_8k_prefix() {
 
 #[test]
 fn paged_sparse_four_slot_batch_preserves_8k_forks_and_releases_pool() {
-    let model = build_fast_model(Device::Gpu);
+    let model = build_fast_model(Device::Gpu, 64);
     let cfg = KvCacheConfig {
         quant: Some(KvQuant::SealedTq4),
         dyadic_sparse: Some(DyadicSparseConfig::new(32)),
@@ -315,4 +314,34 @@ fn paged_sparse_four_slot_batch_preserves_8k_forks_and_releases_pool() {
     assert_eq!(pool.owned_bytes(), 0);
     assert_eq!(pool.num_free(), pool.num_blocks());
     assert_eq!(pool.bucketed_bytes(), base_bytes);
+}
+
+
+#[test]
+fn paged_kv_fast_forward_d80_dense_and_sparse() {
+    let model = build_fast_model(Device::Gpu, 80);
+    let tokens = [1; 16 + 64 * 2 + 1];
+    let mut boundary = None;
+    for dyadic_sparse in [None, Some(DyadicSparseConfig::new(1))] {
+        let kv = KvCacheConfig { quant: Some(KvQuant::SealedTq4), dyadic_sparse, ..Default::default() };
+        let mut pool = PagedKvPool::for_model(&model, 8, 64, &kv).unwrap();
+        let mut seq = pool.new_seq();
+        for (step, chunk) in [&tokens[..tokens.len() - 2], &tokens[tokens.len() - 2..tokens.len() - 1], &tokens[tokens.len() - 1..]].into_iter().enumerate() {
+            let logits = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[chunk], &[false]).unwrap();
+            let values = logits[0].to_vec().unwrap();
+            assert_eq!(values.len(), V);
+            assert!(values.iter().all(|x| x.is_finite()));
+            if step == 1 {
+                if let Some(dense) = &boundary {
+                    assert_eq!(dense, &values, "the seal-boundary step uses dense attention");
+                } else {
+                    boundary = Some(values);
+                }
+            }
+        }
+        assert_eq!(seq.len(), tokens.len());
+        drop(seq);
+        assert_eq!(pool.owned_bytes(), 0);
+        assert_eq!(pool.num_free(), pool.num_blocks());
+    }
 }

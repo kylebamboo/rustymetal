@@ -205,7 +205,8 @@ impl<'a> PagedBatchWriteTx<'a> {
                 {
                     return Err(Error::InvalidArgument("paged sealed KV pre-RoPE tensor shape or device mismatch".into()));
                 }
-                let (raw, fresh) = next_pool.write(layer, &self.pending_raw[s][layer],
+                let before = self.seqs[s].raw.as_ref().ok_or_else(|| Error::Internal("missing sealed raw slot".into()))?;
+                let (raw, fresh) = next_pool.write(layer, &before[layer],
                     &plan.target_blocks, plan.start_pos, qkv, pre, self.pool.dtype)?;
                 staged.push((raw, fresh));
             }
@@ -365,8 +366,10 @@ impl<'a> PagedBatchWriteTx<'a> {
         self.pool.k_pool = std::mem::take(&mut self.pending_k);
         self.pool.v_pool = std::mem::take(&mut self.pending_v);
         self.pool.sealed = self.pending_sealed.take();
-        for (seq, raw) in self.seqs.iter_mut().zip(self.pending_raw.drain(..)) {
-            seq.raw = Some(raw);
+        if any_writes {
+            for (seq, raw) in self.seqs.iter_mut().zip(self.pending_raw.drain(..)) {
+                seq.raw = Some(raw);
+            }
         }
         for (seq, plan) in self.seqs.iter_mut().zip(self.slots.iter_mut()) {
             seq.blocks = std::mem::take(&mut plan.target_blocks);
@@ -584,7 +587,11 @@ impl PagedKvPool {
 
         let layers = self.layers;
         let pending_sealed = self.sealed.clone();
-        let pending_raw = seqs.iter().filter_map(|s| s.raw.clone()).collect();
+        let pending_raw = if self.sealed.is_some() {
+            vec![vec![RawLayer::default(); layers]; seqs.len()]
+        } else {
+            Vec::new()
+        };
         let seq_refs: Vec<&'a mut PagedSeq> = seqs.iter_mut().map(|s| &mut **s).collect();
         Ok(PagedBatchWriteTx {
             pool: self,

@@ -74,6 +74,10 @@ impl SlotKv {
         }
     }
 
+    pub(in crate::serve) fn reusable_prefix(&self, len: usize) -> usize {
+        self.as_paged().map_or(len, |seq| seq.reusable_prefix(len))
+    }
+
     pub(in crate::serve) fn as_paged_mut(&mut self) -> Option<&mut PagedSeq> {
         match self {
             Self::Paged(s) => Some(s),
@@ -150,11 +154,7 @@ impl PagedEngineState {
         PagedKvPool::check_eligible(model, &kv_cfg)?;
         kv_cfg.validate(PagedKvPool::validation_dim(model.config.head_dim, kv_cfg.quant))?;
         kv_cfg.check_activation(model.activation_dtype())?;
-        let raw = if sealed {
-            let radix = radix_cap_override.unwrap_or_else(|| num_slots.saturating_mul(6).clamp(6, 16));
-            paged_sealed::seal_tx::raw_estimate(model.config.num_layers, model.config.num_kv_heads,
-                model.config.head_dim, kv_cfg.dyadic_sparse.is_some(), num_slots.saturating_mul(2).saturating_add(radix))
-        } else { 0 };
+        let raw = paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override);
         check_paged_pool_budget(model, &kv_cfg, num_blocks, (model.weight_bytes() as u64).saturating_add(raw as u64), None)?;
         let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
         eprintln!(
@@ -191,6 +191,16 @@ pub fn paged_slot_geometry(ctx: usize, quant: Option<KvQuant>) -> (usize, usize)
     (configured_pool_blocks(1, ctx, sealed), size)
 }
 
+/// Raw sinks, active tails, and sparse forests reserved for slots and radix entries.
+pub fn paged_raw_bytes(model: &LlamaModel, kv: &KvCacheConfig, slots: usize, radix_cap: Option<usize>) -> usize {
+    if !kv.quant.is_some_and(KvQuant::is_sealed) {
+        return 0;
+    }
+    let raw = slots.saturating_mul(2).saturating_add(radix_cap.unwrap_or_else(|| slots.saturating_mul(6).clamp(6, 16)));
+    paged_sealed::seal_tx::raw_estimate(model.config.num_layers, model.config.num_kv_heads,
+        model.config.head_dim, kv.dyadic_sparse.is_some(), raw)
+}
+
 /// Validate `--paged-kv` CLI / `models.json` flag interactions (pre-load, exit `2` in CLI).
 pub fn validate_paged_kv_config(
     cfg: &ServeConfig,
@@ -214,7 +224,14 @@ pub fn validate_paged_kv_config(
             "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)".into(),
         ));
     }
-    paged_sealed::validate_mode(&cfg.kv_config, exec_mode == ExecMode::Fast && device == Device::Gpu)?;
+    let fast_gpu = exec_mode == ExecMode::Fast && device == Device::Gpu;
+    paged_sealed::validate_mode(&cfg.kv_config, fast_gpu)?;
+    if paged_sealed::effective_sealed(cfg.kv_config.quant, fast_gpu)
+        && cfg.kv_config.dyadic_sparse.is_none()
+        && cfg.explicit_tune_overrides.contains(super::config::ExplicitServeOverrides::TQ4_BOUNDARIES)
+    {
+        return Err(Error::InvalidArgument("--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4".into()));
+    }
     if cfg.kv_config.window.is_some() || cfg.kv_config.sinks > 0 {
         return Err(Error::InvalidArgument(
             "--paged-kv cannot be combined with --kv-window or --kv-sinks".into(),
@@ -476,7 +493,8 @@ pub(in crate::serve) fn restore_paged_prefix(
     } else {
         None
     };
-    if let Some((rn, forked_seq)) = radix_hit.filter(|(rn, _)| *rn > plan.tokens()) {
+    let slot_reusable = slot.cache.reusable_prefix(plan.tokens());
+    if let Some((rn, forked_seq)) = radix_hit.filter(|(rn, _)| *rn > slot_reusable) {
         slot.cache = SlotKv::Paged(forked_seq);
         slot.cached_tokens.clear();
         slot.cached_tokens.extend_from_slice(&prompt_tokens[..rn]);
@@ -489,8 +507,8 @@ pub(in crate::serve) fn restore_paged_prefix(
     }
     let seq = slot.cache.require_paged_mut()?;
     let reused = match plan {
-        ReusePlan::Continue(n) => {
-            let n = seq.reusable_prefix(n);
+        ReusePlan::Continue(_) => {
+            let n = slot_reusable;
             if seq.len() == n {
                 n
             } else if n < seq.len() && seq.truncate(n).is_ok() {
@@ -502,8 +520,8 @@ pub(in crate::serve) fn restore_paged_prefix(
                 0
             }
         }
-        ReusePlan::TruncateStateless(n) => {
-            let n = seq.reusable_prefix(n);
+        ReusePlan::TruncateStateless(_) => {
+            let n = slot_reusable;
             if seq.truncate(n).is_ok() {
                 slot.cached_tokens.truncate(n);
                 n

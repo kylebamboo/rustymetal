@@ -389,7 +389,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             crate::mla::run_mla_cpu((dv, scale_bits, offset, causal), inputs, ins)?
         }
         Prim::FastMhcPreMix => crate::mhc::fast::run_mhc_pre_cpu(node, inputs, ins)?,
-        Prim::PagedSealedAttention(_) | Prim::PagedDyadicHeader | Prim::PagedDyadicSign | Prim::PagedDyadicFold =>
+        Prim::PagedSealedAttention(_) | Prim::PagedDyadicHeader | Prim::PagedDyadicSign | Prim::PagedDyadicFold { .. } =>
             return Err(Error::Unsupported(crate::kvcache::tq4::paged_sealed::ERR_MODE.into())),
         Prim::FastKvAttentionPaged { .. } => return Err(Error::Unsupported("FastKvAttentionPaged is GPU-only (ExecMode::Fast)".into())),
         Prim::FastCsa2Attention { .. } => return Err(super::fast_csa2::gpu_only()),

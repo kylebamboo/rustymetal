@@ -681,8 +681,10 @@ fn build_loaded_bundle_with_wsp(
     let kv_total = if cfg.serve.embeddings_only {
         0
     } else if cfg.serve.paged_kv {
-        let nb = cfg.serve.paged_kv_test_blocks.unwrap_or_else(|| super::paged::default_pool_blocks(effective_slots, cfg.serve.ctx_size));
-        crate::kvcache::PagedKvPool::estimate_bucketed_bytes_for_model(&model, nb, crate::kvcache::KV_BLOCK_SIZE, &resolved_kv) as u64
+        let (per_slot, block_size) = super::paged::paged_slot_geometry(cfg.serve.ctx_size, resolved_kv.quant);
+        let nb = cfg.serve.paged_kv_test_blocks.unwrap_or_else(|| effective_slots.max(1).saturating_mul(per_slot));
+        (crate::kvcache::PagedKvPool::estimate_bucketed_bytes_for_model(&model, nb, block_size, &resolved_kv) as u64)
+            .saturating_add(super::paged::paged_raw_bytes(&model, &resolved_kv, effective_slots, None) as u64)
     } else {
         let kv_per_slot = model
             .kv_estimate(
@@ -703,9 +705,7 @@ fn build_loaded_bundle_with_wsp(
         });
         kv_per_slot.saturating_add(draft_kv_per_slot).saturating_add(draft_ring_bytes).saturating_mul(cfg.serve.slots as u64)
     };
-    let computed_bytes = weight_bytes.saturating_add(kv_total);
-    let memory_bytes = cfg.estimated_bytes_override.unwrap_or(computed_bytes);
-
+    let memory_bytes = cfg.estimated_bytes_override.unwrap_or_else(|| weight_bytes.saturating_add(kv_total));
     let pruned_draft_head = if cfg.serve.pruned_draft_head.is_enabled()
         && !cfg.serve.embeddings_only
         && draft.is_none()

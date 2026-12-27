@@ -529,7 +529,7 @@ pub(super) fn encode_gpu(
         Prim::PagedSealedAttention(params) => {
             dispatches = crate::kvcache::tq4::paged_sealed::ops::encode((ctx, enc), params, inputs, ins, out, scratch)?;
         }
-        Prim::PagedDyadicHeader | Prim::PagedDyadicSign | Prim::PagedDyadicFold => {
+        Prim::PagedDyadicHeader | Prim::PagedDyadicSign | Prim::PagedDyadicFold { .. } => {
             dispatches = crate::kvcache::tq4::paged_sealed::ops::encode_metadata((ctx, enc), prim, inputs, ins, out)?;
         }
         Prim::KvSealedMean | Prim::KvSealedEncode { .. } | Prim::KvSealedAttention(_) => {

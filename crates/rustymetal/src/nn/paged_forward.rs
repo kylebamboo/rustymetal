@@ -69,7 +69,7 @@ impl LlamaModel {
                 "paged_kv: only full-mode non-quantised KV is supported".into(),
             ));
         }
-        if is_tq4 {
+        if pool.quant().is_some_and(|quant| quant.is_tq4()) {
             reference::tq4::check_head_dim(self.config.head_dim).map_err(Error::Unsupported)?;
         }
         if pool.device() != self.device {
