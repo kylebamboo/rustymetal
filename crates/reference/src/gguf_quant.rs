@@ -20,6 +20,8 @@ use crate::fp::{f16_to_f32, f32_to_f16};
 use crate::gguf::GgufFormat;
 use crate::ops::ieee::{add, div, fma, mul, round, sqrt, sub};
 
+mod iq2;
+mod iq2_tables;
 mod iq3;
 mod lowbit;
 mod nvfp4_scaled;
@@ -28,10 +30,13 @@ mod q2_iq4;
 mod q3_legacy;
 mod weighted;
 #[cfg(test)]
+mod iq2_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tq_tests;
 
+pub use iq2::{quantize_iq2_s, quantize_iq2_xs, quantize_iq2_xxs};
 pub use iq3::{quantize_iq3_s, quantize_iq3_xxs};
 pub use nvfp4_scaled::{encode_nvfp4_scaled, nvfp4_slice_scale};
 pub use lowbit::{quantize_nvfp4, quantize_ptq1_0, quantize_q1_0, quantize_q2_0, quantize_tq1_0, quantize_tq2_0};
@@ -67,6 +72,9 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::IQ4XS => quantize_iq4_xs(row, weights),
         GgufFormat::IQ3XXS => quantize_iq3_xxs(row, weights),
         GgufFormat::IQ3S => quantize_iq3_s(row, weights),
+        GgufFormat::IQ2XXS => quantize_iq2_xxs(row, weights),
+        GgufFormat::IQ2XS => quantize_iq2_xs(row, weights),
+        GgufFormat::IQ2S => quantize_iq2_s(row, weights),
         GgufFormat::MXFP4 => quantize_mxfp4(row, weights),
         GgufFormat::NVFP4 => quantize_nvfp4(row, weights),
         GgufFormat::Q1_0 => quantize_q1_0(row, weights),
@@ -74,9 +82,9 @@ pub fn quantize(fmt: GgufFormat, row: &[f32], weights: Option<&[f32]>) -> Result
         GgufFormat::PTQ1_0 => quantize_ptq1_0(row, weights),
         GgufFormat::TQ1_0 => quantize_tq1_0(row, weights),
         GgufFormat::TQ2_0 => quantize_tq2_0(row, weights),
-        // the other formats (IQ1/IQ2) can be read (dequantised) but not yet written
+        // the other formats (IQ1) can be read (dequantised) but not yet written
         other => Err(format!(
-            "quantising to {} is not implemented (supported: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4, Q1_0, Q2_0, PTQ1_0, TQ1_0, TQ2_0, IQ3_XXS, IQ3_S)",
+            "quantising to {} is not implemented (supported: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4, Q1_0, Q2_0, PTQ1_0, TQ1_0, TQ2_0, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S)",
             other.name()
         )),
     }

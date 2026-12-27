@@ -729,7 +729,7 @@ fn iq3_encoders_round_trip_errors_and_determinism() {
             assert!(rms < rms_max, "{name} RMS {rms} >= {rms_max}");
         }
     }
-    // Unsupported format error lists IQ3_XXS and IQ3_S.
-    let err = quantize(GgufFormat::IQ2XXS, &[0.0; 256], None).unwrap_err();
-    assert!(err.ends_with("IQ3_XXS, IQ3_S)"), "{err}");
+    // Unsupported format error lists IQ3_* and IQ2_*.
+    let err = quantize(GgufFormat::IQ1S, &[0.0; 256], None).unwrap_err();
+    assert!(err.ends_with("IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S)"), "{err}");
 }

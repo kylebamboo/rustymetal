@@ -154,14 +154,13 @@ promotion (`attn_sink_proj.weight`, `attn_k_conv_proj.weight`, `attn_v_conv_proj
 2. **`IQ3XXS` (`MOSTLY_IQ3_XXS`, `ftype = 23` — requires `--imatrix`):**
    - `Output` or tied `TokenEmbd`: `Q5_K` (`Q8_0` if `K % 256 != 0`).
    - Untied `TokenEmbd`: `IQ3_S`.
-   - `n_expert == 8`: `AttnK` / `AttnV` -> `Q8_0`, `AttnOut` -> `Q5_K`.
+   - `n_expert == 8`: `AttnK` / `AttnV` -> `Q8_0`, `AttnOut` -> `Q5_K`, `AttnQ` -> `IQ2_S`.
    - `n_expert != 8`:
      - `AttnV`: `Q5_K` if `is_70b` else `Q4_K` when `n_gqa >= 4` (else `IQ3_XXS`).
      - `AttnOut`: `IQ3_S`.
-     - `AttnQ` / `AttnK`: kept at `IQ3_XXS` in Slice 1 (upstream `llama-quantize IQ3_XXS` maps
-       `AttnQ`/`AttnK` to `IQ2_S`, which is deferred to Slice 2+; keeping `IQ3_XXS` gives strictly
-       better KLD/PPL with zero `IQ2_S` dependency). `iq3_xxs_pure` is 100% whole-file
-       byte-identical to `llama-quantize --pure ... IQ3_XXS`.
+     - `AttnQ` / `AttnK`: `IQ2_S` (matching `llama-quantize IQ3_XXS`; both `iq3_xxs` and
+       `iq3_xxs_pure` are 100% whole-file byte-identical to `llama-quantize`, see
+       [FP_CONTRACT_GGUF_QUANT_IQ2.md](FP_CONTRACT_GGUF_QUANT_IQ2.md)).
 
 ---
 

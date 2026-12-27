@@ -100,8 +100,8 @@ fn encoder_bytes_are_pinned() {
     assert_eq!(got, PINNED);
 }
 
-/// Every type the encoder writes, with the harness's name for it.
-const TYPES: [(GgufFormat, &str); 13] = [
+/// Every type the encoder writes without weights, with the harness's name for it.
+const TYPES: [(GgufFormat, &str); 14] = [
     (GgufFormat::Q8_0, "q8_0"),
     (GgufFormat::Q4K, "q4_K"),
     (GgufFormat::Q6K, "q6_K"),
@@ -115,9 +115,10 @@ const TYPES: [(GgufFormat, &str); 13] = [
     (GgufFormat::IQ4XS, "iq4_xs"),
     (GgufFormat::IQ3XXS, "iq3_xxs"),
     (GgufFormat::IQ3S, "iq3_s"),
+    (GgufFormat::IQ2S, "iq2_s"),
 ];
 
-const PINNED: [(&str, u64); 13] = [
+const PINNED: [(&str, u64); 14] = [
     ("q8_0", 0xc537_c1cb_052c_bd8d),
     ("q4_K", 0x97e7_258a_c814_becd),
     ("q6_K", 0xd8e8_8326_1003_2378),
@@ -131,6 +132,7 @@ const PINNED: [(&str, u64); 13] = [
     ("iq4_xs", 0xe1a4_7356_3664_b3ef),
     ("iq3_xxs", 0xc49d_4c59_a5cd_6e36),
     ("iq3_s", 0x83a9_1f40_1fbf_dca9),
+    ("iq2_s", 0x8c47_a787_8f9c_5e87),
 ];
 
 // ---- the weighted (imatrix) path ----------------------------------------------------------
@@ -174,7 +176,24 @@ fn ggml_weighted(harness: &str, ty: &str, x: &[f32], w: &[f32]) -> Vec<u8> {
     out
 }
 
-const WEIGHTED: [(GgufFormat, &str); 13] = TYPES;
+const WEIGHTED: [(GgufFormat, &str); 16] = [
+    (GgufFormat::Q8_0, "q8_0"),
+    (GgufFormat::Q4K, "q4_K"),
+    (GgufFormat::Q6K, "q6_K"),
+    (GgufFormat::Q5_0, "q5_0"),
+    (GgufFormat::Q5K, "q5_K"),
+    (GgufFormat::Q4_0, "q4_0"),
+    (GgufFormat::Q5_1, "q5_1"),
+    (GgufFormat::Q3K, "q3_K"),
+    (GgufFormat::Q2K, "q2_K"),
+    (GgufFormat::IQ4NL, "iq4_nl"),
+    (GgufFormat::IQ4XS, "iq4_xs"),
+    (GgufFormat::IQ3XXS, "iq3_xxs"),
+    (GgufFormat::IQ3S, "iq3_s"),
+    (GgufFormat::IQ2XXS, "iq2_xxs"),
+    (GgufFormat::IQ2XS, "iq2_xs"),
+    (GgufFormat::IQ2S, "iq2_s"),
+];
 
 /// Our weighted encoding of `x` (rows of N_PER_ROW) with one row's weights `w`: row by row, as
 /// the reference quantiser calls `quantize_<type>` (weighted Q5_0's `sigma2` is per row).
@@ -225,7 +244,7 @@ fn weighted_encoder_bytes_are_pinned() {
     assert_eq!(got, PINNED_WEIGHTED);
 }
 
-const PINNED_WEIGHTED: [(&str, u64); 13] = [
+const PINNED_WEIGHTED: [(&str, u64); 16] = [
     ("q8_0", 0xede8_73c2_1f38_446c),
     ("q4_K", 0x8aaa_b407_8cd8_3ba6),
     ("q6_K", 0x8a69_b089_ee94_73be),
@@ -239,6 +258,9 @@ const PINNED_WEIGHTED: [(&str, u64); 13] = [
     ("iq4_xs", 0xdc67_31e8_c608_d6ad),
     ("iq3_xxs", 0xb79b_9099_978a_dcaf),
     ("iq3_s", 0xc381_dcbb_662a_0378),
+    ("iq2_xxs", 0xe48e_3909_a2f4_05b6),
+    ("iq2_xs", 0x5398_0744_8b9e_5b45),
+    ("iq2_s", 0x1ea6_0430_b648_1476),
 ];
 
 /// A stress corpus for the GGUF reference's `make_qp_quants` (the weighted 6-bit scale codes): Q4_K
@@ -328,6 +350,8 @@ fn subnormal_rows_match_ggml() {
             if quantize(fmt, x, None).unwrap() != ggml(&harness, ty, x) {
                 failed.push(format!("{name}/{ty}"));
             }
+        }
+        for (fmt, ty) in WEIGHTED {
             if ours_weighted(fmt, x, &w_tiny) != ggml_weighted(&harness, ty, x, &w_tiny) {
                 failed.push(format!("{name}/{ty}/tiny-weights"));
             }

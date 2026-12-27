@@ -231,14 +231,14 @@ fn iq3_plan_fallbacks_imatrix_gate_overrides_and_gpu_cpu_roundtrip() {
     assert_eq!(p_s[idx(&g, "blk.0.attn_q.weight")], GgmlType::IQ3_S);
     assert_eq!(p_s[idx(&g, "blk.5.ffn_down.weight")], GgmlType::IQ3_S);
     // IQ3_XXS mix (untied, n_gqa = 4, has_imatrix = true): output -> Q5_K, token_embd/attn_output -> IQ3_S,
-    // attn_v -> Q4_K, attn_q/attn_k/ffn_down -> IQ3_XXS (Slice 1 Design Lock).
+    // attn_v -> Q4_K, attn_q/attn_k -> IQ2_S, ffn_down -> IQ3_XXS.
     let p_xxs = plan_with(&g, QuantType::IQ3XXS, true).unwrap();
     assert_eq!(p_xxs[idx(&g, "output.weight")], GgmlType::Q5_K);
     assert_eq!(p_xxs[idx(&g, "token_embd.weight")], GgmlType::IQ3_S);
     assert_eq!(p_xxs[idx(&g, "blk.0.attn_v.weight")], GgmlType::Q4_K);
     assert_eq!(p_xxs[idx(&g, "blk.0.attn_output.weight")], GgmlType::IQ3_S);
-    assert_eq!(p_xxs[idx(&g, "blk.0.attn_q.weight")], GgmlType::IQ3_XXS);
-    assert_eq!(p_xxs[idx(&g, "blk.0.attn_k.weight")], GgmlType::IQ3_XXS);
+    assert_eq!(p_xxs[idx(&g, "blk.0.attn_q.weight")], GgmlType::IQ2_S);
+    assert_eq!(p_xxs[idx(&g, "blk.0.attn_k.weight")], GgmlType::IQ2_S);
     assert_eq!(p_xxs[idx(&g, "blk.5.ffn_down.weight")], GgmlType::IQ3_XXS);
 
     // Non-256 fallback (ff = 288, tied): IQ3_S/IQ3_XXS -> IQ4_NL; tied token_embd -> Q6_K (IQ3_S) / Q5_K (IQ3_XXS).
@@ -385,10 +385,11 @@ fn byte_identical_to_llama_quantize() {
         ("IQ4_XS", false, QuantType::IQ4XS),
         ("IQ3_S", false, QuantType::IQ3S),
         ("IQ3_S", true, QuantType::IQ3SPure),
+        ("IQ3_XXS", false, QuantType::IQ3XXS),
         ("IQ3_XXS", true, QuantType::IQ3XXSPure),
     ] {
         for with_im in [false, true] {
-            if matches!(qt, QuantType::Q2KS | QuantType::IQ3XXSPure) && !with_im {
+            if matches!(qt, QuantType::Q2KS | QuantType::IQ3XXS | QuantType::IQ3XXSPure) && !with_im {
                 let ours_p = tmp(&format!("ours-{ref_ty}-err.gguf"));
                 assert!(quantize_gguf(&src, &ours_p, qt, &QuantizeOptions { threads: 4, imatrix: None, ..Default::default() }).is_err());
                 continue;

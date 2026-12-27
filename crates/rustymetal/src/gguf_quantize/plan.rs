@@ -27,10 +27,18 @@ pub struct PlanOverrides {
 impl PlanOverrides {
     /// Validate whether the requested quantization run's importance-matrix usage is valid.
     pub fn validate_imatrix(&self, qt: QuantType, has_imatrix: bool) -> Result<()> {
-        if matches!(qt, QuantType::IQ3XXS | QuantType::IQ3XXSPure) && !has_imatrix {
-            return Err(Error::InvalidArgument(
-                "IQ3_XXS requires an importance matrix (--imatrix), matching the reference quantiser".into(),
-            ));
+        let req_imatrix = match qt {
+            QuantType::IQ3XXS | QuantType::IQ3XXSPure => Some("IQ3_XXS"),
+            QuantType::IQ2XXS | QuantType::IQ2XXSPure => Some("IQ2_XXS"),
+            QuantType::IQ2XS | QuantType::IQ2XSPure => Some("IQ2_XS"),
+            QuantType::IQ2S | QuantType::IQ2SPure => Some("IQ2_S"),
+            QuantType::IQ2M | QuantType::IQ2MPure => Some("IQ2_M"),
+            _ => None,
+        };
+        if let Some(label) = req_imatrix && !has_imatrix {
+            return Err(Error::InvalidArgument(format!(
+                "{label} requires an importance matrix (--imatrix), matching the reference quantiser"
+            )));
         }
         let no_imatrix = match qt {
             QuantType::NVFP4 => Some(("nvfp4", "NVFP4")),
@@ -71,6 +79,7 @@ pub fn parse_ggml_type(s: &str) -> Result<GgmlType> {
 pub(super) enum Category {
     Output,
     TokenEmbd,
+    AttnQ,
     AttnK,
     AttnV, // attn_v, attn_qkv, attn_qkv_gate, attn_kv_b (`category_is_attn_v`)
     AttnOut,
@@ -89,7 +98,9 @@ pub(super) fn category(name: &str) -> Category {
         Category::AttnV
     } else if name.contains("attn_output.weight") || name.contains("attn_output_a.weight") {
         Category::AttnOut
-    } else if ["attn_q.weight", "ffn_up", "ffn_gate", "ffn_latent", "attn_gate.weight"].iter().any(|p| name.contains(p)) {
+    } else if name.contains("attn_q.weight") {
+        Category::AttnQ
+    } else if ["ffn_up", "ffn_gate", "ffn_latent", "attn_gate.weight"].iter().any(|p| name.contains(p)) {
         Category::Other // matched before ffn_down in the GGUF reference, so e.g. "ffn_gate_down" is not ffn_down
     } else if name.contains("ffn_down") {
         Category::FfnDown
@@ -184,7 +195,13 @@ fn fallback(t: &TensorInfo, ty: GgmlType) -> Result<GgmlType> {
         GgmlType::Q5_K if nx.is_multiple_of(32) => GgmlType::Q5_1,
         GgmlType::Q4_K if nx.is_multiple_of(32) => GgmlType::Q5_0,
         GgmlType::Q3_K | GgmlType::Q2_K if nx.is_multiple_of(32) => GgmlType::Q4_0,
-        GgmlType::IQ4_XS | GgmlType::IQ3_XXS | GgmlType::IQ3_S if nx.is_multiple_of(32) => GgmlType::IQ4_NL,
+        GgmlType::IQ4_XS
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ3_S
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_S
+            if nx.is_multiple_of(32) => GgmlType::IQ4_NL,
         // The GGUF reference (installed build 1579b02, verified with the reference quantiser): any other target whose
         // row length does not fit its block falls back to F16 ("must use F16 due to unusual
         // shape"), Q8_0 and IQ4_NL included
@@ -328,6 +345,7 @@ pub(super) fn plan_overridden_filtered(
         if let Some(m) = manual {
             ty = m;
         } else if !qt.is_pure() {
+            let is_iq2 = matches!(qt, QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ2M);
             if c == Category::Output || (c == Category::TokenEmbd && tied) {
                 // only tied token embeddings get here with an output type (an untied output returned
                 // above); unlike that early return, the row-length fallback still applies
@@ -335,7 +353,7 @@ pub(super) fn plan_overridden_filtered(
                     ty = ot;
                 } else if qt == QuantType::MXFP4MoE {
                     ty = GgmlType::Q8_0;
-                } else if qt == QuantType::IQ3XXS {
+                } else if qt == QuantType::IQ3XXS || is_iq2 {
                     ty = if !t.dims[0].is_multiple_of(GgmlType::Q5_K.block_size()) { GgmlType::Q8_0 } else { GgmlType::Q5_K };
                 } else if qt != QuantType::Q8_0 {
                     ty = if !t.dims[0].is_multiple_of(GgmlType::Q6_K.block_size()) { GgmlType::Q8_0 } else { GgmlType::Q6_K };
@@ -348,7 +366,7 @@ pub(super) fn plan_overridden_filtered(
                 if c == Category::AttnV {
                     i_attn_v += 1;
                 }
-                ty = GgmlType::Q8_0;
+                ty = if is_iq2 { GgmlType::Q4_K } else { GgmlType::Q8_0 };
             } else if n_expert == 8 && c == Category::AttnOut {
                 // the 8-expert list; the other types (Q3_K_L, Q2_K_S, Q5_K_*, ...) keep the base type
                 if matches!(
@@ -358,6 +376,10 @@ pub(super) fn plan_overridden_filtered(
                         | QuantType::Q3KM
                         | QuantType::Q4KS
                         | QuantType::Q4KM
+                        | QuantType::IQ2XXS
+                        | QuantType::IQ2XS
+                        | QuantType::IQ2S
+                        | QuantType::IQ2M
                         | QuantType::IQ3XXS
                         | QuantType::IQ3S
                         | QuantType::IQ4NL
@@ -449,6 +471,9 @@ pub(super) fn plan_overridden_filtered(
                         }
                         i_ffn_down += 1;
                     }
+                    (QuantType::IQ3XXS, Category::AttnQ | Category::AttnK) => {
+                        ty = GgmlType::IQ2_S;
+                    }
                     (QuantType::IQ3XXS, Category::TokenEmbd | Category::AttnOut) => {
                         ty = GgmlType::IQ3_S;
                     }
@@ -457,6 +482,33 @@ pub(super) fn plan_overridden_filtered(
                             ty = if is_70b { GgmlType::Q5_K } else { GgmlType::Q4_K };
                         }
                         i_attn_v += 1;
+                    }
+                    (QuantType::IQ2XXS | QuantType::IQ2XS, Category::TokenEmbd) => {
+                        ty = GgmlType::Q2_K;
+                    }
+                    (QuantType::IQ2S | QuantType::IQ2M, Category::TokenEmbd | Category::AttnOut) => {
+                        ty = GgmlType::IQ3_S;
+                    }
+                    (QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ2M, Category::AttnV) => {
+                        ty = if n_gqa >= 4 || n_expert >= 4 {
+                            GgmlType::Q4_K
+                        } else if matches!(qt, QuantType::IQ2S | QuantType::IQ2M) {
+                            GgmlType::IQ3_S
+                        } else {
+                            GgmlType::Q2_K
+                        };
+                        i_attn_v += 1;
+                    }
+                    (QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ2M, Category::FfnDown) => {
+                        let (idx, total) = ffn_idx(&t.name, i_ffn_down)?;
+                        if idx < total / 8 {
+                            ty = if matches!(qt, QuantType::IQ2S | QuantType::IQ2M) {
+                                GgmlType::IQ3_S
+                            } else {
+                                GgmlType::Q2_K
+                            };
+                        }
+                        i_ffn_down += 1;
                     }
                     (QuantType::IQ4NL | QuantType::IQ4XS, Category::AttnV) => {
                         if n_gqa >= 4 {

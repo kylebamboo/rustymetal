@@ -11,5 +11,6 @@ mod input_boundaries;
 mod nvfp4;
 mod tq;
 mod imatrix_collect;
+mod iq1_iq2;
 mod overrides;
 mod q2_iq4;

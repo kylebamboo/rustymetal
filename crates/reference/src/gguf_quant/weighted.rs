@@ -81,14 +81,13 @@ pub(super) fn make_qkx3<const N: usize>(x: &[f32], w: &[f32; N], nmax: i32, l_ou
     (scale, -min)
 }
 
-/// GGUF reference `make_qp_quants` for `N` (`8` with `nmax = 63` for Q4_K/Q5_K, `16` with `nmax = 15`
-/// for Q2_K): the weighted codes of sub-block scales (or mins) `v` with weights `w`. Writes the
-/// codes as the C `uint8_t` stores them (low 8 bits), returns the super-block scale.
-pub(super) fn make_qp<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: i32, l_out: &mut [u8; N]) -> f32 {
+/// GGUF reference `make_qp_quants` core: computes `(sumlx, suml2)`, returning `None` when
+/// `max < GROUP_MAX_EPS` (zeroing `l_out`).
+fn make_qp_sums<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: i32, l_out: &mut [u8; N]) -> Option<(f32, f32)> {
     let max = v.iter().fold(0.0f32, |m, &x| cmax(m, x));
     if max < GROUP_MAX_EPS {
         l_out.fill(0);
-        return 0.0;
+        return None;
     }
     let mut iscale = div(nmax as f32, max);
     for j in 0..N {
@@ -156,10 +155,36 @@ pub(super) fn make_qp<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: i32, l_o
             break;
         }
     }
+    Some((sumlx, suml2))
+}
+
+/// GGUF reference `make_qp_quants` for `N` (`8` with `nmax = 63` for Q4_K/Q5_K, `16` with `nmax = 15`
+/// for Q2_K): the weighted codes of sub-block scales (or mins) `v` with weights `w`. Writes the
+/// codes as the C `uint8_t` stores them (low 8 bits), returns the super-block scale.
+pub(super) fn make_qp<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: i32, l_out: &mut [u8; N]) -> f32 {
     // as the GGUF reference: sumlx / suml2 unconditionally. When every coded sub-block has zero weight
     // this is NaN or inf, which `scale16` refuses, as the reference quantiser's row validation does,
     // instead of silently writing a d = 0 block
-    div(sumlx, suml2)
+    match make_qp_sums(v, w, nmax, l_out) {
+        None => 0.0,
+        Some((sumlx, suml2)) => div(sumlx, suml2),
+    }
+}
+
+/// `make_qp_quants` for `IQ2_XXS` (`N = 32`, `nmax = 4`): returns `0.0` when `suml2 <= 0.0`
+/// (matching `libggml-base` 1.3.0 `_make_qp_quants`), and `Err(())` on `NaN` overflow.
+pub(super) fn make_qp_or_zero<const N: usize>(v: &[f32; N], w: &[f32; N], nmax: i32, l_out: &mut [u8; N]) -> Result<f32, ()> {
+    let Some((sumlx, suml2)) = make_qp_sums(v, w, nmax, l_out) else { return Ok(0.0) };
+    if sumlx.is_nan() || suml2.is_nan() {
+        return Err(());
+    }
+    if suml2 > 0.0 {
+        let d = div(sumlx, suml2);
+        if d.is_nan() { return Err(()); }
+        Ok(d)
+    } else {
+        Ok(0.0)
+    }
 }
 
 /// `quantize_row_q4_K_impl` / `quantize_row_q5_K_impl`: with importance weights `qw`, one per

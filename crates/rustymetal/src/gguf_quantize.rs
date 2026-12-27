@@ -1,11 +1,11 @@
 //! Quantise a dense GGUF model (F32/F16/BF16 tensors), or a Hugging Face safetensors directory
 //! converted on the fly ([`HfSource`]), to Q8_0, Q6_K, Q5_K_M/S, Q4_K_M/S, Q3_K_L/M/S,
-//! Q2_K/Q2_K_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0, MXFP4_MOE, NVFP4, TQ1_0 or TQ2_0, optionally with an importance
+//! Q2_K/Q2_K_S, IQ2_XXS/XS/S/M, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q5_1, Q5_0, Q4_1, Q4_0, MXFP4_MOE, NVFP4, TQ1_0 or TQ2_0, optionally with an importance
 //! matrix and per-tensor type overrides.
 //!
 //! The per-row encoder is `reference::gguf_quant` (pinned in `docs/FP_CONTRACT.md`,
-//! `docs/FP_CONTRACT_GGUF_QUANT_EXT.md`, `docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`, and
-//! `docs/FP_CONTRACT_GGUF_QUANT_IQ3.md`). Tensor-type
+//! `docs/FP_CONTRACT_GGUF_QUANT_EXT.md`, `docs/FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md`,
+//! `docs/FP_CONTRACT_GGUF_QUANT_IQ3.md`, and `docs/FP_CONTRACT_GGUF_QUANT_IQ2.md`). Tensor-type
 //! selection ([`plan`] / [`plan_with`] / [`plan_overridden`]) mirrors the reference quantiser,
 //! copies metadata with original type tags, sets `general.file_type`, `general.quantization_version`,
 //! and `quantize.imatrix.*` keys, and writes tensors in [`reference_order`] via
@@ -68,6 +68,22 @@ pub enum QuantType {
     Q5KM,
     /// Every quantisable tensor Q6_K (the reference quantiser's `Q6_K`).
     Q6K,
+    /// Every quantisable tensor IQ2_XXS, no mixing (`--pure ... IQ2_XXS`; requires `--imatrix`).
+    IQ2XXSPure,
+    /// The GGUF reference's IQ2_XXS mix (`ftype = 19`; requires `--imatrix`).
+    IQ2XXS,
+    /// Every quantisable tensor IQ2_XS, no mixing (`--pure ... IQ2_XS`; requires `--imatrix`).
+    IQ2XSPure,
+    /// The GGUF reference's IQ2_XS mix (`ftype = 20`; requires `--imatrix`).
+    IQ2XS,
+    /// The GGUF reference's `--pure ... IQ2_S` (`ftype = 28`, default type `IQ2_XS`; requires `--imatrix`).
+    IQ2SPure,
+    /// The GGUF reference's IQ2_S mix (`ftype = 28`, default type `IQ2_XS`; requires `--imatrix`).
+    IQ2S,
+    /// Every quantisable tensor IQ2_S, no mixing (`--pure ... IQ2_M`, `ftype = 29`; requires `--imatrix`).
+    IQ2MPure,
+    /// The GGUF reference's IQ2_M mix (`ftype = 29`, default type `IQ2_S`; requires `--imatrix`).
+    IQ2M,
     /// Every quantisable tensor IQ3_XXS, no mixing (`--pure ... IQ3_XXS`; requires `--imatrix`).
     IQ3XXSPure,
     /// The GGUF reference's IQ3_XXS mix (`ftype = 23`; requires `--imatrix`).
@@ -128,6 +144,14 @@ impl QuantType {
             "q5_k_s" => Some(QuantType::Q5KS),
             "q5_k" | "q5_k_m" => Some(QuantType::Q5KM),
             "q6_k" => Some(QuantType::Q6K),
+            "iq2_xxs_pure" => Some(QuantType::IQ2XXSPure),
+            "iq2_xxs" => Some(QuantType::IQ2XXS),
+            "iq2_xs_pure" => Some(QuantType::IQ2XSPure),
+            "iq2_xs" => Some(QuantType::IQ2XS),
+            "iq2_s_pure" => Some(QuantType::IQ2SPure),
+            "iq2_s" => Some(QuantType::IQ2S),
+            "iq2_m_pure" => Some(QuantType::IQ2MPure),
+            "iq2_m" => Some(QuantType::IQ2M),
             "iq3_xxs_pure" => Some(QuantType::IQ3XXSPure),
             "iq3_xxs" => Some(QuantType::IQ3XXS),
             "iq3_s_pure" => Some(QuantType::IQ3SPure),
@@ -161,10 +185,14 @@ impl QuantType {
             QuantType::Q5KS => 16,
             QuantType::Q5K | QuantType::Q5KM => 17,
             QuantType::Q6K => 18,
+            QuantType::IQ2XXSPure | QuantType::IQ2XXS => 19,
+            QuantType::IQ2XSPure | QuantType::IQ2XS => 20,
             QuantType::Q2KS => 21,
             QuantType::IQ3XXSPure | QuantType::IQ3XXS => 23,
             QuantType::IQ4NLPure | QuantType::IQ4NL => 25,
             QuantType::IQ3SPure | QuantType::IQ3S => 26,
+            QuantType::IQ2SPure | QuantType::IQ2S => 28,
+            QuantType::IQ2MPure | QuantType::IQ2M => 29,
             QuantType::IQ4XSPure | QuantType::IQ4XS => 30,
         }
     }
@@ -185,6 +213,9 @@ impl QuantType {
             QuantType::Q4K | QuantType::Q4KM | QuantType::Q4KS => GgmlType::Q4_K,
             QuantType::Q5K | QuantType::Q5KS | QuantType::Q5KM => GgmlType::Q5_K,
             QuantType::Q6K => GgmlType::Q6_K,
+            QuantType::IQ2XXSPure | QuantType::IQ2XXS => GgmlType::IQ2_XXS,
+            QuantType::IQ2XSPure | QuantType::IQ2XS | QuantType::IQ2SPure | QuantType::IQ2S => GgmlType::IQ2_XS,
+            QuantType::IQ2MPure | QuantType::IQ2M => GgmlType::IQ2_S,
             QuantType::IQ3XXSPure | QuantType::IQ3XXS => GgmlType::IQ3_XXS,
             QuantType::IQ3SPure | QuantType::IQ3S => GgmlType::IQ3_S,
             QuantType::IQ4NLPure | QuantType::IQ4NL => GgmlType::IQ4_NL,
@@ -199,6 +230,10 @@ impl QuantType {
                 | QuantType::Q3K
                 | QuantType::Q4K
                 | QuantType::Q5K
+                | QuantType::IQ2XXSPure
+                | QuantType::IQ2XSPure
+                | QuantType::IQ2SPure
+                | QuantType::IQ2MPure
                 | QuantType::IQ3XXSPure
                 | QuantType::IQ3SPure
                 | QuantType::IQ4NLPure
@@ -218,6 +253,10 @@ impl QuantType {
                 | QuantType::Q4KM
                 | QuantType::Q5KS
                 | QuantType::Q5KM
+                | QuantType::IQ2XXS
+                | QuantType::IQ2XS
+                | QuantType::IQ2S
+                | QuantType::IQ2M
                 | QuantType::IQ3XXS
                 | QuantType::IQ3S
                 | QuantType::IQ4NL
@@ -370,6 +409,9 @@ fn encode_rows(
         GgmlType::IQ4_XS => GgufFormat::IQ4XS,
         GgmlType::IQ3_XXS => GgufFormat::IQ3XXS,
         GgmlType::IQ3_S => GgufFormat::IQ3S,
+        GgmlType::IQ2_XXS => GgufFormat::IQ2XXS,
+        GgmlType::IQ2_XS => GgufFormat::IQ2XS,
+        GgmlType::IQ2_S => GgufFormat::IQ2S,
         GgmlType::MXFP4 => GgufFormat::MXFP4,
         GgmlType::Q1_0 => GgufFormat::Q1_0,
         GgmlType::Q2_0 => GgufFormat::Q2_0,
@@ -427,6 +469,7 @@ fn uses_imatrix(ty: GgmlType) -> bool {
     matches!(
         ty, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
             | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q4_1
+            | GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ2_S
             | GgmlType::IQ3_XXS | GgmlType::IQ3_S
             | GgmlType::IQ4_NL | GgmlType::IQ4_XS
     )
@@ -577,138 +620,4 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::plan::{Category, category, layer_of, n_dims, use_more_bits};
-
-    #[test]
-    fn use_more_bits_matches_gguf_reference() {
-        let got: Vec<usize> = (0..28).filter(|&i| use_more_bits(i, 28)).collect();
-        assert_eq!(got, [0, 1, 2, 5, 8, 11, 14, 17, 20, 23, 24, 25, 26, 27]);
-        assert_eq!((0..8).filter(|&i| use_more_bits(i, 8)).collect::<Vec<_>>(), [0, 3, 6, 7]);
-    }
-
-    #[test]
-    fn categories_and_layers() {
-        assert_eq!(category("blk.3.attn_v.weight"), Category::AttnV);
-        assert_eq!(category("blk.3.ffn_down.weight"), Category::FfnDown);
-        assert_eq!(category("blk.3.ffn_gate.weight"), Category::Other);
-        assert_eq!(category("output.weight"), Category::Output);
-        assert_eq!(category("token_embd.weight"), Category::TokenEmbd);
-        assert_eq!(layer_of("blk.12.attn_q.weight"), 12);
-        assert_eq!(layer_of("output_norm.weight"), -1);
-        assert_eq!(n_dims(&[1024, 1]), 1);
-        assert_eq!(n_dims(&[1024, 3, 1]), 2);
-    }
-
-    #[test]
-    fn deepseek41_plan_exclusions_and_attn_output_a_category() {
-        use super::{QuantSource, QuantType, plan};
-        use crate::gguf::{GgmlType, TensorInfo, Value};
-        use crate::{Error, Result};
-        use std::path::PathBuf;
-
-        struct MemSource {
-            md: Vec<(String, Value)>,
-            tensors: Vec<TensorInfo>,
-        }
-        impl QuantSource for MemSource {
-            fn metadata(&self) -> &[(String, Value)] {
-                &self.md
-            }
-            fn tensors(&self) -> &[TensorInfo] {
-                &self.tensors
-            }
-            fn tensor_bytes(&self, _i: usize) -> Result<Vec<u8>> {
-                Ok(Vec::new())
-            }
-            fn input_files(&self) -> Vec<PathBuf> {
-                Vec::new()
-            }
-        }
-
-        assert_eq!(category("blk.0.attn_output_a.weight"), Category::AttnOut);
-        assert_eq!(category("blk.0.attn_output_b.weight"), Category::Other);
-
-        let ti = |name: &str, ty: GgmlType, dims: &[usize]| TensorInfo {
-            name: name.into(),
-            ty,
-            dims: dims.to_vec(),
-            offset: 0,
-            nbytes: 0,
-        };
-        let excluded_names = [
-            "blk.1.engram_gate.weight",
-            "blk.14.engram_kv_b.weight",
-            "blk.1.engram_hc_scale.weight",
-            "blk.2.indexer_compressor_ape.weight",
-            "blk.0.indexer.q_proj.weight",
-            "blk.0.indexer.k_proj.weight",
-            "blk.0.hc_attn_fn.weight",
-            "blk.0.hc_attn_base.weight",
-            "blk.0.hc_attn_scale.weight",
-            "blk.0.hc_ffn_fn.weight",
-            "blk.0.hc_ffn_base.weight",
-            "blk.0.hc_ffn_scale.weight",
-            "output_hc_fn.weight",
-            "output_hc_base.weight",
-            "output_hc_scale.weight",
-        ];
-        let mut tensors: Vec<TensorInfo> = excluded_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| ti(n, if i % 2 == 0 { GgmlType::F32 } else { GgmlType::BF16 }, &[256, 4]))
-            .collect();
-        let q_base = tensors.len();
-        tensors.extend([
-            ti("blk.0.attn_output_a.weight", GgmlType::BF16, &[512, 128, 8]),
-            ti("blk.0.attn_output_b.weight", GgmlType::BF16, &[256, 512, 8]),
-            ti("blk.1.engram_kv.weight", GgmlType::BF16, &[256, 256]),
-            ti("blk.0.indexer_compressor_kv.weight", GgmlType::BF16, &[256, 256]),
-            ti("blk.0.hc_attn_down.weight", GgmlType::BF16, &[256, 64]),
-            ti("blk.0.hc_attn_up.weight", GgmlType::BF16, &[256, 256]),
-        ]);
-
-        // Under K-mix (`Q3KM` on a K_MIX_ARCHS entry), `attn_output_a.weight` maps to `AttnOut`
-        // (`Q4_K`), `attn_output_b.weight` maps to `Other` (`Q3_K`), and every excluded tensor
-        // preserves its input float `GgmlType`.
-        let llama_src = MemSource {
-            md: vec![
-                ("general.architecture".into(), Value::String("llama".into())),
-                ("llama.block_count".into(), Value::U32(16)),
-                ("llama.attention.head_count".into(), Value::U32(8)),
-            ],
-            tensors: tensors.clone(),
-        };
-        let planned = plan(&llama_src, QuantType::Q3KM).unwrap();
-        for (i, orig) in tensors[..q_base].iter().enumerate() {
-            assert_eq!(planned[i], orig.ty, "{} must be excluded from quantisation", orig.name);
-        }
-        assert_eq!(planned[q_base], GgmlType::Q4_K, "attn_output_a.weight -> AttnOut -> Q4_K");
-        assert_eq!(planned[q_base + 1], GgmlType::Q3_K, "attn_output_b.weight -> Other -> Q3_K");
-        for i in (q_base + 2)..tensors.len() {
-            assert_eq!(planned[i], GgmlType::Q3_K, "{} must remain quantisable", tensors[i].name);
-        }
-
-        // `deepseek41` stays OUT of `K_MIX_ARCHS`: K-mix refuses `deepseek41`, while pure quant succeeds.
-        let ds_src = MemSource {
-            md: vec![
-                ("general.architecture".into(), Value::String("deepseek41".into())),
-                ("deepseek41.block_count".into(), Value::U32(40)),
-            ],
-            tensors: tensors.clone(),
-        };
-        match plan(&ds_src, QuantType::Q4KM) {
-            Err(Error::Unsupported(msg)) => {
-                assert!(msg.contains("not \"deepseek41\""), "unexpected K-mix refusal: {msg}");
-            }
-            other => panic!("expected Unsupported for deepseek41 K-mix, got {other:?}"),
-        }
-        let pure = plan(&ds_src, QuantType::Q8_0).unwrap();
-        for (i, orig) in tensors[..q_base].iter().enumerate() {
-            assert_eq!(pure[i], orig.ty, "{} must stay unquantised on deepseek41", orig.name);
-        }
-        for i in q_base..tensors.len() {
-            assert_eq!(pure[i], GgmlType::Q8_0, "{} must quantise under pure Q8_0", tensors[i].name);
-        }
-    }
-}
+mod tests;
