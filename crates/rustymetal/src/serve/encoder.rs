@@ -99,6 +99,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
         (!cfg.arch_sampling_defaults, "--no-arch-sampling-defaults"),
         (!cfg.sampling_defaults.is_empty(), "sampling default options (--temp/--top-p/--top-k/--min-p/--presence-penalty)"),
         (cfg.paged_kv, "--paged-kv"),
+        (cfg.persist.kv_spill.enabled() || cfg.persist.kv_spill.explicit, "KV spill options (--kv-spill-*)"),
         (cfg.loop_passes.is_some(), "--loop-passes"),
         (kv.window.is_some() || kv.sinks != 0 || kv.quant.is_some() || kv.store_dtype.is_some() || kv.dyadic_sparse.is_some(), "KV cache options (--kv-*)"),
     ] {

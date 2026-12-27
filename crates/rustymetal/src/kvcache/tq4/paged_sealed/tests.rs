@@ -112,7 +112,7 @@ fn paged_sealed_batch_retry_keeps_original_raw_tails() -> Result<()> {
     let mut refs = [&mut a, &mut b];
     let mut tx = pool.begin_batch_append(&mut refs, &[41; 2])?;
     let pre = [(next.clone(), next.clone()), (first.clone(), next.clone())];
-    let err = tx.write_and_attend_pre_rope(0, &[good; 2], Some(&pre), 0.125, AttnImpl::Exact, ExecMode::Fast)
+    let err = tx.write_and_attend_pre_rope(0, &[good; 2], Some(&pre), 0.125, AttnImpl::Exact, ExecMode::Fast, None, None)
         .expect_err("second slot has an invalid pre-RoPE query");
     assert!(matches!(err, crate::Error::InvalidArgument(m) if m == "paged sealed KV pre-RoPE tensor shape or device mismatch"));
     let out = tx.write_and_attend_layer(0, &[good; 2], 0.125, AttnImpl::Exact, ExecMode::Fast)?;
@@ -167,7 +167,7 @@ fn paged_sealed_sparse_matches_contiguous_with_same_selected_page() -> Result<()
     let pre = (prefill_q.clone(), raw_k.clone());
     let (mut raw, fresh) = pool.write(0, &RawLayer::default(), &table, 0,
         SlotQkv { q: &prefill_q, k: &raw_k, v: &raw_v }, Some(&pre), Dtype::F16)?;
-    let prefill = pool.attend(0, &mut raw, fresh.as_ref(), &table, 0, &prefill_q, Some(&pre.0), 0.125)?;
+    let prefill = pool.attend(0, &mut raw, fresh.as_ref(), &table, 0, &prefill_q, Some(&pre.0), 0.125, false, None)?;
     let mut roots = vec![&prefill];
     roots.extend(pool.arrays());
     roots.extend(raw.arrays());
@@ -177,7 +177,7 @@ fn paged_sealed_sparse_matches_contiguous_with_same_selected_page() -> Result<()
     let pre = (q.clone(), raw_k.clone());
     let (mut next, fresh) = pool.write(0, &raw, &table, seed, SlotQkv { q: &q, k: &raw_k, v: &raw_v },
         Some(&pre), Dtype::F16)?;
-    let got = pool.attend(0, &mut next, fresh.as_ref(), &table, seed, &q, Some(&pre.0), 0.125)?;
+    let got = pool.attend(0, &mut next, fresh.as_ref(), &table, seed, &q, Some(&pre.0), 0.125, false, None)?;
     let error = reference::check::max_abs_diff(&expected.to_vec()?, &got.to_vec()?);
     assert!(error <= 1e-4, "same selected block sparse error {error}");
     Ok(())
@@ -523,14 +523,14 @@ fn paged_sparse_yarn_summary_matches_direct_remaining_rows() -> Result<()> {
             let pref = (prefill_q.clone(), pre_keys.clone());
             let (mut raw, fresh) = pool.write(0, &RawLayer::default(), &table, 0,
                 SlotQkv { q: &prefill_q, k: &keys, v: &v }, Some(&pref), Dtype::F16)?;
-            let _ = pool.attend(0, &mut raw, fresh.as_ref(), &table, 0, &prefill_q, Some(&pref.0), scale)?;
+            let _ = pool.attend(0, &mut raw, fresh.as_ref(), &table, 0, &prefill_q, Some(&pref.0), scale, false, None)?;
             assert!(raw.forest.is_none(), "prefill must not build a forest");
             let mut roots: Vec<_> = pool.arrays().collect();
             roots.extend(raw.arrays());
             crate::eval(&roots)?;
             let pre = (q.clone(), zero.clone());
             let (mut next, fresh) = pool.write(0, &raw, &table, offset, SlotQkv { q: &q, k: &zero, v: &zero }, Some(&pre), Dtype::F16)?;
-            let got = pool.attend(0, &mut next, fresh.as_ref(), &table, offset, &q, Some(&pre.0), scale)?.to_vec()?;
+            let got = pool.attend(0, &mut next, fresh.as_ref(), &table, offset, &q, Some(&pre.0), scale, false, None)?.to_vec()?;
             let delta = match mode {
                 DyadicDeltaMode::Off => 0.0,
                 DyadicDeltaMode::DiagClamped => (0.5 * scale * scale * (0..2).map(|c| qr[c] * qr[c] * moment.key_m2[c] / kept as f32)
@@ -610,47 +610,46 @@ fn paged_dyadic_metal_lru_route_matches_cpu_and_emits_deferred_prefetch() -> Res
             lru.insert_resident(pid);
         }
         let bitmap = lru.residency_bitmap(256);
-        let lambda = [lru.lambda()];
         let z_scores: Vec<f32> = page_ids.iter().map(|&pid| {
             let key = &sketches[pid as usize * words..(pid as usize + 1) * words];
             let best = (0..gqa).map(|g| xor_popcount(&queries[g * words..(g + 1) * words], key)).min().unwrap_or(dim);
             scale_free_z(dim, best as u32)
         }).collect();
-        let cpu_dec = lru.select_step(&page_ids, &z_scores, k)?;
-
         let q = ctx.buffer(&queries)?;
         let s = ctx.buffer(&sketches)?;
         let table = ctx.buffer(&page_ids)?;
         let scratch = ctx.buffer(&vec![0u32; 2 * heads * blocks])?;
         let bm_buf = ctx.buffer(&bitmap)?;
-        let lam_buf = ctx.buffer(&lambda)?;
         let out_sel = ctx.buffer(&vec![u32::MAX; heads * k])?;
         let out_def = ctx.buffer(&vec![u32::MAX; heads * kappa])?;
         let params = [dim, blocks, k, gqa, heads, kappa, 3, 0].map(|n| n as u32);
         let pbytes: Vec<u8> = params.into_iter().flat_map(u32::to_ne_bytes).collect();
-        let cb = ctx.queue.command_buffer()?;
-        let enc = cb.compute_encoder()?;
-        enc.set_pipeline(&score);
-        for (i, buf) in [&q, &s, &table, &scratch].into_iter().enumerate() { enc.set_buffer(i, buf, 0); }
-        enc.set_bytes(4, &pbytes);
-        enc.set_buffer(5, &bm_buf, 0);
-        enc.set_buffer(6, &lam_buf, 0);
-        enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
-        enc.set_pipeline(&route_pipeline);
-        enc.set_buffer(0, &scratch, 0);
-        enc.set_buffer(1, &out_sel, 0);
-        enc.set_bytes(2, &pbytes);
-        enc.set_buffer(3, &out_def, 0);
-        enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
-        enc.end_encoding();
-        cb.commit_and_wait()?;
-        let (mut got_sel, mut got_def) = (vec![0u32; k], vec![0u32; kappa]);
-        out_sel.read(0, &mut got_sel)?;
-        out_def.read(0, &mut got_def)?;
-        assert_eq!(got_sel, cpu_dec.selected, "LRU Metal vs CPU selected mismatch at d={dim}");
-        for &d_blk in got_def.iter().filter(|&&b| b != u32::MAX) {
-            assert!(!got_sel.contains(&d_blk), "deferred block {d_blk} must not be in selected");
-            assert!(!lru.is_resident(page_ids[d_blk as usize]), "deferred block {d_blk} must be non-resident");
+        for pi_val in [0.0f32, 0.5, 4.0, 16.0] {
+            lru.set_pi(pi_val);
+            let cpu_dec = lru.select_step(&page_ids, &z_scores, k)?;
+            let lam_buf = ctx.buffer(&[lru.lambda()])?;
+            let cb = ctx.queue.command_buffer()?;
+            let enc = cb.compute_encoder()?;
+            enc.set_pipeline(&score);
+            for (i, buf) in [&q, &s, &table, &scratch].into_iter().enumerate() { enc.set_buffer(i, buf, 0); }
+            enc.set_bytes(4, &pbytes);
+            enc.set_buffer(5, &bm_buf, 0);
+            enc.set_buffer(6, &lam_buf, 0);
+            enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
+            enc.set_pipeline(&route_pipeline);
+            enc.set_buffer(0, &scratch, 0);
+            enc.set_buffer(1, &out_sel, 0);
+            enc.set_bytes(2, &pbytes);
+            enc.set_buffer(3, &out_def, 0);
+            enc.dispatch_threadgroups(MTLSize::x(heads), MTLSize::x(128));
+            enc.end_encoding();
+            cb.commit_and_wait()?;
+            let (mut got_sel, mut got_def) = (vec![0u32; k], vec![0u32; kappa]);
+            out_sel.read(0, &mut got_sel)?;
+            out_def.read(0, &mut got_def)?;
+            assert_eq!(got_sel, cpu_dec.selected, "LRU Metal vs CPU selected mismatch at d={dim}, pi={pi_val}");
+            let got_def_pids: Vec<u32> = got_def.iter().copied().filter(|&b| b != u32::MAX).map(|b| page_ids[b as usize]).collect();
+            assert_eq!(got_def_pids, cpu_dec.deferred_prefetch, "LRU Metal vs CPU deferred mismatch at d={dim}, pi={pi_val}");
         }
     }
     Ok(())
@@ -658,27 +657,85 @@ fn paged_dyadic_metal_lru_route_matches_cpu_and_emits_deferred_prefetch() -> Res
 
 #[test]
 fn paged_sealed_v_width_2b_page_flag_decodes_without_spills() -> Result<()> {
+    use reference::fp::CANONICAL_NAN_F16;
+    use reference::tq4::CodeWidth;
     let ctx = Context::new()?;
     let lib = ctx.compile_domain_for("t1_tq4_paged_sealed_attend_d64_f16")?;
-    for name in [
-        "t1_tq4_paged_sealed_attend_d64_f16", "t1_tq4_paged_sealed_attend_d128_bf16",
-        "t1_tq4_paged_sealed_attend_d256_f32_kvf16", "t1_tq4_paged_sealed_attend_d512_f16",
-        "t1_tq4_paged_sealed_sparse_d128_f16", "t1_tq4_paged_sealed_sparse_d256_f32_kvf16",
-    ] {
-        let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(name)?)?;
-        assert!(!flags.register_spill && !flags.thread_invariant_register_spill, "{name} spilled: {flags:?}");
+    for family in ["attend", "sparse"] {
+        for d in [64usize, 128, 256, 512] {
+            for dt in ["f16", "bf16", "f32_kvf16", "f32_kvbf16"] {
+                let name = format!("t1_tq4_paged_sealed_{family}_d{d}_{dt}");
+                let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+                assert!(!flags.register_spill && !flags.thread_invariant_register_spill, "{name} spilled: {flags:?}");
+            }
+        }
     }
+    let mut rng = Rng::new(4242);
+    let q_init = rng_rows(&mut rng, 1, 80, 64, Dtype::F16)?;
+    let k_init = rng_rows(&mut rng, 1, 80, 64, Dtype::F16)?;
+    let v_init = rng_rows(&mut rng, 1, 80, 64, Dtype::F16)?;
+    let q_dec = rng_rows(&mut rng, 1, 1, 64, Dtype::F16)?;
+    let k_dec = rng_rows(&mut rng, 1, 1, 64, Dtype::F16)?;
+    let v_dec = rng_rows(&mut rng, 1, 1, 64, Dtype::F16)?;
+
+    // Native TqK4V2 pool produces the exact 2-bit V ground truth and 2-bit payload.
+    let mut pool_2b = PagedKvPool::new_with_config(1, 4, 1, 64, 64, Dtype::F16, Device::Gpu, Some(KvQuant::TqK4V2), false)?;
+    assert_eq!(pool_2b.sealed_page_flags(), Some((false, true)));
+    assert!(pool_2b.sealed_page_v_width_2b(0, 0));
+    let mut seq_ref = pool_2b.new_seq();
+    let _ = append(&mut pool_2b, &mut seq_ref, &q_init, &k_init, &v_init)?;
+    let pid_ref = seq_ref.blocks()[0];
+    let raw_2b = pool_2b.extract_sealed_page(0, pid_ref)?;
+    let mut bytes_2b = Vec::new();
+    bytes_2b.extend_from_slice(&raw_2b.k_plane);
+    for &w in &raw_2b.v_qs { bytes_2b.extend_from_slice(&w.to_le_bytes()); }
+    for &m in &raw_2b.v_meta { bytes_2b.extend_from_slice(&m.to_le_bytes()); }
+    for &m in &raw_2b.v_mean { bytes_2b.extend_from_slice(&m.to_le_bytes()); }
+    let expected_2b_bits = append(&mut pool_2b, &mut seq_ref, &q_dec, &k_dec, &v_dec)?.to_bits()?;
+
+    // SealedTq4 pool: seal 4-bit page 0, upload 2-bit V into pid0 via strided 4-of-8 scatter,
+    // verify 0-ULP parity with native TqK4V2 (non-zero, differs from 4-bit), then verify NaN poison,
+    // then recycle pid0 and re-seal 4-bit verifying PAGE_FLAG_V_WIDTH_2B clears and restores 4-bit parity.
     let mut pool = PagedKvPool::new_with_config(1, 4, 1, 64, 64, Dtype::F16, Device::Gpu, Some(KvQuant::SealedTq4), false)?;
     assert_eq!(pool.sealed_page_flags(), Some((false, false)));
     assert!(!pool.sealed_page_v_width_2b(0, 0));
-    pool.set_sealed_page_v_width_2b(0, 0, true)?;
-    assert!(pool.sealed_page_v_width_2b(0, 0));
     let mut seq = pool.new_seq();
-    let q = zeros([1, 1, 82, 64], Dtype::F16)?;
-    let out1 = append(&mut pool, &mut seq, &q, &q, &q)?.to_bits()?;
-    let mut seq2 = seq.fork_prefix(80)?;
-    let q1 = zeros([1, 1, 2, 64], Dtype::F16)?;
-    let out2 = append(&mut pool, &mut seq2, &q1, &q1, &q1)?.to_bits()?;
-    assert_eq!(&out1[80 * 64..], &out2[..]);
+    let _ = append(&mut pool, &mut seq, &q_init, &k_init, &v_init)?;
+    let pid0 = seq.blocks()[0];
+    let mut seq_4b = seq.fork_prefix(80)?;
+    let out_4b_bits = append(&mut pool, &mut seq_4b, &q_dec, &k_dec, &v_dec)?.to_bits()?;
+    drop(seq_4b);
+
+    pool.upload_sealed_page(0, pid0, CodeWidth::Two, &bytes_2b)?;
+    pool.flush_sealed_page_flags()?;
+    assert!(pool.sealed_page_v_width_2b(0, pid0));
+    let mut seq_2b = seq.fork_prefix(80)?;
+    let got_2b_bits = append(&mut pool, &mut seq_2b, &q_dec, &k_dec, &v_dec)?.to_bits()?;
+    assert_eq!(got_2b_bits, expected_2b_bits, "v_width_2b page flag must match native TqK4V2 at 0-ULP");
+    assert_ne!(got_2b_bits, out_4b_bits, "non-zero 2-bit V decode must differ from 4-bit decode");
+    drop(seq_2b);
+
+    // Inject 0x0000 zero-block and CANONICAL_NAN_F16 poison into v_meta and verify NaN propagation.
+    let mut poisoned = raw_2b.clone();
+    poisoned.v_meta[0] = 0x0000;
+    poisoned.v_meta[1] = CANONICAL_NAN_F16;
+    let mut pbytes = Vec::new();
+    pbytes.extend_from_slice(&poisoned.k_plane);
+    for &w in &poisoned.v_qs { pbytes.extend_from_slice(&w.to_le_bytes()); }
+    for &m in &poisoned.v_meta { pbytes.extend_from_slice(&m.to_le_bytes()); }
+    for &m in &poisoned.v_mean { pbytes.extend_from_slice(&m.to_le_bytes()); }
+    pool.upload_sealed_page(0, pid0, CodeWidth::Two, &pbytes)?;
+    let mut seq_nan = seq.fork_prefix(80)?;
+    let nan_out = append(&mut pool, &mut seq_nan, &q_dec, &k_dec, &v_dec)?.to_vec()?;
+    assert!(nan_out.iter().any(|x| x.is_nan()), "CANONICAL_NAN_F16 in transcoded v_meta must poison output");
+    drop((seq_nan, seq));
+
+    // Recycle pid0 and re-seal fresh 4-bit K/V: PAGE_FLAG_V_WIDTH_2B must clear and match out_4b_bits!
+    let mut seq_re = pool.new_seq();
+    let _ = append(&mut pool, &mut seq_re, &q_init, &k_init, &v_init)?;
+    assert_eq!(seq_re.blocks()[0], pid0, "recycled physical page 0 must be reallocated");
+    assert!(!pool.sealed_page_v_width_2b(0, pid0), "re-sealing 4-bit page must clear PAGE_FLAG_V_WIDTH_2B");
+    let out_re_bits = append(&mut pool, &mut seq_re, &q_dec, &k_dec, &v_dec)?.to_bits()?;
+    assert_eq!(out_re_bits, out_4b_bits, "re-sealed 4-bit recycled page must match original 4-bit output at 0-ULP");
     Ok(())
 }

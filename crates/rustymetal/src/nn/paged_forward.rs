@@ -109,6 +109,19 @@ impl LlamaModel {
         slot_tokens: &[&[u32]],
         all_rows_per_slot: &[bool],
     ) -> Result<Vec<Array>> {
+        self.forward_batch_tokens_paged_with_opts(pool, seqs, slot_tokens, all_rows_per_slot, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_batch_tokens_paged_with_opts(
+        &self,
+        pool: &mut PagedKvPool,
+        seqs: &mut [&mut PagedSeq],
+        slot_tokens: &[&[u32]],
+        all_rows_per_slot: &[bool],
+        bypass_sparse: Option<&[bool]>,
+        spill_routes: Option<&[Vec<Option<crate::kvcache::pool::PagedSpillRouteLayer>>]>,
+    ) -> Result<Vec<Array>> {
         self.check_paged_forward_eligible(pool)?;
         let b = slot_tokens.len();
         if b == 0 || b != seqs.len() || b != all_rows_per_slot.len() {
@@ -241,7 +254,7 @@ impl LlamaModel {
                 owned_qkv.iter().map(|(q, k, v)| SlotQkv { q, k, v }).collect();
             let slot_outs =
                 tx.write_and_attend_pre_rope(i, &slot_qkv, sparse_paged.then_some(pre_rope.as_slice()),
-                    scale, self.attn_impl, self.exec_mode)?;
+                    scale, self.attn_impl, self.exec_mode, bypass_sparse, spill_routes)?;
 
             let o = if b == 1 {
                 slot_outs[0]

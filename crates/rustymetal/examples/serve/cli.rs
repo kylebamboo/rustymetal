@@ -190,9 +190,6 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
         "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
         "--profile" => Explicit::PROFILE,
         "--paged-kv" => Explicit::PAGED_KV,
-        "--kv-spill-dir" | "--kv-gpu-pages" | "--kv-spill-kappa"
-        | "--spill-deterministic" | "--no-spill-deterministic"
-        | "--kv-spill-transcode-v2b" | "--no-kv-spill-transcode-v2b" => Explicit::KV_SPILL,
         _ => return None,
     })
 }

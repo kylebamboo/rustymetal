@@ -6,7 +6,7 @@ use crate::tokenizer::Tokenizer;
 use super::chat::{ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults};
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
-use super::http::{HttpRequest, begin_sse, begin_sse_with_headers, write_json, write_json_with_headers, write_sse_data};
+use super::http::{HttpRequest, begin_sse_with_headers, write_json_with_headers, write_sse_data};
 use super::params::parse_gen_opts;
 use super::sampling::SamplingContext;
 use std::net::TcpStream;
@@ -155,18 +155,30 @@ pub(super) fn handle_chat_completions(
 
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
-            cancelled.store(true, Ordering::Relaxed);
-            return Ok(());
-        }
+        let delay_sse = sched.persist().kv_spill.enabled() || sched.persist().context_shift;
         let init_chunk = format!(
             "{{\"id\":{id_q},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}"
         );
-        if write_sse_data(stream, &init_chunk).is_err() {
+        let mut sse_started = false;
+        let start_sse = |stream: &mut TcpStream, hdr: &str, spill: Option<&str>, started: &mut bool| -> bool {
+            if *started { return true; }
+            if begin_sse_with_headers(stream, Some(hdr), spill).is_err() || write_sse_data(stream, &init_chunk).is_err() {
+                return false;
+            }
+            *started = true;
+            true
+        };
+        if !delay_sse && !start_sse(stream, &admission.header(), spill_state.header().as_deref(), &mut sse_started) {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
         while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
+            if !matches!(ev, JobEvent::Admitted { .. })
+                && !start_sse(stream, &admission.header(), spill_state.header().as_deref(), &mut sse_started)
+            {
+                cancelled.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
             match ev {
                 JobEvent::Admitted { .. } => {}
                 JobEvent::Delta { reasoning, content, tool_calls, logprobs: lps } => {
@@ -322,9 +334,23 @@ pub(super) fn handle_raw_completions(
     if tokens.is_empty() {
         return Err((400, "invalid_request_error", "\"prompt\" encoded to 0 tokens".into()));
     }
+    let n_prompt = tokens.len();
+    let spill_state = Arc::new(super::ctx_shift::RequestSpillState::default());
     let tokens = super::ctx_shift::fit_prompt(tokens, sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
     })?;
+    if tokens.len() < n_prompt {
+        let blk = crate::kvcache::tq4::paged_sealed::PAGE_TOKENS;
+        let dropped = n_prompt - tokens.len();
+        spill_state.record(super::ctx_shift::SpillTelemetry {
+            reason: "ctx_shift",
+            mass: dropped as f32 / n_prompt.max(1) as f32,
+            churn: dropped.div_ceil(blk) as u32,
+            top_k: tokens.len().div_ceil(blk),
+            total_blocks: n_prompt.div_ceil(blk),
+        });
+        sched.metrics.record_kv_spill_event();
+    }
     if let Some(cp) = opts.cache_prefix_tokens
         && cp >= tokens.len()
     {
@@ -341,10 +367,12 @@ pub(super) fn handle_raw_completions(
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let (tx, rx) = mpsc::channel();
+    let mut cache = GenerationCache::lane_only(req, &root);
+    cache.kv_spill = Some(Arc::clone(&spill_state));
 
     sched
         .try_enqueue(GenerationJob {
-            cache: GenerationCache::lane_only(req, &root),
+            cache,
             req_id,
             prompt_tokens: tokens,
             system_prefix_len: 0,
@@ -372,14 +400,27 @@ pub(super) fn handle_raw_completions(
 
     let model_q = json_quote(&sched.alias);
     let id_q = json_quote(&cmpl_id);
+    let mut admission = AdmissionEvents::wait(&rx, opts.stream);
 
     if opts.stream {
-        if begin_sse(stream).is_err() {
-            cancelled.store(true, Ordering::Relaxed);
-            return Ok(());
+        let delay_sse = sched.persist().kv_spill.enabled() || sched.persist().context_shift;
+        let mut sse_started = false;
+        if !delay_sse {
+            if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
+                cancelled.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            sse_started = true;
         }
         let mut text_offset = 0usize;
-        while let Ok(ev) = rx.recv() {
+        while let Ok(ev) = admission.recv(&rx) {
+            if !matches!(ev, JobEvent::Admitted { .. }) && !sse_started {
+                if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+                sse_started = true;
+            }
             match ev {
                 JobEvent::Admitted { .. } => {}
                 JobEvent::Delta { content, logprobs: lps, .. } if !content.is_empty() || !lps.is_empty() => {
@@ -423,7 +464,7 @@ pub(super) fn handle_raw_completions(
     } else {
         let mut text_out = String::new();
         let mut all_lps = Vec::new();
-        while let Ok(ev) = rx.recv() {
+        while let Ok(ev) = admission.recv(&rx) {
             match ev {
                 JobEvent::Admitted { .. } => {}
                 JobEvent::Delta { content, logprobs: lps, .. } => {
@@ -438,7 +479,7 @@ pub(super) fn handle_raw_completions(
                         json_quote(finish_reason),
                         prompt_tokens + completion_tokens
                     );
-                    let _ = write_json(stream, 200, &body);
+                    let _ = write_json_with_headers(stream, 200, &body, Some(&admission.header()), spill_state.header().as_deref());
                     return Ok(());
                 }
                 JobEvent::Error { code, message } => {

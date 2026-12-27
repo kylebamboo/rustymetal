@@ -56,6 +56,7 @@ const CONSUMED_KEYS: &[&str] = &[
     "n_predict",
     "response_format",
     "stream_options",
+    "kv_spill_escalate_exact",
 ];
 
 /// Text of a `reasoning` input item (`content[].text`, falling back to `summary[].text`).
@@ -371,9 +372,14 @@ pub(super) fn handle_responses(
         return Err((400, "context_length_exceeded", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
     let spill_state = Arc::new(super::ctx_shift::RequestSpillState::default());
-    let escalate_exact = root.get("kv_spill_escalate_exact").and_then(Json::as_bool) == Some(true)
-        && linked.previous.is_some();
-    let exact_prompt_tokens = enc.tokens.clone();
+    let escalate_req = match root.get("kv_spill_escalate_exact") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err(bad("\"kv_spill_escalate_exact\" must be a boolean")),
+    };
+    let escalate_exact = escalate_req && linked.previous.is_some();
+    let persist = root.get("store").and_then(Json::as_bool) != Some(false);
+    let exact_prompt_tokens = persist.then(|| enc.tokens.clone());
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
         (400, "context_length_exceeded", format!("prompt length ({} tokens) exceeds server ctx_size ({})", t.len(), sched.ctx_size))
     })?;
@@ -420,7 +426,6 @@ pub(super) fn handle_responses(
     let req_id = sched.alloc_req_id();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let response_id = store::response_id()?;
-    let persist = root.get("store").and_then(Json::as_bool) != Some(false);
     let meta = RespMeta::new(&root, &chat_root, response_id.clone(), created, &sched.alias, opts.params.temperature, opts.params.top_p);
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
@@ -436,6 +441,7 @@ pub(super) fn handle_responses(
     let mut cache = GenerationCache::request(req, &chat_root, declared_tools, &mut enc, n_prompt);
     cache.response_anchor = history.as_ref().map(|h| Arc::clone(&h.anchor));
     cache.kv_spill = Some(Arc::clone(&spill_state));
+    cache.escalate_exact = escalate_exact;
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
@@ -467,13 +473,8 @@ pub(super) fn handle_responses(
 
     let mut asm = Assembler::new(meta, opts.stream);
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
-    if opts.stream {
-        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
-            cancelled.store(true, Ordering::Relaxed);
-            return Ok(());
-        }
-        asm.start();
-    }
+    let delay_sse = sched.persist().kv_spill.enabled() || sched.persist().context_shift;
+    let mut sse_started = !opts.stream;
     let flush = |asm: &mut Assembler, stream: &mut TcpStream| -> bool {
         let ok = asm.flush_events(stream).is_ok();
         if !ok {
@@ -481,13 +482,37 @@ pub(super) fn handle_responses(
         }
         ok
     };
-    if !flush(&mut asm, &mut *stream) {
-        return Ok(());
+    if opts.stream && !delay_sse {
+        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
+            cancelled.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        asm.start();
+        if !flush(&mut asm, &mut *stream) {
+            return Ok(());
+        }
+        sse_started = true;
     }
+    let mut gen_text = String::new();
     while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
+        if !matches!(ev, JobEvent::Admitted { .. }) && !sse_started {
+            if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
+                cancelled.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            asm.start();
+            if !flush(&mut asm, &mut *stream) {
+                return Ok(());
+            }
+            sse_started = true;
+        }
         match ev {
             JobEvent::Admitted { .. } => {}
             JobEvent::Delta { reasoning, content, tool_calls, .. } => {
+                if persist {
+                    gen_text.push_str(&reasoning);
+                    gen_text.push_str(&content);
+                }
                 asm.delta(&reasoning, &content, tool_calls);
                 if !flush(&mut asm, &mut *stream) {
                     return Ok(());
@@ -506,12 +531,21 @@ pub(super) fn handle_responses(
                 };
                 let body = asm.finish(finish_reason, &tool_calls, usage);
                 if persist && !cancelled.load(Ordering::Relaxed) {
+                    let full_tokens = spill_state.take_transcript_tokens().or_else(|| {
+                        let mut toks = exact_prompt_tokens?;
+                        if !gen_text.is_empty()
+                            && let Ok(out_toks) = tok.encode(&gen_text, false)
+                        {
+                            toks.extend(out_toks);
+                        }
+                        Some(toks)
+                    });
                     sched.responses.insert_with_tokens(
                         response_id,
                         linked.items,
                         asm.transcript_output(),
                         history,
-                        Some(exact_prompt_tokens),
+                        full_tokens,
                     );
                 }
                 if opts.stream {

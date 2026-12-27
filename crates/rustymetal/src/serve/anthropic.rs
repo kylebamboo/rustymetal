@@ -323,16 +323,24 @@ pub fn handle_messages(
 
     let mut admission = AdmissionEvents::wait(&rx, opts.stream);
     if opts.stream {
-        if begin_sse_with_headers(stream, Some(&admission.header()), spill_state.header().as_deref()).is_err() {
-            cancelled.store(true, Ordering::Relaxed);
-            return Ok(());
-        }
+        let delay_sse = sched.persist().kv_spill.enabled() || sched.persist().context_shift;
         let cached_at_admission = admission.reused_tokens;
         let cache_creation = cache_creation_tokens(admission.cache_enabled, prompt_len, cached_at_admission);
         let msg_start = format!(
             "{{\"type\":\"message_start\",\"message\":{{\"id\":{id_q},\"type\":\"message\",\"role\":\"assistant\",\"model\":{model_q},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{prompt_len},\"cache_read_input_tokens\":{cached_at_admission},\"cache_creation_input_tokens\":{cache_creation},\"output_tokens\":0}}}}}}"
         );
-        if write_anthropic_sse(stream, "message_start", &msg_start).is_err() {
+        let mut sse_started = false;
+        let start_sse = |stream: &mut TcpStream, hdr: &str, spill: Option<&str>, started: &mut bool| -> bool {
+            if *started { return true; }
+            if begin_sse_with_headers(stream, Some(hdr), spill).is_err()
+                || write_anthropic_sse(stream, "message_start", &msg_start).is_err()
+            {
+                return false;
+            }
+            *started = true;
+            true
+        };
+        if !delay_sse && !start_sse(stream, &admission.header(), spill_state.header().as_deref(), &mut sse_started) {
             cancelled.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -361,6 +369,12 @@ pub fn handle_messages(
         };
 
         while let Ok(ev) = admission.recv_with(|| super::tools::stream_delta::recv(&rx, stream, tool_stream, &cancelled)) {
+            if !matches!(ev, JobEvent::Admitted { .. })
+                && !start_sse(stream, &admission.header(), spill_state.header().as_deref(), &mut sse_started)
+            {
+                cancelled.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
             match ev {
                 JobEvent::Admitted { .. } => {}
                 JobEvent::Delta {

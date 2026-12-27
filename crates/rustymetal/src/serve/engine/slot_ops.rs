@@ -71,7 +71,7 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
         SlotOpKind::Erase => {
             let n = slot.cached_tokens.len();
             if slot.cache.is_paged() {
-                crate::serve::paged::reset_paged_slot(slot, Some(ctx.sched));
+                crate::serve::paged::reset_paged_slot(slot, Some(ctx.sched), st.paged.as_mut().and_then(|p| p.spill.as_mut()));
             } else {
                 let fresh = ctx.model.new_cache_with(ctx.kv_cfg).map_err(|e| internal(&e))?;
                 reset_slot(slot, fresh, Some(ctx.sched));

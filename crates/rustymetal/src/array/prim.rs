@@ -199,7 +199,7 @@ pub(crate) enum Prim {
     KvSealedMean,
     KvSealedEncode { layer: u32, is_v: bool, width: reference::tq4::CodeWidth },
     KvSealedAttention(crate::kvcache::tq4::sealed::Attention),
-    PagedSealedAttention([u32; 15]),
+    PagedSealedAttention([u32; 17]),
     PagedDyadicHeader,
     PagedDyadicSign,
     PagedDyadicFold { start_block: u32 },

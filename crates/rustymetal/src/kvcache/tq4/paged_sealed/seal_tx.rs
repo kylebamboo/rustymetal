@@ -95,6 +95,21 @@ pub(crate) struct PackedLayer {
     pub(super) sparse: Option<SparseLayer>,
     pub(crate) page_flags: Vec<u32>,
     pub(super) page_flags_gpu: Array,
+    pub(super) v_width_2b_pages: usize,
+    pub(super) page_flags_dirty: bool,
+}
+
+/// Extracted single `(layer, page_id)` sealed payload ready for host/NVMe spilling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawSealedPage {
+    pub k_plane: Vec<u8>,
+    pub v_qs: Vec<u32>,
+    pub v_meta: Vec<u16>,
+    pub v_mean: Vec<u16>,
+    pub v_width: CodeWidth,
+    pub head_dim: usize,
+    pub heads: usize,
+    pub is_keqv_shared: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -132,8 +147,10 @@ impl SealedPool {
             ])
         };
         let mut packed = Vec::with_capacity(layers);
+        let init_2b = widths.1 == CodeWidth::Two;
+        let init_flag = u32::from(init_2b);
         for _ in 0..layers {
-            let page_flags = vec![0u32; pages];
+            let page_flags = vec![init_flag; pages];
             let page_flags_gpu = Array::from_indices(&page_flags, &[pages], Device::Gpu)?;
             let layer = PackedLayer {
                 k: side(widths.0)?,
@@ -142,6 +159,8 @@ impl SealedPool {
                 sparse: None,
                 page_flags,
                 page_flags_gpu,
+                v_width_2b_pages: if init_2b { pages } else { 0 },
+                page_flags_dirty: false,
             };
             crate::eval(&layer.k.iter().chain(&layer.v).collect::<Vec<_>>())?;
             packed.push(layer);
@@ -160,8 +179,13 @@ impl SealedPool {
         })
     }
 
+    pub(crate) fn set_keqv_shared(&mut self, shared: bool) {
+        self.desc.is_keqv_shared = shared;
+    }
+
     pub(crate) fn arrays(&self) -> impl Iterator<Item = &Array> {
         self.layers.iter().flat_map(|layer| layer.k.iter().chain(&layer.v)
+            .chain(std::iter::once(&layer.page_flags_gpu))
             .chain(layer.sparse.iter().flat_map(SparseLayer::arrays)))
     }
 
@@ -188,25 +212,135 @@ impl SealedPool {
         self.sparse.is_some()
     }
 
+    pub(crate) fn sparse_top_k(&self) -> usize {
+        self.sparse.as_ref().map_or(0, |sp| sp.config.top_k)
+    }
+
     pub(crate) fn set_page_v_width_2b(&mut self, layer: usize, page_id: u32, is_2b: bool) -> Result<()> {
         let l = self.layers.get_mut(layer)
             .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds")))?;
-        let slot = l.page_flags.get_mut(page_id as usize)
-            .ok_or_else(|| Error::InvalidArgument(format!("page_id {page_id} out of bounds")))?;
-        if is_2b {
-            *slot |= super::lru_dual::PAGE_FLAG_V_WIDTH_2B;
-        } else {
-            *slot &= !super::lru_dual::PAGE_FLAG_V_WIDTH_2B;
+        l.set_page_v_width_2b(page_id, is_2b)
+    }
+
+    pub(crate) fn flush_page_flags(&mut self) -> Result<()> {
+        for l in &mut self.layers {
+            l.flush_page_flags()?;
         }
-        l.page_flags_gpu = Array::from_indices(&l.page_flags, &[l.page_flags.len()], Device::Gpu)?;
         Ok(())
     }
 
     pub(crate) fn page_v_width_2b(&self, layer: usize, page_id: u32) -> bool {
-        self.layers
-            .get(layer)
-            .and_then(|l| l.page_flags.get(page_id as usize))
-            .is_some_and(|&f| (f & super::lru_dual::PAGE_FLAG_V_WIDTH_2B) != 0)
+        self.layers.get(layer).is_some_and(|l| l.page_v_width_2b(page_id))
+    }
+
+    pub(crate) fn extract_page(&self, layer: usize, page_id: u32) -> Result<RawSealedPage> {
+        let l = self.layers.get(layer)
+            .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds")))?;
+        let pid = page_id as usize;
+        if pid >= l.page_flags.len() {
+            return Err(Error::InvalidArgument(format!("page_id {page_id} out of bounds")));
+        }
+        let d = self.desc.v_shared_offset;
+        let heads = l.k[0].shape()[1];
+        let kq = l.k[0].try_slice(0, pid, pid + 1)?.to_bits()?;
+        let km = l.k[1].try_slice(0, pid, pid + 1)?.to_bits()?;
+        let kmean = l.k[2].try_slice(0, pid, pid + 1)?.to_bits()?;
+        let mut k_plane = Vec::with_capacity(kq.len() * 4 + km.len() * 2 + kmean.len() * 2);
+        for w in kq { k_plane.extend_from_slice(&w.to_le_bytes()); }
+        for m in km { k_plane.extend_from_slice(&(m as u16).to_le_bytes()); }
+        for m in kmean { k_plane.extend_from_slice(&(m as u16).to_le_bytes()); }
+        let vq_raw = l.v[0].try_slice(0, pid, pid + 1)?.to_bits()?;
+        let vm = l.v[1].try_slice(0, pid, pid + 1)?.to_bits()?;
+        let vmean = l.v[2].try_slice(0, pid, pid + 1)?.to_bits()?;
+        let (v_qs, v_width) = if l.widths[1] == CodeWidth::Four && l.page_v_width_2b(page_id) {
+            let blocks = vm.len();
+            let mut dense = Vec::with_capacity(blocks * 4);
+            for blk in 0..blocks {
+                dense.extend_from_slice(&vq_raw[blk * 8..blk * 8 + 4]);
+            }
+            (dense, CodeWidth::Two)
+        } else {
+            (vq_raw, l.widths[1])
+        };
+        Ok(RawSealedPage {
+            k_plane,
+            v_qs,
+            v_meta: vm.into_iter().map(|x| x as u16).collect(),
+            v_mean: vmean.into_iter().map(|x| x as u16).collect(),
+            v_width,
+            head_dim: d,
+            heads,
+            is_keqv_shared: self.desc.is_keqv_shared,
+        })
+    }
+
+    pub(crate) fn upload_page(&mut self, layer: usize, page_id: u32, v_width: CodeWidth, payload: &[u8]) -> Result<()> {
+        let l = self.layers.get_mut(layer)
+            .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of bounds")))?;
+        if (page_id as usize) >= l.page_flags.len() {
+            return Err(Error::InvalidArgument(format!("page_id {page_id} out of bounds")));
+        }
+        let d = self.desc.v_shared_offset;
+        let h = l.k[0].shape()[1];
+        let (kb, vb_pool, vb_staged) = (l.widths[0] as usize, l.widths[1] as usize, v_width as usize);
+        if vb_staged != vb_pool && !(vb_staged == 2 && vb_pool == 4) {
+            return Err(Error::InvalidArgument("incompatible staged v_width for paged sealed pool".into()));
+        }
+        let kq_n = h * PAGE_TOKENS * (d * kb / 32);
+        let meta_n = h * PAGE_TOKENS * (d / BLOCK);
+        let mean_n = h * d;
+        let vq_staged_n = h * PAGE_TOKENS * (d * vb_staged / 32);
+        let need = kq_n * 4 + meta_n * 2 + mean_n * 2 + vq_staged_n * 4 + meta_n * 2 + mean_n * 2;
+        if payload.len() != need {
+            return Err(Error::InvalidArgument(format!("staged page byte length {} != expected {need}", payload.len())));
+        }
+        let mut cur = 0usize;
+        let take_u32 = |cur: &mut usize, n: usize| -> Vec<u32> {
+            let out: Vec<u32> = payload[*cur..*cur + n * 4].as_chunks::<4>().0.iter()
+                .map(|&c| u32::from_le_bytes(c)).collect();
+            *cur += n * 4;
+            out
+        };
+        let take_u16 = |cur: &mut usize, n: usize| -> Vec<u16> {
+            let out: Vec<u16> = payload[*cur..*cur + n * 2].as_chunks::<2>().0.iter()
+                .map(|&c| u16::from_le_bytes(c)).collect();
+            *cur += n * 2;
+            out
+        };
+        let kq = take_u32(&mut cur, kq_n);
+        let km = take_u16(&mut cur, meta_n);
+        let kmean = take_u16(&mut cur, mean_n);
+        let vq_staged = take_u32(&mut cur, vq_staged_n);
+        let vm = take_u16(&mut cur, meta_n);
+        let vmean = take_u16(&mut cur, mean_n);
+        let vq_gpu = if vb_staged == 2 && vb_pool == 4 {
+            let mut scattered = vec![0u32; meta_n * 8];
+            for blk in 0..meta_n {
+                scattered[blk * 8..blk * 8 + 4].copy_from_slice(&vq_staged[blk * 4..blk * 4 + 4]);
+            }
+            scattered
+        } else {
+            vq_staged
+        };
+        let ids = Array::from_indices(&[page_id], &[1], Device::Gpu)?;
+        let k_arrs = [
+            Array::from_indices(&kq, &[1, h, PAGE_TOKENS, d * kb / 32], Device::Gpu)?,
+            Array::from_bits16(&km, &[1, h, PAGE_TOKENS, d / BLOCK], Dtype::F16, Device::Gpu)?,
+            Array::from_bits16(&kmean, &[1, h, 1, d], Dtype::F16, Device::Gpu)?,
+        ];
+        let v_arrs = [
+            Array::from_indices(&vq_gpu, &[1, h, PAGE_TOKENS, d * vb_pool / 32], Device::Gpu)?,
+            Array::from_bits16(&vm, &[1, h, PAGE_TOKENS, d / BLOCK], Dtype::F16, Device::Gpu)?,
+            Array::from_bits16(&vmean, &[1, h, 1, d], Dtype::F16, Device::Gpu)?,
+        ];
+        for (p, a) in l.k.iter_mut().zip(k_arrs) {
+            *p = Array::try_paged_kv_write(p, &a, &ids, p.shape()[2], 0)?;
+        }
+        for (p, a) in l.v.iter_mut().zip(v_arrs) {
+            *p = Array::try_paged_kv_write(p, &a, &ids, p.shape()[2], 0)?;
+        }
+        crate::eval(&l.k.iter().chain(&l.v).collect::<Vec<_>>())?;
+        l.set_page_v_width_2b(page_id, v_width == CodeWidth::Two)
     }
 
     pub(crate) fn desc(&self) -> PagedSealedPageDesc {
@@ -270,9 +404,9 @@ impl SealedPool {
         let fresh = {
             let k = live[0].try_slice(2, 0, packed_rows)?;
             let v = live[1].try_slice(2, 0, packed_rows)?;
-            let ids = &pages[old_pages..new_pages];
-            let ids = Array::from_indices(ids, &[ids.len()], Device::Gpu)?;
-            self.layers[layer].seal([&k, &v], layer, &ids)?;
+            let host_ids = &pages[old_pages..new_pages];
+            let ids = Array::from_indices(host_ids, &[host_ids.len()], Device::Gpu)?;
+            self.layers[layer].seal([&k, &v], layer, host_ids, &ids)?;
             if let (Some(state), Some(raw_k), Some(cfg)) = (&mut self.layers[layer].sparse, &pre_k, &self.sparse) {
                 state.seal(cfg, self.desc, &raw_k.try_slice(2, 0, packed_rows)?, &ids)?;
             }
@@ -292,23 +426,63 @@ impl SealedPool {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend(
-        &self, layer: usize, raw: &mut RawLayer, fresh: Option<&[Array; 2]>, pages: &[u32],
+        &mut self, layer: usize, raw: &mut RawLayer, fresh: Option<&[Array; 2]>, pages: &[u32],
         offset: usize, q: &Array, pre_q: Option<&Array>, scale: f32,
+        bypass_sparse: bool, spill_route: Option<super::ops::SpillRouteArg<'_>>,
     ) -> Result<Array> {
+        self.layers[layer].flush_page_flags()?;
         let packed = &self.layers[layer];
         let pages = &pages[..complete(offset + q.shape()[2])];
-        if let Some((state, cfg)) = packed.sparse.as_ref().zip(self.sparse.as_ref())
+        if !bypass_sparse
+            && let Some((state, cfg)) = packed.sparse.as_ref().zip(self.sparse.as_ref())
             && super::ops::use_sparse(q, fresh, pages, cfg)
             && raw.forest.as_ref().is_none_or(|tree| tree.blocks != pages.len())
         {
             raw.forest = Some(state.fold(&packed.v[2], pages, raw.forest.as_deref(), &self.owned)?);
         }
-        super::ops::attend(packed, self.desc, raw, fresh, pages, q, pre_q.zip(self.sparse.as_ref()), offset, layer, scale)
+        let sparse = if bypass_sparse { None } else { pre_q.zip(self.sparse.as_ref()) };
+        super::ops::attend(packed, self.desc, raw, fresh, pages, q, sparse, offset, layer, scale, spill_route)
     }
 }
 
 impl PackedLayer {
-    fn seal(&mut self, kv: [&Array; 2], layer: usize, ids: &Array) -> Result<()> {
+    pub(super) fn any_v_width_2b(&self) -> bool {
+        self.v_width_2b_pages > 0 && self.widths[1] != CodeWidth::Two
+    }
+
+    pub(super) fn page_v_width_2b(&self, page_id: u32) -> bool {
+        self.page_flags
+            .get(page_id as usize)
+            .is_some_and(|&f| (f & super::lru_dual::PAGE_FLAG_V_WIDTH_2B) != 0)
+    }
+
+    pub(super) fn set_page_v_width_2b(&mut self, page_id: u32, is_2b: bool) -> Result<()> {
+        let slot = self.page_flags.get_mut(page_id as usize)
+            .ok_or_else(|| Error::InvalidArgument(format!("page_id {page_id} out of bounds")))?;
+        let was_2b = (*slot & super::lru_dual::PAGE_FLAG_V_WIDTH_2B) != 0;
+        if was_2b == is_2b {
+            return Ok(());
+        }
+        if is_2b {
+            *slot |= super::lru_dual::PAGE_FLAG_V_WIDTH_2B;
+            self.v_width_2b_pages += 1;
+        } else {
+            *slot &= !super::lru_dual::PAGE_FLAG_V_WIDTH_2B;
+            self.v_width_2b_pages = self.v_width_2b_pages.saturating_sub(1);
+        }
+        self.page_flags_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn flush_page_flags(&mut self) -> Result<()> {
+        if self.page_flags_dirty {
+            self.page_flags_gpu = Array::from_indices(&self.page_flags, &[self.page_flags.len()], Device::Gpu)?;
+            self.page_flags_dirty = false;
+        }
+        Ok(())
+    }
+
+    fn seal(&mut self, kv: [&Array; 2], layer: usize, host_ids: &[u32], ids: &Array) -> Result<()> {
         let layer = crate::kvcache::u32_of(layer, "layer")?;
         for (i, ((planes, x), width)) in [&mut self.k, &mut self.v].into_iter().zip(kv).zip(self.widths).enumerate() {
             let (qs, meta, means) = super::super::sealed::ops::seal_64(x, layer, i == 1, width)?;
@@ -316,6 +490,11 @@ impl PackedLayer {
                 *p = Array::try_paged_kv_write(p, &a, ids, p.shape()[2], 0)?;
             }
         }
+        let native_2b = self.widths[1] == CodeWidth::Two;
+        for &pid in host_ids {
+            self.set_page_v_width_2b(pid, native_2b)?;
+        }
+        self.flush_page_flags()?;
         Ok(())
     }
 }
@@ -369,7 +548,10 @@ pub(crate) fn estimate(layers: usize, pages: usize, heads: usize, dim: usize, wi
             .saturating_add(bucket(cells.saturating_mul(2)))
             .saturating_add(bucket(cells.saturating_mul(2)))
     };
-    side(widths.0).saturating_add(side(widths.1)).saturating_mul(layers)
+    side(widths.0)
+        .saturating_add(side(widths.1))
+        .saturating_add(crate::alloc::bucket(pages.saturating_mul(4)))
+        .saturating_mul(layers)
 }
 
 pub(crate) fn sparse_pool_estimate(layers: usize, pages: usize, heads: usize, dim: usize) -> usize {

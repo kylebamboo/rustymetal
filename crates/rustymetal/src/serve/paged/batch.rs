@@ -224,6 +224,7 @@ fn run_paged_decode_chunk(
                 if let Some(act) = slots[item.idx].active.take() {
                     fail_paged_slot_error(
                         ctx.sched,
+                        paged,
                         &mut slots[item.idx],
                         act.job.req_id,
                         &act.job.tx,
@@ -305,6 +306,7 @@ fn run_paged_decode_chunk(
                     if let Some(act) = slots[v_idx].active.take() {
                         fail_paged_slot_with_code(
                             ctx.sched,
+                            paged,
                             &mut slots[v_idx],
                             act.job.req_id,
                             &act.job.tx,
@@ -320,15 +322,43 @@ fn run_paged_decode_chunk(
         }
         let tok_slices: Vec<&[u32]> = g.iter().map(|&pi| plans[pi].tokens.as_slice()).collect();
         let all_rows = vec![false; g.len()];
+        let top_k = ctx.kv_cfg.dyadic_sparse.map_or(0, |s| s.top_k);
+        let slot_ids: Vec<usize> = indices.iter().map(|&i| slots[i].id).collect();
+        let seq_lens: Vec<usize> = indices.iter().map(|&i| slots[i].cache.len()).collect();
+        let tok_counts: Vec<usize> = tok_slices.iter().map(|s| s.len()).collect();
+        let bypass_sparse: Vec<bool> = indices
+            .iter()
+            .map(|&i| slots[i].active.as_ref().is_some_and(|a| a.job.cache.escalate_exact))
+            .collect();
+        let spill_routes = match super::spill::build_spill_routes(
+            paged,
+            &slot_ids,
+            &seq_lens,
+            &tok_counts,
+            &bypass_sparse,
+            top_k,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                for &idx in &indices {
+                    if let Some(act) = slots[idx].active.take() {
+                        fail_paged_slot_error(ctx.sched, paged, &mut slots[idx], act.job.req_id, &act.job.tx, &e);
+                    }
+                }
+                continue;
+            }
+        };
         let adapter = slots[indices[0]].lora.clone();
         let fwd_res = {
             let _lora = adapter.override_guard();
             match collect_mut_paged_seqs(slots, &indices) {
-                Ok(mut seqs) => ctx.model.forward_batch_tokens_paged(
+                Ok(mut seqs) => ctx.model.forward_batch_tokens_paged_with_opts(
                     &mut paged.pool,
                     &mut seqs,
                     &tok_slices,
                     &all_rows,
+                    Some(&bypass_sparse),
+                    spill_routes.as_deref(),
                 ),
                 Err(e) => Err(e),
             }
@@ -340,6 +370,7 @@ fn run_paged_decode_chunk(
                     if let Some(act) = slots[idx].active.take() {
                         fail_paged_slot_error(
                             ctx.sched,
+                            paged,
                             &mut slots[idx],
                             act.job.req_id,
                             &act.job.tx,
@@ -350,7 +381,7 @@ fn run_paged_decode_chunk(
                 continue;
             }
         };
-        for (&pi, logits) in g.iter().zip(per_slot_logits) {
+        for (pos, (&pi, logits)) in g.iter().zip(per_slot_logits).enumerate() {
             let p = &plans[pi];
             let slot = &mut slots[p.idx];
             if let Some((_, pend)) = p.prefill {
@@ -379,8 +410,10 @@ fn run_paged_decode_chunk(
                 slot.cached_tokens.extend_from_slice(&p.tokens);
                 let cached_len = slot.cached_tokens.len();
                 if let Some(act) = slot.active.as_mut() {
-                    let top_k = ctx.kv_cfg.dyadic_sparse.map_or(0, |s| s.top_k);
-                    super::record_paged_spill_step(paged, slot.id, cached_len, top_k, act, ctx.sched);
+                    if let Some(seq) = slot.cache.as_paged() {
+                        let layers = spill_routes.as_ref().and_then(|v| v.get(pos)).map(Vec::as_slice);
+                        super::spill::commit_paged_spill_step(paged, slot.id, seq, layers, top_k, false, act, ctx.sched);
+                    }
                     act.next_logits = Some(logits);
                     ctx.sched.update_slot(
                         slot.id,
@@ -449,6 +482,7 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
             Some(Err(e)) => {
                 fail_paged_slot_error(
                     ctx.sched,
+                    paged,
                     &mut st.slots[idx],
                     act.job.req_id,
                     &act.job.tx,
@@ -475,6 +509,7 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
             Err(e) => {
                 fail_paged_slot_error(
                     ctx.sched,
+                    paged,
                     &mut st.slots[idx],
                     act.job.req_id,
                     &act.job.tx,
@@ -493,6 +528,7 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
                 Err(e) => {
                     fail_paged_slot_error(
                         ctx.sched,
+                        paged,
                         &mut st.slots[idx],
                         act.job.req_id,
                         &act.job.tx,

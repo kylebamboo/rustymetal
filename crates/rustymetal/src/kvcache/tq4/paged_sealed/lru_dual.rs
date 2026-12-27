@@ -31,15 +31,9 @@ impl Default for DualLruConfig {
 
 impl DualLruConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.gpu_pages == 0 {
-            return Err(Error::InvalidArgument("--kv-gpu-pages must be >= 1".into()));
-        }
-        if self.kappa == 0 {
-            return Err(Error::InvalidArgument("--kv-spill-kappa must be >= 1".into()));
-        }
-        if !self.beta.is_finite() || self.beta < 0.0 || !self.eta.is_finite() || self.eta < 0.0
-            || !self.pi_max.is_finite() || self.pi_max < 0.0
-        {
+        if self.gpu_pages == 0 { return Err(Error::InvalidArgument("--kv-gpu-pages must be >= 1".into())); }
+        if self.kappa == 0 { return Err(Error::InvalidArgument("--kv-spill-kappa must be >= 1".into())); }
+        if !self.beta.is_finite() || self.beta < 0.0 || !self.eta.is_finite() || self.eta < 0.0 || !self.pi_max.is_finite() || self.pi_max < 0.0 {
             return Err(Error::InvalidArgument("dual LRU hyperparameters must be finite and non-negative".into()));
         }
         Ok(())
@@ -126,6 +120,8 @@ impl LayerDualLru {
     }
 
     pub fn pi(&self) -> f32 { self.pi }
+    #[doc(hidden)]
+    pub fn set_pi(&mut self, pi: f32) { self.pi = pi.clamp(0.0, self.cfg.pi_max); }
     pub fn lambda(&self) -> f32 { add(self.cfg.beta, self.pi) }
     pub fn is_resident(&self, page_id: u32) -> bool { self.resident.contains(&page_id) }
     pub fn resident_pages(&self) -> &[u32] { &self.resident }
@@ -153,63 +149,83 @@ impl LayerDualLru {
     /// Select top-`min(top_k, b_t)` blocks via `z(b) + lambda * 1[resident]`, pick up to `kappa`
     /// deferred cold candidates ranked by unpenalized `z`, and compute `pi_{t+1,l}`.
     pub fn select_step(&self, page_ids: &[u32], z_scores: &[f32], top_k: usize) -> Result<DualStepDecision> {
-        if page_ids.len() != z_scores.len() {
-            return Err(Error::InvalidArgument("dual LRU: page_ids and z_scores length mismatch".into()));
-        }
-        let k = top_k.min(page_ids.len());
-        let lambda = self.lambda();
+        if page_ids.len() != z_scores.len() { return Err(Error::InvalidArgument("dual LRU: page_ids and z_scores length mismatch".into())); }
+        if page_ids.len() > 65536 { return Err(Error::InvalidArgument("dual LRU: blocks exceed 16-bit logical ID packing limit (65536)".into())); }
+        let (k, lambda) = (top_k.min(page_ids.len()), self.lambda());
         if k == 0 {
-            return Ok(DualStepDecision {
-                selected: Vec::new(), cold_faults: Vec::new(), deferred_prefetch: Vec::new(),
-                misses: 0, next_pi: self.pi, lambda_used: lambda,
-            });
+            return Ok(DualStepDecision { selected: Vec::new(), cold_faults: Vec::new(), deferred_prefetch: Vec::new(), misses: 0, next_pi: self.pi, lambda_used: lambda });
         }
         let mut ranked: Vec<(u32, u32, bool)> = page_ids.iter().zip(z_scores).enumerate().map(|(b, (&pid, &z))| {
             let res = self.is_resident(pid);
-            let sc = if res { add(z, lambda) } else { z };
-            (route_score_key(sc, b as u32), b as u32, res)
+            (route_score_key(if res { add(z, lambda) } else { z }, b as u32), b as u32, res)
         }).collect();
         ranked.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         let mut selected: Vec<u32> = ranked[..k].iter().map(|x| x.1).collect();
         let min_sel_res_z = ranked[..k].iter().filter(|x| x.2).map(|x| z_scores[x.1 as usize]).reduce(f32::min);
         selected.sort_unstable();
-
-        let mut cold_faults = Vec::new();
-        let mut misses = 0u32;
-        for &b in &selected {
-            let pid = page_ids[b as usize];
-            if !self.is_resident(pid) {
-                misses += 1;
-                if !cold_faults.contains(&pid) { cold_faults.push(pid); }
-            }
-        }
-        let mut deferred: Vec<(u32, u32)> = Vec::new();
+        let (cold_faults, misses) = self.count_cold_faults(page_ids, &selected);
+        let mut deferred: Vec<(u32, u32, u32)> = Vec::new();
         if let Some(floor_z) = min_sel_res_z {
             for &(_, b, res) in &ranked[k..] {
                 if !res && z_scores[b as usize] >= floor_z {
-                    deferred.push((route_score_key(z_scores[b as usize], b), page_ids[b as usize]));
+                    deferred.push((route_score_key(z_scores[b as usize], b), b, page_ids[b as usize]));
                 }
             }
             deferred.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         }
+        let mut chosen_def: Vec<(u32, u32)> = Vec::with_capacity(self.cfg.kappa);
+        for (_, b, pid) in deferred {
+            if !cold_faults.contains(&pid) && !chosen_def.iter().any(|&(_, p)| p == pid) {
+                chosen_def.push((b, pid));
+                if chosen_def.len() == self.cfg.kappa { break; }
+            }
+        }
+        chosen_def.sort_unstable_by_key(|&(b, _)| b);
+        let deferred_prefetch = chosen_def.into_iter().map(|(_, pid)| pid).collect();
+        let next_pi = add(self.pi, mul(self.cfg.eta, sub(misses as f32, self.cfg.kappa as f32))).clamp(0.0, self.cfg.pi_max);
+        Ok(DualStepDecision { selected, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
+    }
+
+    pub fn decision_from_gpu(&self, page_ids: &[u32], selected_logical: &[u32], deferred_logical: &[u32]) -> DualStepDecision {
+        let mut selected: Vec<u32> = selected_logical.iter().copied().filter(|&b| (b as usize) < page_ids.len()).collect();
+        selected.sort_unstable();
+        selected.dedup();
+        let (cold_faults, misses) = self.count_cold_faults(page_ids, &selected);
+        let mut def_b: Vec<u32> = deferred_logical.iter().copied().filter(|&b| (b as usize) < page_ids.len()).collect();
+        def_b.sort_unstable();
+        def_b.dedup();
         let mut deferred_prefetch = Vec::with_capacity(self.cfg.kappa);
-        for (_, pid) in deferred {
-            if !cold_faults.contains(&pid) && !deferred_prefetch.contains(&pid) {
+        for b in def_b {
+            let pid = page_ids[b as usize];
+            if !self.is_resident(pid) && !cold_faults.contains(&pid) && !deferred_prefetch.contains(&pid) {
                 deferred_prefetch.push(pid);
                 if deferred_prefetch.len() == self.cfg.kappa { break; }
             }
         }
-        let next_pi = add(self.pi, mul(self.cfg.eta, sub(misses as f32, self.cfg.kappa as f32)))
-            .clamp(0.0, self.cfg.pi_max);
-        Ok(DualStepDecision { selected, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
+        let next_pi = add(self.pi, mul(self.cfg.eta, sub(misses as f32, self.cfg.kappa as f32))).clamp(0.0, self.cfg.pi_max);
+        DualStepDecision { selected, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: self.lambda() }
+    }
+
+    fn count_cold_faults(&self, page_ids: &[u32], selected: &[u32]) -> (Vec<u32>, u32) {
+        let (mut cold_faults, mut misses) = (Vec::new(), 0u32);
+        for &b in selected {
+            let pid = page_ids[b as usize];
+            if !self.is_resident(pid) { misses += 1; if !cold_faults.contains(&pid) { cold_faults.push(pid); } }
+        }
+        (cold_faults, misses)
     }
 
     /// Commit `R_{t+1,l} = LRU_C(R_{t,l} U B_{t,l} U P_{t,l})` and `pi_{t+1,l}` at the step barrier.
     pub fn commit_step_barrier(
         &mut self, page_ids: &[u32], decision: &DualStepDecision, committed_prefetch: &[u32],
     ) -> Vec<u32> {
-        let prefetch = if self.cfg.deterministic { &decision.deferred_prefetch[..] } else { committed_prefetch };
-        for &pid in prefetch { self.touch(pid); }
+        if self.cfg.deterministic {
+            for &pid in &decision.deferred_prefetch {
+                if committed_prefetch.contains(&pid) { self.touch(pid); }
+            }
+        } else {
+            for &pid in committed_prefetch { self.touch(pid); }
+        }
         for &b in &decision.selected {
             if let Some(&pid) = page_ids.get(b as usize) { self.touch(pid); }
         }
@@ -244,8 +260,11 @@ pub struct SeqDualLru {
 
 impl SeqDualLru {
     pub fn new(num_layers: usize, cfg: DualLruConfig) -> Result<Self> {
+        Self::new_with_pins(num_layers, cfg, PagePinTable::default())
+    }
+
+    pub fn new_with_pins(num_layers: usize, cfg: DualLruConfig, pins: PagePinTable) -> Result<Self> {
         cfg.validate()?;
-        let pins = PagePinTable::default();
         Ok(Self { layers: (0..num_layers).map(|l| LayerDualLru::new(l, cfg, pins.clone())).collect(), pins })
     }
 

@@ -21,6 +21,7 @@ use std::time::Instant;
 
 pub(super) fn fail_paged_slot_with_code(
     sched: &SharedScheduler,
+    paged: &mut PagedEngineState,
     slot: &mut EngineSlot,
     req_id: u64,
     tx: &std::sync::mpsc::Sender<JobEvent>,
@@ -34,11 +35,12 @@ pub(super) fn fail_paged_slot_with_code(
     }
     let _ = tx.send(JobEvent::Error { code, message: msg.to_string() });
     slot.active = None;
-    reset_paged_slot(slot, Some(sched));
+    reset_paged_slot(slot, Some(sched), paged.spill.as_mut());
 }
 
 pub(super) fn fail_paged_slot_error(
     sched: &SharedScheduler,
+    paged: &mut PagedEngineState,
     slot: &mut EngineSlot,
     req_id: u64,
     tx: &std::sync::mpsc::Sender<JobEvent>,
@@ -46,7 +48,7 @@ pub(super) fn fail_paged_slot_error(
 ) {
     let msg = err.to_string();
     let code = if msg.starts_with("PagedKvPool exhausted") { 503 } else { 500 };
-    fail_paged_slot_with_code(sched, slot, req_id, tx, code, &msg);
+    fail_paged_slot_with_code(sched, paged, slot, req_id, tx, code, &msg);
 }
 
 pub(super) fn cancel_paged_slot(
@@ -61,8 +63,7 @@ pub(super) fn cancel_paged_slot(
         slot.id, act.job.req_id
     );
     if act.job.is_aux() || !ctx.allow_prefix_reuse || !act.job.cache_prompt {
-        if let Some(sp) = paged.spill.as_mut() { sp.reset_slot(slot.id); }
-        reset_paged_slot(slot, Some(ctx.sched));
+        reset_paged_slot(slot, Some(ctx.sched), paged.spill.as_mut());
         return;
     }
     *clock += 1;
@@ -103,10 +104,15 @@ pub(in crate::serve) fn complete_paged_slot(
         n_gen.saturating_sub(1) as f64 / dec_s,
     );
     ctx.sched.metrics.record_completion(act);
+    if let Some(sp) = act.job.cache.kv_spill.as_ref()
+        && !slot.cached_tokens.is_empty()
+    {
+        sp.record_transcript_tokens(slot.cached_tokens.clone());
+    }
     *clock += 1;
     slot.last_used = *clock;
     if act.job.is_aux() {
-        reset_paged_slot(slot, Some(ctx.sched));
+        reset_paged_slot(slot, Some(ctx.sched), paged.spill.as_mut());
     } else if ctx.allow_prefix_reuse
         && act.job.cache_prompt
         && !act.job.cancelled.load(Ordering::Relaxed)
@@ -186,6 +192,10 @@ pub(super) fn finish_paged_prefill_chunk(
         );
     }
     if let Some(s) = sched {
+        if let Some(seq) = slot.cache.as_paged() {
+            let top_k = paged.pool.sparse_top_k();
+            super::spill::commit_paged_spill_step(paged, slot.id, seq, None, top_k, true, act, s);
+        }
         s.update_slot(
             slot.id,
             true,
@@ -269,6 +279,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             let msg = format!("PagedKvPool exhausted (need {need} blocks, {free} free)");
             fail_paged_slot_with_code(
                 ctx.sched,
+                paged,
                 &mut st.slots[slot_idx],
                 act.job.req_id,
                 &act.job.tx,
@@ -281,9 +292,14 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             let slot = &mut st.slots[slot_idx];
             let _lora = slot.lora.override_guard();
             match slot.cache.require_paged_mut() {
-                Ok(seq) => ctx
-                    .model
-                    .forward_batch_tokens_paged(&mut paged.pool, &mut [seq], &[chunk], &[false]),
+                Ok(seq) => ctx.model.forward_batch_tokens_paged_with_opts(
+                    &mut paged.pool,
+                    &mut [seq],
+                    &[chunk],
+                    &[false],
+                    Some(&[act.job.cache.escalate_exact]),
+                    None,
+                ),
                 Err(e) => Err(e),
             }
         };
@@ -292,6 +308,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             Ok(_) => {
                 fail_paged_slot_with_code(
                     ctx.sched,
+                    paged,
                     &mut st.slots[slot_idx],
                     act.job.req_id,
                     &act.job.tx,
@@ -303,6 +320,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             Err(e) => {
                 fail_paged_slot_error(
                     ctx.sched,
+                    paged,
                     &mut st.slots[slot_idx],
                     act.job.req_id,
                     &act.job.tx,
@@ -350,6 +368,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         let Some(logits) = act.next_logits.take() else {
             fail_paged_slot_with_code(
                 ctx.sched,
+                paged,
                 &mut st.slots[slot_idx],
                 act.job.req_id,
                 &act.job.tx,
@@ -379,6 +398,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             Err(e) => {
                 fail_paged_slot_error(
                     ctx.sched,
+                    paged,
                     &mut st.slots[slot_idx],
                     act.job.req_id,
                     &act.job.tx,
@@ -404,6 +424,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             Err(e) => {
                 fail_paged_slot_error(
                     ctx.sched,
+                    paged,
                     &mut st.slots[slot_idx],
                     act.job.req_id,
                     &act.job.tx,
@@ -456,6 +477,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
                         Err(e) => {
                             fail_paged_slot_error(
                                 ctx.sched,
+                                paged,
                                 &mut st.slots[slot_idx],
                                 act.job.req_id,
                                 &act.job.tx,
@@ -469,6 +491,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             Err(e) => {
                 fail_paged_slot_error(
                     ctx.sched,
+                    paged,
                     &mut st.slots[slot_idx],
                     act.job.req_id,
                     &act.job.tx,
@@ -489,6 +512,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         let msg = format!("PagedKvPool exhausted (need {need} blocks, {free} free)");
         fail_paged_slot_with_code(
             ctx.sched,
+            paged,
             &mut st.slots[slot_idx],
             act.job.req_id,
             &act.job.tx,
@@ -498,15 +522,33 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         return evaluated;
     }
 
+    let top_k = ctx.kv_cfg.dyadic_sparse.map_or(0, |s| s.top_k);
+    let bypass = [act.job.cache.escalate_exact];
+    let spill_routes = match super::spill::build_spill_routes(
+        paged,
+        &[st.slots[slot_idx].id],
+        &[st.slots[slot_idx].cache.len()],
+        &[batch_in.len()],
+        &bypass,
+        top_k,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            fail_paged_slot_error(ctx.sched, paged, &mut st.slots[slot_idx], act.job.req_id, &act.job.tx, &e);
+            return evaluated;
+        }
+    };
     let next_res = {
         let slot = &mut st.slots[slot_idx];
         let _lora = slot.lora.override_guard();
         match slot.cache.require_paged_mut() {
-            Ok(seq) => ctx.model.forward_batch_tokens_paged(
+            Ok(seq) => ctx.model.forward_batch_tokens_paged_with_opts(
                 &mut paged.pool,
                 &mut [seq],
                 &[batch_in.as_slice()],
                 &[false],
+                Some(&bypass),
+                spill_routes.as_deref(),
             ),
             Err(e) => Err(e),
         }
@@ -516,6 +558,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         Ok(_) => {
             fail_paged_slot_with_code(
                 ctx.sched,
+                paged,
                 &mut st.slots[slot_idx],
                 act.job.req_id,
                 &act.job.tx,
@@ -527,6 +570,7 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         Err(e) => {
             fail_paged_slot_error(
                 ctx.sched,
+                paged,
                 &mut st.slots[slot_idx],
                 act.job.req_id,
                 &act.job.tx,
@@ -537,8 +581,10 @@ pub(in crate::serve) fn step_fallback_slot_paged(
     };
     let slot = &mut st.slots[slot_idx];
     slot.cached_tokens.extend_from_slice(&batch_in);
-    let top_k = ctx.kv_cfg.dyadic_sparse.map_or(0, |s| s.top_k);
-    super::record_paged_spill_step(paged, slot.id, slot.cached_tokens.len(), top_k, &act, ctx.sched);
+    if let Some(seq) = slot.cache.as_paged() {
+        let layers = spill_routes.as_ref().and_then(|v| v.first()).map(Vec::as_slice);
+        super::spill::commit_paged_spill_step(paged, slot.id, seq, layers, top_k, false, &act, ctx.sched);
+    }
     act.next_logits = Some(next);
     ctx.sched.update_slot(
         slot.id,

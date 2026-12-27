@@ -258,10 +258,10 @@ fn cli_serve_single_model_paged_sparse_accepts_d80() {
 
 #[test]
 fn cli_matrix_serve_kv_spill_flags_fail_closed() {
-    // Valid combination with --paged-kv + sealed KV on Fast GPU proceeds past CLI validation to model load (exit 1).
+    // Valid combination with --paged-kv + sealed KV on Fast GPU (including --flag=value form) proceeds past CLI validation to model load (exit 1).
     let (code, _, stderr) = run_code(&[
         "serve", "--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-sparse-top-k", "16",
-        "--kv-spill-dir", "/tmp/rmx-spill-test", "--kv-gpu-pages", "8", "--kv-spill-kappa", "2",
+        "--kv-spill-dir=/tmp/rmx-spill-test", "--kv-gpu-pages=8", "--kv-spill-kappa=2",
         "--no-spill-deterministic", "--no-kv-spill-transcode-v2b", "/tmp/nonexistent.gguf",
     ]);
     assert_eq!(code, Some(1), "valid spill flags should pass CLI validation: {stderr}");
@@ -278,6 +278,10 @@ fn cli_matrix_serve_kv_spill_flags_fail_closed() {
         (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-spill-kappa", "0", "/tmp/nonexistent.gguf"][..], "--kv-spill-kappa must be >= 1"),
         (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-spill-dir", "", "/tmp/nonexistent.gguf"][..], "--kv-spill-dir must not be empty"),
         (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-gpu-pages", "abc", "/tmp/nonexistent.gguf"][..], "--kv-gpu-pages: expected a positive integer"),
+        (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-spill-kappa", "abc", "/tmp/nonexistent.gguf"][..], "--kv-spill-kappa: expected a positive integer"),
+        (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-spill-kappa", "4", "/tmp/nonexistent.gguf"][..], "require --kv-spill-dir or --kv-gpu-pages"),
+        (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--no-spill-deterministic", "/tmp/nonexistent.gguf"][..], "require --kv-spill-dir or --kv-gpu-pages"),
+        (&["--paged-kv", "--fast", "--kv-quant", "tq4", "--no-kv-spill-transcode-v2b", "/tmp/nonexistent.gguf"][..], "require --kv-spill-dir or --kv-gpu-pages"),
     ] {
         let mut argv = vec!["serve"];
         argv.extend_from_slice(args);
@@ -289,27 +293,54 @@ fn cli_matrix_serve_kv_spill_flags_fail_closed() {
 
 #[test]
 fn router_config_parses_and_validates_kv_spill_fields() {
-    use rustymetal::serve::config::parse_router_config_json;
+    use rustymetal::serve::config::{check_models_config_cli_flags, parse_router_config_json};
     use std::path::Path;
     let ok = parse_router_config_json(r#"{
-        "models": [{
-            "path": "/tmp/a.gguf",
+        "defaults": {
             "paged_kv": true,
             "kv_quant": "tq4",
             "kv_sparse_top_k": 16,
-            "kv_spill_dir": "/tmp/spill-a",
+            "kv_spill_dir": "/tmp/spill-root",
             "kv_gpu_pages": 32,
             "kv_spill_kappa": 3,
             "spill_deterministic": false,
             "kv_spill_transcode_v2b": false
-        }]
+        },
+        "models": [
+            { "alias": "a", "path": "/tmp/a.gguf" },
+            { "alias": "b", "path": "/tmp/b.gguf" }
+        ]
     }"#).unwrap();
-    let sp = &ok.models[0].serve.persist.kv_spill;
-    assert_eq!(sp.spill_dir.as_deref(), Some(Path::new("/tmp/spill-a")));
-    assert_eq!(sp.gpu_pages, Some(32));
-    assert_eq!(sp.kappa, 3);
-    assert!(!sp.deterministic);
-    assert!(!sp.transcode_v2b);
+    let sp_a = &ok.models[0].serve.persist.kv_spill;
+    let sp_b = &ok.models[1].serve.persist.kv_spill;
+    assert_eq!(sp_a.spill_dir.as_deref(), Some(Path::new("/tmp/spill-root/a")));
+    assert_eq!(sp_b.spill_dir.as_deref(), Some(Path::new("/tmp/spill-root/b")));
+    assert_eq!(sp_a.gpu_pages, Some(32));
+    assert_eq!(sp_a.kappa, 3);
+    assert!(!sp_a.deterministic);
+    assert!(!sp_a.transcode_v2b);
+
+    // Check all 7 CLI flag spellings map cleanly in check_models_config_cli_flags.
+    let cli_err = check_models_config_cli_flags([
+        "--kv-spill-dir",
+        "--kv-gpu-pages",
+        "--kv-spill-kappa",
+        "--spill-deterministic",
+        "--no-spill-deterministic",
+        "--kv-spill-transcode-v2b",
+        "--no-kv-spill-transcode-v2b",
+    ]).unwrap_err().to_string();
+    for (flag, key) in [
+        ("--kv-spill-dir", "kv_spill_dir"),
+        ("--kv-gpu-pages", "kv_gpu_pages"),
+        ("--kv-spill-kappa", "kv_spill_kappa"),
+        ("--spill-deterministic", "spill_deterministic"),
+        ("--no-spill-deterministic", "spill_deterministic"),
+        ("--kv-spill-transcode-v2b", "kv_spill_transcode_v2b"),
+        ("--no-kv-spill-transcode-v2b", "kv_spill_transcode_v2b"),
+    ] {
+        assert!(cli_err.contains(&format!("{flag} (set \"{key}\"")), "{cli_err}");
+    }
 
     for bad_json in [
         r#"{"models":[{"path":"/tmp/a.gguf","kv_gpu_pages":8}]}"#,
@@ -317,6 +348,12 @@ fn router_config_parses_and_validates_kv_spill_fields() {
         r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_gpu_pages":0}]}"#,
         r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_spill_kappa":0}]}"#,
         r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_spill_dir":""}]}"#,
+        // Orphan modifiers without kv_spill_dir or kv_gpu_pages must fail closed.
+        r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_spill_kappa":4}]}"#,
+        r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","spill_deterministic":false}]}"#,
+        r#"{"models":[{"path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_spill_transcode_v2b":false}]}"#,
+        // Explicit duplicate kv_spill_dir across sibling models must fail closed pre-load.
+        r#"{"models":[{"alias":"a","path":"/tmp/a.gguf","paged_kv":true,"kv_quant":"tq4","kv_spill_dir":"/tmp/dup"},{"alias":"b","path":"/tmp/b.gguf","paged_kv":true,"kv_quant":"tq4","kv_spill_dir":"/tmp/dup"}]}"#,
     ] {
         assert!(parse_router_config_json(bad_json).is_err(), "expected invalid router config: {bad_json}");
     }

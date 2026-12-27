@@ -19,6 +19,7 @@
 mod attend;
 mod batch;
 pub use batch::{PagedBatchWriteTx, PagedSeqView, SlotQkv};
+pub(crate) use batch::PagedSpillRouteLayer;
 
 use super::pool_alloc::lock_alloc;
 use super::tq4::paged_sealed::{self, seal_tx::SealedPool};
@@ -325,8 +326,12 @@ impl PagedKvPool {
             cfg.quant,
             cfg.tq4_protect_boundaries,
         )?;
-        if let (Some(sealed), Some(config)) = (&mut pool.sealed, cfg.dyadic_sparse) {
-            sealed.enable_sparse(model, config)?;
+        let is_keqv_shared = model.gemma4.as_ref().is_some_and(|g| g.layers.iter().any(|l| !l.has_v_proj));
+        if let Some(sealed) = &mut pool.sealed {
+            sealed.set_keqv_shared(is_keqv_shared);
+            if let Some(config) = cfg.dyadic_sparse {
+                sealed.enable_sparse(model, config)?;
+            }
         }
         Ok(pool)
     }

@@ -214,7 +214,7 @@ fn admit_onto_slot(
     let prev_lcp = slot_lcp.max(radix_lcp).max(peer_lcp);
     let reused = match if let Some(paged) = st.paged.as_mut() {
         if job.is_aux() {
-            crate::serve::paged::reset_paged_slot(slot, Some(ctx.sched));
+            crate::serve::paged::reset_paged_slot(slot, Some(ctx.sched), paged.spill.as_mut());
             Ok(0)
         } else {
             let plan = plan_slot_reuse(slot, &job, ctx.allow_prefix_reuse);

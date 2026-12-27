@@ -971,8 +971,9 @@ Operators and guards (`array/prim.rs`, `kvcache/tq4/paged_sealed/{mod,ops,dyadic
 Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N`, `--kv-spill-kappa K` default `2`,
 `--[no-]spill-deterministic` default `true`, `--[no-]kv-spill-transcode-v2b` default `true`; router JSON keys
 `kv_spill_dir`, `kv_gpu_pages`, `kv_spill_kappa`, `spill_deterministic`, `kv_spill_transcode_v2b`) requires
-`--paged-kv` with Fast GPU sealed KV (`tq4`, `tq-k4v2`, or `tq-k3v2`) and fails closed (exit `2` in CLI,
-`Error::InvalidArgument` in router config) otherwise or on `0`/empty values.
+`--paged-kv` with Fast GPU sealed KV (`tq4`, `tq-k4v2`, or `tq-k3v2`) and at least one of `--kv-spill-dir` or
+`--kv-gpu-pages`; orphan modifiers or invalid/`0`/empty values fail closed (exit `2` in CLI,
+`Error::InvalidArgument` in router config).
 
 - **Pinned metadata vs. tiered per-layer payloads:** Physical-page 1-bit symmetric-`Pi_B` sign sketches,
   pre-RoPE page moment headers `moment_hdr`, per-sequence `<= 16`-node dyadic Welford forests, and
@@ -980,35 +981,51 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N`, `--kv
   `(global_layer_idx, page_id)` sealed 64-token payload pages tier between wired GPU `PagedKvPool` and
   unwired host memory / `1 MiB`-aligned `F_NOCACHE` NVMe slabs tagged with
   `(page_id, generation_u32, v_width: u8)` (`kvcache/tq4/paged_sealed/lru_dual.rs`, `serve/spill_arena.rs`).
-  Freeing or recycling a page increments its allocator `generation_u32`, rejecting any stale or aborted
-  in-flight COW prefetch read.
+  Freeing or recycling a page increments its allocator `generation_u32` and invalidates all spilled entries
+  for that `page_id`, rejecting any stale or aborted in-flight COW prefetch read. One shared `PagePinTable`
+  spans all slots in `PagedSpillRuntime` so COW-forked slots cannot evict each other's pinned pages.
 - **Zero-re-rotation `SealedTq4` (`72*D B`) $\to$ `TqK4V2` (`56*D B`) down-tiering (`transcode_v4_to_v2`):**
-  Gated strictly on `!is_keqv_shared && v_width == CodeWidth::Four` and `--kv-spill-transcode-v2b` (skipping
-  shared `k_eq_v` planes such as Gemma-4). Re-quantizes only already-rotated `V` residuals `4b -> 2b` using
-  `T2[0] = 0x3df9_de36` and optimal least-squares `sigma2 = f16(sigma4 * (sum C4[q4]*C2[q2]) / (sum C2[q2]^2))`
-  via `reference::ops`, preserving `0x0000` zero-blocks and `CANONICAL_NAN_F16` (`0x7e00`) poison semantics
-  with zero `H_64` re-rotation, zero `v_mean` reads, `0-ULP` K-plane / K-logit parity, and exact
-  `72*D -> 56*D` bytes/head-page (`-22.22%` total, `-44.44%` V plane). Faulted-in cold pages set bit 0
-  (`v_width_2b`) in per-layer `page_flags[page_id]` (`PagedSealedPageDesc::v_width_2b`) and decode natively
-  as `TqK4V2` via `t1_seal_codes(..., 2u)`.
-- **Scale-free Lagrangian dual LRU (`DualLruController`):** Normalizes raw Hamming distances across
+  Gated strictly on `!is_keqv_shared && v_width == CodeWidth::Four` and `--kv-spill-transcode-v2b` (passing
+  shared `k_eq_v` planes such as Gemma-4 and non-`Four` pages through unchanged; validating
+  `v_qs.len() == v_meta.len() * QS_WORDS_PER_BLOCK`). For each 64-element V block:
+  - `+0.0` (`0x0000`) and `-0.0` (`0x8000`) canonicalize to `sigma2 = 0x0000` with zero codes `[0; 4]`;
+    non-finite `sigma4` (`±Inf`, `NaN`) canonicalizes to `CANONICAL_NAN_F16` (`0x7e00`) with `[0; 4]`.
+  - Normal blocks re-quantize already-rotated `V` residuals `4b -> 2b` using `T2[0] = 0x3df9_de36` and
+    `C2_POS = [0x3d67_7c23, 0x3e3f_ff2d]`, accumulating `num` and `den` in sequential `i = 0..64` left-fold
+    order via `reference::ops::{add, mul}` (`num = add(num, mul(c4, c2))`, `den = add(den, mul(c2, c2))`),
+    then computing `sigma2 = f32_to_f16(mul(s4, div(num, den)))`.
+  - If `f16_to_f32(sigma2)` overflows to non-finite (`±Inf`/`NaN`), output `CANONICAL_NAN_F16` + `[0; 4]`;
+    if it underflows to `±0.0`, output `0x0000` + `[0; 4]`.
+  - Zero `H_64` re-rotation, zero `v_mean` reads, `0-ULP` K-plane / K-logit parity, and exact
+    `72*D -> 56*D` bytes/head-page (`-22.22%` total, `-44.44%` V plane). Faulted-in cold pages scatter dense
+    4-word `v2_qs` into words `0..4` of each 8-word `p.vb = 4` GPU `vq` cell, set bit 0 (`PAGE_FLAG_V_WIDTH_2B`)
+    in per-layer `page_flags[page_id]`, and decode natively as `TqK4V2` via `t1_seal_codes(..., 2u)`.
+    Re-sealing a recycled physical page resets `page_flags[pid]` to `u32::from(widths[1] == CodeWidth::Two)`.
+- **Scale-free Lagrangian dual LRU (`LayerDualLru` / `SeqDualLru`):** Normalizes raw Hamming distances across
   `head_dim in {64, 80, 128, 256, 512}` as
-  `z_{t,l}(b) = max_{g in G_h} (d_eff - 2 * popcnt(q_bits ^ s_p)) / sqrt(float(d_eff))`,
-  scores `score_{t,l}(b) = z_{t,l}(b) + lambda_{t,l} * 1[page(b) in R_{t,l}]` with
-  `lambda_{t,l} = beta + pi_{t,l}` (`beta = 0.15`, `eta = 0.25`, `pi_max = 16.0`), and updates
+  `z_{t,l}(b) = max_{g in G_h} precise::divide(float(d_eff - 2 * popcnt(q_bits ^ s_p)), precise::sqrt(float(d_eff)))`,
+  scores `score_{t,l}(b) = fma(1.0, z_{t,l}(b), lambda_{t,l} * 1[page(b) in R_{t,l}])` with
+  `lambda_{t,l} = beta + pi_{t,l}` (`beta = 0.15`, `eta = 0.25`, `pi_max = 16.0`), packs
+  `route_score_key(score, logical) = (qsc << 16) | (logical & 0xffff)` where
+  `qsc = clamp(rint(fma(1.0, score, 24.0) * 512.0), 0, 65535)` (`blocks <= 65536`, ties broken by larger
+  logical index), and updates
   `pi_{t+1,l} = clamp(pi_{t,l} + eta * (float(|B_{t,l} \ R_{t,l}|) - float(kappa)), 0.0, 16.0)`.
-  `paged_dyadic_route_t1.metal` accepts optional `residency_bitmap`, `lambda_per_layer`, and emits up to
-  `kappa` `deferred_prefetch_out` cold candidates (`0` register spills).
+  `paged_dyadic_route_t1.metal` accepts optional `residency_bitmap`, `lambda_per_layer`, filters deferred
+  cold candidates `P_{t,l}` by `z(b) >= min_{r in B_{t,l} cap R_{t,l}} z(r)`, and emits up to `kappa`
+  `deferred_prefetch_out` indices in ascending logical order (`0` register spills; default-off stays at
+  30 threshold passes and `page_flags_on = 0`).
 - **`0-ULP` deterministic step-barrier prefetch & telemetry:** Under `--spill-deterministic` (default `true`),
   async host/NVMe prefetches for deferred candidates `\mathcal{P}_{t,l}` commit into
-  `\mathcal{R}_{t+1,l} = LRU_C(\mathcal{R}_{t,l} \cup \mathcal{B}_{t,l} \cup \mathcal{P}_{t,l})` strictly at
-  the step `t -> t+1` barrier in deterministic order, guaranteeing `0-ULP` bit-identical logits, `\pi_{t,l}`,
-  and `\mathcal{R}_{t,l}` across `128` decode steps under injected `0..3 ms` read jitter. Under `C_gpu = 25%`
+  `\mathcal{R}_{t+1,l} = LRU_C(\mathcal{R}_{t,l} \cup \mathcal{B}_{t,l} \cup (\mathcal{P}_{t,l} \cap \text{committed}))`
+  strictly at the step `t -> t+1` barrier in deterministic order (never admitting COW-invalidated or failed
+  reads as ghost-resident), guaranteeing `0-ULP` bit-identical GPU attention outputs, `\pi_{t,l}`, and
+  `\mathcal{R}_{t,l}` across `128` decode steps under injected `0..3 ms` read jitter. Under `C_gpu = 25%`
   of middle pages, steady-state page-ins/step converge to `<= kappa + 0.15` while `+5 sigma` needles pass
-  through immediately. HTTP responses emit
-  `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>` with Prometheus
-  `rustymetal:kv_spill_*` counters, and `ResponseStore` retains exact `Vec<u32>` turn transcripts for
-  opt-in turn-boundary lossless recall (`escalated_exact`).
+  through immediately. HTTP responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
+  `/v1/responses`) emit `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>`
+  with Prometheus `rustymetal:kv_spill_*` counters, and `ResponseStore` retains full prompt+output `Vec<u32>`
+  turn transcripts for opt-in turn-boundary lossless recall (`kv_spill_escalate_exact: true`, `escalated_exact`,
+  bypassing sparse/spilled KV).
 
 ### Fast paged dense attention
 

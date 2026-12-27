@@ -291,8 +291,16 @@ fn cli_help_documents_every_parsed_long_flag() {
     let disconnect_help = extract_help_consts(&launch_code, &["DISCONNECT_HELP"]);
     let wsp_refs: Vec<&str> = wsp_mods.iter().map(String::as_str).collect();
 
+    let serve_cli_code = non_test_code(&serve_cli);
+    let serve_cli_parsers = format!(
+        "{}\n{}\n{}",
+        extract_fn_body(&serve_cli_code, "kv_bool"),
+        extract_fn_body(&serve_cli_code, "is_spill"),
+        extract_fn_body(&serve_cli_code, "spill_val"),
+    );
+
     let specs: &[(&str, &[&str], String, &[&str])] = &[
-        ("serve", &[&serve_main, &offload_cli, &extent_cli], extract_help_consts(&non_test_code(&serve_cli), &["HELP"]),
+        ("serve", &[&serve_main, &serve_cli_parsers, &offload_cli, &extent_cli], extract_help_consts(&serve_cli_code, &["HELP"]),
          &["--draft", "--draft-n", "--draft-n-min", "--spec-draft-n-min", "--spec-draft-p-min"]),
         ("generate", &[&gen_cli, &gen_main, &offload_cli, &extent_cli], extract_help_consts(&non_test_code(&gen_cli), &["HELP"]), &[]),
         ("lora-train", &[&lora_train], extract_help_consts(&non_test_code(&lora_train), &["HELP"]), &[]),
@@ -346,8 +354,16 @@ fn serve_flags_stay_in_sync_with_models_config() {
         "--slot-save-path", "--spec-draft-n-max", "--spec-draft-n-min", "--spec-draft-p-min",
         "--spec-ngram", "--spec-ngram-draft-max", "--spec-ngram-n-max", "--spec-ngram-n-min",
     ];
+    let serve_cli_code = non_test_code(&read_rel("crates/rustymetal/examples/serve/cli.rs"));
+    let serve_all = format!(
+        "{}\n{}\n{}\n{}",
+        read_rel("crates/rustymetal/examples/serve/main.rs"),
+        extract_fn_body(&serve_cli_code, "kv_bool"),
+        extract_fn_body(&serve_cli_code, "is_spill"),
+        extract_fn_body(&serve_cli_code, "spill_val"),
+    );
     let v = check_serve_config_parity(
-        &read_rel("crates/rustymetal/examples/serve/main.rs"),
+        &serve_all,
         &read_rel("crates/rustymetal/src/serve/config.rs"),
         &read_rel("crates/rustymetal/src/serve/sampling/io.rs"),
         SERVE_NO_MODELS_CONFIG_ALLOWLIST,

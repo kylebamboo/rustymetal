@@ -6,10 +6,20 @@ use crate::{Array, BinaryOp, Device, Dtype, Error, Result};
 use kernels::metal::MTLSize;
 use std::sync::Arc;
 
+/// Optional per-layer GPU LRU spill-routing inputs/outputs threaded into `Prim::PagedSealedAttention`.
+pub(crate) struct SpillRouteArg<'a> {
+    pub residency_bitmap: &'a Array,
+    pub lambda_per_layer: &'a Array,
+    pub kappa: usize,
+    pub selected_out: Array,
+    pub deferred_out: Array,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attend(
     sealed: &PackedLayer, desc: PagedSealedPageDesc, raw: &RawLayer, fresh: Option<&[Array; 2]>,
     pages: &[u32], q: &Array, sparse: Option<(&Array, &SparseParams)>, offset: usize, layer: usize, scale: f32,
+    spill_route: Option<SpillRouteArg<'_>>,
 ) -> Result<Array> {
     if !scale.is_finite() || scale < 0.0 {
         return Err(Error::InvalidArgument("paged sealed KV attention scale must be finite and nonnegative".into()));
@@ -25,7 +35,7 @@ pub(super) fn attend(
         sealed.widths[0] as usize, sealed.widths[1] as usize, fresh.map_or(0, |kv| kv[0].shape()[2]),
         q.shape()[1] / sink.kv[0].shape()[1], desc.dim,
     ].map(|n| crate::kvcache::u32_of(n, "paged sealed attention dimensions"));
-    let mut params = [0; 15];
+    let mut params = [0; 17];
     for (dest, n) in params.iter_mut().zip(args) {
         *dest = n?;
     }
@@ -46,8 +56,19 @@ pub(super) fn attend(
         params[14] = cfg.config.tau_mass().to_bits();
         inputs.extend([project(&pre, &cfg.mask)?, state.sketches.clone(), state.headers.clone(),
             forest.array.clone(), cfg.rope.clone(), pad(&pre, desc.v_shared_offset)?.try_contiguous()?]);
+        if let Some(sr) = spill_route {
+            if pages.len() > 65536 {
+                return Err(Error::InvalidArgument("paged LRU routing exceeds 16-bit logical ID packing limit (65536)".into()));
+            }
+            params[15] = crate::kvcache::u32_of(sr.kappa, "paged spill kappa")?;
+            params[16] |= 1 | 2 | 8;
+            inputs.extend([sr.residency_bitmap.clone(), sr.lambda_per_layer.clone(), sr.selected_out, sr.deferred_out]);
+        }
     }
-    inputs.push(sealed.page_flags_gpu.clone());
+    if sealed.any_v_width_2b() {
+        params[16] |= 4;
+        inputs.push(sealed.page_flags_gpu.clone());
+    }
     let out = Array::op(Prim::PagedSealedAttention(params), q.dtype(), q.shape().to_vec(), Device::Gpu, inputs)?;
     if out.shape()[3] == desc.dim {
         Ok(out)
@@ -74,7 +95,7 @@ pub(super) fn rotary_scale(pre: &Array, cfg: &SparseParams) -> Result<Array> {
 }
 
 pub(crate) fn encode(
-    (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder), params: [u32; 15],
+    (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder), params: [u32; 17],
     inputs: &[Array], ins: &[Arc<Storage>], out: &Storage, scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     use super::super::sealed::ops::{bytes, encode_sealed_merge, sealed_merge_pipeline, sealed_split_bytes};
@@ -82,11 +103,29 @@ pub(crate) fn encode(
     let d = q.shape()[3];
     let suffix = crate::kvcache::store::kernel_dt(q.dtype(), inputs[8].dtype());
     let sparse = params[11] != 0;
+    let [kappa, rflags] = [params[15], params[16]];
+    let (use_lru, emit_def, has_page_flags, emit_sel) = (
+        (rflags & 1) != 0,
+        (rflags & 3) == 3 && kappa > 0,
+        (rflags & 4) != 0,
+        (rflags & 8) != 0,
+    );
+    let mut next_idx = if sparse { 20 } else { 14 };
+    let (bm_idx, lam_idx, sel_idx, def_idx) = if sparse && use_lru {
+        let bi = next_idx; next_idx += 1;
+        let li = next_idx; next_idx += 1;
+        let si = if emit_sel { let x = next_idx; next_idx += 1; Some(x) } else { None };
+        let di = if emit_def { let x = next_idx; next_idx += 1; Some(x) } else { None };
+        (Some(bi), Some(li), si, di)
+    } else {
+        (None, None, None, None)
+    };
+    let flags_idx = if has_page_flags && inputs.len() > next_idx { Some(next_idx) } else { None };
     let family = if sparse { "sparse" } else { "attend" };
     let name = format!("t1_tq4_paged_sealed_{family}_d{d}_{suffix}");
     let bind = |slot: usize, i: usize| enc.set_buffer(slot, ins[i].buffer(), inputs[i].offset() * inputs[i].dtype().size());
     let mut dispatches = 1;
-    let chosen = if sparse {
+    let chosen_scratch = if sparse {
         let [h, blocks, k] = [params[1], params[3], params[11]].map(|n| n as usize);
         let alloc = |n: usize| -> Result<Arc<Storage>> {
             let bytes = h.checked_mul(n).and_then(|n| n.checked_mul(4))
@@ -94,9 +133,15 @@ pub(crate) fn encode(
                 .ok_or_else(|| Error::Unsupported("paged sparse KV routing exceeds Metal allocation limit".into()))?;
             Ok(Arc::new(Storage::alloc(bytes)?))
         };
-        let keys = alloc(blocks)?;
-        let chosen = alloc(k)?;
-        let p = bytes([params[9], params[3], params[11], params[8], params[1], 0, 0, 0]);
+        let scratch_per_head = if emit_def {
+            blocks.checked_mul(2).ok_or_else(|| Error::Unsupported("paged sparse KV routing overflow".into()))?
+        } else {
+            blocks
+        };
+        let keys = alloc(scratch_per_head)?;
+        let chosen_buf = if sel_idx.is_none() { Some(alloc(k)?) } else { None };
+        let spill_flags = u32::from(use_lru) | (u32::from(emit_def) << 1);
+        let p = bytes([params[9], params[3], params[11], params[8], params[1], kappa, spill_flags, 0]);
         let score = ctx.pipeline("t1_tq4_paged_dyadic_score")?;
         super::super::sealed::ops::check_sealed_threads("t1_tq4_paged_dyadic_score", 128, score.max_total_threads_per_threadgroup())?;
         enc.set_pipeline(&score);
@@ -105,20 +150,30 @@ pub(crate) fn encode(
         bind(2, 1);
         enc.set_buffer(3, keys.buffer(), 0);
         enc.set_bytes(4, &p);
-        bind(5, 1);
-        bind(6, 1);
+        bind(5, bm_idx.unwrap_or(1));
+        bind(6, lam_idx.unwrap_or(1));
         enc.dispatch_threadgroups(MTLSize::x(h), MTLSize::x(128));
         let route = ctx.pipeline("t1_tq4_paged_dyadic_route")?;
         super::super::sealed::ops::check_sealed_threads("t1_tq4_paged_dyadic_route", 128, route.max_total_threads_per_threadgroup())?;
         enc.set_pipeline(&route);
         enc.set_buffer(0, keys.buffer(), 0);
-        enc.set_buffer(1, chosen.buffer(), 0);
+        if let Some(si) = sel_idx {
+            bind(1, si);
+        } else if let Some(c) = &chosen_buf {
+            enc.set_buffer(1, c.buffer(), 0);
+        }
         enc.set_bytes(2, &p);
-        enc.set_buffer(3, chosen.buffer(), 0);
+        if let Some(di) = def_idx {
+            bind(3, di);
+        } else if let Some(si) = sel_idx {
+            bind(3, si);
+        } else if let Some(c) = &chosen_buf {
+            enc.set_buffer(3, c.buffer(), 0);
+        }
         enc.dispatch_threadgroups(MTLSize::x(h), MTLSize::x(128));
         dispatches += 2;
         scratch.push(keys);
-        Some(chosen)
+        chosen_buf
     } else {
         None
     };
@@ -140,11 +195,9 @@ pub(crate) fn encode(
     let splits = if tq == 1 && read_pages != 0 { 1 + read_pages.div_ceil(split_pages) } else { 1 };
     let splits_u32 = crate::kvcache::u32_of(splits, "paged sealed splits")?;
     let split_pages_u32 = crate::kvcache::u32_of(split_pages, "paged sealed pages per split")?;
-    let flags_idx = if sparse { 20 } else { 14 };
-    let has_page_flags = inputs.len() > flags_idx;
     let mut dispatch_params = [0; 18];
-    dispatch_params[..15].copy_from_slice(&params);
-    dispatch_params[15..].copy_from_slice(&[splits_u32, split_pages_u32, u32::from(has_page_flags)]);
+    dispatch_params[..15].copy_from_slice(&params[..15]);
+    dispatch_params[15..].copy_from_slice(&[splits_u32, split_pages_u32, u32::from(flags_idx.is_some())]);
     enc.set_bytes(15, &bytes(dispatch_params));
     let split = if splits > 1 {
         let bytes = sealed_split_bytes(rows, splits, d, ctx.max_buffer_length)?;
@@ -153,17 +206,21 @@ pub(crate) fn encode(
         None
     };
     enc.set_buffer(21, split.as_deref().unwrap_or(out).buffer(), 0);
-    if has_page_flags {
-        bind(22, flags_idx);
+    if let Some(fi) = flags_idx {
+        bind(22, fi);
     } else {
         bind(22, 1);
     }
-    if let Some(chosen) = chosen {
-        enc.set_buffer(16, chosen.buffer(), 0);
+    if sparse {
+        if let Some(si) = sel_idx {
+            bind(16, si);
+        } else if let Some(chosen) = chosen_scratch {
+            enc.set_buffer(16, chosen.buffer(), 0);
+            scratch.push(chosen);
+        }
         for i in 0..4 {
             bind(17 + i, 16 + i);
         }
-        scratch.push(chosen);
     }
     enc.dispatch_threadgroups(MTLSize::new(tiles, hkv as usize, splits), MTLSize::x(128));
     if let Some(partial) = split {

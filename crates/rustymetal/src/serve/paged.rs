@@ -3,6 +3,7 @@
 
 pub(crate) mod batch;
 pub(crate) mod radix;
+pub(crate) mod spill;
 pub(crate) mod step;
 
 use self::radix::PagedRadixCache;
@@ -162,7 +163,9 @@ impl PagedEngineState {
         let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
         let spill = if kv_spill.enabled() {
             kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
-            Some(super::spill_arena::PagedSpillRuntime::new(num_slots, model.config.num_layers, kv_spill.clone())?)
+            let rt = super::spill_arena::PagedSpillRuntime::new(num_slots, model.config.num_layers, kv_spill.clone())?;
+            pool.set_on_block_free(rt.arena.invalidation_hook());
+            Some(rt)
         } else {
             None
         };
@@ -222,7 +225,7 @@ pub fn validate_paged_kv_config(
     has_mmproj: bool,
 ) -> Result<()> {
     let fast_gpu = exec_mode == ExecMode::Fast && device == Device::Gpu;
-    let sealed_fast_gpu = paged_sealed::effective_sealed(cfg.kv_config.quant, fast_gpu);
+    let sealed_fast_gpu = fast_gpu && paged_sealed::effective_sealed(cfg.kv_config.quant, fast_gpu);
     cfg.persist.kv_spill.validate(cfg.paged_kv, sealed_fast_gpu)?;
     if !cfg.paged_kv {
         return Ok(());
@@ -407,36 +410,15 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     Some(estimate(layers, kv_heads, head_dim, dt))
 }
 
-/// Record spill telemetry on `act` and `sched.metrics` when a paged sealed slot exceeds `gpu_pages`.
-pub(in crate::serve) fn record_paged_spill_step(
-    paged: &mut PagedEngineState,
-    slot_id: usize,
-    seq_len: usize,
-    top_k: usize,
-    act: &ActiveJob,
-    sched: &SharedScheduler,
-) {
-    let Some(rt) = paged.spill.as_mut() else { return };
-    let total_blocks = paged_sealed::complete(seq_len);
-    let gpu_cap = rt.cfg.gpu_pages.unwrap_or(64).max(1);
-    if total_blocks <= gpu_cap {
-        return;
-    }
-    let excess = total_blocks - gpu_cap;
-    let churn = excess.min(rt.cfg.kappa) as u32;
-    let mass = excess as f32 / total_blocks.max(1) as f32;
-    let k = top_k.max(1).min(total_blocks);
-    rt.step_id = rt.step_id.wrapping_add(1);
-    if let Some(sp) = act.job.cache.kv_spill.as_ref() {
-        sp.record(super::ctx_shift::SpillTelemetry { reason: "kv_spill", mass, churn, top_k: k, total_blocks });
-    }
-    sched.metrics.record_kv_spill_event();
-    sched.metrics.record_kv_spill_pages(churn as u64, churn as u64, u64::from(rt.cfg.transcode_v2b) * churn as u64, rt.arena.live_bytes() as u64);
-    let _ = slot_id;
-}
-
 /// Reset a paged slot to an empty `PagedSeq` (releasing all its physical blocks back to the pool).
-pub(in crate::serve) fn reset_paged_slot(slot: &mut EngineSlot, sched: Option<&SharedScheduler>) {
+pub(in crate::serve) fn reset_paged_slot(
+    slot: &mut EngineSlot,
+    sched: Option<&SharedScheduler>,
+    spill: Option<&mut super::spill_arena::PagedSpillRuntime>,
+) {
+    if let Some(sp) = spill {
+        sp.reset_slot(slot.id);
+    }
     if let Some(seq) = slot.cache.as_paged_mut() {
         let _ = seq.release();
     }
@@ -494,7 +476,7 @@ pub(in crate::serve) fn ensure_free_blocks_for_step(
             .min_by_key(|(_, s)| (s.last_used, s.id))
             .map(|(i, _)| i);
         if let Some(vi) = victim {
-            reset_paged_slot(&mut slots[vi], Some(sched));
+            reset_paged_slot(&mut slots[vi], Some(sched), paged.spill.as_mut());
             continue;
         }
         return Err((need, free));
@@ -535,6 +517,9 @@ pub(in crate::serve) fn restore_paged_prefix(
     };
     let slot_reusable = slot.cache.reusable_prefix(plan.tokens());
     if let Some((rn, forked_seq)) = radix_hit.filter(|(rn, _)| *rn > slot_reusable) {
+        if let Some(sp) = paged.spill.as_mut() {
+            sp.reset_slot(slot.id);
+        }
         slot.cache = SlotKv::Paged(forked_seq);
         slot.cached_tokens.clear();
         slot.cached_tokens.extend_from_slice(&prompt_tokens[..rn]);
@@ -573,6 +558,9 @@ pub(in crate::serve) fn restore_paged_prefix(
         }
         ReusePlan::Fresh | ReusePlan::RestoreAnchor(_, _) | ReusePlan::RestoreRing { .. } => {
             if !slot.cached_tokens.is_empty() || !seq.is_empty() {
+                if let Some(sp) = paged.spill.as_mut() {
+                    sp.reset_slot(slot.id);
+                }
                 let _ = seq.release();
                 slot.cached_tokens.clear();
                 slot.invalidate_rewind_ring(sched);
@@ -613,6 +601,9 @@ pub(in crate::serve) fn late_bind_paged_radix_prefix(
             .lookup_fork(&act.job.prompt_tokens, max_reuse, clock, &act.job.lora)?;
     if rn == 0 {
         return None;
+    }
+    if let Some(sp) = paged.spill.as_mut() {
+        sp.reset_slot(slot.id);
     }
     slot.cache = SlotKv::Paged(forked_seq);
     slot.cached_tokens.clear();

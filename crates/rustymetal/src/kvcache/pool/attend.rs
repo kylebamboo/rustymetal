@@ -312,4 +312,33 @@ impl PagedKvPool {
             ))
         } else { bytes }
     }
+
+    pub fn set_on_block_free(&self, hook: Arc<dyn Fn(u32) + Send + Sync>) {
+        lock_alloc(&self.alloc).set_on_free(hook);
+    }
+
+    pub fn flush_sealed_page_flags(&mut self) -> Result<()> {
+        if let Some(sealed) = &mut self.sealed {
+            sealed.flush_page_flags()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sparse_top_k(&self) -> usize {
+        self.sealed.as_ref().map_or(0, super::paged_sealed::seal_tx::SealedPool::sparse_top_k)
+    }
+
+    pub fn extract_sealed_page(&self, layer: usize, page_id: u32) -> Result<super::paged_sealed::seal_tx::RawSealedPage> {
+        self.sealed
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("sealed paged pool required".into()))?
+            .extract_page(layer, page_id)
+    }
+
+    pub fn upload_sealed_page(&mut self, layer: usize, page_id: u32, v_width: reference::tq4::CodeWidth, payload: &[u8]) -> Result<()> {
+        self.sealed
+            .as_mut()
+            .ok_or_else(|| Error::Unsupported("sealed paged pool required".into()))?
+            .upload_page(layer, page_id, v_width, payload)
+    }
 }

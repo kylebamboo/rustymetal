@@ -24,7 +24,6 @@ impl ExplicitServeOverrides {
     pub const PROFILE: Self = Self(1 << 7);
     pub const TQ4_BOUNDARIES: Self = Self(1 << 8);
     pub const PAGED_KV: Self = Self(1 << 9);
-    pub const KV_SPILL: Self = Self(1 << 10);
 
     pub const fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
@@ -117,9 +116,12 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
 
     let mut models = Vec::with_capacity(arr.len());
     let mut seen = std::collections::HashSet::new();
+    let mut seen_spill_dirs = std::collections::HashSet::new();
+    let base_spill_dir = base.serve.persist.kv_spill.spill_dir.clone();
     for (idx, item) in arr.iter().enumerate() {
         let mut entry = base.clone();
         let mut own_tq4_protect = false;
+        let own_spill_dir = item.get("kv_spill_dir").is_some_and(|v| !v.is_null());
         apply_model_fields(&mut entry, item, &mut own_tq4_protect)?;
         let sparse = entry.serve.kv_config.dyadic_sparse.is_some();
         if !sparse && !entry.serve.kv_config.quant.is_some_and(|q| q.is_tq4()) {
@@ -146,6 +148,13 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         entry.alias = alias.clone();
         entry.serve.alias = alias;
         entry.path = Some(p);
+        if !own_spill_dir && base_spill_dir.is_some()
+            && let Some(dir) = &mut entry.serve.persist.kv_spill.spill_dir
+            && !dir.as_os_str().is_empty() { *dir = dir.join(&entry.alias); }
+        if let Some(dir) = &entry.serve.persist.kv_spill.spill_dir
+            && !dir.as_os_str().is_empty() && !seen_spill_dirs.insert(dir.clone()) {
+            return Err(Error::InvalidArgument(format!("models[{idx}]: duplicate kv_spill_dir {:?} across models", dir)));
+        }
         if let Some(mtp_path) = opt_str(item, "mtp_model")? {
             if mtp_path.is_empty() {
                 return Err(Error::InvalidArgument(format!("models[{idx}]: \"mtp_model\" must not be empty")));

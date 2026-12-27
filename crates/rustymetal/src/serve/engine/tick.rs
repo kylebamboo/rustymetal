@@ -723,7 +723,7 @@ pub(in crate::serve) fn fail_active_slots(sched: &SharedScheduler, st: &mut Engi
             let _ = act.job.tx.send(JobEvent::Error { code, message: msg.into() });
         }
         if slot.cache.is_paged() {
-            crate::serve::paged::reset_paged_slot(slot, Some(sched));
+            crate::serve::paged::reset_paged_slot(slot, Some(sched), st.paged.as_mut().and_then(|p| p.spill.as_mut()));
         } else {
             sched.update_slot(slot.id, false, None, 0, 0);
         }

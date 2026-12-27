@@ -45,6 +45,15 @@ pub struct SlotQkv<'a> {
     pub v: &'a Array,
 }
 
+/// Per-(slot, layer) GPU LRU routing buffers passed into paged sealed attention when spilling is active.
+pub(crate) struct PagedSpillRouteLayer {
+    pub residency_bitmap: Array,
+    pub lambda_per_layer: Array,
+    pub kappa: usize,
+    pub selected_out: Array,
+    pub deferred_out: Array,
+}
+
 struct BatchSlotPlan {
     start_pos: usize,
     t: usize,
@@ -108,12 +117,14 @@ impl<'a> PagedBatchWriteTx<'a> {
         attn: AttnImpl,
         exec_mode: ExecMode,
     ) -> Result<Vec<Array>> {
-        self.write_and_attend_pre_rope(layer, slot_qkv, None, scale, attn, exec_mode)
+        self.write_and_attend_pre_rope(layer, slot_qkv, None, scale, attn, exec_mode, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_and_attend_pre_rope(
         &mut self, layer: usize, slot_qkv: &[SlotQkv<'_>], pre_rope: Option<&[(Array, Array)]>,
         scale: f32, attn: AttnImpl, exec_mode: ExecMode,
+        bypass_sparse: Option<&[bool]>, spill_routes: Option<&[Vec<Option<PagedSpillRouteLayer>>]>,
     ) -> Result<Vec<Array>> {
         if layer >= self.pool.layers {
             return Err(Error::InvalidArgument(format!("layer {layer} out of bounds ({})", self.pool.layers)));
@@ -213,8 +224,24 @@ impl<'a> PagedBatchWriteTx<'a> {
             let mut out = Vec::with_capacity(b);
             for (s, ((raw, fresh), plan)) in staged.iter_mut().zip(&self.slots).enumerate() {
                 let pre_q = pre_rope.map(|p| &p[s].0);
+                let bypass = bypass_sparse.and_then(|bs| bs.get(s).copied()).unwrap_or(false);
+                let sr = if bypass {
+                    None
+                } else {
+                    spill_routes
+                        .and_then(|rs| rs.get(s))
+                        .and_then(|ls| ls.get(layer))
+                        .and_then(Option::as_ref)
+                        .map(|r| paged_sealed::ops::SpillRouteArg {
+                            residency_bitmap: &r.residency_bitmap,
+                            lambda_per_layer: &r.lambda_per_layer,
+                            kappa: r.kappa,
+                            selected_out: r.selected_out.clone(),
+                            deferred_out: r.deferred_out.clone(),
+                        })
+                };
                 let o = next_pool.attend(layer, raw, fresh.as_ref(), &plan.target_blocks, plan.start_pos,
-                    slot_qkv[s].q, pre_q, scale)?;
+                    slot_qkv[s].q, pre_q, scale, bypass, sr)?;
                 out.push(o);
             }
             *sealed = next_pool;
@@ -333,7 +360,7 @@ impl<'a> PagedBatchWriteTx<'a> {
         if let Some(sealed) = &self.pending_sealed {
             let orig = self.pool.sealed.as_ref().ok_or_else(|| Error::Internal("missing committed sealed pool".into()))?;
             for (base, pending) in orig.arrays().zip(sealed.arrays()) {
-                if base.ptr_id() != pending.ptr_id() && !base.donatable(2, 1) {
+                if base.ptr_id() != pending.ptr_id() && !pending.is_evaluated() && !base.donatable(2, 1) {
                     return Err(Error::InvalidArgument(super::super::tq4::ERR_PAGED_DONATION.into()));
                 }
             }

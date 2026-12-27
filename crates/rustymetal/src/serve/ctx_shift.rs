@@ -39,6 +39,7 @@ impl SpillTelemetry {
 #[derive(Default, Debug)]
 pub struct RequestSpillState {
     inner: Mutex<Option<SpillTelemetry>>,
+    transcript_tokens: Mutex<Option<Vec<u32>>>,
 }
 
 impl RequestSpillState {
@@ -50,6 +51,16 @@ impl RequestSpillState {
 
     pub fn header(&self) -> Option<String> {
         self.inner.lock().ok().and_then(|g| g.as_ref().map(SpillTelemetry::format_header))
+    }
+
+    pub fn record_transcript_tokens(&self, tokens: Vec<u32>) {
+        if let Ok(mut guard) = self.transcript_tokens.lock() {
+            *guard = Some(tokens);
+        }
+    }
+
+    pub fn take_transcript_tokens(&self) -> Option<Vec<u32>> {
+        self.transcript_tokens.lock().ok().and_then(|mut g| g.take())
     }
 }
 

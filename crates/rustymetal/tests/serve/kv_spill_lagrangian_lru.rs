@@ -6,14 +6,14 @@
 
 use crate::tmp_path::TmpPath;
 use reference::fp::{CANONICAL_NAN_F16, f16_to_f32, f32_to_f16};
-use reference::ops::{add, mul};
+use reference::ops::{add, div, mul};
 use reference::rng::Rng;
-use reference::tq4::{BLOCK, CodeWidth, QS_WORDS_PER_BLOCK, encode_block, sign_mask};
+use reference::tq4::{BLOCK, CodeWidth, QS_WORDS_PER_BLOCK, encode_block, lut_c, sign_mask};
 use rustymetal::kvcache::lru_dual::{DEFAULT_BETA, DEFAULT_ETA, DEFAULT_KAPPA, DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, SeqDualLru, scale_free_z};
-use rustymetal::kvcache::{KvCacheConfig, PagedKvPool};
+use rustymetal::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant, PagedKvPool, SlotQkv};
 use rustymetal::serve::spill_arena::{KvSpillConfig, RequestSpillState, SealedPagePayload, SpillArena, SpillTelemetry, transcode_v4_to_v2};
 use rustymetal::serve::{ServeConfig, serve_with_listener};
-use rustymetal::{Device, Dtype};
+use rustymetal::{Array, AttnImpl, Device, Dtype, ExecMode};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -38,10 +38,16 @@ fn synthetic_page(rng: &mut Rng, heads: usize, head_dim: usize, is_keqv_shared: 
     SealedPagePayload { k_plane, v_qs, v_meta, v_mean, v_width: CodeWidth::Four, head_dim, heads, is_keqv_shared }
 }
 
-fn run_128_step_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) {
+fn gpu_rand_f16(rng: &mut Rng, shape: &[usize]) -> Array {
+    let n: usize = shape.iter().product();
+    let data: Vec<f32> = (0..n).map(|_| rng.uniform(-0.35, 0.35)).collect();
+    Array::from_slice(&data, shape, Device::Gpu).unwrap().try_astype(Dtype::F16).unwrap()
+}
+
+fn run_128_step_gpu_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<Vec<u32>>, Vec<u32>, Vec<Vec<u32>>) {
     let cfg = KvSpillConfig {
         spill_dir: Some(dir.to_path_buf()),
-        gpu_pages: Some(16),
+        gpu_pages: Some(4),
         kappa: DEFAULT_KAPPA,
         deterministic: true,
         transcode_v2b: true,
@@ -49,62 +55,87 @@ fn run_128_step_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<u32>, Vec<u
     };
     let arena = SpillArena::new(&cfg).unwrap();
     arena.set_test_jitter_us(jitter_us);
-    let lru_cfg = DualLruConfig { gpu_pages: 16, kappa: DEFAULT_KAPPA, beta: DEFAULT_BETA, eta: DEFAULT_ETA, pi_max: PI_MAX, deterministic: true };
-    let mut seq = SeqDualLru::new(1, lru_cfg).unwrap();
+    let lru_cfg = DualLruConfig { gpu_pages: 4, kappa: DEFAULT_KAPPA, beta: DEFAULT_BETA, eta: DEFAULT_ETA, pi_max: PI_MAX, deterministic: true };
+    let mut seq_lru = SeqDualLru::new(1, lru_cfg).unwrap();
     let mut rng = Rng::new(2026);
-    let page_ids: Vec<u32> = (0..64).collect();
-    let mut pages = Vec::with_capacity(64);
+    // 16 sealed pages (16 + 16*64 = 1040 tokens) on real GPU SealedTq4 pool, C_gpu = 4 pages.
+    let mut pool = PagedKvPool::new_with_config(1, 24, 1, 64, 64, Dtype::F16, Device::Gpu, Some(KvQuant::SealedTq4), false).unwrap();
+    let mut seq = pool.new_seq();
+    let pre_q = gpu_rand_f16(&mut rng, &[1, 1, 1040, 64]);
+    let pre_k = gpu_rand_f16(&mut rng, &[1, 1, 1040, 64]);
+    let pre_v = gpu_rand_f16(&mut rng, &[1, 1, 1040, 64]);
+    {
+        let mut seqs = [&mut seq];
+        let mut tx = pool.begin_batch_append(&mut seqs, &[1040]).unwrap();
+        let o = tx.write_and_attend_layer(0, &[SlotQkv { q: &pre_q, k: &pre_k, v: &pre_v }], 0.125, AttnImpl::Exact, ExecMode::Fast).unwrap();
+        tx.commit_with_roots(&[&o[0]]).unwrap();
+    }
+    let page_ids: Vec<u32> = seq.blocks()[..16].to_vec();
     for &pid in &page_ids {
-        let payload = synthetic_page(&mut rng, 1, 64, false);
-        arena.spill_page(0, pid, 0, &payload).unwrap();
-        pages.push(payload);
+        let evicted = seq_lru.layer_mut(0).unwrap().insert_resident(pid);
+        for ev in evicted {
+            let raw = pool.extract_sealed_page(0, ev).unwrap();
+            arena.spill_page(0, ev, pool.block_generation(ev), &raw.into()).unwrap();
+        }
     }
-    for &pid in &page_ids[..16] {
-        seq.layer_mut(0).unwrap().insert_resident(pid);
-    }
+    assert!(arena.live_bytes() > 0 && arena.slab_count() >= 1);
 
-    let (mut logit_bits, mut pi_bits, mut res_hist) = (Vec::with_capacity(128), Vec::with_capacity(128), Vec::with_capacity(128));
+    let (mut attn_bits, mut pi_bits, mut res_hist) = (Vec::with_capacity(128), Vec::with_capacity(128), Vec::with_capacity(128));
     for step in 0..128u64 {
-        let topic = ((step / 43) * 17) as usize % 48;
-        let z_scores: Vec<f32> = (0..64).map(|b| {
-            let dist = if (topic..topic + 12).contains(&b) { 10 + (b % 5) as u32 } else { 28 + ((b + step as usize) % 7) as u32 };
+        let topic = ((step / 43) * 5) as usize % 12;
+        let z_scores: Vec<f32> = (0..16).map(|b| {
+            let dist = if (topic..topic + 4).contains(&b) { 8 + (b % 3) as u32 } else { 26 + ((b + step as usize) % 7) as u32 };
             scale_free_z(64, dist)
         }).collect();
-        let dec = seq.layer(0).unwrap().select_step(&page_ids, &z_scores, 8).unwrap();
-        let reqs: Vec<_> = dec.deferred_prefetch.iter().map(|&pid| (0usize, pid, 0u32)).collect();
+        let dec = seq_lru.layer(0).unwrap().select_step(&page_ids, &z_scores, 4).unwrap();
+        let reqs: Vec<_> = dec.deferred_prefetch.iter().map(|&pid| (0usize, pid, pool.block_generation(pid))).collect();
         arena.dispatch_prefetch(step, reqs);
-        // Simulate step t attention logit fold from selected pages + barrier commit.
-        let mut acc = 0.0f32;
-        for &b in &dec.selected {
-            let pid = page_ids[b as usize];
-            let staged = arena.read_page(0, pid, 0).unwrap();
-            let byte_sum = staged.payload.iter().take(16).map(|&x| x as f32 * 1e-3).fold(0.0f32, add);
-            acc = add(acc, mul(z_scores[b as usize], byte_sum));
-        }
+        // Real GPU paged-sealed attention step on forked 1-token query.
+        let q1 = gpu_rand_f16(&mut rng, &[1, 1, 1, 64]);
+        let k1 = gpu_rand_f16(&mut rng, &[1, 1, 1, 64]);
+        let v1 = gpu_rand_f16(&mut rng, &[1, 1, 1, 64]);
+        let mut fork = seq.fork_prefix(1040).unwrap();
+        let step_bits = {
+            let mut seqs = [&mut fork];
+            let mut tx = pool.begin_batch_append(&mut seqs, &[1]).unwrap();
+            let o = tx.write_and_attend_layer(0, &[SlotQkv { q: &q1, k: &k1, v: &v1 }], 0.125, AttnImpl::Exact, ExecMode::Fast).unwrap();
+            tx.commit_with_roots(&[&o[0]]).unwrap();
+            o[0].to_bits().unwrap()
+        };
+        drop(fork);
+        // Step barrier: fault-in staged transcoded 2b pages into GPU SealedPool + spill evicted pages.
         let staged_pref = arena.await_step_barrier(step);
-        let pref_ids: Vec<u32> = staged_pref.iter().map(|p| p.page_id).collect();
-        let _evicted = seq.layer_mut(0).unwrap().commit_step_barrier(&page_ids, &dec, &pref_ids);
-        logit_bits.push(acc.to_bits());
-        pi_bits.push(seq.layer(0).unwrap().pi().to_bits());
-        res_hist.push(seq.layer(0).unwrap().resident_pages().to_vec());
+        let mut pref_ids = Vec::with_capacity(staged_pref.len());
+        for st in staged_pref {
+            pool.upload_sealed_page(st.layer, st.page_id, st.v_width, &st.payload).unwrap();
+            pref_ids.push(st.page_id);
+        }
+        pool.flush_sealed_page_flags().unwrap();
+        let evicted = seq_lru.layer_mut(0).unwrap().commit_step_barrier(&page_ids, &dec, &pref_ids);
+        for ev in evicted {
+            let raw = pool.extract_sealed_page(0, ev).unwrap();
+            arena.spill_page(0, ev, pool.block_generation(ev), &raw.into()).unwrap();
+        }
+        attn_bits.push(step_bits);
+        pi_bits.push(seq_lru.layer(0).unwrap().pi().to_bits());
+        res_hist.push(seq_lru.layer(0).unwrap().resident_pages().to_vec());
     }
-    (logit_bits, pi_bits, res_hist)
+    (attn_bits, pi_bits, res_hist)
 }
 
 #[test]
 fn kv_spill_determinism_0ulp_under_3ms_jitter_128_steps() {
     let dir_a = TmpPath::dir("kv-spill-det-a", "slabs");
     let dir_b = TmpPath::dir("kv-spill-det-b", "slabs");
-    let (logits_0, pi_0, res_0) = run_128_step_trace(0, &dir_a);
-    let (logits_j, pi_j, res_j) = run_128_step_trace(3000, &dir_b);
-    assert_eq!(logits_0, logits_j, "logits diverged under 0..3 ms synthetic jitter");
+    let (logits_0, pi_0, res_0) = run_128_step_gpu_trace(0, &dir_a);
+    let (logits_j, pi_j, res_j) = run_128_step_gpu_trace(3000, &dir_b);
+    assert_eq!(logits_0, logits_j, "GPU paged-sealed attention outputs diverged under 0..3 ms synthetic jitter");
     assert_eq!(pi_0, pi_j, "pi trajectory diverged under 0..3 ms synthetic jitter");
     assert_eq!(res_0, res_j, "residency set R diverged under 0..3 ms synthetic jitter");
 }
 
 #[test]
 fn kv_spill_budget_convergence_and_5sigma_needle_recall() {
-    // 512 middle pages (~32K tokens), C_gpu = 25% (128 pages), top_k = 32, kappa = 2, 2 topic shifts.
     let (n_pages, c_gpu, top_k, kappa) = (512usize, 128usize, 32usize, DEFAULT_KAPPA);
     let page_ids: Vec<u32> = (0..n_pages as u32).collect();
     for dim in [64usize, 80, 128, 256, 512] {
@@ -126,7 +157,6 @@ fn kv_spill_budget_convergence_and_5sigma_needle_recall() {
                     (d_half + ((rng.next_u64() % 5) as i32 - 2)).clamp(0, dim as i32) as u32
                 };
                 let dist = if b == needle_blk {
-                    // +5 sigma sharp needle (guaranteed high z).
                     let target = ((dim as f32) - 5.5 * (dim as f32).sqrt()) * 0.5;
                     target.max(0.0) as u32
                 } else { base_dist };
@@ -135,22 +165,14 @@ fn kv_spill_budget_convergence_and_5sigma_needle_recall() {
             let dec = lru.select_step(&page_ids, &z_scores, top_k).unwrap();
             let pref = dec.deferred_prefetch.clone();
             lru.commit_step_barrier(&page_ids, &dec, &pref);
-            // Measure steady-state window after each topic settles (steps 30..80, 110..160, 190..240).
-            if (step % 80) >= 30 {
-                steady_misses.push(dec.misses as f64);
-            }
-            // Check +5 sigma needle recall when needle is cold and pi is in realistic steady range.
+            if (step % 80) >= 30 { steady_misses.push(dec.misses as f64); }
             if (step % 80) >= 30 && lru.pi() < 4.5 {
                 needle_total += 1;
                 if dec.selected.contains(&(needle_blk as u32)) { needle_hits += 1; }
             }
         }
         let avg_page_ins = steady_misses.iter().sum::<f64>() / steady_misses.len() as f64;
-        assert!(
-            avg_page_ins <= kappa as f64 + 0.15,
-            "d={dim}: steady-state page-ins/step {avg_page_ins:.3} exceeded kappa+0.15 ({:.2})",
-            kappa as f64 + 0.15
-        );
+        assert!(avg_page_ins <= kappa as f64 + 0.15, "d={dim}: avg_page_ins {avg_page_ins:.3} > {:.2}", kappa as f64 + 0.15);
         assert!(needle_total > 0 && needle_hits == needle_total, "d={dim}: needle recall {needle_hits}/{needle_total} < 100%");
     }
 }
@@ -164,7 +186,6 @@ fn kv_spill_cow_abort_safety_generation_isolation_and_slab_reclaim() {
     {
         let arena = SpillArena::new(&cfg).unwrap();
         arena.set_test_jitter_us(2000);
-        // Write enough pages to span multiple 1 MiB slabs (> 2 MiB -> >= 3 slabs).
         for pid in 0..40u32 {
             let (vw, bytes, tr) = arena.spill_page(0, pid, 1, &payload).unwrap();
             assert_eq!(vw, CodeWidth::Two);
@@ -173,77 +194,144 @@ fn kv_spill_cow_abort_safety_generation_isolation_and_slab_reclaim() {
         }
         assert!(arena.slab_count() >= 2, "expected multi-slab spill, got {}", arena.slab_count());
 
-        // Pin pages for 4 COW sessions, dispatch async prefetch, abort 2 of 4 sessions mid-prefetch.
+        // Cross-slot shared PagePinTable protects COW-shared pages across sibling SeqDualLru slots.
         let pins = PagePinTable::default();
-        let mut lru = LayerDualLru::new(0, DualLruConfig { gpu_pages: 2, ..DualLruConfig::default() }, pins.clone());
-        let g0 = pins.pin(0, 0);
-        let g1 = pins.pin(0, 1);
-        lru.insert_resident(0);
-        lru.insert_resident(1);
-        let evicted = lru.insert_resident(2);
-        assert!(!evicted.contains(&0) && !evicted.contains(&1), "pinned COW pages must never be evicted");
+        let slot_a = SeqDualLru::new_with_pins(1, DualLruConfig { gpu_pages: 2, ..DualLruConfig::default() }, pins.clone()).unwrap();
+        let mut slot_b = SeqDualLru::new_with_pins(1, DualLruConfig { gpu_pages: 2, ..DualLruConfig::default() }, pins.clone()).unwrap();
+        let g0 = slot_a.pins().pin(0, 0);
+        let g1 = slot_a.pins().pin(0, 1);
+        slot_b.layer_mut(0).unwrap().insert_resident(0);
+        slot_b.layer_mut(0).unwrap().insert_resident(1);
+        let evicted = slot_b.layer_mut(0).unwrap().insert_resident(2);
+        assert!(!evicted.contains(&0) && !evicted.contains(&1), "slot B must never evict COW page pinned by slot A");
         drop((g0, g1));
         assert!(!pins.is_pinned(0, 0) && !pins.is_pinned(0, 1));
 
-        // Dispatch prefetches for sessions 0..4, then immediately abort sessions 2 & 3 (pages 20..40).
+        // Ghost-residency check: deterministic commit_step_barrier must NOT admit invalidated pages.
+        let mut lru_det = LayerDualLru::new(0, DualLruConfig { gpu_pages: 2, kappa: 2, deterministic: true, ..DualLruConfig::default() }, pins.clone());
+        lru_det.insert_resident(0);
+        let dec = lru_det.select_step(&[0, 1, 2], &[2.0, 2.0, 2.0], 1).unwrap();
+        assert!(!dec.deferred_prefetch.is_empty());
+        lru_det.commit_step_barrier(&[0, 1, 2], &dec, &[]);
+        for &p in &dec.deferred_prefetch {
+            assert!(!lru_det.is_resident(p), "failed/invalidated deferred page {p} must not become ghost-resident");
+        }
+
+        // Dispatch prefetches for 40 pages, then abort 20..40 mid-prefetch.
         arena.dispatch_prefetch(1, (0..40u32).map(|p| (0, p, 1)).collect());
         for aborted_pid in 20..40u32 {
             let next_gen = arena.invalidate_page(aborted_pid);
             assert_eq!(next_gen, 2);
-            assert!(arena.read_page(0, aborted_pid, 1).is_none(), "stale generation read must be rejected");
+            assert!(arena.read_page(0, aborted_pid, 1).is_none());
         }
         let staged = arena.await_step_barrier(1);
-        for p in &staged {
-            assert!(p.page_id < 20, "aborted session page {} leaked past step barrier!", p.page_id);
-        }
-        // Surviving sessions (0..20) still readable cleanly.
+        for p in &staged { assert!(p.page_id < 20, "aborted page {} leaked past barrier", p.page_id); }
         assert!(arena.read_page(0, 0, 1).is_some());
-        assert!(arena.read_page(0, 19, 1).is_some());
-        // Stale write rejected.
         assert!(arena.spill_page(0, 20, 1, &payload).is_err());
+
+        // Emptying ALL remaining entries must immediately reclaim even the active slab (0 FD/file leak).
+        for pid in 0..20u32 { arena.invalidate_page(pid); }
+        assert_eq!(arena.slab_count(), 0, "emptied active slab must be reclaimed immediately");
+        assert_eq!(arena.live_bytes(), 0);
     }
-    // On Drop: every slab file created by SpillArena must be reclaimed & unlinked (zero FD/file leaks).
     let remaining: Vec<_> = std::fs::read_dir(&*dir).unwrap().flatten().collect();
-    assert!(remaining.is_empty(), "expected 0 slab files after SpillArena drop, found {remaining:?}");
+    assert!(remaining.is_empty(), "expected 0 slab files after drop, found {remaining:?}");
+
+    // Non-deterministic mode drains retired steps without leaking completed_steps.
+    let nd_cfg = KvSpillConfig { spill_dir: None, gpu_pages: Some(2), kappa: 2, deterministic: false, transcode_v2b: true, explicit: true };
+    let nd_arena = SpillArena::new(&nd_cfg).unwrap();
+    nd_arena.set_test_jitter_us(500);
+    nd_arena.spill_page(0, 0, 0, &payload).unwrap();
+    for s in 1..=10u64 {
+        nd_arena.dispatch_prefetch(s, vec![(0, 0, 0)]);
+        let _ = nd_arena.await_step_barrier(s);
+    }
 }
 
 #[test]
 fn kv_spill_transcode_v4_to_v2_semantics_and_keqv_gate() {
     let mut rng = Rng::new(1337);
+    let thresh = f32::from_bits(0x3df9_de36);
+    let c2_pos = [f32::from_bits(0x3d67_7c23), f32::from_bits(0x3e3f_ff2d)];
     for (heads, dim) in [(8usize, 128usize), (1, 256), (1, 512), (2, 64)] {
         let mut page = synthetic_page(&mut rng, heads, dim, false);
         assert_eq!(page.byte_len(), heads * 72 * dim);
-        // Inject explicit 0x0000 zero-block and CANONICAL_NAN_F16 / +Inf poison blocks.
+        // Special / boundary blocks: +0.0, -0.0, CANONICAL_NAN, +Inf, -Inf, F16 overflow, F16 underflow.
         page.v_meta[0] = 0x0000;
-        page.v_meta[1] = CANONICAL_NAN_F16;
-        page.v_meta[2] = 0x7c00; // +Inf F16 -> must poison to CANONICAL_NAN_F16
-        let cold = transcode_v4_to_v2(&page);
+        page.v_meta[1] = 0x8000;
+        page.v_meta[2] = CANONICAL_NAN_F16;
+        page.v_meta[3] = 0x7c00; // +Inf
+        page.v_meta[4] = 0xfc00; // -Inf
+        // Block 5: max finite F16 (0x7bff = 65504.0) with all codes4 = 15 (|c4| > c2_pos[1]) -> sigma2 > 65504 -> overflow -> CANONICAL_NAN_F16.
+        page.v_meta[5] = 0x7bff;
+        for w in &mut page.v_qs[5 * QS_WORDS_PER_BLOCK..6 * QS_WORDS_PER_BLOCK] { *w = 0xffff_ffff; }
+        // Block 6: smallest subnormal F16 (0x0001) with all codes4 = 8 (small |c4| < c2_pos[0]) -> sigma2 underflows to 0 -> 0x0000.
+        page.v_meta[6] = 0x0001;
+        for w in &mut page.v_qs[6 * QS_WORDS_PER_BLOCK..7 * QS_WORDS_PER_BLOCK] { *w = 0x8888_8888; }
+
+        let cold = transcode_v4_to_v2(&page).unwrap();
         assert_eq!(cold.v_width, CodeWidth::Two);
         assert_eq!(cold.byte_len(), heads * 56 * dim, "exact 72*D -> 56*D byte savings failed for H={heads}, D={dim}");
         assert_eq!(cold.k_plane, page.k_plane, "0-ULP K-plane parity violated");
         assert_eq!(cold.v_mean, page.v_mean, "v_mean must remain untouched");
-        assert_eq!(cold.v_meta[0], 0x0000, "0x0000 zero-block must be preserved");
-        assert_eq!(&cold.v_qs[0..4], &[0u32; 4]);
-        assert_eq!(cold.v_meta[1], CANONICAL_NAN_F16, "CANONICAL_NAN_F16 poison must be preserved");
-        assert_eq!(cold.v_meta[2], CANONICAL_NAN_F16, "+Inf meta must canonicalize to CANONICAL_NAN_F16");
-        for &m in &cold.v_meta[3..] {
-            assert!(f16_to_f32(m).is_finite(), "normal block produced non-finite sigma2: {m:#06x}");
+        for b in [0usize, 1, 6] {
+            assert_eq!(cold.v_meta[b], 0x0000, "block {b} must canonicalize to 0x0000");
+            assert_eq!(&cold.v_qs[b * 4..(b + 1) * 4], &[0u32; 4]);
         }
+        for b in [2usize, 3, 4, 5] {
+            assert_eq!(cold.v_meta[b], CANONICAL_NAN_F16, "block {b} must canonicalize to CANONICAL_NAN_F16");
+            assert_eq!(&cold.v_qs[b * 4..(b + 1) * 4], &[0u32; 4]);
+        }
+        // Bit-exact normal-block reference check on block 7.
+        let mut w4 = [0u32; QS_WORDS_PER_BLOCK];
+        w4.copy_from_slice(&page.v_qs[7 * QS_WORDS_PER_BLOCK..8 * QS_WORDS_PER_BLOCK]);
+        let codes4 = CodeWidth::Four.unpack(&w4);
+        let (mut codes2, mut num, mut den) = ([0u32; 64], 0.0f32, 0.0f32);
+        for i in 0..64 {
+            let c4 = lut_c(codes4[i] as usize);
+            let bin = usize::from(c4.abs() >= thresh);
+            let q2 = if c4 < 0.0 { (1 - bin) as u32 } else { (2 + bin) as u32 };
+            codes2[i] = q2;
+            let c2 = if q2 >= 2 { c2_pos[q2 as usize - 2] } else { -c2_pos[1 - q2 as usize] };
+            num = add(num, mul(c4, c2));
+            den = add(den, mul(c2, c2));
+        }
+        let exp_sigma2 = f32_to_f16(mul(f16_to_f32(page.v_meta[7]), div(num, den)));
+        assert_eq!(cold.v_meta[7], exp_sigma2, "bit-exact sigma2 mismatch on normal block");
+        assert_eq!(&cold.v_qs[7 * 4..8 * 4], &CodeWidth::Two.pack(&codes2)[..4]);
 
-        // Gemma-4 k_eq_v shared-plane page must be skipped verbatim.
+        // Gemma-4 k_eq_v shared-plane page and non-Four pages must pass through unchanged.
         let mut keqv = page.clone();
         keqv.is_keqv_shared = true;
-        let unchanged = transcode_v4_to_v2(&keqv);
-        assert_eq!(unchanged, keqv, "k_eq_v shared page must never be transcoded V4->V2");
+        assert_eq!(transcode_v4_to_v2(&keqv).unwrap(), keqv);
+        assert_eq!(transcode_v4_to_v2(&cold).unwrap(), cold);
+        let mut k3 = page.clone();
+        k3.v_width = CodeWidth::Three;
+        assert_eq!(transcode_v4_to_v2(&k3).unwrap(), k3);
+
+        // Short v_qs must return Err rather than panic.
+        let mut bad = page.clone();
+        bad.v_qs.pop();
+        assert!(transcode_v4_to_v2(&bad).is_err());
     }
-    // Verify BlockAllocator generation increments on PagedSeq drop.
-    let pool = PagedKvPool::new(1, 4, 1, 64, 64, Dtype::F16, Device::Cpu).unwrap();
+    // Verify real PagedSeq allocation + drop increments BlockAllocator generation (0 -> 1).
+    let mut pool = PagedKvPool::new(1, 4, 1, 64, 64, Dtype::F16, Device::Cpu).unwrap();
     assert_eq!(pool.block_generation(0), 0);
+    {
+        let mut seq = pool.new_seq();
+        let k = Array::from_slice(&vec![0.1f32; 64], &[1, 1, 1, 64], Device::Cpu).unwrap().try_astype(Dtype::F16).unwrap();
+        let mut tx = pool.begin_append(&mut seq, 1).unwrap();
+        tx.write_layer(0, &k, &k).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(seq.blocks()[0], 0);
+        assert_eq!(pool.block_generation(0), 0);
+    }
+    assert_eq!(pool.block_generation(0), 1, "dropping PagedSeq must increment freed block generation");
 }
 
 fn http_raw(port: u16, req: &str) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     s.write_all(req.as_bytes()).unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
@@ -252,57 +340,140 @@ fn http_raw(port: u16, req: &str) -> String {
 
 #[test]
 fn kv_spill_http_header_metrics_and_response_store_escalated_exact() {
-    // 1. Canonical header format unit check.
     let st = RequestSpillState::default();
     st.record(SpillTelemetry { reason: "kv_spill", mass: 0.25, churn: 2, top_k: 32, total_blocks: 128 });
     assert_eq!(st.header().as_deref(), Some("kv_spill;mass=0.250000;churn=2;top_k=32;total_blocks=128"));
 
-    // 2. Live HTTP server test: /v1/responses turn-boundary escalated_exact + X-RustyMetal-Kv-Spill + /metrics.
-    let model = crate::agentic::build_tiny_model(Device::Cpu);
-    let tok = crate::agentic::build_agentic_tokenizer();
+    let model = Arc::new(crate::agentic::build_tiny_model(Device::Cpu));
+    let tok = Arc::new(crate::agentic::build_agentic_tokenizer());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut cfg = ServeConfig {
-        slots: 1,
-        ctx_size: 256,
-        prefill_chunk: 64,
-        metrics: true,
-        kv_config: KvCacheConfig::default(),
-        ..ServeConfig::default()
+        slots: 1, ctx_size: 128, prefill_chunk: 128, metrics: true, kv_config: KvCacheConfig::default(), ..ServeConfig::default()
     };
     cfg.persist.context_shift = true;
-    let model = Arc::new(model);
-    let tok = Arc::new(tok);
     let (m2, t2) = (Arc::clone(&model), Arc::clone(&tok));
     let (tx, rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let _ = serve_with_listener(listener, &m2, &t2, cfg, Some(tx));
-    });
+    let server = std::thread::spawn(move || { let _ = serve_with_listener(listener, &m2, &t2, cfg, Some(tx)); });
     let handle = rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
+    // Non-bool kv_spill_escalate_exact must return HTTP 400.
+    let bad_body = r#"{"model":"rustymetal","input":"hi","kv_spill_escalate_exact":"yes"}"#;
+    let bad_resp = http_raw(port, &format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}", bad_body.len()));
+    assert!(bad_resp.starts_with("HTTP/1.1 400"), "non-bool kv_spill_escalate_exact must return 400: {bad_resp}");
+
+    // Turn 1 -> Turn 2 with escalated_exact: true.
     let body1 = r#"{"model":"rustymetal","input":"hello world","max_output_tokens":2,"stream":false}"#;
-    let req1 = format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body1}", body1.len());
-    let resp1 = http_raw(port, &req1);
+    let resp1 = http_raw(port, &format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body1}", body1.len()));
     assert!(resp1.starts_with("HTTP/1.1 200 OK"), "{resp1}");
-    let json1 = resp1.split("\r\n\r\n").nth(1).unwrap();
-    let parsed1 = rustymetal::json::parse(json1).unwrap();
+    let parsed1 = rustymetal::json::parse(resp1.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     let resp_id = parsed1.get("id").and_then(rustymetal::json::Json::as_str).unwrap().to_string();
 
-    // Turn 2 with opt-in turn-boundary lossless recall (`kv_spill_escalate_exact: true`).
     let body2 = format!(r#"{{"model":"rustymetal","previous_response_id":"{resp_id}","input":"follow up","max_output_tokens":2,"stream":false,"kv_spill_escalate_exact":true}}"#);
-    let req2 = format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body2}", body2.len());
-    let resp2 = http_raw(port, &req2);
+    let resp2 = http_raw(port, &format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body2}", body2.len()));
     assert!(resp2.starts_with("HTTP/1.1 200 OK"), "{resp2}");
-    assert!(
-        resp2.contains("X-RustyMetal-Kv-Spill: escalated_exact;mass="),
-        "expected X-RustyMetal-Kv-Spill header on escalated_exact turn, got:\n{resp2}"
-    );
+    assert!(resp2.contains("X-RustyMetal-Kv-Spill: escalated_exact;mass="), "{resp2}");
     assert!(resp2.contains("Access-Control-Expose-Headers:") && resp2.contains("X-RustyMetal-Kv-Spill"));
 
+    // /v1/completions emits X-RustyMetal-Kv-Spill on ctx_shift (prompt > ctx_size=128).
+    let long_prompt = "hello ".repeat(80);
+    let cmpl_body = format!(r#"{{"model":"rustymetal","prompt":"{long_prompt}","max_tokens":1,"stream":false}}"#);
+    let cmpl_resp = http_raw(port, &format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cmpl_body}", cmpl_body.len()));
+    assert!(cmpl_resp.starts_with("HTTP/1.1 200 OK"), "{cmpl_resp}");
+    assert!(cmpl_resp.contains("X-RustyMetal-Kv-Spill: ctx_shift;mass="), "/v1/completions must emit X-RustyMetal-Kv-Spill: {cmpl_resp}");
+
     let metrics = http_raw(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert!(metrics.contains("rustymetal:kv_spill_events_total 1\n"), "{metrics}");
+    assert!(metrics.contains("rustymetal:kv_spill_events_total 2\n"), "{metrics}");
     assert!(metrics.contains("rustymetal:kv_spill_escalated_exact_total 1\n"), "{metrics}");
 
     handle.shutdown();
     let _ = server.join();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn kv_spill_live_paged_serve_writes_slabs_and_emits_headers() {
+    let spill_dir = TmpPath::dir("kv-spill-live-serve", "slabs");
+    let mut model = crate::paged_kv::build_model(Device::Gpu);
+    model.exec_mode = ExecMode::Fast;
+    model.attn_impl = AttnImpl::Exact;
+    let model = Arc::new(model);
+    let tok = Arc::new(crate::paged_kv::build_tokenizer());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = ServeConfig {
+        slots: 1,
+        ctx_size: 512,
+        prefill_chunk: 512,
+        metrics: true,
+        paged_kv: true,
+        kv_config: KvCacheConfig {
+            quant: Some(KvQuant::SealedTq4),
+            store_dtype: Some(Dtype::BF16),
+            dyadic_sparse: Some(DyadicSparseConfig::new(2)),
+            ..KvCacheConfig::default()
+        },
+        ..ServeConfig::default()
+    };
+    cfg.persist.kv_spill = KvSpillConfig {
+        spill_dir: Some(spill_dir.to_path_buf()),
+        gpu_pages: Some(2),
+        kappa: 2,
+        deterministic: true,
+        transcode_v2b: true,
+        explicit: true,
+    };
+    let (m2, t2) = (Arc::clone(&model), Arc::clone(&tok));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || { let _ = serve_with_listener(listener, &m2, &t2, cfg, Some(tx)); });
+    let handle = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+
+    // Byte-level tokenizer: 320 ASCII chars -> 320+ tokens -> >= 4 sealed pages > gpu_pages=2.
+    let long_text = "alpha beta gamma delta ".repeat(14);
+
+    // 1. max_tokens=1 JSON request: prefill spill must emit X-RustyMetal-Kv-Spill and write real slabs.
+    let body_pre = format!(r#"{{"model":"rustymetal","messages":[{{"role":"user","content":"{long_text}"}}],"max_tokens":1,"stream":false}}"#);
+    let resp_pre = http_raw(port, &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_pre}", body_pre.len()));
+    assert!(resp_pre.starts_with("HTTP/1.1 200 OK"), "{resp_pre}");
+    assert!(resp_pre.contains("X-RustyMetal-Kv-Spill: kv_spill;"), "max_tokens=1 prefill spill missing header:\n{resp_pre}");
+
+    // 2. SSE streaming request with 4 decode tokens: delayed SSE headers must include X-RustyMetal-Kv-Spill!
+    let body_sse = format!(r#"{{"model":"rustymetal","messages":[{{"role":"user","content":"{long_text}"}}],"max_tokens":4,"stream":true}}"#);
+    let resp_sse = http_raw(port, &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_sse}", body_sse.len()));
+    assert!(resp_sse.starts_with("HTTP/1.1 200 OK"), "{resp_sse}");
+    assert!(resp_sse.contains("X-RustyMetal-Kv-Spill: kv_spill;"), "SSE spill missing header:\n{resp_sse}");
+
+    // 3. /v1/completions streaming request under live spill.
+    let body_cmpl = format!(r#"{{"model":"rustymetal","prompt":"{long_text}","max_tokens":3,"stream":true}}"#);
+    let resp_cmpl = http_raw(port, &format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_cmpl}", body_cmpl.len()));
+    assert!(resp_cmpl.starts_with("HTTP/1.1 200 OK"), "{resp_cmpl}");
+    assert!(resp_cmpl.contains("X-RustyMetal-Kv-Spill: kv_spill;"), "/v1/completions SSE missing header:\n{resp_cmpl}");
+
+    // 4. Verify real Prometheus counters and real on-disk NVMe slabs!
+    let metrics = http_raw(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let parse_metric = |name: &str| -> u64 {
+        metrics.lines().find_map(|l| l.strip_prefix(&format!("{name} "))).and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    };
+    assert!(parse_metric("rustymetal:kv_spill_page_outs_total") > 0, "expected real page_outs > 0:\n{metrics}");
+    assert!(parse_metric("rustymetal:kv_spill_page_ins_total") > 0, "expected real page_ins > 0:\n{metrics}");
+    assert!(parse_metric("rustymetal:kv_spill_transcoded_v2b_total") > 0, "expected real transcoded_v2b > 0:\n{metrics}");
+    assert!(parse_metric("rustymetal:kv_spill_bytes") > 0, "expected real kv_spill_bytes > 0:\n{metrics}");
+    let slabs_now: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
+    assert!(!slabs_now.is_empty(), "expected real NVMe slab file(s) in spill_dir");
+
+    // 5. /v1/responses turn-boundary escalated_exact on live paged GPU server (bypasses sparse/spilled KV).
+    let r_body1 = format!(r#"{{"model":"rustymetal","input":"{long_text}","max_output_tokens":2,"stream":false}}"#);
+    let r_resp1 = http_raw(port, &format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{r_body1}", r_body1.len()));
+    assert!(r_resp1.starts_with("HTTP/1.1 200 OK"), "{r_resp1}");
+    let r_id = rustymetal::json::parse(r_resp1.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+        .get("id").and_then(rustymetal::json::Json::as_str).unwrap().to_string();
+    let r_body2 = format!(r#"{{"model":"rustymetal","previous_response_id":"{r_id}","input":"verify","max_output_tokens":2,"stream":false,"kv_spill_escalate_exact":true}}"#);
+    let r_resp2 = http_raw(port, &format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{r_body2}", r_body2.len()));
+    assert!(r_resp2.starts_with("HTTP/1.1 200 OK"), "{r_resp2}");
+    assert!(r_resp2.contains("X-RustyMetal-Kv-Spill: escalated_exact;"), "paged escalated_exact missing header:\n{r_resp2}");
+
+    handle.shutdown();
+    let _ = server.join();
+    let slabs_after: Vec<_> = std::fs::read_dir(&*spill_dir).unwrap().flatten().collect();
+    assert!(slabs_after.is_empty(), "expected 0 slab files after shutdown, found {slabs_after:?}");
 }

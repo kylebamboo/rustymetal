@@ -8,12 +8,22 @@ pub(crate) fn lock_alloc(alloc: &Mutex<BlockAllocator>) -> MutexGuard<'_, BlockA
     alloc.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone)]
+struct FreeHook(Arc<dyn Fn(u32) + Send + Sync>);
+
+impl std::fmt::Debug for FreeHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreeHook")
+    }
+}
+
 /// Reference-counted physical block allocator for a [`super::PagedKvPool`].
 #[derive(Clone, Debug)]
 pub struct BlockAllocator {
     free: Vec<u32>,
     refs: Vec<u32>,
     generations: Vec<u32>,
+    on_free: Option<FreeHook>,
 }
 
 impl BlockAllocator {
@@ -23,7 +33,11 @@ impl BlockAllocator {
             .map_err(|_| Error::InvalidArgument(format!("num_blocks {num_blocks} exceeds u32::MAX")))?;
         // Push in reverse so block 0 is allocated first (deterministic).
         let free: Vec<u32> = (0..n).rev().collect();
-        Ok(BlockAllocator { free, refs: vec![0; num_blocks], generations: vec![0; num_blocks] })
+        Ok(BlockAllocator { free, refs: vec![0; num_blocks], generations: vec![0; num_blocks], on_free: None })
+    }
+
+    pub(crate) fn set_on_free(&mut self, hook: Arc<dyn Fn(u32) + Send + Sync>) {
+        self.on_free = Some(FreeHook(hook));
     }
 
     pub fn capacity(&self) -> usize {
@@ -89,6 +103,9 @@ impl BlockAllocator {
                 *g = g.wrapping_add(1);
             }
             self.free.push(block_id);
+            if let Some(hook) = &self.on_free {
+                hook.0(block_id);
+            }
         }
         Ok(())
     }
