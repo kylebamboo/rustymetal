@@ -245,9 +245,11 @@ pub fn resolve_attn_for_model(
     if let Some(a) = explicit {
         return a;
     }
-    if exec_mode == ExecMode::Fast
-        && supports_flash_attention(model, &crate::kvcache::resolve_kv_config(model, *kv).0)
-    {
+    let mut resolved_kv = crate::kvcache::resolve_kv_config(model, *kv).0;
+    if resolved_kv.window.is_some() && resolved_kv.quant == Some(KvQuant::Auto) {
+        resolved_kv.quant = None;
+    }
+    if exec_mode == ExecMode::Fast && supports_flash_attention(model, &resolved_kv) {
         AttnImpl::Flash
     } else {
         AttnImpl::Exact
@@ -255,15 +257,15 @@ pub fn resolve_attn_for_model(
 }
 
 /// Resolve router-entry attention once the model is loaded: explicit `--attn` / JSON `"attn"`
-/// stays fail-closed, while auto-selected `Flash` falls back to `Exact` on unsupported models.
+/// stays fail-closed, while omitted / `"auto"` selects `Flash` in `ExecMode::Fast` when supported
+/// (and `Exact` under `paged_kv`, `ExecMode::Exact`, or non-Flash models).
 pub(super) fn resolve_router_attn(model: &LlamaModel, requested: AttnImpl, cfg: &ServeConfig) -> AttnImpl {
-    if !cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN)
-        && requested == AttnImpl::Flash
-        && !supports_flash_attention(model, &crate::kvcache::resolve_kv_config(model, cfg.kv_config).0)
-    {
+    if cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN) {
+        requested
+    } else if cfg.paged_kv || model.exec_mode == ExecMode::Exact {
         AttnImpl::Exact
     } else {
-        requested
+        resolve_attn_for_model(None, model.exec_mode, model, &cfg.kv_config)
     }
 }
 

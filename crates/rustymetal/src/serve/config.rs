@@ -32,6 +32,10 @@ impl ExplicitServeOverrides {
     pub fn insert(&mut self, flag: Self) {
         self.0 |= flag.0;
     }
+
+    pub fn remove(&mut self, flag: Self) {
+        self.0 &= !flag.0;
+    }
 }
 
 /// Parsed multi-model router configuration file.
@@ -528,12 +532,17 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
         entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::PAGED_KV);
     }
     if let Some(v) = opt_str(obj, "attn")? {
-        entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
-        entry.attn_impl = match v.as_str() {
-            "exact" => AttnImpl::Exact,
-            "flash" => AttnImpl::Flash,
-            _ => return Err(Error::InvalidArgument(format!("invalid attn {v:?}"))),
-        };
+        if v == "auto" {
+            entry.serve.explicit_tune_overrides.remove(ExplicitServeOverrides::ATTN);
+            entry.attn_impl = AttnImpl::Exact;
+        } else {
+            entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
+            entry.attn_impl = match v.as_str() {
+                "exact" => AttnImpl::Exact,
+                "flash" => AttnImpl::Flash,
+                _ => return Err(Error::InvalidArgument(format!("invalid attn {v:?}"))),
+            };
+        }
     }
     if let Some(v) = opt_str(obj, "matmul")? {
         entry.matmul_impl = match v.as_str() {

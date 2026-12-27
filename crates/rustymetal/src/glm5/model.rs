@@ -89,14 +89,24 @@ impl Glm5Config {
         }
     }
 
-    /// Map a logical KV cache slot back to its physical layer index.
+    /// Map a logical KV cache slot back to its physical layer index, matching
+    /// [`super::loop_core::exec_schedule`] (`Prelude -> loop_cycles * Core -> Coda`).
     pub(crate) fn physical_layer_for_slot(&self, slot: usize, num_layers: usize) -> usize {
+        if let Some(lc) = &self.loop_cfg {
+            let core_len = lc.core_len();
+            if core_len > 0 {
+                let coda_base = lc.loop_start.saturating_add(lc.loop_cycles.saturating_mul(core_len));
+                return if slot < lc.loop_start {
+                    slot
+                } else if slot < coda_base {
+                    lc.loop_start + (slot - lc.loop_start) % core_len
+                } else {
+                    (lc.loop_end + (slot - coda_base)).min(num_layers.saturating_sub(1))
+                };
+            }
+        }
         if slot < num_layers {
             slot
-        } else if let Some(lc) = &self.loop_cfg
-            && lc.core_len() > 0
-        {
-            lc.loop_start + (slot - num_layers) % lc.core_len()
         } else {
             slot % num_layers.max(1)
         }

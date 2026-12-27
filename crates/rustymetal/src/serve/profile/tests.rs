@@ -369,3 +369,57 @@ fn paged_kv_blocks_tuned_flash_attn() {
     assert_eq!(cfg_contig.slots, 8);
     assert!(notice_contig.contains("attn=flash"), "{notice_contig}");
 }
+
+#[test]
+fn resolve_router_attn_and_windowed_auto_kv_normalization() {
+    use super::{resolve_attn_for_model, resolve_router_attn};
+    use crate::kvcache::{KvCacheConfig, KvQuant};
+    use crate::nn::{Config, Embedding, Linear, LlamaModel, RmsNorm};
+    use crate::serve::ServeConfig;
+    use crate::serve::config::ExplicitServeOverrides;
+    use crate::{Array, AttnImpl, Device, Dtype, ExecMode, MatmulImpl};
+
+    let weight = Array::from_slice(&[0.0f32], &[1, 1], Device::Cpu).unwrap().try_astype(Dtype::F16).unwrap();
+    let mut model = LlamaModel {
+        config: Config {
+            hidden_size: 256, num_layers: 1, num_heads: 4, num_kv_heads: 2, head_dim: 64,
+            intermediate_size: 1, vocab_size: 1, rms_norm_eps: 1e-5, rope_theta: 1e4,
+            rope_scaling: crate::rope::Scaling::None, tie_word_embeddings: Some(true),
+            quantization: None, moe: None, hybrid: None, language_model_prefix: false,
+            layer_attn: None, attn_temp_scale: None, sliding_window: None,
+        },
+        embed: Embedding(Linear::Dense { w: weight.clone(), bias: None }, false),
+        layers: Vec::new(), norm: RmsNorm::new(weight, 1e-5), lm_head: None,
+        device: Device::Gpu, adapter: None, attn_impl: AttnImpl::Exact,
+        matmul_impl: MatmulImpl::Exact, exec_mode: ExecMode::Fast, install_in_progress: false,
+        steer: None, decoder_prefix: "model.".into(), lm_head_prefix: "lm_head".into(),
+        qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None, deepseek2: None,
+        glm5: None, gpt_oss: None, nemotron_h: None, nemochonk: None, nanbeige: None,
+        deepseek41: None, f32_residual: false, checkpoint_every: 0, media: None,
+        sampling_arch: None, source_dir: None, max_position_embeddings: None,
+        pooling_type: None, w0_identity: None, wsp_mutated: false, wsp_patch_digest: None,
+        wsp_edit_epoch: 0,
+    };
+
+    // Omitted / "auto" in models.json (requested=Exact, ATTN unset): Fast -> Flash, Exact/paged_kv -> Exact.
+    let mut cfg = ServeConfig::default();
+    assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Flash);
+    cfg.paged_kv = true;
+    assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Exact);
+    cfg.paged_kv = false;
+    model.exec_mode = ExecMode::Exact;
+    assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Exact);
+
+    // Explicit ATTN override stays fail-closed (preserves requested even under unsupported KV/Exact).
+    model.exec_mode = ExecMode::Fast;
+    cfg.kv_config.quant = Some(KvQuant::Q4);
+    assert_eq!(resolve_router_attn(&model, AttnImpl::Flash, &cfg), AttnImpl::Exact);
+    cfg.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);
+    assert_eq!(resolve_router_attn(&model, AttnImpl::Flash, &cfg), AttnImpl::Flash);
+    assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Exact);
+
+    // Windowed `--kv-quant auto` normalizes to unquantized before Flash check, keeping Flash in Fast.
+    let win_auto = KvCacheConfig { window: Some(1024), quant: Some(KvQuant::Auto), ..Default::default() };
+    assert_eq!(resolve_attn_for_model(None, ExecMode::Fast, &model, &win_auto), AttnImpl::Flash);
+    assert_eq!(resolve_attn_for_model(None, ExecMode::Exact, &model, &win_auto), AttnImpl::Exact);
+}

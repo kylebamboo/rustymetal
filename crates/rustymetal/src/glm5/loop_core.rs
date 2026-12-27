@@ -393,4 +393,51 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), "invalid argument: commit_glm5: expected 7 cache slots, got 5");
     }
+
+    #[test]
+    fn physical_layer_for_slot_matches_exec_schedule_across_loop_cycles() {
+        use super::{Glm5LoopConfig, exec_schedule};
+        use crate::deepseek2::DeepSeek2Config;
+        use crate::glm5::model::Glm5Config;
+
+        let make_cfg = |loop_cfg| Glm5Config {
+            mla: DeepSeek2Config {
+                q_lora_rank: None, kv_lora_rank: 16, qk_nope_head_dim: 8, qk_rope_head_dim: 8,
+                v_head_dim: 8, num_heads: 2, attn_scale: 0.25, rope_traditional: false,
+                mistral4: false, exact_moe_down: false,
+            },
+            layer_types: Glm5Config::default_schedule(78, 4),
+            hc_mult: 1, mhc_sinkhorn_iters: 20, index_num_heads: 0, index_head_dim: 0,
+            index_rope_dim: 0, index_rope_traditional: false, index_rope_at_tail: false,
+            index_k_norm_eps: 1e-6, index_weights_scale: 1.0, index_score_scale: 1.0,
+            index_hadamard: false, index_topk: 0, index_kpool: 4,
+            index_kpool_always_select_tail: false, index_share_for_mtp_iteration: false,
+            index_share_groups: Vec::new(), kda_num_k_heads: 1, kda_num_v_heads: 1,
+            kda_head_k_dim: 8, kda_head_v_dim: 8, kda_conv_kernel: 4, mla_nope: false,
+            loop_cfg,
+        };
+
+        let n = 78usize;
+        let unlooped = make_cfg(None);
+        for step in exec_schedule(n, None) {
+            assert_eq!(unlooped.physical_layer_for_slot(step.slot, n), step.phys_layer);
+        }
+        for loop_cycles in [1usize, 2, 3] {
+            let lc = Glm5LoopConfig {
+                loop_start: 26, loop_end: 54, loop_cycles, loop_swa_window: 128,
+                loop_gate_norm_cast_bf16: true,
+            };
+            let cfg = make_cfg(Some(lc.clone()));
+            let sched = exec_schedule(n, Some(&lc));
+            assert_eq!(sched.len(), cfg.cache_slots(n));
+            for step in &sched {
+                assert_eq!(
+                    cfg.physical_layer_for_slot(step.slot, n),
+                    step.phys_layer,
+                    "cycles={loop_cycles}, slot={}",
+                    step.slot
+                );
+            }
+        }
+    }
 }

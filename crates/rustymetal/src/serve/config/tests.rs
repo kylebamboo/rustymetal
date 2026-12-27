@@ -731,3 +731,39 @@ fn paged_kv_models_config_matrix() {
     assert!(applied.is_empty(), "paged_kv must bypass tuned serve knobs: {applied:?}");
     assert_eq!(cfg.slots, 2);
 }
+
+#[test]
+fn models_config_attn_auto_clears_override_and_preserves_paged_kv_refusal() {
+    let loaded = parse_router_config_json(r#"{
+        "defaults": {"attn": "flash"},
+        "models": [
+            {"path": "/m/explicit-flash.gguf"},
+            {"path": "/m/reset-auto.gguf", "attn": "auto"},
+            {"path": "/m/paged-auto.gguf", "paged_kv": true, "attn": "auto"},
+            {"path": "/m/explicit-exact.gguf", "attn": "exact"}
+        ]
+    }"#).unwrap();
+    assert_eq!(loaded.models[0].attn_impl, AttnImpl::Flash);
+    assert!(loaded.models[0].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN));
+    assert_eq!(loaded.models[1].attn_impl, AttnImpl::Exact);
+    assert!(!loaded.models[1].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN));
+    assert_eq!(loaded.models[2].attn_impl, AttnImpl::Exact);
+    assert!(loaded.models[2].serve.paged_kv);
+    assert!(!loaded.models[2].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN));
+    assert_eq!(loaded.models[3].attn_impl, AttnImpl::Exact);
+    assert!(loaded.models[3].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN));
+
+    let omitted = parse_router_config_json(r#"{"models": [{"path": "/m/default.gguf"}]}"#).unwrap();
+    assert!(!omitted.models[0].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN));
+    assert_eq!(omitted.models[0].exec_mode, ExecMode::Fast);
+
+    let err = parse_router_config_json(
+        r#"{"models": [{"path": "/m/bad.gguf", "paged_kv": true, "attn": "flash"}]}"#,
+    ).unwrap_err();
+    assert_eq!(
+        err,
+        Error::InvalidArgument("--paged-kv cannot be combined with --attn flash (only --attn exact is supported)".into())
+    );
+    let bad = parse_router_config_json(r#"{"models": [{"path": "/m/bad.gguf", "attn": "bogus"}]}"#).unwrap_err();
+    assert!(matches!(bad, Error::InvalidArgument(ref m) if m.contains("invalid attn")));
+}

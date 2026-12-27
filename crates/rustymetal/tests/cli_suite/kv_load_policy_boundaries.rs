@@ -591,3 +591,161 @@ fn serve_slots_auto_with_kv_quant_auto_logs_once_and_clamps_to_max_auto_slots() 
         .collect();
     assert_eq!(auto_kv_lines.len(), 1, "expected exactly 1 --kv-quant auto log (no double-logging): {stderr}");
 }
+
+#[test]
+fn serve_attn_auto_clears_override_and_allows_multi_model_fallback_while_explicit_flash_fails_closed() {
+    use crate::cli::tune::profile_io::{ServeKnobs, TuneProfileEntry, write_tune_profile_atomic};
+    use rustymetal::preflight::autotune::{ModelByteInventory, ServeProfile, current_tune_profile_key};
+    use rustymetal::{Array, T1Thresholds, safetensors};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let root = TmpPath::dir("serve-attn-auto-override", "run");
+    let tiny = root.join("tiny");
+    crate::write_tiny_model(&tiny);
+
+    // 1. Single-model `serve --attn auto` and `--attn flash --attn auto` leave ATTN unset so
+    //    `tune_profile.json` `attn=exact` applies, while explicit `--attn flash` blocks it.
+    let inv = ModelByteInventory::from_path(&tiny).unwrap();
+    write_tune_profile_atomic(&root.join("cache/rustymetal/tune_profile.json"), &TuneProfileEntry {
+        key: current_tune_profile_key(&inv, ServeProfile::Auto),
+        t1_thresholds: T1Thresholds { t1_gemm_min_m: 12, ..T1Thresholds::DEFAULT },
+        serve_knobs: ServeKnobs { attn: "exact".into(), ..Default::default() },
+        updated_unix_secs: 1,
+    }).unwrap();
+    let tiny_s = tiny.to_str().unwrap();
+    for (tag, extra, expect_attn_applied) in [
+        ("auto", &["--attn", "auto"][..], true),
+        ("flash-then-auto", &["--attn", "flash", "--attn", "auto"][..], true),
+        ("explicit-flash", &["--attn", "flash"][..], false),
+    ] {
+        let log = root.join(format!("single-{tag}.log"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .args(["serve", "--host", "127.0.0.1", "--port", "0", "--ctx-size", "128", tiny_s])
+            .args(extra)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            if std::fs::read_to_string(&log).unwrap().contains("serve: applied tune_profile.json") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let stderr = std::fs::read_to_string(&log).unwrap();
+        let line = stderr
+            .lines()
+            .find(|l| l.contains("serve: applied tune_profile.json"))
+            .unwrap_or_else(|| panic!("{tag}: missing tune profile notice: {stderr}"));
+        assert_eq!(line.contains("attn=exact"), expect_attn_applied, "{tag}: {line}");
+    }
+
+    // 2. Multi-`-m` router with a Flash-incompatible KV mode (`--kv-quant q4`, head_dim=64):
+    //    `--attn auto` (and `--attn flash --attn auto`) falls back to Exact and serves HTTP 200,
+    //    while explicit `--attn flash` stays fail-closed.
+    let hd64 = root.join("hd64");
+    std::fs::create_dir_all(&hd64).unwrap();
+    std::fs::copy(tiny.join("tokenizer.json"), hd64.join("tokenizer.json")).unwrap();
+    let (v, d, hd) = (64usize, 64usize, 64usize);
+    std::fs::write(
+        hd64.join("config.json"),
+        format!(r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":{hd},"intermediate_size":64,"vocab_size":{v},"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}}"#),
+    ).unwrap();
+    let mut tensors = Vec::new();
+    for (name, shape) in [
+        ("model.embed_tokens.weight", vec![v, d]),
+        ("model.layers.0.self_attn.q_proj.weight", vec![hd, d]),
+        ("model.layers.0.self_attn.k_proj.weight", vec![hd, d]),
+        ("model.layers.0.self_attn.v_proj.weight", vec![hd, d]),
+        ("model.layers.0.self_attn.o_proj.weight", vec![d, hd]),
+        ("model.layers.0.mlp.gate_proj.weight", vec![64, d]),
+        ("model.layers.0.mlp.up_proj.weight", vec![64, d]),
+        ("model.layers.0.mlp.down_proj.weight", vec![d, 64]),
+        ("model.layers.0.input_layernorm.weight", vec![d]),
+        ("model.layers.0.post_attention_layernorm.weight", vec![d]),
+        ("model.norm.weight", vec![d]),
+        ("lm_head.weight", vec![v, d]),
+    ] {
+        let n: usize = shape.iter().product();
+        let arr = Array::from_slice(&vec![0.01f32; n], &shape, Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap();
+        tensors.push((name.to_string(), arr));
+    }
+    let refs: Vec<(&str, &Array)> = tensors.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    safetensors::save(hd64.join("model.safetensors"), &refs, &[]).unwrap();
+
+    let ma = format!("a={}", hd64.display());
+    let mb = format!("b={}", hd64.display());
+    for (tag, extra, expect_ok) in [
+        ("router-auto", &["--attn", "auto"][..], true),
+        ("router-flash-auto", &["--attn", "flash", "--attn", "auto"][..], true),
+        ("router-explicit-flash", &["--attn", "flash"][..], false),
+    ] {
+        let log = root.join(format!("{tag}.log"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .args([
+                "serve", "--host", "127.0.0.1", "--port", "0", "--no-tune-profile",
+                "--ctx-size", "128", "--kv-quant", "q4", "-m", &ma, "-m", &mb,
+            ])
+            .args(extra)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut addr = None;
+        while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            let txt = std::fs::read_to_string(&log).unwrap();
+            if let Some(pos) = txt.find("listening on http://") {
+                let rest = &txt[pos + "listening on http://".len()..];
+                if let Some(end) = rest.find(|c: char| c.is_whitespace()) {
+                    addr = Some(rest[..end].to_string());
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let addr = addr.unwrap_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{tag}: router never bound: {}", std::fs::read_to_string(&log).unwrap());
+        });
+        let body = r#"{"model":"a","prompt":"hi","max_tokens":1,"temperature":0}"#;
+        let req = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut resp = String::new();
+        while Instant::now() < deadline {
+            if let Ok(mut stream) = TcpStream::connect(&addr) {
+                stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                stream.write_all(req.as_bytes()).unwrap();
+                resp.clear();
+                let _ = stream.read_to_string(&mut resp);
+                if !resp.starts_with("HTTP/1.1 503") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if expect_ok {
+            assert!(resp.starts_with("HTTP/1.1 200"), "{tag}: expected 200, got: {resp}");
+        } else {
+            assert!(!resp.starts_with("HTTP/1.1 200"), "{tag}: explicit flash must fail closed: {resp}");
+            assert!(
+                resp.contains("flash attention needs an 8-bit KV cache"),
+                "{tag}: expected flash q4 refusal, got: {resp}"
+            );
+        }
+    }
+}

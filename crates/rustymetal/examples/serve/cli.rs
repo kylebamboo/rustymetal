@@ -183,7 +183,6 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
         "--kv-quant" | "--kv-dtype" | "--kv-sparse-top-k" => Explicit::KV_QUANT,
         "--mtp" | "--no-mtp" | "--mtp-model" => Explicit::SPEC_K,
         "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
-        "--attn" => Explicit::ATTN,
         "--profile" => Explicit::PROFILE,
         "--paged-kv" => Explicit::PAGED_KV,
         _ => return None,
@@ -359,10 +358,16 @@ pub fn load_draft(
             rustymetal::nn::LlamaModel::load(path, device)?,
         )
     };
-    dm.attn_impl = target.attn_impl;
+    let draft_kv = cfg.kv_config.for_draft();
+    dm.attn_impl = if target.attn_impl == rustymetal::AttnImpl::Flash
+        && !rustymetal::serve::profile::supports_flash_attention(&dm, &draft_kv)
+    {
+        rustymetal::AttnImpl::Exact
+    } else {
+        target.attn_impl
+    };
     dm.matmul_impl = target.matmul_impl;
     dm.exec_mode = target.exec_mode;
-    let draft_kv = cfg.kv_config.for_draft();
     rustymetal::serve::check_draft_model(target, tok, &dm, Some(&dtok), draft_kv)?;
     if device == rustymetal::Device::Gpu
         && let Ok(mut c) = dm.new_cache_with(draft_kv)

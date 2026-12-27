@@ -264,7 +264,7 @@ fn derive_layers(model: &LlamaModel) -> Vec<KvLayerTopology> {
         return (0..d41.layers.len())
             .map(|_| KvLayerTopology {
                 span: KvSpanKind::FullGlobal,
-                coupling: KvPlaneCoupling::IndependentKV,
+                coupling: KvPlaneCoupling::LatentMla,
                 has_trained_indexer,
                 has_qk_norm: false,
                 h_kv: model.config.num_kv_heads,

@@ -286,6 +286,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--loop-passes" => cfg.loop_passes = Some(val.parse().ok().filter(|&n| n >= 1).unwrap_or_else(|| bad("an integer >= 1"))),
                 "--attn" => {
                     if val == "auto" {
+                        cfg.explicit_tune_overrides.remove(ExplicitServeOverrides::ATTN);
                         attn = None;
                     } else {
                         cfg.explicit_tune_overrides.insert(ExplicitServeOverrides::ATTN);

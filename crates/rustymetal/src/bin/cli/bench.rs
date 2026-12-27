@@ -22,8 +22,7 @@ use rustymetal::kvcache::KvCacheConfig;
 use rustymetal::nn::LlamaModel;
 use rustymetal::offload::{OffloadMode, OffloadOptions};
 use rustymetal::preflight::autotune::{
-    ModelByteInventory, ServeProfile, apply_serve_tune_profile, current_tune_profile_key,
-    default_tune_profile_path,
+    ServeProfile, default_tune_profile_path, resolve_checkpoint_tune_profile,
 };
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, ExecMode, MatmulImpl, T1Thresholds, T1ThresholdsGuard, preflight};
@@ -489,19 +488,13 @@ fn apply_bench_tune_profile(
     cpu: bool,
     no_tune_profile: bool,
 ) -> Result<(T1ThresholdsGuard, T1Thresholds, Option<String>), String> {
-    let (thresholds, warn) = if exec_mode == ExecMode::Exact || cpu || no_tune_profile {
-        rustymetal::reset_active_t1_thresholds();
-        (T1Thresholds::DEFAULT, None)
-    } else if let Ok(inv) = ModelByteInventory::from_path(model_path) {
-        let key = current_tune_profile_key(&inv, ServeProfile::Auto);
-        apply_serve_tune_profile(profile_path, &key, exec_mode, cpu, no_tune_profile)
-    } else {
-        rustymetal::reset_active_t1_thresholds();
-        (T1Thresholds::DEFAULT, None)
-    };
-    let guard = T1ThresholdsGuard::new(thresholds)
+    let res = resolve_checkpoint_tune_profile(
+        profile_path, model_path, ServeProfile::Auto, exec_mode, cpu, no_tune_profile,
+    );
+    let warn = if res.bypassed { None } else { res.notice };
+    let guard = T1ThresholdsGuard::new(res.t1_thresholds)
         .map_err(|e| format!("bench: invalid T1 thresholds: {e}"))?;
-    Ok((guard, thresholds, warn))
+    Ok((guard, res.t1_thresholds, warn))
 }
 
 pub fn run_cli(args: Vec<String>) {
@@ -656,6 +649,7 @@ mod tests {
     fn bench_tune_profile_applies_in_fast_and_skips_on_escape_hatches() {
         use crate::cli::tune::profile_io::{ServeKnobs, TuneProfileEntry, write_tune_profile_atomic};
         use rustymetal::gguf::GgmlType;
+        use rustymetal::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
 
         let dir = std::env::temp_dir().join(format!("rmx-bench-tune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -694,6 +688,8 @@ mod tests {
             assert_eq!(rustymetal::active_t1_thresholds(), custom);
             assert!(warn.is_none());
         }
+        // Dropping the guard must restore DEFAULT without mutating process-global state.
+        assert_eq!(rustymetal::active_t1_thresholds(), T1Thresholds::DEFAULT);
         // Escape hatches (`--no-tune-profile`, `--exact`/`--t2`, `--cpu`) force DEFAULT.
         for (mode, cpu, no_prof) in [
             (ExecMode::Fast, false, true),
