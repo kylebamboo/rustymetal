@@ -298,6 +298,8 @@ pub struct SharedScheduler {
     profile: std::sync::OnceLock<super::profile::ServeProfile>,
     /// Mounted MoE extents / staging summary reported by `GET /props`.
     mounted_extents: std::sync::OnceLock<crate::extent::MountedExtentSummary>,
+    /// Load-time fused PEFT adapter summary reported by `GET /props`.
+    fused_adapter: std::sync::OnceLock<super::fuse_adapter::FusedAdapterSummary>,
     /// Opaque owner ID scoping `rustymetal:model_radix_trunk_*` metrics to this model instance.
     radix_owner_id: u64,
 }
@@ -403,6 +405,7 @@ impl SharedScheduler {
             kv_quant: std::sync::OnceLock::new(),
             profile: std::sync::OnceLock::new(),
             mounted_extents: std::sync::OnceLock::new(),
+            fused_adapter: std::sync::OnceLock::new(),
             radix_owner_id: crate::kvcache::next_radix_trunk_owner_id(),
         })
     }
@@ -436,6 +439,10 @@ impl SharedScheduler {
         if let Some(s) = e { let _ = self.mounted_extents.set(s); }
     }
     pub(crate) fn mounted_extents(&self) -> Option<&crate::extent::MountedExtentSummary> { self.mounted_extents.get() }
+    pub(crate) fn set_fused_adapter(&self, f: Option<super::fuse_adapter::FusedAdapterSummary>) {
+        if let Some(s) = f { let _ = self.fused_adapter.set(s); }
+    }
+    pub(crate) fn fused_adapter(&self) -> Option<&super::fuse_adapter::FusedAdapterSummary> { self.fused_adapter.get() }
 
     /// Enable image input (first call wins).
     pub fn set_vision(&self, v: VisionFront) {

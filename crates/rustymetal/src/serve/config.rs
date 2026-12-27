@@ -243,29 +243,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
                 "models[{idx}]: \"mtp_draft_k\" (> 0) cannot be combined with \"draft_model\" (choose one speculative decoder)"
             )));
         }
-        if entry.serve.fuse_adapter.is_some() {
-            if !entry.serve.lora.is_empty() || entry.serve.lora_init_without_apply {
-                return Err(Error::InvalidArgument(format!(
-                    "models[{idx}]: \"fuse_adapter\" cannot be combined with \"lora\""
-                )));
-            }
-            if entry.serve.mtp_draft_k.is_some_and(|k| k > 0) || entry.serve.mtp_model.is_some() {
-                return Err(Error::InvalidArgument(format!(
-                    "models[{idx}]: \"fuse_adapter\" cannot be combined with \"mtp_draft_k\" (> 0) or \"mtp_model\""
-                )));
-            }
-            if entry.f32_residual {
-                return Err(Error::InvalidArgument(format!(
-                    "models[{idx}]: \"fuse_adapter\" cannot be combined with \"f32_residual\""
-                )));
-            }
-            if let Some(wp) = entry.wsp_patch.as_deref()
-                && wp.is_file()
-                && crate::wsp::WspPatchKind::detect(wp).ok() == Some(crate::wsp::WspPatchKind::LowRankEditV1)
-            {
-                return Err(Error::InvalidArgument(super::fuse_adapter::FUSE_WSP_LOWRANK_ERR.into()));
-            }
-        }
+        super::fuse_adapter::validate_router_entry_conflicts(&entry, idx)?;
         if entry.serve.kv_config.sinks > 0 && entry.serve.kv_config.window.is_none() {
             return Err(Error::InvalidArgument(format!(
                 "models[{idx}]: \"kv_sinks\" requires \"kv_window\""

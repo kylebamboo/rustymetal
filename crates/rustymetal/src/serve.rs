@@ -148,6 +148,8 @@ pub struct ServeConfig {
     pub lora_init_without_apply: bool,
     /// Optional PEFT/Unsloth/rustymetal LoRA/DoRA adapter directory merged into dense weights at load (`--fuse-adapter`).
     pub fuse_adapter: Option<std::path::PathBuf>,
+    /// Verified metadata and SHA-256 digest of the fused adapter for `GET /props` and KV fingerprints.
+    pub fused_adapter: Option<fuse_adapter::FusedAdapterSummary>,
     /// Optional read-only `wsp-lowrank-edit-v1` overlay path (`--wsp-patch`).
     pub wsp_patch: Option<std::path::PathBuf>,
     #[doc(hidden)]
@@ -224,6 +226,7 @@ impl Default for ServeConfig {
             lora: Vec::new(),
             lora_init_without_apply: false,
             fuse_adapter: None,
+            fused_adapter: None,
             wsp_patch: None,
             wsp_model_path: None,
             wsp_scales: crate::wsp::WspScaleArgs::default(),
@@ -363,6 +366,9 @@ pub fn serve_with_listener_spec(
     if cfg.draft_head.is_some() && (draft.is_some() || cfg.mtp_draft_k.is_some_and(|k| k > 0)) {
         return Err(Error::InvalidArgument("--draft-head cannot be combined with --mtp K > 0 or --draft-model".into()));
     }
+    if cfg.fuse_adapter.is_some() && cfg.draft_head.is_some() {
+        return Err(Error::InvalidArgument(fuse_adapter::FUSE_DRAFT_HEAD_ERR.into()));
+    }
     if cfg.embeddings_only && (draft.is_some() || cfg.draft_head.is_some()) {
         return Err(Error::InvalidArgument(
             "--embeddings cannot be combined with --draft-model".into(),
@@ -417,11 +423,12 @@ pub fn serve_with_listener_spec(
     sched.set_kv_quant(kv_cfg.quant);
     sched.set_profile(cfg.profile);
     sched.set_mounted_extents(cfg.mounted_extents.clone());
+    sched.set_fused_adapter(cfg.fused_adapter.clone());
     sched.metrics.set_enabled(cfg.metrics);
     media::attach_front(&sched, model, tok)?;
     let mut persist = cfg.persist.clone();
     extent::fold_extent_identity(&mut persist.model_id, cfg.mounted_extents.as_ref());
-    fuse_adapter::fold_fuse_adapter_identity(&mut persist.model_id, cfg.fuse_adapter.as_deref());
+    fuse_adapter::fold_fuse_adapter_identity(&mut persist.model_id, cfg.fused_adapter.as_ref());
     wsp_mount::install_serve_adapters(&sched, model, &cfg, &mut persist, draft.is_some())?;
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
     if cfg.persist.context_shift

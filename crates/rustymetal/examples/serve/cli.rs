@@ -494,7 +494,7 @@ pub(super) fn build_model_id(
         id.push_str(&format!(";loop_passes={p}"));
     }
     rustymetal::serve::extent::fold_extent_identity(&mut id, cfg.mounted_extents.as_ref());
-    rustymetal::serve::fuse_adapter::fold_fuse_adapter_identity(&mut id, cfg.fuse_adapter.as_deref());
+    rustymetal::serve::fuse_adapter::fold_fuse_adapter_identity(&mut id, cfg.fused_adapter.as_ref());
     id
 }
 
@@ -516,6 +516,10 @@ pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, h
     }
     if cfg.draft_head.is_some() && (has_draft || cfg.mtp_draft_k.is_some_and(|k| k > 0)) {
         eprintln!("--draft-head cannot be combined with --mtp K > 0 or --draft-model");
+        std::process::exit(2);
+    }
+    if cfg.fuse_adapter.is_some() && cfg.draft_head.is_some() {
+        eprintln!("{}", rustymetal::serve::fuse_adapter::FUSE_DRAFT_HEAD_ERR);
         std::process::exit(2);
     }
     let has_mtp = cfg.mtp_draft_k.is_some_and(|k| k > 0) || cfg.mtp_model.is_some();

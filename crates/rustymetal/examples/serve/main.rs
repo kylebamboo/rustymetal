@@ -607,7 +607,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         )?;
     }
     if let Some(dir) = cfg.fuse_adapter.as_deref() {
-        let _salt = rustymetal::serve::fuse_adapter::apply_fuse_adapter(&mut model, dir)?;
+        cfg.fused_adapter = Some(rustymetal::serve::fuse_adapter::apply_fuse_adapter(&mut model, dir)?);
     }
     let _ext = rustymetal::serve::extent::attach_extents_to_serve(&mut model, path, &extent_args, &mut cfg, core_fds)?;
     let model_id = cli::build_model_id(path, &cfg, &mmproj, model.wsp_patch_digest());

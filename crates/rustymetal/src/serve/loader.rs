@@ -379,6 +379,9 @@ pub(crate) fn load_model_bundle(
     super::fuse_adapter::precheck_entry_fuse(cfg, path)?;
     let auto_sidecar = cfg.draft_path.as_deref().map(crate::mtp::sidecar::SidecarDraftHead::recognizes)
         .transpose()?.unwrap_or(false);
+    if cfg.serve.fuse_adapter.is_some() && auto_sidecar {
+        return Err(Error::InvalidArgument(super::fuse_adapter::FUSE_DRAFT_HEAD_ERR.into()));
+    }
     let has_lora = (!cfg.serve.lora.is_empty() || cfg.serve.lora_init_without_apply)
         && cfg.serve.draft_head.is_none() && !auto_sidecar;
     if let Some(wp) = cfg.wsp_patch.as_deref() {
@@ -398,9 +401,11 @@ pub(crate) fn load_model_bundle(
     } else {
         super::wsp_mount::MountedWspPatch { overlay: None, lowrank_tag: None }
     };
-    if let Some(dir) = cfg.serve.fuse_adapter.as_deref() {
-        let _salt = super::fuse_adapter::apply_fuse_adapter(&mut model, dir)?;
-    }
+    let fused_summary = if let Some(dir) = cfg.serve.fuse_adapter.as_deref() {
+        Some(super::fuse_adapter::apply_fuse_adapter(&mut model, dir)?)
+    } else {
+        None
+    };
     if let Some(p) = cfg.serve.loop_passes { model.set_loop_passes(p)?; }
     model.matmul_impl = cfg.matmul_impl; model.exec_mode = cfg.exec_mode;
     model.attn_impl = super::profile::resolve_router_attn(&model, cfg.attn_impl, &cfg.serve);
@@ -416,6 +421,7 @@ pub(crate) fn load_model_bundle(
         }
     }
     let mut resolved = cfg.clone();
+    resolved.serve.fused_adapter = fused_summary;
     let explicit = super::profile::ExplicitServeFlags {
         mtp: cfg.serve.mtp_model.is_some(),
         draft_model: cfg.draft_path.is_some() || cfg.serve.draft_head.is_some(),
@@ -478,6 +484,7 @@ fn load_one(path: &Path, device: crate::Device, f32_residual: bool, skip_mtp: bo
 /// file and every startup adapter (with its scale); an in-memory model is identified by alias.
 fn persist_for(
     cfg: &ModelEntryConfig,
+    fused_adapter: Option<&super::fuse_adapter::FusedAdapterSummary>,
     wsp_patch_digest: Option<[u8; 32]>,
     lowrank_tag: Option<&str>,
 ) -> super::PersistConfig {
@@ -498,7 +505,7 @@ fn persist_for(
             None => format!("in-memory:{}", cfg.alias),
         };
     }
-    super::fuse_adapter::fold_fuse_adapter_identity(&mut persist.model_id, cfg.serve.fuse_adapter.as_deref());
+    super::fuse_adapter::fold_fuse_adapter_identity(&mut persist.model_id, fused_adapter);
     if let Some(d) = wsp_patch_digest {
         let tag = format!(";wsp={}", crate::sha256::format_hex(&d));
         if !persist.model_id.contains(&tag) {
@@ -536,7 +543,7 @@ pub(crate) fn build_loaded_bundle(
 #[allow(clippy::too_many_arguments)]
 fn build_loaded_bundle_with_wsp(
     cfg: &ModelEntryConfig,
-    model: LlamaModel,
+    mut model: LlamaModel,
     draft: Option<LlamaModel>,
     // the tokenizer and the size of the mmproj file(s), measured once by the caller (0 without one)
     (tok, mmproj_bytes): (Tokenizer, u64),
@@ -548,6 +555,17 @@ fn build_loaded_bundle_with_wsp(
 ) -> Result<LoadedBundle> {
     cfg.serve.validate()?;
     let mut serve_config = cfg.serve.clone();
+    if let Some(dir) = serve_config.fuse_adapter.as_deref()
+        && serve_config.fused_adapter.is_none()
+    {
+        if serve_config.draft_head.is_some() {
+            return Err(Error::InvalidArgument(super::fuse_adapter::FUSE_DRAFT_HEAD_ERR.into()));
+        }
+        if serve_config.autotune || serve_config.recalibrate {
+            return Err(Error::InvalidArgument(super::fuse_adapter::FUSE_AUTOTUNE_ERR.into()));
+        }
+        serve_config.fused_adapter = Some(super::fuse_adapter::apply_fuse_adapter(&mut model, dir)?);
+    }
     if serve_config.no_tune_profile || model.exec_mode == crate::ExecMode::Exact || model.device == crate::Device::Cpu {
         serve_config.t1_thresholds = crate::T1Thresholds::DEFAULT;
     }
@@ -609,10 +627,11 @@ fn build_loaded_bundle_with_wsp(
     sched.set_default_embed_pooling(super::resolve_causal_default_pooling(cfg.serve.default_pooling, model.pooling_type)?);
     sched.set_kv_quant(resolved_kv.quant);
     sched.set_profile(cfg.serve.profile);
+    sched.set_fused_adapter(serve_config.fused_adapter.clone());
     sched.metrics.set_enabled(metrics_enabled);
     sched.set_max_queue_depth(cfg.max_queue_depth);
     sched.set_wake_hook(wake_hook);
-    sched.set_persist(persist_for(cfg, model.wsp_patch_digest, mounted_wsp.lowrank_tag.as_deref()));
+    sched.set_persist(persist_for(cfg, serve_config.fused_adapter.as_ref(), model.wsp_patch_digest, mounted_wsp.lowrank_tag.as_deref()));
     sched.set_rewind_options(cfg.serve.effective_rewind_slots(), cfg.serve.effective_rewind_budget_mib());
     let model_dir = model
         .source_dir

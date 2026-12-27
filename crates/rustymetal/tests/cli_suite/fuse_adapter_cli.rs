@@ -174,6 +174,21 @@ fn cli_conflicts_exit_2() {
         (vec!["serve", "--fuse-adapter", ad_s, "--mount-staging", "/tmp/s", "--slots", "1", MISSING], 2, extent_err),
         (vec!["serve", "--fuse-adapter", ad_s, "--f32-residual", MISSING], 2, f32_err),
         (
+            vec!["serve", "--fuse-adapter", ad_s, "--autotune", MISSING],
+            2,
+            "--fuse-adapter cannot be combined with --autotune or --recalibrate",
+        ),
+        (
+            vec!["serve", "--fuse-adapter", ad_s, "--recalibrate", MISSING],
+            2,
+            "--fuse-adapter cannot be combined with --autotune or --recalibrate",
+        ),
+        (
+            vec!["serve", "--fuse-adapter", ad_s, "--draft-head", "/tmp/h.gguf", MISSING],
+            2,
+            "--fuse-adapter cannot be combined with --draft-head",
+        ),
+        (
             vec!["serve", "--fuse-adapter", ad_s, "--offload", "moe", MISSING],
             2,
             "--fuse-adapter cannot be combined with --offload moe (streaming offload is incompatible with dense adapter fusion)",
@@ -264,6 +279,18 @@ fn models_config_matrix() {
         (
             r#"{"models":[{"path":"/tmp/m","fuse_adapter":"/a","f32_residual":true}]}"#.to_string(),
             r#"models[0]: "fuse_adapter" cannot be combined with "f32_residual""#,
+        ),
+        (
+            r#"{"models":[{"path":"/tmp/m","fuse_adapter":"/a","draft_head":"/tmp/h.gguf"}]}"#.to_string(),
+            "models[0]: --fuse-adapter cannot be combined with --draft-head",
+        ),
+        (
+            r#"{"models":[{"path":"/tmp/m","fuse_adapter":"/a","autotune":true}]}"#.to_string(),
+            "models[0]: --fuse-adapter cannot be combined with --autotune or --recalibrate",
+        ),
+        (
+            r#"{"models":[{"path":"/tmp/m","fuse_adapter":"/a","recalibrate":true}]}"#.to_string(),
+            "models[0]: --fuse-adapter cannot be combined with --autotune or --recalibrate",
         ),
         (
             format!(

@@ -462,13 +462,11 @@ pub fn apply_serve_profile_in(
         no_tune_profile: cfg.no_tune_profile,
         recalibrate: cfg.recalibrate,
     };
-    let trigger = if cfg.recalibrate || cfg.autotune {
+    let trigger = if cfg.fuse_adapter.is_some() {
+        CalibrationTrigger::CacheOnly
+    } else if cfg.recalibrate || cfg.autotune {
         CalibrationTrigger::Strict
-    } else if cfg.kv_config.quant == Some(KvQuant::Auto)
-        && !cfg.embeddings_only
-        && !cfg.paged_kv
-        && cfg.fuse_adapter.is_none()
-    {
+    } else if cfg.kv_config.quant == Some(KvQuant::Auto) && !cfg.embeddings_only && !cfg.paged_kv {
         CalibrationTrigger::BestEffortOnMiss
     } else {
         CalibrationTrigger::CacheOnly
@@ -517,13 +515,11 @@ pub fn apply_serve_unified_or_legacy_in(
         no_tune_profile: cfg.no_tune_profile,
         recalibrate: cfg.recalibrate,
     };
-    let trigger = if cfg.recalibrate || cfg.autotune {
+    let trigger = if cfg.fuse_adapter.is_some() {
+        CalibrationTrigger::CacheOnly
+    } else if cfg.recalibrate || cfg.autotune {
         CalibrationTrigger::Strict
-    } else if cfg.kv_config.quant == Some(KvQuant::Auto)
-        && !cfg.embeddings_only
-        && !cfg.paged_kv
-        && cfg.fuse_adapter.is_none()
-    {
+    } else if cfg.kv_config.quant == Some(KvQuant::Auto) && !cfg.embeddings_only && !cfg.paged_kv {
         CalibrationTrigger::BestEffortOnMiss
     } else {
         CalibrationTrigger::CacheOnly
