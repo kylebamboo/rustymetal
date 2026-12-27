@@ -37,8 +37,10 @@ MoE extent mounting (`--extent`, `--extent-dir`, `--mount-staging`). It is linke
     evaluation ([FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md)).
 - **Tier T1 Opt-In `--fast-train` (`extent step` only, GPU-only):**
   - Enabled **only** when `--fast-train` is explicitly passed on `extent step` on `Device::Gpu`
-    with `simdgroup_f16_f32` support; echoed verbatim in the JSON receipt as
-    `"exec_mode":"fast_train"`.
+    with `simdgroup_f16_f32` support and at least one T1-backed quantized format (`Q4_K`/`Q4_0`/`MXFP4`)
+    participates in backward; echoed verbatim in the JSON receipt as `"exec_mode":"fast_train"`.
+    When no T1-backed quantized format is present (e.g. pure `BF16` or `Q8_0`/`Q6_K` under
+    `--allow-t2-quant-backward`), emits a `stderr` fallback notice and keeps `"exec_mode":"exact"`.
   - Dispatches `t1_{gguf,moe_gguf}_mm_t_{q4_k,q4_0,mxfp4}_{bf16,f16,f32}` (`BM=32, BN_step=32,
     BK_out=64, NSG=4`, `<= 8,192 B` SRAM, row-major `As`/`Bs` `simdgroup_half8x8 -> float8x8`,
     zero transpose, zero OOB `0*NaN` via tail zero-fill, canonical `NaN` `0x7fc00000` for OOB

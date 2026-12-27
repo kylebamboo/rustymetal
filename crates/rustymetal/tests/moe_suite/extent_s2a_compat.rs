@@ -31,7 +31,7 @@ use rustymetal::{Array, Device, ExecMode, MatmulImpl};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn det_vals(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+pub(crate) fn det_vals(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
     (0..n)
         .map(|i| {
@@ -44,7 +44,7 @@ fn det_vals(n: usize, seed: u64, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-fn encode_ty(vals: &[f32], cols: usize, ty: GgmlType) -> Vec<u8> {
+pub(crate) fn encode_ty(vals: &[f32], cols: usize, ty: GgmlType) -> Vec<u8> {
     match ty {
         GgmlType::F32 => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
         GgmlType::BF16 => vals
@@ -280,6 +280,7 @@ fn quant_core_init_step_exact_t2_and_fast_train_and_allow_t2_flag() {
     };
     let err = init_extent_workspace(&mut m_q8, &q8_core, &tok_q8, &ws_q8, &init_q8).unwrap_err();
     assert!(err.to_string().contains("Slice 1 training requires BF16 Core weights"));
+    assert!(err.to_string().contains("--allow-t2-quant-backward"), "missing hint: {err}");
     init_q8.allow_t2_quant_backward = true;
     init_extent_workspace(&mut m_q8, &q8_core, &tok_q8, &ws_q8, &init_q8).unwrap();
     cache_teacher_doc(&m_q8, &q8_core, &tok_q8, &ws_q8, "d1", "q8 doc text", Some(12), &[]).unwrap();
@@ -568,123 +569,11 @@ fn allow_quant_transfer_and_symmetric_router_transform() {
     assert!(bad_r.validate(d).unwrap_err().to_string().contains("invalid router rotation"));
 }
 
-/// Synthetic 4-layer Gemma 4 MoE GGUF with BOTH YOCO (`shared_kv_layers = 2`) AND PLE (`d_ple = 8`)
-/// to prove `RMSTREAM` v1 caches both `<= 2` YOCO donors AND `ple_all[:, :, L_start..N, :]` to 0-ULP.
-fn write_gemma4_yoco_ple(path: &Path) {
-    let (d, im, h, hd_swa, hd_glo, swa_w, n_layers, vocab, d_ple) =
-        (32usize, 32usize, 2usize, 16usize, 32usize, 3usize, 4usize, 264usize, 8usize);
-    let is_swa = vec![true, false, true, false];
-    let hkv_per_layer = vec![2u32, 1, 2, 1];
-    let (n_exp, top_k, eff) = (4usize, 2usize, 32usize);
-    let mut toks: Vec<String> = vec!["<pad>".into(), "<eos>".into(), "<bos>".into(), "<unk>".into()];
-    let mut tok_types: Vec<i32> = vec![3, 3, 3, 2];
-    for b in 0..=255u8 {
-        toks.push(format!("<0x{b:02X}>"));
-        tok_types.push(6);
-    }
-    while toks.len() < vocab {
-        toks.push(format!("p{}", toks.len()));
-        tok_types.push(1);
-    }
-    let k = |s: &str| format!("gemma4.{s}");
-    let md = vec![
-        ("general.architecture".into(), Value::String("gemma4".into())),
-        (k("block_count"), Value::U32(n_layers as u32)),
-        (k("context_length"), Value::U32(128)),
-        (k("embedding_length"), Value::U32(d as u32)),
-        (k("feed_forward_length"), Value::U32(im as u32)),
-        (k("attention.head_count"), Value::U32(h as u32)),
-        (k("attention.head_count_kv"), Value::Array(ArrayValue::U32(hkv_per_layer.clone()))),
-        (k("attention.key_length"), Value::U32(hd_glo as u32)),
-        (k("attention.value_length"), Value::U32(hd_glo as u32)),
-        (k("attention.key_length_swa"), Value::U32(hd_swa as u32)),
-        (k("attention.value_length_swa"), Value::U32(hd_swa as u32)),
-        (k("rope.dimension_count"), Value::U32(hd_glo as u32)),
-        (k("rope.dimension_count_swa"), Value::U32(hd_swa as u32)),
-        (k("rope.freq_base"), Value::F32(1_000_000.0)),
-        (k("rope.freq_base_swa"), Value::F32(10_000.0)),
-        (k("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
-        (k("attention.sliding_window"), Value::U32(swa_w as u32)),
-        (k("attention.sliding_window_pattern"), Value::Array(ArrayValue::Bool(is_swa.clone()))),
-        (k("attention.shared_kv_layers"), Value::U32(2)),
-        (k("embedding_length_per_layer_input"), Value::U32(d_ple as u32)),
-        (k("final_logit_softcapping"), Value::F32(30.0)),
-        (k("vocab_size"), Value::U32(vocab as u32)),
-        (k("expert_count"), Value::U32(n_exp as u32)),
-        (k("expert_used_count"), Value::U32(top_k as u32)),
-        (k("expert_feed_forward_length"), Value::U32(eff as u32)),
-        ("tokenizer.ggml.model".into(), Value::String("gemma4".into())),
-        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(toks))),
-        ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(tok_types))),
-        ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
-        ("tokenizer.ggml.bos_token_id".into(), Value::U32(2)),
-        ("tokenizer.ggml.eos_token_id".into(), Value::U32(1)),
-        ("tokenizer.ggml.add_bos_token".into(), Value::Bool(true)),
-    ];
-    let mut entries: Vec<(TensorSpec, Vec<u8>)> = Vec::new();
-    let mut seed = 800u64;
-    let mut add = |name: String, ty: GgmlType, dims: Vec<usize>, scale: f32, offset: f32| {
-        seed += 1;
-        let n: usize = dims.iter().product();
-        let cols = dims[0];
-        let v: Vec<f32> = det_vals(n, seed, scale).into_iter().map(|x| x + offset).collect();
-        entries.push((TensorSpec { name, ty, dims }, encode_ty(&v, cols, ty)));
-    };
-    add("token_embd.weight".into(), GgmlType::BF16, vec![d, vocab], 0.35, 0.0);
-    add("output_norm.weight".into(), GgmlType::F32, vec![d], 0.1, 1.0);
-    add("rope_freqs.weight".into(), GgmlType::F32, vec![hd_glo / 2], 0.0, 1.0);
-    add("per_layer_token_embd.weight".into(), GgmlType::BF16, vec![n_layers * d_ple, vocab], 0.25, 0.0);
-    add("per_layer_model_proj.weight".into(), GgmlType::BF16, vec![d, n_layers * d_ple], 0.2, 0.0);
-    add("per_layer_proj_norm.weight".into(), GgmlType::F32, vec![d_ple], 0.1, 1.0);
-    for i in 0..n_layers {
-        let p = |s: &str| format!("blk.{i}.{s}");
-        let swa = is_swa[i];
-        let hd = if swa { hd_swa } else { hd_glo };
-        let hkv = hkv_per_layer[i] as usize;
-        add(p("attn_norm.weight"), GgmlType::F32, vec![d], 0.1, 1.0);
-        add(p("attn_q.weight"), GgmlType::BF16, vec![d, h * hd], 0.25, 0.0);
-        if i < 2 {
-            add(p("attn_k.weight"), GgmlType::BF16, vec![d, hkv * hd], 0.25, 0.0);
-            if swa {
-                add(p("attn_v.weight"), GgmlType::BF16, vec![d, hkv * hd], 0.25, 0.0);
-            }
-            add(p("attn_k_norm.weight"), GgmlType::F32, vec![hd], 0.1, 1.0);
-        }
-        add(p("attn_output.weight"), GgmlType::BF16, vec![h * hd, d], 0.25, 0.0);
-        add(p("attn_q_norm.weight"), GgmlType::F32, vec![hd], 0.1, 1.0);
-        add(p("post_attention_norm.weight"), GgmlType::F32, vec![d], 0.1, 1.0);
-        add(p("ffn_norm.weight"), GgmlType::F32, vec![d], 0.1, 1.0);
-        add(p("ffn_gate.weight"), GgmlType::BF16, vec![d, im], 0.25, 0.0);
-        add(p("ffn_up.weight"), GgmlType::BF16, vec![d, im], 0.25, 0.0);
-        add(p("ffn_down.weight"), GgmlType::BF16, vec![im, d], 0.25, 0.0);
-        add(p("post_ffw_norm.weight"), GgmlType::F32, vec![d], 0.1, 1.0);
-        add(p("inp_gate.weight"), GgmlType::BF16, vec![d, d_ple], 0.2, 0.0);
-        add(p("proj.weight"), GgmlType::BF16, vec![d_ple, d], 0.2, 0.0);
-        add(p("post_norm.weight"), GgmlType::F32, vec![d], 0.1, 1.0);
-        add(p("layer_output_scale.weight"), GgmlType::F32, vec![1], 0.0, 0.9);
-        add(p("ffn_gate_inp.weight"), GgmlType::F32, vec![d, n_exp], 0.6, 0.0);
-        add(p("ffn_gate_inp.scale"), GgmlType::F32, vec![d], 0.0, 1.0);
-        add(p("post_ffw_norm_1.weight"), GgmlType::F32, vec![d], 0.1, 1.0);
-        add(p("pre_ffw_norm_2.weight"), GgmlType::F32, vec![d], 0.1, 1.0);
-        add(p("post_ffw_norm_2.weight"), GgmlType::F32, vec![d], 0.1, 1.0);
-        add(p("ffn_gate_exps.weight"), GgmlType::BF16, vec![d, eff, n_exp], 0.25, 0.0);
-        add(p("ffn_up_exps.weight"), GgmlType::BF16, vec![d, eff, n_exp], 0.25, 0.0);
-        add(p("ffn_down_exps.weight"), GgmlType::BF16, vec![eff, d, n_exp], 0.25, 0.0);
-        add(p("ffn_down_exps.scale"), GgmlType::F32, vec![n_exp], 0.1, 0.5);
-    }
-    let specs: Vec<TensorSpec> = entries.iter().map(|(s, _)| s.clone()).collect();
-    let mut w = GgufWriter::new(std::fs::File::create(path).unwrap(), &md, specs).unwrap();
-    for (_, b) in &entries {
-        w.write_tensor(b).unwrap();
-    }
-    w.finish().unwrap();
-}
-
 #[test]
 fn gemma4_yoco_plus_ple_rmstream_prefix_cache_zero_ulp() {
     let dir = TmpPath::dir("s2a", "g4_yoco_ple");
     let g4_path = dir.join("g4_yoco_ple.gguf");
-    write_gemma4_yoco_ple(&g4_path);
+    crate::extent_s2a_guards::write_gemma4_yoco_ple(&g4_path);
     let (mut m, tok) = load_exact(&g4_path, Device::Gpu);
 
     let toks = vec![2u32, 12, 13, 14, 15, 16];
@@ -725,4 +614,87 @@ fn gemma4_yoco_plus_ple_rmstream_prefix_cache_zero_ulp() {
         assert_eq!(ov_c[&l].gate.to_bits().unwrap(), ov_nc[&l].gate.to_bits().unwrap());
         assert_eq!(ov_c[&l].down.to_bits().unwrap(), ov_nc[&l].down.to_bits().unwrap());
     }
+}
+
+#[test]
+fn build_core_compat_meta_discriminates_deepseek2_glm5_lfm2_and_nemotron_h() {
+    use rustymetal::deepseek2::{DeepSeek2Config, DeepSeek2Extra, MlaBlock, MlaQueryProj};
+    use rustymetal::extent::{build_core_compat_meta, core_compat_sha256};
+    use rustymetal::glm5::model::{Glm5DsaBlock, Glm5Layer, Glm5Mixer};
+    use rustymetal::glm5::{Glm5Config, Glm5Extra, Glm5LayerKind};
+    use rustymetal::moe::{Experts, SparseMoe, V3RoutingConfig};
+    use rustymetal::nemotron_h::{NemotronHConfig, NemotronHExtra, NhBlock, NhKind, NhMixer, NhMoe};
+    use rustymetal::nn::{FeedForward, Linear, RmsNorm};
+    let dev = Device::Cpu;
+    let dir = TmpPath::dir("s2a", "compat_discrim");
+    let lfm_p = dir.join("lfm2.gguf");
+    write_lfm2_with_d(&lfm_p, GgmlType::BF16, 32);
+    let (base_lfm, _) = load_exact(&lfm_p, dev);
+    let m_lfm = build_core_compat_meta(&base_lfm, "tok").unwrap();
+    assert_eq!((m_lfm.arch.as_str(), m_lfm.num_layers, m_lfm.expert_intermediate_size, m_lfm.topology.as_str(), m_lfm.routing_kind.as_str()), ("lfm2moe", 4, 32, "split", "sigmoid_v3"));
+
+    let z = |s: &[usize]| Array::from_slice(&vec![0.0_f32; s.iter().product()], s, dev).unwrap();
+    let lin = |o: usize, i: usize| Linear::Dense { w: z(&[o, i]), bias: None };
+    let exp = |e: usize, o: usize, i: usize| Experts::Dense { w: z(&[e, o, i]) };
+    let norm = |d: usize| RmsNorm::new(z(&[d]), 1e-5);
+    let mk_smoe = |im: usize, ng: usize| SparseMoe {
+        router: lin(4, 32), gate: exp(4, im, 32), up: exp(4, im, 32), down: exp(4, 32, im),
+        top_k: 2, norm_topk_prob: true, sigmoid_pre_input: false,
+        v3_routing: V3RoutingConfig { sigmoid_routing: true, routed_scaling_factor: 1.0, n_group: ng, topk_group: 1 },
+        exp_probs_b: None, shared: None,
+    };
+    let ds_cfg = DeepSeek2Config {
+        q_lora_rank: None, kv_lora_rank: 4, qk_nope_head_dim: 2, qk_rope_head_dim: 2,
+        v_head_dim: 2, num_heads: 2, attn_scale: 0.5, rope_traditional: true, mistral4: false, exact_moe_down: false,
+    };
+    let mk_mla = |im: usize, ng: usize| MlaBlock {
+        input_norm: norm(32), q_proj: MlaQueryProj::Direct(lin(8, 32)), kv_a: lin(6, 32),
+        kv_a_norm: norm(4), w_uk: z(&[2, 2, 4]), w_uv: z(&[2, 4, 2]), o_proj: lin(32, 4),
+        post_attn_norm: norm(32), mlp: FeedForward::Moe(Box::new(mk_smoe(im, ng))),
+    };
+    let (mut ds1, _) = load_exact(&lfm_p, dev);
+    ds1.nemotron_h = None;
+    ds1.deepseek2 = Some(Box::new(DeepSeek2Extra { config: ds_cfg.clone(), layers: vec![mk_mla(24, 2), mk_mla(24, 2)], mtp: None }));
+    let (mut ds2, _) = load_exact(&lfm_p, dev);
+    ds2.nemotron_h = None;
+    ds2.deepseek2 = Some(Box::new(DeepSeek2Extra { config: ds_cfg.clone(), layers: vec![mk_mla(48, 4)], mtp: None }));
+    let (md1, md2) = (build_core_compat_meta(&ds1, "tok").unwrap(), build_core_compat_meta(&ds2, "tok").unwrap());
+    assert_eq!((md1.arch.as_str(), md1.num_layers, md1.expert_intermediate_size, md1.routing_kind.as_str(), md1.n_group), ("deepseek2", 2, 24, "sigmoid_v3", 2));
+    assert_ne!(core_compat_sha256(&md1), core_compat_sha256(&md2));
+
+    let mk_g5 = |im: usize, ng: usize, hc: usize| {
+        let (mut m, _) = load_exact(&lfm_p, dev);
+        m.nemotron_h = None;
+        let dsa = Glm5DsaBlock { q_proj: MlaQueryProj::Direct(lin(8, 32)), kv_a: lin(6, 32), kv_a_norm: norm(4), w_uk: z(&[2, 2, 4]), w_uv: z(&[2, 4, 2]), o_proj: lin(32, 4), indexer: None, share_group: None };
+        let g5_cfg = Glm5Config {
+            mla: ds_cfg.clone(), layer_types: vec![Glm5LayerKind::Dsa], hc_mult: hc, mhc_sinkhorn_iters: 20,
+            index_num_heads: 0, index_head_dim: 0, index_rope_dim: 0, index_rope_traditional: false, index_rope_at_tail: false,
+            index_k_norm_eps: 1e-6, index_weights_scale: 1.0, index_score_scale: 1.0, index_hadamard: false,
+            index_topk: 0, index_kpool: 1, index_kpool_always_select_tail: false, index_share_for_mtp_iteration: false,
+            index_share_groups: vec![], kda_num_k_heads: 0, kda_num_v_heads: 0, kda_head_k_dim: 0, kda_head_v_dim: 0, kda_conv_kernel: 0, mla_nope: false, loop_cfg: None,
+        };
+        m.glm5 = Some(Box::new(Glm5Extra {
+            config: g5_cfg, loop_gates: vec![], mtp: None,
+            layers: vec![Glm5Layer { input_norm: norm(32), mixer: Glm5Mixer::Dsa(Box::new(dsa)), attn_mhc: None, post_attn_norm: norm(32), mlp: FeedForward::Moe(Box::new(mk_smoe(im, ng))), ffn_mhc: None }],
+        }));
+        m
+    };
+    let (mg1, mg2) = (build_core_compat_meta(&mk_g5(20, 2, 4), "tok").unwrap(), build_core_compat_meta(&mk_g5(28, 1, 1), "tok").unwrap());
+    assert_eq!((mg1.arch.as_str(), mg1.num_layers, mg1.expert_intermediate_size, mg1.routing_kind.as_str(), mg1.n_group, mg1.hc_mult), ("glm5next", 1, 20, "sigmoid_v3", 2, 4));
+    assert_ne!(core_compat_sha256(&mg1), core_compat_sha256(&mg2));
+
+    let (mut nh_m, _) = load_exact(&lfm_p, dev);
+    nh_m.nemotron_h = Some(Box::new(NemotronHExtra {
+        config: NemotronHConfig { mamba: None, lfm2: None, kinds: vec![NhKind::Moe], ff: vec![128], num_experts: 4, num_experts_per_tok: 2, norm_topk_prob: true, routed_scale: 1.0 },
+        layers: vec![NhBlock {
+            norm: norm(32),
+            mixer: NhMixer::Moe(Box::new(NhMoe {
+                router: lin(4, 32), exp_probs_b: z(&[4]), up: exp(4, 24, 32), down: exp(4, 32, 24),
+                shared_up: lin(128, 32), shared_down: lin(32, 128), latent: None, top_k: 2, norm_topk_prob: true, scale: 1.0,
+            })),
+        }],
+    }));
+    let m_nh = build_core_compat_meta(&nh_m, "tok").unwrap();
+    assert_eq!((m_nh.arch.as_str(), m_nh.num_layers, m_nh.expert_intermediate_size, m_nh.topology.as_str(), m_nh.routing_kind.as_str()), ("nemotron_h_moe", 1, 24, "up_down", "sigmoid_v3"));
+    assert_ne!(core_compat_sha256(&m_nh), core_compat_sha256(&m_lfm));
 }

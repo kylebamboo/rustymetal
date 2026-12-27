@@ -409,7 +409,7 @@ pub(crate) fn encode_gpu(
                 && ctx.caps.simdgroup_f16_f32
                 && crate::eval::fast_quant_t::supports_t1_gguf_mm_t(fmt)
                 && n > 0
-                && n.is_multiple_of(32)
+                && n.is_multiple_of(fmt.block_elems())
             {
                 let kname = format!("t1_moe_gguf_mm_t_{}_{}", fmt.name(), dt.name());
                 enc.set_pipeline(&*ctx.pipeline(&kname)?);

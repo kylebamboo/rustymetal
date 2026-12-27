@@ -64,6 +64,9 @@ pub fn validate_generate_conflicts(
     mtp_draft_k: Option<usize>,
     has_mtp_model: bool,
 ) -> std::result::Result<(), String> {
+    if args.allow_quant_transfer && args.is_empty() {
+        return Err("--allow-quant-transfer requires --extent, --extent-dir, or --mount-staging".into());
+    }
     if args.is_empty() {
         return Ok(());
     }
@@ -95,6 +98,9 @@ pub fn validate_serve_conflicts(
     slots: usize,
     slots_auto: bool,
 ) -> std::result::Result<(), String> {
+    if args.allow_quant_transfer && args.is_empty() {
+        return Err("--allow-quant-transfer requires --extent, --extent-dir, or --mount-staging".into());
+    }
     if args.is_empty() {
         return Ok(());
     }

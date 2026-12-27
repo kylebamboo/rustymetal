@@ -44,7 +44,7 @@ fn t1_tol(dt: Dtype) -> (f32, f32) {
     match dt {
         Dtype::F32 => (2e-3, 1e-2),
         Dtype::F16 => (2e-2, 2e-2),
-        Dtype::BF16 => (5e-2, 5e-2),
+        Dtype::BF16 => (5e-2, 3e-2),
         _ => (1e-2, 1e-2),
     }
 }
@@ -76,6 +76,7 @@ fn t1_gguf_mm_t_matches_t2_across_formats_dtypes_and_non_multiples() {
     let shapes = [
         (1usize, 1usize, 256usize),
         (7, 17, 256),
+        (17, 35, 96),
         (33, 35, 320),
         (65, 67, 512),
     ];
@@ -125,6 +126,7 @@ fn t1_moe_gguf_mm_t_matches_t2_and_oob_nan() {
     let dtypes = [Dtype::BF16, Dtype::F16, Dtype::F32];
     let cases = [
         (3usize, 2usize, 5usize, 19usize, 256usize),
+        (9, 2, 4, 33, 96),
         (19, 2, 4, 37, 256),
         (35, 3, 4, 65, 512),
     ];

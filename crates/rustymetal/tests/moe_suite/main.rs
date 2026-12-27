@@ -15,6 +15,7 @@ mod extent_s1b_e2e;
 mod extent_s1b_gpu;
 mod extent_s1b_math;
 mod extent_s2a_compat;
+mod extent_s2a_guards;
 mod extent_s2a_t1_dx;
 mod extent_s2b_compact;
 mod lora;

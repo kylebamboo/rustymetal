@@ -87,6 +87,9 @@ fn parse_args() -> std::result::Result<Option<BenchArgs>, String> {
             out.cpu = true;
             continue;
         }
+        if !arg.starts_with('-') {
+            return Err(format!("unexpected positional argument {arg:?}"));
+        }
         let (flag, val) = match arg.split_once('=') {
             Some((f, v)) => (f.to_owned(), v.to_owned()),
             None => {
@@ -128,6 +131,16 @@ fn parse_args() -> std::result::Result<Option<BenchArgs>, String> {
     }
     if out.top_k > out.experts {
         return Err("--top-k cannot exceed --experts".into());
+    }
+    for &fmt in &out.formats {
+        if !out.hidden.is_multiple_of(fmt.block_elems()) {
+            return Err(format!(
+                "--hidden {} must be a multiple of {} block_elems {}",
+                out.hidden,
+                fmt.name(),
+                fmt.block_elems()
+            ));
+        }
     }
     Ok(Some(out))
 }
@@ -329,18 +342,17 @@ fn run_dx_bench(args: &BenchArgs, dev: Device) -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<()> {
-    let Some(args) = parse_args().map_err(Error::InvalidArgument)? else {
-        return Ok(());
+fn main() {
+    let args = match parse_args() {
+        Ok(Some(a)) => a,
+        Ok(None) => return,
+        Err(msg) => {
+            eprintln!("bench_extent_stream usage error: {msg}");
+            std::process::exit(2);
+        }
     };
     let dev = if args.cpu { Device::Cpu } else { Device::Gpu };
-    run_stream_bench(&args, dev)?;
-    run_dx_bench(&args, dev)?;
-    Ok(())
-}
-
-fn main() {
-    if let Err(e) = run() {
+    if let Err(e) = run_stream_bench(&args, dev).and_then(|()| run_dx_bench(&args, dev)) {
         eprintln!("bench_extent_stream error: {e}");
         std::process::exit(1);
     }

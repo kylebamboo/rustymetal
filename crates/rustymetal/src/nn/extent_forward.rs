@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 pub use super::extent_gemma4::{
     check_gemma4_yoco_boundary, check_gemma4_yoco_prefix_cache, gemma4_yoco_required_donors,
 };
+pub(crate) use super::extent_qwen4::{for_each_backward_linear_gguf, nh_first_moe_compat};
 
 /// Materialized `0..L_start` prefix-cache outputs (`no_grad`, T2 `Exact`).
 #[derive(Clone)]

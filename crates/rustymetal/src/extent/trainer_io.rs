@@ -526,8 +526,19 @@ pub(super) fn ensure_prefix_stream_file(
     let rel = format!("{}.rmts", &skey_hex[..16]);
     let pdir = workspace_dir.join("prefix_stream");
     std::fs::create_dir_all(&pdir).map_err(|e| Error::Io(format!("prefix_stream mkdir: {e}")))?;
+    super::verify_no_symlink_dir(&pdir)?;
     let full = pdir.join(&rel);
-    if !full.exists() {
+    let cache_hit = match std::fs::symlink_metadata(&full) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.file_type().is_file() {
+                return Err(super::unsafe_path_err(&full));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(super::unsafe_path_err(&full)),
+    };
+    if !cache_hit {
         let mut chunk_inputs = Vec::with_capacity(rmtcs.len());
         let mut aux_inputs = Vec::with_capacity(rmtcs.len());
         for r in rmtcs {

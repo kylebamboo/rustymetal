@@ -546,7 +546,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 f32_residual,
                 attn,
                 offload_flag: offload_flag_seen.as_deref(),
-                has_extents: !extent_args.is_empty(),
+                has_extents: !extent_args.is_empty() || extent_args.allow_quant_transfer,
             },
             listener,
             loading,

@@ -86,7 +86,7 @@ impl RmStreamAuxSpec {
         let u32_at = |o: usize| u32::from_le_bytes([hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3]]);
         let flags = u32_at(112);
         let n_donors = u32_at(116) as usize;
-        if (flags & !3u32) != 0 || n_donors > 2 {
+        if (flags & !3u32) != 0 || n_donors > 2 || ((flags & 1) != 0) != (n_donors > 0) {
             return Err(Error::Format(format!(
                 "extent: REFUSED: corrupt prefix stream '{}': invalid aux flags/donors ({flags}/{n_donors})",
                 path.display()
@@ -95,14 +95,31 @@ impl RmStreamAuxSpec {
         let mut yoco_donors = Vec::with_capacity(n_donors);
         for i in 0..n_donors {
             let base = 120 + i * 12;
-            yoco_donors.push(YocoDonorSpec {
-                slot: u32_at(base),
-                hkv: u32_at(base + 4),
-                hd: u32_at(base + 8),
-            });
+            let slot = u32_at(base);
+            let hkv = u32_at(base + 4);
+            let hd = u32_at(base + 8);
+            if hkv == 0 || hd == 0 {
+                return Err(Error::Format(format!(
+                    "extent: REFUSED: corrupt prefix stream '{}': donor {i} has zero hkv/hd ({hkv}/{hd})",
+                    path.display()
+                )));
+            }
+            if yoco_donors.iter().any(|d: &YocoDonorSpec| d.slot == slot) {
+                return Err(Error::Format(format!(
+                    "extent: REFUSED: corrupt prefix stream '{}': duplicate YOCO donor slot {slot}",
+                    path.display()
+                )));
+            }
+            yoco_donors.push(YocoDonorSpec { slot, hkv, hd });
         }
         let ple_layers = u32_at(144);
         let ple_dim = u32_at(148);
+        if ((flags & 2) != 0) != (ple_layers > 0) {
+            return Err(Error::Format(format!(
+                "extent: REFUSED: corrupt prefix stream '{}': aux PLE flag/count mismatch ({flags}/{ple_layers})",
+                path.display()
+            )));
+        }
         if ple_layers > 0 && ple_dim == 0 {
             return Err(Error::Format(format!(
                 "extent: REFUSED: corrupt prefix stream '{}': ple_layers > 0 with ple_dim == 0",

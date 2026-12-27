@@ -291,6 +291,15 @@ pub fn seal_extent_workspace(
         None
     };
 
+    for &rot_layer in opts.router_rotation_by_layer.keys() {
+        if !m.target_layers.iter().any(|&l| l as usize == rot_layer) {
+            return Err(Error::InvalidArgument(format!(
+                "extent seal: router_rotation_by_layer contains layer {rot_layer} outside target_layers {:?}",
+                m.target_layers
+            )));
+        }
+    }
+
     let mut payloads: Vec<ExtentTensorPayload> = Vec::new();
     let mut warned_zero_hits = std::collections::BTreeSet::new();
 

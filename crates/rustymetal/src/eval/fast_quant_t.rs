@@ -51,7 +51,8 @@ pub(crate) fn try_encode_t_gpu(
         || !supports_t1_gguf_mm_t(fmt)
         || p.m == 0
         || p.n == 0
-        || !p.n.is_multiple_of(32)
+        || p.batch == 0
+        || !(p.n as usize).is_multiple_of(fmt.block_elems())
     {
         return Ok(false);
     }

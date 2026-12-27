@@ -45,7 +45,7 @@ usage:
   rustymetal extent init --model <path> --workspace <dir> --layers <L0..L1> [--experts-per-layer <N>] [options]
 
 options:
-  -m, --model <path>          Core BF16 MoE GGUF file or HF safetensors directory (required)
+  -m, --model <path>          Core MoE GGUF file or HF safetensors directory (required)
   --workspace <dir>           Target .extent.open/ staging workspace directory (required)
   --id <id>                   Extent identifier [a-z0-9_-]{1,64} (default: workspace stem)
   --layers <L0..L1|L0,L1>     Target MoE layer range (inclusive L0..L1 or comma list, required)
@@ -83,7 +83,7 @@ usage:
   rustymetal extent step --model <path> --workspace <dir> [options]
 
 options:
-  -m, --model <path>          Core BF16 MoE model path (required)
+  -m, --model <path>          Core MoE model path (required)
   --workspace <dir>           .extent.open/ staging workspace directory (required)
   --doc-id <id>               Cached document ID to train on (repeatable; default: all cached)
   --epochs <N>                Epochs per step >= 1 (default: 1)
@@ -458,6 +458,9 @@ fn run_step(args: &[String]) {
     if fast {
         fail_usage("extent step requires ExecMode::Exact (T2)");
     }
+    if opts.fast_train && cpu {
+        fail_usage("extent step: --fast-train requires Device::Gpu (cannot be combined with --cpu)");
+    }
     if opts.optimizer_offload_requested {
         eprintln!("extent: REFUSED: optimizer state offload/swapping is unsupported (Stream #4 must remain resident)");
         std::process::exit(EXIT_ERROR);
@@ -584,6 +587,9 @@ fn run_exam(args: &[String]) {
     }
     if workspace.is_some() && !ext_args.is_empty() {
         fail_usage("extent exam: --workspace cannot be combined with --extent or --extent-dir");
+    }
+    if ext_args.allow_quant_transfer && ext_args.is_empty() {
+        fail_usage("extent exam: --allow-quant-transfer requires --extent or --extent-dir");
     }
     if max_tokens == 0 {
         fail_usage("extent exam: --max-tokens must be >= 1");

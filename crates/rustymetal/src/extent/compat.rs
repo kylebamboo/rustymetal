@@ -15,7 +15,7 @@ pub fn extent_core_arch_tag(model: &LlamaModel) -> Result<&'static str> {
         ArchId::Lfm2 => Ok("lfm2moe"),
         ArchId::Qwen4 => Ok("qwen4exp"),
         ArchId::NemotronH => Err(Error::Unsupported(
-            "extent: REFUSED: Slice 1 training supports BF16 Gemma 4 and LFM2 Cores only (arch=nemotron_h_moe)".into(),
+            "extent: REFUSED: extent training supports Gemma 4, LFM2, and Qwen4 Cores only (arch=nemotron_h_moe)".into(),
         )),
         other => Err(Error::Unsupported(format!(
             "extent: REFUSED: --extent applies only to sparse MoE decoder models (arch={})",
@@ -68,8 +68,14 @@ pub fn verify_bf16_core_layers(model: &mut LlamaModel, target_layers: &[u32]) ->
                 Experts::Dense { w } if w.dtype() == Dtype::BF16 => {}
                 other => {
                     let fmt = crate::moe::split::experts_format_label(other);
+                    let hint = match other {
+                        Experts::Gguf { w } if is_t2_backward_gguf_fmt(w.format()) => {
+                            "; pass --allow-t2-quant-backward to enable T2 scalar backward"
+                        }
+                        _ => "",
+                    };
                     return Err(Error::Unsupported(format!(
-                        "extent: REFUSED: Slice 1 training requires BF16 Core weights (layer {l} is {fmt})"
+                        "extent: REFUSED: Slice 1 training requires BF16 Core weights (layer {l} is {fmt}){hint}"
                     )));
                 }
             }
@@ -107,8 +113,14 @@ pub fn verify_trainable_core_layers(
                 }
                 other => {
                     let fmt = crate::moe::split::experts_format_label(other);
+                    let hint = match other {
+                        Experts::Gguf { w } if is_t2_backward_gguf_fmt(w.format()) => {
+                            "; pass --allow-t2-quant-backward to enable T2 scalar backward"
+                        }
+                        _ => "",
+                    };
                     return Err(Error::Unsupported(format!(
-                        "extent: REFUSED: Slice 1 training requires BF16 Core weights (layer {l} is {fmt})"
+                        "extent: REFUSED: Slice 1 training requires BF16 Core weights (layer {l} is {fmt}){hint}"
                     )));
                 }
             }
@@ -117,11 +129,43 @@ pub fn verify_trainable_core_layers(
     Ok(quant_fmt)
 }
 
-/// Detect the first GGUF quantized format participating in `l_start..N` or `lm_head` backward.
-pub fn detect_backward_quant_format(model: &mut LlamaModel, l_start: usize) -> Option<String> {
-    if let Linear::Gguf { w, .. } = model.head_linear() {
-        return Some(w.format().name().to_ascii_uppercase());
+/// Quantized GGUF formats participating in backward across `l_start..N` and `lm_head`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BackwardQuantSummary {
+    /// First quantized GGUF format found (T1-backed or T2-only).
+    pub first_any: Option<GgufFormat>,
+    /// First quantized GGUF format NOT backed by T1 `t1_{gguf,moe_gguf}_mm_t` (runs T2 scalar).
+    pub first_non_t1: Option<GgufFormat>,
+    /// True if at least one T1-backed quantized format (`Q4_K`/`Q4_0`/`MXFP4`) participates.
+    pub has_t1: bool,
+}
+
+impl BackwardQuantSummary {
+    fn record(&mut self, fmt: GgufFormat) {
+        if self.first_any.is_none() {
+            self.first_any = Some(fmt);
+        }
+        if is_s2a_default_quant_fmt(fmt) {
+            self.has_t1 = true;
+        } else if self.first_non_t1.is_none() {
+            self.first_non_t1 = Some(fmt);
+        }
     }
+
+    fn record_linear(&mut self, lin: &Linear) {
+        if let Linear::Gguf { w, .. } = lin {
+            self.record(w.format());
+        }
+    }
+}
+
+/// Inspect all GGUF quantized formats participating in `l_start..N` or `lm_head` backward.
+pub(crate) fn inspect_backward_quant_formats(
+    model: &mut LlamaModel,
+    l_start: usize,
+) -> BackwardQuantSummary {
+    let mut summary = BackwardQuantSummary::default();
+    summary.record_linear(model.head_linear());
     let n = if let Some(nh) = model.nemotron_h.as_deref() {
         if nh.config.lfm2.is_some() { nh.layers.len() / 2 } else { nh.layers.len() }
     } else {
@@ -131,12 +175,38 @@ pub fn detect_backward_quant_format(model: &mut LlamaModel, l_start: usize) -> O
         if let Some(view) = model.sparse_moe_layer_mut(l) {
             for ex in [Some(&*view.up), Some(&*view.down), view.gate.as_deref()].into_iter().flatten() {
                 if let Experts::Gguf { w } = ex {
-                    return Some(w.format().name().to_ascii_uppercase());
+                    summary.record(w.format());
                 }
             }
+            summary.record_linear(view.router);
         }
     }
-    None
+    crate::nn::extent_forward::for_each_backward_linear_gguf(model, l_start, |fmt| summary.record(fmt));
+    summary
+}
+
+/// Detect the first GGUF quantized format participating in `l_start..N` or `lm_head` backward.
+pub fn detect_backward_quant_format(model: &mut LlamaModel, l_start: usize) -> Option<String> {
+    inspect_backward_quant_formats(model, l_start)
+        .first_any
+        .map(|f| f.name().to_ascii_uppercase())
+}
+
+fn moe_routing_meta(m: &crate::moe::SparseMoe) -> (usize, String, usize, usize, usize) {
+    let rk = if m.v3_routing.is_active() || m.exp_probs_b.is_some() {
+        "sigmoid_v3"
+    } else if m.norm_topk_prob {
+        "softmax_norm"
+    } else {
+        "softmax"
+    };
+    (
+        m.up.dims().0,
+        rk.to_owned(),
+        m.v3_routing.n_group.max(1),
+        m.down.num_experts().max(1),
+        m.top_k.max(1),
+    )
 }
 
 /// Build quant-invariant [`CoreCompatMeta`] for `extent.core_compat_sha256` across all mountable
@@ -144,73 +214,126 @@ pub fn detect_backward_quant_format(model: &mut LlamaModel, l_start: usize) -> O
 /// `nemotron_h_moe`).
 pub fn build_core_compat_meta(model: &LlamaModel, tok_sha256: &str) -> Result<CoreCompatMeta> {
     let arch = mount_core_arch_tag(model)?.to_owned();
-    let (num_experts, top_k) = model.moe_geometry();
-    let (num_layers, expert_inter, num_kv_shared, is_swa_bits, hc_mult, ple_dim, routing_kind, n_group) =
-        if let Some(g4) = model.gemma4.as_deref() {
-            (
-                model.layers.len(),
-                g4.config.expert_intermediate_size,
-                g4.config.num_kv_shared_layers,
-                g4.config.is_swa.iter().map(|&b| u8::from(b)).collect(),
-                1,
-                g4.config.hidden_size_per_layer_input,
-                "softmax_norm".to_owned(),
-                1,
-            )
-        } else if let Some(nh) = model.nemotron_h.as_deref() {
-            let nl = if nh.config.lfm2.is_some() { nh.layers.len() / 2 } else { nh.layers.len() };
-            let inter = nh.config.ff.iter().copied().max().unwrap_or(model.config.intermediate_size);
-            (nl, inter, 0, Vec::new(), 1, 0, "sigmoid_v3".to_owned(), 1)
-        } else if let Some(q4) = model.qwen4.as_deref() {
-            let (inter, rk, ng) = model
-                .layers
-                .iter()
-                .find_map(|b| match &b.mlp {
-                    FeedForward::Moe(m) => Some((
-                        m.up.dims().0,
-                        if m.v3_routing.is_active() || m.exp_probs_b.is_some() {
-                            "sigmoid_v3".to_owned()
-                        } else if m.norm_topk_prob {
-                            "softmax_norm".to_owned()
-                        } else {
-                            "softmax".to_owned()
-                        },
-                        m.v3_routing.n_group.max(1),
-                    )),
-                    _ => None,
-                })
-                .unwrap_or((model.config.intermediate_size, "softmax".to_owned(), 1));
-            (
-                model.layers.len(),
-                inter,
-                0,
-                Vec::new(),
-                q4.config.hc_count,
-                q4.config.ple.as_ref().map_or(0, |p| p.n_heads() * p.head_dim),
-                rk,
-                ng,
-            )
+    let (mut num_experts, mut top_k) = model.moe_geometry();
+    let (
+        num_layers,
+        expert_inter,
+        topology,
+        num_kv_shared,
+        is_swa_bits,
+        hc_mult,
+        ple_dim,
+        routing_kind,
+        n_group,
+    ) = if let Some(g4) = model.gemma4.as_deref() {
+        (
+            model.layers.len(),
+            g4.config.expert_intermediate_size,
+            "split".to_owned(),
+            g4.config.num_kv_shared_layers,
+            g4.config.is_swa.iter().map(|&b| u8::from(b)).collect(),
+            1,
+            g4.config.hidden_size_per_layer_input,
+            "softmax_norm".to_owned(),
+            1,
+        )
+    } else if let Some(nh) = model.nemotron_h.as_deref() {
+        let nl = if nh.config.lfm2.is_some() { nh.layers.len() / 2 } else { nh.layers.len() };
+        let (inter, topo, rk, ng) = if let Some((ei, topo, rk, ng, ne, tk)) =
+            crate::nn::extent_forward::nh_first_moe_compat(model)
+        {
+            if (num_experts, top_k) == (1, 1) {
+                num_experts = ne;
+                top_k = tk;
+            }
+            (ei, topo.to_owned(), rk.to_owned(), ng)
         } else {
-            let (inter, rk, ng) = model
-                .layers
-                .iter()
-                .find_map(|b| match &b.mlp {
-                    FeedForward::Moe(m) => Some((
-                        m.up.dims().0,
-                        if m.v3_routing.is_active() || m.exp_probs_b.is_some() {
-                            "sigmoid_v3".to_owned()
-                        } else if m.norm_topk_prob {
-                            "softmax_norm".to_owned()
-                        } else {
-                            "softmax".to_owned()
-                        },
-                        m.v3_routing.n_group.max(1),
-                    )),
-                    _ => None,
-                })
-                .unwrap_or((model.config.intermediate_size, "softmax".to_owned(), 1));
-            (model.layers.len(), inter, 0, Vec::new(), 1, 0, rk, ng)
+            let inter = nh.config.ff.iter().copied().max().unwrap_or(model.config.intermediate_size);
+            let topo = if nh.config.lfm2.is_some() { "split" } else { "up_down" };
+            (inter, topo.to_owned(), "sigmoid_v3".to_owned(), 1)
         };
+        (nl, inter, topo, 0, Vec::new(), 1, 0, rk, ng)
+    } else if let Some(ds) = model.deepseek2.as_deref() {
+        let (inter, rk, ng) = ds
+            .layers
+            .iter()
+            .find_map(|b| match &b.mlp {
+                FeedForward::Moe(m) => {
+                    let (ei, rk, ng, ne, tk) = moe_routing_meta(m);
+                    if (num_experts, top_k) == (1, 1) {
+                        num_experts = ne;
+                        top_k = tk;
+                    }
+                    Some((ei, rk, ng))
+                }
+                _ => None,
+            })
+            .unwrap_or((model.config.intermediate_size, "softmax".to_owned(), 1));
+        (ds.layers.len(), inter, "split".to_owned(), 0, Vec::new(), 1, 0, rk, ng)
+    } else if let Some(g5) = model.glm5.as_deref() {
+        let (inter, rk, ng) = g5
+            .layers
+            .iter()
+            .find_map(|b| match &b.mlp {
+                FeedForward::Moe(m) => {
+                    let (ei, rk, ng, ne, tk) = moe_routing_meta(m);
+                    if (num_experts, top_k) == (1, 1) {
+                        num_experts = ne;
+                        top_k = tk;
+                    }
+                    Some((ei, rk, ng))
+                }
+                _ => None,
+            })
+            .unwrap_or((model.config.intermediate_size, "softmax".to_owned(), 1));
+        (
+            g5.layers.len(),
+            inter,
+            "split".to_owned(),
+            0,
+            Vec::new(),
+            g5.config.hc_mult.max(1),
+            0,
+            rk,
+            ng,
+        )
+    } else if let Some(q4) = model.qwen4.as_deref() {
+        let (inter, rk, ng) = model
+            .layers
+            .iter()
+            .find_map(|b| match &b.mlp {
+                FeedForward::Moe(m) => {
+                    let (ei, rk, ng, _, _) = moe_routing_meta(m);
+                    Some((ei, rk, ng))
+                }
+                _ => None,
+            })
+            .unwrap_or((model.config.intermediate_size, "softmax".to_owned(), 1));
+        (
+            model.layers.len(),
+            inter,
+            "split".to_owned(),
+            0,
+            Vec::new(),
+            q4.config.hc_count,
+            q4.config.ple.as_ref().map_or(0, |p| p.n_heads() * p.head_dim),
+            rk,
+            ng,
+        )
+    } else {
+        let (inter, rk, ng) = model
+            .layers
+            .iter()
+            .find_map(|b| match &b.mlp {
+                FeedForward::Moe(m) => {
+                    let (ei, rk, ng, _, _) = moe_routing_meta(m);
+                    Some((ei, rk, ng))
+                }
+                _ => None,
+            })
+            .unwrap_or((model.config.intermediate_size, "softmax".to_owned(), 1));
+        (model.layers.len(), inter, "split".to_owned(), 0, Vec::new(), 1, 0, rk, ng)
+    };
     Ok(CoreCompatMeta {
         arch,
         num_layers,
@@ -219,7 +342,7 @@ pub fn build_core_compat_meta(model: &LlamaModel, tok_sha256: &str) -> Result<Co
         num_experts,
         top_k,
         vocab_size: model.config.vocab_size,
-        topology: "split".to_owned(),
+        topology,
         routing_kind,
         n_group,
         num_kv_shared_layers: num_kv_shared,
@@ -282,7 +405,25 @@ impl RouterSymmetryTransform {
     /// Apply `s_l * R_l` symmetrically to the combined `[E_tot, D]` `F32` router weight and
     /// optional `[E_tot]` `F32` bias (`W' = s_l * (W @ R_l^T)`, `b' = s_l * b`).
     pub fn apply_symmetric_f32(&self, w_cat: &Array, b_cat: Option<&Array>) -> Result<(Array, Option<Array>)> {
-        let d = w_cat.shape().get(1).copied().unwrap_or(0);
+        let &[e_tot, d] = w_cat.shape() else {
+            return Err(Error::InvalidArgument(format!(
+                "extent: REFUSED: router weight must be 2-D [E_tot, D], got {:?}",
+                w_cat.shape()
+            )));
+        };
+        if e_tot == 0 || d == 0 {
+            return Err(Error::InvalidArgument(format!(
+                "extent: REFUSED: router weight shape [{e_tot}, {d}] must be non-empty"
+            )));
+        }
+        if let Some(b) = b_cat
+            && b.shape() != [e_tot]
+        {
+            return Err(Error::InvalidArgument(format!(
+                "extent: REFUSED: router bias shape {:?} != [{e_tot}]",
+                b.shape()
+            )));
+        }
         self.validate(d)?;
         let dev = w_cat.device();
         let mut w = w_cat.try_astype(Dtype::F32)?;

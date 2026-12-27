@@ -234,8 +234,12 @@ pub fn mount_extents_onto_model_with_transforms(
         let d = snapshots
             .get(&layer)
             .map(|s| s.d_model)
-            .or_else(|| model.sparse_moe_layer_mut(layer).map(|v| v.hidden_size()))
-            .ok_or_else(|| invalid_mount(core_model_path, format!("router transform layer {layer} is not a sparse MoE layer")))?;
+            .ok_or_else(|| {
+                invalid_mount(
+                    core_model_path,
+                    format!("router transform layer {layer} has no mounted extent"),
+                )
+            })?;
         tf.validate(d)?;
     }
     router_wired_bytes(&router_spec_rows, max_buf)?;

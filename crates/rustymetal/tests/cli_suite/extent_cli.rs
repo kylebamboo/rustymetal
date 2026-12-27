@@ -340,3 +340,79 @@ fn extent_s1b_cli_help_fast_mode_exit_2_and_receipt_contracts() {
         assert!(e.contains(expected), "expected {expected:?} in stderr for {args:?}, got {e:?}");
     }
 }
+
+#[test]
+fn extent_s2a_cli_help_orphan_quant_transfer_fast_train_cpu_and_daemon() {
+    // (a) `--help` lists Slice 2a flags across generate, serve, and extent subcommands.
+    for (args, flags) in [
+        (vec!["generate", "--help"], vec!["--allow-quant-transfer"]),
+        (vec!["serve", "--help"], vec!["--allow-quant-transfer"]),
+        (vec!["extent", "exam", "--help"], vec!["--allow-quant-transfer"]),
+        (vec!["extent", "init", "--help"], vec!["--allow-t2-quant-backward"]),
+        (vec!["extent", "step", "--help"], vec!["--allow-t2-quant-backward", "--fast-train"]),
+    ] {
+        let (code, out, err) = run_code(&args);
+        assert_eq!(code, Some(0), "{args:?} failed: {err}");
+        let combined = format!("{out}\n{err}");
+        for flag in flags {
+            assert!(combined.contains(flag), "{args:?} missing {flag}");
+        }
+    }
+
+    // (b) Orphan `--allow-quant-transfer` exits 2 (empty stdout) pre-load across all 3 CLIs.
+    let enc_dir = TmpPath::dir("rmx-ext-s2a-cli", "enc");
+    std::fs::write(enc_dir.join("config.json"), r#"{"model_type":"bert"}"#).unwrap();
+    let enc_s = enc_dir.to_string_lossy().into_owned();
+    let orphan_cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["generate", "--allow-quant-transfer", MISSING, "hi"],
+            "--allow-quant-transfer requires --extent, --extent-dir, or --mount-staging",
+        ),
+        (
+            vec!["serve", "--allow-quant-transfer", MISSING],
+            "--allow-quant-transfer requires --extent, --extent-dir, or --mount-staging",
+        ),
+        (
+            vec!["serve", "--allow-quant-transfer", "-m", "a=/tmp/m1.gguf"],
+            "--allow-quant-transfer requires --extent, --extent-dir, or --mount-staging",
+        ),
+        (
+            vec!["serve", "--allow-quant-transfer", "--models-config", "/tmp/m.json"],
+            "--allow-quant-transfer requires --extent, --extent-dir, or --mount-staging",
+        ),
+        (
+            vec!["serve", "--allow-quant-transfer", &enc_s],
+            "--allow-quant-transfer requires --extent, --extent-dir, or --mount-staging",
+        ),
+        (
+            vec!["extent", "exam", "--model", MISSING, "--workspace", "/tmp/w", "--probes", MISSING, "--allow-quant-transfer"],
+            "extent exam: --allow-quant-transfer requires --extent or --extent-dir",
+        ),
+        // (c) `extent step --fast-train --cpu` exits 2 pre-load with empty stdout.
+        (
+            vec!["extent", "step", "-m", MISSING, "--workspace", "/tmp/w", "--fast-train", "--cpu"],
+            "extent step: --fast-train requires Device::Gpu (cannot be combined with --cpu)",
+        ),
+    ];
+    for (args, expected) in orphan_cases {
+        let (c, o, e) = run_code(&args);
+        assert_eq!(c, Some(2), "expected exit 2 for {args:?}, stdout={o:?} stderr={e:?}");
+        assert!(o.trim().is_empty(), "exit 2 must emit empty stdout for {args:?}, got {o:?}");
+        assert!(e.contains(expected), "expected {expected:?} in stderr for {args:?}, got {e:?}");
+    }
+
+    // (d) `daemon start --dry-run` passes through `--extent ... --allow-quant-transfer`.
+    let fake_model = enc_dir.join("fake.gguf");
+    std::fs::write(&fake_model, b"stub").unwrap();
+    let fake_s = fake_model.to_string_lossy().into_owned();
+    let (code, out, err) = run_code(&[
+        "daemon", "start", "--dry-run", "--slots", "1", &fake_s, "--",
+        "--extent", "/tmp/a.extent.gguf",
+        "--allow-quant-transfer",
+    ]);
+    assert_eq!(code, Some(0), "`daemon start --dry-run` failed: out={out} err={err}");
+    let combined = format!("{out}\n{err}");
+    for needle in ["--extent", "/tmp/a.extent.gguf", "--allow-quant-transfer"] {
+        assert!(combined.contains(needle), "dry-run missing {needle:?}: {combined}");
+    }
+}

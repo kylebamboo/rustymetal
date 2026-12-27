@@ -17,7 +17,7 @@ use super::staging::{
     RollbackPending, StagingDir, atomic_write_file, check_duplicate_doc_sha256,
     snapshot_for_rollback,
 };
-use super::compat::{detect_backward_quant_format, verify_trainable_core_layers};
+use super::compat::{inspect_backward_quant_formats, verify_trainable_core_layers};
 use super::study::{
     StagingAuxMeta, encode_open_weights_safetensors, ensure_exact_mode,
     load_open_weights_safetensors,
@@ -202,7 +202,7 @@ pub fn run_extent_step(
     }
     let target_layers = staging.manifest.target_layers.clone();
     let target_usize: Vec<usize> = target_layers.iter().map(|&l| l as usize).collect();
-    let target_quant_fmt =
+    let _target_quant_fmt =
         verify_trainable_core_layers(model, &target_layers, opts.allow_t2_quant_backward)?;
 
     let l_start = opts.l_start_override.unwrap_or(target_usize[0]);
@@ -212,11 +212,22 @@ pub fn run_extent_step(
             target_usize[0]
         )));
     }
-    if !opts.fast_train
-        && let Some(fmt) = target_quant_fmt.or_else(|| detect_backward_quant_format(model, l_start))
-    {
+    let bw_quant = inspect_backward_quant_formats(model, l_start);
+    let effective_fast_train = opts.fast_train && bw_quant.has_t1;
+    if opts.fast_train && !bw_quant.has_t1 {
+        warnings.push(
+            "warning: extent: --fast-train requested without any T1-backed quantized Core layers (Q4_K/Q4_0/MXFP4); falling back to exact mode".into(),
+        );
+    }
+    let warn_t2_fmt = if effective_fast_train {
+        bw_quant.first_non_t1
+    } else {
+        bw_quant.first_any
+    };
+    if let Some(fmt) = warn_t2_fmt {
+        let label = fmt.name().to_ascii_uppercase();
         warnings.push(format!(
-            "warning: extent: using T2 scalar GgufMatmulT backward on {fmt} Core; expect reduced step throughput"
+            "warning: extent: using T2 scalar GgufMatmulT backward on {label} Core; expect reduced step throughput"
         ));
     }
     check_gemma4_yoco_prefix_cache(model, l_start, opts.no_prefix_cache)?;
@@ -445,8 +456,9 @@ pub fn run_extent_step(
 
     let step_res: Result<()> = (|| {
         // Opt-in `--fast-train` scopes T1 `simdgroup_matrix` quantized `dX` VJP strictly to
-        // training backward; prefix cache, anchor baselines, exam, and T0 drift guards stay Exact.
-        let _fast_dx_guard = crate::grad::fast_train_quant_dx_guard(opts.fast_train);
+        // training backward when at least one T1-backed quantized format is present; prefix cache,
+        // anchor baselines, exam, and T0 drift guards stay Exact.
+        let _fast_dx_guard = crate::grad::fast_train_quant_dx_guard(effective_fast_train);
         let mut reader_opt = match stream_path {
             Some((ref spath, skey)) => Some(RmStreamReader::open(
                 spath,
@@ -602,7 +614,7 @@ pub fn run_extent_step(
             status: "rolled_back".into(),
             exit_code: EXIT_ROLLED_BACK,
             extent_id: staging.manifest.extent_id.clone(),
-            exec_mode: if opts.fast_train { "fast_train".into() } else { "exact".into() },
+            exec_mode: if effective_fast_train { "fast_train".into() } else { "exact".into() },
             generation: from_gen,
             step_seq: staging.manifest.step_seq,
             doc_count: staging.manifest.doc_sha256s.len() as u32,
@@ -666,7 +678,7 @@ pub fn run_extent_step(
         status,
         exit_code,
         extent_id: next_manifest.extent_id,
-        exec_mode: if opts.fast_train { "fast_train".into() } else { "exact".into() },
+        exec_mode: if effective_fast_train { "fast_train".into() } else { "exact".into() },
         generation: next_manifest.generation,
         step_seq: next_manifest.step_seq,
         doc_count,

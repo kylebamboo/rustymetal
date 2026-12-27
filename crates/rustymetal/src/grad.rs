@@ -54,8 +54,10 @@ thread_local! {
 
 /// RAII guard toggling opt-in T1 `simdgroup_matrix` quantized `dX = dY @ W` backward dispatch
 /// (`--fast-train` on `extent step`). Restores the previous value on drop (including unwind).
+#[must_use = "fast-train quantized dX stays enabled only while this guard is held"]
 pub struct FastTrainQuantDxGuard {
     prev: bool,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl Drop for FastTrainQuantDxGuard {
@@ -66,9 +68,10 @@ impl Drop for FastTrainQuantDxGuard {
 
 /// Enable or disable opt-in T1 `simdgroup_matrix` quantized `dX` VJP for the current thread
 /// until the returned RAII guard drops (`docs/FP_CONTRACT_EXTENT.md` §1).
+#[must_use = "fast-train quantized dX stays enabled only while this guard is held"]
 pub fn fast_train_quant_dx_guard(enable: bool) -> FastTrainQuantDxGuard {
     let prev = FAST_TRAIN_QUANT_DX.with(|f| f.replace(enable));
-    FastTrainQuantDxGuard { prev }
+    FastTrainQuantDxGuard { prev, _not_send: std::marker::PhantomData }
 }
 
 /// Whether opt-in T1 `simdgroup_matrix` quantized `dX` VJP is active on the current thread.

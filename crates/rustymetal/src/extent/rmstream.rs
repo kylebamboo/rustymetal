@@ -556,9 +556,9 @@ impl RmStreamReader {
         {
             return Err(corrupt_stream(&self.path, format!("chunk {chunk_idx} payload layout out of bounds")));
         }
-        let meta_len = byte_len
+        let meta_len = rec_end
             .checked_sub(tok_off)
-            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} tok_off > byte_len")))?;
+            .ok_or_else(|| corrupt_stream(&self.path, format!("chunk {chunk_idx} tok_off > rec_end")))?;
         let meta_raw = st_mut.buffer().to_vec::<u8>(tok_off, meta_len)?;
         let tokens: Vec<u32> = meta_raw[..tok_bytes]
             .as_chunks::<4>()

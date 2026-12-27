@@ -43,9 +43,14 @@ fn run_qwen4_layer_with_overlay(
     let f = env.ffn_input(model, q4, i, x, false)?;
     let layer = &model.layers[i];
     let FeedForward::Moe(m) = &layer.mlp else {
-        let y_ffn = crate::lora::feed_forward(model, i, layer, &f.hidden)?;
+        let y_ffn = crate::lora::feed_forward_with(model, i, layer, &f.hidden, MatmulImpl::Exact)?;
         return hc_combine(&f.res, &y_ffn, &f.inject);
     };
+    if m.sigmoid_pre_input {
+        return Err(Error::Unsupported(
+            "extent: REFUSED: sigmoid_pre_input MoE is unsupported on Qwen4 extent overlay".into(),
+        ));
+    }
     let (t, d, dev) = (f.hidden.shape()[1], model.config.hidden_size, model.device);
     let h2 = f.hidden.try_reshape(&[t, d])?;
     let dt = h2.dtype();
@@ -236,4 +241,66 @@ pub(super) fn forward_qwen4_with_overlay(
     }
     let out = env.readout(q4, &x)?;
     Ok((out, captures, taps))
+}
+
+/// First MoE block metadata of `Nemotron-H`/`LFM2` via `nn`'s existing architecture boundary:
+/// `(expert_inter, topology, routing_kind, n_group, num_experts, top_k)`.
+pub(crate) fn nh_first_moe_compat(
+    model: &LlamaModel,
+) -> Option<(usize, &'static str, &'static str, usize, usize, usize)> {
+    use crate::nemotron_h::NhMixer;
+    model.nemotron_h.as_deref()?.layers.iter().find_map(|b| match &b.mixer {
+        NhMixer::Ffn(FeedForward::Moe(m)) => {
+            let rk = if m.v3_routing.is_active() || m.exp_probs_b.is_some() {
+                "sigmoid_v3"
+            } else if m.norm_topk_prob { "softmax_norm" } else { "softmax" };
+            Some((m.up.dims().0, "split", rk, m.v3_routing.n_group.max(1), m.down.num_experts().max(1), m.top_k.max(1)))
+        }
+        NhMixer::Moe(m) => Some((m.up.dims().0, "up_down", "sigmoid_v3", 1, m.down.num_experts().max(1), m.top_k.max(1))),
+        _ => None,
+    })
+}
+
+/// Visit every GGUF `Linear` participating in `l_start..N` backward via `nn`'s boundary.
+pub(crate) fn for_each_backward_linear_gguf(
+    model: &LlamaModel,
+    l_start: usize,
+    mut f: impl FnMut(reference::gguf::GgufFormat),
+) {
+    use crate::nemotron_h::NhMixer;
+    fn rec_lin(lin: &super::Linear, f: &mut impl FnMut(reference::gguf::GgufFormat)) {
+        if let super::Linear::Gguf { w, .. } = lin { f(w.format()); }
+    }
+    fn rec_proj(p: &super::Projections, f: &mut impl FnMut(reference::gguf::GgufFormat)) {
+        match p {
+            super::Projections::Fused { layer, .. } => rec_lin(layer, f),
+            super::Projections::Grouped { groups, .. } => { for (l, _) in groups { rec_lin(l, f); } }
+            super::Projections::Separate(parts) => { for l in parts { rec_lin(l, f); } }
+        }
+    }
+    fn rec_ff(ff: &FeedForward, f: &mut impl FnMut(reference::gguf::GgufFormat)) {
+        match ff {
+            FeedForward::Dense(mlp) => { rec_proj(&mlp.gate_up, f); rec_lin(&mlp.down, f); }
+            FeedForward::Moe(m) => if let Some(sh) = &m.shared {
+                rec_proj(&sh.mlp.gate_up, f); rec_lin(&sh.mlp.down, f);
+                if let Some(g) = &sh.gate { rec_lin(g, f); }
+            },
+        }
+    }
+    if let Some(nh) = model.nemotron_h.as_deref() {
+        let start = if nh.config.lfm2.is_some() { l_start.saturating_mul(2) } else { l_start };
+        for blk in nh.layers.iter().skip(start) {
+            match &blk.mixer {
+                NhMixer::Attention(a) => { rec_proj(&a.qkv, &mut f); rec_lin(&a.o, &mut f); }
+                NhMixer::Conv(c) => { rec_lin(&c.in_proj, &mut f); rec_lin(&c.out_proj, &mut f); }
+                NhMixer::Ffn(ff) => rec_ff(ff, &mut f),
+                _ => {}
+            }
+        }
+    } else {
+        for blk in model.layers.iter().skip(l_start) {
+            if let super::Mixer::Attention(a) = &blk.mixer { rec_proj(&a.qkv, &mut f); rec_lin(&a.o, &mut f); }
+            rec_ff(&blk.mlp, &mut f);
+        }
+    }
 }
