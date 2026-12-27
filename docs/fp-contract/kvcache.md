@@ -248,8 +248,9 @@ retains its existing dispatch; opt-in model-forward routing is defined under
   with `Error::InvalidArgument("dyadic tau_mass must be finite and positive")`). Selected blocks do not influence
   the anchor, regardless of the split count. The overflow fixture allows a
   summary more than 90 nats above the anchor and requires finite output.
-- The same low-frequency pair mask (`theta * 63 < pi/2`) and signed H64 transform
-  apply to keys and queries. Packed sign agreement uses the maximum signed dot across
+- The same low-frequency pair mask (`theta * 63 < pi/2`) and Walsh transform,
+  including the cross-tile butterfly over complete H64 tiles, apply to keys and
+  queries. Packed sign agreement uses the maximum signed dot across
   the KV head's query group. Ties favor the earlier physical block. The per-head LRU
   keeps up to `2*top_k` blocks, capped at 128. Simultaneous selections favor lower
   block IDs when the LRU is full. Each step smooths the selected set's hit rate into

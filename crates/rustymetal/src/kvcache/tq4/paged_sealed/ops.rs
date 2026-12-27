@@ -188,7 +188,7 @@ pub(crate) fn encode_metadata(
     match op {
         Prim::PagedDyadicHeader => {
             enc.set_buffer(1, out.buffer(), 0);
-            let dims = [x.shape()[2] / 64, x.shape()[1], d];
+            let dims = [x.shape()[2] / 64, x.shape()[1], d, 0];
             enc.set_bytes(2, &metadata_dims(dims)?);
         }
         Prim::PagedDyadicSign => {
@@ -200,8 +200,8 @@ pub(crate) fn encode_metadata(
             bind(2, 2);
             enc.set_buffer(3, out.buffer(), 0);
             bind(5, 3);
-            let dims = metadata_dims([inputs[2].size(), x.shape()[1], d / 2])?;
-            enc.set_bytes(4, &[dims.as_slice(), &start_block.to_ne_bytes()].concat());
+            let dims = [inputs[2].size(), x.shape()[1], d / 2, start_block as usize];
+            enc.set_bytes(4, &metadata_dims(dims)?);
         }
         _ => return Err(Error::Internal("expected paged dyadic metadata operation".into())),
     }
@@ -211,7 +211,7 @@ pub(crate) fn encode_metadata(
     Ok(1)
 }
 
-fn metadata_dims(dims: [usize; 3]) -> Result<Vec<u8>> {
-    let [a, b, c] = dims.map(|n| crate::kvcache::u32_of(n, "paged dyadic metadata dimensions"));
-    Ok(super::super::sealed::ops::bytes([a?, b?, c?]))
+fn metadata_dims(dims: [usize; 4]) -> Result<Vec<u8>> {
+    let [a, b, c, start] = dims.map(|n| crate::kvcache::u32_of(n, "paged dyadic metadata dimensions"));
+    Ok(super::super::sealed::ops::bytes([a?, b?, c?, start?]))
 }
