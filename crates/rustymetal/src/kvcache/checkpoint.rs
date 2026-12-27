@@ -1,16 +1,9 @@
 //! Atomic chunked forward (docs/FP_CONTRACT.md "KV cache modes", chunked prefill): what a
 //! failed chunked call needs to be undone, gathered chunk by chunk.
 //!
-//! On the GPU the chunks update the cache's buffers in place, so nothing here holds a strong
-//! handle to a GPU store while a chunk runs (that would turn each in-place write into a copy
-//! of the store, and keep a grown-out-of buffer alive past eval's flush). The checkpoint
-//! keeps the length, which layers were empty, weak handles to the buffers of the stores
-//! before the current chunk, and evaluated copies of the visible ring rows each chunk
-//! overwrites. The exception is the CPU stream in window mode: it never writes in place (its
-//! write-backs would allocate), so the checkpoint holds the stores it started from whole,
-//! strongly, until the call returns, and saves no rows; `KvEstimate::checkpoint_bytes`
-//! counts them (up to the stored bytes, a grown-out-of buffer included).
-//! The linear-attention layers' states (constant size) are held whole.
+//! Weak store handles allow in-place writes. The checkpoint saves visible ring rows that a
+//! chunk overwrites, or retains whole CPU window stores because CPU writes allocate.
+//! MLA dtype migration also keeps the original store alive until the call returns.
 
 use super::commit::{Pre, PrePlane, evaluated_base, evaluated_plane_base};
 use super::shared_trunk::SharedKvTrunk;
@@ -51,6 +44,7 @@ pub(crate) struct Checkpoint {
     inkling2_conv: Vec<Option<Array>>,
     mla_kv_empty: Vec<bool>,
     mla_kv_pre: Vec<Option<Pre>>,
+    mla_kv_original: Vec<Option<Array>>,
     deepseek41: Option<super::deepseek41::DeepSeek41KvState>,
     first_media_pos: Option<usize>,
 }
@@ -249,6 +243,9 @@ impl KvCache {
             inkling2_conv: self.inkling2_conv.clone(),
             mla_kv_empty: self.mla_kv.iter().map(Option::is_none).collect(),
             mla_kv_pre: vec![None; n],
+            mla_kv_original: self.mla_kv.iter().map(|store| {
+                store.as_ref().filter(|a| self.config.store_dt(a.dtype()) != a.dtype()).cloned()
+            }).collect(),
             deepseek41: self.deepseek41.clone(),
             first_media_pos: self.first_media_pos,
         })
@@ -355,7 +352,10 @@ impl KvCache {
             .iter()
             .zip(ck.mla_kv_empty)
             .zip(ck.mla_kv_pre)
-            .map(|((cur, empty), pre)| cur.as_ref().filter(|_| !empty).map(|a| evaluated_base(a, pre)))
+            .zip(ck.mla_kv_original)
+            .map(|(((cur, empty), pre), original)| {
+                original.map(Some).or_else(|| cur.as_ref().filter(|_| !empty).map(|a| evaluated_base(a, pre)))
+            })
             .collect();
         self.mla_kv.iter_mut().for_each(|l| *l = None);
         // every layer's base first: a later layer's pending graph still reads the earlier

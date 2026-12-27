@@ -626,4 +626,4 @@ impl Glm5MtpHead {
 
 #[cfg(test)]
 #[path = "mtp_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -264,9 +264,14 @@ fn mla_dyadic_residual_mass_and_extreme_summary_score_remain_finite() -> Result<
 
 #[test]
 fn mla_append_defaults_f32_latents_to_bf16_and_honors_explicit_f32() -> Result<()> {
-    let input = [1.001, -2.003];
+    let input = [
+        1.001, -2.003,
+        f32::from_bits(0x3f80_8000), f32::from_bits(0x3f81_8000), // RNE ties round down and up.
+        f32::NAN, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY,
+        f32::from_bits(0x0001_0000), f32::from_bits(0x8001_8000), // BF16 subnormal and a tie.
+    ];
     for device in [Device::Cpu, Device::Gpu] {
-        let latent = Array::from_slice(&input, &[1, 1, 1, 2], device)?;
+        let latent = Array::from_slice(&input, &[1, 1, 1, input.len()], device)?;
         let f32_cache = KvCache::new_mla_cache(1, KvCacheConfig { store_dtype: Some(Dtype::F32), ..Default::default() });
         let (_, legacy_store) = f32_cache.mla_append(0, &latent)?;
         for (store_dtype, expected) in [(Some(Dtype::F32), Dtype::F32), (None, DEFAULT_F32_STORE)] {

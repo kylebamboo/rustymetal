@@ -508,9 +508,10 @@ Supported (query, latent) pairs are (F32, F32), (F32, F16), (F32, BF16), (F16, F
 and (BF16, BF16). On Apple9 and newer, T1 uses native matrix gather for
 F16 and BF16 latents with vector-aligned offsets and batch strides, including
 F32 queries. Query elements load individually. Each threadgroup owns eight query heads and
-processes sixteen rows per softmax update, staging two eight-row tiles from virtual pages
-ordered as sinks, selected pages, and tail. The two dot-product chains are summed within
-each SIMD group's 64-channel stripe before the stripes are folded in index order.
+processes eight rows per softmax update from virtual pages ordered as sinks, selected
+pages, and tail. It loads each tile's key fragments once for both matrix products.
+The two dot-product chains per 64-channel stripe are folded independently in stripe
+index order, then added before scaling.
 With `V = budget + 2` and `T = ceil(heads / 8) * batch`, each split owns up to
 `ceil(V / clamp(floor(80 / T), 1, 32))` virtual pages. The four-SIMD-group
 scalar path uses one split for budgets up to 2, two through 8 and four above 8.

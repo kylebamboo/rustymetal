@@ -308,6 +308,38 @@ fn mla_dyadic_zero_weight_split_ignores_bf16_numerator_overflow_but_propagates_i
 }
 
 #[test]
+fn mla_dyadic_matrix_keeps_independent_qk_stripe_folds() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: true };
+    let (heads, blocks) = (8, 3);
+    let rows = SINK + blocks * PAGE + 1;
+    let v = f32::from_bits(0x7f000000); // 2^127, BF16 0x7f00.
+    let mut latent = vec![0.0; rows * WIDTH];
+    for (channel, value) in [(0, -v), (64, v), (72, v), (136, -v)] {
+        latent[channel] = value;
+    }
+    let kv = Array::from_slice(&latent, &[1, 1, rows, WIDTH], Device::Cpu)?.try_astype(Dtype::BF16)?;
+    let run = |dev, channels: &[usize]| -> Result<Array> {
+        let mut query = vec![0.0; heads * WIDTH];
+        for &channel in channels {
+            query[channel] = 1.0;
+        }
+        let q = Array::from_slice(&query, &[1, heads, 1, WIDTH], Device::Cpu)?;
+        evaluate(dev, &q, &kv, &rotary, blocks, 1)
+    };
+    for dev in [Device::Cpu, Device::Gpu] {
+        let baseline = run(dev, &[])?.to_bits()?;
+        let cancelled = run(dev, &[0, 64, 72, 136])?.to_bits()?;
+        assert_eq!(cancelled, baseline, "{dev:?}: cancelled sink score must equal the zero-query score");
+        assert!(cancelled.iter().all(|&bits| f32::from_bits(bits).is_finite()));
+        assert_ne!(cancelled[64], 0);
+        let overflow = run(dev, &[64, 72])?.to_bits()?;
+        assert!(overflow[..CONTENT].iter().all(|&bits| Some(bits) == Dtype::F32.canonical_nan()));
+        assert_eq!(overflow[CONTENT..], baseline[CONTENT..], "{dev:?}: sibling heads");
+    }
+    Ok(())
+}
+
+#[test]
 fn mla_dyadic_scalar_replays_overflowing_simd_groups_in_exact_row_order() -> Result<()> {
     let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: true };
     let blocks = 2;

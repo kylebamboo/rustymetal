@@ -68,9 +68,12 @@ The conversion is exactly `astype(store_dtype)` of the new rows: no arithmetic, 
 rounded rows are what the cache holds; the f32 rows are not kept. A grown buffer's padding rows
 are +0 in the store dtype (bit copies, as in the f32 cache); attention never reads them.
 
-MLA uses the same store dtype rule for its combined `c_kv` and `k_rope` latent rows. On the
-first append to a restored legacy F32 latent store under the BF16 default, the active prefix
-is rounded with the new rows and derived sparse metadata is rebuilt from the rounded store.
+MLA uses the same store dtype rule for its combined `c_kv` and `k_rope` latent rows. When a
+cache already holds a legacy F32 prefix, the first BF16 append rounds its active rows and
+rebuilds derived sparse metadata. A failed atomic forward restores the original store and
+its F32 prefix bits. Slot and disk prompt restores targeting BF16 replay saved tokens into
+a fresh cache if any hydrated MLA store is F32, rebuilding every layer's history and
+discarding saved MTP state. Explicit F32 storage keeps its persisted history.
 
 ## Read: exact widening, f32 attention
 

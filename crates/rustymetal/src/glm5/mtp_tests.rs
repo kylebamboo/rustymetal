@@ -7,7 +7,7 @@ use crate::nn::{Config, Embedding, FeedForward, Linear, Mlp, Projections, RmsNor
 use crate::serve::slot_store::{decode_state, encode_state, model_fingerprint};
 use crate::{Device, ExecMode};
 
-fn det_arr(seed: u64, shape: &[usize], scale: f32, center: f32, dev: Device) -> Array {
+pub(crate) fn det_arr(seed: u64, shape: &[usize], scale: f32, center: f32, dev: Device) -> Array {
     let n: usize = shape.iter().product();
     let mut s = seed;
     let vals: Vec<f32> = (0..n)
@@ -20,7 +20,7 @@ fn det_arr(seed: u64, shape: &[usize], scale: f32, center: f32, dev: Device) -> 
     Array::from_slice(&vals, shape, dev).unwrap()
 }
 
-fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpool: usize) -> LlamaModel {
+pub(crate) fn tiny_glm54_model_with_kpool(dev: Device, share_for_mtp: bool, kpool: usize) -> LlamaModel {
     let (vocab, d, h, d_c, d_nope, d_r, d_v, q_rank, ff) = (32, 32, 2, 16, 8, 8, 8, 16, 48);
     let (idx_h, idx_d, idx_rd, idx_topk) = (2, 16, 8, 3);
     let lin = |seed, out, inp| Linear::Dense { w: det_arr(seed, &[out, inp], 0.2, 0.0, dev), bias: None };

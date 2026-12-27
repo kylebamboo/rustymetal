@@ -328,12 +328,21 @@ pub(crate) fn decode_state<R: Read>(
     if !saw_kv || cache.len() != h.tokens.len() {
         return Err(Error::Format("KV state file has no KV section matching its tokens".into()));
     }
-    if legacy_tq4_rebuild {
+    let legacy_mla_rebuild = kv_cfg.store_dt(model.activation_dtype()) == crate::Dtype::BF16
+        && cache.mla_kv.iter().flatten().any(|store| store.dtype() == crate::Dtype::F32);
+    if legacy_mla_rebuild && let Some(g5) = model.glm5.as_deref() {
+        g5.validate_hydrated_idx_cache(&cache)?;
+    }
+    if legacy_tq4_rebuild || legacy_mla_rebuild {
+        // Saved recurrent and MTP state can depend on the F32 attention history.
+        if legacy_mla_rebuild {
+            mtp = None;
+        }
         cache = model.new_cache_with(kv_cfg)?;
         let chunk_len = super::profile::CoopChunkPolicy::replay_prefill_chunk(model, kv_cfg, h.tokens.len());
         for chunk in h.tokens.chunks(chunk_len) {
             let _ = model.forward(chunk, &mut cache, true)?;
-            crate::eval(&cache.arrays())?;
+            cache.eval_arrays(&[])?;
         }
     }
     if let Some(g5) = model.glm5.as_deref() {
@@ -475,6 +484,8 @@ pub(crate) fn restore_reply(id: usize, filename: &str, n_restored: usize, n_read
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("slot_store/mla_tests.rs");
 
     #[test]
     fn filenames_are_single_plain_components() {
