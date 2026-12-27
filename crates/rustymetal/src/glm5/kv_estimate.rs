@@ -22,7 +22,7 @@ pub(crate) fn adjust_kv_estimate(
 ) {
     let cfg = &model.config;
     let latent_width = cfg.mla.kv_lora_rank.saturating_add(cfg.mla.qk_rope_head_dim);
-    let mla_row = latent_width.saturating_mul(config.store_dtype.unwrap_or(dt).size());
+    let mla_row = latent_width.saturating_mul(config.store_dt(dt).size());
     let mla_rows = config.rows_at(context.max(reserve));
     let first = config.chunk().map_or(prompt, |c| prompt.min(c)).clamp(1, context.max(1));
     let metadata = if config.dyadic_sparse.is_some() {

@@ -610,29 +610,35 @@ fn glm_loop_rounded_backing_matches_runtime_and_limits_fit_and_speculation() -> 
 }
 
 #[test]
-fn glm_mla_f32_default_matches_store_and_growth_honors_reserve() -> Result<()> {
+fn glm_mla_default_bf16_and_explicit_f32_match_store_and_growth_honors_reserve() -> Result<()> {
     let mut model = glm_model()?;
     let Linear::Dense { w, .. } = &mut model.embed.0 else {
         return Err(Error::Internal("missing synthetic dense embedding".into()));
     };
     *w = w.try_astype(Dtype::F32)?;
-    let cfg = KvCacheConfig::default();
-    let cache = crate::kvcache::KvCache::new_mla_cache(1, cfg);
     let z = Array::from_slice(&[0.0f32], &[1], Device::Cpu)?.try_broadcast_to(&[1, 1, 4096, 576])?;
-    let (_, store) = cache.mla_append(0, &z)?;
-    assert_eq!(store.dtype(), Dtype::F32);
-    let old = store.shape().iter().product::<usize>() * store.dtype().size();
-    assert_eq!(old, 4096 * 576 * 4);
-    let initial = model.kv_estimate(4096, 4096, &cfg, KvUse::PromptThenDecode);
     let kda = 3 * (8 * 128 * 128 * 4 + 4 * 3 * 8 * 128 * 4);
-    assert_eq!(initial.bytes, old + (4096 + 1024) * 512 + kda);
+    let usage = KvUse::PromptThenDecode;
+    for (store_dtype, expected_dtype, expected_bytes) in [
+        (None, Dtype::BF16, 4096 * 576 * 2),
+        (Some(Dtype::F32), Dtype::F32, 4096 * 576 * 4),
+    ] {
+        let cfg = KvCacheConfig { store_dtype, ..Default::default() };
+        let cache = crate::kvcache::KvCache::new_mla_cache(1, cfg);
+        let (_, store) = cache.mla_append(0, &z)?;
+        assert_eq!(store.dtype(), expected_dtype);
+        let old = store.shape().iter().product::<usize>() * store.dtype().size();
+        assert_eq!(old, expected_bytes);
+        let initial = model.kv_estimate(4096, 4096, &cfg, usage);
+        assert_eq!(initial.bytes, old + (4096 + 1024) * 512 + kda);
 
-    let grown = model.kv_estimate(4096, 4097, &cfg, KvUse::PromptThenDecode);
-    let held = model.kv_estimate_reserved(4096, 4097, 4097, &cfg, KvUse::PromptThenDecode);
-    assert_eq!(grown.growth_bytes, old);
-    assert_eq!(held.growth_bytes, 0);
-    assert_eq!(grown.bytes, held.bytes);
-    assert_eq!(grown.peak_bytes, held.peak_bytes + old);
+        let grown = model.kv_estimate(4096, 4097, &cfg, usage);
+        let held = model.kv_estimate_reserved(4096, 4097, 4097, &cfg, usage);
+        assert_eq!(grown.growth_bytes, old);
+        assert_eq!(held.growth_bytes, 0);
+        assert_eq!(grown.bytes, held.bytes);
+        assert_eq!(grown.peak_bytes, held.peak_bytes + old);
+    }
     Ok(())
 }
 
