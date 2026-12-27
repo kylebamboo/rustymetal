@@ -50,7 +50,7 @@ fn t1_deq_tiles_all_touched_gemm_pipelines_zero_register_spill() {
     }
     assert_eq!(checked, 7 * 8 * 3);
 
-    // Also lock kernelRegisterSpill=0 across all 42 new Q8_0 & NVFP4 M==1 il_kernel pipelines.
+    // Also lock kernelRegisterSpill=0 across all 42 Q8_0 & NVFP4 + 9 Q5_K M==1 il_kernel pipelines.
     let mut il_checked = 0usize;
     for tag in ["q80", "nvfp4"] {
         for (kind, scheds) in [
@@ -73,6 +73,18 @@ fn t1_deq_tiles_all_touched_gemm_pipelines_zero_register_spill() {
         }
     }
     assert_eq!(il_checked, 42);
+
+    let mut q5k_il_checked = 0usize;
+    for kind in ["qmv", "qmv_add", "act"] {
+        for dt in DTYPES {
+            let name = format!("t1_gguf_q5k_{kind}_nr2_sg2_{dt}");
+            let func = gguf_lib.function(&name).unwrap();
+            let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
+            assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
+            q5k_il_checked += 1;
+        }
+    }
+    assert_eq!(q5k_il_checked, 9);
 }
 
 #[test]
@@ -430,6 +442,114 @@ template [[host_name("probe_q1_0_bk64")]] [[kernel]] void probe_q1_0<64u>(
             enc.dispatch_threadgroups(MTLSize::x(4), MTLSize::x(lanes));
             Ok(())
         }).unwrap();
+        assert_eq!(out.to_vec::<u16>(0, want.len()).unwrap(), want, "{name}");
+    }
+}
+
+#[test]
+fn q5k_bk32_and_bk64_stage_raw_half_bits() {
+    let ctx = Context::new().unwrap();
+    let src = concat!(
+        include_str!("../src/msl/fast/prelude_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_policies_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_fp4_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_deq_tile_t1.metal"), "\n",
+        r#"
+template <uint BK>
+[[kernel]] void probe_q5k(
+    device const uint* qs [[buffer(0)]],
+    device ushort* out [[buffer(1)]],
+    uint col [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    constexpr uint K = 512u, N = 3u;
+    threadgroup half tile[BK];
+    threadgroup half generic[BK];
+    typename T1DeqTile<T1GgufQ5K, BK>::State state;
+    const uint dst = lane * 16u;
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        const uint k = k0 + dst;
+        T1DeqTile<T1GgufQ5K, BK>::step(qs, qs, col, col < N, k0, lane, K, state, tile);
+        if (col < N) {
+            const typename T1GgufQ5K::Meta sm = T1GgufQ5K::seg(qs, col, k, K);
+            const ulong wi = T1QL<T1GgufQ5K>::at(col, k, K);
+            uint ws[4];
+            t1_load_seg_words_shared<T1GgufQ5K, 4u>(qs, wi, ws);
+            for (uint jj = 0u; jj < 4u; ++jj) {
+                T1GgufQ5K::deq_word_half4(ws[jj], T1GgufQ5K::word(sm, jj), generic + dst + jj * 4u);
+            }
+        } else {
+            t1_zero_half16(generic + dst);
+        }
+        for (uint i = 0u; i < 16u; ++i) {
+            const uint j = 2u * (col * K + k + i);
+            out[j] = as_type<ushort>(tile[dst + i]);
+            out[j + 1u] = as_type<ushort>(generic[dst + i]);
+        }
+    }
+}
+template [[host_name("probe_q5k_bk32")]] [[kernel]] void probe_q5k<32u>(
+    device const uint*, device ushort*, uint, uint);
+template [[host_name("probe_q5k_bk64")]] [[kernel]] void probe_q5k<64u>(
+    device const uint*, device ushort*, uint, uint);
+"#
+    );
+    let lib = ctx.library_from(src, &CompileOptions::fast_t1().unwrap()).unwrap();
+    // 3 rows x 2 super-blocks (K = 512): normal (all 32 codes), `d*sc > 65504` overflow, subnormal `d`.
+    let mut raw = Vec::with_capacity(3 * 2 * 176);
+    for row in 0..3usize {
+        for sb in 0..2usize {
+            let (d, dmin, sc, mn): (u16, u16, [u8; 8], [u8; 8]) = match row {
+                0 => (0x2c00, 0x2800, [1, 7, 15, 31, 42, 51, 58, 63], [2, 5, 11, 19, 29, 37, 49, 61]),
+                1 => (0x6800, 0x6800, [60, 48, 36, 40, 52, 44, 56, 60], [59, 47, 35, 39, 51, 43, 55, 59]),
+                _ => (0x0040, 0x0080, [17, 23, 31, 45, 53, 59, 61, 63], [3, 9, 13, 21, 27, 33, 41, 55]),
+            };
+            let mut blk = [0u8; 176];
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+            blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+            for j in 0..4 {
+                blk[4 + j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6);
+                blk[8 + j] = (mn[j] & 63) | ((mn[j + 4] >> 4) << 6);
+                blk[12 + j] = (sc[j + 4] & 0xf) | ((mn[j + 4] & 0xf) << 4);
+            }
+            if row == 1 {
+                blk[48..176].fill(0x11);
+            } else {
+                for i in 0..32 {
+                    blk[16 + i] = ((i * 37 + row * 19 + sb * 73 + 0xa5) & 0xff) as u8;
+                }
+                for i in 0..128 {
+                    let lo = ((i + row * 5 + sb * 3) & 0xf) as u8;
+                    let hi = ((15 - (i & 0xf) + row * 7 + sb * 11) & 0xf) as u8;
+                    blk[48 + i] = lo | (hi << 4);
+                }
+            }
+            raw.extend_from_slice(&blk);
+        }
+    }
+    let planes = reference::gguf::repack(reference::gguf::GgufFormat::Q5K, &raw, 3, 512).unwrap();
+    let mut want = Vec::with_capacity(2 * 4 * 512);
+    for row in 0..3usize {
+        for kk in 0..512usize {
+            let bits = reference::fp::f32_to_f16(reference::gguf::dequant_f32(
+                reference::gguf::GgufFormat::Q5K, &planes, 512, row, kk,
+            ));
+            want.extend([bits; 2]);
+        }
+    }
+    want.resize(2 * 4 * 512, 0); // row 3 tests invalid-column zero fill
+    let qs = ctx.buffer(&planes.qs).unwrap();
+    for (name, lanes) in [("probe_q5k_bk32", 2), ("probe_q5k_bk64", 4)] {
+        let pso = ctx.device.new_compute_pipeline(&lib.function(name).unwrap()).unwrap();
+        let out = ctx.empty::<u16>(want.len()).unwrap();
+        ctx.run(|enc| {
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, &qs, 0);
+            enc.set_buffer(1, &out, 0);
+            enc.dispatch_threadgroups(MTLSize::x(4), MTLSize::x(lanes));
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(out.to_vec::<u16>(0, want.len()).unwrap(), want, "{name}");
     }
 }

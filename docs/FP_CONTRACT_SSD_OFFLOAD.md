@@ -144,9 +144,9 @@ row-major planes `[pool_slots, N, qs_per_row]` (and `[pool_slots, N, meta_per_ro
 `!interleaved()`) at base offset `0` (`HostMem::zeroed`, `16 KiB` page-aligned, `Unpooled`, exact
 whole-row expert stride `w_es = N`; NO `16 KiB` per-slot stride padding):
 
-1. **Verbatim single-plane** (`Dense(F32|F16|BF16)` | `Gguf(Q4K|Q6K|Q1_0)`): `arena_qs == raw && arena_meta == 0`;
+1. **Verbatim single-plane** (`Dense(F32|F16|BF16)` | `Gguf(Q4K|Q5K|Q6K|Q1_0)`): `arena_qs == raw && arena_meta == 0`;
    direct `read_exact_at` verbatim bytes into slot.
-2. **Repacked interleaved single-plane** (`Gguf(Q5K|Q4_0)`): `arena_qs > 0 && arena_meta == 0`;
+2. **Repacked interleaved single-plane** (`Gguf(Q4_0)`): `arena_qs > 0 && arena_meta == 0`;
    `read_exact_at` + `reference::gguf::repack_into_slices` with empty `meta` (`None`).
 3. **Repacked split-plane `(qs, meta)`** (all remaining `GgufFormat` variants): `arena_qs > 0 && arena_meta > 0`;
    `read_exact_at` + `reference::gguf::repack_into_slices` (folding `NVFP4` `.scale` into `meta` via

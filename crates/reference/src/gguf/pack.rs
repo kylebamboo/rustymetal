@@ -38,19 +38,3 @@ pub(super) fn pack16_q4(q: &[u8], dst: &mut [u32]) {
     dst[2] = h0;
     dst[3] = h1;
 }
-
-#[inline(always)]
-pub(super) fn pack32_q4k(q: &[u8], dst: &mut [u32]) {
-    let (l0, h0) = pack8_lo_hi(&q[0..8]);
-    let (l1, h1) = pack8_lo_hi(&q[8..16]);
-    let (l2, h2) = pack8_lo_hi(&q[16..24]);
-    let (l3, h3) = pack8_lo_hi(&q[24..32]);
-    dst[0] = l0;
-    dst[1] = l1;
-    dst[2] = l2;
-    dst[3] = l3;
-    dst[4] = h0;
-    dst[5] = h1;
-    dst[6] = h2;
-    dst[7] = h3;
-}

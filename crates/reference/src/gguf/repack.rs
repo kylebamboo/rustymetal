@@ -1,7 +1,6 @@
-//! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only); Q4_K, Q5_K, Q6_K and
-//! Q4_0 rows are interleaved in `qs` with no `meta` plane (Q4_K/Q5_K/Q6_K: the header words then the quant words per
-//! super-block, with Q4_K being the file's own bytes as words; Q4_0: pair-interleaved, 9 words per two 32-element
-//! blocks, or 5 words for an odd trailing block).
+//! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only); Q4_K, Q5_K, Q6_K,
+//! Q1_0 and Q4_0 rows are interleaved in `qs` with no `meta` plane (Q4_K/Q5_K/Q6_K/Q1_0 keep the file's own bytes
+//! verbatim; Q4_0: pair-interleaved, 9 words per two 32-element blocks, or 5 words for an odd trailing block).
 
 use super::pack;
 use super::{le16, le32, GgufFormat};
@@ -49,7 +48,7 @@ pub fn repack_into_slices(
         }
         mi += 1;
     };
-    use pack::{pack16_q4, pack32_q4k, pack_s};
+    use pack::{pack16_q4, pack_s};
     for blk in raw.chunks_exact(fmt.block_bytes()) {
         match fmt {
             GgufFormat::Q8_0 => {
@@ -68,17 +67,9 @@ pub fn repack_into_slices(
                 qi += 36;
             }
             GgufFormat::Q5K => {
-                // interleaved: the 4 header words, 8 words of fifth bits, then the 32 quant words (no meta plane)
-                for w in 0..4 {
+                // the file's own bytes: 4 header words, 8 qh words, then 32 quant words (44 u32), no meta plane
+                for w in 0..44 {
                     qs_out[qi + w] = le32(&blk[4 * w..]);
-                }
-                let mut hb = [0u32; 8];
-                let h = &blk[16..48];
-                pack_s(&mut hb, 1, 256, |e| (h[e % 32] >> (e / 32)) & 1);
-                qs_out[qi + 4..qi + 12].copy_from_slice(&hb);
-                let q = &blk[48..];
-                for g in 0..4 {
-                    pack32_q4k(&q[32 * g..32 * (g + 1)], &mut qs_out[qi + 12 + 8 * g..qi + 12 + 8 * (g + 1)]);
                 }
                 qi += 44;
             }

@@ -197,11 +197,19 @@ fn mxfp4_small_scales_keep_normal_results() {
 /// Verbatim formats keep the file's own bytes and can use mapped weights.
 #[test]
 fn verbatim_qs_is_the_files_bytes() {
-    let raw: Vec<u8> = (0..2 * 144).map(|i| (i * 37 + 11) as u8).collect();
-    let p = repack(GgufFormat::Q4K, &raw, 2, 256).unwrap();
-    let words: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-    assert_eq!(p.qs, words);
-    assert!(p.meta.is_empty());
+    for (fmt, block_words) in [(GgufFormat::Q4K, 36), (GgufFormat::Q5K, 44)] {
+        let k = fmt.block_elems() * 2;
+        let raw: Vec<u8> = (0..6 * fmt.block_bytes()).map(|i| (i * 37 + 11) as u8).collect();
+        let p = repack(fmt, &raw, 3, k).unwrap();
+        let words: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        assert_eq!(p.qs, words, "{fmt:?}");
+        assert!(p.meta.is_empty(), "{fmt:?}");
+        assert_eq!(fmt.qs_per_row(k), 2 * block_words, "{fmt:?}");
+        assert_eq!(fmt.k_of_qs_row(2 * block_words), Some(k), "{fmt:?}");
+        for invalid in [0, 32, block_words - 1, block_words + 1, usize::MAX / block_words * block_words] {
+            assert_eq!(fmt.k_of_qs_row(invalid), None, "{fmt:?} width {invalid}");
+        }
+    }
 
     for (fmt, block_words) in [(GgufFormat::Q6K, 105), (GgufFormat::Q1_0, 9)] {
         let k = fmt.block_elems() * 2;
@@ -219,7 +227,7 @@ fn verbatim_qs_is_the_files_bytes() {
 
     for f in GgufFormat::ALL {
         let raw16 = matches!(f, GgufFormat::Q6K | GgufFormat::Q1_0);
-        assert_eq!(f.verbatim(), raw16 || f == GgufFormat::Q4K, "{f:?}");
+        assert_eq!(f.verbatim(), raw16 || matches!(f, GgufFormat::Q4K | GgufFormat::Q5K), "{f:?}");
         assert!(!f.verbatim() || f.interleaved());
         assert_eq!(f.qs_dtype(), if raw16 { Dtype::F16 } else { Dtype::U32 }, "{f:?}");
     }

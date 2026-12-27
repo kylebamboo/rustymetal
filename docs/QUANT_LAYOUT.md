@@ -1,13 +1,12 @@
 # Quantised weight row layout (Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 interleaved)
 
 Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 weights are stored as **one array per row** (`u32` for Q4_K / Q5_K / Q4_0;
-raw 16-bit `Dtype::F16` carrier for Q6_K and Q1_0). Q4_K and Q6_K store the file's bytes verbatim per
-256-element super-block. Q5_K stores the header words followed by the 32 quant words.
+raw 16-bit `Dtype::F16` carrier for Q6_K and Q1_0). Q4_K, Q5_K, Q6_K and Q1_0 store the file's bytes verbatim.
 
 | type | layout per super-block | elements / block | bytes | planar layout it replaces |
 |---|---|---|---|---|
 | Q4_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), then 32 quant words (`u32`) | 36 `u32` | 144 (the file's) | QS plane + 16-byte META per block |
-| Q5_K | 12 header words (Q4_K header + 8 words of fifth bits), then 32 quant words (`u32`) | 44 `u32` | 176 (the file's) | QS plane + 48-byte META per block |
+| Q5_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), 8 `qh` words (`qh[32]`), then 32 quant words (`u32`, Q4_K nibble order) | 44 `u32` | 176 (the file's) | QS plane + 48-byte META per block |
 | Q6_K | verbatim: `ql[128]`, `qh[64]`, `scales[16]`, `d` (`f16`) as 105 LE `u16`s (`Dtype::F16` raw bit-carrier) | 105 `u16` | 210 (the file's) | QS plane + 84-byte META per block (was 212 B repacked) |
 
 Q4_0 uses pairs of 32-element blocks, 9 words per 64 elements. Q1_0 uses 128-element blocks.
@@ -15,7 +14,7 @@ Both layouts are described below. Q6_K's 210-byte (105-`ushort`) and Q1_0's 18-b
 aligned, so their kernels read through `ushort` / `packed_ushort2/4` (`RxQRead` / `T1QRead` specializations for
 `Q6K` and `Q1_0`), while the 4-byte-word formats keep `packed_uint2/4`.
 `GgufFormat::interleaved()` names the single-array property (`GgufFormat::verbatim()`: the stored bytes are the file's
-bytes, Q4_K, Q6_K and Q1_0); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q6_K and Q1_0 and `Dtype::U32` for all other formats;
+bytes, Q4_K, Q5_K, Q6_K and Q1_0); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q6_K and Q1_0 and `Dtype::U32` for all other formats;
 `qs_per_row(k)` / `k_of_qs_row(elems)` convert between K and the row width. The `meta` plane does not exist:
 `GgufWeight::planes()` returns `qs` twice (the same `Array`, no second copy) and every kernel binds that one buffer
 as both QS and META.
@@ -62,8 +61,14 @@ and `mm16_act` kernels.
 In both widths Q6_K reads the 210-byte super-block once. It reuses quant words and scales at
 `(k0 & 127) == 64` for `BK = 64`, and at `(k0 & 127) ∈ {64, 96}` for `BK = 32`.
 
-Q5_K (176 bytes) is not yet the file's bytes: its fifth bits are repacked into header words and its quants nibble-split,
-so it stays a repacked copy.
+Q5_K rows are also the file's rows verbatim: 44 little-endian `u32` words (176 bytes: 4 header words, 8 `qh` words
+where bit `j` of byte `l` is the fifth bit of element `32j + l`, and 32 `qs` words in Q4_K nibble order) per
+256-element super-block. Because `176 % 16 == 0`, every super-block, row slice, and `try_split_expert_rows` view
+stays 16-byte aligned and maps in place via `FileImage::words_view` ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)) and
+Class 1 SSD offload. `RxGgufQ5K` and `T1GgufQ5K` have `PER = 4` (matching Q4_K and Q6_K) and carry `(d * sc, dmin * m,
+h, nibble_shift)` in `Meta`, preserving every T2 hash in `tests/quant_layouts/quant_layout.rs` bit-identical (`0-ULP`).
+`T1DeqTile<T1GgufQ5K, BK>` loads `qh` and `qs` directly via `packed_uint4` and reassembles 5-bit quants with
+`((q >> sh) & 0x0f0f0f0fu) | (((qh >> j) & 0x01010101u) << 4u)`.
 
 ## Design: change the stored layout for every consumer (not a Fast-only copy)
 
@@ -158,12 +163,12 @@ the Fast tier's kernel subtracts `32.0f` before the dot, per 8-element quarter: 
 ## Q5_K
 
 Q5_K's decode kernel was the slowest of all (the generic per-element T1 kernel), 30 to 60% behind the reference
-kernel. Same block as Q4_K plus the fifth-bit words (44 words). `t1_gguf_q5k_*` gives lane `l` the 32-element
-sub-block `l & 7` of super-block `l >> 3` and evaluates `fma(d * sc, q, -dmin * m)` per element before `* x`
-(non-cancelling). The fifth bit is still `t1_q5k_hi_bytes`: `((b8 & 0x55u) * 0x00410410u) & 0x10101010u`.
-It is not the Q4_K 8-lane kernel. T2 results bit-identical
-(`quant_layout.rs`, recorded on the planar layout). Q5_K carries 9% of GLM-4.7-Flash UD-Q4_K_XL (the down experts)
-and every Q5_K_M file.
+kernel. Verbatim 176-byte super-blocks (44 LE `u32` words: 4 header words, 8 `qh` words, 32 `qs` words in Q4_K nibble
+order) let `t1_gguf_q5k_*` give lane `l` half (`h = j & 1`) of 64-element chunk `c = j >> 1` (`j = l & 7`) of
+super-block `l >> 3` (16 low-nibble + 16 high-nibble weights = 32 weights/lane), reading `hdr`, `qh`, and `qs` as
+three 16-byte `uint4` loads with contiguous `float4 x_lo[4]` / `x_hi[4]` loads, zero shuffle/multiply, and
+non-cancelling `fma(q, d1, -m1)` per element before `dot`. T2 results remain bit-identical (`quant_layout.rs`, recorded
+on the planar layout). Q5_K carries 9% of GLM-4.7-Flash UD-Q4_K_XL (the down experts) and every Q5_K_M file.
 
 | shape | planar, generic T1 kernel | interleaved, `t1_gguf_q5k_*` | reference kernel |
 |---|---|---|---|

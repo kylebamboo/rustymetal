@@ -15,8 +15,8 @@ use reference::dtype::Dtype;
 use std::sync::{Arc, OnceLock};
 
 /// A GGUF block-quantised weight, repacked exactly into aligned planes (see
-/// `reference::gguf::repack`). Q4_K, Q6_K and Q1_0 keep the file's bytes for mapping in place.
-/// Those formats, Q5_K and Q4_0 each use one interleaved array per row (docs/QUANT_LAYOUT.md).
+/// `reference::gguf::repack`). Q4_K, Q5_K, Q6_K and Q1_0 keep the file's bytes for mapping in place.
+/// Those formats and Q4_0 each use one interleaved array per row (docs/QUANT_LAYOUT.md).
 /// Immutable; cheap to clone (the planes are `Array` handles).
 #[derive(Clone)]
 pub struct GgufWeight {
@@ -208,8 +208,8 @@ impl GgufWeight {
     /// (layouts: `reference::gguf::repack`).
     ///
     /// An interleaved format ([`GgufFormat::interleaved`]: Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0) has one array per row:
-    /// `qs` is `[N, qs_per_row(K)]` (Q4_K: 36 `u32` words = the file's 144 bytes verbatim; Q5_K: 12 header +
-    /// 32 quant `u32` words = 176 bytes; Q6_K: 105 `u16` elements in a `Dtype::F16` carrier = the file's 210
+    /// `qs` is `[N, qs_per_row(K)]` (Q4_K: 36 `u32` words = the file's 144 bytes verbatim; Q5_K: 44 `u32`
+    /// words = the file's 176 bytes verbatim; Q6_K: 105 `u16` elements in a `Dtype::F16` carrier = the file's 210
     /// bytes verbatim; Q1_0: 9 `u16` elements = the file's 18 bytes verbatim; Q4_0: pair-interleaved 9 words per two 32-element blocks, or 5 words for an odd last
     /// block) and the returned `meta` is the same array again (no second copy; kernels bind it as both planes).
     /// Code that transforms the planes row-wise must transform it once and use [`Self::distinct_planes`] for lists.

@@ -59,11 +59,6 @@ static inline uint t1_unpack_nib4_bytes(uint x) {
     return (t | (t << 4u)) & 0x0f0f0f0fu;
 }
 
-// Expand 4 contiguous Q5_K high bits in bits 0..3 of `h4` -> bit 4 (`0x10`) of each byte (carry-free).
-static inline uint t1_unpack_q5k_hi4_bytes(uint h4) {
-    return ((h4 & 0xfu) * 0x02040810u) & 0x10101010u;
-}
-
 // LUT 0-ULP decode via `T1_MXFP4[16]` = 2 * E2M1 (`[0, 1, 2, 3, 4, 6, 8, 12]`,
 // with `T1_MXFP4[8] == +0.0f` holding bit-exact `+0.0h` for nibble `0x8` with zero compare+select).
 // CRITICAL: DO NOT multiply by 0.5f! MXFP4 already folds 0.5 into 2^(e-128), and NVFP4 folds it in t1_ue4m3_to_f32_half.
@@ -76,9 +71,9 @@ static inline float4 t1_decode_mxfp4_x4(uint x) {
     );
 }
 
-static inline void t1_q5k_store_half4(uint nib4, uint hi4, float d1, float m1, threadgroup half* dst) {
-    const uint q = t1_unpack_nib4_bytes(nib4) | t1_unpack_q5k_hi4_bytes(hi4);
-    *(threadgroup half4*)(dst) = half4(fma(float4(as_type<uchar4>(q)), float4(d1), float4(-m1)));
+static inline void t1_q5k_store_half4(uint q, uint qh, uint j, uint sh, float d1, float m1, threadgroup half* dst) {
+    const uint q5 = ((q >> sh) & 0x0f0f0f0fu) | (((qh >> j) & 0x01010101u) << 4u);
+    *(threadgroup half4*)(dst) = half4(fma(float4(as_type<uchar4>(q5)), float4(d1), float4(-m1)));
 }
 
 static inline void t1_q80_store_half16(uint4 q, half ha, threadgroup half* dst) {
@@ -371,16 +366,17 @@ struct T1DeqTile<T1GgufQ5K, BK> {
         if (col_ok && k_seg < K) {
             const ulong sb_base = (col * ulong(K >> 8) + ulong(k0 >> 8)) * 44ul;
             if ((k0 & 255u) == 0u) sb = t1_q4k_unpack_sb(MT + sb_base);
-            const uint j = (k_seg & 255u) >> 5u;
+            const uint kb = k_seg & 255u, j = kb >> 5u, sh = (j & 1u) << 2u;
+            const uint l_word = (kb & 16u) >> 2u;
             float d1, m1;
             t1_q4k_subblock_dm(sb, j, d1, m1);
-            const uint qh16 = (MT[sb_base + 4ul + j] >> (k_seg & 16u)) & 0xffffu;
-            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
-                QS + sb_base + 12ul + ulong((k_seg & 255u) >> 3u));
-            t1_q5k_store_half4(pv.x,        qh16,        d1, m1, bs_row + dst);
-            t1_q5k_store_half4(pv.x >> 16u, qh16 >> 4u,  d1, m1, bs_row + dst + 4u);
-            t1_q5k_store_half4(pv.y,        qh16 >> 8u,  d1, m1, bs_row + dst + 8u);
-            t1_q5k_store_half4(pv.y >> 16u, qh16 >> 12u, d1, m1, bs_row + dst + 12u);
+            const packed_uint4 qh = *reinterpret_cast<device const packed_uint4*>(MT + sb_base + 4ul + ulong(l_word));
+            const packed_uint4 q = *reinterpret_cast<device const packed_uint4*>(
+                QS + sb_base + 12ul + ulong(((kb >> 6u) << 3u) + l_word));
+            t1_q5k_store_half4(q.x, qh.x, j, sh, d1, m1, bs_row + dst);
+            t1_q5k_store_half4(q.y, qh.y, j, sh, d1, m1, bs_row + dst + 4u);
+            t1_q5k_store_half4(q.z, qh.z, j, sh, d1, m1, bs_row + dst + 8u);
+            t1_q5k_store_half4(q.w, qh.w, j, sh, d1, m1, bs_row + dst + 12u);
         } else {
             t1_zero_half16(bs_row + dst);
         }

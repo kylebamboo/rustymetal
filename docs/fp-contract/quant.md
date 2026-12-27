@@ -281,10 +281,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
   `d` F16 [N, K/32]. Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 are
   **interleaved** (one array per row, bound as both `qs` and `meta`): for Q4_K and Q5_K (`Dtype::U32`), per 256-element
-  super-block the header words, then the 32 quant words (Q4_K: 4 + 32 words = the file's 144 bytes verbatim,
+  super-block the file's bytes **verbatim** as LE `u32` words (Q4_K: 4 + 32 = 36 words = 144 bytes,
   `d | dmin << 16`, `scales` as three LE words, and the 128 quant bytes in the file's own nibble order; Q5_K:
-  12 + 32 = the file's 176 bytes, those 4 words then 8 words of fifth bits, element k at bit k mod 32 of word
-  k/32, and 32 quant words in MLX order); for Q6_K, **verbatim** 210 bytes (105 LE `u16`s per 256-element super-block:
+  4 + 8 + 32 = 44 words = 176 bytes, those 4 header words, 8 verbatim `qh` words where bit `j = kb/32` of byte
+  `kb mod 32` is the fifth bit, and 32 quant words in Q4_K nibble order; `PER = 4` in both T2 and T1); for Q6_K, **verbatim** 210 bytes (105 LE `u16`s per 256-element super-block:
   `ql[128]`, `qh[64]`, `scales[16]`, `d` f16; 6.5625 bpw, matching the file exactly) carried in a `Dtype::F16` 16-bit
   raw bit-carrier (never passed to float arithmetic; kernels read 2-byte-aligned `packed_ushort2/4` with `PER = 4`,
   preserving every T2 dequant/matmul bit 0-ULP); for Q1_0, **verbatim** 18 bytes (9 LE `u16`s per 128-weight block:
@@ -385,7 +385,7 @@ Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the t
 
 | Format | Staging |
 |---|---|
-| Q5_K | Cache the 16-byte header once per 256 weights (44-word stride). Reassemble the low nibble and fifth bit of each quant, compute `d1 = f32(d) * sc` and `m1 = f32(dmin) * m`, then narrow `fma(f32(q), d1, -m1)` to half once. For finite header scales, both scale products are exact in f32. |
+| Q5_K | Cache the 16-byte header once per 256 weights (44-word verbatim stride). Load `qh` and `qs` via `packed_uint4`, reassemble 5-bit quants with `((q >> sh) & 0x0f0f0f0fu) \| (((qh >> j) & 0x01010101u) << 4u)`, compute `d1 = f32(d) * sc` and `m1 = f32(dmin) * m`, then narrow `fma(f32(q), d1, -m1)` to half once. For finite header scales, both scale products are exact in f32. |
 | Q8_0 | Convert signed byte quants to half and multiply by the half block scale. The 32-wide tile caches the second scale when there are two blocks and loads one scale for a trailing single block. |
 | Q4_0 | Unpack unsigned nibbles, subtract 8 in half and multiply by the half block scale. The 32-wide tile caches the second scale from the paired header. Segments beyond a trailing 32-weight block are zero-filled. |
 | MXFP4 | Read twice E2M1 from the 16-entry `T1_MXFP4` lookup table. Multiply in f32 by `+0.0f` for exponent byte `e < 2` or by `2^(e - 128)` for `e >= 2`, then narrow once to half. Codes `0x0` and `0x8` stage as `0x0000` for every exponent. For `e < 2`, positive entries also stage as `0x0000` and negative entries as `0x8000`. The 32-wide tile caches the second exponent when there are two blocks. |

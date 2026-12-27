@@ -416,10 +416,11 @@ fn q1_0_offload_preads_verbatim_into_the_qs_arena() {
 #[test]
 fn catch_1_dense_qs_meta_planes_and_repack_into_slices() {
     let (rows, cols) = (8usize, 256usize);
-    // Verbatim single-plane (BF16, Q4K, Q6K, Q1_0)
+    // Verbatim single-plane (BF16, Q4K, Q5K, Q6K, Q1_0)
     for fmt in [
         OffloadWeightFormat::Dense(Dtype::BF16),
         OffloadWeightFormat::Gguf(GgufFormat::Q4K),
+        OffloadWeightFormat::Gguf(GgufFormat::Q5K),
         OffloadWeightFormat::Gguf(GgufFormat::Q6K),
         OffloadWeightFormat::Gguf(GgufFormat::Q1_0),
     ] {
@@ -436,8 +437,9 @@ fn catch_1_dense_qs_meta_planes_and_repack_into_slices() {
         assert_eq!(qs, raw, "verbatim format {fmt:?} must copy identically");
     }
 
-    // Repacked single-plane (Q4_0, Q5K)
-    for gfmt in [GgufFormat::Q4_0, GgufFormat::Q5K] {
+    // Repacked single-plane (Q4_0)
+    {
+        let gfmt = GgufFormat::Q4_0;
         let fmt = OffloadWeightFormat::Gguf(gfmt);
         assert!(fmt.is_repacked_single_plane(), "{gfmt:?}");
         let spec = ComponentSpec::from_format("w", fmt, rows, cols).unwrap();
