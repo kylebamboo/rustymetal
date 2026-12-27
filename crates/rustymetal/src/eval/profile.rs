@@ -78,6 +78,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
             let g = &inputs[0];
             if is_qmm_t_small(g.shape()[g.ndim() - 2]) { "qmatmul_t(small)".into() } else { "qmatmul_t".into() }
         }
+        Prim::FastGgufMatmulT(_) => "t1_gguf_mm_t".into(),
         Prim::Matmul => super::matmul::label(ctx, inputs, node.dtype()),
         Prim::FastMatmul => super::fast_matmul::label(inputs, node.dtype()).into(),
         Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q4K) if q4k_decode(&inputs[0]) => "t1_gguf_q4k_qmv".into(),
@@ -111,6 +112,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
             "t1_moe_gguf_q4k_qmv".into()
         }
         Prim::FastGatherGgufMatmul(_) => "t1_moe_gguf_mm".into(),
+        Prim::FastGatherGgufMatmulT(_) => "t1_moe_gguf_mm_t".into(),
         Prim::FastGatherGgufAct { fmt: reference::gguf::GgufFormat::Q4_0, .. }
             if crate::moe::is_moe_q40_decode(&inputs[0], &inputs[2]) =>
         {

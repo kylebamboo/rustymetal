@@ -3,17 +3,28 @@
 
 use std::path::PathBuf;
 
-/// CLI extent mounting options shared by `generate` and single-model `serve`.
+/// CLI extent mounting options shared by `generate`, single-model `serve`, and `extent exam`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtentCliArgs {
     pub extents: Vec<PathBuf>,
     pub extent_dirs: Vec<PathBuf>,
     pub mount_staging: Option<PathBuf>,
+    pub allow_quant_transfer: bool,
 }
 
 impl ExtentCliArgs {
     pub fn is_empty(&self) -> bool {
         self.extents.is_empty() && self.extent_dirs.is_empty() && self.mount_staging.is_none()
+    }
+}
+
+/// Parse a boolean extent mount flag (`--allow-quant-transfer`). Returns `true` if recognized.
+pub fn parse_extent_bool_flag(arg: &str, out: &mut ExtentCliArgs) -> bool {
+    if arg == "--allow-quant-transfer" {
+        out.allow_quant_transfer = true;
+        true
+    } else {
+        false
     }
 }
 

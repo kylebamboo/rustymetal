@@ -327,6 +327,7 @@ fn extent_s1b_gemma4_yoco_legal_l_start_gpu_step_and_cold_store_elision() {
             anchor_probes: Vec::new(),
             index_card: String::new(),
             no_prefix_cache: false,
+            allow_t2_quant_backward: false,
             seed: 7,
         },
     )

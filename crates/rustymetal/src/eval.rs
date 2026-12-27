@@ -50,6 +50,7 @@ pub(crate) mod fast_m5_moe;
 pub(crate) mod fast_m5_tensor;
 pub(crate) mod fast_matmul;
 pub(crate) mod fast_quant;
+pub(crate) mod fast_quant_t;
 mod gpu;
 pub(crate) mod head_topk;
 pub(crate) mod matmul;

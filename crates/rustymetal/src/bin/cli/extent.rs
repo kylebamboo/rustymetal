@@ -9,7 +9,7 @@ use rustymetal::extent::{
     ANCHOR_PROBE_COUNT, DEFAULT_MIN_DOC_RECALL, DEFAULT_MIN_EXAM_SCORE, EXIT_ERROR,
     EXIT_EXAM_FAILED, EXIT_USAGE_OR_FP, ExtentCliArgs, ExtentInitOptions, ExtentSealOptions,
     ExtentStepOptions, MAX_INDEX_CARD_BYTES, SealQuantPolicy, cache_teacher_doc,
-    classify_error_exit_code, cli::parse_extent_flag, estimate_core_fds, init_extent_workspace,
+    classify_error_exit_code, cli::{parse_extent_bool_flag, parse_extent_flag}, estimate_core_fds, init_extent_workspace,
     is_valid_extent_id, mount_extents_onto_model, parse_exam_probes_jsonl, run_extent_exam,
     run_extent_step, seal_extent_workspace,
 };
@@ -54,6 +54,7 @@ options:
   --anchors <file>            Optional 16-line anchor probes text file (default: built-in 16 probes)
   --index-card <text>         Optional extent.index_card metadata string (<= 16 KiB)
   --no-prefix-cache           Bypass Gemma 4 YOCO prefix-cache boundary check
+  --allow-t2-quant-backward   Allow T2 scalar GgufMatmulT backward on additional GGUF Core formats
   --seed <u64>                Deterministic RNG seed for expert init (default: 42)
   --cpu                       Run on pure-Rust CPU reference stream (0-ULP identical to GPU)
   -h, --help                  Print this help and exit";
@@ -99,6 +100,8 @@ options:
   --grad-checkpoint <N>       Activation checkpoint layer interval (default: 1)
   --l-start <L>               Prefix-cache split layer (default: first target layer)
   --no-prefix-cache           Disable 0..L_start RMSTREAM v1 prefix cache
+  --allow-t2-quant-backward   Allow T2 scalar GgufMatmulT backward on additional GGUF Core formats
+  --fast-train                Opt-in GPU T1 simdgroup_matrix dX VJP for Q4_K/Q4_0/MXFP4 Cores
   --skip-preflight            Skip Stream #4 resident RAM preflight refusal
   --trace-peak-mem            Sample PeakMemTracer and log summary on stderr
   --offload-optimizer         Refused: Stream #4 optimizer state must remain resident
@@ -121,6 +124,7 @@ options:
   --workspace <dir>           .extent.open/ staging workspace to evaluate & record exam result
   --extent <file>             Sealed .extent.gguf sidecar to mount (repeatable)
   --extent-dir <dir>          Directory of *.extent.gguf sidecars to mount (repeatable)
+  --allow-quant-transfer      Allow mounting extents on a differently-quantized Core via core_compat_sha256
   --probes <file.jsonl>       JSONL recall probes file (required)
   --min-doc-recall <F>        Per-document recall floor (default: 0.80)
   --min-exam-score <F>        Overall exam score floor (default: 0.85)
@@ -255,12 +259,13 @@ fn run_init(args: &[String]) {
     let (mut model_path, mut workspace, mut id, mut layers_spec) = (None, None, None, None);
     let (mut experts_per_layer, mut seal_at_docs, mut seed) = (1u32, 5u32, 42u64);
     let (mut anchors_path, mut index_card) = (None::<PathBuf>, String::new());
-    let (mut no_prefix_cache, mut cpu) = (false, false);
+    let (mut no_prefix_cache, mut allow_t2_quant_backward, mut cpu) = (false, false, false);
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--no-prefix-cache" => { no_prefix_cache = true; continue; }
+            "--allow-t2-quant-backward" => { allow_t2_quant_backward = true; continue; }
             "--cpu" => { cpu = true; continue; }
             _ => {}
         }
@@ -324,6 +329,7 @@ fn run_init(args: &[String]) {
         anchor_probes,
         index_card,
         no_prefix_cache,
+        allow_t2_quant_backward,
         seed,
     };
     let receipt = init_extent_workspace(&mut model, &model_path, &tok, &workspace, &opts)
@@ -406,6 +412,8 @@ fn run_step(args: &[String]) {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--no-prefix-cache" => { opts.no_prefix_cache = true; continue; }
+            "--allow-t2-quant-backward" => { opts.allow_t2_quant_backward = true; continue; }
+            "--fast-train" => { opts.fast_train = true; continue; }
             "--skip-preflight" => { opts.skip_preflight = true; continue; }
             "--trace-peak-mem" => { trace_peak_mem = true; continue; }
             "--offload-optimizer" => { opts.optimizer_offload_requested = true; continue; }
@@ -545,6 +553,7 @@ fn run_exam(args: &[String]) {
         match arg.as_str() {
             "--fast" => { fast = true; continue; }
             "--cpu" => { cpu = true; continue; }
+            _ if parse_extent_bool_flag(arg.as_str(), &mut ext_args) => continue,
             _ => {}
         }
         let (flag, val) = match arg.split_once('=') {

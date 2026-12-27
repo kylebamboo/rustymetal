@@ -63,6 +63,8 @@ pub(crate) enum Prim {
     FastGgufMatmulAdd(reference::gguf::GgufFormat),
     /// g [.., M, N] @ gguf_dequantize(W [N, K]) (`SEG = 0` VJP); inputs [g view, qs, meta].
     GgufMatmulT(reference::gguf::GgufFormat),
+    /// Tier T1 opt-in `--fast-train` transposed GGUF `dX = dY @ W` (`simdgroup_matrix`); inputs [g view, qs, meta].
+    FastGgufMatmulT(reference::gguf::GgufFormat),
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
     /// collapse to one stride. Output [batch.., M, N].
     Matmul,
@@ -120,6 +122,9 @@ pub(crate) enum Prim {
     FastRadixTrunkDecodeBatch { scale_bits: u32, num_slots: u16, trunk_len: u32, max_tail_vis: u32, use_mma: bool, owner_id: u64 },
     /// g [T, s, N] @ gguf_dequantize(W[idx]) (`SEG = 0` VJP); inputs [g, idx, qs, meta].
     GatherGgufMatmulT(reference::gguf::GgufFormat),
+    /// Tier T1 opt-in `--fast-train` transposed gathered GGUF `dX = dY @ W[idx]` (`simdgroup_matrix`);
+    /// inputs [g, idx, qs, meta].
+    FastGatherGgufMatmulT(reference::gguf::GgufFormat),
     /// `swiglu(GatherGgufMatmul(gate), GatherGgufMatmul(up))`, decode rows only (`moe`);
     /// inputs [x, idx, gate qs, gate meta, up qs, up meta].
     GatherGgufSwiGlu(reference::gguf::GgufFormat),

@@ -120,13 +120,19 @@ pub(crate) fn vjp(prim: Prim, inputs: &[Array], g: &Array, need_x: bool, need_w:
             if !need_x {
                 return Ok(vec![None; 4]);
             }
-            // dx[r] = g[r] @ gguf_dequantize(W[idx[r]]) read directly from packed GGUF planes
+            // dx[r] = g[r] @ gguf_dequantize(W[idx[r]]) read directly from packed GGUF planes;
+            // opt-in `--fast-train` uses T1 `simdgroup_matrix` `t1_moe_gguf_mm_t` on GPU for
+            // `Q4_K`/`Q4_0`/`MXFP4` (`docs/FP_CONTRACT_EXTENT.md` §1).
             let (x, idx, qs, meta) = (&inputs[0], &inputs[1], &inputs[2], &inputs[3]);
             let ins = vec![g.clone(), idx.clone(), qs.clone(), meta.clone()];
-            let dx = Array::op(Prim::GatherGgufMatmulT(fmt), g.dtype(), x.shape().to_vec(), g.device(), ins)?;
+            let use_t1 = g.device() == crate::Device::Gpu
+                && crate::grad::fast_train_quant_dx_enabled()
+                && crate::eval::fast_quant_t::supports_t1_gguf_mm_t(fmt);
+            let prim_t = if use_t1 { Prim::FastGatherGgufMatmulT(fmt) } else { Prim::GatherGgufMatmulT(fmt) };
+            let dx = Array::op(prim_t, g.dtype(), x.shape().to_vec(), g.device(), ins)?;
             Ok(vec![Some(dx), None, None, None])
         }
-        Prim::GatherGgufMatmulT(fmt) => {
+        Prim::GatherGgufMatmulT(fmt) | Prim::FastGatherGgufMatmulT(fmt) => {
             if !need_x {
                 return Ok(vec![None; 4]);
             }

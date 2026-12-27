@@ -4,7 +4,10 @@
 //! Lives under `nn` (M3) so `extent` (M5) and `checkpoint` (M5) reuse `nn`'s existing architecture
 //! dispatch boundary without adding cross-layer M5 -> M4 shortcuts.
 
-use super::extent_gemma4::{prepare_gemma4_env, run_gemma4_layer_with_overlay};
+use super::extent_gemma4::{
+    prepare_gemma4_env, prepare_gemma4_env_for_resume, run_gemma4_layer_with_overlay,
+};
+use super::extent_qwen4::{forward_qwen4_prefix_until, forward_qwen4_with_overlay};
 use super::{FeedForward, Linear, LlamaModel};
 use crate::checkpoint;
 use crate::moe::{Experts, SplitExperts, combine, route, route_v3};
@@ -14,7 +17,29 @@ use crate::nemotron_h::{
 use crate::{Array, BinaryOp, Dtype, Error, MatmulImpl, Result};
 use std::collections::BTreeMap;
 
-pub use super::extent_gemma4::check_gemma4_yoco_boundary;
+pub use super::extent_gemma4::{
+    check_gemma4_yoco_boundary, check_gemma4_yoco_prefix_cache, gemma4_yoco_required_donors,
+};
+
+/// Materialized `0..L_start` prefix-cache outputs (`no_grad`, T2 `Exact`).
+#[derive(Clone)]
+pub struct PrefixCacheState {
+    /// Residual boundary `h_{L_start}`: `[1, T, D]` (LFM2 / Gemma 4) or `[1, T, hc, D]` (Qwen4).
+    pub h: Array,
+    /// Cached Gemma 4 YOCO donor `(donor_slot, K_d [1, hkv, T, hd], V_d [1, hkv, T, hd])` (`<= 2`).
+    pub yoco_donors: Vec<(usize, Array, Array)>,
+    /// Cached Gemma 4 PLE slice `ple_all[:, :, L_start..N, :]` (`[1, T, N - L_start, ple_dim]`).
+    pub ple_slice: Option<Array>,
+}
+
+/// Borrowed prefix-cache resume state passed into [`forward_with_extent_overlay_prefix`].
+#[derive(Clone, Copy)]
+pub struct PrefixResumeState<'a> {
+    pub h: &'a Array,
+    pub l_start: usize,
+    pub yoco_donors: &'a [(usize, Array, Array)],
+    pub ple_slice: Option<&'a Array>,
+}
 
 /// Whether reverse-mode gradient tracing is currently active (forwarded through `checkpoint`).
 pub(crate) fn is_grad_tracing() -> bool {
@@ -254,8 +279,13 @@ pub(super) fn split_router_logits_f32(
     Array::try_concatenate(&[&z_core, &z_ext], -1)
 }
 
-/// Run `0..l_start` prefix layers (`no_grad`, `ExecMode::Exact`) returning `h_{L_start}` `[1, T, D]`.
-pub fn forward_prefix_until(model: &LlamaModel, tokens: &[u32], l_start: usize) -> Result<Array> {
+/// Run `0..l_start` prefix layers (`no_grad`, `ExecMode::Exact`) returning `h_{L_start}` plus any
+/// cached Gemma 4 YOCO donor `(K_d, V_d)` pairs (`<= 2`) and `ple_all[:, :, L_start..N, :]`.
+pub fn forward_prefix_state_until(
+    model: &LlamaModel,
+    tokens: &[u32],
+    l_start: usize,
+) -> Result<PrefixCacheState> {
     if model.exec_mode != crate::ExecMode::Exact || model.matmul_impl != MatmulImpl::Exact {
         return Err(Error::InvalidArgument(
             "extent step requires ExecMode::Exact (T2)".into(),
@@ -271,22 +301,43 @@ pub fn forward_prefix_until(model: &LlamaModel, tokens: &[u32], l_start: usize) 
         for i in 0..end_blk {
             x = run_uncached_block(model, nh, &env, &x, i)?;
         }
-        return Ok(x);
+        return Ok(PrefixCacheState { h: x, yoco_donors: Vec::new(), ple_slice: None });
     }
     if let Some(g4) = model.gemma4.as_deref() {
-        check_gemma4_yoco_boundary(model, l_start, false)?;
+        let required_donors = gemma4_yoco_required_donors(model, l_start)?;
         let (mut x, env) = prepare_gemma4_env(model, g4, tokens)?;
-        let end = l_start.min(model.layers.len());
-        let mut dummy_kv = vec![None; g4.topology.cache_layers];
+        let n = model.layers.len();
+        let end = l_start.min(n);
+        let mut kv_buf = vec![None; g4.topology.cache_layers];
         for i in 0..end {
-            x = run_gemma4_layer_with_overlay(model, g4, &env, &x, i, &mut dummy_kv, None, None, None)?;
+            x = run_gemma4_layer_with_overlay(model, g4, &env, &x, i, &mut kv_buf, None, None, None)?;
         }
-        return Ok(x);
+        let mut yoco_donors = Vec::with_capacity(required_donors.len());
+        for d in required_donors {
+            let (k, v) = kv_buf.get(d).and_then(Option::as_ref).ok_or_else(|| {
+                Error::Internal(format!("Gemma 4 prefix cache missing donor KV {d}"))
+            })?;
+            yoco_donors.push((d, k.try_contiguous()?, v.try_contiguous()?));
+        }
+        let ple_slice = match &env.ple_all {
+            Some(pa) if end < n => Some(pa.try_slice(2, end, n)?.try_contiguous()?),
+            _ => None,
+        };
+        return Ok(PrefixCacheState { h: x, yoco_donors, ple_slice });
+    }
+    if let Some(q4) = model.qwen4.as_deref() {
+        let h = forward_qwen4_prefix_until(model, q4, tokens, l_start)?;
+        return Ok(PrefixCacheState { h, yoco_donors: Vec::new(), ple_slice: None });
     }
     Err(Error::Unsupported(format!(
         "extent: REFUSED: --extent applies only to sparse MoE decoder models (arch={})",
         model.arch_id().canonical_label()
     )))
+}
+
+/// Run `0..l_start` prefix layers (`no_grad`, `ExecMode::Exact`) returning `h_{L_start}`.
+pub fn forward_prefix_until(model: &LlamaModel, tokens: &[u32], l_start: usize) -> Result<Array> {
+    Ok(forward_prefix_state_until(model, tokens, l_start)?.h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,11 +437,46 @@ pub fn forward_with_extent_overlay(
     capture_layers: &[usize],
     collect_imatrix: bool,
 ) -> Result<(Array, Vec<LayerRouteCapture>, Vec<LayerImatrixTap>)> {
+    let resume = h_start.map(|(h, l_start)| PrefixResumeState {
+        h,
+        l_start,
+        yoco_donors: &[],
+        ple_slice: None,
+    });
+    forward_with_extent_overlay_prefix(
+        model,
+        tokens,
+        resume.as_ref(),
+        overlay,
+        capture_layers,
+        collect_imatrix,
+    )
+}
+
+/// Run layers `l_start..N` from [`PrefixResumeState`] (including Gemma 4 YOCO donor `(K_d, V_d)`
+/// with `ple_all[:, :, L_start..N, :]` and Qwen4 `hc = 4` `[1, T, 4, D]`), or full `0..N` when
+/// `resume` is `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_with_extent_overlay_prefix(
+    model: &LlamaModel,
+    tokens: &[u32],
+    resume: Option<&PrefixResumeState<'_>>,
+    overlay: &BTreeMap<usize, OpenLayerParams>,
+    capture_layers: &[usize],
+    collect_imatrix: bool,
+) -> Result<(Array, Vec<LayerRouteCapture>, Vec<LayerImatrixTap>)> {
+    let h_start = resume.map(|r| (r.h, r.l_start));
     let mut captures = Vec::new();
     let mut taps = Vec::new();
     let t = tokens.len();
     let d = model.config.hidden_size;
     let want_cap = |l: usize| capture_layers.contains(&l);
+
+    if let Some(q4) = model.qwen4.as_deref() {
+        return forward_qwen4_with_overlay(
+            model, q4, tokens, resume, overlay, capture_layers, collect_imatrix,
+        );
+    }
 
     if let Some(nh) = model.nemotron_h.as_deref() {
         let (x0, env) = match h_start {
@@ -503,20 +589,29 @@ pub fn forward_with_extent_overlay(
     }
 
     if let Some(g4) = model.gemma4.as_deref() {
-        let (x0, env) = match h_start {
-            Some((h, ls)) => {
-                check_gemma4_yoco_boundary(model, ls, false)?;
-                let (_, mut e) = prepare_gemma4_env(model, g4, tokens)?;
-                e.dt = h.dtype();
-                (h.clone(), e)
+        let mut kv_buf = vec![None; g4.topology.cache_layers];
+        let (x0, env) = match resume {
+            Some(r) => {
+                let req_donors = gemma4_yoco_required_donors(model, r.l_start)?;
+                for &(slot, ref k, ref v) in r.yoco_donors {
+                    if let Some(entry) = kv_buf.get_mut(slot) {
+                        *entry = Some((k.clone(), v.clone()));
+                    }
+                }
+                for d in req_donors {
+                    if kv_buf.get(d).and_then(Option::as_ref).is_none() {
+                        check_gemma4_yoco_boundary(model, r.l_start, false)?;
+                    }
+                }
+                let e = prepare_gemma4_env_for_resume(model, g4, tokens, r.h.dtype(), r.l_start, r.ple_slice)?;
+                (r.h.clone(), e)
             }
             None => prepare_gemma4_env(model, g4, tokens)?,
         };
-        let mut start_l = h_start.map_or(0, |(_, ls)| ls);
+        let mut start_l = resume.map_or(0, |r| r.l_start);
         let n = model.layers.len();
         let mut x = x0;
-        let mut kv_buf = vec![None; g4.topology.cache_layers];
-        if h_start.is_none()
+        if resume.is_none()
             && checkpoint::is_tracing()
             && g4.config.num_kv_shared_layers == 0
             && g4.config.hidden_size_per_layer_input == 0
@@ -535,10 +630,13 @@ pub fn forward_with_extent_overlay(
             x = checkpoint::stop_grad(&x)?;
             start_l = first_open_l.min(n);
         }
+        let has_live_yoco_split = g4.config.num_kv_shared_layers > 0
+            && (start_l..n).any(|l| {
+                l >= g4.topology.cache_layers && g4.topology.kv_slot[l] >= start_l
+            });
         let ck = model.checkpoint_every > 0
             && checkpoint::is_tracing()
-            && g4.config.num_kv_shared_layers == 0
-            && g4.config.hidden_size_per_layer_input == 0
+            && !has_live_yoco_split
             && !collect_imatrix;
         if ck {
             let mut lo = start_l;
@@ -550,6 +648,7 @@ pub fn forward_with_extent_overlay(
                 let mut chunk_ov = BTreeMap::new();
                 let mut chunk_caps = Vec::new();
                 let mut chunk_cap_layers = Vec::new();
+                let kv_init = kv_buf.clone();
                 for i in lo..hi {
                     let op = overlay.get(&i);
                     if let Some(o) = op {
@@ -571,7 +670,6 @@ pub fn forward_with_extent_overlay(
                 }
                 captures.extend(chunk_caps);
                 let env_c = env.clone();
-                let n_kv = g4.topology.cache_layers;
                 checkpoint::register_chunk_multi_with_leaves(
                     model,
                     lo,
@@ -582,7 +680,7 @@ pub fn forward_with_extent_overlay(
                     move |snap, xin| {
                         let g4c = snap.gemma4.as_deref().ok_or_else(|| Error::Internal("lost g4".into()))?;
                         let mut y = xin.clone();
-                        let mut dk = vec![None; n_kv];
+                        let mut dk = kv_init.clone();
                         let mut rcaps = Vec::new();
                         for i in lo..hi {
                             let cap_opt = chunk_cap_layers.contains(&i).then_some(&mut rcaps);

@@ -16,6 +16,7 @@ pub mod draft_checkpoint;
 pub(crate) mod encoder_wsp;
 pub(crate) mod extent_forward;
 mod extent_gemma4;
+mod extent_qwen4;
 mod generate;
 mod layers;
 mod loop_spans;

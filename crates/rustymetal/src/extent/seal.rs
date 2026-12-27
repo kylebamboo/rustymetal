@@ -3,6 +3,7 @@
 //! `--allow-unexamined` gate, and atomic `.extent.gguf` v1 serialization via `GgufWriter::new`
 //! (`approved-spec.md` §§3.1–3.2, 5, 6, 8.1; `docs/FP_CONTRACT_EXTENT.md` §6).
 
+use super::compat::fold_router_rotation_only_f32;
 use super::format::{
     EXTENT_SCHEMA_VERSION, ExtentMetadata, ExtentTensorKind, ExtentTensorPayload, write_extent_gguf,
 };
@@ -217,6 +218,9 @@ pub struct ExtentSealOptions {
     pub use_imatrix: bool,
     pub allow_unexamined: bool,
     pub target_core_path: Option<std::path::PathBuf>,
+    /// Optional per-layer orthogonal `[D, D]` alignment `R_l` folded into `W_router_extent`
+    /// alone (`s_l = 1.0`, never scaling by `s_l > 1`; `approved-spec.md` §8.1 `b1aa8b41`).
+    pub router_rotation_by_layer: BTreeMap<usize, Vec<f32>>,
 }
 
 impl Default for ExtentSealOptions {
@@ -226,6 +230,7 @@ impl Default for ExtentSealOptions {
             use_imatrix: false,
             allow_unexamined: false,
             target_core_path: None,
+            router_rotation_by_layer: BTreeMap::new(),
         }
     }
 }
@@ -296,7 +301,12 @@ pub fn seal_extent_workspace(
         let inter = op.up.shape()[1];
 
         // Control tensors (F32 only; ggml innermost-first `ne`).
-        payloads.push(f32_payload(ExtentTensorKind::RouterWeight.tensor_name(l_u32), vec![d, delta_e], &op.router_w)?);
+        let rw_sealed = if let Some(rot) = opts.router_rotation_by_layer.get(&l) {
+            fold_router_rotation_only_f32(&op.router_w, rot)?
+        } else {
+            op.router_w.clone()
+        };
+        payloads.push(f32_payload(ExtentTensorKind::RouterWeight.tensor_name(l_u32), vec![d, delta_e], &rw_sealed)?);
         payloads.push(f32_payload(ExtentTensorKind::RouterBias.tensor_name(l_u32), vec![delta_e], &op.router_b)?);
         if let Some(ref sc) = op.down_exps_scale {
             payloads.push(f32_payload(ExtentTensorKind::DownExpsScale.tensor_name(l_u32), vec![delta_e], sc)?);

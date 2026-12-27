@@ -3,7 +3,7 @@
 
 use super::{Array, Prim, invalid, or_panic};
 use crate::layout::collapse_batch;
-use crate::{Dtype, Result};
+use crate::{Dtype, Error, GgufWeight, Result};
 
 impl Array {
     pub(super) fn check_quant(wq: &Array, scales: &Array, biases: &Array, group: usize, bits: u32) -> Result<(usize, usize)> {
@@ -109,6 +109,16 @@ impl Array {
     /// reads repacked GGUF planes directly, rounding each weight to `self.dtype()` and accumulating
     /// one unsegmented FMA chain over `N` (`SEG = 0`).
     pub(crate) fn try_gguf_matmul_t(&self, fmt: reference::gguf::GgufFormat, qs: &Array, meta: &Array) -> Result<Array> {
+        self.gguf_matmul_t_prim(Prim::GgufMatmulT(fmt), fmt, qs, meta)
+    }
+
+    /// Tier T1 opt-in `--fast-train` `self [..., M, N] @ W [N, K] -> [..., M, K]` via
+    /// `t1_gguf_mm_t_{q4_k,q4_0,mxfp4}_{bf16,f16,f32}` (falls back to T2 on unsupported formats/CPU).
+    pub(crate) fn try_fast_gguf_matmul_t(&self, fmt: reference::gguf::GgufFormat, qs: &Array, meta: &Array) -> Result<Array> {
+        self.gguf_matmul_t_prim(Prim::FastGgufMatmulT(fmt), fmt, qs, meta)
+    }
+
+    fn gguf_matmul_t_prim(&self, prim: Prim, fmt: reference::gguf::GgufFormat, qs: &Array, meta: &Array) -> Result<Array> {
         self.require_float("gguf_matmul_t")?;
         let nd = self.ndim();
         let n = qs.shape().first().copied().unwrap_or(0);
@@ -124,6 +134,80 @@ impl Array {
         let mut shape = self.shape().to_vec();
         shape[nd - 1] = k;
         let ins = vec![g, qs.try_contiguous()?, meta.try_contiguous()?];
-        Array::op(Prim::GgufMatmulT(fmt), self.dtype(), shape, self.device(), ins)
+        Array::op(prim, self.dtype(), shape, self.device(), ins)
+    }
+
+    /// T2 `Exact` transposed GGUF backward matmul `self [..., M, N] @ W [N, K] -> [..., M, K]`.
+    pub fn try_gguf_matmul_t_weight(&self, w: &GgufWeight) -> Result<Array> {
+        if w.shape().len() != 2 {
+            return Err(Error::InvalidArgument(format!("gguf_matmul_t expects 2-D weight, got {:?}", w.shape())));
+        }
+        let (qs, meta) = w.planes();
+        self.try_gguf_matmul_t(w.format(), qs, meta)
+    }
+
+    /// Tier T1 opt-in `--fast-train` transposed GGUF backward matmul
+    /// `self [..., M, N] @ W [N, K] -> [..., M, K]` via `t1_gguf_mm_t_{q4_k,q4_0,mxfp4}_{bf16,f16,f32}`.
+    pub fn try_fast_gguf_matmul_t_weight(&self, w: &GgufWeight) -> Result<Array> {
+        if self.device() != crate::Device::Gpu || w.device() != crate::Device::Gpu {
+            return Err(Error::InvalidArgument("fast_gguf_matmul_t requires Device::Gpu".into()));
+        }
+        if !crate::eval::fast_quant_t::supports_t1_gguf_mm_t(w.format()) {
+            return Err(Error::InvalidArgument(format!(
+                "fast_gguf_matmul_t supports Q4_K/Q4_0/MXFP4 only, got {:?}",
+                w.format()
+            )));
+        }
+        if w.shape().len() != 2 {
+            return Err(Error::InvalidArgument(format!("fast_gguf_matmul_t expects 2-D weight, got {:?}", w.shape())));
+        }
+        let (qs, meta) = w.planes();
+        self.try_fast_gguf_matmul_t(w.format(), qs, meta)
+    }
+
+    /// T2 `Exact` transposed gathered GGUF MoE backward matmul
+    /// `self [T, k, N] @ W[idx] [E, N, K] -> [T, k, K]`.
+    pub fn try_gather_gguf_matmul_t(&self, idx: &Array, w: &GgufWeight) -> Result<Array> {
+        self.gather_gguf_matmul_t_prim(idx, w, Prim::GatherGgufMatmulT(w.format()))
+    }
+
+    /// Tier T1 opt-in `--fast-train` transposed gathered GGUF MoE backward matmul
+    /// `self [T, k, N] @ W[idx] [E, N, K] -> [T, k, K]` via `t1_moe_gguf_mm_t_{q4_k,q4_0,mxfp4}_{bf16,f16,f32}`.
+    pub fn try_fast_gather_gguf_matmul_t(&self, idx: &Array, w: &GgufWeight) -> Result<Array> {
+        if self.device() != crate::Device::Gpu || w.device() != crate::Device::Gpu {
+            return Err(Error::InvalidArgument("fast_gather_gguf_matmul_t requires Device::Gpu".into()));
+        }
+        if !crate::eval::fast_quant_t::supports_t1_gguf_mm_t(w.format()) {
+            return Err(Error::InvalidArgument(format!(
+                "fast_gather_gguf_matmul_t supports Q4_K/Q4_0/MXFP4 only, got {:?}",
+                w.format()
+            )));
+        }
+        self.gather_gguf_matmul_t_prim(idx, w, Prim::FastGatherGgufMatmulT(w.format()))
+    }
+
+    fn gather_gguf_matmul_t_prim(&self, idx: &Array, w: &GgufWeight, prim: Prim) -> Result<Array> {
+        if !self.dtype().is_float() || self.ndim() != 3 || idx.ndim() != 2 || w.shape().len() != 3 {
+            return Err(Error::InvalidArgument(format!(
+                "gather_gguf_matmul_t: expected g [T, s, N], idx [T, s], w [E, N, K]; got g {:?}, idx {:?}, w {:?}",
+                self.shape(), idx.shape(), w.shape()
+            )));
+        }
+        let (t, s, n_in) = (self.shape()[0], self.shape()[1], self.shape()[2]);
+        let (n_w, k_w) = (w.shape()[1], w.shape()[2]);
+        if idx.dtype() != Dtype::U32
+            || idx.shape() != [t, s]
+            || n_in != n_w
+            || idx.device() != self.device()
+            || w.device() != self.device()
+        {
+            return Err(Error::InvalidArgument(format!(
+                "gather_gguf_matmul_t: shape/device mismatch g {:?} idx {:?} w {:?}",
+                self.shape(), idx.shape(), w.shape()
+            )));
+        }
+        let (qs, meta) = w.expert_planes()?;
+        let ins = vec![self.clone(), idx.try_contiguous()?, qs, meta];
+        Array::op(prim, self.dtype(), vec![t, s, k_w], self.device(), ins)
     }
 }

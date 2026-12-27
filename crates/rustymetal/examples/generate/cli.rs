@@ -63,6 +63,7 @@ advanced / research options:
   --extent PATH                    Mount a sealed MoE .extent.gguf sidecar (repeatable)
   --extent-dir DIR                 Mount all *.extent.gguf files from DIR in lexical order (repeatable)
   --mount-staging DIR              Mount a live .extent.open/ staging directory read-only (LOCK_SH)
+  --allow-quant-transfer           Allow mounting extents on a differently-quantized Core via core_compat_sha256
   --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
   --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
@@ -278,7 +279,9 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
             use_jinja = false;
         } else if a == "--no-dry-breakers" {
             custom_breakers = Some(Vec::new());
-        } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut kv, &mut tq4_protect_explicit) {
+        } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut kv, &mut tq4_protect_explicit)
+            || rustymetal::extent::cli::parse_extent_bool_flag(&a, &mut extents)
+        {
         } else {
             // valued flags: `--name value`, `-m value`, `--name=value`, `-m=value`
             let (name, mut inline) = match a.split_once('=') {

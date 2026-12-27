@@ -73,6 +73,7 @@ advanced / research options:
   --extent PATH                    Mount a sealed MoE .extent.gguf sidecar (repeatable; single-model only)
   --extent-dir DIR                 Mount all *.extent.gguf files from DIR in lexical order (repeatable)
   --mount-staging DIR              Mount a live .extent.open/ staging directory read-only (requires --slots 1)
+  --allow-quant-transfer           Allow mounting extents on a differently-quantized Core via core_compat_sha256
   --control-vector FILE            Add a llama.cpp GGUF control vector (repeatable)
   --control-vector-scaled FILE:S   Add a control vector scaled by S
   --control-vector-layer-range A B Apply control vectors to layers A..=B only (needs --control-vector*)

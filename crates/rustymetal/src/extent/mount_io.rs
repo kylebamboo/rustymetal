@@ -1,6 +1,7 @@
 //! Tensor I/O, strict validation, and batched concatenation helpers for virtual MoE extent mounting.
 
 use super::cli::ExtentCliArgs;
+use super::compat::RouterSymmetryTransform;
 use super::format::{ExtentTensorKind, ParsedExtentTensor};
 use super::preflight::{ExtentFdAccounting, check_nofile_budget};
 use super::{open_nofollow_regular, read_exact_at_file, scan_extent_dir, verify_no_symlink_dir};
@@ -42,12 +43,14 @@ fn linear_to_f32_parts(lin: &Linear) -> Result<(Array, Option<Array>)> {
 }
 
 /// Batch-extend a Core router with one or more extent router weights/biases in a single
-/// multi-way concatenation + single `eval` per layer (resident `F32 [E_tot, D]` per spec §2).
+/// multi-way concatenation + single `eval` per layer (resident `F32 [E_tot, D]` per spec §2),
+/// optionally applying a symmetric `s_l * R_l` transform identically to both base and extent rows.
 pub(super) fn extend_router_many(
     router: &Linear,
     ext_ws: &[Array],
     ext_bs: &[Option<Array>],
     delta_es: &[usize],
+    transform: Option<&RouterSymmetryTransform>,
     dev: Device,
 ) -> Result<Linear> {
     let (core_w, core_b) = linear_to_f32_parts(router)?;
@@ -61,7 +64,7 @@ pub(super) fn extend_router_many(
     let w_cat = Array::try_concatenate(&w_refs, 0)?.try_contiguous()?;
 
     let any_bias = core_b.is_some() || ext_bs.iter().any(Option::is_some);
-    let bias = if any_bias {
+    let b_cat = if any_bias {
         let mut bs = Vec::with_capacity(1 + ext_bs.len());
         match core_b {
             Some(cb) => bs.push(cb),
@@ -74,14 +77,21 @@ pub(super) fn extend_router_many(
             }
         }
         let b_refs: Vec<&Array> = bs.iter().collect();
-        let bc = Array::try_concatenate(&b_refs, 0)?.try_contiguous()?;
-        crate::eval(&[&w_cat, &bc])?;
-        Some(bc)
+        Some(Array::try_concatenate(&b_refs, 0)?.try_contiguous()?)
     } else {
-        crate::eval(&[&w_cat])?;
         None
     };
-    Ok(Linear::Dense { w: w_cat, bias })
+    let (w_out, b_out) = if let Some(tf) = transform {
+        tf.apply_symmetric_f32(&w_cat, b_cat.as_ref())?
+    } else {
+        (w_cat, b_cat)
+    };
+    if let Some(ref b) = b_out {
+        crate::eval(&[&w_out, b])?;
+    } else {
+        crate::eval(&[&w_out])?;
+    }
+    Ok(Linear::Dense { w: w_out, bias: b_out })
 }
 
 /// Batch-extend an optional 1-D `F32` sidecar vector (`down_exps_scale` or `exp_probs_b`)
@@ -535,18 +545,34 @@ pub(super) fn precheck_layers(
     extent_id: &str,
     expected_fp: &str,
     core_fp: &str,
+    expected_compat: &str,
+    core_compat: Option<&str>,
+    allow_quant_transfer: bool,
     doc_sha256s: &[String],
     target_layers: &[u32],
     experts_added: &[u32],
     seen_ids: &mut BTreeMap<String, String>,
     seen_docs: &mut BTreeMap<String, String>,
     added_per_layer: &mut BTreeMap<usize, usize>,
+    infos: &mut Vec<String>,
 ) -> Result<()> {
     let src_label = src_display.display().to_string();
     if expected_fp != core_fp {
-        return Err(Error::InvalidArgument(format!(
-            "extent: REFUSED: core fingerprint mismatch for '{extent_id}' (expected {expected_fp}, core {core_fp})"
-        )));
+        if allow_quant_transfer {
+            let compat = core_compat.unwrap_or("");
+            if expected_compat != compat {
+                return Err(Error::InvalidArgument(format!(
+                    "extent: REFUSED: core compat mismatch for '{extent_id}' (expected {expected_compat}, core {compat})"
+                )));
+            }
+            infos.push(format!(
+                "extent: info: mounted '{extent_id}' via --allow-quant-transfer (core_compat_sha256={compat})"
+            ));
+        } else {
+            return Err(Error::InvalidArgument(format!(
+                "extent: REFUSED: core fingerprint mismatch for '{extent_id}' (expected {expected_fp}, core {core_fp})"
+            )));
+        }
     }
     if let Some(prev) = seen_ids.insert(extent_id.to_owned(), src_label.clone()) {
         return Err(Error::InvalidArgument(format!(

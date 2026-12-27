@@ -96,7 +96,9 @@ pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 256;
 pub(crate) fn moe_bucket_tile_m(prim: Prim, rows: usize, e: usize, k: usize, has_simdgroup_f16: bool, t1: crate::T1Thresholds) -> usize {
     match prim {
         Prim::FastGatherGgufAct { .. } => MatmulParams::T1_MOE_MM16_BM,
-        Prim::FastGatherGgufSwiGluOai { .. } | Prim::FastGatherGgufMatmulBias(_) => MatmulParams::SMALL_TILE_M,
+        Prim::FastGatherGgufSwiGluOai { .. }
+        | Prim::FastGatherGgufMatmulBias(_)
+        | Prim::FastGatherGgufMatmulT(_) => MatmulParams::SMALL_TILE_M,
         Prim::FastGatherGgufMatmul(fmt) | Prim::FastGatherGgufClampedRelu2 { fmt, .. }
             if use_fast_gguf_bucketed(fmt, rows, e, k, has_simdgroup_f16, t1)
                 && rows <= e.saturating_mul(GATHER_MM16_ROWS_PER_EXPERT) =>
@@ -181,6 +183,7 @@ pub(crate) fn bucket_spec_with_caps(
             | Prim::FastGatherGgufMatmulBias(_)
             | Prim::FastGatherGgufClampedRelu2 { .. }
             | Prim::GatherGgufMatmulT(_)
+            | Prim::FastGatherGgufMatmulT(_)
     );
     if !is_gather {
         return Ok(None);

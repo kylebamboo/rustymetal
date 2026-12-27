@@ -223,12 +223,16 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::GatherQMatmulT { .. }
         | Prim::GatherGgufMatmul(_)
         | Prim::FastGatherGgufMatmul(_)
-        | Prim::GatherGgufMatmulT(_) => {
+        | Prim::GatherGgufMatmulT(_)
+        | Prim::FastGatherGgufMatmulT(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let (xb, ib) = (bits_of(&ins[0], x)?, bits_of(&ins[1], idx)?);
             let (t, s, k) = (x.shape()[0], x.shape()[1], x.shape()[2]);
             let n = node.shape()[2];
-            let transposed = matches!(prim, Prim::GatherQMatmulT { .. } | Prim::GatherGgufMatmulT(_));
+            let transposed = matches!(
+                prim,
+                Prim::GatherQMatmulT { .. } | Prim::GatherGgufMatmulT(_) | Prim::FastGatherGgufMatmulT(_)
+            );
             // w_rows, w_cols: stored shape [E, w_rows, w_cols] of each expert's matrix
             let (w_rows, w_cols) = if transposed { (k, n) } else { (n, k) };
             let e_count = inputs[2].shape()[0];
@@ -247,7 +251,8 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             let slabs: Vec<Vec<f32>> = match prim {
                 Prim::GatherGgufMatmul(fmt)
                 | Prim::FastGatherGgufMatmul(fmt)
-                | Prim::GatherGgufMatmulT(fmt) => {
+                | Prim::GatherGgufMatmulT(fmt)
+                | Prim::FastGatherGgufMatmulT(fmt) => {
                     // expert e's weights are stored rows e*w_rows .. (e+1)*w_rows of the planes
                     // (a view of a fused stack skips rows between experts: the expert stride is the array's)
                     let rows = |j: usize, e: usize| {

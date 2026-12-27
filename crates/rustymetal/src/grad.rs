@@ -48,6 +48,32 @@ thread_local! {
     static CUSTOM_STACK: RefCell<Vec<TraceFrame>> = const { RefCell::new(vec![]) };
     /// Nesting depth of active `without_tracing` (`no_grad`) scopes on this thread.
     static NO_GRAD_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Opt-in `--fast-train` T1 `simdgroup_matrix` quantized `dX` VJP flag (default `false` = T2 Exact).
+    static FAST_TRAIN_QUANT_DX: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII guard toggling opt-in T1 `simdgroup_matrix` quantized `dX = dY @ W` backward dispatch
+/// (`--fast-train` on `extent step`). Restores the previous value on drop (including unwind).
+pub struct FastTrainQuantDxGuard {
+    prev: bool,
+}
+
+impl Drop for FastTrainQuantDxGuard {
+    fn drop(&mut self) {
+        FAST_TRAIN_QUANT_DX.with(|f| f.set(self.prev));
+    }
+}
+
+/// Enable or disable opt-in T1 `simdgroup_matrix` quantized `dX` VJP for the current thread
+/// until the returned RAII guard drops (`docs/FP_CONTRACT_EXTENT.md` §1).
+pub fn fast_train_quant_dx_guard(enable: bool) -> FastTrainQuantDxGuard {
+    let prev = FAST_TRAIN_QUANT_DX.with(|f| f.replace(enable));
+    FastTrainQuantDxGuard { prev }
+}
+
+/// Whether opt-in T1 `simdgroup_matrix` quantized `dX` VJP is active on the current thread.
+pub fn fast_train_quant_dx_enabled() -> bool {
+    FAST_TRAIN_QUANT_DX.with(Cell::get)
 }
 
 struct NoGradGuard;
@@ -495,6 +521,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::GatherQSwiGlu { .. }
         | Prim::GatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
+        | Prim::FastGatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_)
         | Prim::GatherGgufGeglu(_) => {
             let need_x = inputs.first().is_some_and(|a| active.contains(&a.ptr_id()));
@@ -591,11 +618,19 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             vec![Some(sum_to(g.try_matmul(&w.try_t()?)?, &inputs[0])?), None, None, None]
         }
         Prim::GgufMatmul(fmt) => {
-            // y = x @ W^T with W = gguf_dequantize(planes, x dtype): dx = g @ W read directly from packed planes
-            let dx = g.try_gguf_matmul_t(fmt, &inputs[1], &inputs[2])?;
+            // y = x @ W^T with W = gguf_dequantize(planes, x dtype): dx = g @ W read directly from
+            // packed planes; opt-in `--fast-train` uses T1 `t1_gguf_mm_t` on GPU for Q4_K/Q4_0/MXFP4.
+            let use_t1 = dev == crate::Device::Gpu
+                && fast_train_quant_dx_enabled()
+                && crate::eval::fast_quant_t::supports_t1_gguf_mm_t(fmt);
+            let dx = if use_t1 {
+                g.try_fast_gguf_matmul_t(fmt, &inputs[1], &inputs[2])?
+            } else {
+                g.try_gguf_matmul_t(fmt, &inputs[1], &inputs[2])?
+            };
             vec![Some(sum_to(dx, &inputs[0])?), None, None]
         }
-        Prim::GgufMatmulT(fmt) => {
+        Prim::GgufMatmulT(fmt) | Prim::FastGgufMatmulT(fmt) => {
             let (qs, meta) = (&inputs[1], &inputs[2]);
             let shape = vec![qs.shape()[0], fmt.k_of_qs_row(qs.shape()[1]).ok_or_else(|| Error::InvalidArgument(format!("{fmt:?}: qs rows of {} words", qs.shape()[1])))?];
             let w = Array::op(Prim::GgufDequantize(fmt), inputs[0].dtype(), shape, qs.device(), vec![qs.clone(), meta.clone()])?;

@@ -234,6 +234,8 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastGatedDeltaProduct => [61, 0],
         Prim::FastCsa2Attention { .. } => [62, 0],
         Prim::FastKvAttentionPaged { .. } => [63, 0],
+        Prim::FastGgufMatmulT(fmt) => [64, fmt as u8],
+        Prim::FastGatherGgufMatmulT(fmt) => [65, fmt as u8],
         _ => [0xfe, 0],
     }
 }

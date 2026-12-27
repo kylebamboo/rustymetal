@@ -2,6 +2,9 @@
 //! double-buffered `PreadFile` + `F_NOCACHE` reader (`2 x 64 MiB` `Unpooled` `HostMem::zeroed`),
 //! and cold-extent elision diagnostics (`approved-spec.md` §8.1 & §8.4).
 
+use super::rmstream_aux::{
+    RmStreamAuxChunkInput, RmStreamAuxSpec, append_chunk_aux, decode_chunk_aux,
+};
 use super::rmtc::{RMTC_REC_BYTES, RmtcRecord, decode_rmtc_record, encode_rmtc_record};
 use super::staging::atomic_write_file;
 use super::{open_nofollow_regular, validate_safe_rel_name};
@@ -59,6 +62,7 @@ pub struct RmStreamHeader {
     pub index_offset: u64,
     pub core_fp: [u8; 32],
     pub stream_key: [u8; 32],
+    pub aux: RmStreamAuxSpec,
 }
 
 /// Trailing chunk directory entry (`24 B` LE).
@@ -88,6 +92,8 @@ pub struct LoadedRmStreamChunk {
     pub tokens: Vec<u32>,
     pub sup_pos: Vec<u32>,
     pub records: Vec<RmtcRecord>,
+    pub yoco_donors: Vec<(usize, Array, Array)>,
+    pub ple_slice: Option<Array>,
 }
 
 fn corrupt_stream(path: &Path, reason: impl AsRef<str>) -> Error {
@@ -153,6 +159,30 @@ pub fn write_rmstream_file(
     chunks: &[RmStreamChunkInput],
     half_buf_bytes: usize,
 ) -> Result<(u64, [u8; 32])> {
+    write_rmstream_file_with_aux(
+        dir, rel_name, l_start, hc, hidden_size, h_dtype, vocab_size, core_fp, stream_key,
+        chunks, &RmStreamAuxSpec::default(), &[], half_buf_bytes,
+    )
+}
+
+/// Atomically write an `RMSTREAM` v1 `.rmts` file with optional Gemma 4 YOCO donor `(K_d, V_d)`
+/// and `ple_all[:, :, L_start..N, :]` auxiliary payloads (`approved-spec.md` §2 & §8.1).
+#[allow(clippy::too_many_arguments)]
+pub fn write_rmstream_file_with_aux(
+    dir: &Path,
+    rel_name: &str,
+    l_start: u32,
+    hc: u32,
+    hidden_size: u32,
+    h_dtype: Dtype,
+    vocab_size: u32,
+    core_fp: [u8; 32],
+    stream_key: [u8; 32],
+    chunks: &[RmStreamChunkInput],
+    aux_spec: &RmStreamAuxSpec,
+    aux_chunks: &[RmStreamAuxChunkInput],
+    half_buf_bytes: usize,
+) -> Result<(u64, [u8; 32])> {
     let target = dir.join(rel_name);
     validate_safe_rel_name(rel_name, &target)?;
     if chunks.is_empty() {
@@ -164,7 +194,10 @@ pub fn write_rmstream_file(
         .checked_mul(hidden_size as usize)
         .and_then(|n| n.checked_mul(elem_bytes))
         .ok_or_else(|| Error::InvalidArgument("RMSTREAM h_tok_bytes overflow".into()))?;
-    let max_tok = compute_chunk_max_tok(half_buf_bytes, h_tok_bytes)?;
+    let total_tok_bytes = h_tok_bytes
+        .checked_add(aux_spec.aux_tok_bytes(h_dtype)?)
+        .ok_or_else(|| Error::InvalidArgument("RMSTREAM total_tok_bytes overflow".into()))?;
+    let max_tok = compute_chunk_max_tok(half_buf_bytes, total_tok_bytes)?;
 
     let mut buf = vec![0u8; APFS_PAGE_SIZE];
     let mut index = Vec::with_capacity(chunks.len());
@@ -242,9 +275,18 @@ pub fn write_rmstream_file(
             encode_rmtc_record(rec, &mut buf);
         }
         debug_assert_eq!(buf.len() - start_len, chunk_total_bytes as usize);
+        append_chunk_aux(&mut buf, start_len, aux_spec, aux_chunks.get(ci), n_tok, h_dtype)?;
+        let final_chunk_bytes = (buf.len() - start_len) as u64;
+        if final_chunk_bytes as usize > half_buf_bytes {
+            return Err(Error::Format(format!(
+                "extent: REFUSED: prefix stream token stride {} B exceeds half-buffer budget {} B",
+                total_tok_bytes + 400,
+                half_buf_bytes.saturating_sub(CHUNK_HEADER_ALIGN)
+            )));
+        }
         index.push(ChunkIndexEntry {
             file_offset,
-            byte_len: chunk_total_bytes,
+            byte_len: final_chunk_bytes,
             n_tok: n_tok as u32,
             n_sup: n_sup as u32,
         });
@@ -273,6 +315,7 @@ pub fn write_rmstream_file(
     buf[40..48].copy_from_slice(&index_offset.to_le_bytes());
     buf[48..80].copy_from_slice(&core_fp);
     buf[80..112].copy_from_slice(&stream_key);
+    aux_spec.encode_header(&mut buf[..256])?;
 
     let sha = crate::sha256::sha256(&buf);
     buf.extend_from_slice(&sha);
@@ -347,6 +390,7 @@ impl RmStreamReader {
         let mut stream_key = [0u8; 32];
         core_fp.copy_from_slice(&hdr[48..80]);
         stream_key.copy_from_slice(&hdr[80..112]);
+        let aux = RmStreamAuxSpec::decode_header(&hdr, path)?;
         if let Some(exp) = expected_core_fp
             && &core_fp != exp
         {
@@ -419,6 +463,7 @@ impl RmStreamReader {
                 index_offset,
                 core_fp,
                 stream_key,
+                aux,
             },
             index,
             file: f,
@@ -456,7 +501,7 @@ impl RmStreamReader {
             .map_err(|e| Error::Io(format!("RMSTREAM pread {}: {e}", self.path.display())))?;
         self.pread_bytes.fetch_add(entry.byte_len, Ordering::Relaxed);
 
-        let hdr_raw = st_mut.buffer().to_vec::<u8>(0, 64)?;
+        let hdr_raw = st_mut.buffer().to_vec::<u8>(0, 128)?;
         let u32_at = |o: usize| u32::from_le_bytes([hdr_raw[o], hdr_raw[o + 1], hdr_raw[o + 2], hdr_raw[o + 3]]);
         let u64_at = |o: usize| {
             u64::from_le_bytes([
@@ -559,7 +604,18 @@ impl RmStreamReader {
             h_off / self.header.h_dtype.size(),
             self.device,
         )?;
-        Ok(LoadedRmStreamChunk { chunk_idx, n_tok, h, tokens, sup_pos, records })
+        let (yoco_donors, ple_slice) = decode_chunk_aux(
+            &hdr_raw,
+            &self.header.aux,
+            &self.half_bufs[slot],
+            n_tok,
+            self.header.h_dtype,
+            byte_len,
+            rec_end,
+            self.device,
+            &self.path,
+        )?;
+        Ok(LoadedRmStreamChunk { chunk_idx, n_tok, h, tokens, sup_pos, records, yoco_donors, ple_slice })
     }
 
     /// Execute an epoch over all chunks overlapping GPU `eval_submit` of chunk `c` with `pread` of

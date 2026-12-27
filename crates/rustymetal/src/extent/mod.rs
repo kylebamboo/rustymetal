@@ -11,6 +11,7 @@ pub mod cli;
 pub mod compact;
 mod compact_heal;
 mod compact_io;
+pub mod compat;
 pub mod exam;
 pub mod format;
 pub mod forward;
@@ -20,6 +21,7 @@ mod mount_io;
 pub mod preflight;
 pub mod receipt;
 pub mod rmstream;
+pub mod rmstream_aux;
 pub mod rmtc;
 pub mod seal;
 pub mod staging;
@@ -47,8 +49,10 @@ pub use format::{
     write_extent_gguf,
 };
 pub use forward::{
-    LayerImatrixTap, LayerRouteCapture, OpenLayerParams, check_gemma4_yoco_boundary,
-    forward_prefix_until, forward_with_extent_overlay,
+    LayerImatrixTap, LayerRouteCapture, OpenLayerParams, PrefixCacheState, PrefixResumeState,
+    check_gemma4_yoco_boundary, check_gemma4_yoco_prefix_cache, forward_prefix_state_until,
+    forward_prefix_until, forward_with_extent_overlay, forward_with_extent_overlay_prefix,
+    gemma4_yoco_required_donors,
 };
 pub use loss::{
     DEFAULT_LAMBDA_FEAT, DEFAULT_LAMBDA_MARGIN, DEFAULT_LAMBDA_ROUTER, MARGIN_M,
@@ -61,7 +65,8 @@ pub use crate::checkpoint::checkpoint_replay_count_for_test;
 pub use trainer_io::flatten_trainable_masters_and_leaves;
 pub use mount::{
     MountedExtentInfo, MountedExtentSummary, MountedExtents, StagingFingerprintInfo,
-    estimate_core_fds, mount_extents_onto_model, precheck_extent_paths_and_fds,
+    estimate_core_fds, mount_extents_onto_model, mount_extents_onto_model_with_transforms,
+    precheck_extent_paths_and_fds,
 };
 pub use preflight::{
     ExtentFdAccounting, ExtentMemoryInputs, ExtentTrainingInputs, check_nofile_budget,
@@ -76,8 +81,9 @@ pub use rmstream::{
     APFS_PAGE_SIZE, CHUNK_HEADER_ALIGN, ChunkIndexEntry, DEFAULT_HALF_BUF_BYTES,
     LoadedRmStreamChunk, RMSTREAM_MAGIC, RMSTREAM_MAX_CHUNK_TOK, RMSTREAM_VERSION,
     RmStreamChunkInput, RmStreamHeader, RmStreamReader, check_cold_sealed_hits,
-    compute_chunk_max_tok, prefix_stream_key, write_rmstream_file,
+    compute_chunk_max_tok, prefix_stream_key, write_rmstream_file, write_rmstream_file_with_aux,
 };
+pub use rmstream_aux::{RmStreamAuxChunkInput, RmStreamAuxSpec, YocoDonorSpec};
 pub use rmtc::{
     RMTC_FLAG_EXACT, RMTC_HEADER_BYTES, RMTC_K_TOP, RMTC_MAGIC, RMTC_REC_BYTES, RMTC_VERSION,
     RmtcFile, RmtcHeader, RmtcRecord, build_rmtc_records_from_logits, compute_log_p_tail_t0,
@@ -92,11 +98,15 @@ pub use staging::{
     OpenStagingRead, RollbackPending, STAGING_SCHEMA, StagingDir, StagingManifest,
     atomic_write_file, check_duplicate_doc_sha256, snapshot_for_rollback,
 };
+pub use compat::{
+    RouterSymmetryTransform, build_core_compat_meta, detect_backward_quant_format,
+    extent_core_arch_tag, fold_router_rotation_only_f32, model_core_compat_sha256,
+    verify_bf16_core_layers, verify_trainable_core_layers,
+};
 pub use study::{
-    DEFAULT_ANCHOR_PROBES, ExtentInitOptions, StagingAuxMeta, build_core_compat_meta,
-    cache_teacher_doc, encode_open_weights_safetensors, ensure_exact_mode, extent_core_arch_tag,
-    init_extent_workspace, lfm2_open_router_bias_z0, load_open_weights_safetensors, median_f32_t0,
-    verify_bf16_core_layers,
+    DEFAULT_ANCHOR_PROBES, ExtentInitOptions, StagingAuxMeta, cache_teacher_doc,
+    encode_open_weights_safetensors, ensure_exact_mode, init_extent_workspace,
+    lfm2_open_router_bias_z0, load_open_weights_safetensors, median_f32_t0,
 };
 pub use trainer::{
     ExtentStepOptions, StepOutcome, run_extent_step, update_lfm2_exp_probs_b_host,

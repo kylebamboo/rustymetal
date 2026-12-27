@@ -246,7 +246,8 @@ pub(crate) fn encode_gpu(
         | Prim::GatherGgufMatmul(_)
         | Prim::FastGatherGgufMatmul(_)
         | Prim::FastGatherGgufClampedRelu2 { .. }
-        | Prim::GatherGgufMatmulT(_) => {
+        | Prim::GatherGgufMatmulT(_)
+        | Prim::FastGatherGgufMatmulT(_) => {
             let (x, idx) = (&inputs[0], &inputs[1]);
             let n = node.shape()[2];
             let (e, k) = (inputs[2].shape()[0], x.shape()[2]);
@@ -257,6 +258,7 @@ pub(crate) fn encode_gpu(
                     | Prim::FastGatherGgufMatmul(_)
                     | Prim::FastGatherGgufClampedRelu2 { .. }
                     | Prim::GatherGgufMatmulT(_)
+                    | Prim::FastGatherGgufMatmulT(_)
             ) {
                 p.w_es = gguf_expert_rows(&inputs[2])?;
             }
@@ -403,6 +405,22 @@ pub(crate) fn encode_gpu(
                 MoeBucket::Reuse { sc, ind_off, gx } => (sc, ind_off, gx, 0usize),
                 _ => return Err(Error::Internal("bucketed gather_matmul without moe_bucket scratch".into())),
             };
+            if let Prim::FastGatherGgufMatmulT(fmt) = prim
+                && ctx.caps.simdgroup_f16_f32
+                && crate::eval::fast_quant_t::supports_t1_gguf_mm_t(fmt)
+                && n > 0
+                && n.is_multiple_of(32)
+            {
+                let kname = format!("t1_moe_gguf_mm_t_{}_{}", fmt.name(), dt.name());
+                enc.set_pipeline(&*ctx.pipeline(&kname)?);
+                enc.set_buffer(0, ins[0].buffer(), 0);
+                planes(enc);
+                enc.set_buffer(4, out.buffer(), 0);
+                enc.set_bytes(5, &p.to_bytes());
+                enc.set_buffer(7, sc.buffer(), 0);
+                super::fast_dispatch::dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(64), max_items, 128);
+                return Ok(built + 1);
+            }
             if super::fast_dispatch::try_encode_bucketed(
                 ctx, enc, prim, node, inputs, ins, out, sc, ind_off, gx, &mut p, n, max_items, bm,
             )? {
@@ -434,7 +452,7 @@ pub(crate) fn encode_gpu(
                     enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
                     planes(enc);
                 }
-                Prim::GatherGgufMatmulT(fmt) => {
+                Prim::GatherGgufMatmulT(fmt) | Prim::FastGatherGgufMatmulT(fmt) => {
                     let kind = if small { "gather_gguf_qmatmul_t_small" } else { "gather_gguf_qmatmul_t" };
                     enc.set_pipeline(&*ctx.pipeline(&format!("{kind}_{}_{}", fmt.name(), dt.name()))?);
                     planes(enc);

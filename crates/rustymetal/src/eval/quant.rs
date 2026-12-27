@@ -413,9 +413,15 @@ pub(super) fn encode_gpu(
             enc.set_bytes(4, &p.to_bytes());
             dispatch_qmm(enc, &p, rows, sched);
         }
-        Prim::GgufMatmulT(fmt) => {
+        Prim::GgufMatmulT(fmt) | Prim::FastGgufMatmulT(fmt) => {
             let k_cols = fmt.k_of_qs_row(inputs[1].shape()[1]).ok_or_else(|| Error::Internal(format!("{fmt:?}: qs row width {}", inputs[1].shape()[1])))?;
-            let p = qmatmul_t_params(&inputs[0], inputs[1].shape()[0], k_cols)?;
+            let mut p = qmatmul_t_params(&inputs[0], inputs[1].shape()[0], k_cols)?;
+            collapse_contiguous_batch(&mut p);
+            if matches!(prim, Prim::FastGgufMatmulT(_))
+                && super::fast_quant_t::try_encode_t_gpu(ctx, enc, fmt, &p, node, inputs, ins, out)?
+            {
+                return Ok(1);
+            }
             let small = is_qmm_t_small(p.m as usize);
             let kind = if small { "qmatmul_t_small" } else { "qmatmul_t" };
             enc.set_pipeline(&*ctx.pipeline(&format!("gguf_{kind}_{}_{}", fmt.name(), node.dtype().name()))?);
@@ -492,7 +498,11 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 _ => matmul_w_t_cpu(&inputs[0], &ins[0], &w, nrows, k, odt),
             }
         }
-        Prim::GgufDequantize(fmt) | Prim::GgufMatmul(fmt) | Prim::FastGgufMatmul(fmt) | Prim::GgufMatmulT(fmt) => {
+        Prim::GgufDequantize(fmt)
+        | Prim::GgufMatmul(fmt)
+        | Prim::FastGgufMatmul(fmt)
+        | Prim::GgufMatmulT(fmt)
+        | Prim::FastGgufMatmulT(fmt) => {
             let qi = usize::from(!matches!(prim, Prim::GgufDequantize(_)));
             let planes = reference::gguf::Planes { qs: raw(qi)?, meta: if fmt.interleaved() { Vec::new() } else { raw(qi + 1)? } };
             let (nrows, k) = (inputs[qi].shape()[0], fmt.k_of_qs_row(inputs[qi].shape()[1]).ok_or_else(|| Error::Internal(format!("{fmt:?}: qs row width {}", inputs[qi].shape()[1])))?);

@@ -387,6 +387,7 @@ fn init_opts(id: &str, layers: Vec<u32>, experts_per_layer: u32, seal_at_docs: u
         anchor_probes: Vec::new(),
         index_card: String::new(),
         no_prefix_cache: false,
+        allow_t2_quant_backward: false,
         seed: 0,
     }
 }
@@ -614,6 +615,7 @@ fn extent_s1b_lfm2_full_pipeline_rollback_and_refusals() {
             use_imatrix: true,
             allow_unexamined: false,
             target_core_path: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -699,6 +701,7 @@ fn extent_s1b_gemma4_yoco_guard_down_scale_median_and_seal_quants() {
             use_imatrix: true,
             allow_unexamined: true,
             target_core_path: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -723,6 +726,7 @@ fn extent_s1b_gemma4_yoco_guard_down_scale_median_and_seal_quants() {
             use_imatrix: false,
             allow_unexamined: true,
             target_core_path: Some(g4_q8_core.clone()),
+            ..Default::default()
         },
     )
     .unwrap();

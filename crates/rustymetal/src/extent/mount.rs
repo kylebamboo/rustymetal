@@ -6,6 +6,7 @@
 //! and built BEFORE mutating any layer of `LlamaModel` or `MoeOffloadStore`.
 
 use super::cli::ExtentCliArgs;
+use super::compat::{RouterSymmetryTransform, model_core_compat_sha256};
 use super::format::{ExtentTensorKind, ParsedExtentHeader, ParsedExtentTensor, inspect_extent_gguf};
 use super::mount_io::{
     CoreLayerSnapshot, build_offloaded_gguf_segments, check_sidecar_compatibility,
@@ -116,6 +117,27 @@ pub fn mount_extents_onto_model(
     core_fds: u64,
     nofile_override: Option<u64>,
 ) -> Result<MountedExtents> {
+    mount_extents_onto_model_with_transforms(
+        model,
+        core_model_path,
+        args,
+        core_fds,
+        nofile_override,
+        &BTreeMap::new(),
+    )
+}
+
+/// Same as [`mount_extents_onto_model`] plus optional per-layer symmetric router temperature and
+/// orthogonal alignment transforms (`s_l * R_l`) applied identically to both base and extent `F32`
+/// routers (`approved-spec.md` §8.1 `b1aa8b41` cross-link).
+pub fn mount_extents_onto_model_with_transforms(
+    model: &mut LlamaModel,
+    core_model_path: &Path,
+    args: &ExtentCliArgs,
+    core_fds: u64,
+    nofile_override: Option<u64>,
+    router_transforms: &BTreeMap<usize, RouterSymmetryTransform>,
+) -> Result<MountedExtents> {
     if !model.has_sparse_moe_layers() {
         return Err(Error::Unsupported(format!(
             "extent: REFUSED: --extent applies only to sparse MoE decoder models (arch={})",
@@ -123,6 +145,11 @@ pub fn mount_extents_onto_model(
         )));
     }
     let core_fp = core_fingerprint_sha256(core_model_path)?;
+    let core_compat = if args.allow_quant_transfer {
+        Some(model_core_compat_sha256(model)?)
+    } else {
+        None
+    };
     let mut warnings = Vec::new();
     let mut infos = Vec::new();
 
@@ -160,16 +187,18 @@ pub fn mount_extents_onto_model(
     for (p, h) in &parsed {
         precheck_layers(
             model, p, &h.meta.id, &h.meta.core_fingerprint_sha256, &core_fp,
+            &h.meta.core_compat_sha256, core_compat.as_deref(), args.allow_quant_transfer,
             &h.meta.doc_sha256s, &h.meta.target_layers, &h.meta.experts_added_per_layer,
-            &mut seen_ids, &mut seen_docs, &mut added_per_layer,
+            &mut seen_ids, &mut seen_docs, &mut added_per_layer, &mut infos,
         )?;
     }
     if let Some(st) = staging.as_ref() {
         let m = &st.manifest;
         precheck_layers(
             model, &st.dir, &m.extent_id, &m.core_fingerprint_sha256, &core_fp,
+            &m.core_compat_sha256, core_compat.as_deref(), args.allow_quant_transfer,
             &m.doc_sha256s, &m.target_layers, &m.experts_added_per_layer,
-            &mut seen_ids, &mut seen_docs, &mut added_per_layer,
+            &mut seen_ids, &mut seen_docs, &mut added_per_layer, &mut infos,
         )?;
     }
 
@@ -200,6 +229,14 @@ pub fn mount_extents_onto_model(
                 })
             });
         router_spec_rows.push((snap.e_core, sum_de, snap.d_model, snap.has_core_scale, any_bias));
+    }
+    for (&layer, tf) in router_transforms {
+        let d = snapshots
+            .get(&layer)
+            .map(|s| s.d_model)
+            .or_else(|| model.sparse_moe_layer_mut(layer).map(|v| v.hidden_size()))
+            .ok_or_else(|| invalid_mount(core_model_path, format!("router transform layer {layer} is not a sparse MoE layer")))?;
+        tf.validate(d)?;
     }
     router_wired_bytes(&router_spec_rows, max_buf)?;
 
@@ -484,7 +521,14 @@ pub fn mount_extents_onto_model(
         let Some(view) = model.sparse_moe_layer_mut(layer) else {
             return Err(invalid_mount(core_model_path, format!("layer {layer} disappeared")));
         };
-        let router = extend_router_many(view.router, &pl.router_ws, &pl.router_bs, &pl.delta_es, dev)?;
+        let router = extend_router_many(
+            view.router,
+            &pl.router_ws,
+            &pl.router_bs,
+            &pl.delta_es,
+            router_transforms.get(&layer),
+            dev,
+        )?;
         let down_exps_scale = if snap.has_core_scale {
             let core_sc = view.down_exps_scale.as_deref().and_then(Option::as_ref);
             extend_opt_vec_f32_many(core_sc, snap.e_core, &pl.scales, &pl.delta_es, 1.0, dev)?

@@ -18,11 +18,11 @@ pub(crate) struct Qwen4Env {
     ple_emb: Option<Array>,
 }
 
-pub(super) struct FfnInput {
-    pub res: Array,
-    pub hidden: Array,
-    pub inject: Array,
-    pub attention: Option<AttentionProbeState>,
+pub(crate) struct FfnInput {
+    pub(crate) res: Array,
+    pub(crate) hidden: Array,
+    pub(crate) inject: Array,
+    pub(super) attention: Option<AttentionProbeState>,
 }
 
 pub(super) struct AttentionProbeState {
@@ -36,6 +36,18 @@ impl Qwen4Env {
     pub(crate) fn new(
         model: &LlamaModel, q4: &Qwen4Extra, tokens: &[u32], b: usize, rope_len: Option<u64>, stop_at: usize,
     ) -> Result<(Self, Array)> {
+        let (env, res) = Self::new_from_start(model, q4, tokens, b, rope_len, 0, stop_at)?;
+        let res = res.ok_or_else(|| Error::Internal("Qwen4Env::new missing initial residual".into()))?;
+        Ok((env, res))
+    }
+
+    /// Construct a cacheless Qwen4 environment for layers `start_at..=stop_at`.
+    /// When `start_at > 0` (e.g. `0..L_start` prefix-cache resume), skips `embed` and skips
+    /// Layer-2 `ple_store` NVMe reads whenever `pc.layer < start_at` (`approved-spec.md` §2).
+    pub(crate) fn new_from_start(
+        model: &LlamaModel, q4: &Qwen4Extra, tokens: &[u32], b: usize, rope_len: Option<u64>,
+        start_at: usize, stop_at: usize,
+    ) -> Result<(Self, Option<Array>)> {
         super::check_forward_options(model)?;
         if tokens.iter().copied().any(crate::vision::media::is_media) {
             return Err(Error::Unsupported("cacheless Qwen4 does not support media tokens".into()));
@@ -48,26 +60,34 @@ impl Qwen4Env {
         let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
         let end = rope_len.unwrap_or(t as u64);
         let (cos, sin) = mm::rope_for(model, None, 0, t, rotary, end, model.device)?;
-        let emb = model.embed.forward(tokens, model.device)?;
         let d = c.hidden_size;
-        let res = emb.try_reshape(&[b, t, 1, d])?
-            .try_broadcast_to(&[b, t, q4.config.hc_count, d])?.try_contiguous()?;
+        let (res, act_dt) = if start_at == 0 {
+            let emb = model.embed.forward(tokens, model.device)?;
+            let dt = emb.dtype();
+            let r = emb.try_reshape(&[b, t, 1, d])?
+                .try_broadcast_to(&[b, t, q4.config.hc_count, d])?.try_contiguous()?;
+            (Some(r), dt)
+        } else {
+            (None, model.activation_dtype())
+        };
         let ple_emb = match (&q4.config.ple, &q4.ple_table) {
-            (Some(pc), Some(tbl)) if pc.layer <= stop_at => {
-                let rows = match tbl.submit_step(&[], tokens, b, pc, emb.dtype())? {
+            (Some(pc), Some(tbl)) if pc.layer >= start_at && pc.layer <= stop_at => {
+                let rows = match tbl.submit_step(&[], tokens, b, pc, act_dt)? {
                     Some(ticket) => ticket.finish(model.device)?,
-                    None => tbl.gather(&[], tokens, b, pc, emb.dtype(), model.device)?,
+                    None => tbl.gather(&[], tokens, b, pc, act_dt, model.device)?,
                 };
                 crate::eval(&[&rows])?;
                 Some(rows)
             }
-            (Some(_), None) => return Err(Error::Format("Qwen4 PLE configured without per_layer_token_embd".into())),
+            (Some(pc), None) if pc.layer >= start_at && pc.layer <= stop_at => {
+                return Err(Error::Format("Qwen4 PLE configured without per_layer_token_embd".into()));
+            }
             _ => None,
         };
         Ok((Self { b, t, d, rotary, end, cos, sin, ple_emb }, res))
     }
 
-    pub(super) fn ffn_input(&self, model: &LlamaModel, q4: &Qwen4Extra, i: usize, res: &Array, capture_attention: bool) -> Result<FfnInput> {
+    pub(crate) fn ffn_input(&self, model: &LlamaModel, q4: &Qwen4Extra, i: usize, res: &Array, capture_attention: bool) -> Result<FfnInput> {
         let c = &model.config;
         let layer = &model.layers[i];
         let ql = &q4.layers[i];

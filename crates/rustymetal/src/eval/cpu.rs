@@ -255,7 +255,8 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::GgufDequantize(_)
         | Prim::GgufMatmul(_)
         | Prim::FastGgufMatmul(_)
-        | Prim::GgufMatmulT(_) => {
+        | Prim::GgufMatmulT(_)
+        | Prim::FastGgufMatmulT(_) => {
             quant::run_cpu(prim, node, inputs, ins)?
         }
         Prim::Matmul | Prim::FastMatmul | Prim::SegMatmul => {
@@ -329,6 +330,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::GatherGgufMatmul(_)
         | Prim::FastGatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
+        | Prim::FastGatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_)
         | Prim::GatherGgufGeglu(_)
         | Prim::FastGatherGgufAct { .. }

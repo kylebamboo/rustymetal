@@ -7,19 +7,55 @@ MoE extent mounting (`--extent`, `--extent-dir`, `--mount-staging`). It is linke
 
 ## 1. Determinism Tiers & Scope
 
-- **Slice 1 scope:** BF16 Cores (`LFM2-8B-A1B` and REAP `Gemma 4 26B-A4B`) with `+0` new Metal
-  shaders, reusing BF16 `Matmul` / `GatherMatmul` / `geglu` / `SwiGLU` and per-layer activation
-  checkpointing (`--grad-checkpoint`). Quantized Core backward (`--fast-train` T1
-  `simdgroup_matrix` `dX`), Gemma 4 YOCO donor prefix caching, Qwen4 HC=4 prefix caching,
-  `--allow-quant-transfer`, and Metal 4 sparse IO are deferred to Slice 2/3.
+- **Slice 1 + Slice 2a + Slice 2b scope:**
+  - **Slice 1:** BF16 Cores (`LFM2-8B-A1B` and REAP `Gemma 4 26B-A4B`) with `+0` new Metal
+    shaders, reusing BF16 `Matmul` / `GatherMatmul` / `geglu` / `SwiGLU` and per-layer activation
+    checkpointing (`--grad-checkpoint`).
+  - **Slice 2a:** Unlocks quantized Core training (`Q4_K`, `Q4_0`, `MXFP4`, plus `--allow-t2-quant-backward`
+    for other T2-supported GGUF formats) on `extent init` / `extent step` (`ExecMode::Exact` uses T2
+    `GgufMatmulT`/`GatherGgufMatmulT` at `0-ULP` vs CPU; opt-in `--fast-train` enables T1
+    `simdgroup_matrix` `t1_{gguf,moe_gguf}_mm_t_{q4_k,q4_0,mxfp4}_{bf16,f16,f32}` for `dX` VJP
+    only), extends `RMSTREAM` v1 to cache `<= 2` Gemma 4 YOCO donor `(K_d, V_d)` pairs plus
+    `ple_all[:, :, L_start..N, :]`, adds `Qwen4` (`hc = 4`, `[B, S, 4, D]`) extent overlay forward,
+    checkpoint replay, and `0..L_start` prefix caching (skipping Layer-2 `ple_store` reads for
+    `L_start > 2`), and adds opt-in `--allow-quant-transfer` (`core_compat_sha256`) with symmetric
+    `s_l R_l` router temperature handling on `generate`, `serve`, and `extent exam`.
+  - **Slice 2b:** Adds REAP-guided REM compaction (`extent compact` with `--no-heal` byte-exact raw
+    slicing and `--heal` anchor-distillation + T0 Core-drift rollback; Section 7).
+  - Deferred to Slice 3: bidirectional 2-bank Rung 2/3 `M`-micro-batch streaming & Metal 4 sparse
+    IO, `IQ2`/`IQ3`/`Q2_K`/`Q3_K` T1 backward shaders, `NemoChonk` HC=3, and C ABI /
+    `--models-config` multi-model extent mounting.
 - **Tier T2 (`ExecMode::Exact`, `GPU == CPU` `0-ULP` `to_bits()`):**
-  - `extent cache-teacher`, `extent step` (Slice 1), `extent exam` forward passes, and local
-    staging-only `imatrix` collection run strictly under `ExecMode::Exact` and
+  - `extent cache-teacher`, default `extent step` (including T2 scalar `GgufMatmulT` /
+    `GatherGgufMatmulT` backward on quantized Cores), `extent exam` forward passes, `0..L_start`
+    prefix cache generation (including Gemma 4 YOCO donors / `ple_all` and `Qwen4` HC=4), anchor
+    baselines, and local staging-only `imatrix` collection run strictly under `ExecMode::Exact` and
     `MatmulImpl::Exact`.
-  - Refuses `ExecMode::Fast` with exit code `2` (`stderr`, no JSON receipt):
+  - Refuses `ExecMode::Fast` (`--fast`) with exit code `2` (`stderr`, no JSON receipt):
     `extent <cmd> requires ExecMode::Exact (T2)`.
   - Chunked vocabulary loss (`LOSS_CHUNK_ROWS = 128`) is bit-identical (`0-ULP`) to unchunked
     evaluation ([FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md)).
+- **Tier T1 Opt-In `--fast-train` (`extent step` only, GPU-only):**
+  - Enabled **only** when `--fast-train` is explicitly passed on `extent step` on `Device::Gpu`
+    with `simdgroup_f16_f32` support; echoed verbatim in the JSON receipt as
+    `"exec_mode":"fast_train"`.
+  - Dispatches `t1_{gguf,moe_gguf}_mm_t_{q4_k,q4_0,mxfp4}_{bf16,f16,f32}` (`BM=32, BN_step=32,
+    BK_out=64, NSG=4`, `<= 8,192 B` SRAM, row-major `As`/`Bs` `simdgroup_half8x8 -> float8x8`,
+    zero transpose, zero OOB `0*NaN` via tail zero-fill, canonical `NaN` `0x7fc00000` for OOB
+    expert rows `e >= E`) strictly for `dX = dY @ W` backward VJPs on `Q4_K` / `Q4_0` / `MXFP4`.
+  - All other formats (e.g. `Q6_K`, `Q8_0` under `--allow-t2-quant-backward`) fall back
+    deterministically to T2 `GgufMatmulT` / `GatherGgufMatmulT`.
+  - `extent cache-teacher`, `extent exam`, anchor baselines, prefix-cache construction, and T0
+    `wsp::guards` exit-30 drift evaluation **always** remain `Exact` / `T0`.
+  - **T1 `dX` numerical tolerance vs T2 `Exact` reference** (matching `simdgroup_half8x8` FP16
+    operand staging in `docs/fp-contract/quant.md` / `tests/fast_t1_gguf`):
+    - Across `Q4_K` / `Q4_0` / `MXFP4` x `{BF16, F16, F32}`, non-multiple `(M, N, K)` shapes, and
+      OOB `u32::MAX` expert rows:
+      - OOB expert rows (`idx >= E`, including `u32::MAX`) MUST emit canonical `NaN` (`0x7fc00000`
+        in F32, canonical NaN in F16/BF16) and never corrupt valid rows.
+      - Valid rows: `max_abs <= max(2e-2, 2e-2 * max_ref_abs)` for `F32`/`F16` and
+        `max_abs <= max(5e-2, 3e-2 * max_ref_abs)` for `BF16` (1-2 ULP BF16 rounding plus FP16
+        staging / FMA contraction order over `N`).
 - **Tier T0 (host `f64`, cross-machine `0-ULP`):**
   - `RMTCACHE` v1 tail log-probability (`log_p_tail`), `kl65_exam_t0` 65-way KL scoring, T0
     Core-drift exit-30 guards (`kl`, `ppl_rel`, `router_tv`, `router_jaccard`, advisory
@@ -172,24 +208,38 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
   `32 B` trailing SHA-256. Checked-math `file_len` validation runs before allocation.
 - **`RMSTREAM` v1 (`.extent.open/prefix_stream/<key>.rmts`):**
   Write-once `0..L_start-1` (`no_grad`, T2 `Exact`) flat stream: `256 B` LE header padded to
-  `16384 B` (`APFS_PAGE_SIZE`), `ChunkHeader` `64 B` padded to `256 B`
-  (`METAL_BUFFER_OFFSET_ALIGN`), zero-copy `h_{L_start}` `[n_tok, hc, D]`, `tokens`, `sup_pos`,
-  `RmtcRecord[n_sup]`, trailing `ChunkIndexEntry[]` + `32 B` SHA-256.
+  `16384 B` (`APFS_PAGE_SIZE`), `ChunkHeader` `64 B` (with reserved `64..128` auxiliary offset
+  fields) padded to `256 B` (`METAL_BUFFER_OFFSET_ALIGN`), zero-copy `h_{L_start}` `[n_tok, hc, D]`,
+  `tokens`, `sup_pos`, `RmtcRecord[n_sup]`, optional 256B-aligned auxiliary payloads (`<= 2` Gemma 4
+  YOCO donor `(K_d, V_d)` tensors `[1, hkv, n_tok, hd]` and `ple_all[:, :, L_start..N, :]`
+  `[1, n_tok, N - L_start, ple_dim]`), trailing `ChunkIndexEntry[]` + `32 B` SHA-256.
   Per-chunk token clamp aligned to `LOSS_CHUNK_ROWS = 128`:
-  `chunk_max_tok = min(4096, ((half_buf_bytes - 256) / (h_tok_bytes + 400)) & !127)`.
+  `chunk_max_tok = min(4096, ((half_buf_bytes - 256) / (h_tok_bytes + 400)) & !127)` where
+  `h_tok_bytes` accounts for `h_{L_start}` plus any cached YOCO donor KV and PLE bytes per token.
   Epochs `1..E` read through 1 `PreadFile` (`F_NOCACHE`) into `2 x 64 MiB` `Unpooled`
   `HostMem::zeroed` (`128 MiB` total), overlapping `eval_submit` with `pread` of the next chunk.
+  - **Gemma 4 YOCO & PLE prefix cache:** When `num_kv_shared_layers > 0`, `RMSTREAM` caches the
+    `<= 2` distinct donor `(K_d, V_d)` pairs from `< L_start` plus `ple_all[:, :, L_start..N, :]`,
+    reproducing uncached `0..N` forward/backward to `0-ULP` (`to_bits()`). If a hypothetical
+    topology required `> 2` donors, the Slice 1 YOCO boundary refusal remains fail-closed.
+  - **`Qwen4` (`hc = 4`) prefix cache + replay:** Stores `[n_tok, 4, D]` multi-stream residual
+    `res_hc` at `L_start` and skips `0..L_start-1` (including Layer-2 `ple_store` NVMe reads when
+    `L_start > 2`), reproducing uncached `0..N` forward/backward and checkpointed replay to `0-ULP`
+    (`to_bits()`).
 - **Cold-extent elision & Stream #4 resident accounting:**
   Mounted sealed extents are excluded from proactive `PrefillStagingRing` prefetch during extent
   training; when `active_sealed_mask == 0`, sealed FDs issue `0` `pread` bytes. Trainable state
   remains 100% resident in unified RAM (`22 * N_bf16 + 20 * N_f32`); optimizer swapping is refused.
-- **Base-vs-extent router logit temperature symmetry:**
-  When mounting a BF16-trained `.extent.gguf` onto a quantized Core whose base router logits are
-  cooled by `~1/s_l`, never scale `W_router_extent` alone by `s_l > 1`; either fold `R_l` alone
-  at quant-transfer seal, or apply `s_l R_l` symmetrically to both base and extent `F32` router
-  buffers in RAM. (In Slice 1, `extent seal --target-core <gguf>` binds `core_fingerprint_sha256`
-  and matches per-`(layer, role)` GGUF quant types for `--quant auto` without folding `R_l`;
-  quant-transfer `R_l` folding and `--allow-quant-transfer` are deferred to Slice 2, §1.)
+- **`--allow-quant-transfer` (`core_compat_sha256`) & Base-vs-extent router logit temperature symmetry:**
+  - Default mount checks strict `extent.core_fingerprint_sha256` (fail-closed).
+  - Opt-in `--allow-quant-transfer` on `generate`, `serve`, and `extent exam` allows mounting onto
+    a differently quantized Core whose `core_compat_sha256` matches `extent.core_compat_sha256`,
+    failing closed on `core_compat_sha256` mismatch.
+  - When mounting a BF16-trained `.extent.gguf` onto an unaligned quantized Core whose base router
+    logits are cooled by `~1/s_l`, never scale `W_router_extent` alone by `s_l > 1`; either fold
+    orthogonal `R_l` alone at `extent seal --target-core <gguf>`, or apply `s_l R_l` (`s_l > 0`
+    finite) symmetrically to both base and extent `F32` router buffers (`W_tot`, `b_tot`) in RAM
+    after concatenation.
 - **Local `imatrix` & `--quant auto` seal:**
   Always written via `GgufWriter::new` (`general.alignment = 256`, NEVER `new_padded`). Local
   staging-only `in_sum2` `[ΔE, K]` + `counts` `[ΔE]` is accumulated under `Exact` via

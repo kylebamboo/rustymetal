@@ -1,8 +1,11 @@
 //! `extent init`, `extent cache-teacher`, safetensors staging I/O, and default anchor probes
 //! (`approved-spec.md` §§1, 3.3, 5, 6; `docs/FP_CONTRACT_EXTENT.md` §5).
 
+use super::compat::{
+    build_core_compat_meta, extent_core_arch_tag, verify_trainable_core_layers,
+};
 use super::format::{ANCHOR_PROBE_COUNT, ExtentTensorKind, MAX_INDEX_CARD_BYTES};
-use super::forward::{OpenLayerParams, check_gemma4_yoco_boundary, forward_with_extent_overlay};
+use super::forward::{OpenLayerParams, check_gemma4_yoco_prefix_cache, forward_with_extent_overlay};
 use super::receipt::{CacheTeacherReceipt, InitReceipt};
 use super::rmtc::{
     RMTC_FLAG_EXACT, RMTC_K_TOP, RmtcHeader, build_rmtc_records_from_logits, parse_sha256_bytes,
@@ -12,12 +15,11 @@ use super::staging::{
     STAGING_SCHEMA, StagingDir, StagingManifest, atomic_write_file, check_duplicate_doc_sha256,
 };
 use super::{
-    CoreCompatMeta, core_compat_sha256, core_fingerprint_sha256, doc_sha256, is_valid_extent_id,
+    core_compat_sha256, core_fingerprint_sha256, doc_sha256, is_valid_extent_id,
     open_nofollow_regular, unsafe_path_err,
 };
 use crate::json::{self, Json, json_quote};
-use crate::moe::Experts;
-use crate::nn::{ArchId, LlamaModel};
+use crate::nn::LlamaModel;
 use crate::safetensors::{SafeTensors, encode_raw_safetensors};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
@@ -98,96 +100,6 @@ pub fn lfm2_open_router_bias_z0(boundary_kth_score: f32) -> Result<f32> {
         ));
     }
     Ok(z0)
-}
-
-/// Canonical `extent.core_arch` tag for Slice 1 training (`Gemma 4` & `LFM2` BF16 Cores).
-pub fn extent_core_arch_tag(model: &LlamaModel) -> Result<&'static str> {
-    match model.arch_id() {
-        ArchId::Gemma4 => Ok("gemma4"),
-        ArchId::Lfm2 => Ok("lfm2moe"),
-        ArchId::NemotronH => Err(Error::Unsupported(
-            "extent: REFUSED: Slice 1 training supports BF16 Gemma 4 and LFM2 Cores only (arch=nemotron_h_moe)".into(),
-        )),
-        other => Err(Error::Unsupported(format!(
-            "extent: REFUSED: --extent applies only to sparse MoE decoder models (arch={})",
-            other.canonical_label()
-        ))),
-    }
-}
-
-/// Verify BF16 Core expert weights at every target layer (Slice 1 lock).
-pub fn verify_bf16_core_layers(model: &mut LlamaModel, target_layers: &[u32]) -> Result<()> {
-    for &l_u32 in target_layers {
-        let l = l_u32 as usize;
-        let view = model.sparse_moe_layer_mut(l).ok_or_else(|| {
-            Error::InvalidArgument(format!(
-                "extent init: layer {l} has no router (refusing extent on a dense block)"
-            ))
-        })?;
-        for ex in [view.up, view.down] {
-            match ex {
-                Experts::Dense { w } if w.dtype() == Dtype::BF16 => {}
-                other => {
-                    let fmt = crate::moe::split::experts_format_label(other);
-                    return Err(Error::Unsupported(format!(
-                        "extent: REFUSED: Slice 1 training requires BF16 Core weights (layer {l} is {fmt})"
-                    )));
-                }
-            }
-        }
-        if let Some(g) = view.gate {
-            match g {
-                Experts::Dense { w } if w.dtype() == Dtype::BF16 => {}
-                other => {
-                    let fmt = crate::moe::split::experts_format_label(other);
-                    return Err(Error::Unsupported(format!(
-                        "extent: REFUSED: Slice 1 training requires BF16 Core weights (layer {l} is {fmt})"
-                    )));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Build quant-invariant [`CoreCompatMeta`] for `extent.core_compat_sha256`.
-pub fn build_core_compat_meta(model: &LlamaModel, tok_sha256: &str) -> Result<CoreCompatMeta> {
-    let arch = extent_core_arch_tag(model)?.to_owned();
-    let (num_experts, top_k) = model.moe_geometry();
-    let (num_layers, expert_inter, num_kv_shared, is_swa_bits, ple_dim, routing_kind) =
-        if let Some(g4) = model.gemma4.as_deref() {
-            (
-                model.layers.len(),
-                g4.config.expert_intermediate_size,
-                g4.config.num_kv_shared_layers,
-                g4.config.is_swa.iter().map(|&b| u8::from(b)).collect(),
-                g4.config.hidden_size_per_layer_input,
-                "softmax_norm".to_owned(),
-            )
-        } else if let Some(nh) = model.nemotron_h.as_deref() {
-            let nl = if nh.config.lfm2.is_some() { nh.layers.len() / 2 } else { nh.layers.len() };
-            let inter = nh.config.ff.iter().copied().max().unwrap_or(model.config.intermediate_size);
-            (nl, inter, 0, Vec::new(), 0, "sigmoid_v3".to_owned())
-        } else {
-            (model.layers.len(), model.config.intermediate_size, 0, Vec::new(), 0, "softmax".to_owned())
-        };
-    Ok(CoreCompatMeta {
-        arch,
-        num_layers,
-        hidden_size: model.config.hidden_size,
-        expert_intermediate_size: expert_inter,
-        num_experts,
-        top_k,
-        vocab_size: model.config.vocab_size,
-        topology: "split".to_owned(),
-        routing_kind,
-        n_group: 1,
-        num_kv_shared_layers: num_kv_shared,
-        is_swa_bits,
-        hc_mult: 1,
-        ple_dim,
-        tokenizer_sha256: tok_sha256.to_owned(),
-    })
 }
 
 /// Serialize open layer weights (`BF16` experts + `F32` router/scale/bias) into an 8B-padded
@@ -340,6 +252,7 @@ pub struct ExtentInitOptions {
     pub anchor_probes: Vec<String>,
     pub index_card: String,
     pub no_prefix_cache: bool,
+    pub allow_t2_quant_backward: bool,
     pub seed: u64,
 }
 
@@ -374,8 +287,8 @@ pub fn init_extent_workspace(
     let l_start = target_layers[0] as usize;
     let l_end = *target_layers.last().unwrap_or(&0);
     let core_arch = extent_core_arch_tag(model)?.to_owned();
-    verify_bf16_core_layers(model, &target_layers)?;
-    check_gemma4_yoco_boundary(model, l_start, opts.no_prefix_cache)?;
+    let _quant_fmt = verify_trainable_core_layers(model, &target_layers, opts.allow_t2_quant_backward)?;
+    check_gemma4_yoco_prefix_cache(model, l_start, opts.no_prefix_cache)?;
 
     let probes: Vec<String> = if opts.anchor_probes.is_empty() {
         DEFAULT_ANCHOR_PROBES.iter().map(|s| (*s).to_owned()).collect()
@@ -457,7 +370,11 @@ pub fn init_extent_workspace(
                 "extent init: top-k covers every core expert; no non-selected anchor logit".into(),
             ));
         }
-        let (bias_val, down_scale_opt, epb_opt) = if core_arch == "gemma4" {
+        let use_softmax_init = core_arch == "gemma4"
+            || (core_arch == "qwen4exp"
+                && view.exp_probs_b_req.is_none()
+                && !matches!(view.exp_probs_b_opt.as_deref(), Some(Some(_))));
+        let (bias_val, down_scale_opt, epb_opt) = if use_softmax_init {
             let mut non_selected = Vec::with_capacity(n_tok * (e_core - top_k));
             for row in 0..n_tok {
                 let sel = &idx_all[row * top_k..(row + 1) * top_k];

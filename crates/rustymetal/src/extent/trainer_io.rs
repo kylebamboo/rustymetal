@@ -1,12 +1,19 @@
 //! Optimizer safetensors serialization, master/leaf packing, and single-step LEGO + 65-way KL
 //! forward/backward/AdamW update helper for [`super::trainer`].
 
-use super::forward::{OpenLayerParams, forward_with_extent_overlay};
+use super::forward::{
+    OpenLayerParams, PrefixResumeState, forward_prefix_state_until, forward_with_extent_overlay,
+    forward_with_extent_overlay_prefix,
+};
 use super::loss::{
     MARGIN_M, combine_total_loss_f32, extent_lm_nll_loss_chunked, kl65_loss_chunked,
     lego_anchor_match_loss, lego_anchor_router_js_loss, lego_margin_loss,
 };
-use super::rmtc::RmtcRecord;
+use super::rmstream::{
+    RmStreamChunkInput, compute_chunk_max_tok, prefix_stream_key, write_rmstream_file_with_aux,
+};
+use super::rmstream_aux::{RmStreamAuxChunkInput, RmStreamAuxSpec, YocoDonorSpec};
+use super::rmtc::{RmtcFile, RmtcRecord};
 use super::trainer::{ExtentStepOptions, update_lfm2_exp_probs_b_host};
 use crate::nn::LlamaModel;
 use crate::optim::AdamW;
@@ -166,7 +173,7 @@ pub(super) fn build_optim_step(
     leaf_dtypes: &[Dtype],
     opt: &mut AdamW,
     full_tokens: &[u32],
-    h_start: Option<(&Array, usize)>,
+    prefix: Option<&PrefixResumeState<'_>>,
     sup_pos: &[u32],
     records: &[RmtcRecord],
     target_layers: &[usize],
@@ -205,7 +212,7 @@ pub(super) fn build_optim_step(
         |p| {
             let ov = rebuild_overlay_from_leaves(&template, p)?;
             let (h_doc, caps_doc, _) =
-                forward_with_extent_overlay(model, inp_tokens, h_start, &ov, target_layers, false)?;
+                forward_with_extent_overlay_prefix(model, inp_tokens, prefix, &ov, target_layers, false)?;
             let h_sup = h_doc.try_take_rows(&sup_idx)?;
             let l_kl = kl65_loss_chunked(model, &h_sup, records)?;
             let l_lm = extent_lm_nll_loss_chunked(model, &h_sup, &tgt_ids)?;
@@ -399,7 +406,7 @@ pub(super) fn run_one_optim_step(
     leaf_dtypes: &[Dtype],
     opt: &mut AdamW,
     full_tokens: &[u32],
-    h_start: Option<(&Array, usize)>,
+    prefix: Option<&PrefixResumeState<'_>>,
     sup_pos: &[u32],
     records: &[RmtcRecord],
     target_layers: &[usize],
@@ -416,7 +423,7 @@ pub(super) fn run_one_optim_step(
         leaf_dtypes,
         opt,
         full_tokens,
-        h_start,
+        prefix,
         sup_pos,
         records,
         target_layers,
@@ -451,4 +458,119 @@ pub(super) fn array_raw_le_bytes(a: &Array) -> Result<Vec<u8>> {
         }
         other => Err(Error::Unsupported(format!("unsupported RMSTREAM array dtype {other:?}"))),
     }
+}
+
+/// Build (or reuse cached) write-once `RMSTREAM` v1 prefix cache (`0..l_start`) including
+/// Qwen4 `hc = 4` multi-stream residuals and Gemma 4 YOCO donor `(K_d, V_d)` + PLE slices.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_prefix_stream_file(
+    model: &LlamaModel,
+    workspace_dir: &Path,
+    core_fp_bytes: [u8; 32],
+    l_start: usize,
+    doc_shas: &[String],
+    rmtcs: &[RmtcFile],
+    half_buf_bytes: usize,
+) -> Result<(std::path::PathBuf, [u8; 32])> {
+    let max_seq = rmtcs.iter().map(|r| r.tokens.len()).max().unwrap_or(0);
+    let hc = model.qwen4.as_deref().map_or(1u32, |q4| q4.config.hc_count as u32);
+    let h_dt = if model.nemotron_h.as_ref().is_some_and(|n| n.config.lfm2.is_some()) {
+        Dtype::F32
+    } else {
+        model.activation_dtype()
+    };
+    let mut aux_spec = RmStreamAuxSpec::default();
+    if let Some(g4) = model.gemma4.as_deref() {
+        let donors = super::forward::gemma4_yoco_required_donors(model, l_start)?;
+        for slot in donors {
+            let is_swa = g4.config.is_swa.get(slot).copied().unwrap_or(false);
+            let hd = if is_swa { g4.config.head_dim_swa } else { g4.config.head_dim_global };
+            let hkv = g4.config.num_kv_heads_per_layer.get(slot).copied().unwrap_or(model.config.num_kv_heads);
+            aux_spec.yoco_donors.push(YocoDonorSpec {
+                slot: slot as u32,
+                hkv: hkv as u32,
+                hd: hd as u32,
+            });
+        }
+        if g4.config.hidden_size_per_layer_input > 0 && l_start < model.layers.len() {
+            aux_spec.ple_layers = (model.layers.len() - l_start) as u32;
+            aux_spec.ple_dim = g4.config.hidden_size_per_layer_input as u32;
+        }
+    }
+    let base_tok_bytes = (hc as usize)
+        .checked_mul(model.config.hidden_size)
+        .and_then(|v| v.checked_mul(h_dt.size()))
+        .ok_or_else(|| Error::InvalidArgument("prefix stream h_tok_bytes overflow".into()))?;
+    let h_tok_bytes = base_tok_bytes
+        .checked_add(aux_spec.aux_tok_bytes(h_dt)?)
+        .ok_or_else(|| Error::InvalidArgument("prefix stream total tok bytes overflow".into()))?;
+    let _max_tok = compute_chunk_max_tok(half_buf_bytes, h_tok_bytes)?;
+
+    let mut skey = prefix_stream_key(&core_fp_bytes, l_start as u32, doc_shas, max_seq, h_dt);
+    if hc != 1 || !aux_spec.is_empty() {
+        let mut h = crate::sha256::Sha256::new();
+        h.update(b"rustymetal.extent.rmstream.aux.v1");
+        h.update(&skey);
+        h.update_u64_le(u64::from(hc));
+        h.update_u64_le(aux_spec.yoco_donors.len() as u64);
+        for d in &aux_spec.yoco_donors {
+            h.update_u64_le(u64::from(d.slot));
+            h.update_u64_le(u64::from(d.hkv));
+            h.update_u64_le(u64::from(d.hd));
+        }
+        h.update_u64_le(u64::from(aux_spec.ple_layers));
+        h.update_u64_le(u64::from(aux_spec.ple_dim));
+        skey = h.finalize();
+    }
+    let skey_hex = crate::sha256::format_hex(&skey);
+    let rel = format!("{}.rmts", &skey_hex[..16]);
+    let pdir = workspace_dir.join("prefix_stream");
+    std::fs::create_dir_all(&pdir).map_err(|e| Error::Io(format!("prefix_stream mkdir: {e}")))?;
+    let full = pdir.join(&rel);
+    if !full.exists() {
+        let mut chunk_inputs = Vec::with_capacity(rmtcs.len());
+        let mut aux_inputs = Vec::with_capacity(rmtcs.len());
+        for r in rmtcs {
+            let st = forward_prefix_state_until(model, &r.tokens[..r.tokens.len() - 1], l_start)?;
+            let mut to_ev: Vec<&Array> = vec![&st.h];
+            for (_, k, v) in &st.yoco_donors {
+                to_ev.push(k);
+                to_ev.push(v);
+            }
+            if let Some(ref p) = st.ple_slice {
+                to_ev.push(p);
+            }
+            crate::eval(&to_ev)?;
+            let h_bytes = array_raw_le_bytes(&st.h)?;
+            let mut yoco_kv_bytes = Vec::with_capacity(st.yoco_donors.len());
+            for (_, k, v) in &st.yoco_donors {
+                yoco_kv_bytes.push((array_raw_le_bytes(k)?, array_raw_le_bytes(v)?));
+            }
+            let ple_bytes = st.ple_slice.as_ref().map(array_raw_le_bytes).transpose()?;
+            chunk_inputs.push(RmStreamChunkInput {
+                h_bytes,
+                tokens: r.tokens[..r.tokens.len() - 1].to_vec(),
+                sup_pos: r.sup_pos.clone(),
+                records: r.records.clone(),
+            });
+            aux_inputs.push(RmStreamAuxChunkInput { yoco_kv_bytes, ple_bytes });
+        }
+        let aux_arg: &[RmStreamAuxChunkInput] = if aux_spec.is_empty() { &[] } else { &aux_inputs };
+        write_rmstream_file_with_aux(
+            &pdir,
+            &rel,
+            l_start as u32,
+            hc,
+            model.config.hidden_size as u32,
+            h_dt,
+            rmtcs[0].header.vocab_size,
+            core_fp_bytes,
+            skey,
+            &chunk_inputs,
+            &aux_spec,
+            aux_arg,
+            half_buf_bytes,
+        )?;
+    }
+    Ok((full, skey))
 }

@@ -6,26 +6,24 @@
 
 use super::exam::{CoreDriftReport, CoreDriftThresholds, evaluate_core_drift_t0};
 use super::forward::{
-    check_gemma4_yoco_boundary, forward_prefix_until, forward_with_extent_overlay,
+    PrefixResumeState, check_gemma4_yoco_prefix_cache, forward_with_extent_overlay,
 };
 use super::loss::{DEFAULT_LAMBDA_FEAT, DEFAULT_LAMBDA_MARGIN, DEFAULT_LAMBDA_ROUTER};
 use super::preflight::{ExtentTrainingInputs, estimate_extent_training_need, router_wired_bytes};
 use super::receipt::{EXIT_OK, EXIT_ROLLED_BACK, EXIT_STAGED, StepReceipt};
-use super::rmstream::{
-    DEFAULT_HALF_BUF_BYTES, RmStreamChunkInput, RmStreamReader, compute_chunk_max_tok,
-    prefix_stream_key, write_rmstream_file,
-};
+use super::rmstream::{DEFAULT_HALF_BUF_BYTES, RmStreamReader};
 use super::rmtc::{RmtcFile, parse_sha256_bytes, read_rmtc_file};
 use super::staging::{
     RollbackPending, StagingDir, atomic_write_file, check_duplicate_doc_sha256,
     snapshot_for_rollback,
 };
+use super::compat::{detect_backward_quant_format, verify_trainable_core_layers};
 use super::study::{
     StagingAuxMeta, encode_open_weights_safetensors, ensure_exact_mode,
-    load_open_weights_safetensors, verify_bf16_core_layers,
+    load_open_weights_safetensors,
 };
 use super::trainer_io::{
-    array_raw_le_bytes, build_optim_step, encode_optim_safetensors, finalize_optim_step,
+    build_optim_step, encode_optim_safetensors, ensure_prefix_stream_file, finalize_optim_step,
     flatten_trainable_masters_and_leaves, load_optim_safetensors, run_one_optim_step,
 };
 use super::{core_fingerprint_sha256, open_nofollow_regular, sha256_open_file};
@@ -33,7 +31,7 @@ use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::preflight::{Level, probe, probe_cpu};
 use crate::tokenizer::Tokenizer;
-use crate::{Array, Dtype, Error, Result};
+use crate::{Array, Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -50,6 +48,8 @@ pub struct ExtentStepOptions {
     pub grad_checkpoint: usize,
     pub l_start_override: Option<usize>,
     pub no_prefix_cache: bool,
+    pub allow_t2_quant_backward: bool,
+    pub fast_train: bool,
     pub skip_preflight: bool,
     pub optimizer_offload_requested: bool,
     pub half_buf_bytes: usize,
@@ -69,6 +69,8 @@ impl Default for ExtentStepOptions {
             grad_checkpoint: 1,
             l_start_override: None,
             no_prefix_cache: false,
+            allow_t2_quant_backward: false,
+            fast_train: false,
             skip_preflight: false,
             optimizer_offload_requested: false,
             half_buf_bytes: DEFAULT_HALF_BUF_BYTES,
@@ -153,6 +155,18 @@ pub fn run_extent_step(
     opts: &ExtentStepOptions,
 ) -> Result<StepOutcome> {
     ensure_exact_mode(model, "step")?;
+    if opts.fast_train {
+        if model.device != crate::Device::Gpu {
+            return Err(Error::InvalidArgument(
+                "extent step: --fast-train requires Device::Gpu".into(),
+            ));
+        }
+        if !crate::context()?.caps.simdgroup_f16_f32 {
+            return Err(Error::InvalidArgument(
+                "extent step: --fast-train requires simdgroup_f16_f32 GPU support".into(),
+            ));
+        }
+    }
     if opts.optimizer_offload_requested {
         return Err(Error::Unsupported(
             "extent: REFUSED: optimizer state offload/swapping is unsupported (Stream #4 must remain resident)".into(),
@@ -188,7 +202,8 @@ pub fn run_extent_step(
     }
     let target_layers = staging.manifest.target_layers.clone();
     let target_usize: Vec<usize> = target_layers.iter().map(|&l| l as usize).collect();
-    verify_bf16_core_layers(model, &target_layers)?;
+    let target_quant_fmt =
+        verify_trainable_core_layers(model, &target_layers, opts.allow_t2_quant_backward)?;
 
     let l_start = opts.l_start_override.unwrap_or(target_usize[0]);
     if l_start > target_usize[0] {
@@ -197,7 +212,14 @@ pub fn run_extent_step(
             target_usize[0]
         )));
     }
-    check_gemma4_yoco_boundary(model, l_start, opts.no_prefix_cache)?;
+    if !opts.fast_train
+        && let Some(fmt) = target_quant_fmt.or_else(|| detect_backward_quant_format(model, l_start))
+    {
+        warnings.push(format!(
+            "warning: extent: using T2 scalar GgufMatmulT backward on {fmt} Core; expect reduced step throughput"
+        ));
+    }
+    check_gemma4_yoco_prefix_cache(model, l_start, opts.no_prefix_cache)?;
 
     let aux = StagingAuxMeta::load(workspace_dir)?;
     let core_fp_bytes = parse_sha256_bytes(&core_fp)?;
@@ -399,48 +421,15 @@ pub fn run_extent_step(
     // Build write-once `RMSTREAM` v1 prefix cache (`0..L_start`) if enabled and `l_start > 0`.
     let use_prefix_stream = !opts.no_prefix_cache && l_start > 0;
     let stream_path = if use_prefix_stream {
-        let max_seq = rmtcs.iter().map(|r| r.tokens.len()).max().unwrap_or(0);
-        let h_dt = if model.nemotron_h.as_ref().is_some_and(|n| n.config.lfm2.is_some()) {
-            Dtype::F32
-        } else {
-            model.activation_dtype()
-        };
-        let h_tok_bytes = model.config.hidden_size * h_dt.size();
-        let _max_tok = compute_chunk_max_tok(opts.half_buf_bytes, h_tok_bytes)?;
-        let skey = prefix_stream_key(&core_fp_bytes, l_start as u32, &doc_shas, max_seq, h_dt);
-        let skey_hex = crate::sha256::format_hex(&skey);
-        let rel = format!("{}.rmts", &skey_hex[..16]);
-        let pdir = workspace_dir.join("prefix_stream");
-        std::fs::create_dir_all(&pdir).map_err(|e| Error::Io(format!("prefix_stream mkdir: {e}")))?;
-        let full = pdir.join(&rel);
-        if !full.exists() {
-            let mut chunk_inputs = Vec::with_capacity(rmtcs.len());
-            for r in &rmtcs {
-                let h = forward_prefix_until(model, &r.tokens[..r.tokens.len() - 1], l_start)?;
-                crate::eval(&[&h])?;
-                let h_bytes = array_raw_le_bytes(&h)?;
-                chunk_inputs.push(RmStreamChunkInput {
-                    h_bytes,
-                    tokens: r.tokens[..r.tokens.len() - 1].to_vec(),
-                    sup_pos: r.sup_pos.clone(),
-                    records: r.records.clone(),
-                });
-            }
-            write_rmstream_file(
-                &pdir,
-                &rel,
-                l_start as u32,
-                1,
-                model.config.hidden_size as u32,
-                h_dt,
-                rmtcs[0].header.vocab_size,
-                core_fp_bytes,
-                skey,
-                &chunk_inputs,
-                opts.half_buf_bytes,
-            )?;
-        }
-        Some((full, skey))
+        Some(ensure_prefix_stream_file(
+            model,
+            workspace_dir,
+            core_fp_bytes,
+            l_start,
+            &doc_shas,
+            &rmtcs,
+            opts.half_buf_bytes,
+        )?)
     } else {
         None
     };
@@ -455,6 +444,9 @@ pub fn run_extent_step(
     let mut last_anchor = 0.0_f32;
 
     let step_res: Result<()> = (|| {
+        // Opt-in `--fast-train` scopes T1 `simdgroup_matrix` quantized `dX` VJP strictly to
+        // training backward; prefix cache, anchor baselines, exam, and T0 drift guards stay Exact.
+        let _fast_dx_guard = crate::grad::fast_train_quant_dx_guard(opts.fast_train);
         let mut reader_opt = match stream_path {
             Some((ref spath, skey)) => Some(RmStreamReader::open(
                 spath,
@@ -477,6 +469,12 @@ pub fn run_extent_step(
                                 ch.chunk_idx
                             ))
                         })?;
+                        let resume = PrefixResumeState {
+                            h: &ch.h,
+                            l_start,
+                            yoco_donors: &ch.yoco_donors,
+                            ple_slice: ch.ple_slice.as_ref(),
+                        };
                         build_optim_step(
                             model,
                             c.0,
@@ -485,7 +483,7 @@ pub fn run_extent_step(
                             &leaf_dtypes,
                             c.3,
                             &rmtc.tokens,
-                            Some((&ch.h, l_start)),
+                            Some(&resume),
                             &ch.sup_pos,
                             &ch.records,
                             &target_usize,
@@ -604,7 +602,7 @@ pub fn run_extent_step(
             status: "rolled_back".into(),
             exit_code: EXIT_ROLLED_BACK,
             extent_id: staging.manifest.extent_id.clone(),
-            exec_mode: "exact".into(),
+            exec_mode: if opts.fast_train { "fast_train".into() } else { "exact".into() },
             generation: from_gen,
             step_seq: staging.manifest.step_seq,
             doc_count: staging.manifest.doc_sha256s.len() as u32,
@@ -668,7 +666,7 @@ pub fn run_extent_step(
         status,
         exit_code,
         extent_id: next_manifest.extent_id,
-        exec_mode: "exact".into(),
+        exec_mode: if opts.fast_train { "fast_train".into() } else { "exact".into() },
         generation: next_manifest.generation,
         step_seq: next_manifest.step_seq,
         doc_count,

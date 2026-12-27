@@ -63,6 +63,44 @@ pub fn check_gemma4_yoco_boundary(
     Ok(())
 }
 
+/// Return the sorted unique YOCO donor slots (`< l_start`) needed by shared layers `l_start..N`.
+/// Slice 2a caches `<= 2` donor `(K_d, V_d)` pairs; if a topology ever required `> 2` donors,
+/// refuses via [`check_gemma4_yoco_boundary`].
+pub fn gemma4_yoco_required_donors(model: &LlamaModel, l_start: usize) -> Result<Vec<usize>> {
+    let Some(g4) = model.gemma4.as_deref() else {
+        return Ok(Vec::new());
+    };
+    if g4.config.num_kv_shared_layers == 0 || l_start == 0 {
+        return Ok(Vec::new());
+    }
+    let n = model.layers.len();
+    let mut donors = Vec::new();
+    for l in l_start..n {
+        let donor = g4.topology.kv_slot[l];
+        if donor < l_start && !donors.contains(&donor) {
+            donors.push(donor);
+        }
+    }
+    donors.sort_unstable();
+    if donors.len() > 2 {
+        check_gemma4_yoco_boundary(model, l_start, false)?;
+    }
+    Ok(donors)
+}
+
+/// Slice 2a YOCO prefix-cache gate: allows `<= 2` donor `(K_d, V_d)` pairs when prefix-cached
+/// (returning those donor slot indices) and refuses `> 2` donors unless `no_prefix_cache`.
+pub fn check_gemma4_yoco_prefix_cache(
+    model: &LlamaModel,
+    l_start: usize,
+    no_prefix_cache: bool,
+) -> Result<Vec<usize>> {
+    if no_prefix_cache || l_start == 0 {
+        return Ok(Vec::new());
+    }
+    gemma4_yoco_required_donors(model, l_start)
+}
+
 #[derive(Clone)]
 pub(super) struct G4LocalEnv {
     pub(super) t: usize,
@@ -73,16 +111,17 @@ pub(super) struct G4LocalEnv {
     pub(super) unit_v_swa: Array,
     pub(super) unit_v_glo: Array,
     pub(super) ple_all: Option<Array>,
+    pub(super) ple_offset: usize,
 }
 
-pub(super) fn prepare_gemma4_env(
+type Gemma4RopeUnits = (u32, Option<(Array, Array)>, Option<(Array, Array)>, Array, Array);
+
+fn prepare_gemma4_rope_and_units(
     model: &LlamaModel,
     g4: &Gemma4Extra,
-    tokens: &[u32],
-) -> Result<(Array, G4LocalEnv)> {
-    let c = &model.config;
-    let t = tokens.len();
-    let n = model.layers.len();
+    t: usize,
+    dt: Dtype,
+) -> Result<Gemma4RopeUnits> {
     let dev = model.device;
     let swa_w = u32::try_from(g4.config.sliding_window)
         .map_err(|_| Error::Unsupported("sliding_window beyond 2^32".into()))?;
@@ -102,8 +141,24 @@ pub(super) fn prepare_gemma4_env(
     } else {
         None
     };
+    let unit_v_swa = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[g4.config.head_dim_swa])?;
+    let unit_v_glo = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[g4.config.head_dim_global])?;
+    Ok((swa_w, rope_swa, rope_glo, unit_v_swa, unit_v_glo))
+}
+
+pub(super) fn prepare_gemma4_env(
+    model: &LlamaModel,
+    g4: &Gemma4Extra,
+    tokens: &[u32],
+) -> Result<(Array, G4LocalEnv)> {
+    let c = &model.config;
+    let t = tokens.len();
+    let n = model.layers.len();
+    let dev = model.device;
     let emb = model.embed.forward(tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?;
     let dt = emb.dtype();
+    let (swa_w, rope_swa, rope_glo, unit_v_swa, unit_v_glo) =
+        prepare_gemma4_rope_and_units(model, g4, t, dt)?;
     let sqrt_d = reference::ops::sqrt(c.hidden_size as f32);
     let x = emb
         .try_astype(Dtype::F32)?
@@ -130,9 +185,52 @@ pub(super) fn prepare_gemma4_env(
             )
         }
     };
-    let unit_v_swa = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[g4.config.head_dim_swa])?;
-    let unit_v_glo = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[g4.config.head_dim_global])?;
-    Ok((x, G4LocalEnv { t, dt, swa_w, rope_swa, rope_glo, unit_v_swa, unit_v_glo, ple_all }))
+    Ok((x, G4LocalEnv { t, dt, swa_w, rope_swa, rope_glo, unit_v_swa, unit_v_glo, ple_all, ple_offset: 0 }))
+}
+
+/// Build a Gemma 4 resume environment for `l_start..N`: reuses cached `ple_slice`
+/// (`ple_all[:, :, l_start..N, :]`) without recomputing `embed` or `ple_table` whenever present.
+pub(super) fn prepare_gemma4_env_for_resume(
+    model: &LlamaModel,
+    g4: &Gemma4Extra,
+    tokens: &[u32],
+    dt: Dtype,
+    l_start: usize,
+    ple_slice: Option<&Array>,
+) -> Result<G4LocalEnv> {
+    if let Some(ps) = ple_slice {
+        let (swa_w, rope_swa, rope_glo, unit_v_swa, unit_v_glo) =
+            prepare_gemma4_rope_and_units(model, g4, tokens.len(), dt)?;
+        return Ok(G4LocalEnv {
+            t: tokens.len(),
+            dt,
+            swa_w,
+            rope_swa,
+            rope_glo,
+            unit_v_swa,
+            unit_v_glo,
+            ple_all: Some(ps.clone()),
+            ple_offset: l_start,
+        });
+    }
+    if g4.ple.is_none() {
+        let (swa_w, rope_swa, rope_glo, unit_v_swa, unit_v_glo) =
+            prepare_gemma4_rope_and_units(model, g4, tokens.len(), dt)?;
+        return Ok(G4LocalEnv {
+            t: tokens.len(),
+            dt,
+            swa_w,
+            rope_swa,
+            rope_glo,
+            unit_v_swa,
+            unit_v_glo,
+            ple_all: None,
+            ple_offset: 0,
+        });
+    }
+    let (_, mut env) = prepare_gemma4_env(model, g4, tokens)?;
+    env.dt = dt;
+    Ok(env)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,7 +397,8 @@ pub(super) fn run_gemma4_layer_with_overlay(
     let mut z = u.try_binary(&y_ffn, BinaryOp::Add)?;
     if let Some(lple) = &gl.ple {
         let ple_all = env.ple_all.as_ref().ok_or_else(|| Error::Internal("missing Gemma 4 PLE".into()))?;
-        let ple_i = ple_all.try_slice(2, i, i + 1)?.try_reshape(&[1, t, lple.input_gate.out_features()])?;
+        let ple_idx = i.checked_sub(env.ple_offset).ok_or_else(|| Error::Internal("Gemma 4 PLE offset > layer".into()))?;
+        let ple_i = ple_all.try_slice(2, ple_idx, ple_idx + 1)?.try_reshape(&[1, t, lple.input_gate.out_features()])?;
         let gated = geglu(&lple.input_gate.forward_with(&z, MatmulImpl::Exact)?, &ple_i)?;
         let proj = lple.projection.forward_with(&gated, MatmulImpl::Exact)?;
         let normed = lple.post_norm.forward(&proj)?;

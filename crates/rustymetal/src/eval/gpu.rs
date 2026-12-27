@@ -363,7 +363,8 @@ pub(super) fn encode_gpu(
         | Prim::GgufDequantize(_)
         | Prim::GgufMatmul(_)
         | Prim::FastGgufMatmul(_)
-        | Prim::GgufMatmulT(_) => {
+        | Prim::GgufMatmulT(_)
+        | Prim::FastGgufMatmulT(_) => {
             dispatches = quant::encode_gpu((ctx, enc), prim, node, inputs, ins, out, dequant_scratch, scratch)?;
         }
         Prim::Matmul => {
@@ -456,6 +457,7 @@ pub(super) fn encode_gpu(
         | Prim::GatherGgufMatmul(_)
         | Prim::FastGatherGgufMatmul(_)
         | Prim::GatherGgufMatmulT(_)
+        | Prim::FastGatherGgufMatmulT(_)
         | Prim::GatherGgufSwiGlu(_)
         | Prim::GatherGgufGeglu(_)
         | Prim::FastGatherGgufAct { .. }
