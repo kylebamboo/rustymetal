@@ -186,6 +186,7 @@ fn lax_drift() -> CoreDriftThresholds {
 
 #[test]
 fn quant_core_init_step_exact_t2_and_fast_train_and_allow_t2_flag() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for &(ty, d, label) in &[
         (GgmlType::Q4_K, 256usize, "Q4_K"),
         (GgmlType::Q4_0, 32usize, "Q4_0"),
@@ -296,6 +297,7 @@ fn quant_core_init_step_exact_t2_and_fast_train_and_allow_t2_flag() {
 
 #[test]
 fn gemma4_yoco_prefix_cache_and_step_zero_ulp() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("s2a", "gemma4_yoco");
     let g4_path = dir.join("g4_yoco.gguf");
     // 4 layers: SWA donor 0, Global donor 1, shared SWA 2, shared Global 3 (`<= 2` donors cached).
@@ -371,6 +373,7 @@ fn gemma4_yoco_prefix_cache_and_step_zero_ulp() {
 
 #[test]
 fn qwen4_hc4_extent_overlay_prefix_cache_and_ple_skip() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("s2a", "qwen4_hc4");
     let q4_path = dir.join("q4.gguf");
     tiny_qwen4::write_dense(&q4_path, 4).unwrap();
@@ -571,6 +574,7 @@ fn allow_quant_transfer_and_symmetric_router_transform() {
 
 #[test]
 fn gemma4_yoco_plus_ple_rmstream_prefix_cache_zero_ulp() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("s2a", "g4_yoco_ple");
     let g4_path = dir.join("g4_yoco_ple.gguf");
     crate::extent_s2a_guards::write_gemma4_yoco_ple(&g4_path);

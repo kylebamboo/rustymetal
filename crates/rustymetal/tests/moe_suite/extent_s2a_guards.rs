@@ -50,6 +50,7 @@ fn lax_drift() -> CoreDriftThresholds {
 
 #[test]
 fn fast_train_falls_back_to_exact_on_bf16_and_q8_cores() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("s2a_guards", "ft_fallback");
 
     // 1. Pure BF16 Core + `--fast-train` on GPU -> fallback warning + `"exec_mode":"exact"`.

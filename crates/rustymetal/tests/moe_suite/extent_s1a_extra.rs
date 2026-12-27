@@ -230,6 +230,7 @@ fn extent_offload_tight_bank_prefill_and_rung3_and_atomic_rollback() {
 /// Item 2: BF16 Core router widening — GPU == CPU `to_bits()` 0-ULP parity and unrouted parity.
 #[test]
 fn extent_bf16_core_mount_forward_gpu_cpu_bitexact_and_unrouted_parity() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("rmx-extent-extra", "bf16-core");
     let core_dir = dir.join("core");
     std::fs::create_dir_all(&core_dir).unwrap();
@@ -288,6 +289,7 @@ fn extent_bf16_core_mount_forward_gpu_cpu_bitexact_and_unrouted_parity() {
 /// mixed Dense dtypes (`F16` Core + `BF16` extent, `Q4K` Core + `BF16` extent), and prefill (`rows > 32`).
 #[test]
 fn extent_split_experts_oob_nan_tracing_mixed_dtype_and_prefill_gpu_cpu() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (e_a, e_b, n, k) = (2usize, 2usize, 16usize, 32usize);
     let wa_vals = synth_vals(e_a * n * k, 1.0);
     let wb_vals = synth_vals(e_b * n * k, 2.0);
@@ -447,6 +449,7 @@ fn extent_staging_nan_and_unexpected_sidecar_refusals_leave_model_clean() {
 /// offloaded dim-mismatch refusal, and offloaded dense-cast (`F32` extent on `BF16` Core).
 #[test]
 fn extent_gguf_quant_concat_fused_gate_up_and_offload_dense_cast() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. try_concat_experts 0-ULP parity vs SplitExperts across Q4K, Q6K, Q8_0, MXFP4 (CPU + GPU).
     for (fmt, cols) in [
         (GgufFormat::Q4K, 256usize),

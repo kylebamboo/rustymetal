@@ -80,6 +80,7 @@ impl GpuStreamSync for NoopSync {
 
 #[test]
 fn extent_s1b_kl65_gpu_eq_cpu_0ulp_and_adversarial_outside_top64() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (rows, vocab) = (6usize, 96usize);
     let teacher_logits = det_vals(rows * vocab, 11, 2.5);
     let student_logits = det_vals(rows * vocab, 29, 2.5);
@@ -172,6 +173,7 @@ fn extent_s1b_kl65_gpu_eq_cpu_0ulp_and_adversarial_outside_top64() {
 
 #[test]
 fn extent_s1b_lego_margin_tie_break_relu0_anchor_and_combine_0ulp() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Row 0: tie in open logits (ids 4 & 5 both = 0.2), z_(2) = 1.0 -> margin active, grad ONLY on lowest open ID (4).
     // Row 1: exact relu(0) boundary: max_ext = 1.7, top-2 across all=[1.7, 1.2] -> z_(2)=1.2, m=0.5 -> 0.5-(1.7-1.2)==0.0 -> grad==0.0.
     // Row 2: margin satisfied: max_ext = 2.0, top-2=[2.0, 1.2] -> z_(2)=1.2 -> 0.5-(2.0-1.2)=-0.3 -> loss==0, grad==0.
@@ -244,6 +246,7 @@ fn extent_s1b_lego_margin_tie_break_relu0_anchor_and_combine_0ulp() {
 
 #[test]
 fn extent_s1b_split_experts_custom_vjp_oob_nan_safe_0ulp_and_fd() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (t, top_k, d, n_out, e_core, delta_e) = (3usize, 2usize, 8usize, 6usize, 3usize, 2usize);
     let x_vals = det_vals(t * top_k * d, 303, 0.5);
     let w_a_vals = det_vals(e_core * n_out * d, 404, 0.4);
@@ -445,6 +448,7 @@ fn extent_s1b_rmtc_roundtrip_t0_tail_and_corruption_refusals() {
 
 #[test]
 fn extent_s1b_rmstream_double_buffer_clamp_and_cold_elision() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. 128-aligned half-buffer clamp (`approved-spec.md` §8.1).
     assert_eq!(compute_chunk_max_tok(DEFAULT_HALF_BUF_BYTES, 16 * 1024).unwrap(), 3968);
     assert_eq!(compute_chunk_max_tok(DEFAULT_HALF_BUF_BYTES, 8 * 1024).unwrap(), 4096);
@@ -612,6 +616,7 @@ fn extent_s1b_router_init_lfm2_epb_and_reference_t0_guards() {
 
 #[test]
 fn extent_s1b_large_vocab_kl65_vjp_topk_v8192_exit_codes_and_wd_mult() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. V = 8192 (> MAX_EXPERTS = 4096) `build_rmtc_records_from_logits` GPU == CPU 0-ULP.
     let (n8, v8) = (2usize, 8192usize);
     let l8 = det_vals(n8 * v8, 1234, 3.0);

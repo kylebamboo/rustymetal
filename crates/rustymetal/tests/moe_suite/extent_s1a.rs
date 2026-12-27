@@ -442,6 +442,7 @@ fn extent_mount_refusals_fingerprint_dup_id_dup_doc_non_moe_n_group_and_max_expe
 
 #[test]
 fn extent_oob_nan_safe_split_bucket_vs_single_launch_and_zero_ulp_unrouted_parity() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. OOB-NaN-safe 2-bucket vs 1-launch collapse bit-identity on BOTH CPU and GPU.
     let (e_core, e_ext, n, k, t, top_k) = (4usize, 2usize, 16usize, 32usize, 3usize, 2usize);
     let core_data: Vec<f32> = (0..e_core * n * k).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();

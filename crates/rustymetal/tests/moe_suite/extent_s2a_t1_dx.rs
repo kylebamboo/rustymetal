@@ -71,6 +71,7 @@ fn assert_close(got: &[f32], want: &[f32], dt: Dtype, ctx: &str) {
 
 #[test]
 fn t1_gguf_mm_t_matches_t2_across_formats_dtypes_and_non_multiples() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let formats = [GgufFormat::Q4K, GgufFormat::Q4_0, GgufFormat::MXFP4];
     let dtypes = [Dtype::BF16, Dtype::F16, Dtype::F32];
     let shapes = [
@@ -122,6 +123,7 @@ fn t1_gguf_mm_t_matches_t2_across_formats_dtypes_and_non_multiples() {
 
 #[test]
 fn t1_moe_gguf_mm_t_matches_t2_and_oob_nan() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let formats = [GgufFormat::Q4K, GgufFormat::Q4_0, GgufFormat::MXFP4];
     let dtypes = [Dtype::BF16, Dtype::F16, Dtype::F32];
     let cases = [
@@ -201,6 +203,7 @@ fn t1_moe_gguf_mm_t_matches_t2_and_oob_nan() {
 
 #[test]
 fn t1_fast_train_guard_switches_gguf_vjp_and_restores_exact() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(!fast_train_quant_dx_enabled());
     let (m, n, k, e, tk) = (9usize, 19usize, 256usize, 4usize, 2usize);
     let raw_d = quantize_rows(GgufFormat::Q4K, n, k, 2001);
@@ -284,6 +287,7 @@ fn t1_fast_train_guard_switches_gguf_vjp_and_restores_exact() {
 
 #[test]
 fn t1_gguf_mm_t_rejects_cpu_and_unsupported_format() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let raw_q40 = quantize_rows(GgufFormat::Q4_0, 8, 64, 3001);
     let w_cpu = GgufWeight::from_blocks(&raw_q40, GgufFormat::Q4_0, &[8, 64], Device::Cpu).unwrap();
     let dy_cpu = Array::from_slice(&[0.1_f32; 4 * 8], &[4, 8], Device::Cpu).unwrap();

@@ -101,6 +101,7 @@ fn make_open_params(layers: &[usize], is_gemma4: bool, zero_down: bool, dev: Dev
 
 #[test]
 fn extent_s1b_chunked_kl65_and_lm_nll_n_gt_chunk_0ulp_gpu_cpu() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _reset = ChunkResetGuard;
     let dir = TmpPath::dir("rmx-s1b-chunk", "loss");
     let path = dir.join("lfm2.gguf");
@@ -140,6 +141,7 @@ fn extent_s1b_chunked_kl65_and_lm_nll_n_gt_chunk_0ulp_gpu_cpu() {
 
 #[test]
 fn extent_s1b_lfm2_and_gemma4_checkpoint_captures_step0_and_gpu_parity() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("rmx-s1b-gpu", "ckpt_cap");
     let lfm_path = dir.join("lfm2.gguf");
     let g4_path = dir.join("gemma4.gguf");
@@ -285,6 +287,7 @@ fn extent_s1b_lfm2_and_gemma4_checkpoint_captures_step0_and_gpu_parity() {
 
 #[test]
 fn extent_s1b_gemma4_yoco_legal_l_start_gpu_step_and_cold_store_elision() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("rmx-s1b-yoco", "gpu");
 
     // 1. Gemma 4 YOCO `shared_kv_layers = 1` (`is_swa = [T, F, T, F]`, `cache_layers = 3`,
