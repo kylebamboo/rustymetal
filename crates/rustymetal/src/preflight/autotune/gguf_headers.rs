@@ -189,7 +189,7 @@ fn split_gguf_ci(fname: &str) -> Option<(&str, &str, usize)> {
     (first == 1 && total > 0 && dash > 0).then_some((&head[..dash], ext, total))
 }
 
-fn validate_gguf_split_meta(
+pub(super) fn validate_gguf_split_meta(
     path: &Path,
     md: &[(String, GgufValue)],
     shard0_empty: bool,
@@ -242,7 +242,7 @@ fn validate_gguf_split_meta(
     Ok(split_count.unwrap_or(1))
 }
 
-fn parse_gguf_split_shard1_parts(path: &Path, count: usize) -> Result<(PathBuf, String, String)> {
+pub(super) fn parse_gguf_split_shard1_parts(path: &Path, count: usize) -> Result<(PathBuf, String, String)> {
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())

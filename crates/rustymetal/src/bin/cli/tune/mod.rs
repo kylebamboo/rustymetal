@@ -1,20 +1,20 @@
-//! Explicit opt-in `rustymetal tune --model <path>` bounded coordinate hill-climber.
+//! Explicit `rustymetal tune --model <path>` checkpoint calibration and legacy hill-climber.
 //!
-//! Tunes ONLY over the closed `make test` + `fpcheck`-covered `T1Thresholds` and `serve` knob
+//! The legacy hill-climber tunes over the closed `make test` + `fpcheck`-covered `T1Thresholds` and `serve` knob
 //! sets using paired complete-triplet `A-B-A` bootstrap (`>= 6` triplets, `1024` resamples,
 //! fixed seed, both `2.5th` percentile ratio bounds `> 1.0`, secondary metric `<= 3%`, control
 //! drift `<= 3%`, thermal/power stability, held-out triplet recheck) plus fail-closed quality
 //! and memory gates (`<= 0.025`-nat first greedy divergence in T0 `f64`, zero shingle loops,
 //! 3-depth passkey, 1s wired/`phys_footprint`/Metal allocation watchdog).
 //!
-//! Atomically persists `$XDG_CACHE_HOME/rustymetal/tune_profile.json` (`schema_version: 2`,
+//! The hill-climber atomically persists `$XDG_CACHE_HOME/rustymetal/tune_profile.json` (`schema_version: 2`,
 //! keyed by `(chip_name, macos_build, rustymetal_git_sha, model_arch)`) and appends every
 //! candidate evaluation to `ledger.jsonl`.
 //!
 //! `--exact`/`--t2` and `--cpu` are refused (exit `2`: Tier T2 schedule is fixed);
-//! `--no-tune-profile` ignores existing `tune_profile.json`, seeds from `T1Thresholds::DEFAULT`,
-//! and proceeds with tuning.
+//! `--no-tune-profile` and `--no-autotune` bypass profile work.
 
+mod calibration;
 mod candidates;
 pub use candidates::{ModelKnobBounds, closed_lever_candidates};
 #[cfg(test)]
@@ -28,13 +28,15 @@ pub mod stats;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_unified;
 
 use crate::cli::config::{self, CliOverrides};
 use crate::cli::models;
 use gates::format_rejection;
 use profile_io::{
-    LedgerEntry, ServeKnobs, TuneProfileEntry, append_ledger_entry, default_ledger_path,
-    validate_output_paths, write_tune_profile_atomic,
+    LedgerEntry, ServeKnobs, TuneProfileEntry, append_ledger_entry, calibrate_profile,
+    default_ledger_path, validate_output_paths, write_tune_profile_atomic,
 };
 use runner::{
     LiveModelEvaluator, PANEL_LONG_TOKS, compute_roofline_seed, probe_host_facts,
@@ -55,11 +57,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const USAGE: &str = "usage: tune --model <PATH|NAME> [OPTIONS]";
 pub const TUNE_EXACT_REFUSAL: &str = "tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)";
 pub const TUNE_DUP_MODEL_REFUSAL: &str = "tune: duplicate model (pass either positional <model> or a single -m/--model)";
+const RECALIBRATE_LEGACY_REFUSAL: &str = "tune: --recalibrate cannot be combined with legacy hill-climber options";
 const LONG_CTX_REFUSAL: &str = "tune: --long-ctx requires more than 2560 prompt tokens after --steps and 8 reserved tokens";
+#[cfg(test)]
 pub const NO_TUNE_PROFILE_NOTE: &str = "tune: ignoring existing tune_profile.json; seeding from static T1 defaults";
 
 const HELP: &str = "\
-rustymetal tune — Opt-in bounded T1 & serve knob hill-climber with A-B-A bootstrap and safety gates
+rustymetal tune — Calibrate or inspect a Fast GPU checkpoint profile
 
 usage:
   rustymetal tune --model <PATH|NAME> [options]
@@ -72,16 +76,21 @@ options:
   --triplets <N>             Complete A-B-A triplets per lever (default: 6; min 6)
   --seed <U64>               Deterministic bootstrap PRNG seed
   --profile <NAME>           Initial workload profile: auto|interactive|code|desktop|team|batch (default: auto)
-  --out <PATH>               Override tune_profile.json output path (default: $XDG_CACHE_HOME/rustymetal/tune_profile.json)
-  --ledger <PATH>            Override ledger.jsonl path (default: sibling of --out)
+  --out <PATH>               Run the legacy hill-climber and write tune_profile.json to PATH
+  --ledger <PATH>            Run the legacy hill-climber and log its candidate results to PATH
   --allow-battery            Allow tuning while on battery power (default: AC required)
-  --no-tune-profile          Ignore existing tune_profile.json, seed from static T1 defaults, and tune
+  --no-tune-profile, --no-autotune  Bypass profile reads, calibration, and writes
+  --recalibrate              Refresh the checkpoint profile even when the cache has a valid entry
   --exact, --t2              Refused (exit 2): Tier T2 schedule is fixed and cannot be tuned
   --cpu                      Refused (exit 2): CPU mode implies --exact (Tier T2 schedule is fixed)
   --dry-run                  Print resolved closed search space & roofline seed without running GPU probes
   --json                     Emit summary JSON to stdout
   --models-dir <DIR>         Override local models directory
-  -h, --help                 Print this help and exit";
+  -h, --help                 Print this help and exit
+
+The default cache is $XDG_CACHE_HOME/rustymetal/profiles (fallback: ~/.cache/rustymetal/profiles).
+--steps, --long-ctx, --triplets, and --seed select the legacy A-B-A hill-climber.";
+
 
 /// Combined Tier T1 thresholds and `serve` knob configuration evaluated by the hill-climber.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -334,6 +343,8 @@ pub struct TuneArgs {
     pub ledger_path: Option<PathBuf>,
     pub allow_battery: bool,
     pub no_tune_profile: bool,
+    pub recalibrate: bool,
+    pub legacy_search: bool,
     pub exact: bool,
     pub cpu: bool,
     pub dry_run: bool,
@@ -356,6 +367,8 @@ impl Default for TuneArgs {
             ledger_path: None,
             allow_battery: false,
             no_tune_profile: false,
+            recalibrate: false,
+            legacy_search: false,
             exact: false,
             cpu: false,
             dry_run: false,
@@ -385,9 +398,11 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| USAGE.to_string())
         };
+        cfg.legacy_search |= matches!(flag, "--out" | "--ledger" | "--steps" | "--long-ctx" | "--triplets" | "--seed");
         match flag {
             "--allow-battery" if inline.is_none() => cfg.allow_battery = true,
-            "--no-tune-profile" if inline.is_none() => cfg.no_tune_profile = true,
+            "--no-tune-profile" | "--no-autotune" if inline.is_none() => cfg.no_tune_profile = true,
+            "--recalibrate" if inline.is_none() => cfg.recalibrate = true,
             "--exact" | "--t2" if inline.is_none() => cfg.exact = true,
             "--cpu" if inline.is_none() => { cfg.cpu = true; cfg.exact = true; }
             "--long-ctx" if inline.is_none() => cfg.long_ctx = true,
@@ -441,6 +456,9 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
         }
     }
     if cfg.exact || cfg.cpu { return Err(TUNE_EXACT_REFUSAL.into()); }
+    if cfg.recalibrate && cfg.legacy_search && !cfg.no_tune_profile && !cfg.dry_run {
+        return Err(RECALIBRATE_LEGACY_REFUSAL.into());
+    }
     if cfg.steps.saturating_add(8) >= cfg.ctx_len {
         return Err("tune: --ctx must leave room for --steps and 8 reserved tokens".into());
     }
@@ -450,6 +468,7 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
     Ok(cfg)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_no_tune_profile(no_tune_profile: bool) -> Option<&'static str> {
     no_tune_profile.then(|| { reset_active_t1_thresholds(); NO_TUNE_PROFILE_NOTE })
 }
@@ -458,8 +477,8 @@ pub(crate) fn apply_no_tune_profile(no_tune_profile: bool) -> Option<&'static st
 pub fn run_cli(args: Vec<String>) {
     if args.iter().any(|a| a == "-h" || a == "--help") { println!("{HELP}"); return; }
     let cfg = parse_args(&args).unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2); });
+    if cfg.no_tune_profile { return; }
     if let Some(ref note) = cfg.profile_legacy_note { eprintln!("{note}"); }
-    if let Some(note) = apply_no_tune_profile(cfg.no_tune_profile) { eprintln!("{note}"); }
 
     let resolved_cfg = config::load_resolved(&CliOverrides {
         models_dir: cfg.models_dir.clone(),
@@ -486,6 +505,14 @@ pub fn run_cli(args: Vec<String>) {
             std::process::exit(1);
         }
     };
+
+    if !cfg.legacy_search && !cfg.dry_run {
+        if let Err(e) = calibrate_profile(&cfg, &model_path, &facts) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let seed = compute_roofline_seed(&model_path, &facts, cfg.ctx_len, cfg.allow_battery)
         .unwrap_or_else(|e| {
@@ -531,7 +558,9 @@ pub fn run_cli(args: Vec<String>) {
             key.macos_build,
             &key.rustymetal_git_sha[..key.rustymetal_git_sha.len().min(12)],
             cand_count,
-            out_path.display()
+            if cfg.legacy_search { out_path.clone() } else {
+                rustymetal::preflight::autotune::UnifiedProfileStore::default_dir().unwrap_or(out_path.clone())
+            }.display()
         );
         return;
     }

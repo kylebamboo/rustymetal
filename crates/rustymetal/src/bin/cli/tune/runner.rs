@@ -220,6 +220,15 @@ impl LiveModelEvaluator {
         })
     }
 
+    pub(super) fn calibrate_checkpoint(
+        &self,
+        mode: rustymetal::preflight::autotune::UnifiedProfileMode,
+    ) -> rustymetal::Result<Option<rustymetal::preflight::autotune::UnifiedProfile>> {
+        rustymetal::preflight::autotune::calibrate::calibrate_checkpoint(
+            mode, &super::calibration::LiveCalibrationModel::new(&self.model), &self.panel_tokens,
+        )
+    }
+
     /// True when the loaded architecture requires single-slot serving (e.g., Gemma 4 PLE/shared-KV).
     pub fn requires_single_slot(&self) -> bool {
         self.model

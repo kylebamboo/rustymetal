@@ -1127,3 +1127,22 @@ still captures applicable recurrent, PLE, and Inkling 2 shortconv step states fo
 `KvCache::commit_inkling2_speculative`, allowing `truncate_inkling2_speculative` to restore
 the exact shortconv window at any accepted boundary `base_len..=self.len`). The public
 `KvCache::forward_speculative` requests all rows.
+
+### Checkpoint profile KV calibration
+
+The explicit Fast GPU checkpoint calibration primes the 16 unquantised sink rows,
+prefills three 64-token blocks, then compares 16 single-token decode logits on the
+same token trajectory (greedy tokens selected by the unquantised arm). It compares
+unquantised KV against sealed TQ4, then against sealed TQ4 with phase-smooth sparse
+routing where eligible. The sparsity probe keeps one sealed block so three sealed
+blocks can exercise routing. Topology and the cache's configuration guards determine
+eligibility.
+
+For each decode step, subtract each arm's own maximum in host `f64`, sum the
+owned T0 exponentials in vocabulary order, then subtract the logarithm of that
+sum to obtain each centered log probability. Accumulate `P * (log P - log Q)`
+in vocabulary order and clamp negative round-off to zero. Nonfinite or empty
+logits fail closed. A candidate must have mean KL at most 0.025 nats and maximum
+single-step KL at most 0.05 nats. Phase-smooth has to pass the same comparison
+against the unquantised baseline, after sealed TQ4 passes. The profile records
+mean KL for the last comparison that determined the recommendation.

@@ -1,21 +1,26 @@
-//! Header-only model byte inventory, static roofline knob solver, and `tune_profile.json` loader.
+//! Header-only model inventory, static roofline solver, and tune profile support.
 //!
-//! All inspection in this module is strictly header-only (plain `std::fs::File` reads via
-//! `safetensors::parse_header_from_file` and `gguf::parse_header_from_file`): zero `mmap`,
-//! zero weight page faults, and zero runtime GPU probes.
+//! The inventory and static solver operate on bounded header reads. Checkpoint
+//! fingerprinting samples two weight windows, and explicit calibration runs
+//! bounded Fast GPU probes.
 
 use super::{Facts, GIB};
 use crate::{Error, Result};
 use std::path::Path;
 
+pub mod calibrate;
+pub mod fingerprint;
 mod gguf_headers;
 mod headers;
+pub mod profile_store;
 mod tune_profile;
 mod caps;
 use caps::model_kv_quant_cap;
 pub use caps::{ArchTuneCaps, KvQuantCap};
 
 pub use headers::detect_model_arch;
+pub use fingerprint::{CheckpointFingerprint, CheckpointProfileIdentity, compute_checkpoint_fingerprint};
+pub use profile_store::{UnifiedProfile, UnifiedProfileKnobs, UnifiedProfileMode, UnifiedProfileStore, apply_unified_profile_overrides};
 pub use tune_profile::{
     AppliedServeTuneEntry, LoadedTuneProfileEntry, ServeProfile, TUNE_PROFILE_MAX_BYTES,
     TUNE_PROFILE_SCHEMA_VERSION, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey, TuneProfileKeyV2,

@@ -355,3 +355,51 @@ pub fn append_ledger_entry(path: &Path, entry: &LedgerEntry) -> Result<(), Strin
         .map_err(|e| format!("tune: sync ledger {}: {e}", path.display()))?;
     Ok(())
 }
+
+/// Resolve the checkpoint profile before loading model weights. Only a miss or
+/// an explicit refresh constructs the live GPU evaluator.
+pub(super) fn calibrate_profile(
+    cfg: &super::TuneArgs,
+    path: &Path,
+    facts: &rustymetal::preflight::Facts,
+) -> Result<(), String> {
+    use rustymetal::preflight::autotune::{
+        CheckpointProfileIdentity, UnifiedProfileMode, UnifiedProfileStore, compute_checkpoint_fingerprint,
+    };
+    use rustymetal::{Device, Error, ExecMode};
+
+    let mode = UnifiedProfileMode {
+        exec_mode: if cfg.exact { ExecMode::Exact } else { ExecMode::Fast },
+        device: if cfg.cpu { Device::Cpu } else { Device::Gpu },
+        no_tune_profile: cfg.no_tune_profile,
+        recalibrate: cfg.recalibrate,
+    };
+    let mut document_store = None;
+    let resolved = UnifiedProfileStore::resolve(mode, || {
+        let dir = UnifiedProfileStore::default_dir()
+            .ok_or_else(|| Error::Io("tune: cannot determine profiles path (set XDG_CACHE_HOME or HOME)".into()))?;
+        let identity = CheckpointProfileIdentity::current(facts);
+        let fingerprint = compute_checkpoint_fingerprint(path, &identity)?;
+        let store = UnifiedProfileStore::new(dir, fingerprint, identity);
+        document_store = Some(store.clone());
+        Ok(store)
+    }, || {
+        super::EnvSnapshot::capture().check_acceptable(cfg.allow_battery)
+            .map_err(|reason| Error::InvalidArgument(format!("tune: aborted before start: {reason}")))?;
+        let seed = super::compute_roofline_seed(path, facts, cfg.ctx_len, cfg.allow_battery)
+            .map_err(Error::InvalidArgument)?;
+        let mut initial = super::TuneConfig::default();
+        let evaluator = super::LiveModelEvaluator::load(
+            path, cfg.ctx_len, cfg.steps, cfg.profile, seed.watchdog_limits, &mut initial, cfg.long_ctx,
+        ).map_err(Error::InvalidArgument)?;
+        evaluator.calibrate_checkpoint(mode)?
+            .ok_or_else(|| Error::Unsupported("tune: checkpoint calibration requires Fast GPU execution".into()))
+    }).map_err(|e| e.to_string())?;
+    if let Some((profile, summary)) = resolved {
+        eprintln!("{}", summary.format(&profile));
+        if cfg.as_json && let Some(store) = document_store {
+            println!("{}", store.document(&profile).map_err(|e| e.to_string())?.to_json());
+        }
+    }
+    Ok(())
+}

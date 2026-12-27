@@ -213,7 +213,7 @@ pub(super) fn validate_kv_geometry(inv: &ModelByteInventory, source: &Path) -> R
     Ok(())
 }
 
-fn read_regular_bounded_optional(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_regular_bounded_optional(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let f = match crate::filemap::open_file_nonblocking(path) {
         Ok(f) => f,
@@ -245,7 +245,7 @@ fn read_regular_bounded_optional(path: &Path, limit: usize) -> Result<Option<Vec
     Ok(Some(bytes))
 }
 
-fn discover_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn discover_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>> {
     let index_path = dir.join("model.safetensors.index.json");
     if let Some(bytes) = read_regular_bounded_optional(&index_path, MAX_META_JSON_BYTES)? {
         let json = crate::json::parse_bytes(&bytes)

@@ -753,6 +753,9 @@ fn no_model_names_in_kv_policy() {
     for rel_path in [
         "crates/rustymetal/src/offload/cli/kv_load.rs",
         "crates/rustymetal/src/kvcache/topology.rs",
+        "crates/rustymetal/src/preflight/autotune/fingerprint.rs",
+        "crates/rustymetal/src/preflight/autotune/calibrate.rs",
+        "crates/rustymetal/src/bin/cli/tune/calibration.rs",
     ] {
         let full = root().join(rel_path);
         assert!(full.is_file(), "expected KV policy file {rel_path} to exist");

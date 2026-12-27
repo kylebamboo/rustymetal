@@ -228,7 +228,7 @@ pub fn wired_ram_bucket_gib(bytes: u64) -> u32 {
         .unwrap_or(0)
 }
 
-fn gpu_core_count() -> u32 {
+pub(super) fn gpu_core_count() -> u32 {
     static GPU_CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *GPU_CORES.get_or_init(|| {
         if !cfg!(target_os = "macos") { return 0; }
@@ -300,51 +300,11 @@ pub fn resolve_tune_profile_entry(
             };
         }
     };
-    let meta = match file.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            return TuneProfileEntryOutcome::Ignored {
-                warning: format_ignore_warning(&format!("cannot stat file: {e}")),
-            };
-        }
-    };
-    if !meta.is_file() {
-        return TuneProfileEntryOutcome::Ignored {
-            warning: format_ignore_warning("expected a regular file"),
-        };
-    }
-    if meta.len() > TUNE_PROFILE_MAX_BYTES as u64 {
-        return TuneProfileEntryOutcome::Ignored {
-            warning: format_ignore_warning(&format!(
-                "file size {} exceeds {TUNE_PROFILE_MAX_BYTES} byte limit",
-                meta.len()
-            )),
-        };
-    }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(TUNE_PROFILE_MAX_BYTES));
-    if let Err(e) = file
-        .take((TUNE_PROFILE_MAX_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-    {
-        return TuneProfileEntryOutcome::Ignored {
-            warning: format_ignore_warning(&format!("read error: {e}")),
-        };
-    }
-    if bytes.len() > TUNE_PROFILE_MAX_BYTES {
-        return TuneProfileEntryOutcome::Ignored {
-            warning: format_ignore_warning(&format!(
-                "file size {} exceeds {TUNE_PROFILE_MAX_BYTES} byte limit",
-                bytes.len()
-            )),
-        };
-    }
-    let root = match crate::json::parse_bytes(&bytes) {
-        Ok(j) => j,
-        Err(e) => {
-            return TuneProfileEntryOutcome::Ignored {
-                warning: format_ignore_warning(&format!("invalid JSON: {e:?}")),
-            };
-        }
+    let root = match read_profile_document(file) {
+        Ok(root) => root,
+        Err(reason) => return TuneProfileEntryOutcome::Ignored {
+            warning: format_ignore_warning(&reason),
+        },
     };
     match root.get("schema_version").and_then(Json::as_u64) {
         Some(v) if v == TUNE_PROFILE_SCHEMA_VERSION => {}
@@ -399,6 +359,25 @@ pub fn resolve_tune_profile_entry(
         },
         None => TuneProfileEntryOutcome::Missing,
     }
+}
+
+/// Shared descriptor and size checks for both cache formats.
+pub(super) fn read_profile_document(file: std::fs::File) -> std::result::Result<Json, String> {
+    let meta = file.metadata().map_err(|e| format!("cannot stat file: {e}"))?;
+    if !meta.is_file() {
+        return Err("expected a regular file".into());
+    }
+    let size_error = |len| format!("file size {len} exceeds {TUNE_PROFILE_MAX_BYTES} byte limit");
+    if meta.len() > TUNE_PROFILE_MAX_BYTES as u64 {
+        return Err(size_error(meta.len()));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(TUNE_PROFILE_MAX_BYTES as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("read error: {e}"))?;
+    if bytes.len() > TUNE_PROFILE_MAX_BYTES {
+        return Err(size_error(bytes.len() as u64));
+    }
+    crate::json::parse_bytes(&bytes).map_err(|e| format!("invalid JSON: {e:?}"))
 }
 
 /// Inspect `path` for a matching validated [`T1Thresholds`] entry.
@@ -520,7 +499,7 @@ fn key_mismatch_reason(entry: &Json, key: &TuneProfileKey) -> Option<String> {
     None
 }
 
-fn parse_thresholds(entry: &Json) -> std::result::Result<T1Thresholds, String> {
+pub(super) fn parse_thresholds(entry: &Json) -> std::result::Result<T1Thresholds, String> {
     let obj = entry
         .get("t1_thresholds")
         .filter(|v| v.as_object().is_some())
@@ -556,7 +535,7 @@ fn parse_thresholds(entry: &Json) -> std::result::Result<T1Thresholds, String> {
     Ok(t)
 }
 
-fn parse_serve_knobs(entry: &Json) -> std::result::Result<Option<TunedServeKnobs>, String> {
+pub(super) fn parse_serve_knobs(entry: &Json) -> std::result::Result<Option<TunedServeKnobs>, String> {
     let Some(raw) = entry.get("serve_knobs").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
