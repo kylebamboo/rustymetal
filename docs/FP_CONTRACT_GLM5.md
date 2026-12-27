@@ -160,6 +160,12 @@ in `growth_bytes`. If the first allocation is smaller than the final capacity,
 The overlap counts at most `ceil(512 MiB / new backing bytes)` old stores,
 capped at the number of logical MLA stores.
 
+With `dyadic_sparse` configured, each non-Pass-2 MLA slot without an indexer
+or a share group adds the bucketed packed tree and coefficients to `bytes` and
+145 bytes per token to `bytes_per_token`. The resident metadata estimate starts
+at 80 context rows and uses a 256-row minimum capacity.
+[Sparse MLA metadata estimate](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
+
 Each non-Pass-2 indexer without a share group is counted once, and each populated
 share group is counted once across the schedule. Indexer keys use F32 rows of
 `index_head_dim` elements. With `kpool == 1` their capacity is the next power of

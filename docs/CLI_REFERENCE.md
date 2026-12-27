@@ -394,6 +394,11 @@ rustymetal eval-ppl -m candidate.gguf -f wikitext-2-raw/wiki.test.raw -c 8192 --
 | `tune` | see [§9.9](#99-rustymetal-tune) | Opt-in GPU measurements for a bounded T1 tune profile and a JSONL candidate ledger. |
 | Kernel micro-benches | `bench_flash` (`--tq=N`, `--fast`, `BENCH_HASH=1`) · `bench_attn_stages` · `bench_kv_attention [N,...>=517] [reps=30]` · `bench_matvec` · `bench_qmatvec` · `bench_matmul` · `bench_gguf` · `bench_mla` (`--tq=N`, one MLA attention call, Exact vs Fast) · `bench_muse_decode` · `bench_extent_stream` (`--format q4_k\|q4_0\|mxfp4\|all`, `--dtype bf16\|f16\|f32`, `--epochs`, `--chunks`, `--tokens`, `--hidden`, `--inter`, `--experts`, `--top-k`, `--half-buf-mib`, `--reps`, `--cpu`: `RMSTREAM` v1 streaming, cold-fd `pread == 0`, Stream #4 residency, and T1 `--fast-train` vs T2 `Exact` quantized `dX` throughput) · `bench_matrix` (one model, pp/tg matrix with `--kv-quant` / `--kv-sparse-top-k` / `--[no-]kv-tq4-protect-boundaries`; driven by `scripts/bench_matrix.py`) · `phase1` | Isolated Metal kernel throughput, dispatch-rule verification, and `GPU == CPU` smoke tests (all standalone examples support `-h`/`--help`). |
 
+`bench-long` reports throughput and median wall time from the unprofiled decode steps.
+Its `profiled decode` wall time and `attention` GPU time come from the same final step.
+MLA page sealing is profiled separately as `t1_mla_dyadic_seal` and excluded from
+`attention`.
+
 ---
 
 ## 6. Residual-stream steering (`rustymetal steer` & `rustymetal::steer`)

@@ -90,7 +90,8 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   [Fast sealed-page routing and moments](fp-contract/kvcache.md#fast-sealed-page-routing-and-moments) ·
   [Fast paged quantized attention](FP_CONTRACT_TQ4.md#fast-paged-quantized-attention) ·
   [Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
-  (`Prim::FastMlaAttention` overload with GPU page sealing and dyadic monoid subtraction in `Domain::FastAttn`, `<= 16 KiB` static SRAM)
+  (`Prim::MlaDyadicSeal` and the sparse `Prim::FastMlaAttention` overload in `Domain::FastAttn`,
+  `<= 16 KiB` static threadgroup memory)
 - **Fast dispatch thresholds:** `T1Thresholds` is a validated tuple. A thread-local `T1ThresholdsGuard`
   takes precedence over the atomic process default and restores the prior scope on drop.
   `ExecMode::Exact` uses fixed schedules. Fast decoder serving binds per-model
@@ -538,6 +539,9 @@ covers plane validation and bounded token replay after a protected attention bou
 [Model-forward sparse sealed KV](fp-contract/kvcache.md#model-forward-sparse-sealed-kv), and
 [Checkpoint profile KV calibration](fp-contract/kvcache.md#checkpoint-profile-kv-calibration)
 cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries (`DyadicDeltaMode::{Off, DiagClamped, PhaseSmooth}` + `tau_mass`), `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`, 36 zero-spill pipelines audited by `spillcheck`), model-forward cache integration, and Fast GPU checkpoint calibration KL gates.
+[Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
+covers incremental GPU page sealing, direct reduction of small retained page sets, cache
+materialization at prefill and replay boundaries, and packed-tree memory accounting.
 [Tiered sealed-page spilling](fp-contract/kvcache.md#tiered-sealed-page-spilling-lagrangian-dual-lru--v4-to-v2-down-tiering)
 specifies the initial and reset price for dual LRU and how selected cold faults reduce the
 deferred-read budget. Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.

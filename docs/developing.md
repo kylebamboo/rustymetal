@@ -122,7 +122,7 @@ cargo run --release -p rustymetal-kernels --bin spillcheck -- --paged-sealed  # 
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 
-`spillcheck` exits 1 if reflection reports either register spill flag (`kernelRegisterSpill` or `kernelThreadInvariantRegisterSpill`) on any audited kernel, or if any audited MLA dyadic, paged sealed/dyadic, or contiguous dyadic TQ4 pipeline exceeds `16 KiB` static threadgroup memory.
+`spillcheck` exits 1 if reflection reports either register spill flag (`kernelRegisterSpill` or `kernelThreadInvariantRegisterSpill`) on any audited kernel, or if any audited MLA dyadic, paged sealed/dyadic, or contiguous dyadic TQ4 pipeline exceeds `16 KiB` static threadgroup memory. The MLA audit covers 17 `t1_mla_dyadic_*` and three `t1_mla_page_moments_*` pipelines.
 
 ## Architecture capabilities
 

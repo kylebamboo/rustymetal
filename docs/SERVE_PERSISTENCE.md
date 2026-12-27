@@ -129,10 +129,14 @@ that fingerprint miss the lookup. With a matching fingerprint, hydration still c
 
 For a populated `glm_loop` cache, each DSA slot in the second or later pass must contain
 its own shape-checked MLA latent store. Those slots must omit indexer stores even when
-the cache is empty. Derived page sketches and binary-carry forest metadata for
+the cache is empty.
+[Looped GLM-5.4 cache validation](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla)
+
+For Classic absorbed MLA sparse KV, persistence stores the latent rows and omits
+the derived page sketches, moment tree, and coefficients. An eligible Fast GPU
+forward after restore rebuilds the metadata from the latent rows when it encounters
+a complete page.
 [Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
-are never serialized into the persisted latent cache format (rebuilt lazily on demand after
-restore). [Looped GLM-5.4 cache validation](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla)
 
 For a shared radix trunk, slot saves write the logical trunk and tail rows in token order.
 Disk prompt-cache promotion attaches the receiving scheduler's owner ID before publishing

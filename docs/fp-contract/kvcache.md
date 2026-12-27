@@ -421,15 +421,19 @@ history and preserves the packed host summaries and immutable `gpu_sketches`,
 `--kv-sparse-top-k N` admits a positive block budget on the unquantised Classic MLA
 latent cache (`is_classic_mla`: `DeepSeek2` or `GLM-5` without `deepseek41`,
 `kvcache/tq4/load.rs`). The Fast decode geometry is one KV head, 512 content channels and 64
-rotary channels, with `SINK = 16` exact initial sink rows and `PAGE = 64` rows per middle page
-(`blocks = len.saturating_sub(16) / 64`, `mla/dyadic/mod.rs`). The first 16 rows and the incomplete
-middle-page remainder plus current row are exact. Prefill (`q.shape()[2] != 1`), speculative
-verification (`in_spec_verify`), spec-step capture (`capture_spec_steps`), and multimodal-position
-caches (`has_mm_positions`) use ordinary dense MLA attention. Fast GPU prefill still seals
-full pages as they close. `nn/batch_decode.rs` disables
+rotary channels, with `SINK = 16` exact initial sink rows and `PAGE = 64` rows per middle page.
+At decode, `len` is the prefix length before appending the current query row, so the
+router sees `len.saturating_sub(16) / 64` complete pages. The first 16 rows, incomplete
+middle-page remainder, and current row are exact. The GPU sealer counts complete pages
+in the updated latent view, including a page closed by the current row. That page
+becomes routable on the next decode step. Prefill (`q.shape()[2] != 1`) uses dense
+attention and seals complete pages as they close. Speculative verification (`in_spec_verify`),
+spec-step capture (`capture_spec_steps`), and multimodal-position caches (`has_mm_positions`)
+bypass both sparse attention and page sealing. `nn/batch_decode.rs` disables
 multi-slot fused batched decode on `DeepSeek2`/`GLM-5` when any slot enables `dyadic_sparse`.
-`mla_sparse_step` also uses dense attention when `blocks <= top_k`. The MLA `tq4` and `tq-k8v4`
-load-time bypass preserves the sparse budget and the latent storage dtype. GLM layers with trained
+`mla_sparse_step` also uses dense attention when the routable page count is at most `top_k`.
+The MLA `tq4` and `tq-k8v4` load-time bypass preserves the sparse budget and the latent
+storage dtype. GLM layers with trained
 DSA indexers (`has_trained_dsa_indexer`) or looped two-bank attention (`loop_cfg.is_some()`),
 dynamic NTK RoPE scaling (`Scaling::Dynamic`) on non-`mla_nope` layers, non-`512+64` latent
 geometries, and DeepSeek V4.1 CSA2 (`"deepseek41: CSA2 refuses --kv-sparse-top-k"`) are refused
@@ -448,28 +452,38 @@ channels and 64 inverse-rotated positional channels, plus integer mass and F32
 position mean (4,616 bytes of payload per node, `MOMENT = 1154` 32-bit words). T0 uses
 forward Welford for selected rows in physical order, followed by a monoid remainder,
 or a forward reduction of retained pages under the small-node guard below.
-T1 seals each full page in one threadgroup using the same per-channel Welford order
-and Walsh sketch as T0. Only the rotary pairs are inverse-rotated, once per row at
-seal time. Each page stores 1,152 FP32 moment words plus 16 sketch words. Equal-mass
-siblings merge at each completed binary level with mean `(mu_L + mu_R) / 2` and
-`M2_L + M2_R + (N_child / 2) * (mu_L - mu_R)^2`. The tree and pages stay GPU-resident,
-including when rebuilding derived metadata from a restored prefix. Each packed
-record reserves an additional 1,152 words for an internal node keyed by its
-binary span's midpoint. Memory estimates include the packed records and coefficients.
+`Prim::MlaDyadicSeal` runs `t1_mla_page_moments_{f32,f16,bf16}` in one threadgroup
+per newly complete page and batch row. It visits rows in ascending order, inverse-rotates
+each positional pair and divides by the RoPE attention factor before applying Welford.
+Per channel, `delta = x - mean`, `mean = fma(1 / n, delta, mean)`, and
+`M2 = fma(delta, x - mean, M2)` use the updated mean in the last step. Each record
+has 1,152 F32 leaf moment words, 16 U32 sketch words, and 1,152 F32 internal-node
+moment words (`2,320` words or `9,280` bytes). For a binary span starting at page
+`start`, the internal node occupies the record at `start + pages / 2 - 1`.
+`t1_mla_dyadic_tree_merge` dispatches newly completed levels from shortest to longest.
+For equal-mass siblings it stores `0.5 * (mu_L + mu_R)` and
+`fma(N_child / 2, (mu_L - mu_R)^2, M2_L + M2_R)`. When the evaluator can donate
+the prior tree at the same shape, sealed records stay in place. Otherwise
+`t1_mla_dyadic_tree_copy` copies them into the new tree.
 
-For each dyadic node, query-head tile and 32-channel tile, T1 reduces page means and
-centered M2 across SIMD groups, with weight 64 per page. When the retained page count
-is at most the selected page count and at most 16, both tiers reduce only the retained
-pages to avoid cancellation from subtracting large selected moments. The retained mean
-is `sum(mu_p) / kept` and `M2_K = sum(M2_p + 64 * (mu_p - mu_K)^2)`. Otherwise, if
+For each dyadic node, query-head tile, and 32-channel tile, T1 reduces page means and
+centered M2 with weight 64 per page. Four SIMD groups each visit every fourth page
+of the relevant list and combine partial sums as `(s0 + s1) + (s2 + s3)`. When the
+retained page count is at most the selected page count and at most 16, both tiers
+reduce only the retained pages to avoid cancellation from subtracting large selected
+moments. The retained mean is `sum(mu_p) / kept` and
+`M2_K = sum(M2_p + 64 * (mu_p - mu_K)^2)`. Otherwise, if
 `B` is the full node, `S` the selected rows and `K` the retained rows, T1 computes
 `mu_K = mu_B + (N_S / N_K) * (mu_B - mu_S)` and
 `M2_K = max(0, M2_B - M2_S - (N_B * N_S / N_K) * (mu_B - mu_S)^2)`.
-Non-finite M2 produces a canonical NaN. An empty retained node contributes zero
-mass. T1 and the guarded T0 path compute the retained position from the integer sum
-of retained page indices, splitting its quotient and remainder before converting to
-F32 and adding the fixed within-page midpoint. The content mean also supplies the compressed
-value. The retained mass is exact. Each retained positional mean is rotated at its retained
+After either reduction, finite negative M2 clamps to zero and non-finite M2 becomes
+a canonical NaN. T1 copies the stored moments as-is when no pages are selected in
+a node. An empty retained node contributes zero mass. T1 and the guarded T0 path
+sum the integer offsets of retained pages relative to `start`. With quotient `q`
+and remainder `r` of this sum divided by the retained page count `kept`, the centroid is
+`fma(F32(r) / F32(kept), 64, F32(16 + (start + q) * 64) + 31.5)`.
+The content mean also supplies the compressed value. The retained mass is exact.
+Each retained positional mean is rotated at its retained
 position mean and damped by the Dirichlet factor. The supported middle-page
 count is capped at 65,535 (`MAX_BLOCKS = (1 << 16) - 1`). Rotary frequencies are stored as two F32 parts in
 cycles. Both tiers recover the rounding residual of the high-part product with
@@ -482,10 +496,10 @@ clipped at `[0.0, 8.0]` nats.
 Exact sinks and tail establish the softmax score anchor. A summary's mass
 is its retained count times its exponential score and the rational gate
 `w0 / (w0 + 0.01)`, where `w0 = exp(score - anchor)`. The gate is evaluated in
-ratio form with a branch on the sign of the score difference. The accumulator
-uses a running maximum over scores, so a summary more than 90 nats above the
-anchor remains finite. Selected pages and residual summaries conserve each
-visible row's mass exactly, apart from the score-dependent softmax weighting.
+ratio form with a branch on the sign of the score difference and truncates
+`exp(-gap)` to zero for `gap > 88` nats. The running-maximum merge also exponentiates
+only non-positive score differences. Exact rows and residual summaries account for
+every visible row before applying score-dependent softmax weights.
 
 Sparse decode uses `Prim::FastMlaAttention` (`dv = 512`, `offset = budget`, profiler
 label `t1_mla_dyadic_attn`) and rounds the scale to the query dtype. Its T0 reference
@@ -494,17 +508,41 @@ Supported (query, latent) pairs are (F32, F32), (F32, F16), (F32, BF16), (F16, F
 and (BF16, BF16). T1 uses one split for budgets up to 2, two through 8 and four
 above 8. Non-finite exact scores or values, retained summary values or variances,
 and non-finite accumulated outputs poison the entire query head with canonical
-NaNs in its output dtype. All sparse MLA T1 kernels are registered in
-`Domain::FastAttn`, enforce `staticThreadgroupMemoryLength <= 16 KiB` at dispatch,
-and are audited by `spillcheck` for zero spills. Runtime parameters use the device
-address space. Tree copy and merge, and final attention merge, stage their
+NaNs in its output dtype. All 20 sparse MLA T1 kernels are registered in
+`Domain::FastAttn`. Dispatch enforces `staticThreadgroupMemoryLength <= 16 KiB`,
+and `spillcheck` checks the static memory cap and both Metal register-spill flags
+for the 17 `t1_mla_dyadic_*` and three `t1_mla_page_moments_*` kernels. Runtime
+parameters use the device address space. Tree copy and merge, and final attention merge, stage their
 common parameters once per threadgroup to avoid uniform register spills.
 
-T1 routing is index-exact against the scalar reference. The absolute output
-bounds against T0 are 1e-4 in F32, 1e-3 in F16 and 1e-2 in BF16. With all pages
-selected, sparse attention agrees with dense MLA within 1e-4 in F32 and 1e-3 in
-F16. Cache accounting includes derived metadata, deduplicated by `Arc<Storage>`.
-Persisted latent caches omit derived metadata.
+The routing tests compare selected page IDs exactly with the scalar reference.
+The T1-to-T0 parity tests use maximum absolute error thresholds of 1e-4 in F32,
+1e-3 in F16, and 1e-2 in BF16. Full-selection tests compare sparse and dense MLA
+with thresholds of 1e-4 in F32 and 1e-3 in F16.
+[Parity and reflection tests](../../crates/rustymetal/src/mla/dyadic/tests.rs)
+
+`Prim::MlaDyadicReady` aliases the latent view and makes it depend on a newly
+sealed tree, including during non-absorbed DeepSeek2 prefill. `KvCache::eval_arrays`
+evaluates the latent cache and sparse GPU tree and coefficients together during
+model chunked prefill, cooperative server prefill, reasoning replay, and cache
+checkpoint and rewind operations. Rollback or shortening the cached prefix drops
+derived sparse state. Persisted latent caches omit it, and eligible GPU forwards
+rebuild it on demand from the retained prefix.
+[Seal and decode](../../crates/rustymetal/src/mla/dyadic/mod.rs) ·
+[Cache evaluation](../../crates/rustymetal/src/kvcache/mla_sparse.rs) ·
+[Cooperative prefill](../../crates/rustymetal/src/serve/radix.rs) ·
+[Reasoning replay](../../crates/rustymetal/src/serve/chat/reasoning_replay.rs)
+
+Cache accounting deduplicates derived buffers by `Arc<Storage>`. Runtime estimates
+charge each eligible latent layer 145 bytes per token for packed records. Estimated
+resident metadata is zero below 80 context rows. At 80 rows and above it is
+`bucket(pages * 9,280) + bucket(82 * 4)`, where `pages` is
+`min(65,535, capacity.saturating_sub(16) / 64)`. The metadata capacity uses
+`max(256, rows_at(context))` in DeepSeek2 and `max(256, rows_at(max(context, reserve)))`
+in GLM-5.
+[Metadata estimate](../../crates/rustymetal/src/mla/dyadic/mod.rs) ·
+[DeepSeek2 estimate](../../crates/rustymetal/src/deepseek2.rs) ·
+[GLM-5 estimate](../../crates/rustymetal/src/glm5/kv_estimate.rs)
 
 ### Persisted GLM-5 DSA indexer keys
 
