@@ -541,52 +541,6 @@ static inline float2 t1_q5k_dm_8lane(device const uint* blk, uint j) {
     return float2(float(dd.x) * float(sc), -(float(dd.y) * float(mn)));
 }
 
-// Shared 8-lane-per-super-block verbatim Q5_K row dot (used by dense `gguf_q5k_t1.metal` and MoE
-// `moe_qmv_t1.metal` / `moe_bucket_qmv_t1.metal`): lane `j = lane & 7` owns byte group `4*j..4*j+3`
-// across all 8 sub-blocks (`x[0..7]`, 32 elems/lane), reading `qh` (1 u32) and each `qs` chunk (1 u32)
-// once with full coalescing, sharing the 8 unpacked `(d*sc, -dmin*mn)` pairs across the 8-lane group
-// via `simd_shuffle`, and evaluating `fma(q, d1, -m1)` before `dot` (non-cancelling on zero weights).
-static inline float t1_q5k_row_dot_8lane(
-    device const uint* blk,
-    uint lane,
-    const thread float4 (&x)[8]
-) {
-    const uint j = lane & 7u;
-    const uint base_lane = lane & 24u;
-    const float2 dm = t1_q5k_dm_8lane(blk, j);
-    const uint qh = blk[4u + j];
-    float acc = 0.0f;
-    {
-        const uint qw = blk[12u + j];
-        const float2 dm0 = simd_shuffle(dm, ushort(base_lane | 0u));
-        acc += dot(x[0], fma(float4(as_type<uchar4>((qw & 0x0f0f0f0fu) | ((qh & 0x01010101u) << 4u))), dm0.x, dm0.y));
-        const float2 dm1 = simd_shuffle(dm, ushort(base_lane | 1u));
-        acc += dot(x[1], fma(float4(as_type<uchar4>(((qw >> 4u) & 0x0f0f0f0fu) | ((qh & 0x02020202u) << 3u))), dm1.x, dm1.y));
-    }
-    {
-        const uint qw = blk[20u + j];
-        const float2 dm2 = simd_shuffle(dm, ushort(base_lane | 2u));
-        acc += dot(x[2], fma(float4(as_type<uchar4>((qw & 0x0f0f0f0fu) | ((qh & 0x04040404u) << 2u))), dm2.x, dm2.y));
-        const float2 dm3 = simd_shuffle(dm, ushort(base_lane | 3u));
-        acc += dot(x[3], fma(float4(as_type<uchar4>(((qw >> 4u) & 0x0f0f0f0fu) | ((qh & 0x08080808u) << 1u))), dm3.x, dm3.y));
-    }
-    {
-        const uint qw = blk[28u + j];
-        const float2 dm4 = simd_shuffle(dm, ushort(base_lane | 4u));
-        acc += dot(x[4], fma(float4(as_type<uchar4>((qw & 0x0f0f0f0fu) | (qh & 0x10101010u))), dm4.x, dm4.y));
-        const float2 dm5 = simd_shuffle(dm, ushort(base_lane | 5u));
-        acc += dot(x[5], fma(float4(as_type<uchar4>(((qw >> 4u) & 0x0f0f0f0fu) | ((qh >> 1u) & 0x10101010u))), dm5.x, dm5.y));
-    }
-    {
-        const uint qw = blk[36u + j];
-        const float2 dm6 = simd_shuffle(dm, ushort(base_lane | 6u));
-        acc += dot(x[6], fma(float4(as_type<uchar4>((qw & 0x0f0f0f0fu) | ((qh >> 2u) & 0x10101010u))), dm6.x, dm6.y));
-        const float2 dm7 = simd_shuffle(dm, ushort(base_lane | 7u));
-        acc += dot(x[7], fma(float4(as_type<uchar4>(((qw >> 4u) & 0x0f0f0f0fu) | ((qh >> 3u) & 0x10101010u))), dm7.x, dm7.y));
-    }
-    return acc;
-}
-
 struct T1GgufIQ4XS {
     static constant constexpr uint PER = 8;
     typedef T1GgufAB Meta;
