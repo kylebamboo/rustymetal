@@ -1,5 +1,7 @@
 //! Shared audio request fields and generation admission checks.
 
+#![forbid(unsafe_code)]
+
 use super::embed_parse::HttpErr;
 use crate::audio::{MAX_AUDIO_CLIPS_PER_REQUEST, audio_bytes_from_data_uri, audio_bytes_from_input_audio};
 use crate::json::Json;

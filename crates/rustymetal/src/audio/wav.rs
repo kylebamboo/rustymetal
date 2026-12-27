@@ -428,22 +428,50 @@ pub fn encode_pcm16_wav_16k(pcm: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use metal::test_alloc::{TestAllocator, requested_bytes};
+
+    #[global_allocator]
+    static ALLOCATOR: TestAllocator = TestAllocator;
 
     #[test]
     fn bounded_base64_reserves_the_validated_decoded_length() {
         let mut b64 = "A".repeat(MAX_WAV_BYTES / 3 * 4);
         b64.push_str("A \nA=="); // one byte beyond the complete groups
-        let decoded = decode_bounded_audio_base64(&b64).unwrap();
+        let (decoded, requested) = requested_bytes(|| decode_bounded_audio_base64(&b64));
+        let decoded = decoded.unwrap();
         assert_eq!(decoded.len(), MAX_WAV_BYTES);
         assert_eq!(decoded.capacity(), MAX_WAV_BYTES);
-        drop(decoded);
-
-        b64.push('A'); // padding can appear between digits in the shared decoder
-        assert_eq!(
-            decode_bounded_audio_base64(&b64).unwrap_err().to_string(),
-            "invalid argument: audio: input size 16777217 bytes exceeds limit (16777216 bytes)"
-        );
+        assert_eq!(requested, MAX_WAV_BYTES, "the observer must see the decode buffer");
         assert_eq!(decode_bounded_audio_base64("Y = Q\t=\r\n").unwrap(), b"a");
         assert_eq!(decode_bounded_audio_base64("Y").unwrap_err().to_string(), "invalid argument: Invalid base64 value");
+    }
+
+    #[test]
+    fn audio_preflight_rejections_only_allocate_small_diagnostics() {
+        let over_cap = "A".repeat(MAX_WAV_BYTES / 3 * 4 + 3); // decodes to MAX_WAV_BYTES + 1
+        let size = "invalid argument: audio: input size 16777217 bytes exceeds limit (16777216 bytes)";
+        let bad_format = r#"unsupported: unsupported input_audio format "mp3" (supported: "wav")"#;
+        let remote = "unsupported: remote audio URLs are not supported: send audio as a data: URI (data:audio/wav;base64,...)";
+        let file = "unsupported: file:// audio URLs are not supported: send audio as a data: URI (data:audio/wav;base64,...)";
+        let bad_mime = "invalid argument: unsupported audio URI format: data:audio/mp3;base64 (expected data:audio/wav;base64,...)";
+
+        let assert_small = |(result, bytes): (Result<Vec<u8>>, usize), expected: &str| {
+            assert_eq!(result.unwrap_err().to_string(), expected);
+            // Count all requested bytes, including freed temporaries. The allowance is only
+            // for the diagnostic. Both a lowercase copy and a decode reservation would be MiB.
+            assert!(bytes <= 1024, "{expected}: {bytes} allocation bytes");
+        };
+        assert_small(requested_bytes(|| audio_bytes_from_input_audio(&over_cap, "wav")), size);
+        assert_small(requested_bytes(|| audio_bytes_from_input_audio(&over_cap, "mp3")), bad_format);
+        for (prefix, expected) in [
+            ("data:audio/WAV;BASE64,", size),
+            ("HTTPS://example.invalid/", remote),
+            ("FILE:///tmp/", file),
+            ("data:audio/mp3;base64,", bad_mime),
+        ] {
+            let input = format!("{prefix}{over_cap}");
+            assert_small(requested_bytes(|| audio_bytes_from_data_uri(&input)), expected);
+            assert_small(requested_bytes(|| audio_bytes_from_input_audio(&input, "wav")), expected);
+        }
     }
 }

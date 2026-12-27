@@ -373,7 +373,8 @@ fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&s
     for p in parts {
         let is_img = img_marker.is_some() && is_image_part(p);
         let is_aud = aud_marker.is_some() && is_audio_part(p);
-        if is_img || is_aud || is_text_part(p) {
+        let implicit_text = preserve_cache && p.get("type").and_then(Json::as_str).is_none();
+        if is_img || is_aud || is_text_part(p) || implicit_text {
             let (t, last_media) = group.get_or_insert((String::new(), false));
             if let Some(m) = img_marker.filter(|_| is_img) {
                 t.push_str(m);

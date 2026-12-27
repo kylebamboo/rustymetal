@@ -10,11 +10,11 @@
 //!   `qwen3vl_merger`), `input_audio` == `audio_url` == direct Exact GPU == CPU `0-ULP`, SSE,
 //!   mixed image+audio, turn-2 `cached_tokens` reuse vs divergence, and `slot_save` refusal.
 
+use super::audio_fixture::{build_chat_omni_tokenizer, default_audio_opts, encode_24bit_bmp, encode_f32_wav_16k};
 use crate::audio_encoder::{
-    AudioFixtureOpts, b64_bytes, bits, build_tiny_causal, http_req, write_audio_gguf, write_tiny_vis_gguf,
+    b64_bytes, bits, build_tiny_causal, http_req, write_audio_gguf, write_tiny_vis_gguf,
 };
 use rustymetal::audio::encode_pcm16_wav_16k;
-use rustymetal::gguf::GgmlType;
 use rustymetal::json::{Json, parse};
 use rustymetal::serve::chat::{
     AudioParts, MediaParts, parse_messages, parse_messages_media, parse_messages_multimodal,
@@ -23,114 +23,11 @@ use rustymetal::serve::media::{flatten_media_with_audio, splice_kind};
 use rustymetal::serve::{
     ModelEntryConfig, PreloadedModel, RouterConfig, ServeConfig, ShutdownHandle, serve_router_preloaded, serve_with_listener,
 };
-use rustymetal::tokenizer::Tokenizer;
 use rustymetal::vision::media::{AUDIO_BIT, MEDIA_BIT, NO_AUDIO_PROJECTOR, start_id};
 use rustymetal::{Device, ExecMode};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::mpsc;
-
-const CHAT_OMNI_TOK_JSON: &str = r###"{
-  "version": "1.0",
-  "added_tokens": [
-    { "id": 10, "content": "<|vision_start|>", "special": true },
-    { "id": 11, "content": "<|image_pad|>", "special": true },
-    { "id": 12, "content": "<|vision_end|>", "special": true },
-    { "id": 13, "content": "<|audio_bos|>", "special": true },
-    { "id": 14, "content": "<|AUDIO|>", "special": true },
-    { "id": 15, "content": "<|audio_eos|>", "special": true },
-    { "id": 30, "content": "<|im_start|>", "special": true },
-    { "id": 31, "content": "<|im_end|>", "special": true }
-  ],
-  "normalizer": { "type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true, "strip_accents": true, "lowercase": true },
-  "pre_tokenizer": { "type": "BertPreTokenizer" },
-  "decoder": { "type": "WordPiece", "prefix": "##", "cleanup": true },
-  "model": {
-    "type": "WordPiece",
-    "unk_token": "[UNK]",
-    "continuing_subword_prefix": "##",
-    "max_input_chars_per_word": 100,
-    "vocab": {
-      "[PAD]": 0, "[CLS]": 1, "[SEP]": 2, "[UNK]": 3,
-      "hello": 4, "audio": 5, "world": 6, "user": 7, "assistant": 8, "system": 9,
-      "<|vision_start|>": 10, "<|image_pad|>": 11, "<|vision_end|>": 12,
-      "<|audio_bos|>": 13, "<|AUDIO|>": 14, "<|audio_eos|>": 15,
-      "listen": 16, "describe": 17, "more": 18, "next": 19, "yes": 20, "no": 21,
-      "alpha": 22, "beta": 23, "gamma": 24, "delta": 25, "one": 26, "two": 27, "three": 28, "four": 29,
-      "<|im_start|>": 30, "<|im_end|>": 31
-    }
-  }
-}"###;
-
-pub(super) fn build_chat_omni_tokenizer() -> Tokenizer {
-    Tokenizer::from_json(&parse(CHAT_OMNI_TOK_JSON).unwrap()).unwrap()
-}
-
-pub(super) fn encode_24bit_bmp(w: u32, h: u32) -> Vec<u8> {
-    let row_bytes = (w * 3) as usize;
-    let pad = (4 - (row_bytes % 4)) % 4;
-    let file_size = 54 + (row_bytes + pad) * h as usize;
-    let mut b = Vec::with_capacity(file_size);
-    b.extend_from_slice(b"BM");
-    b.extend_from_slice(&(file_size as u32).to_le_bytes());
-    b.extend_from_slice(&0u32.to_le_bytes());
-    b.extend_from_slice(&54u32.to_le_bytes());
-    b.extend_from_slice(&40u32.to_le_bytes());
-    b.extend_from_slice(&(w as i32).to_le_bytes());
-    b.extend_from_slice(&(h as i32).to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&24u16.to_le_bytes());
-    b.extend_from_slice(&[0u8; 24]);
-    for y in 0..h {
-        for x in 0..w {
-            b.extend_from_slice(&[((x * 17) & 255) as u8, ((y * 23) & 255) as u8, 120]);
-        }
-        b.resize(b.len() + pad, 0);
-    }
-    b
-}
-
-/// Valid RIFF/WAVE header whose IEEE F32 samples are `sample` (e.g. `f32::NAN`):
-/// `plan_wav` succeeds with 0 PCM allocation; `decode_wav_mono_16k` rejects sample 0 as non-finite.
-pub(super) fn encode_f32_wav_16k(n_samples: usize, sample: f32) -> Vec<u8> {
-    let data_bytes = n_samples * 4;
-    let riff_size = 36u32.saturating_add(data_bytes as u32);
-    let mut out = Vec::with_capacity(44 + data_bytes);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float 32-bit
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&16_000u32.to_le_bytes());
-    out.extend_from_slice(&(16_000u32 * 4).to_le_bytes());
-    out.extend_from_slice(&4u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
-    for _ in 0..n_samples {
-        out.extend_from_slice(&sample.to_le_bytes());
-    }
-    out
-}
-
-pub(super) fn default_audio_opts() -> AudioFixtureOpts {
-    AudioFixtureOpts {
-        n_embd: 16,
-        n_head: 2,
-        n_ff: 32,
-        proj_dim: 16,
-        n_window: 100,
-        stack_factor: 2,
-        conv_ty: GgmlType::F32,
-        lin_ty: GgmlType::F32,
-        with_pos_embd: false,
-        with_k_bias: false,
-        mlp_proj: true,
-        use_gelu_erf: true,
-    }
-}
 
 #[test]
 fn chat_audio_parsing() {

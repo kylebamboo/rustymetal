@@ -35,6 +35,7 @@ pub(crate) mod gemma4_safetensors;
 pub(crate) mod tmp_path;
 
 mod audio_encoder;
+mod audio_fixture;
 mod audio_mel;
 mod audio_round1_fixes;
 mod audio_wav_safety;

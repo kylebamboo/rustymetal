@@ -243,11 +243,15 @@ pub(super) fn sample_one(
     step: usize,
     ext: &mut super::logprobs::SampleExt,
 ) -> Result<u32> {
+    #[cfg(test)]
+    let observed = super::http_audio_exact::observe_logits(logits)?;
     let s32 = u32::try_from(step).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
     let key = Key::new(seed).fold_in(s32);
     let biased = ext.biased(logits)?;
     let logits = biased.as_ref().unwrap_or(logits);
     let tok = sample_core(logits, params, sampler, grammar, key, ext)?;
+    #[cfg(test)]
+    super::http_audio_exact::observe_sample(observed, tok);
     ext.record(tok);
     Ok(tok)
 }
@@ -741,7 +745,6 @@ pub(super) fn step_slot(
     act.next_logits = Some(next);
     Ok(false)
 }
-
 pub(super) mod cache;
 pub(crate) use cache::RadixPrefixCache;
 pub(in crate::serve) use cache::default_radix_max_bytes;

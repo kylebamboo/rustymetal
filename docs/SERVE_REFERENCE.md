@@ -163,7 +163,7 @@ the divisor's sign, including signed zero. A zero divisor raises `modulo by zero
   are verified strictly before pixel or PCM decoding starts. The [image decoder limits](VISION.md#image-admission-and-decode-errors) apply
   when the server decodes pixels. Each reusable prefix boundary (`system_prefix_len`, `cache_control`) grows by the extra tokens
   from media whose placeholders occur strictly before it.
-- Without a vision `--mmproj`, an image part gets HTTP 400 `"image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"`. Without an audio `--mmproj` (text-only or vision-only, or on `/api/chat`), an audio part gets HTTP 400 `"audio input is not supported - hint: if this is unexpected, you may need to provide an audio --mmproj"` before base64 decode.
+- Without a vision `--mmproj`, an image part gets HTTP 400 `"image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"`. Without an audio `--mmproj` (text-only or vision-only, or on `/api/chat`), an audio part gets HTTP 400 `"unsupported: audio input is not supported - hint: if this is unexpected, you may need to provide an audio --mmproj"` before base64 decode.
 - Images and audio clips are encoded on the model thread when the request is admitted; each becomes media token
   ids (`AUDIO_BIT = 1 << 29` for audio) derived from the SHA-256 of its bytes, so the prefix cache reuses KV only for the same content in the
   same place, and two different items never share a prefix. Media ids are valid for one server run, so KV
@@ -214,7 +214,9 @@ parsers as `POST /v1/messages`. It returns `{"input_tokens":N}`, including expan
 when images are present. Invalid UTF-8 or JSON (including duplicate keys), empty message content
 arrays, unsupported system or message block types, images without a vision projector, invalid
 `"strict": true` tool schemas, and named tool choices absent from `tools` return HTTP 400 with
-top-level `type: "error"` and `error.type: "invalid_request_error"`.
+top-level `type: "error"` and `error.type: "invalid_request_error"`. Audio is accepted on the
+generation route only. Token counting returns HTTP 400 `"audio input is not supported on
+token-count endpoints"` before audio preparation.
 
 ## Sampling defaults
 
@@ -265,7 +267,9 @@ response. Eligible ChatML continuations with a live KV anchor reuse cached prefi
 Instructions apply to the current request. Unknown or expired response IDs return 404.
 `conversation` and `background: true` return 400.
 
-Both Responses endpoints run the same request preparation. The token count
+Both Responses endpoints share text and image request preparation. Audio is accepted on
+the generation route only. Token counting returns HTTP 400
+`"audio input is not supported on token-count endpoints"` before audio preparation. The token count
 endpoint returns `{"object":"response.input_tokens","input_tokens":N}` with the
 rendered prompt length before generation's context-fit checks. A history
 `function_call` takes string `call_id` and `name` fields and string or object

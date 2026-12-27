@@ -16,5 +16,8 @@ name = "metal"
 
 [dependencies]
 
+[features]
+test-alloc = []
+
 [lints]
 workspace = true

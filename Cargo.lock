@@ -11,6 +11,7 @@ name = "rustymetal"
 version = "0.5.2"
 dependencies = [
  "rustymetal-kernels",
+ "rustymetal-metal",
  "rustymetal-reference",
 ]
 

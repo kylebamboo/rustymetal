@@ -187,30 +187,33 @@ fn audio_cache_breakpoint_survives_jinja_flattening() {
     let tok = Tokenizer::from_json(&crate::json::parse(r###"{
         "pre_tokenizer":{"type":"WhitespaceSplit"},
         "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
-            "vocab":{"[UNK]":0,"user":1,"one":2,"audio":3,"two":4,"three":5,"assistant":6}}
+            "vocab":{"[UNK]":0,"user":1,"one":2,"audio":3,"two":4,"three":5,"assistant":6,"zero":7,"four":8}}
     }"###).unwrap()).unwrap();
     let render = crate::serve::chat::ChatRenderConfig::build(
         &tok, false, true,
         Some("{% for m in messages %}{{ m.role }} {{ m.content }}{% endfor %}{% if add_generation_prompt %} assistant{% endif %}"),
         None,
     ).unwrap();
-    for (text_cache, audio_cache, expected) in [
-        (r#","cache_control":{"type":"ephemeral"}"#, "", 2),
-        ("", r#","cache_control":{"type":"ephemeral"}"#, 3),
+    let ephemeral = r#","cache_control":{"type":"ephemeral"}"#;
+    for (implicit_cache, text_cache, audio_cache, expected) in [
+        (ephemeral, "", "", 2),
+        ("", ephemeral, "", 3),
+        ("", "", ephemeral, 4),
     ] {
         let root = crate::json::parse(&format!(r#"{{"messages":[{{"role":"user","content":[
+            {{"text":"zero"{implicit_cache}}},
             {{"type":"text","text":"one"{text_cache}}},
             {{"type":"input_audio","data":"YQ==","format":"WaV"{audio_cache}}},
-            {{"type":"text","text":"two"}},{{"type":"text","text":"three"}}
+            {{"type":"text","text":"two"}},{{"type":0,"text":"three"}},{{"type":"text","text":"four"}}
         ]}}]}}"#)).unwrap();
         let mut audio = crate::serve::chat::AudioParts { marker: " audio ".into(), files: Vec::new() };
         let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, ToolFamily::Generic, None, Some(&mut audio)).unwrap();
-        assert_eq!(msgs[0].content, "one audio two\nthree");
+        assert_eq!(msgs[0].content, "zero\none audio two\nthree\nfour");
         let flat = crate::serve::media::flatten_media_anthropic_audio(&root, None, &audio.marker);
         let enc = render.encode_anthropic_request(
             &tok, &flat, &msgs, &Json::Array(extras), &[], &ToolChoice::Auto, ToolFamily::Generic, false, history_calls,
         ).unwrap();
-        assert_eq!(enc.tokens, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(enc.tokens, vec![1, 7, 2, 3, 4, 5, 8, 6]);
         assert_eq!(enc.cache_control_prefix_len, Some(expected));
     }
 }

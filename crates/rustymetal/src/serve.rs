@@ -25,6 +25,9 @@ pub use config::{
 mod coordinator;
 mod ctx_shift;
 mod disk_cache;
+#[cfg(test)]
+#[path = "../tests/multimodal/http_audio_apis/exact.rs"]
+mod http_audio_exact;
 pub mod embed;
 pub mod embed_parse;
 pub mod encoder;

@@ -58,6 +58,9 @@ mod posix_consts;
 mod power_thermal;
 #[cfg(target_os = "macos")]
 pub mod sys;
+#[cfg(feature = "test-alloc")]
+#[doc(hidden)]
+pub mod test_alloc;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "sys_linux.rs"]
 pub mod sys;

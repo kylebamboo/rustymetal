@@ -13,6 +13,9 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(test)]
+extern crate self as rustymetal;
+
 pub mod abliterate;
 pub mod alloc;
 mod array;
