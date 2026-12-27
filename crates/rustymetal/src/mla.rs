@@ -520,6 +520,17 @@ impl crate::kvcache::KvCache {
             return Err(Error::InvalidArgument(format!("mla_append: expected H_kv=1, got {h_kv}")));
         }
         let store_dt = self.config().store_dt(z_new.dtype());
+        let existing = self.mla_kv[layer].as_ref();
+        // Persisted default MLA prefixes from before the BF16 fix can still be F32.
+        if let Some(buf) = existing
+            && buf.dtype() != store_dt
+            && !(buf.dtype() == Dtype::F32 && store_dt == Dtype::BF16)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "mla_append: existing latent store dtype {:?} does not match append dtype {store_dt:?}",
+                buf.dtype()
+            )));
+        }
         let z = if z_new.dtype() != store_dt {
             z_new.try_astype(store_dt)?
         } else {
@@ -530,7 +541,6 @@ impl crate::kvcache::KvCache {
         // the reserve hint ([`KvCache::reserve`]) sizes the latent store like the K/V stores
         let want = end.max(self.reserve_hint());
         let target = next_mla_cap(0, want);
-        let existing = self.mla_kv[layer].as_ref();
         let updated = match existing {
             // `Prim::WriteSlice` is CoW-safe at eval time (`eval.rs` checks `donatable(2, 2)`
             // after `KvGraphUndo` drops). Matching `buf.shape()[2] == target` keeps normal decode
@@ -544,7 +554,6 @@ impl crate::kvcache::KvCache {
                 let cap = next_mla_cap(buf.shape()[2], want);
                 let mut parts: Vec<Array> = Vec::with_capacity(3);
                 if off > 0 {
-                    // Persisted default MLA prefixes from before the BF16 fix can still be F32.
                     parts.push(buf.try_slice(2, 0, off)?.try_astype(store_dt)?);
                 }
                 parts.push(z);

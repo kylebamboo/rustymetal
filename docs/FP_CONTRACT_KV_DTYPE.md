@@ -71,9 +71,11 @@ are +0 in the store dtype (bit copies, as in the f32 cache); attention never rea
 MLA uses the same store dtype rule for its combined `c_kv` and `k_rope` latent rows. When a
 cache already holds a legacy F32 prefix, the first BF16 append rounds its active rows and
 rebuilds derived sparse metadata. A failed atomic forward restores the original store and
-its F32 prefix bits. Slot and disk prompt restores targeting BF16 replay saved tokens into
-a fresh cache if any hydrated MLA store is F32, rebuilding every layer's history and
-discarding saved MTP state. Explicit F32 storage keeps its persisted history.
+its F32 prefix bits. Appending to an existing MLA store with any other dtype mismatch
+returns `Error::InvalidArgument` before changing the cache. Slot and disk prompt restores
+targeting BF16 replay saved tokens into a fresh cache if any hydrated MLA store is F32,
+rebuilding every layer's history and discarding saved MTP state. Explicit F32 storage
+keeps its persisted history.
 
 ## Read: exact widening, f32 attention
 

@@ -83,14 +83,14 @@ template <typename QT, typename KVT, ushort EXP>
             *reinterpret_cast<threadgroup uint4*>(kst + fm * 72u + piece * 8u + 32u) = b;
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
-            simdgroup_matrix<KVT, 8, 8> k[8];
-            #pragma unroll
-            for (uint j = 0; j < 8; ++j) simdgroup_load(k[j], kst + j * 8u, 72u);
             simdgroup_float8x8 s0 = zero, s1 = zero;
             #pragma unroll
             for (uint j = 0; j < 8; j += 2) {
-                simdgroup_multiply_accumulate(s0, k[j], qt[j], s0);
-                simdgroup_multiply_accumulate(s1, k[j + 1], qt[j + 1], s1);
+                simdgroup_matrix<KVT, 8, 8> kj;
+                simdgroup_load(kj, kst + j * 8u, 72u);
+                simdgroup_multiply_accumulate(s0, kj, qt[j], s0);
+                simdgroup_load(kj, kst + (j + 1u) * 8u, 72u);
+                simdgroup_multiply_accumulate(s1, kj, qt[j + 1u], s1);
             }
             simdgroup_store(s0, scores[0][group], 8u, ulong2(0, 0), true);
             simdgroup_store(s1, scores[1][group], 8u, ulong2(0, 0), true);
@@ -136,7 +136,9 @@ template <typename QT, typename KVT, ushort EXP>
                         out[j].thread_elements()[0] *= retain;
                         out[j].thread_elements()[1] *= retain;
                     }
-                    simdgroup_multiply_accumulate(out[j], probs, k[j], out[j]);
+                    simdgroup_matrix<KVT, 8, 8> kj;
+                    simdgroup_load(kj, kst + j * 8u, 72u);
+                    simdgroup_multiply_accumulate(out[j], probs, kj, out[j]);
                 }
             }
             // The next QK barrier orders the last probability reads before the next writes.

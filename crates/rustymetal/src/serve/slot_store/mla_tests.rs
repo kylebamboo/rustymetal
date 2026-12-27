@@ -79,6 +79,33 @@ fn chunked_forward_failure_restores_original_f32_mla_prefix() -> Result<()> {
 }
 
 #[test]
+fn chunked_forward_rejects_mismatched_f16_mla_prefix() -> Result<()> {
+    let cfg = KvCacheConfig { prefill_chunk: Some(2), ..Default::default() };
+    for dev in [Device::Cpu, Device::Gpu] {
+        let model = tiny_classic_mla_with_recurrence(dev);
+        let mut f16 = model.new_cache_with(KvCacheConfig { store_dtype: Some(Dtype::F16), ..cfg })?;
+        model.forward(&[1, 3], &mut f16, true)?.eval()?;
+        let mut cache = model.new_cache_with(cfg)?;
+        cache.import_shared_prefix(&f16.export_shared_prefix()?)?;
+        drop(f16);
+        let prefix = mla_prefix(&cache)?;
+        assert_eq!(prefix.dtype(), Dtype::F16);
+        let bits = prefix.to_bits()?;
+        assert_ne!(bits, prefix.try_astype(Dtype::BF16)?.try_astype(Dtype::F16)?.to_bits()?);
+        drop(prefix);
+
+        let err = model.forward(&[5, 7, 9], &mut cache, true).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(msg)
+            if msg == "mla_append: existing latent store dtype F16 does not match append dtype BF16"));
+        assert_eq!(cache.len(), 2);
+        let prefix = mla_prefix(&cache)?;
+        assert_eq!(prefix.dtype(), Dtype::F16);
+        assert_eq!(prefix.to_bits()?, bits);
+    }
+    Ok(())
+}
+
+#[test]
 fn legacy_classic_mla_default_restore_matches_bf16_replay() -> Result<()> {
     let cfg = KvCacheConfig { prefill_chunk: Some(2), ..Default::default() };
     let f32_cfg = KvCacheConfig { store_dtype: Some(Dtype::F32), ..cfg };
