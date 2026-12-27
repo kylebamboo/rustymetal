@@ -86,7 +86,8 @@ when its own limit is absent. Add the shared output after the routed combination
   `exact_logits_from_hidden` entry point always uses Exact projections.
 - **Runtime and KV lifecycle (`deepseek41/mod.rs`, `kvcache/{deepseek41,checkpoint,persist,pool,rewind,shift,shrink,store}.rs`):**
   Refuses multimodal / `image_token_id` inputs, `pad_mask`, residual steering/tapping, poisoned
-  caches, `offset + T > 2^24`, `--kv-window` / `--kv-quant`, `PagedKvPool`, `shrink_to` /
+  caches, `offset + T > 2^24`, `--kv-window` / `--kv-quant` / `--kv-sparse-top-k`
+  (`"deepseek41: CSA2 refuses --kv-sparse-top-k"`), `PagedKvPool`, `shrink_to` /
   `shrink_to_fit`, `--context-shift`, KV persistence (`write_state` / `read_state`), turn-rewind
   checkpoints (`capture_turn_checkpoint` returns `Error::Unsupported`; `restore_checkpoint_into_cache`
   rejects atomically with `RestoreRejectReason::PartialLayerOrShapeMismatch` without mutating cache),

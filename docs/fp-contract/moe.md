@@ -333,3 +333,51 @@ for `ExecMode::Fast` (`T1`) GGUF MoE ops while leaving `ExecMode::Exact` (`T2`),
   - Dual-bucket matches pure-QMV and pure-QMM within `<= 1e-4` (`F32`) / `<= 1e-3` (`F16`) across skewed expert counts
     `m_exp in {0, 1, 3, 4, 6, 8, 17}` and `K = 2880` `MXFP4`, preserving `±0.5 @ |x| = 5e-4` and
     `E8M0 in {0, 1, 127, 240, 241, 254, 255}` (`tests/fast_t1_moe/` and `tests/fast_m5_tensor.rs`).
+
+### Virtual MoE extents & OOB-`NaN`-safe 2-bucket `SplitExperts`
+
+`crates/rustymetal/src/moe/split.rs` and `crates/rustymetal/src/extent/` (`#![forbid(unsafe_code)]`)
+mount virtual sparse MoE expert extensions onto sparse MoE decoders (`gemma4`, `lfm2moe`, `qwen4exp`,
+`deepseek2`, `glm5next`, `nemotron_h_moe`) with zero new Metal shaders and `0-ULP` GPU == CPU parity
+under `ExecMode::Exact`:
+
+- **Homogeneous 1-launch collapse (`combine_experts_many`, `can_collapse_homogeneous`, `GgufWeight::try_concat_experts`):**
+  When `!grad::is_tracing()` and every appended extent shares the exact `[N, K]` dimensions, device,
+  and dense dtype or GGUF format of the Core `Experts` stack (with total virtual experts
+  `E_tot <= MAX_EXPERTS = 4096`), `combine_experts_many` concatenates `[core, extras...]` along
+  axis `0` once into a single resident `Experts::Dense` or `Experts::Gguf` projection so runtime
+  dispatch stays 1-launch with zero extra overhead.
+- **Heterogeneous OOB-`NaN`-safe 2-bucket `SplitExperts` (`Experts::Split`):**
+  Because gathered MoE kernels emit canonical `NaN` (`0x7fc00000`) for out-of-range expert IDs,
+  naive `y_A + y_B` would poison outputs. `SplitExperts` coalesces contiguous runs of homogeneous
+  sibling extents into flat Bucket B (`Split(Core, concat(E1..EM))`) and routes 2-D `idx [T, k]`
+  through a precomputed `[E_tot, 4]` `U32` LUT (`[is_core, is_ext, idx_a, idx_b]`):
+  - `e in 0..E_core` maps to `[1, 0, e, u32::MAX]`,
+  - `e in E_core..E_tot` maps to `[0, 1, u32::MAX, e - E_core]`,
+  - out-of-range `idx >= E_tot` is guarded via `Array::try_where` with `oob = [u32::MAX]` so both
+    `idx_a` and `idx_b` receive `u32::MAX` and emit canonical `NaN`.
+  - Forward evaluates `y_a = eval(core, x, idx_a)` and `y_b = eval(extra, x, idx_b)` (casting `y_b`
+    to `y_a.dtype()` if dtypes differ) and selects `Array::try_where(&is_ext, &y_b, &y_a)` (`0-ULP`
+    bit-identical across GPU and CPU; autograd VJP is refused in Slice 1a:
+    `"SplitExperts autograd VJP is unsupported in Slice 1a (requires Slice 1b custom VJP)"`, and
+    DoRA base-weight norm extraction is refused in `lora/dora.rs`).
+- **2-phase atomic mount, router & sidecar extension (`extent/{format,staging,mount,mount_io}.rs`, `preflight/extent.rs`):**
+  - `.extent.gguf` (`adapter.type = "moe_extent"`, `EXTENT_SCHEMA_VERSION = 1`, `EXTENT_ALIGNMENT = 256`
+    via `GgufWriter::new`, never `new_padded`) validates `extent.id` (`[a-z0-9_-]{1,64}`),
+    `core_fingerprint_sha256`, quant-invariant `core_compat_sha256` (`rustymetal.extent.compat.v1`),
+    duplicate `extent.id` / `doc_sha256` (`rustymetal.extent.doc.v1`), allowlisted `blk.{L}.*.extent.*`
+    tensor names, finite F32 control tensors, `v3_routing n_group` divisibility (`de % n_group == 0`),
+    and sidecar compatibility (`down_exps_scale` / `exp_probs_b` refused if the Core layer lacks them).
+  - `.extent.open/` staging (`STAGING_SCHEMA = "rustymetal.extent.open/1"`) commits atomically on
+    `manifest.json` using `.partial` (`create_new` + `O_NOFOLLOW | O_CLOEXEC` + `0o600` + `sync_all`
+    -> `rename` -> dir `sync_all`), advisory `.lock` (`LOCK_EX | LOCK_NB` writers, `LOCK_SH | LOCK_NB`
+    `--mount-staging` readers via `crates/metal/src/file_lock.rs`), and APFS `clone_file_exclusive`
+    rollback snapshots (streaming copy fallback).
+  - Routers are concatenated into resident `F32 [E_tot, D]` (`extend_router_many`, checked against
+    Metal `maxBufferLength` via `router_wired_bytes`), and optional 1-D `F32` sidecars extend with
+    default fill `1.0` (`down_exps_scale`) or `0.0` (`exp_probs_b`). All validation and buffer
+    construction complete in Phase 1 before Phase 2 mutates `LlamaModel` or `MoeOffloadStore`.
+  - Offloaded Rung 2/3 MoE layers mount sealed `.extent.gguf` files via `VirtualExpertSegment`
+    ([FP_CONTRACT_SSD_OFFLOAD.md](../FP_CONTRACT_SSD_OFFLOAD.md#65-virtual-moe-extent-segments-virtualexpertsegment))
+    and refuse `--mount-staging`. Preflight (`preflight/extent.rs`) checks `core_fds + mounted_extent_fds + staging_fds + 64`
+    against soft `RLIMIT_NOFILE` (`> 80%` warning, `> 100%` refusal).

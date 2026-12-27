@@ -273,3 +273,31 @@ Expert base weights (dense, MLX 4/8-bit, or GGUF), the router (`mlp.gate`), and 
 
 Not supported yet: router training (with load-balancing loss) and full-parameter MoE fine-tuning via
 `FullTrainer`, which refuses any MoE layer (use LoRA + `lora_merge` on dense MoE instead).
+
+## Virtual MoE extents (`--extent`, `--extent-dir`, `--mount-staging`)
+
+Sparse MoE decoders (`gemma4`, `lfm2moe`, `qwen4exp`, `deepseek2`, `glm5next`, `nemotron_h_moe`)
+can mount additional virtual experts onto existing MoE layers in `generate` and single-model `serve`
+without rewriting the base checkpoint (`crates/rustymetal/src/extent/`, `crates/rustymetal/src/moe/split.rs`):
+
+- **Mount order & locking:** `--extent PATH` (repeatable sealed `.extent.gguf` v1 files in CLI
+  order), `--extent-dir DIR` (repeatable directory scanned non-recursively in strict UTF-8 lexical
+  order for `*.extent.gguf`, skipping dotfiles and refusing symlinks/non-regulars), then
+  `--mount-staging DIR` (at most once, acquiring a non-blocking shared `LOCK_SH | LOCK_NB` advisory
+  lock on `.extent.open/.lock`, requiring `--slots 1` on `serve`, and refused on Rung 2/3 offloaded
+  MoE layers).
+- **Resident & offloaded dispatch:** When appended resident extents match the Core layer's exact
+  dense dtype or GGUF format, `combine_experts_many` statically collapses `[Core, E1..EM]` into a
+  single 1-launch `Experts` tensor. Mismatched resident formats coalesce matching sibling extents
+  into Bucket B and run deterministic zero-shader OOB-`NaN`-safe 2-bucket `Experts::Split(SplitExperts)`
+  (`0-ULP` GPU == CPU). Rung 2/3 offloaded MoE layers append sealed `.extent.gguf` files as
+  `VirtualExpertSegment` entries read on demand via `O_NOFOLLOW` `PreadFile`.
+- **Fail-closed Slice 1 boundaries:** Preflight checks `core_fds + mounted_extent_fds + staging_fds + 64`
+  against soft `RLIMIT_NOFILE` (`> 80%` warning, `> 100%` refusal) and checks resident F32 router
+  bytes against Metal `maxBufferLength`. Slice 1 refuses `--adapter`/`--fuse-adapter`/`--lora*`,
+  `--mtp K > 0`, `--mtp-model`, `--models-config`, `-m ALIAS=PATH`, and non-MoE / encoder models,
+  disables auto-MTP, exposes `"extents"` and `"staging_mounted"` in `GET /props`, and folds
+  `;extents=<sha256_16>` into `PersistConfig.model_id`.
+  [MoE extent contract](fp-contract/moe.md#virtual-moe-extents--oob-nan-safe-2-bucket-splitexperts) ·
+  [Offloaded extent segments](FP_CONTRACT_SSD_OFFLOAD.md#65-virtual-moe-extent-segments-virtualexpertsegment) ·
+  [CLI reference](CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)

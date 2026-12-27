@@ -79,7 +79,7 @@ quantisation, KV store dtype, KV window, the model's own sliding window (Mistral
 set), the LoRA adapter config, a digest of the residual
 steering (control vectors; none = no steering), and the model identity (CLI: canonical path +
 size + mtime of the GGUF or of each file of a model directory, plus each startup adapter's with
-its scale, multimodal projector identities, `+mtp:<id>` for an external `--mtp-model` sidecar, and `;loop_passes=N` when `--loop-passes N` / `"loop_passes": N` is configured;
+its scale, multimodal projector identities, `+mtp:<id>` for an external `--mtp-model` sidecar, `;loop_passes=N` when `--loop-passes N` / `"loop_passes": N` is configured, and `;extents=<sha256_16>` when virtual MoE extents or staging are mounted (`extent::extents_fingerprint_tag` over `rustymetal.extent.mount_set.v1`, folded by `serve::extent::fold_extent_identity`);
 the multi-model router sets it the same way per model). Any difference refuses the
 restore (400, naming the differing fields). Files written before the steering digest was added
 no longer match (cache misses).
@@ -123,7 +123,10 @@ that fingerprint miss the lookup. With a matching fingerprint, hydration still c
 
 For a populated `glm_loop` cache, each DSA slot in the second or later pass must contain
 its own shape-checked MLA latent store. Those slots must omit indexer stores even when
-the cache is empty. [Looped GLM-5.4 cache validation](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla)
+the cache is empty. Derived page sketches and binary-carry forest metadata for
+[Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
+are never serialized into the persisted latent cache format (rebuilt lazily on demand after
+restore). [Looped GLM-5.4 cache validation](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla)
 
 For a shared radix trunk, slot saves write the logical trunk and tail rows in token order.
 Disk prompt-cache promotion attaches the receiving scheduler's owner ID before publishing

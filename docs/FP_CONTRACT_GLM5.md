@@ -273,3 +273,10 @@ a mixed decode tick. [WSP format and rounding](FP_CONTRACT_WSP.md#1131-read-only
   (`exit 2`, `precheck_loop_flags_from_path` in `examples/lora_train_support/loop_guard.rs`) and
   post-load (`validate_loop_aux_exit_weight` in `lora/batch.rs`) on GLM 5.4 (only trainable
   Inkling-2 and Nanbeige looped models are accepted).
+- **Classic absorbed MLA sparse KV eligibility (`--kv-sparse-top-k N`):** `validate_mla_sparse`
+  (`kvcache/tq4/load.rs`) refuses `--kv-sparse-top-k` whenever `loop_cfg.is_some()`
+  (`"dyadic sparse MLA does not support looped two-bank attention"`) or
+  `Glm5Extra::has_trained_dsa_indexer()` is true
+  (`"dyadic sparse MLA does not support trained DSA indexer attention"`). Unlooped GLM-5 layers
+  without trained DSA indexers and with `512+64` latent geometry remain eligible on Fast GPU
+  ([Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)).

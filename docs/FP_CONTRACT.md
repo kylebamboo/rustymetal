@@ -83,7 +83,9 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   would launch fewer than 64 threadgroups. Q8's packed entry point caps calls at 15 rows.
   [T1 causal bounds](FP_CONTRACT_FLASH_KV.md#fast-split-k-flashdecoding-bounds) ·
   [Fast paged dense attention](fp-contract/kvcache.md#fast-paged-dense-attention) ·
-  [Fast paged quantized attention](FP_CONTRACT_TQ4.md#fast-paged-quantized-attention)
+  [Fast paged quantized attention](FP_CONTRACT_TQ4.md#fast-paged-quantized-attention) ·
+  [Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
+  (five-input `Prim::FastMlaAttention` overload via 17 `t1_mla_dyadic_*` kernels in `Domain::FastAttn`, `<= 16 KiB` static SRAM)
 - **Fast dispatch thresholds:** `T1Thresholds` is a validated tuple. A thread-local `T1ThresholdsGuard`
   takes precedence over the atomic process default and restores the prior scope on drop.
   `ExecMode::Exact` uses fixed schedules. Fast decoder serving binds per-model
@@ -145,7 +147,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`, `gguf_fp4_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `moe_route_partition_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
-  `flash_decode_t1.metal`, `flash_decode_paged_t1.metal`, `flash_attn_paged_t1.metal`, `flash_attn_paged_wide_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, and the other attention shaders),
+  `flash_decode_t1.metal`, `flash_decode_paged_t1.metal`, `flash_attn_paged_t1.metal`, `flash_attn_paged_wide_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `flash_decode_sealed_tq4_t1.metal`, `flash_decode_dyadic_tq4_t1.metal`, `flash_prefill_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, `mla_dyadic_route_t1.metal`, `mla_dyadic_attn_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|` (or `CompileOptions::metal4_t1()` / `|v4.0-m5-tensor-t1-s8|` for `Domain::FastM5Tensor`),
   and are mechanically barred from T2 sources by
@@ -548,6 +550,7 @@ T5 encoders, bidirectional sliding-window attention, HF tokenizer post-processor
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz WAV decoding and log-mel, `qwen2.5o` Whisper projection, multimodal `inputs_embeds` splicing, zero-KV readout, and `/v1/chat/completions` audio (`input_audio` / `audio_url`, mixed text + image + audio turns, pre-decode placeholder & header-only budget admission, Exact T2 `0-ULP` prefill/greedy decode): [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md), including per-frame vision projection, RIFF chunk bounds, pre-decode context admission, and modality-specific handles in the shared projector cache. NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
 [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) covers MoE placement (including NemoChonk 2-matrix `UpDownOnly` pre-mixer `pread` overlap and budget accounting),
 [expert slot ownership during prefill seeding and decode](FP_CONTRACT_SSD_OFFLOAD.md#62-moeslotdirectory-determinism--two-phase-atomic-rollback),
+[virtual MoE extent segments](FP_CONTRACT_SSD_OFFLOAD.md#65-virtual-moe-extent-segments-virtualexpertsegment) (with resident 1-launch collapse and OOB-`NaN`-safe 2-bucket `SplitExperts` in [fp-contract/moe.md](fp-contract/moe.md#virtual-moe-extents--oob-nan-safe-2-bucket-splitexperts)),
 WSP offload guards (§6), and lookahead eligibility and scoring (§7).
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)

@@ -253,6 +253,32 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
   - `offload: cannot stream {name:?}: {fmt} is not readable verbatim or by single-expert repack`
   - `offload: {name:?} slot offset {byte_offset} is not 4-byte aligned`
 
+### 6.5 Virtual MoE Extent Segments (`VirtualExpertSegment`)
+
+Sealed `.extent.gguf` sidecars mounted via `--extent` / `--extent-dir` onto Rung 2 (`HybridMoePool`)
+or Rung 3 (`SequentialLayerDoubleBuffer`) offloaded MoE layers (`extent/mount.rs`, `extent/mount_io.rs`,
+`moe_store/{layout,decode_exec,eval_node,format_ops,loader,prefill_worker}.rs`) extend each touched
+component's virtual expert ID space without copying weights into resident RAM:
+
+- **Segment addressing (`ComponentSource::resolve_expert`, `moe_store/layout.rs`):** Each appended
+  segment stores `VirtualExpertSegment { expert_start, expert_count, source_id, tensor_data_offset,
+  expert_file_stride_bytes, expert_inner_offset_bytes, spec, raw_dense_dtype, blob }`, backed by an
+  `O_NOFOLLOW | O_CLOEXEC` `PreadFile::from_open_file` (`F_NOCACHE` enabled) handle. Virtual expert
+  IDs resolve in `O(1)` for Core (`e < e_core`) and `O(log M)` binary search over appended extent
+  segments (`e >= e_core`), returning `(blob, source_id, file_offset, local_expert, spec, raw_dense_dtype)`
+  for both decode miss loads (`decode_exec.rs`, `loader.rs`) and prefill worker staging
+  (`prefill_worker.rs`).
+- **Per-expert split `gate_up` coalescing (`format_ops::is_coalesced_split_gate_up_resolved`):**
+  Coalesced single-`pread` `(gate, up)` loading is checked per resolved expert `(g, u)` so Core
+  experts and appended extent segments may independently use fused `ffn_gate_up_exps` or split
+  `ffn_gate_exps` / `ffn_up_exps` layouts within the same offloaded layer.
+- **2-phase atomic registration & refusals:** All offloaded extent batches are pre-validated for
+  arena compatibility (`ComponentSpec::arena_compatible`), `MAX_EXPERTS (4096)` / `u16::MAX` caps,
+  and aligned byte extents via `MoeOffloadStore::validate_layer_extents_batches` in Phase 1 before
+  Phase 2 calls `append_layer_extents_batches` and updates `OffloadedExpert.num_experts`.
+  Mounting live `.extent.open/` staging onto any offloaded MoE layer is refused fail-closed upfront:
+  `extent: REFUSED: --mount-staging is unsupported on Rung 2/3 offloaded MoE layers`.
+
 ## 7. Speculative Cross-Layer MoE Router Lookahead (Slice 3, `moe_store/lookahead*`)
 
 Speculative lookahead during decode (`S = 1..4`) is **strictly side-effect-free** with respect to

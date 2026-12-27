@@ -388,35 +388,43 @@ history and preserves the packed host summaries and immutable `gpu_sketches`,
 ### Classic absorbed MLA sparse KV (T0 reference and T1 decode)
 
 `--kv-sparse-top-k N` admits a positive block budget on the unquantised Classic MLA
-latent cache. The Fast decode geometry is one KV head, 512 content channels and 64
-rotary channels. The first 16 rows and the incomplete middle-page remainder plus
-current row are exact. Prefill and verification use ordinary attention.
-`mla_sparse_step` also uses dense attention when the budget covers all middle pages. The MLA `tq4` and `tq-k8v4` load-time bypass preserves the sparse
-budget and the latent storage dtype. GLM layers with trained DSA indexers or
-looped two-bank attention are ineligible. DeepSeek V4.1 CSA2 retains its own indexing.
+latent cache (`is_classic_mla`: `DeepSeek2` or `GLM-5` without `deepseek41`,
+`kvcache/tq4/load.rs`). The Fast decode geometry is one KV head, 512 content channels and 64
+rotary channels, with `SINK = 16` exact initial sink rows and `PAGE = 64` rows per middle page
+(`blocks = len.saturating_sub(16) / 64`, `mla/dyadic/mod.rs`). The first 16 rows and the incomplete
+middle-page remainder plus current row are exact. Prefill (`q.shape()[2] != 1`), speculative
+verification (`in_spec_verify`), spec-step capture (`capture_spec_steps`), and multimodal-position
+caches (`has_mm_positions`) use ordinary dense MLA attention, and `nn/batch_decode.rs` disables
+multi-slot fused batched decode on `DeepSeek2`/`GLM-5` when any slot enables `dyadic_sparse`.
+`mla_sparse_step` also uses dense attention when `blocks <= top_k`. The MLA `tq4` and `tq-k8v4`
+load-time bypass preserves the sparse budget and the latent storage dtype. GLM layers with trained
+DSA indexers (`has_trained_dsa_indexer`) or looped two-bank attention (`loop_cfg.is_some()`),
+dynamic NTK RoPE scaling (`Scaling::Dynamic`) on non-`mla_nope` layers, non-`512+64` latent
+geometries, and DeepSeek V4.1 CSA2 (`"deepseek41: CSA2 refuses --kv-sparse-top-k"`) are refused
+fail-closed (`kvcache/tq4/load.rs`, `offload/cli/kv_load.rs`).
 
 Only the content mean contributes to the 64-byte page sketch. The signed Walsh
 transform first folds the six within-tile axes and then the three axes across 64-channel
 tiles. A transformed finite value at least zero sets its bit, including `-0.0`.
 A non-finite content input yields an all-zero sketch. Query heads route in
-independent tiles of 8 or 16. A page's score is the largest sign agreement among
-heads in that tile. The descending key is `(matches << 20) | block_id`. Selected pages
-are attended in physical order.
+independent tiles of `16` when `heads >= 64` and `8` otherwise (`mla/dyadic/mod.rs`).
+A page's score is the largest sign agreement among heads in that tile. The descending key is
+`(matches << 20) | block_id`. Selected pages are attended in ascending physical order.
 
 The binary-carry forest keeps F32 means and diagonal M2 of the 512 content
 channels and 64 inverse-rotated positional channels, plus integer mass and F32
-position mean (4,616 bytes of payload per node). The content mean also supplies
+position mean (4,616 bytes of payload per node, `MOMENT = 1154` 32-bit words). The content mean also supplies
 the compressed value. Selected rows are read in ascending physical order and
 their moments are removed from their owning node using inverse Welford. The
 retained mass is exact. Each retained positional mean is rotated at its retained
 position mean and damped by the Dirichlet factor. The supported middle-page
-count is capped at 65,535. Rotary frequencies are stored as two F32 parts in
+count is capped at 65,535 (`MAX_BLOCKS = (1 << 16) - 1`). Rotary frequencies are stored as two F32 parts in
 cycles. Both tiers recover the rounding residual of the high-part product with
 an explicit FMA and reduce the resulting phase before evaluating trigonometry,
 including the Dirichlet numerator at both harmonics. The rotary score variance includes
 the phase dispersion of the mean at the first and second angular harmonics.
 The diagonal content and positional cumulants add half the scaled variance,
-clipped at eight nats.
+clipped at `[0.0, 8.0]` nats.
 
 Exact sinks and tail establish the softmax score anchor. A summary's mass
 is its retained count times its exponential score and the rational gate
@@ -426,17 +434,24 @@ uses a running maximum over scores, so a summary more than 90 nats above the
 anchor remains finite. Selected pages and residual summaries conserve each
 visible row's mass exactly, apart from the score-dependent softmax weighting.
 
-The operator rounds the attention scale to the query dtype. Supported
+The operator uses the five-input `Prim::FastMlaAttention` overload (`dv = 512`, `offset = budget`,
+profiler label `t1_mla_dyadic_attn`) and rounds the attention scale to the query dtype. Supported
 (query, latent) pairs are (F32, F32), (F32, F16), (F32, BF16), (F16, F16)
 and (BF16, BF16). T1 uses one split for budgets up to 2, two through 8
 and four above 8. Non-finite exact scores or values, retained summary
 values or variances, and non-finite accumulated outputs poison the entire
-query head with canonical NaNs in its output dtype.
+query head with canonical NaNs in its output dtype. All 17 T1 kernels across
+`mla_dyadic_route_t1.metal` and `mla_dyadic_attn_t1.metal` (`t1_mla_dyadic_route_{f32,f16,bf16}_h{8,16}`,
+`t1_mla_dyadic_moments_{f32,f16,bf16}`, `t1_mla_dyadic_attn_{f32,f16,bf16,f32_f16,f32_bf16}`,
+`t1_mla_dyadic_merge_{f32,f16,bf16}`) are registered in `Domain::FastAttn`, enforce
+`staticThreadgroupMemoryLength <= 16 KiB` at dispatch (`mla/dyadic/ops.rs`), and are audited by
+`spillcheck` for `0` spills (`971` decode pipelines total / `969` without `simdgroup_bf16`).
 
 T1 routing is index-exact against the scalar reference. The absolute output
 bounds against T0 are 1e-4 in F32, 1e-3 in F16 and 1e-2 in BF16. With all pages selected, the direct five-input sparse operator agrees with
-dense MLA within 1e-4 in F32 and 1e-3 in F16. Derived page and
-forest metadata are absent from the persisted latent cache format.
+dense MLA within 1e-4 in F32 and 1e-3 in F16. Uploaded GPU `[sketches, forest, coeff]` arrays are
+counted in `KvCache::add_unique_bytes` (`kvcache/accounting.rs`, deduplicated by `Arc<Storage>`).
+Derived page and forest metadata are absent from the persisted latent cache format.
 
 ### Persisted GLM-5 DSA indexer keys
 

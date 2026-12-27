@@ -194,8 +194,10 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
      append a trailing dimension of size `1`. Any bias is unscaled and cast to `target_dtype` when requested.
    - Because row L2 normalization erases pre-merge row magnitudes `||W_i||_2`, DoRA `merge_into` is
      mathematically non-invertible. There is no unmerge API.
-   - Extracting a DoRA base from `Experts::Offloaded` fails closed (`from_experts_slice`):
-     `offload: DoRA base-weight norm unsupported on Rung 2/3 MoE offload; use --offload none|engram`.
+   - Extracting a DoRA base from `Experts::Offloaded` or `Experts::Split` fails closed
+     (`from_experts_slice`, `lora/dora.rs`):
+     `offload: DoRA base-weight norm unsupported on Rung 2/3 MoE offload; use --offload none|engram`
+     and `DoRA base-weight norm is unsupported on split-bucket MoE extents`.
 
 ---
 
