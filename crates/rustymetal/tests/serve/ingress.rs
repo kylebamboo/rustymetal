@@ -537,3 +537,104 @@ fn clean_shutdown_unblocks_blocking_accept_and_idle_clients_promptly() {
     join_within(rjh, Duration::from_secs(2), "router blocking accept shutdown");
     assert!(t1.elapsed() < Duration::from_secs(1), "router shutdown took {:?} (expected < 1s)", t1.elapsed());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn router_cancels_prefilling_completion_on_client_disconnect() {
+    use rustymetal::ExecMode;
+    use std::net::Shutdown;
+
+    struct StopRouter(RouterShutdownHandle);
+    impl Drop for StopRouter {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (ready_tx, ready) = mpsc::channel();
+    let wait = Duration::from_secs(10);
+    let prompt = "x".repeat(400);
+    let prompt_len = prompt.len();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut cfg = ModelEntryConfig::from_serve(
+                "disconnect",
+                None,
+                ServeConfig {
+                    slots: 1,
+                    ctx_size: 512,
+                    prefill_chunk: 16,
+                    paged_kv: true,
+                    ..ServeConfig::default()
+                },
+            );
+            cfg.device = Device::Cpu;
+            cfg.exec_mode = ExecMode::Exact;
+            let fixture = PreloadedModel {
+                cfg,
+                model: crate::paged_kv::build_model(Device::Cpu),
+                draft: None,
+                tok: crate::paged_kv::build_tokenizer(),
+            };
+            serve_router_preloaded(
+                listener,
+                RouterConfig::default(),
+                vec![fixture],
+                vec![],
+                Some(ready_tx),
+            )
+            .unwrap()
+            .1
+            .unwrap();
+        });
+        let router = StopRouter(ready.recv_timeout(wait).unwrap());
+        let model = router.0.router().get_handle("disconnect").unwrap();
+        let sched = model.loaded().unwrap().sched;
+        let (paused_tx, paused) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let pause_once = Mutex::new(Some(resume_rx));
+        // The scheduler's wake hook holds the router, which owns this step hook.
+        let hook_sched = Arc::downgrade(&sched);
+        router.0.router().set_step_hook(Arc::new(move |_| {
+            let Some(hook_sched) = hook_sched.upgrade() else { return };
+            let slot = &hook_sched.slot_snapshots()[0];
+            if slot.is_processing
+                && (1..prompt_len).contains(&slot.n_past)
+                && let Some(resume_rx) = pause_once.lock().unwrap().take()
+                && paused_tx.send(()).is_ok()
+            {
+                let _ = resume_rx.recv_timeout(wait);
+            }
+        }));
+
+        let mut socket = TcpStream::connect(router.0.local_addr()).unwrap();
+        let body = format!(
+            r#"{{"prompt":"{prompt}","max_tokens":8,"temperature":0,"stream":false,"cache_prompt":false}}"#
+        );
+        write!(
+            socket,
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        paused.recv_timeout(wait).unwrap();
+        socket.shutdown(Shutdown::Both).unwrap();
+        drop(socket);
+
+        // Leave the coordinator paused while the independent EOF watcher can observe the close.
+        std::thread::sleep(Duration::from_millis(100));
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + wait;
+        while sched.slot_snapshots()[0].is_processing {
+            assert!(Instant::now() < deadline, "disconnected slot did not drain");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let metrics = model.metrics_snapshot().2;
+        assert_eq!(
+            metrics.requests_completed, 0,
+            "router finished generation for a client that disconnected during prefill ({} tokens generated)",
+            metrics.predicted_tokens
+        );
+    });
+}

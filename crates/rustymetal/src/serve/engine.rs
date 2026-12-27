@@ -331,6 +331,33 @@ impl SharedScheduler {
         exec_mode: crate::ExecMode,
         chat_render: Arc<ChatRenderConfig>,
     ) -> Arc<Self> {
+        Self::new_with_watcher(
+            alias,
+            ctx_size,
+            num_slots,
+            default_max_tokens,
+            reasoning_split,
+            api_key,
+            is_qwen4,
+            exec_mode,
+            chat_render,
+            DisconnectWatcher::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_watcher(
+        alias: String,
+        ctx_size: usize,
+        num_slots: usize,
+        default_max_tokens: usize,
+        reasoning_split: bool,
+        api_key: Option<String>,
+        is_qwen4: bool,
+        exec_mode: crate::ExecMode,
+        chat_render: Arc<ChatRenderConfig>,
+        watcher: Option<Arc<DisconnectWatcher>>,
+    ) -> Arc<Self> {
         let slots = (0..num_slots).map(|id| AtomicSlotStatus::new(id, ctx_size)).collect();
         Arc::new(SharedScheduler {
             inner: Mutex::new(QueueInner {
@@ -344,7 +371,7 @@ impl SharedScheduler {
             }),
             cv: Condvar::new(),
             slots,
-            watcher: DisconnectWatcher::new(),
+            watcher,
             next_req_id: AtomicU64::new(1),
             max_queue_depth: AtomicUsize::new(0),
             wake_hook: std::sync::OnceLock::new(),

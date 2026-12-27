@@ -5,6 +5,7 @@ use super::engine::SharedScheduler;
 use super::lora_set::load_bank_entries;
 use super::router::{LoadedBundle, ModelEntryConfig};
 use super::spec::check_draft_arch;
+use super::watcher::DisconnectWatcher;
 use crate::kvcache::{KvCacheConfig, KvUse};
 use crate::nn::{Config, LlamaModel};
 use crate::preflight::autotune::{AppliedServeTuneEntry, KvChoice, ModelByteInventory, resolve_checkpoint_tune_profile, solve_auto_kv};
@@ -397,6 +398,7 @@ pub(crate) fn load_model_bundle(
     api_key: Option<String>,
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
+    watcher: Option<Arc<DisconnectWatcher>>,
 ) -> Result<LoadedBundle> {
     cfg.validate_draft_startup()?;
     cfg.validate_loop_passes_startup()?;
@@ -470,14 +472,8 @@ pub(crate) fn load_model_bundle(
         None => None,
     };
     build_loaded_bundle_with_wsp(
-        cfg,
-        model,
-        draft,
-        (tok, mmproj_bytes),
-        mounted_wsp,
-        api_key,
-        metrics_enabled,
-        wake_hook,
+        cfg, model, draft, (tok, mmproj_bytes), mounted_wsp,
+        api_key, metrics_enabled, wake_hook, watcher,
     )
 }
 
@@ -541,6 +537,7 @@ fn persist_for(
 }
 
 /// Build a [`LoadedBundle`] from an already-loaded [`LlamaModel`] + [`Tokenizer`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_loaded_bundle(
     cfg: &ModelEntryConfig,
     model: LlamaModel,
@@ -549,9 +546,12 @@ pub(crate) fn build_loaded_bundle(
     api_key: Option<String>,
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
+    watcher: Option<Arc<DisconnectWatcher>>,
 ) -> Result<LoadedBundle> {
     let mounted = super::wsp_mount::MountedWspPatch { overlay: None, lowrank_tag: None };
-    build_loaded_bundle_with_wsp(cfg, model, draft, (tok, mmproj_bytes), mounted, api_key, metrics_enabled, wake_hook)
+    build_loaded_bundle_with_wsp(
+        cfg, model, draft, (tok, mmproj_bytes), mounted, api_key, metrics_enabled, wake_hook, watcher,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -565,6 +565,7 @@ fn build_loaded_bundle_with_wsp(
     api_key: Option<String>,
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
+    watcher: Option<Arc<DisconnectWatcher>>,
 ) -> Result<LoadedBundle> {
     cfg.serve.validate()?;
     let mut serve_config = cfg.serve.clone();
@@ -609,7 +610,7 @@ fn build_loaded_bundle_with_wsp(
     }
     let is_qwen4 = model.qwen4.is_some();
     let chat_render = Arc::new(cfg.serve.build_chat_render(&tok, is_qwen4)?);
-    let sched = SharedScheduler::new(
+    let sched = SharedScheduler::new_with_watcher(
         cfg.alias.clone(),
         cfg.serve.ctx_size,
         effective_slots,
@@ -619,6 +620,7 @@ fn build_loaded_bundle_with_wsp(
         is_qwen4,
         model.exec_mode,
         chat_render,
+        watcher,
     );
     sched.set_embeddings_only(cfg.serve.embeddings_only);
     sched.set_paged_kv(cfg.serve.paged_kv);

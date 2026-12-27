@@ -98,13 +98,21 @@ fn router_load_keeps_slots_kv_t1_and_attention_from_admission_snapshot() -> Resu
     // The fixture's 16-wide heads cannot build a Q8 draft cache (minimum group width is 32).
     let mut target_only = cfg.clone();
     target_only.draft_path = None;
-    let loaded = load_model_bundle(&target_only, snapshot.clone(), None, false, Arc::new(|| {}))?;
+    let loaded = load_model_bundle(&target_only, snapshot.clone(), None, false, Arc::new(|| {}), None)?;
+    assert!(loaded.sched.watcher().is_none());
     assert_eq!(loaded.sched.slot_snapshots().len(), 2);
     assert_eq!(loaded.kv_config.quant, Some(KvQuant::Q8));
     assert_eq!(loaded.serve_config.t1_thresholds.t1_gemm_min_m, 12);
     assert_eq!(loaded.model.attn_impl, crate::AttnImpl::Flash);
+
+    let watcher = DisconnectWatcher::new().ok_or_else(|| Error::Io("missing test disconnect watcher".into()))?;
+    let watched = load_model_bundle(
+        &target_only, snapshot.clone(), None, false, Arc::new(|| {}), Some(Arc::clone(&watcher)),
+    )?;
+    assert!(watched.sched.watcher().is_some_and(|actual| Arc::ptr_eq(&watcher, &actual)));
+
     cfg.serve.kv_config = f16;
-    let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}))?;
+    let loaded = load_model_bundle(&cfg, snapshot, None, false, Arc::new(|| {}), None)?;
     assert_eq!(loaded.draft.as_ref().map(|draft| draft.attn_impl), Some(crate::AttnImpl::Flash));
     Ok(())
 }

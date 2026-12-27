@@ -546,7 +546,9 @@ impl Router {
 
         // 4. Load model off the GPU coordinator thread, then hand off for EngineState attachment.
         let wake = self.wake_hook();
-        let bundle = match super::loader::load_model_bundle(&target.cfg, tune, self.cfg.api_key.clone(), self.cfg.metrics, wake) {
+        let bundle = match super::loader::load_model_bundle(
+            &target.cfg, tune, self.cfg.api_key.clone(), self.cfg.metrics, wake, self.watcher(),
+        ) {
             Ok(b) => b,
             Err(e) => {
                 target.cancel_attach(ticket, format!("load failed: {e}"));

@@ -71,7 +71,9 @@ pub fn serve_router_with_listener(
                 router.memory_budget_bytes as f64 / (1u64 << 30) as f64,
             )));
         }
-        let bundle = loader::load_model_bundle(&h.cfg, tune, router.cfg.api_key.clone(), router.cfg.metrics, router.wake_hook())?;
+        let bundle = loader::load_model_bundle(
+            &h.cfg, tune, router.cfg.api_key.clone(), router.cfg.metrics, router.wake_hook(), router.watcher(),
+        )?;
         used = used.saturating_add(bundle.memory_bytes);
         initial.push((h.alias().to_string(), bundle));
     }
@@ -104,6 +106,7 @@ pub fn serve_router_preloaded(
             router.cfg.api_key.clone(),
             router.cfg.metrics,
             router.wake_hook(),
+            router.watcher(),
         )?;
         initial.push((alias, bundle));
     }
