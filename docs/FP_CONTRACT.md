@@ -115,13 +115,22 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   matvec and split-K paths have their own gates.
 
   For eligible GGUF dispatch, the GEMM predicate is `M >= t1_gemm_min_m || M > 7`.
-  The explicit [tuning command](SERVE_TUNING.md#generating-a-tune-profile) includes a
-  six-token prefill and considers `t1_gemm_min_m` values `5` and `8` for GGUF.
-  It compares each candidate with the current configuration in matched A–B–A triplets.
-  Both primary throughput ratios must have 2.5th-percentile bootstrap bounds strictly
-  above 1.0, with secondary geometric mean ratios at least 0.97 against both controls.
-  Held-out triplets and quality gates precede promotion. The first greedy divergence is
-  gated at an inclusive 0.025 nats using the T0 host-`f64` log-probability gap on baseline logits.
+  By default, the explicit [tuning command](SERVE_TUNING.md#generating-a-tune-profile)
+  runs bounded Fast GPU checkpoint calibration (`UnifiedProfileStore`, `schema_version: 1`
+  under `$XDG_CACHE_HOME/rustymetal/profiles/<fingerprint>.json`): a `60 ms` schedule probe
+  across up to 4 unique shapes per lever (`> 10%` separation over `t1_moe_mm_min_rows`
+  `4` vs `32`, `t1_gemm_min_m` `5` vs `16` at `M = 6` GGUF / `M = 8` dense, and
+  `t1_gemm_mm64_min_m` / `t1_gguf_act_mm64_min_rows` `24` vs `64` at `M = 32`) followed by
+  [checkpoint profile KV calibration](fp-contract/kvcache.md#checkpoint-profile-kv-calibration).
+  With legacy flags (`--out`, `--ledger`, `--steps`, `--long-ctx`, `--triplets`, `--seed`,
+  `--ctx`, `--ctx-size`, or `--profile`), it runs the legacy A–B–A hill-climber writing
+  schema-v2 `tune_profile.json`, including a six-token prefill and `t1_gemm_min_m`
+  values `5` and `8` for GGUF:
+  each candidate is compared with the current configuration in matched A–B–A triplets where
+  both primary throughput ratios have 2.5th-percentile bootstrap bounds strictly
+  above 1.0, secondary geometric mean ratios are at least 0.97 against both controls,
+  and held-out triplets plus quality gates precede promotion (first greedy divergence
+  gated at an inclusive 0.025 nats using the T0 host-`f64` log-probability gap on baseline logits).
 - **Fast Q4_K decode:** Single-token decode (dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal`) uses the 8-lanes/SB
   (`sb = lane >> 3; sb += 4u`) localized per-super-block regrouped sequence
   (`d*(sc0*dot_lo + sc1*dot_hi) - dmin*(m0*x_sum_lo + m1*x_sum_hi)` in `f32`, pairwise 16-elem dots/sums,
@@ -521,9 +530,10 @@ covers plane validation and bounded token replay after a protected attention bou
 [Persisted GLM-5 DSA indexer keys](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys) covers the `kpool == 1` layout and hydration checks.
 [GLM-5.4 looped KV storage and Two-Bank Sparse MLA](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla) covers logical slots, bank ordering, and the query-chunk sizing target.
 [Dyadic-Welford sparse sealed KV (T0 reference)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t0-reference),
-[Dyadic-Welford sparse sealed KV (T1 Metal decode)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode), and
-[Model-forward sparse sealed KV](fp-contract/kvcache.md#model-forward-sparse-sealed-kv)
-cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries (`DyadicDeltaMode::{Off, DiagClamped, PhaseSmooth}` + `tau_mass`), `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`), and model-forward cache integration.
+[Dyadic-Welford sparse sealed KV (T1 Metal decode)](fp-contract/kvcache.md#dyadic-welford-sparse-sealed-kv-t1-metal-decode),
+[Model-forward sparse sealed KV](fp-contract/kvcache.md#model-forward-sparse-sealed-kv), and
+[Checkpoint profile KV calibration](fp-contract/kvcache.md#checkpoint-profile-kv-calibration)
+cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries (`DyadicDeltaMode::{Off, DiagClamped, PhaseSmooth}` + `tau_mass`), `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`, 36 zero-spill pipelines audited by `spillcheck`), model-forward cache integration, and Fast GPU checkpoint calibration KL gates.
 Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)

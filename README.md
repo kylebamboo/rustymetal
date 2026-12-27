@@ -204,10 +204,8 @@ rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-d
 ### Dual-Mode Execution (`Fast / T1` default vs `--exact` / `--t2`)
 
 Fast single-model and router decoder serving, Fast `generate`, and Fast `bench` timing can load T1 dispatch thresholds (and, for `serve`/`generate`, compatible settings including attention) from a [matched schema-v2 tune profile](docs/SERVE_TUNING.md#tier-t1-tune-profile). Explicit settings take precedence.
-The `tune` command uses [header-only memory sizing](docs/SERVE_TUNING.md#header-only-memory-sizing-api)
-to seed the measured search, which includes a 2,048-token prefill chunk setting.
 Use `serve --no-tune-profile` or the router model field `"no_tune_profile": true` to use static T1 thresholds and skip cached serving settings.
-Generate a profile with the opt-in [`rustymetal tune` command](docs/CLI_REFERENCE.md#99-rustymetal-tune), which measures Fast-tier schedules.
+Run [`rustymetal tune`](docs/CLI_REFERENCE.md#99-rustymetal-tune) to calibrate and cache a per-checkpoint Fast GPU profile under `$XDG_CACHE_HOME/rustymetal/profiles/<fingerprint>.json` (or pass `--out` / legacy flags to run the [header-only roofline](docs/SERVE_TUNING.md#header-only-memory-sizing-api)-seeded A–B–A hill-climber into `tune_profile.json`).
 
 Production inference CLIs (`serve`, `generate`, `bench-*`, `eval-ppl`, `long-context`) default to **`ExecMode::Fast`** (Apple Silicon `simdgroup_matrix` 8×8 dense/GGUF/MoE/Flash-Attention prefill kernels isolated under `crates/kernels/src/msl/fast/`, plus an Apple10/M5 Metal 4.0 `mpp::tensor_ops::matmul2d` T1 backend in `Domain::FastM5Tensor` for eligible dense, GGUF, and FP4/ternary MoE GEMMs). Pass **`--exact`** or **`--t2`** (identical code path) for `0-ULP` `GPU == CPU` bit-identity (`2–3×` slower on GEMM-heavy prefill). Library APIs, training (`lora-train`, `dpo-train`, `draft-train`, `full-train`, `imatrix`), autodiff, and all 95+ T2 tests remain **`ExecMode::Exact`** by default.
 

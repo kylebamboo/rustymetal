@@ -88,15 +88,74 @@ model cache and is skipped with positive MTP, an external draft, or latent KV by
 
 ### Generating a tune profile
 
-Run `rustymetal tune --model PATH` explicitly to measure candidates. Start with
+Run `rustymetal tune --model PATH` to calibrate or inspect a Fast GPU profile. Start with
 `--dry-run` to see the header-derived candidate count and destination before loading
 weights. See the [tune flags](CLI_REFERENCE.md#99-rustymetal-tune).
 
-`tune` measures Fast-tier schedules. It exits with status `2` for `--exact`,
-`--t2`, or `--cpu` because the T2 schedule is fixed. With `--no-tune-profile`,
-it prints a note on stderr, resets the active thresholds to the static T1
-defaults, and continues with the dry run or live tuning. The live run still
-writes its results and preserves other valid entries when updating the output profile.
+`tune` measures Fast-tier schedules and exits with status `2` for `--exact`, `--t2`, or
+`--cpu` because the T2 schedule is fixed.
+
+#### Default mode: bounded per-checkpoint calibration (`profiles/<fingerprint>.json`)
+
+Running `rustymetal tune --model PATH` without legacy hill-climber flags runs bounded
+Fast GPU checkpoint calibration (`preflight::autotune::calibrate`, `UnifiedProfileStore`)
+and caches one `schema_version: 1` JSON profile (4 MiB limit) per checkpoint fingerprint at
+`$XDG_CACHE_HOME/rustymetal/profiles/<fingerprint>.json` (fallback
+`$HOME/.cache/rustymetal/profiles/<fingerprint>.json`).
+
+- **Zero-I/O escape hatches:** `--no-tune-profile` or `--no-autotune` (without `--dry-run`
+  or legacy flags) resets active T1 thresholds and returns silently with zero config
+  resolution, filesystem access, or model load.
+- **Checkpoint fingerprint (`compute_checkpoint_fingerprint`):** hashes the schema version
+  (`1`), `gpu_device_signature` (`{gpu};{gpu_cores};{wired_ram_bucket_gib};{kern.osversion}`),
+  `rustymetal_git_sha`, format (`GGUF` or `SafeTensors`), `config.json` (`<= 16 MiB` for
+  SafeTensors), shard count and logical shard order, each shard's file length and raw header
+  bytes (capped at `64 MiB` per GGUF shard so large alignment padding is bounded), and two
+  `4 KiB` `pread` samples from the first and last nonempty weight tensors (`.weight` or rank
+  `>= 2`, falling back to the first/last nonempty tensor). The weight payload between the
+  two sampled windows is never scanned.
+- **Cache hit before load:** Without `--recalibrate`, a valid matching file prints
+  `profile: hit <path> (kv=<tq4|none>, calibrated in <ms> ms)` on stderr (and the JSON
+  document on stdout with `--json`) without loading model weights. Corrupt or mismatched
+  files emit `profile: ignoring <path> (<reason>)` and fall through to calibration.
+  Before loading weights on a miss or `--recalibrate`, the store verifies that every
+  existing ancestor of the cache directory is a real directory and that any existing target
+  is a regular file (refusing symlinks and special files).
+- **Bounded GPU probes (`calibrate_checkpoint`):**
+  1. **Schedule timing (`probe_schedules`, `60 ms` total wall-clock budget):** tests up to
+     4 unique `(format, n, k)` weight shapes per lever (`m * k <= 2^20`, skipping MLX
+     `Linear::Quantized`) after one warmup per alternative, promoting a threshold from
+     `T1Thresholds::DEFAULT` only when one side is strictly faster by `> 10%`:
+     `t1_moe_mm_min_rows` (`4` vs `32` at `max(ceil(E / 4), 12)` rows for `1..=124` experts,
+     recording `moe_crossover`), `t1_gemm_min_m` (`5` vs `16` at `M = 6` for GGUF / `M = 8`
+     for dense), `t1_gemm_mm64_min_m` (`24` vs `64` at `M = 32`), and
+     `t1_gguf_act_mm64_min_rows` (`24` vs `64` at `M = 32` on fused equal-split GGUF
+     `gate_up`).
+  2. **KV codec calibration:** under a scoped `T1ThresholdsGuard`, primes 16 unquantised
+     sinks, prefills three 64-token blocks (`REQUIRED_CONTEXT = 224`), and runs 16
+     single-token decode steps along the unquantised arm's greedy trajectory, gating
+     `SealedTq4` and then `PhaseSmooth` sparse routing (at local `SPARSE_TOP_K = 1`, not
+     persisted as `kv_sparse_top_k`) at host T0 `f64` `KL(P_unquantised || Q_candidate)`
+     mean `<= 0.025` nats and max single-step `<= 0.05` nats. See the
+     [checkpoint profile KV calibration contract](fp-contract/kvcache.md#checkpoint-profile-kv-calibration).
+- **Atomic persistence & precedence helper:** writes to a `0600` `O_NOFOLLOW` `create_new`
+  temp file inside a `0700` directory, `sync_all()`s file and directory, checks `(dev, ino)`
+  stability on both directory and staged file before `rename`, and prints
+  `profile: calibrated in <ms> ms -> saved <path>` on stderr. The library helper
+  `apply_unified_profile_overrides` merges a `UnifiedProfile` with explicit CLI flags so
+  explicit flags always win and changing `kv_quant` or disabling `kv_sparse_top_k` clears
+  cached dependent sparse settings. (`serve`, `generate`, and `bench` startup currently
+  continue to read schema-v2 `tune_profile.json` via `resolve_checkpoint_tune_profile`.)
+
+#### Legacy mode: A–B–A hill-climber (`tune_profile.json`)
+
+Passing any of `--out`, `--ledger`, `--steps`, `--long-ctx`, `--triplets`, `--seed`,
+`--ctx`, `--ctx-size`, or `--profile` selects the legacy coordinate hill-climber writing
+schema-v2 `tune_profile.json` and `ledger.jsonl` (incompatible with `--recalibrate`, exit
+`2`). With `--no-tune-profile` or `--no-autotune`, it prints a note on stderr, resets the
+active thresholds to the static T1 defaults, and continues with the dry run or live tuning.
+The live run still writes its results and preserves other valid entries when updating the
+output profile.
 
 The live evaluator tries one knob change at a time against the current configuration.
 It starts with slots, then tries speculative depth, pruned draft head, attention,
@@ -231,8 +290,10 @@ caller-supplied or device-tier bandwidth. If no bucket qualifies under the laten
 ceiling, the solver returns the memory-fitting minimum of 64.
 
 `rustymetal tune` uses the solver to seed slots, KV format, prefill chunk, and draft
-settings before model load. The live evaluator uses the requested CLI context length.
-Serving startup loads matching saved tune profiles through the profile reader.
+settings before model load in `--dry-run` and legacy hill-climber mode (and to size
+watchdog limits in checkpoint calibration). The legacy live evaluator uses the requested
+CLI context length. Serving startup loads matching saved schema-v2 `tune_profile.json`
+entries through the profile reader.
 
 ## Multi-connection profile benchmarks (`scripts/bench_serve_profiles.py`)
 

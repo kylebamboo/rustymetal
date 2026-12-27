@@ -102,7 +102,8 @@ and reference math only through `ops`.
   candidate measurements. `--no-tune-profile` selects static T1 thresholds and skips
   cached serving settings. Keep dispatch tests explicit about the selected tuple and
   boundary. Run [`rustymetal tune`](SERVE_TUNING.md#generating-a-tune-profile) explicitly
-  to measure a bounded search space with paired throughput and quality gates.
+  to calibrate and cache a per-checkpoint Fast GPU profile (or pass legacy flags like
+  `--out` to run the bounded A–B–A hill-climber).
 
 ## Checks
 
@@ -113,12 +114,13 @@ make mutants        # print the quantised matmul merge-step kill matrix (docs/MU
 make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
                     # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p rustymetal-kernels --bin fpcheck -- --full   # FP contract check on this machine
-cargo run --release -p rustymetal-kernels --bin spillcheck          # Audit T1 decode and D=72 flash prefill register spills
+cargo run --release -p rustymetal-kernels --bin spillcheck                  # Audit T1 decode, D=72 flash prefill, and paged/contiguous dyadic TQ4 spills
 cargo run --release -p rustymetal-kernels --bin spillcheck -- --include-gemm  # Include tiled GEMM
+cargo run --release -p rustymetal-kernels --bin spillcheck -- --paged-sealed  # Audit only the 51 paged sealed/dyadic pipelines
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 
-`spillcheck` exits 1 if reflection reports either register spill flag on any audited kernel.
+`spillcheck` exits 1 if reflection reports either register spill flag (`kernelRegisterSpill` or `kernelThreadInvariantRegisterSpill`) on any audited kernel, or if any audited MLA dyadic, paged sealed/dyadic, or contiguous dyadic TQ4 pipeline exceeds `16 KiB` static threadgroup memory.
 
 ## Architecture capabilities
 

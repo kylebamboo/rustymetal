@@ -329,9 +329,15 @@ only one split encounters it.
 
 The T1-to-T0 maximum absolute bounds are `1e-4` F32, `1e-3` F16, and
 `1e-2` BF16. Full selection has the same F32 and F16 bounds against dense
-sealed T1. All 36 dyadic pipelines require zero register spill. The 12 routing
-pipelines use at most 12 KiB of threadgroup memory and the 16 attend pipelines
-use at most 3.1 KiB. Split zero reuses the query tile's memory to stage the
+sealed T1. `flash_decode_dyadic_tq4_t1.metal` binds immutable `RxDyadicAttn` and
+`RxDyadicRoute` parameters through `device const` (staging `RxDyadicAttn` and `pi_mask` in
+threadgroup memory and keeping codec widths/scaling and route dimensions in locals) so all
+36 contiguous dyadic pipelines in `Domain::SealedTq4Fast` (12 `t1_tq4_dyadic_route_*`, 8
+`t1_tq4_dyadic_block_moments_*`, and 16 `t1_tq4_dyadic_attend_*`) report both
+`kernelRegisterSpill = 0` and `kernelThreadInvariantRegisterSpill = 0` in `spillcheck`
+(`staticThreadgroupMemoryLength <= 16 KiB` in `spillcheck`; per-family unit-test bounds are
+`<= 12 KiB` for the 12 routing pipelines, `<= 3.5 KiB` for the 8 block-moments pipelines,
+and `<= 3.1 KiB` for the 16 attend pipelines). Split zero reuses the query tile's memory to stage the
 undamped key means for phase variance. Block-moments scratch is checked against the Metal
 allocation limit. The sparse cache config requires a positive block budget,
 sealed KV, and Fast execution. Default sealed dispatch keeps its existing FP
@@ -1089,8 +1095,9 @@ across `PagedBatchWriteTx` commits and drops), `rustymetal/tests/cli_suite/kv_lo
 `rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`, `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
 `rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs`, `serve/profile/tests.rs` (`paged_kv_blocks_tuned_flash_attn`),
 `eval/fast_attn_paged.rs` unit tests, `kernels/tests/tq4_t1.rs` (paged `T1PagedAttnParams`/`T1Tq4DecodeParams` `sizeof`,
-`ulong` `k_end`, canonical qNaN, `Tq = 16` paged decode), `kernels/src/bin/spillcheck.rs` (44 paged decode pipelines
-plus 51 paged sealed/dyadic pipelines via `--paged-sealed` and `dyadic_spill_audit_has_zero_spills_and_fits_sram`),
+`ulong` `k_end`, canonical qNaN, `Tq = 16` paged decode), `kernels/src/bin/spillcheck.rs` (44 paged decode pipelines, 51 paged sealed/dyadic pipelines
+via `--paged-sealed`, and all 36 contiguous dyadic pipelines via `contiguous_dyadic_kernel_names`
+and `dyadic_spill_audit_has_zero_spills_and_fits_sram`),
 `kvcache/tq4/paged_sealed/{tests,neon_route}.rs`, `crates/metal/src/neon.rs` (`xor_popcount`),
 and the `kvcache::pool` unit tests in `kvcache/pool/tests.rs` (including `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings`).
 
@@ -1130,19 +1137,30 @@ the exact shortconv window at any accepted boundary `base_len..=self.len`). The 
 
 ### Checkpoint profile KV calibration
 
-The explicit Fast GPU checkpoint calibration primes the 16 unquantised sink rows,
-prefills three 64-token blocks, then compares 16 single-token decode logits on the
-same token trajectory (greedy tokens selected by the unquantised arm). It compares
-unquantised KV against sealed TQ4, then against sealed TQ4 with phase-smooth sparse
-routing where eligible. The sparsity probe keeps one sealed block so three sealed
-blocks can exercise routing. Topology and the cache's configuration guards determine
-eligibility.
+The explicit Fast GPU checkpoint calibration (`preflight/autotune/calibrate.rs`,
+`bin/cli/tune/calibration.rs`) primes the 16 unquantised sink rows (`SINK_ROWS`),
+prefills three 64-token blocks (`PREFILL = 3 * SEAL_ROWS`, `prefill_chunk = Some(64)`),
+then compares 16 single-token decode logits (`STEPS = 16`, `REQUIRED_CONTEXT = 224`
+checked against `max_position_embeddings`) on the same token trajectory (greedy tokens
+selected by the unquantised arm, breaking ties toward the lowest token ID). It compares
+unquantised KV against sealed TQ4 (`SealedTq4`), then against sealed TQ4 with
+`DyadicDeltaMode::PhaseSmooth` sparse routing where eligible. The sparsity probe keeps
+one sealed block locally (`SPARSE_TOP_K = 1`, not persisted as `kv_sparse_top_k`) so
+three sealed blocks can exercise routing. Structural `KvModelTopology` (zero model-family
+string literals, enforced by `policy::no_model_names_in_kv_policy`) and cache
+configuration guards determine eligibility: sealed probing requires global KV layers, no
+latent MLA, `max_position_embeddings >= 224` (when set), and
+`tq4_mode_for_model == KvQuant::SealedTq4`; `PhaseSmooth` additionally requires
+`allows_unsupervised_sparse(1, 1, 2)` and independent `FullGlobal` layers that allow 2-bit
+V and do not bypass sparse routing.
 
 For each decode step, subtract each arm's own maximum in host `f64`, sum the
-owned T0 exponentials in vocabulary order, then subtract the logarithm of that
-sum to obtain each centered log probability. Accumulate `P * (log P - log Q)`
-in vocabulary order and clamp negative round-off to zero. Nonfinite or empty
-logits fail closed. A candidate must have mean KL at most 0.025 nats and maximum
-single-step KL at most 0.05 nats. Phase-smooth has to pass the same comparison
-against the unquantised baseline, after sealed TQ4 passes. The profile records
-mean KL for the last comparison that determined the recommendation.
+owned T0 exponentials (`reference::rope::exp_f64`) in vocabulary order, then subtract the
+owned T0 logarithm (`reference::rope::ln_f64`) of that sum to obtain each centered log
+probability. Accumulate `KL(P_unquantised || Q_candidate) = sum P * (log P - log Q)`
+in vocabulary order, fail closed on non-finite KL, empty logits, length mismatch, or
+non-finite logits, and clamp negative round-off to zero. A candidate must have mean KL at
+most `0.025` nats and maximum single-step KL at most `0.05` nats. Phase-smooth has to pass
+the same comparison against the unquantised baseline after sealed TQ4 passes (setting
+`kv_sparse_delta = Some("phase-smooth")`). The profile records `kv_probe_mean_kl` for the
+last comparison that ran.

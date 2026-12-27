@@ -797,29 +797,30 @@ RAM tier is `preflight::probe().physical_memory >> 30` (missing memory is `0`): 
 ```sh
 rustymetal tune --model ./model.gguf --dry-run
 rustymetal tune --model ./model.gguf
+rustymetal tune --model ./model.gguf --recalibrate
+rustymetal tune --model ./model.gguf --out ~/.cache/rustymetal/tune_profile.json
 ```
 
-The command starts from static T1 thresholds and seeds serving knobs from model metadata
-and host facts. It measures bounded candidate changes on the GPU and writes a matching
-profile entry. See the [measurement and output rules](SERVE_TUNING.md#generating-a-tune-profile).
+By default, `rustymetal tune` calibrates or inspects a per-checkpoint Fast GPU profile cached under `$XDG_CACHE_HOME/rustymetal/profiles/<fingerprint>.json` (fallback `$HOME/.cache/rustymetal/profiles/<fingerprint>.json`, `schema_version: 1`), checking the cache before loading weights. Passing any legacy hill-climber option (`--out`, `--ledger`, `--steps`, `--long-ctx`, `--triplets`, `--seed`, `--ctx`, `--ctx-size`, or `--profile`) selects the legacy A–B–A coordinate hill-climber writing schema-v2 `tune_profile.json` and `ledger.jsonl`. See [checkpoint calibration and legacy tuning rules](SERVE_TUNING.md#generating-a-tune-profile).
 
 | Option | Default | Behavior |
 |---|---|---|
 | `-m`, `--model PATH_OR_NAME` | configured `default_model` | Resolve a local model path, name, or catalog slug. A positional model argument is also accepted. |
 | `--models-dir DIR` | resolved config | Override the local models directory. |
-| `--ctx N`, `--ctx-size N` | `4096` | Context length for the panel and passkey checks. Minimum `512`. Requires `--ctx > --steps + 8`. |
-| `--steps N` | `32` | Decode steps per slot in each timed arm. Minimum `8`. |
-| `--long-ctx` | automatic at `--ctx >= 16384` | Add a second decode probe up to 8192 tokens. An explicit request requires `--ctx - --steps - 8 > 2560` and exits with status 2 if the probe cannot fit. |
-| `--triplets N` | `6` | Number of primary A–B–A triplets to run and the number that must be valid. Minimum `6`. |
-| `--seed U64` | `0x524D5854554E4501` | Bootstrap PRNG seed. Pass an unsigned decimal integer on the command line. |
-| `--profile NAME` | `auto` | Initial serving profile. `interactive` and `desktop` use prefill tok/s as primary and decode tok/s as secondary. `auto`, `code`, `team`, and `batch` use decode tok/s as primary. Deprecated aliases `latency`, `balanced`, and `throughput` map to `interactive`, `auto`, and `batch`. |
-| `--out PATH` | [default cache path](SERVE_TUNING.md#tier-t1-tune-profile) | Destination for the schema-v2 profile. |
-| `--ledger PATH` | sibling `ledger.jsonl` | Destination for candidate decisions. |
-| `--allow-battery` | off | Permit reported battery power. Thermal and power changes still invalidate measurements. |
-| `--no-tune-profile` | off | Reset the active thresholds to the static T1 defaults and print `tune: ignoring existing tune_profile.json; seeding from static T1 defaults` on stderr. Continue with the requested dry run or live tune. A successful live run still writes the profile and ledger. |
-| `--exact`, `--t2`, `--cpu` | off | Exit with status `2` before resolving the model, including with `--dry-run` or `--no-tune-profile`. Stderr reports `tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)`. |
-| `--dry-run` | off | Seed the candidate search from model headers and host facts, then print architecture, chip, OS, build SHA prefix, candidate count, and profile path. Skips live evaluation, output validation, and writes. |
-| `--json` | off | Print the saved profile entry JSON on a successful live run. Dry runs print the text summary. |
+| `--recalibrate` | off | Refresh the per-checkpoint profile even when the cache has a valid entry. Refused with exit `2` if combined with any legacy hill-climber option (even alongside `--no-tune-profile`, `--no-autotune`, or `--dry-run`). |
+| `--allow-battery` | off | Permit reported battery power. Thermal and power changes still invalidate legacy A–B–A measurements. |
+| `--no-tune-profile`, `--no-autotune` | off | In default checkpoint calibration mode (without `--dry-run` or legacy options), reset active T1 thresholds and return immediately with zero config resolution, filesystem I/O, or stderr output. With `--dry-run` or legacy hill-climber options, reset active T1 thresholds, print `tune: ignoring existing tune_profile.json; seeding from static T1 defaults` on stderr, and continue (a successful legacy live run still writes the profile and ledger). |
+| `--exact`, `--t2`, `--cpu` | off | Exit with status `2` before resolving the model, including with `--dry-run`, `--recalibrate`, or `--no-tune-profile` / `--no-autotune`. Stderr reports `tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)`. |
+| `--dry-run` | off | Seed the candidate search from model headers and host facts, then print architecture, chip, OS, build SHA prefix, candidate count, and destination path (`profiles` directory by default, or the `tune_profile.json` path when legacy flags are given). Skips live evaluation, output validation, and writes. |
+| `--json` | off | Print the unified checkpoint profile JSON (on cache hit or calibration) or the saved schema-v2 entry JSON (on a legacy hill-climber run) to stdout. Dry runs print the text summary. |
+| `--out PATH` | [default cache path](SERVE_TUNING.md#tier-t1-tune-profile) | Selects the legacy A–B–A hill-climber and writes schema-v2 `tune_profile.json` to `PATH`. |
+| `--ledger PATH` | sibling `ledger.jsonl` | Selects the legacy A–B–A hill-climber and logs candidate decisions to `PATH`. |
+| `--ctx N`, `--ctx-size N` | `4096` | Selects the legacy A–B–A hill-climber. Context length for the panel and passkey checks. Minimum `512`. Requires `--ctx > --steps + 8`. |
+| `--steps N` | `32` | Selects the legacy A–B–A hill-climber. Decode steps per slot in each timed arm. Minimum `8`. |
+| `--long-ctx` | automatic at `--ctx >= 16384` | Selects the legacy A–B–A hill-climber. Add a second decode probe up to 8192 tokens. An explicit request requires `--ctx - --steps - 8 > 2560` and exits with status 2 if the probe cannot fit. |
+| `--triplets N` | `6` | Selects the legacy A–B–A hill-climber. Number of primary A–B–A triplets to run and the number that must be valid. Minimum `6`. |
+| `--seed U64` | `0x524D5854554E4501` | Selects the legacy A–B–A hill-climber. Bootstrap PRNG seed. Pass an unsigned decimal integer on the command line. |
+| `--profile NAME` | `auto` | Selects the legacy A–B–A hill-climber. Initial serving profile: `interactive` and `desktop` use prefill tok/s as primary and decode tok/s as secondary; `auto`, `code`, `team`, and `batch` use decode tok/s as primary. Deprecated aliases `latency`, `balanced`, and `throughput` map to `interactive`, `auto`, and `batch`. |
 | `-h`, `--help` | off | Print command help and exit. |
 
 ### 9.10 `rustymetal extent`
