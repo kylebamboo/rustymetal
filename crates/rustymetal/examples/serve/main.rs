@@ -469,7 +469,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         };
         let device = if cpu { Device::Cpu } else { Device::Gpu };
         let exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
-        let attn_impl = attn.unwrap_or(if exec_mode == rustymetal::ExecMode::Fast && !cfg.paged_kv {
+        let attn_impl = attn.unwrap_or(if exec_mode == rustymetal::ExecMode::Fast {
             AttnImpl::Flash
         } else {
             AttnImpl::Exact
@@ -640,11 +640,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     model.matmul_impl = matmul;
     model.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
-    model.attn_impl = if cfg.paged_kv {
-        attn.unwrap_or(AttnImpl::Exact)
-    } else {
-        rustymetal::serve::profile::resolve_attn_for_model(attn, model.exec_mode, &model, &cfg.kv_config)
-    };
+    model.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, model.exec_mode, &model, &cfg.kv_config);
     let prof_path = rustymetal::preflight::autotune::default_tune_profile_path();
     if let Some(msg) = apply_serve_profile(prof_path.as_deref(), path, &mut model, Some(&tok), &mut cfg, explicit)? {
         eprintln!("{msg}");

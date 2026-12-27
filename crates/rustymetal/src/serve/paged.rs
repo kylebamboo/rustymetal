@@ -217,7 +217,7 @@ pub fn paged_raw_bytes(model: &LlamaModel, kv: &KvCacheConfig, slots: usize, rad
 /// Validate `--paged-kv` CLI / `models.json` flag interactions (pre-load, exit `2` in CLI).
 pub fn validate_paged_kv_config(
     cfg: &ServeConfig,
-    attn: AttnImpl,
+    _attn: AttnImpl,
     exec_mode: ExecMode,
     device: Device,
     has_draft: bool,
@@ -233,11 +233,6 @@ pub fn validate_paged_kv_config(
     if cfg.embeddings_only {
         return Err(Error::InvalidArgument(
             "--embeddings cannot be combined with --paged-kv".into(),
-        ));
-    }
-    if attn == AttnImpl::Flash {
-        return Err(Error::InvalidArgument(
-            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)".into(),
         ));
     }
     paged_sealed::validate_mode(&cfg.kv_config, fast_gpu)?;
@@ -305,6 +300,12 @@ pub fn validate_paged_kv_model(
         ));
     }
     PagedKvPool::check_eligible(model, kv_cfg)?;
+    if model.attn_impl == AttnImpl::Flash && model.config.head_dim > crate::flash::MAX_D {
+        return Err(Error::Unsupported(format!(
+            "paged_kv: --attn flash requires head_dim <= 512 (got {})",
+            model.config.head_dim
+        )));
+    }
     kv_cfg.validate(PagedKvPool::validation_dim(model.config.head_dim, kv_cfg.quant))?;
     kv_cfg.check_activation(model.activation_dtype())?;
     Ok(())

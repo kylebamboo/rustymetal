@@ -42,6 +42,7 @@ pub(crate) use checkpoint::{KvPrefixSnapshot, KvSpecSteps};
 mod estimate;
 mod mm;
 mod ops;
+mod paged_flash;
 mod paged_ops;
 mod pool_alloc;
 pub(crate) use paged_ops::{encode_gpu as encode_gpu_paged, run_cpu as run_cpu_paged};

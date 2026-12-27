@@ -14,18 +14,16 @@ use super::arch::ArchId;
 use super::layers::{Mixer, RmsNorm};
 use super::model::LlamaModel;
 use crate::kvcache::{PagedKvPool, PagedSeq, SlotQkv};
-use crate::{Array, AttnImpl, BinaryOp, Error, ExecMode, Result};
+use crate::{Array, AttnImpl, BinaryOp, Error, Result};
 
 impl LlamaModel {
     /// Validate that `self` and `pool` satisfy the full-causal paged forward contract.
     fn check_paged_forward_eligible(&self, pool: &PagedKvPool) -> Result<()> {
         self.check_active_adapter()?;
-        if self.attn_impl == AttnImpl::Flash
-            && (self.exec_mode != ExecMode::Fast || self.device != crate::Device::Gpu)
-        {
+        if self.attn_impl == AttnImpl::Flash && self.config.head_dim > crate::flash::MAX_D {
             return Err(Error::Unsupported(format!(
-                "paged_kv: attention impl {:?} is not supported (exact only)",
-                self.attn_impl
+                "paged_kv: --attn flash requires head_dim <= 512 (got {})",
+                self.config.head_dim
             )));
         }
         if self.llama4.is_some() {

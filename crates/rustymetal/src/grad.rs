@@ -409,6 +409,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         Prim::GatedDeltaProduct => return Err(Error::Unsupported("gradient of gated delta product (inference only)".into())),
         Prim::Mamba2Scan => return Err(Error::Unsupported("gradient of the Mamba2 scan (inference only)".into())),
         Prim::FlashAttention { .. } => return Err(Error::Unsupported("gradient of flash attention (v1: train with the default attention)".into())),
+        Prim::FlashAttentionPaged { .. } => return Err(Error::Unsupported("autodiff through FlashAttentionPaged is not supported".into())),
         Prim::SegMatmul | Prim::GatherSegMatmul => {
             return Err(Error::Unsupported("autodiff is not defined for split-K matmul (train with MatmulImpl::Exact)".into()));
         }

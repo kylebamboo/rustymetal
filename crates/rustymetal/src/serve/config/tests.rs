@@ -610,16 +610,19 @@ fn paged_kv_models_config_matrix() {
         assert!(err.to_string().contains(want), "{fields}: {err}");
     }
 
+    // Explicit `attn: "flash"` with `paged_kv: true` is accepted for both Fast and Exact modes.
+    for raw in [
+        r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"attn":"flash"}]}"#,
+        r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"attn":"flash"}]}"#,
+    ] {
+        let parsed = parse_router_config_json(raw).expect("paged_kv + attn flash must parse");
+        assert!(parsed.models[0].serve.paged_kv, "{raw}");
+        assert_eq!(parsed.models[0].attn_impl, AttnImpl::Flash, "{raw}");
+        assert!(parsed.models[0].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN), "{raw}");
+    }
+
     // Every incompatible models.json combination fails closed with its pinned refusal string.
     for (raw, want) in [
-        (
-            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"attn":"flash"}]}"#,
-            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
-        ),
-        (
-            r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"attn":"flash"}]}"#,
-            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
-        ),
         (
             r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_quant":"q8"}]}"#,
             "--paged-kv supports only --kv-quant none, tq4, tq-k8v4, tq-k4v2, or tq-k3v2",
@@ -757,13 +760,12 @@ fn models_config_attn_auto_clears_override_and_preserves_paged_kv_refusal() {
     assert!(!omitted.models[0].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN));
     assert_eq!(omitted.models[0].exec_mode, ExecMode::Fast);
 
-    let err = parse_router_config_json(
-        r#"{"models": [{"path": "/m/bad.gguf", "paged_kv": true, "attn": "flash"}]}"#,
-    ).unwrap_err();
-    assert_eq!(
-        err,
-        Error::InvalidArgument("--paged-kv cannot be combined with --attn flash (only --attn exact is supported)".into())
-    );
+    let paged_flash = parse_router_config_json(
+        r#"{"models": [{"path": "/m/ok.gguf", "paged_kv": true, "attn": "flash"}]}"#,
+    ).unwrap();
+    assert!(paged_flash.models[0].serve.paged_kv);
+    assert_eq!(paged_flash.models[0].attn_impl, AttnImpl::Flash);
+    assert!(paged_flash.models[0].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN));
     let bad = parse_router_config_json(r#"{"models": [{"path": "/m/bad.gguf", "attn": "bogus"}]}"#).unwrap_err();
     assert!(matches!(bad, Error::InvalidArgument(ref m) if m.contains("invalid attn")));
 }

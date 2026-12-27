@@ -295,31 +295,31 @@ fn paged_forward_tq4_exact_parity() -> Result<()> {
     let k_one = Array::from_slice(&vec![0.1f32; 2 * 64], &[1, 2, 1, 64], Device::Gpu)?.try_astype(Dtype::BF16)?;
     let v_one = Array::from_slice(&vec![0.1f32; 2 * 64], &[1, 2, 1, 64], Device::Gpu)?.try_astype(Dtype::BF16)?;
 
-    // Direct pool `try_attention_layer(..., AttnImpl::Flash)` defaults to ExecMode::Exact -> refused.
-    match pool.try_attention_layer(1, &seq, &q_one, 0.125, 3, AttnImpl::Flash) {
-        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: attention impl Flash is not supported (exact only)"),
-        other => panic!("expected Exact-mode Flash refusal on TQ4 pool, got {other:?}"),
+    // Direct pool `try_attention_layer(..., AttnImpl::Flash)` and batch tx now support Exact Flash on TQ4.
+    {
+        let flash_l1 = pool.try_attention_layer(1, &seq, &q_one, 0.125, 3, AttnImpl::Flash)?;
+        assert_eq!(flash_l1.shape(), &[1, 4, 1, 64]);
+        let _ = flash_l1.to_bits()?;
     }
-    // `PagedBatchWriteTx::write_and_attend_layer(..., AttnImpl::Flash, ExecMode::Exact)` -> refused + rollback.
     let free_before = pool.num_free();
     {
-        let mut seqs = [&mut seq];
+        let mut seq_tmp = seq.fork()?;
+        let mut seqs = [&mut seq_tmp];
         let mut tx = pool.begin_batch_append(&mut seqs, &[1])?;
-        let err = tx.write_and_attend_layer(
+        let out = tx.write_and_attend_layer(
             1,
             &[SlotQkv { q: &q_one, k: &k_one, v: &v_one }],
             0.125,
             AttnImpl::Flash,
             ExecMode::Exact,
-        );
-        match err {
-            Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: attention impl Flash is not supported (exact only)"),
-            other => panic!("expected Exact-mode Flash refusal on batch tx, got {other:?}"),
-        }
+        )?;
+        assert_eq!(out[0].shape(), &[1, 4, 1, 64]);
+        // Drop without commit -> rollback restores all free blocks.
     }
-    assert_eq!(pool.num_free(), free_before, "uncommitted batch tx after Flash refusal must roll back");
+    assert_eq!(pool.num_free(), free_before, "uncommitted batch tx must roll back");
 
-    // 3. ExecMode::Fast on GPU is now supported; AttnImpl::Flash under Exact/Cpu, Llama4, steer, and SWA stay refused.
+    // 3. ExecMode::Fast and AttnImpl::Flash on Exact GPU & CPU are supported for D <= 512;
+    //    head_dim > 512 with Flash, Llama4, steer, and SWA stay refused.
     model.exec_mode = ExecMode::Fast;
     let mut seq_fast = seq.fork()?;
     let fast_out = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq_fast], &[&[5]], &[false])?;
@@ -327,22 +327,27 @@ fn paged_forward_tq4_exact_parity() -> Result<()> {
     model.exec_mode = ExecMode::Exact;
 
     model.attn_impl = AttnImpl::Flash;
+    let mut seq_flash = seq.fork()?;
+    let flash_out = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq_flash], &[&[5]], &[false])?;
+    assert_eq!(flash_out[0].shape(), &[1, model.config.vocab_size]);
+
+    let orig_hd = model.config.head_dim;
+    model.config.head_dim = 576;
     match model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[5]], &[false]) {
-        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: attention impl Flash is not supported (exact only)"),
-        other => panic!("expected Flash refusal, got {other:?}"),
+        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: --attn flash requires head_dim <= 512 (got 576)"),
+        other => panic!("expected Flash D>512 refusal, got {other:?}"),
     }
+    model.config.head_dim = orig_hd;
     model.attn_impl = AttnImpl::Exact;
 
-    // CPU + ExecMode::Fast + AttnImpl::Flash is still refused with the pinned Exact-only string.
+    // CPU + AttnImpl::Flash runs T2 Exact Flash cleanly.
     let mut cpu_model = tiny_model_with(3, 64, Dtype::BF16, false, None, Device::Cpu)?;
     let mut cpu_pool = PagedKvPool::for_model(&cpu_model, 16, 4, &cfg)?;
     let mut cpu_seq = cpu_pool.new_seq();
-    cpu_model.exec_mode = ExecMode::Fast;
+    cpu_model.exec_mode = ExecMode::Exact;
     cpu_model.attn_impl = AttnImpl::Flash;
-    match cpu_model.forward_batch_tokens_paged(&mut cpu_pool, &mut [&mut cpu_seq], &[&[5]], &[false]) {
-        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: attention impl Flash is not supported (exact only)"),
-        other => panic!("expected CPU Fast+Flash refusal, got {other:?}"),
-    }
+    let cpu_out = cpu_model.forward_batch_tokens_paged(&mut cpu_pool, &mut [&mut cpu_seq], &[&[1, 2, 3, 4, 5]], &[false])?;
+    assert_eq!(cpu_out[0].shape(), &[1, cpu_model.config.vocab_size]);
 
     model.llama4 = Some(Box::new(Llama4Extra {
         config: Llama4Config {

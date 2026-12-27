@@ -392,19 +392,20 @@ fn paged_kv_models_json_types_and_overrides() {
     assert!(fast_inherited.models[1].serve.paged_kv);
     assert_eq!(fast_inherited.models[1].exec_mode, ExecMode::Fast);
 
-    // Inheriting `paged_kv: true` with `attn: "flash"` stays refused with the pinned string.
-    let err = parse_router_config_json(
+    // Inheriting `paged_kv: true` with `attn: "flash"` is accepted and preserves the explicit override.
+    let flash_inherited = parse_router_config_json(
         r#"{
         "defaults":{"paged_kv":true,"exact":true},
-        "models":[{"path":"valid.gguf"},{"path":"invalid.gguf","attn":"flash","paged_kv":null}]
+        "models":[{"path":"valid.gguf"},{"path":"flash.gguf","attn":"flash","paged_kv":null}]
     }"#,
     )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        Error::InvalidArgument(
-            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)"
-                .into()
-        )
+    .unwrap();
+    assert!(flash_inherited.models[1].serve.paged_kv);
+    assert_eq!(flash_inherited.models[1].attn_impl, rustymetal::AttnImpl::Flash);
+    assert!(
+        flash_inherited.models[1]
+            .serve
+            .explicit_tune_overrides
+            .contains(rustymetal::serve::config::ExplicitServeOverrides::ATTN)
     );
 }

@@ -296,7 +296,8 @@ mod tests {
             (Prim::KvSoftmaxDots { scale_bits: 0, offset: 0, layout: KvLayout::FULL, shift: 0, tq: 4 }, vec![q1.clone()]),
             (Prim::KvPvFix { offset: 0, layout: KvLayout::FULL, shift: 0, tq: 4 }, vec![q1.clone()]),
             (Prim::KvAttentionPaged { scale_bits: 0, block_size: 16, max_tk: 32 }, vec![q1.clone()]),
-            (Prim::FastKvAttentionPaged { scale_bits: 0, block_size: 16, max_tk: 32 }, vec![q1.clone()]),
+            (Prim::FlashAttentionPaged { scale_bits: 0, block_size: 16, max_tk: 32 }, vec![q1.clone()]),
+            (Prim::FastKvAttentionPaged { scale_bits: 0, block_size: 16, max_tk: 32, flash_fallback: false }, vec![q1.clone()]),
             (Prim::PagedSealedAttention([0; 17]), vec![q1.clone()]),
             (Prim::PagedSealedAttention({ let mut p = [0; 17]; p[11] = 1; p }), vec![q1.clone()]),
             (Prim::KvSealedAttention(sealed_base), route_ins),
@@ -324,6 +325,7 @@ mod tests {
         for extra in [
             "t1_flash_attn_t2_fallback",
             "t1_attn_flash_paged_t2_fallback",
+            "t1_attn_flash_paged_t2_flash_fallback",
             "t1_mla_dyadic_route",
             "t1_mla_dyadic_attend",
         ] {

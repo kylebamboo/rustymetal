@@ -261,11 +261,12 @@ pub fn resolve_attn_for_model(
 
 /// Resolve router-entry attention once the model is loaded: explicit `--attn` / JSON `"attn"`
 /// stays fail-closed, while omitted / `"auto"` selects `Flash` in `ExecMode::Fast` when supported
-/// (and `Exact` under `paged_kv`, `ExecMode::Exact`, or non-Flash models).
+/// (including `paged_kv` with `head_dim <= 512`), and `Exact` under `ExecMode::Exact` or non-Flash
+/// models.
 pub(super) fn resolve_router_attn(model: &LlamaModel, requested: AttnImpl, cfg: &ServeConfig) -> AttnImpl {
     if cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::ATTN) {
         requested
-    } else if cfg.paged_kv || model.exec_mode == ExecMode::Exact {
+    } else if model.exec_mode == ExecMode::Exact {
         AttnImpl::Exact
     } else {
         resolve_attn_for_model(None, model.exec_mode, model, &cfg.kv_config)

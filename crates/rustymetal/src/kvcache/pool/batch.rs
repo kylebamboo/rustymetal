@@ -201,8 +201,14 @@ impl<'a> PagedBatchWriteTx<'a> {
         }
 
         if let Some(sealed) = &mut self.pending_sealed {
-            if exec_mode != ExecMode::Fast || attn != AttnImpl::Exact {
+            if exec_mode != ExecMode::Fast {
                 return Err(Error::Unsupported(paged_sealed::ERR_MODE.into()));
+            }
+            if attn == AttnImpl::Flash && self.pool.head_dim > crate::flash::MAX_D {
+                return Err(Error::Unsupported(format!(
+                    "paged_kv: --attn flash requires head_dim <= 512 (got {})",
+                    self.pool.head_dim
+                )));
             }
             let mut next_pool = sealed.clone();
             let mut staged = Vec::with_capacity(b);

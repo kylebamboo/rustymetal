@@ -31,6 +31,13 @@ fn read_ready_u32(a: &Array, what: &str) -> Result<Vec<u32>> {
         .collect())
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PagedAttnMode {
+    Exact,
+    Flash,
+    Fast { flash_fallback: bool },
+}
+
 impl Array {
     /// Crate-internal in-place single-block CoW copy inside a `[num_blocks, Hkv, block_size, D]`
     /// paged KV pool (`src_blk != dst_blk`, raw bit copy).
@@ -145,7 +152,23 @@ impl Array {
         scale: f32,
         block_size: usize,
     ) -> Result<Array> {
-        Self::build_kv_attention_paged(q, k_pool, v_pool, block_table, seq_lens, offsets, scale, block_size, false)
+        Self::build_kv_attention_paged(q, k_pool, v_pool, block_table, seq_lens, offsets, scale, block_size, PagedAttnMode::Exact)
+    }
+
+    /// T2 online-softmax flash attention over paged KV pools (`D <= 512`, `0-ULP` GPU == CPU ==
+    /// contiguous [`Array::try_flash_attention`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_flash_attention_paged(
+        q: &Array,
+        k_pool: &Array,
+        v_pool: &Array,
+        block_table: &Array,
+        seq_lens: &Array,
+        offsets: &Array,
+        scale: f32,
+        block_size: usize,
+    ) -> Result<Array> {
+        Self::build_kv_attention_paged(q, k_pool, v_pool, block_table, seq_lens, offsets, scale, block_size, PagedAttnMode::Flash)
     }
 
     /// Fast full-causal GPU attention over the same validated paged layout as
@@ -161,7 +184,28 @@ impl Array {
         scale: f32,
         block_size: usize,
     ) -> Result<Array> {
-        Self::build_kv_attention_paged(q, k_pool, v_pool, block_table, seq_lens, offsets, scale, block_size, true)
+        Self::build_kv_attention_paged(
+            q, k_pool, v_pool, block_table, seq_lens, offsets, scale, block_size,
+            PagedAttnMode::Fast { flash_fallback: false },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_fast_kv_attention_paged_with(
+        q: &Array,
+        k_pool: &Array,
+        v_pool: &Array,
+        block_table: &Array,
+        seq_lens: &Array,
+        offsets: &Array,
+        scale: f32,
+        block_size: usize,
+        flash_fallback: bool,
+    ) -> Result<Array> {
+        Self::build_kv_attention_paged(
+            q, k_pool, v_pool, block_table, seq_lens, offsets, scale, block_size,
+            PagedAttnMode::Fast { flash_fallback },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -174,12 +218,17 @@ impl Array {
         offsets: &Array,
         scale: f32,
         block_size: usize,
-        fast: bool,
+        mode: PagedAttnMode,
     ) -> Result<Array> {
-        q.require_float("kv_attention_paged")?;
+        let op_name = if mode == PagedAttnMode::Flash { "flash_attention_paged" } else { "kv_attention_paged" };
+        q.require_float(op_name)?;
         let (qs, ks, vs) = (q.shape(), k_pool.shape(), v_pool.shape());
         let (bts, sls, offs) = (block_table.shape(), seq_lens.shape(), offsets.shape());
-        let max_d = 512;
+        let max_d = crate::flash::MAX_D;
+        if mode == PagedAttnMode::Flash && q.ndim() == 4 && qs[3] > max_d {
+            return Err(invalid(format!("flash_attention_paged: head_dim {} exceeds MAX_D (512)", qs[3])));
+        }
+        let fast = matches!(mode, PagedAttnMode::Fast { .. });
         let shapes_ok = q.ndim() == 4
             && k_pool.ndim() == 4
             && ks == vs
@@ -282,10 +331,12 @@ impl Array {
             offsets.try_contiguous()?,
         ];
         let scale_bits = scale.to_bits();
-        let prim = if fast {
-            Prim::FastKvAttentionPaged { scale_bits, block_size: bs32, max_tk: max_tk32 }
-        } else {
-            Prim::KvAttentionPaged { scale_bits, block_size: bs32, max_tk: max_tk32 }
+        let prim = match mode {
+            PagedAttnMode::Fast { flash_fallback } => {
+                Prim::FastKvAttentionPaged { scale_bits, block_size: bs32, max_tk: max_tk32, flash_fallback }
+            }
+            PagedAttnMode::Flash => Prim::FlashAttentionPaged { scale_bits, block_size: bs32, max_tk: max_tk32 },
+            PagedAttnMode::Exact => Prim::KvAttentionPaged { scale_bits, block_size: bs32, max_tk: max_tk32 },
         };
         Array::op(prim, q.dtype(), qs.to_vec(), dev, ins)
     }
@@ -399,6 +450,9 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
                 o.into_iter().map(|x| odt.store(x)).collect::<Vec<u32>>()
             })?;
             Ok(out.into_iter().flatten().collect())
+        }
+        Prim::FlashAttentionPaged { scale_bits, block_size, .. } => {
+            super::paged_flash::run_cpu(scale_bits, block_size, node, inputs, ins)
         }
         p => Err(Error::Internal(format!("{p:?} is not a paged KV prim"))),
     }
@@ -537,6 +591,9 @@ pub(crate) fn encode_gpu(
             }
             scratch.push(sc);
             Ok(dispatches)
+        }
+        Prim::FlashAttentionPaged { scale_bits, block_size, max_tk } => {
+            super::paged_flash::encode_gpu((ctx, enc), (scale_bits, block_size, max_tk), node, inputs, ins, out, scratch)
         }
         p => Err(Error::Internal(format!("{p:?} is not a paged KV prim"))),
     }

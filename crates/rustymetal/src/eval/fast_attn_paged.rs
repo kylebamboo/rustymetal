@@ -10,14 +10,15 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 thread_local! {
-    static FALLBACK: Cell<bool> = const { Cell::new(false) };
+    // 0 = T1 fast, 1 = T2 exact fallback, 2 = T2 flash fallback.
+    static FALLBACK: Cell<u8> = const { Cell::new(0) };
 }
 
 pub(super) fn take_profile_label() -> &'static str {
-    if FALLBACK.with(|cell| cell.replace(false)) {
-        "t1_attn_flash_paged_t2_fallback"
-    } else {
-        "t1_attn_flash_paged"
+    match FALLBACK.with(|cell| cell.replace(0)) {
+        2 => "t1_attn_flash_paged_t2_flash_fallback",
+        1 => "t1_attn_flash_paged_t2_fallback",
+        _ => "t1_attn_flash_paged",
     }
 }
 
@@ -83,18 +84,24 @@ fn partials_layout(rows: usize, d: usize, want: usize, max: usize) -> Result<(us
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_gpu(
     (ctx, enc): (&kernels::Context, &NodeEncoder<'_>),
-    (scale_bits, block_size, max_tk): (u32, u32, u32),
+    (scale_bits, block_size, max_tk, flash_fallback): (u32, u32, u32, bool),
     node: &Array,
     inputs: &[Array],
     ins: &[Arc<Storage>],
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
-    FALLBACK.with(|cell| cell.set(false));
+    FALLBACK.with(|cell| cell.set(0));
     let fallback = |scratch: &mut Vec<Arc<Storage>>| {
-        FALLBACK.with(|cell| cell.set(true));
-        let prim = Prim::KvAttentionPaged { scale_bits, block_size, max_tk };
-        crate::kvcache::encode_gpu_paged((ctx, enc), prim, node, inputs, ins, out, scratch)
+        if flash_fallback {
+            FALLBACK.with(|cell| cell.set(2));
+            let prim = Prim::FlashAttentionPaged { scale_bits, block_size, max_tk };
+            crate::kvcache::encode_gpu_paged((ctx, enc), prim, node, inputs, ins, out, scratch)
+        } else {
+            FALLBACK.with(|cell| cell.set(1));
+            let prim = Prim::KvAttentionPaged { scale_bits, block_size, max_tk };
+            crate::kvcache::encode_gpu_paged((ctx, enc), prim, node, inputs, ins, out, scratch)
+        }
     };
 
     let shape = node.shape();
@@ -186,8 +193,17 @@ mod tests {
         assert_eq!(select_paged_dense_dispatch(1, 4, 128, false), PagedDenseDispatch::T2Fallback);
         assert_eq!(select_paged_dense_dispatch(32, 4, 128, false), PagedDenseDispatch::T2Fallback);
         assert_eq!(
-            crate::fuse::prim_code(Prim::FastKvAttentionPaged { scale_bits: 0, block_size: 16, max_tk: 16 }),
+            crate::fuse::prim_code(Prim::FastKvAttentionPaged {
+                scale_bits: 0,
+                block_size: 16,
+                max_tk: 16,
+                flash_fallback: false,
+            }),
             [63, 0]
+        );
+        assert_eq!(
+            crate::fuse::prim_code(Prim::FlashAttentionPaged { scale_bits: 0, block_size: 16, max_tk: 16 }),
+            [66, 0]
         );
     }
 

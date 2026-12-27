@@ -1089,9 +1089,11 @@ use half-staged `simdgroup_matrix` prefill (`t1_attn_flash_prefill_paged_d{64,12
 `flash_attn_paged_t1.metal` with `BR = 32, BC = 32`, 128 threads; `t1_attn_flash_prefill_paged_d{256,512}_*`
 in `flash_attn_paged_wide_t1.metal` with `BR = 16`, `BC = 32` / 128 threads at `D = 256` and
 `BC = 64` / 256 threads at `D = 512`). Unsupported head dimensions, non-`simdgroup_f16_f32` devices,
-and pipelines whose `max_total_threads_per_threadgroup() < threads` fall back to exact
-`Prim::KvAttentionPaged` (profile labels `"t1_attn_flash_paged"` vs
-`"t1_attn_flash_paged_t2_fallback"`). CPU evaluation fails closed with
+and pipelines whose `max_total_threads_per_threadgroup() < threads` fall back to T2
+`Prim::FlashAttentionPaged` (profile label `"t1_attn_flash_paged_t2_flash_fallback"`) when
+`attn == AttnImpl::Flash`, or to T2 exact `Prim::KvAttentionPaged` (profile label
+`"t1_attn_flash_paged_t2_fallback"`) when `attn == AttnImpl::Exact` (fast T1 label
+`"t1_attn_flash_paged"`). CPU evaluation fails closed with
 `"FastKvAttentionPaged is GPU-only (ExecMode::Fast)"` and autodiff refuses with
 `"autodiff requires ExecMode::Exact (T2)"`. Each sequence's visible interval ends at
 `min(seq_len, offset + query_index + 1)`. Both `seq_len` and `offset + Tq` obey the T1 logical
@@ -1112,8 +1114,33 @@ Relative to exact, the dense finite-data bound is
 2e-3 for F16 and F32/kvF16, and 2e-2 for BF16 and F32/kvBF16. With
 half-finite inputs, prefill uses 3e-3, 4e-3 and 2e-2 respectively.
 
+### Exact / CPU paged flash attention (`Prim::FlashAttentionPaged`)
+
+`Array::try_flash_attention_paged` (`Prim::FlashAttentionPaged { scale_bits, block_size, max_tk }`,
+`prim_code = [66, 0]`, `msl/flash_attention_paged.metal`, lazy `Domain::FlashPaged`) implements
+T2 online-softmax flash attention directly over `[num_blocks, Hkv, block_size, D]` paged pools
+for `D <= 512` (`flash::MAX_D`) across all 5 dense KV dtype pairs (`f32`, `f16`, `bf16`,
+`f32_kvf16`, `f32_kvbf16`, 75 T2 pipelines). Each sequence `s` has visible keys
+`j < min(offsets[s] + i + 1, seq_lens[s])` (Invariant I1: stale tail rows and OOB blocks are
+never read). Decode (`Tq <= 4`, 128 threads, grid `(max_nseg, ceil(G * Tq / R), B * Hkv)`)
+skips K/V loads on segments with `js >= seq_lens[s]` (`m = -inf, l = 0`) and merges partials
+via `flash_combine_{f32,f16,bf16}` (`mode = 1` direct output when `max_nseg == 1`); prefill
+(`Tq > 4`) uses the register-tiled 16-row (`D <= 256`) and 8-row (`257 <= D <= 512`) schedules
+reusing `threadgroup uint rw[KC]` (`<= 20.9 KiB` TG SRAM). CPU runs
+`reference::flash_attention::flash_row_segments` per row. Output is strictly **0-ULP**
+`GPU == CPU == contiguous try_flash_attention` (own T2 definition per
+[FP_CONTRACT_FLASH_KV.md](../FP_CONTRACT_FLASH_KV.md), not `0-ULP` vs `KvAttentionPaged`).
+
+- Kernel/op `D > 512`: `Error::InvalidArgument(format!("flash_attention_paged: head_dim {d} exceeds MAX_D (512)"))`.
+- Serve/CLI/pool `D > 512`: `Error::Unsupported(format!("paged_kv: --attn flash requires head_dim <= 512 (got {d})"))`.
+- Autodiff: `Error::Unsupported("autodiff through FlashAttentionPaged is not supported")`.
+- Paged `Tq4`/`TqK8V4` with `AttnImpl::Flash` in Exact/CPU mode routes `Tq > 4` fitting `128 MiB`
+  (`paged_prefill_fits`) to `T2FlashPrefillDecoded` (`0-ULP` GPU == CPU), else (`Tq <= 4` or
+  `> 128 MiB`) to `KvTq4AttentionPaged`; boundary-Q8 layers forward `attn`. Fast GPU sealed KV
+  (`SealedTq4` / `TqK4V2` / `TqK3V2`) accepts both `Exact` and `Flash`.
+
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,
-affine-quantised, or hybrid/recurrent paged KV; Exact/CPU `AttnImpl::Flash` paged KV; 0-ULP of Fast-tier paged
+affine-quantised, or hybrid/recurrent paged KV; 0-ULP of Fast-tier paged
 attention against Exact attention; 0-ULP of paged `Tq4` / `TqK8V4` attention against contiguous attention;
 0-ULP of `gather_layer` against the pre-quant activation.
 

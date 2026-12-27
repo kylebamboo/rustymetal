@@ -13,7 +13,7 @@ mod domains;
 mod generated;
 mod params;
 mod params_paged;
-pub use params_paged::T1PagedAttnParams;
+pub use params_paged::{FlashPagedParams, T1PagedAttnParams};
 pub mod probe;
 use archive::{ArchiveMode, open_pipeline_archive, schedule_background_archive_flush};
 pub use domains::{PRELUDE, SOURCES};
@@ -568,6 +568,15 @@ mod tests {
         let f = FlashParams { nseg: 11, mode: 22, sinks: 33, ring: 44, nsk: 55, wseg: 66, row_len: 77, group: 88 };
         assert_eq!(f.to_bytes().len(), FlashParams::MSL_SIZE);
         assert_eq!(echo(&ctx, "flash_params_layout", &f.to_bytes(), 8), vec![FlashParams::MSL_SIZE as u32, 11, 22, 33, 44, 55, 66, 77, 88]);
+        let fp = FlashPagedParams {
+            b: 2, h: 8, hkv: 2, tq: 4, d: 128, num_blocks: 16, block_size: 32, max_blocks: 8,
+            nseg: 3, mode: 0, scale: 0.125,
+        };
+        assert_eq!(fp.to_bytes().len(), FlashPagedParams::MSL_SIZE);
+        assert_eq!(
+            echo(&ctx, "flash_paged_params_layout", &fp.to_bytes(), 11),
+            vec![FlashPagedParams::MSL_SIZE as u32, 2, 8, 2, 4, 128, 16, 32, 8, 3, 0, 0.125f32.to_bits()]
+        );
         let g = GdrParams { b: 1, t: 2, hk: 3, hv: 4, dk: 5, dv: 6 };
         assert_eq!(g.to_bytes().len(), GdrParams::MSL_SIZE);
         assert_eq!(echo(&ctx, "gdr_params_layout", &g.to_bytes(), 6), vec![GdrParams::MSL_SIZE as u32, 1, 2, 3, 4, 5, 6]);
@@ -644,6 +653,7 @@ mod tests {
             (Domain::FastGdp, "t1_gdp_f32_vec4_c1_e1"),
             (Domain::SealedTq4Fast, "t1_tq4_sealed_prefill_d64_f16"),
             (Domain::FastM5Tensor, "t1_m5_dense_mm64_nn_f16"),
+            (Domain::FlashPaged, "flash_paged_decode_r1_d1_f32"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let additional_probes = [

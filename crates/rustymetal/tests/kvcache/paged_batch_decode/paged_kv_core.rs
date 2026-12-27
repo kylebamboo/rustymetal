@@ -318,7 +318,7 @@ fn paged_kv_refusals_lock_all_pinned_strings() -> Result<()> {
         other => panic!("expected gpt_oss Unsupported, got {other:?}"),
     }
 
-    // 3. Non-Exact AttnImpl refusal (no silent fallback).
+    // 3. `AttnImpl::Flash` works for `D <= 512` and fails closed for `D > 512`.
     let (layers, num_blocks, h, hkv, bs, hd) = (2usize, 8, 4, 2, 4, 8);
     let mut pool = PagedKvPool::new(layers, num_blocks, hkv, bs, hd, Dtype::F32, Device::Cpu)?;
     let mut seq = pool.new_seq();
@@ -326,9 +326,13 @@ fn paged_kv_refusals_lock_all_pinned_strings() -> Result<()> {
     let v4 = Array::from_slice(&vec![0.2f32; hkv * 4 * hd], &[1, hkv, 4, hd], Device::Cpu)?;
     append_all_layers(&mut pool, &mut seq, &[k4.clone(), k4], &[v4.clone(), v4])?;
     let q = Array::from_slice(&vec![0.1f32; h * hd], &[1, h, 1, hd], Device::Cpu)?;
-    match pool.try_attention_layer(0, &seq, &q, 0.25, 3, AttnImpl::Flash) {
-        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: attention impl Flash is not supported (exact only)"),
-        other => panic!("expected Flash Unsupported, got {other:?}"),
+    assert_eq!(pool.try_attention_layer(0, &seq, &q, 0.25, 3, AttnImpl::Flash)?.shape(), &[1, h, 1, hd]);
+    let pool_wide = PagedKvPool::new(1, 2, 1, 4, 576, Dtype::F32, Device::Cpu)?;
+    let seq_wide = pool_wide.new_seq();
+    let q_wide = Array::from_slice(&vec![0.1f32; 576], &[1, 1, 1, 576], Device::Cpu)?;
+    match pool_wide.try_attention_layer(0, &seq_wide, &q_wide, 0.25, 0, AttnImpl::Flash) {
+        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: --attn flash requires head_dim <= 512 (got 576)"),
+        other => panic!("expected Flash D>512 Unsupported, got {other:?}"),
     }
 
     // 4. `seq.len` exceeding `blocks * block_size`.

@@ -200,7 +200,9 @@ pub(crate) enum Prim {
     /// Paged KV pool (Plan E): exact full-mode block-table attention; inputs
     /// `[q [B,H,Tq,D], k_pool, v_pool [num_blocks,Hkv,bs,D], block_table U32 [B,max_blocks], seq_lens U32 [B], offsets U32 [B]]`.
     KvAttentionPaged { scale_bits: u32, block_size: u32, max_tk: u32 },
-    FastKvAttentionPaged { scale_bits: u32, block_size: u32, max_tk: u32 },
+    /// Paged KV pool: T2 online-softmax flash attention over `[num_blocks, Hkv, bs, D]` pools (`D <= 512`).
+    FlashAttentionPaged { scale_bits: u32, block_size: u32, max_tk: u32 },
+    FastKvAttentionPaged { scale_bits: u32, block_size: u32, max_tk: u32, flash_fallback: bool },
     KvSealedMean,
     KvSealedEncode { layer: u32, is_v: bool, width: reference::tq4::CodeWidth },
     KvSealedAttention(crate::kvcache::tq4::sealed::Attention),

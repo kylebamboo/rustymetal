@@ -617,16 +617,16 @@ pub(crate) fn paged_attention_layer_tq4(
     num_blocks: usize,
 ) -> Result<Array> {
     let fast = exec_mode == ExecMode::Fast && q.device() == Device::Gpu;
-    if attn == AttnImpl::Flash && !fast {
-        return Err(Error::Unsupported(format!(
-            "paged_kv: attention impl {attn:?} is not supported (exact only)"
-        )));
-    }
     if q.ndim() != 4 || q.shape()[0] != seqs.len() {
         return Err(invalid(format!("paged_kv: q shape {:?} must be 4-D with batch {}", q.shape(), seqs.len())));
     }
     let layer_u32 = u32_of(layer, "kv_source_layer")?;
     let (tq, d) = (q.shape()[2], q.shape()[3]);
+    if attn == AttnImpl::Flash && d > crate::flash::MAX_D {
+        return Err(Error::Unsupported(format!(
+            "paged_kv: --attn flash requires head_dim <= 512 (got {d})"
+        )));
+    }
     let t1_d = matches!(d, 64 | 128 | 256 | 512);
     match (k_plane, v_plane) {
         (KvPlane::Tq4 { qs: k_qs, .. }, KvPlane::Tq4 { qs: v_qs, meta: v_meta })
@@ -637,21 +637,23 @@ pub(crate) fn paged_attention_layer_tq4(
                 _ => None,
             };
             let hkv = v_qs.shape()[1];
+            let use_t1_prefill = fast && t1_d && tq >= 17;
+            let use_t2_flash_prefill = !fast && attn == AttnImpl::Flash && tq > 4;
             if fast && t1_d && tq <= 16 {
                 Array::try_fast_tq4_flash_decode_paged(
                     q, k_qs, k_meta_opt, v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, k_q8,
                 )
-            } else if fast
-                && t1_d
-                && tq >= 17
+            } else if (use_t1_prefill || use_t2_flash_prefill)
                 && seqs.iter().all(|s| paged_prefill_fits(hkv, s.len(), d, q.dtype()))
             {
                 let hkv32 = u32_of(hkv, "kv heads")?;
                 let mut outs = Vec::with_capacity(seqs.len());
                 for (s, (seq, &off)) in seqs.iter().zip(offsets_slice).enumerate() {
                     let end = (off as u64).saturating_add(tq as u64);
-                    crate::eval::fast_attn::check_t1_logical_endpoint(seq.len() as u64)?;
-                    crate::eval::fast_attn::check_t1_logical_endpoint(end)?;
+                    if use_t1_prefill {
+                        crate::eval::fast_attn::check_t1_logical_endpoint(seq.len() as u64)?;
+                        crate::eval::fast_attn::check_t1_logical_endpoint(end)?;
+                    }
                     if end > seq.len() as u64 {
                         return Err(invalid(format!(
                             "paged_kv: offset {off} + tq {tq} exceeds seq.len {}",
@@ -673,9 +675,12 @@ pub(crate) fn paged_attention_layer_tq4(
                         let k_q8_s = gather_paged_seq(k_qs, seq, num_blocks, block_size, q.device())?;
                         (qs, Array::try_kv_dequantize(&k_q8_s, d, KvQuant::Q8, q.dtype())?)
                     };
-                    let o_tilde = Array::try_fast_flash_attention(
-                        &q_eff, &k_dec, &v_dec, scale, AttnMask::Causal { offset: off, window: 0 },
-                    )?;
+                    let mask = AttnMask::Causal { offset: off, window: 0 };
+                    let o_tilde = if use_t1_prefill {
+                        Array::try_fast_flash_attention(&q_eff, &k_dec, &v_dec, scale, mask)?
+                    } else {
+                        Array::try_flash_attention(&q_eff, &k_dec, &v_dec, scale, mask)?
+                    };
                     outs.push(Array::try_kv_tq4_rotate(&o_tilde, layer_u32, hkv32, true, true)?);
                 }
                 if outs.len() == 1 {
@@ -708,7 +713,7 @@ pub(crate) fn paged_attention_layer_tq4(
                     let v_dec = Array::try_kv_dequantize(&vs, d, KvQuant::Q8, q.dtype())?;
                     Array::try_fast_flash_attention(&qs, &k_dec, &v_dec, scale, AttnMask::Causal { offset: off, window: 0 })?
                 } else {
-                    Array::try_kv_attention_with(&qs, &ks, &vs, scale, off, KvLayout::FULL, Some(KvQuant::Q8), AttnImpl::Exact)?
+                    Array::try_kv_attention_with(&qs, &ks, &vs, scale, off, KvLayout::FULL, Some(KvQuant::Q8), attn)?
                 };
                 outs.push(o);
             }

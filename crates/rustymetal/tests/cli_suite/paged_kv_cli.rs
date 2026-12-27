@@ -13,7 +13,11 @@ fn cli_matrix_serve_paged_kv_interactions() {
     // proceeds past CLI flag validation to model loading (fails on nonexistent file, not Fast refusal).
     for args in [
         &["--paged-kv", "/tmp/nonexistent.gguf"][..],
+        &["--paged-kv", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
+        &["--paged-kv", "--exact", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
+        &["--paged-kv", "--cpu", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
         &["--paged-kv", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
+        &["--paged-kv", "--attn", "flash", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
         &["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-sparse-top-k", "32", "/tmp/nonexistent.gguf"][..],
         &["--paged-kv", "--fast", "--kv-quant", "tq-k4v2", "/tmp/nonexistent.gguf"][..],
         &["--paged-kv", "--fast", "--kv-quant", "tq-k3v2", "/tmp/nonexistent.gguf"][..],
@@ -58,16 +62,6 @@ fn cli_matrix_serve_paged_kv_interactions() {
             &["--paged-kv", "--exact", "--kv-quant", "tq-k3v2", "/tmp/nonexistent.gguf"][..],
             2,
             "--paged-kv with sealed KV quantization requires --fast on GPU",
-        ),
-        (
-            &["--paged-kv", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
-            2,
-            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
-        ),
-        (
-            &["--paged-kv", "--exact", "--attn", "flash", "/tmp/nonexistent.gguf"][..],
-            2,
-            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
         ),
         (
             &["--paged-kv", "--exact", "--embeddings", "/tmp/nonexistent.gguf"][..],
@@ -159,12 +153,7 @@ fn cli_matrix_serve_paged_kv_interactions() {
             1,
             "--paged-kv (set \\\"paged_kv\\\" in the file, per model or under \\\"defaults\\\")",
         ),
-        // Multi-`-m` inherits `--paged-kv` and enforces per-model mmproj / attn checks.
-        (
-            &["--paged-kv", "--attn", "flash", "-m", "a=/tmp/a.gguf", "-m", "b=/tmp/b.gguf"][..],
-            2,
-            "--paged-kv cannot be combined with --attn flash (only --attn exact is supported)",
-        ),
+        // Multi-`-m` inherits `--paged-kv` and enforces per-model mmproj checks.
         (
             &["--paged-kv", "--exact", "-m", "a=/tmp/a.gguf,mmproj=/tmp/mm.gguf"][..],
             2,
@@ -508,4 +497,23 @@ fn spill_dir_cli_passes_paths_to_the_runtime() {
     }
     assert_eq!(fs::read_dir(real_dir).unwrap().count(), 0);
     assert_eq!(fs::read(file).unwrap(), b"unchanged");
+}
+
+#[test]
+fn paged_flash_refuses_head_dim_over_512() {
+    let tmp = crate::TmpPath::dir("paged-flash-d576", "m");
+    crate::write_tiny_model(&tmp);
+    let mut model = rustymetal::nn::LlamaModel::load(&tmp, rustymetal::Device::Cpu).unwrap();
+    let cfg = ServeConfig { paged_kv: true, ..ServeConfig::default() };
+    let kv = KvCacheConfig::default();
+
+    model.attn_impl = rustymetal::AttnImpl::Flash;
+    validate_paged_kv_model(&model, &cfg, &kv).unwrap();
+
+    model.config.head_dim = 576;
+    let err = validate_paged_kv_model(&model, &cfg, &kv).unwrap_err();
+    assert_eq!(
+        err,
+        rustymetal::Error::Unsupported("paged_kv: --attn flash requires head_dim <= 512 (got 576)".into())
+    );
 }

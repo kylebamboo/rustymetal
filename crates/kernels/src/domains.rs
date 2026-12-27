@@ -92,6 +92,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("attention.metal", include_str!("msl/attention.metal")),
     ("flash_attention.metal", include_str!("msl/flash_attention.metal")),
     ("flash_attention_prefill.metal", include_str!("msl/flash_attention_prefill.metal")),
+    ("flash_attention_paged.metal", include_str!("msl/flash_attention_paged.metal")),
     ("quant.metal", include_str!("msl/quant.metal")),
     ("gguf.metal", include_str!("msl/gguf.metal")),
     ("gguf_qmv.metal", include_str!("msl/gguf_qmv.metal")),
@@ -147,9 +148,10 @@ pub(crate) enum Domain {
     FastGdp = 19,
     SealedTq4Fast = 20,
     FastM5Tensor = 21,
+    FlashPaged = 22,
 }
 
-pub(crate) const NUM_DOMAINS: usize = 22;
+pub(crate) const NUM_DOMAINS: usize = 23;
 
 impl Domain {
     pub(crate) const fn is_fast(self) -> bool {
@@ -195,6 +197,7 @@ impl Domain {
             Domain::FastGdp => "t1_gdp",
             Domain::SealedTq4Fast => "t1_sealed_tq4",
             Domain::FastM5Tensor => "t1_m5_tensor",
+            Domain::FlashPaged => "flash_paged",
         }
     }
 
@@ -245,6 +248,8 @@ impl Domain {
             Domain::RelSinkAttn
         } else if name.starts_with("mla_") {
             Domain::MlaAttn
+        } else if name.starts_with("flash_paged_") {
+            Domain::FlashPaged
         } else if name.starts_with("flash_") {
             Domain::FlashAttn
         } else if name.starts_with("gdr_") || name.starts_with("gdp_") || name.starts_with("mamba2_") || name.starts_with("gdn_") || name.starts_with("hc_") {
@@ -383,6 +388,10 @@ impl Domain {
             Domain::FastM5Tensor => (
                 &["gguf_policies_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal", "gguf_tq_t1.metal", "gguf_deq_tile_t1.metal"],
                 &["m5_dense_matmul_t1.metal", "m5_gguf_mm_t1.metal", "m5_fp4_mm_t1.metal"],
+            ),
+            Domain::FlashPaged => (
+                &["dtype.metal", "math.metal", "reduce.metal", "matmul.metal", "attention.metal", "flash_attention.metal"],
+                &["flash_attention_paged.metal"],
             ),
         }
     }

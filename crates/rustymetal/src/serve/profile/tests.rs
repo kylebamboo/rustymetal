@@ -401,13 +401,18 @@ fn resolve_router_attn_and_windowed_auto_kv_normalization() {
         wsp_edit_epoch: 0,
     };
 
-    // Omitted / "auto" in models.json (requested=Exact, ATTN unset): Fast -> Flash, Exact/paged_kv -> Exact.
+    // Omitted / "auto" in models.json (requested=Exact, ATTN unset): Fast -> Flash (including
+    // paged_kv when head_dim <= 512), Exact or head_dim > 512 -> Exact.
     let mut cfg = ServeConfig::default();
     assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Flash);
     cfg.paged_kv = true;
+    assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Flash);
+    model.config.head_dim = 576;
+    assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Exact);
+    model.config.head_dim = 64;
+    model.exec_mode = ExecMode::Exact;
     assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Exact);
     cfg.paged_kv = false;
-    model.exec_mode = ExecMode::Exact;
     assert_eq!(resolve_router_attn(&model, AttnImpl::Exact, &cfg), AttnImpl::Exact);
 
     // Explicit ATTN override stays fail-closed (preserves requested even under unsupported KV/Exact).

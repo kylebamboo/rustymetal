@@ -366,7 +366,10 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             return Err(Error::Unsupported("FastRadixTrunkDecodeBatch is GPU-only (use per-slot fallback on CPU)".into()));
         }
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => crate::kvcache::run_cpu(prim, node, inputs, ins)?,
-        Prim::PagedKvCopyBlock { .. } | Prim::PagedKvWrite { .. } | Prim::KvAttentionPaged { .. } => {
+        Prim::PagedKvCopyBlock { .. }
+        | Prim::PagedKvWrite { .. }
+        | Prim::KvAttentionPaged { .. }
+        | Prim::FlashAttentionPaged { .. } => {
             crate::kvcache::run_cpu_paged(prim, node, inputs, ins)?
         }
         Prim::KvSealedMean | Prim::KvSealedEncode { .. } | Prim::KvSealedAttention(_) =>

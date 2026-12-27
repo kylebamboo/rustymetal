@@ -110,9 +110,10 @@ impl PagedKvPool {
         exec_mode: ExecMode,
     ) -> Result<Array> {
         let fast = exec_mode == ExecMode::Fast && q.device() == crate::Device::Gpu;
-        if attn == AttnImpl::Flash && !fast {
+        if attn == AttnImpl::Flash && self.head_dim > crate::flash::MAX_D {
             return Err(Error::Unsupported(format!(
-                "paged_kv: attention impl {attn:?} is not supported (exact only)"
+                "paged_kv: --attn flash requires head_dim <= 512 (got {})",
+                self.head_dim
             )));
         }
         if layer >= self.layers {
@@ -195,8 +196,17 @@ impl PagedKvPool {
         let (Some(kp), Some(vp)) = (k_plane.as_single(), v_plane.as_single()) else {
             return Err(Error::Internal("dense PagedKvPool has non-single plane".into()));
         };
-        let attend = if fast { Array::try_fast_kv_attention_paged } else { Array::try_kv_attention_paged };
-        attend(q, kp, vp, &block_table, &seq_lens, &offsets_arr, scale, bs)
+        match (fast, attn) {
+            (true, _) => Array::try_fast_kv_attention_paged_with(
+                q, kp, vp, &block_table, &seq_lens, &offsets_arr, scale, bs, attn == AttnImpl::Flash,
+            ),
+            (false, AttnImpl::Flash) => {
+                Array::try_flash_attention_paged(q, kp, vp, &block_table, &seq_lens, &offsets_arr, scale, bs)
+            }
+            (false, AttnImpl::Exact) => {
+                Array::try_kv_attention_paged(q, kp, vp, &block_table, &seq_lens, &offsets_arr, scale, bs)
+            }
+        }
     }
 
     /// Page-bucketed (`alloc::bucket`, 16 KiB-rounded) memory footprint across all `2*L` (dense)
