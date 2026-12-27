@@ -32,6 +32,7 @@ mod eval_ppl;
 mod examples_cli_hygiene;
 mod extent_cli;
 mod fold_gates;
+mod fuse_adapter_cli;
 mod kv_load_policy_boundaries;
 mod lora_resume;
 mod mtp_policy_cli;

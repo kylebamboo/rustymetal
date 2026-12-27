@@ -13,6 +13,7 @@ mod batch_decode;
 mod core;
 mod embed;
 mod extent_props;
+mod fuse_adapter_serve;
 mod harmony;
 mod ingress;
 mod kv_spill_lagrangian_lru;

@@ -60,6 +60,7 @@ impl ServeModelCapabilities {
     pub fn for_model(model: &LlamaModel, model_path: &Path, cfg: &ServeConfig) -> Self {
         let has_mtp = model.effective_mtp_draft_k(None) > 0
             && model.adapter.is_none()
+            && cfg.fuse_adapter.is_none()
             && cfg.mounted_extents.is_none();
         let has_rmvf_table = cfg
             .pruned_draft_head_table
@@ -101,6 +102,7 @@ pub fn apply_tuned_serve_knobs(
         && !explicit.draft_model
         && caps.has_mtp
         && cfg.lora.is_empty()
+        && cfg.fuse_adapter.is_none()
         && cfg.mounted_extents.is_none()
         && !(k > 0 && cfg.kv_config.quant.is_some_and(|q| q.is_tq4()))
     {
@@ -166,6 +168,7 @@ pub fn apply_tuned_serve_knobs(
         && !cfg.kv_config.quant.is_some_and(|q| q.is_tq4())
         && caps.has_mtp
         && cfg.lora.is_empty()
+        && cfg.fuse_adapter.is_none()
         && cfg.mounted_extents.is_none()
         && let Ok(mode) = crate::mtp::PrunedDraftHeadMode::parse(raw_pdh)
         && (!mode.is_enabled() || (caps.has_rmvf_table && cfg.mtp_draft_k != Some(0)))

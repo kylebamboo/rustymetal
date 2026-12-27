@@ -17,7 +17,6 @@ use rustymetal::serve::profile::{ExplicitServeFlags, unified::apply_serve_profil
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
 };
-use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, Error, MatmulImpl, Result};
 use std::net::TcpListener;
 use std::path::Path;
@@ -274,6 +273,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                         cfg.lora.push(LoraSpec { path: p.into(), scale });
                     }
                 }
+                "--fuse-adapter" => args::set_fuse_adapter(&mut cfg.fuse_adapter, val),
                 "--control-vector" => cvecs.push((val, 1.0)),
                 "--control-vector-scaled" => {
                     let (p, sc) = val.rsplit_once(':').unwrap_or_else(|| bad("FILE:SCALE"));
@@ -437,6 +437,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         for (set, flag, hint) in [
             (cfg.mtp_model.is_some(), "--mtp-model", "set \"mtp_model\" per model in a --models-config file"),
+            (cfg.fuse_adapter.is_some(), "--fuse-adapter", "set \"fuse_adapter\" per model in a --models-config file"),
             (cfg.draft_head.is_some(), "--draft-head", "set \"draft_head\" per model in a --models-config file"),
             (draft_path.is_some(), "--draft-model", "set \"draft_model\" per model in a --models-config file"),
             (!mmproj.is_empty(), "--mmproj", "name a projector per model: -m ALIAS=PATH,mmproj=PATH"),
@@ -504,6 +505,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let path = Path::new(&model_str);
     cli::resolve_sidecar_path(&mut cfg, &mut draft_path)?;
     cli::precheck_mtp_model_cli(path, cfg.mtp_model.as_deref())?;
+    args::precheck_fuse_adapter_cli(&cfg, path, f32_residual, offload.mode, wsp_patch.as_deref())?;
     let wsp_patch_kind = cli::precheck_wsp_patch_cli(
         path,
         wsp_patch.as_deref(),
@@ -586,28 +588,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         || cfg.mtp_draft_k == Some(0)
         || draft_path.is_some()
         || cfg.draft_head.is_some()
-        || !extent_args.is_empty();
-    let (tok, mut model, core_fds) = if path.extension().is_some_and(|e| e == "gguf") {
-        let g = rustymetal::gguf::Gguf::open_with_offload(path, device, &offload)?;
-        g.check_arch()?;
-        let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
-        (
-            Tokenizer::from_gguf(&g)?,
-            g.load_model_with_offload(
-                rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
-                &offload,
-            )?,
-            gguf_fds,
-        )
-    } else {
-        if f32_residual {
-            return Err(Error::Unsupported("--f32-residual applies to .gguf files only".into()));
-        }
-        if !offload.is_default() {
-            return Err(Error::Unsupported("offload flags apply to .gguf files only".into()));
-        }
-        (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?, est_core_fds)
-    };
+        || !extent_args.is_empty()
+        || cfg.fuse_adapter.is_some();
+    let (tok, mut model, core_fds) = args::load_single_model(path, device, f32_residual, skip_mtp, &offload, extra_fds, est_core_fds)?;
     cli::apply_loop_passes_cli(&mut model, cfg.loop_passes);
     if let Some(ref mp) = cfg.mtp_model {
         rustymetal::nemochonk::mtp_sidecar::attach_mtp_sidecar(&mut model, mp)?;
@@ -622,6 +605,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             allow_routed_experts,
             &mut cfg,
         )?;
+    }
+    if let Some(dir) = cfg.fuse_adapter.as_deref() {
+        let _salt = rustymetal::serve::fuse_adapter::apply_fuse_adapter(&mut model, dir)?;
     }
     let _ext = rustymetal::serve::extent::attach_extents_to_serve(&mut model, path, &extent_args, &mut cfg, core_fds)?;
     let model_id = cli::build_model_id(path, &cfg, &mmproj, model.wsp_patch_digest());

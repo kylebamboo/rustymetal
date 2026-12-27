@@ -93,6 +93,7 @@ pub fn validate_serve_conflicts(
     has_multi_models: bool,
     has_lora: bool,
     has_lora_init_without_apply: bool,
+    has_fuse_adapter: bool,
     mtp_draft_k: Option<usize>,
     has_mtp_model: bool,
     slots: usize,
@@ -112,6 +113,9 @@ pub fn validate_serve_conflicts(
     }
     if has_lora || has_lora_init_without_apply {
         return Err("--extent cannot be combined with --lora in Slice 1".into());
+    }
+    if has_fuse_adapter {
+        return Err("--extent cannot be combined with --fuse-adapter in Slice 1".into());
     }
     if mtp_draft_k.is_some_and(|k| k > 0) {
         return Err("--extent cannot be combined with --mtp in Slice 1".into());

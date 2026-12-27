@@ -33,6 +33,7 @@ pub use encoder::{
 };
 pub mod engine;
 pub mod extent;
+pub mod fuse_adapter;
 pub mod http;
 pub mod ingress;
 mod loader;
@@ -145,6 +146,8 @@ pub struct ServeConfig {
     pub lora: Vec<LoraSpec>,
     /// Load every `lora` adapter with global scale 0 (`--lora-init-without-apply`).
     pub lora_init_without_apply: bool,
+    /// Optional PEFT/Unsloth/rustymetal LoRA/DoRA adapter directory merged into dense weights at load (`--fuse-adapter`).
+    pub fuse_adapter: Option<std::path::PathBuf>,
     /// Optional read-only `wsp-lowrank-edit-v1` overlay path (`--wsp-patch`).
     pub wsp_patch: Option<std::path::PathBuf>,
     #[doc(hidden)]
@@ -220,6 +223,7 @@ impl Default for ServeConfig {
             persist: PersistConfig::default(),
             lora: Vec::new(),
             lora_init_without_apply: false,
+            fuse_adapter: None,
             wsp_patch: None,
             wsp_model_path: None,
             wsp_scales: crate::wsp::WspScaleArgs::default(),
@@ -417,6 +421,7 @@ pub fn serve_with_listener_spec(
     media::attach_front(&sched, model, tok)?;
     let mut persist = cfg.persist.clone();
     extent::fold_extent_identity(&mut persist.model_id, cfg.mounted_extents.as_ref());
+    fuse_adapter::fold_fuse_adapter_identity(&mut persist.model_id, cfg.fuse_adapter.as_deref());
     wsp_mount::install_serve_adapters(&sched, model, &cfg, &mut persist, draft.is_some())?;
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
     if cfg.persist.context_shift
@@ -439,12 +444,13 @@ pub fn serve_with_listener_spec(
 
     let digest = sched.lora.static_slot_lora().key.lowrank().map(|(sha, _)| sha);
     let sidecar = cfg.draft_head.as_deref().map(|path| spec_sidecar::load(path, model, tok, &cfg, digest)).transpose()?;
-    let mtp_k = if cfg.paged_kv || draft.is_some() || sidecar.is_some() || cfg.mounted_extents.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
+    let mtp_k = if cfg.paged_kv || draft.is_some() || sidecar.is_some() || cfg.mounted_extents.is_some() || cfg.fuse_adapter.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
     let pruned_draft_head = if cfg.pruned_draft_head.is_enabled()
         && !cfg.embeddings_only
         && draft.is_none()
         && sidecar.is_none()
         && cfg.mounted_extents.is_none()
+        && cfg.fuse_adapter.is_none()
         && cfg.mtp_draft_k != Some(0)
     {
         let (head, warn) = crate::mtp::PrunedDraftHead::load_for_model(
@@ -607,25 +613,7 @@ fn handle_control_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc
 
 const EMBEDDINGS_ONLY_REFUSAL: &str = "server started with --embeddings (use POST /v1/embeddings)";
 
-pub(crate) fn resolve_causal_default_pooling(
-    cli: Option<crate::bert::Pooling>,
-    gguf_pooling_type: Option<u32>,
-) -> Result<crate::embed::EmbedPooling> {
-    match cli {
-        Some(crate::bert::Pooling::Last) => Ok(crate::embed::EmbedPooling::Last),
-        Some(crate::bert::Pooling::Mean) => Ok(crate::embed::EmbedPooling::Mean),
-        Some(other) => Err(Error::InvalidArgument(format!(
-            "unsupported pooling {other:?} for causal model (expected \"last\" or \"mean\")"
-        ))),
-        None => match gguf_pooling_type {
-            Some(1) => Ok(crate::embed::EmbedPooling::Mean),
-            Some(3) | None => Ok(crate::embed::EmbedPooling::Last),
-            Some(other) => Err(Error::Unsupported(format!(
-                "causal model pooling_type = {other} is not supported (expected 1=mean or 3=last)"
-            ))),
-        },
-    }
-}
+pub(crate) use embed::resolve_causal_default_pooling;
 
 fn handle_generation_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc<SharedScheduler>, tok: &Tokenizer) {
     if sched.embeddings_only() {

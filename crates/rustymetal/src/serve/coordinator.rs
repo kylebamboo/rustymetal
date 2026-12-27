@@ -72,7 +72,7 @@ impl ModelRuntime {
         let mut kv_cfg = bundle.kv_config;
         let prefill_chunk = cfg.prefill_chunk.max(1);
         kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
-        let mtp_draft_k = if cfg.paged_kv || bundle.draft.is_some() || bundle.sidecar.is_some() {
+        let mtp_draft_k = if cfg.paged_kv || bundle.draft.is_some() || bundle.sidecar.is_some() || cfg.fuse_adapter.is_some() {
             0
         } else {
             bundle.model.effective_mtp_draft_k(cfg.mtp_draft_k)

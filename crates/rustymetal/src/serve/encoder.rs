@@ -82,6 +82,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
     let kv = &cfg.kv_config;
     for (set, what) in [
         (!cfg.lora.is_empty() || cfg.lora_init_without_apply, "--lora (LoRA adapters)"),
+        (cfg.fuse_adapter.is_some(), "--fuse-adapter"),
         (cfg.wsp_patch.is_some() || cfg.wsp_scales.is_any_set(), "WSP patch / scale options"),
         (cfg.mtp_draft_k.is_some(), "--mtp (MTP drafting)"),
         (cfg.mtp_model.is_some(), "--mtp-model"),
@@ -709,6 +710,19 @@ mod tests {
         assert_eq!(
             err,
             Error::InvalidArgument("--loop-passes does not apply to a bidirectional encoder model".into())
+        );
+    }
+
+    #[test]
+    fn refuses_fuse_adapter_on_encoder() {
+        let err = refuse_decoder_options(&ServeConfig {
+            fuse_adapter: Some("/tmp/ad".into()),
+            ..ServeConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Error::InvalidArgument("--fuse-adapter does not apply to a bidirectional encoder model".into())
         );
     }
 

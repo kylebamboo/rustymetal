@@ -28,8 +28,8 @@ go to that model.
 `--reasoning-format`, `--reasoning-cache-policy`, `--sort-tools`, `--no-arch-sampling-defaults`, `--temp`/`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`/`--pres-penalty`, `--kv-*`, `--mtp`, `--mtp-p-min`, `--mtp-min-accept`, `--pruned-draft-head`, `--pruned-draft-head-table`, `--rewind-slots`, `--rewind-budget-mib`, `--spec-ngram*`, `--spec-max-ctx`, `--draft-max/-min/-p-min`, `--lora*`,
 `--slot-save-path`, `--cache-disk*`, `--context-shift`, `--keep`, `--paged-kv`, `--[no-]spill-deterministic`, `--attn`, `--matmul`,
 `--f32-residual`, `--loop-passes`, `--fast`, `--exact`, `--t2`, `--cpu`, `--no-tune-profile`, `--no-autotune`, `--autotune`, `--recalibrate`). `--slot-save-path DIR`, `--cache-disk DIR`, and `--kv-spill-dir DIR` become
-`DIR/<alias>` per model. `--mtp-model`, `--draft-head`, `--draft-model`, `--wsp-patch`, the WSP scale flags, and `--allow-routed-experts` are refused at startup (also with a single
-`-m ALIAS=PATH`). Set `mtp_model`, `draft_head`, `draft_model`, `wsp_patch`, and `wsp_allow_routed_experts` in `--models-config`. Other refused flags include `--mmproj` (use `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`),
+`DIR/<alias>` per model. `--mtp-model`, `--fuse-adapter`, `--draft-head`, `--draft-model`, `--wsp-patch`, the WSP scale flags, and `--allow-routed-experts` are refused at startup (also with a single
+`-m ALIAS=PATH`). Set `mtp_model`, `fuse_adapter`, `draft_head`, `draft_model`, `wsp_patch`, and `wsp_allow_routed_experts` in `--models-config`. Other refused flags include `--mmproj` (use `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`),
 `--image-min-tokens` / `--image-max-tokens` (use the
 `--models-config` fields), `--alias`,
 `--control-vector*` (including `--control-vector-layer-range`), the single-model sizing
@@ -104,6 +104,7 @@ every entry first) and `models` (required, non-empty).
 | `wsp_scale`, `wsp_loop_scale`, `wsp_coda_scale`, `wsp_mtp_scale` | `1.0` for `wsp_scale`, inherited from `wsp_scale` for each region | Finite numeric gains for Safetensors patch files. Explicit model gains require an effective `wsp_patch`. Models without a patch clear any inherited gains. Low-rank gains must remain finite as F32. |
 | `wsp_allow_routed_experts` | `false` | Allows supported [routed-expert operations](CLI_WSP.md#routed-expert-edits-and-replay) in JSON replay. A model entry with explicit `true` requires an effective `wsp_patch`. A value inherited from `defaults` applies only to entries with an effective patch; a model can override it with `false`. |
 | `lora` | none | Adapter paths, or `{"path", "scale"}` objects, loaded with ids `0, 1, ..` |
+| `fuse_adapter` | none | Per-model-only PEFT/Unsloth/rustymetal adapter directory merged into dense float weights at load (refused under `defaults`, empty/non-string, or combined on the same model with `lora`, `mtp_draft_k > 0`, `mtp_model`, `f32_residual`, or `wsp-lowrank-edit-v1`; cross-model `fuse_adapter` + `lora` works). Validated pre-load (`O_NOFOLLOW`, encoder, quantized HF/GGUF header-only) for every `models[]` entry at startup (including `preload: false`) and re-checked on lazy `POST /models/load` before evicting siblings; suppresses default/cached MTP (`SPEC_K`), leaves `/lora-adapters` empty (`[]`), and folds `+fuse:<config_id>:<weights_id>` into `persist.model_id`. |
 
 A routed causal chat or embedding request uses the selected model's attached vision and/or audio projectors and
 context limit. See [chat image and audio input](SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](SERVE_REFERENCE.md#multimodal-embeddings).

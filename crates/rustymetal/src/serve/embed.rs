@@ -21,6 +21,26 @@ use std::fmt::Write as _;
 use std::net::TcpStream;
 use std::sync::{Arc, mpsc};
 
+pub(crate) fn resolve_causal_default_pooling(
+    cli: Option<crate::bert::Pooling>,
+    gguf_pooling_type: Option<u32>,
+) -> Result<EmbedPooling> {
+    match cli {
+        Some(crate::bert::Pooling::Last) => Ok(EmbedPooling::Last),
+        Some(crate::bert::Pooling::Mean) => Ok(EmbedPooling::Mean),
+        Some(other) => Err(Error::InvalidArgument(format!(
+            "unsupported pooling {other:?} for causal model (expected \"last\" or \"mean\")"
+        ))),
+        None => match gguf_pooling_type {
+            Some(1) => Ok(EmbedPooling::Mean),
+            Some(3) | None => Ok(EmbedPooling::Last),
+            Some(other) => Err(Error::Unsupported(format!(
+                "causal model pooling_type = {other} is not supported (expected 1=mean or 3=last)"
+            ))),
+        },
+    }
+}
+
 /// Wire format for OpenAI `/v1/embeddings`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum EmbedEncodingFormat {

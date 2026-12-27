@@ -173,6 +173,78 @@ pub(super) fn resolve_spec_headroom(
     cfg.resolve_spec_headroom(path, model, extra);
 }
 
+pub(super) fn set_fuse_adapter(slot: &mut Option<std::path::PathBuf>, val: String) {
+    if slot.is_some() {
+        eprintln!("duplicate --fuse-adapter: specify at most one adapter to fuse");
+        std::process::exit(2);
+    }
+    if val.is_empty() {
+        eprintln!("--fuse-adapter needs a value");
+        std::process::exit(2);
+    }
+    *slot = Some(val.into());
+}
+
+pub(super) fn precheck_fuse_adapter_cli(
+    cfg: &rustymetal::serve::ServeConfig,
+    path: &std::path::Path,
+    f32_residual: bool,
+    offload_mode: rustymetal::offload::OffloadMode,
+    wsp_patch: Option<&str>,
+) -> rustymetal::Result<()> {
+    match rustymetal::serve::fuse_adapter::precheck_single_model_fuse(
+        cfg,
+        path,
+        f32_residual,
+        offload_mode,
+        wsp_patch.map(std::path::Path::new),
+    ) {
+        Ok(()) => Ok(()),
+        Err(rustymetal::Error::InvalidArgument(msg) | rustymetal::Error::Unsupported(msg)) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_single_model(
+    path: &std::path::Path,
+    device: rustymetal::Device,
+    f32_residual: bool,
+    skip_mtp: bool,
+    offload: &rustymetal::offload::OffloadOptions,
+    extra_fds: u64,
+    est_core_fds: u64,
+) -> rustymetal::Result<(rustymetal::tokenizer::Tokenizer, rustymetal::nn::LlamaModel, u64)> {
+    if path.extension().is_some_and(|e| e == "gguf") {
+        let g = rustymetal::gguf::Gguf::open_with_offload(path, device, offload)?;
+        g.check_arch()?;
+        let gguf_fds = (g.shard_paths().count() as u64).max(1).saturating_add(extra_fds);
+        Ok((
+            rustymetal::tokenizer::Tokenizer::from_gguf(&g)?,
+            g.load_model_with_offload(
+                rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
+                offload,
+            )?,
+            gguf_fds,
+        ))
+    } else {
+        if f32_residual {
+            return Err(rustymetal::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
+        if !offload.is_default() {
+            return Err(rustymetal::Error::Unsupported("offload flags apply to .gguf files only".into()));
+        }
+        Ok((
+            rustymetal::tokenizer::Tokenizer::from_file(path.join("tokenizer.json"))?,
+            rustymetal::nn::LlamaModel::load(path, device)?,
+            est_core_fds,
+        ))
+    }
+}
+
 pub(super) fn apply_low_mem_defaults(
     model: &rustymetal::nn::LlamaModel,
     cfg: &mut rustymetal::serve::ServeConfig,

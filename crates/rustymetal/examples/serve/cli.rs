@@ -70,6 +70,7 @@ advanced / research options:
                                    with a `lora` field; see docs/CLI_REFERENCE.md
   --lora-scaled PATH:SCALE[,...]   Load a LoRA adapter with a global default scale
   --lora-init-without-apply        Load all adapters with global scale 0
+  --fuse-adapter DIR               Merge one PEFT / Unsloth / rustymetal LoRA/DoRA adapter into dense float weights at load
   --extent PATH                    Mount a sealed MoE .extent.gguf sidecar (repeatable; single-model only)
   --extent-dir DIR                 Mount all *.extent.gguf files from DIR in lexical order (repeatable)
   --mount-staging DIR              Mount a live .extent.open/ staging directory read-only (requires --slots 1)
@@ -193,7 +194,7 @@ pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::Expl
         "--kv-quant" | "--kv-dtype" => Explicit::KV_QUANT.union(Explicit::KV_QUANT_EXPLICIT),
         "--kv-sparse-top-k" => Explicit::KV_QUANT.union(Explicit::KV_SPARSE_TOP_K),
         "--kv-sparse-delta" => Explicit::KV_SPARSE_DELTA,
-        "--mtp" | "--no-mtp" | "--mtp-model" => Explicit::SPEC_K,
+        "--mtp" | "--no-mtp" | "--mtp-model" | "--fuse-adapter" => Explicit::SPEC_K,
         "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
         "--profile" => Explicit::PROFILE,
         "--paged-kv" => Explicit::PAGED_KV,
@@ -493,6 +494,7 @@ pub(super) fn build_model_id(
         id.push_str(&format!(";loop_passes={p}"));
     }
     rustymetal::serve::extent::fold_extent_identity(&mut id, cfg.mounted_extents.as_ref());
+    rustymetal::serve::fuse_adapter::fold_fuse_adapter_identity(&mut id, cfg.fuse_adapter.as_deref());
     id
 }
 
@@ -505,7 +507,7 @@ pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, h
         if let Err(rustymetal::Error::InvalidArgument(msg)) = rustymetal::nemochonk::mtp_sidecar::check_cli_conflicts(
             true,
             cfg.mtp_draft_k,
-            !cfg.lora.is_empty() || cfg.lora_init_without_apply,
+            !cfg.lora.is_empty() || cfg.lora_init_without_apply || cfg.fuse_adapter.is_some(),
             has_draft || cfg.draft_head.is_some(),
         ) {
             eprintln!("{msg}");
@@ -545,6 +547,14 @@ pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rusty
                 Err(err) => return Err(err),
             }
         }
+    }
+    match rustymetal::serve::fuse_adapter::validate_router_fuse_startup(&models) {
+        Ok(()) => {}
+        Err(rustymetal::Error::InvalidArgument(message) | rustymetal::Error::Unsupported(message)) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+        Err(err) => return Err(err),
     }
     let sidecar = models.iter().any(|m| {
         m.serve.draft_head.is_some() || m.draft_path.as_deref().is_some_and(|path| {
@@ -602,7 +612,7 @@ pub(super) fn validate_extent_cli(
 ) {
     if let Err(msg) = rustymetal::extent::cli::validate_serve_conflicts(
         args, has_mc, has_multi, !cfg.lora.is_empty(), cfg.lora_init_without_apply,
-        cfg.mtp_draft_k, cfg.mtp_model.is_some(), cfg.slots, slots_auto,
+        cfg.fuse_adapter.is_some(), cfg.mtp_draft_k, cfg.mtp_model.is_some(), cfg.slots, slots_auto,
     ) {
         eprintln!("{msg}");
         std::process::exit(2);

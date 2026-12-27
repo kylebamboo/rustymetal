@@ -113,6 +113,9 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         if defs.get("mtp_model").is_some_and(|v| !v.is_null()) {
             return Err(Error::InvalidArgument("\"mtp_model\" is a per-model field: set it on each model, not under \"defaults\"".into()));
         }
+        if defs.get("fuse_adapter").is_some_and(|v| !v.is_null()) {
+            return Err(Error::InvalidArgument("\"fuse_adapter\" is a per-model field: set it on each model, not under \"defaults\"".into()));
+        }
         apply_model_fields(&mut base, defs, &mut base_tq4_protect)?;
     }
 
@@ -164,6 +167,13 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
                 return Err(Error::InvalidArgument(format!("models[{idx}]: \"mtp_model\" must not be empty")));
             }
             entry.serve.mtp_model = Some(PathBuf::from(mtp_path));
+            entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
+        }
+        if let Some(fuse_path) = opt_str(item, "fuse_adapter")? {
+            if fuse_path.is_empty() {
+                return Err(Error::InvalidArgument(format!("models[{idx}]: \"fuse_adapter\" must not be empty")));
+            }
+            entry.serve.fuse_adapter = Some(PathBuf::from(fuse_path));
             entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SPEC_K);
         }
         if entry.mmproj.is_empty() {
@@ -232,6 +242,29 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
             return Err(Error::InvalidArgument(format!(
                 "models[{idx}]: \"mtp_draft_k\" (> 0) cannot be combined with \"draft_model\" (choose one speculative decoder)"
             )));
+        }
+        if entry.serve.fuse_adapter.is_some() {
+            if !entry.serve.lora.is_empty() || entry.serve.lora_init_without_apply {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"fuse_adapter\" cannot be combined with \"lora\""
+                )));
+            }
+            if entry.serve.mtp_draft_k.is_some_and(|k| k > 0) || entry.serve.mtp_model.is_some() {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"fuse_adapter\" cannot be combined with \"mtp_draft_k\" (> 0) or \"mtp_model\""
+                )));
+            }
+            if entry.f32_residual {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"fuse_adapter\" cannot be combined with \"f32_residual\""
+                )));
+            }
+            if let Some(wp) = entry.wsp_patch.as_deref()
+                && wp.is_file()
+                && crate::wsp::WspPatchKind::detect(wp).ok() == Some(crate::wsp::WspPatchKind::LowRankEditV1)
+            {
+                return Err(Error::InvalidArgument(super::fuse_adapter::FUSE_WSP_LOWRANK_ERR.into()));
+            }
         }
         if entry.serve.kv_config.sinks > 0 && entry.serve.kv_config.window.is_none() {
             return Err(Error::InvalidArgument(format!(
@@ -342,6 +375,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--min-p" => "sampling_defaults.min_p",
         "--presence-penalty" | "--pres-penalty" => "sampling_defaults.presence_penalty",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
+        "--fuse-adapter" => "models[].fuse_adapter",
         "--wsp-patch" => "wsp_patch",
         "--wsp-scale" => "wsp_scale",
         "--wsp-loop-scale" => "wsp_loop_scale",

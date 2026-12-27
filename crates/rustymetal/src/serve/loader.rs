@@ -1,6 +1,8 @@
 //! Pre-load memory estimation (no weight mapping/allocation) and model bundle loading for the
 //! multi-model router.
 
+mod kv_est;
+
 use super::engine::SharedScheduler;
 use super::lora_set::load_bank_entries;
 use super::router::{LoadedBundle, ModelEntryConfig};
@@ -28,6 +30,7 @@ pub(crate) fn estimate_model_bytes(
             cfg.alias
         )));
     };
+    super::fuse_adapter::precheck_entry_fuse(cfg, path)?;
     let tune = resolve_checkpoint_tune_profile(
         profile_path, path, cfg.serve.profile, cfg.exec_mode,
         cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile,
@@ -167,39 +170,7 @@ fn mmproj_bytes_budget(has_media: bool, mmproj: &[std::path::PathBuf]) -> Result
     Ok(file.saturating_add((crate::vision::DEFAULT_MEDIA_BUDGET as u64).saturating_mul(modalities)))
 }
 
-fn gemma4_safetensors_kv_elems_per_token(root: &crate::json::Json) -> Option<u64> {
-    let mt = root
-        .get("model_type")
-        .and_then(crate::json::Json::as_str)
-        .or_else(|| root.get("text_config").and_then(|t| t.get("model_type")).and_then(crate::json::Json::as_str))?;
-    if mt != "gemma4" && mt != "gemma4_text" {
-        return None;
-    }
-    let t = crate::rope::text_config(root).ok()?;
-    let int = |k: &str| t.get(k).and_then(crate::json::Json::as_u64);
-    let num_layers = usize::try_from(int("num_hidden_layers")?).ok()?;
-    let shared = usize::try_from(int("num_kv_shared_layers").unwrap_or(0)).ok()?;
-    let donors = num_layers.saturating_sub(shared);
-    let heads = int("num_attention_heads")?;
-    let hkv_base = int("num_key_value_heads").unwrap_or(heads);
-    let k_eq_v = t.get("attention_k_eq_v").and_then(crate::json::Json::as_bool).unwrap_or(false);
-    let hkv_glo = int("num_global_key_value_heads").filter(|&n| n > 0).unwrap_or(hkv_base);
-    let hd_swa = int("head_dim").or_else(|| int("hidden_size").map(|d| d / heads.max(1)))?;
-    let hd_glo = int("global_head_dim").or_else(|| root.get("global_head_dim").and_then(crate::json::Json::as_u64)).unwrap_or(512);
-    let mut is_swa: Vec<bool> = match t.get("layer_types").and_then(crate::json::Json::as_array) {
-        Some(arr) if arr.len() == num_layers => arr.iter().map(|v| v.as_str() == Some("sliding_attention")).collect(),
-        _ => (0..num_layers).map(|i| (i + 1) % 6 != 0).collect(),
-    };
-    if let Some(last) = is_swa.last_mut() {
-        *last = false;
-    }
-    let mut elems = 0u64;
-    for &swa in &is_swa[..donors] {
-        let (hkv, hd) = if swa { (hkv_base, hd_swa) } else { (if k_eq_v { hkv_glo } else { hkv_base }, hd_glo) };
-        elems = elems.saturating_add(hkv.saturating_mul(hd).saturating_mul(2));
-    }
-    Some(elems)
-}
+use kv_est::gemma4_safetensors_kv_elems_per_token;
 
 /// Exact per-token K + V byte estimate for a uniform GQA layer stack (accounting for `34 B / 64 dims`
 /// TQ4 planes, asymmetric `TqK8V4`, and boundary-layer Q8 protection).
@@ -405,6 +376,7 @@ pub(crate) fn load_model_bundle(
     let path = cfg.path.as_deref().ok_or_else(|| {
         Error::InvalidArgument(format!("model {:?} has no path configured", cfg.alias))
     })?;
+    super::fuse_adapter::precheck_entry_fuse(cfg, path)?;
     let auto_sidecar = cfg.draft_path.as_deref().map(crate::mtp::sidecar::SidecarDraftHead::recognizes)
         .transpose()?.unwrap_or(false);
     let has_lora = (!cfg.serve.lora.is_empty() || cfg.serve.lora_init_without_apply)
@@ -414,8 +386,11 @@ pub(crate) fn load_model_bundle(
     } else if cfg.wsp_scales.is_any_set() {
         return Err(Error::InvalidArgument(crate::wsp::WSP_SCALES_REQUIRE_PATCH_CLI_ERR.into()));
     }
-    // MTP blocks are only loaded when MTP can run (not with `--mtp 0` or a draft model).
-    let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some() || cfg.serve.draft_head.is_some();
+    // MTP blocks are only loaded when MTP can run (not with `--mtp 0`, a draft model, or `--fuse-adapter`).
+    let skip_mtp = cfg.serve.mtp_draft_k == Some(0)
+        || cfg.draft_path.is_some()
+        || cfg.serve.draft_head.is_some()
+        || cfg.serve.fuse_adapter.is_some();
     let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;
     super::spec_sidecar::attach_mtp_model(&mut model, &cfg.serve)?;
     let mounted_wsp = if let Some(wp) = cfg.wsp_patch.as_deref() {
@@ -423,6 +398,9 @@ pub(crate) fn load_model_bundle(
     } else {
         super::wsp_mount::MountedWspPatch { overlay: None, lowrank_tag: None }
     };
+    if let Some(dir) = cfg.serve.fuse_adapter.as_deref() {
+        let _salt = super::fuse_adapter::apply_fuse_adapter(&mut model, dir)?;
+    }
     if let Some(p) = cfg.serve.loop_passes { model.set_loop_passes(p)?; }
     model.matmul_impl = cfg.matmul_impl; model.exec_mode = cfg.exec_mode;
     model.attn_impl = super::profile::resolve_router_attn(&model, cfg.attn_impl, &cfg.serve);
@@ -520,6 +498,7 @@ fn persist_for(
             None => format!("in-memory:{}", cfg.alias),
         };
     }
+    super::fuse_adapter::fold_fuse_adapter_identity(&mut persist.model_id, cfg.serve.fuse_adapter.as_deref());
     if let Some(d) = wsp_patch_digest {
         let tag = format!(";wsp={}", crate::sha256::format_hex(&d));
         if !persist.model_id.contains(&tag) {
@@ -713,6 +692,7 @@ fn build_loaded_bundle_with_wsp(
         && !cfg.serve.embeddings_only
         && draft.is_none()
         && sidecar.is_none()
+        && cfg.serve.fuse_adapter.is_none()
         && cfg.serve.mtp_draft_k != Some(0)
     {
         let (head, warn) = crate::mtp::PrunedDraftHead::load_for_model(
