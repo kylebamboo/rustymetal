@@ -20,7 +20,7 @@ use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, Error, ExecMode, MatmulImpl, Result};
 use std::path::{Path, PathBuf};
 
-const SUB_USAGE: &str = "usage: extent init|cache-teacher|step|exam|seal [options]";
+const SUB_USAGE: &str = "usage: extent init|cache-teacher|step|exam|seal|compact [options]";
 
 const HELP: &str = "\
 rustymetal extent — Sparse MoE Auto-Extents CLI (Slice 1b)
@@ -34,6 +34,7 @@ subcommands:
   step           Run LEGO + 65-way KL + anchor training step with T0 Core-drift exit-30 rollback
   exam           Run closed-book greedy recall probes (temp=0, seed=0, Exact; exit 0 | 20)
   seal           Quantize & atomically seal .extent.open/ into a GGUF v3 .extent.gguf sidecar
+  compact        REAP-guided REM compaction of sealed .extent.gguf sidecars (--no-heal | --heal)
 
 Run `rustymetal extent <subcommand> --help` for subcommand options.";
 
@@ -234,6 +235,7 @@ pub fn run_cli(args: Vec<String>) {
         "step" => run_step(&args[1..]),
         "exam" => run_exam(&args[1..]),
         "seal" => run_seal(&args[1..]),
+        "compact" => super::extent_compact::run_compact(&args[1..]),
         _ => {
             eprintln!("{SUB_USAGE}");
             std::process::exit(EXIT_USAGE_OR_FP);

@@ -8,6 +8,9 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod compact;
+mod compact_heal;
+mod compact_io;
 pub mod exam;
 pub mod format;
 pub mod forward;
@@ -25,6 +28,12 @@ pub mod trainer;
 mod trainer_io;
 
 pub use cli::ExtentCliArgs;
+pub use compact::{
+    COMPACT_SCORES_SCHEMA, CompactCriterion, CompactLayerStats, CompactOutcome,
+    ExtentCompactOptions, MAX_COMPACT_SCORES_BYTES, accumulate_extent_reap_step_t0,
+    compact_extents, compact_extents_no_heal_raw, encode_compact_scores_json,
+    parse_compact_scores_json, select_kept_extent_experts_t0,
+};
 pub use exam::{
     CoreDriftReport, CoreDriftThresholds, DEFAULT_MAX_KL, DEFAULT_MAX_PPL_REL,
     DEFAULT_MAX_ROUTER_TV, DEFAULT_MIN_DOC_RECALL, DEFAULT_MIN_EXAM_SCORE,
@@ -59,9 +68,9 @@ pub use preflight::{
     estimate_extent_mount_need, estimate_extent_training_need, router_wired_bytes,
 };
 pub use receipt::{
-    CacheTeacherReceipt, EXIT_ERROR, EXIT_EXAM_FAILED, EXIT_OK, EXIT_ROLLED_BACK, EXIT_STAGED,
-    EXIT_USAGE_OR_FP, EXTENT_RECEIPT_SCHEMA, ExamReceipt, InitReceipt, PerDocExamScore,
-    SealReceipt, StepReceipt, classify_error_exit_code,
+    CacheTeacherReceipt, CompactReceipt, EXIT_ERROR, EXIT_EXAM_FAILED, EXIT_OK, EXIT_ROLLED_BACK,
+    EXIT_STAGED, EXIT_USAGE_OR_FP, EXTENT_RECEIPT_SCHEMA, ExamReceipt, InitReceipt,
+    PerDocExamScore, SealReceipt, StepReceipt, classify_error_exit_code,
 };
 pub use rmstream::{
     APFS_PAGE_SIZE, CHUNK_HEADER_ALIGN, ChunkIndexEntry, DEFAULT_HALF_BUF_BYTES,

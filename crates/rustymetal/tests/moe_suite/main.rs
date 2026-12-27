@@ -11,6 +11,7 @@ mod extent_s1a_extra;
 mod extent_s1b_e2e;
 mod extent_s1b_gpu;
 mod extent_s1b_math;
+mod extent_s2b_compact;
 mod lora;
 mod lora_gguf;
 mod model;

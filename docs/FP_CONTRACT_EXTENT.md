@@ -203,3 +203,52 @@ The explicit 65th tail bucket prevents off-top-64 student probability mass from 
   `ppl_rel > 0.01`, `router_tv > 0.10`, `router_jaccard < 0.80`, optional `--max-router-js`
   breach, or any non-finite/zero-mass guard error. `router_js` is always computed and emitted in
   the 1-line JSON receipt.
+
+## 7. REM Compaction (`extent compact`, Slice 2b)
+
+Position-independent compaction of $N \ge 1$ sealed `.extent.gguf` sidecars
+($E_{\text{old}}(L) = \sum_{j=0}^{N-1} \Delta E_j(L)$) into one denser `.extent.gguf`
+sidecar ($1 \le M_L < E_{\text{old}}(L)$) with zero Core edits and zero sibling index remapping.
+
+- **Pre-compaction invariants:**
+  - Strict `core_fingerprint_sha256` match against the Core model; duplicate `extent.id` refused.
+  - Total virtual experts $E_{\text{core}}(L) + E_{\text{old}}(L) \le \text{MAX\_EXPERTS}\ (4096)$.
+  - Group-routed MoE (`n_group > 1`): both $E_{\text{old}}(L)$ and $M_L$ MUST satisfy
+    $\Delta E \bmod n_{\text{group}} = 0$ (refused otherwise).
+  - `NVFP4` tensors and decode-only `IQ1..3`/`TQ*` encoders are refused. Mixed-quant inputs across
+    the same `(L, role)` are refused (in `--no-heal`, with
+    `extent compact: --no-heal needs matching GgmlType ({a} vs {b} at blk.{l}.{role})`).
+- **T2 / T0 `f64` REAP scoring & deterministic ranking:**
+  - Forward activation collection runs under `ExecMode::Exact` and `MatmulImpl::Exact` (T2 `0-ULP`
+    GPU == CPU), refusing `ExecMode::Fast` with exit `2`:
+    `extent compact requires ExecMode::Exact (T2)`.
+  - Host T0 `f64` accumulation iterates tokens $t = 0, \dots, T-1$, slots $m = 0, \dots, K-1$, and
+    output channels $k = 0, \dots, D-1$ in strictly ascending order using plain IEEE-754 `f64`
+    `+`, `*`, `/` and `reference::ops::sqrt_f64` only (zero FMA, zero libm):
+    $$s_{t,m} = \sum_{k=0}^{D-1} (\text{f64}(y[t,m,k]) \times \text{f64}(y[t,m,k])), \quad n_{t,m} = \text{sqrt\_f64}(s_{t,m})$$
+    $$c_{t,m} = ((\text{f64}(w_{\text{dt}}[t,m]) \times \text{f64}(|\text{scale}_e|)) \times n_{t,m})$$
+    for every routed candidate extent expert $e = \text{idx}[t,m] - E_{\text{core}} \in [0, E_{\text{old}})$.
+    Any non-finite intermediate value fails closed before committing chunk accumulators.
+  - Criterion score (`reap-mean`: `wsum[e] / max(fire[e], 1)` or `reap-mass`:
+    `wsum[e] / max(token_passes, 1)`) ranks candidates deterministically via
+    `b.score.total_cmp(&a.score).then_with(|| a.expert.cmp(&b.expert))` (within each contiguous
+    group when `n_group > 1`), then sorts surviving indices in strictly ascending order.
+- **`--no-heal` (default, T0 byte-exact, `0` FP ops, `peak_metal_alloc_bytes == 0`):**
+  - Slices per-expert raw payload spans `[local_e * stride .. (local_e + 1) * stride]` verbatim for
+    all homogeneous non-`NVFP4` `(L, role)` tensors and `F32` control tensors without dequantizing
+    or executing any floating-point operations.
+  - Written atomically via `GgufWriter::new` (`general.alignment = 256`, never `new_padded`) +
+    `O_NOFOLLOW` + `ReplacingFile` + `sync_all`, populating `extent.compacted_from`.
+- **`--heal` (T2 `Exact` anchor-distillation + local `imatrix` + T0 exit-30 guard):**
+  - Dequantizes the kept $M_L$ experts via `dequant_f32 -> BF16` and runs short `ExecMode::Exact`
+    anchor-distillation against frozen `{e_1..e_N}` (65-way sparse KL + pre-head MSE + Core-anchor
+    preservation, left-to-right `F32` summation, `AdamW` with `wd_mult = 0.0` on 1D controls and
+    off-tape LFM2 `exp_probs_b`).
+  - Collects local `ScatterAddRows` `imatrix` under `ExecMode::Exact`, encodes target `--quant`
+    weights, and evaluates T0 `evaluate_core_drift_t0` on the final post-quantization compacted
+    weights before publishing `--output`.
+  - Any breach (`kl > 0.08`, `ppl_rel > 0.01`, `router_tv > 0.10`, `router_jaccard < 0.80`,
+    optional `--max-router-js`, or guard `Err`) leaves `--output` untouched, emits
+    `extent: ROLLED BACK compact (exit 30): breached [<guards>]` on `stderr`, emits the 1-line
+    `rustymetal.extent/1` JSON receipt on `stdout`, and exits `30`.
+  - Repeated runs produce bit-identical `.extent.gguf` output bytes (`0-ULP` SHA-256 parity).

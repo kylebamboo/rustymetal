@@ -31,6 +31,11 @@ fn fmt_f64(v: f64) -> String {
     if v.is_finite() { format!("{v}") } else { "null".into() }
 }
 
+fn fmt_opt_f64(v: Option<f64>) -> String {
+    v.filter(|x| x.is_finite())
+        .map_or_else(|| "null".into(), |x| format!("{x}"))
+}
+
 fn fmt_f32(v: f32) -> String {
     if v.is_finite() { format!("{v}") } else { "null".into() }
 }
@@ -232,6 +237,42 @@ impl SealReceipt {
     }
 }
 
+/// Receipt payload for `rustymetal extent compact` (`exit 0 | 30`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactReceipt {
+    pub status: String,
+    pub exit_code: i32,
+    pub extent_id: String,
+    pub output: String,
+    pub inputs_count: usize,
+    pub experts_before: usize,
+    pub experts_after: usize,
+    pub guard_kl: Option<f64>,
+    pub guard_router_tv: Option<f64>,
+    pub rolled_back: bool,
+    pub breached_guards: Vec<String>,
+}
+
+impl CompactReceipt {
+    pub fn to_json_line(&self) -> String {
+        format!(
+            "{{\"schema\":{},\"cmd\":\"compact\",\"status\":{},\"exit_code\":{},\"extent_id\":{},\"output\":{},\"inputs_count\":{},\"experts_before\":{},\"experts_after\":{},\"guard_kl\":{},\"guard_router_tv\":{},\"rolled_back\":{},\"breached_guards\":{}}}",
+            json_quote(EXTENT_RECEIPT_SCHEMA),
+            json_quote(&self.status),
+            self.exit_code,
+            json_quote(&self.extent_id),
+            json_quote(&self.output),
+            self.inputs_count,
+            self.experts_before,
+            self.experts_after,
+            fmt_opt_f64(self.guard_kl),
+            fmt_opt_f64(self.guard_router_tv),
+            self.rolled_back,
+            fmt_str_arr(&self.breached_guards),
+        )
+    }
+}
+
 fn error_inner_msg(err: &Error) -> Option<&str> {
     match err {
         Error::Unsupported(m)
@@ -258,6 +299,7 @@ pub fn classify_error_exit_code(err: &Error) -> i32 {
         || inner.starts_with("extent cache-teacher:")
         || inner.starts_with("extent step:")
         || inner.starts_with("extent exam:")
+        || inner.starts_with("extent compact:")
         || inner.starts_with("bad --layers")
         || inner.starts_with("unknown seal --quant type")
         || inner.starts_with("--mount-staging requires --slots 1")
