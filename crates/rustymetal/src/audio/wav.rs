@@ -20,7 +20,7 @@ pub const MAX_WAV_CHUNKS: usize = 64;
 pub const SAMPLE_RATE: u32 = reference::audio::SAMPLE_RATE;
 /// Maximum mono sample count (`30 s` at `16_000` Hz).
 pub const MAX_SAMPLES: usize = reference::audio::MAX_SAMPLES;
-/// Maximum audio clips per `/v1/embeddings` request or CLI invocation.
+/// Maximum audio clips per HTTP request or CLI invocation.
 pub const MAX_AUDIO_CLIPS_PER_REQUEST: usize = 4;
 /// Maximum output audio tokens per clip (`<= 30 s`).
 pub const MAX_AUDIO_TOKENS_PER_CLIP: usize = 1500;
@@ -323,26 +323,35 @@ pub fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
 }
 
 fn decode_bounded_audio_base64(b64: &str) -> Result<Vec<u8>> {
-    // Reject obviously oversized base64 before allocating the decoded buffer.
-    let non_ws = b64.bytes().filter(|b| !b.is_ascii_whitespace()).count();
-    let est_bytes = (non_ws / 4).saturating_mul(3);
-    if est_bytes > MAX_WAV_BYTES.saturating_add(3) {
-        return Err(Error::InvalidArgument(format!(
-            "audio: input size {est_bytes} bytes exceeds limit ({MAX_WAV_BYTES} bytes)"
-        )));
-    }
-    let bytes = crate::tokenizer::decode_base64(b64)
-        .map_err(|e| Error::InvalidArgument(format!("Invalid base64 value: {e}")))?;
-    if bytes.is_empty() {
+    let invalid = |e| Error::InvalidArgument(format!("Invalid base64 value: {e}"));
+    let len = crate::tokenizer::base64_decoded_len(b64).map_err(invalid)?;
+    if len == 0 {
         return Err(Error::InvalidArgument("Invalid base64 value".into()));
     }
-    if bytes.len() > MAX_WAV_BYTES {
+    if len > MAX_WAV_BYTES {
         return Err(Error::InvalidArgument(format!(
-            "audio: input size {} bytes exceeds limit ({MAX_WAV_BYTES} bytes)",
-            bytes.len()
+            "audio: input size {len} bytes exceeds limit ({MAX_WAV_BYTES} bytes)"
         )));
     }
-    Ok(bytes)
+    crate::tokenizer::decode_base64_with_capacity(b64, len).map_err(invalid)
+}
+
+fn reject_audio_url_scheme(input: &str) -> Result<()> {
+    let starts_with = |scheme: &str| {
+        input.as_bytes().get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme.as_bytes()))
+    };
+    if starts_with("http://") || starts_with("https://") {
+        return Err(Error::Unsupported(
+            "remote audio URLs are not supported: send audio as a data: URI (data:audio/wav;base64,...)".into(),
+        ));
+    }
+    if starts_with("file://") {
+        return Err(Error::Unsupported(
+            "file:// audio URLs are not supported: send audio as a data: URI (data:audio/wav;base64,...)".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decode a `data:audio/wav;base64,...` URI for `/v1/embeddings`, refusing `http(s)://`,
@@ -352,17 +361,7 @@ pub fn audio_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
     if trimmed.is_empty() {
         return Err(Error::InvalidArgument("audio_url without a url".into()));
     }
-    let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("http://") || low.starts_with("https://") {
-        return Err(Error::Unsupported(
-            "remote audio URLs are not supported: send audio as a data: URI (data:audio/wav;base64,...)".into(),
-        ));
-    }
-    if low.starts_with("file://") {
-        return Err(Error::Unsupported(
-            "file:// audio URLs are not supported: send audio as a data: URI (data:audio/wav;base64,...)".into(),
-        ));
-    }
+    reject_audio_url_scheme(trimmed)?;
     let Some(rest) = trimmed.strip_prefix("data:") else {
         return Err(Error::InvalidArgument(
             "audio input must be a data:audio/wav;base64,... URI".into(),
@@ -371,14 +370,13 @@ pub fn audio_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
     let (head, data) = rest
         .split_once(',')
         .ok_or_else(|| Error::InvalidArgument("Invalid uri-encoded base64 value".into()))?;
-    let head_low = head.to_ascii_lowercase();
-    let mime = head_low.split(';').next().unwrap_or("");
-    if !matches!(mime, "audio/wav" | "audio/x-wav" | "audio/wave") {
+    let mime = head.split(';').next().unwrap_or("");
+    if !["audio/wav", "audio/x-wav", "audio/wave"].iter().any(|m| mime.eq_ignore_ascii_case(m)) {
         return Err(Error::InvalidArgument(format!(
             "unsupported audio URI format: data:{head} (expected data:audio/wav;base64,...)"
         )));
     }
-    if !head_low.ends_with("base64") {
+    if !head.as_bytes().last_chunk::<6>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"base64")) {
         return Err(Error::InvalidArgument("uri must be base64 encoded".into()));
     }
     decode_bounded_audio_base64(data)
@@ -398,17 +396,7 @@ pub fn audio_bytes_from_input_audio(data_b64: &str, format: &str) -> Result<Vec<
     if trimmed.starts_with("data:") {
         return audio_bytes_from_data_uri(trimmed);
     }
-    let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("http://") || low.starts_with("https://") {
-        return Err(Error::Unsupported(
-            "remote audio URLs are not supported: send audio as a data: URI (data:audio/wav;base64,...)".into(),
-        ));
-    }
-    if low.starts_with("file://") {
-        return Err(Error::Unsupported(
-            "file:// audio URLs are not supported: send audio as a data: URI (data:audio/wav;base64,...)".into(),
-        ));
-    }
+    reject_audio_url_scheme(trimmed)?;
     decode_bounded_audio_base64(trimmed)
 }
 
@@ -435,4 +423,27 @@ pub fn encode_pcm16_wav_16k(pcm: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&clamped.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_base64_reserves_the_validated_decoded_length() {
+        let mut b64 = "A".repeat(MAX_WAV_BYTES / 3 * 4);
+        b64.push_str("A \nA=="); // one byte beyond the complete groups
+        let decoded = decode_bounded_audio_base64(&b64).unwrap();
+        assert_eq!(decoded.len(), MAX_WAV_BYTES);
+        assert_eq!(decoded.capacity(), MAX_WAV_BYTES);
+        drop(decoded);
+
+        b64.push('A'); // padding can appear between digits in the shared decoder
+        assert_eq!(
+            decode_bounded_audio_base64(&b64).unwrap_err().to_string(),
+            "invalid argument: audio: input size 16777217 bytes exceeds limit (16777216 bytes)"
+        );
+        assert_eq!(decode_bounded_audio_base64("Y = Q\t=\r\n").unwrap(), b"a");
+        assert_eq!(decode_bounded_audio_base64("Y").unwrap_err().to_string(), "invalid argument: Invalid base64 value");
+    }
 }

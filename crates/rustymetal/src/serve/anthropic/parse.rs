@@ -1,7 +1,8 @@
 //! Anthropic `messages` history into the chat messages the prompt renderers take: text, thinking, images, `tool_use`
 //! blocks (rendered in the tool family's syntax, one section per message) and `tool_result` blocks.
 
-use crate::serve::chat::ChatMessage;
+use crate::serve::audio_parts;
+use crate::serve::chat::{AudioParts, ChatMessage};
 use crate::serve::tools::{ToolFamily, serialize_json};
 use crate::json::Json;
 
@@ -14,6 +15,7 @@ pub(super) fn parse_anthropic_messages(
     root: &Json,
     family: ToolFamily,
     mut media: Option<&mut crate::serve::chat::MediaParts>,
+    mut audio: Option<&mut AudioParts>,
 ) -> std::result::Result<ParsedMessages, (u16, &'static str, String)> {
     let bad = |m: String| (400u16, "invalid_request_error", m);
     let mut out = Vec::new();
@@ -104,8 +106,9 @@ pub(super) fn parse_anthropic_messages(
                 // OpenAI path renders a message's `tool_calls`); text after the first block follows the section
                 let mut msg_calls: Vec<(String, String)> = Vec::new();
                 let mut call_at: Option<usize> = None;
-                // with images, blocks are joined as the reference flattens OpenAI parts
-                let has_image = blocks.iter().any(|b| b.get("type").and_then(Json::as_str) == Some("image"));
+                // Media blocks use the same spacing as OpenAI parts.
+                let has_audio = audio_parts::contains_audio(blocks);
+                let has_media = has_audio || blocks.iter().any(|b| b.get("type").and_then(Json::as_str) == Some("image"));
                 let mut last_was_media = false;
                 // image sources in rendering order: tool results come out before the message text
                 let (mut tool_srcs, mut msg_srcs): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
@@ -127,9 +130,22 @@ pub(super) fn parse_anthropic_messages(
                             msg_srcs.push(image_src(b)?);
                             text.push_str(marker.as_deref().unwrap_or(""));
                             last_was_media = true;
+                            if audio.is_some() && b.get("cache_control").is_some_and(|v| !v.is_null()) {
+                                cache_at = Some(text.len());
+                            }
+                        }
+                        "input_audio" | "audio_url" => {
+                            let a = audio.as_deref_mut().ok_or_else(|| bad(crate::vision::media::NO_AUDIO_PROJECTOR.into()))?;
+                            let result = if bty == "input_audio" { a.push_input_audio(b) } else { a.push_audio_url(b) };
+                            result.map_err(|e| bad(e.to_string()))?;
+                            text.push_str(&a.marker);
+                            last_was_media = true;
+                            if b.get("cache_control").is_some_and(|v| !v.is_null()) {
+                                cache_at = Some(text.len());
+                            }
                         }
                         "text" => {
-                            if has_image && !last_was_media && !text.is_empty() {
+                            if has_media && !last_was_media && !text.is_empty() {
                                 text.push('\n');
                             }
                             last_was_media = false;

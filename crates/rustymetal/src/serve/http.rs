@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 const MAX_HEADER_LINE: usize = 16 * 1024;
 const MAX_HEADERS: usize = 128;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const BODY_LIMIT_ERROR: &str = "request body exceeds 32 MiB limit";
 /// Default total deadline covering both HTTP headers and request body.
 pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on each individual socket read timeout so shutdown checks stay responsive.
@@ -169,7 +170,7 @@ fn read_chunked_body<F: Fn() -> bool>(
             break;
         }
         if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
-            return Err(ReadRequestError::PayloadTooLarge("request body exceeds 32 MiB limit".into()));
+            return Err(ReadRequestError::PayloadTooLarge(BODY_LIMIT_ERROR.into()));
         }
         let start = out.len();
         out.resize(start + chunk_len, 0);
@@ -191,6 +192,17 @@ pub fn read_request_classified(
     timeout: Duration,
     is_shutdown: impl Fn() -> bool,
 ) -> std::result::Result<Option<HttpRequest>, ReadRequestError> {
+    read_request_for_ingress(stream, timeout, is_shutdown, &mut false)
+}
+
+/// Record the error envelope once the request line is available, including when
+/// body admission fails before an `HttpRequest` can be constructed.
+pub(super) fn read_request_for_ingress(
+    stream: &TcpStream,
+    timeout: Duration,
+    is_shutdown: impl Fn() -> bool,
+    anthropic: &mut bool,
+) -> std::result::Result<Option<HttpRequest>, ReadRequestError> {
     let dr = DeadlineReader {
         stream,
         deadline: Instant::now() + timeout,
@@ -199,13 +211,14 @@ pub fn read_request_classified(
         aborted: false,
     };
     let mut reader = BufReader::new(dr);
-    let res = read_request_inner(&mut reader);
+    let res = read_request_inner(&mut reader, anthropic);
     let _ = stream.set_read_timeout(None);
     res
 }
 
 fn read_request_inner<F: Fn() -> bool>(
     reader: &mut BufReader<DeadlineReader<'_, F>>,
+    anthropic: &mut bool,
 ) -> std::result::Result<Option<HttpRequest>, ReadRequestError> {
     let Some(req_line) = read_crlf_line(reader, MAX_HEADER_LINE)? else {
         return Ok(None);
@@ -231,6 +244,10 @@ fn read_request_inner<F: Fn() -> bool>(
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (raw_target.to_string(), String::new()),
     };
+
+    *anthropic = method == "POST" && matches!(
+        path.as_str(), "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens"
+    );
 
     let mut headers = HashMap::new();
     let mut saw_blank_terminator = false;
@@ -272,7 +289,7 @@ fn read_request_inner<F: Fn() -> bool>(
             .parse()
             .map_err(|_| ReadRequestError::BadRequest(format!("invalid Content-Length {cl:?}")))?;
         if len > MAX_BODY_BYTES {
-            return Err(ReadRequestError::PayloadTooLarge("request body exceeds 32 MiB limit".into()));
+            return Err(ReadRequestError::PayloadTooLarge(BODY_LIMIT_ERROR.into()));
         }
         let mut buf = vec![0u8; len];
         if len > 0 && let Err(e) = reader.read_exact(&mut buf) {

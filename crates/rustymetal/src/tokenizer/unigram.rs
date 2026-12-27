@@ -630,20 +630,38 @@ fn parse_pretokenizer(pt: Option<&Json>) -> Result<(bool, char, bool)> {
     Ok((ws_split, replacement, add_prefix_space))
 }
 
+fn base64_digit(b: u8) -> std::result::Result<Option<u8>, &'static str> {
+    let digit = match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        b'=' | b'\n' | b'\r' | b' ' | b'\t' => return Ok(None),
+        _ => return Err("invalid base64 character"),
+    };
+    Ok(Some(digit))
+}
+
+/// Exact decoded length under the decoder's whitespace, padding, and trailing-bit rules.
+pub(crate) fn base64_decoded_len(input: &str) -> std::result::Result<usize, &'static str> {
+    let mut digits = 0;
+    for b in input.bytes() {
+        digits += usize::from(base64_digit(b)?.is_some());
+    }
+    Ok(digits / 4 * 3 + digits % 4 * 3 / 4)
+}
+
 pub(crate) fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, &'static str> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    decode_base64_with_capacity(input, input.len() / 4 * 3 + input.len() % 4 * 3 / 4)
+}
+
+pub(crate) fn decode_base64_with_capacity(input: &str, capacity: usize) -> std::result::Result<Vec<u8>, &'static str> {
+    let mut out = Vec::with_capacity(capacity);
     let mut buf = 0u32;
     let mut bits = 0u32;
     for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
-            _ => return Err("invalid base64 character"),
-        };
+        let Some(val) = base64_digit(b)? else { continue };
         buf = (buf << 6) | (val as u32);
         bits += 6;
         if bits >= 8 {

@@ -115,8 +115,9 @@ only, and leaves `GET /lora-adapters` empty for that model. Decoder `GET /props`
 [fused adapter summary](SERVE_REFERENCE.md#sampling-defaults). The content tag is part of the
 [KV cache identity](SERVE_PERSISTENCE.md#file-format-and-fingerprint).
 
-A routed causal chat or embedding request uses the selected model's attached vision and/or audio projectors and
-context limit. See [chat image and audio input](SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](SERVE_REFERENCE.md#multimodal-embeddings).
+Routed Chat Completions, Responses, Messages, and embedding requests use the selected model's
+attached projectors and context limit. Routed Responses audio requires `store: false` and an
+omitted `previous_response_id`, and the token-count routes reject audio. See [chat image and audio input](SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](SERVE_REFERENCE.md#multimodal-embeddings).
 
 Not settable in the file: KV persistence (`--slot-save-path`, `--cache-disk*`, `--context-shift`,
 `--keep`), control vectors, n-gram / draft-length tuning, `--lora-init-without-apply` and

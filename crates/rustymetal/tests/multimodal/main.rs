@@ -38,6 +38,7 @@ mod audio_encoder;
 mod audio_mel;
 mod audio_round1_fixes;
 mod audio_wav_safety;
+mod http_audio_apis;
 mod http_chat_audio;
 mod image_decode;
 mod image_decoder_boundaries;

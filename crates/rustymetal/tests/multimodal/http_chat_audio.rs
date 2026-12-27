@@ -5,7 +5,7 @@
 //! - `chat_audio_refusals`: text-only & vision-only `400 NO_AUDIO_PROJECTOR` (pre-base64),
 //!   5 clips (`> 4` before clip 5), bad format/URL, placeholder mismatch (pre-header/PCM),
 //!   `> ctx_size` pre-decode with NaN IEEE-F32 PCM (per-modality, combined, `--context-shift`,
-//!   mixed image+audio), and deferred `/v1/responses` & `/api/chat` `400 NO_AUDIO_PROJECTOR`.
+//!   mixed image+audio), and deferred `/api/chat` `400 NO_AUDIO_PROJECTOR`.
 //! - `chat_audio_exact_parity`: live `serve_with_listener` & multi-model router (`qwen2.5o` +
 //!   `qwen3vl_merger`), `input_audio` == `audio_url` == direct Exact GPU == CPU `0-ULP`, SSE,
 //!   mixed image+audio, turn-2 `cached_tokens` reuse vs divergence, and `slot_save` refusal.
@@ -62,11 +62,11 @@ const CHAT_OMNI_TOK_JSON: &str = r###"{
   }
 }"###;
 
-fn build_chat_omni_tokenizer() -> Tokenizer {
+pub(super) fn build_chat_omni_tokenizer() -> Tokenizer {
     Tokenizer::from_json(&parse(CHAT_OMNI_TOK_JSON).unwrap()).unwrap()
 }
 
-fn encode_24bit_bmp(w: u32, h: u32) -> Vec<u8> {
+pub(super) fn encode_24bit_bmp(w: u32, h: u32) -> Vec<u8> {
     let row_bytes = (w * 3) as usize;
     let pad = (4 - (row_bytes % 4)) % 4;
     let file_size = 54 + (row_bytes + pad) * h as usize;
@@ -92,7 +92,7 @@ fn encode_24bit_bmp(w: u32, h: u32) -> Vec<u8> {
 
 /// Valid RIFF/WAVE header whose IEEE F32 samples are `sample` (e.g. `f32::NAN`):
 /// `plan_wav` succeeds with 0 PCM allocation; `decode_wav_mono_16k` rejects sample 0 as non-finite.
-fn encode_f32_wav_16k(n_samples: usize, sample: f32) -> Vec<u8> {
+pub(super) fn encode_f32_wav_16k(n_samples: usize, sample: f32) -> Vec<u8> {
     let data_bytes = n_samples * 4;
     let riff_size = 36u32.saturating_add(data_bytes as u32);
     let mut out = Vec::with_capacity(44 + data_bytes);
@@ -115,7 +115,7 @@ fn encode_f32_wav_16k(n_samples: usize, sample: f32) -> Vec<u8> {
     out
 }
 
-fn default_audio_opts() -> AudioFixtureOpts {
+pub(super) fn default_audio_opts() -> AudioFixtureOpts {
     AudioFixtureOpts {
         n_embd: 16,
         n_head: 2,
@@ -257,7 +257,7 @@ fn chat_audio_parsing() {
     assert_eq!((sys, cc), (4, 7));
 }
 
-fn start_server(model: rustymetal::nn::LlamaModel, mut cfg: ServeConfig) -> (std::net::SocketAddr, ShutdownHandle, std::thread::JoinHandle<()>) {
+pub(super) fn start_server(model: rustymetal::nn::LlamaModel, mut cfg: ServeConfig) -> (std::net::SocketAddr, ShutdownHandle, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (tx, rx) = mpsc::channel();
     cfg.host = "127.0.0.1".into();
@@ -375,13 +375,7 @@ fn chat_audio_refusals() {
     assert!(body.contains("prompt with audio (") && body.contains("exceeds server ctx_size (32)"), "{body}");
     assert!(!body.contains("non-finite"), "decoded PCM before combined ctx check: {body}");
 
-    // Deferred `/v1/responses` & `/api/chat` refuse audio with `400 NO_AUDIO_PROJECTOR`.
-    let resp_req = format!(
-        r#"{{"input":[{{"role":"user","content":[{{"type":"input_audio","input_audio":{{"data":"{wav_ok_b64}","format":"wav"}}}}]}}]}}"#
-    );
-    let (code, body) = http_req(addr, "POST", "/v1/responses", &resp_req);
-    assert_eq!(code, 400, "/v1/responses: {body}");
-    assert!(body.contains(NO_AUDIO_PROJECTOR), "/v1/responses: {body}");
+    // Ollama still refuses audio.
     let ollama_req = format!(
         r#"{{"model":"dual","stream":false,"messages":[{{"role":"user","content":[{{"type":"input_audio","input_audio":{{"data":"{wav_ok_b64}","format":"wav"}}}}]}}]}}"#
     );

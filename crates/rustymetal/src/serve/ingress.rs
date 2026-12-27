@@ -14,7 +14,7 @@
 //!    streams or starving `/health` and `/metrics`.
 
 use super::anthropic::write_anthropic_error;
-use super::http::{HttpRequest, ReadRequestError, read_request_classified, write_cors_preflight, write_error, write_read_error};
+use super::http::{HttpRequest, ReadRequestError, read_request_for_ingress, write_cors_preflight, write_error, write_read_error};
 use super::ollama::write_ollama_error;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -427,9 +427,14 @@ fn dispatch_ingress_connection<H: IngressHandler>(
     work_q: &Arc<WorkQueue<(TcpStream, HttpRequest)>>,
     handler: &H,
 ) {
-    let req = match read_request_classified(&stream, handler.read_timeout(), || handler.is_shutdown()) {
+    let mut anthropic = false;
+    let req = match read_request_for_ingress(&stream, handler.read_timeout(), || handler.is_shutdown(), &mut anthropic) {
         Ok(Some(r)) => r,
         Ok(None) | Err(ReadRequestError::Aborted) => return,
+        Err(ReadRequestError::PayloadTooLarge(msg)) if anthropic => {
+            write_anthropic_error(&mut stream, 413, "invalid_request_error", &msg);
+            return;
+        }
         Err(err) => {
             write_read_error(&mut stream, &err);
             return;

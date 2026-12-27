@@ -42,7 +42,7 @@ mod pretokenize;
 mod spm_bpe;
 mod unicode_tables;
 mod unigram;
-pub(crate) use unigram::decode_base64;
+pub(crate) use unigram::{base64_decoded_len, decode_base64, decode_base64_with_capacity};
 mod unigram_gguf;
 mod wordpiece;
 mod wordpiece_load;

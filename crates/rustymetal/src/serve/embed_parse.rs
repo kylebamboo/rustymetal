@@ -2,6 +2,7 @@
 //! token-budget verification, and `encoding_format` parsing for causal ([`super::embed`]) and
 //! bidirectional encoder ([`super::encoder`]) servers.
 
+use super::audio_parts;
 use super::embed::EmbedEncodingFormat;
 use super::engine::{AudioFront, VisionFront};
 use super::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES, image_bytes_from_url};
@@ -81,11 +82,7 @@ fn extract_url_field(v: &Json) -> Option<&str> {
 }
 
 fn parse_input_audio_value(v: &Json) -> std::result::Result<Vec<u8>, HttpErr> {
-    let obj = v.as_object().ok_or_else(|| bad("input_audio must be an object {\"data\": \"<base64>\", \"format\": \"wav\"}"))?;
-    let data = obj.iter().find(|(k, _)| k == "data").and_then(|(_, x)| x.as_str())
-        .ok_or_else(|| bad("input_audio requires string \"data\""))?;
-    let format = obj.iter().find(|(k, _)| k == "format").and_then(|(_, x)| x.as_str())
-        .ok_or_else(|| bad("input_audio requires string \"format\""))?;
+    let (data, format) = audio_parts::input_audio_fields(v).map_err(bad)?;
     audio_bytes_from_input_audio(data, format).map_err(|e| bad(e.to_string()))
 }
 
@@ -133,7 +130,7 @@ fn parse_typed_part(part: &Json, out: &mut Vec<RawPart>) -> std::result::Result<
             out.push(RawPart::Audio(parse_input_audio_value(val)?));
         }
         "audio_url" => {
-            let url = part.get("audio_url").and_then(extract_url_field).or_else(|| part.get("url").and_then(Json::as_str))
+            let url = audio_parts::audio_url_field(part)
                 .ok_or_else(|| bad("audio_url part requires \"audio_url\" string or {\"url\": ...}"))?;
             out.push(RawPart::Audio(audio_bytes_from_data_uri(url).map_err(|e| bad(e.to_string()))?));
         }

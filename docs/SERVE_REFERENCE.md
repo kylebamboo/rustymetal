@@ -146,6 +146,12 @@ the divisor's sign, including signed zero. A zero divisor raises `modulo by zero
   `/api/generate`: top-level `"images"` (not with `"raw": true`); the images go before the text.
   **Responses** `/v1/responses`: `input_image` parts. The same image gives the same media ids on every API, so
   its KV is reused across them.
+- **Responses and Messages audio** accepts both audio wire forms listed above in top-level message
+  content (`input[i].content` and `messages[i].content`), with JSON or SSE output. Mixed text, image,
+  and audio retains the content order. Anthropic `cache_control` breakpoints before or after
+  audio are preserved when using Jinja templates. Responses requires an explicit `"store": false`
+  and an omitted `previous_response_id` on audio requests. Both token-count endpoints reject audio.
+  Audio inside tool outputs is unsupported.
 - Formats: JPEG (baseline / progressive), PNG, GIF (first frame), BMP, decoded to the reference's exact pixels;
   WebP (lossless matches the reference pixels, lossy follows libwebp, and animated WebP uses its first composited frame);
   TGA / PSD / HDR / PIC / PNM refused by name.
@@ -157,7 +163,7 @@ the divisor's sign, including signed zero. A zero divisor raises `modulo by zero
   are verified strictly before pixel or PCM decoding starts. The [image decoder limits](VISION.md#image-admission-and-decode-errors) apply
   when the server decodes pixels. Each reusable prefix boundary (`system_prefix_len`, `cache_control`) grows by the extra tokens
   from media whose placeholders occur strictly before it.
-- Without a vision `--mmproj`, an image part gets HTTP 400 `"image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"`. Without an audio `--mmproj` (text-only or vision-only, or on `/v1/responses` / `/api/chat`), an audio part gets HTTP 400 `"audio input is not supported - hint: if this is unexpected, you may need to provide an audio --mmproj"` before base64 decode.
+- Without a vision `--mmproj`, an image part gets HTTP 400 `"image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"`. Without an audio `--mmproj` (text-only or vision-only, or on `/api/chat`), an audio part gets HTTP 400 `"audio input is not supported - hint: if this is unexpected, you may need to provide an audio --mmproj"` before base64 decode.
 - Images and audio clips are encoded on the model thread when the request is admitted; each becomes media token
   ids (`AUDIO_BIT = 1 << 29` for audio) derived from the SHA-256 of its bytes, so the prefix cache reuses KV only for the same content in the
   same place, and two different items never share a prefix. Media ids are valid for one server run, so KV
@@ -435,7 +441,8 @@ video frame images, and WAV audio. Attach the projector for each modality with
 `--mmproj`. Compatible standard causal stacks and BERT-family encoders such as
 EuroBERT can use the `qwen3vl_merger` vision and `qwen2.5o` Whisper audio projectors.
 Attachment checks projector width and tokenizer markers. Audio HTTP input is supported on
-both `/v1/embeddings` and `/v1/chat/completions` ([chat audio input](#image-and-audio-input---mmproj)).
+`/v1/embeddings`, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`
+([generation audio input](#image-and-audio-input---mmproj)).
 
 ```json
 {

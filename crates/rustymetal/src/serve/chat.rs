@@ -1,6 +1,7 @@
 //! Multi-turn OpenAI chat template encoding, token-level & `<think>...</think>` thought-channel
 //! decoding, stop-string holdback, and RFC 8259 JSON formatting for `rustymetal serve`.
 
+use super::audio_parts::is_audio_part;
 use crate::json::Json;
 use crate::{Error, Result};
 
@@ -62,50 +63,23 @@ impl AudioParts {
         Ok(())
     }
 
-    /// Decode an OpenAI `input_audio` part (`{"input_audio": {"data": ..., "format": "wav"}}`).
+    /// Decode an OpenAI `input_audio` part.
     pub fn push_input_audio(&mut self, part: &Json) -> Result<()> {
         self.check_cap()?;
-        let val = part.get("input_audio").unwrap_or(part);
-        let obj = val.as_object().ok_or_else(|| {
-            Error::InvalidArgument("input_audio must be an object {\"data\": \"<base64>\", \"format\": \"wav\"}".into())
-        })?;
-        let data = obj
-            .iter()
-            .find(|(k, _)| k == "data")
-            .and_then(|(_, x)| x.as_str())
-            .ok_or_else(|| Error::InvalidArgument("input_audio requires string \"data\"".into()))?;
-        let format = obj
-            .iter()
-            .find(|(k, _)| k == "format")
-            .and_then(|(_, x)| x.as_str())
-            .ok_or_else(|| Error::InvalidArgument("input_audio requires string \"format\"".into()))?;
-        self.files.push(crate::audio::audio_bytes_from_input_audio(data, format)?);
+        self.files.push(super::audio_parts::input_audio(part)?);
         Ok(())
     }
 
-    /// Decode an `audio_url` part (`"data:audio/wav;base64,..."` or `{"url": "..."}`).
+    /// Decode an `audio_url` part.
     pub fn push_audio_url(&mut self, part: &Json) -> Result<()> {
         self.check_cap()?;
-        let url = part
-            .get("audio_url")
-            .and_then(|v| match v {
-                Json::String(s) => Some(s.as_str()),
-                Json::Object(_) => v.get("url").and_then(Json::as_str),
-                _ => None,
-            })
-            .or_else(|| part.get("url").and_then(Json::as_str))
-            .ok_or_else(|| Error::InvalidArgument("audio_url part requires \"audio_url\" string or {\"url\": ...}".into()))?;
-        self.files.push(crate::audio::audio_bytes_from_data_uri(url)?);
+        self.files.push(super::audio_parts::audio_url(part)?);
         Ok(())
     }
 }
 
 fn is_image_part(p: &Json) -> bool {
     matches!(p.get("type").and_then(Json::as_str), Some("image_url" | "input_image"))
-}
-
-fn is_audio_part(p: &Json) -> bool {
-    matches!(p.get("type").and_then(Json::as_str), Some("input_audio" | "audio_url"))
 }
 
 fn extract_content_val(

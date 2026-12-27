@@ -300,10 +300,19 @@ pub fn flatten_media(root: &Json, marker: &str) -> Json {
 /// [`flatten_media`], rewriting image parts to `img_marker` and/or audio parts (`input_audio`,
 /// `audio_url`) to `aud_marker`.
 pub fn flatten_media_with_audio(root: &Json, img_marker: Option<&str>, aud_marker: Option<&str>) -> Json {
+    flatten_media_inner(root, img_marker, aud_marker, false)
+}
+
+/// Keep Anthropic block cache metadata across flattening for Jinja rendering.
+pub(super) fn flatten_media_anthropic_audio(root: &Json, img_marker: Option<&str>, aud_marker: &str) -> Json {
+    flatten_media_inner(root, img_marker, Some(aud_marker), true)
+}
+
+fn flatten_media_inner(root: &Json, img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool) -> Json {
     let Json::Object(fields) = root else { return root.clone() };
     let msgs = |v: &Json| -> Json {
         let Json::Array(items) = v else { return v.clone() };
-        Json::Array(items.iter().map(|m| flatten_message(m, img_marker, aud_marker)).collect())
+        Json::Array(items.iter().map(|m| flatten_message(m, img_marker, aud_marker, preserve_cache)).collect())
     };
     Json::Object(fields.iter().map(|(k, v)| (k.clone(), if k == "messages" { msgs(v) } else { v.clone() })).collect())
 }
@@ -340,12 +349,25 @@ fn text_block(t: String) -> Json {
 /// Each run of text / image / audio parts becomes one text part (media as markers, texts joined by
 /// `\n` except next to media); other blocks (tool use / results, thinking) stay in place, a
 /// `tool_result`'s own media becoming marker text inside it.
-fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&str>) -> Vec<Json> {
+fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool) -> Vec<Json> {
     let mut out = Vec::new();
     let mut group: Option<(String, bool)> = None;
-    let flush = |g: &mut Option<(String, bool)>, out: &mut Vec<Json>| {
-        if let Some((t, _)) = g.take() {
-            out.push(text_block(t));
+    let mut cache = None;
+    let flush = |group: &mut Option<(String, bool)>, cache: &mut Option<(usize, &Json)>, out: &mut Vec<Json>| {
+        if let Some((mut text, _)) = group.take() {
+            if let Some((at, cc)) = cache.take() {
+                let suffix = text.split_off(at);
+                out.push(Json::Object(vec![
+                    ("type".into(), Json::String("text".into())),
+                    ("text".into(), Json::String(text)),
+                    ("cache_control".into(), cc.clone()),
+                ]));
+                if !suffix.is_empty() {
+                    out.push(text_block(suffix));
+                }
+            } else {
+                out.push(text_block(text));
+            }
         }
     };
     for p in parts {
@@ -366,9 +388,12 @@ fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&s
                 t.push_str(p.get("text").and_then(Json::as_str).unwrap_or(""));
                 *last_media = false;
             }
+            if preserve_cache && let Some(cc) = p.get("cache_control").filter(|v| !v.is_null()) {
+                cache = Some((t.len(), cc));
+            }
             continue;
         }
-        flush(&mut group, &mut out);
+        flush(&mut group, &mut cache, &mut out);
         match (ptype(p), p) {
             ("tool_result", Json::Object(f))
                 if p.get("content").and_then(Json::as_array).is_some_and(|s| has_media(s, img_marker, aud_marker)) =>
@@ -395,19 +420,19 @@ fn flatten_parts(parts: &[Json], img_marker: Option<&str>, aud_marker: Option<&s
             _ => out.push(p.clone()),
         }
     }
-    flush(&mut group, &mut out);
+    flush(&mut group, &mut cache, &mut out);
     out
 }
 
-fn flatten_message(m: &Json, img_marker: Option<&str>, aud_marker: Option<&str>) -> Json {
+fn flatten_message(m: &Json, img_marker: Option<&str>, aud_marker: Option<&str>, preserve_cache: bool) -> Json {
     let Json::Object(fields) = m else { return m.clone() };
     let n_images = if img_marker.is_some() { m.get("images").and_then(Json::as_array).map_or(0, |a| a.len()) } else { 0 };
     let prefix = img_marker.map_or(String::new(), |im| im.repeat(n_images));
     let content = match m.get("content") {
         Some(Json::Array(parts)) if has_media(parts, img_marker, aud_marker) => {
-            let flat = flatten_parts(parts, img_marker, aud_marker);
+            let flat = flatten_parts(parts, img_marker, aud_marker, preserve_cache);
             match flat.as_slice() {
-                [only] if ptype(only) == "text" => Json::String(prefix + only.get("text").and_then(Json::as_str).unwrap_or("")),
+                [only] if ptype(only) == "text" && only.get("cache_control").is_none() => Json::String(prefix + only.get("text").and_then(Json::as_str).unwrap_or("")),
                 _ if n_images == 0 => Json::Array(flat),
                 _ => Json::Array([vec![text_block(prefix)], flat].concat()),
             }

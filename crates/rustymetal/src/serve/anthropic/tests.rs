@@ -12,10 +12,10 @@ fn images_in_tool_results_come_first_in_rendering_order() {
     )
     .unwrap_or(Json::Null);
     let mut m = crate::serve::chat::MediaParts { marker: "<M>".into(), files: Vec::new() };
-    let (msgs, _, _, _) = parse_anthropic_messages(&root, ToolFamily::QwenJson, Some(&mut m)).unwrap_or_default();
+    let (msgs, _, _, _) = parse_anthropic_messages(&root, ToolFamily::QwenJson, Some(&mut m), None).unwrap_or_default();
     assert_eq!(m.files, vec![b"hi".to_vec(), b"ho".to_vec()]);
     assert_eq!(msgs.iter().map(|c| c.content.as_str()).collect::<Vec<_>>(), vec!["<M>", "<M>q"]);
-    let e = parse_anthropic_messages(&root, ToolFamily::QwenJson, None).err().map(|e| e.2).unwrap_or_default();
+    let e = parse_anthropic_messages(&root, ToolFamily::QwenJson, None, None).err().map(|e| e.2).unwrap_or_default();
     assert!(e.contains("image input is not supported"), "{e}");
 }
 
@@ -31,7 +31,7 @@ fn kimi_history_ids_run_over_the_conversation() {
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"three"}]}]}"#,
     )
     .unwrap_or(Json::Null);
-    let (msgs, extras, _, _) = parse_anthropic_messages(&root, ToolFamily::Kimi, None).unwrap_or_default();
+    let (msgs, extras, _, _) = parse_anthropic_messages(&root, ToolFamily::Kimi, None, None).unwrap_or_default();
     let out = super::super::tools::apply_tools_to_messages(&msgs, Some(&Json::Array(extras)), &[], &ToolChoice::Auto, ToolFamily::Kimi);
     let all: String = out.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("|");
     for want in ["functions.get_time:0<", "functions.get_time:1<", "functions.get_weather:2<", "## Return of functions.get_time:0\none", "## Return of functions.get_time:1\ntwo", "## Return of functions.get_weather:2\nthree"] {
@@ -49,12 +49,12 @@ fn history_calls_are_the_calls_the_prompt_numbers() {
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"x"}]}]}"#,
     )
     .unwrap_or(Json::Null);
-    let (msgs, _, _, calls) = parse_anthropic_messages(&root, ToolFamily::Kimi, None).unwrap_or_default();
+    let (msgs, _, _, calls) = parse_anthropic_messages(&root, ToolFamily::Kimi, None, None).unwrap_or_default();
     assert_eq!(calls, 3);
     assert_eq!(crate::serve::chat::history_call_count(&root), calls, "the two counts agree");
     assert!(msgs[1].content.contains("functions.f:2"), "{}", msgs[1].content);
     let none = crate::json::parse(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap_or(Json::Null);
-    assert_eq!(parse_anthropic_messages(&none, ToolFamily::Kimi, None).map(|p| p.3).unwrap_or(9), 0);
+    assert_eq!(parse_anthropic_messages(&none, ToolFamily::Kimi, None, None).map(|p| p.3).unwrap_or(9), 0);
 }
 
 /// An Anthropic request with tool history but no declared `tools` renders its tool results through the family
@@ -73,7 +73,7 @@ fn tool_history_without_declared_tools_renders_through_the_family() {
     let def = ToolDef { name: "get_time".into(), description: String::new(), parameters: Json::Null, strict: false };
     let families = [ToolFamily::QwenJson, ToolFamily::Qwen4Xml, ToolFamily::Kimi, ToolFamily::Harmony, ToolFamily::Mistral { args_tag: true }, ToolFamily::Generic];
     for family in families {
-        let (msgs, extras, _, calls) = parse_anthropic_messages(&root, family, None).unwrap_or_default();
+        let (msgs, extras, _, calls) = parse_anthropic_messages(&root, family, None, None).unwrap_or_default();
         assert_eq!(calls, 1);
         let extras = Json::Array(extras);
         let bare = apply_tools_to_messages(&msgs, Some(&extras), &[], &ToolChoice::Auto, family);
@@ -120,14 +120,14 @@ fn a_messages_tool_use_blocks_render_as_one_section_like_openai_tool_calls() {
         })
         .collect();
     for family in [ToolFamily::Kimi, ToolFamily::DeepSeek, ToolFamily::Mistral { args_tag: false }, ToolFamily::Mistral { args_tag: true }, ToolFamily::QwenJson, ToolFamily::Harmony] {
-        let (msgs, extras, _, calls) = parse_anthropic_messages(&anth, family, None).unwrap_or_default();
+        let (msgs, extras, _, calls) = parse_anthropic_messages(&anth, family, None, None).unwrap_or_default();
         assert_eq!(calls, 3, "{family:?}");
         let a = apply_tools_to_messages(&msgs, Some(&Json::Array(extras)), &[], &ToolChoice::Auto, family);
         let o = apply_tools_to_messages(&flat, Some(&openai), &[], &ToolChoice::Auto, family);
         let view = |v: &[ChatMessage]| v.iter().map(|m| (m.role.clone(), m.content.clone())).collect::<Vec<_>>();
         assert_eq!(view(&a), view(&o), "{family:?}");
     }
-    let (msgs, _, _, _) = parse_anthropic_messages(&anth, ToolFamily::Kimi, None).unwrap_or_default();
+    let (msgs, _, _, _) = parse_anthropic_messages(&anth, ToolFamily::Kimi, None, None).unwrap_or_default();
     assert_eq!(msgs[1].content.matches("<|tool_calls_section_begin|>").count(), 1, "{}", msgs[1].content);
     assert!(msgs[1].content.contains("functions.get_time:1<"), "{}", msgs[1].content);
 }
@@ -142,7 +142,7 @@ fn tool_use_keeps_block_order_and_id_less_calls_pair_by_position() {
             {"role":"assistant","content":[{"type":"text","text":"before"},{"type":"tool_use","id":"a","name":"f","input":{}},{"type":"text","text":"after","cache_control":{"type":"ephemeral"}},{"type":"tool_use","id":"b","name":"g","input":{}}]}]}"#,
     )
     .unwrap_or(Json::Null);
-    let (msgs, _, _, calls) = parse_anthropic_messages(&root, ToolFamily::Kimi, None).unwrap_or_default();
+    let (msgs, _, _, calls) = parse_anthropic_messages(&root, ToolFamily::Kimi, None, None).unwrap_or_default();
     assert_eq!(calls, 2);
     let c = &msgs[1].content;
     let (sec, after, end) = (c.find("<|tool_calls_section_begin|>"), c.find("after"), c.find("<|tool_calls_section_end|>"));
@@ -158,7 +158,7 @@ fn tool_use_keeps_block_order_and_id_less_calls_pair_by_position() {
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"d","content":"three"}]}]}"#,
     )
     .unwrap_or(Json::Null);
-    let (msgs, extras, _, _) = parse_anthropic_messages(&root, ToolFamily::Kimi, None).unwrap_or_default();
+    let (msgs, extras, _, _) = parse_anthropic_messages(&root, ToolFamily::Kimi, None, None).unwrap_or_default();
     let out = crate::serve::tools::apply_tools_to_messages(&msgs, Some(&Json::Array(extras)), &[], &ToolChoice::Auto, ToolFamily::Kimi);
     let all: String = out.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("|");
     for want in ["## Return of functions.f:0\none", "## Return of functions.g:1\ntwo", "## Return of functions.h:2\nthree"] {
@@ -174,10 +174,43 @@ fn ephemeral_tool_cache_control_and_creation_usage() {
           {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok","cache_control":{"type":"ephemeral"}}]}]
     }"#).unwrap();
     assert_eq!(parse_anthropic_tools(&root, false).unwrap().0[0].name, "f");
-    let (messages, _, _, calls) = parse_anthropic_messages(&root, ToolFamily::QwenJson, None).unwrap();
+    let (messages, _, _, calls) = parse_anthropic_messages(&root, ToolFamily::QwenJson, None, None).unwrap();
     assert_eq!(calls, 1);
     assert_eq!(messages.len(), 2);
     assert_eq!(cache_creation_tokens(true, 20, 12), 8);
     assert_eq!(cache_creation_tokens(true, 20, 20), 0);
     assert_eq!(cache_creation_tokens(false, 20, 0), 0);
+}
+
+#[test]
+fn audio_cache_breakpoint_survives_jinja_flattening() {
+    let tok = Tokenizer::from_json(&crate::json::parse(r###"{
+        "pre_tokenizer":{"type":"WhitespaceSplit"},
+        "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
+            "vocab":{"[UNK]":0,"user":1,"one":2,"audio":3,"two":4,"three":5,"assistant":6}}
+    }"###).unwrap()).unwrap();
+    let render = crate::serve::chat::ChatRenderConfig::build(
+        &tok, false, true,
+        Some("{% for m in messages %}{{ m.role }} {{ m.content }}{% endfor %}{% if add_generation_prompt %} assistant{% endif %}"),
+        None,
+    ).unwrap();
+    for (text_cache, audio_cache, expected) in [
+        (r#","cache_control":{"type":"ephemeral"}"#, "", 2),
+        ("", r#","cache_control":{"type":"ephemeral"}"#, 3),
+    ] {
+        let root = crate::json::parse(&format!(r#"{{"messages":[{{"role":"user","content":[
+            {{"type":"text","text":"one"{text_cache}}},
+            {{"type":"input_audio","data":"YQ==","format":"WaV"{audio_cache}}},
+            {{"type":"text","text":"two"}},{{"type":"text","text":"three"}}
+        ]}}]}}"#)).unwrap();
+        let mut audio = crate::serve::chat::AudioParts { marker: " audio ".into(), files: Vec::new() };
+        let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, ToolFamily::Generic, None, Some(&mut audio)).unwrap();
+        assert_eq!(msgs[0].content, "one audio two\nthree");
+        let flat = crate::serve::media::flatten_media_anthropic_audio(&root, None, &audio.marker);
+        let enc = render.encode_anthropic_request(
+            &tok, &flat, &msgs, &Json::Array(extras), &[], &ToolChoice::Auto, ToolFamily::Generic, false, history_calls,
+        ).unwrap();
+        assert_eq!(enc.tokens, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(enc.cache_control_prefix_len, Some(expected));
+    }
 }

@@ -7,6 +7,7 @@ use super::chat::ChatMessage;
 use super::engine::{GenerationCache, GenerationJob, JobEvent, SharedScheduler};
 use super::radix::prefix_diag::AdmissionEvents;
 use super::http::{HttpRequest, begin_sse_with_headers, write_json, write_json_with_headers};
+use super::audio_parts;
 use super::params::parse_gen_opts;
 use super::sampling::SamplingContext;
 use super::parse_json_body;
@@ -153,6 +154,21 @@ fn anthropic_thinking_disabled(root: &Json, default_kwargs: &[(String, Json)]) -
     }
 }
 
+fn message_parts(root: &Json) -> impl Iterator<Item = &Json> {
+    root.get("messages").and_then(Json::as_array).unwrap_or(&[])
+        .iter().flat_map(audio_parts::content_parts)
+}
+
+fn has_tool_result_audio(root: &Json) -> bool {
+    message_parts(root).any(|block| {
+        block.get("type").and_then(Json::as_str) == Some("tool_result")
+            && block.get("content").is_some_and(|content| {
+                audio_parts::is_audio_part(content)
+                    || content.as_array().is_some_and(audio_parts::contains_audio)
+            })
+    })
+}
+
 /// Handle `POST /v1/messages/count_tokens`.
 pub fn handle_count_tokens(
     stream: &mut TcpStream,
@@ -161,10 +177,15 @@ pub fn handle_count_tokens(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
+    if message_parts(&root).any(audio_parts::is_audio_part) || has_tool_result_audio(&root)
+        || root.get("system").and_then(Json::as_array).is_some_and(audio_parts::contains_audio)
+    {
+        return Err((400, "invalid_request_error", audio_parts::COUNT_ERROR.into()));
+    }
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root, sched.chat_render.sort_tools)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
-    let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
+    let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut(), None)?;
     let disable_think = anthropic_thinking_disabled(&root, &sched.chat_render.default_kwargs);
     let root = match sched.vision() {
         Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
@@ -189,6 +210,11 @@ pub fn handle_messages(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
+    let audio_count = audio_parts::count_parts(message_parts(&root));
+    audio_parts::check_generation(audio_count, sched.audio().is_some())?;
+    if has_tool_result_audio(&root) {
+        return Err((400, "invalid_request_error", "audio input in tool_result is not supported".into()));
+    }
     let disable_think = anthropic_thinking_disabled(&root, &sched.chat_render.default_kwargs);
     let mut opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
     // Anthropic `stop_sequences` alias
@@ -215,20 +241,30 @@ pub fn handle_messages(
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root, sched.chat_render.sort_tools)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
-    let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
-    let root = match sched.vision() {
-        Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
-        _ => root,
+    let mut audio = sched.audio().filter(|_| audio_count != 0).map(|a| super::chat::AudioParts { marker: a.marker.clone(), files: Vec::new() });
+    let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut(), audio.as_mut())?;
+    let img_marker = media.as_ref().filter(|m| !m.files.is_empty()).map(|m| m.marker.as_str());
+    let root = if let Some(a) = audio.as_ref().filter(|a| !a.files.is_empty()) {
+        super::media::flatten_media_anthropic_audio(&root, img_marker, &a.marker)
+    } else if let Some(marker) = img_marker {
+        super::media::flatten_media(&root, marker)
+    } else {
+        root
     };
     let mut enc = sched
         .chat_render
         .encode_anthropic_request(tok, &root, &msgs, &Json::Array(extras), &tools, &choice, family, disable_think, history_calls)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
     let files = media.map(|m| m.files).unwrap_or_default();
-    let images = super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?;
-    let has_media = !images.is_empty();
+    let clips = audio.map(|a| a.files).unwrap_or_default();
+    let (images, audio) = if clips.is_empty() {
+        (super::media::apply_images(sched, &files, &mut enc).map_err(|e| (400, "invalid_request_error", e.to_string()))?, Vec::new())
+    } else {
+        super::media::apply_media(sched, &files, &clips, &mut enc)?
+    };
+    let has_media = !images.is_empty() || !audio.is_empty();
     let n_prompt = enc.tokens.len();
-    if has_media && n_prompt >= sched.ctx_size {
+    if !images.is_empty() && n_prompt >= sched.ctx_size {
         return Err((400, "invalid_request_error", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist()).map_err(|t| {
@@ -304,7 +340,7 @@ pub fn handle_messages(
             ext: Default::default(),
             lora: opts.lora,
             media: images,
-            audio: Vec::new(),
+            audio,
             cancelled: Arc::clone(&cancelled),
             tx,
         })

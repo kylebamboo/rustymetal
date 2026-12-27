@@ -9,6 +9,7 @@
 //! - `POST /tokenize`, `POST /detokenize`, `POST /apply-template`, `GET /metrics` (`--metrics`)
 
 pub mod anthropic;
+mod audio_parts;
 mod batch_prefill;
 mod batch_profile;
 mod batch_sample;
