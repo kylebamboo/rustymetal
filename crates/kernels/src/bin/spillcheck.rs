@@ -87,7 +87,7 @@ fn run() -> kernels::metal::Result<ExitCode> {
     };
     let ctx = Context::new()?;
     if paged_only {
-        return reflect(&ctx, &dyadic_kernel_names().collect::<Vec<_>>());
+        return reflect(&ctx, &paged_sealed_kernel_names().collect::<Vec<_>>());
     }
     let mut names = decode_kernel_names(ctx.caps.simdgroup_bf16);
     for name in &names {
@@ -96,7 +96,8 @@ fn run() -> kernels::metal::Result<ExitCode> {
         }
     }
     names.extend(d72_prefill_kernel_names());
-    names.extend(dyadic_kernel_names());
+    names.extend(paged_sealed_kernel_names());
+    names.extend(contiguous_dyadic_kernel_names());
     if ctx.caps.simdgroup_f16_f32 {
         names.extend(["t1_attn_csa2_f32", "t1_attn_csa2_f16"].map(str::to_owned));
         names.extend(["f32", "f16", "bf16"].map(|dt| format!("t1_attn_csa2_reduce_{dt}")));
@@ -214,7 +215,7 @@ fn is_paged_sealed_kernel(name: &str) -> bool {
     name.starts_with("t1_tq4_paged_dyadic_") || name.starts_with("t1_tq4_paged_sealed_")
 }
 
-fn dyadic_kernel_names() -> impl Iterator<Item = String> {
+fn paged_sealed_kernel_names() -> impl Iterator<Item = String> {
     let paged = [64, 80, 128, 256, 512].into_iter().flat_map(|d| {
         ["f32", "f16", "bf16"].map(|dt| format!("t1_tq4_paged_dyadic_sign_d{d}_{dt}"))
     });
@@ -229,6 +230,15 @@ fn dyadic_kernel_names() -> impl Iterator<Item = String> {
         "t1_tq4_paged_dyadic_fold",
         "t1_tq4_paged_dyadic_header",
     ].map(str::to_owned)).chain(attend)
+}
+
+fn contiguous_dyadic_kernel_names() -> impl Iterator<Item = String> {
+    FLASH_DECODE_D.into_iter().flat_map(|d| {
+        ["f32", "f16", "bf16"].map(|dt| format!("t1_tq4_dyadic_route_d{d}_{dt}"))
+            .into_iter()
+            .chain(["f16", "bf16"].map(|dt| format!("t1_tq4_dyadic_block_moments_d{d}_{dt}")))
+            .chain(["f16", "bf16", "f32_kvf16", "f32_kvbf16"].map(|dt| format!("t1_tq4_dyadic_attend_d{d}_{dt}")))
+    })
 }
 
 fn d72_prefill_kernel_names() -> impl Iterator<Item = String> {
@@ -465,19 +475,21 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn dyadic_spill_audit_has_zero_spills_and_fits_sram() -> kernels::metal::Result<()> {
         let ctx = Context::new()?;
-        let lib = ctx.compile_domain_for("t1_tq4_paged_dyadic_fold")?;
-        let mut failures = Vec::new();
-        for name in dyadic_kernel_names() {
-            let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
-            let sram = ctx.pipeline(&name)?.static_threadgroup_memory_length();
-            if flags.register_spill || flags.thread_invariant_register_spill || sram > 16 * 1024 {
-                failures.push(format!("{name} {flags:?} SRAM={sram}"));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        let names = paged_sealed_kernel_names().chain(contiguous_dyadic_kernel_names()).collect::<Vec<_>>();
+        assert_eq!(reflect(&ctx, &names)?, ExitCode::SUCCESS);
         Ok(())
     }
     use std::collections::HashSet;
+
+    #[test]
+    fn contiguous_dyadic_audit_covers_36_kernels_in_the_sealed_domain() {
+        let mut seen = HashSet::new();
+        for name in contiguous_dyadic_kernel_names() {
+            assert_eq!(domain_group(&name), "t1_sealed_tq4", "{name}");
+            assert!(seen.insert(name));
+        }
+        assert_eq!(seen.len(), 36);
+    }
 
     #[test]
     fn parse_args_handles_default_include_gemm_help_and_unknown_flags() {

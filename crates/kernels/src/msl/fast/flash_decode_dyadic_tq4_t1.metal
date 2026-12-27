@@ -32,7 +32,7 @@ template <typename T, uint D>
     device const half* means_k [[buffer(4)]], device const uint* vq [[buffer(7)]],
     device const half* vm [[buffer(8)]], device const half* means_v [[buffer(9)]],
     device const uint* rope [[buffer(11)]], device const uint* route [[buffer(13)]],
-    constant RxDyadicAttn& p [[buffer(16)]], device float* moments [[buffer(17)]],
+    device const RxDyadicAttn& p [[buffer(16)]], device float* moments [[buffer(17)]],
     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float key[D];
@@ -150,7 +150,7 @@ template <typename Q, uint D>
 __attribute__((always_inline)) static inline void t1_dyadic_tile_summary(
     device const Q* q, device const uint* rope, ulong row, device const float* node,
     device const float* moments, device const uint* ids, uint2 range, float count,
-    device const uint* layout, float2 anchor, uint tid, bool participate, constant RxDyadicAttn& p,
+    device const uint* layout, float2 anchor, uint tid, bool participate, device const RxDyadicAttn& p,
     thread RxDyadicAccum& acc, threadgroup float* partial, threadgroup float* pair_key
 ) {
     const float taken = float(64u * (range.y - range.x)), kept = count - taken;
@@ -212,7 +212,7 @@ __attribute__((always_inline)) static inline void t1_dyadic_tile_summary(
     device const T* vt [[buffer(10)]], device const uint* rope [[buffer(11)]], \
     device const uint* layout [[buffer(12)]], device const uint* route [[buffer(13)]], \
     device const float* forest [[buffer(14)]], device Q* y [[buffer(15)]], \
-    constant RxDyadicAttn& p [[buffer(16)]], device const float* moments [[buffer(17)]], \
+    device const RxDyadicAttn& p [[buffer(16)]], device const float* moments [[buffer(17)]], \
     device float* partial [[buffer(18)]], uint3 tg [[threadgroup_position_in_grid]], \
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 template <typename Q, typename T, uint D>
@@ -382,7 +382,7 @@ static inline uint t1_dyadic_score_key(float score) {
 }
 template <typename Q, uint D>
 static inline void t1_dyadic_sign_tile(
-    device const Q* q, constant RxDyadicRoute& p, uint head, uint qfirst, uint count,
+    device const Q* q, device const RxDyadicRoute& p, uint head, uint qfirst, uint count,
     uint lane, uint sg, threadgroup uint* signs, threadgroup float2* butterfly
 ) {
     for (uint r = 0u; r < count; ++r) {
@@ -457,7 +457,7 @@ template <typename Q, uint D>
     device const uint* sketches [[buffer(1)]],
     device const uint* prior [[buffer(2)]],
     device uint* routes [[buffer(3)]],
-    constant RxDyadicRoute& p [[buffer(4)]],
+    device const RxDyadicRoute& p [[buffer(4)]],
     uint head [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -558,7 +558,7 @@ template <typename Q, uint D>
 }
 #define RX_T1_DYADIC_ROUTE(D, Q, S) \
 template [[host_name("t1_tq4_dyadic_route_d" #D "_" #S)]] kernel void t1_tq4_dyadic_route<Q, D>( \
-    device const Q*, device const uint*, device const uint*, device uint*, constant RxDyadicRoute&, uint, uint, uint, uint);
+    device const Q*, device const uint*, device const uint*, device uint*, device const RxDyadicRoute&, uint, uint, uint, uint);
 #define RX_T1_DYADIC_ROUTE_TYPES(D) \
     RX_T1_DYADIC_ROUTE(D, half, f16) \
     RX_T1_DYADIC_ROUTE(D, bfloat, bf16) \
