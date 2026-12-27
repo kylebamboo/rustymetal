@@ -54,7 +54,11 @@ impl KvCache {
     pub(crate) fn mla_sparse_prefill(
         &self, layer: usize, active: &Array, updated: &Array, rotary: &Rotary<'_>,
     ) -> Result<Option<Array>> {
-        if self.config().dyadic_sparse.is_some() && self.mla_sparse_eligible()
+        let Some(config) = self.config().dyadic_sparse else { return Ok(None) };
+        if config.top_k == 0 {
+            return Err(Error::InvalidArgument("dyadic sparse top_k must be >= 1".into()));
+        }
+        if self.mla_sparse_eligible()
             && let Some(([tree, _], true)) = self.mla_seal_gpu(layer, active, updated, rotary)?
         {
             return Ok(Some(active.with_mla_seal(&tree)?));
@@ -134,6 +138,9 @@ impl KvCache {
         let &[batch, 1, rows, WIDTH] = active.shape() else { return Ok(None) };
         if active.device() != Device::Gpu {
             return Ok(None);
+        }
+        if batch == 0 {
+            return Err(ops::bad_shape());
         }
         let blocks = rows.saturating_sub(SINK) / PAGE;
         if blocks == 0 {

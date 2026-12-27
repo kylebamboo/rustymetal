@@ -58,8 +58,9 @@ pub(crate) fn adjust_kv_estimate(
                 } else {
                     backing
                 };
-                est.bytes = est.bytes.saturating_add(resident).saturating_add(metadata);
-                if config.dyadic_sparse.is_some() {
+                est.bytes = est.bytes.saturating_add(resident);
+                if config.dyadic_sparse.is_some() && !step.is_pass2 && dsa.indexer.is_none() && dsa.share_group.is_none() {
+                    est.bytes = est.bytes.saturating_add(metadata);
                     est.bytes_per_token = est.bytes_per_token.saturating_add(crate::mla::dyadic::METADATA_BYTES_PER_TOKEN);
                 }
                 // Pass 2 attends to a window but currently appends through the flat MLA

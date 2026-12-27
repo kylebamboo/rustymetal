@@ -1,6 +1,6 @@
 use crate::alloc::Storage;
 use crate::eval::NodeEncoder;
-use crate::{Array, Error, Result};
+use crate::{Array, Dtype, Error, Result};
 use kernels::metal::{ComputePipeline, MTLSize};
 use std::sync::Arc;
 
@@ -96,7 +96,7 @@ impl Shape {
     }
 }
 
-fn bad_shape() -> Error {
+pub(super) fn bad_shape() -> Error {
     Error::InvalidArgument("invalid dyadic sparse MLA input layout".into())
 }
 
@@ -195,19 +195,27 @@ pub(crate) fn encode_seal(
     ins: &[Arc<Storage>],
     out: &Storage,
 ) -> Result<usize> {
+    let &[batch, capacity, tree::RECORD] = node.shape() else { return Err(bad_shape()) };
+    let packed = |a: &Array| a.dtype() == Dtype::U32 && a.offset() == 0 && a.is_row_major();
     let (prefix, coeff, old_capacity) = match inputs {
         [_, _] if first == 0 => (0, 1, 0),
-        [old, _, _] if first != 0 => (1, 2, old.shape()[1]),
+        [old, _, _] if first != 0 => {
+            let &[old_b, old_cap, tree::RECORD] = old.shape() else { return Err(bad_shape()) };
+            if old_b != batch || !packed(old) {
+                return Err(bad_shape());
+            }
+            (1, 2, old_cap)
+        }
         _ => return Err(bad_shape()),
     };
-    let &[batch, capacity, tree::RECORD] = node.shape() else { return Err(bad_shape()) };
     let kv = &inputs[prefix];
     let &[b, 1, rows, WIDTH] = kv.shape() else { return Err(bad_shape()) };
     let kv_bs = usize::try_from(kv.strides()[0]).map_err(|_| bad_shape())?;
-    if batch != b || first >= blocks || blocks > capacity || blocks > super::MAX_BLOCKS
-        || blocks > rows.saturating_sub(SINK) / PAGE || old_capacity < first
+    if batch == 0 || batch != b || first >= blocks || blocks > capacity || capacity > super::MAX_BLOCKS
+        || blocks > rows.saturating_sub(SINK) / PAGE || old_capacity < first || old_capacity > super::MAX_BLOCKS
         || kv.strides()[2..] != [WIDTH as isize, 1]
         || (b > 1 && kv_bs < rows * WIDTH) || inputs[coeff].shape() != [tree::COEFFS]
+        || !packed(node) || !packed(&inputs[coeff])
     {
         return Err(bad_shape());
     }

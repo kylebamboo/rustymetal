@@ -393,7 +393,7 @@ pub fn restore_checkpoint_into_cache(
     {
         return Err(RestoreRejectReason::PartialLayerOrShapeMismatch);
     }
-    if crate::eval(&cache.arrays()).is_err() {
+    if cache.eval_arrays(&[]).is_err() {
         return Err(RestoreRejectReason::CachePoisonedOrShorter);
     }
 

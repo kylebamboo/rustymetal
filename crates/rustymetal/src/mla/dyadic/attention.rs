@@ -119,14 +119,55 @@ fn gate(score: f32, anchor: f32) -> f32 {
     }
 }
 
+fn forward_retained(
+    m: &mut [f32], latent: &[f32], low: usize, high: usize, selected: &[usize], phase: &Phase<'_>,
+) {
+    let kept = high - low - selected.len();
+    let mut pages = Vec::with_capacity(kept);
+    let mut selected = selected.iter().copied().peekable();
+    let mut index_sum = 0;
+    m.fill(0.0);
+    for page in low..high {
+        if selected.next_if_eq(&page).is_some() {
+            continue;
+        }
+        let pos = SINK + page * PAGE;
+        let mut leaf = [0.0; MOMENT];
+        for r in pos..pos + PAGE {
+            accumulate(&mut leaf, &latent[r * WIDTH..(r + 1) * WIDTH], r, phase);
+        }
+        for d in 0..WIDTH {
+            m[d] = add(m[d], leaf[d]);
+        }
+        pages.push(leaf);
+        index_sum += page - low;
+    }
+    for d in 0..WIDTH {
+        let mean = div(m[d], kept as f32);
+        m[d] = mean;
+        let m2 = pages.iter().fold(0.0, |sum, leaf| {
+            let delta = sub(leaf[d], mean);
+            add(sum, fma(PAGE as f32, mul(delta, delta), leaf[WIDTH + d]))
+        });
+        m[WIDTH + d] = if m2.is_finite() { m2.max(0.0) } else { f32::NAN };
+    }
+    let q_pages = index_sum / kept;
+    let r_pages = index_sum % kept;
+    m[POS] = fma(div(r_pages as f32, kept as f32), PAGE as f32, add((SINK + (low + q_pages) * PAGE) as f32, 31.5));
+    m[super::tree::MASS] = f32::from_bits((kept * PAGE) as u32);
+}
+
 pub(super) fn residuals(latent: &[f32], forest: &[f32], ids: &[usize], phase: &Phase<'_>) -> Vec<f32> {
     let mut residuals = forest.to_vec();
     let mut low = 0;
     for m in residuals.as_chunks_mut::<MOMENT>().0 {
         let high = low + count(m) / PAGE;
         let selected = &ids[ids.partition_point(|&p| p < low)..ids.partition_point(|&p| p < high)];
-        if selected.len() == high - low {
+        let kept = high - low - selected.len();
+        if kept == 0 {
             m[super::tree::MASS] = 0.0;
+        } else if kept <= selected.len() && kept <= 16 {
+            forward_retained(m, latent, low, high, selected, phase);
         } else if !selected.is_empty() {
             let mut removed = vec![0.0; MOMENT];
             for &page in selected {

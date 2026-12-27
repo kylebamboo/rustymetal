@@ -13,6 +13,28 @@ pub(crate) struct MlaSparseLayer {
 }
 
 impl KvCache {
+    pub(crate) fn mla_sparse_arrays(&self) -> Vec<Array> {
+        let states = self.mla_sparse
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if states.is_empty() {
+            return Vec::new();
+        }
+        (0..self.mla_kv.len())
+            .filter_map(|layer| states.get(&layer))
+            .flat_map(|state| state.gpu.iter().flatten().cloned())
+            .collect()
+    }
+
+    /// Materialize cache stores and their independent MLA seal graphs together.
+    pub(crate) fn eval_arrays(&self, extra: &[&Array]) -> crate::Result<()> {
+        let sparse = self.mla_sparse_arrays();
+        let mut roots = self.arrays();
+        roots.extend(sparse.iter());
+        roots.extend(extra.iter().copied());
+        crate::eval(&roots)
+    }
+
     pub(crate) fn clear_mla_sparse(&mut self) {
         self.mla_sparse
             .get_mut()

@@ -692,11 +692,7 @@ pub fn rerank_documents(
             full.extend_from_slice(suf);
             *cache = model.new_cache_with(kv_cfg)?;
             let logits = model.forward(&full, cache, true)?;
-            {
-                let mut roots = cache.arrays();
-                roots.push(&logits);
-                crate::eval(&roots)?;
-            }
+            cache.eval_arrays(&[&logits])?;
             raw_scores.push(score_yes_no_logits(&logits, yes_id, no_id)?);
         }
         return Ok((sort_rerank_scores(&raw_scores, k_out), total_tokens));
@@ -704,7 +700,7 @@ pub fn rerank_documents(
 
     *cache = model.new_cache_with(kv_cfg)?;
     let _ = model.forward(&prefix, cache, true)?;
-    crate::eval(&cache.arrays())?;
+    cache.eval_arrays(&[])?;
     let pfx_snap = if cache.has_recurrent_state() {
         Some(cache.snapshot_prefix()?)
     } else {
@@ -721,11 +717,7 @@ pub fn rerank_documents(
         }
         total_tokens = total_tokens.saturating_add(suf.len());
         let logits = model.forward(suf, cache, true)?;
-        {
-            let mut roots = cache.arrays();
-            roots.push(&logits);
-            crate::eval(&roots)?;
-        }
+        cache.eval_arrays(&[&logits])?;
         raw_scores.push(score_yes_no_logits(&logits, yes_id, no_id)?);
     }
     Ok((sort_rerank_scores(&raw_scores, k_out), total_tokens))

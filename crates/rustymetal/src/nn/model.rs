@@ -418,12 +418,9 @@ impl LlamaModel {
                         self.hidden_with_mtp_capture(part, cache, Some(end))?;
                         None
                     };
-                    let mut roots = cache.arrays();
-                    roots.extend(logits.iter());
-                    if cache.mtp_capture_enabled() {
-                        roots.extend(cache.qwen4_last_res_hc.iter());
-                    }
-                    crate::eval(&roots)?;
+                    let hidden = cache.qwen4_last_res_hc.as_ref().filter(|_| cache.mtp_capture_enabled());
+                    let roots: Vec<_> = logits.iter().chain(hidden).collect();
+                    cache.eval_arrays(&roots)?;
                     rows.extend(logits);
                     if cache.mtp_capture_enabled() && let Some(hidden) = cache.take_mtp_hidden() {
                         captures.push(hidden);

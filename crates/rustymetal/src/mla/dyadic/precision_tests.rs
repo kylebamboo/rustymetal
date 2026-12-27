@@ -1,6 +1,9 @@
 use super::*;
 use crate::Device;
+use kernels::metal::MTLSize;
 use reference::check::assert_max_diff_le;
+
+use super::tests::{metadata, values};
 
 const YARN: Scaling = Scaling::Yarn {
     factor: 4.0,
@@ -22,6 +25,114 @@ fn evaluate(
     let q = Array::from_slice(&q.to_vec()?, q.shape(), dev)?.try_astype(q.dtype())?;
     let kv = Array::from_slice(&kv.to_vec()?, kv.shape(), dev)?.try_astype(kv.dtype())?;
     build(&q, &kv, &super::tests::metadata(&kv, blocks, rotary)?, budget, 0.125)
+}
+
+#[test]
+fn mla_dyadic_32k_one_node_matches_cpu_at_k32() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: false };
+    let blocks = 512usize;
+    let rows = SINK + blocks * PAGE + 1;
+    let kv = Array::from_slice(&values(rows * WIDTH, 143), &[1, 1, rows, WIDTH], Device::Cpu)?;
+    let q = Array::from_slice(&values(8 * WIDTH, 287), &[1, 8, 1, WIDTH], Device::Cpu)?;
+    let cpu_meta = metadata(&kv, blocks, &rotary)?;
+    assert_eq!(cpu_meta[1].shape(), [1, 1, MOMENT]);
+    let gpu = evaluate(Device::Gpu, &q, &kv, &rotary, blocks, 32)?.to_vec()?;
+    let cpu = build(&q, &kv, &cpu_meta, 32, 0.125)?.to_vec()?;
+    assert_max_diff_le(&gpu, &cpu, 1e-4, "dyadic MLA 32K, one node, k=32");
+    Ok(())
+}
+
+fn gpu_residuals(tree: &Array, blocks: usize, ids: &[u32]) -> Result<Vec<f32>> {
+    let ctx = crate::context()?;
+    tree.eval()?;
+    let storage = tree.storage().ok_or_else(|| Error::Internal("missing test tree storage".into()))?;
+    let route = ctx.buffer(ids)?;
+    let nodes = blocks.count_ones() as usize;
+    let output = ctx.empty::<u32>(nodes * MOMENT)?;
+    let mut params: Vec<_> = [8, (SINK + blocks * PAGE + 1) as u32, blocks as u32, ids.len() as u32, nodes as u32, 8, 1, 0]
+        .into_iter().flat_map(u32::to_ne_bytes).collect();
+    params.extend(0u64.to_ne_bytes()); // KV stride is unused by the moments pass.
+    params.extend([tree.shape()[1] as u32, super::tree::RECORD as u32].into_iter().flat_map(u32::to_ne_bytes));
+    let pso = ctx.pipeline("t1_mla_dyadic_moments")?;
+    ctx.run(|enc| {
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, storage.buffer(), 0);
+        enc.set_buffer(1, &route, 0);
+        enc.set_buffer(2, &output, 0);
+        enc.set_bytes(3, &params);
+        enc.dispatch_threadgroups(MTLSize::new(WIDTH / 32, nodes, 1), MTLSize::x(128));
+        Ok(())
+    })?;
+    Ok(output.to_vec::<u32>(0, nodes * MOMENT)?.into_iter().map(f32::from_bits).collect())
+}
+
+#[test]
+fn mla_dyadic_533_pages_preserves_narrow_outlier_moments_and_empty_node() -> Result<()> {
+    let rotary = Rotary { theta: 10000.0, scaling: &Scaling::None, interleaved: true, nope: true };
+    let blocks = 533usize;
+    let rows = SINK + blocks * PAGE + 1;
+    let mut latent = vec![0.0; rows * WIDTH];
+    for page in 0..blocks {
+        for r in 0..PAGE {
+            latent[(SINK + page * PAGE + r) * WIDTH] = match (page, r % 2) {
+                (529, 0) => -0.1875,
+                (529, _) => -0.0625,
+                (528 | 530 | 531, 0) => 1000.0,
+                (528 | 530 | 531, _) => -800.0,
+                _ => 0.03125,
+            };
+        }
+    }
+    let kv_cpu = Array::from_slice(&latent, &[1, 1, rows, WIDTH], Device::Cpu)?;
+    let kv_gpu = Array::from_slice(&latent, &[1, 1, rows, WIDTH], Device::Gpu)?;
+    let cpu_meta = metadata(&kv_cpu, blocks, &rotary)?;
+    let gpu_meta = metadata(&kv_gpu, blocks, &rotary)?;
+    let coeff = cpu_meta[2].to_bits()?;
+    let forest: Vec<_> = cpu_meta[1].to_bits()?.into_iter().map(f32::from_bits).collect();
+    let phase = tree::Phase::new(&coeff);
+    let mut query = vec![0.0; WIDTH];
+    query[0] = 0.01;
+    let ids = route::select(&[route::sketch(&query, &coeff); 8], &cpu_meta[0].to_bits()?, 32);
+    assert_eq!(&ids[28..], &[528, 530, 531, 532]);
+    let ids_gpu: Vec<_> = ids.iter().map(|&page| page as u32).collect();
+    let gpu = gpu_residuals(&gpu_meta[0], blocks, &ids_gpu)?;
+    let cpu = attention::residuals(&latent, &forest, &ids, &phase);
+    let mut mean = [0.0; WIDTH];
+    let mut var = [0.0; WIDTH];
+    // The retained page alternates between two exactly representable samples.
+    mean[0] = -0.125;
+    var[0] = 0.00390625;
+    for residual in [&gpu, &cpu] {
+        let nodes = residual.as_chunks::<MOMENT>().0;
+        assert_eq!(tree::count(&nodes[3]), 0);
+        assert_eq!(tree::count(&nodes[2]), PAGE);
+        assert_eq!(nodes[2][tree::POS], (SINK + 529 * PAGE) as f32 + 31.5);
+        assert_max_diff_le(&nodes[2][..WIDTH], &mean, 1e-5, "retained page mean");
+        let actual_var: Vec<_> = nodes[2][WIDTH..2 * WIDTH].iter().map(|m2| m2 / PAGE as f32).collect();
+        assert_max_diff_le(&actual_var, &var, 5e-5, "retained page variance");
+    }
+    let run = |dev, kv: &Array, meta: &[Array]| -> Result<Vec<f32>> {
+        let q = Array::from_slice(&query.repeat(8), &[1, 8, 1, WIDTH], dev)?;
+        build(&q, kv, meta, 32, 0.125)?.to_vec()
+    };
+    assert_max_diff_le(&run(Device::Gpu, &kv_gpu, &gpu_meta)?, &run(Device::Cpu, &kv_cpu, &cpu_meta)?, 1e-4,
+        "dyadic MLA 533 pages with selected outliers");
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_wide_node_centroid_keeps_low_page_index_bits() -> Result<()> {
+    let blocks = 8192usize;
+    let packed = Array::from_indices(
+        &vec![0; blocks * tree::RECORD], &[1, blocks, tree::RECORD], Device::Gpu,
+    )?;
+    // This selected index leaves an odd index sum above 2^24.
+    let selected = 6081;
+    let residual = gpu_residuals(&packed, blocks, &[selected])?;
+    let kept_sum = blocks * (blocks - 1) / 2 - selected as usize;
+    let wanted = (SINK as f64 + 31.5 + PAGE as f64 * kept_sum as f64 / (blocks - 1) as f64) as f32;
+    assert_eq!(residual[tree::POS].to_bits(), wanted.to_bits());
+    Ok(())
 }
 
 #[test]

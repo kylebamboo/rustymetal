@@ -109,7 +109,7 @@ template <typename K>
             const float2 raw = float2(t1_to_f32(kv[row + ab.x]), t1_to_f32(kv[row + ab.y]));
             const float phi = t1_md_phase(float(start + r), cycles);
             const float s = precise::sin(phi), c = precise::cos(phi);
-            const float2 x = fma(float2(raw.y, -raw.x), float2(s), raw * c) / amp;
+            const float2 x = precise::divide(fma(float2(raw.y, -raw.x), float2(s), raw * c), float2(amp));
             t1_md_welford(x, precise::divide(1.0f, float(r + 1)), mean, m2);
         }
         leaf[ab.x] = mean.x;
@@ -197,29 +197,52 @@ RX_MLA_SEAL(bf16, bfloat)
         return;
     }
 
+    // When most pages in a small node were selected, form the retained moments
+    // directly so large selected values cannot cancel the retained variance.
+    const bool forward = kept <= selected && kept <= 16u;
+    threadgroup uint unselected[16];
+    if (forward) {
+        if (group == 0 && lane == 0) {
+            uint page = start, i = 0;
+            for (uint j = first; j < last; ++j) {
+                const uint next = ids[j];
+                while (page < next) unselected[i++] = page++;
+                page = next + 1u;
+            }
+            while (page < start + pages) unselected[i++] = page++;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     threadgroup float sums[4][32];
     threadgroup uint positions[4];
+    const uint n = forward ? kept : selected;
     float sum = 0.0f;
     uint position = 0;
-    for (uint j = first + group; j < last; j += 4u) {
-        const uint id = ids[j];
+    for (uint j = group; j < n; j += 4u) {
+        const uint id = forward ? unselected[j] : ids[first + j];
         sum += tree[id * MD_RECORD + d];
         if (d == 0) position += id - start;
     }
     sums[group][lane] = sum;
     if (d == 0) positions[group] = position;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mean = ((sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane])) / float(selected);
+    const float mean_sum = (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]);
+    const float mean = forward ? precise::divide(mean_sum, float(n)) : mean_sum / float(n);
     if (d == 0 && group == 0) {
-        const uint removed = (positions[0] + positions[1]) + (positions[2] + positions[3]);
-        const uint kept_sum = (pages * (pages - 1u)) / 2u - removed;
-        const float pos = fma(float(kept_sum) / float(kept), float(MD_PAGE), float(MD_SINK + start * MD_PAGE) + 31.5f);
+        const uint index_sum = (positions[0] + positions[1]) + (positions[2] + positions[3]);
+        const uint kept_sum = forward ? index_sum : (pages * (pages - 1u)) / 2u - index_sum;
+        const uint q_pages = kept_sum / kept;
+        const uint r_pages = kept_sum - q_pages * kept;
+        const float pos = fma(precise::divide(float(r_pages), float(kept)), float(MD_PAGE),
+            float(MD_SINK + (start + q_pages) * MD_PAGE) + 31.5f);
         out[MD_POS] = as_type<uint>(pos);
     }
 
     float m2 = 0.0f;
-    for (uint j = first + group; j < last; j += 4u) {
-        device const float* page = tree + ids[j] * MD_RECORD;
+    for (uint j = group; j < n; j += 4u) {
+        const uint id = forward ? unselected[j] : ids[first + j];
+        device const float* page = tree + id * MD_RECORD;
         const float delta = page[d] - mean;
         m2 += fma(float(MD_PAGE), delta * delta, page[MD_WIDTH + d]);
     }
@@ -228,11 +251,15 @@ RX_MLA_SEAL(bf16, bfloat)
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (group == 0) {
         m2 = (variances[0][lane] + variances[1][lane]) + (variances[2][lane] + variances[3][lane]);
-        const float ratio = float(selected) / float(kept);
-        const float delta = whole[d] - mean;
-        out[d] = as_type<uint>(fma(ratio, delta, whole[d]));
-        const float kept_m2 = fma(-float(pages * MD_PAGE) * ratio, delta * delta, whole[MD_WIDTH + d] - m2);
-        out[MD_WIDTH + d] = t1_md_finite(kept_m2) ? as_type<uint>(max(0.0f, kept_m2)) : 0x7fc00000u;
+        float kept_mean = mean;
+        if (!forward) {
+            const float ratio = float(selected) / float(kept);
+            const float delta = whole[d] - mean;
+            kept_mean = fma(ratio, delta, whole[d]);
+            m2 = fma(-float(pages * MD_PAGE) * ratio, delta * delta, whole[MD_WIDTH + d] - m2);
+        }
+        out[d] = as_type<uint>(kept_mean);
+        out[MD_WIDTH + d] = t1_md_finite(m2) ? as_type<uint>(max(0.0f, m2)) : 0x7fc00000u;
     }
 }
 

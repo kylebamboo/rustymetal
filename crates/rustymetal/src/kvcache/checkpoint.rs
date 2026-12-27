@@ -225,7 +225,7 @@ impl KvCache {
     /// pending), so every chunk starts from evaluated stores.
     pub(crate) fn checkpoint(&self) -> Result<Checkpoint> {
         TAKEN.set(TAKEN.get() + 1);
-        crate::eval(&self.arrays())?;
+        self.eval_arrays(&[])?;
         let n = self.layers.len();
         let whole = self.layers.iter().enumerate().map(|(i, layer)| {
             layer.as_ref().filter(|l| self.slot_layout(i).ring > 0 && l.0.device() == Device::Cpu).cloned()
@@ -538,7 +538,7 @@ impl KvCache {
             return Err(Error::Unsupported("truncate_stateless requires a pure-attention cache without recurrent state".into()));
         }
         self.verify_prefix_stores(prefix_len)?;
-        crate::eval(&self.arrays())?;
+        self.eval_arrays(&[])?;
         self.rewind_shared_trunk(prefix_len);
         if prefix_len == 0 {
             self.reserve = 0;
@@ -611,7 +611,7 @@ impl KvCache {
     #[doc(hidden)]
     pub fn truncate_speculative(&mut self, keep: usize) -> Result<()> {
         self.truncate_speculative_no_eval(keep)?;
-        crate::eval(&self.arrays())
+        self.eval_arrays(&[])
     }
 
     /// Schedule draft rollback for a later batched evaluation.
@@ -690,7 +690,7 @@ impl KvCache {
         if let Some(dyadic) = &self.dyadic {
             dyadic.drop_pending_routes();
         }
-        crate::eval(&self.arrays())?;
+        self.eval_arrays(&[])?;
         Ok(KvPrefixSnapshot {
             len: self.len,
             mm_pos: self.mm_prefix(self.len),
@@ -712,7 +712,7 @@ impl KvCache {
             return Err(Error::InvalidArgument("KvPrefixSnapshot layer count mismatch".into()));
         }
         self.verify_prefix_stores(snap.len)?;
-        crate::eval(&self.arrays())?;
+        self.eval_arrays(&[])?;
         self.rewind_shared_trunk(snap.len);
         if snap.len == 0 {
             self.reserve = 0;

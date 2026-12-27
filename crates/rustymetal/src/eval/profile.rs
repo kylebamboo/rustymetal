@@ -201,8 +201,7 @@ pub fn is_attention_kernel(tag: &str) -> bool {
         || tag.starts_with("t1_tq4_flash_decode")
         || tag.starts_with("mla_attn")
         || tag.starts_with("t1_mla_attn")
-        || tag.starts_with("t1_mla_dyadic")
-        || matches!(tag, "KvSoftmaxDots" | "KvPvFix")
+        || matches!(tag, "t1_mla_dyadic_attn" | "t1_mla_dyadic_route" | "t1_mla_dyadic_attend" | "KvSoftmaxDots" | "KvPvFix")
 }
 
 #[cfg(test)]
@@ -336,6 +335,7 @@ mod tests {
             "t1_moe_mm",
             "t1_gemma4_post_attn_norms",
             "t1_mla_kv_prep",
+            "t1_mla_dyadic_seal",
             "t1_qkv_rms_norm_rope",
             "t1_shortconv",
             "KvQuantize",

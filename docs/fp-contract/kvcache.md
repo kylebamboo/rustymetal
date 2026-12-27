@@ -445,7 +445,9 @@ A page's score is the largest sign agreement among heads in that tile. The desce
 
 T0 keeps the scalar binary-carry forest with F32 means and diagonal M2 of the 512 content
 channels and 64 inverse-rotated positional channels, plus integer mass and F32
-position mean (4,616 bytes of payload per node, `MOMENT = 1154` 32-bit words). T0 removes the selected rows in physical order with inverse Welford.
+position mean (4,616 bytes of payload per node, `MOMENT = 1154` 32-bit words). T0 uses
+forward Welford for selected rows in physical order, followed by a monoid remainder,
+or a forward reduction of retained pages under the small-node guard below.
 T1 seals each full page in one threadgroup using the same per-channel Welford order
 and Walsh sketch as T0. Only the rotary pairs are inverse-rotated, once per row at
 seal time. Each page stores 1,152 FP32 moment words plus 16 sketch words. Equal-mass
@@ -455,14 +457,18 @@ including when rebuilding derived metadata from a restored prefix. Each packed
 record reserves an additional 1,152 words for an internal node keyed by its
 binary span's midpoint. Memory estimates include the packed records and coefficients.
 
-For each dyadic node, query-head tile and 32-channel tile, T1 reduces selected-page
-means and centered M2 across SIMD groups, with weight 64 per page. If `B` is the full
-node, `S` the selected rows and `K` the retained rows, it computes
+For each dyadic node, query-head tile and 32-channel tile, T1 reduces page means and
+centered M2 across SIMD groups, with weight 64 per page. When the retained page count
+is at most the selected page count and at most 16, both tiers reduce only the retained
+pages to avoid cancellation from subtracting large selected moments. The retained mean
+is `sum(mu_p) / kept` and `M2_K = sum(M2_p + 64 * (mu_p - mu_K)^2)`. Otherwise, if
+`B` is the full node, `S` the selected rows and `K` the retained rows, T1 computes
 `mu_K = mu_B + (N_S / N_K) * (mu_B - mu_S)` and
 `M2_K = max(0, M2_B - M2_S - (N_B * N_S / N_K) * (mu_B - mu_S)^2)`.
 Non-finite M2 produces a canonical NaN. An empty retained node contributes zero
-mass. The retained position uses the integer sum of retained page indices and
-the fixed within-page midpoint. The content mean also supplies the compressed
+mass. T1 and the guarded T0 path compute the retained position from the integer sum
+of retained page indices, splitting its quotient and remainder before converting to
+F32 and adding the fixed within-page midpoint. The content mean also supplies the compressed
 value. The retained mass is exact. Each retained positional mean is rotated at its retained
 position mean and damped by the Dirichlet factor. The supported middle-page
 count is capped at 65,535 (`MAX_BLOCKS = (1 << 16) - 1`). Rotary frequencies are stored as two F32 parts in

@@ -15,7 +15,7 @@ const ROT: Rotary<'static> = Rotary {
     nope: false,
 };
 
-fn values(n: usize, seed: u64) -> Vec<f32> {
+pub(super) fn values(n: usize, seed: u64) -> Vec<f32> {
     let mut rng = Rng::new(seed);
     (0..n).map(|_| rng.uniform(-0.25, 0.25)).collect()
 }
@@ -324,5 +324,133 @@ fn mla_dyadic_seals_prefill_and_decode_across_tree_growth_and_reset() -> Result<
     let dense = q.try_fast_mla_attention(&active, CONTENT, 0.125, cache.len(), true)?;
     assert_eq!(got.to_bits()?, dense.to_bits()?);
     assert_eq!(cache.mla_sparse.lock().unwrap()[&0].blocks, 2);
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_nonfinal_prefill_chunk_materializes_last_layer_and_releases_latent() -> Result<()> {
+    let mut cache = KvCache::new_mla_cache(
+        2,
+        KvCacheConfig { dyadic_sparse: Some(DyadicSparseConfig::new(2)), ..Default::default() },
+    );
+    let rows = SINK + 2 * PAGE;
+    let latent = Array::from_slice(&values(rows * WIDTH, 31), &[1, 1, rows, WIDTH], Device::Gpu)?;
+    let mut stores = Vec::new();
+    for layer in 0..2 {
+        let (active, next) = cache.mla_append(layer, &latent)?;
+        // A non-final chunk drops its final hidden output and keeps only the cache graphs.
+        assert!(cache.mla_sparse_prefill(layer, &active, &next, &ROT)?.is_some());
+        stores.push(Some(next));
+    }
+    cache.commit_mla(stores, rows)?;
+    assert!(!cache.mla_sparse.lock().unwrap()[&1].gpu.as_ref().unwrap()[0].is_evaluated());
+    cache.eval_arrays(&[])?;
+    assert!(cache.mla_sparse.lock().unwrap()[&1].gpu.as_ref().unwrap()[0].is_evaluated());
+    assert!(cache.mla_store(1).unwrap().donatable(1, 1));
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_prefill_rejects_zero_budget_and_empty_gpu_batch() -> Result<()> {
+    let rows = SINK + PAGE;
+    let shape = [0, 1, rows, WIDTH];
+    let empty = Array::from_slice(&[], &shape, Device::Gpu)?;
+    let cache = |k| KvCache::new_mla_cache(
+        1, KvCacheConfig { dyadic_sparse: Some(DyadicSparseConfig::new(k)), ..Default::default() },
+    );
+    assert!(matches!(cache(0).mla_sparse_prefill(0, &empty, &empty, &ROT),
+        Err(Error::InvalidArgument(msg)) if msg == "dyadic sparse top_k must be >= 1"));
+    let valid = cache(1);
+    assert!(matches!(valid.mla_sparse_prefill(0, &empty, &empty, &ROT),
+        Err(Error::InvalidArgument(msg)) if msg == "invalid dyadic sparse MLA input layout"));
+    assert!(valid.mla_sparse_arrays().is_empty());
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_seal_rejects_invalid_packed_layouts() -> Result<()> {
+    let dev = Device::Gpu;
+    let rows = SINK + 2 * PAGE;
+    let kv = Array::from_slice(&vec![0.0; rows * WIDTH], &[1, 1, rows, WIDTH], dev)?;
+    let coeff = Array::from_indices(&[0; tree::COEFFS + 1], &[tree::COEFFS + 1], dev)?;
+    let good_coeff = coeff.try_slice(0, 0, tree::COEFFS)?;
+    let bad_coeff = coeff.try_slice(0, 1, tree::COEFFS + 1)?;
+    let old = Array::from_indices(&vec![0; 2 * tree::RECORD], &[1, 2, tree::RECORD], dev)?;
+    let check = |old, coeff, dtype| -> Result<()> {
+        let node = Array::op(crate::array::Prim::MlaDyadicSeal { first: 1, blocks: 2 }, dtype,
+            vec![1, 2, tree::RECORD], dev, vec![old, kv.clone(), coeff])?;
+        assert!(matches!(node.eval(), Err(Error::InvalidArgument(msg)) if msg == "invalid dyadic sparse MLA input layout"));
+        Ok(())
+    };
+    check(old.try_reshape(&[2, tree::RECORD])?, good_coeff.clone(), Dtype::U32)?;
+    let float_old = Array::from_slice(&vec![0.0; 2 * tree::RECORD], &[1, 2, tree::RECORD], dev)?;
+    check(float_old, good_coeff.clone(), Dtype::U32)?;
+    let offset_old = Array::from_indices(&vec![0; 3 * tree::RECORD], &[1, 3, tree::RECORD], dev)?;
+    check(offset_old.try_slice(1, 1, 3)?, good_coeff.clone(), Dtype::U32)?;
+    let strided_old = old.try_reshape(&[1, tree::RECORD, 2])?.try_transpose(&[0, 2, 1])?;
+    check(strided_old, good_coeff.clone(), Dtype::U32)?;
+    check(old.clone(), bad_coeff, Dtype::U32)?;
+    let float_coeff = Array::from_slice(&[0.0; tree::COEFFS], &[tree::COEFFS], dev)?;
+    check(old.clone(), float_coeff, Dtype::U32)?;
+    check(old, good_coeff, Dtype::F32)
+}
+
+#[test]
+fn mla_dyadic_sparse_decode_matches_cpu_through_prefix_rewind_and_regrowth() -> Result<()> {
+    let cfg = KvCacheConfig { dyadic_sparse: Some(DyadicSparseConfig::new(32)), ..Default::default() };
+    let rows = SINK + 533 * PAGE + 1;
+    let latent = values(rows * WIDTH, 101);
+    let query = values(8 * WIDTH, 313);
+    let run = |dev| -> Result<Vec<Vec<f32>>> {
+        let mut cache = KvCache::new_mla_cache(1, cfg);
+        let kv = Array::from_slice(&latent, &[1, 1, rows, WIDTH], dev)?;
+        let q = Array::from_slice(&query, &[1, 8, 1, WIDTH], dev)?;
+        let mut result = Vec::new();
+        for blocks in [533, 300, 410] {
+            let visible = SINK + blocks * PAGE;
+            if visible < cache.len() {
+                cache.truncate_stateless(visible)?;
+                assert!(cache.mla_sparse.lock().unwrap().is_empty());
+            } else {
+                let (active, next) = cache.mla_append(0, &kv.try_slice(2, cache.len(), visible)?)?;
+                cache.mla_sparse_prefill(0, &active, &next, &ROT)?;
+                cache.commit_mla(vec![Some(next)], visible - cache.len())?;
+                cache.eval_arrays(&[])?;
+            }
+            let (active, next) = cache.mla_append(0, &kv.try_slice(2, visible, visible + 1)?)?;
+            let out = cache.mla_sparse_step(0, &q, (&active, &next), 0.125, &ROT)?.unwrap();
+            assert_eq!(cache.mla_sparse.lock().unwrap()[&0].blocks, blocks);
+            assert_eq!(out.pending().unwrap().1.len(), if dev == Device::Gpu { 4 } else { 5 });
+            cache.commit_mla(vec![Some(next)], 1)?;
+            result.push(out.to_vec()?);
+        }
+        Ok(result)
+    };
+    for ((gpu, cpu), blocks) in run(Device::Gpu)?.iter().zip(run(Device::Cpu)?).zip([533, 300, 410]) {
+        reference::check::assert_max_diff_le(gpu, &cpu, 1e-4, &format!("dyadic MLA decode at {blocks} pages"));
+    }
+    Ok(())
+}
+
+#[test]
+fn mla_dyadic_metal_pipelines_have_no_spills_and_fit_threadgroup_memory() -> Result<()> {
+    let ctx = crate::context()?;
+    let lib = ctx.compile_domain_for("t1_mla_dyadic_moments")?;
+    let mut names = ["t1_mla_dyadic_moments", "t1_mla_dyadic_tree_copy", "t1_mla_dyadic_tree_merge"].map(str::to_owned).to_vec();
+    for dt in ["f32", "f16", "bf16"] {
+        names.extend([format!("t1_mla_dyadic_route_{dt}_h8"), format!("t1_mla_dyadic_route_{dt}_h16"),
+            format!("t1_mla_page_moments_{dt}"), format!("t1_mla_dyadic_merge_{dt}")]);
+    }
+    for pair in ["f32", "f16", "bf16", "f32_f16", "f32_bf16"] {
+        names.push(format!("t1_mla_dyadic_attn_{pair}"));
+    }
+    assert_eq!(names.len(), 20);
+    for name in names {
+        let func = lib.function(&name)?;
+        let flags = ctx.device.compute_pipeline_spill_flags(&func)?;
+        assert!(!flags.register_spill && !flags.thread_invariant_register_spill, "{name} spills: {flags:?}");
+        let bytes = ctx.device.new_compute_pipeline(&func)?.static_threadgroup_memory_length();
+        assert!(bytes <= 16 * 1024, "{name} uses {bytes} bytes of threadgroup memory");
+    }
     Ok(())
 }

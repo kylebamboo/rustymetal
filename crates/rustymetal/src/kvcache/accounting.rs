@@ -15,7 +15,7 @@ fn add_array_unique_bytes(a: &Array, seen: &mut HashSet<usize>) -> usize {
                     0
                 };
             }
-            (None, Some((crate::array::Prim::View, ins))) => cur = ins[0].clone(),
+            (None, Some((crate::array::Prim::View | crate::array::Prim::MlaDyadicReady, ins))) => cur = ins[0].clone(),
             _ => return crate::alloc::bucket(cur.size().saturating_mul(cur.dtype().size())),
         }
     }
