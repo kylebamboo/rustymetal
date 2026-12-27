@@ -299,9 +299,10 @@ sidecar ($1 \le M_L < E_{\text{old}}(L)$) with zero Core edits and zero sibling 
   - Slices per-expert raw payload spans `[local_e * stride .. (local_e + 1) * stride]` verbatim for
     all homogeneous non-`NVFP4` `(L, role)` tensors and `F32` control tensors without dequantizing
     or executing any floating-point operations. When paired with precomputed `--scores <file.json>`
-    (`schema: "rustymetal.extent.reap/1"`, `<= 1 MiB`), skips loading Core weights completely
-    (header-only Core check, `peak_metal_alloc_bytes == 0`); without `--scores`, runs T2 `Exact`
-    REAP activation collection above first.
+    (`schema: "rustymetal.extent.reap/1"`, `<= 1 MiB`; duplicate layer IDs in `"layers"` are
+    rejected fail-closed with `extent compact: duplicate layer {layer} in scores JSON (key {k:?})`),
+    skips loading Core weights completely (header-only Core check, `peak_metal_alloc_bytes == 0`);
+    without `--scores`, runs T2 `Exact` REAP activation collection above first.
   - Written atomically via `GgufWriter::new` (`general.alignment = 256`, never `new_padded`) +
     `O_NOFOLLOW` + `ReplacingFile` + `sync_all`, populating `extent.compacted_from`.
 - **`--heal` (T2 `Exact` anchor-distillation + local `imatrix` + T0 exit-30 guard):**

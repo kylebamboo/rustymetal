@@ -1,8 +1,8 @@
 # Weights used in place from the mapped file
 
 A GGUF load used to copy every block-quantised tensor into new anonymous memory (a repack), so a 72 GB model
-held 72 GB of anonymous memory next to its page cache: it loaded in minutes and, on a 96 GB machine, swapped. Q4_K
-and Q6_K tensors are now **the file's own bytes** ([QUANT_LAYOUT.md](QUANT_LAYOUT.md)), so the mapped file serves as
+held 72 GB of anonymous memory next to its page cache: it loaded in minutes and, on a 96 GB machine, swapped. Q4_K,
+Q6_K and Q1_0 tensors are now **the file's own bytes** ([QUANT_LAYOUT.md](QUANT_LAYOUT.md)), so the mapped file serves as
 the weight: no copy, no load time, the pages are clean file pages (resident on demand, shared with the page cache,
 evictable under pressure, not part of the process footprint).
 
@@ -10,16 +10,16 @@ evictable under pressure, not part of the process footprint).
 
 | Tensor | In place? |
 |---|---|
-| Q4_K and Q6_K matrices and expert stacks (`[E, N, K]`, one tensor of the file) | yes, unless the loader stacks them (below) |
+| Q4_K, Q6_K and Q1_0 matrices and expert stacks (`[E, N, K]`, one tensor of the file) | yes, unless the loader stacks them (below) |
 | F32 / F16 / BF16 tensors | yes (as before), when aligned |
 | Q5_K, Q8_0, Q4_0 ... | no: repacked into planes (anonymous memory, the file pages of the range released); each format moves here when its stored bytes become the file's bytes |
-| Q4_K / Q6_K rows that must be permuted at load (Llama `attn_q` / `attn_k` un-permute, Qwen3.5 tiled value heads) | no: copied |
+| Q4_K / Q6_K / Q1_0 rows that must be permuted at load (Llama `attn_q` / `attn_k` un-permute, Qwen3.5 tiled value heads) | no: copied |
 | `Linear::fuse` stacks (fused QKV, gate/up of a dense layer) and legacy per-expert tensors stacked into one | no: a stack of tensors that sit apart in the file is a copy by construction (Qwen3-8B Q4_K_M: 2.5 of its 4.7 GiB) |
-| Fused `ffn_gate_up_exps` (`[E, 2I, D]`, gate rows then up rows per expert; Mistral Small 4, Gemma 4 MoE) | yes, Q4_K and Q6_K: gate and up are row ranges of every expert of the one stack (`GgufWeight::try_split_expert_rows`), read by the gathered kernels with an expert stride (below); a Q6_K part whose start byte offset is `2 mod 4` (odd prefix rows × odd `K/256` blocks) falls back to a contiguous owned copy; other formats are split by a byte copy |
+| Fused `ffn_gate_up_exps` (`[E, 2I, D]`, gate rows then up rows per expert; Mistral Small 4, Gemma 4 MoE) | yes, Q4_K, Q6_K and Q1_0: gate and up are row ranges of every expert of the one stack (`GgufWeight::try_split_expert_rows`), read by the gathered kernels with an expert stride (below); a 2-byte-carrier Q6_K or Q1_0 part whose start byte offset is `2 mod 4` (odd prefix rows × odd blocks per row) falls back to a contiguous owned copy; other formats are split by a byte copy |
 
 A weight is `GgufWeight` over `Array`s; for a mapped tensor the array is a view of one file window at a buffer-local
 element offset (`FileImage::words_view` for 4-byte `Dtype::U32` Q4_K, `FileImage::u16_view` for 2-byte `Dtype::F16`
-raw-bit-carrier Q6_K), exactly as the float tensors have always been. The file is mapped in
+raw-bit-carrier Q6_K and Q1_0), exactly as the float tensors have always been. The file is mapped in
 page-aligned windows (`HostMem::map_file_range`, `newBufferWithBytesNoCopy` on each). Each window is at most
 `min(maxBufferLength, 8 GiB)` — the cap is 2·(2^32 − 1) bytes (just under 8 GiB), the largest page multiple that
 keeps every buffer-local element index in a `u32` for 1-, 2- and 4-byte elements: BF16/F16 (`esize = 2`) index
@@ -32,9 +32,9 @@ stay 32-bit because the index is local to the window, not to the file. Requireme
 - the tensor's bytes lie wholly inside one window (a tensor longer than the window, or one that still crosses a cut, is copied). A span whose page-aligned length is over the window cap is dropped before planning (since `60688c44`): no window can hold it, so a file whose only span is that long gets no window and no Metal buffer at all — `locate` returns `None` and the caller copies it from the read-only map for `slice()`. The cap stays `window_cap(max_buffer)`, so the rule is cap-generic;
 - a single buffer used to be the whole file, so only the first 2^32 words (16 GiB) could be viewed. Mistral Small 4 Q4_K_M (39 GB and 33 GB shards) then kept **25.7 GB of its 72.6 GB mapped** (the Q4_K inside the first 16 GiB of each shard) and copied 29.0 GB of later Q4_K. Windows are what lift that cap (each now at most ~8 GiB so 2-byte BF16/F16 element indices stay in `u32`); the 25.7 GB figure is the single-buffer measurement, not the windowed one;
 - the tensor starts on the alignment required by its kernels: 16 bytes for `Q4_K` (`words_view`, header loaded as one
-  16-byte vector; GGUF default alignment is 32 and a `Q4_K` row is a multiple of 16), and 4 bytes for `Q6_K` (`u16_view`,
-  satisfying Metal `set_buffer` 4-byte alignment while the kernels load 2-byte-aligned 210-byte blocks via
-  `packed_ushort2/4`; GGUF default alignment is 32);
+  16-byte vector; GGUF default alignment is 32 and a `Q4_K` row is a multiple of 16), and 4 bytes for `Q6_K` and `Q1_0`
+  (`u16_view`, satisfying Metal `set_buffer` 4-byte alignment while the kernels load 2-byte-aligned 210-byte `Q6_K` or
+  18-byte `Q1_0` blocks via `ushort` / `packed_ushort2/4`; GGUF default alignment is 32);
 - rows were not permuted (no `owned_raw`).
 
 Everything else that consumes a weight sees the same arrays as before: slicing and row gathers are views or copies as

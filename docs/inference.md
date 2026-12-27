@@ -247,7 +247,7 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
 
 - Weights are memory-mapped where alignment allows. MLX files with unpadded headers get one aligned
   copy at load.
-- GGUF Q4_K tensors, and verbatim Q6_K tensors that lie in one mapped window and are aligned for the `u16` view, are used in place from the mapped file (no repack; a Q6_K tensor that is not is repacked). [MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md): flags
+- GGUF Q4_K tensors, and verbatim Q6_K and Q1_0 tensors that lie in one mapped window and are aligned for the `u16` view, are used in place from the mapped file (no repack; a Q6_K or Q1_0 tensor that is not is repacked). [MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md): flags
   `--prefetch` and `--no-mmap`, accounting, `SIGBUS` on a vanishing volume. The other GGUF block-quantised tensors
   are repacked into their own storage at load; once a tensor is
   repacked, its pages of the read-only file view are released (`ReadOnlyMap::release`: the range is

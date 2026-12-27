@@ -11,8 +11,9 @@ raw 16-bit `Dtype::F16` carrier for Q6_K and Q1_0). Q4_K and Q6_K store the file
 | Q6_K | verbatim: `ql[128]`, `qh[64]`, `scales[16]`, `d` (`f16`) as 105 LE `u16`s (`Dtype::F16` raw bit-carrier) | 105 `u16` | 210 (the file's) | QS plane + 84-byte META per block (was 212 B repacked) |
 
 Q4_0 uses pairs of 32-element blocks, 9 words per 64 elements. Q1_0 uses 128-element blocks.
-Both layouts are described below. Q6_K's 210-byte (105-`ushort`) block is 2-byte aligned, so its kernels read through
-`packed_ushort2/4` (`RxQRead<RxGgufQ6K>` / `T1QRead<T1GgufQ6K>`), while the 4-byte-word formats keep `packed_uint2/4`.
+Both layouts are described below. Q6_K's 210-byte (105-`ushort`) and Q1_0's 18-byte (9-`ushort`) blocks are 2-byte
+aligned, so their kernels read through `ushort` / `packed_ushort2/4` (`RxQRead` / `T1QRead` specializations for
+`Q6K` and `Q1_0`), while the 4-byte-word formats keep `packed_uint2/4`.
 `GgufFormat::interleaved()` names the single-array property (`GgufFormat::verbatim()`: the stored bytes are the file's
 bytes, Q4_K, Q6_K and Q1_0); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q6_K and Q1_0 and `Dtype::U32` for all other formats;
 `qs_per_row(k)` / `k_of_qs_row(elems)` convert between K and the row width. The `meta` plane does not exist:
@@ -81,8 +82,8 @@ untouched, so every T2 result is bit-identical (pinned below).
 | `reference::gguf` (`repack_into_slices`, `dequant_f32`, `Planes`) | Q4_K writes/reads the interleaved row; `meta_per_row` is 0 |
 | `GgufWeight` (`from_blocks`, `try_slice_rows`, `try_take_rows`, `from_planes`, `distinct_planes`) | one array; slicing is a row view of it, gather/stack touch it once |
 | `Linear::fuse` (fused QKV, gate/up), MoE expert stacks, DoRA/LoRA merge, abliterate export, MTP weight lists | stack / slice / evaluate `qs` once; row views of `qs` serve both bindings |
-| T2 kernels (`gguf.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant index (4-byte word index for `u32` formats; `ushort` index for verbatim `RxGgufQ6K`, stride 105 `ushort`s); `RxQRead<F>` specialises 2-byte-aligned `packed_ushort2` loads for `RxGgufQ6K`; `RxGgufQ4K` / `Q5K` / `Q6K::meta` and `::seg` read the block header (stride 36 / 44 words, 105 `ushort`s); the fast segment paths `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
-| T1 kernels (`gguf_mm_t1`, `m5_gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ4K / Q5K / Q6K>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats and `packed_ushort2/4` for verbatim 105-`ushort` `T1GgufQ6K`; [T1 tile staging](fp-contract/quant.md#t1-gguf-tile-staging) covers specialized Q4_K, Q6_K, Q5_K, Q8_0, Q4_0, MXFP4 and NVFP4 paths and vectorized generic low-bit unpacking; `T1GgufQ4K / Q5K / Q6K::seg` and `load_sb` read the block header; `gguf_q6k_t1.metal` uses the quarter-per-lane zero-shuffle `packed_ushort4` schedule (`as_type<uint2>` reassembly) |
+| T2 kernels (`gguf.metal`, `gguf_iq1.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant index (4-byte word index for `u32` formats; `ushort` index for verbatim `RxGgufQ6K` stride 105 `ushort`s and `RxGgufQ1_0` stride 9 `ushort`s); `RxQRead<F>` specialises 2-byte-aligned `ushort` / `packed_ushort2/4` loads for `RxGgufQ6K` and `RxGgufQ1_0`; `RxGgufQ4K` / `Q5K` / `Q6K` / `Q1_0::meta` and `::seg` read the block header (stride 36 / 44 words, 105 / 9 `ushort`s); the fast segment paths `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
+| T1 kernels (`gguf_mm_t1`, `m5_gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, `gguf_lowbit_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ4K / Q5K / Q6K / Q1_0>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats, `packed_ushort2/4` for verbatim 105-`ushort` `T1GgufQ6K`, and `ushort` for verbatim 9-`ushort` `T1GgufQ1_0`; [T1 tile staging](fp-contract/quant.md#t1-gguf-tile-staging) covers specialized Q4_K, Q6_K, Q5_K, Q8_0, Q4_0, MXFP4, NVFP4 and Q1_0 paths and vectorized generic low-bit unpacking; `T1GgufQ4K / Q5K / Q6K / Q1_0::seg` and `load_sb` read the block header; `gguf_q6k_t1.metal` uses the quarter-per-lane zero-shuffle `packed_ushort4` schedule (`as_type<uint2>` reassembly) |
 | CPU executors (`eval/quant.rs`, `moe/cpu.rs`) and the K derivations (`grad.rs`, `moe/vjp.rs`, `array/quant.rs`) | `k_of_qs_row`; the CPU reads the header from `qs` |
 | Other formats | unchanged (planes), see "Types not ported" |
 
@@ -198,8 +199,8 @@ per-super-block pairwise form (`|Δ_row| <= 8 * 2^-23 * ΣM_g`), Q5_K applies `f
 ## Packed weight loads in the generic T1 kernels
 
 The 4-byte-word formats' blocks are only 4-byte aligned, so `t1_load_seg_words`, `t1_load_seg_words_shared` and
-`t1_moe_load_seg_words` read `packed_uint2/4` for every `u32` format, while the verbatim 105-`ushort` Q6_K block is
-2-byte aligned and read through `packed_ushort2/4` (`T1QRead`). Before / after on synthetic weights (cold ring, min
+`t1_moe_load_seg_words` read `packed_uint2/4` for every `u32` format, while the verbatim 105-`ushort` Q6_K and
+9-`ushort` Q1_0 blocks are 2-byte aligned and read through `packed_ushort2/4` / `ushort` (`T1QRead`). Before / after on synthetic weights (cold ring, min
 of 100 reps, two alternating rounds, dense Qwen3-8B shapes and 64 experts x 1536 x 2048 with 8 slots at 8 and 32
 rows through `t1_moe_gguf_qmv` and the bucketed kernels): Q4_0, Q5_0, Q8_0, IQ4_NL, IQ4_XS, Q2_K, Q3_K and MXFP4
 are within +-2% on every shape (single outliers of +30 to +60% in one of two rounds were load from other processes,
@@ -292,6 +293,9 @@ Loaders that rebuild expert stacks from raw rows (fused
 layout (47.06% less). The F16 carrier has shape `[N, 9 * (K / 128)]`. Both QS and META bind
 the same buffer. Aligned file windows map in place, and Class 1 SSD offload reads directly
 into the arena. Odd row prefixes that would put a binding at a 2-byte offset use an aligned copy.
+`tests/quant_layouts/q10_layout.rs` pins every Exact consumer (dequantise, matmul, slice, gather,
+fused stack, transposed VJP, gathered experts, and expert splits) on CPU and GPU against the
+planar baseline hashes.
 
 The following historical decode measurements used the expanded Q1_0 layout and predate compact
 NVFP4 metadata and its dedicated matvec. The 2026-12-20 run of `bench_muse_decode 80 qwen3 FMT` used Qwen3-8B

@@ -188,7 +188,7 @@ doubles the resident set until the page cache is trimmed.
 | kernels read the native blocks (no repack) | ~3 GB (KV cache and activations; the weights are clean file pages) | the file's pages, all reclaimable | new word sources for every format, for decode and prefill and gathered; Q6_K (210 bytes) and Q8_0 (34) blocks are only 2-byte aligned. The dequantised values and chains are unchanged, so the bits are the same and testable against the planes. Load time near zero. Speed to be measured |
 
 Only the last option lowers the footprint, and it is a kernel project for every format, not a
-local change. **Implemented for Q4_K since 2026-12-19 and for Q6_K since 2026-12-21** ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)): both are stored
+local change. **Implemented for Q4_K since 2026-12-19, for Q6_K since 2026-12-21, and for Q1_0 since 2026-12-27** ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)): all three are stored
 as the file's own bytes, so their tensors are used in place from the mapping (GLM-4.7-Flash UD-Q4_K_XL: footprint
 18.99 -> 4.09 GB, load 14 to 24 -> 4 to 7 s); the other formats are repacked as described here.
 
