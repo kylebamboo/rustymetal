@@ -33,9 +33,10 @@ mod tests_unified;
 
 use crate::cli::config::{self, CliOverrides};
 use crate::cli::models;
+use calibration::calibrate_profile;
 use gates::format_rejection;
 use profile_io::{
-    LedgerEntry, ServeKnobs, TuneProfileEntry, append_ledger_entry, calibrate_profile,
+    LedgerEntry, ServeKnobs, TuneProfileEntry, append_ledger_entry,
     default_ledger_path, validate_output_paths, write_tune_profile_atomic,
 };
 use runner::{

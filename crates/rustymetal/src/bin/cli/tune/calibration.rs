@@ -1,15 +1,81 @@
 //! Adapt the loaded decoder to the bounded checkpoint calibration protocol.
 
+use super::runner::{LiveModelEvaluator, compute_roofline_seed};
+use super::stats::EnvSnapshot;
+use super::{TuneArgs, TuneConfig};
 use reference::tq4::{SEAL_ROWS, SINK_ROWS, TAIL_ROWS};
 use rustymetal::kvcache::topology::{KvModelTopology, KvSpanKind};
 use rustymetal::kvcache::{DyadicDeltaMode, DyadicSparseConfig, KvCacheConfig, KvQuant};
 use rustymetal::nn::{FeedForward, KvCache, Linear, LlamaModel, Projections};
 use rustymetal::offload::cli::tq4_mode_for_model;
+use rustymetal::preflight::Facts;
 use rustymetal::preflight::autotune::calibrate::{
     CalibrationModel, KvProbeArm, REQUIRED_CONTEXT, SPARSE_TOP_K, ScheduleKind, ScheduleShape,
     probe_schedules,
 };
-use rustymetal::{Array, Device, ExecMode, MatmulImpl, Result, T1Thresholds};
+use rustymetal::preflight::autotune::{
+    CheckpointProfileIdentity, UnifiedProfileMode, UnifiedProfileStore, compute_checkpoint_fingerprint,
+};
+use rustymetal::{Array, Device, Error, ExecMode, MatmulImpl, Result, T1Thresholds};
+use std::path::Path;
+
+/// Resolve the checkpoint profile before loading model weights. Only a miss or
+/// an explicit refresh constructs the live GPU evaluator.
+pub(super) fn calibrate_profile(
+    cfg: &TuneArgs,
+    path: &Path,
+    facts: &Facts,
+) -> std::result::Result<(), String> {
+    let mode = UnifiedProfileMode {
+        exec_mode: if cfg.exact { ExecMode::Exact } else { ExecMode::Fast },
+        device: if cfg.cpu { Device::Cpu } else { Device::Gpu },
+        no_tune_profile: cfg.no_tune_profile,
+        recalibrate: cfg.recalibrate,
+    };
+    let mut document_store = None;
+    let resolved = UnifiedProfileStore::resolve(
+        mode,
+        || {
+            let dir = UnifiedProfileStore::default_dir().ok_or_else(|| {
+                Error::Io("tune: cannot determine profiles path (set XDG_CACHE_HOME or HOME)".into())
+            })?;
+            let identity = CheckpointProfileIdentity::current(facts);
+            let fingerprint = compute_checkpoint_fingerprint(path, &identity)?;
+            let store = UnifiedProfileStore::new(dir, fingerprint, identity);
+            document_store = Some(store.clone());
+            Ok(store)
+        },
+        || {
+            EnvSnapshot::capture()
+                .check_acceptable(cfg.allow_battery)
+                .map_err(|reason| Error::InvalidArgument(format!("tune: aborted before start: {reason}")))?;
+            let seed = compute_roofline_seed(path, facts, cfg.ctx_len, cfg.allow_battery)
+                .map_err(Error::InvalidArgument)?;
+            let mut initial = TuneConfig::default();
+            let evaluator = LiveModelEvaluator::load(
+                path,
+                cfg.ctx_len,
+                cfg.steps,
+                cfg.profile,
+                seed.watchdog_limits,
+                &mut initial,
+                cfg.long_ctx,
+            )
+            .map_err(Error::InvalidArgument)?;
+            evaluator.calibrate_checkpoint(mode)?.ok_or_else(|| {
+                Error::Unsupported("tune: checkpoint calibration requires Fast GPU execution".into())
+            })
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some((profile, summary)) = resolved {
+        eprintln!("{}", summary.format(&profile));
+        if cfg.as_json && let Some(store) = document_store {
+            println!("{}", store.document(&profile).map_err(|e| e.to_string())?.to_json());
+        }
+    }
+    Ok(())
+}
 
 pub(super) struct LiveCalibrationModel<'a> {
     model: &'a LlamaModel,

@@ -8,7 +8,7 @@ fn tune_bypass_aliases_skip_profile_resolution_even_when_recalibrating() {
         let args = [flag.into(), "--recalibrate".into()];
         let cfg = parse_args(&args).unwrap_or_else(|e| panic!("bypass and refresh flags: {e}"));
         assert!(cfg.no_tune_profile && cfg.recalibrate && !cfg.legacy_search);
-        super::profile_io::calibrate_profile(
+        super::calibration::calibrate_profile(
             &cfg,
             Path::new("missing-checkpoint.gguf"),
             &Facts::default(),

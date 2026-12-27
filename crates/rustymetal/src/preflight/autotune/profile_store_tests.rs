@@ -275,7 +275,7 @@ fn profile_refuses_fifo_directory_and_symlink_targets() {
             .is_symlink()
     );
     fs::remove_file(&path).unwrap_or_else(|e| panic!("remove symlink: {e}"));
-    fs::write(&fifo.with_extension("json"), b"keep")
+    fs::write(fifo.with_extension("json"), b"keep")
         .unwrap_or_else(|e| panic!("regular file: {e}"));
     let ordinary = fifo.with_extension("json");
     std::os::unix::fs::symlink(&ordinary, &path)
