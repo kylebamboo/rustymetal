@@ -500,8 +500,7 @@ pub(super) fn plan_overridden_filtered(
                         i_attn_v += 1;
                     }
                     (QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ2M, Category::FfnDown) => {
-                        let (idx, total) = ffn_idx(&t.name, i_ffn_down)?;
-                        if idx < total / 8 {
+                        if i_ffn_down < n_layer / 8 {
                             ty = if matches!(qt, QuantType::IQ2S | QuantType::IQ2M) {
                                 GgmlType::IQ3_S
                             } else {

@@ -152,6 +152,89 @@ fn write_moe8(path: &Path) {
     w.finish().unwrap();
 }
 
+fn write_moe8_shared_16(path: &Path) {
+    let vocab = 64usize;
+    let tokens: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+    let tok_types: Vec<i32> = vec![1; vocab];
+    let md = vec![
+        ("general.architecture".into(), Value::String("qwen2moe".into())),
+        ("general.name".into(), Value::String("synth-qwen2moe8".into())),
+        ("qwen2moe.block_count".into(), Value::U32(16)),
+        ("qwen2moe.context_length".into(), Value::U32(256)),
+        ("qwen2moe.embedding_length".into(), Value::U32(256)),
+        ("qwen2moe.feed_forward_length".into(), Value::U32(256)),
+        ("qwen2moe.attention.head_count".into(), Value::U32(4)),
+        ("qwen2moe.attention.head_count_kv".into(), Value::U32(4)),
+        ("qwen2moe.rope.freq_base".into(), Value::F32(10000.0)),
+        ("qwen2moe.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+        ("qwen2moe.expert_count".into(), Value::U32(8)),
+        ("qwen2moe.expert_used_count".into(), Value::U32(2)),
+        ("qwen2moe.expert_feed_forward_length".into(), Value::U32(256)),
+        ("qwen2moe.expert_shared_feed_forward_length".into(), Value::U32(256)),
+        ("general.file_type".into(), Value::U32(0)),
+        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+        ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(tok_types))),
+        ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+        ("tokenizer.ggml.bos_token_id".into(), Value::U32(0)),
+        ("tokenizer.ggml.eos_token_id".into(), Value::U32(1)),
+    ];
+    let mut specs = vec![
+        TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::F32, dims: vec![256, vocab] },
+        TensorSpec { name: "output_norm.weight".into(), ty: GgmlType::F32, dims: vec![256] },
+        TensorSpec { name: "output.weight".into(), ty: GgmlType::F32, dims: vec![256, vocab] },
+    ];
+    for l in 0..16 {
+        specs.push(TensorSpec { name: format!("blk.{l}.attn_q.weight"), ty: GgmlType::F32, dims: vec![256, 16] });
+        specs.push(TensorSpec { name: format!("blk.{l}.attn_k.weight"), ty: GgmlType::F32, dims: vec![256, 16] });
+        specs.push(TensorSpec { name: format!("blk.{l}.attn_v.weight"), ty: GgmlType::F32, dims: vec![256, 16] });
+        specs.push(TensorSpec { name: format!("blk.{l}.attn_output.weight"), ty: GgmlType::F32, dims: vec![256, 16] });
+        specs.push(TensorSpec { name: format!("blk.{l}.ffn_down_exps.weight"), ty: GgmlType::F32, dims: vec![256, 8, 8] });
+        specs.push(TensorSpec { name: format!("blk.{l}.ffn_down_shexp.weight"), ty: GgmlType::F32, dims: vec![256, 16] });
+    }
+    let mut rng = Rng::new(131);
+    let mut f = std::fs::File::create(path).unwrap();
+    let mut w = GgufWriter::new(&mut f, &md, specs.clone()).unwrap();
+    for s in &specs {
+        let n: usize = s.dims.iter().product();
+        let vals = if s.dims.len() == 1 { rng.vec(n, 0.8, 1.2) } else { rng.vec(n, -0.3, 0.3) };
+        w.write_tensor(&vals.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+#[test]
+fn iq2_moe8_shared_expert_raw_ffn_down_counter() {
+    let src = tmp("iq2-moe8-shared-16.gguf");
+    write_moe8_shared_16(&src);
+    let g = Gguf::open(&src, Device::Cpu).unwrap();
+    let idx = |name: &str| g.tensors().iter().position(|t| t.name == name).unwrap();
+    for (qt, base, embd, ffn_hi) in [
+        (QuantType::IQ2XXS, GgmlType::IQ2_XXS, GgmlType::Q2_K, GgmlType::Q2_K),
+        (QuantType::IQ2XS, GgmlType::IQ2_XS, GgmlType::Q2_K, GgmlType::Q2_K),
+        (QuantType::IQ2S, GgmlType::IQ2_XS, GgmlType::IQ3_S, GgmlType::IQ3_S),
+        (QuantType::IQ2M, GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::IQ3_S),
+    ] {
+        let p = plan_overridden(&g, qt, true, &PlanOverrides::default()).unwrap();
+        assert_eq!(p[idx("output.weight")], GgmlType::Q5_K, "{qt:?} output");
+        assert_eq!(p[idx("token_embd.weight")], embd, "{qt:?} embd");
+        // n_expert == 8: AttnK/AttnV -> Q4_K, AttnOut -> Q5_K, AttnQ -> base.
+        assert_eq!(p[idx("blk.0.attn_q.weight")], base, "{qt:?} attn_q");
+        assert_eq!(p[idx("blk.0.attn_k.weight")], GgmlType::Q4_K, "{qt:?} attn_k");
+        assert_eq!(p[idx("blk.0.attn_v.weight")], GgmlType::Q4_K, "{qt:?} attn_v");
+        assert_eq!(p[idx("blk.0.attn_output.weight")], GgmlType::Q5_K, "{qt:?} attn_output");
+        // Raw counter i_ffn_down < n_layer / 8 (= 2): only layer 0 (i_ffn_down = 0, 1) promotes;
+        // layer 1 (i_ffn_down = 2, 3) and later stay at base (not promoted via layer_of).
+        assert_eq!(p[idx("blk.0.ffn_down_exps.weight")], ffn_hi, "{qt:?} blk.0 exps");
+        assert_eq!(p[idx("blk.0.ffn_down_shexp.weight")], ffn_hi, "{qt:?} blk.0 shexp");
+        for l in 1..16 {
+            assert_eq!(p[idx(&format!("blk.{l}.ffn_down_exps.weight"))], base, "{qt:?} blk.{l} exps");
+            assert_eq!(p[idx(&format!("blk.{l}.ffn_down_shexp.weight"))], base, "{qt:?} blk.{l} shexp");
+        }
+    }
+}
+
 #[test]
 fn iq2_plan_gates_fallbacks_overrides_and_moe8() {
     for (s, qt, ftype) in [
@@ -387,7 +470,7 @@ fn iq2_byte_identical_to_llama_quantize() {
         assert_eq!(std::fs::read(&ours_p).unwrap(), std::fs::read(&theirs_p).unwrap(), "whole-file mismatch on {tag}");
     }
 
-    // Also verify non-GQA (n_gqa = 1) and 8-expert MoE whole-file parity against llama-quantize.
+    // Also verify non-GQA (n_gqa = 1) and 16-layer 8-expert shared-expert MoE whole-file parity.
     let src_mha = tmp("iq2-llama-cmp-mha.gguf");
     write_synthetic_qwen3(&src_mha, 8, 8, 8, 256, 256, false);
     let gm = Gguf::open(&src_mha, Device::Cpu).unwrap();
@@ -399,5 +482,23 @@ fn iq2_byte_identical_to_llama_quantize() {
         let st = Command::new(&bin).arg("--imatrix").arg(&im_mha_p).arg(&src_mha).arg(&theirs_p).arg(ref_ty).arg("4").output().unwrap();
         assert!(st.status.success(), "llama-quantize mha {ref_ty} failed: {}", String::from_utf8_lossy(&st.stderr));
         assert_eq!(std::fs::read(&ours_p).unwrap(), std::fs::read(&theirs_p).unwrap(), "mha mismatch on {ref_ty}");
+    }
+
+    let src_moe = tmp("iq2-llama-cmp-moe8-shared16.gguf");
+    write_moe8_shared_16(&src_moe);
+    let g_moe = Gguf::open(&src_moe, Device::Cpu).unwrap();
+    let im_moe_p = tmp("iq2-moe8-shared16.imatrix.gguf");
+    let qim_moe = synthetic_imatrix_for(&g_moe, &im_moe_p, false);
+    for (ref_ty, qt) in [
+        ("IQ2_XXS", QuantType::IQ2XXS),
+        ("IQ2_XS", QuantType::IQ2XS),
+        ("IQ2_S", QuantType::IQ2S),
+        ("IQ2_M", QuantType::IQ2M),
+    ] {
+        let (ours_p, theirs_p) = (tmp(&format!("ours-moe8-{ref_ty}.gguf")), tmp(&format!("theirs-moe8-{ref_ty}.gguf")));
+        quantize_gguf(&src_moe, &ours_p, qt, &QuantizeOptions { threads: 4, imatrix: Some(qim_moe.clone()), ..Default::default() }).unwrap();
+        let st = Command::new(&bin).arg("--imatrix").arg(&im_moe_p).arg(&src_moe).arg(&theirs_p).arg(ref_ty).arg("4").output().unwrap();
+        assert!(st.status.success(), "llama-quantize moe8 {ref_ty} failed: {}", String::from_utf8_lossy(&st.stderr));
+        assert_eq!(std::fs::read(&ours_p).unwrap(), std::fs::read(&theirs_p).unwrap(), "moe8 shared16 mismatch on {ref_ty}");
     }
 }

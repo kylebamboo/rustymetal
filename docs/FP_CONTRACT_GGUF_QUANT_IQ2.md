@@ -151,8 +151,8 @@ promotion:
    - `AttnV`: `Q4_K` if `n_gqa >= 4 || n_expert >= 4`, else `Q2_K` (`IQ2_XXS`/`IQ2_XS`) or `IQ3_S`
      (`IQ2_S`/`IQ2_M`).
    - `AttnOut`: keeps default (`IQ2_XXS`/`IQ2_XS`) or promotes to `IQ3_S` (`IQ2_S`/`IQ2_M`).
-   - `FfnDown` (`idx < total / 8`, not `use_more_bits`): `Q2_K` (`IQ2_XXS`/`IQ2_XS`) or `IQ3_S`
-     (`IQ2_S`/`IQ2_M`), else default.
+   - `FfnDown` (raw counter `i_ffn_down < n_layer / 8`, not `get_layer_info` or `use_more_bits`):
+     `Q2_K` (`IQ2_XXS`/`IQ2_XS`) or `IQ3_S` (`IQ2_S`/`IQ2_M`), else default.
 5. **Non-pure `IQ3XXS` (`Category::AttnQ` added):** `AttnQ` and non-8-expert `AttnK` now map to
    `IQ2_S` (`n_expert == 8` keeps `AttnK`/`AttnV -> Q8_0`, `AttnOut -> Q5_K`, `AttnQ -> IQ2_S`),
    making non-pure `iq3_xxs` whole-file byte-identical to `llama-quantize IQ3_XXS`.

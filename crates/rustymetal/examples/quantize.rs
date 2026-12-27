@@ -1,6 +1,6 @@
 //! Quantise a dense, hybrid or MoE model on the CPU, from a GGUF file or a Hugging Face
 //! safetensors directory, to any type `--help` lists: the K-quant mixes (`q2_k*`, `q3_k_s/m/l`,
-//! `q4_k_s/m`, `q5_k_s/m`), the `*_pure` single types, `iq3_xxs`, `iq3_s`, `iq4_nl`, `iq4_xs`, `q6_k`, `q8_0`, the
+//! `q4_k_s/m`, `q5_k_s/m`), the `*_pure` single types, `iq2_xxs/xs/s/m`, `iq3_xxs`, `iq3_s`, `iq4_nl`, `iq4_xs`, `q6_k`, `q8_0`, the
 //! legacy `q4_0/q4_1/q5_0/q5_1`, `mxfp4_moe`, `nvfp4`, `tq1_0`, `tq2_0`, or a plain `f16|bf16|f32` conversion.
 //!
 //! cargo run --release -p rustymetal --example quantize -- --type TYPE --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]
@@ -59,7 +59,7 @@ usage:
   rustymetal quantize --type <TYPE> --input <model.gguf|hf-dir> --output <out.gguf> [OPTIONS]
 
 options:
-  --type TYPE              q4_k_m (q4_k) | q4_k_s | q4_k_pure | q5_k_m (q5_k) | q5_k_s | q5_k_pure | q3_k_l | q3_k_m (q3_k) | q3_k_s | q3_k_pure | q2_k (q2_k_m) | q2_k_s | q2_k_pure | iq3_s | iq3_s_pure | iq3_xxs | iq3_xxs_pure | iq4_nl | iq4_nl_pure | iq4_xs | iq4_xs_pure | q6_k | q8_0 | q5_1 | q5_0 | q4_1 | q4_0 | mxfp4_moe | nvfp4 | tq1_0 | tq2_0 | bf16 | f16 | f32 (required)
+  --type TYPE              q4_k_m (q4_k) | q4_k_s | q4_k_pure | q5_k_m (q5_k) | q5_k_s | q5_k_pure | q3_k_l | q3_k_m (q3_k) | q3_k_s | q3_k_pure | q2_k (q2_k_m) | q2_k_s | q2_k_pure | iq2_m | iq2_m_pure | iq2_s | iq2_s_pure | iq2_xs | iq2_xs_pure | iq2_xxs | iq2_xxs_pure | iq3_s | iq3_s_pure | iq3_xxs | iq3_xxs_pure | iq4_nl | iq4_nl_pure | iq4_xs | iq4_xs_pure | q6_k | q8_0 | q5_1 | q5_0 | q4_1 | q4_0 | mxfp4_moe | nvfp4 | tq1_0 | tq2_0 | bf16 | f16 | f32 (required)
   --input PATH             Dense/hybrid/MoE (.gguf or HF safetensors directory) input model (required)
   --output FILE.gguf       Output .gguf path (required; refuses in-place overwrite)
   --imatrix FILE           Optional rustymetal / reference imatrix (.gguf or legacy .dat) importance matrix (quant types only)
@@ -84,7 +84,7 @@ pub fn run_cli(raw_args: Vec<String>) {
     }
     let usage = || -> ! {
         eprintln!(
-            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq3_s|iq3_s_pure|iq3_xxs|iq3_xxs_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_1|q4_0|q4_k_s|q3_k_l|mxfp4_moe|nvfp4|tq1_0|tq2_0|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T] [--no-ple | --ple-only]\n\
+            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq2_m|iq2_m_pure|iq2_s|iq2_s_pure|iq2_xs|iq2_xs_pure|iq2_xxs|iq2_xxs_pure|iq3_s|iq3_s_pure|iq3_xxs|iq3_xxs_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_1|q4_0|q4_k_s|q3_k_l|mxfp4_moe|nvfp4|tq1_0|tq2_0|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T] [--no-ple | --ple-only]\n\
              --name NAME: general.name for a directory input. Without it the name comes from the model card, \
              config.json `_name_or_path`, or the directory name as given (as the reference converter does: \
              `--input .` gives none; pass --name or the directory's real path)"

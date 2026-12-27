@@ -554,6 +554,19 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
         let t = &src.tensors()[i];
         specs.push(TensorSpec { name: t.name.clone(), ty: types[i], dims: t.dims.clone() });
     }
+    for &i in &order {
+        let (t, ty) = (&src.tensors()[i], types[i]);
+        if ty != t.ty
+            && tensor_weights(&values, t)?.is_none()
+            && matches!(ty, GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "tensor {:?}: {}: importance weights are required",
+                t.name,
+                ty.name().to_ascii_lowercase()
+            )));
+        }
+    }
     let out = crate::gguf_write::ReplacingFile::create(output)?;
     // never truncate an input (inputs are memory-mapped: a truncated mapping faults on read)
     if src.input_files().iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
