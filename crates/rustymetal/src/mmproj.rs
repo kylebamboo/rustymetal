@@ -11,7 +11,7 @@
 //! by default and may be overridden only via `--allow-mmproj-mismatch` (with a pinned stderr
 //! warning).
 
-use crate::gguf::{Value, parse_header_from_file};
+use crate::gguf::{Value, parse_header_from_file, validate_split_headers};
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 
@@ -177,7 +177,7 @@ pub fn read_model_metadata(model_path: &Path, hidden_size: usize) -> ModelMetada
 
 /// Inspect one `--mmproj` GGUF header without mapping tensor payloads.
 pub fn inspect_header(path: &Path) -> Result<ProjectorInfo> {
-    let g = parse_header_from_file(path)?;
+    let g = validate_split_headers(path)?;
     if g.get("prism.hadamard.version").is_some() {
         return Err(Error::Unsupported(
             "GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into(),

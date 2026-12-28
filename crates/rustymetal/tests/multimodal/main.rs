@@ -4,6 +4,9 @@
 use rustymetal::alloc::{kernel_profile, set_kernel_profile};
 use std::sync::Mutex;
 
+#[global_allocator]
+static ALLOCATOR: metal::test_alloc::TestAllocator = metal::test_alloc::TestAllocator;
+
 /// Process-global guard serializing all `ExecMode::Fast` GPU runs & kernel-profile captures across
 /// tests in this binary (prevents concurrent `--test-threads` interference in `PROFILE_TABLE`).
 pub(crate) static PROFILE_LOCK: Mutex<()> = Mutex::new(());

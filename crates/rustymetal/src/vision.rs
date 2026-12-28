@@ -18,7 +18,7 @@ pub mod preprocess;
 mod qwen;
 pub(crate) mod weights;
 
-use crate::gguf::{Gguf, Header, parse_header_from_file};
+use crate::gguf::{Gguf, Header, validate_split_headers};
 use crate::image::RgbImage;
 use crate::{Array, Device, Error, ExecMode, Result};
 use preprocess::{Filter, SizeRule};
@@ -223,7 +223,7 @@ fn marker_ids(kind: ProjectorKind, tok: &crate::tokenizer::Tokenizer) -> Result<
 pub fn header_only_store(
     path: &Path, limits: (Option<usize>, Option<usize>), tok: &crate::tokenizer::Tokenizer,
 ) -> Result<media::MediaStore> {
-    let header = parse_header_from_file(path)?;
+    let header = validate_split_headers(path)?;
     let mut c = VisionModel::read_config(&header)?;
     let max_tiles = c.size.max_pixels / c.size.min_pixels;
     set_config_token_limits(&mut c, max_tiles, limits.0, limits.1)?;

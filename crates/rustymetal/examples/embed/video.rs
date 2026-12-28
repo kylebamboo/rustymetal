@@ -23,6 +23,19 @@ pub(super) fn read(paths: &[PathBuf]) -> Result<(Option<Vec<u8>>, Vec<StillFrame
     Ok((None, frames))
 }
 
+pub(super) fn read_stills(frames: Vec<StillFrame>) -> Result<(Vec<Vec<u8>>, usize)> {
+    let mut count = frames.len();
+    let mut blobs = Vec::with_capacity(count);
+    for frame in frames {
+        let bytes = frame.read()?;
+        if image::detect(&bytes) == Format::WebP {
+            count += image::info(&bytes)?.frame_count - 1;
+        }
+        blobs.push(bytes);
+    }
+    Ok((blobs, count))
+}
+
 // Read model dimensions and tokenize using metadata only. The model load still owns the
 // architecture-specific weight and tensor checks.
 fn model_header(path: &Path, encoder: bool) -> Result<(usize, usize, Tokenizer)> {
@@ -223,12 +236,10 @@ fn plan_prompt(
     let cfg = store
         .config()
         .ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
-    let raw = super::vision_prompt(
-        tok,
-        cfg,
-        texts.first().map_or("", String::as_str),
-        add_special,
-    )?;
+    let prefix = texts.first().map_or("", String::as_str);
+    let raw = super::vision_prompt(cfg, prefix, |text| {
+        rustymetal::embed::encode_encoded_video_prompt(clip, tok, text, add_special)
+    })?;
     rustymetal::embed::expand_encoded_video_prompt(store, clip, raw, max_seq)
 }
 

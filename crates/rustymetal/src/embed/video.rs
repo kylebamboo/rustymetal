@@ -1,8 +1,25 @@
 use super::expand_media_placeholders_checked;
 use crate::mmproj::Modality;
+use crate::tokenizer::Tokenizer;
 use crate::video::{EncodedVideo, preparation_error};
 use crate::vision::media::MediaStore;
 use crate::{Error, Result};
+
+/// Encode the raw CLI prompt within the budget left by the live AVI input.
+#[doc(hidden)]
+pub fn encode_encoded_video_prompt(
+    clip: &EncodedVideo<'_>,
+    tokenizer: &Tokenizer,
+    text: &str,
+    add_special_tokens: bool,
+) -> Result<Vec<u32>> {
+    tokenizer.encode_with_limit(
+        text,
+        add_special_tokens,
+        clip.remaining_preparation_bytes() / size_of::<u32>(),
+        preparation_error,
+    )
+}
 
 /// Expand a single AVI span after checking the context and both preparation peaks.
 #[doc(hidden)]

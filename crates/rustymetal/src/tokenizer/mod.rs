@@ -29,6 +29,7 @@
 //! from HF in its character tables, contraction case folding, special-token splitting
 //! and normalisation (none); see the `gguf` submodule.
 
+mod encode;
 mod gguf;
 pub mod jinja;
 mod gguf_ref_case_tables;
@@ -49,6 +50,7 @@ mod wordpiece_load;
 mod wordpiece_tables;
 
 use crate::{Error, Result};
+use encode::PromptIds;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -239,126 +241,8 @@ impl Tokenizer {
         self.id_to_token.get(id as usize).and_then(|t| t.as_deref())
     }
 
-    /// Token ids of `text`. With `add_special_tokens`, the post-processor's template
-    /// (e.g. a BOS token) is applied. Applies UAX #15 NFC normalisation when the tokenizer
-    /// specifies an NFC normalizer. Special tokens written in the text are recognised
-    /// (`encode_with(text, add_special_tokens, true)`).
-    pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
-        self.encode_with(text, add_special_tokens, true)
-    }
-
-    /// [`Tokenizer::encode`] with the GGUF reference's `parse_special` switch.
-    /// With `parse_special` (what `encode` does), every special token written in the text is
-    /// split out as its id. Without it, only user-defined tokens are (the GGUF reference's
-    /// `tokenizer_st_partition` skips control and unknown tokens), so text such as
-    /// `<|endoftext|>` is tokenised as plain text, as the reference perplexity tool and
-    /// the reference tokenizer's `--no-parse-special` do. `parse_special = false` is defined for GGUF
-    /// tokenizers only; a tokenizer.json gives `Error::Unsupported`.
-    pub fn encode_with(&self, text: &str, add_special_tokens: bool, parse_special: bool) -> Result<Vec<u32>> {
-        let mut ids = if add_special_tokens { self.prefix.clone() } else { vec![] };
-        if let Some(order) = &self.special_order {
-            let order: Vec<usize> = order.iter().copied().filter(|&k| parse_special || self.added[k].user_defined).collect();
-            for (n, frag) in self.split_specials(text, &order).into_iter().enumerate() {
-                match frag {
-                    Ok(id) => ids.push(id),
-                    Err(t) => {
-                        if let Some(wp) = &self.wordpiece {
-                            wp.encode_plain(&wp.normalize(t), &self.vocab, &mut ids)?;
-                        } else if let Some(spm) = &self.spm_bpe {
-                            spm.encode_plain_at(t, &self.vocab, &mut ids, n == 0)?;
-                        } else {
-                            self.encode_plain(t, &mut ids)?;
-                        }
-                    }
-                }
-            }
-            if add_special_tokens {
-                ids.extend_from_slice(&self.suffix);
-            }
-            return Ok(ids);
-        }
-        if !parse_special {
-            return Err(unsupported("parse_special = false (GGUF reference semantics) needs a GGUF tokenizer"));
-        }
-        let bytes = text.as_bytes();
-        let (mut start, mut i) = (0, 0);
-        while i < bytes.len() {
-            let hit = self
-                .raw_added_by_first
-                .get(&bytes[i])
-                .and_then(|c| c.iter().map(|&k| &self.added[k]).find(|t| bytes[i..].starts_with(t.content.as_bytes())));
-            match hit {
-                Some(t) => {
-                    let seg = if t.lstrip { text[start..i].trim_end() } else { &text[start..i] };
-                    self.encode_segment(seg, &mut ids)?;
-                    ids.push(t.id);
-                    i += t.content.len();
-                    if t.rstrip {
-                        while let Some(c) = text[i..].chars().next().filter(|c| c.is_whitespace()) {
-                            i += c.len_utf8();
-                        }
-                    }
-                    start = i;
-                }
-                None => i += 1,
-            }
-        }
-        self.encode_segment(&text[start..], &mut ids)?;
-        if add_special_tokens {
-            ids.extend_from_slice(&self.suffix);
-        }
-        Ok(ids)
-    }
-
-    /// The GGUF reference's special-token splitting: for each token in `order`, every (leftmost,
-    /// non-overlapping) occurrence in the remaining text fragments is split out. Fragments
-    /// in order: `Ok(id)` for a token, `Err(text)` for non-empty plain text.
-    fn split_specials<'t>(&self, text: &'t str, order: &[usize]) -> Vec<std::result::Result<u32, &'t str>> {
-        if text.is_empty() {
-            return vec![];
-        }
-        // 256-bit byte-presence pre-filter: skips special tokens whose first/last byte cannot
-        // appear in `text` without scanning the full prompt per token.
-        let mut present = [0u64; 4];
-        for &b in text.as_bytes() {
-            present[(b >> 6) as usize] |= 1u64 << (b & 63);
-        }
-        let has_byte = |b: u8| (present[(b >> 6) as usize] & (1u64 << (b & 63))) != 0;
-        let mut frags = vec![Err(text)];
-        for &k in order {
-            let t = &self.added[k];
-            let tb = t.content.as_bytes();
-            if tb.is_empty() || !has_byte(tb[0]) || !has_byte(tb[tb.len() - 1]) {
-                continue;
-            }
-            if !frags.iter().any(|f| matches!(f, Err(s) if s.contains(t.content.as_str()))) {
-                continue;
-            }
-            let mut next = Vec::with_capacity(frags.len() + 2);
-            for f in frags {
-                let Err(s) = f else {
-                    next.push(f);
-                    continue;
-                };
-                let mut start = 0;
-                for (i, m) in s.match_indices(t.content.as_str()) {
-                    if i > start {
-                        next.push(Err(&s[start..i]));
-                    }
-                    next.push(Ok(t.id));
-                    start = i + m.len();
-                }
-                if start < s.len() {
-                    next.push(Err(&s[start..]));
-                }
-            }
-            frags = next;
-        }
-        frags
-    }
-
     /// Normalise a raw non-special segment, split `normalized: true` added tokens, and BPE-encode.
-    fn encode_segment(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
+    fn encode_segment(&self, text: &str, ids: &mut PromptIds) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -385,7 +269,7 @@ impl Tokenizer {
                 Some(t) => {
                     let seg = if t.lstrip { norm[start..i].trim_end() } else { &norm[start..i] };
                     self.encode_plain(seg, ids)?;
-                    ids.push(t.id);
+                    ids.push(t.id)?;
                     i += t.match_content.len();
                     if t.rstrip {
                         while let Some(c) = norm[i..].chars().next().filter(|c| c.is_whitespace()) {
@@ -401,7 +285,7 @@ impl Tokenizer {
     }
 
     /// Already-normalised text without added tokens: pre-tokenize, byte-level BPE.
-    fn encode_plain(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
+    fn encode_plain(&self, text: &str, ids: &mut PromptIds) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -463,7 +347,7 @@ impl Tokenizer {
         out
     }
 
-    fn bpe(&self, piece: &[u8], ids: &mut Vec<u32>) -> Result<()> {
+    fn bpe(&self, piece: &[u8], ids: &mut PromptIds) -> Result<()> {
         let mut sym: Vec<u32> = piece
             .iter()
             .map(|&b| self.byte_ids[b as usize].ok_or_else(|| Error::Unsupported(format!("byte 0x{b:02x} has no token"))))
@@ -471,8 +355,7 @@ impl Tokenizer {
         if self.ignore_merges && sym.len() > 1 {
             let word: String = piece.iter().map(|&b| self.byte_chars[b as usize]).collect();
             if let Some(&id) = self.vocab.get(&word) {
-                ids.push(id);
-                return Ok(());
+                return ids.push(id);
             }
         }
         // HF's BPE order: repeatedly apply the lowest-ranked merge, leftmost first. A heap
@@ -509,8 +392,7 @@ impl Tokenizer {
                 push(&mut heap, &sym, l, next[l]);
             }
         }
-        ids.extend((0..n).filter(|&i| alive[i]).map(|i| sym[i]));
-        Ok(())
+        ids.extend((0..n).filter(|&i| alive[i]).map(|i| sym[i]))
     }
 
     /// Raw piece bytes of a single token `id` without whole-sequence detokenization post-processing

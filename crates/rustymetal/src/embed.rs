@@ -5,7 +5,7 @@
 //! Specification: `docs/FP_CONTRACT_EMBED_RERANK.md`.
 
 mod video;
-pub use video::expand_encoded_video_prompt;
+pub use video::{encode_encoded_video_prompt, expand_encoded_video_prompt};
 
 use crate::linear::sigmoid_f32;
 use crate::mmproj::Modality;

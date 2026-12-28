@@ -2,6 +2,7 @@
 //! Construction from Hugging Face `tokenizer.json` (`"model": {"type": "WordPiece"}`) and GGUF
 //! `VOCAB_TYPE_WPM` (`"tokenizer.ggml.model" = "bert"` / `"wpm"`) lives in `wordpiece_load.rs`.
 
+use super::PromptIds;
 use super::wordpiece_tables::{UNICODE_CTRL, UNICODE_MN, UNICODE_PUNC};
 use super::nfc;
 use crate::Result;
@@ -152,21 +153,31 @@ impl WordPiece {
         words
     }
 
-    pub(super) fn encode_plain(&self, text: &str, vocab: &HashMap<String, u32>, ids: &mut Vec<u32>) -> Result<()> {
+    pub(super) fn encode_plain(&self, text: &str, vocab: &HashMap<String, u32>, ids: &mut PromptIds) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
         let mut buf = String::new();
-        let mut sub_ids = Vec::new();
         for word in self.pre_tokenize_words(text) {
             if word.is_empty() {
                 continue;
             }
-            sub_ids.clear();
-            match &self.mode {
+            // If matching fails later, the entire word emits one unknown token. Keep
+            // matching past the limit without storing more tentative IDs in that case.
+            let checkpoint = ids.len();
+            let mut overflow = false;
+            let mut emit = |id| {
+                if ids.is_full() {
+                    overflow = true;
+                    Ok(())
+                } else {
+                    ids.push(id)
+                }
+            };
+            let failed = match &self.mode {
                 WordPieceMode::Hf { prefix, max_input_chars_per_word } => {
                     if word.chars().count() > *max_input_chars_per_word {
-                        ids.push(self.unk_id);
+                        ids.push(self.unk_id)?;
                         continue;
                     }
                     let mut start = 0usize;
@@ -190,7 +201,7 @@ impl WordPiece {
                         }
                         match matched {
                             Some((id, end)) => {
-                                sub_ids.push(id);
+                                emit(id)?;
                                 start = end;
                             }
                             None => {
@@ -199,11 +210,7 @@ impl WordPiece {
                             }
                         }
                     }
-                    if failed {
-                        ids.push(self.unk_id);
-                    } else {
-                        ids.extend_from_slice(&sub_ids);
-                    }
+                    failed
                 }
                 WordPieceMode::GgufPhantom { max_token_len } => {
                     buf.clear();
@@ -228,7 +235,7 @@ impl WordPiece {
                         }
                         match matched {
                             Some((id, end)) => {
-                                sub_ids.push(id);
+                                emit(id)?;
                                 i = end;
                             }
                             None => {
@@ -237,12 +244,14 @@ impl WordPiece {
                             }
                         }
                     }
-                    if failed {
-                        ids.push(self.unk_id);
-                    } else {
-                        ids.extend_from_slice(&sub_ids);
-                    }
+                    failed
                 }
+            };
+            if failed {
+                ids.truncate(checkpoint);
+                ids.push(self.unk_id)?;
+            } else if overflow {
+                ids.reserve(1)?;
             }
         }
         Ok(())

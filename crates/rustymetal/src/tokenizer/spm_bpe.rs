@@ -4,6 +4,7 @@
 //! - `tokenizer.ggml.model = "llama"` (`VOCAB_TYPE_SPM`, score-based priority-queue BPE with
 //!   optional `add_space_prefix`, matching the GGUF reference's SPM tokenizer).
 
+use super::PromptIds;
 use crate::json::Json;
 use crate::{Error, Result};
 use std::cmp::{Ordering, Reverse};
@@ -334,13 +335,13 @@ impl SpmBpe {
         )
     }
 
-    pub(super) fn encode_plain(&self, text: &str, vocab: &HashMap<String, u32>, ids: &mut Vec<u32>) -> Result<()> {
+    pub(super) fn encode_plain(&self, text: &str, vocab: &HashMap<String, u32>, ids: &mut PromptIds) -> Result<()> {
         self.encode_plain_at(text, vocab, ids, false)
     }
 
     /// [`SpmBpe::encode_plain`] of a raw-text fragment that is the first fragment of the input
     /// (`first`) or follows a special token: only the `prepend_scheme = "first"` rule tells them apart.
-    pub(super) fn encode_plain_at(&self, text: &str, vocab: &HashMap<String, u32>, ids: &mut Vec<u32>, first: bool) -> Result<()> {
+    pub(super) fn encode_plain_at(&self, text: &str, vocab: &HashMap<String, u32>, ids: &mut PromptIds, first: bool) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -364,7 +365,7 @@ impl SpmBpe {
         scores: &[f32],
         add_space_prefix: bool,
         vocab: &HashMap<String, u32>,
-        ids: &mut Vec<u32>,
+        ids: &mut PromptIds,
     ) -> Result<()> {
         let mut escaped = String::with_capacity(text.len() + 6);
         if add_space_prefix {
@@ -430,7 +431,7 @@ impl SpmBpe {
         for (so, sl) in (0..n).filter(|&i| alive[i]).map(|i| spans[i]) {
             let piece = &escaped[so..so + sl];
             if let Some(&id) = vocab.get(piece) {
-                ids.push(id);
+                ids.push(id)?;
             } else {
                 for &byte in piece.as_bytes() {
                     let bid = self.hex_byte_ids[byte as usize].ok_or_else(|| {
@@ -438,7 +439,7 @@ impl SpmBpe {
                             "SentencePiece byte 0x{byte:02X} has no <0x{byte:02X}> fallback token"
                         ))
                     })?;
-                    ids.push(bid);
+                    ids.push(bid)?;
                 }
             }
         }
@@ -450,7 +451,7 @@ impl SpmBpe {
         text: &str,
         merges: &FastU64Map<(u32, u32)>,
         vocab: &HashMap<String, u32>,
-        ids: &mut Vec<u32>,
+        ids: &mut PromptIds,
     ) -> Result<()> {
         let escaped = text.replace(' ', "\u{2581}");
         let bytes = escaped.as_bytes();
@@ -465,7 +466,7 @@ impl SpmBpe {
             if is_nl
                 && let Some(&id) = vocab.get(word)
             {
-                ids.push(id);
+                ids.push(id)?;
                 continue;
             }
             let spans: Vec<(usize, usize)> = word.char_indices().map(|(i, ch)| (i, ch.len_utf8())).collect();
@@ -520,14 +521,14 @@ impl SpmBpe {
                 }
                 let tid = tok_ids[i];
                 if tid != NO_ID {
-                    ids.push(tid);
+                    ids.push(tid)?;
                 } else {
                     let (so, sl) = spans[i];
                     for &b in &word.as_bytes()[so..so + sl] {
                         let bid = self.hex_byte_ids[b as usize].ok_or_else(|| {
                             Error::Unsupported(format!("Gemma 4 byte 0x{b:02X} has no <0x{b:02X}> fallback token"))
                         })?;
-                        ids.push(bid);
+                        ids.push(bid)?;
                     }
                 }
             }
@@ -540,7 +541,7 @@ impl SpmBpe {
         text: &str,
         merges: &HashMap<String, u32>,
         vocab: &HashMap<String, u32>,
-        ids: &mut Vec<u32>,
+        ids: &mut PromptIds,
     ) -> Result<()> {
         let escaped = text.replace(' ', "\u{2581}");
         let mut key_buf = String::new();
@@ -558,7 +559,7 @@ impl SpmBpe {
             if is_nl
                 && let Some(&id) = vocab.get(word)
             {
-                ids.push(id);
+                ids.push(id)?;
                 continue;
             }
             let mut spans: Vec<(usize, usize)> = word.char_indices().map(|(i, ch)| (i, ch.len_utf8())).collect();
@@ -605,13 +606,13 @@ impl SpmBpe {
             for (so, sl) in (0..n).filter(|&i| alive[i]).map(|i| spans[i]) {
                 let piece = &word[so..so + sl];
                 if let Some(&id) = vocab.get(piece) {
-                    ids.push(id);
+                    ids.push(id)?;
                 } else {
                     for &b in piece.as_bytes() {
                         let bid = self.hex_byte_ids[b as usize].ok_or_else(|| {
                             Error::Unsupported(format!("Gemma 4 byte 0x{b:02X} has no <0x{b:02X}> fallback token"))
                         })?;
-                        ids.push(bid);
+                        ids.push(bid)?;
                     }
                 }
             }

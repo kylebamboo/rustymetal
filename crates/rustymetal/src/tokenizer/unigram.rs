@@ -5,6 +5,7 @@
 //! `Precompiled` double-array trie normalizer so `gtr-t5-base`, `xlm-roberta-base`, and `bge-m3`
 //! normalize identically to Hugging Face `tokenizers`.
 
+use super::PromptIds;
 use super::{AddedToken, Classes, MAX_VOCAB, Tokenizer, byte_chars, fmt_err, nfc, unsupported};
 use crate::json::Json;
 use crate::Result;
@@ -360,13 +361,12 @@ impl Unigram {
         cur
     }
 
-    pub(super) fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+    pub(super) fn encode_plain(&self, text: &str, out: &mut PromptIds) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
         if let Some(g) = &self.gguf {
-            self.viterbi(&g.normalize(text), out);
-            return Ok(());
+            return self.viterbi(&g.normalize(text), out);
         }
         // HF Metaspace: replace ' ' with the replacement first, then prepend one only when the
         // piece does not already start with it (prepend_scheme "always")
@@ -380,23 +380,23 @@ impl Unigram {
                 let mut piece = String::with_capacity(word.len() + 4);
                 prepend(&mut piece, word);
                 piece.push_str(word);
-                self.viterbi(&piece, out);
+                self.viterbi(&piece, out)?;
             }
         } else {
             let replaced: String = text.chars().map(|c| if c == ' ' { self.replacement } else { c }).collect();
             let mut piece = String::with_capacity(replaced.len() + 4);
             prepend(&mut piece, &replaced);
             piece.push_str(&replaced);
-            self.viterbi(&piece, out);
+            self.viterbi(&piece, out)?;
         }
         Ok(())
     }
 
     /// Exact Unigram Viterbi segmentation over UTF-8 byte boundaries of `s`.
-    fn viterbi(&self, s: &str, out: &mut Vec<u32>) {
+    fn viterbi(&self, s: &str, out: &mut PromptIds) -> Result<()> {
         let n = s.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         let mut best_score = vec![f64::NEG_INFINITY; n + 1];
         let mut prev_pos = vec![0usize; n + 1];
@@ -460,22 +460,23 @@ impl Unigram {
                 if self.byte_fallback {
                     for &b in &s.as_bytes()[start..end] {
                         if let Some(bid) = self.byte_ids[b as usize] {
-                            out.push(bid);
+                            out.push(bid)?;
                         } else if !prev_was_unk {
-                            out.push(self.unk_id);
+                            out.push(self.unk_id)?;
                             prev_was_unk = true;
                         }
                     }
                     prev_was_unk = false;
                 } else if !prev_was_unk {
-                    out.push(self.unk_id);
+                    out.push(self.unk_id)?;
                     prev_was_unk = true;
                 }
             } else {
-                out.push(id);
+                out.push(id)?;
                 prev_was_unk = false;
             }
         }
+        Ok(())
     }
 
     pub(super) fn decode_token(&self, tok: &str, out: &mut Vec<u8>) {

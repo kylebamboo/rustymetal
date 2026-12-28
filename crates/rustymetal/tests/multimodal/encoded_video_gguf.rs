@@ -3,7 +3,7 @@
 use super::encoded_video::{FIRST, SECOND, fixture};
 use crate::audio_fixture::{bits, det_vec, pack_f32, write_tiny_vis_gguf};
 use crate::tmp_path::TmpPath;
-use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
+use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value, parse_header_from_file};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::json;
 use rustymetal::{Device, Error, weight_file_mappings_created};
@@ -31,7 +31,8 @@ fn write_host(path: &Path, arch: &str, context: u32, weights: bool) {
     tokens.extend(('d'..='l').map(|c| c.to_string()));
     assert_eq!(tokens.len(), VOCAB);
     let mut types = vec![1; VOCAB];
-    types[4..7].fill(4); // user-defined tokens
+    types[0] = 4; // Separate long batch input into small BPE fragments.
+    types[4..7].fill(4); // user-defined vision tokens
     let mut metadata = vec![
         ("general.architecture".into(), Value::String(arch.into())),
         ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
@@ -183,6 +184,152 @@ fn encoded_video_tensor_bearing_gguf_preflight_refusal_creates_no_weight_mapping
     refuse_unmapped(
         args(&model, &projector, avi.to_str().unwrap(), &[]),
         "exceeds max_position_embeddings 4",
+    );
+
+    write_host(&model, "qwen35", 128, true);
+    let primary = dir.join("split-00001-of-00002.gguf");
+    let sibling = dir.join("split-00002-of-00002.gguf");
+    let mut metadata = parse_header_from_file(&projector).unwrap().metadata;
+    metadata.extend([
+        ("split.no".into(), Value::U16(0)),
+        ("split.count".into(), Value::U16(2)),
+        ("split.tensors.count".into(), Value::U64(2)),
+    ]);
+    write_split_tensor(&primary, &metadata, "split_tensor_0");
+    let before = weight_file_mappings_created();
+    let err = embed_cli::run_cli(args(&model, &primary, avi.to_str().unwrap(), &[])).unwrap_err();
+    let message = format!("missing GGUF split shard 2 of 2: {}", sibling.display());
+    assert!(matches!(err, Error::Io(ref s) if s == &message), "{err}");
+    assert_eq!(weight_file_mappings_created(), before);
+
+    let tok = rustymetal::tokenizer::Tokenizer::from_gguf_header(
+        &parse_header_from_file(&model).unwrap(),
+    )
+    .unwrap();
+    let preflight_store = || rustymetal::vision::header_only_store(&primary, (None, None), &tok);
+    assert!(matches!(preflight_store(), Err(Error::Io(s)) if s == message));
+    let mut sibling_meta = [
+        ("split.no".into(), Value::U16(1)),
+        ("split.count".into(), Value::U16(2)),
+        ("split.tensors.count".into(), Value::U64(2)),
+    ];
+    write_split_tensor(&sibling, &sibling_meta, "split_tensor_0");
+    assert!(
+        matches!(preflight_store(), Err(Error::Format(s)) if s == "duplicate tensor \"split_tensor_0\" across GGUF split shards")
+    );
+    sibling_meta[2].1 = Value::U64(3);
+    write_split_tensor(&sibling, &sibling_meta, "split_tensor_1");
+    let message = format!(
+        "GGUF shard {} has split.tensors.count 3 (expected 2)",
+        sibling.display()
+    );
+    assert!(matches!(preflight_store(), Err(Error::Format(s)) if s == message));
+    let primary_total = metadata.len() - 1;
+    metadata[primary_total].1 = Value::U64(3);
+    write_split_tensor(&primary, &metadata, "split_tensor_0");
+    assert!(
+        matches!(preflight_store(), Err(Error::Format(s)) if s == "GGUF metadata: split.tensors.count is 3, found 2 tensors across 2 shard(s)")
+    );
+    metadata[primary_total].1 = Value::U64(2);
+    sibling_meta[2].1 = Value::U64(2);
+    write_split_tensor(&primary, &metadata, "split_tensor_0");
+    write_split_tensor(&sibling, &sibling_meta, "split_tensor_1");
+    assert!(preflight_store().is_ok());
+    assert_eq!(weight_file_mappings_created(), before);
+}
+
+fn write_split_tensor(path: &Path, metadata: &[(String, Value)], name: &str) {
+    let spec = TensorSpec {
+        name: name.into(),
+        ty: GgmlType::F32,
+        dims: vec![1],
+    };
+    let mut writer =
+        GgufWriter::new(std::fs::File::create(path).unwrap(), metadata, vec![spec]).unwrap();
+    writer.write_tensor(&[0; 4]).unwrap();
+    writer.finish().unwrap();
+}
+
+#[test]
+fn encoded_video_cli_batch_prompt_caps_raw_ids_before_weights_or_pixels() {
+    const CLIP_BYTES: usize = 16 << 20;
+    const RAW_BYTES: usize = (64 << 20) - CLIP_BYTES;
+    // The first padded luma plane of the 67x45 4:2:0 fixture.
+    const PLANE_BYTES: usize = 80 * 48;
+    let dir = TmpPath::dir("encoded-video", "batch-prompt");
+    let model = dir.join("model.gguf");
+    let projector = dir.join("projector.gguf");
+    let avi = dir.join("clip.avi");
+    let batch = dir.join("prefix.txt");
+    write_host(&model, "qwen35", u32::MAX, true);
+    write_tiny_vis_gguf(&projector, WIDTH);
+
+    let sample = include_bytes!("../fixtures/images/j_420.jpg");
+    let small = fixture::avi(67, 45, &[sample], &[]);
+    {
+        let junk = fixture::chunk(b"JUNK", &vec![0; CLIP_BYTES - small.len() - 8]);
+        let input = fixture::avi(67, 45, &[sample], &junk);
+        assert_eq!(input.len(), CLIP_BYTES);
+        std::fs::write(&avi, &input).unwrap();
+    }
+    let control = rustymetal::video::EncodedVideo::parse(&small).unwrap();
+    let (decoded, usage) = metal::test_alloc::heap_usage_with_size(PLANE_BYTES, || {
+        control.visit_frames(|_, _| Ok(()))
+    });
+    decoded.unwrap();
+    assert!(
+        usage.matching_allocations > 0,
+        "pixel allocation probe missed the control"
+    );
+
+    // One ID per byte. Short fragments keep tokenizer scratch allocations distinct
+    // from the raw-ID buffer, and the automatic vision marker makes the prompt over budget.
+    let piece = format!("{}!", "a".repeat(4095));
+    std::fs::write(
+        &batch,
+        piece.repeat(RAW_BYTES / size_of::<u32>() / piece.len()),
+    )
+    .unwrap();
+    let argv = args(
+        &model,
+        &projector,
+        avi.to_str().unwrap(),
+        &["--batch-file", batch.to_str().unwrap()],
+    );
+    let before = weight_file_mappings_created();
+    let (result, usage) =
+        metal::test_alloc::heap_usage_with_size(PLANE_BYTES, || embed_cli::run_cli(argv));
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(s)) if s == "video: preparation exceeds 67108864 bytes"),
+        "{result:?}"
+    );
+    assert_eq!(
+        usage.largest_allocation, RAW_BYTES,
+        "raw-ID capacity reached its cap without growing past it"
+    );
+    assert_eq!(
+        usage.matching_allocations, 0,
+        "CLI refusal allocated a JPEG plane"
+    );
+    assert_eq!(weight_file_mappings_created(), before);
+}
+
+#[test]
+fn legacy_video_reports_early_webp_header_error_before_later_read_error() {
+    let dir = TmpPath::dir("video-stills", "early-webp-error");
+    let model = dir.join("model.gguf");
+    let projector = dir.join("projector.gguf");
+    let malformed = dir.join("bad.webp");
+    let missing = dir.join("missing.jpg");
+    write_host(&model, "qwen35", 128, true);
+    write_tiny_vis_gguf(&projector, WIDTH);
+    let bytes = b"RIFF\x04\0\0\0WEBP";
+    std::fs::write(&malformed, bytes).unwrap();
+    let list = format!("{},{}", malformed.display(), missing.display());
+    let actual = embed_cli::run_cli(args(&model, &projector, &list, &[])).unwrap_err();
+    assert!(
+        matches!(&actual, Error::Format(s) if s == "image: bad WebP RIFF size"),
+        "{actual}"
     );
 }
 

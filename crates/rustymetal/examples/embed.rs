@@ -437,20 +437,14 @@ fn prepare_cli_media_items(
     }
     let images = if is_video { &[] } else { images };
     let items = images.iter().map(Some).chain(is_video.then_some(None));
-    let mut video_frames = video_frames.into_iter();
+    let mut video_frames = video_frames;
     let mut out = Vec::with_capacity(groups);
     for (gi, image) in items.enumerate() {
-        let blobs = if let Some(p) = image {
-            vec![std::fs::read(p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?]
+        let (blobs, frame_count) = if let Some(p) = image {
+            (vec![std::fs::read(p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?], 1)
         } else {
-            video_frames.by_ref().map(StillFrame::read).collect::<Result<Vec<_>>>()?
+            video::read_stills(std::mem::take(&mut video_frames))?
         };
-        let mut frame_count = blobs.len();
-        for b in &blobs {
-            if is_video && image::detect(b) == Format::WebP {
-                frame_count += image::info(b)?.frame_count - 1;
-            }
-        }
         if is_video && frame_count > MAX_VIDEO_FRAMES {
             return Err(Error::InvalidArgument(format!("video input has {frame_count} frames (at most {MAX_VIDEO_FRAMES})")));
         }
@@ -462,7 +456,7 @@ fn prepare_cli_media_items(
                 .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
         }
         let prefix = texts.get(gi).or_else(|| texts.first()).map(String::as_str).unwrap_or("");
-        let raw = vision_prompt(tok, cfg, prefix, add_special)?;
+        let raw = vision_prompt(cfg, prefix, |text| tok.encode(text, add_special))?;
         let (tokens, spans) = expand_vision_placeholders(&raw, store.marker_ids(), &[planned_total], max_seq)?;
         let (start, end) = spans[0];
         let mut pending = Vec::with_capacity(frame_count);
@@ -478,12 +472,12 @@ fn prepare_cli_media_items(
     Ok(out)
 }
 
-fn vision_prompt(tok: &Tokenizer, cfg: &rustymetal::vision::VisionConfig, prefix: &str, add_special: bool) -> Result<Vec<u32>> {
+fn vision_prompt(cfg: &rustymetal::vision::VisionConfig, prefix: &str, encode: impl FnOnce(&str) -> Result<Vec<u32>>) -> Result<Vec<u32>> {
     let (_, pad, _) = cfg.kind.marker_parts();
     if prefix.contains(pad) {
-        tok.encode(prefix, add_special)
+        encode(prefix)
     } else {
-        tok.encode(&format!("{prefix}{}", cfg.kind.prompt_marker()), add_special)
+        encode(&format!("{prefix}{}", cfg.kind.prompt_marker()))
     }
 }
 

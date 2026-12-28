@@ -99,6 +99,10 @@ impl<'a> EncodedVideo<'a> {
         Ok(())
     }
 
+    pub(crate) fn remaining_preparation_bytes(&self) -> usize {
+        MAX_PREPARATION - self.encoded_bytes
+    }
+
     pub(crate) fn check_preparation(&self, retained: usize, preprocess_peak: usize) -> Result<()> {
         let live = retained
             .checked_add(self.decode_peak.max(preprocess_peak))

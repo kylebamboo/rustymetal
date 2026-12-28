@@ -82,12 +82,14 @@ pub struct HeapUsage {
     pub live_bytes: usize,
     pub peak_bytes: usize,
     pub largest_allocation: usize,
+    pub matching_allocations: usize,
 }
 
 struct Live {
     slots: [(usize, usize); 512],
     usage: HeapUsage,
     overflowed: bool,
+    allocation_size: Option<usize>,
 }
 
 fn record_live(old: usize, new: usize, bytes: usize) {
@@ -101,6 +103,9 @@ fn record_live(old: usize, new: usize, bytes: usize) {
             *slot = (0, 0);
         }
         if new != 0 {
+            if live.allocation_size == Some(bytes) {
+                live.usage.matching_allocations += 1;
+            }
             if let Some(slot) = live.slots.iter_mut().find(|(addr, _)| *addr == 0) {
                 *slot = (new, bytes);
                 live.usage.live_bytes += bytes;
@@ -116,6 +121,15 @@ fn record_live(old: usize, new: usize, bytes: usize) {
 /// Measure allocations made on this thread while `f` runs. Freeing an allocation made before
 /// the measurement does not affect its totals. Use only with the test allocator installed.
 pub fn heap_usage<T>(f: impl FnOnce() -> T) -> (T, HeapUsage) {
+    observe_heap(None, f)
+}
+
+/// Measure heap use and count requests for a particular allocation size.
+pub fn heap_usage_with_size<T>(bytes: usize, f: impl FnOnce() -> T) -> (T, HeapUsage) {
+    observe_heap(Some(bytes), f)
+}
+
+fn observe_heap<T>(allocation_size: Option<usize>, f: impl FnOnce() -> T) -> (T, HeapUsage) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -131,6 +145,7 @@ pub fn heap_usage<T>(f: impl FnOnce() -> T) -> (T, HeapUsage) {
             slots: [(0, 0); 512],
             usage: HeapUsage::default(),
             overflowed: false,
+            allocation_size,
         });
     });
     let _reset = Reset;

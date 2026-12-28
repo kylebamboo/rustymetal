@@ -2,11 +2,11 @@
 //! checkpoints and absent/overridden PLE-only split shards (`--ple`).
 
 use super::parse::parse_with;
-use super::{Gguf, Header, header_usize};
+use super::{Gguf, Header, header_usize, parse_header_from_file};
 use crate::filemap::FileImage;
 use crate::offload::OffloadOptions;
 use crate::{Device, Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Parse `<stem>-00001-of-<count:05>.<ext>` on shard 1 of a split GGUF, returning `(dir, stem, ext)`.
@@ -82,26 +82,7 @@ pub(super) fn open_gguf_inner(
     offload: Option<&OffloadOptions>,
 ) -> Result<Gguf> {
     let (image0, mut header) = open_shard_image(path, max, header_only)?;
-    let split_no = header_usize(&header, "split.no")?;
-    let mut split_count = header_usize(&header, "split.count")?;
-    let mut split_total = header_usize(&header, "split.tensors.count")?;
-    if split_count == Some(0) {
-        return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
-    }
-    if let Some(no) = split_no.filter(|&n| n > 0) {
-        let shard = (no as u128) + 1;
-        let msg = match split_count {
-            Some(c) if no < c => format!(
-                "GGUF split shard {shard} of {c}: open shard 1 (*-00001-of-{c:05}.gguf) instead"
-            ),
-            Some(c) => return Err(Error::Format(format!("GGUF metadata: split.no {no} >= split.count {c}"))),
-            None => format!("GGUF split shard {shard}: open shard 1 instead"),
-        };
-        return Err(Error::InvalidArgument(msg));
-    }
-    if split_count.is_none() && header.tensors.is_empty() {
-        split_count = infer_zero_tensor_split_count(path);
-    }
+    let (split_count, mut split_total) = primary_split_meta(path, &header)?;
     let mut images = vec![image0];
     let mut shard_files = vec![(path.to_path_buf(), header.data_start)];
     let mut tensor_shard = vec![0usize; header.tensors.len()];
@@ -132,19 +113,13 @@ pub(super) fn open_gguf_inner(
             }
             None => None,
         };
-        let (dir, stem, ext) = split_shard1_parts(path, count)?;
-        for s in 1..count {
-            let sib_path = dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1));
+        for (s, sib_path) in split_siblings(path, count)? {
             if !sib_path.is_file() {
                 if ple_overrides.is_some() {
                     first_missing = first_missing.or(Some(s + 1));
                     continue;
                 }
-                return Err(Error::Io(format!(
-                    "missing GGUF split shard {} of {count}: {}",
-                    s + 1,
-                    sib_path.display()
-                )));
+                return Err(missing_shard(&sib_path, s, count));
             }
             let (sib_img, sib_hdr) = if let Some(ref ov) = ple_overrides
                 && !header_only
@@ -171,10 +146,7 @@ pub(super) fn open_gguf_inner(
             for t in sib_hdr.tensors {
                 let idx = header.tensors.len();
                 if by_name.insert(t.name.clone(), idx).is_some() {
-                    return Err(Error::Format(format!(
-                        "duplicate tensor {:?} across GGUF split shards",
-                        t.name
-                    )));
+                    return Err(duplicate_tensor(&t.name));
                 }
                 header.tensors.push(t);
                 tensor_shard.push(shard_idx);
@@ -191,21 +163,107 @@ pub(super) fn open_gguf_inner(
             )?;
         }
     }
-    if first_missing.is_none()
-        && let Some(want) = split_total
-        && header.tensors.len() + skipped_ple_tensors != want
-    {
-        return Err(Error::Format(format!(
-            "GGUF metadata: split.tensors.count is {want}, found {} tensors across {} shard(s)",
-            header.tensors.len() + skipped_ple_tensors,
-            images.len()
-        )));
+    if first_missing.is_none() {
+        check_split_total(split_total, header.tensors.len() + skipped_ple_tensors, images.len())?;
     }
     let g = Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device };
     if !header_only && crate::filemap::prefetch_weight_files() {
         g.prefetch_weights();
     }
     Ok(g)
+}
+
+/// Read the primary header and validate the split set without mapping any tensor files.
+/// Keep only the names of sibling tensors across reads, with a fixed budget for that index.
+pub(crate) fn validate_split_headers(path: &Path) -> Result<Header> {
+    let header = parse_header_from_file(path)?;
+    let (count, mut total) = primary_split_meta(path, &header)?;
+    let count = count.unwrap_or(1);
+    if count == 1 {
+        check_split_total(total, header.tensors.len(), 1)?;
+        return Ok(header);
+    }
+
+    let mut names = HashSet::new();
+    let mut index_bytes = 0;
+    for tensor in &header.tensors {
+        insert_split_name(&mut names, &mut index_bytes, tensor.name.clone())?;
+    }
+    for (s, sib_path) in split_siblings(path, count)? {
+        if !sib_path.is_file() {
+            return Err(missing_shard(&sib_path, s, count));
+        }
+        let sibling = parse_header_from_file(&sib_path)?;
+        validate_sibling_split_meta(&sib_path, &sibling, s, count, &mut total)?;
+        for tensor in sibling.tensors {
+            insert_split_name(&mut names, &mut index_bytes, tensor.name)?;
+        }
+    }
+    check_split_total(total, names.len(), count)?;
+    Ok(header)
+}
+
+const MAX_INDEX_BYTES: usize = 64 << 20;
+
+fn insert_split_name(names: &mut HashSet<String>, index_bytes: &mut usize, name: String) -> Result<()> {
+    if names.contains(&name) {
+        return Err(duplicate_tensor(&name));
+    }
+    let bytes = *index_bytes + name.len() + size_of::<String>();
+    if bytes > MAX_INDEX_BYTES {
+        return Err(Error::Format("GGUF split tensor name index exceeds 67108864 bytes".into()));
+    }
+    names.insert(name);
+    *index_bytes = bytes;
+    Ok(())
+}
+
+fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Option<usize>)> {
+    let split_no = header_usize(header, "split.no")?;
+    let mut split_count = header_usize(header, "split.count")?;
+    let split_total = header_usize(header, "split.tensors.count")?;
+    if split_count == Some(0) {
+        return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
+    }
+    if let Some(no) = split_no.filter(|&n| n > 0) {
+        let shard = (no as u128) + 1;
+        let msg = match split_count {
+            Some(c) if no < c => format!(
+                "GGUF split shard {shard} of {c}: open shard 1 (*-00001-of-{c:05}.gguf) instead"
+            ),
+            Some(c) => return Err(Error::Format(format!("GGUF metadata: split.no {no} >= split.count {c}"))),
+            None => format!("GGUF split shard {shard}: open shard 1 instead"),
+        };
+        return Err(Error::InvalidArgument(msg));
+    }
+    if split_count.is_none() && header.tensors.is_empty() {
+        split_count = infer_zero_tensor_split_count(path);
+    }
+    Ok((split_count, split_total))
+}
+
+fn split_siblings(path: &Path, count: usize) -> Result<impl Iterator<Item = (usize, PathBuf)>> {
+    let (dir, stem, ext) = split_shard1_parts(path, count)?;
+    Ok((1..count).map(move |s| {
+        (s, dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1)))
+    }))
+}
+
+fn missing_shard(path: &Path, s: usize, count: usize) -> Error {
+    Error::Io(format!("missing GGUF split shard {} of {count}: {}", s + 1, path.display()))
+}
+
+fn duplicate_tensor(name: &str) -> Error {
+    Error::Format(format!("duplicate tensor {name:?} across GGUF split shards"))
+}
+
+fn check_split_total(want: Option<usize>, found: usize, shards: usize) -> Result<()> {
+    if let Some(want) = want && found != want {
+        return Err(Error::Format(format!(
+            "GGUF metadata: split.tensors.count is {want}, found {found} tensors across {shards} shard(s)"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_sibling_split_meta(
@@ -246,4 +304,25 @@ fn validate_sibling_split_meta(
         }
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_header_name_index_accepts_exact_limit_and_rejects_growth() -> Result<()> {
+        let mut names = HashSet::new();
+        let mut bytes = MAX_INDEX_BYTES - size_of::<String>() - 1;
+        insert_split_name(&mut names, &mut bytes, "a".to_owned())?;
+        assert_eq!(bytes, MAX_INDEX_BYTES);
+        assert!(matches!(
+            insert_split_name(&mut names, &mut bytes, "b".to_owned()),
+            Err(Error::Format(s)) if s == "GGUF split tensor name index exceeds 67108864 bytes"
+        ));
+        assert_eq!(names.len(), 1);
+        assert_eq!(bytes, MAX_INDEX_BYTES);
+        Ok(())
+    }
 }
