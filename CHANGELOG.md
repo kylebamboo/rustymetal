@@ -24,8 +24,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   sequence commits its recurrent state with its KV pages. Prefix reuse requires an exact cached
   anchor. [KV contract](docs/fp-contract/kvcache.md#hybrid-recurrent-paging)
 - `POST /v1/responses` and `POST /v1/messages` accept `input_audio` and `audio_url` WAV parts,
-  including mixed-media prompts and JSON or SSE output. Responses audio requires explicit
-  `store: false` and an omitted `previous_response_id`. Both token-count routes reject audio.
+  including tool-output arrays, mixed-media prompts, and JSON or SSE output. Responses turns
+  with fresh or inherited audio require explicit `store: true` or `store: false` and can
+  continue from `previous_response_id`. Both token-count routes reject audio.
   [Serving reference](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj)
 - The Apple silicon release suite runs `spillcheck --ratchet`. It checks both Metal register-spill
   flags against the baseline for the GPU, macOS build, and capability tuple, and enforces the
@@ -112,7 +113,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - Classic absorbed MLA dyadic sparse KV decode extends `--kv-sparse-top-k N` and router `kv_sparse_top_k` to unquantised `512+64` latent caches on DeepSeek2 and unlooped GLM-5 without trained DSA indexers. It keeps 16 exact sinks, uses 64-row middle pages, and preserves the sparse budget across the MLA `tq4`/`tq-k8v4` bypass. DeepSeek V4.1 CSA2, looped two-bank GLM-5, trained DSA indexers, dynamic NTK RoPE on non-`mla_nope` layers, other latent geometries, and bidirectional encoders are refused.
   - `Prim::MlaDyadicSeal` builds GPU-resident page sketches and Welford moments incrementally. The four-input GPU `Prim::FastMlaAttention` overload routes by signed Walsh sketches in query-head tiles of 8 or 16 and reduces small retained page sets directly to limit cancellation. The CPU reference uses five inputs.
   - Cooperative server prefill and reasoning replay materialize page seals with the latent cache at each chunk boundary. Runtime estimates include the packed tree and coefficients. Persisted latent caches omit these derived buffers and rebuild them on demand.
-  - `spillcheck` audits all 20 MLA pipelines for both Metal spill flags and the 16 KiB static threadgroup-memory cap. Its decode pipeline list contains 974 entries, or 972 without `simdgroup_bf16`.
+  - `spillcheck` audits all 24 MLA pipelines for both Metal spill flags and the 16 KiB static threadgroup-memory cap on hardware with BF16 matrix support. Its decode pipeline list contains 978 entries, or 974 without `simdgroup_bf16`.
     [KV contract](docs/fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode) ·
     [TQ4 contract](docs/FP_CONTRACT_TQ4.md#7-slice-3-cli--serve-wiring-mla-auto-bypass--draftmtp-isolation) ·
     [CLI reference](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
@@ -166,7 +167,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     [TQ4 contract](docs/FP_CONTRACT_TQ4.md#fast-paged-quantized-attention)
 - `serve` `/v1/chat/completions` audio input (`input_audio` and `audio_url`, `stream: false | true`, single-model and multi-model router):
   - Adds `AudioParts` and `parse_messages_multimodal` (`serve/chat.rs`), `flatten_media_with_audio` and `apply_media` / `prepare_audio` / `splice_kind` (`serve/media.rs`), and `GenerationJob.audio` / `has_media` (`serve/engine.rs`, `serve/engine/admit.rs`, `serve/radix.rs`, `serve/batch_prefill.rs`, `serve/chat/reasoning_replay.rs`) supporting `qwen2.5o` 16 kHz WAV clips (up to 4 per request, `<= 30 s`, `<= 16 MiB`, `<= 1500` tokens/clip) alongside images in mixed text + image + audio turns.
-  - Refuses audio without an audio projector (`400 NO_AUDIO_PROJECTOR` before base64 decode, including on deferred `/v1/responses` and `/api/chat`), checks placeholder counts and header-only `plan` / `plan_audio` budgets against `ctx_size` strictly before pixel or PCM decode (including under `--context-shift`), skips disk KV persistence (`--slot-save-path`, `--cache-disk`) and turn-boundary reasoning rewind, and adds `mmproj::classify_and_validate_with_image_limits` refusing `--image-min-tokens` / `--image-max-tokens` when only an audio `--mmproj` is attached across `serve`, `generate`, `embed`, and `bench_omni_embed`.
+  - Refuses audio without an audio projector (`400 NO_AUDIO_PROJECTOR` before base64 decode, including on `/v1/responses` and `/api/chat`), checks placeholder counts and header-only `plan` / `plan_audio` budgets against `ctx_size` strictly before pixel or PCM decode (including under `--context-shift`), skips disk KV persistence (`--slot-save-path`, `--cache-disk`) and turn-boundary reasoning rewind, and adds `mmproj::classify_and_validate_with_image_limits` refusing `--image-min-tokens` / `--image-max-tokens` when only an audio `--mmproj` is attached across `serve`, `generate`, `embed`, and `bench_omni_embed`.
     [Serving reference](docs/SERVE_REFERENCE.md#image-and-audio-input---mmproj) ·
     [Audio contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md) ·
     [CLI reference](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)

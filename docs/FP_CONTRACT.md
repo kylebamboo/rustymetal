@@ -540,7 +540,7 @@ logical key order, host UMA SWA checkpoint snapshots (`<= 64 KiB`), and rewind f
 and the widened total for weights and peak KV bytes.
 [SWA memory estimates](fp-contract/kvcache.md#model-defined-swa-memory-estimates) cover ring backing
 and multi-turn rollback (including Inkling 2 GPU one-chunk SWA rollback). [GLM-5 memory estimates](FP_CONTRACT_GLM5.md#runtime-kv-memory-estimate)
-cover latent backing, indexer keys, KDA state, and Two-Bank Sparse MLA staging.
+cover latent backing at the resolved store dtype, indexer keys, KDA state, and Two-Bank Sparse MLA staging.
 [Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk) covers the native-F16 shared prefix and slot-private tails.
 [TQ4 legacy v2 boundary layouts](FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts)
 covers plane validation and bounded token replay after a protected attention boundary changes.
@@ -554,7 +554,9 @@ covers plane validation and bounded token replay after a protected attention bou
 cover the opt-in block-count forest, sign-sketch routing, phase-damped summaries (`DyadicDeltaMode::{Off, DiagClamped, PhaseSmooth}` + `tau_mass`), `t1_tq4_dyadic_*` Metal decode (`Domain::SealedTq4Fast`, 36 zero-spill pipelines audited by `spillcheck`), model-forward cache integration, and Fast GPU checkpoint calibration KL gates.
 [Classic absorbed MLA sparse KV](fp-contract/kvcache.md#classic-absorbed-mla-sparse-kv-t0-reference-and-t1-decode)
 covers incremental GPU page sealing, direct reduction of small retained page sets, cache
-materialization at prefill and replay boundaries, and packed-tree memory accounting.
+materialization at prefill and replay boundaries, matrix and scalar page gathers, and packed-tree
+memory accounting. [KV storage dtype](FP_CONTRACT_KV_DTYPE.md#write-one-rounding-per-element)
+covers legacy F32 latent appends and token replay on restores targeting BF16.
 [Hybrid recurrent paging](fp-contract/kvcache.md#hybrid-recurrent-paging) covers the compacted
 attention pool, exact-anchor reuse, recurrent state commit and memory estimates for Qwen3.5
 hybrid and LFM2 / LFM2-MoE.

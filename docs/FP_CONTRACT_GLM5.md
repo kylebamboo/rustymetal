@@ -151,9 +151,11 @@ metadata returns `Error::Format`.
 ### Runtime KV memory estimate
 
 `LlamaModel::kv_estimate` walks the logical execution schedule. Each DSA slot
-bills a latent row of `(kv_lora_rank + qk_rope_head_dim) * dtype.size()` bytes,
-using an explicit store dtype or the activation dtype. Full backing uses the
-cache growth schedule at `max(context, reserve)`. In GLM Loop, the estimate
+bills a latent row of `(kv_lora_rank + qk_rope_head_dim) * store_dtype.size()` bytes.
+`KvCacheConfig::store_dt` resolves that dtype from the cache configuration and
+activation dtype. With default unquantised storage it uses BF16 for F32 activations
+and the activation dtype for F16 or BF16 activations. Full backing uses the cache
+growth schedule at `max(context, reserve)`. In GLM Loop, the estimate
 puts the Pass-2 window's share in `bytes` and the rest of the flat MLA backing
 in `growth_bytes`. If the first allocation is smaller than the final capacity,
 `growth_bytes` also includes overlap with the preceding allocation size.

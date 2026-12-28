@@ -121,6 +121,11 @@ only the legacy layout validates, restore releases the legacy buffers and, after
 file validation, replays the saved tokens into a fresh cache in bounded chunks.
 [Legacy v2 boundary layouts](FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts)
 
+Slot and disk prompt-cache restores replay the saved tokens in a fresh cache when the
+configured storage resolves to BF16 and any hydrated MLA latent store is F32. Replay
+rebuilds the layer histories and drops saved MTP state. An explicit F32 configuration
+keeps the persisted F32 history. [KV storage dtype](FP_CONTRACT_KV_DTYPE.md#write-one-rounding-per-element)
+
 When a loaded GLM-5 main or MTP DSA indexer uses `kpool == 1`, the fingerprint includes
 `;glm5_idx_k=rot_v1`. Slot saves with an older fingerprint are refused, and disk entries with
 that fingerprint miss the lookup. With a matching fingerprint, hydration still checks legacy

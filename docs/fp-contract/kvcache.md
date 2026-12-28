@@ -506,14 +506,17 @@ label `t1_mla_dyadic_attn`) and rounds the scale to the query dtype. Its T0 refe
 takes `[q, kv, sketches, forest, coeff]`; T1 takes `[q, kv, packed_tree, coeff]`.
 Supported (query, latent) pairs are (F32, F32), (F32, F16), (F32, BF16), (F16, F16)
 and (BF16, BF16). On Apple9 and newer, T1 uses native matrix gather for
-F16 and BF16 latents with vector-aligned offsets and batch strides, including
-F32 queries. Query elements load individually. Each threadgroup owns eight query heads and
+F16 and BF16 latents with matching or F32 queries when both matrix capabilities
+(`simdgroup_f16_f32` and `simdgroup_bf16`) are present and the latent offset and batch
+stride are each a multiple of eight elements. Other supported cases use scalar gather.
+Query elements load individually. Each threadgroup owns eight query heads and
 processes eight rows per softmax update from virtual pages ordered as sinks, selected
 pages, and tail. It stages each key tile once from device memory, then loads its
 fragments from threadgroup memory for each matrix product. Within each 64-channel
 stripe, the even and odd 8-channel fragments form two independent 32-channel
 dot-product chains. Each chain is folded in stripe index order, then the two
-results are added before scaling.
+results are added before scaling. After the value-multiply loop, a SIMD-group
+barrier orders the last slab reads before the next tile overwrites that slab.
 With `V = budget + 2` and `T = ceil(heads / 8) * batch`, each split owns up to
 `ceil(V / max(floor(192 / T), 1))` virtual pages. The four-SIMD-group
 scalar path uses one split for budgets up to 2, two through 8 and four above 8.
@@ -530,9 +533,10 @@ produces a non-finite numerator from finite inputs and scores, the split replays
 its exact rows in order before the merge. All 24 sparse MLA T1 kernels are registered in
 `Domain::FastAttn`. Dispatch enforces `staticThreadgroupMemoryLength <= 16 KiB`,
 and `spillcheck` checks the static memory cap and both Metal register-spill flags
-for the 21 `t1_mla_dyadic_*` and three `t1_mla_page_moments_*` kernels. Runtime
-parameters use the device address space. Tree copy and merge, and final attention merge, stage their
-common parameters once per threadgroup to avoid uniform register spills.
+for the 21 `t1_mla_dyadic_*` and three `t1_mla_page_moments_*` kernels on hardware
+with BF16 matrix support. Without it the inventory omits the two BF16-latent matrix kernels.
+Runtime parameters use the device address space. Tree copy and merge, and final attention
+merge, stage their common parameters once per threadgroup to avoid uniform register spills.
 
 The routing tests compare selected page IDs exactly with the scalar reference.
 The T1-to-T0 parity tests use maximum absolute error thresholds of 1e-4 in F32,
