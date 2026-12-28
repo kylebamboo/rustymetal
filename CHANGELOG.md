@@ -10,12 +10,14 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 ### Added
 
 - Classic absorbed MLA sparse KV (`--kv-sparse-top-k`) now runs on the GPU end to end: page
-  seals and the retained-moment tree are built on the GPU, routing is parallel, and the exact
-  page gather uses an eight-head `simdgroup_matrix` kernel (`t1_mla_dyadic_mm_*`) for F16 and
-  BF16 latents with F16, BF16, or F32 queries. On GLM-4.7-Flash at 32K context (`k=32`,
-  M3 Ultra) decode rises from 4.5 to about 57-59 tok/s, 2.6x the dense 22.6 tok/s, and
-  attention falls from 211 ms to about 5 ms per token. Growth from 4K to 32K is about
-  0.2 ms per token. [KV contract](docs/fp-contract/kvcache.md)
+  seals and the retained-moment tree are built on the GPU, and routing is parallel. On Apple9
+  and newer, the eight-head `simdgroup_matrix` gather (`t1_mla_dyadic_mm_*`) supports aligned
+  F16 or BF16 latents with matching or F32 queries. The scalar GPU gather handles the other
+  supported cases. On GLM-4.7-Flash at 32K context (`k=32`, M3 Ultra) decode rises from 4.5
+  to 57.7 tok/s and attention falls from 211 ms to about 5.2 ms per token. Dense attention on
+  the same build decodes at 40.0 tok/s (12.9 ms attention, 2.00 GB KV), so sparse is about
+  1.4x faster at 32K. Growth from 4K to 32K is about 0.2 ms per token for sparse.
+  [KV contract](docs/fp-contract/kvcache.md)
 
 - `serve --paged-kv` and router `paged_kv` support Qwen3.5 hybrid, LFM2, and LFM2-MoE with
   uniform full-causal attention layers. The page pool holds only attention layers, and each
@@ -198,15 +200,18 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Fixed
 
-- Classic MLA KV caches now default to BF16 storage for F32 activations, as documented.
+- Unquantised MLA KV caches now default to BF16 storage for F32 activations.
   Before this fix `mla_append` stored F32 latents behind the "keeping bf16" notice, doubling
   MLA KV memory (GLM-4.7-Flash at 32K: 4.24 GB to 2.25 GB) and bypassing the matrix gather.
-  Persisted F32 MLA prefixes migrate to BF16 on restore; other prefix dtype mismatches are
-  rejected before the cache changes. Mistral Small 4 HF parity keeps an explicit F32 store.
-  [KV dtype contract](docs/FP_CONTRACT_KV_DTYPE.md)
+  Slot and disk prompt-cache restores replay the saved tokens if storage resolves to BF16
+  and a hydrated MLA store is F32. On append, F32 to BF16 is the only permitted change to
+  an existing MLA store's dtype. The Mistral Small 4 HF parity test uses an explicit F32
+  store. [KV dtype contract](docs/FP_CONTRACT_KV_DTYPE.md)
 - A failed chunked forward on an MLA cache restores the original store, dtype and bits.
-- Dyadic MLA score folds no longer turn finite split-local overflow into a poisoned head,
-  and a SIMD-group fence orders value-multiply reads before the next tile overwrites its slab.
+- Dyadic MLA merge skips the numerators of zero-weight splits and still propagates non-finite
+  exact inputs and scores. Scalar gather retries an overflowing fold from finite inputs and
+  scores in row order. A SIMD-group barrier in matrix gather orders value-multiply reads
+  before the next tile overwrites its slab.
 - The Fast Q8_0 bucketed MoE gate/up kernel avoids lane-register spills for F16 and BF16
   on the Apple M3 Ultra spillcheck baseline.
   [MoE contract](docs/fp-contract/moe.md#fast-gguf-decode-for-q5_k-and-q8_0)
