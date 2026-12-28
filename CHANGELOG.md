@@ -161,6 +161,12 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- GGUF Q5_K weights use the file's verbatim 176-byte super-blocks. Eligible tensors map in
+  place and streamed experts use Class 1 direct reads. Fast dense and MoE decode read the
+  same layout, and Exact consumers retain their pinned output bits.
+  [Quant layout](docs/QUANT_LAYOUT.md#q5_k) · [Mapped weights](docs/MAPPED_WEIGHTS.md) ·
+  [SSD offload contract](docs/FP_CONTRACT_SSD_OFFLOAD.md#61-byte-identity--3-way-layout-classification-offloadweightformat)
+
 - CPU default Exact attention and same-width Exact Flash attention parallelize eligible calls
   across complete query rows while preserving the serial output bits for each mode.
   [CPU attention contract](docs/fp-contract/attention.md#cpu-query-row-scheduling)
@@ -181,6 +187,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     [Eval contract](docs/FP_CONTRACT_EVAL.md#1-execution-mode--determinism-rule-eval-v1)
 
 ### Fixed
+
+- The Fast Q8_0 bucketed MoE gate/up kernel avoids lane-register spills for F16 and BF16
+  on the Apple M3 Ultra spillcheck baseline.
+  [MoE contract](docs/fp-contract/moe.md#fast-gguf-decode-for-q5_k-and-q8_0)
 
 - Multi-head Lagrangian dual-LRU recall, packed deferred scores, and step-barrier touch order (`crates/kernels/src/msl/fast/paged_dyadic_route_t1.metal`, `crates/rustymetal/src/kvcache/tq4/paged_sealed/lru_dual.rs`, `crates/rustymetal/src/serve/paged/spill.rs`):
   - Lowers `PI_MAX` from `16.0` to `3.5` (`lambda_max = 3.65 < 4.00 = max_safe_lambda(64)` via `max_safe_lambda(dim) = 0.5 * sqrt(dim)`), adds symmetric `DELTA_PI_MAX = 2.0` step-clamping on `next_pi` against uncapped physical cold-fault unions `M_union`, emits packed `def_out[at] = ((dim - best + 1u) << 16u) | (logical & 0xffffu)` scores in `paged_dyadic_route_t1.metal`, and adds multi-head vote-weighted `select_step_multihead` / fail-closed `decision_from_gpu(..., hkv, ...) -> Result<DualStepDecision>` ranking for `cold_faults` (capped to `gpu_pages`) and `deferred_prefetch`.

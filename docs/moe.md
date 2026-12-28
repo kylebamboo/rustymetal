@@ -183,14 +183,14 @@ doubles the resident set until the page cache is trimmed.
 | option | footprint | resident set | cost and risk |
 |---|---|---|---|
 | now: repack into new storage | ~21 GB | ~38 GB until the file pages are dropped | load 11.5 s (historical) |
-| repack in place in the private mapping | unchanged (the written pages become anonymous copy-on-write pages) | ~21 GB | a repacked format whose planes are larger than its blocks (Q5_K / Q4_0 interleaved rows) needs another layout or a copy; no other view of the file may overlap a rewritten tensor; load time unchanged |
+| repack in place in the private mapping | unchanged (the written pages become anonymous copy-on-write pages) | ~21 GB | Q4_0 rows with an odd block count grow when repacked and need extra space. Rewriting a tensor requires exclusive access to its file range. Load time is unchanged. |
 | repack, then release the read range (**implemented**, below) | unchanged | the repacked copy only | one remap per tensor in `crates/metal`; only hastens what memory pressure does anyway |
 | kernels read the native blocks (no repack) | ~3 GB (KV cache and activations; the weights are clean file pages) | the file's pages, all reclaimable | new word sources for every format, for decode and prefill and gathered; Q6_K (210 bytes) and Q8_0 (34) blocks are only 2-byte aligned. The dequantised values and chains are unchanged, so the bits are the same and testable against the planes. Load time near zero. Speed to be measured |
 
-Only the last option lowers the footprint, and it is a kernel project for every format, not a
-local change. **Implemented for Q4_K since 2026-12-19, for Q6_K since 2026-12-21, and for Q1_0 since 2026-12-27** ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)): all three are stored
-as the file's own bytes, so their tensors are used in place from the mapping (GLM-4.7-Flash UD-Q4_K_XL: footprint
-18.99 -> 4.09 GB, load 14 to 24 -> 4 to 7 s); the other formats are repacked as described here.
+Reading native blocks lowers the footprint. Q4_K, Q5_K, Q6_K, and Q1_0 use the file's bytes
+directly when their tensors meet the mapping requirements. In the earlier Q4_K measurement,
+GLM-4.7-Flash UD-Q4_K_XL went from 18.99 to 4.09 GB of footprint and from 14–24 to 4–7 s of load time.
+[Mapping requirements and measurements](MAPPED_WEIGHTS.md)
 
 **Released file pages since 2026-12-18.** After each quantised tensor is repacked, the loaders
 release its range of the read-only file view (`ReadOnlyMap::release` in `crates/metal`, called

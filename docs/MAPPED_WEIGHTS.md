@@ -32,7 +32,7 @@ stay 32-bit because the index is local to the window, not to the file. Requireme
 - the tensor's bytes lie wholly inside one window (a tensor longer than the window, or one that still crosses a cut, is copied). A span whose page-aligned length is over the window cap is dropped before planning (since `60688c44`): no window can hold it, so a file whose only span is that long gets no window and no Metal buffer at all — `locate` returns `None` and the caller copies it from the read-only map for `slice()`. The cap stays `window_cap(max_buffer)`, so the rule is cap-generic;
 - a single buffer used to be the whole file, so only the first 2^32 words (16 GiB) could be viewed. Mistral Small 4 Q4_K_M (39 GB and 33 GB shards) then kept **25.7 GB of its 72.6 GB mapped** (the Q4_K inside the first 16 GiB of each shard) and copied 29.0 GB of later Q4_K. Windows are what lift that cap (each now at most ~8 GiB so 2-byte BF16/F16 element indices stay in `u32`); the 25.7 GB figure is the single-buffer measurement, not the windowed one;
 - the tensor starts on the alignment required by its kernels: 16 bytes for `Q4_K` and `Q5_K` (`words_view`, header loaded as one
-  16-byte vector; GGUF default alignment is 32 and both `Q4_K` (144 B) and `Q5_K` (176 B) rows are multiples of 16), and 4 bytes for `Q6_K` and `Q1_0`
+  16-byte vector; GGUF default alignment is 32 and the `Q4_K` (144 B) and `Q5_K` (176 B) block strides are multiples of 16), and 4 bytes for `Q6_K` and `Q1_0`
   (`u16_view`, satisfying Metal `set_buffer` 4-byte alignment while the kernels load 2-byte-aligned 210-byte `Q6_K` or
   18-byte `Q1_0` blocks via `ushort` / `packed_ushort2/4`; GGUF default alignment is 32);
 - rows were not permuted (no `owned_raw`).
@@ -40,10 +40,14 @@ stay 32-bit because the index is local to the window, not to the file. Requireme
 Everything else that consumes a weight sees the same arrays as before: slicing and row gathers are views or copies as
 they were; `Linear::fuse`, the CPU executors, the T2 and T1 kernels, MoE gathers, MTP, tensor splits, abliterate and
 LoRA / DoRA read it (LoRA keeps the base frozen: an adapter never writes into a weight; a merge builds new arrays).
-Results are bit for bit those of the repacked load: `tests/quant_layouts/q4k_layout.rs` and `tests/quant_layouts/q4k_fast_golden.rs` pin every
-consumer (hashes recorded before the layout change), `tests/gguf_mapped/mapped_q4k.rs` loads a Q4_K GGUF both in place and through
-the copying path (a file split into more than one buffer) and compares logits on GPU and CPU, and greedy generation of
-Qwen3-8B Q4_K_M and GLM-4.7-Flash UD-Q4_K_XL (`--exact` and the default tier) produces the same text as the build before.
+For Q4_K, `tests/quant_layouts/q4k_layout.rs` and `tests/quant_layouts/q4k_fast_golden.rs` pin
+consumer output hashes from before the layout change. `tests/gguf_mapped/mapped_q4k.rs` compares
+in-place and copied logits on GPU and CPU. Greedy generation of Qwen3-8B Q4_K_M and
+GLM-4.7-Flash UD-Q4_K_XL (`--exact` and the default tier) produced the same text in the
+pre- and post-change builds.
+The [Q5_K mapped tests](../crates/rustymetal/tests/gguf_mapped/q5k_mapped.rs) compare Exact logits
+across the mapped and copied paths on CPU and GPU. They cover buffer-limit and misalignment
+fallbacks, `--no-mmap`, and sparse file offsets beyond 16 GiB.
 
 ### Fused gate/up expert stacks
 
@@ -237,8 +241,8 @@ read the same bytes directly into its arena.
 - **Q8_0 and the other formats** are repacked until their stored bytes are the file's bytes (the same
   change as Q4_K, Q5_K, Q6_K and Q1_0: `GgufFormat::verbatim()` names it, a format that has it is mapped by `Gguf::mapped_weight`
   with no loader change; `interleaved()` alone, rows in one array but repacked, does not map). Q5_K is now verbatim
-  (176 bytes = 44 LE `u32`s per super-block, mapped via `FileImage::words_view` and Class 1 SSD offload), leaving Q8_0
-  as the remaining repacked attention / shared-expert weight format in a Mistral Small 4 file.
+  (176 bytes = 44 LE `u32`s per super-block, mapped via `FileImage::words_view` and read directly by Class 1
+  SSD offload). Q8_0 attention and shared-expert weights still require repacking.
 - **Fused tensors.** The decode projection fusions (QKV, dense gate/up) copy their parts; an activation or matvec kernel
   that took two or three weight buffers would keep the parts in the file.
 - First-token latency on a cold, large mapped model is the read of the experts it touches (random-ish): `--prefetch`

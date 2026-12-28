@@ -423,6 +423,12 @@ MLX-compatible 4/8-bit affine group quantisation, `dequantize`, and host `quanti
 
 Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0` and `PTQ1_0`: [fp-contract/quant.md](fp-contract/quant.md). Opt-in `--f32-residual` keeps float GGUF projections in their file dtype and runs an F32 residual (`try_matmul_f32` / `try_gather_matmul_f32`, no intermediate rounding back to the weight dtype): [FP_CONTRACT_GGUF_F32_RESIDUAL.md](FP_CONTRACT_GGUF_F32_RESIDUAL.md).
 
+Verbatim Q5_K uses 44 little-endian `u32` words per 256 weights for mapped loads and
+[Class 1 SSD offload](FP_CONTRACT_SSD_OFFLOAD.md#61-byte-identity--3-way-layout-classification-offloadweightformat).
+The [Q5_K dense decode contract](fp-contract/quant.md#t1-dense-q5_k-decode) covers the eight-lane
+QMV, residual-add, and fused gate/up schedules. The [MoE decode contract](fp-contract/moe.md#fast-gguf-decode-for-q5_k-and-q8_0)
+covers direct and bucketed paths and the recorded lane-register spill flags.
+
 The [T1 GGUF tile contract](fp-contract/quant.md#t1-gguf-tile-staging) pins half-operand staging
 for dense and MoE matmul, including the Q5_K rounding order and MXFP4's lookup and single f32
 scale multiply, with signed half zero for exponent bytes below two.

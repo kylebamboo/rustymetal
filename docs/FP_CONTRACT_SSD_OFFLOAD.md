@@ -152,6 +152,11 @@ whole-row expert stride `w_es = N`; NO `16 KiB` per-slot stride padding):
    `read_exact_at` + `reference::gguf::repack_into_slices` (folding `NVFP4` `.scale` into `meta` via
    `reference::gguf::apply_nvfp4_scales`).
 
+For Q5_K, an expert with `N` rows of width `K` occupies `N * (K / 256) * 176`
+bytes in the `U32` QS arena. Its blocks retain the original GGUF byte order.
+The [offload layout test](../crates/rustymetal/tests/offload/moe_store_slice2.rs)
+checks Q5_K in the verbatim class.
+
 Slot arenas are keyed **per component** via `ComponentPoolKey { format: OffloadWeightFormat, rows, cols }`
 so mixed dynamic quants (e.g. `UD-IQ1_M`, `Q4_K_M`, WSP `--tensor-type`) share pools without
 whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGateUpDown` on

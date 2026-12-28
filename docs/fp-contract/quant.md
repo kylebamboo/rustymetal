@@ -277,8 +277,8 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   formulas here (no R) in 256-element segment chains folded in order, then one store in x's dtype. The
   decode matrix-vector kernels (`rows <= QMV_MAX_ROWS`) and the tiled prefill kernel are schedules of the same definition. (Before
   v2 it was `matmul(x, dequantize(W, x.dtype).T)`.)
-- **Storage (exact repack, done on the host when the weight is built).** Raw blocks are repacked into aligned
-  planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
+- **Storage.** Eligible verbatim weights can view the file's bytes directly. When the loader
+  builds owned aligned planes, it moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
   `d` F16 [N, K/32]. Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 are
   **interleaved** (one array per row, bound as both `qs` and `meta`): for Q4_K and Q5_K (`Dtype::U32`), per 256-element
   super-block the file's bytes **verbatim** as LE `u32` words (Q4_K: 4 + 32 = 36 words = 144 bytes,
@@ -390,6 +390,28 @@ Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the t
 | Q4_0 | Unpack unsigned nibbles, subtract 8 in half and multiply by the half block scale. The 32-wide tile caches the second scale from the paired header. Segments beyond a trailing 32-weight block are zero-filled. |
 | MXFP4 | Read twice E2M1 from the 16-entry `T1_MXFP4` lookup table. Multiply in f32 by `+0.0f` for exponent byte `e < 2` or by `2^(e - 128)` for `e >= 2`, then narrow once to half. Codes `0x0` and `0x8` stage as `0x0000` for every exponent. For `e < 2`, positive entries also stage as `0x0000` and negative entries as `0x8000`. The 32-wide tile caches the second exponent when there are two blocks. |
 | NVFP4 | Use the same nibble decoder. Reload the row's word-0 `f32` `row_scale_2` when `k0 % 256 == 0`. The 32-wide tile caches each 4-byte scale word across both halves of its 64-weight block. Decode the selected byte with `t1_ue4m3_to_f32_half`, multiply by `row_scale_2` in f32, multiply the decoded nibble value by that result in f32, then narrow once to half. |
+
+### T1 dense Q5_K decode
+
+The specialized Fast Metal kernels handle `M = 1` and `K % 256 == 0`. Activation
+rows must have unit column stride and start at offsets divisible by four elements.
+For multiple batches, the batch stride must also be divisible by four elements.
+`q5k_schedule` selects two output rows per simdgroup and two simdgroups per threadgroup.
+[Dispatch](../../crates/rustymetal/src/eval/fast_quant.rs)
+
+Eight lanes share each super-block. Lane `l` starts at block `l >> 3` and advances
+by four blocks per iteration. Within that block it takes half `l & 1` of the
+quant bytes for chunk `(l & 7) >> 1`, yielding 16 low-nibble and 16 high-nibble weights.
+`t1_gguf_q5k_qmv` and `t1_gguf_q5k_qmv_add` load the header, `qh`, and `qs`
+as three aligned `uint4` vectors per output row. `t1_gguf_q5k_act` loads each header
+as `uint4` and streams `qh` and `qs` in two-word `uint2` groups, sharing activation
+loads across gate and up projections.
+
+Each decoded weight is `fma(f32(q), f32(d) * sc, -(f32(dmin) * m))` before the
+f32 dot product. The kernels reduce lane sums with `simd_sum`. This reduction
+reassociates the Exact tier's 256-element chains.
+[Dense kernels](../../crates/kernels/src/msl/fast/gguf_q5k_t1.metal) ·
+[MoE decode](moe.md#fast-gguf-decode-for-q5_k-and-q8_0)
 
 ### Two-level NVFP4 GGUF encoding
 
@@ -534,8 +556,10 @@ and nibble pairs against the two-factor path on the host and both Metal tile wid
 exercises the cached second exponent and an odd 32-weight tail. The raw FP4 staging test pins
 codes `0x0` and `0x8` to `0x0000` for its test scales. The dense identity-matmul tests include both tile
 widths and compare every element of two Q5_K super-blocks. The spill regression requires
-`kernelRegisterSpill = 0` for 168 pipelines (five dense and two MoE variants, eight formats,
-three dtypes) and the dedicated Q8_0 and NVFP4 QMV, add, and activation pipelines.
+`kernelRegisterSpill = 0` for 168 GEMM pipelines (five dense and two MoE variants, eight
+formats, three dtypes), 42 dedicated Q8_0 and NVFP4 decode pipelines, and Q5_K's nine
+dense decode and 12 direct and bucketed MoE decode pipelines. The checked-in Apple M3 Ultra
+baseline records the thread-invariant spill flag for the Q5_K decode pipelines.
 [Staging and spill tests](../../crates/kernels/tests/t1_deq_tiles_spill.rs),
 [dense tests](../../crates/rustymetal/tests/fast_t1_gguf/deq_tiles.rs)
 

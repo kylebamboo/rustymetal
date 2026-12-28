@@ -63,10 +63,13 @@ In both widths Q6_K reads the 210-byte super-block once. It reuses quant words a
 
 Q5_K rows are also the file's rows verbatim: 44 little-endian `u32` words (176 bytes: 4 header words, 8 `qh` words
 where bit `j` of byte `l` is the fifth bit of element `32j + l`, and 32 `qs` words in Q4_K nibble order) per
-256-element super-block. Because `176 % 16 == 0`, every super-block, row slice, and `try_split_expert_rows` view
-stays 16-byte aligned and maps in place via `FileImage::words_view` ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)) and
-Class 1 SSD offload. `RxGgufQ5K` and `T1GgufQ5K` have `PER = 4` (matching Q4_K and Q6_K) and carry `(d * sc, dmin * m,
-h, nibble_shift)` in `Meta`, preserving every T2 hash in `tests/quant_layouts/quant_layout.rs` bit-identical (`0-ULP`).
+256-element super-block. `FileImage::words_view` maps eligible tensors with a 16-byte-aligned base
+in one file window ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)). The block stride is a multiple of
+16 bytes, so row slices and `try_split_expert_rows` views preserve that alignment. Class 1 SSD
+offload reads the same bytes directly into the QS arena. `RxGgufQ5K` and `T1GgufQ5K` have `PER = 4`
+(matching Q4_K and Q6_K). Their `Meta` stores the two scale products and the high bits, with the
+nibble shift in a separate field in T2 and packed into the high-bit field in T1. The T2 consumer
+hashes in `tests/quant_layouts/quant_layout.rs` pin the output bits from the planar layout.
 `T1DeqTile<T1GgufQ5K, BK>` loads `qh` and `qs` directly via `packed_uint4` and reassembles 5-bit quants with
 `((q >> sh) & 0x0f0f0f0fu) | (((qh >> j) & 0x01010101u) << 4u)`.
 
@@ -162,13 +165,15 @@ the Fast tier's kernel subtracts `32.0f` before the dot, per 8-element quarter: 
 
 ## Q5_K
 
-Q5_K's decode kernel was the slowest of all (the generic per-element T1 kernel), 30 to 60% behind the reference
-kernel. Verbatim 176-byte super-blocks (44 LE `u32` words: 4 header words, 8 `qh` words, 32 `qs` words in Q4_K nibble
-order) let `t1_gguf_q5k_*` give lane `l` half (`h = j & 1`) of 64-element chunk `c = j >> 1` (`j = l & 7`) of
-super-block `l >> 3` (16 low-nibble + 16 high-nibble weights = 32 weights/lane), reading `hdr`, `qh`, and `qs` as
-three 16-byte `uint4` loads with contiguous `float4 x_lo[4]` / `x_hi[4]` loads, zero shuffle/multiply, and
-non-cancelling `fma(q, d1, -m1)` per element before `dot`. T2 results remain bit-identical (`quant_layout.rs`, recorded
-on the planar layout). Q5_K carries 9% of GLM-4.7-Flash UD-Q4_K_XL (the down experts) and every Q5_K_M file.
+Fast dense decode uses eight lanes per verbatim super-block. Each lane handles 16 low-nibble
+and 16 high-nibble weights. QMV and residual-add QMV read the header, `qh`, and `qs` as three
+aligned `uint4` vectors per output row. Fused gate/up keeps the `uint4` header load and streams
+`qh` and `qs` in `uint2` groups. Both schedules unpack the header in each lane and evaluate
+`fma(q, d1, -m1)` per weight before the dot product.
+[Dense decode contract](fp-contract/quant.md#t1-dense-q5_k-decode) ·
+[MoE decode contract](fp-contract/moe.md#fast-gguf-decode-for-q5_k-and-q8_0)
+
+The table records the earlier planar-to-interleaved transition.
 
 | shape | planar, generic T1 kernel | interleaved, `t1_gguf_q5k_*` | reference kernel |
 |---|---|---|---|
@@ -185,7 +190,7 @@ on the planar layout). Q5_K carries 9% of GLM-4.7-Flash UD-Q4_K_XL (the down exp
 
 ## End to end
 
-M3 Ultra, paired A/B (before = the commit before the layout change, same machine, interleaved runs), `bench-decode`
+Historical M3 Ultra planar-to-interleaved A/B (before = the commit before that layout change, same machine, interleaved runs), `bench-decode`
 64 steps at 64 context, `--attn flash`, 3 runs each; logits: 300 teacher-forced decode steps against the pre-change
 build (`examples/decode_logits`). Peak memory (max RSS) and load time are unchanged.
 

@@ -147,6 +147,21 @@ output uses hardware conversion on both paths. Out-of-range expert IDs take the 
 quiet-NaN fill before the tile epilogue. GGUF items with `len < 4` use the separate K-streaming
 path.
 
+### Fast GGUF decode for Q5_K and Q8_0
+
+Direct Q5_K MoE QMV and fused gate/up QMV assign one 16-weight segment per lane
+per iteration. They read `qh` and `qs` from the verbatim super-block and form each
+f32 weight with `fma(f32(q), f32(d) * sc, -(f32(dmin) * m))` before the dot product.
+Bucketed Q5_K plain and gate/up QMV reuse their respective direct loops for a one-row remainder. The multi-row
+gate/up path decodes four weights together and handles at most two activation
+rows per pass (`ROW_CHUNK = 2`).
+[Direct kernels](../../crates/kernels/src/msl/fast/moe_qmv_t1.metal) ·
+[Bucketed kernels](../../crates/kernels/src/msl/fast/moe_bucket_qmv_t1.metal)
+
+The checked-in Apple M3 Ultra baseline records thread-invariant register spills
+for Q8_0 bucketed gate/up QMV across all three dtypes. F32 also records a lane-register
+spill. The F16 and BF16 entries require zero lane-register spills.
+
 ### Fast `mm16` and fused `mm16_act` prefill (T1-only)
 
 `moe_mm16_t1.metal` adds two `ExecMode::Fast`-only (`T1`) bucketed GGUF MoE prefill kernels
@@ -165,7 +180,7 @@ path.
     With `simdgroup_f16_f32`, it routes through the zero-sync dual-bucket partitioner below
     (`t1_moe_gguf_bucket_qmv_act` for cold experts `0 < m_exp < m_cross`, `t1_m5_moe_fp4_mm32_act` or
     `t1_moe_gguf_mm16_act` for heavy experts `m_exp >= m_cross`); without `simdgroup_f16_f32`, it uses single-bucket
-    `moe_bucket` with `t1_moe_gguf_bucket_qmv_act` (`IQ1_S`/`IQ1_M` and `TQ1_0`/`TQ2_0` cap bucketed gate/up QMV at
+    `moe_bucket` with `t1_moe_gguf_bucket_qmv_act` (`Q5_K`, `IQ1_S`/`IQ1_M`, and `TQ1_0`/`TQ2_0` cap bucketed gate/up QMV at
     `ROW_CHUNK = 2` in `moe_bucket_qmv_t1.metal` for zero lane-register spills).
   - `Prim::FastGatherGgufMatmul` (and `Prim::FastGatherGgufClampedRelu2` with `k % 32 == 0`) emits `bm = 16` for
     `rows <= E * 32` (sharing one `bm = 16` partition/bucket scratch with `FastGatherGgufAct`), `bm = 32` for
