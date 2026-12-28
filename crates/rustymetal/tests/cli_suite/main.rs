@@ -37,6 +37,7 @@ mod kv_load_policy_boundaries;
 mod lora_resume;
 mod mtp_policy_cli;
 mod paged_kv_cli;
+mod quantize;
 mod refusals;
 mod sidecar_cli;
 mod slice2_vocab_and_matrix;

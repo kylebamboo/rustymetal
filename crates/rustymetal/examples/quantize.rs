@@ -77,68 +77,210 @@ options:
 example:
   rustymetal quantize --type q4_k_m --input ./merged-model --output ./merged-q4_k_m.gguf";
 
+fn usage() -> ! {
+    eprintln!(
+            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq1_m|iq1_m_pure|iq1_s|iq1_s_pure|iq2_m|iq2_m_pure|iq2_s|iq2_s_pure|iq2_xs|iq2_xs_pure|iq2_xxs|iq2_xxs_pure|iq3_s|iq3_s_pure|iq3_xxs|iq3_xxs_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_1|q4_0|q4_k_s|q3_k_l|mxfp4_moe|nvfp4|tq1_0|tq2_0|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T] [--no-ple | --ple-only]\n\
+             --name NAME: general.name for a directory input. Without it the name comes from the model card, \
+             config.json `_name_or_path`, or the directory name as given (as the reference converter does: \
+             `--input .` gives none; pass --name or the directory's real path)"
+    );
+    std::process::exit(2)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ArgError {
+    Usage,
+    ConflictingPleFlags,
+    Inapplicable { flag: &'static str, mode: &'static str },
+    FloatImatrix,
+    GgufFloatWithoutSplit,
+}
+
+impl ArgError {
+    fn exit(self) -> ! {
+        match self {
+            Self::Usage => usage(),
+            Self::ConflictingPleFlags => {
+                eprintln!("error: --no-ple cannot be combined with --ple-only");
+                usage()
+            }
+            Self::Inapplicable { flag, mode } => {
+                eprintln!("quantize: {flag} is not supported for {mode}");
+                std::process::exit(2)
+            }
+            Self::FloatImatrix => fail("--imatrix needs a quantised --type"),
+            Self::GgufFloatWithoutSplit => {
+                fail("--type f16/bf16/f32 converts a Hugging Face directory; a GGUF input needs a quantised type")
+            }
+        }
+    }
+}
+
+enum ModeOption {
+    Name(String),
+    Pre(String),
+    Threads(String),
+    TensorType(String),
+    TensorTypeFile(String),
+    LeaveOutputTensor,
+    OutputTensorType(String),
+    TokenEmbeddingType(String),
+}
+
+impl ModeOption {
+    fn flag(&self) -> &'static str {
+        match self {
+            Self::Name(_) => "--name",
+            Self::Pre(_) => "--pre",
+            Self::Threads(_) => "--threads",
+            Self::TensorType(_) => "--tensor-type",
+            Self::TensorTypeFile(_) => "--tensor-type-file",
+            Self::LeaveOutputTensor => "--leave-output-tensor",
+            Self::OutputTensorType(_) => "--output-tensor-type",
+            Self::TokenEmbeddingType(_) => "--token-embedding-type",
+        }
+    }
+}
+
+struct CliArgs {
+    ty: String,
+    input: PathBuf,
+    output: PathBuf,
+    ple_export: PleExportMode,
+    imatrix_path: Option<String>,
+    options: Vec<ModeOption>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    FloatHf(GgmlType),
+    GgufPleSplit,
+    QuantizeHf(QuantType),
+    QuantizeGguf(QuantType),
+}
+
+impl CliArgs {
+    fn validate_mode(&self, input_is_dir: bool) -> Result<Mode, ArgError> {
+        let outtype = match self.ty.as_str() {
+            "f16" => Some(GgmlType::F16),
+            "bf16" => Some(GgmlType::BF16),
+            "f32" => Some(GgmlType::F32),
+            _ => None,
+        };
+        let mode = match (input_is_dir, outtype, self.ple_export) {
+            (true, Some(outtype), _) => Mode::FloatHf(outtype),
+            (false, Some(_), PleExportMode::All) => return Err(ArgError::GgufFloatWithoutSplit),
+            (false, Some(_), _) => Mode::GgufPleSplit,
+            (true, None, _) => Mode::QuantizeHf(QuantType::parse(&self.ty).ok_or(ArgError::Usage)?),
+            (false, None, _) => Mode::QuantizeGguf(QuantType::parse(&self.ty).ok_or(ArgError::Usage)?),
+        };
+        for option in &self.options {
+            let hf_only = matches!(option, ModeOption::Name(_) | ModeOption::Pre(_));
+            let mode = match mode {
+                Mode::FloatHf(_) if !hf_only => "float HF conversion",
+                Mode::GgufPleSplit => "GGUF PLE split",
+                Mode::QuantizeGguf(_) if hf_only => "GGUF input",
+                _ => continue,
+            };
+            return Err(ArgError::Inapplicable { flag: option.flag(), mode });
+        }
+        if matches!(mode, Mode::FloatHf(_) | Mode::GgufPleSplit) && self.imatrix_path.is_some() {
+            return Err(ArgError::FloatImatrix);
+        }
+        Ok(mode)
+    }
+}
+
+fn parse_args(raw_args: Vec<String>) -> Result<CliArgs, ArgError> {
+    let (mut ty, mut input, mut output) = (None, None, None);
+    let (mut no_ple, mut ple_only) = (false, false);
+    let mut imatrix_path = None;
+    let mut options = Vec::new();
+    let mut args = raw_args.into_iter();
+    while let Some(a) = args.next() {
+        let (flag, inline) = a.split_once('=').map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
+        let mut val = || match inline {
+            Some("") => Err(ArgError::Usage),
+            Some(v) => Ok(v.to_owned()),
+            None => args.next().ok_or(ArgError::Usage),
+        };
+        match flag {
+            "--type" => ty = Some(val()?.to_ascii_lowercase()),
+            "--input" => input = Some(PathBuf::from(val()?)),
+            "--output" => output = Some(PathBuf::from(val()?)),
+            "--name" => options.push(ModeOption::Name(val()?)),
+            "--pre" => options.push(ModeOption::Pre(val()?)),
+            "--no-ple" if inline.is_none() => no_ple = true,
+            "--ple-only" if inline.is_none() => ple_only = true,
+            "--threads" => options.push(ModeOption::Threads(val()?)),
+            "--tensor-type" => options.push(ModeOption::TensorType(val()?)),
+            "--tensor-type-file" => options.push(ModeOption::TensorTypeFile(val()?)),
+            "--leave-output-tensor" if inline.is_none() => options.push(ModeOption::LeaveOutputTensor),
+            "--output-tensor-type" => options.push(ModeOption::OutputTensorType(val()?)),
+            "--token-embedding-type" => options.push(ModeOption::TokenEmbeddingType(val()?)),
+            "--imatrix" => imatrix_path = Some(val()?),
+            _ => return Err(ArgError::Usage),
+        }
+    }
+    if no_ple && ple_only {
+        return Err(ArgError::ConflictingPleFlags);
+    }
+    let ple_export = match (no_ple, ple_only) {
+        (true, false) => PleExportMode::NoPle,
+        (false, true) => PleExportMode::PleOnly,
+        _ => PleExportMode::All,
+    };
+    let (Some(ty), Some(input), Some(output)) = (ty, input, output) else {
+        return Err(ArgError::Usage);
+    };
+    Ok(CliArgs { ty, input, output, ple_export, imatrix_path, options })
+}
+
+fn apply_options(
+    options: Vec<ModeOption>,
+    ple_export: PleExportMode,
+) -> (QuantizeOptions, Option<String>, Option<String>) {
+    let mut opts = QuantizeOptions { ple_export, ..QuantizeOptions::default() };
+    let (mut name, mut pre) = (None, None);
+    // Apply inline and file overrides in encounter order. The first matching rule wins.
+    for option in options {
+        match option {
+            ModeOption::Name(value) => name = Some(value),
+            ModeOption::Pre(value) => pre = Some(value),
+            ModeOption::Threads(value) => {
+                opts.threads = value.parse().ok().filter(|&n| n > 0).unwrap_or_else(|| usage());
+            }
+            ModeOption::TensorType(value) => {
+                opts.overrides.push_tensor_type(&value).unwrap_or_else(|e| fail(e));
+            }
+            ModeOption::TensorTypeFile(path) => {
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+                for rule in text.split_whitespace() {
+                    opts.overrides.push_tensor_type(rule).unwrap_or_else(|e| fail(e));
+                }
+            }
+            ModeOption::LeaveOutputTensor => opts.overrides.leave_output_tensor = true,
+            ModeOption::OutputTensorType(value) => {
+                opts.overrides.output_tensor_type = Some(parse_ggml_type(&value).unwrap_or_else(|e| fail(e)));
+            }
+            ModeOption::TokenEmbeddingType(value) => {
+                opts.overrides.token_embedding_type = Some(parse_ggml_type(&value).unwrap_or_else(|e| fail(e)));
+            }
+        }
+    }
+    (opts, name, pre)
+}
+
 pub fn run_cli(raw_args: Vec<String>) {
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return;
     }
-    let usage = || -> ! {
-        eprintln!(
-            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq1_m|iq1_m_pure|iq1_s|iq1_s_pure|iq2_m|iq2_m_pure|iq2_s|iq2_s_pure|iq2_xs|iq2_xs_pure|iq2_xxs|iq2_xxs_pure|iq3_s|iq3_s_pure|iq3_xxs|iq3_xxs_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_1|q4_0|q4_k_s|q3_k_l|mxfp4_moe|nvfp4|tq1_0|tq2_0|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T] [--no-ple | --ple-only]\n\
-             --name NAME: general.name for a directory input. Without it the name comes from the model card, \
-             config.json `_name_or_path`, or the directory name as given (as the reference converter does: \
-             `--input .` gives none; pass --name or the directory's real path)"
-        );
-        std::process::exit(2)
-    };
-    let (mut ty, mut input, mut output, mut name, mut pre) = (None, None, None, None, None);
-    let (mut no_ple, mut ple_only) = (false, false);
-    let mut opts = QuantizeOptions::default();
-    let mut imatrix_path = None;
-    let mut args = raw_args.into_iter();
-    while let Some(a) = args.next() {
-        let (flag, inline) = a.split_once('=').map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
-        let mut val = || match inline {
-            Some("") => usage(),
-            Some(v) => v.to_owned(),
-            None => args.next().unwrap_or_else(|| usage()),
-        };
-        match flag {
-            "--type" => ty = Some(val().to_ascii_lowercase()),
-            "--input" => input = Some(PathBuf::from(val())),
-            "--output" => output = Some(PathBuf::from(val())),
-            "--name" => name = Some(val()),
-            "--pre" => pre = Some(val()),
-            "--no-ple" if inline.is_none() => no_ple = true,
-            "--ple-only" if inline.is_none() => ple_only = true,
-            "--threads" => opts.threads = val().parse().ok().filter(|&n| n > 0).unwrap_or_else(|| usage()),
-            "--tensor-type" => opts.overrides.push_tensor_type(&val()).unwrap_or_else(|e| fail(e)),
-            "--tensor-type-file" => {
-                let f = val();
-                let text = std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("{f}: {e}")));
-                for a in text.split_whitespace() {
-                    opts.overrides.push_tensor_type(a).unwrap_or_else(|e| fail(e));
-                }
-            }
-            "--leave-output-tensor" if inline.is_none() => opts.overrides.leave_output_tensor = true,
-            "--output-tensor-type" => opts.overrides.output_tensor_type = Some(parse_ggml_type(&val()).unwrap_or_else(|e| fail(e))),
-            "--token-embedding-type" => opts.overrides.token_embedding_type = Some(parse_ggml_type(&val()).unwrap_or_else(|e| fail(e))),
-            "--imatrix" => imatrix_path = Some(val()),
-            _ => usage(),
-        }
-    }
-    if no_ple && ple_only {
-        eprintln!("error: --no-ple cannot be combined with --ple-only");
-        usage();
-    }
-    opts.ple_export = match (no_ple, ple_only) {
-        (true, false) => PleExportMode::NoPle,
-        (false, true) => PleExportMode::PleOnly,
-        _ => PleExportMode::All,
-    };
-    let (Some(ty), Some(input), Some(output)) = (ty, input, output) else { usage() };
-    let quant_type = QuantType::parse(&ty);
-    if let Some(qt) = quant_type
+    let args = parse_args(raw_args).unwrap_or_else(|e| e.exit());
+    let mode = args.validate_mode(args.input.is_dir()).unwrap_or_else(|e| e.exit());
+    let CliArgs { input, output, ple_export, imatrix_path, options, .. } = args;
+    let (mut opts, name, pre) = apply_options(options, ple_export);
+    if let Mode::QuantizeHf(qt) | Mode::QuantizeGguf(qt) = mode
         && let Err(rustymetal::Error::InvalidArgument(message)) =
             opts.overrides.validate_imatrix(qt, imatrix_path.is_some())
     {
@@ -156,42 +298,26 @@ pub fn run_cli(raw_args: Vec<String>) {
     // Ctrl-C (once) stops between tensors and removes the partial output; twice ends at once
     rustymetal::gguf_write::install_interrupt_handler();
     let t0 = Instant::now();
-    let outtype = match ty.as_str() {
-        "f16" => Some(GgmlType::F16),
-        "bf16" => Some(GgmlType::BF16),
-        "f32" => Some(GgmlType::F32),
-        _ => None,
-    };
-    if input.is_dir() {
-        if let Some(outtype) = outtype {
-            if opts.imatrix.is_some() {
-                fail("--imatrix needs a quantised --type");
-            }
-            let plan = convert_hf_dir(&input, &output, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None, ple_export: opts.ple_export }).unwrap_or_else(|e| fail_run(e));
+    match mode {
+        Mode::FloatHf(outtype) => {
+            let plan = convert_hf_dir(&input, &output, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None, ple_export }).unwrap_or_else(|e| fail_run(e));
             println!("converted {} tensors from {} ({}) in {:.1} s", plan.len(), input.display(), outtype.name(), t0.elapsed().as_secs_f64());
-            return;
         }
-        let qt = quant_type.unwrap_or_else(|| usage());
-        let outtype = lossless_outtype(&input).unwrap_or_else(|e| fail(e));
-        let src = HfSource::open(&input, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None, ple_export: opts.ple_export }).unwrap_or_else(|e| fail(e));
-        println!("converting {} ({}) while quantising", input.display(), outtype.name());
-        report(quantize(&src, &output, qt, &opts).unwrap_or_else(|e| fail_run(e)), t0);
-        return;
-    }
-    if outtype.is_some() {
-        if opts.ple_export != PleExportMode::All {
-            if opts.imatrix.is_some() {
-                fail("--imatrix needs a quantised --type");
-            }
+        Mode::QuantizeHf(qt) => {
+            let outtype = lossless_outtype(&input).unwrap_or_else(|e| fail(e));
+            let src = HfSource::open(&input, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None, ple_export }).unwrap_or_else(|e| fail(e));
+            println!("converting {} ({}) while quantising", input.display(), outtype.name());
+            report(quantize(&src, &output, qt, &opts).unwrap_or_else(|e| fail_run(e)), t0);
+        }
+        Mode::GgufPleSplit => {
             let g = Gguf::open(&input, rustymetal::Device::Cpu).unwrap_or_else(|e| fail(e));
-            let n = export_gguf_ple_split(&g, &output, opts.ple_export).unwrap_or_else(|e| fail_run(e));
+            let n = export_gguf_ple_split(&g, &output, ple_export).unwrap_or_else(|e| fail_run(e));
             println!("exported {n} tensors from {} in {:.1} s", input.display(), t0.elapsed().as_secs_f64());
-            return;
         }
-        fail("--type f16/bf16/f32 converts a Hugging Face directory; a GGUF input needs a quantised type");
+        Mode::QuantizeGguf(qt) => {
+            report(quantize_gguf(&input, &output, qt, &opts).unwrap_or_else(|e| fail_run(e)), t0);
+        }
     }
-    let qt = quant_type.unwrap_or_else(|| usage());
-    report(quantize_gguf(&input, &output, qt, &opts).unwrap_or_else(|e| fail_run(e)), t0);
 }
 
 fn report(report: Vec<rustymetal::gguf_quantize::TensorReport>, t0: Instant) {
@@ -219,4 +345,89 @@ fn report(report: Vec<rustymetal::gguf_quantize::TensorReport>, t0: Instant) {
         n_out as f64 / (1 << 20) as f64,
         t0.elapsed().as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate(input_is_dir: bool, ty: &str, flags: &[&str]) -> Result<Mode, ArgError> {
+        let args = ["--type", ty, "--input", "dummy", "--output", "unused.gguf"];
+        parse_args(args.into_iter().chain(flags.iter().copied()).map(str::to_owned).collect())?
+            .validate_mode(input_is_dir)
+    }
+
+    #[test]
+    fn parse_args_rejects_inapplicable_options() {
+        let modes = [
+            (true, "f16", None, Mode::FloatHf(GgmlType::F16), Some("float HF conversion"), None),
+            (false, "bf16", Some("--no-ple"), Mode::GgufPleSplit, Some("GGUF PLE split"), Some("GGUF PLE split")),
+            (false, "f32", Some("--ple-only"), Mode::GgufPleSplit, Some("GGUF PLE split"), Some("GGUF PLE split")),
+            (false, "q8_0", None, Mode::QuantizeGguf(QuantType::Q8_0), None, Some("GGUF input")),
+            (true, "q8_0", None, Mode::QuantizeHf(QuantType::Q8_0), None, None),
+        ];
+        let options = [
+            ("--threads", Some("4"), false),
+            ("--tensor-type", Some("attn_v=q8_0"), false),
+            ("--tensor-type-file", Some("missing-overrides.txt"), false),
+            ("--leave-output-tensor", None, false),
+            ("--output-tensor-type", Some("f16"), false),
+            ("--token-embedding-type", Some("bf16"), false),
+            ("--name", Some("demo"), true),
+            ("--pre", Some("llama-bpe"), true),
+        ];
+        for (input_is_dir, ty, ple_flag, mode, quant_refusal, hf_refusal) in modes {
+            let base: Vec<_> = ple_flag.into_iter().collect();
+            assert_eq!(validate(input_is_dir, ty, &base), Ok(mode));
+            for (flag, value, hf_only) in options {
+                let refusal = if hf_only { hf_refusal } else { quant_refusal };
+                let expected = refusal.map_or(Ok(mode), |mode| Err(ArgError::Inapplicable { flag, mode }));
+                let mut flags = base.clone();
+                flags.push(flag);
+                flags.extend(value);
+                assert_eq!(validate(input_is_dir, ty, &flags), expected, "{mode:?} {flags:?}");
+                if let Some(value) = value {
+                    let equals = format!("{flag}={value}");
+                    let flags = [base.as_slice(), &[equals.as_str()]].concat();
+                    assert_eq!(validate(input_is_dir, ty, &flags), expected, "{mode:?} {flags:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_args_reports_first_inapplicable_option() {
+        for (flags, flag) in [
+            (["--name", "demo", "--threads=4", "--leave-output-tensor"], "--threads"),
+            (["--name", "demo", "--leave-output-tensor", "--threads=4"], "--leave-output-tensor"),
+        ] {
+            assert_eq!(
+                validate(true, "f32", &flags),
+                Err(ArgError::Inapplicable { flag, mode: "float HF conversion" }),
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_preserves_ple_flag_syntax() {
+        for flag in ["--no-ple", "--ple-only"] {
+            assert_eq!(validate(true, "bf16", &[flag]), Ok(Mode::FloatHf(GgmlType::BF16)));
+            assert_eq!(
+                validate(false, "q8_0", &[flag, "--imatrix=missing.dat"]),
+                Ok(Mode::QuantizeGguf(QuantType::Q8_0)),
+            );
+            assert_eq!(
+                validate(true, "q8_0", &[flag, "--imatrix=missing.dat"]),
+                Ok(Mode::QuantizeHf(QuantType::Q8_0)),
+            );
+        }
+        assert_eq!(
+            validate(true, "q8_0", &["--ple-only", "--no-ple"]),
+            Err(ArgError::ConflictingPleFlags),
+        );
+        assert_eq!(
+            validate(true, "q8_0", &["--leave-output-tensor=true"]),
+            Err(ArgError::Usage),
+        );
+    }
 }

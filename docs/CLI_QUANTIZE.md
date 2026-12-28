@@ -52,7 +52,25 @@ rustymetal quantize --type q4_k_m --imatrix imatrix.gguf --input ./merged-model 
 | `--leave-output-tensor`, `--output-tensor-type`, `--token-embedding-type` | Off | flag / ggml type | `PlanOverrides` | Keep `output.weight` unchanged, or force the output / token-embedding type. On a tied-embedding model (no `output.weight`), `--output-tensor-type` sets `token_embd.weight` as the reference does: after `--token-embedding-type` and a matching `--tensor-type`, not for pure types. |
 | `--no-ple` / `--ple-only` | Off | flag | `QuantizeOptions.ple_export` (`PleExportMode`) | PLE / Engram partition export (`gguf_write::is_ple_table_tensor`: `per_layer_token_embd.*`, `engram.*.{weight,scale}`). `--no-ple` drops those tensors; `--ple-only` keeps only them (drops `tokenizer.*` metadata, plans via `gguf_quantize::plan_ple_only`: `--token-embedding-type` / `--tensor-type` still apply, a 2-D `MXFP4MoE` table maps to `Q8_0`, and already-quantised source tensors are refused), and refuses an input with no PLE table tensors. Cannot be combined with each other (exit `2`); `--imatrix` still needs a quantised `--type`. |
 
-*(The K-quant mixes `q2_k`, `q2_k_s`, `q3_k_s`/`m`/`l`, `q4_k_s`/`m`, `q5_k_s`/`m`, `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, `iq4_nl` and `iq4_xs` apply the reference's per-tensor rules for `general.architecture` `llama`, `llama4`, `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `phi3`, `deepseek2`, `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`, `gpt-oss`, `mistral3`, `nemochonk`, `inkling2`, `inkling2_loop` and refuse other architectures; `*_pure`, `q6_k`, `q8_0`, the legacy types, `mxfp4_moe`, `nvfp4`, `tq1_0` and `tq2_0` work on any. GGUF inputs must be `F32`/`F16`/`BF16`; `--type f16|bf16|f32` only converts an HF directory. `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, and their `*_pure` variants are whole-file byte-identical to `llama-quantize`; tensors encoded as `IQ1_S`/`IQ2_XXS`/`IQ2_XS` (including default tensors under `iq2_s`/`iq2_s_pure`) fail closed before writing if per-tensor importance weights are absent, while `IQ1_M` and `IQ2_S` accept missing per-tensor weights; see [FP_CONTRACT_GGUF_QUANT_IQ1.md](FP_CONTRACT_GGUF_QUANT_IQ1.md), [FP_CONTRACT_GGUF_QUANT_IQ2.md](FP_CONTRACT_GGUF_QUANT_IQ2.md), and [FP_CONTRACT_GGUF_QUANT_IQ3.md](FP_CONTRACT_GGUF_QUANT_IQ3.md).)*
+*(The K-quant mixes `q2_k`, `q2_k_s`, `q3_k_s`/`m`/`l`, `q4_k_s`/`m`, `q5_k_s`/`m`, `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, `iq4_nl` and `iq4_xs` apply the reference's per-tensor rules for `general.architecture` `llama`, `llama4`, `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `phi3`, `deepseek2`, `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`, `gpt-oss`, `mistral3`, `nemochonk`, `inkling2`, `inkling2_loop` and refuse other architectures; `*_pure`, `q6_k`, `q8_0`, the legacy types, `mxfp4_moe`, `nvfp4`, `tq1_0` and `tq2_0` work on any. GGUF quantization inputs must be `F32`/`F16`/`BF16`. `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq2_m`, `iq3_xxs`, `iq3_s`, and their `*_pure` variants are whole-file byte-identical to `llama-quantize`; tensors encoded as `IQ1_S`/`IQ2_XXS`/`IQ2_XS` (including default tensors under `iq2_s`/`iq2_s_pure`) fail closed before writing if per-tensor importance weights are absent, while `IQ1_M` and `IQ2_S` accept missing per-tensor weights; see [FP_CONTRACT_GGUF_QUANT_IQ1.md](FP_CONTRACT_GGUF_QUANT_IQ1.md), [FP_CONTRACT_GGUF_QUANT_IQ2.md](FP_CONTRACT_GGUF_QUANT_IQ2.md), and [FP_CONTRACT_GGUF_QUANT_IQ3.md](FP_CONTRACT_GGUF_QUANT_IQ3.md).)*
+
+### Flag compatibility by input and output type
+
+| Mode | Flags refused |
+|---|---|
+| Float HF conversion (HF directory with `--type f16`, `bf16`, or `f32`) | `--threads`, `--tensor-type`, `--tensor-type-file`, `--leave-output-tensor`, `--output-tensor-type`, `--token-embedding-type` |
+| GGUF PLE split (GGUF input with a float `--type` and `--no-ple` or `--ple-only`) | All six flags above, plus `--name` and `--pre` |
+| GGUF quantization (GGUF input with a quantised `--type`) | `--name`, `--pre` |
+| HF streaming quantization (HF directory with a quantised `--type`) | All flags in the table are accepted |
+
+For the refused flags in the table, `quantize` reports the first one encountered
+on the command line and exits with status 2. The check runs before it opens the
+importance matrix or a tensor override file, checks the output path, or loads
+the model. Use either `--flag value` or `--flag=value` for flags that take a
+value. Omitting `--threads` is valid in every mode.
+
+`--imatrix` requires a quantised `--type`.
+A float `--type` on GGUF input requires `--no-ple` or `--ple-only`.
 
 With `--type nvfp4`, each eligible matrix gets a companion F32 `<base>.scale` tensor.
 Dense weights use one scale and packed 3-D expert weights use one scale per expert.
