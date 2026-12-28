@@ -140,6 +140,8 @@ template <typename QT, typename KVT, ushort EXP>
                     simdgroup_load(kj, kst + j * 8u, 72u);
                     simdgroup_multiply_accumulate(out[j], probs, kj, out[j]);
                 }
+                // Order the PV slab reads before the next eight-row tile overwrites slab[group].
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
             // The next QK barrier orders the last probability reads before the next writes.
         }
