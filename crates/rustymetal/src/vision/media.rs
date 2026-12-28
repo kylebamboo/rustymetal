@@ -12,6 +12,8 @@
 //! and hashes it as the model's image placeholder token (`MediaStore::placeholder`) wherever a
 //! token id is needed (N-gram PLE).
 
+mod video_handles;
+
 use super::{ImageEmbedding, VisionConfig, VisionModel};
 use crate::image::RgbImage;
 use crate::{Array, Error, Result};
@@ -374,36 +376,6 @@ impl MediaStore {
         g.by_hash.insert((is_audio, key), (h, now));
         g.forget_oldest_keys(Vec::new());
         Ok(h)
-    }
-
-    /// Reserve the whole prepared clip after every fallible buffer allocation has succeeded.
-    pub(super) fn reserve_video_handles(&self, staged: &mut [PendingImage]) -> Result<()> {
-        let mut g = self.lock()?;
-        let fresh = staged.iter().enumerate().filter(|(i, p)| {
-            !g.by_hash.contains_key(&(false, p.key)) && !staged[..*i].iter().any(|q| q.key == p.key)
-        }).count();
-        if fresh > (MAX_HANDLES - g.next_vision) as usize {
-            return Err(Error::Unsupported(format!("more than {MAX_HANDLES} distinct images in one server run")));
-        }
-        let keys = g.by_hash.len() + fresh;
-        let idle = if keys > MAX_REMEMBERED_IMAGES { crate::image::try_vec(keys)? } else { Vec::new() };
-        let bytes = fresh * size_of::<((bool, [u8; 32]), (u32, u64))>();
-        g.by_hash.try_reserve(fresh).map_err(|_| Error::Allocation { bytes })?;
-        for p in staged {
-            g.clock += 1;
-            let now = g.clock;
-            p.handle = if let Some((handle, time)) = g.by_hash.get_mut(&(false, p.key)) {
-                *time = now;
-                *handle
-            } else {
-                let handle = g.next_vision;
-                g.next_vision += 1;
-                g.by_hash.insert((false, p.key), (handle, now));
-                handle
-            };
-        }
-        g.forget_oldest_keys(idle);
-        Ok(())
     }
 
     /// Record that `key` has `handle` if it has none (its key was forgotten while a request still

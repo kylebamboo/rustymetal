@@ -40,6 +40,7 @@ mod audio_mel;
 mod audio_round1_fixes;
 mod audio_wav_safety;
 mod encoded_video;
+mod encoded_video_gguf;
 mod http_audio_apis;
 mod http_audio_s2;
 mod http_chat_audio;

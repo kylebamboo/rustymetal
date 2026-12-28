@@ -18,7 +18,7 @@ pub mod preprocess;
 mod qwen;
 pub(crate) mod weights;
 
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, Header, parse_header_from_file};
 use crate::image::RgbImage;
 use crate::{Array, Device, Error, ExecMode, Result};
 use preprocess::{Filter, SizeRule};
@@ -133,17 +133,7 @@ impl ProjectorKind {
 pub const DEFAULT_MEDIA_BUDGET: usize = 256 << 20;
 
 pub(crate) fn is_standard_causal(model: &crate::nn::LlamaModel) -> bool {
-    model.qwen4.is_none()
-        && model.gemma4.is_none()
-        && model.llama4.is_none()
-        && model.inkling2.is_none()
-        && model.muse.is_none()
-        && model.deepseek2.is_none()
-        && model.deepseek41.is_none()
-        && model.glm5.is_none()
-        && model.gpt_oss.is_none()
-        && model.nemotron_h.is_none()
-        && model.nemochonk.is_none()
+    model.arch_id().base_caps().depth.supports_hidden_from_embeds
 }
 
 fn finalize_attach_store(
@@ -233,8 +223,8 @@ fn marker_ids(kind: ProjectorKind, tok: &crate::tokenizer::Tokenizer) -> Result<
 pub fn header_only_store(
     path: &Path, limits: (Option<usize>, Option<usize>), tok: &crate::tokenizer::Tokenizer,
 ) -> Result<media::MediaStore> {
-    let g = Gguf::open_header_only(path, Device::Cpu)?;
-    let mut c = VisionModel::read_config(&g)?;
+    let header = parse_header_from_file(path)?;
+    let mut c = VisionModel::read_config(&header)?;
     let max_tiles = c.size.max_pixels / c.size.min_pixels;
     set_config_token_limits(&mut c, max_tiles, limits.0, limits.1)?;
     let (beg, pad, end) = marker_ids(c.kind, tok)?;
@@ -281,7 +271,7 @@ pub fn attach(
     }
     if model.nemochonk.is_some() {
         let g = Gguf::open(path, model.device)?;
-        let cfg = VisionModel::read_config(&g)?;
+        let cfg = VisionModel::read_config(g.header())?;
         if cfg.kind == ProjectorKind::Pixtral {
             pixtral::validate_nemochonk_mmproj(&g, &cfg)?;
         }
@@ -400,18 +390,18 @@ enum Encoder {
     Llama4(Box<llama4::Llama4Vit>),
 }
 
-fn md(g: &Gguf, key: &str) -> Option<f64> {
+fn md(g: &Header, key: &str) -> Option<f64> {
     g.get(key).and_then(|v| v.as_f64())
 }
 
-fn md_usize(g: &Gguf, key: &str) -> Result<usize> {
+fn md_usize(g: &Header, key: &str) -> Result<usize> {
     g.get(key)
         .and_then(|v| v.as_u64())
         .and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| Error::Format(format!("mmproj: missing or non-integer {key}")))
 }
 
-fn md_opt_usize(g: &Gguf, key: &str) -> Result<Option<usize>> {
+fn md_opt_usize(g: &Header, key: &str) -> Result<Option<usize>> {
     match g.get(key) {
         None => Ok(None),
         Some(v) => v
@@ -422,7 +412,7 @@ fn md_opt_usize(g: &Gguf, key: &str) -> Result<Option<usize>> {
     }
 }
 
-fn md_vec3(g: &Gguf, key: &str) -> Result<[f32; 3]> {
+fn md_vec3(g: &Header, key: &str) -> Result<[f32; 3]> {
     let a = g.get(key).and_then(|v| v.as_array()).and_then(|a| a.as_f32s()).ok_or_else(|| Error::Format(format!("mmproj: missing {key}")))?;
     match a {
         [x, y, z] => Ok([*x, *y, *z]),
@@ -434,7 +424,7 @@ impl VisionModel {
     /// Load an mmproj GGUF onto `device` (Exact execution until [`VisionModel::set_exec_mode`]).
     pub fn load(path: impl AsRef<Path>, device: Device) -> Result<VisionModel> {
         let g = Gguf::open(path.as_ref(), device)?;
-        let config = Self::read_config(&g)?;
+        let config = Self::read_config(g.header())?;
         let enc = match config.kind {
             ProjectorKind::Qwen3Vl => Encoder::Qwen(qwen::QwenVit::load(&g, &config)?),
             ProjectorKind::Gemma4V => Encoder::Gemma(gemma::GemmaVit::load(&g, &config)?),
@@ -445,7 +435,7 @@ impl VisionModel {
         Ok(VisionModel { config, device, exec: ExecMode::Exact, enc })
     }
 
-    fn read_config(g: &Gguf) -> Result<VisionConfig> {
+    fn read_config(g: &Header) -> Result<VisionConfig> {
         if g.get("prism.hadamard.version").is_some() {
             return Err(Error::Unsupported(
                 "GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into(),

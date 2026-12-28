@@ -106,6 +106,8 @@ pub use flash::AttnImpl;
 pub fn force_no_fast_fusion(off: bool) {
     eval::fast_norm::force_no_fast_fusion(off);
 }
+#[doc(hidden)]
+pub use filemap::weight_file_mappings_created;
 pub use filemap::{map_weight_files, set_map_weight_files, set_prefetch_weight_files};
 pub use gguf_quant::{GgufFormat, GgufWeight};
 pub use eval::{

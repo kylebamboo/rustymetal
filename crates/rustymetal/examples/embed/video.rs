@@ -1,21 +1,26 @@
 use super::*;
-use rustymetal::gguf::{Arch, Gguf, Value};
+use rustymetal::gguf::{Arch, Value, parse_header_from_file};
 use rustymetal::json::{self, Json};
-use rustymetal::video::{EncodedVideo, read_video_candidate};
+use rustymetal::nn::ArchId;
+use rustymetal::video::{EncodedVideo, FrameInput, StillFrame, probe_frame_input};
 use rustymetal::vision::ProjectorKind;
 
-pub(super) fn read(paths: &[PathBuf]) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(paths: &[PathBuf]) -> Result<(Option<Vec<u8>>, Vec<StillFrame>)> {
+    let mut frames = Vec::with_capacity(paths.len());
     for path in paths {
-        if let Some(bytes) = read_video_candidate(path)? {
-            if paths.len() != 1 {
-                return Err(Error::InvalidArgument(
-                    "video: encoded video cannot be combined with additional --video-frames entries".into(),
-                ));
+        match probe_frame_input(path)? {
+            FrameInput::Still(frame) => frames.push(frame),
+            FrameInput::Encoded(bytes) => {
+                if paths.len() != 1 {
+                    return Err(Error::InvalidArgument(
+                        "video: encoded video cannot be combined with additional --video-frames entries".into(),
+                    ));
+                }
+                return Ok((Some(bytes), frames));
             }
-            return Ok(Some(bytes));
         }
     }
-    Ok(None)
+    Ok((None, frames))
 }
 
 // Read model dimensions and tokenize using metadata only. The model load still owns the
@@ -38,12 +43,10 @@ fn model_header(path: &Path, encoder: bool) -> Result<(usize, usize, Tokenizer)>
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
     {
-        let g = Gguf::open_header_only(path, Device::Cpu)?;
+        let g = parse_header_from_file(path)?;
+        let name = g.get("general.architecture").and_then(Value::as_str);
         let (hidden, limit) = if encoder {
-            let arch = g
-                .get("general.architecture")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let arch = name.unwrap_or("");
             if matches!(arch, "t5encoder" | "gemma-embedding") {
                 return Err(unsupported_encoder(if arch == "t5encoder" {
                     "t5"
@@ -73,35 +76,27 @@ fn model_header(path: &Path, encoder: bool) -> Result<(usize, usize, Tokenizer)>
                 read("context_length")?.saturating_sub(offset),
             )
         } else {
-            let arch = g.check_arch()?;
-            if matches!(
-                arch,
-                Arch::Qwen35
-                    | Arch::Qwen35Moe
-                    | Arch::Qwen4Exp
-                    | Arch::Llama4
-                    | Arch::Inkling2
-                    | Arch::Inkling2Loop
-                    | Arch::MuseGlimmer
-                    | Arch::Gemma4
-                    | Arch::DeepSeek2
-                    | Arch::DeepSeek41
-                    | Arch::Glm5Next
-                    | Arch::KimiLinear
-                    | Arch::GptOss
-                    | Arch::NemotronH
-                    | Arch::NemotronHMoe
-                    | Arch::NemoChonk
-            ) {
-                return Err(unsupported_causal());
-            }
-            let c = g.model_config()?;
+            let name = name.ok_or_else(|| {
+                Error::Format("GGUF metadata: missing general.architecture".into())
+            })?;
+            let arch = Arch::check_supported(name)?;
+            let kind = ArchId::from_tag(arch.name()).ok_or_else(|| {
+                Error::Internal(format!("missing capability descriptor for {}", arch.name()))
+            })?;
+            rustymetal::embed::check_causal_embed_arch(kind)?;
+            let hidden_key = format!("{name}.embedding_length");
+            let hidden = g
+                .get_usize(&hidden_key)?
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    Error::Format(format!("GGUF metadata: missing or zero {hidden_key}"))
+                })?;
             (
-                c.config.hidden_size,
-                seq(c.context_length.and_then(|v| usize::try_from(v).ok()))?,
+                hidden,
+                seq(g.get_usize(&format!("{name}.context_length"))?)?,
             )
         };
-        return Ok((hidden, limit, Tokenizer::from_gguf(&g)?));
+        return Ok((hidden, limit, Tokenizer::from_gguf_header(&g)?));
     }
     let cfg = path.join("config.json");
     let bytes = std::fs::read(&cfg).map_err(|e| Error::Io(format!("{}: {e}", cfg.display())))?;
@@ -164,12 +159,17 @@ pub(super) fn preflight(
     allow_mismatch: bool,
     limits: (Option<usize>, Option<usize>),
     prompt: (&[String], bool),
-) -> Result<()> {
+) -> Result<rustymetal::mmproj::ClassifiedMmproj> {
     // Preserve the missing-vision diagnostic even when a supplied projector is audio-only.
     let has_vision = projectors.iter().try_fold(false, |has, path| {
         rustymetal::mmproj::inspect_header(path).map(|info| has || info.has_vision)
     })?;
     if !has_vision {
+        if limits.0.is_some() || limits.1.is_some() {
+            return Err(Error::InvalidArgument(
+                "--image-min-tokens / --image-max-tokens need a vision --mmproj".into(),
+            ));
+        }
         return Err(Error::Unsupported(NO_PROJECTOR.into()));
     }
     let (hidden, max_seq, tok) = model_header(model, encoder)?;
@@ -182,6 +182,7 @@ pub(super) fn preflight(
     )?;
     let vis = classified
         .vision
+        .as_ref()
         .ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
     let store = rustymetal::vision::header_only_store(&vis.path, limits, &tok)?;
     let cfg = store
@@ -201,9 +202,8 @@ pub(super) fn preflight(
         };
         return Err(Error::Unsupported(message));
     }
-    let (tokens, _, _) = plan_prompt(&store, &tok, prompt.0, clip, max_seq, prompt.1)?;
-    store.plan_encoded_video(clip, tokens.len())?;
-    Ok(())
+    plan_prompt(&store, &tok, prompt.0, clip, max_seq, prompt.1)?;
+    Ok(classified)
 }
 
 fn plan_prompt(
@@ -220,7 +220,6 @@ fn plan_prompt(
             texts.len()
         )));
     }
-    let planned = store.plan_encoded_video(clip, 0)?;
     let cfg = store
         .config()
         .ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
@@ -230,10 +229,7 @@ fn plan_prompt(
         texts.first().map_or("", String::as_str),
         add_special,
     )?;
-    let (tokens, spans) =
-        expand_vision_placeholders(&raw, store.marker_ids(), &[planned], max_seq)?;
-    let (start, end) = spans[0];
-    Ok((tokens, start, end))
+    rustymetal::embed::expand_encoded_video_prompt(store, clip, raw, max_seq)
 }
 
 pub(super) fn prepare(
@@ -245,7 +241,7 @@ pub(super) fn prepare(
     add_special: bool,
 ) -> Result<Vec<PreparedCliMedia>> {
     let (tokens, start, end) = plan_prompt(store, tok, texts, clip, max_seq, add_special)?;
-    let pending = store.prepare_encoded_video(clip, tokens.len())?;
+    let pending = store.prepare_encoded_video(clip, tokens.capacity())?;
     Ok(vec![(
         tokens,
         start,

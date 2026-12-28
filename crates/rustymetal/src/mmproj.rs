@@ -11,8 +11,8 @@
 //! by default and may be overridden only via `--allow-mmproj-mismatch` (with a pinned stderr
 //! warning).
 
-use crate::gguf::{Gguf, Value};
-use crate::{Device, Error, Result};
+use crate::gguf::{Value, parse_header_from_file};
+use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 
 /// Hard upper bound on merged media tokens per image (`--image-max-tokens`).
@@ -164,7 +164,7 @@ pub fn read_model_metadata(model_path: &Path, hidden_size: usize) -> ModelMetada
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
     if is_gguf
-        && let Ok(g) = Gguf::open_header_only(model_path, Device::Cpu)
+        && let Ok(g) = parse_header_from_file(model_path)
     {
         return ModelMetadata {
             basename: g.get("general.basename").and_then(Value::as_str).map(str::to_string),
@@ -177,7 +177,7 @@ pub fn read_model_metadata(model_path: &Path, hidden_size: usize) -> ModelMetada
 
 /// Inspect one `--mmproj` GGUF header without mapping tensor payloads.
 pub fn inspect_header(path: &Path) -> Result<ProjectorInfo> {
-    let g = Gguf::open_header_only(path, Device::Cpu)?;
+    let g = parse_header_from_file(path)?;
     if g.get("prism.hadamard.version").is_some() {
         return Err(Error::Unsupported(
             "GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into(),

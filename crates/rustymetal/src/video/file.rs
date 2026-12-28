@@ -2,7 +2,7 @@ use super::*;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn unreadable() -> Error {
     Error::InvalidArgument("video: input must be a readable regular file".into())
@@ -61,16 +61,58 @@ pub fn read_regular_file_capped(path: &Path) -> Result<Vec<u8>> {
     read(file, len, &[])
 }
 
-/// Sniff local frame-list inputs, retaining only an encoded-video candidate.
-/// Probe and capped read use the same regular-file handle.
-pub fn read_video_candidate(path: &Path) -> Result<Option<Vec<u8>>> {
+/// A local frame-list input classified from the same file that will supply its bytes.
+#[doc(hidden)]
+pub enum FrameInput {
+    Encoded(Vec<u8>),
+    Still(StillFrame),
+}
+
+/// Open still image or animated WebP with its original length and prefix retained.
+#[doc(hidden)]
+pub struct StillFrame {
+    path: PathBuf,
+    file: std::io::Result<File>,
+    len: u64,
+    prefix: [u8; 16],
+    prefix_len: usize,
+}
+
+impl StillFrame {
+    /// Read from the probed descriptor, preserving the observed prefix and extent.
+    /// Still images keep their existing decoder limits.
+    pub fn read(self) -> Result<Vec<u8>> {
+        let file = self
+            .file
+            .map_err(|e| Error::Io(format!("{}: {e}", self.path.display())))?;
+        let len = usize::try_from(self.len).map_err(|_| Error::Allocation { bytes: usize::MAX })?;
+        let mut bytes = crate::image::try_filled(len, 0)?;
+        bytes[..self.prefix_len].copy_from_slice(&self.prefix[..self.prefix_len]);
+        file.take(self.len - self.prefix_len as u64)
+            .read_exact(&mut bytes[self.prefix_len..])
+            .map_err(|e| Error::Io(format!("{}: {e}", self.path.display())))?;
+        Ok(bytes)
+    }
+}
+
+/// Classify local frame-list inputs and consume encoded video before weight loading.
+#[doc(hidden)]
+pub fn probe_frame_input(path: &Path) -> Result<FrameInput> {
     let avi_name = path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("avi"));
     let file = match open_nonblocking(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound && !avi_name => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound && !avi_name => {
+            return Ok(FrameInput::Still(StillFrame {
+                path: path.to_path_buf(),
+                file: Err(e),
+                len: 0,
+                prefix: [0; 16],
+                prefix_len: 0,
+            }));
+        }
         Err(_) => return Err(unreadable()),
     };
     let (mut file, len) = check_file(file)?;
@@ -92,9 +134,6 @@ pub fn read_video_candidate(path: &Path) -> Result<Option<Vec<u8>>> {
             | crate::image::Format::Bmp
             | crate::image::Format::WebP
     );
-    if still {
-        return Ok(None);
-    }
     let video = avi_name
         || (p.starts_with(b"RIFF") && matches!(p.get(8..12), Some(b"AVI " | b"AVIX")))
         || matches!(p.get(4..8), Some(b"ftyp" | b"moov" | b"mdat" | b"wide"))
@@ -103,15 +142,67 @@ pub fn read_video_candidate(path: &Path) -> Result<Option<Vec<u8>>> {
         || p.starts_with(b"\x00\x00\x00\x01")
         || p.starts_with(b"\x00\x00\x01")
         || p.starts_with(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11");
-    if !video {
-        return Ok(None);
+    if video && !still {
+        return read(file, len, p).map(FrameInput::Encoded);
     }
-    read(file, len, p).map(Some)
+    Ok(FrameInput::Still(StillFrame {
+        path: path.to_path_buf(),
+        file: Ok(file),
+        len,
+        prefix,
+        prefix_len: n,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_frame_probe_pins_descriptor_prefix_and_extent() -> Result<()> {
+        use crate::tmp_path::TmpPath;
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = TmpPath::dir("avi-frame-probe", "inputs");
+        let path = dir.join("frame.data");
+        let displaced = dir.join("original");
+        let jpeg = include_bytes!("../../tests/fixtures/images/x_j_3x2_0.jpg");
+        std::fs::write(&path, jpeg).expect("write jpeg");
+        let FrameInput::Still(frame) = probe_frame_input(&path)? else {
+            panic!("JPEG must be a still");
+        };
+        std::fs::rename(&path, &displaced).expect("replace path");
+        let mut replacement = File::create(&path).expect("open replacement");
+        replacement
+            .write_all(b"RIFF\0\0\0\0AVI ")
+            .expect("replace magic");
+        replacement
+            .set_len(MAX_ENCODED as u64 + 1)
+            .expect("oversize replacement");
+        let mut original = OpenOptions::new()
+            .write(true)
+            .open(&displaced)
+            .expect("open original");
+        original.seek(SeekFrom::Start(0)).expect("seek");
+        original
+            .write_all(b"RIFF\0\0\0\0AVI ")
+            .expect("mutate prefix");
+        original
+            .set_len(MAX_ENCODED as u64 + 1)
+            .expect("grow original");
+        assert_eq!(frame.read()?, jpeg);
+        assert!(
+            matches!(probe_frame_input(&path), Err(Error::InvalidArgument(s))
+                if s == "video: encoded size exceeds 16777216 bytes")
+        );
+
+        let missing = dir.join("missing.jpg");
+        let FrameInput::Still(frame) = probe_frame_input(&missing)? else {
+            panic!("missing still should defer its path error");
+        };
+        std::fs::write(&missing, jpeg).expect("create after probe");
+        assert!(matches!(frame.read(), Err(Error::Io(s)) if s.contains("missing.jpg")));
+        Ok(())
+    }
 
     #[test]
     fn video_file_reader_reports_size_and_extent_changes() {

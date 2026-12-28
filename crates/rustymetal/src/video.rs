@@ -6,7 +6,7 @@ mod file;
 use crate::image::{RgbImage, jpeg};
 use crate::{Error, Result};
 
-pub use file::{read_regular_file_capped, read_video_candidate};
+pub use file::{FrameInput, StillFrame, probe_frame_input, read_regular_file_capped};
 
 const MAX_ENCODED: usize = 16_777_216;
 const MAX_SAMPLE: usize = 4_194_304;
@@ -39,7 +39,7 @@ fn limit(value: usize, max: usize, message: &str) -> Result<()> {
 /// A borrowed AVI with all frame headers and preparation limits checked.
 #[derive(Debug)]
 pub struct EncodedVideo<'a> {
-    bytes: &'a [u8],
+    encoded_bytes: usize,
     dimensions: (u32, u32),
     samples: [&'a [u8]; MAX_FRAMES],
     count: usize,
@@ -49,12 +49,23 @@ pub struct EncodedVideo<'a> {
 impl<'a> EncodedVideo<'a> {
     /// Check the container and all sample headers without allocating image buffers.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        Self::parse_with_storage(bytes, bytes.len())
+    }
+
+    /// Parse an owned input buffer and charge its full allocated capacity to preparation.
+    #[doc(hidden)]
+    pub fn parse_buffer(bytes: &'a Vec<u8>) -> Result<Self> {
+        Self::parse_with_storage(bytes, bytes.capacity())
+    }
+
+    fn parse_with_storage(bytes: &'a [u8], encoded_bytes: usize) -> Result<Self> {
         limit(
             bytes.len(),
             MAX_ENCODED,
             "video: encoded size exceeds 16777216 bytes",
         )?;
         let mut clip = avi::parse(bytes)?;
+        clip.encoded_bytes = encoded_bytes;
         let mut decode_peak = 0;
         for sample in clip.samples() {
             decode_peak = decode_peak.max(jpeg::baseline_scratch(sample, clip.dimensions)?);
@@ -89,11 +100,16 @@ impl<'a> EncodedVideo<'a> {
     }
 
     pub(crate) fn check_preparation(&self, retained: usize, preprocess_peak: usize) -> Result<()> {
+        let live = retained
+            .checked_add(self.decode_peak.max(preprocess_peak))
+            .ok_or_else(preparation_error)?;
+        self.check_live_buffers(live)
+    }
+
+    pub(crate) fn check_live_buffers(&self, extra: usize) -> Result<()> {
         let peak = self
-            .bytes
-            .len()
-            .checked_add(retained)
-            .and_then(|n| n.checked_add(self.decode_peak.max(preprocess_peak)))
+            .encoded_bytes
+            .checked_add(extra)
             .ok_or_else(preparation_error)?;
         if peak > MAX_PREPARATION {
             return Err(preparation_error());

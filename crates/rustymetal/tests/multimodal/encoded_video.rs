@@ -12,10 +12,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 #[path = "../support/mjpeg_avi.rs"]
-mod fixture;
+pub(super) mod fixture;
 
-const FIRST: &[u8] = include_bytes!("../fixtures/images/x_j_3x2_0.jpg");
-const SECOND: &[u8] = include_bytes!("../fixtures/images/x_j_3x2_1.jpg");
+pub(super) const FIRST: &[u8] = include_bytes!("../fixtures/images/x_j_3x2_0.jpg");
+pub(super) const SECOND: &[u8] = include_bytes!("../fixtures/images/x_j_3x2_1.jpg");
 
 #[test]
 fn encoded_video_rgb_order_and_exact_cpu_metal_cold_replay() {
@@ -33,6 +33,17 @@ fn encoded_video_rgb_order_and_exact_cpu_metal_cold_replay() {
     } else {
         &[Device::Cpu]
     };
+    let subsampled = include_bytes!("../fixtures/images/j_420.jpg");
+    let bytes = fixture::avi(67, 45, &[subsampled], &[]);
+    let clip = EncodedVideo::parse(&bytes).unwrap();
+    let expected = rustymetal::image::decode(subsampled).unwrap();
+    clip.visit_frames(|i, rgb| {
+        assert_eq!(i, 0);
+        assert_eq!(rgb, expected);
+        Ok(())
+    })
+    .unwrap();
+
     for &device in devices {
         let mut model = build_tiny_causal(device, Some(128));
         model.exec_mode = ExecMode::Exact;
@@ -219,6 +230,17 @@ fn encoded_video_cli_equals_form_parity_and_header_only_refusals() {
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(
             !result.status.success() && result.stdout.is_empty() && stderr.contains(expected),
+            "{stderr}"
+        );
+    }
+    for modifier in ["--image-min-tokens", "--image-max-tokens"] {
+        let result = cli(&small, &audio, &[&equals, modifier, "4"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success()
+                && result.stdout.is_empty()
+                && stderr
+                    .contains("--image-min-tokens / --image-max-tokens need a vision --mmproj"),
             "{stderr}"
         );
     }

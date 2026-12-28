@@ -13,6 +13,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+thread_local! {
+    static WEIGHT_FILE_MAPPINGS_CREATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test probe for file mappings created on the calling thread, including ones already dropped.
+#[doc(hidden)]
+pub fn weight_file_mappings_created() -> u64 {
+    WEIGHT_FILE_MAPPINGS_CREATED.get()
+}
+
 /// Whether weight files are mapped (the default) or read into memory ([`set_map_weight_files`]).
 static MAP_FILES: AtomicBool = AtomicBool::new(true);
 
@@ -182,6 +192,7 @@ impl FileImage {
             Err(Error::Unsupported(_)) => return Self::open_unmapped(path, &mut file, max, true, &parse),
             Err(e) => return Err(e),
         };
+        WEIGHT_FILE_MAPPINGS_CREATED.set(weight_file_mappings_created().wrapping_add(1));
         let file_len = ro.as_bytes().len();
         let (data_start, parsed, spans, barriers) = parse(ro.as_bytes(), file_len).map_err(|m| format_err(path, m))?;
         if data_start > file_len {

@@ -56,7 +56,7 @@ pub fn is_encoder_path(path: impl AsRef<Path>) -> bool {
         ) || (mt == "gemma3_text"
             && root.get("use_bidirectional_attention").and_then(Json::as_bool) == Some(true))
     } else if path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
-        let Ok(g) = Gguf::open_header_only(path, Device::Cpu) else {
+        let Ok(g) = crate::gguf::parse_header_from_file(path) else {
             return false;
         };
         let arch = g

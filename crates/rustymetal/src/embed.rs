@@ -4,6 +4,9 @@
 //!
 //! Specification: `docs/FP_CONTRACT_EMBED_RERANK.md`.
 
+mod video;
+pub use video::expand_encoded_video_prompt;
+
 use crate::linear::sigmoid_f32;
 use crate::mmproj::Modality;
 use crate::nn::{KvCache, LlamaModel};
@@ -207,6 +210,17 @@ pub fn expand_media_placeholders(
     planned: &[(Modality, usize)],
     max_seq: usize,
 ) -> Result<ExpandedMediaPrompt> {
+    expand_media_placeholders_checked(raw_tokens, vis_markers, aud_markers, planned, max_seq, |_| Ok(()))
+}
+
+fn expand_media_placeholders_checked(
+    raw_tokens: &[u32],
+    vis_markers: Option<(Option<u32>, u32, Option<u32>)>,
+    aud_markers: Option<(Option<u32>, u32, Option<u32>)>,
+    planned: &[(Modality, usize)],
+    max_seq: usize,
+    check: impl FnOnce(usize) -> Result<()>,
+) -> Result<ExpandedMediaPrompt> {
     let want_vis = planned.iter().filter(|(m, _)| *m == Modality::Vision).count();
     let want_aud = planned.iter().filter(|(m, _)| *m == Modality::Audio).count();
     if let Some((_, vpad, _)) = vis_markers {
@@ -251,6 +265,7 @@ pub fn expand_media_placeholders(
     if expanded_len > max_seq {
         return Err(Error::InvalidArgument(format!("multimodal sequence length {expanded_len} exceeds max_position_embeddings {max_seq}")));
     }
+    check(expanded_len)?;
     let mut out = crate::image::try_vec(expanded_len)?;
     let mut spans = crate::image::try_vec(planned.len())?;
     let mut idx = 0;
@@ -380,17 +395,12 @@ pub fn splice_inputs_embeds(base: &Array, spans: &[MediaSpan<'_>]) -> Result<Arr
 /// Verify that `model` supports causal `hidden_from_embeds` splicing before running any vision
 /// projector work (`qwen4`/`gemma4`/non-standard decoder stacks fail closed).
 pub fn check_causal_embed_inputs_supported(model: &LlamaModel) -> Result<()> {
-    if model.qwen4.is_some()
-        || model.llama4.is_some()
-        || model.inkling2.is_some()
-        || model.muse.is_some()
-        || model.gemma4.is_some()
-        || model.deepseek2.is_some()
-        || model.glm5.is_some()
-        || model.gpt_oss.is_some()
-        || model.nemotron_h.is_some()
-        || model.nemochonk.is_some()
-    {
+    check_causal_embed_arch(model.arch_id())
+}
+
+/// Check whether a causal checkpoint architecture admits multimodal embedding splices.
+pub fn check_causal_embed_arch(arch: crate::nn::ArchId) -> Result<()> {
+    if !arch.base_caps().depth.supports_hidden_from_embeds {
         return Err(Error::Unsupported(
             "hidden_from_embeds is only supported on standard Llama/Qwen decoder stacks in Slice 1".into(),
         ));

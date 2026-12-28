@@ -251,6 +251,9 @@ fn video_strict_jpeg_validates_last_sample_before_visitor_or_handles() -> Result
     ] {
         assert!(error(&avi(513, 513, &[&sample, &bad], &[])).ends_with("malformed JPEG frame"));
     }
+    let store = store();
+    assert_eq!(store.reserve([11; 32])?, 0);
+    assert_eq!(store.reserve([12; 32])?, 1);
     let mut illegal_run = sample.clone();
     illegal_run[dht + 43] = 0xf0;
     for bad in [
@@ -263,19 +266,26 @@ fn video_strict_jpeg_validates_last_sample_before_visitor_or_handles() -> Result
         [sample.as_slice(), sample.as_slice()].concat(),
     ] {
         let bytes = avi(513, 513, &[&sample, &bad], &[]);
-        let (refused, usage) = heap_usage(
-            || matches!(EncodedVideo::parse(&bytes), Err(Error::Format(s)) if s == "video: malformed JPEG frame"),
-        );
+        let (refused, usage) = heap_usage(|| {
+            matches!(
+                EncodedVideo::parse(&bytes).and_then(|clip| store.prepare_encoded_video(&clip, 0)),
+                Err(Error::Format(s)) if s == "video: malformed JPEG frame"
+            )
+        });
         assert!(refused);
         assert_eq!(usage.live_bytes, 0);
         assert!(
             usage.largest_allocation < 1024,
             "no image-sized allocation before entropy validation"
         );
-        let store = store();
-        assert!(store.is_empty());
         assert_eq!(store.reserve([11; 32])?, 0);
+        assert_eq!(store.reserve([12; 32])?, 1);
     }
+    assert_eq!(
+        store.reserve([13; 32])?,
+        2,
+        "the preparation store consumed no handles"
+    );
     Ok(())
 }
 
@@ -352,9 +362,7 @@ fn video_large_clip_tracks_live_preparation_and_releases_buffers() -> Result<()>
     let base = avi(1024, 512, &[sample.as_slice(); 16], &[]);
     let padding = chunk(b"JUNK", &vec![0; MAX_ENCODED - base.len() - 8]);
     let bytes = avi(1024, 512, &[sample.as_slice(); 16], &padding);
-    let (result, usage) = heap_usage(|| {
-        let data = bytes.clone();
-        let clip = EncodedVideo::parse(&data)?;
+    let make_store = || -> Result<MediaStore> {
         let store = store();
         let mut cfg = store
             .config()
@@ -366,7 +374,12 @@ fn video_large_clip_tracks_live_preparation_and_releases_buffers() -> Result<()>
             max_pixels: 1024 * 512,
             round_half_even: true,
         };
-        let store = MediaStore::with_config(7, 0, cfg);
+        Ok(MediaStore::with_config(7, 0, cfg).with_marker_ids(Some(4), Some(5)))
+    };
+    let (result, usage) = heap_usage(|| {
+        let data = bytes.clone();
+        let clip = EncodedVideo::parse(&data)?;
+        let store = make_store()?;
         let n = store.plan_encoded_video(&clip, 0)?;
         let ids = image::try_filled(n, 7u32)?;
         let prepared = store.prepare_encoded_video(&clip, ids.len())?;
@@ -384,5 +397,145 @@ fn video_large_clip_tracks_live_preparation_and_releases_buffers() -> Result<()>
     assert_eq!(usage.live_bytes, 0);
     assert!(usage.peak_bytes >= MAX_ENCODED + MAX_TOTAL_PIXELS * 3);
     assert!(usage.peak_bytes <= MAX_PREPARATION);
+    let store = make_store()?;
+    let clip = EncodedVideo::parse(&bytes)?;
+    let raw_len = (23 * (1 << 20) + 5 * (1 << 17)) / size_of::<u32>();
+    let mut raw = image::try_filled(raw_len, 1u32)?;
+    raw[..3].copy_from_slice(&[4, 7, 5]);
+    let expanded_len = raw_len + store.plan_encoded_video(&clip, 0)? - 1;
+    clip.check_live_buffers(
+        (raw.capacity() + expanded_len) * size_of::<u32>()
+            + size_of::<(crate::mmproj::Modality, usize, usize)>(),
+    )?;
+    let (refused, usage) = heap_usage(|| {
+        matches!(
+            crate::embed::expand_encoded_video_prompt(&store, &clip, raw, expanded_len),
+            Err(Error::InvalidArgument(s)) if s == "video: preparation exceeds 67108864 bytes"
+        )
+    });
+    assert!(
+        refused,
+        "the frame peak exceeds the limit even though ID expansion fits"
+    );
+    assert!(
+        usage.largest_allocation < 128,
+        "frame peak refusal precedes ID expansion"
+    );
+    assert_eq!(usage.live_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn video_prompt_expansion_checks_real_buffers_at_equality_and_one_byte_over() -> Result<()> {
+    use crate::embed::expand_encoded_video_prompt;
+    use crate::mmproj::Modality;
+
+    let bytes = avi(3, 2, &[JPEG, JPEG], &[]);
+    let store = store().with_marker_ids(Some(4), Some(5));
+    let planned = store.plan_encoded_video(&EncodedVideo::parse(&bytes)?, 0)?;
+    let extra_ids = planned - 1;
+    let fixed = bytes.len() + extra_ids * size_of::<u32>() + size_of::<(Modality, usize, usize)>();
+    let raw_len = (MAX_PREPARATION - fixed) / (2 * size_of::<u32>());
+    let expanded_len = raw_len + extra_ids;
+    let eq_capacity = MAX_PREPARATION
+        - (raw_len + expanded_len) * size_of::<u32>()
+        - size_of::<(Modality, usize, usize)>();
+    let buffers = |capacity| -> Result<(Vec<u8>, Vec<u32>)> {
+        let mut encoded = image::try_vec(capacity)?;
+        encoded.extend_from_slice(&bytes);
+        let mut raw = image::try_filled(raw_len, 1u32)?;
+        raw[..3].copy_from_slice(&[4, store.marker_ids().1, 5]);
+        assert_eq!(encoded.capacity(), capacity);
+        assert_eq!(raw.capacity(), raw_len);
+        Ok((encoded, raw))
+    };
+    let (accepted, usage) = heap_usage(|| -> Result<()> {
+        let (encoded, raw) = buffers(eq_capacity)?;
+        let clip = EncodedVideo::parse_buffer(&encoded)?;
+        let (tokens, start, end) = expand_encoded_video_prompt(&store, &clip, raw, expanded_len)?;
+        assert_eq!((tokens.len(), start, end), (expanded_len, 0, planned + 1));
+        let prepared = store.prepare_encoded_video(&clip, tokens.capacity())?;
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].handle, prepared[1].handle);
+        Ok(())
+    });
+    accepted?;
+    assert_eq!(usage.peak_bytes, MAX_PREPARATION);
+
+    let (encoded, raw) = buffers(eq_capacity + 1)?;
+    let clip = EncodedVideo::parse_buffer(&encoded)?;
+    let (refused, usage) = heap_usage(|| {
+        matches!(
+            expand_encoded_video_prompt(&store, &clip, raw, expanded_len),
+            Err(Error::InvalidArgument(s)) if s == "video: preparation exceeds 67108864 bytes"
+        )
+    });
+    assert!(refused);
+    assert!(
+        usage.largest_allocation < 128,
+        "no expanded IDs or pixel buffers on refusal"
+    );
+    assert_eq!(usage.live_bytes, 0);
+    let (_, raw) = buffers(eq_capacity + 1)?;
+    assert!(matches!(
+        expand_encoded_video_prompt(&store, &clip, raw, expanded_len - 1),
+        Err(Error::InvalidArgument(s)) if s == format!(
+            "multimodal sequence length {expanded_len} exceeds max_position_embeddings {}", expanded_len - 1
+        )
+    ));
+    Ok(())
+}
+
+#[test]
+fn video_handle_reservation_budget_with_prepopulated_store() -> Result<()> {
+    use crate::vision::media::{MAX_REMEMBERED_IMAGES, PendingImage};
+    let bytes = avi(3, 2, &[JPEG], &[]);
+    let store = store();
+    let old_key = |i: usize| {
+        let mut key = [0; 32];
+        key[..size_of::<usize>()].copy_from_slice(&i.to_le_bytes());
+        key
+    };
+    for i in 0..MAX_REMEMBERED_IMAGES {
+        assert_eq!(store.reserve(old_key(i))?, i as u32);
+    }
+    let staged = size_of::<PendingImage>() + size_of::<&crate::Array>() + 8 * 8 * 3;
+    let idle = (MAX_REMEMBERED_IMAGES + 1) * size_of::<(u64, (bool, [u8; 32]))>();
+    let ids_at_limit = (MAX_PREPARATION - bytes.len() - staged - idle) / size_of::<u32>();
+    let (refused, usage) = heap_usage(|| -> Result<bool> {
+        let encoded = bytes.clone();
+        let ids = image::try_filled(ids_at_limit + 1, 7u32)?;
+        let clip = EncodedVideo::parse_buffer(&encoded)?;
+        Ok(matches!(store.prepare_encoded_video(&clip, ids.capacity()),
+            Err(Error::InvalidArgument(s)) if s == "video: preparation exceeds 67108864 bytes"))
+    });
+    assert!(refused?);
+    assert!(usage.peak_bytes <= MAX_PREPARATION);
+    assert_eq!(usage.live_bytes, 0);
+    assert_eq!(
+        store.reserve(old_key(0))?,
+        0,
+        "refusal did not evict an old handle"
+    );
+    assert_eq!(
+        store.reserve(old_key(MAX_REMEMBERED_IMAGES - 1))?,
+        MAX_REMEMBERED_IMAGES as u32 - 1
+    );
+
+    let (accepted, usage) = heap_usage(|| -> Result<()> {
+        let encoded = bytes.clone();
+        let clip = EncodedVideo::parse_buffer(&encoded)?;
+        let ids = image::try_filled(ids_at_limit, 7u32)?;
+        let pending = store.prepare_encoded_video(&clip, ids.capacity())?;
+        assert_eq!(
+            pending[0].handle, MAX_REMEMBERED_IMAGES as u32,
+            "refusal used no handles"
+        );
+        Ok(())
+    });
+    accepted?;
+    assert!(usage.peak_bytes >= MAX_PREPARATION - 128);
+    assert!(usage.peak_bytes <= MAX_PREPARATION);
+    assert_eq!(usage.live_bytes, 0);
     Ok(())
 }

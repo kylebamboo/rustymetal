@@ -72,26 +72,53 @@ fn encoded_video_refusals_precede_model_load_and_keep_embed_mutexes() {
 
 #[test]
 fn encoded_video_flag_stays_outside_generation_and_serving() {
+    let spellings = [
+        &["--video-frames", "clip.avi"][..],
+        &["--video-frames=clip.avi"][..],
+    ];
     for command in ["generate", "serve"] {
-        let (code, _, err) = run_code(&[command, "--video-frames", "clip.avi"]);
-        assert_eq!(code, Some(2), "{err}");
-        assert!(err.contains("unknown flag --video-frames"), "{err}");
+        for flags in spellings {
+            let (code, _, err) = run_code(&[&[command][..], flags].concat());
+            assert_eq!(code, Some(2), "{err}");
+            assert!(err.contains("unknown flag --video-frames"), "{err}");
+        }
     }
     let dir = TmpPath::dir("encoded-video", "daemon");
     let gguf = dir.join("model.gguf");
     // The daemon dry run only needs to resolve the local model path.
     std::fs::write(&gguf, b"model path for dry run").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
-        .env("XDG_STATE_HOME", &*dir)
-        .args(["daemon", "start"])
-        .arg(&gguf)
-        .args(["--dry-run", "--json", "--", "--video-frames", "clip.avi"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flags in spellings {
+        let output = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .env("XDG_STATE_HOME", &*dir)
+            .args(["daemon", "start"])
+            .arg(&gguf)
+            .args(["--dry-run", "--json", "--"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let plan = rustymetal::json::parse_bytes(&output.stdout).unwrap();
+        let argv: Vec<_> = plan
+            .get("args")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert_eq!(argv[0], "serve");
+        assert!(
+            argv.windows(flags.len()).any(|window| window == flags),
+            "{argv:?}"
+        );
+        let (code, _, err) = run_code(&argv);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains("unknown flag --video-frames"), "{err}");
+    }
+    let (code, help, err) = run_code(&["embed", "--help"]);
+    assert_eq!(code, Some(0), "{err}");
     assert!(
-        stdout.contains("\"--video-frames\"") && stdout.contains("\"clip.avi\""),
-        "{stdout}"
+        help.contains("--video-frames PATH[,PATH...]") && help.contains("Repeat for more paths")
     );
+    assert!(help.contains("--video-frames=PATH[,PATH...]"), "{help}");
 }

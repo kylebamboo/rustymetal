@@ -407,6 +407,18 @@ pub struct Header {
     pub tensors: Vec<TensorInfo>,
 }
 
+impl Header {
+    /// Metadata value of `key`.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.metadata.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// Read an optional non-negative integer from the metadata.
+    pub fn get_usize(&self, key: &str) -> Result<Option<usize>> {
+        header_usize(self, key)
+    }
+}
+
 /// Parse and validate the header of a complete file image. Never panics; every
 /// allocation is bounded by a small multiple of `file.len()`.
 pub fn parse_header(file: &[u8]) -> Result<Header> {
@@ -457,16 +469,16 @@ pub(crate) fn parse_header_from_open_file(f: &mut std::fs::File, path: &Path) ->
 
 /// Parse only the GGUF header of `path` using plain [`std::fs::File`] reads (zero `mmap`,
 /// zero Metal device/context initialisation, bounded by `64 MiB`, non-blocking open on Unix).
-pub(crate) fn parse_header_from_file(path: &Path) -> Result<Header> {
+pub fn parse_header_from_file(path: &Path) -> Result<Header> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let mut f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
     parse_header_from_open_file(&mut f, path).map(|(h, _)| h)
 }
 
 pub(crate) fn header_usize(h: &Header, key: &str) -> Result<Option<usize>> {
-    match h.metadata.iter().find(|(k, _)| k == key) {
+    match h.get(key) {
         None => Ok(None),
-        Some((_, v)) => v
+        Some(v) => v
             .as_u64()
             .and_then(|x| usize::try_from(x).ok())
             .map(Some)

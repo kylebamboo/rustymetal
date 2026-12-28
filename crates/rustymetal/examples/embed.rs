@@ -18,7 +18,7 @@ use rustymetal::mmproj::Modality;
 use rustymetal::nn::LlamaModel;
 use rustymetal::serve::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::video::EncodedVideo;
+use rustymetal::video::{EncodedVideo, StillFrame};
 use rustymetal::vision::media::{MediaStore, NO_PROJECTOR, PendingImage};
 
 #[path = "embed/video.rs"]
@@ -42,7 +42,8 @@ options:
   -t, --text TEXT               Input text to embed (repeatable for batched encoding, or prefix for media)
   -f, --batch-file FILE         Read one input text per non-empty line from FILE
   --image PATH                  Image file to embed (repeatable up to 16; requires vision --mmproj)
-  --video-frames PATH[,PATH..]  One MJPEG AVI or ordered images/animated WebP (up to 32 frames)
+  --video-frames PATH[,PATH...] One MJPEG AVI or ordered images/animated WebP (up to 32 frames)
+                                Repeat for more paths, or use --video-frames=PATH[,PATH...]
   --audio PATH                  16 kHz WAV audio clip to embed (repeatable up to 4; requires audio --mmproj)
   --embeddings, --embedding     Embeddings mode (default for embed; accepted for CLI parity)
   --pooling MODE                Pooling mode: auto|mean|cls|last|none (default: auto from config)
@@ -231,21 +232,27 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let exec_mode = if exact { ExecMode::Exact } else { ExecMode::Fast };
     let t0 = Instant::now();
 
-    let video_bytes = video::read(&video_frames)?;
-    let clip = video_bytes.as_deref().map(EncodedVideo::parse).transpose()?;
+    let (video_bytes, video_frames) = video::read(&video_frames)?;
+    let clip = video_bytes.as_ref().map(EncodedVideo::parse_buffer).transpose()?;
     let encoder = is_encoder_path(path);
-    if let Some(clip) = &clip {
-        video::preflight(clip, path, encoder, &mmproj, allow_mmproj_mismatch, (img_min, img_max), (&texts, add_special))?;
-    }
+    let preflight = clip.as_ref().map(|clip| {
+        video::preflight(clip, path, encoder, &mmproj, allow_mmproj_mismatch, (img_min, img_max), (&texts, add_special))
+    }).transpose()?;
+    let classify = |hidden_size| {
+        if let Some(classified) = preflight {
+            return Ok(classified);
+        }
+        let meta = rustymetal::mmproj::read_model_metadata(path, hidden_size);
+        rustymetal::mmproj::classify_and_validate_with_image_limits(
+            &mmproj, &meta, allow_mmproj_mismatch, (img_min, img_max),
+        )
+    };
     let (arch_label, load_ms, embed_ms, rows, dim) = if encoder {
         let (mut model, tok) = EncoderModel::load_with_tokenizer(path, device)?;
         model.set_exec_mode(exec_mode);
         let mut vision_store = None;
         if !mmproj.is_empty() {
-            let meta = rustymetal::mmproj::read_model_metadata(path, model.hidden_size());
-            let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
-                &mmproj, &meta, allow_mmproj_mismatch, (img_min, img_max),
-            )?;
+            let classified = classify(model.hidden_size())?;
             if let Some(vis) = classified.vision {
                 if !matches!(model, EncoderModel::Bert(_)) {
                     return Err(Error::Unsupported(format!(
@@ -290,7 +297,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             } else if let Some(clip) = &clip {
                 (Modality::Vision, video::prepare(store, &tok, &texts, clip, model.max_seq_len(), add_special)?)
             } else {
-                (Modality::Vision, prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, model.max_seq_len(), add_special)?)
+                (Modality::Vision, prepare_cli_media_items(store, &tok, &texts, &images, video_frames, model.max_seq_len(), add_special)?)
             };
             let mut out_rows = Vec::with_capacity(prepared.len());
             let mut out_dim = model.embedding_dim();
@@ -334,10 +341,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let (tok, mut model) = load_causal(path, device)?;
         model.exec_mode = exec_mode;
         if !mmproj.is_empty() {
-            let meta = rustymetal::mmproj::read_model_metadata(path, model.config.hidden_size);
-            let classified = rustymetal::mmproj::classify_and_validate_with_image_limits(
-                &mmproj, &meta, allow_mmproj_mismatch, (img_min, img_max),
-            )?;
+            let classified = classify(model.config.hidden_size)?;
             if let Some(vis) = classified.vision {
                 let _ = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec_mode, (img_min, img_max))?;
             }
@@ -356,7 +360,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                 let max = rustymetal::embed::require_causal_multimodal_max_pos(model.max_position_embeddings)?;
                 (Modality::Vision, video::prepare(store, &tok, &texts, clip, max, add_special)?)
             } else {
-                prepare_causal_cli_media(&model, &tok, &texts, &images, &video_frames, &audio_files, add_special)?
+                prepare_causal_cli_media(&model, &tok, &texts, &images, video_frames, &audio_files, add_special)?
             };
             let mut out = Vec::with_capacity(prepared.len());
             for (toks, start, end, arr) in &prepared {
@@ -394,7 +398,7 @@ fn prepare_causal_cli_media(
     tok: &Tokenizer,
     texts: &[String],
     images: &[PathBuf],
-    video_frames: &[PathBuf],
+    video_frames: Vec<StillFrame>,
     audio_files: &[PathBuf],
     add_special: bool,
 ) -> Result<(Modality, Vec<PreparedCliMedia>)> {
@@ -418,34 +422,34 @@ fn prepare_cli_media_items(
     tok: &Tokenizer,
     texts: &[String],
     images: &[PathBuf],
-    video_frames: &[PathBuf],
+    video_frames: Vec<StillFrame>,
     max_seq: usize,
     add_special: bool,
 ) -> Result<Vec<PreparedCliMedia>> {
     let cfg = store.config().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
     let is_video = !video_frames.is_empty();
-    let groups: Vec<Vec<PathBuf>> = if is_video {
-        vec![video_frames.to_vec()]
-    } else {
-        images.iter().cloned().map(|p| vec![p]).collect()
-    };
-    if !texts.is_empty() && texts.len() != 1 && texts.len() != groups.len() {
+    let groups = if is_video { 1 } else { images.len() };
+    if !texts.is_empty() && texts.len() != 1 && texts.len() != groups {
         return Err(Error::InvalidArgument(format!(
-            "got {} --text values for {} media inputs (pass 0, 1, or one per media item)",
-            texts.len(),
-            groups.len()
+            "got {} --text values for {groups} media inputs (pass 0, 1, or one per media item)",
+            texts.len()
         )));
     }
-    let mut out = Vec::with_capacity(groups.len());
-    for (gi, paths) in groups.iter().enumerate() {
-        let mut blobs = Vec::with_capacity(paths.len());
-        let mut frame_count = paths.len();
-        for p in paths {
-            let bytes = std::fs::read(p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
-            if is_video && image::detect(&bytes) == Format::WebP {
-                frame_count += image::info(&bytes)?.frame_count - 1;
+    let images = if is_video { &[] } else { images };
+    let items = images.iter().map(Some).chain(is_video.then_some(None));
+    let mut video_frames = video_frames.into_iter();
+    let mut out = Vec::with_capacity(groups);
+    for (gi, image) in items.enumerate() {
+        let blobs = if let Some(p) = image {
+            vec![std::fs::read(p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?]
+        } else {
+            video_frames.by_ref().map(StillFrame::read).collect::<Result<Vec<_>>>()?
+        };
+        let mut frame_count = blobs.len();
+        for b in &blobs {
+            if is_video && image::detect(b) == Format::WebP {
+                frame_count += image::info(b)?.frame_count - 1;
             }
-            blobs.push(bytes);
         }
         if is_video && frame_count > MAX_VIDEO_FRAMES {
             return Err(Error::InvalidArgument(format!("video input has {frame_count} frames (at most {MAX_VIDEO_FRAMES})")));
@@ -662,7 +666,8 @@ mod tests {
         let json = rustymetal::json::parse(r###"{"version":"1.0","model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0}}}"###)?;
         let tok = Tokenizer::from_json(&json)?;
         let store = MediaStore::with_config(11, 1 << 20, vision_config(8));
-        let result = prepare_cli_media_items(&store, &tok, &[], &[], &[file.clone(), file.clone()], 64, true);
+        let (_, frames) = super::video::read(&[file.clone(), file.clone()])?;
+        let result = prepare_cli_media_items(&store, &tok, &[], &[], frames, 64, true);
         std::fs::remove_file(&file).and_then(|()| std::fs::remove_dir(dir)).map_err(|e| Error::Io(e.to_string()))?;
         assert!(matches!(result, Err(Error::InvalidArgument(ref m)) if m == "video input has 34 frames (at most 32)"));
         Ok(())
@@ -698,9 +703,9 @@ mod tests {
         let want = "multimodal causal embedding requires positive max_position_embeddings metadata";
         for max_pos in [None, Some(0)] {
             model.max_position_embeddings = max_pos;
-            let err_img = prepare_causal_cli_media(&model, &tok, &[], &missing_img, &[], &[], true);
+            let err_img = prepare_causal_cli_media(&model, &tok, &[], &missing_img, Vec::new(), &[], true);
             assert!(matches!(err_img, Err(Error::InvalidArgument(ref m)) if m == want), "img {max_pos:?}: {err_img:?}");
-            let err_aud = prepare_causal_cli_media(&model, &tok, &[], &[], &[], &missing_aud, true);
+            let err_aud = prepare_causal_cli_media(&model, &tok, &[], &[], Vec::new(), &missing_aud, true);
             assert!(matches!(err_aud, Err(Error::InvalidArgument(ref m)) if m == want), "aud {max_pos:?}: {err_aud:?}");
         }
         Ok(())

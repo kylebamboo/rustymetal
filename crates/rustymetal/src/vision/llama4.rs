@@ -1,7 +1,7 @@
 //! Llama 4 tiled vision tower and projector (docs/FP_CONTRACT_LLAMA4.md §3).
 
 use super::{ImageEmbedding, VisionConfig, md_opt_usize, preprocess, weights};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, Header};
 use crate::image::{MAX_PIXELS, RgbImage};
 use crate::mmproj::MAX_MEDIA_TOKENS;
 use crate::nn::Linear;
@@ -10,7 +10,7 @@ use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImp
 
 pub(super) const SEPARATORS: [&str; 3] = ["<|tile_x_separator|>", "<|tile_y_separator|>", "<|image|>"];
 
-pub(super) fn sizing(g: &Gguf, patch: usize, head_dim: usize, mean: [f32; 3], std: [f32; 3]) -> Result<(usize, preprocess::SizeRule)> {
+pub(super) fn sizing(g: &Header, patch: usize, head_dim: usize, mean: [f32; 3], std: [f32; 3]) -> Result<(usize, preprocess::SizeRule)> {
     let sz = md_opt_usize(g, "clip.vision.image_size")?.unwrap_or(336);
     let m = md_opt_usize(g, "clip.vision.projector.scale_factor")?.unwrap_or(2);
     let t = md_opt_usize(g, "clip.vision.image_max_tiles")?.unwrap_or(16);

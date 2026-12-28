@@ -196,7 +196,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<EncodedVideo<'_>> {
         "video: total pixels exceed 8388608",
     )?;
     Ok(EncodedVideo {
-        bytes,
+        encoded_bytes: bytes.len(),
         dimensions,
         samples,
         count,
