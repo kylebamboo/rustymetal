@@ -397,12 +397,12 @@ mod tests {
     #[test]
     fn combined_inventory_is_unique_and_covers_each_hardware_family() -> Result<()> {
         for (f16, bf16, metal4, tensor, count) in [
-            (false, false, false, false, 1069),
-            (true, false, false, false, 1074),
-            (true, false, true, false, 1074),
-            (true, true, false, false, 1077),
-            (true, true, true, false, 1077),
-            (true, true, true, true, 1122),
+            (false, false, false, false, 1071),
+            (true, false, false, false, 1076),
+            (true, false, true, false, 1076),
+            (true, true, false, false, 1081),
+            (true, true, true, false, 1081),
+            (true, true, true, true, 1126),
         ] {
             let caps = GpuCaps {
                 simdgroup_f16_f32: f16, simdgroup_bf16: bf16, metal4, metal4_tensor: tensor,
