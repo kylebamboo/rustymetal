@@ -208,3 +208,25 @@ fn q5_k_transpose_preserves_width_and_binding_errors() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn q8_0_transpose_preserves_width_and_binding_errors() -> Result<()> {
+    use crate::array::Prim;
+    use crate::GgufFormat;
+
+    let fmt = GgufFormat::Q8_0;
+    for device in [Device::Cpu, Device::Gpu] {
+        let g = Array::from_slice(&[1.0], &[1, 1], device)?;
+        let bad = Array::from_bits16(&[0; 16], &[1, 16], Dtype::F16, device)?;
+        assert!(matches!(g.try_gguf_matmul_t(fmt, &bad, &bad), Err(Error::InvalidArgument(m))
+            if m == "gguf_matmul_t: Q8_0 qs [1, 16] is not a whole number of blocks per row"));
+        let qs = Array::from_bits16(&[0; 17], &[1, 17], Dtype::F16, device)?;
+        let meta = Array::from_bits16(&[0; 17], &[1, 17], Dtype::F16, device)?;
+        assert!(matches!(g.try_gguf_matmul_t(fmt, &qs, &meta), Err(Error::InvalidArgument(m))
+            if m == "gguf_matmul_t: interleaved Q8_0 binds one array as qs and meta, got qs [1, 17] and meta [1, 17]"));
+
+        let malformed = Array::op(Prim::GgufMatmulT(fmt), Dtype::F32, vec![1, 32], device, vec![g, bad.clone(), bad])?;
+        assert!(matches!(malformed.to_bits(), Err(Error::Internal(m)) if m == "Q8_0: qs row width 16"));
+    }
+    Ok(())
+}

@@ -1,12 +1,12 @@
 // Tier T1 Q8_0 matvec for M == 1 decode (`ExecMode::Fast`, contiguous 4-aligned activations) over
-// the existing planar rows of `reference::gguf` (`QS: U32 [N, K/4]` holding 8 words = 32 signed
-// `i8` weights per block; `MT: F16/U16 [N, K/32]` holding 1 `half` scale per 32-weight block).
+// verbatim interleaved rows of `reference::gguf` (`QS: F16/U16 [N, 17 * (K/32)]`, 34 bytes per
+// 32-weight block: `d` (`half` at `bp[0]`) followed by 32 signed `i8` weights in `bp[1..17]`).
 //   - Lane `l` (`0..31`) owns 32-weight blocks `blk = lane, lane + 32, ...`: streams `float4 x[4]`
 //     for each 16-weight half into registers and reuses across `NR` rows (`2 * NR` rows in `act`)
 //     for 0 register spills across all schedules.
-//   - Per 16-weight half: one `packed_uint4` load (16 `i8` weights) + the block's `half` scale `d`,
-//     pre-scaling `float4(as_type<char4>(q.i)) * d` in `math_mode(safe)` BEFORE `dot` with `x` so
-//     large finite activations never overflow on unscaled `q * x`.
+//   - Per 16-weight half: two 2-byte-aligned `packed_ushort4` loads (16 `i8` weights) + `bp[0]`
+//     `half` scale `d`, pre-scaling `float4(as_type<char4>(q.i)) * d` in `math_mode(safe)` BEFORE
+//     `dot` with `x` so large finite activations never overflow on unscaled `q * x`.
 //   - NR rows per simdgroup, NSG simdgroups per threadgroup (`0` B threadgroup SRAM, `0` barriers).
 // Not the exact tier: regroups per-16-weight pre-scaled dots across a 32-lane fixed `simd_sum`.
 
@@ -18,20 +18,21 @@ static inline void t1_q80_load_x4(device const vec<T, 4>* xp, thread float4 (&x)
     x[3] = float4(xp[3]);
 }
 
-static inline float t1_q80_half_dot(device const uint* qp, float d, const thread float4 (&x)[4]) {
+static inline float t1_q80_half_dot(device const ushort* qp, float d, const thread float4 (&x)[4]) {
 #pragma METAL fp math_mode(safe)
-    const packed_uint4 q = *reinterpret_cast<device const packed_uint4*>(qp);
-    return dot(x[0], float4(as_type<char4>(q.x)) * d)
-         + dot(x[1], float4(as_type<char4>(q.y)) * d)
-         + dot(x[2], float4(as_type<char4>(q.z)) * d)
-         + dot(x[3], float4(as_type<char4>(q.w)) * d);
+    const uint2 lo = as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4*>(qp)));
+    const uint2 hi = as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4*>(qp + 4u)));
+    return dot(x[0], float4(as_type<char4>(lo.x)) * d)
+         + dot(x[1], float4(as_type<char4>(lo.y)) * d)
+         + dot(x[2], float4(as_type<char4>(hi.x)) * d)
+         + dot(x[3], float4(as_type<char4>(hi.y)) * d);
 }
 
 template <typename T, uint NR, uint NSG, bool ADD_RES>
 static inline void t1_q80_qmv_body(
     device const T*          A,
     device const uint*       QS,
-    device const uint*       MT,
+    device const uint*,
     device T*                C,
     device const T*          RES,
     constant T1GgufParams&   p,
@@ -43,27 +44,26 @@ static inline void t1_q80_qmv_body(
     const uint b = tg.z;
     if (n_base >= p.n || b >= p.batch) return;
     const uint nb = p.k >> 5u;
-    const ulong q_row_w = ulong(p.k >> 2u);
-    const ulong m_row_w = ulong(nb);
-    device const ushort* mt16 = reinterpret_cast<device const ushort*>(MT);
+    const ulong row_u16 = ulong(nb) * 17ul;
+    device const ushort* q16 = reinterpret_cast<device const ushort*>(QS);
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(A + p.a_off + long(b) * p.a_bs);
     float acc[NR];
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) acc[r] = 0.0f;
     for (uint blk = lane; blk < nb; blk += 32u) {
         device const vec<T, 4>* xp = a4 + ulong(blk) * 8ul;
-        const ulong qb = ulong(blk) * 8ul;
+        const ulong bo = ulong(blk) * 17ul;
         float4 x[4];
         t1_q80_load_x4<T>(xp, x);
         _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
             const ulong row = ulong(min(n_base + r, p.n - 1u));
-            const float d = float(as_type<half>(mt16[row * m_row_w + ulong(blk)]));
-            acc[r] += t1_q80_half_dot(QS + row * q_row_w + qb, d, x);
+            device const ushort* bp = q16 + row * row_u16 + bo;
+            acc[r] += t1_q80_half_dot(bp + 1u, float(as_type<half>(bp[0])), x);
         }
         t1_q80_load_x4<T>(xp + 4u, x);
         _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
             const ulong row = ulong(min(n_base + r, p.n - 1u));
-            const float d = float(as_type<half>(mt16[row * m_row_w + ulong(blk)]));
-            acc[r] += t1_q80_half_dot(QS + row * q_row_w + qb + 4ul, d, x);
+            device const ushort* bp = q16 + row * row_u16 + bo;
+            acc[r] += t1_q80_half_dot(bp + 9u, float(as_type<half>(bp[0])), x);
         }
     }
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
@@ -121,24 +121,24 @@ template <typename T, uint NR, uint NSG>
     const uint b = tg.z;
     if (n_base >= p.n || b >= p.batch) return;
     const uint nhb = p.k >> 4u;
-    const ulong q_row_w = ulong(p.k >> 2u);
-    const ulong m_row_w = ulong(p.k >> 5u);
-    device const ushort* mt16 = reinterpret_cast<device const ushort*>(MT);
+    const ulong row_u16 = ulong(p.k >> 5u) * 17ul;
+    device const ushort* q16 = reinterpret_cast<device const ushort*>(QS);
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(A + p.a_off + long(b) * p.a_bs);
     float acc_g[NR], acc_u[NR];
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
     for (uint hb = lane; hb < nhb; hb += 32u) {
         const ulong qb = ulong(hb) * 4ul;
-        const ulong blk = ulong(hb >> 1u);
+        const ulong bo = ulong(hb >> 1u) * 17ul;
+        const uint half_off = 1u + ((hb & 1u) << 3u);
         float4 x[4];
         t1_q80_load_x4<T>(a4 + qb, x);
         _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
             const ulong row = ulong(min(n_base + r, p.n - 1u));
             const ulong row_u = row + ulong(p.n);
-            const float dg = float(as_type<half>(mt16[row * m_row_w + blk]));
-            acc_g[r] += t1_q80_half_dot(QS + row * q_row_w + qb, dg, x);
-            const float du = float(as_type<half>(mt16[row_u * m_row_w + blk]));
-            acc_u[r] += t1_q80_half_dot(QS + row_u * q_row_w + qb, du, x);
+            device const ushort* bpg = q16 + row * row_u16 + bo;
+            acc_g[r] += t1_q80_half_dot(bpg + half_off, float(as_type<half>(bpg[0])), x);
+            device const ushort* bpu = q16 + row_u * row_u16 + bo;
+            acc_u[r] += t1_q80_half_dot(bpu + half_off, float(as_type<half>(bpu[0])), x);
         }
     }
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {

@@ -1,20 +1,21 @@
-# Quantised weight row layout (Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 interleaved)
+# Quantised weight row layout (Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 interleaved)
 
-Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 weights are stored as **one array per row** (`u32` for Q4_K / Q5_K / Q4_0;
-raw 16-bit `Dtype::F16` carrier for Q6_K and Q1_0). Q4_K, Q5_K, Q6_K and Q1_0 store the file's bytes verbatim.
+Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 weights are stored as **one array per row** (`u32` for Q4_K / Q5_K / Q4_0;
+raw 16-bit `Dtype::F16` carrier for Q8_0, Q6_K and Q1_0). Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 store the file's bytes verbatim.
 
-| type | layout per super-block | elements / block | bytes | planar layout it replaces |
+| type | layout per block / super-block | elements / block | bytes | planar layout it replaces |
 |---|---|---|---|---|
+| Q8_0 | verbatim: `d` (`f16`), then `qs[32]` (`i8`) as 17 LE `u16`s (`Dtype::F16` raw bit-carrier) | 17 `u16` | 34 (the file's) | QS plane + 2-byte F16 `d` META per 32-weight block |
 | Q4_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), then 32 quant words (`u32`) | 36 `u32` | 144 (the file's) | QS plane + 16-byte META per block |
 | Q5_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), 8 `qh` words (`qh[32]`), then 32 quant words (`u32`, Q4_K nibble order) | 44 `u32` | 176 (the file's) | QS plane + 48-byte META per block |
 | Q6_K | verbatim: `ql[128]`, `qh[64]`, `scales[16]`, `d` (`f16`) as 105 LE `u16`s (`Dtype::F16` raw bit-carrier) | 105 `u16` | 210 (the file's) | QS plane + 84-byte META per block (was 212 B repacked) |
 
 Q4_0 uses pairs of 32-element blocks, 9 words per 64 elements. Q1_0 uses 128-element blocks.
-Both layouts are described below. Q6_K's 210-byte (105-`ushort`) and Q1_0's 18-byte (9-`ushort`) blocks are 2-byte
+Both layouts are described below. Q8_0's 34-byte (17-`ushort`), Q6_K's 210-byte (105-`ushort`) and Q1_0's 18-byte (9-`ushort`) blocks are 2-byte
 aligned, so their kernels read through `ushort` / `packed_ushort2/4` (`RxQRead` / `T1QRead` specializations for
-`Q6K` and `Q1_0`), while the 4-byte-word formats keep `packed_uint2/4`.
+`Q8_0`, `Q6K` and `Q1_0`), while the 4-byte-word formats keep `packed_uint2/4`.
 `GgufFormat::interleaved()` names the single-array property (`GgufFormat::verbatim()`: the stored bytes are the file's
-bytes, Q4_K, Q5_K, Q6_K and Q1_0); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q6_K and Q1_0 and `Dtype::U32` for all other formats;
+bytes, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q8_0, Q6_K and Q1_0 and `Dtype::U32` for all other formats;
 `qs_per_row(k)` / `k_of_qs_row(elems)` convert between K and the row width. The `meta` plane does not exist:
 `GgufWeight::planes()` returns `qs` twice (the same `Array`, no second copy) and every kernel binds that one buffer
 as both QS and META.
@@ -73,6 +74,15 @@ hashes in `tests/quant_layouts/quant_layout.rs` pin the output bits from the pla
 `T1DeqTile<T1GgufQ5K, BK>` loads `qh` and `qs` directly via `packed_uint4` and reassembles 5-bit quants with
 `((q >> sh) & 0x0f0f0f0fu) | (((qh >> j) & 0x01010101u) << 4u)`.
 
+Q8_0 rows are also the file's rows verbatim: 17 little-endian `u16`s (34 bytes: `d` f16 at word 0 followed by 32
+signed `i8` quants in words 1..17) per 32-weight block, carried in the same raw 16-bit `Dtype::F16` carrier as Q6_K
+and Q1_0 (`FileImage::u16_view` 4-byte aligned, Class 1 SSD offload, and Gemma4/DeepSeek2 2-arena `FusedGateUpDown`
+when `(half_rows * (cols / 32) * 34) % 4 == 0`). `RxGgufQ8_0` and `T1GgufQ8_0` share `RxQReadU16`/`T1QReadU16`
+(`packed_ushort2/4`) with Q6_K, keeping every T2 hash in `tests/quant_layouts/q80_layout.rs` bit-identical (`0-ULP`),
+while `IQ4_NL` reads its own planar `F16` `M` directly. `T1DeqTile<T1GgufQ8_0, BK>` unifies `BK = 64/32` into one
+template loading `bp[0]` + 2x `packed_ushort4`, and `gguf_q80_t1.metal` loads 2x `packed_ushort4` in `math_mode(safe)`.
+DoRA row chunking (`lora/dora.rs`) realigns `2 mod 4` 2-byte carrier slices via `Prim::Copy`.
+
 ## Design: change the stored layout for every consumer (not a Fast-only copy)
 
 | Option | Verdict |
@@ -90,12 +100,12 @@ untouched, so every T2 result is bit-identical (pinned below).
 | `reference::gguf` (`repack_into_slices`, `dequant_f32`, `Planes`) | Q4_K writes/reads the interleaved row; `meta_per_row` is 0 |
 | `GgufWeight` (`from_blocks`, `try_slice_rows`, `try_take_rows`, `from_planes`, `distinct_planes`) | one array; slicing is a row view of it, gather/stack touch it once |
 | `Linear::fuse` (fused QKV, gate/up), MoE expert stacks, DoRA/LoRA merge, abliterate export, MTP weight lists | stack / slice / evaluate `qs` once; row views of `qs` serve both bindings |
-| T2 kernels (`gguf.metal`, `gguf_iq1.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant index (4-byte word index for `u32` formats; `ushort` index for verbatim `RxGgufQ6K` stride 105 `ushort`s and `RxGgufQ1_0` stride 9 `ushort`s); `RxQRead<F>` specialises 2-byte-aligned `ushort` / `packed_ushort2/4` loads for `RxGgufQ6K` and `RxGgufQ1_0`; `RxGgufQ4K` / `Q5K` / `Q6K` / `Q1_0::meta` and `::seg` read the block header (stride 36 / 44 words, 105 / 9 `ushort`s); the fast segment paths `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
-| T1 kernels (`gguf_mm_t1`, `m5_gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, `gguf_lowbit_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ4K / Q5K / Q6K / Q1_0>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats, `packed_ushort2/4` for verbatim 105-`ushort` `T1GgufQ6K`, and `ushort` for verbatim 9-`ushort` `T1GgufQ1_0`; [T1 tile staging](fp-contract/quant.md#t1-gguf-tile-staging) covers specialized Q4_K, Q6_K, Q5_K, Q8_0, Q4_0, MXFP4, NVFP4 and Q1_0 paths and vectorized generic low-bit unpacking; `T1GgufQ4K / Q5K / Q6K / Q1_0::seg` and `load_sb` read the block header; `gguf_q6k_t1.metal` uses the quarter-per-lane zero-shuffle `packed_ushort4` schedule (`as_type<uint2>` reassembly) |
+| T2 kernels (`gguf.metal`, `gguf_iq1.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant index (4-byte word index for `u32` formats; `ushort` index for verbatim `RxGgufQ8_0` stride 17 `ushort`s, `RxGgufQ6K` stride 105 `ushort`s and `RxGgufQ1_0` stride 9 `ushort`s); `RxQRead<F>` specialises 2-byte-aligned `ushort` / `packed_ushort2/4` loads via `RxQReadU16` for `RxGgufQ8_0`/`RxGgufQ6K` and `RxGgufQ1_0`; `RxGgufQ8_0` / `Q4K` / `Q5K` / `Q6K` / `Q1_0::meta` and `::seg` read the block header (stride 17 `ushort`s, 36 / 44 words, 105 / 9 `ushort`s); the fast segment paths `rx_gguf_seg_q8_0` / `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
+| T1 kernels (`gguf_mm_t1`, `m5_gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, `gguf_lowbit_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ8_0 / Q4K / Q5K / Q6K / Q1_0>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats, `T1QReadU16` (`packed_ushort2/4`) for verbatim `T1GgufQ8_0` (17-`ushort`) and `T1GgufQ6K` (105-`ushort`), and `ushort` for verbatim 9-`ushort` `T1GgufQ1_0`; [T1 tile staging](fp-contract/quant.md#t1-gguf-tile-staging) covers specialized Q4_K, Q6_K, Q5_K, Q8_0, Q4_0, MXFP4, NVFP4 and Q1_0 paths and vectorized generic low-bit unpacking; `T1GgufQ8_0 / Q4K / Q5K / Q6K / Q1_0::seg` and `load_sb` read the block header; `gguf_q80_t1.metal` and `gguf_q6k_t1.metal` use 2-byte-aligned `packed_ushort4` loads (`as_type<uint2>` reassembly) |
 | CPU executors (`eval/quant.rs`, `moe/cpu.rs`) and the K derivations (`grad.rs`, `moe/vjp.rs`, `array/quant.rs`) | `k_of_qs_row`; the CPU reads the header from `qs` |
 | Other formats | unchanged (planes), see "Types not ported" |
 
-`tests/quant_layouts/q4k_layout.rs` and `tests/quant_layouts/quant_layout.rs` (Q6_K, recorded on the planar layout before the change) hash every consumer (dequantise f32/f16/bf16, T2 matmul at M = 1..70, row slice,
+`tests/quant_layouts/q4k_layout.rs`, `tests/quant_layouts/quant_layout.rs` (Q6_K / Q5_K) and `tests/quant_layouts/q80_layout.rs` (Q8_0, recorded on the planar layout before the change) hash every consumer (dequantise f32/f16/bf16, T2 matmul at M = 1..70, row slice,
 row gather, fused stack, the transposed product through autodiff, the gathered expert matmul; GPU and CPU)
 against values recorded before the change: all identical, and GPU == CPU.
 
@@ -209,18 +219,19 @@ per-super-block pairwise form (`|Δ_row| <= 8 * 2^-23 * ΣM_g`), Q5_K applies `f
 ## Packed weight loads in the generic T1 kernels
 
 The 4-byte-word formats' blocks are only 4-byte aligned, so `t1_load_seg_words`, `t1_load_seg_words_shared` and
-`t1_moe_load_seg_words` read `packed_uint2/4` for every `u32` format, while the verbatim 105-`ushort` Q6_K and
-9-`ushort` Q1_0 blocks are 2-byte aligned and read through `packed_ushort2/4` / `ushort` (`T1QRead`). Before / after on synthetic weights (cold ring, min
+`t1_moe_load_seg_words` read `packed_uint2/4` for every `u32` format, while verbatim Q8_0 (17 words), Q6_K (105 words), and
+Q1_0 (9 words) are 2-byte aligned and use `packed_ushort2/4` / `ushort` (`T1QRead`).
+The earlier packed-load measurements used synthetic weights (cold ring, min
 of 100 reps, two alternating rounds, dense Qwen3-8B shapes and 64 experts x 1536 x 2048 with 8 slots at 8 and 32
 rows through `t1_moe_gguf_qmv` and the bucketed kernels): Q4_0, Q5_0, Q8_0, IQ4_NL, IQ4_XS, Q2_K, Q3_K and MXFP4
 are within +-2% on every shape (single outliers of +30 to +60% in one of two rounds were load from other processes,
 absent in the repeat); no format is gated.
 
-## Formats with separate scale and quant planes
+## Other Fast matvec layouts
 
-Q8_0 uses `QS: U32 [N, K/4]` and `MT: F16 [N, K/32]`. Its dedicated Fast matvec,
-residual-add, and gated activation kernels read these planes directly and multiply by the block
-scale before the activation dot. See [dispatch and rounding](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs).
+Q8_0 uses one raw 16-bit array with 17 words per block. Its dedicated Fast matvec, residual-add,
+and gated activation kernels read the scale at word 0 and the signed bytes in words 1 through 16.
+See [dispatch and rounding](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs).
 
 Q5_0, IQ4_NL, IQ4_XS: at parity with the reference kernel on the same shapes (Q5_0 Muse qkv 478 vs 472, down 498 vs
 503, lm_head 589 vs 585; IQ4_NL 501 vs 494, 501 vs 511, 647 vs 602; IQ4_XS 469 vs 466, 472 vs 493, 608 vs 575) and

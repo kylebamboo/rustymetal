@@ -383,49 +383,21 @@ struct T1DeqTile<T1GgufQ5K, BK> {
     }
 };
 
-template <>
-struct T1DeqTile<T1GgufQ8_0, 64u> {
+template <uint BK>
+struct T1DeqTile<T1GgufQ8_0, BK> {
     struct State {};
     static inline void step(
-        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        device const uint* QS, device const uint*, ulong col, bool col_ok,
         uint k0, uint b_sh, uint K, thread State&, threadgroup half* bs_row
     ) {
         const uint dst = b_sh << 4u, k_seg = k0 + dst;
         if (col_ok && k_seg < K) {
-            const half ha = as_type<half>(((device const ushort*)MT)[col * ulong(K >> 5) + ulong(k_seg >> 5)]);
-            const packed_uint4 pv = *reinterpret_cast<device const packed_uint4*>(
-                QS + col * ulong(K >> 2) + ulong(k_seg >> 2));
-            t1_q80_store_half16(uint4(pv.x, pv.y, pv.z, pv.w), ha, bs_row + dst);
-        } else {
-            t1_zero_half16(bs_row + dst);
-        }
-    }
-};
-
-template <>
-struct T1DeqTile<T1GgufQ8_0, 32u> {
-    struct State { half d1; };
-    static inline void step(
-        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
-        uint k0, uint b_sh, uint K, thread State& st, threadgroup half* bs_row
-    ) {
-        const uint dst = b_sh << 4u, k_seg = k0 + dst;
-        if (col_ok && k_seg < K) {
-            half ha;
-            if ((k0 & 32u) == 0u) {
-                device const ushort* mp = (device const ushort*)MT + col * ulong(K >> 5) + ulong(k0 >> 5);
-                if (k0 + 64u <= K) {
-                    const packed_ushort2 dd = *reinterpret_cast<device const packed_ushort2*>(mp);
-                    ha = as_type<half>(dd.x); st.d1 = as_type<half>(dd.y);
-                } else {
-                    ha = as_type<half>(mp[0]);
-                }
-            } else {
-                ha = st.d1;
-            }
-            const packed_uint4 pv = *reinterpret_cast<device const packed_uint4*>(
-                QS + col * ulong(K >> 2) + ulong(k_seg >> 2));
-            t1_q80_store_half16(uint4(pv.x, pv.y, pv.z, pv.w), ha, bs_row + dst);
+            device const ushort* bp = (device const ushort*)QS + (col * ulong(K >> 5) + ulong(k_seg >> 5)) * 17ul;
+            const half ha = as_type<half>(bp[0]);
+            device const ushort* qp = bp + 1u + ((k_seg & 16u) >> 1u);
+            const uint2 lo = t1_q6k_u32x2(qp);
+            const uint2 hi = t1_q6k_u32x2(qp + 4u);
+            t1_q80_store_half16(uint4(lo.x, lo.y, hi.x, hi.y), ha, bs_row + dst);
         } else {
             t1_zero_half16(bs_row + dst);
         }

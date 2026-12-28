@@ -188,7 +188,7 @@ impl OffloadWeightFormat {
         }
     }
 
-    /// Class 1: verbatim single-plane (`Dense(F32|F16|BF16)` or `Gguf(Q4K|Q5K|Q6K|Q1_0)`) — direct `pread`.
+    /// Class 1: verbatim single-plane (`Dense(F32|F16|BF16)` or `Gguf(Q8_0|Q4K|Q5K|Q6K|Q1_0)`) — direct `pread`.
     pub const fn is_verbatim_single_plane(self) -> bool {
         match self {
             Self::Dense(Dtype::F32 | Dtype::F16 | Dtype::BF16) => true,

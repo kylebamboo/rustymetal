@@ -585,7 +585,7 @@ fn lookahead_staging_never_mutates_2q_directory_on_false_positives() {
                         for i in 0..bs { out[off + i] = ((next() & 0x3f) as u8) | 1; }
                         let d_b = 0x3000u16.to_le_bytes();
                         match gf {
-                            GgufFormat::Q8_0 | GgufFormat::Q4_0 => out[off..off + 2].copy_from_slice(&d_b),
+                            GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::IQ4NL => out[off..off + 2].copy_from_slice(&d_b),
                             GgufFormat::Q4K => { out[off..off + 2].copy_from_slice(&d_b); out[off + 2..off + 4].copy_from_slice(&0x2800u16.to_le_bytes()); }
                             _ => {}
                         }
@@ -597,14 +597,15 @@ fn lookahead_staging_never_mutates_2q_directory_on_false_positives() {
         }
     };
 
-    // Cover verbatim (BF16, Q4_K), repacked single-plane (Q4_0), repacked split-plane + coalesced
-    // split gate_up (Q8_0), and dense float cast (F32 on disk -> BF16 arena) on both CPU & GPU!
+    // Cover verbatim (BF16, Q4_K, Q8_0), repacked single-plane (Q4_0), repacked split-plane + coalesced
+    // split gate_up (IQ4_NL), and dense float cast (F32 on disk -> BF16 arena) on both CPU & GPU!
     let cases: &[(OffloadWeightFormat, Option<Dtype>, bool)] = &[
         (OffloadWeightFormat::Dense(Dtype::BF16), None, false),
         (OffloadWeightFormat::Dense(Dtype::BF16), Some(Dtype::F32), false),
         (OffloadWeightFormat::Gguf(GgufFormat::Q4K), None, false),
         (OffloadWeightFormat::Gguf(GgufFormat::Q4_0), None, false),
-        (OffloadWeightFormat::Gguf(GgufFormat::Q8_0), None, true), // coalesced 1-pread split gate_up!
+        (OffloadWeightFormat::Gguf(GgufFormat::Q8_0), None, true),  // verbatim coalesced 1-pread split gate_up!
+        (OffloadWeightFormat::Gguf(GgufFormat::IQ4NL), None, true), // planar coalesced 1-pread split gate_up!
     ];
     let (e, top_k, d, inter) = (6usize, 2usize, 256usize, 256usize);
     let make_store = |fmt: OffloadWeightFormat, raw_dt: Option<Dtype>, coalesced: bool, dev: Device, with_la: bool| -> Arc<MoeOffloadStore> {

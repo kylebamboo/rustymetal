@@ -39,6 +39,13 @@ struct T1BucketActDecode {
 };
 
 template <>
+struct T1BucketActDecode<T1GgufQ8_0> {
+    static constant constexpr uint ROW_CHUNK = 2u;
+
+    static inline float4 deq(uint w, uint, T1GgufQ8_0::Meta m) { return float4(as_type<char4>(w)) * m.a; }
+};
+
+template <>
 struct T1BucketActDecode<T1GgufQ5K> {
     static constant constexpr uint ROW_CHUNK = 2u;
 

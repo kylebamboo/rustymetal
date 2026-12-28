@@ -345,6 +345,15 @@ pub(crate) fn safe_denom_from_raw(raw_norm: &Array) -> Result<Array> {
     Ok(denom)
 }
 
+fn slice_gguf_plane_aligned(plane: &Array, r0: usize, r1: usize) -> Result<Array> {
+    let s = plane.try_slice(0, r0, r1)?;
+    if (s.offset() * s.dtype().size()).is_multiple_of(4) {
+        Ok(s)
+    } else {
+        Array::op(crate::array::Prim::Copy, s.dtype(), s.shape().to_vec(), s.device(), vec![s])
+    }
+}
+
 /// Compute `(raw_norm, safe_denom)` where `raw_norm = ||W + scale * (B @ A)||_2` (`>= +0.0_f32`)
 /// and `safe_denom = where(raw_norm == 0.0, 1.0, raw_norm)` (`docs/FP_CONTRACT_DORA.md` §2.2).
 pub(crate) fn compute_dora_raw_and_denom(base: &DoraBase, a: &Array, b: &Array, scale: f32) -> Result<(Array, Array)> {
@@ -392,7 +401,9 @@ pub(crate) fn compute_dora_raw_and_denom(base: &DoraBase, a: &Array, b: &Array, 
             for lo in (0..*row_len).step_by(chunk) {
                 let hi = (lo + chunk).min(*row_len);
                 let (r0, r1, hc) = (row_offset + lo, row_offset + hi, hi - lo);
-                let gw = GgufWeight::from_planes(*format, vec![hc, *cols], qs.try_slice(0, r0, r1)?, meta.try_slice(0, r0, r1)?);
+                let q_c = slice_gguf_plane_aligned(qs, r0, r1)?;
+                let m_c = if format.interleaved() { q_c.clone() } else { slice_gguf_plane_aligned(meta, r0, r1)? };
+                let gw = GgufWeight::from_planes(*format, vec![hc, *cols], q_c, m_c);
                 let w_c = untile_cols(gw.try_dequantize(Dtype::F32)?, hc, *out_tiled)?;
                 parts.push(chunk_row_norm(w_c, &b.try_slice(0, lo, hi)?, a)?);
             }
@@ -458,7 +469,9 @@ pub(crate) fn compute_dora_raw_and_denom(base: &DoraBase, a: &Array, b: &Array, 
                 for lo in (0..out).step_by(chunk) {
                     let hi = (lo + chunk).min(out);
                     let (r0, r1, hc) = (e * total_out + row_offset + lo, e * total_out + row_offset + hi, hi - lo);
-                    let gw = GgufWeight::from_planes(*format, vec![hc, cols], qs.try_slice(0, r0, r1)?, meta.try_slice(0, r0, r1)?);
+                    let q_c = slice_gguf_plane_aligned(qs, r0, r1)?;
+                    let m_c = if format.interleaved() { q_c.clone() } else { slice_gguf_plane_aligned(meta, r0, r1)? };
+                    let gw = GgufWeight::from_planes(*format, vec![hc, cols], q_c, m_c);
                     let w_c = gw.try_dequantize(Dtype::F32)?;
                     parts.push(chunk_row_norm(w_c, &b_e.try_slice(0, lo, hi)?, &a_e)?);
                 }

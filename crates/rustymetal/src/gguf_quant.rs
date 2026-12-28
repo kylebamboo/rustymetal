@@ -15,7 +15,7 @@ use reference::dtype::Dtype;
 use std::sync::{Arc, OnceLock};
 
 /// A GGUF block-quantised weight, repacked exactly into aligned planes (see
-/// `reference::gguf::repack`). Q4_K, Q5_K, Q6_K and Q1_0 keep the file's bytes for mapping in place.
+/// `reference::gguf::repack`). Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 keep the file's bytes for mapping in place.
 /// Those formats and Q4_0 each use one interleaved array per row (docs/QUANT_LAYOUT.md).
 /// Immutable; cheap to clone (the planes are `Array` handles).
 #[derive(Clone)]
@@ -202,13 +202,14 @@ impl GgufWeight {
     }
 
     /// The aligned planes `(qs [N, qs_per_row(K)], meta [N, meta_per_row(K)])`. `qs` has dtype
-    /// [`GgufFormat::qs_dtype`] (`Dtype::F16` raw 16-bit carrier for verbatim Q6_K and Q1_0; `Dtype::U32`
-    /// otherwise). For a planar format `qs` is `[N, K/per_word]` and meta is F16 `d` for Q8_0 and
+    /// [`GgufFormat::qs_dtype`] (`Dtype::F16` raw 16-bit carrier for verbatim Q8_0, Q6_K and Q1_0; `Dtype::U32`
+    /// otherwise). For a planar format `qs` is `[N, K/per_word]` and meta is F16 `d` for
     /// IQ4_NL (plus 16-bit metadata for MXFP4, IQ1_*, TQ*, Q2_0 and PTQ1_0), U32 words otherwise
     /// (layouts: `reference::gguf::repack`).
     ///
-    /// An interleaved format ([`GgufFormat::interleaved`]: Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0) has one array per row:
-    /// `qs` is `[N, qs_per_row(K)]` (Q4_K: 36 `u32` words = the file's 144 bytes verbatim; Q5_K: 44 `u32`
+    /// An interleaved format ([`GgufFormat::interleaved`]: Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0) has one array per row:
+    /// `qs` is `[N, qs_per_row(K)]` (Q8_0: 17 `u16` elements in a `Dtype::F16` carrier = the file's 34 bytes
+    /// verbatim; Q4_K: 36 `u32` words = the file's 144 bytes verbatim; Q5_K: 44 `u32`
     /// words = the file's 176 bytes verbatim; Q6_K: 105 `u16` elements in a `Dtype::F16` carrier = the file's 210
     /// bytes verbatim; Q1_0: 9 `u16` elements = the file's 18 bytes verbatim; Q4_0: pair-interleaved 9 words per two 32-element blocks, or 5 words for an odd last
     /// block) and the returned `meta` is the same array again (no second copy; kernels bind it as both planes).

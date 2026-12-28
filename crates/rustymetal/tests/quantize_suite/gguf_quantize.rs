@@ -111,14 +111,18 @@ fn logits(path: &Path, dev: Device) -> Vec<f32> {
 
 /// Loading releases each repacked block-quantised tensor's file pages once it is repacked (the resident
 /// set does not keep both copies), and the file view still reads the same bytes afterwards. Verbatim
-/// formats (Q4_K and Q6_K) are not repacked (the model views the file's bytes in place, or copies them
-/// to stack projections), so their pages are not released; non-verbatim formats (e.g. Q8_0) are repacked
-/// and their file pages are released.
+/// formats (Q4_K, Q5_K, Q6_K, Q8_0 and Q1_0) are not repacked (the model views the file's bytes in place,
+/// or copies them to stack projections), so their pages are not released; non-verbatim formats (e.g. Q4_0)
+/// are repacked and their file pages are released.
 #[test]
 fn loading_releases_quantised_file_pages_and_keeps_the_bytes() {
     let src = tmp("release-dense.gguf");
     write_model(&src, &metadata("qwen3"), &model(3));
-    for (qt, tag, expect_repacked) in [(QuantType::Q4KM, "release-q4_k_m.gguf", false), (QuantType::Q8_0, "release-q8_0.gguf", true)] {
+    for (qt, tag, expect_repacked) in [
+        (QuantType::Q4KM, "release-q4_k_m.gguf", false),
+        (QuantType::Q8_0, "release-q8_0.gguf", false),
+        (QuantType::Q4_0, "release-q4_0.gguf", true),
+    ] {
         let out = tmp(tag);
         quantize_gguf(&src, &out, qt, &QuantizeOptions { threads: 2, ..Default::default() }).unwrap();
         for dev in [Device::Cpu, Device::Gpu] {

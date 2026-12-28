@@ -87,16 +87,18 @@ fn t1_deq_tiles_all_touched_gemm_pipelines_zero_register_spill() {
     assert_eq!(q5k_il_checked, 9);
 
     let mut q5k_moe_checked = 0usize;
-    for kind in ["qmv", "qmv_act", "bucket_qmv", "bucket_qmv_act"] {
-        for dt in DTYPES {
-            let name = format!("t1_moe_gguf_{kind}_q5_k_{dt}");
-            let func = moe_lib.function(&name).unwrap();
-            let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
-            assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
-            q5k_moe_checked += 1;
+    for fmt in ["q5_k", "q8_0"] {
+        for kind in ["qmv", "qmv_act", "bucket_qmv", "bucket_qmv_act"] {
+            for dt in DTYPES {
+                let name = format!("t1_moe_gguf_{kind}_{fmt}_{dt}");
+                let func = moe_lib.function(&name).unwrap();
+                let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
+                assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
+                q5k_moe_checked += 1;
+            }
         }
     }
-    assert_eq!(q5k_moe_checked, 12);
+    assert_eq!(q5k_moe_checked, 24);
 }
 
 #[test]
@@ -552,6 +554,103 @@ template [[host_name("probe_q5k_bk64")]] [[kernel]] void probe_q5k<64u>(
     want.resize(2 * 4 * 512, 0); // row 3 tests invalid-column zero fill
     let qs = ctx.buffer(&planes.qs).unwrap();
     for (name, lanes) in [("probe_q5k_bk32", 2), ("probe_q5k_bk64", 4)] {
+        let pso = ctx.device.new_compute_pipeline(&lib.function(name).unwrap()).unwrap();
+        let out = ctx.empty::<u16>(want.len()).unwrap();
+        ctx.run(|enc| {
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, &qs, 0);
+            enc.set_buffer(1, &out, 0);
+            enc.dispatch_threadgroups(MTLSize::x(4), MTLSize::x(lanes));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out.to_vec::<u16>(0, want.len()).unwrap(), want, "{name}");
+    }
+}
+
+#[test]
+fn q8_0_bk32_and_bk64_stage_raw_half_bits() {
+    let ctx = Context::new().unwrap();
+    let src = concat!(
+        include_str!("../src/msl/fast/prelude_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_policies_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_fp4_t1.metal"), "\n",
+        include_str!("../src/msl/fast/gguf_deq_tile_t1.metal"), "\n",
+        r#"
+template <uint BK>
+[[kernel]] void probe_q8_0(
+    device const uint* qs [[buffer(0)]],
+    device ushort* out [[buffer(1)]],
+    uint col [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    constexpr uint K = 96u, N = 3u;
+    threadgroup half tile[BK];
+    threadgroup half generic[BK];
+    typename T1DeqTile<T1GgufQ8_0, BK>::State state;
+    const uint dst = lane * 16u;
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        const uint k = k0 + dst;
+        T1DeqTile<T1GgufQ8_0, BK>::step(qs, qs, col, col < N, k0, lane, K, state, tile);
+        if (col < N && k < K) {
+            const typename T1GgufQ8_0::Meta sm = T1GgufQ8_0::seg(qs, col, k, K);
+            const ulong wi = T1QL<T1GgufQ8_0>::at(col, k, K);
+            uint ws[4];
+            t1_load_seg_words_shared<T1GgufQ8_0, 4u>(qs, wi, ws);
+            for (uint jj = 0u; jj < 4u; ++jj) {
+                T1GgufQ8_0::deq_word_half4(ws[jj], sm, generic + dst + jj * 4u);
+            }
+        } else {
+            t1_zero_half16(generic + dst);
+        }
+        for (uint i = 0u; i < 16u; ++i) {
+            if (k + i < K) {
+                const uint j = 2u * (col * K + k + i);
+                out[j] = as_type<ushort>(tile[dst + i]);
+                out[j + 1u] = as_type<ushort>(generic[dst + i]);
+            }
+        }
+    }
+}
+template [[host_name("probe_q8_0_bk32")]] [[kernel]] void probe_q8_0<32u>(
+    device const uint*, device ushort*, uint, uint);
+template [[host_name("probe_q8_0_bk64")]] [[kernel]] void probe_q8_0<64u>(
+    device const uint*, device ushort*, uint, uint);
+"#
+    );
+    let lib = ctx.library_from(src, &CompileOptions::fast_t1().unwrap()).unwrap();
+    // 3 rows x 3 blocks (K = 96, odd block count): normal, subnormal, -0.0, signed i8 extremes [-128, 127].
+    let scales: [u16; 9] = [0x3c00, 0xbc00, 0x2c00, 0x0040, 0x8000, 0x0000, 0x2800, 0x3800, 0x3400];
+    let mut raw_u16 = Vec::with_capacity(9 * 17);
+    let mut raw_bytes = Vec::with_capacity(9 * 34);
+    for (b, &d) in scales.iter().enumerate() {
+        raw_u16.push(d);
+        raw_bytes.extend_from_slice(&d.to_le_bytes());
+        for pair in 0..16usize {
+            let q0 = match (b, pair) {
+                (0, 0) => -128i8,
+                (0, 1) => 127i8,
+                _ => ((b * 31 + pair * 17) as i8).wrapping_sub(64),
+            };
+            let q1 = ((b * 19 + pair * 23) as i8).wrapping_sub(64);
+            let u = u16::from_le_bytes([q0 as u8, q1 as u8]);
+            raw_u16.push(u);
+            raw_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    let planes = reference::gguf::repack(reference::gguf::GgufFormat::Q8_0, &raw_bytes, 3, 96).unwrap();
+    let mut want = Vec::with_capacity(2 * 4 * 96);
+    for row in 0..3usize {
+        for kk in 0..96usize {
+            let bits = reference::fp::f32_to_f16(reference::gguf::dequant_f32(
+                reference::gguf::GgufFormat::Q8_0, &planes, 96, row, kk,
+            ));
+            want.extend([bits; 2]);
+        }
+    }
+    want.resize(2 * 4 * 96, 0); // row 3 tests invalid-column zero fill
+    let qs = ctx.buffer(&raw_u16).unwrap();
+    for (name, lanes) in [("probe_q8_0_bk32", 2), ("probe_q8_0_bk64", 4)] {
         let pso = ctx.device.new_compute_pipeline(&lib.function(name).unwrap()).unwrap();
         let out = ctx.empty::<u16>(want.len()).unwrap();
         ctx.run(|enc| {

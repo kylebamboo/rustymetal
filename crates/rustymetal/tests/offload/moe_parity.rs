@@ -2,8 +2,8 @@
 #![deny(unsafe_code)]
 //! Slice 2 (`ssd-offload-moe-pool`) numerical 0-ULP (`to_bits()`) parity & safety tests:
 //! - Rung 2 (`HybridMoePool`) and Rung 3 (`SequentialLayerDoubleBuffer`) vs Rung 0 resident
-//!   `GatherGgufMatmul` / `GatherMatmul` across verbatim (`BF16`, `Q4_K`, `Q6_K`), repacked
-//!   single-plane (`Q4_0`, `Q5_K`), and planar (`Q8_0`, `IQ1_M`, `IQ2_XXS`, `IQ4_NL`, `MXFP4`)
+//!   `GatherGgufMatmul` / `GatherMatmul` across verbatim (`BF16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), repacked
+//!   single-plane (`Q4_0`), and planar (`IQ1_M`, `IQ2_XXS`, `IQ4_NL`, `MXFP4`)
 //!   formats on both GPU and CPU (`ExecMode::Exact`).
 //! - Decode `S=1`, batched/MTP `S=4`, tight-budget power-of-2 chunked `S=16`, prefill `S=32`
 //!   (Opt A & Opt B), and multi-turn `Decode -> Prefill -> Decode`.
@@ -359,7 +359,7 @@ fn parity_0ulp_side_tensors_orig_idx_gemma4_gpt_oss_inkling2_nemotron_lora() {
         let hb = Array::from_slice(&hb_vals, &[3, top_k, d], dev).unwrap().astype(Dtype::BF16);
         let idx = Array::from_indices(&idx_vals, &[3, top_k], dev).unwrap();
 
-        // (a) Gemma 4 with per-expert down_exps_scale indexed by orig_idx (3-arena Q8_0 planar)
+        // (a) Gemma 4 with per-expert down_exps_scale indexed by orig_idx (3-arena Q8_0 verbatim)
         {
             let specs = [
                 (ComponentRole::Gate, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), inter, d),

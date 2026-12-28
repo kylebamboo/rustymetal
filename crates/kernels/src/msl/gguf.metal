@@ -10,14 +10,11 @@
 //   IQ4_NL: w = R(d * kv[q]);  IQ4_XS: dl = d * (ls - 32); w = R(dl * kv[q])
 // gguf_dequantize rounds each value to T (R above). gguf_qmatmul / gguf_qmatvec use the f32
 // value before R in 256-element K-segment chains folded in order, one rounding to T
-// (docs/FP_CONTRACT.md "Quantised matmul family"). Planes: QS = u32 quant words
-// [N, K/PER] (8-bit: PER 4; 4-bit: 8; 2-bit: 16, the MLX packing orders); META = an F16 d
-// plane [N, K/32] (Q8_0, IQ4_NL) or u32 words [N, meta_per_block * K/QK] laid out
-// as `reference::gguf::repack` documents. Q4_K, Q5_K, Q6_K and Q4_0 are interleaved: one u32 array per row,
-// bound as both QS and META (`RxQL`, GgufFormat::interleaved; docs/QUANT_LAYOUT.md) — for Q4_K/Q5_K/Q6_K,
-// per 256-element super-block the header words (4 / 12 / 21) then the 32 quant words (36 / 44 / 53 words);
-// for Q4_0, pair-interleaved 9 words per two 32-element blocks (both f16 `d` in word 0, then 4 quant words
-// each; 5 words for an odd last block). Q4_K, Q5_K and Q6_K store the file's own bytes (`GgufFormat::verbatim`).
+// Planes: QS = u32 quant words [N, K/PER] (8-bit: PER 4; 4-bit: 8; 2-bit: 16, the MLX packing orders);
+// META = an F16 d plane [N, K/32] (IQ4_NL) or u32 words [N, meta_per_block * K/QK] as `reference::gguf::repack`
+// documents. Q8_0, Q4_K, Q5_K, Q6_K, Q1_0 and Q4_0 are interleaved: one array per row bound as both QS and META
+// (`RxQL`, GgufFormat::interleaved; docs/QUANT_LAYOUT.md). Q8_0 (17 u16), Q4_K (36 u32), Q5_K (44 u32),
+// Q6_K (105 u16) and Q1_0 (9 u16) store the file's own bytes verbatim (`GgufFormat::verbatim`).
 //
 // A format is a policy: `meta(...)` gives the per-word parameters (`Meta`) of the word that
 // holds element k (each word lies in one block / scale group), `deq(w, e, m)` the f32 value
@@ -51,8 +48,8 @@ struct RxGgufQ8_0 {
     static inline Meta none() { return Meta{0.0f, 0.0f}; }
     RX_GG_SEG_IS_META
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        device const ushort* d = (device const ushort*)M;
-        return Meta{float(as_type<half>(d[ulong(col) * (K / 32u) + k / 32u])), 0.0f}; // exact widening
+        device const ushort* M16 = (device const ushort*)M;
+        return Meta{float(as_type<half>(M16[(ulong(col) * (K >> 5) + (k >> 5)) * 17ul])), 0.0f}; // exact widening
     }
     static inline float deq(uint w, uint e, Meta m) {
         const float q = float(as_type<char>(uchar((w >> (8u * e)) & 0xffu))); // exact
@@ -97,12 +94,13 @@ struct RxGgufQ4K {
 // planes of a format are separate arrays [N, K / PER] and [N, ..], except the interleaved formats
 // (Q4_K, Q5_K, Q6_K and pair-interleaved Q4_0), which specialise `RxQL` to index their single row
 // array bound as both QS and META: GgufFormat::interleaved, `reference::gguf`.
-template <typename F>
-struct RxQL {
+template <typename F> struct RxQL {
     static inline ulong at(ulong col, uint k, uint K) { return col * (K / F::PER) + k / F::PER; }
 };
-template <>
-struct RxQL<RxGgufQ4K> {
+template <> struct RxQL<RxGgufQ8_0> {
+    static inline ulong at(ulong col, uint k, uint K) { return (col * (K >> 5) + (k >> 5)) * 17ul + 1ul + ((k & 31u) >> 1); }
+};
+template <> struct RxQL<RxGgufQ4K> {
     static inline ulong at(ulong col, uint k, uint K) {
         const uint kb = k % 256u; // the word of elements kb..kb + 3 (kb % 4 == 0): 8 words per 64-element chunk
         return col * (36u * (K / 256u)) + 36u * (k / 256u) + 4u + (kb / 64u) * 8u + (kb % 32u) / 4u;
@@ -173,42 +171,41 @@ struct RxGgufQ6K {
     }
 };
 
-template <>
-struct RxQL<RxGgufQ6K> {
-    // 105 ushorts per 256-element super-block (210 bytes verbatim); returns ushort index of the
-    // 4 consecutive `ql` bytes for elements `k .. k + 3`.
+template <> struct RxQL<RxGgufQ6K> {
     static inline ulong at(ulong col, uint k, uint K) {
         const uint kb = k & 255u;
         return (col * (K >> 8) + (k >> 8)) * 105ul + ((kb >> 7) << 5) + (((kb >> 5) & 1u) << 4) + ((kb & 31u) >> 1);
     }
 };
 
-// Default 4-byte-word reader for QS; specialised for 2-byte-aligned verbatim Q6_K (`RxGgufQ6K`).
-template <typename F>
-struct RxQRead {
+// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q6_K and Q8_0.
+template <typename F> struct RxQRead {
     static inline uint word(device const uint* QS, ulong wi, uint j) { return QS[wi + j]; }
     static inline packed_uint2 word2(device const uint* QS, ulong wi) { return *(device const packed_uint2*)(QS + wi); }
     static inline packed_uint4 word4(device const uint* QS, ulong wi) { return *(device const packed_uint4*)(QS + wi); }
 };
-template <>
-struct RxQRead<RxGgufQ6K> {
+struct RxQReadU16 {
     static inline uint word(device const uint* QS, ulong wi, uint j) {
         return rx_q6k_u32((device const ushort*)QS + wi + ulong(j) * 2ul);
     }
     static inline packed_uint2 word2(device const uint* QS, ulong wi) {
-        device const ushort* q = (device const ushort*)QS + wi;
-        const packed_ushort4 v = *(device const packed_ushort4*)q;
+        const packed_ushort4 v = *(device const packed_ushort4*)((device const ushort*)QS + wi);
         return packed_uint2(uint(v[0]) | (uint(v[1]) << 16), uint(v[2]) | (uint(v[3]) << 16));
     }
     static inline packed_uint4 word4(device const uint* QS, ulong wi) {
         device const ushort* q = (device const ushort*)QS + wi;
-        const packed_ushort4 a = *(device const packed_ushort4*)q;
-        const packed_ushort4 b = *(device const packed_ushort4*)(q + 4u);
-        return packed_uint4(
-            uint(a[0]) | (uint(a[1]) << 16), uint(a[2]) | (uint(a[3]) << 16),
-            uint(b[0]) | (uint(b[1]) << 16), uint(b[2]) | (uint(b[3]) << 16));
+        const packed_ushort4 a = *(device const packed_ushort4*)q, b = *(device const packed_ushort4*)(q + 4u);
+        return packed_uint4(uint(a[0]) | (uint(a[1]) << 16), uint(a[2]) | (uint(a[3]) << 16),
+                            uint(b[0]) | (uint(b[1]) << 16), uint(b[2]) | (uint(b[3]) << 16));
     }
 };
+#define RX_QREAD_U16(F) template <> struct RxQRead<F> {                                        \
+    static inline uint word(device const uint* QS, ulong wi, uint j) { return RxQReadU16::word(QS, wi, j); } \
+    static inline packed_uint2 word2(device const uint* QS, ulong wi) { return RxQReadU16::word2(QS, wi); }  \
+    static inline packed_uint4 word4(device const uint* QS, ulong wi) { return RxQReadU16::word4(QS, wi); }  \
+};
+RX_QREAD_U16(RxGgufQ6K)
+RX_QREAD_U16(RxGgufQ8_0)
 
 // ---- further formats (FP_CONTRACT "GGUF quantisation"): same policy shape ----------------
 
@@ -265,7 +262,7 @@ struct RxGgufIQ4NL {
     static inline Meta none() { return Meta{0.0f, 0.0f}; }
     RX_GG_SEG_IS_META
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        return RxGgufQ8_0::meta(M, col, k, K);
+        return Meta{float(as_type<half>(((device const ushort*)M)[ulong(col) * (K / 32u) + k / 32u])), 0.0f};
     }
     static inline float deq(uint w, uint e, Meta m) {
         return m.a * float(RX_IQ4NL[(w >> (4u * e)) & 0xfu]); // exact

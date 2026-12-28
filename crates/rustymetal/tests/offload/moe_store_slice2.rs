@@ -416,9 +416,10 @@ fn q1_0_offload_preads_verbatim_into_the_qs_arena() {
 #[test]
 fn catch_1_dense_qs_meta_planes_and_repack_into_slices() {
     let (rows, cols) = (8usize, 256usize);
-    // Verbatim single-plane (BF16, Q4K, Q5K, Q6K, Q1_0)
+    // Verbatim single-plane (BF16, Q8_0, Q4K, Q5K, Q6K, Q1_0)
     for fmt in [
         OffloadWeightFormat::Dense(Dtype::BF16),
+        OffloadWeightFormat::Gguf(GgufFormat::Q8_0),
         OffloadWeightFormat::Gguf(GgufFormat::Q4K),
         OffloadWeightFormat::Gguf(GgufFormat::Q5K),
         OffloadWeightFormat::Gguf(GgufFormat::Q6K),
@@ -452,9 +453,8 @@ fn catch_1_dense_qs_meta_planes_and_repack_into_slices() {
         assert_eq!(qs, ref_qs, "repacked single-plane {gfmt:?} must match repack_into_slices");
     }
 
-    // Repacked split-plane (Q8_0, IQ1S, IQ1M, IQ2XXS, IQ4NL, MXFP4)
+    // Repacked split-plane (IQ1S, IQ1M, IQ2XXS, IQ4NL, MXFP4)
     for gfmt in [
-        GgufFormat::Q8_0,
         GgufFormat::IQ1S,
         GgufFormat::IQ1M,
         GgufFormat::IQ2XXS,
@@ -480,7 +480,11 @@ fn catch_2_component_pool_key_mixed_quant_and_topology_split() {
     assert!(use_fused_gate_up_arena(MoeArchKind::Inkling2, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 128, 256));
     assert!(use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Dense(Dtype::BF16), 128, 256));
     assert!(use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::Q4K), 128, 256));
-    assert!(!use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 128, 256));
+    assert!(use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 128, 256));
+    assert!(use_fused_gate_up_arena(MoeArchKind::DeepSeek2, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 128, 256));
+    assert!(!use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 3, 32));
+    assert!(!use_fused_gate_up_arena(MoeArchKind::DeepSeek2, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 3, 32));
+    assert!(!use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::IQ4NL), 128, 256));
     assert!(!use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::Q6K), 3, 256));
 
     let dummy = TmpFile::write("dummy-part", &vec![0u8; 4096]);
@@ -707,11 +711,11 @@ fn partition_tokens_by_slot_cap_power_of_two_and_pool_slots_lt_topk() {
 
 #[test]
 fn lba_sorted_loader_handles_out_of_order_misses_and_coalesced_split_gate_up() {
-    let spec = ComponentSpec::from_format("q8", OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 4, 256).unwrap();
+    let spec = ComponentSpec::from_format("iq4nl", OffloadWeightFormat::Gguf(GgufFormat::IQ4NL), 4, 256).unwrap();
     let e_bytes = spec.raw_expert_bytes;
     let num_experts = 6usize;
     let file_data = fill_pattern(e_bytes * num_experts, 0x73);
-    let tf = TmpFile::write("lba-q8", &file_data);
+    let tf = TmpFile::write("lba-iq4nl", &file_data);
     let pf: Arc<dyn RandomAccessBlob> = Arc::new(PreadFile::open(&tf.0, 0, 0).unwrap());
 
     let mut layers = BTreeMap::new();
@@ -732,7 +736,7 @@ fn lba_sorted_loader_handles_out_of_order_misses_and_coalesced_split_gate_up() {
     for &(ek, slot) in &misses {
         let exp = usize::from(ek.expert);
         let raw = &file_data[exp * e_bytes..(exp + 1) * e_bytes];
-        let (ref_qs, ref_meta) = ref_repack(GgufFormat::Q8_0, raw, spec.rows, spec.cols);
+        let (ref_qs, ref_meta) = ref_repack(GgufFormat::IQ4NL, raw, spec.rows, spec.cols);
         let q0 = slot * spec.arena_qs_expert_bytes;
         let m0 = slot * spec.arena_meta_expert_bytes;
         assert_eq!(&qs_plane[q0..q0 + ref_qs.len()], &ref_qs[..]);
@@ -777,7 +781,7 @@ fn lba_sorted_loader_handles_out_of_order_misses_and_coalesced_split_gate_up() {
     );
     load_split_gate_up_pair(0, 2, &gate_src, &up_src, &mut raw_buf, &mut gq, &mut gm, &mut uq, &mut um).unwrap();
     let off = 2 * fused_stride;
-    let (rgq, rgm) = ref_repack(GgufFormat::Q8_0, &fused_data[off..off + e_bytes], spec.rows, spec.cols);
-    let (ruq, rum) = ref_repack(GgufFormat::Q8_0, &fused_data[off + e_bytes..off + fused_stride], spec.rows, spec.cols);
+    let (rgq, rgm) = ref_repack(GgufFormat::IQ4NL, &fused_data[off..off + e_bytes], spec.rows, spec.cols);
+    let (ruq, rum) = ref_repack(GgufFormat::IQ4NL, &fused_data[off + e_bytes..off + fused_stride], spec.rows, spec.cols);
     assert_eq!((gq, gm, uq, um), (rgq, rgm, ruq, rum));
 }

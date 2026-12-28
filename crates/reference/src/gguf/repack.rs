@@ -1,5 +1,5 @@
-//! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only); Q4_K, Q5_K, Q6_K,
-//! Q1_0 and Q4_0 rows are interleaved in `qs` with no `meta` plane (Q4_K/Q5_K/Q6_K/Q1_0 keep the file's own bytes
+//! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only); Q8_0, Q4_K, Q5_K, Q6_K,
+//! Q1_0 and Q4_0 rows are interleaved in `qs` with no `meta` plane (Q8_0/Q4_K/Q5_K/Q6_K/Q1_0 keep the file's own bytes
 //! verbatim; Q4_0: pair-interleaved, 9 words per two 32-element blocks, or 5 words for an odd trailing block).
 
 use super::pack;
@@ -51,13 +51,6 @@ pub fn repack_into_slices(
     use pack::{pack16_q4, pack_s};
     for blk in raw.chunks_exact(fmt.block_bytes()) {
         match fmt {
-            GgufFormat::Q8_0 => {
-                push_meta(le16(blk));
-                for w in 0..8 {
-                    qs_out[qi + w] = le32(&blk[2 + 4 * w..]);
-                }
-                qi += 8;
-            }
             GgufFormat::Q4K => {
                 // the file's own bytes: the 4 header words, then the 32 quant words as stored
                 // (byte `32c + l` holds elements `64c + l` low and `64c + 32 + l` high), no meta plane
@@ -73,7 +66,7 @@ pub fn repack_into_slices(
                 }
                 qi += 44;
             }
-            GgufFormat::Q6K | GgufFormat::Q1_0 => {
+            GgufFormat::Q6K | GgufFormat::Q1_0 | GgufFormat::Q8_0 => {
                 // Zero-extend each verbatim little-endian u16 in the F16 carrier.
                 let words = blk.len() / 2;
                 for u in 0..words {

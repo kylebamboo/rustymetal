@@ -135,6 +135,6 @@ fn interleaved_weight_binds_one_array_as_qs_and_meta() {
         assert_eq!(p.distinct_planes().len(), 1);
     }
     // a planar format keeps two planes
-    let q6 = GgufWeight::from_blocks(&[0u8; 34], GgufFormat::Q8_0, &[1, 32], Device::Gpu).unwrap();
-    assert_eq!(q6.distinct_planes().len(), 2);
+    let iq4 = GgufWeight::from_blocks(&[0u8; 18], GgufFormat::IQ4NL, &[1, 32], Device::Gpu).unwrap();
+    assert_eq!(iq4.distinct_planes().len(), 2);
 }

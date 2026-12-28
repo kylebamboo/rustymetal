@@ -16,4 +16,5 @@ mod patched_safetensors_cow;
 mod patched_safetensors_export;
 mod q5k_mapped;
 mod q6k_mapped;
+mod q80_mapped;
 mod safetensors_tests;

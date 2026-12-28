@@ -106,8 +106,8 @@ fn split_expert_rows_refuses_what_it_cannot_view() {
     assert!(v[0].try_split_expert_rows(&[4, 4]).is_err(), "a view is not split again");
     let two_d = GgufWeight::from_blocks(&blocks(&mut r, 4), GgufFormat::Q4K, &[4, 256], Device::Gpu).unwrap();
     assert!(two_d.try_split_expert_rows(&[2, 2]).is_err(), "only a [E, N, K] stack");
-    let q8 = GgufWeight::from_blocks(&vec![0u8; 2 * 16 * 34], GgufFormat::Q8_0, &[2, 16, 32], Device::Gpu).unwrap();
-    assert!(q8.try_split_expert_rows(&[8, 8]).is_err(), "a planar format has no row ranges to view");
+    let iq4 = GgufWeight::from_blocks(&vec![0u8; 2 * 16 * 18], GgufFormat::IQ4NL, &[2, 16, 32], Device::Gpu).unwrap();
+    assert!(iq4.try_split_expert_rows(&[8, 8]).is_err(), "a planar format has no row ranges to view");
 }
 
 /// The fused gate/up kernels take one expert stride: a split view (stride 2I) paired with a contiguous weight

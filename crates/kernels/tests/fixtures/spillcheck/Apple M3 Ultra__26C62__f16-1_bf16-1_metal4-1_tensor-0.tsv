@@ -3,7 +3,7 @@
 # gpu=Apple M3 Ultra
 # os_build=26C62
 # caps=f16-1_bf16-1_metal4-1_tensor-0
-# raw_logs=target/spillcheck-make-check/raw-f579a6e1-1.log target/spillcheck-make-check/raw-f579a6e1-2.log sorted_sha256=cbbc098d16b50e5d6836f72f0524185f19318ca7f9653f4c42f8b7450afe4003
+# raw_logs=target/spillcheck-make-check/raw-f579a6e1-1.log target/spillcheck-make-check/raw-f579a6e1-2.log sorted_sha256=cbbc098d16b50e5d6836f72f0524185f19318ca7f9653f4c42f8b7450afe4003; mapped-q80 tree=0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617 target-dev-2/mapped-q80-spillcheck/0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617/raw-1.log target-dev-2/mapped-q80-spillcheck/0c7d79b474b88a8a257fb5ab65a8c6a63ceb2617/raw-2.log sorted_sha256=d68795b1afb1ed21e240e382a195814013b10d31853e5948b6091b9897294769
 t1_attn_add_rms_norm_bf16_bf16	0x10
 t1_attn_add_rms_norm_bf16_f32	0x10
 t1_attn_add_rms_norm_f16_f16	0x10
@@ -654,7 +654,7 @@ t1_moe_gguf_bucket_qmv_act_q6_k_f16	0x11
 t1_moe_gguf_bucket_qmv_act_q6_k_f32	0x11
 t1_moe_gguf_bucket_qmv_act_q8_0_bf16	0x10
 t1_moe_gguf_bucket_qmv_act_q8_0_f16	0x10
-t1_moe_gguf_bucket_qmv_act_q8_0_f32	0x11
+t1_moe_gguf_bucket_qmv_act_q8_0_f32	0x10
 t1_moe_gguf_bucket_qmv_act_tq1_0_bf16	0x10
 t1_moe_gguf_bucket_qmv_act_tq1_0_f16	0x10
 t1_moe_gguf_bucket_qmv_act_tq1_0_f32	0x10

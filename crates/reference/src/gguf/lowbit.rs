@@ -20,6 +20,40 @@ pub(super) fn dequant_q1_0(p: &Planes, k: usize, row: usize, col: usize) -> f32 
     mul(sign, f16_to_f32(p.qs[block] as u16))
 }
 
+#[inline]
+pub(super) fn dequant_q8_0(p: &Planes, k_total: usize, n: usize, kk: usize) -> f32 {
+    // Verbatim 34-byte blocks as 17 zero-extended LE u16 elements per 32 weights:
+    // d[0] (f16), qs[1..17] (32 i8).
+    let b = n * GgufFormat::Q8_0.qs_per_row(k_total) + 17 * (kk / 32);
+    let kb = kk % 32;
+    let d = f16_to_f32(p.qs[b] as u16);
+    let q = ((p.qs[b + 1 + kb / 2] >> (8 * (kb % 2))) as u8 as i8) as f32;
+    mul(d, q)
+}
+
+#[inline]
+pub(super) fn dequant_q6_k(p: &Planes, k_total: usize, n: usize, kk: usize) -> f32 {
+    // Verbatim 210-byte super-blocks as 105 zero-extended LE u16 elements per 256 weights:
+    // ql[0..64] (128 B), qh[64..96] (64 B), scales[96..104] (16 i8), d[104] (f16).
+    let b = n * GgufFormat::Q6K.qs_per_row(k_total) + 105 * (kk / 256);
+    let kb = kk % 256;
+    let h = kb / 128;
+    let t = (kb % 128) / 32;
+    let l = kb % 32;
+    let ql_byte_idx = 64 * h + 32 * (t & 1) + l;
+    let ql_byte = (p.qs[b + ql_byte_idx / 2] >> (8 * (ql_byte_idx % 2))) & 0xff;
+    let lo4 = (ql_byte >> (4 * (t / 2))) & 0xf;
+    let qh_byte_idx = 32 * h + l;
+    let qh_byte = (p.qs[b + 64 + qh_byte_idx / 2] >> (8 * (qh_byte_idx % 2))) & 0xff;
+    let hi2 = (qh_byte >> (2 * t)) & 3;
+    let q = lo4 | (hi2 << 4);
+    let s = kb / 16;
+    let sc_byte = (p.qs[b + 96 + s / 2] >> (8 * (s % 2))) & 0xff;
+    let sc = (sc_byte as u8 as i8) as f32;
+    let d = f16_to_f32(p.qs[b + 104] as u16);
+    mul(mul(d, sc), (q as i32 - 32) as f32)
+}
+
 pub(super) fn repack_q2_0(blk: &[u8], out: &mut [u32]) -> u32 {
     for (w, o) in out[..4].iter_mut().enumerate() {
         *o = u32::from_le_bytes([blk[2 + 4 * w], blk[3 + 4 * w], blk[4 + 4 * w], blk[5 + 4 * w]]);

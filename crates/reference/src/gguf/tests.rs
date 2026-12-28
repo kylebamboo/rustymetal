@@ -104,7 +104,8 @@ fn k_of_qs_row_rejects_malformed_widths() {
     assert_eq!(GgufFormat::Q4K.k_of_qs_row(35), None, "not a whole super-block");
     assert_eq!(GgufFormat::Q4K.k_of_qs_row(32), None, "a planar K / 8 plane of one block");
     assert_eq!(GgufFormat::Q4K.k_of_qs_row(72), Some(512));
-    assert_eq!(GgufFormat::Q8_0.k_of_qs_row(8), Some(32));
+    assert_eq!(GgufFormat::Q8_0.k_of_qs_row(8), None, "a planar K / 4 plane of one block");
+    assert_eq!(GgufFormat::Q8_0.k_of_qs_row(17), Some(32));
     assert_eq!(GgufFormat::Q8_0.k_of_qs_row(usize::MAX), None);
 }
 
@@ -211,7 +212,7 @@ fn verbatim_qs_is_the_files_bytes() {
         }
     }
 
-    for (fmt, block_words) in [(GgufFormat::Q6K, 105), (GgufFormat::Q1_0, 9)] {
+    for (fmt, block_words) in [(GgufFormat::Q6K, 105), (GgufFormat::Q1_0, 9), (GgufFormat::Q8_0, 17)] {
         let k = fmt.block_elems() * 2;
         let raw: Vec<u8> = (0..6 * fmt.block_bytes()).map(|i| (i * 53 + 7) as u8).collect();
         let p = repack(fmt, &raw, 3, k).unwrap();
@@ -226,7 +227,7 @@ fn verbatim_qs_is_the_files_bytes() {
     }
 
     for f in GgufFormat::ALL {
-        let raw16 = matches!(f, GgufFormat::Q6K | GgufFormat::Q1_0);
+        let raw16 = matches!(f, GgufFormat::Q8_0 | GgufFormat::Q6K | GgufFormat::Q1_0);
         assert_eq!(f.verbatim(), raw16 || matches!(f, GgufFormat::Q4K | GgufFormat::Q5K), "{f:?}");
         assert!(!f.verbatim() || f.interleaved());
         assert_eq!(f.qs_dtype(), if raw16 { Dtype::F16 } else { Dtype::U32 }, "{f:?}");

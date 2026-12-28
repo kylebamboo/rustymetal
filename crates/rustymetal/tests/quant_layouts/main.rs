@@ -11,6 +11,7 @@ mod q40_layout;
 mod q4k_expert_views;
 mod q4k_fast_golden;
 mod q4k_layout;
+mod q80_layout;
 mod qmatmul_t;
 mod quant_layout;
 mod robustness;

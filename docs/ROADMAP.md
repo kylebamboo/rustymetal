@@ -168,10 +168,10 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
 
 - **HF → GGUF export for encoders** — landed: `bert`, `roberta` (incl. `xlm-roberta`), `nomic-bert`, `eurobert`, `jina-bert-v2`, `t5encoder` and `gemma-embedding` export from Hugging Face or SentenceTransformers directories (`modules.json`, `1_Pooling`, `2_Dense`..`4_Dense`, `Normalize`; `hf_to_gguf/{encoder,encoder_st,encoder_tensors}.rs`, 0-ULP `to_bits()` parity tests in `tests/hf_convert/hf_to_gguf_encoder{,_ext}.rs`), item 4 below.
 - **MTP polish & batched DeepSeek2 / Glm5Next verify** — landed: `--mtp-min-accept` / `mtp_min_accept`, the `rustymetal:mtp_avg_accept_len` / `rustymetal:model_mtp_avg_accept_len` gauges, and ragged `B >= 2` verify. Item 5 below.
-- **Memory & mapped weights:** Eligible Q5_K tensors map in place using the 176-byte verbatim
-  `U32` layout, which also enables Class 1 SSD offload. Q6_K maps in place with its 210-byte
-  verbatim layout. Per-buffer mmap windows allow tensors beyond the old 16 GiB view cap.
-  `KvCache::shrink_to_fit` and `shrink_to` also ship.
+- **Memory & mapped weights:** Eligible Q8_0 tensors map in place with a 34-byte verbatim layout on
+  the `F16` raw-bit carrier. Q5_K maps using the 176-byte verbatim `U32` layout. Both support Class 1
+  SSD offload. Q6_K maps in place with its 210-byte verbatim layout. Per-buffer mmap windows allow
+  tensors beyond the old 16 GiB view cap. `KvCache::shrink_to_fit` and `shrink_to` also ship.
   [Mapped weights](MAPPED_WEIGHTS.md) · [Q5_K decode](fp-contract/quant.md#t1-dense-q5_k-decode) ·
   [KV compaction](COMPACTION.md)
 
@@ -206,8 +206,8 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
    - **Low, only after the matrix: indirect command buffers and a quantised latent cache** (`--kv-quant` is refused for MLA; the MLA kernel is not bandwidth-limited yet).
 8. **Models not done:**
    - **Mistral Small 4 clean run on a 96 GB machine** (high, blocks its benchmark row). With
-     windowed mappings, eligible Q4_K, Q5_K, and Q6_K tensors map in place. Q8_0 tensors still
-     require repacking. The 25.7 of 72.6 GB figure is the old single-buffer measurement.
+     windowed mappings, eligible Q4_K, Q5_K, Q6_K, and Q8_0 tensors map in place.
+     The 25.7 of 72.6 GB figure is the old single-buffer measurement.
    - **Laguna-S-2.1 (117.6B)** (medium): needs an exclusive machine to validate.
    - **NemoChonk / Mistral 5** (low): T2 exact forward, T1 fast paths for GDP-3, fused GGUF routed-expert ClampedReLU2 and FP32 DSA decode, streaming `hf_to_gguf`, inline (`blk.{layers}`) and external `--mtp-model` sidecar MTP (REAP-safe loader, `0-ULP` speculative decode, `mtp_nemochonk` slot persistence), Pixtral `--mmproj` vision, SSD MoE pre-mixer `pread` overlap, `TurnRewindRing`, and the `nemochonk` sampling preset are on main ([FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md)). Still open: a real-checkpoint stability check before a benchmark row. LoRA, WSP, residual steering and `excise_model` stay refused.
    - **LFM2 follow-ups** (low): the Pythonic tool-call family (`ToolFamily::Lfm2`, `serve/tools/lfm2.rs`) has landed; still open: a real dense `lfm2` run, LFM3 and the sliding-window and decision-head variants (refused).

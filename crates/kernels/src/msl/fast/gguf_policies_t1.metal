@@ -21,6 +21,7 @@ constant float T1_IQ4NL[16] = {
 };
 
 struct T1GgufQ6K;
+struct T1GgufQ8_0;
 
 static inline uint t1_q6k_u32(device const ushort* p) {
     return as_type<uint>(ushort2(*reinterpret_cast<device const packed_ushort2*>(p)));
@@ -37,7 +38,7 @@ static inline uint t1_q6k_pack4_hi(uint q, uint sh) {
          | (((q >> (24u + sh)) & 3u) << 6);
 }
 
-// Default 4-byte-word reader for QS; specialised for 2-byte-aligned verbatim Q6_K (`T1GgufQ6K`).
+// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q6_K and Q8_0.
 template <typename F>
 struct T1QRead {
     static inline uint word(device const uint* QS, ulong qbase, uint j) {
@@ -57,8 +58,7 @@ struct T1QRead {
     }
 };
 
-template <>
-struct T1QRead<T1GgufQ6K> {
+struct T1QReadU16 {
     static inline uint word(device const uint* QS, ulong qbase, uint j) {
         return t1_q6k_u32((device const ushort*)QS + qbase + ulong(j) * 2ul);
     }
@@ -77,6 +77,18 @@ struct T1QRead<T1GgufQ6K> {
         }
     }
 };
+#define T1_QREAD_U16(F)                                                                            \
+    template <> struct T1QRead<F> {                                                                \
+        static inline uint word(device const uint* QS, ulong qbase, uint j) {                      \
+            return T1QReadU16::word(QS, qbase, j);                                                 \
+        }                                                                                          \
+        template <uint W_PER_SEG>                                                                  \
+        static inline void seg_words(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) { \
+            T1QReadU16::seg_words<W_PER_SEG>(QS, qbase, out);                                      \
+        }                                                                                          \
+    };
+T1_QREAD_U16(T1GgufQ6K)
+T1_QREAD_U16(T1GgufQ8_0)
 
 template <typename F, uint W_PER_SEG>
 static inline void t1_load_seg_words_shared(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) {
@@ -138,8 +150,8 @@ struct T1GgufQ8_0 {
     typedef T1GgufAB Meta;
     T1_GG_SEG_SAME
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        device const ushort* d = (device const ushort*)M;
-        return Meta{float(as_type<half>(d[ulong(col) * (K / 32u) + k / 32u])), 0.0f};
+        device const ushort* M16 = (device const ushort*)M;
+        return Meta{float(as_type<half>(M16[(col * (K >> 5) + (k >> 5)) * 17ul])), 0.0f};
     }
     T1_GG_SB_DEFAULT
     static inline float raw(uint w, uint e, Meta) {
@@ -208,6 +220,12 @@ struct T1GgufQ4K {
 template <typename F>
 struct T1QL {
     static inline ulong at(ulong col, uint k, uint K) { return col * (K / F::PER) + k / F::PER; }
+};
+template <>
+struct T1QL<T1GgufQ8_0> {
+    static inline ulong at(ulong col, uint k, uint K) {
+        return (col * (K >> 5) + (k >> 5)) * 17ul + 1ul + ((k & 31u) >> 1);
+    }
 };
 template <>
 struct T1QL<T1GgufQ4K> {
@@ -349,7 +367,7 @@ struct T1GgufIQ4NL {
     typedef T1GgufAB Meta;
     T1_GG_SEG_SAME
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        return T1GgufQ8_0::seg(M, col, k, K);
+        return Meta{float(as_type<half>(((device const ushort*)M)[col * (K / 32u) + k / 32u])), 0.0f};
     }
     T1_GG_SB_DEFAULT
     static inline float raw(uint w, uint e, Meta) {

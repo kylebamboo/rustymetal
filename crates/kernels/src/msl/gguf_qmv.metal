@@ -15,62 +15,28 @@ struct RxQmvSlotsSmem {
 static inline float rx_gguf_seg_q8_0(threadgroup const float* xs, device const uint* QS,
                                      device const uint* MT, uint K, uint c0, uint col,
                                      uint k0, uint len, float acc) {
-    if (len == 256u && (k0 & 255u) == 0u && (K & 255u) == 0u) {
-        const ulong row_b = ulong(c0 + col) * (K >> 8) + (k0 >> 8);
-        const packed_uint4 d4 = *(device const packed_uint4*)(MT + row_b * 4u);
-        device const packed_uint4* qp = (device const packed_uint4*)(QS + row_b * 64u);
-        _Pragma("unroll") for (uint u4 = 0u; u4 < 4u; ++u4) {
-            const packed_uint4 q0 = qp[u4 * 4u];
-            const packed_uint4 q1 = qp[u4 * 4u + 1u];
-            const packed_uint4 q2 = qp[u4 * 4u + 2u];
-            const packed_uint4 q3 = qp[u4 * 4u + 3u];
-            const uint dp = d4[u4];
-            const RxGgufAB dm0{rx_gg_half(dp), 0.0f}, dm1{rx_gg_half(dp >> 16), 0.0f};
-            const uint w0[8] = {q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]};
-            const uint w1[8] = {q2[0], q2[1], q2[2], q2[3], q3[0], q3[1], q3[2], q3[3]};
+    if ((len == 256u || len == 128u) && (k0 & 31u) == 0u && (K & 31u) == 0u) {
+        device const ushort* bp = (device const ushort*)QS + (ulong(c0 + col) * (K >> 5) + (k0 >> 5)) * 17ul;
+        const uint n_blks = len >> 5;
+        for (uint b = 0u; b < n_blks; ++b) {
+            device const ushort* p = bp + b * 17u;
+            const RxGgufAB dm{float(as_type<half>(p[0])), 0.0f};
+            const packed_ushort4 q0 = *(device const packed_ushort4*)(p + 1u);
+            const packed_ushort4 q1 = *(device const packed_ushort4*)(p + 5u);
+            const packed_ushort4 q2 = *(device const packed_ushort4*)(p + 9u);
+            const packed_ushort4 q3 = *(device const packed_ushort4*)(p + 13u);
+            const uint w[8] = {
+                uint(q0[0]) | (uint(q0[1]) << 16), uint(q0[2]) | (uint(q0[3]) << 16),
+                uint(q1[0]) | (uint(q1[1]) << 16), uint(q1[2]) | (uint(q1[3]) << 16),
+                uint(q2[0]) | (uint(q2[1]) << 16), uint(q2[2]) | (uint(q2[3]) << 16),
+                uint(q3[0]) | (uint(q3[1]) << 16), uint(q3[2]) | (uint(q3[3]) << 16),
+            };
             _Pragma("unroll") for (uint j = 0u; j < 8u; ++j) {
-                const float4 xv = *(threadgroup const float4*)&xs[u4 * 64u + j * 4u];
-                acc = fma(xv.x, RxGgufQ8_0::deq(w0[j], 0u, dm0), acc);
-                acc = fma(xv.y, RxGgufQ8_0::deq(w0[j], 1u, dm0), acc);
-                acc = fma(xv.z, RxGgufQ8_0::deq(w0[j], 2u, dm0), acc);
-                acc = fma(xv.w, RxGgufQ8_0::deq(w0[j], 3u, dm0), acc);
-            }
-            _Pragma("unroll") for (uint j = 0u; j < 8u; ++j) {
-                const float4 xv = *(threadgroup const float4*)&xs[u4 * 64u + 32u + j * 4u];
-                acc = fma(xv.x, RxGgufQ8_0::deq(w1[j], 0u, dm1), acc);
-                acc = fma(xv.y, RxGgufQ8_0::deq(w1[j], 1u, dm1), acc);
-                acc = fma(xv.z, RxGgufQ8_0::deq(w1[j], 2u, dm1), acc);
-                acc = fma(xv.w, RxGgufQ8_0::deq(w1[j], 3u, dm1), acc);
-            }
-        }
-        return acc;
-    }
-    if (len == 128u && (k0 & 127u) == 0u && (K & 127u) == 0u) {
-        const ulong row_h = ulong(c0 + col) * (K >> 7) + (k0 >> 7);
-        const packed_uint2 d2 = *(device const packed_uint2*)(MT + row_h * 2u);
-        device const packed_uint4* qp = (device const packed_uint4*)(QS + row_h * 32u);
-        _Pragma("unroll") for (uint u4 = 0u; u4 < 2u; ++u4) {
-            const packed_uint4 q0 = qp[u4 * 4u];
-            const packed_uint4 q1 = qp[u4 * 4u + 1u];
-            const packed_uint4 q2 = qp[u4 * 4u + 2u];
-            const packed_uint4 q3 = qp[u4 * 4u + 3u];
-            const uint dp = d2[u4];
-            const RxGgufAB dm0{rx_gg_half(dp), 0.0f}, dm1{rx_gg_half(dp >> 16), 0.0f};
-            const uint w0[8] = {q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]};
-            const uint w1[8] = {q2[0], q2[1], q2[2], q2[3], q3[0], q3[1], q3[2], q3[3]};
-            _Pragma("unroll") for (uint j = 0u; j < 8u; ++j) {
-                const float4 xv = *(threadgroup const float4*)&xs[u4 * 64u + j * 4u];
-                acc = fma(xv.x, RxGgufQ8_0::deq(w0[j], 0u, dm0), acc);
-                acc = fma(xv.y, RxGgufQ8_0::deq(w0[j], 1u, dm0), acc);
-                acc = fma(xv.z, RxGgufQ8_0::deq(w0[j], 2u, dm0), acc);
-                acc = fma(xv.w, RxGgufQ8_0::deq(w0[j], 3u, dm0), acc);
-            }
-            _Pragma("unroll") for (uint j = 0u; j < 8u; ++j) {
-                const float4 xv = *(threadgroup const float4*)&xs[u4 * 64u + 32u + j * 4u];
-                acc = fma(xv.x, RxGgufQ8_0::deq(w1[j], 0u, dm1), acc);
-                acc = fma(xv.y, RxGgufQ8_0::deq(w1[j], 1u, dm1), acc);
-                acc = fma(xv.z, RxGgufQ8_0::deq(w1[j], 2u, dm1), acc);
-                acc = fma(xv.w, RxGgufQ8_0::deq(w1[j], 3u, dm1), acc);
+                const float4 xv = *(threadgroup const float4*)&xs[b * 32u + j * 4u];
+                acc = fma(xv.x, RxGgufQ8_0::deq(w[j], 0u, dm), acc);
+                acc = fma(xv.y, RxGgufQ8_0::deq(w[j], 1u, dm), acc);
+                acc = fma(xv.z, RxGgufQ8_0::deq(w[j], 2u, dm), acc);
+                acc = fma(xv.w, RxGgufQ8_0::deq(w[j], 3u, dm), acc);
             }
         }
         return acc;
