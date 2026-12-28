@@ -16,7 +16,7 @@ name = "rustymetal_capi"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-rustymetal = { path = "../rustymetal", version = "0.5.2" }
+rustymetal = { path = "../rustymetal", version = "0.5.3" }
 
 [lints]
 workspace = true

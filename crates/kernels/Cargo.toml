@@ -15,8 +15,8 @@ categories.workspace = true
 name = "kernels"
 
 [dependencies]
-metal = { package = "rustymetal-metal", path = "../metal", version = "0.5.2" }
-reference = { package = "rustymetal-reference", path = "../reference", version = "0.5.2" }
+metal = { package = "rustymetal-metal", path = "../metal", version = "0.5.3" }
+reference = { package = "rustymetal-reference", path = "../reference", version = "0.5.3" }
 
 [lints]
 workspace = true

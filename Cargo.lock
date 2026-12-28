@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "policy"
-version = "0.5.2"
+version = "0.5.3"
 
 [[package]]
 name = "rustymetal"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "rustymetal-kernels",
  "rustymetal-metal",
@@ -17,14 +17,14 @@ dependencies = [
 
 [[package]]
 name = "rustymetal-capi"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "rustymetal",
 ]
 
 [[package]]
 name = "rustymetal-kernels"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "rustymetal-metal",
  "rustymetal-reference",
@@ -32,8 +32,8 @@ dependencies = [
 
 [[package]]
 name = "rustymetal-metal"
-version = "0.5.2"
+version = "0.5.3"
 
 [[package]]
 name = "rustymetal-reference"
-version = "0.5.2"
+version = "0.5.3"
