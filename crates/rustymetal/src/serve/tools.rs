@@ -487,18 +487,26 @@ pub fn apply_tools_to_messages(
             // Kimi's result header names the call by the id the prompt gave it
             let sent = raw_item.and_then(|it| it.get("tool_call_id")).and_then(Json::as_str);
             let call_id = sent.and_then(|id| kimi_ids.iter().find(|(k, _)| *k == id).map(|(_, v)| v.as_str()).or(id.starts_with("functions.").then_some(id)));
-            let (role, content) = format::render_result(family, name, call_id, &m.content);
+            let error_header = if raw_item.and_then(|it| it.get("is_error")).and_then(Json::as_bool) == Some(true) {
+                "Tool execution failed.\n"
+            } else {
+                ""
+            };
+            let render = |body: &str| {
+                format::render_result(family, name, call_id, &format!("{error_header}{body}"))
+            };
+            let (role, content) = render(&m.content);
             let mut patched = m.clone();
             patched.role = role.into();
             patched.cache_prefix_bytes = m.cache_prefix_bytes.map(|at| {
-                if at >= m.content.len() {
+                if at != 0 && at >= m.content.len() {
                     return content.len();
                 }
                 let Some(prefix) = m.content.get(..at) else { return 0 };
                 // ASCII letters are unchanged in each tool-result escaping scheme.
                 // The first differing byte locates the end of the wrapped prefix.
-                let (_, a) = format::render_result(family, name, call_id, &format!("{prefix}A"));
-                let (_, b) = format::render_result(family, name, call_id, &format!("{prefix}B"));
+                let (_, a) = render(&format!("{prefix}A"));
+                let (_, b) = render(&format!("{prefix}B"));
                 a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count()
             });
             patched.content = content;

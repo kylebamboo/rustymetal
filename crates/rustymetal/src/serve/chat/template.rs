@@ -136,13 +136,16 @@ fn push_msg_content(
     let base = ids.len();
     let full = encode_body(tok, &m.content)?;
     match m.cache_prefix_bytes {
+        Some(0) => {
+            *cache_tok_len = Some(base);
+            ids.extend(full);
+            Ok(false)
+        }
         Some(bp) if bp > 0 && bp < m.content.len() && m.content.is_char_boundary(bp) => {
             let pref = encode_body(tok, &m.content[..bp])?;
             let lcp = full.iter().zip(&pref).take_while(|(a, b)| a == b).count();
             ids.extend(full);
-            if lcp > 0 {
-                *cache_tok_len = Some(base + lcp);
-            }
+            *cache_tok_len = Some(base + lcp);
             Ok(false)
         }
         Some(bp) if bp > 0 => {

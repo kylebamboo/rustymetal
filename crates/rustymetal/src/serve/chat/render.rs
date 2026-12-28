@@ -237,9 +237,9 @@ impl ChatRenderConfig {
 
         let Some(tmpl) = chosen_tmpl.filter(|_| self.use_jinja) else {
             let clean = tags.map(|tags| tags.strip_messages(raw_messages));
-            return self.reasoning.encode_builtin(if tags.is_some() { ReasoningCachePolicy::Off } else { self.reasoning_policy }, tok, clean.as_deref().unwrap_or(raw_messages), root.get("messages"),
+            return self.reasoning.encode_builtin(self.reasoning_policy, tok, clean.as_deref().unwrap_or(raw_messages), root.get("messages"),
                 BuiltinHistory::new(if active_tools { tool_defs } else { &[] }, tool_choice, family,
-                    self.is_qwen4, disable_thinking, effort_word(root)));
+                    self.is_qwen4, disable_thinking, effort_word(root)), tags.map(|tags| tags.first_media(raw_messages)));
         };
 
         let raw_json_msgs = match root.get("messages").and_then(Json::as_array) {
@@ -326,9 +326,9 @@ impl ChatRenderConfig {
 
         let Some(tmpl) = chosen_tmpl.filter(|_| self.use_jinja) else {
             let clean = tags.map(|tags| tags.strip_messages(parsed_msgs));
-            return self.reasoning.encode_builtin(if tags.is_some() { ReasoningCachePolicy::Off } else { self.reasoning_policy }, tok, clean.as_deref().unwrap_or(parsed_msgs), Some(extras),
+            return self.reasoning.encode_builtin(self.reasoning_policy, tok, clean.as_deref().unwrap_or(parsed_msgs), Some(extras),
                 BuiltinHistory::new(if active_tools { tool_defs } else { &[] }, tool_choice, family,
-                    self.is_qwen4, disable_thinking, effort_word(root)));
+                    self.is_qwen4, disable_thinking, effort_word(root)), tags.map(|tags| tags.first_media(parsed_msgs)));
         };
 
         let (json_msgs, flat_msgs) = anthropic_to_openai_messages(root)?;
@@ -375,31 +375,41 @@ impl ChatRenderConfig {
         let has_tools = tools_val.is_some();
         let base_ctx = self.build_base_context(tok, tools_val, req_root, disable_thinking, harmony, nemotron)?;
         let tool_template = self.tool_use_template.as_ref().is_some_and(|tools| std::ptr::eq(tools, tmpl));
-        let policy = if tags.is_some() { ReasoningCachePolicy::Off } else { self.reasoning.resolve(self.reasoning_policy, tool_template, tmpl, &base_ctx) };
-        let canon = |parse_args: bool| {
+        let policy = self.reasoning.resolve(self.reasoning_policy, tool_template, tmpl, &base_ctx);
+        let canon = |parse_args| {
             let (mut msgs, had_strings) = canonicalize_messages(raw_json_msgs, parse_args);
+            let mut tagged = tags.filter(|t| t.needs_render_check()).map(|_| msgs.clone());
+            let cutoff = tags.map_or(msgs.len(), |tags| tags.strip_values(&mut msgs));
             if harmony {
                 super::harmony_effort::fix_messages(&mut msgs);
+                if let Some(tagged) = &mut tagged {
+                    super::harmony_effort::fix_messages(tagged);
+                }
             }
             if policy != ReasoningCachePolicy::Off {
-                self.reasoning.fill_history(tok, tmpl, &base_ctx, &mut msgs);
+                self.reasoning.fill_history(tok, tmpl, &base_ctx, &mut msgs[..cutoff]);
             }
-            (msgs, had_strings)
+            if let Some(tagged) = &mut tagged {
+                tagged[..cutoff].clone_from_slice(&msgs[..cutoff]);
+            }
+            (msgs, tagged, had_strings)
         };
-        let (canon_parsed, had_arg_strings) = canon(true);
-
-        let (mut rendered, used_parse_args) =
-            match render_with_msgs(tmpl, &base_ctx, &canon_parsed, true) {
-                Ok(s) => (s, true),
+        let (parsed, tagged, had_arg_strings) = canon(true);
+        let (mut rendered, canon_for_prefixes, tagged, used_parse_args) =
+            match render_with_msgs(tmpl, &base_ctx, &parsed, true) {
+                Ok(s) => (s, parsed, tagged, true),
                 Err(first_err) if had_arg_strings => {
-                    let (canon_raw, _) = canon(false);
-                    match render_with_msgs(tmpl, &base_ctx, &canon_raw, true) {
-                        Ok(s) => (s, false),
+                    let (raw, tagged, _) = canon(false);
+                    match render_with_msgs(tmpl, &base_ctx, &raw, true) {
+                        Ok(s) => (s, raw, tagged, false),
                         Err(_) => return Err(first_err),
                     }
                 }
                 Err(e) => return Err(e),
             };
+        if let Some((tags, tagged)) = tags.zip(tagged) {
+            tags.check_render(&rendered, render_with_msgs(tmpl, &base_ctx, &tagged, true))?;
+        }
         let req_explicit_rs = req_root
             .and_then(|r| r.get("chat_template_kwargs"))
             .and_then(|k| k.get("reasoning_strength"))
@@ -415,14 +425,7 @@ impl ChatRenderConfig {
             rendered.push_str(" to=user<|message|>");
         }
 
-        if let Some(tags) = tags {
-            tags.validate(&rendered)?;
-            rendered = tags.strip(&rendered);
-        }
-        let encode = |text: &str| match tags {
-            Some(tags) => encode_rendered_cached(tok, &tags.strip(text)),
-            None => encode_rendered_cached(tok, text),
-        };
+        let clean_flat = tags.map(|t| t.strip_messages(flat_msgs));
         let tokens = encode_rendered_cached(tok, &rendered)?;
         if tokens.is_empty() {
             return Err(Error::InvalidArgument(
@@ -430,77 +433,21 @@ impl ChatRenderConfig {
             ));
         }
 
-        let canon_for_prefixes = if used_parse_args {
-            canon_parsed
-        } else {
-            canon(false).0
-        };
-
-        let leading_sys = flat_msgs
-            .iter()
-            .take_while(|m| m.role == "system" || m.role == "developer")
-            .count();
-        let mut system_prefix_len = 0usize;
-        if leading_sys > 0 && leading_sys < canon_for_prefixes.len() {
-            if let Ok(sys_str) =
-                render_with_msgs(tmpl, &base_ctx, &canon_for_prefixes[..leading_sys], false)
-                && !sys_str.is_empty()
-                && let Ok(sys_toks) = encode(&sys_str)
-            {
-                system_prefix_len = token_lcp(&tokens, &sys_toks);
-            }
-        } else if leading_sys == 0
-            && let Ok(empty_str) = render_with_msgs(tmpl, &base_ctx, &[], false)
-            && !empty_str.is_empty()
-            && let Ok(empty_toks) = encode(&empty_str)
-        {
-            system_prefix_len = token_lcp(&tokens, &empty_toks);
-        }
-        if system_prefix_len >= tokens.len() {
-            system_prefix_len = 0;
-        }
-
-        let mut cache_control_prefix_len = None;
-        if let Some((cc_idx, bp)) = flat_msgs
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, m)| m.cache_prefix_bytes.map(|b| (i, b)))
-            && cc_idx < canon_for_prefixes.len()
-        {
-            let mut sub = canon_for_prefixes[..=cc_idx].to_vec();
-            let full_content = &flat_msgs[cc_idx].content;
-            if bp > 0 && bp < full_content.len() && full_content.is_char_boundary(bp) {
-                sub[cc_idx] = replace_msg_content(&sub[cc_idx], &full_content[..bp]);
-            }
-            if let Ok(cc_str) = render_with_msgs(tmpl, &base_ctx, &sub, false)
-                && !cc_str.is_empty()
-                && let Ok(cc_toks) = encode(&cc_str)
-            {
-                let lcp = token_lcp(&tokens, &cc_toks);
-                if lcp > 0 && lcp < tokens.len() {
-                    cache_control_prefix_len = Some(lcp);
-                }
-            }
-        }
-
+        let (system_prefix_len, cache_control_prefix_len, tools_prefix_start) =
+            super::canonicalize::render_prefixes(tok, tmpl, &base_ctx, &canon_for_prefixes,
+                clean_flat.as_deref().unwrap_or(flat_msgs), &tokens, has_tools);
         let protocol = detect_rendered_protocol(tok, &rendered, disable_thinking, tmpl.mentions_bracket_think());
-        let tools_prefix_start = if has_tools {
-            let mut without_tools = base_ctx.clone();
-            without_tools.insert("tools".into(), Value::None);
-            render_with_msgs(tmpl, &without_tools, &canon_for_prefixes, true)
-                .ok().and_then(|text| encode(&text).ok())
-                .map(|without| token_lcp(&tokens, &without))
-        } else {
-            None
-        };
         let family = ToolFamily::detect(tok, self.is_qwen4);
         let polyfilled = !has_tools && self.needs_tool_polyfill() && family != ToolFamily::DeepSeek;
         let inline_tools = (family == ToolFamily::Lfm2 || polyfilled)
             .then(|| (family, req_root.map_or(0, super::history_call_count)));
-        let reasoning_turn = self.reasoning.plan(
-            policy, tok, tmpl, base_ctx, canon_for_prefixes, &tokens, !used_parse_args, inline_tools,
-        );
+        let reasoning_turn = if tags.is_none() {
+            self.reasoning.plan(
+                policy, tok, tmpl, base_ctx, canon_for_prefixes, &tokens, !used_parse_args, inline_tools,
+            )
+        } else {
+            None
+        };
         Ok(EncodedChat {
             reasoning_turn,
             tools_prefix_start,
@@ -646,22 +593,6 @@ pub fn encode_cli_chat_prompt(
     let base_ctx = cfg.build_base_context(tok, None, None, false, cfg.default_harmony, cfg.default_nemotron)?;
     let rendered = render_with_msgs(tmpl, &base_ctx, &msgs, true)?;
     Ok(Some(tok.encode_rendered_chat(&crate::vision::expand_media_marker(tok, &rendered))?))
-}
-
-fn token_lcp(a: &[u32], b: &[u32]) -> usize {
-    reasoning_cache::rewind_anchor(a, b)
-}
-
-fn replace_msg_content(msg: &Value, new_content: &str) -> Value {
-    let Value::Map(mut entries) = msg.clone() else {
-        return msg.clone();
-    };
-    if let Some((_, v)) = entries.iter_mut().find(|(k, _)| k == "content") {
-        *v = Value::Str(new_content.to_string());
-    } else {
-        entries.push(("content".into(), Value::Str(new_content.to_string())));
-    }
-    Value::Map(entries)
 }
 
 /// The request's `reasoning_effort` word (a top-level field or a template kwarg).

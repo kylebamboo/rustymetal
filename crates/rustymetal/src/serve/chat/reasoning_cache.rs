@@ -142,7 +142,7 @@ pub(in crate::serve) fn visible_hash(
     crate::sha256::sha256(visible.to_canonical_sorted_string().as_bytes())
 }
 
-pub(super) fn rewind_anchor(live_prompt: &[u32], empty_historical_turn: &[u32]) -> usize {
+pub(in crate::serve::chat) fn rewind_anchor(live_prompt: &[u32], empty_historical_turn: &[u32]) -> usize {
     live_prompt
         .iter()
         .zip(empty_historical_turn)
@@ -150,7 +150,7 @@ pub(super) fn rewind_anchor(live_prompt: &[u32], empty_historical_turn: &[u32]) 
         .count()
 }
 
-pub(super) fn render_with_msgs(
+pub(in crate::serve::chat) fn render_with_msgs(
     tmpl: &ChatTemplate,
     base: &HashMap<String, Value>,
     msgs: &[Value],

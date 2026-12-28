@@ -25,9 +25,11 @@ Each request admits up to 4 clips and each clip produces up to 1500 projector
 tokens. Responses and Messages check projector presence, the request-wide clip
 count, and a 24 MiB aggregate WAV limit before base64 decoding. Inherited and
 repeated clips each count toward these limits. Media markers in Jinja output
-must occur exactly once in rendered clip order before tokenization. Replay
-preserves bytes and media identity after projector-cache eviction, including
-when the current input is text only. Chat Completions checks projector presence
+must occur exactly once in rendered clip order before tokenization. The tagged
+render must reproduce the ordinary render after the tags are removed. Replay
+preserves the original WAV bytes and content digest, including when the current
+input is text only. Eviction of an unheld handle lookup can assign a new numeric
+handle to the same digest; live KV rows keep their handle lookup pinned. Chat Completions checks projector presence
 before decoding audio in each message and checks the clip cap before decoding each
 part. The WAV parser scans for decoded length and rejects
 payloads above 16 MiB before reserving the base64 output buffer. Generation checks
@@ -44,6 +46,11 @@ bit-identical to `--context-shift` off. The mixed-media Exact serving fixture ch
 bitwise pre-sampling logits and selected token IDs against direct CPU and GPU
 forward with matching call boundaries. It exercises JSON on Chat Completions,
 Responses, and Messages and SSE on Responses and Messages through the router.
+Slice 2 also checks cold Responses continuation after projector eviction and Messages
+tool-output audio with nested and enclosing cache breakpoints in both renderers.
+The cached cases check the expanded prefix and reused rows for a byte-identical WAV alias
+and an equal-length changed WAV. Their direct CPU and GPU calls use the same prefill
+and decode boundaries as serving.
 [HTTP input formats](SERVE_REFERENCE.md#image-and-audio-input---mmproj)
 
 ---

@@ -2,6 +2,7 @@
 
 use super::super::{audio_parts, chat::ChatMessage, responses};
 use crate::json::Json;
+use crate::tokenizer::jinja::Value;
 use crate::{Error, Result};
 
 pub(in crate::serve) fn message_leaves(
@@ -14,6 +15,33 @@ pub(in crate::serve) fn message_leaves(
         .filter(move |p| anthropic && super::ptype(p) == "tool_result")
         .flat_map(audio_parts::content_parts)
         .chain(blocks)
+}
+
+fn is_image(part: &Json, anthropic: bool) -> bool {
+    if anthropic {
+        super::ptype(part) == "image"
+    } else {
+        matches!(super::ptype(part), "image_url" | "input_image")
+    }
+}
+
+pub(in crate::serve) fn image_count<'a>(
+    leaves: impl Iterator<Item = &'a Json>,
+    anthropic: bool,
+) -> usize {
+    leaves.filter(|p| is_image(p, anthropic))
+        .take(super::MAX_IMAGES_PER_REQUEST + 1)
+        .count()
+}
+
+pub(in crate::serve) fn check_image_count(count: usize) -> std::result::Result<(), audio_parts::HttpErr> {
+    use super::MAX_IMAGES_PER_REQUEST;
+    if count > MAX_IMAGES_PER_REQUEST {
+        return Err(audio_parts::invalid(format!(
+            "invalid argument: more than {MAX_IMAGES_PER_REQUEST} images in one request"
+        )));
+    }
+    Ok(())
 }
 
 /// Each tag is request-local and appended to the exact marker it identifies.
@@ -30,23 +58,24 @@ impl<'a> MediaTags<'a> {
         audio: &'a str,
         jinja: bool,
     ) -> std::result::Result<Self, audio_parts::HttpErr> {
+        let leaves = || {
+            root.get("messages")
+                .and_then(Json::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .flat_map(|m| message_leaves(m, anthropic))
+        };
+        if image.is_some() {
+            check_image_count(image_count(leaves(), anthropic))?;
+        }
         let prefix = jinja
             .then(|| responses::store::response_id().map(|id| format!("[[rmx-media-{id}-")))
             .transpose()?;
-        let parts = root
-            .get("messages")
-            .and_then(Json::as_array)
-            .unwrap_or(&[])
-            .iter()
-            .flat_map(|m| message_leaves(m, anthropic))
+        let parts = leaves()
             .filter_map(|part| {
                 if audio_parts::is_audio_part(part) {
                     Some((part, audio))
-                } else if if anthropic {
-                    super::ptype(part) == "image"
-                } else {
-                    matches!(super::ptype(part), "image_url" | "input_image")
-                } {
+                } else if is_image(part, anthropic) {
                     image.map(|m| (part, m))
                 } else {
                     None
@@ -70,7 +99,7 @@ impl<'a> MediaTags<'a> {
             .map(|(_, marker, suffix)| format!("{marker}{suffix}"))
     }
 
-    pub(in crate::serve) fn validate(&self, rendered: &str) -> Result<()> {
+    fn validate(&self, rendered: &str) -> Result<()> {
         let Some(prefix) = &self.prefix else {
             return Ok(());
         };
@@ -89,7 +118,56 @@ impl<'a> MediaTags<'a> {
         Ok(())
     }
 
-    pub(in crate::serve) fn strip(&self, text: &str) -> String {
+    pub(in crate::serve) fn check_render(&self, clean: &str, tagged: Result<String>) -> Result<()> {
+        if self.prefix.is_none() {
+            return Ok(());
+        }
+        let tagged = tagged.map_err(|_| order_error())?;
+        self.validate(&tagged)?;
+        if self.strip(&tagged) != clean {
+            return Err(order_error());
+        }
+        Ok(())
+    }
+
+    pub(in crate::serve) fn needs_render_check(&self) -> bool {
+        self.prefix.is_some()
+    }
+
+    // Strip before template normalization, which may move content to another field.
+    pub(in crate::serve) fn strip_values(&self, messages: &mut [Value]) -> usize {
+        fn strip(tags: &MediaTags<'_>, value: &mut Value, prefix: &str) -> bool {
+            match value {
+                Value::Str(s) if s.contains(prefix) => {
+                    *s = tags.strip(s);
+                    true
+                }
+                Value::List(items) => items.iter_mut().fold(false, |found, v| strip(tags, v, prefix) | found),
+                Value::Map(fields) => fields.iter_mut().fold(false, |found, (_, v)| strip(tags, v, prefix) | found),
+                _ => false,
+            }
+        }
+        let Some(prefix) = &self.prefix else { return messages.len() };
+        let mut cutoff = messages.len();
+        for (i, msg) in messages.iter_mut().enumerate() {
+            if strip(self, msg, prefix) {
+                cutoff = cutoff.min(i);
+            }
+        }
+        cutoff
+    }
+
+    pub(in crate::serve) fn first_media(&self, messages: &[ChatMessage]) -> usize {
+        messages.iter().position(|m| {
+            if let Some(prefix) = &self.prefix {
+                m.content.contains(prefix)
+            } else {
+                self.parts.iter().any(|(_, marker, _)| m.content.contains(marker))
+            }
+        }).unwrap_or(messages.len())
+    }
+
+    fn strip(&self, text: &str) -> String {
         let mut out = text.to_owned();
         if self.prefix.is_some() {
             for (_, _, suffix) in &self.parts {

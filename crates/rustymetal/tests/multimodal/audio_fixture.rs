@@ -315,7 +315,7 @@ const CHAT_OMNI_TOK_JSON: &str = r###"{
   }
 }"###;
 
-pub(super) fn build_chat_omni_tokenizer() -> Tokenizer {
+pub(crate) fn build_chat_omni_tokenizer() -> Tokenizer {
     Tokenizer::from_json(&rustymetal::json::parse(CHAT_OMNI_TOK_JSON).unwrap()).unwrap()
 }
 

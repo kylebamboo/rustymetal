@@ -4,9 +4,9 @@
 #![allow(clippy::unwrap_used)] // Test code
 
 #[path = "../audio_fixture.rs"]
-mod audio_fixture;
+pub(super) mod audio_fixture;
 #[path = "fixture.rs"]
-mod fixture;
+pub(super) mod fixture;
 #[path = "../http_audio_s2/exact.rs"]
 mod s2;
 
@@ -33,6 +33,10 @@ pub(super) struct Sample {
 thread_local! {
     // The single-slot preloaded router samples on its dedicated coordinator thread.
     static SAMPLES: RefCell<Option<mpsc::Sender<Sample>>> = const { RefCell::new(None) };
+}
+
+pub(in crate::serve) fn observe_cache_boundary(boundary: Option<usize>) {
+    s2::observe_cache_boundary(boundary);
 }
 
 pub(in crate::serve) fn observe_logits(logits: &Array) -> Result<Option<Vec<u32>>> {

@@ -72,6 +72,7 @@ impl BuiltinHistory {
 }
 
 impl ReasoningState {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::serve::chat::render) fn encode_builtin(
         &self,
         policy: ReasoningCachePolicy,
@@ -79,6 +80,7 @@ impl ReasoningState {
         messages: &[ChatMessage],
         raw: Option<&Json>,
         renderer: BuiltinHistory,
+        first_media: Option<usize>,
     ) -> Result<EncodedChat> {
         let policy = if policy == ReasoningCachePolicy::Auto {
             *self.default_policy.get_or_init(|| {
@@ -94,7 +96,7 @@ impl ReasoningState {
         let mut messages = messages.to_vec();
         let extras = raw.and_then(Json::as_array).unwrap_or(&[]);
         if policy != ReasoningCachePolicy::Off {
-            for i in 0..messages.len() {
+            for i in 0..first_media.unwrap_or(messages.len()) {
                 let msg = &messages[i];
                 if msg.role != "assistant" || !msg.reasoning.is_empty() {
                     continue;
@@ -140,7 +142,7 @@ impl ReasoningState {
                 enc.tools_prefix_start = Some(rewind_anchor(&enc.tokens, &without.tokens));
             }
         }
-        if policy != ReasoningCachePolicy::Off
+        if first_media.is_none() && policy != ReasoningCachePolicy::Off
             && let Some(prefix) = builtin_prefix(&renderer, tok, &messages, extras)
         {
             let anchor = if policy == ReasoningCachePolicy::Excise {

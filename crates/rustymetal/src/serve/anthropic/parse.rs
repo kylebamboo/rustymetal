@@ -83,6 +83,10 @@ pub(super) fn parse_messages(
         return Err(bad("\"messages\" array must not be empty".into()));
     }
 
+    if media.is_some() && tags.is_none() {
+        use crate::serve::media::tags::{check_image_count, image_count, message_leaves};
+        check_image_count(image_count(msgs.iter().flat_map(|m| message_leaves(m, true)), true))?;
+    }
     for (idx, item) in msgs.iter().enumerate() {
         let Some(role) = item.get("role").and_then(Json::as_str) else {
             return Err(bad(format!("messages[{idx}] missing string \"role\"")));
@@ -228,6 +232,9 @@ pub(super) fn parse_messages(
                             let by_id = b.get("tool_use_id").and_then(Json::as_str).and_then(|id| use_ids.iter().find(|u| u.0 == id)).map(|u| (u.1.clone(), u.2.clone()));
                             let used = by_id.or_else(|| anon_uses.pop_front());
                             let mut extra = Vec::new();
+                            if let Some(is_error) = b.get("is_error") {
+                                extra.push(("is_error".into(), is_error.clone()));
+                            }
                             if let Some((name, kimi_id)) = used {
                                 extra.push(("name".to_string(), Json::String(name)));
                                 if family == ToolFamily::Kimi {

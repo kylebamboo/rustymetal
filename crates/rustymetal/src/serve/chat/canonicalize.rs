@@ -1,13 +1,100 @@
 //! Canonicalization of OpenAI, Anthropic, and Ollama chat messages and tool definitions into
 //! Jinja2 [`Value`] structures (including pre-deserializing `tool_calls[].function.arguments`).
 
-use super::ChatMessage;
+use super::{
+    ChatMessage,
+    render::{encode_rendered_cached, reasoning_cache::{render_with_msgs, rewind_anchor}},
+};
 use crate::Result;
 use crate::json::{self, Json};
 use crate::serve::tools::{
     ToolChoice, ToolDef, ToolFamily, apply_tools_to_messages, merge_system_block, tool_system_block,
 };
-use crate::tokenizer::jinja::Value;
+use crate::tokenizer::{Tokenizer, jinja::{ChatTemplate, Value}};
+use std::collections::HashMap;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_prefixes(
+    tok: &Tokenizer,
+    tmpl: &ChatTemplate,
+    base_ctx: &HashMap<String, Value>,
+    canon_for_prefixes: &[Value],
+    flat_msgs: &[ChatMessage],
+    tokens: &[u32],
+    has_tools: bool,
+) -> (usize, Option<usize>, Option<usize>) {
+    let encode = |text: &str| encode_rendered_cached(tok, text);
+    let leading_sys = flat_msgs
+        .iter()
+        .take_while(|m| m.role == "system" || m.role == "developer")
+        .count();
+    let mut system_prefix_len = 0usize;
+    if leading_sys > 0 && leading_sys < canon_for_prefixes.len() {
+        if let Ok(sys_str) =
+            render_with_msgs(tmpl, base_ctx, &canon_for_prefixes[..leading_sys], false)
+            && !sys_str.is_empty()
+            && let Ok(sys_toks) = encode(&sys_str)
+        {
+            system_prefix_len = rewind_anchor(tokens, &sys_toks);
+        }
+    } else if leading_sys == 0
+        && let Ok(empty_str) = render_with_msgs(tmpl, base_ctx, &[], false)
+        && !empty_str.is_empty()
+        && let Ok(empty_toks) = encode(&empty_str)
+    {
+        system_prefix_len = rewind_anchor(tokens, &empty_toks);
+    }
+    if system_prefix_len >= tokens.len() {
+        system_prefix_len = 0;
+    }
+
+    let mut cache_control_prefix_len = None;
+    if let Some((cc_idx, bp)) = flat_msgs
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, m)| m.cache_prefix_bytes.map(|b| (i, b)))
+        && cc_idx < canon_for_prefixes.len()
+    {
+        let mut sub = canon_for_prefixes[..=cc_idx].to_vec();
+        let full_content = &flat_msgs[cc_idx].content;
+        if bp < full_content.len() && full_content.is_char_boundary(bp) {
+            sub[cc_idx] = replace_msg_content(&sub[cc_idx], &full_content[..bp]);
+        }
+        if let Ok(cc_str) = render_with_msgs(tmpl, base_ctx, &sub, false)
+            && (bp == 0 || !cc_str.is_empty())
+            && let Ok(cc_toks) = encode(&cc_str)
+        {
+            let lcp = rewind_anchor(tokens, &cc_toks);
+            if (bp == 0 || lcp > 0) && lcp < tokens.len() {
+                cache_control_prefix_len = Some(lcp);
+            }
+        }
+    }
+
+    let tools_prefix_start = if has_tools {
+        let mut without_tools = base_ctx.clone();
+        without_tools.insert("tools".into(), Value::None);
+        render_with_msgs(tmpl, &without_tools, canon_for_prefixes, true)
+            .ok().and_then(|text| encode(&text).ok())
+            .map(|without| rewind_anchor(tokens, &without))
+    } else {
+        None
+    };
+    (system_prefix_len, cache_control_prefix_len, tools_prefix_start)
+}
+
+fn replace_msg_content(msg: &Value, new_content: &str) -> Value {
+    let Value::Map(mut entries) = msg.clone() else {
+        return msg.clone();
+    };
+    if let Some((_, v)) = entries.iter_mut().find(|(k, _)| k == "content") {
+        *v = Value::Str(new_content.to_string());
+    } else {
+        entries.push(("content".into(), Value::Str(new_content.to_string())));
+    }
+    Value::Map(entries)
+}
 
 pub(super) fn synth_json_messages(msgs: &[ChatMessage]) -> Vec<Json> {
     msgs.iter()

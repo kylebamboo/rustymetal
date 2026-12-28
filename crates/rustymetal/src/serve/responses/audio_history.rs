@@ -76,14 +76,16 @@ fn parts_key(item: &Json) -> Option<&'static str> {
     }
 }
 
+fn item_parts(item: &Json) -> &[Json] {
+    parts_key(item)
+        .and_then(|key| item.get(key))
+        .and_then(Json::as_array)
+        .unwrap_or(&[])
+}
+
 fn positions(items: &[Json]) -> impl Iterator<Item = (usize, usize, &Json)> {
     items.iter().enumerate().flat_map(|(i, item)| {
-        parts_key(item)
-            .and_then(|key| item.get(key))
-            .and_then(Json::as_array)
-            .unwrap_or(&[])
-            .iter()
-            .enumerate()
+        item_parts(item).iter().enumerate()
             .filter_map(move |(p, part)| audio_parts::is_audio_part(part).then_some((i, p, part)))
     })
 }
@@ -313,6 +315,12 @@ pub(super) fn resolve_for_generation(
     });
     let fresh_bytes = persist.then(|| sanitized_input_bytes(root)).flatten();
     let id = store::previous_id(root)?;
+    use crate::serve::media::tags::{check_image_count, image_count};
+    let fresh_images = if count > 0 || id.is_some() {
+        image_count(input_items(root).iter().flat_map(item_parts), false)
+    } else {
+        0
+    };
     let snapshot = store.snapshot(id, |parent| {
         let inherited = parent.map(|p| p.audio.0.as_slice()).unwrap_or(&[]);
         if count == 0 && inherited.is_empty() {
@@ -324,6 +332,11 @@ pub(super) fn resolve_for_generation(
         if let Some(ty) = unsupported {
             return Err(bad(format!("unsupported system block type {ty:?}")));
         }
+        let inherited_images = image_count(
+            parent.into_iter().flat_map(|p| p.canonical_items_transcript.iter()).flat_map(item_parts),
+            false,
+        );
+        check_image_count(fresh_images + inherited_images)?;
         let payloads = payloads.as_ref().map_err(Clone::clone)?;
         let combined = audio_parts::combined_wav_size(
             inherited

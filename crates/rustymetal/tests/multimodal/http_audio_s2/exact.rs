@@ -2,7 +2,7 @@
 
 use super::audio_fixture::{b64_bytes, build_chat_omni_tokenizer, build_tiny_causal, http_req};
 use super::fixture::{
-    MESSAGES, RESPONSES, Server, audio, config, model, output_text, request, success,
+    MESSAGES, RESPONSES, Server, audio, audio_url, config, model, output_text, request, success,
 };
 use super::{SAMPLES, Sample};
 use crate::Device;
@@ -16,12 +16,36 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
+thread_local! {
+    static CACHE_BOUNDARIES: std::cell::RefCell<Option<mpsc::Sender<Option<usize>>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+pub(super) fn observe_cache_boundary(boundary: Option<usize>) {
+    CACHE_BOUNDARIES.with_borrow(|sink| {
+        if let Some(tx) = sink {
+            let _ = tx.send(boundary);
+        }
+    });
+}
+
 fn router(gpu: LlamaModel) -> (Server, mpsc::Receiver<Sample>) {
+    let (server, samples, _) = router_with_renderer(gpu, true);
+    (server, samples)
+}
+
+fn router_with_renderer(
+    gpu: LlamaModel,
+    jinja: bool,
+) -> (Server, mpsc::Receiver<Sample>, mpsc::Receiver<Option<usize>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (tx, rx) = mpsc::channel();
     let (sample_tx, sample_rx) = mpsc::channel();
+    let (cache_tx, cache_rx) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         SAMPLES.set(Some(sample_tx));
+        CACHE_BOUNDARIES.set(Some(cache_tx));
         let entries = [
             ("audio", gpu),
             ("text", build_tiny_causal(Device::Cpu, Some(128))),
@@ -29,6 +53,7 @@ fn router(gpu: LlamaModel) -> (Server, mpsc::Receiver<Sample>) {
         .into_iter()
         .map(|(alias, model)| {
             let mut cfg = config(128);
+            cfg.jinja = jinja;
             cfg.chat_template = Some(
                 concat!(
                     "{% for m in messages %}{{ m.role }} ",
@@ -68,6 +93,7 @@ fn router(gpu: LlamaModel) -> (Server, mpsc::Receiver<Sample>) {
             Some(thread),
         ),
         sample_rx,
+        cache_rx,
     )
 }
 
@@ -346,5 +372,138 @@ fn audio_history_messages_tool_first_matches_distinct_clip_exact_oracle() {
             want,
             "Messages tool bindings must preserve Exact logits when wire order differs from rendered order"
         );
+    }
+}
+
+fn tool_prompt(model: &LlamaModel, jinja: bool, enclosing: bool, wavs: [&[u8]; 2]) -> (Vec<u32>, usize) {
+    let tok = build_chat_omni_tokenizer();
+    let store = model.media.as_ref().unwrap();
+    let marker = store.audio_prompt_marker().unwrap();
+    let (head, tool_tail, trailing) = if jinja {
+        ("tool ", "hello ", " assistant")
+    } else {
+        (
+            "<|im_start|>user\n<tool_response>\n",
+            "hello \n</tool_response>\n<|im_end|>\n",
+            "<|im_end|>\n<|im_start|>assistant\n",
+        )
+    };
+    let after_tool = if jinja { "user " } else { "<|im_start|>user\n" };
+    let tool = format!("{head}{marker}{tool_tail}");
+    let mut boundary = tok.encode(if enclosing { &tool } else { head }, false).unwrap().len();
+    let mut tokens = tok.encode(&format!("{tool}{after_tool}{marker}world{trailing}"), false).unwrap();
+    let clips = wavs.map(|wav| {
+        let (mut pending, ids) = store.prepare_audio(wav).unwrap();
+        store.ensure_audio(&mut pending).unwrap();
+        // The oracle stores retain all three clips within their projector budget.
+        ids
+    });
+    splice_kind(
+        &mut tokens, store.audio_marker_ids().unwrap().1, &clips, &mut [&mut boundary],
+        "audio", "audio clips",
+    ).unwrap();
+    (tokens, boundary)
+}
+
+fn direct_cached_tool(
+    model: &LlamaModel,
+    prompt: &[u32],
+    boundary: usize,
+    warmed: Option<(&[u32], usize)>,
+) -> Vec<Sample> {
+    let mut cache = model.new_cache();
+    let reused = if let Some((previous, keep)) = warmed {
+        // Recreate the prefix from the original prompt at its original graph boundaries.
+        model.forward(&previous[..boundary], &mut cache, true).unwrap().eval().unwrap();
+        model.forward(&previous[boundary..], &mut cache, true).unwrap().eval().unwrap();
+        cache.truncate_stateless(keep).unwrap();
+        keep
+    } else {
+        0
+    };
+    let start = if boundary > reused {
+        model.forward(&prompt[reused..boundary], &mut cache, true).unwrap().eval().unwrap();
+        boundary
+    } else {
+        reused
+    };
+    let greedy = crate::random::SamplerChainParams {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let mut state = crate::random::SamplerState::new(&greedy, Default::default(), prompt);
+    let mut input = prompt[start..].to_vec();
+    let mut samples = Vec::new();
+    let tok = build_chat_omni_tokenizer();
+    for _ in 0..4 {
+        let logits = model.forward(&input, &mut cache, true).unwrap();
+        let token = reference::sampler::sample_token(
+            &logits.to_vec().unwrap(), &greedy, &mut state, [0; 2],
+        ).unwrap();
+        samples.push(Sample { logits: logits.to_bits().unwrap(), token });
+        if token == tok.token_to_id("<|im_end|>").unwrap() {
+            break;
+        }
+        input = vec![token];
+    }
+    samples
+}
+
+#[test]
+fn audio_history_cached_tool_exact_builtin_and_jinja_alias_and_changed_clip() {
+    let dir = crate::tmp_path::TmpPath::dir("http_audio_s2", "cached_tool_exact");
+    let cpu = model(Device::Cpu, &dir, false);
+    let gpu = model(Device::Gpu, &dir, false);
+    let first = encode_pcm16_wav_16k(&[0.125; 960]);
+    let changed = encode_pcm16_wav_16k(&[0.5; 960]);
+    let fixed = encode_pcm16_wav_16k(&[0.25; 1600]);
+    assert_eq!(first.len(), changed.len());
+    for jinja in [false, true] {
+        for enclosing in [false, true] {
+            let serving = model(Device::Gpu, &dir, false);
+            let (server, samples, boundaries) = router_with_renderer(serving, jinja);
+            let (initial_cpu, mark) = tool_prompt(&cpu, jinja, enclosing, [&first, &fixed]);
+            let (initial_gpu, gpu_mark) = tool_prompt(&gpu, jinja, enclosing, [&first, &fixed]);
+            assert_eq!(mark, gpu_mark);
+            for (wav, alias, warm) in [(&first, false, false), (&first, true, true), (&changed, false, true)] {
+                let cache = r#","cache_control":{"type":"ephemeral"}"#;
+                let (nested, outer) = if enclosing { ("", cache) } else { (cache, "") };
+                let data = b64_bytes(wav);
+                let clip = if alias { audio_url(&data, "audio/x-wav") } else { audio(&data) };
+                let top = audio(&b64_bytes(&fixed));
+                let parts = format!(
+                    r#"{top},{{"type":"tool_result","tool_use_id":"call","content":[
+                        {{"type":"text","text":""{nested}}},{clip},{{"type":"text","text":"hello "}}]{outer}
+                    }},{{"type":"text","text":"world"}}"#
+                );
+                let request = request(MESSAGES, &parts, r#","model":"audio","cache_prompt":true"#);
+                let (cpu_prompt, cpu_mark) = tool_prompt(&cpu, jinja, enclosing, [wav, &fixed]);
+                let (gpu_prompt, gpu_mark) = tool_prompt(&gpu, jinja, enclosing, [wav, &fixed]);
+                let reused = if alias {
+                    assert_eq!(cpu_prompt, initial_cpu);
+                    assert_eq!(gpu_prompt, initial_gpu);
+                    cpu_prompt.len() - 1
+                } else if warm {
+                    let row = cpu_prompt.iter().position(|&id| crate::vision::media::is_audio(id)).unwrap();
+                    assert_eq!(cpu_prompt[..row], initial_cpu[..row]);
+                    assert_eq!(gpu_prompt[..row], initial_gpu[..row]);
+                    assert_ne!(cpu_prompt[row], initial_cpu[row]);
+                    assert_ne!(gpu_prompt[row], initial_gpu[row]);
+                    row
+                } else {
+                    0
+                };
+                assert_eq!(cpu_mark, mark);
+                assert_eq!(gpu_mark, mark);
+                let expected = direct_cached_tool(&cpu, &cpu_prompt, mark, warm.then_some((&initial_cpu, reused)));
+                let expected_gpu = direct_cached_tool(&gpu, &gpu_prompt, mark, warm.then_some((&initial_gpu, reused)));
+                assert_eq!(expected, expected_gpu, "direct CPU/GPU Exact at 0 ULP");
+                let res = success(&server, MESSAGES, &request);
+                assert_eq!(boundaries.try_iter().collect::<Vec<_>>(), [Some(mark)], "jinja={jinja} enclosing={enclosing}");
+                let usage = res.get("usage").unwrap();
+                assert_eq!(usage.get("cache_read_input_tokens").and_then(Json::as_u64), Some(reused as u64), "{usage:?}");
+                assert_eq!(samples.try_iter().collect::<Vec<_>>(), expected, "live Exact at 0 ULP");
+            }
+        }
     }
 }

@@ -335,6 +335,8 @@ fn restore_prefix_kv(
 
 /// Phase 2c: choose distinct system / shared (explicit or learned) / body / prompt anchor positions past `reused`.
 fn plan_anchors(ctx: &EngineCtx<'_>, job: &GenerationJob, reused: usize, max_reuse: usize, prev_lcp: usize) -> AnchorPlan {
+    #[cfg(test)]
+    crate::serve::http_audio_exact::observe_cache_boundary(job.explicit_prefix_len);
     let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt;
     let sys = (reuse_ok && job.system_prefix_len > reused && job.system_prefix_len <= max_reuse)
         .then_some(job.system_prefix_len);

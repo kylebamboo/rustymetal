@@ -228,10 +228,11 @@ fn audio_history_tool_breakpoints_follow_rendered_order() {
                    "user:":6,"<tool_response>":7,"</tool_response>":8,"assistant:":9}}
     }"###).unwrap()).unwrap();
     let ephemeral = r#","cache_control":{"type":"ephemeral"}"#;
-    for (nested, enclosing) in [(ephemeral, ""), ("", ephemeral)] {
-        let root = crate::json::parse(&format!(r#"{{"messages":[{{"role":"user","content":[
+    for (leading, nested, enclosing) in [("", ephemeral, ""), ("", "", ephemeral), (ephemeral, "", "")] {
+        let root = crate::json::parse(&format!(r#"{{"messages":[{{"role":"user","content":"tail"{ephemeral}}},{{"role":"user","content":[
             {{"type":"input_audio","data":"Yg==","format":"wav"}},
             {{"type":"tool_result","tool_use_id":"a","content":[
+                {{"type":"text","text":""{leading}}},
                 {{"type":"input_audio","data":"YQ==","format":"wav"{nested}}},
                 {{"type":"text","text":"tail"}}]{enclosing}}}
         ]}}]}}"#)).unwrap();
@@ -249,14 +250,154 @@ fn audio_history_tool_breakpoints_follow_rendered_order() {
                 &tok, &flat, &msgs, &Json::Array(extras), &[], &ToolChoice::Auto, ToolFamily::Generic,
                 false, history_calls, Some(&tags),
             ).unwrap();
-            let expected = match (jinja, enclosing.is_empty()) {
-                (true, true) => vec![2, 3],
-                (true, false) => vec![2, 3, 4],
-                (false, true) => vec![6, 7, 3],
-                (false, false) => vec![6, 7, 3, 4, 8],
-            };
-            assert_eq!(enc.cache_control_prefix_len, Some(expected.len()), "jinja={jinja} enclosing={enclosing}");
+            let mut expected = if jinja { vec![1, 4] } else { vec![6, 4] };
+            expected.extend(match (jinja, leading.is_empty(), enclosing.is_empty()) {
+                (true, false, _) => vec![2],
+                (true, true, true) => vec![2, 3],
+                (true, true, false) => vec![2, 3, 4],
+                (false, false, _) => vec![6, 7],
+                (false, true, true) => vec![6, 7, 3],
+                (false, true, false) => vec![6, 7, 3, 4, 8],
+            });
+            assert_eq!(enc.cache_control_prefix_len, Some(expected.len()), "jinja={jinja} leading={leading} enclosing={enclosing}");
             assert_eq!(&enc.tokens[..expected.len()], expected, "jinja={jinja} enclosing={enclosing}");
+        }
+    }
+}
+
+#[test]
+fn tagged_audio_requires_clean_jinja_prompt_and_clean_prefix_renders() {
+    use crate::serve::media::{flatten_tagged_media, tags::MediaTags};
+    let tok = Tokenizer::from_json(&crate::json::parse(r###"{
+        "pre_tokenizer":{"type":"WhitespaceSplit"},
+        "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
+                 "vocab":{"[UNK]":0,"clean":1,"tagged":2,"user":3,"audio":4,"tail":5}}
+    }"###).unwrap()).unwrap();
+    let root = crate::json::parse(r#"{"messages":[{"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"call","cache_control":{},"content":[
+            {"type":"input_audio","format":"wav","data":"YQ=="}]},
+        {"type":"text","text":"tail"}
+    ]}]}"#).unwrap();
+    let tags = MediaTags::new(&root, true, None, "audio ", true).unwrap();
+    let (msgs, extras, _, calls) =
+        parse::parse_messages(&root, ToolFamily::Generic, None, None, Some(&tags)).unwrap();
+    let flat = flatten_tagged_media(&root, None, "audio ", true, &tags);
+    let render = |condition: &str| {
+        let template = format!(
+            "{{% for m in messages %}}{{% if m.content|length > 50 {condition} %}}tagged \
+             {{% else %}}clean {{% endif %}}{{{{ m.content }}}} {{% endfor %}}"
+        );
+        let cfg = crate::serve::chat::ChatRenderConfig::build(&tok, false, true, Some(&template), None).unwrap();
+        cfg.encode_anthropic_media(
+            &tok, &flat, &msgs, &Json::Array(extras.clone()), &[], &ToolChoice::Auto,
+            ToolFamily::Generic, false, calls, Some(&tags),
+        )
+    };
+    let err = render("").err().unwrap();
+    assert_eq!(
+        crate::serve::media::tags::render_error(err).2,
+        "audio placeholders do not match rendered clip order"
+    );
+    let enc = render("and not add_generation_prompt").unwrap();
+    assert_eq!(enc.tokens, [1, 4, 1, 5]);
+    assert_eq!(enc.cache_control_prefix_len, Some(2));
+}
+
+#[test]
+fn tool_audio_error_status_changes_builtin_and_polyfilled_framing() {
+    use crate::serve::media::{flatten_tagged_media, tags::MediaTags};
+    let tok = Tokenizer::from_json(&crate::json::parse(r###"{
+        "pre_tokenizer":{"type":"WhitespaceSplit"},
+        "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
+                 "vocab":{"[UNK]":0,"Tool":1,"execution":2,"failed.":3,"audio":4}}
+    }"###).unwrap()).unwrap();
+    let tools = crate::json::parse(r#"{"tools":[{"name":"record","input_schema":{"type":"object"}}]}"#).unwrap();
+    let (tools, choice) = parse_anthropic_tools(&tools, false).unwrap();
+    for jinja in [false, true] {
+        let cfg = crate::serve::chat::ChatRenderConfig::build(
+            &tok, false, jinja, Some("{% for m in messages %}{{ m.content }}\n{% endfor %}"), None,
+        ).unwrap();
+        let encode = |is_error: bool| {
+            let root = crate::json::parse(&format!(r#"{{"messages":[{{"role":"user","content":[
+                {{"type":"tool_result","tool_use_id":"call","is_error":{is_error},"content":[
+                    {{"type":"input_audio","format":"wav","data":"YQ=="}}]}}
+            ]}}]}}"#)).unwrap();
+            let tags = MediaTags::new(&root, true, None, "audio ", jinja).unwrap();
+            let (msgs, extras, _, calls) =
+                parse::parse_messages(&root, ToolFamily::Generic, None, None, Some(&tags)).unwrap();
+            let flat = flatten_tagged_media(&root, None, "audio ", true, &tags);
+            cfg.encode_anthropic_media(
+                &tok, &flat, &msgs, &Json::Array(extras), &tools, &choice,
+                ToolFamily::Generic, false, calls, Some(&tags),
+            ).unwrap().tokens
+        };
+        let error = encode(true);
+        let success = encode(false);
+        assert!(error.windows(4).any(|w| w == [1, 2, 3, 4]), "{error:?}");
+        assert!(!success.windows(3).any(|w| w == [1, 2, 3]), "{success:?}");
+    }
+}
+
+#[test]
+fn audio_history_rehydrates_only_media_free_assistant_prefixes() {
+    use crate::serve::chat::{self, ChatRenderConfig, render::ReasoningCachePolicy};
+    use crate::serve::media::{flatten_tagged_media, tags::MediaTags};
+    let tok = Tokenizer::from_json(&crate::json::parse(r###"{
+        "added_tokens":[{"id":10,"content":"<|im_start|>","special":true},
+          {"id":11,"content":"<|im_end|>","special":true},
+          {"id":12,"content":"<think>","special":true},
+          {"id":13,"content":"</think>","special":true}],
+        "pre_tokenizer":{"type":"WhitespaceSplit"},
+        "model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##",
+          "vocab":{"[UNK]":0,"user":1,"assistant":2,"recall":3,"foreign":4,"audio":5,
+                   "question":6,"answer":7,"second":8,"tail":9}}
+    }"###).unwrap()).unwrap();
+    let template = concat!(
+        "{% for m in messages %}{{ m.role }} ",
+        "{% if m.reasoning_content %}{{ m.reasoning_content }} {% endif %}{{ m.content }} ",
+        "{% endfor %}assistant ",
+    );
+    for jinja in [false, true] {
+        let mut cfg = ChatRenderConfig::build(&tok, false, jinja, Some(template), None).unwrap();
+        cfg.reasoning_policy = ReasoningCachePolicy::Rehydrate;
+        let encode = |root: &Json, tags: Option<&MediaTags<'_>>| {
+            let msgs = if let Some(tags) = tags {
+                chat::parse_messages_tagged(root, None, tags)
+            } else {
+                chat::parse_messages(root)
+            }.unwrap();
+            let flat = tags.map(|t| flatten_tagged_media(root, None, "audio ", false, t));
+            cfg.encode_openai_media(
+                &tok, flat.as_ref().unwrap_or(root), &msgs, &[], &ToolChoice::Auto,
+                ToolFamily::Generic, false, tags,
+            ).unwrap()
+        };
+        let text = |history: &str| crate::json::parse(&format!(r#"{{"messages":[{history}]}}"#)).unwrap();
+        let first = r#"{"role":"user","content":"question"}"#;
+        let mut turn = encode(&text(first), None).reasoning_turn.unwrap();
+        turn.observe("recall", "answer", false);
+        turn.remember(&[]);
+
+        // Make a cached text-only turn with the same placeholder prompt and visible reply.
+        // A lookup after the real WAV would retrieve that unrelated trace without the cutoff.
+        let prior = r#"{"role":"assistant","content":"answer","reasoning_content":"recall"}"#;
+        let placeholder = r#"{"role":"user","content":"audio "}"#;
+        let mut turn = encode(&text(&format!("{first},{prior},{placeholder}")), None).reasoning_turn.unwrap();
+        turn.observe("foreign", "second", false);
+        turn.remember(&[]);
+        let trailing = r#"{"role":"assistant","content":"second"},{"role":"user","content":"tail"}"#;
+        let contaminated = encode(&text(&format!("{first},{prior},{placeholder},{trailing}")), None);
+        assert!(contaminated.tokens.contains(&4), "fixture must seed the placeholder collision");
+
+        for base64 in ["YQ==", "Yg=="] {
+            let root = text(&format!(r#"{first},{{"role":"assistant","content":"answer"}},
+                {{"role":"user","content":[{{"type":"input_audio","data":"{base64}","format":"wav"}}]}},
+                {trailing}"#));
+            let tags = MediaTags::new(&root, false, None, "audio ", jinja).unwrap();
+            let encoded = encode(&root, Some(&tags));
+            assert!(encoded.tokens.contains(&3), "pre-media trace must rehydrate");
+            assert!(!encoded.tokens.contains(&4), "placeholder-only trace must not rehydrate");
+            assert!(encoded.reasoning_turn.is_none());
         }
     }
 }

@@ -315,3 +315,99 @@ fn byte_lru_charges_each_entry_for_the_same_wav_owner() {
     drop(store);
     assert!(weak.upgrade().is_none());
 }
+
+fn request_scheduler(
+    model: &crate::nn::LlamaModel,
+    tok: &crate::tokenizer::Tokenizer,
+) -> Arc<crate::serve::engine::SharedScheduler> {
+    use crate::serve::{chat::ChatRenderConfig, engine::SharedScheduler, media};
+    let cfg = ChatRenderConfig::build(tok, false, false, None, None).unwrap();
+    let sched = SharedScheduler::new_with_watcher(
+        "test".into(), 128, 1, 4, false, None, false, crate::ExecMode::Exact, Arc::new(cfg), None,
+    );
+    media::attach_front(&sched, model, tok).unwrap();
+    sched
+}
+
+fn http_request(path: &str, body: String) -> crate::serve::http::HttpRequest {
+    crate::serve::http::HttpRequest {
+        method: "POST".into(),
+        path: path.into(),
+        query: String::new(),
+        headers: Default::default(),
+        body: body.into_bytes(),
+    }
+}
+
+fn connected_stream() -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    (listener.accept().unwrap().0, peer)
+}
+
+#[test]
+fn mixed_media_image_cap_refuses_messages_and_responses_before_wav_decode() {
+    use crate::serve::http_audio_exact::{audio_fixture::build_chat_omni_tokenizer, fixture};
+    let dir = crate::tmp_path::TmpPath::dir("http_audio_s2", "mixed_image_cap");
+    let tok = build_chat_omni_tokenizer();
+    let model = fixture::model(crate::Device::Cpu, &dir, true);
+    let sched = request_scheduler(&model, &tok);
+    let (mut stream, _peer) = connected_stream();
+    let before = capture();
+    let images = |leaf: &str, count| vec![leaf; count].join(",");
+    let msgs = images(r#"{"type":"image","source":{"type":"base64","data":"YQ=="}}"#, 17);
+    let wav = audio("YQ==");
+    let request = http_request("/v1/messages", format!(
+        r#"{{"messages":[{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"c","content":[{msgs},{wav}]}}]}}]}}"#
+    ));
+    let err = crate::serve::anthropic::handle_messages(&mut stream, &request, &sched, &tok).unwrap_err();
+    let expected = "invalid argument: more than 16 images in one request";
+    assert_eq!(err, bad(expected));
+    assert_eq!(capture(), before);
+
+    let prior_images = images(r#"{"type":"input_image","image_url":"data:image/png;base64,YQ=="}"#, 16);
+    sched.responses.insert_with_tokens(
+        "parent".into(),
+        vec![parse(&format!(r#"{{"role":"user","content":[{prior_images}]}}"#)).unwrap()],
+        Vec::new(), None, None,
+    );
+    let request = http_request("/v1/responses", format!(
+        r#"{{"previous_response_id":"parent","store":false,"input":[{{"type":"function_call_output","call_id":"c","output":[
+        {wav},{{"type":"input_image","image_url":"data:image/png;base64,YQ=="}}]}}]}}"#
+    ));
+    let err = super::super::handle_responses(&mut stream, &request, &sched, &tok).unwrap_err();
+    assert_eq!(err, bad(expected));
+    assert_eq!(capture(), before);
+}
+
+#[test]
+fn responses_enqueue_rejection_releases_pinned_wav_and_active_budget() {
+    use crate::serve::http_audio_exact::{audio_fixture::build_chat_omni_tokenizer, fixture};
+    let _lock = LOCK.lock().unwrap();
+    ActiveWav::use_test_counter(&TEST_BUDGET);
+    let dir = crate::tmp_path::TmpPath::dir("http_audio_s2", "enqueue_reject");
+    let tok = build_chat_omni_tokenizer();
+    let model = fixture::model(crate::Device::Cpu, &dir, false);
+    let sched = request_scheduler(&model, &tok);
+    let wav = Arc::new(crate::audio::encode_pcm16_wav_16k(&[0.25; 960]));
+    let weak = Arc::downgrade(&wav);
+    let items = vec![parse(r#"{"role":"user","content":[{}]}"#).unwrap()];
+    sched.responses.insert_audio(
+        "parent".into(), items, Vec::new(), AudioHistory(vec![Binding { item: 0, part: 0, wav }]),
+    ).unwrap();
+    sched.signal_shutdown();
+    let (mut stream, _peer) = connected_stream();
+    let req = http_request("/v1/responses", child("parent", true).to_json());
+    let (wav_calls, wav_bytes, pcm_calls) = capture();
+    assert_eq!(ActiveWav::bytes(), 0);
+    assert_eq!(
+        super::super::handle_responses(&mut stream, &req, &sched, &tok).unwrap_err(),
+        crate::serve::engine::EnqueueError::Shutdown.to_http(),
+    );
+    assert_eq!(capture(), (wav_calls, wav_bytes, pcm_calls + 1));
+    assert_eq!(ActiveWav::bytes(), 0);
+    assert_eq!(weak.strong_count(), 1);
+    assert_eq!(sched.responses.usage().0, 1);
+    drop(sched);
+    assert!(weak.upgrade().is_none());
+}
