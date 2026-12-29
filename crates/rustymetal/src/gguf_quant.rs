@@ -15,8 +15,8 @@ use reference::dtype::Dtype;
 use std::sync::{Arc, OnceLock};
 
 /// A GGUF block-quantised weight, repacked exactly into aligned planes (see
-/// `reference::gguf::repack`). Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 keep the file's bytes for mapping in place.
-/// Those formats and Q4_0 each use one interleaved array per row (docs/QUANT_LAYOUT.md).
+/// `reference::gguf::repack`). Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 keep the file's bytes for mapping in place
+/// and each use one interleaved array per row (docs/QUANT_LAYOUT.md).
 /// Immutable; cheap to clone (the planes are `Array` handles).
 #[derive(Clone)]
 pub struct GgufWeight {

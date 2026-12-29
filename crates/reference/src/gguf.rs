@@ -413,11 +413,6 @@ impl GgufFormat {
     }
 }
 
-/// Legacy paired-layout words per two Q4_0 blocks. Current rows use verbatim u16 elements.
-pub const Q40_PAIR_WORDS: usize = 9;
-/// Legacy paired-layout words for an odd trailing Q4_0 block.
-pub const Q40_TAIL_WORDS: usize = 5;
-
 /// u32 words of Q6_K metadata per super-block: `d` (zero-extended), 4 words of int8 scales
 /// (LE), 16 words of high 2-bit pairs (element k at bits 2(k mod 16) of word k/16).
 pub const Q6K_META: usize = 21;

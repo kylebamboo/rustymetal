@@ -92,7 +92,7 @@ struct RxGgufQ4K {
 
 // Index in the QS array of the word holding element k of row `col` (k % PER == 0). The QS and META
 // planes of a format are separate arrays [N, K / PER] and [N, ..], except the interleaved formats
-// (Q4_K, Q5_K, Q6_K and Q4_0), which specialise `RxQL` to index their single row
+// (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0), which specialise `RxQL` to index their single row
 // array bound as both QS and META: GgufFormat::interleaved, `reference::gguf`.
 template <typename F> struct RxQL {
     static inline ulong at(ulong col, uint k, uint K) { return col * (K / F::PER) + k / F::PER; }

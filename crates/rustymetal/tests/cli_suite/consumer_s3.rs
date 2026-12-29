@@ -779,11 +779,7 @@ fn sealed_auto_props_reports_resolved_mode_for_cli_and_models_json() {
             .args(opts).env_remove("RUSTYMETAL_API_KEY").stderr(Stdio::piped()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let response = loop {
-            if let Some(response) = http_get(port, path, None)
-                && response.lines().next().is_some_and(|s| s.contains(" 200 "))
-            {
-                break Some(response);
-            }
+            if let Some(r) = http_get(port, path, None) && r.lines().next().is_some_and(|s| s.contains(" 200 ")) { break Some(r); }
             if Instant::now() >= deadline || child.try_wait().unwrap().is_some() { break None; }
             thread::sleep(Duration::from_millis(25));
         };

@@ -1,5 +1,5 @@
-//! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only); Q8_0, Q4_K, Q5_K, Q6_K,
-//! Q1_0, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K keep their GGUF bytes in `qs` with no `meta` plane.
+//! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only);
+//! Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 keep their GGUF bytes in `qs` with no `meta` plane.
 
 use super::pack;
 use super::{le16, le32, GgufFormat};

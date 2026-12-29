@@ -104,12 +104,12 @@ template <typename T, uint NR, uint NSG>
     }
     float acc_g[NR], acc_u[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
-    for (uint b = lane; b < nb; b += 32u) {
+    for (uint blk = lane; blk < nb; blk += 32u) {
         float4 xe[4][2];
-        t1_q40_load_x<T>(a4, b, xe);
+        t1_q40_load_x<T>(a4, blk, xe);
         _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            acc_g[r] += t1_q40_row_dot(g_rows[r], b, xe);
-            acc_u[r] += t1_q40_row_dot(u_rows[r], b, xe);
+            acc_g[r] += t1_q40_row_dot(g_rows[r], blk, xe);
+            acc_u[r] += t1_q40_row_dot(u_rows[r], blk, xe);
         }
     }
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
