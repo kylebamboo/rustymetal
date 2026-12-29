@@ -5,7 +5,7 @@ use super::audio_fixture::{
     b64_bytes, build_chat_omni_tokenizer, build_tiny_causal, http_req, write_tiny_vis_gguf,
 };
 use super::encoded_video::{FIRST, SECOND, fixture::avi};
-use super::http_audio_apis::fixture::{Server, config};
+use super::http_audio_apis::fixture::{Server, assert_error_body, config};
 use crate::tmp_path::TmpPath;
 use rustymetal::bert::Pooling;
 use rustymetal::encoder::EncoderModel;
@@ -258,6 +258,9 @@ fn check_refusal(addr: SocketAddr, path: &str, request: &str, code: u16, message
 
 #[test]
 fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
+    let dir = TmpPath::dir("encoded-video-http", "refusals");
+    let projector = dir.join("vision.gguf");
+    write_tiny_vis_gguf(&projector, 16);
     let uri = avi_uri(&[FIRST]);
     let bare = b64_bytes(&avi(3, 2, &[FIRST], &[]));
     let chat = format!(
@@ -266,6 +269,15 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
     let responses = format!(
         r#"{{"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"data:image/jpeg;base64,{bare}"}}]}}]}}"#
     );
+    let responses_tool_output = format!(
+        r#"{{"input":[
+            {{"role":"user","content":"hello"}},
+            {{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{{}}"}},
+            {{"type":"function_call_output","call_id":"call_1","output":[
+                {{"type":"input_image","image_url":"{uri}"}}
+            ]}}
+        ],"store":false}}"#
+    );
     let messages = format!(
         r#"{{"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"video/mp4","data":"{}"}}}}]}}]}}"#,
         b64_bytes(FIRST)
@@ -273,17 +285,24 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
     let anthropic_magic = format!(
         r#"{{"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/jpeg","data":"{bare}"}}}}]}}]}}"#
     );
+    let anthropic_tool_use = r#"{"messages":[
+        {"role":"user","content":"hello"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"lookup_1","name":"lookup",
+            "input":{"video_url":"https://example.test/video","video_frames":[]}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"lookup_1","content":"ok"}]}
+    ]}"#;
     let ollama = format!(r#"{{"prompt":"hello","images":["{bare}"]}}"#);
     let completion = format!(r#"{{"prompt":"hello","input_video":"{uri}"}}"#);
     let ollama_embed = format!(r#"{{"input":{{"video_frames":["{uri}"]}}}}"#);
     let mut normal = serve_config(false);
     normal.jinja = false;
-    let single = Server::start(causal(Device::Cpu, None), normal);
-    let routed = router(causal(Device::Cpu, None), false);
+    let single = Server::start(causal(Device::Cpu, Some(&projector)), normal);
+    let routed = router(causal(Device::Cpu, Some(&projector)), false);
     for addr in [single.0, routed.0] {
         for (path, body) in [
             ("/v1/chat/completions", &chat),
             ("/v1/responses", &responses),
+            ("/v1/responses", &responses_tool_output),
             ("/v1/messages", &messages),
             ("/v1/messages", &anthropic_magic),
             ("/api/generate", &ollama),
@@ -291,6 +310,16 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
             ("/api/embed", &ollama_embed),
         ] {
             check_refusal(addr, path, body, 400, VIDEO_ONLY);
+        }
+        for path in ["/v1/messages/count_tokens", "/messages/count_tokens"] {
+            check_refusal(addr, path, &messages, 400, VIDEO_ONLY);
+            check_refusal(addr, path, &anthropic_magic, 400, VIDEO_ONLY);
+            let (status, body) = http_req(addr, "POST", path, anthropic_tool_use);
+            assert_eq!(status, 200, "{path}: {body}");
+        }
+        for path in ["/v1/responses/input_tokens", "/responses/input_tokens"] {
+            check_refusal(addr, path, &responses, 400, VIDEO_ONLY);
+            check_refusal(addr, path, &responses_tool_output, 400, VIDEO_ONLY);
         }
         let (status, body) = http_req(
             addr,
@@ -309,21 +338,6 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
         assert_eq!(status, 400, "{body}");
         assert!(body.contains("invalid JSON"), "{body}");
     }
-    check_refusal(
-        single.0,
-        "/v1/messages/count_tokens",
-        &anthropic_magic,
-        400,
-        VIDEO_ONLY,
-    );
-    check_refusal(
-        single.0,
-        "/v1/responses/input_tokens",
-        &responses,
-        400,
-        VIDEO_ONLY,
-    );
-
     let embeddings_only = Server::start(causal(Device::Cpu, None), serve_config(true));
     let routed_embed = router(causal(Device::Cpu, None), true);
     for addr in [embeddings_only.0, routed_embed.0] {
@@ -334,6 +348,22 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
             400,
             GENERATION_ONLY_REFUSAL,
         );
+    }
+
+    let encoder = encoder(Device::Cpu, &projector);
+    check_refusal(
+        encoder.0,
+        "/v1/chat/completions",
+        &chat,
+        400,
+        "loaded model is a bidirectional encoder (use POST /v1/embeddings)",
+    );
+    let path = "/v1/responses";
+    let (status, body) = http_req(encoder.0, "POST", path, &responses);
+    assert_eq!(status, 404, "{path}: {body}");
+    assert_error_body(path, &body, "not_found", "unknown endpoint POST /v1/responses");
+    for path in ["/v1/rerank", "/rerank"] {
+        check_refusal(encoder.0, path, &completion, 400, VIDEO_ONLY);
     }
 }
 

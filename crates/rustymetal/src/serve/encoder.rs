@@ -435,9 +435,6 @@ fn check_request_size(inputs: &[Vec<u32>], ctx: &ConnCtx) -> std::result::Result
 }
 
 fn handle_encoder_control(stream: &mut TcpStream, req: &HttpRequest, ctx: &ConnCtx) {
-    if super::media::refuse_video_outside_embeddings(stream, req) {
-        return;
-    }
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
         ("GET", "/health" | "/v1/health") => {

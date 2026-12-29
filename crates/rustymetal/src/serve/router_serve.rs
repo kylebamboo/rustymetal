@@ -292,14 +292,14 @@ fn handle_router_control(stream: &mut TcpStream, req: &HttpRequest, router: &Arc
             }
         },
         ("POST", "/v1/messages/count_tokens" | "/messages/count_tokens") => {
-            let res = resolve_ready_from_body(router, req)
+            let res = resolve_ready_without_video(router, req, false)
                 .and_then(|lh| anthropic::handle_count_tokens(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 anthropic::write_anthropic_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/responses/input_tokens" | "/responses/input_tokens") => {
-            let res = resolve_ready_from_body(router, req)
+            let res = resolve_ready_without_video(router, req, false)
                 .and_then(|lh| responses::handle_input_tokens(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);

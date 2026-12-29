@@ -46,10 +46,16 @@ pub(super) fn is_encoded_video_reference(url: &str) -> bool {
 
 /// Look for video only in structured media fields in a non-video API request.
 pub(super) fn has_encoded_video(root: &Json) -> bool {
+    has_video_in_parts(root)
+        || (root.get("type").and_then(Json::as_str) != Some("tool_use")
+            && root.get("input").is_some_and(has_video_in_parts))
+}
+
+fn has_video_in_parts(root: &Json) -> bool {
     let is_video = |v: &Json| v.as_str().or_else(|| v.get("url").and_then(Json::as_str))
         .is_some_and(is_encoded_video_reference);
     match root {
-        Json::Array(items) => items.iter().any(has_encoded_video),
+        Json::Array(items) => items.iter().any(has_video_in_parts),
         Json::Object(_) => {
             let kind = root.get("type").and_then(Json::as_str);
             if matches!(kind, Some("video_frames" | "input_video" | "video_url"))
@@ -69,7 +75,10 @@ pub(super) fn has_encoded_video(root: &Json) -> bool {
             }) {
                 return true;
             }
-            ["input", "messages", "content"].iter().any(|key| root.get(key).is_some_and(has_encoded_video))
+            ["messages", "content"].iter().any(|key| root.get(key).is_some_and(has_video_in_parts))
+                || (kind == Some("function_call_output")
+                    && root.get("output").and_then(Json::as_array)
+                        .is_some_and(|parts| parts.iter().any(has_video_in_parts)))
         }
         _ => false,
     }
