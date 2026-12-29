@@ -19,10 +19,12 @@
 mod attend;
 mod batch;
 mod geom;
+pub(crate) mod swa;
 pub use batch::{PagedBatchWriteTx, PagedSeqView, SlotQkv};
 pub(crate) use batch::PagedSpillRouteLayer;
-pub use geom::{PagedPoolGeometry, SwaLayerSpec};
-pub(crate) use geom::{gdn_recurrent_bytes, shortconv_recurrent_bytes};
+pub use geom::{PagedPoolGeometry, SwaLayerSpec, paged_swa_ring_rows};
+pub(crate) use geom::{ERR_GEMMA4_DENSE_ONLY, ERR_GEMMA4_PLE_OR_KV_SHARING, gdn_recurrent_bytes, shortconv_recurrent_bytes, swa_ring_layer_bytes};
+pub use swa::SwaRingSlot;
 
 use super::pool_alloc::lock_alloc;
 use super::tq4::paged_sealed::{self, seal_tx::SealedPool};
@@ -308,6 +310,17 @@ impl PagedKvPool {
         self.geom.has_recurrent
     }
 
+    /// True when this pool carries per-slot bounded dense SWA rings (`Gemma4`).
+    pub fn has_swa_geometry(&self) -> bool {
+        self.geom.has_swa()
+    }
+
+    /// Maximum query/append tokens a single step may pass without exceeding any SWA layer's
+    /// physical ring retention (`ring - window + 1`), or `None` for non-SWA pools.
+    pub fn max_swa_append_tokens(&self) -> Option<usize> {
+        self.geom.max_swa_append_tokens()
+    }
+
     /// Create a new empty RAII [`PagedSeq`] bound to this pool.
     pub fn new_seq(&self) -> PagedSeq {
         let mut seq = PagedSeq::empty(Arc::clone(&self.alloc), self.block_size);
@@ -316,6 +329,9 @@ impl PagedKvPool {
         }
         if self.geom.has_recurrent {
             seq.linear = Some(vec![None; self.geom.total_layers()]);
+        }
+        if self.geom.has_swa() {
+            seq.swa = Some(self.geom.swa_specs.iter().map(SwaRingSlot::empty).collect());
         }
         seq
     }
@@ -460,6 +476,11 @@ impl PagedKvPool {
         if t > 0 && (self.geom.has_recurrent || seq.has_recurrent_state()) {
             return Err(Error::Unsupported(
                 "paged_kv: recurrent pool writes require forward_batch_tokens_paged".into(),
+            ));
+        }
+        if t > 0 && (self.geom.has_swa() || seq.has_swa_rings()) {
+            return Err(Error::Unsupported(
+                "paged_kv: SWA pool writes require forward_batch_tokens_paged".into(),
             ));
         }
         if !Arc::ptr_eq(&seq.alloc, &self.alloc) {
@@ -717,5 +738,7 @@ impl PagedKvPool {
     }
 }
 
+#[cfg(test)]
+mod swa_tests;
 #[cfg(test)]
 mod tests;

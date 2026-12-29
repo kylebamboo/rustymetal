@@ -1,6 +1,8 @@
 //! Structural geometry and eligibility for [`super::PagedKvPool`], derived from
 //! [`KvModelTopology::from_model`] so hybrid recurrent models compact the pool strictly to
-//! their full-causal attention layers (`num_attn_layers`).
+//! their full-causal attention layers (`num_attn_layers`) and non-PLE `Gemma4` models compact
+//! the pool strictly to their dense global layers (`N_glo`) while keeping 5:1 SWA layers in
+//! per-slot bounded dense rings.
 
 use super::super::topology::{KvModelTopology, KvPlaneCoupling, KvSpanKind};
 use super::super::tq4::{self, paged_sealed};
@@ -11,12 +13,29 @@ use crate::{Device, Dtype, Error, ExecMode, Result};
 /// Pinned refusal string for non-eligible recurrent architectures (e.g. Nemotron-H Mamba2, Qwen4).
 pub(crate) const ERR_RECURRENT_UNSUPPORTED: &str =
     "paged_kv: model has recurrent state; paged KV is not supported";
+/// Pinned refusal string for Gemma 4 PLE / KV-sharing models (`E2B` / `E4B`).
+pub(crate) const ERR_GEMMA4_PLE_OR_KV_SHARING: &str =
+    "--paged-kv: Gemma 4 PLE / KV-sharing models are not supported in paged serve yet";
+/// Pinned refusal string for quantised or sealed Gemma 4 paged global KV.
+pub(crate) const ERR_GEMMA4_DENSE_ONLY: &str =
+    "--paged-kv: Gemma 4 paged KV supports dense unquantised global KV only";
 
-/// Per-layer sliding-window attention descriptor (always empty in Slice 2a; prepares Slice 2b).
+/// Physical rows of a paged-serve per-slot SWA ring: `W + prefill_chunk` rounded up to a
+/// 64-row multiple, defaulting `prefill_chunk` to `1024` when unset or `0` (independent of
+/// contiguous [`crate::kvcache::swa_ring_rows`]'s `1024`-row minimum floor).
+pub fn paged_swa_ring_rows(window: usize, prefill_chunk: Option<usize>) -> usize {
+    window
+        .saturating_add(prefill_chunk.filter(|&c| c > 0).unwrap_or(1024))
+        .saturating_add(63)
+        & !63
+}
+
+/// Per-layer sliding-window attention descriptor (populated for non-PLE `Gemma4` 5:1 SWA layers).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwaLayerSpec {
     pub model_layer: usize,
     pub window: usize,
+    pub ring: usize,
     pub hkv: usize,
     pub head_dim: usize,
 }
@@ -33,6 +52,8 @@ pub struct PagedPoolGeometry {
     /// `NhMixer::Conv`). Used by `PagedBatchWriteTx::commit_with_roots` to require fresh staging.
     pub recurrent_layers: Vec<usize>,
     pub swa_specs: Vec<SwaLayerSpec>,
+    /// Model-layer index -> index into [`Self::swa_specs`], or `None` for non-SWA layers.
+    pub layer_to_swa: Vec<Option<usize>>,
 }
 
 impl PagedPoolGeometry {
@@ -46,6 +67,7 @@ impl PagedPoolGeometry {
             has_recurrent: false,
             recurrent_layers: Vec::new(),
             swa_specs: Vec::new(),
+            layer_to_swa: vec![None; layers],
         }
     }
 
@@ -54,8 +76,22 @@ impl PagedPoolGeometry {
         self.layer_to_pool.len()
     }
 
+    /// True when this geometry carries per-slot bounded dense SWA rings (`Gemma4`).
+    pub fn has_swa(&self) -> bool {
+        !self.swa_specs.is_empty()
+    }
+
+    /// Maximum query/append tokens a single forward step may pass without exceeding any SWA
+    /// layer's physical ring retention (`ring - window + 1`), or `None` for non-SWA pools.
+    pub fn max_swa_append_tokens(&self) -> Option<usize> {
+        self.swa_specs
+            .iter()
+            .map(|s| s.ring.saturating_sub(s.window).saturating_add(1).max(1))
+            .min()
+    }
+
     /// Validate that `model` and `cfg` are eligible for [`super::PagedKvPool`] and return the
-    /// compacted [`PagedPoolGeometry`] (`num_attn_layers`). Fails closed with pinned diagnostics.
+    /// compacted [`PagedPoolGeometry`] (`num_attn_layers` / `N_glo`). Fails closed with pinned diagnostics.
     pub fn from_model(model: &LlamaModel, cfg: &KvCacheConfig) -> Result<Self> {
         let unsupported_recurrent = model.qwen4.is_some()
             || model.inkling2.is_some()
@@ -70,13 +106,25 @@ impl PagedPoolGeometry {
         if model.llama4.is_some() {
             return Err(Error::Unsupported("--paged-kv: Llama 4 decoder is not supported in paged serve yet".into()));
         }
-        let non_full_model = model.config.sliding_window.is_some()
-            || model.config.layer_attn.is_some()
-            || model.gpt_oss.is_some()
-            || model.gemma4.is_some()
-            || model.muse.is_some()
-            || model.deepseek2.is_some()
-            || model.nanbeige.is_some();
+        if let Some(g4) = &model.gemma4 {
+            if g4.config.has_ple_or_kv_sharing() {
+                return Err(Error::Unsupported(ERR_GEMMA4_PLE_OR_KV_SHARING.into()));
+            }
+            if cfg.quant.is_some() || cfg.dyadic_sparse.is_some() {
+                return Err(Error::Unsupported(ERR_GEMMA4_DENSE_ONLY.into()));
+            }
+            if cfg.window.is_some() || cfg.sinks > 0 || model.config.sliding_window.is_some() {
+                return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
+            }
+        }
+        let is_gemma4 = model.gemma4.is_some();
+        let non_full_model = !is_gemma4
+            && (model.config.sliding_window.is_some()
+                || model.config.layer_attn.is_some()
+                || model.gpt_oss.is_some()
+                || model.muse.is_some()
+                || model.deepseek2.is_some()
+                || model.nanbeige.is_some());
         if cfg.dyadic_sparse.is_some()
             && matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. })
         {
@@ -97,13 +145,16 @@ impl PagedPoolGeometry {
 
         let topo = KvModelTopology::from_model(model);
         let mut layer_to_pool = Vec::with_capacity(topo.layers.len());
+        let mut layer_to_swa = Vec::with_capacity(topo.layers.len());
         let mut paged_layers = 0usize;
         let (mut hkv, mut head_dim) = (None, None);
         let mut swa_specs = Vec::new();
         for (idx, l) in topo.layers.iter().enumerate() {
             match l.span {
                 KvSpanKind::FullGlobal => {
-                    if l.coupling != KvPlaneCoupling::IndependentKV
+                    let coupling_ok = l.coupling == KvPlaneCoupling::IndependentKV
+                        || (is_gemma4 && l.coupling == KvPlaneCoupling::SharedKeQV);
+                    if !coupling_ok
                         || l.has_trained_indexer
                         || hkv.is_some_and(|h| h != l.h_kv)
                         || head_dim.is_some_and(|d| d != l.head_dim)
@@ -113,17 +164,26 @@ impl PagedPoolGeometry {
                     hkv = Some(l.h_kv);
                     head_dim = Some(l.head_dim);
                     layer_to_pool.push(Some(paged_layers));
+                    layer_to_swa.push(None);
                     paged_layers += 1;
                 }
-                KvSpanKind::RecurrentState => layer_to_pool.push(None),
+                KvSpanKind::RecurrentState => {
+                    layer_to_pool.push(None);
+                    layer_to_swa.push(None);
+                }
                 KvSpanKind::SlidingWindow(window) => {
-                    swa_specs.push(SwaLayerSpec { model_layer: idx, window, hkv: l.h_kv, head_dim: l.head_dim });
+                    if !is_gemma4 {
+                        return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
+                    }
+                    let ring = paged_swa_ring_rows(window, cfg.prefill_chunk);
+                    if u32::try_from(window).is_err() || u32::try_from(ring).is_err() {
+                        return Err(Error::Unsupported("SWA ring exceeds 2^32-1 rows".into()));
+                    }
+                    layer_to_swa.push(Some(swa_specs.len()));
+                    swa_specs.push(SwaLayerSpec { model_layer: idx, window, ring, hkv: l.h_kv, head_dim: l.head_dim });
                     layer_to_pool.push(None);
                 }
             }
-        }
-        if !swa_specs.is_empty() {
-            return Err(Error::Unsupported("paged_kv: only full-mode non-quantised KV is supported".into()));
         }
         let recurrent_layers: Vec<usize> = if let Some(nh) = &model.nemotron_h {
             nh.conv_layer_indices()
@@ -137,14 +197,28 @@ impl PagedPoolGeometry {
         };
         let has_recurrent = !recurrent_layers.is_empty();
         if paged_layers == 0 {
-            return Err(Error::Unsupported(ERR_RECURRENT_UNSUPPORTED.into()));
+            let msg = if is_gemma4 {
+                "paged_kv: only full-mode non-quantised KV is supported"
+            } else {
+                ERR_RECURRENT_UNSUPPORTED
+            };
+            return Err(Error::Unsupported(msg.into()));
         }
         let hkv = hkv.unwrap_or(model.config.num_kv_heads);
         let head_dim = head_dim.unwrap_or(model.config.head_dim);
         if cfg.quant.is_some_and(|q| q.is_tq4()) {
             reference::tq4::check_head_dim(head_dim).map_err(Error::Unsupported)?;
         }
-        Ok(Self { paged_layers, hkv, head_dim, layer_to_pool, has_recurrent, recurrent_layers, swa_specs })
+        Ok(Self {
+            paged_layers,
+            hkv,
+            head_dim,
+            layer_to_pool,
+            has_recurrent,
+            recurrent_layers,
+            swa_specs,
+            layer_to_swa,
+        })
     }
 
     /// Derive `(paged_layers, hkv, head_dim)` for byte estimation without rejecting ineligible
@@ -182,6 +256,29 @@ impl PagedPoolGeometry {
             _ => acc,
         })
     }
+
+    /// Stored per-slot bounded dense SWA ring bytes for `model` (`0` for non-SWA models).
+    /// Counts `2 * bucket(hkv * ring * head_dim * dt.size())` per SWA donor layer.
+    pub fn swa_slot_bytes(model: &LlamaModel, kv: &KvCacheConfig) -> usize {
+        let Some(g4) = &model.gemma4 else {
+            return 0;
+        };
+        if g4.config.sliding_window == 0 {
+            return 0;
+        }
+        let dt = kv.store_dt(model.activation_dtype());
+        let ring = paged_swa_ring_rows(g4.config.sliding_window, kv.prefill_chunk);
+        g4.config
+            .is_swa
+            .iter()
+            .take(g4.topology.cache_layers)
+            .enumerate()
+            .filter(|&(_, &swa)| swa)
+            .fold(0usize, |acc, (i, _)| {
+                let l = &g4.layers[i];
+                acc.saturating_add(swa_ring_layer_bytes(1, l.num_kv_heads, ring, l.head_dim, dt))
+            })
+    }
 }
 
 /// Stored per-slot Gated DeltaNet recurrent bytes for `linear_layers` layers.
@@ -209,4 +306,18 @@ pub(crate) fn shortconv_recurrent_bytes(conv_layers: usize, conv_kernel: usize, 
     let conv = crate::alloc::bucket(conv_kernel.saturating_sub(1).saturating_mul(hidden_size).saturating_mul(4));
     let placeholder = crate::alloc::bucket(4);
     conv_layers.saturating_mul(conv.saturating_add(placeholder))
+}
+
+/// Stored per-slot bounded dense SWA ring bytes for `swa_layers` layers (`K` and `V` buffers,
+/// each `alloc::bucket`-rounded `[1, hkv, ring, head_dim]` in `store_dt`).
+pub(crate) fn swa_ring_layer_bytes(
+    swa_layers: usize, hkv: usize, ring: usize, head_dim: usize, store_dt: Dtype,
+) -> usize {
+    if swa_layers == 0 || ring == 0 {
+        return 0;
+    }
+    let side = crate::alloc::bucket(
+        hkv.saturating_mul(ring).saturating_mul(head_dim).saturating_mul(store_dt.size()),
+    );
+    swa_layers.saturating_mul(side.saturating_mul(2))
 }

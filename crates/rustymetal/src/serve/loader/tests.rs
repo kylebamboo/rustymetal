@@ -285,3 +285,182 @@ fn persist_for_includes_loop_passes_without_duplication() {
     pretagged.serve.persist.model_id = p_loop.model_id.clone();
     assert_eq!(persist_for(&pretagged, None, None, None).model_id, p_loop.model_id);
 }
+
+/// Loader/router accounting regression when ONLY `ServeConfig.prefill_chunk` is set
+/// (`kv_config.prefill_chunk == None`) for both `512` and `2048`: asserts exact byte and row
+/// equality across pre-load `estimate_path_paged_kv_bytes`, loaded bundle `paged_raw_bytes` /
+/// `memory_bytes`, and runtime `PagedPoolGeometry` ring rows.
+#[test]
+fn gemma4_paged_router_accounts_effective_prefill_chunk() -> Result<()> {
+    use crate::gguf::{ArrayValue, GgmlType, Value};
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+    use crate::kvcache::{PagedKvPool, PagedPoolGeometry, paged_swa_ring_rows};
+    use crate::serve::ServeConfig;
+    use crate::serve::paged::{estimate_path_paged_kv_bytes, paged_raw_bytes, paged_slot_geometry};
+
+    let tmp = crate::tmp_path::TmpPath::dir("loader-g4-prefill-chunk", "case");
+    let p_g4 = tmp.join("gemma4.gguf");
+    let (d, im, h, hd_swa, hd_glo, win, vocab) = (32usize, 32, 2, 64, 128, 512, 32);
+    let is_swa = vec![true, true, true, true, true, false];
+    let hkv = vec![2u32, 2, 2, 2, 2, 1];
+    let tokens: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+    let md = vec![
+        ("general.architecture".into(), Value::String("gemma4".into())),
+        ("gemma4.block_count".into(), Value::U32(6)),
+        ("gemma4.context_length".into(), Value::U32(4096)),
+        ("gemma4.embedding_length".into(), Value::U32(d as u32)),
+        ("gemma4.feed_forward_length".into(), Value::U32(im as u32)),
+        ("gemma4.attention.head_count".into(), Value::U32(h as u32)),
+        ("gemma4.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(hkv.clone()))),
+        ("gemma4.attention.key_length".into(), Value::U32(hd_glo as u32)),
+        ("gemma4.attention.value_length".into(), Value::U32(hd_glo as u32)),
+        ("gemma4.attention.key_length_swa".into(), Value::U32(hd_swa as u32)),
+        ("gemma4.attention.value_length_swa".into(), Value::U32(hd_swa as u32)),
+        ("gemma4.rope.freq_base".into(), Value::F32(1_000_000.0)),
+        ("gemma4.rope.freq_base_swa".into(), Value::F32(10_000.0)),
+        ("gemma4.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+        ("gemma4.attention.sliding_window".into(), Value::U32(win as u32)),
+        ("gemma4.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(is_swa.clone()))),
+        ("gemma4.vocab_size".into(), Value::U32(vocab as u32)),
+        ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+        ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
+        ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(Vec::new()))),
+        ("tokenizer.ggml.eos_token_id".into(), Value::U32(2)),
+    ];
+    let (mut specs, mut blobs) = (Vec::new(), Vec::new());
+    let mut add = |name: String, dims: &[usize]| {
+        blobs.push(vec![0u8; dims.iter().product::<usize>() * 4]);
+        specs.push(TensorSpec { name, ty: GgmlType::F32, dims: dims.to_vec() });
+    };
+    add("token_embd.weight".into(), &[d, vocab]);
+    add("output_norm.weight".into(), &[d]);
+    for i in 0..6 {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        let (hd, hk) = (if is_swa[i] { hd_swa } else { hd_glo }, hkv[i] as usize);
+        for (nm, dims) in [
+            ("attn_norm.weight", &[d][..]), ("attn_q.weight", &[d, h * hd][..]),
+            ("attn_k.weight", &[d, hk * hd][..]), ("attn_output.weight", &[h * hd, d][..]),
+            ("attn_q_norm.weight", &[hd][..]), ("attn_k_norm.weight", &[hd][..]),
+            ("post_attention_norm.weight", &[d][..]), ("ffn_norm.weight", &[d][..]),
+            ("ffn_gate.weight", &[d, im][..]), ("ffn_up.weight", &[d, im][..]),
+            ("ffn_down.weight", &[im, d][..]), ("post_ffw_norm.weight", &[d][..]),
+        ] {
+            add(p(nm), dims);
+        }
+        if is_swa[i] { add(p("attn_v.weight"), &[d, hk * hd]); }
+    }
+    let mut w = GgufWriter::new(std::fs::File::create(&p_g4).map_err(|e| Error::Io(e.to_string()))?, &md, specs)?;
+    for b in &blobs { w.write_tensor(b)?; }
+    w.finish()?;
+
+    let (slots, ctx) = (2usize, 1024usize);
+    let (per_slot, block_size) = paged_slot_geometry(ctx, None);
+    let nb = slots * per_slot;
+    for (chunk, want_ring) in [(512usize, 1024usize), (2048usize, 2560usize)] {
+        assert_eq!(paged_swa_ring_rows(win, Some(chunk)), want_ring);
+        let mut entry = ModelEntryConfig::from_serve("g4", Some(p_g4.clone()), ServeConfig {
+            paged_kv: true,
+            slots,
+            ctx_size: ctx,
+            prefill_chunk: chunk,
+            no_tune_profile: true,
+            kv_config: KvCacheConfig::default(), // prefill_chunk == None!
+            ..Default::default()
+        });
+        entry.device = crate::Device::Cpu;
+        entry.exec_mode = crate::ExecMode::Exact;
+        assert_eq!(entry.serve.kv_config.prefill_chunk, None);
+
+        let (est_total, tune) = estimate_model_bytes(&entry, None)?;
+        let est_weights = estimate_path_weight_bytes(&p_g4)?;
+        let kv_norm = KvCacheConfig { prefill_chunk: Some(chunk), ..Default::default() };
+        let pre_kv = estimate_path_paged_kv_bytes(&p_g4, ctx, slots, &kv_norm, false)
+            .ok_or_else(|| Error::Internal("missing Gemma4 paged estimate".into()))?;
+        assert_eq!(est_total, est_weights.saturating_add(pre_kv), "estimate_model_bytes KV mismatch (chunk={chunk})");
+
+        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None)?;
+        assert_eq!(bundle.kv_config.prefill_chunk, Some(chunk));
+        let loaded_kv = bundle.memory_bytes.saturating_sub(bundle.model.weight_bytes() as u64);
+        let want_loaded_kv = (PagedKvPool::estimate_bucketed_bytes_for_model(&bundle.model, nb, block_size, &bundle.kv_config) as u64)
+            .saturating_add(paged_raw_bytes(&bundle.model, &bundle.kv_config, slots, None) as u64);
+        assert_eq!(loaded_kv, want_loaded_kv, "loaded bundle KV mismatch (chunk={chunk})");
+        assert_eq!(loaded_kv, pre_kv, "pre-load estimate must equal loaded bundle reservation (chunk={chunk})");
+
+        let geom = PagedPoolGeometry::from_model(&bundle.model, &bundle.kv_config)?;
+        assert_eq!(geom.swa_specs.len(), 5);
+        assert!(geom.swa_specs.iter().all(|s| s.ring == want_ring), "runtime SWA ring rows mismatch (chunk={chunk})");
+
+        // Programmatic `KvQuant::Auto` on an F32 Gemma 4 GGUF must normalize to dense BF16 before
+        // choosing store dtype (matching loaded `precheck_loaded_paged_kv_model` instead of F32).
+        let mut entry_auto = entry.clone();
+        entry_auto.serve.kv_config.quant = Some(crate::kvcache::KvQuant::Auto);
+        let (est_auto_total, tune_auto) = estimate_model_bytes(&entry_auto, None)?;
+        assert_eq!(
+            est_auto_total,
+            est_weights.saturating_add(pre_kv),
+            "programmatic KvQuant::Auto on F32 Gemma4 must reserve BF16 dense, not F32 (chunk={chunk})"
+        );
+        let bundle_auto = load_model_bundle(&entry_auto, tune_auto, None, false, Arc::new(|| {}), None)?;
+        assert_eq!(bundle_auto.kv_config.quant, None, "loaded Gemma4 paged Auto must resolve to dense None");
+        let loaded_auto_kv = bundle_auto.memory_bytes.saturating_sub(bundle_auto.model.weight_bytes() as u64);
+        assert_eq!(loaded_auto_kv, pre_kv, "Auto pre-load estimate must equal loaded bundle KV bytes (chunk={chunk})");
+    }
+    Ok(())
+}
+
+/// Loader-level regression for malformed oversized Gemma 4 GGUFs (`block_count = 1e9`, truncated
+/// `head_count_kv` array, scalar or omitted SWA pattern): paged admission fails closed with a
+/// bounded `Error::Format` instead of falling through, and contiguous `gguf_kv_geometry` /
+/// `estimate_model_bytes` stay bounded with zero `block_count`-sized allocation.
+#[test]
+fn gemma4_malformed_oversized_gguf_rejected_bounded() -> Result<()> {
+    use crate::gguf::{ArrayValue, GgmlType, Value};
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+    use crate::serve::ServeConfig;
+
+    let tmp = crate::tmp_path::TmpPath::dir("loader-g4-malformed", "case");
+    for (tag, include_pat) in [("scalar-pat", true), ("omitted-pat", false)] {
+        let p = tmp.join(format!("g4_bad_{tag}.gguf"));
+        let mut md = vec![
+            ("general.architecture".into(), Value::String("gemma4".into())),
+            ("gemma4.block_count".into(), Value::U64(1_000_000_000)),
+            ("gemma4.embedding_length".into(), Value::U32(64)),
+            ("gemma4.attention.head_count".into(), Value::U32(4)),
+            ("gemma4.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(vec![2, 2]))),
+            ("gemma4.attention.key_length".into(), Value::U32(512)),
+            ("gemma4.attention.key_length_swa".into(), Value::U32(256)),
+            ("gemma4.attention.sliding_window".into(), Value::U32(512)),
+        ];
+        if include_pat {
+            md.push(("gemma4.attention.sliding_window_pattern".into(), Value::U32(6)));
+        }
+        let mut w = GgufWriter::new(
+            std::fs::File::create(&p).map_err(|e| Error::Io(e.to_string()))?,
+            &md,
+            vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::BF16, dims: vec![64, 16] }],
+        )?;
+        w.write_tensor(&vec![0u8; 64 * 16 * 2])?;
+        w.finish()?;
+
+        let mut paged_entry = ModelEntryConfig::from_serve("g4-bad", Some(p.clone()), ServeConfig {
+            paged_kv: true,
+            slots: 2,
+            ctx_size: 512,
+            no_tune_profile: true,
+            ..Default::default()
+        });
+        paged_entry.device = crate::Device::Cpu;
+        paged_entry.exec_mode = crate::ExecMode::Exact;
+        let err = estimate_model_bytes(&paged_entry, None)
+            .expect_err("malformed Gemma4 paged GGUF must fail admission");
+        assert!(matches!(err, Error::Format(_)), "{tag}: expected Error::Format, got {err:?}");
+
+        assert!(gguf_kv_geometry(&p).is_none(), "{tag}: truncated head_count_kv must decline in O(1)");
+        let mut contig_entry = paged_entry;
+        contig_entry.serve.paged_kv = false;
+        let (bytes, _) = estimate_model_bytes(&contig_entry, None)?;
+        assert!(bytes > 0, "{tag}: contiguous fallback estimate must stay bounded without OOM");
+    }
+    Ok(())
+}

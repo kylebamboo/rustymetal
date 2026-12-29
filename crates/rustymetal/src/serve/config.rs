@@ -253,6 +253,9 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         if explicit {
             entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::TQ4_BOUNDARIES);
         }
+        if let Some(path) = entry.path.as_deref() {
+            super::paged::validate_and_resolve_path_paged_kv_gemma4(path, &mut entry.serve)?;
+        }
         validate_paged_kv_config(
             &entry.serve,
             entry.attn_impl,

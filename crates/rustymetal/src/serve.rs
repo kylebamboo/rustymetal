@@ -325,8 +325,9 @@ impl ShutdownHandle {
 /// Bind `cfg.host:cfg.port` and run the multi-slot server on the calling thread until shutdown.
 pub fn serve_blocking(model: &LlamaModel, tok: &Tokenizer, cfg: ServeConfig) -> Result<()> {
     cfg.validate()?;
+    paged::precheck_loaded_paged_kv_model(model, &cfg)?;
     let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
-    if effective_slots > 1
+    if !cfg.paged_kv && effective_slots > 1
         && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly
     {
         return Err(Error::Unsupported(
@@ -386,23 +387,16 @@ pub fn serve_with_listener_spec(
         ));
     }
     let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
-    if effective_slots > 1
+    if !cfg.paged_kv && effective_slots > 1
         && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly
     {
         return Err(Error::Unsupported(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
     }
-    config::validate_paged_kv_config(
-        &cfg, model.attn_impl, model.exec_mode, model.device, draft.is_some(), false, model.media.is_some(),
+    let kv_cfg = paged::resolve_and_validate_loaded_kv(
+        model, &cfg, None, effective_slots, draft.is_some(), model.media.is_some(),
     )?;
-    let mut kv_cfg = crate::offload::cli::resolve_kv_at_load_for_paged(
-        "serve", model, cfg.kv_config, None, cfg.ctx_size, effective_slots,
-        cfg.explicit_tune_overrides.contains(config::ExplicitServeOverrides::TQ4_BOUNDARIES),
-        cfg.paged_kv,
-    )?;
-    kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(cfg.prefill_chunk));
-    paged::validate_paged_kv_model(model, &cfg, &kv_cfg)?;
     if let Some(dm) = draft {
         check_draft_arch(model, dm, kv_cfg.for_draft())?;
     }

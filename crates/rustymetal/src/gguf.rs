@@ -476,6 +476,8 @@ pub fn parse_header_from_file(path: &Path) -> Result<Header> {
     parse_header_from_open_file(&mut f, path).map(|(h, _)| h)
 }
 
+pub(crate) use split::split_sibling_paths;
+
 pub(crate) fn header_usize(h: &Header, key: &str) -> Result<Option<usize>> {
     match h.get(key) {
         None => Ok(None),

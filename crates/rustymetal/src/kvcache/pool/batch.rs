@@ -4,6 +4,7 @@ use super::super::pool_alloc::lock_alloc;
 use super::super::{KvPlane, u32_of};
 use super::{BlockAllocator, PagedKvPool, PagedSeq};
 use super::paged_sealed::{self, seal_tx::{RawLayer, SealedPool}};
+use super::swa::{SwaBatchState, SwaRingSlot};
 use crate::linear::LinearState;
 use crate::{Array, AttnImpl, Dtype, Error, ExecMode, Result};
 use std::sync::{Arc, Mutex};
@@ -85,6 +86,7 @@ pub struct PagedBatchWriteTx<'a> {
     pending_raw: Vec<Vec<RawLayer>>,
     pending_linear: Vec<Option<Vec<Option<LinearState>>>>,
     staged_linear: Vec<Vec<bool>>,
+    swa: SwaBatchState,
     written_layers: Vec<bool>,
     committed: bool,
 }
@@ -98,6 +100,17 @@ impl<'a> PagedBatchWriteTx<'a> {
     /// Read-only access to `slot`'s committed pre-step recurrent state at `model_layer`.
     pub(crate) fn linear_state(&self, slot: usize, model_layer: usize) -> Option<&LinearState> {
         self.seqs.get(slot).and_then(|s| s.linear_state(model_layer))
+    }
+
+    /// Read-only access to `slot`'s committed pre-step SWA ring at `swa_idx` and `ring_end`.
+    pub(crate) fn swa_slot(&self, slot: usize, swa_idx: usize) -> Option<(&SwaRingSlot, usize)> {
+        let seq = self.seqs.get(slot)?;
+        Some((seq.swa.as_ref()?.get(swa_idx)?, seq.swa_ring_end()))
+    }
+
+    /// Stage updated SWA ring buffers `(k, v)` for `(slot, swa_idx)` to commit atomically.
+    pub(crate) fn set_swa_layer(&mut self, slot: usize, swa_idx: usize, k: Array, v: Array) -> Result<()> {
+        self.swa.set_layer(slot, swa_idx, k, v)
     }
 
     /// Stage an updated recurrent [`LinearState`] for `(slot, model_layer)` to commit atomically
@@ -416,6 +429,17 @@ impl<'a> PagedBatchWriteTx<'a> {
                 "PagedBatchWriteTx: recurrent sequence cannot commit without recurrent pool geometry".into(),
             ));
         }
+        let mut plan_ts = Vec::new();
+        let mut plan_spans = Vec::new();
+        if self.pool.geom.has_swa() {
+            plan_ts = self.slots.iter().map(|s| s.t).collect();
+            plan_spans = self.slots.iter().map(|s| (s.start_pos, s.t)).collect();
+            self.swa.check_staged(&self.pool.geom, &self.seqs, &plan_ts)?;
+        } else if self.slots.iter().zip(&self.seqs).any(|(plan, seq)| plan.t > 0 && seq.has_swa_rings()) {
+            return Err(Error::Unsupported(
+                "PagedBatchWriteTx: SWA sequence cannot commit without SWA pool geometry".into(),
+            ));
+        }
         if let Some(sealed) = &self.pending_sealed {
             let orig = self.pool.sealed.as_ref().ok_or_else(|| Error::Internal("missing committed sealed pool".into()))?;
             for (base, pending) in orig.arrays().zip(sealed.arrays()) {
@@ -427,10 +451,7 @@ impl<'a> PagedBatchWriteTx<'a> {
             refs.extend(sealed.arrays());
             refs.extend(self.pending_raw.iter().flatten().flat_map(RawLayer::arrays));
             for slot in self.pending_linear.iter().flatten() {
-                for st in slot.iter().flatten() {
-                    refs.push(&st.conv);
-                    refs.push(&st.s);
-                }
+                for st in slot.iter().flatten() { refs.push(&st.conv); refs.push(&st.s); }
             }
             crate::eval(&refs)?;
         } else if any_writes || !self.cow_new.is_empty() {
@@ -451,37 +472,32 @@ impl<'a> PagedBatchWriteTx<'a> {
                 self.pending_v[l].push_arrays(&mut refs);
             }
             for slot in self.pending_linear.iter().flatten() {
-                for st in slot.iter().flatten() {
-                    refs.push(&st.conv);
-                    refs.push(&st.s);
-                }
+                for st in slot.iter().flatten() { refs.push(&st.conv); refs.push(&st.s); }
             }
-            // Waits for InFlight GPU command buffers before returning Ok(()).
-            crate::eval(&refs)?;
+            if self.pool.geom.has_swa() {
+                self.swa.push_eval_refs(&mut refs);
+                self.swa.eval_with_donation(&mut self.seqs, &plan_spans, &refs)?;
+            } else {
+                crate::eval(&refs)?;
+            }
         } else {
             let mut refs = roots.to_vec();
             for slot in self.pending_linear.iter().flatten() {
-                for st in slot.iter().flatten() {
-                    refs.push(&st.conv);
-                    refs.push(&st.s);
-                }
+                for st in slot.iter().flatten() { refs.push(&st.conv); refs.push(&st.s); }
             }
-            if !refs.is_empty() {
-                crate::eval(&refs)?;
-            }
+            if !refs.is_empty() { crate::eval(&refs)?; }
         }
         self.pool.k_pool = std::mem::take(&mut self.pending_k);
         self.pool.v_pool = std::mem::take(&mut self.pending_v);
         self.pool.sealed = self.pending_sealed.take();
         if any_writes {
-            for (seq, raw) in self.seqs.iter_mut().zip(self.pending_raw.drain(..)) {
-                seq.raw = Some(raw);
-            }
+            for (seq, raw) in self.seqs.iter_mut().zip(self.pending_raw.drain(..)) { seq.raw = Some(raw); }
         }
         for ((seq, lin), plan) in self.seqs.iter_mut().zip(self.pending_linear.drain(..)).zip(&self.slots) {
-            if plan.t > 0 && lin.is_some() {
-                seq.linear = lin;
-            }
+            if plan.t > 0 && lin.is_some() { seq.linear = lin; }
+        }
+        if self.pool.geom.has_swa() {
+            self.swa.commit(&mut self.seqs, &plan_ts);
         }
         for (seq, plan) in self.seqs.iter_mut().zip(self.slots.iter_mut()) {
             seq.blocks = std::mem::take(&mut plan.target_blocks);
@@ -563,6 +579,11 @@ impl PagedKvPool {
             if self.geom.has_recurrent && seq.linear.as_ref().is_none_or(|v| v.len() != self.geom.total_layers()) {
                 return Err(Error::InvalidArgument(
                     "PagedKvPool: recurrent sequence missing matching linear state slots".into(),
+                ));
+            }
+            if self.geom.has_swa() && seq.swa.as_ref().is_none_or(|v| v.len() != self.geom.swa_specs.len()) {
+                return Err(Error::InvalidArgument(
+                    "PagedKvPool: SWA sequence missing matching SWA ring slots".into(),
                 ));
             }
             let off = seq.len;
@@ -713,21 +734,12 @@ impl PagedKvPool {
             seqs.iter().map(|s| s.linear.clone()).collect();
         let staged_len = if self.geom.has_recurrent { self.geom.total_layers() } else { 0 };
         let staged_linear = vec![vec![false; staged_len]; seqs.len()];
+        let swa = SwaBatchState::new(&self.geom, seqs);
         let seq_refs: Vec<&'a mut PagedSeq> = seqs.iter_mut().map(|s| &mut **s).collect();
         Ok(PagedBatchWriteTx {
-            pool: self,
-            seqs: seq_refs,
-            slots,
-            cow_new,
-            new_tail,
-            pending_k,
-            pending_v,
-            pending_sealed,
-            pending_raw,
-            pending_linear,
-            staged_linear,
-            written_layers: vec![false; layers],
-            committed: false,
+            pool: self, seqs: seq_refs, slots, cow_new, new_tail, pending_k, pending_v,
+            pending_sealed, pending_raw, pending_linear, staged_linear, swa,
+            written_layers: vec![false; layers], committed: false,
         })
     }
 }

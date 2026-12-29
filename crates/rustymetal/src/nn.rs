@@ -50,6 +50,22 @@ pub use loop_spans::{
     looped_layer_spans_from_path, precheck_loop_passes_path,
 };
 pub use model::LlamaModel;
+
+/// True when a Hugging Face `config.json` matches any `pat` in either `root.model_type` or
+/// `root.text_config.model_type` (covering multimodal/wrapper configs around text decoders).
+pub(crate) fn is_hf_model_type(root: &Json, pat: &[&str]) -> bool {
+    let model_type = root.get("model_type").and_then(Json::as_str);
+    let text_mt = root
+        .get("text_config")
+        .and_then(|t| t.get("model_type"))
+        .and_then(Json::as_str);
+    model_type.is_some_and(|m| pat.contains(&m)) || text_mt.is_some_and(|m| pat.contains(&m))
+}
+
+/// True when `root` identifies a Gemma 4 safetensors checkpoint (either root or `text_config`).
+pub(crate) fn is_gemma4_hf_config(root: &Json) -> bool {
+    is_hf_model_type(root, &["gemma4", "gemma4_text"])
+}
 pub use weights::Weights;
 use std::collections::HashMap;
 

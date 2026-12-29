@@ -94,8 +94,9 @@ advanced / research options:
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
-  --paged-kv                       Block-paged KV scheduler (--attn auto|exact|flash, head_dim <= 512 for flash; dense, tq4, or tq-k8v4)
-                                   Fast GPU also supports tq-k4v2, tq-k3v2, and sealed --kv-sparse-top-k
+  --paged-kv                       Block-paged KV scheduler (--attn auto|exact|flash, head_dim <= 512 for flash; dense, tq4, or tq-k8v4;
+                                   Gemma 4 non-PLE is dense-only on global layers with per-slot SWA rings sized to W + prefill_chunk,
+                                   64-row aligned, 1024 default when unset). Fast GPU also supports tq-k4v2, tq-k3v2, and sealed --kv-sparse-top-k
   --kv-spill-dir DIR               NVMe spill slab directory for tiered paged sealed KV (requires --paged-kv + sealed KV)
   --kv-gpu-pages N                 GPU-resident sealed page cap per layer >= 1 (requires --paged-kv + sealed KV)
   --kv-spill-kappa N               Target cold page-ins per layer per step >= 1 (default: 2)
@@ -541,7 +542,11 @@ pub(super) fn validate_sidecar_flags(cfg: &mut rustymetal::serve::ServeConfig, h
 
 pub(super) fn run_router(cfg: rustymetal::serve::RouterConfig, models: Vec<rustymetal::serve::ModelEntryConfig>) -> rustymetal::Result<()> {
     for model in &models {
-        for res in [model.validate_draft_startup(), model.validate_loop_passes_startup()] {
+        for res in [
+            model.validate_draft_startup(),
+            model.validate_loop_passes_startup(),
+            model.validate_paged_kv_startup(),
+        ] {
             match res {
                 Ok(()) => {}
                 Err(rustymetal::Error::InvalidArgument(message) | rustymetal::Error::Unsupported(message)) => {

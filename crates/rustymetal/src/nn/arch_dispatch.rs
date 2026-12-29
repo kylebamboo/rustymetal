@@ -61,23 +61,21 @@ impl LlamaModel {
         }
         if self.config.sliding_window.is_some() || self.config.layer_attn.is_some() {
             caps.kv.supports_context_shift = false;
-            caps.kv.supports_paged_kv = false;
+            if self.gemma4.is_none() || self.config.sliding_window.is_some() { caps.kv.supports_paged_kv = false; }
         }
         if self.config.attn_temp_scale.is_some()
             || matches!(self.config.rope_scaling, crate::rope::Scaling::Dynamic { .. })
         {
             caps.kv.supports_context_shift = false;
         }
-        if let Some(g4) = &self.gemma4
-            && g4.config.has_ple_or_kv_sharing()
-        {
+        if let Some(g4) = &self.gemma4 && g4.config.has_ple_or_kv_sharing() {
             caps.depth.native_batch_decode = NativeBatchKind::SingleSlotOnly;
+            caps.kv.supports_paged_kv = false;
             caps.surgery.supports_imatrix = false;
-        } else if self.steer.is_some()
-            || (self.qwen4.is_some() && self.attn_impl == crate::AttnImpl::Flash)
-        {
+        } else if self.steer.is_some() || (self.qwen4.is_some() && self.attn_impl == crate::AttnImpl::Flash) {
             caps.depth.native_batch_decode = NativeBatchKind::FallbackPerSlot;
         }
+        if self.gemma4.as_ref().is_some_and(|g4| !g4.config.is_swa.iter().any(|&s| !s)) { caps.kv.supports_paged_kv = false; }
         if let Some(g5) = &self.glm5 {
             if g5.config.loop_cfg.is_some() {
                 caps.depth.depth_kind = DepthKind::LoopedCore;

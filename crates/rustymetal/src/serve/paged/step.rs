@@ -261,9 +261,13 @@ pub(in crate::serve) fn step_fallback_slot_paged(
             allow_prefix_reuse,
             Some(ctx.sched),
         );
+        let effective_chunk = paged
+            .pool
+            .max_swa_append_tokens()
+            .map_or(step_prefill_chunk, |cap| step_prefill_chunk.min(cap).max(1));
         let end = next_prefill_end(
             act.prefill_pos,
-            step_prefill_chunk,
+            effective_chunk,
             prompt_len,
             &[
                 act.sys_anchor_at,

@@ -55,6 +55,33 @@ fn infer_zero_tensor_split_count(path: &Path) -> Option<usize> {
     sib2.is_file().then_some(count)
 }
 
+/// Upper bound on sibling shard count scanned by bounded header-only preflight inspection.
+const MAX_PRECHECK_SPLIT_SHARDS: usize = 1024;
+
+/// Enumerate sibling shard paths (`2..=split.count`) for a shard-1 GGUF header without opening or
+/// mapping any files. Returns empty for single-file GGUFs, non-shard-1 headers, or invalid counts.
+pub(crate) fn split_sibling_paths(path: &Path, header: &Header) -> Vec<PathBuf> {
+    if header_usize(header, "split.no").ok().flatten().is_some_and(|n| n > 0) {
+        return Vec::new();
+    }
+    let mut split_count = header_usize(header, "split.count").ok().flatten();
+    if split_count == Some(0) {
+        return Vec::new();
+    }
+    if split_count.is_none() && header.tensors.is_empty() {
+        split_count = infer_zero_tensor_split_count(path);
+    }
+    let Some(count) = split_count.filter(|&c| c > 1 && c <= MAX_PRECHECK_SPLIT_SHARDS) else {
+        return Vec::new();
+    };
+    let Ok((dir, stem, ext)) = split_shard1_parts(path, count) else {
+        return Vec::new();
+    };
+    (1..count)
+        .map(|s| dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1)))
+        .collect()
+}
+
 fn open_shard_image(path: &Path, max: usize, header_only: bool) -> Result<(FileImage, Header)> {
     FileImage::open_with_barriers(path, max, header_only, |file, total| {
         let h = parse_with(file, total)?;

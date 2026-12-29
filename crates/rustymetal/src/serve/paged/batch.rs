@@ -115,6 +115,8 @@ fn select_paged_piggyback(
         any_active_stream_decode,
         None,
     );
+    let swa_cap = paged.pool.max_swa_append_tokens();
+    let step_prefill_chunk = swa_cap.map_or(step_prefill_chunk, |cap| step_prefill_chunk.min(cap).max(1));
     let anchors = [
         act.sys_anchor_at,
         act.shared_anchor_at,
@@ -126,6 +128,7 @@ fn select_paged_piggyback(
         .chunk_policy
         .prefill_chunk
         .min(ctx.chunk_policy.mem_ceiling);
+    let ceil = swa_cap.map_or(ceil, |cap| ceil.min(cap).max(1));
     let uncapped_end = next_prefill_end(start, ceil, prompt_len, &anchors);
     let tile_capped = ctx.chunk_policy.uses_tile_slack(true) && end < uncapped_end;
     if end <= start {

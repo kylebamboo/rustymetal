@@ -6,6 +6,7 @@
 mod batch_decode;
 mod kv;
 mod kv_estimate;
+mod paged_forward;
 mod probes;
 pub(crate) mod safetensors;
 pub(crate) use batch_decode::forward_batch_tokens_selected;
@@ -14,6 +15,7 @@ pub(crate) use batch_decode::{
     run_gemma4_moe_mode, run_gemma4_moe_pre_down,
 };
 pub(crate) use kv_estimate::adjust_kv_estimate;
+pub(crate) use paged_forward::forward_batch_tokens_paged_gemma4;
 pub(crate) use probes::{probe_attention_o_inputs, probe_attention_weights, probe_mlp_activations};
 
 use crate::inkling2::tanh_f32;

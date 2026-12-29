@@ -449,6 +449,7 @@ fn paged_batch_tx_recurrent_eval_fault_rolls_back_linear_state() -> Result<()> {
         has_recurrent: true,
         recurrent_layers: vec![0, 2],
         swa_specs: Vec::new(),
+        layer_to_swa: vec![None; 4],
     };
     let mut s0 = pool.new_seq();
     let q0 = Array::from_slice(&vec![0.1f32; h * 6 * hd], &[1, h, 6, hd], Device::Gpu)?;

@@ -922,20 +922,41 @@ this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv
 - [`LlamaModel::forward_batch_tokens_paged`] drives `B >= 1` ragged sequences in one `[1, M_tot, hidden_size]`
   projection/MLP graph and one `eval` via `PagedBatchWriteTx`, returning `[m_s, vocab_size]` when
   `all_rows_per_slot[s]` is `true` or `[1, vocab_size]` (last row) when `false`. Eligible for
-  `ArchId::Standard | ArchId::MiniCpm5 | ArchId::Qwen35Hybrid | ArchId::Lfm2` with
-  `sliding_window == None`, `layer_attn == None`, no Llama 4, no residual steering, and no multimodal
+  `ArchId::Standard | ArchId::MiniCpm5 | ArchId::Qwen35Hybrid | ArchId::Lfm2` (and non-PLE,
+  non-KV-sharing `ArchId::Gemma4` in dense unquantised global KV mode) with
+  `sliding_window == None`, `layer_attn == None` (except non-PLE `Gemma4`), no Llama 4, no residual steering, and no multimodal
   projector, under `ExecMode::Exact` (GPU or CPU, `AttnImpl::Exact` or `AttnImpl::Flash` with `D <= 512`)
   or `ExecMode::Fast` on GPU (dense, legacy `Tq4` / `TqK8V4`, or sealed `SealedTq4` / `TqK4V2` / `TqK3V2`
-  with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}`), preserving `q_norm`/`k_norm`,
+  with optional `dyadic_sparse` across `D ∈ {64, 80, 128, 256, 512}` on non-Gemma4 models), preserving `q_norm`/`k_norm`,
   `output_gate`, `attn_temp_scale`, and active LoRA adapters (refused on LFM2). `PagedPoolGeometry`
   (`pool/geom.rs`, derived from `KvModelTopology::from_model`) compacts `PagedKvPool` to `num_attn_layers`
-  (`~75%` fewer pool layers on 3:1 hybrids). [Hybrid recurrent paging](#hybrid-recurrent-paging)
-  defines the per-sequence state commit and memory accounting. Dense `Exact` matches contiguous `forward` / `forward_batch_tokens_selected` under
+  (`~75%` fewer pool layers on 3:1 hybrids) or `N_glo` global layers (`~1/6` of layers on 5:1 `Gemma4`).
+  [Hybrid recurrent paging](#hybrid-recurrent-paging) defines the per-sequence state commit and memory accounting.
+  On non-PLE, non-KV-sharing `Gemma4` (`26B-A4B`, `31B`; `gemma4/paged_forward.rs`),
+  only the global layers (`D = 512`, `W = 0`, `scale = 1.0`, storing distinct post-RoPE `K` and unit-norm `V`
+  for dense `k_eq_v`) are pooled in `PagedKvPool`, while 5:1 sliding-window layers (`D = 256`, `W > 0`)
+  live in per-sequence bounded dense rings (`PagedSeq::swa: Option<Vec<SwaRingSlot>>`, capacity
+  `ring = paged_swa_ring_rows(W, prefill_chunk)` = `W + prefill_chunk` rounded up to a 64-row multiple,
+  defaulting `prefill_chunk` to `1024` when unset or `0`, staged and committed atomically in
+  `PagedBatchWriteTx` with the retained-ring rewind guard
+  `prefix rewind target precedes retained SWA ring history` and exact-anchor-only
+  radix forks). `Gemma4` PLE / KV-sharing models (`E2B`/`E4B`), 2-bit value quantisation on shared `K=V`
+  global planes (`KvModelTopology::allows_v2b`), and quantised/sealed `Gemma4` paged global KV fail closed
+  (both header-only pre-load via `validate_path_paged_kv_gemma4` and at load; `--kv-quant auto` resolves
+  to dense on non-PLE `Gemma4`).
+  Dense `Exact` matches contiguous `forward` / `forward_batch_tokens_selected` under
   matched per-slot call segmentation (contiguous `forward` may split prompts on `cache.forward_chunk()`,
   whereas `forward_batch_tokens_paged` executes the caller-supplied slot spans) at
   **0-ULP (`to_bits()`)** on both GPU and CPU (and **0-ULP `GPU == CPU == contiguous Flash`** under
   `AttnImpl::Flash`); `Tq4` / `TqK8V4` `Exact` is **0-ULP GPU == CPU**. On any error, `pool` and every
-  `seq` (including `seq.linear`) stay rolled back to their pre-call state.
+  `seq` stay rolled back to their pre-call logical state (`seq.len`, global block table, `seq.linear`,
+  and the preserved old SWA rows `[(len + 1).saturating_sub(window)..len]` required by the next query
+  at position `len` survive exact continuation). For SWA pools, an in-place donated wrapped write of up
+  to the admitted maximum span `t = ring - window + 1` that faults mid-`eval` may overwrite evicted ring
+  slots up to and including row `len - window` while leaving `[(len + 1).saturating_sub(window)..len]`
+  bit-exact; rollback conservatively advances `swa_ring_highwater = max(swa_ring_highwater, start_pos + t)`,
+  which can shrink older rewindable history per `(prefix_len + 1).saturating_sub(window) >= highwater.saturating_sub(ring)`
+  while preserving exact `0-ULP` continuation from `seq.len`.
 - `PagedKvPool::bucketed_bytes` and `PagedKvPool::estimate_bucketed_bytes(_for_model)` report the 16 KiB
   page-bucketed (`alloc::bucket`) backing pool bytes plus score scratch, TQ4 boundary-Q8 gather temporary
   allowance, and (for legacy `Tq4` / `TqK8V4` pools) the `128 MiB` (`KV_PREFILL_SCRATCH`) prefill scratch allowance.

@@ -75,7 +75,7 @@ fn mmproj_bytes_budget(has_media: bool, mmproj: &[std::path::PathBuf]) -> Result
     Ok(file.saturating_add((crate::vision::DEFAULT_MEDIA_BUDGET as u64).saturating_mul(modalities)))
 }
 
-use kv_est::gemma4_safetensors_kv_elems_per_token;
+use kv_est::{array_sum, gemma4_gguf_kv_elems, gemma4_safetensors_kv_elems_per_token};
 
 /// Exact per-token K + V byte estimate for a uniform GQA layer stack (accounting for `34 B / 64 dims`
 /// TQ4 planes, asymmetric `TqK8V4`, and boundary-layer Q8 protection).
@@ -163,11 +163,12 @@ fn gguf_kv_elems_per_token(path: &Path) -> Option<u64> {
     gguf_kv_geometry(path).map(|g| g.elems)
 }
 
-/// KV geometry from a GGUF header without mapping weights.
+/// KV geometry from a GGUF header via plain reads (zero `mmap`, zero Metal init).
 fn gguf_kv_geometry(path: &Path) -> Option<GgufKvGeom> {
-    let g = crate::gguf::Gguf::open_header_only(path, crate::Device::Cpu).ok()?;
-    let arch = g.get("general.architecture")?.as_str()?.to_string();
-    let get = |k: &str| g.get(&format!("{arch}.{k}"));
+    let h = crate::gguf::parse_header_from_file(path).ok()?;
+    let hdr_get = |k: &str| h.metadata.iter().find(|(mk, _)| mk == k).map(|(_, v)| v);
+    let arch = hdr_get("general.architecture")?.as_str()?.to_string();
+    let get = |k: &str| hdr_get(&format!("{arch}.{k}"));
     let int = |k: &str| get(k).and_then(crate::gguf::Value::as_u64);
     // Nanbeige runs its `block_count` blocks `num_loops` times, each pass with its own KV slots
     let loops = if arch == "nanbeige" { int("num_loops").unwrap_or(1).max(1) } else { 1 };
@@ -189,29 +190,7 @@ fn gguf_kv_geometry(path: &Path) -> Option<GgufKvGeom> {
     let key_len = int("attention.key_length").or_else(|| int("embedding_length").map(|d| d / heads.max(1)))?;
     let value_len = int("attention.value_length").unwrap_or(key_len);
     if arch == "gemma4" {
-        let n_layers = usize::try_from(layers).ok()?;
-        let shared = usize::try_from(int("attention.shared_kv_layers").unwrap_or(0)).ok()?;
-        let donors = n_layers.saturating_sub(shared);
-        let key_swa = int("attention.key_length_swa").unwrap_or(key_len);
-        let val_swa = int("attention.value_length_swa").unwrap_or(key_swa);
-        let is_swa: Vec<bool> = match get("attention.sliding_window_pattern") {
-            Some(v) if v.as_array().is_some() => v.as_array()?.as_bools()?.get(..n_layers)?.to_vec(),
-            Some(v) => reference::muse::swa_pattern_from_period(n_layers, usize::try_from(v.as_u64()?).ok()?),
-            None => reference::muse::swa_pattern_from_period(n_layers, 6),
-        };
-        let hkvs: Vec<u64> = match get("attention.head_count_kv") {
-            None => vec![heads; n_layers],
-            Some(v) => match (v.as_u64(), v.as_array()) {
-                (Some(n), _) => vec![n; n_layers],
-                (None, Some(a)) => a.to_u64s()?.get(..n_layers)?.to_vec(),
-                (None, None) => return None,
-            },
-        };
-        let mut elems = 0u64;
-        for i in 0..donors {
-            let kv_dim = if is_swa[i] { key_swa.saturating_add(val_swa) } else { key_len.saturating_add(value_len) };
-            elems = elems.saturating_add(hkvs[i].saturating_mul(kv_dim));
-        }
+        let elems = gemma4_gguf_kv_elems(&h, layers, heads, key_len, value_len)?;
         return Some(GgufKvGeom { elems, is_mla: false, uniform_gqa: None });
     }
     let (kv_heads_total, uniform_hkv) = match get("attention.head_count_kv") {
@@ -236,23 +215,6 @@ fn gguf_kv_geometry(path: &Path) -> Option<GgufKvGeom> {
     })
 }
 
-/// Sum of an integer GGUF array (negative entries count as 0).
-fn array_sum(a: &crate::gguf::ArrayValue) -> Option<u64> {
-    use crate::gguf::ArrayValue as A;
-    let s: u64 = match a {
-        A::U8(v) => v.iter().map(|&x| u64::from(x)).sum(),
-        A::U16(v) => v.iter().map(|&x| u64::from(x)).sum(),
-        A::U32(v) => v.iter().map(|&x| u64::from(x)).sum(),
-        A::U64(v) => v.iter().sum(),
-        A::I8(v) => v.iter().map(|&x| u64::try_from(x).unwrap_or(0)).sum(),
-        A::I16(v) => v.iter().map(|&x| u64::try_from(x).unwrap_or(0)).sum(),
-        A::I32(v) => v.iter().map(|&x| u64::try_from(x).unwrap_or(0)).sum(),
-        A::I64(v) => v.iter().map(|&x| u64::try_from(x).unwrap_or(0)).sum(),
-        _ => return None,
-    };
-    Some(s)
-}
-
 impl ModelEntryConfig {
     /// Validate the configured draft source before inspecting target weights.
     #[doc(hidden)]
@@ -264,6 +226,15 @@ impl ModelEntryConfig {
         let (Some(p), Some(path)) = (self.serve.loop_passes, self.path.as_deref()) else { return Ok(()); };
         if crate::encoder::is_encoder_path(path) { return super::encoder::refuse_decoder_options(&self.serve); }
         crate::nn::precheck_loop_passes_path(path, p)
+    }
+
+    /// Header-only pre-load validation for per-model Gemma 4 `--paged-kv` compatibility.
+    #[doc(hidden)]
+    pub fn validate_paged_kv_startup(&self) -> Result<()> {
+        match self.path.as_deref() {
+            Some(path) => super::paged::validate_path_paged_kv_gemma4(path, &self.serve),
+            None => Ok(()),
+        }
     }
 }
 
@@ -278,10 +249,12 @@ pub(crate) fn load_model_bundle(
 ) -> Result<LoadedBundle> {
     cfg.validate_draft_startup()?;
     cfg.validate_loop_passes_startup()?;
+    cfg.validate_paged_kv_startup()?;
     let path = cfg.path.as_deref().ok_or_else(|| {
         Error::InvalidArgument(format!("model {:?} has no path configured", cfg.alias))
     })?;
     super::fuse_adapter::precheck_entry_fuse(cfg, path)?;
+    super::paged::validate_path_paged_kv_gemma4(path, &cfg.serve)?;
     let auto_sidecar = cfg.draft_path.as_deref().map(crate::mtp::sidecar::SidecarDraftHead::recognizes)
         .transpose()?.unwrap_or(false);
     if cfg.serve.fuse_adapter.is_some() && auto_sidecar {
@@ -477,7 +450,7 @@ fn build_loaded_bundle_with_wsp(
     let _thresholds = crate::T1ThresholdsGuard::new(serve_config.t1_thresholds)?;
     super::spec_sidecar::check_draft_embeddings(cfg, draft.is_some())?;
     let effective_slots = if cfg.serve.embeddings_only { 0 } else { cfg.serve.slots };
-    if effective_slots > 1
+    if !cfg.serve.paged_kv && effective_slots > 1
         && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly
     {
         return Err(Error::Unsupported(
@@ -488,16 +461,10 @@ fn build_loaded_bundle_with_wsp(
         let digest = mounted_wsp.overlay.as_ref().and_then(|(key, _)| key.lowrank()).map(|(sha, _)| sha);
         super::spec_sidecar::load(path, &model, &tok, &cfg.serve, digest).map(Arc::new)
     }).transpose()?;
-    super::config::validate_paged_kv_config(
-        &cfg.serve, model.attn_impl, model.exec_mode, model.device, draft.is_some(), false,
+    let resolved_kv = super::paged::resolve_and_validate_loaded_kv(
+        &model, &cfg.serve, cfg.path.as_deref(), effective_slots, draft.is_some(),
         !cfg.mmproj.is_empty() || model.media.is_some(),
     )?;
-    let resolved_kv = crate::offload::cli::resolve_kv_at_load_for_paged(
-        "serve", &model, cfg.serve.kv_config, cfg.path.as_deref(), cfg.serve.ctx_size, effective_slots,
-        cfg.serve.explicit_tune_overrides.contains(super::config::ExplicitServeOverrides::TQ4_BOUNDARIES),
-        cfg.serve.paged_kv,
-    )?;
-    super::paged::validate_paged_kv_model(&model, &cfg.serve, &resolved_kv)?;
     if let Some(dm) = draft.as_ref() {
         check_draft_arch(&model, dm, resolved_kv.for_draft())?;
     }

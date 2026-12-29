@@ -32,3 +32,4 @@ mod shutdown;
 mod wsp_mount_responses_and_ollama_boundaries;
 mod paged_kv_flash;
 mod paged_kv_archs;
+mod paged_kv_gemma4;

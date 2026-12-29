@@ -157,8 +157,6 @@ impl LlamaModel {
         let cfg_path = dir.join("config.json");
         let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
         let root = json::parse_bytes(&text)?;
-        let text_mt = root.get("text_config").and_then(|t| t.get("model_type")).and_then(json::Json::as_str);
-        let model_type = root.get("model_type").and_then(json::Json::as_str);
         let sampling_arch = crate::gguf::SamplingArch::from_hf_config(&root);
         let max_pos = root
             .get("text_config")
@@ -167,15 +165,12 @@ impl LlamaModel {
             .and_then(json::Json::as_u64)
             .and_then(|v| usize::try_from(v).ok())
             .filter(|&v| v > 0);
-        let is_mt = |pat: &[&str]| {
-            model_type.is_some_and(|m| pat.contains(&m)) || text_mt.is_some_and(|m| pat.contains(&m))
-        };
-        let mut m = if is_mt(&["gemma4", "gemma4_text"]) {
+        let mut m = if super::is_gemma4_hf_config(&root) {
             match borrowed {
                 Some(w) => crate::gemma4::safetensors::load(&root, w, device)?,
                 None => crate::gemma4::safetensors::load(&root, &Weights::open_dir(dir, device)?, device)?,
             }
-        } else if is_mt(&["inkling2", "inkling2_loop", "inkling2_text", "inkling2_loop_text"]) {
+        } else if super::is_hf_model_type(&root, &["inkling2", "inkling2_loop", "inkling2_text", "inkling2_loop_text"]) {
             match borrowed {
                 Some(w) => crate::inkling2::safetensors::load(dir, &root, w, device)?,
                 None => crate::inkling2::safetensors::load(dir, &root, &Weights::open_dir(dir, device)?, device)?,

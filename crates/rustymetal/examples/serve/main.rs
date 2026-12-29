@@ -386,7 +386,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str))?;
         let mut loaded = match load_router_config_file(Path::new(&cfg_path)) {
             Ok(loaded) => loaded,
-            Err(Error::InvalidArgument(msg)) => {
+            Err(Error::InvalidArgument(msg) | Error::Unsupported(msg)) => {
                 eprintln!("{msg}");
                 std::process::exit(2);
             }
@@ -421,10 +421,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         };
         cfg.kv_config.dyadic_sparse = Some(sparse.with_delta_mode(delta));
     }
-    cli::validate_paged_kv_cli(
-        &cfg, attn, cpu, exact_t2, draft_path.is_some(), explicit.low_mem, !mmproj.is_empty(),
+    args::validate_paged_kv_startup_cli(
+        &mut cfg, model_opt.as_deref(), &multi_models, attn, cpu, exact_t2,
+        draft_path.is_some(), explicit.low_mem, !mmproj.is_empty(), tq4_protect_explicit,
     );
-    cli::validate_kv_flags(&cfg, tq4_protect_explicit, cpu || exact_t2);
     cli::validate_sidecar_flags(&mut cfg, draft_path.is_some(), &seen_flags);
     if cfg.mtp_draft_k.is_some_and(|k| k > 0) && draft_path.is_some() {
         eprintln!("--mtp cannot be combined with --draft-model (choose one speculative decoder)");
@@ -482,14 +482,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             let mut model_cfg = cfg.clone();
             // Each model keeps its persisted KV in its own subdirectory.
             cli::scope_dirs(&mut model_cfg, &alias);
-            let mut e = ModelEntryConfig::from_serve(alias, Some(path_str.into()), model_cfg);
+            let mut e = ModelEntryConfig::from_serve(alias, Some(path_str.clone().into()), model_cfg);
             e.device = device;
             e.exec_mode = exec_mode;
             e.attn_impl = attn_impl;
             e.matmul_impl = matmul;
             e.f32_residual = f32_residual;
             e.mmproj = model_mmproj.into_iter().map(Into::into).collect();
+            args::validate_path_paged_kv_gemma4_cli(Path::new(&path_str), &mut e.serve);
             cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
+            cli::validate_kv_flags(&e.serve, tq4_protect_explicit, cpu || exact_t2);
             e.allow_mmproj_mismatch = allow_mmproj_mismatch;
             entries.push(e);
         }

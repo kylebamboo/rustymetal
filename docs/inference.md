@@ -331,10 +331,15 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   decode-then-unrotate definition, not against the pre-quant activation. Windowed TQ4 and sealed KV return
   `kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1`;
   Llama 4 returns `"--paged-kv: Llama 4 decoder is not supported in paged serve yet"`.
+  Non-PLE, non-KV-sharing Gemma 4 (`26B-A4B`, `31B`) supports dense unquantised global KV paging with per-slot
+  bounded dense SWA rings; Gemma 4 PLE / KV-sharing models return
+  `"--paged-kv: Gemma 4 PLE / KV-sharing models are not supported in paged serve yet"`, quantised/sealed Gemma 4
+  paged KV returns `"--paged-kv: Gemma 4 paged KV supports dense unquantised global KV only"`, and `tq-k4v2`/`tq-k3v2`
+  on shared `K=V` global planes enforces `KvModelTopology::allows_v2b`.
   Affine quantisation, unresolved `Auto`, a window, sinks, non-eligible recurrent architectures (Nemotron-H Mamba2, Qwen4, Inkling 2, GLM-5, NemoChonk, DeepSeek-V4.1), dynamic RoPE with paged sparse KV
   (`"paged sparse KV does not support dynamic RoPE scaling"`), non-Fast or CPU sealed KV
   (`"paged sealed KV requires Fast GPU execution"`), and the same non-full models (sliding window,
-  per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, populated `mla_kv`)
+  per-layer attention, gpt-oss, Muse, DeepSeek2, Nanbeige, populated `mla_kv`)
   stay refused (`"paged_kv: only full-mode non-quantised KV is supported"` or the mode/recurrent-state strings).
   Contract: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 

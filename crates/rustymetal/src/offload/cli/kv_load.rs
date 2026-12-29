@@ -67,6 +67,20 @@ pub fn resolve_kv_at_load_for_paged(
     Ok(resolved)
 }
 
+fn check_v2b(topo: &KvModelTopology, quant: Option<KvQuant>) -> Result<()> {
+    if matches!(quant, Some(KvQuant::TqK4V2 | KvQuant::TqK3V2)) && !topo.allows_v2b() {
+        let reason = if topo.has_shared_k_eq_v_global() {
+            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) is unsupported when global layers share K=V planes"
+        } else if topo.has_latent_mla() {
+            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) is unsupported on compressed MLA latent KV caches"
+        } else {
+            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) requires global layers with independent K/V planes"
+        };
+        return Err(Error::Unsupported(reason.into()));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_kv_impl(
     command: &str,
@@ -79,6 +93,25 @@ fn resolve_kv_impl(
     paged_kv: bool,
 ) -> Result<(KvCacheConfig, Option<String>)> {
     if paged_kv {
+        if let Some(g4) = &model.gemma4
+            && g4.config.has_ple_or_kv_sharing()
+        {
+            return Err(Error::Unsupported(crate::kvcache::pool::ERR_GEMMA4_PLE_OR_KV_SHARING.into()));
+        }
+        let topo = KvModelTopology::from_model(model);
+        check_v2b(&topo, cfg.quant)?;
+        let cfg = if model.gemma4.is_some() {
+            if cfg.dyadic_sparse.is_some() || cfg.quant.is_some_and(|q| q != KvQuant::Auto) {
+                return Err(Error::Unsupported(crate::kvcache::pool::ERR_GEMMA4_DENSE_ONLY.into()));
+            }
+            if cfg.quant == Some(KvQuant::Auto) {
+                KvCacheConfig { quant: None, ..cfg }
+            } else {
+                cfg
+            }
+        } else {
+            cfg
+        };
         let fast = model.exec_mode == crate::ExecMode::Fast && model.device == Device::Gpu;
         crate::kvcache::tq4::paged_sealed::validate_mode(&cfg, fast)?;
         let quant = if fast && cfg.quant == Some(KvQuant::Tq4) {
@@ -117,16 +150,7 @@ fn resolve_kv_impl(
             ));
         }
     }
-    if matches!(cfg.quant, Some(KvQuant::TqK4V2 | KvQuant::TqK3V2)) && !topo.allows_v2b() {
-        let reason = if topo.has_shared_k_eq_v_global() {
-            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) is unsupported when global layers share K=V planes"
-        } else if topo.has_latent_mla() {
-            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) is unsupported on compressed MLA latent KV caches"
-        } else {
-            "kv_quant: 2-bit value quantization (tq-k4v2/tq-k3v2) requires global layers with independent K/V planes"
-        };
-        return Err(Error::Unsupported(reason.into()));
-    }
+    check_v2b(&topo, cfg.quant)?;
     if cfg.quant != Some(KvQuant::Auto) {
         if cfg.quant == Some(KvQuant::Tq4) && sealed {
             if tq4_protect_explicit {

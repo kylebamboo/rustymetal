@@ -125,6 +125,23 @@ impl LlamaModel {
                 "forward_batch_tokens_paged: recurrent model requires a pool constructed via PagedKvPool::for_model".into(),
             ));
         }
+        if geom.has_swa() {
+            let p_swa = &pool.geometry().swa_specs;
+            if p_swa.len() != geom.swa_specs.len()
+                || p_swa.iter().zip(&geom.swa_specs).any(|(p, m)| {
+                    p.model_layer != m.model_layer
+                        || p.window != m.window
+                        || p.hkv != m.hkv
+                        || p.head_dim != m.head_dim
+                        || p.ring <= p.window
+                })
+            {
+                return Err(Error::InvalidArgument(
+                    "forward_batch_tokens_paged: SWA model requires a pool constructed via PagedKvPool::for_model".into(),
+                ));
+            }
+            return Ok(pool.geometry().clone());
+        }
         Ok(geom)
     }
 
@@ -168,6 +185,14 @@ impl LlamaModel {
                 };
                 return crate::nemotron_h::forward_batch_tokens_paged_lfm2(
                     self, nh, &geom, pool, seqs, slot_tokens, all_rows_per_slot, bypass_sparse, spill_routes,
+                );
+            }
+            ArchId::Gemma4 => {
+                let Some(g4) = self.gemma4.as_deref() else {
+                    return Err(Error::Internal("Gemma4 model missing gemma4 extra".into()));
+                };
+                return crate::gemma4::forward_batch_tokens_paged_gemma4(
+                    self, g4, &geom, pool, seqs, slot_tokens, all_rows_per_slot,
                 );
             }
             _ => {

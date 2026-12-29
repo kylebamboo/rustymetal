@@ -124,7 +124,7 @@ impl PagedRadixCache {
         self.entries
             .iter()
             .filter(|e| e.lora == *lora)
-            .map(|e| e.seq.reusable_prefix(common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse)))
+            .map(|e| e.seq.reusable_radix_prefix(common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse)))
             .max()
             .unwrap_or(0)
     }
@@ -143,7 +143,7 @@ impl PagedRadixCache {
         }
         let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate().filter(|(_, e)| e.lora == *lora) {
-            let m = e.seq.reusable_prefix(common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse));
+            let m = e.seq.reusable_radix_prefix(common_prefix_len(&e.tokens, prompt_tokens).min(max_reuse));
             if m > 0 && best.is_none_or(|(_, bm)| m > bm) {
                 best = Some((i, m));
             }
@@ -190,7 +190,7 @@ impl PagedRadixCache {
             .iter()
             .find(|e| {
                 &e.lora == lora
-                    && e.seq.reusable_prefix(common_prefix_len(&e.tokens, tokens)) == tokens.len()
+                    && e.seq.reusable_radix_prefix(common_prefix_len(&e.tokens, tokens)) == tokens.len()
             })
             .map(|e| Arc::downgrade(&e.lifetime))
     }
@@ -457,5 +457,212 @@ mod tests {
         ws.finish().unwrap();
         assert!(estimate_path_paged_kv_bytes(&p_short, 512, 2, &kv, false).is_none());
         let _ = std::fs::remove_file(&p_short);
+    }
+
+    #[test]
+    fn paged_radix_swa_seq_only_hits_exact_anchor() {
+        let mut pool = PagedKvPool::new(1, 4, 1, 4, 8, Dtype::F32, Device::Cpu).unwrap();
+        let mut seq = pool.new_seq();
+        let k = Array::from_slice(&[0.1f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
+        let v = Array::from_slice(&[0.2f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
+        {
+            let mut tx = pool.begin_append(&mut seq, 4).unwrap();
+            tx.write_layer(0, &k, &v).unwrap();
+            tx.commit().unwrap();
+        }
+        let sk = Array::from_slice(&[0.3f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
+        let sv = Array::from_slice(&[0.4f32; 32], &[1, 1, 4, 8], Device::Cpu).unwrap();
+        crate::eval(&[&sk, &sv]).unwrap();
+        let (sk_bits, sv_bits) = (sk.to_bits().unwrap(), sv.to_bits().unwrap());
+        seq.swa = Some(vec![crate::kvcache::SwaRingSlot {
+            model_layer: 0,
+            window: 4,
+            ring: 16,
+            hkv: 1,
+            head_dim: 8,
+            k: Some(sk),
+            v: Some(sv),
+        }]);
+
+        let lora = AdapterSetKey::default();
+        let mut radix = PagedRadixCache::new(2, Some(4));
+        radix.insert(vec![10, 20, 30, 40], seq, 1, &lora);
+
+        // Partial prefix (len 2 or 3 < 4) must NOT hit or fork an SWA radix entry.
+        assert_eq!(radix.best_prefix_len(&[10, 20, 99, 100], 3, &lora), 0);
+        assert!(radix.lookup_fork(&[10, 20, 30, 99], 3, 2, &lora).is_none());
+        assert!(radix.weak_prefix(&[10, 20], &lora).is_none());
+
+        // Exact anchor hit (len == 4) forks cleanly with identical SWA ring buffers.
+        assert_eq!(radix.best_prefix_len(&[10, 20, 30, 40, 50], 4, &lora), 4);
+        assert!(radix.weak_prefix(&[10, 20, 30, 40], &lora).is_some());
+        let (matched, forked) = radix.lookup_fork(&[10, 20, 30, 40, 50], 4, 3, &lora).unwrap();
+        assert_eq!(matched, 4);
+        assert!(forked.has_swa_rings());
+        let (fk, fv) = forked.swa_rings()[0].stores().unwrap();
+        assert_eq!(fk.to_bits().unwrap(), sk_bits);
+        assert_eq!(fv.to_bits().unwrap(), sv_bits);
+    }
+
+    #[test]
+    fn estimate_path_paged_kv_bytes_gemma4_gguf_safetensors_and_oversized() {
+        use crate::gguf::{ArrayValue, GgmlType, Gguf, Value};
+        use crate::gguf_write::{GgufWriter, TensorSpec};
+        use crate::kvcache::pool::swa_ring_layer_bytes;
+        use crate::kvcache::{PagedPoolGeometry, paged_swa_ring_rows};
+        use crate::serve::paged::{estimate_path_paged_kv_bytes, paged_raw_bytes, paged_slot_geometry};
+
+        // 0. Independent pinned expected row counts for `paged_swa_ring_rows`.
+        assert_eq!(paged_swa_ring_rows(512, Some(512)), 1024);
+        assert_eq!(paged_swa_ring_rows(512, Some(2048)), 2560);
+        assert_eq!(paged_swa_ring_rows(512, None), 1536);
+
+        // 1. Gemma 4 safetensors `config.json` (5:1 SWA/global, `prefill_chunk` 512 vs 2048).
+        let dir = std::env::temp_dir().join(format!("rmx-est-gemma4-st-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let st_cfg = r#"{"architectures":["Gemma4ForConditionalGeneration"],"model_type":"gemma4",
+            "torch_dtype":"bfloat16","text_config":{"model_type":"gemma4_text","hidden_size":128,
+            "num_hidden_layers":6,"num_attention_heads":4,"num_key_value_heads":4,
+            "num_global_key_value_heads":2,"attention_k_eq_v":true,"head_dim":256,
+            "global_head_dim":512,"intermediate_size":256,"vocab_size":64,"sliding_window":512,
+            "layer_types":["sliding_attention","sliding_attention","sliding_attention",
+                           "sliding_attention","sliding_attention","full_attention"]}}"#;
+        std::fs::write(dir.join("config.json"), st_cfg).unwrap();
+        let (ctx, slots) = (1024usize, 2usize);
+        let radix = slots.saturating_mul(6).clamp(6, 16);
+        let (per_slot_blk, blk_sz) = paged_slot_geometry(ctx, None);
+        for (chunk, want_ring) in [(512usize, 1024usize), (2048usize, 2560usize)] {
+            let kv = KvCacheConfig { prefill_chunk: Some(chunk), ..Default::default() };
+            let got = estimate_path_paged_kv_bytes(&dir, ctx, slots, &kv, false).unwrap();
+            let want_pool = PagedKvPool::estimate_bucketed_bytes(1, slots * per_slot_blk, 2, blk_sz, 512, Dtype::BF16, None, true);
+            let want_swa = swa_ring_layer_bytes(5, 4, want_ring, 256, Dtype::BF16) * (slots + radix);
+            assert_eq!(got, (want_pool + want_swa) as u64, "Gemma4 safetensors estimate mismatch (chunk={chunk})");
+            // Wrapper `model_type` with nested `text_config.model_type = "gemma4_text"` must match identically.
+            std::fs::write(dir.join("config.json"), st_cfg.replacen("\"gemma4\"", "\"custom_vlm_wrapper\"", 1)).unwrap();
+            assert_eq!(estimate_path_paged_kv_bytes(&dir, ctx, slots, &kv, false).unwrap(), got);
+            std::fs::write(dir.join("config.json"), st_cfg).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Gemma 4 GGUF (bounded header-only path): exact parity against loaded `LlamaModel`,
+        //    plus heterogeneous per-layer SWA `head_count_kv` summing.
+        let p_g4 = std::env::temp_dir().join(format!("rmx-est-gemma4-gguf-{}.gguf", std::process::id()));
+        let (d, im, h, hd_swa, hd_glo, win, v) = (32usize, 32, 4, 64, 128, 512, 32);
+        let is_swa = vec![true, true, true, true, true, false];
+        let hkv = vec![2u32, 2, 2, 2, 2, 1];
+        let md = vec![
+            ("general.architecture".into(), Value::String("gemma4".into())),
+            ("gemma4.block_count".into(), Value::U32(6)),
+            ("gemma4.context_length".into(), Value::U32(4096)),
+            ("gemma4.embedding_length".into(), Value::U32(d as u32)),
+            ("gemma4.feed_forward_length".into(), Value::U32(im as u32)),
+            ("gemma4.attention.head_count".into(), Value::U32(h as u32)),
+            ("gemma4.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(hkv.clone()))),
+            ("gemma4.attention.key_length".into(), Value::U32(hd_glo as u32)),
+            ("gemma4.attention.value_length".into(), Value::U32(hd_glo as u32)),
+            ("gemma4.attention.key_length_swa".into(), Value::U32(hd_swa as u32)),
+            ("gemma4.attention.value_length_swa".into(), Value::U32(hd_swa as u32)),
+            ("gemma4.rope.freq_base".into(), Value::F32(1_000_000.0)),
+            ("gemma4.rope.freq_base_swa".into(), Value::F32(10_000.0)),
+            ("gemma4.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+            ("gemma4.attention.sliding_window".into(), Value::U32(win as u32)),
+            ("gemma4.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(is_swa.clone()))),
+            ("gemma4.vocab_size".into(), Value::U32(v as u32)),
+        ];
+        let (mut specs, mut blobs) = (Vec::new(), Vec::new());
+        let mut add = |name: String, dims: &[usize]| {
+            let n: usize = dims.iter().product();
+            blobs.push(vec![0u8; n * 4]);
+            specs.push(TensorSpec { name, ty: GgmlType::F32, dims: dims.to_vec() });
+        };
+        add("token_embd.weight".into(), &[d, v]);
+        add("output_norm.weight".into(), &[d]);
+        for i in 0..6 {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let hd = if is_swa[i] { hd_swa } else { hd_glo };
+            let hk = hkv[i] as usize;
+            add(p("attn_norm.weight"), &[d]);
+            add(p("attn_q.weight"), &[d, h * hd]);
+            add(p("attn_k.weight"), &[d, hk * hd]);
+            if is_swa[i] { add(p("attn_v.weight"), &[d, hk * hd]); }
+            add(p("attn_output.weight"), &[h * hd, d]);
+            add(p("attn_q_norm.weight"), &[hd]);
+            add(p("attn_k_norm.weight"), &[hd]);
+            add(p("post_attention_norm.weight"), &[d]);
+            add(p("ffn_norm.weight"), &[d]);
+            add(p("ffn_gate.weight"), &[d, im]);
+            add(p("ffn_up.weight"), &[d, im]);
+            add(p("ffn_down.weight"), &[im, d]);
+            add(p("post_ffw_norm.weight"), &[d]);
+        }
+        let mut w = GgufWriter::new(std::fs::File::create(&p_g4).unwrap(), &md, specs).unwrap();
+        for b in &blobs { w.write_tensor(b).unwrap(); }
+        w.finish().unwrap();
+        let mut g4_model = Gguf::open(&p_g4, Device::Cpu).unwrap().load_model().unwrap();
+        let kv_g4 = KvCacheConfig { prefill_chunk: Some(512), ..Default::default() };
+        let want_g4 = PagedKvPool::estimate_bucketed_bytes_for_model(&g4_model, slots * per_slot_blk, blk_sz, &kv_g4)
+            .saturating_add(paged_raw_bytes(&g4_model, &kv_g4, slots, None)) as u64;
+        let got_g4 = estimate_path_paged_kv_bytes(&p_g4, ctx, slots, &kv_g4, false).unwrap();
+        assert_eq!(got_g4, want_g4, "Gemma4 GGUF path estimate must match loaded model");
+        let _ = std::fs::remove_file(&p_g4);
+
+        // Heterogeneous per-layer SWA `head_count_kv` array: must sum per-layer bucketed SWA rings.
+        let p_het = std::env::temp_dir().join(format!("rmx-est-g4-het-{}.gguf", std::process::id()));
+        let hkv_het = vec![2u32, 4, 2, 4, 2, 1];
+        let md_het = vec![
+            ("general.architecture".into(), Value::String("gemma4".into())),
+            ("gemma4.block_count".into(), Value::U32(6)),
+            ("gemma4.embedding_length".into(), Value::U32(d as u32)),
+            ("gemma4.attention.head_count".into(), Value::U32(h as u32)),
+            ("gemma4.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(hkv_het.clone()))),
+            ("gemma4.attention.key_length".into(), Value::U32(hd_glo as u32)),
+            ("gemma4.attention.key_length_swa".into(), Value::U32(hd_swa as u32)),
+            ("gemma4.attention.sliding_window".into(), Value::U32(win as u32)),
+            ("gemma4.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(is_swa.clone()))),
+        ];
+        let mut wh = GgufWriter::new(
+            std::fs::File::create(&p_het).unwrap(),
+            &md_het,
+            vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::F32, dims: vec![d, v] }],
+        )
+        .unwrap();
+        wh.write_tensor(&vec![0u8; d * v * 4]).unwrap();
+        wh.finish().unwrap();
+        for (i, &hk) in hkv_het.iter().enumerate() {
+            g4_model.gemma4.as_mut().unwrap().layers[i].num_kv_heads = hk as usize;
+        }
+        let want_het_swa = PagedPoolGeometry::swa_slot_bytes(&g4_model, &kv_g4);
+        let want_het = PagedKvPool::estimate_bucketed_bytes_for_model(&g4_model, slots * per_slot_blk, blk_sz, &kv_g4)
+            .saturating_add(want_het_swa * (slots + radix)) as u64;
+        let got_het = estimate_path_paged_kv_bytes(&p_het, ctx, slots, &kv_g4, false).unwrap();
+        let _ = std::fs::remove_file(&p_het);
+        assert_eq!(got_het, want_het, "heterogeneous SWA head_count_kv must sum per-layer rings");
+        assert_ne!(got_het, want_g4, "heterogeneous SWA head_count_kv must differ from uniform [2;5]");
+
+        // 3. Oversized scalar AND omitted `head_count_kv` Gemma 4 GGUFs stay O(1) with zero
+        //    `block_count`-sized allocation (estimator never invokes `model_config()`).
+        for (tag, include_kv_heads) in [("scalar", true), ("omitted", false)] {
+            let p_huge = std::env::temp_dir().join(format!("rmx-est-g4-huge-{tag}-{}.gguf", std::process::id()));
+            let mut md_huge = vec![
+                ("general.architecture".into(), Value::String("gemma4".into())),
+                ("gemma4.block_count".into(), Value::U64(1_000_000_000)),
+                ("gemma4.embedding_length".into(), Value::U32(64)),
+                ("gemma4.attention.head_count".into(), Value::U32(4)),
+                ("gemma4.attention.key_length".into(), Value::U32(512)),
+                ("gemma4.attention.key_length_swa".into(), Value::U32(256)),
+                ("gemma4.attention.sliding_window".into(), Value::U32(512)),
+                ("gemma4.attention.sliding_window_pattern".into(), Value::U32(6)),
+            ];
+            if include_kv_heads {
+                md_huge.push(("gemma4.attention.head_count_kv".into(), Value::U32(2)));
+            }
+            let specs_h = vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::BF16, dims: vec![64, 16] }];
+            let mut wh = GgufWriter::new(std::fs::File::create(&p_huge).unwrap(), &md_huge, specs_h).unwrap();
+            wh.write_tensor(&vec![0u8; 64 * 16 * 2]).unwrap();
+            wh.finish().unwrap();
+            let est = estimate_path_paged_kv_bytes(&p_huge, 512, 2, &kv_g4, false);
+            let _ = std::fs::remove_file(&p_huge);
+            assert!(est.is_some_and(|b| b > 0), "oversized gemma4 ({tag}) must stay O(1) without model_config()");
+        }
     }
 }

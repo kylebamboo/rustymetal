@@ -1,8 +1,9 @@
 //! Reference-counted physical block allocator and RAII [`PagedSeq`] for [`super::PagedKvPool`].
 
+use super::pool::swa::{ERR_SWA_FORK, SwaRingSlot, swa_check_rewind};
+use super::tq4::paged_sealed::{self, seal_tx::RawLayer};
 use crate::linear::LinearState;
 use crate::{Error, Result};
-use super::tq4::paged_sealed::{self, seal_tx::RawLayer};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const ERR_RECURRENT_TRUNCATE: &str =
@@ -149,6 +150,8 @@ pub struct PagedSeq {
     pub(crate) block_size: usize,
     pub(crate) raw: Option<Vec<RawLayer>>,
     pub(crate) linear: Option<Vec<Option<LinearState>>>,
+    pub(crate) swa: Option<Vec<SwaRingSlot>>,
+    pub(crate) swa_ring_highwater: usize,
 }
 
 /// Backwards-compatible alias for [`PagedSeq`].
@@ -156,7 +159,16 @@ pub type SeqBlocks = PagedSeq;
 
 impl PagedSeq {
     pub(crate) fn empty(alloc: Arc<Mutex<BlockAllocator>>, block_size: usize) -> Self {
-        PagedSeq { alloc, blocks: Vec::new(), len: 0, block_size, raw: None, linear: None }
+        PagedSeq {
+            alloc,
+            blocks: Vec::new(),
+            len: 0,
+            block_size,
+            raw: None,
+            linear: None,
+            swa: None,
+            swa_ring_highwater: 0,
+        }
     }
 
     pub fn blocks(&self) -> &[u32] {
@@ -181,6 +193,22 @@ impl PagedSeq {
         self.linear.is_some()
     }
 
+    /// True when this sequence owns per-slot bounded dense SWA rings (`Gemma4`).
+    pub fn has_swa_rings(&self) -> bool {
+        self.swa.is_some()
+    }
+
+    /// Read-only access to the committed SWA ring slots (empty on non-SWA sequences).
+    pub fn swa_rings(&self) -> &[SwaRingSlot] {
+        self.swa.as_deref().unwrap_or(&[])
+    }
+
+    /// Oldest logical end position potentially written into the SWA rings (tracks wraparound
+    /// across rewinds and failed writes, matching `KvCache::ring_end`).
+    pub fn swa_ring_end(&self) -> usize {
+        self.len.max(self.swa_ring_highwater)
+    }
+
     /// Read-only access to the committed recurrent state of `model_layer`, if present.
     pub fn linear_state(&self, model_layer: usize) -> Option<&LinearState> {
         self.linear.as_ref().and_then(|v| v.get(model_layer)).and_then(Option::as_ref)
@@ -191,9 +219,15 @@ impl PagedSeq {
         self.linear.as_ref().map_or(0, Vec::len)
     }
 
+    /// Longest prefix `<= n` reusable in-place by same-slot rewind (`truncate`).
     pub(crate) fn reusable_prefix(&self, n: usize) -> usize {
         if self.has_recurrent_state() {
             return if n == self.len { n } else { 0 };
+        }
+        if let Some(swa) = &self.swa
+            && swa_check_rewind(swa, self.len, self.swa_ring_end(), n).is_err()
+        {
+            return 0;
         }
         if self.raw.is_some() && n > reference::tq4::SINK_ROWS {
             let page = paged_sealed::complete(n);
@@ -202,6 +236,15 @@ impl PagedSeq {
             }
         }
         n
+    }
+
+    /// Longest prefix `<= n` reusable via cross-slot `PagedRadixCache` fork: both recurrent and
+    /// SWA sequences require an exact anchor (`n == self.len`; arbitrary-prefix SWA forks refused).
+    pub(crate) fn reusable_radix_prefix(&self, n: usize) -> usize {
+        if self.has_swa_rings() {
+            return if n == self.len { n } else { 0 };
+        }
+        self.reusable_prefix(n)
     }
 
     pub(crate) fn blocks_for_len(&self, len: usize) -> usize {
@@ -228,6 +271,12 @@ impl PagedSeq {
         if self.has_recurrent_state() && n > 0 && n < self.len {
             return Err(Error::Unsupported(ERR_RECURRENT_FORK.into()));
         }
+        if let Some(swa) = &self.swa {
+            swa_check_rewind(swa, self.len, self.swa_ring_end(), n)?;
+            if n > 0 && n < self.len {
+                return Err(Error::Unsupported(ERR_SWA_FORK.into()));
+            }
+        }
         if self.reusable_prefix(n) != n {
             return Err(Error::Unsupported(paged_sealed::ERR_REPLAY.into()));
         }
@@ -250,6 +299,17 @@ impl PagedSeq {
             }
             retained.push(b);
         }
+        let swa = self.swa.as_ref().map(|slots| {
+            if n == 0 {
+                slots
+                    .iter()
+                    .map(|s| SwaRingSlot { k: None, v: None, ..s.clone() })
+                    .collect()
+            } else {
+                slots.clone()
+            }
+        });
+        let swa_ring_highwater = if n == 0 || !self.has_swa_rings() { 0 } else { self.swa_ring_end() };
         Ok(PagedSeq {
             alloc: Arc::clone(&self.alloc),
             blocks: retained,
@@ -260,6 +320,8 @@ impl PagedSeq {
                 .linear
                 .as_ref()
                 .map(|lin| if n == 0 { vec![None; lin.len()] } else { lin.clone() }),
+            swa,
+            swa_ring_highwater,
         })
     }
 
@@ -274,6 +336,9 @@ impl PagedSeq {
         }
         if self.has_recurrent_state() && new_len > 0 && new_len < self.len {
             return Err(Error::Unsupported(ERR_RECURRENT_TRUNCATE.into()));
+        }
+        if let Some(swa) = &self.swa {
+            swa_check_rewind(swa, self.len, self.swa_ring_end(), new_len)?;
         }
         if self.reusable_prefix(new_len) != new_len {
             return Err(Error::Unsupported(paged_sealed::ERR_REPLAY.into()));
@@ -290,6 +355,7 @@ impl PagedSeq {
                 }
             }
         }
+        let prev_ring_end = self.swa_ring_end();
         self.len = new_len;
         if let Some(raw) = &mut self.raw {
             for layer in raw {
@@ -301,6 +367,16 @@ impl PagedSeq {
         {
             for slot in lin {
                 *slot = None;
+            }
+        }
+        if let Some(swa) = &mut self.swa {
+            if new_len == 0 {
+                for slot in swa {
+                    slot.clear();
+                }
+                self.swa_ring_highwater = 0;
+            } else {
+                self.swa_ring_highwater = prev_ring_end;
             }
         }
         match first_err {

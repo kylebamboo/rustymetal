@@ -1,13 +1,12 @@
-//! Safetensors Gemma 4 KV geometry helper extracted from `serve/loader.rs` to stay under file caps.
+//! Bounded Gemma 4 KV geometry helpers (O(1) / header-bounded, zero `block_count`-sized
+//! allocations) extracted from `serve/loader.rs` to stay under file caps.
 
+use crate::gguf::{Header, Value};
 use crate::json::Json;
+use crate::nn::is_gemma4_hf_config;
 
 pub(super) fn gemma4_safetensors_kv_elems_per_token(root: &Json) -> Option<u64> {
-    let mt = root
-        .get("model_type")
-        .and_then(Json::as_str)
-        .or_else(|| root.get("text_config").and_then(|t| t.get("model_type")).and_then(Json::as_str))?;
-    if mt != "gemma4" && mt != "gemma4_text" {
+    if !is_gemma4_hf_config(root) {
         return None;
     }
     let t = crate::rope::text_config(root).ok()?;
@@ -23,17 +22,134 @@ pub(super) fn gemma4_safetensors_kv_elems_per_token(root: &Json) -> Option<u64> 
     let hd_glo = int("global_head_dim")
         .or_else(|| root.get("global_head_dim").and_then(Json::as_u64))
         .unwrap_or(512);
-    let mut is_swa: Vec<bool> = match t.get("layer_types").and_then(Json::as_array) {
-        Some(arr) if arr.len() == num_layers => arr.iter().map(|v| v.as_str() == Some("sliding_attention")).collect(),
-        _ => (0..num_layers).map(|i| (i + 1) % 6 != 0).collect(),
+    let (n_glo, n_swa) = match t.get("layer_types").and_then(Json::as_array) {
+        Some(arr) if arr.len() == num_layers => {
+            let mut glo = 0usize;
+            let mut swa = 0usize;
+            for (i, v) in arr.iter().take(donors).enumerate() {
+                let is_last = i + 1 == num_layers;
+                let is_swa = !is_last && v.as_str() == Some("sliding_attention");
+                if is_swa { swa += 1; } else { glo += 1; }
+            }
+            (glo as u64, swa as u64)
+        }
+        _ => {
+            let glo = (donors / 6)
+                .saturating_add(usize::from(donors == num_layers && num_layers > 0 && !num_layers.is_multiple_of(6)));
+            (glo as u64, donors.saturating_sub(glo) as u64)
+        }
     };
-    if let Some(last) = is_swa.last_mut() {
-        *last = false;
+    let glo_hkv = if k_eq_v { hkv_glo } else { hkv_base };
+    let swa_elems = n_swa.saturating_mul(hkv_base).saturating_mul(hd_swa).saturating_mul(2);
+    let glo_elems = n_glo.saturating_mul(glo_hkv).saturating_mul(hd_glo).saturating_mul(2);
+    Some(swa_elems.saturating_add(glo_elems))
+}
+
+/// Bounded Gemma 4 GGUF per-token K+V elements from a plain-read [`Header`]: strictly O(1)
+/// zero-alloc for scalar/omitted metadata, and validates header array lengths `>= n_layers`
+/// before any indexing (never allocates `vec![...; n_layers]`).
+pub(super) fn gemma4_gguf_kv_elems(
+    h: &Header,
+    layers: u64,
+    heads: u64,
+    key_len: u64,
+    value_len: u64,
+) -> Option<u64> {
+    let get = |k: &str| h.metadata.iter().find(|(mk, _)| mk == k).map(|(_, v)| v);
+    let int = |k: &str| get(&format!("gemma4.{k}")).and_then(Value::as_u64);
+    let n_layers = usize::try_from(layers).ok()?;
+    let shared = usize::try_from(int("attention.shared_kv_layers").unwrap_or(0)).ok()?;
+    let donors = n_layers.saturating_sub(shared);
+    let key_swa = int("attention.key_length_swa").unwrap_or(key_len);
+    let val_swa = int("attention.value_length_swa").unwrap_or(key_swa);
+    let kv_dim_swa = key_swa.saturating_add(val_swa);
+    let kv_dim_glo = key_len.saturating_add(value_len);
+
+    enum HkvSpec {
+        Scalar(u64),
+        Array(Vec<u64>),
     }
-    let mut elems = 0u64;
-    for &swa in &is_swa[..donors] {
-        let (hkv, hd) = if swa { (hkv_base, hd_swa) } else { (if k_eq_v { hkv_glo } else { hkv_base }, hd_glo) };
-        elems = elems.saturating_add(hkv.saturating_mul(hd).saturating_mul(2));
+    let hkv = match get("gemma4.attention.head_count_kv") {
+        None => HkvSpec::Scalar(heads),
+        Some(v) => match (v.as_u64(), v.as_array()) {
+            (Some(n), _) => HkvSpec::Scalar(n),
+            (None, Some(a)) => {
+                let vals = a.to_u64s()?;
+                if vals.len() < n_layers {
+                    return None;
+                }
+                HkvSpec::Array(vals)
+            }
+            (None, None) => return None,
+        },
+    };
+    let hkv_at = |i: usize| match &hkv {
+        HkvSpec::Scalar(n) => *n,
+        HkvSpec::Array(v) => v[i],
+    };
+
+    match get("gemma4.attention.sliding_window_pattern") {
+        Some(Value::Array(arr)) => {
+            let b = arr.as_bools()?;
+            if b.len() < n_layers {
+                return None;
+            }
+            let mut elems = 0u64;
+            for (i, &is_s) in b[..donors].iter().enumerate() {
+                let kv_dim = if is_s { kv_dim_swa } else { kv_dim_glo };
+                elems = elems.saturating_add(hkv_at(i).saturating_mul(kv_dim));
+            }
+            Some(elems)
+        }
+        pat => {
+            let p = match pat {
+                Some(v) => usize::try_from(v.as_u64()?).ok()?,
+                None => 6,
+            };
+            if p <= 1 {
+                match &hkv {
+                    HkvSpec::Scalar(n) => Some((donors as u64).saturating_mul(*n).saturating_mul(kv_dim_glo)),
+                    HkvSpec::Array(v) => Some(v[..donors].iter().fold(0u64, |acc, &n| acc.saturating_add(n.saturating_mul(kv_dim_glo)))),
+                }
+            } else {
+                match &hkv {
+                    HkvSpec::Scalar(n) => {
+                        let n_glo = (donors / p) as u64;
+                        let n_swa = (donors.saturating_sub(donors / p)) as u64;
+                        Some(
+                            n_swa
+                                .saturating_mul(*n)
+                                .saturating_mul(kv_dim_swa)
+                                .saturating_add(n_glo.saturating_mul(*n).saturating_mul(kv_dim_glo)),
+                        )
+                    }
+                    HkvSpec::Array(v) => {
+                        let mut elems = 0u64;
+                        for (i, &n) in v[..donors].iter().enumerate() {
+                            let kv_dim = if (i % p) + 1 < p { kv_dim_swa } else { kv_dim_glo };
+                            elems = elems.saturating_add(n.saturating_mul(kv_dim));
+                        }
+                        Some(elems)
+                    }
+                }
+            }
+        }
     }
-    Some(elems)
+}
+
+/// Sum of an integer GGUF array (negative entries count as 0).
+pub(super) fn array_sum(a: &crate::gguf::ArrayValue) -> Option<u64> {
+    use crate::gguf::ArrayValue as A;
+    let s: u64 = match a {
+        A::U8(v) => v.iter().map(|&x| u64::from(x)).sum(),
+        A::U16(v) => v.iter().map(|&x| u64::from(x)).sum(),
+        A::U32(v) => v.iter().map(|&x| u64::from(x)).sum(),
+        A::U64(v) => v.iter().sum(),
+        A::I8(v) => v.iter().map(|&x| u64::try_from(x).unwrap_or(0)).sum(),
+        A::I16(v) => v.iter().map(|&x| u64::try_from(x).unwrap_or(0)).sum(),
+        A::I32(v) => v.iter().map(|&x| u64::try_from(x).unwrap_or(0)).sum(),
+        A::I64(v) => v.iter().map(|&x| u64::try_from(x).unwrap_or(0)).sum(),
+        _ => return None,
+    };
+    Some(s)
 }
