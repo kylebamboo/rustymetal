@@ -315,7 +315,8 @@ fn m5_gguf_prefill_parity_vs_exact_all_five_formats() {
 fn m5_q4_0_pipelines_have_no_register_spills() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = context().unwrap();
-    if !ctx.caps.metal4 {
+    if !ctx.caps.metal4_tensor {
+        eprintln!("skipping Q4_0 reflection on a GPU without Metal 4 hardware tensor operations");
         return;
     }
     let _guard = M5TensorOverrideGuard::force();

@@ -378,7 +378,7 @@ fn write_synth_gemma4_with_expert_shape(
                 p("ffn_down_exps.scale"),
                 GgmlType::F32,
                 vec![n_exp],
-                vec![0.75, 1.15, 0.9, 1.3],
+                [0.75, 1.15, 0.9, 1.3].into_iter().cycle().take(n_exp).collect(),
             );
             add(&mut entries, p("pre_ffw_norm_2.weight"), GgmlType::F32, vec![d], 1.0);
             add(&mut entries, p("post_ffw_norm_1.weight"), GgmlType::F32, vec![d], 1.0);
