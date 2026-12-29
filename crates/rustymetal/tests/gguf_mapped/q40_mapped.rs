@@ -370,3 +370,26 @@ fn q40_expert_views_and_odd_dora_norm_chunks() {
         );
     }
 }
+
+/// Verifies `rx_gguf_seg_q4_0` 0-ULP Exact GPU == CPU QMV parity on `K` divisible by 32/64 but not
+/// 128 (odd 2-byte-aligned block stride `K = 160 = 5*32` and Gemma 4 `down_exps` width `K = 704 = 22*32`).
+#[test]
+fn q40_exact_qmv_non_128_widths_match_cpu_0ulp() {
+    let _guard = crate::TELEMETRY_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut rng = Rng::new(0x40_704);
+    for (n, k) in [(33usize, 160usize), (65, 704)] {
+        let raw = blocks(&mut rng, n * (k / 32));
+        let w_gpu = GgufWeight::from_blocks(&raw, FORMAT, &[n, k], Device::Gpu).unwrap();
+        let w_cpu = GgufWeight::from_blocks(&raw, FORMAT, &[n, k], Device::Cpu).unwrap();
+        let x_vals: Vec<f32> = (0..k).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            let x_gpu = Array::from_slice(&x_vals, &[1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let x_cpu = Array::from_slice(&x_vals, &[1, k], Device::Cpu).unwrap().try_astype(dt).unwrap();
+            let y_gpu = x_gpu.try_gguf_matmul(&w_gpu).unwrap();
+            let y_cpu = x_cpu.try_gguf_matmul(&w_cpu).unwrap();
+            assert_eq!(bits(&y_gpu), bits(&y_cpu), "Exact Q4_0 QMV [{n}, {k}] {dt:?} GPU != CPU");
+        }
+    }
+}

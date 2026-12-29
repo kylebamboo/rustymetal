@@ -48,7 +48,7 @@ static inline float rx_gguf_seg_q8_0(threadgroup const float* xs, device const u
 static inline float rx_gguf_seg_q4_0(threadgroup const float* xs, device const uint* QS,
                                      device const uint* MT, uint K, uint c0, uint col,
                                      uint k0, uint len, float acc) {
-    if ((len == 256u || len == 128u) && (k0 & 127u) == 0u && (K & 127u) == 0u) {
+    if ((len == 256u || len == 128u) && (k0 & 31u) == 0u && (K & 31u) == 0u) {
         ulong block = rx_q40_block(ulong(c0) + col, k0, K);
         device const ushort* qs = (device const ushort*)QS;
         for (uint b = 0u; b < (len >> 5); ++b, block += 9ul) {
