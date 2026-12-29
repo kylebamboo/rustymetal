@@ -315,3 +315,21 @@ fn kl_summary_json_reports_exact_metrics_and_empty_groups() {
     assert_eq!(stats.json(), r#"{"count":2,"mean_kl":0.5,"max_kl":0.75,"argmax_agree_pct":50}"#);
     assert_eq!(json_float(f64::INFINITY), "null");
 }
+
+#[test]
+fn tail_distribution_reports_quantiles_and_the_first_maximum_position() {
+    let values = [0.5, 3.0, 1.0, 3.0, 0.0];
+    let mut stats = KlStats::default();
+    for kl in values {
+        stats.add(kl, true);
+    }
+    let distribution = TailDistribution::new(&stats, &values, 1024);
+    assert_eq!(distribution.json(),
+        r#"{"count":5,"mean_kl":1.5,"max_kl":3,"argmax_agree_pct":100,"p95_kl":3,"p99_kl":3,"count_kl_gt_1":2,"max_kl_pos":1025}"#
+    );
+
+    let distribution = TailDistribution::new(&KlStats::default(), &[], 2048).json();
+    assert_eq!(distribution,
+        r#"{"count":0,"mean_kl":null,"max_kl":null,"argmax_agree_pct":null,"p95_kl":null,"p99_kl":null,"count_kl_gt_1":0,"max_kl_pos":null}"#
+    );
+}

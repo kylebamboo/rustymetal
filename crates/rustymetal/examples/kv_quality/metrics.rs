@@ -17,9 +17,9 @@ pub struct KlStats {
 
 impl KlStats {
     pub fn add(&mut self, kl: f64, agrees: bool) {
+        self.max = if self.count == 0 { kl } else { self.max.max(kl) };
         self.count += 1;
         self.sum += kl;
-        self.max = self.max.max(kl);
         self.agree += usize::from(agrees);
     }
 
@@ -28,9 +28,13 @@ impl KlStats {
     }
 
     pub fn json(&self) -> String {
+        format!("{{{}}}", self.json_fields())
+    }
+
+    fn json_fields(&self) -> String {
         let n = self.count as f64;
         format!(
-            r#"{{"count":{},"mean_kl":{},"max_kl":{},"argmax_agree_pct":{}}}"#,
+            r#""count":{},"mean_kl":{},"max_kl":{},"argmax_agree_pct":{}"#,
             self.count,
             json_float(self.sum / n),
             json_float(if self.count == 0 { f64::NAN } else { self.max }),
@@ -54,21 +58,68 @@ impl KlStats {
     }
 }
 
+pub struct TailDistribution<'a> {
+    stats: &'a KlStats,
+    p95: f64,
+    p99: f64,
+    above_one: usize,
+    max_pos: Option<usize>,
+}
+
+impl<'a> TailDistribution<'a> {
+    pub fn new(stats: &'a KlStats, values: &[f64], start_pos: usize) -> Self {
+        debug_assert_eq!(stats.count, values.len());
+        let max_pos = values.iter().position(|&kl| kl == stats.max).map(|i| start_pos + i);
+        let above_one = values.iter().filter(|&&kl| kl > 1.0).count();
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        Self {
+            stats,
+            p95: percentile_sorted(&sorted, 0.95),
+            p99: percentile_sorted(&sorted, 0.99),
+            above_one,
+            max_pos,
+        }
+    }
+
+    pub fn json(&self) -> String {
+        let max_pos = self.max_pos.map_or_else(|| "null".into(), |p| p.to_string());
+        format!(
+            r#"{{{},"p95_kl":{},"p99_kl":{},"count_kl_gt_1":{},"max_kl_pos":{max_pos}}}"#,
+            self.stats.json_fields(), json_float(self.p95), json_float(self.p99), self.above_one,
+        )
+    }
+
+    pub fn print(&self, label: &str) {
+        self.stats.print(label);
+        if let Some(pos) = self.max_pos {
+            println!(
+                "    p95_kl {:.3e}, p99_kl {:.3e}, KL > 1: {}, max_kl_pos {pos}",
+                self.p95, self.p99, self.above_one,
+            );
+        }
+    }
+}
+
 pub fn json_float(value: f64) -> String {
     if value.is_finite() { value.to_string() } else { "null".into() }
 }
 
 /// Linearly interpolated quantile in `[0.0, 1.0]` (matching `eval_ppl/metrics.rs`).
 pub fn percentile(values: &[f64], q: f64) -> f64 {
-    if values.is_empty() {
-        return f64::NAN;
-    }
     let mut s = values.to_vec();
     s.sort_by(f64::total_cmp);
-    let pos = q.clamp(0.0, 1.0) * (s.len() - 1) as f64;
+    percentile_sorted(&s, q)
+}
+
+fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let pos = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
     let i = pos as usize;
     let f = pos - i as f64;
-    if i + 1 < s.len() { s[i] * (1.0 - f) + s[i + 1] * f } else { s[i] }
+    if i + 1 < sorted.len() { sorted[i] * (1.0 - f) + sorted[i + 1] * f } else { sorted[i] }
 }
 
 pub fn is_decision_token(before: &str, piece: &str, after: &str) -> bool {

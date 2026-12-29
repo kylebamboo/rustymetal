@@ -17,7 +17,7 @@ mod metrics;
 mod sweep;
 
 use metrics::{
-    ArmSpec, KlStats, TAIL_START, decision_mask, json_float, parse_arm_spec, percentile,
+    ArmSpec, KlStats, TAIL_START, TailDistribution, decision_mask, json_float, parse_arm_spec, percentile,
     row_probs_at, score_chunk_parallel, score_exact_chunk_parallel,
 };
 use rustymetal::json::json_quote;
@@ -38,7 +38,8 @@ const PROMPTS: [&str; 5] = [
 
 const USAGE: &str = "usage: kv_quality <model-dir|file.gguf> <text-file> [tokens] [--quant|--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--fast|--exact|--t2] [--attn exact|flash|auto] [--kv-sparse-top-k N] [--window N --sinks S] [--group N] [--new N] [--decision-tokens] [--json]\n\
     --decode-after <pos>  Teacher-force one token at a time after prefill\n\
-    --tail-start <pos>    Start the single-comparison tail report at this token position\n\
+    --tail-start <pos>    Start the single-comparison tail report at this input position (zero-based)\n\
+                         Tail quantiles and max_kl_pos use the same next-token scoring positions\n\
     --loop-passes <n>     Set a loaded looped model's inference depth\n\
     --kv-sparse-delta <off|diag|phase-smooth>  Summary correction (default diag)\n\
     --kv-sparse-tau-mass <f32>  Positive floor-mass scale (phase-smooth only; default 0.01)\n\
@@ -399,6 +400,8 @@ fn main() -> Result<()> {
 
     let (mut exact_decision, mut exact_nll) = (KlStats::default(), 0.0);
     let (mut overall, mut tail) = (KlStats::default(), KlStats::default());
+    let (mut chunked_tail, mut decode_tail) = (KlStats::default(), KlStats::default());
+    let mut tail_kls = Vec::new();
     let mut early = KlStats::default();
     let (mut decision, mut bulk) = (KlStats::default(), KlStats::default());
     let mut decision_kls: Vec<f64> = Vec::new();
@@ -451,6 +454,12 @@ fn main() -> Result<()> {
             }
             if p >= tail_start {
                 tail.add(r.kl, r.agrees);
+                tail_kls.push(r.kl);
+                if decode_after.is_some_and(|pos| p >= pos) {
+                    decode_tail.add(r.kl, r.agrees);
+                } else {
+                    chunked_tail.add(r.kl, r.agrees);
+                }
                 if let Some(mask) = &decisions {
                     if mask[p + 1] {
                         decision.add(r.kl, r.agrees);
@@ -501,6 +510,10 @@ fn main() -> Result<()> {
     let delta_kl = safe_delta_kl(&decision, &exact_decision);
     let delta_ppl = if n == 0 { f64::NAN } else { (ppl_mode - safe_ppl(exact_nll, n)).abs() };
     let decision_p95_kl = percentile(&decision_kls, 0.95);
+    let (chunked_kls, decode_kls) = tail_kls.split_at(chunked_tail.count);
+    let tail_distribution = TailDistribution::new(&tail, &tail_kls, tail_start);
+    let chunked_distribution = TailDistribution::new(&chunked_tail, chunked_kls, tail_start);
+    let decode_distribution = TailDistribution::new(&decode_tail, decode_kls, tail_start + chunked_kls.len());
     if !json {
         println!("{tier} teacher-forced throughput {} tok/s", fmt_opt_f64(tok_per_sec, false));
         if compare_exact {
@@ -527,6 +540,9 @@ fn main() -> Result<()> {
             above(1.0),
             worst.iter().take(6).map(|&(k, p)| (format!("{k:.2}"), p)).collect::<Vec<_>>()
         );
+        tail_distribution.print(&format!("tail (positions >= {tail_start})"));
+        chunked_distribution.print("chunked tail");
+        decode_distribution.print("token-by-token decode tail");
         if decision_tokens {
             decision.print(&format!("decision tokens (positions >= {tail_start})"));
             bulk.print(&format!("bulk syntax tokens (positions >= {tail_start})"));
@@ -567,13 +583,17 @@ fn main() -> Result<()> {
         } else {
             String::new()
         };
+        let decode_after_pos = decode_after.map_or_else(|| "null".into(), |pos| pos.to_string());
         println!(
             concat!(
-                r#"{{"mode":{}, "exec_mode":"{}", "tok/s":{}, "text_tokens":{}, "teacher_forced":{}, "first_4k":{}, "tail_start_pos":{}, "tail":{}{}{}, "#,
+                r#"{{"mode":{}, "exec_mode":"{}", "tok/s":{}, "text_tokens":{}, "teacher_forced":{}, "first_4k":{}, "#,
+                r#""tail_start_pos":{}, "decode_after_pos":{}, "tail":{}, "chunked_tail":{}, "decode_tail":{}{}{}, "#,
                 r#""perplexity_full":{}, "perplexity_mode":{}, "greedy":{{"prompts":{}, "new_tokens":{}, "#,
                 r#""mean_identical_prefix":{}, "argmax_agree_pct":{}}}}}"#,
             ),
-            json_quote(&format!("{mode:?}")), tier, json_float(tok_per_sec), ids.len(), overall.json(), early.json(), tail_start, tail.json(), groups, comparison,
+            json_quote(&format!("{mode:?}")), tier, json_float(tok_per_sec), ids.len(), overall.json(), early.json(),
+            tail_start, decode_after_pos, tail_distribution.json(), chunked_distribution.json(), decode_distribution.json(),
+            groups, comparison,
             json_float(ppl_full), json_float(ppl_mode), PROMPTS.len(), new, prefix, greedy_agree,
         );
     } else {
