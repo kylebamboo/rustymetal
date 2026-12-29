@@ -603,7 +603,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         || !extent_args.is_empty()
         || cfg.fuse_adapter.is_some();
     args::precheck_resident_nemochonk(
-        path, device, &cfg, rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp }, &offload,
+        path, device, &cfg, rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp }, &offload, explicit,
     )?;
     let (tok, mut model, core_fds) = args::load_single_model(path, device, f32_residual, skip_mtp, &offload, extra_fds, est_core_fds)?;
     cli::apply_loop_passes_cli(&mut model, cfg.loop_passes);
@@ -611,15 +611,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustymetal::nemochonk::mtp_sidecar::attach_mtp_sidecar(&mut model, mp)?;
     }
     if let Some(ref wp) = wsp_patch {
-        cli::apply_or_queue_wsp_patch_cli(
-            &mut model,
-            path,
-            wp,
-            wsp_patch_kind,
-            wsp_scales,
-            allow_routed_experts,
-            &mut cfg,
-        )?;
+        cli::apply_or_queue_wsp_patch_cli(&mut model, path, wp, wsp_patch_kind, wsp_scales, allow_routed_experts, &mut cfg)?;
     }
     if let Some(dir) = cfg.fuse_adapter.as_deref() {
         cfg.fused_adapter = Some(rustymetal::serve::fuse_adapter::apply_fuse_adapter(&mut model, dir)?);
@@ -682,11 +674,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         cfg.slots = 0;
         eprintln!(
             "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, kv 0.0 GiB (embeddings-only))",
-            path.display(),
-            t0.elapsed(),
-            model.config.num_layers,
-            device,
-            weight_gib,
+            path.display(), t0.elapsed(), model.config.num_layers, device, weight_gib,
         );
     } else if cfg.paged_kv {
         paged_startup::check_paged_startup(&model, &mut cfg, path, tq4_protect_explicit, weight_bytes as u64,

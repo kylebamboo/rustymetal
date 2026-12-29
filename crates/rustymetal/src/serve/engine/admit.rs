@@ -176,7 +176,15 @@ fn admit_onto_slot(
             return;
         }
     };
-    let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt;
+    // Build sampling/grammar state before mutating slot cache so bad requests cannot poison a slot.
+    let state = match build_request_state(ctx, &mut st.vocab_trie, &job) {
+        Ok(s) => s,
+        Err((code, message)) => {
+            let _ = job.tx.send(JobEvent::Error { code, message });
+            return;
+        }
+    };
+    let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt && job.cache.loop_depth.is_none();
     st.clock += 1;
     crate::serve::ctx_shift::sanitize_slot(&mut st.slots[slot_idx], Some(ctx.sched));
     // Disk entries match the server's static model fingerprint (base or server-wide lowrank overlay).
@@ -224,6 +232,7 @@ fn admit_onto_slot(
         0
     };
     let prev_lcp = slot_lcp.max(radix_lcp).max(peer_lcp);
+    let used_depth_cache = depth_cache.is_some();
     let reused = match if let Some(cache) = depth_cache {
         super::slot_ops::reset_slot(slot, cache, Some(ctx.sched));
         Ok(0)
@@ -255,6 +264,9 @@ fn admit_onto_slot(
         match crate::serve::radix::resume_mtp(ctx.model, slot) {
             Ok(()) => slot.cached_tokens.len().min(reused),
             Err(e) => {
+                if used_depth_cache && let Ok(fresh) = ctx.model.new_cache_with(ctx.kv_cfg) {
+                    super::slot_ops::reset_slot(slot, fresh, Some(ctx.sched));
+                }
                 let _ = job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
                 return;
             }
@@ -269,13 +281,6 @@ fn admit_onto_slot(
     let anchors = plan_anchors(ctx, &job, reused, max_reuse, prev_lcp);
     let req_id = job.req_id;
     let prompt_len = job.prompt_tokens.len();
-    let state = match build_request_state(ctx, &mut st.vocab_trie, &job) {
-        Ok(s) => s,
-        Err((code, message)) => {
-            let _ = job.tx.send(JobEvent::Error { code, message });
-            return;
-        }
-    };
     eprintln!(
         "[slot {}] req #{req_id}: start (prompt={} tokens, reused_kv={}, max_new={})",
         slot.id, prompt_len, reused, job.max_new

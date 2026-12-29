@@ -226,6 +226,7 @@ pub fn handle_chat(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, String)> {
     let root = parse_body(req)?;
+    let loop_depth = super::loop_depth::parse_ollama(&root, sched)?;
     let (opts, disable_think) = parse_ollama_opts(&root, sched, true)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
     let raw_messages: Vec<ChatMessage> =
@@ -275,7 +276,8 @@ pub fn handle_chat(
     enc.tokens = super::ctx_shift::fit_prompt(std::mem::take(&mut enc.tokens), sched.ctx_size, sched.persist())
         .map_err(|t| (400u16, format!("prompt ({} tokens) exceeds context length ({})", t.len(), sched.ctx_size)))?;
     let mut cache = GenerationCache::default();
-    cache.reasoning = enc.reasoning_turn.take().filter(|_| enc.tokens.len() == n_prompt);
+    cache.loop_depth = loop_depth;
+    cache.reasoning = enc.reasoning_turn.take().filter(|_| enc.tokens.len() == n_prompt && loop_depth.is_none());
     let max_new = super::ctx_shift::max_new_budget(opts.max_tokens, enc.tokens.len(), sched.ctx_size, sched.persist(), has_media);
     let model_name = root
         .get("model")
@@ -295,7 +297,7 @@ pub fn handle_chat(
             system_prefix_len: enc.system_prefix_len,
             history_calls: enc.history_calls,
             explicit_prefix_len: opts.cache_prefix_tokens.or(enc.cache_control_prefix_len),
-            cache_prompt: opts.cache_prompt,
+            cache_prompt: opts.cache_prompt && loop_depth.is_none(),
             stream: opts.stream,
             protocol: enc.protocol,
             split_reasoning: sched.reasoning_split && !disable_think,
@@ -327,6 +329,7 @@ pub fn handle_generate(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, String)> {
     let root = parse_body(req)?;
+    let loop_depth = super::loop_depth::parse_ollama(&root, sched)?;
     let (opts, disable_think) = parse_ollama_opts(&root, sched, false)?;
     let prompt_str = root
         .get("prompt")
@@ -425,15 +428,17 @@ pub fn handle_generate(
     let cancelled = Arc::new(AtomicBool::new(false));
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let (tx, rx) = mpsc::channel();
+    let mut cache = GenerationCache::default();
+    cache.loop_depth = loop_depth;
     sched
         .try_enqueue(GenerationJob {
-            cache: Default::default(),
+            cache,
             req_id,
             prompt_tokens,
             system_prefix_len: sys_len,
             history_calls,
             explicit_prefix_len: opts.cache_prefix_tokens,
-            cache_prompt: opts.cache_prompt,
+            cache_prompt: opts.cache_prompt && loop_depth.is_none(),
             stream: opts.stream,
             protocol,
             split_reasoning: !is_raw && sched.reasoning_split && !disable_think,

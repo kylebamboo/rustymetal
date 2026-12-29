@@ -166,7 +166,8 @@ impl PagedEngineState {
         kv_cfg.validate(PagedKvPool::validation_dim(geom.head_dim, kv_cfg.quant))?;
         kv_cfg.check_activation(model.activation_dtype())?;
         let raw = paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override);
-        check_paged_pool_budget(model, &kv_cfg, num_blocks, (model.weight_bytes() as u64).saturating_add(raw as u64), None)?;
+        let resident = paged_resident_weight_bytes(model, model.weight_bytes() as u64);
+        check_paged_pool_budget(model, &kv_cfg, num_blocks, resident.saturating_add(raw as u64), None)?;
         let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
         let spill = if kv_spill.enabled() {
             kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
@@ -209,6 +210,19 @@ pub fn paged_slot_geometry(ctx: usize, quant: Option<KvQuant>) -> (usize, usize)
     let sealed = quant.is_some_and(KvQuant::is_sealed);
     let size = if sealed { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
     (configured_pool_blocks(1, ctx, sealed), size)
+}
+
+/// Resident weight bytes for paged pool budgeting, including streamed GPU expert arenas
+/// allocated outside `model.weight_bytes()` on Nemotron-H MoE models.
+#[doc(hidden)]
+pub fn paged_resident_weight_bytes(model: &LlamaModel, weight_bytes: u64) -> u64 {
+    if model.arch_id() == crate::nn::ArchId::NemotronH && model.device == crate::Device::Gpu {
+        let owned = crate::alloc::owned_bytes().max(0) as u64;
+        let mapped = crate::alloc::mapped_view_bytes().max(0) as u64;
+        weight_bytes.max(owned.saturating_add(mapped))
+    } else {
+        weight_bytes
+    }
 }
 
 /// Raw sinks, active tails, sparse forests, per-slot/radix recurrent states, and bounded SWA

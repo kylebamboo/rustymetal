@@ -71,6 +71,7 @@ pub(crate) fn estimate_model_bytes(
             &kv_est,
             cfg.exec_mode == crate::ExecMode::Fast && cfg.device == crate::Device::Gpu,
             cfg.serve.prefill_chunk,
+            crate::serve::profile::effective_radix_cap(cfg.serve.profile),
         )? {
             Some(bytes) => bytes,
             None => {

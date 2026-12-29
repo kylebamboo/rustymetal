@@ -31,22 +31,37 @@ pub(super) fn option_value(
 
 /// Check a requested all-resident NemoChonk configuration before mapping weights.
 pub(super) fn precheck_resident_nemochonk(
-    path: &std::path::Path, device: rustymetal::Device, cfg: &rustymetal::serve::ServeConfig,
-    load: rustymetal::gguf::GgufLoadOptions, offload: &rustymetal::offload::OffloadOptions,
+    path: &std::path::Path,
+    device: rustymetal::Device,
+    cfg: &rustymetal::serve::ServeConfig,
+    load: rustymetal::gguf::GgufLoadOptions,
+    offload: &rustymetal::offload::OffloadOptions,
+    explicit: rustymetal::serve::profile::ExplicitServeFlags,
 ) -> rustymetal::Result<()> {
-    if offload.mode == rustymetal::offload::OffloadMode::None
-        && let Some(plan) = rustymetal::serve::admission::NemoChonkAdmission::from_path(path, device, cfg, load)?
-    {
+    use rustymetal::offload::OffloadMode;
+    let resident_mode = offload.mode == OffloadMode::None
+        || (offload.mode == OffloadMode::Auto && device == rustymetal::Device::Cpu);
+    if !resident_mode {
+        return Ok(());
+    }
+    let mut probe_cfg = cfg.clone();
+    if explicit.low_mem && !explicit.prefill_chunk {
+        probe_cfg.prefill_chunk = probe_cfg.prefill_chunk.min(512);
+        probe_cfg.kv_config.prefill_chunk = Some(probe_cfg.prefill_chunk);
+    }
+    if let Some(plan) = rustymetal::serve::admission::NemoChonkAdmission::from_path(path, device, &probe_cfg, load)? {
         let facts = if device == rustymetal::Device::Cpu {
             rustymetal::preflight::probe_cpu()
         } else {
             rustymetal::preflight::probe()
         };
-        let host_limit = rustymetal::preflight::autotune::autotune_memory_budget(&facts).unwrap_or(u64::MAX);
-        let user_limit = offload.mem_budget_mib.map_or(u64::MAX, |mib| mib.saturating_mul(1 << 20));
-        let slots = cfg.slots.max(1);
+        let host_limit = rustymetal::preflight::autotune::autotune_memory_budget(&facts);
+        let user_limit = offload.mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20));
+        let slots = if cfg.embeddings_only { 0 } else if explicit.slots_auto { 1 } else { cfg.slots.max(1) };
         eprintln!("{}", plan.ledger(slots));
-        plan.check(slots, host_limit.min(user_limit))?;
+        if let Some(limit) = host_limit.into_iter().chain(user_limit).min() {
+            plan.check(slots, limit)?;
+        }
     }
     Ok(())
 }

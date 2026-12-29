@@ -388,7 +388,8 @@ pub(in crate::serve) fn apply_reuse_plan(
             }
         }
         ReusePlan::Fresh => {
-            if !slot.cached_tokens.is_empty() || !slot.cache.is_empty() {
+            let wrong_layers = slot.cache.as_contiguous().is_some_and(|c| c.num_layers() != model.cache_layers());
+            if !slot.cached_tokens.is_empty() || !slot.cache.is_empty() || wrong_layers {
                 if slot.cache.has_recurrent_state()
                     && ring_cfg.is_enabled()
                     && let Some(s) = sched

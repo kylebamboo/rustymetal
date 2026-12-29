@@ -164,6 +164,30 @@ fn mixed_quant_nemochonk_preload_budget_matches_model_cache() {
     assert!(plan.check(cfg.slots, required).is_ok());
     let error = plan.check(cfg.slots, required - 1).unwrap_err().to_string();
     assert!(error.contains("raw KV and recurrent state") && error.contains("workspace"));
+    assert!(plan.check(usize::MAX, u64::MAX).is_err(), "overflow must fail closed");
+
+    let emb_cfg = ServeConfig { embeddings_only: true, ..cfg.clone() };
+    let emb_plan = NemoChonkAdmission::from_path(&path, Device::Gpu, &emb_cfg, load).unwrap().unwrap();
+    assert_eq!((emb_plan.kv_per_slot, emb_plan.workspace), (0, 0));
+
+    // A non-NemoChonk split shard 1 with a missing shard 2 must return Ok(None) without
+    // attempting to open sibling shards.
+    let split_path = std::env::temp_dir().join(format!(
+        "rmx-non-nemochonk-split-{}-00001-of-00002.gguf",
+        std::process::id()
+    ));
+    let split_md = vec![
+        ("general.architecture".into(), Value::String("llama".into())),
+        ("split.no".into(), Value::U16(0)),
+        ("split.count".into(), Value::U16(2)),
+    ];
+    rustymetal::gguf_write::GgufWriter::new(std::fs::File::create(&split_path).unwrap(), &split_md, vec![])
+        .unwrap()
+        .finish()
+        .unwrap();
+    let res = NemoChonkAdmission::from_path(&split_path, Device::Gpu, &cfg, load);
+    let _ = std::fs::remove_file(&split_path);
+    assert!(res.unwrap().is_none(), "non-NemoChonk split GGUF must skip sibling shard opens");
 
     let model = load_mixed(&path, Device::Gpu);
     let est = model.kv_estimate(cfg.prefill_chunk, cfg.ctx_size, &cfg.kv_config, KvUse::MultiTurn);

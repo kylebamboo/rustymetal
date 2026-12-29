@@ -14,14 +14,8 @@ pub(super) fn check_paged_startup(
     use rustymetal::{kvcache::PagedKvPool, serve::paged};
     let nemotron = model.arch_id() == rustymetal::nn::ArchId::NemotronH;
     let user_limit = if nemotron { mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20)) } else { None };
-    let resident_bytes = if nemotron && model.device == rustymetal::Device::Gpu {
-        // Streamed expert arenas are live owned buffers outside model.weight_bytes().
-        let owned = rustymetal::alloc::owned_bytes().max(0) as u64;
-        let mapped = rustymetal::alloc::mapped_view_bytes().max(0) as u64;
-        weight_bytes.max(owned.saturating_add(mapped))
-    } else {
-        weight_bytes
-    };
+    let resident_bytes = paged::paged_resident_weight_bytes(model, weight_bytes);
+    let radix_cap = rustymetal::serve::profile::effective_radix_cap(cfg.profile);
     cfg.kv_config = rustymetal::offload::cli::resolve_kv_at_load_for_paged(
         "serve", model, cfg.kv_config, Some(path), cfg.ctx_size, cfg.slots, tq4_protect_explicit, true,
     )?;
@@ -30,7 +24,7 @@ pub(super) fn check_paged_startup(
     let kv_cfg = cfg.kv_config;
     let budget_at_slots = |slots: usize, limit: Option<u64>| {
         let blocks = slots.max(1).saturating_mul(blk_per_slot);
-        let raw = paged::paged_raw_bytes(model, &kv_cfg, slots, None) as u64;
+        let raw = paged::paged_raw_bytes(model, &kv_cfg, slots, radix_cap) as u64;
         let bytes = paged::check_paged_pool_budget(
             model, &kv_cfg, blocks, resident_bytes.saturating_add(raw), limit,
         )?;
@@ -39,7 +33,7 @@ pub(super) fn check_paged_startup(
     if slots_auto {
         let kv_per_slot = (PagedKvPool::estimate_bucketed_bytes_for_model(model, blk_per_slot, block_size, &cfg.kv_config) as u64)
             .saturating_add(paged::paged_raw_bytes(model, &cfg.kv_config, 1, Some(0)) as u64);
-        let radix = paged::paged_raw_bytes(model, &cfg.kv_config, 0, Some(16)) as u64;
+        let radix = paged::paged_raw_bytes(model, &cfg.kv_config, 0, Some(radix_cap.unwrap_or(16))) as u64;
         let mut auto = rustymetal::serve::auto_slots(model, resident_bytes.saturating_add(radix), kv_per_slot, Some(0));
         if user_limit.is_some() {
             let host_slots = auto.slots;

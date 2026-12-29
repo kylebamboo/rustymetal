@@ -18,6 +18,14 @@ use std::path::Path;
 
 /// Bounded `RadixPrefixCache` entry cap under `--profile code`.
 pub const CODE_RADIX_CAP: usize = 32;
+
+/// Effective radix cache entry cap override for a [`ServeProfile`].
+pub const fn effective_radix_cap(profile: ServeProfile) -> Option<usize> {
+    match profile {
+        ServeProfile::Code => Some(CODE_RADIX_CAP),
+        _ => None,
+    }
+}
 /// Bounded grammar DFA LRU cache cap under `--profile code`.
 pub const CODE_GRAMMAR_DFA_LRU_CAP: usize = 128;
 /// Minimum byte budget for `RadixPrefixCache` (`128 MiB`).

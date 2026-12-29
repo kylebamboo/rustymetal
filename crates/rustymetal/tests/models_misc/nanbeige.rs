@@ -218,6 +218,56 @@ fn http_loop_depth_keeps_contiguous_slot_prefixes_isolated() {
         assert_eq!(b.get("choices"), d.get("choices"));
         assert!(bad.starts_with("HTTP/1.1 400 "), "{bad}");
     });
+
+    // Single-slot check: a failed `loop_depth: 1` admission (invalid grammar) must not poison
+    // the slot for a subsequent default-depth request; `"loop_depth": null` is treated as omitted;
+    // `/v1/messages`, `/v1/responses`, `/api/chat`, and `/api/generate` also enforce `loop_depth`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = ServeConfig { ctx_size: 128, prefill_chunk: 4, slots: 1, ..Default::default() };
+    std::thread::scope(|s| {
+        struct Stop(rustymetal::serve::ShutdownHandle);
+        impl Drop for Stop {
+            fn drop(&mut self) { self.0.shutdown(); }
+        }
+        let server = s.spawn(|| serve_with_listener(listener, &model, &tok, cfg, Some(tx)));
+        let handle = Stop(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        let post = |path: &str, body: &str| {
+            let mut conn = TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(conn, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            response
+        };
+        let bad_grammar = post(
+            "/v1/completions",
+            r#"{"prompt":"ABC DEF","temperature":0,"max_tokens":2,"loop_depth":1,"grammar":"root ::= (("}"#,
+        );
+        assert!(bad_grammar.starts_with("HTTP/1.1 400 "), "{bad_grammar}");
+        let recovered = post(
+            "/v1/completions",
+            r#"{"prompt":"ABC DEF","temperature":0,"max_tokens":2,"loop_depth":null}"#,
+        );
+        assert!(recovered.starts_with("HTTP/1.1 200 "), "slot poisoned after failed loop_depth admission: {recovered}");
+        for (path, body) in [
+            ("/v1/messages", r#"{"model":"nb","max_tokens":2,"messages":[{"role":"user","content":"ABC"}],"loop_depth":99}"#),
+            ("/v1/responses", r#"{"model":"nb","max_output_tokens":2,"input":"ABC","loop_depth":99}"#),
+            ("/api/chat", r#"{"model":"nb","stream":false,"messages":[{"role":"user","content":"ABC"}],"loop_depth":99}"#),
+            ("/api/generate", r#"{"model":"nb","stream":false,"raw":true,"prompt":"ABC","loop_depth":99}"#),
+        ] {
+            let resp = post(path, body);
+            assert!(resp.starts_with("HTTP/1.1 400 "), "{path} ignored invalid loop_depth: {resp}");
+        }
+        let ok_ollama = post(
+            "/api/generate",
+            r#"{"model":"nb","stream":false,"raw":true,"prompt":"ABC","options":{"temperature":0,"num_predict":2},"loop_depth":1}"#,
+        );
+        assert!(ok_ollama.starts_with("HTTP/1.1 200 "), "{ok_ollama}");
+        drop(handle);
+        server.join().unwrap().unwrap().1.unwrap();
+    });
 }
 
 #[test]

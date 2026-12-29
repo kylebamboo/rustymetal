@@ -522,7 +522,7 @@ fn nemotron_h_paged_reservation_matches_loaded_chunk_and_detached_state() -> Res
         entry.device = Device::Cpu;
         entry.exec_mode = ExecMode::Exact;
         let (reserved, tune) = estimate_model_bytes(&entry, None)?;
-        let pre_load = estimate_path_paged_kv_bytes_checked(&path, ctx, slots, &kv, false, chunk)?
+        let pre_load = estimate_path_paged_kv_bytes_checked(&path, ctx, slots, &kv, false, chunk, None)?
             .ok_or_else(|| Error::Internal("missing Nemotron-H paged estimate".into()))?;
         assert_eq!(reserved, estimate_path_weight_bytes(&path)? + pre_load);
         assert!(pre_load > previous);
@@ -552,6 +552,25 @@ fn nemotron_h_paged_reservation_matches_loaded_chunk_and_detached_state() -> Res
             }
         }
     }
-    assert!(estimate_path_paged_kv_bytes_checked(&path, usize::MAX, slots, &kv, false, ctx).is_err());
+    // `--profile code` (`radix_cap = 32`) must align pre-load and loaded bundle accounting.
+    let mut code_entry = ModelEntryConfig::from_serve("nh-code", Some(path.to_path_buf()), crate::serve::ServeConfig {
+        paged_kv: true,
+        ctx_size: ctx,
+        slots,
+        prefill_chunk: 64,
+        no_tune_profile: true,
+        profile: crate::serve::profile::ServeProfile::Code,
+        kv_config: KvCacheConfig { prefill_chunk: Some(64), ..Default::default() },
+        ..Default::default()
+    });
+    code_entry.device = Device::Cpu;
+    code_entry.exec_mode = ExecMode::Exact;
+    let (code_reserved, code_tune) = estimate_model_bytes(&code_entry, None)?;
+    let code_pre = estimate_path_paged_kv_bytes_checked(&path, ctx, slots, &kv, false, 64, Some(32))?
+        .ok_or_else(|| Error::Internal("missing Nemotron-H code profile estimate".into()))?;
+    assert_eq!(code_reserved, estimate_path_weight_bytes(&path)? + code_pre);
+    let code_bundle = load_model_bundle(&code_entry, code_tune, None, false, Arc::new(|| {}), None)?;
+    assert_eq!(code_bundle.memory_bytes - code_bundle.model.weight_bytes() as u64, code_pre);
+    assert!(estimate_path_paged_kv_bytes_checked(&path, usize::MAX, slots, &kv, false, ctx, None).is_err());
     Ok(())
 }

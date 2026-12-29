@@ -421,12 +421,13 @@ fn estimate_pool_bytes(
     slots: usize,
     kv_cfg: &KvCacheConfig,
     fast_gpu: bool,
+    radix_cap: Option<usize>,
 ) -> u64 {
     let quant = if fast_gpu && kv_cfg.quant == Some(KvQuant::Tq4) { Some(KvQuant::SealedTq4) } else { kv_cfg.quant };
     let sealed = quant.is_some_and(KvQuant::is_sealed);
     let num_blocks = configured_pool_blocks(slots, ctx_size, sealed);
     let block = if sealed { paged_sealed::PAGE_TOKENS } else { KV_BLOCK_SIZE };
-    let radix = slots.saturating_mul(6).clamp(6, 16);
+    let radix = radix_cap.unwrap_or_else(|| slots.saturating_mul(6).clamp(6, 16));
     let extra = per_slot_extra.saturating_mul(slots.saturating_add(radix));
     if layers == 0 {
         return extra as u64;
@@ -468,6 +469,7 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
     kv_cfg: &KvCacheConfig,
     fast_gpu: bool,
     serve_prefill_chunk: usize,
+    radix_cap: Option<usize>,
 ) -> Result<Option<u64>> {
     if path.is_dir()
         && let Ok(bytes) = std::fs::read(path.join("config.json"))
@@ -486,7 +488,7 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
             let g4_kv = normalize_gemma4_kv(kv_cfg);
             let dt = g4_kv.store_dt(act_dt);
             let (n_glo, hkv_glo, hd_glo, swa_per_slot) = gemma4_safetensors_paged_dims(&j, &g4_kv, dt)?;
-            return Ok(Some(estimate_pool_bytes(n_glo, hkv_glo, hd_glo, dt, swa_per_slot, ctx_size, slots, &g4_kv, fast_gpu)));
+            return Ok(Some(estimate_pool_bytes(n_glo, hkv_glo, hd_glo, dt, swa_per_slot, ctx_size, slots, &g4_kv, fast_gpu, radix_cap)));
         }
         let dt = kv_cfg.store_dt(act_dt);
         if let Ok(c) = Config::from_json(&j) {
@@ -500,7 +502,7 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
                 }
                 None => (c.num_layers, 0),
             };
-            return Ok(Some(estimate_pool_bytes(attn_layers, c.num_kv_heads, c.head_dim, dt, rec_per_slot, ctx_size, slots, kv_cfg, fast_gpu)));
+            return Ok(Some(estimate_pool_bytes(attn_layers, c.num_kv_heads, c.head_dim, dt, rec_per_slot, ctx_size, slots, kv_cfg, fast_gpu, radix_cap)));
         }
     }
     let Ok(h) = crate::gguf::parse_header_from_file(path) else {
@@ -511,7 +513,7 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         let g4_kv = normalize_gemma4_kv(kv_cfg);
         let dt = g4_kv.store_dt(hdr_emb_dt(&h, path));
         let (n_glo, hkv_glo, hd_glo, swa_per_slot) = gemma4_gguf_header_paged_dims(&h, &g4_kv, dt)?;
-        return Ok(Some(estimate_pool_bytes(n_glo, hkv_glo, hd_glo, dt, swa_per_slot, ctx_size, slots, &g4_kv, fast_gpu)));
+        return Ok(Some(estimate_pool_bytes(n_glo, hkv_glo, hd_glo, dt, swa_per_slot, ctx_size, slots, &g4_kv, fast_gpu, radix_cap)));
     }
     if let Some(arch @ ("nemotron_h" | "nemotron_h_moe")) = arch {
         crate::gguf::validate_primary_header(path, &h)?;
@@ -529,9 +531,9 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         if u32::try_from(blocks).is_err() || u32::try_from(ctx_size).is_err() {
             return Err(overflow());
         }
-        let radix = slots.saturating_mul(6).clamp(6, 16);
+        let radix = radix_cap.unwrap_or_else(|| slots.saturating_mul(6).clamp(6, 16));
         let bytes = estimate_pool_bytes(
-            info.attention_layers, info.kv_heads, info.head_dim, dt, 0, ctx_size, slots, kv_cfg, false,
+            info.attention_layers, info.kv_heads, info.head_dim, dt, 0, ctx_size, slots, kv_cfg, false, radix_cap,
         );
         if bytes == u64::MAX {
             return Err(overflow());
@@ -561,7 +563,7 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         } else {
             (mc.config.num_layers, 0)
         };
-        return Ok(Some(estimate_pool_bytes(attn_layers, mc.config.num_kv_heads, mc.config.head_dim, dt, rec_per_slot, ctx_size, slots, kv_cfg, fast_gpu)));
+        return Ok(Some(estimate_pool_bytes(attn_layers, mc.config.num_kv_heads, mc.config.head_dim, dt, rec_per_slot, ctx_size, slots, kv_cfg, fast_gpu, radix_cap)));
     }
     let Some(arch) = arch else {
         return Ok(None);
@@ -626,7 +628,7 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
     } else {
         0
     };
-    Ok(Some(estimate_pool_bytes(attn_layers, kv_heads, head_dim, kv_cfg.store_dt(act_dt), rec_per_slot, ctx_size, slots, kv_cfg, fast_gpu)))
+    Ok(Some(estimate_pool_bytes(attn_layers, kv_heads, head_dim, kv_cfg.store_dt(act_dt), rec_per_slot, ctx_size, slots, kv_cfg, fast_gpu, radix_cap)))
 }
 
 /// Convenience wrapper over [`estimate_path_paged_kv_bytes_checked`] returning `Option<u64>`.
@@ -638,7 +640,7 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     kv_cfg: &KvCacheConfig,
     fast_gpu: bool,
 ) -> Option<u64> {
-    estimate_path_paged_kv_bytes_checked(path, ctx_size, slots, kv_cfg, fast_gpu, 0)
+    estimate_path_paged_kv_bytes_checked(path, ctx_size, slots, kv_cfg, fast_gpu, 0, None)
         .ok()
         .flatten()
 }

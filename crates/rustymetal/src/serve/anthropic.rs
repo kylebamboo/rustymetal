@@ -225,6 +225,7 @@ pub fn handle_messages(
     let wavs = audio_leaves(&root).map(audio_parts::WavPayload::plan).collect::<std::result::Result<Vec<_>, _>>()?;
     let wav_len = audio_parts::combined_wav_size(wavs.iter().map(|wav| wav.len))?;
     let disable_think = anthropic_thinking_disabled(&root, &sched.chat_render.default_kwargs);
+    let loop_depth = super::loop_depth::parse(&root, sched)?;
     let mut opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
     // Anthropic `stop_sequences` alias
     if let Some(ss_val) = root.get("stop_sequences").filter(|v| !v.is_null()) {
@@ -315,6 +316,7 @@ pub fn handle_messages(
     let spill_state = Arc::new(super::ctx_shift::RequestSpillState::default());
     let mut cache = GenerationCache::request(req, &root, if choice == ToolChoice::None { &[] } else { &tools }, &mut enc, n_prompt);
     cache.kv_spill = Some(Arc::clone(&spill_state));
+    cache.loop_depth = loop_depth;
     if enc.tokens.len() < n_prompt {
         let blk = crate::kvcache::tq4::paged_sealed::PAGE_TOKENS;
         let dropped = n_prompt - enc.tokens.len();
@@ -338,7 +340,7 @@ pub fn handle_messages(
             system_prefix_len: enc.system_prefix_len,
             history_calls: enc.history_calls,
             explicit_prefix_len,
-            cache_prompt: opts.cache_prompt,
+            cache_prompt: opts.cache_prompt && loop_depth.is_none(),
             stream: opts.stream,
             protocol: enc.protocol,
             split_reasoning: true,

@@ -306,6 +306,7 @@ pub(super) fn handle_responses(
     tok: &Tokenizer,
 ) -> Result<(), HttpErr> {
     let root = parse_json_body(req)?;
+    let loop_depth = super::loop_depth::parse(&root, sched)?;
     let mut input = audio_history::resolve_for_generation(&root, &sched.responses, sched.audio().is_some())?;
     let has_audio = !input.audio.is_empty();
     let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio } =
@@ -378,7 +379,7 @@ pub(super) fn handle_responses(
     let _disconnect_watch = sched.watch_disconnect(stream, &cancelled);
     let tool_stream = opts.stream && tools.is_some();
     let declared_tools = tools.as_ref().map_or(&[][..], |(_, tools)| tools.as_slice());
-    let history = if persist && !has_audio && opts.cache_prompt && prompt_len == n_prompt {
+    let history = if persist && !has_audio && opts.cache_prompt && loop_depth.is_none() && prompt_len == n_prompt {
         let family = super::tools::ToolFamily::detect(tok, sched.is_qwen4);
         let disable_think = thinking_disabled_with_defaults(&chat_root, &sched.chat_render.default_kwargs);
         store::token_history(sched, tok, &root, family, &enc, disable_think, &opts.lora)
@@ -389,6 +390,7 @@ pub(super) fn handle_responses(
     cache.response_anchor = history.as_ref().map(|h| Arc::clone(&h.anchor));
     cache.kv_spill = Some(Arc::clone(&spill_state));
     cache.escalate_exact = escalate_exact;
+    cache.loop_depth = loop_depth;
     let (tx, rx) = mpsc::channel();
     sched
         .try_enqueue(GenerationJob {
@@ -398,7 +400,7 @@ pub(super) fn handle_responses(
             system_prefix_len: enc.system_prefix_len,
             history_calls: enc.history_calls,
             explicit_prefix_len: if escalate_exact { Some(0) } else { opts.cache_prefix_tokens.or(enc.cache_control_prefix_len) },
-            cache_prompt: opts.cache_prompt && !escalate_exact,
+            cache_prompt: opts.cache_prompt && !escalate_exact && loop_depth.is_none(),
             stream: opts.stream,
             protocol: enc.protocol,
             split_reasoning,

@@ -1,6 +1,6 @@
 //! Header-only memory checks for standalone serving.
 
-use crate::gguf::{Gguf, GgufLoadOptions, Value};
+use crate::gguf::{Gguf, GgufLoadOptions};
 use crate::kvcache::KvQuant;
 use crate::preflight::autotune::ModelByteInventory;
 use crate::{Device, Error, Result};
@@ -23,10 +23,14 @@ impl NemoChonkAdmission {
         if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
             return Ok(None);
         }
-        let header = Gguf::open_external_header(path)?;
-        if header.get("general.architecture").and_then(Value::as_str) != Some("nemochonk") {
+        // Inspect shard 1 only before opening sibling shards, so non-NemoChonk split models
+        // (e.g. external `--ple` checkpoints) are untouched.
+        let primary = crate::gguf::parse_header_from_file(path)?;
+        let arch = primary.metadata.iter().find(|(k, _)| k == "general.architecture").and_then(|(_, v)| v.as_str());
+        if arch != Some("nemochonk") {
             return Ok(None);
         }
+        let header = Gguf::open_external_header(path)?;
         let inventory = ModelByteInventory::from_path(path)?;
         let has_mtp = !load.skip_mtp && inventory.mtp_region.is_some();
         let weights = if has_mtp {
@@ -34,6 +38,9 @@ impl NemoChonkAdmission {
         } else {
             inventory.resident_weight_bytes.saturating_sub(inventory.mtp_region.as_ref().map_or(0, |m| m.resident_bytes()))
         };
+        if cfg.embeddings_only {
+            return Ok(Some(Self { weights, kv_per_slot: 0, workspace: 0 }));
+        }
         let mut kv = cfg.kv_config;
         if cfg.paged_kv || kv.window.is_some() || kv.quant.is_some_and(|q| q != KvQuant::Auto) {
             return Err(Error::Unsupported("NemoChonk admission requires contiguous, unquantized KV".into()));
@@ -53,7 +60,12 @@ impl NemoChonkAdmission {
     }
 
     pub fn check(self, slots: usize, limit: u64) -> Result<()> {
-        let planned = self.weights.saturating_add(self.runtime_bytes(slots));
+        let planned = self
+            .kv_per_slot
+            .checked_mul(slots as u64)
+            .and_then(|kv| kv.checked_add(self.workspace))
+            .and_then(|rt| self.weights.checked_add(rt))
+            .ok_or_else(|| Error::InvalidArgument("NemoChonk planned working-set size overflows".into()))?;
         if planned > limit {
             return Err(Error::InvalidArgument(format!(
                 "{} exceeds admission budget {:.2} GiB", self.ledger(slots), limit as f64 / (1u64 << 30) as f64,
@@ -94,15 +106,18 @@ pub fn precheck_nemotron_paged(
     };
     // Auto slots are selected again with the loaded model and the actual resident weights.
     let slots = if slots_auto { 1 } else { cfg.slots };
+    let radix_cap = super::profile::effective_radix_cap(cfg.profile);
     let cache = super::paged::estimate_path_paged_kv_bytes_checked(
-        path, cfg.ctx_size, slots, &cfg.kv_config, false, cfg.prefill_chunk,
+        path, cfg.ctx_size, slots, &cfg.kv_config, false, cfg.prefill_chunk, radix_cap,
     )?.ok_or_else(|| Error::Format("cannot estimate Nemotron-H paged KV working set".into()))?;
     let inventory = ModelByteInventory::from_path(path)?;
     use crate::offload::OffloadMode;
-    // With streaming, only charge weights that must stay resident. The loaded-model budget
-    // uses the chosen offload plan and also accounts for resident expert buffers.
-    let resident_only = offload.mode == OffloadMode::None
-        || (offload.mode == OffloadMode::Auto && (device == Device::Cpu || arch == "nemotron_h"));
+    // With MoE streaming, only charge weights that must stay resident. Non-MoE offload modes
+    // (such as `--offload engram`, which has no tables on Nemotron-H) keep all experts resident.
+    let streams_experts = arch == "nemotron_h_moe"
+        && device == Device::Gpu
+        && matches!(offload.mode, OffloadMode::Moe | OffloadMode::Layer | OffloadMode::Auto);
+    let resident_only = !streams_experts;
     let weights = if resident_only { inventory.resident_weight_bytes } else { inventory.spine_resident_bytes() };
     let mtp = inventory.mtp_region.as_ref().filter(|region| resident_only || region.cycles > 0)
         .map_or(0, |region| region.resident_bytes());
