@@ -701,12 +701,14 @@ the full logical K/V rows for inspection. Saving writes the logical rows in pref
 order. Context shift materialises those rows before rotating and replacing the cache.
 Radix prefix exports (`export_shared_prefix`, `export_shared_from_snapshot`, and
 `export_shared_stateless_at` via `export_shared_snapshot` / `export_shared_layers_at`)
-compact over-allocated full-attention (`LayerLayout::Full`) floating-point K/V planes and
+return empty layer slots (`vec![None; n]`) and omit `qwen4_idx_k`, `mla_kv`, and
+`qwen4_idx_pool` when `prefix_len == 0`. For positive-length exports (`prefix_len > 0`),
+over-allocated full-attention (`LayerLayout::Full`) floating-point K/V planes and
 auxiliary `qwen4_idx_k` / `mla_kv` stores whose sequence axis (`-2`) exceeds `prefix_len`
-by copying and evaluating `0..prefix_len` (`trim_prefix_rows`). Stores already at physical
-length `<= prefix_len` (including an existing `SharedKvTrunk` of matching length) are
-reused without copying; SWA ring layers (`LayerLayout::Ring`) and `qwen4_idx_pool` keep
-their physical buffers.
+are compacted by copying and evaluating `0..prefix_len` (`trim_prefix_rows`); stores
+already at physical length `<= prefix_len` (including an existing `SharedKvTrunk` of
+matching length) are reused without copying, while SWA ring layers (`LayerLayout::Ring`)
+and `qwen4_idx_pool` keep their physical buffers.
 [Shared trunk implementation](../../crates/rustymetal/src/kvcache/shared_trunk.rs) · [Attention dispatch and reduction](attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
 
 ### GLM-5.4 `glm_loop` 106-slot KV storage and Two-Bank Sparse MLA

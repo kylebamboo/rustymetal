@@ -464,7 +464,8 @@ Streamed calls are emitted when a call closes: OpenAI `/v1/chat/completions` coa
 
 ## Multimodal embeddings
 
-`POST /v1/embeddings` (also `/embeddings`) accepts text, token IDs, images, ordered
+`POST /v1/embeddings` (also `/embeddings`, plus `POST /api/embed` on the standalone
+bidirectional encoder server) accepts text, token IDs, images, ordered
 video frame images, bounded single-stream Motion JPEG AVI 1.0 clips, and WAV audio. Attach the projector for each modality with
 `--mmproj`. Compatible standard causal stacks and BERT-family encoders such as
 EuroBERT can use the `qwen3vl_merger` vision and `qwen2.5o` Whisper audio projectors.
@@ -520,11 +521,19 @@ the prepared frames are dropped. The server checks expanded context bounds and e
 batch limits before decoding AVI pixels, and decodes the full clip before reserving
 `MediaStore` handles or preparing sibling parts so corrupt trailing frames do not leak
 handles. Other encoded video formats inside `video_frames` return HTTP 400
-(`"video: expected AVI with one baseline MJPEG stream"`). `input_video` / `video_url`
-fields, encoded video in image slots, and structured video inputs on any non-embedding
-route (chat, completions, responses, messages, token-count, rerank, or Ollama routes)
-return HTTP 400 (`"encoded video input is supported only in video_frames on embedding endpoints"`)
-in that endpoint's error format.
+(`"video: expected AVI with one baseline MJPEG stream"`), and `input_video` / `video_url`
+fields or encoded video in image slots on embedding endpoints return HTTP 400
+(`"encoded video input is supported only in video_frames on embedding endpoints"`).
+Non-embedding handlers that reach the structured-video check — causal single-model and
+router chat, completions, responses, messages, token-count, rerank, and Ollama routes
+(including causal/router `/api/embed` and `/api/embeddings`), plus standalone encoder
+`/v1/rerank` (`/rerank`) — return that video-specific HTTP 400 in their native error
+format while preserving mode and endpoint precedence: causal `--embeddings` and routed
+embeddings-only models still return the generation-only HTTP 400 on generation/rerank
+routes (e.g. `/v1/chat/completions`), and the standalone bidirectional encoder returns
+its bidirectional-encoder HTTP 400 on `/v1/chat/completions` (`/v1/completions`,
+`/completion`, `/v1/messages`) and HTTP 404 on unsupported routes such as
+`/v1/responses`.
 
 A separate limit allows four audio clips across
 the request. `input_audio` takes `{"format":"wav","data":"BASE64_WAV"}` (the format

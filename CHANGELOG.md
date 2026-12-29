@@ -8,8 +8,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 ### Added
 
 - Bounded single-stream baseline Motion JPEG AVI 1.0 support on HTTP `POST /v1/embeddings`
-  (`/embeddings`) `video_frames` across decoder, encoder, and router servers, plus structured
-  encoded-video refusal on all non-embedding HTTP routes
+  (`/embeddings`, plus `POST /api/embed` on standalone bidirectional encoder servers)
+  `video_frames` across decoder, encoder, and router servers, plus structured encoded-video
+  refusal on non-embedding handlers that reach the video check
   (`crates/rustymetal/src/serve/{embed_parse,media,encoder,router_serve}.rs`,
   `crates/rustymetal/src/serve.rs`, `crates/rustymetal/src/video.rs`,
   `crates/rustymetal/src/video/lease.rs`):
@@ -20,9 +21,10 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
     `256 MiB` (`4 × 64 MiB`) `VideoPrepLease` pool (`HTTP 429 rate_limit_error` when full).
   - Checks expanded sequence length and encoder batch limits before pixel decode, decodes the
     full clip before reserving `MediaStore` handles or preparing sibling parts, matches ordered
-    JPEG embeddings at `0 ULP` in Exact mode, and refuses encoded video in `input_video` /
-    `video_url`, image slots, or non-embedding routes with HTTP 400 in each route's native error
-    format.
+    JPEG embeddings at `0 ULP` in Exact mode, and returns HTTP 400 in native error format on
+    causal/router non-embedding routes (including causal/router `/api/embed`) and standalone
+    encoder `/v1/rerank` (`/rerank`), while preserving `--embeddings` / embeddings-only HTTP 400
+    and standalone encoder control-lane HTTP 400/404 precedence.
     [Serving reference](docs/SERVE_REFERENCE.md#multimodal-embeddings) ·
     [Audio/multimodal contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
 

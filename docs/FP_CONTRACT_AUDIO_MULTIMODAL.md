@@ -125,7 +125,8 @@ and decode boundaries as serving.
 ## 3. Multimodal `inputs_embeds` Splicing & Post-Splice Readout (Tier T2)
 
 **Motion JPEG AVI.** A single-stream AVI 1.0 clip in `embed --video-frames` or
-HTTP `POST /v1/embeddings` (`/embeddings`) `video_frames` (`data:video/x-msvideo;base64,...`,
+HTTP `POST /v1/embeddings` (`/embeddings`, plus `POST /api/embed` on the standalone
+bidirectional encoder server) `video_frames` (`data:video/x-msvideo;base64,...`,
 at most one clip per request) contributes one ordered vision span in physical frame
 order. Each complete baseline JPEG sample uses the standalone JPEG integer
 reconstruction and content digest. RGB8 bytes, projector token counts, and
@@ -143,13 +144,23 @@ and checks expanded sequence length and encoder batch work limits before decodin
 The server decodes and resizes the entire clip before reserving `MediaStore` handles or
 preparing sibling parts so corrupt trailing entropy cannot leak handles. Other encoded
 video formats inside `video_frames` return HTTP 400
-(`"video: expected AVI with one baseline MJPEG stream"`), while `input_video` / `video_url`
-parts, video in image slots, and structured video on non-embedding routes return HTTP 400
+(`"video: expected AVI with one baseline MJPEG stream"`), and `input_video` / `video_url`
+parts or video in image slots on embedding endpoints return HTTP 400
 (`"encoded video input is supported only in video_frames on embedding endpoints"`).
+Handlers that reach the structured-video refusal check — causal single-model and router
+non-embedding routes (including causal/router `/api/embed` and `/api/embeddings`) plus
+standalone encoder `/v1/rerank` (`/rerank`) — return that video-specific HTTP 400 in
+their native error format while preserving mode and endpoint precedence: causal
+`--embeddings` and routed embeddings-only models return the generation-only HTTP 400 on
+generation/rerank routes (e.g. `/v1/chat/completions`), and the standalone bidirectional
+encoder returns its bidirectional-encoder HTTP 400 on `/v1/chat/completions` (and
+`/v1/completions`, `/completion`, `/v1/messages`) and HTTP 404 on unsupported routes such
+as `/v1/responses`.
 [AVI parser](../crates/rustymetal/src/video.rs) ·
 [Video lease pool](../crates/rustymetal/src/video/lease.rs) ·
 [HTTP video admission](../crates/rustymetal/src/serve/embed_parse.rs) ·
-[Route video refusal](../crates/rustymetal/src/serve/media.rs)
+[Route video refusal](../crates/rustymetal/src/serve/media.rs) ·
+[Encoder dispatch](../crates/rustymetal/src/serve/encoder.rs)
 
 **Vision planning and frame order.** Each image or frame sequence contributes one
 vision placeholder. The tokenizer must emit exactly one placeholder per media item
