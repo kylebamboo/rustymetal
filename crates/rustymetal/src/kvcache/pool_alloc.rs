@@ -157,6 +157,35 @@ pub struct PagedSeq {
 /// Backwards-compatible alias for [`PagedSeq`].
 pub type SeqBlocks = PagedSeq;
 
+/// Borrowed view of a sequence's logical-to-physical block table and logical token length
+/// (used both for committed [`PagedSeq`]s and uncommitted post-append batch views).
+#[derive(Copy, Clone, Debug)]
+pub struct PagedSeqView<'a> {
+    pub blocks: &'a [u32],
+    pub len: usize,
+}
+
+impl<'a> PagedSeqView<'a> {
+    pub fn blocks(&self) -> &'a [u32] {
+        self.blocks
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl PagedSeq {
+    /// Borrow this sequence's committed block table and logical length as a [`PagedSeqView`].
+    pub fn as_view(&self) -> PagedSeqView<'_> {
+        PagedSeqView { blocks: &self.blocks, len: self.len }
+    }
+}
+
 impl PagedSeq {
     pub(crate) fn empty(alloc: Arc<Mutex<BlockAllocator>>, block_size: usize) -> Self {
         PagedSeq {

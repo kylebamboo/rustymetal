@@ -2,41 +2,12 @@
 
 use super::super::pool_alloc::lock_alloc;
 use super::super::{KvPlane, u32_of};
-use super::{BlockAllocator, PagedKvPool, PagedSeq};
+use super::{BlockAllocator, PagedKvPool, PagedSeq, PagedSeqView};
 use super::paged_sealed::{self, seal_tx::{RawLayer, SealedPool}};
 use super::swa::{SwaBatchState, SwaRingSlot};
 use crate::linear::LinearState;
 use crate::{Array, AttnImpl, Dtype, Error, ExecMode, Result};
 use std::sync::{Arc, Mutex};
-
-/// Borrowed view of a sequence's logical-to-physical block table and logical token length
-/// (used both for committed [`PagedSeq`]s and uncommitted post-append batch views).
-#[derive(Copy, Clone, Debug)]
-pub struct PagedSeqView<'a> {
-    pub blocks: &'a [u32],
-    pub len: usize,
-}
-
-impl<'a> PagedSeqView<'a> {
-    pub fn blocks(&self) -> &'a [u32] {
-        self.blocks
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl PagedSeq {
-    /// Borrow this sequence's committed block table and logical length as a [`PagedSeqView`].
-    pub fn as_view(&self) -> PagedSeqView<'_> {
-        PagedSeqView { blocks: &self.blocks, len: self.len }
-    }
-}
 
 /// Per-slot `(q, k, v)` tensors (`[1, H, m_s, D]` / `[1, Hkv, m_s, D]`) passed to
 /// [`PagedBatchWriteTx::write_and_attend_layer`].

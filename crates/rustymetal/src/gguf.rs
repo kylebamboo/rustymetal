@@ -48,14 +48,6 @@ pub(crate) mod nemochonk_sidecar;
 mod nemotron_h;
 pub(crate) use nemotron_h::nemotron_h_paged_header;
 
-/// Validate header-only entry to a single-file model or the first shard of a split model.
-pub(crate) fn validate_primary_header(path: &std::path::Path, h: &Header) -> Result<()> {
-    let (count, _) = split::primary_split_meta(path, h)?;
-    if let Some(count) = count.filter(|&count| count > 1) {
-        split::split_shard1_parts(path, count)?;
-    }
-    Ok(())
-}
 mod gpt_oss;
 mod hybrid;
 mod inkling2;
@@ -501,7 +493,7 @@ pub fn parse_header_from_file(path: &Path) -> Result<Header> {
     parse_header_from_open_file(&mut f, path).map(|(h, _)| h)
 }
 
-pub(crate) use split::split_sibling_paths;
+pub(crate) use split::{split_sibling_paths, validate_primary_header};
 
 pub(crate) fn header_usize(h: &Header, key: &str) -> Result<Option<usize>> {
     match h.get(key) {

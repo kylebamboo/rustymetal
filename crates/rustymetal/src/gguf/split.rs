@@ -245,7 +245,16 @@ fn insert_split_name(names: &mut HashSet<String>, index_bytes: &mut usize, name:
     Ok(())
 }
 
-pub(super) fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Option<usize>)> {
+/// Validate header-only entry to a single-file model or the first shard of a split model.
+pub(crate) fn validate_primary_header(path: &Path, h: &Header) -> Result<()> {
+    let (count, _) = primary_split_meta(path, h)?;
+    if let Some(count) = count.filter(|&count| count > 1) {
+        split_shard1_parts(path, count)?;
+    }
+    Ok(())
+}
+
+fn primary_split_meta(path: &Path, header: &Header) -> Result<(Option<usize>, Option<usize>)> {
     let split_no = header_usize(header, "split.no")?;
     let mut split_count = header_usize(header, "split.count")?;
     let split_total = header_usize(header, "split.tensors.count")?;
