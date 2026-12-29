@@ -371,26 +371,31 @@ static inline void t1_q40_load_x(device const vec<T, 4>* a4, uint b, thread floa
     }
 }
 
-// Compress four byte-aligned code nibbles into the low 16 bits.
-static inline uint t1_q40_pack4(uint w) {
-    const uint n = w & 0x0f0f0f0fu;
-    const uint p = (n | (n >> 4u)) & 0x00ff00ffu;
-    return (p | (p >> 8u)) & 0xffffu;
+// Extract the alternating byte groups once for both halves of the GGUF block.
+static inline uint2 t1_q40_even_odd_bytes(uint2 raw) {
+    const uint even = (raw.x & 0x00ff00ffu) | ((raw.y & 0x00ff00ffu) << 8u);
+    const uint odd = ((raw.x >> 8u) & 0x00ff00ffu) | (raw.y & 0xff00ff00u);
+    return uint2(even, odd);
+}
+
+template <bool HIGH>
+static inline float4 t1_q40_center_codes(uint bytes) {
+    // The byte group interleaves two words. Restore increasing element order before the dot.
+    if (HIGH) {
+        return fma(float4(as_type<uchar4>(bytes & 0xf0f0f0f0u).xzyw), 0.0625f, -8.0f);
+    }
+    return float4(as_type<uchar4>(bytes & 0x0f0f0f0fu).xzyw) - 8.0f;
 }
 
 static inline float t1_q40_row_dot(device const ushort* row, uint b, const thread float4 (&xe)[4][2]) {
     device const ushort* block = row + 9ul * b;
-    const uint4 raw = uint4(t1_q6k_u32x2(block + 1u), t1_q6k_u32x2(block + 5u));
+    const uint2 first = t1_q40_even_odd_bytes(t1_q6k_u32x2(block + 1u));
+    const uint2 second = t1_q40_even_odd_bytes(t1_q6k_u32x2(block + 5u));
     float acc = 0.0f;
-    _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
-        // Reconstruct eight consecutive codes in the same order as the original dot groups.
-        const uint sh = 4u * (w >> 1);
-        const uint i = 2u * (w & 1u);
-        const uint q = t1_q40_pack4(raw[i] >> sh) | (t1_q40_pack4(raw[i + 1u] >> sh) << 16u);
-        const float4 lo = float4(as_type<uchar4>(q & 0x0f0f0f0fu)) - 8.0f;
-        const float4 hi = fma(float4(as_type<uchar4>(q & 0xf0f0f0f0u)), 0.0625f, -8.0f);
-        acc += dot(xe[w][0], lo) + dot(xe[w][1], hi);
-    }
+    acc += dot(xe[0][0], t1_q40_center_codes<false>(first.x)) + dot(xe[0][1], t1_q40_center_codes<false>(first.y));
+    acc += dot(xe[1][0], t1_q40_center_codes<false>(second.x)) + dot(xe[1][1], t1_q40_center_codes<false>(second.y));
+    acc += dot(xe[2][0], t1_q40_center_codes<true>(first.x)) + dot(xe[2][1], t1_q40_center_codes<true>(first.y));
+    acc += dot(xe[3][0], t1_q40_center_codes<true>(second.x)) + dot(xe[3][1], t1_q40_center_codes<true>(second.y));
     return float(as_type<half>(block[0])) * acc;
 }
 
