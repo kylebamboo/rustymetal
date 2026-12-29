@@ -6,6 +6,7 @@
 
 mod args;
 mod cli;
+mod paged_startup;
 mod encoder;
 
 use cli::{HELP, default_alias, has_modules_to_save};
@@ -543,6 +544,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     }
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
+    let device = if cpu { Device::Cpu } else { Device::Gpu };
+    rustymetal::serve::admission::precheck_nemotron_paged(path, device, &cfg, &offload, explicit.slots_auto)?;
 
     // Bind immediately and serve `503 Loading model` through weight load and warmup.
     // This matches reference-server readiness probing and avoids ECONNREFUSED.
@@ -552,7 +555,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let loading = LoadingResponder::spawn(&listener)?;
 
     cfg.alias = alias_opt.unwrap_or_else(|| default_alias(path));
-    let device = if cpu { Device::Cpu } else { Device::Gpu };
 
     let t0 = Instant::now();
     if rustymetal::encoder::is_encoder_path(path) {
@@ -681,7 +683,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             weight_gib,
         );
     } else if cfg.paged_kv {
-        cli::check_paged_startup(&model, &mut cfg, path, tq4_protect_explicit, weight_bytes as u64, explicit.slots_auto, t0.elapsed())?;
+        paged_startup::check_paged_startup(&model, &mut cfg, path, tq4_protect_explicit, weight_bytes as u64,
+            explicit.slots_auto, offload.mem_budget_mib, t0.elapsed())?;
     } else {
         args::check_contiguous_startup(
             &model, &mut cfg, path, weight_bytes, sparse_kv, explicit.slots_auto, tq4_protect_explicit, t0.elapsed(),

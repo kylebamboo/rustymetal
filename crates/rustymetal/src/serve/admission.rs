@@ -1,4 +1,4 @@
-//! Header-only memory ledger for an all-resident NemoChonk server.
+//! Header-only memory checks for standalone serving.
 
 use crate::gguf::{Gguf, GgufLoadOptions, Value};
 use crate::kvcache::KvQuant;
@@ -70,4 +70,54 @@ impl NemoChonkAdmission {
             gib(self.weights.saturating_add(self.runtime_bytes(slots))), gib(self.weights), gib(kv), gib(self.workspace),
         )
     }
+}
+
+/// Check the standalone Nemotron-H paged working set before opening model weight mappings.
+#[doc(hidden)]
+pub fn precheck_nemotron_paged(
+    path: &Path,
+    device: Device,
+    cfg: &super::ServeConfig,
+    offload: &crate::offload::OffloadOptions,
+    slots_auto: bool,
+) -> Result<()> {
+    if !cfg.paged_kv || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+        return Ok(());
+    }
+    let Ok(header) = crate::gguf::parse_header_from_file(path) else {
+        return Ok(()); // The loader reports malformed or unavailable model files.
+    };
+    let arch = header.metadata.iter().find(|(key, _)| key == "general.architecture")
+        .and_then(|(_, value)| value.as_str());
+    let Some(arch @ ("nemotron_h" | "nemotron_h_moe")) = arch else {
+        return Ok(());
+    };
+    // Auto slots are selected again with the loaded model and the actual resident weights.
+    let slots = if slots_auto { 1 } else { cfg.slots };
+    let cache = super::paged::estimate_path_paged_kv_bytes_checked(
+        path, cfg.ctx_size, slots, &cfg.kv_config, false, cfg.prefill_chunk,
+    )?.ok_or_else(|| Error::Format("cannot estimate Nemotron-H paged KV working set".into()))?;
+    let inventory = ModelByteInventory::from_path(path)?;
+    use crate::offload::OffloadMode;
+    // With streaming, only charge weights that must stay resident. The loaded-model budget
+    // uses the chosen offload plan and also accounts for resident expert buffers.
+    let resident_only = offload.mode == OffloadMode::None
+        || (offload.mode == OffloadMode::Auto && (device == Device::Cpu || arch == "nemotron_h"));
+    let weights = if resident_only { inventory.resident_weight_bytes } else { inventory.spine_resident_bytes() };
+    let mtp = inventory.mtp_region.as_ref().filter(|region| resident_only || region.cycles > 0)
+        .map_or(0, |region| region.resident_bytes());
+    let weights = weights.saturating_sub(mtp);
+    let total = weights.checked_add(cache)
+        .ok_or_else(|| Error::InvalidArgument("Nemotron-H paged working-set size overflows".into()))?;
+    let facts = if device == Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
+    let host_limit = super::slots::usable_memory(facts.physical_memory, facts.effective_wired_limit());
+    let user_limit = offload.mem_budget_mib.map(|mib| mib.saturating_mul(1 << 20));
+    if let Some(limit) = host_limit.into_iter().chain(user_limit).min()
+        && total > limit
+    {
+        return Err(Error::InvalidArgument(format!(
+            "Nemotron-H paged working set requires {total} bytes (weights {weights} + KV and Mamba2 state/workspace {cache}), exceeding admission budget {limit} bytes"
+        )));
+    }
+    Ok(())
 }

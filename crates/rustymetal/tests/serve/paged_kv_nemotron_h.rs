@@ -14,9 +14,9 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const EXACT_DENSE: &str = "--paged-kv: Nemotron-H requires Exact execution and dense unquantised KV";
 const RECURRENT: &str = "paged_kv: model has recurrent state; paged KV is not supported";
@@ -63,6 +63,10 @@ fn nemotron_paged_refuses_incompatible_requests_before_weights() {
         write_header(&hybrid, arch, 2, vec![0, 2]);
         let path = hybrid.to_str().unwrap();
         let alias = format!("nh={path}");
+        assert_cli_refusal(
+            &["--paged-kv", "--fast", "--low-mem", "-m", path],
+            "--paged-kv cannot be combined with --low-mem",
+        );
         for args in [
             vec!["--paged-kv", "--fast", "-m", path],
             vec!["--paged-kv", "--cpu", "--kv-quant", "q8", "-m", path],
@@ -97,6 +101,66 @@ fn nemotron_paged_router_refuses_oversized_layer_metadata_before_weights() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("block_count"), "{stderr}");
+}
+
+#[test]
+fn nemotron_paged_cli_checks_resident_budget_before_startup() {
+    let path = TmpPath::new("rmx-nemotron-paged-memory", "budget.gguf");
+    fixture::write_paged_nemotron_fixture(&path, false, Dtype::F32).unwrap();
+    for (ctx, expected) in [
+        ("32768".to_owned(), "exceeding admission budget 1048576 bytes"),
+        (usize::MAX.to_string(), "Nemotron-H paged memory budget overflows"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+            .args(["serve", "--paged-kv", "--cpu", "--offload", "none", "--mem-budget", "1M",
+                "--ctx-size", &ctx, "--slots", "2", "--port", "0", "-m"])
+            .arg(&*path).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{ctx}: {stderr}");
+        assert!(stderr.contains(expected), "{ctx}: {stderr}");
+        assert!(!stderr.contains("loaded "), "{ctx}: {stderr}");
+    }
+}
+
+#[test]
+fn nemotron_paged_cli_auto_slots_stays_within_the_user_budget() {
+    use rustymetal::kvcache::{KvCacheConfig, PagedKvPool};
+    use rustymetal::serve::paged::{paged_raw_bytes, paged_slot_geometry};
+
+    let dir = TmpPath::dir("rmx-nemotron-paged-memory", "auto");
+    let path = dir.join("auto.gguf");
+    fixture::write_paged_nemotron_fixture(&path, true, Dtype::F32).unwrap();
+    let gguf = Gguf::open(&path, Device::Cpu).unwrap();
+    let model = gguf.load_model().unwrap();
+    let kv = KvCacheConfig { prefill_chunk: Some(23), ..KvCacheConfig::default() };
+    let (blocks, block_size) = paged_slot_geometry(32768, None);
+    let total = |slots| {
+        model.weight_bytes() + paged_raw_bytes(&model, &kv, slots, None)
+            + PagedKvPool::estimate_bucketed_bytes_for_model(&model, blocks * slots, block_size, &kv)
+    };
+    const MIB: usize = 1 << 20;
+    let budget = total(1).div_ceil(MIB);
+    assert!(budget * MIB < total(2), "the cap must admit exactly one slot");
+    let log = dir.join("server.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args(["serve", "--paged-kv", "--cpu", "--offload", "none", "--no-tune-profile",
+            "--ctx-size", "32768", "--prefill-chunk", "23", "--slots", "auto",
+            "--host", "127.0.0.1", "--port", "0", "--mem-budget-mib"])
+        .arg(budget.to_string()).arg("-m").arg(&path)
+        .stdout(Stdio::null()).stderr(File::create(&log).unwrap()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    let output = loop {
+        let output = std::fs::read_to_string(&log).unwrap();
+        if output.contains("listening on") || child.try_wait().unwrap().is_some() || Instant::now() >= until {
+            break output;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+    }
+    child.wait().unwrap();
+    assert!(output.contains("--slots auto -> 1 (") && output.contains("listening on"), "{output}");
 }
 
 fn assert_paging_mode(addr: SocketAddr, paged: bool) {
