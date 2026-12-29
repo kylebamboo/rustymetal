@@ -432,3 +432,28 @@ impl Drop for PagedSeq {
         self.len = 0;
     }
 }
+
+impl super::KvPlane {
+    /// True iff every backing buffer has no external node or storage references prior to opening a
+    /// `PagedBatchWriteTx` (`donatable(1, 1)`).
+    pub(crate) fn paged_exclusively_owned(&self) -> bool {
+        let ok = |a: &crate::Array| a.donatable(1, 1) && a.offset() == 0 && a.is_row_major();
+        match self {
+            Self::Single(a) => ok(a),
+            Self::Tq4 { qs, meta } => ok(qs) && ok(meta),
+            Self::Sealed(_) => false,
+        }
+    }
+
+    /// True iff `self` and `pending` satisfy in-place donation / exclusive ownership at
+    /// `PagedBatchWriteTx::commit_with_block_roots`, including planes already evaluated mid-forward.
+    pub(crate) fn paged_commit_donatable(&self, pending: &Self) -> bool {
+        match (self, pending) {
+            (Self::Single(base), Self::Single(pend)) => base.paged_commit_ready(pend),
+            (Self::Tq4 { qs: bq, meta: bm }, Self::Tq4 { qs: pq, meta: pm }) => {
+                bq.paged_commit_ready(pq) && bm.paged_commit_ready(pm)
+            }
+            _ => false,
+        }
+    }
+}

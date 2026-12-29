@@ -242,7 +242,7 @@ pub(crate) fn swa_attend_slot(
     }
 }
 
-struct SwaPre {
+pub(super) struct SwaPre {
     buf: Weak<Storage>,
     dtype: Dtype,
     shape: Vec<usize>,
@@ -252,7 +252,7 @@ struct SwaPre {
 }
 
 impl SwaPre {
-    fn of(a: &Array) -> Option<Self> {
+    pub(super) fn of(a: &Array) -> Option<Self> {
         Some(Self {
             buf: Arc::downgrade(&a.storage()?),
             dtype: a.dtype(),
@@ -263,13 +263,24 @@ impl SwaPre {
         })
     }
 
-    fn restore(&self, fallback: &Array) -> Option<Array> {
+    pub(super) fn restore(&self, fallback: &Array) -> Option<Array> {
         self.buf
             .upgrade()
             .and_then(|st| {
                 Array::from_storage_view(st, self.dtype, self.shape.clone(), self.strides.clone(), self.offset, self.device).ok()
             })
-            .or_else(|| fallback.is_evaluated().then(|| fallback.clone()))
+            .or_else(|| {
+                let mut x = fallback.clone();
+                loop {
+                    if x.is_evaluated() {
+                        return Some(x);
+                    }
+                    match x.pending() {
+                        Some((Prim::WriteSlice { .. }, ins)) => x = ins[0].clone(),
+                        _ => return None,
+                    }
+                }
+            })
     }
 }
 
@@ -374,6 +385,8 @@ impl SwaBatchState {
             let _ = start_pos;
             for (j, (cur, pend)) in cur_slots.iter_mut().zip(pend_slots).enumerate() {
                 if let (Some(ck), Some(pk)) = (cur.k.as_ref(), pend.k.as_ref())
+                    && ck.device() == Device::Gpu
+                    && ck.donatable(2, 1)
                     && is_same_shape_write_slice(ck, pk)
                     && let Some(pre) = SwaPre::of(ck)
                 {
@@ -381,6 +394,8 @@ impl SwaBatchState {
                     taken.push((s, j, false, pre));
                 }
                 if let (Some(cv), Some(pv)) = (cur.v.as_ref(), pend.v.as_ref())
+                    && cv.device() == Device::Gpu
+                    && cv.donatable(2, 1)
                     && is_same_shape_write_slice(cv, pv)
                     && let Some(pre) = SwaPre::of(cv)
                 {

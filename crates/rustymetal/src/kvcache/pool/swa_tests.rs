@@ -301,3 +301,118 @@ fn gemma4_swa_slot_bytes_matches_retained_allocations() -> Result<()> {
     assert_eq!(budgeted, retained, "reserved SWA ring budget must equal retained GPU Storage bytes");
     Ok(())
 }
+
+/// Two slots sharing a forked SWA ring (with the original anchor dropped so only the two slots
+/// hold the buffer) must never donate in place during a mixed batch: if `eval()` faults, the
+/// non-wrapping sibling's SWA ring bytes and `swa_ring_highwater` remain completely intact.
+#[test]
+fn swa_shared_fork_rollback_preserves_sibling_ring() -> Result<()> {
+    let _guard = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    for dev in [Device::Gpu, Device::Cpu] {
+        let mut pool = make_swa_test_pool(dev)?;
+        let mut anchor = pool.new_seq();
+        run_swa_step(&mut pool, &mut anchor, 4, 1.0, None, false)?;
+        run_swa_step(&mut pool, &mut anchor, 2, 1.25, None, false)?;
+        let mut slot_a = anchor.fork()?;
+        let mut slot_b = anchor.fork()?;
+        drop(anchor);
+
+        let a_k_before = slot_a.swa_rings()[0].stores().unwrap().0.to_bits()?;
+        let a_v_before = slot_a.swa_rings()[0].stores().unwrap().1.to_bits()?;
+        let a_hw_before = slot_a.swa_ring_end();
+
+        // Slot A appends 1 token (6 -> 7 <= ring=8, non-wrapping); Slot B appends 4 (6 -> 10 > 8, wrapping).
+        let q_a = Array::from_slice(&[2.0f32; 8], &[1, 1, 1, 8], dev)?;
+        let k_a = Array::from_slice(&[2.0f32; 8], &[1, 1, 1, 8], dev)?;
+        let v_a = Array::from_slice(&[2.5f32; 8], &[1, 1, 1, 8], dev)?;
+        let ks_a = Array::from_slice(&[3.0f32; 2 * 8], &[1, 2, 1, 8], dev)?;
+        let vs_a = Array::from_slice(&[3.5f32; 2 * 8], &[1, 2, 1, 8], dev)?;
+
+        let q_b = Array::from_slice(&[4.0f32; 4 * 8], &[1, 1, 4, 8], dev)?;
+        let k_b = Array::from_slice(&[4.0f32; 4 * 8], &[1, 1, 4, 8], dev)?;
+        let v_b = Array::from_slice(&[4.5f32; 4 * 8], &[1, 1, 4, 8], dev)?;
+        let ks_b = Array::from_slice(&[9.0f32; 2 * 4 * 8], &[1, 2, 4, 8], dev)?;
+        let vs_b = Array::from_slice(&[9.5f32; 2 * 4 * 8], &[1, 2, 4, 8], dev)?;
+
+        for fail_k in 0..12 {
+            let err = {
+                let mut seqs = [&mut slot_a, &mut slot_b];
+                let mut tx = pool.begin_batch_append(&mut seqs, &[1, 4])?;
+                let (ka, va) = super::swa::swa_append_raw(tx.swa_slot(0, 0).unwrap().0, 6, Dtype::F32, &ks_a, &vs_a)?;
+                let (kb, vb) = super::swa::swa_append_raw(tx.swa_slot(1, 0).unwrap().0, 6, Dtype::F32, &ks_b, &vs_b)?;
+                tx.set_swa_layer(0, 0, ka, va)?;
+                tx.set_swa_layer(1, 0, kb, vb)?;
+                let outs = tx.write_and_attend_layer(
+                    0,
+                    &[SlotQkv { q: &q_a, k: &k_a, v: &v_a }, SlotQkv { q: &q_b, k: &k_b, v: &v_b }],
+                    0.25,
+                    AttnImpl::Exact,
+                    ExecMode::Exact,
+                )?;
+                let late = outs[0].try_binary(&outs[0], crate::BinaryOp::Add)?;
+                fault::fail_after(fail_k);
+                let res = tx.commit_with_roots(&[&outs[0], &outs[1], &late]);
+                fault::clear();
+                res
+            };
+            if err.is_ok() {
+                break;
+            }
+            assert_eq!(slot_a.len(), 6, "{dev:?} fail_k={fail_k}");
+            assert_eq!(slot_a.swa_ring_end(), a_hw_before, "{dev:?} fail_k={fail_k}");
+            let (ak, av) = slot_a.swa_rings()[0].stores().expect("slot_a ring must stay populated");
+            assert_eq!(ak.to_bits()?, a_k_before, "{dev:?} fail_k={fail_k}: sibling K mutated");
+            assert_eq!(av.to_bits()?, a_v_before, "{dev:?} fail_k={fail_k}: sibling V mutated");
+        }
+    }
+    Ok(())
+}
+
+/// CPU (non-donating) multi-run wrapping SWA append must never drop `seq.swa` to `None` when a
+/// mid-chain fault interrupts `eval()`, preserving history intact for the next retry.
+#[test]
+fn swa_cpu_multi_run_wrap_fault_never_drops_ring() -> Result<()> {
+    let _guard = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = make_swa_test_pool(Device::Cpu)?;
+    let mut seq = pool.new_seq();
+    run_swa_step(&mut pool, &mut seq, 4, 1.0, None, false)?;
+    run_swa_step(&mut pool, &mut seq, 4, 1.5, None, false)?;
+    run_swa_step(&mut pool, &mut seq, 4, 2.0, None, false)?;
+    run_swa_step(&mut pool, &mut seq, 2, 2.5, None, false)?; // len=14, ring=8 -> next 4 tokens wrap 6..8 + 0..2
+    let k_before = seq.swa_rings()[0].stores().unwrap().0.to_bits()?;
+    let v_before = seq.swa_rings()[0].stores().unwrap().1.to_bits()?;
+    for fail_k in 0..8 {
+        let res = run_swa_step(&mut pool, &mut seq, 4, 3.0, Some(fail_k), true);
+        if res.is_ok() {
+            break;
+        }
+        assert_eq!(seq.len(), 14);
+        let (k, v) = seq.swa_rings()[0].stores().expect("CPU SWA ring must never become None on fault");
+        assert_eq!(k.to_bits()?, k_before, "fail_k={fail_k}: CPU K mutated");
+        assert_eq!(v.to_bits()?, v_before, "fail_k={fail_k}: CPU V mutated");
+    }
+    Ok(())
+}
+
+/// Directly verifies `SwaPre::restore` walking a 2-run `WriteSlice` chain (`ws2(ws1(base))`)
+/// when `ws1` evaluated into a fresh non-donated buffer (dropping `base`'s `Storage`) and `ws2`
+/// remained unevaluated.
+#[test]
+fn swa_pre_restore_walks_evaluated_write_slice_intermediate() -> Result<()> {
+    let dev = Device::Cpu;
+    let base = Array::from_slice(&[1.0f32; 8], &[1, 1, 8, 1], dev)?;
+    let pre = super::swa::SwaPre::of(&base).expect("evaluated base has Storage");
+    let run1 = Array::from_slice(&[2.0f32; 2], &[1, 1, 2, 1], dev)?;
+    let run2 = Array::from_slice(&[3.0f32; 2], &[1, 1, 2, 1], dev)?;
+    let ws1 = Array::try_write_slice(&base, &run1, 2, 6)?;
+    let ws2 = Array::try_write_slice(&ws1, &run2, 2, 0)?;
+    drop(base);
+    // Evaluating `ws1` on CPU allocates a fresh Storage and releases `base`'s Storage, so
+    // `pre.buf.upgrade()` is None while `ws2` is still unevaluated.
+    ws1.eval()?;
+    assert!(!ws2.is_evaluated());
+    let restored = pre.restore(&ws2).expect("must recover evaluated ws1 instead of None");
+    assert!(restored.is_evaluated());
+    assert_eq!(restored.to_vec()?, vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0]);
+    Ok(())
+}

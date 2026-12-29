@@ -405,6 +405,9 @@ pub(crate) fn encode_gpu(
             }
             let (family, tile, splits, split_rows) = select_sealed_dispatch(p.fast, d, h, hkv, n, p.offset as usize);
             let threads = sealed_attention_threads(p.fast, n);
+            // Correctness invariant: `SHARED_DENSE` omits per-row causal masks inside its V loops,
+            // so `n == 1` (`p.tq == 1`) is a hard precondition; `n > 1` (e.g. grammar forced runs)
+            // must fall back to the non-shared-dense pipeline.
             let name = if n == 1 && family == "t1_tq4_sealed_decode" && d == 128 && suffix == "f32_kvbf16" {
                 "t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense".into()
             } else if p.fast {

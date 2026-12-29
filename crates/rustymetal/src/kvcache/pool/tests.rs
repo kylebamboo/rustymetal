@@ -656,3 +656,82 @@ fn lfm2_shortconv_recurrent_slot_bytes_matches_retained_allocations() -> Result<
     assert_eq!(budgeted, retained, "reserved ShortConv budget must equal retained GPU Storage bytes");
     Ok(())
 }
+
+/// Simulates an offloaded MoE layer calling `crate::eval` mid-forward after an earlier attention
+/// layer queued paged KV writes: (1) commit succeeds on GPU and CPU once all layers finish, and
+/// (2) dropping the transaction uncommitted after a mid-forward error preserves CoW-shared blocks
+/// and frees all newly allocated CoW/tail blocks.
+#[test]
+fn paged_batch_mid_loop_eval_commit_and_rollback() -> Result<()> {
+    let _g = crate::alloc::fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (layers, num_blocks, h, hkv, bs, hd) = (2usize, 12, 2, 2, 4, 8);
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    for dev in [Device::Gpu, Device::Cpu] {
+        let mut pool = PagedKvPool::new(layers, num_blocks, hkv, bs, hd, Dtype::F32, dev)?;
+        let mut s0 = pool.new_seq();
+        let k0 = Array::from_slice(&vec![0.25f32; hkv * 6 * hd], &[1, hkv, 6, hd], dev)?;
+        let v0 = Array::from_slice(&vec![-0.5f32; hkv * 6 * hd], &[1, hkv, 6, hd], dev)?;
+        {
+            let mut tx = pool.begin_append(&mut s0, 6)?;
+            for l in 0..layers {
+                tx.write_layer(l, &k0, &v0)?;
+            }
+            tx.commit()?;
+        }
+        let mut s1 = s0.fork()?;
+        let orig_free = pool.num_free();
+        let s0_before = pool.gather_layer(0, &s0)?.0.to_bits()?;
+        let s1_before = pool.gather_layer(0, &s1)?.0.to_bits()?;
+
+        let q = Array::from_slice(&vec![0.5f32; h * 2 * hd], &[1, h, 2, hd], dev)?;
+        let k_new = Array::from_slice(&vec![1.5f32; hkv * 2 * hd], &[1, hkv, 2, hd], dev)?;
+        let v_new = Array::from_slice(&vec![-1.25f32; hkv * 2 * hd], &[1, hkv, 2, hd], dev)?;
+
+        // 1. Mid-loop eval of layer 0 followed by rollback (tx dropped uncommitted) leaves
+        // shared CoW blocks and allocator free count intact.
+        {
+            let mut seqs = [&mut s0];
+            let mut tx = pool.begin_batch_append(&mut seqs, &[2])?;
+            let outs0 = tx.write_and_attend_layer(
+                0,
+                &[SlotQkv { q: &q, k: &k_new, v: &v_new }],
+                scale,
+                AttnImpl::Exact,
+                ExecMode::Exact,
+            )?;
+            // Eager mid-loop eval (as MoeOffloadStore::eval_layer does).
+            crate::eval(&[&outs0[0]])?;
+            // Simulate a later layer returning Err and dropping tx uncommitted.
+        }
+        assert_eq!(pool.num_free(), orig_free, "{dev:?}: rollback must release CoW/tail blocks");
+        assert_eq!(s0.len(), 6);
+        assert_eq!(pool.gather_layer(0, &s0)?.0.to_bits()?, s0_before);
+        assert_eq!(pool.gather_layer(0, &s1)?.0.to_bits()?, s1_before);
+
+        // 2. Mid-loop eval of layer 0 followed by layer 1 write + commit succeeds cleanly.
+        {
+            let mut seqs = [&mut s0, &mut s1];
+            let mut tx = pool.begin_batch_append(&mut seqs, &[2, 2])?;
+            let outs0 = tx.write_and_attend_layer(
+                0,
+                &[SlotQkv { q: &q, k: &k_new, v: &v_new }, SlotQkv { q: &q, k: &k_new, v: &v_new }],
+                scale,
+                AttnImpl::Exact,
+                ExecMode::Exact,
+            )?;
+            crate::eval(&[&outs0[0], &outs0[1]])?;
+            let outs1 = tx.write_and_attend_layer(
+                1,
+                &[SlotQkv { q: &q, k: &k_new, v: &v_new }, SlotQkv { q: &q, k: &k_new, v: &v_new }],
+                scale,
+                AttnImpl::Exact,
+                ExecMode::Exact,
+            )?;
+            let refs: Vec<&Array> = outs1.iter().collect();
+            tx.commit_with_roots(&refs)?;
+        }
+        assert_eq!(s0.len(), 8);
+        assert_eq!(s1.len(), 8);
+    }
+    Ok(())
+}

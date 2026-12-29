@@ -443,7 +443,10 @@ pub(in crate::serve) fn step_fallback_slot_paged(
         }
     };
 
-    let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
+    let mut rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
+    if let Some(cap) = paged.pool.max_swa_append_tokens() {
+        rem_budget = rem_budget.min(cap.saturating_sub(1));
+    }
     let mut batch_in = vec![sampled];
     if rem_budget > 0
         && act.job.stop_strings.is_empty()

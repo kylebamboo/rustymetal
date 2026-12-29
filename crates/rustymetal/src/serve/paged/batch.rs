@@ -521,7 +521,10 @@ pub(in crate::serve) fn step_ready_decode_batch_paged(
                 continue;
             }
         };
-        let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
+        let mut rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
+        if let Some(cap) = paged.pool.max_swa_append_tokens() {
+            rem_budget = rem_budget.min(cap.saturating_sub(1));
+        }
         let forced_run = if rem_budget > 0
             && act.job.stop_strings.is_empty()
             && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), st.vocab_trie.as_ref())

@@ -223,4 +223,29 @@ impl Array {
             && Arc::strong_count(&self.0) == holders
             && matches!(&*self.0.state(), State::Ready(st) if Arc::strong_count(st) == storage_holders)
     }
+
+    /// Whether `self` (a pool's committed plane) and `pending` (the transaction's staged plane)
+    /// satisfy in-place donation / exclusive ownership at `PagedBatchWriteTx` commit time,
+    /// including when `pending` was already evaluated mid-forward (e.g., offloaded MoE sync).
+    pub(crate) fn paged_commit_ready(&self, pending: &Array) -> bool {
+        if self.ptr_id() == pending.ptr_id() || !pending.is_evaluated() {
+            return self.donatable(2, 1);
+        }
+        if self.offset() != 0 || !self.is_row_major() || pending.offset() != 0 || !pending.is_row_major() {
+            return false;
+        }
+        if Arc::strong_count(&self.0) != 1 {
+            return false;
+        }
+        match (&*self.0.state(), &*pending.0.state()) {
+            (State::Ready(base_st), State::Ready(pend_st)) => {
+                if self.device() == crate::Device::Gpu {
+                    Arc::ptr_eq(base_st, pend_st) && Arc::strong_count(base_st) == 2
+                } else {
+                    Arc::strong_count(base_st) == 1 && Arc::strong_count(pend_st) == 1
+                }
+            }
+            _ => false,
+        }
+    }
 }

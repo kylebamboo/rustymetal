@@ -1,7 +1,10 @@
-use super::paged_nemotron_h_fixture::write_paged_nemotron_fixture;
+use super::paged_nemotron_h_fixture::{
+    write_paged_nemotron_attn_before_moe_fixture, write_paged_nemotron_fixture,
+};
 use super::{ALLOC_GATE, TmpPath};
-use rustymetal::gguf::Gguf;
+use rustymetal::gguf::{Gguf, GgufLoadOptions};
 use rustymetal::kvcache::{KvCache, KvCacheConfig, KvQuant, PagedKvPool, PagedPoolGeometry, PagedSeq};
+use rustymetal::offload::{OffloadMode, OffloadOptions};
 use rustymetal::serve::paged::paged_raw_bytes;
 use rustymetal::{Array, AttnImpl, Device, Dtype, Error, ExecMode, Result};
 
@@ -159,6 +162,53 @@ fn nemotron_h_paged_modes_fail_before_pool_allocation() -> Result<()> {
     model.exec_mode = ExecMode::Exact;
     for q in [KvQuant::Auto, KvQuant::Q8, KvQuant::Tq4, KvQuant::SealedTq4] {
         refusal(KvCacheConfig { quant: Some(q), ..Default::default() }, &model);
+    }
+    Ok(())
+}
+
+/// Offloaded `nemotron_h_moe` (`--offload moe`) with Attention layers preceding offloaded MoE layers
+/// eagerly evaluates earlier paged KV writes mid-loop inside `MoeOffloadStore::eval_layer`.
+/// Commit must succeed with 0-ULP parity against GPU contiguous and CPU resident execution.
+#[test]
+fn nemotron_h_paged_offloaded_moe_after_attention_parity() -> Result<()> {
+    let _telemetry = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _alloc = ALLOC_GATE.read().unwrap_or_else(|err| err.into_inner());
+    let path = TmpPath::new("rmx-paged-nemotron-offload", "model.gguf");
+    write_paged_nemotron_attn_before_moe_fixture(&path, Dtype::BF16)?;
+    let cfg = KvCacheConfig { store_dtype: Some(Dtype::BF16), ..Default::default() };
+    let offload = OffloadOptions { mode: OffloadMode::Moe, ..Default::default() };
+    let mut model = Gguf::open_with_offload(&path, Device::Gpu, &offload)?
+        .load_model_with_offload(GgufLoadOptions::default(), &offload)?;
+    model.exec_mode = ExecMode::Exact;
+    model.attn_impl = AttnImpl::Exact;
+    let mut cpu_model = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    cpu_model.exec_mode = ExecMode::Exact;
+    cpu_model.attn_impl = AttnImpl::Exact;
+
+    let mut pool = PagedKvPool::for_model(&model, 16, 4, &cfg)?;
+    let (mut p0, mut c0, mut cpu0) =
+        (pool.new_seq(), model.new_cache_with(cfg)?, cpu_model.new_cache_with(cfg)?);
+    let prefix = [1, 4, 8, 13, 18, 21];
+    let p = model.forward_batch_tokens_paged(&mut pool, &mut [&mut p0], &[&prefix], &[true])?;
+    bits_eq(&p[0], &model.forward(&prefix, &mut c0, false)?, "GPU offloaded prefill vs contiguous")?;
+    bits_eq(&p[0], &cpu_model.forward(&prefix, &mut cpu0, false)?, "GPU offloaded prefill vs CPU")?;
+
+    // Fork partial tail block (len=6, block_size=4) to exercise CoW + mid-loop eval together.
+    let mut p1 = p0.fork()?;
+    let (mut c1, mut cpu1) = (model.new_cache_with(cfg)?, cpu_model.new_cache_with(cfg)?);
+    model.forward(&prefix, &mut c1, true)?.eval()?;
+    cpu_model.forward(&prefix, &mut cpu1, true)?.eval()?;
+    let ragged = [&[27][..], &[31, 35, 39][..]];
+    let p = model.forward_batch_tokens_paged(&mut pool, &mut [&mut p0, &mut p1], &ragged, &[false, true])?;
+    bits_eq(&p[0], &model.forward(ragged[0], &mut c0, true)?, "GPU offloaded slot 0 vs contiguous")?;
+    bits_eq(&p[0], &cpu_model.forward(ragged[0], &mut cpu0, true)?, "GPU offloaded slot 0 vs CPU")?;
+    bits_eq(&p[1], &model.forward(ragged[1], &mut c1, false)?, "GPU offloaded slot 1 vs contiguous")?;
+    bits_eq(&p[1], &cpu_model.forward(ragged[1], &mut cpu1, false)?, "GPU offloaded slot 1 vs CPU")?;
+    for (pool_layer, model_layer) in [1, 4].into_iter().enumerate() {
+        let (pk, pv) = pool.gather_layer(pool_layer, &p1)?;
+        let (ck, cv) = c1.stores(model_layer).unwrap();
+        bits_eq(&pk, &ck.try_slice(2, 0, p1.len())?, &format!("K layer {model_layer}"))?;
+        bits_eq(&pv, &cv.try_slice(2, 0, p1.len())?, &format!("V layer {model_layer}"))?;
     }
     Ok(())
 }

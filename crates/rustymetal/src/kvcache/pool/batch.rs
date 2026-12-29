@@ -439,7 +439,9 @@ impl<'a> PagedBatchWriteTx<'a> {
                 "PagedWriteTx: cannot mutate pool in place while external references to k_pool/v_pool are live"
             };
             for l in 0..self.pool.layers {
-                if !self.pool.k_pool[l].paged_donatable() || !self.pool.v_pool[l].paged_donatable() {
+                if !self.pool.k_pool[l].paged_commit_donatable(&self.pending_k[l])
+                    || !self.pool.v_pool[l].paged_commit_donatable(&self.pending_v[l])
+                {
                     return Err(Error::InvalidArgument(don_err.into()));
                 }
             }
@@ -578,6 +580,19 @@ impl PagedKvPool {
                 .checked_add(t)
                 .ok_or_else(|| Error::InvalidArgument("begin_batch_append: token length overflow".into()))?;
             ranges.push((off, t, seq.first_write_block(off), seq.blocks_for_len(end)));
+        }
+
+        if self.sealed.is_none() && counts.iter().any(|&t| t > 0) {
+            let don_err = if self.quant.is_some_and(|q| q.is_tq4()) {
+                super::super::tq4::ERR_PAGED_DONATION
+            } else {
+                "PagedWriteTx: cannot mutate pool in place while external references to k_pool/v_pool are live"
+            };
+            for l in 0..self.layers {
+                if !self.k_pool[l].paged_exclusively_owned() || !self.v_pool[l].paged_exclusively_owned() {
+                    return Err(Error::InvalidArgument(don_err.into()));
+                }
+            }
         }
 
         // Single allocator lock: inspect CoW targets + extra tails across all B slots atomically.

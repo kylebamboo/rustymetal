@@ -453,6 +453,10 @@ fn sealed_pipeline_geometry_and_dispatch_limits() -> Result<()> {
             }
         }
     }
+    let shared_dense = "t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense";
+    let pso = ctx.pipeline(shared_dense)?;
+    assert!(pso.max_total_threads_per_threadgroup() >= 128, "{shared_dense}");
+    assert!(pso.static_threadgroup_memory_length() <= 6 * 1024, "{shared_dense}");
     assert!(matches!(
         check_sealed_threads("prefill", 256, 128),
         Err(Error::Unsupported(s)) if s == "prefill: 256 threads per threadgroup, pipeline max 128"
