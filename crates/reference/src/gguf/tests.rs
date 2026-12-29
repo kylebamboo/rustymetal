@@ -110,21 +110,22 @@ fn k_of_qs_row_rejects_malformed_widths() {
 }
 
 #[test]
-fn q4_0_rows_are_pair_interleaved() {
+fn q4_0_rows_keep_all_gguf_bits() {
     let f = GgufFormat::Q4_0;
-    for (nb, words) in [(1usize, 5usize), (2, 9), (3, 14), (4, 18), (7, 32), (208, 936)] {
-        assert_eq!(f.qs_per_row(nb * 32), words, "{nb} blocks");
-        assert_eq!(f.k_of_qs_row(words), Some(nb * 32), "{nb} blocks");
+    assert!(f.verbatim());
+    assert_eq!(f.qs_dtype(), Dtype::F16);
+    for nb in [1, 2, 3, 4, 7, 208] {
+        assert_eq!(f.qs_per_row(nb * 32), nb * 9);
+        assert_eq!(f.k_of_qs_row(nb * 9), Some(nb * 32));
     }
-    for bad in [0usize, 1, 4, 6, 8, 10, 13] {
+    for bad in [0, 1, 4, 5, 8, 10, 13, usize::MAX] {
         assert_eq!(f.k_of_qs_row(bad), None, "{bad} words");
     }
-    // blocks 0 and 1 share the first word (`d0 | d1 << 16`), each block's 4 quant words follow it
-    let raw: Vec<u8> = (0..2usize).flat_map(|b| (0..18u8).map(move |i| if i < 2 { [0x11, 0x3c][i as usize] + b as u8 } else { 16 * b as u8 + i })).collect();
-    let p = repack(f, &raw, 1, 64).unwrap();
-    assert_eq!((p.qs.len(), p.meta.len()), (9, 0));
-    assert_eq!(p.qs[0], 0x3d12_3c11);
-    assert_eq!(&p.qs[1..5], &repack(GgufFormat::IQ4NL, &raw[..18], 1, 32).unwrap().qs[..]);
+    let raw: Vec<u8> = (0..108).map(|i| (i * 109 + 17) as u8).collect();
+    let p = repack(f, &raw, 2, 96).unwrap();
+    let actual: Vec<u8> = p.qs.iter().flat_map(|&word| (word as u16).to_le_bytes()).collect();
+    assert_eq!(actual, raw);
+    assert!(p.meta.is_empty());
 }
 
 #[test]
@@ -143,7 +144,6 @@ fn plane_sizes_and_ids() {
             GgufFormat::NVFP4 => 4,
             GgufFormat::PTQ1_0 => 6,
             GgufFormat::Q5_0
-            | GgufFormat::Q4_0 // a lone block takes the 5-word tail row
             | GgufFormat::Q3K
             | GgufFormat::IQ3XXS
             | GgufFormat::IQ3S
@@ -212,7 +212,7 @@ fn verbatim_qs_is_the_files_bytes() {
         }
     }
 
-    for (fmt, block_words) in [(GgufFormat::Q6K, 105), (GgufFormat::Q1_0, 9), (GgufFormat::Q8_0, 17)] {
+    for (fmt, block_words) in [(GgufFormat::Q6K, 105), (GgufFormat::Q1_0, 9), (GgufFormat::Q4_0, 9), (GgufFormat::Q8_0, 17)] {
         let k = fmt.block_elems() * 2;
         let raw: Vec<u8> = (0..6 * fmt.block_bytes()).map(|i| (i * 53 + 7) as u8).collect();
         let p = repack(fmt, &raw, 3, k).unwrap();
@@ -227,7 +227,7 @@ fn verbatim_qs_is_the_files_bytes() {
     }
 
     for f in GgufFormat::ALL {
-        let raw16 = matches!(f, GgufFormat::Q8_0 | GgufFormat::Q6K | GgufFormat::Q1_0);
+        let raw16 = matches!(f, GgufFormat::Q4_0 | GgufFormat::Q8_0 | GgufFormat::Q6K | GgufFormat::Q1_0);
         assert_eq!(f.verbatim(), raw16 || matches!(f, GgufFormat::Q4K | GgufFormat::Q5K), "{f:?}");
         assert!(!f.verbatim() || f.interleaved());
         assert_eq!(f.qs_dtype(), if raw16 { Dtype::F16 } else { Dtype::U32 }, "{f:?}");

@@ -1,7 +1,7 @@
 // Cooperative T1 GGUF dequantization into `Bs[BN][BK + 8]`: 16 contiguous weights per thread.
 // The generic tile delegates metadata and unpacking to the format policy and zeroes invalid segments.
 // Q4_K and Q6_K reuse packed blocks across steps. Q5_K caches its super-block header.
-// Q8_0, Q4_0 and MXFP4 cache the second scale or exponent at BK=32. NVFP4 caches its row scale
+// MXFP4 caches the second exponent at BK=32. NVFP4 caches its row scale
 // and the block's four scale bytes at BK=32. Q1_0 caches its half scale for 128 weights.
 // See docs/fp-contract/quant.md for rounding and tile staging.
 
@@ -51,14 +51,6 @@ static inline T1GgufQ4K::SB t1_q4k_unpack_sb(device const uint* hdr) {
     return T1GgufQ4K::SB{dd, sc_lo, sc_hi, mn_lo, mn_hi};
 }
 
-// Expand 4 contiguous element-order nibbles in bits 0..15 of `x` -> 4 bytes (`uchar4` in `0..15`).
-// MUST mask `x & 0xffffu` first so upper 16 bits of full 32-bit `qs` words never corrupt n2/n3.
-static inline uint t1_unpack_nib4_bytes(uint x) {
-    const uint lo = x & 0xffffu;
-    const uint t = (lo | (lo << 8u)) & 0x00ff00ffu;
-    return (t | (t << 4u)) & 0x0f0f0f0fu;
-}
-
 // LUT 0-ULP decode via `T1_MXFP4[16]` = 2 * E2M1 (`[0, 1, 2, 3, 4, 6, 8, 12]`,
 // with `T1_MXFP4[8] == +0.0f` holding bit-exact `+0.0h` for nibble `0x8` with zero compare+select).
 // CRITICAL: DO NOT multiply by 0.5f! MXFP4 already folds 0.5 into 2^(e-128), and NVFP4 folds it in t1_ue4m3_to_f32_half.
@@ -83,9 +75,15 @@ static inline void t1_q80_store_half16(uint4 q, half ha, threadgroup half* dst) 
     *(threadgroup half4*)(dst + 12u) = half4(as_type<char4>(q.w)) * ha;
 }
 
-static inline void t1_q40_store_half8(uint w, half ha, threadgroup half* dst) {
-    *(threadgroup half4*)(dst)      = (half4(as_type<uchar4>(t1_unpack_nib4_bytes(w))) - 8.0h) * ha;
-    *(threadgroup half4*)(dst + 4u) = (half4(as_type<uchar4>(t1_unpack_nib4_bytes(w >> 16u))) - 8.0h) * ha;
+static inline void t1_q40_stage_half16(device const uint* QS, ulong col, uint k, uint K, threadgroup half* dst) {
+    device const ushort* block = (device const ushort*)QS + t1_q40_block(col, k, K);
+    const half scale = as_type<half>(block[0]);
+    const uint2 lo = t1_q6k_u32x2(block + 1u);
+    const uint2 hi = t1_q6k_u32x2(block + 5u);
+    const uint4 codes = (uint4(lo, hi) >> ((k & 16u) >> 2)) & 0x0f0f0f0fu;
+    _Pragma("unroll") for (uint i = 0u; i < 4u; ++i) {
+        *(threadgroup half4*)(dst + i * 4u) = (half4(as_type<uchar4>(codes[i])) - 8.0h) * scale;
+    }
 }
 
 // Single-scale factor for `half` staging: for `e < 2`, `|T1_MXFP4[nib]| * 2^(e - 128) <= 12 * 2^-127`,
@@ -404,8 +402,8 @@ struct T1DeqTile<T1GgufQ8_0, BK> {
     }
 };
 
-template <>
-struct T1DeqTile<T1GgufQ4_0, 64u> {
+template <uint BK>
+struct T1DeqTile<T1GgufQ4_0, BK> {
     struct State {};
     static inline void step(
         device const uint* QS, device const uint*, ulong col, bool col_ok,
@@ -413,43 +411,7 @@ struct T1DeqTile<T1GgufQ4_0, 64u> {
     ) {
         const uint dst = b_sh << 4u, k_seg = k0 + dst;
         if (col_ok && k_seg < K) {
-            const ulong pair = t1_q40_pair(col, k0, K);
-            const uint blk_hi = b_sh >> 1u;
-            const half2 dd = as_type<half2>(QS[pair]);
-            const half ha = blk_hi ? dd.y : dd.x;
-            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
-                QS + pair + 1ul + ulong(blk_hi << 2u) + ulong((b_sh & 1u) << 1u));
-            t1_q40_store_half8(pv.x, ha, bs_row + dst);
-            t1_q40_store_half8(pv.y, ha, bs_row + dst + 8u);
-        } else {
-            t1_zero_half16(bs_row + dst);
-        }
-    }
-};
-
-template <>
-struct T1DeqTile<T1GgufQ4_0, 32u> {
-    struct State { half d1; };
-    static inline void step(
-        device const uint* QS, device const uint*, ulong col, bool col_ok,
-        uint k0, uint b_sh, uint K, thread State& st, threadgroup half* bs_row
-    ) {
-        const uint dst = b_sh << 4u, k_seg = k0 + dst;
-        if (col_ok && k_seg < K) {
-            const ulong pair = t1_q40_pair(col, k0, K);
-            half ha;
-            ulong q_off;
-            if ((k0 & 32u) == 0u) {
-                const half2 dd = as_type<half2>(QS[pair]);
-                ha = dd.x; st.d1 = dd.y;
-                q_off = pair + 1ul + ulong(b_sh << 1u);
-            } else {
-                ha = st.d1;
-                q_off = pair + 5ul + ulong(b_sh << 1u);
-            }
-            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(QS + q_off);
-            t1_q40_store_half8(pv.x, ha, bs_row + dst);
-            t1_q40_store_half8(pv.y, ha, bs_row + dst + 8u);
+            t1_q40_stage_half16(QS, col, k_seg, K, bs_row + dst);
         } else {
             t1_zero_half16(bs_row + dst);
         }

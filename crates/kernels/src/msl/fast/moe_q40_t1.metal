@@ -1,4 +1,4 @@
-// Tier T1 pair-interleaved Q4_0 MoE GGUF QMV (`ExecMode::Fast`, decode `rows < 32`, `K % 32 == 0`,
+// Tier T1 verbatim Q4_0 MoE GGUF QMV (`ExecMode::Fast`, decode `rows < 32`, `K % 32 == 0`,
 // 16-byte-aligned contiguous activation rows, `aux` in `{0, 1}`):
 //   - `t1_moe_gguf_q40_qmv_nr{2,4}_sg{2,4}_<dt>`: gathered Q4_0 expert matvec (`NR = 2, NSG = 2`, 64 threads,
 //     4 columns/TG for `N < 2048`; `NR = 4, NSG = 2`, 64 threads, 8 columns/TG for `N >= 2048, K <= 1024`;
@@ -6,37 +6,8 @@
 //   - `t1_moe_gguf_q40_act_nr2_sg4_<dt>`: fused `gate + up + SwiGLU (P.aux == 0) | GeGLU (P.aux == 1)`
 //     (`NR = 2, NSG = 4`, 128 threads, 8 columns/TG).
 // Reuses `t1_q40_load_x` and `t1_q40_row_dot` (1 lane per 32-element block, `d * sum((q - 8) * x)`
-// non-cancelling order per `docs/QUANT_LAYOUT.md:214`; `nb = 22` eliminates the second-iteration warp
+// non-cancelling order per `docs/QUANT_LAYOUT.md`; `nb = 22` eliminates the second-iteration warp
 // tail on Gemma 4 `K = 704` `down_exps`).
-
-#ifndef RX_T1_Q40_HELPERS_H
-#define RX_T1_Q40_HELPERS_H
-
-template <typename T>
-static inline void t1_q40_load_x(device const vec<T, 4>* a4, uint b, thread float4 (&xe)[4][2]) {
-    device const vec<T, 4>* xp = a4 + ulong(b) * 8ul;
-    _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
-        const float4 x0 = float4(xp[2u * w]), x1 = float4(xp[2u * w + 1u]);
-        xe[w][0] = float4(x0.x, x0.z, x1.x, x1.z);
-        xe[w][1] = float4(x0.y, x0.w, x1.y, x1.w);
-    }
-}
-
-static inline float t1_q40_row_dot(device const uint* row, uint b, const thread float4 (&xe)[4][2]) {
-    device const uint* pair = row + 9u * (b >> 1);
-    const uint h = b & 1u;
-    const packed_uint4 q = *reinterpret_cast<device const packed_uint4*>(pair + 1u + 4u * h);
-    float acc = 0.0f;
-    _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
-        const float4 lo = float4(as_type<uchar4>(q[w] & 0x0f0f0f0fu)) - 8.0f;
-        const float4 hi = fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f);
-        acc += dot(xe[w][0], lo) + dot(xe[w][1], hi);
-    }
-    const float d = float(as_type<half2>(pair[0])[h]);
-    return d * acc;
-}
-
-#endif // RX_T1_Q40_HELPERS_H
 
 template <typename T, uint NR, uint NSG>
 [[kernel]] void t1_moe_q40_qmv(
@@ -73,14 +44,14 @@ template <typename T, uint NR, uint NSG>
     const uint slot = row % P.kk;
     const long x_row = P.x_off + long(tok) * P.x_ts + long(slot) * P.x_js;
     const uint nb = P.k >> 5;
-    const ulong row_w = 9ul * (nb >> 1) + 5ul * (nb & 1u);
+    const ulong row_w = 9ul * nb;
     const ulong e_col_base = ulong(e) * t1_gg_exp_rows(P, P.n);
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(X + x_row);
 
-    device const uint* wrows[NR];
+    device const ushort* wrows[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const ulong col = ulong(min(n_base + r, P.n - 1u));
-        wrows[r] = QS + (e_col_base + col) * row_w;
+        wrows[r] = (device const ushort*)QS + (e_col_base + col) * row_w;
     }
     float acc[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] = 0.0f;
@@ -142,16 +113,16 @@ template <typename T, uint NR, uint NSG>
     const uint slot = row % P.kk;
     const long x_row = P.x_off + long(tok) * P.x_ts + long(slot) * P.x_js;
     const uint nb = P.k >> 5;
-    const ulong row_w = 9ul * (nb >> 1) + 5ul * (nb & 1u);
+    const ulong row_w = 9ul * nb;
     const ulong e_col_base = ulong(e) * t1_gg_exp_rows(P, P.n);
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(X + x_row);
 
-    device const uint* g_rows[NR];
-    device const uint* u_rows[NR];
+    device const ushort* g_rows[NR];
+    device const ushort* u_rows[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const ulong wrow = e_col_base + ulong(min(n_base + r, P.n - 1u));
-        g_rows[r] = G_QS + wrow * row_w;
-        u_rows[r] = U_QS + wrow * row_w;
+        g_rows[r] = (device const ushort*)G_QS + wrow * row_w;
+        u_rows[r] = (device const ushort*)U_QS + wrow * row_w;
     }
     float acc_g[NR], acc_u[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {

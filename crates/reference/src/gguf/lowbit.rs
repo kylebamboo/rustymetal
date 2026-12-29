@@ -21,6 +21,15 @@ pub(super) fn dequant_q1_0(p: &Planes, k: usize, row: usize, col: usize) -> f32 
 }
 
 #[inline]
+pub(super) fn dequant_q4_0(p: &Planes, k_total: usize, n: usize, kk: usize) -> f32 {
+    let block = n * GgufFormat::Q4_0.qs_per_row(k_total) + 9 * (kk / 32);
+    let kb = kk % 32;
+    let packed = p.qs[block + 1 + (kb % 16) / 2];
+    let code = (packed >> (8 * (kb % 2) + 4 * (kb / 16))) & 0xf;
+    mul((code as i32 - 8) as f32, f16_to_f32(p.qs[block] as u16))
+}
+
+#[inline]
 pub(super) fn dequant_q8_0(p: &Planes, k_total: usize, n: usize, kk: usize) -> f32 {
     // Verbatim 34-byte blocks as 17 zero-extended LE u16 elements per 32 weights:
     // d[0] (f16), qs[1..17] (32 i8).

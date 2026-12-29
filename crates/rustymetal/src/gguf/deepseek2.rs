@@ -213,11 +213,7 @@ impl Gguf {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))
                 })?;
-                // the file's own words, mapped: gate and up are row ranges of every expert of the one stack, used in place
-                // (any other case, a copy or a repacked format, keeps the byte split into two independent weights below)
-                if fmt.verbatim()
-                    && let Some(stack) = self.mapped_weight(name, t.offset, t.offset + t.nbytes, fmt, &[e, 2 * im, d])?
-                {
+                if let Some(stack) = self.mapped_gate_up_weight(t, fmt, e, im, d)? {
                     let mut halves = stack.try_split_expert_rows(&[im, im])?.into_iter();
                     let (Some(gw), Some(uw)) = (halves.next(), halves.next()) else {
                         return Err(Error::Internal(format!("{name}: split into fewer than two halves")));

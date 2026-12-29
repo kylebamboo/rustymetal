@@ -197,7 +197,7 @@ impl OffloadWeightFormat {
         }
     }
 
-    /// Class 2: repacked interleaved single-plane (`Gguf(Q4_0)`) — `meta == 0`, requires repack.
+    /// Class 2: repacked interleaved single-plane — `meta == 0`, requires repack.
     pub const fn is_repacked_single_plane(self) -> bool {
         match self {
             Self::Gguf(f) => f.interleaved() && !f.verbatim(),

@@ -269,39 +269,31 @@ impl GgufFormat {
     }
 
     /// Whether the scales and quant words share one array per row. Kernels bind it as both QS and META.
-    /// Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 keep the file's byte order.
-    /// Q4_0 groups both scales then the quants per pair, with a separate layout for an odd tail.
     pub const fn interleaved(self) -> bool {
         matches!(self, GgufFormat::Q8_0 | GgufFormat::Q4K | GgufFormat::Q5K | GgufFormat::Q6K | GgufFormat::Q4_0 | GgufFormat::Q1_0)
     }
 
     /// Whether the stored elements are the file's own bytes (little-endian `u32` words for Q4_K and Q5_K,
-    /// little-endian `u16` elements for Q8_0, Q6_K and Q1_0, rows back to back), so a mapped file's tensor is the
+    /// little-endian `u16` elements for Q4_0, Q8_0, Q6_K and Q1_0, rows back to back), so a mapped file's tensor is the
     /// weight with no repack. Implies [`interleaved`](Self::interleaved).
     pub const fn verbatim(self) -> bool {
-        matches!(self, GgufFormat::Q8_0 | GgufFormat::Q4K | GgufFormat::Q5K | GgufFormat::Q6K | GgufFormat::Q1_0)
+        matches!(self, GgufFormat::Q4_0 | GgufFormat::Q8_0 | GgufFormat::Q4K | GgufFormat::Q5K | GgufFormat::Q6K | GgufFormat::Q1_0)
     }
 
-    /// Dtype of the `qs` plane: `Dtype::F16` as a raw 16-bit bit-carrier for verbatim `Q8_0`, `Q6_K` and `Q1_0`
-    /// (17, 105 and 9 elements per block respectively), `Dtype::U32` for every other format.
+    /// Dtype of the `qs` plane: `Dtype::F16` as a raw 16-bit bit-carrier for verbatim `Q4_0`, `Q8_0`, `Q6_K` and `Q1_0`
+    /// (9, 17, 105 and 9 elements per block respectively), `Dtype::U32` for every other format.
     pub const fn qs_dtype(self) -> Dtype {
         match self {
-            GgufFormat::Q8_0 | GgufFormat::Q6K | GgufFormat::Q1_0 => Dtype::F16,
+            GgufFormat::Q4_0 | GgufFormat::Q8_0 | GgufFormat::Q6K | GgufFormat::Q1_0 => Dtype::F16,
             _ => Dtype::U32,
         }
     }
 
-    /// Elements of the `qs` array per row of K weights (`u16` elements for `Q8_0`, `Q6_K` and `Q1_0`, `u32` words
-    /// otherwise): the plane's `k / per_word`, or for an [`interleaved`](Self::interleaved) format
-    /// the whole row (Q8_0, Q6_K and Q1_0: the verbatim block; Q4_K/Q5_K:
-    /// header + quants per super-block; Q4_0: `Q40_PAIR_WORDS` (9) words per two 32-element blocks
-    /// plus `Q40_TAIL_WORDS` (5) for an odd trailing block).
+    /// Elements of the `qs` array per row of K weights (see [`qs_dtype`](Self::qs_dtype)). An
+    /// [`interleaved`](Self::interleaved) row includes the per-block metadata.
     pub const fn qs_per_row(self, k: usize) -> usize {
         if matches!(self.qs_dtype(), Dtype::F16) {
             (self.block_bytes() / 2) * (k / self.block_elems())
-        } else if matches!(self, GgufFormat::Q4_0) {
-            let nb = k / 32;
-            Q40_PAIR_WORDS * (nb / 2) + Q40_TAIL_WORDS * (nb % 2)
         } else if self.interleaved() {
             (self.meta_per_block() + self.block_elems() / self.per_word()) * (k / self.block_elems())
         } else {
@@ -319,17 +311,6 @@ impl GgufFormat {
         if matches!(self.qs_dtype(), Dtype::F16) {
             let block = self.block_bytes() / 2;
             return if words.is_multiple_of(block) { (words / block).checked_mul(self.block_elems()) } else { None };
-        }
-        if matches!(self, GgufFormat::Q4_0) {
-            let (pairs, rest) = (words / Q40_PAIR_WORDS, words % Q40_PAIR_WORDS);
-            return match rest {
-                0 => pairs.checked_mul(64),
-                Q40_TAIL_WORDS => match pairs.checked_mul(64) {
-                    Some(k) => k.checked_add(32),
-                    None => None,
-                },
-                _ => None,
-            };
         }
         if self.interleaved() {
             let block = self.meta_per_block() + self.block_elems() / self.per_word();
@@ -432,10 +413,9 @@ impl GgufFormat {
     }
 }
 
-/// u32 words of a Q4_0 row per pair of 32-element blocks: one word holding both f16 `d` (block 2p low, 2p + 1 high),
-/// then the 4 quant words of each block.
+/// Legacy paired-layout words per two Q4_0 blocks. Current rows use verbatim u16 elements.
 pub const Q40_PAIR_WORDS: usize = 9;
-/// Words of the last block of a Q4_0 row with an odd block count (its `d`, then 4 quant words).
+/// Legacy paired-layout words for an odd trailing Q4_0 block.
 pub const Q40_TAIL_WORDS: usize = 5;
 
 /// u32 words of Q6_K metadata per super-block: `d` (zero-extended), 4 words of int8 scales
@@ -502,13 +482,11 @@ fn k_high_bits_into(out: &mut Vec<u32>, h: &[u8]) {
 
 /// Repack raw GGUF blocks (`n` rows of `k` weights, rows back to back) into [`Planes`].
 /// Exact: moves bits only. Errors on an invalid K or a length mismatch. Meta per block:
-/// IQ4_NL: f16 `d`; Q4_0: no meta plane, pair-interleaved in `qs` ([`Q40_PAIR_WORDS`] = 9 words per
-/// two 32-element blocks — both f16 `d` in word 0, then 4 quant words per block — plus [`Q40_TAIL_WORDS`] = 5
-/// words for an odd last block); Q4_1: `d | m << 16`; Q5_0: `d`, `qh`; Q5_1: `d | m << 16`,
+/// IQ4_NL: f16 `d`; Q4_1: `d | m << 16`; Q5_0: `d`, `qh`; Q5_1: `d | m << 16`,
 /// `qh`; Q2_K: `d | dmin << 16`, 4 scale words; Q3_K: `d`, 3 scale words, 8 high-bit words;
 /// Q4_K / Q5_K: no meta plane, the file's bytes as little-endian words (per super-block the 4 header
 /// words — plus 8 `qh` words for Q5_K — then the 32 quant words, 36 / 44 per block: see
-/// [`GgufFormat::interleaved`]); Q8_0, Q6_K and Q1_0: the file's bytes as little-endian u16s, zero-extended in `qs`.
+/// [`GgufFormat::interleaved`]); Q4_0, Q8_0, Q6_K and Q1_0: the file's bytes as little-endian u16s, zero-extended in `qs`.
 /// IQ4_XS: `d | scales_h << 16`, `scales_l`.
 pub fn repack(fmt: GgufFormat, raw: &[u8], n: usize, k: usize) -> Result<Planes, String> {
     let len = fmt.raw_len(n, k)?;
@@ -546,6 +524,9 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
     if fmt == GgufFormat::Q1_0 {
         return lowbit::dequant_q1_0(p, k_total, n, kk);
     }
+    if fmt == GgufFormat::Q4_0 {
+        return lowbit::dequant_q4_0(p, k_total, n, kk);
+    }
     if fmt == GgufFormat::Q8_0 {
         return lowbit::dequant_q8_0(p, k_total, n, kk);
     }
@@ -563,12 +544,7 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
         let nib = ((word >> (4 * (kk % 8))) & 0xf) as usize;
         return nvfp4_value(scale, KVALUES_MXFP4[nib]);
     }
-    let (word, m) = if fmt == GgufFormat::Q4_0 {
-        // pair-interleaved row: block b = kk / 32 sits in pair b / 2 (9 words: both `d`, then 4 quant words per block)
-        let (b, row) = (kk / 32, n * fmt.qs_per_row(k_total));
-        let pair = row + Q40_PAIR_WORDS * (b / 2);
-        (p.qs[pair + 1 + 4 * (b % 2) + (kk % 32) / 8], &p.qs[pair..pair + 1])
-    } else if fmt.interleaved() {
+    let (word, m) = if fmt.interleaved() {
         // header words then quants, per super-block
         let b = n * fmt.qs_per_row(k_total) + (fmt.meta_per_block() + fmt.block_elems() / fmt.per_word()) * (kk / fmt.block_elems());
         let q = b + fmt.meta_per_block();
@@ -627,7 +603,6 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
             let ml = mul(half(m[0] >> 16), (sc >> 4) as f32);
             sub(mul(dl, crumb() as f32), ml)
         }
-        GgufFormat::Q4_0 => mul((nib() as i32 - 8) as f32, half(m[0] >> (16 * ((kk / 32) % 2)))), // both `d` of the pair in m[0]
         GgufFormat::Q5_0 => {
             let q = nib() | (((m[1] >> kb) & 1) << 4);
             mul((q as i32 - 16) as f32, half(m[0]))
@@ -642,7 +617,7 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
         GgufFormat::TQ1_0 | GgufFormat::TQ2_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => {
             mul((crumb() as i32 - 1) as f32, half(m[0]))
         }
-        GgufFormat::NVFP4 | GgufFormat::Q1_0 | GgufFormat::Q6K | GgufFormat::Q8_0 => unreachable!("format handled above"),
+        GgufFormat::NVFP4 | GgufFormat::Q1_0 | GgufFormat::Q4_0 | GgufFormat::Q6K | GgufFormat::Q8_0 => unreachable!("format handled above"),
         GgufFormat::IQ1S | GgufFormat::IQ1M => {
             let h = e / 8;
             let idx = ((word >> (11 * h)) & 0x7ff) as usize;

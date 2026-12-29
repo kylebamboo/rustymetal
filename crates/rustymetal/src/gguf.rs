@@ -680,6 +680,22 @@ impl Gguf {
         Ok(view.map(|qs| crate::GgufWeight::from_file_words(format, shape.to_vec(), qs)))
     }
 
+    /// Map a fused expert stack only when both halves can bind directly. Otherwise the loader
+    /// copies both halves to keep their expert strides equal for fused gate/up dispatch.
+    pub(crate) fn mapped_gate_up_weight(
+        &self,
+        t: &TensorInfo,
+        format: crate::GgufFormat,
+        experts: usize,
+        intermediate: usize,
+        input: usize,
+    ) -> Result<Option<crate::GgufWeight>> {
+        if format.qs_dtype() == Dtype::F16 && !intermediate.is_multiple_of(2) && !format.qs_per_row(input).is_multiple_of(2) {
+            return Ok(None);
+        }
+        self.mapped_weight(&t.name, t.offset, t.offset + t.nbytes, format, &[experts, 2 * intermediate, input])
+    }
+
     /// Bytes of block-quantised tensor data whose resident file pages the loaders released after
     /// repacking them (all shards). Diagnostics: the resident set no longer holds both the file's
     /// pages and the repacked copy of a quantised tensor.

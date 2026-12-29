@@ -14,7 +14,7 @@
 // META = an F16 d plane [N, K/32] (IQ4_NL) or u32 words [N, meta_per_block * K/QK] as `reference::gguf::repack`
 // documents. Q8_0, Q4_K, Q5_K, Q6_K, Q1_0 and Q4_0 are interleaved: one array per row bound as both QS and META
 // (`RxQL`, GgufFormat::interleaved; docs/QUANT_LAYOUT.md). Q8_0 (17 u16), Q4_K (36 u32), Q5_K (44 u32),
-// Q6_K (105 u16) and Q1_0 (9 u16) store the file's own bytes verbatim (`GgufFormat::verbatim`).
+// Q6_K (105 u16), Q1_0 (9 u16) and Q4_0 (9 u16) store the file's own bytes verbatim (`GgufFormat::verbatim`).
 //
 // A format is a policy: `meta(...)` gives the per-word parameters (`Meta`) of the word that
 // holds element k (each word lies in one block / scale group), `deq(w, e, m)` the f32 value
@@ -92,7 +92,7 @@ struct RxGgufQ4K {
 
 // Index in the QS array of the word holding element k of row `col` (k % PER == 0). The QS and META
 // planes of a format are separate arrays [N, K / PER] and [N, ..], except the interleaved formats
-// (Q4_K, Q5_K, Q6_K and pair-interleaved Q4_0), which specialise `RxQL` to index their single row
+// (Q4_K, Q5_K, Q6_K and Q4_0), which specialise `RxQL` to index their single row
 // array bound as both QS and META: GgufFormat::interleaved, `reference::gguf`.
 template <typename F> struct RxQL {
     static inline ulong at(ulong col, uint k, uint K) { return col * (K / F::PER) + k / F::PER; }
@@ -178,7 +178,7 @@ template <> struct RxQL<RxGgufQ6K> {
     }
 };
 
-// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q6_K and Q8_0.
+// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q4_0, Q6_K and Q8_0.
 template <typename F> struct RxQRead {
     static inline uint word(device const uint* QS, ulong wi, uint j) { return QS[wi + j]; }
     static inline packed_uint2 word2(device const uint* QS, ulong wi) { return *(device const packed_uint2*)(QS + wi); }
@@ -223,37 +223,32 @@ struct RxGgufABH {
     uint h;
 };
 
-// Q4_0 rows are pair-interleaved (docs/QUANT_LAYOUT.md): per two 32-element blocks 9 words, the word of both f16 `d`
-// (block 2p low half) then the 4 quant words of each block; an odd last block takes 5 words (`d`, 4 words). One array
-// bound as both QS and META. Row = 9 * (K / 64) + 5 * (K / 32 % 2) words.
-static inline ulong rx_q40_row(uint K) {
-    return 9ul * (K >> 6) + 5ul * ((K >> 5) & 1u);
-}
-// the word index of block `b`'s `d` word (shared by the pair)
-static inline ulong rx_q40_pair(ulong col, uint k, uint K) {
-    return col * rx_q40_row(K) + 9ul * (k >> 6);
+// Verbatim Q4_0: one f16 scale, then 16 bytes with low and high nibbles for the two halves.
+static inline ulong rx_q40_block(ulong col, uint k, uint K) {
+    return (col * (K >> 5) + (k >> 5)) * 9ul;
 }
 
-// Q4_0: w = R((q - 8) * d)
 struct RxGgufQ4_0 {
-    static constant constexpr uint PER = 8;
-    typedef RxGgufAB Meta;
-    static inline Meta none() { return Meta{0.0f, 0.0f}; }
+    static constant constexpr uint PER = 4;
+    typedef RxGgufABS Meta;
+    static inline Meta none() { return Meta{0.0f, 0.0f, 0u}; }
     RX_GG_SEG_IS_META
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        return Meta{rx_gg_half(M[rx_q40_pair(col, k, K)] >> (16u * ((k >> 5) & 1u))), 0.0f}; // exact widening
+        device const ushort* block = (device const ushort*)M + rx_q40_block(col, k, K);
+        return Meta{float(as_type<half>(*block)), 0.0f, (k & 16u) >> 2};
     }
     static inline float deq(uint w, uint e, Meta m) {
-        return float(int((w >> (4u * e)) & 0xfu) - 8) * m.a; // exact
+        return float(int((w >> (8u * e + m.sh)) & 0xfu) - 8) * m.a;
     }
 };
 
 template <>
 struct RxQL<RxGgufQ4_0> {
-    static inline ulong at(ulong col, uint k, uint K) { // the 4 quant words of block k / 32 follow the pair's `d` word
-        return rx_q40_pair(col, k, K) + 1ul + 4ul * ((k >> 5) & 1u) + ((k & 31u) >> 3);
+    static inline ulong at(ulong col, uint k, uint K) {
+        return rx_q40_block(col, k, K) + 1ul + ((k & 15u) >> 1);
     }
 };
+RX_QREAD_U16(RxGgufQ4_0)
 
 // IQ4_NL (meta F16 d [N, K/32]): w = R(d * kv[q])
 struct RxGgufIQ4NL {

@@ -133,7 +133,7 @@ pub(super) fn try_encode_bucketed(
 
 const SPECIALIZED_QMV_EXCLUSIVE_ROWS: usize = 32;
 
-/// Static eligibility predicate for the pair-interleaved Q4_0 MoE decode kernels
+/// Static eligibility predicate for the verbatim Q4_0 MoE decode kernels
 /// (`t1_moe_gguf_q40_qmv_nr{2,4}_sg{2,4}_<dt>`, `t1_moe_gguf_q40_act_nr2_sg4_<dt>`, `msl/fast/moe_q40_t1.metal`):
 /// `fmt == Q4_0`, unbucketed `rows < 32`, `K % 32 == 0`, non-OAI (`aux <= 1`), and 16-byte-aligned
 /// contiguous activation rows (`vec<T, 4>` loads). Falls back deterministically to generic

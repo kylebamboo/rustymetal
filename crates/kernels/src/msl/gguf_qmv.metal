@@ -49,31 +49,20 @@ static inline float rx_gguf_seg_q4_0(threadgroup const float* xs, device const u
                                      device const uint* MT, uint K, uint c0, uint col,
                                      uint k0, uint len, float acc) {
     if ((len == 256u || len == 128u) && (k0 & 127u) == 0u && (K & 127u) == 0u) {
-        const uint chunks = len >> 6;
-        device const uint* pr = QS + rx_q40_pair(ulong(c0 + col), k0, K); // one pair (64 elements) per 9 words
-        for (uint u4 = 0u; u4 < chunks; ++u4) {
-            const uint dw = pr[u4 * 9u];
-            const packed_uint4 q0 = *(device const packed_uint4*)(pr + u4 * 9u + 1u);
-            const packed_uint4 q1 = *(device const packed_uint4*)(pr + u4 * 9u + 5u);
-            const RxGgufAB dm0{rx_gg_half(dw), 0.0f}, dm1{rx_gg_half(dw >> 16), 0.0f};
-            _Pragma("unroll") for (uint j = 0u; j < 4u; ++j) {
-                const uint w = q0[j];
-                _Pragma("unroll") for (uint e = 0u; e < 8u; e += 4u) {
-                    const float4 xv = *(threadgroup const float4*)&xs[u4 * 64u + j * 8u + e];
-                    acc = fma(xv.x, RxGgufQ4_0::deq(w, e, dm0), acc);
-                    acc = fma(xv.y, RxGgufQ4_0::deq(w, e + 1u, dm0), acc);
-                    acc = fma(xv.z, RxGgufQ4_0::deq(w, e + 2u, dm0), acc);
-                    acc = fma(xv.w, RxGgufQ4_0::deq(w, e + 3u, dm0), acc);
-                }
-            }
-            _Pragma("unroll") for (uint j = 0u; j < 4u; ++j) {
-                const uint w = q1[j];
-                _Pragma("unroll") for (uint e = 0u; e < 8u; e += 4u) {
-                    const float4 xv = *(threadgroup const float4*)&xs[u4 * 64u + 32u + j * 8u + e];
-                    acc = fma(xv.x, RxGgufQ4_0::deq(w, e, dm1), acc);
-                    acc = fma(xv.y, RxGgufQ4_0::deq(w, e + 1u, dm1), acc);
-                    acc = fma(xv.z, RxGgufQ4_0::deq(w, e + 2u, dm1), acc);
-                    acc = fma(xv.w, RxGgufQ4_0::deq(w, e + 3u, dm1), acc);
+        ulong block = rx_q40_block(ulong(c0) + col, k0, K);
+        device const ushort* qs = (device const ushort*)QS;
+        for (uint b = 0u; b < (len >> 5); ++b, block += 9ul) {
+            const float scale = float(as_type<half>(qs[block]));
+            const packed_uint4 words = RxQReadU16::word4(QS, block + 1ul);
+            _Pragma("unroll") for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                const RxGgufQ4_0::Meta meta{scale, 0.0f, 4u * half_idx};
+                _Pragma("unroll") for (uint j = 0u; j < 4u; ++j) {
+                    const uint w = words[j];
+                    const float4 xv = *(threadgroup const float4*)&xs[b * 32u + half_idx * 16u + j * 4u];
+                    acc = fma(xv.x, RxGgufQ4_0::deq(w, 0u, meta), acc);
+                    acc = fma(xv.y, RxGgufQ4_0::deq(w, 1u, meta), acc);
+                    acc = fma(xv.z, RxGgufQ4_0::deq(w, 2u, meta), acc);
+                    acc = fma(xv.w, RxGgufQ4_0::deq(w, 3u, meta), acc);
                 }
             }
         }

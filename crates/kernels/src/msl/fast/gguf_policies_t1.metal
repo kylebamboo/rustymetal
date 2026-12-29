@@ -38,7 +38,7 @@ static inline uint t1_q6k_pack4_hi(uint q, uint sh) {
          | (((q >> (24u + sh)) & 3u) << 6);
 }
 
-// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q6_K and Q8_0.
+// Default 4-byte-word reader for QS; shared 2-byte-aligned reader for verbatim Q4_0, Q6_K and Q8_0.
 template <typename F>
 struct T1QRead {
     static inline uint word(device const uint* QS, ulong qbase, uint j) {
@@ -322,30 +322,31 @@ struct T1GgufQ6K {
     }
 };
 
-// Q4_0 rows are pair-interleaved (as `gguf.metal` `rx_q40_row`): 9 words per two 32-element blocks (both f16 `d`
-// in the first word, then 4 quant words per block), 5 words for an odd last block
-static inline ulong t1_q40_pair(ulong col, uint k, uint K) {
-    return col * (9ul * (K >> 6) + 5ul * ((K >> 5) & 1u)) + 9ul * (k >> 6);
+// Verbatim Q4_0 has 9 ushorts per block. Each word holds four codes from each half.
+static inline ulong t1_q40_block(ulong col, uint k, uint K) {
+    return (col * (K >> 5) + (k >> 5)) * 9ul;
 }
 
 struct T1GgufQ4_0;
 template <>
 struct T1QL<T1GgufQ4_0> {
     static inline ulong at(ulong col, uint k, uint K) {
-        return t1_q40_pair(col, k, K) + 1ul + 4ul * ((k >> 5) & 1u) + ((k & 31u) >> 3);
+        return t1_q40_block(col, k, K) + 1ul + ((k & 15u) >> 1);
     }
 };
+T1_QREAD_U16(T1GgufQ4_0)
 
 struct T1GgufQ4_0 {
-    static constant constexpr uint PER = 8;
-    typedef T1GgufAB Meta;
+    static constant constexpr uint PER = 4;
+    typedef T1GgufABS Meta;
     T1_GG_SEG_SAME
     static inline Meta seg(device const uint* M, ulong col, uint k, uint K) {
-        return Meta{t1_gg_half(M[t1_q40_pair(col, k, K)] >> (16u * ((k >> 5) & 1u))), 0.0f};
+        device const ushort* block = (device const ushort*)M + t1_q40_block(col, k, K);
+        return Meta{float(as_type<half>(*block)), 0.0f, (k & 16u) >> 2};
     }
     T1_GG_SB_DEFAULT
-    static inline float raw(uint w, uint e, Meta) {
-        return float((w >> (4u * e)) & 0xfu);
+    static inline float raw(uint w, uint e, Meta m) {
+        return float((w >> (8u * e + m.sh)) & 0xfu);
     }
     static inline float apply(float qdot, float xsum, Meta m) {
         return m.a * fma(-8.0f, xsum, qdot);
@@ -354,13 +355,44 @@ struct T1GgufQ4_0 {
         return fma(raw(w, e, m), m.a, -8.0f * m.a);
     }
     static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
-        const half ha = half(m.a);
-        const half4 even = (half4(as_type<uchar4>(w & 0x0f0f0f0fu)) - 8.0h) * ha;
-        const half4 odd  = (half4(as_type<uchar4>((w >> 4u) & 0x0f0f0f0fu)) - 8.0h) * ha;
-        *(threadgroup half4*)(dst)      = half4(even.x, odd.x, even.y, odd.y);
-        *(threadgroup half4*)(dst + 4u) = half4(even.z, odd.z, even.w, odd.w);
+        const uchar4 codes = as_type<uchar4>((w >> m.sh) & 0x0f0f0f0fu);
+        *(threadgroup half4*)dst = (half4(codes) - 8.0h) * half(m.a);
     }
 };
+
+// the block's 32 activations, regrouped so that a quant word's even and odd elements are float4s
+template <typename T>
+static inline void t1_q40_load_x(device const vec<T, 4>* a4, uint b, thread float4 (&xe)[4][2]) {
+    device const vec<T, 4>* xp = a4 + ulong(b) * 8ul;
+    _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
+        const float4 x0 = float4(xp[2u * w]), x1 = float4(xp[2u * w + 1u]);
+        xe[w][0] = float4(x0.x, x0.z, x1.x, x1.z);
+        xe[w][1] = float4(x0.y, x0.w, x1.y, x1.w);
+    }
+}
+
+// Compress four byte-aligned code nibbles into the low 16 bits.
+static inline uint t1_q40_pack4(uint w) {
+    const uint n = w & 0x0f0f0f0fu;
+    const uint p = (n | (n >> 4u)) & 0x00ff00ffu;
+    return (p | (p >> 8u)) & 0xffffu;
+}
+
+static inline float t1_q40_row_dot(device const ushort* row, uint b, const thread float4 (&xe)[4][2]) {
+    device const ushort* block = row + 9ul * b;
+    const uint4 raw = uint4(t1_q6k_u32x2(block + 1u), t1_q6k_u32x2(block + 5u));
+    float acc = 0.0f;
+    _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
+        // Reconstruct eight consecutive codes in the same order as the original dot groups.
+        const uint sh = 4u * (w >> 1);
+        const uint i = 2u * (w & 1u);
+        const uint q = t1_q40_pack4(raw[i] >> sh) | (t1_q40_pack4(raw[i + 1u] >> sh) << 16u);
+        const float4 lo = float4(as_type<uchar4>(q & 0x0f0f0f0fu)) - 8.0f;
+        const float4 hi = fma(float4(as_type<uchar4>(q & 0xf0f0f0f0u)), 0.0625f, -8.0f);
+        acc += dot(xe[w][0], lo) + dot(xe[w][1], hi);
+    }
+    return float(as_type<half>(block[0])) * acc;
+}
 
 struct T1GgufIQ4NL {
     static constant constexpr uint PER = 8;

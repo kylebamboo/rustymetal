@@ -63,14 +63,7 @@ struct T1DeqRowT64<T1GgufQ4_0> {
         const uint dst = b_sh << 4u;
         const uint k_seg = k0 + dst;
         if (row_ok && k_seg < K_w) {
-            const ulong pair = t1_q40_pair(row_w, k0, K_w);
-            const uint blk_hi = b_sh >> 1u;
-            const half2 dd = as_type<half2>(QS[pair]);
-            const half ha = blk_hi ? dd.y : dd.x;
-            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
-                QS + pair + 1ul + ulong(blk_hi << 2u) + ulong((b_sh & 1u) << 1u));
-            t1_q40_store_half8(pv.x, ha, bs_row + dst);
-            t1_q40_store_half8(pv.y, ha, bs_row + dst + 8u);
+            t1_q40_stage_half16(QS, row_w, k_seg, K_w, bs_row + dst);
         } else {
             t1_zero_half16(bs_row + dst);
         }

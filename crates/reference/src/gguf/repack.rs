@@ -1,6 +1,5 @@
 //! `repack_into_slices`: raw GGUF blocks -> aligned `qs` / `meta` planes (bits moved only); Q8_0, Q4_K, Q5_K, Q6_K,
-//! Q1_0 and Q4_0 rows are interleaved in `qs` with no `meta` plane (Q8_0/Q4_K/Q5_K/Q6_K/Q1_0 keep the file's own bytes
-//! verbatim; Q4_0: pair-interleaved, 9 words per two 32-element blocks, or 5 words for an odd trailing block).
+//! Q1_0, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K keep their GGUF bytes in `qs` with no `meta` plane.
 
 use super::pack;
 use super::{le16, le32, GgufFormat};
@@ -37,7 +36,6 @@ pub fn repack_into_slices(
         return Err(format!("{}: meta u16 slice len {} != {m_elems}", fmt.name(), m.len()));
     }
     let mut qi = 0usize;
-    let mut qi_blocks = 0usize; // Q4_0: raw blocks consumed (its rows are addressed by block, not by a running word index)
     let mut mi = 0usize;
     let mut push_meta = |v: u32| {
         if let Some(m) = meta_u32.as_deref_mut() {
@@ -66,7 +64,7 @@ pub fn repack_into_slices(
                 }
                 qi += 44;
             }
-            GgufFormat::Q6K | GgufFormat::Q1_0 | GgufFormat::Q8_0 => {
+            GgufFormat::Q6K | GgufFormat::Q1_0 | GgufFormat::Q4_0 | GgufFormat::Q8_0 => {
                 // Zero-extend each verbatim little-endian u16 in the F16 carrier.
                 let words = blk.len() / 2;
                 for u in 0..words {
@@ -97,17 +95,6 @@ pub fn repack_into_slices(
                 let q = &blk[16..80];
                 pack_s(&mut qs_out[qi..qi + 16], 2, 256, |e| (q[32 * (e / 128) + e % 32] >> (2 * ((e % 128) / 32))) & 3);
                 qi += 16;
-            }
-            GgufFormat::Q4_0 => {
-                // pair-interleaved row (docs/QUANT_LAYOUT.md): block `b` of a row sits in pair `b / 2`, whose first word
-                // holds both f16 `d` (block `2p` low), then 4 quant words per block; no meta plane
-                let nb = k / 32;
-                let (row, b) = (qi_blocks / nb, qi_blocks % nb);
-                let pair = row * fmt.qs_per_row(k) + super::Q40_PAIR_WORDS * (b / 2);
-                let half = b % 2;
-                qs_out[pair] = if half == 0 { le16(blk) } else { qs_out[pair] | le16(blk) << 16 };
-                pack16_q4(&blk[2..], &mut qs_out[pair + 1 + 4 * half..pair + 5 + 4 * half]);
-                qi_blocks += 1;
             }
             GgufFormat::IQ4NL => {
                 push_meta(le16(blk));
