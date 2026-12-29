@@ -1,7 +1,7 @@
 //! Multi-slot OpenAI- and reference-server-compatible HTTP server (`rustymetal serve`).
 //!
 //! Loads a safetensors directory or `.gguf` (including multi-shard `*-00001-of-0000N.gguf`) once
-//! into unified memory and shares it across `--slots N` (`-np N`, default `2`) cooperative KV
+//! into unified memory and shares it across `--slots N` (`-np N`, default `1` in standalone mode) cooperative KV
 //! cache slots on `http://<host>:<port>`.
 
 mod args;
@@ -379,7 +379,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         usage();
     }
 
+    // Mounted staging still requires an explicit single slot because profiles can tune defaults.
     cli::validate_extent_cli(&extent_args, models_config_path.is_some(), !multi_models.is_empty(), &cfg, explicit.slots_auto);
+
+    if models_config_path.is_none() && multi_models.is_empty() && !explicit.slots && !explicit.slots_auto {
+        cfg.slots = 1;
+    }
+
     if let Some(cfg_path) = models_config_path {
         if model_opt.is_some() {
             return Err(Error::InvalidArgument("with --models-config, list the models in the file's \"models\" array".into()));

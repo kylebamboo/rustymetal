@@ -14,7 +14,7 @@ everyday options:
   -m, --model PATH                 Model safetensors directory or .gguf file (repeatable as alias=PATH for multi-model router)
   --host ADDR                      Bind address (default: 127.0.0.1)
   -p, --port PORT                  Bind TCP port (default: 8080; 0 = ephemeral)
-  -np, --slots, --parallel N|auto  Concurrent KV cache slots sharing the loaded model (default: 2;
+  -np, --slots, --parallel N|auto  Concurrent KV cache slots (standalone default: 1; router default: 2;
                                    auto = min of RAM, split-K (32 / (1 + mtp_k)) and batch caps)
   -c, --ctx-size N                 Max context tokens (prompt + completion) per slot (default: 32768)
   --profile auto|interactive|code|desktop|team|batch

@@ -765,9 +765,14 @@ fn sealed_auto_props_reports_resolved_mode_for_cli_and_models_json() {
         r#"{{"models":[{{"alias":"tiny","path":{},"preload":true,"kv_quant":"auto","ctx_size":128,"slots":1,"cpu":true,"no_tune_profile":true}}]}}"#,
         Json::String(model.display().to_string()).to_json()
     )).unwrap();
-    for (path, opts) in [
-        ("/props", vec!["-m", model.to_str().unwrap(), "--kv-quant", "auto", "--ctx-size", "128", "--slots", "1", "--cpu", "--no-tune-profile"]),
-        ("/props?model=tiny", vec!["--models-config", config.to_str().unwrap()]),
+    let model = model.to_str().unwrap();
+    let router_model = format!("tiny={model}");
+    let shared = ["--kv-quant", "auto", "--ctx-size", "128", "--cpu", "--no-tune-profile"];
+    for (path, opts, slots) in [
+        ("/props", [vec!["-m", model], shared.to_vec()].concat(), 1),
+        ("/props", [vec!["-m", model, "--slots", "3"], shared.to_vec()].concat(), 3),
+        ("/props?model=tiny", [vec!["-m", router_model.as_str()], shared.to_vec()].concat(), 2),
+        ("/props?model=tiny", vec!["--models-config", config.to_str().unwrap()], 1),
     ] {
         let port = pick_free_port();
         let mut child = Command::new(bin()).args(["serve", "--port", &port.to_string()])
@@ -787,7 +792,10 @@ fn sealed_auto_props_reports_resolved_mode_for_cli_and_models_json() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let response = response.unwrap_or_else(|| panic!("{path}: {stderr}"));
         let body = response.split_once("\r\n\r\n").unwrap().1;
-        assert_eq!(json::parse(body).unwrap().get("kv_quant").and_then(Json::as_str), Some("none"));
-        assert_eq!(stderr.matches("serve: --kv-quant auto resolved to none (ctx=128, slots=1, kv_est=").count(), 1, "{stderr}");
+        let props = json::parse(body).unwrap();
+        assert_eq!(props.get("kv_quant").and_then(Json::as_str), Some("none"));
+        assert_eq!(props.get("total_slots").and_then(Json::as_u64), Some(slots));
+        let expected = format!("serve: --kv-quant auto resolved to none (ctx=128, slots={slots}, kv_est=");
+        assert_eq!(stderr.matches(&expected).count(), 1, "{stderr}");
     }
 }

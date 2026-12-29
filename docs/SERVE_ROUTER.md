@@ -84,7 +84,7 @@ every entry first) and `models` (required, non-empty).
 |---|---|---|
 | `path` | *(required)* | `.gguf` (first shard of a split file) or safetensors directory |
 | `alias` | file stem | Name used in `"model"` and `?model=` |
-| `slots`, `ctx_size`, `prefill_chunk`, `coop_prefill_chunk`, `max_tokens`, `profile` | as `serve` (`2`, `32768`, `2048`, none, `512`, `auto`) | Same as the CLI flags. `slots` requires an integer. See [serving profiles](SERVE_REFERENCE.md#serving-profiles) for accepted `profile` values and the process-wide grammar cache effect of `code`. |
+| `slots`, `ctx_size`, `prefill_chunk`, `coop_prefill_chunk`, `max_tokens`, `profile` | `2`, `32768`, `2048`, none, `512`, `auto` | Same settings as the CLI flags. Router `slots` requires an integer. See [serving profiles](SERVE_REFERENCE.md#serving-profiles) for accepted `profile` values and the process-wide grammar cache effect of `code`. |
 | `max_queue_depth` | `64` | Queued requests (generation + embed + rerank) before `429`; `0` = unbounded |
 | `weight` | `1` | Deficit weighted round-robin share (values below 1 become 1) |
 | `pinned` | `false` | Never evicted |
