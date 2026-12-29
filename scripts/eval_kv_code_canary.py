@@ -2,8 +2,8 @@
 """
 Symbol-Dense 16K-64K Multi-File Code Q&A, Buried 2x2 1-Char Flip, and RULER (VT/CWE) Canary.
 
-Clean-room KV-cache fidelity & compression gate for RustyMetal (`SealedTq4`: none | tq4 |
-tq-k4v2 | tq-k3v2, plus future `--kv-budget-tokens` / `x-rustymetal-kv-spill` telemetry).
+Clean-room KV-cache fidelity & compression gate for RustyMetal (default modes: none | tq4 |
+tq-k4v2 | tq-k3v2, with affine q8 available as an explicit comparison arm).
 
 Anti-Loophole Design:
   1. Code Q&A, VT, and CWE answers use seeded random suffixes hidden from the question.
@@ -42,7 +42,8 @@ CHARS_PER_TOK = 2.05
 SINK_GUARD_TOKS = 256
 TAIL_GUARD_TOKS = 256
 DEPTHS = (0.10, 0.35, 0.65, 0.90)
-KV_MODES = ("none", "tq4", "tq-k4v2", "tq-k3v2")
+DEFAULT_KV_MODES = ("none", "tq4", "tq-k4v2", "tq-k3v2")
+KV_MODES = (*DEFAULT_KV_MODES, "q8")
 
 RE_IDENT = re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]{3,}\b")
 
@@ -705,7 +706,7 @@ def main() -> int:
     ap.add_argument("--base-url", help="Optional existing rustymetal serve URL (skips spawning server).")
     ap.add_argument("--rustymetal-bin", help="Path to the serve binary (default: rustymetal on PATH).")
     ap.add_argument("--ctx-lengths", default="16384,32768,65536", help="Comma-separated context lengths (default: 16384,32768,65536).")
-    ap.add_argument("--kv-quants", help="Modes to sweep (default: none,tq4,tq-k4v2,tq-k3v2). With --base-url, require one mode matching that server.")
+    ap.add_argument("--kv-quants", help=f"Modes to sweep from {','.join(KV_MODES)} (default: {','.join(DEFAULT_KV_MODES)}). With --base-url, require one mode matching that server.")
     ap.add_argument("--server-ctx-size", type=int, help="Override the spawned server context size when tokenization exceeds the estimate.")
     ap.add_argument("--kv-budget-tokens", type=int, help="Optional future --kv-budget-tokens cap.")
     ap.add_argument("--max-tokens", type=int)
@@ -727,9 +728,9 @@ def main() -> int:
         return run_dry_test(ctx_lengths, args.seed, args.out)
     if not args.model and not args.base_url:
         ap.error("--model or --base-url is required for live mode (or pass --dry-run)")
-    modes = [m.strip() for m in args.kv_quants.split(",")] if args.kv_quants is not None else list(KV_MODES)
+    modes = [m.strip() for m in args.kv_quants.split(",")] if args.kv_quants is not None else list(DEFAULT_KV_MODES)
     if any(m not in KV_MODES for m in modes) or len(set(modes)) != len(modes):
-        ap.error("--kv-quants must contain distinct modes from none,tq4,tq-k4v2,tq-k3v2")
+        ap.error(f"--kv-quants must contain distinct modes from {','.join(KV_MODES)}")
     if args.base_url and len(modes) != 1:
         ap.error("--base-url requires exactly one --kv-quants mode")
     if any(v is not None and v <= 0 for v in (args.max_tokens, args.server_ctx_size)) or (

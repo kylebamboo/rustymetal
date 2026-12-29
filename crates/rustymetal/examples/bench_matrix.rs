@@ -5,7 +5,7 @@
 //!
 //! cargo run --release -p rustymetal --example bench_matrix -- <file.gguf> [--prefill 512,4096]
 //!     [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto]
-//!     [--chunk 2048] [--reserve] [--profile]
+//!     [--chunk 2048] [--reserve] [--profile] [--phase-metrics]
 //!
 //! `--kv-dtype auto` resolves to the model's activation dtype when that is 16-bit (f16 or bf16),
 //! else f16; the load line reports the resolved dtype as `kv_dtype=`.
@@ -24,6 +24,8 @@
 //! `first_step_peak_gb`) and then `--steps` steady steps: a prompt that fills the KV cache makes the first step grow it
 //! (reallocate and copy), a one-off stall that is not the steady decode speed. `gpu_ms` / `build_ms` on a `tg` line
 //! are the GPU time and the host graph-build time per steady step.
+//! `--phase-metrics` reports live-byte peaks for each prefill and decode repetition and p50/p95
+//! synchronous steady decode-step latency. These are model timings, measured without HTTP transport.
 //!
 //! The prompts are synthetic token ids (the speed of a step does not depend on their values for
 //! a dense model; `scripts/bench_matrix.py` documents the MoE caveat). A decode figure is the
@@ -37,7 +39,7 @@ use rustymetal::kvcache::{KvCacheConfig, KvUse};
 use rustymetal::{AttnImpl, Device, Dtype, Result, alloc};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--chunk 2048] [--reserve] [--profile] [-h|--help]";
+const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--chunk 2048] [--reserve] [--profile] [--phase-metrics] [-h|--help]";
 
 /// The store dtype `--kv-dtype auto` resolves to: a 16-bit activation dtype itself (`f16` or
 /// `bf16`), else `f16` (the dtype every f32-activation benchmark ran with).
@@ -92,6 +94,16 @@ fn prompt(n: usize, vocab: usize) -> Vec<u32> {
     rustymetal::offload::cli::synthetic_prompt_tokens(n, vocab)
 }
 
+/// Nearest-rank percentiles of steady decode-step times in milliseconds.
+fn decode_latency_percentiles(samples: &mut [Duration]) -> Option<(f64, f64)> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    let percentile = |p| samples[samples.len().saturating_mul(p).div_ceil(100) - 1].as_secs_f64() * 1e3;
+    Some((percentile(50), percentile(95)))
+}
+
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
@@ -105,6 +117,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut path = None;
     let mut reserve = false;
     let mut profile = false;
+    let mut phase_metrics = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if !a.starts_with('-') {
@@ -114,6 +127,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         match a.as_str() {
             "--profile" => { profile = true; continue; }
             "--reserve" => { reserve = true; continue; }
+            "--phase-metrics" => { phase_metrics = true; continue; }
             flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut kv, &mut tq4_protect_explicit) => {
                 continue;
             }
@@ -184,6 +198,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let attn = rustymetal::serve::profile::resolve_attn_for_model(attn, m.exec_mode, &m, &kv);
     m.attn_impl = attn;
     println!("{}", load_result(t.elapsed().as_secs_f64(), kv.store_dtype, attn));
+    if phase_metrics {
+        println!(
+            "RESULT kind=kv_config kv_quant={} kv_store_dtype={} sealed={} prefill_chunk={chunk}",
+            rustymetal::kvcache::kv_quant_name(kv.quant),
+            kv.store_dt(m.activation_dtype()).name(),
+            kv.quant.is_some_and(|q| q.is_sealed()),
+        );
+    }
     let weights = m.weight_bytes();
     let vocab = m.config.vocab_size.max(1);
     let est = m.kv_estimate(longest, longest + steps, &kv, KvUse::PromptThenDecode);
@@ -210,9 +232,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         drop(cache);
         for rep in 0..reps {
             let mut cache = m.new_cache_with(kv)?;
+            if phase_metrics {
+                alloc::reset_peak();
+            }
             let t = Instant::now();
             m.forward(&prompt(n, vocab), &mut cache, true)?.try_argmax(-1)?.to_bits()?;
-            println!("RESULT kind=pp ctx={n} rep={rep} tps={:.2}", n as f64 / t.elapsed().as_secs_f64());
+            let tps = n as f64 / t.elapsed().as_secs_f64();
+            let peak = if phase_metrics { format!(" prefill_peak_live_bytes={}", alloc::peak_bytes()) } else { String::new() };
+            println!("RESULT kind=pp ctx={n} rep={rep} tps={tps:.2}{peak}");
         }
         if profile {
             let mut cache = m.new_cache_with(kv)?;
@@ -236,6 +263,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             tok = m.forward(&[tok], &mut cache, true)?.try_argmax(-1)?.to_bits()?[0];
             let first_ms = t1.elapsed().as_secs_f64() * 1e3;
             let first_peak_gb = alloc::peak_bytes() as f64 / 1e9;
+            let mut samples = phase_metrics.then(Vec::new);
             let g0 = alloc::gpu_seconds();
             let t = Instant::now();
             let mut build = 0.0f64;
@@ -244,10 +272,20 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                 let next = m.forward(&[tok], &mut cache, true)?.try_argmax(-1)?;
                 build += tb.elapsed().as_secs_f64();
                 tok = next.to_bits()?[0];
+                if let Some(samples) = &mut samples {
+                    samples.push(tb.elapsed());
+                }
             }
             let tg = steps as f64 / t.elapsed().as_secs_f64();
             let gpu_ms = (alloc::gpu_seconds() - g0) * 1e3 / steps as f64;
-            println!("RESULT kind=tg ctx={n} rep={rep} tps={tg:.2} pp_tps={:.2} gpu_ms={gpu_ms:.2} build_ms={:.2} first_step_ms={first_ms:.1} first_step_peak_gb={first_peak_gb:.2}", n as f64 / pp, build * 1e3 / steps as f64);
+            let mut phase = String::new();
+            if let Some(samples) = &mut samples {
+                phase = format!(" decode_peak_live_bytes={}", alloc::peak_bytes());
+                if let Some((p50, p95)) = decode_latency_percentiles(samples) {
+                    phase.push_str(&format!(" decode_step_p50_ms={p50:.3} decode_step_p95_ms={p95:.3}"));
+                }
+            }
+            println!("RESULT kind=tg ctx={n} rep={rep} tps={tg:.2} pp_tps={:.2} gpu_ms={gpu_ms:.2} build_ms={:.2} first_step_ms={first_ms:.1} first_step_peak_gb={first_peak_gb:.2}{phase}", n as f64 / pp, build * 1e3 / steps as f64);
             if profile && rep + 1 == reps {
                 profiled(&format!("tg ctx={n}"), || Ok(m.forward(&[tok], &mut cache, true)?.try_argmax(-1)?.to_bits()?[0]))?;
             }
@@ -255,6 +293,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     }
     println!("RESULT kind=peak live_gb={:.2} weights_gb={:.2}", alloc::peak_bytes() as f64 / 1e9, weights as f64 / 1e9);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn steady_decode_latency_uses_nearest_rank() {
+    let mut samples: Vec<_> = (1..=20).rev().map(Duration::from_millis).collect();
+    assert_eq!(decode_latency_percentiles(&mut samples), Some((10.0, 19.0)));
+    assert_eq!(decode_latency_percentiles(&mut []), None);
 }
 
 /// Run `f` once with kernel profiling on and print the class table as `PROFILE` lines.
