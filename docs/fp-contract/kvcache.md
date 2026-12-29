@@ -139,7 +139,9 @@ T2 sealing (`Prim::KvSealedMean`, `Prim::KvSealedEncode` → `kv_tq4_seal_mean_{
 prefill chunkings.
 Under `ExecMode::Fast` (`Domain::SealedTq4Fast`, `msl/fast/flash_decode_sealed_tq4_t1.metal`
 and `flash_prefill_tq4_t1.metal`), `select_sealed_dispatch` routes `tq <= 16` to
-`t1_tq4_sealed_decode_d{64,128,256,512}_*` (plus `t1_tq4_sealed_merge_d{64,128,256,512}_*`
+`t1_tq4_sealed_decode_d{64,128,256,512}_*` (using the `p.tq == 1` specialization
+`t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense` at `D = 128`, `F32` queries, and `BF16` KV;
+`tq > 1` uses `t1_tq4_sealed_decode_d128_f32_kvbf16`; plus `t1_tq4_sealed_merge_d{64,128,256,512}_*`
 when split) and `tq > 16` to `t1_tq4_sealed_prefill_d{64,128,256,512}_*`.
 Prefill streams H64 channel tiles with F32 8×8 SIMD-group matrix accumulators.
 Packed products use half operands for F16 queries and bfloat operands for BF16
@@ -204,10 +206,15 @@ the optional Inkling 2 zero sink assigned to the first split. `t1_tq4_sealed_mer
 splits in ascending position order, using the T1 base-2 exponential to rescale
 both inputs to the new maximum, and inverse-rotates once after the merge. Muse applies
 its sigmoid gate after rounding the attention result and gate to activation
-dtype, before the final store. All 44 `t1_tq4_sealed_{decode,prefill,merge}` pipelines have
+dtype, before the final store. All 45 `t1_tq4_sealed_{decode,prefill,merge}` pipelines (17 decode
+including `t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense`, 16 prefill, 12 merge) have
 zero register spills (`kernelRegisterSpill == false`) and stay within static threadgroup memory
-limits (`20 KiB` for decode/merge, `16 KiB` for prefill). The 9 prefill query
-rotation pipelines (`t1_tq4_sealed_qrot_d{128,256,512}_{f16,bf16,f32}`) use zero static threadgroup bytes and require zero spills.
+limits (`<= 6 KiB` for `t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense`, `20 KiB` for the other
+decode/merge pipelines, `16 KiB` for prefill). All 29 contiguous `t1_tq4_sealed_{decode,merge}`
+pipelines are audited in `spillcheck --ratchet` (with all 17 decode pipelines ratcheted at
+`kernelRegisterSpill = 0` and `kernelThreadInvariantRegisterSpill = 0` on Apple M3 Ultra). The 9
+prefill query rotation pipelines (`t1_tq4_sealed_qrot_d{128,256,512}_{f16,bf16,f32}`) use zero
+static threadgroup bytes and require zero spills.
 Fast sealed attention also enforces the T1 logical endpoint cap (`u32::MAX - 1024`,
 `check_t1_logical_endpoint`).
 GPU dispatch fails closed with
@@ -1168,7 +1175,10 @@ for one sequence is:
 
 Nemotron-H pages contain only uniform full-causal NoPE attention K/V. Its feed-forward blocks
 are stateless and keep no KV or recurrent storage. Each slot's own span advances Mamba2.
-The transaction copies the F32 state out of the packed scan output and materializes block outputs
+The transaction copies the F32 state out of the packed scan output; single-token and small batched
+1-token/slot decode (`counts <= 1` and `m_tot <= FAST_NORM_PAIR_MAX_ROWS = 16`) execute in one
+eval flush without per-block materialization, while multi-token prefill (`counts > 1`) or larger
+batches (`m_tot > 16`) materialize block outputs (including any fused next-block norm input)
 before publishing the new prefix, which requires all blocks and the logits to evaluate successfully.
 A failed append leaves the previous prefix usable.
 
@@ -1472,15 +1482,20 @@ across `PagedBatchWriteTx` commits and drops), `rustymetal/tests/cli_suite/kv_lo
 `rustymetal/tests/kvcache/paged_batch_decode/paged_flash.rs` (`Prim::FlashAttentionPaged` 0-ULP GPU == CPU ==
 contiguous across all 5 dense dtype pairs, `D <= 512`, ragged/CoW/NaN tails, `D > 512` and autodiff guards,
 Fast `t1_attn_flash_paged_t2_flash_fallback`, Exact/CPU paged `Tq4`/`TqK8V4` `T2FlashPrefillDecoded` + `128 MiB`
-fallback, and Fast GPU sealed Flash), `rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`,
-`rustymetal/tests/serve/paged_kv_flash.rs`, `rustymetal/tests/cli_suite/paged_kv_cli.rs`,
+fallback, and Fast GPU sealed Flash), `rustymetal/tests/kvcache/paged_batch_decode/paged_nemotron_h.rs`,
+`rustymetal/tests/kvcache/paged_batch_decode/paged_nemotron_h_fast.rs` (Nemotron-H & Nemotron-H-MoE
+Fast dense paged KV parity vs contiguous Fast, single-flush decode timeline, D=8 T2 fallback, and CoW),
+`rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`,
+`rustymetal/tests/serve/paged_kv_flash.rs`, `rustymetal/tests/serve/paged_kv_nemotron_h.rs`,
+`rustymetal/tests/cli_suite/paged_kv_cli.rs`,
 `rustymetal/tests/serve_router/router_config.rs`, `serve/config/tests.rs`, `serve/profile/tests.rs`
 (`paged_kv_blocks_tuned_flash_attn`, `resolve_router_attn_and_windowed_auto_kv_normalization`),
 `eval/fast_attn_paged.rs` unit tests, `kernels/src/lib.rs` (`flash_paged_params_layout`, `Domain::FlashPaged`),
 `kernels/tests/tq4_t1.rs` (paged `T1PagedAttnParams`/`T1Tq4DecodeParams` `sizeof`,
 `ulong` `k_end`, canonical qNaN, `Tq = 16` paged decode), `kernels/src/bin/spillcheck.rs` (44 paged decode pipelines, 51 paged sealed/dyadic pipelines
-via `--paged-sealed`, and all 65 contiguous dyadic pipelines via `contiguous_dyadic_kernel_names`
-and `dyadic_spill_audit_has_zero_spills_and_fits_sram`),
+via `--paged-sealed`, all 65 contiguous dyadic pipelines via `contiguous_dyadic_kernel_names`
+and `dyadic_spill_audit_has_zero_spills_and_fits_sram`, and all 29 contiguous sealed decode/merge
+pipelines via `contiguous_sealed_decode_kernel_names`),
 `kvcache/tq4/paged_sealed/{tests,neon_route}.rs`, `crates/metal/src/neon.rs` (`xor_popcount`),
 and the `kvcache::pool` unit tests in `kvcache/pool/tests.rs` (including `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings`).
 

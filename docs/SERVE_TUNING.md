@@ -55,9 +55,11 @@ In `serve`, single-model `--fuse-adapter DIR` and router `models[].fuse_adapter`
 `--recalibrate` (router `autotune` or `recalibrate` on that model) and suppresses cached
 inline MTP and pruned draft-head settings.
 
-Under `--exact`, `--t2`, `--cpu`, `--no-tune-profile`, or `--no-autotune` (even when combined with
-`--autotune` or `--recalibrate`), unified profile resolution is silently bypassed with **zero disk
-I/O** (`UnifiedProfileMode::enabled() == false`) and static Tier T1 defaults stay active.
+In `serve`, `generate`, and `bench`, under `--exact`, `--t2`, `--cpu`, `--no-tune-profile`, or
+`--no-autotune` (even when combined with `--autotune` or `--recalibrate`), unified profile
+resolution is silently bypassed with **zero disk I/O** (`UnifiedProfileMode::enabled() == false`)
+and static Tier T1 defaults stay active. (`rustymetal tune` instead refuses `--recalibrate`
+combined with `--no-tune-profile` or `--no-autotune` with exit `2`.)
 
 When a unified profile applies, stderr prints `profile: hit <path> (...)` or
 `profile: calibrated in <ms> ms -> saved <path>`. `serve` applies `t1_thresholds` and merges
@@ -147,9 +149,12 @@ and caches one `schema_version: 1` JSON profile (4 MiB limit) per checkpoint fin
 `$XDG_CACHE_HOME/rustymetal/profiles/<fingerprint>.json` (fallback
 `$HOME/.cache/rustymetal/profiles/<fingerprint>.json`).
 
-- **Zero-I/O escape hatches:** `--no-tune-profile` or `--no-autotune` (without `--dry-run`
-  or legacy flags) resets active T1 thresholds and returns silently with zero config
-  resolution, filesystem access, or model load.
+- **Zero-I/O escape hatches:** `--no-tune-profile` or `--no-autotune` (without `--dry-run`,
+  `--recalibrate`, or legacy flags) resets active T1 thresholds and returns silently with zero
+  config resolution, filesystem access, or model load. Combining `--recalibrate` with
+  `--no-tune-profile` or `--no-autotune` exits `2` (`tune: --recalibrate cannot be combined with
+  --no-tune-profile/--no-autotune`), checked after `--exact`/`--t2`/`--cpu` and `--recalibrate`
+  + legacy hill-climber refusals.
 - **Checkpoint fingerprint (`compute_checkpoint_fingerprint`):** hashes the schema version
   (`1`), `gpu_device_signature` (`{gpu};{gpu_cores};{wired_ram_bucket_gib};{kern.osversion}`),
   `rustymetal_git_sha`, format (`GGUF` or `SafeTensors`), `config.json` (`<= 16 MiB` for

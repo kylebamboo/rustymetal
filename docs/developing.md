@@ -116,7 +116,7 @@ make mutants        # print the quantised matmul merge-step kill matrix (docs/MU
 make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
                     # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p rustymetal-kernels --bin fpcheck -- --full   # FP contract check on this machine
-cargo run --release -p rustymetal-kernels --bin spillcheck                  # Audit T1 decode, D=72 flash prefill, and paged/contiguous dyadic TQ4 spills
+cargo run --release -p rustymetal-kernels --bin spillcheck                  # Audit T1 decode, D=72 flash prefill, contiguous sealed decode/merge, and paged/contiguous dyadic TQ4 spills
 cargo run --release -p rustymetal-kernels --bin spillcheck -- --include-gemm  # Include tiled GEMM
 cargo run --release -p rustymetal-kernels --bin spillcheck -- --paged-sealed  # Audit only the 51 paged sealed/dyadic pipelines
 cargo run --release -p rustymetal-kernels --bin spillcheck -- --ratchet crates/kernels/tests/fixtures/spillcheck

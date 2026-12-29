@@ -7,6 +7,20 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Fast-tier dense paged KV for text-only Nemotron-H and Nemotron-H-MoE with full-causal NoPE
+  attention (`crates/rustymetal/src/kvcache/pool/geom.rs`, `src/nemotron_h/paged_forward.rs`,
+  `src/serve/paged.rs`):
+  - Enables `ExecMode::Fast` dense unquantised `--paged-kv` (with `--attn exact`, `--attn flash`
+    for `D <= 512`, or `--attn auto` -> `flash` with automatic T2 fallback for unsupported Fast
+    paged head dimensions), executing single-token and small batched 1-token/slot decode
+    (`counts <= 1` and `m_tot <= FAST_NORM_PAIR_MAX_ROWS = 16`) in one eval flush while keeping
+    multi-token prefill and larger batches block-materialized.
+  - Updates the non-dense refusal to `"--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV"`
+    and validates `kv_spill` before paged pool budget and allocation.
+    [KV contract](docs/fp-contract/kvcache.md#hybrid-recurrent-paging) ·
+    [Nemotron-H contract](docs/FP_CONTRACT_NEMOTRON_H.md#4-not-supported) ·
+    [Serving reference](docs/SERVE_REFERENCE.md#overview--flags)
+
 - Bounded single-stream baseline Motion JPEG AVI 1.0 support on HTTP `POST /v1/embeddings`
   (`/embeddings`, plus `POST /api/embed` on standalone bidirectional encoder servers)
   `video_frames` across decoder, encoder, and router servers, plus structured encoded-video
@@ -82,6 +96,25 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   [Mapped weights](docs/MAPPED_WEIGHTS.md)
 
 ### Fixed
+
+- Eliminated register spill in `t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense`
+  (`crates/kernels/src/msl/fast/flash_decode_sealed_tq4_t1.metal`,
+  `crates/kernels/src/bin/spillcheck/inventory.rs`): specialized directly for `p.tq == 1` with
+  2-pair query-sharded packed-V accumulation (`<= 6 KiB` static SRAM, `0` register spills) and
+  `device const RxSealedAttn&` across all 17 contiguous sealed decode pipelines, and added all 29
+  contiguous `t1_tq4_sealed_{decode,merge}` pipelines to `spillcheck --ratchet` (1,139 M3 Ultra
+  pipelines, all 17 decode pipelines ratcheted at `0x00`).
+  [KV contract](docs/fp-contract/kvcache.md#sealed-block-h64-global-kv)
+
+- Configuration precedence, CLI validation, and yield signal hardening
+  (`crates/rustymetal/examples/serve/main.rs`, `src/serve/config.rs`, `src/bin/cli/config.rs`,
+  `src/bin/cli/launch.rs`, `src/bin/cli/tune/mod.rs`, `src/lora/yield_ctl.rs`):
+  - Enforced `serve --models-config` API key precedence (`CLI --api-key > non-empty JSON api_key > non-empty RUSTYMETAL_API_KEY`), treating an empty JSON `"api_key": ""` as unset so it falls back to `RUSTYMETAL_API_KEY`.
+  - Merged router JSON `cpu` and `exact` per-model overrides over `defaults` before normalizing, refusing effective `cpu: true` with `exact: false` and allowing per-model `cpu: false` to override `defaults.cpu: true`.
+  - Skipped parsing `RUSTYMETAL_PORT` in `config::resolve_with` when an explicit CLI `--port` is supplied, and accepted inline `--flag=value` syntax on `rustymetal launch` value-taking options (rejecting `=value` on boolean/special flags).
+  - Refused `rustymetal tune --recalibrate` combined with `--no-tune-profile`/`--no-autotune` (exit `2`), preserving refusal precedence (`--exact`/`--t2`/`--cpu` > `--recalibrate` + legacy hill-climber options > `--recalibrate` + `--no-tune-profile`/`--no-autotune`).
+  - Restricted `YieldController::path_signals_yield` to regular files and non-empty directories (`meta.is_file()`), ignoring special files such as device nodes.
+  [CLI reference](docs/CLI_REFERENCE.md) · [Serving router](docs/SERVE_ROUTER.md)
 
 - `KvCache::read_state_versioned_with_legacy` now invalidates cached dyadic sparse summaries on
   state/snapshot restore (`crates/rustymetal/src/kvcache/persist.rs`).

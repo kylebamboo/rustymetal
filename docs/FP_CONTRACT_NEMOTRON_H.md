@@ -73,7 +73,7 @@ path, max difference below 1e-4; GPU == CPU bit for bit; cached prefill == token
 LoRA adapters, attached residual steering, `forward_tapped`, `pre_mlp_states_at`, `excise`, speculative decoding (`--draft-model`, n-gram
 lookup, MTP) and context shift are refused on Nemotron-H with an `Unsupported` error: the Mamba2
 layers keep no per-step state snapshots to rewind, and their blocks are not in `model.layers`.
-`--paged-kv` also refuses the Mamba2 stack with `"paged_kv: model has recurrent state; paged KV is not supported"`.
+Text-only Nemotron-H and Nemotron-H-MoE models with full-causal NoPE attention support dense unquantised `--paged-kv` in both Exact (CPU or Metal) and Fast (Metal GPU) execution (`--attn exact`, `--attn flash` for `D <= 512`, or `--attn auto`); single-token and small batched 1-token/slot decode (`counts <= 1` and `m_tot <= 16`) execute in one eval flush without per-block materialization, while multi-token prefill or larger batches materialize block outputs. Pure-Mamba (zero-attention) models refuse `--paged-kv` with `"paged_kv: model has recurrent state; paged KV is not supported"`, quantised, sealed, or sparse KV refuse with `"--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV"`, and KV spilling is refused before pool allocation ([KV contract](fp-contract/kvcache.md#hybrid-recurrent-paging)).
 The LFM2 ShortConv path through the shared block machinery has its own
 [paged serving contract](FP_CONTRACT_LFM2.md#1-architecture).
 
