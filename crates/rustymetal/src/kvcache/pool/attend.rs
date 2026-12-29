@@ -42,6 +42,14 @@ fn paged_scratch_allowance(
 }
 
 impl PagedKvPool {
+    /// All live sealed pages retain their GPU cells and V-width flags through attention.
+    pub(crate) fn has_full_sealed_gpu_backing(&self) -> bool { self.full_sealed_gpu_backing }
+
+    #[cfg(test)]
+    pub(crate) fn set_full_sealed_gpu_backing_for_test(&mut self, backed: bool) {
+        self.full_sealed_gpu_backing = backed;
+    }
+
     /// Single-sequence paged attention with explicit [`ExecMode`] (guards T1 TQ4 flash decode on
     /// `ExecMode::Fast`).
     #[allow(clippy::too_many_arguments)]

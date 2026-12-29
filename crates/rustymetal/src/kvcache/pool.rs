@@ -187,6 +187,7 @@ pub struct PagedKvPool {
     k_pool: Vec<KvPlane>,
     v_pool: Vec<KvPlane>,
     sealed: Option<SealedPool>,
+    full_sealed_gpu_backing: bool,
 }
 
 impl PagedKvPool {
@@ -227,12 +228,12 @@ impl PagedKvPool {
             }
             let sealed = Some(SealedPool::new(layers, num_blocks, hkv, head_dim, widths)?);
             return Ok(Self { layers, hkv, head_dim, block_size, dtype, device, quant, geom, alloc,
-                k_pool: Vec::new(), v_pool: Vec::new(), sealed });
+                k_pool: Vec::new(), v_pool: Vec::new(), sealed, full_sealed_gpu_backing: true });
         }
         let (k_pool, v_pool) = super::tq4::alloc_paged_planes(
             layers, num_blocks, hkv, block_size, head_dim, dtype, device, quant, tq4_protect_boundaries,
         )?;
-        Ok(PagedKvPool { layers, hkv, head_dim, block_size, dtype, device, quant, geom, alloc, k_pool, v_pool, sealed: None })
+        Ok(PagedKvPool { layers, hkv, head_dim, block_size, dtype, device, quant, geom, alloc, k_pool, v_pool, sealed: None, full_sealed_gpu_backing: false })
     }
 
     /// Check that `model` and `cfg` are eligible for [`PagedKvPool`] (uniform full-causal GQA,

@@ -8,8 +8,8 @@ use reference::ops::{add, mul, sub};
 use reference::rng::Rng;
 use rustymetal::Error;
 use rustymetal::kvcache::lru_dual::{
-    DEFAULT_BETA, DEFAULT_ETA, DEFAULT_KAPPA, DEFAULT_PI_INIT, DELTA_PI_MAX, DualLruConfig,
-    LayerDualLru, PI_MAX, PagePinTable, max_safe_lambda, scale_free_z,
+    DEFAULT_BETA, DEFAULT_COLD_ADMISSION_CAP, DEFAULT_ETA, DEFAULT_KAPPA, DEFAULT_PI_INIT,
+    DELTA_PI_MAX, DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, max_safe_lambda, scale_free_z,
 };
 
 #[test]
@@ -93,7 +93,7 @@ fn kv_spill_multihead_5sigma_needle_recall_and_no_pi_lockout() {
         }
     }
 
-    // Symmetric step clamp + uncapped M_union for next_pi when cold_faults > gpu_pages.
+    // The cap bounds price feedback while the uncapped union remains observable.
     let lru_clamp = LayerDualLru::new(
         0,
         DualLruConfig { gpu_pages: 4, kappa: 2, beta: DEFAULT_BETA, eta: DEFAULT_ETA, pi_max: PI_MAX, deterministic: true },
@@ -107,11 +107,13 @@ fn kv_spill_multihead_5sigma_needle_recall_and_no_pi_lockout() {
     assert_eq!(dec.misses, 16, "misses must record uncapped physical union M_union");
     assert_eq!(dec.cold_faults.len(), 4, "admitted cold_faults must cap to gpu_pages");
     assert!(dec.deferred_prefetch.is_empty(), "no deferred budget remains when cold_faults == gpu_pages");
-    let expected_raw = mul(DEFAULT_ETA, sub(16.0, 2.0));
+    let modeled_cold = add(4.0, 0.25);
+    let expected_raw = mul(DEFAULT_ETA, sub(modeled_cold, 2.0));
     let cap = mul(DEFAULT_ETA, 2.0).max(DELTA_PI_MAX);
     let expected_pi = add(0.0, expected_raw.clamp(-cap, cap)).clamp(0.0, PI_MAX);
+    assert_eq!(dec.lambda_used.to_bits(), 0x3e19_999a);
     assert_eq!(dec.next_pi.to_bits(), expected_pi.to_bits());
-    assert_eq!(dec.next_pi.to_bits(), 2.0f32.to_bits(), "step-1 burst must clamp at +DELTA_PI_MAX = 2.0");
+    assert_eq!(dec.next_pi.to_bits(), 0x3f10_0000);
 
     // Verify negative clamp symmetry with large eta/kappa (cap = max(eta * kappa, DELTA_PI_MAX)).
     let mut lru_decay = LayerDualLru::new(
@@ -378,18 +380,20 @@ fn isotropic_scores(rng: &mut Rng, dim: usize, pages: usize) -> Vec<f32> {
 }
 
 #[test]
-fn kv_spill_warm_start_pi_init_kills_step1_storm_and_preserves_needles() -> rustymetal::Result<()> {
+fn kv_spill_zero_price_capped_step1_preserves_attention_needles() -> rustymetal::Result<()> {
     let (pages, capacity, top_k) = (239, 60, 32);
     let page_ids: Vec<u32> = (0..pages as u32).collect();
     let cfg = DualLruConfig {
         gpu_pages: capacity,
         ..DualLruConfig::default()
     };
-    let mut warm = LayerDualLru::new(0, cfg, PagePinTable::default());
+    let mut cold = LayerDualLru::new(0, cfg, PagePinTable::default());
     for &pid in &page_ids[..capacity] {
-        warm.insert_resident(pid);
+        cold.insert_resident(pid);
     }
-    let cold = warm.clone().try_with_pi_init(0.0)?;
+    let warm = cold.clone().try_with_pi_init(1.75)?;
+    let slice3 = cold.clone().try_with_pi_init(2.0)?;
+    let mut needles = 0;
     for dim in [64, 80, 128, 256, 512] {
         for hkv in [1, 4, 8] {
             let mut rng = Rng::new(5050 + (dim * 17 + hkv) as u64);
@@ -398,21 +402,27 @@ fn kv_spill_warm_start_pi_init_kills_step1_storm_and_preserves_needles() -> rust
                 .collect();
             let refs: Vec<_> = scores.iter().map(Vec::as_slice).collect();
             let warm_step = warm.select_step_multihead(&page_ids, &refs, top_k)?;
-            assert_eq!(
-                warm_step.lambda_used.to_bits(),
-                add(DEFAULT_BETA, DEFAULT_PI_INIT).to_bits()
-            );
+            assert_eq!(warm_step.lambda_used.to_bits(), 0x3ff3_3333);
+            let max_faults = if dim == 128 && hkv == 8 { 11 } else { 14 };
             assert!(
-                warm_step.cold_faults.len() <= 10,
-                "d={dim}, hkv={hkv}: warm faults {}",
-                warm_step.cold_faults.len()
+                warm_step.misses <= max_faults,
+                "d={dim}, hkv={hkv}: warm misses {}",
+                warm_step.misses
             );
+            let slice3_step = slice3.select_step_multihead(&page_ids, &refs, top_k)?;
+            assert!(
+                slice3_step.misses <= 10,
+                "d={dim}, hkv={hkv}: Slice 3 control misses {}",
+                slice3_step.misses
+            );
+            let cold_step = cold.select_step_multihead(&page_ids, &refs, top_k)?;
+            assert_eq!(cold_step.lambda_used.to_bits(), 0x3e19_999a);
+            assert_eq!(cold_step.cold_faults.len(), (cold_step.misses as usize).min(5));
             if hkv == 8 {
-                let cold_step = cold.select_step_multihead(&page_ids, &refs, top_k)?;
                 assert!(
-                    cold_step.cold_faults.len() > 50,
-                    "d={dim}: cold-start faults {}",
-                    cold_step.cold_faults.len()
+                    cold_step.misses > 50,
+                    "d={dim}: cold-start misses {}",
+                    cold_step.misses
                 );
             }
             for head in 0..hkv {
@@ -421,16 +431,72 @@ fn kv_spill_warm_start_pi_init_kills_step1_storm_and_preserves_needles() -> rust
                 for sigma in [3.5, 5.0] {
                     scores[head][needle] = sigma;
                     let refs: Vec<_> = scores.iter().map(Vec::as_slice).collect();
-                    let decision = warm.select_step_multihead(&page_ids, &refs, top_k)?;
+                    let decision = cold.select_step_multihead(&page_ids, &refs, top_k)?;
                     assert!(
-                        decision.cold_faults.contains(&(needle as u32)),
+                        decision.selected.contains(&(needle as u32)),
                         "d={dim}, hkv={hkv}, head={head}: missed +{sigma} sigma needle"
                     );
+                    needles += 1;
                 }
                 scores[head][needle] = original;
             }
         }
     }
+    assert_eq!(needles, 130);
+    Ok(())
+}
+
+#[test]
+fn kv_spill_warm_start_admits_near_cutoff_cold_page() -> rustymetal::Result<()> {
+    let cfg = DualLruConfig {
+        gpu_pages: 5,
+        kappa: 2,
+        ..DualLruConfig::default()
+    };
+    let pages = [0, 1, 2, 3, 4, 5];
+    let scores = [0.0, 0.0, 2.0, 3.0, 4.0, 1.0];
+    let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
+    lru.insert_resident(0);
+    lru.insert_resident(1);
+
+    // Packed GPU candidates use d=64: z=2 and z=1 correspond to agree=41 and 37.
+    let old_packed = [(41 << 16) | 2, (37 << 16) | 5];
+    let new_packed = [(37 << 16) | 5, u32::MAX];
+    for (route, selected, packed, faults) in [
+        (
+            lru.clone().try_with_pi_init(2.0)?,
+            [0, 1, 3, 4],
+            old_packed,
+            &[4, 3][..],
+        ),
+        (
+            lru.clone().try_with_pi_init(1.75)?,
+            [1, 2, 3, 4],
+            new_packed,
+            &[4, 3, 2][..],
+        ),
+        (lru, [2, 3, 4, 5], [u32::MAX; 2], &[5, 4, 3, 2][..]),
+    ] {
+        let cpu = route.select_step(&pages, &scores, 4)?;
+        let gpu = route.decision_from_gpu(&pages, 1, &selected, &packed)?;
+        assert_eq!(cpu.selected, selected);
+        assert_eq!(cpu.cold_faults, faults);
+        assert_eq!(cpu.misses as usize, faults.len());
+        assert!(cpu.deferred_prefetch.is_empty());
+        assert_eq!(cpu, gpu);
+        assert_eq!(cpu.lambda_used.to_bits(), gpu.lambda_used.to_bits());
+        assert_eq!(cpu.next_pi.to_bits(), gpu.next_pi.to_bits());
+    }
+
+    // With one deferred slot available at the old price, page 2 is eligible.
+    let mut old = LayerDualLru::new(0, DualLruConfig { kappa: 3, ..cfg }, PagePinTable::default())
+        .try_with_pi_init(2.0)?;
+    old.insert_resident(0);
+    old.insert_resident(1);
+    let cpu = old.select_step(&pages, &scores, 4)?;
+    let gpu = old.decision_from_gpu(&pages, 1, &[0, 1, 3, 4], &old_packed)?;
+    assert_eq!(cpu.deferred_prefetch, [2]);
+    assert_eq!(gpu.deferred_prefetch, cpu.deferred_prefetch);
     Ok(())
 }
 
@@ -441,15 +507,16 @@ fn kv_spill_deferred_budget_caps_total_page_ins_without_pi_ratchet() -> rustymet
         ..DualLruConfig::default()
     };
     let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
+    lru.set_pi(1.75);
     let pages = [0, 1, 2, 3, 4, 5, 6, 7];
     for &pid in &pages[..3] {
         lru.insert_resident(pid);
     }
     for (faults, deferred, next_pi) in [
-        (0, &[7, 6][..], 1.5f32),
-        (1, &[7][..], 1.75),
-        (2, &[][..], 2.0),
-        (3, &[][..], 2.25),
+        (0, &[7, 6][..], 1.25f32),
+        (1, &[7][..], 1.5),
+        (2, &[][..], 1.75),
+        (3, &[][..], 2.0),
     ] {
         let mut scores = [0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0];
         scores[3..3 + faults].fill(4.0);
@@ -531,11 +598,13 @@ fn kv_spill_deferred_budget_caps_total_page_ins_without_pi_ratchet() -> rustymet
 
 #[test]
 fn kv_spill_try_with_pi_init_fail_closed_validation() -> rustymetal::Result<()> {
-    assert_eq!(DEFAULT_PI_INIT.to_bits(), 0x4000_0000);
+    assert_eq!(DEFAULT_PI_INIT.to_bits(), 0x0000_0000);
+    assert_eq!(DEFAULT_COLD_ADMISSION_CAP, 5);
     let cfg = DualLruConfig::default();
     let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
     assert_eq!(lru.pi().to_bits(), DEFAULT_PI_INIT.to_bits());
-    lru.set_pi(0.0);
+    assert_eq!(lru.lambda().to_bits(), 0x3e19_999a);
+    lru.set_pi(2.0);
     lru.reset_pi();
     assert_eq!(lru.pi().to_bits(), DEFAULT_PI_INIT.to_bits());
 
@@ -559,13 +628,120 @@ fn kv_spill_try_with_pi_init_fail_closed_validation() -> rustymetal::Result<()> 
         custom.reset_pi();
         assert_eq!(custom.pi().to_bits(), price.to_bits());
     }
-    for pi_max in [0.0f32, 1.25] {
+    for pi_max in [0.0f32, 1.5] {
         let mut clamped =
             LayerDualLru::new(0, DualLruConfig { pi_max, ..cfg }, PagePinTable::default());
-        assert_eq!(clamped.pi().to_bits(), pi_max.to_bits());
-        clamped.set_pi(0.0);
+        assert_eq!(clamped.pi().to_bits(), 0x0000_0000);
+        clamped.set_pi(2.0);
         clamped.reset_pi();
-        assert_eq!(clamped.pi().to_bits(), pi_max.to_bits());
+        assert_eq!(clamped.pi().to_bits(), 0x0000_0000);
     }
+    Ok(())
+}
+
+#[test]
+fn kv_spill_zero_price_feedback_uses_capped_admissions() -> rustymetal::Result<()> {
+    let lru = LayerDualLru::new(0, DualLruConfig::default(), PagePinTable::default());
+    let pages: Vec<u32> = (0..11).collect();
+    for (misses, bits) in [
+        (0usize, 0x0000_0000u32),
+        (1, 0x0000_0000),
+        (2, 0x0000_0000),
+        (3, 0x3e80_0000),
+        (4, 0x3f00_0000),
+        (5, 0x3f40_0000),
+        (6, 0x3f50_0000),
+        (11, 0x3f50_0000),
+    ] {
+        let mut scores = vec![0.0f32; pages.len()];
+        scores[..misses].fill(4.0);
+        let cpu = lru.select_step(&pages, &scores, misses)?;
+        let gpu = lru.decision_from_gpu(&pages, 1, &pages[..misses], &[])?;
+        assert_eq!(cpu, gpu, "misses={misses}");
+        assert_eq!(gpu.misses as usize, misses);
+        assert_eq!(gpu.cold_faults.len(), misses.min(DEFAULT_COLD_ADMISSION_CAP));
+        assert_eq!(cpu.lambda_used.to_bits(), 0x3e19_999a, "misses={misses}");
+        assert_eq!(gpu.lambda_used.to_bits(), 0x3e19_999a, "misses={misses}");
+        assert_eq!(cpu.next_pi.to_bits(), bits, "misses={misses}");
+        assert_eq!(gpu.next_pi.to_bits(), bits, "misses={misses}");
+    }
+    // Nonempty all-resident route uses the update, while empty route leaves pi unchanged.
+    let mut resident = lru.clone().try_with_pi_init(1.0)?;
+    resident.insert_resident(0);
+    let cpu_res = resident.select_step(&pages, &[4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1)?;
+    let gpu_res = resident.decision_from_gpu(&pages, 1, &[0], &[])?;
+    assert_eq!(cpu_res, gpu_res);
+    assert_eq!(gpu_res.misses, 0);
+    assert_eq!(gpu_res.lambda_used.to_bits(), add(DEFAULT_BETA, 1.0).to_bits());
+    assert_eq!(gpu_res.next_pi.to_bits(), 0x3f00_0000);
+    let empty_gpu = resident.decision_from_gpu(&pages, 1, &[], &[])?;
+    assert_eq!(empty_gpu.lambda_used.to_bits(), add(DEFAULT_BETA, 1.0).to_bits());
+    assert_eq!(empty_gpu.next_pi.to_bits(), 0x3f80_0000);
+    Ok(())
+}
+
+#[test]
+fn kv_spill_cold_admission_cap_preserves_selection_and_vote_order() -> rustymetal::Result<()> {
+    let pages = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    let selected = [0, 1, 2, 3, 4, 5, 0, 1, 2, 6, 7, 8];
+    let head0 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    let head1 = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    for (gpu_pages, kappa, faults, expected_pi_bits) in [
+        (60, 2, &[2, 1, 8, 7, 6][..], 0x3f50_0000u32),
+        (3, 2, &[2, 1, 8][..], 0x3ea0_0000u32),
+        (60, 7, &[2, 1, 8, 7, 6, 5, 4][..], 0x3d80_0000u32),
+        (6, 7, &[2, 1, 8, 7, 6, 5][..], 0x0000_0000u32),
+    ] {
+        let cfg = DualLruConfig { gpu_pages, kappa, ..DualLruConfig::default() };
+        let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
+        lru.insert_resident(0);
+        let cpu = lru.select_step_multihead(&pages, &[&head0, &head1], 6)?;
+        let gpu = lru.decision_from_gpu(&pages, 2, &selected, &[(50 << 16) | 3, u32::MAX])?;
+        assert_eq!(cpu, gpu);
+        assert_eq!(gpu.selected, pages);
+        assert_eq!(gpu.selected_votes, [2, 2, 2, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(gpu.cold_faults, faults);
+        assert_eq!(gpu.misses, 8);
+        assert!(gpu.deferred_prefetch.is_empty());
+        assert_eq!(cpu.lambda_used.to_bits(), 0x3e19_999a);
+        assert_eq!(gpu.lambda_used.to_bits(), cpu.lambda_used.to_bits());
+        assert_eq!(cpu.next_pi.to_bits(), expected_pi_bits);
+        assert_eq!(gpu.next_pi.to_bits(), expected_pi_bits);
+        // Only the successful upload is eligible, even if a capped-out page appears in the commit list.
+        lru.commit_step_barrier(&pages, &gpu, &[2, 3]);
+        assert_eq!(lru.resident_pages(), &[0, 2]);
+    }
+    // Verify decay uses the modeled count (N + 0.25 < kappa) when U > N at positive pi.
+    let cfg = DualLruConfig { gpu_pages: 6, kappa: 7, ..DualLruConfig::default() };
+    let mut decay = LayerDualLru::new(0, cfg, PagePinTable::default()).try_with_pi_init(1.0)?;
+    decay.insert_resident(0);
+    let cpu = decay.select_step_multihead(&pages, &[&head0, &head1], 6)?;
+    let gpu = decay.decision_from_gpu(&pages, 2, &selected, &[(50 << 16) | 3, u32::MAX])?;
+    assert_eq!(cpu, gpu);
+    assert_eq!(gpu.misses, 8);
+    assert_eq!(gpu.cold_faults, &[2, 1, 8, 7, 6, 5][..]);
+    assert_eq!(cpu.lambda_used.to_bits(), add(DEFAULT_BETA, 1.0).to_bits());
+    assert_eq!(gpu.lambda_used.to_bits(), cpu.lambda_used.to_bits());
+    assert_eq!(cpu.next_pi.to_bits(), 0x3f50_0000);
+    assert_eq!(gpu.next_pi.to_bits(), 0x3f50_0000);
+    Ok(())
+}
+
+#[test]
+fn kv_spill_admission_deduplicates_physical_aliases_and_logical_votes() -> rustymetal::Result<()> {
+    let pages = [10, 11, 11, 12, 13, 13];
+    let cfg = DualLruConfig { kappa: 3, ..DualLruConfig::default() };
+    let mut lru = LayerDualLru::new(0, cfg, PagePinTable::default());
+    lru.insert_resident(10);
+    let selected = [0, 1, 1, 2, 0, 1, 3, 3];
+    let pack = |logical: u32| (50 << 16) | logical;
+    let decision = lru.decision_from_gpu(&pages, 2, &selected, &[pack(2), pack(4), pack(5), pack(3)])?;
+    assert_eq!(decision.selected, [0, 1, 2, 3]);
+    assert_eq!(decision.selected_votes, [2, 2, 1, 1]);
+    assert_eq!(decision.cold_faults, [11, 12]);
+    assert_eq!(decision.misses, 2);
+    assert_eq!(decision.deferred_prefetch, [13]);
+    lru.commit_step_barrier(&pages, &decision, &[12]);
+    assert_eq!(lru.resident_pages(), &[10, 12]);
     Ok(())
 }

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT_KAPPA: usize = 2;
 pub const DEFAULT_BETA: f32 = 0.15;
 pub const DEFAULT_ETA: f32 = 0.25;
-pub const DEFAULT_PI_INIT: f32 = 2.0;
+pub const DEFAULT_PI_INIT: f32 = 0.0;
+pub const DEFAULT_COLD_ADMISSION_CAP: usize = 5;
 pub const PI_MAX: f32 = 3.5;
 pub const DELTA_PI_MAX: f32 = 2.0;
 pub const PAGE_FLAG_V_WIDTH_2B: u32 = 1;
@@ -76,6 +77,7 @@ pub struct DualStepDecision {
     pub selected_votes: Vec<u32>,
     pub cold_faults: Vec<u32>,
     pub deferred_prefetch: Vec<u32>,
+    /// Uncapped distinct cold pages selected across all heads.
     pub misses: u32,
     pub next_pi: f32,
     pub lambda_used: f32,
@@ -279,7 +281,7 @@ impl LayerDualLru {
                 }
             }
         }
-        let next_pi = self.next_pi(misses);
+        let next_pi = self.next_pi(misses, cold_faults.len());
         Ok(DualStepDecision { selected, selected_votes, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
     }
 
@@ -365,7 +367,7 @@ impl LayerDualLru {
                 }
             }
         }
-        let next_pi = self.next_pi(misses);
+        let next_pi = self.next_pi(misses, cold_faults.len());
         Ok(DualStepDecision { selected, selected_votes, cold_faults, deferred_prefetch, misses, next_pi, lambda_used: lambda })
     }
 
@@ -373,8 +375,10 @@ impl LayerDualLru {
         self.cfg.kappa.saturating_sub(cold_faults).min(self.cfg.gpu_pages.saturating_sub(cold_faults))
     }
 
-    fn next_pi(&self, misses: u32) -> f32 {
-        let raw_delta = mul(self.cfg.eta, sub(misses as f32, self.cfg.kappa as f32));
+    fn next_pi(&self, misses: u32, admitted_cold: usize) -> f32 {
+        let surcharge = if (misses as usize) > admitted_cold { 0.25f32 } else { 0.0f32 };
+        let modeled_cold = add(admitted_cold as f32, surcharge);
+        let raw_delta = mul(self.cfg.eta, sub(modeled_cold, self.cfg.kappa as f32));
         let cap = mul(self.cfg.eta, self.cfg.kappa as f32).max(DELTA_PI_MAX);
         add(self.pi, raw_delta.clamp(-cap, cap)).clamp(0.0, self.cfg.pi_max)
     }
@@ -402,12 +406,13 @@ impl LayerDualLru {
             .map(|(&pid, &(votes, logical))| (votes, logical, pid))
             .collect();
         cold_ranked.sort_unstable_by_key(|&(votes, logical, _)| std::cmp::Reverse((votes, logical)));
-        cold_ranked.truncate(self.cfg.gpu_pages);
+        let admission_cap = self.cfg.gpu_pages.min(self.cfg.kappa.max(DEFAULT_COLD_ADMISSION_CAP));
+        cold_ranked.truncate(admission_cap);
         let cold_faults = cold_ranked.into_iter().map(|(_, _, pid)| pid).collect();
         SelectedCold { selected, selected_votes, cold_faults, misses, cold_map }
     }
 
-    /// Commit `R_{t+1,l} = LRU_C(R_{t,l} U B_{t,l} U P_{t,l})` and `pi_{t+1,l}` at the step barrier.
+    /// Touch selected residents and successfully uploaded admissions before eviction, then update `pi`.
     pub fn commit_step_barrier(
         &mut self, page_ids: &[u32], decision: &DualStepDecision, committed_prefetch: &[u32],
     ) -> Vec<u32> {

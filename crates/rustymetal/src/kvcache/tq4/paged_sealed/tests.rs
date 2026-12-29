@@ -5,9 +5,11 @@ use crate::kvcache::{KvCache, KvCacheConfig, KvPlane, KvQuant, PagedKvPool, Page
 use super::seal_tx::{RawLayer, SealedPool, zeros};
 use crate::kvcache::tq4::dyadic::moments::{DyadicSummaryNode, Moments};
 use crate::kvcache::tq4::dyadic::routing::walsh;
+use super::dyadic_state::SparseParams;
 use kernels::Context;
 use kernels::metal::{MTLSize, xor_popcount};
 use reference::rng::Rng;
+use reference::tq4::CodeWidth;
 
 const WIDTHS: [usize; 5] = [64, 80, 128, 256, 512];
 const ROUTE: &str = "t1_tq4_paged_dyadic_route";
@@ -25,6 +27,23 @@ fn append(pool: &mut PagedKvPool, seq: &mut PagedSeq, q: &Array, k: &Array, v: &
     let out = tx.write_and_attend_layer(0, &[SlotQkv { q, k, v }], 0.125, AttnImpl::Exact, ExecMode::Fast)?;
     tx.commit_with_roots(&[&out[0]])?;
     Ok(out[0].clone())
+}
+
+fn sparse_v4_pool(dim: usize, pages: usize, config: crate::kvcache::DyadicSparseConfig) -> Result<SealedPool> {
+    let mut pool = SealedPool::new(1, pages, 1, dim, (CodeWidth::Four, CodeWidth::Four))?;
+    pool.set_sparse(SparseParams { config, amp: 1.0, rotary: 0,
+        rope: Array::from_indices(&vec![0; 2 * dim], &[2 * dim], Device::Gpu)?,
+        mask: Array::from_indices(&[0; 16], &[16], Device::Gpu)? })?;
+    Ok(pool)
+}
+
+fn prefill_sparse_pool(pool: &mut SealedPool, table: &[u32], qkv: SlotQkv<'_>, pre: &(Array, Array), scale: f32) -> Result<RawLayer> {
+    let (mut raw, fresh) = pool.write(0, &RawLayer::default(), table, 0, qkv, Some(pre), Dtype::F16)?;
+    let out = pool.attend(0, &mut raw, fresh.as_ref(), table, 0, qkv.q, Some(&pre.0), scale, false, None)?;
+    assert!(raw.forest.is_none(), "prefill must not build a forest");
+    let roots: Vec<_> = std::iter::once(&out).chain(pool.arrays()).chain(raw.arrays()).collect();
+    crate::eval(&roots)?;
+    Ok(raw)
 }
 
 #[test]
@@ -150,28 +169,14 @@ fn paged_sealed_sparse_matches_contiguous_with_same_selected_page() -> Result<()
     let mut oracle = DyadicLayerState::try_new(cfg, 0, 1, DyadicRope::try_new(d, Vec::new(), false)?)?;
     let expected = oracle.try_decode_metal(contiguous.planes(0).ok_or_else(|| crate::Error::Internal("missing oracle KV".into()))?,
         &q, (count - 1) as u32, 0.125, ExecMode::Fast)?;
-    let width = reference::tq4::CodeWidth::Four;
-    let mut pool = SealedPool::new(1, 5, 1, d, (width, width))?;
-    pool.set_sparse(super::dyadic_state::SparseParams {
-        config: cfg,
-        amp: 1.0,
-        rotary: 0,
-        rope: Array::from_indices(&vec![0; 2 * d], &[2 * d], Device::Gpu)?,
-        mask: Array::from_indices(&[0; 16], &[16], Device::Gpu)?,
-    })?;
+    let mut pool = sparse_v4_pool(d, 5, cfg)?;
     let table = [3, 0, 2, 1];
     let seed = count - 1;
     let raw_k = k.try_slice(2, 0, seed)?;
     let raw_v = v.try_slice(2, 0, seed)?;
     let prefill_q = q.try_broadcast_to(&[1, 1, seed, d])?;
-    let pre = (prefill_q.clone(), raw_k.clone());
-    let (mut raw, fresh) = pool.write(0, &RawLayer::default(), &table, 0,
-        SlotQkv { q: &prefill_q, k: &raw_k, v: &raw_v }, Some(&pre), Dtype::F16)?;
-    let prefill = pool.attend(0, &mut raw, fresh.as_ref(), &table, 0, &prefill_q, Some(&pre.0), 0.125, false, None)?;
-    let mut roots = vec![&prefill];
-    roots.extend(pool.arrays());
-    roots.extend(raw.arrays());
-    crate::eval(&roots)?;
+    let raw = prefill_sparse_pool(&mut pool, &table,
+        SlotQkv { q: &prefill_q, k: &raw_k, v: &raw_v }, &(prefill_q.clone(), raw_k.clone()), 0.125)?;
     let raw_k = k.try_slice(2, seed, count)?;
     let raw_v = v.try_slice(2, seed, count)?;
     let pre = (q.clone(), raw_k.clone());
@@ -432,23 +437,22 @@ fn paged_forest_folds_physical_headers_and_preserves_mass_after_selection() -> R
 }
 
 #[test]
-fn paged_dyadic_router_pipelines_do_not_spill_and_fit_threadgroup_memory() -> Result<()> {
+fn paged_sealed_pipelines_do_not_spill_and_fit_threadgroup_memory() -> Result<()> {
     let ctx = Context::new()?;
     let lib = ctx.compile_domain_for(ROUTE)?;
-    let names = [ROUTE.to_owned(), SCORE.to_owned(), FOLD.to_owned()].into_iter().chain(WIDTHS.into_iter().flat_map(|dim| {
-        ["f32", "f16", "bf16"].map(|dt| format!("t1_tq4_paged_dyadic_sign_d{dim}_{dt}"))
-    }));
-    let mut spills = Vec::new();
-    for name in names {
-        let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
-        if flags.register_spill || flags.thread_invariant_register_spill {
-            spills.push((name.clone(), flags));
-        }
-        let pso = ctx.pipeline(&name)?;
+    let names = [ROUTE, SCORE, FOLD, "t1_tq4_paged_dyadic_header"].map(str::to_owned).into_iter()
+        .chain(WIDTHS.into_iter().flat_map(|dim| ["f32", "f16", "bf16"].map(|dt| format!("t1_tq4_paged_dyadic_sign_d{dim}_{dt}"))))
+        .chain(["attend", "sparse"].into_iter().flat_map(|family| [64, 128, 256, 512].into_iter().flat_map(move |dim|
+            ["f16", "bf16", "f32_kvf16", "f32_kvbf16"].map(|dt| format!("t1_tq4_paged_sealed_{family}_d{dim}_{dt}")))));
+    let names: Vec<_> = names.collect();
+    assert_eq!(names.len(), 51);
+    for name in &names {
+        let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(name)?)?;
+        assert!(!flags.register_spill && !flags.thread_invariant_register_spill, "{name} spilled: {flags:?}");
+        let pso = ctx.pipeline(name)?;
         assert!(pso.static_threadgroup_memory_length() <= 16 * 1024, "{name} SRAM");
         assert!(pso.max_total_threads_per_threadgroup() >= 128, "{name} threads");
     }
-    assert!(spills.is_empty(), "{spills:?}");
     Ok(())
 }
 
@@ -520,14 +524,8 @@ fn paged_sparse_yarn_summary_matches_direct_remaining_rows() -> Result<()> {
                 // the three pages the shader must recover by downdating.
                 mask: Array::from_indices(&[u32::MAX; 16], &[16], Device::Gpu)?,
             })?;
-            let pref = (prefill_q.clone(), pre_keys.clone());
-            let (mut raw, fresh) = pool.write(0, &RawLayer::default(), &table, 0,
-                SlotQkv { q: &prefill_q, k: &keys, v: &v }, Some(&pref), Dtype::F16)?;
-            let _ = pool.attend(0, &mut raw, fresh.as_ref(), &table, 0, &prefill_q, Some(&pref.0), scale, false, None)?;
-            assert!(raw.forest.is_none(), "prefill must not build a forest");
-            let mut roots: Vec<_> = pool.arrays().collect();
-            roots.extend(raw.arrays());
-            crate::eval(&roots)?;
+            let raw = prefill_sparse_pool(&mut pool, &table,
+                SlotQkv { q: &prefill_q, k: &keys, v: &v }, &(prefill_q.clone(), pre_keys.clone()), scale)?;
             let pre = (q.clone(), zero.clone());
             let (mut next, fresh) = pool.write(0, &raw, &table, offset, SlotQkv { q: &q, k: &zero, v: &zero }, Some(&pre), Dtype::F16)?;
             let got = pool.attend(0, &mut next, fresh.as_ref(), &table, offset, &q, Some(&pre.0), scale, false, None)?.to_vec()?;
@@ -593,13 +591,13 @@ fn paged_raw_tail_donates_only_with_exclusive_ownership() -> Result<()> {
 
 #[test]
 fn paged_dyadic_metal_lru_route_matches_cpu_and_emits_deferred_prefetch() -> Result<()> {
-    use super::lru_dual::{DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, scale_free_z};
+    use super::lru_dual::{DEFAULT_COLD_ADMISSION_CAP, DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, scale_free_z};
     let ctx = Context::new()?;
     let score = ctx.pipeline(SCORE)?;
     let route_pipeline = ctx.pipeline(ROUTE)?;
     let mut rng = Rng::new(777);
     let (gqa, blocks, k, kappa) = (2usize, 128usize, 16usize, 2usize);
-    let mut saw_deferred = false;
+    let (mut saw_deferred, mut saw_multihead_cap) = (false, false);
     for heads in [1usize, 4, 8] {
         for dim in WIDTHS {
             let words = dim.div_ceil(32);
@@ -633,7 +631,7 @@ fn paged_dyadic_metal_lru_route_matches_cpu_and_emits_deferred_prefetch() -> Res
             let out_def = ctx.buffer(&vec![u32::MAX; heads * kappa])?;
             let params = [dim, blocks, k, gqa, heads, kappa, 3, 0].map(|n| n as u32);
             let pbytes: Vec<u8> = params.into_iter().flat_map(u32::to_ne_bytes).collect();
-            for pi_val in [0.0f32, 0.5, 2.0, PI_MAX] {
+            for pi_val in [0.0f32, 0.5, 1.75, 2.0, PI_MAX] {
                 lru.set_pi(pi_val);
                 let cpu_dec = lru.select_step_multihead(&page_ids, &z_refs, k)?;
                 if heads == 1 {
@@ -672,29 +670,65 @@ fn paged_dyadic_metal_lru_route_matches_cpu_and_emits_deferred_prefetch() -> Res
                 assert_eq!(gpu_dec, cpu_dec, "LRU Metal vs CPU mismatch at hkv={heads}, d={dim}, pi={pi_val}");
                 assert_eq!(gpu_dec.next_pi.to_bits(), cpu_dec.next_pi.to_bits());
                 assert_eq!(gpu_dec.lambda_used.to_bits(), cpu_dec.lambda_used.to_bits());
+                assert_eq!(gpu_dec.cold_faults.len(), (gpu_dec.misses as usize).min(DEFAULT_COLD_ADMISSION_CAP));
+                if heads > 1 && gpu_dec.misses as usize > DEFAULT_COLD_ADMISSION_CAP {
+                    saw_multihead_cap = true;
+                }
                 if !gpu_dec.deferred_prefetch.is_empty() { saw_deferred = true; }
             }
         }
     }
     assert!(saw_deferred, "expected non-empty packed deferred_prefetch across multi-head sweep");
+    assert!(saw_multihead_cap, "expected a binding cold admission cap on a multi-head route");
     Ok(())
 }
 
 #[test]
-fn paged_sealed_v_width_2b_page_flag_decodes_without_spills() -> Result<()> {
+fn paged_sparse_attends_capped_out_cold_page_with_native_v4() -> Result<()> {
+    use super::lru_dual::{DualLruConfig, LayerDualLru, PagePinTable};
+    use super::ops::SpillRouteArg;
+    use crate::kvcache::DyadicSparseConfig;
+    let (d, seed, top_k, kappa) = (64, 511, 6, 2);
+    let table = [0, 1, 2, 3, 4, 5, 6, 7];
+    let mut pool = sparse_v4_pool(d, table.len(), DyadicSparseConfig::new(top_k))?;
+    // Equal pre-RoPE scores select pages 1..=6. Page 1 has zero mean V but nonzero exact attention.
+    let mut values = vec![0.0f32; seed * d];
+    let page = &mut values[80 * d..144 * d];
+    page[..32 * d].fill(1.0);
+    page[32 * d..].fill(-1.0);
+    let pre = zeros([1, 1, seed, d], Dtype::F16)?;
+    let values = Array::from_slice(&values, &[1, 1, seed, d], Device::Gpu)?.try_astype(Dtype::F16)?;
+    let raw = prefill_sparse_pool(&mut pool, &table,
+        SlotQkv { q: &pre, k: &values, v: &values }, &(pre.clone(), pre.clone()), 0.125)?;
+    let mut lru = LayerDualLru::new(0, DualLruConfig { gpu_pages: 8, ..DualLruConfig::default() }, PagePinTable::default());
+    let zero = zeros([1, 1, 1, d], Dtype::F16)?;
+    let q = Array::from_slice(&[1.0; 64], &[1, 1, 1, d], Device::Gpu)?.try_astype(Dtype::F16)?;
+    let (mut next, fresh) = pool.write(0, &raw, &table, seed, SlotQkv { q: &q, k: &zero, v: &zero },
+        Some(&(zero.clone(), zero.clone())), Dtype::F16)?;
+    let bitmap = Array::from_indices(&[0], &[1], Device::Gpu)?;
+    let lambda = Array::from_slice(&[lru.lambda()], &[1], Device::Gpu)?;
+    let selected = Array::from_indices(&[u32::MAX; 6], &[1, top_k], Device::Gpu)?;
+    let deferred = Array::from_indices(&[u32::MAX; 2], &[1, kappa], Device::Gpu)?;
+    let route = SpillRouteArg { residency_bitmap: &bitmap, lambda_per_layer: &lambda, kappa,
+        selected_out: selected.clone(), deferred_out: deferred.clone() };
+    let out = pool.attend(0, &mut next, fresh.as_ref(), &table, seed, &q, Some(&zero), 0.125, false, Some(route))?;
+    let uncapped = pool.attend(0, &mut next, fresh.as_ref(), &table, seed, &q, Some(&zero), 0.125, false, None)?;
+    let expected = uncapped.to_bits()?;
+    assert_eq!(out.to_bits()?, expected);
+    assert!(expected.iter().all(|&bits| (0x3800..0x7c00).contains(&bits)));
+    let decision = lru.decision_from_gpu(&table[..7], 1, &selected.to_bits()?, &deferred.to_bits()?)?;
+    assert_eq!(decision.selected, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(decision.cold_faults, [6, 5, 4, 3, 2]);
+    assert!(decision.deferred_prefetch.is_empty());
+    lru.commit_step_barrier(&table[..7], &decision, &[]);
+    assert!(lru.resident_pages().is_empty());
+    assert_eq!(pool.extract_page(0, table[1])?.v_width, CodeWidth::Four);
+    Ok(())
+}
+
+#[test]
+fn paged_sealed_v_width_2b_page_flag_decodes_at_zero_ulp() -> Result<()> {
     use reference::fp::CANONICAL_NAN_F16;
-    use reference::tq4::CodeWidth;
-    let ctx = Context::new()?;
-    let lib = ctx.compile_domain_for("t1_tq4_paged_sealed_attend_d64_f16")?;
-    for family in ["attend", "sparse"] {
-        for d in [64usize, 128, 256, 512] {
-            for dt in ["f16", "bf16", "f32_kvf16", "f32_kvbf16"] {
-                let name = format!("t1_tq4_paged_sealed_{family}_d{d}_{dt}");
-                let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
-                assert!(!flags.register_spill && !flags.thread_invariant_register_spill, "{name} spilled: {flags:?}");
-            }
-        }
-    }
     let mut rng = Rng::new(4242);
     let q_init = rng_rows(&mut rng, 1, 80, 64, Dtype::F16)?;
     let k_init = rng_rows(&mut rng, 1, 80, 64, Dtype::F16)?;

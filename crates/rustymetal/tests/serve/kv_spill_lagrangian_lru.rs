@@ -9,7 +9,7 @@ use reference::fp::{CANONICAL_NAN_F16, f16_to_f32, f32_to_f16};
 use reference::ops::{add, div, mul};
 use reference::rng::Rng;
 use reference::tq4::{BLOCK, CodeWidth, QS_WORDS_PER_BLOCK, encode_block, lut_c, sign_mask};
-use rustymetal::kvcache::lru_dual::{DEFAULT_BETA, DEFAULT_ETA, DEFAULT_KAPPA, DEFAULT_PI_INIT, DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, SeqDualLru, scale_free_z};
+use rustymetal::kvcache::lru_dual::{DEFAULT_BETA, DEFAULT_ETA, DEFAULT_KAPPA, DualLruConfig, LayerDualLru, PI_MAX, PagePinTable, SeqDualLru, scale_free_z};
 use rustymetal::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant, PagedKvPool, SlotQkv};
 use rustymetal::serve::spill_arena::{KvSpillConfig, RequestSpillState, SealedPagePayload, SpillArena, SpillTelemetry, transcode_v4_to_v2};
 use rustymetal::serve::{ServeConfig, serve_with_listener};
@@ -45,9 +45,10 @@ fn gpu_rand_f16(rng: &mut Rng, shape: &[usize]) -> Array {
 }
 
 fn run_128_step_gpu_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<Vec<u32>>, Vec<u32>, Vec<Vec<u32>>) {
+    let capacity = 8;
     let cfg = KvSpillConfig {
         spill_dir: Some(dir.to_path_buf()),
-        gpu_pages: Some(4),
+        gpu_pages: Some(capacity),
         kappa: DEFAULT_KAPPA,
         deterministic: true,
         transcode_v2b: true,
@@ -55,11 +56,11 @@ fn run_128_step_gpu_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<Vec<u32
     };
     let arena = SpillArena::new(&cfg).unwrap();
     arena.set_test_jitter_us(jitter_us);
-    let lru_cfg = DualLruConfig { gpu_pages: 4, kappa: DEFAULT_KAPPA, beta: DEFAULT_BETA, eta: DEFAULT_ETA, pi_max: PI_MAX, deterministic: true };
+    let lru_cfg = DualLruConfig { gpu_pages: capacity, kappa: DEFAULT_KAPPA, beta: DEFAULT_BETA, eta: DEFAULT_ETA, pi_max: PI_MAX, deterministic: true };
     let mut seq_lru = SeqDualLru::new(1, lru_cfg).unwrap();
     let mut rng = Rng::new(2026);
-    // 16 sealed pages (16 + 16*64 = 1040 tokens) on real GPU SealedTq4 pool, C_gpu = 4 pages.
     let mut pool = PagedKvPool::new_with_config(1, 24, 1, 64, 64, Dtype::F16, Device::Gpu, Some(KvQuant::SealedTq4), false).unwrap();
+    pool.set_on_block_free(arena.invalidation_hook());
     let mut seq = pool.new_seq();
     let pre_q = gpu_rand_f16(&mut rng, &[1, 1, 1040, 64]);
     let pre_k = gpu_rand_f16(&mut rng, &[1, 1, 1040, 64]);
@@ -84,8 +85,8 @@ fn run_128_step_gpu_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<Vec<u32
     let mut previous = None;
     for step in 0..128u64 {
         if let Some(dec) = previous.take() {
-            // Step barrier: fault-in staged transcoded 2b pages into GPU SealedPool + spill evicted pages.
             let staged_pref = arena.await_step_barrier(step - 1);
+            assert!(staged_pref.iter().all(|p| pool.block_generation(p.page_id) == p.generation));
             let uploads: Vec<_> = staged_pref.iter().map(|p| (p.layer, p.page_id, p.v_width, p.payload.as_slice())).collect();
             assert_eq!(pool.upload_sealed_pages(&uploads).unwrap(), vec![true; uploads.len()]);
             let pref_ids: Vec<_> = staged_pref.iter().map(|p| p.page_id).collect();
@@ -98,14 +99,17 @@ fn run_128_step_gpu_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<Vec<u32
                 }
             }
         }
-        let topic = ((step / 43) * 5) as usize % 12;
+        let topic = ((step / 43) * 5) as usize % 9;
         let z_scores: Vec<f32> = (0..16).map(|b| {
-            let dist = if (topic..topic + 4).contains(&b) { 8 + (b % 3) as u32 } else { 26 + ((b + step as usize) % 7) as u32 };
+            let dist = if (topic..topic + 8).contains(&b) { 8 + (b % 3) as u32 } else { 26 + ((b + step as usize) % 7) as u32 };
             scale_free_z(64, dist)
         }).collect();
-        let dec = seq_lru.layer(0).unwrap().select_step(&page_ids, &z_scores, 4).unwrap();
+        let dec = seq_lru.layer(0).unwrap().select_step(&page_ids, &z_scores, 8).unwrap();
+        if step == 0 {
+            assert_eq!((dec.misses, dec.cold_faults.len()), (8, 5), "the initial topic must bind the cap");
+        }
         let reqs: Vec<_> = dec.cold_faults.iter().chain(&dec.deferred_prefetch).map(|&pid| (0usize, pid, pool.block_generation(pid))).collect();
-        // Real GPU paged-sealed attention step on forked 1-token query.
+        assert!(reqs.len() <= 5);
         let q1 = gpu_rand_f16(&mut rng, &[1, 1, 1, 64]);
         let k1 = gpu_rand_f16(&mut rng, &[1, 1, 1, 64]);
         let v1 = gpu_rand_f16(&mut rng, &[1, 1, 1, 64]);
@@ -124,6 +128,13 @@ fn run_128_step_gpu_trace(jitter_us: u64, dir: &std::path::Path) -> (Vec<Vec<u32
         pi_bits.push(seq_lru.layer(0).unwrap().pi().to_bits());
         res_hist.push(seq_lru.layer(0).unwrap().resident_pages().to_vec());
     }
+    drop(seq);
+    assert!(arena.await_step_barrier(127).is_empty(), "stale uploads after release");
+    assert!(page_ids.iter().all(|&pid| !seq_lru.pins().is_pinned(0, pid)));
+    assert_eq!(arena.live_bytes(), 0);
+    assert_eq!(arena.slab_count(), 0);
+    drop(arena);
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
     (attn_bits, pi_bits, res_hist)
 }
 
@@ -133,6 +144,7 @@ fn kv_spill_determinism_0ulp_under_3ms_jitter_128_steps() {
     let dir_b = TmpPath::dir("kv-spill-det-b", "slabs");
     let (logits_0, pi_0, res_0) = run_128_step_gpu_trace(0, &dir_a);
     let (logits_j, pi_j, res_j) = run_128_step_gpu_trace(3000, &dir_b);
+    assert_eq!(pi_0.first().copied(), Some(0x0000_0000));
     assert_eq!(logits_0, logits_j, "GPU paged-sealed attention outputs diverged under 0..3 ms synthetic jitter");
     assert_eq!(pi_0, pi_j, "pi trajectory diverged under 0..3 ms synthetic jitter");
     assert_eq!(res_0, res_j, "residency set R diverged under 0..3 ms synthetic jitter");
@@ -703,7 +715,7 @@ fn kv_spill_truncate_stateless_resets_pi() {
     let mut rt = rustymetal::serve::spill_arena::PagedSpillRuntime::new(1, 2, KvSpillConfig::default()).unwrap();
     for layer in 0..2 {
         let lru = rt.slots[0].layer_mut(layer).unwrap();
-        assert_eq!(lru.pi().to_bits(), DEFAULT_PI_INIT.to_bits());
+        assert_eq!(lru.pi().to_bits(), 0x0000_0000);
         lru.insert_resident(5);
         lru.insert_resident(7);
         lru.set_pi(12.0);
@@ -711,7 +723,7 @@ fn kv_spill_truncate_stateless_resets_pi() {
     rt.truncate_stateless(0, &[5]);
     for layer in 0..2 {
         let lru = rt.slots[0].layer(layer).unwrap();
-        assert_eq!(lru.pi().to_bits(), DEFAULT_PI_INIT.to_bits());
+        assert_eq!(lru.pi().to_bits(), 0x0000_0000);
         assert_eq!(lru.resident_pages(), &[5]);
     }
 }

@@ -50,6 +50,13 @@ fn read_route(array: &Array, into: &mut [u32]) -> Result<()> {
     Ok(())
 }
 
+fn ensure_capped_spill_backing(full_backing: bool) -> Result<()> {
+    if !full_backing {
+        return Err(Error::Internal("capped KV spill admissions require full sealed GPU backing".into()));
+    }
+    Ok(())
+}
+
 /// Join each participating slot's previous step before building its next routing inputs.
 pub(crate) fn build_spill_routes(
     paged: &mut PagedEngineState,
@@ -60,11 +67,15 @@ pub(crate) fn build_spill_routes(
     top_k: usize,
 ) -> Result<Option<Vec<Vec<Option<PagedSpillRouteLayer>>>>> {
     let Some(rt) = paged.spill.as_mut() else { return Ok(None) };
+    let capped_routing = top_k > 0 && paged.pool.has_sparse_metadata();
+    if capped_routing {
+        ensure_capped_spill_backing(paged.pool.has_full_sealed_gpu_backing())?;
+    }
     for (&id, &bypass) in slot_ids.iter().zip(bypass_sparse) {
         if bypass { rt.cancel_slot_prefetch(id); }
         else { commit_prefetch(&mut paged.pool, rt, id)?; }
     }
-    if top_k == 0 || !paged.pool.has_sparse_metadata() {
+    if !capped_routing {
         return Ok(None);
     }
     let layers = paged.pool.layers();
@@ -285,5 +296,38 @@ pub(in crate::serve) fn commit_paged_spill_step(
         }
         sched.metrics.record_kv_spill_event();
         sched.metrics.record_kv_spill_pages(page_ins, page_outs, transcoded, live_bytes as u64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kvcache::{DyadicSparseConfig, KvCacheConfig, KvQuant};
+    use crate::{Dtype, ExecMode};
+
+    #[test]
+    fn spill_routes_reject_missing_full_backing_before_encoding() -> Result<()> {
+        let mut model = crate::serve::disk_cache::tests::tiny_gqa_model_64();
+        model.device = Device::Gpu;
+        model.exec_mode = ExecMode::Fast;
+        let cfg = KvCacheConfig {
+            quant: Some(KvQuant::SealedTq4),
+            store_dtype: Some(Dtype::BF16),
+            dyadic_sparse: Some(DyadicSparseConfig::new(1)),
+            ..KvCacheConfig::default()
+        };
+        let spill = crate::serve::spill_arena::KvSpillConfig { gpu_pages: Some(8), ..Default::default() };
+        let mut paged = PagedEngineState::new(&model, cfg, 1, 512, Some(8), None, &spill)?;
+        assert!(paged.pool.has_sparse_metadata());
+        assert!(paged.pool.has_full_sealed_gpu_backing());
+        paged.pool.set_full_sealed_gpu_backing_for_test(false);
+        assert!(matches!(build_spill_routes(&mut paged, &[0], &[145], &[1], &[false], 1),
+            Err(Error::Internal(message)) if message == "capped KV spill admissions require full sealed GPU backing"));
+        assert!(build_spill_routes(&mut paged, &[0], &[145], &[1], &[false], 0)?.is_none());
+        assert!(paged.spill.as_ref().is_some_and(|rt| rt.scratch[0].routes.is_empty()));
+
+        paged.pool.set_full_sealed_gpu_backing_for_test(true);
+        assert!(build_spill_routes(&mut paged, &[0], &[145], &[1], &[false], 1)?.is_some());
+        Ok(())
     }
 }
