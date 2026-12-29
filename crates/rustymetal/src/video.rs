@@ -1,19 +1,24 @@
-//! Bounded, single-stream Motion JPEG AVI 1.0 input.
+//! Bounded Motion JPEG AVI 1.0 and GIF animation input.
 
 mod avi;
 mod file;
+mod gif;
 pub(crate) mod lease;
 
 use crate::image::{RgbImage, jpeg};
 use crate::{Error, Result};
 
 pub use file::{
-    FrameInput, StillFrame, probe_frame_input, probe_frame_input_with_encoded, read_regular_file_capped,
+    FrameInput, StillFrame, probe_frame_input, probe_frame_input_with_encoded,
+    read_regular_file_capped,
 };
+
+pub(crate) use gif::is_animated_gif;
 
 pub(crate) const MAX_ENCODED: usize = 16_777_216;
 pub(crate) const ENCODED_SIZE_ERROR: &str = "video: encoded size exceeds 16777216 bytes";
-pub(crate) const UNSUPPORTED_FORMAT_ERROR: &str = "video: expected AVI with one baseline MJPEG stream";
+pub(crate) const UNSUPPORTED_FORMAT_ERROR: &str =
+    "video: expected AVI with one baseline MJPEG stream or GIF animation";
 const MAX_SAMPLE: usize = 4_194_304;
 const MAX_FRAMES: usize = 32;
 const MAX_EDGE: usize = 2048;
@@ -23,7 +28,7 @@ const MAX_CHUNKS: usize = 1024;
 const MAX_PREPARATION: usize = 67_108_864;
 
 fn unsupported() -> Error {
-    Error::Unsupported(UNSUPPORTED_FORMAT_ERROR.into())
+    Error::Unsupported("video: expected AVI with one baseline MJPEG stream".into())
 }
 
 fn malformed() -> Error {
@@ -41,9 +46,9 @@ fn limit(value: usize, max: usize, message: &str) -> Result<()> {
     Ok(())
 }
 
-/// A borrowed AVI with all frame headers and preparation limits checked.
+#[doc(hidden)]
 #[derive(Debug)]
-pub struct EncodedVideo<'a> {
+pub struct Avi<'a> {
     encoded_bytes: usize,
     dimensions: (u32, u32),
     samples: [&'a [u8]; MAX_FRAMES],
@@ -51,8 +56,22 @@ pub struct EncodedVideo<'a> {
     decode_peak: usize,
 }
 
+impl<'a> Avi<'a> {
+    pub(crate) fn samples(&self) -> &[&'a [u8]] {
+        &self.samples[..self.count]
+    }
+}
+
+/// Borrowed encoded video with all frames and preparation limits checked.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // Inline metadata keeps both parsers allocation-free.
+pub enum EncodedVideo<'a> {
+    Avi(Avi<'a>),
+    Gif(gif::Gif<'a>),
+}
+
 impl<'a> EncodedVideo<'a> {
-    /// Check the container and all sample headers without allocating image buffers.
+    /// Check the container and all frame data without allocating image buffers.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
         Self::parse_with_storage(bytes, bytes.len())
     }
@@ -65,55 +84,94 @@ impl<'a> EncodedVideo<'a> {
 
     fn parse_with_storage(bytes: &'a [u8], encoded_bytes: usize) -> Result<Self> {
         limit(bytes.len(), MAX_ENCODED, ENCODED_SIZE_ERROR)?;
-        let mut clip = avi::parse(bytes)?;
-        clip.encoded_bytes = encoded_bytes;
-        let mut decode_peak = 0;
-        for sample in clip.samples() {
-            decode_peak = decode_peak.max(jpeg::baseline_scratch(sample, clip.dimensions)?);
-        }
-        clip.decode_peak = decode_peak;
+        let clip = if matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a")) {
+            Self::Gif(gif::parse(bytes, encoded_bytes)?)
+        } else if bytes.starts_with(b"RIFF") && matches!(bytes.get(8..12), Some(b"AVI " | b"AVIX"))
+        {
+            let mut avi = avi::parse(bytes)?;
+            avi.encoded_bytes = encoded_bytes;
+            let mut decode_peak = 0;
+            for sample in avi.samples() {
+                decode_peak = decode_peak.max(jpeg::baseline_scratch(sample, avi.dimensions)?);
+            }
+            avi.decode_peak = decode_peak;
+            Self::Avi(avi)
+        } else {
+            return Err(Error::Unsupported(UNSUPPORTED_FORMAT_ERROR.into()));
+        };
         clip.check_preparation(0, 0)?;
-        for sample in clip.samples() {
-            jpeg::validate_baseline(sample, clip.dimensions)?;
+        match &clip {
+            Self::Avi(avi) => {
+                for sample in avi.samples() {
+                    jpeg::validate_baseline(sample, avi.dimensions)?;
+                }
+            }
+            Self::Gif(gif) => gif.validate()?,
         }
         Ok(clip)
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
-        self.dimensions
+        match self {
+            Self::Avi(avi) => avi.dimensions,
+            Self::Gif(gif) => gif.dimensions(),
+        }
     }
 
     pub fn frame_count(&self) -> usize {
-        self.count
-    }
-
-    pub(crate) fn samples(&self) -> &[&'a [u8]] {
-        &self.samples[..self.count]
+        match self {
+            Self::Avi(avi) => avi.count,
+            Self::Gif(gif) => gif.frame_count(),
+        }
     }
 
     /// Decode and visit one prevalidated RGB frame at a time in file order.
     /// The visitor owns each frame it receives. Its allocations are outside the decoder budget.
     pub fn visit_frames(&self, mut f: impl FnMut(usize, RgbImage) -> Result<()>) -> Result<()> {
-        for (i, sample) in self.samples().iter().enumerate() {
-            f(i, jpeg::decode_baseline(sample, self.dimensions)?)?;
+        match self {
+            Self::Avi(avi) => {
+                for (i, sample) in avi.samples().iter().enumerate() {
+                    f(i, jpeg::decode_baseline(sample, avi.dimensions)?)?;
+                }
+                Ok(())
+            }
+            Self::Gif(gif) => gif.visit_frames(f),
         }
-        Ok(())
+    }
+
+    fn encoded_bytes(&self) -> usize {
+        match self {
+            Self::Avi(avi) => avi.encoded_bytes,
+            Self::Gif(gif) => gif.encoded_bytes,
+        }
+    }
+
+    fn decode_peak(&self) -> usize {
+        match self {
+            Self::Avi(avi) => avi.decode_peak,
+            Self::Gif(gif) => gif.decode_peak(),
+        }
     }
 
     pub(crate) fn remaining_preparation_bytes(&self) -> usize {
-        MAX_PREPARATION - self.encoded_bytes
+        MAX_PREPARATION - self.encoded_bytes()
     }
 
     pub(crate) fn check_preparation(&self, retained: usize, preprocess_peak: usize) -> Result<()> {
+        let decode_retained = match self {
+            Self::Avi(_) => 0,
+            Self::Gif(gif) => gif.decode_retained(),
+        };
         let live = retained
-            .checked_add(self.decode_peak.max(preprocess_peak))
+            .checked_add(decode_retained)
+            .and_then(|n| n.checked_add(self.decode_peak().max(preprocess_peak)))
             .ok_or_else(preparation_error)?;
         self.check_live_buffers(live)
     }
 
     pub(crate) fn check_live_buffers(&self, extra: usize) -> Result<()> {
         let peak = self
-            .encoded_bytes
+            .encoded_bytes()
             .checked_add(extra)
             .ok_or_else(preparation_error)?;
         if peak > MAX_PREPARATION {

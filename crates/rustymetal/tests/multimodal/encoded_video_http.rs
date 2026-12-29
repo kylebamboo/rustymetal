@@ -1,4 +1,4 @@
-//! Inline AVI requests through the single-model, router, and encoder HTTP servers.
+//! Inline AVI and GIF animation requests through the single-model, router, and encoder HTTP servers.
 
 use super::audio_encoder::build_tiny_eurobert;
 use super::audio_fixture::{
@@ -21,6 +21,9 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+
+mod gif_anim;
+mod gif_fixture;
 
 const ALIAS: &str = "tiny-video";
 const VIDEO_ONLY: &str =
@@ -294,6 +297,9 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
     let ollama = format!(r#"{{"prompt":"hello","images":["{bare}"]}}"#);
     let completion = format!(r#"{{"prompt":"hello","input_video":"{uri}"}}"#);
     let ollama_embed = format!(r#"{{"input":{{"video_frames":["{uri}"]}}}}"#);
+    let gif = b64_bytes(&gif_fixture::gif(3, 2, 2));
+    let gif_video = format!(r#"{{"input":{{"video_frames":["data:image/gif;base64,{gif}"]}}}}"#);
+    let gif_wrong_mime = format!(r#"{{"prompt":"hello","images":["data:video/gif;base64,{gif}"]}}"#);
     let mut normal = serve_config(false);
     normal.jinja = false;
     let single = Server::start(causal(Device::Cpu, Some(&projector)), normal);
@@ -308,6 +314,9 @@ fn encoded_video_http_generation_refusals_preserve_text_and_error_precedence() {
             ("/api/generate", &ollama),
             ("/v1/completions", &completion),
             ("/api/embed", &ollama_embed),
+            ("/api/embed", &gif_video),
+            ("/api/embeddings", &gif_video),
+            ("/api/generate", &gif_wrong_mime),
         ] {
             check_refusal(addr, path, body, 400, VIDEO_ONLY);
         }

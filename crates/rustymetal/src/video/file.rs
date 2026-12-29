@@ -1,6 +1,6 @@
 use super::*;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -55,7 +55,7 @@ fn read(mut file: impl Read, len: u64, prefix: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Read an AVI candidate from a regular file, with an inclusive 16 MiB ceiling.
+/// Read an encoded video candidate from a regular file, with an inclusive 16 MiB ceiling.
 pub fn read_regular_file_capped(path: &Path) -> Result<Vec<u8>> {
     let (file, len) = open(path)?;
     read(file, len, &[])
@@ -102,7 +102,7 @@ pub fn probe_frame_input(path: &Path) -> Result<FrameInput> {
 }
 
 /// Classify a local frame-list entry, rejecting encoded video immediately after the 16-byte
-/// prefix check when `allow_encoded` is false (multi-entry `--video-frames`).
+/// prefix check or GIF block probe when `allow_encoded` is false (multi-entry `--video-frames`).
 #[doc(hidden)]
 pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Result<FrameInput> {
     let avi_name = path
@@ -133,8 +133,9 @@ pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Resul
         }
     })?;
     let p = &prefix[..n];
+    let format = crate::image::detect(p);
     let still = matches!(
-        crate::image::detect(p),
+        format,
         crate::image::Format::Jpeg
             | crate::image::Format::Png
             | crate::image::Format::Gif
@@ -149,10 +150,12 @@ pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Resul
         || p.starts_with(b"\x00\x00\x00\x01")
         || p.starts_with(b"\x00\x00\x01")
         || p.starts_with(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11");
-    if video && !still {
+    let animated = format == crate::image::Format::Gif && probe_gif(&mut file, len, p)?;
+    if animated || (video && !still) {
         if !allow_encoded {
             return Err(Error::InvalidArgument(
-                "video: encoded video cannot be combined with additional --video-frames entries".into(),
+                "video: encoded video cannot be combined with additional --video-frames entries"
+                    .into(),
             ));
         }
         return read(file, len, p).map(FrameInput::Encoded);
@@ -164,6 +167,42 @@ pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Resul
         prefix,
         prefix_len: n,
     }))
+}
+
+fn probe_gif(file: &mut File, len: u64, prefix: &[u8]) -> Result<bool> {
+    let start = prefix.len() as u64;
+    let mut rest = file.take(len - start);
+    let mut chunk = [0; 8192];
+    let (mut offset, mut size) = (0, 0);
+    let mut failed = false;
+    let bytes = std::iter::from_fn(|| {
+        if offset == size {
+            size = loop {
+                match rest.read(&mut chunk) {
+                    Ok(size) => break size,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        failed = true;
+                        return None;
+                    }
+                }
+            };
+            offset = 0;
+        }
+        if size == 0 {
+            return None;
+        }
+        let byte = chunk[offset];
+        offset += 1;
+        Some(byte)
+    });
+    let animated = is_animated_gif(prefix.iter().copied().chain(bytes));
+    if failed {
+        return Err(unreadable());
+    }
+    file.seek(SeekFrom::Start(start))
+        .map_err(|_| unreadable())?;
+    Ok(animated)
 }
 
 #[cfg(test)]

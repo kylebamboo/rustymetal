@@ -469,9 +469,10 @@ Streamed calls are emitted when a call closes: OpenAI `/v1/chat/completions` coa
 ## Multimodal embeddings
 
 `POST /v1/embeddings` (also `/embeddings`, plus `POST /api/embed` on the standalone
-bidirectional encoder server) accepts text, token IDs, images, ordered
-video frame images, bounded single-stream Motion JPEG AVI 1.0 clips, and WAV audio. Attach the projector for each modality with
-`--mmproj`. Compatible standard causal stacks and BERT-family encoders such as
+bidirectional encoder server) accepts text, token IDs, images, ordered video frame
+images, bounded single-stream Motion JPEG AVI 1.0 clips, GIF animations, and WAV audio.
+Attach the projector for each modality with `--mmproj`.
+Compatible standard causal stacks and BERT-family encoders such as
 EuroBERT can use the `qwen3vl_merger` vision and `qwen2.5o` Whisper audio projectors.
 Attachment checks projector width and tokenizer markers. Audio HTTP input is supported on
 `/v1/embeddings`, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`
@@ -507,26 +508,44 @@ in its own `content` object or nested array for a batch. Typed text parts accept
 
 Each image or still frame requires an image base64 data URI. Each video needs at least
 one frame. An animated WebP entry in `video_frames` expands to its composited frames
-in file order. A `video_frames` entry may also be a `data:video/x-msvideo;base64,...`
-URI string or `{"url": "..."}` object holding a single-stream AVI 1.0 clip with one
-baseline Motion JPEG stream (at most one encoded video clip per request). A request
-can contain at most 16 standalone images and 32 images plus expanded video frames in
-total. Standalone animated WebP images use the first composited frame.
+in file order. A `video_frames` entry may also be a URI string or `{"url": "..."}`
+object containing a `data:video/x-msvideo;base64,...` URI for a single-stream AVI 1.0
+clip with baseline Motion JPEG, or a `data:image/gif;base64,...` URI for an animated GIF.
+Two reachable GIF image descriptors select the strict GIF decoder. It expands the
+animation into composited canvases in file order. An animated GIF must be the sole
+entry in its `video_frames` part. AVI can appear alongside still frames in its part.
+The request can contain one encoded clip across both formats, up to 16 standalone
+images, and up to 32 images plus expanded video frames in total. Standalone animated
+WebP and GIF images use their first frame. Single-frame GIFs in `video_frames` use
+the still-image path.
 
-Encoded AVI clips enforce a 16 MiB decoded size limit (checked from the base64 length
+Encoded clips enforce a 16 MiB decoded size limit (checked from the base64 length
 before decoding), 4 MiB per sample, 2048 pixels per edge, 2,097,152 pixels per frame,
-1024 RIFF chunks, and 64 MiB of live preparation memory per clip. When a request carries
-an AVI clip, the combined visual total across all standalone images, image/WebP frames,
-and AVI frames is capped at 32 frames and 8,388,608 total pixels before pixel decode.
+and 64 MiB of live preparation memory per clip. AVI allows up to 1024 RIFF chunks.
+GIF allows up to 1024 blocks and 131,072 sub-blocks. The preparation limit accounts
+for the live GIF canvas and any disposal snapshot. When a request carries an encoded
+clip, the combined visual total across all standalone images, image/WebP frames, and
+clip frames is capped at 32 frames and 8,388,608 total pixels before pixel decode.
 Active HTTP video preparation shares a process-wide 256 MiB pool (`64 MiB` per clip,
-up to 4 concurrent clips), returning HTTP 429 `rate_limit_error`
-(`"server video preparation budget is full"`) when full and releasing the lease when
-the prepared frames are dropped. The server checks expanded context bounds and encoder
-batch limits before decoding AVI pixels, and decodes the full clip before reserving
+up to 4 concurrent clips). The server acquires a lease before allocating the decoded
+file buffer and releases it when the prepared frames are dropped. When the pool is
+full, the response is HTTP 429 `rate_limit_error` (`"server video preparation budget is full"`)
+with `Retry-After: 1`. The server checks expanded context bounds and encoder batch
+limits before decoding pixels and decodes the full clip before reserving
 `MediaStore` handles or preparing sibling parts so corrupt trailing frames do not leak
-handles. Other encoded video formats inside `video_frames` return HTTP 400
-(`"video: expected AVI with one baseline MJPEG stream"`), and `input_video` / `video_url`
-fields or encoded video in image slots on embedding endpoints return HTTP 400
+handles.
+
+Unrecognized encoded video containers in `video_frames` return HTTP 400
+(`"video: expected AVI with one baseline MJPEG stream or GIF animation"`). Unsupported
+AVI streams retain `"video: expected AVI with one baseline MJPEG stream"`. Animated GIF
+under another image MIME or the AVI MIME returns HTTP 400
+(`"video: animated GIF must use data:image/gif;base64,... URI"`). `data:video/gif`
+is refused. An animated GIF sharing its part with another entry returns HTTP 400
+(`"video: encoded video must be the only entry in its video_frames part"`). Multiple
+encoded clips in a request return HTTP 400
+(`"at most one encoded video clip is supported per request"`).
+`input_video` / `video_url` fields or encoded video in image slots on
+embedding endpoints return HTTP 400
 (`"encoded video input is supported only in video_frames on embedding endpoints"`).
 Non-embedding handlers that reach the structured-video check — causal single-model and
 router chat, completions, responses, messages, token-count, rerank, and Ollama routes

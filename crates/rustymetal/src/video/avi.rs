@@ -124,7 +124,7 @@ fn headers(bytes: &[u8], count: &mut usize) -> Result<((u32, u32), usize)> {
     Ok((dims, frames as usize))
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<EncodedVideo<'_>> {
+pub(super) fn parse(bytes: &[u8]) -> Result<Avi<'_>> {
     if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"AVI ") {
         return Err(unsupported());
     }
@@ -195,7 +195,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<EncodedVideo<'_>> {
         MAX_TOTAL_PIXELS,
         "video: total pixels exceed 8388608",
     )?;
-    Ok(EncodedVideo {
+    Ok(Avi {
         encoded_bytes: bytes.len(),
         dimensions,
         samples,

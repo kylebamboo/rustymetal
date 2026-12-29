@@ -52,7 +52,7 @@ fn encoded_video_refusals_precede_model_load_and_keep_embed_mutexes() {
     let (_, _, err) =
         run_code(&[&base[..], &["--video-frames", container.to_str().unwrap()]].concat());
     assert!(
-        err.contains("video: expected AVI with one baseline MJPEG stream"),
+        err.contains("video: expected AVI with one baseline MJPEG stream or GIF animation"),
         "{err}"
     );
     let fifo = dir.join("readerless.avi");
@@ -68,6 +68,42 @@ fn encoded_video_refusals_precede_model_load_and_keep_embed_mutexes() {
         err.contains("video: input must be a readable regular file"),
         "{err}"
     );
+}
+
+#[test]
+fn encoded_video_gif_cli_commits_on_second_tag_and_refuses_mixed_entries() {
+    let dir = TmpPath::dir("encoded-video", "gif-refusals");
+    let still = dir.join("still.gif");
+    let clip = dir.join("clip.data");
+    let prefix =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x01\x28\0";
+    std::fs::write(&still, [prefix.as_slice(), &[0x3b, 0x2c]].concat()).unwrap();
+    std::fs::write(&clip, [prefix.as_slice(), &[0x2c]].concat()).unwrap();
+    let clip = clip.to_str().unwrap();
+    let still = still.to_str().unwrap();
+    let equals = format!("--video-frames={clip}");
+    let combined = format!("--video-frames={still},{clip}");
+    let base = ["embed", "--cpu", "--mmproj", MISSING, MISSING];
+    for (args, message) in [
+        (
+            &["--video-frames", clip][..],
+            "video: malformed GIF container",
+        ),
+        (&[equals.as_str()][..], "video: malformed GIF container"),
+        (
+            &[combined.as_str()][..],
+            "video: encoded video cannot be combined with additional --video-frames entries",
+        ),
+        (
+            &["--video-frames", clip, "--video-frames", still][..],
+            "video: encoded video cannot be combined with additional --video-frames entries",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_code(&[&base[..], args].concat());
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
 }
 
 #[test]
@@ -121,4 +157,5 @@ fn encoded_video_flag_stays_outside_generation_and_serving() {
         help.contains("--video-frames PATH[,PATH...]") && help.contains("Repeat for more paths")
     );
     assert!(help.contains("--video-frames=PATH[,PATH...]"), "{help}");
+    assert!(help.contains("MJPEG AVI or animated GIF"), "{help}");
 }

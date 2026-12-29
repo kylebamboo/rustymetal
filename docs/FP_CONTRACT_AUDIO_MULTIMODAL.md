@@ -134,18 +134,23 @@ frame order match the same samples supplied as separate JPEG files. For each
 backend in Exact mode, the final embedding matches the ordered JPEG list at
 **0 ULP** (`to_bits()`), including a one-frame clip and cold replay.
 
-HTTP admission checks the base64 decoded length (`<= 16_777_216` bytes) before
-decoding, acquires one `67_108_864`-byte slot from the process-wide `268_435_456`-byte
-`VideoPrepLease` pool (up to 4 concurrent clips; HTTP 429 `rate_limit_error` when full,
-held until the prepared span is dropped), validates the AVI container and baseline JPEG
-headers, enforces combined request caps of `<= 32` total frames and `<= 8_388_608` total
-pixels across standalone images, image/WebP frames, and AVI frames when a clip is present,
-and checks expanded sequence length and encoder batch work limits before decoding pixels.
+**HTTP admission for AVI and GIF.** The server checks the base64 decoded length
+(`<= 16_777_216` bytes) and acquires one `67_108_864`-byte slot from the process-wide
+`268_435_456`-byte `VideoPrepLease` pool before allocating the decoded file buffer.
+The pool admits up to four concurrent clips and returns HTTP 429 `rate_limit_error`
+with `Retry-After: 1` when full. The lease is held until the prepared span is dropped.
+The server validates the AVI container and baseline JPEG headers or the GIF container
+and LZW stream. With an encoded clip present, it enforces combined request caps of
+`<= 32` total frames and `<= 8_388_608` total pixels across standalone images, image/WebP
+frames, and clip frames. It checks expanded sequence length and encoder batch work limits
+before decoding pixels.
 The server decodes and resizes the entire clip before reserving `MediaStore` handles or
-preparing sibling parts so corrupt trailing entropy cannot leak handles. Other encoded
-video formats inside `video_frames` return HTTP 400
-(`"video: expected AVI with one baseline MJPEG stream"`), and `input_video` / `video_url`
-parts or video in image slots on embedding endpoints return HTTP 400
+preparing sibling parts so corrupt trailing frames cannot leak handles. Unrecognized
+encoded video containers in `video_frames` return HTTP 400
+(`"video: expected AVI with one baseline MJPEG stream or GIF animation"`). Unsupported
+AVI streams retain `"video: expected AVI with one baseline MJPEG stream"`.
+`input_video` / `video_url` parts or encoded video in image slots on embedding endpoints
+return HTTP 400
 (`"encoded video input is supported only in video_frames on embedding endpoints"`).
 Handlers that reach the structured-video refusal check — causal single-model and router
 non-embedding routes (including causal/router `/api/embed` and `/api/embeddings`) plus
@@ -156,11 +161,31 @@ generation/rerank routes (e.g. `/v1/chat/completions`), and the standalone bidir
 encoder returns its bidirectional-encoder HTTP 400 on `/v1/chat/completions` (and
 `/v1/completions`, `/completion`, `/v1/messages`) and HTTP 404 on unsupported routes such
 as `/v1/responses`.
-[AVI parser](../crates/rustymetal/src/video.rs) ·
+[Encoded video parser](../crates/rustymetal/src/video.rs) ·
 [Video lease pool](../crates/rustymetal/src/video/lease.rs) ·
 [HTTP video admission](../crates/rustymetal/src/serve/embed_parse.rs) ·
 [Route video refusal](../crates/rustymetal/src/serve/media.rs) ·
 [Encoder dispatch](../crates/rustymetal/src/serve/encoder.rs)
+
+**GIF animation.** A GIF with at least two reachable image descriptors in
+`embed --video-frames` or HTTP `video_frames` contributes one ordered vision span
+of full RGB8 logical-screen canvases in physical file order. HTTP requires
+`data:image/gif;base64,...` as the sole entry in that `video_frames` part.
+The canvas starts at the global background color or black without a global table.
+Draw each frame rectangle using its local palette when present, map interlaced rows
+in GIF pass order, and leave transparent pixels unchanged. Emit the canvas before
+disposal. Methods 0 and 1 keep it, method 2 fills the rectangle with the background, and method 3
+restores its contents from before the draw. Delays and loop counts have no effect.
+T0 canvas bytes are exact. On CPU and Metal in `ExecMode::Exact` (T2), cold replay
+with an empty projector cache matches both the initial cold GIF embedding and
+the ordered lossless PNG canvas embedding at **0 ULP** (`to_bits()`).
+Every animation frame, including frame zero, uses the domain-separated `MediaStore`
+key `sha256(b"rmx-gif-anim-frame-v1\0" || file_sha256 || (i as u32).to_le_bytes())`.
+The 64 MiB preparation check charges
+`encoded_bytes + retained + decode_retained + max(decode_peak, preprocess_peak)`.
+For a multi-frame GIF, `decode_retained` is the live RGB8 canvas plus any disposal-3
+snapshot. It is zero for AVI and a one-frame GIF.
+[GIF parser and compositor](../crates/rustymetal/src/video/gif.rs)
 
 **Vision planning and frame order.** Each image or frame sequence contributes one
 vision placeholder. The tokenizer must emit exactly one placeholder per media item

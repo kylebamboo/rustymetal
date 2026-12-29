@@ -5,6 +5,8 @@ use crate::vision::preprocess::{Filter, SizeRule};
 use crate::vision::{ProjectorKind, VisionConfig};
 use metal::test_alloc::heap_usage;
 
+mod gif;
+
 #[path = "../../tests/support/mjpeg_avi.rs"]
 pub(crate) mod fixture;
 use fixture::{avi, chunk, put_u32};
@@ -13,7 +15,7 @@ const JPEG: &[u8] = include_bytes!("../../tests/fixtures/images/x_j_3x2_0.jpg");
 
 fn error(bytes: &[u8]) -> String {
     EncodedVideo::parse(bytes)
-        .expect_err("expected AVI refusal")
+        .expect_err("expected encoded video refusal")
         .to_string()
 }
 
@@ -98,7 +100,9 @@ fn video_count_dimensions_total_and_padded_block_caps() -> Result<()> {
     let four = avi(2048, 1024, &[sample.as_slice(); 4], &[]);
     let clip = EncodedVideo::parse(&four)?;
     assert_eq!(clip.dimensions(), (2048, 1024));
-    assert!(clip.decode_peak >= 4 * MAX_FRAME_PIXELS && clip.decode_peak < 5 * MAX_FRAME_PIXELS);
+    assert!(
+        clip.decode_peak() >= 4 * MAX_FRAME_PIXELS && clip.decode_peak() < 5 * MAX_FRAME_PIXELS
+    );
     assert!(error(&avi(2049, 1, &[&sample], &[])).ends_with("frame dimensions exceed limit"));
     assert!(error(&avi(2048, 1025, &[&sample], &[])).ends_with("frame dimensions exceed limit"));
     assert!(
@@ -117,7 +121,7 @@ fn video_count_dimensions_total_and_padded_block_caps() -> Result<()> {
     let a = avi(8, 1, &[&a], &[]);
     let b = avi(9, 1, &[&b], &[]);
     assert_eq!(
-        EncodedVideo::parse(&b)?.decode_peak - EncodedVideo::parse(&a)?.decode_peak,
+        EncodedVideo::parse(&b)?.decode_peak() - EncodedVideo::parse(&a)?.decode_peak(),
         65
     );
     Ok(())
@@ -126,17 +130,19 @@ fn video_count_dimensions_total_and_padded_block_caps() -> Result<()> {
 #[test]
 fn video_malformed_avi_and_unsupported_codec_matrix() {
     for signature in [
-        b"GIF89a".as_slice(),
-        b"\x89PNG\r\n\x1a\n",
+        b"\x89PNG\r\n\x1a\n".as_slice(),
         b"\0\0\0\x20ftyp",
         b"\x1a\x45\xdf\xa3",
-        b"RIFF\0\0\0\0AVIX",
     ] {
         assert_eq!(
             error(signature),
-            "unsupported: video: expected AVI with one baseline MJPEG stream"
+            "unsupported: video: expected AVI with one baseline MJPEG stream or GIF animation"
         );
     }
+    assert_eq!(
+        error(b"RIFF\0\0\0\0AVIX"),
+        "unsupported: video: expected AVI with one baseline MJPEG stream"
+    );
     let clip = avi(3, 2, &[JPEG], &[]);
     let locate = |tag: &[u8]| {
         clip.windows(tag.len())
@@ -293,7 +299,7 @@ fn video_strict_jpeg_validates_last_sample_before_visitor_or_handles() -> Result
 fn video_preparation_boundary_and_fallible_decode() -> Result<()> {
     let bytes = avi(3, 2, &[JPEG, JPEG], &[]);
     let clip = EncodedVideo::parse(&bytes)?;
-    let slack = MAX_PREPARATION - bytes.len() - clip.decode_peak;
+    let slack = MAX_PREPARATION - bytes.len() - clip.decode_peak();
     clip.check_preparation(slack, 0)?;
     assert_eq!(
         clip.check_preparation(slack + 1, 0)
@@ -352,7 +358,7 @@ fn video_preparation_boundary_and_fallible_decode() -> Result<()> {
     });
     assert!(aborted);
     assert_eq!(usage.live_bytes, 0);
-    assert!(usage.peak_bytes <= clip.decode_peak);
+    assert!(usage.peak_bytes <= clip.decode_peak());
     Ok(())
 }
 

@@ -447,15 +447,17 @@ With media, `--image PATH` can be repeated up to 16 times and produces one embed
 per image. Animated WebP used with `--image` contributes its first composited frame.
 `--video-frames PATH[,PATH...]` and `--video-frames=PATH[,PATH...]` produce one
 embedding for the ordered sequence. Repeat the flag to add paths for still images
-or animated WebP files, or pass a single AVI 1.0 file with one baseline Motion JPEG
-stream. The CLI expands WebP canvases in file order and reads AVI samples in
-physical chunk order.
-Both inputs have a 32-frame limit. For AVI, limits also include 16 MiB encoded,
-4 MiB per sample, 2048 pixels per edge, 2,097,152 pixels per frame, 8,388,608
-pixels per clip, 1024 RIFF chunks, and 64 MiB of live host preparation buffers.
-AVI and projector metadata and the expanded prompt length are checked before weight
-mapping. The preparation budget covers the live raw and expanded prompt ID
-buffers, the retained frames, and temporary media-handle reservations.
+or animated WebP files. A single baseline Motion JPEG AVI 1.0 clip or a GIF with
+two or more frame descriptors must be the sole entry. Single-frame GIFs can be
+listed with other still images. Animated WebP and GIF supply composited canvases
+in file order. AVI samples follow physical chunk order.
+The sequence limit is 32 frames. AVI and GIF clips have additional limits of 16 MiB
+encoded, 4 MiB of encoded payload per frame, 2048 pixels per edge, 2,097,152 pixels
+per canvas, 8,388,608 pixels per clip, and 64 MiB of live host preparation buffers.
+AVI allows up to 1024 RIFF chunks. GIF allows up to 1024 blocks and 131,072 data
+sub-blocks. Clip and projector metadata and the expanded prompt length are checked
+before weight mapping. The preparation budget covers the live raw and expanded
+prompt IDs, retained frames, compositor buffers, and temporary media-handle reservations.
 `--audio PATH` can be repeated up to four times and yields one embedding per WAV clip. Choose one
 media flag per invocation. Supply no text prefix, one shared prefix, or one prefix per
 media item. Images and frames require a compatible vision projector. WAV requires a

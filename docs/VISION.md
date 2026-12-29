@@ -69,6 +69,11 @@ reference's bytes (FNV-1a hashes of the bottle's output in `tests/fixtures/image
 - **GIF** first frame: LZW, global / local palette, interlace. The canvas starts black; transparent pixels of
   the frame and pixels with an out-of-range palette index stay black. A frame outside the canvas is
   refused. Pixels outside the frame take the global background colour when its index is non-zero and valid.
+  For embedding `video_frames`, two reachable image descriptors select the strict GIF animation decoder.
+  It checks the entire GIF87a/89a container and LZW stream before raster allocation. It emits each
+  logical screen in file order with transparency, interlacing, and disposal methods 0 through 3.
+  The GIF must supply one canvas per frame and fit the encoded-video preparation budget. Delays
+  and application loop counts are ignored. [GIF canvas and embedding contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
 - **BMP**: 1/4/8-bit palette, 16/32-bit bit fields (channels widened by bit replication), 24/32-bit; RLE refused.
 - **WebP** (phase 2b, **done**): the reference result depends on the machine's `ffmpeg` (its native VP8
   decoder + swscale to rgb24); without ffmpeg the reference itself cannot decode WebP. So rustymetal's WebP is an
@@ -436,8 +441,10 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
 | 5 | **done** (e2e: §8) Gemma 4 encoder, non-causal image block, unscaled image rows; same checks. |
 
 The embedding interfaces (`embed --video-frames` and HTTP `/v1/embeddings` `video_frames`)
-accept ordered still image frames, animated WebP files, or a bounded single-stream
-baseline Motion JPEG AVI 1.0 clip. Non-embedding HTTP routes refuse encoded video inputs.
+accept ordered still image frames, animated WebP files, a bounded single-stream
+baseline Motion JPEG AVI 1.0 clip, or a GIF animation. In HTTP `video_frames`, an
+animated GIF uses `data:image/gif;base64,...` and occupies the entire part.
+Non-embedding HTTP routes refuse encoded video inputs.
 See [embedding formats](SERVE_REFERENCE.md#multimodal-embeddings)
 and the [FP contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
 Vision uses local files or inline data. The `qwen2.5o` WAV tower can share the same media store on compatible hosts. See [chat image and audio input](SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](SERVE_REFERENCE.md#multimodal-embeddings).

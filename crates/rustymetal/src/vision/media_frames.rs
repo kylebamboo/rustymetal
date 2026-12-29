@@ -2,7 +2,7 @@
 
 use super::media::{MediaStore, NO_PROJECTOR, PendingImage};
 use crate::image::{self, MAX_PIXELS, MAX_TOTAL_PIXELS};
-use crate::sha256::sha256;
+use crate::sha256::{Sha256, sha256};
 use crate::video::{EncodedVideo, preparation_error};
 use crate::{Array, Error, Result};
 
@@ -37,15 +37,30 @@ impl MediaStore {
         Ok(VideoTarget { width: tw, height: th, tokens, reserve_base })
     }
 
-    /// Decode and resize all samples before reserving any handles. Raw JPEG sample keys match
-    /// the keys produced by the standalone image path.
+    /// Decode and resize all frames before reserving any handles.
     pub fn prepare_encoded_video(&self, clip: &EncodedVideo<'_>, prompt_ids: usize) -> Result<Vec<PendingImage>> {
         let cfg = self.config().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
         let VideoTarget { width, height, tokens: n_tokens, reserve_base } = self.encoded_video_target(clip, prompt_ids)?;
         let mut staged = image::try_vec(clip.frame_count())?;
+        let keys = match clip {
+            EncodedVideo::Avi(avi) => VideoKeys::JpegSamples(avi.samples()),
+            EncodedVideo::Gif(gif) => {
+                let mut key = Sha256::new();
+                key.update(b"rmx-gif-anim-frame-v1\0");
+                key.update(&sha256(gif.bytes));
+                VideoKeys::GifPrefix(key)
+            }
+        };
         clip.visit_frames(|i, full| {
             let (image, thumbnail) = super::preprocess::prepare_at(cfg, std::borrow::Cow::Owned(full), width, height)?;
-            let key = sha256(clip.samples()[i]);
+            let key = match &keys {
+                VideoKeys::JpegSamples(samples) => sha256(samples[i]),
+                VideoKeys::GifPrefix(prefix) => {
+                    let mut hash = prefix.clone();
+                    hash.update_u32_le(i as u32);
+                    hash.finalize()
+                }
+            };
             staged.push(PendingImage { key, image, thumbnail, n_tokens, handle: 0, entry: None });
             Ok(())
         })?;
@@ -81,6 +96,11 @@ impl MediaStore {
         })?;
         Ok(frames)
     }
+}
+
+enum VideoKeys<'a> {
+    JpegSamples(&'a [&'a [u8]]),
+    GifPrefix(Sha256),
 }
 
 fn frame_key(file_key: [u8; 32], i: usize) -> [u8; 32] {

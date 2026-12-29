@@ -1,5 +1,8 @@
 //! Exercise the encoder HTTP handlers without a model or projector weights.
 
+#[path = "gif_fixture.rs"]
+mod gif_fixture;
+
 use super::*;
 use crate::serve::http_audio_exact::audio_fixture::b64_bytes;
 use crate::serve::media::VIDEO_SLOT_ERROR;
@@ -114,6 +117,14 @@ fn refusal(ctx: &ConnCtx, path: &str, body: String, code: u16, kind: &str, messa
         headers.starts_with(&format!("HTTP/1.1 {code} ")),
         "{response}"
     );
+    if code == 429 {
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("Retry-After: 1")),
+            "{response}"
+        );
+    }
     let root = crate::json::parse(json).unwrap();
     let error = root.get("error").unwrap();
     assert_eq!(
@@ -318,7 +329,7 @@ fn encoded_video_http_refusals_lease_exhaustion_and_late_entropy_without_weights
             format!(r#"{{"input":{{"video_frames":["{uri}"]}}}}"#),
             400,
             invalid,
-            "video: expected AVI with one baseline MJPEG stream",
+            "video: expected AVI with one baseline MJPEG stream or GIF animation",
         );
     }
     for (url, message) in [
@@ -439,5 +450,260 @@ fn encoded_video_http_refusals_lease_exhaustion_and_late_entropy_without_weights
         "lease exhaustion must precede base64 decoding"
     );
     drop(held);
+    assert_eq!(reserved_video_bytes(), 0);
+}
+
+fn gif_uri(bytes: &[u8]) -> String {
+    format!("data:image/gif;base64,{}", b64_bytes(bytes))
+}
+
+fn video_request(uri: &str) -> String {
+    format!(r#"{{"input":{{"video_frames":["{uri}"]}}}}"#)
+}
+
+#[test]
+fn encoded_video_gif_http_admission_mime_exclusivity_late_lzw_and_shared_lease() {
+    let _lock = LEASE_TEST_LOCK.lock().unwrap();
+    let mut ctx = context();
+    let invalid = "invalid_request_error";
+    let gif = gif_fixture::gif(512, 512, 2);
+    let base64 = b64_bytes(&gif);
+    let inline = gif_uri(&gif);
+    let mut still = gif_fixture::gif(3, 2, 1);
+    still.extend([0x2c, 0x2c]);
+    let still_uri = gif_uri(&still);
+    let avi = avi(3, 2, &[JPEG], &[]);
+    let jpg = format!("data:image/jpeg;base64,{}", b64_bytes(JPEG));
+    let avi = format!("{AVI_URI}{}", b64_bytes(&avi));
+
+    for (input, message) in [
+        (
+            video_request(&format!("data:image/png;base64,{base64}")),
+            "video: animated GIF must use data:image/gif;base64,... URI",
+        ),
+        (
+            video_request(&format!("{AVI_URI}{base64}")),
+            "video: animated GIF must use data:image/gif;base64,... URI",
+        ),
+        (
+            video_request(&format!("{AVI_URI}{}", b64_bytes(&still))),
+            "video: expected AVI with one baseline MJPEG stream or GIF animation",
+        ),
+        (
+            video_request(&format!("{inline}%")),
+            "Invalid base64 value: invalid base64 character",
+        ),
+        (
+            video_request(&format!("data:video/gif;base64,{base64}")),
+            "video: expected AVI with one baseline MJPEG stream or GIF animation",
+        ),
+        (
+            format!(
+                r#"{{"input":{{"type":"image_url","image_url":"data:video/gif;base64,{base64}"}}}}"#
+            ),
+            VIDEO_SLOT_ERROR,
+        ),
+        (
+            format!(r#"{{"input":{{"video_frames":["{inline}","{jpg}"]}}}}"#),
+            "video: encoded video must be the only entry in its video_frames part",
+        ),
+        (
+            format!(
+                r#"{{"input":[{{"type":"video_frames","frames":["{avi}"]}},{{"type":"video_frames","video_frames":["{inline}"]}}]}}"#
+            ),
+            "at most one encoded video clip is supported per request",
+        ),
+    ] {
+        refusal(&ctx, "/v1/embeddings", input, 400, invalid, message);
+    }
+    let mut truncated = gif_fixture::gif(3, 2, 1);
+    truncated.pop();
+    truncated.push(0x2c);
+    refusal(
+        &ctx,
+        "/v1/embeddings",
+        video_request(&gif_uri(&truncated)),
+        400,
+        invalid,
+        "video: malformed GIF container",
+    );
+
+    let mut late = gif.clone();
+    let payload = late.len() - 3;
+    late[payload] = 0; // Two literals and no EOI.
+    let body = format!(
+        r#"{{"input":[{{"input_image":"{jpg}"}},{{"video_frames":["{}"]}}]}}"#,
+        gif_uri(&late)
+    );
+    let (_, heap) = heap_usage_with_size(512 * 512 * 3, || {
+        refusal(
+            &ctx,
+            "/v1/embeddings",
+            body,
+            400,
+            invalid,
+            "video: malformed GIF LZW stream",
+        );
+    });
+    assert_eq!(heap.matching_allocations, 0);
+    assert_eq!(
+        ctx.vision.as_ref().unwrap().store.reserve([0; 32]).unwrap(),
+        0
+    );
+    assert_eq!(reserved_video_bytes(), 0);
+
+    ctx.max_seq = 3;
+    refusal(
+        &ctx,
+        "/v1/embeddings",
+        video_request(&gif_uri(&gif_fixture::gif(3, 2, 2))),
+        400,
+        "context_length_exceeded",
+        "invalid argument: multimodal sequence length 4 exceeds max_position_embeddings 3",
+    );
+    ctx.max_seq = 512;
+
+    let hold = |uri| {
+        let req = crate::json::parse(&video_request(uri)).unwrap();
+        parse_embed_inputs_media_with_check(
+            req.get("input"),
+            &ctx.tok,
+            ctx.max_seq,
+            true,
+            ctx.vision.as_ref(),
+            None,
+            |_| Ok(()),
+        )
+        .unwrap()
+    };
+    // Insert escaped whitespace into the borrowed GIF base64 payload.
+    let spaced = format!(
+        "data:image/gif;base64,{}\\n\\t{}",
+        &base64[..7],
+        &base64[7..]
+    );
+    let held = [hold(&spaced), hold(&avi), hold(&inline), hold(&avi)];
+    assert_eq!(reserved_video_bytes(), 268_435_456);
+    assert_eq!(hold(&still_uri)[0].spans[0].frames.len(), 1);
+    // A padded clip gives the decoded buffer a distinct size from the small
+    // allocations in the HTTP response path.
+    let mut padded = gif.clone();
+    let mut comment = vec![0x21, 0xfe];
+    for _ in 0..113 {
+        comment.push(251);
+        comment.extend([0; 251]);
+    }
+    comment.push(0);
+    padded.splice(padded.len() - 1..padded.len() - 1, comment);
+    let body = video_request(&gif_uri(&padded));
+    let (_, heap) = heap_usage_with_size(padded.len(), || {
+        refusal(
+            &ctx,
+            "/v1/embeddings",
+            body,
+            429,
+            "rate_limit_error",
+            "server video preparation budget is full",
+        );
+    });
+    assert_eq!(
+        heap.matching_allocations, 0,
+        "lease must precede the decoded byte buffer"
+    );
+    drop(held);
+    assert_eq!(reserved_video_bytes(), 0);
+    assert_eq!(hold(&inline)[0].spans[0].frames.len(), 2);
+}
+
+#[test]
+fn encoded_video_gif_http_expanded_webp_and_standalone_image_caps() {
+    let _lock = LEASE_TEST_LOCK.lock().unwrap();
+    let ctx = context();
+    let still_webp = include_bytes!("../../fixtures/images/webp/ll_photo_1x1.webp");
+    let mut anmf = vec![0; 16]; // 1x1 rectangle at the origin.
+    anmf.extend_from_slice(&still_webp[12..]);
+    let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+    webp.extend(chunk(b"VP8X", &[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    webp.extend(chunk(b"ANIM", &[0; 6]));
+    webp.extend(chunk(b"ANMF", &anmf));
+    webp.extend(chunk(b"ANMF", &anmf));
+    let riff_len = (webp.len() - 8) as u32;
+    webp[4..8].copy_from_slice(&riff_len.to_le_bytes());
+    assert_eq!(crate::image::info(&webp).unwrap().frame_count, 2);
+
+    let webp = format!("data:image/webp;base64,{}", b64_bytes(&webp));
+    let make = |frames| {
+        format!(
+            r#"{{"input":[{{"type":"video_frames","frames":["{webp}"]}},{{"type":"video_frames","frames":["{}"]}}]}}"#,
+            gif_uri(&gif_fixture::gif(3, 2, frames))
+        )
+    };
+    let exact = crate::json::parse(&make(30)).unwrap();
+    let prepared = parse_embed_inputs_media_with_check(
+        exact.get("input"),
+        &ctx.tok,
+        ctx.max_seq,
+        true,
+        ctx.vision.as_ref(),
+        None,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        prepared[0]
+            .spans
+            .iter()
+            .map(|span| span.frames.len())
+            .sum::<usize>(),
+        32
+    );
+    drop(prepared);
+    refusal(
+        &ctx,
+        "/v1/embeddings",
+        make(31),
+        400,
+        "invalid_request_error",
+        "video: frame count exceeds 32",
+    );
+
+    let image = format!(
+        r#"{{"type":"input_image","image_url":"{}"}}"#,
+        gif_uri(&gif_fixture::gif(3, 2, 2))
+    );
+    let make_images = |count| {
+        let mut parts = vec![image.clone(); count];
+        parts.push(format!(
+            r#"{{"type":"video_frames","frames":["{}"]}}"#,
+            gif_uri(&gif_fixture::gif(3, 2, 2))
+        ));
+        format!(r#"{{"input":[{}]}}"#, parts.join(","))
+    };
+    let exact = crate::json::parse(&make_images(16)).unwrap();
+    let prepared = parse_embed_inputs_media_with_check(
+        exact.get("input"),
+        &ctx.tok,
+        ctx.max_seq,
+        true,
+        ctx.vision.as_ref(),
+        None,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(prepared[0].spans.len(), 17);
+    assert!(
+        prepared[0].spans[..16]
+            .iter()
+            .all(|span| span.frames.len() == 1)
+    );
+    drop(prepared);
+    refusal(
+        &ctx,
+        "/v1/embeddings",
+        make_images(17),
+        400,
+        "invalid_request_error",
+        "17 images in one request (at most 16)",
+    );
     assert_eq!(reserved_video_bytes(), 0);
 }

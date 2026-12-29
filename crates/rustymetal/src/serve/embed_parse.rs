@@ -14,7 +14,7 @@ use crate::mmproj::Modality;
 use crate::tokenizer::{Tokenizer, base64_decoded_len, decode_base64_with_capacity};
 use crate::video::{
     ENCODED_SIZE_ERROR, EncodedVideo, MAX_ENCODED, MAX_TOTAL_PIXELS, UNSUPPORTED_FORMAT_ERROR,
-    lease::VideoPrepLease,
+    is_animated_gif, lease::VideoPrepLease,
 };
 use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR as MEDIA_NO_AUDIO, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Array, Error, Result};
@@ -93,7 +93,10 @@ pub fn image_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
     image_bytes_from_url(trimmed)
 }
 
-enum VideoFrame<'a> { Image(Vec<u8>), Avi(&'a str) }
+enum VideoFrame<'a> {
+    Image(Vec<u8>),
+    Encoded { base64: &'a str, gif: bool },
+}
 enum RawPart<'a> { Text(String), Image(Vec<u8>), Video(Vec<VideoFrame<'a>>), Audio(Vec<u8>) }
 enum MediaBlob<'a> { Image(Vec<u8>), Video(Vec<VideoFrame<'a>>), Audio(Vec<u8>) }
 
@@ -106,6 +109,29 @@ fn parse_input_audio_value(v: &Json) -> std::result::Result<Vec<u8>, HttpErr> {
     audio_bytes_from_input_audio(data, format).map_err(|e| bad(e.to_string()))
 }
 
+// The borrowed probe follows the shared base64 decoder's digit and padding rules.
+fn animated_gif_base64(input: &str) -> bool {
+    let mut digits = input.bytes()
+        .filter(|b| !matches!(b, b'=' | b'\n' | b'\r' | b' ' | b'\t'))
+        .map_while(|b| Some(match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }));
+    let (mut pending, mut bits) = (0u32, 0);
+    is_animated_gif(std::iter::from_fn(|| {
+        while bits < 8 {
+            pending = (pending << 6) | u32::from(digits.next()?);
+            bits += 6;
+        }
+        bits -= 8;
+        Some((pending >> bits) as u8)
+    }))
+}
+
 fn parse_video_frames_array(arr: &[Json]) -> std::result::Result<Vec<VideoFrame<'_>>, HttpErr> {
     if arr.is_empty() { return Err(bad("video input must contain at least 1 frame")); }
     if arr.len() > MAX_VIDEO_FRAMES {
@@ -115,10 +141,21 @@ fn parse_video_frames_array(arr: &[Json]) -> std::result::Result<Vec<VideoFrame<
         let url = extract_url_field(item)
             .ok_or_else(|| bad(format!("video_frames[{i}] must be a data: URI string or {{\"url\": ...}} object")))?;
         let url = url.trim();
-        if let Some((head, base64)) = url.split_once(',')
-            && head.eq_ignore_ascii_case("data:video/x-msvideo;base64")
-        {
-            return Ok(VideoFrame::Avi(base64));
+        if let Some((head, base64)) = url.split_once(',') {
+            let avi = head.eq_ignore_ascii_case("data:video/x-msvideo;base64");
+            let image = head.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("data:image/"));
+            if (avi || image) && animated_gif_base64(base64) {
+                if !head.eq_ignore_ascii_case("data:image/gif;base64") {
+                    return Err(bad("video: animated GIF must use data:image/gif;base64,... URI"));
+                }
+                if arr.len() != 1 {
+                    return Err(bad("video: encoded video must be the only entry in its video_frames part"));
+                }
+                return Ok(VideoFrame::Encoded { base64, gif: true });
+            }
+            if avi {
+                return Ok(VideoFrame::Encoded { base64, gif: false });
+            }
         }
         if is_encoded_video_reference(url) {
             return Err(bad(UNSUPPORTED_FORMAT_ERROR));
@@ -232,11 +269,11 @@ enum PlannedItem<'a> {
         tokens: Vec<u32>,
         span_bounds: Vec<(Modality, usize, usize)>,
         media_blobs: Vec<MediaBlob<'a>>,
-        contains_avi: bool,
+        contains_encoded: bool,
     },
 }
 
-fn missing_avi_plan() -> HttpErr { (500, "server_error", "missing planned video clip".into()) }
+fn missing_video_plan() -> HttpErr { (500, "server_error", "missing planned video clip".into()) }
 
 fn plan_parts_item<'a>(
     parts: Vec<RawPart<'a>>, tok: &Tokenizer, max_seq: usize, add_special: bool,
@@ -253,7 +290,7 @@ fn plan_parts_item<'a>(
     if has_vis && vision.is_none() { return Err(bad(NO_PROJECTOR)); }
     if has_aud && audio.is_none() { return Err(bad(NO_AUDIO_PROJECTOR)); }
     let (mut prompt, mut media_blobs, mut planned) = (String::new(), Vec::new(), Vec::new());
-    let mut contains_avi = false;
+    let mut contains_encoded = false;
     for p in parts {
         match p {
             RawPart::Text(s) => prompt.push_str(&s),
@@ -271,9 +308,9 @@ fn plan_parts_item<'a>(
                     let n = match file {
                         VideoFrame::Image(bytes) => vis.store.plan_frames(bytes, MAX_VIDEO_FRAMES)
                             .map_err(|e| bad(e.to_string()))?.1,
-                        VideoFrame::Avi(_) => {
-                            contains_avi = true;
-                            vis.store.plan_encoded_video(clip.ok_or_else(missing_avi_plan)?, 0).map_err(media_error)?
+                        VideoFrame::Encoded { .. } => {
+                            contains_encoded = true;
+                            vis.store.plan_encoded_video(clip.ok_or_else(missing_video_plan)?, 0).map_err(media_error)?
                         }
                     };
                     span_toks = span_toks.checked_add(n).ok_or_else(|| bad("multimodal token count overflow"))?;
@@ -296,7 +333,7 @@ fn plan_parts_item<'a>(
     let aud_m = audio.and_then(|a| a.store.audio_marker_ids());
     let (tokens, span_bounds) = expand_media_placeholders(&raw_tokens, vis_m, aud_m, &planned, max_seq)
         .map_err(|e| { let m = e.to_string(); if m.contains("exceeds max_position_embeddings") { (400, "context_length_exceeded", m) } else { bad(m) } })?;
-    Ok(PlannedItem::Media { tokens, span_bounds, media_blobs, contains_avi })
+    Ok(PlannedItem::Media { tokens, span_bounds, media_blobs, contains_encoded })
 }
 
 /// Parse OpenAI / Jina multimodal `"input"` (vision-only front compatibility wrapper).
@@ -377,7 +414,7 @@ where
         _ => return Err(bad("\"input\" must be a string, multimodal object, array of items, or array of token IDs")),
     };
     let (mut standalone_images, mut total_video_frames, mut total_audio) = (0usize, 0usize, 0usize);
-    let mut avi_payload = None;
+    let mut encoded_payload = None;
     for it in &raw_items {
         if let RawItem::Parts(ps) = it {
             for p in ps {
@@ -386,8 +423,8 @@ where
                     RawPart::Video(fs) => {
                         total_video_frames = total_video_frames.saturating_add(fs.len());
                         for f in fs {
-                            if let VideoFrame::Avi(payload) = f
-                                && avi_payload.replace(*payload).is_some()
+                            if let VideoFrame::Encoded { base64, gif } = *f
+                                && encoded_payload.replace((base64, gif)).is_some()
                             {
                                 return Err(bad("at most one encoded video clip is supported per request"));
                             }
@@ -419,14 +456,19 @@ where
         vision.filter(|vis| vis.store.config().is_some()).ok_or_else(|| bad(NO_PROJECTOR))?;
     }
     let mut lease = None;
-    let encoded = if let Some(base64) = avi_payload {
+    let encoded = if let Some((base64, gif)) = encoded_payload {
         let len = base64_decoded_len(base64).map_err(|e| bad(format!("Invalid base64 value: {e}")))?;
         if len > MAX_ENCODED {
             return Err(bad(ENCODED_SIZE_ERROR));
         }
         lease = Some(VideoPrepLease::acquire()
             .ok_or_else(|| (429, "rate_limit_error", "server video preparation budget is full".into()))?);
-        Some(decode_base64_with_capacity(base64, len).map_err(|e| bad(format!("Invalid base64 value: {e}")))?)
+        let bytes = decode_base64_with_capacity(base64, len).map_err(|e| bad(format!("Invalid base64 value: {e}")))?;
+        // The AVI URI must not open the strict GIF path for a single-frame GIF.
+        if !gif && matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a")) {
+            return Err(bad(UNSUPPORTED_FORMAT_ERROR));
+        }
+        Some(bytes)
     } else {
         None
     };
@@ -456,14 +498,14 @@ where
     }).collect();
     check_lens(&lens)?;
 
-    // Complete the AVI before preparing any other part. Its visitor reserves handles only
+    // Complete the encoded clip before preparing any other part. Its visitor reserves handles only
     // after every frame succeeds, so late corrupt entropy cannot publish handles for any part.
-    let mut prepared_avi = if let Some(clip) = &clip {
+    let mut prepared_clip = if let Some(clip) = &clip {
         let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
         let prompt_len = planned.iter().find_map(|item| match item {
-            PlannedItem::Media { tokens, contains_avi: true, .. } => Some(tokens.len()),
+            PlannedItem::Media { tokens, contains_encoded: true, .. } => Some(tokens.len()),
             _ => None,
-        }).ok_or_else(missing_avi_plan)?;
+        }).ok_or_else(missing_video_plan)?;
         Some(vis.store.prepare_encoded_video(clip, prompt_len).map_err(media_error)?)
     } else {
         None
@@ -493,12 +535,12 @@ where
                                         let prepared = vis.store.prepare_frames(&bytes, MAX_VIDEO_FRAMES).map_err(|e| bad(e.to_string()))?;
                                         frames.extend(prepared.into_iter().map(|(frame, _)| frame));
                                     }
-                                    VideoFrame::Avi(_) => {
-                                        let avi_frames = prepared_avi.take().ok_or_else(missing_avi_plan)?;
+                                    VideoFrame::Encoded { .. } => {
+                                        let clip_frames = prepared_clip.take().ok_or_else(missing_video_plan)?;
                                         if frames.is_empty() {
-                                            frames = avi_frames;
+                                            frames = clip_frames;
                                         } else {
-                                            frames.extend(avi_frames);
+                                            frames.extend(clip_frames);
                                         }
                                         video_lease = lease.take();
                                     }
