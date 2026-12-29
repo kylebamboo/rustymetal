@@ -170,14 +170,14 @@ fn cli_matrix_serve_paged_kv_interactions() {
 
 #[test]
 fn paged_kv_caps_and_model_refusals_and_budget() {
-    // Slice 2A/2a arch caps: Standard, MiniCpm5, Qwen35Hybrid, and Lfm2 support paged KV;
-    // Llama4, NemotronH (Mamba2), Qwen4, and Gemma4 remain false.
+    // Nemotron-H advertises dense Exact paging at the architecture level.
+    // Loaded capabilities still reject attention-free Mamba models.
     assert!(!ArchId::Llama4.base_caps().kv.supports_paged_kv);
     assert!(ArchId::Standard.base_caps().kv.supports_paged_kv);
     assert!(ArchId::MiniCpm5.base_caps().kv.supports_paged_kv);
     assert!(ArchId::Qwen35Hybrid.base_caps().kv.supports_paged_kv);
     assert!(ArchId::Lfm2.base_caps().kv.supports_paged_kv);
-    assert!(!ArchId::NemotronH.base_caps().kv.supports_paged_kv);
+    assert!(ArchId::NemotronH.base_caps().kv.supports_paged_kv);
     assert!(!ArchId::Qwen4.base_caps().kv.supports_paged_kv);
 
     // Budget refusal string check on a tiny synthetic model with tight usable override.
