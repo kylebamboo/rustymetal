@@ -18,15 +18,18 @@ use super::paged_nemotron_h_fixture::{
 use super::{ALLOC_GATE, TmpPath, det_vec};
 use reference::fp::{f32_to_bf16, f32_to_f16};
 use reference::rng::Rng;
-use rustymetal::alloc::{kernel_profile, set_kernel_profile};
+use rustymetal::alloc::{kernel_profile, set_kernel_profile, set_timeline, timeline};
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::kvcache::{KvCacheConfig, KvQuant, PagedKvPool, PagedPoolGeometry, PagedSeq};
+use rustymetal::linear::LinearState;
+use rustymetal::nemotron_h::{NhMixer, relu_sq};
+use rustymetal::nn::LlamaModel;
 use rustymetal::offload::{OffloadMode, OffloadOptions};
 use rustymetal::serve::paged::{paged_raw_bytes, validate_paged_kv_config, validate_path_paged_kv_nemotron_h};
 use rustymetal::serve::profile::resolve_attn_for_model;
 use rustymetal::serve::ServeConfig;
-use rustymetal::{Array, AttnImpl, Device, Dtype, Error, ExecMode, Result};
+use rustymetal::{Array, AttnImpl, AttnMask, Device, Dtype, Error, ExecMode, Result};
 use std::path::Path;
 
 struct ProfileGuard;
@@ -34,6 +37,14 @@ impl Drop for ProfileGuard {
     fn drop(&mut self) {
         set_kernel_profile(false);
         let _ = kernel_profile();
+    }
+}
+
+struct TimelineGuard;
+impl Drop for TimelineGuard {
+    fn drop(&mut self) {
+        set_timeline(false);
+        let _ = timeline();
     }
 }
 
@@ -188,6 +199,69 @@ fn write_paged_nemotron_d64_fixture(path: &Path, moe: bool, dt: Dtype) -> Result
     Ok(())
 }
 
+/// Step blocks `0..=2` (`[Mamba2, Mlp/Moe, Attn]`) of the `D=64` Nemotron-H fixture under `model`'s
+/// `Fast` schedule up to block 2's pre-attention `(q, k, v)`, returning `(x_before_blk2, q, k, v)`.
+fn step_fixture_to_block2_qkv(
+    model: &LlamaModel,
+    tokens: &[u32],
+    prev_mamba0: Option<&LinearState>,
+) -> Result<(Array, Array, Array, Array)> {
+    let nh = model.nemotron_h.as_deref().expect("Nemotron-H model");
+    let c = &model.config;
+    let t = tokens.len();
+    let mm = model.effective_matmul();
+    let x0 = model.embed.forward(tokens, model.device)?.try_reshape(&[1, t, c.hidden_size])?;
+    let h0 = nh.layers[0].norm.forward(&x0)?;
+    let out0 = match &nh.layers[0].mixer {
+        NhMixer::Mamba(m) => m.forward(&h0, prev_mamba0, mm)?.0,
+        _ => unreachable!("fixture block 0 must be Mamba2"),
+    };
+    let (x1, h1) = x0.try_fast_add_rms_norm(&out0, &nh.layers[1].norm.weight, nh.layers[1].norm.eps)?;
+    let out1 = match &nh.layers[1].mixer {
+        NhMixer::Mlp { up, down } => down.forward_with(&relu_sq(&up.forward_with(&h1, mm)?)?, mm)?,
+        NhMixer::Moe(m) => m.forward(&h1.try_reshape(&[t, c.hidden_size])?, mm)?.try_reshape(&[1, t, c.hidden_size])?,
+        _ => unreachable!("fixture block 1 must be Mlp or Moe"),
+    };
+    let (x2, h2) = x1.try_fast_add_rms_norm(&out1, &nh.layers[2].norm.weight, nh.layers[2].norm.eps)?;
+    let NhMixer::Attention(a) = &nh.layers[2].mixer else {
+        unreachable!("fixture block 2 must be Attention");
+    };
+    let qkv = a.qkv.forward_with(&h2, mm)?;
+    let [yq, yk, yv] = qkv.as_slice() else {
+        unreachable!("attention qkv yields three outputs");
+    };
+    let q = yq.try_reshape(&[1, t, c.num_heads, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+    let k = yk.try_reshape(&[1, t, c.num_kv_heads, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+    let v = yv.try_reshape(&[1, t, c.num_kv_heads, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+    Ok((x2, q, k, v))
+}
+
+/// Propagate block 2's pre-`o` attention output through `a.o` + residual + block 3 Mamba2 so a
+/// `0-ULP` state check proves the captured attention output is bit-exact with the model forward.
+fn step_fixture_block2_o_to_mamba3(
+    model: &LlamaModel,
+    x_before_blk2: &Array,
+    attn_out: &Array,
+    prev_mamba3: Option<&LinearState>,
+) -> Result<LinearState> {
+    let nh = model.nemotron_h.as_deref().expect("Nemotron-H model");
+    let c = &model.config;
+    let t = x_before_blk2.shape()[1];
+    let mm = model.effective_matmul();
+    let NhMixer::Attention(a) = &nh.layers[2].mixer else {
+        unreachable!("fixture block 2 must be Attention");
+    };
+    let o_flat = attn_out
+        .try_transpose(&[0, 2, 1, 3])?
+        .try_reshape(&[1, t, c.num_heads * c.head_dim])?;
+    let out2 = a.o.forward_with(&o_flat, mm)?;
+    let (_x3, h3) = x_before_blk2.try_fast_add_rms_norm(&out2, &nh.layers[3].norm.weight, nh.layers[3].norm.eps)?;
+    match &nh.layers[3].mixer {
+        NhMixer::Mamba(m) => Ok(m.forward(&h3, prev_mamba3, mm)?.1),
+        _ => unreachable!("fixture block 3 must be Mamba2"),
+    }
+}
+
 fn collect_seq_bits(pool: &PagedKvPool, seq: &PagedSeq) -> Result<Vec<u32>> {
     let mut bits = Vec::new();
     for pl in 0..2 {
@@ -241,17 +315,139 @@ fn nemotron_h_paged_fast_t1_dispatch_parity_and_determinism() -> Result<()> {
             assert_eq!(geom.layer_to_pool, [None, None, Some(0), None, Some(1)], "{label}");
             assert_eq!(geom.recurrent_layers, [0, 3], "{label}");
 
-            // 1. Primary run with kernel profile witnesses on T1 prefill (Tq=20) and T1 decode (Tq=1).
+            // 1. Primary run with kernel profile witnesses on T1 prefill (Tq=20) and T1 decode (Tq=1),
+            //    paired with contiguous Fast forward (`contig`) at identical spans/positions so we
+            //    verify both prefill and decode attention outputs before `o` projection + 1-flush decode.
             let mut pool_a = PagedKvPool::for_model(&model, 32, 8, &cfg)?;
             let mut seq_a0 = pool_a.new_seq();
+            let mut contig = model.new_cache_with(cfg)?;
+            let scale = 1.0f32 / (64.0f32).sqrt();
+
             set_kernel_profile(true);
             let prof_guard = ProfileGuard;
             let _ = kernel_profile();
             let pre_a = model.forward_batch_tokens_paged(&mut pool_a, &mut [&mut seq_a0], &[&prefill], &[true])?;
             let prof_pre = kernel_profile();
+            drop(prof_guard);
+
+            let c_pre = model.forward(&prefill, &mut contig, false)?;
+            assert!(c_pre.to_vec()?.iter().all(|x| x.is_finite()), "{label}: contiguous prefill nonfinite");
+
+            // Model-fixture prefill (Tq=20, offset=0) attention output before `o` projection:
+            // verify 0-ULP K/V & Mamba2 state parity into block 2, 0-ULP propagation to block 3
+            // Mamba2 state for both paths, and kvcache.md finite per-element bounds for
+            // Fast paged vs contiguous Fast and vs independent paged-T2 Exact.
+            let (x2_pre, q_pre, k_pre, v_pre) = step_fixture_to_block2_qkv(&model, &prefill, None)?;
+            let (pk_pre, pv_pre) = pool_a.gather_layer(0, &seq_a0)?;
+            let (ck_raw, cv_raw) = contig.stores(2).expect("missing contiguous block 2 KV");
+            let (ck_pre, cv_pre) = (ck_raw.try_slice(2, 0, prefill.len())?, cv_raw.try_slice(2, 0, prefill.len())?);
+            bits_eq(&pk_pre, &ck_pre, &format!("{label}: prefill block 2 K paged vs contig"))?;
+            bits_eq(&pv_pre, &cv_pre, &format!("{label}: prefill block 2 V paged vs contig"))?;
+            bits_eq(&pk_pre, &k_pre.try_astype(store)?, &format!("{label}: prefill block 2 K model witness"))?;
+            bits_eq(&pv_pre, &v_pre.try_astype(store)?, &format!("{label}: prefill block 2 V model witness"))?;
+            let paged_fast_pre =
+                pool_a.try_attention_layer_with_mode(0, &seq_a0, &q_pre, scale, 0, AttnImpl::Flash, ExecMode::Fast)?;
+            let contig_fast_pre = Array::try_fast_flash_attention(
+                &q_pre, &ck_pre, &cv_pre, scale, AttnMask::Causal { offset: 0, window: 0 },
+            )?;
+            let paged_t2_pre =
+                pool_a.try_attention_layer_with_mode(0, &seq_a0, &q_pre, scale, 0, AttnImpl::Exact, ExecMode::Exact)?;
+            let st3_paged_pre = step_fixture_block2_o_to_mamba3(&model, &x2_pre, &paged_fast_pre, None)?;
+            let st3_contig_pre = step_fixture_block2_o_to_mamba3(&model, &x2_pre, &contig_fast_pre, None)?;
+            let p_st3_pre = seq_a0.linear_state(3).expect("missing paged block 3 state").clone();
+            let c_st3_pre = contig.linear_state(3).expect("missing contiguous block 3 state").clone();
+            bits_eq(&st3_paged_pre.conv, &p_st3_pre.conv, &format!("{label}: prefill block 2 paged attn witness (conv)"))?;
+            bits_eq(&st3_paged_pre.s, &p_st3_pre.s, &format!("{label}: prefill block 2 paged attn witness (s)"))?;
+            bits_eq(&st3_contig_pre.conv, &c_st3_pre.conv, &format!("{label}: prefill block 2 contig attn witness (conv)"))?;
+            bits_eq(&st3_contig_pre.s, &c_st3_pre.s, &format!("{label}: prefill block 2 contig attn witness (s)"))?;
+            let pre_tol = dense_tol(weights, store, true);
+            assert_rel_close(
+                &paged_fast_pre.to_vec()?,
+                &contig_fast_pre.to_vec()?,
+                pre_tol,
+                &format!("{label}: prefill attn out paged Fast vs contig Fast"),
+            );
+            assert_rel_close(
+                &paged_fast_pre.to_vec()?,
+                &paged_t2_pre.to_vec()?,
+                pre_tol,
+                &format!("{label}: prefill attn out paged Fast vs paged T2"),
+            );
+
+            // Snapshot block 0/3 Mamba2 state at logical position 20 before single-token decode.
+            let prev_mamba0 = seq_a0.linear_state(0).expect("missing paged block 0 state").clone();
+
+            // Single-token Fast decode (`dec_a`): assert T1 dispatch + single synchronous eval flush.
+            set_kernel_profile(true);
+            let prof_guard = ProfileGuard;
+            let _ = kernel_profile();
+            set_timeline(true);
+            let tl_guard = TimelineGuard;
+            let _ = timeline();
             let dec_a = model.forward_batch_tokens_paged(&mut pool_a, &mut [&mut seq_a0], &[&dec1], &[false])?;
+            let (marks, _) = timeline();
+            drop(tl_guard);
             let prof_dec = kernel_profile();
             drop(prof_guard);
+
+            let decode_flushes = marks.iter().filter(|(t, _)| *t == "flushed").count();
+            assert_eq!(
+                decode_flushes, 1,
+                "{label}: single-token Fast decode must run in 1 eval flush, got {decode_flushes} ({marks:?})"
+            );
+
+            let c_dec = model.forward(&dec1, &mut contig, true)?;
+            assert!(c_dec.to_vec()?.iter().all(|x| x.is_finite()), "{label}: contiguous decode nonfinite");
+
+            // Model-fixture decode (Tq=1, offset=20) attention output before `o` projection:
+            // verify 0-ULP K/V into block 2, 0-ULP propagation to block 3 Mamba2 state for both
+            // paths, and kvcache.md finite per-element bounds for Fast paged vs contiguous Fast
+            // and vs independent paged-T2 Exact.
+            let dec_off = prefill.len() as u32;
+            let (x2_dec, q_dec, k_dec, v_dec) = step_fixture_to_block2_qkv(&model, &dec1, Some(&prev_mamba0))?;
+            let (pk_dec, pv_dec) = pool_a.gather_layer(0, &seq_a0)?;
+            let (ck_raw, cv_raw) = contig.stores(2).expect("missing contiguous block 2 KV");
+            let (ck_dec, cv_dec) = (ck_raw.try_slice(2, 0, seq_a0.len())?, cv_raw.try_slice(2, 0, seq_a0.len())?);
+            bits_eq(&pk_dec, &ck_dec, &format!("{label}: decode block 2 K paged vs contig"))?;
+            bits_eq(&pv_dec, &cv_dec, &format!("{label}: decode block 2 V paged vs contig"))?;
+            bits_eq(
+                &pk_dec.try_slice(2, prefill.len(), seq_a0.len())?,
+                &k_dec.try_astype(store)?,
+                &format!("{label}: decode block 2 K model witness"),
+            )?;
+            bits_eq(
+                &pv_dec.try_slice(2, prefill.len(), seq_a0.len())?,
+                &v_dec.try_astype(store)?,
+                &format!("{label}: decode block 2 V model witness"),
+            )?;
+            let paged_fast_dec =
+                pool_a.try_attention_layer_with_mode(0, &seq_a0, &q_dec, scale, dec_off, AttnImpl::Flash, ExecMode::Fast)?;
+            let contig_fast_dec = Array::try_fast_flash_attention(
+                &q_dec, &ck_dec, &cv_dec, scale, AttnMask::Causal { offset: dec_off, window: 0 },
+            )?;
+            let paged_t2_dec =
+                pool_a.try_attention_layer_with_mode(0, &seq_a0, &q_dec, scale, dec_off, AttnImpl::Exact, ExecMode::Exact)?;
+            let st3_paged_dec = step_fixture_block2_o_to_mamba3(&model, &x2_dec, &paged_fast_dec, Some(&p_st3_pre))?;
+            let st3_contig_dec = step_fixture_block2_o_to_mamba3(&model, &x2_dec, &contig_fast_dec, Some(&c_st3_pre))?;
+            let p_st3_dec = seq_a0.linear_state(3).expect("missing paged block 3 state");
+            let c_st3_dec = contig.linear_state(3).expect("missing contiguous block 3 state");
+            bits_eq(&st3_paged_dec.conv, &p_st3_dec.conv, &format!("{label}: decode block 2 paged attn witness (conv)"))?;
+            bits_eq(&st3_paged_dec.s, &p_st3_dec.s, &format!("{label}: decode block 2 paged attn witness (s)"))?;
+            bits_eq(&st3_contig_dec.conv, &c_st3_dec.conv, &format!("{label}: decode block 2 contig attn witness (conv)"))?;
+            bits_eq(&st3_contig_dec.s, &c_st3_dec.s, &format!("{label}: decode block 2 contig attn witness (s)"))?;
+            let dec_tol = dense_tol(weights, store, false);
+            assert_rel_close(
+                &paged_fast_dec.to_vec()?,
+                &contig_fast_dec.to_vec()?,
+                dec_tol,
+                &format!("{label}: decode attn out paged Fast vs contig Fast"),
+            );
+            assert_rel_close(
+                &paged_fast_dec.to_vec()?,
+                &paged_t2_dec.to_vec()?,
+                dec_tol,
+                &format!("{label}: decode attn out paged Fast vs paged T2"),
+            );
 
             assert!(
                 prof_pre.iter().any(|(l, _, _)| l == "t1_attn_flash_paged"),
@@ -289,8 +485,12 @@ fn nemotron_h_paged_fast_t1_dispatch_parity_and_determinism() -> Result<()> {
             assert!(matches!(seq_a0.truncate(19), Err(Error::Unsupported(m))
                 if m == "paged_kv: cannot truncate recurrent PagedSeq to intermediate prefix"));
 
+            // Snapshot physical block table at logical boundary len=21 before fork + CoW ragged step.
+            let a0_blocks_at_21 = seq_a0.blocks().to_vec();
+
             // Fork at exact anchor + CoW ragged step (slot 0 decode Tq=1, slot 1 multi-query Tq=5).
             let mut seq_a1 = seq_a0.fork()?;
+            assert_eq!(seq_a0.blocks(), seq_a1.blocks(), "{label}: fork must share physical blocks pre-CoW");
             let rag_a = model.forward_batch_tokens_paged(
                 &mut pool_a, &mut [&mut seq_a0, &mut seq_a1], &[&ragged0[..], &ragged1[..]], &[false, true],
             )?;
@@ -299,9 +499,7 @@ fn nemotron_h_paged_fast_t1_dispatch_parity_and_determinism() -> Result<()> {
             assert!(rag_a[0].to_vec()?.iter().all(|x| x.is_finite()), "{label}: nonfinite ragged[0] logits");
             assert!(rag_a[1].to_vec()?.iter().all(|x| x.is_finite()), "{label}: nonfinite ragged[1] logits");
 
-            // 2. Compare direct paged Fast attention output against T2 Exact within kvcache.md bounds
-            //    for both decode (Tq=1) and prefill (Tq=20) on populated layer 0.
-            let scale = 1.0f32 / (64.0f32).sqrt();
+            // 2. Independent synthetic-Q paged Fast vs paged T2 Exact control on post-CoW layer 0.
             for (tq, is_pre) in [(1usize, false), (20usize, true)] {
                 let q = Array::from_slice(&det_vec(1900 + tq as u64, 2 * tq * 64, 0.35), &[1, 2, tq, 64], Device::Gpu)?
                     .try_astype(weights)?;
@@ -312,15 +510,10 @@ fn nemotron_h_paged_fast_t1_dispatch_parity_and_determinism() -> Result<()> {
                 let want = pool_a
                     .try_attention_layer_with_mode(0, &seq_a1, &q, scale, off, AttnImpl::Exact, ExecMode::Exact)?
                     .to_vec()?;
-                assert_rel_close(&got, &want, dense_tol(weights, store, is_pre), &format!("{label} Tq={tq}"));
+                assert_rel_close(&got, &want, dense_tol(weights, store, is_pre), &format!("{label} synthetic Tq={tq}"));
             }
 
-            // 3. Compare against contiguous Fast forward (same chunking): verify finite logits and close output.
-            let mut contig = model.new_cache_with(cfg)?;
-            let c_pre = model.forward(&prefill, &mut contig, false)?;
-            let c_dec = model.forward(&dec1, &mut contig, true)?;
-            assert!(c_pre.to_vec()?.iter().all(|x| x.is_finite()), "{label}: contiguous prefill nonfinite");
-            assert!(c_dec.to_vec()?.iter().all(|x| x.is_finite()), "{label}: contiguous decode nonfinite");
+            // 3. Full-model decode argmax parity vs contiguous Fast.
             let c_dec_v = c_dec.to_vec()?;
             let p_dec_v = dec_a[0].to_vec()?;
             let argmax = |xs: &[f32]| {
@@ -330,25 +523,53 @@ fn nemotron_h_paged_fast_t1_dispatch_parity_and_determinism() -> Result<()> {
             };
             assert_eq!(argmax(&p_dec_v), argmax(&c_dec_v), "{label}: Fast paged vs contiguous decode argmax");
 
-            // 4. 0-ULP repeat determinism + page-permutation / CoW invariance:
-            //    allocate decoy sequences on `pool_b` so `seq_b0` receives shifted physical block IDs.
+            // 4. 0-ULP repeat determinism + page-permutation invariance:
+            //    allocate decoy sequence on `pool_b` so `seq_b0` receives shifted physical block IDs,
+            //    comparing block tables at the same logical boundary (len=21) and post-ragged.
             let mut pool_b = PagedKvPool::for_model(&model, 32, 8, &cfg)?;
             let mut decoy = pool_b.new_seq();
             let _ = model.forward_batch_tokens_paged(&mut pool_b, &mut [&mut decoy], &[&[1, 2, 3, 4, 5, 6, 7, 8, 9]], &[false])?;
             let mut seq_b0 = pool_b.new_seq();
             let pre_b = model.forward_batch_tokens_paged(&mut pool_b, &mut [&mut seq_b0], &[&prefill], &[true])?;
             let dec_b = model.forward_batch_tokens_paged(&mut pool_b, &mut [&mut seq_b0], &[&dec1], &[false])?;
-            assert_ne!(seq_b0.blocks(), seq_a0.blocks(), "{label}: decoy must permute physical block table");
+            assert_ne!(
+                seq_b0.blocks(),
+                a0_blocks_at_21.as_slice(),
+                "{label}: decoy must permute physical block table at logical boundary len=21"
+            );
             let mut seq_b1 = seq_b0.fork()?;
             let rag_b = model.forward_batch_tokens_paged(
                 &mut pool_b, &mut [&mut seq_b0, &mut seq_b1], &[&ragged0[..], &ragged1[..]], &[false, true],
             )?;
+            assert_ne!(seq_b0.blocks(), seq_a0.blocks(), "{label}: post-ragged seq0 block tables must differ");
+            assert_ne!(seq_b1.blocks(), seq_a1.blocks(), "{label}: post-ragged seq1 block tables must differ");
             bits_eq(&pre_b[0], &pre_a[0], &format!("{label}: repeat/perm prefill logits"))?;
             bits_eq(&dec_b[0], &dec_a[0], &format!("{label}: repeat/perm decode logits"))?;
             bits_eq(&rag_b[0], &rag_a[0], &format!("{label}: repeat/perm ragged[0] logits"))?;
             bits_eq(&rag_b[1], &rag_a[1], &format!("{label}: repeat/perm ragged[1] logits"))?;
             assert_eq!(collect_seq_bits(&pool_b, &seq_b0)?, collect_seq_bits(&pool_a, &seq_a0)?, "{label}: seq0 state/KV 0-ULP");
             assert_eq!(collect_seq_bits(&pool_b, &seq_b1)?, collect_seq_bits(&pool_a, &seq_a1)?, "{label}: seq1 state/KV 0-ULP");
+
+            // 5. Unshared-prefix control using the exact same ragged per-slot/total-row schedule so
+            //    CoW invariance itself is isolated from shared-fork runs.
+            let mut pool_u = PagedKvPool::for_model(&model, 32, 8, &cfg)?;
+            let mut seq_u0 = pool_u.new_seq();
+            let mut seq_u1 = pool_u.new_seq();
+            let _ = model.forward_batch_tokens_paged(&mut pool_u, &mut [&mut seq_u0], &[&prefill], &[true])?;
+            let _ = model.forward_batch_tokens_paged(&mut pool_u, &mut [&mut seq_u0], &[&dec1], &[false])?;
+            let _ = model.forward_batch_tokens_paged(&mut pool_u, &mut [&mut seq_u1], &[&prefill], &[true])?;
+            let _ = model.forward_batch_tokens_paged(&mut pool_u, &mut [&mut seq_u1], &[&dec1], &[false])?;
+            assert!(
+                seq_u0.blocks().iter().all(|b| !seq_u1.blocks().contains(b)),
+                "{label}: unshared control prefixes must occupy disjoint physical blocks at len=21"
+            );
+            let rag_u = model.forward_batch_tokens_paged(
+                &mut pool_u, &mut [&mut seq_u0, &mut seq_u1], &[&ragged0[..], &ragged1[..]], &[false, true],
+            )?;
+            bits_eq(&rag_u[0], &rag_a[0], &format!("{label}: CoW vs unshared ragged[0] logits"))?;
+            bits_eq(&rag_u[1], &rag_a[1], &format!("{label}: CoW vs unshared ragged[1] logits"))?;
+            assert_eq!(collect_seq_bits(&pool_u, &seq_u0)?, collect_seq_bits(&pool_a, &seq_a0)?, "{label}: CoW vs unshared seq0 state/KV 0-ULP");
+            assert_eq!(collect_seq_bits(&pool_u, &seq_u1)?, collect_seq_bits(&pool_a, &seq_a1)?, "{label}: CoW vs unshared seq1 state/KV 0-ULP");
         }
     }
     Ok(())
@@ -379,18 +600,21 @@ fn nemotron_h_paged_fast_t2_fallback_routes_and_0ulp_oracle() -> Result<()> {
             let prof_guard = ProfileGuard;
             let _ = kernel_profile();
             let pre = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[1, 4, 8, 13, 18, 21]], &[true])?;
+            let prof_pre = kernel_profile();
             let dec = model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[27]], &[false])?;
-            let prof = kernel_profile();
+            let prof_dec = kernel_profile();
             drop(prof_guard);
 
-            assert!(
-                prof.iter().any(|(l, _, _)| l == want_label),
-                "moe={moe} {attn:?}: expected {want_label}, got {prof:?}"
-            );
-            assert!(
-                !prof.iter().any(|(l, _, _)| l == "t1_attn_flash_paged" || l == forbid_label),
-                "moe={moe} {attn:?}: unexpected dispatch label in {prof:?}"
-            );
+            for (phase, prof) in [("prefill", &prof_pre), ("decode", &prof_dec)] {
+                assert!(
+                    prof.iter().any(|(l, _, _)| l == want_label),
+                    "moe={moe} {attn:?} {phase}: expected {want_label}, got {prof:?}"
+                );
+                assert!(
+                    !prof.iter().any(|(l, _, _)| l == "t1_attn_flash_paged" || l == forbid_label),
+                    "moe={moe} {attn:?} {phase}: unexpected dispatch label in {prof:?}"
+                );
+            }
             assert!(pre[0].to_vec()?.iter().all(|x| x.is_finite()));
             assert!(dec[0].to_vec()?.iter().all(|x| x.is_finite()));
 

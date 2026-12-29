@@ -104,7 +104,8 @@ pub(crate) fn forward_batch_tokens_paged_nh(
     };
 
     let mut next_h: Option<Array> = None;
-    let materialize = !lfm2;
+    let materialize = !lfm2
+        && (counts.iter().any(|&c| c > 1) || m_tot > crate::array::FAST_NORM_PAIR_MAX_ROWS);
     let mut staged_blocks = Vec::new();
     for (i, blk) in nh.layers.iter().enumerate() {
         let h = match next_h.take() {
