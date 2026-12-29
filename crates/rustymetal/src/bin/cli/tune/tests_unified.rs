@@ -3,17 +3,26 @@ use rustymetal::preflight::Facts;
 use std::path::Path;
 
 #[test]
-fn tune_bypass_aliases_skip_profile_resolution_even_when_recalibrating() {
-    for flag in ["--no-tune-profile", "--no-autotune"] {
-        let args = [flag.into(), "--recalibrate".into()];
-        let cfg = parse_args(&args).unwrap_or_else(|e| panic!("bypass and refresh flags: {e}"));
-        assert!(cfg.no_tune_profile && cfg.recalibrate && !cfg.legacy_search);
+fn tune_bypass_aliases_skip_profile_resolution_and_refuse_recalibration() {
+    for bypass in ["--no-tune-profile", "--no-autotune"] {
+        let cfg = parse_args(&[bypass.into()]).unwrap_or_else(|e| panic!("{bypass}: {e}"));
+        assert!(cfg.no_tune_profile && !cfg.recalibrate && !cfg.legacy_search);
         super::calibration::calibrate_profile(
             &cfg,
             Path::new("missing-checkpoint.gguf"),
             &Facts::default(),
         )
-        .unwrap_or_else(|e| panic!("bypass before filesystem access: {e}"));
+        .unwrap_or_else(|e| panic!("{bypass} before filesystem access: {e}"));
+        assert_eq!(
+            parse_args(&[bypass.into(), "--recalibrate".into()]).err().as_deref(),
+            Some(super::RECALIBRATE_BYPASS_REFUSAL),
+            "{bypass}",
+        );
+
+        for exact in ["--exact", "--t2", "--cpu"] {
+            let args = [exact.into(), bypass.into(), "--out=legacy.json".into(), "--recalibrate".into()];
+            assert_eq!(parse_args(&args).err().as_deref(), Some(TUNE_EXACT_REFUSAL), "{args:?}");
+        }
     }
     for flag in ["--exact", "--t2", "--cpu"] {
         assert_eq!(

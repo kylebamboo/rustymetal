@@ -464,11 +464,11 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
         }
     }
     if cfg.exact || cfg.cpu { return Err(TUNE_EXACT_REFUSAL.into()); }
-    if cfg.recalibrate && cfg.no_tune_profile {
-        return Err(RECALIBRATE_BYPASS_REFUSAL.into());
-    }
     if cfg.recalibrate && cfg.legacy_search {
         return Err(RECALIBRATE_LEGACY_REFUSAL.into());
+    }
+    if cfg.recalibrate && cfg.no_tune_profile {
+        return Err(RECALIBRATE_BYPASS_REFUSAL.into());
     }
     if cfg.steps.saturating_add(8) >= cfg.ctx_len {
         return Err("tune: --ctx must leave room for --steps and 8 reserved tokens".into());
