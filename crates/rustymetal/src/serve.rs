@@ -23,6 +23,7 @@ pub use config::{
     parse_model_spec, parse_pruned_draft_head, parse_router_config_json,
 };
 mod coordinator;
+pub mod admission;
 mod ctx_shift;
 mod disk_cache;
 #[cfg(test)]

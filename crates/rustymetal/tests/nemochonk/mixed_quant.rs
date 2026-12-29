@@ -146,6 +146,35 @@ fn mixed_quant_nemochonk_header_inventory() {
 }
 
 #[test]
+fn mixed_quant_nemochonk_preload_budget_matches_model_cache() {
+    use rustymetal::kvcache::{KvCacheConfig, KvUse};
+    use rustymetal::serve::{ServeConfig, admission::NemoChonkAdmission};
+
+    let path = mixed_fixture();
+    let cfg = ServeConfig {
+        ctx_size: 128_000,
+        prefill_chunk: 512,
+        slots: 2,
+        kv_config: KvCacheConfig { prefill_chunk: Some(512), ..Default::default() },
+        ..Default::default()
+    };
+    let load = rustymetal::gguf::GgufLoadOptions { skip_mtp: true, ..Default::default() };
+    let plan = NemoChonkAdmission::from_path(&path, Device::Gpu, &cfg, load).unwrap().unwrap();
+    let required = plan.weights + plan.runtime_bytes(cfg.slots);
+    assert!(plan.check(cfg.slots, required).is_ok());
+    let error = plan.check(cfg.slots, required - 1).unwrap_err().to_string();
+    assert!(error.contains("raw KV and recurrent state") && error.contains("workspace"));
+
+    let model = load_mixed(&path, Device::Gpu);
+    let est = model.kv_estimate(cfg.prefill_chunk, cfg.ctx_size, &cfg.kv_config, KvUse::MultiTurn);
+    assert_eq!(plan.kv_per_slot, est.bytes as u64);
+    assert!(
+        plan.workspace >= est.peak_bytes.saturating_sub(est.bytes) as u64,
+        "planned workspace {} B for loaded estimate {est:?}", plan.workspace,
+    );
+}
+
+#[test]
 fn mixed_quant_nemochonk_exact_metal_parity() {
     let path = mixed_fixture();
     // The quantized model loader checks Metal buffer limits even for CPU weights.

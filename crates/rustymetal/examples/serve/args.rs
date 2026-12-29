@@ -29,10 +29,29 @@ pub(super) fn option_value(
     (arg, value)
 }
 
-/// Resolve load-time KV policy before `--slots auto` sizing so `kv_estimate` uses resolved
-/// `SealedTq4` / `k_eq_v` bytes. When both `--kv-quant auto` and `--slots auto` are set, runs a
-/// silent pass-1 resolution at `slots = 1` to size `auto_slots`, then re-resolves for final
-/// `cfg.slots > 1` so startup logs `--kv-quant auto resolved to ...` at most once.
+/// Check a requested all-resident NemoChonk configuration before mapping weights.
+pub(super) fn precheck_resident_nemochonk(
+    path: &std::path::Path, device: rustymetal::Device, cfg: &rustymetal::serve::ServeConfig,
+    load: rustymetal::gguf::GgufLoadOptions, offload: &rustymetal::offload::OffloadOptions,
+) -> rustymetal::Result<()> {
+    if offload.mode == rustymetal::offload::OffloadMode::None
+        && let Some(plan) = rustymetal::serve::admission::NemoChonkAdmission::from_path(path, device, cfg, load)?
+    {
+        let facts = if device == rustymetal::Device::Cpu {
+            rustymetal::preflight::probe_cpu()
+        } else {
+            rustymetal::preflight::probe()
+        };
+        let host_limit = rustymetal::preflight::autotune::autotune_memory_budget(&facts).unwrap_or(u64::MAX);
+        let user_limit = offload.mem_budget_mib.map_or(u64::MAX, |mib| mib.saturating_mul(1 << 20));
+        let slots = cfg.slots.max(1);
+        eprintln!("{}", plan.ledger(slots));
+        plan.check(slots, host_limit.min(user_limit))?;
+    }
+    Ok(())
+}
+
+/// Resolve load-time KV policy before `--slots auto` so the slot estimate uses the resolved cache.
 pub(super) fn resolve_contiguous_kv_and_slots(
     model: &rustymetal::nn::LlamaModel,
     cfg: &mut rustymetal::serve::ServeConfig,

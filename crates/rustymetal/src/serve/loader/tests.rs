@@ -94,7 +94,7 @@ fn router_load_keeps_slots_kv_t1_and_attention_from_admission_snapshot() -> Resu
     let (new_reservation, new_snapshot) = estimate_model_bytes(&cfg, Some(&profile))?;
     let f16 = KvCacheConfig { quant: None, ..cfg.serve.kv_config };
     assert_eq!(new_reservation, estimate_pair(4, f16));
-    assert_eq!(new_snapshot.serve_knobs.and_then(|knobs| knobs.kv_quant), Some(KvChoice::F16));
+    assert_eq!(new_snapshot.serve_knobs.and_then(|knobs| knobs.kv_quant), Some(crate::preflight::autotune::KvChoice::F16));
     // The fixture's 16-wide heads cannot build a Q8 draft cache (minimum group width is 32).
     let mut target_only = cfg.clone();
     target_only.draft_path = None;

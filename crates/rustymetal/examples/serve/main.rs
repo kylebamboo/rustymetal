@@ -590,6 +590,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         || cfg.draft_head.is_some()
         || !extent_args.is_empty()
         || cfg.fuse_adapter.is_some();
+    args::precheck_resident_nemochonk(
+        path, device, &cfg, rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp }, &offload,
+    )?;
     let (tok, mut model, core_fds) = args::load_single_model(path, device, f32_residual, skip_mtp, &offload, extra_fds, est_core_fds)?;
     cli::apply_loop_passes_cli(&mut model, cfg.loop_passes);
     if let Some(ref mp) = cfg.mtp_model {

@@ -12,6 +12,26 @@ use std::collections::HashMap;
 use super::config::*;
 
 impl Gguf {
+    pub(crate) fn nemochonk_kv_estimate(
+        &self, device: crate::Device, prompt: usize, context: usize,
+        kv: &crate::kvcache::KvCacheConfig, has_mtp: bool, f32_residual: bool,
+    ) -> Result<crate::kvcache::KvEstimate> {
+        use crate::kvcache::{KvDims, KvUse, estimate};
+        let model = self.model_config()?;
+        let nc = model.nemochonk.as_ref().ok_or_else(|| Error::Format("missing NemoChonk configuration".into()))?;
+        let c = &model.config;
+        let dt = if f32_residual { Dtype::F32 } else { self.info("token_embd.weight").and_then(|t| t.ty.dtype()).unwrap_or(Dtype::F32) };
+        let dims = KvDims {
+            layers: nc.attention_block_count(), heads: c.num_heads, kv_heads: c.num_kv_heads,
+            head_dim: c.head_dim, dt, device, attn: crate::AttnImpl::Exact,
+        };
+        let mut est = estimate(&dims, prompt, context, kv, KvUse::MultiTurn);
+        crate::nemochonk::forward::adjust_kv_estimate_cfg(
+            &mut est, nc, has_mtp, c, dt, prompt, context, kv, KvUse::MultiTurn,
+        );
+        Ok(est)
+    }
+
     /// Load the decoder as a [`LlamaModel`] on the file's device. Tensors are mapped from
     /// GGUF reference names (`token_embd`, `blk.N.attn_q`, ...) to the Hugging Face names
     /// [`LlamaModel::from_weights`] expects; unknown tensors are refused. Architectures:
