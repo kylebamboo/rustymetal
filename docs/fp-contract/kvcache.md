@@ -247,7 +247,13 @@ retains its existing dispatch; opt-in model-forward routing is defined under
   F32 means of pre-RoPE K, unrotated V, and physical position, plus diagonal K M2. The
   population count is integer. Welford merge is deterministic, and inverse Welford
   clamps negative residual M2 to zero. Selected blocks contribute temporary moments as
-  they are read for attention. Only the forest and the packed sign sketches persist.
+  they are read for attention. Under legacy `SimHash`, the host state persists the
+  dyadic forest, packed sign sketches, and per-head LRU route state (`routes`). Under
+  default `Sub16` and `Sub16Group4`, T0 decode also persists `f32` block means
+  (`blk_mean`, `[hkv, blocks, D]`) and `f32` 4×16-token post-RoPE key sub-means
+  (`sub16`, `[hkv, blocks, 4, D]`) in `float_cache`; `DyadicLayerState::memory_bytes()`
+  counts `self`, `rope`, `sketches`, `routes`, `nodes`, `route_rope`, and cached GPU
+  arrays, and omits `float_cache`.
 - The row reader decodes and inverse-Hadamard-rotates packed residuals before adding
   the block mean, then applies `R(-j)` to K only. The attention score rotates the
   pre-RoPE query by `R(t-j)` for a row and `R(t-p_bar)` for a summary. This uses
@@ -282,17 +288,24 @@ retains its existing dispatch; opt-in model-forward routing is defined under
   when `gqa >= target && target | gqa`, else `tile` when `tile | gqa`, else `gqa`
   (`4:1` GQA pooling at `D = 512` when `4 | gqa`); legacy `SimHash` uses `gqa`
   (one route list per KV head).
-  - For `Sub16` and `Sub16Group4`, each 64-token sealed block stores four 16-token
-    post-RoPE `F16` key sub-means. With post-RoPE query `q_post = R(pos) q_pre`,
+  - For `Sub16` and `Sub16Group4`, each 64-token sealed block yields four 16-token
+    post-RoPE key sub-means. On T0 reference, each 16-row quarter accumulates the 16
+    decoded packed key residuals in row order in `f32`, multiplies by `1/16`, applies
+    inverse H64 (`tq4::h64_inverse`), adds the block mean (`blk_mean`), and retains
+    `Vec<f32>` in `float_cache.sub16` through scoring (no `F16` cast; see T1 Metal
+    below for the GPU `half` cast point). With post-RoPE query `q_post = R(pos) q_pre`,
     each query head scores block `b` by
-    `s[qh, b] = max_{m in 0..4} (dot(q_post[qh], sub16[kv, b, m]) * scale)`.
-    When `rgroup_size == 1`, top-`k` selects directly on `s[qh, b]`. When
-    `rgroup_size > 1`, Tail-Anchored LSE-Max pooling computes per-Q-head
-    log-sum-exp `lse[qh]` over the `16 + tail_len` exact resident sink/tail keys
-    and all `blocks` block scores (`add_log_len = false`) and scores each block
-    for the route group by `max_{qh in group} (s[qh, b] - lse[qh])`. Ties favor
-    the earlier physical block, and selected block IDs are sorted ascending and
-    consumed in physical order.
+    `s[qh, b] = max_{m in 0..4} (dot(q_post[qh], sub16[kv, b, m]) * scale)`, where T0
+    evaluates `dot` with four `f32` FMA chains (`mul_add`) joined as
+    `(s0 + s1) + (s2 + s3)`. When `rgroup_size == 1`, top-`k` selects directly on
+    `s[qh, b]`. When `rgroup_size > 1`, T0 Tail-Anchored LSE-Max pooling first
+    computes an intermediate `f32` resident LSE over the `16 + tail_len` exact
+    sink/tail keys (scoring each row via the same 4-chain `f32` FMA dot `* scale` and
+    accumulating `exp`/`sum`/`ln` in `f64`), then combines that `f32` resident LSE
+    with all `blocks` block scores (`add_log_len = false`) via `f64` `exp`/`sum`/`ln`
+    rounded to `f32` `lse[qh]`, and scores each block for the route group by
+    `max_{qh in group} (s[qh, b] - lse[qh])`. Ties favor the earlier physical block,
+    and selected block IDs are sorted ascending and consumed in physical order.
   - For legacy `SimHash`, the same low-frequency pair mask (`theta * 63 < pi/2`)
     and Walsh transform, including the cross-tile butterfly over complete H64
     tiles, apply to keys and queries. Packed sign agreement uses the maximum
@@ -307,8 +320,14 @@ Forward moment merge and inverse downdate have absolute test bounds of
 `< 1e-5` and `< 1e-4`, respectively. Selecting all sealed blocks gives zero
 residual mass and matches explicit full-context F32 attention on the same
 reconstructed rows to `< 1e-5`. The phase damping fixture reduces phase error by
-more than 5x. The metadata budget for 36 layers, 8 KV heads, head dimension 128,
-and 2048 sealed blocks is at most 16 MiB. The sealed T2 contract above still applies.
+more than 5x. In the 36-layer, 8-KV-head, `D = 128`, 2,048-sealed-block metadata
+budget fixture (`dyadic_metadata_budget_qwen3_8b_128k`), the counted host
+metadata—dyadic forest, packed sign sketches (`9 MiB`), rotary tables, and
+per-head LRU route state, without decoding or populating `float_cache` (or GPU
+caches)—is at most `16 MiB` via `memory_bytes()`. Under default T0 `Sub16`
+decode, `float_cache.sub16` alone adds `1,152 MiB` (`36 * 8 * 2048 * 4 * 128 * 4`
+bytes) and `float_cache.blk_mean` adds `288 MiB` at that geometry, neither
+counted by `memory_bytes()`. The sealed T2 contract above still applies.
 
 ### Dyadic-Welford sparse sealed KV (T1 Metal decode)
 
@@ -322,19 +341,33 @@ score and the `0.5 * scale^2` variance factor. The T0 convenience entry point
 uses `rsqrt(D)`; its scaled entry point uses the caller's scale. Both consume
 pre-RoPE queries and the same physical positions, sealed block IDs, and
 sequence-owned metadata. `DyadicLayerState` precomputes the host RoPE pair table (`route_rope`) once at
-construction and uploads it as `gpu_rope`. On GPU, `sync_gpu` dispatches the
-single-pass `t1_tq4_dyadic_sync_range` kernel (`dyadic_sub16_t1.metal`,
-`Prim::KvSealedAttention` with `SUB16_SYNC_INPUT_COUNT = 7` inputs, `D / 4`
-threads per sealed block) over newly sealed blocks `[first..blocks)` to compute
-both the 4×16-token post-RoPE `F16` key sub-means (cached in `gpu_sub16`,
-`[hkv, cap, 4, D]`, power-of-two capacity `>= 64`) and the pre-RoPE Welford
-`F32` `(kmean, km2, vmean)` block moments (cached in `gpu_block_moments`,
-`[hkv, cap, 3, D]`, power-of-two capacity `>= 64`). Only the compact per-block
-moments read back to the host to fold into the dyadic summary forest (`nodes`)
-and sign sketches (`sketches`). `DyadicLayerState` also caches the packed forest
-buffer `gpu_moments`, the GPU node layout `gpu_layout`, and (for legacy
-`SimHash`) `gpu_sketches`, refreshing them when the sealed block count grows.
-`memory_bytes()` accounts for the host pair table and all cached GPU arrays.
+construction and uploads it as `gpu_rope`. On GPU, `sync_gpu` starts from the
+earliest missing block across the host summary state and required GPU caches—
+`first = min(old, bm_old)` for `SimHash`, or `min(old, bm_old, sub16_old)` for
+`Sub16` / `Sub16Group4`—and dispatches the single-pass `t1_tq4_dyadic_sync_range`
+kernel (`dyadic_sub16_t1.metal`, `Prim::KvSealedAttention` with
+`SUB16_SYNC_INPUT_COUNT = 7` inputs, `D / 4` threads per sealed block) over
+`[first..blocks)`. After a summary-sidecar load (`snapshot.rs`, which restores
+host `nodes` and `sketches` with empty GPU caches), the first `sync_gpu`
+therefore backfills the entire sealed range `[0..blocks)` into the missing GPU
+caches with no host refold (`blocks > old` is false). Inside each 64-row block,
+`t1_tq4_dyadic_sync_range` unpacks each K residual, applies inverse H64 and adds
+the block center `kc`, applies inverse RoPE at `-float(16 + 64 * b + j)`, and
+updates `f32` running Welford `(kmean, km2)`; for V it maintains an `f32` running
+mean `vrot` in codec coordinates across the 64 rows and applies one inverse H64
+plus `means_v` center addition at block end; for each 16-row quarter it scales
+the `f32` residual sum by `0.0625f`, applies inverse H64, adds `kc`, and **rounds
+to `half` (`F16`)** when writing `sub16_out`. `sync_gpu` appends the `F32`
+`(kmean, km2, vmean)` block moments into `gpu_block_moments` (`[hkv, cap, 3, D]`,
+power-of-two capacity `>= 64`) in all modes, appends the `F16` sub-means into
+`gpu_sub16` (`[hkv, cap, 4, D]`, power-of-two capacity `>= 64`) only for `Sub16`
+and `Sub16Group4` (`SimHash` skips persisting `gpu_sub16`), and reads back only
+the newly sealed per-block moments (`old..blocks`) to fold into the host dyadic
+summary forest (`nodes`) and sign sketches (`sketches`). `DyadicLayerState` also
+caches the packed forest buffer `gpu_moments`, the GPU node layout `gpu_layout`,
+and (for legacy `SimHash`) `gpu_sketches`, refreshing them when the sealed block
+count grows. `memory_bytes()` accounts for the host forest, sketches, routes,
+pair table, and all cached GPU arrays, omitting `float_cache`.
 
 The Metal schedule uses an F32 scale and mass per query head and at most 17
 active summary nodes. `t1_tq4_dyadic_attend` (`INPUT_COUNT = 16`, 44-byte
@@ -360,13 +393,18 @@ closed with `Error::Unsupported("dyadic sub16 Metal router supports top_k <= 128
 when `128 < k < blocks`. When `k == blocks`, `t1_tq4_dyadic_pool_lse` emits
 `0..k` directly (zeroing the 130-word header). Otherwise it runs: (1)
 `t1_tq4_dyadic_score_sub16_kv` (`Q_CHUNK = 8`, `BLOCKS_PER_TG = 64`, grid
-`(hkv, ceil(blocks / 64), 1)`), reading each block's 4×16-token `F16` sub-means
-once per KV head across up to 8 Q heads to write per-Q-head max scores; (2) when
-`rgroup_size > 1`, `t1_tq4_dyadic_res_lse` (grid `hq`), computing each Q head's
-resident (`16 + tail_len` exact sink+tail keys) plus block log-sum-exp via the
-T1 base-2 exponential (`t1_seal_alpha`) and `m_all + fast::log(max(total, 1e-30f))`;
-and (3) `t1_tq4_dyadic_pool_lse` (grid `route_groups`, 1792-block tiles),
-pooling `scores_in[qh, b] - lse_in[qh]` when `rgroup_size > 1` (or raw
+`(hkv, ceil(blocks / 64), 1)`), loading each block's 4×16-token `half` (`F16`)
+sub-means once per KV head across up to 8 Q heads (cast to `half` during sync
+before scoring, which can affect selection near ties), accumulating per-lane
+`float4` `dot` sums (`c = lane * 4; c < D; c += 128`), reducing via `simd_sum`,
+multiplying by `scale`, and taking the per-Q-head max over the 4 quarters; (2)
+when `rgroup_size > 1`, `t1_tq4_dyadic_res_lse` (grid `hq`), scoring the
+`16 + tail_len` exact resident sink+tail keys with the same per-lane `float4`
+`dot` + `simd_sum * scale` schedule and computing a single `f32` log-sum-exp
+over resident and block scores together via the T1 base-2 exponential
+(`t1_seal_alpha`) and `m_all + fast::log(max(total, 1e-30f))`; and (3)
+`t1_tq4_dyadic_pool_lse` (grid `route_groups`, 1792-block tiles), pooling
+`scores_in[qh, b] - lse_in[qh]` when `rgroup_size > 1` (or raw
 `scores_in[rgroup, b]` when `rgroup_size == 1`), selecting top-`k` with
 earlier-block tie-breaks, and writing sorted ascending block IDs into
 `out[130..130 + k]`.
@@ -378,9 +416,12 @@ inverse-transforming the H64 contribution once. Any active non-finite operand
 or score poisons the query row with the dtype's canonical NaN, including when
 only one split encounters it.
 
-The T1-to-T0 maximum absolute bounds are `1e-4` F32, `1e-3` F16, and
-`1e-2` BF16 across `Sub16`, `Sub16Group4`, and `SimHash`. Full selection has
-the same F32 and F16 bounds against dense sealed T1.
+In the T1-to-T0 decode parity fixtures (`dyadic/metal_tests.rs`), maximum
+absolute decode output error is bounded by `1e-4` F32, `1e-3` F16, and `1e-2`
+BF16 across `Sub16`, `Sub16Group4`, and `SimHash` (these fixtures assert decode
+output error on their tested cases rather than identical router score or route
+bits). The full-selection fixture (`dyadic_metal_full_selection_matches_dense_sealed_t1`)
+asserts the same `1e-4` F32 and `1e-3` F16 bounds against dense sealed T1.
 `flash_decode_dyadic_tq4_t1.metal` and `dyadic_sub16_t1.metal` bind immutable
 parameter structs through `device const` (staging `RxDyadicAttn` and `pi_mask`
 in threadgroup memory and keeping codec widths/scaling and route dimensions in
@@ -442,10 +483,14 @@ outputs and incur copy-on-write in the 16-bit tail or sliding-window ring). For
 `Sub16` and `Sub16Group4`, `128 < k < blocks` fails closed with
 `Error::Unsupported`. Selecting all blocks emits their IDs directly in all modes.
 
-Newly sealed blocks are synchronized on GPU in one pass (`sync_gpu` ->
-`t1_tq4_dyadic_sync_range`), populating `gpu_sub16` and `gpu_block_moments` on
-GPU and folding the returned per-block moments into the host dyadic forest and
-sign sketches. Metal reuses the uploaded sub-means, block moments, forest
+Missing or newly sealed blocks are synchronized on GPU in one pass (`sync_gpu` ->
+`t1_tq4_dyadic_sync_range`), starting from the earliest missing block across host
+summaries and required GPU caches (so post-sidecar load with empty GPU caches
+backfills `[0..blocks)` without refolding host nodes), persisting
+`gpu_block_moments` in all modes and `gpu_sub16` for `Sub16` / `Sub16Group4`
+(`SimHash` skips persisting `gpu_sub16`), and folding only newly sealed blocks
+(`old..blocks`) into the host dyadic forest and sign sketches. Metal reuses the
+uploaded sub-means, block moments, forest
 moments, layout, sketches, and pair table across steps. A pending route
 whose attention graph has yet to evaluate is discarded before the next step
 and when capturing or exporting a prefix.
