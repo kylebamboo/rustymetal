@@ -38,6 +38,8 @@ const PROMPTS: [&str; 5] = [
 
 const USAGE: &str = "usage: kv_quality <model-dir|file.gguf> <text-file> [tokens] [--quant|--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--[no-]kv-tq4-protect-boundaries] [--fast|--exact|--t2] [--attn exact|flash|auto] [--kv-sparse-top-k N] [--window N --sinks S] [--group N] [--new N] [--decision-tokens] [--json]\n\
     --decode-after <pos>  Teacher-force one token at a time after prefill\n\
+    --tail-start <pos>    Start the single-comparison tail report at this token position\n\
+    --loop-passes <n>     Set a loaded looped model's inference depth\n\
     --kv-sparse-delta <off|diag|phase-smooth>  Summary correction (default diag)\n\
     --kv-sparse-tau-mass <f32>  Positive floor-mass scale (phase-smooth only; default 0.01)\n\
     --compare-exact  Compare decision-token KL and perplexity with T2\n\
@@ -55,6 +57,8 @@ struct Args<'a> {
     fast: bool,
     attn: Option<AttnImpl>,
     decode_after: Option<usize>,
+    tail_start: usize,
+    loop_passes: Option<usize>,
     compare_exact: bool,
     arms: Vec<ArmSpec>,
 }
@@ -71,6 +75,8 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
     let mut attn: Option<AttnImpl> = None;
     let (mut decode_after, mut delta, mut tau_mass) = (None, None, None);
     let mut compare_exact = false;
+    let mut tail_start = None;
+    let mut loop_passes = None;
     let mut raw_arms: Vec<&str> = Vec::new();
     let mut has_single_kv = false;
     let mut pos = vec![];
@@ -116,6 +122,8 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
                         )?);
                     }
                     "--decode-after" => decode_after = Some(parse_count(flag, val()?)?),
+                    "--tail-start" => tail_start = Some(parse_count(flag, val()?)?),
+                    "--loop-passes" => loop_passes = Some(parse_count(flag, val()?)?),
                     "--kv-sparse-delta" => {
                         delta = Some(match val()? {
                             "off" => DyadicDeltaMode::Off,
@@ -199,9 +207,12 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
         _ if pos.len() > 3 => return Err("too many positional arguments".into()),
         _ => return Err("expected <model-dir|file.gguf> and <text-file>".into()),
     };
+    if !arms.is_empty() && tail_start.is_some() {
+        return Err("--tail-start is only available for a single comparison".into());
+    }
     Ok(Some(Args {
         dir, text, n_tok, mode, tq4_protect_explicit, new, decision_tokens, json, fast, attn,
-        decode_after, compare_exact, arms,
+        decode_after, tail_start: tail_start.unwrap_or(TAIL_START), loop_passes, compare_exact, arms,
     }))
 }
 
@@ -322,7 +333,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Args {
         dir, text, n_tok, mut mode, tq4_protect_explicit, new, decision_tokens, json, fast, attn,
-        decode_after, compare_exact, arms,
+        decode_after, tail_start, loop_passes, compare_exact, arms,
     } = match parse_args(args.iter().map(String::as_str)) {
         Ok(Some(args)) => args,
         Ok(None) => {
@@ -339,6 +350,9 @@ fn main() -> Result<()> {
     let full = KvCacheConfig { prefill_chunk: Some(chunk), ..Default::default() };
     let dir = Path::new(dir);
     let (tok, mut m) = load_model_and_tokenizer(dir)?;
+    if let Some(passes) = loop_passes {
+        m.set_loop_passes(passes)?;
+    }
     m.exec_mode = if fast { ExecMode::Fast } else { ExecMode::Exact };
 
     let body = std::fs::read_to_string(text).map_err(|e| rustymetal::Error::Io(format!("{text}: {e}")))?;
@@ -385,6 +399,7 @@ fn main() -> Result<()> {
 
     let (mut exact_decision, mut exact_nll) = (KlStats::default(), 0.0);
     let (mut overall, mut tail) = (KlStats::default(), KlStats::default());
+    let mut early = KlStats::default();
     let (mut decision, mut bulk) = (KlStats::default(), KlStats::default());
     let mut decision_kls: Vec<f64> = Vec::new();
     let (mut nll_a, mut nll_b) = (0.0, 0.0);
@@ -431,7 +446,10 @@ fn main() -> Result<()> {
                     pb_tb, pa_tb,
                 );
             }
-            if p >= TAIL_START {
+            if p < 4096 {
+                early.add(r.kl, r.agrees);
+            }
+            if p >= tail_start {
                 tail.add(r.kl, r.agrees);
                 if let Some(mask) = &decisions {
                     if mask[p + 1] {
@@ -459,7 +477,7 @@ fn main() -> Result<()> {
                 let need_kl: Vec<bool> = (0..scored)
                     .map(|i| {
                         let p = offset + i;
-                        p >= TAIL_START && decisions.as_ref().is_some_and(|mask| mask[p + 1])
+                        p >= tail_start && decisions.as_ref().is_some_and(|mask| mask[p + 1])
                     })
                     .collect();
                 let ex_rows = score_exact_chunk_parallel(
@@ -551,11 +569,11 @@ fn main() -> Result<()> {
         };
         println!(
             concat!(
-                r#"{{"mode":{}, "exec_mode":"{}", "tok/s":{}, "text_tokens":{}, "teacher_forced":{}, "tail_start_pos":{}, "tail":{}{}{}, "#,
+                r#"{{"mode":{}, "exec_mode":"{}", "tok/s":{}, "text_tokens":{}, "teacher_forced":{}, "first_4k":{}, "tail_start_pos":{}, "tail":{}{}{}, "#,
                 r#""perplexity_full":{}, "perplexity_mode":{}, "greedy":{{"prompts":{}, "new_tokens":{}, "#,
                 r#""mean_identical_prefix":{}, "argmax_agree_pct":{}}}}}"#,
             ),
-            json_quote(&format!("{mode:?}")), tier, json_float(tok_per_sec), ids.len(), overall.json(), TAIL_START, tail.json(), groups, comparison,
+            json_quote(&format!("{mode:?}")), tier, json_float(tok_per_sec), ids.len(), overall.json(), early.json(), tail_start, tail.json(), groups, comparison,
             json_float(ppl_full), json_float(ppl_mode), PROMPTS.len(), new, prefix, greedy_agree,
         );
     } else {

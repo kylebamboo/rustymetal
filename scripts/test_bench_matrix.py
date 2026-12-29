@@ -7,11 +7,13 @@ stripping in failure reports. Run: `python3 scripts/test_bench_matrix.py`."""
 import inspect
 import os
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_matrix as bm
+import bench_kv_matrix as kv_matrix
 
 FOOTER = (
     "        0.00 real         0.00 user         0.00 sys\n"
@@ -81,6 +83,28 @@ class AttnAuto(unittest.TestCase):
         # non-load lines carry no resolved dtype/attn fields; non-RESULT lines parse to None
         self.assertEqual(bm.resolved_fields(bm.result_fields("RESULT kind=pp ctx=512 rep=0 tps=100.00")), {})
         self.assertIsNone(bm.result_fields("PROFILE pp ctx=512 total_ms=1.00"))
+
+
+class KvMatrixDispatch(unittest.TestCase):
+    def test_dyadic_requires_decode_attention_instead_of_prefill_seal(self):
+        args = SimpleNamespace(context=32768, bench_bin="bench_matrix", steps=1, reps=1, corpus=None)
+        base = (
+            "RESULT kind=kv_config kv_quant=none dyadic_top_k=256 loop_passes=0\n"
+            "RESULT kind=tg ctx=32768 tps=39.62\n"
+            "PROFILE pp ctx=512 t1_mla_dyadic_seal 47 nodes 2.540 ms\n"
+        )
+        for kernel, status in [
+            ("t1_mla_attn", "dispatch-error"),
+            ("t1_mla_dyadic_attn", "measured"),
+            ("t1_mla_dyadic_attend", "measured"),
+        ]:
+            with self.subTest(kernel=kernel):
+                row = {"mode": "mla-dyadic", "path": "model.gguf", "loop_passes": None}
+                profile = f"PROFILE tg ctx=32768 {kernel} 47 nodes 12.996 ms\n"
+                with mock.patch.object(kv_matrix, "timed", return_value=(base + profile, 22.0)):
+                    kv_matrix.run_arm(row, args)
+                self.assertEqual(row["status"], status)
+                self.assertEqual(row["results"][1]["tps"], "39.62")
 
 
 class Footer(unittest.TestCase):

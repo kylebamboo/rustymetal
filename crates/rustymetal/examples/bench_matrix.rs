@@ -39,7 +39,7 @@ use rustymetal::kvcache::{KvCacheConfig, KvUse};
 use rustymetal::{AttnImpl, Device, Dtype, Result, alloc};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--chunk 2048] [--reserve] [--profile] [--phase-metrics] [-h|--help]";
+const USAGE: &str = "usage: bench_matrix <file.gguf|model-dir> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto] [--kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2] [--kv-sparse-top-k N] [--[no-]kv-tq4-protect-boundaries] [--chunk 2048] [--loop-passes N] [--reserve] [--profile] [--phase-metrics] [-h|--help]";
 
 /// The store dtype `--kv-dtype auto` resolves to: a 16-bit activation dtype itself (`f16` or
 /// `bf16`), else `f16` (the dtype every f32-activation benchmark ran with).
@@ -118,6 +118,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut reserve = false;
     let mut profile = false;
     let mut phase_metrics = false;
+    let mut loop_passes = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if !a.starts_with('-') {
@@ -146,6 +147,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--decode" => decode = list(&val()),
             "--steps" => steps = val().parse().unwrap_or_else(|_| usage()),
             "--reps" => reps = val().parse().unwrap_or_else(|_| usage()),
+            "--loop-passes" => loop_passes = Some(val().parse().unwrap_or_else(|_| usage())),
             "--chunk" => chunk = val().parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| usage()),
             "--attn" => {
                 let v = val();
@@ -182,10 +184,16 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(path) = path else { usage() };
     kv.prefill_chunk = Some(chunk);
     let t = Instant::now();
-    let g = rustymetal::gguf::Gguf::open(&path, Device::Gpu)?;
-    g.check_arch()?;
-    let mut m = g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual: false, skip_mtp: true })?;
-    drop(g);
+    let mut m = if std::path::Path::new(&path).is_dir() {
+        rustymetal::nn::LlamaModel::load(std::path::Path::new(&path), Device::Gpu)?
+    } else {
+        let g = rustymetal::gguf::Gguf::open(&path, Device::Gpu)?;
+        g.check_arch()?;
+        g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual: false, skip_mtp: true })?
+    };
+    if let Some(passes) = loop_passes {
+        m.set_loop_passes(passes)?;
+    }
     m.exec_mode = rustymetal::ExecMode::Fast;
     if kv_auto {
         kv.store_dtype = Some(auto_kv_dtype(m.activation_dtype()));
@@ -200,10 +208,12 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     println!("{}", load_result(t.elapsed().as_secs_f64(), kv.store_dtype, attn));
     if phase_metrics {
         println!(
-            "RESULT kind=kv_config kv_quant={} kv_store_dtype={} sealed={} prefill_chunk={chunk}",
+            "RESULT kind=kv_config kv_quant={} kv_store_dtype={} sealed={} prefill_chunk={chunk} loop_passes={} dyadic_top_k={}",
             rustymetal::kvcache::kv_quant_name(kv.quant),
             kv.store_dt(m.activation_dtype()).name(),
             kv.quant.is_some_and(|q| q.is_sealed()),
+            m.nanbeige.map(|schedule| schedule.loops).unwrap_or(0),
+            kv.dyadic_sparse.map_or(0, |settings| settings.top_k),
         );
     }
     let weights = m.weight_bytes();
