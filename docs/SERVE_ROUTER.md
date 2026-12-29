@@ -116,7 +116,10 @@ only, and leaves `GET /lora-adapters` empty for that model. Decoder `GET /props`
 [KV cache identity](SERVE_PERSISTENCE.md#file-format-and-fingerprint).
 
 Routed Chat Completions, Responses, Messages, and embedding requests use the selected model's
-attached projectors and context limit. Decoder `GET /props` reports the selected model's
+attached projectors and context limit. Routed `/v1/embeddings` (`/embeddings`) supports
+bounded single-stream MJPEG AVI in `video_frames` under the process-wide 256 MiB video
+preparation pool; non-embedding routes refuse structured encoded video inputs with HTTP 400
+in the route's native error format after resolving the target model. Decoder `GET /props` reports the selected model's
 `modalities.vision` and `modalities.audio`. Routed Responses audio requires an explicit boolean
 `store`. A continuation can replay audio from the selected loaded model's response history.
 Both token-count routes reject audio. See [chat image and audio input](SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](SERVE_REFERENCE.md#multimodal-embeddings).

@@ -36,7 +36,7 @@ Features:
   Mamba2 state is stored separately at each exact prefix anchor. The memory check includes
   slot and radix state, staged replacements, and scan workspace sized to the serving prefill chunk.
   Fast execution and quantised, sealed, or sparse KV are refused before model load.
-  Tiered sealed-page KV spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` default `64` when `--kv-spill-dir` is set without `--kv-gpu-pages`, `--kv-spill-kappa K` default `2`, `--[no-]spill-deterministic` default on, `--[no-]kv-spill-transcode-v2b` default on; router keys `kv_spill_dir`, `kv_gpu_pages`, `kv_spill_kappa`, `spill_deterministic`, `kv_spill_transcode_v2b`) requires `--paged-kv` with Fast GPU sealed KV (`tq4`, `tq-k4v2`, or `tq-k3v2`) and at least one of `--kv-spill-dir` or `--kv-gpu-pages` (orphan modifiers and `0`/empty values exit `2`). Evicted `(layer, page_id)` payloads spill to host RAM or `1 MiB`-aligned `F_NOCACHE` NVMe slabs (bounded open slab descriptors, drained on graceful CLI interrupt shutdown; optionally transcoding `SealedTq4` V `4b -> 2b` with zero re-rotation), fault back in batched transfers at the per-slot step barrier under a scale-free Lagrangian dual LRU controller (retiring in-flight prefetch per slot across request completion, cancellation, continuation, and prefill), emit `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>` (`reason` in `kv_spill`, `ctx_shift`, `escalated_exact`; exposed via `Access-Control-Expose-Headers`, with SSE streams delaying response headers until the first post-admission event when spilling or `--context-shift` is active) on `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, and `/v1/responses` (plus Prometheus `rustymetal:kv_spill_*` series below), and support `kv_spill_escalate_exact: true` on `/v1/responses` with `previous_response_id` (`escalated_exact`, bypassing prefix cache and sparse/spilled KV).
+  Tiered sealed-page KV spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` default `64` when `--kv-spill-dir` is set without `--kv-gpu-pages`, `--kv-spill-kappa K` default `2`, `--[no-]spill-deterministic` default on, `--[no-]kv-spill-transcode-v2b` default on; router keys `kv_spill_dir`, `kv_gpu_pages`, `kv_spill_kappa`, `spill_deterministic`, `kv_spill_transcode_v2b`) requires `--paged-kv` with Fast GPU sealed KV (`tq4`, `tq-k4v2`, or `tq-k3v2`) and at least one of `--kv-spill-dir` or `--kv-gpu-pages` (orphan modifiers and `0`/empty values exit `2`). Evicted `(layer, page_id)` payloads spill to host RAM or `1 MiB`-aligned `F_NOCACHE` NVMe slabs (bounded open slab descriptors, drained on graceful CLI interrupt shutdown; optionally transcoding `SealedTq4` V `4b -> 2b` with zero re-rotation), fault back in batched transfers at the per-slot step barrier under a scale-free Lagrangian dual LRU controller (retiring in-flight prefetch per slot across request completion, cancellation, continuation, and prefill), emit `X-RustyMetal-Kv-Spill: <reason>;mass=<f32>;churn=<u32>;top_k=<k>;total_blocks=<b_t>` (`reason` in `kv_spill`, `ctx_shift`, `escalated_exact`; exposed via `Access-Control-Expose-Headers`, with SSE streams delaying response headers until the first post-admission event when spilling or `--context-shift` is active) on `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, and `/v1/responses` (plus Prometheus `rustymetal:kv_spill_*` series below), and support `kv_spill_escalate_exact: true` on `/v1/responses` with `previous_response_id` (`escalated_exact`, bypassing prefix cache and sparse/spilled KV; `true` without `previous_response_id` returns HTTP 400).
   gpt-oss rejects a KV window or quantisation override at cache construction.
 - `--low-mem` (caps the idle Metal buffer pool at `256 MiB`; uses a `512` prefill chunk unless `--prefill-chunk` is given; picks `--attn flash` when `--attn` is not given and the model is not Qwen4, Inkling 2, Llama 4 or Gemma 4 and `head_dim <= 512` (`LlamaModel::low_mem_flash`); picks `--kv-quant q8` when neither `--kv-quant` nor `--kv-dtype` is given, the cache is not flash + `--kv-window`, and the model accepts a Q8 cache; sets `--rewind-slots` to `1` and `--rewind-budget-mib` to `128` unless those flags are set; single-model mode only: refused with `-m ALIAS=PATH` / several `-m`, like `--slots auto`);
 - `--loop-passes N`: clamps a single-span looped decoder (`Inkling-2`, `Nanbeige`, `GLM 5.4`) to `1..=P` passes for reduced-FLOP serving (`LlamaModel::set_loop_passes`). Validated header-only pre-load (`exit 2` on non-looped, bidirectional encoder, or out-of-range values), folded into persisted KV `model_id` as `;loop_passes=N`, and configurable per model in `--models-config` (`"loop_passes": N`);
@@ -284,7 +284,7 @@ configured directory), `peft_type` (from the adapter config, default `"LORA"`), 
 
 ## OpenAI Responses API
 
-`POST /v1/responses` (+ `POST /v1/responses/input_tokens`): the request is translated onto the chat path (same rendering, tools, grammar, sampler extras). `input` is a string or `message` / `function_call` / `function_call_output` / `reasoning` items. Also supported: `instructions`, function `tools` (`strict` defaults to false), `tool_choice`, `max_output_tokens`, `text.format` (`text`/`json_object`/`json_schema`), `reasoning.effort` (`none` disables thinking), and `kv_spill_escalate_exact` (optional boolean, non-boolean returns HTTP 400; when `true` alongside `previous_response_id`, bypasses prefix cache and sparse/spilled KV for turn-boundary lossless recall, emits `X-RustyMetal-Kv-Spill: escalated_exact;...`, and increments `rustymetal:kv_spill_escalated_exact_total`). Output items are `reasoning` (`reasoning_text`), `message` and `function_call`. Hitting `max_output_tokens` gives `status: "incomplete"`. Streaming sends typed `response.*` SSE events with `sequence_number`, ending in `response.completed`, `response.incomplete` or `response.failed`. Use `previous_response_id` to continue a response from the same loaded model. The server retains
+`POST /v1/responses` (+ `POST /v1/responses/input_tokens`): the request is translated onto the chat path (same rendering, tools, grammar, sampler extras). `input` is a string or `message` / `function_call` / `function_call_output` / `reasoning` items. Also supported: `instructions`, function `tools` (`strict` defaults to false), `tool_choice`, `max_output_tokens`, `text.format` (`text`/`json_object`/`json_schema`), `reasoning.effort` (`none` disables thinking), and `kv_spill_escalate_exact` (optional boolean; non-boolean or `true` without `previous_response_id` returns HTTP 400 `invalid_request_error`; when `true` alongside `previous_response_id`, bypasses prefix cache and sparse/spilled KV for turn-boundary lossless recall, emits `X-RustyMetal-Kv-Spill: escalated_exact;...`, and increments `rustymetal:kv_spill_escalated_exact_total`). Output items are `reasoning` (`reasoning_text`), `message` and `function_call`. Hitting `max_output_tokens` gives `status: "incomplete"`. Streaming sends typed `response.*` SSE events with `sequence_number`, ending in `response.completed`, `response.incomplete` or `response.failed`. Use `previous_response_id` to continue a response from the same loaded model. The server retains
 response history in a bounded model-local in-memory LRU cache (`256` entries / `16 MiB`, keyed by 128-bit random `resp_<32-hex>` capability IDs; text entries own transcript data plus full lossless prompt+output `Vec<u32>` turn transcripts for `escalated_exact` recall and hold only weak Radix/rewind KV anchors without retaining GPU KV arrays) by default (`store` defaults to `true`). `store: false` disables storage for that
 response. Eligible ChatML continuations with a live KV anchor reuse cached prefix tokens via delta encoding; if the KV cache has evicted its prefix or template/policy rules require it, serving renders the saved transcript again.
 Instructions apply to the current request. Unknown or expired response IDs return 404.
@@ -465,7 +465,7 @@ Streamed calls are emitted when a call closes: OpenAI `/v1/chat/completions` coa
 ## Multimodal embeddings
 
 `POST /v1/embeddings` (also `/embeddings`) accepts text, token IDs, images, ordered
-video frame images, and WAV audio. Attach the projector for each modality with
+video frame images, bounded single-stream Motion JPEG AVI 1.0 clips, and WAV audio. Attach the projector for each modality with
 `--mmproj`. Compatible standard causal stacks and BERT-family encoders such as
 EuroBERT can use the `qwen3vl_merger` vision and `qwen2.5o` Whisper audio projectors.
 Attachment checks projector width and tokenizer markers. Audio HTTP input is supported on
@@ -500,11 +500,33 @@ in its own `content` object or nested array for a batch. Typed text parts accept
 `text` or `input_text` as the type. Typed `video_frames` parts also accept the
 `frames` field.
 
-Each image or frame requires an image base64 data URI. Each video needs at least
+Each image or still frame requires an image base64 data URI. Each video needs at least
 one frame. An animated WebP entry in `video_frames` expands to its composited frames
-in file order. A request can contain at most 16 standalone images and 32 images
-plus expanded video frames in total. Standalone animated WebP images use the first
-composited frame. A separate limit allows four audio clips across
+in file order. A `video_frames` entry may also be a `data:video/x-msvideo;base64,...`
+URI string or `{"url": "..."}` object holding a single-stream AVI 1.0 clip with one
+baseline Motion JPEG stream (at most one encoded video clip per request). A request
+can contain at most 16 standalone images and 32 images plus expanded video frames in
+total. Standalone animated WebP images use the first composited frame.
+
+Encoded AVI clips enforce a 16 MiB decoded size limit (checked from the base64 length
+before decoding), 4 MiB per sample, 2048 pixels per edge, 2,097,152 pixels per frame,
+1024 RIFF chunks, and 64 MiB of live preparation memory per clip. When a request carries
+an AVI clip, the combined visual total across all standalone images, image/WebP frames,
+and AVI frames is capped at 32 frames and 8,388,608 total pixels before pixel decode.
+Active HTTP video preparation shares a process-wide 256 MiB pool (`64 MiB` per clip,
+up to 4 concurrent clips), returning HTTP 429 `rate_limit_error`
+(`"server video preparation budget is full"`) when full and releasing the lease when
+the prepared frames are dropped. The server checks expanded context bounds and encoder
+batch limits before decoding AVI pixels, and decodes the full clip before reserving
+`MediaStore` handles or preparing sibling parts so corrupt trailing frames do not leak
+handles. Other encoded video formats inside `video_frames` return HTTP 400
+(`"video: expected AVI with one baseline MJPEG stream"`). `input_video` / `video_url`
+fields, encoded video in image slots, and structured video inputs on any non-embedding
+route (chat, completions, responses, messages, token-count, rerank, or Ollama routes)
+return HTTP 400 (`"encoded video input is supported only in video_frames on embedding endpoints"`)
+in that endpoint's error format.
+
+A separate limit allows four audio clips across
 the request. `input_audio` takes `{"format":"wav","data":"BASE64_WAV"}` (the format
 is case-insensitive). `audio_url` takes a `data:audio/wav;base64,...` URI string or
 a `{"url":"..."}` object. The URI also accepts `audio/x-wav` and `audio/wave`.

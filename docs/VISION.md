@@ -435,8 +435,10 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
 | 4 | **done** (e2e: §8) Qwen4 integration: multimodal prompt type (tokens + image spans), M-RoPE tables + `pos_delta` in the KV cache, QSA pool positions, `generate --image`, `serve --mmproj` with OpenAI / Anthropic / Ollama image parts, cache keys, refusals; end-to-end vs `llama-mtmd-cli` at temperature 0. |
 | 5 | **done** (e2e: §8) Gemma 4 encoder, non-causal image block, unscaled image rows; same checks. |
 
-The embedding interfaces accept video as ordered still image frames. The caller
-extracts the frames before submission. See [embedding formats](SERVE_REFERENCE.md#multimodal-embeddings)
+The embedding interfaces (`embed --video-frames` and HTTP `/v1/embeddings` `video_frames`)
+accept ordered still image frames, animated WebP files, or a bounded single-stream
+baseline Motion JPEG AVI 1.0 clip. Non-embedding HTTP routes refuse encoded video inputs.
+See [embedding formats](SERVE_REFERENCE.md#multimodal-embeddings)
 and the [FP contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
 Vision uses local files or inline data. The `qwen2.5o` WAV tower can share the same media store on compatible hosts. See [chat image and audio input](SERVE_REFERENCE.md#image-and-audio-input---mmproj) and [multimodal embeddings](SERVE_REFERENCE.md#multimodal-embeddings).
 `--image-min-tokens` and `--image-max-tokens` are available in `serve`, `generate`, and `embed`

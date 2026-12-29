@@ -124,13 +124,32 @@ and decode boundaries as serving.
 
 ## 3. Multimodal `inputs_embeds` Splicing & Post-Splice Readout (Tier T2)
 
-**Local Motion JPEG AVI.** A single-stream AVI 1.0 clip in
-`embed --video-frames` contributes one ordered vision span in physical frame
+**Motion JPEG AVI.** A single-stream AVI 1.0 clip in `embed --video-frames` or
+HTTP `POST /v1/embeddings` (`/embeddings`) `video_frames` (`data:video/x-msvideo;base64,...`,
+at most one clip per request) contributes one ordered vision span in physical frame
 order. Each complete baseline JPEG sample uses the standalone JPEG integer
 reconstruction and content digest. RGB8 bytes, projector token counts, and
 frame order match the same samples supplied as separate JPEG files. For each
 backend in Exact mode, the final embedding matches the ordered JPEG list at
 **0 ULP** (`to_bits()`), including a one-frame clip and cold replay.
+
+HTTP admission checks the base64 decoded length (`<= 16_777_216` bytes) before
+decoding, acquires one `67_108_864`-byte slot from the process-wide `268_435_456`-byte
+`VideoPrepLease` pool (up to 4 concurrent clips; HTTP 429 `rate_limit_error` when full,
+held until the prepared span is dropped), validates the AVI container and baseline JPEG
+headers, enforces combined request caps of `<= 32` total frames and `<= 8_388_608` total
+pixels across standalone images, image/WebP frames, and AVI frames when a clip is present,
+and checks expanded sequence length and encoder batch work limits before decoding pixels.
+The server decodes and resizes the entire clip before reserving `MediaStore` handles or
+preparing sibling parts so corrupt trailing entropy cannot leak handles. Other encoded
+video formats inside `video_frames` return HTTP 400
+(`"video: expected AVI with one baseline MJPEG stream"`), while `input_video` / `video_url`
+parts, video in image slots, and structured video on non-embedding routes return HTTP 400
+(`"encoded video input is supported only in video_frames on embedding endpoints"`).
+[AVI parser](../crates/rustymetal/src/video.rs) ·
+[Video lease pool](../crates/rustymetal/src/video/lease.rs) ·
+[HTTP video admission](../crates/rustymetal/src/serve/embed_parse.rs) ·
+[Route video refusal](../crates/rustymetal/src/serve/media.rs)
 
 **Vision planning and frame order.** Each image or frame sequence contributes one
 vision placeholder. The tokenizer must emit exactly one placeholder per media item

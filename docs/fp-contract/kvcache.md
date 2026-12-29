@@ -699,6 +699,14 @@ trunk clamps that slot's logical trunk length and clears its tail. Rewind to zer
 the slot's trunk reference and clears its tail. `stores()` and `planes()` lazily materialise
 the full logical K/V rows for inspection. Saving writes the logical rows in prefix-to-tail
 order. Context shift materialises those rows before rotating and replacing the cache.
+Radix prefix exports (`export_shared_prefix`, `export_shared_from_snapshot`, and
+`export_shared_stateless_at` via `export_shared_snapshot` / `export_shared_layers_at`)
+compact over-allocated full-attention (`LayerLayout::Full`) floating-point K/V planes and
+auxiliary `qwen4_idx_k` / `mla_kv` stores whose sequence axis (`-2`) exceeds `prefix_len`
+by copying and evaluating `0..prefix_len` (`trim_prefix_rows`). Stores already at physical
+length `<= prefix_len` (including an existing `SharedKvTrunk` of matching length) are
+reused without copying; SWA ring layers (`LayerLayout::Ring`) and `qwen4_idx_pool` keep
+their physical buffers.
 [Shared trunk implementation](../../crates/rustymetal/src/kvcache/shared_trunk.rs) · [Attention dispatch and reduction](attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
 
 ### GLM-5.4 `glm_loop` 106-slot KV storage and Two-Bank Sparse MLA
@@ -1359,7 +1367,8 @@ Opt-in serving KV page spilling (`--kv-spill-dir DIR`, `--kv-gpu-pages N` defaul
   (and per-model router `rustymetal:model_kv_spill_*`), and `ResponseStore` retains full prompt+output
   `Vec<u32>` turn transcripts for opt-in turn-boundary lossless recall on `/v1/responses`
   (`kv_spill_escalate_exact: true` with `previous_response_id`, emitting `escalated_exact` and bypassing
-  prefix cache and sparse/spilled KV).
+  prefix cache and sparse/spilled KV; `kv_spill_escalate_exact: true` without `previous_response_id`
+  returns HTTP 400 `"kv_spill_escalate_exact requires previous_response_id"`).
 
 The Qwen3.5 and LFM2-MoE serving fixtures compare dense `SealedTq4` lossless NVMe spill
 (`kv_spill_transcode_v2b: false`) against the same paged configuration with spilling disabled.

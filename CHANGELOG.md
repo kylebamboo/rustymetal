@@ -7,6 +7,25 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Bounded single-stream baseline Motion JPEG AVI 1.0 support on HTTP `POST /v1/embeddings`
+  (`/embeddings`) `video_frames` across decoder, encoder, and router servers, plus structured
+  encoded-video refusal on all non-embedding HTTP routes
+  (`crates/rustymetal/src/serve/{embed_parse,media,encoder,router_serve}.rs`,
+  `crates/rustymetal/src/serve.rs`, `crates/rustymetal/src/video.rs`,
+  `crates/rustymetal/src/video/lease.rs`):
+  - Accepts at most one `data:video/x-msvideo;base64,...` clip per request under the existing
+    AVI bounds (`<= 16 MiB` decoded checked pre-decode, `<= 4 MiB`/sample, `<= 2048` px/edge,
+    `<= 2,097,152` px/frame, `<= 1024` RIFF chunks, `<= 64 MiB` preparation) and combined
+    request caps (`<= 32` frames, `<= 8,388,608` total pixels), governed by a process-wide
+    `256 MiB` (`4 × 64 MiB`) `VideoPrepLease` pool (`HTTP 429 rate_limit_error` when full).
+  - Checks expanded sequence length and encoder batch limits before pixel decode, decodes the
+    full clip before reserving `MediaStore` handles or preparing sibling parts, matches ordered
+    JPEG embeddings at `0 ULP` in Exact mode, and refuses encoded video in `input_video` /
+    `video_url`, image slots, or non-embedding routes with HTTP 400 in each route's native error
+    format.
+    [Serving reference](docs/SERVE_REFERENCE.md#multimodal-embeddings) ·
+    [Audio/multimodal contract](docs/FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
+
 - Slice 3 dyadic sparse sealed-KV GPU `sub16` routing, single-pass GPU summary sync, and cached
   GPU per-block moments (`crates/kernels/src/msl/fast/dyadic_sub16_t1.metal`,
   `crates/kernels/src/msl/fast/flash_decode_dyadic_tq4_t1.metal`,
@@ -39,6 +58,15 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   [CLI reference](docs/CLI_REFERENCE.md#52-benchmark--diagnostic-tools-rustymetal-subcommand--examples)
 
 ### Changed
+
+- `POST /v1/responses` now rejects `kv_spill_escalate_exact: true` without `previous_response_id`
+  with HTTP 400 `"kv_spill_escalate_exact requires previous_response_id"` instead of silently
+  ignoring it, and radix prefix exports (`export_shared_prefix` / `export_shared_from_snapshot` /
+  `export_shared_stateless_at`) now compact over-allocated full-attention float K/V and
+  `qwen4_idx_k` / `mla_kv` stores to `0..prefix_len` while preserving SWA ring sharing
+  (`crates/rustymetal/src/serve/responses.rs`, `crates/rustymetal/src/kvcache/shared_trunk.rs`).
+  [Serving reference](docs/SERVE_REFERENCE.md#openai-responses-api) ·
+  [KV contract](docs/fp-contract/kvcache.md#shared-radix-kv-trunk)
 
 - `DyadicSparseConfig::new` (and `--kv-sparse-top-k` across CLIs) now defaults to
   `DyadicRouterMode::Sub16` (previously `SimHash`) and `DyadicDeltaMode::Off` (previously
