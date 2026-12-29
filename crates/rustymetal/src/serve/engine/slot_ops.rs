@@ -83,7 +83,7 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
     Ok(body)
 }
 
-fn reset_slot(
+pub(in crate::serve) fn reset_slot(
     slot: &mut EngineSlot,
     mut fresh: crate::kvcache::KvCache,
     sched: Option<&super::SharedScheduler>,

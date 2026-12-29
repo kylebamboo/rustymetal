@@ -28,6 +28,8 @@ pub(super) fn handle_chat_completions(
     let root = parse_json_body(req)?;
     let disable_think = thinking_disabled_with_defaults(&root, &sched.chat_render.default_kwargs);
     let opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
+    let loop_depth = super::loop_depth::parse(&root, sched)?;
+    let loop_usage = super::loop_depth::usage_field(loop_depth, sched);
     let (ext, lp_out) = logprobs::parse_sample_ext(&root, true, tok.vocab_size())?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
     let mut audio = sched.audio().map(|a| super::chat::AudioParts { marker: a.marker.clone(), files: Vec::new() });
@@ -108,6 +110,7 @@ pub(super) fn handle_chat_completions(
 
     let mut cache = GenerationCache::request(req, &root, if tool_choice == tools::ToolChoice::None { &[] } else { &tool_defs }, &mut enc, n_prompt);
     cache.kv_spill = Some(Arc::clone(&spill_state));
+    cache.loop_depth = loop_depth;
     let active_tools = if tool_choice == tools::ToolChoice::None || tool_defs.is_empty() {
         None
     } else {
@@ -130,7 +133,7 @@ pub(super) fn handle_chat_completions(
             system_prefix_len: enc.system_prefix_len,
             history_calls: enc.history_calls,
             explicit_prefix_len,
-            cache_prompt: opts.cache_prompt,
+            cache_prompt: opts.cache_prompt && loop_depth.is_none(),
             stream: opts.stream,
             protocol: enc.protocol,
             split_reasoning: opts.split_reasoning,
@@ -237,7 +240,7 @@ pub(super) fn handle_chat_completions(
                     if opts.include_usage {
                         let prefix_break = json_quote(&admission.info.to_string());
                         let usage_chunk = format!(
-                            "{{\"id\":{id_q},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_q},\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}},\"prefix_break\":{prefix_break}}}}}",
+                            "{{\"id\":{id_q},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_q},\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}{loop_usage},\"prefix_break\":{prefix_break}}}}}",
                             prompt_tokens + completion_tokens
                         );
                         let _ = write_sse_data(stream, &usage_chunk);
@@ -299,7 +302,7 @@ pub(super) fn handle_chat_completions(
                         String::new()
                     };
                     let body = format!(
-                        "{{\"id\":{id_q},\"object\":\"chat.completion\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_repr}{reasoning_field}{tc_field}}}{lp_field},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}}}",
+                        "{{\"id\":{id_q},\"object\":\"chat.completion\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_repr}{reasoning_field}{tc_field}}}{lp_field},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}{loop_usage}}}}}",
                         json_quote(finish_reason),
                         prompt_tokens + completion_tokens
                     );
@@ -323,6 +326,8 @@ pub(super) fn handle_raw_completions(
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
     let opts = parse_gen_opts(&root, sched, SamplingContext::raw())?;
+    let loop_depth = super::loop_depth::parse(&root, sched)?;
+    let loop_usage = super::loop_depth::usage_field(loop_depth, sched);
     let (ext, lp_out) = logprobs::parse_sample_ext(&root, false, tok.vocab_size())?;
     let Some(prompt_str) = root.get("prompt").and_then(Json::as_str) else {
         return Err((400, "invalid_request_error", "missing string \"prompt\" field".into()));
@@ -369,6 +374,7 @@ pub(super) fn handle_raw_completions(
     let (tx, rx) = mpsc::channel();
     let mut cache = GenerationCache::lane_only(req, &root);
     cache.kv_spill = Some(Arc::clone(&spill_state));
+    cache.loop_depth = loop_depth;
 
     sched
         .try_enqueue(GenerationJob {
@@ -378,7 +384,7 @@ pub(super) fn handle_raw_completions(
             system_prefix_len: 0,
             history_calls: 0,
             explicit_prefix_len: opts.cache_prefix_tokens,
-            cache_prompt: opts.cache_prompt,
+            cache_prompt: opts.cache_prompt && loop_depth.is_none(),
             stream: opts.stream,
             protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
             split_reasoning: false,
@@ -438,7 +444,7 @@ pub(super) fn handle_raw_completions(
                 JobEvent::Done { finish_reason, prompt_tokens, reused_tokens, completion_tokens, .. } => {
                     let usage_field = if opts.include_usage {
                         format!(
-                            ",\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}",
+                            ",\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}{loop_usage}}}",
                             prompt_tokens + completion_tokens
                         )
                     } else {
@@ -475,7 +481,7 @@ pub(super) fn handle_raw_completions(
                     let tq = json_quote(&text_out);
                     let (lp_field, probs_field) = raw_logprob_fields(tok, lp_out, &all_lps, &mut 0);
                     let body = format!(
-                        "{{\"id\":{id_q},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_q},\"content\":{tq}{probs_field},\"choices\":[{{\"index\":0,\"text\":{tq}{lp_field},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}}}}}",
+                        "{{\"id\":{id_q},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_q},\"content\":{tq}{probs_field},\"choices\":[{{\"index\":0,\"text\":{tq}{lp_field},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{reused_tokens}}}{loop_usage}}}}}",
                         json_quote(finish_reason),
                         prompt_tokens + completion_tokens
                     );

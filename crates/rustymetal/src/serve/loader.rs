@@ -525,6 +525,7 @@ fn build_loaded_bundle_with_wsp(
         watcher,
     );
     sched.set_embeddings_only(cfg.serve.embeddings_only);
+    sched.set_nanbeige_depth(model.nanbeige.map(|schedule| schedule.loops));
     sched.set_paged_kv(cfg.serve.paged_kv);
     sched.set_paged_kv_test_blocks(cfg.serve.paged_kv_test_blocks);
     sched.set_max_position_embeddings(model.max_position_embeddings);

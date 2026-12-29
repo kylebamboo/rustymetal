@@ -38,6 +38,7 @@ pub struct GenerationCache {
     pub(super) response_anchor: Option<Arc<super::responses::store::PendingAnchor>>,
     pub(super) kv_spill: Option<Arc<super::ctx_shift::RequestSpillState>>,
     pub(super) escalate_exact: bool,
+    pub(super) loop_depth: Option<usize>,
 }
 
 impl GenerationCache {
@@ -118,9 +119,9 @@ pub struct GenerationJob {
 impl GenerationJob {
     pub fn has_media(&self) -> bool { !self.media.is_empty() || !self.audio.is_empty() }
     pub(super) fn is_aux(&self) -> bool { self.cache.lane == aux_lane::RequestLane::Aux }
-    pub(super) fn allow_spec(&self) -> bool { !self.is_aux() }
+    pub(super) fn allow_spec(&self) -> bool { !self.is_aux() && self.cache.loop_depth.is_none() }
 
-    pub(super) fn needs_slot_step(&self) -> bool { self.is_aux() }
+    pub(super) fn needs_slot_step(&self) -> bool { self.is_aux() || self.cache.loop_depth.is_some() }
 
     pub(super) fn max_prefix_reuse(&self) -> usize {
         let end = self.prompt_tokens.len().saturating_sub(1);
@@ -288,6 +289,7 @@ pub struct SharedScheduler {
     paged_kv_test_blocks: AtomicUsize,
     /// Optional model `max_position_embeddings` used to bound `/v1/embeddings` pre-decode (`min(max_pos, ctx_size)`).
     max_pos: std::sync::OnceLock<usize>,
+    pub(super) nanbeige_depth: std::sync::OnceLock<usize>,
     /// Pre-decode refusal message when the causal host does not support `hidden_from_embeds`.
     causal_embed_inputs_err: std::sync::OnceLock<String>,
     /// Default causal pooling mode (`--pooling` or GGUF `{arch}.pooling_type`).
@@ -400,6 +402,7 @@ impl SharedScheduler {
             paged_kv: AtomicBool::new(false),
             paged_kv_test_blocks: AtomicUsize::new(0),
             max_pos: std::sync::OnceLock::new(),
+            nanbeige_depth: std::sync::OnceLock::new(),
             causal_embed_inputs_err: std::sync::OnceLock::new(),
             default_embed_pooling: std::sync::OnceLock::new(),
             kv_quant: std::sync::OnceLock::new(),

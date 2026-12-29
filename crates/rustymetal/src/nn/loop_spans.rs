@@ -169,15 +169,20 @@ impl LlamaModel {
     /// Start a Nanbeige request at a depth between one and the loaded model's loop count.
     /// The model's weights and default schedule are shared immutably across requests.
     pub fn nanbeige_request(&self, passes: usize) -> Result<NanbeigeRequest<'_>> {
+        let schedule = self.nanbeige_schedule(passes)?;
+        let mut cache = KvCache::new(schedule.logical_layers(), Default::default());
+        cache.allow_shared_trunk = false;
+        Ok(NanbeigeRequest { model: self, schedule, cache })
+    }
+
+    pub(crate) fn nanbeige_schedule(&self, passes: usize) -> Result<NanbeigeLoop> {
         let schedule = self.nanbeige.ok_or_else(|| {
             Error::InvalidArgument("request-local loop passes require a Nanbeige model".into())
         })?.with_passes(passes)?;
         if schedule.phys_layers == 0 || schedule.phys_layers != self.layers.len() {
             return Err(Error::InvalidArgument("Nanbeige request schedule does not match the loaded blocks".into()));
         }
-        let mut cache = KvCache::new(schedule.logical_layers(), Default::default());
-        cache.allow_shared_trunk = false;
-        Ok(NanbeigeRequest { model: self, schedule, cache })
+        Ok(schedule)
     }
 }
 

@@ -42,6 +42,7 @@ pub mod fuse_adapter;
 pub mod http;
 pub mod ingress;
 mod loader;
+mod loop_depth;
 pub mod media;
 pub mod logprobs;
 mod metrics;
@@ -420,6 +421,7 @@ pub fn serve_with_listener_spec(
         chat_render,
     );
     sched.set_embeddings_only(cfg.embeddings_only);
+    sched.set_nanbeige_depth(model.nanbeige.map(|schedule| schedule.loops));
     sched.set_paged_kv(cfg.paged_kv);
     sched.set_paged_kv_test_blocks(cfg.paged_kv_test_blocks);
     sched.set_max_position_embeddings(model.max_position_embeddings);

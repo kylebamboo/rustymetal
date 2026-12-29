@@ -157,6 +157,18 @@ fn admit_onto_slot(
     ctx: &EngineCtx<'_>, st: &mut EngineState, job: GenerationJob, enqueued_at: Instant, slot_idx: usize, max_reuse: usize,
     admit_i: usize, admit_prompts: &[Vec<u32>],
 ) {
+    let depth_cache = match job.cache.loop_depth.map(|depth| {
+        if st.paged.is_some() || job.is_aux() || job.has_media() {
+            return Err(crate::Error::Unsupported("loop_depth requires a contiguous text generation slot".into()));
+        }
+        crate::serve::loop_depth::new_cache(ctx.model, ctx.kv_cfg, depth)
+    }).transpose() {
+        Ok(cache) => cache,
+        Err(e) => {
+            let _ = job.tx.send(JobEvent::Error { code: 400, message: e.to_string() });
+            return;
+        }
+    };
     let slot_lora = match ctx.sched.lora.resolve_slot(&job.lora) {
         Ok(a) => a,
         Err(e) => {
@@ -212,7 +224,10 @@ fn admit_onto_slot(
         0
     };
     let prev_lcp = slot_lcp.max(radix_lcp).max(peer_lcp);
-    let reused = match if let Some(paged) = st.paged.as_mut() {
+    let reused = match if let Some(cache) = depth_cache {
+        super::slot_ops::reset_slot(slot, cache, Some(ctx.sched));
+        Ok(0)
+    } else if let Some(paged) = st.paged.as_mut() {
         if job.is_aux() {
             crate::serve::paged::reset_paged_slot(slot, Some(ctx.sched), paged.spill.as_mut());
             Ok(0)

@@ -531,7 +531,7 @@ pub(super) fn step_slot(
                 turn.capture(slot, &act.job.prompt_tokens[..act.prefill_pos], slot.mtp_last_hc.as_ref(), ring_cfg, sched, model, generation_end);
             }
             let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
-            let logits = model.forward(chunk, slot.cache.require_contiguous_mut()?, true)?;
+            let logits = super::loop_depth::forward(model, slot.cache.require_contiguous_mut()?, chunk, act.job.cache.loop_depth)?;
             let ch_hc = slot.cache.require_contiguous_mut()?.qwen4_last_res_hc.take();
             let new_last_hc = if sidecar {
                 super::spec_sidecar::last_hidden(ch_hc, model.config.hidden_size, None)?
@@ -641,7 +641,7 @@ pub(super) fn step_slot(
                 }
                 batch_in.push(ftok);
             }
-            let next = model.forward(&batch_in, slot.cache.require_contiguous_mut()?, true)?;
+            let next = super::loop_depth::forward(model, slot.cache.require_contiguous_mut()?, &batch_in, act.job.cache.loop_depth)?;
             let ff_last_hc = if sidecar {
                 super::spec_sidecar::last_hidden(slot.cache.require_contiguous_mut()?.take_mtp_hidden(), model.config.hidden_size, None)?
             } else {
@@ -706,7 +706,7 @@ pub(super) fn step_slot(
         }
     }
 
-    let next = model.forward(&[sampled], slot.cache.require_contiguous_mut()?, true)?;
+    let next = super::loop_depth::forward(model, slot.cache.require_contiguous_mut()?, &[sampled], act.job.cache.loop_depth)?;
     let single_lhc = if sidecar {
         super::spec_sidecar::last_hidden(slot.cache.require_contiguous_mut()?.take_mtp_hidden(), model.config.hidden_size, None)?
     } else {

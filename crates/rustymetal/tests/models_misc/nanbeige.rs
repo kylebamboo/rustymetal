@@ -149,6 +149,78 @@ fn request_depth_is_exact_across_devices() {
 }
 
 #[test]
+fn http_loop_depth_keeps_contiguous_slot_prefixes_isolated() {
+    use rustymetal::gguf::{ArrayValue, Header, Value};
+    use rustymetal::json;
+    use rustymetal::serve::{ServeConfig, serve_with_listener};
+    use rustymetal::tokenizer::Tokenizer;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let _g = serial();
+    let model = Gguf::open(fixture("model.gguf"), Device::Cpu).unwrap().load_model().unwrap();
+    let mut vocab = vec!["Ġ".into()];
+    vocab.extend((b'!'..=b'_').map(|byte| char::from(byte).to_string()));
+    let tok = Tokenizer::from_gguf_header(&Header {
+        version: 3, alignment: 32, tensors: vec![], data_start: 32,
+        metadata: vec![
+            ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(vocab))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(vec![1; 64]))),
+        ],
+    }).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = ServeConfig { ctx_size: 128, prefill_chunk: 4, slots: 2, ..Default::default() };
+    std::thread::scope(|s| {
+        struct Stop(rustymetal::serve::ShutdownHandle);
+        impl Drop for Stop {
+            fn drop(&mut self) { self.0.shutdown(); }
+        }
+        let server = s.spawn(|| serve_with_listener(listener, &model, &tok, cfg, Some(tx)));
+        let handle = Stop(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        let run = |depth: Option<u8>| {
+            let depth = depth.map_or_else(String::new, |n| format!(",\"loop_depth\":{n}"));
+            let body = format!(r#"{{"prompt":"ABC DEF GH IJK","temperature":0,"max_tokens":3,"logprobs":1,"cache_prompt":true{depth}}}"#);
+            let mut conn = TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(conn, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            response
+        };
+        let (shallow, deep) = {
+            let shallow = s.spawn(move || run(Some(1)));
+            let deep = run(Some(2));
+            (shallow.join().unwrap(), deep)
+        };
+        let again = run(Some(1));
+        let default = run(None);
+        let bad = run(Some(3));
+        drop(handle);
+        server.join().unwrap().unwrap().1.unwrap();
+        let response = |raw: &str| {
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            assert!(head.contains(" 200 "), "{raw}");
+            json::parse(body).unwrap()
+        };
+        let (a, b, c, d) = (response(&shallow), response(&deep), response(&again), response(&default));
+        for (value, depth) in [(&a, 1), (&b, 2), (&c, 1), (&d, 2)] {
+            let usage = value.get("usage").unwrap();
+            assert_eq!(usage.get("effective_loop_depth").and_then(json::Json::as_u64), Some(depth));
+            assert_eq!(usage.get("prompt_tokens_details").unwrap().get("cached_tokens").and_then(json::Json::as_u64), Some(0));
+        }
+        assert_eq!(a.get("choices"), c.get("choices"));
+        assert_eq!(b.get("choices"), d.get("choices"));
+        assert!(bad.starts_with("HTTP/1.1 400 "), "{bad}");
+    });
+}
+
+#[test]
 fn edits_that_assume_one_weight_set_per_layer_are_refused() {
     let _g = serial();
     use rustymetal::abliterate::{DirectionBundle, ExciseConfig, Rank1LoraConfig, excise_model, to_rank1_lora};

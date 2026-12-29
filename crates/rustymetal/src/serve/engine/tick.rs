@@ -496,6 +496,11 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
     match step_res {
         Ok(true) => {
             crate::serve::batch_prefill::complete_slot(ctx, &mut st.radix, &mut st.clock, &mut st.slots, slot_idx, &mut act);
+            if act.job.cache.loop_depth.is_some() && let Ok(cache) = ctx.model.new_cache_with(ctx.kv_cfg) {
+                let slot = &mut st.slots[slot_idx];
+                super::slot_ops::reset_slot(slot, cache, Some(ctx.sched));
+                ctx.sched.update_slot(slot.id, false, None, 0, act.completion_tokens);
+            }
             evaluated
         }
         Ok(false) => {

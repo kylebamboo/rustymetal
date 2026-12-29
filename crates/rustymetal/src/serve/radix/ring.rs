@@ -469,7 +469,7 @@ pub(in crate::serve) fn cancel_active_slot(
         !c.poisoned && crate::eval(&c.arrays()).is_ok()
     });
     if slot.cache.is_paged() { return; }
-    if !cache_ok {
+    if !cache_ok || act.job.cache.loop_depth.is_some() {
         if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
             fresh.set_radix_owner_id(sched.radix_owner_id());
             fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
