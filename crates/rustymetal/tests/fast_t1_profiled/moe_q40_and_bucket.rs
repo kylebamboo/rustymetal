@@ -462,8 +462,7 @@ fn t1_gguf_q40_large_n_schedule_zero_ulp_vs_nr2_sg2_and_qmv_add() {
 
     // Direct 0-ULP verification of `(4, 4)` variant vs `(2, 2)` on odd tail N = 37, K = 96.
     let ctx = Context::new().unwrap();
-    let planes = reference::gguf::repack(GgufFormat::Q4_0, &raw_small, n_small, k).unwrap();
-    let q_buf = ctx.buffer(&planes.qs).unwrap();
+    let q_buf = ctx.buffer(&raw_small).unwrap();
     let x_buf = ctx.buffer(&xv).unwrap();
     let o_22 = ctx.empty::<f32>(n_small).unwrap();
     let o_44 = ctx.empty::<f32>(n_small).unwrap();
