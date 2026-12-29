@@ -96,6 +96,49 @@ fn matmul_norms_and_losses() {
     }, &[rand(&mut r, &[4, 3], -1.0, 1.0)], 1e-2, 2e-2);
 }
 
+fn check_ragged_matmul_vjp(device: Device) {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (m, n, k) = (103, 19, 99);
+    let mut rng = Rng::new(103);
+    let a = rand(&mut rng, &[m, k], -1.0, 1.0);
+    let b = rand(&mut rng, &[k, n], -1.0, 1.0);
+    let cotangent = rand(&mut rng, &[m, n], -0.5, 0.7);
+
+    // For C = A B and upstream G, dA = G B^T and dB = A^T G. Form each
+    // entry directly with the reference's k-ordered FMA chain.
+    use reference::linalg::dot_chain;
+    let da: Vec<_> = (0..m * k)
+        .map(|index| {
+            let (i, j) = (index / k, index % k);
+            dot_chain(n, |t| cotangent.0[i * n + t], |t| b.0[j * n + t]).to_bits()
+        })
+        .collect();
+    let db: Vec<_> = (0..k * n)
+        .map(|index| {
+            let (i, j) = (index / n, index % n);
+            dot_chain(m, |t| a.0[t * k + i], |t| cotangent.0[t * n + j]).to_bits()
+        })
+        .collect();
+
+    let primals = arrays(&[a, b], device);
+    let upstream = arrays(&[cotangent], device);
+    let (_, grads) = vjp(|p| Ok(vec![p[0].try_matmul(&p[1])?]), &primals, &upstream).unwrap();
+    assert_eq!(grads[0].shape(), [m, k]);
+    assert_eq!(grads[1].shape(), [k, n]);
+    assert_eq!(grads[0].to_bits().unwrap(), da, "{device:?} ragged matmul dA");
+    assert_eq!(grads[1].to_bits().unwrap(), db, "{device:?} ragged matmul dB");
+}
+
+#[test]
+fn ragged_matmul_vjp_cpu() {
+    check_ragged_matmul_vjp(Device::Cpu);
+}
+
+#[test]
+fn ragged_matmul_vjp_metal() {
+    check_ragged_matmul_vjp(Device::Gpu);
+}
+
 #[test]
 fn fused_ops_differentiate_through_their_definitions() {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());

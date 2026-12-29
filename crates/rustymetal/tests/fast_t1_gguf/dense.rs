@@ -47,6 +47,7 @@ fn t1_dense_simdgroup_matrix_matches_t2_exact_across_dtypes_and_edge_shapes() {
         (1, 32, 64, 128),
         (1, 64, 64, 64),
         (1, 65, 130, 257),
+        (1, 103, 19, 99),
         (2, 33, 71, 96),
         (3, 17, 19, 48),
     ];
