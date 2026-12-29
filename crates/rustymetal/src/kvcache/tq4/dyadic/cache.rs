@@ -14,16 +14,18 @@ const NO_INKLING: &str = "dyadic sparse KV is not supported with Inkling 2 relat
 const NO_MM: &str = "dyadic sparse KV does not support multi-axis vision RoPE positions";
 
 #[derive(Default)]
-struct Runtime {
-    donors: HashMap<usize, DyadicLayerState>,
-    shared_routes: HashMap<usize, Option<Array>>,
+pub(super) struct Runtime {
+    pub(super) donors: HashMap<usize, DyadicLayerState>,
+    pub(super) shared_routes: HashMap<usize, Option<Array>>,
 }
 
 pub(crate) struct DyadicCache {
-    dim: usize,
-    frequencies: Vec<f32>,
+    pub(super) dim: usize,
+    pub(super) frequencies: Vec<f32>,
     amp: f32,
-    runtime: Mutex<Runtime>,
+    pub(super) runtime: Mutex<Runtime>,
+    pub(super) ablation: Option<super::DyadicAblation>,
+    pub(super) diag: Option<super::DyadicDiagConfig>,
 }
 
 impl DyadicCache {
@@ -59,7 +61,14 @@ impl DyadicCache {
             return Err(Error::InvalidArgument("dyadic rotary attention factor must be finite and positive".into()));
         }
         DyadicRope::try_new(dim, frequencies.clone(), false)?;
-        Ok(Self { dim, frequencies, amp, runtime: Mutex::new(Runtime::default()) })
+        Ok(Self {
+            dim,
+            frequencies,
+            amp,
+            runtime: Mutex::new(Runtime::default()),
+            ablation: None,
+            diag: None,
+        })
     }
 
     fn freqs(rotary: usize, theta: f64, scaling: &Scaling, divisors: Option<&[f32]>) -> Result<Vec<f32>> {
@@ -257,19 +266,50 @@ impl KvCache {
         let pre = cache.rotary_query(pre)?;
         let position = super::super::u32_of(self.len, "context")?;
         let args = (position, scale);
-        if consumer == donor {
+        let prior_saved = if consumer == donor {
             drop_pending(&mut state.route_gpu);
-            let prior = state.route_gpu.clone();
-            let (out, route) =
-                state.decode_metal(planes, &pre, args, Some((old_k, old_v)), prior.as_ref())?;
-            state.route_gpu = Some(route);
-            return Ok(out);
+            state.route_gpu.clone()
+        } else {
+            let entry = shared_routes.entry(consumer).or_default();
+            drop_pending(entry);
+            entry.clone()
+        };
+        let (out, route) = if let Some(ablation) = cache.ablation {
+            super::ablation::run_ablated_decode(
+                state,
+                planes,
+                &pre,
+                q,
+                args,
+                (old_k, old_v),
+                prior_saved.as_ref(),
+                ablation,
+            )?
+        } else {
+            state.decode_metal(planes, &pre, args, Some((old_k, old_v)), prior_saved.as_ref())?
+        };
+        if let Some(diag) = cache.diag.as_ref()
+            && diag.positions.contains(&self.len)
+        {
+            super::diag::run_oracle_diag(
+                state,
+                consumer,
+                donor,
+                self.len,
+                planes,
+                &pre,
+                q,
+                scale,
+                &route,
+                prior_saved.as_ref(),
+                diag,
+            )?;
         }
-        let prior = shared_routes.entry(consumer).or_default();
-        drop_pending(prior);
-        let (out, route) =
-            state.decode_metal(planes, &pre, args, Some((old_k, old_v)), prior.as_ref())?;
-        *prior = Some(route);
+        if consumer == donor {
+            state.route_gpu = Some(route);
+        } else {
+            shared_routes.insert(consumer, Some(route));
+        }
         Ok(out)
     }
 }

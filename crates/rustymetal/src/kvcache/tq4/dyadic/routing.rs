@@ -20,6 +20,26 @@ impl SignSketchTable {
         Self { words: Vec::new(), heads, words_per_head: dim.div_ceil(32), blocks: 0, capacity: 0 }
     }
 
+    pub(super) fn from_head_words(
+        heads: usize,
+        dim: usize,
+        blocks: usize,
+        per_head: &[Vec<u32>],
+    ) -> crate::Result<Self> {
+        let wph = dim.div_ceil(32);
+        let expected = blocks.saturating_mul(wph);
+        if per_head.len() != heads || per_head.iter().any(|w| w.len() != expected) {
+            return Err(crate::Error::Format("dyadic sketch table geometry mismatch".into()));
+        }
+        let capacity = blocks.max(1);
+        let stride = capacity * wph;
+        let mut words = vec![0u32; heads * stride];
+        for (h, src) in per_head.iter().enumerate() {
+            words[h * stride..h * stride + expected].copy_from_slice(src);
+        }
+        Ok(Self { words, heads, words_per_head: wph, blocks, capacity })
+    }
+
     pub fn blocks(&self) -> usize {
         self.blocks
     }
@@ -192,5 +212,13 @@ impl LruRouteState {
 
     pub fn heap_bytes(&self) -> usize {
         self.recent.capacity() * size_of::<usize>()
+    }
+
+    pub(super) fn lambda(&self, dim: usize) -> f32 {
+        mul(dim as f32, mul(0.25, sub(1.0, self.pi)))
+    }
+
+    pub(super) fn contains(&self, block: usize) -> bool {
+        self.recent.contains(&block)
     }
 }

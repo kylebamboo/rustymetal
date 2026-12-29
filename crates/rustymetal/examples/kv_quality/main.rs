@@ -14,6 +14,7 @@
 //! Host-side statistics are f64 diagnostics, not part of any contract.
 
 mod metrics;
+mod snapshot;
 mod sweep;
 
 use metrics::{
@@ -44,7 +45,14 @@ const USAGE: &str = "usage: kv_quality <model-dir|file.gguf> <text-file> [tokens
     --kv-sparse-delta <off|diag|phase-smooth>  Summary correction (default diag)\n\
     --kv-sparse-tau-mass <f32>  Positive floor-mass scale (phase-smooth only; default 0.01)\n\
     --compare-exact  Compare decision-token KL and perplexity with T2\n\
-    --arm <quant>[:sparse=<k>[:off|diag|phase-smooth]]  Repeatable Fast sweep arm vs single unquantized baseline";
+    --arm <quant>[:sparse=<k>[:off|diag|phase-smooth]]  Repeatable Fast sweep arm vs single unquantized baseline\n\
+    --save-snapshot <dir>  Capture pre-decode KV + dyadic summaries + FP32 reference logits at --decode-after\n\
+    --load-snapshot <dir>  Replay decode tail from a saved snapshot (skipping prefill & BF16 ref)\n\
+    --reuse-summaries | --rebuild-summaries  Reuse saved dyadic summaries (default) or rebuild from KV\n\
+    --ablation <spec>      Offline router ablation (simhash|simhash-nolru|<blk64|sub16>:<kv|g4|q1>:<lse|lse-log|mean|max|cmax>[:noforest])\n\
+    --diagnose-pos <p,..>  Dump exact TQ4 oracle block mass & ranks at decode position(s)\n\
+    --diagnose-out <path>  Output JSONL path for --diagnose-pos (default <snapshot>/oracle_diag.jsonl)\n\
+    --dump-kl <path>       Write per-position decode-tail KL JSONL in snapshot replay";
 
 struct Args<'a> {
     dir: &'a str,
@@ -62,6 +70,7 @@ struct Args<'a> {
     loop_passes: Option<usize>,
     compare_exact: bool,
     arms: Vec<ArmSpec>,
+    snap: snapshot::SnapshotOpts,
 }
 
 fn parse_count<T: std::str::FromStr>(name: &str, value: &str) -> std::result::Result<T, String> {
@@ -79,6 +88,7 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
     let mut tail_start = None;
     let mut loop_passes = None;
     let mut raw_arms: Vec<&str> = Vec::new();
+    let mut snap = snapshot::SnapshotOpts::default();
     let mut has_single_kv = false;
     let mut pos = vec![];
     let mut it = args.into_iter();
@@ -95,6 +105,8 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
             "--fast" => fast = true,
             "--exact" | "--t2" => fast = false,
             "--compare-exact" => compare_exact = true,
+            "--reuse-summaries" => snap.summary_mode = snapshot::SummaryMode::Reuse,
+            "--rebuild-summaries" => snap.summary_mode = snapshot::SummaryMode::Rebuild,
             _ if a.starts_with('-') => {
                 let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
                 let mut val = || {
@@ -151,6 +163,16 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
                         mode.quant = Some(KvQuant::affine(bits, g));
                     }
                     "--arm" => raw_arms.push(val()?),
+                    "--save-snapshot" => snap.save_dir = Some(std::path::PathBuf::from(val()?)),
+                    "--load-snapshot" => snap.load_dir = Some(std::path::PathBuf::from(val()?)),
+                    "--ablation" => {
+                        let raw = val()?;
+                        snap.ablation = Some(snapshot::parse_ablation(raw)?);
+                        snap.ablation_raw = Some(raw.to_string());
+                    }
+                    "--diagnose-pos" => snap.diag_positions = snapshot::parse_positions(val()?)?,
+                    "--diagnose-out" => snap.diag_out = Some(std::path::PathBuf::from(val()?)),
+                    "--dump-kl" => snap.dump_kl = Some(std::path::PathBuf::from(val()?)),
                     _ => return Err(format!("unknown flag {a}")),
                 }
             }
@@ -208,12 +230,21 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
         _ if pos.len() > 3 => return Err("too many positional arguments".into()),
         _ => return Err("expected <model-dir|file.gguf> and <text-file>".into()),
     };
+    if snap.save_dir.is_some() && snap.load_dir.is_some() {
+        return Err("kv_quality: --save-snapshot and --load-snapshot are mutually exclusive".into());
+    }
+    if (snap.save_dir.is_some() || snap.load_dir.is_some()) && (!arms.is_empty() || compare_exact) {
+        return Err("kv_quality: snapshot mode cannot be combined with --arm or --compare-exact".into());
+    }
+    if snap.save_dir.is_some() && decode_after.is_none() {
+        return Err("kv_quality: --save-snapshot requires --decode-after <pos>".into());
+    }
     if !arms.is_empty() && tail_start.is_some() {
         return Err("--tail-start is only available for a single comparison".into());
     }
     Ok(Some(Args {
         dir, text, n_tok, mode, tq4_protect_explicit, new, decision_tokens, json, fast, attn,
-        decode_after, tail_start: tail_start.unwrap_or(TAIL_START), loop_passes, compare_exact, arms,
+        decode_after, tail_start: tail_start.unwrap_or(TAIL_START), loop_passes, compare_exact, arms, snap,
     }))
 }
 
@@ -334,7 +365,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Args {
         dir, text, n_tok, mut mode, tq4_protect_explicit, new, decision_tokens, json, fast, attn,
-        decode_after, tail_start, loop_passes, compare_exact, arms,
+        decode_after, tail_start, loop_passes, compare_exact, arms, snap,
     } = match parse_args(args.iter().map(String::as_str)) {
         Ok(Some(args)) => args,
         Ok(None) => {
@@ -373,6 +404,13 @@ fn main() -> Result<()> {
         "kv-quality", &m, mode, Some(dir), ids.len().saturating_add(new), 1, tq4_protect_explicit,
     )?;
     m.attn_impl = rustymetal::serve::profile::resolve_attn_for_model(attn, m.exec_mode, &m, &mode);
+    if let Some(save_dir) = snap.save_dir.as_deref() {
+        let pos = decode_after.unwrap_or(0);
+        return snapshot::run_save_snapshot(&mut m, ids, chunk, pos, mode, full, save_dir, json);
+    }
+    if snap.load_dir.is_some() {
+        return snapshot::run_load_snapshot(&mut m, ids, mode, &snap, json);
+    }
     let decisions = if decision_tokens || compare_exact { Some(decision_mask(&tok, ids)?) } else { None };
     if !json {
         println!(

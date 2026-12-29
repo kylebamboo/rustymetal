@@ -91,6 +91,22 @@ impl DyadicLayerState {
         };
         let route = self.next_route(&q, prior, rows.k.blk_mean.shape()[2], params)?;
         params.sealed = u32_of(rows.k.sealed_len, "dyadic sealed rows")?;
+        let out = self.encode_attend_with_route(&rows, q, route.clone(), blocks, k, params, false)?;
+        Ok((out, route))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_attend_with_route(
+        &mut self,
+        rows: &Rows<'_>,
+        q: Array,
+        route: Array,
+        blocks: usize,
+        k: usize,
+        params: Attention,
+        drop_forest: bool,
+    ) -> Result<Array> {
+        let dim = self.rope.dim();
         let rope = match &self.gpu_rope {
             Some(rope) => rope.clone(),
             None => {
@@ -99,24 +115,41 @@ impl DyadicLayerState {
                 rope
             }
         };
-
+        let query_dtype = q.dtype();
+        let query_shape = q.shape().to_vec();
         // Keep the sealed plane binding order, followed by sparse-only operands.
         let mut inputs = vec![q];
         for p in rows.k.arrays().into_iter().chain(rows.v.arrays()) {
             inputs.push(p.try_contiguous()?);
         }
         inputs.push(rope);
-        inputs.push(self.layout_on_gpu(blocks, k)?);
-        inputs.push(route.clone());
-        inputs.push(self.moments_on_gpu(blocks)?);
-        let out = Array::op(
+        let layout = if drop_forest {
+            let empty = [
+                0u32,
+                u32_of(k, "dyadic selected blocks")?,
+                self.config.delta_max().to_bits(),
+                self.config.delta_mode() as u32,
+                self.config.tau_mass().to_bits(),
+            ];
+            Array::from_indices(&empty, &[empty.len()], Device::Gpu)?
+        } else {
+            self.layout_on_gpu(blocks, k)?
+        };
+        inputs.push(layout);
+        inputs.push(route);
+        let moments = if drop_forest {
+            Array::from_slice(&[0.0f32], &[1], Device::Gpu)?
+        } else {
+            self.moments_on_gpu(blocks)?
+        };
+        inputs.push(moments);
+        Array::op(
             Prim::KvSealedAttention(params),
-            query.dtype(),
-            query.shape().to_vec(),
+            query_dtype,
+            query_shape,
             Device::Gpu,
             inputs,
-        )?;
-        Ok((out, route))
+        )
     }
 
     fn layout_on_gpu(&mut self, blocks: usize, k: usize) -> Result<Array> {
@@ -215,7 +248,12 @@ pub(in crate::kvcache::tq4) fn encode(
     let (dim, heads, hkv) = (inputs[0].shape()[3], inputs[0].shape()[1], inputs[1].shape()[1]);
     let k = inputs[13].shape()[1] - HEADER;
     let (tile, splits) = tile_splits(dim, k);
-    let moments_bytes = block_moments_bytes(hkv, k, p.sealed as usize / SEAL_ROWS, dim, ctx.max_buffer_length)?;
+    let nodes_empty = inputs[12].shape() == [5];
+    let moments_bytes = if nodes_empty {
+        0
+    } else {
+        block_moments_bytes(hkv, k, p.sealed as usize / SEAL_ROWS, dim, ctx.max_buffer_length)?
+    };
     let bind = |i: usize| {
         enc.set_buffer(i, ins[i].buffer(), inputs[i].offset() * inputs[i].dtype().size());
     };

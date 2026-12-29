@@ -333,3 +333,27 @@ fn tail_distribution_reports_quantiles_and_the_first_maximum_position() {
         r#"{"count":0,"mean_kl":null,"max_kl":null,"argmax_agree_pct":null,"p95_kl":null,"p99_kl":null,"count_kl_gt_1":0,"max_kl_pos":null}"#
     );
 }
+
+#[test]
+fn parse_args_supports_snapshot_ablation_and_diag_flags() -> std::result::Result<(), String> {
+    let args = parse_args([
+        "model", "text", "131072", "--fast", "--kv-quant", "tq4", "--kv-sparse-top-k", "32",
+        "--load-snapshot", "/tmp/snap", "--rebuild-summaries", "--ablation", "sub16:g4:lse:noforest",
+        "--diagnose-pos", "131056,131060", "--diagnose-out", "/tmp/d.jsonl", "--dump-kl", "/tmp/k.jsonl",
+    ])?
+    .ok_or("expected parsed args")?;
+    assert_eq!(args.snap.load_dir.as_deref(), Some(std::path::Path::new("/tmp/snap")));
+    assert_eq!(args.snap.summary_mode, snapshot::SummaryMode::Rebuild);
+    assert_eq!(args.snap.diag_positions, vec![131056, 131060]);
+    let ab = args.snap.ablation.ok_or("expected ablation")?;
+    assert!(ab.drop_forest);
+    assert_eq!(
+        parse_args(["model", "text", "--fast", "--save-snapshot", "/tmp/a", "--load-snapshot", "/tmp/b"]).err().as_deref(),
+        Some("kv_quality: --save-snapshot and --load-snapshot are mutually exclusive"),
+    );
+    assert_eq!(
+        parse_args(["model", "text", "--fast", "--save-snapshot", "/tmp/a"]).err().as_deref(),
+        Some("kv_quality: --save-snapshot requires --decode-after <pos>"),
+    );
+    Ok(())
+}

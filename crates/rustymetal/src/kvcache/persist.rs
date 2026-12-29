@@ -632,6 +632,7 @@ impl KvCache {
         self.ring_highwater = if self.has_swa_rings() { ring_highwater } else { 0 };
         self.mm_pos = Default::default();
         self.first_media_pos = None;
+        self.invalidate_dyadic();
         Ok(legacy_boundary_matched)
     }
 

@@ -553,3 +553,59 @@ fn check_gpu_buffer_release() -> Result<()> {
     assert_eq!(bytes(), before);
     Ok(())
 }
+
+#[test]
+fn dyadic_snapshot_sidecar_ablation_and_oracle_diag_round_trip() -> Result<()> {
+    use super::{DyadicAblation, DyadicDiagConfig, DyadicGqaPool, DyadicRouterSource, DyadicScoreNorm};
+    let m = model(ArchId::Gemma4, Dtype::F32, Device::Gpu)?;
+    let prompt = [7; SINK_ROWS + 2 * SEAL_ROWS + 5];
+    let mut c_orig = warm(&m, config(), &prompt)?;
+    let tmp = std::env::temp_dir().join(format!("rmx-dyadic-snap-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| Error::Io(e.to_string()))?;
+    let kv_path = tmp.join("kv.rmxkv");
+    let sum_path = tmp.join("sum.bin");
+    let diag_path = tmp.join("diag.jsonl");
+    let _ = std::fs::remove_file(&diag_path);
+
+    c_orig.save_snapshot_file(&kv_path)?;
+    assert_eq!(c_orig.sync_dyadic_summaries()?, 2);
+    c_orig.save_dyadic_summaries_file(&sum_path)?;
+    let orig_bits = m.forward(&[4], &mut c_orig, true)?.to_bits()?;
+
+    // Restoring snapshot + saved summary sidecar produces bit-identical decode logits.
+    let mut c_reuse = m.new_cache_with(config())?;
+    c_reuse.load_snapshot_file(&kv_path, Device::Gpu)?;
+    assert_eq!(c_reuse.load_dyadic_summaries_file(&sum_path)?, 2);
+    c_reuse.set_dyadic_diag(Some(DyadicDiagConfig {
+        positions: vec![prompt.len()],
+        out_path: diag_path.clone(),
+    }));
+    let reuse_bits = m.forward(&[4], &mut c_reuse, true)?.to_bits()?;
+    assert_eq!(reuse_bits, orig_bits);
+    let diag_text = std::fs::read_to_string(&diag_path).map_err(|e| Error::Io(e.to_string()))?;
+    assert!(diag_text.contains("\"top8\":") && diag_text.contains("\"r_s16_lse\":"));
+
+    // Offline float router ablations (blk64 / sub16, KvHead / PerQuery, drop_forest = true) execute cleanly.
+    for ablation in [
+        DyadicAblation {
+            source: DyadicRouterSource::BlkMean64,
+            gqa: DyadicGqaPool::KvHead,
+            norm: DyadicScoreNorm::LseMax { add_log_len: false },
+            drop_forest: false,
+        },
+        DyadicAblation {
+            source: DyadicRouterSource::SubMean16,
+            gqa: DyadicGqaPool::PerQuery,
+            norm: DyadicScoreNorm::RawMax,
+            drop_forest: true,
+        },
+    ] {
+        let mut c_ab = m.new_cache_with(config())?;
+        c_ab.load_snapshot_file(&kv_path, Device::Gpu)?;
+        c_ab.set_dyadic_ablation(Some(ablation));
+        let y = m.forward(&[4], &mut c_ab, true)?.to_vec()?;
+        assert!(y.iter().all(|v| v.is_finite()), "non-finite logits for {ablation:?}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

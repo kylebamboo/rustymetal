@@ -1,7 +1,9 @@
 //! CPU reference for sparse attention over committed sealed KV planes.
 
+mod ablation;
 mod attention;
 mod cache;
+mod diag;
 pub(crate) mod metal_ops;
 #[cfg(test)]
 mod metal_tests;
@@ -10,6 +12,7 @@ mod model_tests;
 pub(super) mod moments;
 pub(crate) mod route_ops;
 pub(super) mod routing;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +21,10 @@ use reference::tq4::{SEAL_ROWS, SINK_ROWS, check_head_dim};
 use routing::{LruRouteState, SignSketchTable};
 use std::mem::size_of;
 
+#[doc(hidden)]
+pub use ablation::{DyadicAblation, DyadicGqaPool, DyadicRouterSource, DyadicScoreNorm};
+#[doc(hidden)]
+pub use diag::DyadicDiagConfig;
 pub use attention::DyadicRope;
 pub(crate) use cache::DyadicCache;
 use moments::DyadicSummaryNode;
@@ -110,6 +117,7 @@ pub struct DyadicLayerState {
     gpu_rope: Option<Array>,
     gpu_layout: Option<(usize, Array)>,
     route_gpu: Option<Array>,
+    float_cache: ablation::FloatRouterCache,
 }
 
 impl DyadicLayerState {
@@ -139,6 +147,7 @@ impl DyadicLayerState {
             gpu_rope: None,
             gpu_layout: None,
             route_gpu: None,
+            float_cache: ablation::FloatRouterCache::default(),
         })
     }
 
