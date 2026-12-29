@@ -218,6 +218,27 @@ interleaved runs, `/usr/bin/time -l`, load plus 128 (Qwen3) or 64 (GLM) greedy t
 The footprint falls by the size of the Q4_K tensors that are not fused (Qwen3-8B: embedding, `o_proj`, `down_proj`
 = 1.2 GB; the experts of a MoE are the bulk and are all unfused). Greedy text equals the build before in every run.
 
+### Gemma 4 26B-A4B Q4_0
+
+Paired runs on an M3 Ultra with 96 GB unified memory compared `241d4415` (repacked) with
+`fef125dc` (mapped). Both builds used `gemma-4-26B-A4B-it-Q4_0.gguf` in Fast mode.
+
+| Metric | Repacked | Mapped | Change |
+|---|---:|---:|---:|
+| Tracked peak memory | 28.47 GB | 15.29 GB | −13.18 GB (−46.3%) |
+| Model load | 2.03 s | 1.45 s | −28.8% |
+| Prefill at 512 tokens | 1,767.3 tok/s | 1,811.7 tok/s | +2.5% |
+| Prefill at 4,096 tokens | 1,811.5 tok/s | 1,882.8 tok/s | +3.9% |
+| Decode at 64 tokens of context | 115.6 tok/s | 115.5 tok/s | −0.13% |
+| GPU time per decode token | 7.705 ms | 7.705 ms | 0.00% |
+
+`bench_matrix --prefill 512,4096 --decode 64 --steps 128 --reps 3 --profile --kv-quant none`
+ran in repacked–mapped–mapped–repacked order under the same GPU lock. The peaks are
+allocator-tracked `live_gb` values, which include mapped buffer windows as described in
+[Accounting](#accounting). Process RSS and total system memory use are separate measurements.
+This run used the text checkpoint without a vision projector. The same-schedule final-logit
+hash matched between builds.
+
 ## A model larger than the free memory
 
 Mapping removes the second copy and the load-time repack; it does not make the GPU read weights it has not been

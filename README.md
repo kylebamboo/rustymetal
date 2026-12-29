@@ -89,6 +89,8 @@ For comparison on the same machine:
 
 The difference comes from purpose-built pure-Rust components, runtime Metal shader compilation cached on disk via `MTLBinaryArchive` (`~3.7 MB` persistent archive, sub-second warm startup), and a shared engine for inference and training. Eligible float, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, and Q1_0 tensors use copy-on-write `mmap` and page in on demand. A parallel load pool repacks formats such as IQ4_NL into aligned storage. [Mapped weights](docs/MAPPED_WEIGHTS.md) · [Row layouts](docs/QUANT_LAYOUT.md) · [Repack cost](docs/moe.md#memory-what-the-repack-costs)
 
+**Gemma 4 26B-A4B `Q4_0` on `main`.** Mapping eligible GGUF weights in place reduced tracked peak memory from **28.47 GB to 15.29 GB** (46.3%) on a 96 GB M3 Ultra. Model load went from 2.03 s to 1.45 s, and decode held at about 115.5 tok/s at 64 tokens of context. [Paired benchmark and metric definitions](docs/MAPPED_WEIGHTS.md#gemma-4-26b-a4b-q4_0)
+
 ## Training, quantise, and deploy
 
 The install and the first chat are in [Try it in 5 minutes](#try-it-in-5-minutes). FP-contract hardware records for M3 and M4 are in [`docs/fp-baselines/`](docs/fp-baselines).

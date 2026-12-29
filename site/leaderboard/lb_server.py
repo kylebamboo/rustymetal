@@ -819,6 +819,16 @@ def render_benchmarks_json(db: LeaderboardDB) -> bytes:
     return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+GEMMA_Q4_0_BENCHMARK = (
+    "## Gemma 4 26B-A4B Q4_0 mapped weights",
+    "- RustyMetal main (`fef125dc`) vs the previous repacked path (`241d4415`) on an M3 Ultra with 96 GB.",
+    "- Allocator-tracked peak memory dropped from 28.47 GB to 15.29 GB (46.3%). Model load went from 2.03 s to 1.45 s.",
+    "- At 64 tokens of context, decode held at about 115.5 tok/s. This paired Fast-mode run used the text checkpoint.",
+    "- Method and memory accounting: https://github.com/kylebamboo/rustymetal/blob/main/docs/MAPPED_WEIGHTS.md#gemma-4-26b-a4b-q4_0",
+    "",
+)
+
+
 def render_llms_txt(db: LeaderboardDB) -> bytes:
     kpi, rows = db.export_best_rows()
     lines = [
@@ -832,6 +842,7 @@ def render_llms_txt(db: LeaderboardDB) -> bytes:
         "- Extended telemetry & schema reference: /llms-full.txt",
         "- Leaderboard REST API: /api/v1/leaderboard",
         "",
+        *GEMMA_Q4_0_BENCHMARK,
         "## Fleet Summary",
         f"- Total verified & CI runs: {kpi.get('total_submissions', 0)}",
         f"- Eval-verified (4/4 Exact gates) runs: {kpi.get('eval_verified_submissions', 0)}",
@@ -864,6 +875,7 @@ def render_llms_full_txt(db: LeaderboardDB) -> bytes:
         "- Zero-PII: bare model slugs only; paths, usernames, hostnames, and IP literals are rejected.",
         "- Physics bounds: Apple Silicon RAM tiers, `decode_tps <= 1500`, `decode_tps * active_bytes <= 1.2 TB/s`.",
         "",
+        *GEMMA_Q4_0_BENCHMARK,
         f"## Best-Per-Chip/Model Matrix ({len(rows)} entries, {kpi.get('total_submissions', 0)} total runs)",
         "",
         "| ID | Chip | RAM | Model | Quant | Mode | Decode (tok/s) | Prefill (tok/s) | Footprint (MB) | vs llama.cpp | Tier | Eval |",
