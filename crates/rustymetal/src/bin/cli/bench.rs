@@ -57,7 +57,7 @@ options:
   --attn exact|flash|auto    Attention kernel for timing phase (default: auto; flash in Fast, exact in --exact/--cpu)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV cache quantisation for timing phase (default: none)
   --kv-sparse-top-k N        Read up to N KV blocks exactly per head or MLA head tile during Fast decode
-  --kv-sparse-delta off|diag|phase-smooth  Summary logit correction for --kv-sparse-top-k (default: diag)
+  --kv-sparse-delta off|diag|phase-smooth  Summary logit correction for --kv-sparse-top-k (default: off)
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
   --kv-dtype default|bf16|f16|f32  KV cache dtype for timing phase
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (local only; never sent to leaderboard)

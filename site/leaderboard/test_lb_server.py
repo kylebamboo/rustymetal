@@ -559,6 +559,15 @@ class LeaderboardServerIntegrationTests(unittest.TestCase):
         self.assertEqual(st_cap, 503)
         self.assertEqual(b_cap["error"], "capacity_exceeded")
 
+    def test_llms_feeds_include_gemma_128k_sparse_kv_benchmark(self) -> None:
+        for path in ("/llms.txt", "/llms-full.txt"):
+            with self.subTest(path=path):
+                status, _, body = self._request("GET", path)
+                self.assertEqual(status, 200)
+                lines = body.decode("utf-8").splitlines()
+                self.assertIn("## Gemma 4 26B-A4B Q4_0 128K sparse sealed KV", lines)
+                self.assertIn("- 128K summary sync dropped from 24.97 s to 0.237 s (105x).", lines)
+
     def test_etag_304_feeds_and_static_web_xss_hygiene(self) -> None:
         self._post_json(make_valid_payload())
         for feed in ("/benchmarks.json", "/llms.txt", "/llms-full.txt"):

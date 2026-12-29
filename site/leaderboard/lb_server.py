@@ -828,6 +828,16 @@ GEMMA_Q4_0_BENCHMARK = (
     "",
 )
 
+GEMMA_128K_SPARSE_KV_BENCHMARK = (
+    "## Gemma 4 26B-A4B Q4_0 128K sparse sealed KV",
+    "- RustyMetal main (`12f6cd40`) Slice 3 GPU `sub16` router (`delta = off`) with single-pass GPU summary sync and cached block moments.",
+    "- 128K summary sync dropped from 24.97 s to 0.237 s (105x).",
+    "- Decode tail at 128K (`k=32`): mean KL dropped from 0.9445 to 0.3742 (-60%), max KL from 7.959 to 1.952 (-75%), >1 nat from 18/63 to 6/63 at 71.8 tok/s (within 0.46 ms/tok of legacy SimHash).",
+    "- At `k=64`: mean KL 0.3524, max KL 1.746, 90.5% argmax agreement (matches Dense TQ4) at 63.4 tok/s.",
+    "- Method and kernel notes: https://github.com/kylebamboo/rustymetal/blob/main/docs/PERFORMANCE_NOTES.md#dyadic-sparse-sealed-kv-slice-3-128k-gemma-4-december-2026",
+    "",
+)
+
 
 def render_llms_txt(db: LeaderboardDB) -> bytes:
     kpi, rows = db.export_best_rows()
@@ -843,6 +853,7 @@ def render_llms_txt(db: LeaderboardDB) -> bytes:
         "- Leaderboard REST API: /api/v1/leaderboard",
         "",
         *GEMMA_Q4_0_BENCHMARK,
+        *GEMMA_128K_SPARSE_KV_BENCHMARK,
         "## Fleet Summary",
         f"- Total verified & CI runs: {kpi.get('total_submissions', 0)}",
         f"- Eval-verified (4/4 Exact gates) runs: {kpi.get('eval_verified_submissions', 0)}",
@@ -876,6 +887,7 @@ def render_llms_full_txt(db: LeaderboardDB) -> bytes:
         "- Physics bounds: Apple Silicon RAM tiers, `decode_tps <= 1500`, `decode_tps * active_bytes <= 1.2 TB/s`.",
         "",
         *GEMMA_Q4_0_BENCHMARK,
+        *GEMMA_128K_SPARSE_KV_BENCHMARK,
         f"## Best-Per-Chip/Model Matrix ({len(rows)} entries, {kpi.get('total_submissions', 0)} total runs)",
         "",
         "| ID | Chip | RAM | Model | Quant | Mode | Decode (tok/s) | Prefill (tok/s) | Footprint (MB) | vs llama.cpp | Tier | Eval |",

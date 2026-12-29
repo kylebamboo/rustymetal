@@ -69,7 +69,7 @@ advanced / research options:
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
   --kv-quant auto|none|q8|q4|tq4|tq-k8v4|tq-k4v2|tq-k3v2  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
   --kv-sparse-top-k N              Read up to N KV blocks exactly per head or MLA head tile during Fast decode
-  --kv-sparse-delta off|diag|phase-smooth  Summary logit correction for --kv-sparse-top-k (default: diag)
+  --kv-sparse-delta off|diag|phase-smooth  Summary logit correction for --kv-sparse-top-k (default: off)
   --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under legacy tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
