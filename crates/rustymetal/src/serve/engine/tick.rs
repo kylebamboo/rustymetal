@@ -145,7 +145,11 @@ impl<'a> EngineCtx<'a> {
             coop_prefill_chunk.map_or(String::new(), |n| format!(", override={n}")),
         );
         let mut kv_cfg = kv_cfg;
-        kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
+        kv_cfg.prefill_chunk = if sched.paged_kv() && model.nemotron_h.as_ref().is_some_and(|nh| nh.is_mamba_stack()) {
+            Some(prefill_chunk.max(kv_cfg.prefill_chunk.unwrap_or(0)))
+        } else {
+            kv_cfg.prefill_chunk.or(Some(prefill_chunk))
+        };
         let stop_ids = default_stop_token_ids(tok);
         let default_breakers = dry_breakers_from_tokenizer(tok, &default_dry_breakers())?;
         let allow_prefix_reuse = kv_cfg.window.is_none()

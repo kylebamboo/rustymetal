@@ -47,6 +47,10 @@ pub struct NhBlock {
 }
 
 impl NhBlock {
+    pub(crate) fn has_recurrent_state(&self) -> bool {
+        matches!(self.mixer, NhMixer::Mamba(_) | NhMixer::Conv(_))
+    }
+
     pub(crate) fn attn_ref(&self) -> Option<&Attention> {
         match &self.mixer {
             NhMixer::Attention(a) => Some(a),
@@ -152,7 +156,7 @@ impl NemotronHExtra {
         self.layers
             .iter()
             .enumerate()
-            .filter_map(|(i, b)| matches!(b.mixer, NhMixer::Mamba(_) | NhMixer::Conv(_)).then_some(i))
+            .filter_map(|(i, b)| b.has_recurrent_state().then_some(i))
             .collect()
     }
 

@@ -507,7 +507,7 @@ fn paged_batch_tx_recurrent_eval_fault_rolls_back_linear_state() -> Result<()> {
     assert_eq!((s0.linear_state(0).unwrap().conv.to_bits()?, s0.linear_state(0).unwrap().s.to_bits()?), l0_before);
     assert_eq!((s0.linear_state(2).unwrap().conv.to_bits()?, s0.linear_state(2).unwrap().s.to_bits()?), l2_before);
 
-    // 3. Evaluator failure AFTER ALL recurrent layers are staged (lazy unevaluated GPU graphs).
+    // 3. Evaluator failure after an earlier block group materializes.
     let res = (|| -> Result<()> {
         let mut seqs = [&mut s0];
         let mut tx = pool.begin_batch_append(&mut seqs, &[3])?;
@@ -524,13 +524,20 @@ fn paged_batch_tx_recurrent_eval_fault_rolls_back_linear_state() -> Result<()> {
             tx.set_linear_state(0, rl, next)?;
         }
         let refs: Vec<&Array> = last.iter().collect();
-        fault::fail_after(0);
-        let r = tx.commit_with_roots(&refs);
+        let probe = one_c.try_copy()?;
+        let count_before = fault::count();
+        probe.eval()?;
+        let first_copy_allocs = fault::count() - count_before;
+        assert!(first_copy_allocs > 0);
+        let first_group = one_c.try_copy()?;
+        fault::fail_after(first_copy_allocs);
+        let r = tx.commit_with_block_roots(&refs, vec![vec![first_group.clone()], last.clone()]);
         fault::clear();
+        assert!(first_group.is_evaluated(), "the first block must materialize before failure");
         r
     })();
     fault::clear();
-    assert!(res.is_err(), "expected injected alloc fault inside commit_with_roots eval");
+    assert!(res.is_err(), "expected injected alloc fault after first block materialized");
     assert_eq!((s0.len(), s0.blocks(), pool.num_free()), (6, orig_blocks.as_slice(), orig_free));
     assert_eq!(pool.refcount(orig_blocks[1]), 2, "old CoW block refcount must stay retained");
     assert_eq!((s0.linear_state(0).unwrap().conv.to_bits()?, s0.linear_state(0).unwrap().s.to_bits()?), l0_before);

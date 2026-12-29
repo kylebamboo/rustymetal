@@ -10,7 +10,7 @@ use super::super::{KvCacheConfig, KvQuant};
 use crate::nn::{LlamaModel, Mixer};
 use crate::{Device, Dtype, Error, ExecMode, Result};
 
-/// Pinned refusal string for non-eligible recurrent architectures (e.g. Nemotron-H Mamba2, Qwen4).
+/// Pinned refusal string for non-eligible recurrent architectures (e.g. pure-Mamba Nemotron-H, Qwen4).
 pub(crate) const ERR_RECURRENT_UNSUPPORTED: &str =
     "paged_kv: model has recurrent state; paged KV is not supported";
 /// Pinned refusal string for Nemotron-H paged modes outside this Exact slice.
@@ -63,7 +63,7 @@ pub struct PagedPoolGeometry {
     pub layer_to_pool: Vec<Option<usize>>,
     pub has_recurrent: bool,
     /// Model-layer indices that own recurrent [`crate::linear::LinearState`] (`Mixer::Linear` or
-    /// `NhMixer::Conv`). Used by `PagedBatchWriteTx::commit_with_roots` to require fresh staging.
+    /// `NhMixer::Conv` or `NhMixer::Mamba`). Used by `PagedBatchWriteTx::commit_with_roots` to require fresh staging.
     pub recurrent_layers: Vec<usize>,
     pub swa_specs: Vec<SwaLayerSpec>,
     /// Model-layer index -> index into [`Self::swa_specs`], or `None` for non-SWA layers.

@@ -994,7 +994,7 @@ that decode-then-inverse-rotate definition (boundary layer 0 is Q8 when `tq4_pro
 space: it is not a numerical bound and not 0-ULP versus the pre-quant activation.
 
 Eligibility & mode guards (`pool/geom.rs`, `pool.rs`, `pool/attend.rs`, `tq4/mod.rs`, `offload/cli/kv_load.rs`):
-non-eligible recurrent models (`Qwen4`, `Inkling2`, `Glm5`, `NemotronH` Mamba2, `NemoChonk`, `DeepSeek41`, or
+non-eligible recurrent models (`Qwen4`, `Inkling2`, `Glm5`, pure-Mamba Nemotron-H, `NemoChonk`, `DeepSeek41`, or
 zero-attention pure-linear stacks) return `"paged_kv: model has recurrent state; paged KV is not supported"`.
 Uniform full-causal GQA recurrent hybrids (`Qwen35Hybrid`, `Lfm2` / `Lfm2Moe`) are eligible via compacted
 `PagedPoolGeometry` (`paged_layers = num_attn_layers`) and per-sequence `PagedSeq::linear` with exact-anchor
@@ -1029,9 +1029,10 @@ with `paged_kv = true` accepts `{none, tq4, tq-k8v4, tq-k4v2, tq-k3v2}`. Fast GP
 
 `PagedPoolGeometry` maps each uniform full-global attention layer to a compact pool index and
 requires at least one such layer. `PagedSeq::linear` keeps state at model-layer indices
-(`GatedDeltaNet` on Qwen3.5 hybrids, `ShortConv` on LFM2 / LFM2-MoE). The forward pass reads each
+(`GatedDeltaNet` on Qwen3.5 hybrids, `ShortConv` on LFM2 / LFM2-MoE, and `Mamba2` on
+Nemotron-H / Nemotron-H-MoE). The forward pass reads each
 sequence's committed state and stages its replacement with `PagedBatchWriteTx::set_linear_state`.
-The LFM2 path keeps an F32 residual stream. A nonempty append through `PagedKvPool::begin_append`
+LFM2 and Nemotron-H retain the F32 residual stream used by contiguous execution. A nonempty append through `PagedKvPool::begin_append`
 on a recurrent pool or sequence returns `"paged_kv: recurrent pool writes require forward_batch_tokens_paged"`.
 `commit_with_roots` requires a staged state for every recurrent layer of each slot that appends
 tokens. It evaluates the state arrays with the logits and KV writes before publishing the new state
@@ -1048,6 +1049,22 @@ for one sequence is:
   one output row.
 - LFM2 ShortConv: `bucket(4 * max(K − 1, 0) * hidden_size) + bucket(4)` for the F32 convolution
   history and one F32 placeholder.
+
+- Nemotron-H Mamba2: `bucket(4 * (K − 1) * C) + bucket(4 * H * P * N)`, where
+  `C = H * P + 2 * G * N`. The checked header and live estimates also reserve one staged
+  state set and the largest single-block scan workspace per active slot, using the effective prefill chunk.
+
+Nemotron-H pages contain only uniform full-causal NoPE attention K/V. Its feed-forward blocks
+are stateless and keep no KV or recurrent storage. Each slot's own span advances Mamba2.
+The transaction copies the F32 state out of the packed scan output and materializes block outputs
+before publishing the new prefix, which requires all blocks and the logits to evaluate successfully.
+A failed append leaves the previous prefix usable.
+
+Nemotron-H supports dense unquantised storage in Exact CPU or Metal execution with `--attn exact`
+or `--attn flash` (the latter requires `D <= 512`). Fast execution and quantised, sealed, or sparse
+KV return `"--paged-kv: Nemotron-H requires Exact execution and dense unquantised KV"`.
+The 0-ULP contract covers logits, logical K/V, and both Mamba2 states against contiguous execution
+at the same attention implementation, dtype and per-slot chunk boundaries.
 
 The GGUF header estimate uses parsed topology when available. The metadata fallback excludes
 `nextn_predict_layers` from the body count. Qwen3.5 uses the Boolean `attention.recurrent_layers`
@@ -1318,7 +1335,7 @@ reusing `threadgroup uint rw[KC]` (`<= 20.9 KiB` TG SRAM). CPU runs
   (`SealedTq4` / `TqK4V2` / `TqK3V2`) accepts both `Exact` and `Flash`.
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,
-affine-quantised, or non-eligible recurrent (`NemotronH` Mamba2 / `Qwen4` / `Inkling2` / `Glm5` / `NemoChonk` /
+affine-quantised, or non-eligible recurrent (pure-Mamba Nemotron-H / `Qwen4` / `Inkling2` / `Glm5` / `NemoChonk` /
 `DeepSeek41`) paged KV; arbitrary-prefix truncation or fork of recurrent `PagedSeq` (`0 < n < len`); 0-ULP of
 Fast-tier paged attention against Exact attention; 0-ULP of paged `Tq4` / `TqK8V4` attention against contiguous
 attention; 0-ULP of `gather_layer` against the pre-quant activation.

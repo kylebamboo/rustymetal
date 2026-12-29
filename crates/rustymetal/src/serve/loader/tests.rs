@@ -491,3 +491,67 @@ fn gemma4_malformed_oversized_gguf_rejected_bounded() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "../../../tests/support/paged_nemotron_h.rs"]
+mod paged_nemotron_h_fixture;
+
+#[test]
+fn nemotron_h_paged_reservation_matches_loaded_chunk_and_detached_state() -> Result<()> {
+    use crate::alloc::bucket;
+    use crate::kvcache::{PagedKvPool, PagedPoolGeometry};
+    use crate::serve::paged::{estimate_path_paged_kv_bytes_checked, paged_raw_bytes, paged_slot_geometry};
+    use crate::{Device, Dtype, ExecMode};
+
+    let path = crate::tmp_path::TmpPath::new("loader-nh-prefill-chunk", "nemotron.gguf");
+    paged_nemotron_h_fixture::write_paged_nemotron_fixture(&path, false, Dtype::F32)?;
+    let slots = 2;
+    let ctx = 512;
+    let (per_slot, block_size) = paged_slot_geometry(ctx, None);
+    let kv = KvCacheConfig { prefill_chunk: Some(1), ..Default::default() };
+    let mut previous = 0;
+    for chunk in [128, 512] {
+        let mut entry = ModelEntryConfig::from_serve("nh", Some(path.to_path_buf()), crate::serve::ServeConfig {
+            paged_kv: true,
+            slots,
+            ctx_size: ctx,
+            prefill_chunk: chunk,
+            no_tune_profile: true,
+            kv_config: kv,
+            ..Default::default()
+        });
+        entry.device = Device::Cpu;
+        entry.exec_mode = ExecMode::Exact;
+        let (reserved, tune) = estimate_model_bytes(&entry, None)?;
+        let pre_load = estimate_path_paged_kv_bytes_checked(&path, ctx, slots, &kv, false, chunk)?
+            .ok_or_else(|| Error::Internal("missing Nemotron-H paged estimate".into()))?;
+        assert_eq!(reserved, estimate_path_weight_bytes(&path)? + pre_load);
+        assert!(pre_load > previous);
+        previous = pre_load;
+
+        let bundle = load_model_bundle(&entry, tune, None, false, Arc::new(|| {}), None)?;
+        assert_eq!(bundle.kv_config.prefill_chunk, Some(chunk));
+        let model = &bundle.model;
+        let loaded_kv = bundle.memory_bytes - model.weight_bytes() as u64;
+        let mut pool = PagedKvPool::for_model(model, slots * per_slot, block_size, &bundle.kv_config)?;
+        assert_eq!(loaded_kv, (pool.bucketed_bytes() + paged_raw_bytes(model, &bundle.kv_config, slots, None)) as u64);
+        assert_eq!(loaded_kv, pre_load);
+        let conv_bytes = bucket(4 * 3 * 96);
+        let scan_bytes = bucket(4 * 4 * 8 * 16);
+        assert_eq!(PagedPoolGeometry::recurrent_slot_bytes(model), 2 * (conv_bytes + scan_bytes));
+
+        if chunk == 128 {
+            let mut seq = pool.new_seq();
+            model.forward_batch_tokens_paged(&mut pool, &mut [&mut seq], &[&[10; 128]], &[false])?;
+            // At this span, the packed scan output is larger than the detached state bucket.
+            assert!(bucket(4 * (4 * 8 * 16 + 128 * 4 * 8)) > scan_bytes);
+            for i in [0, 3] {
+                let state = seq.linear_state(i).unwrap_or_else(|| panic!("missing recurrent state at block {i}"));
+                let backing = |a: &crate::Array| a.storage().unwrap_or_else(|| panic!("state not evaluated")).buffer().len();
+                assert_eq!(backing(&state.conv), conv_bytes);
+                assert_eq!(backing(&state.s), scan_bytes);
+            }
+        }
+    }
+    assert!(estimate_path_paged_kv_bytes_checked(&path, usize::MAX, slots, &kv, false, ctx).is_err());
+    Ok(())
+}

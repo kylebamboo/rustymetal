@@ -250,11 +250,7 @@ pub fn validate_paged_kv_config(
     if !cfg.paged_kv {
         return Ok(());
     }
-    if cfg.embeddings_only {
-        return Err(Error::InvalidArgument(
-            "--embeddings cannot be combined with --paged-kv".into(),
-        ));
-    }
+    validate_paged_kv_embeddings(cfg)?;
     paged_sealed::validate_mode(&cfg.kv_config, fast_gpu)?;
     if paged_sealed::effective_sealed(cfg.kv_config.quant, fast_gpu)
         && cfg.kv_config.dyadic_sparse.is_none()
@@ -262,6 +258,19 @@ pub fn validate_paged_kv_config(
     {
         return Err(Error::InvalidArgument("--[no-]kv-tq4-protect-boundaries applies only to legacy tq4/tq-k8v4".into()));
     }
+    validate_paged_kv_global_flags(cfg, has_draft, low_mem, has_mmproj)
+}
+
+fn validate_paged_kv_embeddings(cfg: &ServeConfig) -> Result<()> {
+    if cfg.embeddings_only {
+        return Err(Error::InvalidArgument("--embeddings cannot be combined with --paged-kv".into()));
+    }
+    Ok(())
+}
+
+fn validate_paged_kv_global_flags(
+    cfg: &ServeConfig, has_draft: bool, low_mem: bool, has_mmproj: bool,
+) -> Result<()> {
     if cfg.kv_config.window.is_some() || cfg.kv_config.sinks > 0 {
         return Err(Error::InvalidArgument(
             "--paged-kv cannot be combined with --kv-window or --kv-sinks".into(),
@@ -313,13 +322,6 @@ pub(crate) fn precheck_loaded_paged_kv_model(
     if !cfg.paged_kv {
         return Ok(cfg.kv_config);
     }
-    if let Some(nh) = &model.nemotron_h
-        && nh.is_mamba_stack()
-    {
-        crate::kvcache::pool::check_nemotron_h_paged_mode(
-            nh.layers.iter().any(|b| b.attn_ref().is_some()), model.exec_mode, &cfg.kv_config,
-        )?;
-    }
     let Some(g4) = &model.gemma4 else {
         return Ok(cfg.kv_config);
     };
@@ -349,6 +351,14 @@ pub(crate) fn resolve_and_validate_loaded_kv(
     has_mmproj: bool,
 ) -> Result<KvCacheConfig> {
     let pre_kv = precheck_loaded_paged_kv_model(model, cfg)?;
+    let paged_nemotron = cfg.paged_kv && model.nemotron_h.as_ref().is_some_and(|nh| nh.is_mamba_stack());
+    if paged_nemotron && let Some(nh) = &model.nemotron_h {
+        validate_paged_kv_embeddings(cfg)?;
+        validate_paged_kv_global_flags(cfg, has_draft, false, has_mmproj || model.media.is_some())?;
+        crate::kvcache::pool::check_nemotron_h_paged_mode(
+            nh.layers.iter().any(|b| b.attn_ref().is_some()), model.exec_mode, &cfg.kv_config,
+        )?;
+    }
     let cfg_check = (pre_kv.quant != cfg.kv_config.quant).then(|| {
         let mut c = cfg.clone();
         c.kv_config = pre_kv;
@@ -373,7 +383,12 @@ pub(crate) fn resolve_and_validate_loaded_kv(
         cfg.explicit_tune_overrides.contains(super::config::ExplicitServeOverrides::TQ4_BOUNDARIES),
         cfg.paged_kv,
     )?;
-    resolved_kv.prefill_chunk = resolved_kv.prefill_chunk.or(Some(cfg.prefill_chunk.max(1)));
+    let serve_chunk = cfg.prefill_chunk.max(1);
+    resolved_kv.prefill_chunk = if paged_nemotron {
+        Some(serve_chunk.max(resolved_kv.prefill_chunk.unwrap_or(0)))
+    } else {
+        resolved_kv.prefill_chunk.or(Some(serve_chunk))
+    };
     validate_paged_kv_model(model, cfg, &resolved_kv)?;
     Ok(resolved_kv)
 }

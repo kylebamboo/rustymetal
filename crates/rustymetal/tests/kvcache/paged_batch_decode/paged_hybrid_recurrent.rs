@@ -8,7 +8,7 @@
 //!   packed sealed page created and attended)
 //! - Recurrent `PagedSeq` fail-closed mid-`truncate` / mid-`fork_prefix`, public raw append
 //!   desync refusals (`begin_append` + `begin_batch_append`), and atomic rollback
-//! - Non-eligible recurrent architectures (`NemotronH` Mamba2, `Qwen4`, pure-linear) stay refused.
+//! - Non-eligible recurrent architectures (pure-Mamba Nemotron-H, `Qwen4`, pure-linear) stay refused.
 
 use super::paged_hybrid_fixtures::{
     build_qwen35_hybrid, write_tiny_lfm2_gguf, write_tiny_nemotron_h_mamba_gguf,
@@ -553,7 +553,7 @@ fn recurrent_paged_seq_refuses_mid_truncate_and_fork_and_atomic_rollback() -> Re
     Ok(())
 }
 
-/// T4: Non-eligible recurrent architectures (`NemotronH` Mamba2 and `Qwen4`) remain refused across
+/// T4: Non-eligible recurrent architectures (pure-Mamba Nemotron-H and `Qwen4`) remain refused across
 /// `PagedKvPool::check_eligible`, `validate_paged_kv_model`, and `forward_batch_tokens_paged`.
 #[test]
 fn non_eligible_recurrent_archs_stay_refused() -> Result<()> {

@@ -85,8 +85,15 @@ impl MambaPagedBytes {
             let pointwise = rows(inner)?.checked_mul(4)?;
             let dt = rows(c.heads)?.checked_mul(3)?;
             let packed_scan = align(scan.checked_add(bytes(t.checked_mul(inner)?)?)?)?;
+            // CPU keeps copies of the scan inputs, the updated per-column state and output,
+            // and the packed result alongside the evaluator destination. par_map can also
+            // hold both the worker and joined vectors of per-column Vec headers.
+            let cpu_inputs = rows(conv_channels)?.checked_add(rows(c.heads)?.checked_mul(2)?)?
+                .checked_add(align(scan)?)?;
+            let cpu_columns = packed_scan.checked_add(align(inner.checked_mul(size_of::<(Vec<f32>, Vec<f32>)>())?.checked_mul(2)?)?)?;
+            let cpu_scan = cpu_inputs.checked_add(cpu_columns)?.checked_add(packed_scan)?;
             let workspace = projection.checked_add(convolution)?.checked_add(pointwise)?
-                .checked_add(dt)?.checked_add(packed_scan)?;
+                .checked_add(dt)?.checked_add(packed_scan)?.checked_add(cpu_scan)?;
             Some((state, workspace))
         }
         let mut out = Self::default();
@@ -235,5 +242,29 @@ impl Mamba2Layer {
         let (o_in, st) = self.pre_out(h, state, mm)?;
         let out = self.out_proj.forward_with(&o_in, mm)?;
         Ok((out, st))
+    }
+}
+
+#[cfg(test)]
+mod paged_budget_tests {
+    use super::{Mamba2Config, MambaPagedBytes};
+
+    #[test]
+    fn short_scan_budgets_cpu_state_copies() -> crate::Result<()> {
+        let cfg = Mamba2Config {
+            heads: 64, head_dim: 64, state: 256, groups: 8, conv_kernel: 4, eps: 1e-5,
+        };
+        let layers = MambaPagedBytes::for_layers([&cfg, &cfg].into_iter(), 1)?;
+        let state = crate::alloc::bucket(4 * 64 * 64 * 256);
+        let conv = crate::alloc::bucket(4 * 3 * (64 * 64 + 2 * 8 * 256));
+        assert_eq!(layers.state_bytes(), 2 * (conv + state));
+        let slots = 2;
+        let radix = 12;
+        let persistent = (slots + radix) * layers.state_bytes();
+        let staged = slots * layers.state_bytes();
+        assert!(layers.budget(slots, radix)? >= persistent + staged + 4 * state * slots);
+        assert!(layers.budget(usize::MAX, radix).is_err());
+        assert!(MambaPagedBytes::for_layers([&cfg].into_iter(), usize::MAX).is_err());
+        Ok(())
     }
 }

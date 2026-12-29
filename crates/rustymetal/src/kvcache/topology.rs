@@ -308,9 +308,7 @@ fn derive_layers(model: &LlamaModel) -> Vec<KvLayerTopology> {
                     head_dim: model.config.head_dim,
                     rotary_dim,
                 },
-                None if matches!(blk.mixer, crate::nemotron_h::NhMixer::Mamba(_) | crate::nemotron_h::NhMixer::Conv(_)) => {
-                    recurrent_layer()
-                }
+                None if blk.has_recurrent_state() => recurrent_layer(),
                 None => KvLayerTopology { span: KvSpanKind::Stateless, ..recurrent_layer() },
             })
             .collect();

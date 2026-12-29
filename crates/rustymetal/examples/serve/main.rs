@@ -489,7 +489,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             e.matmul_impl = matmul;
             e.f32_residual = f32_residual;
             e.mmproj = model_mmproj.into_iter().map(Into::into).collect();
-            args::validate_path_paged_kv_cli(Path::new(&path_str), &mut e.serve, exec_mode);
+            args::validate_path_paged_kv_cli(
+                Path::new(&path_str), &mut e.serve, exec_mode, false, false, !e.mmproj.is_empty(),
+            );
             cli::validate_paged_kv_cli(&e.serve, Some(e.attn_impl), cpu, exact_t2, false, false, !e.mmproj.is_empty());
             cli::validate_kv_flags(&e.serve, tq4_protect_explicit, cpu || exact_t2);
             e.allow_mmproj_mismatch = allow_mmproj_mismatch;

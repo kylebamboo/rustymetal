@@ -58,7 +58,19 @@ pub fn write_paged_nemotron_fixture(path: &Path, moe: bool, dt: Dtype) -> Result
     let mut rng = Rng::new(401);
     let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
         let generate = || rng.uniform(-scale, scale) + center;
-        let values = std::iter::repeat_with(generate).take(shape.iter().product());
+        let mut values: Vec<f32> = std::iter::repeat_with(generate).take(shape.iter().product()).collect();
+        if name == "token_embd.weight" {
+            // Preserve finite signed zeros and format-appropriate subnormals in token 1.
+            let subnormal = match dt {
+                Dtype::F16 => 2.0f32.powi(-24),
+                Dtype::BF16 => f32::from_bits(1 << 16),
+                _ => f32::from_bits(1),
+            };
+            values[32..36].copy_from_slice(&[0.0, -0.0, subnormal, -subnormal]);
+            // Token 126 drives the nonfinite slot without affecting the neighboring slot.
+            values[126 * 32] = f32::INFINITY;
+        }
+        let values = values.into_iter();
         let bytes = match dt {
             Dtype::BF16 => values.flat_map(|x| f32_to_bf16(x).to_le_bytes()).collect(),
             Dtype::F16 => values.flat_map(|x| f32_to_f16(x).to_le_bytes()).collect(),

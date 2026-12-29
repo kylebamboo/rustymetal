@@ -212,7 +212,9 @@ pub fn validate_and_resolve_path_paged_kv_gemma4(path: &Path, cfg: &mut super::S
 
 /// Header-only Nemotron-H paged eligibility before generic quantized-mode checks.
 #[doc(hidden)]
-pub fn validate_path_paged_kv_nemotron_h(path: &Path, cfg: &super::ServeConfig, mode: ExecMode) -> Result<()> {
+pub fn validate_path_paged_kv_nemotron_h(
+    path: &Path, cfg: &super::ServeConfig, mode: ExecMode, has_draft: bool, low_mem: bool, has_mmproj: bool,
+) -> Result<()> {
     if !cfg.paged_kv || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
         return Ok(());
     }
@@ -222,6 +224,8 @@ pub fn validate_path_paged_kv_nemotron_h(path: &Path, cfg: &super::ServeConfig, 
     if let Some(arch @ ("nemotron_h" | "nemotron_h_moe")) =
         hdr_get(&h, "general.architecture").and_then(Value::as_str)
     {
+        super::validate_paged_kv_embeddings(cfg)?;
+        super::validate_paged_kv_global_flags(cfg, has_draft, low_mem, has_mmproj)?;
         let info = crate::gguf::validate_primary_header(path, &h)
             .and_then(|()| crate::gguf::nemotron_h_paged_header(&h, arch))
             .map_err(|err| match err {
@@ -463,6 +467,7 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
     slots: usize,
     kv_cfg: &KvCacheConfig,
     fast_gpu: bool,
+    serve_prefill_chunk: usize,
 ) -> Result<Option<u64>> {
     if path.is_dir()
         && let Ok(bytes) = std::fs::read(path.join("config.json"))
@@ -513,8 +518,8 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         let info = crate::gguf::nemotron_h_paged_header(&h, arch)?;
         let mode = if fast_gpu { ExecMode::Fast } else { ExecMode::Exact };
         check_nemotron_h_paged_mode(info.attention_layers > 0, mode, kv_cfg)?;
-        let dt = kv_cfg.store_dt(hdr_emb_dt(&h, path));
-        let chunk = kv_cfg.prefill_chunk.unwrap_or_default().max(1);
+        let dt = kv_cfg.store_dt(Dtype::F32);
+        let chunk = kv_cfg.prefill_chunk.unwrap_or_default().max(serve_prefill_chunk).max(1);
         let mamba = crate::mamba2::MambaPagedBytes::for_layers(
             std::iter::repeat_n(&info.mamba, info.mamba_layers), chunk,
         )?;
@@ -625,7 +630,7 @@ pub(crate) fn estimate_path_paged_kv_bytes(
     kv_cfg: &KvCacheConfig,
     fast_gpu: bool,
 ) -> Option<u64> {
-    estimate_path_paged_kv_bytes_checked(path, ctx_size, slots, kv_cfg, fast_gpu)
+    estimate_path_paged_kv_bytes_checked(path, ctx_size, slots, kv_cfg, fast_gpu, 0)
         .ok()
         .flatten()
 }

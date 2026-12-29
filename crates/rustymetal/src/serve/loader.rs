@@ -228,13 +228,15 @@ impl ModelEntryConfig {
         crate::nn::precheck_loop_passes_path(path, p)
     }
 
-    /// Header-only pre-load validation for per-model Gemma 4 `--paged-kv` compatibility.
+    /// Header-only pre-load validation for per-model Gemma 4 and Nemotron-H paged KV.
     #[doc(hidden)]
     pub fn validate_paged_kv_startup(&self) -> Result<()> {
         match self.path.as_deref() {
             Some(path) => {
                 super::paged::validate_path_paged_kv_gemma4(path, &self.serve)?;
-                super::paged::validate_path_paged_kv_nemotron_h(path, &self.serve, self.exec_mode)
+                super::paged::validate_path_paged_kv_nemotron_h(
+                    path, &self.serve, self.exec_mode, self.draft_path.is_some(), false, !self.mmproj.is_empty(),
+                )
             }
             None => Ok(()),
         }

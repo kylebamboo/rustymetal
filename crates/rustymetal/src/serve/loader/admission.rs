@@ -22,8 +22,7 @@ pub(crate) fn estimate_model_bytes(
         )));
     };
     crate::serve::fuse_adapter::precheck_entry_fuse(cfg, path)?;
-    crate::serve::paged::validate_path_paged_kv_gemma4(path, &cfg.serve)?;
-    crate::serve::paged::validate_path_paged_kv_nemotron_h(path, &cfg.serve, cfg.exec_mode)?;
+    cfg.validate_paged_kv_startup()?;
     let tune = resolve_checkpoint_tune_profile(
         profile_path, path, cfg.serve.profile, cfg.exec_mode,
         cfg.device == crate::Device::Cpu, cfg.serve.no_tune_profile,
@@ -62,7 +61,6 @@ pub(crate) fn estimate_model_bytes(
     let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
         0
     } else if cfg.serve.paged_kv {
-        let rounded_ctx = cfg.serve.ctx_size.div_ceil(crate::kvcache::KV_BLOCK_SIZE).max(1) * crate::kvcache::KV_BLOCK_SIZE;
         // Paged serving ignores cached serve knobs, including the tuned prefill chunk.
         let mut kv_est = cfg.serve.kv_config;
         kv_est.prefill_chunk = kv_est.prefill_chunk.or(Some(cfg.serve.prefill_chunk.max(1)));
@@ -72,9 +70,15 @@ pub(crate) fn estimate_model_bytes(
             cfg.serve.slots,
             &kv_est,
             cfg.exec_mode == crate::ExecMode::Fast && cfg.device == crate::Device::Gpu,
+            cfg.serve.prefill_chunk,
         )? {
             Some(bytes) => bytes,
-            None => estimate_path_kv_bytes(path, rounded_ctx, cfg.serve.slots, &kv_est),
+            None => {
+                let block = crate::kvcache::KV_BLOCK_SIZE;
+                let rounded_ctx = cfg.serve.ctx_size.div_ceil(block).max(1).checked_mul(block)
+                    .ok_or_else(|| Error::InvalidArgument("paged KV context overflows block capacity".into()))?;
+                estimate_path_kv_bytes(path, rounded_ctx, cfg.serve.slots, &kv_est)
+            }
         }
     } else {
         // Reserve for either the requested defaults or an applicable cached increase.
