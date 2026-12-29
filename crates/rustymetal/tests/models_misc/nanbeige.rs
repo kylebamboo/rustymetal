@@ -84,6 +84,70 @@ fn loops_share_weights_and_own_kv_slots() {
     assert_eq!(c.len(), toks.len());
 }
 
+fn request_depth_trace(device: Device) -> Vec<Vec<u32>> {
+    let mut trace = Vec::new();
+    for fixture_name in ["model.gguf", "model_skip.gguf"] {
+        let load = || Gguf::open(fixture(fixture_name), device).unwrap().load_model().unwrap();
+        let model = load();
+        for passes in [0, 3, usize::MAX] {
+            assert!(matches!(model.nanbeige_request(passes), Err(rustymetal::Error::InvalidArgument(_))));
+        }
+        let depths = [1, 2];
+        let mut requests = depths.map(|passes| model.nanbeige_request(passes).unwrap());
+        let mut oracles = depths.map(|passes| {
+            let mut oracle = load();
+            oracle.set_loop_passes(passes).unwrap();
+            let cache = oracle.new_cache();
+            (oracle, cache)
+        });
+        let prompt = tokens();
+        for (i, (request, (oracle, cache))) in requests.iter_mut().zip(&mut oracles).enumerate() {
+            assert_eq!(request.loop_passes(), depths[i]);
+            assert_eq!(request.cache().num_layers(), model.layers.len() * depths[i]);
+            assert_eq!(request.cache().num_layers(), cache.num_layers());
+            let cold = request.forward(&prompt[..2], false).unwrap().to_bits().unwrap();
+            let want = oracle.forward(&prompt[..2], cache, false).unwrap().to_bits().unwrap();
+            assert_eq!(cold, want, "{fixture_name} {device:?} depth {} cold prefill", depths[i]);
+            trace.push(cold);
+        }
+
+        // Resume each warm prefix and then interleave greedy decoding on the shared model.
+        let mut next = [0; 2];
+        for step in 0..4 {
+            for (i, (request, (oracle, cache))) in requests.iter_mut().zip(&mut oracles).enumerate() {
+                let input = if step == 0 { &prompt[2..] } else { std::slice::from_ref(&next[i]) };
+                let got = request.forward(input, true).unwrap();
+                let want = oracle.forward(input, cache, true).unwrap();
+                let logits = got.to_bits().unwrap();
+                assert_eq!(logits, want.to_bits().unwrap(), "{fixture_name} {device:?} depth {} warm step {step}", depths[i]);
+                next[i] = got.try_argmax(-1).unwrap().to_bits().unwrap()[0];
+                assert_eq!(next[i], want.try_argmax(-1).unwrap().to_bits().unwrap()[0]);
+                assert_eq!(request.cache().len(), cache.len());
+                trace.push(logits);
+            }
+        }
+
+        // The two requests cannot change the model's original depth or default forward.
+        assert_eq!(model.cache_layers(), model.layers.len() * 2);
+        let baseline = model.forward(&prompt, &mut model.new_cache(), false).unwrap().to_bits().unwrap();
+        let full_depth = model.nanbeige_request(2).unwrap().forward(&prompt, false).unwrap().to_bits().unwrap();
+        assert_eq!(baseline, full_depth);
+    }
+    trace
+}
+
+#[test]
+fn request_depth_matches_separate_startup_depths_on_cpu() {
+    let _g = serial();
+    request_depth_trace(Device::Cpu);
+}
+
+#[test]
+fn request_depth_is_exact_across_devices() {
+    let _g = serial();
+    assert_eq!(request_depth_trace(Device::Cpu), request_depth_trace(Device::Gpu));
+}
+
 #[test]
 fn edits_that_assume_one_weight_set_per_layer_are_refused() {
     let _g = serial();

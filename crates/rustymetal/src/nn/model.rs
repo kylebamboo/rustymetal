@@ -4,6 +4,7 @@ use super::{
 };
 use crate::json;
 use crate::linear::Call;
+use crate::nanbeige::NanbeigeLoop;
 use crate::steer;
 use crate::{Array, AttnMask, Device, Error, Result};
 use std::path::Path;
@@ -361,38 +362,14 @@ impl LlamaModel {
         })
     }
 
-    /// Logits for `tokens` appended after the cached ones: [T, vocab], or [1, vocab] for
-    /// the last position only. Builds a lazy graph and extends `cache` with it (the cache's
-    /// arrays are evaluated together with the logits). An attached [`LlamaModel::adapter`]
-    /// is applied (docs/FP_CONTRACT.md "LoRA").
-    ///
-    /// When the cache's mode bounds the tokens per call ([`KvCacheConfig::chunk`]), longer
-    /// inputs run as consecutive chunks, each evaluated before the next (bounded activation
-    /// memory); the rows equal one call's rows (docs/FP_CONTRACT.md "KV cache modes", chunked
-    /// prefill). Such a chunked call is atomic: if any chunk fails, the cache is rolled back
-    /// to its state before the call (docs/inference.md; `KvEstimate::checkpoint_bytes`).
-    ///
-    /// A call that runs as one chunk (decode steps, and every call when the mode has no
-    /// chunk) is not atomic: it extends `cache` as it builds the lazy graph and the caller's
-    /// evaluation computes the new rows. If that evaluation fails, the cache holds the call's
-    /// pending rows: evaluate them again or discard the cache. (A hybrid's multi-token call
-    /// evaluates here, with its linear states, and is atomic.)
-    pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
-        if !cache.mtp_capture_enabled() {
-            return self.forward_in(tokens, cache, last_only, Call::Own);
-        }
-        let previous = cache.take_mtp_hidden();
-        let out = self.forward_in(tokens, cache, last_only, Call::Own);
-        if out.is_err() {
-            let _ = cache.take_mtp_hidden();
-            if let Some(previous) = previous {
-                cache.set_mtp_hidden(previous);
-            }
-        }
-        out
-    }
-
-    fn forward_in(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, call: Call) -> Result<Array> {
+    pub(super) fn forward_in(
+        &self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+        last_only: bool,
+        call: Call,
+        nanbeige: Option<NanbeigeLoop>,
+    ) -> Result<Array> {
         let t = tokens.len();
         if let Some(c) = cache.forward_chunk()
             && t > c
@@ -413,9 +390,9 @@ impl LlamaModel {
                     cache.begin_chunk(&mut ck, part.len())?;
                     let last = e >= t;
                     let logits = if last || !last_only {
-                        Some(self.forward_in(part, cache, last_only, Call::Chunk { rope_end: end })?)
+                        Some(self.forward_in(part, cache, last_only, Call::Chunk { rope_end: end }, nanbeige)?)
                     } else {
-                        self.hidden_with_mtp_capture(part, cache, Some(end))?;
+                        self.hidden_with_mtp_capture(part, cache, Some(end), nanbeige)?;
                         None
                     };
                     let hidden = cache.qwen4_last_res_hc.as_ref().filter(|_| cache.mtp_capture_enabled());
@@ -448,13 +425,13 @@ impl LlamaModel {
             && matches!(call, Call::Own);
         if atomic {
             return crate::linear::atomic_call(cache, Some(t), |cache| {
-                let x = self.hidden_with_mtp_capture(tokens, cache, call.rope_len())?;
+                let x = self.hidden_with_mtp_capture(tokens, cache, call.rope_len(), nanbeige)?;
                 self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
             });
         }
         let undo = cache.graph_undo();
         let res = (|| {
-            let x = self.hidden_with_mtp_capture(tokens, cache, call.rope_len())?;
+            let x = self.hidden_with_mtp_capture(tokens, cache, call.rope_len(), nanbeige)?;
             self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
         })();
         if res.is_err() {
@@ -463,8 +440,14 @@ impl LlamaModel {
         res
     }
 
-    fn hidden_with_mtp_capture(&self, tokens: &[u32], cache: &mut KvCache, rope_len: Option<u64>) -> Result<Array> {
-        let x = self.hidden(tokens, 1, Some(cache), rope_len)?;
+    fn hidden_with_mtp_capture(
+        &self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+        rope_len: Option<u64>,
+        nanbeige: Option<NanbeigeLoop>,
+    ) -> Result<Array> {
+        let x = self.hidden_with_pad(tokens, 1, Some(cache), rope_len, None, nanbeige)?;
         if cache.mtp_capture_enabled() && cache.qwen4_last_res_hc.is_none() {
             cache.set_mtp_hidden(self.norm_hidden_for_logits(&x)?);
         }
@@ -502,13 +485,13 @@ impl LlamaModel {
             return Err(Error::InvalidArgument(format!("{} tokens do not form {batch} equal rows", tokens.len())));
         }
         let t = tokens.len() / batch;
-        self.hidden_with_pad(tokens, batch, None, None, pad_mask)?
+        self.hidden_with_pad(tokens, batch, None, None, pad_mask, None)?
             .try_reshape(&[batch, t, self.config.hidden_size])
     }
 
     /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns
     fn hidden(&self, tokens: &[u32], b: usize, cache: Option<&mut KvCache>, rope_len: Option<u64>) -> Result<Array> {
-        self.hidden_with_pad(tokens, b, cache, rope_len, None)
+        self.hidden_with_pad(tokens, b, cache, rope_len, None, None)
     }
 
     fn hidden_with_pad(
@@ -518,6 +501,7 @@ impl LlamaModel {
         mut cache: Option<&mut KvCache>,
         rope_len: Option<u64>,
         pad_mask: Option<&Array>,
+        nanbeige: Option<NanbeigeLoop>,
     ) -> Result<Array> {
         let c = &self.config;
         if b == 0 || !tokens.len().is_multiple_of(b) || (b > 1 && cache.is_some()) {
@@ -527,12 +511,11 @@ impl LlamaModel {
         if t == 0 {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
-        if let Some(cache) = &cache
-            && cache.num_layers() != self.cache_layers()
-        {
-            return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.num_layers(), self.cache_layers())));
-        }
         if let Some(cache) = &cache {
+            let layers = nanbeige.map_or_else(|| self.cache_layers(), |schedule| schedule.logical_layers());
+            if cache.num_layers() != layers {
+                return Err(Error::InvalidArgument(format!("cache has {} layers, model {layers}", cache.num_layers())));
+            }
             cache.check_deepseek41(self.deepseek41.is_some())?;
             cache.check_dyadic_forward(self.exec_mode == crate::ExecMode::Fast)?;
         }
@@ -546,21 +529,36 @@ impl LlamaModel {
         } else {
             (self.embed.forward(tokens, self.device)?, None)
         };
-        let out = self.hidden_after_embed(emb.try_reshape(&[b, t, c.hidden_size])?, b, t, cache.as_deref_mut(), rope_len)?;
+        let out = self.hidden_after_embed_for_schedule(
+            emb.try_reshape(&[b, t, c.hidden_size])?, b, t, cache.as_deref_mut(), rope_len, nanbeige,
+        )?;
         if let (Some(cache), Some(pos)) = (cache, mpos) { cache.record_media_at(pos); }
         Ok(out)
     }
 
     pub(super) fn hidden_after_embed(
         &self,
-        mut x: Array,
+        x: Array,
         b: usize,
         t: usize,
         cache: Option<&mut KvCache>,
         rope_len: Option<u64>,
     ) -> Result<Array> {
+        self.hidden_after_embed_for_schedule(x, b, t, cache, rope_len, None)
+    }
+
+    fn hidden_after_embed_for_schedule(
+        &self,
+        mut x: Array,
+        b: usize,
+        t: usize,
+        cache: Option<&mut KvCache>,
+        rope_len: Option<u64>,
+        nanbeige: Option<NanbeigeLoop>,
+    ) -> Result<Array> {
         let c = &self.config;
-        let n = self.cache_layers();
+        let n = nanbeige.map_or_else(|| self.cache_layers(), |schedule| schedule.logical_layers());
+        let nanbeige = nanbeige.or(self.nanbeige);
         let offset = cache.as_deref().map_or(0, KvCache::len);
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
@@ -579,7 +577,7 @@ impl LlamaModel {
             let genv = crate::checkpoint::GenericEnv {
                 b, t, offset, end: end as usize, cos, sin, scale, mask, q_temp, fast_add_norm_ok,
             };
-            if self.nanbeige.is_none() && n == self.layers.len() && crate::checkpoint::enabled(self) {
+            if nanbeige.is_none() && n == self.layers.len() && crate::checkpoint::enabled(self) {
                 return crate::checkpoint::hidden_generic(self, x, &genv, n);
             }
             return crate::checkpoint::hidden_uncached(self, x, &genv, n);
@@ -690,7 +688,7 @@ impl LlamaModel {
             };
             x = crate::lora::feed_forward_add(self, i, layer, &hn, &x_next)?;
             x = steer::hook(&self.steer, i, x, offset, end as usize)?;
-            if self.nanbeige.is_some_and(|nb| nb.norm_after(i)) {
+            if nanbeige.is_some_and(|nb| nb.norm_after(i)) {
                 x = self.norm.forward(&x)?;
             }
         }

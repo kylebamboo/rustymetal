@@ -27,6 +27,15 @@ impl NanbeigeLoop {
         Ok(NanbeigeLoop { phys_layers, loops, skip_loop_final_norm })
     }
 
+    pub(crate) fn with_passes(self, passes: usize) -> Result<Self> {
+        if passes == 0 || passes > self.loops {
+            return Err(Error::InvalidArgument(format!(
+                "Nanbeige request loop passes {passes} out of range 1..={}", self.loops,
+            )));
+        }
+        Self::new(self.phys_layers, passes, self.skip_loop_final_norm)
+    }
+
     /// Logical layers = KV cache slots.
     pub fn logical_layers(&self) -> usize {
         self.phys_layers * self.loops
@@ -41,6 +50,19 @@ impl NanbeigeLoop {
 #[cfg(test)]
 mod tests {
     use super::NanbeigeLoop;
+
+    #[test]
+    fn request_schedule_keeps_the_loaded_depth_immutable() {
+        let loaded = NanbeigeLoop::new(3, 2, false).unwrap();
+        let one_pass = loaded.with_passes(1).unwrap();
+        assert_eq!(one_pass.logical_layers(), 3);
+        assert_eq!(loaded.logical_layers(), 6);
+        assert!(loaded.norm_after(2));
+        assert!(!one_pass.norm_after(2));
+        assert_eq!(loaded.with_passes(2).unwrap(), loaded);
+        assert!(loaded.with_passes(0).is_err());
+        assert!(loaded.with_passes(3).is_err());
+    }
 
     #[test]
     fn loop_norm_sits_between_loops_only() {

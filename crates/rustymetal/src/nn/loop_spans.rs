@@ -1,8 +1,9 @@
 //! Unified cross-architecture looped-trunk metadata, `--loop-passes` clamping, and
 //! early-pass auxiliary exit dispatch across `Inkling-2`, `Nanbeige`, and `GLM 5.4`.
 
-use super::LlamaModel;
+use super::{KvCache, LlamaModel};
 use crate::json::Json;
+use crate::nanbeige::NanbeigeLoop;
 use crate::{Array, Error, Result};
 use std::path::Path;
 
@@ -155,6 +156,46 @@ pub fn precheck_loop_passes_path(path: &Path, passes: usize) -> Result<()> {
         return Err(Error::InvalidArgument(format!("--loop-passes {passes} out of range 1..={max_passes}")));
     }
     Ok(())
+}
+
+/// A Nanbeige decode request with a fixed loop count and its own default contiguous KV cache.
+pub struct NanbeigeRequest<'a> {
+    model: &'a LlamaModel,
+    schedule: NanbeigeLoop,
+    cache: KvCache,
+}
+
+impl LlamaModel {
+    /// Start a Nanbeige request at a depth between one and the loaded model's loop count.
+    /// The model's weights and default schedule are shared immutably across requests.
+    pub fn nanbeige_request(&self, passes: usize) -> Result<NanbeigeRequest<'_>> {
+        let schedule = self.nanbeige.ok_or_else(|| {
+            Error::InvalidArgument("request-local loop passes require a Nanbeige model".into())
+        })?.with_passes(passes)?;
+        if schedule.phys_layers == 0 || schedule.phys_layers != self.layers.len() {
+            return Err(Error::InvalidArgument("Nanbeige request schedule does not match the loaded blocks".into()));
+        }
+        let mut cache = KvCache::new(schedule.logical_layers(), Default::default());
+        cache.allow_shared_trunk = false;
+        Ok(NanbeigeRequest { model: self, schedule, cache })
+    }
+}
+
+impl NanbeigeRequest<'_> {
+    /// Loop count for every token in this request.
+    pub fn loop_passes(&self) -> usize {
+        self.schedule.loops
+    }
+
+    /// Rolling request cache. An immutable view keeps the cached prefix bound to its depth.
+    pub fn cache(&self) -> &KvCache {
+        &self.cache
+    }
+
+    /// Append tokens and return logits as in [`LlamaModel::forward`], using this request's depth.
+    pub fn forward(&mut self, tokens: &[u32], last_only: bool) -> Result<Array> {
+        self.model.forward_nanbeige_request(tokens, &mut self.cache, last_only, self.schedule)
+    }
 }
 
 impl LlamaModel {

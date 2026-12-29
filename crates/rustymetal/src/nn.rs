@@ -17,6 +17,7 @@ pub(crate) mod encoder_wsp;
 pub(crate) mod extent_forward;
 mod extent_gemma4;
 mod extent_qwen4;
+mod forward;
 mod generate;
 mod layers;
 mod loop_spans;
@@ -45,7 +46,7 @@ pub use layers::{
     Attention, Block, Embedding, FeedForward, Linear, Mixer, Mlp, Projections, RmsNorm,
 };
 pub use loop_spans::{
-    LoopedHeaderInfo, LoopedSpan, looped_header_from_hf_json, looped_header_from_path,
+    LoopedHeaderInfo, LoopedSpan, NanbeigeRequest, looped_header_from_hf_json, looped_header_from_path,
     looped_layer_spans_from_path, precheck_loop_passes_path,
 };
 pub use model::LlamaModel;
