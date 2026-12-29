@@ -147,6 +147,43 @@ output uses hardware conversion on both paths. Out-of-range expert IDs take the 
 quiet-NaN fill before the tile epilogue. GGUF items with `len < 4` use the separate K-streaming
 path.
 
+### Fast bucketed Q4_0 gate/up QMV
+
+`t1_moe_gguf_bucket_qmv_act_q4_0_*` serves the dual-bucket tail for SwiGLU and GeGLU
+(`0 < len < m_cross`) and the single-bucket QMV path for OAI SwiGLU. Each simdgroup lane
+walks 32-element verbatim Q4_0 blocks at indices `lane`, `lane + 32`, and so on. Within each
+block it visits the four packed words in order, accumulating the low-nibble quartet at
+`32 * block + 4 * word` before the high-nibble quartet at `32 * block + 4 * word + 16`.
+Each nibble is centered by subtracting 8 and multiplied by the block's half scale in
+FP32 before the `dot` with the FP32 activation quartet. The per-lane FP32 gate and up
+accumulators are reduced with `simd_sum`.
+
+Lane 0 applies the fused epilogue to the FP32 sums and converts the output once with
+`t1_from_f32<T>`. SwiGLU uses `fast::exp` with the `g >= -80.0f` guard. GeGLU uses the
+tanh approximation with its argument clamped to `[-15, 15]`. OAI SwiGLU adds the FP32
+widened expert biases, upper-clamps the gate, symmetrically clamps the up value, and
+applies the alpha-scaled sigmoid and the up `+ 1` in FP32. An out-of-range expert returns
+before any expert weight load and writes canonical quiet NaN (`0x7fc00000` F32, `0x7e00`
+F16, `0x7fc0` BF16).
+
+The `0-ULP` comparisons cover repeat determinism on the same GPU, the same row computed
+with `rem == 1` or `rem >= 2`, and split `[E, 2I, K]` expert views versus separate gate/up
+weights within this bucketed schedule. The T1-vs-T2 bound on finite outputs is
+`abs(got - want) <= max(abs_tol, rel_tol * abs(want))`, with `(abs_tol, rel_tol)` of
+`(2e-2, 1e-2)` for F32 and `(6e-2, 3e-2)` for F16 and BF16. The massive-activation case
+uses max absolute error `1e-4 * scale` for F32 and `2e-2 * scale` for F16 and BF16, where
+`scale = max(1, max(abs(want)))` over valid-expert T2 outputs.
+
+Valid-expert special values follow the T1 FP32 dot and the selected epilogue. The
+finite-weight GeGLU probe checks finite zero for signed-zero and tiny F32 subnormal
+inputs, NaN classification for a NaN input, and non-finite results for either sign of
+infinity when that input produces positive infinite gate and up sums. Its zero check
+allows either sign and its NaN check allows any payload. The SwiGLU gate guard and OAI
+clamps can change the classification of a non-finite intermediate. These checks apply
+on the same GPU, with no cross-tier or cross-device special-value bit guarantee.
+[Kernel](../../crates/kernels/src/msl/fast/moe_bucket_qmv_t1.metal) ·
+[Tests](../../crates/rustymetal/tests/fast_t1_profiled/moe_q40_and_bucket.rs)
+
 ### Fast GGUF decode for Q5_K and Q8_0
 
 Direct Q5_K MoE QMV and fused gate/up QMV assign one 16-weight segment per lane
@@ -227,6 +264,7 @@ spill. The F16 and BF16 entries require zero lane-register spills.
   view vs separate weights, and fixed-hardware golden hashes in `tests/quant_layouts/q4k_fast_golden.rs`, where
   each `rows40` hash covers the combined `mm16 + mm16_act` schedule). Cross-tier checks (`T1 Fast`
   vs `T2 Exact`) are tolerance-bounded (`tests/fast_t1_moe/mm16_act.rs`).
+  The [bucketed Q4_0 tail](#fast-bucketed-q4_0-gateup-qmv) has its own schedule and bounds.
 
 ### Fast GGUF ClampedReLU2
 

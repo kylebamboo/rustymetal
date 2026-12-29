@@ -6,7 +6,7 @@
 use kernels::metal::MTLSize;
 use kernels::{Context, GatherParams, THREADGROUP};
 use rustymetal::alloc::{kernel_profile, set_kernel_profile};
-use rustymetal::{Array, BinaryOp, Device, Dtype, Error, GgufFormat, GgufWeight};
+use rustymetal::{Array, BinaryOp, Device, Dtype, Error, GgufFormat, GgufWeight, T1Thresholds, T1ThresholdsGuard};
 use std::sync::Mutex;
 
 static PROFILE_LOCK: Mutex<()> = Mutex::new(());
@@ -514,15 +514,20 @@ fn t1_q40_bucketed_act_has_zero_lane_register_spills() -> rustymetal::Result<()>
 #[test]
 fn t1_q40_bucketed_act_decodes_both_nibbles_exactly_at_large_scale() {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _thresholds = rustymetal::T1ThresholdsGuard::new(rustymetal::T1Thresholds::DEFAULT).unwrap();
-    let (e, n, k) = (8, 37, 96);
+    let _thresholds = T1ThresholdsGuard::new(T1Thresholds::DEFAULT).unwrap();
+    check_q40_bucketed_act_nibbles(96, 0);
+    // Lane 0 must visit block 32 on its second iteration, for both singleton and multi-row buckets.
+    check_q40_bucketed_act_nibbles(1056, 32);
+}
+
+fn check_q40_bucketed_act_nibbles(k: usize, payload_block: usize) {
+    let (e, n) = (8, 37);
     let routes = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7];
     let idx = Array::from_indices(&routes, &[16, 2], Device::Gpu).unwrap();
     let mut xv = vec![0.0f32; k];
-    xv[0] = 1000.0;
-    xv[16] = -1000.0;
-    xv[1] = 1.0;
-    xv[17] = 0.0625;
+    let activation = &mut xv[payload_block * 32..][..32];
+    activation[..2].copy_from_slice(&[1000.0, 1.0]);
+    activation[16..18].copy_from_slice(&[-1000.0, 0.0625]);
     let x = Array::from_slice(&xv.repeat(32), &[16, 2, k], Device::Gpu).unwrap();
 
     let mut zero_block = [0x88u8; 18];
@@ -530,9 +535,10 @@ fn t1_q40_bucketed_act_decodes_both_nibbles_exactly_at_large_scale() {
     let mut raw = zero_block.repeat(e * n * (k / 32));
     let gate = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Gpu).unwrap();
     for (r, blocks) in raw.chunks_exact_mut(k / 32 * 18).enumerate() {
+        let start = payload_block * 18;
         let scale = if r.is_multiple_of(2) { 0x7400u16 } else { 0xf400u16 }; // ±16384
-        blocks[..2].copy_from_slice(&scale.to_le_bytes());
-        blocks[3] = r as u8; // byte 1 supplies both x[1] and x[17]
+        blocks[start..start + 2].copy_from_slice(&scale.to_le_bytes());
+        blocks[start + 3] = r as u8; // Byte 1 supplies both nonzero nibbles.
     }
     let up = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Gpu).unwrap();
     let gb = Array::from_slice(&vec![1.0f32; e * n], &[e, n], Device::Gpu).unwrap();
@@ -549,8 +555,8 @@ fn t1_q40_bucketed_act_decodes_both_nibbles_exactly_at_large_scale() {
             let lo = f32::from(byte & 15) - 8.0;
             let hi = f32::from(byte >> 4) - 8.0;
             let expected = (d * lo + d * hi * 0.0625).to_bits();
-            assert_eq!(exact[row * n + col], expected, "T2 Q4_0 code {byte:#04x}, scale {d}");
-            assert_eq!(got[row * n + col], expected, "T1 Q4_0 code {byte:#04x}, scale {d}");
+            assert_eq!(exact[row * n + col], expected, "T2 Q4_0 K={k} block {payload_block} code {byte:#04x}, scale {d}");
+            assert_eq!(got[row * n + col], expected, "T1 Q4_0 K={k} block {payload_block} code {byte:#04x}, scale {d}");
         }
     }
 }
@@ -558,7 +564,10 @@ fn t1_q40_bucketed_act_decodes_both_nibbles_exactly_at_large_scale() {
 #[test]
 fn t1_q40_bucketed_act_matches_exact_and_repeats_across_layouts() {
     let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _thresholds = rustymetal::T1ThresholdsGuard::new(rustymetal::T1Thresholds::DEFAULT).unwrap();
+    let _thresholds = T1ThresholdsGuard::new(T1Thresholds {
+        t1_moe_mm_min_rows: 16,
+        ..T1Thresholds::DEFAULT
+    }).unwrap();
 
     check_q40_bucketed_act_layouts(96, false);
     // With N=37 and three Q4_0 blocks per row, the up offset is not 4-byte aligned.
@@ -573,7 +582,9 @@ fn check_q40_bucketed_act_layouts(k: usize, check_split: bool) {
 
     let mut rng = reference::rng::Rng::new(0xbac4_0037);
     let (e, t, slots, n) = (16, 16, 2, 37);
-    let rows = t * slots; // 32..=64 selects bucketed QMV for all three activations.
+    // 32 rows enter bucketing. With m_cross = 16, len < 16 uses dual-bucket tail QMV
+    // for SwiGLU and GeGLU. OAI uses single-bucket QMV.
+    let rows = t * slots;
     let lengths = [1, 2, 3, 4, 5, 7];
     let mut routes = vec![(e - 1) as u32; rows];
     let mut members = Vec::new();
@@ -749,4 +760,41 @@ fn check_q40_bucketed_act_layouts(k: usize, check_split: bool) {
             );
         }
     }
+}
+
+#[test]
+fn t1_q40_bucketed_geglu_valid_expert_special_values_with_broadcast() -> rustymetal::Result<()> {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _thresholds = T1ThresholdsGuard::new(T1Thresholds {
+        t1_moe_mm_min_rows: 16,
+        ..T1Thresholds::DEFAULT
+    })?;
+    let (e, t, slots, k) = (8, 16, 2, 32);
+    // At every tested time step, route one slot to a singleton and the other to a length-5 tail.
+    let routes: Vec<_> = (0..t).flat_map(|i| if i < 5 { [i as u32, 5] } else { [6, 7] }).collect();
+    let idx = Array::from_indices(&routes, &[t, slots], Device::Gpu)?;
+    let mut block = [0x88; 18];
+    block[..4].copy_from_slice(&[0x00, 0x3c, 0x89, 0x87]); // Scale 1, weights +1 and -1 at K offsets 0 and 1.
+    let w = GgufWeight::from_blocks(&block.repeat(e), GgufFormat::Q4_0, &[e, 1, k], Device::Gpu)?;
+    let mut x = vec![0.0; t * k];
+    for (i, v) in [-0.0, f32::from_bits(1), f32::NAN, f32::INFINITY].into_iter().enumerate() {
+        x[i * k] = v;
+    }
+    x[4 * k + 1] = f32::NEG_INFINITY; // This projects to +Inf, like the previous row.
+    x[5 * k] = 1.0;
+
+    let broadcast = Array::from_slice(&x, &[t, 1, k], Device::Gpu)?.try_broadcast_to(&[t, slots, k])?;
+    assert_eq!(broadcast.strides()[1], 0);
+    let contiguous: Vec<_> = x.chunks_exact(k).flat_map(|row| row.repeat(slots)).collect();
+    let contiguous = Array::from_slice(&contiguous, &[t, slots, k], Device::Gpu)?;
+    let geglu = |x: &Array| x.try_gather_gguf_geglu(&idx, &w, &w, rustymetal::MatmulImpl::Fast)?.to_vec();
+    let (got, want) = (geglu(&broadcast)?, geglu(&contiguous)?);
+    for values in [&got, &want] {
+        assert_eq!(&values[..4], &[0.0; 4], "signed zero and smallest F32 subnormal");
+        assert!(values[4..6].iter().all(|v| v.is_nan()), "NaN activation");
+        assert!(values[6..10].iter().all(|v| !v.is_finite()), "both signs of infinite activation");
+    }
+    assert!(got[10..12].iter().all(|v| v.is_finite() && *v > 0.0), "normal activation");
+    for i in 10..12 { assert_eq!(got[i].to_bits(), want[i].to_bits(), "broadcast vs contiguous at {i}"); }
+    Ok(())
 }
