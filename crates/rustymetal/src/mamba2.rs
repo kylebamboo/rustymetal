@@ -81,7 +81,9 @@ impl MambaPagedBytes {
             let state = align(scan)?.checked_add(align(conv)?)?;
             let rows = |width: usize| width.checked_mul(t).and_then(bytes).and_then(align);
             let projection = rows(inner.checked_add(conv_channels)?.checked_add(c.heads)?)?;
-            let convolution = rows(conv_channels)?.checked_mul(6)?;
+            // The tap windows alias the concatenated convolution history and input.
+            let conv_history = align(conv.checked_add(bytes(t.checked_mul(conv_channels)?)?)?)?;
+            let convolution = conv_history.checked_add(rows(conv_channels)?.checked_mul(6)?)?;
             let pointwise = rows(inner)?.checked_mul(4)?;
             let dt = rows(c.heads)?.checked_mul(3)?;
             let packed_scan = align(scan.checked_add(bytes(t.checked_mul(inner)?)?)?)?;
