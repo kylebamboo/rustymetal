@@ -495,3 +495,258 @@ fn t1_gguf_q40_large_n_schedule_zero_ulp_vs_nr2_sg2_and_qmv_add() {
         "t1_gguf_q40_qmv_nr4_sg4_f32 must be 0-ULP identical to nr2_sg2"
     );
 }
+
+#[test]
+fn t1_q40_bucketed_act_has_zero_lane_register_spills() -> rustymetal::Result<()> {
+    let ctx = Context::new()?;
+    let lib = ctx.compile_domain_for("t1_moe_gguf_bucket_qmv_act_q4_0_f32")?;
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let name = format!("t1_moe_gguf_bucket_qmv_act_q4_0_{}", dt.name());
+        let func = lib.function(&name)?;
+        let flags = ctx.device.compute_pipeline_spill_flags(&func)?;
+        assert!(!flags.register_spill, "{name}: kernelRegisterSpill must be 0");
+        let pso = ctx.device.new_compute_pipeline(&func)?;
+        assert_eq!(pso.static_threadgroup_memory_length(), 0, "{name}: static SRAM");
+    }
+    Ok(())
+}
+
+#[test]
+fn t1_q40_bucketed_act_decodes_both_nibbles_exactly_at_large_scale() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _thresholds = rustymetal::T1ThresholdsGuard::new(rustymetal::T1Thresholds::DEFAULT).unwrap();
+    let (e, n, k) = (8, 37, 96);
+    let routes = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7];
+    let idx = Array::from_indices(&routes, &[16, 2], Device::Gpu).unwrap();
+    let mut xv = vec![0.0f32; k];
+    xv[0] = 1000.0;
+    xv[16] = -1000.0;
+    xv[1] = 1.0;
+    xv[17] = 0.0625;
+    let x = Array::from_slice(&xv.repeat(32), &[16, 2, k], Device::Gpu).unwrap();
+
+    let mut zero_block = [0x88u8; 18];
+    zero_block[..2].fill(0);
+    let mut raw = zero_block.repeat(e * n * (k / 32));
+    let gate = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Gpu).unwrap();
+    for (r, blocks) in raw.chunks_exact_mut(k / 32 * 18).enumerate() {
+        let scale = if r.is_multiple_of(2) { 0x7400u16 } else { 0xf400u16 }; // ±16384
+        blocks[..2].copy_from_slice(&scale.to_le_bytes());
+        blocks[3] = r as u8; // byte 1 supplies both x[1] and x[17]
+    }
+    let up = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Gpu).unwrap();
+    let gb = Array::from_slice(&vec![1.0f32; e * n], &[e, n], Device::Gpu).unwrap();
+    let ub = Array::from_slice(&vec![-1.0f32; e * n], &[e, n], Device::Gpu).unwrap();
+    // The gate bias and alpha make the GLU factor exactly 1. The up bias cancels the epilogue's +1.
+    let got = x.try_fast_gather_gguf_swiglu_oai(&idx, &gate, &up, &gb, &ub, 128.0, 1_000_000.0)
+        .unwrap().to_bits().unwrap();
+    let exact = x.try_gather_gguf_matmul(&idx, &up).unwrap().to_bits().unwrap();
+    for (row, &expert) in routes.iter().enumerate() {
+        for col in 0..n {
+            let r = expert as usize * n + col;
+            let byte = r as u8;
+            let d = if r.is_multiple_of(2) { 16384.0f32 } else { -16384.0 };
+            let lo = f32::from(byte & 15) - 8.0;
+            let hi = f32::from(byte >> 4) - 8.0;
+            let expected = (d * lo + d * hi * 0.0625).to_bits();
+            assert_eq!(exact[row * n + col], expected, "T2 Q4_0 code {byte:#04x}, scale {d}");
+            assert_eq!(got[row * n + col], expected, "T1 Q4_0 code {byte:#04x}, scale {d}");
+        }
+    }
+}
+
+#[test]
+fn t1_q40_bucketed_act_matches_exact_and_repeats_across_layouts() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _thresholds = rustymetal::T1ThresholdsGuard::new(rustymetal::T1Thresholds::DEFAULT).unwrap();
+
+    check_q40_bucketed_act_layouts(96, false);
+    // With N=37 and three Q4_0 blocks per row, the up offset is not 4-byte aligned.
+    // A fourth block keeps both halves as zero-copy split views for the w_es check.
+    check_q40_bucketed_act_layouts(128, true);
+}
+
+fn check_q40_bucketed_act_layouts(k: usize, check_split: bool) {
+    use rustymetal::MatmulImpl;
+    use rustymetal::gguf::GgmlType;
+    use rustymetal::gpt_oss::{SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT, swiglu_oai};
+
+    let mut rng = reference::rng::Rng::new(0xbac4_0037);
+    let (e, t, slots, n) = (16, 16, 2, 37);
+    let rows = t * slots; // 32..=64 selects bucketed QMV for all three activations.
+    let lengths = [1, 2, 3, 4, 5, 7];
+    let mut routes = vec![(e - 1) as u32; rows];
+    let mut members = Vec::new();
+    let mut next = 0;
+    for (expert, len) in lengths.into_iter().enumerate() {
+        let mut group = Vec::new();
+        for _ in 0..len {
+            let row = (next * 5) % rows;
+            routes[row] = expert as u32;
+            group.push(row);
+            next += 1;
+        }
+        members.push(group);
+    }
+    let oob = (next * 5) % rows;
+    routes[oob] = e as u32;
+    let idx = Array::from_indices(&routes, &[t, slots], Device::Gpu).unwrap();
+    // Keep exactly one of each bucket's rows routed to its original expert at a time.
+    let singletons: Vec<_> = (0..7).map(|pos| {
+        let mut routes = routes.clone();
+        for group in &members {
+            for (i, &row) in group.iter().enumerate() {
+                if i != pos {
+                    routes[row] = (e - 1) as u32;
+                }
+            }
+        }
+        Array::from_indices(&routes, &[t, slots], Device::Gpu).unwrap()
+    }).collect();
+
+    let values: Vec<f32> = (0..e * 2 * n * k).map(|_| rng.uniform(-0.25, 0.25)).collect();
+    let mut packed = rustymetal::gguf_quantize::encode(GgmlType::Q4_0, &values, k, 1, None).unwrap();
+    let row_bytes = k / 32 * 18;
+    for (row, bytes) in packed.chunks_exact_mut(row_bytes).enumerate() {
+        let positive = row.is_multiple_of(2);
+        let scale = if positive { 0x7400u16 } else { 0xf400u16 };
+        bytes[..2].copy_from_slice(&scale.to_le_bytes());
+        bytes[2..18].fill(0x88);
+        let code = if positive { 9 } else { 7 }; // Both scale signs give +16384.
+        bytes[3] = if row % (2 * n) < n { 0x80 | code } else { (code << 4) | 8 };
+    }
+    let views = check_split.then(|| {
+        GgufWeight::from_blocks(&packed, GgufFormat::Q4_0, &[e, 2 * n, k], Device::Gpu).unwrap()
+            .try_split_expert_rows(&[n, n]).unwrap()
+    });
+    let (mut gr, mut ur) = (Vec::new(), Vec::new());
+    for block in packed.chunks_exact(2 * n * row_bytes) {
+        let (g, u) = block.split_at(n * row_bytes);
+        gr.extend_from_slice(g);
+        ur.extend_from_slice(u);
+    }
+    let gate = GgufWeight::from_blocks(&gr, GgufFormat::Q4_0, &[e, n, k], Device::Gpu).unwrap();
+    let up = GgufWeight::from_blocks(&ur, GgufFormat::Q4_0, &[e, n, k], Device::Gpu).unwrap();
+
+    let gbv: Vec<f32> = (0..e * n).map(|i| {
+        if i % n == 0 { 9.0 } else { rng.uniform(-0.3, 0.3) }
+    }).collect();
+    let ubv: Vec<f32> = (0..e * n).map(|i| match i % n {
+        0 => 9.0,
+        col if col == n - 1 => -9.0,
+        _ => rng.uniform(-0.3, 0.3),
+    }).collect();
+    let mut xv: Vec<f32> = (0..rows * k).map(|_| rng.uniform(-0.75, 0.75)).collect();
+    for row in xv.chunks_exact_mut(k) {
+        row[0] = 0.0;
+        row[16] = 0.0;
+        row[1] = 1.0 / 8192.0;
+        row[17] = 1.0 / 16384.0;
+    }
+    // Isolate the outlier error from the activation approximation: the two nonzero weights
+    // give an exact gate of 16 and up of 1, with the OAI gate above its clamp.
+    let mut masked_row = vec![0.0f32; k];
+    masked_row[1] = 1.0 / 1024.0;
+    masked_row[17] = 1.0 / 16384.0;
+    let masked = masked_row.repeat(rows);
+    masked_row[0] = 1000.0;
+    masked_row[16] = -1000.0;
+    let massive = masked_row.repeat(rows);
+    let valid = |data: &[f32]| {
+        [&data[..oob * n], &data[(oob + 1) * n..]].concat()
+    };
+
+    for (dt, abs_tol, rel_tol, massive_tol, qnan) in [
+        (Dtype::F32, 2e-2, 1e-2, 1e-4, 0x7fc0_0000),
+        (Dtype::F16, 6e-2, 3e-2, 2e-2, 0x7e00),
+        (Dtype::BF16, 6e-2, 3e-2, 2e-2, 0x7fc0),
+    ] {
+        let gb = Array::from_slice(&gbv, &[e, n], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let ub = Array::from_slice(&ubv, &[e, n], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let input = |values: &[f32], shape: &[usize]| {
+            Array::from_slice(values, shape, Device::Gpu).unwrap().try_astype(dt).unwrap()
+        };
+        let aligned = input(&xv, &[t, slots, k]);
+        let masked = input(&masked, &[t, slots, k]);
+        let outliers = input(&massive, &[t, slots, k]);
+        let padded = [&[0.0], xv.as_slice()].concat();
+        let offset = input(&padded, &[rows * k + 1]).try_slice(0, 1, rows * k + 1).unwrap()
+            .try_reshape(&[t, slots, k]).unwrap();
+        let mut transposed = vec![0.0; xv.len()];
+        for time in 0..t {
+            for slot in 0..slots {
+                for col in 0..k {
+                    transposed[(time * k + col) * slots + slot] = xv[(time * slots + slot) * k + col];
+                }
+            }
+        }
+        let strided = input(&transposed, &[t, k, slots]).try_transpose(&[0, 2, 1]).unwrap();
+        assert_eq!(aligned.offset(), 0);
+        assert_eq!(offset.offset(), 1);
+        assert_eq!(strided.strides()[2], slots as isize);
+        let values = |x: &Array| x.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        let add_bias = |y: Array, bias: &Array| {
+            let gathered = bias.try_take_rows(&idx.try_reshape(&[rows]).unwrap()).unwrap()
+                .try_reshape(&[t, slots, n]).unwrap();
+            y.try_binary(&gathered, BinaryOp::Add).unwrap()
+        };
+
+        for aux in 0..=2 {
+            let fast = |x: &Array, idx: &Array, gate: &GgufWeight, up: &GgufWeight| {
+                match aux {
+                    0 => x.try_fast_gather_gguf_swiglu(idx, gate, up),
+                    1 => x.try_gather_gguf_geglu(idx, gate, up, MatmulImpl::Fast),
+                    _ => x.try_fast_gather_gguf_swiglu_oai(idx, gate, up, &gb, &ub, SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT),
+                }.unwrap()
+            };
+            let exact = |x: &Array| {
+                match aux {
+                    0 => x.try_gather_gguf_swiglu(&idx, &gate, &up),
+                    1 => x.try_gather_gguf_geglu(&idx, &gate, &up, MatmulImpl::Exact),
+                    _ => {
+                        let g = add_bias(x.try_gather_gguf_matmul(&idx, &gate).unwrap(), &gb);
+                        let u = add_bias(x.try_gather_gguf_matmul(&idx, &up).unwrap(), &ub);
+                        swiglu_oai(&g, &u, SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT)
+                    }
+                }.unwrap()
+            };
+
+            for (layout, x) in [("aligned", &aligned), ("offset", &offset), ("strided", &strided)] {
+                let label = format!("Q4_0 bucketed act K={k} {dt:?} aux={aux} {layout}");
+                let y = fast(x, &idx, &gate, &up);
+                let bits = y.to_bits().unwrap();
+                assert_eq!(bits, fast(x, &idx, &gate, &up).to_bits().unwrap(), "{label}: repeat");
+                if let Some(views) = &views {
+                    let split = fast(x, &idx, &views[0], &views[1]);
+                    let prim = if aux == 2 { "FastGatherGgufSwiGluOai" } else { "FastGatherGgufAct" };
+                    assert!(rustymetal::graph_stats(&[&split]).iter().any(|(name, _)| name == prim), "{label}: split fusion");
+                    let split_bits = split.to_bits().unwrap();
+                    assert_eq!(bits.len(), split_bits.len(), "{label}: split output size");
+                    for (i, (a, b)) in bits.iter().zip(split_bits).enumerate() {
+                        assert_eq!(*a, b, "{label}: split expert stride at [{i}]");
+                    }
+                }
+                assert!(bits[oob * n..(oob + 1) * n].iter().all(|&b| b == qnan), "{label}: OOB canonical qNaN");
+                check_close(&valid(&values(&y)), &valid(&values(&exact(x))), abs_tol, rel_tol, &label);
+                for (pos, single_idx) in singletons.iter().enumerate() {
+                    let single = fast(x, single_idx, &gate, &up).to_bits().unwrap();
+                    for group in &members {
+                        if let Some(&row) = group.get(pos) {
+                            let range = row * n..(row + 1) * n;
+                            assert_eq!(bits[range.clone()], single[range], "{label}: singleton vs len={} row={row}", group.len());
+                        }
+                    }
+                }
+            }
+
+            let got = fast(&outliers, &idx, &gate, &up);
+            assert_eq!(got.to_bits().unwrap(), fast(&masked, &idx, &gate, &up).to_bits().unwrap(),
+                "{dt:?} aux={aux}: q=8 must mask both outliers");
+            let want = valid(&values(&exact(&outliers)));
+            let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1.0);
+            reference::check::assert_max_diff_le(
+                &valid(&values(&got)), &want, massive_tol * scale, &format!("bucketed massive-act {dt:?} aux={aux}"),
+            );
+        }
+    }
+}

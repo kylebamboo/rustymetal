@@ -299,7 +299,7 @@ fn t1_flash_decode_q8_rejects_non_float_q_and_causal_u32_overflow() {
 
 /// Sparse-batch bucketed T1 MoE GGUF QMV (`rows = 128` across `E = 64` experts, `33 <= 128 <= E*4`):
 /// verifies `t1_moe_gguf_bucket_qmv_act` (SwiGLU + GeGLU) and `t1_moe_gguf_bucket_qmv` (`down`)
-/// match T2 Exact across `Q6_K`, `Q4_K`, `Q8_0`, and produce `NaN` on out-of-bounds expert indices.
+/// match T2 Exact across GGUF formats and produce `NaN` on out-of-bounds expert indices.
 #[test]
 fn t1_moe_gguf_bucket_qmv_and_act_match_t2_exact() {
     let (e, t, kk, n, k) = (64usize, 16usize, 8usize, 64usize, 256usize);
@@ -312,6 +312,7 @@ fn t1_moe_gguf_bucket_qmv_and_act_match_t2_exact() {
     let wu_f32: Vec<f32> = (0..e * n * k).map(|i| ((i as f32) * 0.091).cos() * 0.25).collect();
 
     for (fmt, ty) in [
+        (GgufFormat::Q4_0, GgmlType::Q4_0),
         (GgufFormat::Q8_0, GgmlType::Q8_0),
         (GgufFormat::Q4K, GgmlType::Q4_K),
         (GgufFormat::Q6K, GgmlType::Q6_K),

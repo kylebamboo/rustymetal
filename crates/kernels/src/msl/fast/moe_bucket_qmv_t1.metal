@@ -1,11 +1,6 @@
-// Tier T1 bucketed coalesced K-parallel MoE GGUF QMV (`ExecMode::Fast`, sparse batches
-// `FAST_GATHER_BUCKET_MIN_ROWS <= rows <= E * 4`, e.g. Qwen4-35B `B = 4` MTP `M_tot = 16`):
-//   - `t1_moe_gguf_bucket_qmv_<fmt>_<dt>`: single bucketed expert matvec (`down_proj`, optional expert bias when `aux==1`)
-//   - `t1_moe_gguf_bucket_qmv_act_<fmt>_<dt>`: fused `gate + up + SwiGLU (aux==0) | GeGLU (aux==1) | biased swiglu_oai (aux==2)`
-// Consumes `moe_bucket` (`sc` in buffer(7)), streaming each active expert's quantized weights ONCE
-// across up to 4 rows per chunk (`BN = 8`, 4 SGs, `NR = 2`, 0 SRAM, 0 barriers, 0 stack spills).
-// Grid: indirect `{ceil(N / 8), n_active_items, 1}`, 128 threads.
-
+// Tier T1 bucketed GGUF MoE matvec for sparse Fast batches. qmv handles down_proj and optional bias.
+// qmv_act fuses gate/up with SwiGLU (aux 0), GeGLU (aux 1), or biased SwiGLU OAI (aux 2).
+// Each weight pass serves up to four rows. Grid: indirect {ceil(N / 8), n_active_items, 1}, 128 threads.
 template <typename T>
 static inline float4 t1_moe_load4(
     device const T* X,
@@ -192,6 +187,149 @@ struct T1BucketActRem1<T, T1GgufQ5K> {
     }
 };
 
+// Center each nibble before multiplying by the scale or activation.
+template <bool HIGH>
+static inline float4 t1_bucket_q40_deq(uint w, half scale) {
+    if (HIGH) {
+        return fma(float4(as_type<uchar4>(w & 0xf0f0f0f0u)), 0.0625f, -8.0f) * float(scale);
+    }
+    return (float4(as_type<uchar4>(w & 0x0f0f0f0fu)) - 8.0f) * float(scale);
+}
+
+template <typename T, typename F>
+struct T1BucketActMulti {
+    static inline __attribute__((always_inline)) void run(
+        device const T* X, device const uint* G_QS, device const uint* G_MT,
+        device const uint* U_QS, device const uint* U_MT,
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs,
+        constant T1MoeGatherParams& P, long xr0, long xr1, long xr2, long xr3,
+        bool al0, bool al1, bool al2, bool al3, bool has_r2, bool has_r3, bool contig, uint lane,
+        thread float4& g0, thread float4& u0, thread float4& g1, thread float4& u1
+    ) {
+        constexpr uint W_PER_SEG = 16u / F::PER;
+        constexpr uint Q_PER_W = F::PER / 4u;
+        for (uint seg = lane; seg < n_segs; seg += 32u) {
+            const uint k0 = seg << 4;
+            const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, P.k);
+            const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
+            const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
+            const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
+            const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
+            const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
+            _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
+                const uint wg0 = T1QRead<F>::word(G_QS, qb0, j), wu0 = T1QRead<F>::word(U_QS, qb0, j);
+                const uint wg1 = T1QRead<F>::word(G_QS, qb1, j), wu1 = T1QRead<F>::word(U_QS, qb1, j);
+                const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
+                const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
+                _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
+                    const uint ko = k0 + j * F::PER + (q << 2);
+                    const float4 x0 = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
+                    const float4 x1 = t1_moe_load4(X, xr1, ko, P.x_cs, al1, contig);
+                    const float4 x2 = (has_r2) ? t1_moe_load4(X, xr2, ko, P.x_cs, al2, contig) : float4(0.0f);
+                    const float4 x3 = (has_r3) ? t1_moe_load4(X, xr3, ko, P.x_cs, al3, contig) : float4(0.0f);
+                    const float4 dg0 = T1BucketActDecode<F>::deq(wg0, q << 2u, mwg0);
+                    const float4 du0 = T1BucketActDecode<F>::deq(wu0, q << 2u, mwu0);
+                    g0.x += dot(x0, dg0); u0.x += dot(x0, du0);
+                    g0.y += dot(x1, dg0); u0.y += dot(x1, du0);
+                    if (has_r2) { g0.z += dot(x2, dg0); u0.z += dot(x2, du0); }
+                    if (has_r3) { g0.w += dot(x3, dg0); u0.w += dot(x3, du0); }
+                    if (has_c1) {
+                        const float4 dg1 = T1BucketActDecode<F>::deq(wg1, q << 2u, mwg1);
+                        const float4 du1 = T1BucketActDecode<F>::deq(wu1, q << 2u, mwu1);
+                        g1.x += dot(x0, dg1); u1.x += dot(x0, du1);
+                        g1.y += dot(x1, dg1); u1.y += dot(x1, du1);
+                        if (has_r2) { g1.z += dot(x2, dg1); u1.z += dot(x2, du1); }
+                        if (has_r3) { g1.w += dot(x3, dg1); u1.w += dot(x3, du1); }
+                    }
+                }
+            }
+        }
+    }
+};
+
+template <typename T>
+static inline float4 t1_bucket_q40_load_x(device const T* X, long xr, uint ko, long stride, bool aligned) {
+    device const T* p = X + xr + long(ko) * stride;
+    if (aligned) return float4(*reinterpret_cast<device const vec<T, 4>*>(p));
+    return float4(t1_to_f32(p[0]), t1_to_f32(p[stride]), // lint: allow-scalar-cast (unaligned or strided input)
+                  t1_to_f32(p[2l * stride]), t1_to_f32(p[3l * stride]));
+}
+template <typename T>
+struct T1BucketActMulti<T, T1GgufQ4_0> {
+    template <bool SINGLE, bool HIGH>
+    static inline __attribute__((always_inline)) void accumulate(
+        device const T* X, uint ko, long x_cs, long4 xr, bool4 aligned, bool has_r2, bool has_r3,
+        uint wg, uint wu, uint wg1, uint wu1, half sg, half su, half sg1, half su1, bool has_c1,
+        thread float4& gate, thread float4& up, thread float4& gate1, thread float4& up1
+    ) {
+        const float4 dg = t1_bucket_q40_deq<HIGH>(wg, sg), du = t1_bucket_q40_deq<HIGH>(wu, su);
+        const float4 dg1 = t1_bucket_q40_deq<HIGH>(wg1, sg1), du1 = t1_bucket_q40_deq<HIGH>(wu1, su1);
+        const uint count = SINGLE ? 1u : (has_r3 ? 4u : (has_r2 ? 3u : 2u));
+        // Keep a single activation quartet live as the packed word is reused across rows.
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < count; ++r) {
+            const float4 xv = t1_bucket_q40_load_x(X, xr[r], ko, x_cs, aligned[r]);
+            gate[r] += dot(xv, dg);
+            up[r] += dot(xv, du);
+            if (has_c1) { gate1[r] += dot(xv, dg1); up1[r] += dot(xv, du1); }
+        }
+    }
+
+    template <bool SINGLE = false>
+    static inline __attribute__((always_inline)) void run(
+        device const T* X, device const uint* G_QS, device const uint*,
+        device const uint* U_QS, device const uint*,
+        ulong wrow0, ulong, bool has_c1, uint,
+        constant T1MoeGatherParams& P, long xr0, long xr1, long xr2, long xr3,
+        bool al0, bool al1, bool al2, bool al3, bool has_r2, bool has_r3, bool, uint lane,
+        thread float4& g0, thread float4& u0, thread float4& g1, thread float4& u1
+    ) {
+        const long4 xr = long4(xr0, xr1, xr2, xr3);
+        const bool4 aligned = bool4(al0, al1, al2, al3);
+        const uint nb = P.k >> 5;
+        const ulong row_w = 9ul * ulong(nb);
+        device const ushort* g0p = (device const ushort*)G_QS + wrow0 * row_w;
+        device const ushort* u0p = (device const ushort*)U_QS + wrow0 * row_w;
+        device const ushort* g1p = g0p + row_w;
+        device const ushort* u1p = u0p + row_w;
+        for (uint blk = lane; blk < nb; blk += 32u) {
+            const ulong bo = ulong(blk) * 9ul;
+            const uint k0 = blk << 5;
+            const half sg0 = as_type<half>(g0p[bo]), su0 = as_type<half>(u0p[bo]);
+            const half sg1 = has_c1 ? as_type<half>(g1p[bo]) : 0.0h;
+            const half su1 = has_c1 ? as_type<half>(u1p[bo]) : 0.0h;
+            #pragma clang loop unroll(disable)
+            for (uint j = 0u; j < 4u; ++j) {
+                const ulong qo = bo + 1ul + ulong(j << 1);
+                const uint wg0 = t1_q6k_u32(g0p + qo), wu0 = t1_q6k_u32(u0p + qo);
+                const uint wg1 = has_c1 ? t1_q6k_u32(g1p + qo) : 0u;
+                const uint wu1 = has_c1 ? t1_q6k_u32(u1p + qo) : 0u;
+                const uint ko = k0 + (j << 2);
+                accumulate<SINGLE, false>(X, ko, P.x_cs, xr, aligned, has_r2, has_r3,
+                                          wg0, wu0, wg1, wu1, sg0, su0, sg1, su1, has_c1, g0, u0, g1, u1);
+                accumulate<SINGLE, true>(X, ko + 16u, P.x_cs, xr, aligned, has_r2, has_r3,
+                                         wg0, wu0, wg1, wu1, sg0, su0, sg1, su1, has_c1, g0, u0, g1, u1);
+            }
+        }
+    }
+};
+
+template <typename T>
+struct T1BucketActRem1<T, T1GgufQ4_0> {
+    static inline __attribute__((always_inline)) float4 run(
+        device const T* X, device const uint* G_QS, device const uint* G_MT,
+        device const uint* U_QS, device const uint* U_MT,
+        ulong wrow0, ulong wrow1, bool has_c1, uint n_segs,
+        constant T1MoeGatherParams& P, long xr0, bool al0, bool contig, uint lane
+    ) {
+        float4 g0(0.0f), u0(0.0f), g1(0.0f), u1(0.0f);
+        T1BucketActMulti<T, T1GgufQ4_0>::template run<true>(
+            X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P,
+            xr0, 0l, 0l, 0l, al0, false, false, false, false, false, contig, lane, g0, u0, g1, u1);
+        return float4(g0.x, g1.x, u0.x, u1.x);
+    }
+};
+
 static inline float t1_moe_bucket_epilogue(float s, float b, uint aux, float clamp_c) {
     if (aux == 2u) return t1_moe_clamped_relu2(s, clamp_c);
     return (aux == 1u) ? (s + b) : s;
@@ -352,6 +490,26 @@ static inline float t1_moe_apply_act(
     return act * u;
 }
 
+struct T1BucketActOai {
+    float gb0, ub0, gb1, ub1, alpha, limit;
+    template <typename T>
+    static inline T1BucketActOai load(
+        device const T* G, device const T* U, ulong b, bool has_c1, constant T1MoeGatherParams& P
+    ) {
+        if (P.aux != 2u) return {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        return {t1_to_f32(G[b]), t1_to_f32(U[b]),
+                has_c1 ? t1_to_f32(G[b + 1u]) : 0.0f, has_c1 ? t1_to_f32(U[b + 1u]) : 0.0f,
+                as_type<float>(uint(P.w_ns)), as_type<float>(uint(P.w_ks))};
+    }
+
+    template <typename T>
+    inline void store(device T* Y, uint row, uint n, uint col, bool has_c1, uint aux, float4 gu) const {
+        const ulong y = ulong(row) * n + col;
+        Y[y] = t1_from_f32<T>(t1_moe_apply_act(gu.x, gu.z, aux, gb0, ub0, alpha, limit));
+        if (has_c1) Y[y + 1u] = t1_from_f32<T>(t1_moe_apply_act(gu.y, gu.w, aux, gb1, ub1, alpha, limit));
+    }
+};
+
 template <typename T, typename F>
 [[kernel]] void t1_moe_gguf_bucket_qmv_act(
     device const T*               X      [[buffer(0)]],
@@ -369,8 +527,6 @@ template <typename T, typename F>
     uint                          lane   [[thread_index_in_simdgroup]]
 ) {
     constexpr uint NR = 2u;
-    constexpr uint W_PER_SEG = 16u / F::PER;
-    constexpr uint Q_PER_W = F::PER / 4u;
     constexpr uint ROW_CHUNK = T1BucketActDecode<F>::ROW_CHUNK;
     const uint n_base = (tg.x * 4u + sg_id) * NR;
     if (n_base >= P.n) return;
@@ -399,14 +555,6 @@ template <typename T, typename F>
     const ulong wrow1 = has_c1 ? (wrow0 + 1ul) : wrow0;
     const bool contig = (P.x_cs == 1);
     const uint n_segs = P.k >> 4;
-    const bool is_oai = (P.aux == 2u);
-    const float gb0 = is_oai ? t1_to_f32(G_BIAS[ulong(e) * P.n + n_base]) : 0.0f;
-    const float ub0 = is_oai ? t1_to_f32(U_BIAS[ulong(e) * P.n + n_base]) : 0.0f;
-    const float gb1 = (is_oai && has_c1) ? t1_to_f32(G_BIAS[ulong(e) * P.n + n_base + 1u]) : 0.0f;
-    const float ub1 = (is_oai && has_c1) ? t1_to_f32(U_BIAS[ulong(e) * P.n + n_base + 1u]) : 0.0f;
-    const float oai_alpha = is_oai ? as_type<float>(uint(P.w_ns)) : 0.0f;
-    const float oai_limit = is_oai ? as_type<float>(uint(P.w_ks)) : 0.0f;
-
     for (uint m_off = 0u; m_off < len; m_off += ROW_CHUNK) {
         const uint rem = len - m_off;
         const uint r0_id = rows[m_off];
@@ -415,12 +563,11 @@ template <typename T, typename F>
 
         if (rem == 1u) {
             const float4 gu = T1BucketActRem1<T, F>::run(X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P, xr0, al0, contig, lane);
-            const ulong y0 = ulong(r0_id) * P.n;
             const float sg0 = simd_sum(gu.x), su0 = simd_sum(gu.z);
             const float sg1 = simd_sum(gu.y), su1 = simd_sum(gu.w);
             if (lane == 0u) {
-                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg0, su0, P.aux, gb0, ub0, oai_alpha, oai_limit));
-                if (has_c1) Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg1, su1, P.aux, gb1, ub1, oai_alpha, oai_limit));
+                const auto oai = T1BucketActOai::load(G_BIAS, U_BIAS, ulong(e) * P.n + n_base, has_c1, P);
+                oai.store(Y, rows[m_off], P.n, n_base, has_c1, P.aux, float4(sg0, sg1, su0, su1));
             }
         } else {
             const bool has_r2 = ROW_CHUNK > 2u && rem > 2u;
@@ -437,42 +584,9 @@ template <typename T, typename F>
 
             float4 g0 = float4(0.0f), u0 = float4(0.0f);
             float4 g1 = float4(0.0f), u1 = float4(0.0f);
-            for (uint seg = lane; seg < n_segs; seg += 32u) {
-                const uint k0 = seg << 4;
-                const typename F::Meta mg0 = F::seg(G_MT, wrow0, k0, P.k);
-                const typename F::Meta mu0 = F::seg(U_MT, wrow0, k0, P.k);
-                const typename F::Meta mg1 = F::seg(G_MT, wrow1, k0, P.k);
-                const typename F::Meta mu1 = F::seg(U_MT, wrow1, k0, P.k);
-                const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
-                const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
-                _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                    const uint wg0 = T1QRead<F>::word(G_QS, qb0, j), wu0 = T1QRead<F>::word(U_QS, qb0, j);
-                    const uint wg1 = T1QRead<F>::word(G_QS, qb1, j), wu1 = T1QRead<F>::word(U_QS, qb1, j);
-                    const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
-                    const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
-                    _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
-                        const uint ko = k0 + j * F::PER + (q << 2);
-                        const float4 x0 = t1_moe_load4(X, xr0, ko, P.x_cs, al0, contig);
-                        const float4 x1 = t1_moe_load4(X, xr1, ko, P.x_cs, al1, contig);
-                        const float4 x2 = (has_r2) ? t1_moe_load4(X, xr2, ko, P.x_cs, al2, contig) : float4(0.0f);
-                        const float4 x3 = (has_r3) ? t1_moe_load4(X, xr3, ko, P.x_cs, al3, contig) : float4(0.0f);
-                        const float4 dg0 = T1BucketActDecode<F>::deq(wg0, q << 2u, mwg0);
-                        const float4 du0 = T1BucketActDecode<F>::deq(wu0, q << 2u, mwu0);
-                        g0.x += dot(x0, dg0); u0.x += dot(x0, du0);
-                        g0.y += dot(x1, dg0); u0.y += dot(x1, du0);
-                        if (has_r2) { g0.z += dot(x2, dg0); u0.z += dot(x2, du0); }
-                        if (has_r3) { g0.w += dot(x3, dg0); u0.w += dot(x3, du0); }
-                        if (has_c1) {
-                            const float4 dg1 = T1BucketActDecode<F>::deq(wg1, q << 2u, mwg1);
-                            const float4 du1 = T1BucketActDecode<F>::deq(wu1, q << 2u, mwu1);
-                            g1.x += dot(x0, dg1); u1.x += dot(x0, du1);
-                            g1.y += dot(x1, dg1); u1.y += dot(x1, du1);
-                            if (has_r2) { g1.z += dot(x2, dg1); u1.z += dot(x2, du1); }
-                            if (has_r3) { g1.w += dot(x3, dg1); u1.w += dot(x3, du1); }
-                        }
-                    }
-                }
-            }
+            T1BucketActMulti<T, F>::run(
+                X, G_QS, G_MT, U_QS, U_MT, wrow0, wrow1, has_c1, n_segs, P,
+                xr0, xr1, xr2, xr3, al0, al1, al2, al3, has_r2, has_r3, contig, lane, g0, u0, g1, u1);
             const float sg00 = simd_sum(g0.x), su00 = simd_sum(u0.x), sg01 = simd_sum(g1.x), su01 = simd_sum(u1.x);
             const float sg10 = simd_sum(g0.y), su10 = simd_sum(u0.y), sg11 = simd_sum(g1.y), su11 = simd_sum(u1.y);
             const float sg20 = (has_r2) ? simd_sum(g0.z) : 0.0f, su20 = (has_r2) ? simd_sum(u0.z) : 0.0f;
@@ -480,23 +594,11 @@ template <typename T, typename F>
             const float sg30 = (has_r3) ? simd_sum(g0.w) : 0.0f, su30 = (has_r3) ? simd_sum(u0.w) : 0.0f;
             const float sg31 = (has_r3) ? simd_sum(g1.w) : 0.0f, su31 = (has_r3) ? simd_sum(u1.w) : 0.0f;
             if (lane == 0u) {
-                const ulong y0 = ulong(r0_id) * P.n, y1 = ulong(r1_id) * P.n;
-                Y[y0 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg00, su00, P.aux, gb0, ub0, oai_alpha, oai_limit));
-                Y[y1 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg10, su10, P.aux, gb0, ub0, oai_alpha, oai_limit));
-                if (has_c1) {
-                    Y[y0 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg01, su01, P.aux, gb1, ub1, oai_alpha, oai_limit));
-                    Y[y1 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg11, su11, P.aux, gb1, ub1, oai_alpha, oai_limit));
-                }
-                if (has_r2) {
-                    const ulong y2 = ulong(r2_id) * P.n;
-                    Y[y2 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg20, su20, P.aux, gb0, ub0, oai_alpha, oai_limit));
-                    if (has_c1) Y[y2 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg21, su21, P.aux, gb1, ub1, oai_alpha, oai_limit));
-                }
-                if (has_r3) {
-                    const ulong y3 = ulong(r3_id) * P.n;
-                    Y[y3 + n_base] = t1_from_f32<T>(t1_moe_apply_act(sg30, su30, P.aux, gb0, ub0, oai_alpha, oai_limit));
-                    if (has_c1) Y[y3 + n_base + 1u] = t1_from_f32<T>(t1_moe_apply_act(sg31, su31, P.aux, gb1, ub1, oai_alpha, oai_limit));
-                }
+                const auto oai = T1BucketActOai::load(G_BIAS, U_BIAS, ulong(e) * P.n + n_base, has_c1, P);
+                oai.store(Y, rows[m_off], P.n, n_base, has_c1, P.aux, float4(sg00, sg01, su00, su01));
+                oai.store(Y, rows[m_off + 1u], P.n, n_base, has_c1, P.aux, float4(sg10, sg11, su10, su11));
+                if (has_r2) oai.store(Y, rows[m_off + 2u], P.n, n_base, has_c1, P.aux, float4(sg20, sg21, su20, su21));
+                if (has_r3) oai.store(Y, rows[m_off + 3u], P.n, n_base, has_c1, P.aux, float4(sg30, sg31, su30, su31));
             }
         }
     }
