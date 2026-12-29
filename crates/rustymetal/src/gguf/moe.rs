@@ -25,10 +25,10 @@
 //! shared expert and its gate, `{n_embd}` in the GGUF reference, [1, D] here). A layer without
 //! `ffn_gate_inp` is dense (`mlp_only_layers`).
 
-use super::Gguf;
+use super::{Gguf, TensorInfo};
 use super::config::{Arch, md_err};
 use crate::moe::{MAX_EXPERTS, MoeConfig};
-use crate::{Error, Result};
+use crate::{Dtype, Error, Result};
 
 impl Gguf {
     /// The MoE configuration of an MoE file of architecture `arch` (any listed in the module
@@ -174,6 +174,22 @@ pub(super) fn parse_split_expert(name: &str, layers: usize) -> Option<(usize, &'
 }
 
 impl Gguf {
+    /// Map a fused expert stack only when both halves can bind directly. Otherwise the loader
+    /// copies both halves to keep their expert strides equal for fused gate/up dispatch.
+    pub(crate) fn mapped_gate_up_weight(
+        &self,
+        t: &TensorInfo,
+        format: crate::GgufFormat,
+        experts: usize,
+        intermediate: usize,
+        input: usize,
+    ) -> Result<Option<crate::GgufWeight>> {
+        if format.qs_dtype() == Dtype::F16 && !intermediate.is_multiple_of(2) && !format.qs_per_row(input).is_multiple_of(2) {
+            return Ok(None);
+        }
+        self.mapped_weight(&t.name, t.offset, t.offset + t.nbytes, format, &[experts, 2 * intermediate, input])
+    }
+
     /// Stack legacy split per-expert GGUF tensors `blk.{i}.ffn_{gate,up,down}.{0..E}.weight`
     /// into 3-D `model.layers.{i}.mlp.switch_mlp.{gate,up,down}_proj.weight` entries.
     pub(super) fn load_split_moe_experts(
