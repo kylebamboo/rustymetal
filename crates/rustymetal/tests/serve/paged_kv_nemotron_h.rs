@@ -1,0 +1,186 @@
+//! Public entry-point coverage for dense Exact Nemotron-H paged serving.
+
+#[path = "../support/paged_nemotron_h.rs"]
+mod fixture;
+
+use crate::agentic::http_raw;
+use crate::tmp_path::TmpPath;
+use rustymetal::gguf::{ArrayValue, Gguf, Value};
+use rustymetal::gguf_write::GgufWriter;
+use rustymetal::json::{self, Json};
+use rustymetal::serve::{ServeConfig, serve_with_listener};
+use rustymetal::{AttnImpl, Device, Dtype, ExecMode};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const EXACT_DENSE: &str = "--paged-kv: Nemotron-H requires Exact execution and dense unquantised KV";
+const RECURRENT: &str = "paged_kv: model has recurrent state; paged KV is not supported";
+
+fn write_header(path: &Path, arch: &str, block_count: u32, kv_heads: Vec<u32>) {
+    let key = |name| format!("{arch}.{name}");
+    let mut metadata = vec![
+        ("general.architecture".into(), Value::String(arch.into())),
+        (key("block_count"), Value::U32(block_count)),
+        (key("embedding_length"), Value::U32(32)),
+        (key("attention.head_count"), Value::U32(4)),
+        (key("attention.head_count_kv"), Value::Array(ArrayValue::U32(kv_heads.clone()))),
+        (key("attention.key_length"), Value::U32(8)),
+        (key("attention.value_length"), Value::U32(8)),
+        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-5)),
+        (key("feed_forward_length"), Value::Array(ArrayValue::U32(vec![0; kv_heads.len()]))),
+        (key("ssm.inner_size"), Value::U32(32)),
+        (key("ssm.time_step_rank"), Value::U32(4)),
+        (key("ssm.state_size"), Value::U32(16)),
+        (key("ssm.group_count"), Value::U32(2)),
+        (key("ssm.conv_kernel"), Value::U32(4)),
+        (key("vocab_size"), Value::U32(264)),
+    ];
+    if arch == "nemotron_h_moe" {
+        metadata.push((key("expert_count"), Value::U32(4)));
+        metadata.push((key("expert_used_count"), Value::U32(2)));
+    }
+    // A valid header with no weights proves that compatibility wins over loading.
+    GgufWriter::new(File::create(path).unwrap(), &metadata, vec![]).unwrap().finish().unwrap();
+}
+
+fn assert_cli_refusal(args: &[&str], expected: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rustymetal")).arg("serve").args(args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+    assert_eq!(stderr.trim(), expected, "{args:?}");
+}
+
+#[test]
+fn nemotron_paged_refuses_incompatible_requests_before_weights() {
+    let dir = TmpPath::dir("rmx-cli-nemotron-paged", "cases");
+    for arch in ["nemotron_h", "nemotron_h_moe"] {
+        let hybrid = dir.join(format!("{arch}.gguf"));
+        write_header(&hybrid, arch, 2, vec![0, 2]);
+        let path = hybrid.to_str().unwrap();
+        let alias = format!("nh={path}");
+        for args in [
+            vec!["--paged-kv", "--fast", "-m", path],
+            vec!["--paged-kv", "--cpu", "--kv-quant", "q8", "-m", path],
+            vec!["--paged-kv", "--cpu", "--kv-quant", "tq4", "-m", path],
+            vec!["--paged-kv", "--cpu", "--kv-sparse-top-k", "8", "-m", path],
+            vec!["--paged-kv", "--fast", "-m", &alias],
+        ] {
+            assert_cli_refusal(&args, EXACT_DENSE);
+        }
+
+        let config = dir.join(format!("{arch}.json"));
+        let json_path = Json::String(path.into()).to_json();
+        std::fs::write(&config, format!(r#"{{"models":[{{"alias":"nh","path":{json_path},"paged_kv":true}}]}}"#)).unwrap();
+        assert_cli_refusal(&["--models-config", config.to_str().unwrap()], EXACT_DENSE);
+
+        let pure_mamba = dir.join(format!("{arch}-mamba.gguf"));
+        write_header(&pure_mamba, arch, 2, vec![0, 0]);
+        assert_cli_refusal(&["--paged-kv", "--cpu", "-m", pure_mamba.to_str().unwrap()], RECURRENT);
+    }
+}
+
+#[test]
+fn nemotron_paged_router_refuses_oversized_layer_metadata_before_weights() {
+    let dir = TmpPath::dir("rmx-router-nemotron-paged", "malformed");
+    let model = dir.join("malformed.gguf");
+    write_header(&model, "nemotron_h", 1_000_000_000, vec![0, 2]);
+    let cfg = dir.join("models.json");
+    let path = Json::String(model.to_string_lossy().into_owned()).to_json();
+    std::fs::write(&cfg, format!(r#"{{"models":[{{"alias":"nh","path":{path},"cpu":true,"paged_kv":true}}]}}"#)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .arg("serve").arg("--models-config").arg(&cfg).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("block_count"), "{stderr}");
+}
+
+fn assert_paging_mode(addr: SocketAddr, paged: bool) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(stream, "GET /props HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (header, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(header.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(json::parse(body).unwrap().get("paged_kv").and_then(Json::as_bool), Some(paged));
+}
+
+fn completion(addr: SocketAddr, prompt: &str, prefix: Option<usize>) -> (Json, u64) {
+    let prompt = Json::String(prompt.into()).to_json();
+    let cache = match prefix {
+        Some(tokens) => format!(r#","cache_prompt":true,"cache_prefix_tokens":{tokens}"#),
+        None => r#","cache_prompt":false"#.to_owned(),
+    };
+    let (status, body) = http_raw(
+        addr,
+        "/v1/completions",
+        &format!(r#"{{"prompt":{prompt},"max_tokens":3,"temperature":0,"logprobs":1{cache}}}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    let response = json::parse(&body).unwrap();
+    let cached = response.get("usage").and_then(|usage| usage.get("prompt_tokens_details"))
+        .and_then(|details| details.get("cached_tokens")).and_then(Json::as_u64).unwrap_or(0);
+    let choice = response.get("choices").and_then(Json::as_array).unwrap()[0].clone();
+    (choice, cached)
+}
+
+fn run_nemotron_requests(path: &Path, paged: bool) -> (Json, u64, Json, u64) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gguf = Gguf::open(path, Device::Cpu).unwrap();
+    let tokenizer = rustymetal::tokenizer::Tokenizer::from_gguf_header(gguf.header()).unwrap();
+    let prefix = "The common Nemotron test prefix before the final branches.";
+    let prefix_ids = tokenizer.encode(prefix, false).unwrap();
+    let prompt = format!("{prefix} Yellow branch.");
+    assert!(tokenizer.encode(&prompt, false).unwrap().starts_with(&prefix_ids));
+    let divergent = "The separate Nemotron test prefix with a different branch.";
+    let mut model = gguf.load_model().unwrap();
+    model.attn_impl = AttnImpl::Exact;
+    model.exec_mode = ExecMode::Exact;
+    let cfg = ServeConfig {
+        paged_kv: paged,
+        ctx_size: 128,
+        slots: 2,
+        prefill_chunk: 23,
+        ..ServeConfig::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || serve_with_listener(listener, &model, &tokenizer, cfg, Some(tx)));
+    let shutdown = rx.recv_timeout(Duration::from_secs(15)).expect("Nemotron-H HTTP startup");
+    let outcome = std::panic::catch_unwind(|| {
+        assert_paging_mode(addr, paged);
+        if paged {
+            let prime = format!("{prefix} Green branch.");
+            completion(addr, &prime, Some(prefix_ids.len()));
+        }
+        let (result, reused) = completion(addr, &prompt, paged.then_some(prefix_ids.len()));
+        if paged {
+            assert_eq!(reused, prefix_ids.len() as u64);
+        }
+        let (other, other_reused) = completion(addr, divergent, paged.then_some(prefix_ids.len() / 2));
+        (result, reused, other, other_reused)
+    });
+    shutdown.shutdown();
+    thread.join().unwrap().unwrap().1.unwrap();
+    outcome.unwrap()
+}
+
+#[test]
+fn nemotron_paged_http_reuses_exact_anchor_and_replays_divergent_prefix() {
+    let dir = TmpPath::dir("rmx-serve-nemotron-paged", "fixtures");
+    for moe in [false, true] {
+        let model = dir.join(if moe { "moe.gguf" } else { "dense.gguf" });
+        fixture::write_paged_nemotron_fixture(&model, moe, Dtype::F32).unwrap();
+        let (contiguous, no_reuse, contiguous_divergent, no_divergent_reuse) = run_nemotron_requests(&model, false);
+        let (paged, reused, paged_divergent, divergent_reuse) = run_nemotron_requests(&model, true);
+        assert_eq!(paged, contiguous);
+        assert_eq!(paged_divergent, contiguous_divergent);
+        assert!(reused > no_reuse);
+        assert_eq!(divergent_reuse, no_divergent_reuse);
+    }
+}
