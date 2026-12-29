@@ -658,7 +658,10 @@ fn radix_trunk_memory_dedup_leak_proof_and_split_kv_lifecycle() {
         let mut base = model.new_cache();
         model.forward(&prefix, &mut base, true).unwrap().eval().unwrap();
         let shared = base.export_shared_prefix_for_test().unwrap();
-        let trunk_bytes = base.bytes();
+        let plane_bytes = prefix.len() * model.config.num_kv_heads * model.config.head_dim * Dtype::F16.size();
+        let page = kernels::metal::PAGE_SIZE;
+        let trunk_bytes = 2 * model.config.num_layers * plane_bytes.next_multiple_of(page);
+        assert!(base.bytes() > trunk_bytes, "exported trunk must be smaller than the producer buffers");
         drop(base);
 
         // 1. Fork 8 slots from shared prefix and decode 2 steps each via batched Radix-Trunk MMA.
@@ -670,6 +673,7 @@ fn radix_trunk_memory_dedup_leak_proof_and_split_kv_lifecycle() {
                 c
             })
             .collect();
+        assert_eq!(slots[0].bytes(), trunk_bytes, "imported bytes must match the trimmed trunk");
         let trunk_bits_0 = slots[0].shared_trunk_layer_bits_for_test(0).unwrap().unwrap();
         let (_, _, _, res_bytes) = radix_trunk_stats_snapshot();
         assert!(res_bytes as usize >= trunk_bytes, "resident gauge {res_bytes} must cover trunk {trunk_bytes}");

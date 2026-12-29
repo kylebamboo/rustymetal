@@ -5,7 +5,7 @@
 //! `trunk_len`, while `KvCache::layers` holds only the slot's private mutable tail covering
 //! logical positions `trunk_len..len`. Trunk buffers are never mutated or donated to `WriteSlice`.
 
-use super::{KvCache, KvLayer, KvPlane, NewKv};
+use super::{KvCache, KvLayer, KvPlane, LayerLayout, NewKv};
 use crate::array::Array;
 use crate::layout::kv_head_stride;
 use super::checkpoint::{KvPrefixSnapshot, KvSharedPrefix};
@@ -28,6 +28,16 @@ pub(crate) const RADIX_TRUNK_SEG_FALLBACK_MAX_TQ: usize = 32;
 /// for deduplicated `rustymetal:radix_trunk_resident_bytes` Prometheus reporting.
 static LIVE_TRUNKS: Mutex<Vec<Weak<SharedKvTrunk>>> = Mutex::new(Vec::new());
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Sequence rows are on the penultimate axis of both K/V and auxiliary key stores.
+fn trim_prefix_rows(store: &Array, prefix_len: usize) -> Result<Array> {
+    if store.shape()[store.ndim() - 2] > prefix_len {
+        // Even a row-major slice (e.g. a single KV head) still owns the original buffer.
+        store.try_slice(-2, 0, prefix_len)?.try_copy()
+    } else {
+        Ok(store.clone())
+    }
+}
 
 /// Allocate an opaque non-zero owner ID (`SharedScheduler` / model instance) for per-model
 /// `rustymetal:model_radix_trunk_*` metrics without introducing `eval/kvcache -> serve` coupling.
@@ -371,8 +381,8 @@ impl KvCache {
         )))
     }
 
-    /// Export contiguous evaluated `NewKv` layers for `0..prefix_len`, reusing `SharedKvTrunk`
-    /// zero-copy when `prefix_len <= trunk_len` and materializing `[trunk, tail]` otherwise.
+    /// Export evaluated layers for `0..prefix_len` with compact full-attention float stores.
+    /// An existing trunk of the same physical length can be reused.
     pub(crate) fn export_shared_layers_at(&self, prefix_len: usize) -> Result<NewKv> {
         if let Some(dyadic) = &self.dyadic {
             dyadic.drop_pending_routes();
@@ -381,16 +391,30 @@ impl KvCache {
         if prefix_len == 0 {
             return Ok(vec![None; n]);
         }
-        let Some(ref tr) = self.shared_trunk else {
-            return Ok(self.layers.clone());
+        let mut out = match &self.shared_trunk {
+            None => self.layers.clone(),
+            Some(tr) if prefix_len <= self.trunk_len => tr.to_kv_layers(),
+            Some(_) => self.materialize_shared_layers(prefix_len)?,
         };
-        if prefix_len <= self.trunk_len {
-            return Ok(tr.to_kv_layers());
-        }
-        let mut out = Vec::with_capacity(n);
         let mut to_eval = Vec::with_capacity(n * 2);
-        for i in 0..n {
-            let (tk, tv) = match &self.layers[i] {
+        for (layer, layout) in out.iter_mut().zip(&self.layer_layouts) {
+            if let (Some((KvPlane::Single(k), KvPlane::Single(v))), LayerLayout::Full) = (layer, layout)
+                && k.dtype().is_float()
+                && v.dtype().is_float()
+            {
+                *k = trim_prefix_rows(k, prefix_len)?;
+                *v = trim_prefix_rows(v, prefix_len)?;
+                to_eval.extend([&*k, &*v]);
+            }
+        }
+        crate::eval(&to_eval)?;
+        Ok(out)
+    }
+
+    fn materialize_shared_layers(&self, prefix_len: usize) -> Result<NewKv> {
+        let mut out = Vec::with_capacity(self.layers.len());
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (tk, tv) = match layer {
                 Some((KvPlane::Single(k), KvPlane::Single(v))) => (Some(k), Some(v)),
                 None => (None, None),
                 Some(_) => return Err(Error::Internal("unexpected TQ4 plane on shared-trunk cache".into())),
@@ -400,11 +424,6 @@ impl KvCache {
                 None => out.push(None),
             }
         }
-        for (k, v) in out.iter().flatten() {
-            k.push_arrays(&mut to_eval);
-            v.push_arrays(&mut to_eval);
-        }
-        crate::eval(&to_eval)?;
         Ok(out)
     }
 
@@ -590,19 +609,7 @@ mod tests;
 impl KvCache {
     /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at the current `self.len` boundary.
     pub(crate) fn export_shared_prefix(&self) -> Result<KvSharedPrefix> {
-        let snap = self.snapshot_prefix()?;
-        let layers = self.export_shared_layers_at(snap.len)?;
-        Ok(KvSharedPrefix {
-            layers,
-            layer_layouts: self.layer_layouts.clone(),
-            ring_highwater: self.ring_end(),
-            qwen4_idx_k: self.qwen4_idx_k.clone(),
-            qwen4_idx_pool: self.qwen4_idx_pool.clone(),
-            mla_kv: self.mla_kv.clone(),
-            snap,
-            owner_id: self.radix_owner_id,
-            shared_trunk: Arc::new(OnceLock::new()),
-        })
+        self.export_shared_snapshot(self.snapshot_prefix()?)
     }
 
     /// Export a shareable Copy-on-Write [`KvSharedPrefix`] from an earlier [`KvPrefixSnapshot`]
@@ -617,18 +624,7 @@ impl KvCache {
             dyadic.drop_pending_routes();
         }
         crate::eval(&self.arrays())?;
-        let layers = self.export_shared_layers_at(snap.len)?;
-        Ok(KvSharedPrefix {
-            layers,
-            layer_layouts: self.layer_layouts.clone(),
-            ring_highwater: self.ring_end(),
-            qwen4_idx_k: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
-            qwen4_idx_pool: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
-            mla_kv: if snap.len == 0 { vec![None; n] } else { self.mla_kv.clone() },
-            snap: snap.clone(),
-            owner_id: self.radix_owner_id,
-            shared_trunk: Arc::new(OnceLock::new()),
-        })
+        self.export_shared_snapshot(snap.clone())
     }
 
     /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at `prefix_len <= self.len` on a
@@ -643,24 +639,39 @@ impl KvCache {
         }
         crate::eval(&self.arrays())?;
         let n = self.layers.len();
+        self.export_shared_snapshot(KvPrefixSnapshot {
+            deepseek41: None,
+            len: prefix_len,
+            mm_pos: self.mm_prefix(prefix_len),
+            first_media_pos: self.first_media_prefix(prefix_len),
+            linear: vec![None; n],
+            qwen4_ple_conv: vec![None; n],
+            qwen4_prev_tokens: Vec::new(),
+            inkling2_conv: vec![None; n],
+        })
+    }
+
+    fn export_shared_snapshot(&self, snap: KvPrefixSnapshot) -> Result<KvSharedPrefix> {
+        let prefix_len = snap.len;
         let layers = self.export_shared_layers_at(prefix_len)?;
+        let trim_aux = |stores: &[Option<Array>]| -> Result<Vec<Option<Array>>> {
+            stores.iter().zip(&self.layer_layouts).map(|(store, layout)| match (store, layout) {
+                _ if prefix_len == 0 => Ok(None),
+                (Some(a), LayerLayout::Full) => Ok(Some(trim_prefix_rows(a, prefix_len)?)),
+                _ => Ok(store.clone()),
+            }).collect()
+        };
+        let qwen4_idx_k = trim_aux(&self.qwen4_idx_k)?;
+        let mla_kv = trim_aux(&self.mla_kv)?;
+        crate::eval(&qwen4_idx_k.iter().chain(&mla_kv).flatten().collect::<Vec<_>>())?;
         Ok(KvSharedPrefix {
             layers,
             layer_layouts: self.layer_layouts.clone(),
             ring_highwater: self.ring_end(),
-            qwen4_idx_k: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
-            qwen4_idx_pool: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
-            mla_kv: if prefix_len == 0 { vec![None; n] } else { self.mla_kv.clone() },
-            snap: KvPrefixSnapshot {
-                deepseek41: None,
-                len: prefix_len,
-                mm_pos: self.mm_prefix(prefix_len),
-                first_media_pos: self.first_media_prefix(prefix_len),
-                linear: vec![None; n],
-                qwen4_ple_conv: vec![None; n],
-                qwen4_prev_tokens: Vec::new(),
-                inkling2_conv: vec![None; n],
-            },
+            qwen4_idx_k,
+            qwen4_idx_pool: if prefix_len == 0 { vec![None; self.layers.len()] } else { self.qwen4_idx_pool.clone() },
+            mla_kv,
+            snap,
             owner_id: self.radix_owner_id,
             shared_trunk: Arc::new(OnceLock::new()),
         })

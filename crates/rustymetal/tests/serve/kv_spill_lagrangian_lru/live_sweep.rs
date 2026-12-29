@@ -378,6 +378,7 @@ fn live_responses_escalation_is_per_turn_under_nondeterministic_spill() {
     let mut input_tokens = 0;
     for (turn, flag) in [
         "true",
+        "false",
         r#""true""#,
         "false",
         "true",
@@ -392,7 +393,7 @@ fn live_responses_escalation_is_per_turn_under_nondeterministic_spill() {
         let link = previous.as_ref().map_or_else(String::new, |id| {
             format!(r#","previous_response_id":"{id}""#)
         });
-        let input = if turn == 0 {
+        let input = if previous.is_none() {
             "alpha beta gamma ".repeat(18)
         } else {
             format!("turn {turn}")
@@ -405,6 +406,17 @@ fn live_responses_escalation_is_per_turn_under_nondeterministic_spill() {
             ),
         );
         let metrics = model.metrics_snapshot().2;
+        if turn == 0 {
+            assert_eq!(code, 400, "{response:?}");
+            let error = response.get("error").unwrap();
+            assert_eq!(error.get("type").and_then(Json::as_str), Some("invalid_request_error"));
+            assert_eq!(
+                error.get("message").and_then(Json::as_str),
+                Some("kv_spill_escalate_exact requires previous_response_id")
+            );
+            assert_eq!(metrics.kv_spill_escalated_exact, 0);
+            continue;
+        }
         if !matches!(flag, "true" | "false") {
             assert_eq!(code, 400, "{response:?}");
             assert!(

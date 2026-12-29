@@ -627,25 +627,42 @@ mod tests {
         }
         assert!(cache.stores(2).is_none());
 
-        // RadixPrefixCache CoW fork + release_exclusive_stateless_entry
+        // Global KV is compacted; the SWA ring still shares its physical rows.
         let mut radix = RadixPrefixCache::new(1);
+        assert_eq!(cache.stores(1).unwrap().0.shape()[2], 1024);
         let shared_pref = cache.export_shared_stateless_at(4).unwrap();
         radix.insert(pre.to_vec(), shared_pref, None, 1, &AdapterSetKey::default());
-        assert!(!cache.stores(0).unwrap().0.donatable(1, 1));
+        for (donor, &is_ring) in is_swa.iter().take(2).enumerate() {
+            let (kb, vb) = cache.stores(donor).unwrap();
+            assert_eq!(kb.donatable(1, 1), !is_ring, "producer donor {donor} K");
+            assert_eq!(vb.donatable(1, 1), !is_ring, "producer donor {donor} V");
+        }
+        drop(cache);
         {
             let (mlen, hit, _) = radix.lookup(&[2, 5, 7, 11, 13], 4, 2, &AdapterSetKey::default()).unwrap();
             assert_eq!(mlen, 4);
             let mut c2 = mg.new_cache();
             c2.import_shared_prefix(&hit).unwrap();
+            drop(hit);
+            for donor in 0..2 {
+                let (kb, vb) = c2.stores(donor).unwrap();
+                assert!(!kb.donatable(1, 1) && !vb.donatable(1, 1), "radix donor {donor} was not shared");
+            }
+            assert!(radix.release_exclusive_stateless_entry(&pre, &c2));
+            for donor in 0..2 {
+                let (kb, vb) = c2.stores(donor).unwrap();
+                assert!(kb.donatable(1, 1) && vb.donatable(1, 1), "radix donor {donor} was not released");
+            }
             let y_cow = mg.forward(&[13], &mut c2, true).unwrap().try_astype(Dtype::F32).unwrap().to_bits().unwrap();
             let y_unc = mg.logits_from_hidden(&mg.hidden_states(&[2, 5, 7, 11, 13]).unwrap()).unwrap()
                 .try_slice(0, 4, 5).unwrap().try_reshape(&[vocab]).unwrap().try_astype(Dtype::F32).unwrap().to_bits().unwrap();
             assert_eq!(y_cow, y_unc);
         }
-        assert!(radix.release_exclusive_stateless_entry(&pre, &cache));
-        assert!(cache.stores(0).unwrap().0.donatable(1, 1));
 
         // truncate_stateless + shrink_to_fit + persist round-trip
+        let mut cache = mg.new_cache();
+        cache.reserve(1024);
+        mg.forward(&pre, &mut cache, true).unwrap().eval().unwrap();
         cache.truncate_stateless(3).unwrap();
         assert_eq!(cache.len(), 3);
         let _ = mg.forward(&[11], &mut cache, true).unwrap();

@@ -6,13 +6,13 @@ use crate::{Device, Dtype, ExecMode};
 use reference::rng::Rng;
 use std::collections::{HashMap, HashSet};
 
-fn tiny_f16_gqa_model(layers: usize, head_dim: usize, h: usize, hkv: usize, dev: Device) -> LlamaModel {
+fn tiny_gqa_model(layers: usize, head_dim: usize, h: usize, hkv: usize, dtype: Dtype, dev: Device) -> LlamaModel {
     let (v, d, f) = (64, h * head_dim, h * head_dim);
     let mut r = Rng::new(0x003a_0513);
     let mut w = HashMap::new();
     let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
         let vals: Vec<f32> = (0..shape.iter().product()).map(|_| center + r.uniform(-scale, scale)).collect();
-        w.insert(name, Array::from_slice(&vals, shape, dev).unwrap().try_astype(Dtype::F16).unwrap());
+        w.insert(name, Array::from_slice(&vals, shape, dev).unwrap().try_astype(dtype).unwrap());
     };
     add("model.embed_tokens.weight".into(), &[v, d], 0.25, 0.0);
     add("model.norm.weight".into(), &[d], 0.0, 1.0);
@@ -51,10 +51,264 @@ fn tiny_f16_gqa_model(layers: usize, head_dim: usize, h: usize, hkv: usize, dev:
 }
 
 #[test]
+fn radix_trimmed_dense_exports_and_shared_trunk_continue_bit_exact() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    check_trimmed_dense_exports(&[Device::Cpu, Device::Gpu]);
+}
+
+fn check_trimmed_dense_exports(devices: &[Device]) {
+    let prefix: Vec<u32> = (0..140).map(|i| (i * 7 + 3) % 60).collect();
+    let next = [11, 17, 23];
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let model_dt = if dt == Dtype::F16 { Dtype::F16 } else { Dtype::F32 };
+        let mut cpu_bits = None;
+        for &dev in devices {
+            let mut model = tiny_gqa_model(1, 64, 4, 2, model_dt, dev);
+            model.exec_mode = ExecMode::Exact;
+            let config = super::super::KvCacheConfig { store_dtype: Some(dt), ..Default::default() };
+            let mut source = model.new_cache_with(config).unwrap();
+            source.reserve(4096);
+            model.forward(&prefix, &mut source, true).unwrap().eval().unwrap();
+            let (k, v) = source.stores(0).unwrap();
+            assert_eq!(k.shape()[2], 4096);
+            let bits = |a: &Array| a.try_slice(2, 0, prefix.len()).unwrap().to_bits().unwrap();
+            let original = (bits(k), bits(v));
+            let snap = source.snapshot_prefix().unwrap();
+            let at_end = source.export_shared_prefix().unwrap();
+            let want = model.forward(&next, &mut source, true).unwrap().to_bits().unwrap();
+            for shared in [
+                at_end,
+                source.export_shared_from_snapshot(&snap).unwrap(),
+                source.export_shared_stateless_at(prefix.len()).unwrap(),
+            ] {
+                let (KvPlane::Single(k), KvPlane::Single(v)) = shared.layers[0].as_ref().unwrap() else {
+                    panic!("expected dense K/V");
+                };
+                assert_eq!(k.shape(), &[1, 2, prefix.len(), 64]);
+                assert_eq!(v.shape(), k.shape());
+                assert_eq!((k.to_bits().unwrap(), v.to_bits().unwrap()), original, "{dt:?} {dev:?}");
+
+                let mut slot = model.new_cache_with(config).unwrap();
+                slot.import_shared_prefix(&shared).unwrap();
+                assert_eq!(slot.has_shared_trunk(), dt == Dtype::F16);
+                let same = slot.export_shared_prefix().unwrap();
+                let (same_k, _) = same.layers[0].as_ref().unwrap();
+                assert!(Arc::ptr_eq(&k.storage().unwrap(), &same_k.as_single().unwrap().storage().unwrap()));
+                if dt == Dtype::F16 {
+                    let view = slot.shared_trunk_for_layer(0).unwrap();
+                    assert!(Arc::ptr_eq(&k.storage().unwrap(), &view.k.storage().unwrap()));
+                    assert!(Arc::ptr_eq(&v.storage().unwrap(), &view.v.storage().unwrap()));
+                    // Re-export a strict subprefix of an imported trunk with no private tail.
+                    let shorter = slot.export_shared_stateless_at(128).unwrap();
+                    let (sk, sv) = shorter.layers[0].as_ref().unwrap();
+                    for (short, full) in [(sk, k), (sv, v)] {
+                        let short = short.as_single().unwrap();
+                        assert_eq!(short.shape()[2], 128);
+                        assert_eq!(short.to_bits().unwrap(), full.try_slice(2, 0, 128).unwrap().to_bits().unwrap());
+                    }
+                }
+                let got = model.forward(&next, &mut slot, true).unwrap().to_bits().unwrap();
+                assert_eq!(got, want, "{dt:?} {dev:?}");
+            }
+            if let Some(cpu) = &cpu_bits {
+                assert_eq!(&want, cpu, "{dt:?} Exact GPU and CPU continuation");
+            } else {
+                cpu_bits = Some(want);
+            }
+        }
+    }
+}
+
+#[test]
+fn radix_trimmed_exports_release_oversized_allocator_buffers() {
+    let mut source = KvCache::new(3, Default::default());
+    let rows = |shape: &[usize]| {
+        Array::from_slice(&vec![0.5; shape.iter().product()], shape, Device::Cpu).unwrap()
+    };
+    source.layers[0] = Some((
+        KvPlane::Single(rows(&[1, 2, 4096, 64])),
+        KvPlane::Single(rows(&[1, 2, 4096, 64])),
+    ));
+    source.mla_kv[1] = Some(rows(&[1, 1, 4096, 64]));
+    source.qwen4_idx_k[2] = Some(rows(&[1, 4096, 64]));
+    source.len = 256;
+    let watched: Vec<_> = source.arrays().iter().map(|a| Arc::downgrade(&a.storage().unwrap())).collect();
+    assert_eq!(watched.len(), 4);
+    let live_source_bytes = || watched.iter().filter_map(Weak::upgrade).map(|s| s.buffer().len()).sum::<usize>();
+    let source_bytes = live_source_bytes();
+    assert_eq!(source_bytes, 4096 * (2 * 128 + 2 * 64) * Dtype::F32.size());
+    let tokens = vec![1; source.len()];
+    let compact_bytes = 2 * alloc::bucket(source.len() * 128 * Dtype::F32.size())
+        + 2 * alloc::bucket(source.len() * 64 * Dtype::F32.size());
+    let shared = source.export_shared_prefix().unwrap();
+    assert_eq!(shared.add_unique_bytes(&mut HashSet::new()), compact_bytes);
+    let mut radix = RadixPrefixCache::new_with_limits(1, Some(1), Some(compact_bytes));
+    radix.insert(tokens.clone(), shared, None, 1, &Default::default());
+    assert_eq!(live_source_bytes(), source_bytes);
+    drop(source);
+    assert_eq!(live_source_bytes(), 0, "the radix entry pinned a source allocation");
+    let (_, kept, _) = radix.lookup(&tokens, tokens.len(), 2, &Default::default()).unwrap();
+    assert_eq!(kept.add_unique_bytes(&mut HashSet::new()), compact_bytes);
+    assert_eq!(kept.mla_kv[1].as_ref().unwrap().shape(), &[1, 1, 256, 64]);
+    assert_eq!(kept.qwen4_idx_k[2].as_ref().unwrap().shape(), &[1, 256, 64]);
+}
+
+#[test]
+fn radix_trimmed_mla_export_continues_bit_exact() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    check_trimmed_mla_export(&[Device::Cpu, Device::Gpu]);
+}
+
+fn check_trimmed_mla_export(devices: &[Device]) {
+    let mut rng = Rng::new(741);
+    let z = (0..17 * 64).map(|_| rng.uniform(-0.5, 0.5)).collect::<Vec<_>>();
+    let q = (0..2 * 2 * 64).map(|_| rng.uniform(-0.5, 0.5)).collect::<Vec<_>>();
+    let mut cpu_bits = None;
+    for &dev in devices {
+        let mut source = KvCache::new_mla_cache(1, Default::default());
+        source.reserve(4096);
+        let z = Array::from_slice(&z, &[1, 1, 17, 64], dev).unwrap();
+        let q = Array::from_slice(&q, &[1, 2, 2, 64], dev).unwrap();
+        let (_, store) = source.mla_append(0, &z.try_slice(2, 0, 15).unwrap()).unwrap();
+        source.commit_mla(vec![Some(store)], 15).unwrap();
+        let shared = source.export_shared_prefix().unwrap();
+        let mut slot = KvCache::new_mla_cache(1, Default::default());
+        slot.import_shared_prefix(&shared).unwrap();
+        assert_eq!(slot.mla_store(0).unwrap().shape(), &[1, 1, 15, 64]);
+        let stored_bits = |a: &Array| a.try_slice(2, 0, 15).unwrap().to_bits().unwrap();
+        assert_eq!(stored_bits(slot.mla_store(0).unwrap()), stored_bits(source.mla_store(0).unwrap()));
+        let next_z = z.try_slice(2, 15, 17).unwrap();
+        let continuation = |cache: &KvCache| {
+            let (out, buf) = cache.mla_attend(0, &q, &next_z, 32, 0.125).unwrap();
+            (out.to_bits().unwrap(), buf.try_slice(2, 0, 17).unwrap().to_bits().unwrap())
+        };
+        let want = continuation(&source);
+        assert_eq!(continuation(&slot), want, "{dev:?}");
+        if let Some(cpu) = &cpu_bits {
+            assert_eq!(&want, cpu, "Exact MLA GPU and CPU continuation");
+        } else {
+            cpu_bits = Some(want);
+        }
+    }
+}
+
+#[test]
+fn radix_trimmed_qwen4_indexer_export_continues_bit_exact() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    check_trimmed_qwen4_indexer_export(&[Device::Cpu, Device::Gpu]);
+}
+
+fn check_trimmed_qwen4_indexer_export(devices: &[Device]) {
+    use crate::nn::Linear;
+    use crate::qwen4::{QsaIndexer, sparse_gqa_attention_gathered};
+    let mut rng = Rng::new(921);
+    let mut sample = |n| (0..n).map(|_| rng.uniform(-0.5, 0.5)).collect::<Vec<_>>();
+    let (x, qw, kw, q, k, v) = (sample(11 * 16), sample(2 * 16 * 16), sample(16 * 16),
+        sample(2 * 16), sample(10 * 16), sample(10 * 16));
+    let mut cpu_bits = None;
+    for &dev in devices {
+        let arr = |data, shape: &[usize]| Array::from_slice(data, shape, dev).unwrap();
+        let idx = QsaIndexer {
+            q_proj: Linear::Dense { w: arr(&qw, &[32, 16]), bias: None },
+            k_proj: Linear::Dense { w: arr(&kw, &[16, 16]), bias: None },
+            qk_proj: None,
+            q_norm: arr(&[1.0; 16], &[16]),
+            k_norm: arr(&[1.0; 16], &[16]),
+            num_heads: 2,
+            head_dim: 16,
+            top_k: 4,
+            kpool: 2,
+            eps: 1e-6,
+        };
+        let config = Default::default();
+        let theta = 10_000.0;
+        let scaling = crate::rope::Scaling::None;
+        let mm = crate::MatmulImpl::Exact;
+        let mut source = KvCache::new(1, config);
+        let cur = arr(&x, &[1, 11, 16]);
+        let (keys, pool) = idx.record_keys_only(
+            &cur.try_slice(1, 0, 9).unwrap(), None, None, &config, 0, 8, theta, &scaling, 11, mm,
+        ).unwrap();
+        source.qwen4_idx_k[0] = keys;
+        source.qwen4_idx_pool[0] = pool;
+        source.len = 9;
+        let snap = source.snapshot_prefix().unwrap();
+        let shared = source.export_shared_from_snapshot(&snap).unwrap();
+        let mut slot = KvCache::new(1, config);
+        slot.import_shared_prefix(&shared).unwrap();
+        let source_keys = source.qwen4_idx_k[0].as_ref().unwrap();
+        let slot_keys = slot.qwen4_idx_k[0].as_ref().unwrap();
+        assert!(source_keys.shape()[1] > 9);
+        assert_eq!(slot_keys.shape(), &[1, 9, 16]);
+        assert_eq!(slot_keys.to_bits().unwrap(), source_keys.try_slice(1, 0, 9).unwrap().to_bits().unwrap());
+        let continuation = |cache: &KvCache| {
+            let (cos, sin) = crate::rope::scaled_tables(9, 1, 8, theta, &scaling, 11, dev).unwrap();
+            let (sel, keys, pool) = idx.select_keys_with(
+                &cur.try_slice(1, 9, 10).unwrap(), cache.qwen4_idx_k[0].as_ref(),
+                cache.qwen4_idx_pool[0].as_ref(), Some(&config), 9, &cos, &sin, 8, theta, &scaling, 11, mm,
+            ).unwrap();
+            let out = sparse_gqa_attention_gathered(
+                &arr(&q, &[1, 2, 1, 16]), &arr(&k, &[1, 1, 10, 16]), &arr(&v, &[1, 1, 10, 16]),
+                10, 0.25, &sel, 9,
+            ).unwrap();
+            (
+                out.to_bits().unwrap(),
+                keys.unwrap().try_slice(1, 0, 10).unwrap().to_bits().unwrap(),
+                pool.unwrap().try_slice(2, 0, 5).unwrap().to_bits().unwrap(),
+            )
+        };
+        let want = continuation(&source);
+        assert_eq!(continuation(&slot), want, "{dev:?}");
+        if let Some(cpu) = &cpu_bits {
+            assert_eq!(&want, cpu, "Exact Qwen4 GPU and CPU continuation");
+        } else {
+            cpu_bits = Some(want);
+        }
+    }
+}
+
+#[test]
+fn radix_trimmed_exports_continue_bit_exact_on_cpu() {
+    check_trimmed_dense_exports(&[Device::Cpu]);
+    check_trimmed_mla_export(&[Device::Cpu]);
+    check_trimmed_qwen4_indexer_export(&[Device::Cpu]);
+}
+
+#[test]
+fn radix_exports_keep_swa_ring_and_quantized_stores() {
+    use super::super::KvQuant;
+    let dev = Device::Cpu;
+    let input = Array::from_slice(&vec![0.25; 4 * 64], &[1, 1, 4, 64], dev).unwrap();
+    for quant in [None, Some(KvQuant::Q8), Some(KvQuant::Tq4), Some(KvQuant::SealedTq4)] {
+        let mut source = KvCache::new(1, super::super::KvCacheConfig {
+            quant, tq4_protect_boundaries: false, ..Default::default()
+        });
+        if quant.is_none() {
+            source.layer_layouts[0] = LayerLayout::SwaRing { window: 8, ring: 16 };
+        }
+        source.commit(vec![Some(source.append_kv_layer(0, &input, &input).unwrap())], vec![None], 4);
+        let prefix = source.export_shared_stateless_at(3).unwrap();
+        let mut original = Vec::new();
+        let mut exported = Vec::new();
+        let (ok, ov) = source.layers[0].as_ref().unwrap();
+        let (ek, ev) = prefix.layers[0].as_ref().unwrap();
+        for (base, copy) in [(ok, ek), (ov, ev)] {
+            assert_eq!(base.rows(), copy.rows(), "{quant:?}");
+            base.push_arrays(&mut original);
+            copy.push_arrays(&mut exported);
+        }
+        assert_eq!(original.len(), exported.len());
+        for (base, copy) in original.iter().zip(exported) {
+            assert!(Arc::ptr_eq(&base.storage().unwrap(), &copy.storage().unwrap()), "{quant:?}");
+        }
+    }
+}
+
+#[test]
 fn shared_trunk_release_exclusive_skip_and_alloc_fault_rollback() {
     let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::Gpu;
-    let mut model = tiny_f16_gqa_model(2, 64, 4, 2, dev);
+    let mut model = tiny_gqa_model(2, 64, 4, 2, Dtype::F16, dev);
     model.exec_mode = ExecMode::Exact;
     let chunk_cfg = crate::kvcache::KvCacheConfig { prefill_chunk: Some(2), ..Default::default() };
     let prefix: Vec<u32> = (0..140u32).map(|i| (i * 7 + 3) % 60).collect();

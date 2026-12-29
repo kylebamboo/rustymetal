@@ -346,6 +346,42 @@ fn connected_stream() -> (std::net::TcpStream, std::net::TcpStream) {
 }
 
 #[test]
+fn responses_spill_escalation_requires_a_linked_parent_before_prompt_fit() {
+    use crate::serve::http_audio_exact::{audio_fixture::build_chat_omni_tokenizer, fixture};
+    let dir = crate::tmp_path::TmpPath::dir("http_audio_s2", "spill_parent");
+    let tok = build_chat_omni_tokenizer();
+    let model = fixture::model(crate::Device::Cpu, &dir, false);
+    let sched = request_scheduler(&model, &tok);
+    sched.signal_shutdown();
+    let (mut stream, _peer) = connected_stream();
+    let error_for = |stream: &mut std::net::TcpStream, body| {
+        let req = http_request("/v1/responses", body);
+        super::super::handle_responses(stream, &req, &sched, &tok).unwrap_err()
+    };
+    for parent in ["", r#","previous_response_id":null"#] {
+        let oversized = "hello ".repeat(256);
+        let body = format!(r#"{{"input":"{oversized}","kv_spill_escalate_exact":true{parent}}}"#);
+        assert_eq!(
+            error_for(&mut stream, body),
+            (400, "invalid_request_error", "kv_spill_escalate_exact requires previous_response_id".into())
+        );
+    }
+    assert_eq!(
+        error_for(&mut stream, r#"{"input":"hello","kv_spill_escalate_exact":"true"}"#.into()),
+        (400, "invalid_request_error", "\"kv_spill_escalate_exact\" must be a boolean".into())
+    );
+    assert_eq!(
+        error_for(&mut stream, r#"{"input":"hello","kv_spill_escalate_exact":false}"#.into()),
+        crate::serve::engine::EnqueueError::Shutdown.to_http(),
+    );
+    let with_audio = request(&audio("!"), r#","store":false,"kv_spill_escalate_exact":true"#);
+    assert_eq!(
+        error_for(&mut stream, with_audio.to_json()),
+        (400, "invalid_request_error", "audio input cannot be combined with kv_spill_escalate_exact".into()),
+    );
+}
+
+#[test]
 fn mixed_media_image_cap_refuses_messages_and_responses_before_wav_decode() {
     use crate::serve::http_audio_exact::{audio_fixture::build_chat_omni_tokenizer, fixture};
     let dir = crate::tmp_path::TmpPath::dir("http_audio_s2", "mixed_image_cap");

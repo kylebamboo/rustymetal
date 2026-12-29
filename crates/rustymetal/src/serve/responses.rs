@@ -311,13 +311,16 @@ pub(super) fn handle_responses(
     let has_audio = !input.audio.is_empty();
     let Prepared { chat_root, opts, mut enc, grammar, tools, ext, images, audio } =
         prepare(&input.linked, &input.audio, sched, tok)?;
+    let escalate_exact = audio_parts::spill_requested(&root)?;
+    if escalate_exact && input.linked.previous.is_none() {
+        return Err(bad("kv_spill_escalate_exact requires previous_response_id"));
+    }
     let has_media = !images.is_empty() || !audio.is_empty();
     let n_prompt = enc.tokens.len();
     if !images.is_empty() && n_prompt >= sched.ctx_size {
         return Err((400, "context_length_exceeded", format!("prompt with images ({n_prompt} tokens) exceeds server ctx_size ({})", sched.ctx_size)));
     }
     let spill_state = Arc::new(super::ctx_shift::RequestSpillState::default());
-    let escalate_exact = audio_parts::spill_requested(&root)? && input.linked.previous.is_some();
     let persist = root.get("store").and_then(Json::as_bool) != Some(false);
     if has_audio {
         // The replay has consumed the snapshot. Only bindings destined for a new entry survive.
