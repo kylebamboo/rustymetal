@@ -1176,16 +1176,19 @@ for one sequence is:
 Nemotron-H pages contain only uniform full-causal NoPE attention K/V. Its feed-forward blocks
 are stateless and keep no KV or recurrent storage. Each slot's own span advances Mamba2.
 The transaction copies the F32 state out of the packed scan output; single-token and small batched
-1-token/slot decode (`counts <= 1` and `m_tot <= FAST_NORM_PAIR_MAX_ROWS = 16`) execute in one
-eval flush without per-block materialization, while multi-token prefill (`counts > 1`) or larger
-batches (`m_tot > 16`) materialize block outputs (including any fused next-block norm input)
-before publishing the new prefix, which requires all blocks and the logits to evaluate successfully.
+1-token/slot decode (`counts <= 1` and `m_tot <= FAST_NORM_PAIR_MAX_ROWS = 16`) skip explicit
+per-block materialization at commit (executing resident Fast decode in one eval flush, whereas
+offloaded MoE layers still evaluate routing IDs and their input dependencies during forward before
+the final commit eval), while multi-token prefill (`counts > 1`) or larger batches (`m_tot > 16`)
+materialize block outputs (including any fused next-block norm input) before publishing the new
+prefix, which requires all blocks and the logits to evaluate successfully.
 A failed append leaves the previous prefix usable.
 
 Nemotron-H supports dense unquantised storage in Exact (CPU or Metal) and Fast (Metal GPU)
-execution with `--attn exact` or `--attn flash` (the latter requires `D <= 512`; `--attn auto`
-resolves to `flash` on Fast GPU as on `Standard`/`LFM2`, with automatic T2 fallback
-`t1_attn_flash_paged_t2[_flash]_fallback` for unsupported Fast paged head dimensions). Quantised,
+execution with `--attn exact` or `--attn flash` (the latter fails closed above `D = 512`;
+`--attn auto` resolves to `flash` on Fast GPU when `D <= 512` and `exact` above `D = 512`, as on
+`Standard`/`LFM2`, with automatic T2 fallback `t1_attn_flash_paged_t2[_flash]_fallback` at the
+selected attention implementation for head dimensions lacking a Fast paged kernel). Quantised,
 sealed, or sparse KV return `"--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV"`;
 spilling and pure-Mamba (zero attention) models remain refused before pool allocation.
 The Exact 0-ULP contract covers logits, logical K/V, and both Mamba2 states against contiguous
@@ -1484,7 +1487,7 @@ contiguous across all 5 dense dtype pairs, `D <= 512`, ragged/CoW/NaN tails, `D 
 Fast `t1_attn_flash_paged_t2_flash_fallback`, Exact/CPU paged `Tq4`/`TqK8V4` `T2FlashPrefillDecoded` + `128 MiB`
 fallback, and Fast GPU sealed Flash), `rustymetal/tests/kvcache/paged_batch_decode/paged_nemotron_h.rs`,
 `rustymetal/tests/kvcache/paged_batch_decode/paged_nemotron_h_fast.rs` (Nemotron-H & Nemotron-H-MoE
-Fast dense paged KV parity vs contiguous Fast, single-flush decode timeline, D=8 T2 fallback, and CoW),
+Fast dense paged KV parity vs contiguous Fast, resident one-slot single-flush decode timeline, D=8 T2 fallback, and CoW),
 `rustymetal/tests/serve/paged_kv.rs`, `rustymetal/tests/serve/paged_kv_fast.rs`,
 `rustymetal/tests/serve/paged_kv_flash.rs`, `rustymetal/tests/serve/paged_kv_nemotron_h.rs`,
 `rustymetal/tests/cli_suite/paged_kv_cli.rs`,

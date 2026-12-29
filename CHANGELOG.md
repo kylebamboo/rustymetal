@@ -11,10 +11,12 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
   attention (`crates/rustymetal/src/kvcache/pool/geom.rs`, `src/nemotron_h/paged_forward.rs`,
   `src/serve/paged.rs`):
   - Enables `ExecMode::Fast` dense unquantised `--paged-kv` (with `--attn exact`, `--attn flash`
-    for `D <= 512`, or `--attn auto` -> `flash` with automatic T2 fallback for unsupported Fast
-    paged head dimensions), executing single-token and small batched 1-token/slot decode
-    (`counts <= 1` and `m_tot <= FAST_NORM_PAIR_MAX_ROWS = 16`) in one eval flush while keeping
-    multi-token prefill and larger batches block-materialized.
+    failing closed above `D = 512`, or `--attn auto` -> `flash` when `D <= 512` and `exact` above
+    `D = 512`, with automatic T2 fallback at the selected attention implementation for head dimensions
+    lacking a Fast paged kernel), skipping explicit per-block materialization at commit when
+    `counts <= 1` and `m_tot <= FAST_NORM_PAIR_MAX_ROWS = 16` (giving a single eval flush on
+    resident Fast decode, while offloaded MoE layers still evaluate routing inputs during forward
+    before the final commit eval, and multi-token prefill/larger batches stay block-materialized).
   - Updates the non-dense refusal to `"--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV"`
     and validates `kv_spill` before paged pool budget and allocation.
     [KV contract](docs/fp-contract/kvcache.md#hybrid-recurrent-paging) ·
