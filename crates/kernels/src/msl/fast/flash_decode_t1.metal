@@ -135,7 +135,12 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
 
     const bool vec4_ok = (!IS_Q8) && (EPT >= 4u) && ((q_base & 3ul) == 0ul)
         && ((k_base & 3ul) == 0ul) && ((v_base & 3ul) == 0ul);
-    if (vec4_ok) {
+    if (IS_Q8 && D == 128u && sizeof(QT) == 4u && P.group == 64u && P.row_words == 36u) {
+        reinterpret_cast<threadgroup float4*>(O_s[sg_id])[lane] = t1_decode_affine_q8_128(
+            reinterpret_cast<device const float*>(Q + q_base), reinterpret_cast<device const uint*>(K + k_base),
+            reinterpret_cast<device const uint*>(V + v_base), k_lo + sg_id, k_hi, lane, P.scale, m_sg, l_sg);
+        if (lane == 0u) { M_s[sg_id] = m_sg; L_s[sg_id] = l_sg; }
+    } else if (vec4_ok) {
         constexpr uint V4 = (EPT >= 4u) ? (EPT / 4u) : 1u;
         device const vec<QT, 4>* q_ptr4 = reinterpret_cast<device const vec<QT, 4>*>(Q + q_base);
         float4 q4[V4];

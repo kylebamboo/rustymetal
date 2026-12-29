@@ -131,7 +131,7 @@ static inline float t1_seal_sum(float x) {
     return x;
 }
 
-template <typename Q, typename T, uint D, uint RT>
+template <typename Q, typename T, uint D, uint RT, bool SHARED_DENSE = false>
 static inline void t1_sealed_decode(
     device const Q* q, device const T* ks, device const uint* kq, device const half* km,
     device const half* kmean, device const T* kt, device const T* vs, device const uint* vq,
@@ -141,6 +141,7 @@ static inline void t1_sealed_decode(
     threadgroup float4* dense, threadgroup float4* rotated, threadgroup float* scores,
     threadgroup float4* stats, threadgroup float2* scales
 ) {
+    static_assert(!SHARED_DENSE || (D == 128u && RT == 4u), "query-sharded dense accumulator geometry");
     constexpr uint G = D / 64u, V4 = D == 64u ? 1u : D / 128u;
     constexpr uint workers = D == 64u ? 8u : 4u, cols = D / 4u;
     const uint half_sg = lane >> 4u, sub = lane & 15u;
@@ -155,6 +156,8 @@ static inline void t1_sealed_decode(
     for (uint r = 0; r < nr; ++r) tile_stop = max(tile_stop, ulong(p.offset) + (slot0 + r) % p.tq + 1ul);
     end = min(end, tile_stop);
     const uint packed_groups = t1_seal_groups(G, p.shared), packed_dim = packed_groups * 64u;
+    float4 rot0(0.0f), rot1(0.0f), rot2(0.0f), rot3(0.0f);
+    if (SHARED_DENSE) dense[worker * cols + lane] = float4(0.0f);
     if (sg < nr && lane == 0u) stats[sg] = float4(0.0f, p.rel_width != 0u && tg.z == 0u ? 1.0f : 0.0f, 0.0f, 0.0f);
     for (uint r = 0; r < nr; ++r) {
         #pragma unroll
@@ -166,7 +169,7 @@ static inline void t1_sealed_decode(
                     sub, t1_seal_mask(p.layer, kv, t1_seal_kgroup(g, G, p.shared), false), false);
             }
             const uint cell = (worker * RT + r) * cols + c;
-            dense[cell] = rotated[cell] = float4(0.0f);
+            if (!SHARED_DENSE) dense[cell] = rotated[cell] = float4(0.0f);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -264,6 +267,51 @@ static inline void t1_sealed_decode(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (SHARED_DENSE) {
+                // This specialization handles one query token and four workers of 32 lanes.
+                // Each worker owns the unrotated result of one query and packed rows for all queries.
+                const auto active = [&](uint r) { return r < nr && enabled(r) && stats[r].z == 0.0f; };
+                const bool a0 = active(0u), a1 = active(1u), a2 = active(2u), a3 = active(3u);
+                if (a0 && scales[0].x != 1.0f) rot0 *= scales[0].x;
+                if (a1 && scales[1].x != 1.0f) rot1 *= scales[1].x;
+                if (a2 && scales[2].x != 1.0f) rot2 *= scales[2].x;
+                if (a3 && scales[3].x != 1.0f) rot3 *= scales[3].x;
+                if (active(worker)) {
+                    const uint cell = worker * cols + lane;
+                    const float2 sc = scales[worker];
+                    float4 acc = dense[cell];
+                    if (sc.x != 1.0f) acc *= sc.x;
+                    if (use_packed) {
+                        const uint vg = t1_seal_vgroup(half_sg, G, p.shared);
+                        acc += sc.y * t1_seal_load4(vmean, mean + vg * 64u + sub * 4u);
+                    } else {
+                        device const T* values = raw ? fresh_v : (sink ? vs : vt);
+                        #pragma clang loop unroll(disable)
+                        for (uint k = 0u; k < count; ++k) {
+                            const ulong row = t1_seal_dense_row(block + k, kv, raw, p);
+                            const float4 val = t1_seal_load4(values, row * D + lane * 4u);
+                            acc += scores[worker * 64u + k] * val;
+                        }
+                    }
+                    dense[cell] = acc;
+                }
+                if (use_packed) {
+                    const uint vg = t1_seal_vgroup(half_sg, G, p.shared);
+                    #pragma clang loop unroll(disable)
+                    for (uint k = worker; k < count; k += workers) {
+                        const ulong row = ulong(kv) * p.capacity + block + k - 16ul;
+                        const ulong cell = row * packed_groups + vg;
+                        const float4 val = t1_seal_codes(vq + cell * (2u * p.vb), sub, p.vb);
+                        const float sv = float(vm[cell]);
+                        if (a0) rot0 += (scores[k] * sv) * val;
+                        if (a1) rot1 += (scores[64u + k] * sv) * val;
+                        if (a2) rot2 += (scores[128u + k] * sv) * val;
+                        if (a3) rot3 += (scores[192u + k] * sv) * val;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
+            }
             for (uint r = 0; r < nr; ++r) {
                 if (!enabled(r) || stats[r].z != 0.0f) continue;
                 const float2 sc = scales[r];
@@ -312,8 +360,14 @@ static inline void t1_sealed_decode(
         }
         block = stop;
     }
-    if (worker == 0u) {
-        for (uint r = 0; r < nr; ++r) {
+    #pragma unroll
+    for (uint r = 0; r < (SHARED_DENSE ? RT : nr); ++r) {
+        if (SHARED_DENSE && r < nr) {
+            const float4 out = r == 0u ? rot0 : r == 1u ? rot1 : r == 2u ? rot2 : rot3;
+            rotated[worker * cols + lane] = out;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (worker == 0u && r < nr) {
             const float4 st = stats[r];
             const ulong row = row0 + r, dst = (row * p.splits + tg.z) * (2ul + 2ul * D);
             if (lane == 0u && p.splits > 1u) {
@@ -324,9 +378,10 @@ static inline void t1_sealed_decode(
             for (uint i = 0; i < V4; ++i) {
                 const uint g = D == 64u ? 0u : 2u * i + half_sg, c = g * 64u + sub * 4u;
                 float4 od(0.0f), orot(0.0f);
+                if (SHARED_DENSE) od = dense[r * cols + c / 4u];
                 for (uint w = 0; w < workers; ++w) {
-                    const uint cell = (w * RT + r) * cols + c / 4u;
-                    od += dense[cell];
+                    const uint cell = (SHARED_DENSE ? w : w * RT + r) * cols + c / 4u;
+                    if (!SHARED_DENSE) od += dense[cell];
                     orot += rotated[cell];
                 }
                 if (p.splits > 1u) {
@@ -341,6 +396,7 @@ static inline void t1_sealed_decode(
                 }
             }
         }
+        if (SHARED_DENSE && r + 1u < nr) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -381,6 +437,14 @@ static inline void t1_sealed_decode(
     t1_sealed_decode<Q, T, D, RT>(q, ks, kq, km, kmean, kt, vs, vq, vm, vmean, vt, rel, y, p, part, fresh_k, fresh_v, wk, tg, sg, lane, queries, dense, rotated, scores, stats, scales); \
 }
 RX_T1_SEALED_ALL(RX_T1_SEALED_DECODE)
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense(RX_T1_SEALED_ARGS(float, bfloat)) {
+    threadgroup float4 scratch[192], dense[4 * 32];
+    threadgroup float4 stats[4];
+    threadgroup float2 scales[4];
+    t1_sealed_decode<float, bfloat, 128, 4, true>(q, ks, kq, km, kmean, kt, vs, vq, vm, vmean, vt, rel, y, p, part, fresh_k, fresh_v, wk, tg, sg, lane, scratch, dense, scratch, reinterpret_cast<threadgroup float*>(scratch + 128), stats, scales);
+}
 
 template <typename Q, uint D>
 [[kernel, max_total_threads_per_threadgroup(128)]] void t1_tq4_sealed_merge(

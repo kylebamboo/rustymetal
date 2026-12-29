@@ -405,7 +405,13 @@ pub(crate) fn encode_gpu(
             }
             let (family, tile, splits, split_rows) = select_sealed_dispatch(p.fast, d, h, hkv, n, p.offset as usize);
             let threads = sealed_attention_threads(p.fast, n);
-            let name = if p.fast { format!("{family}_d{d}_{suffix}") } else { format!("{family}_{suffix}") };
+            let name = if n == 1 && family == "t1_tq4_sealed_decode" && d == 128 && suffix == "f32_kvbf16" {
+                "t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense".into()
+            } else if p.fast {
+                format!("{family}_d{d}_{suffix}")
+            } else {
+                format!("{family}_{suffix}")
+            };
             let pso = ctx.pipeline(&name)?;
             check_sealed_threads(&name, threads, pso.max_total_threads_per_threadgroup())?;
             let merge = if splits > 1 {
