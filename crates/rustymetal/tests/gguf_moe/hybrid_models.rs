@@ -465,8 +465,13 @@ fn qwen35moe_split_gguf_inference_and_expert_qlora_gpu_eq_cpu() {
         assert_eq!((g.shard_count(), g.tensors().len()), (2, gts.len()));
         assert_eq!(g.released_bytes(), 0);
         let mut m = g.load_model().unwrap();
-        assert!(g.tensors().iter().any(|t| t.ty == GgmlType::Q8_0));
-        assert_eq!(g.released_bytes(), 0, "{dev:?}: verbatim Q8_0 keeps its file pages");
+        // Gated DeltaNet QKV, gate, beta and alpha projections need a copy to undo the
+        // value-head row order. Unchanged quantised tensors can retain their file views.
+        let reordered: usize = g.tensors().iter().filter(|t| t.ty == GgmlType::Q8_0
+            && ["attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight"]
+                .iter().any(|suffix| t.name.ends_with(suffix))).map(|t| t.nbytes).sum();
+        assert!(reordered > 0);
+        assert_eq!(g.released_bytes(), reordered, "{dev:?}: only reordered Q8_0 file bytes are released");
         assert!(m.weight_bytes_split().1 > 0, "{dev:?}: split Q8_0 weights stay mapped");
         assert!(m.config.moe.as_ref().unwrap().norm_topk_prob);
         assert_eq!(logits(&m, &toks), base_logits, "{dev:?}: split qwen35moe != single");

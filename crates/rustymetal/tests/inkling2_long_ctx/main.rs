@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Inkling 2 (`inkling2` / `inkling2_loop`) GGUF memory-detachment, `LlamaModel::weight_bytes`
+//! Inkling 2 (`inkling2` / `inkling2_loop`) GGUF mapped-weight ownership, `LlamaModel::weight_bytes`
 //! deduplication, and long-context relative-sink attention regression tests
 //! (`docs/FP_CONTRACT_INKLING2.md`).
 
@@ -56,9 +56,8 @@ fn encode_tensor_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
     }
 }
 
-/// Write a synthetic `Q8_0` `inkling2_loop` GGUF large enough (`~4 MiB` of `Q8_0` experts) that
-/// retaining the raw `FileImage` alongside repacked `HostMem` planes would visibly double live
-/// resident memory (`~8 MiB` vs `~4 MiB`).
+/// Write a synthetic `Q8_0` `inkling2_loop` GGUF with several MiB of quantised expert weights
+/// for mapped-load accounting and relative-sink attention tests.
 fn write_large_q8_inkling_gguf(path: &Path) -> usize {
     let arch = "inkling2_loop";
     let (d, h, hkv, hd, d_rel, rel_ext, swa_w) = (64usize, 4usize, 2usize, 16usize, 4usize, 16usize, 8usize);
@@ -199,49 +198,26 @@ fn write_large_q8_inkling_gguf(path: &Path) -> usize {
 
 
 #[test]
-fn q8_inkling2_detaches_file_image_and_deduplicates_weight_bytes() -> Result<()> {
+fn q8_inkling2_keeps_weight_views_and_deduplicates_weight_bytes() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = TmpPath::new("rustymetal_inkling2", "detach.gguf");
+    let tmp = TmpPath::new("rustymetal_inkling2", "mapped.gguf");
     let file_len = write_large_q8_inkling_gguf(&tmp);
     assert!(file_len > 3 * 1024 * 1024, "expected >= 3 MiB synthetic Q8_0 GGUF, got {file_len}");
 
-    let before = alloc::live_bytes();
+    let (owned_before, mapped_before) = (alloc::owned_bytes(), alloc::mapped_bytes());
     let gguf = Gguf::open(&tmp, Device::Gpu)?;
-    let with_mmap = alloc::live_bytes();
-    assert!(
-        (with_mmap - before) as usize >= file_len,
-        "opening Gguf must map FileImage ({file_len} B), delta={}",
-        with_mmap - before
-    );
+    let file_mapping = alloc::mapped_bytes() - mapped_before;
+    assert!(file_mapping as usize >= file_len, "opening Gguf must map the whole file");
 
     let mut model = gguf.load_model_with(GgufLoadOptions::default())?;
-    let while_both = alloc::live_bytes();
     drop(gguf);
-    let after_drop = alloc::live_bytes();
 
-    // Dropping `Gguf` must unmap the raw `FileImage` (~file_len bytes) because every retained
-    // float tensor / norm / query / conv tap was detached into its own buffer.
-    let freed = (while_both - after_drop).max(0) as usize;
-    assert!(
-        freed >= file_len,
-        "dropping Gguf freed only {freed} B (expected >= {file_len} B FileImage unmap; while_both={while_both}, after_drop={after_drop})"
-    );
-
-    let retained_delta = (after_drop - before).max(0) as usize;
-    let wb = model.weight_bytes();
-    assert_eq!(wb, model.base_weight_bytes());
-    // Resident weights must match `live_bytes` delta to the byte and exclude the unmapped
-    // `file_len` `FileImage` (~250 detached small F32/Q8_0 tensors each occupy at least one 16 KiB
-    // Metal page on this tiny 5 MiB fixture, while `while_both` was `wb + file_len`).
-    assert!(
-        wb < (while_both - before) as usize - file_len + (64 << 10),
-        "expected detached weight_bytes ({wb}) <= while_both_delta ({}) - file_len ({file_len})",
-        while_both - before
-    );
-    assert_eq!(
-        wb, retained_delta,
-        "model.weight_bytes() ({wb}) must equal exact resident Storage bytes ({retained_delta})"
-    );
+    let (owned_weights, mapped_weights) = model.weight_bytes_split();
+    assert!(mapped_weights > 0, "Q8_0 weights use file views");
+    assert_eq!(alloc::mapped_bytes() - mapped_before, file_mapping, "weight views retain the file mapping");
+    assert_eq!((alloc::owned_bytes() - owned_before) as usize, owned_weights);
+    assert_eq!(model.weight_bytes(), model.base_weight_bytes());
+    assert_eq!(model.weight_bytes(), owned_weights + mapped_weights);
 
     // Attaching a QLoRA adapter (with `modules_to_save = ["norm"]`) increases `weight_bytes()`
     // while leaving `base_weight_bytes()` strictly invariant.
@@ -264,6 +240,8 @@ fn q8_inkling2_detaches_file_image_and_deduplicates_weight_bytes() -> Result<()>
     assert_eq!(logits.shape(), &[1, 50]);
     let vals = logits.to_vec()?;
     assert!(vals.iter().all(|v| v.is_finite()));
+    drop((logits, cache, model));
+    assert_eq!(alloc::mapped_bytes(), mapped_before, "the last weight views release the file");
     Ok(())
 }
 
