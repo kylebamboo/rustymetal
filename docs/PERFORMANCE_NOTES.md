@@ -211,7 +211,7 @@ bit-identical). The fusion stays; the floor of this measurement, not the fusion,
 
 Three `ExecMode::Fast` Gemma 4 decode kernels landed and are not yet measured on a model (Exact tier unchanged):
 
-- `t1_moe_gguf_q40_{qmv,act}_*` (`msl/fast/moe_q40_t1.metal`, `moe/fast_dispatch.rs`): pair-interleaved
+- `t1_moe_gguf_q40_{qmv,act}_*` (`msl/fast/moe_q40_t1.metal`, `moe/fast_dispatch.rs`): verbatim
   Q4_0 MoE decode, one lane per 32-element block with the non-cancelling `(q - 8)` order. Chosen for unbucketed
   Q4_0 with `rows < 32` (`SPECIALIZED_QMV_EXCLUSIVE_ROWS`), `K % 32 == 0`, `aux <= 1` and contiguous activation
   rows aligned to four elements. Ineligible activation layouts use the generic unbucketed path.

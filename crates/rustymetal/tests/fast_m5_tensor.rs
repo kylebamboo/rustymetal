@@ -312,6 +312,23 @@ fn m5_gguf_prefill_parity_vs_exact_all_five_formats() {
 }
 
 #[test]
+fn m5_q4_0_pipelines_have_no_register_spills() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = context().unwrap();
+    if !ctx.caps.metal4 {
+        return;
+    }
+    let _guard = M5TensorOverrideGuard::force();
+    let lib = ctx.compile_domain_for("t1_m5_gguf_mm64_q4_0_f32").unwrap();
+    for dtype in ["f16", "bf16", "f32"] {
+        let name = format!("t1_m5_gguf_mm64_q4_0_{dtype}");
+        let func = lib.function(&name).unwrap();
+        let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
+        assert!(!flags.register_spill && !flags.thread_invariant_register_spill, "{name}: {flags:?}");
+    }
+}
+
+#[test]
 fn m5_nan_guard_band_poisoning_dense_and_gguf() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = context().unwrap();

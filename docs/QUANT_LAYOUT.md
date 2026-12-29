@@ -1,21 +1,20 @@
 # Quantised weight row layout (Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 interleaved)
 
-Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 weights are stored as **one array per row** (`u32` for Q4_K / Q5_K / Q4_0;
-raw 16-bit `Dtype::F16` carrier for Q8_0, Q6_K and Q1_0). Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 store the file's bytes verbatim.
+Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 and Q1_0 weights are stored as **one array per row** in file byte order. Q4_K and Q5_K use `u32`. Q4_0, Q8_0, Q6_K and Q1_0 use `Dtype::F16` as a raw 16-bit carrier.
 
 | type | layout per block / super-block | elements / block | bytes | planar layout it replaces |
 |---|---|---|---|---|
+| Q4_0 | verbatim: `d` (`f16`), then `qs[16]` as 9 LE `u16`s | 9 `u16` | 18 (the file's) | Pair-interleaved `u32` words |
 | Q8_0 | verbatim: `d` (`f16`), then `qs[32]` (`i8`) as 17 LE `u16`s (`Dtype::F16` raw bit-carrier) | 17 `u16` | 34 (the file's) | QS plane + 2-byte F16 `d` META per 32-weight block |
 | Q4_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), then 32 quant words (`u32`) | 36 `u32` | 144 (the file's) | QS plane + 16-byte META per block |
 | Q5_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), 8 `qh` words (`qh[32]`), then 32 quant words (`u32`, Q4_K nibble order) | 44 `u32` | 176 (the file's) | QS plane + 48-byte META per block |
 | Q6_K | verbatim: `ql[128]`, `qh[64]`, `scales[16]`, `d` (`f16`) as 105 LE `u16`s (`Dtype::F16` raw bit-carrier) | 105 `u16` | 210 (the file's) | QS plane + 84-byte META per block (was 212 B repacked) |
 
-Q4_0 uses pairs of 32-element blocks, 9 words per 64 elements. Q1_0 uses 128-element blocks.
-Both layouts are described below. Q8_0's 34-byte (17-`ushort`), Q6_K's 210-byte (105-`ushort`) and Q1_0's 18-byte (9-`ushort`) blocks are 2-byte
-aligned, so their kernels read through `ushort` / `packed_ushort2/4` (`RxQRead` / `T1QRead` specializations for
-`Q8_0`, `Q6K` and `Q1_0`), while the 4-byte-word formats keep `packed_uint2/4`.
-`GgufFormat::interleaved()` names the single-array property (`GgufFormat::verbatim()`: the stored bytes are the file's
-bytes, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q8_0, Q6_K and Q1_0 and `Dtype::U32` for all other formats;
+Q4_0 and Q8_0 use 32-weight blocks. Q6_K and Q1_0 use 256- and 128-weight blocks respectively.
+The `u16` blocks are 2-byte aligned, so their kernels read through `ushort` / `packed_ushort2/4`
+in the `RxQRead` and `T1QRead` specializations. The `u32` formats use `packed_uint2/4`.
+`GgufFormat::interleaved()` identifies the single-array property and `GgufFormat::verbatim()`
+identifies formats whose stored bytes match the file. `GgufFormat::qs_dtype()` returns the carrier dtype.
 `qs_per_row(k)` / `k_of_qs_row(elems)` convert between K and the row width. The `meta` plane does not exist:
 `GgufWeight::planes()` returns `qs` twice (the same `Array`, no second copy) and every kernel binds that one buffer
 as both QS and META.
@@ -100,8 +99,8 @@ untouched, so every T2 result is bit-identical (pinned below).
 | `reference::gguf` (`repack_into_slices`, `dequant_f32`, `Planes`) | Q4_K writes/reads the interleaved row; `meta_per_row` is 0 |
 | `GgufWeight` (`from_blocks`, `try_slice_rows`, `try_take_rows`, `from_planes`, `distinct_planes`) | one array; slicing is a row view of it, gather/stack touch it once |
 | `Linear::fuse` (fused QKV, gate/up), MoE expert stacks, DoRA/LoRA merge, abliterate export, MTP weight lists | stack / slice / evaluate `qs` once; row views of `qs` serve both bindings |
-| T2 kernels (`gguf.metal`, `gguf_iq1.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant index (4-byte word index for `u32` formats; `ushort` index for verbatim `RxGgufQ8_0` stride 17 `ushort`s, `RxGgufQ6K` stride 105 `ushort`s and `RxGgufQ1_0` stride 9 `ushort`s); `RxQRead<F>` specialises 2-byte-aligned `ushort` / `packed_ushort2/4` loads via `RxQReadU16` for `RxGgufQ8_0`/`RxGgufQ6K` and `RxGgufQ1_0`; `RxGgufQ8_0` / `Q4K` / `Q5K` / `Q6K` / `Q1_0::meta` and `::seg` read the block header (stride 17 `ushort`s, 36 / 44 words, 105 / 9 `ushort`s); the fast segment paths `rx_gguf_seg_q8_0` / `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
-| T1 kernels (`gguf_mm_t1`, `m5_gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, `gguf_lowbit_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ8_0 / Q4K / Q5K / Q6K / Q1_0>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats, `T1QReadU16` (`packed_ushort2/4`) for verbatim `T1GgufQ8_0` (17-`ushort`) and `T1GgufQ6K` (105-`ushort`), and `ushort` for verbatim 9-`ushort` `T1GgufQ1_0`; [T1 tile staging](fp-contract/quant.md#t1-gguf-tile-staging) covers specialized Q4_K, Q6_K, Q5_K, Q8_0, Q4_0, MXFP4, NVFP4 and Q1_0 paths and vectorized generic low-bit unpacking; `T1GgufQ8_0 / Q4K / Q5K / Q6K / Q1_0::seg` and `load_sb` read the block header; `gguf_q80_t1.metal` and `gguf_q6k_t1.metal` use 2-byte-aligned `packed_ushort4` loads (`as_type<uint2>` reassembly) |
+| T2 kernels (`gguf.metal`, `gguf_iq1.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant index (4-byte word index for `u32` formats; `ushort` index for verbatim `RxGgufQ4_0` stride 9 `ushort`s, `RxGgufQ8_0` stride 17 `ushort`s, `RxGgufQ6K` stride 105 `ushort`s and `RxGgufQ1_0` stride 9 `ushort`s); `RxQRead<F>` specialises 2-byte-aligned `ushort` / `packed_ushort2/4` loads via `RxQReadU16` for `RxGgufQ4_0`/`RxGgufQ8_0`/`RxGgufQ6K` and `RxGgufQ1_0`; `RxGgufQ8_0` / `Q4K` / `Q5K` / `Q6K` / `Q1_0::meta` and `::seg` read the block header (stride 17 `ushort`s, 36 / 44 words, 105 / 9 `ushort`s); the fast segment paths `rx_gguf_seg_q8_0` / `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
+| T1 kernels (`gguf_mm_t1`, `m5_gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, `gguf_lowbit_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ4_0 / Q8_0 / Q4K / Q5K / Q6K / Q1_0>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats, `T1QReadU16` (`packed_ushort2/4`) for verbatim `T1GgufQ4_0` (9-`ushort`), `T1GgufQ8_0` (17-`ushort`) and `T1GgufQ6K` (105-`ushort`), and `ushort` for verbatim 9-`ushort` `T1GgufQ1_0`; [T1 tile staging](fp-contract/quant.md#t1-gguf-tile-staging) covers specialized Q4_K, Q6_K, Q5_K, Q8_0, Q4_0, MXFP4, NVFP4 and Q1_0 paths and vectorized generic low-bit unpacking; `T1GgufQ8_0 / Q4K / Q5K / Q6K / Q1_0::seg` and `load_sb` read the block header; `gguf_q80_t1.metal` and `gguf_q6k_t1.metal` use 2-byte-aligned `packed_ushort4` loads (`as_type<uint2>` reassembly) |
 | CPU executors (`eval/quant.rs`, `moe/cpu.rs`) and the K derivations (`grad.rs`, `moe/vjp.rs`, `array/quant.rs`) | `k_of_qs_row`; the CPU reads the header from `qs` |
 | Other formats | unchanged (planes), see "Types not ported" |
 
@@ -247,18 +246,22 @@ not ported; the expert kernel is the open item.
 
 ## Q4_0
 
-Row layout: per pair of 32-element blocks 9 words, the first holding both f16 `d` (block `2p` in the low half), then the 4 quant
-words of block `2p` and of block `2p + 1` (legacy nibble order, word `w` = elements `8w..8w+7`); an odd last block takes 5 words
-(`d`, 4 words). A row is `9 * (K / 64) + 5 * (K / 32 % 2)` words (18 bytes per block, no padding; `k_of_qs_row` inverts it:
-a width of `9p` words is `64p` elements, `9p + 5` is `64p + 32`). One array bound as QS and META like the K-quants;
-`T1QL<T1GgufQ4_0>`, `RxQL<RxGgufQ4_0>`, `T1GgufQ4_0::seg` and `RxGgufQ4_0::meta` address the pair, so the generic T2 kernels, the
-prefill GEMM and the gathered MoE kernels (Gemma 4's Q4_0 experts) read it unchanged in value. `tests/quant_layouts/q40_layout.rs` hashes every
-consumer (dequantise, T2 matmuls at M = 1..70, slice, gather, fused stack, transposed product, gathered experts, GPU and CPU; K of
-1 to 32 blocks, odd and even) as recorded on the planar layout before the change: identical.
+Each 32-weight block uses its original 18 bytes as nine little-endian `ushort` elements.
+The first element is the F16 scale `d`. The low nibble of byte `j` holds code `j`, and
+the high nibble holds code `j + 16`, for `0 <= j < 16`. A row contains `9 * (K / 32)`
+elements in a raw `Dtype::F16` carrier, with the same layout for mapped and owned weights.
+`k_of_qs_row` accepts complete blocks and returns `32 * (width / 9)`.
+
+The Exact and generic Fast policies consume four codes per 32-bit word and choose the nibble
+half from the element offset. Their packed loads support 2-byte-aligned block starts.
+Dense and MoE Fast GEMM, including M5 and transposed products, share the 16-weight staging
+routine. The pinned [Exact layout test](../crates/rustymetal/tests/quant_layouts/q40_layout.rs)
+covers odd and even block counts, CPU and GPU dequantization, matmul, transpose, row slices,
+and gathered experts with the original output hashes.
 
 Fast-tier decode kernels `t1_gguf_q40_{qmv,act}` (`msl/fast/gguf_q40_t1.metal`, K a multiple of 32) use one lane per 32-element block and
 `d * sum((q - 8) * x)` per block (the regrouped `sum(q * x) - 8 * sum(x)` of a first version cancelled on the massive activations of some tokens: 300-step mean KL against the exact tier 7.8e-4 instead of 1.8e-5, covered by `t1_q4_0_decode_does_not_cancel_on_a_massive_activation`). The original schedule used two output rows per simdgroup and two simdgroups, or four for fused gate/up. Single-token matvec on
-the Muse 1.5 shapes (`bench_muse_decode 150 muse q4_0`, cold ring, min GPU time, GB/s; the machine was shared, so +-5%):
+the Muse 1.5 shapes before verbatim mapping (`bench_muse_decode 150 muse q4_0`, cold ring, min GPU time, GB/s; the machine was shared, so +-5%):
 
 | shape | planar, generic T1 kernel | pair-interleaved, `t1_gguf_q40_*` |
 |---|---|---|
@@ -268,7 +271,7 @@ the Muse 1.5 shapes (`bench_muse_decode 150 muse q4_0`, cold ring, min GPU time,
 | down 6656x19968 | 505 | 640 |
 | lm_head 202048x6656 | 651 | 775 |
 
-(+13 to +27%; the earlier prototype measured 591 / 520 / 678 / 625 / 777.) High-nibble unpacking uses exact 0-ULP
+(+13 to +27%; the earlier prototype measured 591 / 520 / 678 / 625 / 777.) The current format reconstructs these dot-product groups in registers. High-nibble unpacking uses exact 0-ULP
 `fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f)` (eliminating `>> 4` + separate `- 8.0f`). For large
 outputs (`N >= 65536`, e.g. Gemma 4 `lm_head` `262144x2816`), `q40_schedule` selects `(3, 4)` (`t1_gguf_q40_qmv[_add]_nr3_sg4_<dt>`,
 12 cols/TG, cutting TGs from 65,536 to 21,846: cold-ring M3 Ultra `[262144, 2816]` 543.7 us / 764 GB/s F32 vs 593.6 us /

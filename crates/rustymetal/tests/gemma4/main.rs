@@ -54,6 +54,7 @@ pub(crate) fn encode_tensor_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
             .flat_map(|&v| (reference::dtype::Dtype::BF16.store(v) as u16).to_le_bytes())
             .collect(),
         GgmlType::Q4_0 => reference::gguf_quant::quantize_q4_0(vals, None).unwrap(),
+        GgmlType::Q4_1 => reference::gguf_quant::quantize_q4_1(vals, None).unwrap(),
         GgmlType::Q8_0 => {
             let mut out = Vec::with_capacity((vals.len() / 32) * 34);
             for block in vals.as_chunks::<32>().0 {
@@ -229,11 +230,16 @@ pub(crate) fn write_synth_gemma4_gguf(path: &Path, o: &SynthGemma4Opts) {
 }
 
 fn write_synth_gemma4_with_weight_type(path: &Path, o: &SynthGemma4Opts, w_ty: GgmlType) {
+    write_synth_gemma4_with_expert_shape(path, o, w_ty, (4, 2, 32));
+}
+
+fn write_synth_gemma4_with_expert_shape(
+    path: &Path, o: &SynthGemma4Opts, w_ty: GgmlType, (n_exp, top_k, eff): (usize, usize, usize),
+) {
     let arch = "gemma4";
     let (d, im, h, hd_swa, hd_glo, swa_w, n_layers, vocab) = (32usize, 64usize, 2usize, 8usize, 264usize, 3usize, 3usize, 64usize);
     let is_swa = vec![true, true, false];
     let hkv_per_layer = vec![2u32, 2, 1];
-    let (n_exp, top_k, eff) = (4usize, 2usize, 32usize);
 
     let tok_strs: Vec<String> = (0..vocab)
         .map(|i| match i {
@@ -364,7 +370,8 @@ fn write_synth_gemma4_with_weight_type(path: &Path, o: &SynthGemma4Opts, w_ty: G
             if o.nvfp4_down_exps {
                 add(&mut entries, p("ffn_down_exps.weight"), GgmlType::NVFP4, vec![64, d, n_exp], 0.45);
             } else {
-                add(&mut entries, p("ffn_down_exps.weight"), w_ty, vec![eff, d, n_exp], 0.45);
+                let down_ty = if eff.is_multiple_of(w_ty.block_size()) { w_ty } else { GgmlType::F32 };
+                add(&mut entries, p("ffn_down_exps.weight"), down_ty, vec![eff, d, n_exp], 0.45);
             }
             push_vals(
                 &mut entries,

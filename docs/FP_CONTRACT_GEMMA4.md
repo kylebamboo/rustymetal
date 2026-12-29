@@ -21,7 +21,7 @@ block and compute `d * sum((q - 8) * x)` per block. The high-nibble unpack
 Plain and expert-bias QMV use the same schedule rule. The pair `(NR, NSG)` is `(4, 2)` when
 `N >= 2048 && K <= 1024`, `(2, 4)` when `N >= 2048 && K > 1024`, and `(2, 2)` otherwise.
 Each schedule uses the same per-simdgroup sum, followed by the optional bias add in `f32`
-before output conversion. Fused `t1_moe_gguf_q40_act` uses fixed `(2, 4)`. The pair-interleaved
+before output conversion. Fused `t1_moe_gguf_q40_act` uses fixed `(2, 4)`. The verbatim
 path requires unbucketed dispatch, `rows < 32`, `K % 32 == 0`, `aux <= 1`, unit activation column stride, and an
 activation offset divisible by four elements. Token and slot strides must each be divisible
 by four elements when their respective axis has more than one entry. The

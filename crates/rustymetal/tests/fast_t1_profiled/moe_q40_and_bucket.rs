@@ -263,12 +263,8 @@ fn t1_moe_q40_qmv_nr4_sg2_zero_ulp_vs_nr2_bias_qnan_and_fallbacks() {
     let _g = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rng = reference::rng::Rng::new(0x4042_2816);
 
-    // Exhaustive all-256-byte Q4_0 nibble verification with independent per-byte GPU outputs:
-    // 256 rows of K = 32 (one 18-byte Q4_0 block per row, scale d = 1.0 = 0x3c00).
-    // In `reference::gguf::pack16_q4`, `q[0]` byte 0 packs `(qs[0] & 0x0f) | ((qs[1] & 0x0f) << 4)`
-    // (elements 0 and 1). Setting `qs[0] = (b & 0x0f) | 0x80`, `qs[1] = (b >> 4) | 0x80`, and
-    // `qs[2..16] = 0x88` places exact byte `b` (`0x00..=0xff`) in `q[0]` byte 0 while every other
-    // nibble in the block is `8` (`q - 8 == 0.0`).
+    // Exhaustive Q4_0 code pairs. The first two low nibbles are codes 0 and 1 of the
+    // initial dot group. Keep every other stored code at 8, which dequantizes to zero.
     {
         let mut raw = Vec::with_capacity(256 * 18);
         for b in 0u8..=255 {
@@ -277,10 +273,10 @@ fn t1_moe_q40_qmv_nr4_sg2_zero_ulp_vs_nr2_bias_qnan_and_fallbacks() {
             raw.push((b >> 4) | 0x80); // elem 1 = hi nibble, elem 17 = 8 (zero)
             raw.extend_from_slice(&[0x88u8; 14]); // elems 2..16, 18..32 = 8 (zero)
         }
-        // Confirm every repacked row `b` actually presents byte `b` in `q[0]` byte 0.
-        let repacked = reference::gguf::repack(GgufFormat::Q4_0, &raw, 256, 32).unwrap();
+        let planes = reference::gguf::repack(GgufFormat::Q4_0, &raw, 256, 32).unwrap();
         for b in 0..256usize {
-            assert_eq!(repacked.qs[b * 5 + 1] & 0xff, b as u32, "repacked row {b} q[0] byte 0");
+            let expected = (0x80 | (b & 15)) | ((0x80 | (b >> 4)) << 8);
+            assert_eq!(planes.qs[b * 9 + 1], expected as u32, "verbatim row {b} first quant word");
         }
         let w_dense = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[256, 32], Device::Gpu).unwrap();
         let w_moe = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[1, 256, 32], Device::Gpu).unwrap();

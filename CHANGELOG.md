@@ -5,6 +5,14 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ## [Unreleased]
 
+### Changed
+
+- Eligible Q4_0 weights now map directly from their GGUF file and stream verbatim into SSD
+  offload arenas. Copied weights use the same 18-byte block layout. Gemma 4 and DeepSeek-family
+  fused expert weights copy both halves when a half starts outside Metal's 4-byte binding
+  alignment. Exact arithmetic and the dedicated Fast decode schedule keep their existing order.
+  [Mapped weights](docs/MAPPED_WEIGHTS.md)
+
 ## [0.5.3] - 2026-12-27
 
 ### Added

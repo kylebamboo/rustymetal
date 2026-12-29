@@ -2,8 +2,8 @@
 #![deny(unsafe_code)]
 //! Slice 2 (`ssd-offload-moe-pool`) numerical 0-ULP (`to_bits()`) parity & safety tests:
 //! - Rung 2 (`HybridMoePool`) and Rung 3 (`SequentialLayerDoubleBuffer`) vs Rung 0 resident
-//!   `GatherGgufMatmul` / `GatherMatmul` across verbatim (`BF16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), repacked
-//!   single-plane (`Q4_0`), and planar (`IQ1_M`, `IQ2_XXS`, `IQ4_NL`, `MXFP4`)
+//!   `GatherGgufMatmul` / `GatherMatmul` across verbatim (`BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`)
+//!   and repacked planar (`IQ1_M`, `IQ2_XXS`, `IQ4_NL`, `MXFP4`)
 //!   formats on both GPU and CPU (`ExecMode::Exact`).
 //! - Decode `S=1`, batched/MTP `S=4`, tight-budget power-of-2 chunked `S=16`, prefill `S=32`
 //!   (Opt A & Opt B), and multi-turn `Decode -> Prefill -> Decode`.

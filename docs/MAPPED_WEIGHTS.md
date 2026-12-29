@@ -1,7 +1,7 @@
 # Weights used in place from the mapped file
 
 A GGUF load used to copy every block-quantised tensor into new anonymous memory (a repack), so a 72 GB model
-held 72 GB of anonymous memory next to its page cache: it loaded in minutes and, on a 96 GB machine, swapped. Q8_0, Q4_K,
+held 72 GB of anonymous memory next to its page cache: it loaded in minutes and, on a 96 GB machine, swapped. Q4_0, Q8_0, Q4_K,
 Q5_K, Q6_K and Q1_0 tensors are now **the file's own bytes** ([QUANT_LAYOUT.md](QUANT_LAYOUT.md)), so the mapped file serves as
 the weight: no copy, no load time, the pages are clean file pages (resident on demand, shared with the page cache,
 evictable under pressure, not part of the process footprint).
@@ -10,16 +10,16 @@ evictable under pressure, not part of the process footprint).
 
 | Tensor | In place? |
 |---|---|
-| Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 matrices and expert stacks (`[E, N, K]`, one tensor of the file) | yes, unless the loader stacks them (below) |
+| Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0 matrices and expert stacks (`[E, N, K]`, one tensor of the file) | yes, unless the loader stacks them (below) |
 | F32 / F16 / BF16 tensors | yes (as before), when aligned |
-| Q4_0, IQ4_NL ... | no: repacked into planes (anonymous memory, the file pages of the range released); each format moves here when its stored bytes become the file's bytes |
-| Q8_0 / Q4_K / Q5_K / Q6_K / Q1_0 rows that must be permuted at load (Llama `attn_q` / `attn_k` un-permute, Qwen3.5 tiled value heads) | no: copied |
+| IQ4_NL and other non-verbatim formats | no: repacked into planes and the original file pages are released |
+| Q4_0 / Q8_0 / Q4_K / Q5_K / Q6_K / Q1_0 rows that must be permuted at load (Llama `attn_q` / `attn_k` un-permute, Qwen3.5 tiled value heads) | no: copied |
 | `Linear::fuse` stacks (fused QKV, gate/up of a dense layer) and legacy per-expert tensors stacked into one | no: a stack of tensors that sit apart in the file is a copy by construction (Qwen3-8B Q4_K_M: 2.5 of its 4.7 GiB) |
-| Fused `ffn_gate_up_exps` (`[E, 2I, D]`, gate rows then up rows per expert; Mistral Small 4, Gemma 4 MoE) | yes, Q8_0, Q4_K, Q5_K, Q6_K and Q1_0: gate and up are row ranges of every expert of the one stack (`GgufWeight::try_split_expert_rows`), read by the gathered kernels with an expert stride (below); a 2-byte-carrier Q8_0, Q6_K or Q1_0 part whose start byte offset is `2 mod 4` (odd prefix rows × odd blocks per row) falls back to a contiguous owned copy; other formats are split by a byte copy |
+| Fused `ffn_gate_up_exps` (`[E, 2I, D]`, gate rows then up rows per expert; Mistral Small 4, Gemma 4 MoE) | yes, for aligned verbatim formats. The gathered kernels read gate and up as strided row views. If either half would begin at `2 mod 4` bytes (odd prefix rows and odd blocks per row for a 16-bit carrier), the loader copies both halves to preserve equal expert strides |
 
 A weight is `GgufWeight` over `Array`s; for a mapped tensor the array is a view of one file window at a buffer-local
 element offset (`FileImage::words_view` for 4-byte `Dtype::U32` Q4_K and Q5_K, `FileImage::u16_view` for 2-byte `Dtype::F16`
-raw-bit-carrier Q8_0, Q6_K and Q1_0), exactly as the float tensors have always been. The file is mapped in
+raw-bit-carrier Q4_0, Q8_0, Q6_K and Q1_0), exactly as the float tensors have always been. The file is mapped in
 page-aligned windows (`HostMem::map_file_range`, `newBufferWithBytesNoCopy` on each). Each window is at most
 `min(maxBufferLength, 8 GiB)` — the cap is 2·(2^32 − 1) bytes (just under 8 GiB), the largest page multiple that
 keeps every buffer-local element index in a `u32` for 1-, 2- and 4-byte elements: BF16/F16 (`esize = 2`) index
@@ -239,10 +239,8 @@ read the same bytes directly into its arena.
 
 ## What remains
 
-- **Q4_0 and the remaining non-verbatim formats** are repacked until their stored bytes are the file's bytes (the same
-  change as Q8_0, Q4_K, Q5_K, Q6_K and Q1_0: `GgufFormat::verbatim()` names it, a format that has it is mapped by `Gguf::mapped_weight`
-  with no loader change; `interleaved()` alone, rows in one array but repacked, does not map). Q5_K (176 B = 44 LE `u32`s,
-  `FileImage::words_view`) and Q8_0 (34 B = 17 LE `u16`s, `FileImage::u16_view`) are now both verbatim and Class 1 SSD offload.
+- **Other quantized formats.** The loader repacks formats whose working layout differs from
+  GGUF. Q4_0 maps its original 18-byte blocks through `FileImage::u16_view` and uses Class 1 SSD offload.
 - **Fused tensors.** The decode projection fusions (QKV, dense gate/up) copy their parts; an activation or matvec kernel
   that took two or three weight buffers would keep the parts in the file.
 - First-token latency on a cold, large mapped model is the read of the experts it touches (random-ish): `--prefetch`

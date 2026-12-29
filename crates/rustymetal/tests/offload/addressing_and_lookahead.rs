@@ -597,7 +597,7 @@ fn lookahead_staging_never_mutates_2q_directory_on_false_positives() {
         }
     };
 
-    // Cover verbatim (BF16, Q4_K, Q8_0), repacked single-plane (Q4_0), repacked split-plane + coalesced
+    // Cover verbatim (BF16, Q4_K, Q4_0, Q8_0), repacked split-plane + coalesced
     // split gate_up (IQ4_NL), and dense float cast (F32 on disk -> BF16 arena) on both CPU & GPU!
     let cases: &[(OffloadWeightFormat, Option<Dtype>, bool)] = &[
         (OffloadWeightFormat::Dense(Dtype::BF16), None, false),

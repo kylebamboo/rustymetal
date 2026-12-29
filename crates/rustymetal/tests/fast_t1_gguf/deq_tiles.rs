@@ -510,7 +510,7 @@ fn t1_deq_tiles_mxfp4_nvfp4_exact_zero_ulp_all_16_nibbles_and_subnormal_e_lt_2()
 }
 
 /// Exact `0-ULP` weight-decode tests for `T1DeqTile<T1GgufQ5K, 64u|32u>` (all 32 5-bit codes
-/// verifying `t1_unpack_nib4_bytes` `x & 0xffffu` mask + carry-free `t1_unpack_q5k_hi4_bytes` +
+/// verifying Q4_0 nibble-half selection, carry-free `t1_unpack_q5k_hi4_bytes` +
 /// `44ul` stride across 2 super-blocks + extreme `d*sc > 65504` overflow & subnormal `d` guards)
 /// and vectorized SWAR `T1GgufLowBit::deq_word_half4` (`Q2_0` all 2-bit codes + subnormal `d`).
 #[test]

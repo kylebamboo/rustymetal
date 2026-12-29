@@ -87,7 +87,7 @@ For comparison on the same machine:
 - `llama.cpp` native runtime ≈ 36 MB (plus OpenSSL)
 - A Python stack that can do the same conversion + PEFT/TRL fine-tuning ≈ 3–6+ GB
 
-The difference comes from purpose-built pure-Rust components, runtime Metal shader compilation cached on disk via `MTLBinaryArchive` (`~3.7 MB` persistent archive, sub-second warm startup), and a shared engine for inference and training. Eligible float, Q4_K, Q5_K, Q6_K, and Q1_0 tensors use copy-on-write `mmap` and page in on demand. A parallel load pool repacks formats such as Q4_0 into aligned storage. [Mapped weights](docs/MAPPED_WEIGHTS.md) · [Row layouts](docs/QUANT_LAYOUT.md) · [Repack cost](docs/moe.md#memory-what-the-repack-costs)
+The difference comes from purpose-built pure-Rust components, runtime Metal shader compilation cached on disk via `MTLBinaryArchive` (`~3.7 MB` persistent archive, sub-second warm startup), and a shared engine for inference and training. Eligible float, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, and Q1_0 tensors use copy-on-write `mmap` and page in on demand. A parallel load pool repacks formats such as IQ4_NL into aligned storage. [Mapped weights](docs/MAPPED_WEIGHTS.md) · [Row layouts](docs/QUANT_LAYOUT.md) · [Repack cost](docs/moe.md#memory-what-the-repack-costs)
 
 ## Training, quantise, and deploy
 
@@ -313,9 +313,9 @@ and score loop, coda and MTP gains with [`wsp tune-loop`](docs/CLI_WSP.md#9-cli-
 - [Output quality vs llama.cpp](docs/EVAL.md) — perplexity and KL-divergence methodology and measurements
 - [The bit-exact contract](docs/contract.md) & [Full FP specification](docs/FP_CONTRACT.md) — T0–T3 tiers, floating-point rules and companion contracts
 - [Matmul tuning inside T2](docs/MATMUL_TUNING.md) — dense prefill / training matmul headroom study
-- [Quantised weight row layout](docs/QUANT_LAYOUT.md) — verbatim Q4_K, Q5_K, Q6_K, and Q1_0 rows and repacked Q4_0 rows, the decode matvec kernels, consumers audited, per-type measurements (which types were not ported and why)
+- [Quantised weight row layout](docs/QUANT_LAYOUT.md) — verbatim Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, and Q1_0 rows, the decode matvec kernels, consumers audited, per-type measurements (which types were not ported and why)
 - [Quant matrix](docs/QUANT_MATRIX.md) — speed, perplexity and KL vs llama.cpp per GGUF type
-- [Weights used in place from the mapped file](docs/MAPPED_WEIGHTS.md) — eligible Q4_K, Q5_K, Q6_K, and Q1_0 GGUF tensors served by the mapping (no repack), accounting, `--prefetch` / `--no-mmap`, SIGBUS and external-drive notes, measurements
+- [Weights used in place from the mapped file](docs/MAPPED_WEIGHTS.md) — eligible Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, and Q1_0 GGUF tensors served by the mapping (no repack), accounting, `--prefetch` / `--no-mmap`, SIGBUS and external-drive notes, measurements
 - [NVMe SSD PLE / Engram offload](docs/FP_CONTRACT_SSD_OFFLOAD.md) — `--offload`, `--ple`/`--shard`/`--engram`, `F8_E4M3` lookup widening, `EngramContextCursor`, the 2Q hot-row cache, and 0-ULP placement parity
 - [Muse decode fusions](docs/MUSE_DECODE_FUSION.md) — fused norm pairs and the attention-gate fold in the Fast tier, numerics and measurements
 - [Serving benchmarks & tuning](docs/SERVE_TUNING.md) — per-model `serve` flags, long-context numbers, rules of thumb

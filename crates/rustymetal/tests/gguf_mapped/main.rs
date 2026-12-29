@@ -14,6 +14,7 @@ mod mapped_q4k;
 mod mapped_window_pin;
 mod patched_safetensors_cow;
 mod patched_safetensors_export;
+mod q40_mapped;
 mod q5k_mapped;
 mod q6k_mapped;
 mod q80_mapped;

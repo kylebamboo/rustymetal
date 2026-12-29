@@ -292,12 +292,11 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   preserving every T2 dequant/matmul bit 0-ULP); for Q1_0, **verbatim** 18 bytes (9 LE `u16`s per 128-weight block:
   `d` f16 at word 0 followed by 8 sign words; 1.125 bpw, matching the file exactly) in the same `Dtype::F16` raw
   16-bit bit-carrier (read via `ushort` / `packed_ushort2/4` with `PER = 16`, preserving every T2 dequant/matmul bit
-  0-ULP); for Q4_0, pair-interleaved
-  with 9 words per two 32-element blocks (one word holding both f16 `d`, block `2p` in the low half, then the 4
-  MLX-order quant words of block `2p` and of block `2p + 1`; an odd last block takes 5 words: `d`, then 4 quant
-  words; 18 bytes per block, no padding). Layout,
-  consumers and measurements: [QUANT_LAYOUT.md](../QUANT_LAYOUT.md). Same bits per weight as GGUF, aligned
-  word/halfword loads, and one nibble order for every repacked 4-bit kernel.
+  0-ULP); for Q4_0, **verbatim** 18 bytes (9 LE `u16` elements per 32-weight block).
+  The first word stores the F16 scale and the following 16 bytes store the codes for the first
+  half in their low nibbles and the second half in their high nibbles. Exact Metal reads four
+  codes from each packed word with the original ascending FMA order. See
+  [Quantised weight row layout](../QUANT_LAYOUT.md) for the consumers and measurements.
   The other types keep the same idea: a `qs` plane of low bits in MLX order (4-bit: element k in nibble k mod 8
   of word k/8, `per_word` 8; 2-bit: element k at bits 2(k mod 16) of word k/16, `per_word` 16) and one meta
   plane; single high bits are stored as element k at bit k mod 32 of a u32 word. Per block (32 weights) or
@@ -389,7 +388,7 @@ Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the t
 |---|---|
 | Q5_K | Cache the 16-byte header once per 256 weights (44-word verbatim stride). Load `qh` and `qs` via `packed_uint4`, reassemble 5-bit quants with `((q >> sh) & 0x0f0f0f0fu) \| (((qh >> j) & 0x01010101u) << 4u)`, compute `d1 = f32(d) * sc` and `m1 = f32(dmin) * m`, then narrow `fma(f32(q), d1, -m1)` to half once. For finite header scales, both scale products are exact in f32. |
 | Q8_0 | Load the 34-byte (17-`ushort`) verbatim block's `d` (`bp[0]`) and 16 signed byte quants via two `packed_ushort4` reads (`bp + 1` or `bp + 9`), convert signed bytes to half and multiply by `half(d)` (unified `BK = 64` / `32` tile). |
-| Q4_0 | Unpack unsigned nibbles, subtract 8 in half and multiply by the half block scale. The 32-wide tile caches the second scale from the paired header. Segments beyond a trailing 32-weight block are zero-filled. |
+| Q4_0 | Read the scale and the 16-byte payload with two packed ushort loads. Select low or high nibbles for this segment, subtract 8 in half and multiply by the half scale. Both tile widths zero-fill segments beyond K. |
 | MXFP4 | Read twice E2M1 from the 16-entry `T1_MXFP4` lookup table. Multiply in f32 by `+0.0f` for exponent byte `e < 2` or by `2^(e - 128)` for `e >= 2`, then narrow once to half. Codes `0x0` and `0x8` stage as `0x0000` for every exponent. For `e < 2`, positive entries also stage as `0x0000` and negative entries as `0x8000`. The 32-wide tile caches the second exponent when there are two blocks. |
 | NVFP4 | Use the same nibble decoder. Reload the row's word-0 `f32` `row_scale_2` when `k0 % 256 == 0`. The 32-wide tile caches each 4-byte scale word across both halves of its 64-weight block. Decode the selected byte with `t1_ue4m3_to_f32_half`, multiply by `row_scale_2` in f32, multiply the decoded nibble value by that result in f32, then narrow once to half. |
 

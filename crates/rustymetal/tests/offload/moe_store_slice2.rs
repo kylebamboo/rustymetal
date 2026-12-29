@@ -416,9 +416,10 @@ fn q1_0_offload_preads_verbatim_into_the_qs_arena() {
 #[test]
 fn catch_1_dense_qs_meta_planes_and_repack_into_slices() {
     let (rows, cols) = (8usize, 256usize);
-    // Verbatim single-plane (BF16, Q8_0, Q4K, Q5K, Q6K, Q1_0)
+    // Verbatim single-plane (BF16, Q4_0, Q8_0, Q4K, Q5K, Q6K, Q1_0)
     for fmt in [
         OffloadWeightFormat::Dense(Dtype::BF16),
+        OffloadWeightFormat::Gguf(GgufFormat::Q4_0),
         OffloadWeightFormat::Gguf(GgufFormat::Q8_0),
         OffloadWeightFormat::Gguf(GgufFormat::Q4K),
         OffloadWeightFormat::Gguf(GgufFormat::Q5K),
@@ -436,21 +437,6 @@ fn catch_1_dense_qs_meta_planes_and_repack_into_slices() {
         let mut meta = Vec::new();
         repack_expert_bytes(spec, &raw, 0, None, &mut qs, &mut meta).unwrap();
         assert_eq!(qs, raw, "verbatim format {fmt:?} must copy identically");
-    }
-
-    // Repacked single-plane (Q4_0)
-    {
-        let gfmt = GgufFormat::Q4_0;
-        let fmt = OffloadWeightFormat::Gguf(gfmt);
-        assert!(fmt.is_repacked_single_plane(), "{gfmt:?}");
-        let spec = ComponentSpec::from_format("w", fmt, rows, cols).unwrap();
-        assert_eq!(spec.arena_meta_expert_bytes, 0);
-        let raw = fill_pattern(spec.raw_expert_bytes, 0x37);
-        let mut qs = vec![0_u8; spec.arena_qs_expert_bytes];
-        let mut meta = Vec::new();
-        repack_expert_bytes(spec, &raw, 0, None, &mut qs, &mut meta).unwrap();
-        let (ref_qs, _) = ref_repack(gfmt, &raw, rows, cols);
-        assert_eq!(qs, ref_qs, "repacked single-plane {gfmt:?} must match repack_into_slices");
     }
 
     // Repacked split-plane (IQ1S, IQ1M, IQ2XXS, IQ4NL, MXFP4)
@@ -482,6 +468,12 @@ fn catch_2_component_pool_key_mixed_quant_and_topology_split() {
     assert!(use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::Q4K), 128, 256));
     assert!(use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 128, 256));
     assert!(use_fused_gate_up_arena(MoeArchKind::DeepSeek2, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 128, 256));
+    for arch in [MoeArchKind::Gemma4, MoeArchKind::DeepSeek2] {
+        let q4_0 = OffloadWeightFormat::Gguf(GgufFormat::Q4_0);
+        assert!(!use_fused_gate_up_arena(arch, q4_0, 3, 32));
+        assert!(use_fused_gate_up_arena(arch, q4_0, 3, 64));
+        assert!(use_fused_gate_up_arena(arch, q4_0, 2, 32));
+    }
     assert!(!use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 3, 32));
     assert!(!use_fused_gate_up_arena(MoeArchKind::DeepSeek2, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), 3, 32));
     assert!(!use_fused_gate_up_arena(MoeArchKind::Gemma4, OffloadWeightFormat::Gguf(GgufFormat::IQ4NL), 128, 256));
