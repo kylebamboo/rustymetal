@@ -406,6 +406,33 @@ fn gemma4_paged_router_accounts_effective_prefill_chunk() -> Result<()> {
         let loaded_auto_kv = bundle_auto.memory_bytes.saturating_sub(bundle_auto.model.weight_bytes() as u64);
         assert_eq!(loaded_auto_kv, pre_kv, "Auto pre-load estimate must equal loaded bundle KV bytes (chunk={chunk})");
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        use crate::json::Json;
+        use crate::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
+
+        let mut entry = ModelEntryConfig::from_serve("g4", Some(p_g4.clone()), ServeConfig {
+            paged_kv: true,
+            slots,
+            ctx_size: ctx,
+            prefill_chunk: 512,
+            ..Default::default()
+        });
+        entry.device = crate::Device::Gpu;
+        entry.exec_mode = crate::ExecMode::Fast;
+        let inventory = ModelByteInventory::from_path(&p_g4)?;
+        let key = Json::Object(current_tune_profile_key(&inventory, entry.serve.profile).json_fields()).to_json();
+        let identity = key.trim_end_matches('}');
+        let profile = tmp.join("tune_profile.json");
+        std::fs::write(&profile, format!(
+            r#"{{"schema_version":2,"entries":[{identity},"t1_thresholds":{{}},"serve_knobs":{{"prefill_chunk":2048}}}}]}}"#,
+        )).map_err(|e| Error::Io(e.to_string()))?;
+        let (untuned, _) = estimate_model_bytes(&entry, None)?;
+        let (reserved, tune) = estimate_model_bytes(&entry, Some(&profile))?;
+        assert_eq!(tune.serve_knobs.and_then(|knobs| knobs.prefill_chunk), Some(2048));
+        assert_eq!(reserved, untuned, "paged admission must ignore tuned prefill chunk");
+    }
     Ok(())
 }
 

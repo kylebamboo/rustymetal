@@ -62,8 +62,9 @@ pub(crate) fn estimate_model_bytes(
         0
     } else if cfg.serve.paged_kv {
         let rounded_ctx = cfg.serve.ctx_size.div_ceil(crate::kvcache::KV_BLOCK_SIZE).max(1) * crate::kvcache::KV_BLOCK_SIZE;
-        let mut kv_est = planned.kv_config;
-        kv_est.prefill_chunk = kv_est.prefill_chunk.or(Some(planned.prefill_chunk.max(1)));
+        // Paged serving ignores cached serve knobs, including the tuned prefill chunk.
+        let mut kv_est = cfg.serve.kv_config;
+        kv_est.prefill_chunk = kv_est.prefill_chunk.or(Some(cfg.serve.prefill_chunk.max(1)));
         match crate::serve::paged::estimate_path_paged_kv_bytes_checked(
             path,
             cfg.serve.ctx_size,
