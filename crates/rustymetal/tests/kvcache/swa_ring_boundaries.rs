@@ -202,7 +202,27 @@ fn wrapped_prefix_forks_keep_private_tails_and_rewind_to_exact_retention_floor()
         0,
         "wrapped stores use Copy-on-Write array sharing"
     );
-    assert_eq!(planes(&fork), baseline);
+    for layer in [0, 2] {
+        let (k, v) = fork.stores(layer).unwrap();
+        assert_eq!((k.shape()[2], v.shape()[2]), (ring, ring), "layer={layer}");
+        assert_eq!(
+            &(k.to_bits().unwrap(), v.to_bits().unwrap()),
+            &baseline[layer],
+            "physical ring contents at layer={layer}"
+        );
+    }
+    for layer in [1, 3] {
+        let (k, v) = fork.stores(layer).unwrap();
+        let (source_k, source_v) = source.stores(layer).unwrap();
+        for (plane, actual, expected) in [("K", k, source_k), ("V", v, source_v)] {
+            assert_eq!(actual.shape()[2], len, "layer={layer}, plane={plane}");
+            assert_eq!(
+                actual.to_bits().unwrap(),
+                expected.try_slice(2, 0, len).unwrap().to_bits().unwrap(),
+                "dense prefix contents at layer={layer}, plane={plane}"
+            );
+        }
+    }
     fork.shrink_to_fit().unwrap();
     assert_eq!(fork.stores(0).unwrap().0.shape()[2], ring);
     assert_eq!(fork.stores(1).unwrap().0.shape()[2], len);
