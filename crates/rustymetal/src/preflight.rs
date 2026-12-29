@@ -9,12 +9,12 @@
 
 use crate::{Error, Result};
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 pub mod autotune;
 pub mod extent;
+mod trace;
+
+pub use trace::{MemorySample, PeakMemTrace, PeakMemTracer};
 
 /// Verbatim note emitted on stderr when the peer-process scan is refused with `EPERM`.
 pub const EPERM_NOTE: &str = "preflight: note: peer-process memory scan unavailable (EPERM); check other GPU processes manually (e.g. llama-server, ollama)";
@@ -25,8 +25,6 @@ const GIB: u64 = 1 << 30;
 const APFS_PAGE_SIZE: usize = 16 * 1024;
 /// Minimum resident set size for a non-GPU-named process to be listed as a peer hog.
 const PEER_RSS_MIN: u64 = 1 << 30;
-/// Tracer sampling period (Addendum #1).
-const TRACE_INTERVAL_MS: u64 = 100;
 
 /// A peer process that could be holding Metal/unified memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -611,130 +609,6 @@ pub fn run_with_facts(need: &Need, facts: &Facts, skip: bool, preflight_only: bo
             eprint!("{}", render(&report));
             Err(Error::Unsupported(format!("preflight: REFUSED: {}", report.reasons.join("; "))))
         }
-    }
-}
-
-/// Result of [`PeakMemTracer`]: peaks over a run (Addendum #1).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PeakMemTrace {
-    pub peak_metal_alloc_bytes: u64,
-    pub peak_wired_bytes: u64,
-    pub min_avail_bytes: u64,
-    pub samples: u64,
-}
-
-impl PeakMemTrace {
-    /// One-line summary for `--trace-peak-mem`.
-    pub fn summary_line(&self) -> String {
-        format!(
-            "preflight: peak-mem trace: peak metal alloc {} GiB, peak wired {} GiB, min reclaimable {} GiB, {} samples",
-            gib(self.peak_metal_alloc_bytes),
-            gib(self.peak_wired_bytes),
-            gib(self.min_avail_bytes),
-            self.samples
-        )
-    }
-}
-
-fn sanitized(t: &PeakMemTrace) -> PeakMemTrace {
-    let mut out = t.clone();
-    if out.min_avail_bytes == u64::MAX {
-        out.min_avail_bytes = 0;
-    }
-    out
-}
-
-/// Background sampler of `vm_statistics()` + `MTLDevice currentAllocatedSize` every 100 ms.
-/// Clean stop/join on [`PeakMemTracer::finish`] or `Drop`. Thread spawn failure is fail-open
-/// (no samples); it never panics.
-pub struct PeakMemTracer {
-    shared: Arc<Mutex<PeakMemTrace>>,
-    stop: Option<mpsc::Sender<()>>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl PeakMemTracer {
-    /// Start sampling on a background thread.
-    pub fn start() -> Self {
-        Self::start_with_sample(|_| {})
-    }
-
-    pub(crate) fn start_with_sample(mut observe: impl FnMut(Option<u64>) + Send + 'static) -> Self {
-        let shared = Arc::new(Mutex::new(PeakMemTrace { min_avail_bytes: u64::MAX, ..PeakMemTrace::default() }));
-        let (tx, rx) = mpsc::channel::<()>();
-        let state = Arc::clone(&shared);
-        let handle = std::thread::Builder::new()
-            .name("preflight-peak-mem".to_string())
-            .spawn(move || {
-                let dev = kernels::metal::Device::system_default().ok();
-                let mut sample = |state: &Arc<Mutex<PeakMemTrace>>| {
-                    let metal = dev.as_ref().map_or(0, |d| d.current_allocated_size());
-                    let stats = kernels::metal::sys::vm_statistics();
-                    observe(stats.as_ref().map(|s| s.file_backed_bytes));
-                    if let Ok(mut t) = state.lock() {
-                        t.samples = t.samples.saturating_add(1);
-                        t.peak_metal_alloc_bytes = t.peak_metal_alloc_bytes.max(metal);
-                        if let Some(s) = stats {
-                            t.peak_wired_bytes = t.peak_wired_bytes.max(s.wired_bytes);
-                            t.min_avail_bytes = t.min_avail_bytes.min(s.available_bytes());
-                        }
-                    }
-                };
-                sample(&state);
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(TRACE_INTERVAL_MS)) {
-                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
-                        Err(RecvTimeoutError::Timeout) => sample(&state),
-                    }
-                }
-                sample(&state);
-            })
-            .ok();
-        PeakMemTracer { shared, stop: Some(tx), handle }
-    }
-
-    /// Current trace without stopping the sampler.
-    pub fn snapshot(&self) -> PeakMemTrace {
-        self.shared.lock().map(|t| sanitized(&t)).unwrap_or_default()
-    }
-
-    /// Take an immediate synchronous sample of `MTLDevice::currentAllocatedSize` and
-    /// `vm_statistics()` on the calling thread and fold it into the running peaks (capturing
-    /// short load/prefill spikes between 100 ms background ticks).
-    pub fn sample_now(&self) {
-        let metal = kernels::metal::Device::system_default()
-            .ok()
-            .map_or(0, |d| d.current_allocated_size());
-        let stats = kernels::metal::sys::vm_statistics();
-        if let Ok(mut t) = self.shared.lock() {
-            t.samples = t.samples.saturating_add(1);
-            t.peak_metal_alloc_bytes = t.peak_metal_alloc_bytes.max(metal);
-            if let Some(s) = stats {
-                t.peak_wired_bytes = t.peak_wired_bytes.max(s.wired_bytes);
-                t.min_avail_bytes = t.min_avail_bytes.min(s.available_bytes());
-            }
-        }
-    }
-
-    fn shutdown(&mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-
-    /// Stop sampling, join the thread and return the final trace.
-    pub fn finish(mut self) -> PeakMemTrace {
-        self.shutdown();
-        self.snapshot()
-    }
-}
-
-impl Drop for PeakMemTracer {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 

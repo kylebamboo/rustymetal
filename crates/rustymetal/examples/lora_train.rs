@@ -96,7 +96,7 @@ training, resume & optimiser options:
 preflight (peak-memory check before training):
   --skip-preflight                 Continue even if preflight refuses (prints the override line and guidance)
   --preflight-only                 Print the memory report and exit. Qwen4 also estimates the loaded model
-  --trace-peak-mem                 Sample Metal allocation + vm_stat every 100 ms; print a summary after first step
+  --trace-peak-mem                 Log live memory by training phase and print peak summaries
 
 adapter rank, targets & PEFT options:
   --rank R                         LoRA rank >= 1 (default: 8; 16 recommended)

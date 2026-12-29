@@ -140,13 +140,28 @@ fn lora_train_cli_split_resume_equals_contiguous_and_sidecar_policy() {
     assert_eq!(code, Some(1), "expected exit 1: {err}");
     assert!(err.contains(&format!("--resume: checkpoint in {split_s} requires --data <file>")), "got: {err}");
 
-    // Slice 2 with --trace-peak-mem verifies s == start_step prints trace line
+    // The resumed slice emits live phase records as well as the legacy peak summary.
     let (ok, _, err) = run_full(&[
         "lora-train", "--cpu", "--resume", split_s, "--max-steps-this-run", "2",
         "--trace-peak-mem", "--data", ds, "--out", split_s, ms,
     ]);
     assert!(ok, "split slice 2 failed: {err}");
     assert!(err.contains("preflight: peak-mem trace:"), "missing --trace-peak-mem on resumed slice: {err}");
+    let boundaries: Vec<&str> = err.lines().filter(|line| line.starts_with("lora memory: event=boundary")).collect();
+    let phase = |needle: &str| boundaries.iter().position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("missing {needle}: {err}"));
+    let first = phase("phase=micro_batch ");
+    assert!(boundaries[first].contains("step=2 micro_batch=1/2 token_width=3"), "{err}");
+    assert!(boundaries[first].contains("metal_bytes=- "), "CPU trace unexpectedly sampled Metal: {err}");
+    assert!(phase("phase=load ") < phase("phase=dataset_encoding "));
+    assert!(phase("phase=dataset_encoding ") < phase("phase=model_hash "));
+    assert!(phase("phase=model_hash ") < phase("phase=restore_checkpoint "));
+    assert!(phase("phase=restore_checkpoint ") < first);
+    assert!(first < phase("phase=micro_batch_done "));
+    assert!(phase("phase=micro_batch_done ") < phase("phase=optimizer_step "));
+    assert!(phase("phase=optimizer_step ") < phase("phase=optimizer_done "));
+    assert!(phase("phase=optimizer_done ") < phase("phase=checkpoint_save "));
+    assert!(phase("phase=checkpoint_save ") < phase("phase=checkpoint_saved "));
 
     // Byte-for-byte identical adapter_model.safetensors & optimizer_state.safetensors!
     assert_eq!(
@@ -180,6 +195,25 @@ fn lora_train_cli_split_resume_equals_contiguous_and_sidecar_policy() {
     assert!(split_out.join(CONFIG_FILE).is_file());
     assert!(!split_out.join(OPTIMIZER_STATE_FILE).exists(), "stale optimizer_state.safetensors was not unlinked");
     assert!(!split_out.join(TRAINER_STATE_FILE).exists(), "stale trainer_state.json was not unlinked");
+}
+
+#[test]
+fn lora_train_trace_reports_setup_failure_before_first_update() {
+    let root = TmpPath::dir("lora-train-trace-failure", "root");
+    let model_dir = root.join("model");
+    write_tiny_model(&model_dir);
+    let data = root.join("missing.jsonl");
+    let out = root.join("adapter");
+    let (code, _, err) = run_code(&[
+        "lora-train", "--cpu", "--raw", "--targets", "attn", "--trace-peak-mem",
+        "--data", data.to_str().unwrap(), "--out", out.to_str().unwrap(), model_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(1), "expected dataset error: {err}");
+    let last = err.lines().rfind(|line| line.starts_with("lora memory:"));
+    assert!(last.is_some_and(|line| line.contains("phase=dataset_encoding ")), "{err}");
+    assert!(err.contains(data.to_str().unwrap()), "{err}");
+    assert!(!err.contains("preflight: peak-mem trace:"), "{err}");
+    assert!(!out.exists(), "dataset failure wrote a checkpoint");
 }
 
 #[test]

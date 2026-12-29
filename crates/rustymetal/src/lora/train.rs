@@ -122,6 +122,14 @@ pub(crate) fn scalar_value(a: &Array) -> Result<f32> {
     a.to_vec()?.first().copied().ok_or_else(|| Error::Internal("empty scalar".into()))
 }
 
+/// Boundaries of the evaluated micro-batches and optimizer update in an accumulated step.
+pub enum AccumulationEvent {
+    MicroBatchStart(usize),
+    MicroBatchEnd(usize),
+    OptimizerStart,
+    OptimizerEnd,
+}
+
 impl LoraTrainer {
     /// AdamW state for `model`'s adapter (including any `modules_to_save` f32 masters).
     pub fn new(model: &LlamaModel, lr: f32, weight_decay: f32) -> Result<LoraTrainer> {
@@ -497,9 +505,29 @@ impl LoraTrainer {
     /// [`LoraTrainer::apply`]. On any error the accumulation is discarded and the optimizer
     /// and adapter are unchanged.
     pub fn step_accum(&mut self, model: &mut LlamaModel, batches: &[Batch]) -> Result<StepStats> {
+        self.step_accum_with_observer(model, batches, |_| {})
+    }
+
+    /// Run [`Self::step_accum`] with an observer. End events follow successful evaluation.
+    pub fn step_accum_with_observer(
+        &mut self,
+        model: &mut LlamaModel,
+        batches: &[Batch],
+        mut observe: impl FnMut(AccumulationEvent),
+    ) -> Result<StepStats> {
         self.no_pending()?;
         if batches.is_empty() { return Err(Error::InvalidArgument("no micro-batches".into())); }
-        let r = batches.iter().try_for_each(|b| self.accumulate(model, b)).and_then(|()| self.apply(model));
+        let r = (|| {
+            for (idx, batch) in batches.iter().enumerate() {
+                observe(AccumulationEvent::MicroBatchStart(idx));
+                self.accumulate(model, batch)?;
+                observe(AccumulationEvent::MicroBatchEnd(idx));
+            }
+            observe(AccumulationEvent::OptimizerStart);
+            let stats = self.apply(model)?;
+            observe(AccumulationEvent::OptimizerEnd);
+            Ok(stats)
+        })();
         if r.is_err() { self.accum = None; }
         r
     }
