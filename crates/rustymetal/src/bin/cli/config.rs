@@ -236,8 +236,9 @@ pub fn resolve_with(
     env: &EnvOverrides,
     cli: &CliOverrides,
 ) -> Result<ResolvedConfig, String> {
-    let env_port = match env.port.as_deref() {
-        Some(raw) => {
+    let override_port = match (cli.port, env.port.as_deref()) {
+        (Some(port), _) => Some(port),
+        (None, Some(raw)) => {
             let p = raw
                 .parse::<u16>()
                 .ok()
@@ -245,7 +246,7 @@ pub fn resolve_with(
                 .ok_or_else(|| format!("config: invalid RUSTYMETAL_PORT {raw:?} (expected 1..=65535)"))?;
             Some(p)
         }
-        None => None,
+        (None, None) => None,
     };
     let host = cli
         .host
@@ -253,9 +254,7 @@ pub fn resolve_with(
         .or_else(|| env.host.clone())
         .or_else(|| file.and_then(|f| f.host.clone()))
         .unwrap_or_else(|| DEFAULT_HOST.to_string());
-    let port = cli
-        .port
-        .or(env_port)
+    let port = override_port
         .or_else(|| file.and_then(|f| f.port))
         .unwrap_or(DEFAULT_PORT);
     let models_dir = cli
@@ -282,6 +281,22 @@ pub fn resolve_with(
         default_model,
         api_key,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_cli_port_skips_invalid_environment_port() {
+    let file = ConfigFile { port: Some(8888), ..ConfigFile::default() };
+    let cli = CliOverrides { port: Some(9090), ..CliOverrides::default() };
+    for invalid in ["bad", "0", "65536"] {
+        let env = EnvOverrides { port: Some(invalid.into()), ..EnvOverrides::default() };
+        let resolved = resolve_with(Some(&file), &env, &cli).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(resolved.port, 9090);
+        assert_eq!(
+            resolve_with(Some(&file), &env, &CliOverrides::default()).err(),
+            Some(format!("config: invalid RUSTYMETAL_PORT {invalid:?} (expected 1..=65535)")),
+        );
+    }
 }
 
 /// Load `config.json` and resolve with process env + CLI overrides.

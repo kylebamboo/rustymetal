@@ -38,9 +38,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut models_config_path: Option<String> = None;
     let mut memory_budget: Option<u64> = None;
     let mut prefill_time_budget_ms: Option<u64> = None;
-    let mut host_set = false;
-    let mut port_set = false;
-    let mut metrics_set = false;
+    let (mut host_set, mut port_set, mut metrics_set) = (false, false, false);
     let mut cvecs: Vec<(String, f32)> = Vec::new();
     let mut cvec_range: Option<(usize, usize)> = None;
     let mut attn: Option<AttnImpl> = None;
@@ -63,7 +61,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut tq4_protect_explicit = false;
     let mut kv_sparse_delta: Option<rustymetal::kvcache::DyadicDeltaMode> = None;
     let (mut img_min, mut img_max): (Option<usize>, Option<usize>) = (None, None);
-    // Flag names as given (without `=value`), so router modes can refuse what they do not apply.
+    // Keep flag names without values for router validation.
     let mut seen_flags: Vec<String> = Vec::new();
 
     let mut args = raw_args.into_iter().peekable();
@@ -366,7 +364,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     }
 
-    if cfg.api_key.is_none() {
+    let api_key_cli_set = cfg.api_key.is_some();
+    if !api_key_cli_set {
         cfg.api_key = cli::resolve_api_key(None, std::env::var("RUSTYMETAL_API_KEY").ok());
     }
 
@@ -405,7 +404,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if port_set {
             loaded.router.port = cfg.port;
         }
-        if cfg.api_key.is_some() {
+        if api_key_cli_set || loaded.router.api_key.is_none() {
             loaded.router.api_key = cfg.api_key;
         }
         if metrics_set {

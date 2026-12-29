@@ -121,90 +121,61 @@ fn cli_help_and_version_invariants_for_s3_subcommands() {
 }
 
 #[test]
-fn cli_serve_api_key_env_fallback_and_cli_precedence_e2e() {
+fn cli_serve_router_api_key_precedence_e2e() {
+    struct RouterChild(std::process::Child);
+
+    impl Drop for RouterChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let td = TempDir::new("serve-env");
     let cfg_path = td.0.join("models.json");
     let dummy_path = td.0.join("placeholder.gguf");
     fs::write(&dummy_path, b"not-loaded").unwrap();
-    fs::write(
-        &cfg_path,
-        format!(
-            r#"{{"models":[{{"alias":"lazy-demo","path":{},"preload":false}}]}}"#,
-            Json::String(dummy_path.display().to_string()).to_json()
-        ),
-    )
-    .unwrap();
-
-    // Case 1: RUSTYMETAL_API_KEY fallback activates auth when --api-key is omitted.
-    let port1 = pick_free_port();
-    let mut c1 = Command::new(bin())
-        .args([
-            "serve",
-            "--models-config",
-            cfg_path.to_str().unwrap(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port1.to_string(),
-        ])
-        .env("RUSTYMETAL_API_KEY", "env-secret-key")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    let dummy_json = Json::String(dummy_path.display().to_string()).to_json();
+    for (cli, file, env, winner) in [
+        (None, None, "env-key", Some("env-key")),
+        (None, Some("router-key"), "env-key", Some("router-key")),
+        (Some("cli-key"), Some("router-key"), "env-key", Some("cli-key")),
+        (Some("cli-key"), None, "env-key", Some("cli-key")),
+        (None, None, "", None),
+    ] {
+        let key_field = file.map_or(String::new(), |key| {
+            format!(r#","api_key":{}"#, Json::String(key.to_owned()).to_json())
+        });
+        fs::write(
+            &cfg_path,
+            format!(r#"{{"memory_budget":"1G","models":[{{"path":{dummy_json},"preload":false}}]{key_field}}}"#),
+        )
         .unwrap();
-    assert_eq!(wait_for_http(port1, None), 401);
-    assert_eq!(http_get_status(port1, "/v1/models", Some("wrong")), Some(401));
-    assert_eq!(http_get_status(port1, "/v1/models", Some("env-secret-key")), Some(200));
-    let _ = c1.kill();
-    let _ = c1.wait();
 
-    // Case 2: CLI --api-key overrides RUSTYMETAL_API_KEY.
-    let port2 = pick_free_port();
-    let mut c2 = Command::new(bin())
-        .args([
-            "serve",
-            "--models-config",
-            cfg_path.to_str().unwrap(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port2.to_string(),
-            "--api-key",
-            "cli-secret-key",
-        ])
-        .env("RUSTYMETAL_API_KEY", "env-secret-key")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    assert_eq!(wait_for_http(port2, Some("env-secret-key")), 401);
-    assert_eq!(http_get_status(port2, "/v1/models", Some("cli-secret-key")), Some(200));
-    let _ = c2.kill();
-    let _ = c2.wait();
+        let port = pick_free_port();
+        let mut command = Command::new(bin());
+        command.args(["serve", "--models-config", cfg_path.to_str().unwrap(), "--port", &port.to_string()]);
+        if let Some(key) = cli {
+            command.args(["--api-key", key]);
+        }
+        let _child = RouterChild(
+            command.env("RUSTYMETAL_API_KEY", env)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
 
-    // Case 3: Empty RUSTYMETAL_API_KEY="" is ignored (no auth required).
-    let port3 = pick_free_port();
-    let mut c3 = Command::new(bin())
-        .args([
-            "serve",
-            "--models-config",
-            cfg_path.to_str().unwrap(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port3.to_string(),
-        ])
-        .env("RUSTYMETAL_API_KEY", "")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    assert_eq!(wait_for_http(port3, None), 200);
-    let _ = c3.kill();
-    let _ = c3.wait();
+        let anonymous = if winner.is_some() { 401 } else { 200 };
+        assert_eq!(wait_for_http(port, None), anonymous, "expected winner {winner:?}");
+        if let Some(winner) = winner {
+            for key in ["cli-key", "router-key", "env-key", "wrong"] {
+                let status = if key == winner { 200 } else { 401 };
+                assert_eq!(http_get_status(port, "/v1/models", Some(key)), Some(status), "key {key:?}, winner {winner:?}");
+            }
+        }
+    }
 }
 
 #[test]

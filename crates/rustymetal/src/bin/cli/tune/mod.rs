@@ -59,6 +59,7 @@ const USAGE: &str = "usage: tune --model <PATH|NAME> [OPTIONS]";
 pub const TUNE_EXACT_REFUSAL: &str = "tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)";
 pub const TUNE_DUP_MODEL_REFUSAL: &str = "tune: duplicate model (pass either positional <model> or a single -m/--model)";
 const RECALIBRATE_LEGACY_REFUSAL: &str = "tune: --recalibrate cannot be combined with legacy hill-climber options";
+const RECALIBRATE_BYPASS_REFUSAL: &str = "tune: --recalibrate cannot be combined with --no-tune-profile/--no-autotune";
 const LONG_CTX_REFUSAL: &str = "tune: --long-ctx requires more than 2560 prompt tokens after --steps and 8 reserved tokens";
 pub const NO_TUNE_PROFILE_NOTE: &str = "tune: ignoring existing tune_profile.json; seeding from static T1 defaults";
 
@@ -82,6 +83,7 @@ options:
   --no-tune-profile, --no-autotune  Skip checkpoint calibration and cache I/O, or seed dry runs
                                    and the legacy hill-climber from static T1 defaults
   --recalibrate              Refresh the checkpoint profile even when the cache has a valid entry
+                            (incompatible with --no-tune-profile / --no-autotune)
   --exact, --t2              Refused (exit 2): Tier T2 schedule is fixed and cannot be tuned
   --cpu                      Refused (exit 2): CPU mode implies --exact (Tier T2 schedule is fixed)
   --dry-run                  Print resolved closed search space & roofline seed without running GPU probes
@@ -462,6 +464,9 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
         }
     }
     if cfg.exact || cfg.cpu { return Err(TUNE_EXACT_REFUSAL.into()); }
+    if cfg.recalibrate && cfg.no_tune_profile {
+        return Err(RECALIBRATE_BYPASS_REFUSAL.into());
+    }
     if cfg.recalibrate && cfg.legacy_search {
         return Err(RECALIBRATE_LEGACY_REFUSAL.into());
     }
@@ -472,6 +477,18 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
         return Err(LONG_CTX_REFUSAL.into());
     }
     Ok(cfg)
+}
+
+#[cfg(test)]
+#[test]
+fn recalibrate_and_bypass_are_individually_valid() {
+    let parse = |flag: &str| parse_args(&[flag.to_owned()]).unwrap_or_else(|err| panic!("{err}"));
+    let recalibrate = parse("--recalibrate");
+    assert!(recalibrate.recalibrate && !recalibrate.no_tune_profile);
+    for flag in ["--no-tune-profile", "--no-autotune"] {
+        let bypass = parse(flag);
+        assert!(bypass.no_tune_profile && !bypass.recalibrate);
+    }
 }
 
 pub(crate) fn apply_no_tune_profile(no_tune_profile: bool) -> Option<&'static str> {

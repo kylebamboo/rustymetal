@@ -73,7 +73,7 @@ impl YieldController {
         if meta.is_dir() {
             std::fs::read_dir(path).ok().is_some_and(|mut it| it.next().is_some())
         } else {
-            true
+            meta.is_file()
         }
     }
 
@@ -103,4 +103,15 @@ pub fn check_step_boundary(completed_steps: usize, on_step: &mut dyn FnMut(usize
 /// Pinned yield log line: `[yield] step={s}/{total} yielded cleanly on {path}`.
 pub fn format_yield_log(completed_steps: usize, total_steps: usize, path: &Path) -> String {
     format!("[yield] step={completed_steps}/{total_steps} yielded cleanly on {}", path.display())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn device_node_does_not_signal_yield() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let path = Path::new("/dev/null");
+    let meta = std::fs::metadata(path).unwrap_or_else(|err| panic!("{err}"));
+    assert!(meta.file_type().is_char_device());
+    assert!(!YieldController::path_signals_yield(path));
 }

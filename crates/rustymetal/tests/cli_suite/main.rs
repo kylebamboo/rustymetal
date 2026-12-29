@@ -23,6 +23,7 @@ mod cli {
 
 mod bench_matrix_auto;
 mod checkpoint_cli;
+mod cli_config_precedence;
 mod cli_matrix;
 mod cli_tune_daemon_share_boundaries;
 mod consumer_s1;

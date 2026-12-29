@@ -443,20 +443,24 @@ pub fn run_cli(args: Vec<String>) {
     let mut extra_args = Vec::new();
     let mut i = 1;
     while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = arg.split_once('=').map_or((arg, None), |(flag, value)| (flag, Some(value)));
         let next = |idx: &mut usize| -> String {
-            *idx += 1;
-            args.get(*idx).cloned().unwrap_or_else(|| usage(LAUNCH_USAGE))
+            inline.map(str::to_owned).unwrap_or_else(|| {
+                *idx += 1;
+                args.get(*idx).cloned().unwrap_or_else(|| usage(LAUNCH_USAGE))
+            })
         };
-        match args[i].as_str() {
-            "-h" | "--help" => { println!("{LAUNCH_HELP}"); return; }
-            "--" => { extra_args.extend(args[i + 1..].iter().cloned()); break; }
+        match flag {
+            "-h" | "--help" if inline.is_none() => { println!("{LAUNCH_HELP}"); return; }
+            "--" if inline.is_none() => { extra_args.extend(args[i + 1..].iter().cloned()); break; }
             "--host" => host = Some(next(&mut i)),
             "-p" | "--port" => port = Some(next(&mut i).parse::<u16>().ok().filter(|&p| p > 0).unwrap_or_else(|| usage(LAUNCH_USAGE))),
             "-m" | "--model" => model = Some(next(&mut i)),
             "--api-key" => api_key = Some(next(&mut i)),
             "--config-dir" => cfg_dir_ov = Some(PathBuf::from(next(&mut i))),
-            "--dry-run" => dry_run = true,
-            "--json" => as_json = true,
+            "--dry-run" if inline.is_none() => dry_run = true,
+            "--json" if inline.is_none() => as_json = true,
             _ => usage(LAUNCH_USAGE),
         }
         i += 1;

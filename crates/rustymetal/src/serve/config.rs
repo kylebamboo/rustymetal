@@ -106,6 +106,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
 
     let mut base = ModelEntryConfig::from_serve("", None, ServeConfig::default());
     let mut base_tq4_protect = false;
+    let (mut default_cpu, mut default_exact) = (None, None);
     if let Some(defs) = root.get("defaults").filter(|v| !v.is_null()) {
         if defs.get("mmproj").is_some_and(|v| !v.is_null()) {
             return Err(Error::InvalidArgument("\"mmproj\" is a per-model field: set it on each model, not under \"defaults\"".into()));
@@ -116,7 +117,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         if defs.get("fuse_adapter").is_some_and(|v| !v.is_null()) {
             return Err(Error::InvalidArgument("\"fuse_adapter\" is a per-model field: set it on each model, not under \"defaults\"".into()));
         }
-        apply_model_fields(&mut base, defs, &mut base_tq4_protect)?;
+        (default_cpu, default_exact) = apply_model_fields(&mut base, defs, &mut base_tq4_protect)?;
     }
 
     let arr = root
@@ -135,7 +136,16 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         let mut entry = base.clone();
         let mut own_tq4_protect = false;
         let own_spill_dir = item.get("kv_spill_dir").is_some_and(|v| !v.is_null());
-        apply_model_fields(&mut entry, item, &mut own_tq4_protect)?;
+        let (cpu, exact) = apply_model_fields(&mut entry, item, &mut own_tq4_protect)?;
+        let cpu = cpu.or(default_cpu).unwrap_or(false);
+        let exact = exact.or(default_exact);
+        if cpu && exact == Some(false) {
+            return Err(Error::InvalidArgument(
+                "cpu execution requires exact mode (cannot combine cpu: true with exact: false)".into(),
+            ));
+        }
+        entry.device = if cpu { Device::Cpu } else { Device::Gpu };
+        entry.exec_mode = if cpu || exact == Some(true) { ExecMode::Exact } else { ExecMode::Fast };
         let sparse = entry.serve.kv_config.dyadic_sparse.is_some();
         if !sparse && !entry.serve.kv_config.quant.is_some_and(|q| q.is_tq4()) {
             let bad_default = base_tq4_protect && !base.serve.kv_config.quant.is_some_and(|q| q.is_tq4());
@@ -426,7 +436,9 @@ fn default_alias_from_path(path: &Path) -> String {
     }
 }
 
-fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_explicit: &mut bool) -> Result<()> {
+fn apply_model_fields(
+    entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_explicit: &mut bool,
+) -> Result<(Option<bool>, Option<bool>)> {
     if let Some(v) = opt_usize(obj, "slots")? {
         entry.serve.slots = v;
         entry.serve.explicit_tune_overrides.insert(ExplicitServeOverrides::SLOTS);
@@ -612,9 +624,7 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
             _ => return Err(Error::InvalidArgument(format!("invalid matmul {v:?}"))),
         };
     }
-    if let Some(v) = opt_bool(obj, "exact")? {
-        entry.exec_mode = if v { ExecMode::Exact } else { ExecMode::Fast };
-    }
+    let exact = opt_bool(obj, "exact")?;
     if let Some(v) = opt_bool(obj, "no_tune_profile")? {
         entry.serve.no_tune_profile = v;
     }
@@ -624,12 +634,7 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     if let Some(v) = opt_bool(obj, "recalibrate")? {
         entry.serve.recalibrate = v;
     }
-    if let Some(v) = opt_bool(obj, "cpu")?
-        && v
-    {
-        entry.device = Device::Cpu;
-        entry.exec_mode = ExecMode::Exact;
-    }
+    let cpu = opt_bool(obj, "cpu")?;
     if let Some(v) = opt_bool(obj, "f32_residual")? {
         entry.f32_residual = v;
     }
@@ -704,11 +709,28 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     if let Some(v) = obj.get("wsp_mtp_scale").filter(|v| !v.is_null()) {
         entry.wsp_scales.mtp_scale = Some(parse_wsp_scale_json(v, "wsp-mtp-scale")?);
     }
-    Ok(())
+    Ok((cpu, exact))
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn router_merges_cpu_and_exact_before_normalization() {
+    for (defaults, model, device, mode) in [
+        ("{}", "", Device::Gpu, ExecMode::Fast),
+        (r#"{"cpu":true}"#, "", Device::Cpu, ExecMode::Exact),
+        (r#"{"cpu":true}"#, r#","cpu":false"#, Device::Gpu, ExecMode::Fast),
+        (r#"{"cpu":true,"exact":true}"#, r#","cpu":false"#, Device::Gpu, ExecMode::Exact),
+        (r#"{"cpu":true,"exact":true}"#, r#","cpu":false,"exact":false"#, Device::Gpu, ExecMode::Fast),
+        (r#"{"cpu":true,"exact":false}"#, r#","exact":true"#, Device::Cpu, ExecMode::Exact),
+    ] {
+        let json = format!(r#"{{"defaults":{defaults},"models":[{{"path":"demo.gguf"{model}}}]}}"#);
+        let cfg = parse_router_config_json(&json).unwrap_or_else(|err| panic!("{json}: {err}"));
+        assert_eq!((cfg.models[0].device, cfg.models[0].exec_mode), (device, mode), "{json}");
+    }
+}
 
 impl super::ServeConfig {
     pub(super) fn build_chat_render(
