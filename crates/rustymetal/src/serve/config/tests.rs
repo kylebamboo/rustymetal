@@ -574,7 +574,7 @@ fn paged_kv_models_config_matrix() {
             {"alias": "dense", "path": "/m/a.gguf"},
             {"alias": "tq4", "path": "/m/b.gguf", "kv_quant": "tq4", "kv_tq4_protect_boundaries": false},
             {"alias": "k8v4", "path": "/m/c.gguf", "kv_quant": "tq-k8v4"},
-            {"alias": "cpu_m", "path": "/m/d.gguf", "exact": false, "cpu": true},
+            {"alias": "cpu_m", "path": "/m/d.gguf", "cpu": true},
             {"alias": "off", "path": "/m/e.gguf", "paged_kv": false, "exact": false}
         ]
     }"#).unwrap();
@@ -585,8 +585,12 @@ fn paged_kv_models_config_matrix() {
     assert!(ok.models[1].serve.explicit_tune_overrides.contains(ExplicitServeOverrides::TQ4_BOUNDARIES));
     assert_eq!(ok.models[2].serve.kv_config.quant, Some(crate::kvcache::KvQuant::TqK8V4));
     assert!(ok.models[3].serve.paged_kv);
-    assert_eq!(ok.models[3].device, Device::Cpu);
+    assert_eq!((ok.models[3].device, ok.models[3].exec_mode), (Device::Cpu, ExecMode::Exact));
     assert!(!ok.models[4].serve.paged_kv);
+
+    let cpu_ok = parse_router_config_json(r#"{"models":[{"path":"/m/d.gguf","paged_kv":true,"cpu":true}]}"#).unwrap();
+    assert!(cpu_ok.models[0].serve.paged_kv);
+    assert_eq!((cpu_ok.models[0].device, cpu_ok.models[0].exec_mode), (Device::Cpu, ExecMode::Exact));
 
     // Fast-tier default GPU `paged_kv: true` without `exact: true` is accepted.
     let fast_ok = parse_router_config_json(r#"{"models":[{"path":"/m/a.gguf","paged_kv":true}]}"#).unwrap();
@@ -623,6 +627,10 @@ fn paged_kv_models_config_matrix() {
 
     // Every incompatible models.json combination fails closed with its pinned refusal string.
     for (raw, want) in [
+        (
+            r#"{"models":[{"path":"/m/d.gguf","paged_kv":true,"exact":false,"cpu":true}]}"#,
+            "cpu execution requires exact mode (cannot combine cpu: true with exact: false)",
+        ),
         (
             r#"{"models":[{"path":"/m/a.gguf","paged_kv":true,"exact":true,"kv_quant":"q8"}]}"#,
             "--paged-kv supports only --kv-quant none, tq4, tq-k8v4, tq-k4v2, or tq-k3v2",
