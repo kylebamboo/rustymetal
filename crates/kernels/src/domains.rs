@@ -57,6 +57,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("flash_decode_sealed_tq4_t1.metal", include_str!("msl/fast/flash_decode_sealed_tq4_t1.metal")),
     ("flash_prefill_tq4_t1.metal", include_str!("msl/fast/flash_prefill_tq4_t1.metal")),
     ("flash_decode_dyadic_tq4_t1.metal", include_str!("msl/fast/flash_decode_dyadic_tq4_t1.metal")),
+    ("dyadic_sub16_t1.metal", include_str!("msl/fast/dyadic_sub16_t1.metal")),
     ("paged_dyadic_route_t1.metal", include_str!("msl/fast/paged_dyadic_route_t1.metal")),
     ("flash_decode_paged_sealed_tq4_t1.metal", include_str!("msl/fast/flash_decode_paged_sealed_tq4_t1.metal")),
     ("flash_decode_tq4_t1.metal", include_str!("msl/fast/flash_decode_tq4_t1.metal")),
@@ -384,7 +385,7 @@ impl Domain {
             Domain::FastTq4 => (&[], &["flash_decode_tq4_t1.metal"]),
             Domain::SealedTq4Fast => (
                 &[],
-                &["flash_decode_sealed_tq4_t1.metal", "flash_prefill_tq4_t1.metal", "flash_decode_dyadic_tq4_t1.metal", "paged_dyadic_route_t1.metal", "flash_decode_paged_sealed_tq4_t1.metal"],
+                &["flash_decode_sealed_tq4_t1.metal", "flash_prefill_tq4_t1.metal", "flash_decode_dyadic_tq4_t1.metal", "dyadic_sub16_t1.metal", "paged_dyadic_route_t1.metal", "flash_decode_paged_sealed_tq4_t1.metal"],
             ),
             Domain::FastGdp => (&[], &["gdp_t1.metal"]),
             Domain::FastM5Tensor => (

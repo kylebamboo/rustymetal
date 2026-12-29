@@ -318,7 +318,9 @@ fn dyadic_summary_variance_is_clamped_before_softmax() -> Result<()> {
     let mut q = [0.0; 64];
     q[0] = 16.0;
     for cap in [0.0_f32, 0.5, 8.0] {
-        let config = DyadicSparseConfig::new(0).try_with_delta_max(cap)?;
+        let config = DyadicSparseConfig::new(0)
+            .with_delta_mode(DyadicDeltaMode::DiagClamped)
+            .try_with_delta_max(cap)?;
         let mut state = DyadicLayerState::try_new(config, 0, 1, DyadicRope::try_new(64, vec![], false)?)?;
         let got = state.try_decode(k, v, (n - 1) as u32, &q)?;
         let w = SEAL_ROWS as f32 * cap.exp();

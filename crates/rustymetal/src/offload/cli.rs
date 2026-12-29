@@ -14,7 +14,10 @@ pub use kv_load::{
 };
 
 use super::{OffloadMode, OffloadOptions};
-use crate::kvcache::{DyadicDeltaMode, DyadicSparseConfig, KvCacheConfig, KvQuant, KvUse, check_memory};
+use crate::kvcache::{
+    DyadicDeltaMode, DyadicRouterMode, DyadicSparseConfig, KvCacheConfig, KvQuant, KvUse,
+    check_memory,
+};
 use crate::nn::{KvCache, LlamaModel};
 use crate::{AttnImpl, Result};
 use std::path::PathBuf;
@@ -27,6 +30,7 @@ pub const KV_HELP_FLAGS: &str = "\
 
 pub const ERR_KV_SPARSE_TOP_K: &str = "--kv-sparse-top-k must be >= 1";
 pub const ERR_KV_SPARSE_DELTA: &str = "--kv-sparse-delta: expected off, diag, or phase-smooth";
+pub const ERR_KV_SPARSE_ROUTER: &str = "--kv-sparse-router: expected sub16, sub16-g4, or simhash";
 pub const ERR_KV_SPARSE_DELTA_REQUIRES_TOP_K: &str = "--kv-sparse-delta requires --kv-sparse-top-k";
 pub const ERR_KV_SPARSE_EMBEDDINGS: &str = "--embeddings cannot be combined with --kv-sparse-top-k";
 
@@ -43,6 +47,25 @@ pub fn parse_kv_sparse_delta(value: &str) -> core::result::Result<DyadicDeltaMod
         "diag" => Ok(DyadicDeltaMode::DiagClamped),
         "phase-smooth" => Ok(DyadicDeltaMode::PhaseSmooth),
         _ => Err(ERR_KV_SPARSE_DELTA),
+    }
+}
+
+/// Parse the sealed KV sparse router mode (`sub16|sub16-g4|simhash`).
+pub fn parse_kv_sparse_router(value: &str) -> core::result::Result<DyadicRouterMode, &'static str> {
+    match value {
+        "sub16" => Ok(DyadicRouterMode::Sub16),
+        "sub16-g4" => Ok(DyadicRouterMode::Sub16Group4),
+        "simhash" => Ok(DyadicRouterMode::SimHash),
+        _ => Err(ERR_KV_SPARSE_ROUTER),
+    }
+}
+
+/// Canonical CLI name for a sealed KV sparse router mode.
+pub const fn kv_sparse_router_name(mode: DyadicRouterMode) -> &'static str {
+    match mode {
+        DyadicRouterMode::Sub16 => "sub16",
+        DyadicRouterMode::Sub16Group4 => "sub16-g4",
+        DyadicRouterMode::SimHash => "simhash",
     }
 }
 

@@ -108,7 +108,7 @@ impl KvCache {
                 }
             };
             let rows = Rows::new(state, k, v, self.len(), Device::Gpu)?;
-            state.sync(&rows, blocks, false)?;
+            state.sync_gpu(&rows, blocks)?;
             total_blocks += blocks;
         }
         Ok(total_blocks)

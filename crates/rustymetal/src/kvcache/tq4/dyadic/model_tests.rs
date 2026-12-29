@@ -266,7 +266,7 @@ fn dyadic_model_reuses_donor_moments_until_seal_or_reset() -> Result<()> {
         let y = c.attend_dyadic_shared(1, layer, &q, &q, (&planes.0, &planes.1), 1.0, m.attn_impl, true)?;
         let Some((_, inputs)) = y.pending() else { panic!("expected a pending sparse output") };
         assert_eq!(inputs.len(), metal_ops::INPUT_COUNT);
-        assert!(Arc::ptr_eq(&inputs[metal_ops::INPUT_COUNT - 1].0, &first.0));
+        assert!(Arc::ptr_eq(&inputs[metal_ops::INPUT_COUNT - 2].0, &first.0));
         let block_layout = layout.get_or_insert_with(|| inputs[12].clone());
         assert!(Arc::ptr_eq(&inputs[12].0, &block_layout.0));
         let (route, sketches) = routes(&c, layer)?;
@@ -426,7 +426,12 @@ fn dyadic_cross_simdgroup_nonfinite_canonicalizes_entire_row() -> Result<()> {
 #[test]
 fn dyadic_model_clears_pending_routes_and_counts_unique_gpu_bytes() -> Result<()> {
     let m = model(ArchId::Gemma4, Dtype::F32, Device::Gpu)?;
-    let c = warm(&m, config(), &[7; SINK_ROWS + SEAL_ROWS])?;
+    let sim_cfg = KvCacheConfig {
+        quant: Some(KvQuant::TqK4V2),
+        dyadic_sparse: Some(DyadicSparseConfig::new(8).with_router_mode(DyadicRouterMode::SimHash)),
+        ..Default::default()
+    };
+    let c = warm(&m, sim_cfg, &[7; SINK_ROWS + SEAL_ROWS])?;
     let (q, kv) = (
         Array::from_slice(&[0.0; 4 * 64], &[1, 4, 1, 64], Device::Gpu)?,
         Array::from_slice(&[0.0; 2 * 64], &[1, 2, 1, 64], Device::Gpu)?,
@@ -460,11 +465,22 @@ fn dyadic_model_clears_pending_routes_and_counts_unique_gpu_bytes() -> Result<()
     shared.eval()?;
     let (share, sketches) = d.routing_arrays(1, 2).ok_or_else(|| Error::Internal("missing shared route".into()))?;
     let mut seen = HashSet::new();
-    let expected = [route, share, sketches, inputs[11].clone(), inputs[12].clone(), inputs[14].clone()].into_iter()
-        .filter_map(|a| a.storage()).map(|s| s.buffer().len()).sum::<usize>();
+    let expected = [
+        route,
+        share,
+        sketches,
+        inputs[11].clone(),
+        inputs[12].clone(),
+        inputs[14].clone(),
+        inputs[15].clone(),
+    ]
+    .into_iter()
+    .filter_map(|a| a.storage())
+    .map(|s| s.buffer().len())
+    .sum::<usize>();
     assert!(expected > 0);
     assert_eq!(d.add_unique_bytes(&mut seen), expected);
-    assert_eq!(seen.len(), 6);
+    assert_eq!(seen.len(), 7);
     assert_eq!(d.add_unique_bytes(&mut seen), 0);
     let dense = warm(&m, KvCacheConfig { dyadic_sparse: None, ..config() }, &[7; SINK_ROWS + SEAL_ROWS])?;
     assert_eq!(c.bytes(), dense.bytes() + expected);

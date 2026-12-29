@@ -149,12 +149,24 @@ pub(super) fn paged_sealed_kernel_names() -> impl Iterator<Item = String> {
 }
 
 pub(super) fn contiguous_dyadic_kernel_names() -> impl Iterator<Item = String> {
-    FLASH_DECODE_D.into_iter().flat_map(|d| {
-        ["f32", "f16", "bf16"].map(|dt| format!("t1_tq4_dyadic_route_d{d}_{dt}"))
-            .into_iter()
-            .chain(["f16", "bf16"].map(|dt| format!("t1_tq4_dyadic_block_moments_d{d}_{dt}")))
-            .chain(["f16", "bf16", "f32_kvf16", "f32_kvbf16"].map(|dt| format!("t1_tq4_dyadic_attend_d{d}_{dt}")))
-    })
+    FLASH_DECODE_D
+        .into_iter()
+        .flat_map(|d| {
+            ["f32", "f16", "bf16"]
+                .map(|dt| format!("t1_tq4_dyadic_route_d{d}_{dt}"))
+                .into_iter()
+                .chain(["f32", "f16", "bf16"].map(|dt| format!("t1_tq4_dyadic_score_sub16_kv_d{d}_{dt}")))
+                .chain(["f16", "bf16"].map(|dt| format!("t1_tq4_dyadic_sync_range_d{d}_{dt}")))
+                .chain(
+                    ["f16", "bf16", "f32_kvf16", "f32_kvbf16"]
+                        .map(|dt| format!("t1_tq4_dyadic_attend_d{d}_{dt}")),
+                )
+                .chain(
+                    ["f16", "bf16", "f32_kvf16", "f32_kvbf16"]
+                        .map(|dt| format!("t1_tq4_dyadic_res_lse_d{d}_{dt}")),
+                )
+        })
+        .chain(["t1_tq4_dyadic_pool_lse".to_owned()])
 }
 
 fn d72_prefill_kernel_names() -> impl Iterator<Item = String> {
@@ -397,12 +409,12 @@ mod tests {
     #[test]
     fn combined_inventory_is_unique_and_covers_each_hardware_family() -> Result<()> {
         for (f16, bf16, metal4, tensor, count) in [
-            (false, false, false, false, 1071),
-            (true, false, false, false, 1076),
-            (true, false, true, false, 1076),
-            (true, true, false, false, 1081),
-            (true, true, true, false, 1081),
-            (true, true, true, true, 1126),
+            (false, false, false, false, 1100),
+            (true, false, false, false, 1105),
+            (true, false, true, false, 1105),
+            (true, true, false, false, 1110),
+            (true, true, true, false, 1110),
+            (true, true, true, true, 1155),
         ] {
             let caps = GpuCaps {
                 simdgroup_f16_f32: f16, simdgroup_bf16: bf16, metal4, metal4_tensor: tensor,
@@ -422,7 +434,7 @@ mod tests {
             assert!(paged.iter().all(|name| seen.contains(name)));
             for (prefix, domain, expected) in [
                 ("t1_attn_flash_prefill_d72_", "t1_attn", 5),
-                ("t1_tq4_dyadic_", "t1_sealed_tq4", 36),
+                ("t1_tq4_dyadic_", "t1_sealed_tq4", 65),
                 ("t1_tq4_paged_", "t1_sealed_tq4", 51),
                 ("t1_attn_csa2_", "t1_attn", 5 * usize::from(f16) + usize::from(bf16)),
                 ("t1_mhc_dsv4_", "t1_glm5", 3),
@@ -440,13 +452,13 @@ mod tests {
     }
 
     #[test]
-    fn contiguous_dyadic_audit_covers_36_kernels_in_the_sealed_domain() {
+    fn contiguous_dyadic_audit_covers_65_kernels_in_the_sealed_domain() {
         let mut seen = HashSet::new();
         for name in contiguous_dyadic_kernel_names() {
             assert_eq!(domain_group(&name), "t1_sealed_tq4", "{name}");
             assert!(seen.insert(name));
         }
-        assert_eq!(seen.len(), 36);
+        assert_eq!(seen.len(), 65);
     }
 
     #[test]

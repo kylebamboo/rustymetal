@@ -1,7 +1,7 @@
 struct RxDyadicAttn {
     uint gqa, offset, sealed, layer;
     float scale;
-    uint kb, vb, capacity, mean_capacity, k, splits;
+    uint kb_vb, capacity, mean_capacity, k, splits_rgroup, block_moments_cap;
 };
 static inline bool t1_dyadic_finite4(float4 x) { return all((as_type<uint4>(x) & 0x7fffffffu) < 0x7f800000u); }
 static inline float t1_dyadic_damping(float mass, float theta) {
@@ -26,56 +26,9 @@ static inline float4 t1_dyadic_unpack(device const uint* q, device const half* m
     return t1_seal_codes(q + (row * groups + g) * (2u * bits), sub, bits) * float(meta[row * groups + g]);
 }
 static inline device const uint* t1_dyadic_ids(device const uint* route, uint kv, uint k) { return route + ulong(kv) * (130ul + k) + 130ul; }
-template <typename T, uint D>
-[[kernel, max_total_threads_per_threadgroup(128)]] void t1_tq4_dyadic_block_moments(
-    device const uint* kq [[buffer(2)]], device const half* km [[buffer(3)]],
-    device const half* means_k [[buffer(4)]], device const uint* vq [[buffer(7)]],
-    device const half* vm [[buffer(8)]], device const half* means_v [[buffer(9)]],
-    device const uint* rope [[buffer(11)]], device const uint* route [[buffer(13)]],
-    device const RxDyadicAttn& p [[buffer(16)]], device float* moments [[buffer(17)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup float key[D];
-    const uint g = tid / 16u, sub = tid % 16u, col = tid * 4u;
-    const uint kv = tg.x, b = t1_dyadic_ids(route, kv, p.k)[tg.y];
-    const ulong row0 = ulong(kv) * p.capacity + ulong(b) * 64ul;
-    const ulong mean = (ulong(kv) * p.mean_capacity + b) * D + col;
-    const ulong ksign = t1_seal_mask(p.layer, kv, g, false);
-    const float4 kc = t1_seal_load4(means_k, mean);
-    float4 kmean(0.0f), km2(0.0f), vrot(0.0f);
-    #pragma clang loop unroll(disable)
-    for (uint j = 0u; j < 64u; ++j) {
-        const float4 kr = t1_dyadic_unpack(kq, km, row0 + j, g, D / 64u, sub, p.kb);
-        const float4 post = t1_seal_rotate(kr, sub, ksign, true) + kc;
-        #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) key[col + c] = post[c];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float pos = -float(16ul + ulong(b) * 64ul + j);
-        float4 pre;
-        #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) {
-            const uint at = 2u * (col + c);
-            const float theta = as_type<float>(rope[at + 1u]);
-            pre[c] = theta == 0.0f ? post[c] : t1_dyadic_rotate(post[c], key[rope[at]], pos * theta);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float w = 1.0f / float(j + 1u);
-        const float4 dk = pre - kmean;
-        kmean = fma(float4(w), dk, kmean);
-        km2 = fma(dk, pre - kmean, km2);
-        const float4 vr = t1_dyadic_unpack(vq, vm, row0 + j, g, D / 64u, sub, p.vb);
-        vrot = fma(float4(w), vr - vrot, vrot);
-    }
-    const float4 vmean = t1_seal_rotate(vrot, sub, t1_seal_mask(p.layer, kv, g, true), true)
-        + t1_seal_load4(means_v, mean);
-    device float* dst = moments + (ulong(kv) * p.k + tg.y) * (3ul * D) + col;
-    *reinterpret_cast<device packed_float4*>(dst) = packed_float4(kmean);
-    *reinterpret_cast<device packed_float4*>(dst + D) = packed_float4(km2);
-    *reinterpret_cast<device packed_float4*>(dst + 2u * D) = packed_float4(vmean);
-}
 template <uint D>
 __attribute__((always_inline)) static inline void t1_dyadic_residual(device const float* node, device const float* moments,
-    uint first, uint stop, uint col, float count, float kept, thread float4& key,
+    device const uint* ids, uint first, uint stop, uint col, float count, float kept, thread float4& key,
     thread float4& m2, thread float4& val, thread bool& bad) {
     key = t1_seal_load4(node, 1ul + col);
     val = t1_seal_load4(node, 1ul + D + col);
@@ -84,7 +37,7 @@ __attribute__((always_inline)) static inline void t1_dyadic_residual(device cons
     if (first < stop) {
         float4 mk(0.0f), mv(0.0f), m2k(0.0f);
         for (uint j = first; j < stop; ++j) {
-            const ulong src = ulong(j) * (3ul * D) + col;
+            const ulong src = ulong(ids[j]) * (3ul * D) + col;
             const float n = float(j - first);
             const float w = 1.0f / (n + 1.0f);
             const float4 dk = t1_seal_load4(moments, src) - mk;
@@ -164,7 +117,7 @@ __attribute__((always_inline)) static inline void t1_dyadic_tile_summary(
     const uint col = 4u * (tid % (D / 4u));
     float4 key, m2, val;
     bool bad = false;
-    t1_dyadic_residual<D>(node, moments, range.x, range.y, col, count, kept, key, m2, val, bad);
+    t1_dyadic_residual<D>(node, moments, ids, range.x, range.y, col, count, kept, key, m2, val, bad);
     const uint mode = layout[3];
     if (mode == 2u && tid < D / 4u)
         *reinterpret_cast<threadgroup float4*>(pair_key + col) = key;
@@ -227,14 +180,17 @@ template <typename Q, typename T, uint D>
     threadgroup RxDyadicAttn params;
     if (tid == 0u) {
         params = {p.gqa, p.offset, p.sealed, p.layer, p.scale,
-            p.kb, p.vb, p.capacity, p.mean_capacity, p.k, p.splits};
+            p.kb_vb, p.capacity, p.mean_capacity, p.k, p.splits_rgroup, p.block_moments_cap};
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint splits = params.splits_rgroup & 0xffffu;
+    const uint rgroup_size = params.splits_rgroup >> 16u;
     const bool active = slot < params.gqa;
     // All SIMD groups participate in the wider reductions, even when a tile is partial.
     const bool participate = D >= 256u || active;
     const ulong row = ulong(kv) * params.gqa + min(slot, params.gqa - 1u);
-    device const uint* ids = t1_dyadic_ids(route, kv, params.k);
+    const uint rgroup = kv * (params.gqa / rgroup_size) + min(slot, params.gqa - 1u) / rgroup_size;
+    device const uint* ids = t1_dyadic_ids(route, rgroup, params.k);
     threadgroup float reduction[4];
     // The producing SIMD groups unpack K/V once and share scores and V with the tile.
     constexpr uint halves = D == 256u ? 2u : 1u;
@@ -266,7 +222,7 @@ template <typename Q, typename T, uint D>
             while (stop < params.k && ids[stop] < last) ++stop;
             if (stop - cursor < count) {
                 const device float* node = forest + (ulong(kv) * nodes + n) * (1ul + 3ul * D);
-                const device float* selected = moments + ulong(kv) * params.k * (3ul * D);
+                const device float* selected = moments + ulong(kv) * params.block_moments_cap * (3ul * D);
                 t1_dyadic_tile_summary<Q, D>(q, rope, row, node, selected, ids, uint2(cursor, stop),
                     float(64u * count), layout, anchor, tid, participate, params, acc, reduction,
                     reinterpret_cast<threadgroup float*>(query_tile));
@@ -278,10 +234,10 @@ template <typename Q, typename T, uint D>
             if (D != 64u || lane < 16u) query_tile[group * (D / 4u) + feature] = query;
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        const uint kb = params.kb, vb = params.vb;
+        const uint kb = params.kb_vb & 0xffu, vb = params.kb_vb >> 8u;
         const float scale = params.scale;
-        const uint begin = uint(ulong(params.k) * (tg.z - 1u) / (params.splits - 1u));
-        const uint stop = uint(ulong(params.k) * tg.z / (params.splits - 1u));
+        const uint begin = uint(ulong(params.k) * (tg.z - 1u) / (splits - 1u));
+        const uint stop = uint(ulong(params.k) * tg.z / (splits - 1u));
         for (uint b = begin; b < stop; ++b) {
             const uint id = ids[b];
             const ulong mean = (ulong(kv) * params.mean_capacity + id) * D + col;
@@ -322,14 +278,14 @@ template <typename Q, typename T, uint D>
     }
     if (participate) {
         float4 value(0.0f);
-        if (params.splits == 1u) value = (acc.dense +
+        if (splits == 1u) value = (acc.dense +
             t1_seal_rotate(acc.rotated, sub, t1_seal_mask(params.layer, kv, g, true), true)) / acc.norm;
         const bool bad = acc.bad || !t1_dyadic_finite4(acc.dense) ||
             !t1_dyadic_finite4(acc.rotated) || !t1_dyadic_finite4(value);
         const bool poison = t1_dyadic_tile_sum<D>(bad ? 1.0f : 0.0f, tid, reduction) != 0.0f;
         const bool write = active && (D != 64u || lane < 16u);
-        if (write && params.splits > 1u) {
-            device float* dst = partial + ((row) * params.splits + tg.z) * (2ul + 2ul * D);
+        if (write && splits > 1u) {
+            device float* dst = partial + ((row) * splits + tg.z) * (2ul + 2ul * D);
             if (feature == 0u) {
                 dst[0] = acc.m;
                 dst[1] = poison ? as_type<float>(0x7fc00000u) : acc.norm;
@@ -344,14 +300,7 @@ template <typename Q, typename T, uint D>
     }
 }
 #define RX_DYADIC_WIDTH(D, Q, T, S) RX_INSTANTIATE("t1_tq4_dyadic_attend_d" #D "_" #S, t1_tq4_dyadic_attend, Q, T, D)
-#define RX_DYADIC_MOMENTS(D) \
-    RX_INSTANTIATE("t1_tq4_dyadic_block_moments_d" #D "_f16", t1_tq4_dyadic_block_moments, half, D) \
-    RX_INSTANTIATE("t1_tq4_dyadic_block_moments_d" #D "_bf16", t1_tq4_dyadic_block_moments, bfloat, D)
 RX_T1_SEALED_ALL(RX_DYADIC_WIDTH)
-RX_DYADIC_MOMENTS(64)
-RX_DYADIC_MOMENTS(128)
-RX_DYADIC_MOMENTS(256)
-RX_DYADIC_MOMENTS(512)
 static inline float2 t1_dyadic_h64(float2 x, uint lane, ulong mask, bool inverse) {
     const uint flip_bits = uint(mask >> (2u * lane));
     const uint2 signs = (uint2(flip_bits) >> uint2(0u, 1u)) << 31u;

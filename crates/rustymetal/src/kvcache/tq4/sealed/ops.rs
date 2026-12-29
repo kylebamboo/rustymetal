@@ -1,6 +1,6 @@
 //! Lazy graph operations and CPU/Metal dispatch for sealed KV.
 
-use super::super::dyadic::{metal_ops, route_ops};
+use super::super::dyadic::{metal_ops, route_ops, sub16_ops};
 use super::{keqv, u32_of};
 use crate::alloc::Storage;
 use crate::array::{Array, Prim, invalid};
@@ -113,7 +113,15 @@ pub(crate) fn run_cpu(
     if matches!(prim, Prim::KvSealedAttention(p) if p.rotary_half_plus_one != 0) {
         return Err(Error::Unsupported("shared-plane sealed KV requires Fast Gemma 4 attention".into()));
     }
-    if matches!(prim, Prim::KvSealedAttention(_)) && matches!(inputs.len(), metal_ops::INPUT_COUNT | route_ops::ROUTE_INPUT_COUNT) {
+    if matches!(prim, Prim::KvSealedAttention(_))
+        && matches!(
+            inputs.len(),
+            metal_ops::INPUT_COUNT
+                | route_ops::ROUTE_INPUT_COUNT
+                | sub16_ops::SUB16_ROUTE_INPUT_COUNT
+                | sub16_ops::SUB16_SYNC_INPUT_COUNT
+        )
+    {
         return Err(Error::Unsupported("dyadic sparse Metal decode requires a GPU".into()));
     }
     let views = inputs
@@ -387,6 +395,12 @@ pub(crate) fn encode_gpu(
         Prim::KvSealedAttention(p) => {
             if inputs.len() == route_ops::ROUTE_INPUT_COUNT {
                 return route_ops::encode((ctx, enc), p, (node, inputs), ins, out);
+            }
+            if inputs.len() == sub16_ops::SUB16_ROUTE_INPUT_COUNT {
+                return sub16_ops::encode_route((ctx, enc), p, (node, inputs), ins, out, scratch);
+            }
+            if inputs.len() == sub16_ops::SUB16_SYNC_INPUT_COUNT {
+                return sub16_ops::encode_sync((ctx, enc), p, inputs, ins, out);
             }
             let capacities = [inputs[2].shape()[2], inputs[4].shape()[2]];
             if [inputs[3].shape()[2], inputs[7].shape()[2], inputs[8].shape()[2]] != [capacities[0]; 3]

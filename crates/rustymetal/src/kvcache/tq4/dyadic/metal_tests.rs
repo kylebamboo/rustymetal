@@ -1,4 +1,4 @@
-use super::metal_ops::{ATTEND_THREADS, block_moments_bytes, check_dyadic_mode, check_node_count, moments_name, pipeline_name, tile_splits};
+use super::metal_ops::{ATTEND_THREADS, check_dyadic_mode, check_node_count, pipeline_name, tile_splits};
 use super::routing::sketch;
 use super::*;
 use crate::kvcache::{KvCache, KvCacheConfig, KvPlane, KvQuant};
@@ -48,7 +48,7 @@ fn dyadic_metal_pipelines_have_zero_register_spill_and_fit_threadgroups() -> Res
     let mut spills = Vec::new();
     for d in WIDTHS {
         for dtype in [Dtype::F16, Dtype::BF16] {
-            let name = moments_name(d, dtype);
+            let name = sub16_ops::sync_name(d, dtype);
             let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
             if flags.register_spill { spills.push(name.clone()); }
             let pipeline = ctx.pipeline(&name)?;
@@ -56,21 +56,34 @@ fn dyadic_metal_pipelines_have_zero_register_spill_and_fit_threadgroups() -> Res
             assert!(pipeline.static_threadgroup_memory_length() <= 3_584, "{name} SRAM");
         }
         for dtype in [Dtype::F16, Dtype::BF16, Dtype::F32] {
-            let name = route_ops::pipeline_name(d, dtype);
-            let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
-            if flags.register_spill { spills.push(name.clone()); }
-            let pipeline = ctx.pipeline(&name)?;
-            assert!(pipeline.max_total_threads_per_threadgroup() >= route_ops::THREADS);
-            assert!(pipeline.static_threadgroup_memory_length() <= 12 * 1024, "{name} SRAM");
+            for (name, cap) in [
+                (route_ops::pipeline_name(d, dtype), 12 * 1024),
+                (sub16_ops::score_kv_name(d, dtype), 16 * 1024),
+            ] {
+                let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+                if flags.register_spill { spills.push(name.clone()); }
+                let pipeline = ctx.pipeline(&name)?;
+                assert!(pipeline.max_total_threads_per_threadgroup() >= route_ops::THREADS);
+                assert!(pipeline.static_threadgroup_memory_length() <= cap, "{name} SRAM");
+            }
         }
         for (q, kv, _) in TYPES {
-            let name = pipeline_name(d, q, kv);
-            let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
-            if flags.register_spill { spills.push(name.clone()); }
-            let pipeline = ctx.pipeline(&name)?;
-            assert!(pipeline.max_total_threads_per_threadgroup() >= ATTEND_THREADS);
-            assert!(pipeline.static_threadgroup_memory_length() <= 3_174, "{name} SRAM");
+            for (name, cap) in [(pipeline_name(d, q, kv), 3_174), (sub16_ops::res_lse_name(d, q, kv), 4 * 1024)] {
+                let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+                if flags.register_spill { spills.push(name.clone()); }
+                let pipeline = ctx.pipeline(&name)?;
+                assert!(pipeline.max_total_threads_per_threadgroup() >= ATTEND_THREADS);
+                assert!(pipeline.static_threadgroup_memory_length() <= cap, "{name} SRAM");
+            }
         }
+    }
+    {
+        let name = sub16_ops::POOL_LSE_NAME;
+        let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(name)?)?;
+        if flags.register_spill { spills.push(name.to_owned()); }
+        let pipeline = ctx.pipeline(name)?;
+        assert!(pipeline.max_total_threads_per_threadgroup() >= route_ops::THREADS);
+        assert!(pipeline.static_threadgroup_memory_length() <= 12 * 1024, "{name} SRAM");
     }
     assert!(spills.is_empty(), "{} must have kernelRegisterSpill=0", spills.join(", "));
     Ok(())
@@ -100,7 +113,10 @@ fn dyadic_metal_matches_t0_widths_codecs_gqa_and_budgets() -> Result<()> {
                 assert!(tile_splits(dim, top_k.min(blocks)).1 > 1);
                 let qshape = [1, heads * group, 1, dim];
                 let q = array(&sample(heads * group * dim, 12), &qshape, Device::Gpu, qd)?;
-                let cfg = DyadicSparseConfig::new(top_k);
+                let cfg = DyadicSparseConfig::new(top_k).with_router_mode(
+                    [DyadicRouterMode::Sub16, DyadicRouterMode::Sub16Group4, DyadicRouterMode::SimHash]
+                        [(di + mi + ti) % 3],
+                );
                 let mut t0 = DyadicLayerState::try_new(cfg, 0, heads, r)?;
                 let mut t1 = DyadicLayerState::try_new(cfg, 0, heads, rope(dim, interleaved)?)?;
                 let (kc, vc) = planes(&cpu)?;
@@ -202,7 +218,6 @@ fn dyadic_metal_full_selection_matches_dense_sealed_t1() -> Result<()> {
             let mut state =
                 DyadicLayerState::try_new(DyadicSparseConfig::new(8), 0, hd, DyadicRope::try_new(dim, vec![], false)?)?;
             let got = state.try_decode_metal((kp, vp), &q, (len - 1) as u32, scale, ExecMode::Fast)?;
-            assert_eq!(block_moments_bytes(hd, 4, 4, dim, 0)?, 0);
             let want = super::super::sealed::attend(&q, k, v, 0, len - 1, scale, true, None)?;
             let err = max_abs_diff(&got.to_vec()?, &want.to_vec()?);
             assert!(err <= tol, "D={dim}, {dtype:?}: {err}");
@@ -439,12 +454,6 @@ fn dyadic_split_schedule_and_block_moments_limits() -> Result<()> {
         assert_eq!(tile_splits(dim, 0), (tile, 1));
         assert_eq!(tile_splits(dim, 7), (tile, 8));
         assert_eq!(tile_splits(dim, 1024), (tile, 256 / tile));
-    }
-    assert_eq!(block_moments_bytes(8, 16, 2048, 128, 196_608)?, 196_608);
-    assert_eq!(block_moments_bytes(8, 16, 16, 128, 0)?, 0);
-    for (heads, cap) in [(usize::MAX, usize::MAX), (8, 196_607)] {
-        assert!(matches!(block_moments_bytes(heads, 16, 2048, 128, cap), Err(Error::Unsupported(msg))
-            if msg == "dyadic block-moments scratch exceeds Metal allocation limit"));
     }
     Ok(())
 }

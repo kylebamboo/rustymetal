@@ -310,7 +310,7 @@ pub(super) fn score_heads_sub16(
     scores
 }
 
-fn select_top_k(scores: &[f32], k: usize) -> Vec<usize> {
+pub(super) fn select_top_k(scores: &[f32], k: usize) -> Vec<usize> {
     let blocks = scores.len();
     if k == 0 || k >= blocks {
         return (0..blocks.min(k)).collect();
@@ -434,7 +434,7 @@ pub(super) fn run_ablated_decode(
             state.gpu_sketches = None;
             state.gpu_layout = None;
         }
-        state.sync(&committed_rows, blocks, false)?;
+        state.sync_gpu(&committed_rows, blocks)?;
     }
 
     let group_size = match ablation.gqa {

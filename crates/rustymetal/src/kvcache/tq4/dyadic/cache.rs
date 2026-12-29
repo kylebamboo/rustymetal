@@ -157,7 +157,12 @@ impl DyadicCache {
         } else {
             runtime.shared_routes.get(&consumer)?.as_ref()
         };
-        Some((route?.clone(), state.gpu_sketches.as_ref()?.1.clone()))
+        let table = state
+            .gpu_sub16
+            .as_ref()
+            .map(|(_, a)| a)
+            .or_else(|| state.gpu_sketches.as_ref().map(|(_, a)| a))?;
+        Some((route?.clone(), table.clone()))
     }
 
     fn runtime_mut(&mut self) -> &mut Runtime {

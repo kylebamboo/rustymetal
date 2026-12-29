@@ -42,7 +42,8 @@ const USAGE: &str = "usage: kv_quality <model-dir|file.gguf> <text-file> [tokens
     --tail-start <pos>    Start the single-comparison tail report at this input position (zero-based)\n\
                          Tail quantiles and max_kl_pos use the same next-token scoring positions\n\
     --loop-passes <n>     Set a loaded looped model's inference depth\n\
-    --kv-sparse-delta <off|diag|phase-smooth>  Summary correction (default diag)\n\
+    --kv-sparse-delta <off|diag|phase-smooth>  Summary correction (default off)\n\
+    --kv-sparse-router <sub16|sub16-g4|simhash>  Block router (default sub16)\n\
     --kv-sparse-tau-mass <f32>  Positive floor-mass scale (phase-smooth only; default 0.01)\n\
     --compare-exact  Compare decision-token KL and perplexity with T2\n\
     --arm <quant>[:sparse=<k>[:off|diag|phase-smooth]]  Repeatable Fast sweep arm vs single unquantized baseline\n\
@@ -83,7 +84,7 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
     let mut new = 100usize;
     let (mut decision_tokens, mut json, mut fast) = (false, false, false);
     let mut attn: Option<AttnImpl> = None;
-    let (mut decode_after, mut delta, mut tau_mass) = (None, None, None);
+    let (mut decode_after, mut delta, mut router, mut tau_mass) = (None, None, None, None);
     let mut compare_exact = false;
     let mut tail_start = None;
     let mut loop_passes = None;
@@ -145,6 +146,12 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
                             _ => return Err("--kv-sparse-delta: expected off, diag, or phase-smooth".into()),
                         });
                     }
+                    "--kv-sparse-router" => {
+                        router = Some(
+                            rustymetal::offload::cli::parse_kv_sparse_router(val()?)
+                                .map_err(str::to_string)?,
+                        );
+                    }
                     "--kv-sparse-tau-mass" => {
                         let v = val()?
                             .parse::<f32>()
@@ -187,7 +194,7 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
         if compare_exact {
             return Err("kv_quality: --arm cannot be combined with --compare-exact".into());
         }
-        if has_single_kv || delta.is_some() {
+        if has_single_kv || delta.is_some() || router.is_some() {
             return Err("kv_quality: --arm cannot be combined with --quant/--kv-quant/--group/--kv-sparse-top-k/--kv-sparse-delta".into());
         }
         if mode.sinks > 0 && mode.window.is_none() {
@@ -206,12 +213,15 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Resul
         if mode.dyadic_sparse.is_some() && !fast {
             return Err("kv_quality: --kv-sparse-top-k requires --fast".into());
         }
-        if delta.is_some() || tau_mass.is_some() {
+        if delta.is_some() || router.is_some() || tau_mass.is_some() {
             let mut sparse = mode
                 .dyadic_sparse
                 .ok_or("kv_quality: sparse ablation flags require --kv-sparse-top-k")?;
             if let Some(delta) = delta {
                 sparse = sparse.with_delta_mode(delta);
+            }
+            if let Some(router) = router {
+                sparse = sparse.with_router_mode(router);
             }
             if let Some(tau) = tau_mass {
                 if sparse.delta_mode() != DyadicDeltaMode::PhaseSmooth {

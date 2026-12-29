@@ -67,6 +67,11 @@ fn arm_spec_parsing_and_validation() -> std::result::Result<(), String> {
     let a1 = parse_arm_spec("tq-k4v2:sparse=32:diag", None)?;
     assert_eq!(a1.quant, Some(KvQuant::TqK4V2));
     assert_eq!(a1.sparse.map(|s| (s.top_k, s.delta_mode())), Some((32, DyadicDeltaMode::DiagClamped)));
+    let a1_def = parse_arm_spec("tq4:sparse=32", None)?;
+    assert_eq!(
+        a1_def.sparse.map(|s| (s.top_k, s.delta_mode(), s.router_mode())),
+        Some((32, DyadicDeltaMode::Off, rustymetal::kvcache::DyadicRouterMode::Sub16)),
+    );
     let a2 = parse_arm_spec("tq-k3v2:sparse=16:phase-smooth", Some(0.05))?;
     assert_eq!(a2.sparse.map(|s| (s.top_k, s.delta_mode(), s.tau_mass().to_bits())), Some((16, DyadicDeltaMode::PhaseSmooth, 0.05f32.to_bits())));
     assert!(parse_arm_spec("tq4:bad=1", None).is_err());

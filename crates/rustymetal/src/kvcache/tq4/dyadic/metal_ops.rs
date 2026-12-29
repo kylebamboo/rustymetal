@@ -9,7 +9,7 @@ use kernels::metal::MTLSize;
 use reference::tq4::SEAL_ROWS;
 use std::sync::Arc;
 
-pub(crate) const INPUT_COUNT: usize = 15;
+pub(crate) const INPUT_COUNT: usize = 16;
 
 impl DyadicLayerState {
     /// Run a single Fast Metal decode row over committed GPU sealed KV.
@@ -71,9 +71,9 @@ impl DyadicLayerState {
         }
         if let Some((k, v)) = committed {
             let committed = Rows::new(self, k, v, position as usize, Device::Gpu)?;
-            self.sync(&committed, blocks, false)?;
+            self.sync_gpu(&committed, blocks)?;
         } else {
-            self.sync(&rows, blocks, false)?;
+            self.sync_gpu(&rows, blocks)?;
         }
         let k = self.config.top_k.min(blocks);
         let mut params = Attention {
@@ -89,7 +89,14 @@ impl DyadicLayerState {
             fast: true,
             rotary_half_plus_one: 0,
         };
-        let route = self.next_route(&q, prior, rows.k.blk_mean.shape()[2], params)?;
+        let route = match self.config.router_mode() {
+            super::DyadicRouterMode::SimHash => {
+                self.next_route(&q, prior, rows.k.blk_mean.shape()[2], params)?
+            }
+            super::DyadicRouterMode::Sub16 | super::DyadicRouterMode::Sub16Group4 => {
+                self.next_route_sub16(&q, &rows, blocks, k, position, scale)?.0
+            }
+        };
         params.sealed = u32_of(rows.k.sealed_len, "dyadic sealed rows")?;
         let out = self.encode_attend_with_route(&rows, q, route.clone(), blocks, k, params, false)?;
         Ok((out, route))
@@ -143,6 +150,12 @@ impl DyadicLayerState {
             self.moments_on_gpu(blocks)?
         };
         inputs.push(moments);
+        let block_moments = if drop_forest || blocks == 0 {
+            Array::from_slice(&[0.0f32], &[1], Device::Gpu)?
+        } else {
+            self.block_moments_on_gpu(blocks)?
+        };
+        inputs.push(block_moments);
         Array::op(
             Prim::KvSealedAttention(params),
             query_dtype,
@@ -207,10 +220,6 @@ pub(super) fn pipeline_name(dim: usize, q: Dtype, kv: Dtype) -> String {
     format!("t1_tq4_dyadic_attend_d{dim}_{}", crate::kvcache::store::kernel_dt(q, kv))
 }
 
-pub(super) fn moments_name(dim: usize, kv: Dtype) -> String {
-    format!("t1_tq4_dyadic_block_moments_d{dim}_{}", kv.name())
-}
-
 pub(super) const ATTEND_THREADS: usize = 128;
 
 pub(super) const fn tile_splits(dim: usize, k: usize) -> (usize, usize) {
@@ -220,19 +229,6 @@ pub(super) const fn tile_splits(dim: usize, k: usize) -> (usize, usize) {
         _ => 4,
     };
     (tile, if k < 256 / tile { k + 1 } else { 256 / tile })
-}
-
-pub(super) fn block_moments_bytes(
-    hkv: usize, k: usize, blocks: usize, d: usize, max_bytes: usize,
-) -> Result<usize> {
-    if k == blocks {
-        return Ok(0);
-    }
-    hkv.checked_mul(k)
-        .and_then(|n| n.checked_mul(d))
-        .and_then(|n| n.checked_mul(3 * size_of::<f32>()))
-        .filter(|&n| n <= max_bytes)
-        .ok_or_else(|| Error::Unsupported("dyadic block-moments scratch exceeds Metal allocation limit".into()))
 }
 
 pub(in crate::kvcache::tq4) fn encode(
@@ -246,24 +242,33 @@ pub(in crate::kvcache::tq4) fn encode(
 ) -> Result<usize> {
     check_dyadic_mode(p.fast)?;
     let (dim, heads, hkv) = (inputs[0].shape()[3], inputs[0].shape()[1], inputs[1].shape()[1]);
+    let route_groups = inputs[13].shape()[0];
+    let gqa = heads / hkv;
+    if route_groups == 0 || !heads.is_multiple_of(route_groups) || !route_groups.is_multiple_of(hkv) {
+        return Err(Error::Unsupported("dyadic route group count mismatch".into()));
+    }
+    let rgroup_size = heads / route_groups;
     let k = inputs[13].shape()[1] - HEADER;
     let (tile, splits) = tile_splits(dim, k);
-    let nodes_empty = inputs[12].shape() == [5];
-    let moments_bytes = if nodes_empty {
-        0
-    } else {
-        block_moments_bytes(hkv, k, p.sealed as usize / SEAL_ROWS, dim, ctx.max_buffer_length)?
-    };
+    let block_moments_cap = inputs[15].shape().get(1).copied().unwrap_or(0);
     let bind = |i: usize| {
         enc.set_buffer(i, ins[i].buffer(), inputs[i].offset() * inputs[i].dtype().size());
     };
+    let splits_u32 = u32_of(splits, "sealed splits")?;
+    let rgroup_u32 = u32_of(rgroup_size, "dyadic route group size")?;
+    if splits_u32 > u16::MAX as u32 || rgroup_u32 > u16::MAX as u32 {
+        return Err(Error::Unsupported("dyadic splits or route group exceeds 16-bit pack".into()));
+    }
+    let splits_rgroup = splits_u32 | (rgroup_u32 << 16);
+    let kb_vb = (p.k_width as u32) | ((p.v_width as u32) << 8);
     let params = ops::bytes([
-        u32_of(heads / hkv, "dyadic GQA group")?,
-        p.offset, p.sealed, p.layer, p.scale, p.k_width as u32, p.v_width as u32,
+        u32_of(gqa, "dyadic GQA group")?,
+        p.offset, p.sealed, p.layer, p.scale, kb_vb,
         u32_of(capacities[0], "dyadic plane capacity")?,
         u32_of(capacities[1], "dyadic mean capacity")?,
         u32_of(k, "dyadic selected blocks")?,
-        u32_of(splits, "sealed splits")?,
+        splits_rgroup,
+        u32_of(block_moments_cap, "dyadic block moments capacity")?,
     ]);
     let name = pipeline_name(dim, inputs[0].dtype(), inputs[1].dtype());
     let attend = ctx.pipeline(&name)?;
@@ -283,31 +288,13 @@ pub(in crate::kvcache::tq4) fn encode(
         None
     };
     let mut dispatches = 1;
-    let moments = if moments_bytes == 0 {
-        None
-    } else {
-        let name = moments_name(dim, inputs[1].dtype());
-        let pipeline = ctx.pipeline(&name)?;
-        let threads = dim / 4;
-        ops::check_sealed_threads(&name, threads, pipeline.max_total_threads_per_threadgroup())?;
-        let moments = Arc::new(Storage::alloc(moments_bytes)?);
-        enc.set_pipeline(&pipeline);
-        for i in [2, 3, 4, 7, 8, 9, 11, 13] {
-            bind(i);
-        }
-        enc.set_bytes(16, &params);
-        enc.set_buffer(17, moments.buffer(), 0);
-        enc.dispatch_threadgroups(MTLSize::new(hkv, k, 1), MTLSize::x(threads));
-        dispatches += 1;
-        Some(moments)
-    };
     enc.set_pipeline(&attend);
-    for i in 0..INPUT_COUNT {
+    for i in 0..15 {
         bind(i);
     }
     enc.set_buffer(15, out.buffer(), 0);
     enc.set_bytes(16, &params);
-    enc.set_buffer(17, moments.as_deref().unwrap_or(ins[14].as_ref()).buffer(), 0);
+    enc.set_buffer(17, ins[15].buffer(), inputs[15].offset() * inputs[15].dtype().size());
     enc.set_buffer(18, split.as_ref().map_or(out, |(partial, _, _)| partial).buffer(), 0);
     enc.dispatch_threadgroups(MTLSize::new((heads / hkv).div_ceil(tile), hkv, splits), MTLSize::x(ATTEND_THREADS));
     if let Some((partial, merge, params)) = split {
@@ -315,7 +302,6 @@ pub(in crate::kvcache::tq4) fn encode(
         scratch.push(partial);
         dispatches += 1;
     }
-    scratch.extend(moments);
     Ok(dispatches)
 }
 

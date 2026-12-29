@@ -1,6 +1,10 @@
+use super::ablation::{
+    DyadicScoreNorm, aggregate_group_scores, resident_lse_per_q, score_heads_sub16, select_top_k,
+};
 use super::moments::{DyadicSummaryNode, Moments};
 use super::routing::{LruRouteState, sketch};
-use super::{DyadicDeltaMode, DyadicLayerState, DyadicSparseConfig, route_ops};
+use super::sub16_ops::resolve_rgroup_size;
+use super::{DyadicDeltaMode, DyadicLayerState, DyadicRouterMode, DyadicSparseConfig, route_ops};
 use crate::kvcache::KvPlane;
 use crate::kvcache::tq4::sealed::SealedPlane;
 use crate::{Array, Device, Error, Result};
@@ -436,6 +440,89 @@ impl DyadicLayerState {
         }
         let blocks = rows.k.sealed_len / SEAL_ROWS;
         self.sync(&rows, blocks, true)?;
+        let gqa = queries.len() / (dim * heads);
+        let router_mode = self.config.router_mode();
+        if router_mode != DyadicRouterMode::SimHash {
+            let rgroup_size = resolve_rgroup_size(router_mode, dim, gqa);
+            let groups_per_kv = gqa / rgroup_size;
+            let mut q_post = queries.to_vec();
+            for row in q_post.chunks_exact_mut(dim) {
+                self.rope.rotate(row, position as f32);
+            }
+            let head_scores = if blocks > 0 {
+                let subs = self.float_cache.ensure_sub16(rows.k, self.layer, blocks)?;
+                score_heads_sub16(&q_post, subs, heads, gqa, blocks, dim, scale)
+            } else {
+                Vec::new()
+            };
+            let res_lse = if rgroup_size > 1 && blocks > 0 {
+                resident_lse_per_q(rows.k, &q_post, heads, gqa, dim, scale)?
+            } else {
+                vec![f32::NEG_INFINITY; heads * gqa]
+            };
+            let mut result = Vec::with_capacity(queries.len());
+            for (head, head_queries) in queries.chunks_exact(gqa * dim).enumerate() {
+                for gi in 0..groups_per_kv {
+                    let s0 = gi * rgroup_size;
+                    let q0 = head * gqa + s0;
+                    let selected = if blocks == 0 {
+                        Vec::new()
+                    } else if self.config.top_k >= blocks {
+                        (0..blocks).collect()
+                    } else {
+                        let g_scores = aggregate_group_scores(
+                            &head_scores,
+                            &res_lse,
+                            q0..q0 + rgroup_size,
+                            blocks,
+                            DyadicScoreNorm::LseMax { add_log_len: false },
+                            16,
+                        );
+                        select_top_k(&g_scores, self.config.top_k)
+                    };
+                    let sub_q = &head_queries[s0 * dim..(s0 + rgroup_size) * dim];
+                    let mut decode = DecodeHead {
+                        rope: &self.rope,
+                        position,
+                        scale,
+                        config: self.config,
+                        queries: sub_q,
+                        acc: sub_q.chunks_exact(dim).map(|_| Softmax::new(dim)).collect(),
+                        anchors: Vec::new(),
+                        rotated: vec![0.0; dim],
+                    };
+                    decode.dense(&rows, head, false, 0, len.min(SINK_ROWS))?;
+                    decode.dense(&rows, head, true, Self::block_start(blocks), rows.k.tail_len)?;
+                    if self.config.delta_mode() == DyadicDeltaMode::PhaseSmooth {
+                        decode.anchors.extend(decode.acc.iter().map(|a| (a.max, a.mass)));
+                    }
+                    let mut remaining = selected.as_slice();
+                    for node in &self.nodes {
+                        let take = remaining.partition_point(|&b| b < node.start + node.blocks);
+                        let (in_node, rest) = remaining.split_at(take);
+                        remaining = rest;
+                        let mut removed = Moments::empty(dim);
+                        for &block in in_node {
+                            let (k, v) = rows.block(head, block, &self.rope, true)?;
+                            let start = Self::block_start(block);
+                            for (j, (k, v)) in k.chunks_exact(dim).zip(v.chunks_exact(dim)).enumerate() {
+                                let pos = (start + j) as f32;
+                                decode.attend(k, v, pos, 1, &[])?;
+                                removed.push(pos, k, v);
+                            }
+                        }
+                        if let Some(residual) = node.heads[head].remainder(&removed) {
+                            decode.summary(residual)?;
+                        }
+                    }
+                    for out in decode.acc {
+                        result.extend(out.value.into_iter().map(|v| div(v, out.mass)));
+                    }
+                }
+            }
+            self.route_gpu = None;
+            return Ok(result);
+        }
         // The explicit API can continue the same prefix on either substrate.
         if let Some(route) = &self.route_gpu {
             for (state, src) in self.routes.iter_mut().zip(route.to_bits()?.chunks_exact(route.shape()[1])) {

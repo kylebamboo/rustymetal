@@ -71,7 +71,9 @@ pub use store::{
 };
 pub(crate) mod tq4;
 pub use tq4::KvPlane;
-pub use tq4::dyadic::{DyadicDeltaMode, DyadicLayerState, DyadicRope, DyadicSparseConfig};
+pub use tq4::dyadic::{
+    DyadicDeltaMode, DyadicLayerState, DyadicRope, DyadicRouterMode, DyadicSparseConfig,
+};
 #[doc(hidden)]
 pub use tq4::dyadic::{
     DyadicAblation, DyadicDiagConfig, DyadicGqaPool, DyadicRouterSource, DyadicScoreNorm,

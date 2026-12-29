@@ -13,6 +13,7 @@ pub(super) mod moments;
 pub(crate) mod route_ops;
 pub(super) mod routing;
 mod snapshot;
+pub(crate) mod sub16_ops;
 #[cfg(test)]
 mod tests;
 
@@ -41,25 +42,50 @@ pub enum DyadicDeltaMode {
     PhaseSmooth = 2,
 }
 
+/// Block selection router for sparse sealed KV decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DyadicRouterMode {
+    /// 4x 16-token post-RoPE F16 sub-means (1:1 per-Q-head at D=512; TILE-grouped LSE-Max otherwise).
+    Sub16 = 0,
+    /// Legacy 1-bit Walsh-Hadamard SimHash with KV-head LRU stickiness.
+    SimHash = 1,
+    /// 4x 16-token post-RoPE F16 sub-means with 4:1 GQA Tail-Anchored LSE-Max pooling.
+    Sub16Group4 = 2,
+}
+
 /// Per-layer sparse decode settings. A zero budget uses only summaries for sealed rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DyadicSparseConfig {
-    /// Number of sealed blocks read exactly per KV head and decode step.
+    /// Number of sealed blocks read exactly per route group and decode step.
     pub top_k: usize,
     delta_max_bits: u32,
     delta_mode: DyadicDeltaMode,
     tau_mass_bits: u32,
+    router_mode: DyadicRouterMode,
 }
 
 impl DyadicSparseConfig {
-    /// Use the default variance correction limit of 8.
+    /// Default sparse decode config: `Sub16` routing with `DyadicDeltaMode::Off` (damped-mean
+    /// residual forest without variance overshoot) and `delta_max = 8.0`.
     pub fn new(top_k: usize) -> Self {
         Self {
             top_k,
             delta_max_bits: 8.0_f32.to_bits(),
-            delta_mode: DyadicDeltaMode::DiagClamped,
+            delta_mode: DyadicDeltaMode::Off,
             tau_mass_bits: 0.01_f32.to_bits(),
+            router_mode: DyadicRouterMode::Sub16,
         }
+    }
+
+    /// Select the block router (`Sub16`, `Sub16Group4`, or legacy `SimHash`).
+    pub fn with_router_mode(self, router_mode: DyadicRouterMode) -> Self {
+        Self { router_mode, ..self }
+    }
+
+    /// Active block router mode.
+    pub fn router_mode(self) -> DyadicRouterMode {
+        self.router_mode
     }
 
     /// Select the summary logit correction.
@@ -113,7 +139,9 @@ pub struct DyadicLayerState {
     nodes: Vec<DyadicSummaryNode>,
     route_rope: Vec<u32>,
     gpu_moments: Option<(usize, Array)>,
+    gpu_block_moments: Option<(usize, Array)>,
     gpu_sketches: Option<(usize, Array)>,
+    gpu_sub16: Option<(usize, Array)>,
     gpu_rope: Option<Array>,
     gpu_layout: Option<(usize, Array)>,
     route_gpu: Option<Array>,
@@ -143,7 +171,9 @@ impl DyadicLayerState {
             nodes: Vec::new(),
             route_rope,
             gpu_moments: None,
+            gpu_block_moments: None,
             gpu_sketches: None,
+            gpu_sub16: None,
             gpu_rope: None,
             gpu_layout: None,
             route_gpu: None,
@@ -170,7 +200,9 @@ impl DyadicLayerState {
     fn gpu_arrays(&self) -> impl Iterator<Item = &Array> {
         [
             self.gpu_moments.as_ref().map(|(_, a)| a),
+            self.gpu_block_moments.as_ref().map(|(_, a)| a),
             self.gpu_sketches.as_ref().map(|(_, a)| a),
+            self.gpu_sub16.as_ref().map(|(_, a)| a),
             self.gpu_rope.as_ref(),
             self.gpu_layout.as_ref().map(|(_, a)| a),
             self.route_gpu.as_ref(),
