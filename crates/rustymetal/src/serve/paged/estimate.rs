@@ -523,12 +523,20 @@ pub(crate) fn estimate_path_paged_kv_bytes_checked(
         let mamba = crate::mamba2::MambaPagedBytes::for_layers(
             std::iter::repeat_n(&info.mamba, info.mamba_layers), chunk,
         )?;
+        let overflow = || Error::Format("Nemotron-H paged memory budget overflows".into());
+        let blocks = slots.max(1).checked_mul(ctx_size.div_ceil(KV_BLOCK_SIZE).max(1))
+            .ok_or_else(overflow)?;
+        if u32::try_from(blocks).is_err() || u32::try_from(ctx_size).is_err() {
+            return Err(overflow());
+        }
         let radix = slots.saturating_mul(6).clamp(6, 16);
         let bytes = estimate_pool_bytes(
             info.attention_layers, info.kv_heads, info.head_dim, dt, 0, ctx_size, slots, kv_cfg, false,
         );
-        return bytes.checked_add(mamba.budget(slots, radix)? as u64).map(Some)
-            .ok_or_else(|| Error::Format("Nemotron-H paged memory budget overflows".into()));
+        if bytes == u64::MAX {
+            return Err(overflow());
+        }
+        return bytes.checked_add(mamba.budget(slots, radix)? as u64).map(Some).ok_or_else(overflow);
     }
     let block_count_ok = arch
         .and_then(|a| hdr_get(&h, &format!("{a}.block_count")))

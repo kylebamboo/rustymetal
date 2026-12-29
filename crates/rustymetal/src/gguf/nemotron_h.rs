@@ -200,6 +200,7 @@ pub(crate) fn nemotron_h_paged_header(h: &super::Header, arch: &str) -> Result<N
         }).collect()
     };
     let heads = per_layer("attention.head_count")?;
+    let heads_first = heads[0].max(1);
     let kv = per_layer("attention.head_count_kv")?;
     let ff = per_layer("feed_forward_length")?;
     let mut attention_layers = 0;
@@ -221,10 +222,13 @@ pub(crate) fn nemotron_h_paged_header(h: &super::Header, arch: &str) -> Result<N
             _ => {}
         }
     }
-    let (heads, kv_heads) = geometry.unwrap_or((1, 1));
+    let (heads, kv_heads) = geometry.unwrap_or((heads_first, 1));
     let head_dim = usize_value("attention.key_length")
         .or_else(|| usize_value("embedding_length").map(|d| d / heads))
         .filter(|&d| d > 0).ok_or_else(|| md_err("cannot tell the attention head size"))?;
+    if heads.checked_mul(head_dim).is_none() || kv_heads.checked_mul(head_dim).is_none() {
+        return Err(md_err("Nemotron-H paged KV attention width overflows"));
+    }
     if usize_value("attention.value_length").is_some_and(|v| v != head_dim) {
         return Err(Error::Unsupported("Nemotron-H value head size != key head size".into()));
     }
