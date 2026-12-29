@@ -364,7 +364,7 @@ fn paged_kv_models_json_types_and_overrides() {
         "models":[
             {"alias":"inherit","path":"inherit.gguf","paged_kv":null},
             {"alias":"opt-out","path":"opt-out.gguf","paged_kv":false,"exact":false,"kv_quant":"none"},
-            {"alias":"cpu","path":"cpu.gguf","exact":false,"cpu":true,"kv_quant":"none"}
+            {"alias":"cpu","path":"cpu.gguf","cpu":true,"kv_quant":"none"}
         ]
     }"#).unwrap();
     assert_eq!(parsed.models.len(), 3);
@@ -380,6 +380,7 @@ fn paged_kv_models_json_types_and_overrides() {
     assert_eq!(parsed.models[1].exec_mode, ExecMode::Fast);
     assert!(parsed.models[2].serve.paged_kv);
     assert_eq!(parsed.models[2].device, Device::Cpu);
+    assert_eq!(parsed.models[2].exec_mode, ExecMode::Exact);
 
     // Inheriting `paged_kv: true` with `exact: false` is now allowed (Fast-tier paged KV).
     let fast_inherited = parse_router_config_json(
