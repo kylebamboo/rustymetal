@@ -10,6 +10,41 @@ fn md_err(m: impl std::fmt::Display) -> Error {
     Error::Format(format!("GGUF encoder metadata: {m}"))
 }
 
+/// Resolve a GGUF BERT/RoBERTa/XLM-RoBERTa encoder's effective maximum sequence length from
+/// header metadata and optional `position_embd.weight` row count, matching `BertModel::from_gguf`
+/// and `EncoderModel::max_seq_len()`.
+#[doc(hidden)]
+pub fn gguf_encoder_header_max_seq_len(header: &crate::gguf::Header, arch: &str) -> Result<usize> {
+    let key = format!("{arch}.context_length");
+    let ctx = header
+        .get(&key)
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| Error::Format(format!("GGUF encoder: missing {key}")))?;
+    let pos_rows = if matches!(arch, "bert" | "roberta" | "xlm-roberta") {
+        header
+            .tensors
+            .iter()
+            .find(|t| t.name == "position_embd.weight")
+            .and_then(|t| t.shape().first().copied())
+            .unwrap_or(ctx)
+    } else {
+        ctx
+    };
+    let offset = if matches!(arch, "roberta" | "xlm-roberta") {
+        header
+            .get("tokenizer.ggml.padding_token_id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1) as usize
+            + 1
+    } else {
+        0
+    };
+    Ok(pos_rows.saturating_sub(offset))
+}
+
 impl BertModel {
     /// Load a `bert`, `roberta`, `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, or `eurobert` encoder from GGUF.
     pub fn from_gguf(g: &Gguf) -> Result<BertModel> {
@@ -331,5 +366,33 @@ fn gguf_bert_hf_name(arch: BertArch, gguf: &str, layers: usize, split_gate: bool
             Some(format!("layers.{i}.{m}.{suffix}"))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod header_max_seq_tests {
+    use super::*;
+    use crate::gguf::{GgmlType, Header, TensorInfo};
+
+    #[test]
+    fn xlm_roberta_header_uses_position_embd_rows_minus_offset() -> Result<()> {
+        let header = Header {
+            version: 3,
+            alignment: 32,
+            data_start: 32,
+            metadata: vec![
+                ("xlm-roberta.context_length".into(), Value::U32(512)),
+                ("tokenizer.ggml.padding_token_id".into(), Value::U32(1)),
+            ],
+            tensors: vec![TensorInfo {
+                name: "position_embd.weight".into(),
+                dims: vec![768, 514],
+                ty: GgmlType::F32,
+                offset: 0,
+                nbytes: 768 * 514 * 4,
+            }],
+        };
+        assert_eq!(gguf_encoder_header_max_seq_len(&header, "xlm-roberta")?, 512);
+        Ok(())
     }
 }

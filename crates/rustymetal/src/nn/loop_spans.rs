@@ -252,6 +252,16 @@ impl LlamaModel {
         Err(Error::Internal("looped_layer_spans reported a span without backing config".into()))
     }
 
+    /// Active loop-pass count for single-span looped decoders (`Inkling-2`, `Nanbeige`, `GLM 5.4`),
+    /// or `0` for non-looped models. Preserves `1` when clamped via [`Self::set_loop_passes`].
+    pub fn configured_loop_passes(&self) -> usize {
+        self.nanbeige
+            .map(|s| s.loops)
+            .or_else(|| self.inkling2.as_deref().and_then(|i| i.config.loop_cfg.as_ref()).map(|l| l.num_passes))
+            .or_else(|| self.glm5.as_deref().and_then(|g| g.config.loop_cfg.as_ref()).map(|l| l.loop_cycles))
+            .unwrap_or(0)
+    }
+
     /// Batched cacheless training forward with an optional early-pass auxiliary exit (`1..=P - 1`).
     /// When `aux_pass` is `None`, delegates directly to [`LlamaModel::hidden_states_batch_padded`].
     pub(crate) fn hidden_states_batch_with_aux_exit(

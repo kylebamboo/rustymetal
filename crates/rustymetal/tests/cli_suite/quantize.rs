@@ -204,3 +204,27 @@ fn quantize_override_files_follow_cli_order() {
         assert!(stderr.contains(expected), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn quantize_missing_hf_dir_reports_missing_path_not_gguf_flag_error() {
+    let work = TmpPath::dir("quantize-missing-dir", "root");
+    let missing_dir = work.join("typo-hf-dir");
+    let out = work.join("out.gguf");
+    let (code, stdout, stderr) = run_code(&[
+        "quantize",
+        "--type",
+        "q8_0",
+        "--input",
+        missing_dir.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--name",
+        "demo",
+    ]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("typo-hf-dir") && !stderr.contains("not supported for GGUF input"),
+        "{stderr}"
+    );
+}

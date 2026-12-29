@@ -23,7 +23,9 @@ impl Inner {
         } else {
             0
         };
-        if keys <= self.by_hash.capacity() {
+        let cap = self.by_hash.capacity();
+        let used = keys.saturating_add(self.by_hash_removed);
+        if fresh == 0 || used <= cap || keys <= cap / 2 {
             return Ok(idle);
         }
         let bucket = size_of::<((bool, [u8; 32]), (u32, u64))>() + 1;
@@ -73,10 +75,14 @@ impl MediaStore {
         } else {
             Vec::new()
         };
+        let cap_before = g.by_hash.capacity();
         let bytes = fresh * size_of::<((bool, [u8; 32]), (u32, u64))>();
         g.by_hash
             .try_reserve(fresh)
             .map_err(|_| Error::Allocation { bytes })?;
+        if g.by_hash.capacity() != cap_before {
+            g.by_hash_removed = 0;
+        }
         for p in staged {
             g.clock += 1;
             let now = g.clock;
@@ -139,6 +145,58 @@ mod tests {
         assert!(result.is_ok());
         assert!(g.by_hash.capacity() > old_capacity);
         assert!(usage.peak_bytes > 0 && usage.peak_bytes <= scratch);
+        Ok(())
+    }
+
+    #[test]
+    fn video_handle_tombstone_rehash_fits_its_budget() -> Result<()> {
+        let store = MediaStore::new(7, 0);
+        let key_of = |i: usize| {
+            let mut key = [0; 32];
+            key[..size_of::<usize>()].copy_from_slice(&i.to_le_bytes());
+            key
+        };
+        // Fill the table to full capacity so probe groups are dense, remove a quarter of entries
+        // (leaving tombstones with len > capacity()/2 and len < capacity()), then insert fresh keys
+        // until hashbrown's `try_reserve(1)` must allocate a resized table while len < capacity().
+        let mut g = store.lock()?;
+        let mut next = 0usize;
+        while g.by_hash.capacity() < 512 || g.by_hash.len() < g.by_hash.capacity() {
+            g.by_hash.insert((false, key_of(next)), (next as u32 + 1, next as u64));
+            next += 1;
+        }
+        let cap = g.by_hash.capacity();
+        let drop_n = cap / 4;
+        for i in 0..drop_n {
+            if g.by_hash.remove(&(false, key_of(i))).is_some() {
+                g.by_hash_removed = g.by_hash_removed.saturating_add(1);
+            }
+        }
+        assert!(g.by_hash.len() > cap / 2 && g.by_hash.len() < cap);
+        let mut grew = false;
+        for removed in (drop_n..).take(cap * 2) {
+            assert!(g.by_hash.len() < cap, "must trigger rehash before reaching full capacity");
+            let scratch = g.video_reservation_scratch(1)?;
+            let (res, usage) = metal::test_alloc::heap_usage(|| g.by_hash.try_reserve(1));
+            assert!(res.is_ok());
+            assert!(
+                usage.peak_bytes <= scratch,
+                "tombstone rehash peak {} exceeded scratch {}",
+                usage.peak_bytes,
+                scratch
+            );
+            if usage.peak_bytes > 0 {
+                assert!(g.by_hash.capacity() > cap);
+                grew = true;
+                break;
+            }
+            g.by_hash.insert((false, key_of(next)), (next as u32 + 1, next as u64));
+            next += 1;
+            if g.by_hash.remove(&(false, key_of(removed))).is_some() {
+                g.by_hash_removed = g.by_hash_removed.saturating_add(1);
+            }
+        }
+        assert!(grew, "tombstone churn should trigger a hashbrown rehash allocation");
         Ok(())
     }
 }

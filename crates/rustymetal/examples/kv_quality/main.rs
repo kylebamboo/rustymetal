@@ -511,7 +511,7 @@ fn main() -> Result<()> {
             );
         }
         println!(
-            "teacher-forced over {n} positions: KL mean {:.3e} nats (positions >= 1024: {:.3e}), max {:.3e}; argmax agreement {:.2}%; perplexity full {:.4}, mode {:.4}",
+            "teacher-forced over {n} positions: KL mean {:.3e} nats (positions >= {tail_start}: {:.3e}), max {:.3e}; argmax agreement {:.2}%; perplexity full {:.4}, mode {:.4}",
             overall.mean(),
             tail.mean(),
             overall.max,
@@ -528,8 +528,8 @@ fn main() -> Result<()> {
             worst.iter().take(6).map(|&(k, p)| (format!("{k:.2}"), p)).collect::<Vec<_>>()
         );
         if decision_tokens {
-            decision.print("decision tokens (positions >= 1024)");
-            bulk.print("bulk syntax tokens (positions >= 1024)");
+            decision.print(&format!("decision tokens (positions >= {tail_start})"));
+            bulk.print(&format!("bulk syntax tokens (positions >= {tail_start})"));
         }
     }
 

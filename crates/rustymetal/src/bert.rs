@@ -10,6 +10,8 @@
 mod config;
 mod forward;
 mod gguf;
+#[doc(hidden)]
+pub use gguf::gguf_encoder_header_max_seq_len;
 mod head;
 mod load;
 pub use head::ClassHead;

@@ -212,7 +212,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             rustymetal::kvcache::kv_quant_name(kv.quant),
             kv.store_dt(m.activation_dtype()).name(),
             kv.quant.is_some_and(|q| q.is_sealed()),
-            m.nanbeige.map(|schedule| schedule.loops).unwrap_or(0),
+            m.configured_loop_passes(),
             kv.dyadic_sparse.map_or(0, |settings| settings.top_k),
         );
     }

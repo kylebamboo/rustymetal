@@ -106,6 +106,21 @@ class KvMatrixDispatch(unittest.TestCase):
                 self.assertEqual(row["status"], status)
                 self.assertEqual(row["results"][1]["tps"], "39.62")
 
+    def test_quality_oserror_classifies_as_quality_error(self):
+        args = SimpleNamespace(
+            context=32768, bench_bin="bench_matrix", quality_bin="missing_kv_quality",
+            steps=1, reps=1, corpus="corpus.txt",
+        )
+        base = (
+            "RESULT kind=kv_config kv_quant=q8 dyadic_top_k=0 loop_passes=0\n"
+            "RESULT kind=tg ctx=32768 tps=45.00\n"
+        )
+        row = {"mode": "q8", "path": "model.gguf", "loop_passes": None}
+        with mock.patch.object(kv_matrix, "timed", side_effect=[(base, 12.0), OSError("missing binary")]):
+            kv_matrix.run_arm(row, args)
+        self.assertEqual(row["status"], "quality-error")
+        self.assertIn("missing binary", row["quality_error"])
+
 
 class Footer(unittest.TestCase):
     def test_error_before_footer_survives(self):

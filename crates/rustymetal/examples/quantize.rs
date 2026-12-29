@@ -294,7 +294,14 @@ pub fn run_cli(raw_args: Vec<String>) {
         return;
     }
     let args = parse_args(raw_args).unwrap_or_else(|e| e.exit());
-    let mode = args.validate_mode(args.input.is_dir()).unwrap_or_else(|e| e.exit());
+    let mode = match std::fs::metadata(&args.input) {
+        Ok(meta) => args.validate_mode(meta.is_dir()).unwrap_or_else(|e| e.exit()),
+        Err(io_err) => match args.validate_mode(false) {
+            Ok(mode) => mode,
+            Err(_) if args.validate_mode(true).is_ok() => fail(format!("{}: {io_err}", args.input.display())),
+            Err(e) => e.exit(),
+        },
+    };
     let CliArgs { input, output, ple_export, imatrix_path, options, .. } = args;
     let (mut opts, name, pre) = apply_options(options, ple_export);
     if let Mode::QuantizeHf(qt) | Mode::QuantizeGguf(qt) = mode

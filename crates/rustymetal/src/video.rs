@@ -6,7 +6,9 @@ mod file;
 use crate::image::{RgbImage, jpeg};
 use crate::{Error, Result};
 
-pub use file::{FrameInput, StillFrame, probe_frame_input, read_regular_file_capped};
+pub use file::{
+    FrameInput, StillFrame, probe_frame_input, probe_frame_input_with_encoded, read_regular_file_capped,
+};
 
 const MAX_ENCODED: usize = 16_777_216;
 const MAX_SAMPLE: usize = 4_194_304;

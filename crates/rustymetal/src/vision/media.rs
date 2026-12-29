@@ -183,7 +183,9 @@ impl Inner {
         idle.sort_unstable_by_key(|(t, _)| *t);
         let excess = self.by_hash.len() - MAX_REMEMBERED_IMAGES * 3 / 4;
         for (_, k) in idle.into_iter().take(excess) {
-            self.by_hash.remove(&k);
+            if self.by_hash.remove(&k).is_some() {
+                self.by_hash_removed = self.by_hash_removed.saturating_add(1);
+            }
         }
     }
 }
@@ -191,6 +193,8 @@ impl Inner {
 struct Inner {
     /// (is_audio, content hash) -> (handle, last use on `clock`)
     by_hash: HashMap<(bool, [u8; 32]), (u32, u64)>,
+    /// Upper bound on tombstone slots in `by_hash` since the last table resize.
+    by_hash_removed: usize,
     entries: HashMap<u32, (Arc<MediaEntry>, u64)>,
     next_vision: u32,
     next_audio: u32,
@@ -259,7 +263,7 @@ impl MediaStore {
     /// `placeholder`: the vocabulary id an image position stands for (e.g. `<|image_pad|>`);
     /// `budget_bytes`: projector rows kept for reuse (shared across vision and audio).
     pub fn new(placeholder: u32, budget_bytes: usize) -> MediaStore {
-        let inner = Inner { by_hash: HashMap::new(), entries: HashMap::new(), next_vision: 0, next_audio: 0, clock: 0, bytes: 0 };
+        let inner = Inner { by_hash: HashMap::new(), by_hash_removed: 0, entries: HashMap::new(), next_vision: 0, next_audio: 0, clock: 0, bytes: 0 };
         MediaStore {
             inner: Mutex::new(inner),
             placeholder,
@@ -373,7 +377,11 @@ impl MediaStore {
         let raw = *next;
         *next += 1;
         let h = if is_audio { AUDIO_BIT | raw } else { raw };
+        let cap_before = g.by_hash.capacity();
         g.by_hash.insert((is_audio, key), (h, now));
+        if g.by_hash.capacity() != cap_before {
+            g.by_hash_removed = 0;
+        }
         g.forget_oldest_keys(Vec::new());
         Ok(h)
     }
@@ -384,7 +392,11 @@ impl MediaStore {
         let mut g = self.lock()?;
         g.clock += 1;
         let now = g.clock;
+        let cap_before = g.by_hash.capacity();
         g.by_hash.entry((is_audio, key)).or_insert((handle, now));
+        if g.by_hash.capacity() != cap_before {
+            g.by_hash_removed = 0;
+        }
         g.forget_oldest_keys(Vec::new());
         Ok(())
     }

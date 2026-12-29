@@ -83,7 +83,7 @@ def run_arm(row, args):
             if quality["text_tokens"] != args.context:
                 raise ValueError(f"corpus yielded {quality['text_tokens']} tokens, expected {depth}")
             row["quality"] = quality
-        except (SystemExit, ValueError, KeyError, StopIteration) as error:
+        except (SystemExit, OSError, ValueError, KeyError, StopIteration) as error:
             row.update(status="quality-error", quality_error=str(error))
 
 

@@ -98,6 +98,13 @@ impl StillFrame {
 /// Classify local frame-list inputs and consume encoded video before weight loading.
 #[doc(hidden)]
 pub fn probe_frame_input(path: &Path) -> Result<FrameInput> {
+    probe_frame_input_with_encoded(path, true)
+}
+
+/// Classify a local frame-list entry, rejecting encoded video immediately after the 16-byte
+/// prefix check when `allow_encoded` is false (multi-entry `--video-frames`).
+#[doc(hidden)]
+pub fn probe_frame_input_with_encoded(path: &Path, allow_encoded: bool) -> Result<FrameInput> {
     let avi_name = path
         .extension()
         .and_then(|s| s.to_str())
@@ -143,6 +150,11 @@ pub fn probe_frame_input(path: &Path) -> Result<FrameInput> {
         || p.starts_with(b"\x00\x00\x01")
         || p.starts_with(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11");
     if video && !still {
+        if !allow_encoded {
+            return Err(Error::InvalidArgument(
+                "video: encoded video cannot be combined with additional --video-frames entries".into(),
+            ));
+        }
         return read(file, len, p).map(FrameInput::Encoded);
     }
     Ok(FrameInput::Still(StillFrame {

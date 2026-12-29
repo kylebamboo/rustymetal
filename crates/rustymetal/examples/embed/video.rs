@@ -2,20 +2,16 @@ use super::*;
 use rustymetal::gguf::{Arch, Value, parse_header_from_file};
 use rustymetal::json::{self, Json};
 use rustymetal::nn::ArchId;
-use rustymetal::video::{EncodedVideo, FrameInput, StillFrame, probe_frame_input};
+use rustymetal::video::{EncodedVideo, FrameInput, StillFrame, probe_frame_input_with_encoded};
 use rustymetal::vision::ProjectorKind;
 
 pub(super) fn read(paths: &[PathBuf]) -> Result<(Option<Vec<u8>>, Vec<StillFrame>)> {
+    let allow_encoded = paths.len() == 1;
     let mut frames = Vec::with_capacity(paths.len());
     for path in paths {
-        match probe_frame_input(path)? {
+        match probe_frame_input_with_encoded(path, allow_encoded)? {
             FrameInput::Still(frame) => frames.push(frame),
             FrameInput::Encoded(bytes) => {
-                if paths.len() != 1 {
-                    return Err(Error::InvalidArgument(
-                        "video: encoded video cannot be combined with additional --video-frames entries".into(),
-                    ));
-                }
                 return Ok((Some(bytes), frames));
             }
         }
@@ -75,18 +71,9 @@ fn model_header(path: &Path, encoder: bool) -> Result<(usize, usize, Tokenizer)>
                     .filter(|&v| v > 0)
                     .ok_or_else(|| Error::Format(format!("GGUF encoder: missing {key}")))
             };
-            let offset = if matches!(arch, "roberta" | "xlm-roberta") {
-                g.get("tokenizer.ggml.padding_token_id")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(1) as usize
-                    + 1
-            } else {
-                0
-            };
             (
                 read("embedding_length")?,
-                read("context_length")?.saturating_sub(offset),
+                rustymetal::bert::gguf_encoder_header_max_seq_len(&g, arch)?,
             )
         } else {
             let name = name.ok_or_else(|| {
