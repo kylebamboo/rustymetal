@@ -82,9 +82,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
     if let Some(p) = opt_usize(&root, "port")? {
         router.port = u16::try_from(p).map_err(|_| Error::InvalidArgument(format!("invalid port {p}")))?;
     }
-    if let Some(k) = opt_str(&root, "api_key")? {
-        router.api_key = Some(k);
-    }
+    router.api_key = opt_str(&root, "api_key")?.filter(|k| !k.is_empty());
     if let Some(m) = opt_bool(&root, "metrics")? {
         router.metrics = m;
     }

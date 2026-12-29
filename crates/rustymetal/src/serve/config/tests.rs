@@ -93,6 +93,12 @@ fn parses_router_config_with_defaults_and_overrides() {
 }
 
 #[test]
+fn empty_router_api_key_is_unset() {
+    let cfg = parse_router_config_json(r#"{"api_key":"","models":[{"path":"model.gguf"}]}"#).unwrap();
+    assert_eq!(cfg.router.api_key, None);
+}
+
+#[test]
 fn mtp_draft_p_min_validation_and_json_parsing() {
     assert!(ServeConfig { mtp_draft_p_min: 0.0, ..ServeConfig::default() }.validate().is_ok());
     assert!(ServeConfig { mtp_draft_p_min: 1.0, ..ServeConfig::default() }.validate().is_ok());

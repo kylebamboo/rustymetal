@@ -138,6 +138,7 @@ fn cli_serve_router_api_key_precedence_e2e() {
     let dummy_json = Json::String(dummy_path.display().to_string()).to_json();
     for (cli, file, env, winner) in [
         (None, None, "env-key", Some("env-key")),
+        (None, Some(""), "env-key", Some("env-key")),
         (None, Some("router-key"), "env-key", Some("router-key")),
         (Some("cli-key"), Some("router-key"), "env-key", Some("cli-key")),
         (Some("cli-key"), None, "env-key", Some("cli-key")),
