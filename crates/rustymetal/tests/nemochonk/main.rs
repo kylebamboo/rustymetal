@@ -6,6 +6,7 @@
 
 mod convert_and_surface;
 mod fp_invariants;
+mod mixed_quant;
 mod mtp;
 mod safety_and_refusals;
 mod t1_kernels;
