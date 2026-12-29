@@ -53,6 +53,7 @@ pub(crate) fn encode_tensor_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
             .iter()
             .flat_map(|&v| (reference::dtype::Dtype::BF16.store(v) as u16).to_le_bytes())
             .collect(),
+        GgmlType::Q4_0 => reference::gguf_quant::quantize_q4_0(vals, None).unwrap(),
         GgmlType::Q8_0 => {
             let mut out = Vec::with_capacity((vals.len() / 32) * 34);
             for block in vals.as_chunks::<32>().0 {
@@ -217,6 +218,17 @@ impl Default for SynthGemma4Opts {
 /// - Layer 2: Global (`is_swa = false`, `head_dim_global = 264 > 256`, `hkv = 1`, `k_eq_v` without `attn_v`,
 ///   proportional `rope_freqs.weight` `[132]` with `1.0`, `1e30`, and `+inf` entries)
 pub(crate) fn write_synth_gemma4_gguf(path: &Path, o: &SynthGemma4Opts) {
+    let w_ty = if o.quant_q8 {
+        GgmlType::Q8_0
+    } else if o.weight_bf16 {
+        GgmlType::BF16
+    } else {
+        GgmlType::F32
+    };
+    write_synth_gemma4_with_weight_type(path, o, w_ty);
+}
+
+fn write_synth_gemma4_with_weight_type(path: &Path, o: &SynthGemma4Opts, w_ty: GgmlType) {
     let arch = "gemma4";
     let (d, im, h, hd_swa, hd_glo, swa_w, n_layers, vocab) = (32usize, 64usize, 2usize, 8usize, 264usize, 3usize, 3usize, 64usize);
     let is_swa = vec![true, true, false];
@@ -279,13 +291,6 @@ pub(crate) fn write_synth_gemma4_gguf(path: &Path, o: &SynthGemma4Opts) {
         ]);
     }
 
-    let w_ty = if o.quant_q8 {
-        GgmlType::Q8_0
-    } else if o.weight_bf16 {
-        GgmlType::BF16
-    } else {
-        GgmlType::F32
-    };
 
     let mut entries: Vec<(TensorSpec, Vec<u8>)> = Vec::new();
     let mut seed = 900u64;
@@ -391,19 +396,25 @@ mod parity;
 mod safetensors;
 mod vision;
 
-/// The Gemma 4 loader releases each block-quantised tensor's file pages once it is repacked.
+/// Repacked Gemma 4 weights release their file pages. Verbatim Q8_0 weights retain them.
 #[test]
-fn gemma4_load_releases_quantised_file_pages() {
+fn gemma4_load_releases_only_repacked_quantised_file_pages() {
     let tmp = TmpPath::dir("rustymetal_gemma4", "release");
-    let path = tmp.join("g4_q8.gguf");
-    write_synth_gemma4_gguf(&path, &SynthGemma4Opts::default());
-    for dev in [Device::Cpu, Device::Gpu] {
-        let g = Gguf::open(&path, dev).unwrap();
-        assert_eq!(g.released_bytes(), 0);
-        let _m = g.load_model().unwrap();
-        let quantised: usize = g.tensors().iter().filter(|t| t.ty.dtype().is_none()).map(|t| t.nbytes).sum();
-        assert!(quantised > 0);
-        assert_eq!(g.released_bytes(), quantised, "{dev:?}");
+    for ty in [GgmlType::Q4_0, GgmlType::Q8_0] {
+        let path = tmp.join(format!("g4_{ty:?}.gguf"));
+        write_synth_gemma4_with_weight_type(&path, &SynthGemma4Opts::default(), ty);
+        for dev in [Device::Cpu, Device::Gpu] {
+            let g = Gguf::open(&path, dev).unwrap();
+            assert_eq!(g.released_bytes(), 0);
+            let m = g.load_model().unwrap();
+            let quantised: usize = g.tensors().iter().filter(|t| t.ty == ty).map(|t| t.nbytes).sum();
+            assert!(quantised > 0);
+            let expected = if ty == GgmlType::Q4_0 { quantised } else { 0 };
+            assert_eq!(g.released_bytes(), expected, "{dev:?} {ty:?}");
+            if ty == GgmlType::Q8_0 {
+                assert!(m.weight_bytes_split().1 > 0, "{dev:?}: Q8_0 weights stay mapped");
+            }
+        }
     }
 }
 

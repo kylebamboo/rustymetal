@@ -465,10 +465,9 @@ fn qwen35moe_split_gguf_inference_and_expert_qlora_gpu_eq_cpu() {
         assert_eq!((g.shard_count(), g.tensors().len()), (2, gts.len()));
         assert_eq!(g.released_bytes(), 0);
         let mut m = g.load_model().unwrap();
-        // every block-quantised tensor's file pages, in both shards, are released once repacked
-        let quantised: usize = g.tensors().iter().filter(|t| t.ty.dtype().is_none()).map(|t| t.nbytes).sum();
-        assert!(quantised > 0);
-        assert_eq!(g.released_bytes(), quantised, "{dev:?}: quantised bytes released across shards");
+        assert!(g.tensors().iter().any(|t| t.ty == GgmlType::Q8_0));
+        assert_eq!(g.released_bytes(), 0, "{dev:?}: verbatim Q8_0 keeps its file pages");
+        assert!(m.weight_bytes_split().1 > 0, "{dev:?}: split Q8_0 weights stay mapped");
         assert!(m.config.moe.as_ref().unwrap().norm_topk_prob);
         assert_eq!(logits(&m, &toks), base_logits, "{dev:?}: split qwen35moe != single");
         let mut cache = m.new_cache();
