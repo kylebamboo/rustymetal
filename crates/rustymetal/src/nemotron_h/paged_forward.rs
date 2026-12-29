@@ -1,4 +1,4 @@
-//! Paged KV forward for LFM2 and Exact Nemotron-H single-mixer blocks.
+//! Paged KV forward for LFM2 and Nemotron-H (Exact and Fast dense) single-mixer blocks.
 
 use super::{NemotronHExtra, NhMixer};
 use crate::kvcache::pool::PagedSpillRouteLayer;
@@ -235,6 +235,9 @@ pub(crate) fn forward_batch_tokens_paged_nh(
         }
         if materialize {
             block_roots.push(x.clone());
+            if let Some(ref nh_h) = next_h {
+                block_roots.push(nh_h.clone());
+            }
             staged_blocks.push(block_roots);
         }
     }

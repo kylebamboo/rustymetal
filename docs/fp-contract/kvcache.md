@@ -1172,11 +1172,16 @@ The transaction copies the F32 state out of the packed scan output and materiali
 before publishing the new prefix, which requires all blocks and the logits to evaluate successfully.
 A failed append leaves the previous prefix usable.
 
-Nemotron-H supports dense unquantised storage in Exact CPU or Metal execution with `--attn exact`
-or `--attn flash` (the latter requires `D <= 512`). Fast execution and quantised, sealed, or sparse
-KV return `"--paged-kv: Nemotron-H requires Exact execution and dense unquantised KV"`.
-The 0-ULP contract covers logits, logical K/V, and both Mamba2 states against contiguous execution
-at the same attention implementation, dtype and per-slot chunk boundaries.
+Nemotron-H supports dense unquantised storage in Exact (CPU or Metal) and Fast (Metal GPU)
+execution with `--attn exact` or `--attn flash` (the latter requires `D <= 512`; `--attn auto`
+resolves to `flash` on Fast GPU as on `Standard`/`LFM2`, with automatic T2 fallback
+`t1_attn_flash_paged_t2[_flash]_fallback` for unsupported Fast paged head dimensions). Quantised,
+sealed, or sparse KV return `"--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV"`;
+spilling and pure-Mamba (zero attention) models remain refused before pool allocation.
+The Exact 0-ULP contract covers logits, logical K/V, and both Mamba2 states against contiguous
+execution at the same attention implementation, dtype and per-slot chunk boundaries. Fast GPU
+paged execution repeats at 0-ULP across identical device/shape/chunk schedules and page
+permutations/CoW, and satisfies the dense Fast paged attention bounds below.
 
 The GGUF header estimate uses parsed topology when available. The metadata fallback excludes
 `nextn_predict_layers` from the body count. Qwen3.5 uses the Boolean `attention.recurrent_layers`

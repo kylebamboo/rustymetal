@@ -150,18 +150,38 @@ fn nemotron_h_paged_exact_bit_parity() -> Result<()> {
 fn nemotron_h_paged_modes_fail_before_pool_allocation() -> Result<()> {
     let _telemetry = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _alloc = ALLOC_GATE.read().unwrap_or_else(|err| err.into_inner());
+    const DENSE_ONLY: &str = "--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV";
+    const RECURRENT: &str = "paged_kv: model has recurrent state; paged KV is not supported";
     let path = TmpPath::new("rmx-paged-nemotron-refuse", "model.gguf");
     write_paged_nemotron_fixture(&path, false, Dtype::F32)?;
-    let mut model = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    let mut model = Gguf::open(&path, Device::Gpu)?.load_model()?;
     let refusal = |cfg: KvCacheConfig, model: &rustymetal::nn::LlamaModel| {
-        assert!(matches!(PagedKvPool::for_model(model, 1, 4, &cfg), Err(Error::Unsupported(msg))
-            if msg == "--paged-kv: Nemotron-H requires Exact execution and dense unquantised KV"));
+        assert!(matches!(PagedKvPool::check_eligible(model, &cfg), Err(Error::Unsupported(msg)) if msg == DENSE_ONLY));
+        assert!(matches!(PagedKvPool::for_model(model, 1, 4, &cfg), Err(Error::Unsupported(msg)) if msg == DENSE_ONLY));
     };
-    model.exec_mode = ExecMode::Fast;
-    refusal(KvCacheConfig::default(), &model);
-    model.exec_mode = ExecMode::Exact;
-    for q in [KvQuant::Auto, KvQuant::Q8, KvQuant::Tq4, KvQuant::SealedTq4] {
-        refusal(KvCacheConfig { quant: Some(q), ..Default::default() }, &model);
+    for mode in [ExecMode::Fast, ExecMode::Exact] {
+        model.exec_mode = mode;
+        assert!(PagedKvPool::check_eligible(&model, &KvCacheConfig::default()).is_ok(), "{mode:?} dense admitted");
+        for q in [
+            KvQuant::Auto, KvQuant::Q8, KvQuant::Tq4, KvQuant::TqK8V4,
+            KvQuant::SealedTq4, KvQuant::TqK4V2, KvQuant::TqK3V2,
+        ] {
+            refusal(KvCacheConfig { quant: Some(q), ..Default::default() }, &model);
+        }
+        refusal(
+            KvCacheConfig { dyadic_sparse: Some(rustymetal::kvcache::DyadicSparseConfig::new(4)), ..Default::default() },
+            &model,
+        );
+    }
+    // Pure-Mamba (zero attention layers) stays refused with ERR_RECURRENT_UNSUPPORTED in both Fast and Exact.
+    let pure_path = TmpPath::new("rmx-paged-nemotron-pure-mamba", "model.gguf");
+    super::paged_hybrid_fixtures::write_tiny_nemotron_h_mamba_gguf(&pure_path)?;
+    let mut pure = Gguf::open(&pure_path, Device::Gpu)?.load_model()?;
+    for mode in [ExecMode::Fast, ExecMode::Exact] {
+        pure.exec_mode = mode;
+        for cfg in [KvCacheConfig::default(), KvCacheConfig { quant: Some(KvQuant::Tq4), ..Default::default() }] {
+            assert!(matches!(PagedKvPool::for_model(&pure, 1, 4, &cfg), Err(Error::Unsupported(msg)) if msg == RECURRENT));
+        }
     }
     Ok(())
 }

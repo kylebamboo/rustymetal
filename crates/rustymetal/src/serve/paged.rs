@@ -165,12 +165,12 @@ impl PagedEngineState {
         let geom = PagedPoolGeometry::from_model(model, &kv_cfg)?;
         kv_cfg.validate(PagedKvPool::validation_dim(geom.head_dim, kv_cfg.quant))?;
         kv_cfg.check_activation(model.activation_dtype())?;
+        kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
         let raw = paged_raw_bytes(model, &kv_cfg, num_slots, radix_cap_override);
         let resident = paged_resident_weight_bytes(model, model.weight_bytes() as u64);
         check_paged_pool_budget(model, &kv_cfg, num_blocks, resident.saturating_add(raw as u64), None)?;
         let pool = PagedKvPool::for_model(model, num_blocks, block, &kv_cfg)?;
         let spill = if kv_spill.enabled() {
-            kv_spill.validate(true, sealed && model.exec_mode == ExecMode::Fast && model.device == Device::Gpu)?;
             let rt = super::spill_arena::PagedSpillRuntime::new(num_slots, pool.layers(), kv_spill.clone())?;
             pool.set_on_block_free(rt.arena.invalidation_hook());
             Some(rt)
@@ -711,4 +711,37 @@ pub(in crate::serve) fn late_bind_paged_radix_prefix(
         slot.id, act.job.req_id
     );
     Some(rn)
+}
+
+#[cfg(test)]
+mod nemotron_fast_tests {
+    use super::*;
+    use crate::gguf::{ArrayValue, Value};
+
+    #[test]
+    fn nemotron_h_fast_vs_exact_budget_parity_and_refusals() -> Result<()> {
+        let path = crate::tmp_path::TmpPath::new("rmx-paged-nh-fast-unit", "model.gguf");
+        let u = |k: &str, v: u32| (format!("nemotron_h_moe.{k}"), Value::U32(v));
+        let md = vec![
+            ("general.architecture".into(), Value::String("nemotron_h_moe".into())),
+            u("block_count", 2), u("embedding_length", 32), u("attention.head_count", 4),
+            ("nemotron_h_moe.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(vec![0, 2]))),
+            u("attention.key_length", 8), u("attention.value_length", 8),
+            ("nemotron_h_moe.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
+            ("nemotron_h_moe.feed_forward_length".into(), Value::Array(ArrayValue::U32(vec![0, 0]))),
+            u("ssm.inner_size", 32), u("ssm.time_step_rank", 4), u("ssm.state_size", 16),
+            u("ssm.group_count", 2), u("ssm.conv_kernel", 4), u("vocab_size", 128),
+        ];
+        crate::gguf_write::GgufWriter::new(std::fs::File::create(&path).map_err(|e| Error::Io(e.to_string()))?, &md, vec![])?.finish()?;
+        let kv = KvCacheConfig { prefill_chunk: Some(32), ..Default::default() };
+        let exact = estimate_path_paged_kv_bytes_checked(&path, 512, 2, &kv, false, 32, None)?;
+        let fast = estimate_path_paged_kv_bytes_checked(&path, 512, 2, &kv, true, 32, None)?;
+        assert_eq!(fast, exact);
+        assert!(fast.is_some());
+        for bad in [KvCacheConfig { quant: Some(KvQuant::Tq4), ..kv }, KvCacheConfig { dyadic_sparse: Some(crate::kvcache::DyadicSparseConfig::new(4)), ..kv }] {
+            assert!(matches!(estimate_path_paged_kv_bytes_checked(&path, 512, 2, &bad, true, 32, None),
+                Err(Error::Unsupported(m)) if m == "--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV"));
+        }
+        Ok(())
+    }
 }

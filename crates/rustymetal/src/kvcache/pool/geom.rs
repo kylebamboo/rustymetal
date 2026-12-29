@@ -13,16 +13,16 @@ use crate::{Device, Dtype, Error, ExecMode, Result};
 /// Pinned refusal string for non-eligible recurrent architectures (e.g. pure-Mamba Nemotron-H, Qwen4).
 pub(crate) const ERR_RECURRENT_UNSUPPORTED: &str =
     "paged_kv: model has recurrent state; paged KV is not supported";
-/// Pinned refusal string for Nemotron-H paged modes outside this Exact slice.
-pub(crate) const ERR_NEMOTRON_H_DENSE_EXACT: &str =
-    "--paged-kv: Nemotron-H requires Exact execution and dense unquantised KV";
+/// Pinned refusal string for non-dense Nemotron-H Mamba2 paged KV modes.
+pub(crate) const ERR_NEMOTRON_H_DENSE_ONLY: &str =
+    "--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV";
 
-pub(crate) fn check_nemotron_h_paged_mode(has_attention: bool, mode: ExecMode, kv: &KvCacheConfig) -> Result<()> {
+pub(crate) fn check_nemotron_h_paged_mode(has_attention: bool, _mode: ExecMode, kv: &KvCacheConfig) -> Result<()> {
     if !has_attention {
         return Err(Error::Unsupported(ERR_RECURRENT_UNSUPPORTED.into()));
     }
-    if mode != ExecMode::Exact || kv.quant.is_some() || kv.dyadic_sparse.is_some() {
-        return Err(Error::Unsupported(ERR_NEMOTRON_H_DENSE_EXACT.into()));
+    if kv.quant.is_some() || kv.dyadic_sparse.is_some() {
+        return Err(Error::Unsupported(ERR_NEMOTRON_H_DENSE_ONLY.into()));
     }
     Ok(())
 }

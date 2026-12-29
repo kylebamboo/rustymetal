@@ -15,6 +15,7 @@ mod paged_hybrid_fixtures;
 mod paged_hybrid_recurrent;
 mod paged_kv_core;
 mod paged_nemotron_h;
+mod paged_nemotron_h_fast;
 
 #[path = "../../support/paged_nemotron_h.rs"]
 mod paged_nemotron_h_fixture;

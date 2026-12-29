@@ -1,4 +1,4 @@
-//! Public entry-point coverage for dense Exact Nemotron-H paged serving.
+//! Public entry-point coverage for dense Exact and Fast Nemotron-H paged serving.
 
 #[path = "../support/paged_nemotron_h.rs"]
 mod fixture;
@@ -18,8 +18,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const EXACT_DENSE: &str = "--paged-kv: Nemotron-H requires Exact execution and dense unquantised KV";
+const DENSE_ONLY: &str = "--paged-kv: Nemotron-H Mamba2 requires dense unquantised KV";
 const RECURRENT: &str = "paged_kv: model has recurrent state; paged KV is not supported";
+const SPILL_REQUIRES_SEALED: &str =
+    "KV spill flags (--kv-spill-*) require --paged-kv with sealed KV quantization (tq4, tq-k4v2, or tq-k3v2 on Fast GPU)";
 
 fn write_header(path: &Path, arch: &str, block_count: u32, kv_heads: Vec<u32>) {
     let key = |name| format!("{arch}.{name}");
@@ -58,6 +60,8 @@ fn assert_cli_refusal(args: &[&str], expected: &str) {
 #[test]
 fn nemotron_paged_refuses_incompatible_requests_before_weights() {
     let dir = TmpPath::dir("rmx-cli-nemotron-paged", "cases");
+    let spill_dir = dir.join("spill");
+    let spill_str = spill_dir.to_str().unwrap();
     for arch in ["nemotron_h", "nemotron_h_moe"] {
         let hybrid = dir.join(format!("{arch}.gguf"));
         write_header(&hybrid, arch, 2, vec![0, 2]);
@@ -68,23 +72,57 @@ fn nemotron_paged_refuses_incompatible_requests_before_weights() {
             "--paged-kv cannot be combined with --low-mem",
         );
         for args in [
-            vec!["--paged-kv", "--fast", "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-quant", "q8", "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-quant", "tq4", "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-quant", "tq-k8v4", "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-quant", "tq-k4v2", "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-quant", "tq-k3v2", "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-quant", "auto", "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-sparse-top-k", "8", "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-quant", "tq4", "--kv-spill-dir", spill_str, "-m", path],
+            vec!["--paged-kv", "--fast", "--kv-quant", "tq4", "-m", &alias],
             vec!["--paged-kv", "--cpu", "--kv-quant", "q8", "-m", path],
             vec!["--paged-kv", "--cpu", "--kv-quant", "tq4", "-m", path],
             vec!["--paged-kv", "--cpu", "--kv-sparse-top-k", "8", "-m", path],
-            vec!["--paged-kv", "--fast", "-m", &alias],
         ] {
-            assert_cli_refusal(&args, EXACT_DENSE);
+            assert_cli_refusal(&args, DENSE_ONLY);
         }
+        let cli_spill = format!("invalid argument: {SPILL_REQUIRES_SEALED}");
+        assert_cli_refusal(&["--paged-kv", "--fast", "--kv-spill-dir", spill_str, "-m", path], &cli_spill);
+        assert_cli_refusal(&["--paged-kv", "--fast", "--kv-gpu-pages", "16", "-m", path], &cli_spill);
 
-        let config = dir.join(format!("{arch}.json"));
         let json_path = Json::String(path.into()).to_json();
-        std::fs::write(&config, format!(r#"{{"models":[{{"alias":"nh","path":{json_path},"paged_kv":true}}]}}"#)).unwrap();
-        assert_cli_refusal(&["--models-config", config.to_str().unwrap()], EXACT_DENSE);
+        let json_spill = Json::String(spill_str.into()).to_json();
+        // Fast GPU dense Nemotron-H router config is admitted (default exec_mode = Fast on GPU).
+        let ok_json = format!(r#"{{"models":[{{"alias":"nh","path":{json_path},"paged_kv":true}}]}}"#);
+        let parsed = rustymetal::serve::config::parse_router_config_json(&ok_json).unwrap();
+        assert_eq!(parsed.models[0].exec_mode, ExecMode::Fast);
+        assert!(parsed.models[0].serve.paged_kv);
+
+        // Router config refuses quantised/sealed/sparse/spill Nemotron-H before weight load.
+        for (name, extra, expected) in [
+            ("tq4", r#","kv_quant":"tq4""#, DENSE_ONLY),
+            ("sealed", r#","kv_quant":"tq-k4v2""#, DENSE_ONLY),
+            ("sparse", r#","kv_sparse_top_k":8"#, DENSE_ONLY),
+            ("spill", &format!(r#","kv_spill_dir":{json_spill}"#), SPILL_REQUIRES_SEALED),
+        ] {
+            let config = dir.join(format!("{arch}-{name}.json"));
+            std::fs::write(
+                &config,
+                format!(r#"{{"models":[{{"alias":"nh","path":{json_path},"paged_kv":true{extra}}}]}}"#),
+            ).unwrap();
+            assert_cli_refusal(&["--models-config", config.to_str().unwrap()], expected);
+        }
 
         let pure_mamba = dir.join(format!("{arch}-mamba.gguf"));
         write_header(&pure_mamba, arch, 2, vec![0, 0]);
-        assert_cli_refusal(&["--paged-kv", "--cpu", "-m", pure_mamba.to_str().unwrap()], RECURRENT);
+        for flag in ["--cpu", "--fast"] {
+            assert_cli_refusal(&["--paged-kv", flag, "-m", pure_mamba.to_str().unwrap()], RECURRENT);
+            assert_cli_refusal(
+                &["--paged-kv", flag, "--kv-quant", "tq4", "-m", pure_mamba.to_str().unwrap()],
+                RECURRENT,
+            );
+        }
     }
 }
 
@@ -193,10 +231,12 @@ fn completion(addr: SocketAddr, prompt: &str, prefix: Option<usize>) -> (Json, u
     (choice, cached)
 }
 
-fn run_nemotron_requests(path: &Path, paged: bool) -> (Json, u64, Json, u64) {
+fn run_nemotron_requests_mode(
+    path: &Path, paged: bool, device: Device, mode: ExecMode, attn: AttnImpl,
+) -> (Json, u64, Json, u64) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let gguf = Gguf::open(path, Device::Cpu).unwrap();
+    let gguf = Gguf::open(path, device).unwrap();
     let tokenizer = rustymetal::tokenizer::Tokenizer::from_gguf_header(gguf.header()).unwrap();
     let prefix = "The common Nemotron test prefix before the final branches.";
     let prefix_ids = tokenizer.encode(prefix, false).unwrap();
@@ -204,8 +244,8 @@ fn run_nemotron_requests(path: &Path, paged: bool) -> (Json, u64, Json, u64) {
     assert!(tokenizer.encode(&prompt, false).unwrap().starts_with(&prefix_ids));
     let divergent = "The separate Nemotron test prefix with a different branch.";
     let mut model = gguf.load_model().unwrap();
-    model.attn_impl = AttnImpl::Exact;
-    model.exec_mode = ExecMode::Exact;
+    model.attn_impl = attn;
+    model.exec_mode = mode;
     let cfg = ServeConfig {
         paged_kv: paged,
         ctx_size: 128,
@@ -234,6 +274,10 @@ fn run_nemotron_requests(path: &Path, paged: bool) -> (Json, u64, Json, u64) {
     outcome.unwrap()
 }
 
+fn run_nemotron_requests(path: &Path, paged: bool) -> (Json, u64, Json, u64) {
+    run_nemotron_requests_mode(path, paged, Device::Cpu, ExecMode::Exact, AttnImpl::Exact)
+}
+
 #[test]
 fn nemotron_paged_http_reuses_exact_anchor_and_replays_divergent_prefix() {
     let dir = TmpPath::dir("rmx-serve-nemotron-paged", "fixtures");
@@ -246,5 +290,23 @@ fn nemotron_paged_http_reuses_exact_anchor_and_replays_divergent_prefix() {
         assert_eq!(paged_divergent, contiguous_divergent);
         assert!(reused > no_reuse);
         assert_eq!(divergent_reuse, no_divergent_reuse);
+    }
+}
+
+#[test]
+fn nemotron_paged_fast_http_reuses_exact_anchor_and_repeats_deterministically() {
+    let dir = TmpPath::dir("rmx-serve-nemotron-paged-fast", "fixtures");
+    for moe in [false, true] {
+        let model = dir.join(if moe { "moe-fast.gguf" } else { "dense-fast.gguf" });
+        fixture::write_paged_nemotron_fixture(&model, moe, Dtype::BF16).unwrap();
+        let (run1, reused1, div1, div_reused1) =
+            run_nemotron_requests_mode(&model, true, Device::Gpu, ExecMode::Fast, AttnImpl::Flash);
+        let (run2, reused2, div2, div_reused2) =
+            run_nemotron_requests_mode(&model, true, Device::Gpu, ExecMode::Fast, AttnImpl::Flash);
+        assert_eq!(run1, run2, "moe={moe}: Fast GPU paged HTTP completion must repeat identically");
+        assert_eq!(div1, div2, "moe={moe}: Fast GPU paged HTTP divergent completion must repeat identically");
+        assert!(reused1 > 0 && reused1 == reused2);
+        assert_eq!(div_reused1, 0);
+        assert_eq!(div_reused2, 0);
     }
 }
