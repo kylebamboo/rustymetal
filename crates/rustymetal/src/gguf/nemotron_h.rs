@@ -156,6 +156,17 @@ fn mamba_config(name: &str, need: &impl Fn(&str) -> Result<usize>, eps: f32) -> 
     Ok(cfg)
 }
 
+fn check_attention_widths(heads: usize, kv_heads: usize, head_dim: usize) -> Result<()> {
+    for count in [heads, kv_heads] {
+        let width = count.checked_mul(head_dim)
+            .ok_or_else(|| md_err("Nemotron-H attention projection width overflows"))?;
+        if u32::try_from(width).is_err() {
+            return Err(md_err("Nemotron-H attention projection width exceeds u32::MAX"));
+        }
+    }
+    Ok(())
+}
+
 fn block_kind(kv_heads: usize, ff: usize, moe: bool) -> NhKind {
     match (kv_heads, ff) {
         (0, 0) => NhKind::Mamba,
@@ -226,9 +237,7 @@ pub(crate) fn nemotron_h_paged_header(h: &super::Header, arch: &str) -> Result<N
     let head_dim = usize_value("attention.key_length")
         .or_else(|| usize_value("embedding_length").map(|d| d / heads))
         .filter(|&d| d > 0).ok_or_else(|| md_err("cannot tell the attention head size"))?;
-    if heads.checked_mul(head_dim).is_none() || kv_heads.checked_mul(head_dim).is_none() {
-        return Err(md_err("Nemotron-H paged KV attention width overflows"));
-    }
+    check_attention_widths(heads, kv_heads, head_dim)?;
     if usize_value("attention.value_length").is_some_and(|v| v != head_dim) {
         return Err(Error::Unsupported("Nemotron-H value head size != key head size".into()));
     }
@@ -275,6 +284,7 @@ impl Gguf {
             return Err(Error::Unsupported(format!("{name}: layer {i} has {} heads / {} KV heads, others {h0} / {a0}", heads[i], kv[i])));
         }
         let head_dim = self.usize_key(&k("attention.key_length"))?.or_else(|| (h0 > 0).then(|| hidden_size / h0)).filter(|&d| d > 0).ok_or_else(|| md_err("cannot tell the attention head size"))?;
+        check_attention_widths(h0.max(1), a0.max(1), head_dim)?;
         if self.usize_key(&k("attention.value_length"))?.is_some_and(|v| v != head_dim) {
             return Err(Error::Unsupported("Nemotron-H value head size != key head size".into()));
         }
