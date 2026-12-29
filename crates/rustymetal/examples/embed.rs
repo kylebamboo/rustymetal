@@ -43,7 +43,8 @@ options:
   -f, --batch-file FILE         Read one input text per non-empty line from FILE
   --image PATH                  Image file to embed (repeatable up to 16; requires vision --mmproj)
   --video-frames PATH[,PATH...] One MJPEG AVI or animated GIF, or ordered images/animated WebP (up to 32 frames)
-                                Repeat for more paths, or use --video-frames=PATH[,PATH...]
+                                Repeat for more still image or animated WebP paths.
+                                Also accepts --video-frames=PATH[,PATH...]
   --audio PATH                  16 kHz WAV audio clip to embed (repeatable up to 4; requires audio --mmproj)
   --embeddings, --embedding     Embeddings mode (default for embed; accepted for CLI parity)
   --pooling MODE                Pooling mode: auto|mean|cls|last|none (default: auto from config)

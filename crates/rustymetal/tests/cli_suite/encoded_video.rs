@@ -121,40 +121,38 @@ fn encoded_video_flag_stays_outside_generation_and_serving() {
     }
     let dir = TmpPath::dir("encoded-video", "daemon");
     let gguf = dir.join("model.gguf");
-    // The daemon dry run only needs to resolve the local model path.
-    std::fs::write(&gguf, b"model path for dry run").unwrap();
-    for flags in spellings {
-        let output = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
-            .env("XDG_STATE_HOME", &*dir)
-            .args(["daemon", "start"])
-            .arg(&gguf)
-            .args(["--dry-run", "--json", "--"])
-            .args(flags)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let plan = rustymetal::json::parse_bytes(&output.stdout).unwrap();
-        let argv: Vec<_> = plan
-            .get("args")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|arg| arg.as_str().unwrap())
-            .collect();
-        assert_eq!(argv[0], "serve");
-        assert!(
-            argv.windows(flags.len()).any(|window| window == flags),
-            "{argv:?}"
-        );
-        let (code, _, err) = run_code(&argv);
-        assert_eq!(code, Some(2), "{err}");
-        assert!(err.contains("unknown flag --video-frames"), "{err}");
+    std::fs::write(&gguf, []).unwrap();
+    let config_home = dir.join("config");
+    let config_dir = config_home.join("rustymetal");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    // Loading this config would fail before the flag check could run.
+    std::fs::write(config_dir.join("config.json"), b"{").unwrap();
+    let state_dir = dir.join("rustymetal");
+    for start_opts in [&[][..], &["--dry-run", "--json"][..]] {
+        for flags in spellings {
+            let output = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+                .env("XDG_CONFIG_HOME", &config_home)
+                .env("XDG_STATE_HOME", &*dir)
+                .args(["daemon", "start"])
+                .arg(&gguf)
+                .args(start_opts)
+                .arg("--")
+                .args(flags)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert_eq!(output.stderr, b"unknown flag --video-frames\n");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(!state_dir.join("serve.log").exists());
+            assert!(!state_dir.exists());
+        }
     }
     let (code, help, err) = run_code(&["embed", "--help"]);
     assert_eq!(code, Some(0), "{err}");
+    assert!(help.contains("--video-frames PATH[,PATH...]"), "{help}");
     assert!(
-        help.contains("--video-frames PATH[,PATH...]") && help.contains("Repeat for more paths")
+        help.contains("Repeat for more still image or animated WebP paths."),
+        "{help}"
     );
     assert!(help.contains("--video-frames=PATH[,PATH...]"), "{help}");
     assert!(help.contains("MJPEG AVI or animated GIF"), "{help}");

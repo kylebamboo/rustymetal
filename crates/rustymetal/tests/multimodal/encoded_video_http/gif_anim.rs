@@ -37,35 +37,33 @@ fn encoded_video_gif_http_exact_cpu_metal_matches_composited_pngs() {
     } else {
         &[Device::Cpu]
     };
+    let shorthand = format!(r#"{{"text":"hello","video_frames":["{inline}"]}}"#);
+    let ordered_pngs = format!(
+        r#"{{"text":"hello","video_frames":["{}","{}"]}}"#,
+        pngs[0], pngs[1]
+    );
     let mut cpu = None;
     for &device in devices {
-        let servers = [
+        let servers: [(&dyn Fn() -> Server, &[&str]); 3] = [
             (
-                Server::start(causal(device, Some(&projector)), serve_config(true)),
-                &["/v1/embeddings", "/embeddings"][..],
-            ),
-            (
-                router(causal(device, Some(&projector)), true),
+                &|| Server::start(causal(device, Some(&projector)), serve_config(true)),
                 &["/v1/embeddings", "/embeddings"],
             ),
             (
-                encoder(device, &projector),
+                &|| router(causal(device, Some(&projector)), true),
+                &["/v1/embeddings", "/embeddings"],
+            ),
+            (
+                &|| encoder(device, &projector),
                 &["/v1/embeddings", "/embeddings", "/api/embed"],
             ),
         ];
         let mut all = Vec::new();
-        for (server, paths) in servers {
+        for (start, paths) in servers {
             for &path in paths {
-                let shorthand = format!(r#"{{"text":"hello","video_frames":["{inline}"]}}"#);
+                let server = start();
                 let actual = embedding_bits(server.0, path, &shorthand);
-                let expected = embedding_bits(
-                    server.0,
-                    path,
-                    &format!(
-                        r#"{{"text":"hello","video_frames":["{}","{}"]}}"#,
-                        pngs[0], pngs[1]
-                    ),
-                );
+                let expected = embedding_bits(server.0, path, &ordered_pngs);
                 assert_eq!(actual, expected, "{device:?} {path} cold GIF parity");
                 for field in ["video_frames", "frames"] {
                     let typed = format!(
@@ -77,6 +75,14 @@ fn encoded_video_gif_http_exact_cpu_metal_matches_composited_pngs() {
                         "{device:?} {path} warm {field}"
                     );
                 }
+                drop(server);
+                // The replay must reproject the GIF frames in a fresh MediaStore.
+                let replay = embedding_bits(start().0, path, &shorthand);
+                assert_eq!(replay, actual, "{device:?} {path} cold GIF replay");
+                assert_eq!(
+                    replay, expected,
+                    "{device:?} {path} cold replay PNG parity"
+                );
                 all.push(actual);
             }
         }

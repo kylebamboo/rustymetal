@@ -6,7 +6,7 @@
 use crate::cli::config::{self, CliOverrides};
 use crate::cli::models;
 use kernels::metal::host::{self, HostError, PidRusage};
-use rustymetal::json::{self, Json};
+use rustymetal::json::Json;
 use rustymetal::preflight;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
@@ -17,6 +17,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod state_json;
+pub use state_json::{format_state_json, parse_state_json};
+use state_json::state_json_fields;
 
 pub const EXPECTED_PROC_NAME: &str = "rustymetal";
 const DEFAULT_STOP_TIMEOUT_MS: u64 = 5_000;
@@ -60,7 +64,9 @@ options:
   --api-key <KEY>              Bearer key (passed via RUSTYMETAL_API_KEY env only, never argv)
   --allow-unauthenticated-bind Allow non-loopback --host without an API key
   --models-dir <DIR>           Override local models directory
-  --dry-run / --json / -h, --help Dry-run plan, JSON output, or help";
+  --dry-run / --json / -h, --help Dry-run plan, JSON output, or help
+
+For video-frame embeddings, use rustymetal embed --video-frames PATH.";
 
 const STOP_HELP: &str = "rustymetal daemon stop\n\nusage:\n  rustymetal daemon stop [--timeout-ms <MS>] [--json]";
 const STATUS_HELP: &str = "rustymetal daemon status\n\nusage:\n  rustymetal daemon status [--json]";
@@ -179,6 +185,7 @@ pub fn build_serve_spawn_spec(
     for arg in extra_args {
         let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
         match flag {
+            "--video-frames" => return Err("unknown flag --video-frames".into()),
             "--api-key" => return Err("daemon: REFUSED: do not pass --api-key after '--' (kept off argv)".into()),
             "--models-config" => {
                 return Err("daemon: REFUSED: --models-config is not supported in single-model daemon mode".into());
@@ -263,45 +270,6 @@ pub fn open_log_file(dir: &Path) -> Result<fs::File, String> {
     f.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("daemon: cannot chmod 0600 {}: {e}", log_path.display()))?;
     Ok(f)
-}
-
-fn state_json_fields(state: &DaemonState) -> Vec<(String, Json)> {
-    vec![
-        ("pid".into(), Json::from_u64(state.pid.max(0) as u64)),
-        ("start_abstime".into(), Json::from_u64(state.start_abstime)),
-        ("host".into(), Json::String(state.host.clone())),
-        ("port".into(), Json::from_u64(u64::from(state.port))),
-        ("model".into(), Json::String(state.model.clone())),
-        ("api_key_set".into(), Json::Bool(state.api_key_set)),
-    ]
-}
-
-pub fn format_state_json(state: &DaemonState) -> String {
-    let fields = state_json_fields(state);
-    let mut out = String::from("{\n");
-    for (i, (k, v)) in fields.iter().enumerate() {
-        out.push_str("  ");
-        json::write_string(k, &mut out);
-        out.push_str(": ");
-        out.push_str(&v.to_json());
-        if i + 1 < fields.len() { out.push(','); }
-        out.push('\n');
-    }
-    out.push_str("}\n");
-    out
-}
-
-pub fn parse_state_json(text: &str) -> Result<DaemonState, String> {
-    let doc = json::parse(text).map_err(|e| format!("daemon: invalid serve.json: {e}"))?;
-    let pid_u = doc.get("pid").and_then(Json::as_u64).ok_or_else(|| "daemon: missing pid".to_string())?;
-    let pid = i32::try_from(pid_u).map_err(|_| "daemon: pid out of range".to_string())?;
-    let start_abstime = doc.get("start_abstime").and_then(Json::as_u64).ok_or_else(|| "daemon: missing start_abstime".to_string())?;
-    let host = doc.get("host").and_then(Json::as_str).ok_or_else(|| "daemon: missing host".to_string())?.to_string();
-    let port_u = doc.get("port").and_then(Json::as_u64).ok_or_else(|| "daemon: missing port".to_string())?;
-    let port = u16::try_from(port_u).map_err(|_| "daemon: port out of range".to_string())?;
-    let model = doc.get("model").and_then(Json::as_str).ok_or_else(|| "daemon: missing model".to_string())?.to_string();
-    let api_key_set = doc.get("api_key_set").and_then(Json::as_bool).ok_or_else(|| "daemon: missing api_key_set".to_string())?;
-    Ok(DaemonState { pid, start_abstime, host, port, model, api_key_set })
 }
 
 /// Atomically persist `serve.json` and `serve.pid` (`0o600`) in `dir` (`0o700`).
@@ -499,6 +467,12 @@ fn parse_start_opts(args: &[String], usage_str: &str) -> StartOpts {
 
 fn prepare_start(args: &[String], usage_str: &str) -> (StartOpts, ServeSpawnSpec) {
     let opts = parse_start_opts(args, usage_str);
+    for arg in &opts.extra_args {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
+        if flag == "--video-frames" {
+            refuse("unknown flag --video-frames");
+        }
+    }
     let resolved = config::load_resolved(&CliOverrides {
         host: opts.host.clone(),
         port: opts.port,
