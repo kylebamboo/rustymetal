@@ -545,6 +545,9 @@ fn check_auth(req: &HttpRequest, expected: Option<&str>) -> bool {
 }
 
 fn handle_control_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc<SharedScheduler>, tok: &Tokenizer) {
+    if media::refuse_video_outside_embeddings(stream, req) {
+        return;
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health" | "/v1/health") => {
             let _ = write_json(stream, 200, "{\"status\":\"ok\"}");
@@ -641,6 +644,9 @@ fn handle_generation_request(stream: &mut TcpStream, req: &HttpRequest, sched: &
             }
             _ => {}
         }
+    }
+    if media::refuse_video_outside_embeddings(stream, req) {
+        return;
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v1/embeddings" | "/embeddings") => {

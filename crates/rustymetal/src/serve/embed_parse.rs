@@ -5,13 +5,17 @@
 use super::audio_parts;
 use super::embed::EmbedEncodingFormat;
 use super::engine::{AudioFront, VisionFront};
-use super::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES, image_bytes_from_url};
+use super::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES, VIDEO_SLOT_ERROR, image_bytes_from_url, is_encoded_video_reference};
 use crate::audio::{MAX_AUDIO_CLIPS_PER_REQUEST, audio_bytes_from_data_uri, audio_bytes_from_input_audio};
 use crate::embed::{MediaSpan, concat_frame_embeds, expand_media_placeholders};
 use crate::image::{self, Format};
 use crate::json::Json;
 use crate::mmproj::Modality;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Tokenizer, base64_decoded_len, decode_base64_with_capacity};
+use crate::video::{
+    ENCODED_SIZE_ERROR, EncodedVideo, MAX_ENCODED, MAX_TOTAL_PIXELS, UNSUPPORTED_FORMAT_ERROR,
+    lease::VideoPrepLease,
+};
 use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR as MEDIA_NO_AUDIO, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Array, Error, Result};
 
@@ -26,6 +30,8 @@ pub struct PendingMediaSpan {
     pub end: usize,
     pub frames: Vec<PendingImage>,
     pub audio: Option<PendingAudio>,
+    // Drop after the prepared frames and audio.
+    _video_lease: Option<VideoPrepLease>,
 }
 
 /// One parsed embedding request item ready to execute on the model owner thread.
@@ -39,6 +45,14 @@ impl ParsedEmbedInput {
 }
 
 fn bad(m: impl Into<String>) -> HttpErr { (400, "invalid_request_error", m.into()) }
+fn media_error(err: Error) -> HttpErr {
+    match err {
+        Error::InvalidArgument(m) | Error::Format(m) | Error::Unsupported(m)
+            if m == VIDEO_SLOT_ERROR || m.starts_with("video: ") => bad(m),
+        err => bad(err.to_string()),
+    }
+}
+
 fn ctx_err(len: usize, limit: usize) -> HttpErr {
     (400, "context_length_exceeded", format!("multimodal sequence length {len} exceeds max_position_embeddings {limit}"))
 }
@@ -61,21 +75,27 @@ pub fn parse_encoding_format(root: &Json) -> std::result::Result<EmbedEncodingFo
 pub fn image_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
     let trimmed = url.trim();
     if trimmed.is_empty() { return Err(Error::InvalidArgument("image_url without a url".into())); }
-    let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("http://") || low.starts_with("https://") {
+    let starts_with = |prefix: &str| trimmed.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix));
+    if starts_with("http://") || starts_with("https://") {
         return Err(Error::Unsupported("remote image URLs are not supported: send the image as a data: URI (data:image/png;base64,...)".into()));
     }
-    if low.starts_with("file://") {
+    if starts_with("file://") {
         return Err(Error::Unsupported("file:// image URLs are not supported: send the image as a data: URI".into()));
     }
     if !trimmed.starts_with("data:") {
-        return Err(Error::InvalidArgument("image input must be a data:image/...;base64,... URI".into()));
+        let message = if is_encoded_video_reference(trimmed) {
+            VIDEO_SLOT_ERROR
+        } else {
+            "image input must be a data:image/...;base64,... URI"
+        };
+        return Err(Error::InvalidArgument(message.into()));
     }
     image_bytes_from_url(trimmed)
 }
 
-enum RawPart { Text(String), Image(Vec<u8>), Video(Vec<Vec<u8>>), Audio(Vec<u8>) }
-enum MediaBlob { Image(Vec<u8>), Video(Vec<Vec<u8>>), Audio(Vec<u8>) }
+enum VideoFrame<'a> { Image(Vec<u8>), Avi(&'a str) }
+enum RawPart<'a> { Text(String), Image(Vec<u8>), Video(Vec<VideoFrame<'a>>), Audio(Vec<u8>) }
+enum MediaBlob<'a> { Image(Vec<u8>), Video(Vec<VideoFrame<'a>>), Audio(Vec<u8>) }
 
 fn extract_url_field(v: &Json) -> Option<&str> {
     match v { Json::String(s) => Some(s.as_str()), Json::Object(_) => v.get("url").and_then(Json::as_str), _ => None }
@@ -86,7 +106,7 @@ fn parse_input_audio_value(v: &Json) -> std::result::Result<Vec<u8>, HttpErr> {
     audio_bytes_from_input_audio(data, format).map_err(|e| bad(e.to_string()))
 }
 
-fn parse_video_frames_array(arr: &[Json]) -> std::result::Result<Vec<Vec<u8>>, HttpErr> {
+fn parse_video_frames_array(arr: &[Json]) -> std::result::Result<Vec<VideoFrame<'_>>, HttpErr> {
     if arr.is_empty() { return Err(bad("video input must contain at least 1 frame")); }
     if arr.len() > MAX_VIDEO_FRAMES {
         return Err(bad(format!("video input has {} frames (at most {MAX_VIDEO_FRAMES})", arr.len())));
@@ -94,7 +114,16 @@ fn parse_video_frames_array(arr: &[Json]) -> std::result::Result<Vec<Vec<u8>>, H
     arr.iter().enumerate().map(|(i, item)| {
         let url = extract_url_field(item)
             .ok_or_else(|| bad(format!("video_frames[{i}] must be a data: URI string or {{\"url\": ...}} object")))?;
-        image_bytes_from_data_uri(url).map_err(|e| bad(e.to_string()))
+        let url = url.trim();
+        if let Some((head, base64)) = url.split_once(',')
+            && head.eq_ignore_ascii_case("data:video/x-msvideo;base64")
+        {
+            return Ok(VideoFrame::Avi(base64));
+        }
+        if is_encoded_video_reference(url) {
+            return Err(bad(UNSUPPORTED_FORMAT_ERROR));
+        }
+        image_bytes_from_data_uri(url).map(VideoFrame::Image).map_err(media_error)
     }).collect()
 }
 
@@ -102,7 +131,7 @@ fn is_typed_part(v: &Json) -> bool {
     v.as_object().is_some() && v.get("type").and_then(Json::as_str).is_some()
 }
 
-fn parse_typed_part(part: &Json, out: &mut Vec<RawPart>) -> std::result::Result<(), HttpErr> {
+fn parse_typed_part<'a>(part: &'a Json, out: &mut Vec<RawPart<'a>>) -> std::result::Result<(), HttpErr> {
     match part.get("type").and_then(Json::as_str).unwrap_or("") {
         ty @ ("text" | "input_text") => {
             let s = part.get("text").and_then(Json::as_str).ok_or_else(|| bad(format!("part type {ty:?} requires string \"text\"")))?;
@@ -111,14 +140,14 @@ fn parse_typed_part(part: &Json, out: &mut Vec<RawPart>) -> std::result::Result<
         "image_url" => {
             let url = part.get("image_url").and_then(extract_url_field)
                 .ok_or_else(|| bad("image_url part requires \"image_url\" string or {\"url\": ...}"))?;
-            out.push(RawPart::Image(image_bytes_from_data_uri(url).map_err(|e| bad(e.to_string()))?));
+            out.push(RawPart::Image(image_bytes_from_data_uri(url).map_err(media_error)?));
         }
         "input_image" => {
             let url = part.get("image_url").and_then(extract_url_field)
                 .or_else(|| part.get("input_image").and_then(extract_url_field))
                 .or_else(|| part.get("url").and_then(Json::as_str))
                 .ok_or_else(|| bad("input_image part requires \"image_url\" or \"input_image\" data: URI"))?;
-            out.push(RawPart::Image(image_bytes_from_data_uri(url).map_err(|e| bad(e.to_string()))?));
+            out.push(RawPart::Image(image_bytes_from_data_uri(url).map_err(media_error)?));
         }
         "video_frames" => {
             let arr = part.get("video_frames").or_else(|| part.get("frames")).and_then(Json::as_array)
@@ -134,19 +163,23 @@ fn parse_typed_part(part: &Json, out: &mut Vec<RawPart>) -> std::result::Result<
                 .ok_or_else(|| bad("audio_url part requires \"audio_url\" string or {\"url\": ...}"))?;
             out.push(RawPart::Audio(audio_bytes_from_data_uri(url).map_err(|e| bad(e.to_string()))?));
         }
+        "input_video" | "video_url" => return Err(bad(VIDEO_SLOT_ERROR)),
         other => return Err(bad(format!("unsupported embedding input part type {other:?}"))),
     }
     Ok(())
 }
 
-fn parse_typed_parts(items: &[Json]) -> std::result::Result<Vec<RawPart>, HttpErr> {
+fn parse_typed_parts(items: &[Json]) -> std::result::Result<Vec<RawPart<'_>>, HttpErr> {
     let mut parts = Vec::with_capacity(items.len());
     for p in items { parse_typed_part(p, &mut parts)?; }
     Ok(parts)
 }
 
-fn parse_object_parts(obj: &Json) -> std::result::Result<Vec<RawPart>, HttpErr> {
+fn parse_object_parts(obj: &Json) -> std::result::Result<Vec<RawPart<'_>>, HttpErr> {
     if obj.get("type").and_then(Json::as_str).is_some() { return parse_typed_parts(std::slice::from_ref(obj)); }
+    if ["input_video", "video_url"].iter().any(|key| obj.get(key).is_some_and(|v| !v.is_null())) {
+        return Err(bad(VIDEO_SLOT_ERROR));
+    }
     if let Some(content) = obj.get("content") {
         if let Some(arr) = content.as_array() {
             if arr.is_empty() { return Err(bad("\"content\" array must not be empty")); }
@@ -162,7 +195,7 @@ fn parse_object_parts(obj: &Json) -> std::result::Result<Vec<RawPart>, HttpErr> 
     for key in ["image_url", "input_image"] {
         if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
             let url = extract_url_field(v).ok_or_else(|| bad(format!("\"{key}\" must be a data: URI string or {{\"url\": ...}}")))?;
-            parts.push(RawPart::Image(image_bytes_from_data_uri(url).map_err(|e| bad(e.to_string()))?));
+            parts.push(RawPart::Image(image_bytes_from_data_uri(url).map_err(media_error)?));
         }
     }
     if let Some(v) = obj.get("video_frames").filter(|v| !v.is_null()) {
@@ -192,16 +225,23 @@ fn parse_token_array(arr: &[Json], vocab: usize) -> std::result::Result<Vec<u32>
     }).collect()
 }
 
-enum RawItem { Text(String), Ids(Vec<u32>), Parts(Vec<RawPart>) }
-enum PlannedItem {
+enum RawItem<'a> { Text(String), Ids(Vec<u32>), Parts(Vec<RawPart<'a>>) }
+enum PlannedItem<'a> {
     TextOnly(Vec<u32>),
-    Media { tokens: Vec<u32>, span_bounds: Vec<(Modality, usize, usize)>, media_blobs: Vec<MediaBlob> },
+    Media {
+        tokens: Vec<u32>,
+        span_bounds: Vec<(Modality, usize, usize)>,
+        media_blobs: Vec<MediaBlob<'a>>,
+        contains_avi: bool,
+    },
 }
 
-fn plan_parts_item(
-    parts: Vec<RawPart>, tok: &Tokenizer, max_seq: usize, add_special: bool,
-    vision: Option<&VisionFront>, audio: Option<&AudioFront>,
-) -> std::result::Result<PlannedItem, HttpErr> {
+fn missing_avi_plan() -> HttpErr { (500, "server_error", "missing planned video clip".into()) }
+
+fn plan_parts_item<'a>(
+    parts: Vec<RawPart<'a>>, tok: &Tokenizer, max_seq: usize, add_special: bool,
+    vision: Option<&VisionFront>, audio: Option<&AudioFront>, clip: Option<&EncodedVideo<'_>>,
+) -> std::result::Result<PlannedItem<'a>, HttpErr> {
     if parts.iter().all(|p| matches!(p, RawPart::Text(_))) {
         let text: String = parts.into_iter().filter_map(|p| match p { RawPart::Text(s) => Some(s), _ => None }).collect();
         let ids = tok.encode(&text, add_special).map_err(|e| bad(e.to_string()))?;
@@ -213,6 +253,7 @@ fn plan_parts_item(
     if has_vis && vision.is_none() { return Err(bad(NO_PROJECTOR)); }
     if has_aud && audio.is_none() { return Err(bad(NO_AUDIO_PROJECTOR)); }
     let (mut prompt, mut media_blobs, mut planned) = (String::new(), Vec::new(), Vec::new());
+    let mut contains_avi = false;
     for p in parts {
         match p {
             RawPart::Text(s) => prompt.push_str(&s),
@@ -226,8 +267,15 @@ fn plan_parts_item(
             RawPart::Video(frames) => {
                 let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
                 let mut span_toks = 0usize;
-                for f in &frames {
-                    let (_, n) = vis.store.plan_frames(f, MAX_VIDEO_FRAMES).map_err(|e| bad(e.to_string()))?;
+                for file in &frames {
+                    let n = match file {
+                        VideoFrame::Image(bytes) => vis.store.plan_frames(bytes, MAX_VIDEO_FRAMES)
+                            .map_err(|e| bad(e.to_string()))?.1,
+                        VideoFrame::Avi(_) => {
+                            contains_avi = true;
+                            vis.store.plan_encoded_video(clip.ok_or_else(missing_avi_plan)?, 0).map_err(media_error)?
+                        }
+                    };
                     span_toks = span_toks.checked_add(n).ok_or_else(|| bad("multimodal token count overflow"))?;
                 }
                 prompt.push_str(&vis.marker);
@@ -248,7 +296,7 @@ fn plan_parts_item(
     let aud_m = audio.and_then(|a| a.store.audio_marker_ids());
     let (tokens, span_bounds) = expand_media_placeholders(&raw_tokens, vis_m, aud_m, &planned, max_seq)
         .map_err(|e| { let m = e.to_string(); if m.contains("exceeds max_position_embeddings") { (400, "context_length_exceeded", m) } else { bad(m) } })?;
-    Ok(PlannedItem::Media { tokens, span_bounds, media_blobs })
+    Ok(PlannedItem::Media { tokens, span_bounds, media_blobs, contains_avi })
 }
 
 /// Parse OpenAI / Jina multimodal `"input"` (vision-only front compatibility wrapper).
@@ -304,7 +352,7 @@ where
 {
     let Some(v) = val.filter(|x| !x.is_null()) else { return Err(bad("missing \"input\" field")); };
     let vocab = tok.vocab_size().max(1);
-    let raw_items: Vec<RawItem> = match v {
+    let raw_items: Vec<RawItem<'_>> = match v {
         Json::String(s) => vec![RawItem::Text(s.clone())],
         Json::Object(_) => vec![RawItem::Parts(parse_object_parts(v)?)],
         Json::Array(items) if items.is_empty() => return Err(bad("\"input\" array must not be empty")),
@@ -329,12 +377,22 @@ where
         _ => return Err(bad("\"input\" must be a string, multimodal object, array of items, or array of token IDs")),
     };
     let (mut standalone_images, mut total_video_frames, mut total_audio) = (0usize, 0usize, 0usize);
+    let mut avi_payload = None;
     for it in &raw_items {
         if let RawItem::Parts(ps) = it {
             for p in ps {
                 match p {
                     RawPart::Image(_) => standalone_images = standalone_images.saturating_add(1),
-                    RawPart::Video(fs) => total_video_frames = total_video_frames.saturating_add(fs.len()),
+                    RawPart::Video(fs) => {
+                        total_video_frames = total_video_frames.saturating_add(fs.len());
+                        for f in fs {
+                            if let VideoFrame::Avi(payload) = f
+                                && avi_payload.replace(*payload).is_some()
+                            {
+                                return Err(bad("at most one encoded video clip is supported per request"));
+                            }
+                        }
+                    }
                     RawPart::Audio(_) => total_audio = total_audio.saturating_add(1),
                     RawPart::Text(_) => {}
                 }
@@ -358,23 +416,23 @@ where
         }
     }
     if total_video_frames > 0 {
-        let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
-        if vis.store.config().is_none() {
-            return Err(bad(NO_PROJECTOR));
+        vision.filter(|vis| vis.store.config().is_some()).ok_or_else(|| bad(NO_PROJECTOR))?;
+    }
+    let mut lease = None;
+    let encoded = if let Some(base64) = avi_payload {
+        let len = base64_decoded_len(base64).map_err(|e| bad(format!("Invalid base64 value: {e}")))?;
+        if len > MAX_ENCODED {
+            return Err(bad(ENCODED_SIZE_ERROR));
         }
-        for item in &raw_items {
-            let RawItem::Parts(parts) = item else { continue };
-            for part in parts {
-                let RawPart::Video(files) = part else { continue };
-                for file in files {
-                    if image::detect(file) == Format::WebP {
-                        let info = image::info(file).map_err(|e| bad(e.to_string()))?;
-                        total_video_frames += info.frame_count - 1;
-                    }
-                }
-            }
-        }
-        check_frame_budget(standalone_images, total_video_frames)?;
+        lease = Some(VideoPrepLease::acquire()
+            .ok_or_else(|| (429, "rate_limit_error", "server video preparation budget is full".into()))?);
+        Some(decode_base64_with_capacity(base64, len).map_err(|e| bad(format!("Invalid base64 value: {e}")))?)
+    } else {
+        None
+    };
+    let clip = encoded.as_ref().map(EncodedVideo::parse_buffer).transpose().map_err(media_error)?;
+    if total_video_frames > 0 {
+        check_expanded_visual_budget(&raw_items, standalone_images, total_video_frames, clip.as_ref())?;
     }
     let max_seq = guards.max_seq;
     let mut planned = Vec::with_capacity(raw_items.len());
@@ -390,39 +448,68 @@ where
                 if ids.len() > max_seq { return Err(ctx_err(ids.len(), max_seq)); }
                 planned.push(PlannedItem::TextOnly(ids));
             }
-            RawItem::Parts(parts) => planned.push(plan_parts_item(parts, tok, max_seq, add_special, vision, audio)?),
+            RawItem::Parts(parts) => planned.push(plan_parts_item(parts, tok, max_seq, add_special, vision, audio, clip.as_ref())?),
         }
     }
     let lens: Vec<usize> = planned.iter().map(|it| match it {
         PlannedItem::TextOnly(t) | PlannedItem::Media { tokens: t, .. } => t.len(),
     }).collect();
     check_lens(&lens)?;
+
+    // Complete the AVI before preparing any other part. Its visitor reserves handles only
+    // after every frame succeeds, so late corrupt entropy cannot publish handles for any part.
+    let mut prepared_avi = if let Some(clip) = &clip {
+        let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
+        let prompt_len = planned.iter().find_map(|item| match item {
+            PlannedItem::Media { tokens, contains_avi: true, .. } => Some(tokens.len()),
+            _ => None,
+        }).ok_or_else(missing_avi_plan)?;
+        Some(vis.store.prepare_encoded_video(clip, prompt_len).map_err(media_error)?)
+    } else {
+        None
+    };
+    drop(encoded);
+
     let mut out = Vec::with_capacity(planned.len());
     for item in planned {
         match item {
             PlannedItem::TextOnly(tokens) => out.push(ParsedEmbedInput::text_only(tokens)),
-            PlannedItem::Media { tokens, span_bounds, media_blobs } => {
+            PlannedItem::Media { tokens, span_bounds, media_blobs, .. } => {
                 let mut spans = Vec::with_capacity(media_blobs.len());
                 for (blob, (modality, start, end)) in media_blobs.into_iter().zip(span_bounds) {
                     match blob {
                         MediaBlob::Image(bytes) => {
                             let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
                             let (frame, _) = vis.store.prepare(&bytes).map_err(|e| bad(e.to_string()))?;
-                            spans.push(PendingMediaSpan { modality, start, end, frames: vec![frame], audio: None });
+                            spans.push(PendingMediaSpan { modality, start, end, frames: vec![frame], audio: None, _video_lease: None });
                         }
                         MediaBlob::Video(files) => {
                             let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
+                            let mut video_lease = None;
                             let mut frames = Vec::new();
                             for file in files {
-                                let prepared = vis.store.prepare_frames(&file, MAX_VIDEO_FRAMES).map_err(|e| bad(e.to_string()))?;
-                                frames.extend(prepared.into_iter().map(|(frame, _)| frame));
+                                match file {
+                                    VideoFrame::Image(bytes) => {
+                                        let prepared = vis.store.prepare_frames(&bytes, MAX_VIDEO_FRAMES).map_err(|e| bad(e.to_string()))?;
+                                        frames.extend(prepared.into_iter().map(|(frame, _)| frame));
+                                    }
+                                    VideoFrame::Avi(_) => {
+                                        let avi_frames = prepared_avi.take().ok_or_else(missing_avi_plan)?;
+                                        if frames.is_empty() {
+                                            frames = avi_frames;
+                                        } else {
+                                            frames.extend(avi_frames);
+                                        }
+                                        video_lease = lease.take();
+                                    }
+                                }
                             }
-                            spans.push(PendingMediaSpan { modality, start, end, frames, audio: None });
+                            spans.push(PendingMediaSpan { modality, start, end, frames, audio: None, _video_lease: video_lease });
                         }
                         MediaBlob::Audio(ab) => {
                             let aud = audio.ok_or_else(|| bad(NO_AUDIO_PROJECTOR))?;
                             let (p, _) = aud.store.prepare_audio(&ab).map_err(|e| bad(e.to_string()))?;
-                            spans.push(PendingMediaSpan { modality, start, end, frames: Vec::new(), audio: Some(p) });
+                            spans.push(PendingMediaSpan { modality, start, end, frames: Vec::new(), audio: Some(p), _video_lease: None });
                         }
                     }
                 }
@@ -442,6 +529,53 @@ fn check_frame_budget(images: usize, video_frames: usize) -> std::result::Result
         return Err(bad(format!("{total} media frames in one request (at most {MAX_VIDEO_FRAMES})")));
     }
     Ok(())
+}
+
+fn check_expanded_visual_budget(
+    items: &[RawItem<'_>], images: usize, mut frames: usize, clip: Option<&EncodedVideo<'_>>,
+) -> std::result::Result<(), HttpErr> {
+    let mut pixels = 0usize;
+    if let Some(clip) = clip {
+        let (w, h) = clip.dimensions();
+        pixels = w as usize * h as usize * clip.frame_count();
+        frames += clip.frame_count() - 1;
+        if images + frames > MAX_VIDEO_FRAMES {
+            return Err(bad("video: frame count exceeds 32"));
+        }
+    }
+    for item in items {
+        let RawItem::Parts(parts) = item else { continue };
+        for part in parts {
+            match part {
+                RawPart::Image(bytes) if clip.is_some() => {
+                    let (w, h) = image::dimensions(bytes).map_err(|e| bad(e.to_string()))?;
+                    pixels = pixels.saturating_add(w.saturating_mul(h));
+                }
+                RawPart::Video(files) => {
+                    for file in files {
+                        let VideoFrame::Image(bytes) = file else { continue };
+                        if clip.is_some() || image::detect(bytes) == Format::WebP {
+                            let info = image::info(bytes).map_err(|e| bad(e.to_string()))?;
+                            frames = frames.saturating_add(info.frame_count - 1);
+                            pixels = pixels.saturating_add(
+                                info.width.saturating_mul(info.height).saturating_mul(info.frame_count),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if clip.is_some() {
+        if images.saturating_add(frames) > MAX_VIDEO_FRAMES {
+            return Err(bad("video: frame count exceeds 32"));
+        }
+        if pixels > MAX_TOTAL_PIXELS {
+            return Err(bad("video: total pixels exceed 8388608"));
+        }
+    }
+    check_frame_budget(images, frames)
 }
 
 /// One materialized vision/video/audio span tuple `(modality, start, end, embeds)`.

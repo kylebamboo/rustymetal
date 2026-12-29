@@ -435,6 +435,9 @@ fn check_request_size(inputs: &[Vec<u32>], ctx: &ConnCtx) -> std::result::Result
 }
 
 fn handle_encoder_control(stream: &mut TcpStream, req: &HttpRequest, ctx: &ConnCtx) {
+    if super::media::refuse_video_outside_embeddings(stream, req) {
+        return;
+    }
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
         ("GET", "/health" | "/v1/health") => {
@@ -465,7 +468,9 @@ fn handle_encoder_work(stream: &mut TcpStream, req: &HttpRequest, job_tx: &mpsc:
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
         ("POST", "/v1/rerank" | "/rerank") => {
-            if let Err((code, kind, msg)) = encoder_rerank::handle(stream, req, job_tx, ctx) {
+            if !super::media::refuse_video_outside_embeddings(stream, req)
+                && let Err((code, kind, msg)) = encoder_rerank::handle(stream, req, job_tx, ctx)
+            {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
@@ -602,6 +607,10 @@ fn format_f32_array(vec: &[f32]) -> String {
     buf.push(']');
     buf
 }
+
+#[cfg(test)]
+#[path = "../../tests/multimodal/encoded_video_http/admission.rs"]
+mod video_admission_tests;
 
 #[cfg(test)]
 mod tests {

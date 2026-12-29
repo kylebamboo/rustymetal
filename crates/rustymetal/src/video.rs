@@ -2,6 +2,7 @@
 
 mod avi;
 mod file;
+pub(crate) mod lease;
 
 use crate::image::{RgbImage, jpeg};
 use crate::{Error, Result};
@@ -10,17 +11,19 @@ pub use file::{
     FrameInput, StillFrame, probe_frame_input, probe_frame_input_with_encoded, read_regular_file_capped,
 };
 
-const MAX_ENCODED: usize = 16_777_216;
+pub(crate) const MAX_ENCODED: usize = 16_777_216;
+pub(crate) const ENCODED_SIZE_ERROR: &str = "video: encoded size exceeds 16777216 bytes";
+pub(crate) const UNSUPPORTED_FORMAT_ERROR: &str = "video: expected AVI with one baseline MJPEG stream";
 const MAX_SAMPLE: usize = 4_194_304;
 const MAX_FRAMES: usize = 32;
 const MAX_EDGE: usize = 2048;
 const MAX_FRAME_PIXELS: usize = 2_097_152;
-const MAX_TOTAL_PIXELS: usize = 8_388_608;
+pub(crate) const MAX_TOTAL_PIXELS: usize = 8_388_608;
 const MAX_CHUNKS: usize = 1024;
 const MAX_PREPARATION: usize = 67_108_864;
 
 fn unsupported() -> Error {
-    Error::Unsupported("video: expected AVI with one baseline MJPEG stream".into())
+    Error::Unsupported(UNSUPPORTED_FORMAT_ERROR.into())
 }
 
 fn malformed() -> Error {
@@ -61,11 +64,7 @@ impl<'a> EncodedVideo<'a> {
     }
 
     fn parse_with_storage(bytes: &'a [u8], encoded_bytes: usize) -> Result<Self> {
-        limit(
-            bytes.len(),
-            MAX_ENCODED,
-            "video: encoded size exceeds 16777216 bytes",
-        )?;
+        limit(bytes.len(), MAX_ENCODED, ENCODED_SIZE_ERROR)?;
         let mut clip = avi::parse(bytes)?;
         clip.encoded_bytes = encoded_bytes;
         let mut decode_peak = 0;
@@ -125,4 +124,4 @@ impl<'a> EncodedVideo<'a> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

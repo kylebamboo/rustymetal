@@ -220,20 +220,18 @@ fn form_decode(v: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn body_model_field(req: &HttpRequest) -> std::result::Result<Option<String>, (u16, &'static str, String)> {
-    let root = parse_json_body(req)?;
-    Ok(root
-        .get("model")
-        .and_then(Json::as_str)
-        .map(str::to_string))
-}
-
 fn resolve_ready_from_body(
     router: &Arc<Router>,
     req: &HttpRequest,
 ) -> std::result::Result<router::LoadedHandle, (u16, &'static str, String)> {
-    let requested = body_model_field(req)?;
-    let handle = router.resolve_model(requested.as_deref())?;
+    resolve_ready_from_json(router, &parse_json_body(req)?)
+}
+
+fn resolve_ready_from_json(
+    router: &Arc<Router>,
+    root: &Json,
+) -> std::result::Result<router::LoadedHandle, (u16, &'static str, String)> {
+    let handle = router.resolve_model(root.get("model").and_then(Json::as_str))?;
     router.acquire_ready(&handle)
 }
 
@@ -368,11 +366,18 @@ fn handle_router_control(stream: &mut TcpStream, req: &HttpRequest, router: &Arc
     }
 }
 
-fn reject_if_embeddings_only(lh: &router::LoadedHandle) -> std::result::Result<(), (u16, &'static str, String)> {
-    if lh.sched.embeddings_only() {
+fn resolve_ready_without_video(
+    router: &Arc<Router>, req: &HttpRequest, require_generation: bool,
+) -> std::result::Result<router::LoadedHandle, (u16, &'static str, String)> {
+    let root = parse_json_body(req)?;
+    let loaded = resolve_ready_from_json(router, &root)?;
+    if require_generation && loaded.sched.embeddings_only() {
         return Err((400, "invalid_request_error", EMBEDDINGS_ONLY_REFUSAL.into()));
     }
-    Ok(())
+    if media::has_encoded_video(&root) {
+        return Err((400, "invalid_request_error", media::VIDEO_SLOT_ERROR.into()));
+    }
+    Ok(loaded)
 }
 
 fn handle_router_generation(stream: &mut TcpStream, req: &HttpRequest, router: &Arc<Router>) {
@@ -385,76 +390,57 @@ fn handle_router_generation(stream: &mut TcpStream, req: &HttpRequest, router: &
             }
         }
         ("POST", "/v1/rerank" | "/rerank") => {
-            let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| {
-                    reject_if_embeddings_only(&lh)?;
-                    embed::handle_rerank(stream, req, &lh.sched, &lh.tok)
-                });
+            let res = resolve_ready_without_video(router, req, true)
+                .and_then(|lh| embed::handle_rerank(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/messages" | "/messages") => {
-            let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| {
-                    reject_if_embeddings_only(&lh)?;
-                    anthropic::handle_messages(stream, req, &lh.sched, &lh.tok)
-                });
+            let res = resolve_ready_without_video(router, req, true)
+                .and_then(|lh| anthropic::handle_messages(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 anthropic::write_anthropic_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/chat/completions" | "/chat/completions") => {
-            let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| {
-                    reject_if_embeddings_only(&lh)?;
-                    openai::handle_chat_completions(stream, req, &lh.sched, &lh.tok)
-                });
+            let res = resolve_ready_without_video(router, req, true)
+                .and_then(|lh| openai::handle_chat_completions(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/responses" | "/responses") => {
-            let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| {
-                    reject_if_embeddings_only(&lh)?;
-                    responses::handle_responses(stream, req, &lh.sched, &lh.tok)
-                });
+            let res = resolve_ready_without_video(router, req, true)
+                .and_then(|lh| responses::handle_responses(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/completions" | "/completions" | "/completion") => {
-            let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| {
-                    reject_if_embeddings_only(&lh)?;
-                    openai::handle_raw_completions(stream, req, &lh.sched, &lh.tok)
-                });
+            let res = resolve_ready_without_video(router, req, true)
+                .and_then(|lh| openai::handle_raw_completions(stream, req, &lh.sched, &lh.tok));
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
-        ("POST", "/api/chat") => match resolve_ready_from_body(router, req) {
+        ("POST", "/api/chat") => match resolve_ready_without_video(router, req, true) {
             Ok(lh) => {
-                if let Err((code, _, msg)) = reject_if_embeddings_only(&lh) {
-                    ollama::write_ollama_error(stream, code, &msg);
-                } else if let Err((code, msg)) = ollama::handle_chat(stream, req, &lh.sched, &lh.tok) {
+                if let Err((code, msg)) = ollama::handle_chat(stream, req, &lh.sched, &lh.tok) {
                     ollama::write_ollama_error(stream, code, &msg);
                 }
             }
             Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
         },
-        ("POST", "/api/generate") => match resolve_ready_from_body(router, req) {
+        ("POST", "/api/generate") => match resolve_ready_without_video(router, req, true) {
             Ok(lh) => {
-                if let Err((code, _, msg)) = reject_if_embeddings_only(&lh) {
-                    ollama::write_ollama_error(stream, code, &msg);
-                } else if let Err((code, msg)) = ollama::handle_generate(stream, req, &lh.sched, &lh.tok) {
+                if let Err((code, msg)) = ollama::handle_generate(stream, req, &lh.sched, &lh.tok) {
                     ollama::write_ollama_error(stream, code, &msg);
                 }
             }
             Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
         },
-        ("POST", "/api/embed") => match resolve_ready_from_body(router, req) {
+        ("POST", "/api/embed") => match resolve_ready_without_video(router, req, false) {
             Ok(lh) => {
                 if let Err((code, msg)) = ollama::handle_embed(stream, req, &lh.sched, &lh.tok, false) {
                     ollama::write_ollama_error(stream, code, &msg);
@@ -462,7 +448,7 @@ fn handle_router_generation(stream: &mut TcpStream, req: &HttpRequest, router: &
             }
             Err((code, _, msg)) => ollama::write_ollama_error(stream, code, &msg),
         },
-        ("POST", "/api/embeddings") => match resolve_ready_from_body(router, req) {
+        ("POST", "/api/embeddings") => match resolve_ready_without_video(router, req, false) {
             Ok(lh) => {
                 if let Err((code, msg)) = ollama::handle_embed(stream, req, &lh.sched, &lh.tok, true) {
                     ollama::write_ollama_error(stream, code, &msg);

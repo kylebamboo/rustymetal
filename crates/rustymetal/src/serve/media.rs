@@ -7,12 +7,108 @@ use crate::json::Json;
 use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Error, Result};
 
+pub(super) const VIDEO_SLOT_ERROR: &str = "encoded video input is supported only in video_frames on embedding endpoints";
+
+fn video_media_type(value: &str) -> bool {
+    value.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("video/"))
+}
+
+// RIFF's four arbitrary size bytes are between the "RIFF" and "AVI "/"AVIX" signatures.
+// Inspect only their first 16 significant base64 digits, without decoding or copying the URI.
+fn avi_base64_magic(b64: &str) -> bool {
+    let mut prefix = b64.bytes().filter(|b| !matches!(b, b'=' | b'\n' | b'\r' | b' ' | b'\t'));
+    if !prefix.by_ref().take(5).eq(b"UklGR".iter().copied())
+        || !matches!(prefix.next(), Some(b'g'..=b'v'))
+    {
+        return false;
+    }
+    let valid_size_digits = prefix.by_ref().take(4)
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')).count();
+    // 'A' shares its high bits with the last size byte and has low bits 'B'.
+    // The final four digits encode either "VI " or "VIX".
+    valid_size_digits == 4
+        && prefix.next().is_some_and(|b| b"BFJNRVZdhlptx159".contains(&b))
+        && prefix.next() == Some(b'B')
+        && prefix.next() == Some(b'V')
+        && prefix.next() == Some(b'k')
+        && matches!((prefix.next(), prefix.next()), (Some(b'k'), Some(b'g')) | (Some(b'l'), Some(b'Y')))
+}
+
+pub(super) fn is_encoded_video_reference(url: &str) -> bool {
+    let url = url.trim();
+    if url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+        let value = &url[5..];
+        return video_media_type(value)
+            || value.split_once(',').is_some_and(|(_, payload)| avi_base64_magic(payload));
+    }
+    avi_base64_magic(url)
+}
+
+/// Look for video only in structured media fields in a non-video API request.
+pub(super) fn has_encoded_video(root: &Json) -> bool {
+    let is_video = |v: &Json| v.as_str().or_else(|| v.get("url").and_then(Json::as_str))
+        .is_some_and(is_encoded_video_reference);
+    match root {
+        Json::Array(items) => items.iter().any(has_encoded_video),
+        Json::Object(_) => {
+            let kind = root.get("type").and_then(Json::as_str);
+            if matches!(kind, Some("video_frames" | "input_video" | "video_url"))
+                || ["video_frames", "input_video", "video_url"].iter()
+                    .any(|key| root.get(key).is_some_and(|v| !v.is_null()))
+                || ["image_url", "input_image"].iter().any(|key| root.get(key).is_some_and(is_video))
+                || root.get("images").and_then(Json::as_array).is_some_and(|v| v.iter().any(is_video))
+            {
+                return true;
+            }
+            if kind == Some("input_image") && root.get("url").is_some_and(is_video) {
+                return true;
+            }
+            if kind == Some("image") && root.get("source").is_some_and(|source| {
+                source.get("media_type").and_then(Json::as_str).is_some_and(video_media_type)
+                    || ["data", "url"].iter().any(|key| source.get(key).is_some_and(is_video))
+            }) {
+                return true;
+            }
+            ["input", "messages", "content"].iter().any(|key| root.get(key).is_some_and(has_encoded_video))
+        }
+        _ => false,
+    }
+}
+
+/// Keep existing malformed-JSON handling and write video refusals in the endpoint's format.
+pub(super) fn refuse_video_outside_embeddings(stream: &mut std::net::TcpStream, req: &super::http::HttpRequest) -> bool {
+    let path = req.path.as_str();
+    if req.method != "POST" || !matches!(path,
+        "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" | "/completion"
+        | "/v1/responses" | "/responses" | "/v1/responses/input_tokens" | "/responses/input_tokens"
+        | "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens"
+        | "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings" | "/v1/rerank" | "/rerank"
+    ) || !super::parse_json_body(req).is_ok_and(|root| has_encoded_video(&root)) {
+        return false;
+    }
+    match path {
+        "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens" => {
+            super::anthropic::write_anthropic_error(stream, 400, "invalid_request_error", VIDEO_SLOT_ERROR);
+        }
+        "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings" => {
+            super::ollama::write_ollama_error(stream, 400, VIDEO_SLOT_ERROR);
+        }
+        _ => {
+            let _ = super::http::write_error(stream, 400, "invalid_request_error", VIDEO_SLOT_ERROR);
+        }
+    }
+    true
+}
+
 /// The bytes of an image reference: a `data:image/...;base64,` URI or bare base64. Remote
 /// (`http(s)://`) and `file://` URLs are refused (the server does not fetch).
 pub fn image_bytes_from_url(url: &str) -> Result<Vec<u8>> {
     let url = url.trim();
     if url.is_empty() {
         return Err(Error::InvalidArgument("image_url without a url".into()));
+    }
+    if is_encoded_video_reference(url) {
+        return Err(Error::InvalidArgument(VIDEO_SLOT_ERROR.into()));
     }
     if url.starts_with("http://") || url.starts_with("https://") {
         return Err(Error::Unsupported("remote image URLs are not supported: send the image as a data: URI (data:image/png;base64,...)".into()));

@@ -6,7 +6,7 @@ use crate::vision::{ProjectorKind, VisionConfig};
 use metal::test_alloc::heap_usage;
 
 #[path = "../../tests/support/mjpeg_avi.rs"]
-mod fixture;
+pub(crate) mod fixture;
 use fixture::{avi, chunk, put_u32};
 
 const JPEG: &[u8] = include_bytes!("../../tests/fixtures/images/x_j_3x2_0.jpg");
