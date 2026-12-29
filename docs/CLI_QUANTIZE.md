@@ -58,17 +58,19 @@ rustymetal quantize --type q4_k_m --imatrix imatrix.gguf --input ./merged-model 
 
 | Mode | Flags refused |
 |---|---|
-| Float HF conversion (HF directory with `--type f16`, `bf16`, or `f32`) | `--threads`, `--tensor-type`, `--tensor-type-file`, `--leave-output-tensor`, `--output-tensor-type`, `--token-embedding-type` |
-| GGUF PLE split (GGUF input with a float `--type` and `--no-ple` or `--ple-only`) | All six flags above, plus `--name` and `--pre` |
-| GGUF quantization (GGUF input with a quantised `--type`) | `--name`, `--pre` |
-| HF streaming quantization (HF directory with a quantised `--type`) | All flags in the table are accepted |
+| Float HF conversion (HF directory with `--type f16`, `bf16`, or `f32`) | `--threads`, `--tensor-type`, `--tensor-type-file`, `--leave-output-tensor`, `--output-tensor-type`, `--token-embedding-type`. With `--ple-only`, also `--pre`. |
+| GGUF PLE split (GGUF input with a float `--type` and `--no-ple` or `--ple-only`) | The six encoder and override flags above, plus `--name` and `--pre`. The split copies the selected source tensors with their original dtypes and bytes. |
+| GGUF quantization (GGUF input with a quantised `--type`) | `--name`, `--pre`. With `--ple-only`, also `--leave-output-tensor` and `--output-tensor-type`. |
+| HF streaming quantization (HF directory with a quantised `--type`) | With `--ple-only`, `--pre`, `--leave-output-tensor`, and `--output-tensor-type`. |
 
 For the refused flags in the table, `quantize` reports the first one encountered
 on the command line and exits with status 2. The check runs before it opens the
 importance matrix or a tensor override file, checks the output path, or loads
-the model. Use either `--flag value` or `--flag=value` for flags that take a
-value. Omitting `--threads` is valid in every mode.
+the model. Use either `--flag value` or `--flag=value` for nonempty values.
+Omitting `--threads` is valid in every mode.
 
+The PLE-only exporter omits tokenizer metadata and the language model output
+head. HF PLE-only exports still accept `--name` for the shard metadata.
 `--imatrix` requires a quantised `--type`.
 A float `--type` on GGUF input requires `--no-ple` or `--ple-only`.
 

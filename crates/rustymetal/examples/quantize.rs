@@ -64,15 +64,18 @@ options:
   --output FILE.gguf       Output .gguf path (required; refuses in-place overwrite)
   --imatrix FILE           Optional rustymetal / reference imatrix (.gguf or legacy .dat) importance matrix (quant types only)
   --name NAME              general.name metadata override for HF directory inputs
-  --pre PRE                Fallback GGUF pre-tokenizer label (llama-bpe | qwen2 | qwen35 | deepseek-r1-qwen | pixtral) when custom HF regex fingerprint is unknown
+  --pre PRE                Fallback GGUF pre-tokenizer label (llama-bpe | qwen2 | qwen35 | deepseek-r1-qwen | pixtral) when custom HF regex fingerprint is unknown (excludes --ple-only)
   --threads N              Encoder thread count >= 1 (default: all cores; output bytes are thread-count invariant)
   --tensor-type NAME=TYPE  Per-tensor override (NAME a regex searched in tensor names, e.g. attn_v=q8_0; repeatable)
   --tensor-type-file FILE  NAME=TYPE overrides separated by whitespace
-  --leave-output-tensor    Copy output.weight unchanged
-  --output-tensor-type T   Type of output.weight (token_embd.weight when tied);  --token-embedding-type T: type of token_embd.weight
+  --leave-output-tensor    Copy output.weight unchanged (excludes --ple-only)
+  --output-tensor-type T   Type of output.weight (token_embd.weight when tied; excludes --ple-only)
+  --token-embedding-type T Type of token_embd.weight
   --no-ple                 Omit PLE / Engram lookup tables (retain metadata, tokenizer, and layer projections)
   --ple-only               Export standalone external PLE / Engram lookup shard only (omit layer weights & tokenizer)
   -h, --help               Print this help and exit
+
+With a float --type, GGUF PLE splits preserve the selected source tensors and their dtypes.
 
 example:
   rustymetal quantize --type q4_k_m --input ./merged-model --output ./merged-q4_k_m.gguf";
@@ -92,6 +95,7 @@ enum ArgError {
     Usage,
     ConflictingPleFlags,
     Inapplicable { flag: &'static str, mode: &'static str },
+    PleOnlyInapplicable(&'static str),
     FloatImatrix,
     GgufFloatWithoutSplit,
 }
@@ -107,6 +111,10 @@ impl ArgError {
             Self::Inapplicable { flag, mode } => {
                 eprintln!("quantize: {flag} is not supported for {mode}");
                 std::process::exit(2)
+            }
+            Self::PleOnlyInapplicable(flag) => {
+                eprintln!("quantize: {flag} is not supported with --ple-only");
+                std::process::exit(2);
             }
             Self::FloatImatrix => fail("--imatrix needs a quantised --type"),
             Self::GgufFloatWithoutSplit => {
@@ -174,12 +182,21 @@ impl CliArgs {
             (true, None, _) => Mode::QuantizeHf(QuantType::parse(&self.ty).ok_or(ArgError::Usage)?),
             (false, None, _) => Mode::QuantizeGguf(QuantType::parse(&self.ty).ok_or(ArgError::Usage)?),
         };
+        let ple_only = self.ple_export == PleExportMode::PleOnly;
         for option in &self.options {
             let hf_only = matches!(option, ModeOption::Name(_) | ModeOption::Pre(_));
             let mode = match mode {
                 Mode::FloatHf(_) if !hf_only => "float HF conversion",
                 Mode::GgufPleSplit => "GGUF PLE split",
                 Mode::QuantizeGguf(_) if hf_only => "GGUF input",
+                Mode::FloatHf(_) | Mode::QuantizeHf(_) if ple_only && matches!(option, ModeOption::Pre(_)) => {
+                    return Err(ArgError::PleOnlyInapplicable(option.flag()));
+                }
+                Mode::QuantizeHf(_) | Mode::QuantizeGguf(_)
+                    if ple_only && matches!(option, ModeOption::LeaveOutputTensor | ModeOption::OutputTensorType(_)) =>
+                {
+                    return Err(ArgError::PleOnlyInapplicable(option.flag()));
+                }
                 _ => continue,
             };
             return Err(ArgError::Inapplicable { flag: option.flag(), mode });
@@ -406,6 +423,36 @@ mod tests {
                 Err(ArgError::Inapplicable { flag, mode: "float HF conversion" }),
             );
         }
+    }
+
+    #[test]
+    fn parse_args_rejects_ple_only_no_ops() {
+        for ty in ["bf16", "q8_0"] {
+            for flags in [
+                &["--ple-only", "--pre=llama-bpe"][..],
+                &["--pre", "llama-bpe", "--ple-only"],
+            ] {
+                assert_eq!(validate(true, ty, flags), Err(ArgError::PleOnlyInapplicable("--pre")));
+            }
+            assert!(validate(true, ty, &["--ple-only", "--name=demo"]).is_ok());
+        }
+        for input_is_dir in [false, true] {
+            for (flags, flag) in [
+                (&["--ple-only", "--output-tensor-type=f16"][..], "--output-tensor-type"),
+                (&["--output-tensor-type", "f16", "--ple-only"], "--output-tensor-type"),
+                (&["--ple-only", "--leave-output-tensor"], "--leave-output-tensor"),
+            ] {
+                assert_eq!(validate(input_is_dir, "q8_0", flags), Err(ArgError::PleOnlyInapplicable(flag)));
+            }
+        }
+        assert_eq!(
+            validate(false, "q8_0", &["--output-tensor-type=bf16", "--name=demo", "--ple-only"]),
+            Err(ArgError::PleOnlyInapplicable("--output-tensor-type")),
+        );
+        assert_eq!(
+            validate(false, "q8_0", &["--name=demo", "--output-tensor-type=bf16", "--ple-only"]),
+            Err(ArgError::Inapplicable { flag: "--name", mode: "GGUF input" }),
+        );
     }
 
     #[test]

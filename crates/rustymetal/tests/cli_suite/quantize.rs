@@ -105,6 +105,37 @@ fn quantize_inapplicable_options_refused_before_io() {
 }
 
 #[test]
+fn quantize_ple_only_no_ops_refused_before_io() {
+    let work = TmpPath::dir("quantize-ple-only-flags", "root");
+    let input = work.join("dummy.gguf");
+    let missing_overrides = work.join("missing.txt");
+    let missing_imatrix = work.join("missing.dat");
+    fs::write(&input, []).unwrap();
+    let dir = work.to_str().unwrap();
+    let gguf = input.to_str().unwrap();
+    let cases = [
+        (dir, "bf16", &["--pre", "llama-bpe"][..], "--pre"),
+        (dir, "q8_0", &["--pre=llama-bpe"], "--pre"),
+        (dir, "q8_0", &["--output-tensor-type", "bf16"], "--output-tensor-type"),
+        (gguf, "q8_0", &["--output-tensor-type=bf16"], "--output-tensor-type"),
+        (dir, "q8_0", &["--leave-output-tensor"], "--leave-output-tensor"),
+        (gguf, "q8_0", &["--leave-output-tensor"], "--leave-output-tensor"),
+    ];
+    for (input, ty, extra, flag) in cases {
+        let mut args = vec!["quantize", "--type", ty, "--input", input, "--output", dir, "--ple-only"];
+        if ty == "q8_0" {
+            args.extend(["--tensor-type-file", missing_overrides.to_str().unwrap()]);
+        }
+        args.extend(["--imatrix", missing_imatrix.to_str().unwrap()]);
+        args.extend_from_slice(extra);
+        let (code, stdout, stderr) = run_code(&args);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert_eq!(stderr, format!("quantize: {flag} is not supported with --ple-only\n"), "{args:?}");
+    }
+}
+
+#[test]
 fn quantize_float_type_errors_precede_io() {
     let work = TmpPath::dir("quantize-float-type-errors", "root");
     let input = work.join("dummy.gguf");
