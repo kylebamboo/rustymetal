@@ -76,10 +76,8 @@ impl LlamaModel {
             caps.depth.native_batch_decode = NativeBatchKind::FallbackPerSlot;
         }
         if self.gemma4.as_ref().is_some_and(|g4| !g4.config.is_swa.iter().any(|&s| !s)) { caps.kv.supports_paged_kv = false; }
-        if self.nemotron_h.as_ref().is_some_and(|nh|
-            nh.config.lfm2.is_none() && nh.layers.iter().all(|block| block.attn_ref().is_none())
-        ) {
-            caps.kv.supports_paged_kv = false;
+        if let Some(nh) = &self.nemotron_h {
+            caps.kv.supports_paged_kv &= nh.config.lfm2.is_some() || nh.layers.iter().any(|block| block.attn_ref().is_some());
         }
         if let Some(g5) = &self.glm5 {
             if g5.config.loop_cfg.is_some() {
