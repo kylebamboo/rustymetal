@@ -440,6 +440,13 @@ fn sealed_pipeline_geometry_and_dispatch_limits() -> Result<()> {
                     pipeline.static_threadgroup_memory_length() <= scratch_limit,
                     "{name}, scratch limit {scratch_limit}"
                 );
+                if stage == "decode" {
+                    let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(&name)?)?;
+                    assert!(
+                        !flags.register_spill && !flags.thread_invariant_register_spill,
+                        "{name} must have zero register spills: {flags:?}"
+                    );
+                }
             }
         }
         if d >= 128 {
@@ -457,6 +464,11 @@ fn sealed_pipeline_geometry_and_dispatch_limits() -> Result<()> {
     let pso = ctx.pipeline(shared_dense)?;
     assert!(pso.max_total_threads_per_threadgroup() >= 128, "{shared_dense}");
     assert!(pso.static_threadgroup_memory_length() <= 6 * 1024, "{shared_dense}");
+    let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(shared_dense)?)?;
+    assert!(
+        !flags.register_spill && !flags.thread_invariant_register_spill,
+        "{shared_dense} must have zero register spills: {flags:?}"
+    );
     assert!(matches!(
         check_sealed_threads("prefill", 256, 128),
         Err(Error::Unsupported(s)) if s == "prefill: 256 threads per threadgroup, pipeline max 128"

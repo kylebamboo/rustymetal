@@ -14,6 +14,7 @@ pub(super) fn kernel_names(caps: GpuCaps, include_gemm: bool, paged_only: bool) 
     names.extend(d72_prefill_kernel_names());
     names.extend(paged_sealed_kernel_names());
     names.extend(contiguous_dyadic_kernel_names());
+    names.extend(contiguous_sealed_decode_kernel_names());
     if caps.simdgroup_f16_f32 {
         names.extend(["t1_attn_csa2_f32", "t1_attn_csa2_f16"].map(str::to_owned));
         names.extend(["f32", "f16", "bf16"].map(|dt| format!("t1_attn_csa2_reduce_{dt}")));
@@ -167,6 +168,20 @@ pub(super) fn contiguous_dyadic_kernel_names() -> impl Iterator<Item = String> {
                 )
         })
         .chain(["t1_tq4_dyadic_pool_lse".to_owned()])
+}
+
+pub(super) fn contiguous_sealed_decode_kernel_names() -> impl Iterator<Item = String> {
+    let decode = FLASH_DECODE_D.into_iter().flat_map(|d| {
+        ["f16", "bf16", "f32_kvf16", "f32_kvbf16"].map(|dt| format!("t1_tq4_sealed_decode_d{d}_{dt}"))
+    });
+    let merge = FLASH_DECODE_D.into_iter().flat_map(|d| {
+        ["f16", "bf16", "f32"].map(|dt| format!("t1_tq4_sealed_merge_d{d}_{dt}"))
+    });
+    decode
+        .chain(std::iter::once(
+            "t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense".to_owned(),
+        ))
+        .chain(merge)
 }
 
 fn d72_prefill_kernel_names() -> impl Iterator<Item = String> {
@@ -409,12 +424,12 @@ mod tests {
     #[test]
     fn combined_inventory_is_unique_and_covers_each_hardware_family() -> Result<()> {
         for (f16, bf16, metal4, tensor, count) in [
-            (false, false, false, false, 1100),
-            (true, false, false, false, 1105),
-            (true, false, true, false, 1105),
-            (true, true, false, false, 1110),
-            (true, true, true, false, 1110),
-            (true, true, true, true, 1155),
+            (false, false, false, false, 1129),
+            (true, false, false, false, 1134),
+            (true, false, true, false, 1134),
+            (true, true, false, false, 1139),
+            (true, true, true, false, 1139),
+            (true, true, true, true, 1184),
         ] {
             let caps = GpuCaps {
                 simdgroup_f16_f32: f16, simdgroup_bf16: bf16, metal4, metal4_tensor: tensor,
@@ -436,6 +451,7 @@ mod tests {
                 ("t1_attn_flash_prefill_d72_", "t1_attn", 5),
                 ("t1_tq4_dyadic_", "t1_sealed_tq4", 65),
                 ("t1_tq4_paged_", "t1_sealed_tq4", 51),
+                ("t1_tq4_sealed_", "t1_sealed_tq4", 29),
                 ("t1_attn_csa2_", "t1_attn", 5 * usize::from(f16) + usize::from(bf16)),
                 ("t1_mhc_dsv4_", "t1_glm5", 3),
                 ("t1_moe_route_partition", "t1_moe", 2),
@@ -459,6 +475,19 @@ mod tests {
             assert!(seen.insert(name));
         }
         assert_eq!(seen.len(), 65);
+    }
+
+    #[test]
+    fn contiguous_sealed_decode_audit_covers_29_kernels_in_the_sealed_domain() {
+        let mut seen = HashSet::new();
+        for name in contiguous_sealed_decode_kernel_names() {
+            assert_eq!(domain_group(&name), "t1_sealed_tq4", "{name}");
+            assert!(seen.insert(name));
+        }
+        assert_eq!(seen.len(), 29);
+        assert!(seen.contains("t1_tq4_sealed_decode_d128_f32_kvbf16_shared_dense"));
+        assert_eq!(seen.iter().filter(|n| n.starts_with("t1_tq4_sealed_decode_")).count(), 17);
+        assert_eq!(seen.iter().filter(|n| n.starts_with("t1_tq4_sealed_merge_")).count(), 12);
     }
 
     #[test]
