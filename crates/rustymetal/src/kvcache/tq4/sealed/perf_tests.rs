@@ -521,3 +521,87 @@ fn sealed_gpu_rejects_mismatched_capacities() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn sealed_shared_dense_d128_f32_kvbf16_poison_isolation_and_splits() -> Result<()> {
+    let (d, hkv, group, tk) = (128, 2, 3, 81);
+    let h = hkv * group;
+    let mut c = cache(KvQuant::SealedTq4);
+    let key = sample(&[1, hkv, tk, d], 71, Dtype::BF16)?;
+    let value = sample(&[1, hkv, tk, d], 42, Dtype::BF16)?;
+    append(&mut c, &key, &value)?;
+    let (k, v) = sealed_pair(
+        c.planes(0)
+            .ok_or_else(|| Error::Internal("missing test planes".into()))?,
+    );
+    let q = sample(&[1, h, 1, d], 25, Dtype::F32)?;
+    let q_clean = q.to_vec()?;
+    let meta_shape = k.meta.shape();
+    let meta_clean: Vec<u16> = k.meta.to_bits()?.into_iter().map(|b| b as u16).collect();
+    let (cap, groups) = (meta_shape[2], meta_shape[3]);
+    let canonical_qnan = 0x7fc0_0000u32;
+
+    for (offset, expected_splits) in [(79, 1), (80, 2)] {
+        let dispatch = select_sealed_dispatch(true, d, h, hkv, 1, offset);
+        assert_eq!(dispatch.0, "t1_tq4_sealed_decode");
+        assert_eq!(dispatch.2, expected_splits);
+
+        let clean = attend(&q, k, v, 0, offset, 0.125, true, None)?;
+        let repeat = attend(&q, k, v, 0, offset, 0.125, true, None)?;
+        let exact = attend(&q, k, v, 0, offset, 0.125, false, None)?;
+        assert_parity(&clean, &exact, 1e-4, &format!("shared_dense offset={offset}"))?;
+        let clean_bits = clean.to_bits()?;
+        assert_eq!(
+            clean_bits,
+            repeat.to_bits()?,
+            "shared_dense Fast repeatability offset={offset}"
+        );
+
+        for poisoned_kv in 0..hkv {
+            let mut broken_k = k.clone();
+            let mut meta_bits = meta_clean.clone();
+            meta_bits[(poisoned_kv * cap + 17) * groups] = 0x7e00;
+            broken_k.meta = Array::from_bits16(&meta_bits, meta_shape, Dtype::F16, Device::Gpu)?;
+            let got = attend(&q, &broken_k, v, 0, offset, 0.125, true, None)?.to_bits()?;
+            for qh in 0..h {
+                let row = &got[qh * d..(qh + 1) * d];
+                if qh / group == poisoned_kv {
+                    assert!(
+                        row.iter().all(|&b| b == canonical_qnan),
+                        "expected canonical qNaN on poisoned kv={poisoned_kv} qh={qh} offset={offset}"
+                    );
+                } else {
+                    assert_eq!(
+                        row,
+                        &clean_bits[qh * d..(qh + 1) * d],
+                        "expected clean bitwise match on kv={} qh={qh} offset={offset}",
+                        qh / group
+                    );
+                }
+            }
+        }
+
+        for poisoned_q in [0, 1, 2] {
+            let mut q_vals = q_clean.clone();
+            q_vals[poisoned_q * d + 7] = f32::from_bits(0x7fc0_0001);
+            let q_bad = Array::from_slice(&q_vals, &[1, h, 1, d], Device::Gpu)?;
+            let got = attend(&q_bad, k, v, 0, offset, 0.125, true, None)?.to_bits()?;
+            for qh in 0..h {
+                let row = &got[qh * d..(qh + 1) * d];
+                if qh == poisoned_q {
+                    assert!(
+                        row.iter().all(|&b| b == canonical_qnan),
+                        "expected canonical qNaN on poisoned_q={poisoned_q} offset={offset}"
+                    );
+                } else {
+                    assert_eq!(
+                        row,
+                        &clean_bits[qh * d..(qh + 1) * d],
+                        "expected clean bitwise match on partner/clean qh={qh} (poisoned_q={poisoned_q}) offset={offset}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
